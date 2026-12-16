@@ -20,11 +20,13 @@ declare float @llvm.sqrt.f32(float)
 declare float @llvm.fabs.f32(float)
 declare i32 @llvm.bitreverse.i32(i32)
 declare i64 @llvm.bitreverse.i64(i64)
+declare <8 x i32> @llvm.bitreverse.v8i32(<8 x i32>)
 declare i32 @llvm.ctlz.i32(i32, i1)
 declare i64 @llvm.cttz.i64(i64, i1)
 declare { float, float } @pbrt_fast_sincosf(float) memory(none)
 declare float @pbrt_fast_logf(float) memory(none)
 declare i64 @lml_mix_bits(i64) memory(none)
+declare i64 @lml_hash_u64(i64, i64) memory(none)
 declare void @lml_thread_yield()
 declare float @pbrt_clampf(float, float, float) memory(none)
 declare float @lml_safe_sqrtf(float) memory(none)
@@ -39,6 +41,11 @@ declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 ; 2-digit combined base-p^2 tables for small odd primes p=3..31 (bi=1..10, 10859 entries = 21.2 KiB L1-resident)
 @g_halton_info2 = internal global [11 x %struct.HaltonBase2Info] zeroinitializer, align 64
 @g_halton_perms2 = internal global [10859 x i16] zeroinitializer, align 64
+
+; Lazily-initialized transposed & bit-reversed 8-wide SIMD Sobol table (128 blocks x 52 bits x <8 x i32> = 208 KiB, 32B aligned)
+@g_sobol_rev_state = internal global i32 0, align 4
+@g_sobol_matrices32_rev = internal global [128 x [52 x <8 x i32>]] zeroinitializer, align 32
+@g_sobol_dim_seed0 = internal global [128 x <8 x i32>] zeroinitializer, align 32
 
 @g_primes = external constant [1000 x i32]
 @g_sobol_matrices32 = external constant [212992 x i8]
@@ -1544,6 +1551,194 @@ to_float:
   %over = fcmp ogt float %f, 0x3FEFFFFFE0000000
   %res = select i1 %over, float 0x3FEFFFFFE0000000, float %f
   ret float %res
+}
+
+; ============================================================================
+; 8-Wide Transposed SIMD Sobol (Section 3.1: bit-exact <8 x i32> XOR + FastOwen8)
+; ============================================================================
+
+define internal void @sobol_rev_build_tables() nounwind noinline cold {
+entry:
+  br label %blk_loop
+blk_loop:
+  %blk = phi i64 [ 0, %entry ], [ %blk_next, %blk_done ]
+  %blk_end = icmp uge i64 %blk, 128
+  br i1 %blk_end, label %ret_ok, label %seed_loop
+seed_loop:
+  %sl = phi i64 [ 0, %blk_loop ], [ %sl_next, %seed_loop ]
+  %svec = phi <8 x i32> [ zeroinitializer, %blk_loop ], [ %svec_n, %seed_loop ]
+  %base_d = shl nuw nsw i64 %blk, 3
+  %dim_s = add nuw nsw i64 %base_d, %sl
+  %hs = call i64 @lml_hash_u64(i64 %dim_s, i64 0)
+  %hs32 = trunc i64 %hs to i32
+  %sl32 = trunc i64 %sl to i32
+  %svec_n = insertelement <8 x i32> %svec, i32 %hs32, i32 %sl32
+  %sl_next = add nuw nsw i64 %sl, 1
+  %sl_more = icmp ult i64 %sl_next, 8
+  br i1 %sl_more, label %seed_loop, label %store_seed
+store_seed:
+  %sp = getelementptr inbounds [128 x <8 x i32>], ptr @g_sobol_dim_seed0, i64 0, i64 %blk
+  store <8 x i32> %svec_n, ptr %sp, align 32
+  br label %bit_loop
+bit_loop:
+  %b = phi i64 [ 0, %store_seed ], [ %b_next, %bit_store ]
+  %b_end = icmp uge i64 %b, 52
+  br i1 %b_end, label %blk_done, label %lane_loop
+lane_loop:
+  %ln = phi i64 [ 0, %bit_loop ], [ %ln_next, %lane_loop ]
+  %vec = phi <8 x i32> [ zeroinitializer, %bit_loop ], [ %vec_n, %lane_loop ]
+  %d = add nuw nsw i64 %base_d, %ln
+  %row = mul nuw nsw i64 %d, 52
+  %mi = add nuw nsw i64 %row, %b
+  %mp = getelementptr inbounds i32, ptr @g_sobol_matrices32, i64 %mi
+  %mv = load i32, ptr %mp, align 4
+  %mr = call i32 @llvm.bitreverse.i32(i32 %mv)
+  %ln32 = trunc i64 %ln to i32
+  %vec_n = insertelement <8 x i32> %vec, i32 %mr, i32 %ln32
+  %ln_next = add nuw nsw i64 %ln, 1
+  %ln_more = icmp ult i64 %ln_next, 8
+  br i1 %ln_more, label %lane_loop, label %bit_store
+bit_store:
+  %dp = getelementptr inbounds [128 x [52 x <8 x i32>]], ptr @g_sobol_matrices32_rev, i64 0, i64 %blk, i64 %b
+  store <8 x i32> %vec_n, ptr %dp, align 32
+  %b_next = add nuw nsw i64 %b, 1
+  br label %bit_loop
+blk_done:
+  %blk_next = add nuw nsw i64 %blk, 1
+  br label %blk_loop
+ret_ok:
+  ret void
+}
+
+define internal void @sobol_rev_ensure_init() nounwind noinline cold {
+entry:
+  br label %check
+check:
+  %r = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %done = icmp eq i32 %r, 2
+  br i1 %done, label %ret_ok, label %chk_busy
+chk_busy:
+  %busy = icmp eq i32 %r, 1
+  br i1 %busy, label %wait_yield, label %try_claim
+wait_yield:
+  call void @lml_thread_yield()
+  br label %check
+try_claim:
+  %cx = cmpxchg ptr @g_sobol_rev_state, i32 0, i32 1 acq_rel acquire, align 4
+  %won = extractvalue { i32, i1 } %cx, 1
+  br i1 %won, label %build, label %check
+build:
+  call void @sobol_rev_build_tables()
+  store atomic i32 2, ptr @g_sobol_rev_state release, align 4
+  br label %ret_ok
+ret_ok:
+  ret void
+}
+
+define dso_local void @pbrt_sobol_simd_init() nounwind {
+entry:
+  %r = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %ok = icmp eq i32 %r, 2
+  br i1 %ok, label %done, label %init
+init:
+  call void @sobol_rev_ensure_init()
+  br label %done
+done:
+  ret void
+}
+
+; Vectorized 8-wide FastOwen Laine-Karras mixing on already bit-reversed inputs
+define internal <8 x i32> @fast_owen_reversed8(<8 x i32> %r0, <8 x i32> %seeds) nounwind memory(none) alwaysinline {
+entry:
+  %t1 = mul <8 x i32> %r0, <i32 1025551850, i32 1025551850, i32 1025551850, i32 1025551850, i32 1025551850, i32 1025551850, i32 1025551850, i32 1025551850> ; 0x3d20adea
+  %v1 = xor <8 x i32> %r0, %t1
+  %v2 = add <8 x i32> %v1, %seeds
+  %sh = lshr <8 x i32> %seeds, <i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>
+  %m = or <8 x i32> %sh, <i32 1, i32 1, i32 1, i32 1, i32 1, i32 1, i32 1, i32 1>
+  %v3 = mul <8 x i32> %v2, %m
+  %t2 = mul <8 x i32> %v3, <i32 89287766, i32 89287766, i32 89287766, i32 89287766, i32 89287766, i32 89287766, i32 89287766, i32 89287766> ; 0x05526c56
+  %v4 = xor <8 x i32> %v3, %t2
+  %t3 = mul <8 x i32> %v4, <i32 1403136100, i32 1403136100, i32 1403136100, i32 1403136100, i32 1403136100, i32 1403136100, i32 1403136100, i32 1403136100> ; 0x53a22864
+  %v5 = xor <8 x i32> %v4, %t3
+  %res = call <8 x i32> @llvm.bitreverse.v8i32(<8 x i32> %v5)
+  ret <8 x i32> %res
+}
+
+; Core 8-wide SIMD Sobol evaluation (caller guarantees pbrt_sobol_simd_init() already ran)
+; Evaluates 8 consecutive dimensions [((dim_block & 127) * 8) .. +7] in parallel.
+define dso_local <8 x float> @pbrt_sobol_sample_block8_fast(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble) nounwind memory(read) {
+entry:
+  %a0 = and i64 %a_in, 4503599627370495 ; mask to 52 bits
+  %blk = and i32 %dim_block, 127        ; wrap into [0, 128) = dims [0, 1024)
+  %blk64 = zext nneg i32 %blk to i64
+  %mat_base = getelementptr inbounds [128 x [52 x <8 x i32>]], ptr @g_sobol_matrices32_rev, i64 0, i64 %blk64, i64 0
+  %az = icmp eq i64 %a0, 0
+  br i1 %az, label %gen_done, label %loop
+
+loop:
+  %a = phi i64 [ %a0, %entry ], [ %a1, %loop ]
+  %v = phi <8 x i32> [ zeroinitializer, %entry ], [ %v_n, %loop ]
+  %tz = call i64 @llvm.cttz.i64(i64 %a, i1 true)
+  %mp = getelementptr inbounds <8 x i32>, ptr %mat_base, i64 %tz
+  %mv = load <8 x i32>, ptr %mp, align 32
+  %v_n = xor <8 x i32> %v, %mv
+  %am1 = sub i64 %a, 1
+  %a1 = and i64 %a, %am1
+  %more = icmp ne i64 %a1, 0
+  br i1 %more, label %loop, label %gen_done
+
+gen_done:
+  %vg = phi <8 x i32> [ zeroinitializer, %entry ], [ %v_n, %loop ]
+  %scr = icmp ne i32 %do_scramble, 0
+  br i1 %scr, label %do_scr, label %do_raw
+
+do_scr:
+  %vs = call <8 x i32> @fast_owen_reversed8(<8 x i32> %vg, <8 x i32> %seeds)
+  br label %to_float
+
+do_raw:
+  %vr = call <8 x i32> @llvm.bitreverse.v8i32(<8 x i32> %vg)
+  br label %to_float
+
+to_float:
+  %vf = phi <8 x i32> [ %vs, %do_scr ], [ %vr, %do_raw ]
+  %f0 = uitofp <8 x i32> %vf to <8 x float>
+  %f = fmul <8 x float> %f0, <float 0x3DF0000000000000, float 0x3DF0000000000000, float 0x3DF0000000000000, float 0x3DF0000000000000, float 0x3DF0000000000000, float 0x3DF0000000000000, float 0x3DF0000000000000, float 0x3DF0000000000000>
+  %over = fcmp ogt <8 x float> %f, <float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000>
+  %res = select <8 x i1> %over, <8 x float> <float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000, float 0x3FEFFFFFE0000000>, <8 x float> %f
+  ret <8 x float> %res
+}
+
+; Standalone-safe 8-wide SIMD Sobol evaluation (lazy atomic table init)
+define dso_local <8 x float> @pbrt_sobol_sample_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble) nounwind {
+entry:
+  %ready = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %ok = icmp eq i32 %ready, 2
+  br i1 %ok, label %go, label %init
+init:
+  call void @sobol_rev_ensure_init()
+  br label %go
+go:
+  %r = tail call <8 x float> @pbrt_sobol_sample_block8_fast(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble)
+  ret <8 x float> %r
+}
+
+; Standalone-safe 8-wide SIMD Sobol using precomputed seed-0 dim hash cache
+define dso_local <8 x float> @pbrt_sobol_sample_block8_seed0(i64 %a_in, i32 %dim_block) nounwind {
+entry:
+  %ready = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %ok = icmp eq i32 %ready, 2
+  br i1 %ok, label %go, label %init
+init:
+  call void @sobol_rev_ensure_init()
+  br label %go
+go:
+  %blk = and i32 %dim_block, 127
+  %blk64 = zext nneg i32 %blk to i64
+  %sp = getelementptr inbounds [128 x <8 x i32>], ptr @g_sobol_dim_seed0, i64 0, i64 %blk64
+  %seeds = load <8 x i32>, ptr %sp, align 32
+  %r = tail call <8 x float> @pbrt_sobol_sample_block8_fast(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 1)
+  ret <8 x float> %r
 }
 
 ; PMJ02BN lookup: returns (x, y) in [0, 1)^2

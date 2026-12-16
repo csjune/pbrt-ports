@@ -65,7 +65,7 @@
   ptr, i32, i32, ptr
 }
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
 }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -173,8 +173,8 @@ declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %st
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare void @pbrt_light_sampler_free(ptr)
-declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, float, ptr)
-declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, i32)
+declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare ptr @pbrt_film_sensor_lut(ptr)
@@ -1746,7 +1746,7 @@ step_eval:
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %lid64
   call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %w_into_scene, i32 0, ptr %pp_inf, ptr %pd_inf)
   %lpdf = load float, ptr %pd_inf, align 4
-  %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, i32 %lid)
+  %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 %lid)
   %term = fmul float %lpdf, %pmf
   %sum_a = fadd float %sum, %term
   br label %step_next
@@ -2148,7 +2148,7 @@ eval_fin:
   %os = load i32, ptr %os_p, align 4
   call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %cp, %struct.Vec3f %ng, %struct.Vec3f %w, i32 %os, ptr %pp, ptr %pd)
   %ppos = load float, ptr %pp, align 4
-  %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, i32 %lid)
+  %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 %lid)
   %res = fmul float %ppos, %pmf
   ret float %res
 }
@@ -2847,7 +2847,7 @@ pick_light:
   br i1 %nol, label %ret0, label %do_samp
 do_samp:
   %u_ls = call float %fn_1d(ptr %samp_ctx)
-  %lid = call i32 @pbrt_light_sampler_sample(ptr %power_ls, %struct.Vec3f zeroinitializer, float %u_ls, ptr %p_l_a)
+  %lid = call i32 @pbrt_light_sampler_sample(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %l_ok0 = icmp sge i32 %lid, 0
   %l_ok1 = icmp slt i32 %lid, %n_lights
@@ -3544,7 +3544,7 @@ case_s1:
   br i1 %pt1_c, label %s1_pick, label %ret_zero
 s1_pick:
   %u_ls1 = call float %fn_1d(ptr %samp_ctx)
-  %lid1 = call i32 @pbrt_light_sampler_sample(ptr %power_ls, %struct.Vec3f zeroinitializer, float %u_ls1, ptr %p_l_a)
+  %lid1 = call i32 @pbrt_light_sampler_sample(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, float %u_ls1, ptr %p_l_a)
   %p_l1 = load float, ptr %p_l_a, align 4
   %nlights_p1 = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
   %n_lights1 = load i32, ptr %nlights_p1, align 4

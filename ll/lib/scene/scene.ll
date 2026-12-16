@@ -73,7 +73,7 @@
   ptr, i32, ptr,
   ptr, ptr, i32,
   ptr, ptr, ptr, ptr, i32,
-  ptr, ptr, i32
+  ptr, ptr, i32, i32
 }
 ; Scene auxiliary container stored in PbrtScene.accel_aux (field 42):
 ; (0:instances, 1:n_instances, 2:cap_instances, 3:protos (PbrtProto**), 4:n_protos, 5:cap_protos,

@@ -62,7 +62,7 @@
   ptr, i32, i32, ptr
 }
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
 }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -123,7 +123,7 @@ declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %st
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare void @pbrt_light_sampler_free(ptr)
-declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, float, ptr)
+declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare void @pbrt_film_alloc_splats(ptr)
@@ -1449,7 +1449,7 @@ start_lp:
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
 
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
-  %lid = call i32 @pbrt_light_sampler_sample(ptr %power_ls, %struct.Vec3f zeroinitializer, float %u_ls, ptr %p_l_a)
+  %lid = call i32 @pbrt_light_sampler_sample(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %l_ok0 = icmp sge i32 %lid, 0
   %l_ok0b = icmp slt i32 %lid, %n_lights

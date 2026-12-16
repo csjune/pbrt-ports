@@ -59,7 +59,7 @@
   ptr, i32, i32, ptr
 }
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
 }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -67,6 +67,15 @@
   float, i32, i32, i32, i32, i32, i32
 }
 %struct.BSDFSample = type { <4 x float>, %struct.Vec3f, float, i32, float }
+%struct.Frame = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
+%struct.TrowbridgeReitz = type { float, float }
+%struct.PbrtPreparedBSDF = type {
+  i32, i32, float, float,
+  %struct.Frame, %struct.Vec3f,
+  %struct.TrowbridgeReitz, %struct.TrowbridgeReitz,
+  <4 x float>, <4 x float>, <4 x float>,
+  ptr
+}
 %struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
 %struct.PbrtCamMinDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PathRenderCtx = type { ptr, i32, float, %struct.PbrtCamMinDiff }
@@ -105,6 +114,10 @@ declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, <4 x float>, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, <4 x float>, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, <4 x float>, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
+declare i32 @pbrt_bsdf_prepare(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, <4 x float>, %struct.Vec3f, <4 x float>, i32, ptr)
+declare <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, ptr)
+declare float @pbrt_bsdf_prepared_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
 declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare <4 x float> @pbrt_si_compute_uv_diffs_primary(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr) memory(read)
@@ -114,8 +127,8 @@ declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x f
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
-declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, float, ptr)
-declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, i32)
+declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare ptr @pbrt_film_sensor_lut(ptr)
@@ -303,7 +316,7 @@ sss_eval_exit:
 sss_nee_sample:
   %u_ls2 = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l22 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %lid2 = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %pi_p, float %u_ls2, ptr %p_l_a)
+  %lid2 = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %pi_p, %struct.Vec3f %pi_ns, float %u_ls2, ptr %p_l_a)
   %p_l2 = load float, ptr %p_l_a, align 4
   %l2_ok0 = icmp sge i32 %lid2, 0
   %l2_ok1 = icmp slt i32 %lid2, %n_lights
@@ -439,6 +452,7 @@ ret_fail_sss:
 define internal <4 x float> @path_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md) nounwind {
 entry:
   %si = alloca %struct.SurfaceInteraction, align 16
+  %prep_bsdf = alloca %struct.PbrtPreparedBSDF, align 16
   %sss_out = alloca %struct.PathSssOut, align 16
   %p_l_a = alloca float, align 4
   %stmax_a = alloca float, align 4
@@ -544,7 +558,7 @@ inf_w:
   %no_mis_i = or i1 %d0_i, %sp_i
   br i1 %no_mis_i, label %inf_add, label %inf_mis
 inf_mis:
-  %pl_i = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, i32 %ilid)
+  %pl_i = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, i32 %ilid)
   %lpdf_i = call float @pbrt_light_pdf_li(ptr %ilt, %struct.Vec3f %prev_p, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, %struct.Vec3f %rd, i32 1)
   %pdfl_i = fmul contract nsz float %pl_i, %lpdf_i
   %w_i = call float @power_heuristic(float %prev_pdf, float %pdfl_i)
@@ -602,7 +616,7 @@ al_w:
   %no_mis_a = or i1 %d0_a, %sp_a
   br i1 %no_mis_a, label %al_add, label %al_mis
 al_mis:
-  %pl_a = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, i32 %al_id)
+  %pl_a = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, i32 %al_id)
   %lpdf_a = call float @pbrt_light_pdf_li(ptr %alt, %struct.Vec3f %prev_p, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %rd, i32 1)
   %pdfl_a = fmul contract nsz float %pl_a, %lpdf_a
   %w_a = call float @power_heuristic(float %prev_pdf, float %pdfl_a)
@@ -745,12 +759,26 @@ after_delta_chk:
   %is_delta_i = phi i32 [ %id_sss, %chk_delta_sss ], [ %id_std, %chk_delta_std ]
   %not_delta = icmp eq i32 %is_delta_i, 0
   %do_nee = and i1 %has_lights, %not_delta
+  ; LL3: Prepare BSDF shading state once per surface hit when reused across NEE/sample/MIS PDF
+  %is_cd_p = icmp eq i32 %mk_chk, 4
+  %is_cc_p = icmp eq i32 %mk_chk, 5
+  %is_coat_p = or i1 %is_cd_p, %is_cc_p
+  %want_prep0 = or i1 %do_nee, %is_coat_p
+  %not_sss_p = xor i1 %is_sss, true
+  %try_prep = and i1 %want_prep0, %not_sss_p
+  br i1 %try_prep, label %do_prep_bsdf, label %after_prep_bsdf
+do_prep_bsdf:
+  %prep_ok_i = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, <4 x float> %uv_diffs, %struct.Vec3f %si_wo, <4 x float> %lams, i32 %do_reg, ptr %prep_bsdf)
+  %prep_ok = icmp ne i32 %prep_ok_i, 0
+  br label %after_prep_bsdf
+after_prep_bsdf:
+  %is_prep = phi i1 [ false, %after_delta_chk ], [ %prep_ok, %do_prep_bsdf ]
   br i1 %do_nee, label %nee_sample, label %after_nee
 
 nee_sample:
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %si_p, float %u_ls, ptr %p_l_a)
+  %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %si_p, %struct.Vec3f %si_ns, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %lid_ok0 = icmp sge i32 %lid, 0
   %lid_ok1 = icmp slt i32 %lid, %n_lights
@@ -794,10 +822,15 @@ nee_f_sss:
   %f_nee_s = call <4 x float> @pbrt_dielectric_f_and_pdf_world_reg(ptr %mp_chk, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, i32 0, float %lam0, i32 %do_reg, ptr %nee_bpdf_a)
   br label %nee_f_done
 nee_f_std:
+  br i1 %is_prep, label %nee_f_prep, label %nee_f_unprep
+nee_f_prep:
+  %f_nee_p = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep_bsdf, %struct.Vec3f %si_ns, %struct.Vec3f %ls_wi, <4 x float> %lams, i32 0, ptr %nee_bpdf_a)
+  br label %nee_f_done
+nee_f_unprep:
   %f_nee_d = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, <4 x float> %uv_diffs, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, <4 x float> %lams, i32 0, i32 %do_reg, ptr %nee_bpdf_a)
   br label %nee_f_done
 nee_f_done:
-  %f_nee = phi <4 x float> [ %f_nee_s, %nee_f_sss ], [ %f_nee_d, %nee_f_std ]
+  %f_nee = phi <4 x float> [ %f_nee_s, %nee_f_sss ], [ %f_nee_p, %nee_f_prep ], [ %f_nee_d, %nee_f_unprep ]
   %cos_n = call float @pbrt_vec3_abs_dot(%struct.Vec3f %ls_wi, %struct.Vec3f %si_ns)
   %vcos_n = call <4 x float> @splat4(float %cos_n)
   %fcos = fmul contract nsz <4 x float> %f_nee, %vcos_n
@@ -833,10 +866,15 @@ nee_mis:
   %need_def_e = call i1 @llvm.expect.i1(i1 %need_def_p, i1 false)
   br i1 %need_def_e, label %nee_mis_def, label %nee_mis_calc
 nee_mis_def:
+  br i1 %is_prep, label %nee_mis_def_prep, label %nee_mis_def_unprep
+nee_mis_def_prep:
+  %bpdf_fb_p = call float @pbrt_bsdf_prepared_pdf(ptr %prep_bsdf, %struct.Vec3f %si_ns, %struct.Vec3f %ls_wi, <4 x float> %lams)
+  br label %nee_mis_calc
+nee_mis_def_unprep:
   %bpdf_fb = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, <4 x float> %uv_diffs, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, <4 x float> %lams, i32 %do_reg)
   br label %nee_mis_calc
 nee_mis_calc:
-  %bpdf_n = phi float [ %bpdf_0, %nee_mis ], [ %bpdf_fb, %nee_mis_def ]
+  %bpdf_n = phi float [ %bpdf_0, %nee_mis ], [ %bpdf_fb_p, %nee_mis_def_prep ], [ %bpdf_fb, %nee_mis_def_unprep ]
   %wn_m = call float @power_heuristic(float %p_light, float %bpdf_n)
   br label %nee_add
 nee_add:
@@ -850,7 +888,7 @@ nee_add:
   br label %after_nee
 
 after_nee:
-  %L_after_nee = phi <4 x float> [ %L_after_emit, %after_delta_chk ], [ %L_after_emit, %nee_sample ], [ %L_after_emit, %nee_go ], [ %L_after_emit, %nee_bsdf ], [ %L_after_emit, %nee_f_done ], [ %L_after_emit, %nee_vis_join ], [ %L_nee, %nee_add ]
+  %L_after_nee = phi <4 x float> [ %L_after_emit, %after_prep_bsdf ], [ %L_after_emit, %nee_sample ], [ %L_after_emit, %nee_go ], [ %L_after_emit, %nee_bsdf ], [ %L_after_emit, %nee_f_done ], [ %L_after_emit, %nee_vis_join ], [ %L_nee, %nee_add ]
 
   ; --- BSDF Bounce ---
   %uc = call float @pbrt_sampler_get_1d(ptr %samp)
@@ -860,10 +898,15 @@ bs_samp_sss:
   %bs_s = call %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr %mp_chk, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, i32 0, float %lam0, i32 %do_reg)
   br label %bs_samp_done
 bs_samp_std:
+  br i1 %is_prep, label %bs_samp_prep, label %bs_samp_unprep
+bs_samp_prep:
+  %bs_p = call %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr %prep_bsdf, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0)
+  br label %bs_samp_done
+bs_samp_unprep:
   %bs_d = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, <4 x float> %uv_diffs, %struct.Vec3f %si_wo, float %uc, %struct.Vec2f %u_bs, <4 x float> %lams, i32 0, i32 %do_reg)
   br label %bs_samp_done
 bs_samp_done:
-  %bs = phi %struct.BSDFSample [ %bs_s, %bs_samp_sss ], [ %bs_d, %bs_samp_std ]
+  %bs = phi %struct.BSDFSample [ %bs_s, %bs_samp_sss ], [ %bs_p, %bs_samp_prep ], [ %bs_d, %bs_samp_unprep ]
   %bs_f = extractvalue %struct.BSDFSample %bs, 0
   %bs_wi = extractvalue %struct.BSDFSample %bs, 1
   %bs_pdf = extractvalue %struct.BSDFSample %bs, 2
@@ -905,10 +948,15 @@ update_path:
   %is_prop_e = call i1 @llvm.expect.i1(i1 %is_prop, i1 false)
   br i1 %is_prop_e, label %recomp_pdf, label %after_mis_pdf
 recomp_pdf:
+  br i1 %is_prep, label %recomp_pdf_prep, label %recomp_pdf_unprep
+recomp_pdf_prep:
+  %pdf_mis_pp = call float @pbrt_bsdf_prepared_pdf(ptr %prep_bsdf, %struct.Vec3f %si_ns, %struct.Vec3f %bs_wi, <4 x float> %lams)
+  br label %after_mis_pdf
+recomp_pdf_unprep:
   %pdf_mis_p = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dpdu, %struct.Vec2f %si_uv, <4 x float> %uv_diffs, %struct.Vec3f %si_wo, %struct.Vec3f %bs_wi, <4 x float> %lams, i32 %do_reg)
   br label %after_mis_pdf
 after_mis_pdf:
-  %mis_pdf_b = phi float [ %bs_pdf, %update_path ], [ %pdf_mis_p, %recomp_pdf ]
+  %mis_pdf_b = phi float [ %bs_pdf, %update_path ], [ %pdf_mis_pp, %recomp_pdf_prep ], [ %pdf_mis_p, %recomp_pdf_unprep ]
   %do_sss = and i1 %is_sss, %is_tr
   %do_sss_e = call i1 @llvm.expect.i1(i1 %do_sss, i1 false)
   br i1 %do_sss_e, label %sss_call, label %pre_rr

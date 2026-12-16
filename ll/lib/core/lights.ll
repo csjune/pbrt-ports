@@ -52,16 +52,35 @@
 ; 0:L, 1:wi, 2:pdf, 3:p_light, 4:is_delta, 5:valid
 %struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
 
-; LightBVH node (32 bytes exact, 2 nodes/CL, shl 5 indexing, single 16B SIMD load of {cx,cy,cz,d2_min}):
-; 0:ctr_d2m (<4 x float>: x=cx, y=cy, z=cz, w=d2_min), 1:phi, 2:left_or_light, 3:right_or_neg1 (if < 0 -> leaf), 4:pad
-%struct.LightBVHNode = type { <4 x float>, float, i32, i32, i32 }
+; Precomputed 2-wide SIMD LightBVH sibling pair (128 bytes exact = 2 cache lines, 64B aligned):
+; Cache Line 0 (64B): geometry + normalized emission cone axis for child 0 (lane 0) & child 1 (lane 1)
+;   0:cx, 1:cy, 2:cz, 3:rad2, 4:radius, 5:wx, 6:wy, 7:wz
+; Cache Line 1 (64B): cone cosines, power, two-sided flag, and child refs
+;   8:cos_o, 9:sin_o, 10:cos_e, 11:phi, 12:two_sided,
+;   13:c0_child (< 0 => leaf ~light_id, >= 0 => child pair idx),
+;   14:c1_child (< 0 => leaf ~light_id, >= 0 => child pair idx),
+;   15:pad ([4 x i32])
+%struct.LightSiblingPair = type {
+  <2 x float>, <2 x float>, <2 x float>, <2 x float>,
+  <2 x float>, <2 x float>, <2 x float>, <2 x float>,
+  <2 x float>, <2 x float>, <2 x float>, <2 x float>,
+  <2 x float>, i32, i32, [4 x i32]
+}
+
+; Heap-allocated LightBVH payload stored behind PbrtLightSampler field 4 (preserves PbrtLightSampler ABI):
+; 0:pairs (64B-aligned LightSiblingPair*), 1:pairs_raw (for lml_free), 2:n_pairs, 3:single_light_id (>=0 if 1-leaf tree else -1)
+%struct.LightBVHData = type { ptr, ptr, i32, i32 }
+
+; Exact upstream DirectionCone & LightBounds (build-time)
+%struct.DirectionCone = type { %struct.Vec3f, float }
+%struct.LightBounds = type { %struct.Bounds3f, %struct.Vec3f, float, float, float, i32 }
 
 ; 0:kind (0=Uniform,1=Power,2=BVH), 1:n_lights, 2:lights_ptr,
 ; 3:power_dist (%struct.PiecewiseConstant1D),
-; 4:bvh_nodes (LightBVHNode*), 5:n_bvh_nodes,
+; 4:bvh_data (LightBVHData*), 5:n_bvh_pairs,
 ; 6:inf_indices (i32*), 7:n_inf,
 ; 8:bit_trails (i64* per light_id), 9:trail_depths (i32* per light_id),
-; 10:is_inf_flag (i32* per light_id)
+; 10:is_inf_flag (i32* per light_id; 0=BVH, 1=infinite, 2=zero-power/absent)
 %struct.PbrtLightSampler = type {
   i32, i32, ptr, %struct.PiecewiseConstant1D,
   ptr, i32, ptr, i32, ptr, ptr, ptr
@@ -81,11 +100,17 @@ declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare i32 @lml_parallel_num_threads()
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @llvm.fabs.f32(float)
+declare <2 x float> @llvm.fabs.v2f32(<2 x float>)
 declare float @llvm.sqrt.f32(float)
+declare <2 x float> @llvm.sqrt.v2f32(<2 x float>)
+declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare float @llvm.fmuladd.f32(float, float, float)
+declare <2 x float> @llvm.fmuladd.v2f32(<2 x float>, <2 x float>, <2 x float>)
 declare float @llvm.copysign.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
+declare <2 x float> @llvm.minnum.v2f32(<2 x float>, <2 x float>)
+declare <2 x float> @llvm.maxnum.v2f32(<2 x float>, <2 x float>)
 declare <4 x float> @llvm.minnum.v4f32(<4 x float>, <4 x float>)
 declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
 declare <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float>)
@@ -94,6 +119,10 @@ declare float @llvm.floor.f32(float)
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
+declare float @pbrt_safe_acosf(float) nounwind memory(none)
+declare float @lml_cosf(float) nounwind memory(none)
+declare float @lml_sinf(float) nounwind memory(none)
+declare float @lml_next_float_down(float) nounwind memory(none)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
@@ -106,9 +135,12 @@ declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len(%struct.Vec3f)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_angle_between(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_empty()
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
+declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
 declare i32 @pbrt_bounds3_max_dim(%struct.Bounds3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 
@@ -3432,10 +3464,10 @@ ret0:
 }
 
 ; ============================================================================
-; LightSampler (Uniform, Power, and Binary Spatial LightBVH)
+; LightSampler (Uniform, Power, and Exact Full-Importance LightBVH)
 ; ============================================================================
 
-%struct.LBPrim = type { i32, %struct.Vec3f, %struct.Bounds3f, float }
+%struct.LBPrim = type { i32, %struct.LightBounds }
 
 define internal float @lb_axis(%struct.Vec3f %v, i32 %ax) nounwind memory(none) alwaysinline {
 entry:
@@ -3449,60 +3481,750 @@ entry:
   ret float %r
 }
 
-define internal i32 @lbvh_build_rec(ptr %prims, i32 %s, i32 %e, ptr %nodes, ptr %ncnt, ptr %trails, ptr %depths, i64 %trail, i32 %depth) nounwind {
+define internal %struct.Vec3f @lb_load_v3(ptr noalias readonly captures(none) %arr, i32 %vi) nounwind memory(argmem: read) alwaysinline {
 entry:
-  %my = load i32, ptr %ncnt, align 4
-  %my1 = add i32 %my, 1
-  store i32 %my1, ptr %ncnt, align 4
-  %my64 = sext i32 %my to i64
-  %np = getelementptr %struct.LightBVHNode, ptr %nodes, i64 %my64
+  %v64 = sext i32 %vi to i64
+  %o0 = mul nsw i64 %v64, 3
+  %o1 = add nsw i64 %o0, 1
+  %o2 = add nsw i64 %o0, 2
+  %p0 = getelementptr inbounds float, ptr %arr, i64 %o0
+  %p1 = getelementptr inbounds float, ptr %arr, i64 %o1
+  %p2 = getelementptr inbounds float, ptr %arr, i64 %o2
+  %x = load float, ptr %p0, align 4
+  %y = load float, ptr %p1, align 4
+  %z = load float, ptr %p2, align 4
+  %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
+  ret %struct.Vec3f %r
+}
+
+define internal %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
+entry:
+  %l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %v)
+  %ok = fcmp ogt float %l2, 0.0
+  %l2_s = select i1 %ok, float %l2, float 1.0
+  %len = call float @llvm.sqrt.f32(float %l2_s)
+  %inv = fdiv float 1.0, %len
+  %vn = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v, float %inv)
+  %z1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %res = select i1 %ok, %struct.Vec3f %vn, %struct.Vec3f %z1
+  ret %struct.Vec3f %res
+}
+
+define internal float @lb_rgb_max(%struct.Vec3f %rgb) nounwind memory(none) alwaysinline {
+entry:
+  %r0 = extractvalue %struct.Vec3f %rgb, 0
+  %g0 = extractvalue %struct.Vec3f %rgb, 1
+  %b0 = extractvalue %struct.Vec3f %rgb, 2
+  %r = call float @fmax_z(float %r0, float 0.0)
+  %g = call float @fmax_z(float %g0, float 0.0)
+  %b = call float @fmax_z(float %b0, float 0.0)
+  %m0 = call float @fmax_z(float %r, float %g)
+  %m = call float @fmax_z(float %m0, float %b)
+  ret float %m
+}
+
+; Exact pbrt-v4 DirectionCone::Union
+define internal %struct.DirectionCone @lb_dir_cone_union(%struct.DirectionCone %a, %struct.DirectionCone %b) nounwind memory(none) {
+entry:
+  %ca = extractvalue %struct.DirectionCone %a, 1
+  %cb = extractvalue %struct.DirectionCone %b, 1
+  %a_emp = fcmp oeq float %ca, 0x7FF0000000000000
+  br i1 %a_emp, label %ret_b, label %chk_b
+chk_b:
+  %b_emp = fcmp oeq float %cb, 0x7FF0000000000000
+  br i1 %b_emp, label %ret_a, label %merge
+ret_a:
+  ret %struct.DirectionCone %a
+ret_b:
+  ret %struct.DirectionCone %b
+merge:
+  %wa = extractvalue %struct.DirectionCone %a, 0
+  %wb = extractvalue %struct.DirectionCone %b, 0
+  %ta = call float @pbrt_safe_acosf(float %ca)
+  %tb = call float @pbrt_safe_acosf(float %cb)
+  %td = call float @pbrt_angle_between(%struct.Vec3f %wa, %struct.Vec3f %wb)
+  %td_b = fadd float %td, %tb
+  %mb = call float @llvm.minnum.f32(float %td_b, float 0x400921FB60000000) ; pi
+  %in_a = fcmp ole float %mb, %ta
+  br i1 %in_a, label %ret_a, label %chk_in_b
+chk_in_b:
+  %td_a = fadd float %td, %ta
+  %ma = call float @llvm.minnum.f32(float %td_a, float 0x400921FB60000000) ; pi
+  %in_b = fcmp ole float %ma, %tb
+  br i1 %in_b, label %ret_b, label %calc_cone
+calc_cone:
+  %ts0 = fadd float %ta, %td
+  %ts1 = fadd float %ts0, %tb
+  %to = fmul float %ts1, 0.5
+  %full = fcmp oge float %to, 0x400921FB60000000 ; >= pi
+  br i1 %full, label %ret_sphere, label %rot_axis
+rot_axis:
+  %wr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %wa, %struct.Vec3f %wb)
+  %wrl2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %wr)
+  %wr_z = fcmp ule float %wrl2, 0.0
+  br i1 %wr_z, label %ret_sphere, label %do_rot
+do_rot:
+  ; Rodrigues rotation of unit vector wa around unit axis u = normalize(wa x wb) by theta_r = to - ta
+  ; Since dot(u, wa) == 0: w = wa * cos(theta_r) + (u x wa) * sin(theta_r)
+  %tr = fsub float %to, %ta
+  %wrl = call float @llvm.sqrt.f32(float %wrl2)
+  %inv_wrl = fdiv float 1.0, %wrl
+  %u = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wr, float %inv_wrl)
+  %vp = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %u, %struct.Vec3f %wa)
+  %cr = call float @lml_cosf(float %tr)
+  %sr = call float @lml_sinf(float %tr)
+  %w0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wa, float %cr)
+  %w1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %vp, float %sr)
+  %w_raw = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %w0, %struct.Vec3f %w1)
+  %w_fin = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %w_raw)
+  %co0 = call float @lml_cosf(float %to)
+  %co = call float @pbrt_clampf(float %co0, float -1.0, float 1.0)
+  %r0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %w_fin, 0
+  %r1 = insertvalue %struct.DirectionCone %r0, float %co, 1
+  ret %struct.DirectionCone %r1
+ret_sphere:
+  %z1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %s0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %z1, 0
+  %s1 = insertvalue %struct.DirectionCone %s0, float -1.0, 1
+  ret %struct.DirectionCone %s1
+}
+
+define internal %struct.LightBounds @lb_empty() nounwind memory(none) alwaysinline {
+entry:
+  %be = call %struct.Bounds3f @pbrt_bounds3_empty()
+  %z1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %r0 = insertvalue %struct.LightBounds poison, %struct.Bounds3f %be, 0
+  %r1 = insertvalue %struct.LightBounds %r0, %struct.Vec3f %z1, 1
+  %r2 = insertvalue %struct.LightBounds %r1, float 0.0, 2
+  %r3 = insertvalue %struct.LightBounds %r2, float 1.0, 3
+  %r4 = insertvalue %struct.LightBounds %r3, float 0.0, 4
+  %r5 = insertvalue %struct.LightBounds %r4, i32 0, 5
+  ret %struct.LightBounds %r5
+}
+
+define internal %struct.LightBounds @lb_union(%struct.LightBounds %a, %struct.LightBounds %b) nounwind memory(none) {
+entry:
+  %pa = extractvalue %struct.LightBounds %a, 2
+  %pb = extractvalue %struct.LightBounds %b, 2
+  %az = fcmp ule float %pa, 0.0
+  br i1 %az, label %ret_b, label %chk_b
+chk_b:
+  %bz = fcmp ule float %pb, 0.0
+  br i1 %bz, label %ret_a, label %do_union
+ret_a:
+  ret %struct.LightBounds %a
+ret_b:
+  ret %struct.LightBounds %b
+do_union:
+  %ba = extractvalue %struct.LightBounds %a, 0
+  %wa = extractvalue %struct.LightBounds %a, 1
+  %coa = extractvalue %struct.LightBounds %a, 3
+  %cea = extractvalue %struct.LightBounds %a, 4
+  %tsa = extractvalue %struct.LightBounds %a, 5
+  %bb = extractvalue %struct.LightBounds %b, 0
+  %wb = extractvalue %struct.LightBounds %b, 1
+  %cob = extractvalue %struct.LightBounds %b, 3
+  %ceb = extractvalue %struct.LightBounds %b, 4
+  %tsb = extractvalue %struct.LightBounds %b, 5
+  %ca0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %wa, 0
+  %ca = insertvalue %struct.DirectionCone %ca0, float %coa, 1
+  %cb0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %wb, 0
+  %cb = insertvalue %struct.DirectionCone %cb0, float %cob, 1
+  %cone = call %struct.DirectionCone @lb_dir_cone_union(%struct.DirectionCone %ca, %struct.DirectionCone %cb)
+  %cw = extractvalue %struct.DirectionCone %cone, 0
+  %cco = extractvalue %struct.DirectionCone %cone, 1
+  %bu = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %ba, %struct.Bounds3f %bb)
+  %phi = fadd float %pa, %pb
+  %ce = call float @llvm.minnum.f32(float %cea, float %ceb)
+  %ts = or i32 %tsa, %tsb
+  %r0 = insertvalue %struct.LightBounds poison, %struct.Bounds3f %bu, 0
+  %r1 = insertvalue %struct.LightBounds %r0, %struct.Vec3f %cw, 1
+  %r2 = insertvalue %struct.LightBounds %r1, float %phi, 2
+  %r3 = insertvalue %struct.LightBounds %r2, float %cco, 3
+  %r4 = insertvalue %struct.LightBounds %r3, float %ce, 4
+  %r5 = insertvalue %struct.LightBounds %r4, i32 %ts, 5
+  ret %struct.LightBounds %r5
+}
+
+define internal %struct.Vec3f @lb_centroid(%struct.Bounds3f %b) nounwind memory(none) alwaysinline {
+entry:
+  %mn = extractvalue %struct.Bounds3f %b, 0
+  %mx = extractvalue %struct.Bounds3f %b, 1
+  %s = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %mn, %struct.Vec3f %mx)
+  %c = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %s, float 0.5)
+  ret %struct.Vec3f %c
+}
+
+; Exact upstream pbrt-v4 BVHLightSampler::EvaluateCost
+define internal float @lb_eval_cost(%struct.LightBounds %b, %struct.Bounds3f %pbounds, i32 %dim) nounwind memory(none) {
+entry:
+  %phi = extractvalue %struct.LightBounds %b, 2
+  %pz = fcmp ule float %phi, 0.0
+  br i1 %pz, label %ret0, label %eval
+ret0:
+  ret float 0.0
+eval:
+  %box = extractvalue %struct.LightBounds %b, 0
+  %co = extractvalue %struct.LightBounds %b, 3
+  %ce = extractvalue %struct.LightBounds %b, 4
+  %to = call float @pbrt_safe_acosf(float %co)
+  %te = call float @pbrt_safe_acosf(float %ce)
+  %tote = fadd float %to, %te
+  %tw = call float @llvm.minnum.f32(float %tote, float 0x400921FB60000000) ; pi
+  %co2 = fmul float %co, %co
+  %omco2 = fsub float 1.0, %co2
+  %so = call float @lml_safe_sqrtf(float %omco2)
+  %omco = fsub float 1.0, %co
+  %m0 = fmul float 0x401921FB60000000, %omco ; 2*pi*(1 - cosTheta_o)
+  %tw2 = fmul float 2.0, %tw
+  %ang = fsub float %to, %tw2
+  %c_ang = call float @lml_cosf(float %ang)
+  %t1a = fmul float %tw2, %so
+  %t1b = fsub float %t1a, %c_ang
+  %to2 = fmul float 2.0, %to
+  %t1c = fmul float %to2, %so
+  %t1d = fsub float %t1b, %t1c
+  %t1e = fadd float %t1d, %co
+  %m1 = fmul float 0x3FF921FB60000000, %t1e ; (pi/2) * (...)
+  %mw = fadd float %m0, %m1
+  %pmn = extractvalue %struct.Bounds3f %pbounds, 0
+  %pmx = extractvalue %struct.Bounds3f %pbounds, 1
+  %diag = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pmx, %struct.Vec3f %pmn)
+  %dx = extractvalue %struct.Vec3f %diag, 0
+  %dy = extractvalue %struct.Vec3f %diag, 1
+  %dz = extractvalue %struct.Vec3f %diag, 2
+  %md0 = call float @fmax_z(float %dx, float %dy)
+  %md = call float @fmax_z(float %md0, float %dz)
+  %dd = call float @lb_axis(%struct.Vec3f %diag, i32 %dim)
+  %dd_pos = fcmp ogt float %dd, 0.0
+  %kr_r = fdiv float %md, %dd
+  %kr = select i1 %dd_pos, float %kr_r, float 1.0
+  %sa = call float @pbrt_bounds3_surface_area(%struct.Bounds3f %box)
+  %c0 = fmul float %phi, %mw
+  %c1 = fmul float %c0, %kr
+  %cost = fmul float %c1, %sa
+  ret float %cost
+}
+
+; Populate one 128B 2-wide SIMD LightSiblingPair from exact child LightBounds (precomputed once at build time)
+define internal void @lb_fill_sibling_pair(ptr noalias writeonly captures(none) %pair, %struct.LightBounds %lb0, %struct.LightBounds %lb1, i32 %c0, i32 %c1) nounwind {
+entry:
+  ; Decode child 0 (guard phi <= 0 -> zeroed safe constants)
+  %p0_raw = extractvalue %struct.LightBounds %lb0, 2
+  %ok0 = fcmp ogt float %p0_raw, 0.0
+  %b0 = extractvalue %struct.LightBounds %lb0, 0
+  %mn0 = extractvalue %struct.Bounds3f %b0, 0
+  %mx0 = extractvalue %struct.Bounds3f %b0, 1
+  %sum0 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %mn0, %struct.Vec3f %mx0)
+  %ctr0_r = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum0, float 0.5)
+  %dif0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mx0, %struct.Vec3f %mn0)
+  %hlf0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dif0, float 0.5)
+  %r2_0r = call float @pbrt_vec3_len_sq(%struct.Vec3f %hlf0)
+  %r2_0p = call float @fmax_z(float %r2_0r, float 0.0)
+  %rad0_r = call float @llvm.sqrt.f32(float %r2_0p)
+  %w0_in = extractvalue %struct.LightBounds %lb0, 1
+  %w0_r = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %w0_in)
+  %co0_in = extractvalue %struct.LightBounds %lb0, 3
+  %co0_r = call float @pbrt_clampf(float %co0_in, float -1.0, float 1.0)
+  %co0_sq = fmul float %co0_r, %co0_r
+  %so0_a = fsub float 1.0, %co0_sq
+  %so0_r = call float @lml_safe_sqrtf(float %so0_a)
+  %ce0_in = extractvalue %struct.LightBounds %lb0, 4
+  %ce0_r = call float @pbrt_clampf(float %ce0_in, float -1.0, float 1.0)
+  %ts0_i = extractvalue %struct.LightBounds %lb0, 5
+  %ts0_b = icmp ne i32 %ts0_i, 0
+  %ts0_r = select i1 %ts0_b, float 1.0, float 0.0
+
+  %z3 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %uz = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %ctr0 = select i1 %ok0, %struct.Vec3f %ctr0_r, %struct.Vec3f %z3
+  %r2_0 = select i1 %ok0, float %r2_0p, float 0.0
+  %rad0 = select i1 %ok0, float %rad0_r, float 0.0
+  %w0 = select i1 %ok0, %struct.Vec3f %w0_r, %struct.Vec3f %uz
+  %co0 = select i1 %ok0, float %co0_r, float 1.0
+  %so0 = select i1 %ok0, float %so0_r, float 0.0
+  %ce0 = select i1 %ok0, float %ce0_r, float 0.0
+  %phi0 = select i1 %ok0, float %p0_raw, float 0.0
+  %ts0 = select i1 %ok0, float %ts0_r, float 0.0
+
+  ; Decode child 1 (guard phi <= 0 -> zeroed safe constants)
+  %p1_raw = extractvalue %struct.LightBounds %lb1, 2
+  %ok1 = fcmp ogt float %p1_raw, 0.0
+  %b1 = extractvalue %struct.LightBounds %lb1, 0
+  %mn1 = extractvalue %struct.Bounds3f %b1, 0
+  %mx1 = extractvalue %struct.Bounds3f %b1, 1
+  %sum1 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %mn1, %struct.Vec3f %mx1)
+  %ctr1_r = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum1, float 0.5)
+  %dif1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %mx1, %struct.Vec3f %mn1)
+  %hlf1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dif1, float 0.5)
+  %r2_1r = call float @pbrt_vec3_len_sq(%struct.Vec3f %hlf1)
+  %r2_1p = call float @fmax_z(float %r2_1r, float 0.0)
+  %rad1_r = call float @llvm.sqrt.f32(float %r2_1p)
+  %w1_in = extractvalue %struct.LightBounds %lb1, 1
+  %w1_r = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %w1_in)
+  %co1_in = extractvalue %struct.LightBounds %lb1, 3
+  %co1_r = call float @pbrt_clampf(float %co1_in, float -1.0, float 1.0)
+  %co1_sq = fmul float %co1_r, %co1_r
+  %so1_a = fsub float 1.0, %co1_sq
+  %so1_r = call float @lml_safe_sqrtf(float %so1_a)
+  %ce1_in = extractvalue %struct.LightBounds %lb1, 4
+  %ce1_r = call float @pbrt_clampf(float %ce1_in, float -1.0, float 1.0)
+  %ts1_i = extractvalue %struct.LightBounds %lb1, 5
+  %ts1_b = icmp ne i32 %ts1_i, 0
+  %ts1_r = select i1 %ts1_b, float 1.0, float 0.0
+
+  %ctr1 = select i1 %ok1, %struct.Vec3f %ctr1_r, %struct.Vec3f %z3
+  %r2_1 = select i1 %ok1, float %r2_1p, float 0.0
+  %rad1 = select i1 %ok1, float %rad1_r, float 0.0
+  %w1 = select i1 %ok1, %struct.Vec3f %w1_r, %struct.Vec3f %uz
+  %co1 = select i1 %ok1, float %co1_r, float 1.0
+  %so1 = select i1 %ok1, float %so1_r, float 0.0
+  %ce1 = select i1 %ok1, float %ce1_r, float 0.0
+  %phi1 = select i1 %ok1, float %p1_raw, float 0.0
+  %ts1 = select i1 %ok1, float %ts1_r, float 0.0
+
+  ; Pack into 2-wide <2 x float> fields
+  %cx0 = extractvalue %struct.Vec3f %ctr0, 0
+  %cy0 = extractvalue %struct.Vec3f %ctr0, 1
+  %cz0 = extractvalue %struct.Vec3f %ctr0, 2
+  %cx1 = extractvalue %struct.Vec3f %ctr1, 0
+  %cy1 = extractvalue %struct.Vec3f %ctr1, 1
+  %cz1 = extractvalue %struct.Vec3f %ctr1, 2
+  %wx0 = extractvalue %struct.Vec3f %w0, 0
+  %wy0 = extractvalue %struct.Vec3f %w0, 1
+  %wz0 = extractvalue %struct.Vec3f %w0, 2
+  %wx1 = extractvalue %struct.Vec3f %w1, 0
+  %wy1 = extractvalue %struct.Vec3f %w1, 1
+  %wz1 = extractvalue %struct.Vec3f %w1, 2
+
+  %vcx0 = insertelement <2 x float> poison, float %cx0, i32 0
+  %vcx = insertelement <2 x float> %vcx0, float %cx1, i32 1
+  %vcy0 = insertelement <2 x float> poison, float %cy0, i32 0
+  %vcy = insertelement <2 x float> %vcy0, float %cy1, i32 1
+  %vcz0 = insertelement <2 x float> poison, float %cz0, i32 0
+  %vcz = insertelement <2 x float> %vcz0, float %cz1, i32 1
+  %vr20 = insertelement <2 x float> poison, float %r2_0, i32 0
+  %vr2 = insertelement <2 x float> %vr20, float %r2_1, i32 1
+  %vrd0 = insertelement <2 x float> poison, float %rad0, i32 0
+  %vrd = insertelement <2 x float> %vrd0, float %rad1, i32 1
+  %vwx0 = insertelement <2 x float> poison, float %wx0, i32 0
+  %vwx = insertelement <2 x float> %vwx0, float %wx1, i32 1
+  %vwy0 = insertelement <2 x float> poison, float %wy0, i32 0
+  %vwy = insertelement <2 x float> %vwy0, float %wy1, i32 1
+  %vwz0 = insertelement <2 x float> poison, float %wz0, i32 0
+  %vwz = insertelement <2 x float> %vwz0, float %wz1, i32 1
+  %vco0 = insertelement <2 x float> poison, float %co0, i32 0
+  %vco = insertelement <2 x float> %vco0, float %co1, i32 1
+  %vso0 = insertelement <2 x float> poison, float %so0, i32 0
+  %vso = insertelement <2 x float> %vso0, float %so1, i32 1
+  %vce0 = insertelement <2 x float> poison, float %ce0, i32 0
+  %vce = insertelement <2 x float> %vce0, float %ce1, i32 1
+  %vph0 = insertelement <2 x float> poison, float %phi0, i32 0
+  %vph = insertelement <2 x float> %vph0, float %phi1, i32 1
+  %vts0 = insertelement <2 x float> poison, float %ts0, i32 0
+  %vts = insertelement <2 x float> %vts0, float %ts1, i32 1
+
+  %f0 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 0
+  %f1 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 1
+  %f2 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 2
+  %f3 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 3
+  %f4 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 4
+  %f5 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 5
+  %f6 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 6
+  %f7 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 7
+  %f8 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 8
+  %f9 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 9
+  %f10 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 10
+  %f11 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 11
+  %f12 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 12
+  %f13 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 13
+  %f14 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 14
+  %f15 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 15
+
+  store <2 x float> %vcx, ptr %f0, align 8
+  store <2 x float> %vcy, ptr %f1, align 8
+  store <2 x float> %vcz, ptr %f2, align 8
+  store <2 x float> %vr2, ptr %f3, align 8
+  store <2 x float> %vrd, ptr %f4, align 8
+  store <2 x float> %vwx, ptr %f5, align 8
+  store <2 x float> %vwy, ptr %f6, align 8
+  store <2 x float> %vwz, ptr %f7, align 8
+  store <2 x float> %vco, ptr %f8, align 8
+  store <2 x float> %vso, ptr %f9, align 8
+  store <2 x float> %vce, ptr %f10, align 8
+  store <2 x float> %vph, ptr %f11, align 8
+  store <2 x float> %vts, ptr %f12, align 8
+  store i32 %c0, ptr %f13, align 4
+  store i32 %c1, ptr %f14, align 4
+  store [4 x i32] zeroinitializer, ptr %f15, align 4
+  ret void
+}
+
+; Compute exact upstream LightBounds for one PbrtLight.
+; Returns: 0 = infinite/unbounded, 1 = finite with phi > 0 (written to *out_lb), 2 = finite with phi <= 0.
+define internal i32 @lbvh_compute_light_bounds(ptr readonly captures(none) %light, ptr readonly captures(none) %meshes, ptr noalias writeonly captures(none) %out_lb) nounwind {
+entry:
+  %f0 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 0
+  %f1 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 1
+  %f2 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 2
+  %f3 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 3
+  %f4 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 4
+  %f5 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 5
+  %f6 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 6
+  %f7 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 7
+  %f8 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 8
+  %f9 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 9
+  %f11 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 11
+  %f15 = getelementptr inbounds %struct.PbrtLight, ptr %light, i64 0, i32 15
+
+  %kind = load i32, ptr %f0, align 4
+  %rgb = load %struct.Vec3f, ptr %f2, align 4
+  %scale = load float, ptr %f3, align 4
+  %rmax = call float @lb_rgb_max(%struct.Vec3f %rgb)
+  %ms0 = fmul float %rmax, %scale
+  %max_spec = fmul float %ms0, 0x405AB6D760000000 ; * CIE_Y_integral (106.856895)
+
+  switch i32 %kind, label %ret_zero [
+    i32 0, label %k_point
+    i32 1, label %k_spot
+    i32 2, label %ret_inf
+    i32 3, label %k_area
+    i32 4, label %ret_inf
+    i32 5, label %ret_inf
+    i32 6, label %k_proj
+    i32 7, label %k_gonio
+    i32 8, label %ret_inf
+  ]
+
+ret_inf:
+  ret i32 0
+
+ret_zero:
+  ret i32 2
+
+k_point:
+  %pos_p = load %struct.Vec3f, ptr %f4, align 4
+  %phi_p = fmul float %max_spec, 0x402921FB60000000 ; 4*pi
+  %bp0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %pos_p, 0
+  %bp = insertvalue %struct.Bounds3f %bp0, %struct.Vec3f %pos_p, 1
+  %wp = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  br label %emit_lb
+
+k_spot:
+  %pos_s = load %struct.Vec3f, ptr %f4, align 4
+  %dir_s0 = load %struct.Vec3f, ptr %f5, align 4
+  %ws = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %dir_s0)
+  %ctot_r = load float, ptr %f6, align 4
+  %cfal_r = load float, ptr %f7, align 4
+  %ctot = call float @pbrt_clampf(float %ctot_r, float -1.0, float 1.0)
+  %cfal = call float @pbrt_clampf(float %cfal_r, float -1.0, float 1.0)
+  %phi_s = fmul float %max_spec, 0x402921FB60000000 ; 4*pi (exact v4 SpotLight::Bounds)
+  %t_tot = call float @pbrt_safe_acosf(float %ctot)
+  %t_fal = call float @pbrt_safe_acosf(float %cfal)
+  %dt_s0 = fsub float %t_tot, %t_fal
+  %dt_s = call float @fmax_z(float %dt_s0, float 0.0)
+  %ce_s0 = call float @lml_cosf(float %dt_s)
+  %ce_ge1 = fcmp oge float %ce_s0, 1.0
+  %ce_s = select i1 %ce_ge1, float 0x3FEFF7CEE0000000, float %ce_s0 ; 0.999 slop for round-off & sharp cone
+  %bs0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %pos_s, 0
+  %bs = insertvalue %struct.Bounds3f %bs0, %struct.Vec3f %pos_s, 1
+  br label %emit_lb
+
+k_proj:
+  %pos_pr = load %struct.Vec3f, ptr %f4, align 4
+  %mfwd_pr = getelementptr inbounds %struct.Transform, ptr %f1, i64 0, i32 0
+  %z1_pr = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %w_pr0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mfwd_pr, %struct.Vec3f %z1_pr)
+  %w_pr = call %struct.Vec3f @lb_norm_or_z(%struct.Vec3f %w_pr0)
+  %thf = load float, ptr %f6, align 4
+  %asp = load float, ptr %f7, align 4
+  %asp_g1 = fcmp ogt float %asp, 1.0
+  %asp_cl = call float @fmax_z(float %asp, float 0x3EB0C6F7A0000000) ; 1e-6
+  %iasp = fdiv float 1.0, %asp_cl
+  %bx_pr = select i1 %asp_g1, float %asp, float 1.0
+  %by_pr = select i1 %asp_g1, float 1.0, float %iasp
+  %tx_pr = fmul float %bx_pr, %thf
+  %ty_pr = fmul float %by_pr, %thf
+  %tx2 = fmul float %tx_pr, %tx_pr
+  %ty2 = fmul float %ty_pr, %ty_pr
+  %t12 = fadd float %tx2, %ty2
+  %tlen2 = fadd float %t12, 1.0
+  %tlen = call float @llvm.sqrt.f32(float %tlen2)
+  %ctw_pr = fdiv float 1.0, %tlen
+  %img_pr = load ptr, ptr %f11, align 8
+  %has_ipr = icmp ne ptr %img_pr, null
+  br i1 %has_ipr, label %proj_img, label %proj_fb
+proj_img:
+  %pr_wp = getelementptr inbounds %struct.PbrtImage, ptr %img_pr, i64 0, i32 0
+  %pr_hp = getelementptr inbounds %struct.PbrtImage, ptr %img_pr, i64 0, i32 1
+  %pr_w = load i32, ptr %pr_wp, align 4
+  %pr_h = load i32, ptr %pr_hp, align 4
+  %pr_wb = icmp sle i32 %pr_w, 0
+  %pr_hb = icmp sle i32 %pr_h, 0
+  %pr_bad = or i1 %pr_wb, %pr_hb
+  br i1 %pr_bad, label %proj_fb, label %proj_yloop
+proj_yloop:
+  %py = phi i32 [ 0, %proj_img ], [ %py1, %proj_ynext ]
+  %psum_y = phi double [ 0.0, %proj_img ], [ %psum_x, %proj_ynext ]
+  %pyd = icmp sge i32 %py, %pr_h
+  br i1 %pyd, label %proj_img_done, label %proj_xloop
+proj_xloop:
+  %px = phi i32 [ 0, %proj_yloop ], [ %px1, %proj_xloop ]
+  %psum_x0 = phi double [ %psum_y, %proj_yloop ], [ %psum_x, %proj_xloop ]
+  %pr_r = call float @lml_img_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 0, i32 0)
+  %pr_g = call float @lml_img_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 1, i32 0)
+  %pr_b = call float @lml_img_get_channel(ptr %img_pr, i32 %px, i32 %py, i32 2, i32 0)
+  %pm0 = call float @fmax_z(float %pr_r, float 0.0)
+  %pm1 = call float @fmax_z(float %pm0, float %pr_g)
+  %pm2 = call float @fmax_z(float %pm1, float %pr_b)
+  %pm2d = fpext float %pm2 to double
+  %psum_x = fadd double %psum_x0, %pm2d
+  %px1 = add nuw nsw i32 %px, 1
+  %pxm = icmp slt i32 %px1, %pr_w
+  br i1 %pxm, label %proj_xloop, label %proj_ynext
+proj_ynext:
+  %py1 = add nuw nsw i32 %py, 1
+  br label %proj_yloop
+proj_img_done:
+  %pr_w64 = sext i32 %pr_w to i64
+  %pr_h64 = sext i32 %pr_h to i64
+  %pr_np = mul nsw i64 %pr_w64, %pr_h64
+  %pr_npd = sitofp i64 %pr_np to double
+  %pr_avg = fdiv double %psum_y, %pr_npd
+  %pr_sc_d = fpext float %scale to double
+  %pr_p0 = fmul double %pr_avg, %pr_sc_d
+  %pr_p1 = fmul double %pr_p0, 0x405AB6D760000000
+  %phi_pr_i = fptrunc double %pr_p1 to float
+  br label %proj_done
+proj_fb:
+  %phi_pr_f = load float, ptr %f15, align 4
+  br label %proj_done
+proj_done:
+  %phi_pr = phi float [ %phi_pr_i, %proj_img_done ], [ %phi_pr_f, %proj_fb ]
+  %bpr0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %pos_pr, 0
+  %bpr = insertvalue %struct.Bounds3f %bpr0, %struct.Vec3f %pos_pr, 1
+  br label %emit_lb
+
+k_gonio:
+  %pos_gn = load %struct.Vec3f, ptr %f4, align 4
+  %img_gn = load ptr, ptr %f11, align 8
+  %has_ign = icmp ne ptr %img_gn, null
+  br i1 %has_ign, label %gonio_img, label %gonio_fb
+gonio_img:
+  %gn_wp = getelementptr inbounds %struct.PbrtImage, ptr %img_gn, i64 0, i32 0
+  %gn_hp = getelementptr inbounds %struct.PbrtImage, ptr %img_gn, i64 0, i32 1
+  %gn_w = load i32, ptr %gn_wp, align 4
+  %gn_h = load i32, ptr %gn_hp, align 4
+  %gn_wb = icmp sle i32 %gn_w, 0
+  %gn_hb = icmp sle i32 %gn_h, 0
+  %gn_bad = or i1 %gn_wb, %gn_hb
+  br i1 %gn_bad, label %gonio_fb, label %gonio_yloop
+gonio_yloop:
+  %gy = phi i32 [ 0, %gonio_img ], [ %gy1, %gonio_ynext ]
+  %gsum_y = phi double [ 0.0, %gonio_img ], [ %gsum_x, %gonio_ynext ]
+  %gyd = icmp sge i32 %gy, %gn_h
+  br i1 %gyd, label %gonio_img_done, label %gonio_xloop
+gonio_xloop:
+  %gx = phi i32 [ 0, %gonio_yloop ], [ %gx1, %gonio_xloop ]
+  %gsum_x0 = phi double [ %gsum_y, %gonio_yloop ], [ %gsum_x, %gonio_xloop ]
+  %gv = call float @lml_img_get_channel(ptr %img_gn, i32 %gx, i32 %gy, i32 0, i32 0)
+  %gvp = call float @fmax_z(float %gv, float 0.0)
+  %gvpd = fpext float %gvp to double
+  %gsum_x = fadd double %gsum_x0, %gvpd
+  %gx1 = add nuw nsw i32 %gx, 1
+  %gxm = icmp slt i32 %gx1, %gn_w
+  br i1 %gxm, label %gonio_xloop, label %gonio_ynext
+gonio_ynext:
+  %gy1 = add nuw nsw i32 %gy, 1
+  br label %gonio_yloop
+gonio_img_done:
+  %gn_w64 = sext i32 %gn_w to i64
+  %gn_h64 = sext i32 %gn_h to i64
+  %gn_np = mul nsw i64 %gn_w64, %gn_h64
+  %gn_npd = sitofp i64 %gn_np to double
+  %gn_avg = fdiv double %gsum_y, %gn_npd
+  %gn_ms_d = fpext float %max_spec to double
+  %gn_p0 = fmul double %gn_avg, %gn_ms_d
+  %gn_p1 = fmul double %gn_p0, 0x402921FB60000000 ; 4*pi
+  %phi_gn_i = fptrunc double %gn_p1 to float
+  br label %gonio_done
+gonio_fb:
+  %phi_gn_f = fmul float %max_spec, 0x402921FB60000000
+  br label %gonio_done
+gonio_done:
+  %phi_gn = phi float [ %phi_gn_i, %gonio_img_done ], [ %phi_gn_f, %gonio_fb ]
+  %bgn0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %pos_gn, 0
+  %bgn = insertvalue %struct.Bounds3f %bgn0, %struct.Vec3f %pos_gn, 1
+  %wgn = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  br label %emit_lb
+
+k_area:
+  %mid_a = load i32, ptr %f8, align 4
+  %mid_bad = icmp slt i32 %mid_a, 0
+  %m_null = icmp eq ptr %meshes, null
+  %ka_bad = or i1 %mid_bad, %m_null
+  br i1 %ka_bad, label %ret_zero, label %ka_mesh
+ka_mesh:
+  %mid64_a = sext i32 %mid_a to i64
+  %mesh_a = getelementptr inbounds %struct.PbrtTriMesh, ptr %meshes, i64 %mid64_a
+  %nt_ap = getelementptr inbounds %struct.PbrtTriMesh, ptr %mesh_a, i64 0, i32 1
+  %P_ap = getelementptr inbounds %struct.PbrtTriMesh, ptr %mesh_a, i64 0, i32 2
+  %N_ap = getelementptr inbounds %struct.PbrtTriMesh, ptr %mesh_a, i64 0, i32 3
+  %idx_ap = getelementptr inbounds %struct.PbrtTriMesh, ptr %mesh_a, i64 0, i32 5
+  %rev_ap = getelementptr inbounds %struct.PbrtTriMesh, ptr %mesh_a, i64 0, i32 8
+  %nt_a = load i32, ptr %nt_ap, align 4
+  %P_a = load ptr, ptr %P_ap, align 8
+  %N_a = load ptr, ptr %N_ap, align 8
+  %idx_a = load ptr, ptr %idx_ap, align 8
+  %rev_a_raw = load i32, ptr %rev_ap, align 4
+  %rev_a_b = and i32 %rev_a_raw, 1
+  %is_rev_a = icmp ne i32 %rev_a_b, 0
+  %has_N_a = icmp ne ptr %N_a, null
+  %nt_bad = icmp sle i32 %nt_a, 0
+  %P_null = icmp eq ptr %P_a, null
+  %idx_null = icmp eq ptr %idx_a, null
+  %ma_b0 = or i1 %nt_bad, %P_null
+  %ma_bad = or i1 %ma_b0, %idx_null
+  br i1 %ma_bad, label %ret_zero, label %fa_init
+fa_init:
+  %be_a = call %struct.Bounds3f @pbrt_bounds3_empty()
+  %z1_a = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %ce_a0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %z1_a, 0
+  %cone_emp = insertvalue %struct.DirectionCone %ce_a0, float 0x7FF0000000000000, 1
+  br label %fa_loop
+fa_loop:
+  %ti_a = phi i32 [ 0, %fa_init ], [ %ti_a1, %fa_next ]
+  %ba = phi %struct.Bounds3f [ %be_a, %fa_init ], [ %ba3, %fa_next ]
+  %ncone = phi %struct.DirectionCone [ %cone_emp, %fa_init ], [ %ncone_n, %fa_next ]
+  %asum_a = phi float [ 0.0, %fa_init ], [ %asum_n, %fa_next ]
+  %fad = icmp sge i32 %ti_a, %nt_a
+  br i1 %fad, label %fa_done, label %fa_step
+fa_step:
+  %t64 = sext i32 %ti_a to i64
+  %to0 = mul nsw i64 %t64, 3
+  %to1 = add nsw i64 %to0, 1
+  %to2 = add nsw i64 %to0, 2
+  %i0p = getelementptr inbounds i32, ptr %idx_a, i64 %to0
+  %i1p = getelementptr inbounds i32, ptr %idx_a, i64 %to1
+  %i2p = getelementptr inbounds i32, ptr %idx_a, i64 %to2
+  %i0 = load i32, ptr %i0p, align 4
+  %i1 = load i32, ptr %i1p, align 4
+  %i2 = load i32, ptr %i2p, align 4
+  %v0 = call %struct.Vec3f @lb_load_v3(ptr %P_a, i32 %i0)
+  %v1 = call %struct.Vec3f @lb_load_v3(ptr %P_a, i32 %i1)
+  %v2 = call %struct.Vec3f @lb_load_v3(ptr %P_a, i32 %i2)
+  %ba1 = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %ba, %struct.Vec3f %v0)
+  %ba2 = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %ba1, %struct.Vec3f %v1)
+  %ba3 = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %ba2, %struct.Vec3f %v2)
+  %e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v0)
+  %e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %v0)
+  %cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e1, %struct.Vec3f %e2)
+  %cr_l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %cr)
+  %cr_pos = fcmp ogt float %cr_l2, 0.0
+  br i1 %cr_pos, label %fa_tri_ok, label %fa_next
+fa_tri_ok:
+  %cr_len = call float @llvm.sqrt.f32(float %cr_l2)
+  %ta_v = fmul float 0.5, %cr_len
+  %asum_t = fadd float %asum_a, %ta_v
+  ; Fast short-circuit: once normal cone covers entire sphere (cosTheta <= -1.0), skip further cone unions!
+  %nc_cos = extractvalue %struct.DirectionCone %ncone, 1
+  %already_full = fcmp ole float %nc_cos, -1.0
+  br i1 %already_full, label %fa_next, label %fa_cone
+fa_cone:
+  %inv_cl = fdiv float 1.0, %cr_len
+  %gn0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %cr, float %inv_cl)
+  %gn_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
+  %gn_base = select i1 %is_rev_a, %struct.Vec3f %gn_neg, %struct.Vec3f %gn0
+  br i1 %has_N_a, label %fa_vn, label %fa_merge_cone
+fa_vn:
+  %vn0 = call %struct.Vec3f @lb_load_v3(ptr %N_a, i32 %i0)
+  %vn1 = call %struct.Vec3f @lb_load_v3(ptr %N_a, i32 %i1)
+  %vn2 = call %struct.Vec3f @lb_load_v3(ptr %N_a, i32 %i2)
+  %vns0 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %vn0, %struct.Vec3f %vn1)
+  %vns = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %vns0, %struct.Vec3f %vn2)
+  %vns_l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %vns)
+  %vns_ok = fcmp ogt float %vns_l2, 0.0
+  %gn_ff = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %gn_base, %struct.Vec3f %vns)
+  %gn_v = select i1 %vns_ok, %struct.Vec3f %gn_ff, %struct.Vec3f %gn_base
+  br label %fa_merge_cone
+fa_merge_cone:
+  %gn_f = phi %struct.Vec3f [ %gn_base, %fa_cone ], [ %gn_v, %fa_vn ]
+  %tc0 = insertvalue %struct.DirectionCone poison, %struct.Vec3f %gn_f, 0
+  %tcone = insertvalue %struct.DirectionCone %tc0, float 1.0, 1
+  %ncone_u = call %struct.DirectionCone @lb_dir_cone_union(%struct.DirectionCone %ncone, %struct.DirectionCone %tcone)
+  br label %fa_next
+fa_next:
+  %ncone_n = phi %struct.DirectionCone [ %ncone, %fa_step ], [ %ncone, %fa_tri_ok ], [ %ncone_u, %fa_merge_cone ]
+  %asum_n = phi float [ %asum_a, %fa_step ], [ %asum_t, %fa_tri_ok ], [ %asum_t, %fa_merge_cone ]
+  %ti_a1 = add nuw nsw i32 %ti_a, 1
+  br label %fa_loop
+fa_done:
+  %area_st = load float, ptr %f6, align 4
+  %has_ast = fcmp ogt float %area_st, 0.0
+  %area_a = select i1 %has_ast, float %area_st, float %asum_a
+  %a_ok = fcmp ogt float %area_a, 0.0
+  br i1 %a_ok, label %fa_finish, label %ret_zero
+fa_finish:
+  %nc_w0 = extractvalue %struct.DirectionCone %ncone, 0
+  %nc_c0 = extractvalue %struct.DirectionCone %ncone, 1
+  %nc_emp = fcmp oeq float %nc_c0, 0x7FF0000000000000
+  %w_a = select i1 %nc_emp, %struct.Vec3f %z1_a, %struct.Vec3f %nc_w0
+  %co_a = select i1 %nc_emp, float -1.0, float %nc_c0
+  ; Exact v4 DiffuseAreaLight::Bounds(): phi = Lemit->MaxValue() * scale * area * Pi (no *2 for twoSided)
+  %phi_a0 = fmul float %max_spec, %area_a
+  %phi_a = fmul float %phi_a0, 0x400921FB60000000
+  %ts_raw = load i32, ptr %f9, align 4
+  %ts_a = and i32 %ts_raw, 1
+  br label %emit_lb
+
+emit_lb:
+  %eb = phi %struct.Bounds3f [ %bp, %k_point ], [ %bs, %k_spot ], [ %bpr, %proj_done ], [ %bgn, %gonio_done ], [ %ba, %fa_finish ]
+  %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %w_a, %fa_finish ]
+  %ephi = phi float [ %phi_p, %k_point ], [ %phi_s, %k_spot ], [ %phi_pr, %proj_done ], [ %phi_gn, %gonio_done ], [ %phi_a, %fa_finish ]
+  %eco = phi float [ -1.0, %k_point ], [ %cfal, %k_spot ], [ 1.0, %proj_done ], [ -1.0, %gonio_done ], [ %co_a, %fa_finish ]
+  %ece = phi float [ 0.0, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ 0.0, %gonio_done ], [ 0.0, %fa_finish ]
+  %ets = phi i32 [ 0, %k_point ], [ 0, %k_spot ], [ 0, %proj_done ], [ 0, %gonio_done ], [ %ts_a, %fa_finish ]
+  %phi_pos = fcmp ogt float %ephi, 0.0
+  br i1 %phi_pos, label %store_lb, label %ret_zero
+store_lb:
+  %lb0 = insertvalue %struct.LightBounds poison, %struct.Bounds3f %eb, 0
+  %lb1 = insertvalue %struct.LightBounds %lb0, %struct.Vec3f %ew, 1
+  %lb2 = insertvalue %struct.LightBounds %lb1, float %ephi, 2
+  %lb3 = insertvalue %struct.LightBounds %lb2, float %eco, 3
+  %lb4 = insertvalue %struct.LightBounds %lb3, float %ece, 4
+  %lb5 = insertvalue %struct.LightBounds %lb4, i32 %ets, 5
+  store %struct.LightBounds %lb5, ptr %out_lb, align 4
+  ret i32 1
+}
+
+; Recursive 12-bucket modified-SAH LightBVH builder producing precomputed LightSiblingPair[].
+; Returns: < 0 => leaf (~light_idx), >= 0 => interior pair index in pairs[].
+define internal i32 @lbvh_build_rec(ptr %prims, i32 %s, i32 %e, ptr %pairs, ptr %pcnt, ptr %trails, ptr %depths, i64 %trail, i32 %depth, ptr %out_lb) nounwind {
+entry:
+  %buckets = alloca [12 x %struct.LightBounds], align 4
+  %suffix = alloca [11 x %struct.LightBounds], align 4
+  %c0_lb_a = alloca %struct.LightBounds, align 4
+  %c1_lb_a = alloca %struct.LightBounds, align 4
 
   %cnt = sub i32 %e, %s
-  %is_leaf0 = icmp sle i32 %cnt, 1
-  %deep_cap = icmp sge i32 %depth, 63
-  %is_leaf = or i1 %is_leaf0, %deep_cap
+  %is_leaf = icmp sle i32 %cnt, 1
   br i1 %is_leaf, label %leaf, label %interior
 
 leaf:
   %s64 = sext i32 %s to i64
-  %pp = getelementptr %struct.LBPrim, ptr %prims, i64 %s64
-  %lidx_p = getelementptr %struct.LBPrim, ptr %pp, i64 0, i32 0
-  %lb_p = getelementptr %struct.LBPrim, ptr %pp, i64 0, i32 2
-  %lphi_p = getelementptr %struct.LBPrim, ptr %pp, i64 0, i32 3
+  %pp = getelementptr inbounds %struct.LBPrim, ptr %prims, i64 %s64
+  %lidx_p = getelementptr inbounds %struct.LBPrim, ptr %pp, i64 0, i32 0
+  %lb_p = getelementptr inbounds %struct.LBPrim, ptr %pp, i64 0, i32 1
   %lidx = load i32, ptr %lidx_p, align 4
-  %lb = load %struct.Bounds3f, ptr %lb_p, align 4
-  %lphi = load float, ptr %lphi_p, align 4
-  %lmn = extractvalue %struct.Bounds3f %lb, 0
-  %lmx = extractvalue %struct.Bounds3f %lb, 1
-  %lsum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %lmn, %struct.Vec3f %lmx)
-  %lctr = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %lsum, float 0.5)
-  %ldiag = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %lmx, %struct.Vec3f %lmn)
-  %ldl = call float @pbrt_vec3_len(%struct.Vec3f %ldiag)
-  %lhdl = fmul float 0.5, %ldl
-  %ld2m = call float @llvm.maxnum.f32(float %lhdl, float 0x3F1A36E2E0000000)
-  %lcx = extractvalue %struct.Vec3f %lctr, 0
-  %lcy = extractvalue %struct.Vec3f %lctr, 1
-  %lcz = extractvalue %struct.Vec3f %lctr, 2
-  %lv0 = insertelement <4 x float> poison, float %lcx, i32 0
-  %lv1 = insertelement <4 x float> %lv0, float %lcy, i32 1
-  %lv2 = insertelement <4 x float> %lv1, float %lcz, i32 2
-  %lv3 = insertelement <4 x float> %lv2, float %ld2m, i32 3
-  %n0 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 0
-  %n1 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 1
-  %n2 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 2
-  %n3 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 3
-  %n4 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 4
-  store <4 x float> %lv3, ptr %n0, align 8
-  store float %lphi, ptr %n1, align 4
-  store i32 %lidx, ptr %n2, align 4
-  store i32 -1, ptr %n3, align 4
-  store i32 0, ptr %n4, align 4
+  %lb = load %struct.LightBounds, ptr %lb_p, align 4
+  store %struct.LightBounds %lb, ptr %out_lb, align 4
   %li64 = sext i32 %lidx to i64
-  %tp = getelementptr i64, ptr %trails, i64 %li64
-  %dp = getelementptr i32, ptr %depths, i64 %li64
+  %tp = getelementptr inbounds i64, ptr %trails, i64 %li64
+  %dp = getelementptr inbounds i32, ptr %depths, i64 %li64
   store i64 %trail, ptr %tp, align 8
   store i32 %depth, ptr %dp, align 4
-  ret i32 %my
+  %leaf_ref = xor i32 %lidx, -1
+  ret i32 %leaf_ref
 
 interior:
   %be = call %struct.Bounds3f @pbrt_bounds3_empty()
@@ -3511,57 +4233,167 @@ bloop:
   %bi = phi i32 [ %s, %interior ], [ %bi1, %bloop ]
   %box = phi %struct.Bounds3f [ %be, %interior ], [ %box1, %bloop ]
   %cbox = phi %struct.Bounds3f [ %be, %interior ], [ %cbox1, %bloop ]
-  %psum = phi float [ 0.0, %interior ], [ %psum1, %bloop ]
   %bi64 = sext i32 %bi to i64
-  %bp = getelementptr %struct.LBPrim, ptr %prims, i64 %bi64
-  %bcp = getelementptr %struct.LBPrim, ptr %bp, i64 0, i32 1
-  %bbp = getelementptr %struct.LBPrim, ptr %bp, i64 0, i32 2
-  %bpp = getelementptr %struct.LBPrim, ptr %bp, i64 0, i32 3
-  %bc = load %struct.Vec3f, ptr %bcp, align 4
+  %bp = getelementptr inbounds %struct.LBPrim, ptr %prims, i64 %bi64
+  %bbp = getelementptr inbounds %struct.LBPrim, ptr %bp, i64 0, i32 1, i32 0
   %bb = load %struct.Bounds3f, ptr %bbp, align 4
-  %bphi = load float, ptr %bpp, align 4
+  %bc = call %struct.Vec3f @lb_centroid(%struct.Bounds3f %bb)
   %box1 = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %box, %struct.Bounds3f %bb)
   %cbox1 = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %cbox, %struct.Vec3f %bc)
-  %psum1 = fadd float %psum, %bphi
   %bi1 = add i32 %bi, 1
   %bmore = icmp slt i32 %bi1, %e
   br i1 %bmore, label %bloop, label %split
 
 split:
-  ; D3-C2: Force balanced equal-counts split once depth >= 30 so depth never exceeds 60 (< 64-bit trail)!
+  ; Guard 64-bit trail width: force balanced split once depth >= 30 (max depth <= 61 < 64)
   %force_bal = icmp sge i32 %depth, 30
-  br i1 %force_bal, label %eq_split, label %spatial_split
+  br i1 %force_bal, label %eq_split, label %sah_init
 
 eq_split:
   %hcnt = ashr i32 %cnt, 1
   %mid_eq = add i32 %s, %hcnt
   br label %do_children
 
-spatial_split:
-  %ax = call i32 @pbrt_bounds3_max_dim(%struct.Bounds3f %cbox1)
-  %cmin = extractvalue %struct.Bounds3f %cbox1, 0
-  %cmax = extractvalue %struct.Bounds3f %cbox1, 1
-  %lo = call float @lb_axis(%struct.Vec3f %cmin, i32 %ax)
-  %hi = call float @lb_axis(%struct.Vec3f %cmax, i32 %ax)
-  %mid_v0 = fadd float %lo, %hi
-  %mid_v = fmul float 0.5, %mid_v0
+sah_init:
+  %cmin_v = extractvalue %struct.Bounds3f %cbox1, 0
+  %cmax_v = extractvalue %struct.Bounds3f %cbox1, 1
+  %lbe = call %struct.LightBounds @lb_empty()
+  br label %dim_loop
+
+dim_loop:
+  %dim = phi i32 [ 0, %sah_init ], [ %dim1, %dim_next ]
+  %min_cost = phi float [ 0x7FF0000000000000, %sah_init ], [ %mc_n, %dim_next ]
+  %min_bkt = phi i32 [ -1, %sah_init ], [ %mb_n, %dim_next ]
+  %min_dim = phi i32 [ -1, %sah_init ], [ %md_n, %dim_next ]
+  %d_done = icmp sge i32 %dim, 3
+  br i1 %d_done, label %sah_done, label %dim_chk
+
+dim_chk:
+  %clo = call float @lb_axis(%struct.Vec3f %cmin_v, i32 %dim)
+  %chi = call float @lb_axis(%struct.Vec3f %cmax_v, i32 %dim)
+  %cext = fsub float %chi, %clo
+  %d_deg = fcmp ule float %cext, 0.0
+  br i1 %d_deg, label %dim_next, label %bkt_clr
+
+bkt_clr:
+  %ci_c = phi i32 [ 0, %dim_chk ], [ %ci_c1, %bkt_clr ]
+  %ci_c64 = zext i32 %ci_c to i64
+  %bcp = getelementptr inbounds [12 x %struct.LightBounds], ptr %buckets, i64 0, i64 %ci_c64
+  store %struct.LightBounds %lbe, ptr %bcp, align 4
+  %ci_c1 = add nuw nsw i32 %ci_c, 1
+  %cmore = icmp slt i32 %ci_c1, 12
+  br i1 %cmore, label %bkt_clr, label %bkt_fill_init
+
+bkt_fill_init:
+  %inv_cext = fdiv float 12.0, %cext
+  br label %bkt_fill
+
+bkt_fill:
+  %fi = phi i32 [ %s, %bkt_fill_init ], [ %fi1, %bkt_fill ]
+  %fi64 = sext i32 %fi to i64
+  %fp = getelementptr inbounds %struct.LBPrim, ptr %prims, i64 %fi64
+  %flb_p = getelementptr inbounds %struct.LBPrim, ptr %fp, i64 0, i32 1
+  %flb = load %struct.LightBounds, ptr %flb_p, align 4
+  %fbb = extractvalue %struct.LightBounds %flb, 0
+  %fc = call %struct.Vec3f @lb_centroid(%struct.Bounds3f %fbb)
+  %fcv = call float @lb_axis(%struct.Vec3f %fc, i32 %dim)
+  %frel = fsub float %fcv, %clo
+  %fpos = fmul float %frel, %inv_cext
+  %fb = call i32 @safe_fptosi_clamped(float %fpos, i32 11)
+  %fb64 = sext i32 %fb to i64
+  %bfp = getelementptr inbounds [12 x %struct.LightBounds], ptr %buckets, i64 0, i64 %fb64
+  %bcur = load %struct.LightBounds, ptr %bfp, align 4
+  %bnew = call %struct.LightBounds @lb_union(%struct.LightBounds %bcur, %struct.LightBounds %flb)
+  store %struct.LightBounds %bnew, ptr %bfp, align 4
+  %fi1 = add i32 %fi, 1
+  %fmore = icmp slt i32 %fi1, %e
+  br i1 %fmore, label %bkt_fill, label %suf_init
+
+suf_init:
+  %b11p = getelementptr inbounds [12 x %struct.LightBounds], ptr %buckets, i64 0, i64 11
+  %b11 = load %struct.LightBounds, ptr %b11p, align 4
+  %s10p = getelementptr inbounds [11 x %struct.LightBounds], ptr %suffix, i64 0, i64 10
+  store %struct.LightBounds %b11, ptr %s10p, align 4
+  br label %suf_loop
+
+suf_loop:
+  %sj = phi i32 [ 9, %suf_init ], [ %sj1, %suf_loop ]
+  %sacc = phi %struct.LightBounds [ %b11, %suf_init ], [ %sacc1, %suf_loop ]
+  %sj_p1 = add nuw nsw i32 %sj, 1
+  %sj_p1_64 = zext i32 %sj_p1 to i64
+  %sbp = getelementptr inbounds [12 x %struct.LightBounds], ptr %buckets, i64 0, i64 %sj_p1_64
+  %sbv = load %struct.LightBounds, ptr %sbp, align 4
+  %sacc1 = call %struct.LightBounds @lb_union(%struct.LightBounds %sacc, %struct.LightBounds %sbv)
+  %sj64 = zext i32 %sj to i64
+  %ssp = getelementptr inbounds [11 x %struct.LightBounds], ptr %suffix, i64 0, i64 %sj64
+  store %struct.LightBounds %sacc1, ptr %ssp, align 4
+  %sj1 = sub nsw i32 %sj, 1
+  %smore = icmp sge i32 %sj1, 0
+  br i1 %smore, label %suf_loop, label %eval_loop
+
+eval_loop:
+  %ej = phi i32 [ 0, %suf_loop ], [ %ej1, %eval_loop ]
+  %pacc = phi %struct.LightBounds [ %lbe, %suf_loop ], [ %pacc1, %eval_loop ]
+  %mc_e = phi float [ %min_cost, %suf_loop ], [ %mc_e1, %eval_loop ]
+  %mb_e = phi i32 [ %min_bkt, %suf_loop ], [ %mb_e1, %eval_loop ]
+  %md_e = phi i32 [ %min_dim, %suf_loop ], [ %md_e1, %eval_loop ]
+  %ej64 = zext i32 %ej to i64
+  %ebp = getelementptr inbounds [12 x %struct.LightBounds], ptr %buckets, i64 0, i64 %ej64
+  %ebv = load %struct.LightBounds, ptr %ebp, align 4
+  %pacc1 = call %struct.LightBounds @lb_union(%struct.LightBounds %pacc, %struct.LightBounds %ebv)
+  %esp = getelementptr inbounds [11 x %struct.LightBounds], ptr %suffix, i64 0, i64 %ej64
+  %esv = load %struct.LightBounds, ptr %esp, align 4
+  %cl_e = call float @lb_eval_cost(%struct.LightBounds %pacc1, %struct.Bounds3f %box1, i32 %dim)
+  %cr_e = call float @lb_eval_cost(%struct.LightBounds %esv, %struct.Bounds3f %box1, i32 %dim)
+  %ctot_e = fadd float %cl_e, %cr_e
+  %c_pos = fcmp ogt float %ctot_e, 0.0
+  %c_lt = fcmp olt float %ctot_e, %mc_e
+  %c_bet = and i1 %c_pos, %c_lt
+  %mc_e1 = select i1 %c_bet, float %ctot_e, float %mc_e
+  %mb_e1 = select i1 %c_bet, i32 %ej, i32 %mb_e
+  %md_e1 = select i1 %c_bet, i32 %dim, i32 %md_e
+  %ej1 = add nuw nsw i32 %ej, 1
+  %emore = icmp slt i32 %ej1, 11
+  br i1 %emore, label %eval_loop, label %dim_next
+
+dim_next:
+  %mc_n = phi float [ %min_cost, %dim_chk ], [ %mc_e1, %eval_loop ]
+  %mb_n = phi i32 [ %min_bkt, %dim_chk ], [ %mb_e1, %eval_loop ]
+  %md_n = phi i32 [ %min_dim, %dim_chk ], [ %md_e1, %eval_loop ]
+  %dim1 = add nuw nsw i32 %dim, 1
+  br label %dim_loop
+
+sah_done:
+  %no_split = icmp slt i32 %min_dim, 0
+  br i1 %no_split, label %eq_split, label %part_init
+
+part_init:
+  %plo = call float @lb_axis(%struct.Vec3f %cmin_v, i32 %min_dim)
+  %phi_v = call float @lb_axis(%struct.Vec3f %cmax_v, i32 %min_dim)
+  %pext = fsub float %phi_v, %plo
+  %pinv = fdiv float 12.0, %pext
   br label %part_loop
+
 part_loop:
-  %pi = phi i32 [ %s, %spatial_split ], [ %pi1, %part_next ]
-  %mi = phi i32 [ %s, %spatial_split ], [ %mi_n, %part_next ]
+  %pi = phi i32 [ %s, %part_init ], [ %pi1, %part_next ]
+  %mi = phi i32 [ %s, %part_init ], [ %mi_n, %part_next ]
   %pd = icmp sge i32 %pi, %e
   br i1 %pd, label %part_done, label %part_body
 part_body:
   %pi64 = sext i32 %pi to i64
-  %pp_i = getelementptr %struct.LBPrim, ptr %prims, i64 %pi64
-  %pc_p = getelementptr %struct.LBPrim, ptr %pp_i, i64 0, i32 1
-  %pc_v = load %struct.Vec3f, ptr %pc_p, align 4
-  %cv = call float @lb_axis(%struct.Vec3f %pc_v, i32 %ax)
-  %go_l = fcmp olt float %cv, %mid_v
+  %pp_i = getelementptr inbounds %struct.LBPrim, ptr %prims, i64 %pi64
+  %pbb_p = getelementptr inbounds %struct.LBPrim, ptr %pp_i, i64 0, i32 1, i32 0
+  %pbb = load %struct.Bounds3f, ptr %pbb_p, align 4
+  %pc_v = call %struct.Vec3f @lb_centroid(%struct.Bounds3f %pbb)
+  %cv = call float @lb_axis(%struct.Vec3f %pc_v, i32 %min_dim)
+  %prel = fsub float %cv, %plo
+  %ppos = fmul float %prel, %pinv
+  %pb_i = call i32 @safe_fptosi_clamped(float %ppos, i32 11)
+  %go_l = icmp sle i32 %pb_i, %min_bkt
   br i1 %go_l, label %pswap, label %part_next
 pswap:
   %mi64 = sext i32 %mi to i64
-  %pm = getelementptr %struct.LBPrim, ptr %prims, i64 %mi64
+  %pm = getelementptr inbounds %struct.LBPrim, ptr %prims, i64 %mi64
   %v1 = load %struct.LBPrim, ptr %pp_i, align 4
   %v2 = load %struct.LBPrim, ptr %pm, align 4
   store %struct.LBPrim %v2, ptr %pp_i, align 4
@@ -3583,83 +4415,178 @@ part_done:
 
 do_children:
   %mid_f = phi i32 [ %mid_eq, %eq_split ], [ %mid_sp, %part_done ]
+  %my = load i32, ptr %pcnt, align 4
+  %my1 = add i32 %my, 1
+  store i32 %my1, ptr %pcnt, align 4
   %d1 = add i32 %depth, 1
   %d64 = zext i32 %depth to i64
   %bit_r = shl i64 1, %d64
   %trail_r = or i64 %trail, %bit_r
-  %lc = call i32 @lbvh_build_rec(ptr %prims, i32 %s, i32 %mid_f, ptr %nodes, ptr %ncnt, ptr %trails, ptr %depths, i64 %trail, i32 %d1)
-  %rc = call i32 @lbvh_build_rec(ptr %prims, i32 %mid_f, i32 %e, ptr %nodes, ptr %ncnt, ptr %trails, ptr %depths, i64 %trail_r, i32 %d1)
-  %imn = extractvalue %struct.Bounds3f %box1, 0
-  %imx = extractvalue %struct.Bounds3f %box1, 1
-  %isum = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %imn, %struct.Vec3f %imx)
-  %ictr = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %isum, float 0.5)
-  %idiag = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %imx, %struct.Vec3f %imn)
-  %idl = call float @pbrt_vec3_len(%struct.Vec3f %idiag)
-  %ihdl = fmul float 0.5, %idl
-  %id2m = call float @llvm.maxnum.f32(float %ihdl, float 0x3F1A36E2E0000000)
-  %icx = extractvalue %struct.Vec3f %ictr, 0
-  %icy = extractvalue %struct.Vec3f %ictr, 1
-  %icz = extractvalue %struct.Vec3f %ictr, 2
-  %iv0 = insertelement <4 x float> poison, float %icx, i32 0
-  %iv1 = insertelement <4 x float> %iv0, float %icy, i32 1
-  %iv2 = insertelement <4 x float> %iv1, float %icz, i32 2
-  %iv3 = insertelement <4 x float> %iv2, float %id2m, i32 3
-  %in0 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 0
-  %in1 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 1
-  %in2 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 2
-  %in3 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 3
-  %in4 = getelementptr %struct.LightBVHNode, ptr %np, i64 0, i32 4
-  store <4 x float> %iv3, ptr %in0, align 8
-  store float %psum1, ptr %in1, align 4
-  store i32 %lc, ptr %in2, align 4
-  store i32 %rc, ptr %in3, align 4
-  store i32 0, ptr %in4, align 4
+  %c0_ref = call i32 @lbvh_build_rec(ptr %prims, i32 %s, i32 %mid_f, ptr %pairs, ptr %pcnt, ptr %trails, ptr %depths, i64 %trail, i32 %d1, ptr %c0_lb_a)
+  %c1_ref = call i32 @lbvh_build_rec(ptr %prims, i32 %mid_f, i32 %e, ptr %pairs, ptr %pcnt, ptr %trails, ptr %depths, i64 %trail_r, i32 %d1, ptr %c1_lb_a)
+  %c0_lb = load %struct.LightBounds, ptr %c0_lb_a, align 4
+  %c1_lb = load %struct.LightBounds, ptr %c1_lb_a, align 4
+  %my64 = sext i32 %my to i64
+  %pair_p = getelementptr inbounds %struct.LightSiblingPair, ptr %pairs, i64 %my64
+  call void @lb_fill_sibling_pair(ptr %pair_p, %struct.LightBounds %c0_lb, %struct.LightBounds %c1_lb, i32 %c0_ref, i32 %c1_ref)
+  %merged_lb = call %struct.LightBounds @lb_union(%struct.LightBounds %c0_lb, %struct.LightBounds %c1_lb)
+  store %struct.LightBounds %merged_lb, ptr %out_lb, align 4
   ret i32 %my
 }
 
-; 2-wide <4 x float> SIMD sibling Importance2 evaluation using @llvm.x86.sse.rsqrt.ps + 1 NR step:
-; Evaluates {imp_l, imp_r, 0, 0} = {phi_l / max(|p-c_l|^2, d2m_l), phi_r / max(|p-c_r|^2, d2m_r)} simultaneously!
-; Clamping d2 to [2^-100, 2^118] guarantees zero NaN/Inf/denormals in rsqrtps + NR across the full FP32 domain.
-define internal <4 x float> @lbvh_pair_imp2(ptr captures(none) %lnp, ptr captures(none) %rnp, <4 x float> %vp) nounwind memory(read) alwaysinline {
+; 2-wide SIMD exact upstream pbrt-v4 LightBounds::Importance evaluated simultaneously for both siblings.
+; Shared identically by pbrt_light_sampler_sample and pbrt_light_sampler_pmf!
+; Computes: bounds distance clamp max(d^2, half_diag), BoundSubtendedDirections (with inside-sphere fallback),
+; directional emission cone cos(max(0, theta_w - theta_o - theta_b)) tested against cosTheta_e,
+; twoSided handling, and receiving surface normal cos(max(0, theta_i - theta_b)) when |n| > 0.
+define internal <2 x float> @lbvh_pair_imp2(ptr readonly captures(none) %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n) nounwind memory(read) alwaysinline {
 entry:
-  %vl = load <4 x float>, ptr %lnp, align 8
-  %vr = load <4 x float>, ptr %rnp, align 8
-  %lpp = getelementptr inbounds %struct.LightBVHNode, ptr %lnp, i64 0, i32 1
-  %rpp = getelementptr inbounds %struct.LightBVHNode, ptr %rnp, i64 0, i32 1
-  %phi_l = load float, ptr %lpp, align 4
-  %phi_r = load float, ptr %rpp, align 4
-  %dl = fsub contract nsz <4 x float> %vp, %vl
-  %dr = fsub contract nsz <4 x float> %vp, %vr
-  %dl2 = fmul contract nsz <4 x float> %dl, %dl
-  %dr2 = fmul contract nsz <4 x float> %dr, %dr
-  ; 2-wide horizontal dot3: lane 0 = |p - c_l|^2, lane 1 = |p - c_r|^2
-  %xy = shufflevector <4 x float> %dl2, <4 x float> %dr2, <4 x i32> <i32 0, i32 4, i32 1, i32 5>
-  %zz = shufflevector <4 x float> %dl2, <4 x float> %dr2, <4 x i32> <i32 2, i32 6, i32 3, i32 7>
-  %y_lo = shufflevector <4 x float> %xy, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 2, i32 3>
-  %xy_s = fadd contract nsz <4 x float> %xy, %y_lo
-  %d2_raw = fadd contract nsz <4 x float> %xy_s, %zz
-  %d2m_lr = shufflevector <4 x float> %vl, <4 x float> %vr, <4 x i32> <i32 3, i32 7, i32 3, i32 7>
-  %d2_m0 = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %d2_raw, <4 x float> %d2m_lr)
-  %d2_lo = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %d2_m0, <4 x float> <float 0x39B0000000000000, float 0x39B0000000000000, float 1.0, float 1.0>)
-  %d2_cl = call <4 x float> @llvm.minnum.v4f32(<4 x float> %d2_lo, <4 x float> <float 0x4750000000000000, float 0x4750000000000000, float 1.0, float 1.0>)
-  %v_d2 = shufflevector <4 x float> %d2_cl, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x i32> <i32 0, i32 1, i32 4, i32 5>
-  ; 2-wide rsqrt + 1 Newton-Raphson step: r1 = r0 * (1.5 - 0.5 * d2 * r0^2), inv_d2 = r1 * r1
-  %r0 = call <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float> %v_d2)
-  %hd2 = fmul contract nsz <4 x float> %v_d2, <float 0.5, float 0.5, float 0.5, float 0.5>
-  %r0sq = fmul contract nsz <4 x float> %r0, %r0
-  %nrp = fmul contract nsz <4 x float> %hd2, %r0sq
-  %nrf = fsub contract nsz <4 x float> <float 1.5, float 1.5, float 1.5, float 1.5>, %nrp
-  %r1 = fmul contract nsz <4 x float> %r0, %nrf
-  %inv_d2 = fmul contract nsz <4 x float> %r1, %r1
-  %vp0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 0.0>, float %phi_l, i32 0
-  %vphi = insertelement <4 x float> %vp0, float %phi_r, i32 1
-  %vimp = fmul contract nsz <4 x float> %vphi, %inv_d2
-  ret <4 x float> %vimp
+  ; Cache Line 0: cx, cy, cz, rad2, radius, wx, wy, wz
+  %p0 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 0
+  %p1 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 1
+  %p2 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 2
+  %p3 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 3
+  %p4 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 4
+  %p5 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 5
+  %p6 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 6
+  %p7 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 7
+  %cx = load <2 x float>, ptr %p0, align 8
+  %cy = load <2 x float>, ptr %p1, align 8
+  %cz = load <2 x float>, ptr %p2, align 8
+  %rad2 = load <2 x float>, ptr %p3, align 8
+  %radius = load <2 x float>, ptr %p4, align 8
+  %wx = load <2 x float>, ptr %p5, align 8
+  %wy = load <2 x float>, ptr %p6, align 8
+  %wz = load <2 x float>, ptr %p7, align 8
+
+  ; dx = p - c, d2 = |p - c|^2
+  %dx = fsub contract nsz <2 x float> %px2, %cx
+  %dy = fsub contract nsz <2 x float> %py2, %cy
+  %dz = fsub contract nsz <2 x float> %pz2, %cz
+  %dx2 = fmul contract nsz <2 x float> %dx, %dx
+  %dxy2 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %dy, <2 x float> %dy, <2 x float> %dx2)
+  %d2 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %dz, <2 x float> %dz, <2 x float> %dxy2)
+
+  ; 2-wide rsqrtps + 1 Newton-Raphson step (clamped [1e-30, 1e35], zero if d2 <= 0)
+  %d2_lo = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %d2, <2 x float> <float 0x39B4484C00000000, float 0x39B4484C00000000>)
+  %d2_safe = call <2 x float> @llvm.minnum.v2f32(<2 x float> %d2_lo, <2 x float> <float 0x4733426180000000, float 0x4733426180000000>)
+  %v4_d2 = shufflevector <2 x float> %d2_safe, <2 x float> <float 1.0, float 1.0>, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %r0_4 = call <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float> %v4_d2)
+  %r0 = shufflevector <4 x float> %r0_4, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %hd2 = fmul contract nsz <2 x float> %d2_safe, <float 0.5, float 0.5>
+  %r0sq = fmul contract nsz <2 x float> %r0, %r0
+  %nrp = fmul contract nsz <2 x float> %hd2, %r0sq
+  %nrf = fsub contract nsz <2 x float> <float 1.5, float 1.5>, %nrp
+  %r1 = fmul contract nsz <2 x float> %r0, %nrf
+  %d2_pos = fcmp ogt <2 x float> %d2, zeroinitializer
+  %inv = select <2 x i1> %d2_pos, <2 x float> %r1, <2 x float> zeroinitializer
+
+  ; wi = Normalize(p - pc)
+  %wix = fmul contract nsz <2 x float> %dx, %inv
+  %wiy = fmul contract nsz <2 x float> %dy, %inv
+  %wiz = fmul contract nsz <2 x float> %dz, %inv
+
+  ; Cache Line 1: cos_o, sin_o, cos_e, phi, two_sided
+  %p8 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 8
+  %p9 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 9
+  %p10 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 10
+  %p11 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 11
+  %p12 = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 12
+  %cos_o = load <2 x float>, ptr %p8, align 8
+  %sin_o = load <2 x float>, ptr %p9, align 8
+  %cos_e = load <2 x float>, ptr %p10, align 8
+  %phi = load <2 x float>, ptr %p11, align 8
+  %two_s = load <2 x float>, ptr %p12, align 8
+
+  ; cosTheta_w = Dot(w, wi); if (twoSided) cosTheta_w = |cosTheta_w|; clamp [-1, 1]
+  %cw0 = fmul contract nsz <2 x float> %wx, %wix
+  %cw1 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wy, <2 x float> %wiy, <2 x float> %cw0)
+  %cw_raw = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wz, <2 x float> %wiz, <2 x float> %cw1)
+  %acw = call <2 x float> @llvm.fabs.v2f32(<2 x float> %cw_raw)
+  %is_ts = fcmp ogt <2 x float> %two_s, zeroinitializer
+  %cw_ts = select <2 x i1> %is_ts, <2 x float> %acw, <2 x float> %cw_raw
+  %cw_c0 = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %cw_ts, <2 x float> <float -1.0, float -1.0>)
+  %cw = call <2 x float> @llvm.minnum.v2f32(<2 x float> %cw_c0, <2 x float> <float 1.0, float 1.0>)
+
+  ; Compute sinTheta_w and cosTheta_b in a SINGLE 4-wide vsqrtps!
+  %inv2 = fmul contract nsz <2 x float> %inv, %inv
+  %r2inv2 = fmul contract nsz <2 x float> %rad2, %inv2
+  %sin2_b = call <2 x float> @llvm.minnum.v2f32(<2 x float> %r2inv2, <2 x float> <float 1.0, float 1.0>)
+  %cb2 = fsub contract nsz <2 x float> <float 1.0, float 1.0>, %sin2_b
+  %cw2 = fmul contract nsz <2 x float> %cw, %cw
+  %sw2 = fsub contract nsz <2 x float> <float 1.0, float 1.0>, %cw2
+  %sq4_0 = shufflevector <2 x float> %sw2, <2 x float> %cb2, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %sq4_p = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %sq4_0, <4 x float> zeroinitializer)
+  %rt4 = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %sq4_p)
+  %sw = shufflevector <4 x float> %rt4, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %cb_out = shufflevector <4 x float> %rt4, <4 x float> poison, <2 x i32> <i32 2, i32 3>
+
+  ; BoundSubtendedDirections: if d2 < rad2 => EntireSphere (cb = -1, sb = 0), else sb = min(1, radius * inv)
+  %in_sph = fcmp olt <2 x float> %d2, %rad2
+  %sb_raw = fmul contract nsz <2 x float> %radius, %inv
+  %sb_out = call <2 x float> @llvm.minnum.v2f32(<2 x float> %sb_raw, <2 x float> <float 1.0, float 1.0>)
+  %cb = select <2 x i1> %in_sph, <2 x float> <float -1.0, float -1.0>, <2 x float> %cb_out
+  %sb = select <2 x i1> %in_sph, <2 x float> zeroinitializer, <2 x float> %sb_out
+
+  ; theta_x = max(0, theta_w - theta_o)
+  %gt_o = fcmp ogt <2 x float> %cw, %cos_o
+  %cxc0 = fmul contract nsz <2 x float> %cw, %cos_o
+  %cx_sub = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %sw, <2 x float> %sin_o, <2 x float> %cxc0)
+  %sxc0 = fmul contract nsz <2 x float> %sw, %cos_o
+  %sxc1 = fmul contract nsz <2 x float> %cw, %sin_o
+  %sx_sub = fsub contract nsz <2 x float> %sxc0, %sxc1
+  %cos_x = select <2 x i1> %gt_o, <2 x float> <float 1.0, float 1.0>, <2 x float> %cx_sub
+  %sin_x = select <2 x i1> %gt_o, <2 x float> zeroinitializer, <2 x float> %sx_sub
+
+  ; theta' = max(0, theta_x - theta_b)
+  %gt_b = fcmp ogt <2 x float> %cos_x, %cb
+  %cpc0 = fmul contract nsz <2 x float> %cos_x, %cb
+  %cp_sub = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %sin_x, <2 x float> %sb, <2 x float> %cpc0)
+  %cp = select <2 x i1> %gt_b, <2 x float> <float 1.0, float 1.0>, <2 x float> %cp_sub
+
+  ; Account for cos(max(0, theta_i - theta_b)) at surfaces (|n| > 0)
+  br i1 %has_n, label %do_norm, label %after_norm
+do_norm:
+  %ci0 = fmul contract nsz <2 x float> %wix, %nx2
+  %ci1 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wiy, <2 x float> %ny2, <2 x float> %ci0)
+  %ci_raw = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wiz, <2 x float> %nz2, <2 x float> %ci1)
+  %ci_abs = call <2 x float> @llvm.fabs.v2f32(<2 x float> %ci_raw)
+  %ci = call <2 x float> @llvm.minnum.v2f32(<2 x float> %ci_abs, <2 x float> <float 1.0, float 1.0>)
+  %ci2 = fmul contract nsz <2 x float> %ci, %ci
+  %si2 = fsub contract nsz <2 x float> <float 1.0, float 1.0>, %ci2
+  %si2_p = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %si2, <2 x float> zeroinitializer)
+  %si = call <2 x float> @llvm.sqrt.v2f32(<2 x float> %si2_p)
+  %gt_i = fcmp ogt <2 x float> %ci, %cb
+  %cic0 = fmul contract nsz <2 x float> %ci, %cb
+  %cpi_sub = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %si, <2 x float> %sb, <2 x float> %cic0)
+  %cpi_n = select <2 x i1> %gt_i, <2 x float> <float 1.0, float 1.0>, <2 x float> %cpi_sub
+  br label %after_norm
+
+after_norm:
+  %cpi = phi <2 x float> [ <float 1.0, float 1.0>, %entry ], [ %cpi_n, %do_norm ]
+  %ok_phi = fcmp ogt <2 x float> %phi, zeroinitializer
+  %ok_ce = fcmp ogt <2 x float> %cp, %cos_e
+  %ok_cp = fcmp ogt <2 x float> %cp, zeroinitializer
+  %ok01 = and <2 x i1> %ok_phi, %ok_ce
+  %ok = and <2 x i1> %ok01, %ok_cp
+  %num0 = fmul contract nsz <2 x float> %phi, %cp
+  %num1 = fmul contract nsz <2 x float> %num0, %cpi
+  %num = select <2 x i1> %ok, <2 x float> %num1, <2 x float> zeroinitializer
+  ; Exact upstream d2 clamp: max(d2, Length(Diagonal()) / 2) with 1e-12 zero-distance guard
+  %den0 = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %d2, <2 x float> %radius)
+  %den = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %den0, <2 x float> <float 0x3D71979980000000, float 0x3D71979980000000>)
+  %imp0 = fdiv contract nsz <2 x float> %num, %den
+  %imp_pos = fcmp ogt <2 x float> %imp0, zeroinitializer
+  %imp = select <2 x i1> %imp_pos, <2 x float> %imp0, <2 x float> zeroinitializer
+  ret <2 x float> %imp
 }
 
 define dso_local void @pbrt_light_sampler_init(ptr %ls, i32 %kind, ptr %lights, i32 %n_lights, ptr %meshes) nounwind {
 entry:
-  %ncnt = alloca i32, align 4
+  %pcnt = alloca i32, align 4
+  %tmp_lb = alloca %struct.LightBounds, align 4
+  %root_lb = alloca %struct.LightBounds, align 4
+
   %f0 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 1
   %f2 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 2
@@ -3726,8 +4653,9 @@ init_bvh:
   %trails = call ptr @pbrt_alloc_dense(i64 %pb64)
   %depths = call ptr @pbrt_alloc_dense(i64 %pb)
   %is_inf = call ptr @pbrt_alloc_dense(i64 %pb)
-  ; sizeof(LBPrim) = 44 bytes
-  %lpb = mul i64 %n64, 44
+  %lbp_sz_p = getelementptr %struct.LBPrim, ptr null, i64 1
+  %lbp_sz = ptrtoint ptr %lbp_sz_p to i64
+  %lpb = mul i64 %n64, %lbp_sz
   %lbprims = call ptr @pbrt_alloc_dense(i64 %lpb)
   %ia_n = icmp eq ptr %inf_arr, null
   %tr_n = icmp eq ptr %trails, null
@@ -3755,112 +4683,130 @@ bvh_store_ptrs:
   store ptr %depths, ptr %f9, align 8
   store ptr %is_inf, ptr %f10, align 8
   br label %cat_loop
+
 cat_loop:
   %ci = phi i32 [ 0, %bvh_store_ptrs ], [ %ci1, %cat_next ]
   %n_inf = phi i32 [ 0, %bvh_store_ptrs ], [ %n_inf_n, %cat_next ]
   %n_fin = phi i32 [ 0, %bvh_store_ptrs ], [ %n_fin_n, %cat_next ]
   %cd = icmp sge i32 %ci, %n_lights
   br i1 %cd, label %cat_done, label %cat_body
+
 cat_body:
   %ci64 = sext i32 %ci to i64
-  %clp = getelementptr %struct.PbrtLight, ptr %lights, i64 %ci64
-  %ckp = getelementptr %struct.PbrtLight, ptr %clp, i64 0, i32 0
-  %cpp = getelementptr %struct.PbrtLight, ptr %clp, i64 0, i32 4
-  %cmp = getelementptr %struct.PbrtLight, ptr %clp, i64 0, i32 8
-  %cphp = getelementptr %struct.PbrtLight, ptr %clp, i64 0, i32 15
-  %ck = load i32, ptr %ckp, align 4
-  %cphi0 = load float, ptr %cphp, align 4
-  %cphi = call float @llvm.maxnum.f32(float %cphi0, float 0x3F1A36E2E0000000)
-  %k_d = icmp eq i32 %ck, 2
-  %k_u = icmp eq i32 %ck, 4
-  %k_i = icmp eq i32 %ck, 5
-  %k_p = icmp eq i32 %ck, 8
-  %ki0 = or i1 %k_d, %k_u
-  %ki1 = or i1 %k_i, %k_p
-  %is_unb = or i1 %ki0, %ki1
-  br i1 %is_unb, label %add_inf, label %add_fin
+  %clp = getelementptr inbounds %struct.PbrtLight, ptr %lights, i64 %ci64
+  %cat = call i32 @lbvh_compute_light_bounds(ptr %clp, ptr %meshes, ptr %tmp_lb)
+  switch i32 %cat, label %add_zero [
+    i32 0, label %add_inf
+    i32 1, label %add_fin
+  ]
+
 add_inf:
   %ni64 = sext i32 %n_inf to i64
-  %iap = getelementptr i32, ptr %inf_arr, i64 %ni64
+  %iap = getelementptr inbounds i32, ptr %inf_arr, i64 %ni64
   store i32 %ci, ptr %iap, align 4
-  %ifp = getelementptr i32, ptr %is_inf, i64 %ci64
+  %ifp = getelementptr inbounds i32, ptr %is_inf, i64 %ci64
   store i32 1, ptr %ifp, align 4
   %n_inf1 = add i32 %n_inf, 1
   br label %cat_next
+
+add_zero:
+  %izp = getelementptr inbounds i32, ptr %is_inf, i64 %ci64
+  store i32 2, ptr %izp, align 4
+  %dzp = getelementptr inbounds i32, ptr %depths, i64 %ci64
+  store i32 -1, ptr %dzp, align 4
+  br label %cat_next
+
 add_fin:
-  %is_ar = icmp eq i32 %ck, 3
-  br i1 %is_ar, label %fin_area, label %fin_pt
-fin_pt:
-  %pt_v = load %struct.Vec3f, ptr %cpp, align 4
-  %be_pt = call %struct.Bounds3f @pbrt_bounds3_empty()
-  %b_pt = call %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f %be_pt, %struct.Vec3f %pt_v)
-  br label %store_fin
-fin_area:
-  %mid_a = load i32, ptr %cmp, align 4
-  %mid64_a = sext i32 %mid_a to i64
-  %mesh_a = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %mid64_a
-  %nt_ap = getelementptr %struct.PbrtTriMesh, ptr %mesh_a, i64 0, i32 1
-  %nt_a = load i32, ptr %nt_ap, align 4
-  %be_a = call %struct.Bounds3f @pbrt_bounds3_empty()
-  br label %fa_loop
-fa_loop:
-  %ti_a = phi i32 [ 0, %fin_area ], [ %ti_a1, %fa_step ]
-  %ba = phi %struct.Bounds3f [ %be_a, %fin_area ], [ %ba1, %fa_step ]
-  %fad = icmp sge i32 %ti_a, %nt_a
-  br i1 %fad, label %fa_done, label %fa_step
-fa_step:
-  %tb_a = call %struct.Bounds3f @pbrt_tri_bounds(ptr %mesh_a, i32 %ti_a)
-  %ba1 = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %ba, %struct.Bounds3f %tb_a)
-  %ti_a1 = add i32 %ti_a, 1
-  br label %fa_loop
-fa_done:
-  %mn_a = extractvalue %struct.Bounds3f %ba, 0
-  %mx_a = extractvalue %struct.Bounds3f %ba, 1
-  %sa_a = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %mn_a, %struct.Vec3f %mx_a)
-  %ca_a = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sa_a, float 0.5)
-  br label %store_fin
-store_fin:
-  %fb = phi %struct.Bounds3f [ %b_pt, %fin_pt ], [ %ba, %fa_done ]
-  %fc = phi %struct.Vec3f [ %pt_v, %fin_pt ], [ %ca_a, %fa_done ]
   %nf64 = sext i32 %n_fin to i64
-  %dst_p = getelementptr %struct.LBPrim, ptr %lbprims, i64 %nf64
-  %d0 = getelementptr %struct.LBPrim, ptr %dst_p, i64 0, i32 0
-  %d1 = getelementptr %struct.LBPrim, ptr %dst_p, i64 0, i32 1
-  %d2 = getelementptr %struct.LBPrim, ptr %dst_p, i64 0, i32 2
-  %d3 = getelementptr %struct.LBPrim, ptr %dst_p, i64 0, i32 3
+  %dst_p = getelementptr inbounds %struct.LBPrim, ptr %lbprims, i64 %nf64
+  %d0 = getelementptr inbounds %struct.LBPrim, ptr %dst_p, i64 0, i32 0
+  %d1 = getelementptr inbounds %struct.LBPrim, ptr %dst_p, i64 0, i32 1
+  %lb_v = load %struct.LightBounds, ptr %tmp_lb, align 4
   store i32 %ci, ptr %d0, align 4
-  store %struct.Vec3f %fc, ptr %d1, align 4
-  store %struct.Bounds3f %fb, ptr %d2, align 4
-  store float %cphi, ptr %d3, align 4
+  store %struct.LightBounds %lb_v, ptr %d1, align 4
+  %ifp_f = getelementptr inbounds i32, ptr %is_inf, i64 %ci64
+  store i32 0, ptr %ifp_f, align 4
   %n_fin1 = add i32 %n_fin, 1
   br label %cat_next
+
 cat_next:
-  %n_inf_n = phi i32 [ %n_inf1, %add_inf ], [ %n_inf, %store_fin ]
-  %n_fin_n = phi i32 [ %n_fin, %add_inf ], [ %n_fin1, %store_fin ]
+  %n_inf_n = phi i32 [ %n_inf1, %add_inf ], [ %n_inf, %add_zero ], [ %n_inf, %add_fin ]
+  %n_fin_n = phi i32 [ %n_fin, %add_inf ], [ %n_fin, %add_zero ], [ %n_fin1, %add_fin ]
   %ci1 = add i32 %ci, 1
   br label %cat_loop
+
 cat_done:
   store i32 %n_inf, ptr %f7, align 4
   %has_fin = icmp sgt i32 %n_fin, 0
   br i1 %has_fin, label %build_tree, label %free_prims
+
 build_tree:
-  %nf64_t = sext i32 %n_fin to i64
-  %max_n = shl i64 %nf64_t, 1
-  ; sizeof(LightBVHNode) = 32 bytes (2 nodes/CL, shl 5 indexing)
-  %nb = shl i64 %max_n, 5
-  %nodes = call ptr @pbrt_alloc_dense(i64 %nb)
-  %nodes_n = icmp eq ptr %nodes, null
-  br i1 %nodes_n, label %fail_nodes, label %build_tree_ok
+  %is_single = icmp eq i32 %n_fin, 1
+  %n_fin_m1 = sub i32 %n_fin, 1
+  %np_i32 = select i1 %is_single, i32 1, i32 %n_fin_m1
+  %np64 = sext i32 %np_i32 to i64
+  %pair_sz_p = getelementptr %struct.LightSiblingPair, ptr null, i64 1
+  %pair_sz = ptrtoint ptr %pair_sz_p to i64
+  %pbytes0 = mul i64 %np64, %pair_sz
+  %pbytes = add i64 %pbytes0, 64
+  %bdata_sz_p = getelementptr %struct.LightBVHData, ptr null, i64 1
+  %bdata_sz = ptrtoint ptr %bdata_sz_p to i64
+  %bdata = call ptr @lml_alloc_zero(i64 %bdata_sz)
+  %pairs_raw = call ptr @pbrt_alloc_dense(i64 %pbytes)
+  %bd_n = icmp eq ptr %bdata, null
+  %pr_n = icmp eq ptr %pairs_raw, null
+  %bt_oom = or i1 %bd_n, %pr_n
+  br i1 %bt_oom, label %fail_nodes, label %build_tree_ok
+
 fail_nodes:
+  call void @lml_free(ptr %bdata)
+  call void @lml_free(ptr %pairs_raw)
   store i32 0, ptr %f0, align 4
   br label %free_prims
+
 build_tree_ok:
-  store i32 0, ptr %ncnt, align 4
-  %root = call i32 @lbvh_build_rec(ptr %lbprims, i32 0, i32 %n_fin, ptr %nodes, ptr %ncnt, ptr %trails, ptr %depths, i64 0, i32 0)
-  %nc = load i32, ptr %ncnt, align 4
-  store ptr %nodes, ptr %f4, align 8
+  ; Align pairs pointer to 64B cache-line boundary
+  %pr_i = ptrtoint ptr %pairs_raw to i64
+  %pr_p63 = add i64 %pr_i, 63
+  %pr_al = and i64 %pr_p63, -64
+  %pairs = inttoptr i64 %pr_al to ptr
+  %bd0 = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 0
+  %bd1 = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 1
+  %bd2 = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 2
+  %bd3 = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 3
+  store ptr %pairs, ptr %bd0, align 8
+  store ptr %pairs_raw, ptr %bd1, align 8
+  br i1 %is_single, label %build_single, label %build_multi
+
+build_single:
+  %sl_id_p = getelementptr inbounds %struct.LBPrim, ptr %lbprims, i64 0, i32 0
+  %sl_lb_p = getelementptr inbounds %struct.LBPrim, ptr %lbprims, i64 0, i32 1
+  %sl_id = load i32, ptr %sl_id_p, align 4
+  %sl_lb = load %struct.LightBounds, ptr %sl_lb_p, align 4
+  %sl_emp = call %struct.LightBounds @lb_empty()
+  %sl_ref = xor i32 %sl_id, -1
+  call void @lb_fill_sibling_pair(ptr %pairs, %struct.LightBounds %sl_lb, %struct.LightBounds %sl_emp, i32 %sl_ref, i32 0)
+  %sl64 = sext i32 %sl_id to i64
+  %sl_tp = getelementptr inbounds i64, ptr %trails, i64 %sl64
+  %sl_dp = getelementptr inbounds i32, ptr %depths, i64 %sl64
+  store i64 0, ptr %sl_tp, align 8
+  store i32 0, ptr %sl_dp, align 4
+  store i32 1, ptr %bd2, align 4
+  store i32 %sl_id, ptr %bd3, align 4
+  store ptr %bdata, ptr %f4, align 8
+  store i32 1, ptr %f5, align 4
+  br label %free_prims
+
+build_multi:
+  store i32 0, ptr %pcnt, align 4
+  %root = call i32 @lbvh_build_rec(ptr %lbprims, i32 0, i32 %n_fin, ptr %pairs, ptr %pcnt, ptr %trails, ptr %depths, i64 0, i32 0, ptr %root_lb)
+  %nc = load i32, ptr %pcnt, align 4
+  store i32 %nc, ptr %bd2, align 4
+  store i32 -1, ptr %bd3, align 4
+  store ptr %bdata, ptr %f4, align 8
   store i32 %nc, ptr %f5, align 4
   br label %free_prims
+
 free_prims:
   call void @lml_free(ptr %lbprims)
   br label %done
@@ -3872,26 +4818,44 @@ define dso_local void @pbrt_light_sampler_free(ptr %ls) nounwind {
 entry:
   %f3 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 3
   %f4 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 4
+  %f5 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 5
   %f6 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 6
+  %f7 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 7
   %f8 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 8
   %f9 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 9
   %f10 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 10
   call void @pbrt_pc1d_free(ptr %f3)
-  %p4 = load ptr, ptr %f4, align 8
+  %bdata = load ptr, ptr %f4, align 8
+  %has_bd = icmp ne ptr %bdata, null
+  br i1 %has_bd, label %free_bd, label %free_rest
+free_bd:
+  %pr_p = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 1
+  %pr = load ptr, ptr %pr_p, align 8
+  call void @lml_free(ptr %pr)
+  call void @lml_free(ptr %bdata)
+  store ptr null, ptr %f4, align 8
+  store i32 0, ptr %f5, align 4
+  br label %free_rest
+free_rest:
   %p6 = load ptr, ptr %f6, align 8
   %p8 = load ptr, ptr %f8, align 8
   %p9 = load ptr, ptr %f9, align 8
   %p10 = load ptr, ptr %f10, align 8
-  call void @lml_free(ptr %p4)
   call void @lml_free(ptr %p6)
   call void @lml_free(ptr %p8)
   call void @lml_free(ptr %p9)
   call void @lml_free(ptr %p10)
+  store ptr null, ptr %f6, align 8
+  store i32 0, ptr %f7, align 4
+  store ptr null, ptr %f8, align 8
+  store ptr null, ptr %f9, align 8
+  store ptr null, ptr %f10, align 8
   ret void
 }
 
-; Sample one light index; writes PMF into *out_pmf; returns -1 if no lights.
-define dso_local i32 @pbrt_light_sampler_sample(ptr noalias captures(none) %ls, %struct.Vec3f %p, float %u_in, ptr noalias captures(none) %out_pmf) nounwind {
+; Sample one light index given receiving position p and shading normal n ((0,0,0) for media);
+; writes PMF into *out_pmf; returns -1 if no light has nonzero importance.
+define dso_local i32 @pbrt_light_sampler_sample(ptr noalias captures(none) %ls, %struct.Vec3f %p, %struct.Vec3f %n, float %u_in, ptr noalias captures(none) %out_pmf) nounwind {
 entry:
   %pdf_p = alloca float, align 4
   %idx_p = alloca i32, align 4
@@ -3937,23 +4901,24 @@ k_pow:
   ret i32 %idx_pw
 
 k_bvh:
-  %nodes_k = load ptr, ptr %f4, align 8
-  %nn = load i32, ptr %f5, align 4
+  %bdata = load ptr, ptr %f4, align 8
+  %np = load i32, ptr %f5, align 4
   %n_inf = load i32, ptr %f7, align 4
-  %has_nodes = icmp ne ptr %nodes_k, null
-  %nn_pos = icmp sgt i32 %nn, 0
-  %has_bvh = and i1 %has_nodes, %nn_pos
+  %has_bd = icmp ne ptr %bdata, null
+  %np_pos = icmp sgt i32 %np, 0
+  %has_bvh = and i1 %has_bd, %np_pos
   %b_one = zext i1 %has_bvh to i32
   %tot_top = add i32 %n_inf, %b_one
   %tot_zero = icmp sle i32 %tot_top, 0
   br i1 %tot_zero, label %ret_none, label %k_bvh_go
 
 k_bvh_go:
+  %u_cl = call float @pbrt_clampf(float %u_in, float 0.0, float 0x3FEFFFFFE0000000)
   %n_inf_f = sitofp i32 %n_inf to float
   %tot_top_f = sitofp i32 %tot_top to float
   %p_inf = fdiv float %n_inf_f, %tot_top_f
   %no_bvh = xor i1 %has_bvh, true
-  %lt_pinf = fcmp olt float %u_in, %p_inf
+  %lt_pinf = fcmp olt float %u_cl, %p_inf
   %pick_inf = or i1 %no_bvh, %lt_pinf
   br i1 %pick_inf, label %bvh_inf, label %bvh_tree
 
@@ -3965,13 +4930,14 @@ bvh_inf:
   br i1 %inf_bad, label %ret_none, label %bvh_inf_ok
 bvh_inf_ok:
   %pinf_pos = fcmp ogt float %p_inf, 0.0
-  %u_inf_r = fdiv float %u_in, %p_inf
-  %u_inf = select i1 %pinf_pos, float %u_inf_r, float 0.0
+  %u_inf_r = fdiv float %u_cl, %p_inf
+  %u_inf0 = select i1 %pinf_pos, float %u_inf_r, float 0.0
+  %u_inf = call float @llvm.minnum.f32(float %u_inf0, float 0x3FEFFFFFE0000000)
   %ii_f = fmul float %u_inf, %n_inf_f
   %nim1 = sub i32 %n_inf, 1
   %ii = call i32 @safe_fptosi_clamped(float %ii_f, i32 %nim1)
   %ii64 = sext i32 %ii to i64
-  %lp_i = getelementptr i32, ptr %inf_arr, i64 %ii64
+  %lp_i = getelementptr inbounds i32, ptr %inf_arr, i64 %ii64
   %lid_i = load i32, ptr %lp_i, align 4
   %pmf_i = fdiv float 1.0, %tot_top_f
   store float %pmf_i, ptr %out_pmf, align 4
@@ -3981,71 +4947,116 @@ bvh_tree:
   %p_tree = fsub float 1.0, %p_inf
   %pt_ok = fcmp ogt float %p_tree, 0.0
   br i1 %pt_ok, label %bvh_tree_go, label %ret_none
+
 bvh_tree_go:
-  %u0 = fsub float %u_in, %p_inf
+  %pairs_p = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 0
+  %sli_p = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 3
+  %pairs = load ptr, ptr %pairs_p, align 8
+  %sli = load i32, ptr %sli_p, align 4
+  %u0 = fsub float %u_cl, %p_inf
   %u_t0 = fdiv float %u0, %p_tree
   %u_t = call float @pbrt_clampf(float %u_t0, float 0.0, float 0x3FEFFFFFE0000000)
-  %px_s = extractvalue %struct.Vec3f %p, 0
-  %py_s = extractvalue %struct.Vec3f %p, 1
-  %pz_s = extractvalue %struct.Vec3f %p, 2
-  %vp_s0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 0.0>, float %px_s, i32 0
-  %vp_s1 = insertelement <4 x float> %vp_s0, float %py_s, i32 1
-  %vp_s = insertelement <4 x float> %vp_s1, float %pz_s, i32 2
-  br label %descend
+
+  ; Splat query point p into 2-wide vectors once
+  %px = extractvalue %struct.Vec3f %p, 0
+  %py = extractvalue %struct.Vec3f %p, 1
+  %pz = extractvalue %struct.Vec3f %p, 2
+  %px_i = insertelement <2 x float> poison, float %px, i32 0
+  %px2 = shufflevector <2 x float> %px_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %py_i = insertelement <2 x float> poison, float %py, i32 0
+  %py2 = shufflevector <2 x float> %py_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %pz_i = insertelement <2 x float> poison, float %pz, i32 0
+  %pz2 = shufflevector <2 x float> %pz_i, <2 x float> poison, <2 x i32> zeroinitializer
+
+  ; Normalize receiving shading normal once (|n|^2 > 0 => surface, else media)
+  %nl2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
+  %has_n = fcmp ogt float %nl2, 0.0
+  br i1 %has_n, label %norm_n, label %after_n
+norm_n:
+  %nlen = call float @llvm.sqrt.f32(float %nl2)
+  %inv_nl = fdiv float 1.0, %nlen
+  %nn = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n, float %inv_nl)
+  %nx = extractvalue %struct.Vec3f %nn, 0
+  %ny = extractvalue %struct.Vec3f %nn, 1
+  %nz = extractvalue %struct.Vec3f %nn, 2
+  %nx_i = insertelement <2 x float> poison, float %nx, i32 0
+  %nx2_v = shufflevector <2 x float> %nx_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %ny_i = insertelement <2 x float> poison, float %ny, i32 0
+  %ny2_v = shufflevector <2 x float> %ny_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %nz_i = insertelement <2 x float> poison, float %nz, i32 0
+  %nz2_v = shufflevector <2 x float> %nz_i, <2 x float> poison, <2 x i32> zeroinitializer
+  br label %after_n
+after_n:
+  %nx2 = phi <2 x float> [ zeroinitializer, %bvh_tree_go ], [ %nx2_v, %norm_n ]
+  %ny2 = phi <2 x float> [ zeroinitializer, %bvh_tree_go ], [ %ny2_v, %norm_n ]
+  %nz2 = phi <2 x float> [ zeroinitializer, %bvh_tree_go ], [ %nz2_v, %norm_n ]
+
+  %is_single = icmp sge i32 %sli, 0
+  br i1 %is_single, label %single_leaf, label %descend
+
+single_leaf:
+  %vimp_s = call <2 x float> @lbvh_pair_imp2(ptr %pairs, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %imp_s0 = extractelement <2 x float> %vimp_s, i32 0
+  %s_ok = fcmp ogt float %imp_s0, 0.0
+  br i1 %s_ok, label %single_hit, label %ret_none
+single_hit:
+  store float %p_tree, ptr %out_pmf, align 4
+  ret i32 %sli
 
 descend:
-  %cur = phi i32 [ 0, %bvh_tree_go ], [ %next_c, %desc_step ]
-  %u_cur = phi float [ %u_t, %bvh_tree_go ], [ %u_next, %desc_step ]
-  %pmf_cur = phi float [ %p_tree, %bvh_tree_go ], [ %pmf_next, %desc_step ]
+  %cur = phi i32 [ 0, %after_n ], [ %next_ref, %desc_cont ]
+  %u_cur = phi float [ %u_t, %after_n ], [ %u_next, %desc_cont ]
+  %pmf_cur = phi float [ %p_tree, %after_n ], [ %pmf_next, %desc_cont ]
   %cur64 = sext i32 %cur to i64
-  %np = getelementptr inbounds %struct.LightBVHNode, ptr %nodes_k, i64 %cur64
-  %l_p = getelementptr inbounds %struct.LightBVHNode, ptr %np, i64 0, i32 2
-  %r_p = getelementptr inbounds %struct.LightBVHNode, ptr %np, i64 0, i32 3
-  %lc = load i32, ptr %l_p, align 4
-  %rc = load i32, ptr %r_p, align 4
-  %is_leaf = icmp slt i32 %rc, 0
-  br i1 %is_leaf, label %bvh_leaf, label %desc_step
+  %pair = getelementptr inbounds %struct.LightSiblingPair, ptr %pairs, i64 %cur64
+  %vimp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %ci0 = extractelement <2 x float> %vimp, i32 0
+  %ci1 = extractelement <2 x float> %vimp, i32 1
+  %sum_w = fadd contract nsz float %ci0, %ci1
+  %sum_ok = fcmp ogt float %sum_w, 0.0
+  br i1 %sum_ok, label %desc_pick, label %ret_none
 
-bvh_leaf:
-  store float %pmf_cur, ptr %out_pmf, align 4
-  ret i32 %lc
+desc_pick:
+  ; Exact upstream 2-element SampleDiscrete (matches v4 & c bit-for-bit)
+  %up0 = fmul float %u_cur, %sum_w
+  %up_eq = fcmp oeq float %up0, %sum_w
+  br i1 %up_eq, label %up_fix, label %up_ready
+up_fix:
+  %up_dn = call float @lml_next_float_down(float %up0)
+  br label %up_ready
+up_ready:
+  %up = phi float [ %up0, %desc_pick ], [ %up_dn, %up_fix ]
+  %go_l = fcmp ogt float %ci0, %up
+  %imp_sel = select i1 %go_l, float %ci0, float %ci1
+  %up_r = fsub float %up, %ci0
+  %u_num = select i1 %go_l, float %up, float %up_r
+  %node_pmf = fdiv float %imp_sel, %sum_w
+  %np_ok = fcmp ogt float %node_pmf, 0.0
+  br i1 %np_ok, label %desc_step, label %ret_none
 
 desc_step:
-  %lc64 = sext i32 %lc to i64
-  %rc64 = sext i32 %rc to i64
-  %lnp = getelementptr inbounds %struct.LightBVHNode, ptr %nodes_k, i64 %lc64
-  %rnp = getelementptr inbounds %struct.LightBVHNode, ptr %nodes_k, i64 %rc64
-  %vimp = call <4 x float> @lbvh_pair_imp2(ptr %lnp, ptr %rnp, <4 x float> %vp_s)
-  %imp_l = extractelement <4 x float> %vimp, i32 0
-  %imp_r = extractelement <4 x float> %vimp, i32 1
-  %isum = fadd contract nsz float %imp_l, %imp_r
-  %s_ok = fcmp ogt float %isum, 0.0
-  %il_s = select i1 %s_ok, float %imp_l, float 0.5
-  %ir_s = select i1 %s_ok, float %imp_r, float 0.5
-  %isum_s = select i1 %s_ok, float %isum, float 1.0
-  %u_sc = fmul contract nsz float %u_cur, %isum_s
-  %go_l = fcmp olt float %u_sc, %il_s
-  %u_rs = fsub contract nsz float %u_sc, %il_s
-  %u_num0 = select i1 %go_l, float %u_sc, float %u_rs
-  %imp_sel = select i1 %go_l, float %il_s, float %ir_s
-  %sel_pos = fcmp ogt float %imp_sel, 0.0
-  %u_num1 = select i1 %sel_pos, float %u_num0, float 0.0
-  %den_u = select i1 %sel_pos, float %imp_sel, float 1.0
-  ; Single 2-wide SIMD fdiv computes BOTH pmf_sel = imp_sel/isum_s and u_next = u_num/imp_sel in parallel!
-  %vn0 = insertelement <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, float %imp_sel, i32 0
-  %vnum = insertelement <4 x float> %vn0, float %u_num1, i32 1
-  %vd0 = insertelement <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, float %isum_s, i32 0
-  %vden = insertelement <4 x float> %vd0, float %den_u, i32 1
-  %vq = fdiv contract nsz <4 x float> %vnum, %vden
-  %pmf_sel = extractelement <4 x float> %vq, i32 0
-  %u_n0 = extractelement <4 x float> %vq, i32 1
+  %pmf_next = fmul float %pmf_cur, %node_pmf
+  %u_n0 = fdiv float %u_num, %imp_sel
   %u_next = call float @pbrt_clampf(float %u_n0, float 0.0, float 0x3FEFFFFFE0000000)
-  %pmf_next = fmul contract nsz float %pmf_cur, %pmf_sel
-  %next_c = select i1 %go_l, i32 %lc, i32 %rc
+  %c0_p = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 13
+  %c1_p = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 14
+  %c0_ref = load i32, ptr %c0_p, align 4
+  %c1_ref = load i32, ptr %c1_p, align 4
+  %next_ref = select i1 %go_l, i32 %c0_ref, i32 %c1_ref
+  %is_leaf = icmp slt i32 %next_ref, 0
+  br i1 %is_leaf, label %bvh_leaf, label %desc_cont
+
+desc_cont:
   br label %descend
+
+bvh_leaf:
+  %lid_leaf = xor i32 %next_ref, -1
+  store float %pmf_next, ptr %out_pmf, align 4
+  ret i32 %lid_leaf
 }
 
-define dso_local float @pbrt_light_sampler_pmf(ptr captures(none) %ls, %struct.Vec3f %p, i32 %light_id) nounwind memory(read) {
+; Evaluate exact sampling PMF of light_id at receiving position p and shading normal n ((0,0,0) for media).
+define dso_local float @pbrt_light_sampler_pmf(ptr captures(none) %ls, %struct.Vec3f %p, %struct.Vec3f %n, i32 %light_id) nounwind memory(read) {
 entry:
   %f0 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 1
@@ -4054,7 +5065,6 @@ entry:
   %f5 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 5
   %f7 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 7
   %f8 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 8
-  %f9 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 9
   %f10 = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 10
 
   %kind = load i32, ptr %f0, align 4
@@ -4099,27 +5109,31 @@ p_pow_ok:
   ret float %res_p
 
 p_bvh:
-  %nodes = load ptr, ptr %f4, align 8
-  %nn = load i32, ptr %f5, align 4
+  %bdata = load ptr, ptr %f4, align 8
+  %np = load i32, ptr %f5, align 4
   %n_inf = load i32, ptr %f7, align 4
   %is_inf_arr = load ptr, ptr %f10, align 8
   %iia_n = icmp eq ptr %is_inf_arr, null
   br i1 %iia_n, label %ret0, label %p_bvh_go
+
 p_bvh_go:
-  %has_nd = icmp ne ptr %nodes, null
-  %nn_pos = icmp sgt i32 %nn, 0
-  %has_bvh = and i1 %has_nd, %nn_pos
+  %has_bd = icmp ne ptr %bdata, null
+  %np_pos = icmp sgt i32 %np, 0
+  %has_bvh = and i1 %has_bd, %np_pos
   %b_one = zext i1 %has_bvh to i32
   %tot_top = add i32 %n_inf, %b_one
   %tt_bad = icmp sle i32 %tot_top, 0
   br i1 %tt_bad, label %ret0, label %p_bvh_chk
+
 p_bvh_chk:
   %tot_top_f = sitofp i32 %tot_top to float
   %lid64 = sext i32 %light_id to i64
-  %iip = getelementptr i32, ptr %is_inf_arr, i64 %lid64
-  %iif = load i32, ptr %iip, align 4
-  %is_inf = icmp ne i32 %iif, 0
-  br i1 %is_inf, label %pb_inf, label %pb_tree
+  %iip = getelementptr inbounds i32, ptr %is_inf_arr, i64 %lid64
+  %flag = load i32, ptr %iip, align 4
+  switch i32 %flag, label %ret0 [
+    i32 0, label %pb_tree
+    i32 1, label %pb_inf
+  ]
 
 pb_inf:
   %pmf_i = fdiv float 1.0, %tot_top_f
@@ -4127,73 +5141,106 @@ pb_inf:
 
 pb_tree:
   %trails = load ptr, ptr %f8, align 8
-  %depths = load ptr, ptr %f9, align 8
   %tr_n = icmp eq ptr %trails, null
-  %dp_n = icmp eq ptr %depths, null
   %no_tr = xor i1 %has_bvh, true
-  %tb0 = or i1 %tr_n, %dp_n
-  %tb_bad = or i1 %tb0, %no_tr
+  %tb_bad = or i1 %tr_n, %no_tr
   br i1 %tb_bad, label %ret0, label %pb_tree_ok
 
 pb_tree_ok:
-  %tp = getelementptr i64, ptr %trails, i64 %lid64
-  %dp = getelementptr i32, ptr %depths, i64 %lid64
-  %trail = load i64, ptr %tp, align 8
-  %depth = load i32, ptr %dp, align 4
+  %pairs_p = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 0
+  %sli_p = getelementptr inbounds %struct.LightBVHData, ptr %bdata, i64 0, i32 3
+  %pairs = load ptr, ptr %pairs_p, align 8
+  %sli = load i32, ptr %sli_p, align 4
   %n_inf_f = sitofp i32 %n_inf to float
   %p_inf = fdiv float %n_inf_f, %tot_top_f
   %p_tree = fsub float 1.0, %p_inf
-  %px_w = extractvalue %struct.Vec3f %p, 0
-  %py_w = extractvalue %struct.Vec3f %p, 1
-  %pz_w = extractvalue %struct.Vec3f %p, 2
-  %vp_w0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 0.0>, float %px_w, i32 0
-  %vp_w1 = insertelement <4 x float> %vp_w0, float %py_w, i32 1
-  %vp_w = insertelement <4 x float> %vp_w1, float %pz_w, i32 2
+
+  ; Splat query point p once
+  %px = extractvalue %struct.Vec3f %p, 0
+  %py = extractvalue %struct.Vec3f %p, 1
+  %pz = extractvalue %struct.Vec3f %p, 2
+  %px_i = insertelement <2 x float> poison, float %px, i32 0
+  %px2 = shufflevector <2 x float> %px_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %py_i = insertelement <2 x float> poison, float %py, i32 0
+  %py2 = shufflevector <2 x float> %py_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %pz_i = insertelement <2 x float> poison, float %pz, i32 0
+  %pz2 = shufflevector <2 x float> %pz_i, <2 x float> poison, <2 x i32> zeroinitializer
+
+  ; Normalize receiving shading normal identically to Sample
+  %nl2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %n)
+  %has_n = fcmp ogt float %nl2, 0.0
+  br i1 %has_n, label %p_norm_n, label %p_after_n
+p_norm_n:
+  %nlen = call float @llvm.sqrt.f32(float %nl2)
+  %inv_nl = fdiv float 1.0, %nlen
+  %nn = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n, float %inv_nl)
+  %nx = extractvalue %struct.Vec3f %nn, 0
+  %ny = extractvalue %struct.Vec3f %nn, 1
+  %nz = extractvalue %struct.Vec3f %nn, 2
+  %nx_i = insertelement <2 x float> poison, float %nx, i32 0
+  %nx2_v = shufflevector <2 x float> %nx_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %ny_i = insertelement <2 x float> poison, float %ny, i32 0
+  %ny2_v = shufflevector <2 x float> %ny_i, <2 x float> poison, <2 x i32> zeroinitializer
+  %nz_i = insertelement <2 x float> poison, float %nz, i32 0
+  %nz2_v = shufflevector <2 x float> %nz_i, <2 x float> poison, <2 x i32> zeroinitializer
+  br label %p_after_n
+p_after_n:
+  %nx2 = phi <2 x float> [ zeroinitializer, %pb_tree_ok ], [ %nx2_v, %p_norm_n ]
+  %ny2 = phi <2 x float> [ zeroinitializer, %pb_tree_ok ], [ %ny2_v, %p_norm_n ]
+  %nz2 = phi <2 x float> [ zeroinitializer, %pb_tree_ok ], [ %nz2_v, %p_norm_n ]
+
+  %is_single = icmp sge i32 %sli, 0
+  br i1 %is_single, label %p_single, label %p_walk_init
+
+p_single:
+  %vimp_s = call <2 x float> @lbvh_pair_imp2(ptr %pairs, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %imp_s0 = extractelement <2 x float> %vimp_s, i32 0
+  %s_ok = fcmp ogt float %imp_s0, 0.0
+  %s_res = select i1 %s_ok, float %p_tree, float 0.0
+  ret float %s_res
+
+p_walk_init:
+  %tp = getelementptr inbounds i64, ptr %trails, i64 %lid64
+  %trail = load i64, ptr %tp, align 8
   br label %walk
 
 walk:
-  %cur = phi i32 [ 0, %pb_tree_ok ], [ %next_c, %wstep_go ]
-  %d = phi i32 [ 0, %pb_tree_ok ], [ %d1, %wstep_go ]
-  %pmf = phi float [ %p_tree, %pb_tree_ok ], [ %pmf_n, %wstep_go ]
-  %wdone = icmp sge i32 %d, %depth
-  br i1 %wdone, label %wdone_lbl, label %wstep_ld
-
-wstep_ld:
+  %cur = phi i32 [ 0, %p_walk_init ], [ %next_ref, %w_cont ]
+  %d = phi i32 [ 0, %p_walk_init ], [ %d1, %w_cont ]
+  %pmf = phi float [ %p_tree, %p_walk_init ], [ %pmf_n, %w_cont ]
   %cur64 = sext i32 %cur to i64
-  %np = getelementptr inbounds %struct.LightBVHNode, ptr %nodes, i64 %cur64
-  %l_p = getelementptr inbounds %struct.LightBVHNode, ptr %np, i64 0, i32 2
-  %r_p = getelementptr inbounds %struct.LightBVHNode, ptr %np, i64 0, i32 3
-  %lc = load i32, ptr %l_p, align 4
-  %rc = load i32, ptr %r_p, align 4
-  %is_leaf_w = icmp slt i32 %rc, 0
-  br i1 %is_leaf_w, label %wdone_lbl, label %wstep_go
-
-wstep_go:
-  %lc64 = sext i32 %lc to i64
-  %rc64 = sext i32 %rc to i64
-  %lnp = getelementptr inbounds %struct.LightBVHNode, ptr %nodes, i64 %lc64
-  %rnp = getelementptr inbounds %struct.LightBVHNode, ptr %nodes, i64 %rc64
-  %vimp = call <4 x float> @lbvh_pair_imp2(ptr %lnp, ptr %rnp, <4 x float> %vp_w)
-  %imp_l = extractelement <4 x float> %vimp, i32 0
-  %imp_r = extractelement <4 x float> %vimp, i32 1
-  %isum = fadd contract nsz float %imp_l, %imp_r
-  %s_ok = fcmp ogt float %isum, 0.0
-  %il_s = select i1 %s_ok, float %imp_l, float 0.5
-  %ir_s = select i1 %s_ok, float %imp_r, float 0.5
-  %isum_s = select i1 %s_ok, float %isum, float 1.0
+  %pair = getelementptr inbounds %struct.LightSiblingPair, ptr %pairs, i64 %cur64
+  %vimp = call <2 x float> @lbvh_pair_imp2(ptr %pair, <2 x float> %px2, <2 x float> %py2, <2 x float> %pz2, <2 x float> %nx2, <2 x float> %ny2, <2 x float> %nz2, i1 %has_n)
+  %ci0 = extractelement <2 x float> %vimp, i32 0
+  %ci1 = extractelement <2 x float> %vimp, i32 1
+  %sum_w = fadd contract nsz float %ci0, %ci1
   %d64 = zext i32 %d to i64
   %sh = lshr i64 %trail, %d64
   %bit = and i64 %sh, 1
   %go_r = icmp ne i64 %bit, 0
-  %imp_sel = select i1 %go_r, float %ir_s, float %il_s
-  %psel = fdiv contract nsz float %imp_sel, %isum_s
-  %pmf_n = fmul contract nsz float %pmf, %psel
-  %next_c = select i1 %go_r, i32 %rc, i32 %lc
+  %imp_sel = select i1 %go_r, float %ci1, float %ci0
+  %ws_ok = fcmp ogt float %sum_w, 0.0
+  %wi_ok = fcmp ogt float %imp_sel, 0.0
+  %w_ok = and i1 %ws_ok, %wi_ok
+  br i1 %w_ok, label %w_step, label %ret0
+
+w_step:
+  %psel = fdiv float %imp_sel, %sum_w
+  %pmf_n = fmul float %pmf, %psel
+  %c0_p = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 13
+  %c1_p = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 14
+  %c0_ref = load i32, ptr %c0_p, align 4
+  %c1_ref = load i32, ptr %c1_p, align 4
+  %next_ref = select i1 %go_r, i32 %c1_ref, i32 %c0_ref
+  %is_leaf = icmp slt i32 %next_ref, 0
+  br i1 %is_leaf, label %wdone_lbl, label %w_cont
+
+w_cont:
   %d1 = add nuw nsw i32 %d, 1
   br label %walk
 
 wdone_lbl:
-  ret float %pmf
+  ret float %pmf_n
 }
 
 !0 = !{}

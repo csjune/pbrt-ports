@@ -99,7 +99,7 @@
   ptr, i32, i32, ptr
 }
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
 }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -193,8 +193,8 @@ declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
 declare <4 x float> @pbrt_si_compute_uv_diffs_approx(ptr, ptr, float, ptr) memory(read)
 
-declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, float, ptr)
-declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, i32)
+declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -888,7 +888,7 @@ sca_nee:
 med_nee_q:
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %mpt, float %u_ls, ptr %p_l_a)
+  %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %mpt, %struct.Vec3f zeroinitializer, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %lok0 = icmp sge i32 %lid, 0
   %lok0b = icmp slt i32 %lid, %n_lights
@@ -1211,7 +1211,7 @@ nomis:
   %den0 = call float @pbrt_spec_avg(<4 x float> %ru)
   br label %inf_add
 mis:
-  %pl = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, i32 %ilid)
+  %pl = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, i32 %ilid)
   %lpdf = call float @pbrt_light_pdf_li(ptr %ilt, %struct.Vec3f %prev_p, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, %struct.Vec3f %rd, i32 1)
   %pdfl = fmul float %pl, %lpdf
   %vpl = call <4 x float> @wf_splat4(float %pdfl)
@@ -1472,7 +1472,8 @@ al_nomis:
   %den_a0 = call float @pbrt_spec_avg(<4 x float> %ru)
   br label %al_add
 al_mis:
-  %pla = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, i32 %al_id)
+  %prev_n_al = load %struct.Vec3f, ptr %pn_p, align 4
+  %pla = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n_al, i32 %al_id)
   %lpdfa = call float @pbrt_light_pdf_li(ptr %alt, %struct.Vec3f %prev_p, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %rd, i32 1)
   %pdfla = fmul float %pla, %lpdfa
   %vpla = call <4 x float> @wf_splat4(float %pdfla)
@@ -1613,7 +1614,7 @@ after_bump:
 nee_sample:
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %si_p, float %u_ls, ptr %p_l_a)
+  %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %si_p, %struct.Vec3f %si_ns, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %lok0 = icmp sge i32 %lid, 0
   %lok0b = icmp slt i32 %lid, %n_lights

@@ -117,6 +117,9 @@ declare float @pbrt_pc1d_sample(ptr, float, ptr, ptr)
 declare float @pbrt_radical_inverse(i32, i64)
 declare i32 @pbrt_fast_owen_scramble(i32, i32)
 declare float @pbrt_sobol_sample(i64, i32, i32, i32)
+declare <8 x float> @pbrt_sobol_sample_block8(i64, i32, <8 x i32>, i32)
+declare <8 x float> @pbrt_sobol_sample_block8_seed0(i64, i32)
+declare i64 @lml_hash_u64(i64, i64)
 declare %struct.Vec2f @pbrt_get_pmj02bn_sample(i32, i32)
 declare float @pbrt_bluenoise(i32, i32, i32)
 declare i64 @pbrt_encode_morton2(i32, i32)
@@ -165,6 +168,7 @@ declare float @pbrt_hg_sample(%struct.Vec3f, float, %struct.Vec2f, ptr)
 @n_t11 = private unnamed_addr constant [29 x i8] c"math/edge_nan_clamp_mat_quad\00", align 1
 @n_t12 = private unnamed_addr constant [29 x i8] c"math/edge_ld_hg_spec_heurist\00", align 1
 @n_t13 = private unnamed_addr constant [29 x i8] c"math/linear_bilinear_zero_wt\00", align 1
+@n_t14 = private unnamed_addr constant [27 x i8] c"math/sobol_simd8_bit_exact\00", align 1
 
 @m_ok = private unnamed_addr constant [11 x i8] c"math check\00", align 1
 @s_d65 = private unnamed_addr constant [13 x i8] c"stdillum-D65\00", align 1
@@ -1216,6 +1220,149 @@ entry:
   ret void
 }
 
+; ============================================================================
+; 14. Bit-Exact 8-Wide Transposed SIMD Sobol Parity vs Scalar Sobol
+; ============================================================================
+@g_sobol_test_idx = private unnamed_addr constant [9 x i64] [
+  i64 0, i64 1, i64 7, i64 42, i64 1023, i64 65537,
+  i64 3022414830240103, i64 4503599627370495, i64 4503599627370497
+], align 8
+
+define internal void @t_sobol_simd8() nounwind {
+entry:
+  %vbuf = alloca [8 x float], align 32
+  %sbuf = alloca [8 x i32], align 32
+  call void @lml_test_begin(ptr @n_t14)
+  br label %idx_loop
+
+idx_loop:
+  %ii = phi i64 [ 0, %entry ], [ %ii_next, %idx_done ]
+  %idx_end = icmp uge i64 %ii, 9
+  br i1 %idx_end, label %test_seed0, label %idx_body
+
+idx_body:
+  %ip = getelementptr inbounds [9 x i64], ptr @g_sobol_test_idx, i64 0, i64 %ii
+  %a = load i64, ptr %ip, align 8
+  br label %blk_loop
+
+blk_loop:
+  ; Test all 128 blocks (dims 0..1023, including dims 0-1) + wrapped blocks 128..131
+  %blk = phi i32 [ 0, %idx_body ], [ %blk_next, %blk_done ]
+  %blk_end = icmp sge i32 %blk, 132
+  br i1 %blk_end, label %idx_done, label %build_seeds
+
+build_seeds:
+  %sl = phi i32 [ 0, %blk_loop ], [ %sl_n, %build_seeds ]
+  %svec = phi <8 x i32> [ zeroinitializer, %blk_loop ], [ %svec_n, %build_seeds ]
+  %b_base = shl i32 %blk, 3
+  %dim_s = add i32 %b_base, %sl
+  %ii32 = trunc i64 %ii to i32
+  %s_mix0 = mul i32 %dim_s, -1640531527
+  %s_mix1 = mul i32 %ii32, 2246822519
+  %sd_v = xor i32 %s_mix0, %s_mix1
+  %sl64 = zext nneg i32 %sl to i64
+  %sdp = getelementptr inbounds [8 x i32], ptr %sbuf, i64 0, i64 %sl64
+  store i32 %sd_v, ptr %sdp, align 4
+  %svec_n = insertelement <8 x i32> %svec, i32 %sd_v, i32 %sl
+  %sl_n = add nuw nsw i32 %sl, 1
+  %sl_more = icmp slt i32 %sl_n, 8
+  br i1 %sl_more, label %build_seeds, label %check_scr
+
+check_scr:
+  %v_scr = call <8 x float> @pbrt_sobol_sample_block8(i64 %a, i32 %blk, <8 x i32> %svec_n, i32 1)
+  store <8 x float> %v_scr, ptr %vbuf, align 32
+  br label %cmp_scr
+
+cmp_scr:
+  %cl = phi i32 [ 0, %check_scr ], [ %cl_n, %cmp_scr ]
+  %cl64 = zext nneg i32 %cl to i64
+  %vp = getelementptr inbounds [8 x float], ptr %vbuf, i64 0, i64 %cl64
+  %sp = getelementptr inbounds [8 x i32], ptr %sbuf, i64 0, i64 %cl64
+  %got_f = load float, ptr %vp, align 4
+  %sd_c = load i32, ptr %sp, align 4
+  %dim_c = add i32 %b_base, %cl
+  %ref_f = call float @pbrt_sobol_sample(i64 %a, i32 %dim_c, i32 %sd_c, i32 1)
+  %got_u = bitcast float %got_f to i32
+  %ref_u = bitcast float %ref_f to i32
+  %eq_s = icmp eq i32 %got_u, %ref_u
+  %eq_si = zext i1 %eq_s to i32
+  call void @lml_test_assert_true(i32 %eq_si, ptr @m_ok)
+  %cl_n = add nuw nsw i32 %cl, 1
+  %cl_more = icmp slt i32 %cl_n, 8
+  br i1 %cl_more, label %cmp_scr, label %check_raw
+
+check_raw:
+  %v_raw = call <8 x float> @pbrt_sobol_sample_block8(i64 %a, i32 %blk, <8 x i32> zeroinitializer, i32 0)
+  store <8 x float> %v_raw, ptr %vbuf, align 32
+  br label %cmp_raw
+
+cmp_raw:
+  %rl = phi i32 [ 0, %check_raw ], [ %rl_n, %cmp_raw ]
+  %rl64 = zext nneg i32 %rl to i64
+  %rvp = getelementptr inbounds [8 x float], ptr %vbuf, i64 0, i64 %rl64
+  %rgot_f = load float, ptr %rvp, align 4
+  %rdim_c = add i32 %b_base, %rl
+  %rref_f = call float @pbrt_sobol_sample(i64 %a, i32 %rdim_c, i32 0, i32 0)
+  %rgot_u = bitcast float %rgot_f to i32
+  %rref_u = bitcast float %rref_f to i32
+  %req_s = icmp eq i32 %rgot_u, %rref_u
+  %req_si = zext i1 %req_s to i32
+  call void @lml_test_assert_true(i32 %req_si, ptr @m_ok)
+  %rl_n = add nuw nsw i32 %rl, 1
+  %rl_more = icmp slt i32 %rl_n, 8
+  br i1 %rl_more, label %cmp_raw, label %blk_done
+
+blk_done:
+  %blk_next = add nuw nsw i32 %blk, 1
+  br label %blk_loop
+
+idx_done:
+  %ii_next = add nuw nsw i64 %ii, 1
+  br label %idx_loop
+
+test_seed0:
+  ; Verify precomputed seed-0 dim hash cache across blocks 0..127 for a=123456789
+  br label %s0_blk
+
+s0_blk:
+  %sb = phi i32 [ 0, %test_seed0 ], [ %sb_next, %s0_blk_done ]
+  %sb_end = icmp sge i32 %sb, 128
+  br i1 %sb_end, label %done, label %s0_eval
+
+s0_eval:
+  %v_s0 = call <8 x float> @pbrt_sobol_sample_block8_seed0(i64 123456789, i32 %sb)
+  store <8 x float> %v_s0, ptr %vbuf, align 32
+  %s0_base = shl i32 %sb, 3
+  br label %s0_cmp
+
+s0_cmp:
+  %kl = phi i32 [ 0, %s0_eval ], [ %kl_n, %s0_cmp ]
+  %kl64 = zext nneg i32 %kl to i64
+  %kvp = getelementptr inbounds [8 x float], ptr %vbuf, i64 0, i64 %kl64
+  %kgot = load float, ptr %kvp, align 4
+  %kdim = add i32 %s0_base, %kl
+  %kdim64 = zext nneg i32 %kdim to i64
+  %kh64 = call i64 @lml_hash_u64(i64 %kdim64, i64 0)
+  %kh32 = trunc i64 %kh64 to i32
+  %kref = call float @pbrt_sobol_sample(i64 123456789, i32 %kdim, i32 %kh32, i32 1)
+  %kgot_u = bitcast float %kgot to i32
+  %kref_u = bitcast float %kref to i32
+  %keq = icmp eq i32 %kgot_u, %kref_u
+  %keqi = zext i1 %keq to i32
+  call void @lml_test_assert_true(i32 %keqi, ptr @m_ok)
+  %kl_n = add nuw nsw i32 %kl, 1
+  %kl_more = icmp slt i32 %kl_n, 8
+  br i1 %kl_more, label %s0_cmp, label %s0_blk_done
+
+s0_blk_done:
+  %sb_next = add nuw nsw i32 %sb, 1
+  br label %s0_blk
+
+done:
+  call void @lml_test_end()
+  ret void
+}
+
 define dso_local void @test_math_all() nounwind {
 entry:
   call void @t_float_bits()
@@ -1231,5 +1378,6 @@ entry:
   call void @t_edge_nan_mat_bounds()
   call void @t_edge_ld_hg_spec()
   call void @t_linear_bilinear_zero_weights()
+  call void @t_sobol_simd8()
   ret void
 }

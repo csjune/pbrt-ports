@@ -50,9 +50,10 @@
 }
 
 ; 0:kind (0=ZSobol,1=Independent,2=Halton,3=Sobol,4=PaddedSobol,5=PMJ02BN,6=Stratified),
-; 1:spp, 2:seed, 3:log2_spp, 4:morton_index, 5:dim, 6:px, 7:py, 8:sample_idx, 9:rng
+; 1:spp, 2:seed, 3:log2_spp, 4:morton_index, 5:dim, 6:px, 7:py, 8:sample_idx, 9:rng,
+; 10:sobol_block (-1=invalid), 11:sobol_pxy, 12:sobol_vals ([8 x float])
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
 }
 %struct.FilmToImgCtx = type {
   ptr, ptr, ptr, ptr, i64, i64, i32, i32, i32, i32, float
@@ -444,6 +445,8 @@ declare void @lml_rng_set_sequence(ptr, i64, i64)
 declare float @lml_rng_uniform_f32(ptr)
 declare i64 @pbrt_encode_morton2(i32, i32)
 declare float @pbrt_sobol_sample(i64, i32, i32, i32)
+declare void @pbrt_sobol_simd_init()
+declare <8 x float> @pbrt_sobol_sample_block8_fast(i64, i32, <8 x i32>, i32) memory(read)
 declare %struct.Ray @pbrt_realistic_generate_ray(ptr, i32, %struct.Vec2f, %struct.Vec2f, float, i32)
 declare %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f)
 declare float @pbrt_radical_inverse(i32, i64)
@@ -3215,17 +3218,27 @@ entry:
   %l2_nz = sub i32 32, %lz
   %l2 = select i1 %is_one, i32 0, i32 %l2_nz
   store i32 %l2, ptr %f3, align 4
-  ; Initialize cached pixel coords to (-1, -1) so first start_pixel always computes fresh state
+  ; Initialize cached pixel coords to (-1, -1) and Sobol block cache to -1 (invalid)
   %f6_i = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 6
   %f7_i = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 7
   %f8_i = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 8
+  %f10_i = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 10
+  %f11_i = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 11
   store i32 -1, ptr %f6_i, align 4
   store i32 -1, ptr %f7_i, align 4
   store i32 0, ptr %f8_i, align 4
+  store i32 -1, ptr %f10_i, align 4
+  store i32 0, ptr %f11_i, align 4
   %is_halton = icmp eq i32 %kind, 2
-  br i1 %is_halton, label %init_halton_lut, label %chk_zs
+  br i1 %is_halton, label %init_halton_lut, label %chk_sobol_init
 init_halton_lut:
   call void @pbrt_halton_lut_init()
+  ret void
+chk_sobol_init:
+  %is_sb_i = icmp eq i32 %kind, 3
+  br i1 %is_sb_i, label %init_sobol_simd, label %chk_zs
+init_sobol_simd:
+  call void @pbrt_sobol_simd_init()
   ret void
 chk_zs:
   %is_zs = icmp eq i32 %kind, 0
@@ -3346,7 +3359,20 @@ zsobol_new_px:
 
 chk_halton:
   %is_halton = icmp eq i32 %kind, 2
-  br i1 %is_halton, label %halton_start, label %init_morton
+  br i1 %is_halton, label %halton_start, label %chk_sobol
+
+chk_sobol:
+  %is_sobol = icmp eq i32 %kind, 3
+  br i1 %is_sobol, label %sobol_start, label %init_morton
+
+sobol_start:
+  %f10_sb = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 10
+  %f11_sb = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 11
+  store i32 -1, ptr %f10_sb, align 4
+  %py_sh_sb = shl i32 %py, 16
+  %pxy_sb = xor i32 %py_sh_sb, %px
+  store i32 %pxy_sb, ptr %f11_sb, align 4
+  br label %done
 
 halton_start:
   ; Match pbrt-v4 HaltonSampler::StartPixelSample: dimension = max(2, dim)
@@ -3661,6 +3687,87 @@ entry:
   ret i32 %r
 }
 
+; Bit-exact inline MurmurHash64A for 8-byte key (matches @lml_hash_u64 / @dim_seed identically)
+define internal i32 @murmur64_8b_u32(i64 %v, i64 %h0) nounwind memory(none) alwaysinline {
+entry:
+  %k1 = mul i64 %v, -4132994306676758123
+  %k2 = lshr i64 %k1, 47
+  %k3 = xor i64 %k1, %k2
+  %k4 = mul i64 %k3, -4132994306676758123
+  %hx = xor i64 %h0, %k4
+  %hn = mul i64 %hx, -4132994306676758123
+  %s1 = lshr i64 %hn, 47
+  %f1 = xor i64 %hn, %s1
+  %f2 = mul i64 %f1, -4132994306676758123
+  %s2 = lshr i64 %f2, 47
+  %f3 = xor i64 %f2, %s2
+  %r = trunc i64 %f3 to i32
+  ret i32 %r
+}
+
+; Lazy 8-wide SIMD Sobol block refill for PbrtSampler (kind == 3):
+; fills samp->sobol_vals[0..7] for dims [blk_idx*8 .. blk_idx*8+7] in one AVX2 pass.
+define internal void @sobol_fill_block(ptr captures(none) %samp, i32 %blk_idx) nounwind noinline {
+entry:
+  %f2 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 2
+  %f8 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 8
+  %f10 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 10
+  %f11 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 11
+  %f12 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 12
+  %seed = load i32, ptr %f2, align 4
+  %sidx = load i32, ptr %f8, align 4
+  %pxy = load i32, ptr %f11, align 4
+  %seed64 = zext i32 %seed to i64
+  %h0 = xor i64 %seed64, 3829533694005038248 ; seed ^ (8 * 0xc6a4a7935bd1e995)
+  %pxy64 = zext i32 %pxy to i64
+  %hi_pxy = shl nuw i64 %pxy64, 32
+  %d0 = shl i32 %blk_idx, 3
+  %d1 = or disjoint i32 %d0, 1
+  %d2 = or disjoint i32 %d0, 2
+  %d3 = or disjoint i32 %d0, 3
+  %d4 = or disjoint i32 %d0, 4
+  %d5 = or disjoint i32 %d0, 5
+  %d6 = or disjoint i32 %d0, 6
+  %d7 = or disjoint i32 %d0, 7
+  %k0_lo = zext i32 %d0 to i64
+  %k1_lo = zext i32 %d1 to i64
+  %k2_lo = zext i32 %d2 to i64
+  %k3_lo = zext i32 %d3 to i64
+  %k4_lo = zext i32 %d4 to i64
+  %k5_lo = zext i32 %d5 to i64
+  %k6_lo = zext i32 %d6 to i64
+  %k7_lo = zext i32 %d7 to i64
+  %b0 = or disjoint i64 %hi_pxy, %k0_lo
+  %b1 = or disjoint i64 %hi_pxy, %k1_lo
+  %b2 = or disjoint i64 %hi_pxy, %k2_lo
+  %b3 = or disjoint i64 %hi_pxy, %k3_lo
+  %b4 = or disjoint i64 %hi_pxy, %k4_lo
+  %b5 = or disjoint i64 %hi_pxy, %k5_lo
+  %b6 = or disjoint i64 %hi_pxy, %k6_lo
+  %b7 = or disjoint i64 %hi_pxy, %k7_lo
+  %sd0 = call i32 @murmur64_8b_u32(i64 %b0, i64 %h0)
+  %sd1 = call i32 @murmur64_8b_u32(i64 %b1, i64 %h0)
+  %sd2 = call i32 @murmur64_8b_u32(i64 %b2, i64 %h0)
+  %sd3 = call i32 @murmur64_8b_u32(i64 %b3, i64 %h0)
+  %sd4 = call i32 @murmur64_8b_u32(i64 %b4, i64 %h0)
+  %sd5 = call i32 @murmur64_8b_u32(i64 %b5, i64 %h0)
+  %sd6 = call i32 @murmur64_8b_u32(i64 %b6, i64 %h0)
+  %sd7 = call i32 @murmur64_8b_u32(i64 %b7, i64 %h0)
+  %sv0 = insertelement <8 x i32> poison, i32 %sd0, i32 0
+  %sv1 = insertelement <8 x i32> %sv0, i32 %sd1, i32 1
+  %sv2 = insertelement <8 x i32> %sv1, i32 %sd2, i32 2
+  %sv3 = insertelement <8 x i32> %sv2, i32 %sd3, i32 3
+  %sv4 = insertelement <8 x i32> %sv3, i32 %sd4, i32 4
+  %sv5 = insertelement <8 x i32> %sv4, i32 %sd5, i32 5
+  %sv6 = insertelement <8 x i32> %sv5, i32 %sd6, i32 6
+  %sv7 = insertelement <8 x i32> %sv6, i32 %sd7, i32 7
+  %s64 = zext i32 %sidx to i64
+  %vals = call <8 x float> @pbrt_sobol_sample_block8_fast(i64 %s64, i32 %blk_idx, <8 x i32> %sv7, i32 1)
+  store <8 x float> %vals, ptr %f12, align 4
+  store i32 %blk_idx, ptr %f10, align 4
+  ret void
+}
+
 define dso_local float @pbrt_sampler_get_1d(ptr %samp) nounwind {
 entry:
   %f0 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 0
@@ -3716,16 +3823,19 @@ k_halton:
   ret float %u_h
 
 k_sobol:
-  %sidx_s = load i32, ptr %f8, align 4
-  %seed_s = load i32, ptr %f2, align 4
-  %px_s = load i32, ptr %f6, align 4
-  %py_s = load i32, ptr %f7, align 4
-  %py_sh_s = shl i32 %py_s, 16
-  %pxy_s = xor i32 %py_sh_s, %px_s
-  %sc_s = call i32 @dim_seed(i32 %seed_s, i32 %dim, i32 %pxy_s)
-  %s64_s = zext i32 %sidx_s to i64
-  %d_s = urem i32 %dim, 1024
-  %u_s = call float @pbrt_sobol_sample(i64 %s64_s, i32 %d_s, i32 %sc_s, i32 1)
+  %sb_blk = lshr i32 %dim, 3
+  %f10_s = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 10
+  %sb_cur = load i32, ptr %f10_s, align 4
+  %sb_miss = icmp ne i32 %sb_cur, %sb_blk
+  br i1 %sb_miss, label %k_sobol_fill, label %k_sobol_hit
+k_sobol_fill:
+  call void @sobol_fill_block(ptr %samp, i32 %sb_blk)
+  br label %k_sobol_hit
+k_sobol_hit:
+  %sb_ln = and i32 %dim, 7
+  %sb_ln64 = zext nneg i32 %sb_ln to i64
+  %sb_vp = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 12, i64 %sb_ln64
+  %u_s = load float, ptr %sb_vp, align 4
   ret float %u_s
 
 k_padded:
@@ -3786,7 +3896,7 @@ entry:
   %f9 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9
   %kind = load i32, ptr %f0, align 4
   %is_zs = icmp eq i32 %kind, 0
-  br i1 %is_zs, label %zsobol_2d, label %chk_pmj
+  br i1 %is_zs, label %zsobol_2d, label %chk_sobol_2d
 zsobol_2d:
   %f9_0_z2 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 0
   %f9_1_z2 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 1
@@ -3811,6 +3921,44 @@ zsobol_2d:
   %r0 = insertvalue %struct.Vec2f poison, float %ux, 0
   %r1 = insertvalue %struct.Vec2f %r0, float %uy, 1
   ret %struct.Vec2f %r1
+chk_sobol_2d:
+  %is_sb2 = icmp eq i32 %kind, 3
+  br i1 %is_sb2, label %sobol_2d, label %chk_pmj
+sobol_2d:
+  %dim_sb2 = load i32, ptr %f5, align 4
+  %dim_sb2_n = add i32 %dim_sb2, 2
+  store i32 %dim_sb2_n, ptr %f5, align 4
+  %sb2_blk0 = lshr i32 %dim_sb2, 3
+  %f10_s2 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 10
+  %sb2_cur = load i32, ptr %f10_s2, align 4
+  %sb2_miss = icmp ne i32 %sb2_cur, %sb2_blk0
+  br i1 %sb2_miss, label %sobol_2d_fill0, label %sobol_2d_ld0
+sobol_2d_fill0:
+  call void @sobol_fill_block(ptr %samp, i32 %sb2_blk0)
+  br label %sobol_2d_ld0
+sobol_2d_ld0:
+  %sb2_ln0 = and i32 %dim_sb2, 7
+  %sb2_ln0_64 = zext nneg i32 %sb2_ln0 to i64
+  %sb2_xp = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 12, i64 %sb2_ln0_64
+  %ux_sb2 = load float, ptr %sb2_xp, align 4
+  %sb2_cross = icmp eq i32 %sb2_ln0, 7
+  br i1 %sb2_cross, label %sobol_2d_fill1, label %sobol_2d_same
+sobol_2d_same:
+  %sb2_ln1_64 = add nuw nsw i64 %sb2_ln0_64, 1
+  %sb2_yp_s = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 12, i64 %sb2_ln1_64
+  %uy_sb2_s = load float, ptr %sb2_yp_s, align 4
+  br label %sobol_2d_ret
+sobol_2d_fill1:
+  %sb2_blk1 = add i32 %sb2_blk0, 1
+  call void @sobol_fill_block(ptr %samp, i32 %sb2_blk1)
+  %sb2_yp_c = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 12, i64 0
+  %uy_sb2_c = load float, ptr %sb2_yp_c, align 4
+  br label %sobol_2d_ret
+sobol_2d_ret:
+  %uy_sb2 = phi float [ %uy_sb2_s, %sobol_2d_same ], [ %uy_sb2_c, %sobol_2d_fill1 ]
+  %sb2_r0 = insertvalue %struct.Vec2f poison, float %ux_sb2, 0
+  %sb2_r1 = insertvalue %struct.Vec2f %sb2_r0, float %uy_sb2, 1
+  ret %struct.Vec2f %sb2_r1
 chk_pmj:
   %is_pmj = icmp eq i32 %kind, 5
   br i1 %is_pmj, label %pmj_2d, label %chk_strat

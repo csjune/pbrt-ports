@@ -1611,120 +1611,102 @@ PBRT_INLINE Vec3f clb_oct_decode_unnorm(PbrtOctVec ov) {
     return v;
 }
 
-/* 2-wide SIMD sibling CompactLightBounds importance (matches v4o/src/pbrt/lightsamplers.h:275) */
-PBRT_INLINE void clb_importance2(const PbrtCompactLightBounds *b0,
-                                 const PbrtCompactLightBounds *b1,
-                                 Vec3f p_rel, Vec3f half_diag_scale,
-                                 Vec3f n, bool has_normal,
-                                 f32 *imp0, f32 *imp1) {
-    Vec3f diff0 = {
-        p_rel.x - (f32)((i32)b0->qb[0][0] + (i32)b0->qb[1][0]) * half_diag_scale.x,
-        p_rel.y - (f32)((i32)b0->qb[0][1] + (i32)b0->qb[1][1]) * half_diag_scale.y,
-        p_rel.z - (f32)((i32)b0->qb[0][2] + (i32)b0->qb[1][2]) * half_diag_scale.z
-    };
-    Vec3f half0 = {
-        (f32)((i32)b0->qb[1][0] - (i32)b0->qb[0][0]) * half_diag_scale.x,
-        (f32)((i32)b0->qb[1][1] - (i32)b0->qb[0][1]) * half_diag_scale.y,
-        (f32)((i32)b0->qb[1][2] - (i32)b0->qb[0][2]) * half_diag_scale.z
-    };
-    Vec3f diff1 = {
-        p_rel.x - (f32)((i32)b1->qb[0][0] + (i32)b1->qb[1][0]) * half_diag_scale.x,
-        p_rel.y - (f32)((i32)b1->qb[0][1] + (i32)b1->qb[1][1]) * half_diag_scale.y,
-        p_rel.z - (f32)((i32)b1->qb[0][2] + (i32)b1->qb[1][2]) * half_diag_scale.z
-    };
-    Vec3f half1 = {
-        (f32)((i32)b1->qb[1][0] - (i32)b1->qb[0][0]) * half_diag_scale.x,
-        (f32)((i32)b1->qb[1][1] - (i32)b1->qb[0][1]) * half_diag_scale.y,
-        (f32)((i32)b1->qb[1][2] - (i32)b1->qb[0][2]) * half_diag_scale.z
-    };
+/* Decode both children once. Keep centers in half-grid units to preserve
+ * the fused p_rel - center * scale rounding, and normalize axes after dot. */
+typedef f32 LightPair __attribute__((ext_vector_type(2)));
+typedef struct LightSiblingPair {
+    LightPair cx, cy, cz, rad2, radius;
+    LightPair wx, wy, wz, inv_w;
+    LightPair cos_o, sin_o, cos_e, phi;
+    LightPair two_sided;
+} LightSiblingPair;
 
-    f32 raw_d2_0 = v3_len_sq(diff0), raw_d2_1 = v3_len_sq(diff1);
-    f32 rad2_0   = v3_len_sq(half0), rad2_1   = v3_len_sq(half1);
-
-    Vec3f wu0 = clb_oct_decode_unnorm(b0->w);
-    Vec3f wu1 = clb_oct_decode_unnorm(b1->w);
-    f32 wl2_0 = v3_len_sq(wu0), wl2_1 = v3_len_sq(wu1);
-
-    constexpr f32 k_cos_scale = 2.0f / 32767.0f;
-    f32 cos_o0 = (f32)b0->q_cos_theta_o * k_cos_scale - 1.0f;
-    f32 cos_o1 = (f32)b1->q_cos_theta_o * k_cos_scale - 1.0f;
-    f32 cos_e0 = (f32)b0->q_cos_theta_e * k_cos_scale - 1.0f;
-    f32 cos_e1 = (f32)b1->q_cos_theta_e * k_cos_scale - 1.0f;
-
-    /* 4-wide sqrt #1: [rad0, rad1, sin_o0, sin_o1] */
-    f32x4 vzero = { 0.0f, 0.0f, 0.0f, 0.0f };
-    f32x4 sq1 = { rad2_0, rad2_1, 1.0f - cos_o0 * cos_o0, 1.0f - cos_o1 * cos_o1 };
-    f32x4 rt1 = __builtin_elementwise_sqrt((sq1 > vzero) ? sq1 : vzero);
-    f32 rad0 = rt1[0], rad1 = rt1[1], sin_o0 = rt1[2], sin_o1 = rt1[3];
-
-    /* 4-wide rsqrt + 1 NR step for [inv_d0, inv_d1, inv_w0, inv_w1] */
-    f32x4 vr_raw  = { raw_d2_0, raw_d2_1, wl2_0, wl2_1 };
-    f32x4 veps    = { 1e-30f, 1e-30f, 1e-30f, 1e-30f };
-    f32x4 vr_safe = (vr_raw > veps) ? vr_raw : veps;
+PBRT_INLINE LightPair clb_inv_length(LightPair d2) {
+    f32x4 raw = { d2[0], d2[1], 1, 1 };
+    f32x4 safe = (raw > 1e-30f) ? raw : (f32x4)1e-30f;
 #ifdef __SSE__
-    f32x4 r = __builtin_ia32_rsqrtps(vr_safe);
-    r = r * ((f32x4){ 1.5f, 1.5f, 1.5f, 1.5f } - (f32x4){ 0.5f, 0.5f, 0.5f, 0.5f } * vr_safe * r * r);
+    f32x4 r = __builtin_ia32_rsqrtps(safe);
+    r = r * (1.5f - 0.5f * safe * r * r);
 #else
-    f32x4 r = (f32x4){ 1.0f, 1.0f, 1.0f, 1.0f } / __builtin_elementwise_sqrt(vr_safe);
+    f32x4 r = 1.0f / __builtin_elementwise_sqrt(safe);
 #endif
-    f32 inv_d0 = (raw_d2_0 > 0.0f) ? r[0] : 0.0f;
-    f32 inv_d1 = (raw_d2_1 > 0.0f) ? r[1] : 0.0f;
-    f32 inv_w0 = (wl2_0 > 0.0f) ? r[2] : 0.0f;
-    f32 inv_w1 = (wl2_1 > 0.0f) ? r[3] : 0.0f;
+    return d2 > 0.0f ? r.xy : (LightPair)0.0f;
+}
 
-    Vec3f wi0 = v3_scale(diff0, inv_d0);
-    Vec3f wi1 = v3_scale(diff1, inv_d1);
-
-    f32 cos_w0 = v3_dot(wu0, wi0) * inv_w0;
-    if (b0->two_sided) cos_w0 = c_fabsf(cos_w0);
-    f32 cos_w1 = v3_dot(wu1, wi1) * inv_w1;
-    if (b1->two_sided) cos_w1 = c_fabsf(cos_w1);
-
-    bool in0 = raw_d2_0 < rad2_0;
-    bool in1 = raw_d2_1 < rad2_1;
-    f32 sin2_max0 = in0 ? 0.0f : f32_min(1.0f, rad2_0 * inv_d0 * inv_d0);
-    f32 sin2_max1 = in1 ? 0.0f : f32_min(1.0f, rad2_1 * inv_d1 * inv_d1);
-
-    /* 4-wide sqrt #2: [sin_w0, sin_w1, cos_b0, cos_b1] */
-    f32x4 sq2 = { 1.0f - cos_w0 * cos_w0, 1.0f - cos_w1 * cos_w1,
-                  1.0f - sin2_max0, 1.0f - sin2_max1 };
-    f32x4 rt2 = __builtin_elementwise_sqrt((sq2 > vzero) ? sq2 : vzero);
-    f32 sin_w0 = rt2[0], sin_w1 = rt2[1];
-    f32 cos_b0 = in0 ? -1.0f : rt2[2];
-    f32 cos_b1 = in1 ? -1.0f : rt2[3];
-    f32 sin_b0 = in0 ? 0.0f : f32_min(1.0f, rad0 * inv_d0);
-    f32 sin_b1 = in1 ? 0.0f : f32_min(1.0f, rad1 * inv_d1);
-
-    f32 cos_x0 = (cos_w0 > cos_o0) ? 1.0f : (cos_w0 * cos_o0 + sin_w0 * sin_o0);
-    f32 sin_x0 = (cos_w0 > cos_o0) ? 0.0f : (sin_w0 * cos_o0 - cos_w0 * sin_o0);
-    f32 cos_p0 = (cos_x0 > cos_b0) ? 1.0f : (cos_x0 * cos_b0 + sin_x0 * sin_b0);
-
-    f32 cos_x1 = (cos_w1 > cos_o1) ? 1.0f : (cos_w1 * cos_o1 + sin_w1 * sin_o1);
-    f32 sin_x1 = (cos_w1 > cos_o1) ? 0.0f : (sin_w1 * cos_o1 - cos_w1 * sin_o1);
-    f32 cos_p1 = (cos_x1 > cos_b1) ? 1.0f : (cos_x1 * cos_b1 + sin_x1 * sin_b1);
-
-    f32 cos_pi0 = 1.0f, cos_pi1 = 1.0f;
-    if (has_normal) {
-        f32 cos_i0 = v3_abs_dot(wi0, n);
-        f32 cos_i1 = v3_abs_dot(wi1, n);
-        f32x4 sq3 = { 1.0f - cos_i0 * cos_i0, 1.0f - cos_i1 * cos_i1, 0.0f, 0.0f };
-        f32x4 rt3 = __builtin_elementwise_sqrt((sq3 > vzero) ? sq3 : vzero);
-        cos_pi0 = (cos_i0 > cos_b0) ? 1.0f : (cos_i0 * cos_b0 + rt3[0] * sin_b0);
-        cos_pi1 = (cos_i1 > cos_b1) ? 1.0f : (cos_i1 * cos_b1 + rt3[1] * sin_b1);
+static void clb_prepare_siblings(PbrtLightSampler *ls, i32 n_pairs) {
+    Vec3f scale = v3_scale(bounds3f_diagonal(ls->all_light_bounds), 0.5f / 65535.0f);
+    ls->half_diag_scale = scale;
+    if (!n_pairs) return;
+    ls->siblings = sys_alloc_aligned((usize)n_pairs * sizeof(LightSiblingPair), 64);
+    u32 idx = 0;
+    for (i32 i = 0; i < ls->n_nodes; ++i) {
+        PbrtLightBVHNode *node = &ls->nodes[i];
+        if (node->is_leaf) continue;
+        node->sibling_index = idx;
+        LightSiblingPair *s = &ls->siblings[idx++];
+        LightPair wl2;
+        for (i32 k = 0; k < 2; ++k) {
+            const PbrtCompactLightBounds *b =
+                &ls->nodes[k ? (i32)node->child_or_light_index : i + 1].light_bounds;
+            const u16 *lo = b->qb[0], *hi = b->qb[1];
+            s->cx[k] = lo[0] + hi[0];
+            s->cy[k] = lo[1] + hi[1];
+            s->cz[k] = lo[2] + hi[2];
+            Vec3f half = { (hi[0] - lo[0]) * scale.x, (hi[1] - lo[1]) * scale.y,
+                           (hi[2] - lo[2]) * scale.z };
+            s->rad2[k] = v3_len_sq(half);
+            Vec3f w = clb_oct_decode_unnorm(b->w);
+            s->wx[k] = w.x;
+            s->wy[k] = w.y;
+            s->wz[k] = w.z;
+            wl2[k] = v3_len_sq(w);
+            s->cos_o[k] = b->q_cos_theta_o * (2.0f / 32767.0f) - 1.0f;
+            s->cos_e[k] = b->q_cos_theta_e * (2.0f / 32767.0f) - 1.0f;
+            s->phi[k] = b->phi;
+            s->two_sided[k] = b->two_sided;
+        }
+        s->inv_w = clb_inv_length(wl2);
+        s->radius = __builtin_elementwise_sqrt(s->rad2);
+        LightPair sin2 = 1.0f - s->cos_o * s->cos_o;
+        s->sin_o = __builtin_elementwise_sqrt(__builtin_elementwise_maxnum(sin2, (LightPair)0));
     }
+}
 
-    f32 num0 = (b0->phi > 0.0f && cos_p0 > cos_e0 && cos_p0 > 0.0f)
-               ? (b0->phi * cos_p0 * cos_pi0) : 0.0f;
-    f32 num1 = (b1->phi > 0.0f && cos_p1 > cos_e1 && cos_p1 > 0.0f)
-               ? (b1->phi * cos_p1 * cos_pi1) : 0.0f;
-    f32 d2_0 = f32_max(f32_max(raw_d2_0, rad0), 1e-12f);
-    f32 d2_1 = f32_max(f32_max(raw_d2_1, rad1), 1e-12f);
-
-    f32x4 vimp = (f32x4){ num0, num1, 0.0f, 0.0f } /
-                 (f32x4){ d2_0, d2_1, 1.0f, 1.0f };
-    vimp = (vimp > vzero) ? vimp : vzero;
-    *imp0 = vimp[0];
-    *imp1 = vimp[1];
+/* Shared by Sample and PMF, including emission cone, subtended angle,
+ * two-sided emission, inside-sphere and receiving-normal tests. */
+PBRT_INLINE LightPair clb_importance2(const LightSiblingPair *s, Vec3f p, Vec3f scale,
+                                      Vec3f n, bool has_normal) {
+    LightPair x = p.x - s->cx * scale.x;
+    LightPair y = p.y - s->cy * scale.y;
+    LightPair z = p.z - s->cz * scale.z;
+    LightPair d2 = x*x + y*y + z*z, inv = clb_inv_length(d2);
+    x *= inv;
+    y *= inv;
+    z *= inv;
+    LightPair cw = (s->wx*x + s->wy*y + s->wz*z) * s->inv_w;
+    cw = s->two_sided > 0 ? __builtin_elementwise_abs(cw) : cw;
+    LightPair zero = 0, one = 1;
+    LightPair sin2 = __builtin_elementwise_minnum(one, s->rad2 * inv * inv);
+    LightPair sw2 = one - cw*cw;
+    f32x4 sq = { sw2[0], sw2[1], 1.0f - sin2[0], 1.0f - sin2[1] };
+    f32x4 rt = __builtin_elementwise_sqrt(__builtin_elementwise_maxnum(sq, (f32x4)0));
+    LightPair sw = rt.xy;
+    LightPair cb = d2 < s->rad2 ? -one : rt.zw;
+    LightPair sb = d2 < s->rad2 ? zero : __builtin_elementwise_minnum(one, s->radius * inv);
+    LightPair cx = cw > s->cos_o ? one : cw * s->cos_o + sw * s->sin_o;
+    LightPair sx = cw > s->cos_o ? zero : sw * s->cos_o - cw * s->sin_o;
+    LightPair cp = cx > cb ? one : cx * cb + sx * sb;
+    LightPair cpi = one;
+    if (has_normal) {
+        LightPair ci = __builtin_elementwise_abs(x*n.x + y*n.y + z*n.z);
+        LightPair si = __builtin_elementwise_sqrt(__builtin_elementwise_maxnum(one - ci*ci, zero));
+        cpi = ci > cb ? one : ci * cb + si * sb;
+    }
+    LightPair num = ((s->phi > zero) & (cp > s->cos_e) & (cp > zero)) ? s->phi * cp * cpi : zero;
+    LightPair denom = __builtin_elementwise_maxnum(__builtin_elementwise_maxnum(d2, s->radius),
+                                               (LightPair)1e-12f);
+    LightPair imp = num / denom;
+    return imp > zero ? imp : zero;
 }
 
 PBRT_INLINE f32 clb_importance(const PbrtCompactLightBounds *cb, Vec3f p, Vec3f n, Bounds3f allb) {
@@ -2167,6 +2149,19 @@ static SampledSpectrum image_inf_le(const PbrtLight *l, Vec2f uv, const SampledW
     return spec_splat(l->scale) * pbrt_rgb_illuminant_sample(l->image_cs, rgb, swl);
 }
 
+static SampledSpectrum image_inf_sample_le(const PbrtLight *l, Vec2f uv, Point2i cell,
+                                           const SampledWavelengths *swl) {
+    const CImage *im = &l->image;
+    /* Inversion can round onto the next texel or an octahedral seam. */
+    if (PBRT_UNLIKELY(!im->pixels_f32 || im->n_channels < 3 ||
+                      (i32)c_floorf(uv.x * im->width) != cell.x ||
+                      (i32)c_floorf(uv.y * im->height) != cell.y))
+        return image_inf_le(l, uv, swl);
+    const f32 *p = im->pixels_f32 + ((usize)cell.y * im->width + cell.x) * im->n_channels;
+    Vec3f rgb = v3_max(vec3(p[0], p[1], p[2]), vec3_splat(0.0f));
+    return spec_splat(l->scale) * pbrt_rgb_illuminant_sample(l->image_cs, rgb, swl);
+}
+
 static SampledSpectrum portal_image_lookup(const PbrtLight *l, Vec2f uv, const SampledWavelengths *swl) {
     Vec3f rgb = cimg_lookup_nearest_rgb(&l->image, uv, CIMG_WRAP_CLAMP);
     rgb = v3_max(rgb, vec3_splat(0.0f));
@@ -2319,11 +2314,12 @@ PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ct
     case PBRT_LIGHT_IMAGE_INFINITE: {
         const PiecewiseConstant2D *dist = allow_incomplete_pdf ? &l->compensated_distrib : &l->distrib;
         f32 map_pdf = 0.0f;
-        Vec2f uv = pbrt_pc2d_sample(dist, u, &map_pdf, nullptr);
+        Point2i cell;
+        Vec2f uv = pbrt_pc2d_sample(dist, u, &map_pdf, &cell);
         if (!(map_pdf > 0.0f)) return out;
         Vec3f wl = pbrt_equal_area_square_to_sphere(uv);
         Vec3f wi = v3_norm(xf_vec(&l->render_from_light, wl));
-        out.L = image_inf_le(l, uv, swl);
+        out.L = image_inf_sample_le(l, uv, cell, swl);
         out.wi = wi;
         out.pdf = map_pdf * PBRT_INV_4PI;
         out.p_light = v3_add(ctx.p, v3_scale(wi, 2.0f * l->scene_radius));
@@ -2540,7 +2536,8 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
 
     case PBRT_LIGHT_IMAGE_INFINITE: {
         f32 map_pdf = 0.0f;
-        Vec2f uv = pbrt_pc2d_sample(&l->distrib, u1, &map_pdf, nullptr);
+        Point2i cell;
+        Vec2f uv = pbrt_pc2d_sample(&l->distrib, u1, &map_pdf, &cell);
         if (!(map_pdf > 0.0f)) return out;
         Vec3f wl = pbrt_equal_area_square_to_sphere(uv);
         Vec3f w = v3_neg(v3_norm(xf_vec(&l->render_from_light, wl)));
@@ -2549,7 +2546,7 @@ PbrtLightLeSample pbrt_light_sample_le(const PbrtLight *l, Vec2f u1, Vec2f u2,
         Vec3f p_disk = v3_add(l->scene_center,
                               v3_scale(frame_from_local(wf, vec3(cd.x, cd.y, 0.0f)), l->scene_radius));
         Vec3f ro = v3_add(p_disk, v3_scale(v3_neg(w), l->scene_radius));
-        out.L = image_inf_le(l, uv, swl);
+        out.L = image_inf_sample_le(l, uv, cell, swl);
         out.ray = ray_make(ro, w, time, -1);
         out.p_light = ro;
         out.pdf_pos = 1.0f / (PBRT_PI * l->scene_radius * l->scene_radius);
@@ -2983,7 +2980,7 @@ static BVHBuildRes bvh_build_rec(PbrtLightSampler *ls, BVHBuildLight *items,
     if (end - start == 1) {
         PbrtCompactLightBounds cb = clb_make(&items[start].lb, ls->all_light_bounds);
         i32 lidx = items[start].light_idx;
-        PbrtLightBVHNode leaf = { cb, (u32)lidx, 1u };
+        PbrtLightBVHNode leaf = { cb, (u32)lidx, 1u, 0 };
         i32 nidx = bvh_push_node(ls, leaf);
         ls->light_bit_trails[lidx] = bit_trail;
         ls->light_bvh_state[lidx] = 1;
@@ -3068,7 +3065,7 @@ static BVHBuildRes bvh_build_rec(PbrtLightSampler *ls, BVHBuildLight *items,
 
     PbrtLightBounds lb = pbrt_light_bounds_union(c0.lb, c1.lb);
     PbrtCompactLightBounds cb = clb_make(&lb, ls->all_light_bounds);
-    ls->nodes[node_idx] = (PbrtLightBVHNode){ cb, (u32)c1.node_idx, 0u };
+    ls->nodes[node_idx] = (PbrtLightBVHNode){ cb, (u32)c1.node_idx, 0u, 0 };
     return (BVHBuildRes){ node_idx, lb };
 }
 
@@ -3120,8 +3117,10 @@ void pbrt_light_sampler_init(PbrtLightSampler *ls, PbrtLightSamplerKind kind,
         }
     }
 
-    if (n_bvh > 0)
+    if (n_bvh > 0) {
         (void)bvh_build_rec(ls, bvh_lights, 0, n_bvh, 0u, 0);
+        clb_prepare_siblings(ls, n_bvh - 1);
+    }
 
     sys_free(bvh_lights);
 }
@@ -3130,6 +3129,7 @@ void pbrt_light_sampler_destroy(PbrtLightSampler *ls) {
     if (!ls) return;
     pbrt_alias_destroy(&ls->power_alias);
     sys_free(ls->nodes);
+    sys_free(ls->siblings);
     sys_free(ls->infinite_lights);
     sys_free(ls->light_bit_trails);
     sys_free(ls->light_bvh_state);
@@ -3188,18 +3188,14 @@ bool pbrt_light_sampler_sample(const PbrtLightSampler *ls, PbrtLightSampleCtx ct
     f32 pmf = 1.0f - p_inf;
 
     Vec3f p_rel = v3_sub(ctx.p, ls->all_light_bounds.pmin);
-    Vec3f half_diag_scale = v3_scale(bounds3f_diagonal(ls->all_light_bounds), 0.5f / 65535.0f);
     bool has_normal = (v3_len_sq(ctx.ns) > 0.0f);
 
     for (;;) {
         const PbrtLightBVHNode *node = &ls->nodes[node_idx];
         if (!node->is_leaf) {
-            const PbrtLightBVHNode *c0 = &ls->nodes[node_idx + 1];
-            const PbrtLightBVHNode *c1 = &ls->nodes[node->child_or_light_index];
-            f32 ci0, ci1;
-            clb_importance2(&c0->light_bounds, &c1->light_bounds,
-                            p_rel, half_diag_scale, ctx.ns, has_normal,
-                            &ci0, &ci1);
+            LightPair ci = clb_importance2(&ls->siblings[node->sibling_index],
+                                           p_rel, ls->half_diag_scale, ctx.ns, has_normal);
+            f32 ci0 = ci[0], ci1 = ci[1];
             f32 sum_w = ci0 + ci1;
             if (!(sum_w > 0.0f))
                 return false;
@@ -3249,7 +3245,6 @@ f32 pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx, i
     i32 node_idx = 0;
 
     Vec3f p_rel = v3_sub(ctx.p, ls->all_light_bounds.pmin);
-    Vec3f half_diag_scale = v3_scale(bounds3f_diagonal(ls->all_light_bounds), 0.5f / 65535.0f);
     bool has_normal = (v3_len_sq(ctx.ns) > 0.0f);
 
     for (;;) {
@@ -3260,12 +3255,8 @@ f32 pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx, i
                 return 0.0f;
             return pmf;
         }
-        const PbrtLightBVHNode *c0 = &ls->nodes[node_idx + 1];
-        const PbrtLightBVHNode *c1 = &ls->nodes[node->child_or_light_index];
-        f32 ci[2];
-        clb_importance2(&c0->light_bounds, &c1->light_bounds,
-                        p_rel, half_diag_scale, ctx.ns, has_normal,
-                        &ci[0], &ci[1]);
+        LightPair ci = clb_importance2(&ls->siblings[node->sibling_index],
+                                       p_rel, ls->half_diag_scale, ctx.ns, has_normal);
         u32 bit = bit_trail & 1u;
         f32 sum = ci[0] + ci[1];
         if (!(sum > 0.0f) || !(ci[bit] > 0.0f))

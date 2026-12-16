@@ -1528,7 +1528,32 @@ PBRT_INLINE void mipmap_fetch_texel(const PbrtMIPMap *mm, i32 level, i32 x, i32 
     for (i32 c = nc; c < 4; ++c) out[c] = (c == 3) ? 1.0f : out[0];
 }
 
-static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 level, Vec2f st, f32 out[4]) {
+/* ch >= 0 requests exactly one stored component. The shared LOD and
+ * footprint calculations retain the same rounding as full-color filtering. */
+PBRT_INLINE f32 mipmap_fetch_one(const PbrtMIPMap *mm, const PbrtMIPLevel *lv,
+                                 i32 x, i32 y, i32 ch, bool raw_alpha) {
+    if (lv->is_pow2 && mm->wrap_x == PBRT_WRAP_REPEAT && mm->wrap_y == PBRT_WRAP_REPEAT) {
+        x = (u32)x & lv->mask_x;
+        y = (u32)y & lv->mask_y;
+    } else if (!wrap_coord_2d(&x, &y, lv->width, lv->height, mm->wrap_x, mm->wrap_y)) {
+        return 0.0f;
+    }
+    usize i = ((usize)y * lv->width + x) * mm->n_channels + ch;
+    if (mm->storage == PBRT_MIP_U8) {
+        u8 v = lv->data_u8[i];
+        if (raw_alpha) return (f32)v;
+        return ch == mm->alpha_ch ? (f32)v * (1.0f / 255.0f) : mm->u8_lut[v];
+    }
+    return mm->storage == PBRT_MIP_F16 ? half_to_f32(lv->data_f16[i]) : lv->data[i];
+}
+
+PBRT_INLINE void mipmap_fetch_filtered(const PbrtMIPMap *mm, i32 ch, i32 level,
+                                       i32 x, i32 y, f32 out[4]) {
+    if (ch >= 0) out[0] = mipmap_fetch_one(mm, &mm->levels[level], x, y, ch, false);
+    else mipmap_fetch_texel(mm, level, x, y, out);
+}
+
+static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, f32 out[4]) {
     const PbrtMIPLevel *lv = &mm->levels[level];
     f32 s = st.x * (f32)lv->width - 0.5f;
     f32 t = st.y * (f32)lv->height - 0.5f;
@@ -1540,6 +1565,19 @@ static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 level, Vec2f st, f32 o
     f32 w10 = ds * (1.0f - dt);
     f32 w01 = (1.0f - ds) * dt;
     f32 w11 = ds * dt;
+
+    if (ch >= 0) {
+        /* Match the RGBA fast path's single post-interpolation alpha scale. */
+        bool raw_alpha = ch == 3 && mm->alpha_ch == 3 && mm->storage == PBRT_MIP_U8 &&
+                         lv->is_pow2 && mm->wrap_x == PBRT_WRAP_REPEAT && mm->wrap_y == PBRT_WRAP_REPEAT;
+        f32 a = mipmap_fetch_one(mm, lv, is,     it,     ch, raw_alpha);
+        f32 b = mipmap_fetch_one(mm, lv, is + 1, it,     ch, raw_alpha);
+        f32 c = mipmap_fetch_one(mm, lv, is,     it + 1, ch, raw_alpha);
+        f32 d = mipmap_fetch_one(mm, lv, is + 1, it + 1, ch, raw_alpha);
+        f32 v = w00 * a + w10 * b + w01 * c + w11 * d;
+        out[0] = raw_alpha ? v * (1.0f / 255.0f) : v;
+        return;
+    }
 
     if (PBRT_LIKELY(lv->is_pow2 && mm->wrap_x == PBRT_WRAP_REPEAT && mm->wrap_y == PBRT_WRAP_REPEAT &&
                     mm->storage == PBRT_MIP_U8)) {
@@ -1598,17 +1636,17 @@ static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 level, Vec2f st, f32 o
         out[c] = w00 * t00[c] + w10 * t10[c] + w01 * t01[c] + w11 * t11[c];
 }
 
-static void mipmap_point_level(const PbrtMIPMap *mm, i32 level, Vec2f st, f32 out[4]) {
+static void mipmap_point_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, f32 out[4]) {
     const PbrtMIPLevel *lv = &mm->levels[level];
     i32 is = (i32)c_floorf(st.x * (f32)lv->width);
     i32 it = (i32)c_floorf(st.y * (f32)lv->height);
-    mipmap_fetch_texel(mm, level, is, it, out);
+    mipmap_fetch_filtered(mm, ch, level, is, it, out);
 }
 
-static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f dst0, Vec2f dst1,
+static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, Vec2f dst0, Vec2f dst1,
                              f32 out[4]) {
     if (level >= mm->n_levels - 1) {
-        mipmap_fetch_texel(mm, mm->n_levels - 1, 0, 0, out);
+        mipmap_fetch_filtered(mm, ch, mm->n_levels - 1, 0, 0, out);
         return;
     }
     const PbrtMIPLevel *lv = &mm->levels[level];
@@ -1624,7 +1662,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f ds
     f32 C = d0x * d0x + d1x * d1x + 1.0f;
     f32 det = A * C - B * B * 0.25f;
     if (det <= 0.0f || !c_isfinitef(det)) {
-        mipmap_bilerp_level(mm, level, st, out);
+        mipmap_bilerp_level(mm, ch, level, st, out);
         return;
     }
     f32 inv_f = 1.0f / det;
@@ -1642,7 +1680,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f ds
 
     /* Guard against degenerate huge footprints */
     if ((i64)(s1 - s0 + 1) * (i64)(t1 - t0 + 1) > 4096) {
-        mipmap_bilerp_level(mm, level, st, out);
+        mipmap_bilerp_level(mm, ch, level, st, out);
         return;
     }
 
@@ -1666,9 +1704,13 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f ds
                     i32 idx = i32_clamp((i32)(r2 * (f32)MIP_EWA_LUT_SIZE), 0, MIP_EWA_LUT_SIZE - 1);
                     f32 wt = g_ewa_lut[idx];
                     const u8 *p = row + (usize)((u32)is & mx) * 3u;
-                    s0_c += wt * lut[p[0]];
-                    s1_c += wt * lut[p[1]];
-                    s2_c += wt * lut[p[2]];
+                    if (ch >= 0) {
+                        s0_c += wt * lut[p[ch]];
+                    } else {
+                        s0_c += wt * lut[p[0]];
+                        s1_c += wt * lut[p[1]];
+                        s2_c += wt * lut[p[2]];
+                    }
                     sum_wts += wt;
                 }
             }
@@ -1680,7 +1722,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f ds
             out[2] = s2_c * inv_w;
             out[3] = 1.0f;
         } else {
-            mipmap_bilerp_level(mm, level, st, out);
+            mipmap_bilerp_level(mm, ch, level, st, out);
         }
         return;
     }
@@ -1693,9 +1735,13 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f ds
             if (r2 < 1.0f) {
                 i32 idx = i32_clamp((i32)(r2 * (f32)MIP_EWA_LUT_SIZE), 0, MIP_EWA_LUT_SIZE - 1);
                 f32 wt = g_ewa_lut[idx];
-                f32 tex[4];
-                mipmap_fetch_texel(mm, level, is, it, tex);
-                for (i32 c = 0; c < 4; ++c) sum[c] += wt * tex[c];
+                if (ch >= 0) {
+                    sum[0] += wt * mipmap_fetch_one(mm, lv, is, it, ch, false);
+                } else {
+                    f32 tex[4];
+                    mipmap_fetch_texel(mm, level, is, it, tex);
+                    for (i32 c = 0; c < 4; ++c) sum[c] += wt * tex[c];
+                }
                 sum_wts += wt;
             }
         }
@@ -1704,11 +1750,11 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f ds
         f32 inv_w = 1.0f / sum_wts;
         for (i32 c = 0; c < 4; ++c) out[c] = sum[c] * inv_w;
     } else {
-        mipmap_bilerp_level(mm, level, st, out);
+        mipmap_bilerp_level(mm, ch, level, st, out);
     }
 }
 
-static void mipmap_lookup_raw(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f dst1, f32 out[4]) {
+static void mipmap_lookup_raw(const PbrtMIPMap *mm, i32 ch, Vec2f st, Vec2f dst0, Vec2f dst1, f32 out[4]) {
     if (!mm || !mm->levels || mm->n_levels <= 0) {
         out[0] = out[1] = out[2] = 0.0f;
         out[3] = 1.0f;
@@ -1721,24 +1767,24 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f 
                                    f32_max(c_fabsf(dst1.x), c_fabsf(dst1.y)));
         f32 level = (f32)(mm->n_levels - 1) + c_fast_log2f(f32_max(width, 1e-8f));
         if (level >= (f32)(mm->n_levels - 1)) {
-            mipmap_fetch_texel(mm, mm->n_levels - 1, 0, 0, out);
+            mipmap_fetch_filtered(mm, ch, mm->n_levels - 1, 0, 0, out);
             return;
         }
         i32 i_level = i32_max(0, (i32)c_floorf(level));
         if (mm->filter_mode == PBRT_FILTER_POINT) {
-            mipmap_point_level(mm, i_level, st, out);
+            mipmap_point_level(mm, ch, i_level, st, out);
         } else if (mm->filter_mode == PBRT_FILTER_BILINEAR) {
-            mipmap_bilerp_level(mm, i_level, st, out);
+            mipmap_bilerp_level(mm, ch, i_level, st, out);
         } else {
             /* PBRT_FILTER_TRILINEAR */
             if (i_level == 0) {
-                mipmap_bilerp_level(mm, 0, st, out);
+                mipmap_bilerp_level(mm, ch, 0, st, out);
             } else {
                 f32 delta = level - (f32)i_level;
                 f32 a[4], b[4];
-                mipmap_bilerp_level(mm, i_level, st, a);
-                mipmap_bilerp_level(mm, i_level + 1, st, b);
-                for (i32 c = 0; c < 4; ++c) out[c] = f32_lerp(delta, a[c], b[c]);
+                mipmap_bilerp_level(mm, ch, i_level, st, a);
+                mipmap_bilerp_level(mm, ch, i_level + 1, st, b);
+                for (i32 c = 0; c < (ch >= 0 ? 1 : 4); ++c) out[c] = f32_lerp(delta, a[c], b[c]);
             }
         }
         return;
@@ -1758,24 +1804,24 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f 
         minor_len *= scale;
     }
     if (minor_len == 0.0f) {
-        mipmap_bilerp_level(mm, 0, st, out);
+        mipmap_bilerp_level(mm, ch, 0, st, out);
         return;
     }
     f32 lod = f32_max(0.0f, (f32)(mm->n_levels - 1) + c_fast_log2f(minor_len));
     i32 i_lod = (i32)c_floorf(lod);
     if (i_lod >= mm->n_levels - 1) {
-        mipmap_fetch_texel(mm, mm->n_levels - 1, 0, 0, out);
+        mipmap_fetch_filtered(mm, ch, mm->n_levels - 1, 0, 0, out);
         return;
     }
     f32 delta = lod - (f32)i_lod;
     if (delta == 0.0f) {
-        mipmap_ewa_level(mm, i_lod, st, dst0, dst1, out);
+        mipmap_ewa_level(mm, ch, i_lod, st, dst0, dst1, out);
         return;
     }
     f32 a[4], b[4];
-    mipmap_ewa_level(mm, i_lod, st, dst0, dst1, a);
-    mipmap_ewa_level(mm, i_lod + 1, st, dst0, dst1, b);
-    for (i32 c = 0; c < 4; ++c) out[c] = f32_lerp(delta, a[c], b[c]);
+    mipmap_ewa_level(mm, ch, i_lod, st, dst0, dst1, a);
+    mipmap_ewa_level(mm, ch, i_lod + 1, st, dst0, dst1, b);
+    for (i32 c = 0; c < (ch >= 0 ? 1 : 4); ++c) out[c] = f32_lerp(delta, a[c], b[c]);
 }
 
 PBRT_INLINE f32 apply_scale_invert(f32 v, f32 scale, bool invert) {
@@ -1784,7 +1830,7 @@ PBRT_INLINE f32 apply_scale_invert(f32 v, f32 scale, bool invert) {
 }
 
 void pbrt_mipmap_lookup_rgba(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f dst1, f32 out[4]) {
-    mipmap_lookup_raw(mm, st, dst0, dst1, out);
+    mipmap_lookup_raw(mm, -1, st, dst0, dst1, out);
     if (!mm) return;
     if (mm->n_channels == 1) {
         f32 v = apply_scale_invert(out[0], mm->scale, mm->invert);
@@ -1809,61 +1855,49 @@ Vec3f pbrt_mipmap_lookup_rgb(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f d
 }
 
 f32 pbrt_mipmap_lookup_float(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f dst1) {
+    if (!mm) return 0.0f;
+    if (mm->n_channels != 3)
+        return pbrt_mipmap_lookup_channel(mm, st, dst0, dst1, PBRT_TEX_CH_AUTO);
     f32 rgba[4];
     pbrt_mipmap_lookup_rgba(mm, st, dst0, dst1, rgba);
-    if (!mm) return 0.0f;
-    if (mm->n_channels == 4) return apply_scale_invert(rgba[3], mm->scale, mm->invert);
-    if (mm->n_channels <= 2) return rgba[0];
     return (rgba[0] + rgba[1] + rgba[2]) * (1.0f / 3.0f);
 }
 
 f32 pbrt_mipmap_lookup_channel(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f dst1, i32 ch) {
-    f32 rgba[4];
-    mipmap_lookup_raw(mm, st, dst0, dst1, rgba);
     if (!mm) return 0.0f;
-    if (ch == PBRT_TEX_CH_AUTO) {
-        if (mm->n_channels == 4)
-            return apply_scale_invert(rgba[3], mm->scale, mm->invert);
-        if (mm->n_channels <= 2)
-            return apply_scale_invert(rgba[0], mm->scale, mm->invert);
-        f32 avg = (rgba[0] + rgba[1] + rgba[2]) * (1.0f / 3.0f);
-        return apply_scale_invert(avg, mm->scale, mm->invert);
-    }
-    if (ch == PBRT_TEX_CH_Y) {
-        if (mm->n_channels <= 2)
-            return apply_scale_invert(rgba[0], mm->scale, mm->invert);
-        f32 lum = 0.212671f * rgba[0] + 0.715160f * rgba[1] + 0.072169f * rgba[2];
-        return apply_scale_invert(lum, mm->scale, mm->invert);
-    }
-    if (ch == PBRT_TEX_CH_A) {
-        if (mm->n_channels == 4) return rgba[3];
-        if (mm->n_channels == 2) return rgba[1];
-        if (mm->n_channels == 1) return apply_scale_invert(rgba[0], mm->scale, mm->invert);
-        return 1.0f;
-    }
-    if (ch >= 0 && ch < 3) {
-        f32 v = (ch < mm->n_channels) ? rgba[ch] : rgba[0];
+    i32 nc = mm->n_channels;
+    f32 tex[4];
+    if ((ch == PBRT_TEX_CH_AUTO && nc == 3) || (ch == PBRT_TEX_CH_Y && nc >= 3)) {
+        mipmap_lookup_raw(mm, -1, st, dst0, dst1, tex);
+        f32 v = ch == PBRT_TEX_CH_Y ? 0.212671f * tex[0] + 0.715160f * tex[1] + 0.072169f * tex[2]
+                                    : (tex[0] + tex[1] + tex[2]) * (1.0f / 3.0f);
         return apply_scale_invert(v, mm->scale, mm->invert);
     }
-    return 0.0f;
+    bool alpha = ch == PBRT_TEX_CH_A && nc > 1;
+    if (alpha && nc == 3) return 1.0f;
+    if (ch < PBRT_TEX_CH_AUTO || ch > PBRT_TEX_CH_Y) return 0.0f;
+    if (alpha) ch = nc - 1;
+    else if (ch == PBRT_TEX_CH_AUTO) ch = nc == 4 ? 3 : 0;
+    else if (ch >= nc) ch = 0;
+    mipmap_lookup_raw(mm, ch, st, dst0, dst1, tex);
+    return alpha ? tex[0] : apply_scale_invert(tex[0], mm->scale, mm->invert);
 }
 
 f32 pbrt_mipmap_lookup_alpha(const PbrtMIPMap *mm, Vec2f st) {
     if (!mm || !mm->levels || mm->n_levels <= 0) return 1.0f;
     f32 raw[4];
-    mipmap_bilerp_level(mm, 0, st, raw);
-    if (mm->n_channels == 4) return raw[3];
-    if (mm->n_channels == 2) return raw[1];
-    if (mm->n_channels == 1) return apply_scale_invert(raw[0], mm->scale, mm->invert);
-    f32 avg = (raw[0] + raw[1] + raw[2]) * (1.0f / 3.0f);
-    return apply_scale_invert(avg, mm->scale, mm->invert);
+    i32 nc = mm->n_channels;
+    mipmap_bilerp_level(mm, nc == 3 ? -1 : nc - 1, 0, st, raw);
+    if (nc == 4 || nc == 2) return raw[0];
+    f32 v = nc == 1 ? raw[0] : (raw[0] + raw[1] + raw[2]) * (1.0f / 3.0f);
+    return apply_scale_invert(v, mm->scale, mm->invert);
 }
 
 /* CRITICAL parity fix: direct level-0 Bilerp lookup (NEVER MIP-blurred) for normal maps! */
 Vec3f pbrt_mipmap_lookup_normal(const PbrtMIPMap *mm, Vec2f st) {
     if (!mm || !mm->levels || mm->n_levels <= 0) return vec3(0.5f, 0.5f, 1.0f);
     f32 raw[4];
-    mipmap_bilerp_level(mm, 0, st, raw);
+    mipmap_bilerp_level(mm, -1, 0, st, raw);
     return vec3(raw[0], raw[1], raw[2]);
 }
 

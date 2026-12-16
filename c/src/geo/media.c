@@ -971,6 +971,22 @@ bool pbrt_medium_init_nanovdb(PbrtMedium *m, Transform render_from_medium,
         }
         sys_free(tmp);
     }
+    Vec3f diag = bounds3f_diagonal(u_bounds);
+    if (m->is_achromatic && m->majorant_grid.voxels &&
+        diag.x > 0 && diag.y > 0 && diag.z > 0 &&
+        c_isfinitef(diag.x) && c_isfinitef(diag.y) && c_isfinitef(diag.z)) {
+        f32 sa = m->sigma_a_achrom * sigma_scale;
+        f32 ss = m->sigma_s_achrom * sigma_scale;
+        f32 st = sa + ss, ratio = (m->sigma_a_achrom + m->sigma_s_achrom) * sigma_scale;
+        f32 inv = st > 0 ? 1.0f / st : 0.0f;
+        m->tracking = (PbrtNvdbTracking){
+            .density = density_grid, .voxels = m->majorant_grid.voxels,
+            .bounds = u_bounds, .inv_diag = { 1.0f / diag.x, 1.0f / diag.y, 1.0f / diag.z },
+            .medium_from_render = render_from_medium.m_inv, .g = g,
+            .st_delta = st, .inv_delta = inv, .p_abs = sa * inv, .p_sca = ss * inv,
+            .st_ratio = ratio, .inv_ratio = ratio > 0 ? 1.0f / ratio : 0.0f
+        };
+    }
     return true;
 }
 
@@ -1344,140 +1360,93 @@ PBRT_INLINE f32 nvdb_fast_neg_log1m(f32 u) {
     return neg > 0.0f ? neg : 0.0f;
 }
 
-bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_max,
-                                             PbrtRNG *rng,
-                                             CNanoVdbAccessor *acc_d_cache,
-                                             SampledSpectrum *io_Tr,
-                                             SampledSpectrum *io_r_l,
-                                             SampledSpectrum *io_r_u) {
-    if (!m || m->kind != PBRT_MEDIUM_NANOVDB || !m->is_achromatic ||
-        !m->nvdb_density || !m->majorant_grid.voxels || !rng || !io_Tr)
+typedef struct NvdbDDA {
+    f32 t0, t1;
+    i32 vox[3], step[3], lim[3];
+    f32 next_t[3], delta_t[3], origin[3], direction[3];
+    isize stride[3], index;
+} NvdbDDA;
+
+/* The NanoVDB constructor always builds a 64^3 majorant (also for the
+ * temperature union). Preserve the scalar FMA boundaries and XYZ tie order. */
+static PBRT_NOINLINE bool nvdb_dda_init(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
+                                         NvdbDDA *dda, Vec3f *emit_o, Vec3f *emit_d) {
+    Vec3f o = mat4_apply_point(&tr->medium_from_render, ray->o);
+    Vec3f d = mat4_apply_vec(&tr->medium_from_render, ray->d);
+    if (!pbrt_bounds_intersect_t(tr->bounds, o, d, ray->t_max, &dda->t0, &dda->t1))
         return false;
+    if (emit_o) {
+        *emit_o = o;
+        *emit_d = d;
+    }
+    Vec3f lo = tr->bounds.pmin, inv = tr->inv_diag;
+    f32x4 inv_diag = { inv.x, inv.y, inv.z, 0 };
+    f32x4 go = (f32x4){ o.x - lo.x, o.y - lo.y, o.z - lo.z, 0 } * inv_diag;
+    f32x4 gd = (f32x4){ d.x, d.y, d.z, 0 } * inv_diag;
+    f32x4 gi = __builtin_elementwise_fma((f32x4)dda->t0, gd, go);
+    i32x4 vox = __builtin_convertvector(__builtin_elementwise_floor(gi * 64.0f), i32x4);
+    vox = vox < 0 ? (i32x4)0 : (vox > 63 ? (i32x4)63 : vox);
+    i32x4 positive = gd > 0.0f, zero = gd == 0.0f;
+    f32x4 reciprocal = 1.0f / (zero ? (f32x4)1.0f : gd);
+    f32x4 edge = __builtin_convertvector(vox - positive, f32x4) * (1.0f / 64.0f);
+    f32x4 next = __builtin_elementwise_fma(edge - gi, reciprocal, (f32x4)dda->t0);
+    f32x4 delta = __builtin_elementwise_abs(reciprocal) * (1.0f / 64.0f);
+    for (i32 a = 0; a < 3; ++a) {
+        dda->vox[a] = vox[a];
+        dda->step[a] = zero[a] ? 0 : (positive[a] ? 1 : -1);
+        dda->lim[a] = positive[a] ? 64 : -1;
+        dda->next_t[a] = zero[a] ? PBRT_INF : next[a];
+        dda->delta_t[a] = zero[a] ? PBRT_INF : delta[a];
+        dda->stride[a] = dda->step[a] * (1 << (6*a));
+    }
+    dda->index = vox[0] + 64 * vox[1] + 4096 * vox[2];
+    c_nanovdb_world_to_index(tr->density, (f32[3]){o.x, o.y, o.z}, dda->origin);
+    c_nanovdb_world_to_index_dir(tr->density, (f32[3]){d.x, d.y, d.z}, dda->direction);
+    return true;
+}
 
-    f32 dir_len = v3_len(ray.d);
-    if (!(dir_len > 0.0f) || !c_isfinitef(dir_len) || !(t_max > 0.0f))
-        return true;
+PBRT_INLINE bool nvdb_advance(NvdbDDA *it, f32 *exit) {
+    const f32 *t = it->next_t;
+    i32 axis = t[0] < t[1] ? (t[0] < t[2] ? 0 : 2) : (t[1] < t[2] ? 1 : 2);
+    f32 nt = t[axis];
+    *exit = f32_min(it->t1, nt);
+    it->vox[axis] += it->step[axis];
+    it->index += it->stride[axis];
+    it->next_t[axis] += it->delta_t[axis];
+    return nt >= it->t1 || it->vox[axis] == it->lim[axis];
+}
 
-    f32 st_sc = (m->sigma_a_achrom + m->sigma_s_achrom) * m->sigma_scale;
-    if (!(st_sc > 0.0f) || !c_isfinitef(st_sc))
-        return true;
-
+PBRT_NOINLINE void pbrt_nvdb_ratio(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
+                                    PbrtRNG *restrict rng, CNanoVdbAccessor *restrict acc_d,
+                                    SampledSpectrum *io_Tr, const SampledSpectrum *io_r_l,
+                                    SampledSpectrum *io_r_u) {
+    f32 st_sc = tr->st_ratio;
+    if (!(st_sc > 0.0f) || !c_isfinitef(st_sc) || !(ray->t_max > 0)) return;
     f32 tr0_max = spec_max_comp(*io_Tr);
     if (!(tr0_max > 0.0f) || spec_has_nan(*io_Tr)) {
         *io_Tr = spec_zero();
-        return true;
+        return;
     }
     bool has_mis = (io_r_l != nullptr && io_r_u != nullptr);
     f32 rl0_avg = has_mis ? spec_avg(*io_r_l) : 1.0f;
     f32 ru0_avg = has_mis ? spec_avg(*io_r_u) : 0.0f;
     if (has_mis && (spec_has_nan(*io_r_l) || spec_has_nan(*io_r_u))) {
         *io_Tr = spec_zero();
-        return true;
+        return;
     }
 
-    t_max = c_isinff(t_max) ? PBRT_INF : (t_max * dir_len);
-    ray.d = v3_scale(ray.d, 1.0f / dir_len);
-
-    Ray ray_m = xf_inv_ray(&m->render_from_medium, ray);
-    f32 t0 = 0.0f, t1 = 0.0f;
-    if (!pbrt_bounds_intersect_t(m->bounds, ray_m.o, ray_m.d, t_max, &t0, &t1))
-        return true;
-
-    Vec3f diag = bounds3f_diagonal(m->bounds);
-    if (!(diag.x > 0.0f && diag.y > 0.0f && diag.z > 0.0f))
-        return true;
-
-    /* Setup register-resident 3D DDA over majorant grid */
-    const i32 rx = m->majorant_grid.res[0];
-    const i32 ry = m->majorant_grid.res[1];
-    const i32 rz = m->majorant_grid.res[2];
-    const f32 *maj_voxels = m->majorant_grid.voxels;
-
-    f32 inv_diag[3] = { 1.0f / diag.x, 1.0f / diag.y, 1.0f / diag.z };
-    f32 go[3] = {
-        (ray_m.o.x - m->bounds.pmin.x) * inv_diag[0],
-        (ray_m.o.y - m->bounds.pmin.y) * inv_diag[1],
-        (ray_m.o.z - m->bounds.pmin.z) * inv_diag[2]
-    };
-    f32 gd[3] = {
-        ray_m.d.x * inv_diag[0],
-        ray_m.d.y * inv_diag[1],
-        ray_m.d.z * inv_diag[2]
-    };
-    f32 gi[3] = {
-        c_fmaf(t0, gd[0], go[0]),
-        c_fmaf(t0, gd[1], go[1]),
-        c_fmaf(t0, gd[2], go[2])
-    };
-
-    const bool is64 = (rx == 64 && ry == 64 && rz == 64);
-    i32 res_arr[3] = { rx, ry, rz };
-    i32 vox[3], step[3], lim[3];
-    f32 next_t[3], delta_t[3];
-    for (i32 a = 0; a < 3; ++a) {
-        f32 inv_r = is64 ? (1.0f / 64.0f) : (1.0f / (f32)res_arr[a]);
-        vox[a] = i32_clamp((i32)c_floorf(gi[a] * (f32)res_arr[a]), 0, res_arr[a] - 1);
-        if (gd[a] == 0.0f) {
-            delta_t[a] = PBRT_INF;
-            next_t[a]  = PBRT_INF;
-            step[a]    = 0;
-            lim[a]     = -1;
-        } else if (gd[a] > 0.0f) {
-            f32 inv_gd = 1.0f / gd[a];
-            delta_t[a] = inv_r * inv_gd;
-            next_t[a]  = c_fmaf((f32)(vox[a] + 1) * inv_r - gi[a], inv_gd, t0);
-            step[a]    = 1;
-            lim[a]     = res_arr[a];
-        } else {
-            f32 inv_gd = 1.0f / gd[a];
-            delta_t[a] = -inv_r * inv_gd;
-            next_t[a]  = c_fmaf((f32)vox[a] * inv_r - gi[a], inv_gd, t0);
-            step[a]    = -1;
-            lim[a]     = -1;
-        }
-    }
-
-    /* Setup affine ray-to-index stepping + persistent or stack ReadAccessor */
-    f32 ow[3] = { ray_m.o.x, ray_m.o.y, ray_m.o.z };
-    f32 dw[3] = { ray_m.d.x, ray_m.d.y, ray_m.d.z };
-    f32 o_idx[3], d_idx[3];
-    c_nanovdb_world_to_index(m->nvdb_density, ow, o_idx);
-    c_nanovdb_world_to_index_dir(m->nvdb_density, dw, d_idx);
-    CNanoVdbAccessor acc_local;
-    CNanoVdbAccessor *acc_d = acc_d_cache ? acc_d_cache : &acc_local;
-    if (PBRT_UNLIKELY(!acc_d_cache || acc_d->grid != m->nvdb_density))
-        c_nanovdb_accessor_init(acc_d, m->nvdb_density);
-
-    f32 inv_st   = 1.0f / st_sc;
-    f32 cur_tmin = t0;
+    NvdbDDA dda;
+    if (!nvdb_dda_init(tr, ray, &dda, nullptr, nullptr)) return;
+    f32 inv_st = tr->inv_ratio;
+    f32 cur_tmin = dda.t0;
     f32 tr_scale = 1.0f;
     f32 ru_scale = 1.0f;
     bool rr_safe = (rl0_avg + ru0_avg > 0.0f) && (tr0_max >= 0.05f * (rl0_avg + ru0_avg));
     f32 u = pbrt_rng_f32(rng);
 
-    const isize stride[3] = {
-        (isize)step[0],
-        is64 ? ((isize)step[1] << 6)  : ((isize)step[1] * (isize)rx),
-        is64 ? ((isize)step[2] << 12) : ((isize)step[2] * (isize)rx * (isize)ry)
-    };
-    isize vox_idx = is64
-        ? ((isize)vox[0] | ((isize)vox[1] << 6) | ((isize)vox[2] << 12))
-        : ((isize)vox[0] + (isize)rx * ((isize)vox[1] + (isize)ry * (isize)vox[2]));
-
-    while (cur_tmin < t1) {
-        i32 axis = (next_t[0] < next_t[1])
-                       ? ((next_t[0] < next_t[2]) ? 0 : 2)
-                       : ((next_t[1] < next_t[2]) ? 1 : 2);
-        f32 nt = next_t[axis];
-        f32 t_exit = f32_min(t1, nt);
-
-        f32 maj_d = maj_voxels[vox_idx];
-
-        /* Advance DDA state */
-        vox[axis] += step[axis];
-        vox_idx   += stride[axis];
-        next_t[axis] += delta_t[axis];
-        bool stop = (nt >= t1) || (vox[axis] == lim[axis]);
+    while (cur_tmin < dda.t1) {
+        f32 maj_d = tr->voxels[dda.index], t_exit;
+        bool stop = nvdb_advance(&dda, &t_exit);
 
         if (maj_d > 0.0f && cur_tmin < t_exit) {
             f32 maj = maj_d * st_sc;
@@ -1496,9 +1465,9 @@ bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t
                     if (!(t_next < t_exit))
                         break;
 
-                    f32 ix = c_fmaf(t_next, d_idx[0], o_idx[0]);
-                    f32 iy = c_fmaf(t_next, d_idx[1], o_idx[1]);
-                    f32 iz = c_fmaf(t_next, d_idx[2], o_idx[2]);
+                    f32 ix = c_fmaf(t_next, dda.direction[0], dda.origin[0]);
+                    f32 iy = c_fmaf(t_next, dda.direction[1], dda.origin[1]);
+                    f32 iz = c_fmaf(t_next, dda.direction[2], dda.origin[2]);
                     f32 d  = c_nanovdb_sample_index_acc_fast(acc_d, ix, iy, iz);
                     if (d <= 0.0f && PBRT_LIKELY(rr_safe)) {
                         t_cur = t_next;
@@ -1509,7 +1478,7 @@ bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t
                         if (!(sn_d > 0.0f)) {
                             *io_Tr = spec_zero();
                             if (has_mis) *io_r_u = spec_zero();
-                            return true;
+                            return;
                         }
                         f32 ratio = sn_d * inv_maj_d;
                         tr_scale *= ratio;
@@ -1520,13 +1489,13 @@ bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t
                     if (PBRT_UNLIKELY(!(avg_w > 0.0f) || !(tr_scale > 0.0f) || !c_isfinitef(tr_scale))) {
                         *io_Tr = spec_zero();
                         if (has_mis) *io_r_u = spec_zero();
-                        return true;
+                        return;
                     }
                     if (PBRT_UNLIKELY(tr0_max * tr_scale < 0.05f * avg_w)) {
                         if (pbrt_rng_f32(rng) < 0.75f) {
                             *io_Tr = spec_zero();
                             if (has_mis) *io_r_u = spec_zero();
-                            return true;
+                            return;
                         }
                         tr_scale *= 4.0f;
                         rr_safe = (tr0_max * tr_scale >= 0.05f * avg_w);
@@ -1545,6 +1514,22 @@ bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t
     *io_Tr = (*io_Tr) * spec_splat(tr_scale);
     if (has_mis)
         *io_r_u = (*io_r_u) * spec_splat(ru_scale);
+    return;
+}
+
+bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_max,
+                                             PbrtRNG *rng,
+                                             CNanoVdbAccessor *acc_d_cache,
+                                             SampledSpectrum *io_Tr,
+                                             SampledSpectrum *io_r_l,
+                                             SampledSpectrum *io_r_u) {
+    if (!m || !m->tracking.density || !rng || !io_Tr) return false;
+    CNanoVdbAccessor local;
+    if (!acc_d_cache) acc_d_cache = &local;
+    if (acc_d_cache == &local || acc_d_cache->grid != m->tracking.density)
+        c_nanovdb_accessor_init(acc_d_cache, m->tracking.density);
+    PbrtTrackingRay seg = pbrt_tracking_ray(ray, t_max);
+    pbrt_nvdb_ratio(&m->tracking, &seg, rng, acc_d_cache, io_Tr, io_r_l, io_r_u);
     return true;
 }
 
@@ -1557,157 +1542,29 @@ bool pbrt_medium_nvdb_ratio_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max
                                                    io_Tr, io_r_l, io_r_u);
 }
 
-i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_max,
-                                            f32 u_init, PbrtRNG *rng,
-                                            CNanoVdbAccessor *acc_d_cache,
-                                            CNanoVdbAccessor *acc_t_cache,
-                                            const SampledWavelengths *swl,
-                                            bool allow_emit,
-                                            SampledSpectrum beta,
-                                            f32 inv_ru_avg,
-                                            SampledSpectrum *io_L,
-                                            f32 *out_t,
-                                            f32 *out_rl_scale,
-                                            f32 *out_g) {
-    if (!m || m->kind != PBRT_MEDIUM_NANOVDB || !m->is_achromatic ||
-        !m->nvdb_density || !m->majorant_grid.voxels || !rng)
-        return -1;
-
-    f32 dir_len = v3_len(ray.d);
-    if (!(dir_len > 0.0f) || !c_isfinitef(dir_len) || !(t_max > 0.0f)) {
-        if (out_rl_scale) *out_rl_scale = 1.0f;
-        return 0;
+/* Instantiate the same event loop with no temperature state in the ordinary
+ * kernel. The next distance variate is consumed even on a cell exit. */
+PBRT_INLINE i32 nvdb_delta_impl(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
+                                f32 u, PbrtRNG *restrict rng, CNanoVdbAccessor *restrict acc_d,
+                                PbrtTrackingHit *restrict hit, const PbrtMedium *emit,
+                                CNanoVdbAccessor *acc_t, const SampledWavelengths *swl,
+                                SampledSpectrum beta, f32 emit_base, SampledSpectrum *io_L) {
+    hit->rl_scale = 1.0f;
+    f32 st_sc = tr->st_delta;
+    if (!(st_sc > 0) || !c_isfinitef(st_sc)) return 0;
+    Vec3f o, d;
+    NvdbDDA dda;
+    if (!nvdb_dda_init(tr, ray, &dda, emit ? &o : nullptr, emit ? &d : nullptr)) return 0;
+    f32 o_tidx[3], d_tidx[3];
+    if (emit) {
+        c_nanovdb_world_to_index(emit->nvdb_temperature, (f32[3]){o.x,o.y,o.z}, o_tidx);
+        c_nanovdb_world_to_index_dir(emit->nvdb_temperature, (f32[3]){d.x,d.y,d.z}, d_tidx);
     }
-
-    f32 sa_sc = m->sigma_a_achrom * m->sigma_scale;
-    f32 ss_sc = m->sigma_s_achrom * m->sigma_scale;
-    f32 st_sc = sa_sc + ss_sc;
-    if (!(st_sc > 0.0f) || !c_isfinitef(st_sc)) {
-        if (out_rl_scale) *out_rl_scale = 1.0f;
-        return 0;
-    }
-
-    f32 inv_dir_len = 1.0f / dir_len;
-    f32 t_max_norm  = c_isinff(t_max) ? PBRT_INF : (t_max * dir_len);
-    Ray rn = ray;
-    rn.d = v3_scale(ray.d, inv_dir_len);
-
-    Ray ray_m = xf_inv_ray(&m->render_from_medium, rn);
-    f32 t0 = 0.0f, t1 = 0.0f;
-    if (!pbrt_bounds_intersect_t(m->bounds, ray_m.o, ray_m.d, t_max_norm, &t0, &t1)) {
-        if (out_rl_scale) *out_rl_scale = 1.0f;
-        return 0;
-    }
-
-    Vec3f diag = bounds3f_diagonal(m->bounds);
-    if (!(diag.x > 0.0f && diag.y > 0.0f && diag.z > 0.0f)) {
-        if (out_rl_scale) *out_rl_scale = 1.0f;
-        return 0;
-    }
-
-    const i32 rx = m->majorant_grid.res[0];
-    const i32 ry = m->majorant_grid.res[1];
-    const i32 rz = m->majorant_grid.res[2];
-    const f32 *maj_voxels = m->majorant_grid.voxels;
-
-    f32 inv_diag[3] = { 1.0f / diag.x, 1.0f / diag.y, 1.0f / diag.z };
-    f32 go[3] = {
-        (ray_m.o.x - m->bounds.pmin.x) * inv_diag[0],
-        (ray_m.o.y - m->bounds.pmin.y) * inv_diag[1],
-        (ray_m.o.z - m->bounds.pmin.z) * inv_diag[2]
-    };
-    f32 gd[3] = {
-        ray_m.d.x * inv_diag[0],
-        ray_m.d.y * inv_diag[1],
-        ray_m.d.z * inv_diag[2]
-    };
-    f32 gi[3] = {
-        c_fmaf(t0, gd[0], go[0]),
-        c_fmaf(t0, gd[1], go[1]),
-        c_fmaf(t0, gd[2], go[2])
-    };
-
-    const bool is64 = (rx == 64 && ry == 64 && rz == 64);
-    i32 res_arr[3] = { rx, ry, rz };
-    i32 vox[3], step[3], lim[3];
-    f32 next_t[3], delta_t[3];
-    for (i32 a = 0; a < 3; ++a) {
-        f32 inv_r = is64 ? (1.0f / 64.0f) : (1.0f / (f32)res_arr[a]);
-        vox[a] = i32_clamp((i32)c_floorf(gi[a] * (f32)res_arr[a]), 0, res_arr[a] - 1);
-        if (gd[a] == 0.0f) {
-            delta_t[a] = PBRT_INF;
-            next_t[a]  = PBRT_INF;
-            step[a]    = 0;
-            lim[a]     = -1;
-        } else if (gd[a] > 0.0f) {
-            f32 inv_gd = 1.0f / gd[a];
-            delta_t[a] = inv_r * inv_gd;
-            next_t[a]  = c_fmaf((f32)(vox[a] + 1) * inv_r - gi[a], inv_gd, t0);
-            step[a]    = 1;
-            lim[a]     = res_arr[a];
-        } else {
-            f32 inv_gd = 1.0f / gd[a];
-            delta_t[a] = -inv_r * inv_gd;
-            next_t[a]  = c_fmaf((f32)vox[a] * inv_r - gi[a], inv_gd, t0);
-            step[a]    = -1;
-            lim[a]     = -1;
-        }
-    }
-
-    f32 ow[3] = { ray_m.o.x, ray_m.o.y, ray_m.o.z };
-    f32 dw[3] = { ray_m.d.x, ray_m.d.y, ray_m.d.z };
-    f32 o_didx[3], d_didx[3];
-    c_nanovdb_world_to_index(m->nvdb_density, ow, o_didx);
-    c_nanovdb_world_to_index_dir(m->nvdb_density, dw, d_didx);
-    CNanoVdbAccessor acc_d_local;
-    CNanoVdbAccessor *acc_d = acc_d_cache ? acc_d_cache : &acc_d_local;
-    if (PBRT_UNLIKELY(!acc_d_cache || acc_d->grid != m->nvdb_density))
-        c_nanovdb_accessor_init(acc_d, m->nvdb_density);
-
-    bool do_emit = allow_emit && m->is_emissive && m->nvdb_temperature &&
-                   (m->le_scale > 0.0f) && (sa_sc > 0.0f) && swl && io_L &&
-                   (inv_ru_avg > 0.0f) && c_isfinitef(inv_ru_avg);
-    f32 o_tidx[3] = { 0.0f, 0.0f, 0.0f }, d_tidx[3] = { 0.0f, 0.0f, 0.0f };
-    CNanoVdbAccessor acc_t_local;
-    CNanoVdbAccessor *acc_t = acc_t_cache ? acc_t_cache : &acc_t_local;
-    if (do_emit) {
-        c_nanovdb_world_to_index(m->nvdb_temperature, ow, o_tidx);
-        c_nanovdb_world_to_index_dir(m->nvdb_temperature, dw, d_tidx);
-        if (PBRT_UNLIKELY(!acc_t_cache || acc_t->grid != m->nvdb_temperature))
-            c_nanovdb_accessor_init(acc_t, m->nvdb_temperature);
-    }
-
-    f32 inv_st    = 1.0f / st_sc;
-    f32 p_abs_fac = sa_sc * inv_st;
-    f32 p_sca_fac = ss_sc * inv_st;
-    f32 emit_base = m->le_scale * inv_ru_avg;
-
-    f32 cur_tmin = t0;
-    f32 rl_scale = 1.0f;
-    f32 u = u_init;
-
-    const isize stride[3] = {
-        (isize)step[0],
-        is64 ? ((isize)step[1] << 6)  : ((isize)step[1] * (isize)rx),
-        is64 ? ((isize)step[2] << 12) : ((isize)step[2] * (isize)rx * (isize)ry)
-    };
-    isize vox_idx = is64
-        ? ((isize)vox[0] | ((isize)vox[1] << 6) | ((isize)vox[2] << 12))
-        : ((isize)vox[0] + (isize)rx * ((isize)vox[1] + (isize)ry * (isize)vox[2]));
-
-    while (cur_tmin < t1) {
-        i32 axis = (next_t[0] < next_t[1])
-                       ? ((next_t[0] < next_t[2]) ? 0 : 2)
-                       : ((next_t[1] < next_t[2]) ? 1 : 2);
-        f32 nt = next_t[axis];
-        f32 t_exit = f32_min(t1, nt);
-
-        f32 maj_d = maj_voxels[vox_idx];
-
-        vox[axis] += step[axis];
-        vox_idx   += stride[axis];
-        next_t[axis] += delta_t[axis];
-        bool stop = (nt >= t1) || (vox[axis] == lim[axis]);
+    f32 inv_st = tr->inv_delta, p_abs_fac = tr->p_abs, p_sca_fac = tr->p_sca;
+    f32 cur_tmin = dda.t0, rl_scale = 1.0f;
+    while (cur_tmin < dda.t1) {
+        f32 maj_d = tr->voxels[dda.index], t_exit;
+        bool stop = nvdb_advance(&dda, &t_exit);
 
         if (maj_d > 0.0f && cur_tmin < t_exit) {
             f32 maj = maj_d * st_sc;
@@ -1726,9 +1583,9 @@ i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_
                     if (!(t_next < t_exit))
                         break;
 
-                    f32 ix = c_fmaf(t_next, d_didx[0], o_didx[0]);
-                    f32 iy = c_fmaf(t_next, d_didx[1], o_didx[1]);
-                    f32 iz = c_fmaf(t_next, d_didx[2], o_didx[2]);
+                    f32 ix = c_fmaf(t_next, dda.direction[0], dda.origin[0]);
+                    f32 iy = c_fmaf(t_next, dda.direction[1], dda.origin[1]);
+                    f32 iz = c_fmaf(t_next, dda.direction[2], dda.origin[2]);
                     f32 d  = c_nanovdb_sample_index_acc_fast(acc_d, ix, iy, iz);
                     if (d <= 0.0f) {
                         /* Pure null-scatter in empty sub-region: sigma_n == sigma_maj -> rl unchanged */
@@ -1741,12 +1598,12 @@ i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_
                     f32 p_abs  = p_abs_fac * d_norm;
                     f32 p_sca  = p_sca_fac * d_norm;
 
-                    if (PBRT_UNLIKELY(do_emit && p_abs > 0.0f)) {
+                    if (PBRT_UNLIKELY(emit && p_abs > 0.0f)) {
                         f32 tx = c_fmaf(t_next, d_tidx[0], o_tidx[0]);
                         f32 ty = c_fmaf(t_next, d_tidx[1], o_tidx[1]);
                         f32 tz = c_fmaf(t_next, d_tidx[2], o_tidx[2]);
                         f32 temp = c_nanovdb_sample_index_acc_fast(acc_t, tx, ty, tz);
-                        temp = (temp - m->temperature_offset) * m->temperature_scale;
+                        temp = (temp - emit->temperature_offset) * emit->temperature_scale;
                         if (temp > 100.0f) {
                             SampledSpectrum bb = pbrt_blackbody_sample(temp, true, swl);
                             *io_L = *io_L + beta * bb * spec_splat(p_abs * emit_base);
@@ -1760,9 +1617,8 @@ i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_
                         if (u_ev < p_as) {
                             if (!(p_sca > 0.0f))
                                 return 2;
-                            if (out_t) *out_t = t_next * inv_dir_len;
-                            if (out_rl_scale) *out_rl_scale = rl_scale;
-                            if (out_g) *out_g = m->g;
+                            hit->t = t_next * ray->inv_length;
+                            hit->rl_scale = rl_scale;
                             return 1;
                         }
                     } else {
@@ -1772,9 +1628,8 @@ i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_
                             return 2;
                         if (!(p_sca > 0.0f))
                             return 2;
-                        if (out_t) *out_t = t_next * inv_dir_len;
-                        if (out_rl_scale) *out_rl_scale = rl_scale;
-                        if (out_g) *out_g = m->g;
+                        hit->t = t_next * ray->inv_length;
+                        hit->rl_scale = rl_scale;
                         return 1;
                     }
 
@@ -1794,8 +1649,54 @@ i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_
         cur_tmin = t_exit;
     }
 
-    if (out_rl_scale) *out_rl_scale = rl_scale;
+    hit->rl_scale = rl_scale;
     return 0;
+}
+
+PBRT_NOINLINE i32 pbrt_nvdb_delta(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
+                                   f32 u, PbrtRNG *restrict rng, CNanoVdbAccessor *restrict acc,
+                                   PbrtTrackingHit *restrict hit) {
+    return nvdb_delta_impl(tr, ray, u, rng, acc, hit, nullptr, nullptr, nullptr,
+                           spec_zero(), 0, nullptr);
+}
+
+i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_max,
+                                            f32 u_init, PbrtRNG *rng,
+                                            CNanoVdbAccessor *acc_d_cache,
+                                            CNanoVdbAccessor *acc_t_cache,
+                                            const SampledWavelengths *swl,
+                                            bool allow_emit,
+                                            SampledSpectrum beta,
+                                            f32 inv_ru_avg,
+                                            SampledSpectrum *io_L,
+                                            f32 *out_t,
+                                            f32 *out_rl_scale,
+                                            f32 *out_g) {
+    if (!m || !m->tracking.density || !rng) return -1;
+    PbrtTrackingRay seg = pbrt_tracking_ray(ray, t_max);
+    CNanoVdbAccessor local_d, local_t;
+    if (!acc_d_cache) acc_d_cache = &local_d;
+    if (acc_d_cache == &local_d || acc_d_cache->grid != m->tracking.density)
+        c_nanovdb_accessor_init(acc_d_cache, m->tracking.density);
+    PbrtTrackingHit hit;
+    i32 rc;
+    if (allow_emit && m->is_emissive && m->nvdb_temperature &&
+        m->le_scale > 0 && m->sigma_a_achrom * m->sigma_scale > 0 && swl && io_L &&
+        inv_ru_avg > 0 && c_isfinitef(inv_ru_avg)) {
+        if (!acc_t_cache) acc_t_cache = &local_t;
+        if (acc_t_cache == &local_t || acc_t_cache->grid != m->nvdb_temperature)
+            c_nanovdb_accessor_init(acc_t_cache, m->nvdb_temperature);
+        rc = nvdb_delta_impl(&m->tracking, &seg, u_init, rng, acc_d_cache, &hit, m,
+                             acc_t_cache, swl, beta, m->le_scale * inv_ru_avg, io_L);
+    } else {
+        rc = pbrt_nvdb_delta(&m->tracking, &seg, u_init, rng, acc_d_cache, &hit);
+    }
+    if (rc == 1) {
+        if (out_t) *out_t = hit.t;
+        if (out_g) *out_g = m->g;
+    }
+    if (rc != 2 && out_rl_scale) *out_rl_scale = hit.rl_scale;
+    return rc;
 }
 
 i32 pbrt_medium_nvdb_delta_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max,

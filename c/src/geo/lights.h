@@ -400,6 +400,7 @@ typedef struct PbrtLightBVHNode {
     alignas(32) PbrtCompactLightBounds light_bounds;
     u32                                child_or_light_index : 31;
     u32                                is_leaf              : 1;
+    u32                                sibling_index;
 } PbrtLightBVHNode;
 static_assert(sizeof(PbrtCompactLightBounds) == 24, "PbrtCompactLightBounds must be 24 bytes");
 static_assert(sizeof(PbrtLightBVHNode) == 32, "PbrtLightBVHNode must be 32 bytes");
@@ -414,6 +415,8 @@ typedef struct PbrtLightSampler {
     /* LightBVH sampler */
     Bounds3f             all_light_bounds;
     PbrtLightBVHNode    *nodes;
+    struct LightSiblingPair *siblings; /* one SIMD pair per interior node */
+    Vec3f                half_diag_scale;
     i32                  n_nodes;
     i32                  cap_nodes;
     i32                 *infinite_lights;    /* array of original light indices */

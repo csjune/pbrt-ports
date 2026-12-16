@@ -268,12 +268,12 @@ f32 pbrt_sample_catmull_rom_2d(const f32 *nodes1, i32 n1, const f32 *nodes2, i32
 
 #define PBRT_PC1D_LUT_BINS 128
 
-void pbrt_pc1d_init(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val, f32 max_val) {
+static bool pc1d_use_lut(i32 n) { return n >= 64 && n <= 65535; }
+
+static void pc1d_build(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val, f32 max_val) {
     d->n = n;
     d->min_val = min_val;
     d->max_val = max_val;
-    d->func = (f32 *)sys_alloc((usize)n * sizeof(f32));
-    d->cdf = (f32 *)sys_alloc((usize)(n + 1) * sizeof(f32));
     for (i32 i = 0; i < n; ++i) d->func[i] = c_fabsf(f[i]);
     d->cdf[0] = 0.0f;
     f32 step = (max_val - min_val) / (f32)n;
@@ -287,16 +287,20 @@ void pbrt_pc1d_init(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val, f3
     } else {
         for (i32 i = 1; i <= n; ++i) d->cdf[i] /= d->func_int;
     }
-    if (n >= 64 && n <= 65535) {
-        d->cdf_lut = (u16 *)sys_alloc((usize)(PBRT_PC1D_LUT_BINS + 1) * sizeof(u16));
+    if (d->cdf_lut) {
         d->cdf_lut[0] = 0;
         constexpr f32 inv_bins = 1.0f / (f32)PBRT_PC1D_LUT_BINS;
         for (i32 b = 1; b < PBRT_PC1D_LUT_BINS; ++b)
             d->cdf_lut[b] = (u16)pbrt_find_interval_f32((usize)(n + 1), d->cdf, (f32)b * inv_bins);
         d->cdf_lut[PBRT_PC1D_LUT_BINS] = (u16)(n - 1);
-    } else {
-        d->cdf_lut = nullptr;
     }
+}
+
+void pbrt_pc1d_init(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val, f32 max_val) {
+    d->func = sys_alloc((usize)n * sizeof(f32));
+    d->cdf = sys_alloc(((usize)n + 1) * sizeof(f32));
+    d->cdf_lut = pc1d_use_lut(n) ? sys_alloc((PBRT_PC1D_LUT_BINS + 1) * sizeof(u16)) : nullptr;
+    pc1d_build(d, f, n, min_val, max_val);
 }
 
 void pbrt_pc1d_destroy(PiecewiseConstant1D *d) {
@@ -317,16 +321,20 @@ f32 pbrt_pc1d_sample(const PiecewiseConstant1D *d, f32 u, f32 *pdf, i32 *offset)
         if (PBRT_UNLIKELY(b >= PBRT_PC1D_LUT_BINS)) b = PBRT_PC1D_LUT_BINS - 1;
         usize lo = d->cdf_lut[b];
         usize hi = d->cdf_lut[b + 1];
-        usize first = lo + 1;
-        usize size  = hi - lo;
-        while (size > 0) {
-            usize half = size >> 1;
-            usize mid = first + half;
-            bool pred = (cdf[mid] <= u);
-            first = pred ? (mid + 1) : first;
-            size  = pred ? (size - (half + 1)) : half;
+        /* Keep the last CDF entry <= u, including runs of zero mass.
+         * Remaining span depends only on the LUT, never on the comparison. */
+        usize span = hi - lo;
+        while (span >= 16) {
+            usize mid = lo + (span + 1) / 2;
+            lo = cdf[mid] <= u ? mid : lo;
+            span >>= 1;
         }
-        o = (i32)(first - 1);
+        #pragma clang loop unroll(full)
+        for (usize step = 8; step; step >>= 1) {
+            usize mid = usize_min(lo + step, hi);
+            lo = cdf[mid] <= u ? mid : lo;
+        }
+        o = (i32)lo;
     } else {
         o = (i32)pbrt_find_interval_f32((usize)(d->n + 1), cdf, u);
     }
@@ -357,10 +365,21 @@ void pbrt_pc2d_init(PiecewiseConstant2D *d, const f32 *data, i32 nu, i32 nv, Bou
     d->domain = domain;
     d->nu = nu;
     d->nv = nv;
-    d->p_cond_v = (PiecewiseConstant1D *)sys_alloc((usize)nv * sizeof(PiecewiseConstant1D));
-    f32 *marginal_func = (f32 *)sys_alloc((usize)nv * sizeof(f32));
+    /* One owner for row headers, contiguous float32 CDFs, densities and LUTs. */
+    usize rows = (usize)nv, cols = (usize)nu;
+    usize lut_stride = pc1d_use_lut(nu) ? PBRT_PC1D_LUT_BINS + 1 : 0;
+    d->p_cond_v = sys_alloc(rows * (sizeof(PiecewiseConstant1D) +
+                                  (2 * cols + 1) * sizeof(f32) + lut_stride * sizeof(u16)));
+    f32 *cdf = (f32 *)(d->p_cond_v + rows);
+    f32 *func = cdf + rows * (cols + 1);
+    u16 *lut = (u16 *)(func + rows * cols);
+    f32 *marginal_func = sys_alloc(rows * sizeof(f32));
     for (i32 v = 0; v < nv; ++v) {
-        pbrt_pc1d_init(&d->p_cond_v[v], data + (usize)v * (usize)nu, nu, domain.pmin.x, domain.pmax.x);
+        PiecewiseConstant1D *row = &d->p_cond_v[v];
+        row->cdf = cdf + v * (cols + 1);
+        row->func = func + v * cols;
+        row->cdf_lut = lut_stride ? lut + v * lut_stride : nullptr;
+        pc1d_build(row, data + v * cols, nu, domain.pmin.x, domain.pmax.x);
         marginal_func[v] = d->p_cond_v[v].func_int;
     }
     pbrt_pc1d_init(&d->p_marginal, marginal_func, nv, domain.pmin.y, domain.pmax.y);
@@ -368,10 +387,7 @@ void pbrt_pc2d_init(PiecewiseConstant2D *d, const f32 *data, i32 nu, i32 nv, Bou
 }
 
 void pbrt_pc2d_destroy(PiecewiseConstant2D *d) {
-    if (d->p_cond_v) {
-        for (i32 v = 0; v < d->nv; ++v) pbrt_pc1d_destroy(&d->p_cond_v[v]);
-        sys_free(d->p_cond_v);
-    }
+    sys_free(d->p_cond_v);
     pbrt_pc1d_destroy(&d->p_marginal);
     d->p_cond_v = nullptr;
     d->nu = d->nv = 0;
@@ -951,7 +967,8 @@ static PbrtDigitPermTable g_halton_perm_seed0;
 static atomic_int g_halton_perm_seed0_ready = 0;
 
 /* Lazily-initialized lock-free bit-reversed Sobol matrix & seed-0 dimension hash cache */
-static u32 g_sobol_matrices32_rev[PBRT_SOBOL_DIMENSIONS * PBRT_SOBOL_MATRIX_SIZE];
+static u32x8 g_sobol_matrices32_rev[PBRT_SOBOL_DIMENSIONS / 8][PBRT_SOBOL_MATRIX_SIZE];
+static u32x8 g_sobol_seed0[PBRT_SOBOL_DIMENSIONS / 8];
 static atomic_int g_sobol_rev_state = 0;
 static u64 g_dim_hash_seed0[1024];
 static atomic_int g_dim_hash_state = 0;
@@ -962,14 +979,42 @@ static void ensure_sobol_rev_table(void) {
     i32 expected = 0;
     if (atomic_compare_exchange_strong_explicit(&g_sobol_rev_state, &expected, 1,
                                                 memory_order_acq_rel, memory_order_acquire)) {
-        usize n = (usize)PBRT_SOBOL_DIMENSIONS * (usize)PBRT_SOBOL_MATRIX_SIZE;
-        for (usize i = 0; i < n; ++i)
-            g_sobol_matrices32_rev[i] = pbrt_reverse_bits32(g_sobol_matrices32[i]);
+        for (i32 d = 0; d < PBRT_SOBOL_DIMENSIONS; ++d) {
+            g_sobol_seed0[d / 8][d % 8] = (u32)pbrt_hash_i32_2(d, 0);
+            for (i32 b = 0; b < PBRT_SOBOL_MATRIX_SIZE; ++b)
+                g_sobol_matrices32_rev[d / 8][b][d % 8] =
+                    pbrt_reverse_bits32(g_sobol_matrices32[d * PBRT_SOBOL_MATRIX_SIZE + b]);
+        }
         atomic_store_explicit(&g_sobol_rev_state, 2, memory_order_release);
     } else {
         while (atomic_load_explicit(&g_sobol_rev_state, memory_order_acquire) != 2)
             __builtin_ia32_pause();
     }
+}
+
+/* One set-bit walk per eight dimensions. Reversal distributes over XOR,
+ * so the transposed table already supplies FastOwen's reversed input. */
+static PBRT_NOINLINE void sobol_fill_block(PbrtSampler *s, i32 block) {
+    const u32x8 *mat = g_sobol_matrices32_rev[block];
+    u32x8 v = 0, seed = g_sobol_seed0[block];
+    if (PBRT_UNLIKELY(s->seed != 0))
+        for (i32 lane = 0; lane < 8; ++lane)
+            seed[lane] = (u32)pbrt_hash_i32_2(block * 8 + lane, s->seed);
+    for (i32 i = 0; i < s->sobol_n_bits; ++i)
+        v ^= mat[s->sobol_bits[i]];
+    v ^= v * 0x3d20adeau;
+    v += seed;
+    v *= (seed >> 16) | 1u;
+    v ^= v * 0x05526c56u;
+    v ^= v * 0x53a22864u;
+    v = __builtin_elementwise_bitreverse(v);
+    __builtin_memcpy(s->sobol_values, &v, sizeof(v));
+    s->sobol_block = block;
+}
+
+PBRT_INLINE f32 sobol_fast_dim(PbrtSampler *s, i32 dim) {
+    if (s->sobol_block != dim / 8) sobol_fill_block(s, dim / 8);
+    return f32_min((f32)s->sobol_values[dim % 8] * 0x1p-32f, PBRT_ONE_MINUS_EPS);
 }
 
 static void ensure_dim_hash_seed0(void) {
@@ -1324,6 +1369,7 @@ void pbrt_sampler_start_pixel(PbrtSampler *s, Point2i p, i32 sample_index, i32 d
         s->dimension = i32_max(2, dim);
         u64 sidx = pbrt_sobol_interval_to_index((u32)s->sobol_log2_scale, (u64)sample_index, p);
         s->sobol_index = (i64)sidx;
+        s->sobol_block = -1;
         u64 ua = sidx & ((1ULL << PBRT_SOBOL_MATRIX_SIZE) - 1ULL);
         i32 nb = 0;
         while (ua != 0ULL) {
@@ -1488,20 +1534,11 @@ f32 pbrt_sampler_get_1d(PbrtSampler *s) {
     case PBRT_SAMPLER_SOBOL: {
         if (s->dimension >= PBRT_SOBOL_DIMENSIONS) s->dimension = 2;
         i32 dim = s->dimension++;
+        if (PBRT_LIKELY(s->randomize == PBRT_RAND_FAST_OWEN))
+            return sobol_fast_dim(s, dim);
         u32 h = (u32)sampler_dim_hash(dim, s->seed);
         i32 nb = s->sobol_n_bits;
         const u8 *bits = s->sobol_bits;
-        if (PBRT_LIKELY(s->randomize == PBRT_RAND_FAST_OWEN)) {
-            const u32 *mat = &g_sobol_matrices32_rev[dim * PBRT_SOBOL_MATRIX_SIZE];
-            u32 v = 0;
-            i32 i = 0;
-            for (; i + 4 <= nb; i += 4)
-                v ^= mat[bits[i]] ^ mat[bits[i + 1]] ^ mat[bits[i + 2]] ^ mat[bits[i + 3]];
-            for (; i < nb; ++i)
-                v ^= mat[bits[i]];
-            v = fast_owen_from_reversed(v, h);
-            return f32_min((f32)v * 0x1p-32f, PBRT_ONE_MINUS_EPS);
-        }
         const u32 *mat = &g_sobol_matrices32[dim * PBRT_SOBOL_MATRIX_SIZE];
         u32 v = 0;
         for (i32 i = 0; i < nb; ++i)
@@ -1571,32 +1608,14 @@ Vec2f pbrt_sampler_get_2d(PbrtSampler *s) {
         if (s->dimension + 1 >= PBRT_SOBOL_DIMENSIONS) s->dimension = 2;
         i32 d0 = s->dimension;
         s->dimension += 2;
+        if (PBRT_LIKELY(s->randomize == PBRT_RAND_FAST_OWEN)) {
+            f32 x = sobol_fast_dim(s, d0);
+            return (Vec2f){ x, sobol_fast_dim(s, d0 + 1) };
+        }
         u32 h0 = (u32)sampler_dim_hash(d0, s->seed);
         u32 h1 = (u32)sampler_dim_hash(d0 + 1, s->seed);
         i32 nb = s->sobol_n_bits;
         const u8 *bits = s->sobol_bits;
-        if (PBRT_LIKELY(s->randomize == PBRT_RAND_FAST_OWEN)) {
-            const u32 *m0 = &g_sobol_matrices32_rev[d0 * PBRT_SOBOL_MATRIX_SIZE];
-            const u32 *m1 = m0 + PBRT_SOBOL_MATRIX_SIZE;
-            u32 v0 = 0, v1 = 0;
-            i32 i = 0;
-            for (; i + 4 <= nb; i += 4) {
-                u32 b0 = bits[i], b1 = bits[i + 1], b2 = bits[i + 2], b3 = bits[i + 3];
-                v0 ^= m0[b0] ^ m0[b1] ^ m0[b2] ^ m0[b3];
-                v1 ^= m1[b0] ^ m1[b1] ^ m1[b2] ^ m1[b3];
-            }
-            for (; i < nb; ++i) {
-                u32 b = bits[i];
-                v0 ^= m0[b];
-                v1 ^= m1[b];
-            }
-            v0 = fast_owen_from_reversed(v0, h0);
-            v1 = fast_owen_from_reversed(v1, h1);
-            return (Vec2f){
-                f32_min((f32)v0 * 0x1p-32f, PBRT_ONE_MINUS_EPS),
-                f32_min((f32)v1 * 0x1p-32f, PBRT_ONE_MINUS_EPS)
-            };
-        }
         const u32 *m0 = &g_sobol_matrices32[d0 * PBRT_SOBOL_MATRIX_SIZE];
         const u32 *m1 = m0 + PBRT_SOBOL_MATRIX_SIZE;
         u32 v0 = 0, v1 = 0;

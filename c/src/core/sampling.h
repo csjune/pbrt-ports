@@ -395,6 +395,8 @@ typedef struct PbrtSampler {
     i32                   sobol_log2_scale;
     i64                   sobol_index;
     i32                   sobol_n_bits;
+    i32                   sobol_block;
+    u32                   sobol_values[8];
     u8                    sobol_bits[PBRT_SOBOL_MATRIX_SIZE];
     i32                   zsobol_log2_spp;
     i32                   zsobol_n_base4_digits;

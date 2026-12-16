@@ -914,7 +914,12 @@ static SampledSpectrum volpath_sample_ld(const PbrtScene *scene,
                     CNanoVdbAccessor *acc_d = rctx->thread_nvdb
                         ? &rctx->thread_nvdb[sampler - rctx->thread_samplers].acc_d
                         : nullptr;
-                    if (!pbrt_medium_nvdb_ratio_track_achrom_acc(med, shadow_ray, seg_t, &rng,
+                    if (med->tracking.density && acc_d) {
+                        if (PBRT_UNLIKELY(acc_d->grid != med->tracking.density))
+                            c_nanovdb_accessor_init(acc_d, med->tracking.density);
+                        PbrtTrackingRay seg = pbrt_tracking_ray(shadow_ray, seg_t);
+                        pbrt_nvdb_ratio(&med->tracking, &seg, &rng, acc_d, &T_ray, &r_l, &r_u);
+                    } else if (!pbrt_medium_nvdb_ratio_track_achrom_acc(med, shadow_ray, seg_t, &rng,
                                                                  acc_d, &T_ray, &r_l, &r_u)) {
                         VolShadowTMajCtx sctx = { T_ray, r_l, r_u, &rng };
                         f32 u_maj = pbrt_rng_f32(&rng);
@@ -1136,12 +1141,25 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                 WorkerNvdbCache *nv_cache = rctx->thread_nvdb
                     ? &rctx->thread_nvdb[sampler - rctx->thread_samplers]
                     : nullptr;
-                i32 nv_rc = pbrt_medium_nvdb_delta_track_achrom_acc(
-                    med, rd.ray, t_max, u_maj, &rng,
-                    nv_cache ? &nv_cache->acc_d : nullptr,
-                    nv_cache ? &nv_cache->acc_t : nullptr,
-                    swl, depth < rctx->max_depth, beta, 1.0f / ru_avg_pre, &L,
-                    &t_scat, &rl_scale, &g_scat);
+                i32 nv_rc;
+                if (med->tracking.density && !med->is_emissive && nv_cache) {
+                    CNanoVdbAccessor *acc = &nv_cache->acc_d;
+                    if (PBRT_UNLIKELY(acc->grid != med->tracking.density))
+                        c_nanovdb_accessor_init(acc, med->tracking.density);
+                    PbrtTrackingRay seg = pbrt_tracking_ray(rd.ray, t_max);
+                    PbrtTrackingHit scatter;
+                    nv_rc = pbrt_nvdb_delta(&med->tracking, &seg, u_maj, &rng, acc, &scatter);
+                    if (nv_rc == 1) t_scat = scatter.t;
+                    rl_scale = scatter.rl_scale;
+                    g_scat = med->tracking.g;
+                } else {
+                    nv_rc = pbrt_medium_nvdb_delta_track_achrom_acc(
+                        med, rd.ray, t_max, u_maj, &rng,
+                        nv_cache ? &nv_cache->acc_d : nullptr,
+                        nv_cache ? &nv_cache->acc_t : nullptr,
+                        swl, depth < rctx->max_depth, beta, 1.0f / ru_avg_pre, &L,
+                        &t_scat, &rl_scale, &g_scat);
+                }
                 if (nv_rc == 2) {
                     return L;
                 } else if (nv_rc == 1) {

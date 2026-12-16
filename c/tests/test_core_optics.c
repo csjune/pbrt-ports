@@ -10,6 +10,7 @@
 #include "core/vecmath.h"
 #include "core/transform.h"
 #include "core/sampling.h"
+#include "data/tables.h"
 #include "core/spectrum.h"
 #include "core/bxdf.h"
 #include "core/bssrdf.h"
@@ -140,6 +141,38 @@ static void test_sampling_571_and_distributions(void) {
 /* ============================================================================
  * 3. Low-Discrepancy Samplers (Halton, Sobol, ZSobol, PMJ02BN, Stratified, Indep)
  * ============================================================================ */
+
+static void test_sobol_simd(void) {
+    /* Compare all 32 scrambled bits, including those lost in float conversion. */
+    for (i32 seed = 0; seed <= 1; ++seed) {
+        PbrtSampler s;
+        pbrt_sampler_init(&s, PBRT_SAMPLER_SOBOL, 128, pt2i(65536, 65536),
+                          PBRT_RAND_FAST_OWEN, seed * -37);
+        for (i32 sample = 0; sample < 6; ++sample) {
+            pbrt_sampler_start_pixel(&s, pt2i(193 * sample, 97 * sample), sample, 0);
+            for (i32 d = 2; d < PBRT_SOBOL_DIMENSIONS; ++d) {
+                f32 actual = pbrt_sampler_get_1d(&s);
+                u32 h = (u32)pbrt_hash_i32_2(d, s.seed), v = 0;
+                for (u64 bits = (u64)s.sobol_index; bits; bits &= bits - 1)
+                    v ^= g_sobol_matrices32[d * PBRT_SOBOL_MATRIX_SIZE + __builtin_ctzll(bits)];
+                EXPECT_EQ_I64(s.sobol_values[d % 8], pbrt_fast_owen_scramble(v, h));
+                EXPECT_EQ_I64(f32_to_u32(actual), f32_to_u32(pbrt_sobol_sample(s.sobol_index, d, s.randomize, h)));
+            }
+            EXPECT_EQ_I64(f32_to_u32(pbrt_sampler_get_1d(&s)),
+                          f32_to_u32(pbrt_sobol_sample(s.sobol_index, 2, s.randomize, (u32)pbrt_hash_i32_2(2, s.seed))));
+            for (i32 d = 3; d < PBRT_SOBOL_DIMENSIONS; d += 2) {
+                Vec2f pair = pbrt_sampler_get_2d(&s);
+                i32 first = d + 1 == PBRT_SOBOL_DIMENSIONS ? 2 : d;
+                for (i32 j = 0; j < 2; ++j) {
+                    u32 h = (u32)pbrt_hash_i32_2(first + j, s.seed);
+                    f32 ref = pbrt_sobol_sample(s.sobol_index, first + j, s.randomize, h);
+                    EXPECT_EQ_I64(f32_to_u32(j ? pair.y : pair.x), f32_to_u32(ref));
+                }
+            }
+        }
+        pbrt_sampler_destroy(&s);
+    }
+}
 
 static void test_samplers(void) {
     Point2i res = pt2i(1920, 1080);
@@ -632,6 +665,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
     TEST_RUN(vecmath_and_transform);
     TEST_RUN(sampling_571_and_distributions);
+    TEST_RUN(sobol_simd);
     TEST_RUN(samplers);
     TEST_RUN(spectrum_and_nikon_d850);
     TEST_RUN(dielectric_bk7_and_regularize);

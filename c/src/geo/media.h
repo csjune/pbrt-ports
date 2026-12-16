@@ -148,6 +148,17 @@ typedef struct PbrtMediumProps {
     f32             g;
 } PbrtMediumProps;
 
+/* Immutable after NanoVDB construction. Density is the eligibility flag.
+ * Store both extinction roundings used by the two estimators. */
+typedef struct PbrtNvdbTracking {
+    const CNanoVdbGrid *density;
+    const f32 *voxels;
+    Bounds3f bounds;
+    Vec3f inv_diag;
+    Mat4 medium_from_render;
+    f32 st_delta, inv_delta, p_abs, p_sca, st_ratio, inv_ratio, g;
+} PbrtNvdbTracking;
+
 typedef struct PbrtMedium {
     PbrtMediumKind   kind;
     Transform        render_from_medium;
@@ -177,6 +188,7 @@ typedef struct PbrtMedium {
     i32              le_nx, le_ny, le_nz;
 
     /* NANOVDB storage */
+    PbrtNvdbTracking tracking;
     CNanoVdbGrid    *nvdb_density;
     CNanoVdbGrid    *nvdb_temperature;   /* optional */
     bool             owns_nvdb_density;
@@ -258,6 +270,33 @@ SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, f32 t_max,
 /* #535-safe ratio-tracking transmittance estimator over [0, t_max] (with Russian roulette). */
 SampledSpectrum pbrt_medium_tr_ratio(const PbrtMedium *m, Ray ray, f32 t_max,
                                      PbrtRNG *rng, const SampledWavelengths *swl);
+
+typedef struct PbrtTrackingRay {
+    Vec3f o, d;
+    f32 t_max, inv_length;
+} PbrtTrackingRay;
+
+typedef struct PbrtTrackingHit {
+    f32 t, rl_scale;
+} PbrtTrackingHit;
+
+PBRT_INLINE PbrtTrackingRay pbrt_tracking_ray(Ray r, f32 t_max) {
+    f32 len = v3_len(r.d);
+    if (!(len > 0.0f) || !c_isfinitef(len) || !(t_max > 0.0f))
+        return (PbrtTrackingRay){};
+    f32 inv = 1.0f / len;
+    return (PbrtTrackingRay){ r.o, v3_scale(r.d, inv),
+                              c_isinff(t_max) ? PBRT_INF : t_max * len, inv };
+}
+
+/* Normalized segment, initialized density accessor, disjoint RNG and result. */
+i32 pbrt_nvdb_delta(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
+                    f32 u, PbrtRNG *restrict rng, CNanoVdbAccessor *restrict acc,
+                    PbrtTrackingHit *restrict hit);
+void pbrt_nvdb_ratio(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
+                     PbrtRNG *restrict rng, CNanoVdbAccessor *restrict acc,
+                     SampledSpectrum *io_Tr, const SampledSpectrum *io_r_l,
+                     SampledSpectrum *io_r_u);
 
 /* Fused register-resident achromatic NanoVDB ratio-tracking fast path (zero FastExp4,
  * zero callback overhead, affine index stepping, stack CNanoVdbAccessor reuse).

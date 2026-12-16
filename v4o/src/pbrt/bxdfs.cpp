@@ -77,6 +77,21 @@ std::string LayeredBxDF<TopBxDF, BottomBxDF, twoSided>::ToString() const {
 PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
     Vector3f wo, Float uc, Point2f u, TransportMode mode,
     BxDFReflTransFlags sampleFlags) const {
+    return SampleImpl<pstd::optional<BSDFSample>>(wo, uc, u, mode, sampleFlags);
+}
+
+PBRT_CPU_GPU TransmissionSample DielectricBxDF::SampleTransmission(
+    Vector3f wo, Point2f u, TransportMode mode) const {
+    return SampleImpl<TransmissionSample>(wo, 0, u, mode, BxDFReflTransFlags::Transmission);
+}
+
+// Share Snell, Fresnel, scalar throughput checks and PDF arithmetic between
+// both forms so the direction and density have the same rounding.
+template <typename Result>
+PBRT_CPU_GPU Result DielectricBxDF::SampleImpl(Vector3f wo, Float uc, Point2f u,
+                                              TransportMode mode,
+                                              BxDFReflTransFlags sampleFlags) const {
+    constexpr bool transmissionOnly = std::is_same_v<Result, TransmissionSample>;
     if (eta == 1 || mfDistrib.EffectivelySmooth()) {
         // Sample perfect specular dielectric BSDF (fused FrDielectric + Refract)
         Float cosTheta_o = CosTheta(wo);
@@ -110,11 +125,12 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
             return {};
 
         Float probR = pr / (pr + pt);
-        if (uc < probR) {
+        if (!transmissionOnly && uc < probR) {
             // Sample perfect specular dielectric BRDF
             Vector3f wi(-wo.x, -wo.y, wo.z);
             SampledSpectrum fr(R / AbsCosTheta(wi));
-            return BSDFSample(fr, wi, probR, BxDFFlags::SpecularReflection);
+            if constexpr (!transmissionOnly)
+                return BSDFSample(fr, wi, probR, BxDFFlags::SpecularReflection);
 
         } else {
             // Sample perfect specular dielectric BTDF using fused Snell terms
@@ -132,13 +148,16 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
                         -wo.z / etaEff + (cosTheta_i_abs / etaEff - cosTheta_t) * nz);
 #endif
 
-            SampledSpectrum ft(T / AbsCosTheta(wi));
+            Float ft(T / AbsCosTheta(wi));
             // Account for non-symmetry with transmission to different medium
             if (mode == TransportMode::Radiance)
                 ft /= Sqr(etap);
 
-            return BSDFSample(ft, wi, pt / (pr + pt), BxDFFlags::SpecularTransmission,
-                              etap);
+            if constexpr (transmissionOnly)
+                return {wi, ft != 0 ? pt / (pr + pt) : 0};
+            else
+                return BSDFSample(SampledSpectrum(ft), wi, pt / (pr + pt),
+                                  BxDFFlags::SpecularTransmission, etap);
         }
 
     } else {
@@ -176,7 +195,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
 
         Float probR = pr / (pr + pt);
         Float pdf;
-        if (uc < probR) {
+        if (!transmissionOnly && uc < probR) {
             // Sample reflection at rough dielectric interface
             Vector3f wi = -wo + 2 * dotWoWm * wm;
             if (!SameHemisphere(wo, wi))
@@ -191,7 +210,8 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
             DCHECK(!IsNaN(pdf));
             Float G = 1 / (1 + lambda_wo + mfDistrib.Lambda(wi));
             SampledSpectrum f(D_wm * G * R / (4 * CosTheta(wi) * CosTheta(wo)));
-            return BSDFSample(f, wi, pdf, BxDFFlags::GlossyReflection);
+            if constexpr (!transmissionOnly)
+                return BSDFSample(f, wi, pdf, BxDFFlags::GlossyReflection);
 
         } else {
             // Sample transmission at rough dielectric interface using fused Snell terms
@@ -221,14 +241,18 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
             DCHECK(!IsNaN(pdf));
             Float G = 1 / (1 + lambda_wo + mfDistrib.Lambda(wi));
             // Evaluate BRDF and return _BSDFSample_ for rough transmission
-            SampledSpectrum ft(
+            Float ft(
                 T * D_wm * G *
                 std::abs(dotWiWm * dotWoWm / (CosTheta(wi) * CosTheta(wo) * denom)));
             // Account for non-symmetry with transmission to different medium
             if (mode == TransportMode::Radiance)
                 ft /= Sqr(etap);
 
-            return BSDFSample(ft, wi, pdf, BxDFFlags::GlossyTransmission, etap);
+            if constexpr (transmissionOnly)
+                return {wi, ft != 0 ? pdf : 0};
+            else
+                return BSDFSample(SampledSpectrum(ft), wi, pdf,
+                                  BxDFFlags::GlossyTransmission, etap);
         }
     }
 }

@@ -599,6 +599,9 @@ class SobolSampler {
         pixel = p;
         dimension = std::max(2, dim);
         sobolIndex = SobolIntervalToIndex(Log2Int(scale), sampleIndex, pixel);
+#ifdef PBRT_SIMD_SOBOL
+        cachedBlock = -1;
+#endif
     }
 
     PBRT_CPU_GPU
@@ -612,7 +615,8 @@ class SobolSampler {
     Point2f Get2D() {
         if (dimension + 1 >= NSobolDimensions)
             dimension = 2;
-        Point2f u(SampleDimension(dimension), SampleDimension(dimension + 1));
+        Float x = SampleDimension(dimension);
+        Point2f u(x, SampleDimension(dimension + 1));
         dimension += 2;
         return u;
     }
@@ -637,7 +641,16 @@ class SobolSampler {
   private:
     // SobolSampler Private Methods
     PBRT_CPU_GPU
-    Float SampleDimension(int dimension) const {
+    Float SampleDimension(int dimension) {
+#ifdef PBRT_SIMD_SOBOL
+        if (randomize == RandomizeStrategy::FastOwen) {
+            if (cachedBlock != dimension / 8) {
+                cachedBlock = dimension / 8;
+                SobolSample8(sobolIndex, cachedBlock, seed, cachedSamples);
+            }
+            return std::min(cachedSamples[dimension & 7] * 0x1p-32f, FloatOneMinusEpsilon);
+        }
+#endif
         // Return un-randomized Sobol\+$'$ sample if appropriate
         if (randomize == RandomizeStrategy::None)
             return SobolSample(sobolIndex, dimension, NoRandomizer());
@@ -658,6 +671,10 @@ class SobolSampler {
     Point2i pixel;
     int dimension;
     int64_t sobolIndex;
+#ifdef PBRT_SIMD_SOBOL
+    int cachedBlock = -1;
+    uint32_t cachedSamples[8] = {};
+#endif
 };
 
 // StratifiedSampler Definition

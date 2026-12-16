@@ -29,6 +29,12 @@ class BSDF {
     PBRT_CPU_GPU
     BxDFFlags Flags() const { return bxdf.Flags(); }
 
+    // Layered scattering evaluates a separate stochastic estimate for PDF().
+    PBRT_CPU_GPU
+    bool HasCheapFusedPDF() const {
+        return !bxdf.Is<CoatedDiffuseBxDF>() && !bxdf.Is<CoatedConductorBxDF>();
+    }
+
     PBRT_CPU_GPU
     Vector3f RenderToLocal(Vector3f v) const { return shadingFrame.ToLocal(v); }
     PBRT_CPU_GPU

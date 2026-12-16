@@ -270,14 +270,25 @@ class CompactLightBounds {
 #endif
     }
 
-    // Evaluate importance for a sibling pair of CompactLightBounds simultaneously
-    PBRT_CPU_GPU
-    static void Importance2(const CompactLightBounds &b0, const CompactLightBounds &b1,
-                            Point3f p, Vector3f pRel, Vector3f halfDiagScale, Normal3f n,
-                            bool hasNormal, const Bounds3f &allb, Float *imp0,
-                            Float *imp1) {
+    // Decode both children together. Centers are in half-quantization units:
+    // the final scale must stay in the fused subtraction from pRel. Rounding
+    // a render-space center to float here would change the sampling PMF.
+    struct Decoded {
+        Vector3f center, axis;
+        Float radius2, radius, cosO, sinO, cosE, phi;
+        bool twoSided;
+    };
+    struct Siblings {
+        Decoded child[2];
+    };
+    Decoded Decode(Vector3f scale) const;
+
+    static void Importance2(const Siblings &siblings, Vector3f pRel,
+                            Vector3f halfDiagScale, Normal3f n, bool hasNormal,
+                            Float *imp0, Float *imp1) {
 #if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
     !defined(PBRT_IS_GPU_CODE) && defined(__SSE2__)
+        const auto &b0 = siblings.child[0], &b1 = siblings.child[1];
         auto lane1 = [](__m128 v) -> float {
             return _mm_cvtss_f32(_mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1)));
         };
@@ -288,37 +299,18 @@ class CompactLightBounds {
             return _mm_cvtss_f32(_mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3)));
         };
 
-        Vector3f diff0(
-            pRel.x - Float(int(b0.qb[0][0]) + int(b0.qb[1][0])) * halfDiagScale.x,
-            pRel.y - Float(int(b0.qb[0][1]) + int(b0.qb[1][1])) * halfDiagScale.y,
-            pRel.z - Float(int(b0.qb[0][2]) + int(b0.qb[1][2])) * halfDiagScale.z);
-        Vector3f half0(Float(int(b0.qb[1][0]) - int(b0.qb[0][0])) * halfDiagScale.x,
-                       Float(int(b0.qb[1][1]) - int(b0.qb[0][1])) * halfDiagScale.y,
-                       Float(int(b0.qb[1][2]) - int(b0.qb[0][2])) * halfDiagScale.z);
-        Vector3f diff1(
-            pRel.x - Float(int(b1.qb[0][0]) + int(b1.qb[1][0])) * halfDiagScale.x,
-            pRel.y - Float(int(b1.qb[0][1]) + int(b1.qb[1][1])) * halfDiagScale.y,
-            pRel.z - Float(int(b1.qb[0][2]) + int(b1.qb[1][2])) * halfDiagScale.z);
-        Vector3f half1(Float(int(b1.qb[1][0]) - int(b1.qb[0][0])) * halfDiagScale.x,
-                       Float(int(b1.qb[1][1]) - int(b1.qb[0][1])) * halfDiagScale.y,
-                       Float(int(b1.qb[1][2]) - int(b1.qb[0][2])) * halfDiagScale.z);
-
+        auto offset = [&](Vector3f center) {
+            return Vector3f(pRel.x - center.x * halfDiagScale.x,
+                            pRel.y - center.y * halfDiagScale.y,
+                            pRel.z - center.z * halfDiagScale.z);
+        };
+        Vector3f diff0 = offset(b0.center), diff1 = offset(b1.center);
         float rawD2_0 = LengthSquared(diff0), rawD2_1 = LengthSquared(diff1);
-        float rad2_0 = LengthSquared(half0), rad2_1 = LengthSquared(half1);
-
-        constexpr float kCosScale = 2.f / 32767.f;
-        float cosO0 = float(b0.qCosTheta_o) * kCosScale - 1.f;
-        float cosO1 = float(b1.qCosTheta_o) * kCosScale - 1.f;
-        float cosE0 = float(b0.qCosTheta_e) * kCosScale - 1.f;
-        float cosE1 = float(b1.qCosTheta_e) * kCosScale - 1.f;
-
-        // 4-wide sqrt #1: [radius0, radius1, sinTheta_o0, sinTheta_o1]
-        __m128 sq1 = _mm_max_ps(
-            _mm_setzero_ps(),
-            _mm_setr_ps(rad2_0, rad2_1, 1.f - cosO0 * cosO0, 1.f - cosO1 * cosO1));
-        __m128 rt1 = _mm_sqrt_ps(sq1);
-        float rad0 = _mm_cvtss_f32(rt1), rad1 = lane1(rt1);
-        float sinO0 = lane2(rt1), sinO1 = lane3(rt1);
+        float rad2_0 = b0.radius2, rad2_1 = b1.radius2;
+        float rad0 = b0.radius, rad1 = b1.radius;
+        float cosO0 = b0.cosO, cosO1 = b1.cosO;
+        float sinO0 = b0.sinO, sinO1 = b1.sinO;
+        float cosE0 = b0.cosE, cosE1 = b1.cosE;
 
         // 2-wide rsqrt + 1 NR step for [invD0, invD1]
         __m128 vRawD2 = _mm_setr_ps(rawD2_0, rawD2_1, 1.f, 1.f);
@@ -333,10 +325,10 @@ class CompactLightBounds {
         Vector3f wi0 = diff0 * invD0;
         Vector3f wi1 = diff1 * invD1;
 
-        float cosW0 = Dot(Vector3f(b0.w), wi0);
+        float cosW0 = Dot(b0.axis, wi0);
         if (b0.twoSided)
             cosW0 = std::abs(cosW0);
-        float cosW1 = Dot(Vector3f(b1.w), wi1);
+        float cosW1 = Dot(b1.axis, wi1);
         if (b1.twoSided)
             cosW1 = std::abs(cosW1);
 
@@ -388,12 +380,6 @@ class CompactLightBounds {
         vImp = _mm_max_ps(vImp, _mm_setzero_ps());
         *imp0 = _mm_cvtss_f32(vImp);
         *imp1 = lane1(vImp);
-#else
-        (void)pRel;
-        (void)halfDiagScale;
-        (void)hasNormal;
-        *imp0 = b0.Importance(p, n, allb);
-        *imp1 = b1.Importance(p, n, allb);
 #endif
     }
 
@@ -469,6 +455,7 @@ struct alignas(32) LightBVHNode {
 
     // LightBVHNode Public Members
     CompactLightBounds lightBounds;
+    uint32_t siblingIndex = 0;
     struct {
         unsigned int childOrLightIndex : 31;
         unsigned int isLeaf : 1;
@@ -509,10 +496,7 @@ class BVHLightSampler {
                 if (!node.isLeaf) {
                     // Compute light BVH child node importances in 2-wide pair
                     Float c0, c1;
-                    CompactLightBounds::Importance2(
-                        nodes[nodeIndex + 1].lightBounds,
-                        nodes[node.childOrLightIndex].lightBounds, p, pRel,
-                        halfDiagScale, n, hasNormal, allLightBounds, &c0, &c1);
+                    ChildImportances(nodeIndex, p, pRel, n, hasNormal, &c0, &c1);
                     Float sum = c0 + c1;
                     if (sum == 0)
                         return {};
@@ -573,12 +557,8 @@ class BVHLightSampler {
                 return pmf;
             }
             // Compute child importances and update PMF for current node
-            const LightBVHNode *child0 = &nodes[nodeIndex + 1];
-            const LightBVHNode *child1 = &nodes[node->childOrLightIndex];
             Float ci[2];
-            CompactLightBounds::Importance2(child0->lightBounds, child1->lightBounds, p,
-                                            pRel, halfDiagScale, n, hasNormal,
-                                            allLightBounds, &ci[0], &ci[1]);
+            ChildImportances(nodeIndex, p, pRel, n, hasNormal, &ci[0], &ci[1]);
             DCHECK_GT(ci[bitTrail & 1], 0);
             pmf *= ci[bitTrail & 1] / (ci[0] + ci[1]);
 
@@ -607,6 +587,20 @@ class BVHLightSampler {
 
   private:
     // BVHLightSampler Private Methods
+    PBRT_CPU_GPU
+    void ChildImportances(int index, Point3f p, Vector3f pRel, Normal3f n,
+                          bool hasNormal, Float *c0, Float *c1) const {
+        const auto &node = nodes[index];
+#if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
+    !defined(PBRT_IS_GPU_CODE) && defined(__SSE2__)
+        CompactLightBounds::Importance2(siblings[node.siblingIndex], pRel,
+                                        halfDiagScale, n, hasNormal, c0, c1);
+#else
+        *c0 = nodes[index + 1].lightBounds.Importance(p, n, allLightBounds);
+        *c1 = nodes[node.childOrLightIndex].lightBounds.Importance(p, n, allLightBounds);
+#endif
+    }
+
     std::pair<int, LightBounds> buildBVH(
         std::vector<std::pair<int, LightBounds>> &bvhLights, int start, int end,
         uint32_t bitTrail, int depth);
@@ -634,6 +628,7 @@ class BVHLightSampler {
     Float pInfinite = 0;
     Float infiniteLightPMF = 0;
     pstd::vector<LightBVHNode> nodes;
+    pstd::vector<CompactLightBounds::Siblings> siblings;
     HashMap<Light, uint32_t> lightToBitTrail;
 };
 

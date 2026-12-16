@@ -1775,6 +1775,30 @@ static ImageAndMetadata ReadPNG(const std::string &name, Allocator alloc,
 #endif
 
     Image image(alloc);
+    // Unfilter native byte formats into allocator-owned storage. Grey+alpha,
+    // palettes, sub-byte grey and 16-bit channels still need conversion.
+    const auto type = state.info_png.color.colortype;
+    if (state.info_png.color.bitdepth == 8 &&
+        (type == LCT_GREY || type == LCT_RGB || type == LCT_RGBA)) {
+        ImageMetadata metadata;
+        Point2i res(width, height);
+        if (type == LCT_GREY)
+            image = Image(PixelFormat::U256, res, {"Y"}, encoding, alloc);
+        else {
+            metadata.colorSpace = RGBColorSpace::sRGB;
+            if (type == LCT_RGBA)
+                image = Image(PixelFormat::U256, res, {"R", "G", "B", "A"}, encoding, alloc);
+            else
+                image = Image(PixelFormat::U256, res, {"R", "G", "B"}, encoding, alloc);
+        }
+        error = lodepng_decode_raw_into(
+            static_cast<unsigned char *>(image.RawPointer({0, 0})),
+            size_t(width) * height * image.NChannels(), &width, &height, &state,
+            reinterpret_cast<const unsigned char *>(contents.data()), contents.size());
+        if (error)
+            ErrorExit("%s: %s", name, lodepng_error_text(error));
+        return ImageAndMetadata{std::move(image), metadata};
+    }
     switch (state.info_png.color.colortype) {
     case LCT_GREY:
     case LCT_GREY_ALPHA: {

@@ -194,3 +194,53 @@ TEST(ZSobolSampler, ValidIndices) {
         }
     }
 }
+
+#ifdef PBRT_SIMD_SOBOL
+TEST(Sobol, FastOwen8Exact) {
+    for (int seed : {0, 12345, -17}) {
+        for (int b = 0; b < NSobolDimensions / 8; ++b) {
+            for (int k = -2; k < SobolMatrixSize; ++k) {
+                uint64_t index = k == -2 ? 0 : k == -1 ? (1ull << SobolMatrixSize) - 1
+                                                        : 1ull << k;
+                uint32_t values[8];
+                SobolSample8(index, b, seed, values);
+                for (int i = 0; i < 8; ++i) {
+                    int dim = 8 * b + i;
+                    uint32_t v = 0;
+                    for (uint64_t a = index; a; a &= a - 1)
+                        v ^= SobolMatrices32[dim * SobolMatrixSize + CountTrailingZeros64(a)];
+                    EXPECT_EQ(FastOwenScrambler(Hash(dim, seed))(v), values[i]);
+                }
+            }
+        }
+    }
+}
+#endif
+
+TEST(Sobol, DimensionCache) {
+    for (int seed : {0, -88}) {
+        SobolSampler sampler(64, {128, 128}, RandomizeStrategy::FastOwen, seed);
+        for (int sample = 0; sample < 64; ++sample) {
+            Point2i pixel(40, 35);
+            int dim = 2 + sample % 8;
+            sampler.StartPixelSample(pixel, sample, dim);
+            int64_t idx = SobolIntervalToIndex(7, sample, pixel);
+            auto scalar = [&](int d) {
+                return SobolSample(idx, d, FastOwenScrambler(Hash(d, seed)));
+            };
+            for (int i = 0; i < 710; ++i) {
+                if (i % 3 == 0) {
+                    if (dim >= NSobolDimensions)
+                        dim = 2;
+                    EXPECT_EQ(scalar(dim++), sampler.Get1D());
+                } else {
+                    if (dim + 1 >= NSobolDimensions)
+                        dim = 2;
+                    Point2f u = sampler.Get2D();
+                    EXPECT_EQ(scalar(dim++), u.x);
+                    EXPECT_EQ(scalar(dim++), u.y);
+                }
+            }
+        }
+    }
+}

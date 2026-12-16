@@ -17,6 +17,10 @@
 #include <pbrt/util/vecmath.h>
 
 #include <algorithm>
+#if defined(__AVX2__) && !defined(PBRT_BUILD_GPU_RENDERER) && !defined(__CUDACC__)
+#define PBRT_SIMD_SOBOL
+#include <immintrin.h>
+#endif
 #if __cplusplus >= 202002L && !defined(PBRT_IS_GPU_CODE)
 #include <bit>
 #endif
@@ -437,6 +441,63 @@ struct FastOwenScrambler {
 
     uint32_t seed;
 };
+
+#ifdef PBRT_SIMD_SOBOL
+// Bit reversal distributes over XOR. Store the transposed directions already
+// reversed, so the first reversal of the Owen permutation costs nothing.
+struct alignas(32) SobolDirections8 {
+    uint32_t matrix[NSobolDimensions / 8][SobolMatrixSize][8];
+    uint32_t zeroSeeds[NSobolDimensions];
+    SobolDirections8() {
+        for (int d = 0; d < NSobolDimensions; ++d) {
+            zeroSeeds[d] = Hash(d, 0);
+            for (int b = 0; b < SobolMatrixSize; ++b)
+                matrix[d / 8][b][d % 8] =
+                    ReverseBits32(SobolMatrices32[d * SobolMatrixSize + b]);
+        }
+    }
+};
+
+inline __m256i FastOwen8(__m256i v, __m256i seed) {
+    auto mix = [](__m256i x, int k) {
+        return _mm256_xor_si256(x, _mm256_mullo_epi32(x, _mm256_set1_epi32(k)));
+    };
+    v = _mm256_add_epi32(mix(v, 0x3d20adea), seed);
+    v = _mm256_mullo_epi32(v, _mm256_or_si256(_mm256_srli_epi32(seed, 16),
+                                               _mm256_set1_epi32(1)));
+    v = mix(mix(v, 0x05526c56), 0x53a22864);
+
+    // Reverse nibbles with a pair of lookups, then reverse bytes per lane.
+    const __m256i rev = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15));
+    const __m256i mask = _mm256_set1_epi8(15);
+    __m256i lo = _mm256_shuffle_epi8(rev, _mm256_and_si256(v, mask));
+    __m256i hi = _mm256_shuffle_epi8(rev, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
+    return _mm256_shuffle_epi8(_mm256_or_si256(_mm256_slli_epi16(lo, 4), hi),
+                               _mm256_setr_epi32(0x00010203, 0x04050607, 0x08090a0b,
+                                                 0x0c0d0e0f, 0x00010203, 0x04050607,
+                                                 0x08090a0b, 0x0c0d0e0f));
+}
+
+inline void SobolSample8(uint64_t index, int block, int seed, uint32_t result[8]) {
+    static const SobolDirections8 dirs;
+    DCHECK_LT(index, 1ull << SobolMatrixSize);
+    DCHECK_LT(block, NSobolDimensions / 8);
+    __m256i v = _mm256_setzero_si256();
+    for (; index; index &= index - 1) {
+        const auto *row = dirs.matrix[block][CountTrailingZeros64(index)];
+        v = _mm256_xor_si256(v, _mm256_load_si256((const __m256i *)row));
+    }
+    alignas(32) uint32_t hashes[8];
+    const uint32_t *seeds = dirs.zeroSeeds + 8 * block;
+    if (seed != 0) {
+        for (int i = 0; i < 8; ++i)
+            hashes[i] = Hash(8 * block + i, seed);
+        seeds = hashes;
+    }
+    _mm256_storeu_si256((__m256i *)result, FastOwen8(v, _mm256_load_si256((const __m256i *)seeds)));
+}
+#endif
 
 // OwenScrambler Definition
 struct OwenScrambler {

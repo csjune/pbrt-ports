@@ -941,12 +941,16 @@ SampledSpectrum PathIntegrator::Li(RayDifferential ray, SampledWavelengths &lamb
             // Evaluate BSDF for light sample and check light visibility
             Vector3f wo = intr.wo, wi = ls->wi;
             bool isDelta = IsDeltaLight(light.Type());
+            bool deferPDF = !isDelta && !bsdf->HasCheapFusedPDF();
             Float p_b = 0;
             SampledSpectrum f =
-                (isDelta ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &p_b)) *
+                ((isDelta || deferPDF) ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &p_b)) *
                 AbsDot(wi, intr.shading.n);
             if (!f || !Unoccluded(intr, ls->pLight))
                 return {};
+
+            if (deferPDF)
+                p_b = bsdf->PDF(wo, wi);
 
             // Return light's contribution to reflected radiance
             Float p_l = sampledLight->p * ls->pdf;
@@ -1136,12 +1140,16 @@ SampledSpectrum PathIntegrator::SampleLd(const SurfaceInteraction &intr, const B
     // Evaluate BSDF for light sample and check light visibility
     Vector3f wo = intr.wo, wi = ls->wi;
     bool isDelta = IsDeltaLight(light.Type());
+    bool deferPDF = !isDelta && !bsdf->HasCheapFusedPDF();
     Float p_b = 0;
     SampledSpectrum f =
-        (isDelta ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &p_b)) *
+        ((isDelta || deferPDF) ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &p_b)) *
         AbsDot(wi, intr.shading.n);
     if (!f || !Unoccluded(intr, ls->pLight))
         return {};
+
+    if (deferPDF)
+        p_b = bsdf->PDF(wo, wi);
 
     // Return light's contribution to reflected radiance
     Float p_l = sampledLight->p * ls->pdf;
@@ -1433,8 +1441,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
             Float scatterPDF = 0;
             Vector3f wo = intr.wo, wi = ls->wi;
             bool isDelta = IsDeltaLight(light.Type());
+            bool deferPDF = !isDelta && !bsdf->HasCheapFusedPDF();
             SampledSpectrum f_hat =
-                (isDelta ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &scatterPDF)) *
+                ((isDelta || deferPDF) ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &scatterPDF)) *
                 AbsDot(wi, intr.shading.n);
             if (!f_hat)
                 return SampledSpectrum(0.f);
@@ -1456,6 +1465,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
                     lightRay = si->intr.SpawnRayTo(ls->pLight);
                 }
             }
+
+            if (deferPDF)
+                scatterPDF = bsdf->PDF(wo, wi);
 
             if (isDelta)
                 return beta * f_hat * ls->L / p_l;
@@ -1621,8 +1633,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
             SampledSpectrum f_hat;
             Vector3f wo = intr.wo, wi = ls->wi;
             bool isDelta = IsDeltaLight(light.Type());
+            bool deferPDF = !isDelta && bsdf && !bsdf->HasCheapFusedPDF();
             if (bsdf) {
-                f_hat = (isDelta ? bsdf->f(wo, wi)
+                f_hat = ((isDelta || deferPDF) ? bsdf->f(wo, wi)
                                  : bsdf->f_and_PDF(wo, wi, &scatterPDF)) *
                         AbsDot(wi, intr.AsSurface().shading.n);
             } else {
@@ -1640,6 +1653,9 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
             if (!TraceDirectTransmittance(*this, hasNullMaterial, intr, ls->pLight,
                                           lambda, &T_ray, &r_l, &r_u))
                 return SampledSpectrum(0.f);
+
+            if (deferPDF)
+                scatterPDF = bsdf->PDF(wo, wi);
 
             // Return path contribution function estimate for direct lighting
             r_l *= r_p * p_l;
@@ -1961,9 +1977,10 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF 
     SampledSpectrum f_hat;
     Vector3f wo = intr.wo, wi = ls->wi;
     bool isDelta = IsDeltaLight(light.Type());
+    bool deferPDF = !isDelta && bsdf && !bsdf->HasCheapFusedPDF();
     if (bsdf) {
         // Update _f_hat_ and _scatterPDF_ accounting for the BSDF
-        f_hat = (isDelta ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &scatterPDF)) *
+        f_hat = ((isDelta || deferPDF) ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &scatterPDF)) *
                 AbsDot(wi, intr.AsSurface().shading.n);
 
     } else {
@@ -1982,6 +1999,9 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF 
     if (!TraceDirectTransmittance(*this, hasNullMaterial, intr, ls->pLight, lambda,
                                   &T_ray, &r_l, &r_u))
         return SampledSpectrum(0.f);
+
+    if (deferPDF)
+        scatterPDF = bsdf->PDF(wo, wi);
 
     // Return path contribution function estimate for direct lighting
     r_l *= r_p * p_l;
@@ -3942,12 +3962,16 @@ SampledSpectrum SPPMIntegrator::SampleLd(const SurfaceInteraction &intr, const B
     // Evaluate BSDF for light sample and check light visibility
     Vector3f wo = intr.wo, wi = ls->wi;
     bool isDelta = IsDeltaLight(light.Type());
+    bool deferPDF = !isDelta && !bsdf->HasCheapFusedPDF();
     Float p_b = 0;
     SampledSpectrum f =
-        (isDelta ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &p_b)) *
+        ((isDelta || deferPDF) ? bsdf->f(wo, wi) : bsdf->f_and_PDF(wo, wi, &p_b)) *
         AbsDot(wi, intr.shading.n);
     if (!f || !Unoccluded(intr, ls->pLight))
         return {};
+
+    if (deferPDF)
+        p_b = bsdf->PDF(wo, wi);
 
     // Return light's contribution to reflected radiance
     Float p_l = sampledLight->p * ls->pdf;

@@ -105,11 +105,31 @@ std::string PowerLightSampler::ToString() const {
 STAT_MEMORY_COUNTER("Memory/Light BVH", lightBVHBytes);
 STAT_INT_DISTRIBUTION("Integrator/Lights sampled per lookup", nLightsSampled);
 
+CompactLightBounds::Decoded CompactLightBounds::Decode(Vector3f scale) const {
+    Decoded d;
+    Vector3f half;
+    for (int i = 0; i < 3; ++i) {
+        d.center[i] = Float(int(qb[0][i]) + int(qb[1][i]));
+        half[i] = Float(int(qb[1][i]) - int(qb[0][i])) * scale[i];
+    }
+    d.radius2 = LengthSquared(half);
+    d.radius = std::sqrt(d.radius2);
+    d.axis = Vector3f(w);
+    constexpr Float kCosScale = Float(2) / Float(32767);
+    d.cosO = Float(qCosTheta_o) * kCosScale - 1;
+    d.cosE = Float(qCosTheta_e) * kCosScale - 1;
+    d.sinO = SafeSqrt(1 - Sqr(d.cosO));
+    d.phi = phi;
+    d.twoSided = twoSided;
+    return d;
+}
+
 // BVHLightSampler Method Definitions
 BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc)
     : lights(lights.begin(), lights.end(), alloc),
       infiniteLights(alloc),
       nodes(alloc),
+      siblings(alloc),
       lightToBitTrail(alloc) {
     // Initialize _infiniteLights_ array and light BVH
     std::vector<std::pair<int, LightBounds>> bvhLights;
@@ -131,7 +151,20 @@ BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc
     infiniteLightPMF = (denom > 0) ? (Float(1) / denom) : Float(0);
     halfDiagScale =
         (allLightBounds.pMax - allLightBounds.pMin) * (Float(0.5) / Float(65535));
+#if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
+    !defined(PBRT_IS_GPU_CODE) && defined(__SSE2__)
+    siblings.reserve(nodes.size() / 2);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        auto &node = nodes[i];
+        if (!node.isLeaf) {
+            node.siblingIndex = siblings.size();
+            siblings.push_back({{nodes[i + 1].lightBounds.Decode(halfDiagScale),
+                                 nodes[node.childOrLightIndex].lightBounds.Decode(halfDiagScale)}});
+        }
+    }
+#endif
     lightBVHBytes += nodes.size() * sizeof(LightBVHNode) +
+                     siblings.size() * sizeof(CompactLightBounds::Siblings) +
                      lightToBitTrail.capacity() * sizeof(uint32_t) +
                      lights.size() * sizeof(Light) +
                      infiniteLights.size() * sizeof(Light);

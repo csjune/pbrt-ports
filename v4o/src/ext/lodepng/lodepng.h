@@ -809,6 +809,11 @@ void lodepng_state_copy(LodePNGState* dest, const LodePNGState* source);
 Same as lodepng_decode_memory, but uses a LodePNGState to allow custom settings and
 getting much more information about the PNG image and color mode.
 */
+/* pbrt: decode in the PNG's native color mode into caller-owned storage.
+   No color conversion. capacity is the available number of bytes. */
+unsigned lodepng_decode_raw_into(unsigned char* dest, size_t capacity, unsigned* w, unsigned* h,
+                                 LodePNGState* state, const unsigned char* in, size_t insize);
+
 unsigned lodepng_decode(unsigned char** out, unsigned* w, unsigned* h,
                         LodePNGState* state,
                         const unsigned char* in, size_t insize);

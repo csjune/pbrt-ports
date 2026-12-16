@@ -1096,6 +1096,36 @@ class NanoVDBMedium {
         return nullptr;
     }
 
+    // A single face crossing touches four samples in each leaf. Keep the
+    // stencil in NanoVDB's z/y/x interpolation order, including inactive
+    // voxels. A missing leaf is a tile (possibly background), never a zero.
+    PBRT_NVDB_PRESERVE_ALL static float SampleNanoVDBFace(
+        FastNanoVDBAccessor &facc, nanovdb::Vec3<float> p, int ix, int iy, int iz) {
+        int x = ix & 7, y = iy & 7, z = iz & 7;
+        bool dx = x == 7, dy = y == 7, dz = z == 7;
+        if (dx + dy + dz != 1)
+            return SampleNanoVDBTrilinearSlow(facc, p);
+        const auto *a = facc.acc.probeLeaf(nanovdb::Coord(ix, iy, iz));
+        if (!a)
+            return SampleNanoVDBTrilinearSlow(facc, p);
+        const auto *b = facc.acc.probeLeaf(nanovdb::Coord(ix + dx, iy + dy, iz + dz));
+        if (!b)
+            return SampleNanoVDBTrilinearSlow(facc, p);
+        int offset = 64 * x + 8 * y + z;
+        const float *lo = a->data()->mValues + offset;
+        const float *hi = b->data()->mValues + (offset - 7 * (64 * dx + 8 * dy + dz));
+        float wx = p[0] - ix, wy = p[1] - iy, wz = p[2] - iz;
+        auto lerpZ = [wz](const float *v) { return v[0] + wz * (v[1] - v[0]); };
+        auto crossZ = [=](int i) { return lo[i] + wz * (hi[i] - lo[i]); };
+        float c00 = dz ? crossZ(0) : lerpZ(lo);
+        float c01 = dz ? crossZ(8) : lerpZ(dy ? hi : lo + 8);
+        float c10 = dz ? crossZ(64) : lerpZ(dx ? hi : lo + 64);
+        float c11 = dz ? crossZ(72) : lerpZ(hi + (dx ? 8 : 64));
+        float c0 = c00 + wy * (c01 - c00);
+        float c1 = c10 + wy * (c11 - c10);
+        return c0 + wx * (c1 - c0);
+    }
+
     static inline float SampleNanoVDBTrilinear(
         FastNanoVDBAccessor &facc, nanovdb::Vec3<float> pIndex) {
         float fx = std::floor(pIndex[0]);
@@ -1129,7 +1159,7 @@ class NanoVDBMedium {
             float c1 = c10 + wy * (c11 - c10);
             return c0 + wx * (c1 - c0);
         }
-        return SampleNanoVDBTrilinearSlow(facc, pIndex);
+        return SampleNanoVDBFace(facc, pIndex, ix, iy, iz);
     }
 #undef PBRT_NVDB_PRESERVE_ALL
 

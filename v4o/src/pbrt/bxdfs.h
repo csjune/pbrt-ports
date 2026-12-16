@@ -195,6 +195,13 @@ class DiffuseTransmissionBxDF {
     SampledSpectrum R, T;
 };
 
+// TRT only consumes the transmitted direction and density. A zero density
+// also represents a rejected or zero-throughput transmission.
+struct TransmissionSample {
+    Vector3f wi;
+    Float pdf = 0;
+};
+
 // DielectricBxDF Definition
 class DielectricBxDF {
   public:
@@ -216,6 +223,9 @@ class DielectricBxDF {
     pstd::optional<BSDFSample> Sample_f(
         Vector3f wo, Float uc, Point2f u, TransportMode mode,
         BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const;
+
+    PBRT_CPU_GPU
+    TransmissionSample SampleTransmission(Vector3f wo, Point2f u, TransportMode mode) const;
 
     PBRT_CPU_GPU
     SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) const;
@@ -288,6 +298,10 @@ class DielectricBxDF {
     void Regularize() { mfDistrib.Regularize(); }
 
   private:
+    template <typename Result>
+    PBRT_CPU_GPU Result SampleImpl(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                   BxDFReflTransFlags sampleFlags) const;
+
     // DielectricBxDF Private Members
     Float eta;
     TrowbridgeReitzDistribution mfDistrib;
@@ -544,6 +558,18 @@ class TopOrBottomBxDF {
         BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
         return top ? top->Sample_f(wo, uc, u, mode, sampleFlags)
                    : bottom->Sample_f(wo, uc, u, mode, sampleFlags);
+    }
+
+    PBRT_CPU_GPU
+    TransmissionSample SampleTransmission(Vector3f wo, Float uc, Point2f u,
+                                           TransportMode mode) const {
+        if constexpr (std::is_same_v<TopBxDF, DielectricBxDF>)
+            if (top)
+                return top->SampleTransmission(wo, u, mode);
+        auto bs = Sample_f(wo, uc, u, mode, BxDFReflTransFlags::Transmission);
+        if (!bs || !bs->f)
+            return {};
+        return {bs->wi, bs->pdf};
     }
 
     PBRT_CPU_GPU
@@ -985,27 +1011,27 @@ class LayeredBxDF {
                     tInterface = &bottom;
                 }
                 // Sample _tInterface_ to get direction into the layers
-                auto trans = BxDFReflTransFlags::Transmission;
-                pstd::optional<BSDFSample> wos, wis;
-                wos = tInterface.Sample_f(wo, r(), {r(), r()}, mode, trans);
-                wis = tInterface.Sample_f(wi, r(), {r(), r()}, !mode, trans);
+                // Keep the component draws and argument order even for forced
+                // transmission. Later MIS samples depend on this RNG position.
+                auto wos = tInterface.SampleTransmission(wo, r(), {r(), r()}, mode);
+                auto wis = tInterface.SampleTransmission(wi, r(), {r(), r()}, !mode);
 
                 // Update _pdfSum_ accounting for TRT scattering events
-                if (wos && wos->f && wos->pdf > 0 && wis && wis->f && wis->pdf > 0) {
+                if (wos.pdf > 0 && wis.pdf > 0) {
                     if (!IsNonSpecular(tInterface.Flags()))
-                        pdfSum += rInterface.PDF(-wos->wi, -wis->wi, mode);
+                        pdfSum += rInterface.PDF(-wos.wi, -wis.wi, mode);
                     else {
                         // Use multiple importance sampling to estimate PDF product
                         pstd::optional<BSDFSample> rs =
-                            rInterface.Sample_f(-wos->wi, r(), {r(), r()}, mode);
+                            rInterface.Sample_f(-wos.wi, r(), {r(), r()}, mode);
                         if (rs && rs->f && rs->pdf > 0) {
                             if (!IsNonSpecular(rInterface.Flags()))
                                 pdfSum += tInterface.PDF(-rs->wi, wi, mode);
                             else {
                                 // Compute MIS-weighted estimate of Equation
                                 // (\ref{eq:pdf-triple-canceled-one})
-                                Float rPDF = rInterface.PDF(-wos->wi, -wis->wi, mode);
-                                Float wt = PowerHeuristic(1, wis->pdf, 1, rPDF);
+                                Float rPDF = rInterface.PDF(-wos.wi, -wis.wi, mode);
+                                Float wt = PowerHeuristic(1, wis.pdf, 1, rPDF);
                                 pdfSum += wt * rPDF;
 
                                 Float tPDF = tInterface.PDF(-rs->wi, wi, mode);

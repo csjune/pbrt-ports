@@ -4996,7 +4996,8 @@ unsigned lodepng_inspect_chunk(LodePNGState* state, size_t pos,
 /*read a PNG, the result will be in the same color type as the PNG (hence "generic")*/
 static void decodeGeneric(unsigned char** out, unsigned* w, unsigned* h,
                           LodePNGState* state,
-                          const unsigned char* in, size_t insize) {
+                          const unsigned char* in, size_t insize,
+                          unsigned char* dest, size_t capacity) {
   unsigned char IEND = 0;
   const unsigned char* chunk;
   unsigned char* idat; /*the data from idat chunks, zlib compressed*/
@@ -5178,21 +5179,30 @@ static void decodeGeneric(unsigned char** out, unsigned* w, unsigned* h,
 
   if(!state->error) {
     outsize = lodepng_get_raw_size(*w, *h, &state->info_png.color);
-    *out = (unsigned char*)lodepng_malloc(outsize);
-    if(!*out) state->error = 83; /*alloc fail*/
+    if(dest && outsize > capacity) state->error = 92;
+    else *out = dest ? dest : (unsigned char*)lodepng_malloc(outsize);
+    if(!state->error && !*out) state->error = 83; /*alloc fail*/
   }
   if(!state->error) {
-    lodepng_memset(*out, 0, outsize);
+    if(!dest || state->info_png.color.bitdepth < 8) lodepng_memset(*out, 0, outsize);
     state->error = postProcessScanlines(*out, scanlines, *w, *h, &state->info_png);
   }
   lodepng_free(scanlines);
+}
+
+unsigned lodepng_decode_raw_into(unsigned char* dest, size_t capacity, unsigned* w, unsigned* h,
+                                 LodePNGState* state, const unsigned char* in, size_t insize) {
+  unsigned char* out;
+  if(!dest) return 83;
+  decodeGeneric(&out, w, h, state, in, insize, dest, capacity);
+  return state->error;
 }
 
 unsigned lodepng_decode(unsigned char** out, unsigned* w, unsigned* h,
                         LodePNGState* state,
                         const unsigned char* in, size_t insize) {
   *out = 0;
-  decodeGeneric(out, w, h, state, in, insize);
+  decodeGeneric(out, w, h, state, in, insize, 0, 0);
   if(state->error) return state->error;
   if(!state->decoder.color_convert || lodepng_color_mode_equal(&state->info_raw, &state->info_png.color)) {
     /*same color type, no copying or converting of data needed*/

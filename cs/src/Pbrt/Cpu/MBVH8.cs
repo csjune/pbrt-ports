@@ -4,8 +4,8 @@
 //
 // Quantized 128-byte 8-wide AVX2 MBVH8 with inline SoA leaf blocks (Tri8Verts,
 // Tri8Alpha, HotCurve, HotQuad, direct BLAS/TLAS HotInstance, GenericLeaf fallback)
-// in NativeMemory, built via flat unmanaged zero-copy ping-pong parallel SAH + LPT
-// task scheduling and 3-pass lock-free parallel collapse.
+// in NativeMemory, built via flat unmanaged O(1)-scratch in-place parallel Hoare
+// SAH + LPT task scheduling and 3-pass lock-free parallel collapse.
 
 #if !PBRT_FLOAT_AS_DOUBLE
 
@@ -816,7 +816,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public int Start;
         public int Count;
         public int TopNodeIdx;
-        public bool InScratch;
         public SimdBounds Bounds;
         public SimdBounds CentroidBounds;
     }
@@ -1148,7 +1147,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         return true;
     }
 
-    // ---- Constructor: Flat Native Ping-Pong Parallel BVH Build + 3-Pass MBVH8 Collapse ----
+    // ---- Constructor: Flat Native In-Place Parallel Hoare BVH Build + 3-Pass MBVH8 Collapse ----
 
     private MBVH8Tree(BVHBatchInput batch, int maxPrimsInNode, BVHAggregate.SplitMethod splitMethod, bool allowParallel)
     {
@@ -1276,7 +1275,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         int sahLeafMax = isAllPureTri ? Math.Max(maxPrimsInNode, 8) : Math.Max(1, maxPrimsInNode);
 
         BVHBuildPrim* bprims = null;
-        BVHBuildPrim* scratch = null;
         PrimRef* ordered = null;
         TaskTree[]? taskTrees = null;
 
@@ -1292,7 +1290,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             spans = null;
             RootBounds = rootSimdBounds.ToBounds3f();
 
-            // ---- Step 2: Binary BVH Construction (Zero-Copy Ping-Pong Parallel SAH / HLBVH / Middle / EqualCounts) ----
+            // ---- Step 2: Binary BVH Construction (O(1)-Scratch In-Place Parallel Hoare SAH / HLBVH / Middle / EqualCounts) ----
             ordered = AllocAligned<PrimRef>(totalPrims);
             TopNode[] topNodes = [];
             NodeRef rootRef;
@@ -1305,29 +1303,17 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             }
             else if (splitMethod == BVHAggregate.SplitMethod.SAH && totalPrims >= 8192 && nThreads > 1)
             {
-                // Zero-copy ping-pong parallel top-split (even depth 6 or 8 so almost all tasks land back in bprims)
-                scratch = AllocAligned<BVHBuildPrim>(totalPrims);
+                // O(1)-scratch in-place parallel Hoare top-split (zero full-size scratch buffer or copy-back)
                 List<TopNode> topNodeList = new(256);
                 List<TaskSpec> taskList = new(128);
                 int maxTopDepth = nThreads >= 24 ? 8 : 6;
                 int targetTasks = Math.Clamp(nThreads * 4, 64, 128);
 
-                BuildPingPongTopSplit(bprims, scratch, totalPrims, rootSimdBounds, rootCentBounds,
-                                      leafStopThreshold, maxTopDepth, targetTasks, nThreads,
-                                      topNodeList, taskList);
+                BuildInPlaceParallelTopSplit(bprims, totalPrims, rootSimdBounds, rootCentBounds,
+                                             leafStopThreshold, maxTopDepth, targetTasks, nThreads,
+                                             topNodeList, taskList);
 
-                // Copy back any task leaf that stopped early at an odd depth, then FREE scratch immediately!
                 int nTasks = taskList.Count;
-                for (int t = 0; t < nTasks; ++t)
-                {
-                    if (taskList[t].InScratch)
-                    {
-                        nint st = taskList[t].Start;
-                        long bytes = (long)taskList[t].Count * sizeof(BVHBuildPrim);
-                        Buffer.MemoryCopy(scratch + st, bprims + st, bytes, bytes);
-                    }
-                }
-                FreeAligned(ref scratch);
 
                 topNodes = topNodeList.ToArray();
                 taskTrees = new TaskTree[nTasks];
@@ -1413,7 +1399,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
         finally
         {
-            FreeAligned(ref scratch);
             FreeAligned(ref bprims);
             FreeAligned(ref ordered);
             if (taskTrees != null)
@@ -1622,7 +1607,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
     }
 
-    // ---- Step 2a: Zero-Copy Ping-Pong Parallel Top-Split ----
+    // ---- Step 2a: O(1)-Scratch In-Place Parallel Hoare Top-Split ----
 
     private const int NBuckets = 12;
 
@@ -1635,30 +1620,85 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         return b;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsLeftBucket(BVHBuildPrim* bp, nint axis, float cMin, float scale, float splitLimit)
+    {
+        float* f = (float*)bp;
+        float cx = 0.5f * (f[axis] + f[axis + 4]);
+        return (cx - cMin) * scale < splitLimit;
+    }
+
     private struct TopWorkItem
     {
         public int TopNodeIdx;
         public int Start;
         public int Count;
-        public int Depth;
-        public bool InScratch;
         public SimdBounds Bounds;
         public SimdBounds CentroidBounds;
     }
 
-    private sealed class ParallelBucketScratch
+    private struct TopSplitResult
     {
-        public readonly int[] Counts = new int[NBuckets];
-        public readonly SimdBounds[] Bounds = new SimdBounds[NBuckets];
-        public SimdBounds LeftBounds, LeftCentBounds;
-        public SimdBounds RightBounds, RightCentBounds;
-        public int LeftOffset, RightOffset;
+        public bool DidSplit;
+        public int LeftCount;
+        public SimdBounds LeftBounds;
+        public SimdBounds LeftCentBounds;
+        public SimdBounds RightBounds;
+        public SimdBounds RightCentBounds;
+    }
+
+    private struct ChunkPartOut
+    {
+        public SimdBounds LeftBounds;
+        public SimdBounds LeftCentBounds;
+        public SimdBounds RightBounds;
+        public SimdBounds RightCentBounds;
+    }
+
+    private struct SwapRange
+    {
+        public int Start;
+        public int Len;
+    }
+
+    private struct SwapJob
+    {
+        public int A;
+        public int B;
+        public int Len;
+    }
+
+    private sealed class ParallelSplitScratch
+    {
+        public const int MaxBinChunks = 64;
+        public const int MaxHoareChunks = 128;
+        public const int MaxSwapJobs = 384;
+
+        public readonly int[][] BinCounts;
+        public readonly SimdBounds[][] BinBounds;
+        public readonly int[] ChunkStarts = new int[MaxHoareChunks + 1];
+        public readonly int[] ChunkLeftCounts = new int[MaxHoareChunks];
+        public readonly ChunkPartOut[] ChunkPartBounds = new ChunkPartOut[MaxHoareChunks];
+        public readonly SwapRange[] MisR = new SwapRange[MaxHoareChunks];
+        public readonly SwapRange[] MisL = new SwapRange[MaxHoareChunks];
+        public readonly SwapJob[] SwapJobs = new SwapJob[MaxSwapJobs];
+
+        public ParallelSplitScratch()
+        {
+            BinCounts = new int[MaxBinChunks][];
+            BinBounds = new SimdBounds[MaxBinChunks][];
+            for (int c = 0; c < MaxBinChunks; ++c)
+            {
+                BinCounts[c] = new int[NBuckets];
+                BinBounds[c] = new SimdBounds[NBuckets];
+            }
+        }
     }
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void BuildPingPongTopSplit(
-        BVHBuildPrim* primary, BVHBuildPrim* scratch, int totalPrims,
+    private static void BuildInPlaceParallelTopSplit(
+        BVHBuildPrim* bprims, int totalPrims,
         SimdBounds rootBounds, SimdBounds rootCentBounds,
         int leafStopThreshold, int maxTopDepth, int targetTasks, int nThreads,
         List<TopNode> topNodes, List<TaskSpec> tasks)
@@ -1670,8 +1710,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 TopNodeIdx = 0,
                 Start = 0,
                 Count = totalPrims,
-                Depth = 0,
-                InScratch = false,
                 Bounds = rootBounds,
                 CentroidBounds = rootCentBounds
             }
@@ -1683,49 +1721,99 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             Left = -1, Right = -1
         });
 
-        int maxChunks = Math.Max(1, nThreads * 4);
-        ParallelBucketScratch[] chunkScratch = new ParallelBucketScratch[maxChunks];
-        for (int i = 0; i < maxChunks; ++i)
-            chunkScratch[i] = new ParallelBucketScratch();
-
+        ParallelSplitScratch splitScratch = new();
         List<TopWorkItem> nextLevel = new(targetTasks * 2);
+        List<int> medIndices = new(targetTasks);
+        TopSplitResult[] levelResults = new TopSplitResult[targetTasks * 2];
         int minSplitCount = Math.Max(leafStopThreshold * 2, 1024);
+        nint bprimsAddr = (nint)bprims;
 
         for (int depth = 0; depth < maxTopDepth && curLevel.Count > 0; ++depth)
         {
-            nextLevel.Clear();
-            bool reachedTarget = (curLevel.Count + tasks.Count) >= targetTasks && (depth & 1) == 0;
-            if (reachedTarget)
+            if ((curLevel.Count + tasks.Count) >= targetTasks)
                 break;
 
-            foreach (TopWorkItem item in curLevel)
+            nextLevel.Clear();
+            medIndices.Clear();
+            int curCount = curLevel.Count;
+            if (levelResults.Length < curCount)
+                levelResults = new TopSplitResult[curCount];
+
+            // Use intra-node O(1)-scratch parallel Hoare when the frontier is narrower than nThreads
+            // (any node >= 32K) or for huge skewed outlier nodes once the frontier is wide.
+            int largeThreshold = curCount < nThreads
+                ? 32768
+                : Math.Max(65536, totalPrims / Math.Max(2, nThreads));
+
+            for (int idx = 0; idx < curCount; ++idx)
             {
+                TopWorkItem item = curLevel[idx];
+                levelResults[idx] = default;
                 if (item.Count <= minSplitCount)
-                {
-                    RegisterTask(item, topNodes, tasks);
                     continue;
-                }
 
                 int dim = item.CentroidBounds.MaximumExtent();
                 float cMin = item.CentroidBounds.Min.GetElement(dim);
                 float cMax = item.CentroidBounds.Max.GetElement(dim);
                 float extent = cMax - cMin;
                 if (!(extent > 0f))
-                {
-                    RegisterTask(item, topNodes, tasks);
                     continue;
-                }
 
-                BVHBuildPrim* srcBuf = item.InScratch ? scratch : primary;
-                BVHBuildPrim* dstBuf = item.InScratch ? primary : scratch;
-
-                if (!TryPingPongSAHSplit(srcBuf, dstBuf, item.Start, item.Count, dim, cMin, extent,
-                                         item.Bounds, nThreads, chunkScratch,
-                                         out int leftCount,
-                                         out SimdBounds leftB, out SimdBounds leftCB,
-                                         out SimdBounds rightB, out SimdBounds rightCB))
+                if (item.Count >= largeThreshold && nThreads > 1)
                 {
-                    RegisterTask(item, topNodes, tasks);
+                    if (TryParallelInPlaceSAHSplit(bprims, item.Start, item.Count, dim, cMin, extent,
+                                                   nThreads, splitScratch,
+                                                   out int leftCount,
+                                                   out SimdBounds leftB, out SimdBounds leftCB,
+                                                   out SimdBounds rightB, out SimdBounds rightCB))
+                    {
+                        levelResults[idx] = new TopSplitResult
+                        {
+                            DidSplit = true,
+                            LeftCount = leftCount,
+                            LeftBounds = leftB,
+                            LeftCentBounds = leftCB,
+                            RightBounds = rightB,
+                            RightCentBounds = rightCB
+                        };
+                    }
+                }
+                else
+                {
+                    medIndices.Add(idx);
+                }
+            }
+
+            // Split medium frontier nodes concurrently (1 disjoint node per worker, zero inner barriers)
+            int medCount = medIndices.Count;
+            if (medCount == 1)
+            {
+                int idx = medIndices[0];
+                SplitMediumTopNode(bprims, curLevel[idx], ref levelResults[idx]);
+            }
+            else if (medCount > 1)
+            {
+                int[] medOrder = medIndices.ToArray();
+                Array.Sort(medOrder, (a, b) => curLevel[b].Count.CompareTo(curLevel[a].Count));
+                TopWorkItem[] curArr = curLevel.ToArray();
+                ParallelFor(0, medCount, (long s, long e) =>
+                {
+                    BVHBuildPrim* bp = (BVHBuildPrim*)bprimsAddr;
+                    for (long k = s; k < e; ++k)
+                    {
+                        int idx = medOrder[(int)k];
+                        SplitMediumTopNode(bp, in curArr[idx], ref levelResults[idx]);
+                    }
+                }, chunkSize: 1);
+            }
+
+            for (int idx = 0; idx < curCount; ++idx)
+            {
+                TopWorkItem item = curLevel[idx];
+                ref readonly TopSplitResult res = ref levelResults[idx];
+                if (!res.DidSplit)
+                {
+                    RegisterTask(in item, topNodes, tasks);
                     continue;
                 }
 
@@ -1733,14 +1821,14 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 int rightIdx = leftIdx + 1;
                 topNodes.Add(new TopNode
                 {
-                    MinX = leftB.Min.GetElement(0), MinY = leftB.Min.GetElement(1), MinZ = leftB.Min.GetElement(2),
-                    MaxX = leftB.Max.GetElement(0), MaxY = leftB.Max.GetElement(1), MaxZ = leftB.Max.GetElement(2),
+                    MinX = res.LeftBounds.Min.GetElement(0), MinY = res.LeftBounds.Min.GetElement(1), MinZ = res.LeftBounds.Min.GetElement(2),
+                    MaxX = res.LeftBounds.Max.GetElement(0), MaxY = res.LeftBounds.Max.GetElement(1), MaxZ = res.LeftBounds.Max.GetElement(2),
                     Left = -1, Right = -1
                 });
                 topNodes.Add(new TopNode
                 {
-                    MinX = rightB.Min.GetElement(0), MinY = rightB.Min.GetElement(1), MinZ = rightB.Min.GetElement(2),
-                    MaxX = rightB.Max.GetElement(0), MaxY = rightB.Max.GetElement(1), MaxZ = rightB.Max.GetElement(2),
+                    MinX = res.RightBounds.Min.GetElement(0), MinY = res.RightBounds.Min.GetElement(1), MinZ = res.RightBounds.Min.GetElement(2),
+                    MaxX = res.RightBounds.Max.GetElement(0), MaxY = res.RightBounds.Max.GetElement(1), MaxZ = res.RightBounds.Max.GetElement(2),
                     Left = -1, Right = -1
                 });
 
@@ -1753,21 +1841,17 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 {
                     TopNodeIdx = leftIdx,
                     Start = item.Start,
-                    Count = leftCount,
-                    Depth = depth + 1,
-                    InScratch = !item.InScratch,
-                    Bounds = leftB,
-                    CentroidBounds = leftCB
+                    Count = res.LeftCount,
+                    Bounds = res.LeftBounds,
+                    CentroidBounds = res.LeftCentBounds
                 });
                 nextLevel.Add(new TopWorkItem
                 {
                     TopNodeIdx = rightIdx,
-                    Start = item.Start + leftCount,
-                    Count = item.Count - leftCount,
-                    Depth = depth + 1,
-                    InScratch = !item.InScratch,
-                    Bounds = rightB,
-                    CentroidBounds = rightCB
+                    Start = item.Start + res.LeftCount,
+                    Count = item.Count - res.LeftCount,
+                    Bounds = res.RightBounds,
+                    CentroidBounds = res.RightCentBounds
                 });
             }
 
@@ -1775,7 +1859,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
 
         foreach (TopWorkItem item in curLevel)
-            RegisterTask(item, topNodes, tasks);
+            RegisterTask(in item, topNodes, tasks);
 
         if (tasks.Count == 1 && topNodes.Count == 1)
             topNodes.Clear();
@@ -1789,7 +1873,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             Start = item.Start,
             Count = item.Count,
             TopNodeIdx = item.TopNodeIdx,
-            InScratch = item.InScratch,
             Bounds = item.Bounds,
             CentroidBounds = item.CentroidBounds
         });
@@ -1801,110 +1884,35 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void BinPingPongChunk(BVHBuildPrim* src, int start, int count, int nChunks, int c,
-                                         int dim, float cMin, float scale, ParallelBucketScratch[] chunkScratch)
+    private static void SplitMediumTopNode(BVHBuildPrim* bprims, in TopWorkItem item, ref TopSplitResult res)
     {
-        int cStart = start + (int)((long)c * count / nChunks);
-        int cEnd = start + (int)((long)(c + 1) * count / nChunks);
-        ParallelBucketScratch ps = chunkScratch[c];
-        int[] cnt = ps.Counts;
-        SimdBounds[] bnd = ps.Bounds;
-        Array.Clear(cnt, 0, NBuckets);
-        for (int b = 0; b < NBuckets; ++b)
-            bnd[b] = SimdBounds.Empty;
-
-        nint axis = dim;
-        for (nint i = cStart; i < cEnd; ++i)
+        int dim = item.CentroidBounds.MaximumExtent();
+        float cMin = item.CentroidBounds.Min.GetElement(dim);
+        float cMax = item.CentroidBounds.Max.GetElement(dim);
+        float extent = cMax - cMin;
+        if (extent > 0f &&
+            TrySerialInPlaceSAHSplit(bprims, item.Start, item.Count, dim, cMin, extent,
+                                     out int leftCount,
+                                     out SimdBounds leftB, out SimdBounds leftCB,
+                                     out SimdBounds rightB, out SimdBounds rightCB))
         {
-            BVHBuildPrim* bp = src + i;
-            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, scale);
-            cnt[b]++;
-            bnd[b].UnionBox(Vector128.Load(&bp->MinX), Vector128.Load(&bp->MaxX));
+            res = new TopSplitResult
+            {
+                DidSplit = true,
+                LeftCount = leftCount,
+                LeftBounds = leftB,
+                LeftCentBounds = leftCB,
+                RightBounds = rightB,
+                RightCentBounds = rightCB
+            };
         }
     }
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void ScatterPingPongChunk(BVHBuildPrim* src, BVHBuildPrim* dst, int start, int count,
-                                             int nChunks, int c, int dim, float cMin, float scale,
-                                             int bestBucket, ParallelBucketScratch[] chunkScratch)
+    private static int FindBestSAHBucket(ReadOnlySpan<int> totalCounts, ReadOnlySpan<SimdBounds> totalBounds,
+                                         out int leftCount)
     {
-        int cStart = start + (int)((long)c * count / nChunks);
-        int cEnd = start + (int)((long)(c + 1) * count / nChunks);
-        ParallelBucketScratch ps = chunkScratch[c];
-        nint lo = ps.LeftOffset;
-        nint ro = ps.RightOffset;
-        SimdBounds lb = SimdBounds.Empty, lcb = SimdBounds.Empty;
-        SimdBounds rb = SimdBounds.Empty, rcb = SimdBounds.Empty;
-        Vector128<float> vHalf = Vector128.Create(0.5f);
-        nint axis = dim;
-
-        for (nint i = cStart; i < cEnd; ++i)
-        {
-            BVHBuildPrim* bp = src + i;
-            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, scale);
-            Vector128<float> vMin = Vector128.Load(&bp->MinX);
-            Vector128<float> vMax = Vector128.Load(&bp->MaxX);
-            Vector128<float> vCent = Sse.Multiply(Sse.Add(vMin, vMax), vHalf);
-            if (b <= bestBucket)
-            {
-                dst[lo++] = *bp;
-                lb.UnionBox(vMin, vMax);
-                lcb.UnionPoint(vCent);
-            }
-            else
-            {
-                dst[ro++] = *bp;
-                rb.UnionBox(vMin, vMax);
-                rcb.UnionPoint(vCent);
-            }
-        }
-        ps.LeftBounds = lb;
-        ps.LeftCentBounds = lcb;
-        ps.RightBounds = rb;
-        ps.RightCentBounds = rcb;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static bool TryPingPongSAHSplit(
-        BVHBuildPrim* srcBuf, BVHBuildPrim* dstBuf, int start, int count,
-        int dim, float cMin, float extent, SimdBounds nodeBounds, int nThreads,
-        ParallelBucketScratch[] chunkScratch,
-        out int leftCount,
-        out SimdBounds leftBounds, out SimdBounds leftCentBounds,
-        out SimdBounds rightBounds, out SimdBounds rightCentBounds)
-    {
-        float scale = NBuckets / extent;
-        int nChunks = count >= 32768 ? Math.Min(chunkScratch.Length, Math.Max(1, count / 16384)) : 1;
-        nint srcAddr = (nint)srcBuf;
-        nint dstAddr = (nint)dstBuf;
-
-        // Pass 1: Parallel 12-bucket binning
-        if (nChunks > 1 && nThreads > 1)
-            ParallelFor(0, nChunks, (long c) =>
-                BinPingPongChunk((BVHBuildPrim*)srcAddr, start, count, nChunks, (int)c, dim, cMin, scale, chunkScratch));
-        else
-            BinPingPongChunk(srcBuf, start, count, nChunks, 0, dim, cMin, scale, chunkScratch);
-
-        Span<int> totalCounts = stackalloc int[NBuckets];
-        Span<SimdBounds> totalBounds = stackalloc SimdBounds[NBuckets];
-        totalCounts.Clear();
-        for (int b = 0; b < NBuckets; ++b)
-            totalBounds[b] = SimdBounds.Empty;
-        for (int c = 0; c < nChunks; ++c)
-        {
-            int[] cc = chunkScratch[c].Counts;
-            SimdBounds[] cb = chunkScratch[c].Bounds;
-            for (int b = 0; b < NBuckets; ++b)
-            {
-                totalCounts[b] += cc[b];
-                if (cc[b] > 0)
-                    totalBounds[b].UnionWith(in cb[b]);
-            }
-        }
-
-        // Prefix/suffix SAH sweep across 11 split planes
         const int NSplits = NBuckets - 1;
         Span<float> costs = stackalloc float[NSplits];
         int countBelow = 0;
@@ -1940,49 +1948,362 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         leftCount = 0;
         for (int b = 0; b <= bestBucket; ++b)
             leftCount += totalCounts[b];
+        return bestBucket;
+    }
 
-        if (bestBucket < 0 || leftCount == 0 || leftCount == count)
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int HoarePartitionRangeWithBounds(
+        BVHBuildPrim* bprims, int rangeStart, int rangeEnd,
+        nint axis, float cMin, float scale, float splitLimit,
+        out SimdBounds outLB, out SimdBounds outLCB,
+        out SimdBounds outRB, out SimdBounds outRCB)
+    {
+        nint i = rangeStart;
+        nint j = rangeEnd;
+        SimdBounds lb = SimdBounds.Empty, lcb = SimdBounds.Empty;
+        SimdBounds rb = SimdBounds.Empty, rcb = SimdBounds.Empty;
+        Vector128<float> vHalf = Vector128.Create(0.5f);
+
+        while (true)
         {
+            while (i < j)
+            {
+                BVHBuildPrim* bp = bprims + i;
+                if (!IsLeftBucket(bp, axis, cMin, scale, splitLimit))
+                    break;
+                Vector128<float> vMin = Vector128.Load(&bp->MinX);
+                Vector128<float> vMax = Vector128.Load(&bp->MaxX);
+                lb.UnionBox(vMin, vMax);
+                lcb.UnionPoint(Sse.Multiply(Sse.Add(vMin, vMax), vHalf));
+                ++i;
+            }
+            while (i < j)
+            {
+                BVHBuildPrim* bp = bprims + (j - 1);
+                if (IsLeftBucket(bp, axis, cMin, scale, splitLimit))
+                    break;
+                --j;
+                Vector128<float> vMin = Vector128.Load(&bp->MinX);
+                Vector128<float> vMax = Vector128.Load(&bp->MaxX);
+                rb.UnionBox(vMin, vMax);
+                rcb.UnionPoint(Sse.Multiply(Sse.Add(vMin, vMax), vHalf));
+            }
+            if (i >= j)
+                break;
+            --j;
+            BVHBuildPrim* pi = bprims + i;
+            BVHBuildPrim* pj = bprims + j;
+            Vector128<float> iMin = Vector128.Load(&pi->MinX);
+            Vector128<float> iMax = Vector128.Load(&pi->MaxX);
+            Vector128<float> jMin = Vector128.Load(&pj->MinX);
+            Vector128<float> jMax = Vector128.Load(&pj->MaxX);
+            Vector128.Store(jMin, &pi->MinX);
+            Vector128.Store(jMax, &pi->MaxX);
+            Vector128.Store(iMin, &pj->MinX);
+            Vector128.Store(iMax, &pj->MaxX);
+            lb.UnionBox(jMin, jMax);
+            lcb.UnionPoint(Sse.Multiply(Sse.Add(jMin, jMax), vHalf));
+            rb.UnionBox(iMin, iMax);
+            rcb.UnionPoint(Sse.Multiply(Sse.Add(iMin, iMax), vHalf));
+            ++i;
+        }
+
+        outLB = lb;
+        outLCB = lcb;
+        outRB = rb;
+        outRCB = rcb;
+        return (int)(i - rangeStart);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool TrySerialInPlaceSAHSplit(
+        BVHBuildPrim* bprims, int start, int count,
+        int dim, float cMin, float extent,
+        out int leftCount,
+        out SimdBounds leftBounds, out SimdBounds leftCentBounds,
+        out SimdBounds rightBounds, out SimdBounds rightCentBounds)
+    {
+        Span<int> bCounts = stackalloc int[NBuckets];
+        Span<SimdBounds> bBounds = stackalloc SimdBounds[NBuckets];
+        bCounts.Clear();
+        for (int b = 0; b < NBuckets; ++b)
+            bBounds[b] = SimdBounds.Empty;
+
+        float scale = NBuckets / extent;
+        nint axis = dim;
+        for (nint i = start, e = (nint)start + count; i < e; ++i)
+        {
+            BVHBuildPrim* bp = bprims + i;
+            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, scale);
+            bCounts[b]++;
+            bBounds[b].UnionBox(Vector128.Load(&bp->MinX), Vector128.Load(&bp->MaxX));
+        }
+
+        int bestBucket = FindBestSAHBucket(bCounts, bBounds, out int expectedLeft);
+        if (bestBucket < 0 || expectedLeft == 0 || expectedLeft == count)
+        {
+            leftCount = 0;
             leftBounds = leftCentBounds = rightBounds = rightCentBounds = SimdBounds.Empty;
             return false;
         }
 
-        // Prefix-sum chunk scatter offsets
-        int curL = start;
-        int curR = start + leftCount;
-        for (int c = 0; c < nChunks; ++c)
+        float splitLimit = bestBucket + 1;
+        leftCount = HoarePartitionRangeWithBounds(
+            bprims, start, start + count, axis, cMin, scale, splitLimit,
+            out leftBounds, out leftCentBounds, out rightBounds, out rightCentBounds);
+
+        if (leftCount == 0 || leftCount == count)
         {
-            ParallelBucketScratch ps = chunkScratch[c];
-            int cLen = (int)((long)(c + 1) * count / nChunks) - (int)((long)c * count / nChunks);
-            int cl = 0;
-            for (int b = 0; b <= bestBucket; ++b)
-                cl += ps.Counts[b];
-            ps.LeftOffset = curL;
-            ps.RightOffset = curR;
-            curL += cl;
-            curR += cLen - cl;
+            leftBounds = leftCentBounds = rightBounds = rightCentBounds = SimdBounds.Empty;
+            return false;
+        }
+        return true;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void BinInPlaceChunk(BVHBuildPrim* bprims, int start, int count, int nChunks, int c,
+                                        int dim, float cMin, float scale, ParallelSplitScratch scratch)
+    {
+        int cStart = start + (int)((long)c * count / nChunks);
+        int cEnd = start + (int)((long)(c + 1) * count / nChunks);
+        int[] cnt = scratch.BinCounts[c];
+        SimdBounds[] bnd = scratch.BinBounds[c];
+        Array.Clear(cnt, 0, NBuckets);
+        for (int b = 0; b < NBuckets; ++b)
+            bnd[b] = SimdBounds.Empty;
+
+        nint axis = dim;
+        for (nint i = cStart; i < cEnd; ++i)
+        {
+            BVHBuildPrim* bp = bprims + i;
+            int b = ComputeBucket(BVHBuildPrim.CentroidAxis(bp, axis), cMin, scale);
+            cnt[b]++;
+            bnd[b].UnionBox(Vector128.Load(&bp->MinX), Vector128.Load(&bp->MaxX));
+        }
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void HoarePartitionChunk(BVHBuildPrim* bprims, int c, nint axis,
+                                            float cMin, float scale, float splitLimit,
+                                            ParallelSplitScratch scratch)
+    {
+        int cStart = scratch.ChunkStarts[c];
+        int cEnd = scratch.ChunkStarts[c + 1];
+        scratch.ChunkLeftCounts[c] = HoarePartitionRangeWithBounds(
+            bprims, cStart, cEnd, axis, cMin, scale, splitLimit,
+            out SimdBounds lb, out SimdBounds lcb, out SimdBounds rb, out SimdBounds rcb);
+        scratch.ChunkPartBounds[c] = new ChunkPartOut
+        {
+            LeftBounds = lb,
+            LeftCentBounds = lcb,
+            RightBounds = rb,
+            RightCentBounds = rcb
+        };
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SwapBuildPrimRange(BVHBuildPrim* bprims, SwapJob job)
+    {
+        BVHBuildPrim* pa = bprims + (nint)job.A;
+        BVHBuildPrim* pb = bprims + (nint)job.B;
+        nint len = job.Len;
+        if (Avx.IsSupported)
+        {
+            float* fa = (float*)pa;
+            float* fb = (float*)pb;
+            nint nFloats = len * 8;
+            for (nint k = 0; k < nFloats; k += 8)
+            {
+                Vector256<float> va = Avx.LoadVector256(fa + k);
+                Vector256<float> vb = Avx.LoadVector256(fb + k);
+                Avx.Store(fa + k, vb);
+                Avx.Store(fb + k, va);
+            }
+        }
+        else
+        {
+            for (nint k = 0; k < len; ++k)
+                (pa[k], pb[k]) = (pb[k], pa[k]);
+        }
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool TryParallelInPlaceSAHSplit(
+        BVHBuildPrim* bprims, int start, int count,
+        int dim, float cMin, float extent, int nThreads,
+        ParallelSplitScratch scratch,
+        out int leftCount,
+        out SimdBounds leftBounds, out SimdBounds leftCentBounds,
+        out SimdBounds rightBounds, out SimdBounds rightCentBounds)
+    {
+        if (count < 32768 || nThreads <= 1)
+            return TrySerialInPlaceSAHSplit(bprims, start, count, dim, cMin, extent,
+                                            out leftCount, out leftBounds, out leftCentBounds,
+                                            out rightBounds, out rightCentBounds);
+
+        float scale = NBuckets / extent;
+        nint bprimsAddr = (nint)bprims;
+
+        // Step A: Parallel 12-bucket SAH binning (O(1) scratch)
+        int nBinChunks = Math.Clamp(count / 16384, 16, ParallelSplitScratch.MaxBinChunks);
+        ParallelFor(0, nBinChunks, (long s, long e) =>
+        {
+            BVHBuildPrim* bp = (BVHBuildPrim*)bprimsAddr;
+            for (long c = s; c < e; ++c)
+                BinInPlaceChunk(bp, start, count, nBinChunks, (int)c, dim, cMin, scale, scratch);
+        }, chunkSize: 1);
+
+        Span<int> totalCounts = stackalloc int[NBuckets];
+        Span<SimdBounds> totalBounds = stackalloc SimdBounds[NBuckets];
+        totalCounts.Clear();
+        for (int b = 0; b < NBuckets; ++b)
+            totalBounds[b] = SimdBounds.Empty;
+        for (int c = 0; c < nBinChunks; ++c)
+        {
+            int[] cc = scratch.BinCounts[c];
+            SimdBounds[] cb = scratch.BinBounds[c];
+            for (int b = 0; b < NBuckets; ++b)
+            {
+                totalCounts[b] += cc[b];
+                if (cc[b] > 0)
+                    totalBounds[b].UnionWith(in cb[b]);
+            }
         }
 
-        // Pass 2: Parallel zero-copy ping-pong scatter into dstBuf + simultaneous bounds accumulation
-        if (nChunks > 1 && nThreads > 1)
-            ParallelFor(0, nChunks, (long c) =>
-                ScatterPingPongChunk((BVHBuildPrim*)srcAddr, (BVHBuildPrim*)dstAddr, start, count, nChunks, (int)c,
-                                     dim, cMin, scale, bestBucket, chunkScratch));
-        else
-            ScatterPingPongChunk(srcBuf, dstBuf, start, count, nChunks, 0,
-                                 dim, cMin, scale, bestBucket, chunkScratch);
+        int bestBucket = FindBestSAHBucket(totalCounts, totalBounds, out int expectedLeft);
+        if (bestBucket < 0 || expectedLeft == 0 || expectedLeft == count)
+        {
+            leftCount = 0;
+            leftBounds = leftCentBounds = rightBounds = rightCentBounds = SimdBounds.Empty;
+            return false;
+        }
 
+        // Pass 1: Parallel chunk-local in-place Hoare partition + simultaneous child bounds
+        int nChunks = Math.Clamp(count / 16384, 16, ParallelSplitScratch.MaxHoareChunks);
+        int[] chunkStarts = scratch.ChunkStarts;
+        for (int c = 0; c <= nChunks; ++c)
+            chunkStarts[c] = start + (int)((long)c * count / nChunks);
+
+        nint axis = dim;
+        float splitLimit = bestBucket + 1;
+        ParallelFor(0, nChunks, (long s, long e) =>
+        {
+            BVHBuildPrim* bp = (BVHBuildPrim*)bprimsAddr;
+            for (long c = s; c < e; ++c)
+                HoarePartitionChunk(bp, (int)c, axis, cMin, scale, splitLimit, scratch);
+        }, chunkSize: 1);
+
+        // Reduce global left count and child bounds across chunks
+        int[] chunkLeftCounts = scratch.ChunkLeftCounts;
+        ChunkPartOut[] chunkPartBounds = scratch.ChunkPartBounds;
+        int totalLeft = 0;
         leftBounds = SimdBounds.Empty;
         leftCentBounds = SimdBounds.Empty;
         rightBounds = SimdBounds.Empty;
         rightCentBounds = SimdBounds.Empty;
         for (int c = 0; c < nChunks; ++c)
         {
-            leftBounds.UnionWith(in chunkScratch[c].LeftBounds);
-            leftCentBounds.UnionWith(in chunkScratch[c].LeftCentBounds);
-            rightBounds.UnionWith(in chunkScratch[c].RightBounds);
-            rightCentBounds.UnionWith(in chunkScratch[c].RightCentBounds);
+            totalLeft += chunkLeftCounts[c];
+            ref readonly ChunkPartOut po = ref chunkPartBounds[c];
+            leftBounds.UnionWith(in po.LeftBounds);
+            leftCentBounds.UnionWith(in po.LeftCentBounds);
+            rightBounds.UnionWith(in po.RightBounds);
+            rightCentBounds.UnionWith(in po.RightCentBounds);
         }
+
+        leftCount = totalLeft;
+        if (totalLeft == 0 || totalLeft == count)
+        {
+            leftBounds = leftCentBounds = rightBounds = rightCentBounds = SimdBounds.Empty;
+            return false;
+        }
+
+        // Collect contiguous misplaced ranges:
+        //   misR: right-classified elements in [start, mid) -> [chunkSplit, min(chunkEnd, mid))
+        //   misL: left-classified elements in [mid, end)    -> [max(chunkStart, mid), chunkSplit)
+        int mid = start + totalLeft;
+        SwapRange[] misR = scratch.MisR;
+        SwapRange[] misL = scratch.MisL;
+        int nMisR = 0, nMisL = 0;
+        int totMis = 0;
+        for (int c = 0; c < nChunks; ++c)
+        {
+            int s = chunkStarts[c];
+            int e = chunkStarts[c + 1];
+            int m = s + chunkLeftCounts[c];
+            if (m < mid)
+            {
+                int rEnd = Math.Min(e, mid);
+                if (rEnd > m)
+                {
+                    int len = rEnd - m;
+                    misR[nMisR++] = new SwapRange { Start = m, Len = len };
+                    totMis += len;
+                }
+            }
+            if (m > mid)
+            {
+                int lStart = Math.Max(s, mid);
+                if (m > lStart)
+                    misL[nMisL++] = new SwapRange { Start = lStart, Len = m - lStart };
+            }
+        }
+
+        if (totMis == 0)
+            return true;
+
+        // Match misplaced ranges into disjoint bounded-size swap jobs (nJobs <= 128 + 128 = 256 < 384)
+        SwapJob[] swapJobs = scratch.SwapJobs;
+        int nJobs = 0;
+        int kMaxJob = Math.Max(4096, (int)(((long)totMis + 127) / 128));
+        int ir = 0, il = 0, rOff = 0, lOff = 0;
+        while (ir < nMisR && il < nMisL)
+        {
+            int rRem = misR[ir].Len - rOff;
+            int lRem = misL[il].Len - lOff;
+            int take = Math.Min(Math.Min(rRem, lRem), kMaxJob);
+            swapJobs[nJobs++] = new SwapJob
+            {
+                A = misR[ir].Start + rOff,
+                B = misL[il].Start + lOff,
+                Len = take
+            };
+            rOff += take;
+            lOff += take;
+            if (rOff == misR[ir].Len)
+            {
+                ++ir;
+                rOff = 0;
+            }
+            if (lOff == misL[il].Len)
+            {
+                ++il;
+                lOff = 0;
+            }
+        }
+        DCHECK(ir == nMisR && il == nMisL);
+
+        // Pass 2: Parallel in-place AVX2 32B disjoint range swaps (zero full-size scratch!)
+        if (nJobs == 1)
+        {
+            SwapBuildPrimRange(bprims, swapJobs[0]);
+        }
+        else if (nJobs > 1)
+        {
+            ParallelFor(0, nJobs, (long s, long e) =>
+            {
+                BVHBuildPrim* bp = (BVHBuildPrim*)bprimsAddr;
+                for (long j = s; j < e; ++j)
+                    SwapBuildPrimRange(bp, swapJobs[(int)j]);
+            }, chunkSize: 1);
+        }
+
         return true;
     }
 

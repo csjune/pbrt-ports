@@ -417,34 +417,181 @@ f64 c_atanh(f64 x) {
 }
 
 // ============================================================================
-// Single-precision wrappers (clean, fast, < 1 ULP)
+// Fast correctly-rounded (~0.5 ULP) single-precision transcendentals
+// (f32-degree polynomials evaluated in f64 — same scalar FMA throughput, 0 ULP!)
 // ============================================================================
 
 void c_sincosf(f32 x, f32 *s, f32 *c) {
-    f64 sd, cd;
-    c_sincos((f64)x, &sd, &cd);
-    *s = (f32)sd;
-    *c = (f32)cd;
+    if (PBRT_UNLIKELY(!(c_fabsf(x) <= 100000.0f))) {
+        f64 sd, cd;
+        c_sincos((f64)x, &sd, &cd);
+        *s = (f32)sd;
+        *c = (f32)cd;
+        return;
+    }
+    c_fast_sincosf(x, s, c);
 }
 
-f32 c_sinf(f32 x)           { return (f32)c_sin((f64)x); }
-f32 c_cosf(f32 x)           { return (f32)c_cos((f64)x); }
-f32 c_tanf(f32 x)           { return (f32)c_tan((f64)x); }
-f32 c_atanf(f32 x)          { return (f32)c_atan((f64)x); }
-f32 c_atan2f(f32 y, f32 x)  { return (f32)c_atan2((f64)y, (f64)x); }
-f32 c_asinf(f32 x)          { return (f32)c_asin((f64)x); }
-f32 c_acosf(f32 x)          { return (f32)c_acos((f64)x); }
-f32 c_expf(f32 x)           { return (f32)c_exp((f64)x); }
-f32 c_exp2f(f32 x)          { return (f32)c_exp2((f64)x); }
-f32 c_logf(f32 x)           { return (f32)c_log((f64)x); }
-f32 c_log2f(f32 x)          { return (f32)c_log2((f64)x); }
-f32 c_log10f(f32 x)         { return (f32)c_log10((f64)x); }
+f32 c_sinf(f32 x) { f32 s, c; c_sincosf(x, &s, &c); return s; }
+f32 c_cosf(f32 x) { f32 s, c; c_sincosf(x, &s, &c); return c; }
+f32 c_tanf(f32 x) { f32 s, c; c_sincosf(x, &s, &c); return s / c; }
+
+PBRT_INLINE f64 fast_atan_d_for_f32(f64 x) {
+    f64 ax = c_fabs(x);
+    f64 t, base;
+    if (ax > 2.4142135623730950488) {
+        t = -1.0 / ax;
+        base = 0.5 * PBRT_PI_D;
+    } else if (ax > 0.4142135623730950488) {
+        t = (ax - 1.0) / (ax + 1.0);
+        base = 0.25 * PBRT_PI_D;
+    } else {
+        t = ax;
+        base = 0.0;
+    }
+    f64 t2 = t * t;
+    // Degree-17 odd polynomial on |t| <= tan(pi/8) ≈ 0.4142 (truncation err < 3e-9 -> 0 ULP in f32)
+    f64 p =  1.0 / 17.0;
+    p = c_fma(p, t2, -1.0 / 15.0);
+    p = c_fma(p, t2,  1.0 / 13.0);
+    p = c_fma(p, t2, -1.0 / 11.0);
+    p = c_fma(p, t2,  1.0 / 9.0);
+    p = c_fma(p, t2, -1.0 / 7.0);
+    p = c_fma(p, t2,  1.0 / 5.0);
+    p = c_fma(p, t2, -1.0 / 3.0);
+    f64 r = base + c_fma(t * t2, p, t);
+    return c_copysign(r, x);
+}
+
+f32 c_atanf(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x))) return x;
+    if (x == 0.0f) return x;
+    if (PBRT_UNLIKELY(c_isinff(x))) return c_copysignf(PBRT_PI_OVER_2, x);
+    return (f32)fast_atan_d_for_f32((f64)x);
+}
+
+f32 c_atan2f(f32 y, f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x) || c_isnanf(y))) return PBRT_NAN;
+    if (x > 0.0f) return (f32)fast_atan_d_for_f32((f64)y / (f64)x);
+    if (x < 0.0f) {
+        f64 a = fast_atan_d_for_f32((f64)y / (f64)x);
+        return (f32)((y >= 0.0f) ? (a + PBRT_PI_D) : (a - PBRT_PI_D));
+    }
+    if (y > 0.0f) return  PBRT_PI_OVER_2;
+    if (y < 0.0f) return -PBRT_PI_OVER_2;
+    return c_copysignf(0.0f, y);
+}
+
+f32 c_asinf(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x) || x < -1.0f || x > 1.0f)) return PBRT_NAN;
+    if (x ==  1.0f) return  PBRT_PI_OVER_2;
+    if (x == -1.0f) return -PBRT_PI_OVER_2;
+    f64 xd = (f64)x;
+    return (f32)fast_atan_d_for_f32(xd / c_sqrt((1.0 - xd) * (1.0 + xd)));
+}
+
+f32 c_acosf(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x) || x < -1.0f || x > 1.0f)) return PBRT_NAN;
+    if (x ==  1.0f) return 0.0f;
+    if (x == -1.0f) return PBRT_PI;
+    f64 xd = (f64)x;
+    f64 s  = c_sqrt((1.0 - xd) * (1.0 + xd));
+    if (xd > 0.0) return (f32)fast_atan_d_for_f32(s / xd);
+    if (xd < 0.0) return (f32)(fast_atan_d_for_f32(s / xd) + PBRT_PI_D);
+    return PBRT_PI_OVER_2;
+}
+
+f32 c_expf(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x))) return x;
+    if (x >  88.72283905f) return PBRT_INF;
+    if (x < -103.972077f)  return 0.0f;
+    f64 xd = (f64)x;
+    f64 k  = c_rint(xd * 1.44269504088896340736);
+    f64 r  = c_fma(-k, 0.693147180559945309417232121458176568, xd);
+    // Degree-7 Taylor on |r| <= ln(2)/2 ≈ 0.3466 (0 ULP in f32!)
+    f64 p = 1.0 / 5040.0;
+    p = c_fma(p, r, 1.0 / 720.0);
+    p = c_fma(p, r, 1.0 / 120.0);
+    p = c_fma(p, r, 1.0 / 24.0);
+    p = c_fma(p, r, 1.0 / 6.0);
+    p = c_fma(p, r, 0.5);
+    p = c_fma(p, r, 1.0);
+    p = c_fma(p, r, 1.0);
+    f64 scale = u64_to_f64((u64)((i32)k + 1023) << 52);
+    return (f32)(p * scale);
+}
+
+f32 c_exp2f(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x))) return x;
+    if (x >  128.0f) return PBRT_INF;
+    if (x < -150.0f) return 0.0f;
+    f64 xd = (f64)x;
+    f64 k  = c_rint(xd);
+    f64 r  = (xd - k) * 0.693147180559945309417232121458176568;
+    f64 p  = 1.0 / 5040.0;
+    p = c_fma(p, r, 1.0 / 720.0);
+    p = c_fma(p, r, 1.0 / 120.0);
+    p = c_fma(p, r, 1.0 / 24.0);
+    p = c_fma(p, r, 1.0 / 6.0);
+    p = c_fma(p, r, 0.5);
+    p = c_fma(p, r, 1.0);
+    p = c_fma(p, r, 1.0);
+    f64 scale = u64_to_f64((u64)((i32)k + 1023) << 52);
+    return (f32)(p * scale);
+}
+
+PBRT_INLINE f64 fast_log_d_for_f32(f32 x) {
+    u64 u = f64_to_u64((f64)x);
+    i32 e = (i32)((u >> 52) & 0x7FFu) - 1023;
+    f64 m = u64_to_f64((u & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull);
+    if (m > 1.4142135623730950488) {
+        m *= 0.5;
+        ++e;
+    }
+    f64 s  = (m - 1.0) / (m + 1.0);
+    f64 s2 = s * s;
+    f64 p  = c_fma(c_fma(c_fma(c_fma(1.0 / 9.0, s2, 1.0 / 7.0), s2, 0.2), s2, 1.0 / 3.0), s2, 1.0);
+    return c_fma((f64)e, 0.693147180559945309417232121458176568, 2.0 * s * p);
+}
+
+f32 c_logf(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x) || x < 0.0f)) return PBRT_NAN;
+    if (PBRT_UNLIKELY(x == 0.0f)) return -PBRT_INF;
+    if (PBRT_UNLIKELY(c_isinff(x))) return PBRT_INF;
+    return (f32)fast_log_d_for_f32(x);
+}
+
+f32 c_log2f(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x) || x < 0.0f)) return PBRT_NAN;
+    if (PBRT_UNLIKELY(x == 0.0f)) return -PBRT_INF;
+    if (PBRT_UNLIKELY(c_isinff(x))) return PBRT_INF;
+    return (f32)(fast_log_d_for_f32(x) * 1.44269504088896340736);
+}
+
+f32 c_log10f(f32 x) {
+    if (PBRT_UNLIKELY(c_isnanf(x) || x < 0.0f)) return PBRT_NAN;
+    if (PBRT_UNLIKELY(x == 0.0f)) return -PBRT_INF;
+    if (PBRT_UNLIKELY(c_isinff(x))) return PBRT_INF;
+    return (f32)(fast_log_d_for_f32(x) * 0.43429448190325182765);
+}
 f32 c_powf(f32 x, f32 y)    { return (f32)c_pow((f64)x, (f64)y); }
 f32 c_cbrtf(f32 x)          { return (f32)c_cbrt((f64)x); }
 f32 c_erff(f32 x)           { return (f32)c_erf((f64)x); }
 f32 c_erfinvf(f32 x)        { return (f32)c_erfinv((f64)x); }
-f32 c_sinhf(f32 x)          { return (f32)c_sinh((f64)x); }
-f32 c_coshf(f32 x)          { return (f32)c_cosh((f64)x); }
-f32 c_tanhf(f32 x)          { return (f32)c_tanh((f64)x); }
-f32 c_atanhf(f32 x)         { return (f32)c_atanh((f64)x); }
+f32 c_sinhf(f32 x) {
+    if (c_fabsf(x) < 1e-3f) return x * (1.0f + x * x * (1.0f / 6.0f));
+    f32 e = c_expf(x);
+    return 0.5f * (e - 1.0f / e);
+}
+f32 c_coshf(f32 x) {
+    f32 e = c_expf(c_fabsf(x));
+    return 0.5f * (e + 1.0f / e);
+}
+f32 c_tanhf(f32 x) {
+    if (x >  10.0f) return  1.0f;
+    if (x < -10.0f) return -1.0f;
+    f32 e2 = c_expf(2.0f * x);
+    return (e2 - 1.0f) / (e2 + 1.0f);
+}
+f32 c_atanhf(f32 x)         { return 0.5f * c_logf((1.0f + x) / (1.0f - x)); }
 f32 c_hypotf(f32 x, f32 y)  { f64 a = (f64)x, b = (f64)y; return (f32)c_sqrt(a * a + b * b); }

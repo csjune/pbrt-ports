@@ -561,8 +561,7 @@ PBRT_INLINE u8 mipmap_encode_u8_linear(f32 v) {
     return (u8)i32_clamp((i32)c_floorf(cl * 255.0f + 0.5f), 0, 255);
 }
 
-/* Exact 8-step bisection against 255 precomputed decode((q + 0.5)/255) thresholds:
- * bit-identical to floor(encode(v) * 255 + 0.5) with zero powf() calls! */
+/* Exact 8-step bisection against 255 precomputed decode((q + 0.5)/255) thresholds */
 PBRT_INLINE u8 mipmap_encode_u8_thresh(f32 v, const f32 thresh[256]) {
     if (!(v > 0.0f)) return 0u;
     if (v >= 1.0f)   return 255u;
@@ -575,8 +574,61 @@ PBRT_INLINE u8 mipmap_encode_u8_thresh(f32 v, const f32 thresh[256]) {
     return (u8)lo;
 }
 
+/* Global precomputed sRGB decode LUT, exact encode thresholds, and 4096-entry sqrt(v) O(1) hint LUT */
+constexpr i32 MIP_SRGB_HINT_SIZE = 4096;
+static f32 g_srgb_u8_lut[256];
+static f32 g_srgb_u8_thresh[256];
+static u8  g_srgb_u8_hint[MIP_SRGB_HINT_SIZE];
+static _Atomic i32 g_srgb_tbl_state = 0;
+
+static void ensure_srgb_u8_tables(void) {
+    if (PBRT_LIKELY(atomic_load_explicit(&g_srgb_tbl_state, memory_order_acquire) == 2))
+        return;
+    i32 expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&g_srgb_tbl_state, &expected, 1,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        for (i32 i = 0; i < 256; ++i) {
+            f32 u = (f32)i * (1.0f / 255.0f);
+            g_srgb_u8_lut[i] = (u <= 0.04045f)
+                                   ? (u * (1.0f / 12.92f))
+                                   : c_powf((u + 0.055f) * (1.0f / 1.055f), 2.4f);
+        }
+        for (i32 i = 0; i < 255; ++i) {
+            f32 u = ((f32)i + 0.5f) * (1.0f / 255.0f);
+            g_srgb_u8_thresh[i] = (u <= 0.04045f)
+                                      ? (u * (1.0f / 12.92f))
+                                      : c_powf((u + 0.055f) * (1.0f / 1.055f), 2.4f);
+        }
+        g_srgb_u8_thresh[255] = 2.0f;
+        constexpr f32 inv_max = 1.0f / (f32)(MIP_SRGB_HINT_SIZE - 1);
+        for (i32 i = 0; i < MIP_SRGB_HINT_SIZE; ++i) {
+            f32 t = (f32)i * inv_max;
+            g_srgb_u8_hint[i] = mipmap_encode_u8_thresh(t * t, g_srgb_u8_thresh);
+        }
+        atomic_store_explicit(&g_srgb_tbl_state, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_srgb_tbl_state, memory_order_acquire) != 2)
+            __builtin_ia32_pause();
+    }
+}
+
+/* O(1) bit-identical threshold encoder using sqrt(v)-indexed hint LUT (0-1 branchless adjust) */
+PBRT_INLINE u8 mipmap_encode_u8_fast(f32 v, const f32 thresh[256], const u8 *hint, i32 hint_max) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 1.0f)   return 255u;
+    i32 idx = (i32)(c_sqrtf(v) * (f32)hint_max);
+    if (idx > hint_max) idx = hint_max;
+    i32 q = (i32)hint[idx];
+    while (q < 255 && v >= thresh[q]) ++q;
+    while (q > 0 && v < thresh[q - 1]) --q;
+    return (u8)q;
+}
+
 typedef struct MipResampleXCtx {
     const f32            *src;
+    const u8             *src_u8;
+    const f32            *u8_lut;
+    i32                   alpha_ch;
     f32                  *dst;
     const ResampleWeight *weights;
     i32                   src_w, src_h, dst_w;
@@ -589,6 +641,105 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
     const MipResampleXCtx *c = (const MipResampleXCtx *)raw;
     const i32 sw = c->src_w, sh = c->src_h, dw = c->dst_w;
     const i32 snc = c->src_nc, dnc = c->dst_nc;
+    const bool simple_wrap = !(c->wrap_x == PBRT_WRAP_OCTAHEDRAL && c->wrap_y == PBRT_WRAP_OCTAHEDRAL);
+
+    if (simple_wrap && c->src_u8 != nullptr) {
+        const f32 *lut = c->u8_lut;
+        const i32 ach = c->alpha_ch;
+        constexpr f32 INV255 = 1.0f / 255.0f;
+        for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+            const u8 *srow = c->src_u8 + (usize)y * (usize)sw * (usize)snc;
+            f32 *drow = c->dst + (usize)y * (usize)dw * (usize)dnc;
+            for (i32 x = 0; x < dw; ++x) {
+                const ResampleWeight *rw = &c->weights[x];
+                i32 ft = rw->first_texel;
+                f32 w0 = rw->weight[0], w1 = rw->weight[1], w2 = rw->weight[2], w3 = rw->weight[3];
+                f32 *dst = drow + (usize)x * (usize)dnc;
+                if (PBRT_LIKELY(ft >= 0 && ft + 3 < sw)) {
+                    const u8 *s0 = srow + (usize)(ft + 0) * (usize)snc;
+                    const u8 *s1 = s0 + snc;
+                    const u8 *s2 = s1 + snc;
+                    const u8 *s3 = s2 + snc;
+                    if (dnc == 3 && ach < 0) {
+                        dst[0] = w0 * lut[s0[0]] + w1 * lut[s1[0]] + w2 * lut[s2[0]] + w3 * lut[s3[0]];
+                        dst[1] = w0 * lut[s0[1]] + w1 * lut[s1[1]] + w2 * lut[s2[1]] + w3 * lut[s3[1]];
+                        dst[2] = w0 * lut[s0[2]] + w1 * lut[s1[2]] + w2 * lut[s2[2]] + w3 * lut[s3[2]];
+                    } else if (dnc == 4 && ach == 3) {
+                        dst[0] = w0 * lut[s0[0]] + w1 * lut[s1[0]] + w2 * lut[s2[0]] + w3 * lut[s3[0]];
+                        dst[1] = w0 * lut[s0[1]] + w1 * lut[s1[1]] + w2 * lut[s2[1]] + w3 * lut[s3[1]];
+                        dst[2] = w0 * lut[s0[2]] + w1 * lut[s1[2]] + w2 * lut[s2[2]] + w3 * lut[s3[2]];
+                        dst[3] = (w0 * (f32)s0[3] + w1 * (f32)s1[3] + w2 * (f32)s2[3] + w3 * (f32)s3[3]) * INV255;
+                    } else {
+                        for (i32 k = 0; k < dnc; ++k) {
+                            f32 v0 = (k == ach) ? ((f32)s0[k] * INV255) : lut[s0[k]];
+                            f32 v1 = (k == ach) ? ((f32)s1[k] * INV255) : lut[s1[k]];
+                            f32 v2 = (k == ach) ? ((f32)s2[k] * INV255) : lut[s2[k]];
+                            f32 v3 = (k == ach) ? ((f32)s3[k] * INV255) : lut[s3[k]];
+                            dst[k] = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
+                        }
+                    }
+                } else {
+                    for (i32 k = 0; k < dnc; ++k) dst[k] = 0.0f;
+                    for (i32 j = 0; j < 4; ++j) {
+                        i32 ox = ft + j;
+                        if (!wrap_coord_1d(&ox, sw, c->wrap_x)) continue;
+                        const u8 *sp = srow + (usize)ox * (usize)snc;
+                        f32 w = rw->weight[j];
+                        for (i32 k = 0; k < dnc; ++k)
+                            dst[k] += w * ((k == ach) ? ((f32)sp[k] * INV255) : lut[sp[k]]);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (simple_wrap) {
+        for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+            const f32 *srow = c->src + (usize)y * (usize)sw * (usize)snc;
+            f32 *drow = c->dst + (usize)y * (usize)dw * (usize)dnc;
+            for (i32 x = 0; x < dw; ++x) {
+                const ResampleWeight *rw = &c->weights[x];
+                i32 ft = rw->first_texel;
+                f32 w0 = rw->weight[0], w1 = rw->weight[1], w2 = rw->weight[2], w3 = rw->weight[3];
+                f32 *dst = drow + (usize)x * (usize)dnc;
+                if (PBRT_LIKELY(ft >= 0 && ft + 3 < sw)) {
+                    const f32 *s0 = srow + (usize)(ft + 0) * (usize)snc;
+                    const f32 *s1 = s0 + snc;
+                    const f32 *s2 = s1 + snc;
+                    const f32 *s3 = s2 + snc;
+                    if (dnc == 3) {
+                        dst[0] = w0 * s0[0] + w1 * s1[0] + w2 * s2[0] + w3 * s3[0];
+                        dst[1] = w0 * s0[1] + w1 * s1[1] + w2 * s2[1] + w3 * s3[1];
+                        dst[2] = w0 * s0[2] + w1 * s1[2] + w2 * s2[2] + w3 * s3[2];
+                    } else if (dnc == 4) {
+                        dst[0] = w0 * s0[0] + w1 * s1[0] + w2 * s2[0] + w3 * s3[0];
+                        dst[1] = w0 * s0[1] + w1 * s1[1] + w2 * s2[1] + w3 * s3[1];
+                        dst[2] = w0 * s0[2] + w1 * s1[2] + w2 * s2[2] + w3 * s3[2];
+                        dst[3] = w0 * s0[3] + w1 * s1[3] + w2 * s2[3] + w3 * s3[3];
+                    } else {
+                        for (i32 k = 0; k < dnc; ++k)
+                            dst[k] = w0 * s0[k] + w1 * s1[k] + w2 * s2[k] + w3 * s3[k];
+                    }
+                } else {
+                    for (i32 k = 0; k < dnc; ++k) dst[k] = 0.0f;
+                    for (i32 j = 0; j < 4; ++j) {
+                        i32 ox = ft + j;
+                        if (!wrap_coord_1d(&ox, sw, c->wrap_x)) continue;
+                        const f32 *sp = srow + (usize)ox * (usize)snc;
+                        f32 w = rw->weight[j];
+                        for (i32 k = 0; k < dnc; ++k) dst[k] += w * sp[k];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Octahedral wrap fallback */
+    const f32 *lut = c->u8_lut;
+    const i32 ach = c->alpha_ch;
+    constexpr f32 INV255 = 1.0f / 255.0f;
     for (i32 y = (i32)y0; y < (i32)y1; ++y) {
         for (i32 x = 0; x < dw; ++x) {
             f32 *dst = &c->dst[((usize)y * (usize)dw + (usize)x) * (usize)dnc];
@@ -598,9 +749,16 @@ static void mip_resample_x_rows(i64 y0, i64 y1, i32 tid, void *raw) {
                 i32 oy = y;
                 if (!wrap_coord_2d(&ox, &oy, sw, sh, c->wrap_x, c->wrap_y))
                     continue;
-                const f32 *src = &c->src[((usize)oy * (usize)sw + (usize)ox) * (usize)snc];
                 f32 w = c->weights[x].weight[j];
-                for (i32 k = 0; k < dnc; ++k) dst[k] += w * src[k];
+                usize off = ((usize)oy * (usize)sw + (usize)ox) * (usize)snc;
+                if (c->src_u8) {
+                    const u8 *sp = c->src_u8 + off;
+                    for (i32 k = 0; k < dnc; ++k)
+                        dst[k] += w * ((k == ach) ? ((f32)sp[k] * INV255) : lut[sp[k]]);
+                } else {
+                    const f32 *sp = c->src + off;
+                    for (i32 k = 0; k < dnc; ++k) dst[k] += w * sp[k];
+                }
             }
         }
     }
@@ -618,6 +776,35 @@ static void mip_resample_y_rows(i64 y0, i64 y1, i32 tid, void *raw) {
     (void)tid;
     const MipResampleYCtx *c = (const MipResampleYCtx *)raw;
     const i32 w = c->w, sh = c->src_h, nc = c->nc;
+    const usize row_floats = (usize)w * (usize)nc;
+
+    if (PBRT_LIKELY(!(c->wrap_x == PBRT_WRAP_OCTAHEDRAL && c->wrap_y == PBRT_WRAP_OCTAHEDRAL))) {
+        for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+            const ResampleWeight *rw = &c->weights[y];
+            const f32 *rows[4];
+            f32 wts[4];
+            for (i32 j = 0; j < 4; ++j) {
+                i32 oy = rw->first_texel + j;
+                if (wrap_coord_1d(&oy, sh, c->wrap_y)) {
+                    rows[j] = c->src + (usize)oy * row_floats;
+                    wts[j]  = rw->weight[j];
+                } else {
+                    rows[j] = c->src;
+                    wts[j]  = 0.0f;
+                }
+            }
+            const f32 *restrict r0 = rows[0], *restrict r1 = rows[1];
+            const f32 *restrict r2 = rows[2], *restrict r3 = rows[3];
+            f32 *restrict drow = c->dst + (usize)y * row_floats;
+            f32 w0 = wts[0], w1 = wts[1], w2 = wts[2], w3 = wts[3];
+            for (usize i = 0; i < row_floats; ++i) {
+                f32 v = w0 * r0[i] + w1 * r1[i] + w2 * r2[i] + w3 * r3[i];
+                drow[i] = v > 0.0f ? v : 0.0f;
+            }
+        }
+        return;
+    }
+
     for (i32 y = (i32)y0; y < (i32)y1; ++y) {
         for (i32 x = 0; x < w; ++x) {
             f32 *dst = &c->dst[((usize)y * (usize)w + (usize)x) * (usize)nc];
@@ -637,6 +824,160 @@ static void mip_resample_y_rows(i64 y0, i64 y1, i32 tid, void *raw) {
     }
 }
 
+/* Fused Y-resample directly into compact u8 level-0 storage (avoids allocating/writing full f32 buffer) */
+typedef struct MipResampleYToU8Ctx {
+    const f32            *src_f32;
+    const u8             *src_u8;
+    const f32            *u8_lut;
+    u8                   *dst_u8;
+    const ResampleWeight *weights;
+    i32                   w, src_h, dst_h, nc;
+    PbrtWrapMode          wrap_x, wrap_y;
+    bool                  use_linear;
+    i32                   alpha_ch;
+    const f32            *thresh;
+    const u8             *hint;
+    i32                   hint_max;
+} MipResampleYToU8Ctx;
+
+static void mip_resample_y_to_u8_rows(i64 y0, i64 y1, i32 tid, void *raw) {
+    (void)tid;
+    const MipResampleYToU8Ctx *c = (const MipResampleYToU8Ctx *)raw;
+    const i32 w = c->w, sh = c->src_h, nc = c->nc;
+    const usize row_elems = (usize)w * (usize)nc;
+    const bool ulin = c->use_linear;
+    const i32 ach = c->alpha_ch;
+    const f32 *thr = c->thresh;
+    const u8 *hint = c->hint;
+    const i32 hmax = c->hint_max;
+    const f32 *lut = c->u8_lut;
+    constexpr f32 INV255 = 1.0f / 255.0f;
+
+    if (PBRT_LIKELY(!(c->wrap_x == PBRT_WRAP_OCTAHEDRAL && c->wrap_y == PBRT_WRAP_OCTAHEDRAL))) {
+        if (c->src_u8 != nullptr) {
+            for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+                const ResampleWeight *rw = &c->weights[y];
+                const u8 *rows[4];
+                f32 wts[4];
+                for (i32 j = 0; j < 4; ++j) {
+                    i32 oy = rw->first_texel + j;
+                    if (wrap_coord_1d(&oy, sh, c->wrap_y)) {
+                        rows[j] = c->src_u8 + (usize)oy * row_elems;
+                        wts[j]  = rw->weight[j];
+                    } else {
+                        rows[j] = c->src_u8;
+                        wts[j]  = 0.0f;
+                    }
+                }
+                const u8 *restrict r0 = rows[0], *restrict r1 = rows[1];
+                const u8 *restrict r2 = rows[2], *restrict r3 = rows[3];
+                u8 *restrict drow = c->dst_u8 + (usize)y * row_elems;
+                f32 w0 = wts[0], w1 = wts[1], w2 = wts[2], w3 = wts[3];
+                if (ulin) {
+                    for (usize i = 0; i < row_elems; ++i) {
+                        f32 v = (w0 * (f32)r0[i] + w1 * (f32)r1[i] +
+                                 w2 * (f32)r2[i] + w3 * (f32)r3[i]) * INV255;
+                        drow[i] = mipmap_encode_u8_linear(v);
+                    }
+                } else if (ach < 0) {
+                    for (usize i = 0; i < row_elems; ++i) {
+                        f32 v = w0 * lut[r0[i]] + w1 * lut[r1[i]] +
+                                w2 * lut[r2[i]] + w3 * lut[r3[i]];
+                        drow[i] = mipmap_encode_u8_fast(v, thr, hint, hmax);
+                    }
+                } else {
+                    for (i32 x = 0; x < w; ++x) {
+                        usize base = (usize)x * (usize)nc;
+                        for (i32 k = 0; k < nc; ++k) {
+                            usize idx = base + (usize)k;
+                            if (k == ach) {
+                                f32 v = (w0 * (f32)r0[idx] + w1 * (f32)r1[idx] +
+                                         w2 * (f32)r2[idx] + w3 * (f32)r3[idx]) * INV255;
+                                drow[idx] = mipmap_encode_u8_linear(v);
+                            } else {
+                                f32 v = w0 * lut[r0[idx]] + w1 * lut[r1[idx]] +
+                                        w2 * lut[r2[idx]] + w3 * lut[r3[idx]];
+                                drow[idx] = mipmap_encode_u8_fast(v, thr, hint, hmax);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+            const ResampleWeight *rw = &c->weights[y];
+            const f32 *rows[4];
+            f32 wts[4];
+            for (i32 j = 0; j < 4; ++j) {
+                i32 oy = rw->first_texel + j;
+                if (wrap_coord_1d(&oy, sh, c->wrap_y)) {
+                    rows[j] = c->src_f32 + (usize)oy * row_elems;
+                    wts[j]  = rw->weight[j];
+                } else {
+                    rows[j] = c->src_f32;
+                    wts[j]  = 0.0f;
+                }
+            }
+            const f32 *restrict r0 = rows[0], *restrict r1 = rows[1];
+            const f32 *restrict r2 = rows[2], *restrict r3 = rows[3];
+            u8 *restrict drow = c->dst_u8 + (usize)y * row_elems;
+            f32 w0 = wts[0], w1 = wts[1], w2 = wts[2], w3 = wts[3];
+            if (ulin) {
+                for (usize i = 0; i < row_elems; ++i) {
+                    f32 v = w0 * r0[i] + w1 * r1[i] + w2 * r2[i] + w3 * r3[i];
+                    drow[i] = mipmap_encode_u8_linear(v);
+                }
+            } else if (ach < 0) {
+                for (usize i = 0; i < row_elems; ++i) {
+                    f32 v = w0 * r0[i] + w1 * r1[i] + w2 * r2[i] + w3 * r3[i];
+                    drow[i] = mipmap_encode_u8_fast(v, thr, hint, hmax);
+                }
+            } else {
+                for (i32 x = 0; x < w; ++x) {
+                    usize base = (usize)x * (usize)nc;
+                    for (i32 k = 0; k < nc; ++k) {
+                        usize idx = base + (usize)k;
+                        f32 v = w0 * r0[idx] + w1 * r1[idx] + w2 * r2[idx] + w3 * r3[idx];
+                        drow[idx] = (k == ach) ? mipmap_encode_u8_linear(v)
+                                               : mipmap_encode_u8_fast(v, thr, hint, hmax);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+        for (i32 x = 0; x < w; ++x) {
+            f32 acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (i32 j = 0; j < 4; ++j) {
+                i32 ox = x;
+                i32 oy = c->weights[y].first_texel + j;
+                if (!wrap_coord_2d(&ox, &oy, w, sh, c->wrap_x, c->wrap_y))
+                    continue;
+                f32 wgt = c->weights[y].weight[j];
+                usize off = ((usize)oy * (usize)w + (usize)ox) * (usize)nc;
+                if (c->src_u8) {
+                    const u8 *sp = c->src_u8 + off;
+                    for (i32 k = 0; k < nc; ++k)
+                        acc[k] += wgt * ((k == ach) ? ((f32)sp[k] * INV255) : lut[sp[k]]);
+                } else {
+                    const f32 *sp = c->src_f32 + off;
+                    for (i32 k = 0; k < nc; ++k) acc[k] += wgt * sp[k];
+                }
+            }
+            u8 *dp = &c->dst_u8[((usize)y * (usize)w + (usize)x) * (usize)nc];
+            for (i32 k = 0; k < nc; ++k) {
+                dp[k] = (ulin || k == ach)
+                            ? mipmap_encode_u8_linear(acc[k])
+                            : mipmap_encode_u8_fast(acc[k], thr, hint, hmax);
+            }
+        }
+    }
+}
+
 typedef struct MipEncodeLv0Ctx {
     const f32      *src;
     i32             src_nc;
@@ -646,6 +987,8 @@ typedef struct MipEncodeLv0Ctx {
     bool            use_linear;
     i32             alpha_ch;
     const f32      *thresh;
+    const u8       *hint;
+    i32             hint_max;
 } MipEncodeLv0Ctx;
 
 static void mip_encode_lv0_rows(i64 y0, i64 y1, i32 tid, void *raw) {
@@ -657,16 +1000,43 @@ static void mip_encode_lv0_rows(i64 y0, i64 y1, i32 tid, void *raw) {
         const bool ulin = c->use_linear;
         const i32 ach = c->alpha_ch;
         const f32 *thr = c->thresh;
-        for (i32 y = (i32)y0; y < (i32)y1; ++y) {
-            const f32 *srow = c->src + (usize)y * (usize)w * (usize)snc;
-            u8 *drow = dst_u8 + (usize)y * (usize)w * (usize)nc;
-            for (i32 x = 0; x < w; ++x) {
-                const f32 *sp = srow + (usize)x * (usize)snc;
-                u8 *dp = drow + (usize)x * (usize)nc;
-                for (i32 k = 0; k < nc; ++k) {
-                    dp[k] = (k == ach || ulin)
-                                ? mipmap_encode_u8_linear(sp[k])
-                                : mipmap_encode_u8_thresh(sp[k], thr);
+        const u8 *hint = c->hint;
+        const i32 hmax = c->hint_max;
+        if (ulin) {
+            for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+                const f32 *srow = c->src + (usize)y * (usize)w * (usize)snc;
+                u8 *drow = dst_u8 + (usize)y * (usize)w * (usize)nc;
+                if (snc == nc) {
+                    usize n = (usize)w * (usize)nc;
+                    for (usize i = 0; i < n; ++i)
+                        drow[i] = mipmap_encode_u8_linear(srow[i]);
+                } else {
+                    for (i32 x = 0; x < w; ++x)
+                        for (i32 k = 0; k < nc; ++k)
+                            drow[(usize)x * (usize)nc + (usize)k] =
+                                mipmap_encode_u8_linear(srow[(usize)x * (usize)snc + (usize)k]);
+                }
+            }
+        } else if (ach < 0 && snc == nc) {
+            for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+                const f32 *srow = c->src + (usize)y * (usize)w * (usize)nc;
+                u8 *drow = dst_u8 + (usize)y * (usize)w * (usize)nc;
+                usize n = (usize)w * (usize)nc;
+                for (usize i = 0; i < n; ++i)
+                    drow[i] = mipmap_encode_u8_fast(srow[i], thr, hint, hmax);
+            }
+        } else {
+            for (i32 y = (i32)y0; y < (i32)y1; ++y) {
+                const f32 *srow = c->src + (usize)y * (usize)w * (usize)snc;
+                u8 *drow = dst_u8 + (usize)y * (usize)w * (usize)nc;
+                for (i32 x = 0; x < w; ++x) {
+                    const f32 *sp = srow + (usize)x * (usize)snc;
+                    u8 *dp = drow + (usize)x * (usize)nc;
+                    for (i32 k = 0; k < nc; ++k) {
+                        dp[k] = (k == ach)
+                                    ? mipmap_encode_u8_linear(sp[k])
+                                    : mipmap_encode_u8_fast(sp[k], thr, hint, hmax);
+                    }
                 }
             }
         }
@@ -692,6 +1062,8 @@ typedef struct MipDownsampleCtx {
     PbrtMIPStorage      storage;
     const f32          *u8_lut;
     const f32          *u8_thresh;
+    const u8           *u8_hint;
+    i32                 u8_hint_max;
     bool                use_linear;
     i32                 alpha_ch;
 } MipDownsampleCtx;
@@ -708,8 +1080,54 @@ static void mip_downsample_rows(i64 y0_row, i64 y1_row, i32 tid, void *raw) {
         u8 *dst = (u8 *)c->dst;
         const f32 *lut = c->u8_lut;
         const f32 *thr = c->u8_thresh;
+        const u8 *hint = c->u8_hint;
+        const i32 hmax = c->u8_hint_max;
         const bool ulin = c->use_linear;
         const i32 ach = c->alpha_ch;
+        const bool exact_2x = (pw >= 2 * sw);
+
+        if (exact_2x && !ulin && nc == 3 && ach < 0) {
+            for (i32 y = (i32)y0_row; y < (i32)y1_row; ++y) {
+                i32 py0 = i32_min(2 * y, ph - 1);
+                i32 py1 = i32_min(2 * y + 1, ph - 1);
+                const u8 *r0 = src + (usize)py0 * (usize)pw * 3u;
+                const u8 *r1 = src + (usize)py1 * (usize)pw * 3u;
+                u8 *dr = dst + (usize)y * (usize)sw * 3u;
+                for (i32 x = 0; x < sw; ++x) {
+                    const u8 *p00 = r0 + (usize)x * 6u;
+                    const u8 *p10 = p00 + 3u;
+                    const u8 *p01 = r1 + (usize)x * 6u;
+                    const u8 *p11 = p01 + 3u;
+                    u8 *dp = dr + (usize)x * 3u;
+                    dp[0] = mipmap_encode_u8_fast(0.25f * (lut[p00[0]] + lut[p10[0]] + lut[p01[0]] + lut[p11[0]]), thr, hint, hmax);
+                    dp[1] = mipmap_encode_u8_fast(0.25f * (lut[p00[1]] + lut[p10[1]] + lut[p01[1]] + lut[p11[1]]), thr, hint, hmax);
+                    dp[2] = mipmap_encode_u8_fast(0.25f * (lut[p00[2]] + lut[p10[2]] + lut[p01[2]] + lut[p11[2]]), thr, hint, hmax);
+                }
+            }
+            return;
+        }
+        if (exact_2x && !ulin && nc == 4 && ach == 3) {
+            for (i32 y = (i32)y0_row; y < (i32)y1_row; ++y) {
+                i32 py0 = i32_min(2 * y, ph - 1);
+                i32 py1 = i32_min(2 * y + 1, ph - 1);
+                const u8 *r0 = src + (usize)py0 * (usize)pw * 4u;
+                const u8 *r1 = src + (usize)py1 * (usize)pw * 4u;
+                u8 *dr = dst + (usize)y * (usize)sw * 4u;
+                for (i32 x = 0; x < sw; ++x) {
+                    const u8 *p00 = r0 + (usize)x * 8u;
+                    const u8 *p10 = p00 + 4u;
+                    const u8 *p01 = r1 + (usize)x * 8u;
+                    const u8 *p11 = p01 + 4u;
+                    u8 *dp = dr + (usize)x * 4u;
+                    dp[0] = mipmap_encode_u8_fast(0.25f * (lut[p00[0]] + lut[p10[0]] + lut[p01[0]] + lut[p11[0]]), thr, hint, hmax);
+                    dp[1] = mipmap_encode_u8_fast(0.25f * (lut[p00[1]] + lut[p10[1]] + lut[p01[1]] + lut[p11[1]]), thr, hint, hmax);
+                    dp[2] = mipmap_encode_u8_fast(0.25f * (lut[p00[2]] + lut[p10[2]] + lut[p01[2]] + lut[p11[2]]), thr, hint, hmax);
+                    dp[3] = (u8)(((u32)p00[3] + (u32)p10[3] + (u32)p01[3] + (u32)p11[3] + 2u) >> 2);
+                }
+            }
+            return;
+        }
+
         for (i32 y = (i32)y0_row; y < (i32)y1_row; ++y) {
             i32 py0 = i32_min(2 * y, ph - 1);
             i32 py1 = i32_min(2 * y + 1, ph - 1);
@@ -725,13 +1143,11 @@ static void mip_downsample_rows(i64 y0_row, i64 y1_row, i32 tid, void *raw) {
                 const u8 *p11 = r1 + (usize)px1 * (usize)nc;
                 u8 *dp = dr + (usize)x * (usize)nc;
                 for (i32 k = 0; k < nc; ++k) {
-                    if (k == ach) {
-                        dp[k] = (u8)(((u32)p00[k] + (u32)p10[k] + (u32)p01[k] + (u32)p11[k] + 2u) >> 2);
-                    } else if (ulin) {
+                    if (k == ach || ulin) {
                         dp[k] = (u8)(((u32)p00[k] + (u32)p10[k] + (u32)p01[k] + (u32)p11[k] + 2u) >> 2);
                     } else {
                         f32 avg = 0.25f * (lut[p00[k]] + lut[p10[k]] + lut[p01[k]] + lut[p11[k]]);
-                        dp[k] = mipmap_encode_u8_thresh(avg, thr);
+                        dp[k] = mipmap_encode_u8_fast(avg, thr, hint, hmax);
                     }
                 }
             }
@@ -797,7 +1213,8 @@ PBRT_INLINE PbrtMIPLevel mip_make_level(i32 w, i32 h, void *ptr) {
 }
 
 bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOptions opt) {
-    if (!mm || !img || !img->pixels_f32 || img->width <= 0 || img->height <= 0 || img->n_channels <= 0)
+    if (!mm || !img || (!img->pixels_f32 && !img->pixels_u8) ||
+        img->width <= 0 || img->height <= 0 || img->n_channels <= 0)
         return false;
 
     ensure_ewa_lut();
@@ -828,33 +1245,41 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
     bool use_gamma  = (opt.encoding == CIMG_ENC_GAMMA && opt.gamma > 0.0f && c_isfinitef(opt.gamma));
     mm->alpha_ch    = (img->alpha_linear && (nc == 4 || nc == 2)) ? (i8)(nc - 1) : (i8)-1;
 
-    f32 u8_thresh[256];
+    f32 local_thresh[256];
+    u8  local_hint[1024];
+    const f32 *u8_thresh_ptr = local_thresh;
+    const u8  *u8_hint_ptr   = local_hint;
+    i32        u8_hint_max   = 1023;
+
     if (storage == PBRT_MIP_U8) {
-        for (i32 i = 0; i < 256; ++i) {
-            f32 u = (f32)i * (1.0f / 255.0f);
-            if (use_linear) {
-                mm->u8_lut[i] = u;
-            } else if (use_gamma) {
-                mm->u8_lut[i] = (i == 0) ? 0.0f : ((i == 255) ? 1.0f : c_powf(u, opt.gamma));
-            } else {
-                mm->u8_lut[i] = (u <= 0.04045f)
-                                    ? (u * (1.0f / 12.92f))
-                                    : c_powf((u + 0.055f) * (1.0f / 1.055f), 2.4f);
+        if (!use_linear && !use_gamma) {
+            ensure_srgb_u8_tables();
+            memcpy(mm->u8_lut, g_srgb_u8_lut, sizeof(mm->u8_lut));
+            u8_thresh_ptr = g_srgb_u8_thresh;
+            u8_hint_ptr   = g_srgb_u8_hint;
+            u8_hint_max   = MIP_SRGB_HINT_SIZE - 1;
+        } else {
+            for (i32 i = 0; i < 256; ++i) {
+                f32 u = (f32)i * (1.0f / 255.0f);
+                if (use_linear) {
+                    mm->u8_lut[i] = u;
+                } else {
+                    mm->u8_lut[i] = (i == 0) ? 0.0f : ((i == 255) ? 1.0f : c_powf(u, opt.gamma));
+                }
+            }
+            for (i32 i = 0; i < 255; ++i) {
+                f32 u = ((f32)i + 0.5f) * (1.0f / 255.0f);
+                local_thresh[i] = use_linear ? u : c_powf(u, opt.gamma);
+            }
+            local_thresh[255] = 2.0f;
+            if (!use_linear) {
+                constexpr f32 inv_1023 = 1.0f / 1023.0f;
+                for (i32 i = 0; i < 1024; ++i) {
+                    f32 t = (f32)i * inv_1023;
+                    local_hint[i] = mipmap_encode_u8_thresh(t * t, local_thresh);
+                }
             }
         }
-        for (i32 i = 0; i < 255; ++i) {
-            f32 u = ((f32)i + 0.5f) * (1.0f / 255.0f);
-            if (use_linear) {
-                u8_thresh[i] = u;
-            } else if (use_gamma) {
-                u8_thresh[i] = c_powf(u, opt.gamma);
-            } else {
-                u8_thresh[i] = (u <= 0.04045f)
-                                   ? (u * (1.0f / 12.92f))
-                                   : c_powf((u + 0.055f) * (1.0f / 1.055f), 2.4f);
-            }
-        }
-        u8_thresh[255] = 2.0f;
     }
 
     i32 w0 = (i32)pbrt_round_up_pow2((u32)img->width);
@@ -864,51 +1289,116 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
 
     /* Build level 0 (resample via Lanczos if non-power-of-2; encode directly into compact storage) */
     const f32 *lv0_src_f32 = img->pixels_f32;
+    const u8  *lv0_src_u8  = (storage == PBRT_MIP_U8 && img->pixels_u8 && !img->pixels_f32)
+                                 ? img->pixels_u8
+                                 : nullptr;
     i32 lv0_src_nc = img->n_channels;
     f32 *resampled_f32 = nullptr;
+    void *level0_ptr = nullptr;
 
     if (w0 != img->width || h0 != img->height) {
-        ResampleWeight *s_weights = compute_resample_weights(img->width, w0);
-        f32 *tmp = (f32 *)sys_alloc((usize)w0 * (usize)img->height * (usize)nc * sizeof(f32));
-        if (!s_weights || !tmp) {
+        const bool is_oct = (opt.wrap_x == PBRT_WRAP_OCTAHEDRAL && opt.wrap_y == PBRT_WRAP_OCTAHEDRAL);
+        const bool do_x = (w0 != img->width) || is_oct || (img->n_channels != nc);
+        const bool do_y = (h0 != img->height) || is_oct;
+
+        f32 *tmp = nullptr;
+        if (do_x) {
+            ResampleWeight *s_weights = compute_resample_weights(img->width, w0);
+            tmp = (f32 *)sys_alloc((usize)w0 * (usize)img->height * (usize)nc * sizeof(f32));
+            if (!s_weights || !tmp) {
+                sys_free(s_weights);
+                sys_free(tmp);
+                return false;
+            }
+            MipResampleXCtx rx_ctx = {
+                img->pixels_f32, lv0_src_u8, mm->u8_lut, (i32)mm->alpha_ch,
+                tmp, s_weights, img->width, img->height, w0,
+                img->n_channels, nc, opt.wrap_x, opt.wrap_y
+            };
+            if (img->height >= 64 && sys_parallel_nthreads() > 1)
+                sys_parallel_for(0, img->height, 8, mip_resample_x_rows, &rx_ctx);
+            else
+                mip_resample_x_rows(0, img->height, 0, &rx_ctx);
             sys_free(s_weights);
-            sys_free(tmp);
-            return false;
         }
-        MipResampleXCtx rx_ctx = {
-            img->pixels_f32, tmp, s_weights, img->width, img->height, w0,
-            img->n_channels, nc, opt.wrap_x, opt.wrap_y
-        };
-        if (img->height >= 64 && sys_parallel_nthreads() > 1)
-            sys_parallel_for(0, img->height, 8, mip_resample_x_rows, &rx_ctx);
-        else
-            mip_resample_x_rows(0, img->height, 0, &rx_ctx);
-        sys_free(s_weights);
 
-        ResampleWeight *t_weights = compute_resample_weights(img->height, h0);
-        resampled_f32 = (f32 *)sys_alloc((usize)w0 * (usize)h0 * (usize)nc * sizeof(f32));
-        if (!t_weights || !resampled_f32) {
-            sys_free(t_weights);
-            sys_free(resampled_f32);
-            sys_free(tmp);
-            return false;
+        if (do_y) {
+            ResampleWeight *t_weights = compute_resample_weights(img->height, h0);
+            if (!t_weights) {
+                sys_free(tmp);
+                return false;
+            }
+            if (storage == PBRT_MIP_U8) {
+                /* Fused Y-resample directly to u8 level 0: eliminates full-size f32 temp buffer */
+                u8 *buf_u8 = (u8 *)sys_alloc((usize)w0 * (usize)h0 * (usize)nc);
+                if (!buf_u8) {
+                    sys_free(t_weights);
+                    sys_free(tmp);
+                    return false;
+                }
+                MipResampleYToU8Ctx ry8_ctx = {
+                    .src_f32    = do_x ? tmp : img->pixels_f32,
+                    .src_u8     = do_x ? nullptr : lv0_src_u8,
+                    .u8_lut     = mm->u8_lut,
+                    .dst_u8     = buf_u8,
+                    .weights    = t_weights,
+                    .w          = w0,
+                    .src_h      = img->height,
+                    .dst_h      = h0,
+                    .nc         = nc,
+                    .wrap_x     = opt.wrap_x,
+                    .wrap_y     = opt.wrap_y,
+                    .use_linear = use_linear,
+                    .alpha_ch   = (i32)mm->alpha_ch,
+                    .thresh     = u8_thresh_ptr,
+                    .hint       = u8_hint_ptr,
+                    .hint_max   = u8_hint_max
+                };
+                if (h0 >= 64 && sys_parallel_nthreads() > 1)
+                    sys_parallel_for(0, h0, 8, mip_resample_y_to_u8_rows, &ry8_ctx);
+                else
+                    mip_resample_y_to_u8_rows(0, h0, 0, &ry8_ctx);
+                sys_free(t_weights);
+                sys_free(tmp);
+                level0_ptr = buf_u8;
+            } else {
+                resampled_f32 = (f32 *)sys_alloc((usize)w0 * (usize)h0 * (usize)nc * sizeof(f32));
+                if (!resampled_f32) {
+                    sys_free(t_weights);
+                    sys_free(tmp);
+                    return false;
+                }
+                MipResampleYCtx ry_ctx = {
+                    do_x ? tmp : img->pixels_f32, resampled_f32, t_weights,
+                    w0, img->height, h0, nc, opt.wrap_x, opt.wrap_y
+                };
+                if (h0 >= 64 && sys_parallel_nthreads() > 1)
+                    sys_parallel_for(0, h0, 8, mip_resample_y_rows, &ry_ctx);
+                else
+                    mip_resample_y_rows(0, h0, 0, &ry_ctx);
+                sys_free(t_weights);
+                sys_free(tmp);
+                lv0_src_f32 = resampled_f32;
+                lv0_src_u8  = nullptr;
+                lv0_src_nc  = nc;
+            }
+        } else {
+            /* Only X resampled (h0 == img->height): clamp Lanczos ringing >= 0 if non-U8 */
+            if (storage != PBRT_MIP_U8) {
+                usize total = (usize)w0 * (usize)h0 * (usize)nc;
+                for (usize i = 0; i < total; ++i)
+                    if (tmp[i] < 0.0f) tmp[i] = 0.0f;
+            }
+            resampled_f32 = tmp;
+            lv0_src_f32 = resampled_f32;
+            lv0_src_u8  = nullptr;
+            lv0_src_nc  = nc;
         }
-        MipResampleYCtx ry_ctx = {
-            tmp, resampled_f32, t_weights, w0, img->height, h0, nc, opt.wrap_x, opt.wrap_y
-        };
-        if (h0 >= 64 && sys_parallel_nthreads() > 1)
-            sys_parallel_for(0, h0, 8, mip_resample_y_rows, &ry_ctx);
-        else
-            mip_resample_y_rows(0, h0, 0, &ry_ctx);
-        sys_free(t_weights);
-        sys_free(tmp);
-
-        lv0_src_f32 = resampled_f32;
-        lv0_src_nc  = nc;
     }
 
-    void *level0_ptr = nullptr;
-    if (storage == PBRT_MIP_F32) {
+    if (level0_ptr != nullptr) {
+        /* Already encoded directly during fused Y-resample */
+    } else if (storage == PBRT_MIP_F32) {
         if (resampled_f32) {
             level0_ptr = resampled_f32;
             resampled_f32 = nullptr;
@@ -925,6 +1415,20 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
             }
             level0_ptr = buf;
         }
+    } else if (storage == PBRT_MIP_U8 && lv0_src_u8 != nullptr) {
+        /* Direct u8 power-of-2 fast path: zero f32 expansion and zero re-encoding! */
+        usize nbytes = (usize)w0 * (usize)h0 * (usize)nc;
+        u8 *buf = (u8 *)sys_alloc(nbytes);
+        if (!buf) return false;
+        if (lv0_src_nc == nc) {
+            memcpy(buf, lv0_src_u8, nbytes);
+        } else {
+            usize npix = (usize)w0 * (usize)h0;
+            for (usize i = 0; i < npix; ++i)
+                for (i32 c = 0; c < nc; ++c)
+                    buf[i * (usize)nc + (usize)c] = lv0_src_u8[i * (usize)lv0_src_nc + (usize)c];
+        }
+        level0_ptr = buf;
     } else {
         level0_ptr = sys_alloc((usize)w0 * (usize)h0 * (usize)nc * elem_size);
         if (!level0_ptr) {
@@ -933,7 +1437,7 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
         }
         MipEncodeLv0Ctx ectx = {
             lv0_src_f32, lv0_src_nc, w0, h0, nc, storage, level0_ptr,
-            use_linear, (i32)mm->alpha_ch, u8_thresh
+            use_linear, (i32)mm->alpha_ch, u8_thresh_ptr, u8_hint_ptr, u8_hint_max
         };
         if (h0 >= 64 && sys_parallel_nthreads() > 1)
             sys_parallel_for(0, h0, 8, mip_encode_lv0_rows, &ectx);
@@ -963,7 +1467,8 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
             return false;
         }
         MipDownsampleCtx dctx = {
-            prev, cur, sw, sh, nc, storage, mm->u8_lut, u8_thresh, use_linear, (i32)mm->alpha_ch
+            prev, cur, sw, sh, nc, storage, mm->u8_lut,
+            u8_thresh_ptr, u8_hint_ptr, u8_hint_max, use_linear, (i32)mm->alpha_ch
         };
         if (sh >= 64 && sys_parallel_nthreads() > 1)
             sys_parallel_for(0, sh, 8, mip_downsample_rows, &dctx);
@@ -977,7 +1482,7 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
 
 bool pbrt_mipmap_init_from_file(PbrtMIPMap *mm, const char *path, PbrtMIPMapOptions opt) {
     CImage img = { 0 };
-    if (!c_image_read(path, opt.encoding, opt.gamma, &img))
+    if (!c_image_read_compact(path, opt.encoding, opt.gamma, &img))
         return false;
     bool ok = pbrt_mipmap_init_from_image(mm, &img, opt);
     c_image_free(&img);
@@ -1031,16 +1536,64 @@ static void mipmap_bilerp_level(const PbrtMIPMap *mm, i32 level, Vec2f st, f32 o
     i32 is = (i32)fs, it = (i32)ft;
     f32 ds = s - fs, dt = t - ft;
 
+    f32 w00 = (1.0f - ds) * (1.0f - dt);
+    f32 w10 = ds * (1.0f - dt);
+    f32 w01 = (1.0f - ds) * dt;
+    f32 w11 = ds * dt;
+
+    if (PBRT_LIKELY(lv->is_pow2 && mm->wrap_x == PBRT_WRAP_REPEAT && mm->wrap_y == PBRT_WRAP_REPEAT &&
+                    mm->storage == PBRT_MIP_U8)) {
+        u32 x0 = (u32)is & lv->mask_x;
+        u32 x1 = (u32)(is + 1) & lv->mask_x;
+        u32 y0 = (u32)it & lv->mask_y;
+        u32 y1 = (u32)(it + 1) & lv->mask_y;
+        const usize w = (usize)lv->width;
+        const f32 *lut = mm->u8_lut;
+        const i32 nc = mm->n_channels;
+        if (PBRT_LIKELY(nc == 3)) {
+            const u8 *r0 = lv->data_u8 + (usize)y0 * w * 3u;
+            const u8 *r1 = lv->data_u8 + (usize)y1 * w * 3u;
+            const u8 *p00 = r0 + (usize)x0 * 3u;
+            const u8 *p10 = r0 + (usize)x1 * 3u;
+            const u8 *p01 = r1 + (usize)x0 * 3u;
+            const u8 *p11 = r1 + (usize)x1 * 3u;
+            out[0] = w00 * lut[p00[0]] + w10 * lut[p10[0]] + w01 * lut[p01[0]] + w11 * lut[p11[0]];
+            out[1] = w00 * lut[p00[1]] + w10 * lut[p10[1]] + w01 * lut[p01[1]] + w11 * lut[p11[1]];
+            out[2] = w00 * lut[p00[2]] + w10 * lut[p10[2]] + w01 * lut[p01[2]] + w11 * lut[p11[2]];
+            out[3] = 1.0f;
+            return;
+        }
+        if (nc == 4) {
+            const u8 *r0 = lv->data_u8 + (usize)y0 * w * 4u;
+            const u8 *r1 = lv->data_u8 + (usize)y1 * w * 4u;
+            const u8 *p00 = r0 + (usize)x0 * 4u;
+            const u8 *p10 = r0 + (usize)x1 * 4u;
+            const u8 *p01 = r1 + (usize)x0 * 4u;
+            const u8 *p11 = r1 + (usize)x1 * 4u;
+            out[0] = w00 * lut[p00[0]] + w10 * lut[p10[0]] + w01 * lut[p01[0]] + w11 * lut[p11[0]];
+            out[1] = w00 * lut[p00[1]] + w10 * lut[p10[1]] + w01 * lut[p01[1]] + w11 * lut[p11[1]];
+            out[2] = w00 * lut[p00[2]] + w10 * lut[p10[2]] + w01 * lut[p01[2]] + w11 * lut[p11[2]];
+            out[3] = (mm->alpha_ch == 3)
+                         ? ((w00 * (f32)p00[3] + w10 * (f32)p10[3] + w01 * (f32)p01[3] + w11 * (f32)p11[3]) * (1.0f / 255.0f))
+                         : (w00 * lut[p00[3]] + w10 * lut[p10[3]] + w01 * lut[p01[3]] + w11 * lut[p11[3]]);
+            return;
+        }
+        if (nc == 1) {
+            const u8 *r0 = lv->data_u8 + (usize)y0 * w;
+            const u8 *r1 = lv->data_u8 + (usize)y1 * w;
+            f32 v = w00 * lut[r0[x0]] + w10 * lut[r0[x1]] + w01 * lut[r1[x0]] + w11 * lut[r1[x1]];
+            out[0] = out[1] = out[2] = v;
+            out[3] = 1.0f;
+            return;
+        }
+    }
+
     f32 t00[4], t10[4], t01[4], t11[4];
     mipmap_fetch_texel(mm, level, is,     it,     t00);
     mipmap_fetch_texel(mm, level, is + 1, it,     t10);
     mipmap_fetch_texel(mm, level, is,     it + 1, t01);
     mipmap_fetch_texel(mm, level, is + 1, it + 1, t11);
 
-    f32 w00 = (1.0f - ds) * (1.0f - dt);
-    f32 w10 = ds * (1.0f - dt);
-    f32 w01 = (1.0f - ds) * dt;
-    f32 w11 = ds * dt;
     for (i32 c = 0; c < 4; ++c)
         out[c] = w00 * t00[c] + w10 * t10[c] + w01 * t01[c] + w11 * t11[c];
 }
@@ -1095,6 +1648,43 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 level, Vec2f st, Vec2f ds
 
     f32 sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     f32 sum_wts = 0.0f;
+    if (PBRT_LIKELY(lv->is_pow2 && mm->wrap_x == PBRT_WRAP_REPEAT && mm->wrap_y == PBRT_WRAP_REPEAT &&
+                    mm->storage == PBRT_MIP_U8 && mm->n_channels == 3)) {
+        const u32 mx = lv->mask_x, my = lv->mask_y;
+        const usize w3 = (usize)lv->width * 3u;
+        const f32 *lut = mm->u8_lut;
+        f32 s0_c = 0.0f, s1_c = 0.0f, s2_c = 0.0f;
+        for (i32 it = t0; it <= t1; ++it) {
+            f32 tt = (f32)it - t;
+            const u8 *row = lv->data_u8 + (usize)((u32)it & my) * w3;
+            f32 c_tt2 = C * tt * tt;
+            f32 b_tt  = B * tt;
+            for (i32 is = s0; is <= s1; ++is) {
+                f32 ss = (f32)is - s;
+                f32 r2 = (A * ss + b_tt) * ss + c_tt2;
+                if (r2 < 1.0f) {
+                    i32 idx = i32_clamp((i32)(r2 * (f32)MIP_EWA_LUT_SIZE), 0, MIP_EWA_LUT_SIZE - 1);
+                    f32 wt = g_ewa_lut[idx];
+                    const u8 *p = row + (usize)((u32)is & mx) * 3u;
+                    s0_c += wt * lut[p[0]];
+                    s1_c += wt * lut[p[1]];
+                    s2_c += wt * lut[p[2]];
+                    sum_wts += wt;
+                }
+            }
+        }
+        if (sum_wts > 0.0f) {
+            f32 inv_w = 1.0f / sum_wts;
+            out[0] = s0_c * inv_w;
+            out[1] = s1_c * inv_w;
+            out[2] = s2_c * inv_w;
+            out[3] = 1.0f;
+        } else {
+            mipmap_bilerp_level(mm, level, st, out);
+        }
+        return;
+    }
+
     for (i32 it = t0; it <= t1; ++it) {
         f32 tt = (f32)it - t;
         for (i32 is = s0; is <= s1; ++is) {
@@ -1129,7 +1719,7 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f 
         /* Exact pbrt-v4 MIPMap::Filter non-EWA level selection (factor of 2 * max derivative) */
         f32 width = 2.0f * f32_max(f32_max(c_fabsf(dst0.x), c_fabsf(dst0.y)),
                                    f32_max(c_fabsf(dst1.x), c_fabsf(dst1.y)));
-        f32 level = (f32)(mm->n_levels - 1) + c_log2f(f32_max(width, 1e-8f));
+        f32 level = (f32)(mm->n_levels - 1) + c_fast_log2f(f32_max(width, 1e-8f));
         if (level >= (f32)(mm->n_levels - 1)) {
             mipmap_fetch_texel(mm, mm->n_levels - 1, 0, 0, out);
             return;
@@ -1171,7 +1761,7 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, Vec2f st, Vec2f dst0, Vec2f 
         mipmap_bilerp_level(mm, 0, st, out);
         return;
     }
-    f32 lod = f32_max(0.0f, (f32)(mm->n_levels - 1) + c_log2f(minor_len));
+    f32 lod = f32_max(0.0f, (f32)(mm->n_levels - 1) + c_fast_log2f(minor_len));
     i32 i_lod = (i32)c_floorf(lod);
     if (i_lod >= mm->n_levels - 1) {
         mipmap_fetch_texel(mm, mm->n_levels - 1, 0, 0, out);

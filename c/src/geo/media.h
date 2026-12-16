@@ -263,6 +263,12 @@ SampledSpectrum pbrt_medium_tr_ratio(const PbrtMedium *m, Ray ray, f32 t_max,
  * zero callback overhead, affine index stepping, stack CNanoVdbAccessor reuse).
  * Returns true if handled (updates *io_Tr and optional *io_r_u in place; *io_r_l is invariant),
  * or false if caller should fall back to generic pbrt_sample_t_maj. */
+bool pbrt_medium_nvdb_ratio_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_max,
+                                             PbrtRNG *rng,
+                                             CNanoVdbAccessor *acc_d_cache,
+                                             SampledSpectrum *io_Tr,
+                                             SampledSpectrum *io_r_l,
+                                             SampledSpectrum *io_r_u);
 bool pbrt_medium_nvdb_ratio_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max,
                                          PbrtRNG *rng,
                                          SampledSpectrum *io_Tr,
@@ -273,6 +279,18 @@ bool pbrt_medium_nvdb_ratio_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max
  * non-emissive clouds and emissive blackbody temperature volumes).
  * Returns: -1 = not eligible (fallback), 0 = unscattered (*out_rl_scale),
  *           1 = scattered (*out_t, *out_rl_scale, *out_g), 2 = absorbed/terminated. */
+i32  pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_max,
+                                             f32 u_init, PbrtRNG *rng,
+                                             CNanoVdbAccessor *acc_d_cache,
+                                             CNanoVdbAccessor *acc_t_cache,
+                                             const SampledWavelengths *swl,
+                                             bool allow_emit,
+                                             SampledSpectrum beta,
+                                             f32 inv_ru_avg,
+                                             SampledSpectrum *io_L,
+                                             f32 *out_t,
+                                             f32 *out_rl_scale,
+                                             f32 *out_g);
 i32  pbrt_medium_nvdb_delta_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max,
                                          f32 u_init, PbrtRNG *rng,
                                          const SampledWavelengths *swl,

@@ -212,19 +212,21 @@ PBRT_INLINE f32 nvdb_read_tree_val(const CNanoVdbGrid *g, const u8 *p) {
 // ============================================================================
 
 PBRT_INLINE void nvdb_acc_init(NvdbAccessor *acc, const CNanoVdbGrid *g) {
-    acc->grid      = g;
-    acc->leaf_kx   = INT32_MAX;
-    acc->leaf_ky   = 0;
-    acc->leaf_kz   = 0;
-    acc->lower_kx  = INT32_MAX;
-    acc->lower_ky  = 0;
-    acc->lower_kz  = 0;
-    acc->upper_kx  = INT32_MAX;
-    acc->upper_ky  = 0;
-    acc->upper_kz  = 0;
-    acc->leaf_off  = 0;
-    acc->lower_off = 0;
-    acc->upper_off = 0;
+    acc->grid          = g;
+    acc->leaf_vals     = nullptr;
+    acc->leaf_kx       = INT32_MAX;
+    acc->leaf_ky       = 0;
+    acc->leaf_kz       = 0;
+    acc->lower_kx      = INT32_MAX;
+    acc->lower_ky      = 0;
+    acc->lower_kz      = 0;
+    acc->upper_kx      = INT32_MAX;
+    acc->upper_ky      = 0;
+    acc->upper_kz      = 0;
+    acc->leaf_off      = 0;
+    acc->lower_off     = 0;
+    acc->upper_off     = 0;
+    acc->is_float_grid = (g != nullptr && g->grid_type == NVDB_TYPE_FLOAT);
 }
 
 typedef struct {
@@ -321,11 +323,12 @@ static PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL NvdbLeafProbe nvdb_probe_leaf_s
     if (lf_signed < 672 || !nvdb_leaf_in_bounds(g, (usize)lf_signed))
         return (NvdbLeafProbe){0, g->background};
 
-    usize lf_off  = (usize)lf_signed;
-    acc->leaf_off = lf_off;
-    acc->leaf_kx  = lkx;
-    acc->leaf_ky  = lky;
-    acc->leaf_kz  = lkz;
+    usize lf_off   = (usize)lf_signed;
+    acc->leaf_off  = lf_off;
+    acc->leaf_vals = (g->grid_type == NVDB_TYPE_FLOAT) ? (const f32 *)(data + lf_off + 96) : nullptr;
+    acc->leaf_kx   = lkx;
+    acc->leaf_ky   = lky;
+    acc->leaf_kz   = lkz;
     return (NvdbLeafProbe){lf_off, 0.0f};
 }
 
@@ -934,6 +937,13 @@ static PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL f32 nvdb_sample_index_slow(
     return nvdb_lerp(vx0, vx1, ux);
 }
 
+PBRT_INLINE f32 nvdb_trilerp4(f32x4 v0, f32x4 v1, f32 ux, f32 uy, f32 uz) {
+    f32x4 c = __builtin_elementwise_fma((f32x4){ ux, ux, ux, ux }, v1 - v0, v0);
+    f32 d0 = c_fmaf(uy, c[2] - c[0], c[0]);
+    f32 d1 = c_fmaf(uy, c[3] - c[1], c[1]);
+    return c_fmaf(uz, d1 - d0, d0);
+}
+
 static f32 nvdb_sample_index_acc(NvdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
     const CNanoVdbGrid *g = acc->grid;
     f32 fx = c_floorf(ix), fy = c_floorf(iy), fz = c_floorf(iz);
@@ -945,38 +955,100 @@ static f32 nvdb_sample_index_acc(NvdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
     i32 ci = (i32)fx, cj = (i32)fy, ck = (i32)fz;
     u32 lx = (u32)ci & 7u, ly = (u32)cj & 7u, lz = (u32)ck & 7u;
 
-    // Hot single-leaf interior fast path for Float grids (67%+ of samples)
-    if (PBRT_LIKELY(g->grid_type == NVDB_TYPE_FLOAT && lx < 7u && ly < 7u && lz < 7u)) {
-        NvdbLeafProbe pr = nvdb_probe_leaf(acc, g, ci, cj, ck);
-        if (pr.leaf_off == 0)
-            return pr.const_val;
-        const u8 *vbase = g->data + pr.leaf_off + 96;
-        usize base = ((usize)lx << 6) | ((usize)ly << 3) | (usize)lz;
-        f32 v000 = rd_f32(vbase + (base + 0u) * 4u);
-        f32 v001 = rd_f32(vbase + (base + 1u) * 4u);
-        f32 v010 = rd_f32(vbase + (base + 8u) * 4u);
-        f32 v011 = rd_f32(vbase + (base + 9u) * 4u);
-        f32 v100 = rd_f32(vbase + (base + 64u) * 4u);
-        f32 v101 = rd_f32(vbase + (base + 65u) * 4u);
-        f32 v110 = rd_f32(vbase + (base + 72u) * 4u);
-        f32 v111 = rd_f32(vbase + (base + 73u) * 4u);
-
-        f32 c00 = nvdb_lerp(v000, v100, ux);
-        f32 c01 = nvdb_lerp(v001, v101, ux);
-        f32 c10 = nvdb_lerp(v010, v110, ux);
-        f32 c11 = nvdb_lerp(v011, v111, ux);
-        f32 d0  = nvdb_lerp(c00, c10, uy);
-        f32 d1  = nvdb_lerp(c01, c11, uy);
-        return nvdb_lerp(d0, d1, uz);
+    if (PBRT_LIKELY(g->grid_type == NVDB_TYPE_FLOAT)) {
+        u32 bx = (lx == 7u), by = (ly == 7u), bz = (lz == 7u);
+        u32 bsum = bx + by + bz;
+        if (PBRT_LIKELY(bsum == 0u)) {
+            NvdbLeafProbe pr = nvdb_probe_leaf(acc, g, ci, cj, ck);
+            if (pr.leaf_off == 0)
+                return pr.const_val;
+            const f32 *vp = (const f32 *)(g->data + pr.leaf_off + 96) +
+                            (((usize)lx << 6) | ((usize)ly << 3) | (usize)lz);
+            f32x4 v0 = { vp[0],  vp[1],  vp[8],  vp[9]  };
+            f32x4 v1 = { vp[64], vp[65], vp[72], vp[73] };
+            return nvdb_trilerp4(v0, v1, ux, uy, uz);
+        }
+        // Single-axis boundary fast path (~28.7% of samples): only 2 leaf probes instead of 8!
+        if (PBRT_LIKELY(bsum == 1u)) {
+            NvdbLeafProbe p0 = nvdb_probe_leaf(acc, g, ci, cj, ck);
+            const f32 *b0 = p0.leaf_off ? (const f32 *)(g->data + p0.leaf_off + 96) : nullptr;
+            if (bx) {
+                f32x4 v0;
+                if (b0) {
+                    const f32 *vp = b0 + ((7u << 6) | ((usize)ly << 3) | (usize)lz);
+                    v0 = (f32x4){ vp[0], vp[1], vp[8], vp[9] };
+                } else {
+                    v0 = (f32x4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
+                }
+                NvdbLeafProbe p1 = nvdb_probe_leaf(acc, g, ci + 1, cj, ck);
+                f32x4 v1;
+                if (p1.leaf_off) {
+                    const f32 *vp = (const f32 *)(g->data + p1.leaf_off + 96) +
+                                    (((usize)ly << 3) | (usize)lz);
+                    v1 = (f32x4){ vp[0], vp[1], vp[8], vp[9] };
+                } else {
+                    v1 = (f32x4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
+                }
+                return nvdb_trilerp4(v0, v1, ux, uy, uz);
+            } else if (by) {
+                f32x4 a0, a1; // [v000, v001, v100, v101] and [v010, v011, v110, v111]
+                if (b0) {
+                    const f32 *vp = b0 + (((usize)lx << 6) | (7u << 3) | (usize)lz);
+                    a0 = (f32x4){ vp[0], vp[1], vp[64], vp[65] };
+                } else {
+                    a0 = (f32x4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
+                }
+                NvdbLeafProbe p1 = nvdb_probe_leaf(acc, g, ci, cj + 1, ck);
+                if (p1.leaf_off) {
+                    const f32 *vp = (const f32 *)(g->data + p1.leaf_off + 96) +
+                                    (((usize)lx << 6) | (usize)lz);
+                    a1 = (f32x4){ vp[0], vp[1], vp[64], vp[65] };
+                } else {
+                    a1 = (f32x4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
+                }
+                f32x4 c = __builtin_elementwise_fma((f32x4){ uy, uy, uy, uy }, a1 - a0, a0);
+                f32 d0 = c_fmaf(ux, c[2] - c[0], c[0]);
+                f32 d1 = c_fmaf(ux, c[3] - c[1], c[1]);
+                return c_fmaf(uz, d1 - d0, d0);
+            } else {
+                // bz == 1: [v000, v010, v100, v110] and [v001, v011, v101, v111]
+                f32x4 a0, a1;
+                if (b0) {
+                    const f32 *vp = b0 + (((usize)lx << 6) | ((usize)ly << 3) | 7u);
+                    a0 = (f32x4){ vp[0], vp[8], vp[64], vp[72] };
+                } else {
+                    a0 = (f32x4){ p0.const_val, p0.const_val, p0.const_val, p0.const_val };
+                }
+                NvdbLeafProbe p1 = nvdb_probe_leaf(acc, g, ci, cj, ck + 1);
+                if (p1.leaf_off) {
+                    const f32 *vp = (const f32 *)(g->data + p1.leaf_off + 96) +
+                                    (((usize)lx << 6) | ((usize)ly << 3));
+                    a1 = (f32x4){ vp[0], vp[8], vp[64], vp[72] };
+                } else {
+                    a1 = (f32x4){ p1.const_val, p1.const_val, p1.const_val, p1.const_val };
+                }
+                f32x4 c = __builtin_elementwise_fma((f32x4){ uz, uz, uz, uz }, a1 - a0, a0);
+                f32 d0 = c_fmaf(uy, c[1] - c[0], c[0]);
+                f32 d1 = c_fmaf(uy, c[3] - c[2], c[2]);
+                return c_fmaf(ux, d1 - d0, d0);
+            }
+        }
     }
 
     return nvdb_sample_index_slow(acc, ci, cj, ck, ux, uy, uz);
 }
 
-f32 c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
+PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL f32
+c_nanovdb_sample_index_acc_miss(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
     if (PBRT_UNLIKELY(!acc || !acc->grid || !acc->grid->data))
         return 0.0f;
     return nvdb_sample_index_acc(acc, ix, iy, iz);
+}
+
+f32 c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
+    if (PBRT_UNLIKELY(!acc || !acc->grid || !acc->grid->data))
+        return 0.0f;
+    return c_nanovdb_sample_index_acc_fast(acc, ix, iy, iz);
 }
 
 f32 c_nanovdb_sample_world_acc(CNanoVdbAccessor *acc, const f32 pw[3]) {

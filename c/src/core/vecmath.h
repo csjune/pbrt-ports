@@ -231,24 +231,20 @@ PBRT_INLINE i32 pbrt_permutation_element(u32 i, u32 l, u32 p) {
     return (i32)((i + p) % l);
 }
 
-/* Exact pbrt-v4 FindInterval for sorted f32 array: returns index in [0, sz-2] */
+/* Exact pbrt-v4 FindInterval for sorted f32 array: branchless cmov, returns index in [0, sz-2] */
 PBRT_INLINE usize pbrt_find_interval_f32(usize sz, const f32 *arr, f32 val) {
-    isize size = (isize)sz - 2;
-    isize first = 1;
+    if (PBRT_UNLIKELY(sz < 2)) return 0;
+    usize size = sz - 2;
+    usize first = 1;
     while (size > 0) {
-        usize half = (usize)size >> 1;
-        usize mid = (usize)first + half;
-        if (arr[mid] <= val) {
-            first = (isize)mid + 1;
-            size -= (isize)half + 1;
-        } else {
-            size = (isize)half;
-        }
+        usize half = size >> 1;
+        usize mid = first + half;
+        bool pred = (arr[mid] <= val);
+        first = pred ? (mid + 1) : first;
+        size  = pred ? (size - (half + 1)) : half;
     }
-    isize res = first - 1;
-    if (res < 0) return 0;
-    if ((usize)res > sz - 2) return sz - 2;
-    return (usize)res;
+    usize res = first - 1;
+    return res > (sz - 2) ? (sz - 2) : res;
 }
 
 /* ============================================================================
@@ -613,10 +609,11 @@ PBRT_INLINE f32 pbrt_spherical_phi(Vec3f v) {
 
 PBRT_INLINE Vec3f pbrt_spherical_direction(f32 sin_theta, f32 cos_theta, f32 phi) {
     f32 s, c;
-    c_sincosf(phi, &s, &c);
+    c_fast_sincosf(phi, &s, &c);
+    f32 st = f32_clamp(sin_theta, -1.0f, 1.0f);
     return (Vec3f){
-        f32_clamp(sin_theta, -1.0f, 1.0f) * c,
-        f32_clamp(sin_theta, -1.0f, 1.0f) * s,
+        st * c,
+        st * s,
         f32_clamp(cos_theta, -1.0f, 1.0f)
     };
 }
@@ -919,9 +916,17 @@ PBRT_INLINE bool mat4_inverse(Mat4 a, Mat4 *out) {
             }
         }
     }
+    bool is_affine = (a.m[3][0] == 0.0f && a.m[3][1] == 0.0f &&
+                      a.m[3][2] == 0.0f && a.m[3][3] == 1.0f);
     for (i32 i = 0; i < 4; ++i)
         for (i32 j = 0; j < 4; ++j)
             out->m[i][j] = (f32)minv[i][j];
+    if (is_affine) {
+        out->m[3][0] = 0.0f;
+        out->m[3][1] = 0.0f;
+        out->m[3][2] = 0.0f;
+        out->m[3][3] = 1.0f;
+    }
     return true;
 }
 

@@ -11,15 +11,40 @@
  * 1. Freestanding SIMD Vector Helpers (f32x4 / f32x8, Zero glibc/immintrin)
  * ============================================================================ */
 
+typedef u8 u8x4 __attribute__((ext_vector_type(4), aligned(1)));
 typedef u8 u8x8 __attribute__((ext_vector_type(8), aligned(8)));
 
 PBRT_INLINE f32x4 v4_splat(f32 x) { return (f32x4){ x, x, x, x }; }
-PBRT_INLINE f32x4 v4_min(f32x4 a, f32x4 b) { return a < b ? a : b; }
-PBRT_INLINE f32x4 v4_max(f32x4 a, f32x4 b) { return a > b ? a : b; }
+PBRT_INLINE f32x4 v4_min(f32x4 a, f32x4 b) {
+#if defined(__SSE__)
+    return __builtin_ia32_minps(a, b);
+#else
+    return a < b ? a : b;
+#endif
+}
+PBRT_INLINE f32x4 v4_max(f32x4 a, f32x4 b) {
+#if defined(__SSE__)
+    return __builtin_ia32_maxps(a, b);
+#else
+    return a > b ? a : b;
+#endif
+}
 
 PBRT_INLINE f32x8 v8_splat(f32 x) { return (f32x8){ x, x, x, x, x, x, x, x }; }
-PBRT_INLINE f32x8 v8_min(f32x8 a, f32x8 b) { return a < b ? a : b; }
-PBRT_INLINE f32x8 v8_max(f32x8 a, f32x8 b) { return a > b ? a : b; }
+PBRT_INLINE f32x8 v8_min(f32x8 a, f32x8 b) {
+#if defined(__AVX2__) || defined(__AVX__)
+    return __builtin_ia32_minps256(a, b);
+#else
+    return a < b ? a : b;
+#endif
+}
+PBRT_INLINE f32x8 v8_max(f32x8 a, f32x8 b) {
+#if defined(__AVX2__) || defined(__AVX__)
+    return __builtin_ia32_maxps256(a, b);
+#else
+    return a > b ? a : b;
+#endif
+}
 PBRT_INLINE f32x8 v8_abs(f32x8 a) { return __builtin_elementwise_abs(a); }
 PBRT_INLINE f32x8 v8_fma(f32x8 a, f32x8 b, f32x8 c) { return __builtin_elementwise_fma(a, b, c); }
 
@@ -49,9 +74,9 @@ PBRT_INLINE f32x8 v8_diff_of_prod(f32x8 a, f32x8 b, f32x8 c, f32x8 d) {
     return dop + err;
 }
 
-PBRT_INLINE f32 decode_cwbvh_scale(i8 exp_val) {
-    /* exp_val == -127 => 0x00000000 => +0.0f; -126..127 => 2^exp_val */
-    return u32_to_f32((u32)((i32)exp_val + 127) << 23);
+PBRT_INLINE f32 decode_cwbvh_scale(u8 exp_biased) {
+    /* exp_biased == 0 => 0x00000000 => +0.0f; 1..254 => 2^(exp_biased - 127) */
+    return u32_to_f32((u32)exp_biased << 23);
 }
 
 /* ============================================================================
@@ -1315,7 +1340,7 @@ static void pack_cwbvh8_node(PbrtCWBVH8Node *dst, i32 out_slot,
         f64 ext  = (f64)hi - (f64)orig;
         dst->p[a] = orig;
         if (!(ext > 0.0) || !c_isfinite(ext)) {
-            dst->e[a] = -127; /* decodes to scale = 0.0f */
+            dst->e[a] = 0u; /* decodes to scale = 0.0f */
             for (i32 i = 0; i < out_slot; ++i) {
                 qmin_ptrs[a][i] = 0u;
                 qmax_ptrs[a][i] = 0u;
@@ -1324,15 +1349,15 @@ static void pack_cwbvh8_node(PbrtCWBVH8Node *dst, i32 out_slot,
             f32 s_min = (f32)(ext / 255.0);
             if (!(s_min > 0.0f)) s_min = FLT_MIN;
             u32 bits = f32_to_u32(s_min);
-            i32 exp_i = (i32)((bits >> 23) & 0xFFu) - 127;
-            if ((bits & 0x007FFFFFu) != 0u) ++exp_i;
-            exp_i = i32_clamp(exp_i, -126, 127);
-            f32 scale = decode_cwbvh_scale((i8)exp_i);
-            while (exp_i < 127 && (orig + 255.0f * scale < hi || c_fmaf(255.0f, scale, orig) < hi)) {
-                ++exp_i;
-                scale = decode_cwbvh_scale((i8)exp_i);
+            i32 exp_b = (i32)((bits >> 23) & 0xFFu);
+            if ((bits & 0x007FFFFFu) != 0u) ++exp_b;
+            exp_b = i32_clamp(exp_b, 1, 254);
+            f32 scale = decode_cwbvh_scale((u8)exp_b);
+            while (exp_b < 254 && (orig + 255.0f * scale < hi || c_fmaf(255.0f, scale, orig) < hi)) {
+                ++exp_b;
+                scale = decode_cwbvh_scale((u8)exp_b);
             }
-            dst->e[a] = (i8)exp_i;
+            dst->e[a] = (u8)exp_b;
             f64 inv_s = 1.0 / (f64)scale;
             for (i32 i = 0; i < out_slot; ++i) {
                 f32 cmin = v3_comp(child_bounds[i].pmin, a);
@@ -2645,32 +2670,41 @@ PBRT_NOINLINE PBRT_COLD static u32 eval_cwbvh8_node_slow(
 }
 
 PBRT_INLINE u32 eval_cwbvh8_node_fast(
-    const PbrtCWBVH8Node *node, Ray ray, Vec3f inv_d,
-    const u8 *nx, const u8 *fx, const u8 *ny, const u8 *fy, const u8 *nz, const u8 *fz,
+    const PbrtCWBVH8Node *node, f32x4 ray_o4, f32x4 inv_d4,
+    usize off_nx, usize off_fx, usize off_ny, usize off_fy, usize off_nz, usize off_fz,
     f32 cur_tmax, f32x8 *out_tmin) {
 
-    f32 sx = decode_cwbvh_scale(node->e[0]);
-    f32 sy = decode_cwbvh_scale(node->e[1]);
-    f32 sz = decode_cwbvh_scale(node->e[2]);
+    const u8 *nb = (const u8 *)node;
+    /* SIMD decode of origin p[0..2] and biased exponents e[0..2] in XMM (zero GPR->XMM crossings) */
+    f32x4 p4;
+    __builtin_memcpy(&p4, node->p, 16);
+    f32x4 orig4 = (p4 - ray_o4) * inv_d4;
 
-    f32x8 orig_x = v8_splat((node->p[0] - ray.o.x) * inv_d.x);
-    f32x8 scl_x  = v8_splat(sx * inv_d.x);
-    f32x8 t0x = v8_fma(v8_load_q8(nx), scl_x, orig_x);
-    f32x8 t1x = v8_fma(v8_load_q8(fx), scl_x, orig_x);
+    u8x4 eb;
+    __builtin_memcpy(&eb, node->e, 4);
+    u32x4 eu = __builtin_convertvector(eb, u32x4) << 23u;
+    f32x4 scale4;
+    __builtin_memcpy(&scale4, &eu, 16);
+    f32x4 scl4 = scale4 * inv_d4;
+
+    f32x8 orig_x = v8_splat(orig4[0]);
+    f32x8 scl_x  = v8_splat(scl4[0]);
+    f32x8 t0x = v8_fma(v8_load_q8(nb + off_nx), scl_x, orig_x);
+    f32x8 t1x = v8_fma(v8_load_q8(nb + off_fx), scl_x, orig_x);
     f32x8 t_min = v8_max(t0x, v8_splat(0.0f));
     f32x8 t_max = t1x;
 
-    f32x8 orig_y = v8_splat((node->p[1] - ray.o.y) * inv_d.y);
-    f32x8 scl_y  = v8_splat(sy * inv_d.y);
-    f32x8 t0y = v8_fma(v8_load_q8(ny), scl_y, orig_y);
-    f32x8 t1y = v8_fma(v8_load_q8(fy), scl_y, orig_y);
+    f32x8 orig_y = v8_splat(orig4[1]);
+    f32x8 scl_y  = v8_splat(scl4[1]);
+    f32x8 t0y = v8_fma(v8_load_q8(nb + off_ny), scl_y, orig_y);
+    f32x8 t1y = v8_fma(v8_load_q8(nb + off_fy), scl_y, orig_y);
     t_min = v8_max(t0y, t_min);
     t_max = v8_min(t1y, t_max);
 
-    f32x8 orig_z = v8_splat((node->p[2] - ray.o.z) * inv_d.z);
-    f32x8 scl_z  = v8_splat(sz * inv_d.z);
-    f32x8 t0z = v8_fma(v8_load_q8(nz), scl_z, orig_z);
-    f32x8 t1z = v8_fma(v8_load_q8(fz), scl_z, orig_z);
+    f32x8 orig_z = v8_splat(orig4[2]);
+    f32x8 scl_z  = v8_splat(scl4[2]);
+    f32x8 t0z = v8_fma(v8_load_q8(nb + off_nz), scl_z, orig_z);
+    f32x8 t1z = v8_fma(v8_load_q8(nb + off_fz), scl_z, orig_z);
     t_min = v8_max(t0z, t_min);
     t_max = v8_min(t1z, t_max);
 
@@ -2724,23 +2758,27 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
                                    SurfaceInteraction *out_si) {
     const PbrtShapeGroup *g = &bvh->groups[ref.group_id];
     f32 th = 0.0f;
-    SurfaceInteraction tmp_si;
-    SurfaceInteraction *si_dst = out_si ? &tmp_si : nullptr;
 
     switch (g->shape_kind) {
     case PBRT_SHAPE_SPHERE:
-        if (!pbrt_sphere_intersect(&bvh->spheres[g->shape_id], ray, *cur_tmax,
-                                   alpha_fn, alpha_ctx, g->alpha_tex_id, alpha_u, si_dst, &th))
-            return false;
+        if ((g->flags & 1u) && g->alpha_tex_id < 0) {
+            if (!pbrt_sphere_intersect_interface(&bvh->spheres[g->shape_id], ray, *cur_tmax,
+                                                 out_si, &th))
+                return false;
+        } else {
+            if (!pbrt_sphere_intersect(&bvh->spheres[g->shape_id], ray, *cur_tmax,
+                                       alpha_fn, alpha_ctx, g->alpha_tex_id, alpha_u, out_si, &th))
+                return false;
+        }
         break;
     case PBRT_SHAPE_CYLINDER:
         if (!pbrt_cylinder_intersect(&bvh->cylinders[g->shape_id], ray, *cur_tmax,
-                                     alpha_fn, alpha_ctx, g->alpha_tex_id, alpha_u, si_dst, &th))
+                                     alpha_fn, alpha_ctx, g->alpha_tex_id, alpha_u, out_si, &th))
             return false;
         break;
     case PBRT_SHAPE_DISK:
         if (!pbrt_disk_intersect(&bvh->disks[g->shape_id], ray, *cur_tmax,
-                                 alpha_fn, alpha_ctx, g->alpha_tex_id, alpha_u, si_dst, &th))
+                                 alpha_fn, alpha_ctx, g->alpha_tex_id, alpha_u, out_si, &th))
             return false;
         break;
     case PBRT_SHAPE_TRIANGLE: {
@@ -2759,8 +2797,8 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
                 return false;
         }
         th = hit.t;
-        if (si_dst)
-            pbrt_triangle_interaction_from_hit(mesh, (i32)ref.prim_id, hit, ray.time, v3_neg(ray.d), si_dst);
+        if (out_si)
+            pbrt_triangle_interaction_from_hit(mesh, (i32)ref.prim_id, hit, ray.time, v3_neg(ray.d), out_si);
         break;
     }
     case PBRT_SHAPE_BLP: {
@@ -2781,8 +2819,8 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
                     continue;
             }
             th = hits[k].t;
-            if (si_dst)
-                pbrt_blp_interaction_from_hit(mesh, (i32)ref.prim_id, hits[k].uv, ray.time, v3_neg(ray.d), si_dst);
+            if (out_si)
+                pbrt_blp_interaction_from_hit(mesh, (i32)ref.prim_id, hits[k].uv, ray.time, v3_neg(ray.d), out_si);
             ok = true;
             break;
         }
@@ -2802,11 +2840,11 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
         PbrtCurveHit ch;
         if (!pbrt_hot_curve_intersect_raw(hc, rib, g->alpha_tex_id, ray.o, rdir, rl, inv_rl,
                                           *cur_tmax, alpha_fn, alpha_ctx, ray, alpha_u,
-                                          si_dst ? &ch : nullptr))
+                                          out_si ? &ch : nullptr))
             return false;
-        th = si_dst ? ch.t : *cur_tmax;
-        if (si_dst)
-            pbrt_hot_curve_fill_si(hc, &ch, ray, si_dst);
+        th = out_si ? ch.t : *cur_tmax;
+        if (out_si)
+            pbrt_hot_curve_fill_si(hc, &ch, ray, out_si);
         break;
     }
     case PBRT_SHAPE_INSTANCE: {
@@ -2843,10 +2881,8 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
     }
 
     *cur_tmax = th;
-    if (out_si) {
-        apply_group_meta(&tmp_si, g, ref.prim_id);
-        *out_si = tmp_si;
-    }
+    if (out_si)
+        apply_group_meta(out_si, g, ref.prim_id);
     return true;
 }
 
@@ -2897,6 +2933,14 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
     Vec3f inv_d = vec3(1.0f / ray.d.x, 1.0f / ray.d.y, 1.0f / ray.d.z);
     bool neg_x = inv_d.x < 0.0f, neg_y = inv_d.y < 0.0f, neg_z = inv_d.z < 0.0f;
     bool use_fast_slab = (c_fabsf(inv_d.x) < 1e18f && c_fabsf(inv_d.y) < 1e18f && c_fabsf(inv_d.z) < 1e18f);
+    f32x4 ray_o4 = { ray.o.x, ray.o.y, ray.o.z, 0.0f };
+    f32x4 inv_d4 = { inv_d.x, inv_d.y, inv_d.z, 0.0f };
+    usize off_nx = neg_x ? offsetof(PbrtCWBVH8Node, qmax_x) : offsetof(PbrtCWBVH8Node, qmin_x);
+    usize off_fx = neg_x ? offsetof(PbrtCWBVH8Node, qmin_x) : offsetof(PbrtCWBVH8Node, qmax_x);
+    usize off_ny = neg_y ? offsetof(PbrtCWBVH8Node, qmax_y) : offsetof(PbrtCWBVH8Node, qmin_y);
+    usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, qmin_y) : offsetof(PbrtCWBVH8Node, qmax_y);
+    usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, qmax_z) : offsetof(PbrtCWBVH8Node, qmin_z);
+    usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, qmin_z) : offsetof(PbrtCWBVH8Node, qmax_z);
 
     RayTriPrecomp tri_precomp;
     if (bvh->has_tri8)
@@ -2926,17 +2970,17 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
     u8  best_kind = HIT_NONE;
     f32 cur_tmax  = t_max;
 
-    PbrtTriHit   best_tri = {0};
+    PbrtTriHit   best_tri;
     u32          best_tri_blk = 0;
     i32          best_tri_lane = 0;
     u32          best_alpha_group = 0;
     u32          best_alpha_tri = 0;
-    PbrtCurveHit best_curve = {0};
+    PbrtCurveHit best_curve;
     u32          best_curve_idx = 0;
-    PbrtBLPHit   best_blp = {0};
+    PbrtBLPHit   best_blp;
     u32          best_blp_idx = 0;
     u32          best_inst_idx = 0;
-    SurfaceInteraction best_si = {0};
+    SurfaceInteraction best_si;
 
     u32 cur_idx  = 0u;
     u8  cur_kind = PBRT_LEAF_INTERIOR;
@@ -2949,10 +2993,8 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
             u32 hit_mask;
             if (PBRT_LIKELY(use_fast_slab)) {
                 hit_mask = eval_cwbvh8_node_fast(
-                    node, ray, inv_d,
-                    neg_x ? node->qmax_x : node->qmin_x, neg_x ? node->qmin_x : node->qmax_x,
-                    neg_y ? node->qmax_y : node->qmin_y, neg_y ? node->qmin_y : node->qmax_y,
-                    neg_z ? node->qmax_z : node->qmin_z, neg_z ? node->qmin_z : node->qmax_z,
+                    node, ray_o4, inv_d4,
+                    off_nx, off_fx, off_ny, off_fy, off_nz, off_fz,
                     cur_tmax, &tmin_v);
             } else {
                 hit_mask = eval_cwbvh8_node_slow(node, ray, cur_tmax, &tmin_v);
@@ -3140,7 +3182,7 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
                 for (u32 i = 0; i < ml->count; ++i) {
                     if (intersect_generic_prim(bvh, bvh->generic_refs[ml->first + i], ray,
                                                &cur_tmax, alpha_fn, alpha_ctx, alpha_u,
-                                               out_si ? &best_si : nullptr)) {
+                                               out_si)) {
                         best_kind = HIT_GENERIC;
                     }
                 }
@@ -3218,7 +3260,7 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
         break;
     }
     case HIT_GENERIC:
-        *out_si = best_si;
+        /* Already populated directly into *out_si by intersect_generic_prim */
         break;
     default:
         break;
@@ -3235,6 +3277,14 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
     Vec3f inv_d = vec3(1.0f / ray.d.x, 1.0f / ray.d.y, 1.0f / ray.d.z);
     bool neg_x = inv_d.x < 0.0f, neg_y = inv_d.y < 0.0f, neg_z = inv_d.z < 0.0f;
     bool use_fast_slab = (c_fabsf(inv_d.x) < 1e18f && c_fabsf(inv_d.y) < 1e18f && c_fabsf(inv_d.z) < 1e18f);
+    f32x4 ray_o4 = { ray.o.x, ray.o.y, ray.o.z, 0.0f };
+    f32x4 inv_d4 = { inv_d.x, inv_d.y, inv_d.z, 0.0f };
+    usize off_nx = neg_x ? offsetof(PbrtCWBVH8Node, qmax_x) : offsetof(PbrtCWBVH8Node, qmin_x);
+    usize off_fx = neg_x ? offsetof(PbrtCWBVH8Node, qmin_x) : offsetof(PbrtCWBVH8Node, qmax_x);
+    usize off_ny = neg_y ? offsetof(PbrtCWBVH8Node, qmax_y) : offsetof(PbrtCWBVH8Node, qmin_y);
+    usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, qmin_y) : offsetof(PbrtCWBVH8Node, qmax_y);
+    usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, qmax_z) : offsetof(PbrtCWBVH8Node, qmin_z);
+    usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, qmin_z) : offsetof(PbrtCWBVH8Node, qmax_z);
 
     RayTriPrecomp tri_precomp;
     if (bvh->has_tri8)
@@ -3267,10 +3317,8 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
             u32 hit_mask;
             if (PBRT_LIKELY(use_fast_slab)) {
                 hit_mask = eval_cwbvh8_node_fast(
-                    node, ray, inv_d,
-                    neg_x ? node->qmax_x : node->qmin_x, neg_x ? node->qmin_x : node->qmax_x,
-                    neg_y ? node->qmax_y : node->qmin_y, neg_y ? node->qmin_y : node->qmax_y,
-                    neg_z ? node->qmax_z : node->qmin_z, neg_z ? node->qmin_z : node->qmax_z,
+                    node, ray_o4, inv_d4,
+                    off_nx, off_fx, off_ny, off_fy, off_nz, off_fz,
                     t_max, nullptr);
             } else {
                 hit_mask = eval_cwbvh8_node_slow(node, ray, t_max, nullptr);

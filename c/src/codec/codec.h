@@ -70,10 +70,13 @@ void c_image_free(CImage *img);
 
 // Auto-dispatch by extension / magic bytes (PNG, EXR, PFM, QOI, TGA, HDR)
 bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out);
+// Compact reader for MIPMap loading: keeps 8-bit PNGs in pixels_u8 (zero f32 expansion)
+bool c_image_read_compact(const char *path, CImgEncoding enc, f32 gamma, CImage *out);
 bool c_image_write(const char *path, const CImage *img);
 
 // Format-specific readers & writers
 bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out);
+bool c_png_read_mem_u8(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out);
 bool c_png_write(const char *path, const CImage *img);
 bool c_pfm_read_mem(const u8 *data, usize len, CImage *out);
 bool c_pfm_write(const char *path, const CImage *img);
@@ -135,12 +138,14 @@ typedef struct CNanoVdbGrid CNanoVdbGrid;
 // Stack/thread-local 3-level ReadAccessor cache (reuse across ray-marching steps)
 typedef struct CNanoVdbAccessor {
     const CNanoVdbGrid *grid;
+    const f32          *leaf_vals; // direct pointer to cached Float leaf's 512 voxels (nullptr if non-float/uncached)
     i32   leaf_kx, leaf_ky, leaf_kz;
     i32   lower_kx, lower_ky, lower_kz;
     i32   upper_kx, upper_ky, upper_kz;
     usize leaf_off;
     usize lower_off;
     usize upper_off;
+    bool  is_float_grid;
 } CNanoVdbAccessor;
 
 CNanoVdbGrid *c_nanovdb_load(const char *path, const char *grid_name);
@@ -154,6 +159,31 @@ f32           c_nanovdb_sample_world(const CNanoVdbGrid *g, const f32 pw[3]);
 f32           c_nanovdb_sample_world_acc(CNanoVdbAccessor *acc, const f32 pw[3]);
 f32           c_nanovdb_sample_index(const CNanoVdbGrid *g, f32 ix, f32 iy, f32 iz);
 f32           c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz);
+PBRT_COLD PBRT_NOINLINE PBRT_PRESERVE_ALL f32
+              c_nanovdb_sample_index_acc_miss(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz);
+
+// Ultra-hot inline Float single-leaf SIMD4 trilinear fast path (~67% of volume lookups)
+PBRT_INLINE f32 c_nanovdb_sample_index_acc_fast(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz) {
+    f32 fx = __builtin_floorf(ix);
+    f32 fy = __builtin_floorf(iy);
+    f32 fz = __builtin_floorf(iz);
+    i32 ci = (i32)fx, cj = (i32)fy, ck = (i32)fz;
+    u32 lx = (u32)ci & 7u, ly = (u32)cj & 7u, lz = (u32)ck & 7u;
+    i32 lkx = ci & ~7, lky = cj & ~7, lkz = ck & ~7;
+    if (PBRT_LIKELY(acc->leaf_vals != nullptr &&
+                    ((((lx + 1u) | (ly + 1u) | (lz + 1u)) & 8u) == 0u) &&
+                    (((lkx ^ acc->leaf_kx) | (lky ^ acc->leaf_ky) | (lkz ^ acc->leaf_kz)) == 0))) {
+        const f32 *vp = acc->leaf_vals + (((usize)lx << 6) | ((usize)ly << 3) | (usize)lz);
+        f32x4 v0 = { vp[0],  vp[1],  vp[8],  vp[9]  };
+        f32x4 v1 = { vp[64], vp[65], vp[72], vp[73] };
+        f32 ux = ix - fx, uy = iy - fy, uz = iz - fz;
+        f32x4 c = __builtin_elementwise_fma((f32x4){ ux, ux, ux, ux }, v1 - v0, v0);
+        f32 d0 = __builtin_fmaf(uy, c[2] - c[0], c[0]);
+        f32 d1 = __builtin_fmaf(uy, c[3] - c[1], c[1]);
+        return __builtin_fmaf(uz, d1 - d0, d0);
+    }
+    return c_nanovdb_sample_index_acc_miss(acc, ix, iy, iz);
+}
 f32           c_nanovdb_get_voxel(const CNanoVdbGrid *g, i32 ix, i32 iy, i32 iz);
 f32           c_nanovdb_max_value(const CNanoVdbGrid *g);
 

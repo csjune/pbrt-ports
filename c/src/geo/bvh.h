@@ -33,7 +33,8 @@ typedef struct PbrtShapeGroup {
     i32           alpha_tex_id;
     u32           shape_id;   /* Mesh / analytic shape / instance index (0 for curves) */
     PbrtShapeKind shape_kind;
-    u8            _pad[3];
+    u8            flags;      /* bit 0 = pure interface (no material/area_light/alpha) */
+    u8            _pad[2];
 } PbrtShapeGroup;
 static_assert(sizeof(PbrtShapeGroup) == 28, "PbrtShapeGroup must be 28 bytes");
 
@@ -65,26 +66,29 @@ typedef enum : u8 {
 
 /*
  * 128-byte (2-cache-line) conservatively quantized 8-wide CWBVH8 node:
- *   - Cache line 0 (bytes 0..63): origin p[3], shared i8 power-of-2 exponents e[3],
- *     internal bitmask imask, contiguous child/prim bases, meta[8], qmin_x/y/z, qmax_x.
- *   - Cache line 1 (bytes 64..127): qmax_y/z, direct leaf_idx[8], leaf_kind[8], valid_mask.
+ *   - Cache line 0 (bytes 0..63): 100% of AABB slab test data — origin p[3],
+ *     biased u8 power-of-2 exponents e[3], valid_mask, and all 6 quantized bound arrays.
+ *     Misses touch ONLY 1 cache line!
+ *   - Cache line 1 (bytes 64..127): hit-only dispatch metadata (leaf_idx, leaf_kind, meta, etc.).
  */
 typedef struct PbrtCWBVH8Node {
+    /* Cache line 0 (bytes 0..63) */
     alignas(64) f32 p[3];   /*  0..11: quantized AABB origin (pmin) */
-    i8  e[3];               /* 12..14: shared power-of-2 exponents (-127 => scale 0.0f) */
-    u8  imask;              /* 15:     bitmask of internal child slots */
-    u32 base_index_child;   /* 16..19: base index of contiguous internal children in nodes[] */
-    u32 base_index_prim;    /* 20..23: base index of contiguous leaf descriptors */
-    u8  meta[8];            /* 24..31: internal = 0x20|rank (0..7); leaf = inline count (1..255) */
-    u8  qmin_x[8];          /* 32..39 */
-    u8  qmin_y[8];          /* 40..47 */
+    u8  e[3];               /* 12..14: biased power-of-2 exponents (0 => 0.0f; b => 2^(b-127)) */
+    u8  valid_mask;         /* 15:     8-bit bitmask of non-empty slots (internal | leaf) */
+    u8  qmin_x[8];          /* 16..23 */
+    u8  qmax_x[8];          /* 24..31 */
+    u8  qmin_y[8];          /* 32..39 */
+    u8  qmax_y[8];          /* 40..47 */
     u8  qmin_z[8];          /* 48..55 */
-    u8  qmax_x[8];          /* 56..63 */
-    u8  qmax_y[8];          /* 64..71 */
-    u8  qmax_z[8];          /* 72..79 */
-    u32 leaf_idx[8];        /* 80..111: child node idx (internal) or leaf block/item idx */
-    u8  leaf_kind[8];       /* 112..119: PbrtBVHLeafKind */
-    u8  valid_mask;         /* 120: 8-bit bitmask of non-empty slots (internal | leaf) */
+    u8  qmax_z[8];          /* 56..63 */
+    /* Cache line 1 (bytes 64..127) */
+    u32 leaf_idx[8];        /* 64..95:  child node idx (internal) or leaf block/item idx */
+    u8  leaf_kind[8];       /* 96..103: PbrtBVHLeafKind */
+    u8  meta[8];            /* 104..111: internal = 0x20|rank (0..7); leaf = inline count (1..255) */
+    u32 base_index_child;   /* 112..115: base index of contiguous internal children in nodes[] */
+    u32 base_index_prim;    /* 116..119: base index of contiguous leaf descriptors */
+    u8  imask;              /* 120:     bitmask of internal child slots */
     u8  _pad[7];            /* 121..127 */
 } PbrtCWBVH8Node;
 static_assert(sizeof(PbrtCWBVH8Node) == 128, "PbrtCWBVH8Node must be 128 bytes");

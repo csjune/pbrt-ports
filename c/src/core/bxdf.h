@@ -37,7 +37,72 @@ PBRT_INLINE bool pbrt_refract(Vec3f wi, Vec3f n, f32 eta, f32 *etap_out, Vec3f *
     return true;
 }
 
-f32             pbrt_fr_dielectric(f32 cos_theta_i, f32 eta);
+PBRT_INLINE f32 pbrt_fr_dielectric_inv(f32 cos_theta_i, f32 eta, f32 inv_eta_in) {
+    cos_theta_i = f32_clamp(cos_theta_i, -1.0f, 1.0f);
+    f32 inv_eta;
+    if (cos_theta_i < 0.0f) {
+        inv_eta = eta;
+        eta = inv_eta_in;
+        cos_theta_i = -cos_theta_i;
+    } else {
+        inv_eta = inv_eta_in;
+    }
+    f32 sin2_i = 1.0f - cos_theta_i * cos_theta_i;
+    f32 sin2_t = sin2_i * (inv_eta * inv_eta);
+    if (sin2_t >= 1.0f) return 1.0f;
+    f32 cos_t = c_safe_sqrtf(1.0f - sin2_t);
+
+    f32 ec = eta * cos_theta_i;
+    f32 et = eta * cos_t;
+    f32 d_parl = ec + cos_t;
+    f32 d_perp = cos_theta_i + et;
+    f32 inv_d  = 1.0f / (d_parl * d_perp);
+    f32 r_parl = (ec - cos_t) * (d_perp * inv_d);
+    f32 r_perp = (cos_theta_i - et) * (d_parl * inv_d);
+    return 0.5f * (r_parl * r_parl + r_perp * r_perp);
+}
+
+PBRT_INLINE f32 pbrt_fr_dielectric(f32 cos_theta_i, f32 eta) {
+    return pbrt_fr_dielectric_inv(cos_theta_i, eta, 1.0f / eta);
+}
+
+/* Fused dielectric Fresnel + Snell parameters (zero 1/eta div when inv_eta_in is precomputed) */
+PBRT_INLINE f32 pbrt_fr_dielectric_snell(f32 cos_theta_i, f32 eta, f32 inv_eta_in,
+                                         f32 *out_etap, f32 *out_inv_etap,
+                                         f32 *out_cos_i, f32 *out_cos_t, bool *out_tir) {
+    cos_theta_i = f32_clamp(cos_theta_i, -1.0f, 1.0f);
+    f32 inv_eta;
+    if (cos_theta_i < 0.0f) {
+        inv_eta = eta;
+        eta = inv_eta_in;
+        cos_theta_i = -cos_theta_i;
+    } else {
+        inv_eta = inv_eta_in;
+    }
+    *out_etap     = eta;
+    *out_inv_etap = inv_eta;
+    *out_cos_i    = cos_theta_i;
+    f32 sin2_i = 1.0f - cos_theta_i * cos_theta_i;
+    f32 sin2_t = sin2_i * (inv_eta * inv_eta);
+    if (sin2_t >= 1.0f) {
+        *out_cos_t = 0.0f;
+        *out_tir   = true;
+        return 1.0f;
+    }
+    f32 cos_t = c_safe_sqrtf(1.0f - sin2_t);
+    *out_cos_t = cos_t;
+    *out_tir   = false;
+
+    f32 ec = eta * cos_theta_i;
+    f32 et = eta * cos_t;
+    f32 d_parl = ec + cos_t;
+    f32 d_perp = cos_theta_i + et;
+    f32 inv_d  = 1.0f / (d_parl * d_perp);
+    f32 r_parl = (ec - cos_t) * (d_perp * inv_d);
+    f32 r_perp = (cos_theta_i - et) * (d_parl * inv_d);
+    return 0.5f * (r_parl * r_parl + r_perp * r_perp);
+}
+
 f32             pbrt_fr_complex_scalar(f32 cos_theta_i, f32 eta, f32 k);
 SampledSpectrum pbrt_fr_complex(f32 cos_theta_i, SampledSpectrum eta, SampledSpectrum k);
 f32             pbrt_fresnel_moment1(f32 eta);
@@ -53,6 +118,10 @@ PBRT_INLINE f32 tr_roughness_to_alpha(f32 roughness) {
 }
 
 PBRT_INLINE TrowbridgeReitz tr_make(f32 alpha_x, f32 alpha_y) {
+    if (f32_max(alpha_x, alpha_y) >= 1e-3f) {
+        alpha_x = f32_max(alpha_x, 1e-4f);
+        alpha_y = f32_max(alpha_y, 1e-4f);
+    }
     return (TrowbridgeReitz){ alpha_x, alpha_y };
 }
 
@@ -67,20 +136,28 @@ PBRT_INLINE void tr_regularize(TrowbridgeReitz *tr) {
 }
 
 PBRT_INLINE f32 tr_D(TrowbridgeReitz tr, Vec3f wm) {
-    f32 tan2 = pbrt_tan2_theta(wm);
-    if (c_isinff(tan2)) return 0.0f;
-    f32 cos4 = f32_sqr(pbrt_cos2_theta(wm));
+    f32 cos2 = wm.z * wm.z;
+    f32 cos4 = cos2 * cos2;
     if (cos4 < 1e-16f) return 0.0f;
-    f32 e = tan2 * (f32_sqr(pbrt_cos_phi(wm) / tr.alpha_x) +
-                    f32_sqr(pbrt_sin_phi(wm) / tr.alpha_y));
-    return 1.0f / (PBRT_PI * tr.alpha_x * tr.alpha_y * cos4 * f32_sqr(1.0f + e));
+    if (PBRT_LIKELY(tr.alpha_x == tr.alpha_y)) {
+        f32 a2 = tr.alpha_x * tr.alpha_x;
+        f32 s  = a2 * cos2 + (wm.x * wm.x + wm.y * wm.y);
+        return a2 / (PBRT_PI * s * s);
+    }
+    f32 tx = wm.x / tr.alpha_x;
+    f32 ty = wm.y / tr.alpha_y;
+    f32 term = cos2 + tx * tx + ty * ty;
+    return 1.0f / (PBRT_PI * tr.alpha_x * tr.alpha_y * term * term);
 }
 
 PBRT_INLINE f32 tr_lambda(TrowbridgeReitz tr, Vec3f w) {
-    f32 tan2 = pbrt_tan2_theta(w);
-    if (c_isinff(tan2)) return 0.0f;
-    f32 alpha2 = f32_sqr(pbrt_cos_phi(w) * tr.alpha_x) + f32_sqr(pbrt_sin_phi(w) * tr.alpha_y);
-    return (c_sqrtf(1.0f + alpha2 * tan2) - 1.0f) * 0.5f;
+    f32 cos2 = w.z * w.z;
+    if (cos2 == 0.0f) return 0.0f;
+    f32 wx = w.x * tr.alpha_x;
+    f32 wy = w.y * tr.alpha_y;
+    f32 a2t2 = (wx * wx + wy * wy) / cos2;
+    if (c_isinff(a2t2)) return 0.0f;
+    return (c_sqrtf(1.0f + a2t2) - 1.0f) * 0.5f;
 }
 
 PBRT_INLINE f32 tr_G1(TrowbridgeReitz tr, Vec3f w) {
@@ -103,9 +180,17 @@ PBRT_INLINE Vec3f tr_sample_wm(TrowbridgeReitz tr, Vec3f w, Vec2f u) {
     Vec3f wh = v3_norm((Vec3f){ tr.alpha_x * w.x, tr.alpha_y * w.y, w.z });
     if (wh.z < 0.0f) wh = v3_neg(wh);
 
-    Vec3f t1 = (wh.z < 0.99999f) ? v3_norm(v3_cross((Vec3f){ 0.0f, 0.0f, 1.0f }, wh))
-                                 : (Vec3f){ 1.0f, 0.0f, 0.0f };
-    Vec3f t2 = v3_cross(wh, t1);
+    /* Fast Heitz (2018) VNDF preserving exact pbrt-v4 sample correlation & FLIP parity */
+    Vec3f t1, t2;
+    if (PBRT_LIKELY(wh.z < 0.99999f)) {
+        f32 r = c_sqrtf(wh.x * wh.x + wh.y * wh.y);
+        f32 inv_r = 1.0f / r;
+        t1 = (Vec3f){ -wh.y * inv_r, wh.x * inv_r, 0.0f };
+        t2 = (Vec3f){ -wh.z * t1.y, wh.z * t1.x, r };
+    } else {
+        t1 = (Vec3f){ 1.0f, 0.0f, 0.0f };
+        t2 = (Vec3f){ 0.0f, wh.z, -wh.y };
+    }
 
     Vec2f p = pbrt_sample_uniform_disk_polar(u);
     f32 h = c_sqrtf(f32_max(0.0f, 1.0f - p.x * p.x));
@@ -223,6 +308,7 @@ typedef struct HairBxDFData {
 typedef struct LayeredBxDFData {
     TrowbridgeReitz top_tr;
     f32             top_eta;
+    f32             top_inv_eta;
     /* Bottom: Diffuse (R) or Conductor (bottom_tr, eta, k) */
     TrowbridgeReitz bottom_tr;
     SampledSpectrum bottom_r_or_eta;
@@ -255,6 +341,7 @@ typedef struct PbrtBxDF {
         struct {
             TrowbridgeReitz tr;
             f32             eta;
+            f32             inv_eta;
             bool            is_dispersive;
         } dielectric;
         struct {

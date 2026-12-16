@@ -950,7 +950,7 @@ bool c_hdr_read_mem(const u8 *data, usize len, CImage *out) {
 // Unified Auto-Dispatcher: c_image_read / c_image_write
 // ============================================================================
 
-bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
+static bool image_read_impl(const char *path, CImgEncoding enc, f32 gamma, bool compact, CImage *out) {
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
@@ -970,7 +970,8 @@ bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
     // Dispatch by magic bytes first
     if (sz >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
         data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) {
-        ok = c_png_read_mem(data, sz, enc, gamma, out);
+        ok = compact ? c_png_read_mem_u8(data, sz, enc, gamma, out)
+                     : c_png_read_mem(data, sz, enc, gamma, out);
     } else if (sz >= 4 && data[0] == 0x76 && data[1] == 0x2F && data[2] == 0x31 && data[3] == 0x01) {
         ok = c_exr_read_mem(data, sz, out);
     } else if (sz >= 4 && memcmp(data, "qoif", 4) == 0) {
@@ -983,7 +984,8 @@ bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
     } else if (ends_with_ci(path, ".tga")) {
         ok = c_tga_read_mem(data, sz, enc, out);
     } else if (ends_with_ci(path, ".png")) {
-        ok = c_png_read_mem(data, sz, enc, gamma, out);
+        ok = compact ? c_png_read_mem_u8(data, sz, enc, gamma, out)
+                     : c_png_read_mem(data, sz, enc, gamma, out);
     } else if (ends_with_ci(path, ".exr")) {
         ok = c_exr_read_mem(data, sz, out);
     } else if (ends_with_ci(path, ".pfm")) {
@@ -999,6 +1001,14 @@ bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
 
     sys_munmap_file(data, sz, is_mmap);
     return ok;
+}
+
+bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
+    return image_read_impl(path, enc, gamma, false, out);
+}
+
+bool c_image_read_compact(const char *path, CImgEncoding enc, f32 gamma, CImage *out) {
+    return image_read_impl(path, enc, gamma, true, out);
 }
 
 bool c_image_write(const char *path, const CImage *img) {

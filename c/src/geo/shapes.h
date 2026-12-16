@@ -219,10 +219,14 @@ f32             pbrt_blp_pdf_from_ctx(const PbrtBilinearPatchMesh *mesh, i32 pat
 typedef struct PbrtSphere {
     Transform render_from_obj;
     f32       radius;
+    f32       inv_radius;
     f32       z_min, z_max;
     f32       theta_z_min, theta_z_max;
     f32       phi_max; /* radians */
     bool      reverse_orientation;
+    bool      is_full_sphere;
+    bool      is_identity;
+    bool      is_translate_only;
 } PbrtSphere;
 
 typedef struct PbrtCylinder {
@@ -251,6 +255,8 @@ bool            pbrt_sphere_intersect(const PbrtSphere *s, Ray ray, f32 t_max,
                                       PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                       i32 alpha_tex_id, f32 alpha_u,
                                       SurfaceInteraction *out_si, f32 *out_t_hit);
+bool            pbrt_sphere_intersect_interface(const PbrtSphere *s, Ray ray, f32 t_max,
+                                                SurfaceInteraction *out_si, f32 *out_t_hit);
 bool            pbrt_sphere_intersect_p(const PbrtSphere *s, Ray ray, f32 t_max,
                                         PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                         i32 alpha_tex_id, f32 alpha_u);

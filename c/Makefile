@@ -10,7 +10,7 @@ LTO          ?= 1
 ARCH_FLAGS := $(if $(filter 1,$(BUILD_NATIVE)),-march=native,-march=x86-64-v3)
 ifeq ($(LTO),1)
 LTO_FLAGS   := -flto=thin
-LTO_LDFLAGS := -Wl,--lto-O3,--icf=safe,-mllvm,-import-instr-limit=300
+LTO_LDFLAGS := -Wl,--lto-O3,--icf=safe,-mllvm,-import-instr-limit=800
 else
 LTO_FLAGS   :=
 LTO_LDFLAGS :=
@@ -18,7 +18,7 @@ endif
 
 CFLAGS_COMMON := -std=c23 -O3 $(ARCH_FLAGS) $(LTO_FLAGS) \
                  -ffreestanding -nostdlib -nodefaultlibs \
-                 -fno-math-errno -fno-trapping-math \
+                 -fno-math-errno -fno-trapping-math -fno-plt \
                  -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables \
                  -ffunction-sections -fdata-sections \
                  -Wall -Wextra -Werror=implicit-function-declaration -Wno-unused-function \

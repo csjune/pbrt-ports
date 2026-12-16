@@ -157,7 +157,8 @@ static void run_job_chunks(i32 tid) {
 
 static void worker_entry(void *arg) {
     i32 tid = (i32)(uintptr_t)arg;
-    // Keep standard IEEE-754 MXCSR matching main thread (default 0x1F80)
+    // Enable MXCSR FTZ (bit 15) + DAZ (bit 6) to eliminate denormal stalls on x86_64 hybrid cores
+    sys_set_mxcsr(sys_get_mxcsr() | 0x8040u);
     i32 seen = 0;
     for (;;) {
         i32 cur = atomic_load_explicit(&g_job_epoch, memory_order_acquire);
@@ -209,6 +210,7 @@ void sys_parallel_cleanup(void) {
 
 void sys_parallel_init(i32 nthreads_req) {
     sys_parallel_cleanup();
+    sys_set_mxcsr(sys_get_mxcsr() | 0x8040u);
     sys_mutex_init(&g_pool_mutex);
     i32 nt = nthreads_req <= 0 ? sys_num_cpus() : nthreads_req;
     if (nt < 1) nt = 1;

@@ -106,24 +106,64 @@ PBRT_INLINE u8 linear_to_srgb_u8(f32 x) {
 
 PBRT_INLINE u8 paeth_predictor(u8 a, u8 b, u8 c) {
     i32 ia = (i32)a, ib = (i32)b, ic = (i32)c;
-    i32 p = ia + ib - ic;
-    i32 pa = p - ia; if (pa < 0) pa = -pa;
-    i32 pb = p - ib; if (pb < 0) pb = -pb;
-    i32 pc = p - ic; if (pc < 0) pc = -pc;
-    if (pa <= pb && pa <= pc)
-        return a;
-    if (pb <= pc)
-        return b;
-    return c;
+    i32 pa = ib - ic; pa = (pa < 0) ? -pa : pa;
+    i32 pb = ia - ic; pb = (pb < 0) ? -pb : pb;
+    i32 pc = ia + ib - 2 * ic; pc = (pc < 0) ? -pc : pc;
+    u8 res = (pb <= pc) ? b : c;
+    return (pa <= pb && pa <= pc) ? a : res;
 }
 
-static bool png_unfilter_row(u8 *cur, const u8 *prev, usize row_bytes, usize bpp, u8 ftype) {
+typedef i16 png_i16x8 __attribute__((ext_vector_type(8)));
+
+PBRT_INLINE png_i16x8 png_paeth_vec(png_i16x8 a, png_i16x8 b, png_i16x8 c) {
+    png_i16x8 db = b - c;
+    png_i16x8 da = a - c;
+    png_i16x8 dc = da + db;
+    png_i16x8 pa = __builtin_elementwise_abs(db);
+    png_i16x8 pb = __builtin_elementwise_abs(da);
+    png_i16x8 pc = __builtin_elementwise_abs(dc);
+    png_i16x8 m_bc = (pb <= pc);
+    png_i16x8 bc   = (b & m_bc) | (c & ~m_bc);
+    png_i16x8 m_a  = (pa <= pb) & (pa <= pc);
+    return (a & m_a) | (bc & ~m_a);
+}
+
+static bool png_unfilter_row(u8 *restrict cur, const u8 *restrict prev,
+                             usize row_bytes, usize bpp, u8 ftype) {
     switch (ftype) {
     case 0: // None
         return true;
     case 1: // Sub
-        for (usize i = bpp; i < row_bytes; ++i)
-            cur[i] = (u8)(cur[i] + cur[i - bpp]);
+        if (bpp == 3 && row_bytes >= 3) {
+            u8 a0 = cur[0], a1 = cur[1], a2 = cur[2];
+            usize i = 3;
+            for (; i + 3 <= row_bytes; i += 3) {
+                a0 = (u8)(cur[i + 0] + a0);
+                a1 = (u8)(cur[i + 1] + a1);
+                a2 = (u8)(cur[i + 2] + a2);
+                cur[i + 0] = a0;
+                cur[i + 1] = a1;
+                cur[i + 2] = a2;
+            }
+            for (; i < row_bytes; ++i)
+                cur[i] = (u8)(cur[i] + cur[i - 3]);
+        } else if (bpp == 4 && row_bytes >= 4) {
+            png_i16x8 a = { cur[0], cur[1], cur[2], cur[3], 0, 0, 0, 0 };
+            usize i = 4;
+            for (; i + 4 <= row_bytes; i += 4) {
+                png_i16x8 raw = { cur[i], cur[i + 1], cur[i + 2], cur[i + 3], 0, 0, 0, 0 };
+                a = (a + raw) & (png_i16x8){ 255, 255, 255, 255, 0, 0, 0, 0 };
+                cur[i + 0] = (u8)a[0];
+                cur[i + 1] = (u8)a[1];
+                cur[i + 2] = (u8)a[2];
+                cur[i + 3] = (u8)a[3];
+            }
+            for (; i < row_bytes; ++i)
+                cur[i] = (u8)(cur[i] + cur[i - 4]);
+        } else {
+            for (usize i = bpp; i < row_bytes; ++i)
+                cur[i] = (u8)(cur[i] + cur[i - bpp]);
+        }
         return true;
     case 2: // Up
         if (prev) {
@@ -135,6 +175,48 @@ static bool png_unfilter_row(u8 *cur, const u8 *prev, usize row_bytes, usize bpp
         if (!prev) {
             for (usize i = bpp; i < row_bytes; ++i)
                 cur[i] = (u8)(cur[i] + (cur[i - bpp] >> 1));
+        } else if (bpp == 3 && row_bytes >= 3) {
+            const png_i16x8 mask255 = { 255, 255, 255, 0, 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((cur[0] + (prev[0] >> 1)) & 0xFF),
+                (i16)((cur[1] + (prev[1] >> 1)) & 0xFF),
+                (i16)((cur[2] + (prev[2] >> 1)) & 0xFF),
+                0, 0, 0, 0, 0
+            };
+            cur[0] = (u8)a[0]; cur[1] = (u8)a[1]; cur[2] = (u8)a[2];
+            usize i = 3;
+            for (; i + 3 <= row_bytes; i += 3) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], 0, 0, 0, 0, 0 };
+                png_i16x8 raw = { cur[i],  cur[i + 1],  cur[i + 2],  0, 0, 0, 0, 0 };
+                a = (raw + ((a + b) >> 1)) & mask255;
+                cur[i + 0] = (u8)a[0];
+                cur[i + 1] = (u8)a[1];
+                cur[i + 2] = (u8)a[2];
+            }
+            for (; i < row_bytes; ++i)
+                cur[i] = (u8)(cur[i] + (((u32)cur[i - 3] + (u32)prev[i]) >> 1));
+        } else if (bpp == 4 && row_bytes >= 4) {
+            const png_i16x8 mask255 = { 255, 255, 255, 255, 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((cur[0] + (prev[0] >> 1)) & 0xFF),
+                (i16)((cur[1] + (prev[1] >> 1)) & 0xFF),
+                (i16)((cur[2] + (prev[2] >> 1)) & 0xFF),
+                (i16)((cur[3] + (prev[3] >> 1)) & 0xFF),
+                0, 0, 0, 0
+            };
+            cur[0] = (u8)a[0]; cur[1] = (u8)a[1]; cur[2] = (u8)a[2]; cur[3] = (u8)a[3];
+            usize i = 4;
+            for (; i + 4 <= row_bytes; i += 4) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], prev[i + 3], 0, 0, 0, 0 };
+                png_i16x8 raw = { cur[i],  cur[i + 1],  cur[i + 2],  cur[i + 3],  0, 0, 0, 0 };
+                a = (raw + ((a + b) >> 1)) & mask255;
+                cur[i + 0] = (u8)a[0];
+                cur[i + 1] = (u8)a[1];
+                cur[i + 2] = (u8)a[2];
+                cur[i + 3] = (u8)a[3];
+            }
+            for (; i < row_bytes; ++i)
+                cur[i] = (u8)(cur[i] + (((u32)cur[i - 4] + (u32)prev[i]) >> 1));
         } else {
             for (usize i = 0; i < bpp && i < row_bytes; ++i)
                 cur[i] = (u8)(cur[i] + (prev[i] >> 1));
@@ -146,6 +228,52 @@ static bool png_unfilter_row(u8 *cur, const u8 *prev, usize row_bytes, usize bpp
         if (!prev) {
             for (usize i = bpp; i < row_bytes; ++i)
                 cur[i] = (u8)(cur[i] + cur[i - bpp]);
+        } else if (bpp == 3 && row_bytes >= 3) {
+            const png_i16x8 mask255 = { 255, 255, 255, 0, 0, 0, 0, 0 };
+            png_i16x8 c = { prev[0], prev[1], prev[2], 0, 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((cur[0] + prev[0]) & 0xFF),
+                (i16)((cur[1] + prev[1]) & 0xFF),
+                (i16)((cur[2] + prev[2]) & 0xFF),
+                0, 0, 0, 0, 0
+            };
+            cur[0] = (u8)a[0]; cur[1] = (u8)a[1]; cur[2] = (u8)a[2];
+            usize i = 3;
+            for (; i + 3 <= row_bytes; i += 3) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], 0, 0, 0, 0, 0 };
+                png_i16x8 raw = { cur[i],  cur[i + 1],  cur[i + 2],  0, 0, 0, 0, 0 };
+                a = (raw + png_paeth_vec(a, b, c)) & mask255;
+                c = b;
+                cur[i + 0] = (u8)a[0];
+                cur[i + 1] = (u8)a[1];
+                cur[i + 2] = (u8)a[2];
+            }
+            for (; i < row_bytes; ++i)
+                cur[i] = (u8)(cur[i] + paeth_predictor(cur[i - 3], prev[i], prev[i - 3]));
+        } else if (bpp == 4 && row_bytes >= 4) {
+            const png_i16x8 mask255 = { 255, 255, 255, 255, 0, 0, 0, 0 };
+            png_i16x8 c = { prev[0], prev[1], prev[2], prev[3], 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((cur[0] + prev[0]) & 0xFF),
+                (i16)((cur[1] + prev[1]) & 0xFF),
+                (i16)((cur[2] + prev[2]) & 0xFF),
+                (i16)((cur[3] + prev[3]) & 0xFF),
+                0, 0, 0, 0
+            };
+            cur[0] = (u8)a[0]; cur[1] = (u8)a[1]; cur[2] = (u8)a[2]; cur[3] = (u8)a[3];
+            usize i = 4;
+            for (; i + 4 <= row_bytes; i += 4) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], prev[i + 3], 0, 0, 0, 0 };
+                png_i16x8 raw = { cur[i],  cur[i + 1],  cur[i + 2],  cur[i + 3],  0, 0, 0, 0 };
+                a = (raw + png_paeth_vec(a, b, c)) & mask255;
+                c = b;
+                cur[i + 0] = (u8)a[0];
+                cur[i + 1] = (u8)a[1];
+                cur[i + 2] = (u8)a[2];
+                cur[i + 3] = (u8)a[3];
+            }
+            for (; i < row_bytes; ++i)
+                cur[i] = (u8)(cur[i] + paeth_predictor(cur[i - 4], prev[i], prev[i - 4]));
         } else {
             for (usize i = 0; i < bpp && i < row_bytes; ++i)
                 cur[i] = (u8)(cur[i] + prev[i]);
@@ -301,7 +429,90 @@ static bool png_decode_pass(const u8 *src, usize src_row_stride, i32 pw, i32 ph,
     return true;
 }
 
-bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+static bool png_decode_pass_u8(const u8 *src, usize src_row_stride, i32 pw, i32 ph,
+                               i32 x_start, i32 x_step, i32 y_start, i32 y_step,
+                               u8 bit_depth, u8 color_type,
+                               const u8 palette[256][3], u32 palette_len,
+                               bool has_trns, const u8 trns_alpha[256],
+                               u16 trns_gray, u16 trns_r, u16 trns_g, u16 trns_b,
+                               i32 full_w, i32 out_ch, u8 *dst_u8) {
+    if (x_start == 0 && x_step == 1 && y_start == 0 && y_step == 1 &&
+        bit_depth == 8 && !has_trns && color_type != 3) {
+        usize row_bytes = (usize)pw * (usize)out_ch;
+        for (i32 py = 0; py < ph; ++py) {
+            memcpy(dst_u8 + (usize)py * row_bytes, src + (usize)py * src_row_stride + 1, row_bytes);
+        }
+        return true;
+    }
+    for (i32 py = 0; py < ph; ++py) {
+        const u8 *row = src + (usize)py * src_row_stride + 1;
+        i32 dy = y_start + py * y_step;
+        u8 *dst_row = dst_u8 + (usize)dy * (usize)full_w * (usize)out_ch;
+        if (color_type == 3) {
+            u32 mask = (1u << bit_depth) - 1u;
+            for (i32 px = 0; px < pw; ++px) {
+                u32 idx;
+                if (bit_depth == 8) {
+                    idx = row[px];
+                } else {
+                    usize bitpos = (usize)px * bit_depth;
+                    u32 shift = 8u - bit_depth - (u32)(bitpos & 7u);
+                    idx = ((u32)row[bitpos >> 3] >> shift) & mask;
+                }
+                if (idx >= palette_len) return false;
+                u8 *dp = dst_row + (usize)(x_start + px * x_step) * (usize)out_ch;
+                dp[0] = palette[idx][0];
+                dp[1] = palette[idx][1];
+                dp[2] = palette[idx][2];
+                if (has_trns) dp[3] = trns_alpha[idx];
+            }
+        } else if (bit_depth == 8) {
+            if (color_type == 0) {
+                for (i32 px = 0; px < pw; ++px) {
+                    u8 g = row[px];
+                    u8 *dp = dst_row + (usize)(x_start + px * x_step) * (usize)out_ch;
+                    dp[0] = g;
+                    if (has_trns) dp[1] = (g == (u8)trns_gray) ? 0u : 255u;
+                }
+            } else if (color_type == 2) {
+                for (i32 px = 0; px < pw; ++px) {
+                    const u8 *s = row + (usize)px * 3;
+                    u8 *dp = dst_row + (usize)(x_start + px * x_step) * (usize)out_ch;
+                    dp[0] = s[0]; dp[1] = s[1]; dp[2] = s[2];
+                    if (has_trns)
+                        dp[3] = (s[0] == (u8)trns_r && s[1] == (u8)trns_g && s[2] == (u8)trns_b) ? 0u : 255u;
+                }
+            } else if (color_type == 4) {
+                for (i32 px = 0; px < pw; ++px) {
+                    const u8 *s = row + (usize)px * 2;
+                    u8 *dp = dst_row + (usize)(x_start + px * x_step) * (usize)out_ch;
+                    dp[0] = s[0]; dp[1] = s[1];
+                }
+            } else if (color_type == 6) {
+                for (i32 px = 0; px < pw; ++px) {
+                    const u8 *s = row + (usize)px * 4;
+                    u8 *dp = dst_row + (usize)(x_start + px * x_step) * (usize)out_ch;
+                    dp[0] = s[0]; dp[1] = s[1]; dp[2] = s[2]; dp[3] = s[3];
+                }
+            }
+        } else {
+            u32 max_v = (1u << bit_depth) - 1u;
+            for (i32 px = 0; px < pw; ++px) {
+                usize bitpos = (usize)px * bit_depth;
+                u32 shift = 8u - bit_depth - (u32)(bitpos & 7u);
+                u32 val = ((u32)row[bitpos >> 3] >> shift) & max_v;
+                u8 g8 = (u8)((val * 255u) / max_v);
+                u8 *dp = dst_row + (usize)(x_start + px * x_step) * (usize)out_ch;
+                dp[0] = g8;
+                if (has_trns) dp[1] = (val == (u32)trns_gray) ? 0u : 255u;
+            }
+        }
+    }
+    return true;
+}
+
+static bool png_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 gamma,
+                              bool keep_u8, CImage *out) {
     if (!out)
         return false;
     memset(out, 0, sizeof(*out));
@@ -512,24 +723,38 @@ bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CIma
         sys_free(raw);
         return false;
     }
-    f32 *pixels = (f32 *)sys_alloc((usize)nfloats * sizeof(f32));
-    if (!pixels) {
-        sys_free(raw);
-        return false;
+
+    bool do_u8 = keep_u8 && (bit_depth <= 8);
+    f32 *pixels = nullptr;
+    u8  *pixels_u8 = nullptr;
+    if (do_u8) {
+        pixels_u8 = (u8 *)sys_alloc((usize)nfloats * sizeof(u8));
+        if (!pixels_u8) {
+            sys_free(raw);
+            return false;
+        }
+    } else {
+        pixels = (f32 *)sys_alloc((usize)nfloats * sizeof(f32));
+        if (!pixels) {
+            sys_free(raw);
+            return false;
+        }
     }
 
-    // Build 8-bit color transfer LUT for chosen encoding
+    // Build 8-bit color transfer LUT for chosen encoding (only needed for f32 path)
     f32 color_lut8[256];
-    if (enc == CIMG_ENC_LINEAR) {
-        for (i32 i = 0; i < 256; ++i)
-            color_lut8[i] = (f32)i * (1.0f / 255.0f);
-    } else if (enc == CIMG_ENC_GAMMA) {
-        color_lut8[0] = 0.0f;
-        for (i32 i = 1; i < 255; ++i)
-            color_lut8[i] = c_powf((f32)i * (1.0f / 255.0f), gamma);
-        color_lut8[255] = 1.0f;
-    } else {
-        memcpy(color_lut8, g_srgb_u8_to_linear, sizeof(color_lut8));
+    if (!do_u8) {
+        if (enc == CIMG_ENC_LINEAR) {
+            for (i32 i = 0; i < 256; ++i)
+                color_lut8[i] = (f32)i * (1.0f / 255.0f);
+        } else if (enc == CIMG_ENC_GAMMA) {
+            color_lut8[0] = 0.0f;
+            for (i32 i = 1; i < 255; ++i)
+                color_lut8[i] = c_powf((f32)i * (1.0f / 255.0f), gamma);
+            color_lut8[255] = 1.0f;
+        } else {
+            memcpy(color_lut8, g_srgb_u8_to_linear, sizeof(color_lut8));
+        }
     }
 
     if (interlace == 0) {
@@ -540,17 +765,26 @@ bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CIma
             u8 *line = raw + (usize)y * stride;
             if (!png_unfilter_row(line + 1, prev, row_bytes, filter_bpp, line[0])) {
                 sys_free(pixels);
+                sys_free(pixels_u8);
                 sys_free(raw);
                 return false;
             }
             prev = line + 1;
         }
-        if (!png_decode_pass(raw, stride, (i32)width, (i32)height,
-                             0, 1, 0, 1,
-                             bit_depth, color_type, palette, palette_len,
-                             has_trns, trns_alpha, trns_gray, trns_r, trns_g, trns_b,
-                             enc, gamma, color_lut8, (i32)width, out_ch, pixels)) {
+        bool dec_ok = do_u8
+            ? png_decode_pass_u8(raw, stride, (i32)width, (i32)height,
+                                 0, 1, 0, 1,
+                                 bit_depth, color_type, palette, palette_len,
+                                 has_trns, trns_alpha, trns_gray, trns_r, trns_g, trns_b,
+                                 (i32)width, out_ch, pixels_u8)
+            : png_decode_pass(raw, stride, (i32)width, (i32)height,
+                              0, 1, 0, 1,
+                              bit_depth, color_type, palette, palette_len,
+                              has_trns, trns_alpha, trns_gray, trns_r, trns_g, trns_b,
+                              enc, gamma, color_lut8, (i32)width, out_ch, pixels);
+        if (!dec_ok) {
             sys_free(pixels);
+            sys_free(pixels_u8);
             sys_free(raw);
             return false;
         }
@@ -568,17 +802,26 @@ bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CIma
                 u8 *line = raw + off + (usize)py * stride;
                 if (!png_unfilter_row(line + 1, prev, row_bytes, filter_bpp, line[0])) {
                     sys_free(pixels);
+                    sys_free(pixels_u8);
                     sys_free(raw);
                     return false;
                 }
                 prev = line + 1;
             }
-            if (!png_decode_pass(raw + off, stride, pw, ph,
-                                 adam7_x0[p], adam7_dx[p], adam7_y0[p], adam7_dy[p],
-                                 bit_depth, color_type, palette, palette_len,
-                                 has_trns, trns_alpha, trns_gray, trns_r, trns_g, trns_b,
-                                 enc, gamma, color_lut8, (i32)width, out_ch, pixels)) {
+            bool dec_ok = do_u8
+                ? png_decode_pass_u8(raw + off, stride, pw, ph,
+                                     adam7_x0[p], adam7_dx[p], adam7_y0[p], adam7_dy[p],
+                                     bit_depth, color_type, palette, palette_len,
+                                     has_trns, trns_alpha, trns_gray, trns_r, trns_g, trns_b,
+                                     (i32)width, out_ch, pixels_u8)
+                : png_decode_pass(raw + off, stride, pw, ph,
+                                  adam7_x0[p], adam7_dx[p], adam7_y0[p], adam7_dy[p],
+                                  bit_depth, color_type, palette, palette_len,
+                                  has_trns, trns_alpha, trns_gray, trns_r, trns_g, trns_b,
+                                  enc, gamma, color_lut8, (i32)width, out_ch, pixels);
+            if (!dec_ok) {
                 sys_free(pixels);
+                sys_free(pixels_u8);
                 sys_free(raw);
                 return false;
             }
@@ -596,7 +839,7 @@ bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CIma
     out->has_alpha    = has_alpha;
     out->alpha_linear = has_alpha;
     out->pixels_f32   = pixels;
-    out->pixels_u8    = nullptr;
+    out->pixels_u8    = pixels_u8;
     out->data_x0      = 0;
     out->data_y0      = 0;
     out->data_x1      = (i32)width;
@@ -608,6 +851,14 @@ bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CIma
 fail:
     sys_free(multi_idat);
     return false;
+}
+
+bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+    return png_read_mem_impl(data, len, enc, gamma, false, out);
+}
+
+bool c_png_read_mem_u8(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out) {
+    return png_read_mem_impl(data, len, enc, gamma, true, out);
 }
 
 // ============================================================================

@@ -435,9 +435,15 @@ typedef SampledSpectrum (*PbrtLiFn)(const PbrtScene *scene,
                                     PbrtVisibleSurface *visible_surf,
                                     i64 *ray_count);
 
+typedef struct WorkerNvdbCache {
+    alignas(64) CNanoVdbAccessor acc_d;
+    CNanoVdbAccessor acc_t;
+} WorkerNvdbCache;
+
 struct RayTileCtx {
     PbrtScene          *scene;
     PbrtSampler        *thread_samplers;
+    WorkerNvdbCache    *thread_nvdb;
     PbrtLiFn            li_fn;
     const u8           *mat_needs_diffs;
     i32                 n_mats;
@@ -651,6 +657,9 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
     PbrtSampler *thread_samplers = (PbrtSampler *)sys_alloc((usize)nthreads * sizeof(PbrtSampler));
     for (i32 t = 0; t < nthreads; ++t)
         pbrt_sampler_clone(&thread_samplers[t], proto);
+    WorkerNvdbCache *thread_nvdb = (scene->media.count > 0)
+        ? (WorkerNvdbCache *)sys_alloc_zero((usize)nthreads * sizeof(WorkerNvdbCache))
+        : nullptr;
 
     i32 n_mats = scene->materials.n_materials;
     u8 *mat_needs_diffs = (n_mats > 0) ? (u8 *)sys_alloc_zero((usize)n_mats) : nullptr;
@@ -666,6 +675,7 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
     RayTileCtx ctx = {};
     ctx.scene                     = scene;
     ctx.thread_samplers           = thread_samplers;
+    ctx.thread_nvdb               = thread_nvdb;
     ctx.li_fn                     = li_fn;
     ctx.mat_needs_diffs           = mat_needs_diffs;
     ctx.n_mats                    = n_mats;
@@ -712,6 +722,7 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
     for (i32 t = 0; t < nthreads; ++t)
         pbrt_sampler_destroy(&thread_samplers[t]);
     sys_free(thread_samplers);
+    sys_free(thread_nvdb);
     sys_free(mat_needs_diffs);
     if (owns_temp_proto)
         pbrt_sampler_destroy(&temp_proto);
@@ -900,8 +911,11 @@ static SampledSpectrum volpath_sample_ld(const PbrtScene *scene,
                 const PbrtMedium *med = pbrt_medium_store_get_const(&scene->media, cur_med);
                 if (med) {
                     f32 seg_t = hit ? t_hit : t_max;
-                    if (!pbrt_medium_nvdb_ratio_track_achrom(med, shadow_ray, seg_t, &rng,
-                                                             &T_ray, &r_l, &r_u)) {
+                    CNanoVdbAccessor *acc_d = rctx->thread_nvdb
+                        ? &rctx->thread_nvdb[sampler - rctx->thread_samplers].acc_d
+                        : nullptr;
+                    if (!pbrt_medium_nvdb_ratio_track_achrom_acc(med, shadow_ray, seg_t, &rng,
+                                                                 acc_d, &T_ray, &r_l, &r_u)) {
                         VolShadowTMajCtx sctx = { T_ray, r_l, r_u, &rng };
                         f32 u_maj = pbrt_rng_f32(&rng);
                         SampledSpectrum T_maj = pbrt_sample_t_maj(med, shadow_ray, seg_t, u_maj,
@@ -1119,9 +1133,14 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                 if (!spec_any_nonzero(beta) || !(ru_avg_pre > 0.0f) || !c_isfinitef(ru_avg_pre))
                     return L;
                 f32 t_scat = 0.0f, rl_scale = 1.0f, g_scat = 0.0f;
-                i32 nv_rc = pbrt_medium_nvdb_delta_track_achrom(
-                    med, rd.ray, t_max, u_maj, &rng, swl,
-                    depth < rctx->max_depth, beta, 1.0f / ru_avg_pre, &L,
+                WorkerNvdbCache *nv_cache = rctx->thread_nvdb
+                    ? &rctx->thread_nvdb[sampler - rctx->thread_samplers]
+                    : nullptr;
+                i32 nv_rc = pbrt_medium_nvdb_delta_track_achrom_acc(
+                    med, rd.ray, t_max, u_maj, &rng,
+                    nv_cache ? &nv_cache->acc_d : nullptr,
+                    nv_cache ? &nv_cache->acc_t : nullptr,
+                    swl, depth < rctx->max_depth, beta, 1.0f / ru_avg_pre, &L,
                     &t_scat, &rl_scale, &g_scat);
                 if (nv_rc == 2) {
                     return L;

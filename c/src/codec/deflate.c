@@ -2,6 +2,7 @@
 
 #include "codec/codec.h"
 #include "sys/mem.h"
+#include <stdatomic.h>
 
 // ============================================================================
 // CRC-32 (IEEE 802.3, reflected polynomial 0xEDB88320)
@@ -42,16 +43,50 @@ static const u32 g_crc32_tbl[256] = {
     0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u, 0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du,
 };
 
+// Slicing-by-8 CRC-32 tables (lazily derived from g_crc32_tbl once, lock-free)
+static u32 g_crc32_s8[8][256];
+static _Atomic i32 g_crc32_s8_state = 0;
+
+static void crc32_init_s8(void) {
+    i32 expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&g_crc32_s8_state, &expected, 1,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        for (u32 i = 0; i < 256; ++i) {
+            u32 c = g_crc32_tbl[i];
+            g_crc32_s8[0][i] = c;
+            for (u32 k = 1; k < 8; ++k) {
+                c = g_crc32_tbl[c & 0xFFu] ^ (c >> 8);
+                g_crc32_s8[k][i] = c;
+            }
+        }
+        atomic_store_explicit(&g_crc32_s8_state, 2, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_crc32_s8_state, memory_order_acquire) != 2)
+            __builtin_ia32_pause();
+    }
+}
+
 u32 c_crc32(u32 crc, const u8 *data, usize len) {
     if (!data || len == 0)
         return crc;
+    if (PBRT_UNLIKELY(atomic_load_explicit(&g_crc32_s8_state, memory_order_acquire) != 2))
+        crc32_init_s8();
     u32 c = crc ^ 0xFFFFFFFFu;
     usize i = 0;
-    for (; i + 4 <= len; i += 4) {
-        c = g_crc32_tbl[(c ^ data[i + 0]) & 0xFFu] ^ (c >> 8);
-        c = g_crc32_tbl[(c ^ data[i + 1]) & 0xFFu] ^ (c >> 8);
-        c = g_crc32_tbl[(c ^ data[i + 2]) & 0xFFu] ^ (c >> 8);
-        c = g_crc32_tbl[(c ^ data[i + 3]) & 0xFFu] ^ (c >> 8);
+    while (i + 8 <= len) {
+        u32 lo, hi;
+        __builtin_memcpy(&lo, data + i, 4);
+        __builtin_memcpy(&hi, data + i + 4, 4);
+        c ^= lo;
+        c = g_crc32_s8[7][(c) & 0xFFu] ^
+            g_crc32_s8[6][(c >> 8) & 0xFFu] ^
+            g_crc32_s8[5][(c >> 16) & 0xFFu] ^
+            g_crc32_s8[4][(c >> 24) & 0xFFu] ^
+            g_crc32_s8[3][(hi) & 0xFFu] ^
+            g_crc32_s8[2][(hi >> 8) & 0xFFu] ^
+            g_crc32_s8[1][(hi >> 16) & 0xFFu] ^
+            g_crc32_s8[0][(hi >> 24) & 0xFFu];
+        i += 8;
     }
     for (; i < len; ++i)
         c = g_crc32_tbl[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
@@ -495,7 +530,156 @@ static bool inflate_core(const u8 *src, usize src_len, InfOutBuf *ob, usize *out
                     return false;
             }
 
-            // Decode Huffman block
+            // Decode Huffman block — fast register-cached inner loop when safe slack remains
+            {
+                const u8 *in      = br.in;
+                const u8 *in_end  = br.in_end;
+                const u8 *in_fast = (in_end - in >= 16) ? (in_end - 16) : in;
+                u64       bitbuf  = br.bitbuf;
+                u32       bits    = br.bits;
+                u8       *out_ptr = ob->data;
+                usize     out_len = ob->len;
+                usize     out_cap = ob->cap;
+                const u32 *lit_ent  = lit_tbl.entries;
+                const u32 *dist_ent = dist_tbl.entries;
+                const u32  lit_mask = lit_tbl.root_mask;
+                const u32  dist_mask = dist_tbl.root_mask;
+
+                // Fast loop: at least 16 input bytes and 266 output bytes available -> zero bounds checks!
+                while (in < in_fast && out_len + 266 <= out_cap) {
+                    if (bits < 48u) {
+                        u64 w;
+                        __builtin_memcpy(&w, in, 8);
+                        bitbuf |= w << bits;
+                        u32 consume = (63u - bits) >> 3;
+                        in += consume;
+                        bits += consume << 3;
+                        bitbuf &= (1ull << bits) - 1ull;
+                    }
+                    u32 e = lit_ent[bitbuf & lit_mask];
+                    i32 sym;
+                    if (PBRT_LIKELY((e & 0x80000000u) == 0)) {
+                        u32 len = e & 0xFFu;
+                        if (PBRT_UNLIKELY(len == 0)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+                        bitbuf >>= len;
+                        bits -= len;
+                        sym = (i32)(e >> 16);
+                    } else {
+                        u32 sub_off = (e >> 16) & 0x7FFFu;
+                        u32 sb = e & 0xFFu;
+                        u32 se = lit_ent[sub_off + (u32)((bitbuf >> HUFF_LIT_ROOT_BITS) & ((1u << sb) - 1u))];
+                        u32 slen = se & 0xFFu;
+                        if (PBRT_UNLIKELY(slen == 0)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+                        u32 total = HUFF_LIT_ROOT_BITS + slen;
+                        bitbuf >>= total;
+                        bits -= total;
+                        sym = (i32)(se >> 16);
+                    }
+
+                    if (sym < 256) {
+                        out_ptr[out_len++] = (u8)sym;
+                        // Try decoding a second back-to-back literal before refilling (common in PNGs!)
+                        u32 e2 = lit_ent[bitbuf & lit_mask];
+                        if (PBRT_LIKELY((e2 & 0x80000000u) == 0)) {
+                            u32 len2 = e2 & 0xFFu;
+                            i32 sym2 = (i32)(e2 >> 16);
+                            if (sym2 < 256 && len2 > 0 && bits >= len2) {
+                                bitbuf >>= len2;
+                                bits -= len2;
+                                out_ptr[out_len++] = (u8)sym2;
+                            }
+                        }
+                        continue;
+                    }
+                    if (sym == 256) {
+                        br.in = in;
+                        br.bitbuf = bitbuf;
+                        br.bits = bits;
+                        ob->len = out_len;
+                        goto block_done;
+                    }
+
+                    u32 li = (u32)(sym - 257);
+                    if (PBRT_UNLIKELY(li >= 29u)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+                    u32 length = g_len_base[li];
+                    u32 lextra = g_len_extra[li];
+                    if (lextra > 0) {
+                        length += (u32)(bitbuf & ((1ull << lextra) - 1ull));
+                        bitbuf >>= lextra;
+                        bits -= lextra;
+                    }
+
+                    // Ensure >= 28 bits for dist huff (max 15) + dist extra (max 13)
+                    if (bits < 28u) {
+                        u64 w;
+                        __builtin_memcpy(&w, in, 8);
+                        bitbuf |= w << bits;
+                        u32 consume = (63u - bits) >> 3;
+                        in += consume;
+                        bits += consume << 3;
+                        bitbuf &= (1ull << bits) - 1ull;
+                    }
+                    u32 de = dist_ent[bitbuf & dist_mask];
+                    i32 dsym;
+                    if (PBRT_LIKELY((de & 0x80000000u) == 0)) {
+                        u32 dlen = de & 0xFFu;
+                        if (PBRT_UNLIKELY(dlen == 0)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+                        bitbuf >>= dlen;
+                        bits -= dlen;
+                        dsym = (i32)(de >> 16);
+                    } else {
+                        u32 sub_off = (de >> 16) & 0x7FFFu;
+                        u32 sb = de & 0xFFu;
+                        u32 se = dist_ent[sub_off + (u32)((bitbuf >> HUFF_DIST_ROOT_BITS) & ((1u << sb) - 1u))];
+                        u32 slen = se & 0xFFu;
+                        if (PBRT_UNLIKELY(slen == 0)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+                        u32 total = HUFF_DIST_ROOT_BITS + slen;
+                        bitbuf >>= total;
+                        bits -= total;
+                        dsym = (i32)(se >> 16);
+                    }
+                    if (PBRT_UNLIKELY(dsym >= 30)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+                    u32 dist = g_dist_base[dsym];
+                    u32 dextra = g_dist_extra[dsym];
+                    if (dextra > 0) {
+                        dist += (u32)(bitbuf & ((1ull << dextra) - 1ull));
+                        bitbuf >>= dextra;
+                        bits -= dextra;
+                    }
+                    if (PBRT_UNLIKELY(dist == 0 || dist > out_len)) { br.in = in; br.bitbuf = bitbuf; br.bits = bits; ob->len = out_len; return false; }
+
+                    u8 *dst = out_ptr + out_len;
+                    const u8 *msrc = dst - dist;
+                    if (dist >= 8) {
+                        usize copied = 0;
+                        do {
+                            u64 w;
+                            __builtin_memcpy(&w, msrc + copied, 8);
+                            __builtin_memcpy(dst + copied, &w, 8);
+                            copied += 8;
+                        } while (copied < length);
+                    } else if (dist == 1) {
+                        u64 fill = (u64)msrc[0] * 0x0101010101010101ULL;
+                        usize copied = 0;
+                        do {
+                            __builtin_memcpy(dst + copied, &fill, 8);
+                            copied += 8;
+                        } while (copied < length);
+                    } else {
+                        for (u32 i = 0; i < length; ++i)
+                            dst[i] = msrc[i];
+                    }
+                    out_len += length;
+                }
+
+                // Sync back (re-mask upper bits invariant before tail loop)
+                br.in = in;
+                br.bits = bits;
+                br.bitbuf = (bits < 64u) ? (bitbuf & ((1ull << bits) - 1ull)) : bitbuf;
+                ob->len = out_len;
+            }
+
+            // Safe tail loop (near end of input or growable output buffer)
             for (;;) {
                 i32 sym = huff_decode(&br, &lit_tbl);
                 if (PBRT_UNLIKELY(sym < 0))
@@ -569,6 +753,7 @@ static bool inflate_core(const u8 *src, usize src_len, InfOutBuf *ob, usize *out
                     ob->len += length;
                 }
             }
+            block_done: ;
         } else {
             return false; // btype == 3 reserved
         }

@@ -364,13 +364,14 @@ int c_main(int argc, char **argv) {
         return 1;
     }
 
+    i32 eff_spp = (opts.spp_override > 0) ? opts.spp_override : scene.sampler.spp;
+    if (opts.quick_render && opts.spp_override <= 0)
+        eff_spp = i32_max(1, eff_spp / 4);
+
     if (!opts.quiet) {
-        i32 spp = (opts.spp_override > 0) ? opts.spp_override : scene.sampler.spp;
-        if (opts.quick_render && opts.spp_override <= 0)
-            spp = i32_max(1, spp / 4);
         c_printf("Scene: %dx%d, %d spp, integrator=%s, lights=%d, shapes=%lld, inst=%lld "
                  "(parse %.3fs, build %.3fs, bvh %.3fs)\n",
-                 scene.film.full_resolution.x, scene.film.full_resolution.y, spp,
+                 scene.film.full_resolution.x, scene.film.full_resolution.y, eff_spp,
                  integrator_kind_name(scene.integrator.kind, scene.use_wavefront || opts.use_wavefront),
                  scene.n_lights, (long long)scene.n_shapes, (long long)scene.n_instances,
                  scene.parse_time_sec, scene.build_time_sec, scene.bvh_time_sec);
@@ -428,6 +429,9 @@ int c_main(int argc, char **argv) {
 
     const char *out_path = opts.outfile_override ? opts.outfile_override
                          : (scene.out_filename ? scene.out_filename : "pbrt.exr");
+
+    scene.film.render_time_sec = (f32)stats.render_time_sec;
+    scene.film.spp = eff_spp;
 
     f64 t_write_start = sys_time_sec();
     bool wrote = pbrt_film_write_image(&scene.film, out_path, stats.splat_scale);

@@ -12,6 +12,61 @@ __attribute__((used))
 void *memcpy(void *restrict dst, const void *restrict src, usize n) {
     u8 *d = (u8 *)dst;
     const u8 *s = (const u8 *)src;
+#if defined(__AVX2__) || defined(__AVX__)
+    typedef u8 u8x32 __attribute__((vector_size(32), aligned(1)));
+    if (n >= 32) {
+        while (n >= 128) {
+            u8x32 v0 = *(const u8x32 *)(s + 0);
+            u8x32 v1 = *(const u8x32 *)(s + 32);
+            u8x32 v2 = *(const u8x32 *)(s + 64);
+            u8x32 v3 = *(const u8x32 *)(s + 96);
+            *(u8x32 *)(d + 0)  = v0;
+            *(u8x32 *)(d + 32) = v1;
+            *(u8x32 *)(d + 64) = v2;
+            *(u8x32 *)(d + 96) = v3;
+            d += 128;
+            s += 128;
+            n -= 128;
+        }
+        while (n >= 32) {
+            *(u8x32 *)d = *(const u8x32 *)s;
+            d += 32;
+            s += 32;
+            n -= 32;
+        }
+        if (n) {
+            *(u8x32 *)(d + n - 32) = *(const u8x32 *)(s + n - 32);
+        }
+        return dst;
+    }
+#elif defined(__SSE2__)
+    typedef u8 u8x16 __attribute__((vector_size(16), aligned(1)));
+    if (n >= 16) {
+        while (n >= 64) {
+            u8x16 v0 = *(const u8x16 *)(s + 0);
+            u8x16 v1 = *(const u8x16 *)(s + 16);
+            u8x16 v2 = *(const u8x16 *)(s + 32);
+            u8x16 v3 = *(const u8x16 *)(s + 48);
+            *(u8x16 *)(d + 0)  = v0;
+            *(u8x16 *)(d + 16) = v1;
+            *(u8x16 *)(d + 32) = v2;
+            *(u8x16 *)(d + 48) = v3;
+            d += 64;
+            s += 64;
+            n -= 64;
+        }
+        while (n >= 16) {
+            *(u8x16 *)d = *(const u8x16 *)s;
+            d += 16;
+            s += 16;
+            n -= 16;
+        }
+        if (n) {
+            *(u8x16 *)(d + n - 16) = *(const u8x16 *)(s + n - 16);
+        }
+        return dst;
+    }
+#else
     while (n >= 32) {
         u64 a, b, c, e;
         __builtin_memcpy(&a, s + 0, 8);
@@ -26,16 +81,43 @@ void *memcpy(void *restrict dst, const void *restrict src, usize n) {
         s += 32;
         n -= 32;
     }
-    while (n >= 8) {
-        u64 v;
-        __builtin_memcpy(&v, s, 8);
-        __builtin_memcpy(d, &v, 8);
-        d += 8;
-        s += 8;
-        n -= 8;
+#endif
+#if defined(__SSE2__)
+    if (n >= 16) {
+        typedef u8 u8x16_s __attribute__((vector_size(16), aligned(1)));
+        u8x16_s a = *(const u8x16_s *)s;
+        u8x16_s b = *(const u8x16_s *)(s + n - 16);
+        *(u8x16_s *)d = a;
+        *(u8x16_s *)(d + n - 16) = b;
+        return dst;
     }
-    while (n--)
-        *d++ = *s++;
+#endif
+    if (n >= 8) {
+        u64 a, b;
+        __builtin_memcpy(&a, s, 8);
+        __builtin_memcpy(&b, s + n - 8, 8);
+        __builtin_memcpy(d, &a, 8);
+        __builtin_memcpy(d + n - 8, &b, 8);
+        return dst;
+    }
+    if (n >= 4) {
+        u32 a, b;
+        __builtin_memcpy(&a, s, 4);
+        __builtin_memcpy(&b, s + n - 4, 4);
+        __builtin_memcpy(d, &a, 4);
+        __builtin_memcpy(d + n - 4, &b, 4);
+        return dst;
+    }
+    if (n >= 2) {
+        u16 a, b;
+        __builtin_memcpy(&a, s, 2);
+        __builtin_memcpy(&b, s + n - 2, 2);
+        __builtin_memcpy(d, &a, 2);
+        __builtin_memcpy(d + n - 2, &b, 2);
+        return dst;
+    }
+    if (n == 1)
+        *d = *s;
     return dst;
 }
 
@@ -49,6 +131,15 @@ void *memmove(void *dst, const void *src, usize n) {
         return memcpy(dst, src, n);
     d += n;
     s += n;
+#if defined(__AVX2__) || defined(__AVX__)
+    typedef u8 u8x32 __attribute__((vector_size(32), aligned(1)));
+    while (n >= 32) {
+        d -= 32;
+        s -= 32;
+        *(u8x32 *)d = *(const u8x32 *)s;
+        n -= 32;
+    }
+#endif
     while (n >= 8) {
         d -= 8;
         s -= 8;
@@ -67,6 +158,51 @@ void *memset(void *dst, int c, usize n) {
     u8 *d = (u8 *)dst;
     u8 b = (u8)c;
     u64 w = (u64)b * 0x0101010101010101ull;
+#if defined(__AVX2__) || defined(__AVX__)
+    typedef u64 u64x4 __attribute__((vector_size(32), aligned(1)));
+    if (n >= 32) {
+        u64x4 v = { w, w, w, w };
+        while (n >= 128) {
+            *(u64x4 *)(d + 0)  = v;
+            *(u64x4 *)(d + 32) = v;
+            *(u64x4 *)(d + 64) = v;
+            *(u64x4 *)(d + 96) = v;
+            d += 128;
+            n -= 128;
+        }
+        while (n >= 32) {
+            *(u64x4 *)d = v;
+            d += 32;
+            n -= 32;
+        }
+        if (n) {
+            *(u64x4 *)(d + n - 32) = v;
+        }
+        return dst;
+    }
+#elif defined(__SSE2__)
+    typedef u64 u64x2 __attribute__((vector_size(16), aligned(1)));
+    if (n >= 16) {
+        u64x2 v = { w, w };
+        while (n >= 64) {
+            *(u64x2 *)(d + 0)  = v;
+            *(u64x2 *)(d + 16) = v;
+            *(u64x2 *)(d + 32) = v;
+            *(u64x2 *)(d + 48) = v;
+            d += 64;
+            n -= 64;
+        }
+        while (n >= 16) {
+            *(u64x2 *)d = v;
+            d += 16;
+            n -= 16;
+        }
+        if (n) {
+            *(u64x2 *)(d + n - 16) = v;
+        }
+        return dst;
+    }
+#else
     while (n >= 32) {
         __builtin_memcpy(d + 0, &w, 8);
         __builtin_memcpy(d + 8, &w, 8);
@@ -75,13 +211,35 @@ void *memset(void *dst, int c, usize n) {
         d += 32;
         n -= 32;
     }
-    while (n >= 8) {
-        __builtin_memcpy(d, &w, 8);
-        d += 8;
-        n -= 8;
+#endif
+#if defined(__SSE2__)
+    if (n >= 16) {
+        typedef u64 u64x2_s __attribute__((vector_size(16), aligned(1)));
+        u64x2_s v = { w, w };
+        *(u64x2_s *)d = v;
+        *(u64x2_s *)(d + n - 16) = v;
+        return dst;
     }
-    while (n--)
-        *d++ = b;
+#endif
+    if (n >= 8) {
+        __builtin_memcpy(d, &w, 8);
+        __builtin_memcpy(d + n - 8, &w, 8);
+        return dst;
+    }
+    if (n >= 4) {
+        u32 w32 = (u32)w;
+        __builtin_memcpy(d, &w32, 4);
+        __builtin_memcpy(d + n - 4, &w32, 4);
+        return dst;
+    }
+    if (n >= 2) {
+        u16 w16 = (u16)w;
+        __builtin_memcpy(d, &w16, 2);
+        __builtin_memcpy(d + n - 2, &w16, 2);
+        return dst;
+    }
+    if (n == 1)
+        *d = b;
     return dst;
 }
 

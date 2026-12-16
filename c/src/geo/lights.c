@@ -3196,18 +3196,29 @@ bool pbrt_light_sampler_sample(const PbrtLightSampler *ls, PbrtLightSampleCtx ct
         if (!node->is_leaf) {
             const PbrtLightBVHNode *c0 = &ls->nodes[node_idx + 1];
             const PbrtLightBVHNode *c1 = &ls->nodes[node->child_or_light_index];
-            f32 ci[2];
+            f32 ci0, ci1;
             clb_importance2(&c0->light_bounds, &c1->light_bounds,
                             p_rel, half_diag_scale, ctx.ns, has_normal,
-                            &ci[0], &ci[1]);
-            if (ci[0] == 0.0f && ci[1] == 0.0f)
+                            &ci0, &ci1);
+            f32 sum_w = ci0 + ci1;
+            if (!(sum_w > 0.0f))
                 return false;
-            f32 node_pmf = 0.0f;
-            i32 child = pbrt_sample_discrete(ci, 2, u, &node_pmf, &u);
-            if (child < 0 || node_pmf <= 0.0f)
-                return false;
-            pmf *= node_pmf;
-            node_idx = (child == 0) ? (node_idx + 1) : (i32)node->child_or_light_index;
+            /* Bit-identical inline 2-element pbrt_sample_discrete */
+            f32 up = u * sum_w;
+            if (PBRT_UNLIKELY(up == sum_w)) up = pbrt_next_float_down(up);
+            if (ci0 > up) {
+                f32 node_pmf = ci0 / sum_w;
+                if (PBRT_UNLIKELY(!(node_pmf > 0.0f))) return false;
+                pmf *= node_pmf;
+                u = f32_min(up / ci0, PBRT_ONE_MINUS_EPS);
+                node_idx = node_idx + 1;
+            } else {
+                f32 node_pmf = ci1 / sum_w;
+                if (PBRT_UNLIKELY(!(node_pmf > 0.0f))) return false;
+                pmf *= node_pmf;
+                u = f32_min((up - ci0) / ci1, PBRT_ONE_MINUS_EPS);
+                node_idx = (i32)node->child_or_light_index;
+            }
         } else {
             if (node_idx == 0 &&
                 !(clb_importance(&node->light_bounds, ctx.p, ctx.ns, ls->all_light_bounds) > 0.0f))

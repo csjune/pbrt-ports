@@ -10,26 +10,28 @@
  * Wavelength Sampling & CIE XYZ Conversion
  * ============================================================================ */
 
-static f32 sample_visible_wavelength_1(f32 u) {
-    return 538.0f - 138.888889f * c_atanhf(0.85691062f - 1.82750197f * u);
-}
-
-static f32 visible_wavelength_pdf_1(f32 lam) {
-    if (lam < PBRT_LAMBDA_MIN || lam > PBRT_LAMBDA_MAX) return 0.0f;
-    f32 c = c_coshf(0.0072f * (lam - 538.0f));
-    return 0.0039398042f / (c * c);
-}
-
 SampledWavelengths pbrt_swl_sample_visible(f32 u) {
     SampledWavelengths swl;
     swl.secondary_terminated = false;
-    for (i32 i = 0; i < 4; ++i) {
-        f32 up = u + (f32)i * 0.25f;
-        if (up > 1.0f) up -= 1.0f;
-        f32 lam = sample_visible_wavelength_1(up);
-        swl.lambda[i] = lam;
-        swl.pdf[i] = visible_wavelength_pdf_1(lam);
-    }
+    // Stratified 4-wide SIMD sampling using exact identity:
+    //   y = 0.85691062 - 1.82750197 * up
+    //   lam = 538 - 138.888889 * atanh(y) = 538 - 69.4444445 * log((1 + y) / (1 - y))
+    //   0.0072 * (lam - 538) = -atanh(y)  =>  1 / cosh^2(0.0072*(lam-538)) == 1 - y^2 !
+    f32x4 up = (f32x4){ u, u + 0.25f, u + 0.50f, u + 0.75f };
+    f32x4 v1 = { 1.0f, 1.0f, 1.0f, 1.0f };
+    up = (up > v1) ? (up - v1) : up;
+    f32x4 y  = (f32x4){ 0.85691062f, 0.85691062f, 0.85691062f, 0.85691062f } -
+               (f32x4){ 1.82750197f, 1.82750197f, 1.82750197f, 1.82750197f } * up;
+    f32x4 ratio = (v1 + y) / (v1 - y);
+    f32x4 lam   = (f32x4){ 538.0f, 538.0f, 538.0f, 538.0f } -
+                  (f32x4){ 69.4444445f, 69.4444445f, 69.4444445f, 69.4444445f } * c_fast_log4f(ratio);
+    f32x4 pdf_v = (f32x4){ 0.0039398042f, 0.0039398042f, 0.0039398042f, 0.0039398042f } * (v1 - y * y);
+    f32x4 lmin  = { PBRT_LAMBDA_MIN, PBRT_LAMBDA_MIN, PBRT_LAMBDA_MIN, PBRT_LAMBDA_MIN };
+    f32x4 lmax  = { PBRT_LAMBDA_MAX, PBRT_LAMBDA_MAX, PBRT_LAMBDA_MAX, PBRT_LAMBDA_MAX };
+    f32x4 vzero = { 0.0f, 0.0f, 0.0f, 0.0f };
+    i32x4 in_rng = (lam >= lmin) & (lam <= lmax);
+    swl.lambda = lam;
+    swl.pdf    = in_rng ? pdf_v : vzero;
     return swl;
 }
 
@@ -147,25 +149,61 @@ f32 pbrt_eval_pairs_clamped(const f32 *pairs, i32 n_floats, f32 lambda_nm) {
 static SysSpinlock g_named_norm_lock = {0};
 static atomic_int  g_named_norm_ready = 0;
 static f32         g_named_norm_scales[128];
+static f32        *g_named_dense[128];   // 472 pre-scaled f32s for integer-knot spectra (exact linear interp)
+static u8         *g_named_hint[128];    // 471 knot-index hints for fractional-knot metal spectra
 
 static void ensure_named_norm_scales(void) {
-    if (atomic_load_explicit(&g_named_norm_ready, memory_order_acquire)) return;
+    if (PBRT_LIKELY(atomic_load_explicit(&g_named_norm_ready, memory_order_acquire))) return;
     sys_spin_lock(&g_named_norm_lock);
     if (!atomic_load_explicit(&g_named_norm_ready, memory_order_relaxed)) {
         i32 cnt = g_named_spectra_count;
         if (cnt > 128) cnt = 128;
         for (i32 id = 0; id < cnt; ++id) {
+            const f32 *pairs = g_named_spectra[id].data;
+            i32 nf = g_named_spectra[id].num_floats;
             if (g_named_spectra[id].normalize) {
                 f64 ip = 0.0;
                 for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
                     f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-                    f32 v = pbrt_eval_pairs_clamped(g_named_spectra[id].data,
-                                                    g_named_spectra[id].num_floats, lam);
+                    f32 v = pbrt_eval_pairs_clamped(pairs, nf, lam);
                     ip += (f64)v * (f64)g_spec_CIE_Y[k];
                 }
                 g_named_norm_scales[id] = (ip > 0.0) ? (f32)((f64)PBRT_CIE_Y_INTEGRAL / ip) : 1.0f;
             } else {
                 g_named_norm_scales[id] = 1.0f;
+            }
+
+            // Check if all interior knots in (360, 830) lie on integer wavelengths
+            bool int_knots = true;
+            i32 n = nf / 2;
+            for (i32 j = 0; j < n; ++j) {
+                f32 l = pairs[2 * j];
+                if (l > PBRT_LAMBDA_MIN && l < PBRT_LAMBDA_MAX && c_fabsf(l - c_rintf(l)) > 1e-4f) {
+                    int_knots = false;
+                    break;
+                }
+            }
+            if (int_knots) {
+                f32 *tbl = (f32 *)sys_alloc(472u * sizeof(f32));
+                if (tbl) {
+                    f32 sc = g_named_norm_scales[id];
+                    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k)
+                        tbl[k] = pbrt_eval_pairs_clamped(pairs, nf, PBRT_LAMBDA_MIN + (f32)k) * sc;
+                    tbl[471] = tbl[470];
+                    g_named_dense[id] = tbl;
+                }
+            } else if (n > 1 && n <= 255) {
+                u8 *hint = (u8 *)sys_alloc((usize)PBRT_N_CIE_SAMPLES);
+                if (hint) {
+                    i32 lo = 0;
+                    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
+                        f32 lam = PBRT_LAMBDA_MIN + (f32)k;
+                        while (lo + 1 < n - 1 && pairs[2 * (lo + 1)] <= lam)
+                            ++lo;
+                        hint[k] = (u8)lo;
+                    }
+                    g_named_hint[id] = hint;
+                }
             }
         }
         atomic_store_explicit(&g_named_norm_ready, 1, memory_order_release);
@@ -173,20 +211,67 @@ static void ensure_named_norm_scales(void) {
     sys_spin_unlock(&g_named_norm_lock);
 }
 
-f32 pbrt_named_spectrum_eval(i32 id, f32 lambda_nm) {
-    if (id < 0 || id >= g_named_spectra_count) return 0.0f;
-    ensure_named_norm_scales();
+PBRT_INLINE f32 named_eval_ready(i32 id, f32 lambda_nm) {
+    if (PBRT_LIKELY(id < 128 && lambda_nm >= PBRT_LAMBDA_MIN && lambda_nm <= PBRT_LAMBDA_MAX)) {
+        const f32 *dense = g_named_dense[id];
+        if (PBRT_LIKELY(dense != nullptr)) {
+            f32 off = lambda_nm - PBRT_LAMBDA_MIN;
+            i32 idx = (i32)off;
+            f32 frac = off - (f32)idx;
+            return c_fmaf(frac, dense[idx + 1] - dense[idx], dense[idx]);
+        }
+        const u8 *hint = g_named_hint[id];
+        if (hint != nullptr) {
+            const f32 *pairs = g_named_spectra[id].data;
+            i32 n = g_named_spectra[id].num_floats / 2;
+            if (lambda_nm <= pairs[0]) return pairs[1] * g_named_norm_scales[id];
+            if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1] * g_named_norm_scales[id];
+            i32 lo = (i32)hint[(i32)(lambda_nm - PBRT_LAMBDA_MIN)];
+            while (lo + 1 < n - 1 && pairs[2 * (lo + 1)] <= lambda_nm) ++lo;
+            f32 l0 = pairs[2 * lo], l1 = pairs[2 * (lo + 1)];
+            f32 t = (l1 > l0) ? ((lambda_nm - l0) / (l1 - l0)) : 0.0f;
+            return c_fmaf(t, pairs[2 * (lo + 1) + 1] - pairs[2 * lo + 1], pairs[2 * lo + 1]) *
+                   g_named_norm_scales[id];
+        }
+    }
     f32 raw = pbrt_eval_pairs_clamped(g_named_spectra[id].data,
                                       g_named_spectra[id].num_floats, lambda_nm);
     return raw * (id < 128 ? g_named_norm_scales[id] : 1.0f);
 }
 
+f32 pbrt_named_spectrum_eval(i32 id, f32 lambda_nm) {
+    if (id < 0 || id >= g_named_spectra_count) return 0.0f;
+    ensure_named_norm_scales();
+    return named_eval_ready(id, lambda_nm);
+}
+
 SampledSpectrum pbrt_named_spectrum_sample(i32 id, const SampledWavelengths *swl) {
+    if (PBRT_UNLIKELY(id < 0 || id >= g_named_spectra_count)) return spec_zero();
+    ensure_named_norm_scales();
+    if (PBRT_LIKELY(id < 128)) {
+        const f32 *dense = g_named_dense[id];
+        if (PBRT_LIKELY(dense != nullptr)) {
+            f32 l0 = swl->lambda[0], l1 = swl->lambda[1];
+            f32 l2 = swl->lambda[2], l3 = swl->lambda[3];
+            if (PBRT_LIKELY(l0 >= PBRT_LAMBDA_MIN && l0 <= PBRT_LAMBDA_MAX &&
+                            l1 >= PBRT_LAMBDA_MIN && l1 <= PBRT_LAMBDA_MAX &&
+                            l2 >= PBRT_LAMBDA_MIN && l2 <= PBRT_LAMBDA_MAX &&
+                            l3 >= PBRT_LAMBDA_MIN && l3 <= PBRT_LAMBDA_MAX)) {
+                f32 o0 = l0 - PBRT_LAMBDA_MIN, o1 = l1 - PBRT_LAMBDA_MIN;
+                f32 o2 = l2 - PBRT_LAMBDA_MIN, o3 = l3 - PBRT_LAMBDA_MIN;
+                i32 i0 = (i32)o0, i1 = (i32)o1, i2 = (i32)o2, i3 = (i32)o3;
+                f32x4 d0 = { dense[i0], dense[i1], dense[i2], dense[i3] };
+                f32x4 d1 = { dense[i0 + 1], dense[i1 + 1], dense[i2 + 1], dense[i3 + 1] };
+                f32x4 fr = { o0 - (f32)i0, o1 - (f32)i1, o2 - (f32)i2, o3 - (f32)i3 };
+                return __builtin_elementwise_fma(fr, d1 - d0, d0);
+            }
+        }
+    }
     return (SampledSpectrum){
-        pbrt_named_spectrum_eval(id, swl->lambda[0]),
-        pbrt_named_spectrum_eval(id, swl->lambda[1]),
-        pbrt_named_spectrum_eval(id, swl->lambda[2]),
-        pbrt_named_spectrum_eval(id, swl->lambda[3])
+        named_eval_ready(id, swl->lambda[0]),
+        named_eval_ready(id, swl->lambda[1]),
+        named_eval_ready(id, swl->lambda[2]),
+        named_eval_ready(id, swl->lambda[3])
     };
 }
 
@@ -343,18 +428,22 @@ RGBSigmoidPoly pbrt_rgb2spec_lookup(const RGBColorSpace *cs, Vec3f rgb) {
 
     i32 maxc = (c[0] > c[1]) ? ((c[0] > c[2]) ? 0 : 2) : ((c[1] > c[2]) ? 1 : 2);
     f32 z = c[maxc];
-    f32 x = c[(maxc + 1) % 3] * (f32)(res - 1) / z;
-    f32 y = c[(maxc + 2) % 3] * (f32)(res - 1) / z;
+    f32 inv_z = (f32)(res - 1) / z;
+    i32 c1_idx = (maxc == 2) ? 0 : (maxc + 1);
+    i32 c2_idx = (maxc == 0) ? 2 : (maxc - 1);
+    f32 x = c[c1_idx] * inv_z;
+    f32 y = c[c2_idx] * inv_z;
 
     i32 xi = i32_min((i32)x, res - 2);
     i32 yi = i32_min((i32)y, res - 2);
-    /* FindInterval: last zi where z_nodes[zi] < z */
+    /* Branchless FindInterval: last zi where z_nodes[zi] < z */
     isize sz = (isize)res - 2, first = 1;
     while (sz > 0) {
-        usize half = (usize)sz >> 1;
-        usize mid = (usize)first + half;
-        if (z_nodes[mid] < z) { first = (isize)mid + 1; sz -= (isize)half + 1; }
-        else                  { sz = (isize)half; }
+        isize half = sz >> 1;
+        isize mid = first + half;
+        bool pred = z_nodes[mid] < z;
+        first = pred ? (mid + 1) : first;
+        sz    = pred ? (sz - half - 1) : half;
     }
     i32 zi = i32_clamp((i32)(first - 1), 0, res - 2);
 
@@ -362,7 +451,7 @@ RGBSigmoidPoly pbrt_rgb2spec_lookup(const RGBColorSpace *cs, Vec3f rgb) {
     f32 dy = y - (f32)yi;
     f32 dz = (z - z_nodes[zi]) / (z_nodes[zi + 1] - z_nodes[zi]);
 
-    /* Layout: data[maxc][z][y][x][3] */
+    /* Layout: data[maxc][z][y][x][3] — 4-wide SIMD trilinear across (c0, c1, c2) */
     usize stride_x = 3;
     usize stride_y = (usize)res * stride_x;
     usize stride_z = (usize)res * stride_y;
@@ -370,32 +459,43 @@ RGBSigmoidPoly pbrt_rgb2spec_lookup(const RGBColorSpace *cs, Vec3f rgb) {
     const f32 *base = data + (usize)maxc * stride_c +
                       (usize)zi * stride_z + (usize)yi * stride_y + (usize)xi * stride_x;
 
-    f32 coeffs[3];
-    for (i32 i = 0; i < 3; ++i) {
-        f32 c000 = base[i];
-        f32 c100 = base[stride_x + i];
-        f32 c010 = base[stride_y + i];
-        f32 c110 = base[stride_y + stride_x + i];
-        f32 c001 = base[stride_z + i];
-        f32 c101 = base[stride_z + stride_x + i];
-        f32 c011 = base[stride_z + stride_y + i];
-        f32 c111 = base[stride_z + stride_y + stride_x + i];
-        coeffs[i] = f32_lerp(dz,
-                             f32_lerp(dy, f32_lerp(dx, c000, c100), f32_lerp(dx, c010, c110)),
-                             f32_lerp(dy, f32_lerp(dx, c001, c101), f32_lerp(dx, c011, c111)));
-    }
-    return (RGBSigmoidPoly){ coeffs[0], coeffs[1], coeffs[2] };
+    const f32 *p000 = base;
+    const f32 *p100 = base + stride_x;
+    const f32 *p010 = base + stride_y;
+    const f32 *p110 = base + stride_y + stride_x;
+    const f32 *p001 = base + stride_z;
+    const f32 *p101 = base + stride_z + stride_x;
+    const f32 *p011 = base + stride_z + stride_y;
+    const f32 *p111 = base + stride_z + stride_y + stride_x;
+
+    f32x4 v000 = { p000[0], p000[1], p000[2], 0.0f };
+    f32x4 v100 = { p100[0], p100[1], p100[2], 0.0f };
+    f32x4 v010 = { p010[0], p010[1], p010[2], 0.0f };
+    f32x4 v110 = { p110[0], p110[1], p110[2], 0.0f };
+    f32x4 v001 = { p001[0], p001[1], p001[2], 0.0f };
+    f32x4 v101 = { p101[0], p101[1], p101[2], 0.0f };
+    f32x4 v011 = { p011[0], p011[1], p011[2], 0.0f };
+    f32x4 v111 = { p111[0], p111[1], p111[2], 0.0f };
+
+    f32x4 vdx = { dx, dx, dx, 0.0f };
+    f32x4 vdy = { dy, dy, dy, 0.0f };
+    f32x4 vdz = { dz, dz, dz, 0.0f };
+
+    f32x4 c00 = __builtin_elementwise_fma(vdx, v100 - v000, v000);
+    f32x4 c10 = __builtin_elementwise_fma(vdx, v110 - v010, v010);
+    f32x4 c01 = __builtin_elementwise_fma(vdx, v101 - v001, v001);
+    f32x4 c11 = __builtin_elementwise_fma(vdx, v111 - v011, v011);
+
+    f32x4 c0  = __builtin_elementwise_fma(vdy, c10 - c00, c00);
+    f32x4 c1  = __builtin_elementwise_fma(vdy, c11 - c01, c01);
+    f32x4 res4 = __builtin_elementwise_fma(vdz, c1 - c0, c0);
+    return (RGBSigmoidPoly){ res4[0], res4[1], res4[2] };
 }
 
 SampledSpectrum pbrt_rgb_albedo_sample(const RGBColorSpace *cs, Vec3f rgb,
                                        const SampledWavelengths *swl) {
     RGBSigmoidPoly p = pbrt_rgb2spec_lookup(cs, rgb);
-    return (SampledSpectrum){
-        pbrt_sigmoid_poly_eval(p, swl->lambda[0]),
-        pbrt_sigmoid_poly_eval(p, swl->lambda[1]),
-        pbrt_sigmoid_poly_eval(p, swl->lambda[2]),
-        pbrt_sigmoid_poly_eval(p, swl->lambda[3])
-    };
+    return pbrt_sigmoid_poly_sample(p, swl);
 }
 
 SampledSpectrum pbrt_rgb_unbounded_sample(const RGBColorSpace *cs, Vec3f rgb,
@@ -405,12 +505,7 @@ SampledSpectrum pbrt_rgb_unbounded_sample(const RGBColorSpace *cs, Vec3f rgb,
     f32 scale = 2.0f * m;
     if (scale == 0.0f) return spec_zero();
     RGBSigmoidPoly p = pbrt_rgb2spec_lookup(cs, v3_scale(clamped, 1.0f / scale));
-    return (SampledSpectrum){
-        scale * pbrt_sigmoid_poly_eval(p, swl->lambda[0]),
-        scale * pbrt_sigmoid_poly_eval(p, swl->lambda[1]),
-        scale * pbrt_sigmoid_poly_eval(p, swl->lambda[2]),
-        scale * pbrt_sigmoid_poly_eval(p, swl->lambda[3])
-    };
+    return pbrt_sigmoid_poly_sample(p, swl) * scale;
 }
 
 SampledSpectrum pbrt_rgb_illuminant_sample(const RGBColorSpace *cs, Vec3f rgb,

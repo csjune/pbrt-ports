@@ -200,6 +200,8 @@ typedef struct PbrtFilm {
     Mat3                  output_rgb_from_sensor_rgb;
     f32                   max_component_value;
     bool                  write_fp16;
+    f32                   render_time_sec;
+    i32                   spp;
     /* Storage for RGB / GBuffer / Spectral */
     i32                   width;
     i32                   height;

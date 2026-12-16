@@ -106,36 +106,113 @@ PBRT_INLINE f32 c_fast_expf(f32 x) {
 }
 
 PBRT_INLINE f32x4 c_fast_exp4f(f32x4 x) {
-    // Lane-wise fast exp matching v4 FastExp (exact zero below -88, no NaN on subnormals)
-    f32x4 r;
-    r.x = c_fast_expf(x.x);
-    r.y = c_fast_expf(x.y);
-    r.z = c_fast_expf(x.z);
-    r.w = c_fast_expf(x.w);
-    return r;
+    // True 4-wide branchless SIMD fast exp (exact zero below -87.33, +inf above 88.72)
+    f32x4 vmin  = { -87.33654475f, -87.33654475f, -87.33654475f, -87.33654475f };
+    f32x4 vmax  = {  88.72283905f,  88.72283905f,  88.72283905f,  88.72283905f };
+    f32x4 vzero = { 0.0f, 0.0f, 0.0f, 0.0f };
+    f32x4 vinf  = { PBRT_INF, PBRT_INF, PBRT_INF, PBRT_INF };
+    i32x4 under = (x < vmin);
+    i32x4 over  = (x > vmax);
+    f32x4 xc    = under ? vmin : (over ? vmax : x);
+    f32x4 xp    = xc * 1.44269504088896341f;
+    f32x4 fxp   = __builtin_elementwise_floor(xp);
+    f32x4 f     = xp - fxp;
+    f32x4 c4    = { 0.0096181291f, 0.0096181291f, 0.0096181291f, 0.0096181291f };
+    f32x4 c3    = { 0.0555041086f, 0.0555041086f, 0.0555041086f, 0.0555041086f };
+    f32x4 c2    = { 0.240226507f,  0.240226507f,  0.240226507f,  0.240226507f  };
+    f32x4 c1    = { 0.693147182f,  0.693147182f,  0.693147182f,  0.693147182f  };
+    f32x4 c0    = { 1.0f, 1.0f, 1.0f, 1.0f };
+    f32x4 two_f = __builtin_elementwise_fma(
+        __builtin_elementwise_fma(
+            __builtin_elementwise_fma(
+                __builtin_elementwise_fma(c4, f, c3), f, c2), f, c1), f, c0);
+    i32x4 k     = __builtin_convertvector(fxp, i32x4);
+    i32x4 bits  = (k + 127) << 23;
+    f32x4 scale;
+    __builtin_memcpy(&scale, &bits, sizeof(scale));
+    f32x4 res   = two_f * scale;
+    res = under ? vzero : res;
+    res = over  ? vinf  : res;
+    return res;
+}
+
+// True 4-wide branchless SIMD logf for positive normal f32x4 (< 1 ULP, zero branches)
+PBRT_INLINE f32x4 c_fast_log4f(f32x4 x) {
+    i32x4 bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    i32x4 e0     = (i32x4)((u32x4)bits >> 23) - 127;
+    i32x4 mb0    = (bits & 0x007FFFFF) | 0x3F800000;
+    i32x4 ge_sq2 = (i32x4)((u32x4)mb0 >= (u32)0x3FB504F3u);
+    i32x4 e      = ge_sq2 ? (e0 + 1) : e0;
+    i32x4 mb     = ge_sq2 ? (mb0 - 0x00800000) : mb0;
+    f32x4 m;
+    __builtin_memcpy(&m, &mb, sizeof(m));
+    f32x4 t      = (m - 1.0f) / (m + 1.0f);
+    f32x4 t2     = t * t;
+    f32x4 c5     = { 1.0f / 11.0f, 1.0f / 11.0f, 1.0f / 11.0f, 1.0f / 11.0f };
+    f32x4 c4     = { 1.0f / 9.0f, 1.0f / 9.0f, 1.0f / 9.0f, 1.0f / 9.0f };
+    f32x4 c3     = { 1.0f / 7.0f, 1.0f / 7.0f, 1.0f / 7.0f, 1.0f / 7.0f };
+    f32x4 c2     = { 0.2f, 0.2f, 0.2f, 0.2f };
+    f32x4 c1     = { 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f };
+    f32x4 c0     = { 1.0f, 1.0f, 1.0f, 1.0f };
+    f32x4 p      = __builtin_elementwise_fma(
+        __builtin_elementwise_fma(
+            __builtin_elementwise_fma(
+                __builtin_elementwise_fma(
+                    __builtin_elementwise_fma(c5, t2, c4), t2, c3), t2, c2), t2, c1), t2, c0);
+    f32x4 ef     = __builtin_convertvector(e, f32x4);
+    f32x4 ln2_hi = { 0.693145751953125f, 0.693145751953125f, 0.693145751953125f, 0.693145751953125f };
+    f32x4 ln2_lo = { 1.428606765330187e-6f, 1.428606765330187e-6f, 1.428606765330187e-6f, 1.428606765330187e-6f };
+    return __builtin_elementwise_fma(ef, ln2_hi, __builtin_elementwise_fma(ef, ln2_lo, (2.0f * t) * p));
 }
 
 PBRT_INLINE f32 c_fast_logf(f32 x) {
-    if (x <= 0.0f) return x == 0.0f ? -PBRT_INF : PBRT_NAN;
+    if (PBRT_UNLIKELY(x <= 0.0f)) return x == 0.0f ? -PBRT_INF : PBRT_NAN;
     u32 u = f32_to_u32(x);
     i32 e = (i32)((u >> 23) & 0xFFu) - 127;
-    if (e == -127) {
-        // Subnormal: normalize by multiplying by 2^24
+    if (PBRT_UNLIKELY(e == -127)) {
         u = f32_to_u32(x * 16777216.0f);
         e = (i32)((u >> 23) & 0xFFu) - 127 - 24;
     }
-    f32 m = u32_to_f32((u & 0x007FFFFFu) | 0x3F800000u);
-    // Reduce m into [sqrt(0.5), sqrt(2)]
-    if (m > 1.41421356237f) {
-        m *= 0.5f;
-        ++e;
-    }
+    u32 mb0 = (u & 0x007FFFFFu) | 0x3F800000u;
+    bool ge = (mb0 >= 0x3FB504F3u);
+    e += (i32)ge;
+    f32 m = u32_to_f32(mb0 - (ge ? 0x00800000u : 0u));
     f32 t = (m - 1.0f) / (m + 1.0f);
     f32 t2 = t * t;
-    f32 p = c_fmaf(c_fmaf(c_fmaf(0.142857143f, t2, 0.2f), t2, 0.333333333f), t2, 1.0f);
-    return c_fmaf((f32)e, 0.69314718056f, 2.0f * t * p);
+    f32 p = c_fmaf(c_fmaf(c_fmaf(c_fmaf(c_fmaf(1.0f / 11.0f, t2, 1.0f / 9.0f), t2, 1.0f / 7.0f),
+                                 t2, 0.2f), t2, 1.0f / 3.0f), t2, 1.0f);
+    return c_fmaf((f32)e, 0.693145751953125f, c_fmaf((f32)e, 1.428606765330187e-6f, 2.0f * t * p));
 }
 
-PBRT_INLINE f32 c_fast_sinf(f32 x) { return c_sinf(x); }
-PBRT_INLINE f32 c_fast_cosf(f32 x) { return c_cosf(x); }
-PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) { c_sincosf(x, s, c); }
+PBRT_INLINE f32 c_fast_log2f(f32 x) {
+    return c_fast_logf(x) * 1.44269504088896341f;
+}
+
+// Correctly-rounded (~0.5 ULP) inline Cody-Waite sincos (branchless quadrant, f32-degree in f64)
+PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) {
+    if (PBRT_UNLIKELY(!(c_fabsf(x) <= 100000.0f))) {
+        c_sincosf(x, s, c);
+        return;
+    }
+    f64 xd = (f64)x;
+    f64 kd = c_rint(xd * 0.636619772367581343075535053490057448);
+    f64 r  = c_fma(-kd, 1.57079632679489661923132169163975144, xd);
+    f64 r2 = r * r;
+    f64 ps = c_fma(c_fma(c_fma(c_fma(2.755731922398589e-6, r2, -1.984126984126984e-4), r2,
+                               8.333333333333333e-3), r2, -1.6666666666666666e-1), r * r2, r);
+    f64 pc = c_fma(c_fma(c_fma(c_fma(-2.755731922398589e-7, r2, 2.480158730158730e-5), r2,
+                               -1.388888888888889e-3), r2, 4.1666666666666664e-2),
+                   r2 * r2, c_fma(-0.5, r2, 1.0));
+    i32 q  = (i32)kd;
+    bool sw = (q & 1) != 0;
+    f32 s0 = (f32)(sw ? pc : ps);
+    f32 c0 = (f32)(sw ? ps : pc);
+    u32 sm = (u32)(q & 2) << 30;
+    u32 cm = (u32)((q + 1) & 2) << 30;
+    *s = u32_to_f32(f32_to_u32(s0) ^ sm);
+    *c = u32_to_f32(f32_to_u32(c0) ^ cm);
+}
+
+PBRT_INLINE f32 c_fast_sinf(f32 x) { f32 s, c; c_fast_sincosf(x, &s, &c); return s; }
+PBRT_INLINE f32 c_fast_cosf(f32 x) { f32 s, c; c_fast_sincosf(x, &s, &c); return c; }

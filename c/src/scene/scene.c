@@ -2077,7 +2077,9 @@ typedef struct StreamImgMipCtx {
 static void stream_img_mip_worker(i64 idx, void *raw) {
     StreamImgMipCtx *c = (StreamImgMipCtx *)raw;
     RawImgEntry *ent = &c->raw_imgs[idx];
-    ent->loaded = c_image_read(ent->path, ent->enc, ent->gamma, &ent->img);
+    ent->loaded = ent->keep_for_light
+                      ? c_image_read(ent->path, ent->enc, ent->gamma, &ent->img)
+                      : c_image_read_compact(ent->path, ent->enc, ent->gamma, &ent->img);
     if (!ent->loaded) {
         if (!c->quiet)
             c_eprintf("warning: failed to load image \"%s\"\n", ent->path);
@@ -4681,6 +4683,18 @@ static bool finalize_builder_into_scene(SceneBuilder *b, f64 parse_sec,
     }
 
     pbrt_mat_store_bake(&s->materials, &s->textures);
+    if (s->bvh) {
+        for (u32 gi = 0; gi < s->bvh->n_groups; ++gi) {
+            PbrtShapeGroup *g = &s->bvh->groups[gi];
+            if (g->shape_kind != PBRT_SHAPE_INSTANCE &&
+                g->area_light_id < 0 && g->alpha_tex_id < 0 &&
+                (g->material_id < 0 ||
+                 (g->material_id < s->materials.n_materials &&
+                  s->materials.materials[g->material_id].kind == PBRT_MAT_NONE))) {
+                g->flags |= 1u;
+            }
+        }
+    }
     s->build_time_sec = sys_time_sec() - t_build0;
     return true;
 

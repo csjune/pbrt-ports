@@ -85,7 +85,7 @@ PBRT_INLINE Vec2f pbrt_sample_uniform_disk_polar(Vec2f u) {
     f32 r = c_sqrtf(u.x);
     f32 theta = 2.0f * PBRT_PI * u.y;
     f32 s, c;
-    c_sincosf(theta, &s, &c);
+    c_fast_sincosf(theta, &s, &c);
     return (Vec2f){ r * c, r * s };
 }
 
@@ -101,7 +101,7 @@ PBRT_INLINE Vec2f pbrt_sample_uniform_disk_concentric(Vec2f u) {
         theta = PBRT_PI_OVER_2 - PBRT_PI_OVER_4 * (uo.x / uo.y);
     }
     f32 s, c;
-    c_sincosf(theta, &s, &c);
+    c_fast_sincosf(theta, &s, &c);
     return (Vec2f){ r * c, r * s };
 }
 
@@ -110,7 +110,7 @@ PBRT_INLINE Vec3f pbrt_sample_uniform_hemisphere(Vec2f u) {
     f32 r = c_safe_sqrtf(1.0f - z * z);
     f32 phi = 2.0f * PBRT_PI * u.y;
     f32 s, c;
-    c_sincosf(phi, &s, &c);
+    c_fast_sincosf(phi, &s, &c);
     return (Vec3f){ r * c, r * s, z };
 }
 
@@ -131,7 +131,7 @@ PBRT_INLINE Vec3f pbrt_sample_uniform_sphere(Vec2f u) {
     f32 r = c_safe_sqrtf(1.0f - z * z);
     f32 phi = 2.0f * PBRT_PI * u.y;
     f32 s, c;
-    c_sincosf(phi, &s, &c);
+    c_fast_sincosf(phi, &s, &c);
     return (Vec3f){ r * c, r * s, z };
 }
 
@@ -242,10 +242,13 @@ f32  pbrt_sample_catmull_rom_2d(const f32 *nodes1, i32 n1, const f32 *nodes2, i3
 typedef struct PiecewiseConstant1D {
     f32 *func;
     f32 *cdf;
+    u16 *cdf_lut;
     i32  n;
     f32  min_val;
     f32  max_val;
     f32  func_int;
+    f32  inv_func_int;
+    f32  inv_n;
 } PiecewiseConstant1D;
 
 void pbrt_pc1d_init(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val, f32 max_val);
@@ -356,7 +359,14 @@ typedef struct PbrtDigitPermTable {
     i32  seed;
     i32  offsets[PBRT_PRIME_TABLE_SIZE];
     i32  n_digits[PBRT_PRIME_TABLE_SIZE];
+    u64  div_mult[PBRT_PRIME_TABLE_SIZE];
+    u8   div_shift[PBRT_PRIME_TABLE_SIZE];
+    u8   tail_safe[PBRT_PRIME_TABLE_SIZE];
+    f32  inv_base_n[PBRT_PRIME_TABLE_SIZE];
+    i32  tail_offsets[PBRT_PRIME_TABLE_SIZE];
     u16 *perms;
+    u64 *base_pow_rem;
+    u64 *zero_tail;
 } PbrtDigitPermTable;
 
 typedef struct PbrtSampler {
@@ -384,6 +394,8 @@ typedef struct PbrtSampler {
     i32                   sobol_scale;
     i32                   sobol_log2_scale;
     i64                   sobol_index;
+    i32                   sobol_n_bits;
+    u8                    sobol_bits[PBRT_SOBOL_MATRIX_SIZE];
     i32                   zsobol_log2_spp;
     i32                   zsobol_n_base4_digits;
     u64                   zsobol_morton;

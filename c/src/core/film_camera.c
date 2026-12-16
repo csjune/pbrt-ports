@@ -1027,6 +1027,7 @@ static void mc_deinterleave_predict(const u8 *src, u8 *dst, usize n) {
 
 static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixel_bounds,
                                    Point2i full_res, PbrtColorSpaceId cs_id, bool write_half,
+                                   f32 render_time_sec, i32 spp,
                                    i32 n_ch, const char *const *ch_names, const f32 *const *planes) {
     /* OpenEXR requires channels sorted lexicographically by name */
     i32 *order = (i32 *)sys_alloc((usize)n_ch * sizeof(i32));
@@ -1091,6 +1092,10 @@ static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixe
         f32 chr[8] = { cs->r.x, cs->r.y, cs->g.x, cs->g.y, cs->b.x, cs->b.y, cs->w.x, cs->w.y };
         mc_push_attr(&ob, "chromaticities", "chromaticities", chr, 32);
     }
+    if (render_time_sec > 0.0f)
+        mc_push_attr(&ob, "renderTimeSeconds", "float", &render_time_sec, 4);
+    if (spp > 0)
+        mc_push_attr(&ob, "samplesPerPixel", "int", &spp, 4);
 
     mc_push_u8(&ob, 0); /* End header */
 
@@ -1232,7 +1237,8 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
         }
         bool ok = write_multichannel_exr(path, film->width, film->height, film->pixel_bounds,
                                          film->full_resolution, film->colorspace->id,
-                                         film->write_fp16, 25, gbuf_names, planes);
+                                         film->write_fp16, film->render_time_sec, film->spp,
+                                         25, gbuf_names, planes);
         sys_free(slab);
         return ok;
     }
@@ -1289,7 +1295,8 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
         }
         bool ok = write_multichannel_exr(path, film->width, film->height, film->pixel_bounds,
                                          film->full_resolution, film->colorspace->id,
-                                         film->write_fp16, n_ch, names, planes);
+                                         film->write_fp16, film->render_time_sec, film->spp,
+                                         n_ch, names, planes);
         sys_free(slab); sys_free(names); sys_free(name_buf); sys_free(planes);
         return ok;
     }
@@ -1324,7 +1331,9 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
         .data_x1 = film->pixel_bounds.pmax.x,
         .data_y1 = film->pixel_bounds.pmax.y,
         .full_w = film->full_resolution.x,
-        .full_h = film->full_resolution.y
+        .full_h = film->full_resolution.y,
+        .render_time_sec = film->render_time_sec,
+        .spp = film->spp
     };
 
     bool ok;

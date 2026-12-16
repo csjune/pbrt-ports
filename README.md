@@ -9,10 +9,17 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 | [`v4/`](v4/) | **C++ (`mmp/pbrt-v4`)** | Upstream reference implementation (`git submodule`, pinned commit) | [v4/README.md](https://github.com/mmp/pbrt-v4) |
 | [`cs/`](cs/) | **C# (.NET 11 / C# 15)** | C# CPU & Wavefront port | [cs/README.md](cs/README.md) |
 | [`v4o/`](v4o/) | **C++20 (Clang ThinLTO)** | Optimized standalone C++20 fork | [v4o/README.md](v4o/README.md) |
-| [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 ThinLTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
+| [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 
 ## Quick Build & Test
+
+### C# (.NET 11)
+```sh
+cd cs
+dotnet test Pbrt.sln -c Release
+dotnet test Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
+```
 
 ### Optimized C++20 (`v4o/`)
 ```sh
@@ -22,11 +29,12 @@ ninja -C v4o/build pbrt imgtool pbrt_test
 ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 ```
 
-### C# (.NET 11)
+### Zero-CRT C23 (Linux x86-64, Clang 23+)
 ```sh
-cd cs
-dotnet test Pbrt.sln -c Release
-dotnet test Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
+cd c
+python3 tools/gen_tables.py ../v4o/src/pbrt/util  # generates gitignored #embed LUTs
+make -j gen-rgb2spec                              # generates 4x 64^3 RGB2Spec tables
+make -j apps test check-zero-crt
 ```
 
 ### Zero-CRT LLVM IR (Linux x86-64, LLVM 23+ & [`lml`](https://github.com/lml-pkg/lml))
@@ -37,14 +45,6 @@ python3 tools/gen_tables.py  # generates gitignored PMJ02/BlueNoise bins from v4
 lml lint
 lml test
 lml build
-```
-
-### Zero-CRT C23 (Linux x86-64, Clang 23+)
-```sh
-cd c
-python3 tools/gen_tables.py ../v4o/src/pbrt/util  # generates gitignored #embed LUTs
-make -j gen-rgb2spec                              # generates 4x 64^3 RGB2Spec tables
-make -j apps test check-zero-crt
 ```
 
 ## 4-Way Benchmark
@@ -58,8 +58,8 @@ Linux x86-64 (i9-12900K, 16 threads, `performance` mode), 19 scenes from [`mmp/p
 | **`pbrt-v4`** *(baseline)* | `51.1 MB` | `50.8 MB` | 11 `.so` libs (`libc`, `libOpenEXR`, …) |
 | **`cs/`** (.NET 11) | 48.2 MB (+ .NET 11) | 48.5 MB (+ .NET 11) | .NET 11 runtime |
 | **`v4o/`** (Clang 23 ThinLTO) | 51.6 MB | 42.1 MB | 11 `.so` libs (`libc`, `libOpenEXR`, …) |
-| **`ll/`** (Zero-CRT LLVM 23) | **43.3 MB** | **0.69 MB** | **`[]` (Zero-CRT)** |
 | **`c/`** (Zero-CRT C23, Clang 23) | 43.8 MB | 0.76 MB | **`[]` (Zero-CRT)** |
+| **`ll/`** (Zero-CRT LLVM 23) | **43.3 MB** | **0.69 MB** | **`[]` (Zero-CRT)** |
 
 ### Scene Results
 

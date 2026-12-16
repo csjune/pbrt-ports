@@ -1,12 +1,12 @@
 # Cross-Port Optimization Matrix
 
-Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `ll/`, `c/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
+Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `c/`, `ll/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
 
 **Legend:** `✅` Implemented · `⚠️` Partial / alternative trade-off · `❌` Not implemented · `➖` N/A for runtime
 
 ## Summary Table
 
-| Category | Optimization | `cs/` (.NET 11) | `v4o/` (C++20) | `ll/` (LLVM 23 IR) | `c/` (Zero-CRT C23) | Notes |
+| Category | Optimization | `cs/` (.NET 11) | `v4o/` (C++20) | `c/` (Zero-CRT C23) | `ll/` (LLVM 23 IR) | Notes |
 |---|---|:---:|:---:|:---:|:---:|---|
 | **BVH & Geometry** | 8-wide quantized BVH (`CWBVH8` / `MBVH8`) + AVX2 watertight `Tri8` | ✅ | ✅ | ✅ | ✅ | 128B 2-cache-line nodes + 288B SoA `Tri8` vertex blocks; compact outlined traversal + stackless leaf-only root |
 | **BVH & Geometry** | Dedicated `AlphaTri8` SoA leaf (inline UV + alpha sidecar) | ✅ | ✅ | ✅ | ✅ | Avoids generic primitive fallback on alpha-masked foliage/meshes |
@@ -15,7 +15,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 | **BVH & Geometry** | 2-level TLAS/BLAS instancing + inline `HotInstance` | ✅ | ✅ | ✅ | ✅ | Direct ray transform into shared prototype BLAS with compact raw-hit BLAS traversal |
 | **BVH & Geometry** | Deferred `SurfaceInteraction` construction (closest hit only) | ✅ | ✅ | ✅ | ✅ | Evaluates shading normals/partials at most once per ray; unmanaged raw winner in `cs/` (zero hot write barriers) |
 | **BVH & Geometry** | Parallel SAH BVH2 + parallel CWBVH8 collapse + parallel displacement | ✅ | ✅ | ✅ | ✅ | Multi-threaded top-frontier binning, 32B indexed build nodes (`v4o/`), LPT subtree scheduling, BFS displace |
-| **BVH & Geometry** | O(1)-scratch in-place parallel Hoare BVH partitioning | ⚠️ | ✅ | ✅ | ⚠️ | `v4o/` & `ll/` partition in-place; `cs/` & `c/` use a ping-pong buffer (`c/` frees it before `BVH2` page-faulting) |
+| **BVH & Geometry** | O(1)-scratch in-place parallel Hoare BVH partitioning | ⚠️ | ✅ | ⚠️ | ✅ | `v4o/` & `ll/` partition in-place; `cs/` & `c/` use a ping-pong buffer (`c/` frees it before `BVH2` page-faulting) |
 | **BVH & Geometry** | Low-RSS geometry & BVH build cleanup | ✅ | ✅ | ✅ | ✅ | Compact prim refs, destructive/consume builds, staged large BLAS builds, early temp frees |
 | **BVH & Geometry** | Post-BVH original `mesh->p` vertex array drop *(future)* | ❌ | ❌ | ❌ | ❌ | `Tri8` already embeds vertex positions; dropping `mesh->p` on non-emissive meshes saves ~1.7 GiB steady RSS on `kroken` |
 | **Shading & Math** | Full-importance `LightBVH` 2-wide SIMD with precomputed sibling constants | ✅ | ✅ | ✅ | ✅ | Exact upstream directional/normal cone importance in `Sample` & `PMF` with decoded sibling-pair constants |
@@ -33,18 +33,18 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 | **Textures & Media** | Non-blocking parallel asset, texture, and PLY loading + streaming parser | ✅ | ✅ | ✅ | ✅ | Bounded worker pools, SIMD PNG/Adler-32, streaming UTF-8 parser (`cs/`), parallel PLY/MIPMap |
 | **Runtime & Build** | Transparent Huge Pages (`madvise(MADV_HUGEPAGE)`) for large allocations | ✅ | ✅ | ✅ | ✅ | Page-aligned `MADV_HUGEPAGE` on dense `>= 2 MiB` BVH/mesh/texture allocations on Linux across all 4 ports |
 | **Runtime & Build** | `preserve_all` calling convention for hot NanoVDB probes | ➖ | ✅ | ✅ | ✅ | Cold NanoVDB leaf-miss/boundary probes preserve caller registers (`preserve_allcc` / `__attribute__((preserve_all))`) |
-| **Runtime & Build** | LTO / aggressive inlining / Zero-CRT (`NeededLibraries: []`) | ✅ | ✅ | ✅ | ✅ | `.NET 11` Dynamic Tiered PGO (`cs/`), Clang 23 ThinLTO (`v4o/`, `c/`), LLVM 23 Full LTO (`ll/`); `ll/` & `c/` are Zero-CRT |
-| **Runtime & Build** | Profile-Guided Optimization (PGO) / BOLT *(future)* | ✅ | ❌ | ❌ | ❌ | `.NET 11` enables Dynamic PGO by default; static PGO/BOLT not yet wired for `v4o/`, `ll/`, `c/` |
+| **Runtime & Build** | LTO / aggressive inlining / Zero-CRT (`NeededLibraries: []`) | ✅ | ✅ | ✅ | ✅ | `.NET 11` Dynamic Tiered PGO (`cs/`), Clang 23 ThinLTO (`v4o/`, `c/`), LLVM 23 Full LTO (`ll/`); `c/` & `ll/` are Zero-CRT |
+| **Runtime & Build** | Profile-Guided Optimization (PGO) / BOLT *(future)* | ✅ | ❌ | ❌ | ❌ | `.NET 11` enables Dynamic PGO by default; static PGO/BOLT not yet wired for `v4o/`, `c/`, `ll/` |
 
 ## Remaining Cross-Port Trade-offs
 
-All portable runtime and micro-architectural optimizations are now aligned across `cs/`, `v4o/`, `ll/`, and `c/`. Only two structural trade-offs differ by design:
+All portable runtime and micro-architectural optimizations are now aligned across `cs/`, `v4o/`, `c/`, and `ll/`. Only two structural trade-offs differ by design:
 
 1. **O(1)-scratch in-place parallel Hoare BVH partition** — [`v4o/src/pbrt/cpu/aggregates.cpp`](v4o/src/pbrt/cpu/aggregates.cpp) and [`ll/lib/core/bvh.ll`](ll/lib/core/bvh.ll) partition in-place; [`cs/src/Pbrt/Cpu/MBVH8.cs`](cs/src/Pbrt/Cpu/MBVH8.cs) and [`c/src/geo/bvh.c`](c/src/geo/bvh.c) use a streaming ping-pong buffer (`c/` frees it prior to `BVH2` page-faulting so Peak RSS is unaffected).
-2. **Dynamic vs. Static PGO** — `.NET 11` (`cs/`) enables Dynamic PGO automatically at runtime, whereas AOT native builds (`v4o/`, `ll/`, `c/`) intentionally omit scene-specific static PGO/BOLT profiles to keep cross-scene benchmarks fair.
+2. **Dynamic vs. Static PGO** — `.NET 11` (`cs/`) enables Dynamic PGO automatically at runtime, whereas AOT native builds (`v4o/`, `c/`, `ll/`) intentionally omit scene-specific static PGO/BOLT profiles to keep cross-scene benchmarks fair.
 
 ## Unimplemented Future Candidates
 
 - **Post-BVH `mesh->p` vertex drop**: Release original triangle vertex buffers on non-emissive meshes once `Tri8` blocks are packed (saves ~1.7 GiB steady-state RSS on `kroken`).
-- **Static PGO / BOLT**: Add optional profile-guided build targets for Clang 23 / LLVM 23 (`v4o/`, `ll/`, `c/`).
+- **Static PGO / BOLT**: Add optional profile-guided build targets for Clang 23 / LLVM 23 (`v4o/`, `c/`, `ll/`).
 - **Primary-ray packets**: Coherent 4/8-wide camera-ray packet traversal for CPU cache efficiency.

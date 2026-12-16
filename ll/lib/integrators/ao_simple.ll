@@ -136,6 +136,7 @@ declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
+declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
 declare i32 @pbrt_image_write(ptr, ptr)
 declare void @lml_img_free(ptr)
 
@@ -507,7 +508,9 @@ s_loop:
   br i1 %sdone, label %x_flush, label %s_step
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
-  %u_flt = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
   %ox = extractvalue %struct.Vec2f %foff, 0
@@ -516,11 +519,9 @@ s_step:
   %fy = fadd contract nsz float %fy0, %oy
   %pf0 = insertvalue %struct.Vec2f poison, float %fx, 0
   %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
-  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %u_time = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time)
-  %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
   %L = call <4 x float> @ao_li_ex(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
@@ -996,7 +997,9 @@ s_loop:
   br i1 %sdone, label %x_flush, label %s_step
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
-  %u_flt = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
   %ox = extractvalue %struct.Vec2f %foff, 0
@@ -1005,11 +1008,9 @@ s_step:
   %fy = fadd contract nsz float %fy0, %oy
   %pf0 = insertvalue %struct.Vec2f poison, float %fx, 0
   %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
-  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %u_time = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time)
-  %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
   %L = call <4 x float> @simplepath_li_ex(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
@@ -1339,7 +1340,9 @@ s_loop:
   br i1 %sdone, label %x_flush, label %s_step
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
-  %u_flt = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
   %ox = extractvalue %struct.Vec2f %foff, 0
@@ -1348,11 +1351,9 @@ s_step:
   %fy = fadd contract nsz float %fy0, %oy
   %pf0 = insertvalue %struct.Vec2f poison, float %fx, 0
   %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
-  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %u_time = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time)
-  %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
   %L = call <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:

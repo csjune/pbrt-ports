@@ -4,8 +4,14 @@
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
-; 0:base, 1:magic_m, 2:limit, 3:inv_base, 4:tail (perm[0]/(base-1)), 5:perm_off, 6:magic_sh
-%struct.HaltonBaseInfo = type { i64, i64, i64, double, double, i32, i32 }
+; Exact pbrt-v4 DigitPermutation per-base descriptor (bi in 0..127)
+; 0:base, 1:magic_m, 2:magic_sh, 3:n_digits, 4:perm_off, 5:tail_off, 6:inv_base_nd (float)
+%struct.HaltonBaseInfo = type { i64, i64, i32, i32, i32, i32, float }
+; 2-digit combined base-p^2 descriptor for small odd primes p=3..31 (bi=1..10)
+; 0:base2, 1:magic_m2, 2:magic_sh2, 3:n_pairs, 4:perm2_off
+%struct.HaltonBase2Info = type { i64, i64, i32, i32, i32 }
+; Exact integer tail entry for early exit when a == 0 at digit d: rev_final = rev * pow_rem + tail_int
+%struct.HaltonTailEntry = type { i64, i64 }
 
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
@@ -26,13 +32,13 @@ declare i32 @pbrt_find_interval_f32(ptr readonly captures(none), i32, float) mem
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 
 @g_halton_lut_ready = internal global i32 0, align 4
-@g_halton_ext_ready = internal global i32 0, align 4
-@g_halton_info = internal global [1000 x %struct.HaltonBaseInfo] zeroinitializer, align 64
-@g_halton_perms = internal global [41744 x i16] zeroinitializer, align 64
-@g_halton_perms_ext = internal global [3641172 x i16] zeroinitializer, align 64
-; 2-digit combined base-p^2 tables for small odd primes p=3..31 (bi=1..10, 3354 entries = 6.7 KiB L1-resident)
-@g_halton_info2 = internal global [11 x %struct.HaltonBaseInfo] zeroinitializer, align 64
-@g_halton_perms2 = internal global [3354 x i16] zeroinitializer, align 64
+@g_halton_b2_mask = internal global i64 0, align 8
+@g_halton_info = internal global [128 x %struct.HaltonBaseInfo] zeroinitializer, align 64
+@g_halton_perms = internal global [177523 x i16] zeroinitializer, align 64
+@g_halton_tails = internal global [778 x %struct.HaltonTailEntry] zeroinitializer, align 64
+; 2-digit combined base-p^2 tables for small odd primes p=3..31 (bi=1..10, 10859 entries = 21.2 KiB L1-resident)
+@g_halton_info2 = internal global [11 x %struct.HaltonBase2Info] zeroinitializer, align 64
+@g_halton_perms2 = internal global [10859 x i16] zeroinitializer, align 64
 
 @g_primes = external constant [1000 x i32]
 @g_sobol_matrices32 = external constant [212992 x i8]
@@ -877,60 +883,138 @@ done:
   ret { i64, i32 } %r1
 }
 
-; Build Halton PermuteDigits info + perm entries for bi in [bi_start, bi_end) into perms_arr
-define internal void @halton_build_range(i64 %bi_start, i64 %bi_end, ptr %perms_arr) nounwind {
+; Exact pbrt-v4 (uint32_t)Hash(int a, int b, uint32_t c) = (uint32_t)MurmurHash64A(12 bytes, seed=0)
+define internal i32 @halton_murmur64a_3x32(i32 %a, i32 %b, i32 %c) nounwind memory(none) alwaysinline {
+entry:
+  %a64 = zext i32 %a to i64
+  %b64 = zext i32 %b to i64
+  %b_sh = shl i64 %b64, 32
+  %k0 = or i64 %a64, %b_sh
+  %k1 = mul i64 %k0, -4132994306676758123 ; 0xc6a4a7935bd1e995
+  %k1s = lshr i64 %k1, 47
+  %k2 = xor i64 %k1, %k1s
+  %k3 = mul i64 %k2, -4132994306676758123
+  %h0 = mul i64 12, -4132994306676758123
+  %h1 = xor i64 %h0, %k3
+  %h2 = mul i64 %h1, -4132994306676758123
+  %c64 = zext i32 %c to i64
+  %h3 = xor i64 %h2, %c64
+  %h4 = mul i64 %h3, -4132994306676758123
+  %h4s = lshr i64 %h4, 47
+  %h5 = xor i64 %h4, %h4s
+  %h6 = mul i64 %h5, -4132994306676758123
+  %h6s = lshr i64 %h6, 47
+  %h7 = xor i64 %h6, %h6s
+  %res = trunc i64 %h7 to i32
+  ret i32 %res
+}
+
+; Build exact pbrt-v4 DigitPermutation tables for bi in [0, 128) (seed=0), plus base-2 XOR mask & integer tail tables
+define internal void @halton_build_tables() nounwind {
 entry:
   br label %prime_loop
 prime_loop:
-  %bi = phi i64 [ %bi_start, %entry ], [ %bi_next, %prime_done ]
-  %off = phi i64 [ 0, %entry ], [ %off_next, %prime_done ]
-  %p_done = icmp uge i64 %bi, %bi_end
+  %bi = phi i64 [ 0, %entry ], [ %bi_next, %prime_done ]
+  %poff = phi i64 [ 0, %entry ], [ %row_off, %prime_done ]
+  %toff = phi i64 [ 0, %entry ], [ %toff_next, %prime_done ]
+  %p_done = icmp uge i64 %bi, 128
   br i1 %p_done, label %all_done, label %prime_body
 prime_body:
   %pp = getelementptr [1000 x i32], ptr @g_primes, i64 0, i64 %bi
   %base32 = load i32, ptr %pp, align 4
   %base = zext i32 %base32 to i64
   %bm1 = sub i32 %base32, 1
+  %bf = uitofp i32 %base32 to float
+  %bm1f = uitofp i32 %bm1 to float
+  %inv_b = fdiv float 1.0, %bf
+  br label %nd_loop
+nd_loop:
+  %nd = phi i32 [ 0, %prime_body ], [ %nd_next, %nd_step ]
+  %inv_bm = phi float [ 1.0, %prime_body ], [ %inv_bm_next, %nd_step ]
+  %bm1_p = fmul float %bm1f, %inv_bm
+  %om_p = fsub float 1.0, %bm1_p
+  %nd_cont = fcmp olt float %om_p, 1.0
+  br i1 %nd_cont, label %nd_step, label %nd_done
+nd_step:
+  %nd_next = add nuw nsw i32 %nd, 1
+  %inv_bm_next = fmul float %inv_bm, %inv_b
+  br label %nd_loop
+nd_done:
   %mg = call { i64, i32 } @halton_compute_magic(i32 %base32)
   %magic_m = extractvalue { i64, i32 } %mg, 0
   %magic_sh = extractvalue { i64, i32 } %mg, 1
-  ; Signed i63 limit so sitofp i64 -> double emits single vcvtsi2sd!
-  %lim_div = udiv i64 9223372036854775807, %base
-  %limit = sub i64 %lim_div, %base
-  %bd = sitofp i64 %base to double
-  %inv_base = fdiv double 1.0, %bd
-  %bi32 = trunc i64 %bi to i32
-  %h_in0 = shl i32 %bi32, 4
-  %h_in1 = add i32 %h_in0, 1
-  %h_in64 = zext i32 %h_in1 to i64
-  %mh = call i64 @lml_mix_bits(i64 %h_in64)
-  %hash0 = trunc i64 %mh to i32
-  br label %pick_hash
-pick_hash:
-  ; Ensure perm[0] < base - 1 so geometric tail perm[0]/(base-1) < 1.0 strictly
-  %hash = phi i32 [ %hash0, %prime_body ], [ %hash_next, %pick_hash ]
-  %p0_chk = call i32 @permute_element_s(i32 0, i32 %base32, i32 %hash)
-  %p0_bad = icmp eq i32 %p0_chk, %bm1
-  %hash_next = add i32 %hash, 1
-  br i1 %p0_bad, label %pick_hash, label %dig_loop
+  br label %di_loop
+di_loop:
+  %di = phi i32 [ 0, %nd_done ], [ %di_next, %di_done ]
+  %row_off = phi i64 [ %poff, %nd_done ], [ %row_off_next, %di_done ]
+  %b2m = phi i64 [ 0, %nd_done ], [ %b2m_next, %di_done ]
+  %di_end = icmp sge i32 %di, %nd
+  br i1 %di_end, label %build_tails, label %di_body
+di_body:
+  %dseed = call i32 @halton_murmur64a_3x32(i32 %base32, i32 %di, i32 0)
+  br label %dig_loop
 dig_loop:
-  %d = phi i32 [ 0, %pick_hash ], [ %d_next, %dig_loop ]
-  %pd = call i32 @permute_element_s(i32 %d, i32 %base32, i32 %hash)
+  %d = phi i32 [ 0, %di_body ], [ %d_next, %dig_loop ]
+  %pd = call i32 @permute_element_s(i32 %d, i32 %base32, i32 %dseed)
   %pd16 = trunc i32 %pd to i16
   %d64 = zext i32 %d to i64
-  %pidx = add i64 %off, %d64
-  %pdst = getelementptr i16, ptr %perms_arr, i64 %pidx
+  %pidx = add i64 %row_off, %d64
+  %pdst = getelementptr [177523 x i16], ptr @g_halton_perms, i64 0, i64 %pidx
   store i16 %pd16, ptr %pdst, align 2
-  %d_next = add i32 %d, 1
+  %d_next = add nuw nsw i32 %d, 1
   %d_more = icmp ult i32 %d_next, %base32
-  br i1 %d_more, label %dig_loop, label %prime_done
+  br i1 %d_more, label %dig_loop, label %di_done
+di_done:
+  %p0_p = getelementptr [177523 x i16], ptr @g_halton_perms, i64 0, i64 %row_off
+  %p0_16 = load i16, ptr %p0_p, align 2
+  %p0_64 = zext i16 %p0_16 to i64
+  %b2m_sh = shl i64 %b2m, 1
+  %b2m_next = or i64 %b2m_sh, %p0_64
+  %row_off_next = add i64 %row_off, %base
+  %di_next = add nuw nsw i32 %di, 1
+  br label %di_loop
+build_tails:
+  %is_b0 = icmp eq i64 %bi, 0
+  br i1 %is_b0, label %store_b2m, label %tail_init
+store_b2m:
+  store i64 %b2m, ptr @g_halton_b2_mask, align 8
+  br label %tail_init
+tail_init:
+  %nd64 = zext nneg i32 %nd to i64
+  %tn_idx = add i64 %toff, %nd64
+  %tn_p = getelementptr [778 x %struct.HaltonTailEntry], ptr @g_halton_tails, i64 0, i64 %tn_idx
+  %tn0 = getelementptr %struct.HaltonTailEntry, ptr %tn_p, i64 0, i32 0
+  %tn1 = getelementptr %struct.HaltonTailEntry, ptr %tn_p, i64 0, i32 1
+  store i64 1, ptr %tn0, align 8
+  store i64 0, ptr %tn1, align 8
+  %td_init = sub nsw i32 %nd, 1
+  br label %tail_loop
+tail_loop:
+  %td = phi i32 [ %td_init, %tail_init ], [ %td_next, %tail_step ]
+  %pr_prev = phi i64 [ 1, %tail_init ], [ %pr_cur, %tail_step ]
+  %ti_prev = phi i64 [ 0, %tail_init ], [ %ti_cur, %tail_step ]
+  %td_done = icmp slt i32 %td, 0
+  br i1 %td_done, label %prime_done, label %tail_step
+tail_step:
+  %td64 = zext nneg i32 %td to i64
+  %td_row = mul i64 %td64, %base
+  %td_pidx = add i64 %poff, %td_row
+  %td_pp = getelementptr [177523 x i16], ptr @g_halton_perms, i64 0, i64 %td_pidx
+  %td_p0_16 = load i16, ptr %td_pp, align 2
+  %td_p0 = zext i16 %td_p0_16 to i64
+  %pr_cur = mul i64 %pr_prev, %base
+  %ti_add = mul i64 %td_p0, %pr_prev
+  %ti_cur = add i64 %ti_add, %ti_prev
+  %te_idx = add i64 %toff, %td64
+  %te_p = getelementptr [778 x %struct.HaltonTailEntry], ptr @g_halton_tails, i64 0, i64 %te_idx
+  %te0 = getelementptr %struct.HaltonTailEntry, ptr %te_p, i64 0, i32 0
+  %te1 = getelementptr %struct.HaltonTailEntry, ptr %te_p, i64 0, i32 1
+  store i64 %pr_cur, ptr %te0, align 8
+  store i64 %ti_cur, ptr %te1, align 8
+  %td_next = sub nsw i32 %td, 1
+  br label %tail_loop
 prime_done:
-  %p0_ptr = getelementptr i16, ptr %perms_arr, i64 %off
-  %p0_16 = load i16, ptr %p0_ptr, align 2
-  %p0_d = uitofp i16 %p0_16 to double
-  %bm1_d = uitofp i32 %bm1 to double
-  %tail = fdiv double %p0_d, %bm1_d
-  %info_p = getelementptr [1000 x %struct.HaltonBaseInfo], ptr @g_halton_info, i64 0, i64 %bi
+  %info_p = getelementptr [128 x %struct.HaltonBaseInfo], ptr @g_halton_info, i64 0, i64 %bi
   %ip0 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 0
   %ip1 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 1
   %ip2 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 2
@@ -938,103 +1022,115 @@ prime_done:
   %ip4 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 4
   %ip5 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 5
   %ip6 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 6
-  %off32 = trunc i64 %off to i32
+  %poff32 = trunc i64 %poff to i32
+  %toff32 = trunc i64 %toff to i32
   store i64 %base, ptr %ip0, align 8
   store i64 %magic_m, ptr %ip1, align 8
-  store i64 %limit, ptr %ip2, align 8
-  store double %inv_base, ptr %ip3, align 8
-  store double %tail, ptr %ip4, align 8
-  store i32 %off32, ptr %ip5, align 4
-  store i32 %magic_sh, ptr %ip6, align 4
-  %off_next = add i64 %off, %base
-  %bi_next = add i64 %bi, 1
+  store i32 %magic_sh, ptr %ip2, align 4
+  store i32 %nd, ptr %ip3, align 4
+  store i32 %poff32, ptr %ip4, align 4
+  store i32 %toff32, ptr %ip5, align 4
+  store float %inv_bm, ptr %ip6, align 4
+  %nd_p1 = add nuw nsw i64 %nd64, 1
+  %toff_next = add i64 %toff, %nd_p1
+  %bi_next = add nuw nsw i64 %bi, 1
   br label %prime_loop
 all_done:
   ret void
 }
 
-; Build 2-digit combined base-p^2 LUTs for small odd primes p=3..31 (bi=1..10, 6.7 KiB total)
+; Build 2-digit combined base-p^2 DigitPermutation LUTs for small odd primes p=3..31 (bi=1..10, 21.2 KiB total)
 define internal void @halton_build_base2_tables() nounwind {
 entry:
   br label %b2_loop
 b2_loop:
   %bi = phi i64 [ 1, %entry ], [ %bi_next, %b2_done ]
-  %off2 = phi i64 [ 0, %entry ], [ %off2_next, %b2_done ]
+  %off2 = phi i64 [ 0, %entry ], [ %cur_off2, %b2_done ]
   %done = icmp uge i64 %bi, 11
   br i1 %done, label %ret_all, label %b2_body
 b2_body:
-  %info1 = getelementptr [1000 x %struct.HaltonBaseInfo], ptr @g_halton_info, i64 0, i64 %bi
+  %info1 = getelementptr [128 x %struct.HaltonBaseInfo], ptr @g_halton_info, i64 0, i64 %bi
   %b1_p = getelementptr %struct.HaltonBaseInfo, ptr %info1, i64 0, i32 0
-  %tl_p = getelementptr %struct.HaltonBaseInfo, ptr %info1, i64 0, i32 4
-  %o1_p = getelementptr %struct.HaltonBaseInfo, ptr %info1, i64 0, i32 5
+  %nd_p = getelementptr %struct.HaltonBaseInfo, ptr %info1, i64 0, i32 3
+  %o1_p = getelementptr %struct.HaltonBaseInfo, ptr %info1, i64 0, i32 4
   %base = load i64, ptr %b1_p, align 8
-  %tail = load double, ptr %tl_p, align 8
+  %nd = load i32, ptr %nd_p, align 4
   %off1_32 = load i32, ptr %o1_p, align 4
   %off1 = zext i32 %off1_32 to i64
+  %npairs = lshr i32 %nd, 1
   %base2 = mul i64 %base, %base
   %base2_32 = trunc i64 %base2 to i32
   %mg2 = call { i64, i32 } @halton_compute_magic(i32 %base2_32)
   %magic_m2 = extractvalue { i64, i32 } %mg2, 0
   %magic_sh2 = extractvalue { i64, i32 } %mg2, 1
-  %lim_div2 = udiv i64 9223372036854775807, %base2
-  %limit2 = sub i64 %lim_div2, %base2
-  %b2d = sitofp i64 %base2 to double
-  %inv_base2 = fdiv double 1.0, %b2d
   %base16 = trunc i64 %base to i16
+  br label %pair_loop
+pair_loop:
+  %k = phi i32 [ 0, %b2_body ], [ %k_next, %pair_done ]
+  %cur_off2 = phi i64 [ %off2, %b2_body ], [ %cur_off2_next, %pair_done ]
+  %k_end = icmp sge i32 %k, %npairs
+  br i1 %k_end, label %b2_done, label %pair_body
+pair_body:
+  %k64 = zext nneg i32 %k to i64
+  %dlo_idx = shl i64 %k64, 1
+  %dhi_idx = or i64 %dlo_idx, 1
+  %row_lo_off = mul i64 %dlo_idx, %base
+  %row_hi_off = mul i64 %dhi_idx, %base
+  %p_lo_base = add i64 %off1, %row_lo_off
+  %p_hi_base = add i64 %off1, %row_hi_off
   br label %dh_loop
 dh_loop:
-  %dh = phi i64 [ 0, %b2_body ], [ %dh_next, %dh_done ]
+  %dh = phi i64 [ 0, %pair_body ], [ %dh_next, %dh_done ]
   %dh_end = icmp uge i64 %dh, %base
-  br i1 %dh_end, label %b2_done, label %dh_body
+  br i1 %dh_end, label %pair_done, label %dh_body
 dh_body:
-  %ph_idx = add i64 %off1, %dh
-  %ph_p = getelementptr [41744 x i16], ptr @g_halton_perms, i64 0, i64 %ph_idx
+  %ph_idx = add i64 %p_hi_base, %dh
+  %ph_p = getelementptr [177523 x i16], ptr @g_halton_perms, i64 0, i64 %ph_idx
   %p_dh = load i16, ptr %ph_p, align 2
   %row2 = mul i64 %dh, %base
-  %row2_off = add i64 %off2, %row2
+  %row2_off = add i64 %cur_off2, %row2
   br label %dl_loop
 dl_loop:
   %dl = phi i64 [ 0, %dh_body ], [ %dl_next, %dl_loop ]
-  %pl_idx = add i64 %off1, %dl
-  %pl_p = getelementptr [41744 x i16], ptr @g_halton_perms, i64 0, i64 %pl_idx
+  %pl_idx = add i64 %p_lo_base, %dl
+  %pl_p = getelementptr [177523 x i16], ptr @g_halton_perms, i64 0, i64 %pl_idx
   %p_dl = load i16, ptr %pl_p, align 2
-  ; dig2 = dl + dh * base -> perm2[dig2] = perm[dl] * base + perm[dh]
+  ; dig2 = dl + dh * base -> perm2[k][dig2] = perm[2k][dl] * base + perm[2k+1][dh]
   %hi_dig = mul i16 %p_dl, %base16
   %comb = add i16 %hi_dig, %p_dh
   %dst_idx = add i64 %row2_off, %dl
-  %dst_p = getelementptr [3354 x i16], ptr @g_halton_perms2, i64 0, i64 %dst_idx
+  %dst_p = getelementptr [10859 x i16], ptr @g_halton_perms2, i64 0, i64 %dst_idx
   store i16 %comb, ptr %dst_p, align 2
-  %dl_next = add i64 %dl, 1
+  %dl_next = add nuw nsw i64 %dl, 1
   %dl_more = icmp ult i64 %dl_next, %base
   br i1 %dl_more, label %dl_loop, label %dh_done
 dh_done:
-  %dh_next = add i64 %dh, 1
+  %dh_next = add nuw nsw i64 %dh, 1
   br label %dh_loop
+pair_done:
+  %cur_off2_next = add i64 %cur_off2, %base2
+  %k_next = add nuw nsw i32 %k, 1
+  br label %pair_loop
 b2_done:
-  %info2 = getelementptr [11 x %struct.HaltonBaseInfo], ptr @g_halton_info2, i64 0, i64 %bi
-  %j0 = getelementptr %struct.HaltonBaseInfo, ptr %info2, i64 0, i32 0
-  %j1 = getelementptr %struct.HaltonBaseInfo, ptr %info2, i64 0, i32 1
-  %j2 = getelementptr %struct.HaltonBaseInfo, ptr %info2, i64 0, i32 2
-  %j3 = getelementptr %struct.HaltonBaseInfo, ptr %info2, i64 0, i32 3
-  %j4 = getelementptr %struct.HaltonBaseInfo, ptr %info2, i64 0, i32 4
-  %j5 = getelementptr %struct.HaltonBaseInfo, ptr %info2, i64 0, i32 5
-  %j6 = getelementptr %struct.HaltonBaseInfo, ptr %info2, i64 0, i32 6
+  %info2 = getelementptr [11 x %struct.HaltonBase2Info], ptr @g_halton_info2, i64 0, i64 %bi
+  %j0 = getelementptr %struct.HaltonBase2Info, ptr %info2, i64 0, i32 0
+  %j1 = getelementptr %struct.HaltonBase2Info, ptr %info2, i64 0, i32 1
+  %j2 = getelementptr %struct.HaltonBase2Info, ptr %info2, i64 0, i32 2
+  %j3 = getelementptr %struct.HaltonBase2Info, ptr %info2, i64 0, i32 3
+  %j4 = getelementptr %struct.HaltonBase2Info, ptr %info2, i64 0, i32 4
   %off2_32 = trunc i64 %off2 to i32
   store i64 %base2, ptr %j0, align 8
   store i64 %magic_m2, ptr %j1, align 8
-  store i64 %limit2, ptr %j2, align 8
-  store double %inv_base2, ptr %j3, align 8
-  store double %tail, ptr %j4, align 8
-  store i32 %off2_32, ptr %j5, align 4
-  store i32 %magic_sh2, ptr %j6, align 4
-  %off2_next = add i64 %off2, %base2
-  %bi_next = add i64 %bi, 1
+  store i32 %magic_sh2, ptr %j2, align 4
+  store i32 %npairs, ptr %j3, align 4
+  store i32 %off2_32, ptr %j4, align 4
+  %bi_next = add nuw nsw i64 %bi, 1
   br label %b2_loop
 ret_all:
   ret void
 }
 
-; Thread-safe lazy initialization of eager 0..127 Halton LUT + 2-digit p=3..31 tables
+; Thread-safe lazy initialization of exact pbrt-v4 DigitPermutation 0..127 + 2-digit p=3..31 tables
 define internal void @halton_lut_ensure_init() nounwind noinline cold {
 entry:
   br label %check
@@ -1053,35 +1149,9 @@ try_claim:
   %won = extractvalue { i32, i1 } %cx, 1
   br i1 %won, label %build, label %check
 build:
-  call void @halton_build_range(i64 0, i64 128, ptr @g_halton_perms)
+  call void @halton_build_tables()
   call void @halton_build_base2_tables()
   store atomic i32 2, ptr @g_halton_lut_ready release, align 4
-  br label %ret_ok
-ret_ok:
-  ret void
-}
-
-; Thread-safe lazy initialization of extended 128..999 Halton LUT (built ONLY if dim >= 128!)
-define internal void @halton_ext_ensure_init() nounwind noinline cold {
-entry:
-  br label %check
-check:
-  %r = load atomic i32, ptr @g_halton_ext_ready acquire, align 4
-  %done = icmp eq i32 %r, 2
-  br i1 %done, label %ret_ok, label %chk_busy
-chk_busy:
-  %busy = icmp eq i32 %r, 1
-  br i1 %busy, label %wait_yield, label %try_claim
-wait_yield:
-  call void @lml_thread_yield()
-  br label %check
-try_claim:
-  %cx = cmpxchg ptr @g_halton_ext_ready, i32 0, i32 1 acq_rel acquire, align 4
-  %won = extractvalue { i32, i1 } %cx, 1
-  br i1 %won, label %build, label %check
-build:
-  call void @halton_build_range(i64 128, i64 1000, ptr @g_halton_perms_ext)
-  store atomic i32 2, ptr @g_halton_ext_ready release, align 4
   br label %ret_ok
 ret_ok:
   ret void
@@ -1100,59 +1170,80 @@ done:
   ret void
 }
 
-; Core Halton PermuteDigits ScrambledRadicalInverse (assumes bi in [0, 999] and 0..127 LUT initialized):
-; - bi == 0: O(1) bitreverse
-; - bi in 1..10 (p=3..31): 2-digit combined base-p^2 L1 LUT (halves iterations!)
-; - bi in 11..127: 1-digit L2 LUT + exact 64-bit magic divider
-; - bi in 128..999: lazy-init extended LUT + exact 64-bit magic divider (eliminates divl cliff!)
+; Exact on-the-fly pbrt-v4 DigitPermutation ScrambledRadicalInverse for bi >= 128 (<=4 digits) or seed != 0
+define internal float @halton_sri_onthefly(i32 %bi, i64 %a_in, i32 %seed) nounwind noinline {
+entry:
+  %bi64 = zext i32 %bi to i64
+  %pp = getelementptr [1000 x i32], ptr @g_primes, i64 0, i64 %bi64
+  %base32 = load i32, ptr %pp, align 4
+  %base = zext i32 %base32 to i64
+  %bm1 = sub i32 %base32, 1
+  %bf = uitofp i32 %base32 to float
+  %bm1f = uitofp i32 %bm1 to float
+  %inv_b = fdiv float 1.0, %bf
+  br label %loop
+loop:
+  %a = phi i64 [ %a_in, %entry ], [ %next, %step ]
+  %rev = phi i64 [ 0, %entry ], [ %rev1, %step ]
+  %inv_bm = phi float [ 1.0, %entry ], [ %inv_bm1, %step ]
+  %di = phi i32 [ 0, %entry ], [ %di1, %step ]
+  %bm1_p = fmul float %bm1f, %inv_bm
+  %om_p = fsub float 1.0, %bm1_p
+  %cont = fcmp olt float %om_p, 1.0
+  br i1 %cont, label %step, label %done
+step:
+  %next = udiv i64 %a, %base
+  %mul_n = mul i64 %next, %base
+  %dig64 = sub i64 %a, %mul_n
+  %dig32 = trunc i64 %dig64 to i32
+  %dseed = call i32 @halton_murmur64a_3x32(i32 %base32, i32 %di, i32 %seed)
+  %pdig32 = call i32 @permute_element_s(i32 %dig32, i32 %base32, i32 %dseed)
+  %pdig = zext i32 %pdig32 to i64
+  %rev0 = mul i64 %rev, %base
+  %rev1 = add i64 %rev0, %pdig
+  %inv_bm1 = fmul float %inv_bm, %inv_b
+  %di1 = add nuw nsw i32 %di, 1
+  br label %loop
+done:
+  %rf = uitofp i64 %rev to float
+  %v = fmul float %inv_bm, %rf
+  %over = fcmp ogt float %v, 0x3FEFFFFFE0000000
+  %res = select i1 %over, float 0x3FEFFFFFE0000000, float %v
+  ret float %res
+}
+
+; Core exact pbrt-v4 DigitPermutation ScrambledRadicalInverse (seed == 0, 0..127 LUT initialized):
+; - bi == 0: O(1) 25-bit bitreverse ^ mask (0-ULP exact)
+; - bi in 1..10 (p=3..31): 2-digit combined base-p^2 L1 LUT + exact integer tail early exit (ZERO divq, 0-ULP exact)
+; - bi in 11..127: 1-digit LUT + exact 64-bit magic divider + exact integer tail early exit (ZERO divq, 0-ULP exact)
+; - bi in 128..999: on-the-fly (only 3-4 digits, 0-ULP exact)
 define internal float @halton_sri_lut_core(i32 %bi, i64 %a_in) nounwind alwaysinline {
 entry:
   %is_b0 = icmp eq i32 %bi, 0
-  br i1 %is_b0, label %fast_b2, label %chk_b2tbl
+  br i1 %is_b0, label %fast_b2, label %chk_rng
 
 fast_b2:
   %rev64 = call i64 @llvm.bitreverse.i64(i64 %a_in)
-  %top53 = lshr i64 %rev64, 11
-  %d2 = sitofp i64 %top53 to double
-  %vd2 = fmul double %d2, 0x3CA0000000000000
-  %v2 = fptrunc double %vd2 to float
+  %r25 = lshr i64 %rev64, 39
+  %mask = load i64, ptr @g_halton_b2_mask, align 8
+  %rev_b2 = xor i64 %r25, %mask
+  %rf_b2 = sitofp i64 %rev_b2 to float
+  %v2 = fmul float %rf_b2, 0x3E60000000000000 ; 2^-25
   %ov2 = fcmp ogt float %v2, 0x3FEFFFFFE0000000
   %res2 = select i1 %ov2, float 0x3FEFFFFFE0000000, float %v2
   ret float %res2
 
-chk_b2tbl:
-  %bi64 = zext i32 %bi to i64
-  %use_2d = icmp ule i32 %bi, 10
-  br i1 %use_2d, label %prep_2d, label %chk_ext
-
-prep_2d:
-  %info2_p = getelementptr [11 x %struct.HaltonBaseInfo], ptr @g_halton_info2, i64 0, i64 %bi64
-  br label %load_info
-
-chk_ext:
+chk_rng:
   %is_ext = icmp uge i32 %bi, 128
-  br i1 %is_ext, label %ext_chk, label %prep_lo
+  br i1 %is_ext, label %do_ext, label %load_info
 
-ext_chk:
-  %er = load atomic i32, ptr @g_halton_ext_ready acquire, align 4
-  %e_ok = icmp eq i32 %er, 2
-  br i1 %e_ok, label %prep_ext, label %ext_init
-
-ext_init:
-  call void @halton_ext_ensure_init()
-  br label %prep_ext
-
-prep_ext:
-  %info_pe = getelementptr [1000 x %struct.HaltonBaseInfo], ptr @g_halton_info, i64 0, i64 %bi64
-  br label %load_info
-
-prep_lo:
-  %info_pl = getelementptr [1000 x %struct.HaltonBaseInfo], ptr @g_halton_info, i64 0, i64 %bi64
-  br label %load_info
+do_ext:
+  %rext = call float @halton_sri_onthefly(i32 %bi, i64 %a_in, i32 0)
+  ret float %rext
 
 load_info:
-  %info_p = phi ptr [ %info2_p, %prep_2d ], [ %info_pe, %prep_ext ], [ %info_pl, %prep_lo ]
-  %perms_root = phi ptr [ @g_halton_perms2, %prep_2d ], [ @g_halton_perms_ext, %prep_ext ], [ @g_halton_perms, %prep_lo ]
+  %bi64 = zext i32 %bi to i64
+  %info_p = getelementptr [128 x %struct.HaltonBaseInfo], ptr @g_halton_info, i64 0, i64 %bi64
   %ip0 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 0
   %ip1 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 1
   %ip2 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 2
@@ -1162,55 +1253,146 @@ load_info:
   %ip6 = getelementptr %struct.HaltonBaseInfo, ptr %info_p, i64 0, i32 6
   %base = load i64, ptr %ip0, align 8
   %magic_m = load i64, ptr %ip1, align 8
-  %limit = load i64, ptr %ip2, align 8
-  %inv_base = load double, ptr %ip3, align 8
-  %tail = load double, ptr %ip4, align 8
-  %perm_off32 = load i32, ptr %ip5, align 4
-  %magic_sh32 = load i32, ptr %ip6, align 4
+  %magic_sh32 = load i32, ptr %ip2, align 4
+  %nd = load i32, ptr %ip3, align 4
+  %poff32 = load i32, ptr %ip4, align 4
+  %toff32 = load i32, ptr %ip5, align 4
+  %inv_bm = load float, ptr %ip6, align 4
   %a_zero = icmp eq i64 %a_in, 0
-  br i1 %a_zero, label %done, label %loop_prep
+  br i1 %a_zero, label %finish, label %chk_2d
 
-loop_prep:
-  %perm_off = zext i32 %perm_off32 to i64
-  %perm_base = getelementptr i16, ptr %perms_root, i64 %perm_off
-  %magic_m128 = zext i64 %magic_m to i128
-  %magic_sh = zext i32 %magic_sh32 to i64
-  br label %step
+chk_2d:
+  %use_2d = icmp ule i32 %bi, 10
+  br i1 %use_2d, label %prep_2d, label %prep_1d
 
-step:
-  %a = phi i64 [ %a_in, %loop_prep ], [ %next, %step ]
-  %rev = phi i64 [ 0, %loop_prep ], [ %rev1, %step ]
-  %inv_n = phi double [ 1.0, %loop_prep ], [ %inv_n1, %step ]
-  ; Exact 64-bit unsigned division by base (or base^2) via 1 mulq + 4 ALU ops (ZERO divq!)
-  %a128 = zext i64 %a to i128
-  %prod = mul nuw i128 %a128, %magic_m128
-  %t128 = lshr i128 %prod, 64
-  %t = trunc i128 %t128 to i64
-  %diff = sub i64 %a, %t
-  %half = lshr i64 %diff, 1
-  %sum = add i64 %t, %half
-  %next = lshr i64 %sum, %magic_sh
-  %mul_n = mul i64 %next, %base
-  %dig = sub i64 %a, %mul_n
-  %pp_d = getelementptr i16, ptr %perm_base, i64 %dig
-  %pdig16 = load i16, ptr %pp_d, align 2
-  %pdig = zext i16 %pdig16 to i64
-  %rev0 = mul i64 %rev, %base
-  %rev1 = add i64 %rev0, %pdig
-  %inv_n1 = fmul double %inv_n, %inv_base
-  %next_nz = icmp ne i64 %next, 0
-  %not_ov = icmp ult i64 %rev1, %limit
-  %more = and i1 %next_nz, %not_ov
-  br i1 %more, label %step, label %done
+prep_2d:
+  %info2_p = getelementptr [11 x %struct.HaltonBase2Info], ptr @g_halton_info2, i64 0, i64 %bi64
+  %j0 = getelementptr %struct.HaltonBase2Info, ptr %info2_p, i64 0, i32 0
+  %j1 = getelementptr %struct.HaltonBase2Info, ptr %info2_p, i64 0, i32 1
+  %j2 = getelementptr %struct.HaltonBase2Info, ptr %info2_p, i64 0, i32 2
+  %j3 = getelementptr %struct.HaltonBase2Info, ptr %info2_p, i64 0, i32 3
+  %j4 = getelementptr %struct.HaltonBase2Info, ptr %info2_p, i64 0, i32 4
+  %base2 = load i64, ptr %j0, align 8
+  %magic_m2 = load i64, ptr %j1, align 8
+  %magic_sh2_32 = load i32, ptr %j2, align 4
+  %npairs = load i32, ptr %j3, align 4
+  %poff2_32 = load i32, ptr %j4, align 4
+  %poff2 = zext i32 %poff2_32 to i64
+  %row2_init = getelementptr [10859 x i16], ptr @g_halton_perms2, i64 0, i64 %poff2
+  %m2_128 = zext i64 %magic_m2 to i128
+  %sh2_64 = zext i32 %magic_sh2_32 to i64
+  br label %step_2d
 
-done:
-  %rev_f = phi i64 [ 0, %load_info ], [ %rev1, %step ]
-  %inv_f = phi double [ 1.0, %load_info ], [ %inv_n1, %step ]
-  ; rev_f <= INT64_MAX guaranteed -> single vcvtsi2sd!
-  %rd = sitofp i64 %rev_f to double
-  %rt = fadd double %rd, %tail
-  %vd = fmul double %rt, %inv_f
-  %v = fptrunc double %vd to float
+step_2d:
+  %a2 = phi i64 [ %a_in, %prep_2d ], [ %next2, %step_2d ]
+  %rev2 = phi i64 [ 0, %prep_2d ], [ %rev2_1, %step_2d ]
+  %k2 = phi i32 [ 0, %prep_2d ], [ %k2_1, %step_2d ]
+  %row2_p = phi ptr [ %row2_init, %prep_2d ], [ %row2_next, %step_2d ]
+  %a2_128 = zext i64 %a2 to i128
+  %p2_128 = mul nuw i128 %a2_128, %m2_128
+  %t2_128 = lshr i128 %p2_128, 64
+  %t2 = trunc i128 %t2_128 to i64
+  %df2 = sub i64 %a2, %t2
+  %hf2 = lshr i64 %df2, 1
+  %sm2 = add i64 %t2, %hf2
+  %next2 = lshr i64 %sm2, %sh2_64
+  %mn2 = mul i64 %next2, %base2
+  %dig2 = sub i64 %a2, %mn2
+  %pp2 = getelementptr i16, ptr %row2_p, i64 %dig2
+  %pd2_16 = load i16, ptr %pp2, align 2
+  %pd2 = zext i16 %pd2_16 to i64
+  %rev2_0 = mul i64 %rev2, %base2
+  %rev2_1 = add i64 %rev2_0, %pd2
+  %row2_next = getelementptr i16, ptr %row2_p, i64 %base2
+  %k2_1 = add nuw nsw i32 %k2, 1
+  %nz2 = icmp ne i64 %next2, 0
+  %km2 = icmp slt i32 %k2_1, %npairs
+  %more2 = and i1 %nz2, %km2
+  br i1 %more2, label %step_2d, label %after_2d
+
+after_2d:
+  %d_2d = shl i32 %k2_1, 1
+  %has_odd0 = icmp ne i64 %next2, 0
+  %has_odd1 = icmp slt i32 %d_2d, %nd
+  %do_odd = and i1 %has_odd0, %has_odd1
+  br i1 %do_odd, label %odd_dig, label %finish
+
+odd_dig:
+  %m1o_128 = zext i64 %magic_m to i128
+  %sh1o_64 = zext i32 %magic_sh32 to i64
+  %ao_128 = zext i64 %next2 to i128
+  %po_128 = mul nuw i128 %ao_128, %m1o_128
+  %to_128 = lshr i128 %po_128, 64
+  %to = trunc i128 %to_128 to i64
+  %dfo = sub i64 %next2, %to
+  %hfo = lshr i64 %dfo, 1
+  %smo = add i64 %to, %hfo
+  %nxto = lshr i64 %smo, %sh1o_64
+  %mno = mul i64 %nxto, %base
+  %digo = sub i64 %next2, %mno
+  %poff_o = zext i32 %poff32 to i64
+  %d2d_64 = zext nneg i32 %d_2d to i64
+  %rowo = mul i64 %d2d_64, %base
+  %idxo0 = add i64 %poff_o, %rowo
+  %idxo = add i64 %idxo0, %digo
+  %ppo = getelementptr [177523 x i16], ptr @g_halton_perms, i64 0, i64 %idxo
+  %pdo16 = load i16, ptr %ppo, align 2
+  %pdo = zext i16 %pdo16 to i64
+  %revo0 = mul i64 %rev2_1, %base
+  %revo1 = add i64 %revo0, %pdo
+  %d_odd = add nuw nsw i32 %d_2d, 1
+  br label %finish
+
+prep_1d:
+  %poff1 = zext i32 %poff32 to i64
+  %row1_init = getelementptr [177523 x i16], ptr @g_halton_perms, i64 0, i64 %poff1
+  %m1_128 = zext i64 %magic_m to i128
+  %sh1_64 = zext i32 %magic_sh32 to i64
+  br label %step_1d
+
+step_1d:
+  %a1 = phi i64 [ %a_in, %prep_1d ], [ %next1, %step_1d ]
+  %rev1 = phi i64 [ 0, %prep_1d ], [ %rev1_1, %step_1d ]
+  %d1 = phi i32 [ 0, %prep_1d ], [ %d1_1, %step_1d ]
+  %row1_p = phi ptr [ %row1_init, %prep_1d ], [ %row1_next, %step_1d ]
+  %a1_128 = zext i64 %a1 to i128
+  %p1_128 = mul nuw i128 %a1_128, %m1_128
+  %t1_128 = lshr i128 %p1_128, 64
+  %t1 = trunc i128 %t1_128 to i64
+  %df1 = sub i64 %a1, %t1
+  %hf1 = lshr i64 %df1, 1
+  %sm1 = add i64 %t1, %hf1
+  %next1 = lshr i64 %sm1, %sh1_64
+  %mn1 = mul i64 %next1, %base
+  %dig1 = sub i64 %a1, %mn1
+  %pp1 = getelementptr i16, ptr %row1_p, i64 %dig1
+  %pd1_16 = load i16, ptr %pp1, align 2
+  %pd1 = zext i16 %pd1_16 to i64
+  %rev1_0 = mul i64 %rev1, %base
+  %rev1_1 = add i64 %rev1_0, %pd1
+  %row1_next = getelementptr i16, ptr %row1_p, i64 %base
+  %d1_1 = add nuw nsw i32 %d1, 1
+  %nz1 = icmp ne i64 %next1, 0
+  %dm1 = icmp slt i32 %d1_1, %nd
+  %more1 = and i1 %nz1, %dm1
+  br i1 %more1, label %step_1d, label %finish
+
+finish:
+  %rev_cur = phi i64 [ 0, %load_info ], [ %rev2_1, %after_2d ], [ %revo1, %odd_dig ], [ %rev1_1, %step_1d ]
+  %d_cur = phi i32 [ 0, %load_info ], [ %d_2d, %after_2d ], [ %d_odd, %odd_dig ], [ %d1_1, %step_1d ]
+  %toff64 = zext i32 %toff32 to i64
+  %d_cur64 = zext nneg i32 %d_cur to i64
+  %tidx = add i64 %toff64, %d_cur64
+  %tp = getelementptr [778 x %struct.HaltonTailEntry], ptr @g_halton_tails, i64 0, i64 %tidx
+  %tp0 = getelementptr %struct.HaltonTailEntry, ptr %tp, i64 0, i32 0
+  %tp1 = getelementptr %struct.HaltonTailEntry, ptr %tp, i64 0, i32 1
+  %pow_rem = load i64, ptr %tp0, align 8
+  %tail_int = load i64, ptr %tp1, align 8
+  %rev_sc = mul i64 %rev_cur, %pow_rem
+  %rev_f = add i64 %rev_sc, %tail_int
+  ; rev_f <= 3.2e12 << INT64_MAX -> single vcvtsi2ss!
+  %rf = sitofp i64 %rev_f to float
+  %v = fmul float %inv_bm, %rf
   %over = fcmp ogt float %v, 0x3FEFFFFFE0000000
   %res = select i1 %over, float 0x3FEFFFFFE0000000, float %v
   ret float %res
@@ -1226,13 +1408,7 @@ use_lut:
   %r = call float @halton_sri_lut_core(i32 %bi, i64 %a_in)
   ret float %r
 fallback:
-  %h0 = shl i32 %bi, 4
-  %h1 = add i32 %h0, 1
-  %hx = xor i32 %h1, %seed
-  %hx64 = zext i32 %hx to i64
-  %mh = call i64 @lml_mix_bits(i64 %hx64)
-  %hash = trunc i64 %mh to i32
-  %fb = tail call float @pbrt_owen_scrambled_radical_inverse(i32 %bi, i64 %a_in, i32 %hash)
+  %fb = tail call float @halton_sri_onthefly(i32 %bi, i64 %a_in, i32 %seed)
   ret float %fb
 }
 
@@ -1253,13 +1429,7 @@ lut_go:
   %r = call float @halton_sri_lut_core(i32 %bi, i64 %a_in)
   ret float %r
 fallback:
-  %h0 = shl i32 %bi, 4
-  %h1 = add i32 %h0, 1
-  %hx = xor i32 %h1, %seed
-  %hx64 = zext i32 %hx to i64
-  %mh = call i64 @lml_mix_bits(i64 %hx64)
-  %hash = trunc i64 %mh to i32
-  %fb = tail call float @pbrt_owen_scrambled_radical_inverse(i32 %bi, i64 %a_in, i32 %hash)
+  %fb = tail call float @halton_sri_onthefly(i32 %bi, i64 %a_in, i32 %seed)
   ret float %fb
 }
 

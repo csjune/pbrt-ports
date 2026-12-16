@@ -165,6 +165,7 @@ declare void @pbrt_sampler_set_resolution(ptr, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
+declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare ptr @pbrt_film_sensor_lut(ptr)
@@ -346,7 +347,7 @@ x_step:
 
   %u_lu = call float @pbrt_sampler_get_1d(ptr %samp)
   %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lu)
-  %u_f = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %u_f = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %f_off = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_f, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
 
@@ -358,8 +359,8 @@ x_step:
   %fy = fadd contract nsz float %fy0, %oy
   %pf0 = insertvalue %struct.Vec2f poison, float %fx, 0
   %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
-  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %u_time = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time)
   %ro = extractvalue %struct.Ray %ray, 0
   %rd = extractvalue %struct.Ray %ray, 1
@@ -887,7 +888,6 @@ sca_nee:
 med_nee_q:
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %u_lt = call float @pbrt_sampler_get_1d(ptr %samp)
   %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %mpt, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %lok0 = icmp sge i32 %lid, 0
@@ -899,6 +899,14 @@ med_nee_q:
 med_nee_li:
   %lid64 = sext i32 %lid to i64
   %lt = getelementptr inbounds %struct.PbrtLight, ptr %lights, i64 %lid64
+  %lt_k = load i32, ptr %lt, align 4
+  %lt_is_a = icmp eq i32 %lt_k, 3
+  br i1 %lt_is_a, label %med_nee_ult, label %med_nee_go
+med_nee_ult:
+  %u_lt_a = call float @pbrt_sampler_get_1d(ptr %samp)
+  br label %med_nee_go
+med_nee_go:
+  %u_lt = phi float [ 0.0, %med_nee_li ], [ %u_lt_a, %med_nee_ult ]
   %ls = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %mpt, %struct.Vec3f zeroinitializer, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams, i32 1)
   %ls_L = extractvalue %struct.LightLiSample %ls, 0
   %ls_wi = extractvalue %struct.LightLiSample %ls, 1
@@ -1605,7 +1613,6 @@ after_bump:
 nee_sample:
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %u_lt = call float @pbrt_sampler_get_1d(ptr %samp)
   %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %si_p, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %lok0 = icmp sge i32 %lid, 0
@@ -1617,6 +1624,14 @@ nee_sample:
 nee_li:
   %lid64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %lid64
+  %lt_k = load i32, ptr %lt, align 4
+  %lt_is_a = icmp eq i32 %lt_k, 3
+  br i1 %lt_is_a, label %nee_ult, label %nee_go
+nee_ult:
+  %u_lt_a = call float @pbrt_sampler_get_1d(ptr %samp)
+  br label %nee_go
+nee_go:
+  %u_lt = phi float [ 0.0, %nee_li ], [ %u_lt_a, %nee_ult ]
   %ls = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams, i32 1)
   %ls_L = extractvalue %struct.LightLiSample %ls, 0
   %ls_wi = extractvalue %struct.LightLiSample %ls, 1

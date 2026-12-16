@@ -3573,6 +3573,7 @@ m_cond_ref:
   %ck_ref = call %struct.Vec3f @cond_refl_to_k(%struct.Vec3f %c_ref_v)
   br label %m_cond_st
 m_cond_ek:
+  store i32 -1, ptr %f1, align 4
   %ce_ek = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_eta, %struct.Vec3f %def_ce)
   %ck_ek = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_k, %struct.Vec3f %def_ck)
   br label %m_cond_st
@@ -3699,6 +3700,7 @@ m_cc_ref:
   %cck_r = call %struct.Vec3f @cond_refl_to_k(%struct.Vec3f %cc_ref_v)
   br label %m_cc_st
 m_cc_ek:
+  store i32 -1, ptr %f1, align 4
   %cce0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_eta, %struct.Vec3f %def_cce)
   %cce_e = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_cd_eta, %struct.Vec3f %cce0)
   %cck0 = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_k, %struct.Vec3f %def_cck)

@@ -33,8 +33,11 @@
 declare float @llvm.fabs.f32(float)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
 declare float @llvm.maxnum.f32(float, float)
+declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
 declare float @llvm.minnum.f32(float, float)
+declare <4 x float> @llvm.minnum.v4f32(<4 x float>, <4 x float>)
 declare float @llvm.sqrt.f32(float)
+declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare float @llvm.floor.f32(float)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare i1 @llvm.expect.i1(i1, i1)
@@ -72,6 +75,7 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
+declare void @pbrt_coordinate_system(%struct.Vec3f, ptr, ptr)
 declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
@@ -396,16 +400,23 @@ bk_diff_st:
   ret void
 
 bk_cond:
-  %p_ce = call <4 x float> @pbrt_rgb_unbounded_bake(%struct.Vec3f %rgb_r0)
-  %p_ck = call <4 x float> @pbrt_rgb_unbounded_bake(%struct.Vec3f %rgb_t0)
   %tr_c = call %struct.TrowbridgeReitz @make_tr_aniso(float %ru, float %rv, i32 %remap)
   %cax = extractvalue %struct.TrowbridgeReitz %tr_c, 0
   %cay = extractvalue %struct.TrowbridgeReitz %tr_c, 1
   %ce0 = insertelement <4 x float> zeroinitializer, float %cax, i32 0
   %ce1 = insertelement <4 x float> %ce0, float %cay, i32 1
+  store <4 x float> %ce1, ptr %bep, align 4
+  %c_has_tr = icmp sge i32 %tex_r, 0
+  br i1 %c_has_tr, label %bk_cond_tex, label %bk_cond_const
+bk_cond_tex:
+  %bf_ct = or i32 %disp_bits, 8 ; leave b0/b1 unbaked for textured reflectance
+  store i32 %bf_ct, ptr %bfp, align 4
+  ret void
+bk_cond_const:
+  %p_ce = call <4 x float> @pbrt_rgb_unbounded_bake(%struct.Vec3f %rgb_r0)
+  %p_ck = call <4 x float> @pbrt_rgb_unbounded_bake(%struct.Vec3f %rgb_t0)
   store <4 x float> %p_ce, ptr %b0p, align 4
   store <4 x float> %p_ck, ptr %b1p, align 4
-  store <4 x float> %ce1, ptr %bep, align 4
   %bf_c = or i32 %disp_bits, 11
   store i32 %bf_c, ptr %bfp, align 4 ; 1 | 2 | 8
   ret void
@@ -534,6 +545,8 @@ bk_cd_no:
 bk_ccond:
   %cc_sp_m = and i32 %remap, 65280
   %cc_has_sp = icmp ne i32 %cc_sp_m, 0
+  %cc_has_tr = icmp sge i32 %tex_r, 0
+  %cc_need_dyn = or i1 %cc_has_sp, %cc_has_tr
   %p_cca = call <4 x float> @pbrt_rgb_albedo_bake(%struct.Vec3f %rgb_a0)
   %tr_cct = call %struct.TrowbridgeReitz @make_tr(float %ru, i32 %remap)
   %tr_ccb = call %struct.TrowbridgeReitz @make_tr(float %rv, i32 %remap)
@@ -547,7 +560,7 @@ bk_ccond:
   %cce3 = insertelement <4 x float> %cce2, float %bay, i32 3
   store <4 x float> %p_cca, ptr %b2p, align 4
   store <4 x float> %cce3, ptr %bep, align 4
-  br i1 %cc_has_sp, label %bk_ccond_sp, label %bk_ccond_const
+  br i1 %cc_need_dyn, label %bk_ccond_sp, label %bk_ccond_const
 bk_ccond_sp:
   %bf_cc_sp = or i32 %disp_bits, 12 ; 4 | 8 (leave b0/b1 unbaked for wavelength-dependent eta)
   store i32 %bf_cc_sp, ptr %bfp, align 4
@@ -921,6 +934,8 @@ entry:
 
 define dso_local void @pbrt_apply_bump_map_diff(ptr %mats, i32 %n_mats, ptr %textures, ptr %si, <4 x float> %uv_diffs) nounwind {
 entry:
+  %cs_ss_a = alloca %struct.Vec3f, align 4
+  %cs_ts_a = alloca %struct.Vec3f, align 4
   %bad0 = icmp eq ptr %mats, null
   %bad1 = icmp eq ptr %textures, null
   %bad2 = icmp eq ptr %si, null
@@ -958,6 +973,7 @@ load_si:
   %f5 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 5
   %f6 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 6
   %f7 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %f11 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 11
   %f12 = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 12
   %p = load %struct.Vec3f, ptr %f0, align 4
   %n = load %struct.Vec3f, ptr %f3, align 4
@@ -965,6 +981,7 @@ load_si:
   %dpdu0 = load %struct.Vec3f, ptr %f5, align 4
   %dpdv0 = load %struct.Vec3f, ptr %f6, align 4
   %uv = load %struct.Vec2f, ptr %f7, align 4
+  %si_mid = load i32, ptr %f11, align 4
   %face_idx = load i32, ptr %f12, align 4
 
   %ns_l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ns0)
@@ -1052,7 +1069,25 @@ chk_bump:
   br i1 %has_disp, label %eval_bump, label %done
 
 eval_bump:
-  ; Project dpdu/dpdv onto shading tangent plane orthogonal to ns so smooth vertex normals are preserved
+  ; Match pbrt-v4 Triangle::InteractionFromIntersection SetShadingGeometry when mesh has vertex normals N:
+  ; ts = Cross(ns, dpdu); if (|ts|^2 > 0) ss = Cross(ts, ns) else CoordinateSystem(ns, &ss, &ts)
+  %tri_has_n = icmp sge i32 %si_mid, 1073741824
+  br i1 %tri_has_n, label %bump_tri_sn, label %bump_proj
+bump_tri_sn:
+  %ts_sn = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ns, %struct.Vec3f %dpdu_cur)
+  %ts_l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ts_sn)
+  %ts_ok = fcmp ogt float %ts_l2, 0.0
+  br i1 %ts_ok, label %bump_tri_ss, label %bump_tri_cs
+bump_tri_ss:
+  %ss_sn = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ts_sn, %struct.Vec3f %ns)
+  br label %bump_tang_done
+bump_tri_cs:
+  call void @pbrt_coordinate_system(%struct.Vec3f %ns, ptr %cs_ss_a, ptr %cs_ts_a)
+  %ss_cs = load %struct.Vec3f, ptr %cs_ss_a, align 4
+  %ts_cs = load %struct.Vec3f, ptr %cs_ts_a, align 4
+  br label %bump_tang_done
+bump_proj:
+  ; Project dpdu/dpdv onto shading tangent plane orthogonal to ns for non-vertex-normal shapes
   %du_dot = call float @pbrt_vec3_dot(%struct.Vec3f %dpdu_cur, %struct.Vec3f %ns)
   %dv_dot = call float @pbrt_vec3_dot(%struct.Vec3f %dpdv_cur, %struct.Vec3f %ns)
   %du_proj = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ns, float %du_dot)
@@ -1062,8 +1097,12 @@ eval_bump:
   %cr_p = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdu_p, %struct.Vec3f %dpdv_p)
   %cr_p2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %cr_p)
   %use_p = fcmp ogt float %cr_p2, 0x3BC79CA100000000
-  %dpdu = select i1 %use_p, %struct.Vec3f %dpdu_p, %struct.Vec3f %dpdu_cur
-  %dpdv = select i1 %use_p, %struct.Vec3f %dpdv_p, %struct.Vec3f %dpdv_cur
+  %dpdu_pr = select i1 %use_p, %struct.Vec3f %dpdu_p, %struct.Vec3f %dpdu_cur
+  %dpdv_pr = select i1 %use_p, %struct.Vec3f %dpdv_p, %struct.Vec3f %dpdv_cur
+  br label %bump_tang_done
+bump_tang_done:
+  %dpdu = phi %struct.Vec3f [ %ss_sn, %bump_tri_ss ], [ %ss_cs, %bump_tri_cs ], [ %dpdu_pr, %bump_proj ]
+  %dpdv = phi %struct.Vec3f [ %ts_sn, %bump_tri_ss ], [ %ts_cs, %bump_tri_cs ], [ %dpdv_pr, %bump_proj ]
 
   %d0 = call float @eval_texture_float_full(ptr %textures, i32 %disp_id, float 0.0, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, <4 x float> %uv_diffs, %struct.Vec3f %ns)
 
@@ -4665,6 +4704,27 @@ dyn:
   ret <4 x float> %sd
 }
 
+; Convert textured conductor/coatedconductor reflectance r(lambda) to k = 2*sqrt(r)/sqrt(1-r) (eta = 1),
+; matching pbrt-v4 ConductorMaterial::GetBxDF & CoatedConductorMaterial::GetBxDF
+define internal <4 x float> @cond_eval_tex_refl_k(ptr captures(none) %textures, i32 %tex_r, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, <4 x float> %uv_diffs, %struct.Vec3f %ns, <4 x float> %lams) nounwind {
+entry:
+  %grey = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 0.5)
+  %cr = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %tex_r, %struct.Vec3f %grey, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, <4 x float> %uv_diffs, %struct.Vec3f %ns)
+  %r0 = call <4 x float> @pbrt_rgb_to_albedo_spec4(%struct.Vec3f %cr, <4 x float> %lams)
+  %z4 = call <4 x float> @spec_splat(float 0.0)
+  %hi4 = call <4 x float> @spec_splat(float 0x3FEFFF2E40000000) ; 0.9999f
+  %one4 = call <4 x float> @spec_splat(float 1.0)
+  %two4 = call <4 x float> @spec_splat(float 2.0)
+  %r1 = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %r0, <4 x float> %z4)
+  %r = call <4 x float> @llvm.minnum.v4f32(<4 x float> %r1, <4 x float> %hi4)
+  %omr = fsub <4 x float> %one4, %r
+  %sr = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %r)
+  %somr = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %omr)
+  %num = fmul <4 x float> %two4, %sr
+  %k = fdiv <4 x float> %num, %somr
+  ret <4 x float> %k
+}
+
 define internal <4 x float> @mat_eval_unb_r0(ptr captures(none) %mp, i32 %bflags, <4 x float> %lams) nounwind memory(read) alwaysinline {
 entry:
   %hb = and i32 %bflags, 1
@@ -4869,8 +4929,35 @@ m_cond:
   %c_bf = load i32, ptr %c_bfp, align 4
   %tr_c0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %c_bf)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
-  %eta_c = call <4 x float> @mat_eval_unb_r0(ptr %mp, i32 %c_bf, <4 x float> %lams)
-  %k_c = call <4 x float> @mat_eval_unb_r1(ptr %mp, i32 %c_bf, <4 x float> %lams)
+  %c_b1 = and i32 %c_bf, 1
+  %c_is_b = icmp ne i32 %c_b1, 0
+  br i1 %c_is_b, label %m_cond_bk, label %m_cond_dyn
+m_cond_bk:
+  %cb0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
+  %cb1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
+  %c_pe = load <4 x float>, ptr %cb0p, align 4
+  %c_pk = load <4 x float>, ptr %cb1p, align 4
+  %eta_c_bk = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %c_pe, <4 x float> %lams)
+  %k_c_bk = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %c_pk, <4 x float> %lams)
+  br label %m_cond_go
+m_cond_dyn:
+  %c_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
+  %c_tr = load i32, ptr %c_t0p, align 4
+  %c_htr0 = icmp sge i32 %c_tr, 0
+  %c_htr1 = icmp ne ptr %textures, null
+  %c_htr = and i1 %c_htr0, %c_htr1
+  br i1 %c_htr, label %m_cond_tex, label %m_cond_ek
+m_cond_tex:
+  %eta_c_tx = call <4 x float> @spec_splat(float 1.0)
+  %k_c_tx = call <4 x float> @cond_eval_tex_refl_k(ptr %textures, i32 %c_tr, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, <4 x float> %uv_diffs, %struct.Vec3f %ns, <4 x float> %lams)
+  br label %m_cond_go
+m_cond_ek:
+  %eta_c_ek = call <4 x float> @mat_eval_unb_r0(ptr %mp, i32 %c_bf, <4 x float> %lams)
+  %k_c_ek = call <4 x float> @mat_eval_unb_r1(ptr %mp, i32 %c_bf, <4 x float> %lams)
+  br label %m_cond_go
+m_cond_go:
+  %eta_c = phi <4 x float> [ %eta_c_bk, %m_cond_bk ], [ %eta_c_tx, %m_cond_tex ], [ %eta_c_ek, %m_cond_ek ]
+  %k_c = phi <4 x float> [ %k_c_bk, %m_cond_bk ], [ %k_c_tx, %m_cond_tex ], [ %k_c_ek, %m_cond_ek ]
   br i1 %want_pdf, label %m_cond_fp, label %m_cond_f
 m_cond_fp:
   %fc_fp = call <4 x float> @conductor_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_c, <4 x float> %eta_c, <4 x float> %k_c, ptr %out_pdf)
@@ -5014,19 +5101,34 @@ cc_bk:
   %k_cc_b = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %cc_pk, <4 x float> %lams)
   br label %cc_go
 cc_dyn:
+  %cc_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
+  %cc_tr = load i32, ptr %cc_t0p, align 4
+  %cc_htr0 = icmp sge i32 %cc_tr, 0
+  %cc_htr1 = icmp ne ptr %textures, null
+  %cc_htr = and i1 %cc_htr0, %cc_htr1
+  br i1 %cc_htr, label %cc_dyn_tex, label %cc_dyn_ek
+cc_dyn_tex:
+  %eta_cc_tx0 = call <4 x float> @spec_splat(float 1.0)
+  %k_cc_tx0 = call <4 x float> @cond_eval_tex_refl_k(ptr %textures, i32 %cc_tr, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, <4 x float> %uv_diffs, %struct.Vec3f %ns, <4 x float> %lams)
+  br label %cc_dyn_div
+cc_dyn_ek:
   %cc_r0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
   %cc_r1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
   %cc_rgb0 = load %struct.Vec3f, ptr %cc_r0p, align 4
   %cc_rgb1 = load %struct.Vec3f, ptr %cc_r1p, align 4
-  %eta_cc0 = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %cc_rgb0, <4 x float> %lams)
-  %k_cc0 = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %cc_rgb1, <4 x float> %lams)
+  %eta_cc_ek0 = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %cc_rgb0, <4 x float> %lams)
+  %k_cc_ek0 = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %cc_rgb1, <4 x float> %lams)
+  br label %cc_dyn_div
+cc_dyn_div:
+  %eta_cc0 = phi <4 x float> [ %eta_cc_tx0, %cc_dyn_tex ], [ %eta_cc_ek0, %cc_dyn_ek ]
+  %k_cc0 = phi <4 x float> [ %k_cc_tx0, %cc_dyn_tex ], [ %k_cc_ek0, %cc_dyn_ek ]
   %v_ieta_f = call <4 x float> @spec_splat(float %cc_eta)
   %eta_cc_d = fdiv contract nsz <4 x float> %eta_cc0, %v_ieta_f
   %k_cc_d = fdiv contract nsz <4 x float> %k_cc0, %v_ieta_f
   br label %cc_go
 cc_go:
-  %eta_cc = phi <4 x float> [ %eta_cc_b, %cc_bk ], [ %eta_cc_d, %cc_dyn ]
-  %k_cc = phi <4 x float> [ %k_cc_b, %cc_bk ], [ %k_cc_d, %cc_dyn ]
+  %eta_cc = phi <4 x float> [ %eta_cc_b, %cc_bk ], [ %eta_cc_d, %cc_dyn_div ]
+  %k_cc = phi <4 x float> [ %k_cc_b, %cc_bk ], [ %k_cc_d, %cc_dyn_div ]
   %alb_cc = call <4 x float> @mat_eval_albedo_r2(ptr %mp, i32 %cc_bf, <4 x float> %lams)
   %fcc = call <4 x float> @coated_f_and_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cc_t, float %cc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_cc_b, float %cc_th, <4 x float> %alb_cc, ptr %out_pdf)
   ret <4 x float> %fcc
@@ -5526,8 +5628,35 @@ s_cond:
   %sc_bf = load i32, ptr %sc_bfp, align 4
   %tr_c0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %sc_bf)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
-  %eta_c = call <4 x float> @mat_eval_unb_r0(ptr %mp, i32 %sc_bf, <4 x float> %lams)
-  %k_c = call <4 x float> @mat_eval_unb_r1(ptr %mp, i32 %sc_bf, <4 x float> %lams)
+  %sc_b1 = and i32 %sc_bf, 1
+  %sc_is_b = icmp ne i32 %sc_b1, 0
+  br i1 %sc_is_b, label %s_cond_bk, label %s_cond_dyn
+s_cond_bk:
+  %scb0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
+  %scb1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 14
+  %sc_pe = load <4 x float>, ptr %scb0p, align 4
+  %sc_pk = load <4 x float>, ptr %scb1p, align 4
+  %eta_c_sb = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sc_pe, <4 x float> %lams)
+  %k_c_sb = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sc_pk, <4 x float> %lams)
+  br label %s_cond_go
+s_cond_dyn:
+  %sc_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
+  %sc_tr = load i32, ptr %sc_t0p, align 4
+  %sc_htr0 = icmp sge i32 %sc_tr, 0
+  %sc_htr1 = icmp ne ptr %textures, null
+  %sc_htr = and i1 %sc_htr0, %sc_htr1
+  br i1 %sc_htr, label %s_cond_tex, label %s_cond_ek
+s_cond_tex:
+  %eta_c_st = call <4 x float> @spec_splat(float 1.0)
+  %k_c_st = call <4 x float> @cond_eval_tex_refl_k(ptr %textures, i32 %sc_tr, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, <4 x float> %uv_diffs, %struct.Vec3f %ns, <4 x float> %lams)
+  br label %s_cond_go
+s_cond_ek:
+  %eta_c_se = call <4 x float> @mat_eval_unb_r0(ptr %mp, i32 %sc_bf, <4 x float> %lams)
+  %k_c_se = call <4 x float> @mat_eval_unb_r1(ptr %mp, i32 %sc_bf, <4 x float> %lams)
+  br label %s_cond_go
+s_cond_go:
+  %eta_c = phi <4 x float> [ %eta_c_sb, %s_cond_bk ], [ %eta_c_st, %s_cond_tex ], [ %eta_c_se, %s_cond_ek ]
+  %k_c = phi <4 x float> [ %k_c_sb, %s_cond_bk ], [ %k_c_st, %s_cond_tex ], [ %k_c_se, %s_cond_ek ]
   %sc_s = call %struct.BSDFSample @conductor_sample(%struct.Vec3f %wo, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_c, <4 x float> %eta_c, <4 x float> %k_c)
   br label %to_world
 
@@ -5696,25 +5825,40 @@ scc_bk:
   %k_cc_sb = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %scc_pk, <4 x float> %lams)
   br label %scc_go
 scc_dyn:
+  %scc_t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 1
+  %scc_tr = load i32, ptr %scc_t0p, align 4
+  %scc_htr0 = icmp sge i32 %scc_tr, 0
+  %scc_htr1 = icmp ne ptr %textures, null
+  %scc_htr = and i1 %scc_htr0, %scc_htr1
+  br i1 %scc_htr, label %scc_dyn_tex, label %scc_dyn_ek
+scc_dyn_tex:
+  %eta_cc_stx0 = call <4 x float> @spec_splat(float 1.0)
+  %k_cc_stx0 = call <4 x float> @cond_eval_tex_refl_k(ptr %textures, i32 %scc_tr, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, <4 x float> %uv_diffs, %struct.Vec3f %ns, <4 x float> %lams)
+  br label %scc_dyn_div
+scc_dyn_ek:
   %scc_r0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 4
   %scc_r1p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 5
   %scc_rgb0 = load %struct.Vec3f, ptr %scc_r0p, align 4
   %scc_rgb1 = load %struct.Vec3f, ptr %scc_r1p, align 4
-  %eta_cc0_s = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %scc_rgb0, <4 x float> %lams)
-  %k_cc0_s = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %scc_rgb1, <4 x float> %lams)
+  %eta_cc_sek0 = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %scc_rgb0, <4 x float> %lams)
+  %k_cc_sek0 = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %scc_rgb1, <4 x float> %lams)
+  br label %scc_dyn_div
+scc_dyn_div:
+  %eta_cc0_s = phi <4 x float> [ %eta_cc_stx0, %scc_dyn_tex ], [ %eta_cc_sek0, %scc_dyn_ek ]
+  %k_cc0_s = phi <4 x float> [ %k_cc_stx0, %scc_dyn_tex ], [ %k_cc_sek0, %scc_dyn_ek ]
   %v_ieta_s = call <4 x float> @spec_splat(float %scc_eta)
   %eta_cc_sd = fdiv contract nsz <4 x float> %eta_cc0_s, %v_ieta_s
   %k_cc_sd = fdiv contract nsz <4 x float> %k_cc0_s, %v_ieta_s
   br label %scc_go
 scc_go:
-  %eta_cc = phi <4 x float> [ %eta_cc_sb, %scc_bk ], [ %eta_cc_sd, %scc_dyn ]
-  %k_cc = phi <4 x float> [ %k_cc_sb, %scc_bk ], [ %k_cc_sd, %scc_dyn ]
+  %eta_cc = phi <4 x float> [ %eta_cc_sb, %scc_bk ], [ %eta_cc_sd, %scc_dyn_div ]
+  %k_cc = phi <4 x float> [ %k_cc_sb, %scc_bk ], [ %k_cc_sd, %scc_dyn_div ]
   %alb_cc = call <4 x float> @mat_eval_albedo_r2(ptr %mp, i32 %scc_bf, <4 x float> %lams)
   %scc_s = call %struct.BSDFSample @coated_sample(%struct.Vec3f %wo, float %uc, %struct.Vec2f %u, %struct.TrowbridgeReitz %tr_cct, float %scc_eta, i32 1, <4 x float> %eta_cc, <4 x float> %k_cc, %struct.TrowbridgeReitz %tr_ccb, float %scc_th, <4 x float> %alb_cc)
   br label %to_world
 
 to_world:
-  %bs = phi %struct.BSDFSample [ %sd4, %s_diff ], [ %sc_s, %s_cond ], [ %se_s, %s_diel ], [ %sra4, %sdt_r_fin ], [ %sta4, %sdt_t_fin ], [ %scd_s, %s_cdiff ], [ %scc_s, %scc_go ], [ %sh_sb, %s_hair_bk ], [ %sh_sd, %s_hair_dyn ], [ %std_s, %s_tdiel ], [ %ss_s, %s_sss ], [ %ms_s, %s_meas ]
+  %bs = phi %struct.BSDFSample [ %sd4, %s_diff ], [ %sc_s, %s_cond_go ], [ %se_s, %s_diel ], [ %sra4, %sdt_r_fin ], [ %sta4, %sdt_t_fin ], [ %scd_s, %s_cdiff ], [ %scc_s, %scc_go ], [ %sh_sb, %s_hair_bk ], [ %sh_sd, %s_hair_dyn ], [ %std_s, %s_tdiel ], [ %ss_s, %s_sss ], [ %ms_s, %s_meas ]
   %wi_loc = extractvalue %struct.BSDFSample %bs, 1
   %wi_w = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr, %struct.Vec3f %wi_loc)
   %bs_w = insertvalue %struct.BSDFSample %bs, %struct.Vec3f %wi_w, 1

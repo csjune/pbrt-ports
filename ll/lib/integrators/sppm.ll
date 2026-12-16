@@ -171,6 +171,7 @@ declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
+declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
 declare i32 @pbrt_image_write(ptr, ptr)
 declare void @lml_img_free(ptr)
 
@@ -650,7 +651,6 @@ samp_l:
 samp_l_go:
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_l2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %u_lt = call float @pbrt_sampler_get_1d(ptr %samp)
   %lid = call i32 @pbrt_light_sampler_sample(ptr %lsamp, %struct.Vec3f %si_p, float %u_ls, ptr %p_l_a)
   %p_l = load float, ptr %p_l_a, align 4
   %ok0 = icmp sge i32 %lid, 0
@@ -664,6 +664,14 @@ eval_li:
   %meshes = load ptr, ptr %meshes_p, align 8
   %l64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %l64
+  %lt_k = load i32, ptr %lt, align 4
+  %lt_is_a = icmp eq i32 %lt_k, 3
+  br i1 %lt_is_a, label %eval_li_ult, label %eval_li_go
+eval_li_ult:
+  %u_lt_a = call float @pbrt_sampler_get_1d(ptr %samp)
+  br label %eval_li_go
+eval_li_go:
+  %u_lt = phi float [ 0.0, %eval_li ], [ %u_lt_a, %eval_li_ult ]
   %ls = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr %meshes, %struct.Vec3f %si_p, %struct.Vec3f %si_ns, %struct.Vec2f %u_l2, float %u_lt, <4 x float> %lams, i32 1)
   %ls_L = extractvalue %struct.LightLiSample %ls, 0
   %ls_wi = extractvalue %struct.LightLiSample %ls, 1
@@ -808,7 +816,7 @@ x_loop:
 
 pix_start:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %iter, i32 0)
-  %u_flt = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
   %pxf = sitofp i32 %px to float
@@ -819,8 +827,8 @@ pix_start:
   %fy = fadd contract nsz float %fy0, %oy
   %pf0 = insertvalue %struct.Vec2f undef, float %fx, 0
   %pf = insertvalue %struct.Vec2f %pf0, float %fy, 1
-  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %u_time = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %ray0 = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %u_lens, float %u_time)
   %ro0 = extractvalue %struct.Ray %ray0, 0
   %rd0 = extractvalue %struct.Ray %ray0, 1

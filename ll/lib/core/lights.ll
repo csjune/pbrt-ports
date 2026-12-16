@@ -504,7 +504,7 @@ finish:
 
 ; Guide-accelerated branchless cmov inverse-CDF 1D sampler (matches v4o FindIntervalBranchlessRange)
 ; Returns o in [0, n-1] with cdf[o] <= u < cdf[o+1] and exact remapped residual in [0, 1) via *out_rem.
-define internal i32 @cdf_sample_1d_rem(ptr %cdf, i32 %n, ptr %guide, float %u_in, ptr %out_rem) nounwind memory(read, argmem: write) alwaysinline {
+define internal i32 @cdf_sample_1d_rem(ptr %cdf, i32 %n, ptr %guide, float %u_in, ptr %out_rem) nounwind memory(read, argmem: readwrite) alwaysinline {
 entry:
   %u_ge0 = fcmp oge float %u_in, 0.0
   %u0 = select i1 %u_ge0, float %u_in, float 0.0
@@ -573,7 +573,7 @@ bs_done:
 }
 
 ; Branchless O(1) 1D Alias Table sample returning index and exact remapped residual in [0, 1)
-define internal i32 @alias_sample_1d_rem(ptr %bins, i32 %n, float %u_in, ptr %out_rem) nounwind memory(read, argmem: write) alwaysinline {
+define internal i32 @alias_sample_1d_rem(ptr %bins, i32 %n, float %u_in, ptr %out_rem) nounwind memory(read, argmem: readwrite) alwaysinline {
 entry:
   %u_ge0 = fcmp oge float %u_in, 0.0
   %u0 = select i1 %u_ge0, float %u_in, float 0.0

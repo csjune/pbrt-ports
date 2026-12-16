@@ -57,9 +57,20 @@
 %struct.FilmToImgCtx = type {
   ptr, ptr, ptr, ptr, i64, i64, i32, i32, i32, i32, float
 }
+; Separable 1D PiecewiseConstant FilterSampler cache (exact pbrt-v4 FilterSampler for Gaussian/Mitchell/Lanczos)
+; 0:state (0=free,1=building,2=ready), 1..5:key (kind,rx,ry,pa,pb_eff),
+; 6:nx, 7:ny, 8:rx, 9:ry, 10:int_abs, 11:same_xy,
+; 12:cdf_x[257], 13:sign_x[256], 14:cdf_y[257], 15:sign_y[256]
+%struct.FilterSamplerSlot = type {
+  i32, i32, i32, i32, i32, i32,
+  i32, i32, float, float, float, i32,
+  [257 x float], [256 x i8], [257 x float], [256 x i8]
+}
+@g_flt_cache = internal global [16 x %struct.FilterSamplerSlot] zeroinitializer, align 64
 
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
+declare void @lml_thread_yield()
 declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
 declare double @llvm.fabs.f64(double)
@@ -79,7 +90,6 @@ declare float @lml_cosf(float)
 declare float @lml_tanf(float)
 declare float @lml_expf(float)
 declare float @lml_erff(float)
-declare float @lml_erfinvf(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @lml_lerpf(float, float, float)
 declare float @lml_safe_sqrtf(float)
@@ -446,30 +456,31 @@ declare %struct.Vec2f @pbrt_get_pmj02bn_sample(i32, i32)
 ; Pixel Filters (Box, Triangle, Gaussian, Mitchell, LanczosSinc)
 ; ============================================================================
 
-; Precompute cached -erf(rx / (sqrt(2)*sigma)) in param_b for isotropic Gaussian filters (kind == 2, rx == ry).
-; Negative sentinel distinguishes cached erf in [-1, 0) from uninitialized 0.0 or parser's default Mitchell C (+1/3).
+; Precompute cached -erf(rx / (sqrt(2)*sigma)) in param_b for isotropic Gaussian filters (kind == 2, rx == ry)
+; and warm the separable 1D PiecewiseConstant FilterSampler cache for Gaussian/Mitchell/Lanczos.
 define internal void @filter_prepare_cache(ptr %flt) nounwind {
 entry:
   %f0 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 0
-  %kind = load i32, ptr %f0, align 4
-  %is_g = icmp eq i32 %kind, 2
-  br i1 %is_g, label %chk_iso, label %done
-chk_iso:
   %f1 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 1
   %f2 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 2
   %f3 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 3
   %f4 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 4
+  %kind = load i32, ptr %f0, align 4
   %rx = load float, ptr %f1, align 4
   %ry = load float, ptr %f2, align 4
-  %sig = load float, ptr %f3, align 4
+  %pa = load float, ptr %f3, align 4
+  %pb = load float, ptr %f4, align 4
+  %is_g = icmp eq i32 %kind, 2
+  br i1 %is_g, label %chk_iso, label %chk_warm
+chk_iso:
   %same_r = fcmp oeq float %rx, %ry
   %rx_pos = fcmp ogt float %rx, 0.0
-  %s_pos = fcmp ogt float %sig, 0.0
+  %s_pos = fcmp ogt float %pa, 0.0
   %ok0 = and i1 %same_r, %rx_pos
   %ok = and i1 %ok0, %s_pos
   br i1 %ok, label %calc, label %clr
 calc:
-  %s2 = fmul float 0x3FF6A09E60000000, %sig ; sqrt(2) * sigma
+  %s2 = fmul float 0x3FF6A09E60000000, %pa ; sqrt(2) * sigma
   %arx = fdiv float %rx, %s2
   %erx = call float @lml_erff(float %arx)
   %er_gt0 = fcmp ogt float %erx, 0.0
@@ -478,9 +489,24 @@ calc:
   %nerx = fneg float %erx
   %cached = select i1 %er_ok, float %nerx, float 0.0
   store float %cached, ptr %f4, align 4
-  br label %done
+  br label %chk_warm
 clr:
   store float 0.0, ptr %f4, align 4
+  br label %chk_warm
+chk_warm:
+  %is_tab0 = icmp sge i32 %kind, 2
+  %is_tab1 = icmp sle i32 %kind, 4
+  %is_tab = and i1 %is_tab0, %is_tab1
+  %rx_ok = fcmp ogt float %rx, 0.0
+  %ry_ok = fcmp ogt float %ry, 0.0
+  %r_ok = and i1 %rx_ok, %ry_ok
+  %pa_ok = fcmp ogt float %pa, 0.0
+  %g_ok = select i1 %is_g, i1 %pa_ok, i1 true
+  %w_ok0 = and i1 %is_tab, %r_ok
+  %w_ok = and i1 %w_ok0, %g_ok
+  br i1 %w_ok, label %do_warm, label %done
+do_warm:
+  %slot = call ptr @filter_sampler_get(i32 %kind, float %rx, float %ry, float %pa, float %pb)
   br label %done
 done:
   ret void
@@ -789,25 +815,337 @@ s_y:
   ret float %sxy
 }
 
+; 1D separable filter evaluation matching @pbrt_filter_eval (kind: 2=Gaussian, 3=Mitchell, 4=LanczosSinc)
+define internal float @filter_eval_1d(i32 %kind, float %x, float %r, float %pa, float %pb) nounwind memory(none) {
+entry:
+  switch i32 %kind, label %k_gauss [
+    i32 2, label %k_gauss
+    i32 3, label %k_mitch
+    i32 4, label %k_sinc
+  ]
+k_gauss:
+  %s2 = fmul float %pa, %pa
+  %twos2 = fmul float 2.0, %s2
+  %s_bad = fcmp ule float %twos2, 0.0
+  br i1 %s_bad, label %ret0, label %g_ok
+g_ok:
+  %inv = fdiv float -1.0, %twos2
+  %x2 = fmul float %x, %x
+  %r2 = fmul float %r, %r
+  %ex0 = fmul float %x2, %inv
+  %er0 = fmul float %r2, %inv
+  %ex = call float @lml_expf(float %ex0)
+  %er = call float @lml_expf(float %er0)
+  %d = fsub float %ex, %er
+  %g = call float @llvm.maxnum.f32(float %d, float 0.0)
+  ret float %g
+k_mitch:
+  %r_bad = fcmp ule float %r, 0.0
+  br i1 %r_bad, label %ret0, label %m_ok
+m_ok:
+  %nx = fdiv float %x, %r
+  %m = call float @mitchell_1d(float %nx, float %pa, float %pb)
+  ret float %m
+k_sinc:
+  %l = call float @lanczos_1d(float %x, float %r, float %pa)
+  ret float %l
+ret0:
+  ret float 0.0
+}
+
+; Build 1D PiecewiseConstant1D(|f|) CDF and per-bin sign table matching pbrt-v4 FilterSampler (n = clamp(int(32*r), 1, 256))
+define internal float @filter_build_1d(i32 %kind, float %r, float %pa, float %pb, ptr %cdf, ptr %signs, ptr %out_n) nounwind {
+entry:
+  %nf0 = fmul float 32.0, %r
+  %nf_cl = call float @pbrt_clampf(float %nf0, float 1.0, float 256.0)
+  %n = fptosi float %nf_cl to i32
+  store i32 %n, ptr %out_n, align 4
+  store float 0.0, ptr %cdf, align 4
+  %nf = sitofp i32 %n to float
+  %nr = fneg float %r
+  %two_r = fmul float 2.0, %r
+  %dx = fdiv float %two_r, %nf
+  br label %fill_loop
+fill_loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %fill_loop ]
+  %acc = phi float [ 0.0, %entry ], [ %acc1, %fill_loop ]
+  %fi = sitofp i32 %i to float
+  %mid = fadd float %fi, 0.5
+  %t = fdiv float %mid, %nf
+  %omt = fsub float 1.0, %t
+  %x0 = fmul float %omt, %nr
+  %x = call float @llvm.fmuladd.f32(float %t, float %r, float %x0)
+  %v = call float @filter_eval_1d(i32 %kind, float %x, float %r, float %pa, float %pb)
+  %is_pos = fcmp ogt float %v, 0.0
+  %is_neg = fcmp olt float %v, 0.0
+  %sg0 = select i1 %is_neg, i8 -1, i8 0
+  %sg = select i1 %is_pos, i8 1, i8 %sg0
+  %i64 = zext nneg i32 %i to i64
+  %sp = getelementptr i8, ptr %signs, i64 %i64
+  store i8 %sg, ptr %sp, align 1
+  %av = call float @llvm.fabs.f32(float %v)
+  %da = fmul float %av, %dx
+  %acc1 = fadd float %acc, %da
+  %i1 = add nuw nsw i32 %i, 1
+  %i1_64 = zext nneg i32 %i1 to i64
+  %cp = getelementptr float, ptr %cdf, i64 %i1_64
+  store float %acc1, ptr %cp, align 4
+  %more = icmp slt i32 %i1, %n
+  br i1 %more, label %fill_loop, label %norm_chk
+norm_chk:
+  %z_int = fcmp oeq float %acc1, 0.0
+  br i1 %z_int, label %norm_zero, label %norm_div
+norm_zero:
+  br label %nz_loop
+nz_loop:
+  %jz = phi i32 [ 1, %norm_zero ], [ %jz1, %nz_loop ]
+  %jzf = sitofp i32 %jz to float
+  %cvz = fdiv float %jzf, %nf
+  %jz64 = zext nneg i32 %jz to i64
+  %cpz = getelementptr float, ptr %cdf, i64 %jz64
+  store float %cvz, ptr %cpz, align 4
+  %jz1 = add nuw nsw i32 %jz, 1
+  %zmore = icmp sle i32 %jz1, %n
+  br i1 %zmore, label %nz_loop, label %done
+norm_div:
+  br label %nd_loop
+nd_loop:
+  %jd = phi i32 [ 1, %norm_div ], [ %jd1, %nd_step ]
+  %jd_lt = icmp slt i32 %jd, %n
+  br i1 %jd_lt, label %nd_step, label %nd_end
+nd_step:
+  %jd64 = zext nneg i32 %jd to i64
+  %cpd = getelementptr float, ptr %cdf, i64 %jd64
+  %cv0 = load float, ptr %cpd, align 4
+  %cv1 = fdiv float %cv0, %acc1
+  store float %cv1, ptr %cpd, align 4
+  %jd1 = add nuw nsw i32 %jd, 1
+  br label %nd_loop
+nd_end:
+  %n64 = zext nneg i32 %n to i64
+  %cpn = getelementptr float, ptr %cdf, i64 %n64
+  store float 1.0, ptr %cpn, align 4
+  br label %done
+done:
+  ret float %acc1
+}
+
+; Cold slow-path cache scan/populate for FilterSampler (16 thread-safe slots)
+define internal ptr @filter_sampler_get_slow(i32 %kind, i32 %k1, i32 %k2, i32 %k3, i32 %k4, float %rx, float %ry, float %pa, float %pb_eff) nounwind noinline cold {
+entry:
+  br label %scan
+scan:
+  %idx = phi i64 [ 0, %entry ], [ %idx_next, %scan_next ], [ %idx, %retry_slot ]
+  %done_s = icmp uge i64 %idx, 16
+  br i1 %done_s, label %ret_null, label %chk_slot
+chk_slot:
+  %slot = getelementptr inbounds [16 x %struct.FilterSamplerSlot], ptr @g_flt_cache, i64 0, i64 %idx
+  %st_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 0
+  %st = load atomic i32, ptr %st_p acquire, align 4
+  %is_rdy = icmp eq i32 %st, 2
+  br i1 %is_rdy, label %chk_key, label %chk_busy
+chk_key:
+  %p_k0 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 1
+  %p_k1 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 2
+  %p_k2 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 3
+  %p_k3 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 4
+  %p_k4 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 5
+  %v_k0 = load i32, ptr %p_k0, align 4
+  %v_k1 = load i32, ptr %p_k1, align 4
+  %v_k2 = load i32, ptr %p_k2, align 4
+  %v_k3 = load i32, ptr %p_k3, align 4
+  %v_k4 = load i32, ptr %p_k4, align 4
+  %m0 = icmp eq i32 %v_k0, %kind
+  %m1 = icmp eq i32 %v_k1, %k1
+  %m2 = icmp eq i32 %v_k2, %k2
+  %m3 = icmp eq i32 %v_k3, %k3
+  %m4 = icmp eq i32 %v_k4, %k4
+  %m01 = and i1 %m0, %m1
+  %m23 = and i1 %m2, %m3
+  %m0123 = and i1 %m01, %m23
+  %mall = and i1 %m0123, %m4
+  br i1 %mall, label %ret_slot, label %scan_next
+chk_busy:
+  %is_busy = icmp eq i32 %st, 1
+  br i1 %is_busy, label %do_yield, label %try_claim
+do_yield:
+  call void @lml_thread_yield()
+  br label %retry_slot
+try_claim:
+  %cx = cmpxchg ptr %st_p, i32 0, i32 1 acq_rel acquire, align 4
+  %won = extractvalue { i32, i1 } %cx, 1
+  br i1 %won, label %build, label %retry_slot
+retry_slot:
+  br label %scan
+build:
+  %b_k0 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 1
+  %b_k1 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 2
+  %b_k2 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 3
+  %b_k3 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 4
+  %b_k4 = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 5
+  %b_nx = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 6
+  %b_ny = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 7
+  %b_rx = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 8
+  %b_ry = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 9
+  %b_ia = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 10
+  %b_sm = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 11
+  %b_cx = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 12, i64 0
+  %b_sx = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 13, i64 0
+  %b_cy = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 14, i64 0
+  %b_sy = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 15, i64 0
+  store i32 %kind, ptr %b_k0, align 4
+  store i32 %k1, ptr %b_k1, align 4
+  store i32 %k2, ptr %b_k2, align 4
+  store i32 %k3, ptr %b_k3, align 4
+  store i32 %k4, ptr %b_k4, align 4
+  store float %rx, ptr %b_rx, align 4
+  store float %ry, ptr %b_ry, align 4
+  %ix = call float @filter_build_1d(i32 %kind, float %rx, float %pa, float %pb_eff, ptr %b_cx, ptr %b_sx, ptr %b_nx)
+  %same_r = fcmp oeq float %rx, %ry
+  br i1 %same_r, label %b_same, label %b_diff
+b_same:
+  %nx_v = load i32, ptr %b_nx, align 4
+  store i32 %nx_v, ptr %b_ny, align 4
+  %ia_s = fmul float %ix, %ix
+  store float %ia_s, ptr %b_ia, align 4
+  store i32 1, ptr %b_sm, align 4
+  br label %b_pub
+b_diff:
+  %iy = call float @filter_build_1d(i32 %kind, float %ry, float %pa, float %pb_eff, ptr %b_cy, ptr %b_sy, ptr %b_ny)
+  %ia_d = fmul float %ix, %iy
+  store float %ia_d, ptr %b_ia, align 4
+  store i32 0, ptr %b_sm, align 4
+  br label %b_pub
+b_pub:
+  store atomic i32 2, ptr %st_p release, align 4
+  br label %ret_slot
+scan_next:
+  %idx_next = add nuw nsw i64 %idx, 1
+  br label %scan
+ret_slot:
+  ret ptr %slot
+ret_null:
+  ret ptr null
+}
+
+; Fast slot-0 check for FilterSampler cache (hits 99.99% of render samples in 1 branch)
+define internal ptr @filter_sampler_get(i32 %kind, float %rx, float %ry, float %pa, float %pb) nounwind alwaysinline {
+entry:
+  %is_m = icmp eq i32 %kind, 3
+  %pb_eff = select i1 %is_m, float %pb, float 0.0
+  %k1 = bitcast float %rx to i32
+  %k2 = bitcast float %ry to i32
+  %k3 = bitcast float %pa to i32
+  %k4 = bitcast float %pb_eff to i32
+  %s0_st_p = getelementptr inbounds [16 x %struct.FilterSamplerSlot], ptr @g_flt_cache, i64 0, i64 0, i32 0
+  %s0_st = load atomic i32, ptr %s0_st_p acquire, align 4
+  %s0_rdy = icmp eq i32 %s0_st, 2
+  br i1 %s0_rdy, label %chk0, label %slow
+chk0:
+  %p0 = getelementptr inbounds [16 x %struct.FilterSamplerSlot], ptr @g_flt_cache, i64 0, i64 0, i32 1
+  %p1 = getelementptr inbounds [16 x %struct.FilterSamplerSlot], ptr @g_flt_cache, i64 0, i64 0, i32 2
+  %p2 = getelementptr inbounds [16 x %struct.FilterSamplerSlot], ptr @g_flt_cache, i64 0, i64 0, i32 3
+  %p3 = getelementptr inbounds [16 x %struct.FilterSamplerSlot], ptr @g_flt_cache, i64 0, i64 0, i32 4
+  %p4 = getelementptr inbounds [16 x %struct.FilterSamplerSlot], ptr @g_flt_cache, i64 0, i64 0, i32 5
+  %v0 = load i32, ptr %p0, align 4
+  %v1 = load i32, ptr %p1, align 4
+  %v2 = load i32, ptr %p2, align 4
+  %v3 = load i32, ptr %p3, align 4
+  %v4 = load i32, ptr %p4, align 4
+  %m0 = icmp eq i32 %v0, %kind
+  %m1 = icmp eq i32 %v1, %k1
+  %m2 = icmp eq i32 %v2, %k2
+  %m3 = icmp eq i32 %v3, %k3
+  %m4 = icmp eq i32 %v4, %k4
+  %m01 = and i1 %m0, %m1
+  %m23 = and i1 %m2, %m3
+  %m0123 = and i1 %m01, %m23
+  %mall = and i1 %m0123, %m4
+  br i1 %mall, label %ret0, label %slow
+ret0:
+  ret ptr @g_flt_cache
+slow:
+  %sl = call ptr @filter_sampler_get_slow(i32 %kind, i32 %k1, i32 %k2, i32 %k3, i32 %k4, float %rx, float %ry, float %pa, float %pb_eff)
+  ret ptr %sl
+}
+
+; Branchless 1D PiecewiseConstant1D sample matching pbrt-v4 FindInterval + Lerp
+define internal float @filter_pc1d_sample(ptr readonly captures(none) %cdf, ptr readonly captures(none) %signs, i32 %n, float %r, float %u, ptr noalias writeonly captures(none) %out_sign) nounwind alwaysinline {
+entry:
+  %sz0 = sub i32 %n, 1
+  br label %bsearch
+bsearch:
+  %first = phi i32 [ 1, %entry ], [ %first_n, %bstep ]
+  %sz = phi i32 [ %sz0, %entry ], [ %sz_n, %bstep ]
+  %more = icmp sgt i32 %sz, 0
+  br i1 %more, label %bstep, label %bdone
+bstep:
+  %half = lshr i32 %sz, 1
+  %mid = add nuw nsw i32 %first, %half
+  %mid64 = zext nneg i32 %mid to i64
+  %mp = getelementptr inbounds float, ptr %cdf, i64 %mid64
+  %cm = load float, ptr %mp, align 4
+  %le = fcmp ole float %cm, %u
+  %mid1 = add nuw nsw i32 %mid, 1
+  %half1 = add nuw nsw i32 %half, 1
+  %sz_hi = sub nsw i32 %sz, %half1
+  %first_n = select i1 %le, i32 %mid1, i32 %first
+  %sz_n = select i1 %le, i32 %sz_hi, i32 %half
+  br label %bsearch
+bdone:
+  %o0 = sub nsw i32 %first, 1
+  %o_lt0 = icmp slt i32 %o0, 0
+  %o1 = select i1 %o_lt0, i32 0, i32 %o0
+  %nm1 = sub nsw i32 %n, 1
+  %o_gt = icmp sgt i32 %o1, %nm1
+  %o = select i1 %o_gt, i32 %nm1, i32 %o1
+  %o64 = zext nneg i32 %o to i64
+  %o1_64 = add nuw nsw i64 %o64, 1
+  %c0p = getelementptr inbounds float, ptr %cdf, i64 %o64
+  %c1p = getelementptr inbounds float, ptr %cdf, i64 %o1_64
+  %sgp = getelementptr inbounds i8, ptr %signs, i64 %o64
+  %c0 = load float, ptr %c0p, align 4
+  %c1 = load float, ptr %c1p, align 4
+  %sg = load i8, ptr %sgp, align 1
+  store i8 %sg, ptr %out_sign, align 1
+  %du0 = fsub float %u, %c0
+  %dc = fsub float %c1, %c0
+  %dc_pos = fcmp ogt float %dc, 0.0
+  %du1 = fdiv float %du0, %dc
+  %du = select i1 %dc_pos, float %du1, float %du0
+  %of = sitofp i32 %o to float
+  %num = fadd float %of, %du
+  %nf = sitofp i32 %n to float
+  %t = fdiv float %num, %nf
+  %omt = fsub float 1.0, %t
+  %nr = fneg float %r
+  %a0 = fmul float %omt, %nr
+  %pos = call float @llvm.fmuladd.f32(float %t, float %r, float %a0)
+  ret float %pos
+}
+
 ; Importance sample pixel filter offset p in [-rx,rx]x[-ry,ry]; stores weight into *out_w
 define dso_local %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u, ptr %out_w) nounwind {
 entry:
+  %sx_a = alloca i8, align 1
+  %sy_a = alloca i8, align 1
   %f0 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 1
   %f2 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 2
   %f3 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 3
+  %f4 = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 4
   %kind = load i32, ptr %f0, align 4
   %rx = load float, ptr %f1, align 4
   %ry = load float, ptr %f2, align 4
   %pa = load float, ptr %f3, align 4
   %ux = extractvalue %struct.Vec2f %u, 0
   %uy = extractvalue %struct.Vec2f %u, 1
-  switch i32 %kind, label %s_gauss [
+  switch i32 %kind, label %s_tab [
     i32 0, label %s_box
     i32 1, label %s_tri
-    i32 2, label %s_gauss
-    i32 3, label %s_unif
-    i32 4, label %s_unif
+    i32 2, label %s_tab
+    i32 3, label %s_tab
+    i32 4, label %s_tab
   ]
 s_box:
   %bx0 = call float @llvm.fmuladd.f32(float 2.0, float %ux, float -1.0)
@@ -845,86 +1183,63 @@ s_tri:
   %tp0 = insertvalue %struct.Vec2f undef, float %tx, 0
   %tp1 = insertvalue %struct.Vec2f %tp0, float %ty, 1
   ret %struct.Vec2f %tp1
-s_gauss:
-  ; Importance sample truncated Gaussian via exact inverse error function (with finite clamp)
-  %s2 = fmul float 0x3FF6A09E60000000, %pa ; sqrt(2) * sigma
-  %s2_bad = fcmp ule float %s2, 0.0
-  br i1 %s2_bad, label %s_gauss_fb, label %s_gauss_ok
-s_gauss_fb:
+s_tab:
+  %is_k3 = icmp eq i32 %kind, 3
+  %is_k4 = icmp eq i32 %kind, 4
+  %k_eff = select i1 %is_k3, i32 3, i32 2
+  %k_eff2 = select i1 %is_k4, i32 4, i32 %k_eff
+  %rx_bad = fcmp ule float %rx, 0.0
+  %ry_bad = fcmp ule float %ry, 0.0
+  %r_bad = or i1 %rx_bad, %ry_bad
+  %is_k2 = icmp eq i32 %k_eff2, 2
+  %sig_bad0 = fcmp ule float %pa, 0.0
+  %sig_bad = and i1 %is_k2, %sig_bad0
+  %tab_bad = or i1 %r_bad, %sig_bad
+  br i1 %tab_bad, label %s_tab_fb, label %s_tab_get
+s_tab_fb:
   store float 1.0, ptr %out_w, align 4
   ret %struct.Vec2f zeroinitializer
-s_gauss_ok:
-  %arx = fdiv float %rx, %s2
-  %f4_g = getelementptr %struct.PbrtFilter, ptr %flt, i64 0, i32 4
-  %pb_g = load float, ptr %f4_g, align 4
-  %same_r = fcmp oeq float %rx, %ry
-  %pb_neg = fcmp olt float %pb_g, 0.0
-  %pb_ge = fcmp oge float %pb_g, -1.0
-  %pb_ok = and i1 %pb_neg, %pb_ge
-  %use_cache = and i1 %same_r, %pb_ok
-  br i1 %use_cache, label %s_gauss_cached, label %s_gauss_calc
-s_gauss_cached:
-  %erx_c = fneg float %pb_g
-  br label %s_gauss_er_done
-s_gauss_calc:
-  %erx_n = call float @lml_erff(float %arx)
-  br i1 %same_r, label %s_gauss_er_done, label %s_gauss_ery
-s_gauss_ery:
-  %ary_n = fdiv float %ry, %s2
-  %ery_c = call float @lml_erff(float %ary_n)
-  br label %s_gauss_er_done
-s_gauss_er_done:
-  %erx = phi float [ %erx_c, %s_gauss_cached ], [ %erx_n, %s_gauss_calc ], [ %erx_n, %s_gauss_ery ]
-  %ery = phi float [ %erx_c, %s_gauss_cached ], [ %erx_n, %s_gauss_calc ], [ %ery_c, %s_gauss_ery ]
-  %ary = phi float [ %arx, %s_gauss_cached ], [ %arx, %s_gauss_calc ], [ %ary_n, %s_gauss_ery ]
-  %sx0 = call float @llvm.fmuladd.f32(float 2.0, float %ux, float -1.0)
-  %sy0 = call float @llvm.fmuladd.f32(float 2.0, float %uy, float -1.0)
-  %sx1_r = fmul float %sx0, %erx
-  %sy1_r = fmul float %sy0, %ery
-  ; Clamp argument to (-1, 1) so erfinvf never returns +-Inf / NaN
-  %sx_ge = fcmp oge float %sx1_r, 0xBFEFFFFFE0000000
-  %sx_c0 = select i1 %sx_ge, float %sx1_r, float 0xBFEFFFFFE0000000
-  %sx_le = fcmp ole float %sx_c0, 0x3FEFFFFFE0000000
-  %sx1 = select i1 %sx_le, float %sx_c0, float 0x3FEFFFFFE0000000
-  %sy_ge = fcmp oge float %sy1_r, 0xBFEFFFFFE0000000
-  %sy_c0 = select i1 %sy_ge, float %sy1_r, float 0xBFEFFFFFE0000000
-  %sy_le = fcmp ole float %sy_c0, 0x3FEFFFFFE0000000
-  %sy1 = select i1 %sy_le, float %sy_c0, float 0x3FEFFFFFE0000000
-  %qx = call float @lml_erfinvf(float %sx1)
-  %qy = call float @lml_erfinvf(float %sy1)
-  %gx_r = fmul float %qx, %s2
-  %gy_r = fmul float %qy, %s2
-  %nrx = fneg float %rx
-  %nry = fneg float %ry
-  %gx_ge = fcmp oge float %gx_r, %nrx
-  %gx_c0 = select i1 %gx_ge, float %gx_r, float %nrx
-  %gx_le = fcmp ole float %gx_c0, %rx
-  %gx = select i1 %gx_le, float %gx_c0, float %rx
-  %gy_ge = fcmp oge float %gy_r, %nry
-  %gy_c0 = select i1 %gy_ge, float %gy_r, float %nry
-  %gy_le = fcmp ole float %gy_c0, %ry
-  %gy = select i1 %gy_le, float %gy_c0, float %ry
-  ; Weight = (exp(-q^2) - exp(-ar^2)) / exp(-q^2) = 1 - exp(q^2 - ar^2)
-  %qx2 = fmul float %qx, %qx
-  %arx2 = fmul float %arx, %arx
-  %dx = fsub float %qx2, %arx2
-  %ex = call float @lml_expf(float %dx)
-  %wx0 = fsub float 1.0, %ex
-  %wx_ok = fcmp ogt float %wx0, 0.0
-  %wx = select i1 %wx_ok, float %wx0, float 0.0
-  %qy2 = fmul float %qy, %qy
-  %ary2 = fmul float %ary, %ary
-  %dy = fsub float %qy2, %ary2
-  %ey = call float @lml_expf(float %dy)
-  %wy0 = fsub float 1.0, %ey
-  %wy_ok = fcmp ogt float %wy0, 0.0
-  %wy = select i1 %wy_ok, float %wy0, float 0.0
-  %wg = fmul float %wx, %wy
-  store float %wg, ptr %out_w, align 4
-  %gp0 = insertvalue %struct.Vec2f undef, float %gx, 0
-  %gp1 = insertvalue %struct.Vec2f %gp0, float %gy, 1
-  ret %struct.Vec2f %gp1
-s_unif:
+s_tab_get:
+  %pb_t = load float, ptr %f4, align 4
+  %slot = call ptr @filter_sampler_get(i32 %k_eff2, float %rx, float %ry, float %pa, float %pb_t)
+  %has_slot = icmp ne ptr %slot, null
+  br i1 %has_slot, label %s_tab_use, label %s_fallback
+s_tab_use:
+  %nx_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 6
+  %ia_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 10
+  %sm_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 11
+  %cx_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 12, i64 0
+  %sx_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 13, i64 0
+  %nx_v = load i32, ptr %nx_p, align 4
+  %int_abs = load float, ptr %ia_p, align 4
+  %same_xy = load i32, ptr %sm_p, align 4
+  %tx_t = call float @filter_pc1d_sample(ptr %cx_p, ptr %sx_p, i32 %nx_v, float %rx, float %ux, ptr %sx_a)
+  %is_same = icmp ne i32 %same_xy, 0
+  br i1 %is_same, label %s_tab_y_same, label %s_tab_y_diff
+s_tab_y_same:
+  %ty_ts = call float @filter_pc1d_sample(ptr %cx_p, ptr %sx_p, i32 %nx_v, float %ry, float %uy, ptr %sy_a)
+  br label %s_tab_done
+s_tab_y_diff:
+  %ny_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 7
+  %cy_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 14, i64 0
+  %sy_p = getelementptr inbounds %struct.FilterSamplerSlot, ptr %slot, i64 0, i32 15, i64 0
+  %ny_v = load i32, ptr %ny_p, align 4
+  %ty_td = call float @filter_pc1d_sample(ptr %cy_p, ptr %sy_p, i32 %ny_v, float %ry, float %uy, ptr %sy_a)
+  br label %s_tab_done
+s_tab_done:
+  %ty_t = phi float [ %ty_ts, %s_tab_y_same ], [ %ty_td, %s_tab_y_diff ]
+  %sx_8 = load i8, ptr %sx_a, align 1
+  %sy_8 = load i8, ptr %sy_a, align 1
+  %sx_32 = sext i8 %sx_8 to i32
+  %sy_32 = sext i8 %sy_8 to i32
+  %sxy = mul nsw i32 %sx_32, %sy_32
+  %sf = sitofp i32 %sxy to float
+  %wt = fmul float %sf, %int_abs
+  store float %wt, ptr %out_w, align 4
+  %fp0 = insertvalue %struct.Vec2f undef, float %tx_t, 0
+  %fp1 = insertvalue %struct.Vec2f %fp0, float %ty_t, 1
+  ret %struct.Vec2f %fp1
+s_fallback:
   %ux0 = call float @llvm.fmuladd.f32(float 2.0, float %ux, float -1.0)
   %uy0 = call float @llvm.fmuladd.f32(float 2.0, float %uy, float -1.0)
   %px = fmul float %ux0, %rx
@@ -3034,6 +3349,11 @@ chk_halton:
   br i1 %is_halton, label %halton_start, label %init_morton
 
 halton_start:
+  ; Match pbrt-v4 HaltonSampler::StartPixelSample: dimension = max(2, dim)
+  ; (dims 0 & 1 are reserved exclusively for GetPixel2D)
+  %hdim_lt2 = icmp slt i32 %dim, 2
+  %hdim = select i1 %hdim_lt2, i32 2, i32 %dim
+  store i32 %hdim, ptr %f5, align 4
   br i1 %same_px, label %halton_same_px, label %init_halton
 
 halton_same_px:
@@ -3386,22 +3706,10 @@ k_indep:
 
 k_halton:
   %hidx_h = load i64, ptr %f4, align 8
-  %is_hd0 = icmp eq i32 %dim, 0
-  br i1 %is_hd0, label %k_halton_d0, label %k_halton_chk1
-k_halton_d0:
-  %hx0 = lshr i64 %hidx_h, 7
-  %u_hd0 = call float @pbrt_radical_inverse(i32 0, i64 %hx0)
-  ret float %u_hd0
-k_halton_chk1:
-  %is_hd1 = icmp eq i32 %dim, 1
-  br i1 %is_hd1, label %k_halton_d1, label %k_halton_dn
-k_halton_d1:
-  %hy1 = udiv i64 %hidx_h, 243
-  %u_hd1 = call float @pbrt_radical_inverse(i32 1, i64 %hy1)
-  ret float %u_hd1
-k_halton_dn:
   %seed_h = load i32, ptr %f2, align 4
-  %dm2 = sub i32 %dim, 2
+  %h_ge2 = icmp uge i32 %dim, 2
+  %h_dim_cl = select i1 %h_ge2, i32 %dim, i32 2
+  %dm2 = sub i32 %h_dim_cl, 2
   %bm2 = urem i32 %dm2, 998
   %b_h = add i32 %bm2, 2
   %u_h = call float @pbrt_halton_scrambled_radical_inverse_fast(i32 %b_h, i64 %hidx_h, i32 %seed_h)
@@ -3572,6 +3880,29 @@ fallback_2d:
   ret %struct.Vec2f %f_r1
 }
 
+; Exact pbrt-v4 Sampler::GetPixel2D(): Halton uses unscrambled base-2/base-3 pixel dims
+; without advancing dimension; all other samplers delegate to Get2D().
+define dso_local %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp) nounwind {
+entry:
+  %f0 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 0
+  %kind = load i32, ptr %f0, align 4
+  %is_h = icmp eq i32 %kind, 2
+  br i1 %is_h, label %halton_pix, label %other_pix
+halton_pix:
+  %f4 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 4
+  %hidx = load i64, ptr %f4, align 8
+  %hx = lshr i64 %hidx, 7
+  %hy = udiv i64 %hidx, 243
+  %ux = call float @pbrt_radical_inverse(i32 0, i64 %hx)
+  %uy = call float @pbrt_radical_inverse(i32 1, i64 %hy)
+  %r0 = insertvalue %struct.Vec2f poison, float %ux, 0
+  %r1 = insertvalue %struct.Vec2f %r0, float %uy, 1
+  ret %struct.Vec2f %r1
+other_pix:
+  %r2 = tail call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
+  ret %struct.Vec2f %r2
+}
+
 ; ============================================================================
 ; Ray Differentials & Texture Coordinate (du/dx, dv/dx, du/dy, dv/dy) Helpers
 ; ============================================================================
@@ -3589,7 +3920,7 @@ entry:
 }
 
 ; Precompute camera minimum position/direction differentials matching pbrt-v4 CameraBase::FindMinimumDifferentials
-define dso_local void @pbrt_camera_find_min_diffs(ptr readonly captures(none) %cam, ptr writeonly captures(none) %out_md) nounwind memory(read, argmem: write) {
+define dso_local void @pbrt_camera_find_min_diffs(ptr readonly captures(none) %cam, ptr writeonly captures(none) %out_md) nounwind memory(read, argmem: readwrite) {
 entry:
   %f1_mi = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 1
   %f12 = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 12

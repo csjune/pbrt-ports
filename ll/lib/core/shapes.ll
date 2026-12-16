@@ -170,7 +170,7 @@ entry:
 }
 
 ; Uniformly sample point on triangle; writes *out_p, *out_n, and (if non-null) *out_uv; returns area PDF = 1 / area
-define dso_local float @pbrt_tri_sample_area_uv(ptr readonly captures(none) %mesh, i32 %tri_idx, %struct.Vec2f %u, ptr writeonly captures(none) %out_p, ptr writeonly captures(none) %out_n, ptr writeonly captures(none) %out_uv) nounwind memory(read, argmem: write) {
+define dso_local float @pbrt_tri_sample_area_uv(ptr readonly captures(none) %mesh, i32 %tri_idx, %struct.Vec2f %u, ptr writeonly captures(none) %out_p, ptr writeonly captures(none) %out_n, ptr writeonly captures(none) %out_uv) nounwind memory(read, argmem: readwrite) {
 entry:
   %pp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
   %np = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 3
@@ -288,7 +288,7 @@ sample_done_n:
 }
 
 ; Uniformly sample point on triangle; writes *out_p, *out_n, returns area PDF = 1 / area
-define dso_local float @pbrt_tri_sample_area(ptr readonly captures(none) %mesh, i32 %tri_idx, %struct.Vec2f %u, ptr writeonly captures(none) %out_p, ptr writeonly captures(none) %out_n) nounwind memory(read, argmem: write) {
+define dso_local float @pbrt_tri_sample_area(ptr readonly captures(none) %mesh, i32 %tri_idx, %struct.Vec2f %u, ptr writeonly captures(none) %out_p, ptr writeonly captures(none) %out_n) nounwind memory(read, argmem: readwrite) {
 entry:
   %pdf = call float @pbrt_tri_sample_area_uv(ptr %mesh, i32 %tri_idx, %struct.Vec2f %u, ptr %out_p, ptr %out_n, ptr null)
   ret float %pdf
@@ -537,7 +537,7 @@ entry:
   ret i32 %ok
 }
 
-define dso_local void @pbrt_tri_fill_si(ptr readonly captures(none) %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %rd, float %t, float %b0, float %b1, float %b2, ptr noalias writeonly captures(none) %out_si) nounwind memory(read, argmem: write) {
+define dso_local void @pbrt_tri_fill_si(ptr readonly captures(none) %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %rd, float %t, float %b0, float %b1, float %b2, ptr noalias writeonly captures(none) %out_si) nounwind memory(read, argmem: readwrite) {
 entry:
   %dpdu_a = alloca %struct.Vec3f, align 4
   %dpdv_a = alloca %struct.Vec3f, align 4
@@ -755,14 +755,17 @@ done_deriv:
   store float %t, ptr %f8, align 4
   store i32 %mat_id, ptr %f9, align 4
   store i32 %al_id, ptr %f10, align 4
-  store i32 %mesh_id, ptr %f11, align 4
+  ; Encode bit 30 (0x40000000) in mesh_id when triangle has vertex normals N (matches pbrt-v4 SetShadingGeometry)
+  %mid_sn = or i32 %mesh_id, 1073741824
+  %mid_out = select i1 %has_n, i32 %mid_sn, i32 %mesh_id
+  store i32 %mid_out, ptr %f11, align 4
   store i32 %tri_idx, ptr %f12, align 4
   store i32 %in_med, ptr %f13, align 4
   store i32 %out_med, ptr %f14, align 4
   ret void
 }
 
-define dso_local i32 @pbrt_tri_intersect(ptr readonly captures(none) %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias writeonly captures(none) %out_si) nounwind memory(read, argmem: write) {
+define dso_local i32 @pbrt_tri_intersect(ptr readonly captures(none) %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias writeonly captures(none) %out_si) nounwind memory(read, argmem: readwrite) {
 entry:
   %t_v = alloca float, align 4
   %b0_v = alloca float, align 4

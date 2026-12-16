@@ -342,12 +342,13 @@ u32 pbrt_bvh_builder_add_instance(PbrtBVHBuilder *b, const PbrtBVHInstance *inst
  * ============================================================================ */
 
 typedef struct BVHBuildPrim {
-    alignas(16) f32 pmin[3];
+    alignas(32) f32 pmin[3];
     u32 prim_index;
     f32 pmax[3];
     u32 _pad;
 } BVHBuildPrim;
 static_assert(sizeof(BVHBuildPrim) == 32, "BVHBuildPrim must be 32 bytes");
+static_assert(alignof(BVHBuildPrim) == 32, "BVHBuildPrim must be 32-byte aligned");
 
 typedef struct SimdBox {
     alignas(16) f32x4 bmin;
@@ -656,17 +657,18 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     return my_idx;
 }
 
-/* Parallel top-frontier SAH BVH2 build (parallel binning + ping-pong partition for huge ranges) */
-constexpr i32 BVH2_MAX_TASKS = 128;
-constexpr i32 BVH2_PAR_SLICES = 32;
-constexpr u32 BVH2_PAR_THRESH = 32768u;
+/* Parallel top-frontier SAH BVH2 build (parallel binning + O(1)-scratch in-place parallel Hoare partition) */
+constexpr i32 BVH2_MAX_TASKS        = 128;
+constexpr i32 BVH2_PAR_SLICES       = 32;
+constexpr u32 BVH2_PAR_THRESH       = 32768u;
+constexpr i32 BVH2_HOARE_MAX_CHUNKS = 128;
+constexpr i32 BVH2_SWAP_MAX_JOBS    = 512;
 
 typedef struct BVH2Task {
     i32     parent_node;
     i32     child_slot; /* 0 or 1 */
     u32     start, end;
     i32     depth;
-    bool    in_tmp;
     SimdBox box, c2box;
     u32     node_slice_base;
 } BVH2Task;
@@ -750,72 +752,164 @@ static void bvh2_bin_slice_worker(i64 s0, i64 s1, i32 tid, void *vctx) {
     }
 }
 
-typedef struct BVH2PartParCtx {
-    const BVHBuildPrim *src;
-    BVHBuildPrim       *dst;
-    u32                 start;
-    u32                 len;
-    i32                 n_slices;
-    i32                 dim;
-    f32                 c2min;
-    f32                 inv_ext;
-    i32                 best_split;
-    u32                 left_off[BVH2_PAR_SLICES];
-    u32                 right_off[BVH2_PAR_SLICES];
-    SimdBox             lb[BVH2_PAR_SLICES], lc2[BVH2_PAR_SLICES];
-    SimdBox             rb[BVH2_PAR_SLICES], rc2[BVH2_PAR_SLICES];
-} BVH2PartParCtx;
+typedef struct BVH2HoareOut {
+    alignas(64) SimdBox lb, lc2, rb, rc2;
+    u32                 left_cnt;
+} BVH2HoareOut;
 
-static void bvh2_part_slice_worker(i64 s0, i64 s1, i32 tid, void *vctx) {
+typedef struct BVH2HoareParCtx {
+    BVHBuildPrim *bprims;
+    const u32    *chunk_start;
+    BVH2HoareOut *outs;
+    i32           dim;
+    f32           c2min;
+    f32           inv_ext;
+    f32           thresh;
+} BVH2HoareParCtx;
+
+static void bvh2_hoare_chunk_worker(i64 c0, i64 c1, i32 tid, void *vctx) {
     (void)tid;
-    BVH2PartParCtx *ctx = (BVH2PartParCtx *)vctx;
-    const i32 dim = ctx->dim;
-    const f32 c2min = ctx->c2min;
-    const f32 inv_ext = ctx->inv_ext;
-    const i32 bs = ctx->best_split;
-    for (i64 s = s0; s < s1; ++s) {
-        u32 a = ctx->start + (u32)(((u64)s * (u64)ctx->len) / (u64)ctx->n_slices);
-        u32 b = ctx->start + (u32)(((u64)(s + 1) * (u64)ctx->len) / (u64)ctx->n_slices);
-        u32 lo = ctx->left_off[s];
-        u32 ro = ctx->right_off[s];
-        SimdBox lB = simd_box_empty(), lC = simd_box_empty();
-        SimdBox rB = simd_box_empty(), rC = simd_box_empty();
-        for (u32 i = a; i < b; ++i) {
-            f32 c2a = ctx->src[i].pmin[dim] + ctx->src[i].pmax[dim];
-            i32 bi = i32_clamp((i32)((c2a - c2min) * inv_ext), 0, 11);
-            if (bi <= bs) {
-                ctx->dst[lo++] = ctx->src[i];
-                simd_box_accum(&lB, &lC, &ctx->src[i]);
-            } else {
-                ctx->dst[ro++] = ctx->src[i];
-                simd_box_accum(&rB, &rC, &ctx->src[i]);
-            }
-        }
-        ctx->lb[s] = lB; ctx->lc2[s] = lC;
-        ctx->rb[s] = rB; ctx->rc2[s] = rC;
+    BVH2HoareParCtx *ctx = (BVH2HoareParCtx *)vctx;
+    for (i64 c = c0; c < c1; ++c) {
+        u32 cs = ctx->chunk_start[c];
+        u32 ce = ctx->chunk_start[c + 1];
+        BVH2HoareOut *o = &ctx->outs[c];
+        u32 split = hoare_partition_bounds(ctx->bprims, cs, ce,
+                                           ctx->dim, ctx->c2min, ctx->inv_ext, ctx->thresh,
+                                           &o->lb, &o->lc2, &o->rb, &o->rc2);
+        o->left_cnt = split - cs;
     }
+}
+
+typedef struct BVH2SwapRange {
+    u32 start, len;
+} BVH2SwapRange;
+
+typedef struct BVH2SwapJob {
+    u32 a, b, len;
+} BVH2SwapJob;
+
+typedef struct BVH2SwapParCtx {
+    BVHBuildPrim      *bprims;
+    const BVH2SwapJob *jobs;
+} BVH2SwapParCtx;
+
+static void bvh2_hoare_swap_worker(i64 j0, i64 j1, i32 tid, void *vctx) {
+    (void)tid;
+    BVH2SwapParCtx *ctx = (BVH2SwapParCtx *)vctx;
+    BVHBuildPrim *bprims = ctx->bprims;
+    for (i64 j = j0; j < j1; ++j) {
+        const BVH2SwapJob job = ctx->jobs[j];
+        BVHBuildPrim *pa = bprims + job.a;
+        BVHBuildPrim *pb = bprims + job.b;
+        u32 n = job.len;
+        for (u32 k = 0; k < n; ++k) {
+            f32x8 va, vb;
+            __builtin_memcpy(&va, &pa[k], sizeof(va));
+            __builtin_memcpy(&vb, &pb[k], sizeof(vb));
+            __builtin_memcpy(&pa[k], &vb, sizeof(vb));
+            __builtin_memcpy(&pb[k], &va, sizeof(va));
+        }
+    }
+}
+
+/* O(1)-scratch 2-pass in-place parallel Hoare block partition with exact Left/Right bounds */
+static u32 bvh2_parallel_partition_bounds(BVHBuildPrim *bprims, u32 start, u32 end,
+                                          i32 dim, f32 c2min, f32 inv_ext, f32 thresh,
+                                          SimdBox *out_lb, SimdBox *out_lc2,
+                                          SimdBox *out_rb, SimdBox *out_rc2) {
+    u32 len = end - start;
+    i32 n_chunks = i32_clamp((i32)(len / 16384u), 16, BVH2_HOARE_MAX_CHUNKS);
+    u32 chunk_start[BVH2_HOARE_MAX_CHUNKS + 1];
+    BVH2HoareOut outs[BVH2_HOARE_MAX_CHUNKS];
+    for (i32 c = 0; c <= n_chunks; ++c)
+        chunk_start[c] = start + (u32)(((u64)len * (u64)c) / (u64)n_chunks);
+
+    /* Pass 1: chunk-local in-place Hoare partition + child bounds */
+    BVH2HoareParCtx hctx = {
+        .bprims      = bprims,
+        .chunk_start = chunk_start,
+        .outs        = outs,
+        .dim         = dim,
+        .c2min       = c2min,
+        .inv_ext     = inv_ext,
+        .thresh      = thresh,
+    };
+    sys_parallel_for(0, n_chunks, 1, bvh2_hoare_chunk_worker, &hctx);
+
+    u32 total_left = 0u;
+    SimdBox lb = simd_box_empty(), lc2 = simd_box_empty();
+    SimdBox rb = simd_box_empty(), rc2 = simd_box_empty();
+    for (i32 c = 0; c < n_chunks; ++c) {
+        total_left += outs[c].left_cnt;
+        simd_box_union(&lb, outs[c].lb);
+        simd_box_union(&lc2, outs[c].lc2);
+        simd_box_union(&rb, outs[c].rb);
+        simd_box_union(&rc2, outs[c].rc2);
+    }
+    *out_lb = lb; *out_lc2 = lc2;
+    *out_rb = rb; *out_rc2 = rc2;
+
+    u32 mid = start + total_left;
+    if (mid == start || mid == end)
+        return mid;
+
+    /* Collect contiguous misplaced ranges: right elems in [start, mid) & left elems in [mid, end) */
+    BVH2SwapRange mis_r[BVH2_HOARE_MAX_CHUNKS];
+    BVH2SwapRange mis_l[BVH2_HOARE_MAX_CHUNKS];
+    i32 n_mis_r = 0, n_mis_l = 0;
+    u32 tot_mis = 0u;
+    for (i32 c = 0; c < n_chunks; ++c) {
+        u32 s = chunk_start[c];
+        u32 e = chunk_start[c + 1];
+        u32 m = s + outs[c].left_cnt;
+        u32 r_end = (e < mid) ? e : mid;
+        if (r_end > m) {
+            u32 r_len = r_end - m;
+            mis_r[n_mis_r++] = (BVH2SwapRange){ m, r_len };
+            tot_mis += r_len;
+        }
+        u32 l_start = (s > mid) ? s : mid;
+        if (m > l_start)
+            mis_l[n_mis_l++] = (BVH2SwapRange){ l_start, m - l_start };
+    }
+    if (tot_mis == 0u)
+        return mid;
+
+    /* Pair misplaced slices into balanced disjoint swap jobs (n_jobs <= n_chunks + 64 < 512) */
+    u32 max_job = tot_mis >> 6;
+    if (max_job < 32768u) max_job = 32768u;
+    BVH2SwapJob jobs[BVH2_SWAP_MAX_JOBS];
+    i32 n_jobs = 0;
+    i32 ir = 0, il = 0;
+    u32 r_off = 0u, l_off = 0u;
+    while (ir < n_mis_r && il < n_mis_l) {
+        u32 r_rem = mis_r[ir].len - r_off;
+        u32 l_rem = mis_l[il].len - l_off;
+        u32 take = (r_rem < l_rem) ? r_rem : l_rem;
+        if (take > max_job) take = max_job;
+        jobs[n_jobs++] = (BVH2SwapJob){ mis_r[ir].start + r_off, mis_l[il].start + l_off, take };
+        r_off += take;
+        l_off += take;
+        if (r_off == mis_r[ir].len) { ++ir; r_off = 0u; }
+        if (l_off == mis_l[il].len) { ++il; l_off = 0u; }
+    }
+
+    /* Pass 2: parallel AVX2 32B disjoint range swaps */
+    BVH2SwapParCtx sctx = { .bprims = bprims, .jobs = jobs };
+    if (n_jobs > 1)
+        sys_parallel_for(0, n_jobs, 1, bvh2_hoare_swap_worker, &sctx);
+    else if (n_jobs == 1)
+        bvh2_hoare_swap_worker(0, 1, 0, &sctx);
+    return mid;
 }
 
 typedef struct BVH2ParCtx {
-    BVHBuildPrim       *bprims;
-    const BVHBuildPrim *tmp_bprims;
-    BVH2Node           *nodes;
-    BVH2Task           *tasks;
-    u32                 leaf_stop;
+    BVHBuildPrim *bprims;
+    BVH2Node     *nodes;
+    BVH2Task     *tasks;
+    u32           leaf_stop;
 } BVH2ParCtx;
-
-static void bvh2_copyback_worker(i64 start, i64 end, i32 tid, void *vctx) {
-    (void)tid;
-    BVH2ParCtx *ctx = (BVH2ParCtx *)vctx;
-    for (i64 t = start; t < end; ++t) {
-        BVH2Task *tk = &ctx->tasks[t];
-        if (tk->in_tmp && ctx->tmp_bprims) {
-            memcpy(ctx->bprims + tk->start, ctx->tmp_bprims + tk->start,
-                   (usize)(tk->end - tk->start) * sizeof(BVHBuildPrim));
-            tk->in_tmp = false;
-        }
-    }
-}
 
 static void bvh2_par_worker(i64 start, i64 end, i32 tid, void *vctx) {
     (void)tid;
@@ -846,16 +940,12 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
         return r;
     }
 
-    BVHBuildPrim *tmp_bprims = nullptr;
-    if (n_prims >= BVH2_PAR_THRESH)
-        tmp_bprims = (BVHBuildPrim *)sys_alloc_aligned((usize)n_prims * sizeof(BVHBuildPrim), 64);
-
     /* Expand top frontier (largest-range-first) up to min(128, 8*nthreads) parallel tasks */
     i32 max_tasks = i32_min(BVH2_MAX_TASKS, nthreads * 8);
     BVH2Task tasks[BVH2_MAX_TASKS];
     i32 n_tasks = 1;
     u32 top_nodes = 0;
-    tasks[0] = (BVH2Task){ -1, 0, 0u, n_prims, 0, false, root_b, root_c2, 0u };
+    tasks[0] = (BVH2Task){ -1, 0, 0u, n_prims, 0, root_b, root_c2, 0u };
 
     while (n_tasks < max_tasks) {
         i32 best = -1;
@@ -871,9 +961,6 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
 
         BVH2Task tk = tasks[best];
         u32 len = tk.end - tk.start;
-        BVHBuildPrim *src = tk.in_tmp ? tmp_bprims : bprims;
-        BVHBuildPrim *dst = tk.in_tmp ? bprims : tmp_bprims;
-        bool child_in_tmp = tk.in_tmp;
 
         i32 dim = simd_box_max_dim(tk.c2box);
         f32 c2min = tk.c2box.bmin[dim];
@@ -882,15 +969,15 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
         u32 mid;
         if (!(c2ext > 0.0f)) {
             mid = tk.start + (len >> 1);
-            compute_range_bounds_par(src, tk.start, mid, nthreads, &lb, &lc2);
-            compute_range_bounds_par(src, mid, tk.end, nthreads, &rb, &rc2);
-        } else if (len >= BVH2_PAR_THRESH && tmp_bprims != nullptr) {
-            /* Parallel 12-bucket SAH binning + zero-extra-pass ping-pong out-of-place partition */
+            compute_range_bounds_par(bprims, tk.start, mid, nthreads, &lb, &lc2);
+            compute_range_bounds_par(bprims, mid, tk.end, nthreads, &rb, &rc2);
+        } else if (len >= BVH2_PAR_THRESH) {
+            /* Parallel 12-bucket SAH binning + O(1)-scratch in-place parallel Hoare partition */
             constexpr i32 NB = 12;
             i32 ns = i32_min(BVH2_PAR_SLICES, nthreads * 2);
             f32 inv_ext = (f32)NB / c2ext;
             BVH2BinParCtx bctx = {
-                .src = src, .start = tk.start, .len = len, .n_slices = ns,
+                .src = bprims, .start = tk.start, .len = len, .n_slices = ns,
                 .dim = dim, .c2min = c2min, .inv_ext = inv_ext
             };
             sys_parallel_for(0, ns, 1, bvh2_bin_slice_worker, &bctx);
@@ -921,47 +1008,22 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
             i32 bs = 0;
             for (i32 k = 1; k < NB - 1; ++k) if (cost[k] < cost[bs]) bs = k;
 
-            u32 total_left = 0;
-            u32 slice_left[BVH2_PAR_SLICES];
-            for (i32 s = 0; s < ns; ++s) {
-                u32 lc = 0;
-                for (i32 k = 0; k <= bs; ++k) lc += bctx.bk_cnt[s][k];
-                slice_left[s] = lc;
-                total_left += lc;
-            }
+            u32 bin_left = 0u;
+            for (i32 k = 0; k <= bs; ++k) bin_left += bkc[k];
 
-            if (total_left == 0u || total_left == len) {
+            if (bin_left == 0u || bin_left == len) {
                 mid = tk.start + (len >> 1);
-                compute_range_bounds_par(src, tk.start, mid, nthreads, &lb, &lc2);
-                compute_range_bounds_par(src, mid, tk.end, nthreads, &rb, &rc2);
+                compute_range_bounds_par(bprims, tk.start, mid, nthreads, &lb, &lc2);
+                compute_range_bounds_par(bprims, mid, tk.end, nthreads, &rb, &rc2);
             } else {
-                BVH2PartParCtx pctx = {
-                    .src = src, .dst = dst, .start = tk.start, .len = len, .n_slices = ns,
-                    .dim = dim, .c2min = c2min, .inv_ext = inv_ext, .best_split = bs
-                };
-                u32 l_off = tk.start;
-                u32 r_off = tk.start + total_left;
-                for (i32 s = 0; s < ns; ++s) {
-                    u32 a = tk.start + (u32)(((u64)s * (u64)len) / (u64)ns);
-                    u32 b = tk.start + (u32)(((u64)(s + 1) * (u64)len) / (u64)ns);
-                    u32 slen = b - a;
-                    pctx.left_off[s] = l_off;
-                    pctx.right_off[s] = r_off;
-                    l_off += slice_left[s];
-                    r_off += slen - slice_left[s];
+                mid = bvh2_parallel_partition_bounds(bprims, tk.start, tk.end,
+                                                     dim, c2min, inv_ext, (f32)(bs + 1),
+                                                     &lb, &lc2, &rb, &rc2);
+                if (mid == tk.start || mid == tk.end) {
+                    mid = tk.start + (len >> 1);
+                    compute_range_bounds_par(bprims, tk.start, mid, nthreads, &lb, &lc2);
+                    compute_range_bounds_par(bprims, mid, tk.end, nthreads, &rb, &rc2);
                 }
-                sys_parallel_for(0, ns, 1, bvh2_part_slice_worker, &pctx);
-
-                lb = simd_box_empty(); lc2 = simd_box_empty();
-                rb = simd_box_empty(); rc2 = simd_box_empty();
-                for (i32 s = 0; s < ns; ++s) {
-                    simd_box_union(&lb, pctx.lb[s]);
-                    simd_box_union(&lc2, pctx.lc2[s]);
-                    simd_box_union(&rb, pctx.rb[s]);
-                    simd_box_union(&rc2, pctx.rc2[s]);
-                }
-                mid = tk.start + total_left;
-                child_in_tmp = !tk.in_tmp;
             }
         } else {
             constexpr i32 NB = 12;
@@ -969,10 +1031,10 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
             for (i32 k = 0; k < NB; ++k) { bkb[k] = simd_box_empty(); bkc[k] = 0; }
             f32 inv_ext = (f32)NB / c2ext;
             for (u32 i = tk.start; i < tk.end; ++i) {
-                f32 c2a = src[i].pmin[dim] + src[i].pmax[dim];
+                f32 c2a = bprims[i].pmin[dim] + bprims[i].pmax[dim];
                 i32 bi = i32_clamp((i32)((c2a - c2min) * inv_ext), 0, NB - 1);
-                bkb[bi].bmin = v4_min(bkb[bi].bmin, bprim_min4(&src[i]));
-                bkb[bi].bmax = v4_max(bkb[bi].bmax, bprim_max4(&src[i]));
+                bkb[bi].bmin = v4_min(bkb[bi].bmin, bprim_min4(&bprims[i]));
+                bkb[bi].bmax = v4_max(bkb[bi].bmax, bprim_max4(&bprims[i]));
                 ++bkc[bi];
             }
             f32 cost[NB - 1];
@@ -982,12 +1044,12 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
             for (i32 k = NB - 1; k >= 1; --k) { simd_box_union(&cb, bkb[k]); cc += bkc[k]; cost[k - 1] += (f32)cc * simd_box_sa(cb); }
             i32 bs = 0;
             for (i32 k = 1; k < NB - 1; ++k) if (cost[k] < cost[bs]) bs = k;
-            mid = hoare_partition_bounds(src, tk.start, tk.end, dim, c2min, inv_ext, (f32)(bs + 1),
+            mid = hoare_partition_bounds(bprims, tk.start, tk.end, dim, c2min, inv_ext, (f32)(bs + 1),
                                          &lb, &lc2, &rb, &rc2);
             if (mid == tk.start || mid == tk.end) {
                 mid = tk.start + (len >> 1);
-                compute_range_bounds(src, tk.start, mid, &lb, &lc2);
-                compute_range_bounds(src, mid, tk.end, &rb, &rc2);
+                compute_range_bounds(bprims, tk.start, mid, &lb, &lc2);
+                compute_range_bounds(bprims, mid, tk.end, &rb, &rc2);
             }
         }
 
@@ -1000,12 +1062,11 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
             else                    nodes[tk.parent_node].c1 = ni;
         }
 
-        tasks[best] = (BVH2Task){ ni, 0, tk.start, mid, tk.depth + 1, child_in_tmp, lb, lc2, 0u };
-        tasks[n_tasks++] = (BVH2Task){ ni, 1, mid, tk.end, tk.depth + 1, child_in_tmp, rb, rc2, 0u };
+        tasks[best] = (BVH2Task){ ni, 0, tk.start, mid, tk.depth + 1, lb, lc2, 0u };
+        tasks[n_tasks++] = (BVH2Task){ ni, 1, mid, tk.end, tk.depth + 1, rb, rc2, 0u };
     }
 
     if (top_nodes == 0) {
-        sys_free(tmp_bprims);
         u32 cnt = 0;
         i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, leaf_stop, root_b, root_c2, nodes, &cnt);
         *out_node_cnt = cnt;
@@ -1030,14 +1091,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
         u32 len = tasks[i].end - tasks[i].start;
         offset += 2u * len; /* safe disjoint slice upper bound */
     }
-    BVH2ParCtx pctx = { bprims, tmp_bprims, nodes, tasks, leaf_stop };
-    /* Copy any ping-ponged slices back to bprims and release tmp_bprims BEFORE
-     * faulting pages of the large bvh2_nodes array (avoids +2.4 GiB peak RSS on huge meshes). */
-    if (tmp_bprims) {
-        sys_parallel_for(0, n_tasks, 1, bvh2_copyback_worker, &pctx);
-        sys_free(tmp_bprims);
-        pctx.tmp_bprims = nullptr;
-    }
+    BVH2ParCtx pctx = { bprims, nodes, tasks, leaf_stop };
     sys_parallel_for(0, n_tasks, 1, bvh2_par_worker, &pctx);
     *out_node_cnt = offset;
     return 0;

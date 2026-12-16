@@ -1,0 +1,18 @@
+{
+  "name": "pbrt/math_core",
+  "version": "0.1.0",
+  "description": "Core PBRT interval arithmetic, Vec/Matrix, and spectral/color-space math",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "dependencies": {
+    "pbrt/runtime": "path:../runtime",
+    "pbrt/spectrum_data": "path:../data",
+    "lml-ext/linalg": "github:lml-pkg/lml-ext@main#linalg"
+  },
+  "sources": [
+    "float_bits.ll",
+    "linalg_shims.ll",
+    "spectrum.ll"
+  ]
+}

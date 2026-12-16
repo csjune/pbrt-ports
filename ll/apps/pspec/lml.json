@@ -1,0 +1,27 @@
+{
+  "name": "pbrt-pspec",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "pspec_data.ll",
+    "samplers.ll",
+    "pspec.ll"
+  ],
+  "dependencies": {
+    "pbrt/runtime": "path:../../lib/runtime",
+    "lml-ext/img": "github:lml-pkg/lml-ext@main#img",
+    "lml-ext/exr": "github:lml-pkg/lml-ext@main#exr"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/pspec"
+    },
+    "linux-x86_64": {
+      "cpu": "native"
+    }
+  }
+}

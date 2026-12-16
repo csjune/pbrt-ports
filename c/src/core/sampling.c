@@ -1,0 +1,1370 @@
+/*
+ * core/sampling.c — Splines, Distributions, Low-Discrepancy & Unified Samplers
+ * Zero-CRT freestanding C23 matching pbrt-v4 & pbrt-ll parity.
+ */
+#include "core/sampling.h"
+#include "sys/mem.h"
+#include "sys/thread.h"
+
+/* ============================================================================
+ * Discrete Sampling
+ * ============================================================================ */
+
+i32 pbrt_sample_discrete(const f32 *weights, i32 n, f32 u, f32 *pmf, f32 *u_remapped) {
+    if (n <= 0) {
+        if (pmf) *pmf = 0.0f;
+        return -1;
+    }
+    f32 sum_w = 0.0f;
+    for (i32 i = 0; i < n; ++i) sum_w += weights[i];
+    if (sum_w <= 0.0f) {
+        if (pmf) *pmf = 0.0f;
+        return -1;
+    }
+
+    f32 up = u * sum_w;
+    if (up == sum_w) up = pbrt_next_float_down(up);
+
+    i32 offset = 0;
+    f32 sum = 0.0f;
+    while (sum + weights[offset] <= up) {
+        sum += weights[offset++];
+        if (offset >= n - 1) break;
+    }
+
+    if (pmf) *pmf = weights[offset] / sum_w;
+    if (u_remapped)
+        *u_remapped = f32_min((up - sum) / weights[offset], PBRT_ONE_MINUS_EPS);
+    return offset;
+}
+
+/* ============================================================================
+ * Catmull-Rom Splines (Exact pbrt-v4 Newton-Bisection)
+ * ============================================================================ */
+
+bool pbrt_catmull_rom_weights(const f32 *nodes, i32 n, f32 x, i32 *offset, f32 weights[4]) {
+    if (n < 2 || !(x >= nodes[0] && x <= nodes[n - 1]))
+        return false;
+
+    i32 idx = (i32)pbrt_find_interval_f32((usize)n, nodes, x);
+    *offset = idx - 1;
+    f32 x0 = nodes[idx], x1 = nodes[idx + 1];
+
+    f32 t = (x - x0) / (x1 - x0);
+    f32 t2 = t * t, t3 = t2 * t;
+
+    weights[1] = 2.0f * t3 - 3.0f * t2 + 1.0f;
+    weights[2] = -2.0f * t3 + 3.0f * t2;
+
+    if (idx > 0) {
+        f32 w0 = (t3 - 2.0f * t2 + t) * (x1 - x0) / (x1 - nodes[idx - 1]);
+        weights[0] = -w0;
+        weights[2] += w0;
+    } else {
+        f32 w0 = t3 - 2.0f * t2 + t;
+        weights[0] = 0.0f;
+        weights[1] -= w0;
+        weights[2] += w0;
+    }
+
+    if (idx + 2 < n) {
+        f32 w3 = (t3 - t2) * (x1 - x0) / (nodes[idx + 2] - x0);
+        weights[1] -= w3;
+        weights[3] = w3;
+    } else {
+        f32 w3 = t3 - t2;
+        weights[1] -= w3;
+        weights[2] += w3;
+        weights[3] = 0.0f;
+    }
+    return true;
+}
+
+f32 pbrt_catmull_rom_eval(const f32 *nodes, const f32 *values, i32 n, f32 x) {
+    if (n < 2 || !(x >= nodes[0] && x <= nodes[n - 1]))
+        return 0.0f;
+    i32 idx = (i32)pbrt_find_interval_f32((usize)n, nodes, x);
+    f32 x0 = nodes[idx], x1 = nodes[idx + 1];
+    f32 f0 = values[idx], f1 = values[idx + 1];
+    f32 width = x1 - x0;
+    f32 d0 = (idx > 0) ? width * (f1 - values[idx - 1]) / (x1 - nodes[idx - 1]) : (f1 - f0);
+    f32 d1 = (idx + 2 < n) ? width * (values[idx + 2] - f0) / (nodes[idx + 2] - x0) : (f1 - f0);
+    f32 t = (x - x0) / width;
+    f32 t2 = t * t, t3 = t2 * t;
+    return (2.0f * t3 - 3.0f * t2 + 1.0f) * f0 + (-2.0f * t3 + 3.0f * t2) * f1 +
+           (t3 - 2.0f * t2 + t) * d0 + (t3 - t2) * d1;
+}
+
+f32 pbrt_integrate_catmull_rom(const f32 *nodes, const f32 *f, i32 n, f32 *cdf) {
+    f32 sum = 0.0f;
+    cdf[0] = 0.0f;
+    for (i32 i = 0; i < n - 1; ++i) {
+        f32 x0 = nodes[i], x1 = nodes[i + 1];
+        f32 f0 = f[i], f1 = f[i + 1];
+        f32 width = x1 - x0;
+        f32 d0 = (i > 0) ? width * (f1 - f[i - 1]) / (x1 - nodes[i - 1]) : (f1 - f0);
+        f32 d1 = (i + 2 < n) ? width * (f[i + 2] - f0) / (nodes[i + 2] - x0) : (f1 - f0);
+        sum += width * ((f0 + f1) * 0.5f + (d0 - d1) * (1.0f / 12.0f));
+        cdf[i + 1] = sum;
+    }
+    return sum;
+}
+
+f32 pbrt_invert_catmull_rom(const f32 *nodes, const f32 *f, i32 n, f32 u) {
+    if (!(u > f[0])) return nodes[0];
+    if (!(u < f[n - 1])) return nodes[n - 1];
+
+    i32 i = (i32)pbrt_find_interval_f32((usize)n, f, u);
+    f32 x0 = nodes[i], x1 = nodes[i + 1];
+    f32 f0 = f[i], f1 = f[i + 1];
+    f32 width = x1 - x0;
+    f32 d0 = (i > 0) ? width * (f1 - f[i - 1]) / (x1 - nodes[i - 1]) : (f1 - f0);
+    f32 d1 = (i + 2 < n) ? width * (f[i + 2] - f0) / (nodes[i + 2] - x0) : (f1 - f0);
+
+    /* Newton-Bisection on [0, 1] matching pbrt-v4 */
+    f32 a = 0.0f, b = 1.0f;
+    f32 fa = f0 - u;
+    f32 fb = f1 - u;
+    if (c_fabsf(fa) < 1e-6f) return x0;
+    if (c_fabsf(fb) < 1e-6f) return x1;
+    bool start_neg = fa < 0.0f;
+    f32 t = (fb != fa) ? (-fa / (fb - fa)) : 0.5f;
+
+    for (i32 iter = 0; iter < 64; ++iter) {
+        if (!(t > a && t < b)) t = 0.5f * (a + b);
+        f32 t2 = t * t, t3 = t2 * t;
+        f32 fhat = (2.0f * t3 - 3.0f * t2 + 1.0f) * f0 + (-2.0f * t3 + 3.0f * t2) * f1 +
+                   (t3 - 2.0f * t2 + t) * d0 + (t3 - t2) * d1;
+        f32 df = (6.0f * t2 - 6.0f * t) * f0 + (-6.0f * t2 + 6.0f * t) * f1 +
+                 (3.0f * t2 - 4.0f * t + 1.0f) * d0 + (3.0f * t2 - 2.0f * t) * d1;
+        f32 err = fhat - u;
+        if (start_neg == (err < 0.0f)) a = t;
+        else                           b = t;
+        if ((b - a) < 1e-6f || c_fabsf(err) < 1e-6f) break;
+        t = (df != 0.0f) ? (t - err / df) : (0.5f * (a + b));
+    }
+    return x0 + t * width;
+}
+
+static f32 cr_solve_segment(f32 f0, f32 f1, f32 d0, f32 d1, f32 u_scaled, f32 *out_fhat) {
+    f32 c2 = 0.5f * d0;
+    f32 c3 = (1.0f / 3.0f) * (-2.0f * d0 - d1) + f1 - f0;
+    f32 c4 = 0.25f * (d0 + d1) + 0.5f * (f0 - f1);
+    f32 df2 = -2.0f * d0 - d1 + 3.0f * (f1 - f0);
+    f32 df3 = d0 + d1 + 2.0f * (f0 - f1);
+
+    f32 a = 0.0f, b = 1.0f;
+    f32 fa = -u_scaled;
+    f32 fb = pbrt_poly4(1.0f, 0.0f, f0, c2, c3, c4) - u_scaled;
+    if (c_fabsf(fa) < 1e-6f) {
+        if (out_fhat) *out_fhat = f0;
+        return 0.0f;
+    }
+    if (c_fabsf(fb) < 1e-6f) {
+        if (out_fhat) *out_fhat = f1;
+        return 1.0f;
+    }
+    bool start_neg = fa < 0.0f;
+    f32 t = (fb != fa) ? (-fa / (fb - fa)) : 0.5f;
+    f32 fhat = f0;
+
+    for (i32 iter = 0; iter < 64; ++iter) {
+        if (!(t > a && t < b)) t = 0.5f * (a + b);
+        f32 Fhat = pbrt_poly4(t, 0.0f, f0, c2, c3, c4);
+        fhat = pbrt_poly3(t, f0, d0, df2, df3);
+        f32 err = Fhat - u_scaled;
+        if (start_neg == (err < 0.0f)) a = t;
+        else                           b = t;
+        if ((b - a) < 1e-6f || c_fabsf(err) < 1e-6f) break;
+        t = (fhat != 0.0f) ? (t - err / fhat) : (0.5f * (a + b));
+    }
+    if (out_fhat) *out_fhat = fhat;
+    return t;
+}
+
+f32 pbrt_sample_catmull_rom(const f32 *nodes, const f32 *f, const f32 *cdf, i32 n,
+                            f32 u, f32 *fval, f32 *pdf) {
+    f32 maximum = cdf[n - 1];
+    u *= maximum;
+    i32 i = (i32)pbrt_find_interval_f32((usize)n, cdf, u);
+
+    f32 x0 = nodes[i], x1 = nodes[i + 1];
+    f32 f0 = f[i], f1 = f[i + 1];
+    f32 width = x1 - x0;
+    f32 d0 = (i > 0) ? width * (f1 - f[i - 1]) / (x1 - nodes[i - 1]) : (f1 - f0);
+    f32 d1 = (i + 2 < n) ? width * (f[i + 2] - f0) / (nodes[i + 2] - x0) : (f1 - f0);
+    f32 u_scaled = (u - cdf[i]) / width;
+
+    f32 fhat = 0.0f;
+    f32 t = cr_solve_segment(f0, f1, d0, d1, u_scaled, &fhat);
+    if (fval) *fval = fhat;
+    if (pdf) *pdf = (maximum > 0.0f) ? (fhat / maximum) : 0.0f;
+    return x0 + width * t;
+}
+
+static f32 cr2d_interp_row(const f32 *arr, i32 n2, i32 offset, const f32 w[4], i32 idx) {
+    f32 v = 0.0f;
+    for (i32 i = 0; i < 4; ++i) {
+        if (w[i] != 0.0f)
+            v += arr[(offset + i) * n2 + idx] * w[i];
+    }
+    return v;
+}
+
+f32 pbrt_sample_catmull_rom_2d(const f32 *nodes1, i32 n1, const f32 *nodes2, i32 n2,
+                               const f32 *values, const f32 *cdf, f32 alpha, f32 u,
+                               f32 *fval, f32 *pdf) {
+    i32 offset = 0;
+    f32 weights[4];
+    if (!pbrt_catmull_rom_weights(nodes1, n1, alpha, &offset, weights)) {
+        if (fval) *fval = 0.0f;
+        if (pdf) *pdf = 0.0f;
+        return 0.0f;
+    }
+
+    f32 maximum = cr2d_interp_row(cdf, n2, offset, weights, n2 - 1);
+    u *= maximum;
+
+    /* Binary search interpolated CDF */
+    isize size = (isize)n2 - 2;
+    isize first = 1;
+    while (size > 0) {
+        usize half = (usize)size >> 1;
+        usize mid = (usize)first + half;
+        if (cr2d_interp_row(cdf, n2, offset, weights, (i32)mid) <= u) {
+            first = (isize)mid + 1;
+            size -= (isize)half + 1;
+        } else {
+            size = (isize)half;
+        }
+    }
+    i32 idx = i32_clamp((i32)(first - 1), 0, n2 - 2);
+
+    f32 f0 = cr2d_interp_row(values, n2, offset, weights, idx);
+    f32 f1 = cr2d_interp_row(values, n2, offset, weights, idx + 1);
+    f32 x0 = nodes2[idx], x1 = nodes2[idx + 1];
+    f32 width = x1 - x0;
+
+    f32 u_scaled = (u - cr2d_interp_row(cdf, n2, offset, weights, idx)) / width;
+    f32 d0 = (idx > 0)
+                 ? width * (f1 - cr2d_interp_row(values, n2, offset, weights, idx - 1)) /
+                       (x1 - nodes2[idx - 1])
+                 : (f1 - f0);
+    f32 d1 = (idx + 2 < n2)
+                 ? width * (cr2d_interp_row(values, n2, offset, weights, idx + 2) - f0) /
+                       (nodes2[idx + 2] - x0)
+                 : (f1 - f0);
+
+    f32 fhat = 0.0f;
+    f32 t = cr_solve_segment(f0, f1, d0, d1, u_scaled, &fhat);
+    if (fval) *fval = fhat;
+    if (pdf) *pdf = (maximum > 0.0f) ? (fhat / maximum) : 0.0f;
+    return x0 + width * t;
+}
+
+/* ============================================================================
+ * PiecewiseConstant1D & PiecewiseConstant2D
+ * ============================================================================ */
+
+void pbrt_pc1d_init(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val, f32 max_val) {
+    d->n = n;
+    d->min_val = min_val;
+    d->max_val = max_val;
+    d->func = (f32 *)sys_alloc((usize)n * sizeof(f32));
+    d->cdf = (f32 *)sys_alloc((usize)(n + 1) * sizeof(f32));
+    for (i32 i = 0; i < n; ++i) d->func[i] = c_fabsf(f[i]);
+    d->cdf[0] = 0.0f;
+    f32 step = (max_val - min_val) / (f32)n;
+    for (i32 i = 1; i <= n; ++i)
+        d->cdf[i] = d->cdf[i - 1] + d->func[i - 1] * step;
+    d->func_int = d->cdf[n];
+    if (d->func_int == 0.0f) {
+        for (i32 i = 1; i <= n; ++i) d->cdf[i] = (f32)i / (f32)n;
+    } else {
+        for (i32 i = 1; i <= n; ++i) d->cdf[i] /= d->func_int;
+    }
+}
+
+void pbrt_pc1d_destroy(PiecewiseConstant1D *d) {
+    sys_free(d->func);
+    sys_free(d->cdf);
+    d->func = nullptr;
+    d->cdf = nullptr;
+    d->n = 0;
+}
+
+f32 pbrt_pc1d_sample(const PiecewiseConstant1D *d, f32 u, f32 *pdf, i32 *offset) {
+    i32 o = (i32)pbrt_find_interval_f32((usize)(d->n + 1), d->cdf, u);
+    if (offset) *offset = o;
+    f32 du = u - d->cdf[o];
+    f32 span = d->cdf[o + 1] - d->cdf[o];
+    if (span > 0.0f) du /= span;
+    if (pdf) *pdf = (d->func_int > 0.0f) ? (d->func[o] / d->func_int) : 0.0f;
+    return f32_lerp(((f32)o + du) / (f32)d->n, d->min_val, d->max_val);
+}
+
+f32 pbrt_pc1d_pdf(const PiecewiseConstant1D *d, f32 x) {
+    if (x < d->min_val || x > d->max_val || d->func_int == 0.0f) return 0.0f;
+    i32 o = i32_clamp((i32)((x - d->min_val) / (d->max_val - d->min_val) * (f32)d->n), 0, d->n - 1);
+    return d->func[o] / d->func_int;
+}
+
+bool pbrt_pc1d_invert(const PiecewiseConstant1D *d, f32 x, f32 *u_out) {
+    if (x < d->min_val || x > d->max_val) return false;
+    f32 c = (x - d->min_val) / (d->max_val - d->min_val) * (f32)d->n;
+    i32 o = i32_clamp((i32)c, 0, d->n - 1);
+    f32 delta = c - (f32)o;
+    *u_out = f32_lerp(delta, d->cdf[o], d->cdf[o + 1]);
+    return true;
+}
+
+void pbrt_pc2d_init(PiecewiseConstant2D *d, const f32 *data, i32 nu, i32 nv, Bounds2f domain) {
+    d->domain = domain;
+    d->nu = nu;
+    d->nv = nv;
+    d->p_cond_v = (PiecewiseConstant1D *)sys_alloc((usize)nv * sizeof(PiecewiseConstant1D));
+    f32 *marginal_func = (f32 *)sys_alloc((usize)nv * sizeof(f32));
+    for (i32 v = 0; v < nv; ++v) {
+        pbrt_pc1d_init(&d->p_cond_v[v], data + (usize)v * (usize)nu, nu, domain.pmin.x, domain.pmax.x);
+        marginal_func[v] = d->p_cond_v[v].func_int;
+    }
+    pbrt_pc1d_init(&d->p_marginal, marginal_func, nv, domain.pmin.y, domain.pmax.y);
+    sys_free(marginal_func);
+}
+
+void pbrt_pc2d_destroy(PiecewiseConstant2D *d) {
+    if (d->p_cond_v) {
+        for (i32 v = 0; v < d->nv; ++v) pbrt_pc1d_destroy(&d->p_cond_v[v]);
+        sys_free(d->p_cond_v);
+    }
+    pbrt_pc1d_destroy(&d->p_marginal);
+    d->p_cond_v = nullptr;
+    d->nu = d->nv = 0;
+}
+
+Vec2f pbrt_pc2d_sample(const PiecewiseConstant2D *d, Vec2f u, f32 *pdf, Point2i *offset) {
+    f32 pdf0 = 0.0f, pdf1 = 0.0f;
+    i32 iv = 0, iu = 0;
+    f32 d1 = pbrt_pc1d_sample(&d->p_marginal, u.y, &pdf1, &iv);
+    f32 d0 = pbrt_pc1d_sample(&d->p_cond_v[iv], u.x, &pdf0, &iu);
+    if (pdf) *pdf = pdf0 * pdf1;
+    if (offset) *offset = (Point2i){ iu, iv };
+    return (Vec2f){ d0, d1 };
+}
+
+f32 pbrt_pc2d_pdf(const PiecewiseConstant2D *d, Vec2f p) {
+    Vec2f pp = bounds2f_offset(d->domain, p);
+    if (pp.x < 0.0f || pp.x > 1.0f || pp.y < 0.0f || pp.y > 1.0f) return 0.0f;
+    if (d->p_marginal.func_int == 0.0f) return 0.0f;
+    i32 iu = i32_clamp((i32)(pp.x * (f32)d->nu), 0, d->nu - 1);
+    i32 iv = i32_clamp((i32)(pp.y * (f32)d->nv), 0, d->nv - 1);
+    return d->p_cond_v[iv].func[iu] / d->p_marginal.func_int;
+}
+
+bool pbrt_pc2d_invert(const PiecewiseConstant2D *d, Vec2f p, Vec2f *u_out) {
+    f32 uy = 0.0f;
+    if (!pbrt_pc1d_invert(&d->p_marginal, p.y, &uy)) return false;
+    Vec2f pp = bounds2f_offset(d->domain, p);
+    i32 iv = i32_clamp((i32)(pp.y * (f32)d->nv), 0, d->nv - 1);
+    f32 ux = 0.0f;
+    if (!pbrt_pc1d_invert(&d->p_cond_v[iv], p.x, &ux)) return false;
+    *u_out = (Vec2f){ ux, uy };
+    return true;
+}
+
+/* ============================================================================
+ * AliasTable (Vose's Algorithm, exact pbrt-v4)
+ * ============================================================================ */
+
+typedef struct AliasOutcome {
+    f32 p_hat;
+    i32 index;
+} AliasOutcome;
+
+void pbrt_alias_init(AliasTable *t, const f32 *weights, i32 n) {
+    t->n = n;
+    t->bins = (AliasBin *)sys_alloc_zero((usize)n * sizeof(AliasBin));
+    if (n <= 0) return;
+
+    f64 sum = 0.0;
+    for (i32 i = 0; i < n; ++i) sum += (f64)weights[i];
+    if (sum <= 0.0) {
+        for (i32 i = 0; i < n; ++i) {
+            t->bins[i].p = 1.0f / (f32)n;
+            t->bins[i].q = 1.0f;
+            t->bins[i].alias = -1;
+        }
+        return;
+    }
+
+    for (i32 i = 0; i < n; ++i) t->bins[i].p = (f32)((f64)weights[i] / sum);
+
+    AliasOutcome *under = (AliasOutcome *)sys_alloc((usize)n * sizeof(AliasOutcome));
+    AliasOutcome *over  = (AliasOutcome *)sys_alloc((usize)n * sizeof(AliasOutcome));
+    i32 n_under = 0, n_over = 0;
+
+    for (i32 i = 0; i < n; ++i) {
+        f32 p_hat = t->bins[i].p * (f32)n;
+        if (p_hat < 1.0f) under[n_under++] = (AliasOutcome){ p_hat, i };
+        else              over[n_over++]   = (AliasOutcome){ p_hat, i };
+    }
+
+    while (n_under > 0 && n_over > 0) {
+        AliasOutcome un = under[--n_under];
+        AliasOutcome ov = over[--n_over];
+        t->bins[un.index].q = un.p_hat;
+        t->bins[un.index].alias = ov.index;
+        f32 p_excess = un.p_hat + ov.p_hat - 1.0f;
+        if (p_excess < 1.0f) under[n_under++] = (AliasOutcome){ p_excess, ov.index };
+        else                 over[n_over++]   = (AliasOutcome){ p_excess, ov.index };
+    }
+
+    while (n_over > 0) {
+        AliasOutcome ov = over[--n_over];
+        t->bins[ov.index].q = 1.0f;
+        t->bins[ov.index].alias = -1;
+    }
+    while (n_under > 0) {
+        AliasOutcome un = under[--n_under];
+        t->bins[un.index].q = 1.0f;
+        t->bins[un.index].alias = -1;
+    }
+
+    sys_free(under);
+    sys_free(over);
+}
+
+void pbrt_alias_destroy(AliasTable *t) {
+    sys_free(t->bins);
+    t->bins = nullptr;
+    t->n = 0;
+}
+
+i32 pbrt_alias_sample(const AliasTable *t, f32 u, f32 *pmf, f32 *u_remapped) {
+    i32 offset = i32_min((i32)(u * (f32)t->n), t->n - 1);
+    f32 up = f32_min(u * (f32)t->n - (f32)offset, PBRT_ONE_MINUS_EPS);
+    if (up < t->bins[offset].q) {
+        if (pmf) *pmf = t->bins[offset].p;
+        if (u_remapped) *u_remapped = f32_min(up / t->bins[offset].q, PBRT_ONE_MINUS_EPS);
+        return offset;
+    } else {
+        i32 alias = t->bins[offset].alias;
+        if (alias < 0) alias = offset;
+        if (pmf) *pmf = t->bins[alias].p;
+        if (u_remapped) {
+            f32 denom = 1.0f - t->bins[offset].q;
+            *u_remapped = denom > 0.0f ? f32_min((up - t->bins[offset].q) / denom, PBRT_ONE_MINUS_EPS) : 0.0f;
+        }
+        return alias;
+    }
+}
+
+/* ============================================================================
+ * PiecewiseLinear2D (dim = 0..3, exact pbrt-v4 for MeasuredBxDF RGL)
+ * ============================================================================ */
+
+static f32 pl2d_lookup(const PiecewiseLinear2D *pl, const f32 *data, u32 i0, u32 slice_size,
+                       const f32 *pw, i32 cur_dim) {
+    if (cur_dim == 0) return data[i0];
+    u32 i1 = i0 + pl->param_strides[cur_dim - 1] * slice_size;
+    f32 w0 = pw[2 * cur_dim - 2];
+    f32 w1 = pw[2 * cur_dim - 1];
+    f32 v0 = pl2d_lookup(pl, data, i0, slice_size, pw, cur_dim - 1);
+    f32 v1 = pl2d_lookup(pl, data, i1, slice_size, pw, cur_dim - 1);
+    return c_fmaf(v0, w0, v1 * w1);
+}
+
+static u32 pl2d_param_weights(const PiecewiseLinear2D *pl, const f32 *params, f32 pw[6]) {
+    u32 slice_offset = 0;
+    for (i32 d = 0; d < pl->dim; ++d) {
+        if (pl->param_size[d] <= 1) {
+            pw[2 * d] = 1.0f;
+            pw[2 * d + 1] = 0.0f;
+            continue;
+        }
+        u32 idx = (u32)pbrt_find_interval_f32((usize)pl->param_size[d], pl->param_values[d], params[d]);
+        f32 p0 = pl->param_values[d][idx];
+        f32 p1 = pl->param_values[d][idx + 1];
+        f32 t = (p1 > p0) ? f32_clamp((params[d] - p0) / (p1 - p0), 0.0f, 1.0f) : 0.0f;
+        pw[2 * d + 1] = t;
+        pw[2 * d] = 1.0f - t;
+        slice_offset += pl->param_strides[d] * idx;
+    }
+    return slice_offset;
+}
+
+void pbrt_pl2d_init(PiecewiseLinear2D *pl, const f32 *data, i32 x_size, i32 y_size,
+                    i32 dim, const i32 *param_res, const f32 *const *param_values,
+                    bool normalize, bool build_cdf) {
+    memset(pl, 0, sizeof(*pl));
+    pl->dim = dim;
+    pl->size_x = x_size;
+    pl->size_y = y_size;
+    pl->patch_size = (Vec2f){ 1.0f / (f32)(x_size - 1), 1.0f / (f32)(y_size - 1) };
+    pl->inv_patch_size = (Vec2f){ (f32)(x_size - 1), (f32)(y_size - 1) };
+
+    u32 slices = 1;
+    for (i32 i = dim - 1; i >= 0; --i) {
+        pl->param_size[i] = (u32)param_res[i];
+        pl->param_values[i] = (f32 *)sys_alloc((usize)param_res[i] * sizeof(f32));
+        memcpy(pl->param_values[i], param_values[i], (usize)param_res[i] * sizeof(f32));
+        pl->param_strides[i] = (param_res[i] > 1) ? slices : 0;
+        slices *= pl->param_size[i];
+    }
+
+    usize n_values = (usize)x_size * (usize)y_size;
+    pl->data = (f32 *)sys_alloc((usize)slices * n_values * sizeof(f32));
+
+    if (build_cdf) {
+        pl->marginal_cdf = (f32 *)sys_alloc((usize)slices * (usize)y_size * sizeof(f32));
+        pl->conditional_cdf = (f32 *)sys_alloc((usize)slices * n_values * sizeof(f32));
+
+        f32 *mcdf = pl->marginal_cdf;
+        f32 *ccdf = pl->conditional_cdf;
+        f32 *dout = pl->data;
+        const f32 *din = data;
+
+        for (u32 s = 0; s < slices; ++s) {
+            for (i32 y = 0; y < y_size; ++y) {
+                f64 sum = 0.0;
+                usize idx = (usize)y * (usize)x_size;
+                ccdf[idx] = 0.0f;
+                for (i32 x = 0; x < x_size - 1; ++x, ++idx) {
+                    sum += 0.5 * ((f64)din[idx] + (f64)din[idx + 1]);
+                    ccdf[idx + 1] = (f32)sum;
+                }
+            }
+            mcdf[0] = 0.0f;
+            f64 msum = 0.0;
+            for (i32 y = 0; y < y_size - 1; ++y) {
+                msum += 0.5 * ((f64)ccdf[(usize)(y + 1) * (usize)x_size - 1] +
+                               (f64)ccdf[(usize)(y + 2) * (usize)x_size - 1]);
+                mcdf[y + 1] = (f32)msum;
+            }
+            f32 inv_norm = (mcdf[y_size - 1] > 0.0f) ? (1.0f / mcdf[y_size - 1]) : 0.0f;
+            for (usize i = 0; i < n_values; ++i) ccdf[i] *= inv_norm;
+            for (i32 i = 0; i < y_size; ++i) mcdf[i] *= inv_norm;
+            for (usize i = 0; i < n_values; ++i) dout[i] = din[i] * inv_norm;
+
+            mcdf += y_size;
+            ccdf += n_values;
+            dout += n_values;
+            din  += n_values;
+        }
+    } else {
+        f32 *dout = pl->data;
+        const f32 *din = data;
+        f32 hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
+        for (u32 s = 0; s < slices; ++s) {
+            f32 norm = 1.0f / hprod;
+            if (normalize) {
+                f64 sum = 0.0;
+                for (i32 y = 0; y < y_size - 1; ++y) {
+                    usize idx = (usize)y * (usize)x_size;
+                    for (i32 x = 0; x < x_size - 1; ++x, ++idx) {
+                        f32 avg = 0.25f * (din[idx] + din[idx + 1] +
+                                           din[idx + (usize)x_size] + din[idx + (usize)x_size + 1]);
+                        sum += (f64)avg;
+                    }
+                }
+                norm = (sum > 0.0) ? (f32)(1.0 / sum) : 0.0f;
+            }
+            for (usize k = 0; k < n_values; ++k) dout[k] = din[k] * norm;
+            din  += n_values;
+            dout += n_values;
+        }
+    }
+}
+
+void pbrt_pl2d_destroy(PiecewiseLinear2D *pl) {
+    for (i32 i = 0; i < 3; ++i) {
+        sys_free(pl->param_values[i]);
+        pl->param_values[i] = nullptr;
+    }
+    sys_free(pl->data);
+    sys_free(pl->marginal_cdf);
+    sys_free(pl->conditional_cdf);
+    memset(pl, 0, sizeof(*pl));
+}
+
+f32 pbrt_pl2d_eval(const PiecewiseLinear2D *pl, Vec2f pos, const f32 *params) {
+    f32 pw[6] = {0};
+    u32 slice_offset = (pl->dim > 0) ? pl2d_param_weights(pl, params, pw) : 0;
+
+    f32 px = f32_clamp(pos.x * pl->inv_patch_size.x, 0.0f, pl->inv_patch_size.x);
+    f32 py = f32_clamp(pos.y * pl->inv_patch_size.y, 0.0f, pl->inv_patch_size.y);
+    i32 ox = i32_min((i32)px, pl->size_x - 2);
+    i32 oy = i32_min((i32)py, pl->size_y - 2);
+    if (ox < 0) ox = 0;
+    if (oy < 0) oy = 0;
+
+    f32 w1x = px - (f32)ox, w1y = py - (f32)oy;
+    f32 w0x = 1.0f - w1x,   w0y = 1.0f - w1y;
+
+    u32 slice_size = (u32)(pl->size_x * pl->size_y);
+    u32 index = (u32)(ox + oy * pl->size_x) + (pl->dim > 0 ? slice_offset * slice_size : 0u);
+
+    f32 v00 = pl2d_lookup(pl, pl->data, index, slice_size, pw, pl->dim);
+    f32 v10 = pl2d_lookup(pl, pl->data + 1, index, slice_size, pw, pl->dim);
+    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, index, slice_size, pw, pl->dim);
+    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, index, slice_size, pw, pl->dim);
+
+    f32 hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
+    return c_fmaf(w0y, c_fmaf(w0x, v00, w1x * v10), w1y * c_fmaf(w0x, v01, w1x * v11)) * hprod;
+}
+
+PLSample pbrt_pl2d_sample(const PiecewiseLinear2D *pl, Vec2f u, const f32 *params) {
+    f32 pw[6] = {0};
+    u32 slice_offset = (pl->dim > 0) ? pl2d_param_weights(pl, params, pw) : 0;
+
+    f32 sx = f32_clamp(u.x, 1.0f - PBRT_ONE_MINUS_EPS, PBRT_ONE_MINUS_EPS);
+    f32 sy = f32_clamp(u.y, 1.0f - PBRT_ONE_MINUS_EPS, PBRT_ONE_MINUS_EPS);
+
+    u32 m_off = (pl->dim > 0) ? slice_offset * (u32)pl->size_y : 0u;
+    /* Binary search marginal CDF: last idx where fetch_marginal(idx) < sy */
+    isize sz = (isize)pl->size_y - 2, first = 1;
+    while (sz > 0) {
+        usize half = (usize)sz >> 1;
+        usize mid = (usize)first + half;
+        f32 mv = pl2d_lookup(pl, pl->marginal_cdf, m_off + (u32)mid, (u32)pl->size_y, pw, pl->dim);
+        if (mv < sy) { first = (isize)mid + 1; sz -= (isize)half + 1; }
+        else         { sz = (isize)half; }
+    }
+    u32 row = (u32)i32_clamp((i32)(first - 1), 0, pl->size_y - 2);
+    sy -= pl2d_lookup(pl, pl->marginal_cdf, m_off + row, (u32)pl->size_y, pw, pl->dim);
+
+    u32 slice_size = (u32)(pl->size_x * pl->size_y);
+    u32 off = row * (u32)pl->size_x + (pl->dim > 0 ? slice_offset * slice_size : 0u);
+
+    f32 r0 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)pl->size_x - 1u, slice_size, pw, pl->dim);
+    f32 r1 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)(pl->size_x * 2 - 1), slice_size, pw, pl->dim);
+
+    bool is_const = c_fabsf(r0 - r1) < 1e-4f * (r0 + r1);
+    sy = is_const ? (2.0f * sy) : (r0 - c_safe_sqrtf(r0 * r0 - 2.0f * sy * (r0 - r1)));
+    f32 rden = is_const ? (r0 + r1) : (r0 - r1);
+    sy = (rden != 0.0f) ? (sy / rden) : 0.0f;
+
+    sx *= (1.0f - sy) * r0 + sy * r1;
+
+    sz = (isize)pl->size_x - 2; first = 1;
+    while (sz > 0) {
+        usize half = (usize)sz >> 1;
+        usize mid = (usize)first + half;
+        f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)mid, slice_size, pw, pl->dim);
+        f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off + (u32)mid, slice_size, pw, pl->dim);
+        if ((1.0f - sy) * v0 + sy * v1 < sx) { first = (isize)mid + 1; sz -= (isize)half + 1; }
+        else                                 { sz = (isize)half; }
+    }
+    u32 col = (u32)i32_clamp((i32)(first - 1), 0, pl->size_x - 2);
+    {
+        f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off + col, slice_size, pw, pl->dim);
+        f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off + col, slice_size, pw, pl->dim);
+        sx -= (1.0f - sy) * v0 + sy * v1;
+    }
+
+    off += col;
+    f32 v00 = pl2d_lookup(pl, pl->data, off, slice_size, pw, pl->dim);
+    f32 v10 = pl2d_lookup(pl, pl->data + 1, off, slice_size, pw, pl->dim);
+    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, off, slice_size, pw, pl->dim);
+    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, off, slice_size, pw, pl->dim);
+    f32 c0 = c_fmaf(1.0f - sy, v00, sy * v01);
+    f32 c1 = c_fmaf(1.0f - sy, v10, sy * v11);
+
+    is_const = c_fabsf(c0 - c1) < 1e-4f * (c0 + c1);
+    sx = is_const ? (2.0f * sx) : (c0 - c_safe_sqrtf(c0 * c0 - 2.0f * sx * (c0 - c1)));
+    f32 cden = is_const ? (c0 + c1) : (c0 - c1);
+    sx = (cden != 0.0f) ? (sx / cden) : 0.0f;
+
+    f32 hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
+    return (PLSample){
+        { ((f32)col + sx) * pl->patch_size.x, ((f32)row + sy) * pl->patch_size.y },
+        ((1.0f - sx) * c0 + sx * c1) * hprod
+    };
+}
+
+PLSample pbrt_pl2d_invert(const PiecewiseLinear2D *pl, Vec2f sample, const f32 *params) {
+    f32 pw[6] = {0};
+    u32 slice_offset = (pl->dim > 0) ? pl2d_param_weights(pl, params, pw) : 0;
+
+    f32 sx = f32_clamp(sample.x * pl->inv_patch_size.x, 0.0f, pl->inv_patch_size.x);
+    f32 sy = f32_clamp(sample.y * pl->inv_patch_size.y, 0.0f, pl->inv_patch_size.y);
+    i32 px = i32_min((i32)sx, pl->size_x - 2);
+    i32 py = i32_min((i32)sy, pl->size_y - 2);
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    sx -= (f32)px;
+    sy -= (f32)py;
+
+    u32 slice_size = (u32)(pl->size_x * pl->size_y);
+    u32 off = (u32)(px + py * pl->size_x) + (pl->dim > 0 ? slice_offset * slice_size : 0u);
+
+    f32 v00 = pl2d_lookup(pl, pl->data, off, slice_size, pw, pl->dim);
+    f32 v10 = pl2d_lookup(pl, pl->data + 1, off, slice_size, pw, pl->dim);
+    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, off, slice_size, pw, pl->dim);
+    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, off, slice_size, pw, pl->dim);
+
+    f32 w0x = 1.0f - sx, w0y = 1.0f - sy;
+    f32 c0 = c_fmaf(w0y, v00, sy * v01);
+    f32 c1 = c_fmaf(w0y, v10, sy * v11);
+    f32 pdf = c_fmaf(w0x, c0, sx * c1);
+
+    sx *= c0 + 0.5f * sx * (c1 - c0);
+    f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off, slice_size, pw, pl->dim);
+    f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off, slice_size, pw, pl->dim);
+    sx += (1.0f - sy) * v0 + sy * v1;
+
+    u32 row_off = (u32)(py * pl->size_x) + (pl->dim > 0 ? slice_offset * slice_size : 0u);
+    f32 r0 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)pl->size_x - 1u, slice_size, pw, pl->dim);
+    f32 r1 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)(pl->size_x * 2 - 1), slice_size, pw, pl->dim);
+    f32 rinterp = (1.0f - sy) * r0 + sy * r1;
+    sx = (rinterp > 0.0f) ? (sx / rinterp) : 0.0f;
+
+    sy *= r0 + 0.5f * sy * (r1 - r0);
+    u32 m_off = (u32)py + (pl->dim > 0 ? slice_offset * (u32)pl->size_y : 0u);
+    sy += pl2d_lookup(pl, pl->marginal_cdf, m_off, (u32)pl->size_y, pw, pl->dim);
+
+    f32 hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
+    return (PLSample){ { sx, sy }, pdf * hprod };
+}
+
+/* ============================================================================
+ * Low-Discrepancy Primitives
+ * ============================================================================ */
+
+f32 pbrt_radical_inverse(i32 base_index, u64 a) {
+    u32 base = (u32)g_primes[base_index];
+    u64 limit = (~0ULL) / (u64)base - (u64)base;
+    f32 inv_base = 1.0f / (f32)base;
+    f32 inv_base_m = 1.0f;
+    u64 rev = 0;
+    while (a && rev < limit) {
+        u64 next = a / base;
+        u64 digit = a - next * base;
+        rev = rev * base + digit;
+        inv_base_m *= inv_base;
+        a = next;
+    }
+    return f32_min((f32)rev * inv_base_m, PBRT_ONE_MINUS_EPS);
+}
+
+u64 pbrt_inverse_radical_inverse(u64 inverse, i32 base, i32 n_digits) {
+    u64 index = 0;
+    for (i32 i = 0; i < n_digits; ++i) {
+        u64 digit = inverse % (u64)base;
+        inverse /= (u64)base;
+        index = index * (u64)base + digit;
+    }
+    return index;
+}
+
+f32 pbrt_owen_scrambled_radical_inverse(i32 base_index, u64 a, u32 hash) {
+    u32 base = (u32)g_primes[base_index];
+    u64 limit = (~0ULL) / (u64)base - (u64)base;
+    f32 inv_base = 1.0f / (f32)base;
+    f32 inv_base_m = 1.0f;
+    u64 rev = 0;
+    while (1.0f - inv_base_m < 1.0f && rev < limit) {
+        u64 next = a / base;
+        u32 digit = (u32)(a - next * base);
+        u32 digit_hash = (u32)pbrt_mix_bits((u64)hash ^ rev);
+        digit = (u32)pbrt_permutation_element(digit, base, digit_hash);
+        rev = rev * base + digit;
+        inv_base_m *= inv_base;
+        a = next;
+    }
+    return f32_min(inv_base_m * (f32)rev, PBRT_ONE_MINUS_EPS);
+}
+
+u32 pbrt_fast_owen_scramble(u32 v, u32 seed) {
+    v = pbrt_reverse_bits32(v);
+    v ^= v * 0x3d20adeau;
+    v += seed;
+    v *= (seed >> 16) | 1u;
+    v ^= v * 0x05526c56u;
+    v ^= v * 0x53a22864u;
+    return pbrt_reverse_bits32(v);
+}
+
+u32 pbrt_owen_scramble(u32 v, u32 seed) {
+    if (seed & 1u) v ^= (1u << 31);
+    for (i32 b = 1; b < 32; ++b) {
+        u32 mask = (~0u) << (32 - b);
+        if (((u32)pbrt_mix_bits((u64)(v & mask) ^ (u64)seed)) & (1u << b))
+            v ^= (1u << (31 - b));
+    }
+    return v;
+}
+
+f32 pbrt_sobol_sample(i64 a, i32 dimension, PbrtRandomizeStrategy strategy, u32 hash) {
+    u32 v = 0;
+    u64 ua = (u64)a;
+    if (dimension == 0) {
+        /* Dim 0 matrix is exact bit-reversal for bits 0..31 (and 0 for bits 32..51) */
+        v = pbrt_reverse_bits32((u32)ua);
+    } else {
+        ua &= (1ULL << PBRT_SOBOL_MATRIX_SIZE) - 1ULL;
+        const u32 *mat = &g_sobol_matrices32[dimension * PBRT_SOBOL_MATRIX_SIZE];
+        while (ua != 0ULL) {
+            v ^= mat[__builtin_ctzll(ua)];
+            ua &= ua - 1ULL;
+        }
+    }
+    switch (strategy) {
+    case PBRT_RAND_NONE:           break;
+    case PBRT_RAND_PERMUTE_DIGITS: v ^= hash; break;
+    case PBRT_RAND_FAST_OWEN:      v = pbrt_fast_owen_scramble(v, hash); break;
+    case PBRT_RAND_OWEN:           v = pbrt_owen_scramble(v, hash); break;
+    }
+    return f32_min((f32)v * 0x1p-32f, PBRT_ONE_MINUS_EPS);
+}
+
+u64 pbrt_sobol_interval_to_index(u32 m, u64 frame, Point2i p) {
+    if (m == 0) return frame;
+    u32 m2 = m << 1;
+    u64 index = frame << m2;
+
+    constexpr u64 mask52 = (1ULL << 52) - 1ULL;
+    const u64 *vdc_m = &g_vdc_sobol_matrices[(m - 1u) * 52u];
+    u64 delta = 0;
+    u64 f = frame & mask52;
+    while (f != 0ULL) {
+        delta ^= vdc_m[__builtin_ctzll(f)];
+        f &= f - 1ULL;
+    }
+    const u64 *vdc_inv = &g_vdc_sobol_matrices_inv[(m - 1u) * 52u];
+    u64 b = ((((u64)(u32)p.x << m) | (u64)(u32)p.y) ^ delta) & mask52;
+    while (b != 0ULL) {
+        index ^= vdc_inv[__builtin_ctzll(b)];
+        b &= b - 1ULL;
+    }
+    return index;
+}
+
+Vec2f pbrt_get_pmj02bn_sample(i32 set_index, i32 sample_index) {
+    i32 s = pbrt_mod(set_index, PBRT_PMJ02BN_SETS);
+    i32 i = pbrt_mod(sample_index, PBRT_PMJ02BN_SAMPLES);
+    usize off = ((usize)s * PBRT_PMJ02BN_SAMPLES + (usize)i) * 2u;
+    /* Double-precision scaling matches pbrt-v4 for exact pixel sample sorting */
+    return (Vec2f){
+        (f32)((f64)g_pmj02_samples[off]     * 0x1p-32),
+        (f32)((f64)g_pmj02_samples[off + 1] * 0x1p-32)
+    };
+}
+
+f32 pbrt_blue_noise(i32 texture_index, Point2i p) {
+    i32 t = pbrt_mod(texture_index, PBRT_BLUENOISE_COUNT);
+    i32 x = pbrt_mod(p.x, PBRT_BLUENOISE_RES);
+    i32 y = pbrt_mod(p.y, PBRT_BLUENOISE_RES);
+    usize idx = ((usize)t * PBRT_BLUENOISE_RES + (usize)x) * PBRT_BLUENOISE_RES + (usize)y;
+    return (f32)g_bluenoise_textures[idx] / 65535.0f;
+}
+
+/* ============================================================================
+ * Halton Digit Permutations (cached for seed 0, dynamically built otherwise)
+ * ============================================================================ */
+
+static SysSpinlock g_halton_perm_lock = {0};
+static PbrtDigitPermTable g_halton_perm_seed0;
+static atomic_int g_halton_perm_seed0_ready = 0;
+
+static void build_digit_perm_table(PbrtDigitPermTable *tbl, i32 seed) {
+    tbl->seed = seed;
+    usize total = 0;
+    for (i32 p = 0; p < PBRT_PRIME_TABLE_SIZE; ++p) {
+        i32 base = g_primes[p];
+        i32 nd = 0;
+        f32 inv_base = 1.0f / (f32)base;
+        f32 inv_base_m = 1.0f;
+        while (1.0f - (f32)(base - 1) * inv_base_m < 1.0f) {
+            ++nd;
+            inv_base_m *= inv_base;
+        }
+        tbl->offsets[p] = (i32)total;
+        tbl->n_digits[p] = nd;
+        total += (usize)nd * (usize)base;
+    }
+    tbl->perms = (u16 *)sys_alloc(total * sizeof(u16));
+    for (i32 p = 0; p < PBRT_PRIME_TABLE_SIZE; ++p) {
+        i32 base = g_primes[p];
+        i32 nd = tbl->n_digits[p];
+        u16 *dst = tbl->perms + tbl->offsets[p];
+        for (i32 d = 0; d < nd; ++d) {
+            u64 dseed = pbrt_hash_i32_3(base, d, seed);
+            for (i32 v = 0; v < base; ++v)
+                dst[d * base + v] = (u16)pbrt_permutation_element((u32)v, (u32)base, (u32)dseed);
+        }
+    }
+}
+
+static f32 halton_scrambled_radical_inverse(i32 base_index, u64 a, const PbrtDigitPermTable *tbl) {
+    u32 base = (u32)g_primes[base_index];
+    u64 limit = (~0ULL) / (u64)base - (u64)base;
+    f32 inv_base = 1.0f / (f32)base;
+    f32 inv_base_m = 1.0f;
+    u64 rev = 0;
+    i32 digit_idx = 0;
+    const u16 *perms = tbl->perms + tbl->offsets[base_index];
+    i32 max_digits = tbl->n_digits[base_index];
+    while (1.0f - (f32)(base - 1u) * inv_base_m < 1.0f && rev < limit && digit_idx < max_digits) {
+        u64 next = a / base;
+        u32 dv = (u32)(a - next * base);
+        rev = rev * base + (u64)perms[digit_idx * (i32)base + (i32)dv];
+        inv_base_m *= inv_base;
+        ++digit_idx;
+        a = next;
+    }
+    return f32_min(inv_base_m * (f32)rev, PBRT_ONE_MINUS_EPS);
+}
+
+static void extended_gcd(u64 a, u64 b, i64 *x, i64 *y) {
+    if (b == 0) {
+        *x = 1;
+        *y = 0;
+        return;
+    }
+    i64 d = (i64)(a / b), xp, yp;
+    extended_gcd(b, a % b, &xp, &yp);
+    *x = yp;
+    *y = xp - d * yp;
+}
+
+static i32 multiplicative_inverse(i64 a, i64 n) {
+    i64 x, y;
+    extended_gcd((u64)a, (u64)n, &x, &y);
+    return (i32)pbrt_mod_i64(x, n);
+}
+
+/* ============================================================================
+ * Unified PbrtSampler Implementation
+ * ============================================================================ */
+
+void pbrt_sampler_init(PbrtSampler *s, PbrtSamplerKind kind, i32 spp, Point2i full_res,
+                       PbrtRandomizeStrategy randomize, i32 seed) {
+    memset(s, 0, sizeof(*s));
+    s->kind = kind;
+    s->randomize = randomize;
+    s->spp = spp < 1 ? 1 : spp;
+    s->seed = seed;
+    s->full_res = (Point2i){ full_res.x < 1 ? 1 : full_res.x, full_res.y < 1 ? 1 : full_res.y };
+    s->rng = pbrt_rng_default();
+    s->cached_pixel = (Point2i){ INT32_MIN, INT32_MIN };
+    s->cached_zsobol_shifted = UINT64_MAX;
+
+    if (kind == PBRT_SAMPLER_HALTON) {
+        for (i32 i = 0; i < 2; ++i) {
+            i32 base = (i == 0) ? 2 : 3;
+            i32 res_i = (i == 0) ? s->full_res.x : s->full_res.y;
+            i32 limit = i32_min(res_i, PBRT_MAX_HALTON_RESOLUTION);
+            i32 scale = 1, exp = 0;
+            while (scale < limit) {
+                scale *= base;
+                ++exp;
+            }
+            if (i == 0) { s->base_scales.x = scale; s->base_exponents.x = exp; }
+            else        { s->base_scales.y = scale; s->base_exponents.y = exp; }
+        }
+        s->mult_inverse[0] = multiplicative_inverse(s->base_scales.y, s->base_scales.x);
+        s->mult_inverse[1] = multiplicative_inverse(s->base_scales.x, s->base_scales.y);
+
+        if (randomize == PBRT_RAND_PERMUTE_DIGITS) {
+            if (seed == 0) {
+                if (atomic_load_explicit(&g_halton_perm_seed0_ready, memory_order_acquire) == 0) {
+                    sys_spin_lock(&g_halton_perm_lock);
+                    if (atomic_load_explicit(&g_halton_perm_seed0_ready, memory_order_relaxed) == 0) {
+                        build_digit_perm_table(&g_halton_perm_seed0, 0);
+                        atomic_store_explicit(&g_halton_perm_seed0_ready, 1, memory_order_release);
+                    }
+                    sys_spin_unlock(&g_halton_perm_lock);
+                }
+                s->digit_perms = &g_halton_perm_seed0;
+                s->owns_digit_perms = false;
+            } else {
+                PbrtDigitPermTable *tbl = (PbrtDigitPermTable *)sys_alloc(sizeof(PbrtDigitPermTable));
+                build_digit_perm_table(tbl, seed);
+                s->digit_perms = tbl;
+                s->owns_digit_perms = true;
+            }
+        }
+    } else if (kind == PBRT_SAMPLER_SOBOL) {
+        u32 mres = (u32)i32_max(s->full_res.x, s->full_res.y);
+        u32 sc = pbrt_round_up_pow2(mres);
+        s->sobol_scale = (i32)sc;
+        s->sobol_log2_scale = pbrt_log2_int(sc);
+    } else if (kind == PBRT_SAMPLER_ZSOBOL) {
+        u32 spp_u = (u32)s->spp;
+        s->zsobol_log2_spp = pbrt_log2_int(spp_u);
+        u32 res = pbrt_round_up_pow2((u32)i32_max(s->full_res.x, s->full_res.y));
+        i32 log4_spp = (s->zsobol_log2_spp + 1) / 2;
+        s->zsobol_n_base4_digits = pbrt_log2_int(res) + log4_spp;
+    } else if (kind == PBRT_SAMPLER_PMJ02BN) {
+        i32 clamped_spp = i32_min(s->spp, PBRT_PMJ02BN_SAMPLES);
+        s->spp = clamped_spp;
+        i32 shift = pbrt_log4_int(PBRT_PMJ02BN_SAMPLES) - pbrt_log4_int(pbrt_round_up_pow4((u32)clamped_spp));
+        if (shift < 0) shift = 0;
+        s->pmj_tile_size = 1 << shift;
+        i32 n_tiles = s->pmj_tile_size * s->pmj_tile_size;
+        usize n_pix_samples = (usize)n_tiles * (usize)clamped_spp;
+        s->pmj_pixel_samples = (Vec2f *)sys_alloc_zero(n_pix_samples * sizeof(Vec2f));
+        s->owns_pmj_samples = true;
+
+        i32 *n_stored = (i32 *)sys_alloc_zero((usize)n_tiles * sizeof(i32));
+        for (i32 i = 0; i < PBRT_PMJ02BN_SAMPLES; ++i) {
+            Vec2f p = pbrt_get_pmj02bn_sample(0, i);
+            p.x *= (f32)s->pmj_tile_size;
+            p.y *= (f32)s->pmj_tile_size;
+            i32 ix = i32_clamp((i32)p.x, 0, s->pmj_tile_size - 1);
+            i32 iy = i32_clamp((i32)p.y, 0, s->pmj_tile_size - 1);
+            i32 poff = ix + iy * s->pmj_tile_size;
+            if (n_stored[poff] == clamped_spp) continue;
+            i32 soff = poff * clamped_spp + n_stored[poff];
+            s->pmj_pixel_samples[soff] = (Vec2f){ p.x - c_floorf(p.x), p.y - c_floorf(p.y) };
+            ++n_stored[poff];
+        }
+        sys_free(n_stored);
+    } else if (kind == PBRT_SAMPLER_STRATIFIED) {
+        i32 side = (i32)c_sqrtf((f32)s->spp);
+        if (side < 1) side = 1;
+        s->strat_x = side;
+        s->strat_y = (s->spp + side - 1) / side;
+        s->spp = s->strat_x * s->strat_y;
+        s->strat_jitter = true;
+    }
+}
+
+void pbrt_sampler_init_stratified(PbrtSampler *s, i32 x_samples, i32 y_samples,
+                                  bool jitter, i32 seed) {
+    memset(s, 0, sizeof(*s));
+    s->kind = PBRT_SAMPLER_STRATIFIED;
+    s->strat_x = x_samples < 1 ? 1 : x_samples;
+    s->strat_y = y_samples < 1 ? 1 : y_samples;
+    s->spp = s->strat_x * s->strat_y;
+    s->strat_jitter = jitter;
+    s->seed = seed;
+    s->rng = pbrt_rng_default();
+    s->cached_pixel = (Point2i){ INT32_MIN, INT32_MIN };
+    s->cached_zsobol_shifted = UINT64_MAX;
+}
+
+void pbrt_sampler_clone(PbrtSampler *dst, const PbrtSampler *src) {
+    *dst = *src;
+    dst->owns_digit_perms = false;
+    dst->owns_pmj_samples = false;
+    dst->cached_pixel = (Point2i){ INT32_MIN, INT32_MIN };
+    dst->cached_zsobol_shifted = UINT64_MAX;
+}
+
+void pbrt_sampler_destroy(PbrtSampler *s) {
+    if (s->owns_digit_perms && s->digit_perms) {
+        sys_free(s->digit_perms->perms);
+        sys_free((void *)s->digit_perms);
+    }
+    if (s->owns_pmj_samples && s->pmj_pixel_samples) {
+        sys_free(s->pmj_pixel_samples);
+    }
+    s->digit_perms = nullptr;
+    s->pmj_pixel_samples = nullptr;
+    s->owns_digit_perms = false;
+    s->owns_pmj_samples = false;
+}
+
+void pbrt_sampler_start_pixel(PbrtSampler *s, Point2i p, i32 sample_index, i32 dim) {
+    s->pixel = p;
+    s->sample_index = sample_index;
+    bool same_pixel = (p.x == s->cached_pixel.x && p.y == s->cached_pixel.y);
+
+    switch (s->kind) {
+    case PBRT_SAMPLER_INDEPENDENT:
+    case PBRT_SAMPLER_STRATIFIED:
+        s->dimension = dim;
+        if (!same_pixel) {
+            s->cached_pixel = p;
+            s->cached_pixel_meta = pbrt_hash_i32_3(p.x, p.y, s->seed);
+        }
+        pbrt_rng_set_sequence(&s->rng, s->cached_pixel_meta, PBRT_PCG32_DEFAULT_STATE);
+        pbrt_rng_advance(&s->rng, (i64)sample_index * 65536LL + (i64)dim);
+        break;
+
+    case PBRT_SAMPLER_HALTON: {
+        i32 stride = s->base_scales.x * s->base_scales.y;
+        if (!same_pixel) {
+            s->cached_pixel = p;
+            u64 base_idx = 0;
+            if (stride > 1) {
+                i32 pmx = pbrt_mod(p.x, PBRT_MAX_HALTON_RESOLUTION);
+                i32 pmy = pbrt_mod(p.y, PBRT_MAX_HALTON_RESOLUTION);
+                u64 d0 = pbrt_inverse_radical_inverse((u64)pmx, 2, s->base_exponents.x);
+                u64 d1 = pbrt_inverse_radical_inverse((u64)pmy, 3, s->base_exponents.y);
+                u64 h = d0 * (u64)(stride / s->base_scales.x) * (u64)s->mult_inverse[0] +
+                        d1 * (u64)(stride / s->base_scales.y) * (u64)s->mult_inverse[1];
+                base_idx = h % (u64)stride;
+            }
+            s->cached_pixel_meta = base_idx;
+        }
+        s->halton_index = (i64)s->cached_pixel_meta + (i64)sample_index * (i64)stride;
+        s->dimension = i32_max(2, dim);
+        break;
+    }
+
+    case PBRT_SAMPLER_SOBOL:
+        s->dimension = i32_max(2, dim);
+        s->sobol_index = (i64)pbrt_sobol_interval_to_index((u32)s->sobol_log2_scale, (u64)sample_index, p);
+        break;
+
+    case PBRT_SAMPLER_PADDED_SOBOL:
+        s->dimension = dim;
+        break;
+
+    case PBRT_SAMPLER_ZSOBOL: {
+        s->dimension = dim;
+        if (!same_pixel) {
+            s->cached_pixel = p;
+            s->cached_pixel_meta = pbrt_encode_morton2((u32)p.x, (u32)p.y) << s->zsobol_log2_spp;
+        }
+        s->zsobol_morton = s->cached_pixel_meta | (u64)(u32)sample_index;
+
+        i32 pow2 = s->zsobol_log2_spp & 1;
+        i32 n_full = s->zsobol_n_base4_digits - pow2;
+        if (n_full <= 0) {
+            s->zsobol_n_active = 0;
+            s->zsobol_first_zero_shift = 0;
+            s->zsobol_has_zero_top = false;
+            s->zsobol_zero_fill_mask = 0;
+            break;
+        }
+        i32 min_shift = pow2;
+        i32 max_shift = min_shift + 2 * (n_full - 1);
+        u64 shifted = s->zsobol_morton >> (min_shift + 2);
+        if (shifted != s->cached_zsobol_shifted) {
+            s->cached_zsobol_shifted = shifted;
+            if (shifted == 0) {
+                s->zsobol_n_active = 0;
+                s->zsobol_has_zero_top = true;
+                s->zsobol_first_zero_shift = min_shift;
+            } else {
+                i32 active = ((63 - __builtin_clzll(shifted)) >> 1) + 1;
+                if (active >= n_full) {
+                    s->zsobol_n_active = n_full;
+                    s->zsobol_has_zero_top = false;
+                    s->zsobol_first_zero_shift = max_shift + 2;
+                } else {
+                    s->zsobol_n_active = active;
+                    s->zsobol_has_zero_top = true;
+                    s->zsobol_first_zero_shift = min_shift + 2 * active;
+                }
+            }
+            if (s->zsobol_has_zero_top && s->zsobol_first_zero_shift + 2 <= max_shift) {
+                i32 n_zero_above = (max_shift - s->zsobol_first_zero_shift) >> 1;
+                u64 pattern = ((1ULL << (2 * n_zero_above)) - 1ULL) / 3ULL;
+                s->zsobol_zero_fill_mask = pattern << (s->zsobol_first_zero_shift + 2);
+            } else {
+                s->zsobol_zero_fill_mask = 0;
+            }
+        }
+        break;
+    }
+
+    case PBRT_SAMPLER_PMJ02BN:
+        s->dimension = i32_max(2, dim);
+        break;
+    }
+}
+
+static u64 zsobol_get_sample_index(const PbrtSampler *s) {
+    static const u8 perms[24][4] = {
+        {0,1,2,3}, {0,1,3,2}, {0,2,1,3}, {0,2,3,1}, {0,3,2,1}, {0,3,1,2},
+        {1,0,2,3}, {1,0,3,2}, {1,2,0,3}, {1,2,3,0}, {1,3,2,0}, {1,3,0,2},
+        {2,1,0,3}, {2,1,3,0}, {2,0,1,3}, {2,0,3,1}, {2,3,0,1}, {2,3,1,0},
+        {3,1,2,0}, {3,1,0,2}, {3,2,1,0}, {3,2,0,1}, {3,0,2,1}, {3,0,1,2}
+    };
+    u64 sample_idx = 0;
+    i32 pow2 = s->zsobol_log2_spp & 1;
+    u64 dim_salt = (u64)(0x55555555u * (u32)s->dimension);
+
+    if (s->zsobol_has_zero_top) {
+        u32 p0 = (u32)((pbrt_mix_bits(dim_salt) >> 24) % 24ULL);
+        u32 top_digit = (u32)((s->zsobol_morton >> s->zsobol_first_zero_shift) & 3ULL);
+        sample_idx |= ((u64)perms[p0][top_digit] << s->zsobol_first_zero_shift);
+        if (s->zsobol_zero_fill_mask)
+            sample_idx |= (u64)perms[p0][0] * s->zsobol_zero_fill_mask;
+    }
+
+    i32 end_shift = pow2 + 2 * s->zsobol_n_active;
+    for (i32 sh = pow2; sh < end_shift; sh += 2) {
+        u32 digit = (u32)((s->zsobol_morton >> sh) & 3ULL);
+        u64 higher = s->zsobol_morton >> (sh + 2);
+        u32 p = (u32)((pbrt_mix_bits(higher ^ dim_salt) >> 24) % 24ULL);
+        sample_idx |= ((u64)perms[p][digit] << sh);
+    }
+    if (pow2) {
+        u32 digit = (u32)(s->zsobol_morton & 1ULL);
+        sample_idx |= (u64)(digit ^ (u32)(pbrt_mix_bits((s->zsobol_morton >> 1) ^ dim_salt) & 1ULL));
+    }
+    return sample_idx;
+}
+
+static f32 halton_sample_dim(const PbrtSampler *s, i32 dim) {
+    if (s->randomize == PBRT_RAND_NONE)
+        return pbrt_radical_inverse(dim, (u64)s->halton_index);
+    if (s->randomize == PBRT_RAND_PERMUTE_DIGITS && s->digit_perms)
+        return halton_scrambled_radical_inverse(dim, (u64)s->halton_index, s->digit_perms);
+    u32 h = (u32)pbrt_mix_bits((u64)(1 + (dim << 4)));
+    return pbrt_owen_scrambled_radical_inverse(dim, (u64)s->halton_index, h);
+}
+
+f32 pbrt_sampler_get_1d(PbrtSampler *s) {
+    switch (s->kind) {
+    case PBRT_SAMPLER_INDEPENDENT:
+        return pbrt_rng_f32(&s->rng);
+
+    case PBRT_SAMPLER_STRATIFIED: {
+        u64 h = pbrt_hash_i32_4(s->pixel.x, s->pixel.y, s->dimension, s->seed);
+        i32 stratum = pbrt_permutation_element((u32)s->sample_index, (u32)s->spp, (u32)h);
+        ++s->dimension;
+        f32 delta = s->strat_jitter ? pbrt_rng_f32(&s->rng) : 0.5f;
+        return f32_min(((f32)stratum + delta) / (f32)s->spp, PBRT_ONE_MINUS_EPS);
+    }
+
+    case PBRT_SAMPLER_HALTON:
+        if (s->dimension >= PBRT_PRIME_TABLE_SIZE) s->dimension = 2;
+        return halton_sample_dim(s, s->dimension++);
+
+    case PBRT_SAMPLER_SOBOL: {
+        if (s->dimension >= PBRT_SOBOL_DIMENSIONS) s->dimension = 2;
+        i32 dim = s->dimension++;
+        u32 h = (u32)pbrt_hash_i32_2(dim, s->seed);
+        return pbrt_sobol_sample(s->sobol_index, dim, s->randomize, h);
+    }
+
+    case PBRT_SAMPLER_PADDED_SOBOL: {
+        u64 h = pbrt_hash_i32_4(s->pixel.x, s->pixel.y, s->dimension, s->seed);
+        i32 idx = pbrt_permutation_element((u32)s->sample_index, (u32)s->spp, (u32)h);
+        ++s->dimension;
+        return pbrt_sobol_sample((i64)idx, 0, s->randomize, (u32)(h >> 32));
+    }
+
+    case PBRT_SAMPLER_ZSOBOL: {
+        u64 sidx = zsobol_get_sample_index(s);
+        ++s->dimension;
+        u32 h = (u32)pbrt_hash_i32_2(s->dimension, s->seed);
+        return pbrt_sobol_sample((i64)sidx, 0, s->randomize, h);
+    }
+
+    case PBRT_SAMPLER_PMJ02BN: {
+        u64 h = pbrt_hash_i32_4(s->pixel.x, s->pixel.y, s->dimension, s->seed);
+        i32 idx = pbrt_permutation_element((u32)s->sample_index, (u32)s->spp, (u32)h);
+        f32 delta = pbrt_blue_noise(s->dimension, s->pixel);
+        ++s->dimension;
+        return f32_min(((f32)idx + delta) / (f32)s->spp, PBRT_ONE_MINUS_EPS);
+    }
+    }
+    return 0.0f;
+}
+
+Vec2f pbrt_sampler_get_2d(PbrtSampler *s) {
+    switch (s->kind) {
+    case PBRT_SAMPLER_INDEPENDENT: {
+        f32 x = pbrt_rng_f32(&s->rng);
+        f32 y = pbrt_rng_f32(&s->rng);
+        return (Vec2f){ x, y };
+    }
+
+    case PBRT_SAMPLER_STRATIFIED: {
+        u64 h = pbrt_hash_i32_4(s->pixel.x, s->pixel.y, s->dimension, s->seed);
+        i32 stratum = pbrt_permutation_element((u32)s->sample_index, (u32)s->spp, (u32)h);
+        s->dimension += 2;
+        i32 sx = stratum % s->strat_x;
+        i32 sy = stratum / s->strat_x;
+        f32 dx = s->strat_jitter ? pbrt_rng_f32(&s->rng) : 0.5f;
+        f32 dy = s->strat_jitter ? pbrt_rng_f32(&s->rng) : 0.5f;
+        return (Vec2f){
+            f32_min(((f32)sx + dx) / (f32)s->strat_x, PBRT_ONE_MINUS_EPS),
+            f32_min(((f32)sy + dy) / (f32)s->strat_y, PBRT_ONE_MINUS_EPS)
+        };
+    }
+
+    case PBRT_SAMPLER_HALTON: {
+        if (s->dimension + 1 >= PBRT_PRIME_TABLE_SIZE) s->dimension = 2;
+        i32 dim = s->dimension;
+        s->dimension += 2;
+        return (Vec2f){ halton_sample_dim(s, dim), halton_sample_dim(s, dim + 1) };
+    }
+
+    case PBRT_SAMPLER_SOBOL: {
+        if (s->dimension + 1 >= PBRT_SOBOL_DIMENSIONS) s->dimension = 2;
+        i32 d0 = s->dimension;
+        s->dimension += 2;
+        u32 h0 = (u32)pbrt_hash_i32_2(d0, s->seed);
+        u32 h1 = (u32)pbrt_hash_i32_2(d0 + 1, s->seed);
+        return (Vec2f){
+            pbrt_sobol_sample(s->sobol_index, d0,     s->randomize, h0),
+            pbrt_sobol_sample(s->sobol_index, d0 + 1, s->randomize, h1)
+        };
+    }
+
+    case PBRT_SAMPLER_PADDED_SOBOL: {
+        u64 h = pbrt_hash_i32_4(s->pixel.x, s->pixel.y, s->dimension, s->seed);
+        i32 idx = pbrt_permutation_element((u32)s->sample_index, (u32)s->spp, (u32)h);
+        s->dimension += 2;
+        return (Vec2f){
+            pbrt_sobol_sample((i64)idx, 0, s->randomize, (u32)h),
+            pbrt_sobol_sample((i64)idx, 1, s->randomize, (u32)(h >> 32))
+        };
+    }
+
+    case PBRT_SAMPLER_ZSOBOL: {
+        u64 sidx = zsobol_get_sample_index(s);
+        s->dimension += 2;
+        u64 bits = pbrt_hash_i32_2(s->dimension, s->seed);
+        return (Vec2f){
+            pbrt_sobol_sample((i64)sidx, 0, s->randomize, (u32)bits),
+            pbrt_sobol_sample((i64)sidx, 1, s->randomize, (u32)(bits >> 32))
+        };
+    }
+
+    case PBRT_SAMPLER_PMJ02BN: {
+        i32 idx = s->sample_index;
+        i32 inst = s->dimension / 2;
+        if (inst >= PBRT_PMJ02BN_SETS) {
+            u64 h = pbrt_hash_i32_4(s->pixel.x, s->pixel.y, s->dimension, s->seed);
+            idx = pbrt_permutation_element((u32)s->sample_index, (u32)s->spp, (u32)h);
+        }
+        Vec2f u = pbrt_get_pmj02bn_sample(inst, idx);
+        u.x += pbrt_blue_noise(s->dimension, s->pixel);
+        u.y += pbrt_blue_noise(s->dimension + 1, s->pixel);
+        if (u.x >= 1.0f) u.x -= 1.0f;
+        if (u.y >= 1.0f) u.y -= 1.0f;
+        s->dimension += 2;
+        return (Vec2f){ f32_min(u.x, PBRT_ONE_MINUS_EPS), f32_min(u.y, PBRT_ONE_MINUS_EPS) };
+    }
+    }
+    return (Vec2f){ 0.0f, 0.0f };
+}
+
+Vec2f pbrt_sampler_get_pixel_2d(PbrtSampler *s) {
+    switch (s->kind) {
+    case PBRT_SAMPLER_HALTON:
+        return (Vec2f){
+            pbrt_radical_inverse(0, (u64)s->halton_index >> s->base_exponents.x),
+            pbrt_radical_inverse(1, (u64)s->halton_index / (u64)s->base_scales.y)
+        };
+
+    case PBRT_SAMPLER_SOBOL: {
+        f32 ux = pbrt_sobol_sample(s->sobol_index, 0, PBRT_RAND_NONE, 0);
+        f32 uy = pbrt_sobol_sample(s->sobol_index, 1, PBRT_RAND_NONE, 0);
+        return (Vec2f){
+            f32_clamp(ux * (f32)s->sobol_scale - (f32)s->pixel.x, 0.0f, PBRT_ONE_MINUS_EPS),
+            f32_clamp(uy * (f32)s->sobol_scale - (f32)s->pixel.y, 0.0f, PBRT_ONE_MINUS_EPS)
+        };
+    }
+
+    case PBRT_SAMPLER_PMJ02BN: {
+        i32 px = pbrt_mod(s->pixel.x, s->pmj_tile_size);
+        i32 py = pbrt_mod(s->pixel.y, s->pmj_tile_size);
+        i32 off = (px + py * s->pmj_tile_size) * s->spp + (s->sample_index % s->spp);
+        return s->pmj_pixel_samples[off];
+    }
+
+    default:
+        return pbrt_sampler_get_2d(s);
+    }
+}

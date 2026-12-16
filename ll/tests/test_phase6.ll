@@ -1,0 +1,2308 @@
+; tests/test_phase6.ll -- Comprehensive Phase 6 unit, edge-case & E2E integration tests:
+;   1. Half-float overflow fix (65504.0 -> 0x7BFF, 65519.996 -> 0x7BFF, 65520.0 -> +Inf)
+;   2. Extended EXR decode via canonical @pbrt_image_read (PIZ/DWAA/Tiled/Multipart + malformed)
+;      + PFM |scale| + QOI/HDR/PNG malformed OOB rejection
+;   3. HLBVH & KdTree build/intersect/intersect_p parity with SAH BVH (incl. split-plane axis ray)
+;   4. BilinearPatch (bounds, area, analytic hit/miss/UV/normal) & LoopSubdiv (4^levels + empty edge)
+;   5. Subsurface (Burley s/R/sample, presets, BSDF), MeasuredBSDF, MixMaterial (incl. amt=0/1)
+;   6. All 10 procedural textures (Bilerp..DirectionMix) + real Ptex texture (test.ptx)
+;   7. RealisticCamera (.dat lens loader + stop clamping + ray gen + SampleWi/PDF_We)
+;      + Projection / Goniometric / PortalImageInfinite lights
+;   8. NanoVDBMedium (synthetic .nvdb grid + majorant + sample_point + DDA iter)
+;   9. DisplayServer host:port parser (valid + edge rejections) & format_upgrade (--format/--upgrade/--toply)
+;  10. E2E scene parse & render exercising Phase 6 directives + gbuffer film + KdTree + HLBVH
+
+%struct.Vec2f = type { float, float }
+%struct.Vec3f = type { float, float, float }
+%struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
+%struct.SquareMatrix4 = type { [4 x <4 x float>] }
+%struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
+%struct.SampledWavelengths = type { <4 x float>, <4 x float> }
+%struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
+%struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
+%struct.LmlByteBuf = type { ptr, i32, i32 }
+%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
+%struct.PbrtShape = type {
+  i32, %struct.Transform,
+  float, float, float, float, float, float,
+  ptr, i32, i32, i32, i32, i32, i32
+}
+%struct.BilinearPatchData = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f,
+  i32, i32
+}
+%struct.HotBLP = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  i32, i32, i32, i32
+}
+%struct.MBVH8Pack = type {
+  ptr, ptr, i32, i32,
+  ptr, ptr, ptr, ptr,
+  ptr, i32, ptr,
+  ptr, ptr, i32,
+  ptr, ptr, ptr, ptr, i32,
+  ptr, ptr, i32
+}
+%struct.PbrtProcTexData = type {
+  i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float
+}
+%struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr }
+%struct.PbrtMaterial = type {
+  i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float, float, i32,
+  [4 x float], [4 x float], [4 x float], [4 x float], i32
+}
+%struct.PbrtMedium = type {
+  i32, %struct.Transform, %struct.Bounds3f,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float, float,
+  i32, i32, i32,
+  ptr, ptr, ptr, ptr, ptr, ptr, ptr,
+  i32, float, float, float
+}
+%struct.MediumProps = type { <4 x float>, <4 x float>, <4 x float>, float }
+%struct.MajorantSeg = type { float, float, <4 x float>, i32 }
+%struct.MajorantIter = type {
+  i32, i32, float, float, <4 x float>, ptr,
+  [3 x float], [3 x float], [3 x i32], [3 x i32], [3 x i32]
+}
+%struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
+%struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.PbrtFilm = type {
+  i32, i32, i32, i32, i32, i32,
+  float, float, i32, ptr, ptr, %struct.PbrtFilter
+}
+%struct.PbrtCamera = type {
+  i32, %struct.Transform, float, float,
+  float, float, float, float,
+  float, float, float, float,
+  i32, i32, i32
+}
+%struct.RealisticCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec3f, %struct.Vec2f, i32 }
+%struct.PbrtLight = type {
+  i32, %struct.Transform, %struct.Vec3f, float,
+  %struct.Vec3f, %struct.Vec3f, float, float,
+  i32, i32, i32, ptr, ptr, ptr, %struct.Vec3f, float,
+  [4 x float], i32
+}
+%struct.LightLiSample = type { <4 x float>, %struct.Vec3f, float, %struct.Vec3f, i32, i32 }
+%struct.PbrtLightSampler = type {
+  i32, i32, ptr, %struct.PiecewiseConstant1D,
+  ptr, i32, ptr, i32, ptr, ptr, ptr
+}
+%struct.PbrtScene = type {
+  %struct.PbrtCamera, %struct.PbrtFilm,
+  i32, i32, i32, i32, i32, ptr, ptr,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  %struct.PbrtBVH, %struct.PbrtLightSampler,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  i32, i32, i32, float,
+  ptr, i32, i32,
+  ptr, i32, i32, ptr
+}
+%struct.SurfaceInteraction = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
+  float, i32, i32, i32, i32, i32, i32
+}
+%struct.BSDFSample = type { <4 x float>, %struct.Vec3f, float, i32, float }
+%struct.PbrtPtex = type { ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
+%struct.PbrtNanoVDBGrid = type { ptr, i64, i64, i32, i32, i32, float, [9 x float], [3 x float], i64, ptr, i32, i32 }
+
+declare void @lml_test_record(ptr, i32)
+declare ptr @lml_alloc_zero(i64)
+declare void @lml_free(ptr)
+declare void @lml_buf_free(ptr)
+declare i32 @lml_str_len(ptr)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare float @llvm.fabs.f32(float)
+
+declare void @pbrt_colorspace_init_builtins()
+declare i16 @lml_f32_to_half(float)
+declare float @lml_half_to_f32(i16)
+declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
+declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
+declare void @pbrt_xform_identity(ptr)
+declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
+declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
+declare float @pbrt_spec_avg(<4 x float>)
+
+declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
+declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
+declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
+declare i32 @pbrt_image_read(ptr, ptr)
+declare void @lml_img_free(ptr)
+declare i32 @lml_pfm_decode(ptr, i64, ptr)
+declare i32 @lml_qoi_decode(ptr, i64, ptr)
+declare i32 @lml_hdr_decode(ptr, i64, ptr)
+declare i32 @lml_png_decode(ptr, i64, ptr)
+declare i32 @pbrt_ply_read(ptr, ptr)
+
+declare i32 @pbrt_bvh_build(ptr, ptr, i32)
+declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
+declare void @pbrt_hlbvh_build(ptr, ptr, i32, ptr, i32, ptr, i32)
+declare void @pbrt_kdtree_build(ptr, ptr, i32, ptr, i32, ptr, i32)
+declare void @pbrt_bvh_free(ptr)
+declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+
+declare %struct.Bounds3f @pbrt_shape_bounds(ptr)
+declare float @pbrt_shape_area(ptr)
+declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare void @pbrt_loopsubdiv_build(ptr, i32, ptr, i32, i32, ptr, ptr, ptr, ptr)
+declare ptr @pbrt_compute_smooth_normals(ptr, i32, ptr, i32)
+declare float @pbrt_vec3_len(%struct.Vec3f)
+
+declare i32 @pbrt_measured_sss_preset(ptr, ptr, ptr)
+declare float @pbrt_burley_s(float)
+declare float @pbrt_burley_eval_sr(float, float, float)
+declare float @pbrt_burley_sample_sr(float, float)
+declare i32 @pbrt_measured_bsdf_load(ptr)
+declare <4 x float> @pbrt_bsdf_f_ex(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare float @pbrt_bsdf_pdf_ex(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>)
+
+declare %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f)
+declare i32 @pbrt_ptex_open(ptr, ptr)
+declare void @pbrt_ptex_free(ptr)
+
+declare i32 @pbrt_realistic_lens_load(ptr, float, float)
+declare float @pbrt_realistic_lens_rear_z(i32)
+declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
+declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
+declare %struct.RealisticCameraWiSample @pbrt_realistic_camera_sample_wi(ptr, %struct.Vec3f, %struct.Vec2f)
+declare void @pbrt_realistic_camera_pdf_we(ptr, %struct.Vec3f, ptr, ptr)
+
+declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
+declare void @pbrt_light_free(ptr)
+declare <4 x float> @pbrt_light_le(ptr, %struct.Vec3f, <4 x float>)
+declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
+declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
+
+declare i64 @pbrt_nanovdb_string_hash(ptr)
+declare i32 @pbrt_nanovdb_read_file(ptr, ptr, ptr)
+declare %struct.Bounds3f @pbrt_nanovdb_world_bounds_f32(ptr)
+declare void @pbrt_medium_build_majorant(ptr)
+declare void @pbrt_medium_free(ptr)
+declare %struct.MediumProps @pbrt_medium_sample_point(ptr, %struct.Vec3f, <4 x float>)
+declare void @pbrt_medium_iter_init(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr)
+declare %struct.MajorantSeg @pbrt_medium_iter_next(ptr)
+
+declare i32 @pbrt_display_parse_hostport(ptr, ptr, ptr)
+declare i32 @pbrt_scene_format_to_buf(ptr, i32, ptr)
+
+declare void @pbrt_scene_init(ptr)
+declare void @pbrt_scene_free(ptr)
+declare i32 @pbrt_parse_scene_file(ptr, ptr)
+declare i32 @pbrt_scene_finalize(ptr)
+declare float @pbrt_render_path_film(ptr)
+
+@g_p6_name = internal global ptr null, align 8
+@g_p6_ok = internal global i32 1, align 4
+
+@t_half = private unnamed_addr constant [31 x i8] c"phase6/half_float_overflow_fix\00", align 1
+@t_io = private unnamed_addr constant [30 x i8] c"phase6/io_exr_ext_png_pfm_oob\00", align 1
+@t_accel = private unnamed_addr constant [33 x i8] c"phase6/accel_hlbvh_kdtree_parity\00", align 1
+@t_shapes = private unnamed_addr constant [31 x i8] c"phase6/bilinear_and_loopsubdiv\00", align 1
+@t_mats = private unnamed_addr constant [34 x i8] c"phase6/materials_mix_sss_measured\00", align 1
+@t_tex = private unnamed_addr constant [30 x i8] c"phase6/textures_proc_and_ptex\00", align 1
+@t_camlt = private unnamed_addr constant [32 x i8] c"phase6/realistic_cam_and_lights\00", align 1
+@t_nvdb = private unnamed_addr constant [26 x i8] c"phase6/nanovdb_medium_dda\00", align 1
+@t_disp = private unnamed_addr constant [34 x i8] c"phase6/display_and_format_upgrade\00", align 1
+@t_e2e = private unnamed_addr constant [34 x i8] c"phase6/e2e_scene_parse_and_render\00", align 1
+@t_hot_blp = private unnamed_addr constant [32 x i8] c"phase6/hot_blp_cwbvh8_alpha_mix\00", align 1
+
+@s_skin1 = private unnamed_addr constant [6 x i8] c"Skin1\00", align 1
+@s_unk = private unnamed_addr constant [13 x i8] c"NoSuchPreset\00", align 1
+@s_lh_ok = private unnamed_addr constant [16 x i8] c"localhost:14158\00", align 1
+@s_ip_ok = private unnamed_addr constant [15 x i8] c"127.0.0.1:8080\00", align 1
+@s_lh_bad = private unnamed_addr constant [13 x i8] c"l23456789:80\00", align 1
+@s_ip_bad1 = private unnamed_addr constant [13 x i8] c"999.0.0.1:80\00", align 1
+@s_ip_bad2 = private unnamed_addr constant [16 x i8] c"127.0.0.1:70000\00", align 1
+@s_ip_bad3 = private unnamed_addr constant [12 x i8] c"127.0.0.1:0\00", align 1
+@s_ip_bad4 = private unnamed_addr constant [10 x i8] c"127.0.0.1\00", align 1
+@s_ip_bad5 = private unnamed_addr constant [14 x i8] c"127.0.0.1:80x\00", align 1
+
+@s_pfm_sc = private unnamed_addr constant [13 x i8] c"PF\0A2 1\0A-2.0\0A\00", align 1
+@s_lens_path = private unnamed_addr constant [23 x i8] c"build/test_p6_lens.dat\00", align 1
+@s_lens_txt = private unnamed_addr constant [63 x i8] c"# test doublet with stop\0A50 5 1.5 30\0A0 2 1.0 20\0A-50 50 1.0 30\0A\00", align 1
+@s_fmt_path = private unnamed_addr constant [23 x i8] c"build/test_p6_fmt.pbrt\00", align 1
+@s_fmt_ply = private unnamed_addr constant [17 x i8] c"build/mesh_1.ply\00", align 1
+@s_fmt_src = private unnamed_addr constant [199 x i8] c"WorldBegin\0AAttributeBegin\0AMaterial \22matte\22 \22rgb reflectance\22 [ 0.5 0.5 0.5 ]\0AMaterial \22glass\22\0AShape \22trianglemesh\22 \22point3 P\22 [ 0 0 0 1 0 0 0 1 0 ] \22integer indices\22 [ 0 1 2 ]\0AAttributeEnd\0AWorldEnd\0A\00", align 1
+@s_diffuse = private unnamed_addr constant [8 x i8] c"diffuse\00", align 1
+@s_dielectric = private unnamed_addr constant [11 x i8] c"dielectric\00", align 1
+@s_worldend = private unnamed_addr constant [9 x i8] c"WorldEnd\00", align 1
+@s_plymesh = private unnamed_addr constant [8 x i8] c"plymesh\00", align 1
+@s_nvdb_path = private unnamed_addr constant [19 x i8] c"build/test_p6.nvdb\00", align 1
+@s_density = private unnamed_addr constant [8 x i8] c"density\00", align 1
+
+@p_ptx = private unnamed_addr constant [20 x i8] c"tests/data/test.ptx\00", align 1
+@p_piz = private unnamed_addr constant [24 x i8] c"tests/data/comp_piz.exr\00", align 1
+@p_dwaa = private unnamed_addr constant [42 x i8] c"../cs/tests/Pbrt.Tests/Data/dwaa-rgba.exr\00", align 1
+@p_tiled = private unnamed_addr constant [50 x i8] c"../cs/tests/Pbrt.Tests/Data/dwaa-tiled-layers.exr\00", align 1
+@p_mp = private unnamed_addr constant [42 x i8] c"../cs/tests/Pbrt.Tests/Data/multipart.exr\00", align 1
+@p_bad_piz = private unnamed_addr constant [35 x i8] c"tests/data/comp_bad_bounds_piz.exr\00", align 1
+@p_bad_inv = private unnamed_addr constant [23 x i8] c"tests/data/invalid.exr\00", align 1
+
+@s_e2e_path = private unnamed_addr constant [25 x i8] c"build/test_p6_scene.pbrt\00", align 1
+@s_e2e_src = private unnamed_addr constant [2008 x i8] c"Accelerator \22kdtree\22\0AFilm \22gbuffer\22 \22integer xresolution\22 8 \22integer yresolution\22 8 \22string filename\22 \22build/test_p6_out.exr\22\0ASampler \22halton\22 \22integer pixelsamples\22 2\0ALookAt 0 0 5  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 45\0AWorldBegin\0AAttributeBegin\0ATranslate 0 0 3\0ALightSource \22goniometric\22 \22rgb I\22 [ 20 20 20 ]\0AAttributeEnd\0ALightSource \22infinite\22 \22string filename\22 \22../tests/data/env.exr\22 \22point3 portal\22 [ -2 -2 3  2 -2 3  2 2 3  -2 2 3 ]\0ATexture \22t_chk\22 \22spectrum\22 \22checkerboard\22 \22rgb tex1\22 [ 0.9 0.2 0.2 ] \22rgb tex2\22 [ 0.2 0.2 0.9 ]\0ATexture \22t_bil\22 \22spectrum\22 \22bilerp\22 \22rgb v00\22 [ 0 0 0 ] \22rgb v10\22 [ 1 0 0 ] \22rgb v01\22 [ 0 1 0 ] \22rgb v11\22 [ 1 1 1 ]\0ATexture \22t_scl\22 \22spectrum\22 \22scale\22 \22texture tex\22 \22t_chk\22 \22float scale\22 0.8\0ATexture \22t_mix\22 \22spectrum\22 \22mix\22 \22texture tex1\22 \22t_chk\22 \22texture tex2\22 \22t_bil\22 \22float amount\22 0.5\0ATexture \22t_fbm\22 \22spectrum\22 \22fbm\22 \22integer octaves\22 4 \22float roughness\22 0.5\0ATexture \22t_wrk\22 \22spectrum\22 \22wrinkled\22 \22integer octaves\22 4\0ATexture \22t_wnd\22 \22spectrum\22 \22windy\22\0ATexture \22t_mrb\22 \22spectrum\22 \22marble\22 \22integer octaves\22 4 \22float scale\22 1.0\0ATexture \22t_dot\22 \22spectrum\22 \22dots\22 \22rgb inside\22 [ 1 1 1 ] \22rgb outside\22 [ 0.1 0.1 0.1 ]\0ATexture \22t_dmx\22 \22spectrum\22 \22directionmix\22 \22rgb tex1\22 [ 1 0 0 ] \22rgb tex2\22 [ 0 0 1 ] \22vector3 dir\22 [ 0 1 0 ]\0ATexture \22t_ptx\22 \22spectrum\22 \22ptex\22 \22string filename\22 \22../tests/data/test.ptx\22\0AMakeNamedMaterial \22m1\22 \22string type\22 \22diffuse\22 \22texture reflectance\22 \22t_scl\22\0AMakeNamedMaterial \22m2\22 \22string type\22 \22subsurface\22 \22string name\22 \22Skin1\22 \22float roughness\22 0.1\0AMakeNamedMaterial \22m3\22 \22string type\22 \22measured\22\0AMakeNamedMedium \22nv\22 \22string type\22 \22nanovdb\22 \22string filename\22 \22test_p6.nvdb\22 \22rgb sigma_a\22 [ 0.1 0.1 0.1 ] \22rgb sigma_s\22 [ 0.5 0.5 0.5 ]\0AMaterial \22mix\22 \22string materials\22 [ \22m1\22 \22m2\22 ] \22float amount\22 0.5\0AShape \22bilinearmesh\22 \22point3 P\22 [ -1.5 -1.5 0  1.5 -1.5 0  -1.5 1.5 0  1.5 1.5 0 ]\0ANamedMaterial \22m3\22\0AShape \22loopsubdiv\22 \22integer levels\22 1 \22point3 P\22 [ 0 0 -1  1 0 -1  0 1 -1  0 0 -2 ] \22integer indices\22 [ 0 1 2  0 3 1  1 3 2  2 3 0 ]\0A\00", align 1
+
+define internal void @p6_begin(ptr %name) nounwind {
+entry:
+  store ptr %name, ptr @g_p6_name, align 8
+  store i32 1, ptr @g_p6_ok, align 4
+  ret void
+}
+
+define internal void @p6_check(i1 %cond) nounwind {
+entry:
+  br i1 %cond, label %ok, label %fail
+ok:
+  ret void
+fail:
+  store i32 0, ptr @g_p6_ok, align 4
+  ret void
+}
+
+define internal void @p6_end() nounwind {
+entry:
+  %nm = load ptr, ptr @g_p6_name, align 8
+  %ok = load i32, ptr @g_p6_ok, align 4
+  call void @lml_test_record(ptr %nm, i32 %ok)
+  ret void
+}
+
+define internal i1 @p6_near(float %a, float %b, float %eps) nounwind memory(none) {
+entry:
+  %d = fsub float %a, %b
+  %ad = call float @llvm.fabs.f32(float %d)
+  %ok = fcmp ole float %ad, %eps
+  ret i1 %ok
+}
+
+define internal i1 @p6_is_finite(float %v) nounwind memory(none) {
+entry:
+  %d = fsub float %v, %v
+  %ok = fcmp oeq float %d, 0.0
+  ret i1 %ok
+}
+
+define internal i1 @p6_buf_contains(ptr %hay, i32 %hlen, ptr %needle) nounwind memory(read) {
+entry:
+  %nlen = call i32 @lml_str_len(ptr %needle)
+  %bad = icmp sle i32 %nlen, 0
+  %gt = icmp sgt i32 %nlen, %hlen
+  %skip = or i1 %bad, %gt
+  br i1 %skip, label %ret0, label %outer
+outer:
+  %lim = sub i32 %hlen, %nlen
+  br label %oloop
+oloop:
+  %i = phi i32 [ 0, %outer ], [ %i1, %onext ]
+  %odone = icmp sgt i32 %i, %lim
+  br i1 %odone, label %ret0, label %iloop
+iloop:
+  %j = phi i32 [ 0, %oloop ], [ %j1, %istep ]
+  %idone = icmp sge i32 %j, %nlen
+  br i1 %idone, label %ret1, label %ichk
+ichk:
+  %ij = add i32 %i, %j
+  %ij64 = sext i32 %ij to i64
+  %j64 = sext i32 %j to i64
+  %hp = getelementptr i8, ptr %hay, i64 %ij64
+  %np = getelementptr i8, ptr %needle, i64 %j64
+  %hc = load i8, ptr %hp, align 1
+  %nc = load i8, ptr %np, align 1
+  %eq = icmp eq i8 %hc, %nc
+  br i1 %eq, label %istep, label %onext
+istep:
+  %j1 = add i32 %j, 1
+  br label %iloop
+onext:
+  %i1 = add i32 %i, 1
+  br label %oloop
+ret1:
+  ret i1 true
+ret0:
+  ret i1 false
+}
+
+; ============================================================================
+; Test 1: Half-float overflow boundary fix
+; ============================================================================
+
+define internal void @t_p6_half() nounwind {
+entry:
+  call void @p6_begin(ptr @t_half)
+  ; 65504.0 (0x477FE000) -> 0x7BFF (31743), NOT +Inf (0x7C00)
+  %h_max = call i16 @lml_f32_to_half(float 65504.0)
+  %k0 = icmp eq i16 %h_max, 31743
+  call void @p6_check(i1 %k0)
+  %rt_max = call float @lml_half_to_f32(i16 %h_max)
+  %k1 = fcmp oeq float %rt_max, 65504.0
+  call void @p6_check(i1 %k1)
+
+  ; 0x477FEFFF (65519.996) -> 0x7BFF (still finite max half)
+  %f_hi = bitcast i32 1199566847 to float
+  %h_hi = call i16 @lml_f32_to_half(float %f_hi)
+  %k2 = icmp eq i16 %h_hi, 31743
+  call void @p6_check(i1 %k2)
+
+  ; 0x477FF000 (65520.0) -> 0x7C00 (+Inf = 31744)
+  %f_ov = bitcast i32 1199566848 to float
+  %h_ov = call i16 @lml_f32_to_half(float %f_ov)
+  %k3 = icmp eq i16 %h_ov, 31744
+  call void @p6_check(i1 %k3)
+
+  ; -65504.0 -> 0xFBFF (-1025 signed i16)
+  %h_nmax = call i16 @lml_f32_to_half(float -65504.0)
+  %k4 = icmp eq i16 %h_nmax, -1025
+  call void @p6_check(i1 %k4)
+
+  ; 1.0 -> 0x3C00 (15360)
+  %h_one = call i16 @lml_f32_to_half(float 1.0)
+  %k5 = icmp eq i16 %h_one, 15360
+  call void @p6_check(i1 %k5)
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 2: Canonical lib/io/exr.ll + exr_dwa.ll + PFM |scale| + malformed OOB
+; ============================================================================
+
+define internal void @t_p6_io() nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  %pfm_buf = alloca [64 x i8], align 4
+  %bad_buf = alloca [32 x i8], align 4
+  call void @p6_begin(ptr @t_io)
+
+  ; 1. Canonical @pbrt_image_read on real PIZ, DWAA, Tiled, and Multipart EXRs
+  %r_piz = call i32 @pbrt_image_read(ptr @p_piz, ptr %img)
+  %kp0 = icmp ne i32 %r_piz, 0
+  call void @p6_check(i1 %kp0)
+  %w_piz = load i32, ptr %img, align 4
+  %kp1 = icmp sgt i32 %w_piz, 0
+  call void @p6_check(i1 %kp1)
+  call void @lml_img_free(ptr %img)
+
+  %r_dwa = call i32 @pbrt_image_read(ptr @p_dwaa, ptr %img)
+  %kd0 = icmp ne i32 %r_dwa, 0
+  call void @p6_check(i1 %kd0)
+  %c_dwa_p = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 2
+  %c_dwa = load i32, ptr %c_dwa_p, align 4
+  %kd1 = icmp eq i32 %c_dwa, 5
+  call void @p6_check(i1 %kd1)
+  call void @lml_img_free(ptr %img)
+
+  %r_til = call i32 @pbrt_image_read(ptr @p_tiled, ptr %img)
+  %kt0 = icmp ne i32 %r_til, 0
+  call void @p6_check(i1 %kt0)
+  %w_til = load i32, ptr %img, align 4
+  %c_til_p = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 2
+  %c_til = load i32, ptr %c_til_p, align 4
+  %kt1 = icmp sgt i32 %w_til, 0
+  %kt2 = icmp eq i32 %c_til, 6
+  call void @p6_check(i1 %kt1)
+  call void @p6_check(i1 %kt2)
+  call void @lml_img_free(ptr %img)
+
+  %r_mp = call i32 @pbrt_image_read(ptr @p_mp, ptr %img)
+  %km0 = icmp ne i32 %r_mp, 0
+  call void @p6_check(i1 %km0)
+  %w_mp = load i32, ptr %img, align 4
+  %c_mp_p = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 2
+  %c_mp = load i32, ptr %c_mp_p, align 4
+  %km1 = icmp sgt i32 %w_mp, 0
+  %km2 = icmp eq i32 %c_mp, 3
+  call void @p6_check(i1 %km1)
+  call void @p6_check(i1 %km2)
+  call void @lml_img_free(ptr %img)
+
+  ; Malformed EXRs must fail cleanly (return 0)
+  %r_bp = call i32 @pbrt_image_read(ptr @p_bad_piz, ptr %img)
+  %kbp = icmp eq i32 %r_bp, 0
+  call void @p6_check(i1 %kbp)
+  %r_bi = call i32 @pbrt_image_read(ptr @p_bad_inv, ptr %img)
+  %kbi = icmp eq i32 %r_bi, 0
+  call void @p6_check(i1 %kbi)
+
+  ; 2. PFM |scale| = 2.0 (header "PF\n2 1\n-2.0\n" = 12 bytes + 6 floats = 24 bytes -> 36 bytes)
+  call void @llvm.memcpy.p0.p0.i64(ptr %pfm_buf, ptr @s_pfm_sc, i64 12, i1 false)
+  %pf0 = getelementptr i8, ptr %pfm_buf, i64 12
+  %pf1 = getelementptr i8, ptr %pfm_buf, i64 16
+  %pf2 = getelementptr i8, ptr %pfm_buf, i64 20
+  %pf3 = getelementptr i8, ptr %pfm_buf, i64 24
+  %pf4 = getelementptr i8, ptr %pfm_buf, i64 28
+  %pf5 = getelementptr i8, ptr %pfm_buf, i64 32
+  store float 0.25, ptr %pf0, align 1
+  store float 0.5, ptr %pf1, align 1
+  store float 0.75, ptr %pf2, align 1
+  store float 1.0, ptr %pf3, align 1
+  store float 0.0, ptr %pf4, align 1
+  store float 0.5, ptr %pf5, align 1
+  %r_pfm = call i32 @lml_pfm_decode(ptr %pfm_buf, i64 36, ptr %img)
+  %kpf0 = icmp ne i32 %r_pfm, 0
+  call void @p6_check(i1 %kpf0)
+  %v_pfm0 = call float @lml_img_get_channel(ptr %img, i32 0, i32 0, i32 0, i32 1)
+  %v_pfm1 = call float @lml_img_get_channel(ptr %img, i32 1, i32 0, i32 0, i32 1)
+  %kpf1 = call i1 @p6_near(float %v_pfm0, float 0.5, float 0x3F50624DE0000000)
+  %kpf2 = call i1 @p6_near(float %v_pfm1, float 2.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kpf1)
+  call void @p6_check(i1 %kpf2)
+  call void @lml_img_free(ptr %img)
+
+  ; 3. Malformed QOI / HDR / PNG truncated inputs must fail cleanly (return 0)
+  call void @llvm.memset.p0.i64(ptr %bad_buf, i8 0, i64 32, i1 false)
+  store i8 113, ptr %bad_buf, align 1 ; 'q'
+  %q1 = getelementptr i8, ptr %bad_buf, i64 1
+  %q2 = getelementptr i8, ptr %bad_buf, i64 2
+  %q3 = getelementptr i8, ptr %bad_buf, i64 3
+  store i8 111, ptr %q1, align 1
+  store i8 105, ptr %q2, align 1
+  store i8 102, ptr %q3, align 1
+  %rq = call i32 @lml_qoi_decode(ptr %bad_buf, i64 16, ptr %img)
+  %kq = icmp eq i32 %rq, 0
+  call void @p6_check(i1 %kq)
+  %rh = call i32 @lml_hdr_decode(ptr %bad_buf, i64 8, ptr %img)
+  %kh = icmp eq i32 %rh, 0
+  call void @p6_check(i1 %kh)
+  %rp = call i32 @lml_png_decode(ptr %bad_buf, i64 16, ptr %img)
+  %kp = icmp eq i32 %rp, 0
+  call void @p6_check(i1 %kp)
+
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 3: HLBVH & KdTree parity against SAH BVH (incl. split-plane axis ray)
+; ============================================================================
+
+define internal void @t_p6_accel() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 8
+  %verts = alloca [8 x %struct.Vec3f], align 4
+  %idxs = alloca [12 x i32], align 4
+  %bvh_sah = alloca %struct.PbrtBVH, align 8
+  %bvh_hl = alloca %struct.PbrtBVH, align 8
+  %bvh_kd = alloca %struct.PbrtBVH, align 8
+  %si0 = alloca %struct.SurfaceInteraction, align 4
+  %si1 = alloca %struct.SurfaceInteraction, align 4
+  %si2 = alloca %struct.SurfaceInteraction, align 4
+  call void @p6_begin(ptr @t_accel)
+
+  ; 2 quads: left [-2,0]x[-1,1] at z=0, right [0,2]x[-1,1] at z=-1
+  %v0 = call %struct.Vec3f @pbrt_vec3_make(float -2.0, float -1.0, float 0.0)
+  %v1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -1.0, float 0.0)
+  %v2 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
+  %v3 = call %struct.Vec3f @pbrt_vec3_make(float -2.0, float 1.0, float 0.0)
+  %v4 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -1.0, float -1.0)
+  %v5 = call %struct.Vec3f @pbrt_vec3_make(float 2.0, float -1.0, float -1.0)
+  %v6 = call %struct.Vec3f @pbrt_vec3_make(float 2.0, float 1.0, float -1.0)
+  %v7 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float -1.0)
+  %vp0 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 0
+  %vp1 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 1
+  %vp2 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 2
+  %vp3 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 3
+  %vp4 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 4
+  %vp5 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 5
+  %vp6 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 6
+  %vp7 = getelementptr [8 x %struct.Vec3f], ptr %verts, i64 0, i64 7
+  store %struct.Vec3f %v0, ptr %vp0, align 4
+  store %struct.Vec3f %v1, ptr %vp1, align 4
+  store %struct.Vec3f %v2, ptr %vp2, align 4
+  store %struct.Vec3f %v3, ptr %vp3, align 4
+  store %struct.Vec3f %v4, ptr %vp4, align 4
+  store %struct.Vec3f %v5, ptr %vp5, align 4
+  store %struct.Vec3f %v6, ptr %vp6, align 4
+  store %struct.Vec3f %v7, ptr %vp7, align 4
+
+  %ip0 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 0
+  %ip1 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 1
+  %ip2 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 2
+  %ip3 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 3
+  %ip4 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 4
+  %ip5 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 5
+  %ip6 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 6
+  %ip7 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 7
+  %ip8 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 8
+  %ip9 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 9
+  %ip10 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 10
+  %ip11 = getelementptr [12 x i32], ptr %idxs, i64 0, i64 11
+  store i32 0, ptr %ip0, align 4
+  store i32 1, ptr %ip1, align 4
+  store i32 2, ptr %ip2, align 4
+  store i32 0, ptr %ip3, align 4
+  store i32 2, ptr %ip4, align 4
+  store i32 3, ptr %ip5, align 4
+  store i32 4, ptr %ip6, align 4
+  store i32 5, ptr %ip7, align 4
+  store i32 6, ptr %ip8, align 4
+  store i32 4, ptr %ip9, align 4
+  store i32 6, ptr %ip10, align 4
+  store i32 7, ptr %ip11, align 4
+
+  %mszp = getelementptr %struct.PbrtTriMesh, ptr null, i64 1
+  %msz = ptrtoint ptr %mszp to i64
+  call void @llvm.memset.p0.i64(ptr %mesh, i8 0, i64 %msz, i1 false)
+  %mf0 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 0
+  %mf1 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
+  %mf2 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
+  %mf5 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
+  store i32 8, ptr %mf0, align 4
+  store i32 4, ptr %mf1, align 4
+  store ptr %verts, ptr %mf2, align 8
+  store ptr %idxs, ptr %mf5, align 8
+
+  %bszp = getelementptr %struct.PbrtBVH, ptr null, i64 1
+  %bsz = ptrtoint ptr %bszp to i64
+  call void @llvm.memset.p0.i64(ptr %bvh_sah, i8 0, i64 %bsz, i1 false)
+  call void @llvm.memset.p0.i64(ptr %bvh_hl, i8 0, i64 %bsz, i1 false)
+  call void @llvm.memset.p0.i64(ptr %bvh_kd, i8 0, i64 %bsz, i1 false)
+
+  %ok_sah = call i32 @pbrt_bvh_build(ptr %bvh_sah, ptr %mesh, i32 1)
+  call void @pbrt_hlbvh_build(ptr %bvh_hl, ptr %mesh, i32 1, ptr null, i32 0, ptr null, i32 0)
+  call void @pbrt_kdtree_build(ptr %bvh_kd, ptr %mesh, i32 1, ptr null, i32 0, ptr null, i32 0)
+
+  ; Ray 1: hits left quad at z=0 (t=5.0)
+  %ro1 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 0.0, float 5.0)
+  %rd1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %h0_1 = call i32 @pbrt_bvh_intersect(ptr %bvh_sah, %struct.Vec3f %ro1, %struct.Vec3f %rd1, float 100.0, ptr %si0)
+  %h1_1 = call i32 @pbrt_bvh_intersect(ptr %bvh_hl, %struct.Vec3f %ro1, %struct.Vec3f %rd1, float 100.0, ptr %si1)
+  %h2_1 = call i32 @pbrt_bvh_intersect(ptr %bvh_kd, %struct.Vec3f %ro1, %struct.Vec3f %rd1, float 100.0, ptr %si2)
+  %ka0 = icmp eq i32 %h0_1, 1
+  %ka1 = icmp eq i32 %h1_1, 1
+  %ka2 = icmp eq i32 %h2_1, 1
+  call void @p6_check(i1 %ka0)
+  call void @p6_check(i1 %ka1)
+  call void @p6_check(i1 %ka2)
+  %t0_p = getelementptr %struct.SurfaceInteraction, ptr %si0, i64 0, i32 8
+  %t1_p = getelementptr %struct.SurfaceInteraction, ptr %si1, i64 0, i32 8
+  %t2_p = getelementptr %struct.SurfaceInteraction, ptr %si2, i64 0, i32 8
+  %t0_1 = load float, ptr %t0_p, align 4
+  %t1_1 = load float, ptr %t1_p, align 4
+  %t2_1 = load float, ptr %t2_p, align 4
+  %kt1a = call i1 @p6_near(float %t1_1, float %t0_1, float 0x3F50624DE0000000)
+  %kt1b = call i1 @p6_near(float %t2_1, float %t0_1, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kt1a)
+  call void @p6_check(i1 %kt1b)
+
+  ; Ray 2: right quad at z=-1 (t=6.0)
+  %ro2 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 5.0)
+  %h0_2 = call i32 @pbrt_bvh_intersect(ptr %bvh_sah, %struct.Vec3f %ro2, %struct.Vec3f %rd1, float 100.0, ptr %si0)
+  %h1_2 = call i32 @pbrt_bvh_intersect(ptr %bvh_hl, %struct.Vec3f %ro2, %struct.Vec3f %rd1, float 100.0, ptr %si1)
+  %h2_2 = call i32 @pbrt_bvh_intersect(ptr %bvh_kd, %struct.Vec3f %ro2, %struct.Vec3f %rd1, float 100.0, ptr %si2)
+  %kb0 = icmp eq i32 %h0_2, 1
+  %kb1 = icmp eq i32 %h1_2, 1
+  %kb2 = icmp eq i32 %h2_2, 1
+  call void @p6_check(i1 %kb0)
+  call void @p6_check(i1 %kb1)
+  call void @p6_check(i1 %kb2)
+  %t2_2 = load float, ptr %t2_p, align 4
+  %kt2 = call i1 @p6_near(float %t2_2, float 6.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kt2)
+
+  ; Ray 3: axis-aligned ray right ON the x=0 split plane (0.0 * Inf NaN hazard test!)
+  %ro3 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
+  %p0_3 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_sah, %struct.Vec3f %ro3, %struct.Vec3f %rd1, float 100.0)
+  %p1_3 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_hl, %struct.Vec3f %ro3, %struct.Vec3f %rd1, float 100.0)
+  %p2_3 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_kd, %struct.Vec3f %ro3, %struct.Vec3f %rd1, float 100.0)
+  %kc0 = icmp eq i32 %p1_3, %p0_3
+  %kc1 = icmp eq i32 %p2_3, %p0_3
+  call void @p6_check(i1 %kc0)
+  call void @p6_check(i1 %kc1)
+
+  ; Ray 4: miss
+  %ro4 = call %struct.Vec3f @pbrt_vec3_make(float 10.0, float 10.0, float 5.0)
+  %m1 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_hl, %struct.Vec3f %ro4, %struct.Vec3f %rd1, float 100.0)
+  %m2 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_kd, %struct.Vec3f %ro4, %struct.Vec3f %rd1, float 100.0)
+  %km_1 = icmp eq i32 %m1, 0
+  %km_2 = icmp eq i32 %m2, 0
+  call void @p6_check(i1 %km_1)
+  call void @p6_check(i1 %km_2)
+
+  ; Ray 5: AABB-grazing axis-aligned ray at x=-2.0 (left quad boundary: tests kd_ray_box 0*Inf NaN fix!)
+  %ro5 = call %struct.Vec3f @pbrt_vec3_make(float -2.0, float 0.0, float 5.0)
+  %g1 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_kd, %struct.Vec3f %ro5, %struct.Vec3f %rd1, float 100.0)
+  %kg0 = icmp eq i32 %g1, 1
+  call void @p6_check(i1 %kg0)
+
+  ; Ray 6: Zero-direction vignetted ray must cleanly miss on SAH, HLBVH, and KdTree
+  %rd0 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %z0 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_sah, %struct.Vec3f %ro1, %struct.Vec3f %rd0, float 100.0)
+  %z1 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_hl, %struct.Vec3f %ro1, %struct.Vec3f %rd0, float 100.0)
+  %z2 = call i32 @pbrt_bvh_intersect_p(ptr %bvh_kd, %struct.Vec3f %ro1, %struct.Vec3f %rd0, float 100.0)
+  %kz0 = icmp eq i32 %z0, 0
+  %kz1 = icmp eq i32 %z1, 0
+  %kz2 = icmp eq i32 %z2, 0
+  call void @p6_check(i1 %kz0)
+  call void @p6_check(i1 %kz1)
+  call void @p6_check(i1 %kz2)
+
+  call void @pbrt_bvh_free(ptr %bvh_sah)
+  call void @pbrt_bvh_free(ptr %bvh_hl)
+  call void @pbrt_bvh_free(ptr %bvh_kd)
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 4: BilinearPatch & LoopSubdiv
+; ============================================================================
+
+define internal void @t_p6_shapes() nounwind {
+entry:
+  %sh = alloca %struct.PbrtShape, align 16
+  %bpd = alloca %struct.BilinearPatchData, align 4
+  %si = alloca %struct.SurfaceInteraction, align 4
+  %tet_v = alloca [4 x %struct.Vec3f], align 4
+  %tet_i = alloca [12 x i32], align 4
+  %ov = alloca ptr, align 8
+  %onv = alloca i32, align 4
+  %oi = alloca ptr, align 8
+  %oni = alloca i32, align 4
+  call void @p6_begin(ptr @t_shapes)
+
+  ; Warped bilinear patch: p00=(-1,-1,0), p10=(1,-1,0), p01=(-1,1,0), p11=(1,1,0.5)
+  %bpdszp = getelementptr %struct.BilinearPatchData, ptr null, i64 1
+  %bpdsz = ptrtoint ptr %bpdszp to i64
+  call void @llvm.memset.p0.i64(ptr %bpd, i8 0, i64 %bpdsz, i1 false)
+  %p00 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float -1.0, float 0.0)
+  %p01 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 1.0, float 0.0)
+  %p10 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float -1.0, float 0.0)
+  %p11 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 0.5)
+  %bd0 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 0
+  %bd1 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 1
+  %bd2 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 2
+  %bd3 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 3
+  store %struct.Vec3f %p00, ptr %bd0, align 4
+  store %struct.Vec3f %p01, ptr %bd1, align 4
+  store %struct.Vec3f %p10, ptr %bd2, align 4
+  store %struct.Vec3f %p11, ptr %bd3, align 4
+
+  %shszp = getelementptr %struct.PbrtShape, ptr null, i64 1
+  %shsz = ptrtoint ptr %shszp to i64
+  call void @llvm.memset.p0.i64(ptr %sh, i8 0, i64 %shsz, i1 false)
+  %sf0 = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 0
+  %sf8 = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 8
+  store i32 3, ptr %sf0, align 4
+  store ptr %bpd, ptr %sf8, align 8
+
+  %bnd = call %struct.Bounds3f @pbrt_shape_bounds(ptr %sh)
+  %bmaxz = extractvalue %struct.Bounds3f %bnd, 1, 2
+  %kb0 = call i1 @p6_near(float %bmaxz, float 0.5, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kb0)
+  %area = call float @pbrt_shape_area(ptr %sh)
+  %kb1 = fcmp ogt float %area, 3.5
+  call void @p6_check(i1 %kb1)
+
+  ; Center ray (0,0,5) -> (0,0,-1) hits at u=0.5, v=0.5, z = 0.25*0.5 = 0.125 -> t = 4.875
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %hit = call i32 @pbrt_shape_intersect(ptr %sh, i32 0, %struct.Vec3f %ro, %struct.Vec3f %rd, float 100.0, ptr %si)
+  %kb2 = icmp eq i32 %hit, 1
+  call void @p6_check(i1 %kb2)
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %th = load float, ptr %tp, align 4
+  %kb3 = call i1 @p6_near(float %th, float 4.875, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kb3)
+  %uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %uv = load %struct.Vec2f, ptr %uvp, align 4
+  %uh = extractvalue %struct.Vec2f %uv, 0
+  %vh = extractvalue %struct.Vec2f %uv, 1
+  %kb4 = call i1 @p6_near(float %uh, float 0.5, float 0x3F50624DE0000000)
+  %kb5 = call i1 @p6_near(float %vh, float 0.5, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kb4)
+  call void @p6_check(i1 %kb5)
+
+  ; Miss ray
+  %rom = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float 0.0, float 5.0)
+  %miss = call i32 @pbrt_shape_intersect_p(ptr %sh, %struct.Vec3f %rom, %struct.Vec3f %rd, float 100.0)
+  %kb6 = icmp eq i32 %miss, 0
+  call void @p6_check(i1 %kb6)
+
+  ; LoopSubdiv on tetrahedron (4 verts, 4 tris) -> levels=2 => 64 tris (192 indices)
+  %tv0 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %tv1 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %tv2 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
+  %tv3 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %tvp0 = getelementptr [4 x %struct.Vec3f], ptr %tet_v, i64 0, i64 0
+  %tvp1 = getelementptr [4 x %struct.Vec3f], ptr %tet_v, i64 0, i64 1
+  %tvp2 = getelementptr [4 x %struct.Vec3f], ptr %tet_v, i64 0, i64 2
+  %tvp3 = getelementptr [4 x %struct.Vec3f], ptr %tet_v, i64 0, i64 3
+  store %struct.Vec3f %tv0, ptr %tvp0, align 4
+  store %struct.Vec3f %tv1, ptr %tvp1, align 4
+  store %struct.Vec3f %tv2, ptr %tvp2, align 4
+  store %struct.Vec3f %tv3, ptr %tvp3, align 4
+  %tip0 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 0
+  %tip1 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 1
+  %tip2 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 2
+  %tip3 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 3
+  %tip4 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 4
+  %tip5 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 5
+  %tip6 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 6
+  %tip7 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 7
+  %tip8 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 8
+  %tip9 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 9
+  %tip10 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 10
+  %tip11 = getelementptr [12 x i32], ptr %tet_i, i64 0, i64 11
+  store i32 0, ptr %tip0, align 4
+  store i32 2, ptr %tip1, align 4
+  store i32 1, ptr %tip2, align 4
+  store i32 0, ptr %tip3, align 4
+  store i32 1, ptr %tip4, align 4
+  store i32 3, ptr %tip5, align 4
+  store i32 1, ptr %tip6, align 4
+  store i32 2, ptr %tip7, align 4
+  store i32 3, ptr %tip8, align 4
+  store i32 2, ptr %tip9, align 4
+  store i32 0, ptr %tip10, align 4
+  store i32 3, ptr %tip11, align 4
+
+  call void @pbrt_loopsubdiv_build(ptr %tet_v, i32 4, ptr %tet_i, i32 12, i32 2, ptr %ov, ptr %onv, ptr %oi, ptr %oni)
+  %lv_nv = load i32, ptr %onv, align 4
+  %lv_ni = load i32, ptr %oni, align 4
+  %ov_p = load ptr, ptr %ov, align 8
+  %oi_p = load ptr, ptr %oi, align 8
+  %kl0 = icmp eq i32 %lv_ni, 192
+  %kl1 = icmp sgt i32 %lv_nv, 10
+  call void @p6_check(i1 %kl0)
+  call void @p6_check(i1 %kl1)
+  ; Smooth normals must be unit length
+  %on_p = call ptr @pbrt_compute_smooth_normals(ptr %ov_p, i32 %lv_nv, ptr %oi_p, i32 %lv_ni)
+  %kn_ok = icmp ne ptr %on_p, null
+  call void @p6_check(i1 %kn_ok)
+  %n0_v = load %struct.Vec3f, ptr %on_p, align 4
+  %n0_len = call float @pbrt_vec3_len(%struct.Vec3f %n0_v)
+  %kn_u = call i1 @p6_near(float %n0_len, float 1.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kn_u)
+  call void @lml_free(ptr %on_p)
+  call void @lml_free(ptr %ov_p)
+  call void @lml_free(ptr %oi_p)
+
+  ; Empty mesh edge case (0 indices) and OOB vertex index must not crash
+  call void @pbrt_loopsubdiv_build(ptr %tet_v, i32 4, ptr %tet_i, i32 0, i32 2, ptr %ov, ptr %onv, ptr %oi, ptr %oni)
+  %e_ni = load i32, ptr %oni, align 4
+  %e_ov = load ptr, ptr %ov, align 8
+  %e_oi = load ptr, ptr %oi, align 8
+  %kl2 = icmp eq i32 %e_ni, 0
+  call void @p6_check(i1 %kl2)
+  call void @lml_free(ptr %e_ov)
+  call void @lml_free(ptr %e_oi)
+
+  store i32 99, ptr %tip2, align 4
+  call void @pbrt_loopsubdiv_build(ptr %tet_v, i32 4, ptr %tet_i, i32 12, i32 1, ptr %ov, ptr %onv, ptr %oi, ptr %oni)
+  %oob_ni = load i32, ptr %oni, align 4
+  %kl3 = icmp eq i32 %oob_ni, 0
+  call void @p6_check(i1 %kl3)
+
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 5: Subsurface (Burley + Presets), MeasuredBSDF, MixMaterial (amt=0/0.5/1)
+; ============================================================================
+
+define internal void @t_p6_mats() nounwind {
+entry:
+  %sa = alloca %struct.Vec3f, align 4
+  %ss = alloca %struct.Vec3f, align 4
+  %mats = alloca [5 x %struct.PbrtMaterial], align 8
+  %mtex = alloca %struct.PbrtTexture, align 8
+  call void @p6_begin(ptr @t_mats)
+
+  ; Measured SSS presets
+  %ok_sk = call i32 @pbrt_measured_sss_preset(ptr @s_skin1, ptr %sa, ptr %ss)
+  %no_uk = call i32 @pbrt_measured_sss_preset(ptr @s_unk, ptr %sa, ptr %ss)
+  %km0 = icmp eq i32 %ok_sk, 1
+  %km1 = icmp eq i32 %no_uk, 0
+  call void @p6_check(i1 %km0)
+  call void @p6_check(i1 %km1)
+  %sa_v = load %struct.Vec3f, ptr %sa, align 4
+  %sa_x = extractvalue %struct.Vec3f %sa_v, 0
+  %km2 = call i1 @p6_near(float %sa_x, float 0x3FA0624DE0000000, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %km2)
+
+  ; Burley s(0.8) = 1.05, R(r) > 0, sample_sr > 0
+  %bs08 = call float @pbrt_burley_s(float 0x3FE99999A0000000)
+  %kb0 = call i1 @p6_near(float %bs08, float 0x3FF0CCCCC0000000, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kb0)
+  %br = call float @pbrt_burley_eval_sr(float 0x3FE99999A0000000, float 0x3F847AE140000000, float 0x3F747AE140000000)
+  %bsr = call float @pbrt_burley_sample_sr(float 0x3F847AE140000000, float 0.5)
+  %kb1 = fcmp ogt float %br, 0.0
+  %kb2 = fcmp ogt float %bsr, 0.0
+  call void @p6_check(i1 %kb1)
+  call void @p6_check(i1 %kb2)
+
+  ; Setup materials[0..4]: 0=DiffRed, 1=DiffBlue, 2=Mix(0,1), 3=Subsurface, 4=Measured
+  %mszp = getelementptr [5 x %struct.PbrtMaterial], ptr null, i64 1
+  %msz = ptrtoint ptr %mszp to i64
+  call void @llvm.memset.p0.i64(ptr %mats, i8 0, i64 %msz, i1 false)
+
+  %m0 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 0
+  %m1 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 1
+  %m2 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 2
+  %m3 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 3
+  %m4 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 4
+
+  ; m0: diffuse red (0.8, 0.1, 0.1)
+  %m0_t0 = getelementptr %struct.PbrtMaterial, ptr %m0, i64 0, i32 1
+  %m0_c0 = getelementptr %struct.PbrtMaterial, ptr %m0, i64 0, i32 4
+  store i32 -1, ptr %m0_t0, align 4
+  %red = call %struct.Vec3f @pbrt_vec3_make(float 0x3FE99999A0000000, float 0x3FB99999A0000000, float 0x3FB99999A0000000)
+  store %struct.Vec3f %red, ptr %m0_c0, align 4
+
+  ; m1: diffuse blue (0.1, 0.1, 0.8)
+  %m1_t0 = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 1
+  %m1_c0 = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 4
+  store i32 -1, ptr %m1_t0, align 4
+  %blu = call %struct.Vec3f @pbrt_vec3_make(float 0x3FB99999A0000000, float 0x3FB99999A0000000, float 0x3FE99999A0000000)
+  store %struct.Vec3f %blu, ptr %m1_c0, align 4
+
+  ; m2: mix(m0, m1)
+  %m2_k = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 0
+  %m2_a = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 1
+  %m2_b = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 2
+  %m2_t = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 3
+  %m2_amt = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 7
+  store i32 9, ptr %m2_k, align 4
+  store i32 0, ptr %m2_a, align 4
+  store i32 1, ptr %m2_b, align 4
+  store i32 -1, ptr %m2_t, align 4
+  store float 0.5, ptr %m2_amt, align 4
+
+  ; m3: subsurface Skin1
+  %m3_k = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 0
+  %m3_c0 = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 4
+  %m3_c1 = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 5
+  %m3_r0 = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 7
+  %m3_r1 = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 8
+  %m3_et = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 9
+  store i32 10, ptr %m3_k, align 4
+  %ss_v = load %struct.Vec3f, ptr %ss, align 4
+  store %struct.Vec3f %sa_v, ptr %m3_c0, align 4
+  store %struct.Vec3f %ss_v, ptr %m3_c1, align 4
+  store float 0x3FB99999A0000000, ptr %m3_r0, align 4
+  store float 0x3FB99999A0000000, ptr %m3_r1, align 4
+  store float 0x3FF547AE20000000, ptr %m3_et, align 4
+
+  ; m4: measured
+  %mid_meas = call i32 @pbrt_measured_bsdf_load(ptr null)
+  %km_ld = icmp sge i32 %mid_meas, 0
+  call void @p6_check(i1 %km_ld)
+  %m4_k = getelementptr %struct.PbrtMaterial, ptr %m4, i64 0, i32 0
+  %m4_id = getelementptr %struct.PbrtMaterial, ptr %m4, i64 0, i32 1
+  store i32 11, ptr %m4_k, align 4
+  store i32 %mid_meas, ptr %m4_id, align 4
+
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %ns = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %dpdu = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %uv0 = insertvalue %struct.Vec2f undef, float 0.5, 0
+  %uv = insertvalue %struct.Vec2f %uv0, float 0.5, 1
+  %wo0 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.5, float 1.0)
+  %wo = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wo0)
+  %wi0 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float -0.5, float 1.0)
+  %wi = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wi0)
+
+  ; MixMaterial f/pdf/sample at amt=0.5 (verify MIS mixture consistency!) + amt=0.0/1.0
+  %fm_half = call <4 x float> @pbrt_bsdf_f_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %avg_mh = call float @pbrt_spec_avg(<4 x float> %fm_half)
+  %km3 = fcmp ogt float %avg_mh, 0.0
+  call void @p6_check(i1 %km3)
+  %smh = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0.25, %struct.Vec2f %uv, <4 x float> %lams)
+  %smh_f = extractvalue %struct.BSDFSample %smh, 0
+  %smh_wi = extractvalue %struct.BSDFSample %smh, 1
+  %smh_p = extractvalue %struct.BSDFSample %smh, 2
+  %chk_f = call <4 x float> @pbrt_bsdf_f_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %smh_wi, <4 x float> %lams)
+  %chk_p = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %smh_wi, <4 x float> %lams)
+  %smh_fa = call float @pbrt_spec_avg(<4 x float> %smh_f)
+  %chk_fa = call float @pbrt_spec_avg(<4 x float> %chk_f)
+  %km_mis0 = call i1 @p6_near(float %smh_fa, float %chk_fa, float 0x3F50624DE0000000)
+  %km_mis1 = call i1 @p6_near(float %smh_p, float %chk_p, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %km_mis0)
+  call void @p6_check(i1 %km_mis1)
+
+  store float 0.0, ptr %m2_amt, align 4
+  %sm0 = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0.0, %struct.Vec2f %uv, <4 x float> %lams)
+  %sm0_p = extractvalue %struct.BSDFSample %sm0, 2
+  %km4a = call i1 @p6_is_finite(float %sm0_p)
+  %km4b = fcmp ogt float %sm0_p, 0.0
+  call void @p6_check(i1 %km4a)
+  call void @p6_check(i1 %km4b)
+
+  store float 1.0, ptr %m2_amt, align 4
+  %sm1 = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0x3FEFFFFFE0000000, %struct.Vec2f %uv, <4 x float> %lams)
+  %sm1_p = extractvalue %struct.BSDFSample %sm1, 2
+  %km5a = call i1 @p6_is_finite(float %sm1_p)
+  %km5b = fcmp ogt float %sm1_p, 0.0
+  call void @p6_check(i1 %km5a)
+  call void @p6_check(i1 %km5b)
+
+  ; Subsurface BSDF f/pdf/sample
+  %fs_v = call <4 x float> @pbrt_bsdf_f_ex(ptr %mats, i32 3, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %ps_v = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 3, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %ss_s = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 3, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0.5, %struct.Vec2f %uv, <4 x float> %lams)
+  %avg_fs = call float @pbrt_spec_avg(<4 x float> %fs_v)
+  %sp_ss = extractvalue %struct.BSDFSample %ss_s, 2
+  %ks0 = fcmp ogt float %avg_fs, 0.0
+  %ks1 = fcmp ogt float %ps_v, 0.0
+  %ks2 = fcmp ogt float %sp_ss, 0.0
+  call void @p6_check(i1 %ks0)
+  call void @p6_check(i1 %ks1)
+  call void @p6_check(i1 %ks2)
+  ; Smooth Subsurface at grazing wo=(1,0,0) must not produce Inf/NaN
+  store float 0.0, ptr %m3_r0, align 4
+  store float 0.0, ptr %m3_r1, align 4
+  %wo_gz = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %ss_gz = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 3, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo_gz, float 0.0, %struct.Vec2f %uv, <4 x float> %lams)
+  %ss_gz_f = extractvalue %struct.BSDFSample %ss_gz, 0
+  %ss_gz_a = call float @pbrt_spec_avg(<4 x float> %ss_gz_f)
+  %ks_gz = call i1 @p6_is_finite(float %ss_gz_a)
+  call void @p6_check(i1 %ks_gz)
+
+  ; Measured BSDF f/pdf/sample
+  %fms_v = call <4 x float> @pbrt_bsdf_f_ex(ptr %mats, i32 4, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %pms_v = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 4, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %sms_s = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 4, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0.5, %struct.Vec2f %uv, <4 x float> %lams)
+  %avg_fms = call float @pbrt_spec_avg(<4 x float> %fms_v)
+  %sp_ms = extractvalue %struct.BSDFSample %sms_s, 2
+  %kms0 = fcmp ogt float %avg_fms, 0.0
+  %kms1 = fcmp ogt float %pms_v, 0.0
+  %kms2 = fcmp ogt float %sp_ms, 0.0
+  call void @p6_check(i1 %kms0)
+  call void @p6_check(i1 %kms1)
+  call void @p6_check(i1 %kms2)
+
+  ; Regression (D3-H10 & D3-C8): Textured MixMaterial MIS PDF consistency + cyclic MixMaterial depth guard
+  %tszp_m = getelementptr %struct.PbrtTexture, ptr null, i64 1
+  %tsz_m = ptrtoint ptr %tszp_m to i64
+  call void @llvm.memset.p0.i64(ptr %mtex, i8 0, i64 %tsz_m, i1 false)
+  %mt_c = getelementptr %struct.PbrtTexture, ptr %mtex, i64 0, i32 2
+  %v_amt = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float 0.25, float 0.25)
+  store %struct.Vec3f %v_amt, ptr %mt_c, align 4 ; Constant texture = 0.25
+  store float 0x3FB99999A0000000, ptr %m3_r0, align 4 ; restore glossy roughness on m3
+  store float 0x3FB99999A0000000, ptr %m3_r1, align 4
+  store i32 0, ptr %m2_a, align 4 ; diffuse
+  store i32 3, ptr %m2_b, align 4 ; glossy subsurface (different PDF!)
+  store i32 0, ptr %m2_t, align 4 ; amount texture = tex 0 (0.25)
+  store float 0.875, ptr %m2_amt, align 4 ; scalar amt intentionally disagrees (0.875)
+  %smt = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 2, ptr %mtex, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0.5, %struct.Vec2f %uv, <4 x float> %lams)
+  %smt_wi = extractvalue %struct.BSDFSample %smt, 1
+  %smt_p = extractvalue %struct.BSDFSample %smt, 2
+  %chk_tp = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 2, ptr %mtex, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %smt_wi, <4 x float> %lams)
+  %ktm_ok = call i1 @p6_near(float %smt_p, float %chk_tp, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %ktm_ok)
+
+  ; Cyclic MixMaterial (m2 -> mix(m2, m2)): must terminate cleanly with 0 (no stack overflow!)
+  store i32 2, ptr %m2_a, align 4
+  store i32 2, ptr %m2_b, align 4
+  store i32 -1, ptr %m2_t, align 4
+  store float 0.5, ptr %m2_amt, align 4
+  %fcyc = call <4 x float> @pbrt_bsdf_f_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %pcyc = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams)
+  %scyc = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0.5, %struct.Vec2f %uv, <4 x float> %lams)
+  %fcyc_a = call float @pbrt_spec_avg(<4 x float> %fcyc)
+  %scyc_p = extractvalue %struct.BSDFSample %scyc, 2
+  %kcy0 = fcmp oeq float %fcyc_a, 0.0
+  %kcy1 = fcmp oeq float %pcyc, 0.0
+  %kcy2 = fcmp oeq float %scyc_p, 0.0
+  call void @p6_check(i1 %kcy0)
+  call void @p6_check(i1 %kcy1)
+  call void @p6_check(i1 %kcy2)
+
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 6: All 10 Procedural Textures (kinds 2..11) + Ptex (kind 12)
+; ============================================================================
+
+define internal void @t_p6_tex() nounwind {
+entry:
+  %texs = alloca [12 x %struct.PbrtTexture], align 8
+  %pdata = alloca [10 x %struct.PbrtProcTexData], align 4
+  %ptex = alloca %struct.PbrtPtex, align 8
+  %dm_mat = alloca %struct.PbrtMaterial, align 8
+  call void @p6_begin(ptr @t_tex)
+
+  %tszp = getelementptr [12 x %struct.PbrtTexture], ptr null, i64 1
+  %tsz = ptrtoint ptr %tszp to i64
+  call void @llvm.memset.p0.i64(ptr %texs, i8 0, i64 %tsz, i1 false)
+  %pdszp = getelementptr [10 x %struct.PbrtProcTexData], ptr null, i64 1
+  %pdsz = ptrtoint ptr %pdszp to i64
+  call void @llvm.memset.p0.i64(ptr %pdata, i8 0, i64 %pdsz, i1 false)
+
+  %c00 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %c11 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
+  %cred = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %cblu = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %up = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
+
+  ; Init texs[0..9] as kinds 2..11 with uscale=1, vscale=1 and pdata[0..9]
+  br label %init_t
+init_t:
+  %ti = phi i32 [ 0, %entry ], [ %ti1, %init_t ]
+  %ti64 = sext i32 %ti to i64
+  %tp = getelementptr [12 x %struct.PbrtTexture], ptr %texs, i64 0, i64 %ti64
+  %dp = getelementptr [10 x %struct.PbrtProcTexData], ptr %pdata, i64 0, i64 %ti64
+  %tk = add i32 %ti, 2
+  %tkp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 0
+  %tusp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 3
+  %tvsp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 4
+  %texp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 8
+  store i32 %tk, ptr %tkp, align 4
+  store float 1.0, ptr %tusp, align 4
+  store float 1.0, ptr %tvsp, align 4
+  store ptr %dp, ptr %texp, align 8
+  %d0 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 0
+  %d1 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 1
+  %d2 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 2
+  %d3 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 3
+  %d4 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 4
+  %d5 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 5
+  %d6 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 6
+  %d7 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 7
+  %d8 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 8
+  %d9 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 9
+  %d10 = getelementptr %struct.PbrtProcTexData, ptr %dp, i64 0, i32 10
+  store i32 -1, ptr %d0, align 4
+  store i32 -1, ptr %d1, align 4
+  store i32 -1, ptr %d2, align 4
+  store i32 4, ptr %d3, align 4
+  store %struct.Vec3f %cred, ptr %d4, align 4
+  store %struct.Vec3f %cblu, ptr %d5, align 4
+  store %struct.Vec3f %up, ptr %d6, align 4
+  store %struct.Vec3f %c11, ptr %d7, align 4
+  store float 0.5, ptr %d8, align 4
+  store float 1.0, ptr %d9, align 4
+  store float 0x3FC99999A0000000, ptr %d10, align 4
+  %ti1 = add i32 %ti, 1
+  %tmore = icmp slt i32 %ti1, 10
+  br i1 %tmore, label %init_t, label %setup_spec
+
+setup_spec:
+  ; texs[0]=Bilerp: v00=0, v01=0, v10=1, v11=1 -> at uv=(0.5,0.5) expect (0.5,0.5,0.5)
+  %b_d = getelementptr [10 x %struct.PbrtProcTexData], ptr %pdata, i64 0, i64 0
+  %b_4 = getelementptr %struct.PbrtProcTexData, ptr %b_d, i64 0, i32 4
+  %b_5 = getelementptr %struct.PbrtProcTexData, ptr %b_d, i64 0, i32 5
+  %b_6 = getelementptr %struct.PbrtProcTexData, ptr %b_d, i64 0, i32 6
+  %b_7 = getelementptr %struct.PbrtProcTexData, ptr %b_d, i64 0, i32 7
+  store %struct.Vec3f %c00, ptr %b_4, align 4
+  store %struct.Vec3f %c00, ptr %b_5, align 4
+  store %struct.Vec3f %c11, ptr %b_6, align 4
+  store %struct.Vec3f %c11, ptr %b_7, align 4
+  ; texs[1]=Checkerboard 2D (dim=2)
+  %c_d3 = getelementptr [10 x %struct.PbrtProcTexData], ptr %pdata, i64 0, i64 1, i32 3
+  store i32 2, ptr %c_d3, align 4
+  ; texs[2]=Scale: c0=(0.5,0.5,0.5), c1=(0.5,1,0.5) -> (0.25,0.5,0.25)
+  %s_c0 = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 0.5)
+  %s_c1 = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 1.0, float 0.5)
+  %s_4 = getelementptr [10 x %struct.PbrtProcTexData], ptr %pdata, i64 0, i64 2, i32 4
+  %s_5 = getelementptr [10 x %struct.PbrtProcTexData], ptr %pdata, i64 0, i64 2, i32 5
+  store %struct.Vec3f %s_c0, ptr %s_4, align 4
+  store %struct.Vec3f %s_c1, ptr %s_5, align 4
+
+  %p3 = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float 0.5, float 0.75)
+  %uv_a0 = insertvalue %struct.Vec2f undef, float 0.5, 0
+  %uv_a = insertvalue %struct.Vec2f %uv_a0, float 0.5, 1
+  %uv_b0 = insertvalue %struct.Vec2f undef, float 1.25, 0
+  %uv_b = insertvalue %struct.Vec2f %uv_b0, float 0.25, 1
+
+  ; Check Bilerp
+  %rbil = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 0, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
+  %rbil_x = extractvalue %struct.Vec3f %rbil, 0
+  %kt0 = call i1 @p6_near(float %rbil_x, float 0.5, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kt0)
+
+  ; Check Checkerboard 2D parity: (0.5,0.5) -> even -> red; (1.25,0.25) -> odd -> blue
+  %rck0 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 1, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
+  %rck1 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 1, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_b)
+  %rck0_r = extractvalue %struct.Vec3f %rck0, 0
+  %rck1_b = extractvalue %struct.Vec3f %rck1, 2
+  %kt1 = call i1 @p6_near(float %rck0_r, float 1.0, float 0x3F50624DE0000000)
+  %kt2 = call i1 @p6_near(float %rck1_b, float 1.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kt1)
+  call void @p6_check(i1 %kt2)
+
+  ; Check Scale
+  %rscl = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 2, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
+  %rscl_x = extractvalue %struct.Vec3f %rscl, 0
+  %rscl_y = extractvalue %struct.Vec3f %rscl, 1
+  %kt3a = call i1 @p6_near(float %rscl_x, float 0.25, float 0x3F50624DE0000000)
+  %kt3b = call i1 @p6_near(float %rscl_y, float 0.5, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kt3a)
+  call void @p6_check(i1 %kt3b)
+
+  ; Check Mix (red/blue @ 0.5 -> (0.5, 0, 0.5))
+  %rmix = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 3, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
+  %rmix_x = extractvalue %struct.Vec3f %rmix, 0
+  %rmix_z = extractvalue %struct.Vec3f %rmix, 2
+  %kt4a = call i1 @p6_near(float %rmix_x, float 0.5, float 0x3F50624DE0000000)
+  %kt4b = call i1 @p6_near(float %rmix_z, float 0.5, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kt4a)
+  call void @p6_check(i1 %kt4b)
+
+  ; Check Fbm(4), Wrinkled(5), Windy(6), Marble(7), Dots(8), DirectionMix(9) all finite
+  br label %chk_rest
+chk_rest:
+  %ri = phi i32 [ 4, %setup_spec ], [ %ri1, %chk_rest ]
+  %rv = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 %ri, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
+  %rvx = extractvalue %struct.Vec3f %rv, 0
+  %rvy = extractvalue %struct.Vec3f %rv, 1
+  %rvz = extractvalue %struct.Vec3f %rv, 2
+  %kf0 = call i1 @p6_is_finite(float %rvx)
+  %kf1 = call i1 @p6_is_finite(float %rvy)
+  %kf2 = call i1 @p6_is_finite(float %rvz)
+  call void @p6_check(i1 %kf0)
+  call void @p6_check(i1 %kf1)
+  call void @p6_check(i1 %kf2)
+  %ri1 = add i32 %ri, 1
+  %rmore = icmp slt i32 %ri1, 10
+  br i1 %rmore, label %chk_rest, label %chk_dirmix
+
+chk_dirmix:
+  ; DirectionMix: n=(0,1,0) aligns with dir=(0,1,0) -> tex1 (red); n=(1,0,0) perp -> tex2 (blue)
+  %side = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %rdm0 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 9, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
+  %rdm1 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 9, %struct.Vec3f %p3, %struct.Vec3f %side, %struct.Vec2f %uv_a)
+  %dm0_r = extractvalue %struct.Vec3f %rdm0, 0
+  %dm1_b = extractvalue %struct.Vec3f %rdm1, 2
+  %kdm0 = call i1 @p6_near(float %dm0_r, float 1.0, float 0x3F50624DE0000000)
+  %kdm1 = call i1 @p6_near(float %dm1_b, float 1.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kdm0)
+  call void @p6_check(i1 %kdm1)
+
+  ; Verify DirectionMix through @pbrt_bsdf_f_ex uses real %ns (not synthetic (0,0,1))!
+  %dmszp = getelementptr %struct.PbrtMaterial, ptr null, i64 1
+  %dmsz = ptrtoint ptr %dmszp to i64
+  call void @llvm.memset.p0.i64(ptr %dm_mat, i8 0, i64 %dmsz, i1 false)
+  %dm_t0 = getelementptr %struct.PbrtMaterial, ptr %dm_mat, i64 0, i32 1
+  store i32 9, ptr %dm_t0, align 4
+  %dp_z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %lams_r = insertelement <4 x float> <float 650.0, float 650.0, float 650.0, float 650.0>, float 650.0, i32 0
+  %f_dm_up = call <4 x float> @pbrt_bsdf_f_ex(ptr %dm_mat, i32 0, ptr %texs, %struct.Vec3f %up, %struct.Vec3f %dp_z, %struct.Vec2f %uv_a, %struct.Vec3f %up, %struct.Vec3f %up, <4 x float> %lams_r)
+  %f_dm_sd = call <4 x float> @pbrt_bsdf_f_ex(ptr %dm_mat, i32 0, ptr %texs, %struct.Vec3f %side, %struct.Vec3f %dp_z, %struct.Vec2f %uv_a, %struct.Vec3f %side, %struct.Vec3f %side, <4 x float> %lams_r)
+  %a_dm_up = call float @pbrt_spec_avg(<4 x float> %f_dm_up)
+  %a_dm_sd = call float @pbrt_spec_avg(<4 x float> %f_dm_sd)
+  %kdm_bsdf = fcmp ogt float %a_dm_up, %a_dm_sd
+  call void @p6_check(i1 %kdm_bsdf)
+
+  ; Ptex (kind=12) on real test.ptx
+  %pt_ok = call i32 @pbrt_ptex_open(ptr @p_ptx, ptr %ptex)
+  %kpt0 = icmp ne i32 %pt_ok, 0
+  call void @p6_check(i1 %kpt0)
+  %t10 = getelementptr [12 x %struct.PbrtTexture], ptr %texs, i64 0, i64 10
+  %t10_k = getelementptr %struct.PbrtTexture, ptr %t10, i64 0, i32 0
+  %t10_us = getelementptr %struct.PbrtTexture, ptr %t10, i64 0, i32 3
+  %t10_vs = getelementptr %struct.PbrtTexture, ptr %t10, i64 0, i32 4
+  %t10_ex = getelementptr %struct.PbrtTexture, ptr %t10, i64 0, i32 8
+  store i32 12, ptr %t10_k, align 4
+  store float 1.0, ptr %t10_us, align 4
+  store float 1.0, ptr %t10_vs, align 4
+  store ptr %ptex, ptr %t10_ex, align 8
+  %p_f0 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %rpt = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 10, %struct.Vec3f %p_f0, %struct.Vec3f %up, %struct.Vec2f %uv_a)
+  %ptr_x = extractvalue %struct.Vec3f %rpt, 0
+  %ptr_y = extractvalue %struct.Vec3f %rpt, 1
+  %ptr_z = extractvalue %struct.Vec3f %rpt, 2
+  %ps0 = fadd float %ptr_x, %ptr_y
+  %psum = fadd float %ps0, %ptr_z
+  %kpt1 = fcmp ogt float %psum, 0.0
+  call void @p6_check(i1 %kpt1)
+  call void @pbrt_ptex_free(ptr %ptex)
+
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 7: RealisticCamera & Projection / Goniometric / PortalImageInfinite
+; ============================================================================
+
+define internal void @t_p6_cam_lights() nounwind {
+entry:
+  %cam = alloca %struct.PbrtCamera, align 16
+  %xf = alloca %struct.Transform, align 16
+  %pdf_p = alloca float, align 4
+  %pdf_d = alloca float, align 4
+  %img = alloca %struct.PbrtImage, align 8
+  %lt = alloca %struct.PbrtLight, align 16
+  call void @p6_begin(ptr @t_camlt)
+
+  ; Write synthetic .dat lens file & load RealisticCamera
+  %wl_ok = call i32 @pbrt_write_entire_file(ptr @s_lens_path, ptr @s_lens_txt, i64 62)
+  %kwl = icmp ne i32 %wl_ok, 0
+  call void @p6_check(i1 %kwl)
+  %lid = call i32 @pbrt_realistic_lens_load(ptr @s_lens_path, float 10.0, float 10.0)
+  %klid = icmp sge i32 %lid, 0
+  call void @p6_check(i1 %klid)
+  ; FocusThickLens must shift rear_z farther when focusing closer (1.0m vs 10.0m; f=0.15m -> 4f=0.6m)
+  %lid_near = call i32 @pbrt_realistic_lens_load(ptr @s_lens_path, float 10.0, float 1.0)
+  %rz_far = call float @pbrt_realistic_lens_rear_z(i32 %lid)
+  %rz_near = call float @pbrt_realistic_lens_rear_z(i32 %lid_near)
+  %krz = fcmp ogt float %rz_near, %rz_far
+  call void @p6_check(i1 %krz)
+
+  call void @pbrt_xform_identity(ptr %xf)
+  %ck_real = add i32 %lid, 3
+  call void @pbrt_camera_init(ptr %cam, i32 %ck_real, ptr %xf, float 45.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  %pf0 = insertvalue %struct.Vec2f undef, float 32.0, 0
+  %pf = insertvalue %struct.Vec2f %pf0, float 32.0, 1
+  %ul0 = insertvalue %struct.Vec2f undef, float 0.5, 0
+  %ul = insertvalue %struct.Vec2f %ul0, float 0.5, 1
+  %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ul, float 0.0)
+  %rdz = extractvalue %struct.Ray %ray, 1, 2
+  %kr0 = fcmp ogt float %rdz, 0.5
+  call void @p6_check(i1 %kr0)
+
+  ; SphericalCamera: EqualArea (fov=0) and EquiRectangular (fov=-1) with pbrt-v4 Y/Z swap
+  call void @pbrt_camera_init(ptr %cam, i32 2, ptr %xf, float 0.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  %ray_eqa = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ul, float 0.0)
+  %eqa_d = extractvalue %struct.Ray %ray_eqa, 1
+  %eqa_l = call float @pbrt_vec3_len(%struct.Vec3f %eqa_d)
+  %ksph0 = call i1 @p6_near(float %eqa_l, float 1.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %ksph0)
+  call void @pbrt_camera_init(ptr %cam, i32 2, ptr %xf, float -1.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  %pf_top0 = insertvalue %struct.Vec2f undef, float 16.0, 0
+  %pf_top = insertvalue %struct.Vec2f %pf_top0, float 0.0, 1
+  %ray_eqr = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf_top, %struct.Vec2f %ul, float 0.0)
+  %eqr_dy = extractvalue %struct.Ray %ray_eqr, 1, 1
+  %ksph1 = call i1 @p6_near(float %eqr_dy, float 1.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %ksph1)
+
+  ; Camera SampleWi & PDF_We on Perspective camera
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 45.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  %pt_in = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 3.0)
+  %cwi = call %struct.RealisticCameraWiSample @pbrt_realistic_camera_sample_wi(ptr %cam, %struct.Vec3f %pt_in, %struct.Vec2f %ul)
+  %c_val = extractvalue %struct.RealisticCameraWiSample %cwi, 5
+  %c_we = extractvalue %struct.RealisticCameraWiSample %cwi, 0
+  %c_pdf = extractvalue %struct.RealisticCameraWiSample %cwi, 2
+  %kc0 = icmp eq i32 %c_val, 1
+  %kc1 = fcmp ogt float %c_we, 0.0
+  %kc2 = fcmp ogt float %c_pdf, 0.0
+  call void @p6_check(i1 %kc0)
+  call void @p6_check(i1 %kc1)
+  call void @p6_check(i1 %kc2)
+  %fwd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  call void @pbrt_realistic_camera_pdf_we(ptr %cam, %struct.Vec3f %fwd, ptr %pdf_p, ptr %pdf_d)
+  %pd_v = load float, ptr %pdf_d, align 4
+  %kc3 = fcmp ogt float %pd_v, 0.0
+  call void @p6_check(i1 %kc3)
+
+  ; Build constant 4x4 bright image for Projection / Goniometric / Portal lights
+  %im_ok = call i32 @lml_img_init(ptr %img, i32 4, i32 4, i32 3, i32 2, i32 0)
+  br label %im_y
+im_y:
+  %iy = phi i32 [ 0, %entry ], [ %iy1, %im_yn ]
+  %iyd = icmp sge i32 %iy, 4
+  br i1 %iyd, label %test_lights, label %im_x
+im_x:
+  %ix = phi i32 [ 0, %im_y ], [ %ix1, %im_x ]
+  call void @lml_img_set_channel(ptr %img, i32 %ix, i32 %iy, i32 0, float 2.0)
+  call void @lml_img_set_channel(ptr %img, i32 %ix, i32 %iy, i32 1, float 1.5)
+  call void @lml_img_set_channel(ptr %img, i32 %ix, i32 %iy, i32 2, float 1.0)
+  %ix1 = add i32 %ix, 1
+  %ixm = icmp slt i32 %ix1, 4
+  br i1 %ixm, label %im_x, label %im_yn
+im_yn:
+  %iy1 = add i32 %iy, 1
+  br label %im_y
+
+test_lights:
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %lszp = getelementptr %struct.PbrtLight, ptr null, i64 1
+  %lsz = ptrtoint ptr %lszp to i64
+  %bmin = call %struct.Vec3f @pbrt_vec3_make(float -10.0, float -10.0, float -10.0)
+  %bmax = call %struct.Vec3f @pbrt_vec3_make(float 10.0, float 10.0, float 10.0)
+  %wb0 = insertvalue %struct.Bounds3f undef, %struct.Vec3f %bmin, 0
+  %wb = insertvalue %struct.Bounds3f %wb0, %struct.Vec3f %bmax, 1
+  %zero = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %one = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
+  %n_z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+
+  ; 1. Projection light (kind=6) at origin pointing +z
+  call void @llvm.memset.p0.i64(ptr %lt, i8 0, i64 %lsz, i1 false)
+  %lf0 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 0
+  %lf1 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 1
+  %lf2 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 2
+  %lf3 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 3
+  %lf4 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 4
+  %lf6 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 6
+  %lf7 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 7
+  %lf11 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 11
+  %lf13 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 13
+  store i32 6, ptr %lf0, align 4
+  call void @pbrt_xform_identity(ptr %lf1)
+  store %struct.Vec3f %one, ptr %lf2, align 4
+  store float 1.0, ptr %lf3, align 4
+  store %struct.Vec3f %zero, ptr %lf4, align 4
+  store float 1.0, ptr %lf6, align 4
+  store float 1.0, ptr %lf7, align 4
+  store ptr %img, ptr %lf11, align 8
+  call void @pbrt_light_preprocess(ptr %lt, ptr null, %struct.Bounds3f %wb)
+  %ref_in = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float 0.25, float 2.0)
+  %sp_in = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %ref_in, %struct.Vec3f %n_z, %struct.Vec2f %ul, float 0.5, <4 x float> %lams, i32 0)
+  %v_pin = extractvalue %struct.LightLiSample %sp_in, 5
+  %L_pin = extractvalue %struct.LightLiSample %sp_in, 0
+  %avg_pin = call float @pbrt_spec_avg(<4 x float> %L_pin)
+  %kpr0 = icmp eq i32 %v_pin, 1
+  %kpr1 = fcmp ogt float %avg_pin, 0.0
+  call void @p6_check(i1 %kpr0)
+  call void @p6_check(i1 %kpr1)
+  ; Behind projection light (z = -2) must fail
+  %ref_bk = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -2.0)
+  %sp_bk = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %ref_bk, %struct.Vec3f %fwd, %struct.Vec2f %ul, float 0.5, <4 x float> %lams, i32 0)
+  %v_pbk = extractvalue %struct.LightLiSample %sp_bk, 5
+  %kpr2 = icmp eq i32 %v_pbk, 0
+  call void @p6_check(i1 %kpr2)
+
+  ; 2. Goniometric light (kind=7): verify RGB average (2.0+1.5+1.0)/3 = 1.5 vs null-img baseline (NOT ch0=2.0)
+  store i32 7, ptr %lf0, align 4
+  call void @pbrt_light_preprocess(ptr %lt, ptr null, %struct.Bounds3f %wb)
+  %ref_g = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 2.0)
+  %sg = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %ref_g, %struct.Vec3f %n_z, %struct.Vec2f %ul, float 0.5, <4 x float> %lams, i32 0)
+  %v_gn = extractvalue %struct.LightLiSample %sg, 5
+  %L_gn = extractvalue %struct.LightLiSample %sg, 0
+  %avg_gn = call float @pbrt_spec_avg(<4 x float> %L_gn)
+  store ptr null, ptr %lf11, align 8
+  %sg0 = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %ref_g, %struct.Vec3f %n_z, %struct.Vec2f %ul, float 0.5, <4 x float> %lams, i32 0)
+  store ptr %img, ptr %lf11, align 8
+  %L_gn0 = extractvalue %struct.LightLiSample %sg0, 0
+  %avg_gn0 = call float @pbrt_spec_avg(<4 x float> %L_gn0)
+  %gn_rat = fdiv float %avg_gn, %avg_gn0
+  %kgn0 = icmp eq i32 %v_gn, 1
+  %kgn1 = call i1 @p6_near(float %gn_rat, float 1.5, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %kgn0)
+  call void @p6_check(i1 %kgn1)
+
+  ; 3. PortalImageInfinite (kind=8): portal quad at z=4, x,y in [-1,1], portalFrame.z = Cross(p3-p0, p1-p0) = (0,0,+1)
+  %ptl = call ptr @lml_alloc_zero(i64 48)
+  %pq0 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float -1.0, float 4.0)
+  %pq1 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 1.0, float 4.0)
+  %pq2 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 4.0)
+  %pq3 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float -1.0, float 4.0)
+  %pp1 = getelementptr %struct.Vec3f, ptr %ptl, i64 1
+  %pp2 = getelementptr %struct.Vec3f, ptr %ptl, i64 2
+  %pp3 = getelementptr %struct.Vec3f, ptr %ptl, i64 3
+  store %struct.Vec3f %pq0, ptr %ptl, align 4
+  store %struct.Vec3f %pq1, ptr %pp1, align 4
+  store %struct.Vec3f %pq2, ptr %pp2, align 4
+  store %struct.Vec3f %pq3, ptr %pp3, align 4
+  store i32 8, ptr %lf0, align 4
+  store ptr %ptl, ptr %lf13, align 8
+  call void @pbrt_light_preprocess(ptr %lt, ptr null, %struct.Bounds3f %wb)
+  %spt = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec2f %ul, float 0.5, <4 x float> %lams, i32 0)
+  %v_pt = extractvalue %struct.LightLiSample %spt, 5
+  %wi_pt = extractvalue %struct.LightLiSample %spt, 1
+  %pdf_pt = extractvalue %struct.LightLiSample %spt, 2
+  %pdf_chk = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %wi_pt, i32 0)
+  %le_pt = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %wi_pt, <4 x float> %lams)
+  %avg_le = call float @pbrt_spec_avg(<4 x float> %le_pt)
+  ; Ray missing portal quad must return 0 Le, and ray from behind portal (z=8) must return 0 Le
+  %miss_d = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.125)
+  %le_miss = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %miss_d, <4 x float> %lams)
+  %avg_lem = call float @pbrt_spec_avg(<4 x float> %le_miss)
+  %bk_o = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 8.0)
+  %bk_d = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %le_bk = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %bk_o, %struct.Vec3f %bk_d, <4 x float> %lams)
+  %avg_lebk = call float @pbrt_spec_avg(<4 x float> %le_bk)
+  ; Zero-direction ray must return 0 Le (vignetted RealisticCamera guard)
+  %le_z = call <4 x float> @pbrt_light_le(ptr %lt, %struct.Vec3f %zero, <4 x float> %lams)
+  %avg_lez = call float @pbrt_spec_avg(<4 x float> %le_z)
+  %kpt0 = icmp eq i32 %v_pt, 1
+  %kpt1 = fcmp ogt float %pdf_pt, 0.0
+  %kpt2 = call i1 @p6_near(float %pdf_chk, float %pdf_pt, float 0x3F50624DE0000000)
+  %kpt3 = fcmp ogt float %avg_le, 0.0
+  %kpt4 = fcmp oeq float %avg_lez, 0.0
+  %kpt5 = fcmp oeq float %avg_lem, 0.0
+  %kpt6 = fcmp oeq float %avg_lebk, 0.0
+  call void @p6_check(i1 %kpt0)
+  call void @p6_check(i1 %kpt1)
+  call void @p6_check(i1 %kpt2)
+  call void @p6_check(i1 %kpt3)
+  call void @p6_check(i1 %kpt4)
+  call void @p6_check(i1 %kpt5)
+  call void @p6_check(i1 %kpt6)
+
+  call void @pbrt_light_free(ptr %lt)
+  call void @lml_img_free(ptr %img)
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 8: NanoVDBMedium (synthetic .nvdb grid + majorant + sample_point + DDA)
+; ============================================================================
+
+define internal void @p6_write_test_nvdb(ptr %path) nounwind {
+entry:
+  ; Build minimal valid 307296-byte FogVolume Float NanoVDB grid with 8x8x8 leaf (density = 2.0)
+  ; wrapped in single-grid uncompressed NanoVDB file (16 + 184 + 307296 = 307496 bytes)
+  %fbuf = call ptr @lml_alloc_zero(i64 307496)
+  ; Segment header
+  store i64 3477417000310825294, ptr %fbuf, align 1 ; "NanoVDB0"
+  %pver = getelementptr i8, ptr %fbuf, i64 8
+  %pgc = getelementptr i8, ptr %fbuf, i64 12
+  %pcd = getelementptr i8, ptr %fbuf, i64 14
+  store i32 67111939, ptr %pver, align 1
+  store i16 1, ptr %pgc, align 1
+  store i16 0, ptr %pcd, align 1
+
+  ; GridMeta ("density", len 8 with NUL) at offset 16 (184 bytes -> ends at 200)
+  %m1 = getelementptr i8, ptr %fbuf, i64 16
+  %m1_fs = getelementptr i8, ptr %fbuf, i64 24
+  %m1_nk = getelementptr i8, ptr %fbuf, i64 32
+  %m1_ns = getelementptr i8, ptr %fbuf, i64 152
+  %m1_nm = getelementptr i8, ptr %fbuf, i64 192
+  %kh = call i64 @pbrt_nanovdb_string_hash(ptr @s_density)
+  store i64 307296, ptr %m1, align 1
+  store i64 307296, ptr %m1_fs, align 1
+  store i64 %kh, ptr %m1_nk, align 1
+  store i32 8, ptr %m1_ns, align 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %m1_nm, ptr @s_density, i64 8, i1 false)
+
+  ; Grid payload starts at offset 200
+  %b = getelementptr i8, ptr %fbuf, i64 200
+  store i64 3477417000310825294, ptr %b, align 1
+  %p28 = getelementptr i8, ptr %b, i64 28
+  %p32 = getelementptr i8, ptr %b, i64 32
+  store i32 1, ptr %p28, align 1
+  store i64 307296, ptr %p32, align 1
+
+  ; Map: invMat = diag(8,8,8), vecF = (0,0,0) -> world [0,1]^3 maps to index [0,8]^3
+  %im0 = getelementptr i8, ptr %b, i64 332
+  %im4 = getelementptr i8, ptr %b, i64 348
+  %im8 = getelementptr i8, ptr %b, i64 364
+  store float 8.0, ptr %im0, align 1
+  store float 8.0, ptr %im4, align 1
+  store float 8.0, ptr %im8, align 1
+
+  ; WorldBBox: min=(0,0,0), max=(1,1,1)
+  %wb3 = getelementptr i8, ptr %b, i64 584
+  %wb4 = getelementptr i8, ptr %b, i64 592
+  %wb5 = getelementptr i8, ptr %b, i64 600
+  store double 1.0, ptr %wb3, align 1
+  store double 1.0, ptr %wb4, align 1
+  store double 1.0, ptr %wb5, align 1
+
+  %pgc2 = getelementptr i8, ptr %b, i64 632
+  %pgt2 = getelementptr i8, ptr %b, i64 636
+  store i32 2, ptr %pgc2, align 1 ; FogVolume
+  store i32 1, ptr %pgt2, align 1 ; Float
+
+  ; TreeData at 672
+  %prr = getelementptr i8, ptr %b, i64 696
+  %pav = getelementptr i8, ptr %b, i64 728
+  store i64 64, ptr %prr, align 1
+  store i64 512, ptr %pav, align 1
+
+  ; RootData at 736: indexBBox=(0,0,0)..(7,7,7), tableSize=1, bg=0.0, min=0.0, max=2.0
+  %rb3 = getelementptr i8, ptr %b, i64 748
+  %rb4 = getelementptr i8, ptr %b, i64 752
+  %rb5 = getelementptr i8, ptr %b, i64 756
+  %rts = getelementptr i8, ptr %b, i64 760
+  %rmx = getelementptr i8, ptr %b, i64 772
+  store i32 7, ptr %rb3, align 1
+  store i32 7, ptr %rb4, align 1
+  store i32 7, ptr %rb5, align 1
+  store i32 1, ptr %rts, align 1
+  store float 2.0, ptr %rmx, align 1
+
+  ; Root tile 0 at 800 -> Upper at 896 (child = 160)
+  %t0_ch = getelementptr i8, ptr %b, i64 808
+  store i64 160, ptr %t0_ch, align 1
+
+  ; Upper at 896 -> Lower at 271296
+  %um0 = getelementptr i8, ptr %b, i64 5024
+  %ut0 = getelementptr i8, ptr %b, i64 9152
+  store i64 1, ptr %um0, align 1
+  store i64 270400, ptr %ut0, align 1
+
+  ; Lower at 271296 -> Leaf at 305152
+  %lm0 = getelementptr i8, ptr %b, i64 271840
+  %lt0 = getelementptr i8, ptr %b, i64 272384
+  store i64 1, ptr %lm0, align 1
+  store i64 33856, ptr %lt0, align 1
+
+  ; Fill all 512 leaf voxels at 305248 with density = 2.0
+  br label %l_loop
+l_loop:
+  %vi = phi i64 [ 0, %entry ], [ %vi1, %l_loop ]
+  %bo = shl i64 %vi, 2
+  %off = add i64 305248, %bo
+  %vp = getelementptr i8, ptr %b, i64 %off
+  store float 2.0, ptr %vp, align 1
+  %vi1 = add i64 %vi, 1
+  %more = icmp slt i64 %vi1, 512
+  br i1 %more, label %l_loop, label %wr
+
+wr:
+  %ok = call i32 @pbrt_write_entire_file(ptr %path, ptr %fbuf, i64 307496)
+  call void @lml_free(ptr %fbuf)
+  ret void
+}
+
+define internal void @t_p6_nvdb_med() nounwind {
+entry:
+  %med = alloca %struct.PbrtMedium, align 16
+  %iter = alloca %struct.MajorantIter, align 16
+  call void @p6_begin(ptr @t_nvdb)
+
+  call void @p6_write_test_nvdb(ptr @s_nvdb_path)
+  %dg = call ptr @lml_alloc_zero(i64 112)
+  %rok = call i32 @pbrt_nanovdb_read_file(ptr @s_nvdb_path, ptr @s_density, ptr %dg)
+  %k0 = icmp ne i32 %rok, 0
+  call void @p6_check(i1 %k0)
+
+  %mszp = getelementptr %struct.PbrtMedium, ptr null, i64 1
+  %msz = ptrtoint ptr %mszp to i64
+  call void @llvm.memset.p0.i64(ptr %med, i8 0, i64 %msz, i1 false)
+  %f0 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 0
+  %f1 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 1
+  %f2 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 2
+  %f3 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 3
+  %f4 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 4
+  %f6 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 6
+  %f14 = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 14
+  store i32 4, ptr %f0, align 4
+  call void @pbrt_xform_identity(ptr %f1)
+  %wb = call %struct.Bounds3f @pbrt_nanovdb_world_bounds_f32(ptr %dg)
+  store %struct.Bounds3f %wb, ptr %f2, align 4
+  %sa = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float 0.25, float 0.25)
+  %ss = call %struct.Vec3f @pbrt_vec3_make(float 0.75, float 0.75, float 0.75)
+  store %struct.Vec3f %sa, ptr %f3, align 4
+  store %struct.Vec3f %ss, ptr %f4, align 4
+  store float 1.0, ptr %f6, align 4
+  store ptr %dg, ptr %f14, align 8
+  call void @pbrt_medium_build_majorant(ptr %med)
+
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+
+  ; Inside [0,1]^3 -> density=2.0 -> sigma_a + sigma_s > 0
+  %p_in = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 0.5)
+  %mp_in = call %struct.MediumProps @pbrt_medium_sample_point(ptr %med, %struct.Vec3f %p_in, <4 x float> %lams)
+  %sa_in = extractvalue %struct.MediumProps %mp_in, 0
+  %ss_in = extractvalue %struct.MediumProps %mp_in, 1
+  %st_in = fadd <4 x float> %sa_in, %ss_in
+  %avg_in = call float @pbrt_spec_avg(<4 x float> %st_in)
+  %k1 = fcmp ogt float %avg_in, 1.0
+  call void @p6_check(i1 %k1)
+
+  ; Outside bounds -> 0
+  %p_out = call %struct.Vec3f @pbrt_vec3_make(float 5.0, float 5.0, float 5.0)
+  %mp_out = call %struct.MediumProps @pbrt_medium_sample_point(ptr %med, %struct.Vec3f %p_out, <4 x float> %lams)
+  %ss_out = extractvalue %struct.MediumProps %mp_out, 1
+  %avg_out = call float @pbrt_spec_avg(<4 x float> %ss_out)
+  %k2 = fcmp oeq float %avg_out, 0.0
+  call void @p6_check(i1 %k2)
+
+  ; DDA Majorant iterator across [0,1]^3 must return >=1 valid segment with maj >= sigma_t
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float -0.5, float 0.5, float 0.5)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  call void @pbrt_medium_iter_init(ptr %med, %struct.Vec3f %ro, %struct.Vec3f %rd, float 5.0, <4 x float> %lams, ptr %iter)
+  %seg = call %struct.MajorantSeg @pbrt_medium_iter_next(ptr %iter)
+  %sv = extractvalue %struct.MajorantSeg %seg, 3
+  %sm = extractvalue %struct.MajorantSeg %seg, 2
+  %avg_m = call float @pbrt_spec_avg(<4 x float> %sm)
+  %k3 = icmp eq i32 %sv, 1
+  %k4 = fcmp oge float %avg_m, %avg_in
+  call void @p6_check(i1 %k3)
+  call void @p6_check(i1 %k4)
+
+  call void @pbrt_medium_free(ptr %med)
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 9: DisplayServer host:port parser & format_upgrade (--format/--upgrade/--toply)
+; ============================================================================
+
+define internal void @t_p6_disp_fmt() nounwind {
+entry:
+  %ip = alloca i32, align 4
+  %port = alloca i32, align 4
+  %buf = alloca %struct.LmlByteBuf, align 8
+  %ply_m = alloca %struct.PbrtTriMesh, align 8
+  call void @p6_begin(ptr @t_disp)
+
+  ; Valid host:port
+  %ok1 = call i32 @pbrt_display_parse_hostport(ptr @s_lh_ok, ptr %ip, ptr %port)
+  %ip1 = load i32, ptr %ip, align 4
+  %pt1 = load i32, ptr %port, align 4
+  %kd0 = icmp eq i32 %ok1, 1
+  %kd1 = icmp eq i32 %ip1, 16777343 ; 0x0100007F (127.0.0.1 network order)
+  %kd2 = icmp eq i32 %pt1, 14158
+  call void @p6_check(i1 %kd0)
+  call void @p6_check(i1 %kd1)
+  call void @p6_check(i1 %kd2)
+
+  %ok2 = call i32 @pbrt_display_parse_hostport(ptr @s_ip_ok, ptr %ip, ptr %port)
+  %pt2 = load i32, ptr %port, align 4
+  %kd3 = icmp eq i32 %ok2, 1
+  %kd4 = icmp eq i32 %pt2, 8080
+  call void @p6_check(i1 %kd3)
+  call void @p6_check(i1 %kd4)
+
+  ; Invalid host:port edge cases must all return 0
+  %b0 = call i32 @pbrt_display_parse_hostport(ptr @s_lh_bad, ptr %ip, ptr %port)
+  %b1 = call i32 @pbrt_display_parse_hostport(ptr @s_ip_bad1, ptr %ip, ptr %port)
+  %b2 = call i32 @pbrt_display_parse_hostport(ptr @s_ip_bad2, ptr %ip, ptr %port)
+  %b3 = call i32 @pbrt_display_parse_hostport(ptr @s_ip_bad3, ptr %ip, ptr %port)
+  %b4 = call i32 @pbrt_display_parse_hostport(ptr @s_ip_bad4, ptr %ip, ptr %port)
+  %b5 = call i32 @pbrt_display_parse_hostport(ptr @s_ip_bad5, ptr %ip, ptr %port)
+  %kb0 = icmp eq i32 %b0, 0
+  %kb1 = icmp eq i32 %b1, 0
+  %kb2 = icmp eq i32 %b2, 0
+  %kb3 = icmp eq i32 %b3, 0
+  %kb4 = icmp eq i32 %b4, 0
+  %kb5 = icmp eq i32 %b5, 0
+  call void @p6_check(i1 %kb0)
+  call void @p6_check(i1 %kb1)
+  call void @p6_check(i1 %kb2)
+  call void @p6_check(i1 %kb3)
+  call void @p6_check(i1 %kb4)
+  call void @p6_check(i1 %kb5)
+
+  ; format_upgrade: write v3 test scene -> test modes 1 (--format), 2 (--upgrade), 3 (--toply)
+  %wf = call i32 @pbrt_write_entire_file(ptr @s_fmt_path, ptr @s_fmt_src, i64 198)
+  %kwf = icmp ne i32 %wf, 0
+  call void @p6_check(i1 %kwf)
+
+  %r1 = call i32 @pbrt_scene_format_to_buf(ptr @s_fmt_path, i32 1, ptr %buf)
+  %kf1 = icmp ne i32 %r1, 0
+  call void @p6_check(i1 %kf1)
+  call void @lml_buf_free(ptr %buf)
+
+  %r2 = call i32 @pbrt_scene_format_to_buf(ptr @s_fmt_path, i32 2, ptr %buf)
+  %kf2 = icmp ne i32 %r2, 0
+  call void @p6_check(i1 %kf2)
+  %b2_d = load ptr, ptr %buf, align 8
+  %b2_lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
+  %b2_l = load i32, ptr %b2_lp, align 4
+  %has_dif = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_diffuse)
+  %has_die = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_dielectric)
+  %has_we = call i1 @p6_buf_contains(ptr %b2_d, i32 %b2_l, ptr @s_worldend)
+  %no_we = xor i1 %has_we, true
+  call void @p6_check(i1 %has_dif)
+  call void @p6_check(i1 %has_die)
+  call void @p6_check(i1 %no_we)
+  call void @lml_buf_free(ptr %buf)
+
+  %r3 = call i32 @pbrt_scene_format_to_buf(ptr @s_fmt_path, i32 3, ptr %buf)
+  %kf3 = icmp ne i32 %r3, 0
+  call void @p6_check(i1 %kf3)
+  %b3_d = load ptr, ptr %buf, align 8
+  %b3_lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
+  %b3_l = load i32, ptr %b3_lp, align 4
+  %has_ply = call i1 @p6_buf_contains(ptr %b3_d, i32 %b3_l, ptr @s_plymesh)
+  call void @p6_check(i1 %has_ply)
+  call void @lml_buf_free(ptr %buf)
+
+  ; Verify --toply actually wrote valid readable build/mesh_0.ply with 1 triangle
+  %mszp = getelementptr %struct.PbrtTriMesh, ptr null, i64 1
+  %msz = ptrtoint ptr %mszp to i64
+  call void @llvm.memset.p0.i64(ptr %ply_m, i8 0, i64 %msz, i1 false)
+  %pr = call i32 @pbrt_ply_read(ptr @s_fmt_ply, ptr %ply_m)
+  %kpr0 = icmp ne i32 %pr, 0
+  call void @p6_check(i1 %kpr0)
+  %nt_p = getelementptr %struct.PbrtTriMesh, ptr %ply_m, i64 0, i32 1
+  %nt = load i32, ptr %nt_p, align 4
+  %kpr1 = icmp eq i32 %nt, 1
+  call void @p6_check(i1 %kpr1)
+  %pP_p = getelementptr %struct.PbrtTriMesh, ptr %ply_m, i64 0, i32 2
+  %pN_p = getelementptr %struct.PbrtTriMesh, ptr %ply_m, i64 0, i32 3
+  %pUV_p = getelementptr %struct.PbrtTriMesh, ptr %ply_m, i64 0, i32 4
+  %pI_p = getelementptr %struct.PbrtTriMesh, ptr %ply_m, i64 0, i32 5
+  %fP = load ptr, ptr %pP_p, align 8
+  %fN = load ptr, ptr %pN_p, align 8
+  %fUV = load ptr, ptr %pUV_p, align 8
+  %fI = load ptr, ptr %pI_p, align 8
+  call void @lml_free(ptr %fP)
+  call void @lml_free(ptr %fN)
+  call void @lml_free(ptr %fUV)
+  call void @lml_free(ptr %fI)
+
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 10: End-to-end Phase 6 scene parse + KdTree/HLBVH finalize + 8x8 render
+; ============================================================================
+
+define internal void @t_p6_e2e() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @p6_begin(ptr @t_e2e)
+  call void @pbrt_colorspace_init_builtins()
+
+  %wok = call i32 @pbrt_write_entire_file(ptr @s_e2e_path, ptr @s_e2e_src, i64 2007)
+  %kw = icmp ne i32 %wok, 0
+  call void @p6_check(i1 %kw)
+
+  call void @pbrt_scene_init(ptr %sc)
+  %pok = call i32 @pbrt_parse_scene_file(ptr @s_e2e_path, ptr %sc)
+  %kp = icmp ne i32 %pok, 0
+  call void @p6_check(i1 %kp)
+
+  ; Verify parsed Phase 6 structures:
+  ; film_kind == 1 (gbuffer), accel_kind == 1 (kdtree), n_meshes >= 1 (loopsubdiv),
+  ; n_shapes >= 1 (bilinearmesh), n_textures >= 11, n_materials >= 5, n_media >= 1, n_lights >= 2
+  %fk_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 8
+  %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 10
+  %nt_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %nmt_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nl_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %nmd_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 24
+  %nsh_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 30
+  %ak_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 41
+  %fk = load i32, ptr %fk_p, align 4
+  %nm = load i32, ptr %nm_p, align 4
+  %nt = load i32, ptr %nt_p, align 4
+  %nmt = load i32, ptr %nmt_p, align 4
+  %nl = load i32, ptr %nl_p, align 4
+  %nmd = load i32, ptr %nmd_p, align 4
+  %nsh = load i32, ptr %nsh_p, align 4
+  %ak = load i32, ptr %ak_p, align 4
+  %c0 = icmp eq i32 %fk, 1
+  %c1 = icmp eq i32 %ak, 1
+  %c2 = icmp sge i32 %nm, 1
+  %c3 = icmp sge i32 %nsh, 1
+  %c4 = icmp sge i32 %nt, 11
+  %c5 = icmp sge i32 %nmt, 5
+  %c6 = icmp sge i32 %nmd, 1
+  %c7 = icmp sge i32 %nl, 2
+  call void @p6_check(i1 %c0)
+  call void @p6_check(i1 %c1)
+  call void @p6_check(i1 %c2)
+  call void @p6_check(i1 %c3)
+  call void @p6_check(i1 %c4)
+  call void @p6_check(i1 %c5)
+  call void @p6_check(i1 %c6)
+  call void @p6_check(i1 %c7)
+
+  %fok = call i32 @pbrt_scene_finalize(ptr %sc)
+  %kf = icmp ne i32 %fok, 0
+  call void @p6_check(i1 %kf)
+
+  %rt = call float @pbrt_render_path_film(ptr %sc)
+  ; Check film has positive finite center pixel luminance
+  %pix_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 9
+  %pix = load ptr, ptr %pix_p, align 8
+  ; Pixel (4, 4) in 8x8 film: index = 4*8 + 4 = 36, offset = 36*4 = 144
+  %prp = getelementptr float, ptr %pix, i64 144
+  %pgp = getelementptr float, ptr %pix, i64 145
+  %pbp = getelementptr float, ptr %pix, i64 146
+  %pwp = getelementptr float, ptr %pix, i64 147
+  %pr = load float, ptr %prp, align 4
+  %pg = load float, ptr %pgp, align 4
+  %pb = load float, ptr %pbp, align 4
+  %pw = load float, ptr %pwp, align 4
+  %s0 = fadd float %pr, %pg
+  %sum = fadd float %s0, %pb
+  %kr0 = fcmp ogt float %pw, 0.0
+  %kr1 = fcmp ogt float %sum, 0.0
+  %kr2 = call i1 @p6_is_finite(float %sum)
+  call void @p6_check(i1 %kr0)
+  call void @p6_check(i1 %kr1)
+  call void @p6_check(i1 %kr2)
+
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Test 11: 64B HotBLP CWBVH8 Leaf Path (Opaque, Alpha-Masked, Multi-Root Saddle, Mixed Generic Fallback)
+; ============================================================================
+
+define internal void @t_p6_hot_blp() nounwind {
+entry:
+  %bvh1 = alloca %struct.PbrtBVH, align 8
+  %bvh2 = alloca %struct.PbrtBVH, align 8
+  %sh1 = alloca [5 x %struct.PbrtShape], align 16
+  %bp1 = alloca [5 x %struct.BilinearPatchData], align 4
+  %sh2 = alloca [3 x %struct.PbrtShape], align 16
+  %bp2 = alloca [2 x %struct.BilinearPatchData], align 4
+  %texs = alloca [3 x %struct.PbrtTexture], align 8
+  %pd1 = alloca %struct.PbrtProcTexData, align 4
+  %pd2 = alloca %struct.PbrtProcTexData, align 4
+  %si = alloca %struct.SurfaceInteraction, align 4
+  call void @p6_begin(ptr @t_hot_blp)
+
+  ; 1. Assert exact 64-byte %struct.HotBLP layout
+  %hszp = getelementptr %struct.HotBLP, ptr null, i64 1
+  %hsz = ptrtoint ptr %hszp to i64
+  %k_sz64 = icmp eq i64 %hsz, 64
+  call void @p6_check(i1 %k_sz64)
+
+  ; Zero-init arrays
+  %sh1_szp = getelementptr [5 x %struct.PbrtShape], ptr null, i64 1
+  %sh1_sz = ptrtoint ptr %sh1_szp to i64
+  call void @llvm.memset.p0.i64(ptr %sh1, i8 0, i64 %sh1_sz, i1 false)
+  %bp1_szp = getelementptr [5 x %struct.BilinearPatchData], ptr null, i64 1
+  %bp1_sz = ptrtoint ptr %bp1_szp to i64
+  call void @llvm.memset.p0.i64(ptr %bp1, i8 0, i64 %bp1_sz, i1 false)
+  %sh2_szp = getelementptr [3 x %struct.PbrtShape], ptr null, i64 1
+  %sh2_sz = ptrtoint ptr %sh2_szp to i64
+  call void @llvm.memset.p0.i64(ptr %sh2, i8 0, i64 %sh2_sz, i1 false)
+  %bp2_szp = getelementptr [2 x %struct.BilinearPatchData], ptr null, i64 1
+  %bp2_sz = ptrtoint ptr %bp2_szp to i64
+  call void @llvm.memset.p0.i64(ptr %bp2, i8 0, i64 %bp2_sz, i1 false)
+  %tx_szp = getelementptr [3 x %struct.PbrtTexture], ptr null, i64 1
+  %tx_sz = ptrtoint ptr %tx_szp to i64
+  call void @llvm.memset.p0.i64(ptr %texs, i8 0, i64 %tx_sz, i1 false)
+  %pd_szp = getelementptr %struct.PbrtProcTexData, ptr null, i64 1
+  %pd_sz = ptrtoint ptr %pd_szp to i64
+  call void @llvm.memset.p0.i64(ptr %pd1, i8 0, i64 %pd_sz, i1 false)
+  call void @llvm.memset.p0.i64(ptr %pd2, i8 0, i64 %pd_sz, i1 false)
+
+  ; Setup textures:
+  ;   tex 0: Constant 0.0 (fully transparent)
+  ;   tex 1: 2D Checkerboard (uscale=2, vscale=2): even=(0,0,0), odd=(1,1,1)
+  ;   tex 2: 2D Checkerboard (uscale=2, vscale=1): u<0.5 => 0.0, u>=0.5 => 1.0 (for saddle double-root test!)
+  %v000 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %v111 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
+  %t0_us = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 0, i32 3
+  %t0_vs = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 0, i32 4
+  store float 1.0, ptr %t0_us, align 4
+  store float 1.0, ptr %t0_vs, align 4
+
+  %t1_k = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 1, i32 0
+  %t1_us = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 1, i32 3
+  %t1_vs = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 1, i32 4
+  %t1_ex = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 1, i32 8
+  store i32 3, ptr %t1_k, align 4
+  store float 2.0, ptr %t1_us, align 4
+  store float 2.0, ptr %t1_vs, align 4
+  store ptr %pd1, ptr %t1_ex, align 8
+  %p1_0 = getelementptr %struct.PbrtProcTexData, ptr %pd1, i64 0, i32 0
+  %p1_1 = getelementptr %struct.PbrtProcTexData, ptr %pd1, i64 0, i32 1
+  %p1_3 = getelementptr %struct.PbrtProcTexData, ptr %pd1, i64 0, i32 3
+  %p1_4 = getelementptr %struct.PbrtProcTexData, ptr %pd1, i64 0, i32 4
+  %p1_5 = getelementptr %struct.PbrtProcTexData, ptr %pd1, i64 0, i32 5
+  store i32 -1, ptr %p1_0, align 4
+  store i32 -1, ptr %p1_1, align 4
+  store i32 2, ptr %p1_3, align 4
+  store %struct.Vec3f %v000, ptr %p1_4, align 4
+  store %struct.Vec3f %v111, ptr %p1_5, align 4
+
+  %t2_k = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 2, i32 0
+  %t2_us = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 2, i32 3
+  %t2_vs = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 2, i32 4
+  %t2_ex = getelementptr [3 x %struct.PbrtTexture], ptr %texs, i64 0, i64 2, i32 8
+  store i32 3, ptr %t2_k, align 4
+  store float 2.0, ptr %t2_us, align 4
+  store float 1.0, ptr %t2_vs, align 4
+  store ptr %pd2, ptr %t2_ex, align 8
+  %p2_0 = getelementptr %struct.PbrtProcTexData, ptr %pd2, i64 0, i32 0
+  %p2_1 = getelementptr %struct.PbrtProcTexData, ptr %pd2, i64 0, i32 1
+  %p2_3 = getelementptr %struct.PbrtProcTexData, ptr %pd2, i64 0, i32 3
+  %p2_4 = getelementptr %struct.PbrtProcTexData, ptr %pd2, i64 0, i32 4
+  %p2_5 = getelementptr %struct.PbrtProcTexData, ptr %pd2, i64 0, i32 5
+  store i32 -1, ptr %p2_0, align 4
+  store i32 -1, ptr %p2_1, align 4
+  store i32 2, ptr %p2_3, align 4
+  store %struct.Vec3f %v000, ptr %p2_4, align 4
+  store %struct.Vec3f %v111, ptr %p2_5, align 4
+
+  ; --- Pure-BLP BVH (5 patches: exercises HotBLP leaf emission, subtree collapse, alpha mask & double-root saddle) ---
+  ; Patch 0: opaque warped (-1,-1,0), (1,-1,0), (-1,1,0), (1,1,0.5), mat=11, custom UV [0..2]^2
+  %b0 = getelementptr [5 x %struct.BilinearPatchData], ptr %bp1, i64 0, i64 0
+  %q0_00 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float -1.0, float 0.0)
+  %q0_01 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 1.0, float 0.0)
+  %q0_10 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float -1.0, float 0.0)
+  %q0_11 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 0.5)
+  store %struct.Vec3f %q0_00, ptr %b0, align 4
+  %b0_1 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 1
+  %b0_2 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 2
+  %b0_3 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 3
+  %b0_8 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 8
+  %b0_9 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 9
+  %b0_10 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 10
+  %b0_11 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 11
+  %b0_13 = getelementptr %struct.BilinearPatchData, ptr %b0, i64 0, i32 13
+  store %struct.Vec3f %q0_01, ptr %b0_1, align 4
+  store %struct.Vec3f %q0_10, ptr %b0_2, align 4
+  store %struct.Vec3f %q0_11, ptr %b0_3, align 4
+  store %struct.Vec2f { float 0.0, float 0.0 }, ptr %b0_8, align 4
+  store %struct.Vec2f { float 0.0, float 2.0 }, ptr %b0_9, align 4
+  store %struct.Vec2f { float 2.0, float 0.0 }, ptr %b0_10, align 4
+  store %struct.Vec2f { float 2.0, float 2.0 }, ptr %b0_11, align 4
+  store i32 1, ptr %b0_13, align 4
+  %s0_k = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 0, i32 0
+  %s0_e = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 0, i32 8
+  %s0_m = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 0, i32 9
+  %s0_al = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 0, i32 10
+  store i32 3, ptr %s0_k, align 4
+  store ptr %b0, ptr %s0_e, align 8
+  store i32 11, ptr %s0_m, align 4
+  store i32 -1, ptr %s0_al, align 4
+
+  ; Patch 1: alpha=0 transparent planar patch IN FRONT of Patch 0 at z=2, mat=22, alpha_tex=0 -> f11=((0+1)<<1)=2
+  %b1 = getelementptr [5 x %struct.BilinearPatchData], ptr %bp1, i64 0, i64 1
+  %q1_00 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float -1.0, float 2.0)
+  %q1_01 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 1.0, float 2.0)
+  %q1_10 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float -1.0, float 2.0)
+  %q1_11 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 2.0)
+  store %struct.Vec3f %q1_00, ptr %b1, align 4
+  %b1_1 = getelementptr %struct.BilinearPatchData, ptr %b1, i64 0, i32 1
+  %b1_2 = getelementptr %struct.BilinearPatchData, ptr %b1, i64 0, i32 2
+  %b1_3 = getelementptr %struct.BilinearPatchData, ptr %b1, i64 0, i32 3
+  store %struct.Vec3f %q1_01, ptr %b1_1, align 4
+  store %struct.Vec3f %q1_10, ptr %b1_2, align 4
+  store %struct.Vec3f %q1_11, ptr %b1_3, align 4
+  %s1_k = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 1, i32 0
+  %s1_e = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 1, i32 8
+  %s1_m = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 1, i32 9
+  %s1_al = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 1, i32 10
+  %s1_rv = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 1, i32 11
+  store i32 3, ptr %s1_k, align 4
+  store ptr %b1, ptr %s1_e, align 8
+  store i32 22, ptr %s1_m, align 4
+  store i32 -1, ptr %s1_al, align 4
+  store i32 2, ptr %s1_rv, align 4
+
+  ; Patch 2: checkerboard alpha patch at x in [3,5], y in [-1,1], z=1, mat=33, alpha_tex=1 -> f11=((1+1)<<1)=4
+  %b2 = getelementptr [5 x %struct.BilinearPatchData], ptr %bp1, i64 0, i64 2
+  %q2_00 = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float -1.0, float 1.0)
+  %q2_01 = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float 1.0, float 1.0)
+  %q2_10 = call %struct.Vec3f @pbrt_vec3_make(float 5.0, float -1.0, float 1.0)
+  %q2_11 = call %struct.Vec3f @pbrt_vec3_make(float 5.0, float 1.0, float 1.0)
+  store %struct.Vec3f %q2_00, ptr %b2, align 4
+  %b2_1 = getelementptr %struct.BilinearPatchData, ptr %b2, i64 0, i32 1
+  %b2_2 = getelementptr %struct.BilinearPatchData, ptr %b2, i64 0, i32 2
+  %b2_3 = getelementptr %struct.BilinearPatchData, ptr %b2, i64 0, i32 3
+  store %struct.Vec3f %q2_01, ptr %b2_1, align 4
+  store %struct.Vec3f %q2_10, ptr %b2_2, align 4
+  store %struct.Vec3f %q2_11, ptr %b2_3, align 4
+  %s2_k = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 2, i32 0
+  %s2_e = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 2, i32 8
+  %s2_m = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 2, i32 9
+  %s2_al = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 2, i32 10
+  %s2_rv = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 2, i32 11
+  store i32 3, ptr %s2_k, align 4
+  store ptr %b2, ptr %s2_e, align 8
+  store i32 33, ptr %s2_m, align 4
+  store i32 -1, ptr %s2_al, align 4
+  store i32 4, ptr %s2_rv, align 4
+
+  ; Patch 3: opaque backing patch behind Patch 2 at x in [3,5], y in [-1,1], z=-1, mat=44
+  %b3 = getelementptr [5 x %struct.BilinearPatchData], ptr %bp1, i64 0, i64 3
+  %q3_00 = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float -1.0, float -1.0)
+  %q3_01 = call %struct.Vec3f @pbrt_vec3_make(float 3.0, float 1.0, float -1.0)
+  %q3_10 = call %struct.Vec3f @pbrt_vec3_make(float 5.0, float -1.0, float -1.0)
+  %q3_11 = call %struct.Vec3f @pbrt_vec3_make(float 5.0, float 1.0, float -1.0)
+  store %struct.Vec3f %q3_00, ptr %b3, align 4
+  %b3_1 = getelementptr %struct.BilinearPatchData, ptr %b3, i64 0, i32 1
+  %b3_2 = getelementptr %struct.BilinearPatchData, ptr %b3, i64 0, i32 2
+  %b3_3 = getelementptr %struct.BilinearPatchData, ptr %b3, i64 0, i32 3
+  store %struct.Vec3f %q3_01, ptr %b3_1, align 4
+  store %struct.Vec3f %q3_10, ptr %b3_2, align 4
+  store %struct.Vec3f %q3_11, ptr %b3_3, align 4
+  %s3_k = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 3, i32 0
+  %s3_e = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 3, i32 8
+  %s3_m = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 3, i32 9
+  %s3_al = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 3, i32 10
+  store i32 3, ptr %s3_k, align 4
+  store ptr %b3, ptr %s3_e, align 8
+  store i32 44, ptr %s3_m, align 4
+  store i32 -1, ptr %s3_al, align 4
+
+  ; Patch 4: alpha-masked saddle patch at x in [10,11], y in [0,1], z = u+v-2uv, alpha_tex=2 -> f11=((2+1)<<1)=6
+  ; Ray o=(10, 0, 0.375), d=(1, 1, 0) hits at u=v=0.25 (t=0.25, alpha=0 REJECTED) & u=v=0.75 (t=0.75, alpha=1 ACCEPTED)!
+  %b4 = getelementptr [5 x %struct.BilinearPatchData], ptr %bp1, i64 0, i64 4
+  %q4_00 = call %struct.Vec3f @pbrt_vec3_make(float 10.0, float 0.0, float 0.0)
+  %q4_01 = call %struct.Vec3f @pbrt_vec3_make(float 10.0, float 1.0, float 1.0)
+  %q4_10 = call %struct.Vec3f @pbrt_vec3_make(float 11.0, float 0.0, float 1.0)
+  %q4_11 = call %struct.Vec3f @pbrt_vec3_make(float 11.0, float 1.0, float 0.0)
+  store %struct.Vec3f %q4_00, ptr %b4, align 4
+  %b4_1 = getelementptr %struct.BilinearPatchData, ptr %b4, i64 0, i32 1
+  %b4_2 = getelementptr %struct.BilinearPatchData, ptr %b4, i64 0, i32 2
+  %b4_3 = getelementptr %struct.BilinearPatchData, ptr %b4, i64 0, i32 3
+  store %struct.Vec3f %q4_01, ptr %b4_1, align 4
+  store %struct.Vec3f %q4_10, ptr %b4_2, align 4
+  store %struct.Vec3f %q4_11, ptr %b4_3, align 4
+  %s4_k = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 4, i32 0
+  %s4_e = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 4, i32 8
+  %s4_m = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 4, i32 9
+  %s4_al = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 4, i32 10
+  %s4_rv = getelementptr [5 x %struct.PbrtShape], ptr %sh1, i64 0, i64 4, i32 11
+  store i32 3, ptr %s4_k, align 4
+  store ptr %b4, ptr %s4_e, align 8
+  store i32 55, ptr %s4_m, align 4
+  store i32 -1, ptr %s4_al, align 4
+  store i32 6, ptr %s4_rv, align 4
+
+  %ok1 = call i32 @pbrt_bvh_build_ex(ptr %bvh1, ptr null, i32 0, ptr %sh1, i32 5, ptr null, i32 0, ptr null, i32 0, ptr %texs)
+  %kb1_ok = icmp eq i32 %ok1, 1
+  call void @p6_check(i1 %kb1_ok)
+
+  ; Verify CWBVH8 pack has 64B-aligned hot_blps[5], n_nodes < 0, and prims == null (zero generic leaves!)
+  %b1_ndp = getelementptr %struct.PbrtBVH, ptr %bvh1, i64 0, i32 0
+  %b1_nnp = getelementptr %struct.PbrtBVH, ptr %bvh1, i64 0, i32 1
+  %b1_prp = getelementptr %struct.PbrtBVH, ptr %bvh1, i64 0, i32 2
+  %pack1 = load ptr, ptr %b1_ndp, align 8
+  %nn1 = load i32, ptr %b1_nnp, align 4
+  %pr1 = load ptr, ptr %b1_prp, align 8
+  %k_m8 = icmp slt i32 %nn1, 0
+  %k_pr0 = icmp eq ptr %pr1, null
+  call void @p6_check(i1 %k_m8)
+  call void @p6_check(i1 %k_pr0)
+  %pk_hbp = getelementptr %struct.MBVH8Pack, ptr %pack1, i64 0, i32 20
+  %pk_nbp = getelementptr %struct.MBVH8Pack, ptr %pack1, i64 0, i32 21
+  %hblp_ptr = load ptr, ptr %pk_hbp, align 8
+  %n_hblp = load i32, ptr %pk_nbp, align 4
+  %hblp_i = ptrtoint ptr %hblp_ptr to i64
+  %hblp_a64 = and i64 %hblp_i, 63
+  %k_hb0 = icmp ne ptr %hblp_ptr, null
+  %k_hb1 = icmp eq i32 %n_hblp, 5
+  %k_hb2 = icmp eq i64 %hblp_a64, 0
+  call void @p6_check(i1 %k_hb0)
+  call void @p6_check(i1 %k_hb1)
+  call void @p6_check(i1 %k_hb2)
+
+  ; Ray 1: (0,0,5)->(0,0,-1): passes through alpha=0 Patch 1 (z=2), hits warped Patch 0 at t=4.875, mat=11, uv=(1,1)
+  %rd_z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %ro1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
+  %h1 = call i32 @pbrt_bvh_intersect(ptr %bvh1, %struct.Vec3f %ro1, %struct.Vec3f %rd_z, float 100.0, ptr %si)
+  %k_r1_h = icmp eq i32 %h1, 1
+  %si_tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %si_mp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 9
+  %si_uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %r1_t = load float, ptr %si_tp, align 4
+  %r1_m = load i32, ptr %si_mp, align 4
+  %r1_uv = load %struct.Vec2f, ptr %si_uvp, align 4
+  %r1_u = extractvalue %struct.Vec2f %r1_uv, 0
+  %r1_v = extractvalue %struct.Vec2f %r1_uv, 1
+  %k_r1_t = call i1 @p6_near(float %r1_t, float 4.875, float 0x3F50624DE0000000)
+  %k_r1_m = icmp eq i32 %r1_m, 11
+  %k_r1_u = call i1 @p6_near(float %r1_u, float 1.0, float 0x3F50624DE0000000)
+  %k_r1_v = call i1 @p6_near(float %r1_v, float 1.0, float 0x3F50624DE0000000)
+  call void @p6_check(i1 %k_r1_h)
+  call void @p6_check(i1 %k_r1_t)
+  call void @p6_check(i1 %k_r1_m)
+  call void @p6_check(i1 %k_r1_u)
+  call void @p6_check(i1 %k_r1_v)
+
+  ; Shadow rays on Ray 1: tmax=4.0 must MISS (Patch 1 is transparent!), tmax=10.0 must HIT Patch 0!
+  %sp1a = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro1, %struct.Vec3f %rd_z, float 4.0)
+  %sp1b = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro1, %struct.Vec3f %rd_z, float 10.0)
+  %k_sp1a = icmp eq i32 %sp1a, 0
+  %k_sp1b = icmp eq i32 %sp1b, 1
+  call void @p6_check(i1 %k_sp1a)
+  call void @p6_check(i1 %k_sp1b)
+
+  ; Ray 2a: opaque checkerboard cell on Patch 2 (x=4.5, y=-0.5, z=5) -> u=0.75, v=0.25 -> hits Patch 2 at t=4.0, mat=33
+  %ro2a = call %struct.Vec3f @pbrt_vec3_make(float 4.5, float -0.5, float 5.0)
+  %h2a = call i32 @pbrt_bvh_intersect(ptr %bvh1, %struct.Vec3f %ro2a, %struct.Vec3f %rd_z, float 100.0, ptr %si)
+  %r2a_t = load float, ptr %si_tp, align 4
+  %r2a_m = load i32, ptr %si_mp, align 4
+  %k_2ah = icmp eq i32 %h2a, 1
+  %k_2at = call i1 @p6_near(float %r2a_t, float 4.0, float 0x3F50624DE0000000)
+  %k_2am = icmp eq i32 %r2a_m, 33
+  %sp2a = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro2a, %struct.Vec3f %rd_z, float 5.0)
+  %k_sp2a = icmp eq i32 %sp2a, 1
+  call void @p6_check(i1 %k_2ah)
+  call void @p6_check(i1 %k_2at)
+  call void @p6_check(i1 %k_2am)
+  call void @p6_check(i1 %k_sp2a)
+
+  ; Ray 2b: transparent checkerboard cell on Patch 2 (x=3.5, y=-0.5, z=5) -> u=0.25, v=0.25 -> hits Patch 3 behind at t=6.0, mat=44
+  %ro2b = call %struct.Vec3f @pbrt_vec3_make(float 3.5, float -0.5, float 5.0)
+  %h2b = call i32 @pbrt_bvh_intersect(ptr %bvh1, %struct.Vec3f %ro2b, %struct.Vec3f %rd_z, float 100.0, ptr %si)
+  %r2b_t = load float, ptr %si_tp, align 4
+  %r2b_m = load i32, ptr %si_mp, align 4
+  %k_2bh = icmp eq i32 %h2b, 1
+  %k_2bt = call i1 @p6_near(float %r2b_t, float 6.0, float 0x3F50624DE0000000)
+  %k_2bm = icmp eq i32 %r2b_m, 44
+  %sp2b = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro2b, %struct.Vec3f %rd_z, float 5.0)
+  %k_sp2b = icmp eq i32 %sp2b, 0
+  call void @p6_check(i1 %k_2bh)
+  call void @p6_check(i1 %k_2bt)
+  call void @p6_check(i1 %k_2bm)
+  call void @p6_check(i1 %k_sp2b)
+
+  ; Ray 3: Multi-root saddle Patch 4: o=(10,0,0.375), d=(1,1,0) -> Root 0 (t=0.25) alpha=0 REJECTED, Root 1 (t=0.75) alpha=1 ACCEPTED!
+  %ro3 = call %struct.Vec3f @pbrt_vec3_make(float 10.0, float 0.0, float 0.375)
+  %rd3 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 0.0)
+  %h3 = call i32 @pbrt_bvh_intersect(ptr %bvh1, %struct.Vec3f %ro3, %struct.Vec3f %rd3, float 10.0, ptr %si)
+  %r3_t = load float, ptr %si_tp, align 4
+  %r3_m = load i32, ptr %si_mp, align 4
+  %r3_uv = load %struct.Vec2f, ptr %si_uvp, align 4
+  %r3_u = extractvalue %struct.Vec2f %r3_uv, 0
+  %k_3h = icmp eq i32 %h3, 1
+  %k_3t = call i1 @p6_near(float %r3_t, float 0.75, float 0x3F50624DE0000000)
+  %k_3m = icmp eq i32 %r3_m, 55
+  %k_3u = call i1 @p6_near(float %r3_u, float 0.75, float 0x3F50624DE0000000)
+  %sp3a = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro3, %struct.Vec3f %rd3, float 0.5)
+  %sp3b = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro3, %struct.Vec3f %rd3, float 1.0)
+  %k_sp3a = icmp eq i32 %sp3a, 0
+  %k_sp3b = icmp eq i32 %sp3b, 1
+  call void @p6_check(i1 %k_3h)
+  call void @p6_check(i1 %k_3t)
+  call void @p6_check(i1 %k_3m)
+  call void @p6_check(i1 %k_3u)
+  call void @p6_check(i1 %k_sp3a)
+  call void @p6_check(i1 %k_sp3b)
+
+  ; Miss ray
+  %ro_miss = call %struct.Vec3f @pbrt_vec3_make(float -10.0, float 0.0, float 5.0)
+  %hm1 = call i32 @pbrt_bvh_intersect(ptr %bvh1, %struct.Vec3f %ro_miss, %struct.Vec3f %rd_z, float 100.0, ptr %si)
+  %hm2 = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro_miss, %struct.Vec3f %rd_z, float 100.0)
+  %k_m1 = icmp eq i32 %hm1, 0
+  %k_m2 = icmp eq i32 %hm2, 0
+  call void @p6_check(i1 %k_m1)
+  call void @p6_check(i1 %k_m2)
+
+  call void @pbrt_bvh_free(ptr %bvh1)
+
+  ; --- Mixed-kind generic leaf fallback (coincident centroid (0,0,0): Sphere + Opaque BLP + Alpha=0 BLP) ---
+  ; Shape 0: Sphere r=0.25 at origin, mat=77
+  %m0_k = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 0
+  %m0_xf = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 1
+  %m0_p0 = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 2
+  %m0_p1 = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 3
+  %m0_p2 = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 4
+  %m0_p3 = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 5
+  %m0_m = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 9
+  %m0_al = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 0, i32 10
+  store i32 0, ptr %m0_k, align 4
+  call void @pbrt_xform_identity(ptr %m0_xf)
+  store float 0.25, ptr %m0_p0, align 4
+  store float -0.25, ptr %m0_p1, align 4
+  store float 0.25, ptr %m0_p2, align 4
+  store float 0x401921FB60000000, ptr %m0_p3, align 4
+  store i32 77, ptr %m0_m, align 4
+  store i32 -1, ptr %m0_al, align 4
+
+  ; Shape 1: Opaque BLP at z=0 [-1,1]^2 (centroid=(0,0,0)), mat=88
+  %mb0 = getelementptr [2 x %struct.BilinearPatchData], ptr %bp2, i64 0, i64 0
+  %mq0_11 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 0.0)
+  store %struct.Vec3f %q0_00, ptr %mb0, align 4
+  %mb0_1 = getelementptr %struct.BilinearPatchData, ptr %mb0, i64 0, i32 1
+  %mb0_2 = getelementptr %struct.BilinearPatchData, ptr %mb0, i64 0, i32 2
+  %mb0_3 = getelementptr %struct.BilinearPatchData, ptr %mb0, i64 0, i32 3
+  store %struct.Vec3f %q0_01, ptr %mb0_1, align 4
+  store %struct.Vec3f %q0_10, ptr %mb0_2, align 4
+  store %struct.Vec3f %mq0_11, ptr %mb0_3, align 4
+  %m1_k = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 1, i32 0
+  %m1_e = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 1, i32 8
+  %m1_m = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 1, i32 9
+  %m1_al = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 1, i32 10
+  store i32 3, ptr %m1_k, align 4
+  store ptr %mb0, ptr %m1_e, align 8
+  store i32 88, ptr %m1_m, align 4
+  store i32 -1, ptr %m1_al, align 4
+
+  ; Shape 2: Alpha=0 BLP tilted through origin (centroid=(0,0,0), z=+0.5 at y=+1, z=-0.5 at y=-1), mat=99, alpha_tex=0
+  %mb1 = getelementptr [2 x %struct.BilinearPatchData], ptr %bp2, i64 0, i64 1
+  %mq1_00 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float -1.0, float -0.5)
+  %mq1_01 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 1.0, float 0.5)
+  %mq1_10 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float -1.0, float -0.5)
+  %mq1_11 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 0.5)
+  store %struct.Vec3f %mq1_00, ptr %mb1, align 4
+  %mb1_1 = getelementptr %struct.BilinearPatchData, ptr %mb1, i64 0, i32 1
+  %mb1_2 = getelementptr %struct.BilinearPatchData, ptr %mb1, i64 0, i32 2
+  %mb1_3 = getelementptr %struct.BilinearPatchData, ptr %mb1, i64 0, i32 3
+  store %struct.Vec3f %mq1_01, ptr %mb1_1, align 4
+  store %struct.Vec3f %mq1_10, ptr %mb1_2, align 4
+  store %struct.Vec3f %mq1_11, ptr %mb1_3, align 4
+  %m2_k = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 2, i32 0
+  %m2_e = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 2, i32 8
+  %m2_m = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 2, i32 9
+  %m2_al = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 2, i32 10
+  %m2_rv = getelementptr [3 x %struct.PbrtShape], ptr %sh2, i64 0, i64 2, i32 11
+  store i32 3, ptr %m2_k, align 4
+  store ptr %mb1, ptr %m2_e, align 8
+  store i32 99, ptr %m2_m, align 4
+  store i32 -1, ptr %m2_al, align 4
+  store i32 2, ptr %m2_rv, align 4
+
+  %ok2 = call i32 @pbrt_bvh_build_ex(ptr %bvh2, ptr null, i32 0, ptr %sh2, i32 3, ptr null, i32 0, ptr null, i32 0, ptr %texs)
+  %kb2_ok = icmp eq i32 %ok2, 1
+  call void @p6_check(i1 %kb2_ok)
+  ; Mixed leaf must retain prims != null
+  %b2_prp = getelementptr %struct.PbrtBVH, ptr %bvh2, i64 0, i32 2
+  %pr2 = load ptr, ptr %b2_prp, align 8
+  %k_pr2 = icmp ne ptr %pr2, null
+  call void @p6_check(i1 %k_pr2)
+
+  ; Ray at (0.5, 0.5, 5)->(0,0,-1): misses Sphere, passes through alpha=0 BLP (z=0.25), hits opaque BLP at t=5.0, mat=88
+  %romx1 = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 5.0)
+  %hmx1 = call i32 @pbrt_bvh_intersect(ptr %bvh2, %struct.Vec3f %romx1, %struct.Vec3f %rd_z, float 100.0, ptr %si)
+  %mx1_t = load float, ptr %si_tp, align 4
+  %mx1_m = load i32, ptr %si_mp, align 4
+  %k_mx1h = icmp eq i32 %hmx1, 1
+  %k_mx1t = call i1 @p6_near(float %mx1_t, float 5.0, float 0x3F50624DE0000000)
+  %k_mx1m = icmp eq i32 %mx1_m, 88
+  %spmx1a = call i32 @pbrt_bvh_intersect_p(ptr %bvh2, %struct.Vec3f %romx1, %struct.Vec3f %rd_z, float 4.875)
+  %spmx1b = call i32 @pbrt_bvh_intersect_p(ptr %bvh2, %struct.Vec3f %romx1, %struct.Vec3f %rd_z, float 5.5)
+  %k_spmx1a = icmp eq i32 %spmx1a, 0
+  %k_spmx1b = icmp eq i32 %spmx1b, 1
+  call void @p6_check(i1 %k_mx1h)
+  call void @p6_check(i1 %k_mx1t)
+  call void @p6_check(i1 %k_mx1m)
+  call void @p6_check(i1 %k_spmx1a)
+  call void @p6_check(i1 %k_spmx1b)
+
+  ; Ray at (0, 0, 5)->(0,0,-1): hits Sphere at t=4.75, mat=77
+  %hmx2 = call i32 @pbrt_bvh_intersect(ptr %bvh2, %struct.Vec3f %ro1, %struct.Vec3f %rd_z, float 100.0, ptr %si)
+  %mx2_t = load float, ptr %si_tp, align 4
+  %mx2_m = load i32, ptr %si_mp, align 4
+  %k_mx2h = icmp eq i32 %hmx2, 1
+  %k_mx2t = call i1 @p6_near(float %mx2_t, float 4.75, float 0x3F50624DE0000000)
+  %k_mx2m = icmp eq i32 %mx2_m, 77
+  call void @p6_check(i1 %k_mx2h)
+  call void @p6_check(i1 %k_mx2t)
+  call void @p6_check(i1 %k_mx2m)
+
+  call void @pbrt_bvh_free(ptr %bvh2)
+  call void @p6_end()
+  ret void
+}
+
+; ============================================================================
+; Suite Entrypoint
+; ============================================================================
+
+define dso_local void @test_phase6_all() nounwind {
+entry:
+  call void @pbrt_colorspace_init_builtins()
+  call void @t_p6_half()
+  call void @t_p6_io()
+  call void @t_p6_accel()
+  call void @t_p6_shapes()
+  call void @t_p6_mats()
+  call void @t_p6_tex()
+  call void @t_p6_cam_lights()
+  call void @t_p6_nvdb_med()
+  call void @t_p6_disp_fmt()
+  call void @t_p6_e2e()
+  call void @t_p6_hot_blp()
+  ret void
+}

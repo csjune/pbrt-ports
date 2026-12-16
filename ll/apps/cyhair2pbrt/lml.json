@@ -1,0 +1,23 @@
+{
+  "name": "pbrt-cyhair2pbrt",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "cyhair2pbrt.ll"
+  ],
+  "dependencies": {
+    "pbrt/runtime": "path:../../lib/runtime"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/cyhair2pbrt"
+    },
+    "linux-x86_64": {
+      "cpu": "native"
+    }
+  }
+}

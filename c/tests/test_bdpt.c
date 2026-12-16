@@ -1,0 +1,544 @@
+/*
+ * tests/test_bdpt.c — Zero-CRT C23 BDPT, LightPath & MLT Parity Test Suite
+ *
+ * Tests:
+ *   1. Synthetic Cornell box: BDPT vs LightPath vs MLT mean RGB parity (< 2%), 0 NaNs/Infs.
+ *   2. #552 / #347 test: glossy/diffuse scene with heavy t==1 splat contribution:
+ *        2a. BDPT spp=16 vs spp=64 mean RGB invariance (< 2%).
+ *        2b. BDPT full-frame vs 4x crop-window [0.25..0.75]^2 mean RGB invariance (< 2%).
+ *   3. #385 Veach CorrectShadingNormal regression tests (exact pbrt-v4 ShadingNormalAdjoint):
+ *        3a. 1-bounce tilted shading-normal floor lit by area light (BDPT vs LightPath vs MLT).
+ *        3b. 2-bounce indirect lighting via tilted shading-normal reflector wall onto flat floor
+ *            (tests RandomWalk Importance bounce + ConnectBDPT s>=2,t>=2 + LightPath bounce).
+ *   4. Participating media + transparent "interface" + infinite light + dispersive glass + regularize:
+ *      0 NaNs/Infs, positive finite radiance across BDPT and MLT.
+ */
+#include "integrators/integrator.h"
+#include "scene/scene.h"
+#include "sys/io_fmt.h"
+#include "sys/math.h"
+#include "sys/mem.h"
+#include "sys/test_harness.h"
+#include "sys/thread.h"
+
+typedef struct FilmStats {
+    f64 mean_r;
+    f64 mean_g;
+    f64 mean_b;
+    f64 mean_rgb;
+    i64 bad_count;
+    i64 n_pixels;
+} FilmStats;
+
+static FilmStats compute_film_stats(const PbrtFilm *film, Bounds2i rect, f32 splat_scale) {
+    FilmStats st = {};
+    Bounds2i r = bounds2i_intersect(rect, film->pixel_bounds);
+    for (i32 y = r.pmin.y; y < r.pmax.y; ++y) {
+        for (i32 x = r.pmin.x; x < r.pmax.x; ++x) {
+            Vec3f c = pbrt_film_get_pixel_rgb(film, pt2i(x, y), splat_scale);
+            if (!c_isfinitef(c.x) || !c_isfinitef(c.y) || !c_isfinitef(c.z)) {
+                ++st.bad_count;
+                continue;
+            }
+            st.mean_r += (f64)c.x;
+            st.mean_g += (f64)c.y;
+            st.mean_b += (f64)c.z;
+            ++st.n_pixels;
+        }
+    }
+    if (st.n_pixels > 0) {
+        st.mean_r /= (f64)st.n_pixels;
+        st.mean_g /= (f64)st.n_pixels;
+        st.mean_b /= (f64)st.n_pixels;
+        st.mean_rgb = (st.mean_r + st.mean_g + st.mean_b) / 3.0;
+    }
+    return st;
+}
+
+static f64 rel_diff(f64 a, f64 b) {
+    f64 denom = f64_max(c_fabs(a), c_fabs(b));
+    if (denom < 1e-12) return 0.0;
+    return c_fabs(a - b) / denom;
+}
+
+/* ============================================================================
+ * 1. Synthetic Cornell Box: BDPT vs LightPath vs MLT Parity
+ * ============================================================================ */
+
+static const char CORNELL_BOX_PBRT[] =
+    "Integrator \"bdpt\" \"integer maxdepth\" 5\n"
+    "Sampler \"independent\" \"integer pixelsamples\" 64\n"
+    "PixelFilter \"box\" \"float xradius\" 0.5 \"float yradius\" 0.5\n"
+    "Film \"rgb\" \"integer xresolution\" 48 \"integer yresolution\" 48 \"string filename\" \"cornell.exr\"\n"
+    "LookAt 0 1 -3.4   0 1 0   0 1 0\n"
+    "Camera \"perspective\" \"float fov\" 42\n"
+    "\n"
+    "WorldBegin\n"
+    "MakeNamedMaterial \"white\" \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.72 0.72 0.72 ]\n"
+    "MakeNamedMaterial \"red\"   \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.65 0.08 0.08 ]\n"
+    "MakeNamedMaterial \"green\" \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.12 0.52 0.15 ]\n"
+    "MakeNamedMaterial \"boxm\"  \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.60 0.55 0.45 ]\n"
+    "MakeNamedMaterial \"lmat\"  \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.0 0.0 0.0 ]\n"
+    "\n"
+    "# Floor (y = 0, n = +y)\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"white\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -1 0 -1  1 0 -1  1 0 1  -1 0 1 ]\n"
+    "    \"integer indices\" [ 0 2 1  0 3 2 ]\n"
+    "AttributeEnd\n"
+    "# Ceiling (y = 2, n = -y)\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"white\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -1 2 -1  1 2 -1  1 2 1  -1 2 1 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n"
+    "# Back wall (z = 1, n = -z)\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"white\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -1 0 1  1 0 1  1 2 1  -1 2 1 ]\n"
+    "    \"integer indices\" [ 0 2 1  0 3 2 ]\n"
+    "AttributeEnd\n"
+    "# Left wall (x = -1, n = +x) - red\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"red\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -1 0 -1  -1 0 1  -1 2 1  -1 2 -1 ]\n"
+    "    \"integer indices\" [ 0 2 1  0 3 2 ]\n"
+    "AttributeEnd\n"
+    "# Right wall (x = +1, n = -x) - green\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"green\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ 1 0 -1  1 0 1  1 2 1  1 2 -1 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n"
+    "# Inner sphere\n"
+    "AttributeBegin\n"
+    "  Translate -0.25 0.42 0.15\n"
+    "  NamedMaterial \"boxm\"\n"
+    "  Shape \"sphere\" \"float radius\" 0.42\n"
+    "AttributeEnd\n"
+    "# Ceiling area light (y = 1.98, emitting -y)\n"
+    "AttributeBegin\n"
+    "  AreaLightSource \"diffuse\" \"rgb L\" [ 18 16 12 ]\n"
+    "  NamedMaterial \"lmat\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -0.35 1.98 -0.35  0.35 1.98 -0.35  0.35 1.98 0.35  -0.35 1.98 0.35 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n";
+
+static void test_cornell_bdpt_lightpath_mlt_parity(void) {
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+
+    bool ok = pbrt_scene_build_string(CORNELL_BOX_PBRT, strlen(CORNELL_BOX_PBRT),
+                                      "cornell.pbrt", &opts, &scene, &err);
+    if (!ok) c_eprintf("    cornell build error: %s\n", err.message);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    Bounds2i full = scene.film.pixel_bounds;
+
+    /* 1. BDPT (64 spp) */
+    PbrtRenderStats st_bdpt = {};
+    PbrtSceneOptions o_bdpt = pbrt_scene_options_default();
+    o_bdpt.spp_override = 64;
+    pbrt_integrate_bdpt(&scene, &o_bdpt, &st_bdpt);
+    FilmStats f_bdpt = compute_film_stats(&scene.film, full, st_bdpt.splat_scale);
+
+    /* 2. LightPath (128 spp for tight variance on splats) */
+    pbrt_film_reset(&scene.film);
+    PbrtRenderStats st_lp = {};
+    PbrtSceneOptions o_lp = pbrt_scene_options_default();
+    o_lp.spp_override = 128;
+    pbrt_integrate_lightpath(&scene, &o_lp, &st_lp);
+    FilmStats f_lp = compute_film_stats(&scene.film, full, st_lp.splat_scale);
+
+    /* 3. MLT (64 mutations/pixel, 30000 bootstrap samples, 256 chains) */
+    pbrt_film_reset(&scene.film);
+    scene.integrator.bootstrap_samples   = 30000;
+    scene.integrator.chains              = 256;
+    scene.integrator.mutations_per_pixel = 64;
+    scene.integrator.sigma               = 0.01f;
+    scene.integrator.large_step_prob     = 0.3f;
+    PbrtRenderStats st_mlt = {};
+    PbrtSceneOptions o_mlt = pbrt_scene_options_default();
+    pbrt_integrate_mlt(&scene, &o_mlt, &st_mlt);
+    FilmStats f_mlt = compute_film_stats(&scene.film, full, st_mlt.splat_scale);
+
+    c_printf("    Cornell BDPT      RGB=(%.4f, %.4f, %.4f) mean=%.4f rays=%lld t=%.3fs\n",
+             f_bdpt.mean_r, f_bdpt.mean_g, f_bdpt.mean_b, f_bdpt.mean_rgb,
+             (long long)st_bdpt.total_rays, st_bdpt.render_time_sec);
+    c_printf("    Cornell LightPath RGB=(%.4f, %.4f, %.4f) mean=%.4f rays=%lld t=%.3fs\n",
+             f_lp.mean_r, f_lp.mean_g, f_lp.mean_b, f_lp.mean_rgb,
+             (long long)st_lp.total_rays, st_lp.render_time_sec);
+    c_printf("    Cornell MLT       RGB=(%.4f, %.4f, %.4f) mean=%.4f rays=%lld t=%.3fs\n",
+             f_mlt.mean_r, f_mlt.mean_g, f_mlt.mean_b, f_mlt.mean_rgb,
+             (long long)st_mlt.total_rays, st_mlt.render_time_sec);
+
+    EXPECT_EQ_I64(f_bdpt.bad_count, 0);
+    EXPECT_EQ_I64(f_lp.bad_count, 0);
+    EXPECT_EQ_I64(f_mlt.bad_count, 0);
+    EXPECT_TRUE(f_bdpt.mean_rgb > 0.1);
+
+    f64 d_bdpt_lp  = rel_diff(f_bdpt.mean_rgb, f_lp.mean_rgb);
+    f64 d_bdpt_mlt = rel_diff(f_bdpt.mean_rgb, f_mlt.mean_rgb);
+    f64 d_lp_mlt   = rel_diff(f_lp.mean_rgb, f_mlt.mean_rgb);
+    c_printf("    RelDiff: BDPT-LP=%.2f%% BDPT-MLT=%.2f%% LP-MLT=%.2f%%\n",
+             d_bdpt_lp * 100.0, d_bdpt_mlt * 100.0, d_lp_mlt * 100.0);
+
+    EXPECT_TRUE(d_bdpt_lp < 0.02);
+    EXPECT_TRUE(d_bdpt_mlt < 0.02);
+    EXPECT_TRUE(d_lp_mlt < 0.02);
+    EXPECT_TRUE(rel_diff(f_bdpt.mean_r, f_lp.mean_r) < 0.02);
+    EXPECT_TRUE(rel_diff(f_bdpt.mean_g, f_lp.mean_g) < 0.02);
+    EXPECT_TRUE(rel_diff(f_bdpt.mean_b, f_lp.mean_b) < 0.02);
+    EXPECT_TRUE(rel_diff(f_bdpt.mean_r, f_mlt.mean_r) < 0.025);
+    EXPECT_TRUE(rel_diff(f_bdpt.mean_g, f_mlt.mean_g) < 0.025);
+    EXPECT_TRUE(rel_diff(f_bdpt.mean_b, f_mlt.mean_b) < 0.025);
+
+    pbrt_scene_destroy(&scene);
+}
+
+/* ============================================================================
+ * 2. #552 / #347 Test: Glossy/Diffuse t==1 Splat Weighting (spp & crop invariance)
+ * ============================================================================ */
+
+static const char GLOSSY_SPLAT_SCENE_PBRT[] =
+    "Integrator \"bdpt\" \"integer maxdepth\" 4\n"
+    "Sampler \"independent\" \"integer pixelsamples\" 16\n"
+    "PixelFilter \"gaussian\" \"float xradius\" 1.5 \"float yradius\" 1.5 \"float sigma\" 0.5\n"
+    "Film \"rgb\" \"integer xresolution\" 64 \"integer yresolution\" 64 \"string filename\" \"glossy.exr\"\n"
+    "LookAt 0 0.8 -2.8   0 0.45 0   0 1 0\n"
+    "Camera \"perspective\" \"float fov\" 45\n"
+    "\n"
+    "WorldBegin\n"
+    "MakeNamedMaterial \"floor\" \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.7 0.7 0.7 ]\n"
+    "MakeNamedMaterial \"gloss\" \"string type\" \"coateddiffuse\" \"rgb reflectance\" [ 0.6 0.5 0.4 ] \"float roughness\" 0.08 \"float eta\" 1.5\n"
+    "MakeNamedMaterial \"glass\" \"string type\" \"dielectric\" \"float eta\" 1.5 \"float roughness\" 0.0\n"
+    "\n"
+    "# Bright point light (strong t==1 caustic/light-tracing MIS weight via glass & glossy)\n"
+    "LightSource \"point\" \"point3 from\" [ 0.3 1.7 -0.2 ] \"rgb I\" [ 18 16 14 ]\n"
+    "\n"
+    "# Diffuse floor & back wall\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"floor\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -2 0 -2  2 0 -2  2 0 2  -2 0 2 ]\n"
+    "    \"integer indices\" [ 0 2 1  0 3 2 ]\n"
+    "AttributeEnd\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"floor\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -2 0 1.5  2 0 1.5  2 2.5 1.5  -2 2.5 1.5 ]\n"
+    "    \"integer indices\" [ 0 2 1  0 3 2 ]\n"
+    "AttributeEnd\n"
+    "# Glossy sphere\n"
+    "AttributeBegin\n"
+    "  Translate -0.5 0.45 0.0\n"
+    "  NamedMaterial \"gloss\"\n"
+    "  Shape \"sphere\" \"float radius\" 0.45\n"
+    "AttributeEnd\n"
+    "# Glass sphere (creates strong caustic on floor -> t==1 path strategy dominates!)\n"
+    "AttributeBegin\n"
+    "  Translate 0.45 0.45 -0.1\n"
+    "  NamedMaterial \"glass\"\n"
+    "  Shape \"sphere\" \"float radius\" 0.45\n"
+    "AttributeEnd\n";
+
+static void test_552_spp_and_crop_splat_invariance(void) {
+    /* 2a. Full frame: spp=16 vs spp=64 invariance */
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene_full = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(GLOSSY_SPLAT_SCENE_PBRT, strlen(GLOSSY_SPLAT_SCENE_PBRT),
+                                      "glossy.pbrt", &opts, &scene_full, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    Bounds2i full = scene_full.film.pixel_bounds;
+    Bounds2i crop_rect = { pt2i(16, 16), pt2i(48, 48) };
+
+    PbrtRenderStats st16 = {};
+    PbrtSceneOptions o16 = pbrt_scene_options_default();
+    o16.spp_override = 16;
+    pbrt_integrate_bdpt(&scene_full, &o16, &st16);
+    FilmStats f16 = compute_film_stats(&scene_full.film, full, st16.splat_scale);
+
+    pbrt_film_reset(&scene_full.film);
+    PbrtRenderStats st64 = {};
+    PbrtSceneOptions o64 = pbrt_scene_options_default();
+    o64.spp_override = 64;
+    pbrt_integrate_bdpt(&scene_full, &o64, &st64);
+    FilmStats f64_full = compute_film_stats(&scene_full.film, full, st64.splat_scale);
+    FilmStats f64_sub  = compute_film_stats(&scene_full.film, crop_rect, st64.splat_scale);
+
+    /* 2b. 4x Crop Window [0.25..0.75]^2 (crop_splat_scale = 4.0) at spp=64 */
+    PbrtSceneOptions opts_crop = pbrt_scene_options_default();
+    opts_crop.has_crop_window = true;
+    opts_crop.crop_window = (Bounds2f){ vec2(0.25f, 0.25f), vec2(0.75f, 0.75f) };
+    opts_crop.spp_override = 64;
+
+    PbrtScene scene_crop = {};
+    bool ok_crop = pbrt_scene_build_string(GLOSSY_SPLAT_SCENE_PBRT, strlen(GLOSSY_SPLAT_SCENE_PBRT),
+                                           "glossy_crop.pbrt", &opts_crop, &scene_crop, &err);
+    EXPECT_TRUE(ok_crop);
+    if (!ok_crop) {
+        pbrt_scene_destroy(&scene_full);
+        return;
+    }
+
+    PbrtRenderStats st_crop = {};
+    pbrt_integrate_bdpt(&scene_crop, &opts_crop, &st_crop);
+    FilmStats f64_crop = compute_film_stats(&scene_crop.film, crop_rect, st_crop.splat_scale);
+
+    f64 d_spp  = rel_diff(f16.mean_rgb, f64_full.mean_rgb);
+    f64 d_crop = rel_diff(f64_sub.mean_rgb, f64_crop.mean_rgb);
+
+    c_printf("    #552 spp=16  full mean=%.4f vs spp=64 full mean=%.4f (diff=%.2f%%)\n",
+             f16.mean_rgb, f64_full.mean_rgb, d_spp * 100.0);
+    c_printf("    #552 full-sub mean=%.4f vs 4x-crop mean=%.4f (diff=%.2f%%)\n",
+             f64_sub.mean_rgb, f64_crop.mean_rgb, d_crop * 100.0);
+
+    EXPECT_EQ_I64(f16.bad_count, 0);
+    EXPECT_EQ_I64(f64_full.bad_count, 0);
+    EXPECT_EQ_I64(f64_crop.bad_count, 0);
+    EXPECT_TRUE(f64_full.mean_rgb > 0.05);
+    EXPECT_TRUE(d_spp < 0.025);
+    EXPECT_TRUE(d_crop < 0.025);
+
+    pbrt_scene_destroy(&scene_crop);
+    pbrt_scene_destroy(&scene_full);
+}
+
+/* ============================================================================
+ * 3. #385 Veach CorrectShadingNormal Regression Tests (1-Bounce & 2-Bounce)
+ * ============================================================================ */
+
+/* 3a: 1-bounce grazing tilted shading-normal floor (ng=(0,1,0), ns tilted 60 deg toward camera;
+ *     exact geometry from pbrt-v4 commit 5345b61 ShadingNormalAdjoint 1-bounce test!) */
+static const char SHADING_NORMAL_1B_PBRT[] =
+    "Integrator \"bdpt\" \"integer maxdepth\" 2\n"
+    "Sampler \"independent\" \"integer pixelsamples\" 256\n"
+    "PixelFilter \"box\" \"float xradius\" 0.5 \"float yradius\" 0.5\n"
+    "Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 32 \"string filename\" \"sn1b.exr\"\n"
+    "LookAt 0 0.5 -3   0 0 0   0 1 0\n"
+    "Camera \"perspective\" \"float fov\" 35\n"
+    "\n"
+    "WorldBegin\n"
+    "MakeNamedMaterial \"diff\"  \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n"
+    "\n"
+    "# Tilted-normal floor: ng=(0,1,0), ns=(0, 0.5, -0.8660254) (60 deg tilt toward camera)\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"diff\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -4 0 -4  -4 0 4  4 0 4  4 0 -4 ]\n"
+    "    \"normal N\" [ 0 0.5 -0.8660254  0 0.5 -0.8660254  0 0.5 -0.8660254  0 0.5 -0.8660254 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n"
+    "# Area light overhead at (0, 3.5, 0.5) emitting -y\n"
+    "AttributeBegin\n"
+    "  AreaLightSource \"diffuse\" \"rgb L\" [ 25 25 25 ]\n"
+    "  MakeNamedMaterial \"black\" \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.0 0.0 0.0 ]\n"
+    "  NamedMaterial \"black\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -0.6 3.5 -0.1  0.6 3.5 -0.1  0.6 3.5 1.1  -0.6 3.5 1.1 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n";
+
+/* 3b: Pure 2-bounce indirect lighting via tilted-normal reflector wall onto flat floor
+ *     (exact geometry from pbrt-v4 commit 5345b61 ShadingNormalAdjoint 2-bounce test) */
+static const char SHADING_NORMAL_2B_PBRT[] =
+    "Integrator \"bdpt\" \"integer maxdepth\" 2\n"
+    "Sampler \"independent\" \"integer pixelsamples\" 128\n"
+    "PixelFilter \"box\" \"float xradius\" 0.5 \"float yradius\" 0.5\n"
+    "Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 32 \"string filename\" \"sn2b.exr\"\n"
+    "LookAt 0 1.6 -2.2   0 0 -0.8   0 1 0\n"
+    "Camera \"perspective\" \"float fov\" 35\n"
+    "\n"
+    "WorldBegin\n"
+    "MakeNamedMaterial \"diff\"  \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n"
+    "MakeNamedMaterial \"black\" \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.0 0.0 0.0 ]\n"
+    "\n"
+    "# Flat diffuse floor at z < 0 behind the one-sided light (zero direct illumination)\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"diff\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -1.5 0 -1.5  -1.5 0 -0.05  1.5 0 -0.05  1.5 0 -1.5 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n"
+    "# Tilted-normal reflector wall at z = 1 (ng=(0,0,-1), ns tilted 40 deg +x)\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"diff\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -1.5 0 1  -1.5 2.5 1  2.5 2.5 1  2.5 0 1 ]\n"
+    "    \"normal N\" [ 0.642788 0 -0.766044  0.642788 0 -0.766044  0.642788 0 -0.766044  0.642788 0 -0.766044 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n"
+    "# One-sided area light at z = 0 emitting strictly into +z (toward tilted wall)\n"
+    "AttributeBegin\n"
+    "  AreaLightSource \"diffuse\" \"rgb L\" [ 20 20 20 ]\n"
+    "  NamedMaterial \"black\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ 0.5 0.5 0  2.0 0.5 0  2.0 2.0 0  0.5 2.0 0 ]\n"
+    "    \"integer indices\" [ 0 1 2  0 2 3 ]\n"
+    "AttributeEnd\n";
+
+static void run_shading_normal_case(const char *label, const char *pbrt_src, i32 spp_bdpt,
+                                    i32 spp_lp, i32 mpp_mlt) {
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(pbrt_src, strlen(pbrt_src), label, &opts, &scene, &err);
+    if (!ok) c_eprintf("    %s build error: %s\n", label, err.message);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    Bounds2i full = scene.film.pixel_bounds;
+
+    PbrtRenderStats st_bdpt = {};
+    PbrtSceneOptions o_b = pbrt_scene_options_default();
+    o_b.spp_override = spp_bdpt;
+    pbrt_integrate_bdpt(&scene, &o_b, &st_bdpt);
+    FilmStats f_bdpt = compute_film_stats(&scene.film, full, st_bdpt.splat_scale);
+
+    pbrt_film_reset(&scene.film);
+    PbrtRenderStats st_lp = {};
+    PbrtSceneOptions o_l = pbrt_scene_options_default();
+    o_l.spp_override = spp_lp;
+    pbrt_integrate_lightpath(&scene, &o_l, &st_lp);
+    FilmStats f_lp = compute_film_stats(&scene.film, full, st_lp.splat_scale);
+
+    pbrt_film_reset(&scene.film);
+    scene.integrator.bootstrap_samples   = 40000;
+    scene.integrator.chains              = 256;
+    scene.integrator.mutations_per_pixel = mpp_mlt;
+    PbrtRenderStats st_mlt = {};
+    PbrtSceneOptions o_m = pbrt_scene_options_default();
+    pbrt_integrate_mlt(&scene, &o_m, &st_mlt);
+    FilmStats f_mlt = compute_film_stats(&scene.film, full, st_mlt.splat_scale);
+
+    f64 d_bl = rel_diff(f_bdpt.mean_rgb, f_lp.mean_rgb);
+    f64 d_bm = rel_diff(f_bdpt.mean_rgb, f_mlt.mean_rgb);
+
+    c_printf("    #385 %s: BDPT=%.5f LP=%.5f MLT=%.5f (BDPT-LP=%.2f%% BDPT-MLT=%.2f%%)\n",
+             label, f_bdpt.mean_rgb, f_lp.mean_rgb, f_mlt.mean_rgb,
+             d_bl * 100.0, d_bm * 100.0);
+
+    EXPECT_EQ_I64(f_bdpt.bad_count, 0);
+    EXPECT_EQ_I64(f_lp.bad_count, 0);
+    EXPECT_EQ_I64(f_mlt.bad_count, 0);
+    EXPECT_TRUE(f_bdpt.mean_rgb > 0.01);
+    EXPECT_TRUE(d_bl < 0.02);
+    EXPECT_TRUE(d_bm < 0.02);
+
+    pbrt_scene_destroy(&scene);
+}
+
+static void test_385_veach_correct_shading_normal(void) {
+    run_shading_normal_case("1-bounce", SHADING_NORMAL_1B_PBRT, 128, 512, 128);
+    run_shading_normal_case("2-bounce", SHADING_NORMAL_2B_PBRT, 128, 256, 128);
+}
+
+/* ============================================================================
+ * 4. Participating Media + Transparent Interface + Infinite Light + Dispersive Glass
+ * ============================================================================ */
+
+static const char MEDIA_GLASS_ENV_PBRT[] =
+    "Integrator \"bdpt\" \"integer maxdepth\" 5 \"bool regularize\" true\n"
+    "Sampler \"zsobol\" \"integer pixelsamples\" 16\n"
+    "PixelFilter \"mitchell\" \"float xradius\" 2 \"float yradius\" 2\n"
+    "Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 32 \"string filename\" \"med.exr\"\n"
+    "LookAt 0 0.6 -3.5   0 0.3 0   0 1 0\n"
+    "Camera \"perspective\" \"float fov\" 45\n"
+    "\n"
+    "WorldBegin\n"
+    "MakeNamedMedium \"fog\" \"string type\" \"homogeneous\"\n"
+    "    \"rgb sigma_a\" [ 0.15 0.15 0.15 ] \"rgb sigma_s\" [ 0.45 0.45 0.45 ] \"float g\" 0.3\n"
+    "MakeNamedMaterial \"iface\" \"string type\" \"interface\"\n"
+    "MakeNamedMaterial \"floor\" \"string type\" \"diffuse\" \"rgb reflectance\" [ 0.6 0.6 0.6 ]\n"
+    "MakeNamedMaterial \"glass\" \"string type\" \"dielectric\" \"spectrum eta\" \"glass-BK7\" \"float roughness\" 0.0\n"
+    "\n"
+    "LightSource \"infinite\" \"rgb L\" [ 0.6 0.65 0.75 ]\n"
+    "LightSource \"distant\" \"point3 from\" [ 2 4 -2 ] \"point3 to\" [ 0 0 0 ] \"rgb L\" [ 2.0 1.9 1.7 ]\n"
+    "\n"
+    "# Ground plane\n"
+    "AttributeBegin\n"
+    "  NamedMaterial \"floor\"\n"
+    "  Shape \"trianglemesh\"\n"
+    "    \"point3 P\" [ -4 0 -4  4 0 -4  4 0 4  -4 0 4 ]\n"
+    "    \"integer indices\" [ 0 2 1  0 3 2 ]\n"
+    "AttributeEnd\n"
+    "# Participating medium enclosed by transparent interface sphere\n"
+    "AttributeBegin\n"
+    "  Translate -0.7 0.7 0.0\n"
+    "  MediumInterface \"fog\" \"\"\n"
+    "  NamedMaterial \"iface\"\n"
+    "  Shape \"sphere\" \"float radius\" 0.65\n"
+    "AttributeEnd\n"
+    "# Dispersive glass-BK7 sphere\n"
+    "AttributeBegin\n"
+    "  Translate 0.75 0.6 0.0\n"
+    "  NamedMaterial \"glass\"\n"
+    "  Shape \"sphere\" \"float radius\" 0.55\n"
+    "AttributeEnd\n";
+
+static void test_media_interface_infinite_dispersive(void) {
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(MEDIA_GLASS_ENV_PBRT, strlen(MEDIA_GLASS_ENV_PBRT),
+                                      "media_env.pbrt", &opts, &scene, &err);
+    if (!ok) c_eprintf("    media_env build error: %s\n", err.message);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    Bounds2i full = scene.film.pixel_bounds;
+
+    PbrtRenderStats st_bdpt = {};
+    pbrt_integrate_bdpt(&scene, &opts, &st_bdpt);
+    FilmStats f_bdpt = compute_film_stats(&scene.film, full, st_bdpt.splat_scale);
+
+    pbrt_film_reset(&scene.film);
+    scene.integrator.bootstrap_samples   = 20000;
+    scene.integrator.chains              = 128;
+    scene.integrator.mutations_per_pixel = 32;
+    PbrtRenderStats st_mlt = {};
+    pbrt_integrate_mlt(&scene, &opts, &st_mlt);
+    FilmStats f_mlt = compute_film_stats(&scene.film, full, st_mlt.splat_scale);
+
+    f64 d = rel_diff(f_bdpt.mean_rgb, f_mlt.mean_rgb);
+    c_printf("    Media+Env+BK7: BDPT=%.4f (rays=%lld) MLT=%.4f (rays=%lld) diff=%.2f%%\n",
+             f_bdpt.mean_rgb, (long long)st_bdpt.total_rays,
+             f_mlt.mean_rgb, (long long)st_mlt.total_rays, d * 100.0);
+
+    EXPECT_EQ_I64(f_bdpt.bad_count, 0);
+    EXPECT_EQ_I64(f_mlt.bad_count, 0);
+    EXPECT_TRUE(f_bdpt.mean_rgb > 0.1);
+    EXPECT_TRUE(f_mlt.mean_rgb > 0.1);
+    EXPECT_TRUE(d < 0.04);
+
+    pbrt_scene_destroy(&scene);
+}
+
+/* ============================================================================
+ * Main Entry Point (Zero-CRT c_main)
+ * ============================================================================ */
+
+int c_main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+
+    c_printf("=== P5-B C23 BDPT, LightPath & MLT Integrator Parity Test Suite ===\n");
+    TEST_RUN(cornell_bdpt_lightpath_mlt_parity);
+    TEST_RUN(552_spp_and_crop_splat_invariance);
+    TEST_RUN(385_veach_correct_shading_normal);
+    TEST_RUN(media_interface_infinite_dispersive);
+
+    c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);
+    return g_test_failed == 0 ? 0 : 1;
+}

@@ -1,0 +1,14 @@
+{
+  "name": "pbrt/spectrum_data",
+  "version": "0.1.0",
+  "description": "Embedded CIE 1931 and named illuminant/material spectral data tables",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "dependencies": {
+    "lml/core": "github:lml-pkg/lml-std@main#core"
+  },
+  "sources": [
+    "spectrum_data.ll"
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "name": "pbrt-ll",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "src/pbrt_main.ll"
+  ],
+  "testSources": [
+    "tests/test_main.ll",
+    "tests/test_runtime.ll",
+    "tests/test_math.ll",
+    "tests/test_io.ll",
+    "tests/test_io_ext.ll",
+    "tests/test_core.ll",
+    "tests/test_phase5.ll",
+    "tests/test_phase6.ll",
+    "tests/test_phase7.ll",
+    "tests/test_parity_fixes.ll"
+  ],
+  "testExclude": [
+    "src/pbrt_main.ll"
+  ],
+  "dependencies": {
+    "pbrt/lib": "path:lib"
+  },
+  "devDependencies": {
+    "lml/test": "github:lml-pkg/lml-std@main#test"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/pbrt"
+    },
+    "linux-x86_64": {
+      "cpu": "native"
+    }
+  }
+}

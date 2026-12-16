@@ -1,0 +1,161 @@
+// c/src/codec/codec.h — Shared Zero-libc codec contracts (deflate/gzip, images, Ptex, PLY, NanoVDB).
+#pragma once
+
+#include "sys/types.h"
+
+// ============================================================================
+// 1. Deflate / Zlib / Gzip (RFC 1951 / 1950 / 1952)
+// ============================================================================
+
+u32  c_crc32(u32 crc, const u8 *data, usize len);
+u32  c_adler32(u32 adler, const u8 *data, usize len);
+
+// Returns heap-allocated buffer (sys_free by caller) or nullptr on error.
+[[nodiscard]] u8 *c_inflate_raw(const u8 *src, usize src_len, usize *out_len, usize max_out);
+[[nodiscard]] u8 *c_zlib_decompress(const u8 *src, usize src_len, usize *out_len);
+[[nodiscard]] u8 *c_gzip_decompress(const u8 *src, usize src_len, usize *out_len);
+
+// Into caller-provided output buffer (fast path for EXR/PNG/Ptex tiles/scanlines).
+// Returns decompressed byte count, or -1 on error.
+isize c_inflate_raw_into(const u8 *src, usize src_len, u8 *dst, usize dst_cap);
+isize c_zlib_decompress_into(const u8 *src, usize src_len, u8 *dst, usize dst_cap);
+
+// Compression (zlib / raw deflate / gzip). Returns heap buffer (sys_free by caller).
+[[nodiscard]] u8 *c_deflate_raw(const u8 *src, usize src_len, usize *out_len, i32 level);
+[[nodiscard]] u8 *c_zlib_compress(const u8 *src, usize src_len, usize *out_len, i32 level);
+[[nodiscard]] u8 *c_gzip_compress(const u8 *src, usize src_len, usize *out_len, i32 level);
+
+// ============================================================================
+// 2. Unified Image Container (PNG, EXR, PFM, QOI, TGA, HDR)
+// ============================================================================
+
+typedef enum : u8 {
+    CIMG_FMT_U8    = 0, // 8-bit unsigned (sRGB for color, linear for alpha/encoding=linear)
+    CIMG_FMT_HALF  = 1, // IEEE-754 binary16
+    CIMG_FMT_FLOAT = 2, // IEEE-754 binary32
+} CImgPixelFmt;
+
+typedef enum : u8 {
+    CIMG_ENC_AUTO   = 0, // sRGB for U8 PNG/TGA/QOI, linear for EXR/PFM/HDR
+    CIMG_ENC_SRGB   = 1,
+    CIMG_ENC_LINEAR = 2,
+    CIMG_ENC_GAMMA  = 3,
+} CImgEncoding;
+
+typedef enum : u8 {
+    CIMG_CS_SRGB       = 0,
+    CIMG_CS_DCI_P3     = 1,
+    CIMG_CS_REC2020    = 2,
+    CIMG_CS_ACES2065_1 = 3,
+} CImgColorSpace;
+
+typedef struct {
+    i32            width;
+    i32            height;
+    i32            n_channels;   // 1 (Y/A), 3 (RGB), 4 (RGBA), or N for generic EXR
+    CImgPixelFmt   fmt;
+    CImgColorSpace colorspace;
+    bool           has_alpha;
+    bool           alpha_linear; // true: channel 3 is linear (e.g. PNG RGBA alpha, matches v4)
+    f32           *pixels_f32;   // interleaved [y * width * n_channels + x * n_channels + c]
+    u8            *pixels_u8;    // optional compact u8 storage when loaded with keep_u8
+    // Optional metadata (EXR dataWindow / displayWindow)
+    i32            data_x0, data_y0, data_x1, data_y1;
+    i32            full_w, full_h;
+    f32            render_time_sec;
+    i32            spp;
+} CImage;
+
+void c_image_free(CImage *img);
+
+// Auto-dispatch by extension / magic bytes (PNG, EXR, PFM, QOI, TGA, HDR)
+bool c_image_read(const char *path, CImgEncoding enc, f32 gamma, CImage *out);
+bool c_image_write(const char *path, const CImage *img);
+
+// Format-specific readers & writers
+bool c_png_read_mem(const u8 *data, usize len, CImgEncoding enc, f32 gamma, CImage *out);
+bool c_png_write(const char *path, const CImage *img);
+bool c_pfm_read_mem(const u8 *data, usize len, CImage *out);
+bool c_pfm_write(const char *path, const CImage *img);
+bool c_qoi_read_mem(const u8 *data, usize len, CImgEncoding enc, CImage *out);
+bool c_qoi_write(const char *path, const CImage *img);
+bool c_tga_read_mem(const u8 *data, usize len, CImgEncoding enc, CImage *out);
+bool c_hdr_read_mem(const u8 *data, usize len, CImage *out);
+bool c_exr_read_mem(const u8 *data, usize len, CImage *out);
+bool c_exr_write(const char *path, const CImage *img, bool write_half);
+
+// ============================================================================
+// 3. Ptex Texture Reader & Filter (kroken)
+// ============================================================================
+
+typedef struct CPtexTexture CPtexTexture;
+
+CPtexTexture *c_ptex_open(const char *path);
+void          c_ptex_close(CPtexTexture *ptx);
+i32           c_ptex_num_faces(const CPtexTexture *ptx);
+i32           c_ptex_num_channels(const CPtexTexture *ptx);
+// Evaluates Ptex face at (u, v) with filter footprint (du, dv) into out_rgba[4].
+void          c_ptex_eval(const CPtexTexture *ptx, i32 face_id, f32 u, f32 v,
+                          f32 dudx, f32 dvdx, f32 dudy, f32 dvdy, f32 out_rgba[4]);
+
+// ============================================================================
+// 4. PLY TriQuadMesh (ASCII + fast Binary-LE/BE + gzip + #556 tri/quad face_indices)
+// ============================================================================
+
+typedef struct {
+    f32  *p;               // 3 * n_verts (x, y, z)
+    f32  *n;               // 3 * n_verts or nullptr
+    f32  *uv;              // 2 * n_verts or nullptr
+    i32   n_verts;
+    i32  *tri_indices;     // 3 * n_tris
+    i32   n_tris;
+    i32  *quad_indices;    // 4 * n_quads (BLP order: 0,1,3,2 matching pbrt-v4)
+    i32   n_quads;
+    i32  *tri_face_indices;  // n_tris or nullptr (#556)
+    i32  *quad_face_indices; // n_quads or nullptr (#556)
+} CTriQuadMesh;
+
+void c_triquad_free(CTriQuadMesh *m);
+bool c_ply_read(const char *path, CTriQuadMesh *out);
+bool c_ply_write(const char *path, const CTriQuadMesh *m);
+void c_triquad_convert_to_only_triangles(CTriQuadMesh *m);
+void c_triquad_compute_normals(CTriQuadMesh *m);
+
+typedef f32  (*CDisplaceDistFn)(const f32 p0[3], const f32 p1[3], void *ctx);
+typedef void (*CDisplaceEvalFn)(f32 *p, const f32 *n, const f32 *uv, i32 n_verts, void *ctx);
+bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, f32 max_dist,
+                        CDisplaceEvalFn disp_fn, void *ctx, CTriQuadMesh *out);
+
+// ============================================================================
+// 5. NanoVDB Grid Reader & MajorantGrid (bunny-cloud, disney-cloud, explosion)
+// ============================================================================
+
+typedef struct CNanoVdbGrid CNanoVdbGrid;
+
+// Stack/thread-local 3-level ReadAccessor cache (reuse across ray-marching steps)
+typedef struct CNanoVdbAccessor {
+    const CNanoVdbGrid *grid;
+    i32   leaf_kx, leaf_ky, leaf_kz;
+    i32   lower_kx, lower_ky, lower_kz;
+    i32   upper_kx, upper_ky, upper_kz;
+    usize leaf_off;
+    usize lower_off;
+    usize upper_off;
+} CNanoVdbAccessor;
+
+CNanoVdbGrid *c_nanovdb_load(const char *path, const char *grid_name);
+void          c_nanovdb_free(CNanoVdbGrid *g);
+void          c_nanovdb_world_bounds(const CNanoVdbGrid *g, f32 bmin[3], f32 bmax[3]);
+void          c_nanovdb_index_bounds(const CNanoVdbGrid *g, i32 imin[3], i32 imax[3]);
+void          c_nanovdb_world_to_index(const CNanoVdbGrid *g, const f32 pw[3], f32 pi[3]);
+void          c_nanovdb_world_to_index_dir(const CNanoVdbGrid *g, const f32 dw[3], f32 di[3]);
+void          c_nanovdb_accessor_init(CNanoVdbAccessor *acc, const CNanoVdbGrid *g);
+f32           c_nanovdb_sample_world(const CNanoVdbGrid *g, const f32 pw[3]);
+f32           c_nanovdb_sample_world_acc(CNanoVdbAccessor *acc, const f32 pw[3]);
+f32           c_nanovdb_sample_index(const CNanoVdbGrid *g, f32 ix, f32 iy, f32 iz);
+f32           c_nanovdb_sample_index_acc(CNanoVdbAccessor *acc, f32 ix, f32 iy, f32 iz);
+f32           c_nanovdb_get_voxel(const CNanoVdbGrid *g, i32 ix, i32 iy, i32 iz);
+f32           c_nanovdb_max_value(const CNanoVdbGrid *g);
+
+// Build a res[3] MajorantGrid (max density per macro-cell over world bounds)
+void          c_nanovdb_build_majorant(const CNanoVdbGrid *g, i32 rx, i32 ry, i32 rz, f32 *out_max);

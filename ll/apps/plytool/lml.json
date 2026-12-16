@@ -1,0 +1,24 @@
+{
+  "name": "pbrt-plytool",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "triquad_ply.ll",
+    "plytool.ll"
+  ],
+  "dependencies": {
+    "pbrt/io": "path:../../lib/io"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/plytool"
+    },
+    "linux-x86_64": {
+      "cpu": "native"
+    }
+  }
+}

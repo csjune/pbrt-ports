@@ -1,3 +1,4 @@
+# C# (.NET)
 bin/
 obj/
 bin-double/
@@ -5,11 +6,27 @@ obj-double/
 .vs/
 *.user
 TestResults/
+
+# C++ optimized port (v4o/)
+v4o/build*/
+
+# LLVM IR (ll/)
+ll/build/
+ll/apps/*/build/
+ll/lib/data/bin/rgbspectrum_*.bin
+__pycache__/
+*.tmp
+*.pfm
+
+# Render outputs
 *.exr
 *.png
 !docs/**/*.png
-# Test images
-!tests/Pbrt.Tests/Data/*.exr
+
+# Test fixtures
+!cs/tests/Pbrt.Tests/Data/*.exr
+!ll/tests/data/*.exr
+!ll/tests/data/*.png
 
 # Porting notes (kept out of the repository)
 PORTING.md

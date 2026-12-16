@@ -1,0 +1,159 @@
+// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+// The pbrt source code is licensed under the Apache License, Version 2.0.
+// SPDX: Apache-2.0
+//
+// C# port of src/pbrt/film_test.cpp
+
+namespace Pbrt.Tests;
+
+public class FilmTests
+{
+    // Radiance arriving at a SpectralFilm pixel may be provided via AddSample()
+    // (camera paths), AddSplat() (light paths, as in the LightPathIntegrator),
+    // or a mix of the two (BDPT). Check that the final RGB and spectral bucket
+    // values are the same regardless of how the radiance is split between them.
+    // (https://github.com/mmp/pbrt-v4/issues/558)
+    [Fact]
+    public void SpectralFilm_SplatMatchesSample()
+    {
+        const Float lambdaMin = 400, lambdaMax = 700;
+        // Radiance that varies linearly with wavelength, so that its average
+        // over a bucket is its value at the bucket's center.
+        static Float Lfunc(Float lambda) => 1 + (lambda - lambdaMin) / (lambdaMax - lambdaMin);
+
+        BoxFilter boxFilter = new(new Vector2f(0.5f, 0.5f));
+        Point2i resolution = new(1, 1);
+        FilmBaseParameters fp = new(resolution, new Bounds2i(new Point2i(0, 0), resolution), boxFilter,
+                                    1f, PixelSensor.CreateDefault(), "test.exr");
+
+        // Returns the final image for a single-pixel film where
+        // |sampleFraction| of the radiance is provided via AddSample() and the
+        // rest via AddSplat().
+        Image Render(int nBuckets, Float sampleFraction)
+        {
+            SpectralFilm film = new(fp, lambdaMin, lambdaMax, nBuckets, RGBColorSpace.sRGB,
+                                    Infinity, writeFP16: false);
+
+            // Stratify the wavelength samples so that every bucket receives the
+            // same number of them, evenly spaced over the bucket. Both estimates
+            // are then exact (up to floating-point error) for the linear Lfunc.
+            int nSamples = 64 * nBuckets * NSpectrumSamples;
+            for (int i = 0; i < nSamples; ++i)
+            {
+                SampledWavelengths lambda = film.SampleWavelengths((i + 0.5f) / nSamples);
+                SampledSpectrum L = default;
+                for (int j = 0; j < NSpectrumSamples; ++j)
+                    L[j] = Lfunc(lambda[j]);
+
+                if (sampleFraction > 0)
+                    film.AddSample(new Point2i(0, 0), sampleFraction * L, lambda, new VisibleSurface(), 1);
+                if (sampleFraction < 1)
+                    film.AddSplat(new Point2f(0.5f, 0.5f), (1 - sampleFraction) * L, lambda);
+            }
+
+            ImageMetadata metadata = new();
+            return film.GetImage(metadata, 1f / nSamples);
+        }
+
+        foreach (int nBuckets in (int[])[1, 15, 30, 64])
+        {
+            Image @ref = Render(nBuckets, 1);
+
+            foreach (Float sampleFraction in (Float[])[1f, 0.5f, 0f])
+            {
+                Image image = Render(nBuckets, sampleFraction);
+                Assert.Equal(3 + nBuckets, image.NChannels());
+
+                // RGB should match the AddSample()-only film.
+                for (int c = 0; c < 3; ++c)
+                {
+                    Float v = image.GetChannel(new Point2i(0, 0), c);
+                    Float vRef = @ref.GetChannel(new Point2i(0, 0), c);
+                    Assert.True(FMath.Abs(vRef - v) <= 1e-3f * vRef,
+                                $"nBuckets {nBuckets}, sampleFraction {sampleFraction}, RGB channel {c}: {v} vs {vRef}");
+                }
+
+                // Spectral buckets store the bucket's average radiance, scaled
+                // by CIE_Y_integral (see SpectralFilm::AddSample()).
+                for (int b = 0; b < nBuckets; ++b)
+                {
+                    Float lambdaCenter = Lerp((b + 0.5f) / nBuckets, lambdaMin, lambdaMax);
+                    Float expected = CIE_Y_integral * Lfunc(lambdaCenter);
+                    Float v = image.GetChannel(new Point2i(0, 0), 3 + b);
+                    Assert.True(FMath.Abs(expected - v) <= 1e-3f * expected,
+                                $"nBuckets {nBuckets}, sampleFraction {sampleFraction}, bucket {b}: {v} vs {expected}");
+                }
+            }
+        }
+    }
+
+    // When a path's secondary wavelengths have been terminated (e.g., due to
+    // dispersion), only lambda[0] carries a valid radiance estimate. Check that
+    // SpectralFilm ignores the radiance values at the terminated wavelengths,
+    // including when clamping, and that it weights lambda[0]'s value correctly
+    // relative to non-terminated samples in the spectral bucket averages.
+    // (https://github.com/mmp/pbrt-v4/pull/550)
+    [Fact]
+    public void SpectralFilm_TerminatedSecondaryWavelengths()
+    {
+        const Float lambdaMin = 400, lambdaMax = 700;
+        // Radiance for samples with and without terminated secondary
+        // wavelengths, respectively. Both are linear in wavelength, so that
+        // their averages over a bucket are their values at the bucket's center.
+        static Float t(Float lambda) => (lambda - lambdaMin) / (lambdaMax - lambdaMin);
+        static Float LTerminated(Float lambda) => 2 + 2 * t(lambda);
+        static Float LFull(Float lambda) => 1 - 0.5f * t(lambda);
+        // Radiance at terminated wavelengths; it should have no effect.
+        const Float LIgnored = 1000;
+
+        BoxFilter boxFilter = new(new Vector2f(0.5f, 0.5f));
+        Point2i resolution = new(1, 1);
+        FilmBaseParameters fp = new(resolution, new Bounds2i(new Point2i(0, 0), resolution), boxFilter,
+                                    1f, PixelSensor.CreateDefault(), "test.exr");
+
+        // A finite maxComponentValue that is larger than all of the valid
+        // radiance values should not cause any clamping.
+        foreach (Float maxComponentValue in (Float[])[Infinity, 100])
+        {
+            foreach (int nBuckets in (int[])[1, 15, 30, 64])
+            {
+                SpectralFilm film = new(fp, lambdaMin, lambdaMax, nBuckets, RGBColorSpace.sRGB,
+                                        maxComponentValue, writeFP16: false);
+
+                // Provide pairs of samples, one with terminated secondary
+                // wavelengths and one without, so that the pixel's radiance is
+                // the average of LTerminated and LFull. As in the
+                // SplatMatchesSample test, stratify the wavelengths so that each
+                // bucket's estimate is exact for linear radiance functions.
+                int nSamples = 64 * nBuckets * NSpectrumSamples;
+                for (int i = 0; i < nSamples; ++i)
+                {
+                    SampledWavelengths lambda = film.SampleWavelengths((i + 0.5f) / nSamples);
+                    SampledSpectrum L = default;
+                    for (int j = 0; j < NSpectrumSamples; ++j)
+                        L[j] = LFull(lambda[j]);
+                    film.AddSample(new Point2i(0, 0), L, lambda, new VisibleSurface(), 1);
+
+                    lambda.TerminateSecondary();
+                    L = new SampledSpectrum(LIgnored);
+                    L[0] = LTerminated(lambda[0]);
+                    film.AddSample(new Point2i(0, 0), L, lambda, new VisibleSurface(), 1);
+                }
+
+                ImageMetadata metadata = new();
+                Image image = film.GetImage(metadata);
+                Assert.Equal(3 + nBuckets, image.NChannels());
+
+                for (int b = 0; b < nBuckets; ++b)
+                {
+                    Float lambdaCenter = Lerp((b + 0.5f) / nBuckets, lambdaMin, lambdaMax);
+                    Float expected = CIE_Y_integral *
+                                     (LTerminated(lambdaCenter) + LFull(lambdaCenter)) / 2;
+                    Float v = image.GetChannel(new Point2i(0, 0), 3 + b);
+                    Assert.True(FMath.Abs(expected - v) <= 1e-3f * expected,
+                                $"nBuckets {nBuckets}, maxComponentValue {maxComponentValue}, bucket {b}: {v} vs {expected}");
+                }
+            }
+        }
+    }
+}

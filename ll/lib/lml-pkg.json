@@ -1,0 +1,49 @@
+{
+  "name": "pbrt/lib",
+  "version": "0.1.0",
+  "description": "Zero-CRT / zero-libc pure LLVM IR port of pbrt-v4 CPU renderer library",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "dependencies": {
+    "pbrt/runtime": "path:runtime",
+    "pbrt/math_core": "path:math",
+    "pbrt/io": "path:io"
+  },
+  "sources": [
+    "data/primes_data.ll",
+    "data/sobol_matrices.ll",
+    "data/pmj02_tables.ll",
+    "data/bluenoise_data.ll",
+    "data/rgb2spec_tables.ll",
+    "math/sampling.ll",
+    "math/scattering.ll",
+    "io/ptex.ll",
+    "io/nanovdb.ll",
+    "io/display.ll",
+    "core/ray_interaction.ll",
+    "core/shapes.ll",
+    "core/shapes_ext.ll",
+    "core/curves.ll",
+    "core/media.ll",
+    "core/bvh.ll",
+    "core/accel_extra.ll",
+    "core/textures_proc.ll",
+    "core/bssrdf.ll",
+    "core/bxdf.ll",
+    "core/realistic_cam.ll",
+    "core/film_camera.ll",
+    "core/lights.ll",
+    "scene/scene.ll",
+    "scene/lexer.ll",
+    "scene/parser.ll",
+    "scene/format_upgrade.ll",
+    "integrators/path.ll",
+    "integrators/volpath.ll",
+    "integrators/wavefront.ll",
+    "integrators/ao_simple.ll",
+    "integrators/bdpt.ll",
+    "integrators/mlt.ll",
+    "integrators/sppm.ll"
+  ]
+}

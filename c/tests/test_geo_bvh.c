@@ -1,0 +1,1436 @@
+/*
+ * tests/test_geo_bvh.c — Zero-CRT C23 unit, parity & speed tests for geo/shapes & geo/bvh.
+ */
+#include "codec/codec.h"
+#include "core/bssrdf.h"
+#include "core/sampling.h"
+#include "core/transform.h"
+#include "core/vecmath.h"
+#include "geo/bvh.h"
+#include "geo/shapes.h"
+#include "sys/io_fmt.h"
+#include "sys/math.h"
+#include "sys/mem.h"
+#include "sys/test_harness.h"
+#include "sys/thread.h"
+#include "sys/types.h"
+
+/* ============================================================================
+ * 0. Compile-Time Layout & Alignment Invariants
+ * ============================================================================ */
+
+static_assert(sizeof(PbrtCWBVH8Node) == 128, "PbrtCWBVH8Node must be 128 bytes");
+static_assert(alignof(PbrtCWBVH8Node) == 64, "PbrtCWBVH8Node must be 64-byte aligned");
+static_assert(sizeof(PbrtTri8) == 288, "PbrtTri8 must be 288 bytes");
+static_assert(sizeof(PbrtHotCurve) == 64, "PbrtHotCurve must be 64 bytes");
+static_assert(sizeof(PbrtHotBLP) == 64, "PbrtHotBLP must be 64 bytes");
+
+static void test_static_layouts(void) {
+    EXPECT_EQ_I64(sizeof(PbrtCWBVH8Node), 128);
+    EXPECT_EQ_I64(alignof(PbrtCWBVH8Node), 64);
+    EXPECT_EQ_I64(sizeof(PbrtTri8), 288);
+    EXPECT_EQ_I64(sizeof(PbrtHotCurve), 64);
+    EXPECT_EQ_I64(sizeof(PbrtHotBLP), 64);
+}
+
+/* ============================================================================
+ * Helper: Build Unit Cube / Tetrahedron / Grid Triangle Meshes
+ * ============================================================================ */
+
+static void make_grid_trimesh(i32 nx, i32 ny, f32 x0, f32 y0, f32 x1, f32 y1, f32 z,
+                              PbrtTriangleMesh *out) {
+    memset(out, 0, sizeof(*out));
+    i32 nv = (nx + 1) * (ny + 1);
+    i32 nt = nx * ny * 2;
+    out->n_verts      = nv;
+    out->n_tris       = nt;
+    out->p            = (Vec3f *)sys_alloc((usize)nv * sizeof(Vec3f));
+    out->n            = (Vec3f *)sys_alloc((usize)nv * sizeof(Vec3f));
+    out->uv           = (Vec2f *)sys_alloc((usize)nv * sizeof(Vec2f));
+    out->indices      = (i32 *)sys_alloc((usize)(3 * nt) * sizeof(i32));
+    out->face_indices = (i32 *)sys_alloc((usize)nt * sizeof(i32));
+
+    for (i32 iy = 0; iy <= ny; ++iy) {
+        f32 v = (f32)iy / (f32)ny;
+        for (i32 ix = 0; ix <= nx; ++ix) {
+            f32 u = (f32)ix / (f32)nx;
+            i32 idx = iy * (nx + 1) + ix;
+            out->p[idx]  = vec3(f32_lerp(u, x0, x1), f32_lerp(v, y0, y1), z);
+            out->n[idx]  = vec3(0.0f, 0.0f, 1.0f);
+            out->uv[idx] = vec2(u, v);
+        }
+    }
+    i32 t = 0;
+    for (i32 iy = 0; iy < ny; ++iy) {
+        for (i32 ix = 0; ix < nx; ++ix) {
+            i32 v00 = iy * (nx + 1) + ix;
+            i32 v10 = v00 + 1;
+            i32 v01 = v00 + (nx + 1);
+            i32 v11 = v01 + 1;
+            out->indices[3 * t + 0] = v00;
+            out->indices[3 * t + 1] = v10;
+            out->indices[3 * t + 2] = v11;
+            out->face_indices[t]    = t;
+            ++t;
+            out->indices[3 * t + 0] = v00;
+            out->indices[3 * t + 1] = v11;
+            out->indices[3 * t + 2] = v01;
+            out->face_indices[t]    = t;
+            ++t;
+        }
+    }
+}
+
+static void make_box_trimesh(Vec3f bmin, Vec3f bmax, PbrtTriangleMesh *out) {
+    memset(out, 0, sizeof(*out));
+    Vec3f verts[8] = {
+        { bmin.x, bmin.y, bmin.z },
+        { bmax.x, bmin.y, bmin.z },
+        { bmax.x, bmax.y, bmin.z },
+        { bmin.x, bmax.y, bmin.z },
+        { bmin.x, bmin.y, bmax.z },
+        { bmax.x, bmin.y, bmax.z },
+        { bmax.x, bmax.y, bmax.z },
+        { bmin.x, bmax.y, bmax.z },
+    };
+    /* Outward CCW faces */
+    i32 tris[36] = {
+        /* -z */ 0, 2, 1,  0, 3, 2,
+        /* +z */ 4, 5, 6,  4, 6, 7,
+        /* -y */ 0, 1, 5,  0, 5, 4,
+        /* +y */ 3, 7, 6,  3, 6, 2,
+        /* -x */ 0, 4, 7,  0, 7, 3,
+        /* +x */ 1, 2, 6,  1, 6, 5,
+    };
+    out->n_verts = 8;
+    out->n_tris  = 12;
+    out->p       = (Vec3f *)sys_alloc(sizeof(verts));
+    out->indices = (i32 *)sys_alloc(sizeof(tris));
+    memcpy(out->p, verts, sizeof(verts));
+    memcpy(out->indices, tris, sizeof(tris));
+}
+
+static void make_octa_sphere_trimesh(Vec3f center, f32 radius, i32 levels,
+                                     PbrtTriangleMesh *out) {
+    /* Closed outward-oriented octahedron, Loop-subdivided and projected onto sphere */
+    Vec3f base_p[6] = {
+        {  1,  0,  0 }, { -1,  0,  0 },
+        {  0,  1,  0 }, {  0, -1,  0 },
+        {  0,  0,  1 }, {  0,  0, -1 },
+    };
+    i32 base_idx[24] = {
+        0, 2, 4,   2, 1, 4,   1, 3, 4,   3, 0, 4,
+        2, 0, 5,   1, 2, 5,   3, 1, 5,   0, 3, 5,
+    };
+    Transform id = xf_identity();
+    bool ok = pbrt_loop_subdiv(&id, false, levels, base_idx, 24, base_p, 6, out);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    for (i32 i = 0; i < out->n_verts; ++i) {
+        Vec3f dir = v3_norm(out->p[i]);
+        out->p[i] = v3_add(center, v3_scale(dir, radius));
+        if (out->n) out->n[i] = dir;
+    }
+}
+
+/* ============================================================================
+ * 1. Watertight Shared-Edge Triangle Test + Spherical Triangle Sampling
+ * ============================================================================ */
+
+static void test_triangle_watertight_and_sampling(void) {
+    /* 1a. Shared-edge watertightness across 4x4 grid (32 triangles) */
+    PbrtTriangleMesh grid = {};
+    make_grid_trimesh(4, 4, -2.0f, -2.0f, 2.0f, 2.0f, 3.0f, &grid);
+
+    PbrtRNG rng = pbrt_rng_make(101, 42);
+    i32 edge_rays = 0;
+    i32 edge_hits = 0;
+
+    /* Shoot rays directly on internal horizontal, vertical, and diagonal shared edges */
+    for (i32 i = 1; i < 4; ++i) {
+        f32 coord = -2.0f + (f32)i; /* exact shared edge line x=coord or y=coord */
+        for (i32 s = 0; s < 100; ++s) {
+            f32 t_along = f32_lerp(((f32)s + 0.5f) / 100.0f, -1.95f, 1.95f);
+            Vec3f targets[3] = {
+                vec3(coord, t_along, 3.0f),              /* vertical shared edge */
+                vec3(t_along, coord, 3.0f),              /* horizontal shared edge */
+                vec3(t_along, t_along + (f32)(i - 2), 3.0f), /* diagonal shared edge */
+            };
+            for (i32 k = 0; k < 3; ++k) {
+                if (targets[k].x <= -1.99f || targets[k].x >= 1.99f ||
+                    targets[k].y <= -1.99f || targets[k].y >= 1.99f)
+                    continue;
+                Vec3f orig = vec3(
+                    f32_lerp(pbrt_rng_f32(&rng), -1.5f, 1.5f),
+                    f32_lerp(pbrt_rng_f32(&rng), -1.5f, 1.5f),
+                    f32_lerp(pbrt_rng_f32(&rng), -2.0f, 0.5f));
+                Vec3f dir = v3_norm(v3_sub(targets[k], orig));
+                Ray ray = ray_make(orig, dir, 0.0f, -1);
+
+                bool hit_any = false;
+                f32 best_t = PBRT_INF;
+                for (i32 ti = 0; ti < grid.n_tris; ++ti) {
+                    SurfaceInteraction si;
+                    f32 th = 0.0f;
+                    if (pbrt_triangle_intersect(&grid, ti, ray, best_t, &si, &th)) {
+                        hit_any = true;
+                        best_t  = th;
+                    }
+                }
+                ++edge_rays;
+                if (hit_any) {
+                    ++edge_hits;
+                    f32 exp_t = (3.0f - orig.z) / dir.z;
+                    EXPECT_NEAR_F32(best_t, exp_t, 1e-4f);
+                }
+            }
+        }
+    }
+    /* Shared vertices too */
+    for (i32 ix = 1; ix < 4; ++ix) {
+        for (i32 iy = 1; iy < 4; ++iy) {
+            Vec3f vtx = vec3(-2.0f + (f32)ix, -2.0f + (f32)iy, 3.0f);
+            for (i32 s = 0; s < 20; ++s) {
+                Vec3f orig = vec3(
+                    f32_lerp(pbrt_rng_f32(&rng), -2.0f, 2.0f),
+                    f32_lerp(pbrt_rng_f32(&rng), -2.0f, 2.0f),
+                    -1.0f);
+                Ray ray = ray_make(orig, v3_norm(v3_sub(vtx, orig)), 0.0f, -1);
+                bool hit_any = false;
+                for (i32 ti = 0; ti < grid.n_tris; ++ti) {
+                    if (pbrt_triangle_intersect_p(&grid, ti, ray, PBRT_INF)) {
+                        hit_any = true;
+                        break;
+                    }
+                }
+                ++edge_rays;
+                if (hit_any) ++edge_hits;
+            }
+        }
+    }
+    EXPECT_TRUE(edge_rays > 800);
+    EXPECT_EQ_I64(edge_hits, edge_rays);
+
+    /* 1b. Triangle Area, Uniform Sample & Solid-Angle Spherical Triangle Sample/PDF */
+    EXPECT_NEAR_F32(pbrt_triangle_area(&grid, 0), 0.5f, 1e-6f);
+    EXPECT_NEAR_F32(pbrt_triangle_pdf(&grid, 0), 2.0f, 1e-6f);
+
+    PbrtShapeSampleContext ctx = {};
+    ctx.p  = vec3(-1.3f, -1.2f, 1.0f);
+    ctx.n  = vec3(0.0f, 0.0f, 1.0f);
+    ctx.ns = ctx.n;
+
+    f32 exact_sa = pbrt_triangle_solid_angle(&grid, 0, ctx.p);
+    EXPECT_TRUE(exact_sa > 0.05f && exact_sa < 1.0f);
+
+    f64 sum_inv_pdf = 0.0;
+    constexpr i32 N_SAMPLES = 2048;
+    for (i32 i = 0; i < N_SAMPLES; ++i) {
+        Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        PbrtShapeSample ss = pbrt_triangle_sample_from_ctx(&grid, 0, &ctx, u);
+        EXPECT_TRUE(ss.valid && ss.pdf > 0.0f);
+        Vec3f wi = v3_norm(v3_sub(ss.p, ctx.p));
+        f32 pdf_eval = pbrt_triangle_pdf_from_ctx(&grid, 0, &ctx, wi);
+        EXPECT_NEAR_F32(ss.pdf, pdf_eval, 1e-3f * ss.pdf + 1e-4f);
+        sum_inv_pdf += 1.0 / (f64)ss.pdf;
+    }
+    f64 est_sa = sum_inv_pdf / (f64)N_SAMPLES;
+    EXPECT_NEAR_F64(est_sa, (f64)exact_sa, 0.02 * (f64)exact_sa);
+
+    pbrt_trimesh_destroy(&grid);
+}
+
+/* ============================================================================
+ * 2. Analytic Shapes (Sphere, Cylinder, Disk) & BilinearPatchMesh
+ * ============================================================================ */
+
+static f32 alpha_const_eval(void *ctx, i32 alpha_tex_id, Vec2f uv, i32 face_index) {
+    (void)uv; (void)face_index;
+    const f32 *vals = (const f32 *)ctx;
+    return vals[alpha_tex_id];
+}
+
+static void test_analytic_shapes_and_blp(void) {
+    PbrtRNG rng = pbrt_rng_make(202, 7);
+
+    /* 2a. Sphere: full transformed + clipped partial sphere + alpha test */
+    {
+        Transform xf = xf_compose(xf_translate(vec3(1.0f, -2.0f, 3.0f)),
+                                  xf_rotate_y(30.0f));
+        PbrtSphere sph = pbrt_sphere_make(xf, false, 1.5f, -1.5f, 1.5f, 360.0f);
+        EXPECT_NEAR_F32(pbrt_sphere_area(&sph), 4.0f * PBRT_PI * 1.5f * 1.5f, 1e-3f);
+
+        Ray r = ray_make(vec3(1.0f, -2.0f, -2.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        EXPECT_TRUE(pbrt_sphere_intersect(&sph, r, PBRT_INF, nullptr, nullptr, -1, 0.5f, &si, &th));
+        EXPECT_NEAR_F32(th, 3.5f, 1e-4f);
+        EXPECT_NEAR_F32(si.p.z, 1.5f, 1e-4f);
+        EXPECT_NEAR_F32(v3_dot(si.n, vec3(0.0f, 0.0f, -1.0f)), 1.0f, 1e-4f);
+        EXPECT_TRUE(pbrt_sphere_intersect_p(&sph, r, PBRT_INF, nullptr, nullptr, -1, 0.5f));
+
+        /* Alpha rejection passes through front face & misses when alpha == 0 */
+        f32 alpha_vals[2] = { 0.0f, 1.0f };
+        EXPECT_TRUE(!pbrt_sphere_intersect(&sph, r, PBRT_INF, alpha_const_eval, alpha_vals, 0, 0.5f, &si, &th));
+        EXPECT_TRUE(pbrt_sphere_intersect(&sph, r, PBRT_INF, alpha_const_eval, alpha_vals, 1, 0.5f, &si, &th));
+
+        /* SampleFromCtx / PDFFromCtx consistency & solid-angle integral */
+        PbrtShapeSampleContext ctx = {};
+        ctx.p = vec3(1.0f, -2.0f, -3.0f); /* distance d = 6, radius r = 1.5 */
+        f32 sin2_max = (1.5f * 1.5f) / (6.0f * 6.0f);
+        f32 cos_max  = c_sqrtf(1.0f - sin2_max);
+        f32 exact_sa = 2.0f * PBRT_PI * (1.0f - cos_max);
+        f64 sum_inv_pdf = 0.0;
+        for (i32 i = 0; i < 1024; ++i) {
+            PbrtShapeSample ss = pbrt_sphere_sample_from_ctx(&sph, &ctx,
+                                                             vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+            EXPECT_TRUE(ss.valid && ss.pdf > 0.0f);
+            Vec3f wi = v3_norm(v3_sub(ss.p, ctx.p));
+            f32 pdf_c = pbrt_sphere_pdf_from_ctx(&sph, &ctx, wi);
+            EXPECT_NEAR_F32(ss.pdf, pdf_c, 1e-3f * ss.pdf + 1e-4f);
+            sum_inv_pdf += 1.0 / (f64)ss.pdf;
+        }
+        EXPECT_NEAR_F64(sum_inv_pdf / 1024.0, (f64)exact_sa, 0.01 * (f64)exact_sa);
+
+        /* Clipped partial sphere: ray passes through cut front cap and hits back wall */
+        PbrtSphere partial = pbrt_sphere_make(xf_identity(), false, 1.0f, -0.5f, 0.5f, 180.0f);
+        EXPECT_NEAR_F32(pbrt_sphere_area(&partial), PBRT_PI * 1.0f * 1.0f, 1e-4f);
+        Ray rp = ray_make(vec3(0.0f, -2.0f, 0.0f), vec3(0.0f, 1.0f, 0.0f), 0.0f, -1);
+        /* Front face is at y=-1 (phi = 270 deg > 180 deg -> clipped!), back face at y=+1 (phi=90 deg -> hit!) */
+        EXPECT_TRUE(pbrt_sphere_intersect(&partial, rp, PBRT_INF, nullptr, nullptr, -1, 0.5f, &si, &th));
+        EXPECT_NEAR_F32(th, 3.0f, 1e-4f);
+    }
+
+    /* 2b. Cylinder */
+    {
+        PbrtCylinder cyl = pbrt_cylinder_make(xf_translate(vec3(0.0f, 0.0f, 1.0f)),
+                                              false, 2.0f, -1.0f, 3.0f, 360.0f);
+        EXPECT_NEAR_F32(pbrt_cylinder_area(&cyl), 2.0f * PBRT_PI * 2.0f * 4.0f, 1e-3f);
+        Ray rc = ray_make(vec3(-5.0f, 0.0f, 2.0f), vec3(1.0f, 0.0f, 0.0f), 0.0f, -1);
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        EXPECT_TRUE(pbrt_cylinder_intersect(&cyl, rc, PBRT_INF, nullptr, nullptr, -1, 0.5f, &si, &th));
+        EXPECT_NEAR_F32(th, 3.0f, 1e-4f);
+        EXPECT_NEAR_F32(si.n.x, -1.0f, 1e-4f);
+
+        PbrtShapeSampleContext ctx = {};
+        ctx.p = vec3(-6.0f, 0.0f, 2.0f);
+        i32 valid_cnt = 0;
+        for (i32 i = 0; i < 256; ++i) {
+            PbrtShapeSample ss = pbrt_cylinder_sample_from_ctx(&cyl, &ctx,
+                                                               vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+            if (ss.valid) {
+                ++valid_cnt;
+                Vec3f wi = v3_norm(v3_sub(ss.p, ctx.p));
+                f32 pdf_c = pbrt_cylinder_pdf_from_ctx(&cyl, &ctx, wi);
+                EXPECT_TRUE(pdf_c > 0.0f);
+            }
+        }
+        EXPECT_TRUE(valid_cnt > 100);
+    }
+
+    /* 2c. Disk (annulus with inner_radius and phi_max = 180 deg) */
+    {
+        PbrtDisk d = pbrt_disk_make(xf_identity(), false, 2.0f, 3.0f, 1.0f, 180.0f);
+        EXPECT_NEAR_F32(pbrt_disk_area(&d), 0.5f * PBRT_PI * (9.0f - 1.0f), 1e-4f);
+
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        /* Miss inner hole */
+        Ray r_hole = ray_make(vec3(0.0f, 0.5f, 0.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        EXPECT_TRUE(!pbrt_disk_intersect(&d, r_hole, PBRT_INF, nullptr, nullptr, -1, 0.5f, &si, &th));
+        /* Miss phi > 180 deg (y < 0) */
+        Ray r_phi = ray_make(vec3(0.0f, -2.0f, 0.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        EXPECT_TRUE(!pbrt_disk_intersect(&d, r_phi, PBRT_INF, nullptr, nullptr, -1, 0.5f, &si, &th));
+        /* Valid hit at (0, 2, 2) */
+        Ray r_hit = ray_make(vec3(0.0f, 2.0f, 0.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        EXPECT_TRUE(pbrt_disk_intersect(&d, r_hit, PBRT_INF, nullptr, nullptr, -1, 0.5f, &si, &th));
+        EXPECT_NEAR_F32(th, 2.0f, 1e-5f);
+        EXPECT_NEAR_F32(si.n.z, 1.0f, 1e-5f);
+
+        PbrtShapeSampleContext ctx = {};
+        ctx.p = vec3(0.0f, 2.0f, -2.0f);
+        for (i32 i = 0; i < 128; ++i) {
+            PbrtShapeSample ss = pbrt_disk_sample_from_ctx(&d, &ctx,
+                                                           vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+            EXPECT_TRUE(ss.valid && ss.pdf > 0.0f);
+            Vec3f wi = v3_norm(v3_sub(ss.p, ctx.p));
+            f32 pdf_c = pbrt_disk_pdf_from_ctx(&d, &ctx, wi);
+            EXPECT_NEAR_F32(ss.pdf, pdf_c, 1e-3f * ss.pdf + 1e-4f);
+        }
+    }
+
+    /* 2d. BilinearPatchMesh: planar rectangle (spherical rect sampling!) + twisted saddle quad */
+    {
+        Vec3f pts[8] = {
+            /* Patch 0 (planar 2x3 rectangle at z=4): p00, p10, p01, p11 */
+            { -1.0f, -1.5f, 4.0f }, { 1.0f, -1.5f, 4.0f },
+            { -1.0f,  1.5f, 4.0f }, { 1.0f,  1.5f, 4.0f },
+            /* Patch 1 (twisted hyperbolic paraboloid saddle): p00, p10, p01, p11 */
+            { -1.0f, -1.0f, 1.0f }, { 1.0f, -1.0f, 3.0f },
+            { -1.0f,  1.0f, 3.0f }, { 1.0f,  1.0f, 1.0f },
+        };
+        i32 idx[8] = { 0, 1, 2, 3,  4, 5, 6, 7 };
+        PbrtBilinearPatchMesh bm = {};
+        bm.n_verts   = 8;
+        bm.n_patches = 2;
+        bm.p         = pts;
+        bm.indices   = idx;
+
+        EXPECT_TRUE(pbrt_blp_is_rectangle(&bm, 0));
+        EXPECT_TRUE(!pbrt_blp_is_rectangle(&bm, 1));
+        EXPECT_NEAR_F32(pbrt_blp_area(&bm, 0), 6.0f, 1e-5f);
+        EXPECT_TRUE(pbrt_blp_area(&bm, 1) > 4.0f);
+
+        /* Spherical rectangle sampling exact solid-angle parity */
+        PbrtShapeSampleContext ctx = {};
+        ctx.p = vec3(0.2f, -0.3f, 1.0f);
+        f32 exact_rect_sa = pbrt_spherical_quad_area(
+            v3_norm(v3_sub(pts[0], ctx.p)), v3_norm(v3_sub(pts[1], ctx.p)),
+            v3_norm(v3_sub(pts[3], ctx.p)), v3_norm(v3_sub(pts[2], ctx.p)));
+        f64 sum_inv_pdf = 0.0;
+        for (i32 i = 0; i < 1024; ++i) {
+            PbrtShapeSample ss = pbrt_blp_sample_from_ctx(&bm, 0, &ctx,
+                                                          vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+            EXPECT_TRUE(ss.valid && ss.pdf > 0.0f);
+            Vec3f wi = v3_norm(v3_sub(ss.p, ctx.p));
+            f32 pdf_c = pbrt_blp_pdf_from_ctx(&bm, 0, &ctx, wi);
+            EXPECT_NEAR_F32(ss.pdf, pdf_c, 1e-3f * ss.pdf + 1e-4f);
+            sum_inv_pdf += 1.0 / (f64)ss.pdf;
+        }
+        EXPECT_NEAR_F64(sum_inv_pdf / 1024.0, (f64)exact_rect_sa, 0.015 * (f64)exact_rect_sa);
+
+        /* Twisted saddle intersection: verify hit point matches bilinear P(u,v) & 2-hit grazing ray */
+        Ray rs = ray_make(vec3(0.25f, -0.35f, -1.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        EXPECT_TRUE(pbrt_blp_intersect(&bm, 1, rs, PBRT_INF, &si, &th));
+        f32 u = si.uv.x, v = si.uv.y;
+        Vec3f p_eval = v3_add(
+            v3_add(v3_scale(pts[4], (1.0f - u) * (1.0f - v)), v3_scale(pts[5], u * (1.0f - v))),
+            v3_add(v3_scale(pts[6], (1.0f - u) * v),          v3_scale(pts[7], u * v)));
+        EXPECT_NEAR_F32(v3_dist(p_eval, ray_at(rs, th)), 0.0f, 1e-4f);
+
+        /* Grazing ray through twisted saddle hits TWICE (along u=v, z(u,u)=1+4u-4u^2 has peak 2.0) */
+        Ray r2 = ray_make(vec3(-2.0f, -2.0f, 1.8f), v3_norm(vec3(1.0f, 1.0f, 0.0f)), 0.0f, -1);
+        PbrtBLPHit hits[2];
+        i32 nh = pbrt_intersect_blp_raw_all(r2, PBRT_INF, pts[4], pts[5], pts[6], pts[7], hits);
+        EXPECT_EQ_I64(nh, 2);
+        if (nh == 2) {
+            EXPECT_TRUE(hits[0].t > 0.0f && hits[0].t < hits[1].t);
+        }
+    }
+}
+
+/* ============================================================================
+ * 3. #568 Cylinder Curve Normal Sign + Flat / Ribbon / HotCurve in CWBVH8
+ * ============================================================================ */
+
+static void test_curves_and_568_fix(void) {
+    /* Vertical cylinder curve along Y at z=5, width=1.0 (radius=0.5) */
+    Vec3f cp[4] = {
+        { 0.0f, -2.0f, 5.0f },
+        { 0.0f, -0.6666667f, 5.0f },
+        { 0.0f,  0.6666667f, 5.0f },
+        { 0.0f,  2.0f, 5.0f },
+    };
+    PbrtCurve cyl_curve = pbrt_curve_make(cp, 1.0f, 1.0f, PBRT_CURVE_CYLINDER,
+                                          nullptr, 0.0f, 1.0f, 2, false, false);
+
+    /* Direct curve test AND split PbrtHotCurve inside CWBVH8 test! */
+    PbrtCurve split_segs[4];
+    i32 n_segs = pbrt_curve_split(&cyl_curve, split_segs);
+    EXPECT_EQ_I64(n_segs, 4);
+
+    PbrtBVHBuilder b;
+    pbrt_bvh_builder_init(&b);
+    pbrt_bvh_builder_add_curves(&b, split_segs, n_segs, 11, -1, -1, -1, -1);
+    PbrtBVH bvh = {};
+    EXPECT_TRUE(pbrt_bvh_build(&b, &bvh));
+    EXPECT_TRUE(bvh.has_hot_curves && bvh.n_hot_curves == 4);
+
+    f32 xs[5] = { -0.35f, -0.20f, 0.0f, 0.20f, 0.35f };
+    for (i32 i = 0; i < 5; ++i) {
+        Ray ray = ray_make(vec3(xs[i], 0.1f, 0.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+
+        SurfaceInteraction si_direct, si_bvh;
+        f32 t_direct = 0.0f, t_bvh = 0.0f;
+        EXPECT_TRUE(pbrt_curve_intersect(&cyl_curve, ray, PBRT_INF, nullptr, nullptr, -1, 0.5f,
+                                         &si_direct, &t_direct));
+        EXPECT_TRUE(pbrt_bvh_intersect(&bvh, ray, PBRT_INF, nullptr, nullptr, 0.5f,
+                                       &si_bvh, &t_bvh));
+        EXPECT_NEAR_F32(t_direct, t_bvh, 1e-4f);
+        EXPECT_EQ_I64(si_bvh.material_id, 11);
+
+        /*
+         * CRITICAL #568 VERIFICATION:
+         * Face-forward shading normal toward wo = -ray.d = (0, 0, -1).
+         * On the left of the vertical cylinder axis (x < 0), outward normal must have n_out.x < 0!
+         * On the right of the axis (x > 0), outward normal must have n_out.x > 0!
+         * Quantitatively: theta = lerp(v, -pi/2, +pi/2) where v = 0.5 + x/width,
+         * so n_out ≈ (sin(theta), 0, -cos(theta)).
+         */
+        Vec3f n_dir = v3_face_forward(si_direct.shading.n, si_direct.wo);
+        Vec3f n_bvh = v3_face_forward(si_bvh.shading.n, si_bvh.wo);
+
+        f32 exp_theta = PBRT_PI * xs[i]; /* width = 1.0 => (v - 0.5) * pi = x * pi */
+        f32 exp_nx    = c_sinf(exp_theta);
+        f32 exp_nz    = -c_cosf(exp_theta);
+
+        EXPECT_NEAR_F32(n_dir.x, exp_nx, 1e-3f);
+        EXPECT_NEAR_F32(n_dir.y, 0.0f,   1e-3f);
+        EXPECT_NEAR_F32(n_dir.z, exp_nz, 1e-3f);
+
+        EXPECT_NEAR_F32(n_bvh.x, exp_nx, 1e-3f);
+        EXPECT_NEAR_F32(n_bvh.y, 0.0f,   1e-3f);
+        EXPECT_NEAR_F32(n_bvh.z, exp_nz, 1e-3f);
+
+        if (xs[i] < 0.0f) EXPECT_TRUE(n_dir.x < -0.5f && n_bvh.x < -0.5f);
+        if (xs[i] > 0.0f) EXPECT_TRUE(n_dir.x >  0.5f && n_bvh.x >  0.5f);
+    }
+
+    pbrt_bvh_destroy(&bvh);
+    pbrt_bvh_builder_destroy(&b);
+
+    /* Flat & Ribbon curves (including Ribbon side-table inside CWBVH8) */
+    {
+        PbrtCurve flat_c = pbrt_curve_make(cp, 0.8f, 0.4f, PBRT_CURVE_FLAT,
+                                           nullptr, 0.0f, 1.0f, 1, false, false);
+        Vec3f rib_n[2] = { v3_norm(vec3(0.2f, 0.0f, -1.0f)), v3_norm(vec3(-0.2f, 0.0f, -1.0f)) };
+        Vec3f cp_rib[4] = {
+            { 3.0f, -2.0f, 5.0f }, { 3.0f, -0.6667f, 5.0f },
+            { 3.0f,  0.6667f, 5.0f }, { 3.0f,  2.0f, 5.0f },
+        };
+        PbrtCurve rib_c = pbrt_curve_make(cp_rib, 0.8f, 0.8f, PBRT_CURVE_RIBBON,
+                                          rib_n, 0.0f, 1.0f, 1, false, false);
+        PbrtCurve both[2] = { flat_c, rib_c };
+
+        PbrtBVHBuilder br;
+        pbrt_bvh_builder_init(&br);
+        pbrt_bvh_builder_add_curves(&br, both, 2, 12, -1, -1, -1, -1);
+        PbrtBVH bvh_r = {};
+        EXPECT_TRUE(pbrt_bvh_build(&br, &bvh_r));
+        /* split_depth=1 splits rib_c into 2 ribbon HotCurves */
+        EXPECT_TRUE(bvh_r.curve_ribbons != nullptr && bvh_r.n_curve_ribbons == 2);
+
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        /* Hit flat curve */
+        Ray rf = ray_make(vec3(0.0f, 0.0f, 0.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        EXPECT_TRUE(pbrt_bvh_intersect(&bvh_r, rf, PBRT_INF, nullptr, nullptr, 0.5f, &si, &th));
+        EXPECT_NEAR_F32(th, 5.0f, 1e-3f);
+        EXPECT_TRUE(v3_abs_dot(si.shading.n, vec3(0.0f, 0.0f, 1.0f)) > 0.99f);
+
+        /* Hit ribbon curve at midpoint (u = 0.5 -> interpolated normal ≈ (0, 0, -1)) */
+        Ray rr = ray_make(vec3(3.0f, 0.0f, 0.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        EXPECT_TRUE(pbrt_bvh_intersect(&bvh_r, rr, PBRT_INF, nullptr, nullptr, 0.5f, &si, &th));
+        EXPECT_NEAR_F32(th, 5.0f, 1e-3f);
+        Vec3f n_rib = v3_face_forward(si.shading.n, si.wo);
+        EXPECT_NEAR_F32(n_rib.x, 0.0f, 1e-2f);
+        EXPECT_NEAR_F32(n_rib.z, -1.0f, 1e-2f);
+
+        pbrt_bvh_destroy(&bvh_r);
+        pbrt_bvh_builder_destroy(&br);
+    }
+
+    /* Degree elevation & B-spline conversion sanity */
+    {
+        Vec3f q[3] = { {0, 0, 0}, {1, 2, 0}, {2, 0, 0} };
+        Vec3f c[4];
+        pbrt_curve_elevate_quad_to_cubic(q, c);
+        EXPECT_NEAR_F32(c[0].x, 0.0f, 1e-6f);
+        EXPECT_NEAR_F32(c[3].x, 2.0f, 1e-6f);
+        /* Midpoint at t=0.5 of quadratic is (1, 1, 0) */
+        Vec3f mid = v3_scale(v3_add(v3_add(c[0], c[3]), v3_scale(v3_add(c[1], c[2]), 3.0f)), 0.125f);
+        EXPECT_NEAR_F32(mid.x, 1.0f, 1e-5f);
+        EXPECT_NEAR_F32(mid.y, 1.0f, 1e-5f);
+    }
+}
+
+/* ============================================================================
+ * 4. LoopSubdiv on Closed Tetrahedron & Cube (Manifold, Normals, Volume)
+ * ============================================================================ */
+
+static void verify_closed_subdiv_mesh(const PbrtTriangleMesh *m, i32 exp_verts, i32 exp_tris) {
+    EXPECT_EQ_I64(m->n_verts, exp_verts);
+    EXPECT_EQ_I64(m->n_tris, exp_tris);
+    EXPECT_TRUE(m->p != nullptr && m->n != nullptr && m->indices != nullptr);
+
+    /* Check smooth unit outward normals */
+    for (i32 i = 0; i < m->n_verts; ++i) {
+        EXPECT_NEAR_F32(v3_len(m->n[i]), 1.0f, 1e-4f);
+        EXPECT_TRUE(v3_dot(m->n[i], m->p[i]) > 0.0f);
+    }
+
+    /* Check closed oriented manifold: every directed edge (a->b) has exact opposite (b->a) */
+    i32 n_he = m->n_tris * 3;
+    i32 matched_he = 0;
+    for (i32 t = 0; t < m->n_tris; ++t) {
+        i32 vi[3] = { m->indices[3 * t], m->indices[3 * t + 1], m->indices[3 * t + 2] };
+        for (i32 k = 0; k < 3; ++k) {
+            i32 a = vi[k], b = vi[(k + 1) % 3];
+            i32 opp_count = 0;
+            for (i32 t2 = 0; t2 < m->n_tris; ++t2) {
+                i32 vj[3] = { m->indices[3 * t2], m->indices[3 * t2 + 1], m->indices[3 * t2 + 2] };
+                for (i32 m2 = 0; m2 < 3; ++m2) {
+                    if (vj[m2] == b && vj[(m2 + 1) % 3] == a) ++opp_count;
+                }
+            }
+            if (opp_count == 1) ++matched_he;
+        }
+    }
+    EXPECT_EQ_I64(matched_he, n_he);
+
+    /* Compute signed volume: sum dot(v0, cross(v1, v2)) / 6 > 0 */
+    f64 vol6 = 0.0;
+    for (i32 t = 0; t < m->n_tris; ++t) {
+        Vec3f v0 = m->p[m->indices[3 * t + 0]];
+        Vec3f v1 = m->p[m->indices[3 * t + 1]];
+        Vec3f v2 = m->p[m->indices[3 * t + 2]];
+        vol6 += (f64)v3_dot(v0, v3_cross(v1, v2));
+    }
+    f64 vol = vol6 / 6.0;
+    EXPECT_TRUE(vol > 0.01);
+}
+
+static void test_loop_subdiv(void) {
+    Transform id = xf_identity();
+
+    /* 4a. Closed outward-oriented tetrahedron (V=4, F=4 -> level 2: F=64, V=34) */
+    {
+        Vec3f tp[4] = {
+            {  1,  1,  1 },
+            { -1, -1,  1 },
+            { -1,  1, -1 },
+            {  1, -1, -1 },
+        };
+        /* Verify outward CCW orientation: dot(v0, cross(v1-v0, v2-v0)) > 0 */
+        i32 ti[12] = {
+            0, 1, 3,
+            0, 2, 1,
+            0, 3, 2,
+            1, 2, 3,
+        };
+        PbrtTriangleMesh sub = {};
+        EXPECT_TRUE(pbrt_loop_subdiv(&id, false, 2, ti, 12, tp, 4, &sub));
+        verify_closed_subdiv_mesh(&sub, 34, 64);
+        pbrt_trimesh_destroy(&sub);
+    }
+
+    /* 4b. Closed unit cube (V=8, F=12 -> level 2: F=192, V=98) */
+    {
+        PbrtTriangleMesh cube = {};
+        make_box_trimesh(vec3(-1.0f, -1.0f, -1.0f), vec3(1.0f, 1.0f, 1.0f), &cube);
+        PbrtTriangleMesh sub = {};
+        EXPECT_TRUE(pbrt_loop_subdiv(&id, false, 2, cube.indices, cube.n_tris * 3,
+                                     cube.p, cube.n_verts, &sub));
+        verify_closed_subdiv_mesh(&sub, 98, 192);
+        pbrt_trimesh_destroy(&sub);
+        pbrt_trimesh_destroy(&cube);
+    }
+}
+
+/* ============================================================================
+ * 5. CWBVH8 + Tri8 + AlphaTri8 + HotCurve + HotBLP + Analytic vs Brute-Force
+ * ============================================================================ */
+
+static f32 mixed_alpha_eval(void *ctx, i32 alpha_tex_id, Vec2f uv, i32 face_index) {
+    (void)ctx; (void)face_index;
+    switch (alpha_tex_id) {
+    case 0: return 0.0f; /* fully transparent */
+    case 1: return 1.0f; /* fully opaque */
+    case 2: {            /* 4x4 checkerboard alpha */
+        i32 cx = (i32)c_floorf(uv.x * 4.0f);
+        i32 cy = (i32)c_floorf(uv.y * 4.0f);
+        return ((cx + cy) & 1) ? 1.0f : 0.0f;
+    }
+    case 3:              /* smooth gradient in [0, 1] */
+        return f32_clamp(0.5f * (uv.x + uv.y), 0.0f, 1.0f);
+    default: return 1.0f;
+    }
+}
+
+typedef struct BruteForceScene {
+    const PbrtTriangleMesh      *meshes[8];
+    i32                          mesh_mat[8];
+    i32                          mesh_alpha[8];
+    i32                          n_meshes;
+
+    const PbrtBilinearPatchMesh *blps[4];
+    i32                          blp_mat[4];
+    i32                          blp_alpha[4];
+    i32                          n_blps;
+
+    PbrtSphere                   spheres[4];
+    i32                          sph_mat[4];
+    i32                          sph_alpha[4];
+    i32                          n_spheres;
+
+    PbrtCylinder                 cyls[4];
+    i32                          cyl_mat[4];
+    i32                          cyl_alpha[4];
+    i32                          n_cyls;
+
+    PbrtDisk                     disks[4];
+    i32                          disk_mat[4];
+    i32                          disk_alpha[4];
+    i32                          n_disks;
+
+    const PbrtCurve             *curves;
+    i32                          n_curves;
+    i32                          curve_mat;
+    i32                          curve_alpha;
+} BruteForceScene;
+
+static bool brute_force_intersect(const BruteForceScene *sc, Ray ray, f32 t_max,
+                                  PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
+                                  SurfaceInteraction *out_si, f32 *out_t,
+                                  u32 *out_shape_id, u32 *out_prim_id) {
+    bool hit = false;
+    f32 best_t = t_max;
+    SurfaceInteraction best_si = {};
+    u32 best_sid = 0, best_pid = 0;
+
+    for (i32 mi = 0; mi < sc->n_meshes; ++mi) {
+        const PbrtTriangleMesh *m = sc->meshes[mi];
+        for (i32 ti = 0; ti < m->n_tris; ++ti) {
+            i32 i0 = m->indices[3 * ti + 0];
+            i32 i1 = m->indices[3 * ti + 1];
+            i32 i2 = m->indices[3 * ti + 2];
+            PbrtTriHit th;
+            if (!pbrt_intersect_triangle_raw(ray, best_t, m->p[i0], m->p[i1], m->p[i2], &th))
+                continue;
+            Vec2f uv = m->uv
+                ? vec2(th.b0 * m->uv[i0].x + th.b1 * m->uv[i1].x + th.b2 * m->uv[i2].x,
+                       th.b0 * m->uv[i0].y + th.b1 * m->uv[i1].y + th.b2 * m->uv[i2].y)
+                : vec2(th.b1, th.b2);
+            i32 fi = m->face_indices ? m->face_indices[ti] : 0;
+            if (!pbrt_alpha_test(alpha_fn, alpha_ctx, sc->mesh_alpha[mi], uv, fi, ray, th.t, alpha_u))
+                continue;
+            best_t = th.t;
+            pbrt_triangle_interaction_from_hit(m, ti, th, ray.time, v3_norm(v3_neg(ray.d)), &best_si);
+            best_si.material_id = sc->mesh_mat[mi];
+            best_sid = (u32)mi;
+            best_pid = (u32)ti;
+            hit = true;
+        }
+    }
+
+    for (i32 bi = 0; bi < sc->n_blps; ++bi) {
+        const PbrtBilinearPatchMesh *bm = sc->blps[bi];
+        for (i32 pi = 0; pi < bm->n_patches; ++pi) {
+            i32 i00 = bm->indices[4 * pi + 0], i10 = bm->indices[4 * pi + 1];
+            i32 i01 = bm->indices[4 * pi + 2], i11 = bm->indices[4 * pi + 3];
+            PbrtBLPHit bh[2];
+            i32 nh = pbrt_intersect_blp_raw_all(ray, best_t, bm->p[i00], bm->p[i10],
+                                                bm->p[i01], bm->p[i11], bh);
+            for (i32 h = 0; h < nh; ++h) {
+                if (bh[h].t >= best_t) continue;
+                Vec2f uv = bh[h].uv;
+                if (bm->uv) {
+                    f32 u = bh[h].uv.x, v = bh[h].uv.y;
+                    uv = v2_add(v2_add(v2_scale(bm->uv[i00], (1 - u) * (1 - v)),
+                                       v2_scale(bm->uv[i10], u * (1 - v))),
+                                v2_add(v2_scale(bm->uv[i01], (1 - u) * v),
+                                       v2_scale(bm->uv[i11], u * v)));
+                }
+                i32 fi = bm->face_indices ? bm->face_indices[pi] : 0;
+                if (!pbrt_alpha_test(alpha_fn, alpha_ctx, sc->blp_alpha[bi], uv, fi, ray, bh[h].t, alpha_u))
+                    continue;
+                best_t = bh[h].t;
+                pbrt_blp_interaction_from_hit(bm, pi, bh[h].uv, ray.time, v3_norm(v3_neg(ray.d)), &best_si);
+                best_si.material_id = sc->blp_mat[bi];
+                best_sid = (u32)bi;
+                best_pid = (u32)pi;
+                hit = true;
+                break;
+            }
+        }
+    }
+
+    for (i32 i = 0; i < sc->n_spheres; ++i) {
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        if (pbrt_sphere_intersect(&sc->spheres[i], ray, best_t, alpha_fn, alpha_ctx,
+                                  sc->sph_alpha[i], alpha_u, &si, &th)) {
+            best_t = th;
+            best_si = si;
+            best_si.material_id = sc->sph_mat[i];
+            best_sid = (u32)i;
+            best_pid = 0;
+            hit = true;
+        }
+    }
+
+    for (i32 i = 0; i < sc->n_cyls; ++i) {
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        if (pbrt_cylinder_intersect(&sc->cyls[i], ray, best_t, alpha_fn, alpha_ctx,
+                                    sc->cyl_alpha[i], alpha_u, &si, &th)) {
+            best_t = th;
+            best_si = si;
+            best_si.material_id = sc->cyl_mat[i];
+            best_sid = (u32)i;
+            best_pid = 0;
+            hit = true;
+        }
+    }
+
+    for (i32 i = 0; i < sc->n_disks; ++i) {
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        if (pbrt_disk_intersect(&sc->disks[i], ray, best_t, alpha_fn, alpha_ctx,
+                                sc->disk_alpha[i], alpha_u, &si, &th)) {
+            best_t = th;
+            best_si = si;
+            best_si.material_id = sc->disk_mat[i];
+            best_sid = (u32)i;
+            best_pid = 0;
+            hit = true;
+        }
+    }
+
+    for (i32 i = 0; i < sc->n_curves; ++i) {
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        if (pbrt_curve_intersect(&sc->curves[i], ray, best_t, alpha_fn, alpha_ctx,
+                                 sc->curve_alpha, alpha_u, &si, &th)) {
+            best_t = th;
+            best_si = si;
+            best_si.material_id = sc->curve_mat;
+            best_sid = 0;
+            best_pid = (u32)i;
+            hit = true;
+        }
+    }
+
+    if (hit) {
+        if (out_si) *out_si = best_si;
+        if (out_t) *out_t = best_t;
+        if (out_shape_id) *out_shape_id = best_sid;
+        if (out_prim_id) *out_prim_id = best_pid;
+    }
+    return hit;
+}
+
+static void test_cwbvh8_vs_bruteforce(void) {
+    /* Build diverse mixed scene: opaque sphere mesh + 3 alpha grids + BLP + analytic + curves */
+    PbrtTriangleMesh sph_mesh = {};
+    make_octa_sphere_trimesh(vec3(-2.5f, 0.0f, 0.0f), 1.4f, 2, &sph_mesh); /* 128 tris */
+
+    PbrtTriangleMesh alpha_grid_checker = {};
+    make_grid_trimesh(4, 4, -1.5f, -1.5f, 1.5f, 1.5f, 1.2f, &alpha_grid_checker); /* 32 tris, checker */
+
+    PbrtTriangleMesh alpha_grid_grad = {};
+    make_grid_trimesh(4, 4, -1.5f, -1.5f, 1.5f, 1.5f, -0.8f, &alpha_grid_grad); /* 32 tris, smooth alpha */
+
+    PbrtTriangleMesh alpha_grid_zero = {};
+    make_grid_trimesh(2, 2, -2.0f, -2.0f, 2.0f, 2.0f, 0.2f, &alpha_grid_zero); /* 8 tris, alpha=0 */
+
+    /* Bilinear patch mesh: 2 quads */
+    Vec3f blp_pts[8] = {
+        { 1.5f, -1.5f, -1.0f }, { 3.5f, -1.5f, -1.0f }, { 1.5f, 1.5f, -1.0f }, { 3.5f, 1.5f, -1.0f },
+        { 1.5f, -1.5f,  0.5f }, { 3.5f, -1.5f,  1.8f }, { 1.5f, 1.5f,  1.8f }, { 3.5f, 1.5f,  0.5f },
+    };
+    i32 blp_idx[8] = { 0, 1, 2, 3,  4, 5, 6, 7 };
+    PbrtBilinearPatchMesh blpm = {};
+    blpm.n_verts = 8; blpm.n_patches = 2; blpm.p = blp_pts; blpm.indices = blp_idx;
+
+    /* Analytic shapes */
+    PbrtSphere   an_sph  = pbrt_sphere_make(xf_translate(vec3(0.0f, 2.4f, 0.0f)), false, 0.8f, -0.8f, 0.8f, 360.0f);
+    PbrtCylinder an_cyl  = pbrt_cylinder_make(xf_translate(vec3(0.0f, -2.4f, 0.0f)), false, 0.6f, -1.0f, 1.0f, 360.0f);
+    PbrtDisk     an_disk = pbrt_disk_make(xf_translate(vec3(2.5f, 2.5f, 0.0f)), false, 0.0f, 0.9f, 0.25f, 360.0f);
+
+    /* Curves (split into 8 pre-blossomed HotCurves) */
+    Vec3f c_cp[4] = {
+        { -3.0f, -2.0f, 2.0f }, { -2.0f, -0.5f, 2.4f },
+        { -1.0f,  0.8f, 1.6f }, {  0.0f,  2.0f, 2.0f },
+    };
+    PbrtCurve base_curve = pbrt_curve_make(c_cp, 0.35f, 0.15f, PBRT_CURVE_CYLINDER,
+                                           nullptr, 0.0f, 1.0f, 3, false, false);
+    PbrtCurve segs[8];
+    i32 n_segs = pbrt_curve_split(&base_curve, segs);
+    EXPECT_EQ_I64(n_segs, 8);
+
+    BruteForceScene bf = {};
+    bf.meshes[0] = &sph_mesh;           bf.mesh_mat[0] = 10; bf.mesh_alpha[0] = -1;
+    bf.meshes[1] = &alpha_grid_checker; bf.mesh_mat[1] = 11; bf.mesh_alpha[1] = 2;
+    bf.meshes[2] = &alpha_grid_grad;    bf.mesh_mat[2] = 12; bf.mesh_alpha[2] = 3;
+    bf.meshes[3] = &alpha_grid_zero;    bf.mesh_mat[3] = 13; bf.mesh_alpha[3] = 0;
+    bf.n_meshes  = 4;
+
+    bf.blps[0] = &blpm; bf.blp_mat[0] = 20; bf.blp_alpha[0] = -1; bf.n_blps = 1;
+    bf.spheres[0] = an_sph;  bf.sph_mat[0] = 30; bf.sph_alpha[0] = -1; bf.n_spheres = 1;
+    bf.cyls[0]    = an_cyl;  bf.cyl_mat[0] = 31; bf.cyl_alpha[0] = -1; bf.n_cyls    = 1;
+    bf.disks[0]   = an_disk; bf.disk_mat[0] = 32; bf.disk_alpha[0] = -1; bf.n_disks  = 1;
+    bf.curves     = segs; bf.n_curves = n_segs; bf.curve_mat = 40; bf.curve_alpha = -1;
+
+    /* Build CWBVH8 */
+    PbrtBVHBuilder b;
+    pbrt_bvh_builder_init(&b);
+    pbrt_bvh_builder_add_trimesh(&b, &sph_mesh,           10, -1, -1, -1, -1);
+    pbrt_bvh_builder_add_trimesh(&b, &alpha_grid_checker, 11, -1, -1, -1, 2);
+    pbrt_bvh_builder_add_trimesh(&b, &alpha_grid_grad,    12, -1, -1, -1, 3);
+    pbrt_bvh_builder_add_trimesh(&b, &alpha_grid_zero,    13, -1, -1, -1, 0);
+    pbrt_bvh_builder_add_blpmesh(&b, &blpm,               20, -1, -1, -1, -1);
+    pbrt_bvh_builder_add_sphere(&b,  &an_sph,             30, -1, -1, -1, -1);
+    pbrt_bvh_builder_add_cylinder(&b,&an_cyl,             31, -1, -1, -1, -1);
+    pbrt_bvh_builder_add_disk(&b,    &an_disk,            32, -1, -1, -1, -1);
+    pbrt_bvh_builder_add_curves(&b,  segs, n_segs,        40, -1, -1, -1, -1);
+
+    PbrtBVH bvh = {};
+    EXPECT_TRUE(pbrt_bvh_build(&b, &bvh));
+    EXPECT_TRUE(bvh.n_nodes > 0);
+    EXPECT_TRUE(bvh.n_tri8_blocks > 0);
+    EXPECT_TRUE(bvh.n_alpha_blocks > 0);
+    EXPECT_TRUE(bvh.n_hot_curves == 8);
+    EXPECT_TRUE(bvh.n_hot_blps == 2);
+
+    /* Trace 2,000 rays (including 100 exact axis-aligned rays) with fixed alpha_u = 0.42f */
+    PbrtRNG rng = pbrt_rng_make(555, 999);
+    i32 mismatches = 0;
+    i32 total_hits = 0;
+    i32 hit_opaque_tri = 0, hit_alpha_tri = 0, hit_blp = 0, hit_analytic = 0, hit_curve = 0;
+
+    for (i32 ri = 0; ri < 2500; ++ri) {
+        f32 alpha_u = (ri < 2000) ? 0.42f : PBRT_ALPHA_U_HASH;
+        Ray ray;
+        if (ri < 100) {
+            /* Exact axis-aligned rays (testing IEEE-754 1/0 slab handling) */
+            i32 axis = ri % 3;
+            f32 u1 = f32_lerp(pbrt_rng_f32(&rng), -3.5f, 3.5f);
+            f32 u2 = f32_lerp(pbrt_rng_f32(&rng), -3.5f, 3.5f);
+            Vec3f o = (axis == 0) ? vec3(-6.0f, u1, u2) :
+                      (axis == 1) ? vec3(u1, -6.0f, u2) : vec3(u1, u2, -6.0f);
+            Vec3f d = (axis == 0) ? vec3(1, 0, 0) :
+                      (axis == 1) ? vec3(0, 1, 0) : vec3(0, 0, 1);
+            ray = ray_make(o, d, 0.0f, -1);
+        } else {
+            Vec3f orig = vec3(
+                f32_lerp(pbrt_rng_f32(&rng), -5.0f, 5.0f),
+                f32_lerp(pbrt_rng_f32(&rng), -5.0f, 5.0f),
+                f32_lerp(pbrt_rng_f32(&rng), -5.0f, 5.0f));
+            Vec3f tgt = vec3(
+                f32_lerp(pbrt_rng_f32(&rng), -3.5f, 3.5f),
+                f32_lerp(pbrt_rng_f32(&rng), -3.0f, 3.0f),
+                f32_lerp(pbrt_rng_f32(&rng), -1.5f, 2.5f));
+            ray = ray_make(orig, v3_norm(v3_sub(tgt, orig)), 0.0f, -1);
+        }
+
+        SurfaceInteraction si_bf = {}, si_bvh = {};
+        f32 t_bf = 0.0f, t_bvh = 0.0f;
+        u32 sid_bf = 0, pid_bf = 0;
+
+        bool h_bf  = brute_force_intersect(&bf, ray, PBRT_INF, mixed_alpha_eval, nullptr, alpha_u,
+                                           &si_bf, &t_bf, &sid_bf, &pid_bf);
+        bool h_bvh = pbrt_bvh_intersect(&bvh, ray, PBRT_INF, mixed_alpha_eval, nullptr, alpha_u,
+                                        &si_bvh, &t_bvh);
+        bool p_bvh = pbrt_bvh_intersect_p(&bvh, ray, PBRT_INF, mixed_alpha_eval, nullptr, alpha_u);
+
+        if (h_bf != h_bvh || h_bf != p_bvh) {
+            ++mismatches;
+            if (mismatches <= 5) {
+                c_eprintf("    ray %d mismatch: bf=%d bvh=%d p=%d t_bf=%g t_bvh=%g mat_bf=%d mat_bvh=%d\n",
+                          ri, h_bf, h_bvh, p_bvh, (f64)t_bf, (f64)t_bvh,
+                          si_bf.material_id, si_bvh.material_id);
+            }
+            continue;
+        }
+        if (h_bf) {
+            ++total_hits;
+            if (si_bvh.material_id == 10) ++hit_opaque_tri;
+            else if (si_bvh.material_id == 11 || si_bvh.material_id == 12) ++hit_alpha_tri;
+            else if (si_bvh.material_id == 20) ++hit_blp;
+            else if (si_bvh.material_id >= 30 && si_bvh.material_id <= 32) ++hit_analytic;
+            else if (si_bvh.material_id == 40) ++hit_curve;
+
+            if (c_fabsf(t_bf - t_bvh) > 1e-4f * (1.0f + c_fabsf(t_bf))) {
+                ++mismatches;
+                if (mismatches <= 5) {
+                    c_eprintf("    ray %d t_hit mismatch: bf=%g bvh=%g mat_bf=%d mat_bvh=%d\n",
+                              ri, (f64)t_bf, (f64)t_bvh, si_bf.material_id, si_bvh.material_id);
+                }
+            } else if (si_bf.material_id != si_bvh.material_id ||
+                       (c_fabsf(t_bf - t_bvh) < 1e-6f &&
+                        (sid_bf != si_bvh.shape_id || pid_bf != si_bvh.prim_id))) {
+                /* Allow exact coplanar tie on shared edges if same mesh, otherwise flag mismatch */
+                if (si_bf.material_id != si_bvh.material_id) {
+                    ++mismatches;
+                    if (mismatches <= 5) {
+                        c_eprintf("    ray %d prim mismatch: bf=(m%d,s%u,p%u,t=%g) bvh=(m%d,s%u,p%u,t=%g)\n",
+                                  ri, si_bf.material_id, sid_bf, pid_bf, (f64)t_bf,
+                                  si_bvh.material_id, si_bvh.shape_id, si_bvh.prim_id, (f64)t_bvh);
+                    }
+                }
+            }
+            /* Also test truncated t_max shadow ray just before hit */
+            if (t_bf > 1e-3f) {
+                bool p_short = pbrt_bvh_intersect_p(&bvh, ray, t_bf * 0.99f,
+                                                    mixed_alpha_eval, nullptr, alpha_u);
+                if (p_short) ++mismatches;
+            }
+        }
+    }
+
+    c_printf("    CWBVH8 vs BF (2500 rays): hits=%d (tri=%d alpha=%d blp=%d an=%d curve=%d) mismatches=%d\n",
+             total_hits, hit_opaque_tri, hit_alpha_tri, hit_blp, hit_analytic, hit_curve, mismatches);
+    EXPECT_EQ_I64(mismatches, 0);
+    EXPECT_TRUE(hit_opaque_tri > 200);
+    EXPECT_TRUE(hit_alpha_tri > 100);
+    EXPECT_TRUE(hit_blp > 100);
+    EXPECT_TRUE(hit_analytic > 50);
+    EXPECT_TRUE(hit_curve > 15);
+
+    pbrt_bvh_destroy(&bvh);
+    pbrt_bvh_builder_destroy(&b);
+    pbrt_trimesh_destroy(&sph_mesh);
+    pbrt_trimesh_destroy(&alpha_grid_checker);
+    pbrt_trimesh_destroy(&alpha_grid_grad);
+    pbrt_trimesh_destroy(&alpha_grid_zero);
+}
+
+/* ============================================================================
+ * 6. 2-Level TLAS / BLAS Instancing Test (including negative-det handedness swap)
+ * ============================================================================ */
+
+static void test_tlas_blas_instancing(void) {
+    /* 1 BLAS: Loop-subdivided unit cube (48 tris) */
+    PbrtTriangleMesh cube = {};
+    make_box_trimesh(vec3(-0.5f, -0.5f, -0.5f), vec3(0.5f, 0.5f, 0.5f), &cube);
+    PbrtTriangleMesh blas_mesh = {};
+    Transform id = xf_identity();
+    EXPECT_TRUE(pbrt_loop_subdiv(&id, false, 1, cube.indices, cube.n_tris * 3,
+                                 cube.p, cube.n_verts, &blas_mesh));
+    pbrt_trimesh_destroy(&cube);
+
+    PbrtBVHBuilder bb;
+    pbrt_bvh_builder_init(&bb);
+    pbrt_bvh_builder_add_trimesh(&bb, &blas_mesh, 10, -1, 1, 2, -1);
+    PbrtBVH blas = {};
+    EXPECT_TRUE(pbrt_bvh_build(&bb, &blas));
+    pbrt_bvh_builder_destroy(&bb);
+
+    /* 5 diverse instances in TLAS */
+    PbrtBVHInstance insts[5] = {
+        { &blas, xf_identity(), -1, -1, 0, 0, false },
+        { &blas, xf_compose(xf_translate(vec3(3.0f, 0.0f, 0.0f)), xf_rotate_y(45.0f)),
+          21, 5, 0, 0, false },
+        { &blas, xf_compose(xf_translate(vec3(-3.0f, 0.5f, 0.0f)), xf_scale(2.0f, 0.5f, 1.5f)),
+          22, -1, 0, 0, false },
+        /* Handedness-swapping negative scale + medium override! */
+        { &blas, xf_compose(xf_translate(vec3(0.0f, 3.0f, 0.0f)), xf_scale(-1.2f, 1.0f, 1.0f)),
+          23, -1, 7, 8, true },
+        { &blas, xf_compose(xf_translate(vec3(0.0f, -3.0f, 1.0f)),
+                            xf_compose(xf_rotate_x(35.0f), xf_scale(1.3f, 1.3f, 0.8f))),
+          24, 9, 0, 0, false },
+    };
+
+    PbrtBVHBuilder tb;
+    pbrt_bvh_builder_init(&tb);
+    for (i32 i = 0; i < 5; ++i)
+        pbrt_bvh_builder_add_instance(&tb, &insts[i]);
+    PbrtBVH tlas = {};
+    EXPECT_TRUE(pbrt_bvh_build(&tb, &tlas));
+    EXPECT_EQ_I64(tlas.n_hot_instances, 5);
+    pbrt_bvh_builder_destroy(&tb);
+
+    PbrtRNG rng = pbrt_rng_make(777, 13);
+    i32 mismatches = 0;
+    i32 inst_hits[5] = {};
+
+    for (i32 ri = 0; ri < 1000; ++ri) {
+        i32 target_inst = ri % 5;
+        Vec3f icenter = xf_point(&insts[target_inst].render_from_obj, vec3(0, 0, 0));
+        Vec3f tgt = v3_add(icenter, vec3(
+            f32_lerp(pbrt_rng_f32(&rng), -0.45f, 0.45f),
+            f32_lerp(pbrt_rng_f32(&rng), -0.45f, 0.45f),
+            f32_lerp(pbrt_rng_f32(&rng), -0.45f, 0.45f)));
+        Vec3f orig = vec3(
+            f32_lerp(pbrt_rng_f32(&rng), -7.0f, 7.0f),
+            f32_lerp(pbrt_rng_f32(&rng), -7.0f, 7.0f),
+            f32_lerp(pbrt_rng_f32(&rng), -7.0f, 7.0f));
+        Ray ray = ray_make(orig, v3_norm(v3_sub(tgt, orig)), 0.0f, -1);
+
+        /* Brute-force across the 5 instances */
+        bool h_bf = false;
+        f32 t_bf = PBRT_INF;
+        SurfaceInteraction si_bf = {};
+        i32 best_inst = -1;
+        for (i32 k = 0; k < 5; ++k) {
+            Ray oray = xf_inv_ray(&insts[k].render_from_obj, ray);
+            SurfaceInteraction osi = {};
+            f32 ot = 0.0f;
+            if (pbrt_bvh_intersect(&blas, oray, t_bf, nullptr, nullptr, 0.5f, &osi, &ot)) {
+                t_bf = ot;
+                si_bf = xf_surface_interaction(&insts[k].render_from_obj, &osi);
+                if (insts[k].material_override >= 0) si_bf.material_id = insts[k].material_override;
+                if (insts[k].area_light_override >= 0) si_bf.area_light_id = insts[k].area_light_override;
+                if (insts[k].has_medium_override) {
+                    si_bf.medium_inside  = insts[k].medium_inside;
+                    si_bf.medium_outside = insts[k].medium_outside;
+                }
+                best_inst = k;
+                h_bf = true;
+            }
+        }
+
+        SurfaceInteraction si_tlas = {};
+        f32 t_tlas = 0.0f;
+        bool h_tlas = pbrt_bvh_intersect(&tlas, ray, PBRT_INF, nullptr, nullptr, 0.5f, &si_tlas, &t_tlas);
+        bool p_tlas = pbrt_bvh_intersect_p(&tlas, ray, PBRT_INF, nullptr, nullptr, 0.5f);
+
+        if (h_bf != h_tlas || h_bf != p_tlas) {
+            ++mismatches;
+            continue;
+        }
+        if (h_bf) {
+            ++inst_hits[best_inst];
+            if (c_fabsf(t_bf - t_tlas) > 1e-4f * (1.0f + c_fabsf(t_bf)) ||
+                si_bf.material_id != si_tlas.material_id ||
+                si_bf.area_light_id != si_tlas.area_light_id ||
+                si_bf.medium_inside != si_tlas.medium_inside ||
+                si_bf.medium_outside != si_tlas.medium_outside ||
+                v3_dist(si_bf.p, si_tlas.p) > 2e-4f ||
+                v3_dot(si_bf.n, si_tlas.n) < 0.999f) {
+                ++mismatches;
+            }
+            /* Verify outward normal on negative-scale instance (points away from center!) */
+            if (best_inst == 3) {
+                Vec3f from_c = v3_sub(si_tlas.p, vec3(0.0f, 3.0f, 0.0f));
+                EXPECT_TRUE(v3_dot(si_tlas.n, from_c) > 0.0f);
+                EXPECT_EQ_I64(si_tlas.medium_inside, 7);
+                EXPECT_EQ_I64(si_tlas.medium_outside, 8);
+            }
+        }
+    }
+
+    EXPECT_EQ_I64(mismatches, 0);
+    c_printf("    TLAS/BLAS (1000 rays): inst_hits=[%d, %d, %d, %d, %d] mismatches=%d\n",
+             inst_hits[0], inst_hits[1], inst_hits[2], inst_hits[3], inst_hits[4], mismatches);
+    for (i32 k = 0; k < 5; ++k) EXPECT_TRUE(inst_hits[k] > 50);
+
+    pbrt_bvh_destroy(&tlas);
+    pbrt_bvh_destroy(&blas);
+    pbrt_trimesh_destroy(&blas_mesh);
+
+    /* Edge cases: empty BVH, single-primitive root leaf, and >8 coincident-centroid MultiLeaf */
+    {
+        PbrtBVHBuilder eb;
+        pbrt_bvh_builder_init(&eb);
+        PbrtBVH empty_bvh = {};
+        EXPECT_TRUE(pbrt_bvh_build(&eb, &empty_bvh));
+        EXPECT_EQ_I64(empty_bvh.n_nodes, 0);
+        Ray r0 = ray_make(vec3(0, 0, -5), vec3(0, 0, 1), 0.0f, -1);
+        EXPECT_TRUE(!pbrt_bvh_intersect(&empty_bvh, r0, PBRT_INF, nullptr, nullptr, 0.5f, nullptr, nullptr));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&empty_bvh, r0, PBRT_INF, nullptr, nullptr, 0.5f));
+        pbrt_bvh_destroy(&empty_bvh);
+        pbrt_bvh_builder_destroy(&eb);
+
+        /* Single-triangle root-is-leaf */
+        Vec3f p1[3] = { {-1, -1, 2}, {1, -1, 2}, {0, 1, 2} };
+        i32 i1[3] = { 0, 1, 2 };
+        PbrtTriangleMesh m1 = { .p = p1, .indices = i1, .n_verts = 3, .n_tris = 1 };
+        PbrtBVHBuilder sb;
+        pbrt_bvh_builder_init(&sb);
+        pbrt_bvh_builder_add_trimesh(&sb, &m1, 5, -1, -1, -1, -1);
+        PbrtBVH b1 = {};
+        EXPECT_TRUE(pbrt_bvh_build(&sb, &b1));
+        EXPECT_EQ_I64(b1.n_nodes, 1);
+        f32 th = 0.0f;
+        EXPECT_TRUE(pbrt_bvh_intersect(&b1, r0, PBRT_INF, nullptr, nullptr, 0.5f, nullptr, &th));
+        EXPECT_NEAR_F32(th, 7.0f, 1e-5f);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&b1, r0, PBRT_INF, nullptr, nullptr, 0.5f));
+        pbrt_bvh_destroy(&b1);
+        pbrt_bvh_builder_destroy(&sb);
+
+        /* 12 identical-centroid overlapping triangles -> forces TRI8_MULTI leaf */
+        Vec3f pm[36];
+        i32 im[36];
+        for (i32 k = 0; k < 12; ++k) {
+            f32 s = 0.5f + 0.05f * (f32)k;
+            pm[3 * k + 0] = vec3(-s, -s, 2.0f);
+            pm[3 * k + 1] = vec3( s, -s, 2.0f);
+            pm[3 * k + 2] = vec3( 0,  s, 2.0f);
+            im[3 * k + 0] = 3 * k + 0;
+            im[3 * k + 1] = 3 * k + 1;
+            im[3 * k + 2] = 3 * k + 2;
+        }
+        PbrtTriangleMesh mm = { .p = pm, .indices = im, .n_verts = 36, .n_tris = 12 };
+        PbrtBVHBuilder mb;
+        pbrt_bvh_builder_init(&mb);
+        pbrt_bvh_builder_add_trimesh(&mb, &mm, 6, -1, -1, -1, -1);
+        PbrtBVH bm = {};
+        EXPECT_TRUE(pbrt_bvh_build(&mb, &bm));
+        EXPECT_TRUE(bm.n_multi_leaves >= 1 && bm.n_tri8_blocks >= 2);
+        SurfaceInteraction sim = {};
+        EXPECT_TRUE(pbrt_bvh_intersect(&bm, r0, PBRT_INF, nullptr, nullptr, 0.5f, &sim, &th));
+        EXPECT_NEAR_F32(th, 7.0f, 1e-5f);
+        EXPECT_EQ_I64(sim.material_id, 6);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&bm, r0, PBRT_INF, nullptr, nullptr, 0.5f));
+        pbrt_bvh_destroy(&bm);
+        pbrt_bvh_builder_destroy(&mb);
+    }
+}
+
+/* ============================================================================
+ * 7. pbrt_bvh_probe_bssrdf (Multi-Layer Concentric Shells + BSSRDF Integration)
+ * ============================================================================ */
+
+static void test_bvh_probe_bssrdf(void) {
+    /* 7a. Concentric triangle-mesh boxes (mat=7) + interleaved occluder box (mat=99) */
+    PbrtTriangleMesh outer_box = {}, mid_occluder = {}, inner_box = {};
+    make_box_trimesh(vec3(-2.0f, -2.0f, -2.0f), vec3(2.0f, 2.0f, 2.0f), &outer_box);
+    make_box_trimesh(vec3(-1.5f, -1.5f, -1.5f), vec3(1.5f, 1.5f, 1.5f), &mid_occluder);
+    make_box_trimesh(vec3(-1.0f, -1.0f, -1.0f), vec3(1.0f, 1.0f, 1.0f), &inner_box);
+
+    PbrtBVHBuilder b;
+    pbrt_bvh_builder_init(&b);
+    pbrt_bvh_builder_add_trimesh(&b, &outer_box,    7, -1, -1, -1, -1);
+    pbrt_bvh_builder_add_trimesh(&b, &mid_occluder, 99, -1, -1, -1, -1);
+    pbrt_bvh_builder_add_trimesh(&b, &inner_box,    7, -1, -1, -1, -1);
+
+    PbrtBVH bvh = {};
+    EXPECT_TRUE(pbrt_bvh_build(&b, &bvh));
+    pbrt_bvh_builder_destroy(&b);
+
+    PbrtBVHBSSRDFProbeCtx pctx = {
+        .bvh                = &bvh,
+        .target_material_id = 7,
+        .time               = 0.0f,
+        .alpha_fn           = nullptr,
+        .alpha_ctx          = nullptr,
+        .alpha_u            = 0.5f,
+    };
+
+    /* Probe straight across X from -3 to +3 (segment length 6) */
+    BSSRDFProbeHit hits[16];
+    i32 n_hits = pbrt_bvh_probe_bssrdf(&pctx, vec3(-3.0f, 0.1f, 0.05f),
+                                       vec3(3.0f, 0.1f, 0.05f), hits, 16);
+    EXPECT_EQ_I64(n_hits, 4);
+    if (n_hits == 4) {
+        f32 exp_x[4] = { -2.0f, -1.0f, 1.0f, 2.0f };
+        for (i32 i = 0; i < 4; ++i) {
+            EXPECT_NEAR_F32(hits[i].p.x, exp_x[i], 1e-4f);
+            EXPECT_NEAR_F32(v3_len(hits[i].n), 1.0f, 1e-4f);
+            if (i > 0) EXPECT_TRUE(hits[i].t > hits[i - 1].t);
+        }
+    }
+
+    /* 7b. End-to-end TabulatedBSSRDF sample_sp integration using pbrt_bvh_probe_bssrdf! */
+    const BSSRDFTable *tbl = pbrt_bssrdf_table_get(0.0f, 1.3f);
+    EXPECT_TRUE(tbl != nullptr);
+    TabulatedBSSRDF bssrdf;
+    SampledSpectrum sigma_a = spec_splat(0.15f);
+    SampledSpectrum sigma_s = spec_splat(2.0f);
+    pbrt_bssrdf_init(&bssrdf, vec3(2.0f, 0.1f, 0.05f), vec3(1.0f, 0.0f, 0.0f),
+                     vec3(1.0f, 0.0f, 0.0f), 1.3f, sigma_a, sigma_s, tbl);
+
+    PbrtRNG rng = pbrt_rng_make(808, 17);
+    i32 valid_sp = 0;
+    for (i32 i = 0; i < 64; ++i) {
+        BSSRDFSample bs = {};
+        f32 u1 = pbrt_rng_f32(&rng);
+        Vec2f u2 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        if (pbrt_bssrdf_sample_sp(&bssrdf, u1, u2, pbrt_bvh_probe_bssrdf, &pctx, &bs) && bs.valid) {
+            EXPECT_TRUE(bs.pdf[0] > 0.0f && c_isfinitef(bs.pdf[0]));
+            EXPECT_TRUE(bs.Sp[0] >= 0.0f && c_isfinitef(bs.Sp[0]));
+            ++valid_sp;
+        }
+    }
+    EXPECT_TRUE(valid_sp > 20);
+
+    pbrt_bvh_destroy(&bvh);
+    pbrt_trimesh_destroy(&outer_box);
+    pbrt_trimesh_destroy(&mid_occluder);
+    pbrt_trimesh_destroy(&inner_box);
+
+    /* 7c. Multi-layer analytic concentric spheres (mat=7) + occluder sphere (mat=99) */
+    {
+        PbrtSphere s_out = pbrt_sphere_make(xf_identity(), false, 2.0f, -2.0f, 2.0f, 360.0f);
+        PbrtSphere s_mid = pbrt_sphere_make(xf_identity(), false, 1.5f, -1.5f, 1.5f, 360.0f);
+        PbrtSphere s_in  = pbrt_sphere_make(xf_identity(), false, 1.0f, -1.0f, 1.0f, 360.0f);
+
+        PbrtBVHBuilder bs;
+        pbrt_bvh_builder_init(&bs);
+        pbrt_bvh_builder_add_sphere(&bs, &s_out, 7, -1, -1, -1, -1);
+        pbrt_bvh_builder_add_sphere(&bs, &s_mid, 99, -1, -1, -1, -1);
+        pbrt_bvh_builder_add_sphere(&bs, &s_in,  7, -1, -1, -1, -1);
+        PbrtBVH bvh_s = {};
+        EXPECT_TRUE(pbrt_bvh_build(&bs, &bvh_s));
+        pbrt_bvh_builder_destroy(&bs);
+
+        PbrtBVHBSSRDFProbeCtx sctx = { &bvh_s, 7, 0.0f, nullptr, nullptr, 0.5f };
+        BSSRDFProbeHit shits[16];
+        i32 ns = pbrt_bvh_probe_bssrdf(&sctx, vec3(-3.0f, 0.0f, 0.0f),
+                                       vec3(3.0f, 0.0f, 0.0f), shits, 16);
+        EXPECT_EQ_I64(ns, 4);
+        if (ns == 4) {
+            f32 exp_x[4] = { -2.0f, -1.0f, 1.0f, 2.0f };
+            for (i32 i = 0; i < 4; ++i)
+                EXPECT_NEAR_F32(shits[i].p.x, exp_x[i], 1e-4f);
+        }
+        pbrt_bvh_destroy(&bvh_s);
+    }
+}
+
+/* ============================================================================
+ * 8. Real Production Mesh Smoke + Parity + Speed Test (bistro & ganesha)
+ * ============================================================================ */
+
+static void bench_real_ply_mesh(const char *label, const char *path,
+                                i32 n_verify_rays, i32 n_bench_rays) {
+    if (!sys_file_exists(path)) {
+        c_printf("    [SKIP] missing %s\n", path);
+        return;
+    }
+    f64 t0 = sys_time_sec();
+    CTriQuadMesh tq = {};
+    EXPECT_TRUE(c_ply_read(path, &tq));
+    c_triquad_convert_to_only_triangles(&tq);
+    Transform id = xf_identity();
+    PbrtTriangleMesh mesh = {};
+    EXPECT_TRUE(pbrt_trimesh_from_triquad(&tq, &id, false, &mesh));
+    c_triquad_free(&tq);
+    f64 t_load = sys_time_sec() - t0;
+
+    PbrtBVHBuilder b;
+    pbrt_bvh_builder_init(&b);
+    pbrt_bvh_builder_add_trimesh(&b, &mesh, 1, -1, -1, -1, -1);
+
+    f64 tb0 = sys_time_sec();
+    PbrtBVH bvh = {};
+    EXPECT_TRUE(pbrt_bvh_build(&b, &bvh));
+    f64 t_build = sys_time_sec() - tb0;
+    pbrt_bvh_builder_destroy(&b);
+
+    Bounds3f wb = pbrt_bvh_bounds(&bvh);
+    Vec3f center = v3_scale(v3_add(wb.pmin, wb.pmax), 0.5f);
+    Vec3f diag   = v3_sub(wb.pmax, wb.pmin);
+    f32   rad    = 0.5f * v3_len(diag);
+    EXPECT_TRUE(rad > 0.0f && c_isfinitef(rad));
+
+    /* Parity check vs brute-force on random rays */
+    PbrtRNG rng = pbrt_rng_make(909, 12345);
+    i32 mismatches = 0;
+    for (i32 ri = 0; ri < n_verify_rays; ++ri) {
+        Vec3f dir_o = pbrt_sample_uniform_sphere(vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+        Vec3f orig  = v3_add(center, v3_scale(dir_o, rad * 1.8f));
+        Vec3f tgt   = vec3(
+            f32_lerp(pbrt_rng_f32(&rng), wb.pmin.x, wb.pmax.x),
+            f32_lerp(pbrt_rng_f32(&rng), wb.pmin.y, wb.pmax.y),
+            f32_lerp(pbrt_rng_f32(&rng), wb.pmin.z, wb.pmax.z));
+        Ray ray = ray_make(orig, v3_norm(v3_sub(tgt, orig)), 0.0f, -1);
+
+        f32 t_bf = PBRT_INF;
+        bool h_bf = false;
+        for (i32 ti = 0; ti < mesh.n_tris; ++ti) {
+            PbrtTriHit th;
+            i32 i0 = mesh.indices[3 * ti + 0];
+            i32 i1 = mesh.indices[3 * ti + 1];
+            i32 i2 = mesh.indices[3 * ti + 2];
+            if (pbrt_intersect_triangle_raw(ray, t_bf, mesh.p[i0], mesh.p[i1], mesh.p[i2], &th)) {
+                t_bf = th.t;
+                h_bf = true;
+            }
+        }
+        SurfaceInteraction si = {};
+        f32 t_bvh = 0.0f;
+        bool h_bvh = pbrt_bvh_intersect(&bvh, ray, PBRT_INF, nullptr, nullptr, 0.5f, &si, &t_bvh);
+        if (h_bf != h_bvh || (h_bf && c_fabsf(t_bf - t_bvh) > 1e-4f * (1.0f + c_fabsf(t_bf)))) {
+            ++mismatches;
+        }
+    }
+    EXPECT_EQ_I64(mismatches, 0);
+
+    /* Generate benchmark ray batch aimed at bounding box */
+    Ray *rays = (Ray *)sys_alloc((usize)n_bench_rays * sizeof(Ray));
+    for (i32 ri = 0; ri < n_bench_rays; ++ri) {
+        Vec3f dir_o = pbrt_sample_uniform_sphere(vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+        Vec3f orig  = v3_add(center, v3_scale(dir_o, rad * 1.8f));
+        Vec3f tgt   = vec3(
+            f32_lerp(pbrt_rng_f32(&rng), wb.pmin.x, wb.pmax.x),
+            f32_lerp(pbrt_rng_f32(&rng), wb.pmin.y, wb.pmax.y),
+            f32_lerp(pbrt_rng_f32(&rng), wb.pmin.z, wb.pmax.z));
+        rays[ri] = ray_make(orig, v3_norm(v3_sub(tgt, orig)), 0.0f, -1);
+    }
+
+    f64 tr0 = sys_time_sec();
+    i32 hits = 0;
+    f32 t_sum = 0.0f;
+    for (i32 ri = 0; ri < n_bench_rays; ++ri) {
+        SurfaceInteraction si;
+        f32 th = 0.0f;
+        if (pbrt_bvh_intersect(&bvh, rays[ri], PBRT_INF, nullptr, nullptr, 0.5f, &si, &th)) {
+            ++hits;
+            t_sum += th;
+        }
+    }
+    f64 t_trace = sys_time_sec() - tr0;
+    f64 mrays_s = ((f64)n_bench_rays * 1e-6) / (t_trace > 1e-9 ? t_trace : 1e-9);
+    EXPECT_TRUE(hits > 0 && c_isfinitef(t_sum));
+
+    /* Also benchmark coherent 256x256 primary camera rays */
+    constexpr i32 CW = 256, CH = 256;
+    Vec3f cam_o = v3_add(center, vec3(0.0f, 0.0f, -rad * 2.2f));
+    f64 tc0 = sys_time_sec();
+    i32 chits = 0;
+    f32 ct_sum = 0.0f;
+    for (i32 y = 0; y < CH; ++y) {
+        f32 fy = ((f32)y + 0.5f) / (f32)CH * 2.0f - 1.0f;
+        for (i32 x = 0; x < CW; ++x) {
+            f32 fx = ((f32)x + 0.5f) / (f32)CW * 2.0f - 1.0f;
+            Vec3f tgt = v3_add(center, vec3(fx * rad, fy * rad, 0.0f));
+            Ray cr = ray_make(cam_o, v3_norm(v3_sub(tgt, cam_o)), 0.0f, -1);
+            SurfaceInteraction si;
+            f32 th = 0.0f;
+            if (pbrt_bvh_intersect(&bvh, cr, PBRT_INF, nullptr, nullptr, 0.5f, &si, &th)) {
+                ++chits;
+                ct_sum += th;
+            }
+        }
+    }
+    f64 t_coh = sys_time_sec() - tc0;
+    f64 coh_mrays = ((f64)(CW * CH) * 1e-6) / (t_coh > 1e-9 ? t_coh : 1e-9);
+    EXPECT_TRUE(chits > 0 && c_isfinitef(ct_sum));
+
+    c_printf("    %s: tris=%d nodes=%u tri8=%u (load=%.3fs build=%.3fs) rand=%dk %.2f MRays/s | coh=65k %.2f MRays/s (1T)\n",
+             label, mesh.n_tris, bvh.n_nodes, bvh.n_tri8_blocks,
+             t_load, t_build, n_bench_rays / 1000, mrays_s, coh_mrays);
+
+    sys_free(rays);
+    pbrt_bvh_destroy(&bvh);
+    pbrt_trimesh_destroy(&mesh);
+}
+
+static void test_real_mesh_smoke_and_speed(void) {
+    sys_parallel_init(4);
+    bench_real_ply_mesh(
+        "bistro/mesh_00010.ply",
+        "../private/bench/pbrt-v4-scenes/bistro/geometry/mesh_00010.ply",
+        200, 100000);
+    bench_real_ply_mesh(
+        "ganesha.ply.gz",
+        "../private/bench/pbrt-v4-scenes/ganesha/geometry/ganesha.ply.gz",
+        30, 100000);
+    sys_parallel_cleanup();
+}
+
+/* ============================================================================
+ * Entry Point
+ * ============================================================================ */
+
+int c_main(int argc, char **argv) {
+    (void)argc; (void)argv;
+    c_printf("=== P3-A: C23 Geo Shapes & CWBVH8/Tri8/HotCurve Tests ===\n");
+    TEST_RUN(static_layouts);
+    TEST_RUN(triangle_watertight_and_sampling);
+    TEST_RUN(analytic_shapes_and_blp);
+    TEST_RUN(curves_and_568_fix);
+    TEST_RUN(loop_subdiv);
+    TEST_RUN(cwbvh8_vs_bruteforce);
+    TEST_RUN(tlas_blas_instancing);
+    TEST_RUN(bvh_probe_bssrdf);
+    TEST_RUN(real_mesh_smoke_and_speed);
+    c_printf("Summary: %d passed, %d failed\n", g_test_passed, g_test_failed);
+    return g_test_failed == 0 ? 0 : 1;
+}

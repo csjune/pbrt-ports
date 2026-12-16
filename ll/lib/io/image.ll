@@ -1,0 +1,784 @@
+; lib/io/image.ll -- PBRT I/O dispatch, thread-safe parallel hook wiring, and
+; forwarding shims to lml/fs, lml-ext/img, lml-ext/exr, lml-ext/imgproc, and lml-ext/ply.
+
+%struct.Vec3f = type { float, float, float }
+%struct.LmlImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.SrgbConvCtx = type { ptr, ptr, i64, i64, i32 }
+
+; Core / FS / Thread
+declare void @lml_free(ptr)
+declare i32 @lml_str_len(ptr)
+declare i32 @lml_str_eq(ptr, ptr)
+declare i32 @lml_str_eq_icase(ptr, ptr)
+declare ptr @lml_fs_read_file_alloc(ptr, ptr)
+declare i32 @lml_fs_write_file_raw(ptr, ptr, i64)
+declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
+declare i32 @lml_parallel_num_threads()
+declare void @lml_thread_yield()
+declare float @llvm.fabs.f32(float)
+declare float @llvm.fmuladd.f32(float, float, float)
+
+; lml-ext/img
+declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
+declare void @lml_img_free(ptr)
+declare float @lml_img_get_channel(ptr captures(none), i32, i32, i32, i32) nounwind memory(read)
+declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
+declare i32 @lml_img_decode(ptr, i64, ptr)
+declare i32 @lml_img_encode(ptr, i32, ptr, ptr)
+
+; lml-ext/exr
+declare void @lml_exr_set_parallel_hooks(ptr, ptr, ptr)
+declare void @lml_exr_set_render_time(float)
+declare i32 @lml_exr_decode(ptr, i64, ptr)
+declare i32 @lml_exr_encode(ptr, ptr, ptr)
+declare i32 @lml_exr_lines_per_block(i32)
+declare i32 @lml_exr_huf_decompress(ptr, i64, ptr, i64)
+declare void @lml_exr_wav2d_decode(ptr, i64, i32, i32, i32, i32, i16)
+declare i32 @lml_exr_piz_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
+declare i32 @lml_exr_pxr24_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
+declare i16 @lml_exr_dwa_to_linear(i16)
+declare void @lml_exr_dwa_idct8x8(ptr, i32)
+declare i32 @lml_exr_dwa_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
+declare i32 @lml_exr_decompress_block(i32, ptr, i64, ptr, i64, ptr, i32, i32, i32)
+declare i32 @lml_exr_decode_raw(ptr, i64, ptr, ptr, ptr, ptr, ptr)
+
+; lml-ext/imgproc
+declare void @lml_imgproc_set_parallel_hooks(ptr, ptr)
+declare float @lml_aces_film(float)
+declare float @lml_img_bilerp_channel(ptr captures(none), float, float, i32, i32) nounwind memory(read)
+declare { float, float, float } @lml_img_bilerp_rgb(ptr captures(none), float, float, i32) nounwind memory(read)
+declare i32 @lml_mipmap_init(ptr, ptr, i32, i32, float)
+declare void @lml_mipmap_free(ptr)
+declare { float, float, float } @lml_mipmap_lookup_rgb(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
+declare { float, float, float } @lml_mipmap_lookup_ewa(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
+declare float @lml_mipmap_lookup_float(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
+
+; lml-ext/ply
+declare void @lml_ply_free(ptr)
+declare i32 @lml_ply_read_buf(ptr, i64, ptr)
+declare i32 @lml_ply_read_file(ptr, ptr)
+declare i32 @lml_ply_write_file(ptr, ptr)
+
+@g_io_hooks_init = internal global i32 0, align 4
+
+@s_ext_png = private unnamed_addr constant [5 x i8] c".png\00", align 1
+@s_ext_exr = private unnamed_addr constant [5 x i8] c".exr\00", align 1
+@s_ext_pfm = private unnamed_addr constant [5 x i8] c".pfm\00", align 1
+@s_ext_qoi = private unnamed_addr constant [5 x i8] c".qoi\00", align 1
+@s_ext_hdr = private unnamed_addr constant [5 x i8] c".hdr\00", align 1
+@s_exr_chroma = private unnamed_addr constant [15 x i8] c"chromaticities\00", align 1
+
+; Standard RGBColorSpace chromaticities [rx, ry, gx, gy, bx, by, wx, wy] matching pbrt-v4:
+;   row 0 (id=1): sRGB, row 1 (id=2): DCI-P3, row 2 (id=3): Rec2020, row 3 (id=4): ACES2065-1
+@g_std_chroma = private unnamed_addr constant [4 x [8 x float]] [
+  [8 x float] [ float 0x3FE47AE140000000, float 0x3FD51EB860000000, float 0x3FD3333340000000, float 0x3FE3333340000000, float 0x3FC3333340000000, float 0x3FAEB851E0000000, float 0x3FD403B7E0000000, float 0x3FD50EB760000000 ],
+  [8 x float] [ float 0x3FE5C28F60000000, float 0x3FD47AE140000000, float 0x3FD0F5C280000000, float 0x3FE6147AE0000000, float 0x3FC3333340000000, float 0x3FAEB851E0000000, float 0x3FD403B7E0000000, float 0x3FD50EB760000000 ],
+  [8 x float] [ float 0x3FE6A7EFA0000000, float 0x3FD2B020C0000000, float 0x3FC5C28F60000000, float 0x3FE9810620000000, float 0x3FC0C49BA0000000, float 0x3FA78D4FE0000000, float 0x3FD403B7E0000000, float 0x3FD50EB760000000 ],
+  [8 x float] [ float 0x3FE782A9A0000000, float 0x3FD0FAACE0000000, float 0.0, float 1.0, float 0x3F1A36E2E0000000, float 0xBFB3B645A0000000, float 0x3FD49664A0000000, float 0x3FD59C6B80000000 ]
+], align 4
+
+; Exact 3x3 sRGB.RGBFromXYZ * src.XYZFromRGB matrices matching pbrt-v4 ConvertRGBColorSpace:
+@g_dcip3_to_srgb = private unnamed_addr constant [9 x float] [
+  float 0x3FF3993080000000, float 0xBFCCC983A0000000, float 0.0,
+  float 0xBFA5895520000000, float 0x3FF0AC4AA0000000, float 0.0,
+  float 0xBF941DC6A0000000, float 0xBFB422A560000000, float 0x3FF192A180000000
+], align 4
+
+@g_rec2020_to_srgb = private unnamed_addr constant [9 x float] [
+  float 0x3FFA90D5E0000000, float 0xBFE2CD1C60000000, float 0xBFB2A47C00000000,
+  float 0xBFBFE36A60000000, float 0x3FF2206800000000, float 0xBF8118A980000000,
+  float 0xBF9297A920000000, float 0xBFB9C10AE0000000, float 0x3FF1E66F60000000
+], align 4
+
+@g_aces_to_srgb = private unnamed_addr constant [9 x float] [
+  float 0x400476ADE0000000, float 0xBFF1E89EE0000000, float 0xBFD91257C0000000,
+  float 0xBFD1CA9560000000, float 0x3FF5DB5A00000000, float 0xBFB7EEDE60000000,
+  float 0xBF91963C60000000, float 0xBFC3043140000000, float 0x3FF14CDFE0000000
+], align 4
+
+; ============================================================================
+; Thread-Safe Lazy Initialization of Parallel I/O Hooks (O(1) Fast Path)
+; ============================================================================
+
+define dso_local void @pbrt_ensure_io_hooks() nounwind {
+entry:
+  %done = load atomic i32, ptr @g_io_hooks_init acquire, align 4
+  %is_init = icmp ne i32 %done, 0
+  br i1 %is_init, label %ret_done, label %do_init
+do_init:
+  call void @lml_exr_set_parallel_hooks(ptr @lml_parallel_for, ptr @lml_parallel_num_threads, ptr @lml_thread_yield)
+  call void @lml_imgproc_set_parallel_hooks(ptr @lml_parallel_for, ptr @lml_parallel_num_threads)
+  store atomic i32 1, ptr @g_io_hooks_init release, align 4
+  ret void
+ret_done:
+  ret void
+}
+
+define internal %struct.Vec3f @rgb_to_vec3({ float, float, float } %t) nounwind memory(none) alwaysinline {
+  %r = extractvalue { float, float, float } %t, 0
+  %g = extractvalue { float, float, float } %t, 1
+  %b = extractvalue { float, float, float } %t, 2
+  %v0 = insertvalue %struct.Vec3f poison, float %r, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %g, 1
+  %v2 = insertvalue %struct.Vec3f %v1, float %b, 2
+  ret %struct.Vec3f %v2
+}
+
+; ============================================================================
+; Whole-File Read / Write Helpers (via lml/fs)
+; ============================================================================
+
+define dso_local ptr @pbrt_read_entire_file(ptr %path, ptr %out_len) nounwind alwaysinline {
+  %p = call ptr @lml_fs_read_file_alloc(ptr %path, ptr %out_len)
+  ret ptr %p
+}
+
+; Note: lml_fs_write_file_raw returns 0 on success (<0 on error);
+; pbrt_write_entire_file returns 1 on success, 0 on failure.
+define dso_local i32 @pbrt_write_entire_file(ptr %path, ptr %data, i64 %len) nounwind alwaysinline {
+  %rc = call i32 @lml_fs_write_file_raw(ptr %path, ptr %data, i64 %len)
+  %ok = icmp eq i32 %rc, 0
+  %res = zext i1 %ok to i32
+  ret i32 %res
+}
+
+; ============================================================================
+; Image Core, Bilinear Sampling, and Tone Mapping Shims
+; ============================================================================
+
+define dso_local i32 @pbrt_image_init(ptr %img, i32 %w, i32 %h, i32 %ch, i32 %fmt, i32 %enc) nounwind alwaysinline {
+  %r = call i32 @lml_img_init(ptr %img, i32 %w, i32 %h, i32 %ch, i32 %fmt, i32 %enc)
+  ret i32 %r
+}
+
+define dso_local void @pbrt_image_free(ptr %img) nounwind alwaysinline {
+  call void @lml_img_free(ptr %img)
+  ret void
+}
+
+define dso_local float @pbrt_image_get_channel(ptr noalias captures(none) %img, i32 %x, i32 %y, i32 %c, i32 %wrap) nounwind memory(read) alwaysinline {
+  %r = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 %c, i32 %wrap)
+  ret float %r
+}
+
+define dso_local void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 %c, float %val) nounwind alwaysinline {
+  call void @lml_img_set_channel(ptr %img, i32 %x, i32 %y, i32 %c, float %val)
+  ret void
+}
+
+define dso_local float @pbrt_image_bilerp(ptr noalias captures(none) %img, float %u, float %v, i32 %c, i32 %wrap) nounwind memory(read) alwaysinline {
+  %r = call float @lml_img_bilerp_channel(ptr %img, float %u, float %v, i32 %c, i32 %wrap)
+  ret float %r
+}
+
+define dso_local float @pbrt_image_bilerp_channel(ptr noalias captures(none) %img, float %u, float %v, i32 %c, i32 %wrap) nounwind memory(read) alwaysinline {
+  %r = call float @lml_img_bilerp_channel(ptr %img, float %u, float %v, i32 %c, i32 %wrap)
+  ret float %r
+}
+
+define dso_local %struct.Vec3f @pbrt_image_bilerp_rgb(ptr noalias captures(none) %img, float %u, float %v, i32 %wrap) nounwind memory(read) alwaysinline {
+  %t = call { float, float, float } @lml_img_bilerp_rgb(ptr %img, float %u, float %v, i32 %wrap)
+  %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %t)
+  ret %struct.Vec3f %r
+}
+
+define dso_local float @pbrt_aces_film(float %x) nounwind memory(none) alwaysinline {
+  %r = call float @lml_aces_film(float %x)
+  ret float %r
+}
+
+; ============================================================================
+; OpenEXR Chromaticities Detection & ColorSpace -> Linear sRGB Conversion
+; ============================================================================
+
+define internal i1 @img_chroma_close(float %a, float %b) nounwind memory(none) {
+entry:
+  %eq = fcmp oeq float %a, %b
+  br i1 %eq, label %yes, label %rel
+yes:
+  ret i1 true
+rel:
+  %d = fsub float %a, %b
+  %ad = call float @llvm.fabs.f32(float %d)
+  %ab = call float @llvm.fabs.f32(float %b)
+  %bz = fcmp oeq float %ab, 0.0
+  br i1 %bz, label %abs_c, label %rel_c
+abs_c:
+  %ok0 = fcmp olt float %ad, 0x3F50624DE0000000 ; 1e-3
+  ret i1 %ok0
+rel_c:
+  %q = fdiv float %ad, %ab
+  %ok1 = fcmp olt float %q, 0x3F50624DE0000000 ; 1e-3
+  ret i1 %ok1
+}
+
+; Bounds-safe scan of an OpenEXR header for the 32-byte "chromaticities" attribute.
+; Returns 0=unspecified/custom, 1=sRGB, 2=DCI-P3, 3=Rec2020, 4=ACES2065-1.
+define internal i32 @exr_detect_colorspace(ptr %buf, i64 %len) nounwind memory(read) {
+entry:
+  %ge8 = icmp sge i64 %len, 8
+  br i1 %ge8, label %hdr_loop, label %ret0
+hdr_loop:
+  %pos = phi i64 [ 8, %entry ], [ %next_pos, %attr_next ]
+  %inb = icmp slt i64 %pos, %len
+  br i1 %inb, label %chk_term, label %ret0
+chk_term:
+  %np = getelementptr i8, ptr %buf, i64 %pos
+  %c0 = load i8, ptr %np, align 1
+  %is0 = icmp eq i8 %c0, 0
+  br i1 %is0, label %ret0, label %scan_name
+scan_name:
+  %sn_i = phi i64 [ %pos, %chk_term ], [ %sn_i1, %sn_step ]
+  %sn_inb = icmp slt i64 %sn_i, %len
+  br i1 %sn_inb, label %sn_step, label %ret0
+sn_step:
+  %sn_p = getelementptr i8, ptr %buf, i64 %sn_i
+  %sn_c = load i8, ptr %sn_p, align 1
+  %sn_z = icmp eq i8 %sn_c, 0
+  %sn_i1 = add i64 %sn_i, 1
+  br i1 %sn_z, label %scan_type_init, label %scan_name
+scan_type_init:
+  %nlen = sub i64 %sn_i, %pos
+  br label %scan_type
+scan_type:
+  %st_i = phi i64 [ %sn_i1, %scan_type_init ], [ %st_i1, %st_step ]
+  %st_inb = icmp slt i64 %st_i, %len
+  br i1 %st_inb, label %st_step, label %ret0
+st_step:
+  %st_p = getelementptr i8, ptr %buf, i64 %st_i
+  %st_c = load i8, ptr %st_p, align 1
+  %st_z = icmp eq i8 %st_c, 0
+  %st_i1 = add i64 %st_i, 1
+  br i1 %st_z, label %read_sz, label %scan_type
+read_sz:
+  %v_off = add i64 %st_i1, 4
+  %fit_s = icmp sle i64 %v_off, %len
+  br i1 %fit_s, label %chk_sz, label %ret0
+chk_sz:
+  %szp = getelementptr i8, ptr %buf, i64 %st_i1
+  %asz32 = load i32, ptr %szp, align 1
+  %neg_sz = icmp slt i32 %asz32, 0
+  br i1 %neg_sz, label %ret0, label %chk_v
+chk_v:
+  %asz = zext i32 %asz32 to i64
+  %next_pos = add i64 %v_off, %asz
+  %fit_v = icmp sle i64 %next_pos, %len
+  br i1 %fit_v, label %chk_chroma, label %ret0
+chk_chroma:
+  %is_l14 = icmp eq i64 %nlen, 14
+  %is_s32 = icmp eq i32 %asz32, 32
+  %cand = and i1 %is_l14, %is_s32
+  br i1 %cand, label %cmp_chroma, label %attr_next
+cmp_chroma:
+  %eq_ch = call i32 @lml_str_eq(ptr %np, ptr @s_exr_chroma)
+  %is_ch = icmp ne i32 %eq_ch, 0
+  br i1 %is_ch, label %match_init, label %attr_next
+match_init:
+  %vp = getelementptr i8, ptr %buf, i64 %v_off
+  br label %match_row
+match_row:
+  %row = phi i64 [ 0, %match_init ], [ %row1, %match_next ]
+  %row_done = icmp sge i64 %row, 4
+  br i1 %row_done, label %ret0, label %match_elem
+match_elem:
+  %col = phi i64 [ 0, %match_row ], [ %col1, %match_col_ok ]
+  %col_done = icmp sge i64 %col, 8
+  br i1 %col_done, label %match_found, label %match_cmp
+match_cmp:
+  %fp = getelementptr float, ptr %vp, i64 %col
+  %fv = load float, ptr %fp, align 1
+  %rp = getelementptr [4 x [8 x float]], ptr @g_std_chroma, i64 0, i64 %row, i64 %col
+  %rv = load float, ptr %rp, align 4
+  %ok_c = call i1 @img_chroma_close(float %fv, float %rv)
+  br i1 %ok_c, label %match_col_ok, label %match_next
+match_col_ok:
+  %col1 = add i64 %col, 1
+  br label %match_elem
+match_found:
+  %id64 = add i64 %row, 1
+  %id32 = trunc i64 %id64 to i32
+  ret i32 %id32
+match_next:
+  %row1 = add i64 %row, 1
+  br label %match_row
+attr_next:
+  br label %hdr_loop
+ret0:
+  ret i32 0
+}
+
+; In-place 3x3 color-space matrix conversion over contiguous pixel range [p_lo, p_hi)
+define internal void @srgb_conv_range(ptr noalias captures(none) %pix, ptr noalias captures(none) %mat, i64 %p_lo, i64 %p_hi, i64 %ch64, i32 %fmt) nounwind alwaysinline {
+entry:
+  %empty = icmp sge i64 %p_lo, %p_hi
+  br i1 %empty, label %done, label %load_mat
+load_mat:
+  %mp0 = getelementptr inbounds float, ptr %mat, i64 0
+  %mp1 = getelementptr inbounds float, ptr %mat, i64 1
+  %mp2 = getelementptr inbounds float, ptr %mat, i64 2
+  %mp3 = getelementptr inbounds float, ptr %mat, i64 3
+  %mp4 = getelementptr inbounds float, ptr %mat, i64 4
+  %mp5 = getelementptr inbounds float, ptr %mat, i64 5
+  %mp6 = getelementptr inbounds float, ptr %mat, i64 6
+  %mp7 = getelementptr inbounds float, ptr %mat, i64 7
+  %mp8 = getelementptr inbounds float, ptr %mat, i64 8
+  %m00 = load float, ptr %mp0, align 4
+  %m01 = load float, ptr %mp1, align 4
+  %m02 = load float, ptr %mp2, align 4
+  %m10 = load float, ptr %mp3, align 4
+  %m11 = load float, ptr %mp4, align 4
+  %m12 = load float, ptr %mp5, align 4
+  %m20 = load float, ptr %mp6, align 4
+  %m21 = load float, ptr %mp7, align 4
+  %m22 = load float, ptr %mp8, align 4
+  %off_start = mul nuw nsw i64 %p_lo, %ch64
+  %off_end = mul nuw nsw i64 %p_hi, %ch64
+  %is_f32 = icmp eq i32 %fmt, 2
+  br i1 %is_f32, label %f32_loop, label %chk_f16
+f32_loop:
+  %foff = phi i64 [ %off_start, %load_mat ], [ %foff1, %f32_body ]
+  %fd = icmp sge i64 %foff, %off_end
+  br i1 %fd, label %done, label %f32_body
+f32_body:
+  %fp0 = getelementptr inbounds float, ptr %pix, i64 %foff
+  %fp1 = getelementptr inbounds float, ptr %fp0, i64 1
+  %fp2 = getelementptr inbounds float, ptr %fp0, i64 2
+  %fr = load float, ptr %fp0, align 4
+  %fg = load float, ptr %fp1, align 4
+  %fb = load float, ptr %fp2, align 4
+  %fr0 = fmul contract nsz float %m00, %fr
+  %fr1 = call contract nsz float @llvm.fmuladd.f32(float %m01, float %fg, float %fr0)
+  %fr2 = call contract nsz float @llvm.fmuladd.f32(float %m02, float %fb, float %fr1)
+  %fg0 = fmul contract nsz float %m10, %fr
+  %fg1 = call contract nsz float @llvm.fmuladd.f32(float %m11, float %fg, float %fg0)
+  %fg2 = call contract nsz float @llvm.fmuladd.f32(float %m12, float %fb, float %fg1)
+  %fb0 = fmul contract nsz float %m20, %fr
+  %fb1 = call contract nsz float @llvm.fmuladd.f32(float %m21, float %fg, float %fb0)
+  %fb2 = call contract nsz float @llvm.fmuladd.f32(float %m22, float %fb, float %fb1)
+  store float %fr2, ptr %fp0, align 4
+  store float %fg2, ptr %fp1, align 4
+  store float %fb2, ptr %fp2, align 4
+  %foff1 = add nuw nsw i64 %foff, %ch64
+  br label %f32_loop
+chk_f16:
+  %is_f16 = icmp eq i32 %fmt, 1
+  br i1 %is_f16, label %f16_loop, label %done
+f16_loop:
+  %hoff = phi i64 [ %off_start, %chk_f16 ], [ %hoff1, %f16_body ]
+  %hd = icmp sge i64 %hoff, %off_end
+  br i1 %hd, label %done, label %f16_body
+f16_body:
+  %hp0 = getelementptr inbounds half, ptr %pix, i64 %hoff
+  %hp1 = getelementptr inbounds half, ptr %hp0, i64 1
+  %hp2 = getelementptr inbounds half, ptr %hp0, i64 2
+  %h0 = load half, ptr %hp0, align 2
+  %h1 = load half, ptr %hp1, align 2
+  %h2 = load half, ptr %hp2, align 2
+  %hr = fpext half %h0 to float
+  %hg = fpext half %h1 to float
+  %hb = fpext half %h2 to float
+  %hr0 = fmul contract nsz float %m00, %hr
+  %hr1 = call contract nsz float @llvm.fmuladd.f32(float %m01, float %hg, float %hr0)
+  %hr2 = call contract nsz float @llvm.fmuladd.f32(float %m02, float %hb, float %hr1)
+  %hg0 = fmul contract nsz float %m10, %hr
+  %hg1 = call contract nsz float @llvm.fmuladd.f32(float %m11, float %hg, float %hg0)
+  %hg2 = call contract nsz float @llvm.fmuladd.f32(float %m12, float %hb, float %hg1)
+  %hb0 = fmul contract nsz float %m20, %hr
+  %hb1 = call contract nsz float @llvm.fmuladd.f32(float %m21, float %hg, float %hb0)
+  %hb2 = call contract nsz float @llvm.fmuladd.f32(float %m22, float %hb, float %hb1)
+  %o0 = fptrunc float %hr2 to half
+  %o1 = fptrunc float %hg2 to half
+  %o2 = fptrunc float %hb2 to half
+  store half %o0, ptr %hp0, align 2
+  store half %o1, ptr %hp1, align 2
+  store half %o2, ptr %hp2, align 2
+  %hoff1 = add nuw nsw i64 %hoff, %ch64
+  br label %f16_loop
+done:
+  ret void
+}
+
+define internal void @srgb_conv_row_worker(i64 %y0, i64 %y1, i32 %tid, ptr %ctx) nounwind {
+entry:
+  %c0 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 0
+  %c1 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 1
+  %c2 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 2
+  %c3 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 3
+  %c4 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 4
+  %pix = load ptr, ptr %c0, align 8
+  %mat = load ptr, ptr %c1, align 8
+  %w64 = load i64, ptr %c2, align 8
+  %ch64 = load i64, ptr %c3, align 8
+  %fmt = load i32, ptr %c4, align 4
+  %p_lo = mul i64 %y0, %w64
+  %p_hi = mul i64 %y1, %w64
+  call void @srgb_conv_range(ptr %pix, ptr %mat, i64 %p_lo, i64 %p_hi, i64 %ch64, i32 %fmt)
+  ret void
+}
+
+; Convert RGB pixels of a decoded non-sRGB image (DCI-P3=2, Rec2020=3, ACES2065-1=4)
+; in-place into Linear sRGB and update img.colorspace to 1 (sRGB). No-op for sRGB/unspecified.
+define dso_local void @pbrt_image_convert_to_srgb(ptr %img) nounwind {
+entry:
+  %ctx = alloca %struct.SrgbConvCtx, align 8
+  %null_i = icmp eq ptr %img, null
+  br i1 %null_i, label %done, label %chk_cs
+chk_cs:
+  %p0 = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 0
+  %p1 = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 1
+  %p2 = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 2
+  %p3 = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 3
+  %p5 = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 5
+  %p6 = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 6
+  %cs = load i32, ptr %p5, align 4
+  %is_p3 = icmp eq i32 %cs, 2
+  %is_r20 = icmp eq i32 %cs, 3
+  %is_aces = icmp eq i32 %cs, 4
+  %m0 = select i1 %is_p3, ptr @g_dcip3_to_srgb, ptr null
+  %m1 = select i1 %is_r20, ptr @g_rec2020_to_srgb, ptr %m0
+  %mat = select i1 %is_aces, ptr @g_aces_to_srgb, ptr %m1
+  %no_conv = icmp eq ptr %mat, null
+  br i1 %no_conv, label %done, label %chk_dims
+chk_dims:
+  %w = load i32, ptr %p0, align 4
+  %h = load i32, ptr %p1, align 4
+  %ch = load i32, ptr %p2, align 4
+  %fmt = load i32, ptr %p3, align 4
+  %pix = load ptr, ptr %p6, align 8
+  %w_ok = icmp sgt i32 %w, 0
+  %h_ok = icmp sgt i32 %h, 0
+  %ch_ok = icmp sge i32 %ch, 3
+  %px_ok = icmp ne ptr %pix, null
+  %is_f32 = icmp eq i32 %fmt, 2
+  %is_f16 = icmp eq i32 %fmt, 1
+  %fmt_ok = or i1 %is_f32, %is_f16
+  %ok0 = and i1 %w_ok, %h_ok
+  %ok1 = and i1 %ch_ok, %px_ok
+  %ok01 = and i1 %ok0, %ok1
+  %ok = and i1 %ok01, %fmt_ok
+  br i1 %ok, label %dispatch, label %done
+dispatch:
+  %w64 = zext i32 %w to i64
+  %h64 = zext i32 %h to i64
+  %npix = mul i64 %w64, %h64
+  %ch64 = zext i32 %ch to i64
+  %big = icmp sge i64 %npix, 16384
+  %h_gt1 = icmp sgt i32 %h, 1
+  %nt = call i32 @lml_parallel_num_threads()
+  %has_mt = icmp sgt i32 %nt, 1
+  %par0 = and i1 %big, %h_gt1
+  %do_par = and i1 %par0, %has_mt
+  br i1 %do_par, label %run_par, label %run_ser
+run_par:
+  %cp0 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 0
+  %cp1 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 1
+  %cp2 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 2
+  %cp3 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 3
+  %cp4 = getelementptr %struct.SrgbConvCtx, ptr %ctx, i64 0, i32 4
+  store ptr %pix, ptr %cp0, align 8
+  store ptr %mat, ptr %cp1, align 8
+  store i64 %w64, ptr %cp2, align 8
+  store i64 %ch64, ptr %cp3, align 8
+  store i32 %fmt, ptr %cp4, align 4
+  %chunk0 = udiv i64 4096, %w64
+  %chunk_z = icmp eq i64 %chunk0, 0
+  %chunk = select i1 %chunk_z, i64 1, i64 %chunk0
+  call void @lml_parallel_for(i64 0, i64 %h64, i64 %chunk, ptr @srgb_conv_row_worker, ptr %ctx)
+  br label %mark_srgb
+run_ser:
+  call void @srgb_conv_range(ptr %pix, ptr %mat, i64 0, i64 %npix, i64 %ch64, i32 %fmt)
+  br label %mark_srgb
+mark_srgb:
+  store i32 1, ptr %p5, align 4
+  br label %done
+done:
+  ret void
+}
+
+; ============================================================================
+; Auto-Dispatch Image Read / Write (EXR + PNG, QOI, PFM, HDR)
+; ============================================================================
+
+define dso_local i32 @pbrt_image_read(ptr %path, ptr %out_img) nounwind {
+entry:
+  %flen = alloca i64, align 8
+  %p_null = icmp eq ptr %path, null
+  %o_null = icmp eq ptr %out_img, null
+  %bad_in = or i1 %p_null, %o_null
+  br i1 %bad_in, label %fail, label %do_read
+do_read:
+  call void @pbrt_ensure_io_hooks()
+  %buf = call ptr @lml_fs_read_file_alloc(ptr %path, ptr %flen)
+  %null_b = icmp eq ptr %buf, null
+  br i1 %null_b, label %fail, label %sniff
+sniff:
+  %len = load i64, ptr %flen, align 8
+  %ge4 = icmp sge i64 %len, 4
+  br i1 %ge4, label %chk_exr, label %fail_free
+chk_exr:
+  %b0 = load i8, ptr %buf, align 1
+  %p1 = getelementptr i8, ptr %buf, i64 1
+  %p2 = getelementptr i8, ptr %buf, i64 2
+  %p3 = getelementptr i8, ptr %buf, i64 3
+  %b1 = load i8, ptr %p1, align 1
+  %b2 = load i8, ptr %p2, align 1
+  %b3 = load i8, ptr %p3, align 1
+  ; OpenEXR magic: 0x76 0x2F 0x31 0x01
+  %ex0 = icmp eq i8 %b0, 118
+  %ex1 = icmp eq i8 %b1, 47
+  %ex2 = icmp eq i8 %b2, 49
+  %ex3 = icmp eq i8 %b3, 1
+  %ea = and i1 %ex0, %ex1
+  %eb = and i1 %ex2, %ex3
+  %is_exr = and i1 %ea, %eb
+  br i1 %is_exr, label %do_exr, label %do_img
+do_exr:
+  %r_exr = call i32 @lml_exr_decode(ptr %buf, i64 %len, ptr %out_img)
+  %exr_ok = icmp ne i32 %r_exr, 0
+  br i1 %exr_ok, label %exr_cs, label %exr_done
+exr_cs:
+  %cs_id = call i32 @exr_detect_colorspace(ptr %buf, i64 %len)
+  %cs_p = getelementptr %struct.LmlImage, ptr %out_img, i64 0, i32 5
+  store i32 %cs_id, ptr %cs_p, align 4
+  br label %exr_done
+exr_done:
+  call void @lml_free(ptr %buf)
+  ret i32 %r_exr
+do_img:
+  %r_img = call i32 @lml_img_decode(ptr %buf, i64 %len, ptr %out_img)
+  call void @lml_free(ptr %buf)
+  ret i32 %r_img
+fail_free:
+  call void @lml_free(ptr %buf)
+  br label %fail
+fail:
+  ret i32 0
+}
+
+define dso_local i32 @pbrt_image_write(ptr %path, ptr %img) nounwind {
+entry:
+  %out_buf = alloca ptr, align 8
+  %out_len = alloca i64, align 8
+  %p_null = icmp eq ptr %path, null
+  %i_null = icmp eq ptr %img, null
+  %bad_in = or i1 %p_null, %i_null
+  br i1 %bad_in, label %fail, label %go
+go:
+  call void @pbrt_ensure_io_hooks()
+  store ptr null, ptr %out_buf, align 8
+  store i64 0, ptr %out_len, align 8
+  %plen_32 = call i32 @lml_str_len(ptr %path)
+  %plen = zext i32 %plen_32 to i64
+  %ge4 = icmp sge i64 %plen, 4
+  br i1 %ge4, label %chk_ext, label %fail
+chk_ext:
+  %eoff = sub i64 %plen, 4
+  %ext = getelementptr i8, ptr %path, i64 %eoff
+
+  %is_exr = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_exr)
+  %b_exr = icmp ne i32 %is_exr, 0
+  br i1 %b_exr, label %do_exr, label %c_png
+do_exr:
+  %ok_exr = call i32 @lml_exr_encode(ptr %img, ptr %out_buf, ptr %out_len)
+  br label %flush
+
+c_png:
+  %is_png = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_png)
+  %b_png = icmp ne i32 %is_png, 0
+  br i1 %b_png, label %do_png, label %c_qoi
+do_png:
+  %ok_png = call i32 @lml_img_encode(ptr %img, i32 0, ptr %out_buf, ptr %out_len)
+  br label %flush
+
+c_qoi:
+  %is_qoi = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_qoi)
+  %b_qoi = icmp ne i32 %is_qoi, 0
+  br i1 %b_qoi, label %do_qoi, label %c_pfm
+do_qoi:
+  %ok_qoi = call i32 @lml_img_encode(ptr %img, i32 1, ptr %out_buf, ptr %out_len)
+  br label %flush
+
+c_pfm:
+  %is_pfm = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_pfm)
+  %b_pfm = icmp ne i32 %is_pfm, 0
+  br i1 %b_pfm, label %do_pfm, label %c_hdr
+do_pfm:
+  %ok_pfm = call i32 @lml_img_encode(ptr %img, i32 2, ptr %out_buf, ptr %out_len)
+  br label %flush
+
+c_hdr:
+  %is_hdr = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_hdr)
+  %b_hdr = icmp ne i32 %is_hdr, 0
+  br i1 %b_hdr, label %do_hdr, label %fail
+do_hdr:
+  %ok_hdr = call i32 @lml_img_encode(ptr %img, i32 3, ptr %out_buf, ptr %out_len)
+  br label %flush
+
+flush:
+  %enc_ok = phi i32 [ %ok_exr, %do_exr ], [ %ok_png, %do_png ], [ %ok_qoi, %do_qoi ], [ %ok_pfm, %do_pfm ], [ %ok_hdr, %do_hdr ]
+  %eok = icmp ne i32 %enc_ok, 0
+  br i1 %eok, label %write_disk, label %fail
+write_disk:
+  %buf = load ptr, ptr %out_buf, align 8
+  %len = load i64, ptr %out_len, align 8
+  %wok = call i32 @pbrt_write_entire_file(ptr %path, ptr %buf, i64 %len)
+  call void @lml_free(ptr %buf)
+  ret i32 %wok
+fail:
+  ret i32 0
+}
+
+; ============================================================================
+; MIPMap Forwarding Shims (via lml-ext/imgproc)
+; ============================================================================
+
+define dso_local i32 @pbrt_mipmap_init(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso) nounwind {
+entry:
+  call void @pbrt_ensure_io_hooks()
+  %r = call i32 @lml_mipmap_init(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso)
+  ret i32 %r
+}
+
+define dso_local void @pbrt_mipmap_free(ptr %mm) nounwind alwaysinline {
+  call void @lml_mipmap_free(ptr %mm)
+  ret void
+}
+
+define dso_local %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr noalias captures(none) %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy) nounwind memory(read) alwaysinline {
+  %c = call { float, float, float } @lml_mipmap_lookup_rgb(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
+  %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
+  ret %struct.Vec3f %r
+}
+
+define dso_local %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr noalias captures(none) %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy) nounwind memory(read) alwaysinline {
+  %c = call { float, float, float } @lml_mipmap_lookup_ewa(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
+  %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
+  ret %struct.Vec3f %r
+}
+
+define dso_local float @pbrt_mipmap_lookup_float(ptr noalias captures(none) %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1) nounwind memory(read) alwaysinline {
+  %r = call float @lml_mipmap_lookup_float(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
+  ret float %r
+}
+
+; ============================================================================
+; OpenEXR Forwarding Shims (via lml-ext/exr)
+; ============================================================================
+
+define dso_local void @pbrt_exr_set_render_time(float %sec) nounwind alwaysinline {
+  call void @lml_exr_set_render_time(float %sec)
+  ret void
+}
+
+define dso_local i32 @pbrt_exr_decode(ptr %buf, i64 %len, ptr %out_img) nounwind {
+entry:
+  call void @pbrt_ensure_io_hooks()
+  %r = call i32 @lml_exr_decode(ptr %buf, i64 %len, ptr %out_img)
+  %ok = icmp ne i32 %r, 0
+  br i1 %ok, label %set_cs, label %done
+set_cs:
+  %cs_id = call i32 @exr_detect_colorspace(ptr %buf, i64 %len)
+  %cs_p = getelementptr %struct.LmlImage, ptr %out_img, i64 0, i32 5
+  store i32 %cs_id, ptr %cs_p, align 4
+  br label %done
+done:
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_exr_encode(ptr %img, ptr %out_buf, ptr %out_len) nounwind {
+entry:
+  call void @pbrt_ensure_io_hooks()
+  %r = call i32 @lml_exr_encode(ptr %img, ptr %out_buf, ptr %out_len)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_exr_lines_per_block(i32 %comp) nounwind memory(none) alwaysinline {
+  %r = call i32 @lml_exr_lines_per_block(i32 %comp)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_exr_huf_decompress(ptr %src, i64 %src_len, ptr %dst_u16, i64 %dst_count) nounwind alwaysinline {
+  %r = call i32 @lml_exr_huf_decompress(ptr %src, i64 %src_len, ptr %dst_u16, i64 %dst_count)
+  ret i32 %r
+}
+
+define dso_local void @pbrt_exr_wav2d_decode(ptr %buf, i64 %i0, i32 %nx, i32 %ox, i32 %ny, i32 %oy, i16 %mx) nounwind alwaysinline {
+  call void @lml_exr_wav2d_decode(ptr %buf, i64 %i0, i32 %nx, i32 %ox, i32 %ny, i32 %oy, i16 %mx)
+  ret void
+}
+
+define dso_local i32 @pbrt_exr_piz_decompress(ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %ch_types, i32 %n_ch, i32 %width, i32 %height) nounwind alwaysinline {
+  %r = call i32 @lml_exr_piz_decompress(ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %ch_types, i32 %n_ch, i32 %width, i32 %height)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_exr_pxr24_decompress(ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %ch_types, i32 %n_ch, i32 %width, i32 %height) nounwind alwaysinline {
+  %r = call i32 @lml_exr_pxr24_decompress(ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %ch_types, i32 %n_ch, i32 %width, i32 %height)
+  ret i32 %r
+}
+
+define dso_local i16 @pbrt_exr_dwa_to_linear(i16 %h) nounwind alwaysinline {
+  %r = call i16 @lml_exr_dwa_to_linear(i16 %h)
+  ret i16 %r
+}
+
+define dso_local void @pbrt_exr_dwa_idct8x8(ptr %data, i32 %zeroed_rows) nounwind alwaysinline {
+  call void @lml_exr_dwa_idct8x8(ptr %data, i32 %zeroed_rows)
+  ret void
+}
+
+define dso_local i32 @pbrt_exr_dwa_decompress(ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %channels, i32 %n_ch, i32 %width, i32 %height) nounwind alwaysinline {
+  %r = call i32 @lml_exr_dwa_decompress(ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %channels, i32 %n_ch, i32 %width, i32 %height)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_exr_decompress_block(i32 %comp, ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %channels, i32 %n_ch, i32 %width, i32 %height) nounwind alwaysinline {
+  %r = call i32 @lml_exr_decompress_block(i32 %comp, ptr %src, i64 %src_len, ptr %dst, i64 %dst_len, ptr %channels, i32 %n_ch, i32 %width, i32 %height)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_exr_decode_raw(ptr %buf, i64 %len, ptr %out_w, ptr %out_h, ptr %out_nch, ptr %out_fmt, ptr %out_pixels_f32) nounwind {
+entry:
+  call void @pbrt_ensure_io_hooks()
+  %r = call i32 @lml_exr_decode_raw(ptr %buf, i64 %len, ptr %out_w, ptr %out_h, ptr %out_nch, ptr %out_fmt, ptr %out_pixels_f32)
+  ret i32 %r
+}
+
+; ============================================================================
+; PLY Mesh Forwarding Shims (via lml-ext/ply)
+; ============================================================================
+
+define dso_local void @pbrt_trimesh_free(ptr %m) nounwind alwaysinline {
+  call void @lml_ply_free(ptr %m)
+  ret void
+}
+
+define dso_local i32 @pbrt_ply_read(ptr %path, ptr %out_mesh) nounwind alwaysinline {
+  %r = call i32 @lml_ply_read_file(ptr %path, ptr %out_mesh)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_ply_write_binary(ptr %path, ptr %mesh) nounwind alwaysinline {
+  %r = call i32 @lml_ply_write_file(ptr %path, ptr %mesh)
+  ret i32 %r
+}
+
+define dso_local void @pbrt_ply_free(ptr %m) nounwind alwaysinline {
+  call void @lml_ply_free(ptr %m)
+  ret void
+}
+
+define dso_local i32 @pbrt_ply_read_buf(ptr %data, i64 %len, ptr %out_mesh) nounwind alwaysinline {
+  %r = call i32 @lml_ply_read_buf(ptr %data, i64 %len, ptr %out_mesh)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_ply_read_file(ptr %path, ptr %out_mesh) nounwind alwaysinline {
+  %r = call i32 @lml_ply_read_file(ptr %path, ptr %out_mesh)
+  ret i32 %r
+}
+
+define dso_local i32 @pbrt_ply_write_file(ptr %path, ptr %mesh) nounwind alwaysinline {
+  %r = call i32 @lml_ply_write_file(ptr %path, ptr %mesh)
+  ret i32 %r
+}

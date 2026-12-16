@@ -1,0 +1,65 @@
+# pbrt-ll (Zero-CRT LLVM IR Port)
+
+A pure **Zero-CRT / Zero-libc LLVM IR** port of [pbrt-v4](https://github.com/mmp/pbrt-v4)'s spectral CPU & Wavefront renderer and companion CLI tools, built with [`lml`](https://github.com/lml-pkg/lml).
+
+Every executable links directly against raw Linux syscalls (`_start` + `clone`/`futex`/`mmap`/`openat`/`read`/`write`/`clock_gettime`) with **zero shared library dependencies** (`NeededLibraries: []` — no `libc`, `libm`, `libstdc++`, `libpthread`, `libz`, or `libOpenEXR`).
+
+## Feature Set
+
+- **Zero-CRT OS & Runtime (`lml-std` + `lib/os/`, `lib/runtime/`)**: Built directly on [`lml-std`](https://github.com/lml-pkg/lml-std) (`lml/core`, `lml/fs`, `lml/math`, `lml/thread`, `lml/compress`) for direct Linux x86-64 syscalls, futex work-stealing thread pool (`ParallelFor` / `ParallelFor2D`), bump `LmlArena`, PCG32 `LmlRng`, MurmurHash64A, bounded formatting/parsing, pure-IR IEEE-754 `libm` (Payne-Hanek `sin`/`cos`/`tan`, double-double `pow`, `<= 1 ULP` native f32 + branchless NaN/Inf-safe `FastExp`/`FastExp4`/`ErfInv`), and RFC 1951/1952/1950 DEFLATE/zlib/gzip, paired with minimal PBRT-specific `_start`/`mmap` shims, atomic stats, and CLI logging.
+- **Spectral Math & Sampling (`lib/math/`, `lib/data/`)**: `Vec2f`/`Vec3f`/`Frame`/`Bounds3f`/`Transform`/`Interval`, 4-wavelength SIMD `<4 x float>` `SampledSpectrum` (`1 - x^2` visible wavelength sampling, SIMD `pbrt_swl_to_xyz`, `rsqrt.ps` + 1 NR `RGBSigmoidPoly`, pre-baked `{c0, c1, c2, scale}` spectral coefficients), embedded CIE 1931 / illuminant / metal / glass spectra, Jakob-Hanika 3D `RGBToSpectrumTable` (sRGB, DCI-P3, Rec.2020, ACES2065-1) with SIMD trilinear lookup, Halton/Sobol/ZSobol (O(1) dim 0/1 + `cttz` sparse loop + compact 24B perms)/PMJ02BN/Stratified/Independent samplers, Trowbridge-Reitz GGX VNDF & Henyey-Greenstein scattering, Perlin/fBm/Turbulence noise.
+- **Zero-CRT Image & Geometry Codecs (`lml-ext/img` + `lib/io/`)**: [`lml-ext/img`](https://github.com/lml-pkg/lml-ext) for PNG, PFM, QOI, Radiance RGBE HDR, and `LmlImage` pixel/wrapping primitives, extended with multi-threaded OpenEXR scanline chunk decoding (NONE, RLE, ZIPS, ZIP, PIZ, PXR24, DWAA, DWAB, tiled, multipart, half/float/uint), fast `MIPMap` (128-entry `EWA` LUT + pow2 fast paths), PLY (binary/ASCII), Ptex (face/quad/corner-valence), NanoVDB (raw/ZIP grids + `ReadAccessor`), and 2-pass fused planar AVX2 `<8 x float>` FMA separable `FLIP` in `imgtool`.
+- **Shapes & Accelerators (`lib/core/`)**: `TriangleMesh`, `Sphere`, `Disk`, `Cylinder`, `Curve` (Flat/Cylinder/Ribbon cubic Bézier with parse-time sub-segment blossoming & zero-sqrt narrow-axis rejection), `BilinearPatch`, `LoopSubdiv`; 8-wide AVX2 **MBVH8** (64B-aligned 256B nodes, `vdivps`, SSA `tmax`, branchless 64-bit register sorting networks, inline 384B SoA `Tri8Block` leaves, deferred `SurfaceInteraction`), HLBVH, and KdTree; plus Clinger fast ASCII float/int lexer and O(1) FNV-1a scene/mip/prototype tables.
+- **Materials & Textures (`lib/core/`)**: `Diffuse` (world-space fast path), `Conductor` (`<4 x float>` `FrComplex`), `Dielectric`, `ThinDielectric`, `DiffuseTransmission`, `CoatedDiffuse`, `CoatedConductor` (stochastic `LayeredBxDF`), `Hair` (`<4 x float>` 4-lobe SIMD Marschner/Chiang + unified single-pass eval/sample), `Mix`, `Subsurface` (outlined random-walk BSSRDF), `Measured` (Fourier/Merl) with pre-baked constant spectra/alphas and fused NEE `f_and_pdf`; `Constant`, `ImageMap`, `Bilerp`, `Checkerboard`, `Scale`, `Mix`, `Fbm`, `Wrinkled`, `Windy`, `Marble`, `Dots`, `DirectionMix`, and `Ptex` textures.
+- **Media, Lights, Cameras & Film (`lib/core/`)**: `Homogeneous`, `UniformGrid`, `RGBGrid` (with pre-baked per-voxel spectral poly4 grids & SIMD Wien-ratio blackbody), `Cloud`, and `NanoVDB` media with 16³ DDA majorant grids; `Point`, `Spot`, `Distant`, `DiffuseArea`, `UniformInfinite`, `ImageInfinite`, `Projection`, `Goniometric`, and `PortalImageInfinite` lights (pre-baked constant spectra + compact 28B `LightBVHNode` without `sqrt`); `Perspective`, `Orthographic`, `Spherical` (`equalarea`/`equirectangular`), and `Realistic` (thick-lens raytracing + autofocus) cameras; `RGB`, `GBuffer`, and `Spectral` films with Box/Triangle/Gaussian/Mitchell/Lanczos filters + `tev` TCP DisplayServer & `--format`/`--toply`/`--upgrade`.
+- **Integrators (`lib/integrators/`)**: All 10 CPU integrators + zero-syscall L1D-tiled Wavefront path tracer:
+  - `path`, `volpath`, `simplepath`, `simplevolpath`
+  - `ambientocclusion` (`ao`), `lightpath`, `randomwalk`
+  - `bdpt` (Bidirectional Path Tracing with Veach MIS & film splatting)
+  - `mlt` (Kelemen Primary Sample Space Metropolis Light Transport)
+  - `sppm` (Stochastic Progressive Photon Mapping with lock-free spatial hash grid)
+  - `--wavefront` (persistent-worker 8×8 L1D-resident tiled CPU Wavefront volumetric path tracer)
+
+## Zero-CRT Binaries (7 Executables)
+
+All 7 binaries build with LLVM/Clang 23 `-O3 -flto` (`-mcpu=native`) and pass `llvm-readobj --needed-libs` with **`NeededLibraries: []`**:
+
+| Binary | Size | `NeededLibraries` | Description |
+|---|---:|---|---|
+| `build/pbrt` | 43.3 MB (43,306,984 B) | `[]` | Main renderer (includes 39.5 MB embedded 4-gamut RGB2Spec + Sobol/PMJ02BN/BlueNoise/CIE tables) |
+| `apps/imgtool/build/imgtool` | 693 KB (692,776 B) | `[]` | Image inspection, conversion, diff (`MAE`/`MSE`/`MRSE`/`FLIP` w/ 2-pass AVX2), parallel EXR (incl. PIZ/PXR24/DWAA/DWAB/tiled/multipart), sky models, `assemble`/`splitn`/`noisybit` |
+| `apps/plytool/build/plytool` | 195 KB (194,584 B) | `[]` | PLY mesh inspection and processing (`info`, `cat`, `displace`, `split`) with full `pbrt/io` + `lml-ext/img` support |
+| `apps/pspec/build/pspec` | 4.26 MB (4,255,880 B) | `[]` | 2D Fourier power spectrum analyzer for sample point sets (`halton`, `sobol`, `pmj02bn`, `stratified`, `lhs`, etc.) |
+| `apps/nanovdb2pbrt/build/nanovdb2pbrt` | 43 KB (42,832 B) | `[]` | NanoVDB `.nvdb` to `.pbrt` medium converter |
+| `apps/rgb2spec_opt/build/rgb2spec_opt` | 27 KB (26,936 B) | `[]` | Jakob-Hanika RGB-to-spectrum 3D table optimizer |
+| `apps/cyhair2pbrt/build/cyhair2pbrt` | 23 KB (22,800 B) | `[]` | Cem Yuksel `.hair` to `.pbrt` curve converter |
+
+## Build & Test (Linux x86-64)
+
+Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml):
+
+```sh
+# 1. Generate gitignored binary LUTs (PMJ02/BlueNoise from v4/ + 4× 64^3 RGB2Spec tables)
+python3 tools/gen_tables.py
+./tools/gen_rgb2spec.sh
+
+# 2. Main renderer & library (77 files, 85 unit/E2E tests)
+lml lint
+lml test
+lml build
+
+# 3. Companion CLI tools (apps/imgtool also includes 8 unit tests)
+for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
+  (cd "apps/$app" && lml lint && lml build)
+done
+(cd apps/imgtool && lml test)
+```
+
+## Documentation & Benchmarks
+
+- **ABI & Internal Layout**: [docs/ABI.md](docs/ABI.md)
+- **4-Way Benchmarks (`pbrt-v4` vs `cs/` vs `v4o/` vs `ll/`)**: See the [root README](../README.md#4-way-benchmark).
+
+## License
+
+Licensed under the Apache License 2.0, the same as `pbrt-v4`, except for files derived from third-party code (see [LICENSE.txt](../LICENSE.txt) and [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)).

@@ -1,0 +1,35 @@
+# pbrt-cs (C# / .NET 11 Port)
+
+An aggressively optimized C# (.NET 11 / C# 15) port of [pbrt-v4](https://github.com/mmp/pbrt-v4)'s spectral CPU & Wavefront renderer and companion CLI tools, matching upstream `pbrt-v4`'s sample draw order (`|avg Δ| ≤ 0.57%` across all 19 heavy production scenes) while beating upstream C++ `pbrt-v4` (`g++ -O3`) on 18/19 scenes end-to-end and 19/19 scenes in Stage 4 ray tracing. Originally ported by Claude Opus 5.5 and subsequently optimized for .NET 11 SIMD/JIT.
+
+## Key Optimizations
+
+- **8-Wide MBVH8 & SoA `Tri8Block` / `HotCurve` (`Pbrt/Accelerators/`)**:
+  - Collapses the SAH BVH into 8-wide **MBVH8** nodes with AVX2 `Vector256<float>` 8-wide slab tests, front-to-back `tMin`-pruned traversal, and `HotInstance` TLAS→BLAS dispatch.
+  - Packs triangle leaves into SoA **`Tri8Block`** batches (AVX2 watertight Woop-Benthin-Wald intersection with deferred `SurfaceInteraction` and any-hit `IntersectP`), plus compact SoA **`HotCurve`** Bezier leaves and native parallel displacement (`Displace`).
+- **SIMD Spectral Math, Shading & Sampling (`Pbrt/Util/`, `Pbrt/BxDFs/`, `Pbrt/Media/`)**:
+  - `Vector128<float>` `SampledSpectrum` / `SampledWavelengths` / `RGBSigmoidPolynomial` / `PixelSensor` interleaved LUTs, hardware `Half` conversion, zero-allocation `InlineBxDF` struct dispatch, precomputed `HairBxDF` constants, and `TrowbridgeReitz` algebraic simplification.
+  - Zero-allocation `NanoVDB` `ReadAccessor` + achromatic register-DDA ratio tracking, lock-free thread-local scratch & `Ptex` LRU cache, and fast `MIPMap::EWA` / `ImageInfiniteLight` packed texels.
+- **L2-Resident CPU Tiled `--wavefront` & AVX2 `FLIP` (`Pbrt/Wavefront/`, `Pbrt.ImgTool/`)**:
+  - Runs offline CPU `--wavefront` in 8×8 L2-resident tiles with zero global queue barriers and fixes participating-media boundary depth accounting.
+  - Separable 1D+1D AVX2 FMA `FLIP` in `Pbrt.ImgTool`, plus zero-allocation `Span<byte>` lexer / binary PLY / `utf8` array parsing in scene loading.
+
+## Build & Test
+
+```sh
+# Float = float (default)
+dotnet build Pbrt.sln -c Release
+dotnet test Pbrt.sln -c Release
+
+# Float = double (PBRT_FLOAT_AS_DOUBLE)
+dotnet build Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
+dotnet test Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
+```
+
+## Benchmarks
+
+For full apples-to-apples **4-Way Benchmarks (`pbrt-v4` vs `cs/` vs `v4o/` vs `ll/`)**, see the [root README](../README.md#4-way-benchmark).
+
+## License
+
+Licensed under the Apache License 2.0, the same as `pbrt-v4`, except for a few files derived from third-party code (see [LICENSE.txt](../LICENSE.txt) and [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)).

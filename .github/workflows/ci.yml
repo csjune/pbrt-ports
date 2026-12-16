@@ -1,4 +1,4 @@
-# Builds pbrt-cs and runs the tests on Linux and Windows.
+# Builds and tests c/ (pbrt-c Zero-CRT C23 on Linux x86-64), cs/ (pbrt-cs on Linux), ll/ (pbrt-ll Zero-CRT LLVM 23 on Linux x86-64), and v4o/ (optimized standalone C++ on Linux).
 name: CI
 
 on:
@@ -7,40 +7,393 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  LLVM_VER: "23.1.7"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-and-test:
+  changes:
+    name: Detect changed ports
+    runs-on: ubuntu-latest
+    outputs:
+      c: ${{ steps.filter.outputs.c }}
+      cs: ${{ steps.filter.outputs.cs }}
+      ll: ${{ steps.filter.outputs.ll }}
+      v4o: ${{ steps.filter.outputs.v4o }}
+    steps:
+      - name: Check changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          run_all() {
+            echo "c=true" >> "$GITHUB_OUTPUT"
+            echo "cs=true" >> "$GITHUB_OUTPUT"
+            echo "ll=true" >> "$GITHUB_OUTPUT"
+            echo "v4o=true" >> "$GITHUB_OUTPUT"
+            echo "Selected jobs: c=true cs=true ll=true v4o=true (full run)"
+            exit 0
+          }
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            run_all
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') || run_all
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              run_all
+            fi
+            JSON=$(gh api "repos/${{ github.repository }}/compare/${BEFORE}...${{ github.sha }}") || run_all
+            COUNT=$(printf '%s' "$JSON" | jq '.files | length')
+            if [ "$COUNT" -ge 300 ]; then
+              run_all
+            fi
+            FILES=$(printf '%s' "$JSON" | jq -r '.files[].filename')
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$FILES"
+
+          if printf '%s\n' "$FILES" | grep -qE '^\.github/workflows/ci\.yml$'; then
+            run_all
+          fi
+
+          c=false; cs=false; ll=false; v4o=false
+          printf '%s\n' "$FILES" | grep -qE '^c/' && c=true || true
+          printf '%s\n' "$FILES" | grep -qE '^cs/' && cs=true || true
+          printf '%s\n' "$FILES" | grep -qE '^ll/' && ll=true || true
+          printf '%s\n' "$FILES" | grep -qE '^v4o/' && v4o=true || true
+
+          echo "c=$c" >> "$GITHUB_OUTPUT"
+          echo "cs=$cs" >> "$GITHUB_OUTPUT"
+          echo "ll=$ll" >> "$GITHUB_OUTPUT"
+          echo "v4o=$v4o" >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o"
+
+  build-and-test-cs:
+    name: cs (ubuntu-latest, ${{ matrix.float }})
+    needs: changes
+    if: needs.changes.outputs.cs == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
         # Float = float (the default) and Float = double (PBRT_FLOAT_AS_DOUBLE)
         float: [float, double]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cs
     env:
       FLOAT_ARGS: ${{ matrix.float == 'double' && '-p:PbrtFloatAsDouble=true' || '' }}
-    timeout-minutes: 60
+      OBJ_DIR: ${{ matrix.float == 'double' && 'obj-double' || 'obj' }}
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: cs-nuget-linux-${{ hashFiles('cs/**/*.csproj') }}
+          restore-keys: cs-nuget-linux-
+
+      - name: Cache RGB2Spec LUTs
+        id: cache-rgb2spec
+        uses: actions/cache@v4
+        with:
+          path: cs/src/Pbrt/${{ env.OBJ_DIR }}/rgbspectrum
+          key: cs-rgb2spec-v1-${{ matrix.float }}-${{ hashFiles('cs/src/Pbrt.Rgb2SpecOpt/**') }}
 
       - name: Restore
         run: dotnet restore Pbrt.sln ${{ env.FLOAT_ARGS }}
 
-      # The first build also runs rgb2spec_opt to make the RGB to spectrum
-      # tables (a minute or two).
-      - name: Build
-        run: dotnet build Pbrt.sln --no-restore ${{ env.FLOAT_ARGS }}
+      - name: Reuse cached RGB2Spec LUTs
+        if: steps.cache-rgb2spec.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          dotnet build src/Pbrt.Rgb2SpecOpt/Pbrt.Rgb2SpecOpt.csproj -c Release --no-restore ${{ env.FLOAT_ARGS }}
+          touch -d "+60 seconds" "src/Pbrt/${OBJ_DIR}/rgbspectrum"/*.bin
 
-      - name: Test
-        run: dotnet test Pbrt.sln --no-build ${{ env.FLOAT_ARGS }} --logger trx --results-directory TestResults
+      # On cache miss, the first build also runs rgb2spec_opt to make the RGB to spectrum tables.
+      - name: Build (Release)
+        run: dotnet build Pbrt.sln -c Release --no-restore ${{ env.FLOAT_ARGS }}
+
+      - name: Test (Release)
+        run: dotnet test Pbrt.sln -c Release --no-build ${{ env.FLOAT_ARGS }} --logger trx --results-directory TestResults
 
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.os }}-${{ matrix.float }}
-          path: TestResults
+          name: test-results-ubuntu-latest-${{ matrix.float }}
+          path: cs/TestResults
+
+  build-and-test-ll:
+    name: ll (ubuntu-latest, LLVM 23, Zero-CRT)
+    needs: changes
+    if: needs.changes.outputs.ll == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v2
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang" --version
+          "$HOME/.local/llvm-23/bin/ld.lld" --version
+          "$HOME/.local/llvm-23/bin/llvm-readobj" --version
+
+      - name: Bootstrap lml CLI
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/lml-pkg/lml _lml
+          (cd _lml && sh ./bootstrap.sh)
+          echo "$PWD/_lml/build" >> "$GITHUB_PATH"
+
+      - name: Cache data tables & RGB2Spec LUTs
+        id: cache-ll-data
+        uses: actions/cache@v4
+        with:
+          path: ll/lib/data/bin
+          key: ll-data-bin-v1-${{ hashFiles('ll/tools/gen_tables.py', 'll/tools/gen_rgb2spec.sh', 'll/apps/rgb2spec_opt/**') }}
+
+      - name: Generate data tables & RGB2Spec LUTs
+        if: steps.cache-ll-data.outputs.cache-hit != 'true'
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          python3 tools/gen_tables.py
+          ./tools/gen_rgb2spec.sh
+
+      - name: Lint, test, and build main pbrt renderer
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          lml lint
+          lml test
+          lml build
+
+      - name: Lint, build, and test companion CLIs
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
+            (cd "apps/$app" && lml lint && lml build)
+          done
+          (cd apps/imgtool && lml test)
+
+      - name: Verify Zero-CRT across all 7 binaries
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          for bin in \
+            build/pbrt \
+            apps/imgtool/build/imgtool \
+            apps/plytool/build/plytool \
+            apps/pspec/build/pspec \
+            apps/nanovdb2pbrt/build/nanovdb2pbrt \
+            apps/rgb2spec_opt/build/rgb2spec_opt \
+            apps/cyhair2pbrt/build/cyhair2pbrt; do
+            test -x "$bin"
+            out=$(llvm-readobj --needed-libs "$bin")
+            echo "=== $bin ==="
+            echo "$out"
+            echo "$out" | awk '
+              /NeededLibraries[[:space:]]*\[/ {
+                if ($0 ~ /\[[[:space:]]*\][[:space:]]*$/) { ok=1; next }
+                in_nl=1; next
+              }
+              in_nl && /^[[:space:]]*\][[:space:]]*$/ { ok=1; in_nl=0; next }
+              in_nl && /[^[:space:]]/ { bad=1 }
+              END { exit !(ok && !bad) }
+            '
+          done
+
+  build-and-test-c:
+    name: c (ubuntu-latest, Clang 23, Zero-CRT C23)
+    needs: changes
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v2
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang" --version
+          "$HOME/.local/llvm-23/bin/ld.lld" --version
+          "$HOME/.local/llvm-23/bin/llvm-readobj" --version
+
+      - name: "Cache #embed binary LUTs"
+        id: cache-c-data
+        uses: actions/cache@v4
+        with:
+          path: c/data
+          key: c-data-bin-v1-${{ hashFiles('c/tools/gen_tables.py', 'c/src/apps/rgb2spec_opt_main.c') }}
+
+      - name: "Generate #embed binary LUTs & RGB2Spec tables"
+        if: steps.cache-c-data.outputs.cache-hit != 'true'
+        working-directory: c
+        run: |
+          set -euo pipefail
+          python3 tools/gen_tables.py ../v4o/src/pbrt/util
+          make BUILD_NATIVE=0 -j gen-rgb2spec
+
+      - name: Build all 7 CLIs, run all 15 unit tests, and verify Zero-CRT
+        working-directory: c
+        run: |
+          set -euo pipefail
+          make BUILD_NATIVE=0 -j apps test check-zero-crt
+
+  build-and-test-v4o:
+    name: v4o (ubuntu-latest, Clang 23 Release)
+    needs: changes
+    if: needs.changes.outputs.v4o == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 1G
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v2
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang++" --version
+          "$HOME/.local/llvm-23/bin/ld.lld" --version
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache libopenexr-dev \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols pkg-config
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: v4o-ccache-llvm23-v1-${{ github.sha }}
+          restore-keys: v4o-ccache-llvm23-v1-
+
+      - name: Cache RGB2Spec LUTs
+        id: cache-v4o-rgb2spec
+        uses: actions/cache@v4
+        with:
+          path: v4o/.ci-rgbspectrum
+          key: v4o-rgb2spec-v1-${{ hashFiles('v4o/src/pbrt/cmd/rgb2spec_opt.cpp') }}
+
+      - name: Configure v4o (Release, portable x86-64)
+        run: |
+          set -euo pipefail
+          PREGEN=OFF
+          if [ "${{ steps.cache-v4o-rgb2spec.outputs.cache-hit }}" = "true" ]; then
+            mkdir -p v4o/build
+            cp v4o/.ci-rgbspectrum/rgbspectrum_*.cpp v4o/build/
+            PREGEN=ON
+          fi
+          cmake -S v4o -B v4o/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF \
+            -DPBRT_USE_PREGENERATED_RGB_TO_SPECTRUM_TABLES="$PREGEN"
+
+      - name: Build pbrt, imgtool, and pbrt_test
+        run: |
+          set -euo pipefail
+          ccache -z
+          ninja -C v4o/build pbrt imgtool pbrt_test
+          ccache -s
+          if [ "${{ steps.cache-v4o-rgb2spec.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p v4o/.ci-rgbspectrum
+            cp v4o/build/rgbspectrum_*.cpp v4o/.ci-rgbspectrum/
+          fi
+
+      - name: Run unit tests
+        run: ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure

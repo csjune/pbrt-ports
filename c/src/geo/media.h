@@ -1,0 +1,303 @@
+/*
+ * geo/media.h — Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid),
+ * 3D DDA MajorantGrid, Ratio/Delta Tracking (SampleT_maj with #535 NaN/zero guards),
+ * and Lightweight Self-Contained Spectrum Descriptors (PbrtSpecParam).
+ *
+ * Zero-CRT freestanding C23 matching pbrt-v4 & pbrt-ll parity.
+ */
+#ifndef PBRT_GEO_MEDIA_H
+#define PBRT_GEO_MEDIA_H
+
+#include "sys/types.h"
+#include "sys/math.h"
+#include "sys/mem.h"
+#include "codec/codec.h"
+#include "core/vecmath.h"
+#include "core/transform.h"
+#include "core/sampling.h"
+#include "core/spectrum.h"
+
+/* ============================================================================
+ * 1. Lightweight Self-Contained Spectrum Parameter Descriptor (PbrtSpecParam)
+ *    Collision-free with core/texture.h; supports Constant, RGB{Albedo,Unbounded,
+ *    Illuminant}, Blackbody, Named, PiecewiseLinear, and Dense 471-entry LUT.
+ * ============================================================================ */
+
+typedef enum PbrtSpecParamKind : u8 {
+    PBRT_SP_CONSTANT = 0,
+    PBRT_SP_RGB_ALBEDO,
+    PBRT_SP_RGB_UNBOUNDED,
+    PBRT_SP_RGB_ILLUMINANT,
+    PBRT_SP_BLACKBODY,
+    PBRT_SP_NAMED,
+    PBRT_SP_PIECEWISE_LINEAR,
+    PBRT_SP_DENSE
+} PbrtSpecParamKind;
+
+typedef struct PbrtSpecParam {
+    PbrtSpecParamKind    kind;
+    bool                 baked_valid;
+    bool                 owns_data;
+    f32                  val;           /* Constant value OR Blackbody temperature (K) */
+    Vec3f                rgb;           /* RGB value for RGB_* kinds */
+    const RGBColorSpace *cs;            /* Color space (nullptr -> sRGB) */
+    i32                  named_id;      /* Named spectrum id for PBRT_SP_NAMED */
+    const f32           *pairs;         /* Interleaved (lambda, val) for PIECEWISE_LINEAR */
+    i32                  n_floats;      /* 2 * n_pairs for PIECEWISE_LINEAR */
+    f32                 *dense;         /* 471 floats (360..830nm) for PBRT_SP_DENSE */
+    RGBSigmoidPoly       baked_poly;    /* Pre-baked sigmoid poly (avoids 9.4 MiB LUT on hot path) */
+    f32                  baked_scale;   /* Pre-baked unbounded scale */
+    f32                  max_val;       /* Cached MaxValue() */
+} PbrtSpecParam;
+
+PbrtSpecParam pbrt_spec_param_const(f32 v);
+PbrtSpecParam pbrt_spec_param_rgb_albedo(const RGBColorSpace *cs, Vec3f rgb);
+PbrtSpecParam pbrt_spec_param_rgb_unbounded(const RGBColorSpace *cs, Vec3f rgb);
+PbrtSpecParam pbrt_spec_param_rgb_illuminant(const RGBColorSpace *cs, Vec3f rgb);
+PbrtSpecParam pbrt_spec_param_blackbody(f32 temp_k);
+PbrtSpecParam pbrt_spec_param_named(i32 named_id);
+PbrtSpecParam pbrt_spec_param_named_str(const char *name);
+PbrtSpecParam pbrt_spec_param_piecewise(const f32 *pairs, i32 n_floats, bool copy_data);
+void          pbrt_spec_param_bake(PbrtSpecParam *sp);
+void          pbrt_spec_param_destroy(PbrtSpecParam *sp);
+
+f32             pbrt_spec_param_eval(const PbrtSpecParam *sp, f32 lambda_nm);
+SampledSpectrum pbrt_spec_param_sample(const PbrtSpecParam *sp, const SampledWavelengths *swl);
+f32             pbrt_spec_param_max_value(const PbrtSpecParam *sp);
+f32             pbrt_spec_param_to_photometric(const PbrtSpecParam *sp);
+Vec3f           pbrt_spec_param_to_xyz(const PbrtSpecParam *sp);
+
+/* ============================================================================
+ * 2. MajorantGrid & RayMajorantIterator (Homogeneous + Amanatides-Woo 3D DDA)
+ * ============================================================================ */
+
+typedef struct PbrtMajorantGrid {
+    Bounds3f bounds;
+    i32      res[3];
+    f32     *voxels; /* res[0] * res[1] * res[2], indexed x + rx * (y + ry * z) */
+} PbrtMajorantGrid;
+
+void pbrt_majorant_grid_init(PbrtMajorantGrid *g, Bounds3f bounds, i32 rx, i32 ry, i32 rz);
+void pbrt_majorant_grid_destroy(PbrtMajorantGrid *g);
+
+PBRT_INLINE f32 pbrt_majorant_grid_lookup(const PbrtMajorantGrid *g, i32 x, i32 y, i32 z) {
+    return g->voxels[(usize)x + (usize)g->res[0] * ((usize)y + (usize)g->res[1] * (usize)z)];
+}
+
+PBRT_INLINE void pbrt_majorant_grid_set(PbrtMajorantGrid *g, i32 x, i32 y, i32 z, f32 v) {
+    g->voxels[(usize)x + (usize)g->res[0] * ((usize)y + (usize)g->res[1] * (usize)z)] = v;
+}
+
+PBRT_INLINE Bounds3f pbrt_majorant_grid_voxel_bounds(const PbrtMajorantGrid *g, i32 x, i32 y, i32 z) {
+    Vec3f p0 = { (f32)x / (f32)g->res[0], (f32)y / (f32)g->res[1], (f32)z / (f32)g->res[2] };
+    Vec3f p1 = { (f32)(x + 1) / (f32)g->res[0], (f32)(y + 1) / (f32)g->res[1], (f32)(z + 1) / (f32)g->res[2] };
+    return (Bounds3f){ p0, p1 };
+}
+
+typedef struct PbrtRayMajSeg {
+    f32             t_min;
+    f32             t_max;
+    SampledSpectrum sigma_maj;
+} PbrtRayMajSeg;
+
+typedef struct PbrtRayMajIter {
+    bool                    is_dda;
+    bool                    called;
+    f32                     t_min;
+    f32                     t_max;
+    SampledSpectrum         sigma_t;
+    const PbrtMajorantGrid *grid;
+    f32                     next_crossing_t[3];
+    f32                     delta_t[3];
+    i32                     step[3];
+    i32                     voxel_limit[3];
+    i32                     voxel[3];
+} PbrtRayMajIter;
+
+/* Safe NaN/zero-direction ray-AABB slab intersection clipped to [0, ray_tmax]. */
+bool pbrt_bounds_intersect_t(Bounds3f b, Vec3f ro, Vec3f rd, f32 ray_tmax,
+                             f32 *out_t0, f32 *out_t1);
+
+void pbrt_dda_maj_iter_init(PbrtRayMajIter *it, Ray ray, f32 t_min, f32 t_max,
+                            const PbrtMajorantGrid *grid, SampledSpectrum sigma_t);
+void pbrt_homo_maj_iter_init(PbrtRayMajIter *it, f32 t_min, f32 t_max,
+                             SampledSpectrum sigma_maj);
+bool pbrt_ray_maj_next(PbrtRayMajIter *it, PbrtRayMajSeg *out_seg);
+
+/* ============================================================================
+ * 3. Participating Media (Homogeneous, UniformGrid, NanoVDB, RGBGrid)
+ * ============================================================================ */
+
+typedef enum PbrtMediumKind : u8 {
+    PBRT_MEDIUM_HOMOGENEOUS = 0,
+    PBRT_MEDIUM_UNIFORM_GRID,
+    PBRT_MEDIUM_NANOVDB,
+    PBRT_MEDIUM_RGB_GRID
+} PbrtMediumKind;
+
+/* Pre-baked RGBUnbounded voxel for RGBGridMedium (avoids 9.4 MiB LUT on hot path) */
+typedef struct PbrtBakedRGBVoxel {
+    RGBSigmoidPoly poly;
+    f32            scale;
+} PbrtBakedRGBVoxel;
+
+typedef struct PbrtMediumProps {
+    SampledSpectrum sigma_a;
+    SampledSpectrum sigma_s;
+    SampledSpectrum Le;
+    f32             g;
+} PbrtMediumProps;
+
+typedef struct PbrtMedium {
+    PbrtMediumKind   kind;
+    Transform        render_from_medium;
+    Bounds3f         bounds;
+    PbrtSpecParam    sigma_a;
+    PbrtSpecParam    sigma_s;
+    PbrtSpecParam    Le;
+    f32              sigma_scale;
+    f32              le_scale;
+    f32              g;
+    f32              temperature_offset;
+    f32              temperature_scale;
+    bool             is_emissive;
+    bool             is_achromatic;
+    f32              sigma_a_achrom;     /* Unscaled sigma_a when is_achromatic */
+    f32              sigma_s_achrom;     /* Unscaled sigma_s when is_achromatic */
+
+    PbrtMajorantGrid majorant_grid;
+
+    /* Grid dimensions (for UNIFORM_GRID and RGB_GRID) */
+    i32              nx, ny, nz;
+
+    /* UNIFORM_GRID storage */
+    f32             *density_grid;       /* nx * ny * nz */
+    f32             *temperature_grid;   /* optional nx * ny * nz */
+    f32             *le_scale_grid;      /* optional le_nx * le_ny * le_nz */
+    i32              le_nx, le_ny, le_nz;
+
+    /* NANOVDB storage */
+    CNanoVdbGrid    *nvdb_density;
+    CNanoVdbGrid    *nvdb_temperature;   /* optional */
+    bool             owns_nvdb_density;
+    bool             owns_nvdb_temperature;
+
+    /* RGB_GRID storage (pre-baked RGBSigmoidPoly + scale per voxel) */
+    const RGBColorSpace *rgb_cs;
+    PbrtBakedRGBVoxel   *rgb_sigma_a;    /* optional nx * ny * nz */
+    PbrtBakedRGBVoxel   *rgb_sigma_s;    /* optional nx * ny * nz */
+    PbrtBakedRGBVoxel   *rgb_le;         /* optional nx * ny * nz */
+} PbrtMedium;
+
+/* Measured subsurface scattering preset lookup (47 pbrt-v4 presets) */
+bool pbrt_medium_get_scattering_preset(const char *name, PbrtSpecParam *out_sigma_a,
+                                       PbrtSpecParam *out_sigma_s);
+
+/* Constructors & Destructor */
+void pbrt_medium_init_homogeneous(PbrtMedium *m, PbrtSpecParam sigma_a, PbrtSpecParam sigma_s,
+                                  f32 sigma_scale, PbrtSpecParam Le, f32 le_scale, f32 g);
+
+/* Copies input grid arrays into owned buffers and builds MajorantGrid.
+ * Optional pointers (temperature, le_scale_grid) may be nullptr.
+ * maj_res == 0 uses default 16 (matching pbrt-v4 GridMedium). */
+void pbrt_medium_init_uniform_grid(PbrtMedium *m, Transform render_from_medium, Bounds3f bounds,
+                                   PbrtSpecParam sigma_a, PbrtSpecParam sigma_s, f32 sigma_scale,
+                                   f32 g, i32 nx, i32 ny, i32 nz, const f32 *density,
+                                   const f32 *temperature, f32 temp_offset, f32 temp_scale,
+                                   PbrtSpecParam Le, const f32 *le_scale_grid,
+                                   i32 le_nx, i32 le_ny, i32 le_nz, f32 le_scale,
+                                   i32 maj_res);
+
+/* Initializes NanoVDBMedium from loaded CNanoVdbGrid handles and builds 64^3 MajorantGrid
+ * via c_nanovdb_build_majorant. */
+bool pbrt_medium_init_nanovdb(PbrtMedium *m, Transform render_from_medium,
+                              CNanoVdbGrid *density_grid, bool owns_density,
+                              CNanoVdbGrid *temperature_grid, bool owns_temperature,
+                              PbrtSpecParam sigma_a, PbrtSpecParam sigma_s, f32 sigma_scale,
+                              f32 g, f32 le_scale, f32 temp_offset, f32 temp_scale);
+
+/* Convenience loader directly from .nvdb file path. */
+bool pbrt_medium_init_nanovdb_file(PbrtMedium *m, Transform render_from_medium,
+                                   const char *filename, const char *density_name,
+                                   const char *temperature_name,
+                                   PbrtSpecParam sigma_a, PbrtSpecParam sigma_s, f32 sigma_scale,
+                                   f32 g, f32 le_scale, f32 temp_offset, f32 temp_scale);
+
+/* Initializes RGBGridMedium from optional Vec3f RGB arrays (pre-bakes RGBSigmoidPoly voxels
+ * and builds MajorantGrid). */
+void pbrt_medium_init_rgb_grid(PbrtMedium *m, Transform render_from_medium, Bounds3f bounds,
+                               const RGBColorSpace *cs, i32 nx, i32 ny, i32 nz,
+                               const Vec3f *sigma_a_rgb, const Vec3f *sigma_s_rgb, f32 sigma_scale,
+                               const Vec3f *le_rgb, f32 le_scale, f32 g, i32 maj_res);
+
+void pbrt_medium_destroy(PbrtMedium *m);
+
+/* Medium Queries */
+PBRT_INLINE bool pbrt_medium_is_emissive(const PbrtMedium *m) {
+    return m && m->is_emissive;
+}
+
+PbrtMediumProps pbrt_medium_sample_point(const PbrtMedium *m, Vec3f p,
+                                         const SampledWavelengths *swl);
+
+void pbrt_medium_sample_ray(const PbrtMedium *m, Ray ray, f32 t_max,
+                            const SampledWavelengths *swl, PbrtRayMajIter *out_iter);
+
+/* Generic Ratio/Delta Tracking Majorant Loop with #535 NaN/zero guards.
+ * Callback returns true to continue marching along the ray, false to terminate early. */
+typedef bool (*PbrtSampleTMajCb)(Vec3f p, PbrtMediumProps mp,
+                                 SampledSpectrum sigma_maj,
+                                 SampledSpectrum T_maj,
+                                 void *ctx);
+
+SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, f32 t_max,
+                                  f32 u, PbrtRNG *rng,
+                                  const SampledWavelengths *swl,
+                                  PbrtSampleTMajCb cb, void *ctx);
+
+/* #535-safe ratio-tracking transmittance estimator over [0, t_max] (with Russian roulette). */
+SampledSpectrum pbrt_medium_tr_ratio(const PbrtMedium *m, Ray ray, f32 t_max,
+                                     PbrtRNG *rng, const SampledWavelengths *swl);
+
+/* Fused register-resident achromatic NanoVDB ratio-tracking fast path (zero FastExp4,
+ * zero callback overhead, affine index stepping, stack CNanoVdbAccessor reuse).
+ * Returns true if handled (updates *io_Tr and optional *io_r_u in place; *io_r_l is invariant),
+ * or false if caller should fall back to generic pbrt_sample_t_maj. */
+bool pbrt_medium_nvdb_ratio_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max,
+                                         PbrtRNG *rng,
+                                         SampledSpectrum *io_Tr,
+                                         SampledSpectrum *io_r_l,
+                                         SampledSpectrum *io_r_u);
+
+/* Fused register-resident achromatic NanoVDB delta-tracking fast path (supports both
+ * non-emissive clouds and emissive blackbody temperature volumes).
+ * Returns: -1 = not eligible (fallback), 0 = unscattered (*out_rl_scale),
+ *           1 = scattered (*out_t, *out_rl_scale, *out_g), 2 = absorbed/terminated. */
+i32  pbrt_medium_nvdb_delta_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max,
+                                         f32 u_init, PbrtRNG *rng,
+                                         const SampledWavelengths *swl,
+                                         bool allow_emit,
+                                         SampledSpectrum beta,
+                                         f32 inv_ru_avg,
+                                         SampledSpectrum *io_L,
+                                         f32 *out_t,
+                                         f32 *out_rl_scale,
+                                         f32 *out_g);
+
+/* ============================================================================
+ * 4. PbrtMediumStore (Indexed Scene Medium Container)
+ * ============================================================================ */
+
+typedef struct PbrtMediumStore {
+    PbrtMedium *items;
+    i32         count;
+    i32         cap;
+} PbrtMediumStore;
+
+void        pbrt_medium_store_init(PbrtMediumStore *s);
+void        pbrt_medium_store_destroy(PbrtMediumStore *s);
+i32         pbrt_medium_store_add(PbrtMediumStore *s, PbrtMedium m);
+PbrtMedium *pbrt_medium_store_get(PbrtMediumStore *s, i32 id);
+const PbrtMedium *pbrt_medium_store_get_const(const PbrtMediumStore *s, i32 id);
+
+#endif /* PBRT_GEO_MEDIA_H */

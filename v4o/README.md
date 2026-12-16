@@ -1,0 +1,74 @@
+# pbrt-v4o (Optimized Standalone C++ Port)
+
+An aggressively optimized, standalone C++20 fork of [pbrt-v4](https://github.com/mmp/pbrt-v4) inside `pbrt-ports`. All third-party dependencies (`src/ext/`, including `flip`, `skymodel`, and `openvdb/nanovdb`) are vendored directly without nested submodules so the entire CPU rendering and image-diff pipeline can be optimized end-to-end while keeping full `pbrt-v4` feature parity (all integrators, `--wavefront`, `PBRT_FLOAT_AS_DOUBLE`, and all companion CLI tools).
+
+## Key Optimizations
+
+- **Build & Toolchain (`CMakeLists.txt`)**:
+  - C++20, Clang 23 ThinLTO + `ld.lld` (`--icf=safe`, `--lto-O3`, `-import-instr-limit=300`), hidden visibility, `-fno-math-errno -fno-trapping-math -fno-plt -fomit-frame-pointer`, Release builds without `-rdynamic`, runtime AVX2+FMA multi-versioning (`[[gnu::target("avx2,fma")]]`) for portable builds, and unified optimization flags across `pbrt_lib`, `flip_lib`, `sky_lib`, and `pspec`.
+  - Configurable `PBRT_CONSERVATIVE_FP` (`OFF` by default for selective `-ffp-contract=fast` while preserving `#pragma clang fp contract(off)` on exact-rounding primitives like `TwoProd`, `TwoSum`, `DifferenceOfProducts`, `AddRoundUp/Down`, and `IntersectTriangle`; set `ON` for strict bit-exact mode).
+  - Built-in optional PGO hooks (`PBRT_PGO_MODE=GENERATE|USE` + `PBRT_PGO_PROFILE`).
+- **8-Wide MBVH8, Inline Triangle/Curve Blocks & Fast Scene Build (`cpu/aggregates.h/.cpp`, `util/mesh.cpp`, `parser.cpp`)**:
+  - Collapses the SAH binary BVH (built with 32B SIMD bounds + ping-pong parallel top-splits + LPT scheduling) into 64-byte-aligned 8-wide **MBVH8** nodes (256 B = 4 cache lines) with AVX2 8-wide slab tests (6-FMA fast path guarded against axis-aligned `0 * Inf` NaNs) and front-to-back `tMin`-pruned traversal.
+  - Packs leaves into zero-spill SoA **`Tri8Block`** batches (AVX2 Woop-Benthin-Wald watertight intersection with outlined cold hit tails, deferred `SurfaceInteraction`, and any-hit `IntersectP`), 64B SoA **`HotCurve`** Bezier leaves, and **`HotInstance`** TLAS→BLAS dispatch, plus parallel `TriQuadMesh::Refine`, `std::from_chars` array parsing, and bulk little-endian binary PLY loading.
+- **L2-Resident CPU Tiled `--wavefront` (`wavefront/cpu_tiled.cpp`, `media.cpp`, `integrator.cpp`)**:
+  - Offline CPU `--wavefront` bypasses the ∼50 MB global wavefront queue allocations and runs 8×8 tile × 4-sample batches (≤256 rays, ∼350 KB L2-resident per worker) with zero global barriers, zero atomic queue pushes, lazy `GenerateRaySamples`, direct `Primitive` intersection, and material-batched evaluation.
+  - Fixes two upstream `--wavefront` participating-media bugs (`media.cpp` early return at `w.depth == maxDepth` before emitting escaped/area-light radiance and medium interfaces consuming `wavefrontDepth` budget, plus missing `depth` assignment in `MediumSampleQueue::Push(RayWorkItem, Float)`), eliminating the upstream `-2.52%` brightness bias on volumetric scenes.
+- **Separable 1D+1D AVX2 FMA `FLIP` (`src/ext/flip/flip.cpp`)**:
+  - Replaces the 2D 51×51 spatial/feature convolutions with mathematically exact separable 1D+1D even/odd AVX2 FMA passes over planar float buffers, a persistent RAII thread pool, minimax `sRGB2Linear`, 8-wide AVX2 Halley `cbrt`, and fused `YCxCz -> Lab + Hunt + HyAB` evaluation (falls back to the exact 2D path when `PBRT_CONSERVATIVE_FP=ON`).
+- **SIMD Spectral Math, Shading, Geometry & Sampling**:
+  - Hardware F16C `Half <-> float` (`util/float.h`), SSE2/AVX2 `SampledSpectrum` / `DenselySampledSpectrum` / `FastExp4` / Cody-Waite `Exp4` / `EvaluateRGBSigmoid4` / `FrComplex` / `RGBToSpectrumTable` trilinear lookup + interleaved `CIE_XYZ` & `PixelSensor` SIMD LUTs (`util/math.h`, `util/color.cpp`, `util/spectrum.h`, `film.h`), and `SampleVisible` `1 - t²` identity.
+  - 16-way flat `TaggedPointer::Dispatch`, fused `BSDF::f_and_PDF`, `Material::NeedsDifferentials` gating, algebraic `sin²θ` cancellation in `TrowbridgeReitzDistribution::D/Lambda` (`util/scattering.h`), precomputed `HairBxDF` constants + fused single-pass `HairBxDF::Sample_f` (`bxdfs.h/.cpp`).
+  - Simplified `CompactLightBounds::Importance` + inlined 2-way `BVHLightSampler::Sample` (`lightsamplers.h`), co-located `ImageInfiniteLight` texels + parallel `PiecewiseConstant2D`, and achromatic register-DDA NanoVDB/Grid tracking with active-leaf `majorantGrid`.
+  - O(1) bit-twiddle `SobolSample` (dim 0/1) + `FastOwenScrambler::ApplyToReversed` + compact 24-byte `permPacked` (`util/lowdiscrepancy.h`, `samplers.h`).
+  - Fast RGB `Image::GetRGB` / `BilerpRGB` / `LookupNearestRGB` + power-of-2 repeat bitmask + `MIPMap::Filter` early exit & EWA row chords + thread-local Ptex LRU cache (`util/image.h`, `util/mipmap.cpp`, `textures.cpp`).
+  - Lock-free atomic fast-slot `ThreadLocal::Get()`, lock-free chunk dispatch in `ParallelFor`, and 64-byte-aligned block headers with exact address rounding in `pstd::pmr::monotonic_buffer_resource` (`util/parallel.h/.cpp`, `util/pstd.h/.cpp`).
+
+## Build & Test
+
+Requires a C++20 compiler (Clang 23+ with `ld.lld` recommended; Clang 18+ and GCC also work), CMake, Ninja, and standard X11/Wayland/OpenGL development headers:
+
+```sh
+# Standard optimized Release build (ThinLTO + selective FMA + -march=native)
+cmake -S v4o -B v4o/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang \
+  -DCMAKE_CXX_COMPILER=clang++
+ninja -C v4o/build pbrt imgtool pbrt_test
+
+# Run full unit test suite (446 tests incl. 165 AnalyticTestScenes)
+ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
+```
+
+### Build Options
+
+| CMake Option | Default | Description |
+|---|---|---|
+| `PBRT_CONSERVATIVE_FP` | `OFF` | Set `ON` for strict `-ffp-contract=off` and exact 2D FLIP (bit-exact vs unmodified Clang build). |
+| `PBRT_ENABLE_LTO` | `ON` | Enables Clang ThinLTO + `ld.lld --icf=safe` (or GCC `-flto=auto`) in Release builds. |
+| `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
+| `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |
+| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Measured **+6∼9% additional speedup** (and ∼1.5∼2 MB lower RSS) across benchmark scenes on top of Release ThinLTO. |
+
+### Optional PGO Build Example (Clang)
+
+```sh
+cmake -S v4o -B v4o/build-pgo-gen -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DPBRT_PGO_MODE=GENERATE
+ninja -C v4o/build-pgo-gen pbrt imgtool
+LLVM_PROFILE_FILE="v4o/pgo_%p_%m.profraw" v4o/build-pgo-gen/pbrt --spp 16 scene.pbrt
+llvm-profdata merge -output=v4o/v4o.profdata v4o/pgo_*.profraw
+
+cmake -S v4o -B v4o/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DPBRT_PGO_MODE=USE -DPBRT_PGO_PROFILE="$PWD/v4o/v4o.profdata"
+ninja -C v4o/build pbrt imgtool
+```
+
+## Benchmarks
+
+For full apples-to-apples **4-Way Benchmarks (`pbrt-v4` vs `cs/` vs `v4o/` vs `ll/`)**, see the [root README](../README.md#4-way-benchmark).
+
+## License
+
+Licensed under the Apache License 2.0, the same as `pbrt-v4`, except for files derived from third-party code (see [LICENSE.txt](../LICENSE.txt) and [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)).

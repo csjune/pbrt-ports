@@ -23,6 +23,7 @@
 #include <pbrt/util/parallel.h>
 #include <pbrt/util/print.h>
 #include <pbrt/util/spectrum.h>
+#include <pbrt/util/splines.h>
 #include <pbrt/util/string.h>
 #include <pbrt/util/transform.h>
 
@@ -419,12 +420,17 @@ void BasicSceneBuilder::EndOfFiles() {
 
     if (!shapes.empty())
         scene->AddShapes(std::move(shapes));
+    if (!directCurves.Empty())
+        scene->AddDirectCurves(std::move(directCurves));
     if (!instanceUses.empty())
         scene->AddInstanceUses(std::move(instanceUses));
 
     // Release parser-only builder containers (keep transformCache intact for render!)
     shapes.clear();
     shapes.shrink_to_fit();
+    directCurves.ClearAndFree();
+    cachedCurveTarget = nullptr;
+    cachedCurveStateIdx = UINT32_MAX;
     instanceUses.clear();
     instanceUses.shrink_to_fit();
     pushedGraphicsStates.clear();
@@ -472,6 +478,8 @@ void BasicSceneBuilder::MergeImported(BasicSceneBuilder *imported) {
 
     if (!imported->shapes.empty())
         scene->AddShapes(std::move(imported->shapes));
+    if (!imported->directCurves.Empty())
+        scene->AddDirectCurves(std::move(imported->directCurves));
     if (!imported->instanceUses.empty())
         scene->AddInstanceUses(std::move(imported->instanceUses));
 
@@ -493,6 +501,7 @@ void BasicSceneBuilder::MergeImported(BasicSceneBuilder *imported) {
         std::lock_guard<std::mutex> lock(parent->mutex);
         mergeVector(parent->entity.shapes, current->entity.shapes);
         mergeVector(parent->entity.animatedShapes, current->entity.animatedShapes);
+        parent->entity.directCurves.AppendMove(std::move(current->entity.directCurves));
 
         delete current;
 
@@ -1087,6 +1096,128 @@ void BasicScene::AddShapes(std::vector<ShapeSceneEntity> &&s) {
         s.clear();
         s.shrink_to_fit();
     }
+}
+
+bool BasicSceneBuilder::PrepareDirectCurveState(const FileLoc &loc) {
+#if defined(PBRT_BVH_MBVH8) && !defined(PBRT_CONSERVATIVE_FP)
+    if (Options->useGPU || currentBlock != BlockState::WorldBlock)
+        return false;
+    if (!graphicsState.areaLightName.empty() ||
+        !graphicsState.currentInsideMedium.empty() ||
+        !graphicsState.currentOutsideMedium.empty() ||
+        !graphicsState.shapeAttributes.empty() || CTMIsAnimated())
+        return false;
+
+    DirectCurveBatch *targetBatch =
+        activeInstanceDefinition ? &activeInstanceDefinition->entity.directCurves
+                                 : &this->directCurves;
+    if (cachedCurveTarget == targetBatch &&
+        cachedCurveMatIdx == graphicsState.currentMaterialIndex &&
+        cachedCurveRevOrient == graphicsState.reverseOrientation &&
+        cachedCurveCtm == graphicsState.ctm[0] &&
+        cachedCurveMatName == graphicsState.currentMaterialName) {
+        return cachedCurveStateEligible;
+    }
+
+    cachedCurveTarget = targetBatch;
+    cachedCurveCtm = graphicsState.ctm[0];
+    cachedCurveMatIdx = graphicsState.currentMaterialIndex;
+    cachedCurveMatName = graphicsState.currentMaterialName;
+    cachedCurveRevOrient = graphicsState.reverseOrientation;
+    cachedCurveStateIdx = UINT32_MAX;
+
+    class Transform rfoVal = RenderFromObject(0);
+    if (rfoVal.SwapsHandedness()) {
+        cachedCurveStateEligible = false;
+        return false;
+    }
+    bool isId = rfoVal.IsIdentity();
+    float scale = 1.f;
+    if (!isId && !IsRigidUniformScale(rfoVal, &scale)) {
+        cachedCurveStateEligible = false;
+        return false;
+    }
+
+    const class Transform *rfo = transformCache.Lookup(rfoVal);
+    const class Transform *ofr = transformCache.Lookup(Inverse(*rfo));
+    bool fullIsId = ofr->IsIdentity() && rfo->IsIdentity();
+    if (!fullIsId && isId) {
+        if (!IsRigidUniformScale(*rfo, &scale)) {
+            cachedCurveStateEligible = false;
+            return false;
+        }
+    }
+
+    cachedCurveState = DirectCurveState{
+        rfo, ofr, graphicsState.currentMaterialIndex, graphicsState.currentMaterialName,
+        scale, graphicsState.reverseOrientation, fullIsId, loc};
+    cachedCurveStateEligible = true;
+    return true;
+#else
+    (void)loc;
+    return false;
+#endif
+}
+
+void BasicSceneBuilder::AddDirectCurve(pstd::span<const Float> P, Float w0, Float w1,
+                                       int degree, bool isBSpline, bool isCylinder,
+                                       int splitDepth) {
+    DirectCurveBatch *targetBatch =
+        activeInstanceDefinition ? &activeInstanceDefinition->entity.directCurves
+                                 : &this->directCurves;
+    if (cachedCurveStateIdx == UINT32_MAX)
+        cachedCurveStateIdx = targetBatch->InternState(cachedCurveState);
+
+    const size_t nPts = P.size() / 3;
+    const int nSegments =
+        isBSpline ? int(nPts - size_t(degree)) : int((nPts - 1) / size_t(degree));
+    const uint8_t sd = uint8_t(splitDepth);
+    const uint8_t cyl = uint8_t(isCylinder ? 1 : 0);
+
+    if (!isBSpline && degree == 3 && nSegments == 1) {
+        Point3f cp[4] = {
+            Point3f(P[0], P[1], P[2]),
+            Point3f(P[3], P[4], P[5]),
+            Point3f(P[6], P[7], P[8]),
+            Point3f(P[9], P[10], P[11]),
+        };
+        targetBatch->PushParent(cp, float(w0), float(w1), cachedCurveStateIdx, sd, cyl);
+        return;
+    }
+
+    for (int seg = 0; seg < nSegments; ++seg) {
+        int cpOff = isBSpline ? seg : (seg * degree);
+        Point3f raw[4];
+        int nRaw = degree + 1;
+        for (int i = 0; i < nRaw; ++i) {
+            size_t base = size_t(cpOff + i) * 3;
+            raw[i] = Point3f(P[base], P[base + 1], P[base + 2]);
+        }
+        pstd::array<Point3f, 4> bez;
+        if (!isBSpline) {
+            if (degree == 2)
+                bez = ElevateQuadraticBezierToCubic(pstd::span<const Point3f>(raw, 3));
+            else
+                bez = {raw[0], raw[1], raw[2], raw[3]};
+        } else {
+            if (degree == 2) {
+                pstd::array<Point3f, 3> qbez =
+                    QuadraticBSplineToBezier(pstd::span<const Point3f>(raw, 3));
+                bez = ElevateQuadraticBezierToCubic(pstd::MakeConstSpan(qbez));
+            } else {
+                bez = CubicBSplineToBezier(pstd::span<const Point3f>(raw, 4));
+            }
+        }
+        Float segW0 = Lerp(Float(seg) / Float(nSegments), w0, w1);
+        Float segW1 = Lerp(Float(seg + 1) / Float(nSegments), w0, w1);
+        targetBatch->PushParent(bez.data(), float(segW0), float(segW1),
+                                cachedCurveStateIdx, sd, cyl);
+    }
+}
+
+void BasicScene::AddDirectCurves(DirectCurveBatch &&curves) {
+    std::lock_guard<std::mutex> lock(shapeMutex);
+    directCurves.AppendMove(std::move(curves));
 }
 
 void BasicScene::AddAnimatedShape(AnimatedShapeSceneEntity shape) {
@@ -1952,6 +2083,28 @@ Primitive BasicScene::CreateAggregate(
     animatedShapes.shrink_to_fit();
     LOG_VERBOSE("Finished shapes");
 
+    auto resolveDirectCurveMaterials =
+        [&](const DirectCurveBatch &batch) -> std::vector<pbrt::Material> {
+        std::vector<pbrt::Material> out;
+        if (batch.Empty())
+            return out;
+        out.resize(batch.states.size());
+        for (size_t i = 0; i < batch.states.size(); ++i) {
+            const DirectCurveState &st = batch.states[i];
+            if (!st.materialName.empty()) {
+                auto iter = namedMaterials.find(st.materialName);
+                if (iter == namedMaterials.end())
+                    ErrorExit(&st.loc, "%s: no named material defined.",
+                              st.materialName);
+                out[i] = iter->second;
+            } else {
+                CHECK_LT(st.materialIndex, materials.size());
+                out[i] = materials[st.materialIndex];
+            }
+        }
+        return out;
+    };
+
     // Instance definitions
     LOG_VERBOSE("Starting instances");
     std::map<InternedString, Primitive> instanceDefinitions;
@@ -1973,8 +2126,12 @@ Primitive BasicScene::CreateAggregate(
                                   movingInstancePrimitives.begin(),
                                   movingInstancePrimitives.end());
 
-        if (instancePrimitives.size() > 1) {
-            BVHAggregate *bvhPtr = new BVHAggregate(std::move(instancePrimitives));
+        std::vector<pbrt::Material> instCurveMats =
+            resolveDirectCurveMaterials(inst.second->directCurves);
+        if (instancePrimitives.size() > 1 || !inst.second->directCurves.Empty()) {
+            BVHAggregate *bvhPtr = new BVHAggregate(
+                std::move(instancePrimitives), 1, BVHAggregate::SplitMethod::SAH,
+                std::move(inst.second->directCurves), std::move(instCurveMats));
             releaseDeadSlabs(bvhPtr, instSlabs);
             Primitive bvh = bvhPtr;
             instancePrimitives.clear();
@@ -2031,9 +2188,13 @@ Primitive BasicScene::CreateAggregate(
     // Accelerator
     Primitive aggregate = nullptr;
     LOG_VERBOSE("Starting top-level accelerator");
-    if (!primitives.empty()) {
+    if (!primitives.empty() || !directCurves.Empty()) {
+        std::vector<pbrt::Material> topCurveMats =
+            resolveDirectCurveMaterials(directCurves);
         aggregate = CreateAccelerator(accelerator.name, std::move(primitives),
-                                      accelerator.parameters);
+                                      accelerator.parameters, std::move(directCurves),
+                                      std::move(topCurveMats));
+        directCurves.ClearAndFree();
         if (const BVHAggregate *topBvh = aggregate.CastOrNullptr<BVHAggregate>()) {
             releaseDeadSlabs(topBvh, topSlabs);
             if (topBvh->HasMBVH8() && !topBvh->RetainsStaticInstances() && instSlab) {

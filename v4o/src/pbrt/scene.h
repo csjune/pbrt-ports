@@ -8,6 +8,7 @@
 #include <pbrt/pbrt.h>
 
 #include <pbrt/cameras.h>
+#include <pbrt/cpu/aggregates.h>
 #include <pbrt/cpu/primitive.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/parser.h>
@@ -36,7 +37,9 @@ struct SceneEntity {
     // SceneEntity Public Methods
     SceneEntity() = default;
     SceneEntity(const std::string &name, ParameterDictionary parameters, FileLoc loc)
-        : name(internedStrings.Lookup(name)), parameters(parameters), loc(loc) {}
+        : name(internedStrings.Lookup(name)),
+          loc(loc),
+          parameters(std::move(parameters)) {}
 
     std::string ToString() const {
         return StringPrintf("[ SceneEntity name: %s parameters: %s loc: %s ]", name,
@@ -54,7 +57,8 @@ struct TransformedSceneEntity : public SceneEntity {
     TransformedSceneEntity() = default;
     TransformedSceneEntity(const std::string &name, ParameterDictionary parameters,
                            FileLoc loc, const AnimatedTransform &renderFromObject)
-        : SceneEntity(name, parameters, loc), renderFromObject(renderFromObject) {}
+        : SceneEntity(name, std::move(parameters), loc),
+          renderFromObject(renderFromObject) {}
 
     std::string ToString() const {
         return StringPrintf("[ TransformedSeneEntity name: %s parameters: %s loc: %s "
@@ -72,7 +76,7 @@ struct CameraSceneEntity : public SceneEntity {
     CameraSceneEntity(const std::string &name, ParameterDictionary parameters,
                       FileLoc loc, const CameraTransform &cameraTransform,
                       const std::string &medium)
-        : SceneEntity(name, parameters, loc),
+        : SceneEntity(name, std::move(parameters), loc),
           cameraTransform(cameraTransform),
           medium(medium) {}
 
@@ -93,7 +97,7 @@ struct ShapeSceneEntity : public SceneEntity {
                      bool reverseOrientation, int materialIndex,
                      const std::string &materialName, int lightIndex,
                      const std::string &insideMedium, const std::string &outsideMedium)
-        : SceneEntity(name, parameters, loc),
+        : SceneEntity(name, std::move(parameters), loc),
           renderFromObject(renderFromObject),
           objectFromRender(objectFromRender),
           reverseOrientation(reverseOrientation),
@@ -130,7 +134,7 @@ struct AnimatedShapeSceneEntity : public TransformedSceneEntity {
                              int materialIndex, const std::string &materialName,
                              int lightIndex, const std::string &insideMedium,
                              const std::string &outsideMedium)
-        : TransformedSceneEntity(name, parameters, loc, renderFromObject),
+        : TransformedSceneEntity(name, std::move(parameters), loc, renderFromObject),
           identity(identity),
           reverseOrientation(reverseOrientation),
           materialIndex(materialIndex),
@@ -171,6 +175,7 @@ struct InstanceDefinitionSceneEntity {
     FileLoc loc;
     std::vector<ShapeSceneEntity> shapes;
     std::vector<AnimatedShapeSceneEntity> animatedShapes;
+    DirectCurveBatch directCurves;
 };
 
 using MediumSceneEntity = TransformedSceneEntity;
@@ -180,7 +185,7 @@ struct LightSceneEntity : public TransformedSceneEntity {
     LightSceneEntity() = default;
     LightSceneEntity(const std::string &name, ParameterDictionary parameters, FileLoc loc,
                      const AnimatedTransform &renderFromLight, const std::string &medium)
-        : TransformedSceneEntity(name, parameters, loc, renderFromLight),
+        : TransformedSceneEntity(name, std::move(parameters), loc, renderFromLight),
           medium(medium) {}
 
     std::string ToString() const {
@@ -274,6 +279,7 @@ class BasicScene {
     int AddAreaLight(SceneEntity light);
     void AddShapes(pstd::span<ShapeSceneEntity> shape);
     void AddShapes(std::vector<ShapeSceneEntity> &&shapes);
+    void AddDirectCurves(DirectCurveBatch &&curves);
     void AddAnimatedShape(AnimatedShapeSceneEntity shape);
     void AddInstanceDefinition(InstanceDefinitionSceneEntity instance);
     void AddInstanceUses(pstd::span<InstanceSceneEntity> in);
@@ -332,6 +338,7 @@ class BasicScene {
     SceneEntity integrator, accelerator;
     const RGBColorSpace *filmColorSpace;
     std::vector<ShapeSceneEntity> shapes;
+    DirectCurveBatch directCurves;
     std::vector<AnimatedShapeSceneEntity> animatedShapes;
     std::vector<InstanceSceneEntity> instances;
     std::map<InternedString, InstanceDefinitionSceneEntity *> instanceDefinitions;
@@ -432,6 +439,10 @@ class BasicSceneBuilder : public ParserTarget {
 
     void EndOfFiles();
 
+    bool PrepareDirectCurveState(const FileLoc &loc);
+    void AddDirectCurve(pstd::span<const Float> P, Float w0, Float w1, int degree,
+                        bool isBSpline, bool isCylinder, int splitDepth);
+
     BasicSceneBuilder *CopyForImport();
     void MergeImported(BasicSceneBuilder *);
 
@@ -511,7 +522,18 @@ class BasicSceneBuilder : public ParserTarget {
     // Buffer these both to avoid mutex contention and so that they are
     // consistently ordered across runs.
     std::vector<ShapeSceneEntity> shapes;
+    DirectCurveBatch directCurves;
     std::vector<InstanceSceneEntity> instanceUses;
+
+    // Cached eligibility + interned state for direct typed curve ingestion
+    const DirectCurveBatch *cachedCurveTarget = nullptr;
+    class Transform cachedCurveCtm;
+    int cachedCurveMatIdx = -2;
+    std::string cachedCurveMatName;
+    bool cachedCurveRevOrient = false;
+    bool cachedCurveStateEligible = false;
+    uint32_t cachedCurveStateIdx = UINT32_MAX;
+    DirectCurveState cachedCurveState;
 
     std::set<std::string> namedMaterialNames, mediumNames;
     std::set<std::string> floatTextureNames, spectrumTextureNames, instanceNames;

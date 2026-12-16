@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace pbrt {
 
@@ -140,6 +141,7 @@ class Tokenizer {
         std::function<void(const char *, const FileLoc *)> errorCallback);
 
     pstd::optional<Token> Next();
+    bool TryReadFloatArray(std::vector<Float> &out, bool &closedBracket);
 
     // Just for parse().
     // TODO? Have a method to set this?

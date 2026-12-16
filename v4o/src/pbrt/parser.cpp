@@ -365,6 +365,68 @@ void Tokenizer::CheckUTF(const void *ptr, int len) const {
                       &loc);
 }
 
+bool Tokenizer::TryReadFloatArray(std::vector<Float> &out, bool &closedBracket) {
+    closedBracket = false;
+    const char *p = pos;
+    const char *e = end;
+    const char *segStart = p;
+    bool sawNewline = false;
+
+    auto commitPos = [&]() {
+        if (sawNewline)
+            loc.column = int(p - segStart);
+        else
+            loc.column += int(p - segStart);
+        pos = p;
+    };
+
+    while (true) {
+        while (p < e) {
+            char c = *p;
+            if (c == ' ' || c == '\t' || c == '\r') {
+                ++p;
+            } else if (c == '\n') {
+                ++p;
+                ++loc.line;
+                segStart = p;
+                sawNewline = true;
+            } else {
+                break;
+            }
+        }
+        if (p >= e) {
+            commitPos();
+            return false;
+        }
+        char c = *p;
+        if (c == ']') {
+            ++p;
+            commitPos();
+            closedBracket = true;
+            return true;
+        }
+        if (c == '#' || c == '"' || c == '[' || c == 't' || c == 'f') {
+            commitPos();
+            return false;
+        }
+        const char *q = p;
+        while (q < e) {
+            char ch = *q;
+            if (ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r' || ch == '"' ||
+                ch == '[' || ch == ']')
+                break;
+            ++q;
+        }
+        Float v = 0;
+        if (!TryFromCharsFloat(p, q, v)) {
+            commitPos();
+            return false;
+        }
+        out.push_back(v);
+        p = q;
+    }
+}
+
 pstd::optional<Token> Tokenizer::Next() {
     if (gFastNumReq.target == this) [[unlikely]] {
         ParsedParameter *param = gFastNumReq.param;
@@ -898,6 +960,414 @@ void parse(ParserTarget *target, std::unique_ptr<Tokenizer> t) {
         ErrorExit(&t.loc, "Unknown directive: %s", toString(t.token));
     };
 
+    BasicSceneBuilder *sceneBuilder =
+        formatting ? nullptr : dynamic_cast<BasicSceneBuilder *>(target);
+    std::vector<Float> directCurveP;
+
+    auto parseDirectCurveOrFallback = [&](FileLoc shapeLoc) {
+        enum : uint32_t {
+            P_TYPE = 1u << 0,
+            P_BASIS = 1u << 1,
+            P_DEGREE = 1u << 2,
+            P_WIDTH = 1u << 3,
+            P_WIDTH0 = 1u << 4,
+            P_WIDTH1 = 1u << 5,
+            P_SPLITDEPTH = 1u << 6,
+            P_P = 1u << 7,
+        };
+        struct SavedParam {
+            const char *type;
+            const char *name;
+            FileLoc loc;
+            uint8_t kind;  // 0 = string, 1 = float, 2 = int, 3 = P float array
+            const char *strVal;
+            Float fVal;
+            int iVal;
+        };
+
+        uint32_t seenMask = 0;
+        bool isCylinder = false;  // default "flat"
+        bool isBSpline = false;   // default "bezier"
+        int degree = 3;
+        Float width = 1.f, width0 = 1.f, width1 = 1.f;
+        int splitDepth = 3;
+        SavedParam saved[8];
+        int nSaved = 0;
+        directCurveP.clear();
+
+        auto finishFallback = [&](ParsedParameter *extraParam) {
+            ParsedParameterVector params;
+            for (int i = 0; i < nSaved; ++i) {
+                ParsedParameter *p = new ParsedParameter(saved[i].loc);
+                p->type = saved[i].type;
+                p->name = saved[i].name;
+                switch (saved[i].kind) {
+                case 0:
+                    p->AddString(saved[i].strVal);
+                    break;
+                case 1:
+                    p->AddFloat(saved[i].fVal);
+                    break;
+                case 2:
+                    p->AddInt(saved[i].iVal);
+                    break;
+                case 3:
+                    p->floats.assign(directCurveP.begin(), directCurveP.end());
+                    break;
+                }
+                params.push_back(p);
+            }
+            if (extraParam)
+                params.push_back(extraParam);
+            ParsedParameterVector rest = parseParameters(
+                stream, formatting, [&](const Token &t, const char *msg) {
+                    std::string token = toString(t.token);
+                    std::string str = StringPrintf("%s: %s", token, msg);
+                    parseError(str.c_str(), &t.loc);
+                });
+            for (ParsedParameter *rp : rest)
+                params.push_back(rp);
+            target->Shape("curve", std::move(params), shapeLoc);
+        };
+
+        auto makeExtraAndFinish = [&](std::string_view typeView,
+                                      std::string_view nameView, FileLoc pLoc,
+                                      bool inBracket, pstd::optional<Token> firstTok,
+                                      pstd::optional<Token> secondTok,
+                                      bool prefillP) {
+            ParsedParameter *param = new ParsedParameter(pLoc);
+            param->type.assign(typeView.data(), typeView.size());
+            param->name.assign(nameView.data(), nameView.size());
+            if (prefillP)
+                param->floats.assign(directCurveP.begin(), directCurveP.end());
+
+            enum ValType { Unknown, StringV, BoolV, FloatV, IntV } valType = Unknown;
+            if (param->type == "integer")
+                valType = IntV;
+            else if (!param->floats.empty())
+                valType = FloatV;
+
+            auto addVal = [&](const Token &t) {
+                if (isQuotedString(t.token)) {
+                    if (valType == Unknown)
+                        valType = StringV;
+                    else if (valType != StringV) {
+                        const char *msg = (valType == FloatV) ? "expected floating-point value"
+                                        : (valType == IntV)   ? "expected integer value"
+                                                              : "expected Boolean value";
+                        std::string str = StringPrintf("%s: %s", toString(t.token), msg);
+                        parseError(str.c_str(), &t.loc);
+                        return;
+                    }
+                    param->AddString(dequoteString(t));
+                } else if (t.token[0] == 't' && t.token == "true") {
+                    if (valType == Unknown)
+                        valType = BoolV;
+                    else if (valType != BoolV) {
+                        const char *msg = (valType == StringV) ? "expected string value"
+                                        : (valType == FloatV)  ? "expected floating-point value"
+                                                               : "expected integer value";
+                        std::string str = StringPrintf("%s: %s", toString(t.token), msg);
+                        parseError(str.c_str(), &t.loc);
+                        return;
+                    }
+                    param->AddBool(true);
+                } else if (t.token[0] == 'f' && t.token == "false") {
+                    if (valType == Unknown)
+                        valType = BoolV;
+                    else if (valType != BoolV) {
+                        const char *msg = (valType == StringV) ? "expected string value"
+                                        : (valType == FloatV)  ? "expected floating-point value"
+                                                               : "expected integer value";
+                        std::string str = StringPrintf("%s: %s", toString(t.token), msg);
+                        parseError(str.c_str(), &t.loc);
+                        return;
+                    }
+                    param->AddBool(false);
+                } else {
+                    if (valType == Unknown)
+                        valType = FloatV;
+                    else if (valType != FloatV && valType != IntV) {
+                        const char *msg = (valType == StringV) ? "expected string value"
+                                                               : "expected Boolean value";
+                        std::string str = StringPrintf("%s: %s", toString(t.token), msg);
+                        parseError(str.c_str(), &t.loc);
+                        return;
+                    }
+                    if (valType == IntV)
+                        param->AddInt(parseInt(t));
+                    else
+                        param->AddFloat(parseFloat(t));
+                }
+            };
+
+            if (!inBracket) {
+                if (firstTok.has_value())
+                    addVal(*firstTok);
+            } else {
+                bool done = false;
+                if (firstTok.has_value()) {
+                    if (firstTok->token == "]")
+                        done = true;
+                    else
+                        addVal(*firstTok);
+                }
+                if (!done && secondTok.has_value()) {
+                    if (secondTok->token == "]")
+                        done = true;
+                    else
+                        addVal(*secondTok);
+                }
+                while (!done) {
+                    Token vt = *stream.Next(TokenRequired);
+                    if (vt.token == "]")
+                        break;
+                    addVal(vt);
+                }
+            }
+            finishFallback(param);
+        };
+
+        while (true) {
+            pstd::optional<Token> pt = stream.Next(TokenOptional);
+            if (!pt.has_value())
+                break;
+            if (!isQuotedString(pt->token)) {
+                stream.Unget(*pt);
+                break;
+            }
+
+            std::string_view decl = dequoteString(*pt);
+            size_t pos = 0;
+            while (pos < decl.size() && (decl[pos] == ' ' || decl[pos] == '\t'))
+                ++pos;
+            size_t typeStart = pos;
+            while (pos < decl.size() && decl[pos] != ' ' && decl[pos] != '\t')
+                ++pos;
+            std::string_view typeView = decl.substr(typeStart, pos - typeStart);
+            while (pos < decl.size() && (decl[pos] == ' ' || decl[pos] == '\t'))
+                ++pos;
+            size_t nameStart = pos;
+            while (pos < decl.size() && decl[pos] != ' ' && decl[pos] != '\t')
+                ++pos;
+            std::string_view nameView = decl.substr(nameStart, pos - nameStart);
+
+            if (typeView.empty() || nameView.empty()) {
+                stream.Unget(*pt);
+                finishFallback(nullptr);
+                return;
+            }
+
+            if (typeView == "point3" && nameView == "P") {
+                if (seenMask & P_P) {
+                    stream.Unget(*pt);
+                    finishFallback(nullptr);
+                    return;
+                }
+                Token v1 = *stream.Next(TokenRequired);
+                if (v1.token == "[") {
+                    if (Tokenizer *curTok = stream.CurrentTokenizer()) {
+                        bool closed = false;
+                        if (curTok->TryReadFloatArray(directCurveP, closed) && closed) {
+                            seenMask |= P_P;
+                            saved[nSaved++] = {"point3", "P", pt->loc, 3, nullptr, 0.f, 0};
+                            continue;
+                        }
+                        makeExtraAndFinish(typeView, nameView, pt->loc, true, {}, {},
+                                           true);
+                        return;
+                    }
+                    makeExtraAndFinish(typeView, nameView, pt->loc, true, {}, {}, false);
+                    return;
+                }
+                makeExtraAndFinish(typeView, nameView, pt->loc, false, v1, {}, false);
+                return;
+            } else if (typeView == "float" &&
+                       (nameView == "width0" || nameView == "width1" ||
+                        nameView == "width")) {
+                uint32_t bit = (nameView == "width0") ? P_WIDTH0
+                             : (nameView == "width1") ? P_WIDTH1
+                                                      : P_WIDTH;
+                if (seenMask & bit) {
+                    stream.Unget(*pt);
+                    finishFallback(nullptr);
+                    return;
+                }
+                Token v1 = *stream.Next(TokenRequired);
+                bool inBracket = (v1.token == "[");
+                Token numTok = inBracket ? *stream.Next(TokenRequired) : v1;
+                Float fVal = 0.f;
+                bool ok = !isQuotedString(numTok.token) &&
+                          TryFromCharsFloat(numTok.token.data(),
+                                            numTok.token.data() + numTok.token.size(),
+                                            fVal);
+                if (inBracket) {
+                    if (!ok) {
+                        makeExtraAndFinish(typeView, nameView, pt->loc, true, numTok, {},
+                                           false);
+                        return;
+                    }
+                    Token closeTok = *stream.Next(TokenRequired);
+                    if (closeTok.token != "]") {
+                        makeExtraAndFinish(typeView, nameView, pt->loc, true, numTok,
+                                           closeTok, false);
+                        return;
+                    }
+                } else if (!ok) {
+                    makeExtraAndFinish(typeView, nameView, pt->loc, false, numTok, {},
+                                       false);
+                    return;
+                }
+                seenMask |= bit;
+                const char *litName = "width";
+                if (bit == P_WIDTH0) {
+                    width0 = fVal;
+                    litName = "width0";
+                } else if (bit == P_WIDTH1) {
+                    width1 = fVal;
+                    litName = "width1";
+                } else {
+                    width = fVal;
+                }
+                saved[nSaved++] = {"float", litName, pt->loc, 1, nullptr, fVal, 0};
+                continue;
+            } else if (typeView == "string" &&
+                       (nameView == "type" || nameView == "basis")) {
+                uint32_t bit = (nameView == "type") ? P_TYPE : P_BASIS;
+                if (seenMask & bit) {
+                    stream.Unget(*pt);
+                    finishFallback(nullptr);
+                    return;
+                }
+                Token v1 = *stream.Next(TokenRequired);
+                bool inBracket = (v1.token == "[");
+                Token strTok = inBracket ? *stream.Next(TokenRequired) : v1;
+                if (!isQuotedString(strTok.token)) {
+                    makeExtraAndFinish(typeView, nameView, pt->loc, inBracket, strTok, {},
+                                       false);
+                    return;
+                }
+                std::string_view sv = dequoteString(strTok);
+                const char *litVal = nullptr;
+                if (bit == P_TYPE) {
+                    if (sv == "flat")
+                        litVal = "flat";
+                    else if (sv == "cylinder")
+                        litVal = "cylinder";
+                } else {
+                    if (sv == "bezier")
+                        litVal = "bezier";
+                    else if (sv == "bspline")
+                        litVal = "bspline";
+                }
+                if (inBracket) {
+                    if (!litVal) {
+                        makeExtraAndFinish(typeView, nameView, pt->loc, true, strTok, {},
+                                           false);
+                        return;
+                    }
+                    Token closeTok = *stream.Next(TokenRequired);
+                    if (closeTok.token != "]") {
+                        makeExtraAndFinish(typeView, nameView, pt->loc, true, strTok,
+                                           closeTok, false);
+                        return;
+                    }
+                } else if (!litVal) {
+                    makeExtraAndFinish(typeView, nameView, pt->loc, false, strTok, {},
+                                       false);
+                    return;
+                }
+                seenMask |= bit;
+                if (bit == P_TYPE) {
+                    isCylinder = (litVal[0] == 'c');
+                    saved[nSaved++] = {"string", "type", pt->loc, 0, litVal, 0.f, 0};
+                } else {
+                    isBSpline = (litVal[1] == 's');
+                    saved[nSaved++] = {"string", "basis", pt->loc, 0, litVal, 0.f, 0};
+                }
+                continue;
+            } else if (typeView == "integer" &&
+                       (nameView == "degree" || nameView == "splitdepth")) {
+                uint32_t bit = (nameView == "degree") ? P_DEGREE : P_SPLITDEPTH;
+                if (seenMask & bit) {
+                    stream.Unget(*pt);
+                    finishFallback(nullptr);
+                    return;
+                }
+                Token v1 = *stream.Next(TokenRequired);
+                bool inBracket = (v1.token == "[");
+                Token intTok = inBracket ? *stream.Next(TokenRequired) : v1;
+                int iVal = 0;
+                bool ok = !isQuotedString(intTok.token) &&
+                          TryParseIntFast(intTok.token.data(),
+                                          intTok.token.data() + intTok.token.size(),
+                                          iVal);
+                if (ok) {
+                    if (bit == P_DEGREE)
+                        ok = (iVal == 2 || iVal == 3);
+                    else
+                        ok = (iVal >= 0 && iVal <= 7);
+                }
+                if (inBracket) {
+                    if (!ok) {
+                        makeExtraAndFinish(typeView, nameView, pt->loc, true, intTok, {},
+                                           false);
+                        return;
+                    }
+                    Token closeTok = *stream.Next(TokenRequired);
+                    if (closeTok.token != "]") {
+                        makeExtraAndFinish(typeView, nameView, pt->loc, true, intTok,
+                                           closeTok, false);
+                        return;
+                    }
+                } else if (!ok) {
+                    makeExtraAndFinish(typeView, nameView, pt->loc, false, intTok, {},
+                                       false);
+                    return;
+                }
+                seenMask |= bit;
+                if (bit == P_DEGREE) {
+                    degree = iVal;
+                    saved[nSaved++] = {"integer", "degree", pt->loc, 2, nullptr, 0.f,
+                                       iVal};
+                } else {
+                    splitDepth = iVal;
+                    saved[nSaved++] = {"integer", "splitdepth", pt->loc, 2, nullptr, 0.f,
+                                       iVal};
+                }
+                continue;
+            } else {
+                stream.Unget(*pt);
+                finishFallback(nullptr);
+                return;
+            }
+        }
+
+        // Validate point count matches degree & basis; fallback for exact upstream errors
+        if (!(seenMask & P_P) || (directCurveP.size() % 3) != 0) {
+            finishFallback(nullptr);
+            return;
+        }
+        size_t nPts = directCurveP.size() / 3;
+        if (!isBSpline) {
+            if (nPts < size_t(degree + 1) || ((nPts - 1 - size_t(degree)) % size_t(degree)) != 0) {
+                finishFallback(nullptr);
+                return;
+            }
+        } else {
+            if (nPts < size_t(degree + 1)) {
+                finishFallback(nullptr);
+                return;
+            }
+        }
+
+        Float finalW0 = (seenMask & P_WIDTH0) ? width0 : width;
+        Float finalW1 = (seenMask & P_WIDTH1) ? width1 : width;
+        sceneBuilder->AddDirectCurve(
+            pstd::span<const Float>(directCurveP.data(), directCurveP.size()),
+            finalW0, finalW1, degree, isBSpline, isCylinder, splitDepth);
+    };
+
     pstd::optional<Token> tok;
 
     while (true) {
@@ -1124,9 +1594,27 @@ void parse(ParserTarget *target, std::unique_ptr<Tokenizer> t) {
             break;
 
         case 'S':
-            if (tok->token == "Shape")
-                basicParamListEntrypoint(&ParserTarget::Shape, tok->loc);
-            else if (tok->token == "Sampler")
+            if (tok->token == "Shape") {
+                if (sceneBuilder) {
+                    Token nameTok = *nextToken(TokenRequired);
+                    std::string_view shapeName = dequoteString(nameTok);
+                    if (shapeName == "curve" &&
+                        sceneBuilder->PrepareDirectCurveState(tok->loc)) {
+                        parseDirectCurveOrFallback(tok->loc);
+                    } else {
+                        std::string n = toString(shapeName);
+                        ParsedParameterVector parameterVector = parseParameters(
+                            stream, formatting, [&](const Token &t, const char *msg) {
+                                std::string token = toString(t.token);
+                                std::string str = StringPrintf("%s: %s", token, msg);
+                                parseError(str.c_str(), &t.loc);
+                            });
+                        target->Shape(n, std::move(parameterVector), tok->loc);
+                    }
+                } else {
+                    basicParamListEntrypoint(&ParserTarget::Shape, tok->loc);
+                }
+            } else if (tok->token == "Sampler")
                 basicParamListEntrypoint(&ParserTarget::Sampler, tok->loc);
             else if (tok->token == "Scale") {
                 Float v[3];

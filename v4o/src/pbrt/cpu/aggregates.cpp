@@ -68,7 +68,7 @@ struct MortonPrimitive {
 // LBVHTreelet Definition
 struct LBVHTreelet {
     size_t startIndex, nPrimitives;
-    BVHBuildNode *buildNodes;
+    uint32_t rootIdx = 0;
 };
 
 // BVHAggregate Utility Functions
@@ -221,46 +221,209 @@ struct SimdSplitBucket {
 };
 #endif
 
-// BVHBuildNode Definition (48 bytes; doubles as inline metadata during buildMBVH8)
-struct BVHBuildNode {
-    // BVHBuildNode Public Methods
-    void InitLeaf(int first, int n, const Bounds3f &b) {
-        firstPrimOffset = first;
-        nPrimitives = n;
-        bounds = b;
-        children[0] = children[1] = nullptr;
+// Compact 32-byte indexed BVHBuildNode (2 nodes per cache line; uint32 child indices)
+struct alignas(32) BVHBuildNode {
+    static constexpr uint32_t kLeafBit      = 0x80000000u;  // data1 bit 31: 1 = binary leaf
+    static constexpr uint32_t kCollapseBit  = 0x80000000u;  // data0 bit 31 (interior): 1 = MBVH8 collapsed leaf
+    static constexpr uint32_t kIndexMask    = 0x0FFFFFFFu;  // 28 bits -> up to 268,435,455 nodes / prims
+    static constexpr uint32_t kKindShift    = 28;
+    static constexpr uint32_t kKindMask     = 7u << kKindShift;
+    static constexpr uint32_t kAuxShift     = 28;
+    static constexpr uint32_t kAuxMask      = 7u << kAuxShift;
+    static constexpr uint32_t kInvalidIndex = 0x0FFFFFFFu;
+
+    Float pMin[3];
+    uint32_t data0;
+    Float pMax[3];
+    uint32_t data1;
+
+    inline Bounds3f Bounds() const {
+        return Bounds3f(Point3f(pMin[0], pMin[1], pMin[2]),
+                        Point3f(pMax[0], pMax[1], pMax[2]));
+    }
+    inline void SetBounds(const Bounds3f &b) {
+        pMin[0] = b.pMin.x;
+        pMin[1] = b.pMin.y;
+        pMin[2] = b.pMin.z;
+        pMax[0] = b.pMax.x;
+        pMax[1] = b.pMax.y;
+        pMax[2] = b.pMax.z;
+    }
+
+    inline void InitLeaf(int first, int n, const Bounds3f &b) {
+        DCHECK_GE(first, 0);
+        DCHECK_GT(n, 0);
+        DCHECK_LE(uint32_t(n), kIndexMask);
+        SetBounds(b);
+        data0 = uint32_t(first);
+        data1 = kLeafBit | uint32_t(n);
         ++leafNodes;
         ++totalLeafNodes;
         totalPrimitives += n;
     }
 
-    void InitInterior(int axis, BVHBuildNode *c0, BVHBuildNode *c1) {
-        children[0] = c0;
-        children[1] = c1;
-        bounds = Union(c0->bounds, c1->bounds);
-        splitAxis = axis;
-        nPrimitives = 0;
+    inline void InitInterior(int axis, uint32_t c0, uint32_t c1, const Bounds3f &b) {
+        DCHECK_LT(c0, kInvalidIndex);
+        DCHECK_LT(c1, kInvalidIndex);
+        SetBounds(b);
+        data0 = (c0 & kIndexMask) | (uint32_t(axis & 3) << kAuxShift);
+        data1 = (c1 & kIndexMask);
         ++interiorNodes;
     }
 
-    Bounds3f bounds;
-    union {
-        BVHBuildNode *children[2];
-        struct {
-            uint8_t kind;
-            uint8_t _pad[15];
-        } leafMeta;
-    };
-    union {
-        int firstPrimOffset;  // leaf (nPrimitives > 0)
-        int splitAxis;        // interior (flattenBVH)
-        uint32_t metaPacked;  // interior (buildMBVH8)
-    };
-    int nPrimitives;
+    inline void InitInteriorPlaceholder(int axis, const Bounds3f &b) {
+        SetBounds(b);
+        data0 = uint32_t(axis & 3) << kAuxShift;
+        data1 = 0u;
+        ++interiorNodes;
+    }
+
+    inline void SetChild0(uint32_t c0) {
+        DCHECK_LT(c0, kInvalidIndex);
+        data0 = (data0 & ~kIndexMask) | (c0 & kIndexMask);
+    }
+    inline void SetChild1(uint32_t c1) {
+        DCHECK_LT(c1, kInvalidIndex);
+        data1 = (data1 & ~kIndexMask) | (c1 & kIndexMask);
+    }
+
+    inline bool IsBinaryLeaf() const { return (data1 & kLeafBit) != 0u; }
+    inline int FirstPrimOffset() const { return int(data0); }
+    inline int NPrimitives() const {
+        return IsBinaryLeaf() ? int(data1 & kIndexMask) : 0;
+    }
+    inline uint32_t Child0() const { return data0 & kIndexMask; }
+    inline uint32_t Child1() const { return data1 & kIndexMask; }
+    inline int SplitAxis() const { return int((data0 >> kAuxShift) & 3u); }
+
+    inline uint8_t NodeKind() const { return uint8_t((data1 >> kKindShift) & 7u); }
+    inline void SetLeafKind(uint8_t kind) {
+        data1 = (data1 & ~kKindMask) | (uint32_t(kind & 7u) << kKindShift);
+    }
+    inline void SetInteriorMeta(int subtreePrims, uint8_t kind, bool collapse) {
+        uint32_t aux;
+        if (collapse) {
+            DCHECK_GE(subtreePrims, 1);
+            DCHECK_LE(subtreePrims, 8);
+            aux = uint32_t(subtreePrims - 1);
+        } else {
+            int bucket = (subtreePrims > 0) ? (Log2Int(subtreePrims) >> 1) : 0;
+            if (bucket > 7)
+                bucket = 7;
+            aux = uint32_t(bucket);
+        }
+        data0 = (data0 & kIndexMask) | (aux << kAuxShift) |
+                (collapse ? kCollapseBit : 0u);
+        data1 = (data1 & kIndexMask) | (uint32_t(kind & 7u) << kKindShift);
+    }
+    inline bool IsMBVHLeaf() const {
+        return IsBinaryLeaf() || (data0 & kCollapseBit) != 0u;
+    }
+    inline int LeafPrims() const {
+        return IsBinaryLeaf() ? int(data1 & kIndexMask)
+                              : int(((data0 >> kAuxShift) & 7u) + 1u);
+    }
+    inline int SubtreeSizeBucket() const {
+        return IsBinaryLeaf()
+                   ? ((data1 & kIndexMask) > 0 ? (Log2Int(int(data1 & kIndexMask)) >> 1)
+                                               : 0)
+                   : int((data0 >> kAuxShift) & 7u);
+    }
+    inline bool HasAtLeast1024Prims() const {
+        return IsBinaryLeaf() ? (int(data1 & kIndexMask) >= 1024)
+                              : (((data0 >> kAuxShift) & 7u) >= 5u);
+    }
 };
 #ifndef PBRT_FLOAT_AS_DOUBLE
-static_assert(sizeof(BVHBuildNode) == 48, "BVHBuildNode must be 48 bytes");
+static_assert(sizeof(BVHBuildNode) == 32, "BVHBuildNode must be 32 bytes");
 #endif
+static_assert(std::is_trivially_default_constructible_v<BVHBuildNode>,
+              "BVHBuildNode must be trivially default-constructible");
+
+// Segmented lock-free indexed arena for 32B BVHBuildNodes (2 MiB demand-paged chunks)
+struct BVHBuildArena {
+    static constexpr uint32_t kChunkShift = 16;  // 65,536 nodes/chunk = 2 MiB
+    static constexpr uint32_t kChunkSize = 1u << kChunkShift;
+    static constexpr uint32_t kChunkMask = kChunkSize - 1u;
+    static constexpr uint32_t kMaxChunks = 4096;  // up to 268,435,456 nodes (28-bit)
+
+    std::unique_ptr<BVHBuildNode *[]> chunks;
+    std::unique_ptr<BVHBuildNode[]> smallChunk;
+    uint32_t smallChunkCap = 0;
+    std::atomic<uint32_t> numChunks{0};
+    bool useSmall = false;
+
+    BVHBuildArena(size_t estPrims, bool forceChunked) {
+        if (!forceChunked && estPrims <= 1024) {
+            useSmall = true;
+            smallChunkCap = uint32_t(std::max<size_t>(2 * estPrims + 4, 8));
+            smallChunk = std::make_unique<BVHBuildNode[]>(smallChunkCap);
+        } else {
+            chunks = std::make_unique<BVHBuildNode *[]>(kMaxChunks);
+            std::memset(chunks.get(), 0, sizeof(BVHBuildNode *) * kMaxChunks);
+        }
+    }
+
+    ~BVHBuildArena() { Release(); }
+    BVHBuildArena(const BVHBuildArena &) = delete;
+    BVHBuildArena &operator=(const BVHBuildArena &) = delete;
+
+    void Release() {
+        if (chunks) {
+            uint32_t n = numChunks.load(std::memory_order_relaxed);
+            for (uint32_t i = 0; i < n; ++i)
+                delete[] chunks[i];
+            chunks.reset();
+            numChunks.store(0, std::memory_order_relaxed);
+        }
+        smallChunk.reset();
+        smallChunkCap = 0;
+    }
+
+    uint32_t AllocChunk(BVHBuildNode **outPtr) {
+        uint32_t ci = numChunks.fetch_add(1, std::memory_order_relaxed);
+        CHECK_LT(ci, kMaxChunks);
+        BVHBuildNode *blk = new BVHBuildNode[kChunkSize];
+        chunks[ci] = blk;
+        *outPtr = blk;
+        return ci;
+    }
+
+    inline BVHBuildNode &operator[](uint32_t idx) {
+        if (useSmall)
+            return smallChunk[idx];
+        return chunks[idx >> kChunkShift][idx & kChunkMask];
+    }
+    inline const BVHBuildNode &operator[](uint32_t idx) const {
+        if (useSmall)
+            return smallChunk[idx];
+        return chunks[idx >> kChunkShift][idx & kChunkMask];
+    }
+};
+
+struct BVHBuildArenaCursor {
+    uint32_t cur = 0;
+    uint32_t end = 0;
+    BVHBuildNode *chunk = nullptr;
+
+    inline uint32_t Alloc(BVHBuildArena &arena, BVHBuildNode **outPtr) {
+        if (cur == end) [[unlikely]] {
+            if (arena.useSmall) {
+                CHECK_EQ(cur, 0u);
+                chunk = arena.smallChunk.get();
+                cur = 0;
+                end = arena.smallChunkCap;
+            } else {
+                uint32_t ci = arena.AllocChunk(&chunk);
+                cur = ci << BVHBuildArena::kChunkShift;
+                end = cur + BVHBuildArena::kChunkSize;
+            }
+        }
+        uint32_t id = cur++;
+        *outPtr = arena.useSmall ? &chunk[id] : &chunk[id & BVHBuildArena::kChunkMask];
+        return id;
+    }
+};
 
 // LinearBVHNode Definition
 struct alignas(32) LinearBVHNode {
@@ -502,28 +665,6 @@ static inline bool ExtractAlphaTriangle(const Primitive &prim,
 }
 
 #ifndef PBRT_CONSERVATIVE_FP
-static inline bool IsRigidUniformScale(const Transform &t, float *outScale) {
-    const SquareMatrix<4> &m = t.GetMatrix();
-    if (m[3][0] != 0.f || m[3][1] != 0.f || m[3][2] != 0.f || m[3][3] != 1.f)
-        return false;
-    Vector3f c0(m[0][0], m[1][0], m[2][0]);
-    Vector3f c1(m[0][1], m[1][1], m[2][1]);
-    Vector3f c2(m[0][2], m[1][2], m[2][2]);
-    float s0 = LengthSquared(c0);
-    float s1 = LengthSquared(c1);
-    float s2 = LengthSquared(c2);
-    if (!(s0 > 0.f))
-        return false;
-    float tol = 1e-5f * s0;
-    if (std::abs(s0 - s1) > tol || std::abs(s0 - s2) > tol)
-        return false;
-    if (std::abs(Dot(c0, c1)) > tol || std::abs(Dot(c0, c2)) > tol ||
-        std::abs(Dot(c1, c2)) > tol)
-        return false;
-    *outScale = std::sqrt(s0);
-    return true;
-}
-
 static inline bool ExtractEligibleCurve(const Primitive &prim, const Curve **outCurve,
                                         float *outScale, Material *outMat = nullptr,
                                         int *outSplitDepth = nullptr,
@@ -840,18 +981,76 @@ struct LargeBVHGuard {
 };
 }  // namespace
 
+static void MaterializeDirectCurves(DirectCurveBatch &&batch,
+                                    const std::vector<Material> &mats,
+                                    std::vector<Primitive> &outPrims) {
+    if (batch.Empty())
+        return;
+    Allocator alloc;
+    const size_t nParents = batch.Size();
+    const size_t nSegs = batch.TotalSegments();
+    CurveCommon *commons = alloc.allocate_object<CurveCommon>(nParents);
+    Curve *curves = alloc.allocate_object<Curve>(nSegs);
+    SimplePrimitive *spSlab = alloc.allocate_object<SimplePrimitive>(nSegs);
+    size_t baseOut = outPrims.size();
+    outPrims.resize(baseOut + nSegs);
+    size_t cursor = 0;
+    for (size_t pIdx = 0; pIdx < nParents; ++pIdx) {
+        const DirectCurveParent &parent = batch[pIdx];
+        const DirectCurveState &st = batch.states[parent.stateIdx];
+        CurveType ct = parent.isCylinder ? CurveType::Cylinder : CurveType::Flat;
+        ::new (static_cast<void *>(&commons[pIdx])) CurveCommon(
+            pstd::span<const Point3f>(parent.cpObj, 4), parent.width0, parent.width1, ct,
+            pstd::span<const Normal3f>(), st.renderFromObject, st.objectFromRender,
+            st.reverseOrientation);
+        Material mat = mats[parent.stateIdx];
+        int nSub = 1 << int(parent.splitDepth);
+        for (int s = 0; s < nSub; ++s) {
+            Float uMin = s / Float(nSub);
+            Float uMax = (s + 1) / Float(nSub);
+            ::new (static_cast<void *>(&curves[cursor]))
+                Curve(&commons[pIdx], uMin, uMax);
+            ::new (static_cast<void *>(&spSlab[cursor]))
+                SimplePrimitive(Shape(&curves[cursor]), mat);
+            outPrims[baseOut + cursor] = &spSlab[cursor];
+            ++cursor;
+        }
+    }
+    batch.ClearAndFree();
+}
+
 // BVHAggregate Method Definitions
 BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
-                           SplitMethod splitMethod)
+                           SplitMethod splitMethod, DirectCurveBatch directCurves,
+                           std::vector<Material> directCurveMaterials)
     : maxPrimsInNode(std::min(255, maxPrimsInNode)),
       primitives(std::move(prims)),
       splitMethod(splitMethod) {
-    CHECK(!primitives.empty());
+    CHECK(!primitives.empty() || !directCurves.Empty());
+
+    const bool useMBVH8 = HasRuntimeAvx2Fma();
+    bool useDirectCurves = false;
+#if defined(PBRT_BVH_MBVH8) && !defined(PBRT_CONSERVATIVE_FP)
+    if (!directCurves.Empty() && useMBVH8 && splitMethod != SplitMethod::HLBVH &&
+        directCurveMaterials.size() < (1u << 19) &&
+        primitives.size() + directCurves.TotalSegments() <= size_t(INT32_MAX)) {
+        useDirectCurves = true;
+    }
+#endif
+    if (!directCurves.Empty() && !useDirectCurves) {
+        MaterializeDirectCurves(std::move(directCurves), directCurveMaterials,
+                                primitives);
+        directCurveMaterials.clear();
+    }
+
+    const size_t origPrimsCount = primitives.size();
+    const size_t directSegCount = useDirectCurves ? directCurves.TotalSegments() : 0;
+    const size_t origNumPrims = origPrimsCount + directSegCount;
+
     // Allow at most 1 giant (>=30M prim) BVH at a time to cap Peak RSS at ~41 GiB on kroken
     // while keeping smaller BVHs fully parallel.
-    LargeBVHGuard largeGuard(primitives.size() >= 30000000);
+    LargeBVHGuard largeGuard(origNumPrims >= 30000000);
 
-    const size_t origNumPrims = primitives.size();
     // Initialize _bvhPrimitives_ array for primitives (zero-fill-free parallel init)
     // and compute root bounds + centroidBounds + pure-triangle / compact-run metadata
     // in the SAME single zero-mutex pass!
@@ -880,14 +1079,14 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
         std::vector<Material> curveMats;
     };
 
-    int nInitChunks = (origNumPrims >= 4096)
-                          ? std::min<int>(64, std::max<int>(1, int(origNumPrims / 4096)))
-                          : 1;
+    int nInitChunks = (origPrimsCount >= 4096)
+                          ? std::min<int>(64, std::max<int>(1, int(origPrimsCount / 4096)))
+                          : (origPrimsCount > 0 ? 1 : 0);
     std::vector<InitChunkResult> chunkRes(nInitChunks);
 
     auto runInitChunk = [&](int64_t c) {
-        int64_t start = int64_t((origNumPrims * size_t(c)) / size_t(nInitChunks));
-        int64_t end = int64_t((origNumPrims * size_t(c + 1)) / size_t(nInitChunks));
+        int64_t start = int64_t((origPrimsCount * size_t(c)) / size_t(nInitChunks));
+        int64_t end = int64_t((origPrimsCount * size_t(c + 1)) / size_t(nInitChunks));
         InitChunkResult &cr = chunkRes[c];
         SimdBounds lb, lcb;
         const TriangleMesh *lastMesh = nullptr;
@@ -942,6 +1141,7 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
         };
 
         for (int64_t i = start; i < end; ++i) {
+            const int32_t bvhIdx = int32_t(directSegCount + size_t(i));
             const Primitive &p = primitives[i];
             if (const SimplePrimitive *sp = p.CastOrNullptr<SimplePrimitive>()) {
                 Material mat = sp->GetMaterial();
@@ -952,8 +1152,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
                     int triIdx = tri->TriIndex();
                     const int *v = &mesh->vertexIndices[3 * triIdx];
                     Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
-                    BVHPrimitive bp(int32_t(i), Union(Bounds3f(p0, p1), p2));
-                    bvhPrimitives[i] = bp;
+                    BVHPrimitive bp(bvhIdx, Union(Bounds3f(p0, p1), p2));
+                    bvhPrimitives[bvhIdx] = bp;
                     AccumPrimBounds(lb, lcb, bp);
                     recordOpaqueTri(i, mesh, mat, triIdx, false);
                     continue;
@@ -974,8 +1174,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
                         cr.curveMats.push_back(mat);
                 }
 #endif
-                BVHPrimitive bp(int32_t(i), sp->Bounds());
-                bvhPrimitives[i] = bp;
+                BVHPrimitive bp(bvhIdx, sp->Bounds());
+                bvhPrimitives[bvhIdx] = bp;
                 AccumPrimBounds(lb, lcb, bp);
             } else if (const GeometricPrimitive *gp =
                            p.CastOrNullptr<GeometricPrimitive>()) {
@@ -989,8 +1189,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
                         int triIdx = tri->TriIndex();
                         const int *v = &mesh->vertexIndices[3 * triIdx];
                         Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
-                        BVHPrimitive bp(int32_t(i), Union(Bounds3f(p0, p1), p2));
-                        bvhPrimitives[i] = bp;
+                        BVHPrimitive bp(bvhIdx, Union(Bounds3f(p0, p1), p2));
+                        bvhPrimitives[bvhIdx] = bp;
                         AccumPrimBounds(lb, lcb, bp);
                         bool hasExtra = bool(gp->GetAreaLight()) ||
                                         gp->GetMediumInterface().IsMediumTransition();
@@ -1021,8 +1221,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
                     if (!(IsSupportedAlphaTexture(a) && gp->GetShape().Is<Triangle>()))
                         cr.allTri = false;
                 }
-                BVHPrimitive bp(int32_t(i), gp->Bounds());
-                bvhPrimitives[i] = bp;
+                BVHPrimitive bp(bvhIdx, gp->Bounds());
+                bvhPrimitives[bvhIdx] = bp;
                 AccumPrimBounds(lb, lcb, bp);
             } else {
                 cr.allTri = false;
@@ -1041,8 +1241,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
                 } else if (p.HasNullMaterial()) {
                     cr.anyNullMat = true;
                 }
-                BVHPrimitive bp(int32_t(i), p.Bounds());
-                bvhPrimitives[i] = bp;
+                BVHPrimitive bp(bvhIdx, p.Bounds());
+                bvhPrimitives[bvhIdx] = bp;
                 AccumPrimBounds(lb, lcb, bp);
             }
         }
@@ -1052,15 +1252,15 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
 
     if (nInitChunks > 1)
         ParallelFor(0, int64_t(nInitChunks), runInitChunk);
-    else
+    else if (nInitChunks == 1)
         runInitChunk(0);
 
     Bounds3f rootBoundsInit, rootCentroidBoundsInit;
-    bool isAllPureTri = true;
-    bool isAllOpaqueTri = true;
+    bool isAllPureTri = (origPrimsCount > 0) && !useDirectCurves;
+    bool isAllOpaqueTri = (origPrimsCount > 0) && !useDirectCurves;
     bool anyNullMaterial = false;
-    bool compactGroupsOk = true;
-    bool compactRunsOk = true;
+    bool compactGroupsOk = (origPrimsCount > 0);
+    bool compactRunsOk = (origPrimsCount > 0) && !useDirectCurves;
     std::vector<Tri8Group> initGroups;
     std::vector<CompactTriRun> compactRuns;
 
@@ -1145,12 +1345,99 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
     } else {
         compactRunsOk = false;
     }
-    cachedNullMaterial = anyNullMaterial;
-    (void)isAllPureTri;
 
+    // Direct typed parent-curve parallel bounds init (zero Curve/CurveCommon/SimplePrimitive!)
+    std::vector<uint32_t> parentSegPrefix;
+    std::vector<uint32_t> directStateMatIdx;
 #if defined(PBRT_BVH_MBVH8) && !defined(PBRT_CONSERVATIVE_FP)
+    if (useDirectCurves) {
+        for (Material m : directCurveMaterials)
+            if (!m)
+                anyNullMaterial = true;
+
+        const size_t nParents = directCurves.Size();
+        if (directCurves.uniformSplitDepth == -2) {
+            parentSegPrefix.resize(nParents + 1);
+            uint32_t acc = 0;
+            for (size_t i = 0; i < nParents; ++i) {
+                parentSegPrefix[i] = acc;
+                acc += (1u << uint32_t(directCurves[i].splitDepth));
+            }
+            parentSegPrefix[nParents] = acc;
+        }
+
+        int nCurveChunks =
+            (nParents >= 1024)
+                ? std::min<int>(128, std::max<int>(1, int(nParents / 1024)))
+                : 1;
+        std::vector<Bounds3f> cBounds(nCurveChunks);
+        std::vector<Bounds3f> cCentBounds(nCurveChunks);
+
+        auto runCurveInitChunk = [&](int64_t c) {
+            size_t pStart = (nParents * size_t(c)) / size_t(nCurveChunks);
+            size_t pEnd = (nParents * size_t(c + 1)) / size_t(nCurveChunks);
+            SimdBounds lb, lcb;
+            const int8_t uSD = directCurves.uniformSplitDepth;
+            for (size_t pIdx = pStart; pIdx < pEnd; ++pIdx) {
+                const DirectCurveParent &parent = directCurves[pIdx];
+                const DirectCurveState &st = directCurves.states[parent.stateIdx];
+                const int sd = int(parent.splitDepth);
+                const int nSub = 1 << sd;
+                const size_t baseSeg =
+                    (uSD >= 0) ? (pIdx << uint32_t(uSD)) : size_t(parentSegPrefix[pIdx]);
+                for (int s = 0; s < nSub; ++s) {
+                    Float uMin = s / Float(nSub);
+                    Float uMax = (s + 1) / Float(nSub);
+                    pstd::array<Point3f, 4> cpSeg =
+                        (uMin == 0.f && uMax == 1.f)
+                            ? pstd::array<Point3f, 4>{parent.cpObj[0], parent.cpObj[1],
+                                                      parent.cpObj[2], parent.cpObj[3]}
+                            : CubicBezierControlPoints(
+                                  pstd::span<const Point3f>(parent.cpObj, 4), uMin, uMax);
+                    Bounds3f objBounds = Union(Bounds3f(cpSeg[0], cpSeg[1]),
+                                               Bounds3f(cpSeg[2], cpSeg[3]));
+                    Float w0 = Lerp(uMin, parent.width0, parent.width1);
+                    Float w1 = Lerp(uMax, parent.width0, parent.width1);
+                    objBounds = Expand(objBounds, std::max(w0, w1) * 0.5f);
+                    Bounds3f b = st.isIdentityTransform
+                                     ? objBounds
+                                     : (*st.renderFromObject)(objBounds);
+                    size_t segGlobal = baseSeg + size_t(s);
+                    BVHPrimitive bp(int32_t(segGlobal), b);
+                    bvhPrimitives[segGlobal] = bp;
+                    AccumPrimBounds(lb, lcb, bp);
+                }
+            }
+            cBounds[c] = lb.ToBounds3f();
+            cCentBounds[c] = lcb.ToBounds3f();
+        };
+
+        if (nCurveChunks > 1)
+            ParallelFor(0, int64_t(nCurveChunks), runCurveInitChunk);
+        else
+            runCurveInitChunk(0);
+
+        for (int c = 0; c < nCurveChunks; ++c) {
+            rootBoundsInit = Union(rootBoundsInit, cBounds[c]);
+            rootCentroidBoundsInit = Union(rootCentroidBoundsInit, cCentBounds[c]);
+        }
+    }
+
     {
         std::unordered_map<uint64_t, uint32_t> seenCurveMats;
+        if (useDirectCurves) {
+            directStateMatIdx.resize(directCurveMaterials.size());
+            for (size_t i = 0; i < directCurveMaterials.size(); ++i) {
+                Material m = directCurveMaterials[i];
+                uint64_t bits = 0;
+                std::memcpy(&bits, static_cast<const void *>(&m), sizeof(Material));
+                auto [it, inserted] =
+                    seenCurveMats.emplace(bits, uint32_t(curveMaterials.size()));
+                if (inserted)
+                    curveMaterials.push_back(m);
+                directStateMatIdx[i] = it->second;
+            }
+        }
         for (int c = 0; c < nInitChunks; ++c) {
             for (Material m : chunkRes[c].curveMats) {
                 uint64_t bits = 0;
@@ -1159,33 +1446,26 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
                     curveMaterials.push_back(m);
             }
         }
-        if (curveMaterials.size() >= (1u << 19))
+        if (curveMaterials.size() >= (1u << 19) && !useDirectCurves)
             curveMaterials.clear();
     }
 #endif
+    cachedNullMaterial = anyNullMaterial;
+    (void)isAllPureTri;
 
     // Build BVH for primitives using _bvhPrimitives_
-    pstd::pmr::monotonic_buffer_resource resource;
-    Allocator alloc(&resource);
-    using Resource = pstd::pmr::monotonic_buffer_resource;
-    std::vector<std::unique_ptr<Resource>> threadBufferResources;
-    ThreadLocal<Allocator> threadAllocators([&threadBufferResources]() {
-        threadBufferResources.push_back(std::make_unique<Resource>());
-        auto ptr = threadBufferResources.back().get();
-        return Allocator(ptr);
-    });
+    BVHBuildArena arena(origNumPrims, splitMethod == SplitMethod::HLBVH);
 
-    BVHBuildNode *root;
+    uint32_t rootIdx = 0;
     int totalNodesCount = 0;
     std::vector<int32_t, DefaultInitAllocator<int32_t>> primPerm;
-    const bool useMBVH8 = HasRuntimeAvx2Fma();
 
     if (splitMethod == SplitMethod::HLBVH) {
         compactRuns.clear();
         std::vector<Primitive> orderedPrims(origNumPrims);
         std::atomic<int> totalNodes{0};
-        root = buildHLBVH(
-            alloc, pstd::span<const BVHPrimitive>(bvhPrimitives.data(), bvhPrimitives.size()),
+        rootIdx = buildHLBVH(
+            arena, pstd::span<const BVHPrimitive>(bvhPrimitives.data(), bvhPrimitives.size()),
             &totalNodes, orderedPrims);
         totalNodesCount = totalNodes.load();
         primitives.swap(orderedPrims);
@@ -1207,8 +1487,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
         size_t parThreshold =
             std::max<size_t>(2048, origNumPrims / size_t(std::max(16, 16 * RunningThreads())));
         size_t innerParThreshold = std::max<size_t>(65536, origNumPrims / 32);
-        root = buildTopParallel(
-            threadAllocators,
+        rootIdx = buildTopParallel(
+            arena,
             pstd::span<BVHPrimitive>(bvhPrimitives.data(), bvhPrimitives.size()),
             rootBoundsInit, rootCentroidBoundsInit, leafStopThreshold, parThreshold,
             innerParThreshold, &totalNodesCount, nullptr);
@@ -1232,8 +1512,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
         size_t parThreshold =
             std::max<size_t>(2048, origNumPrims / size_t(std::max(16, 16 * RunningThreads())));
         size_t innerParThreshold = std::max<size_t>(65536, origNumPrims / 32);
-        root = buildTopParallel(
-            threadAllocators,
+        rootIdx = buildTopParallel(
+            arena,
             pstd::span<BVHPrimitive>(bvhPrimitives.data(), bvhPrimitives.size()),
             rootBoundsInit, rootCentroidBoundsInit, 1, parThreshold, innerParThreshold,
             &totalNodesCount, &orderedPrims);
@@ -1243,17 +1523,24 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
             bvhPrimitives);
     }
 
-    rootBounds = root->bounds;
+    rootBounds = arena[rootIdx].Bounds();
     if (useMBVH8) {
 #ifdef PBRT_BVH_MBVH8
         hasCachedNullMaterial = isAllPureTri;
         hasTri8 = isAllOpaqueTri;
-        buildMBVH8(root, origNumPrims, primPerm.empty() ? nullptr : primPerm.data(),
-                   pstd::span<const CompactTriRun>(compactRuns.data(), compactRuns.size()));
+        buildMBVH8(
+            arena, rootIdx, origNumPrims,
+            primPerm.empty() ? nullptr : primPerm.data(),
+            pstd::span<const CompactTriRun>(compactRuns.data(), compactRuns.size()),
+            useDirectCurves ? &directCurves : nullptr, directSegCount,
+            pstd::span<const uint32_t>(parentSegPrefix.data(), parentSegPrefix.size()),
+            pstd::span<const uint32_t>(directStateMatIdx.data(),
+                                       directStateMatIdx.size()));
         std::vector<int32_t, DefaultInitAllocator<int32_t>>().swap(primPerm);
-        // Free temporary BVH build arenas immediately
-        threadBufferResources.clear();
-        resource.release();
+        // Free temporary BVH build arena & direct curve parents immediately
+        directCurves.ClearAndFree();
+        std::vector<uint32_t>().swap(parentSegPrefix);
+        arena.Release();
 #if defined(__GLIBC__)
         if (origNumPrims >= 65536)
             malloc_trim(0);
@@ -1300,26 +1587,322 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
                      primitives.size() * sizeof(primitives[0]);
         nodes = new LinearBVHNode[totalNodesCount];
         int offset = 0;
-        flattenBVH(root, &offset);
+        flattenBVH(arena, rootIdx, &offset);
         CHECK_EQ(totalNodesCount, offset);
-        threadBufferResources.clear();
-        resource.release();
+        arena.Release();
     }
 }
 
 namespace {
 
-static bool ComputeBVHSplit(BVHAggregate::SplitMethod splitMethod, int maxPrimsInNode,
-                            pstd::span<BVHPrimitive> bvhPrimitives,
-                            const Bounds3f &bounds, const Bounds3f &centroidBounds,
-                            int leafStopThreshold, size_t innerParThreshold, int &outDim,
-                            int &outMid, Bounds3f &leftBounds, Bounds3f &leftCentBounds,
-                            Bounds3f &rightBounds, Bounds3f &rightCentBounds) {
+[[gnu::noinline]] static void ComputeRangeBoundsSerial(
+    pstd::span<const BVHPrimitive> span, Bounds3f &outB, Bounds3f &outCB) {
+    SimdBounds b, cb;
+    for (const BVHPrimitive &bp : span)
+        AccumPrimBounds(b, cb, bp);
+    outB = b.ToBounds3f();
+    outCB = cb.ToBounds3f();
+}
+
+// Compact serial SAH split kernel (99.99% of all BVH splits: zero parallel/non-SAH bloat)
+static bool ComputeBVHSplitSAHSerial(int maxPrimsInNode,
+                                     pstd::span<BVHPrimitive> bvhPrimitives,
+                                     const Bounds3f &bounds,
+                                     const Bounds3f &centroidBounds,
+                                     int leafStopThreshold, int &outDim, int &outMid,
+                                     Bounds3f &leftBounds, Bounds3f &leftCentBounds,
+                                     Bounds3f &rightBounds, Bounds3f &rightCentBounds) {
     const size_t nPrims = bvhPrimitives.size();
     if (bounds.SurfaceArea() == 0 || int(nPrims) <= leafStopThreshold)
         return false;
 
-    int dim = centroidBounds.MaxDimension();
+    const int dim = centroidBounds.MaxDimension();
+    if (centroidBounds.pMax[dim] == centroidBounds.pMin[dim])
+        return false;
+
+    outDim = dim;
+    if (nPrims <= 2) {
+        if (bvhPrimitives[1].Centroid()[dim] < bvhPrimitives[0].Centroid()[dim])
+            std::swap(bvhPrimitives[0], bvhPrimitives[1]);
+        leftBounds = bvhPrimitives[0].Bounds();
+        leftCentBounds = Bounds3f(bvhPrimitives[0].Centroid());
+        rightBounds = bvhPrimitives[1].Bounds();
+        rightCentBounds = Bounds3f(bvhPrimitives[1].Centroid());
+        outMid = 1;
+        return true;
+    }
+
+    constexpr int nBuckets = 12;
+    SimdSplitBucket buckets[nBuckets];
+    const Float cMinDim = centroidBounds.pMin[dim];
+    const Float cExtentDim = centroidBounds.pMax[dim] - cMinDim;
+    const Float twoCMinDim = Float(2) * cMinDim;
+    const Float halfInvScale = (Float(0.5) * Float(nBuckets)) / cExtentDim;
+
+    for (const BVHPrimitive &prim : bvhPrimitives) {
+#ifndef PBRT_CONSERVATIVE_FP
+        int b = int(((prim.pMin[dim] + prim.pMax[dim]) - twoCMinDim) * halfInvScale);
+        if (b >= nBuckets)
+            b = nBuckets - 1;
+        else if (b < 0)
+            b = 0;
+#else
+        int b = nBuckets * centroidBounds.Offset(prim.Centroid())[dim];
+        if (b == nBuckets)
+            b = nBuckets - 1;
+#endif
+        DCHECK_GE(b, 0);
+        DCHECK_LT(b, nBuckets);
+        buckets[b].count++;
+        buckets[b].bounds.Union(prim);
+    }
+
+    constexpr int nSplits = nBuckets - 1;
+    Float costs[nSplits];
+    int countBelow = 0;
+    SimdBounds boundBelow;
+    for (int i = 0; i < nSplits; ++i) {
+        if (buckets[i].count > 0) {
+            boundBelow.Union(buckets[i].bounds);
+            countBelow += buckets[i].count;
+        }
+        costs[i] = countBelow > 0 ? (countBelow * boundBelow.SurfaceArea()) : Infinity;
+    }
+
+    int countAbove = 0;
+    SimdBounds boundAbove;
+    for (int i = nSplits; i >= 1; --i) {
+        if (buckets[i].count > 0) {
+            boundAbove.Union(buckets[i].bounds);
+            countAbove += buckets[i].count;
+        }
+        if (countAbove > 0)
+            costs[i - 1] += countAbove * boundAbove.SurfaceArea();
+        else
+            costs[i - 1] = Infinity;
+    }
+
+    int minCostSplitBucket = -1;
+    Float minCost = Infinity;
+    for (int i = 0; i < nSplits; ++i) {
+        if (costs[i] < minCost) {
+            minCost = costs[i];
+            minCostSplitBucket = i;
+        }
+    }
+    const Float leafCost = Float(nPrims);
+    minCost = 1.f / 2.f + minCost / bounds.SurfaceArea();
+
+    if (!(int(nPrims) > maxPrimsInNode || minCost < leafCost))
+        return false;
+
+    SimdBounds lB, lCB, rB, rCB;
+    BVHPrimitive *data = bvhPrimitives.data();
+    size_t i = 0, j = nPrims;
+#ifndef PBRT_CONSERVATIVE_FP
+    const Float splitThreshold2 =
+        twoCMinDim +
+        Float(minCostSplitBucket + 1) * (Float(2) * cExtentDim / Float(nBuckets));
+    while (true) {
+        while (i < j && (data[i].pMin[dim] + data[i].pMax[dim]) < splitThreshold2) {
+            AccumPrimBounds(lB, lCB, data[i]);
+            ++i;
+        }
+        while (i < j &&
+               !((data[j - 1].pMin[dim] + data[j - 1].pMax[dim]) < splitThreshold2)) {
+            --j;
+            AccumPrimBounds(rB, rCB, data[j]);
+        }
+        if (i >= j)
+            break;
+        --j;
+        std::swap(data[i], data[j]);
+        AccumPrimBounds(lB, lCB, data[i]);
+        AccumPrimBounds(rB, rCB, data[j]);
+        ++i;
+    }
+#else
+    auto goLeft = [dim, centroidBounds, minCostSplitBucket](const BVHPrimitive &bp) {
+        int b = nBuckets * centroidBounds.Offset(bp.Centroid())[dim];
+        if (b == nBuckets)
+            b = nBuckets - 1;
+        return b <= minCostSplitBucket;
+    };
+    while (true) {
+        while (i < j && goLeft(data[i])) {
+            AccumPrimBounds(lB, lCB, data[i]);
+            ++i;
+        }
+        while (i < j && !goLeft(data[j - 1])) {
+            --j;
+            AccumPrimBounds(rB, rCB, data[j]);
+        }
+        if (i >= j)
+            break;
+        --j;
+        std::swap(data[i], data[j]);
+        AccumPrimBounds(lB, lCB, data[i]);
+        AccumPrimBounds(rB, rCB, data[j]);
+        ++i;
+    }
+#endif
+
+    int mid = int(i);
+    if (mid == 0 || mid == int(nPrims)) [[unlikely]] {
+        mid = int(nPrims / 2);
+        ComputeRangeBoundsSerial(bvhPrimitives.subspan(0, mid), leftBounds,
+                                 leftCentBounds);
+        ComputeRangeBoundsSerial(bvhPrimitives.subspan(mid), rightBounds,
+                                 rightCentBounds);
+    } else {
+        leftBounds = lB.ToBounds3f();
+        leftCentBounds = lCB.ToBounds3f();
+        rightBounds = rB.ToBounds3f();
+        rightCentBounds = rCB.ToBounds3f();
+    }
+    outMid = mid;
+    return true;
+}
+
+// Outlined parallel SAH split kernel (used only for top-level bigTasks >= innerParThreshold)
+[[gnu::noinline]] static bool ComputeBVHSplitSAHParallel(
+    int maxPrimsInNode, pstd::span<BVHPrimitive> bvhPrimitives, const Bounds3f &bounds,
+    const Bounds3f &centroidBounds, int leafStopThreshold, size_t innerParThreshold,
+    int &outDim, int &outMid, Bounds3f &leftBounds, Bounds3f &leftCentBounds,
+    Bounds3f &rightBounds, Bounds3f &rightCentBounds) {
+    const size_t nPrims = bvhPrimitives.size();
+    if (nPrims < innerParThreshold || RunningThreads() <= 1)
+        return ComputeBVHSplitSAHSerial(maxPrimsInNode, bvhPrimitives, bounds,
+                                        centroidBounds, leafStopThreshold, outDim, outMid,
+                                        leftBounds, leftCentBounds, rightBounds,
+                                        rightCentBounds);
+    if (bounds.SurfaceArea() == 0 || int(nPrims) <= leafStopThreshold)
+        return false;
+
+    const int dim = centroidBounds.MaxDimension();
+    if (centroidBounds.pMax[dim] == centroidBounds.pMin[dim])
+        return false;
+
+    outDim = dim;
+    constexpr int nBuckets = 12;
+    SimdSplitBucket buckets[nBuckets];
+    const Float cMinDim = centroidBounds.pMin[dim];
+    const Float cExtentDim = centroidBounds.pMax[dim] - cMinDim;
+    const Float twoCMinDim = Float(2) * cMinDim;
+    const Float halfInvScale = (Float(0.5) * Float(nBuckets)) / cExtentDim;
+
+    int nChunks = std::min<int>(64, int(nPrims / 16384));
+    std::vector<std::array<SimdSplitBucket, nBuckets>> chunkBuckets(nChunks);
+    ParallelFor(0, int64_t(nChunks), [&](int64_t c) {
+        size_t s = (nPrims * size_t(c)) / size_t(nChunks);
+        size_t e = (nPrims * size_t(c + 1)) / size_t(nChunks);
+        auto &lb = chunkBuckets[c];
+        for (size_t i = s; i < e; ++i) {
+            const BVHPrimitive &bp = bvhPrimitives[i];
+#ifndef PBRT_CONSERVATIVE_FP
+            int b = int(((bp.pMin[dim] + bp.pMax[dim]) - twoCMinDim) * halfInvScale);
+            if (b >= nBuckets)
+                b = nBuckets - 1;
+            else if (b < 0)
+                b = 0;
+#else
+            int b = nBuckets * centroidBounds.Offset(bp.Centroid())[dim];
+            if (b == nBuckets)
+                b = nBuckets - 1;
+#endif
+            DCHECK_GE(b, 0);
+            DCHECK_LT(b, nBuckets);
+            lb[b].count++;
+            lb[b].bounds.Union(bp);
+        }
+    });
+    for (int c = 0; c < nChunks; ++c) {
+        for (int b = 0; b < nBuckets; ++b) {
+            buckets[b].count += chunkBuckets[c][b].count;
+            buckets[b].bounds.Union(chunkBuckets[c][b].bounds);
+        }
+    }
+
+    constexpr int nSplits = nBuckets - 1;
+    Float costs[nSplits] = {};
+    int countBelow = 0;
+    SimdBounds boundBelow;
+    for (int i = 0; i < nSplits; ++i) {
+        if (buckets[i].count > 0) {
+            boundBelow.Union(buckets[i].bounds);
+            countBelow += buckets[i].count;
+        }
+        costs[i] = countBelow > 0 ? (countBelow * boundBelow.SurfaceArea()) : Infinity;
+    }
+
+    int countAbove = 0;
+    SimdBounds boundAbove;
+    for (int i = nSplits; i >= 1; --i) {
+        if (buckets[i].count > 0) {
+            boundAbove.Union(buckets[i].bounds);
+            countAbove += buckets[i].count;
+        }
+        if (countAbove > 0)
+            costs[i - 1] += countAbove * boundAbove.SurfaceArea();
+        else
+            costs[i - 1] = Infinity;
+    }
+
+    int minCostSplitBucket = -1;
+    Float minCost = Infinity;
+    for (int i = 0; i < nSplits; ++i) {
+        if (costs[i] < minCost) {
+            minCost = costs[i];
+            minCostSplitBucket = i;
+        }
+    }
+    Float leafCost = Float(nPrims);
+    minCost = 1.f / 2.f + minCost / bounds.SurfaceArea();
+
+    if (!(int(nPrims) > maxPrimsInNode || minCost < leafCost))
+        return false;
+
+#ifndef PBRT_CONSERVATIVE_FP
+    const Float splitThreshold2 =
+        twoCMinDim +
+        Float(minCostSplitBucket + 1) * (Float(2) * cExtentDim / Float(nBuckets));
+    int mid = int(ParallelPartitionWithBounds(
+        bvhPrimitives, innerParThreshold,
+        [dim, splitThreshold2](const BVHPrimitive &bp) {
+            return (bp.pMin[dim] + bp.pMax[dim]) < splitThreshold2;
+        },
+        leftBounds, leftCentBounds, rightBounds, rightCentBounds));
+#else
+    int mid = int(ParallelPartitionWithBounds(
+        bvhPrimitives, innerParThreshold,
+        [dim, centroidBounds, minCostSplitBucket](const BVHPrimitive &bp) {
+            int b = nBuckets * centroidBounds.Offset(bp.Centroid())[dim];
+            if (b == nBuckets)
+                b = nBuckets - 1;
+            return b <= minCostSplitBucket;
+        },
+        leftBounds, leftCentBounds, rightBounds, rightCentBounds));
+#endif
+    if (mid == 0 || mid == int(nPrims)) {
+        mid = int(nPrims / 2);
+        ComputeRangeBounds(bvhPrimitives.subspan(0, mid), leftBounds, leftCentBounds);
+        ComputeRangeBounds(bvhPrimitives.subspan(mid), rightBounds, rightCentBounds);
+    }
+    outMid = mid;
+    return true;
+}
+
+// Outlined cold split kernel for uncommon non-SAH split methods (Middle / EqualCounts)
+[[gnu::noinline, gnu::cold]] static bool ComputeBVHSplitNonSAH(
+    BVHAggregate::SplitMethod splitMethod, pstd::span<BVHPrimitive> bvhPrimitives,
+    const Bounds3f &bounds, const Bounds3f &centroidBounds, int leafStopThreshold,
+    size_t innerParThreshold, int &outDim, int &outMid, Bounds3f &leftBounds,
+    Bounds3f &leftCentBounds, Bounds3f &rightBounds, Bounds3f &rightCentBounds) {
+    const size_t nPrims = bvhPrimitives.size();
+    if (bounds.SurfaceArea() == 0 || int(nPrims) <= leafStopThreshold)
+        return false;
+
+    const int dim = centroidBounds.MaxDimension();
     if (centroidBounds.pMax[dim] == centroidBounds.pMin[dim])
         return false;
 
@@ -1327,170 +1910,22 @@ static bool ComputeBVHSplit(BVHAggregate::SplitMethod splitMethod, int maxPrimsI
     int mid = int(nPrims / 2);
     bool hasChildBounds = false;
 
-    switch (splitMethod) {
-    case BVHAggregate::SplitMethod::Middle: {
+    if (splitMethod == BVHAggregate::SplitMethod::Middle) {
         Float pmid = (centroidBounds.pMin[dim] + centroidBounds.pMax[dim]) / 2;
         mid = int(ParallelPartitionWithBounds(
             bvhPrimitives, innerParThreshold,
             [dim, pmid](const BVHPrimitive &pi) { return pi.Centroid()[dim] < pmid; },
             leftBounds, leftCentBounds, rightBounds, rightCentBounds));
-        if (mid != 0 && mid != int(nPrims)) {
+        if (mid != 0 && mid != int(nPrims))
             hasChildBounds = true;
-            break;
-        }
     }
-    case BVHAggregate::SplitMethod::EqualCounts: {
+    if (!hasChildBounds) {
         mid = int(nPrims / 2);
         std::nth_element(bvhPrimitives.begin(), bvhPrimitives.begin() + mid,
                          bvhPrimitives.end(),
                          [dim](const BVHPrimitive &a, const BVHPrimitive &b) {
                              return a.Centroid()[dim] < b.Centroid()[dim];
                          });
-        break;
-    }
-    case BVHAggregate::SplitMethod::SAH:
-    default: {
-        if (nPrims <= 2) {
-            mid = int(nPrims / 2);
-            std::nth_element(bvhPrimitives.begin(), bvhPrimitives.begin() + mid,
-                             bvhPrimitives.end(),
-                             [dim](const BVHPrimitive &a, const BVHPrimitive &b) {
-                                 return a.Centroid()[dim] < b.Centroid()[dim];
-                             });
-        } else {
-            constexpr int nBuckets = 12;
-            SimdSplitBucket buckets[nBuckets];
-            const Float cMinDim = centroidBounds.pMin[dim];
-            const Float cExtentDim = centroidBounds.pMax[dim] - cMinDim;
-            const Float twoCMinDim = Float(2) * cMinDim;
-            const Float halfInvScale = (Float(0.5) * Float(nBuckets)) / cExtentDim;
-
-            if (nPrims >= innerParThreshold && RunningThreads() > 1) {
-                int nChunks = std::min<int>(64, int(nPrims / 16384));
-                std::vector<std::array<SimdSplitBucket, nBuckets>> chunkBuckets(nChunks);
-                ParallelFor(0, int64_t(nChunks), [&](int64_t c) {
-                    size_t s = (nPrims * size_t(c)) / size_t(nChunks);
-                    size_t e = (nPrims * size_t(c + 1)) / size_t(nChunks);
-                    auto &lb = chunkBuckets[c];
-                    for (size_t i = s; i < e; ++i) {
-                        const BVHPrimitive &bp = bvhPrimitives[i];
-#ifndef PBRT_CONSERVATIVE_FP
-                        int b = int(((bp.pMin[dim] + bp.pMax[dim]) - twoCMinDim) *
-                                    halfInvScale);
-                        if (b >= nBuckets)
-                            b = nBuckets - 1;
-                        else if (b < 0)
-                            b = 0;
-#else
-                        int b = nBuckets * centroidBounds.Offset(bp.Centroid())[dim];
-                        if (b == nBuckets)
-                            b = nBuckets - 1;
-#endif
-                        DCHECK_GE(b, 0);
-                        DCHECK_LT(b, nBuckets);
-                        lb[b].count++;
-                        lb[b].bounds.Union(bp);
-                    }
-                });
-                for (int c = 0; c < nChunks; ++c) {
-                    for (int b = 0; b < nBuckets; ++b) {
-                        buckets[b].count += chunkBuckets[c][b].count;
-                        buckets[b].bounds.Union(chunkBuckets[c][b].bounds);
-                    }
-                }
-            } else {
-                for (const auto &prim : bvhPrimitives) {
-#ifndef PBRT_CONSERVATIVE_FP
-                    int b = int(((prim.pMin[dim] + prim.pMax[dim]) - twoCMinDim) *
-                                halfInvScale);
-                    if (b >= nBuckets)
-                        b = nBuckets - 1;
-                    else if (b < 0)
-                        b = 0;
-#else
-                    int b = nBuckets * centroidBounds.Offset(prim.Centroid())[dim];
-                    if (b == nBuckets)
-                        b = nBuckets - 1;
-#endif
-                    DCHECK_GE(b, 0);
-                    DCHECK_LT(b, nBuckets);
-                    buckets[b].count++;
-                    buckets[b].bounds.Union(prim);
-                }
-            }
-
-            constexpr int nSplits = nBuckets - 1;
-            Float costs[nSplits] = {};
-            int countBelow = 0;
-            SimdBounds boundBelow;
-            for (int i = 0; i < nSplits; ++i) {
-                if (buckets[i].count > 0) {
-                    boundBelow.Union(buckets[i].bounds);
-                    countBelow += buckets[i].count;
-                }
-                costs[i] = countBelow > 0 ? (countBelow * boundBelow.SurfaceArea())
-                                          : Infinity;
-            }
-
-            int countAbove = 0;
-            SimdBounds boundAbove;
-            for (int i = nSplits; i >= 1; --i) {
-                if (buckets[i].count > 0) {
-                    boundAbove.Union(buckets[i].bounds);
-                    countAbove += buckets[i].count;
-                }
-                if (countAbove > 0)
-                    costs[i - 1] += countAbove * boundAbove.SurfaceArea();
-                else
-                    costs[i - 1] = Infinity;
-            }
-
-            int minCostSplitBucket = -1;
-            Float minCost = Infinity;
-            for (int i = 0; i < nSplits; ++i) {
-                if (costs[i] < minCost) {
-                    minCost = costs[i];
-                    minCostSplitBucket = i;
-                }
-            }
-            Float leafCost = Float(nPrims);
-            minCost = 1.f / 2.f + minCost / bounds.SurfaceArea();
-
-            if (int(nPrims) > maxPrimsInNode || minCost < leafCost) {
-#ifndef PBRT_CONSERVATIVE_FP
-                const Float splitThreshold2 =
-                    twoCMinDim +
-                    Float(minCostSplitBucket + 1) * (Float(2) * cExtentDim / Float(nBuckets));
-                mid = int(ParallelPartitionWithBounds(
-                    bvhPrimitives, innerParThreshold,
-                    [dim, splitThreshold2](const BVHPrimitive &bp) {
-                        return (bp.pMin[dim] + bp.pMax[dim]) < splitThreshold2;
-                    },
-                    leftBounds, leftCentBounds, rightBounds, rightCentBounds));
-#else
-                mid = int(ParallelPartitionWithBounds(
-                    bvhPrimitives, innerParThreshold,
-                    [dim, centroidBounds, minCostSplitBucket](const BVHPrimitive &bp) {
-                        int b = nBuckets * centroidBounds.Offset(bp.Centroid())[dim];
-                        if (b == nBuckets)
-                            b = nBuckets - 1;
-                        return b <= minCostSplitBucket;
-                    },
-                    leftBounds, leftCentBounds, rightBounds, rightCentBounds));
-#endif
-                if (mid == 0 || mid == int(nPrims))
-                    mid = int(nPrims / 2);
-                else
-                    hasChildBounds = true;
-            } else {
-                return false;
-            }
-        }
-        break;
-    }
-    }
-
-    if (!hasChildBounds) {
         ComputeRangeBounds(bvhPrimitives.subspan(0, mid), leftBounds, leftCentBounds);
         ComputeRangeBounds(bvhPrimitives.subspan(mid), rightBounds, rightCentBounds);
     }
@@ -1500,66 +1935,89 @@ static bool ComputeBVHSplit(BVHAggregate::SplitMethod splitMethod, int maxPrimsI
 
 }  // namespace
 
-BVHBuildNode *BVHAggregate::buildRecursiveSerial(Allocator &alloc,
-                                                 pstd::span<BVHPrimitive> bvhPrimitives,
-                                                 int rangeStart, const Bounds3f &bounds,
-                                                 const Bounds3f &centroidBounds,
-                                                 int leafStopThreshold, int *totalNodes,
-                                                 std::vector<Primitive> *orderedPrims) {
+uint32_t BVHAggregate::buildRecursiveSerial(BVHBuildArena &arena,
+                                            BVHBuildArenaCursor &cursor,
+                                            pstd::span<BVHPrimitive> bvhPrimitives,
+                                            int rangeStart, const Bounds3f &bounds,
+                                            const Bounds3f &centroidBounds,
+                                            int leafStopThreshold, int *totalNodes,
+                                            std::vector<Primitive> *orderedPrims) {
     DCHECK_NE(bvhPrimitives.size(), 0);
-    BVHBuildNode *node = alloc.new_object<BVHBuildNode>();
+    BVHBuildNode *node = nullptr;
+    uint32_t nodeIdx = cursor.Alloc(arena, &node);
     ++(*totalNodes);
 
     const size_t nPrims = bvhPrimitives.size();
     int dim = 0, mid = 0;
     Bounds3f leftBounds, leftCentBounds, rightBounds, rightCentBounds;
-    if (!ComputeBVHSplit(splitMethod, maxPrimsInNode, bvhPrimitives, bounds,
-                         centroidBounds, leafStopThreshold,
-                         std::numeric_limits<size_t>::max(), dim, mid, leftBounds,
-                         leftCentBounds, rightBounds, rightCentBounds)) {
+    bool didSplit =
+        (splitMethod == SplitMethod::SAH)
+            ? ComputeBVHSplitSAHSerial(maxPrimsInNode, bvhPrimitives, bounds,
+                                       centroidBounds, leafStopThreshold, dim, mid,
+                                       leftBounds, leftCentBounds, rightBounds,
+                                       rightCentBounds)
+            : ComputeBVHSplitNonSAH(splitMethod, bvhPrimitives, bounds, centroidBounds,
+                                    leafStopThreshold,
+                                    std::numeric_limits<size_t>::max(), dim, mid,
+                                    leftBounds, leftCentBounds, rightBounds,
+                                    rightCentBounds);
+    if (!didSplit) {
         if (orderedPrims) {
             for (size_t i = 0; i < nPrims; ++i)
                 (*orderedPrims)[rangeStart + i] =
                     primitives[bvhPrimitives[i].primitiveIndex];
         }
         node->InitLeaf(rangeStart, int(nPrims), bounds);
-        return node;
+        return nodeIdx;
     }
 
-    BVHBuildNode *c0 = buildRecursiveSerial(
-        alloc, bvhPrimitives.subspan(0, mid), rangeStart, leftBounds, leftCentBounds,
-        leafStopThreshold, totalNodes, orderedPrims);
-    BVHBuildNode *c1 = buildRecursiveSerial(
-        alloc, bvhPrimitives.subspan(mid), rangeStart + mid, rightBounds, rightCentBounds,
-        leafStopThreshold, totalNodes, orderedPrims);
-    node->InitInterior(dim, c0, c1);
-    return node;
+    uint32_t c0 = buildRecursiveSerial(
+        arena, cursor, bvhPrimitives.subspan(0, mid), rangeStart, leftBounds,
+        leftCentBounds, leafStopThreshold, totalNodes, orderedPrims);
+    uint32_t c1 = buildRecursiveSerial(
+        arena, cursor, bvhPrimitives.subspan(mid), rangeStart + mid, rightBounds,
+        rightCentBounds, leafStopThreshold, totalNodes, orderedPrims);
+    node->InitInterior(dim, c0, c1, Union(arena[c0].Bounds(), arena[c1].Bounds()));
+    return nodeIdx;
 }
 
-BVHBuildNode *BVHAggregate::buildTopParallel(ThreadLocal<Allocator> &threadAllocators,
-                                             pstd::span<BVHPrimitive> bvhPrimitives,
-                                             const Bounds3f &bounds,
-                                             const Bounds3f &centroidBounds,
-                                             int leafStopThreshold, size_t parThreshold,
-                                             size_t innerParThreshold, int *totalNodes,
-                                             std::vector<Primitive> *orderedPrims) {
+uint32_t BVHAggregate::buildTopParallel(BVHBuildArena &arena,
+                                        pstd::span<BVHPrimitive> bvhPrimitives,
+                                        const Bounds3f &bounds,
+                                        const Bounds3f &centroidBounds,
+                                        int leafStopThreshold, size_t parThreshold,
+                                        size_t innerParThreshold, int *totalNodes,
+                                        std::vector<Primitive> *orderedPrims) {
     if (bvhPrimitives.size() <= parThreshold || RunningThreads() <= 1) {
-        Allocator &alloc = threadAllocators.Get();
-        return buildRecursiveSerial(alloc, bvhPrimitives, 0, bounds, centroidBounds,
-                                    leafStopThreshold, totalNodes, orderedPrims);
+        BVHBuildArenaCursor cursor;
+        return buildRecursiveSerial(arena, cursor, bvhPrimitives, 0, bounds,
+                                    centroidBounds, leafStopThreshold, totalNodes,
+                                    orderedPrims);
     }
 
     struct FrontierTask {
-        BVHBuildNode **outSlot;
+        uint32_t parentIdx;
+        uint8_t childSlot;
         pstd::span<BVHPrimitive> span;
         int rangeStart;
         Bounds3f bounds;
         Bounds3f centroidBounds;
     };
 
-    BVHBuildNode *root = nullptr;
+    ThreadLocal<BVHBuildArenaCursor> threadCursors;
+    uint32_t rootIdx = BVHBuildNode::kInvalidIndex;
+    auto bindChild = [&](const FrontierTask &t, uint32_t childIdx) {
+        if (t.parentIdx == BVHBuildNode::kInvalidIndex)
+            rootIdx = childIdx;
+        else if (t.childSlot == 0)
+            arena[t.parentIdx].SetChild0(childIdx);
+        else
+            arena[t.parentIdx].SetChild1(childIdx);
+    };
+
     std::vector<FrontierTask> curLevel, nextLevel, leafFrontier;
-    curLevel.push_back(FrontierTask{&root, bvhPrimitives, 0, bounds, centroidBounds});
+    curLevel.push_back(FrontierTask{BVHBuildNode::kInvalidIndex, 0, bvhPrimitives, 0,
+                                    bounds, centroidBounds});
     std::atomic<int> atomicTotalNodes{0};
 
     // Zero-copy ping-pong level-synchronous parallel top-split
@@ -1576,35 +2034,38 @@ BVHBuildNode *BVHAggregate::buildTopParallel(ThreadLocal<Allocator> &threadAlloc
 
         // Huge tasks: split one by one with all cores cooperating inside binning & partition
         if (!bigTasks.empty()) {
-            Allocator &mainAlloc = threadAllocators.Get();
+            BVHBuildArenaCursor &mainCursor = threadCursors.Get();
             int localNodes = 0;
             for (FrontierTask &t : bigTasks) {
-                BVHBuildNode *node = mainAlloc.new_object<BVHBuildNode>();
+                BVHBuildNode *node = nullptr;
+                uint32_t nodeIdx = mainCursor.Alloc(arena, &node);
                 ++localNodes;
                 int dim = 0, mid = 0;
                 Bounds3f lB, lCB, rB, rCB;
-                if (!ComputeBVHSplit(splitMethod, maxPrimsInNode, t.span, t.bounds,
-                                     t.centroidBounds, leafStopThreshold,
-                                     innerParThreshold, dim, mid, lB, lCB, rB, rCB)) {
+                bool didSplit =
+                    (splitMethod == SplitMethod::SAH)
+                        ? ComputeBVHSplitSAHParallel(maxPrimsInNode, t.span, t.bounds,
+                                                     t.centroidBounds, leafStopThreshold,
+                                                     innerParThreshold, dim, mid, lB, lCB,
+                                                     rB, rCB)
+                        : ComputeBVHSplitNonSAH(splitMethod, t.span, t.bounds,
+                                                t.centroidBounds, leafStopThreshold,
+                                                innerParThreshold, dim, mid, lB, lCB, rB,
+                                                rCB);
+                if (!didSplit) {
                     if (orderedPrims) {
                         for (size_t i = 0; i < t.span.size(); ++i)
                             (*orderedPrims)[t.rangeStart + i] =
                                 primitives[t.span[i].primitiveIndex];
                     }
                     node->InitLeaf(t.rangeStart, int(t.span.size()), t.bounds);
-                    *t.outSlot = node;
+                    bindChild(t, nodeIdx);
                 } else {
-                    node->bounds = t.bounds;
-                    node->splitAxis = dim;
-                    node->nPrimitives = 0;
-                    node->children[0] = node->children[1] = nullptr;
-                    ++interiorNodes;
-                    *t.outSlot = node;
-                    nextLevel.push_back(FrontierTask{&node->children[0],
-                                                     t.span.subspan(0, mid),
+                    node->InitInteriorPlaceholder(dim, t.bounds);
+                    bindChild(t, nodeIdx);
+                    nextLevel.push_back(FrontierTask{nodeIdx, 0, t.span.subspan(0, mid),
                                                      t.rangeStart, lB, lCB});
-                    nextLevel.push_back(FrontierTask{&node->children[1],
-                                                     t.span.subspan(mid),
+                    nextLevel.push_back(FrontierTask{nodeIdx, 1, t.span.subspan(mid),
                                                      t.rangeStart + mid, rB, rCB});
                 }
             }
@@ -1616,36 +2077,40 @@ BVHBuildNode *BVHAggregate::buildTopParallel(ThreadLocal<Allocator> &threadAlloc
             std::vector<std::array<FrontierTask, 2>> medChildren(medTasks.size());
             std::vector<uint8_t> medSplit(medTasks.size(), 0);
             ParallelFor(0, int64_t(medTasks.size()), [&](int64_t s, int64_t e) {
-                Allocator &tAlloc = threadAllocators.Get();
+                BVHBuildArenaCursor &tCursor = threadCursors.Get();
                 int localNodes = 0;
                 for (int64_t idx = s; idx < e; ++idx) {
                     FrontierTask &t = medTasks[idx];
-                    BVHBuildNode *node = tAlloc.new_object<BVHBuildNode>();
+                    BVHBuildNode *node = nullptr;
+                    uint32_t nodeIdx = tCursor.Alloc(arena, &node);
                     ++localNodes;
                     int dim = 0, mid = 0;
                     Bounds3f lB, lCB, rB, rCB;
-                    if (!ComputeBVHSplit(splitMethod, maxPrimsInNode, t.span, t.bounds,
-                                         t.centroidBounds, leafStopThreshold,
-                                         std::numeric_limits<size_t>::max(), dim, mid,
-                                         lB, lCB, rB, rCB)) {
+                    bool didSplit =
+                        (splitMethod == SplitMethod::SAH)
+                            ? ComputeBVHSplitSAHSerial(maxPrimsInNode, t.span, t.bounds,
+                                                       t.centroidBounds,
+                                                       leafStopThreshold, dim, mid, lB,
+                                                       lCB, rB, rCB)
+                            : ComputeBVHSplitNonSAH(splitMethod, t.span, t.bounds,
+                                                    t.centroidBounds, leafStopThreshold,
+                                                    std::numeric_limits<size_t>::max(),
+                                                    dim, mid, lB, lCB, rB, rCB);
+                    if (!didSplit) {
                         if (orderedPrims) {
                             for (size_t i = 0; i < t.span.size(); ++i)
                                 (*orderedPrims)[t.rangeStart + i] =
                                     primitives[t.span[i].primitiveIndex];
                         }
                         node->InitLeaf(t.rangeStart, int(t.span.size()), t.bounds);
-                        *t.outSlot = node;
+                        bindChild(t, nodeIdx);
                     } else {
-                        node->bounds = t.bounds;
-                        node->splitAxis = dim;
-                        node->nPrimitives = 0;
-                        node->children[0] = node->children[1] = nullptr;
-                        ++interiorNodes;
-                        *t.outSlot = node;
-                        medChildren[idx][0] = FrontierTask{&node->children[0],
+                        node->InitInteriorPlaceholder(dim, t.bounds);
+                        bindChild(t, nodeIdx);
+                        medChildren[idx][0] = FrontierTask{nodeIdx, 0,
                                                            t.span.subspan(0, mid),
                                                            t.rangeStart, lB, lCB};
-                        medChildren[idx][1] = FrontierTask{&node->children[1],
+                        medChildren[idx][1] = FrontierTask{nodeIdx, 1,
                                                            t.span.subspan(mid),
                                                            t.rangeStart + mid, rB, rCB};
                         medSplit[idx] = 1;
@@ -1674,29 +2139,30 @@ BVHBuildNode *BVHAggregate::buildTopParallel(ThreadLocal<Allocator> &threadAlloc
         std::atomic<size_t> nextTask{0};
         size_t nWorkers = std::min<size_t>(leafFrontier.size(), size_t(RunningThreads()));
         ParallelFor(0, int64_t(nWorkers), [&](int64_t) {
-            Allocator &tAlloc = threadAllocators.Get();
+            BVHBuildArenaCursor &tCursor = threadCursors.Get();
             int localNodes = 0;
             while (true) {
                 size_t idx = nextTask.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= leafFrontier.size())
                     break;
                 const FrontierTask &ft = leafFrontier[idx];
-                *ft.outSlot = buildRecursiveSerial(
-                    tAlloc, ft.span, ft.rangeStart, ft.bounds, ft.centroidBounds,
+                uint32_t childIdx = buildRecursiveSerial(
+                    arena, tCursor, ft.span, ft.rangeStart, ft.bounds, ft.centroidBounds,
                     leafStopThreshold, &localNodes, orderedPrims);
+                bindChild(ft, childIdx);
             }
             atomicTotalNodes.fetch_add(localNodes, std::memory_order_relaxed);
         });
     }
 
     *totalNodes += atomicTotalNodes.load(std::memory_order_relaxed);
-    return root;
+    return rootIdx;
 }
 
-BVHBuildNode *BVHAggregate::buildHLBVH(Allocator alloc,
-                                       pstd::span<const BVHPrimitive> bvhPrimitives,
-                                       std::atomic<int> *totalNodes,
-                                       std::vector<Primitive> &orderedPrims) {
+uint32_t BVHAggregate::buildHLBVH(BVHBuildArena &arena,
+                                  pstd::span<const BVHPrimitive> bvhPrimitives,
+                                  std::atomic<int> *totalNodes,
+                                  std::vector<Primitive> &orderedPrims) {
     // Compute bounding box of all primitive centroids
     Bounds3f bounds;
     for (const BVHPrimitive &prim : bvhPrimitives)
@@ -1726,9 +2192,7 @@ BVHBuildNode *BVHAggregate::buildHLBVH(Allocator alloc,
                                                (mortonPrims[end].mortonCode & mask))) {
             // Add entry to _treeletsToBuild_ for this treelet
             size_t nPrimitives = end - start;
-            int maxBVHNodes = 2 * nPrimitives - 1;
-            BVHBuildNode *nodes = alloc.allocate_object<BVHBuildNode>(maxBVHNodes);
-            treeletsToBuild.push_back({start, nPrimitives, nodes});
+            treeletsToBuild.push_back({start, nPrimitives, 0});
 
             start = end;
         }
@@ -1736,36 +2200,40 @@ BVHBuildNode *BVHAggregate::buildHLBVH(Allocator alloc,
 
     // Create LBVHs for treelets in parallel
     std::atomic<int> orderedPrimsOffset(0);
+    ThreadLocal<BVHBuildArenaCursor> threadCursors;
     ParallelFor(0, treeletsToBuild.size(), [&](int i) {
         // Generate _i_th LBVH treelet
+        BVHBuildArenaCursor &cursor = threadCursors.Get();
         int nodesCreated = 0;
         const int firstBitIndex = 29 - 12;
         LBVHTreelet &tr = treeletsToBuild[i];
-        tr.buildNodes = emitLBVH(
-            tr.buildNodes, bvhPrimitives, &mortonPrims[tr.startIndex], tr.nPrimitives,
+        tr.rootIdx = emitLBVH(
+            arena, cursor, bvhPrimitives, &mortonPrims[tr.startIndex], tr.nPrimitives,
             &nodesCreated, orderedPrims, &orderedPrimsOffset, firstBitIndex);
         *totalNodes += nodesCreated;
     });
 
     // Create and return SAH BVH from LBVH treelets
-    std::vector<BVHBuildNode *> finishedTreelets;
+    std::vector<uint32_t> finishedTreelets;
     finishedTreelets.reserve(treeletsToBuild.size());
     for (LBVHTreelet &treelet : treeletsToBuild)
-        finishedTreelets.push_back(treelet.buildNodes);
-    return buildUpperSAH(alloc, finishedTreelets, 0, finishedTreelets.size(), totalNodes);
+        finishedTreelets.push_back(treelet.rootIdx);
+    BVHBuildArenaCursor &upperCursor = threadCursors.Get();
+    return buildUpperSAH(arena, upperCursor, finishedTreelets, 0,
+                         int(finishedTreelets.size()), totalNodes);
 }
 
-BVHBuildNode *BVHAggregate::emitLBVH(BVHBuildNode *&buildNodes,
-                                     pstd::span<const BVHPrimitive> bvhPrimitives,
-                                     MortonPrimitive *mortonPrims, int nPrimitives,
-                                     int *totalNodes,
-                                     std::vector<Primitive> &orderedPrims,
-                                     std::atomic<int> *orderedPrimsOffset, int bitIndex) {
+uint32_t BVHAggregate::emitLBVH(BVHBuildArena &arena, BVHBuildArenaCursor &cursor,
+                                pstd::span<const BVHPrimitive> bvhPrimitives,
+                                MortonPrimitive *mortonPrims, int nPrimitives,
+                                int *totalNodes, std::vector<Primitive> &orderedPrims,
+                                std::atomic<int> *orderedPrimsOffset, int bitIndex) {
     CHECK_GT(nPrimitives, 0);
     if (bitIndex == -1 || nPrimitives < maxPrimsInNode) {
         // Create and return leaf node of LBVH treelet
         ++*totalNodes;
-        BVHBuildNode *node = buildNodes++;
+        BVHBuildNode *node = nullptr;
+        uint32_t nodeIdx = cursor.Alloc(arena, &node);
         Bounds3f bounds;
         int firstPrimOffset = orderedPrimsOffset->fetch_add(nPrimitives);
         for (int i = 0; i < nPrimitives; ++i) {
@@ -1774,14 +2242,14 @@ BVHBuildNode *BVHAggregate::emitLBVH(BVHBuildNode *&buildNodes,
             bounds = Union(bounds, bvhPrimitives[primitiveIndex].Bounds());
         }
         node->InitLeaf(firstPrimOffset, nPrimitives, bounds);
-        return node;
+        return nodeIdx;
 
     } else {
         int mask = 1 << bitIndex;
         // Advance to next subtree level if there is no LBVH split for this bit
         if ((mortonPrims[0].mortonCode & mask) ==
             (mortonPrims[nPrimitives - 1].mortonCode & mask))
-            return emitLBVH(buildNodes, bvhPrimitives, mortonPrims, nPrimitives,
+            return emitLBVH(arena, cursor, bvhPrimitives, mortonPrims, nPrimitives,
                             totalNodes, orderedPrims, orderedPrimsOffset, bitIndex - 1);
 
         // Find LBVH split point for this dimension
@@ -1796,34 +2264,37 @@ BVHBuildNode *BVHAggregate::emitLBVH(BVHBuildNode *&buildNodes,
 
         // Create and return interior LBVH node
         (*totalNodes)++;
-        BVHBuildNode *node = buildNodes++;
-        BVHBuildNode *lbvh[2] = {
-            emitLBVH(buildNodes, bvhPrimitives, mortonPrims, splitOffset, totalNodes,
+        BVHBuildNode *node = nullptr;
+        uint32_t nodeIdx = cursor.Alloc(arena, &node);
+        uint32_t lbvh[2] = {
+            emitLBVH(arena, cursor, bvhPrimitives, mortonPrims, splitOffset, totalNodes,
                      orderedPrims, orderedPrimsOffset, bitIndex - 1),
-            emitLBVH(buildNodes, bvhPrimitives, &mortonPrims[splitOffset],
+            emitLBVH(arena, cursor, bvhPrimitives, &mortonPrims[splitOffset],
                      nPrimitives - splitOffset, totalNodes, orderedPrims,
                      orderedPrimsOffset, bitIndex - 1)};
         int axis = bitIndex % 3;
-        node->InitInterior(axis, lbvh[0], lbvh[1]);
-        return node;
+        node->InitInterior(axis, lbvh[0], lbvh[1],
+                           Union(arena[lbvh[0]].Bounds(), arena[lbvh[1]].Bounds()));
+        return nodeIdx;
     }
 }
 
-int BVHAggregate::flattenBVH(BVHBuildNode *node, int *offset) {
+int BVHAggregate::flattenBVH(const BVHBuildArena &arena, uint32_t nodeIdx, int *offset) {
+    const BVHBuildNode &node = arena[nodeIdx];
     LinearBVHNode *linearNode = &nodes[*offset];
-    linearNode->bounds = node->bounds;
+    linearNode->bounds = node.Bounds();
     int nodeOffset = (*offset)++;
-    if (node->nPrimitives > 0) {
-        CHECK(!node->children[0] && !node->children[1]);
-        CHECK_LT(node->nPrimitives, 65536);
-        linearNode->primitivesOffset = node->firstPrimOffset;
-        linearNode->nPrimitives = node->nPrimitives;
+    if (node.IsBinaryLeaf()) {
+        int nPrims = node.NPrimitives();
+        CHECK_LT(nPrims, 65536);
+        linearNode->primitivesOffset = node.FirstPrimOffset();
+        linearNode->nPrimitives = uint16_t(nPrims);
     } else {
         // Create interior flattened BVH node
-        linearNode->axis = node->splitAxis;
+        linearNode->axis = uint8_t(node.SplitAxis());
         linearNode->nPrimitives = 0;
-        flattenBVH(node->children[0], offset);
-        linearNode->secondChildOffset = flattenBVH(node->children[1], offset);
+        flattenBVH(arena, node.Child0(), offset);
+        linearNode->secondChildOffset = flattenBVH(arena, node.Child1(), offset);
     }
     return nodeOffset;
 }
@@ -1846,58 +2317,51 @@ enum : uint8_t {
     NODE_KIND_INSTANCE  = 5,
 };
 
-static inline uint8_t GetNodeKind(const BVHBuildNode *n) {
-    return (n->nPrimitives > 0) ? n->leafMeta.kind
-                                : uint8_t((n->metaPacked >> 16) & 7u);
-}
-
-static inline int GetSubtreePrims(const BVHBuildNode *n) {
-    return (n->nPrimitives > 0) ? n->nPrimitives : int(n->metaPacked & 0xFFFFu);
-}
-
-static inline bool IsMBVHLeaf(const BVHBuildNode *n) {
-    return n->nPrimitives > 0 || ((n->metaPacked >> 19) & 1u) != 0;
-}
-
-static inline uint32_t PackInteriorMeta(int subtreePrims, uint8_t kind, bool collapse) {
-    uint32_t clamped = uint32_t(std::min(subtreePrims, 65535));
-    return clamped | (uint32_t(kind & 7u) << 16) | (collapse ? (1u << 19) : 0u);
-}
-
-static void CollectSubtreePrimsToVec(const BVHBuildNode *node, std::vector<int> &outPrims) {
-    if (node->nPrimitives > 0) {
-        for (int i = 0; i < node->nPrimitives; ++i)
-            outPrims.push_back(node->firstPrimOffset + i);
+static void CollectSubtreePrimsToVec(const BVHBuildArena &arena, uint32_t nodeIdx,
+                                     std::vector<int> &outPrims) {
+    const BVHBuildNode &node = arena[nodeIdx];
+    if (node.IsBinaryLeaf()) {
+        int first = node.FirstPrimOffset();
+        int n = node.NPrimitives();
+        for (int i = 0; i < n; ++i)
+            outPrims.push_back(first + i);
         return;
     }
-    CollectSubtreePrimsToVec(node->children[0], outPrims);
-    CollectSubtreePrimsToVec(node->children[1], outPrims);
+    CollectSubtreePrimsToVec(arena, node.Child0(), outPrims);
+    CollectSubtreePrimsToVec(arena, node.Child1(), outPrims);
 }
 
-static void CollectSubtreePrimsToBuf(const BVHBuildNode *node, int *buf, int &n) {
-    if (node->nPrimitives > 0) {
-        for (int i = 0; i < node->nPrimitives; ++i)
-            buf[n++] = node->firstPrimOffset + i;
+static void CollectSubtreePrimsToBuf(const BVHBuildArena &arena, uint32_t nodeIdx,
+                                     int *buf, int &n) {
+    const BVHBuildNode &node = arena[nodeIdx];
+    if (node.IsBinaryLeaf()) {
+        int first = node.FirstPrimOffset();
+        int np = node.NPrimitives();
+        for (int i = 0; i < np; ++i)
+            buf[n++] = first + i;
         return;
     }
-    CollectSubtreePrimsToBuf(node->children[0], buf, n);
-    CollectSubtreePrimsToBuf(node->children[1], buf, n);
+    CollectSubtreePrimsToBuf(arena, node.Child0(), buf, n);
+    CollectSubtreePrimsToBuf(arena, node.Child1(), buf, n);
 }
 
-static int ExpandMBVHChildren(const BVHBuildNode *n, const BVHBuildNode *outChildren[8]) {
-    if (IsMBVHLeaf(n)) {
-        outChildren[0] = n;
+static int ExpandMBVHChildren(const BVHBuildArena &arena, uint32_t nodeIdx,
+                              uint32_t outChildren[8]) {
+    const BVHBuildNode &n = arena[nodeIdx];
+    if (n.IsMBVHLeaf()) {
+        outChildren[0] = nodeIdx;
         return 1;
     }
-    outChildren[0] = n->children[0];
-    outChildren[1] = n->children[1];
+    outChildren[0] = n.Child0();
+    outChildren[1] = n.Child1();
     int nChildren = 2;
     while (nChildren < 8) {
         int bestSlot = -1;
         float bestSA = -1.f;
         for (int i = 0; i < nChildren; ++i) {
-            if (!IsMBVHLeaf(outChildren[i])) {
-                float sa = outChildren[i]->bounds.SurfaceArea();
+            const BVHBuildNode &cn = arena[outChildren[i]];
+            if (!cn.IsMBVHLeaf()) {
+                float sa = cn.Bounds().SurfaceArea();
                 if (sa > bestSA) {
                     bestSA = sa;
                     bestSlot = i;
@@ -1906,9 +2370,9 @@ static int ExpandMBVHChildren(const BVHBuildNode *n, const BVHBuildNode *outChil
         }
         if (bestSlot < 0)
             break;
-        const BVHBuildNode *exp = outChildren[bestSlot];
-        outChildren[bestSlot] = exp->children[0];
-        outChildren[nChildren++] = exp->children[1];
+        const BVHBuildNode &exp = arena[outChildren[bestSlot]];
+        outChildren[bestSlot] = exp.Child0();
+        outChildren[nChildren++] = exp.Child1();
     }
     return nChildren;
 }
@@ -2750,11 +3214,11 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectTri8AlphaAn
 
 #ifndef PBRT_CONSERVATIVE_FP
 struct HotCurveHit {
-    uint32_t primAndFlags = 0;
-    float tHit = 0.f;
-    float segS = 0.f;
-    float hitWidth = 0.f;
-    float ptCurveDist2 = 0.f;
+    uint32_t primAndFlags;
+    float tHit;
+    float segS;
+    float hitWidth;
+    float ptCurveDist2;
     Point3f pc;
     Vector3f dpcdw;
     Vector3f ex, ey, ez;
@@ -3151,9 +3615,9 @@ struct MBVHCounts {
     }
 };
 
-static void CountLeaf(const BVHBuildNode *leaf, MBVHCounts &c) {
-    uint8_t kind = GetNodeKind(leaf);
-    int np = GetSubtreePrims(leaf);
+static void CountLeaf(const BVHBuildNode &leaf, MBVHCounts &c) {
+    uint8_t kind = leaf.NodeKind();
+    int np = leaf.LeafPrims();
     switch (kind) {
     case NODE_KIND_TRI: {
         int nBlks = (np + 7) / 8;
@@ -3272,31 +3736,40 @@ PBRT_MBVH8_TARGET [[gnu::noinline, gnu::cold]] static uint32_t EvalMBVH8NodeSlow
 }
 #endif
 
-static void CountMBVHSubtree(const BVHBuildNode *n, MBVHCounts &c) {
+static void CountMBVHSubtree(const BVHBuildArena &arena, uint32_t nodeIdx,
+                             MBVHCounts &c) {
     c.nNodes += 1;
-    const BVHBuildNode *children[8];
-    int nChildren = ExpandMBVHChildren(n, children);
+    uint32_t children[8];
+    int nChildren = ExpandMBVHChildren(arena, nodeIdx, children);
     for (int i = 0; i < nChildren; ++i) {
-        if (IsMBVHLeaf(children[i]))
-            CountLeaf(children[i], c);
+        const BVHBuildNode &cn = arena[children[i]];
+        if (cn.IsMBVHLeaf())
+            CountLeaf(cn, c);
         else
-            CountMBVHSubtree(children[i], c);
+            CountMBVHSubtree(arena, children[i], c);
     }
 }
 
 }  // namespace
 
-void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
+void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t origNumPrims,
                               const int32_t *primPerm,
-                              pstd::span<const CompactTriRun> compactRuns) {
+                              pstd::span<const CompactTriRun> compactRuns,
+                              const DirectCurveBatch *directCurves, size_t directSegCount,
+                              pstd::span<const uint32_t> parentSegPrefix,
+                              pstd::span<const uint32_t> directStateMatIdx) {
     // Fast hints precomputed in single-pass parallel bvhPrimitives init (zero mutex contention!)
     const bool isAllOpaqueTri = hasTri8;
     const bool isAllPureTri = hasCachedNullMaterial;
     hasCachedNullMaterial = false;
     const bool useCompactGroups = !tri8Groups.empty();
     const bool useCompactRuns = !compactRuns.empty();
+    const bool hasDirectCurves = (directCurves != nullptr && directSegCount > 0);
+    const bool isAllDirectCurves = hasDirectCurves && primitives.empty();
 #ifndef PBRT_CONSERVATIVE_FP
     const bool allowHotCurves = !curveMaterials.empty();
+    const bool allowGenericHotCurves =
+        allowHotCurves && (curveMaterials.size() < (1u << 19));
     std::unordered_map<uint64_t, uint32_t> curveMatLookup;
     if (curveMaterials.size() > 16) {
         curveMatLookup.reserve(curveMaterials.size());
@@ -3319,21 +3792,38 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
         auto it = curveMatLookup.find(bits);
         return it != curveMatLookup.end() ? it->second : 0u;
     };
+#else
+    (void)directCurves;
+    (void)directSegCount;
+    (void)parentSegPrefix;
+    (void)directStateMatIdx;
 #endif
 
-    // Pass 1: Parallel bottom-up classification directly into BVHBuildNode (ZERO NodeMeta, ZERO locks!)
-    auto analyze = [&](auto &self, BVHBuildNode *n, int depth) -> void {
-        if (n->nPrimitives > 0) {
+    // Pass 1: Parallel bottom-up classification directly into 32B BVHBuildNode (ZERO NodeMeta, ZERO locks!)
+    auto analyze = [&](auto &self, uint32_t nIdx, int depth) -> int {
+        BVHBuildNode &n = arena[nIdx];
+        if (n.IsBinaryLeaf()) {
+            int nPrims = n.NPrimitives();
             if (isAllOpaqueTri) {
-                n->leafMeta.kind = NODE_KIND_TRI;
-                return;
+                n.SetLeafKind(NODE_KIND_TRI);
+                return nPrims;
+            }
+            if (isAllDirectCurves) {
+                n.SetLeafKind(NODE_KIND_CURVE);
+                return nPrims;
             }
             bool hasOpaqueTri = false, hasAlphaTri = false;
             bool hasCurve = false, hasBlp = false, hasInstance = false, hasOther = false;
-            for (int i = 0; i < n->nPrimitives; ++i) {
-                int pi = primPerm ? primPerm[n->firstPrimOffset + i]
-                                  : (n->firstPrimOffset + i);
-                const Primitive &p = primitives[pi];
+            int firstPrim = n.FirstPrimOffset();
+            for (int i = 0; i < nPrims; ++i) {
+                int pi = primPerm ? primPerm[firstPrim + i] : (firstPrim + i);
+#ifndef PBRT_CONSERVATIVE_FP
+                if (size_t(pi) < directSegCount) {
+                    hasCurve = true;
+                    continue;
+                }
+#endif
+                const Primitive &p = primitives[size_t(pi) - directSegCount];
                 const Triangle *tri = nullptr;
                 Material mat = nullptr;
                 const GeometricPrimitive *extraGp = nullptr;
@@ -3348,7 +3838,7 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
                 }
 #ifndef PBRT_CONSERVATIVE_FP
                 else if (const Curve *curve = nullptr;
-                         allowHotCurves && [&]() {
+                         allowGenericHotCurves && [&]() {
                              float sc = 1.f;
                              return ExtractEligibleCurve(p, &curve, &sc);
                          }()) {
@@ -3380,24 +3870,31 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
                        !hasCurve && !hasBlp) {
                 kind = NODE_KIND_INSTANCE;
             }
-            n->leafMeta.kind = kind;
-            return;
+            n.SetLeafKind(kind);
+            return nPrims;
         }
 
+        uint32_t c0Idx = n.Child0();
+        uint32_t c1Idx = n.Child1();
+        int p0 = 0, p1 = 0;
         if (depth < 8 && origNumPrims >= 4096) {
+            int childPrims[2] = {0, 0};
+            uint32_t cIdx[2] = {c0Idx, c1Idx};
             ParallelFor(0, 2, [&](int i) {
-                self(self, n->children[i], depth + 1);
+                childPrims[i] = self(self, cIdx[i], depth + 1);
             });
+            p0 = childPrims[0];
+            p1 = childPrims[1];
         } else {
-            self(self, n->children[0], depth + 1);
-            self(self, n->children[1], depth + 1);
+            p0 = self(self, c0Idx, depth + 1);
+            p1 = self(self, c1Idx, depth + 1);
         }
 
-        const BVHBuildNode *c0 = n->children[0];
-        const BVHBuildNode *c1 = n->children[1];
-        int tp = std::min(65535, GetSubtreePrims(c0) + GetSubtreePrims(c1));
-        uint8_t k0 = GetNodeKind(c0);
-        uint8_t k1 = GetNodeKind(c1);
+        const BVHBuildNode &c0 = arena[c0Idx];
+        const BVHBuildNode &c1 = arena[c1Idx];
+        int tp = p0 + p1;
+        uint8_t k0 = c0.NodeKind();
+        uint8_t k1 = c1.NodeKind();
         uint8_t kind = NODE_KIND_GENERIC;
         if (k0 == k1) {
             kind = k0;
@@ -3408,41 +3905,43 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
 
         bool collapse = false;
         if (kind == NODE_KIND_TRI && tp <= 8) {
-            float saP = n->bounds.SurfaceArea();
-            float saC = c0->bounds.SurfaceArea() + c1->bounds.SurfaceArea();
+            float saP = n.Bounds().SurfaceArea();
+            float saC = c0.Bounds().SurfaceArea() + c1.Bounds().SurfaceArea();
             if (tp <= 6 || saP == 0.f || saC >= 0.45f * saP)
                 collapse = true;
         } else if (kind == NODE_KIND_TRI_ALPHA && tp <= 8) {
-            float saP = n->bounds.SurfaceArea();
-            float saC = c0->bounds.SurfaceArea() + c1->bounds.SurfaceArea();
+            float saP = n.Bounds().SurfaceArea();
+            float saC = c0.Bounds().SurfaceArea() + c1.Bounds().SurfaceArea();
             if (tp <= 4 || saP == 0.f || saC >= 0.55f * saP)
                 collapse = true;
         } else if ((kind == NODE_KIND_CURVE || kind == NODE_KIND_BLP) && tp <= 4) {
-            float saP = n->bounds.SurfaceArea();
-            float saC = c0->bounds.SurfaceArea() + c1->bounds.SurfaceArea();
+            float saP = n.Bounds().SurfaceArea();
+            float saC = c0.Bounds().SurfaceArea() + c1.Bounds().SurfaceArea();
             if (saP == 0.f || saC >= 0.85f * saP)
                 collapse = true;
         }
-        n->metaPacked = PackInteriorMeta(tp, kind, collapse);
+        n.SetInteriorMeta(tp, kind, collapse);
+        return tp;
     };
-    analyze(analyze, root, 0);
+    analyze(analyze, rootIdx, 0);
 
     // Helper to emit a leaf directly into a pre-allocated disjoint slice (lock-free!)
-    auto emitLeaf = [&](const BVHBuildNode *leaf, MBVHCounts &cur, int32_t &outChild,
+    auto emitLeaf = [&](uint32_t leafIdx, MBVHCounts &cur, int32_t &outChild,
                         uint8_t &outType) {
-        int np = GetSubtreePrims(leaf);
-        uint8_t kind = GetNodeKind(leaf);
+        const BVHBuildNode &leaf = arena[leafIdx];
+        int np = leaf.LeafPrims();
+        uint8_t kind = leaf.NodeKind();
 
         int stackPrims[16];
         std::vector<int> heapPrims;
         const int *primPtr = nullptr;
         int nPrims = 0;
         if (np <= 16) {
-            CollectSubtreePrimsToBuf(leaf, stackPrims, nPrims);
+            CollectSubtreePrimsToBuf(arena, leafIdx, stackPrims, nPrims);
             primPtr = stackPrims;
         } else {
             heapPrims.reserve(np);
-            CollectSubtreePrimsToVec(leaf, heapPrims);
+            CollectSubtreePrimsToVec(arena, leafIdx, heapPrims);
             primPtr = heapPrims.data();
             nPrims = int(heapPrims.size());
         }
@@ -3473,7 +3972,8 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
                         }
                     }
                 } else {
-                    ExtractOpaqueTriangle(primitives[pi], &tri, &mat, &extraGp);
+                    ExtractOpaqueTriangle(primitives[size_t(pi) - directSegCount], &tri,
+                                          &mat, &extraGp);
                     mesh = tri->GetMesh();
                     triIdx = tri->TriIndex();
                 }
@@ -3556,9 +4056,10 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
                 FloatTexture alphaTex = nullptr;
                 Material mat = nullptr;
                 const GeometricPrimitive *extraGp = nullptr;
-                if (!ExtractAlphaTriangle(primitives[pi], &tri, &alphaTex, &mat,
-                                          &extraGp)) {
-                    ExtractOpaqueTriangle(primitives[pi], &tri, &mat, &extraGp);
+                if (!ExtractAlphaTriangle(primitives[size_t(pi) - directSegCount], &tri,
+                                          &alphaTex, &mat, &extraGp)) {
+                    ExtractOpaqueTriangle(primitives[size_t(pi) - directSegCount], &tri,
+                                          &mat, &extraGp);
                     alphaTex = nullptr;
                 }
                 const TriangleMesh *mesh = tri->GetMesh();
@@ -3629,11 +4130,68 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
             int firstCurve = int(cur.nHotCurves);
             for (int i = 0; i < nPrims; ++i) {
                 int pi = primPerm ? primPerm[primPtr[i]] : primPtr[i];
+                if (size_t(pi) < directSegCount) {
+                    size_t k = size_t(pi);
+                    size_t parentIdx = 0;
+                    int segIdx = 0;
+                    if (directCurves->uniformSplitDepth >= 0) {
+                        uint32_t uSD = uint32_t(directCurves->uniformSplitDepth);
+                        parentIdx = k >> uSD;
+                        segIdx = int(k & ((size_t(1) << uSD) - 1));
+                    } else {
+                        auto it = std::upper_bound(parentSegPrefix.begin(),
+                                                   parentSegPrefix.end(), uint32_t(k));
+                        parentIdx = size_t(it - parentSegPrefix.begin()) - 1;
+                        segIdx = int(k - size_t(parentSegPrefix[parentIdx]));
+                    }
+                    const DirectCurveParent &parent = (*directCurves)[parentIdx];
+                    const DirectCurveState &st = directCurves->states[parent.stateIdx];
+                    const int sd = int(parent.splitDepth);
+                    const int nSub = 1 << sd;
+                    const Float uMin = segIdx / Float(nSub);
+                    const Float uMax = (segIdx + 1) / Float(nSub);
+                    pstd::array<Point3f, 4> seg =
+                        (uMin == 0.f && uMax == 1.f)
+                            ? pstd::array<Point3f, 4>{parent.cpObj[0], parent.cpObj[1],
+                                                      parent.cpObj[2], parent.cpObj[3]}
+                            : CubicBezierControlPoints(
+                                  pstd::span<const Point3f>(parent.cpObj, 4), uMin, uMax);
+                    HotCurve hc{};
+                    if (st.isIdentityTransform) {
+                        for (int j = 0; j < 4; ++j) {
+                            hc.cpx[j] = seg[j].x;
+                            hc.cpy[j] = seg[j].y;
+                            hc.cpz[j] = seg[j].z;
+                        }
+                    } else {
+                        for (int j = 0; j < 4; ++j) {
+                            Point3f p = (*st.renderFromObject)(seg[j]);
+                            hc.cpx[j] = p.x;
+                            hc.cpy[j] = p.y;
+                            hc.cpz[j] = p.z;
+                        }
+                    }
+                    hc.w0 = st.uniformScale * Lerp(uMin, parent.width0, parent.width1);
+                    hc.w1 = st.uniformScale * Lerp(uMax, parent.width0, parent.width1);
+                    hc.maxWidthEps =
+                        st.uniformScale * std::max(parent.width0, parent.width1) * 0.05f;
+                    uint32_t matIdx = directStateMatIdx[parent.stateIdx];
+                    hc.primAndFlags =
+                        (matIdx & 0x7FFFFu) |
+                        (uint32_t(segIdx & 0x7Fu) << 19) |
+                        (uint32_t(sd & 7) << 26) |
+                        (!st.isIdentityTransform ? 0x20000000u : 0u) |
+                        (st.reverseOrientation ? 0x40000000u : 0u) |
+                        (parent.isCylinder ? 0x80000000u : 0u);
+                    hotCurves[cur.nHotCurves++] = hc;
+                    continue;
+                }
                 const Curve *curve = nullptr;
                 float scale = 1.f;
                 Material mat = nullptr;
                 int sd = 0, segIdx = 0;
-                ExtractEligibleCurve(primitives[pi], &curve, &scale, &mat, &sd, &segIdx);
+                ExtractEligibleCurve(primitives[size_t(pi) - directSegCount], &curve,
+                                     &scale, &mat, &sd, &segIdx);
                 const CurveCommon *common = curve->GetCommon();
                 pstd::array<Point3f, 4> seg =
                     (curve->UMin() == 0.f && curve->UMax() == 1.f)
@@ -3686,13 +4244,14 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
             int firstQuad = int(cur.nHotQuads);
             for (int i = 0; i < nPrims; ++i) {
                 int pi = primPerm ? primPerm[primPtr[i]] : primPtr[i];
+                int genIdx = int(size_t(pi) - directSegCount);
                 const BilinearPatch *blp = nullptr;
-                ExtractEligibleBLP(primitives[pi], &blp);
+                ExtractEligibleBLP(primitives[genIdx], &blp);
                 const BilinearPatchMesh *mesh = blp->GetMesh();
                 int blpIdx = blp->BlpIndex();
                 const int *v = &mesh->vertexIndices[4 * blpIdx];
                 HotQuadMeta qm;
-                const Primitive &p = primitives[pi];
+                const Primitive &p = primitives[genIdx];
                 if (const SimplePrimitive *sp = p.CastOrNullptr<SimplePrimitive>()) {
                     Material m = sp->GetMaterial();
                     std::memcpy(&qm.payload, static_cast<const void *>(&m),
@@ -3735,7 +4294,7 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
                 int pi = primPerm ? primPerm[primPtr[i]] : primPtr[i];
                 const BVHAggregate *blas = nullptr;
                 const Transform *rfo = nullptr;
-                ExtractHotInstance(primitives[pi], &blas, &rfo);
+                ExtractHotInstance(primitives[size_t(pi) - directSegCount], &blas, &rfo);
                 HotInstance hi{};
                 hi.blas = blas;
                 hi.flags = 0;
@@ -3770,19 +4329,19 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
 
         // Generic fallback leaf
         int firstPrim = int(cur.nGenericPrims);
-        for (int i = 0; i < nPrims; ++i)
-            genericPrimIndices[cur.nGenericPrims++] =
-                primPerm ? primPerm[primPtr[i]] : primPtr[i];
+        for (int i = 0; i < nPrims; ++i) {
+            int pi = primPerm ? primPerm[primPtr[i]] : primPtr[i];
+            genericPrimIndices[cur.nGenericPrims++] = int(size_t(pi) - directSegCount);
+        }
         outChild = int32_t(cur.nGenericLeaves);
         genericLeaves[cur.nGenericLeaves++] = GenericLeaf{firstPrim, nPrims};
         outType = MakeChildType(MBVH8_GENERIC_LEAF, 0);
     };
 
-    auto emitSubtree = [&](auto &self, const BVHBuildNode *n,
-                           MBVHCounts &cur) -> int32_t {
+    auto emitSubtree = [&](auto &self, uint32_t nodeIdx, MBVHCounts &cur) -> int32_t {
         int32_t myIdx = int32_t(cur.nNodes++);
-        const BVHBuildNode *children[8];
-        int nChildren = ExpandMBVHChildren(n, children);
+        uint32_t children[8];
+        int nChildren = ExpandMBVHChildren(arena, nodeIdx, children);
 
         Bounds3f cBounds[8];
         int32_t cIdx[8];
@@ -3791,14 +4350,15 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
         for (int i = 0; i < nChildren; ++i) {
             int32_t idx = 0;
             uint8_t ct = MBVH8_EMPTY;
-            if (IsMBVHLeaf(children[i])) {
+            const BVHBuildNode &cn = arena[children[i]];
+            if (cn.IsMBVHLeaf()) {
                 emitLeaf(children[i], cur, idx, ct);
             } else {
                 idx = self(self, children[i], cur);
                 ct = MakeChildType(MBVH8_INTERIOR, 0);
             }
             if (ct != MBVH8_EMPTY) {
-                cBounds[outSlot] = children[i]->bounds;
+                cBounds[outSlot] = cn.Bounds();
                 cIdx[outSlot] = idx;
                 cType[outSlot] = ct;
                 ++outSlot;
@@ -3860,38 +4420,39 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
 
     if (origNumPrims < 4096) {
         MBVHCounts total;
-        CountMBVHSubtree(root, total);
+        CountMBVHSubtree(arena, rootIdx, total);
         allocateAll(total);
         MBVHCounts cursor;
-        emitSubtree(emitSubtree, root, cursor);
+        emitSubtree(emitSubtree, rootIdx, cursor);
     } else {
         // Collect top-level MBVH8 skeleton down to depth 2..3 (parallel frontier subtrees)
         struct TopNodeSpec {
             int32_t myNodeIdx;
             int nChildren;
-            const BVHBuildNode *children[8];
+            uint32_t children[8];
             int childTopIdx[8];
             int childFrontierIdx[8];
         };
         std::vector<TopNodeSpec> topNodes;
-        std::vector<const BVHBuildNode *> frontierRoots;
+        std::vector<uint32_t> frontierRoots;
         MBVHCounts topLeafCounts;
 
         const int maxTopDepth = (origNumPrims >= 4000000) ? 3 : 2;
-        auto collectTop = [&](auto &self, const BVHBuildNode *n, int depth) -> int {
+        auto collectTop = [&](auto &self, uint32_t nodeIdx, int depth) -> int {
             int tIdx = int(topNodes.size());
             topNodes.emplace_back();
             topNodes[tIdx].myNodeIdx = int32_t(tIdx);
-            const BVHBuildNode *children[8];
-            int nChildren = ExpandMBVHChildren(n, children);
+            uint32_t children[8];
+            int nChildren = ExpandMBVHChildren(arena, nodeIdx, children);
             topNodes[tIdx].nChildren = nChildren;
             for (int i = 0; i < nChildren; ++i) {
                 topNodes[tIdx].children[i] = children[i];
                 topNodes[tIdx].childTopIdx[i] = -1;
                 topNodes[tIdx].childFrontierIdx[i] = -1;
-                if (IsMBVHLeaf(children[i])) {
-                    CountLeaf(children[i], topLeafCounts);
-                } else if (depth < maxTopDepth && GetSubtreePrims(children[i]) >= 1024) {
+                const BVHBuildNode &cn = arena[children[i]];
+                if (cn.IsMBVHLeaf()) {
+                    CountLeaf(cn, topLeafCounts);
+                } else if (depth < maxTopDepth && cn.HasAtLeast1024Prims()) {
                     int childTop = self(self, children[i], depth + 1);
                     topNodes[tIdx].childTopIdx[i] = childTop;
                 } else {
@@ -3902,18 +4463,19 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
             }
             return tIdx;
         };
-        collectTop(collectTop, root, 0);
+        collectTop(collectTop, rootIdx, 0);
 
         const size_t nFrontier = frontierRoots.size();
         std::vector<size_t> lptOrder(nFrontier);
         std::iota(lptOrder.begin(), lptOrder.end(), 0);
         std::sort(lptOrder.begin(), lptOrder.end(), [&](size_t a, size_t b) {
-            int pa = GetSubtreePrims(frontierRoots[a]);
-            int pb = GetSubtreePrims(frontierRoots[b]);
+            const BVHBuildNode &na = arena[frontierRoots[a]];
+            const BVHBuildNode &nb = arena[frontierRoots[b]];
+            int pa = na.SubtreeSizeBucket();
+            int pb = nb.SubtreeSizeBucket();
             if (pa != pb)
                 return pa > pb;
-            return frontierRoots[a]->bounds.SurfaceArea() >
-                   frontierRoots[b]->bounds.SurfaceArea();
+            return na.Bounds().SurfaceArea() > nb.Bounds().SurfaceArea();
         });
 
         // Pass 2: Parallel LPT count over frontier subtrees (1 task at a time)
@@ -3927,12 +4489,12 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
                     if (k >= nFrontier)
                         break;
                     size_t idx = lptOrder[k];
-                    CountMBVHSubtree(frontierRoots[idx], subCounts[idx]);
+                    CountMBVHSubtree(arena, frontierRoots[idx], subCounts[idx]);
                 }
             });
         } else {
             for (size_t i = 0; i < nFrontier; ++i)
-                CountMBVHSubtree(frontierRoots[i], subCounts[i]);
+                CountMBVHSubtree(arena, frontierRoots[i], subCounts[i]);
         }
 
         // Prefix sum exact offsets in spatial DFS order
@@ -3996,7 +4558,7 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
                     emitLeaf(spec.children[i], topCursor, idx, ct);
                 }
                 if (ct != MBVH8_EMPTY) {
-                    cBounds[outSlot] = spec.children[i]->bounds;
+                    cBounds[outSlot] = arena[spec.children[i]].Bounds();
                     cIdx[outSlot] = idx;
                     cType[outSlot] = ct;
                     ++outSlot;
@@ -4009,6 +4571,19 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
     hasTri8 = !tri8Verts.empty() || !tri8AlphaVerts.empty();
     hasHotCurves = !hotCurves.empty();
     hasCachedNullMaterial = true;
+    rootIsLeafOnly = false;
+    if (mbvhNodes.size() == 1) {
+        const MBVH8Node &r0 = mbvhNodes[0];
+        bool allLeaves = true;
+        for (int i = 0; i < 8; ++i) {
+            if ((r0.validMask & (1u << i)) &&
+                (r0.childType[i] & 0x0Fu) == MBVH8_INTERIOR) {
+                allLeaves = false;
+                break;
+            }
+        }
+        rootIsLeafOnly = allLeaves;
+    }
     if (hotCurves.empty())
         std::vector<Material>().swap(curveMaterials);
 
@@ -4053,8 +4628,10 @@ void BVHAggregate::buildMBVH8(BVHBuildNode *root, size_t origNumPrims,
     }
 }
 #else
-void BVHAggregate::buildMBVH8(BVHBuildNode *, size_t, const int32_t *,
-                              pstd::span<const CompactTriRun>) {}
+void BVHAggregate::buildMBVH8(BVHBuildArena &, uint32_t, size_t, const int32_t *,
+                              pstd::span<const CompactTriRun>, const DirectCurveBatch *,
+                              size_t, pstd::span<const uint32_t>,
+                              pstd::span<const uint32_t>) {}
 #endif
 
 #ifdef PBRT_BVH_MBVH8
@@ -4191,10 +4768,691 @@ PBRT_MBVH8_TARGET bool BVHAggregate::testLeafAnyMBVH8(
     return false;
 }
 
-PBRT_MBVH8_TARGET pstd::optional<ShapeIntersection> BVHAggregate::intersectMBVH8(
-    const Ray &ray, Float tMax) const {
-    if (mbvhNodes.empty())
+enum : uint8_t {
+    MBVH8_HIT_NONE      = 0,
+    MBVH8_HIT_TRI       = 1,
+    MBVH8_HIT_TRI_ALPHA = 2,
+    MBVH8_HIT_CURVE     = 3,
+    MBVH8_HIT_BLP       = 4,
+    MBVH8_HIT_GENERIC   = 5,
+};
+
+// Trivially copyable compact raw-hit result carried across TLAS->BLAS recursion
+// (defers SurfaceInteraction & instance transforms until final top-level winner is known)
+struct MBVH8RawHit {
+    static constexpr int kMaxInstDepth = 4;
+
+    const BVHAggregate *owner;
+    float t;
+    uint8_t kind;
+    uint8_t instDepth;
+    uint16_t _pad;
+    float hitRayO[3];
+    float hitRayD[3];
+    const HotInstance *instChain[kMaxInstDepth];
+
+    union {
+        struct {
+            float b0, b1, b2, t;
+            int32_t blockIdx;
+            int32_t lane;
+            const Tri8HitMeta *alphaMeta;
+        } tri;
+#ifndef PBRT_CONSERVATIVE_FP
+        struct {
+            int32_t curveIdx;
+            uint32_t primAndFlags;
+            float tHit;
+            float segS;
+            float hitWidth;
+            float ptCurveDist2;
+            float pc[3];
+            float dpcdw[3];
+            float ex[3];
+            float ey[3];
+            float ez[3];
+        } curve;
+#endif
+        struct {
+            float u, v, t;
+            int32_t quadIdx;
+        } blp;
+    } u;
+};
+static_assert(std::is_trivially_copyable_v<MBVH8RawHit>,
+              "MBVH8RawHit must be trivially copyable");
+static_assert(std::is_trivially_default_constructible_v<MBVH8RawHit>,
+              "MBVH8RawHit must be trivially default-constructible");
+
+#ifndef PBRT_CONSERVATIVE_FP
+static inline void StoreHotCurveRawHit(MBVH8RawHit &hit, const BVHAggregate *owner,
+                                       int curveIdx, float curTMax,
+                                       const HotCurveHit &ch) {
+    hit.owner = owner;
+    hit.t = curTMax;
+    hit.kind = MBVH8_HIT_CURVE;
+    hit.instDepth = 0;
+    hit.u.curve.curveIdx = curveIdx;
+    hit.u.curve.primAndFlags = ch.primAndFlags;
+    hit.u.curve.tHit = ch.tHit;
+    hit.u.curve.segS = ch.segS;
+    hit.u.curve.hitWidth = ch.hitWidth;
+    hit.u.curve.ptCurveDist2 = ch.ptCurveDist2;
+    hit.u.curve.pc[0] = ch.pc.x;
+    hit.u.curve.pc[1] = ch.pc.y;
+    hit.u.curve.pc[2] = ch.pc.z;
+    hit.u.curve.dpcdw[0] = ch.dpcdw.x;
+    hit.u.curve.dpcdw[1] = ch.dpcdw.y;
+    hit.u.curve.dpcdw[2] = ch.dpcdw.z;
+    hit.u.curve.ex[0] = ch.ex.x;
+    hit.u.curve.ex[1] = ch.ex.y;
+    hit.u.curve.ex[2] = ch.ex.z;
+    hit.u.curve.ey[0] = ch.ey.x;
+    hit.u.curve.ey[1] = ch.ey.y;
+    hit.u.curve.ey[2] = ch.ey.z;
+    hit.u.curve.ez[0] = ch.ez.x;
+    hit.u.curve.ez[1] = ch.ez.y;
+    hit.u.curve.ez[2] = ch.ez.z;
+}
+#endif
+
+[[gnu::noinline]] pstd::optional<ShapeIntersection> BVHAggregate::materializeMBVH8Hit(
+    const Ray &topRay, const MBVH8RawHit &hit,
+    pstd::optional<ShapeIntersection> &genericSi) {
+    if (hit.kind == MBVH8_HIT_NONE)
         return {};
+
+    Ray localRay = (hit.instDepth == 0)
+                       ? topRay
+                       : Ray(Point3f(hit.hitRayO[0], hit.hitRayO[1], hit.hitRayO[2]),
+                             Vector3f(hit.hitRayD[0], hit.hitRayD[1], hit.hitRayD[2]),
+                             topRay.time, topRay.medium);
+
+    const BVHAggregate *owner = hit.owner;
+    ShapeIntersection si;
+
+    if (hit.kind == MBVH8_HIT_TRI) {
+        TriangleIntersection ti{hit.u.tri.b0, hit.u.tri.b1, hit.u.tri.b2, hit.u.tri.t};
+        uint32_t metaIdx =
+            owner->tri8BlockMetaBase[hit.u.tri.blockIdx] + uint32_t(hit.u.tri.lane);
+        if (!owner->tri8Groups.empty()) {
+            uint32_t packed = owner->tri8TriIndices[metaIdx];
+            const Tri8Group &g = owner->tri8Groups[packed >> 28];
+            SurfaceInteraction intr = Triangle::InteractionFromIntersection(
+                g.mesh, int(packed & 0x0FFFFFFFu), ti, localRay.time, -localRay.d);
+            intr.SetIntersectionProperties(g.material, nullptr, nullptr, localRay.medium);
+            si = ShapeIntersection{intr, ti.t};
+        } else {
+            const Tri8HitMeta &meta = owner->tri8HitMeta[metaIdx];
+            const TriangleMesh *mesh =
+                Triangle::GetMeshByIndex(int(meta.meshIndexAndFlags & 0x7FFFFFFFu));
+            SurfaceInteraction intr = Triangle::InteractionFromIntersection(
+                mesh, meta.triIndex, ti, localRay.time, -localRay.d);
+            if (meta.meshIndexAndFlags & 0x80000000u) [[unlikely]] {
+                const GeometricPrimitive *gp = meta.GetExtraGP();
+                intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
+                                               &gp->GetMediumInterface(),
+                                               localRay.medium);
+            } else {
+                intr.SetIntersectionProperties(meta.GetMaterial(), nullptr, nullptr,
+                                               localRay.medium);
+            }
+            si = ShapeIntersection{intr, ti.t};
+        }
+    } else if (hit.kind == MBVH8_HIT_TRI_ALPHA) {
+        TriangleIntersection ti{hit.u.tri.b0, hit.u.tri.b1, hit.u.tri.b2, hit.u.tri.t};
+        const Tri8HitMeta &meta = *hit.u.tri.alphaMeta;
+        const TriangleMesh *mesh =
+            Triangle::GetMeshByIndex(int(meta.meshIndexAndFlags & 0x7FFFFFFFu));
+        SurfaceInteraction intr = Triangle::InteractionFromIntersection(
+            mesh, meta.triIndex, ti, localRay.time, -localRay.d);
+        if (meta.meshIndexAndFlags & 0x80000000u) [[unlikely]] {
+            const GeometricPrimitive *gp = meta.GetExtraGP();
+            intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
+                                           &gp->GetMediumInterface(), localRay.medium);
+        } else {
+            intr.SetIntersectionProperties(meta.GetMaterial(), nullptr, nullptr,
+                                           localRay.medium);
+        }
+        si = ShapeIntersection{intr, ti.t};
+    }
+#ifndef PBRT_CONSERVATIVE_FP
+    else if (hit.kind == MBVH8_HIT_CURVE) {
+        const auto &c = hit.u.curve;
+        const HotCurve &hc = owner->hotCurves[c.curveIdx];
+        uint32_t meta = hc.primAndFlags;
+        bool isCyl = (meta & 0x80000000u) != 0;
+        bool revOrient = (meta & 0x40000000u) != 0;
+        bool hasXform = (meta & 0x20000000u) != 0;
+        int sd = int((meta >> 26) & 7u);
+        int segIdx = int((meta >> 19) & 0x7Fu);
+        uint32_t matIdx = meta & 0x7FFFFu;
+        Material mat = owner->curveMaterials[matIdx];
+
+        int nSub = 1 << sd;
+        Float invNSub = Float(1) / Float(nSub);
+        Float uMin = Float(segIdx) * invNSub;
+        Float uMax = Float(segIdx + 1) * invNSub;
+        Float u = Clamp(Lerp(c.segS, uMin, uMax), uMin, uMax);
+        Float ptCurveDist = std::sqrt(c.ptCurveDist2);
+        Float edgeFunc = c.dpcdw[0] * -c.pc[1] + c.pc[0] * c.dpcdw[1];
+        Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / c.hitWidth
+                                 : 0.5f - ptCurveDist / c.hitWidth;
+
+        Point3f segCp[4] = {
+            Point3f(hc.cpx[0], hc.cpy[0], hc.cpz[0]),
+            Point3f(hc.cpx[1], hc.cpy[1], hc.cpz[1]),
+            Point3f(hc.cpx[2], hc.cpy[2], hc.cpz[2]),
+            Point3f(hc.cpx[3], hc.cpy[3], hc.cpz[3]),
+        };
+        Vector3f dpdu;
+        EvaluateCubicBezier(pstd::MakeConstSpan(segCp), c.segS, &dpdu);
+        dpdu *= Float(nSub);
+        DCHECK_NE(Vector3f(0, 0, 0), dpdu);
+
+        Vector3f ex(c.ex[0], c.ex[1], c.ex[2]);
+        Vector3f ey(c.ey[0], c.ey[1], c.ey[2]);
+        Vector3f ez(c.ez[0], c.ez[1], c.ez[2]);
+        Vector3f dpduPlane(Dot(ex, dpdu), Dot(ey, dpdu), Dot(ez, dpdu));
+        Vector3f dpdvPlane =
+            Normalize(Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * c.hitWidth;
+        if (isCyl) {
+            Float rad = Radians(Lerp(v, Float(-90), Float(90)));
+            Vector3f axis = Normalize(dpduPlane);
+            dpdvPlane =
+                dpdvPlane * std::cos(rad) + Cross(axis, dpdvPlane) * std::sin(rad);
+        }
+        Vector3f dpdv = ex * dpdvPlane.x + ey * dpdvPlane.y + ez * dpdvPlane.z;
+
+        Point3f pHit = localRay(c.tHit);
+        Vector3f pError(c.hitWidth, c.hitWidth, c.hitWidth);
+        if (hasXform)
+            pError += gamma(3) * Abs(Vector3f(pHit));
+        Point3fi pi(pHit, pError);
+        SurfaceInteraction intr(pi, {u, v}, -ez, dpdu, dpdv, Normal3f(), Normal3f(),
+                                localRay.time, revOrient);
+        intr.SetIntersectionProperties(mat, nullptr, nullptr, localRay.medium);
+        si = ShapeIntersection{intr, c.tHit};
+    }
+#endif
+    else if (hit.kind == MBVH8_HIT_BLP) {
+        const HotQuad &q = owner->hotQuads[hit.u.blp.quadIdx];
+        SurfaceInteraction intr = BilinearPatch::InteractionFromIntersection(
+            q.mesh, q.blpIndex, Point2f(hit.u.blp.u, hit.u.blp.v), localRay.time,
+            -localRay.d);
+        const HotQuadMeta &qm = owner->hotQuadMeta[hit.u.blp.quadIdx];
+        if (qm.hasExtra) {
+            const GeometricPrimitive *gp = qm.GetExtraGP();
+            intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
+                                           &gp->GetMediumInterface(), localRay.medium);
+        } else {
+            intr.SetIntersectionProperties(qm.GetMaterial(), nullptr, nullptr,
+                                           localRay.medium);
+        }
+        si = ShapeIntersection{intr, hit.u.blp.t};
+    } else {
+        si = *genericSi;
+    }
+
+    for (int i = 0; i < int(hit.instDepth); ++i)
+        TransformHotInstanceSI(*hit.instChain[i], si.intr);
+    return si;
+}
+
+// Outlined uncommon-leaf dispatcher (keeps main traversal loop tiny and low-spill!)
+PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH8(
+    int32_t idx, uint8_t packedType, const Ray &ray, float &curTMax,
+    const RayTriPrecomp &triPrecomp, MBVH8RawHit &hit,
+    pstd::optional<ShapeIntersection> *genericSi) const {
+    uint8_t tag = packedType & 0x0Fu;
+    bool hitAny = false;
+
+    if (tag == MBVH8_TRI8_MULTI) {
+        const Tri8MultiLeaf &ml = tri8MultiLeaves[idx];
+        for (int b = 0; b < ml.numBlocks; ++b) {
+            if (b + 1 < ml.numBlocks) {
+                const char *np =
+                    reinterpret_cast<const char *>(&tri8Verts[ml.firstBlock + b + 1]);
+                __builtin_prefetch(np, 0, 2);
+                __builtin_prefetch(np + 64, 0, 2);
+                __builtin_prefetch(np + 128, 0, 2);
+                __builtin_prefetch(np + 192, 0, 2);
+                __builtin_prefetch(np + 256, 0, 2);
+            }
+            int cnt = (b + 1 == ml.numBlocks) ? int(ml.lastBlockCount) : 8;
+            TriangleIntersection ti;
+            int lane = -1;
+            if (IntersectTri8Closest(tri8Verts[ml.firstBlock + b], cnt, ray, triPrecomp,
+                                     curTMax, ti, lane)) {
+                hit.owner = this;
+                hit.t = curTMax;
+                hit.kind = MBVH8_HIT_TRI;
+                hit.instDepth = 0;
+                hit.u.tri.b0 = ti.b0;
+                hit.u.tri.b1 = ti.b1;
+                hit.u.tri.b2 = ti.b2;
+                hit.u.tri.t = ti.t;
+                hit.u.tri.blockIdx = ml.firstBlock + b;
+                hit.u.tri.lane = lane;
+                hitAny = true;
+            }
+        }
+    } else if (tag == MBVH8_TRI8_ALPHA_MULTI) {
+        const Tri8AlphaMultiLeaf &ml = tri8AlphaMultiLeaves[idx];
+        for (int b = 0; b < ml.numBlocks; ++b) {
+            int cnt = (b + 1 == ml.numBlocks) ? int(ml.lastBlockCount) : 8;
+            TriangleIntersection ti;
+            const Tri8HitMeta *alphaMeta = nullptr;
+            if (IntersectTri8AlphaClosest(tri8AlphaVerts[ml.firstBlock + b],
+                                          tri8AlphaMeta[ml.firstBlock + b], cnt, ray,
+                                          triPrecomp, curTMax, ti, alphaMeta)) {
+                hit.owner = this;
+                hit.t = curTMax;
+                hit.kind = MBVH8_HIT_TRI_ALPHA;
+                hit.instDepth = 0;
+                hit.u.tri.b0 = ti.b0;
+                hit.u.tri.b1 = ti.b1;
+                hit.u.tri.b2 = ti.b2;
+                hit.u.tri.t = ti.t;
+                hit.u.tri.alphaMeta = alphaMeta;
+                hitAny = true;
+            }
+        }
+    }
+#ifndef PBRT_CONSERVATIVE_FP
+    else if (tag == MBVH8_CURVE_LEAF) {
+        float rayLen = Length(ray.d);
+        float invRayLen = 1.f / rayLen;
+        Vector3f rayEz = ray.d * invRayLen;
+        int cnt = packedType >> 4;
+        int first = idx;
+        if (cnt == 0) {
+            const HotCurveMultiLeaf &cl = hotCurveMultiLeaves[idx];
+            first = cl.firstCurve;
+            cnt = cl.numCurves;
+        }
+        HotCurveHit ch;
+        for (int i = 0; i < cnt; ++i) {
+            if (IntersectHotCurve(hotCurves[first + i], ray, rayLen, invRayLen, rayEz,
+                                  curTMax, &ch)) {
+                StoreHotCurveRawHit(hit, this, first + i, curTMax, ch);
+                hitAny = true;
+            }
+        }
+    }
+#endif
+    else if (tag == MBVH8_BLP_LEAF) {
+        int cnt = packedType >> 4;
+        int first = idx;
+        if (cnt == 0) {
+            const HotQuadMultiLeaf &ql = hotQuadMultiLeaves[idx];
+            first = ql.firstQuad;
+            cnt = ql.numQuads;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            const HotQuad &q = hotQuads[first + i];
+            if (auto blpIsect = IntersectBilinearPatch(ray, curTMax, q.p00, q.p10, q.p01,
+                                                       q.p11)) {
+                curTMax = blpIsect->t;
+                hit.owner = this;
+                hit.t = blpIsect->t;
+                hit.kind = MBVH8_HIT_BLP;
+                hit.instDepth = 0;
+                hit.u.blp.u = blpIsect->uv.x;
+                hit.u.blp.v = blpIsect->uv.y;
+                hit.u.blp.t = blpIsect->t;
+                hit.u.blp.quadIdx = first + i;
+                hitAny = true;
+            }
+        }
+    } else if (tag == MBVH8_INSTANCE_LEAF) {
+        int cnt = packedType >> 4;
+        int first = idx;
+        if (cnt == 0) {
+            const HotInstanceMultiLeaf &il = hotInstanceMultiLeaves[idx];
+            first = il.firstInstance;
+            cnt = il.numInstances;
+        }
+        for (int i = 0; i < cnt; ++i) {
+            const HotInstance &inst = hotInstances[first + i];
+            float tMaxObj = curTMax;
+            Ray objRay = TransformHotInstanceRay(inst, ray, tMaxObj);
+            if (tMaxObj <= 0.f)
+                continue;
+            MBVH8RawHit subHit;
+            subHit.kind = MBVH8_HIT_NONE;
+            bool blasHit =
+                inst.blas->rootIsLeafOnly
+                    ? inst.blas->intersectMBVH8LeafOnlyRoot(objRay, tMaxObj, subHit,
+                                                            genericSi)
+                    : inst.blas->intersectMBVH8Raw(objRay, tMaxObj, subHit, genericSi);
+            if (blasHit) {
+                if (subHit.instDepth == 0) {
+                    subHit.hitRayO[0] = objRay.o.x;
+                    subHit.hitRayO[1] = objRay.o.y;
+                    subHit.hitRayO[2] = objRay.o.z;
+                    subHit.hitRayD[0] = objRay.d.x;
+                    subHit.hitRayD[1] = objRay.d.y;
+                    subHit.hitRayD[2] = objRay.d.z;
+                }
+                if (subHit.instDepth < MBVH8RawHit::kMaxInstDepth) [[likely]] {
+                    subHit.instChain[subHit.instDepth++] = &inst;
+                } else {
+                    *genericSi = materializeMBVH8Hit(objRay, subHit, *genericSi);
+                    TransformHotInstanceSI(inst, (*genericSi)->intr);
+                    subHit.owner = this;
+                    subHit.kind = MBVH8_HIT_GENERIC;
+                    subHit.instDepth = 0;
+                }
+                hit = subHit;
+                curTMax = subHit.t;
+                hitAny = true;
+            }
+        }
+    } else if (tag == MBVH8_GENERIC_LEAF) {
+        const GenericLeaf &gl = genericLeaves[idx];
+        for (int i = 0; i < gl.numPrims; ++i) {
+            int pi = genericPrimIndices[gl.firstPrim + i];
+            pstd::optional<ShapeIntersection> primSi =
+                primitives[pi].Intersect(ray, curTMax);
+            if (primSi) {
+                *genericSi = primSi;
+                curTMax = primSi->tHit;
+                hit.owner = this;
+                hit.t = primSi->tHit;
+                hit.kind = MBVH8_HIT_GENERIC;
+                hit.instDepth = 0;
+                hitAny = true;
+            }
+        }
+    }
+    return hitAny;
+}
+
+// Stackless closest-hit fast path when wide root contains only leaf children
+// (preserves exact conservative quantized slab bounds & closest-first tie order)
+PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8LeafOnlyRoot(
+    const Ray &ray, Float tMax, MBVH8RawHit &hit,
+    pstd::optional<ShapeIntersection> *genericSi) const {
+    const MBVH8Node *node = &mbvhNodes[0];
+    const char *nb = reinterpret_cast<const char *>(node);
+
+    Vector3f invDir(1.f / ray.d.x, 1.f / ray.d.y, 1.f / ray.d.z);
+    int dirIsNeg[3] = {int(invDir.x < 0), int(invDir.y < 0), int(invDir.z < 0)};
+
+    constexpr ptrdiff_t kQMinOff = ptrdiff_t(offsetof(MBVH8Node, qMin));
+    constexpr ptrdiff_t kQMaxOff = ptrdiff_t(offsetof(MBVH8Node, qMax));
+    const ptrdiff_t nxOff = dirIsNeg[0] ? (kQMaxOff + 0) : (kQMinOff + 0);
+    const ptrdiff_t fxOff = dirIsNeg[0] ? (kQMinOff + 0) : (kQMaxOff + 0);
+    const ptrdiff_t nyOff = dirIsNeg[1] ? (kQMaxOff + 8) : (kQMinOff + 8);
+    const ptrdiff_t fyOff = dirIsNeg[1] ? (kQMinOff + 8) : (kQMaxOff + 8);
+    const ptrdiff_t nzOff = dirIsNeg[2] ? (kQMaxOff + 16) : (kQMinOff + 16);
+    const ptrdiff_t fzOff = dirIsNeg[2] ? (kQMinOff + 16) : (kQMaxOff + 16);
+
+    const __m256 vZero = _mm256_setzero_ps();
+    const __m256 vPad = _mm256_set1_ps(1.f + 2.f * gamma(3));
+    float curTMax = tMax;
+    __m256 tMinV;
+    uint32_t hitMask;
+#ifndef PBRT_CONSERVATIVE_FP
+    const bool useFastQuantSlab = std::abs(invDir.x) < 1e18f &&
+                                  std::abs(invDir.y) < 1e18f &&
+                                  std::abs(invDir.z) < 1e18f;
+    if (useFastQuantSlab) [[likely]] {
+        __m128 vRayO128 = _mm_setr_ps(ray.o.x, ray.o.y, ray.o.z, 0.f);
+        __m128 vInv128 = _mm_setr_ps(invDir.x, invDir.y, invDir.z, 0.f);
+        __m128 vInvScl128 = _mm_setr_ps(0.f, invDir.x, invDir.y, invDir.z);
+        __m128 vO = _mm_load_ps(node->origin);
+        __m128 vS = _mm_loadu_ps(&node->origin[2]);
+        __m128 vTOrg = _mm_mul_ps(_mm_sub_ps(vO, vRayO128), vInv128);
+        __m128 vTScl = _mm_mul_ps(vS, vInvScl128);
+
+        __m256 vTOrgX = _mm256_broadcastss_ps(vTOrg);
+        __m256 vTSclX = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTScl, vTScl, _MM_SHUFFLE(1, 1, 1, 1)));
+        __m256 t0x = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + nxOff)), vTSclX, vTOrgX);
+        __m256 t1x = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + fxOff)), vTSclX, vTOrgX);
+        tMinV = _mm256_max_ps(t0x, vZero);
+        __m256 tMaxV = t1x;
+
+        __m256 vTOrgY = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTOrg, vTOrg, _MM_SHUFFLE(1, 1, 1, 1)));
+        __m256 vTSclY = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTScl, vTScl, _MM_SHUFFLE(2, 2, 2, 2)));
+        __m256 t0y = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + nyOff)), vTSclY, vTOrgY);
+        __m256 t1y = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + fyOff)), vTSclY, vTOrgY);
+        tMinV = _mm256_max_ps(t0y, tMinV);
+        tMaxV = _mm256_min_ps(t1y, tMaxV);
+
+        __m256 vTOrgZ = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTOrg, vTOrg, _MM_SHUFFLE(2, 2, 2, 2)));
+        __m256 vTSclZ = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTScl, vTScl, _MM_SHUFFLE(3, 3, 3, 3)));
+        __m256 t0z = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + nzOff)), vTSclZ, vTOrgZ);
+        __m256 t1z = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + fzOff)), vTSclZ, vTOrgZ);
+        tMinV = _mm256_max_ps(t0z, tMinV);
+        tMaxV = _mm256_min_ps(t1z, tMaxV);
+
+        __m256 vCurTMax = _mm256_set1_ps(curTMax);
+        tMaxV = _mm256_min_ps(vCurTMax, _mm256_mul_ps(tMaxV, vPad));
+        hitMask =
+            uint32_t(_mm256_movemask_ps(_mm256_cmp_ps(tMinV, tMaxV, _CMP_LE_OQ))) &
+            uint32_t(node->validMask);
+    } else {
+        const ptrdiff_t nearOff[3] = {nxOff, nyOff, nzOff};
+        const ptrdiff_t farOff[3] = {fxOff, fyOff, fzOff};
+        alignas(32) float slowTMins[8];
+        hitMask = EvalMBVH8NodeSlow(node, ray, invDir, nearOff, farOff, curTMax,
+                                    slowTMins);
+        tMinV = _mm256_load_ps(slowTMins);
+    }
+#else
+    __m256 vOrgX = _mm256_set1_ps(ray.o.x);
+    __m256 vOrgY = _mm256_set1_ps(ray.o.y);
+    __m256 vOrgZ = _mm256_set1_ps(ray.o.z);
+    __m256 vInvX = _mm256_set1_ps(invDir.x);
+    __m256 vInvY = _mm256_set1_ps(invDir.y);
+    __m256 vInvZ = _mm256_set1_ps(invDir.z);
+    __m256 vInf = _mm256_set1_ps(Infinity);
+    __m256 vOrigX = _mm256_set1_ps(node->origin[0]);
+    __m256 vSclX = _mm256_set1_ps(node->scale[0]);
+    __m256 vOrigY = _mm256_set1_ps(node->origin[1]);
+    __m256 vSclY = _mm256_set1_ps(node->scale[1]);
+    __m256 vOrigZ = _mm256_set1_ps(node->origin[2]);
+    __m256 vSclZ = _mm256_set1_ps(node->scale[2]);
+    __m256 t0x = _mm256_mul_ps(
+        _mm256_sub_ps(
+            _mm256_add_ps(vOrigX,
+                          _mm256_mul_ps(
+                              LoadQ8(reinterpret_cast<const uint8_t *>(nb + nxOff)),
+                              vSclX)),
+            vOrgX),
+        vInvX);
+    __m256 t1x = _mm256_mul_ps(
+        _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_add_ps(vOrigX,
+                              _mm256_mul_ps(
+                                  LoadQ8(reinterpret_cast<const uint8_t *>(nb + fxOff)),
+                                  vSclX)),
+                vOrgX),
+            vInvX),
+        vPad);
+    __m256 t0y = _mm256_mul_ps(
+        _mm256_sub_ps(
+            _mm256_add_ps(vOrigY,
+                          _mm256_mul_ps(
+                              LoadQ8(reinterpret_cast<const uint8_t *>(nb + nyOff)),
+                              vSclY)),
+            vOrgY),
+        vInvY);
+    __m256 t1y = _mm256_mul_ps(
+        _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_add_ps(vOrigY,
+                              _mm256_mul_ps(
+                                  LoadQ8(reinterpret_cast<const uint8_t *>(nb + fyOff)),
+                                  vSclY)),
+                vOrgY),
+            vInvY),
+        vPad);
+    __m256 t0z = _mm256_mul_ps(
+        _mm256_sub_ps(
+            _mm256_add_ps(vOrigZ,
+                          _mm256_mul_ps(
+                              LoadQ8(reinterpret_cast<const uint8_t *>(nb + nzOff)),
+                              vSclZ)),
+            vOrgZ),
+        vInvZ);
+    __m256 t1z = _mm256_mul_ps(
+        _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_add_ps(vOrigZ,
+                              _mm256_mul_ps(
+                                  LoadQ8(reinterpret_cast<const uint8_t *>(nb + fzOff)),
+                                  vSclZ)),
+                vOrgZ),
+            vInvZ),
+        vPad);
+    tMinV = _mm256_max_ps(t0z, _mm256_max_ps(t0y, _mm256_max_ps(t0x, vZero)));
+    __m256 tMaxV = _mm256_min_ps(t1z, _mm256_min_ps(t1y, _mm256_min_ps(t1x, vInf)));
+    __m256 vCurTMax = _mm256_set1_ps(curTMax);
+    __m256 hitV = _mm256_and_ps(_mm256_cmp_ps(tMinV, tMaxV, _CMP_LE_OQ),
+                                _mm256_cmp_ps(tMinV, vCurTMax, _CMP_LT_OQ));
+    hitMask = uint32_t(_mm256_movemask_ps(hitV)) & uint32_t(node->validMask);
+#endif
+
+    bvhNodesVisited += 1;
+    if (!hitMask)
+        return false;
+
+    RayTriPrecomp triPrecomp;
+    if (hasTri8)
+        triPrecomp = MakeRayTriPrecomp(ray);
+
+    auto testLeaf = [&](int lane) {
+        int32_t cIdx = node->child[lane];
+        uint8_t cType = node->childType[lane];
+        uint8_t tag = cType & 0x0Fu;
+        if (tag == MBVH8_TRI8_SINGLE || tag == MBVH8_TRI8_ALPHA) {
+            int cnt = cType >> 4;
+            const Tri8Verts &blk = (tag == MBVH8_TRI8_SINGLE) ? tri8Verts[cIdx]
+                                                              : tri8AlphaVerts[cIdx];
+            uint32_t validMask = (1u << cnt) - 1u;
+            __m256 e0, e1, e2;
+            ComputeTri8Edges(blk, triPrecomp, e0, e1, e2);
+            __m256 minE = _mm256_min_ps(e0, _mm256_min_ps(e1, e2));
+            __m256 maxE = _mm256_max_ps(e0, _mm256_max_ps(e1, e2));
+            __m256 candV = _mm256_or_ps(_mm256_cmp_ps(minE, vZero, _CMP_GE_OQ),
+                                        _mm256_cmp_ps(maxE, vZero, _CMP_LE_OQ));
+            uint32_t candMask = uint32_t(_mm256_movemask_ps(candV)) & validMask;
+            if (candMask) [[unlikely]] {
+                TriangleIntersection ti;
+                if (tag == MBVH8_TRI8_SINGLE) {
+                    int hitLane = -1;
+                    if (IntersectTri8ClosestHitTail(blk, candMask, e0, e1, e2, ray,
+                                                    triPrecomp, curTMax, ti, hitLane)) {
+                        hit.owner = this;
+                        hit.t = curTMax;
+                        hit.kind = MBVH8_HIT_TRI;
+                        hit.instDepth = 0;
+                        hit.u.tri.b0 = ti.b0;
+                        hit.u.tri.b1 = ti.b1;
+                        hit.u.tri.b2 = ti.b2;
+                        hit.u.tri.t = ti.t;
+                        hit.u.tri.blockIdx = cIdx;
+                        hit.u.tri.lane = hitLane;
+                    }
+                } else {
+                    const Tri8HitMeta *alphaMeta = nullptr;
+                    if (IntersectTri8AlphaClosestHitTail(blk, tri8AlphaMeta[cIdx],
+                                                         candMask, e0, e1, e2, ray,
+                                                         triPrecomp, curTMax, ti,
+                                                         alphaMeta)) {
+                        hit.owner = this;
+                        hit.t = curTMax;
+                        hit.kind = MBVH8_HIT_TRI_ALPHA;
+                        hit.instDepth = 0;
+                        hit.u.tri.b0 = ti.b0;
+                        hit.u.tri.b1 = ti.b1;
+                        hit.u.tri.b2 = ti.b2;
+                        hit.u.tri.t = ti.t;
+                        hit.u.tri.alphaMeta = alphaMeta;
+                    }
+                }
+            }
+        } else {
+            intersectExtendedLeafMBVH8(cIdx, cType, ray, curTMax, triPrecomp, hit,
+                                       genericSi);
+        }
+    };
+
+    int i0 = __builtin_ctz(hitMask);
+    hitMask &= hitMask - 1;
+    if (!hitMask) {
+        testLeaf(i0);
+        return hit.kind != MBVH8_HIT_NONE;
+    }
+
+    alignas(32) float tMins[8];
+    _mm256_store_ps(tMins, tMinV);
+
+    int i1 = __builtin_ctz(hitMask);
+    hitMask &= hitMask - 1;
+    if (!hitMask) {
+        if (tMins[i0] <= tMins[i1]) {
+            testLeaf(i0);
+            if (tMins[i1] < curTMax)
+                testLeaf(i1);
+        } else {
+            testLeaf(i1);
+            if (tMins[i0] < curTMax)
+                testLeaf(i0);
+        }
+        return hit.kind != MBVH8_HIT_NONE;
+    }
+
+    struct Cand {
+        int lane;
+        float tMin;
+    };
+    Cand cands[8];
+    int nCand = 0;
+    cands[nCand++] = {i0, tMins[i0]};
+    cands[nCand++] = {i1, tMins[i1]};
+    while (hitMask) {
+        int lane = __builtin_ctz(hitMask);
+        hitMask &= hitMask - 1;
+        cands[nCand++] = {lane, tMins[lane]};
+    }
+    for (int a = 1; a < nCand; ++a) {
+        Cand key = cands[a];
+        int b = a - 1;
+        while (b >= 0 && cands[b].tMin < key.tMin) {
+            cands[b + 1] = cands[b];
+            --b;
+        }
+        cands[b + 1] = key;
+    }
+    testLeaf(cands[nCand - 1].lane);
+    for (int k = nCand - 2; k >= 0; --k) {
+        if (cands[k].tMin < curTMax)
+            testLeaf(cands[k].lane);
+    }
+    return hit.kind != MBVH8_HIT_NONE;
+}
+
+// Compact raw closest-hit traversal loop (zero ShapeIntersection, shared Tri8/Alpha edges,
+// outlined uncommon leaves & post-hit materialization)
+PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
+    const Ray &ray, Float tMax, MBVH8RawHit &hit,
+    pstd::optional<ShapeIntersection> *genericSi) const {
     static_assert(offsetof(MBVH8Node, origin) == 0 && offsetof(MBVH8Node, scale) == 12,
                   "MBVH8Node origin/scale layout required for 128-bit SSE load");
 
@@ -4251,29 +5509,6 @@ PBRT_MBVH8_TARGET pstd::optional<ShapeIntersection> BVHAggregate::intersectMBVH8
     StackItem stack[256];
     int sp = 0;
 
-    enum : uint8_t {
-        HIT_NONE = 0,
-        HIT_TRI = 1,
-        HIT_TRI_ALPHA = 2,
-        HIT_CURVE = 3,
-        HIT_BLP = 4,
-        HIT_INSTANCE = 5,
-        HIT_GENERIC = 6,
-    };
-
-    pstd::optional<ShapeIntersection> bestGenericSi;
-    TriangleIntersection bestTriTi{};
-    int bestTriBlockIdx = -1;
-    int bestTriLane = -1;
-    const Tri8HitMeta *bestAlphaMeta = nullptr;
-#ifndef PBRT_CONSERVATIVE_FP
-    HotCurveHit bestCurveHit{};
-    int bestCurveIdx = -1;
-#endif
-    BilinearIntersection bestBlpIsect{};
-    int bestQuadIdx = -1;
-    int bestInstIdx = -1;
-    uint8_t bestHitKind = HIT_NONE;
     float curTMax = tMax;
     int nodesVisited = 0;
 
@@ -4479,52 +5714,52 @@ PBRT_MBVH8_TARGET pstd::optional<ShapeIntersection> BVHAggregate::intersectMBVH8
             if (sp > 0)
                 prefetchChildMBVH8(stack[sp - 1].index, stack[sp - 1].type);
 
-            if (curTag == MBVH8_TRI8_SINGLE) {
+            if (curTag == MBVH8_TRI8_SINGLE || curTag == MBVH8_TRI8_ALPHA) {
                 int cnt = curType >> 4;
-                int lane = -1;
-                if (IntersectTri8Closest(tri8Verts[curIdx], cnt, ray, triPrecomp, curTMax,
-                                         bestTriTi, lane)) {
-                    bestTriBlockIdx = curIdx;
-                    bestTriLane = lane;
-                    bestHitKind = HIT_TRI;
-                }
-            } else if (curTag == MBVH8_TRI8_MULTI) {
-                const Tri8MultiLeaf &ml = tri8MultiLeaves[curIdx];
-                for (int b = 0; b < ml.numBlocks; ++b) {
-                    if (b + 1 < ml.numBlocks) {
-                        const char *np =
-                            reinterpret_cast<const char *>(&tri8Verts[ml.firstBlock + b + 1]);
-                        __builtin_prefetch(np, 0, 2);
-                        __builtin_prefetch(np + 64, 0, 2);
-                        __builtin_prefetch(np + 128, 0, 2);
-                        __builtin_prefetch(np + 192, 0, 2);
-                        __builtin_prefetch(np + 256, 0, 2);
-                    }
-                    int cnt = (b + 1 == ml.numBlocks) ? int(ml.lastBlockCount) : 8;
-                    int lane = -1;
-                    if (IntersectTri8Closest(tri8Verts[ml.firstBlock + b], cnt, ray,
-                                             triPrecomp, curTMax, bestTriTi, lane)) {
-                        bestTriBlockIdx = ml.firstBlock + b;
-                        bestTriLane = lane;
-                        bestHitKind = HIT_TRI;
-                    }
-                }
-            } else if (curTag == MBVH8_TRI8_ALPHA) {
-                int cnt = curType >> 4;
-                if (IntersectTri8AlphaClosest(tri8AlphaVerts[curIdx],
-                                              tri8AlphaMeta[curIdx], cnt, ray, triPrecomp,
-                                              curTMax, bestTriTi, bestAlphaMeta)) {
-                    bestHitKind = HIT_TRI_ALPHA;
-                }
-            } else if (curTag == MBVH8_TRI8_ALPHA_MULTI) {
-                const Tri8AlphaMultiLeaf &ml = tri8AlphaMultiLeaves[curIdx];
-                for (int b = 0; b < ml.numBlocks; ++b) {
-                    int cnt = (b + 1 == ml.numBlocks) ? int(ml.lastBlockCount) : 8;
-                    if (IntersectTri8AlphaClosest(tri8AlphaVerts[ml.firstBlock + b],
-                                                  tri8AlphaMeta[ml.firstBlock + b], cnt,
-                                                  ray, triPrecomp, curTMax, bestTriTi,
-                                                  bestAlphaMeta)) {
-                        bestHitKind = HIT_TRI_ALPHA;
+                const Tri8Verts &blk = (curTag == MBVH8_TRI8_SINGLE)
+                                           ? tri8Verts[curIdx]
+                                           : tri8AlphaVerts[curIdx];
+                uint32_t validMask = (1u << cnt) - 1u;
+                __m256 e0, e1, e2;
+                ComputeTri8Edges(blk, triPrecomp, e0, e1, e2);
+                __m256 minE = _mm256_min_ps(e0, _mm256_min_ps(e1, e2));
+                __m256 maxE = _mm256_max_ps(e0, _mm256_max_ps(e1, e2));
+                __m256 candV = _mm256_or_ps(_mm256_cmp_ps(minE, vZero, _CMP_GE_OQ),
+                                            _mm256_cmp_ps(maxE, vZero, _CMP_LE_OQ));
+                uint32_t candMask = uint32_t(_mm256_movemask_ps(candV)) & validMask;
+                if (candMask) [[unlikely]] {
+                    TriangleIntersection ti;
+                    if (curTag == MBVH8_TRI8_SINGLE) {
+                        int lane = -1;
+                        if (IntersectTri8ClosestHitTail(blk, candMask, e0, e1, e2, ray,
+                                                        triPrecomp, curTMax, ti, lane)) {
+                            hit.owner = this;
+                            hit.t = curTMax;
+                            hit.kind = MBVH8_HIT_TRI;
+                            hit.instDepth = 0;
+                            hit.u.tri.b0 = ti.b0;
+                            hit.u.tri.b1 = ti.b1;
+                            hit.u.tri.b2 = ti.b2;
+                            hit.u.tri.t = ti.t;
+                            hit.u.tri.blockIdx = curIdx;
+                            hit.u.tri.lane = lane;
+                        }
+                    } else {
+                        const Tri8HitMeta *alphaMeta = nullptr;
+                        if (IntersectTri8AlphaClosestHitTail(blk, tri8AlphaMeta[curIdx],
+                                                             candMask, e0, e1, e2, ray,
+                                                             triPrecomp, curTMax, ti,
+                                                             alphaMeta)) {
+                            hit.owner = this;
+                            hit.t = curTMax;
+                            hit.kind = MBVH8_HIT_TRI_ALPHA;
+                            hit.instDepth = 0;
+                            hit.u.tri.b0 = ti.b0;
+                            hit.u.tri.b1 = ti.b1;
+                            hit.u.tri.b2 = ti.b2;
+                            hit.u.tri.t = ti.t;
+                            hit.u.tri.alphaMeta = alphaMeta;
+                        }
                     }
                 }
             }
@@ -4537,68 +5772,18 @@ PBRT_MBVH8_TARGET pstd::optional<ShapeIntersection> BVHAggregate::intersectMBVH8
                     first = cl.firstCurve;
                     cnt = cl.numCurves;
                 }
+                HotCurveHit ch;
                 for (int i = 0; i < cnt; ++i) {
                     if (IntersectHotCurve(hotCurves[first + i], ray, rayLen, invRayLen,
-                                          rayEz, curTMax, &bestCurveHit)) {
-                        bestCurveIdx = first + i;
-                        bestHitKind = HIT_CURVE;
+                                          rayEz, curTMax, &ch)) {
+                        StoreHotCurveRawHit(hit, this, first + i, curTMax, ch);
                     }
                 }
             }
 #endif
-            else if (curTag == MBVH8_BLP_LEAF) {
-                int cnt = curType >> 4;
-                int first = curIdx;
-                if (cnt == 0) {
-                    const HotQuadMultiLeaf &ql = hotQuadMultiLeaves[curIdx];
-                    first = ql.firstQuad;
-                    cnt = ql.numQuads;
-                }
-                for (int i = 0; i < cnt; ++i) {
-                    const HotQuad &q = hotQuads[first + i];
-                    if (auto blpIsect = IntersectBilinearPatch(
-                            ray, curTMax, q.p00, q.p10, q.p01, q.p11)) {
-                        curTMax = blpIsect->t;
-                        bestBlpIsect = *blpIsect;
-                        bestQuadIdx = first + i;
-                        bestHitKind = HIT_BLP;
-                    }
-                }
-            } else if (curTag == MBVH8_INSTANCE_LEAF) {
-                int cnt = curType >> 4;
-                int first = curIdx;
-                if (cnt == 0) {
-                    const HotInstanceMultiLeaf &il = hotInstanceMultiLeaves[curIdx];
-                    first = il.firstInstance;
-                    cnt = il.numInstances;
-                }
-                for (int i = 0; i < cnt; ++i) {
-                    const HotInstance &inst = hotInstances[first + i];
-                    float tMaxObj = curTMax;
-                    Ray objRay = TransformHotInstanceRay(inst, ray, tMaxObj);
-                    if (tMaxObj <= 0.f)
-                        continue;
-                    pstd::optional<ShapeIntersection> instSi =
-                        inst.blas->intersectMBVH8(objRay, tMaxObj);
-                    if (instSi) {
-                        bestGenericSi = instSi;
-                        curTMax = instSi->tHit;
-                        bestInstIdx = first + i;
-                        bestHitKind = HIT_INSTANCE;
-                    }
-                }
-            } else if (curTag == MBVH8_GENERIC_LEAF) {
-                const GenericLeaf &gl = genericLeaves[curIdx];
-                for (int i = 0; i < gl.numPrims; ++i) {
-                    int pi = genericPrimIndices[gl.firstPrim + i];
-                    pstd::optional<ShapeIntersection> primSi =
-                        primitives[pi].Intersect(ray, curTMax);
-                    if (primSi) {
-                        bestGenericSi = primSi;
-                        curTMax = primSi->tHit;
-                        bestHitKind = HIT_GENERIC;
-                    }
-                }
+            else {
+                intersectExtendedLeafMBVH8(curIdx, curType, ray, curTMax, triPrecomp,
+                                           hit, genericSi);
             }
         }
 
@@ -4618,141 +5803,208 @@ PBRT_MBVH8_TARGET pstd::optional<ShapeIntersection> BVHAggregate::intersectMBVH8
     }
 
     bvhNodesVisited += nodesVisited;
+    return hit.kind != MBVH8_HIT_NONE;
+}
 
-    if (bestHitKind == HIT_NONE)
+PBRT_MBVH8_TARGET pstd::optional<ShapeIntersection> BVHAggregate::intersectMBVH8(
+    const Ray &ray, Float tMax) const {
+    if (mbvhNodes.empty())
         return {};
+    MBVH8RawHit hit;
+    hit.kind = MBVH8_HIT_NONE;
+    pstd::optional<ShapeIntersection> genericSi;
+    bool anyHit = rootIsLeafOnly
+                      ? intersectMBVH8LeafOnlyRoot(ray, tMax, hit, &genericSi)
+                      : intersectMBVH8Raw(ray, tMax, hit, &genericSi);
+    if (!anyHit)
+        return {};
+    return materializeMBVH8Hit(ray, hit, genericSi);
+}
 
-    if (bestHitKind == HIT_TRI) {
-        uint32_t metaIdx =
-            tri8BlockMetaBase[bestTriBlockIdx] + uint32_t(bestTriLane);
-        if (!tri8Groups.empty()) {
-            uint32_t packed = tri8TriIndices[metaIdx];
-            const Tri8Group &g = tri8Groups[packed >> 28];
-            SurfaceInteraction intr = Triangle::InteractionFromIntersection(
-                g.mesh, int(packed & 0x0FFFFFFFu), bestTriTi, ray.time, -ray.d);
-            intr.SetIntersectionProperties(g.material, nullptr, nullptr, ray.medium);
-            return ShapeIntersection{intr, bestTriTi.t};
-        }
-        const Tri8HitMeta &meta = tri8HitMeta[metaIdx];
-        const TriangleMesh *mesh =
-            Triangle::GetMeshByIndex(int(meta.meshIndexAndFlags & 0x7FFFFFFFu));
-        SurfaceInteraction intr = Triangle::InteractionFromIntersection(
-            mesh, meta.triIndex, bestTriTi, ray.time, -ray.d);
-        if (meta.meshIndexAndFlags & 0x80000000u) [[unlikely]] {
-            const GeometricPrimitive *gp = meta.GetExtraGP();
-            intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
-                                           &gp->GetMediumInterface(), ray.medium);
-        } else {
-            intr.SetIntersectionProperties(meta.GetMaterial(), nullptr, nullptr,
-                                           ray.medium);
-        }
-        return ShapeIntersection{intr, bestTriTi.t};
-    }
+// Stackless any-hit fast path when wide root contains only leaf children
+PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectPMBVH8LeafOnlyRoot(
+    const Ray &ray, Float tMax) const {
+    const MBVH8Node *node = &mbvhNodes[0];
+    const char *nb = reinterpret_cast<const char *>(node);
 
-    if (bestHitKind == HIT_TRI_ALPHA) {
-        const Tri8HitMeta &meta = *bestAlphaMeta;
-        const TriangleMesh *mesh =
-            Triangle::GetMeshByIndex(int(meta.meshIndexAndFlags & 0x7FFFFFFFu));
-        SurfaceInteraction intr = Triangle::InteractionFromIntersection(
-            mesh, meta.triIndex, bestTriTi, ray.time, -ray.d);
-        if (meta.meshIndexAndFlags & 0x80000000u) [[unlikely]] {
-            const GeometricPrimitive *gp = meta.GetExtraGP();
-            intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
-                                           &gp->GetMediumInterface(), ray.medium);
-        } else {
-            intr.SetIntersectionProperties(meta.GetMaterial(), nullptr, nullptr,
-                                           ray.medium);
-        }
-        return ShapeIntersection{intr, bestTriTi.t};
-    }
+    Vector3f invDir(1.f / ray.d.x, 1.f / ray.d.y, 1.f / ray.d.z);
+    int dirIsNeg[3] = {int(invDir.x < 0), int(invDir.y < 0), int(invDir.z < 0)};
 
+    constexpr ptrdiff_t kQMinOff = ptrdiff_t(offsetof(MBVH8Node, qMin));
+    constexpr ptrdiff_t kQMaxOff = ptrdiff_t(offsetof(MBVH8Node, qMax));
+    const ptrdiff_t nxOff = dirIsNeg[0] ? (kQMaxOff + 0) : (kQMinOff + 0);
+    const ptrdiff_t fxOff = dirIsNeg[0] ? (kQMinOff + 0) : (kQMaxOff + 0);
+    const ptrdiff_t nyOff = dirIsNeg[1] ? (kQMaxOff + 8) : (kQMinOff + 8);
+    const ptrdiff_t fyOff = dirIsNeg[1] ? (kQMinOff + 8) : (kQMaxOff + 8);
+    const ptrdiff_t nzOff = dirIsNeg[2] ? (kQMaxOff + 16) : (kQMinOff + 16);
+    const ptrdiff_t fzOff = dirIsNeg[2] ? (kQMinOff + 16) : (kQMaxOff + 16);
+
+    const __m256 vZero = _mm256_setzero_ps();
+    const __m256 vPad = _mm256_set1_ps(1.f + 2.f * gamma(3));
+    const __m256 vRayTMax = _mm256_set1_ps(tMax);
+    uint32_t hitMask;
 #ifndef PBRT_CONSERVATIVE_FP
-    if (bestHitKind == HIT_CURVE) {
-        const HotCurve &hc = hotCurves[bestCurveIdx];
-        uint32_t meta = hc.primAndFlags;
-        bool isCyl = (meta & 0x80000000u) != 0;
-        bool revOrient = (meta & 0x40000000u) != 0;
-        bool hasXform = (meta & 0x20000000u) != 0;
-        int sd = int((meta >> 26) & 7u);
-        int segIdx = int((meta >> 19) & 0x7Fu);
-        uint32_t matIdx = meta & 0x7FFFFu;
-        Material mat = curveMaterials[matIdx];
+    const bool useFastQuantSlab = std::abs(invDir.x) < 1e18f &&
+                                  std::abs(invDir.y) < 1e18f &&
+                                  std::abs(invDir.z) < 1e18f;
+    if (useFastQuantSlab) [[likely]] {
+        __m128 vRayO128 = _mm_setr_ps(ray.o.x, ray.o.y, ray.o.z, 0.f);
+        __m128 vInv128 = _mm_setr_ps(invDir.x, invDir.y, invDir.z, 0.f);
+        __m128 vInvScl128 = _mm_setr_ps(0.f, invDir.x, invDir.y, invDir.z);
+        __m128 vO = _mm_load_ps(node->origin);
+        __m128 vS = _mm_loadu_ps(&node->origin[2]);
+        __m128 vTOrg = _mm_mul_ps(_mm_sub_ps(vO, vRayO128), vInv128);
+        __m128 vTScl = _mm_mul_ps(vS, vInvScl128);
 
-        int nSub = 1 << sd;
-        Float invNSub = Float(1) / Float(nSub);
-        Float uMin = Float(segIdx) * invNSub;
-        Float uMax = Float(segIdx + 1) * invNSub;
-        Float u = Clamp(Lerp(bestCurveHit.segS, uMin, uMax), uMin, uMax);
-        Float ptCurveDist = std::sqrt(bestCurveHit.ptCurveDist2);
-        Float edgeFunc = bestCurveHit.dpcdw.x * -bestCurveHit.pc.y +
-                         bestCurveHit.pc.x * bestCurveHit.dpcdw.y;
-        Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / bestCurveHit.hitWidth
-                                 : 0.5f - ptCurveDist / bestCurveHit.hitWidth;
+        __m256 vTOrgX = _mm256_broadcastss_ps(vTOrg);
+        __m256 vTSclX = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTScl, vTScl, _MM_SHUFFLE(1, 1, 1, 1)));
+        __m256 t0x = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + nxOff)), vTSclX, vTOrgX);
+        __m256 t1x = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + fxOff)), vTSclX, vTOrgX);
+        __m256 tMinV = _mm256_max_ps(t0x, vZero);
+        __m256 tMaxV = t1x;
 
-        Point3f segCp[4] = {
-            Point3f(hc.cpx[0], hc.cpy[0], hc.cpz[0]),
-            Point3f(hc.cpx[1], hc.cpy[1], hc.cpz[1]),
-            Point3f(hc.cpx[2], hc.cpy[2], hc.cpz[2]),
-            Point3f(hc.cpx[3], hc.cpy[3], hc.cpz[3]),
-        };
-        Vector3f dpdu;
-        EvaluateCubicBezier(pstd::MakeConstSpan(segCp), bestCurveHit.segS, &dpdu);
-        dpdu *= Float(nSub);
-        DCHECK_NE(Vector3f(0, 0, 0), dpdu);
+        __m256 vTOrgY = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTOrg, vTOrg, _MM_SHUFFLE(1, 1, 1, 1)));
+        __m256 vTSclY = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTScl, vTScl, _MM_SHUFFLE(2, 2, 2, 2)));
+        __m256 t0y = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + nyOff)), vTSclY, vTOrgY);
+        __m256 t1y = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + fyOff)), vTSclY, vTOrgY);
+        tMinV = _mm256_max_ps(t0y, tMinV);
+        tMaxV = _mm256_min_ps(t1y, tMaxV);
 
-        Vector3f dpduPlane(Dot(bestCurveHit.ex, dpdu), Dot(bestCurveHit.ey, dpdu),
-                           Dot(bestCurveHit.ez, dpdu));
-        Vector3f dpdvPlane =
-            Normalize(Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * bestCurveHit.hitWidth;
-        if (isCyl) {
-            Float rad = Radians(Lerp(v, Float(-90), Float(90)));
-            Vector3f axis = Normalize(dpduPlane);
-            dpdvPlane =
-                dpdvPlane * std::cos(rad) + Cross(axis, dpdvPlane) * std::sin(rad);
-        }
-        Vector3f dpdv = bestCurveHit.ex * dpdvPlane.x + bestCurveHit.ey * dpdvPlane.y +
-                        bestCurveHit.ez * dpdvPlane.z;
+        __m256 vTOrgZ = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTOrg, vTOrg, _MM_SHUFFLE(2, 2, 2, 2)));
+        __m256 vTSclZ = _mm256_broadcastss_ps(
+            _mm_shuffle_ps(vTScl, vTScl, _MM_SHUFFLE(3, 3, 3, 3)));
+        __m256 t0z = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + nzOff)), vTSclZ, vTOrgZ);
+        __m256 t1z = _mm256_fmadd_ps(
+            LoadQ8(reinterpret_cast<const uint8_t *>(nb + fzOff)), vTSclZ, vTOrgZ);
+        tMinV = _mm256_max_ps(t0z, tMinV);
+        tMaxV = _mm256_min_ps(t1z, tMaxV);
 
-        Point3f pHit = ray(bestCurveHit.tHit);
-        Vector3f pError(bestCurveHit.hitWidth, bestCurveHit.hitWidth,
-                        bestCurveHit.hitWidth);
-        if (hasXform)
-            pError += gamma(3) * Abs(Vector3f(pHit));
-        Point3fi pi(pHit, pError);
-        SurfaceInteraction intr(pi, {u, v}, -bestCurveHit.ez, dpdu, dpdv, Normal3f(),
-                                Normal3f(), ray.time, revOrient);
-        intr.SetIntersectionProperties(mat, nullptr, nullptr, ray.medium);
-        return ShapeIntersection{intr, bestCurveHit.tHit};
+        tMaxV = _mm256_min_ps(vRayTMax, _mm256_mul_ps(tMaxV, vPad));
+        hitMask =
+            uint32_t(_mm256_movemask_ps(_mm256_cmp_ps(tMinV, tMaxV, _CMP_LE_OQ))) &
+            uint32_t(node->validMask);
+    } else {
+        const ptrdiff_t nearOff[3] = {nxOff, nyOff, nzOff};
+        const ptrdiff_t farOff[3] = {fxOff, fyOff, fzOff};
+        hitMask = EvalMBVH8NodeSlow(node, ray, invDir, nearOff, farOff, tMax, nullptr);
+    }
+#else
+    __m256 vOrgX = _mm256_set1_ps(ray.o.x);
+    __m256 vOrgY = _mm256_set1_ps(ray.o.y);
+    __m256 vOrgZ = _mm256_set1_ps(ray.o.z);
+    __m256 vInvX = _mm256_set1_ps(invDir.x);
+    __m256 vInvY = _mm256_set1_ps(invDir.y);
+    __m256 vInvZ = _mm256_set1_ps(invDir.z);
+    __m256 vInf = _mm256_set1_ps(Infinity);
+    __m256 vOrigX = _mm256_set1_ps(node->origin[0]);
+    __m256 vSclX = _mm256_set1_ps(node->scale[0]);
+    __m256 vOrigY = _mm256_set1_ps(node->origin[1]);
+    __m256 vSclY = _mm256_set1_ps(node->scale[1]);
+    __m256 vOrigZ = _mm256_set1_ps(node->origin[2]);
+    __m256 vSclZ = _mm256_set1_ps(node->scale[2]);
+    __m256 t0x = _mm256_mul_ps(
+        _mm256_sub_ps(
+            _mm256_add_ps(vOrigX,
+                          _mm256_mul_ps(
+                              LoadQ8(reinterpret_cast<const uint8_t *>(nb + nxOff)),
+                              vSclX)),
+            vOrgX),
+        vInvX);
+    __m256 t1x = _mm256_mul_ps(
+        _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_add_ps(vOrigX,
+                              _mm256_mul_ps(
+                                  LoadQ8(reinterpret_cast<const uint8_t *>(nb + fxOff)),
+                                  vSclX)),
+                vOrgX),
+            vInvX),
+        vPad);
+    __m256 t0y = _mm256_mul_ps(
+        _mm256_sub_ps(
+            _mm256_add_ps(vOrigY,
+                          _mm256_mul_ps(
+                              LoadQ8(reinterpret_cast<const uint8_t *>(nb + nyOff)),
+                              vSclY)),
+            vOrgY),
+        vInvY);
+    __m256 t1y = _mm256_mul_ps(
+        _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_add_ps(vOrigY,
+                              _mm256_mul_ps(
+                                  LoadQ8(reinterpret_cast<const uint8_t *>(nb + fyOff)),
+                                  vSclY)),
+                vOrgY),
+            vInvY),
+        vPad);
+    __m256 t0z = _mm256_mul_ps(
+        _mm256_sub_ps(
+            _mm256_add_ps(vOrigZ,
+                          _mm256_mul_ps(
+                              LoadQ8(reinterpret_cast<const uint8_t *>(nb + nzOff)),
+                              vSclZ)),
+            vOrgZ),
+        vInvZ);
+    __m256 t1z = _mm256_mul_ps(
+        _mm256_mul_ps(
+            _mm256_sub_ps(
+                _mm256_add_ps(vOrigZ,
+                              _mm256_mul_ps(
+                                  LoadQ8(reinterpret_cast<const uint8_t *>(nb + fzOff)),
+                                  vSclZ)),
+                vOrgZ),
+            vInvZ),
+        vPad);
+    __m256 tMinV = _mm256_max_ps(t0z, _mm256_max_ps(t0y, _mm256_max_ps(t0x, vZero)));
+    __m256 tMaxV = _mm256_min_ps(t1z, _mm256_min_ps(t1y, _mm256_min_ps(t1x, vInf)));
+    __m256 hitV = _mm256_and_ps(_mm256_cmp_ps(tMinV, tMaxV, _CMP_LE_OQ),
+                                _mm256_cmp_ps(tMinV, vRayTMax, _CMP_LT_OQ));
+    hitMask = uint32_t(_mm256_movemask_ps(hitV)) & uint32_t(node->validMask);
+#endif
+
+    bvhNodesVisited += 1;
+    if (!hitMask)
+        return false;
+
+    RayTriPrecomp triPrecomp;
+    if (hasTri8)
+        triPrecomp = MakeRayTriPrecomp(ray);
+
+    float rayLen = 0.f, invRayLen = 0.f;
+    Vector3f rayEz;
+#ifndef PBRT_CONSERVATIVE_FP
+    if (hasHotCurves) {
+        rayLen = Length(ray.d);
+        invRayLen = 1.f / rayLen;
+        rayEz = ray.d * invRayLen;
     }
 #endif
 
-    if (bestHitKind == HIT_BLP) {
-        const HotQuad &q = hotQuads[bestQuadIdx];
-        SurfaceInteraction intr = BilinearPatch::InteractionFromIntersection(
-            q.mesh, q.blpIndex, bestBlpIsect.uv, ray.time, -ray.d);
-        const HotQuadMeta &qm = hotQuadMeta[bestQuadIdx];
-        if (qm.hasExtra) {
-            const GeometricPrimitive *gp = qm.GetExtraGP();
-            intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
-                                           &gp->GetMediumInterface(), ray.medium);
-        } else {
-            intr.SetIntersectionProperties(qm.GetMaterial(), nullptr, nullptr,
-                                           ray.medium);
-        }
-        return ShapeIntersection{intr, bestBlpIsect.t};
+    while (hitMask) {
+        int lane = __builtin_ctz(hitMask);
+        hitMask &= hitMask - 1;
+        if (testLeafAnyMBVH8(node->child[lane], node->childType[lane], ray, tMax,
+                             triPrecomp, rayLen, invRayLen, rayEz))
+            return true;
     }
-
-    if (bestHitKind == HIT_INSTANCE) {
-        TransformHotInstanceSI(hotInstances[bestInstIdx], bestGenericSi->intr);
-        return bestGenericSi;
-    }
-
-    return bestGenericSi;
+    return false;
 }
 
 PBRT_MBVH8_TARGET bool BVHAggregate::intersectPMBVH8(const Ray &ray, Float tMax) const {
     if (mbvhNodes.empty())
         return false;
+    if (rootIsLeafOnly)
+        return intersectPMBVH8LeafOnlyRoot(ray, tMax);
     Vector3f invDir(1.f / ray.d.x, 1.f / ray.d.y, 1.f / ray.d.z);
     int dirIsNeg[3] = {int(invDir.x < 0), int(invDir.y < 0), int(invDir.z < 0)};
 
@@ -5131,27 +6383,27 @@ bool BVHAggregate::IntersectP(const Ray &ray, Float tMax) const {
 #endif
 }
 
-BVHBuildNode *BVHAggregate::buildUpperSAH(Allocator alloc,
-                                          std::vector<BVHBuildNode *> &treeletRoots,
-                                          int start, int end,
-                                          std::atomic<int> *totalNodes) const {
+uint32_t BVHAggregate::buildUpperSAH(BVHBuildArena &arena, BVHBuildArenaCursor &cursor,
+                                     std::vector<uint32_t> &treeletRoots, int start,
+                                     int end, std::atomic<int> *totalNodes) const {
     CHECK_LT(start, end);
     int nNodes = end - start;
     if (nNodes == 1)
         return treeletRoots[start];
     (*totalNodes)++;
-    BVHBuildNode *node = alloc.new_object<BVHBuildNode>();
+    BVHBuildNode *node = nullptr;
+    uint32_t nodeIdx = cursor.Alloc(arena, &node);
 
     // Compute bounds of all nodes under this HLBVH node
     Bounds3f bounds;
     for (int i = start; i < end; ++i)
-        bounds = Union(bounds, treeletRoots[i]->bounds);
+        bounds = Union(bounds, arena[treeletRoots[i]].Bounds());
 
     // Compute bound of HLBVH node centroids, choose split dimension _dim_
     Bounds3f centroidBounds;
     for (int i = start; i < end; ++i) {
-        Point3f centroid =
-            (treeletRoots[i]->bounds.pMin + treeletRoots[i]->bounds.pMax) * 0.5f;
+        Bounds3f nb = arena[treeletRoots[i]].Bounds();
+        Point3f centroid = (nb.pMin + nb.pMax) * 0.5f;
         centroidBounds = Union(centroidBounds, centroid);
     }
     int dim = centroidBounds.MaxDimension();
@@ -5169,9 +6421,8 @@ BVHBuildNode *BVHAggregate::buildUpperSAH(Allocator alloc,
 
     // Initialize _BVHSplitBucket_ for HLBVH SAH partition buckets
     for (int i = start; i < end; ++i) {
-        Float centroid =
-            (treeletRoots[i]->bounds.pMin[dim] + treeletRoots[i]->bounds.pMax[dim]) *
-            0.5f;
+        Bounds3f nb = arena[treeletRoots[i]].Bounds();
+        Float centroid = (nb.pMin[dim] + nb.pMax[dim]) * 0.5f;
         int b = nBuckets * ((centroid - centroidBounds.pMin[dim]) /
                             (centroidBounds.pMax[dim] - centroidBounds.pMin[dim]));
         if (b == nBuckets)
@@ -5179,7 +6430,7 @@ BVHBuildNode *BVHAggregate::buildUpperSAH(Allocator alloc,
         CHECK_GE(b, 0);
         CHECK_LT(b, nBuckets);
         buckets[b].count++;
-        buckets[b].bounds = Union(buckets[b].bounds, treeletRoots[i]->bounds);
+        buckets[b].bounds = Union(buckets[b].bounds, nb);
     }
 
     // Compute costs for splitting after each bucket
@@ -5210,9 +6461,10 @@ BVHBuildNode *BVHAggregate::buildUpperSAH(Allocator alloc,
     }
 
     // Split nodes and create interior HLBVH SAH node
-    BVHBuildNode **pmid = std::partition(
-        &treeletRoots[start], &treeletRoots[end - 1] + 1, [=](const BVHBuildNode *node) {
-            Float centroid = (node->bounds.pMin[dim] + node->bounds.pMax[dim]) * 0.5f;
+    uint32_t *pmid = std::partition(
+        &treeletRoots[start], &treeletRoots[end - 1] + 1, [&](uint32_t idx) {
+            Bounds3f nb = arena[idx].Bounds();
+            Float centroid = (nb.pMin[dim] + nb.pMax[dim]) * 0.5f;
             int b = nBuckets * ((centroid - centroidBounds.pMin[dim]) /
                                 (centroidBounds.pMax[dim] - centroidBounds.pMin[dim]));
             if (b == nBuckets)
@@ -5221,17 +6473,19 @@ BVHBuildNode *BVHAggregate::buildUpperSAH(Allocator alloc,
             CHECK_LT(b, nBuckets);
             return b <= minCostSplitBucket;
         });
-    int mid = pmid - &treeletRoots[0];
+    int mid = int(pmid - &treeletRoots[0]);
     CHECK_GT(mid, start);
     CHECK_LT(mid, end);
-    node->InitInterior(dim,
-                       this->buildUpperSAH(alloc, treeletRoots, start, mid, totalNodes),
-                       this->buildUpperSAH(alloc, treeletRoots, mid, end, totalNodes));
-    return node;
+    uint32_t c0 = this->buildUpperSAH(arena, cursor, treeletRoots, start, mid, totalNodes);
+    uint32_t c1 = this->buildUpperSAH(arena, cursor, treeletRoots, mid, end, totalNodes);
+    node->InitInterior(dim, c0, c1, Union(arena[c0].Bounds(), arena[c1].Bounds()));
+    return nodeIdx;
 }
 
 BVHAggregate *BVHAggregate::Create(std::vector<Primitive> prims,
-                                   const ParameterDictionary &parameters) {
+                                   const ParameterDictionary &parameters,
+                                   DirectCurveBatch directCurves,
+                                   std::vector<Material> directCurveMaterials) {
     std::string splitMethodName = parameters.GetOneString("splitmethod", "sah");
     BVHAggregate::SplitMethod splitMethod;
     if (splitMethodName == "sah")
@@ -5248,7 +6502,8 @@ BVHAggregate *BVHAggregate::Create(std::vector<Primitive> prims,
     }
 
     int maxPrimsInNode = parameters.GetOneInt("maxnodeprims", 4);
-    return new BVHAggregate(std::move(prims), maxPrimsInNode, splitMethod);
+    return new BVHAggregate(std::move(prims), maxPrimsInNode, splitMethod,
+                            std::move(directCurves), std::move(directCurveMaterials));
 }
 
 // KdNodeToVisit Definition
@@ -5669,13 +6924,19 @@ KdTreeAggregate *KdTreeAggregate::Create(std::vector<Primitive> prims,
 }
 
 Primitive CreateAccelerator(const std::string &name, std::vector<Primitive> prims,
-                            const ParameterDictionary &parameters) {
+                            const ParameterDictionary &parameters,
+                            DirectCurveBatch directCurves,
+                            std::vector<Material> directCurveMaterials) {
     Primitive accel = nullptr;
     if (name == "bvh")
-        accel = BVHAggregate::Create(std::move(prims), parameters);
-    else if (name == "kdtree")
+        accel = BVHAggregate::Create(std::move(prims), parameters,
+                                     std::move(directCurves),
+                                     std::move(directCurveMaterials));
+    else if (name == "kdtree") {
+        if (!directCurves.Empty())
+            MaterializeDirectCurves(std::move(directCurves), directCurveMaterials, prims);
         accel = KdTreeAggregate::Create(std::move(prims), parameters);
-    else
+    } else
         ErrorExit("%s: accelerator type unknown.", name);
 
     if (!accel)

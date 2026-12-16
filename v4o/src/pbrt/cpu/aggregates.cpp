@@ -4,6 +4,7 @@
 
 #include <pbrt/cpu/aggregates.h>
 
+#include <pbrt/cpu/bvh_internal.h>
 #include <pbrt/interaction.h>
 #include <pbrt/paramdict.h>
 #include <pbrt/shapes.h>
@@ -225,12 +226,11 @@ struct SimdSplitBucket {
 struct alignas(32) BVHBuildNode {
     static constexpr uint32_t kLeafBit      = 0x80000000u;  // data1 bit 31: 1 = binary leaf
     static constexpr uint32_t kCollapseBit  = 0x80000000u;  // data0 bit 31 (interior): 1 = MBVH8 collapsed leaf
-    static constexpr uint32_t kIndexMask    = 0x0FFFFFFFu;  // 28 bits -> up to 268,435,455 nodes / prims
+    static constexpr uint32_t kIndexMask    = bvh::kIndexMask;
     static constexpr uint32_t kKindShift    = 28;
     static constexpr uint32_t kKindMask     = 7u << kKindShift;
     static constexpr uint32_t kAuxShift     = 28;
     static constexpr uint32_t kAuxMask      = 7u << kAuxShift;
-    static constexpr uint32_t kInvalidIndex = 0x0FFFFFFFu;
 
     Float pMin[3];
     uint32_t data0;
@@ -250,24 +250,20 @@ struct alignas(32) BVHBuildNode {
         pMax[2] = b.pMax.z;
     }
 
-    inline void InitLeaf(int first, int n, const Bounds3f &b) {
-        DCHECK_GE(first, 0);
-        DCHECK_GT(n, 0);
-        DCHECK_LE(uint32_t(n), kIndexMask);
+    inline void InitLeaf(int first, size_t n, const Bounds3f &b) {
+        CHECK_GE(first, 0);
         SetBounds(b);
         data0 = uint32_t(first);
-        data1 = kLeafBit | uint32_t(n);
+        data1 = kLeafBit | bvh::CheckedLeafCount(n);
         ++leafNodes;
         ++totalLeafNodes;
         totalPrimitives += n;
     }
 
     inline void InitInterior(int axis, uint32_t c0, uint32_t c1, const Bounds3f &b) {
-        DCHECK_LT(c0, kInvalidIndex);
-        DCHECK_LT(c1, kInvalidIndex);
         SetBounds(b);
-        data0 = (c0 & kIndexMask) | (uint32_t(axis & 3) << kAuxShift);
-        data1 = (c1 & kIndexMask);
+        data0 = bvh::CheckedNodeIndex(c0) | (uint32_t(axis & 3) << kAuxShift);
+        data1 = bvh::CheckedNodeIndex(c1);
         ++interiorNodes;
     }
 
@@ -279,12 +275,10 @@ struct alignas(32) BVHBuildNode {
     }
 
     inline void SetChild0(uint32_t c0) {
-        DCHECK_LT(c0, kInvalidIndex);
-        data0 = (data0 & ~kIndexMask) | (c0 & kIndexMask);
+        data0 = (data0 & ~kIndexMask) | bvh::CheckedNodeIndex(c0);
     }
     inline void SetChild1(uint32_t c1) {
-        DCHECK_LT(c1, kInvalidIndex);
-        data1 = (data1 & ~kIndexMask) | (c1 & kIndexMask);
+        data1 = (data1 & ~kIndexMask) | bvh::CheckedNodeIndex(c1);
     }
 
     inline bool IsBinaryLeaf() const { return (data1 & kLeafBit) != 0u; }
@@ -345,7 +339,7 @@ struct BVHBuildArena {
     static constexpr uint32_t kChunkShift = 16;  // 65,536 nodes/chunk = 2 MiB
     static constexpr uint32_t kChunkSize = 1u << kChunkShift;
     static constexpr uint32_t kChunkMask = kChunkSize - 1u;
-    static constexpr uint32_t kMaxChunks = 4096;  // up to 268,435,456 nodes (28-bit)
+    static constexpr uint32_t kMaxChunks = 4096;  // final slot is reserved
 
     std::unique_ptr<BVHBuildNode *[]> chunks;
     std::unique_ptr<BVHBuildNode[]> smallChunk;
@@ -419,7 +413,7 @@ struct BVHBuildArenaCursor {
                 end = cur + BVHBuildArena::kChunkSize;
             }
         }
-        uint32_t id = cur++;
+        uint32_t id = bvh::CheckedNodeIndex(cur++);
         *outPtr = arena.useSmall ? &chunk[id] : &chunk[id & BVHBuildArena::kChunkMask];
         return id;
     }
@@ -981,42 +975,53 @@ struct LargeBVHGuard {
 };
 }  // namespace
 
-static void MaterializeDirectCurves(DirectCurveBatch &&batch,
-                                    const std::vector<Material> &mats,
-                                    std::vector<Primitive> &outPrims) {
-    if (batch.Empty())
-        return;
-    Allocator alloc;
-    const size_t nParents = batch.Size();
-    const size_t nSegs = batch.TotalSegments();
-    CurveCommon *commons = alloc.allocate_object<CurveCommon>(nParents);
-    Curve *curves = alloc.allocate_object<Curve>(nSegs);
-    SimplePrimitive *spSlab = alloc.allocate_object<SimplePrimitive>(nSegs);
-    size_t baseOut = outPrims.size();
-    outPrims.resize(baseOut + nSegs);
-    size_t cursor = 0;
-    for (size_t pIdx = 0; pIdx < nParents; ++pIdx) {
-        const DirectCurveParent &parent = batch[pIdx];
-        const DirectCurveState &st = batch.states[parent.stateIdx];
-        CurveType ct = parent.isCylinder ? CurveType::Cylinder : CurveType::Flat;
-        ::new (static_cast<void *>(&commons[pIdx])) CurveCommon(
-            pstd::span<const Point3f>(parent.cpObj, 4), parent.width0, parent.width1, ct,
-            pstd::span<const Normal3f>(), st.renderFromObject, st.objectFromRender,
+// Primitive and Shape are non-owning handles. Reserve before publishing any
+// pointers so that all three arrays stay stable for the aggregate's lifetime.
+struct DirectCurveStorage {
+    DirectCurveStorage(size_t maxParents, size_t nSegments) {
+        commons.reserve(maxParents);
+        curves.reserve(nSegments);
+        primitives.reserve(nSegments);
+    }
+
+    CurveCommon *AddParent(const DirectCurveParent &parent, const DirectCurveState &st) {
+        DCHECK_LT(commons.size(), commons.capacity());
+        CurveType type = parent.isCylinder ? CurveType::Cylinder : CurveType::Flat;
+        return &commons.emplace_back(
+            pstd::span<const Point3f>(parent.cpObj, 4), parent.width0, parent.width1,
+            type, pstd::span<const Normal3f>(), st.renderFromObject, st.objectFromRender,
             st.reverseOrientation);
-        Material mat = mats[parent.stateIdx];
+    }
+
+    Primitive AddSegment(const CurveCommon *common, int seg, int nSub, Material mat) {
+        DCHECK_LT(curves.size(), curves.capacity());
+        DCHECK_LT(primitives.size(), primitives.capacity());
+        Curve &curve = curves.emplace_back(common, seg / Float(nSub), (seg + 1) / Float(nSub));
+        return &primitives.emplace_back(Shape(&curve), mat);
+    }
+
+  private:
+    std::vector<CurveCommon> commons;
+    std::vector<Curve> curves;
+    std::vector<SimplePrimitive> primitives;
+};
+
+static std::unique_ptr<DirectCurveStorage> MaterializeDirectCurves(
+    DirectCurveBatch &&batch, const std::vector<Material> &mats,
+    std::vector<Primitive> &outPrims) {
+    if (batch.Empty())
+        return nullptr;
+    auto storage = std::make_unique<DirectCurveStorage>(batch.Size(), batch.TotalSegments());
+    outPrims.reserve(outPrims.size() + batch.TotalSegments());
+    for (size_t pIdx = 0; pIdx < batch.Size(); ++pIdx) {
+        const DirectCurveParent &parent = batch[pIdx];
+        CurveCommon *common = storage->AddParent(parent, batch.states[parent.stateIdx]);
         int nSub = 1 << int(parent.splitDepth);
-        for (int s = 0; s < nSub; ++s) {
-            Float uMin = s / Float(nSub);
-            Float uMax = (s + 1) / Float(nSub);
-            ::new (static_cast<void *>(&curves[cursor]))
-                Curve(&commons[pIdx], uMin, uMax);
-            ::new (static_cast<void *>(&spSlab[cursor]))
-                SimplePrimitive(Shape(&curves[cursor]), mat);
-            outPrims[baseOut + cursor] = &spSlab[cursor];
-            ++cursor;
-        }
+        for (int s = 0; s < nSub; ++s)
+            outPrims.push_back(storage->AddSegment(common, s, nSub, mats[parent.stateIdx]));
     }
     batch.ClearAndFree();
+    return storage;
 }
 
 // BVHAggregate Method Definitions
@@ -1038,8 +1043,8 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
     }
 #endif
     if (!directCurves.Empty() && !useDirectCurves) {
-        MaterializeDirectCurves(std::move(directCurves), directCurveMaterials,
-                                primitives);
+        directCurveStorage = MaterializeDirectCurves(
+            std::move(directCurves), directCurveMaterials, primitives);
         directCurveMaterials.clear();
     }
 
@@ -1967,7 +1972,7 @@ uint32_t BVHAggregate::buildRecursiveSerial(BVHBuildArena &arena,
                 (*orderedPrims)[rangeStart + i] =
                     primitives[bvhPrimitives[i].primitiveIndex];
         }
-        node->InitLeaf(rangeStart, int(nPrims), bounds);
+        node->InitLeaf(rangeStart, nPrims, bounds);
         return nodeIdx;
     }
 
@@ -2005,9 +2010,9 @@ uint32_t BVHAggregate::buildTopParallel(BVHBuildArena &arena,
     };
 
     ThreadLocal<BVHBuildArenaCursor> threadCursors;
-    uint32_t rootIdx = BVHBuildNode::kInvalidIndex;
+    uint32_t rootIdx = bvh::kInvalidIndex;
     auto bindChild = [&](const FrontierTask &t, uint32_t childIdx) {
-        if (t.parentIdx == BVHBuildNode::kInvalidIndex)
+        if (t.parentIdx == bvh::kInvalidIndex)
             rootIdx = childIdx;
         else if (t.childSlot == 0)
             arena[t.parentIdx].SetChild0(childIdx);
@@ -2016,7 +2021,7 @@ uint32_t BVHAggregate::buildTopParallel(BVHBuildArena &arena,
     };
 
     std::vector<FrontierTask> curLevel, nextLevel, leafFrontier;
-    curLevel.push_back(FrontierTask{BVHBuildNode::kInvalidIndex, 0, bvhPrimitives, 0,
+    curLevel.push_back(FrontierTask{bvh::kInvalidIndex, 0, bvhPrimitives, 0,
                                     bounds, centroidBounds});
     std::atomic<int> atomicTotalNodes{0};
 
@@ -2058,7 +2063,7 @@ uint32_t BVHAggregate::buildTopParallel(BVHBuildArena &arena,
                             (*orderedPrims)[t.rangeStart + i] =
                                 primitives[t.span[i].primitiveIndex];
                     }
-                    node->InitLeaf(t.rangeStart, int(t.span.size()), t.bounds);
+                    node->InitLeaf(t.rangeStart, t.span.size(), t.bounds);
                     bindChild(t, nodeIdx);
                 } else {
                     node->InitInteriorPlaceholder(dim, t.bounds);
@@ -2102,7 +2107,7 @@ uint32_t BVHAggregate::buildTopParallel(BVHBuildArena &arena,
                                 (*orderedPrims)[t.rangeStart + i] =
                                     primitives[t.span[i].primitiveIndex];
                         }
-                        node->InitLeaf(t.rangeStart, int(t.span.size()), t.bounds);
+                        node->InitLeaf(t.rangeStart, t.span.size(), t.bounds);
                         bindChild(t, nodeIdx);
                     } else {
                         node->InitInteriorPlaceholder(dim, t.bounds);
@@ -2156,7 +2161,7 @@ uint32_t BVHAggregate::buildTopParallel(BVHBuildArena &arena,
     }
 
     *totalNodes += atomicTotalNodes.load(std::memory_order_relaxed);
-    return rootIdx;
+    return bvh::CheckedNodeIndex(rootIdx);
 }
 
 uint32_t BVHAggregate::buildHLBVH(BVHBuildArena &arena,
@@ -4606,14 +4611,10 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
                 if (size_t(pi) < directSegCount)
                     ++nDirectGeneric;
         }
-        Allocator directAlloc;
-        Curve *directCurveSlab =
-            nDirectGeneric > 0 ? directAlloc.allocate_object<Curve>(nDirectGeneric) : nullptr;
-        SimplePrimitive *directSpSlab =
-            nDirectGeneric > 0 ? directAlloc.allocate_object<SimplePrimitive>(nDirectGeneric)
-                               : nullptr;
+        if (nDirectGeneric > 0)
+            directCurveStorage = std::make_unique<DirectCurveStorage>(
+                std::min(nDirectGeneric, directCurves->Size()), nDirectGeneric);
         std::unordered_map<size_t, CurveCommon *> directParentCommons;
-        size_t directCursor = 0;
 #endif
         for (int &pi : genericPrimIndices) {
             int newIdx = int(compactPrims.size());
@@ -4636,26 +4637,11 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
                 const DirectCurveParent &parent = (*directCurves)[parentIdx];
                 const DirectCurveState &st = directCurves->states[parent.stateIdx];
                 auto [it, inserted] = directParentCommons.emplace(parentIdx, nullptr);
-                if (inserted) {
-                    CurveType ct =
-                        parent.isCylinder ? CurveType::Cylinder : CurveType::Flat;
-                    CurveCommon *cc = directAlloc.allocate_object<CurveCommon>(1);
-                    ::new (static_cast<void *>(cc)) CurveCommon(
-                        pstd::span<const Point3f>(parent.cpObj, 4), parent.width0,
-                        parent.width1, ct, pstd::span<const Normal3f>(),
-                        st.renderFromObject, st.objectFromRender, st.reverseOrientation);
-                    it->second = cc;
-                }
+                if (inserted)
+                    it->second = directCurveStorage->AddParent(parent, st);
                 int nSub = 1 << int(parent.splitDepth);
-                Float uMin = segIdx / Float(nSub);
-                Float uMax = (segIdx + 1) / Float(nSub);
                 Material mat = curveMaterials[directStateMatIdx[parent.stateIdx]];
-                ::new (static_cast<void *>(&directCurveSlab[directCursor]))
-                    Curve(it->second, uMin, uMax);
-                ::new (static_cast<void *>(&directSpSlab[directCursor]))
-                    SimplePrimitive(Shape(&directCurveSlab[directCursor]), mat);
-                gp = &directSpSlab[directCursor];
-                ++directCursor;
+                gp = directCurveStorage->AddSegment(it->second, segIdx, nSub, mat);
             } else {
                 gp = primitives[size_t(pi) - directSegCount];
             }
@@ -5578,7 +5564,7 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
         uint8_t type;
         float tMin;
     };
-    StackItem stack[256];
+    bvh::TraversalStack<StackItem> stack;
     int sp = 0;
 
     float curTMax = tMax;
@@ -5735,6 +5721,7 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
                     curType = node->childType[i0];
                     continue;
                 }
+                stack.ReserveChildren(sp);
                 alignas(32) float tMins[8];
                 _mm256_store_ps(tMins, tMinV);
 
@@ -5745,13 +5732,11 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
                         curIdx = node->child[i0];
                         curType = node->childType[i0];
                         prefetchChildMBVH8(curIdx, curType);
-                        DCHECK_LT(sp, 256);
                         stack[sp++] = {node->child[i1], node->childType[i1], tMins[i1]};
                     } else {
                         curIdx = node->child[i1];
                         curType = node->childType[i1];
                         prefetchChildMBVH8(curIdx, curType);
-                        DCHECK_LT(sp, 256);
                         stack[sp++] = {node->child[i0], node->childType[i0], tMins[i0]};
                     }
                     continue;
@@ -5763,7 +5748,6 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
                 while (hitMask) {
                     int lane = __builtin_ctz(hitMask);
                     hitMask &= hitMask - 1;
-                    DCHECK_LT(sp, 256);
                     stack[sp++] = {node->child[lane], node->childType[lane], tMins[lane]};
                 }
                 for (int a = baseSp + 1; a < sp; ++a) {
@@ -6127,7 +6111,7 @@ PBRT_MBVH8_TARGET bool BVHAggregate::intersectPMBVH8(const Ray &ray, Float tMax)
         int32_t index;
         uint8_t type;
     };
-    StackItem stack[256];
+    bvh::TraversalStack<StackItem> stack;
     int sp = 0;
     int nodesVisited = 0;
 
@@ -6277,6 +6261,7 @@ PBRT_MBVH8_TARGET bool BVHAggregate::intersectPMBVH8(const Ray &ray, Float tMax)
                     curType = node->childType[i0];
                     continue;
                 }
+                stack.ReserveChildren(sp);
                 // For any-hit, test leaves immediately before descending interior nodes;
                 // prefetch the first interior node as soon as it is seen to hide latency.
                 int firstIntIdx = -1;
@@ -6290,7 +6275,6 @@ PBRT_MBVH8_TARGET bool BVHAggregate::intersectPMBVH8(const Ray &ray, Float tMax)
                             __builtin_prefetch(p, 0, 3);
                             __builtin_prefetch(p + 64, 0, 3);
                         } else {
-                            DCHECK_LT(sp, 256);
                             stack[sp++] = {node->child[i0], ct};
                         }
                     } else if (testLeafAnyMBVH8(node->child[i0], ct, ray, tMax,
@@ -6984,15 +6968,23 @@ bool KdTreeAggregate::IntersectP(const Ray &ray, Float raytMax) const {
     return false;
 }
 
+KdTreeAggregate::~KdTreeAggregate() = default;
+
 KdTreeAggregate *KdTreeAggregate::Create(std::vector<Primitive> prims,
-                                         const ParameterDictionary &parameters) {
+                                         const ParameterDictionary &parameters,
+                                         DirectCurveBatch directCurves,
+                                         std::vector<Material> directCurveMaterials) {
+    auto storage = MaterializeDirectCurves(std::move(directCurves), directCurveMaterials,
+                                            prims);
     int isectCost = parameters.GetOneInt("intersectcost", 5);
     int travCost = parameters.GetOneInt("traversalcost", 1);
     Float emptyBonus = parameters.GetOneFloat("emptybonus", 0.5f);
     int maxPrims = parameters.GetOneInt("maxprims", 1);
     int maxDepth = parameters.GetOneInt("maxdepth", -1);
-    return new KdTreeAggregate(std::move(prims), isectCost, travCost, emptyBonus,
-                               maxPrims, maxDepth);
+    auto *tree = new KdTreeAggregate(std::move(prims), isectCost, travCost, emptyBonus,
+                                     maxPrims, maxDepth);
+    tree->directCurveStorage = std::move(storage);
+    return tree;
 }
 
 Primitive CreateAccelerator(const std::string &name, std::vector<Primitive> prims,
@@ -7004,11 +6996,11 @@ Primitive CreateAccelerator(const std::string &name, std::vector<Primitive> prim
         accel = BVHAggregate::Create(std::move(prims), parameters,
                                      std::move(directCurves),
                                      std::move(directCurveMaterials));
-    else if (name == "kdtree") {
-        if (!directCurves.Empty())
-            MaterializeDirectCurves(std::move(directCurves), directCurveMaterials, prims);
-        accel = KdTreeAggregate::Create(std::move(prims), parameters);
-    } else
+    else if (name == "kdtree")
+        accel = KdTreeAggregate::Create(std::move(prims), parameters,
+                                        std::move(directCurves),
+                                        std::move(directCurveMaterials));
+    else
         ErrorExit("%s: accelerator type unknown.", name);
 
     if (!accel)

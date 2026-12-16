@@ -230,6 +230,7 @@ Primitive CreateAccelerator(const std::string &name, std::vector<Primitive> prim
                             DirectCurveBatch directCurves = {},
                             std::vector<Material> directCurveMaterials = {});
 
+struct DirectCurveStorage;
 struct BVHBuildNode;
 struct BVHBuildArena;
 struct BVHBuildArenaCursor;
@@ -353,6 +354,7 @@ class BVHAggregate {
 
     // BVHAggregate Private Members
     int maxPrimsInNode;
+    std::unique_ptr<DirectCurveStorage> directCurveStorage;
     std::vector<Primitive> primitives;
     SplitMethod splitMethod;
     Bounds3f rootBounds;
@@ -397,8 +399,11 @@ class KdTreeAggregate {
     // KdTreeAggregate Public Methods
     KdTreeAggregate(std::vector<Primitive> p, int isectCost = 5, int traversalCost = 1,
                     Float emptyBonus = 0.5, int maxPrims = 1, int maxDepth = -1);
+    ~KdTreeAggregate();
     static KdTreeAggregate *Create(std::vector<Primitive> prims,
-                                   const ParameterDictionary &parameters);
+                                   const ParameterDictionary &parameters,
+                                   DirectCurveBatch directCurves = {},
+                                   std::vector<Material> directCurveMaterials = {});
     pstd::optional<ShapeIntersection> Intersect(const Ray &ray, Float tMax) const;
 
     Bounds3f Bounds() const { return bounds; }
@@ -417,6 +422,7 @@ class KdTreeAggregate {
     // KdTreeAggregate Private Members
     int isectCost, traversalCost, maxPrims;
     Float emptyBonus;
+    std::unique_ptr<DirectCurveStorage> directCurveStorage;
     std::vector<Primitive> primitives;
     std::vector<int> primitiveIndices;
     KdTreeNode *nodes;

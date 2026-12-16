@@ -165,14 +165,14 @@ BVHLightSampler::BVHLightSampler(pstd::span<const Light> lights, Allocator alloc
 #endif
     lightBVHBytes += nodes.size() * sizeof(LightBVHNode) +
                      siblings.size() * sizeof(CompactLightBounds::Siblings) +
-                     lightToBitTrail.capacity() * sizeof(uint32_t) +
+                     lightToBitTrail.capacity() * sizeof(uint64_t) +
                      lights.size() * sizeof(Light) +
                      infiniteLights.size() * sizeof(Light);
 }
 
 std::pair<int, LightBounds> BVHLightSampler::buildBVH(
     std::vector<std::pair<int, LightBounds>> &bvhLights, int start, int end,
-    uint32_t bitTrail, int depth) {
+    uint64_t bitTrail, int depth) {
     DCHECK_LT(start, end);
     // Initialize leaf node if only a single light remains
     if (end - start == 1) {
@@ -264,7 +264,7 @@ std::pair<int, LightBounds> BVHLightSampler::buildBVH(
         buildBVH(bvhLights, start, mid, bitTrail, depth + 1);
     DCHECK_EQ(nodeIndex + 1, child0.first);
     std::pair<int, LightBounds> child1 =
-        buildBVH(bvhLights, mid, end, bitTrail | (1u << depth), depth + 1);
+        buildBVH(bvhLights, mid, end, bitTrail | (uint64_t(1) << depth), depth + 1);
 
     // Initialize interior node and return node index and bounds
     LightBounds lb = Union(child0.second, child1.second);

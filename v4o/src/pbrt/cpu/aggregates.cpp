@@ -5336,62 +5336,74 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8LeafOnlyRoo
     if (hasTri8)
         triPrecomp = MakeRayTriPrecomp(ray);
 
-    auto testLeaf = [&](int lane) {
-        int32_t cIdx = node->child[lane];
-        uint8_t cType = node->childType[lane];
-        uint8_t tag = cType & 0x0Fu;
-        if (tag == MBVH8_TRI8_SINGLE || tag == MBVH8_TRI8_ALPHA) {
-            int cnt = cType >> 4;
-            const Tri8Verts &blk = (tag == MBVH8_TRI8_SINGLE) ? tri8Verts[cIdx]
-                                                              : tri8AlphaVerts[cIdx];
-            uint32_t validMask = (1u << cnt) - 1u;
-            __m256 e0, e1, e2;
-            ComputeTri8Edges(blk, triPrecomp, e0, e1, e2);
-            __m256 minE = _mm256_min_ps(e0, _mm256_min_ps(e1, e2));
-            __m256 maxE = _mm256_max_ps(e0, _mm256_max_ps(e1, e2));
-            __m256 candV = _mm256_or_ps(_mm256_cmp_ps(minE, vZero, _CMP_GE_OQ),
-                                        _mm256_cmp_ps(maxE, vZero, _CMP_LE_OQ));
-            uint32_t candMask = uint32_t(_mm256_movemask_ps(candV)) & validMask;
-            if (candMask) [[unlikely]] {
-                TriangleIntersection ti;
-                if (tag == MBVH8_TRI8_SINGLE) {
-                    int hitLane = -1;
-                    if (IntersectTri8ClosestHitTail(blk, candMask, e0, e1, e2, ray,
-                                                    triPrecomp, curTMax, ti, hitLane)) {
-                        hit.owner = this;
-                        hit.t = curTMax;
-                        hit.kind = MBVH8_HIT_TRI;
-                        hit.instDepth = 0;
-                        hit.u.tri.b0 = ti.b0;
-                        hit.u.tri.b1 = ti.b1;
-                        hit.u.tri.b2 = ti.b2;
-                        hit.u.tri.t = ti.t;
-                        hit.u.tri.blockIdx = cIdx;
-                        hit.u.tri.lane = hitLane;
-                    }
-                } else {
-                    const Tri8HitMeta *alphaMeta = nullptr;
-                    if (IntersectTri8AlphaClosestHitTail(blk, tri8AlphaMeta[cIdx],
-                                                         candMask, e0, e1, e2, ray,
-                                                         triPrecomp, curTMax, ti,
-                                                         alphaMeta)) {
-                        hit.owner = this;
-                        hit.t = curTMax;
-                        hit.kind = MBVH8_HIT_TRI_ALPHA;
-                        hit.instDepth = 0;
-                        hit.u.tri.b0 = ti.b0;
-                        hit.u.tri.b1 = ti.b1;
-                        hit.u.tri.b2 = ti.b2;
-                        hit.u.tri.t = ti.t;
-                        hit.u.tri.alphaMeta = alphaMeta;
+    struct LeafTester {
+        const BVHAggregate *self;
+        const MBVH8Node *node;
+        const Ray &ray;
+        const RayTriPrecomp &triPrecomp;
+        __m256 vZero;
+        float &curTMax;
+        MBVH8RawHit &hit;
+        pstd::optional<ShapeIntersection> *genericSi;
+
+        PBRT_MBVH8_TARGET [[gnu::always_inline]] void operator()(int lane) const {
+            int32_t cIdx = node->child[lane];
+            uint8_t cType = node->childType[lane];
+            uint8_t tag = cType & 0x0Fu;
+            if (tag == MBVH8_TRI8_SINGLE || tag == MBVH8_TRI8_ALPHA) {
+                int cnt = cType >> 4;
+                const Tri8Verts &blk = (tag == MBVH8_TRI8_SINGLE)
+                                           ? self->tri8Verts[cIdx]
+                                           : self->tri8AlphaVerts[cIdx];
+                uint32_t validMask = (1u << cnt) - 1u;
+                __m256 e0, e1, e2;
+                ComputeTri8Edges(blk, triPrecomp, e0, e1, e2);
+                __m256 minE = _mm256_min_ps(e0, _mm256_min_ps(e1, e2));
+                __m256 maxE = _mm256_max_ps(e0, _mm256_max_ps(e1, e2));
+                __m256 candV = _mm256_or_ps(_mm256_cmp_ps(minE, vZero, _CMP_GE_OQ),
+                                            _mm256_cmp_ps(maxE, vZero, _CMP_LE_OQ));
+                uint32_t candMask = uint32_t(_mm256_movemask_ps(candV)) & validMask;
+                if (candMask) [[unlikely]] {
+                    TriangleIntersection ti;
+                    if (tag == MBVH8_TRI8_SINGLE) {
+                        int hitLane = -1;
+                        if (IntersectTri8ClosestHitTail(blk, candMask, e0, e1, e2, ray,
+                                                        triPrecomp, curTMax, ti, hitLane)) {
+                            hit.owner = self;
+                            hit.t = curTMax;
+                            hit.kind = MBVH8_HIT_TRI;
+                            hit.instDepth = 0;
+                            hit.u.tri.b0 = ti.b0;
+                            hit.u.tri.b1 = ti.b1;
+                            hit.u.tri.b2 = ti.b2;
+                            hit.u.tri.t = ti.t;
+                            hit.u.tri.blockIdx = cIdx;
+                            hit.u.tri.lane = hitLane;
+                        }
+                    } else {
+                        const Tri8HitMeta *alphaMeta = nullptr;
+                        if (IntersectTri8AlphaClosestHitTail(
+                                blk, self->tri8AlphaMeta[cIdx], candMask, e0, e1, e2, ray,
+                                triPrecomp, curTMax, ti, alphaMeta)) {
+                            hit.owner = self;
+                            hit.t = curTMax;
+                            hit.kind = MBVH8_HIT_TRI_ALPHA;
+                            hit.instDepth = 0;
+                            hit.u.tri.b0 = ti.b0;
+                            hit.u.tri.b1 = ti.b1;
+                            hit.u.tri.b2 = ti.b2;
+                            hit.u.tri.t = ti.t;
+                            hit.u.tri.alphaMeta = alphaMeta;
+                        }
                     }
                 }
+            } else {
+                self->intersectExtendedLeafMBVH8(cIdx, cType, ray, curTMax, triPrecomp,
+                                                 hit, genericSi);
             }
-        } else {
-            intersectExtendedLeafMBVH8(cIdx, cType, ray, curTMax, triPrecomp, hit,
-                                       genericSi);
         }
     };
+    const LeafTester testLeaf{this, node, ray, triPrecomp, vZero, curTMax, hit, genericSi};
 
     int i0 = __builtin_ctz(hitMask);
     hitMask &= hitMask - 1;

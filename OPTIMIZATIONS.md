@@ -8,32 +8,32 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 
 | Category | Optimization | `cs/` (.NET 11) | `v4o/` (C++20) | `ll/` (LLVM 23 IR) | `c/` (Zero-CRT C23) | Notes |
 |---|---|:---:|:---:|:---:|:---:|---|
-| **BVH & Geometry** | 8-wide quantized BVH (`CWBVH8` / `MBVH8`) + AVX2 watertight `Tri8` | ✅ | ✅ | ✅ | ✅ | 128B 2-cache-line nodes + 288B SoA `Tri8` vertex blocks |
+| **BVH & Geometry** | 8-wide quantized BVH (`CWBVH8` / `MBVH8`) + AVX2 watertight `Tri8` | ✅ | ✅ | ✅ | ✅ | 128B 2-cache-line nodes + 288B SoA `Tri8` vertex blocks; compact outlined traversal + stackless leaf-only root |
 | **BVH & Geometry** | Dedicated `AlphaTri8` SoA leaf (inline UV + alpha sidecar) | ✅ | ✅ | ✅ | ✅ | Avoids generic primitive fallback on alpha-masked foliage/meshes |
-| **BVH & Geometry** | 64B 1-cache-line `HotCurve` + low-RSS curve ingestion | ✅ | ✅ | ✅ | ✅ | Pre-blossomed control points + quantized `u` range / on-the-fly split |
+| **BVH & Geometry** | 64B 1-cache-line `HotCurve` + parent-indexed curve ingestion | ✅ | ✅ | ✅ | ✅ | Pre-blossomed control points + quantized `u` range; parent-indexed batches avoid expanded curve arrays |
 | **BVH & Geometry** | 64B 1-cache-line inline `HotBLP` / `HotQuad` leaf | ✅ | ✅ | ✅ | ✅ | Inline 64B bilinear patch leaves with alpha-test & deferred SI across all 4 ports |
-| **BVH & Geometry** | 2-level TLAS/BLAS instancing + inline `HotInstance` | ✅ | ✅ | ✅ | ✅ | Direct ray transform into shared prototype BLAS |
-| **BVH & Geometry** | Deferred `SurfaceInteraction` construction (closest hit only) | ✅ | ✅ | ✅ | ✅ | Evaluates shading normals/partials at most once per ray |
-| **BVH & Geometry** | Parallel SAH BVH2 + parallel CWBVH8 collapse + parallel displacement | ✅ | ✅ | ✅ | ✅ | Multi-threaded top-frontier binning, LPT subtree scheduling, BFS displace |
+| **BVH & Geometry** | 2-level TLAS/BLAS instancing + inline `HotInstance` | ✅ | ✅ | ✅ | ✅ | Direct ray transform into shared prototype BLAS with compact raw-hit BLAS traversal |
+| **BVH & Geometry** | Deferred `SurfaceInteraction` construction (closest hit only) | ✅ | ✅ | ✅ | ✅ | Evaluates shading normals/partials at most once per ray; unmanaged raw winner in `cs/` (zero hot write barriers) |
+| **BVH & Geometry** | Parallel SAH BVH2 + parallel CWBVH8 collapse + parallel displacement | ✅ | ✅ | ✅ | ✅ | Multi-threaded top-frontier binning, 32B indexed build nodes (`v4o/`), LPT subtree scheduling, BFS displace |
 | **BVH & Geometry** | O(1)-scratch in-place parallel Hoare BVH partitioning | ⚠️ | ✅ | ✅ | ⚠️ | `v4o/` & `ll/` partition in-place; `cs/` & `c/` use a ping-pong buffer (`c/` frees it before `BVH2` page-faulting) |
 | **BVH & Geometry** | Low-RSS geometry & BVH build cleanup | ✅ | ✅ | ✅ | ✅ | Compact prim refs, destructive/consume builds, staged large BLAS builds, early temp frees |
 | **BVH & Geometry** | Post-BVH original `mesh->p` vertex array drop *(future)* | ❌ | ❌ | ❌ | ❌ | `Tri8` already embeds vertex positions; dropping `mesh->p` on non-emissive meshes saves ~1.7 GiB steady RSS on `kroken` |
-| **Shading & Math** | `LightBVH` 2-wide SIMD `Importance2` | ✅ | ✅ | ✅ | ✅ | Evaluates both child importances simultaneously in SIMD |
+| **Shading & Math** | Full-importance `LightBVH` 2-wide SIMD with precomputed sibling constants | ✅ | ✅ | ✅ | ✅ | Exact upstream directional/normal cone importance in `Sample` & `PMF` with decoded sibling-pair constants |
 | **Shading & Math** | 4-wide SIMD `SampledSpectrum` + vectorized `FastExp4` | ✅ | ✅ | ✅ | ✅ | `Vector128<float>` / `__m128` / `<4 x float>` / `f32x4` hero-wavelength math |
 | **Shading & Math** | 4-lobe SIMD `HairBxDF` + pre-baked melanin attenuation | ✅ | ✅ | ✅ | ✅ | Vectorized longitudinal/azimuthal lobes (`R`, `TT`, `TRT`, `TRRT+`) |
-| **Shading & Math** | `Diffuse` world-space fast path + `LayeredBxDF` fused `f_and_pdf` + 4-wide `FrComplex` | ✅ | ✅ | ✅ | ✅ | Skips frame transforms on diffuse surfaces and merges layered BxDF eval+PDF |
+| **Shading & Math** | `Diffuse` world-space fast path + deferred/compact `LayeredBxDF` + 4-wide `FrComplex` | ✅ | ✅ | ✅ | ✅ | Skips frame transforms on diffuse, defers expensive layered PDF past visibility, prepared per-hit shading (`ll/`) |
 | **Integrator & Sampling** | CPU Path/VolPath ray-differential skip + `!hasMedia` fast path + const spectrum pre-bake | ✅ | ✅ | ✅ | ✅ | Skips differentials when no filtered textures exist; bypasses media dispatch in vacuum scenes |
 | **Integrator & Sampling** | CPU tiled Wavefront integrator (`--wavefront`) | ✅ | ✅ | ✅ | ✅ | Cache-resident SoA per-tile ray queues on CPU |
-| **Integrator & Sampling** | Sampler pixel / Morton metadata cache (`StartPixelSample`) | ✅ | ✅ | ✅ | ✅ | Caches per-pixel Morton/Halton/seed metadata across samples in all 4 ports |
+| **Integrator & Sampling** | 8-dimensional transposed SIMD Sobol + pixel/Morton sampler cache | ✅ | ✅ | ✅ | ✅ | Bit-exact 8-wide transposed direction-matrix Sobol + `FastOwen8` + per-pixel Morton/Halton metadata cache |
 | **Integrator & Sampling** | Lock-free per-tile `RGBFilm` flush | ✅ | ✅ | ✅ | ✅ | Eliminates per-sample atomic/mutex contention during film splatting |
 | **Integrator & Sampling** | Primary-ray 4/8-wide Ray Packet traversal *(future)* | ❌ | ❌ | ❌ | ❌ | Coherent camera-ray packet traversal not yet implemented in any port |
-| **Textures & Media** | Compact `u8`/`f16` MIPMap + parallel pyramid + SIMD EWA/Bilerp + `IsPow2` wrap | ✅ | ✅ | ✅ | ✅ | Cuts texture RSS up to 4x–5x (e.g. `bistro`) and accelerates EWA filtering |
-| **Textures & Media** | NanoVDB `ReadAccessor` reuse + fused achromatic delta/ratio tracking | ✅ | ✅ | ✅ | ✅ | Register-resident single-channel tracking with zero virtual calls |
-| **Textures & Media** | Inline zero-alloc 3D DDA `RGBGridMedium` majorant iterator | ✅ | ✅ | ✅ | ✅ | Stack-allocated 3D DDA empty-voxel skipping without heap or virtual overhead |
-| **Textures & Media** | Non-blocking parallel asset, texture, and PLY loading | ✅ | ✅ | ✅ | ✅ | Parallel image decoding, MIPMap generation, and PLY parsing |
-| **Runtime & Build** | Transparent Huge Pages (`madvise(MADV_HUGEPAGE)`) for large allocations | ✅ | ✅ | ✅ | ✅ | Reduces dTLB misses on multi-GB BVH/mesh arrays (>= 2 MiB) on Linux across all 4 ports |
+| **Textures & Media** | Compact `u8`/`f16` MIPMap + parallel pyramid + SIMD EWA/Bilerp + `IsPow2` wrap | ✅ | ✅ | ✅ | ✅ | Zero-copy/pooled PNG→level-0 ingest, single-channel scalar filtering, up to 4x–5x texture RSS savings |
+| **Textures & Media** | NanoVDB `ReadAccessor` reuse + 2-leaf boundary fast path + achromatic tracking | ✅ | ✅ | ✅ | ✅ | Persistent cached accessor, single-axis 2-leaf trilinear, specialized non-emissive delta/ratio tracking |
+| **Textures & Media** | Inline zero-alloc 3D DDA `RGBGridMedium` majorant iterator | ✅ | ✅ | ✅ | ✅ | Stack-allocated SIMD-initialized 3D DDA empty-voxel skipping without heap or virtual overhead |
+| **Textures & Media** | Non-blocking parallel asset, texture, and PLY loading + streaming parser | ✅ | ✅ | ✅ | ✅ | Bounded worker pools, SIMD PNG/Adler-32, streaming UTF-8 parser (`cs/`), parallel PLY/MIPMap |
+| **Runtime & Build** | Transparent Huge Pages (`madvise(MADV_HUGEPAGE)`) for large allocations | ✅ | ✅ | ✅ | ✅ | Page-aligned `MADV_HUGEPAGE` on dense `>= 2 MiB` BVH/mesh/texture allocations on Linux across all 4 ports |
 | **Runtime & Build** | `preserve_all` calling convention for hot NanoVDB probes | ➖ | ✅ | ✅ | ✅ | Cold NanoVDB leaf-miss/boundary probes preserve caller registers (`preserve_allcc` / `__attribute__((preserve_all))`) |
-| **Runtime & Build** | LTO / aggressive inlining / Zero-CRT (`NeededLibraries: []`) | ✅ | ✅ | ✅ | ✅ | `.NET 11` Tiered JIT (`cs/`), Clang 23 ThinLTO (`v4o/`, `c/`), LLVM 23 LTO (`ll/`); `ll/` & `c/` are Zero-CRT |
+| **Runtime & Build** | LTO / aggressive inlining / Zero-CRT (`NeededLibraries: []`) | ✅ | ✅ | ✅ | ✅ | `.NET 11` Dynamic Tiered PGO (`cs/`), Clang 23 ThinLTO (`v4o/`, `c/`), LLVM 23 Full LTO (`ll/`); `ll/` & `c/` are Zero-CRT |
 | **Runtime & Build** | Profile-Guided Optimization (PGO) / BOLT *(future)* | ✅ | ❌ | ❌ | ❌ | `.NET 11` enables Dynamic PGO by default; static PGO/BOLT not yet wired for `v4o/`, `ll/`, `c/` |
 
 ## Remaining Cross-Port Trade-offs

@@ -249,17 +249,16 @@ void sys_parallel_for(i64 start, i64 end, i64 chunk, SysParallelRangeFn fn, void
 
     // Run serially if single-threaded, tiny range, nested call from a worker thread,
     // or pool is currently owned by an active outer parallel dispatch (deadlock-free).
-    volatile u8 sp_probe = 0;
-    i32 my_tid = find_worker_tid((const void *)&sp_probe);
-    if (g_pool_nthreads <= 1 || total <= (u64)chunk || my_tid != 0) {
-        fn(start, end, my_tid, ctx);
+    // Note: g_pool_mutex.state is guaranteed non-zero while any pool worker runs fn().
+    if (g_pool_nthreads <= 1 || total <= (u64)chunk) {
+        fn(start, end, sys_parallel_tid(), ctx);
         return;
     }
 
     i32 expected = 0;
     if (!atomic_compare_exchange_strong_explicit(&g_pool_mutex.state, &expected, 1,
                                                  memory_order_acquire, memory_order_relaxed)) {
-        fn(start, end, 0, ctx);
+        fn(start, end, sys_parallel_tid(), ctx);
         return;
     }
     i32 nbg = g_pool_nthreads - 1;

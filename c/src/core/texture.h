@@ -146,6 +146,8 @@ typedef struct PbrtMIPMap {
 
 PbrtMIPMapOptions pbrt_mipmap_options_default(void);
 bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOptions opt);
+/* Ownership-transfer variant: moves compatible pow2 u8/f32 level-0 buffer out of *img (zero copy). */
+bool pbrt_mipmap_init_from_image_consume(PbrtMIPMap *mm, CImage *img, PbrtMIPMapOptions opt);
 bool pbrt_mipmap_init_from_file(PbrtMIPMap *mm, const char *path, PbrtMIPMapOptions opt);
 void pbrt_mipmap_destroy(PbrtMIPMap *mm);
 

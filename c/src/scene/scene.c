@@ -157,58 +157,30 @@ static bool simap_upsert(StrIntMap *m, const char *key, i32 val) {
 }
 
 /*
- * Deadlock-free outer parallel runner using sys_thread_spawn + atomic work stealing.
- * Used ONLY for outer loops whose body may invoke inner sys_parallel_for (PLY decode,
- * EXR decode, BLAS build), since the main thread running inside sys_parallel_for holds
- * g_pool_mutex and cannot re-enter sys_parallel_for.
+ * Bounded outer parallel runner reusing the persistent worker pool via sys_parallel_for.
+ * Inner sys_parallel_for calls (mipmap downsample, PLY decode, BLAS build) detect that the
+ * pool is already active and execute serially without spawning extra threads or oversubscribing.
  */
-typedef struct OuterParCtx {
-    _Atomic i64 next_idx;
-    i64         count;
-    void      (*fn)(i64 idx, void *user);
-    void       *user;
-} OuterParCtx;
+typedef struct OuterParPoolCtx {
+    void (*fn)(i64 idx, void *user);
+    void  *user;
+} OuterParPoolCtx;
 
-static void outer_par_worker(void *raw) {
-    OuterParCtx *c = (OuterParCtx *)raw;
-    for (;;) {
-        i64 idx = atomic_fetch_add_explicit(&c->next_idx, 1, memory_order_relaxed);
-        if (idx >= c->count) break;
+static void outer_par_pool_trampoline(i64 s, i64 e, i32 tid, void *raw) {
+    (void)tid;
+    OuterParPoolCtx *c = (OuterParPoolCtx *)raw;
+    for (i64 idx = s; idx < e; ++idx)
         c->fn(idx, c->user);
-    }
 }
 
 static void run_outer_parallel(i64 count, void (*fn)(i64 idx, void *user), void *user) {
     if (count <= 0 || !fn) return;
-    i32 nthreads = sys_parallel_nthreads();
-    if (count == 1 || nthreads <= 1) {
+    if (count == 1 || sys_parallel_nthreads() <= 1) {
         for (i64 i = 0; i < count; ++i) fn(i, user);
         return;
     }
-    i32 w = (i32)(count < (i64)nthreads ? count : (i64)nthreads);
-    if (w > 64) w = 64;
-    if (w <= 1) {
-        for (i64 i = 0; i < count; ++i) fn(i, user);
-        return;
-    }
-
-    OuterParCtx ctx = {
-        .next_idx = 0,
-        .count    = count,
-        .fn       = fn,
-        .user     = user,
-    };
-    SysThread threads[63];
-    i32 spawned = 0;
-    for (i32 i = 0; i < w - 1; ++i) {
-        if (sys_thread_spawn(&threads[spawned], outer_par_worker, &ctx, 8u * 1024u * 1024u))
-            ++spawned;
-        else
-            break;
-    }
-    outer_par_worker(&ctx);
-    for (i32 i = 0; i < spawned; ++i)
-        sys_thread_join(&threads[i]);
+    OuterParPoolCtx ctx = { fn, user };
+    sys_parallel_for(0, count, 1, outer_par_pool_trampoline, &ctx);
 }
 
 /* ============================================================================
@@ -312,7 +284,8 @@ static bool append_attr_params(SysArena *a, PbrtParamList *dst, const PbrtParamL
     return true;
 }
 
-/* Resolve relative asset path against root scene dir (pbrt-v4 convention) with fallback to loc dir. */
+/* Resolve relative asset path against root scene dir (pbrt-v4 convention) with fallback to loc dir.
+ * Avoids redundant stat/open probes when loc.filename shares root_dir (zero fallback possible). */
 static char *resolve_asset_path(const char *root_dir, PbrtFileLoc loc, const char *raw) {
     if (!raw || raw[0] == '\0') return nullptr;
     if (raw[0] == '/') return c_path_normalize(raw);
@@ -322,25 +295,27 @@ static char *resolve_asset_path(const char *root_dir, PbrtFileLoc loc, const cha
     if (!j1) return nullptr;
     char *n1 = c_path_normalize(j1);
     sys_free(j1);
-    if (n1 && sys_file_exists(n1)) return n1;
+    if (!n1) return nullptr;
 
     if (loc.filename && loc.filename[0] && loc.filename[0] != '<') {
         char *fdir = c_path_dirname(loc.filename);
         if (fdir && !c_streq(fdir, base)) {
-            char *j2 = c_path_join(fdir, raw);
-            sys_free(fdir);
-            if (j2) {
-                char *n2 = c_path_normalize(j2);
-                sys_free(j2);
-                if (n2 && sys_file_exists(n2)) {
-                    sys_free(n1);
-                    return n2;
+            if (!sys_file_exists(n1)) {
+                char *j2 = c_path_join(fdir, raw);
+                sys_free(fdir);
+                if (j2) {
+                    char *n2 = c_path_normalize(j2);
+                    sys_free(j2);
+                    if (n2 && sys_file_exists(n2)) {
+                        sys_free(n1);
+                        return n2;
+                    }
+                    sys_free(n2);
                 }
-                sys_free(n2);
+                return n1;
             }
-        } else {
-            sys_free(fdir);
         }
+        sys_free(fdir);
     }
     return n1;
 }
@@ -2071,11 +2046,11 @@ typedef struct StreamImgMipCtx {
     MipmapCacheEntry *mm_cache;
     const i32        *mm_head; /* CSR offsets per raw_img (len n_raw_imgs + 1) */
     const i32        *mm_list; /* mm_cache indices grouped by raw_img */
+    const i32        *order;   /* optional indirect index list (nullptr => identity) */
     bool              quiet;
 } StreamImgMipCtx;
 
-static void stream_img_mip_worker(i64 idx, void *raw) {
-    StreamImgMipCtx *c = (StreamImgMipCtx *)raw;
+static void stream_img_mip_one(i64 idx, StreamImgMipCtx *c) {
     RawImgEntry *ent = &c->raw_imgs[idx];
     ent->loaded = ent->keep_for_light
                       ? c_image_read(ent->path, ent->enc, ent->gamma, &ent->img)
@@ -2100,14 +2075,24 @@ static void stream_img_mip_worker(i64 idx, void *raw) {
         /* CRITICAL: keep scale=1, invert=false on shared MIPMap; per-tex scale/invert runs in eval! */
         opt.scale          = 1.0f;
         opt.invert         = false;
-        me->ok = pbrt_mipmap_init_from_image(&me->mm, &ent->img, opt);
+        /* Transfer compatible level-0 buffer ownership directly on last dependent MIPMap! */
+        if (!ent->keep_for_light && k == m1 - 1)
+            me->ok = pbrt_mipmap_init_from_image_consume(&me->mm, &ent->img, opt);
+        else
+            me->ok = pbrt_mipmap_init_from_image(&me->mm, &ent->img, opt);
     }
 
-    /* Immediately free decoded f32 CImage once all dependent MIPMaps are built (slashes peak RSS!) */
+    /* Immediately free decoded CImage once all dependent MIPMaps are built (slashes peak RSS!) */
     if (!ent->keep_for_light) {
         c_image_free(&ent->img);
         ent->loaded = false;
     }
+}
+
+static void stream_img_mip_worker(i64 idx, void *raw) {
+    StreamImgMipCtx *c = (StreamImgMipCtx *)raw;
+    i64 rid = c->order ? (i64)c->order[idx] : idx;
+    stream_img_mip_one(rid, c);
 }
 
 typedef struct PtexLoadCtx {
@@ -2193,12 +2178,45 @@ static void load_all_assets_parallel(SceneBuilder *b, PbrtScene *s) {
             sys_free(cursor);
 
             StreamImgMipCtx sctx = {
-                b->raw_imgs, b->mm_cache, mm_head, mm_list, b->opts.quiet
+                b->raw_imgs, b->mm_cache, mm_head, mm_list, nullptr, b->opts.quiet
             };
-            if (b->n_raw_imgs == 1)
-                stream_img_mip_worker(0, &sctx);
-            else
+            i32 nthreads = sys_parallel_nthreads();
+            if (b->n_raw_imgs == 1 || nthreads <= 1) {
+                for (i32 i = 0; i < b->n_raw_imgs; ++i)
+                    stream_img_mip_one(i, &sctx);
+            } else if (b->n_raw_imgs < nthreads) {
+                /* Few images: decode EXRs directly first (full pool parallelism per EXR),
+                 * then run remaining images concurrently on the bounded persistent pool. */
+                i32 *rem = (i32 *)sys_alloc((usize)b->n_raw_imgs * sizeof(i32));
+                i32 n_rem = 0;
+                for (i32 i = 0; i < b->n_raw_imgs; ++i) {
+                    if (b->raw_imgs[i].is_exr)
+                        stream_img_mip_one(i, &sctx);
+                    else if (rem)
+                        rem[n_rem++] = i;
+                }
+                if (rem && n_rem > 0) {
+                    sctx.order = rem;
+                    run_outer_parallel(n_rem, stream_img_mip_worker, &sctx);
+                } else if (!rem) {
+                    for (i32 i = 0; i < b->n_raw_imgs; ++i)
+                        if (!b->raw_imgs[i].is_exr) stream_img_mip_one(i, &sctx);
+                }
+                sys_free(rem);
+            } else {
+                /* Many images: schedule EXRs first on bounded persistent pool to prevent tail stragglers. */
+                i32 *order = (i32 *)sys_alloc((usize)b->n_raw_imgs * sizeof(i32));
+                if (order) {
+                    i32 k = 0;
+                    for (i32 i = 0; i < b->n_raw_imgs; ++i)
+                        if (b->raw_imgs[i].is_exr) order[k++] = i;
+                    for (i32 i = 0; i < b->n_raw_imgs; ++i)
+                        if (!b->raw_imgs[i].is_exr) order[k++] = i;
+                    sctx.order = order;
+                }
                 run_outer_parallel(b->n_raw_imgs, stream_img_mip_worker, &sctx);
+                sys_free(order);
+            }
 
             for (i32 i = 0; i < b->n_mm_cache; ++i) {
                 if (b->mm_cache[i].ok) {
@@ -4491,7 +4509,7 @@ PbrtSceneOptions pbrt_scene_options_default(void) {
 static void builder_init(SceneBuilder *b, const char *root_dir, const PbrtSceneOptions *opts) {
     memset(b, 0, sizeof(*b));
     sys_arena_init(&b->arena, 256u * 1024u);
-    b->root_dir = c_strdup((root_dir && root_dir[0]) ? root_dir : ".");
+    b->root_dir = (root_dir && root_dir[0]) ? c_path_normalize(root_dir) : c_strdup(".");
     b->opts     = opts ? *opts : pbrt_scene_options_default();
     if (!(b->opts.displacement_edge_scale > 0.0f))
         b->opts.displacement_edge_scale = 1.0f;

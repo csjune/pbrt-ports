@@ -228,6 +228,7 @@ struct PbrtBVH {
     /* Fast traversal hints */
     bool has_tri8;
     bool has_hot_curves;
+    bool root_leaf_only;
 };
 
 typedef struct PbrtBVHBuilder {

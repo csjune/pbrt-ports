@@ -31,12 +31,15 @@ enum : i64 {
     SYS_MKDIRAT           = 258,
     SYS_UNLINKAT          = 263,
     SYS_READLINKAT        = 267,
+    SYS_FACCESSAT         = 269,
     SYS_RENAMEAT2         = 316,
     SYS_STATX             = 332,
 };
 
 enum : i32 {
     AT_FDCWD       = -100,
+    F_OK           = 0,
+    R_OK           = 4,
     O_RDONLY       = 0,
     O_WRONLY       = 1,
     O_RDWR         = 2,
@@ -203,6 +206,10 @@ PBRT_INLINE i32 sys_close(i32 fd) {
 
 PBRT_INLINE i32 sys_openat(i32 dirfd, const char *path, i32 flags, u32 mode) {
     return (i32)sys_call4(SYS_OPENAT, dirfd, (i64)(uintptr_t)path, flags, mode);
+}
+
+PBRT_INLINE i32 sys_faccessat(i32 dirfd, const char *path, i32 mode) {
+    return (i32)sys_call3(SYS_FACCESSAT, dirfd, (i64)(uintptr_t)path, mode);
 }
 
 PBRT_INLINE i32 sys_fstat(i32 fd, SysStat *st) {

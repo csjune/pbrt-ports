@@ -20,11 +20,9 @@ bool sys_write_all(i32 fd, const void *buf, usize len) {
 }
 
 bool sys_file_exists(const char *path) {
-    i32 fd = sys_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0)
+    if (!path || !path[0])
         return false;
-    (void)sys_close(fd);
-    return true;
+    return sys_faccessat(AT_FDCWD, path, R_OK) == 0;
 }
 
 i64 sys_file_size(const char *path) {
@@ -37,6 +35,31 @@ i64 sys_file_size(const char *path) {
     return r == 0 ? st.st_size : -1;
 }
 
+static u8 *sys_read_fd_sized(i32 fd, usize sz, usize *out_size) {
+    u8 *buf = (u8 *)sys_alloc(sz + 1);
+    if (!buf) {
+        (void)sys_close(fd);
+        return nullptr;
+    }
+    usize got = 0;
+    while (got < sz) {
+        isize r = sys_read(fd, buf + got, sz - got);
+        if (r < 0) {
+            if (r == -EINTR) continue;
+            sys_free(buf);
+            (void)sys_close(fd);
+            return nullptr;
+        }
+        if (r == 0)
+            break;
+        got += (usize)r;
+    }
+    buf[got] = 0;
+    (void)sys_close(fd);
+    if (out_size) *out_size = got;
+    return buf;
+}
+
 u8 *sys_read_entire_file(const char *path, usize *out_size) {
     if (out_size) *out_size = 0;
     i32 fd = sys_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
@@ -47,31 +70,8 @@ u8 *sys_read_entire_file(const char *path, usize *out_size) {
         (void)sys_close(fd);
         return nullptr;
     }
-    if (st.st_size > 0) {
-        usize sz = (usize)st.st_size;
-        u8 *buf = (u8 *)sys_alloc(sz + 1);
-        if (!buf) {
-            (void)sys_close(fd);
-            return nullptr;
-        }
-        usize got = 0;
-        while (got < sz) {
-            isize r = sys_read(fd, buf + got, sz - got);
-            if (r < 0) {
-                if (r == -EINTR) continue;
-                sys_free(buf);
-                (void)sys_close(fd);
-                return nullptr;
-            }
-            if (r == 0)
-                break;
-            got += (usize)r;
-        }
-        buf[got] = 0;
-        (void)sys_close(fd);
-        if (out_size) *out_size = got;
-        return buf;
-    }
+    if (st.st_size > 0)
+        return sys_read_fd_sized(fd, (usize)st.st_size, out_size);
     // Special files (like /proc/self/status) report st_size == 0 -> read dynamically
     usize cap = 4096;
     usize got = 0;
@@ -128,8 +128,7 @@ u8 *sys_mmap_file(const char *path, usize *out_size, bool *out_is_mmap) {
         return empty;
     }
     if (sz < 16u * 1024u * 1024u) {
-        (void)sys_close(fd);
-        u8 *buf = sys_read_entire_file(path, out_size);
+        u8 *buf = sys_read_fd_sized(fd, sz, out_size);
         if (out_is_mmap) *out_is_mmap = false;
         return buf;
     }

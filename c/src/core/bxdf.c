@@ -147,8 +147,8 @@ PBRT_INLINE BSDFSample diffuse_sample_f(SampledSpectrum R, Vec3f wo, Vec2f u, u3
 }
 
 /* --- Conductor --- */
-PBRT_INLINE SampledSpectrum conductor_f(TrowbridgeReitz tr, SampledSpectrum eta, SampledSpectrum k,
-                                        Vec3f wo, Vec3f wi) {
+PBRT_NOINLINE static SampledSpectrum conductor_f(TrowbridgeReitz tr, SampledSpectrum eta, SampledSpectrum k,
+                                                 Vec3f wo, Vec3f wi) {
     if (!pbrt_same_hemisphere(wo, wi) || tr_is_smooth(tr)) return spec_zero();
     f32 cos_o = pbrt_abs_cos_theta(wo), cos_i = pbrt_abs_cos_theta(wi);
     if (cos_o == 0.0f || cos_i == 0.0f) return spec_zero();
@@ -160,7 +160,7 @@ PBRT_INLINE SampledSpectrum conductor_f(TrowbridgeReitz tr, SampledSpectrum eta,
     return F * (tr_D(tr, wm) * tr_G(tr, wo, wi) / (4.0f * cos_i * cos_o));
 }
 
-PBRT_INLINE f32 conductor_pdf(TrowbridgeReitz tr, Vec3f wo, Vec3f wi, u32 sample_flags) {
+PBRT_NOINLINE static f32 conductor_pdf(TrowbridgeReitz tr, Vec3f wo, Vec3f wi, u32 sample_flags) {
     if (!(sample_flags & PBRT_RT_REFLECTION) || !pbrt_same_hemisphere(wo, wi) || tr_is_smooth(tr))
         return 0.0f;
     Vec3f wm = v3_add(wo, wi);
@@ -173,8 +173,8 @@ PBRT_INLINE f32 conductor_pdf(TrowbridgeReitz tr, Vec3f wo, Vec3f wi, u32 sample
     return tr_G1(tr, wo) * tr_D(tr, wm) / (4.0f * pbrt_abs_cos_theta(wo));
 }
 
-PBRT_INLINE BSDFSample conductor_sample_f(TrowbridgeReitz tr, SampledSpectrum eta, SampledSpectrum k,
-                                          Vec3f wo, Vec2f u, u32 sample_flags) {
+PBRT_NOINLINE static BSDFSample conductor_sample_f(TrowbridgeReitz tr, SampledSpectrum eta, SampledSpectrum k,
+                                                   Vec3f wo, Vec2f u, u32 sample_flags) {
     if (!(sample_flags & PBRT_RT_REFLECTION)) return bsdf_invalid();
     if (tr_is_smooth(tr)) {
         Vec3f wi = { -wo.x, -wo.y, wo.z };
@@ -208,8 +208,8 @@ PBRT_INLINE u32 dielectric_flags(f32 eta, TrowbridgeReitz tr) {
     return f | (tr_is_smooth(tr) ? PBRT_BXDF_SPECULAR : PBRT_BXDF_GLOSSY);
 }
 
-PBRT_INLINE SampledSpectrum dielectric_f(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, Vec3f wi,
-                                         PbrtTransportMode mode) {
+PBRT_NOINLINE static SampledSpectrum dielectric_f(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, Vec3f wi,
+                                                  PbrtTransportMode mode) {
     if (eta == 1.0f || tr_is_smooth(tr)) return spec_zero();
     f32 cos_o = pbrt_cos_theta(wo), cos_i = pbrt_cos_theta(wi);
     if (cos_o == 0.0f || cos_i == 0.0f) return spec_zero();
@@ -245,7 +245,7 @@ PBRT_INLINE SampledSpectrum dielectric_f(f32 eta, f32 inv_eta, TrowbridgeReitz t
     }
 }
 
-PBRT_INLINE f32 dielectric_pdf(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, Vec3f wi, u32 sample_flags) {
+PBRT_NOINLINE static f32 dielectric_pdf(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, Vec3f wi, u32 sample_flags) {
     if (eta == 1.0f || tr_is_smooth(tr)) return 0.0f;
     f32 cos_o = pbrt_cos_theta(wo), cos_i = pbrt_cos_theta(wi);
     if (cos_o == 0.0f || cos_i == 0.0f) return 0.0f;
@@ -286,8 +286,8 @@ PBRT_INLINE f32 dielectric_pdf(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f w
     }
 }
 
-PBRT_INLINE BSDFSample dielectric_sample_f(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, f32 uc, Vec2f u,
-                                           PbrtTransportMode mode, u32 sample_flags) {
+PBRT_NOINLINE static BSDFSample dielectric_sample_f(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, f32 uc, Vec2f u,
+                                                    PbrtTransportMode mode, u32 sample_flags) {
     if (eta == 1.0f || tr_is_smooth(tr)) {
         f32 cos_o = pbrt_cos_theta(wo);
         f32 etap, inv_etap, cos_i_abs, cos_t;
@@ -368,24 +368,35 @@ PBRT_INLINE BSDFSample dielectric_sample_f(f32 eta, f32 inv_eta, TrowbridgeReitz
     }
 }
 
-/* Lightweight transmission-only dielectric sampler for LayeredBxDF::PDF
+/* Deterministic smooth dielectric refraction helper (shared by layered_f & layered_pdf) */
+PBRT_INLINE bool dielectric_smooth_trans(f32 eta, f32 inv_eta, Vec3f wo,
+                                         Vec3f *out_wi, f32 *out_T, f32 *out_inv_etap) {
+    f32 cos_o = pbrt_cos_theta(wo);
+    f32 etap, inv_etap, cos_i_abs, cos_t;
+    bool tir;
+    f32 R = pbrt_fr_dielectric_snell(cos_o, eta, inv_eta, &etap, &inv_etap, &cos_i_abs, &cos_t, &tir);
+    f32 T = 1.0f - R;
+    if (tir || !(T > 0.0f)) return false;
+    f32 nz = (cos_o < 0.0f) ? -1.0f : 1.0f;
+    Vec3f wi = {
+        -wo.x * inv_etap,
+        -wo.y * inv_etap,
+        -wo.z * inv_etap + (cos_i_abs * inv_etap - cos_t) * nz
+    };
+    if (wi.z == 0.0f) return false;
+    *out_wi = wi;
+    if (out_T) *out_T = T;
+    if (out_inv_etap) *out_inv_etap = inv_etap;
+    return true;
+}
+
+/* Outlined lightweight transmission-only dielectric sampler for LayeredBxDF::PDF
  * (skips tr_lambda(wi) and ft, and skips tr_D + tr_lambda(wo) when out_pdf == nullptr). */
-PBRT_INLINE bool dielectric_sample_trans_dir(f32 eta, f32 inv_eta, TrowbridgeReitz tr,
-                                             Vec3f wo, Vec2f u, Vec3f *out_wi, f32 *out_pdf) {
+PBRT_NOINLINE static bool dielectric_sample_trans_dir(f32 eta, f32 inv_eta, TrowbridgeReitz tr,
+                                                      Vec3f wo, Vec2f u, Vec3f *out_wi, f32 *out_pdf) {
     if (eta == 1.0f || tr_is_smooth(tr)) {
-        f32 cos_o = pbrt_cos_theta(wo);
-        f32 etap, inv_etap, cos_i_abs, cos_t;
-        bool tir;
-        f32 R = pbrt_fr_dielectric_snell(cos_o, eta, inv_eta, &etap, &inv_etap, &cos_i_abs, &cos_t, &tir);
-        if (tir || R >= 1.0f) return false;
-        f32 nz = (cos_o < 0.0f) ? -1.0f : 1.0f;
-        Vec3f wi = {
-            -wo.x * inv_etap,
-            -wo.y * inv_etap,
-            -wo.z * inv_etap + (cos_i_abs * inv_etap - cos_t) * nz
-        };
-        if (wi.z == 0.0f) return false;
-        *out_wi = wi;
+        if (!dielectric_smooth_trans(eta, inv_eta, wo, out_wi, nullptr, nullptr))
+            return false;
         if (out_pdf) *out_pdf = 1.0f;
         return true;
     }
@@ -401,8 +412,8 @@ PBRT_INLINE bool dielectric_sample_trans_dir(f32 eta, f32 inv_eta, TrowbridgeRei
     if (pbrt_same_hemisphere(wo, wi) || wi.z == 0.0f) return false;
     f32 wm_z2 = wm.z * wm.z;
     if (wm_z2 * wm_z2 < 1e-16f) return false;
+    f32 wi_dot_wm = v3_dot(wi, wm);
     if (out_pdf) {
-        f32 wi_dot_wm = v3_dot(wi, wm);
         f32 denom = f32_sqr(wi_dot_wm + wo_dot_wm * inv_etap);
         if (denom == 0.0f) return false;
         f32 D = tr_D(tr, wm);
@@ -411,34 +422,21 @@ PBRT_INLINE bool dielectric_sample_trans_dir(f32 eta, f32 inv_eta, TrowbridgeRei
         if (!(pdf > 0.0f)) return false;
         *out_pdf = pdf;
     } else {
-        f32 wi_dot_wm = v3_dot(wi, wm);
         if (wi_dot_wm == 0.0f || wo_dot_wm == 0.0f) return false;
     }
     *out_wi = wi;
     return true;
 }
 
-/* Lightweight transmission-only dielectric sampler returning cancelled beta = f * |wi.z| / pdf */
-PBRT_INLINE bool dielectric_sample_trans_beta(f32 eta, f32 inv_eta, TrowbridgeReitz tr,
-                                              Vec3f wo, Vec2f u, PbrtTransportMode mode,
-                                              Vec3f *out_wi, f32 *out_beta) {
+/* Outlined lightweight transmission-only dielectric sampler returning cancelled beta = f * |wi.z| / pdf */
+PBRT_NOINLINE static bool dielectric_sample_trans_beta(f32 eta, f32 inv_eta, TrowbridgeReitz tr,
+                                                       Vec3f wo, Vec2f u, PbrtTransportMode mode,
+                                                       Vec3f *out_wi, f32 *out_beta) {
     if (eta == 1.0f || tr_is_smooth(tr)) {
-        f32 cos_o = pbrt_cos_theta(wo);
-        f32 etap, inv_etap, cos_i_abs, cos_t;
-        bool tir;
-        f32 R = pbrt_fr_dielectric_snell(cos_o, eta, inv_eta, &etap, &inv_etap, &cos_i_abs, &cos_t, &tir);
-        f32 T = 1.0f - R;
-        if (tir || !(T > 0.0f)) return false;
-        f32 nz = (cos_o < 0.0f) ? -1.0f : 1.0f;
-        Vec3f wi = {
-            -wo.x * inv_etap,
-            -wo.y * inv_etap,
-            -wo.z * inv_etap + (cos_i_abs * inv_etap - cos_t) * nz
-        };
-        if (wi.z == 0.0f) return false;
-        f32 b = (mode == PBRT_TRANSPORT_RADIANCE) ? (T * inv_etap * inv_etap) : T;
-        *out_wi = wi;
-        *out_beta = b;
+        f32 T, inv_etap;
+        if (!dielectric_smooth_trans(eta, inv_eta, wo, out_wi, &T, &inv_etap))
+            return false;
+        *out_beta = (mode == PBRT_TRANSPORT_RADIANCE) ? (T * inv_etap * inv_etap) : T;
         return true;
     }
     Vec3f wm = tr_sample_wm(tr, wo, u);
@@ -465,8 +463,80 @@ PBRT_INLINE bool dielectric_sample_trans_beta(f32 eta, f32 inv_eta, TrowbridgeRe
     return true;
 }
 
-static SampledSpectrum conductor_f_and_pdf(TrowbridgeReitz tr, SampledSpectrum eta, SampledSpectrum k,
-                                           Vec3f wo, Vec3f wi, u32 sample_flags, f32 *out_pdf) {
+/* Outlined transmission-only dielectric sampler returning scalar (wi, ft, pdf) without BSDFSample */
+PBRT_NOINLINE static bool dielectric_sample_trans_f_pdf(f32 eta, f32 inv_eta, TrowbridgeReitz tr,
+                                                        Vec3f wo, Vec2f u, PbrtTransportMode mode,
+                                                        Vec3f *out_wi, f32 *out_f, f32 *out_pdf) {
+    if (eta == 1.0f || tr_is_smooth(tr)) {
+        f32 T, inv_etap;
+        Vec3f wi;
+        if (!dielectric_smooth_trans(eta, inv_eta, wo, &wi, &T, &inv_etap))
+            return false;
+        f32 ft = T / c_fabsf(wi.z);
+        if (mode == PBRT_TRANSPORT_RADIANCE) ft *= (inv_etap * inv_etap);
+        if (!(ft > 0.0f)) return false;
+        *out_wi  = wi;
+        *out_f   = ft;
+        *out_pdf = 1.0f;
+        return true;
+    }
+    Vec3f wm = tr_sample_wm(tr, wo, u);
+    f32 wo_dot_wm = v3_dot(wo, wm);
+    f32 etap, inv_etap, cos_i_abs, cos_t;
+    bool tir;
+    f32 R = pbrt_fr_dielectric_snell(wo_dot_wm, eta, inv_eta, &etap, &inv_etap, &cos_i_abs, &cos_t, &tir);
+    f32 T = 1.0f - R;
+    if (tir || !(T > 0.0f)) return false;
+    Vec3f n_eff = (wo_dot_wm < 0.0f) ? v3_neg(wm) : wm;
+    Vec3f wi = v3_add(v3_scale(wo, -inv_etap),
+                      v3_scale(n_eff, cos_i_abs * inv_etap - cos_t));
+    if (pbrt_same_hemisphere(wo, wi) || wi.z == 0.0f) return false;
+    f32 wi_dot_wm = v3_dot(wi, wm);
+    f32 denom = f32_sqr(wi_dot_wm + wo_dot_wm * inv_etap);
+    if (denom == 0.0f) return false;
+    f32 D     = tr_D(tr, wm);
+    f32 lam_o = tr_lambda(tr, wo);
+    f32 lam_i = tr_lambda(tr, wi);
+    f32 num_abs = c_fabsf(wi_dot_wm * wo_dot_wm);
+    f32 inv_denom_abs_wo = 1.0f / (denom * c_fabsf(wo.z));
+    f32 pdf = (D * num_abs * inv_denom_abs_wo) / (1.0f + lam_o);
+    f32 ft  = (T * D * num_abs * inv_denom_abs_wo) / ((1.0f + lam_o + lam_i) * c_fabsf(wi.z));
+    if (mode == PBRT_TRANSPORT_RADIANCE) ft *= (inv_etap * inv_etap);
+    if (!(ft > 0.0f) || !(pdf > 0.0f)) return false;
+    *out_wi  = wi;
+    *out_f   = ft;
+    *out_pdf = pdf;
+    return true;
+}
+
+/* Outlined reflection-only dielectric sampler returning cancelled beta = f * |wi.z| / pdf */
+PBRT_NOINLINE static bool dielectric_sample_refl_beta(f32 eta, f32 inv_eta, TrowbridgeReitz tr,
+                                                      Vec3f wo, Vec2f u, Vec3f *out_wi, f32 *out_beta) {
+    if (eta == 1.0f || tr_is_smooth(tr)) {
+        f32 R = pbrt_fr_dielectric_inv(pbrt_cos_theta(wo), eta, inv_eta);
+        if (!(R > 0.0f) || wo.z == 0.0f) return false;
+        *out_wi   = (Vec3f){ -wo.x, -wo.y, wo.z };
+        *out_beta = R;
+        return true;
+    }
+    Vec3f wm = tr_sample_wm(tr, wo, u);
+    f32 wo_dot_wm = v3_dot(wo, wm);
+    if (wo_dot_wm == 0.0f) return false;
+    f32 R = pbrt_fr_dielectric_inv(wo_dot_wm, eta, inv_eta);
+    if (!(R > 0.0f)) return false;
+    Vec3f wi = v3_sub(v3_scale(wm, 2.0f * wo_dot_wm), wo);
+    if (!pbrt_same_hemisphere(wo, wi) || wi.z == 0.0f) return false;
+    f32 wm_z2 = wm.z * wm.z;
+    if (wm_z2 * wm_z2 < 1e-16f) return false;
+    f32 lam_o = tr_lambda(tr, wo);
+    f32 lam_i = tr_lambda(tr, wi);
+    *out_wi   = wi;
+    *out_beta = R * (1.0f + lam_o) / (1.0f + lam_o + lam_i);
+    return true;
+}
+
+PBRT_NOINLINE static SampledSpectrum conductor_f_and_pdf(TrowbridgeReitz tr, SampledSpectrum eta, SampledSpectrum k,
+                                                         Vec3f wo, Vec3f wi, u32 sample_flags, f32 *out_pdf) {
     if (!pbrt_same_hemisphere(wo, wi) || tr_is_smooth(tr)) {
         if (out_pdf) *out_pdf = 0.0f;
         return spec_zero();
@@ -501,9 +571,9 @@ static SampledSpectrum conductor_f_and_pdf(TrowbridgeReitz tr, SampledSpectrum e
     return F * (D * G / (4.0f * cos_i * cos_o));
 }
 
-static SampledSpectrum dielectric_f_and_pdf(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, Vec3f wi,
-                                            PbrtTransportMode mode, u32 sample_flags,
-                                            f32 *out_pdf) {
+PBRT_NOINLINE static SampledSpectrum dielectric_f_and_pdf(f32 eta, f32 inv_eta, TrowbridgeReitz tr, Vec3f wo, Vec3f wi,
+                                                          PbrtTransportMode mode, u32 sample_flags,
+                                                          f32 *out_pdf) {
     if (eta == 1.0f || tr_is_smooth(tr)) {
         if (out_pdf) *out_pdf = 0.0f;
         return spec_zero();
@@ -596,26 +666,74 @@ static u32 layered_iface_flags(const LayeredBxDFData *ld, bool is_conductor, boo
     return spec_any_nonzero(ld->bottom_r_or_eta) ? PBRT_BXDF_DIFFUSE_REFL : PBRT_BXDF_UNSET;
 }
 
-PBRT_INLINE SampledSpectrum layered_iface_f(const LayeredBxDFData *ld, bool is_conductor, bool is_top,
-                                            Vec3f wo, Vec3f wi, PbrtTransportMode mode) {
-    if (is_top) return dielectric_f(ld->top_eta, ld->top_inv_eta, ld->top_tr, wo, wi, mode);
-    if (is_conductor) return conductor_f(ld->bottom_tr, ld->bottom_r_or_eta, ld->bottom_k, wo, wi);
+static SampledSpectrum layered_bottom_f(const LayeredBxDFData *ld, bool is_conductor,
+                                        Vec3f wo, Vec3f wi) {
+    return is_conductor
+               ? conductor_f(ld->bottom_tr, ld->bottom_r_or_eta, ld->bottom_k, wo, wi)
+               : diffuse_f(ld->bottom_r_or_eta, wo, wi);
+}
+
+static f32 layered_bottom_pdf(const LayeredBxDFData *ld, bool is_conductor,
+                              Vec3f wo, Vec3f wi, u32 sample_flags) {
+    return is_conductor
+               ? conductor_pdf(ld->bottom_tr, wo, wi, sample_flags)
+               : diffuse_pdf(wo, wi, sample_flags);
+}
+
+static SampledSpectrum layered_bottom_f_and_pdf(const LayeredBxDFData *ld, bool is_conductor,
+                                                Vec3f wo, Vec3f wi, u32 sample_flags, f32 *out_pdf) {
+    if (is_conductor)
+        return conductor_f_and_pdf(ld->bottom_tr, ld->bottom_r_or_eta, ld->bottom_k,
+                                   wo, wi, sample_flags, out_pdf);
+    if (out_pdf) *out_pdf = diffuse_pdf(wo, wi, sample_flags);
     return diffuse_f(ld->bottom_r_or_eta, wo, wi);
 }
 
-PBRT_INLINE f32 layered_iface_pdf(const LayeredBxDFData *ld, bool is_conductor, bool is_top,
-                                  Vec3f wo, Vec3f wi, u32 sample_flags) {
-    if (is_top) return dielectric_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr, wo, wi, sample_flags);
-    if (is_conductor) return conductor_pdf(ld->bottom_tr, wo, wi, sample_flags);
-    return diffuse_pdf(wo, wi, sample_flags);
+static BSDFSample layered_bottom_sample_f(const LayeredBxDFData *ld, bool is_conductor,
+                                          Vec3f wo, Vec2f u, u32 sample_flags) {
+    return is_conductor
+               ? conductor_sample_f(ld->bottom_tr, ld->bottom_r_or_eta, ld->bottom_k, wo, u, sample_flags)
+               : diffuse_sample_f(ld->bottom_r_or_eta, wo, u, sample_flags);
 }
 
-PBRT_INLINE BSDFSample layered_iface_sample_f(const LayeredBxDFData *ld, bool is_conductor, bool is_top,
-                                              Vec3f wo, f32 uc, Vec2f u,
-                                              PbrtTransportMode mode, u32 sample_flags) {
-    if (is_top) return dielectric_sample_f(ld->top_eta, ld->top_inv_eta, ld->top_tr, wo, uc, u, mode, sample_flags);
-    if (is_conductor) return conductor_sample_f(ld->bottom_tr, ld->bottom_r_or_eta, ld->bottom_k, wo, u, sample_flags);
-    return diffuse_sample_f(ld->bottom_r_or_eta, wo, u, sample_flags);
+/* Lightweight direction+PDF bottom reflector sampler for LayeredBxDF::PDF
+ * (avoids complex Fresnel and tr_lambda(wi) on rough conductors). */
+PBRT_NOINLINE static bool layered_bottom_sample_dir(const LayeredBxDFData *ld, bool is_conductor,
+                                                    Vec3f wo, Vec2f u,
+                                                    Vec3f *out_wi, f32 *out_pdf) {
+    if (!is_conductor) {
+        if (!spec_any_nonzero(ld->bottom_r_or_eta)) return false;
+        Vec3f wi = pbrt_sample_cosine_hemisphere(u);
+        if (wo.z < 0.0f) wi.z = -wi.z;
+        f32 pdf = pbrt_cosine_hemisphere_pdf(pbrt_abs_cos_theta(wi));
+        if (!(pdf > 0.0f)) return false;
+        *out_wi  = wi;
+        *out_pdf = pdf;
+        return true;
+    }
+    if (!spec_any_nonzero(ld->bottom_k) &&
+        !spec_any_nonzero(ld->bottom_r_or_eta - spec_splat(1.0f)))
+        return false;
+    if (tr_is_smooth(ld->bottom_tr)) {
+        if (wo.z == 0.0f) return false;
+        *out_wi  = (Vec3f){ -wo.x, -wo.y, wo.z };
+        *out_pdf = 1.0f;
+        return true;
+    }
+    if (wo.z == 0.0f) return false;
+    Vec3f wm = tr_sample_wm(ld->bottom_tr, wo, u);
+    f32 wo_dot_wm = v3_dot(wo, wm);
+    Vec3f wi = v3_sub(v3_scale(wm, 2.0f * wo_dot_wm), wo);
+    if (!pbrt_same_hemisphere(wo, wi) || wi.z == 0.0f || wo_dot_wm == 0.0f)
+        return false;
+    f32 D = tr_D(ld->bottom_tr, wm);
+    if (!(D > 0.0f)) return false;
+    f32 lam_o = tr_lambda(ld->bottom_tr, wo);
+    f32 pdf = D * (0.25f / c_fabsf(wo.z)) / (1.0f + lam_o);
+    if (!(pdf > 0.0f)) return false;
+    *out_wi  = wi;
+    *out_pdf = pdf;
+    return true;
 }
 
 static u64 hash_seed_vec3(u32 seed, Vec3f v) {
@@ -633,58 +751,94 @@ static u64 hash_uc_u(f32 uc, Vec2f u) {
     return pbrt_murmur_hash64a(key, sizeof(key), 0);
 }
 
-static SampledSpectrum layered_f(const LayeredBxDFData *ld, bool is_conductor,
-                                 Vec3f wo, Vec3f wi, PbrtTransportMode mode) {
-    SampledSpectrum f = spec_zero();
+/* Outlined volume-scattering step for coated layers with nonzero medium albedo.
+ * Returns true if the depth iteration was consumed (scatter or zero-step continue). */
+PBRT_NOINLINE static bool layered_f_volume_step(
+    const LayeredBxDFData *ld, bool top_is_smooth,
+    Vec3f wi, Vec3f wis_wi, f32 wis_f, f32 wis_pdf, PbrtTransportMode mode,
+    PbrtRNG *rng, f32 *z_io, Vec3f *w_io, SampledSpectrum *beta_io, SampledSpectrum *f_io) {
+    f32 z = *z_io;
+    Vec3f w = *w_io;
+    f32 dz = pbrt_sample_exponential(pbrt_rng_f32(rng), 1.0f / c_fabsf(w.z));
+    f32 zp = (w.z > 0.0f) ? (z + dz) : (z - dz);
+    if (z == zp) return true;
+    if (0.0f < zp && zp < ld->thickness) {
+        f32 exit_z = ld->thickness;
+        f32 ph_val = pbrt_hg_p(v3_dot(v3_neg(w), v3_neg(wis_wi)), ld->g);
+        f32 wt = top_is_smooth ? 1.0f : pbrt_power_heuristic(1, wis_pdf, 1, ph_val);
+        *f_io = *f_io + (*beta_io) * ld->albedo *
+                        (wis_f * ph_val * wt * layered_tr(zp - exit_z, wis_wi) / wis_pdf);
+
+        Vec2f up = { pbrt_rng_f32(rng), pbrt_rng_f32(rng) };
+        f32 ps_pdf = 0.0f;
+        Vec3f ps_wi = pbrt_sample_hg(v3_neg(w), ld->g, up, &ps_pdf);
+        if (ps_pdf == 0.0f || ps_wi.z == 0.0f) return true;
+        *beta_io = (*beta_io) * ld->albedo;
+        *w_io = ps_wi;
+        *z_io = zp;
+
+        if (((zp < exit_z && ps_wi.z > 0.0f) || (zp > exit_z && ps_wi.z < 0.0f)) &&
+            !top_is_smooth) {
+            SampledSpectrum f_exit = dielectric_f(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                                  v3_neg(ps_wi), wi, mode);
+            if (spec_any_nonzero(f_exit)) {
+                f32 exit_pdf = dielectric_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                              wi, v3_neg(ps_wi), PBRT_RT_TRANSMISSION);
+                f32 wt2 = pbrt_power_heuristic(1, ps_pdf, 1, exit_pdf);
+                *f_io = *f_io + (*beta_io) * f_exit * (layered_tr(zp - exit_z, ps_wi) * wt2);
+            }
+        }
+        return true;
+    }
+    *z_io = f32_clamp(zp, 0.0f, ld->thickness);
+    return false;
+}
+
+PBRT_NOINLINE static SampledSpectrum layered_f(const LayeredBxDFData *ld, bool is_conductor,
+                                               Vec3f wo, Vec3f wi, PbrtTransportMode mode) {
     if (ld->two_sided && wo.z < 0.0f) {
         wo = v3_neg(wo);
         wi = v3_neg(wi);
     }
 
-    bool entered_top = ld->two_sided || (wo.z > 0.0f);
-    bool enter_is_top = entered_top;
-    bool exit_is_bottom = (pbrt_same_hemisphere(wo, wi) != entered_top);
-    bool exit_is_top = !exit_is_bottom;
-    bool non_exit_is_top = exit_is_bottom;
-    f32 exit_z = exit_is_bottom ? 0.0f : ld->thickness;
+    /* CoatedDiffuse and CoatedConductor both have opaque reflective bottoms -> zero transmission */
+    if (!pbrt_same_hemisphere(wo, wi))
+        return spec_zero();
 
-    if (pbrt_same_hemisphere(wo, wi)) {
-        f = layered_iface_f(ld, is_conductor, enter_is_top, wo, wi, mode) * (f32)ld->n_samples;
-    }
+    bool entered_top = ld->two_sided || (wo.z > 0.0f);
+    if (PBRT_UNLIKELY(!entered_top))
+        return layered_bottom_f(ld, is_conductor, wo, wi);
+
+    const bool top_is_smooth    = (ld->top_eta == 1.0f || tr_is_smooth(ld->top_tr));
+    const bool bottom_is_spec   = is_conductor && tr_is_smooth(ld->bottom_tr);
+    const bool has_albedo       = spec_any_nonzero(ld->albedo);
+
+    SampledSpectrum f = top_is_smooth
+                            ? spec_zero()
+                            : (dielectric_f(ld->top_eta, ld->top_inv_eta, ld->top_tr, wo, wi, mode) *
+                               (f32)ld->n_samples);
 
     PbrtRNG rng = pbrt_rng_make(hash_seed_vec3(ld->seed, wo), hash_vec3(wi));
-    bool has_albedo = spec_any_nonzero(ld->albedo);
-    u32 exit_flags = layered_iface_flags(ld, is_conductor, exit_is_top);
-    u32 non_exit_flags = layered_iface_flags(ld, is_conductor, non_exit_is_top);
 
     for (i32 s = 0; s < ld->n_samples; ++s) {
-        f32 uc = pbrt_rng_f32(&rng);
+        (void)pbrt_rng_f32(&rng); /* uc for wos (transmission-only) */
         Vec2f u1 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
         Vec3f wos_wi;
-        SampledSpectrum beta;
-        if (PBRT_LIKELY(enter_is_top)) {
-            f32 b_val;
-            if (!dielectric_sample_trans_beta(ld->top_eta, ld->top_inv_eta, ld->top_tr,
-                                              wo, u1, mode, &wos_wi, &b_val))
-                continue;
-            beta = spec_splat(b_val);
-        } else {
-            BSDFSample wos = layered_iface_sample_f(ld, is_conductor, false,
-                                                    wo, uc, u1, mode, PBRT_RT_TRANSMISSION);
-            if (!wos.valid || !spec_any_nonzero(wos.f) || wos.pdf == 0.0f || wos.wi.z == 0.0f)
-                continue;
-            wos_wi = wos.wi;
-            beta = wos.f * (pbrt_abs_cos_theta(wos.wi) / wos.pdf);
-        }
-
-        uc = pbrt_rng_f32(&rng);
-        Vec2f u2 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-        BSDFSample wis = layered_iface_sample_f(ld, is_conductor, exit_is_top,
-                                                wi, uc, u2, flip_mode(mode), PBRT_RT_TRANSMISSION);
-        if (!wis.valid || !spec_any_nonzero(wis.f) || wis.pdf == 0.0f || wis.wi.z == 0.0f)
+        f32 b_val;
+        if (!dielectric_sample_trans_beta(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                          wo, u1, mode, &wos_wi, &b_val))
             continue;
 
-        f32 z = entered_top ? ld->thickness : 0.0f;
+        (void)pbrt_rng_f32(&rng); /* uc for wis (transmission-only) */
+        Vec2f u2 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        Vec3f wis_wi;
+        f32 wis_f, wis_pdf;
+        if (!dielectric_sample_trans_f_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                           wi, u2, flip_mode(mode), &wis_wi, &wis_f, &wis_pdf))
+            continue;
+
+        SampledSpectrum beta = spec_splat(b_val);
+        f32 z = ld->thickness;
         Vec3f w = wos_wi;
 
         for (i32 depth = 0; depth < ld->max_depth; ++depth) {
@@ -694,96 +848,58 @@ static SampledSpectrum layered_f(const LayeredBxDFData *ld, bool is_conductor,
                 beta = beta * (1.0f / (1.0f - q));
             }
 
-            if (!has_albedo) {
+            if (PBRT_LIKELY(!has_albedo)) {
                 z = (z == ld->thickness) ? 0.0f : ld->thickness;
                 beta = beta * layered_tr(ld->thickness, w);
             } else {
-                f32 dz = pbrt_sample_exponential(pbrt_rng_f32(&rng), 1.0f / c_fabsf(w.z));
-                f32 zp = (w.z > 0.0f) ? (z + dz) : (z - dz);
-                if (z == zp) continue;
-                if (0.0f < zp && zp < ld->thickness) {
-                    f32 ph_val = pbrt_hg_p(v3_dot(v3_neg(w), v3_neg(wis.wi)), ld->g);
-                    f32 wt = 1.0f;
-                    if (!bxdf_is_specular(exit_flags))
-                        wt = pbrt_power_heuristic(1, wis.pdf, 1, ph_val);
-                    f = f + beta * ld->albedo * wis.f *
-                                (ph_val * wt * layered_tr(zp - exit_z, wis.wi) / wis.pdf);
-
-                    Vec2f up = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-                    f32 ps_pdf = 0.0f;
-                    Vec3f ps_wi = pbrt_sample_hg(v3_neg(w), ld->g, up, &ps_pdf);
-                    if (ps_pdf == 0.0f || ps_wi.z == 0.0f) continue;
-                    beta = beta * ld->albedo; /* ps->p / ps->pdf == 1 for exact HG */
-                    w = ps_wi;
-                    z = zp;
-
-                    if (((z < exit_z && w.z > 0.0f) || (z > exit_z && w.z < 0.0f)) &&
-                        !bxdf_is_specular(exit_flags)) {
-                        SampledSpectrum f_exit = layered_iface_f(ld, is_conductor, exit_is_top,
-                                                                 v3_neg(w), wi, mode);
-                        if (spec_any_nonzero(f_exit)) {
-                            f32 exit_pdf = layered_iface_pdf(ld, is_conductor, exit_is_top,
-                                                             wi, v3_neg(w), PBRT_RT_TRANSMISSION);
-                            f32 wt2 = pbrt_power_heuristic(1, ps_pdf, 1, exit_pdf);
-                            f = f + beta * f_exit * (layered_tr(zp - exit_z, ps_wi) * wt2);
-                        }
-                    }
+                if (layered_f_volume_step(ld, top_is_smooth, wi, wis_wi, wis_f, wis_pdf, mode,
+                                          &rng, &z, &w, &beta, &f))
                     continue;
-                }
-                z = f32_clamp(zp, 0.0f, ld->thickness);
             }
 
-            if (z == exit_z) {
-                f32 u_c = pbrt_rng_f32(&rng);
+            if (z == ld->thickness) {
+                (void)pbrt_rng_f32(&rng); /* u_c for top reflection */
                 Vec2f u_b = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-                BSDFSample bs = layered_iface_sample_f(ld, is_conductor, exit_is_top,
-                                                       v3_neg(w), u_c, u_b, mode, PBRT_RT_REFLECTION);
-                if (!bs.valid || !spec_any_nonzero(bs.f) || bs.pdf == 0.0f || bs.wi.z == 0.0f)
+                Vec3f next_w;
+                f32 r_beta;
+                if (!dielectric_sample_refl_beta(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                                 v3_neg(w), u_b, &next_w, &r_beta))
                     break;
-                beta = beta * bs.f * (pbrt_abs_cos_theta(bs.wi) / bs.pdf);
-                w = bs.wi;
+                beta = beta * r_beta;
+                w = next_w;
             } else {
-                if (!bxdf_is_specular(non_exit_flags)) {
+                if (!bottom_is_spec) {
                     f32 wt = 1.0f;
                     SampledSpectrum ne_f;
-                    if (!bxdf_is_specular(exit_flags)) {
+                    Vec3f nw = v3_neg(w), nwis = v3_neg(wis_wi);
+                    if (!top_is_smooth) {
                         f32 ne_pdf = 0.0f;
-                        Vec3f nw = v3_neg(w), nwis = v3_neg(wis.wi);
-                        if (non_exit_is_top) {
-                            ne_f = dielectric_f_and_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr, nw, nwis, mode, PBRT_RT_ALL, &ne_pdf);
-                        } else if (is_conductor) {
-                            ne_f = conductor_f_and_pdf(ld->bottom_tr, ld->bottom_r_or_eta, ld->bottom_k,
-                                                       nw, nwis, PBRT_RT_ALL, &ne_pdf);
-                        } else {
-                            ne_f   = diffuse_f(ld->bottom_r_or_eta, nw, nwis);
-                            ne_pdf = diffuse_pdf(nw, nwis, PBRT_RT_ALL);
-                        }
-                        wt = pbrt_power_heuristic(1, wis.pdf, 1, ne_pdf);
+                        ne_f = layered_bottom_f_and_pdf(ld, is_conductor, nw, nwis, PBRT_RT_ALL, &ne_pdf);
+                        wt = pbrt_power_heuristic(1, wis_pdf, 1, ne_pdf);
                     } else {
-                        ne_f = layered_iface_f(ld, is_conductor, non_exit_is_top,
-                                               v3_neg(w), v3_neg(wis.wi), mode);
+                        ne_f = layered_bottom_f(ld, is_conductor, nw, nwis);
                     }
-                    f = f + beta * ne_f * wis.f *
-                                (pbrt_abs_cos_theta(wis.wi) * wt * layered_tr(ld->thickness, wis.wi) / wis.pdf);
+                    f = f + beta * ne_f *
+                                (wis_f * pbrt_abs_cos_theta(wis_wi) * wt *
+                                 layered_tr(ld->thickness, wis_wi) / wis_pdf);
                 }
 
-                f32 u_c = pbrt_rng_f32(&rng);
+                (void)pbrt_rng_f32(&rng); /* u_c for bottom reflection */
                 Vec2f u_b = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-                BSDFSample bs = layered_iface_sample_f(ld, is_conductor, non_exit_is_top,
-                                                       v3_neg(w), u_c, u_b, mode, PBRT_RT_REFLECTION);
+                BSDFSample bs = layered_bottom_sample_f(ld, is_conductor, v3_neg(w), u_b, PBRT_RT_REFLECTION);
                 if (!bs.valid || !spec_any_nonzero(bs.f) || bs.pdf == 0.0f || bs.wi.z == 0.0f)
                     break;
                 beta = beta * bs.f * (pbrt_abs_cos_theta(bs.wi) / bs.pdf);
                 w = bs.wi;
 
-                if (!bxdf_is_specular(exit_flags)) {
-                    SampledSpectrum f_exit = layered_iface_f(ld, is_conductor, exit_is_top,
-                                                             v3_neg(w), wi, mode);
+                if (!top_is_smooth) {
+                    SampledSpectrum f_exit = dielectric_f(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                                          v3_neg(w), wi, mode);
                     if (spec_any_nonzero(f_exit)) {
                         f32 wt = 1.0f;
-                        if (!bxdf_is_specular(non_exit_flags)) {
-                            f32 exit_pdf = layered_iface_pdf(ld, is_conductor, exit_is_top,
-                                                             wi, v3_neg(w), PBRT_RT_TRANSMISSION);
+                        if (!bottom_is_spec) {
+                            f32 exit_pdf = dielectric_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                                          wi, v3_neg(w), PBRT_RT_TRANSMISSION);
                             wt = pbrt_power_heuristic(1, bs.pdf, 1, exit_pdf);
                         }
                         f = f + beta * f_exit * (layered_tr(ld->thickness, bs.wi) * wt);
@@ -796,8 +912,8 @@ static SampledSpectrum layered_f(const LayeredBxDFData *ld, bool is_conductor,
     return f * (1.0f / (f32)ld->n_samples);
 }
 
-static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool is_conductor,
-                                   Vec3f wo, f32 uc, Vec2f u, PbrtTransportMode mode) {
+PBRT_NOINLINE static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool is_conductor,
+                                                 Vec3f wo, f32 uc, Vec2f u, PbrtTransportMode mode) {
     bool flip_wi = false;
     if (ld->two_sided && wo.z < 0.0f) {
         wo = v3_neg(wo);
@@ -805,7 +921,17 @@ static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool is_conductor,
     }
 
     bool entered_top = ld->two_sided || (wo.z > 0.0f);
-    BSDFSample bs = layered_iface_sample_f(ld, is_conductor, entered_top, wo, uc, u, mode, PBRT_RT_ALL);
+    if (PBRT_UNLIKELY(!entered_top)) {
+        BSDFSample bs = layered_bottom_sample_f(ld, is_conductor, wo, u, PBRT_RT_ALL);
+        if (!bs.valid || !spec_any_nonzero(bs.f) || bs.pdf == 0.0f || bs.wi.z == 0.0f)
+            return bsdf_invalid();
+        if (flip_wi) bs.wi = v3_neg(bs.wi);
+        bs.pdf_is_proportional = true;
+        return bs;
+    }
+
+    BSDFSample bs = dielectric_sample_f(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                        wo, uc, u, mode, PBRT_RT_ALL);
     if (!bs.valid || !spec_any_nonzero(bs.f) || bs.pdf == 0.0f || bs.wi.z == 0.0f)
         return bsdf_invalid();
     if (bxdf_is_reflective(bs.flags)) {
@@ -820,7 +946,7 @@ static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool is_conductor,
 
     SampledSpectrum f = bs.f * pbrt_abs_cos_theta(bs.wi);
     f32 pdf = bs.pdf;
-    f32 z = entered_top ? ld->thickness : 0.0f;
+    f32 z = ld->thickness;
     bool has_albedo = spec_any_nonzero(ld->albedo);
 
     for (i32 depth = 0; depth < ld->max_depth; ++depth) {
@@ -832,7 +958,7 @@ static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool is_conductor,
         }
         if (w.z == 0.0f) return bsdf_invalid();
 
-        if (has_albedo) {
+        if (PBRT_UNLIKELY(has_albedo)) {
             f32 dz = pbrt_sample_exponential(pbrt_rng_f32(&rng), 1.0f / pbrt_abs_cos_theta(w));
             f32 zp = (w.z > 0.0f) ? (z + dz) : (z - dz);
             if (zp == z) return bsdf_invalid();
@@ -854,11 +980,12 @@ static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool is_conductor,
             f = f * layered_tr(ld->thickness, w);
         }
 
-        bool iface_is_top = (z != 0.0f);
         f32 u_c = pbrt_rng_f32(&rng);
         Vec2f u_b = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-        BSDFSample ibs = layered_iface_sample_f(ld, is_conductor, iface_is_top,
-                                                v3_neg(w), u_c, u_b, mode, PBRT_RT_ALL);
+        BSDFSample ibs = (z != 0.0f)
+                             ? dielectric_sample_f(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                                   v3_neg(w), u_c, u_b, mode, PBRT_RT_ALL)
+                             : layered_bottom_sample_f(ld, is_conductor, v3_neg(w), u_b, PBRT_RT_ALL);
         if (!ibs.valid || !spec_any_nonzero(ibs.f) || ibs.pdf == 0.0f || ibs.wi.z == 0.0f)
             return bsdf_invalid();
         f = f * ibs.f;
@@ -877,113 +1004,72 @@ static BSDFSample layered_sample_f(const LayeredBxDFData *ld, bool is_conductor,
     return bsdf_invalid();
 }
 
-static f32 layered_pdf(const LayeredBxDFData *ld, bool is_conductor,
-                       Vec3f wo, Vec3f wi, PbrtTransportMode mode) {
+PBRT_NOINLINE static f32 layered_pdf(const LayeredBxDFData *ld, bool is_conductor,
+                                     Vec3f wo, Vec3f wi, PbrtTransportMode mode) {
+    (void)mode;
     if (ld->two_sided && wo.z < 0.0f) {
         wo = v3_neg(wo);
         wi = v3_neg(wi);
     }
 
-    PbrtRNG rng = pbrt_rng_make(hash_seed_vec3(ld->seed, wi), hash_vec3(wo));
-    bool entered_top = ld->two_sided || (wo.z > 0.0f);
-    f32 pdf_sum = 0.0f;
+    /* Bottom reflector never transmits -> opposite-hemisphere estimator is identically 0 */
+    if (!pbrt_same_hemisphere(wo, wi))
+        return f32_lerp(0.9f, PBRT_INV_4PI, 0.0f);
 
-    if (pbrt_same_hemisphere(wo, wi)) {
-        pdf_sum += (f32)ld->n_samples *
-                   layered_iface_pdf(ld, is_conductor, entered_top, wo, wi, PBRT_RT_REFLECTION);
+    bool entered_top = ld->two_sided || (wo.z > 0.0f);
+    if (PBRT_UNLIKELY(!entered_top)) {
+        f32 bp = layered_bottom_pdf(ld, is_conductor, wo, wi, PBRT_RT_REFLECTION);
+        return f32_lerp(0.9f, PBRT_INV_4PI, bp);
     }
 
+    /* Deterministic smooth-top specialization: zero RNG, zero loop! */
+    if (ld->top_eta == 1.0f || tr_is_smooth(ld->top_tr)) {
+        Vec3f wos_wi, wis_wi;
+        f32 pdf_val = 0.0f;
+        if (dielectric_smooth_trans(ld->top_eta, ld->top_inv_eta, wo, &wos_wi, nullptr, nullptr) &&
+            dielectric_smooth_trans(ld->top_eta, ld->top_inv_eta, wi, &wis_wi, nullptr, nullptr)) {
+            pdf_val = layered_bottom_pdf(ld, is_conductor, v3_neg(wos_wi), v3_neg(wis_wi), PBRT_RT_ALL);
+        }
+        return f32_lerp(0.9f, PBRT_INV_4PI, pdf_val);
+    }
+
+    PbrtRNG rng = pbrt_rng_make(hash_seed_vec3(ld->seed, wi), hash_vec3(wo));
+    const bool bottom_is_spec = is_conductor && tr_is_smooth(ld->bottom_tr);
+    f32 pdf_sum = (f32)ld->n_samples *
+                  dielectric_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr, wo, wi, PBRT_RT_REFLECTION);
+
     for (i32 s = 0; s < ld->n_samples; ++s) {
-        if (pbrt_same_hemisphere(wo, wi)) {
-            bool r_is_top = !entered_top;
-            bool t_is_top = entered_top;
-            f32 u0 = pbrt_rng_f32(&rng);
-            Vec2f u02 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-            f32 u1 = pbrt_rng_f32(&rng);
-            Vec2f u12 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        (void)pbrt_rng_f32(&rng);
+        Vec2f u02 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        (void)pbrt_rng_f32(&rng);
+        Vec2f u12 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
 
-            Vec3f wos_wi, wis_wi;
-            f32 wis_pdf = 0.0f;
-            bool both_ok = false;
-            u32 t_flags = layered_iface_flags(ld, is_conductor, t_is_top);
-            if (PBRT_LIKELY(t_is_top)) {
-                bool need_wis_pdf = bxdf_is_non_specular(t_flags);
-                if (dielectric_sample_trans_dir(ld->top_eta, ld->top_inv_eta, ld->top_tr,
-                                                wo, u02, &wos_wi, nullptr) &&
-                    dielectric_sample_trans_dir(ld->top_eta, ld->top_inv_eta, ld->top_tr,
-                                                wi, u12, &wis_wi, need_wis_pdf ? &wis_pdf : nullptr)) {
-                    both_ok = true;
-                }
-            } else {
-                BSDFSample wos = layered_iface_sample_f(ld, is_conductor, false,
-                                                        wo, u0, u02, mode, PBRT_RT_TRANSMISSION);
-                BSDFSample wis = layered_iface_sample_f(ld, is_conductor, false,
-                                                        wi, u1, u12, flip_mode(mode), PBRT_RT_TRANSMISSION);
-                if (wos.valid && spec_any_nonzero(wos.f) && wos.pdf > 0.0f &&
-                    wis.valid && spec_any_nonzero(wis.f) && wis.pdf > 0.0f) {
-                    wos_wi = wos.wi;
-                    wis_wi = wis.wi;
-                    wis_pdf = wis.pdf;
-                    both_ok = true;
-                }
-            }
-
-            if (both_ok) {
-                if (!bxdf_is_non_specular(t_flags)) {
-                    pdf_sum += layered_iface_pdf(ld, is_conductor, r_is_top,
-                                                 v3_neg(wos_wi), v3_neg(wis_wi), PBRT_RT_ALL);
+        Vec3f wos_wi, wis_wi;
+        f32 wis_pdf = 0.0f;
+        if (dielectric_sample_trans_dir(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                        wo, u02, &wos_wi, nullptr) &&
+            dielectric_sample_trans_dir(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                        wi, u12, &wis_wi, &wis_pdf)) {
+            (void)pbrt_rng_f32(&rng);
+            Vec2f u22 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+            Vec3f rs_wi;
+            f32 rs_pdf;
+            if (layered_bottom_sample_dir(ld, is_conductor, v3_neg(wos_wi), u22, &rs_wi, &rs_pdf)) {
+                if (bottom_is_spec) {
+                    pdf_sum += dielectric_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                              v3_neg(rs_wi), wi, PBRT_RT_ALL);
                 } else {
-                    f32 u2 = pbrt_rng_f32(&rng);
-                    Vec2f u22 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-                    BSDFSample rs = layered_iface_sample_f(ld, is_conductor, r_is_top,
-                                                           v3_neg(wos_wi), u2, u22, mode, PBRT_RT_ALL);
-                    if (rs.valid && spec_any_nonzero(rs.f) && rs.pdf > 0.0f) {
-                        u32 r_flags = layered_iface_flags(ld, is_conductor, r_is_top);
-                        if (!bxdf_is_non_specular(r_flags)) {
-                            pdf_sum += layered_iface_pdf(ld, is_conductor, t_is_top,
-                                                         v3_neg(rs.wi), wi, PBRT_RT_ALL);
-                        } else {
-                            f32 r_pdf = layered_iface_pdf(ld, is_conductor, r_is_top,
-                                                          v3_neg(wos_wi), v3_neg(wis_wi), PBRT_RT_ALL);
-                            f32 wt = pbrt_power_heuristic(1, wis_pdf, 1, r_pdf);
-                            pdf_sum += wt * r_pdf;
+                    f32 r_pdf = layered_bottom_pdf(ld, is_conductor,
+                                                   v3_neg(wos_wi), v3_neg(wis_wi), PBRT_RT_ALL);
+                    f32 wt = pbrt_power_heuristic(1, wis_pdf, 1, r_pdf);
+                    pdf_sum += wt * r_pdf;
 
-                            f32 t_pdf = layered_iface_pdf(ld, is_conductor, t_is_top,
-                                                          v3_neg(rs.wi), wi, PBRT_RT_ALL);
-                            wt = pbrt_power_heuristic(1, rs.pdf, 1, t_pdf);
-                            pdf_sum += wt * t_pdf;
-                        }
-                    }
+                    f32 t_pdf = dielectric_pdf(ld->top_eta, ld->top_inv_eta, ld->top_tr,
+                                               v3_neg(rs_wi), wi, PBRT_RT_ALL);
+                    wt = pbrt_power_heuristic(1, rs_pdf, 1, t_pdf);
+                    pdf_sum += wt * t_pdf;
                 }
             }
-        } else {
-            bool to_is_top = entered_top;
-            bool ti_is_top = !entered_top;
-            f32 u0 = pbrt_rng_f32(&rng);
-            Vec2f u02 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-            BSDFSample wos = layered_iface_sample_f(ld, is_conductor, to_is_top,
-                                                    wo, u0, u02, mode, PBRT_RT_ALL);
-            if (!wos.valid || !spec_any_nonzero(wos.f) || wos.pdf == 0.0f ||
-                wos.wi.z == 0.0f || bxdf_is_reflective(wos.flags))
-                continue;
-
-            f32 u1 = pbrt_rng_f32(&rng);
-            Vec2f u12 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
-            BSDFSample wis = layered_iface_sample_f(ld, is_conductor, ti_is_top,
-                                                    wi, u1, u12, flip_mode(mode), PBRT_RT_ALL);
-            if (!wis.valid || !spec_any_nonzero(wis.f) || wis.pdf == 0.0f ||
-                wis.wi.z == 0.0f || bxdf_is_reflective(wis.flags))
-                continue;
-
-            u32 to_flags = layered_iface_flags(ld, is_conductor, to_is_top);
-            u32 ti_flags = layered_iface_flags(ld, is_conductor, ti_is_top);
-            if (bxdf_is_specular(to_flags))
-                pdf_sum += layered_iface_pdf(ld, is_conductor, ti_is_top, v3_neg(wos.wi), wi, PBRT_RT_ALL);
-            else if (bxdf_is_specular(ti_flags))
-                pdf_sum += layered_iface_pdf(ld, is_conductor, to_is_top, wo, v3_neg(wis.wi), PBRT_RT_ALL);
-            else
-                pdf_sum += 0.5f * (layered_iface_pdf(ld, is_conductor, to_is_top, wo, v3_neg(wis.wi), PBRT_RT_ALL) +
-                                   layered_iface_pdf(ld, is_conductor, ti_is_top, v3_neg(wos.wi), wi, PBRT_RT_ALL));
         }
     }
 

@@ -105,6 +105,103 @@ u32 c_adler32(u32 adler, const u8 *data, usize len) {
     u32 s1 = adler & 0xFFFFu;
     u32 s2 = (adler >> 16) & 0xFFFFu;
     usize pos = 0;
+#if defined(__AVX2__)
+    typedef char      adler_v32qi __attribute__((vector_size(32)));
+    typedef short     adler_v16hi __attribute__((vector_size(32)));
+    typedef int       adler_v8si  __attribute__((vector_size(32)));
+    typedef long long adler_v4di  __attribute__((vector_size(32)));
+    const adler_v32qi vzero = { 0 };
+    const adler_v32qi vweights = {
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+        16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1
+    };
+    const adler_v16hi vones = {
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+    };
+    while (pos < len) {
+        usize chunk = len - pos;
+        if (chunk > NMAX)
+            chunk = NMAX;
+        usize nblocks = chunk >> 5;
+        if (nblocks > 0) {
+            adler_v4di v_ps = { 0, 0, 0, 0 };
+            adler_v4di v_s1 = { 0, 0, 0, 0 };
+            adler_v8si v_s2 = { 0, 0, 0, 0 };
+            for (usize b = 0; b < nblocks; ++b) {
+                adler_v32qi bytes;
+                __builtin_memcpy(&bytes, data + pos + (b << 5), 32);
+                v_ps += v_s1;
+                v_s1 += __builtin_ia32_psadbw256(bytes, vzero);
+                adler_v16hi prod = __builtin_ia32_pmaddubsw256(bytes, vweights);
+                v_s2 += __builtin_ia32_pmaddwd256(prod, vones);
+            }
+            u64 sum_s1 = (u64)v_s1[0] + (u64)v_s1[1] + (u64)v_s1[2] + (u64)v_s1[3];
+            u64 sum_ps = (u64)v_ps[0] + (u64)v_ps[1] + (u64)v_ps[2] + (u64)v_ps[3];
+            u64 sum_s2 = (u64)(u32)v_s2[0] + (u64)(u32)v_s2[1] + (u64)(u32)v_s2[2] + (u64)(u32)v_s2[3] +
+                         (u64)(u32)v_s2[4] + (u64)(u32)v_s2[5] + (u64)(u32)v_s2[6] + (u64)(u32)v_s2[7];
+            u64 ns2 = (u64)s2 + (u64)(nblocks << 5) * (u64)s1 + (sum_ps << 5) + sum_s2;
+            u64 ns1 = (u64)s1 + sum_s1;
+            s1 = (u32)(ns1 % MOD_ADLER);
+            s2 = (u32)(ns2 % MOD_ADLER);
+            pos += (nblocks << 5);
+            chunk &= 31u;
+        }
+        usize end = pos + chunk;
+        while (pos < end) {
+            s1 += data[pos++];
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
+    }
+#elif defined(__SSE2__)
+    typedef char      adler_v16qi __attribute__((vector_size(16)));
+    typedef short     adler_v8hi  __attribute__((vector_size(16)));
+    typedef int       adler_v4si  __attribute__((vector_size(16)));
+    typedef long long adler_v2di  __attribute__((vector_size(16)));
+    const adler_v16qi vzero = { 0 };
+    const adler_v8hi w_lo = { 16, 15, 14, 13, 12, 11, 10, 9 };
+    const adler_v8hi w_hi = {  8,  7,  6,  5,  4,  3,  2, 1 };
+    while (pos < len) {
+        usize chunk = len - pos;
+        if (chunk > NMAX)
+            chunk = NMAX;
+        usize nblocks = chunk >> 4;
+        if (nblocks > 0) {
+            adler_v2di v_ps = { 0, 0 };
+            adler_v2di v_s1 = { 0, 0 };
+            adler_v4si v_s2 = { 0, 0, 0, 0 };
+            for (usize b = 0; b < nblocks; ++b) {
+                const u8 *p = data + pos + (b << 4);
+                adler_v16qi bytes;
+                __builtin_memcpy(&bytes, p, 16);
+                v_ps += v_s1;
+                v_s1 += __builtin_ia32_psadbw128(bytes, vzero);
+                adler_v8hi blo = { p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7] };
+                adler_v8hi bhi = { p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15] };
+                v_s2 += __builtin_ia32_pmaddwd128(blo, w_lo);
+                v_s2 += __builtin_ia32_pmaddwd128(bhi, w_hi);
+            }
+            u64 sum_s1 = (u64)v_s1[0] + (u64)v_s1[1];
+            u64 sum_ps = (u64)v_ps[0] + (u64)v_ps[1];
+            u64 sum_s2 = (u64)(u32)v_s2[0] + (u64)(u32)v_s2[1] +
+                         (u64)(u32)v_s2[2] + (u64)(u32)v_s2[3];
+            u64 ns2 = (u64)s2 + (u64)(nblocks << 4) * (u64)s1 + (sum_ps << 4) + sum_s2;
+            u64 ns1 = (u64)s1 + sum_s1;
+            s1 = (u32)(ns1 % MOD_ADLER);
+            s2 = (u32)(ns2 % MOD_ADLER);
+            pos += (nblocks << 4);
+            chunk &= 15u;
+        }
+        usize end = pos + chunk;
+        while (pos < end) {
+            s1 += data[pos++];
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
+    }
+#else
     while (pos < len) {
         usize chunk = len - pos;
         if (chunk > NMAX)
@@ -128,6 +225,7 @@ u32 c_adler32(u32 adler, const u8 *data, usize len) {
         s1 %= MOD_ADLER;
         s2 %= MOD_ADLER;
     }
+#endif
     return (s2 << 16) | s1;
 }
 

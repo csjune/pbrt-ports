@@ -1212,7 +1212,8 @@ PBRT_INLINE PbrtMIPLevel mip_make_level(i32 w, i32 h, void *ptr) {
     return lv;
 }
 
-bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOptions opt) {
+static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapOptions opt,
+                                        bool take_ownership) {
     if (!mm || !img || (!img->pixels_f32 && !img->pixels_u8) ||
         img->width <= 0 || img->height <= 0 || img->n_channels <= 0)
         return false;
@@ -1402,6 +1403,9 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
         if (resampled_f32) {
             level0_ptr = resampled_f32;
             resampled_f32 = nullptr;
+        } else if (take_ownership && lv0_src_nc == nc && img->pixels_f32 == lv0_src_f32) {
+            level0_ptr = img->pixels_f32;
+            img->pixels_f32 = nullptr;
         } else {
             f32 *buf = (f32 *)sys_alloc((usize)w0 * (usize)h0 * (usize)nc * sizeof(f32));
             if (!buf) return false;
@@ -1416,19 +1420,24 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
             level0_ptr = buf;
         }
     } else if (storage == PBRT_MIP_U8 && lv0_src_u8 != nullptr) {
-        /* Direct u8 power-of-2 fast path: zero f32 expansion and zero re-encoding! */
-        usize nbytes = (usize)w0 * (usize)h0 * (usize)nc;
-        u8 *buf = (u8 *)sys_alloc(nbytes);
-        if (!buf) return false;
-        if (lv0_src_nc == nc) {
-            memcpy(buf, lv0_src_u8, nbytes);
+        /* Direct u8 power-of-2 fast path: zero f32 expansion, zero copy when transferring ownership! */
+        if (take_ownership && lv0_src_nc == nc && img->pixels_u8 == lv0_src_u8) {
+            level0_ptr = img->pixels_u8;
+            img->pixels_u8 = nullptr;
         } else {
-            usize npix = (usize)w0 * (usize)h0;
-            for (usize i = 0; i < npix; ++i)
-                for (i32 c = 0; c < nc; ++c)
-                    buf[i * (usize)nc + (usize)c] = lv0_src_u8[i * (usize)lv0_src_nc + (usize)c];
+            usize nbytes = (usize)w0 * (usize)h0 * (usize)nc;
+            u8 *buf = (u8 *)sys_alloc(nbytes);
+            if (!buf) return false;
+            if (lv0_src_nc == nc) {
+                memcpy(buf, lv0_src_u8, nbytes);
+            } else {
+                usize npix = (usize)w0 * (usize)h0;
+                for (usize i = 0; i < npix; ++i)
+                    for (i32 c = 0; c < nc; ++c)
+                        buf[i * (usize)nc + (usize)c] = lv0_src_u8[i * (usize)lv0_src_nc + (usize)c];
+            }
+            level0_ptr = buf;
         }
-        level0_ptr = buf;
     } else {
         level0_ptr = sys_alloc((usize)w0 * (usize)h0 * (usize)nc * elem_size);
         if (!level0_ptr) {
@@ -1480,11 +1489,19 @@ bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOp
     return true;
 }
 
+bool pbrt_mipmap_init_from_image(PbrtMIPMap *mm, const CImage *img, PbrtMIPMapOptions opt) {
+    return mipmap_init_from_image_impl(mm, (CImage *)img, opt, false);
+}
+
+bool pbrt_mipmap_init_from_image_consume(PbrtMIPMap *mm, CImage *img, PbrtMIPMapOptions opt) {
+    return mipmap_init_from_image_impl(mm, img, opt, true);
+}
+
 bool pbrt_mipmap_init_from_file(PbrtMIPMap *mm, const char *path, PbrtMIPMapOptions opt) {
     CImage img = { 0 };
     if (!c_image_read_compact(path, opt.encoding, opt.gamma, &img))
         return false;
-    bool ok = pbrt_mipmap_init_from_image(mm, &img, opt);
+    bool ok = pbrt_mipmap_init_from_image_consume(mm, &img, opt);
     c_image_free(&img);
     return ok;
 }

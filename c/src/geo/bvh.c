@@ -2023,6 +2023,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
         out_bvh->n_generic_prims = totals.n_generic_prims;
         out_bvh->has_tri8        = (totals.n_tri8_blocks > 0 || totals.n_alpha_blocks > 0);
         out_bvh->has_hot_curves  = (totals.n_hot_curves > 0);
+        out_bvh->root_leaf_only  = (totals.n_nodes > 0u && out_bvh->nodes[0].imask == 0u);
     } else {
         /* Small-mesh serial path */
         CWCounts totals = {0};
@@ -2059,6 +2060,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
         out_bvh->n_generic_prims = cur.n_generic_prims;
         out_bvh->has_tri8        = (cur.n_tri8_blocks > 0 || cur.n_alpha_blocks > 0);
         out_bvh->has_hot_curves  = (cur.n_hot_curves > 0);
+        out_bvh->root_leaf_only  = (cur.n_nodes > 0u && out_bvh->nodes[0].imask == 0u);
     }
 
     sys_free(bvh2_nodes);
@@ -2156,25 +2158,77 @@ typedef struct RayTriPrecomp {
     f32 sx, sy, sz;
 } RayTriPrecomp;
 
-PBRT_INLINE RayTriPrecomp make_ray_tri_precomp(Ray ray) {
+typedef struct BVHRayTriCtx {
+    Ray           ray;
     RayTriPrecomp rp;
-    rp.kz = v3_max_dim(v3_abs(ray.d));
-    rp.kx = (rp.kz == 2) ? 0 : (rp.kz + 1);
-    rp.ky = (rp.kx == 2) ? 0 : (rp.kx + 1);
-    f32 dx = v3_comp(ray.d, rp.kx);
-    f32 dy = v3_comp(ray.d, rp.ky);
-    f32 dz = v3_comp(ray.d, rp.kz);
-    rp.ox = v3_comp(ray.o, rp.kx);
-    rp.oy = v3_comp(ray.o, rp.ky);
-    rp.oz = v3_comp(ray.o, rp.kz);
-    rp.sx = -dx / dz;
-    rp.sy = -dy / dz;
-    rp.sz = 1.0f / dz;
-    return rp;
+} BVHRayTriCtx;
+
+typedef struct BVHCurveRay {
+    Vec3f dir;
+    f32   len;
+    f32   inv_len;
+    bool  init;
+} BVHCurveRay;
+
+enum : u8 {
+    BVH_HIT_NONE         = 0,
+    BVH_HIT_TRI          = 1,
+    BVH_HIT_ALPHA        = 2,
+    BVH_HIT_CURVE        = 3,
+    BVH_HIT_BLP          = 4,
+    BVH_HIT_MATERIALIZED = 5,
+};
+
+typedef struct BVHCompactHit {
+    u8 kind;
+    union {
+        struct {
+            PbrtTriHit th;
+            u32        a; /* tri8 block idx (TRI) or group_id (ALPHA) */
+            u32        b; /* tri8 lane (TRI) or local_tri (ALPHA) */
+        } tri;
+        struct {
+            PbrtCurveHit ch;
+            u32          idx;
+        } curve;
+        struct {
+            PbrtBLPHit bh;
+            u32        idx;
+        } blp;
+    } u;
+} BVHCompactHit;
+
+/* Combined single packed SIMD division for ray slab reciprocals (1/dx,1/dy,1/dz)
+ * AND exact IEEE-754 watertight triangle shear (-dx/dz, -dy/dz, 1/dz). */
+PBRT_INLINE f32x4 bvh_prep_ray_inv_and_tri(Ray ray, bool has_tri8, RayTriPrecomp *out_rp) {
+    if (PBRT_LIKELY(has_tri8)) {
+        i32 kz = v3_max_dim(v3_abs(ray.d));
+        i32 kx = (kz == 2) ? 0 : (kz + 1);
+        i32 ky = (kx == 2) ? 0 : (kx + 1);
+        f32 dx = v3_comp(ray.d, kx);
+        f32 dy = v3_comp(ray.d, ky);
+        f32 dz = v3_comp(ray.d, kz);
+        f32x8 num8 = { 1.0f, 1.0f, 1.0f, 0.0f, -dx, -dy, 1.0f, 1.0f };
+        f32x8 den8 = { ray.d.x, ray.d.y, ray.d.z, 1.0f, dz, dz, 1.0f, 1.0f };
+        f32x8 q8   = num8 / den8;
+        f32x4 inv_d4 = { q8[0], q8[1], q8[2], 0.0f };
+        out_rp->kx = kx;
+        out_rp->ky = ky;
+        out_rp->kz = kz;
+        out_rp->ox = v3_comp(ray.o, kx);
+        out_rp->oy = v3_comp(ray.o, ky);
+        out_rp->oz = v3_comp(ray.o, kz);
+        out_rp->sx = q8[4];
+        out_rp->sy = q8[5];
+        out_rp->sz = inv_d4[kz];
+        return inv_d4;
+    }
+    f32x4 d4 = { ray.d.x, ray.d.y, ray.d.z, 1.0f };
+    return (f32x4){ 1.0f, 1.0f, 1.0f, 0.0f } / d4;
 }
 
-PBRT_INLINE void compute_tri8_edges(const PbrtTri8 *blk, const RayTriPrecomp *rp,
-                                    f32x8 *out_e0, f32x8 *out_e1, f32x8 *out_e2) {
+PBRT_INLINE u32 test_tri8_edges(const PbrtTri8 *blk, i32 count, const RayTriPrecomp *rp,
+                                f32x8 *out_e0, f32x8 *out_e1, f32x8 *out_e2) {
     f32x8 vox = v8_splat(rp->ox), voy = v8_splat(rp->oy), voz = v8_splat(rp->oz);
     f32x8 vsx = v8_splat(rp->sx), vsy = v8_splat(rp->sy);
 
@@ -2186,20 +2240,57 @@ PBRT_INLINE void compute_tri8_edges(const PbrtTri8 *blk, const RayTriPrecomp *rp
     f32x8 p2tx = v8_fma(vsx, p2tz, blk->p2[rp->kx] - vox);
     f32x8 p2ty = v8_fma(vsy, p2tz, blk->p2[rp->ky] - voy);
 
-    *out_e0 = v8_diff_of_prod(p1tx, p2ty, p1ty, p2tx);
+    f32x8 e0 = v8_diff_of_prod(p1tx, p2ty, p1ty, p2tx);
 
     f32x8 p0tz = blk->p0[rp->kz] - voz;
     f32x8 p0tx = v8_fma(vsx, p0tz, blk->p0[rp->kx] - vox);
     f32x8 p0ty = v8_fma(vsy, p0tz, blk->p0[rp->ky] - voy);
 
-    *out_e1 = v8_diff_of_prod(p2tx, p0ty, p2ty, p0tx);
-    *out_e2 = v8_diff_of_prod(p0tx, p1ty, p0ty, p1tx);
+    f32x8 e1 = v8_diff_of_prod(p2tx, p0ty, p2ty, p0tx);
+    f32x8 e2 = v8_diff_of_prod(p0tx, p1ty, p0ty, p1tx);
+
+    *out_e0 = e0;
+    *out_e1 = e1;
+    *out_e2 = e2;
+
+    const f32x8 vzero = v8_splat(0.0f);
+    f32x8 min_e = v8_min(e0, v8_min(e1, e2));
+    f32x8 max_e = v8_max(e0, v8_max(e1, e2));
+    u32 valid_mask = (1u << count) - 1u;
+    return v8_movemask((min_e >= vzero) | (max_e <= vzero)) & valid_mask;
 }
 
-PBRT_NOINLINE static bool tri8_closest_fallback(const PbrtTri8 *blk, u32 fb_mask,
-                                                Ray ray, f32 *cur_tmax,
-                                                PbrtTriHit *best_hit, i32 *best_lane) {
-    bool hit_any = false;
+PBRT_INLINE bool tri8_lane_check_dt(const PbrtTri8 *blk, const RayTriPrecomp *rp, i32 lane,
+                                    f32 e0_l, f32 e1_l, f32 e2_l, f32 inv_det, f32 t) {
+    f32 p0z_raw = blk->p0[rp->kz][lane] - rp->oz;
+    f32 p1z_raw = blk->p1[rp->kz][lane] - rp->oz;
+    f32 p2z_raw = blk->p2[rp->kz][lane] - rp->oz;
+    f32 p0x = c_fmaf(rp->sx, p0z_raw, blk->p0[rp->kx][lane] - rp->ox);
+    f32 p0y = c_fmaf(rp->sy, p0z_raw, blk->p0[rp->ky][lane] - rp->oy);
+    f32 p1x = c_fmaf(rp->sx, p1z_raw, blk->p1[rp->kx][lane] - rp->ox);
+    f32 p1y = c_fmaf(rp->sy, p1z_raw, blk->p1[rp->ky][lane] - rp->oy);
+    f32 p2x = c_fmaf(rp->sx, p2z_raw, blk->p2[rp->kx][lane] - rp->ox);
+    f32 p2y = c_fmaf(rp->sy, p2z_raw, blk->p2[rp->ky][lane] - rp->oy);
+    f32 p0z = p0z_raw * rp->sz;
+    f32 p1z = p1z_raw * rp->sz;
+    f32 p2z = p2z_raw * rp->sz;
+
+    f32 max_zt  = f32_max(c_fabsf(p0z), f32_max(c_fabsf(p1z), c_fabsf(p2z)));
+    f32 delta_z = pbrt_gamma(3) * max_zt;
+    f32 max_xt  = f32_max(c_fabsf(p0x), f32_max(c_fabsf(p1x), c_fabsf(p2x)));
+    f32 max_yt  = f32_max(c_fabsf(p0y), f32_max(c_fabsf(p1y), c_fabsf(p2y)));
+    f32 delta_x = pbrt_gamma(5) * (max_xt + max_zt);
+    f32 delta_y = pbrt_gamma(5) * (max_yt + max_zt);
+    f32 delta_e = 2.0f * (pbrt_gamma(2) * max_xt * max_yt + delta_y * max_xt + delta_x * max_yt);
+    f32 max_e   = f32_max(c_fabsf(e0_l), f32_max(c_fabsf(e1_l), c_fabsf(e2_l)));
+    f32 delta_t = 3.0f * (pbrt_gamma(3) * max_e * max_zt + delta_e * max_zt + delta_z * max_e)
+                * c_fabsf(inv_det);
+    return t > delta_t;
+}
+
+PBRT_NOINLINE PBRT_COLD static void tri8_closest_fallback(
+    const PbrtTri8 *blk, u32 fb_mask, const Ray *ray,
+    f32 *cur_tmax, BVHCompactHit *hit, u32 blk_idx) {
     while (fb_mask) {
         i32 lane = __builtin_ctz(fb_mask);
         fb_mask &= fb_mask - 1u;
@@ -2207,42 +2298,42 @@ PBRT_NOINLINE static bool tri8_closest_fallback(const PbrtTri8 *blk, u32 fb_mask
         Vec3f p1 = vec3(blk->p1[0][lane], blk->p1[1][lane], blk->p1[2][lane]);
         Vec3f p2 = vec3(blk->p2[0][lane], blk->p2[1][lane], blk->p2[2][lane]);
         PbrtTriHit th;
-        if (pbrt_intersect_triangle_raw(ray, *cur_tmax, p0, p1, p2, &th)) {
-            *cur_tmax = th.t;
-            *best_hit = th;
-            *best_lane = lane;
-            hit_any = true;
+        if (pbrt_intersect_triangle_raw(*ray, *cur_tmax, p0, p1, p2, &th)) {
+            *cur_tmax    = th.t;
+            hit->kind    = BVH_HIT_TRI;
+            hit->u.tri.th = th;
+            hit->u.tri.a  = blk_idx;
+            hit->u.tri.b  = (u32)lane;
         }
     }
-    return hit_any;
 }
 
-PBRT_NOINLINE static bool tri8_any_fallback(const PbrtTri8 *blk, u32 fb_mask,
-                                            Ray ray, f32 t_max) {
+PBRT_NOINLINE PBRT_COLD static bool tri8_any_fallback(
+    const PbrtTri8 *blk, u32 fb_mask, const Ray *ray, f32 t_max) {
     while (fb_mask) {
         i32 lane = __builtin_ctz(fb_mask);
         fb_mask &= fb_mask - 1u;
         Vec3f p0 = vec3(blk->p0[0][lane], blk->p0[1][lane], blk->p0[2][lane]);
         Vec3f p1 = vec3(blk->p1[0][lane], blk->p1[1][lane], blk->p1[2][lane]);
         Vec3f p2 = vec3(blk->p2[0][lane], blk->p2[1][lane], blk->p2[2][lane]);
-        if (pbrt_intersect_triangle_raw(ray, t_max, p0, p1, p2, nullptr))
+        if (pbrt_intersect_triangle_raw(*ray, t_max, p0, p1, p2, nullptr))
             return true;
     }
     return false;
 }
 
-PBRT_NOINLINE static bool tri8_closest_tail(const PbrtTri8 *blk, u32 cand_mask,
-                                            f32x8 e0, f32x8 e1, f32x8 e2,
-                                            Ray ray, const RayTriPrecomp *rp,
-                                            f32 *cur_tmax, PbrtTriHit *best_hit, i32 *best_lane) {
+PBRT_NOINLINE static void tri8_closest_tail(
+    const PbrtTri8 *blk, u32 cand_mask,
+    f32x8 e0, f32x8 e1, f32x8 e2,
+    const BVHRayTriCtx *rctx, f32 *cur_tmax, BVHCompactHit *hit, u32 blk_idx) {
+    const RayTriPrecomp *rp = &rctx->rp;
     const f32x8 vzero = v8_splat(0.0f);
-    bool hit_any = false;
 
     u32 fb_mask = v8_movemask((e0 == vzero) | (e1 == vzero) | (e2 == vzero)) & cand_mask;
     if (PBRT_UNLIKELY(fb_mask != 0u)) {
         cand_mask &= ~fb_mask;
-        hit_any = tri8_closest_fallback(blk, fb_mask, ray, cur_tmax, best_hit, best_lane);
-        if (!cand_mask) return hit_any;
+        tri8_closest_fallback(blk, fb_mask, &rctx->ray, cur_tmax, hit, blk_idx);
+        if (!cand_mask) return;
     }
 
     f32x8 det = (e0 + e1) + e2;
@@ -2256,9 +2347,8 @@ PBRT_NOINLINE static bool tri8_closest_tail(const PbrtTri8 *blk, u32 cand_mask,
     i32x8 det_pos = (det > vzero);
     i32x8 ok_pos  = (t_scaled > vzero) & (t_scaled <= tmax_det);
     i32x8 ok_neg  = (t_scaled < vzero) & (t_scaled >= tmax_det);
-    i32x8 ok_t    = (det_pos & ok_pos) | (~det_pos & ok_neg);
-    cand_mask &= v8_movemask(ok_t);
-    if (!cand_mask) return hit_any;
+    cand_mask &= v8_movemask((det_pos & ok_pos) | (~det_pos & ok_neg));
+    if (!cand_mask) return;
 
     while (cand_mask) {
         i32 lane = __builtin_ctz(cand_mask);
@@ -2271,69 +2361,23 @@ PBRT_NOINLINE static bool tri8_closest_tail(const PbrtTri8 *blk, u32 cand_mask,
             if (ts_l <= 0.0f || ts_l > (*cur_tmax) * d_l) continue;
         }
         f32 inv_det = 1.0f / d_l;
-        f32 b0 = e0[lane] * inv_det;
-        f32 b1 = e1[lane] * inv_det;
-        f32 b2 = e2[lane] * inv_det;
-        f32 t  = ts_l * inv_det;
+        f32 e0_l = e0[lane], e1_l = e1[lane], e2_l = e2[lane];
+        f32 t = ts_l * inv_det;
+        if (!tri8_lane_check_dt(blk, rp, lane, e0_l, e1_l, e2_l, inv_det, t)) continue;
 
-        f32 p0z_raw = blk->p0[rp->kz][lane] - rp->oz;
-        f32 p1z_raw = blk->p1[rp->kz][lane] - rp->oz;
-        f32 p2z_raw = blk->p2[rp->kz][lane] - rp->oz;
-        f32 p0x = c_fmaf(rp->sx, p0z_raw, blk->p0[rp->kx][lane] - rp->ox);
-        f32 p0y = c_fmaf(rp->sy, p0z_raw, blk->p0[rp->ky][lane] - rp->oy);
-        f32 p1x = c_fmaf(rp->sx, p1z_raw, blk->p1[rp->kx][lane] - rp->ox);
-        f32 p1y = c_fmaf(rp->sy, p1z_raw, blk->p1[rp->ky][lane] - rp->oy);
-        f32 p2x = c_fmaf(rp->sx, p2z_raw, blk->p2[rp->kx][lane] - rp->ox);
-        f32 p2y = c_fmaf(rp->sy, p2z_raw, blk->p2[rp->ky][lane] - rp->oy);
-        f32 p0z = p0z_raw * rp->sz;
-        f32 p1z = p1z_raw * rp->sz;
-        f32 p2z = p2z_raw * rp->sz;
-
-        f32 max_zt  = f32_max(c_fabsf(p0z), f32_max(c_fabsf(p1z), c_fabsf(p2z)));
-        f32 delta_z = pbrt_gamma(3) * max_zt;
-        f32 max_xt  = f32_max(c_fabsf(p0x), f32_max(c_fabsf(p1x), c_fabsf(p2x)));
-        f32 max_yt  = f32_max(c_fabsf(p0y), f32_max(c_fabsf(p1y), c_fabsf(p2y)));
-        f32 delta_x = pbrt_gamma(5) * (max_xt + max_zt);
-        f32 delta_y = pbrt_gamma(5) * (max_yt + max_zt);
-        f32 delta_e = 2.0f * (pbrt_gamma(2) * max_xt * max_yt + delta_y * max_xt + delta_x * max_yt);
-        f32 max_e   = f32_max(c_fabsf(e0[lane]), f32_max(c_fabsf(e1[lane]), c_fabsf(e2[lane])));
-        f32 delta_t = 3.0f * (pbrt_gamma(3) * max_e * max_zt + delta_e * max_zt + delta_z * max_e)
-                    * c_fabsf(inv_det);
-        if (!(t > delta_t)) continue;
-
-        *cur_tmax = t;
-        *best_hit = (PbrtTriHit){ b0, b1, b2, t };
-        *best_lane = lane;
-        hit_any = true;
+        *cur_tmax     = t;
+        hit->kind     = BVH_HIT_TRI;
+        hit->u.tri.th = (PbrtTriHit){ e0_l * inv_det, e1_l * inv_det, e2_l * inv_det, t };
+        hit->u.tri.a  = blk_idx;
+        hit->u.tri.b  = (u32)lane;
     }
-    return hit_any;
 }
 
-PBRT_INLINE bool intersect_tri8_closest(const PbrtTri8 *blk, i32 count,
-                                        Ray ray, const RayTriPrecomp *rp,
-                                        f32 *cur_tmax, PbrtTriHit *best_hit, i32 *best_lane) {
-    u32 valid_mask = (1u << count) - 1u;
-    f32x8 e0, e1, e2;
-    compute_tri8_edges(blk, rp, &e0, &e1, &e2);
+PBRT_INLINE u32 tri8_any_dt_mask(
+    const PbrtTri8 *blk, u32 cand_mask,
+    f32x8 e0, f32x8 e1, f32x8 e2,
+    const RayTriPrecomp *rp, f32 t_max, f32x8 *out_inv_det, f32x8 *out_t) {
     const f32x8 vzero = v8_splat(0.0f);
-    f32x8 min_e = v8_min(e0, v8_min(e1, e2));
-    f32x8 max_e = v8_max(e0, v8_max(e1, e2));
-    u32 cand = v8_movemask((min_e >= vzero) | (max_e <= vzero)) & valid_mask;
-    if (PBRT_LIKELY(cand == 0u)) return false;
-    return tri8_closest_tail(blk, cand, e0, e1, e2, ray, rp, cur_tmax, best_hit, best_lane);
-}
-
-PBRT_NOINLINE static bool tri8_any_tail(const PbrtTri8 *blk, u32 cand_mask,
-                                        f32x8 e0, f32x8 e1, f32x8 e2,
-                                        Ray ray, const RayTriPrecomp *rp, f32 t_max) {
-    const f32x8 vzero = v8_splat(0.0f);
-    u32 fb_mask = v8_movemask((e0 == vzero) | (e1 == vzero) | (e2 == vzero)) & cand_mask;
-    if (PBRT_UNLIKELY(fb_mask != 0u)) {
-        cand_mask &= ~fb_mask;
-        if (tri8_any_fallback(blk, fb_mask, ray, t_max)) return true;
-        if (!cand_mask) return false;
-    }
-
     f32x8 det = (e0 + e1) + e2;
     f32x8 voz = v8_splat(rp->oz), vsz = v8_splat(rp->sz);
     f32x8 p0z_raw = blk->p0[rp->kz] - voz;
@@ -2349,9 +2393,8 @@ PBRT_NOINLINE static bool tri8_any_tail(const PbrtTri8 *blk, u32 cand_mask,
     i32x8 ok_pos  = (t_scaled > vzero) & (t_scaled <= tmax_det);
     i32x8 ok_neg  = (t_scaled < vzero) & (t_scaled >= tmax_det);
     cand_mask &= v8_movemask((det_pos & ok_pos) | (~det_pos & ok_neg));
-    if (!cand_mask) return false;
+    if (!cand_mask) return 0u;
 
-    /* Vectorized deltaT check in AVX2 registers */
     f32x8 max_zt = v8_max(v8_abs(p0tz), v8_max(v8_abs(p1tz), v8_abs(p2tz)));
     f32x8 max_e  = v8_max(v8_abs(e0),   v8_max(v8_abs(e1),   v8_abs(e2)));
     f32x8 vox = v8_splat(rp->ox), vsx = v8_splat(rp->sx);
@@ -2376,20 +2419,23 @@ PBRT_NOINLINE static bool tri8_any_tail(const PbrtTri8 *blk, u32 cand_mask,
     f32x8 inv_det = v8_splat(1.0f) / det;
     f32x8 t = t_scaled * inv_det;
     f32x8 delta_t = v8_splat(3.0f) * ((vg3 * max_e * max_zt + delta_e * max_zt) + delta_z * max_e) * v8_abs(inv_det);
-    return (v8_movemask(t > delta_t) & cand_mask) != 0u;
+    if (out_inv_det) *out_inv_det = inv_det;
+    if (out_t) *out_t = t;
+    return cand_mask & v8_movemask(t > delta_t);
 }
 
-PBRT_INLINE bool intersect_tri8_any(const PbrtTri8 *blk, i32 count,
-                                    Ray ray, const RayTriPrecomp *rp, f32 t_max) {
-    u32 valid_mask = (1u << count) - 1u;
-    f32x8 e0, e1, e2;
-    compute_tri8_edges(blk, rp, &e0, &e1, &e2);
+PBRT_NOINLINE static bool tri8_any_tail(
+    const PbrtTri8 *blk, u32 cand_mask,
+    f32x8 e0, f32x8 e1, f32x8 e2,
+    const BVHRayTriCtx *rctx, f32 t_max) {
     const f32x8 vzero = v8_splat(0.0f);
-    f32x8 min_e = v8_min(e0, v8_min(e1, e2));
-    f32x8 max_e = v8_max(e0, v8_max(e1, e2));
-    u32 cand = v8_movemask((min_e >= vzero) | (max_e <= vzero)) & valid_mask;
-    if (PBRT_LIKELY(cand == 0u)) return false;
-    return tri8_any_tail(blk, cand, e0, e1, e2, ray, rp, t_max);
+    u32 fb_mask = v8_movemask((e0 == vzero) | (e1 == vzero) | (e2 == vzero)) & cand_mask;
+    if (PBRT_UNLIKELY(fb_mask != 0u)) {
+        cand_mask &= ~fb_mask;
+        if (tri8_any_fallback(blk, fb_mask, &rctx->ray, t_max)) return true;
+        if (!cand_mask) return false;
+    }
+    return tri8_any_dt_mask(blk, cand_mask, e0, e1, e2, &rctx->rp, t_max, nullptr, nullptr) != 0u;
 }
 
 /* AlphaTri8 helper */
@@ -2403,15 +2449,14 @@ PBRT_INLINE bool pass_alpha_tri_lane(const PbrtAlphaTri8Meta *am, i32 lane,
     return pbrt_alpha_test(alpha_fn, alpha_ctx, tid, uv, am->face_index[lane], ray, t, alpha_u);
 }
 
-PBRT_NOINLINE static bool alpha_tri8_closest_tail(
+PBRT_NOINLINE static void alpha_tri8_closest_tail(
     const PbrtTri8 *blk, const PbrtAlphaTri8Meta *am, u32 cand_mask,
     f32x8 e0, f32x8 e1, f32x8 e2,
-    Ray ray, const RayTriPrecomp *rp,
+    const BVHRayTriCtx *rctx,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
-    f32 *cur_tmax, PbrtTriHit *best_hit, u32 *best_group_id, u32 *best_local_tri) {
-
+    f32 *cur_tmax, BVHCompactHit *hit) {
+    const RayTriPrecomp *rp = &rctx->rp;
     const f32x8 vzero = v8_splat(0.0f);
-    bool hit_any = false;
 
     u32 fb_mask = v8_movemask((e0 == vzero) | (e1 == vzero) | (e2 == vzero)) & cand_mask;
     if (PBRT_UNLIKELY(fb_mask != 0u)) {
@@ -2423,17 +2468,18 @@ PBRT_NOINLINE static bool alpha_tri8_closest_tail(
             Vec3f p1 = vec3(blk->p1[0][lane], blk->p1[1][lane], blk->p1[2][lane]);
             Vec3f p2 = vec3(blk->p2[0][lane], blk->p2[1][lane], blk->p2[2][lane]);
             PbrtTriHit th;
-            if (pbrt_intersect_triangle_raw(ray, *cur_tmax, p0, p1, p2, &th)) {
-                if (pass_alpha_tri_lane(am, lane, th.b0, th.b1, th.b2, th.t, ray, alpha_fn, alpha_ctx, alpha_u)) {
-                    *cur_tmax = th.t;
-                    *best_hit = th;
-                    *best_group_id  = am->group_id[lane];
-                    *best_local_tri = am->local_tri[lane];
-                    hit_any = true;
+            if (pbrt_intersect_triangle_raw(rctx->ray, *cur_tmax, p0, p1, p2, &th)) {
+                if (pass_alpha_tri_lane(am, lane, th.b0, th.b1, th.b2, th.t,
+                                        rctx->ray, alpha_fn, alpha_ctx, alpha_u)) {
+                    *cur_tmax     = th.t;
+                    hit->kind     = BVH_HIT_ALPHA;
+                    hit->u.tri.th = th;
+                    hit->u.tri.a  = am->group_id[lane];
+                    hit->u.tri.b  = am->local_tri[lane];
                 }
             }
         }
-        if (!cand_mask) return hit_any;
+        if (!cand_mask) return;
     }
 
     f32x8 det = (e0 + e1) + e2;
@@ -2448,7 +2494,7 @@ PBRT_NOINLINE static bool alpha_tri8_closest_tail(
     i32x8 ok_pos  = (t_scaled > vzero) & (t_scaled <= tmax_det);
     i32x8 ok_neg  = (t_scaled < vzero) & (t_scaled >= tmax_det);
     cand_mask &= v8_movemask((det_pos & ok_pos) | (~det_pos & ok_neg));
-    if (!cand_mask) return hit_any;
+    if (!cand_mask) return;
 
     while (cand_mask) {
         i32 lane = __builtin_ctz(cand_mask);
@@ -2461,72 +2507,27 @@ PBRT_NOINLINE static bool alpha_tri8_closest_tail(
             if (ts_l <= 0.0f || ts_l > (*cur_tmax) * d_l) continue;
         }
         f32 inv_det = 1.0f / d_l;
-        f32 b0 = e0[lane] * inv_det;
-        f32 b1 = e1[lane] * inv_det;
-        f32 b2 = e2[lane] * inv_det;
-        f32 t  = ts_l * inv_det;
+        f32 e0_l = e0[lane], e1_l = e1[lane], e2_l = e2[lane];
+        f32 t = ts_l * inv_det;
+        if (!tri8_lane_check_dt(blk, rp, lane, e0_l, e1_l, e2_l, inv_det, t)) continue;
 
-        f32 p0z_raw = blk->p0[rp->kz][lane] - rp->oz;
-        f32 p1z_raw = blk->p1[rp->kz][lane] - rp->oz;
-        f32 p2z_raw = blk->p2[rp->kz][lane] - rp->oz;
-        f32 p0x = c_fmaf(rp->sx, p0z_raw, blk->p0[rp->kx][lane] - rp->ox);
-        f32 p0y = c_fmaf(rp->sy, p0z_raw, blk->p0[rp->ky][lane] - rp->oy);
-        f32 p1x = c_fmaf(rp->sx, p1z_raw, blk->p1[rp->kx][lane] - rp->ox);
-        f32 p1y = c_fmaf(rp->sy, p1z_raw, blk->p1[rp->ky][lane] - rp->oy);
-        f32 p2x = c_fmaf(rp->sx, p2z_raw, blk->p2[rp->kx][lane] - rp->ox);
-        f32 p2y = c_fmaf(rp->sy, p2z_raw, blk->p2[rp->ky][lane] - rp->oy);
-        f32 p0z = p0z_raw * rp->sz;
-        f32 p1z = p1z_raw * rp->sz;
-        f32 p2z = p2z_raw * rp->sz;
-
-        f32 max_zt  = f32_max(c_fabsf(p0z), f32_max(c_fabsf(p1z), c_fabsf(p2z)));
-        f32 delta_z = pbrt_gamma(3) * max_zt;
-        f32 max_xt  = f32_max(c_fabsf(p0x), f32_max(c_fabsf(p1x), c_fabsf(p2x)));
-        f32 max_yt  = f32_max(c_fabsf(p0y), f32_max(c_fabsf(p1y), c_fabsf(p2y)));
-        f32 delta_x = pbrt_gamma(5) * (max_xt + max_zt);
-        f32 delta_y = pbrt_gamma(5) * (max_yt + max_zt);
-        f32 delta_e = 2.0f * (pbrt_gamma(2) * max_xt * max_yt + delta_y * max_xt + delta_x * max_yt);
-        f32 max_e   = f32_max(c_fabsf(e0[lane]), f32_max(c_fabsf(e1[lane]), c_fabsf(e2[lane])));
-        f32 delta_t = 3.0f * (pbrt_gamma(3) * max_e * max_zt + delta_e * max_zt + delta_z * max_e)
-                    * c_fabsf(inv_det);
-        if (!(t > delta_t)) continue;
-
-        if (!pass_alpha_tri_lane(am, lane, b0, b1, b2, t, ray, alpha_fn, alpha_ctx, alpha_u))
+        f32 b0 = e0_l * inv_det, b1 = e1_l * inv_det, b2 = e2_l * inv_det;
+        if (!pass_alpha_tri_lane(am, lane, b0, b1, b2, t, rctx->ray, alpha_fn, alpha_ctx, alpha_u))
             continue;
 
-        *cur_tmax = t;
-        *best_hit = (PbrtTriHit){ b0, b1, b2, t };
-        *best_group_id  = am->group_id[lane];
-        *best_local_tri = am->local_tri[lane];
-        hit_any = true;
+        *cur_tmax     = t;
+        hit->kind     = BVH_HIT_ALPHA;
+        hit->u.tri.th = (PbrtTriHit){ b0, b1, b2, t };
+        hit->u.tri.a  = am->group_id[lane];
+        hit->u.tri.b  = am->local_tri[lane];
     }
-    return hit_any;
-}
-
-PBRT_INLINE bool intersect_alpha_tri8_closest(
-    const PbrtTri8 *blk, const PbrtAlphaTri8Meta *am, i32 count,
-    Ray ray, const RayTriPrecomp *rp,
-    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
-    f32 *cur_tmax, PbrtTriHit *best_hit, u32 *best_group_id, u32 *best_local_tri) {
-    u32 valid_mask = (1u << count) - 1u;
-    f32x8 e0, e1, e2;
-    compute_tri8_edges(blk, rp, &e0, &e1, &e2);
-    const f32x8 vzero = v8_splat(0.0f);
-    f32x8 min_e = v8_min(e0, v8_min(e1, e2));
-    f32x8 max_e = v8_max(e0, v8_max(e1, e2));
-    u32 cand = v8_movemask((min_e >= vzero) | (max_e <= vzero)) & valid_mask;
-    if (PBRT_LIKELY(cand == 0u)) return false;
-    return alpha_tri8_closest_tail(blk, am, cand, e0, e1, e2, ray, rp,
-                                   alpha_fn, alpha_ctx, alpha_u, cur_tmax, best_hit,
-                                   best_group_id, best_local_tri);
 }
 
 PBRT_NOINLINE static bool alpha_tri8_any_tail(
     const PbrtTri8 *blk, const PbrtAlphaTri8Meta *am, u32 cand_mask,
     f32x8 e0, f32x8 e1, f32x8 e2,
-    Ray ray, const RayTriPrecomp *rp,
+    const BVHRayTriCtx *rctx,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u, f32 t_max) {
-
     const f32x8 vzero = v8_splat(0.0f);
     u32 fb_mask = v8_movemask((e0 == vzero) | (e1 == vzero) | (e2 == vzero)) & cand_mask;
     if (PBRT_UNLIKELY(fb_mask != 0u)) {
@@ -2538,56 +2539,17 @@ PBRT_NOINLINE static bool alpha_tri8_any_tail(
             Vec3f p1 = vec3(blk->p1[0][lane], blk->p1[1][lane], blk->p1[2][lane]);
             Vec3f p2 = vec3(blk->p2[0][lane], blk->p2[1][lane], blk->p2[2][lane]);
             PbrtTriHit th;
-            if (pbrt_intersect_triangle_raw(ray, t_max, p0, p1, p2, &th)) {
-                if (pass_alpha_tri_lane(am, lane, th.b0, th.b1, th.b2, th.t, ray, alpha_fn, alpha_ctx, alpha_u))
+            if (pbrt_intersect_triangle_raw(rctx->ray, t_max, p0, p1, p2, &th)) {
+                if (pass_alpha_tri_lane(am, lane, th.b0, th.b1, th.b2, th.t,
+                                        rctx->ray, alpha_fn, alpha_ctx, alpha_u))
                     return true;
             }
         }
         if (!cand_mask) return false;
     }
 
-    f32x8 det = (e0 + e1) + e2;
-    f32x8 voz = v8_splat(rp->oz), vsz = v8_splat(rp->sz);
-    f32x8 p0z_raw = blk->p0[rp->kz] - voz;
-    f32x8 p1z_raw = blk->p1[rp->kz] - voz;
-    f32x8 p2z_raw = blk->p2[rp->kz] - voz;
-    f32x8 p0tz = p0z_raw * vsz;
-    f32x8 p1tz = p1z_raw * vsz;
-    f32x8 p2tz = p2z_raw * vsz;
-    f32x8 t_scaled = v8_fma(e0, p0tz, v8_fma(e1, p1tz, e2 * p2tz));
-
-    f32x8 tmax_det = v8_splat(t_max) * det;
-    i32x8 det_pos = (det > vzero);
-    i32x8 ok_pos  = (t_scaled > vzero) & (t_scaled <= tmax_det);
-    i32x8 ok_neg  = (t_scaled < vzero) & (t_scaled >= tmax_det);
-    cand_mask &= v8_movemask((det_pos & ok_pos) | (~det_pos & ok_neg));
-    if (!cand_mask) return false;
-
-    f32x8 max_zt = v8_max(v8_abs(p0tz), v8_max(v8_abs(p1tz), v8_abs(p2tz)));
-    f32x8 max_e  = v8_max(v8_abs(e0),   v8_max(v8_abs(e1),   v8_abs(e2)));
-    f32x8 vox = v8_splat(rp->ox), vsx = v8_splat(rp->sx);
-    f32x8 p0x = v8_fma(vsx, p0z_raw, blk->p0[rp->kx] - vox);
-    f32x8 p1x = v8_fma(vsx, p1z_raw, blk->p1[rp->kx] - vox);
-    f32x8 p2x = v8_fma(vsx, p2z_raw, blk->p2[rp->kx] - vox);
-    f32x8 max_xt = v8_max(v8_abs(p0x), v8_max(v8_abs(p1x), v8_abs(p2x)));
-
-    f32x8 voy = v8_splat(rp->oy), vsy = v8_splat(rp->sy);
-    f32x8 p0y = v8_fma(vsy, p0z_raw, blk->p0[rp->ky] - voy);
-    f32x8 p1y = v8_fma(vsy, p1z_raw, blk->p1[rp->ky] - voy);
-    f32x8 p2y = v8_fma(vsy, p2z_raw, blk->p2[rp->ky] - voy);
-    f32x8 max_yt = v8_max(v8_abs(p0y), v8_max(v8_abs(p1y), v8_abs(p2y)));
-
-    f32x8 vg2 = v8_splat(pbrt_gamma(2));
-    f32x8 vg3 = v8_splat(pbrt_gamma(3));
-    f32x8 vg5 = v8_splat(pbrt_gamma(5));
-    f32x8 delta_z = vg3 * max_zt;
-    f32x8 delta_x = vg5 * (max_xt + max_zt);
-    f32x8 delta_y = vg5 * (max_yt + max_zt);
-    f32x8 delta_e = v8_splat(2.0f) * ((vg2 * max_xt * max_yt + delta_y * max_xt) + delta_x * max_yt);
-    f32x8 inv_det = v8_splat(1.0f) / det;
-    f32x8 t = t_scaled * inv_det;
-    f32x8 delta_t = v8_splat(3.0f) * ((vg3 * max_e * max_zt + delta_e * max_zt) + delta_z * max_e) * v8_abs(inv_det);
-    cand_mask &= v8_movemask(t > delta_t);
+    f32x8 inv_det, t;
+    cand_mask = tri8_any_dt_mask(blk, cand_mask, e0, e1, e2, &rctx->rp, t_max, &inv_det, &t);
     if (!cand_mask) return false;
 
     f32x8 b0v = e0 * inv_det, b1v = e1 * inv_det, b2v = e2 * inv_det;
@@ -2595,25 +2557,10 @@ PBRT_NOINLINE static bool alpha_tri8_any_tail(
         i32 lane = __builtin_ctz(cand_mask);
         cand_mask &= cand_mask - 1u;
         if (pass_alpha_tri_lane(am, lane, b0v[lane], b1v[lane], b2v[lane], t[lane],
-                                ray, alpha_fn, alpha_ctx, alpha_u))
+                                rctx->ray, alpha_fn, alpha_ctx, alpha_u))
             return true;
     }
     return false;
-}
-
-PBRT_INLINE bool intersect_alpha_tri8_any(
-    const PbrtTri8 *blk, const PbrtAlphaTri8Meta *am, i32 count,
-    Ray ray, const RayTriPrecomp *rp,
-    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u, f32 t_max) {
-    u32 valid_mask = (1u << count) - 1u;
-    f32x8 e0, e1, e2;
-    compute_tri8_edges(blk, rp, &e0, &e1, &e2);
-    const f32x8 vzero = v8_splat(0.0f);
-    f32x8 min_e = v8_min(e0, v8_min(e1, e2));
-    f32x8 max_e = v8_max(e0, v8_max(e1, e2));
-    u32 cand = v8_movemask((min_e >= vzero) | (max_e <= vzero)) & valid_mask;
-    if (PBRT_LIKELY(cand == 0u)) return false;
-    return alpha_tri8_any_tail(blk, am, cand, e0, e1, e2, ray, rp, alpha_fn, alpha_ctx, alpha_u, t_max);
 }
 
 /* ============================================================================
@@ -2923,6 +2870,339 @@ typedef struct BVHStackItem {
     f32 t_min;
 } BVHStackItem;
 
+typedef struct BVHStackItemP {
+    u32 idx;
+    u8  kind;
+    u8  meta;
+} BVHStackItemP;
+
+PBRT_INLINE void prefetch_bvh_child(const PbrtBVH *bvh, u32 idx, u8 kind) {
+    if (kind == PBRT_LEAF_INTERIOR) {
+        __builtin_prefetch(&bvh->nodes[idx], 0, 3);
+    } else if (kind == PBRT_LEAF_TRI8) {
+        __builtin_prefetch(&bvh->tri8_verts[idx], 0, 1);
+        __builtin_prefetch((const u8 *)&bvh->tri8_verts[idx] + 64, 0, 1);
+    } else if (kind == PBRT_LEAF_CURVE) {
+        __builtin_prefetch(&bvh->hot_curves[idx], 0, 1);
+    }
+}
+
+PBRT_NOINLINE PBRT_COLD static void bvh_stack_grow(
+    BVHStackItem **stk_p, i32 *cap_p, i32 sp, const BVHStackItem *inline_buf) {
+    i32 ncap = (*cap_p) * 2;
+    BVHStackItem *nb = (BVHStackItem *)sys_alloc((usize)ncap * sizeof(BVHStackItem));
+    if (!nb) return;
+    memcpy(nb, *stk_p, (usize)sp * sizeof(BVHStackItem));
+    if (*stk_p != inline_buf) sys_free(*stk_p);
+    *stk_p = nb;
+    *cap_p = ncap;
+}
+
+PBRT_NOINLINE PBRT_COLD static void bvh_stack_p_grow(
+    BVHStackItemP **stk_p, i32 *cap_p, i32 sp, const BVHStackItemP *inline_buf) {
+    i32 ncap = (*cap_p) * 2;
+    BVHStackItemP *nb = (BVHStackItemP *)sys_alloc((usize)ncap * sizeof(BVHStackItemP));
+    if (!nb) return;
+    memcpy(nb, *stk_p, (usize)sp * sizeof(BVHStackItemP));
+    if (*stk_p != inline_buf) sys_free(*stk_p);
+    *stk_p = nb;
+    *cap_p = ncap;
+}
+
+PBRT_NOINLINE static void bvh_leaf_curve_closest(
+    const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
+    const Ray *ray, BVHCurveRay *cray,
+    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
+    f32 *cur_tmax, BVHCompactHit *hit) {
+    if (PBRT_UNLIKELY(!cray->init)) {
+        cray->len     = v3_len(ray->d);
+        cray->inv_len = 1.0f / cray->len;
+        cray->dir     = v3_scale(ray->d, cray->inv_len);
+        cray->init    = true;
+    }
+    u32 first = cur_idx, count = (u32)cur_meta;
+    if (PBRT_UNLIKELY(cur_kind == PBRT_LEAF_CURVE_MULTI)) {
+        first = bvh->multi_leaves[cur_idx].first;
+        count = bvh->multi_leaves[cur_idx].count;
+    }
+    const bool has_ribbons = (bvh->curve_ribbons != nullptr && bvh->hot_curve_ribbon_idx != nullptr);
+    for (u32 i = 0; i < count; ++i) {
+        u32 hc_idx = first + i;
+        const PbrtHotCurve *hc = &bvh->hot_curves[hc_idx];
+        const PbrtCurveRibbonData *rib = nullptr;
+        if (PBRT_UNLIKELY(has_ribbons && pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON))
+            rib = &bvh->curve_ribbons[bvh->hot_curve_ribbon_idx[hc_idx]];
+        i32 alpha_tex_id = PBRT_UNLIKELY(pbrt_hot_curve_has_alpha(hc))
+                         ? bvh->groups[pbrt_hot_curve_group(hc)].alpha_tex_id : -1;
+        PbrtCurveHit ch;
+        if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, ray->o, cray->dir, cray->len,
+                                         cray->inv_len, *cur_tmax, alpha_fn, alpha_ctx,
+                                         *ray, alpha_u, &ch)) {
+            *cur_tmax       = ch.t;
+            hit->kind       = BVH_HIT_CURVE;
+            hit->u.curve.ch = ch;
+            hit->u.curve.idx = hc_idx;
+        }
+    }
+}
+
+PBRT_NOINLINE static void bvh_leaf_ext_closest(
+    const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
+    const Ray *ray, PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
+    f32 *cur_tmax, BVHCompactHit *hit, SurfaceInteraction *out_si) {
+    switch (cur_kind) {
+    case PBRT_LEAF_BLP:
+    case PBRT_LEAF_BLP_MULTI: {
+        u32 first = cur_idx, count = (u32)cur_meta;
+        if (cur_kind == PBRT_LEAF_BLP_MULTI) {
+            first = bvh->multi_leaves[cur_idx].first;
+            count = bvh->multi_leaves[cur_idx].count;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            PbrtBLPHit bh;
+            if (intersect_hot_blp_one(bvh, &bvh->hot_blps[first + i], *ray, cur_tmax,
+                                      alpha_fn, alpha_ctx, alpha_u, &bh)) {
+                hit->kind      = BVH_HIT_BLP;
+                hit->u.blp.bh  = bh;
+                hit->u.blp.idx = first + i;
+            }
+        }
+        break;
+    }
+    case PBRT_LEAF_INSTANCE:
+    case PBRT_LEAF_INSTANCE_MULTI: {
+        u32 first = cur_idx, count = (u32)cur_meta;
+        if (cur_kind == PBRT_LEAF_INSTANCE_MULTI) {
+            first = bvh->multi_leaves[cur_idx].first;
+            count = bvh->multi_leaves[cur_idx].count;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const PbrtHotInstance *inst = &bvh->hot_instances[first + i];
+            f32 tmax_obj = 0.0f, dt = 0.0f;
+            Ray obj_ray = transform_hot_instance_ray(inst, *ray, *cur_tmax, &tmax_obj, &dt);
+            if (!(tmax_obj > 0.0f)) continue;
+            SurfaceInteraction inst_si;
+            f32 t_obj = 0.0f;
+            if (pbrt_bvh_intersect(inst->blas, obj_ray, tmax_obj,
+                                   alpha_fn, alpha_ctx, alpha_u,
+                                   out_si ? &inst_si : nullptr, &t_obj)) {
+                f32 t_world = t_obj + dt;
+                if (t_world <= *cur_tmax) {
+                    *cur_tmax = t_world;
+                    hit->kind = BVH_HIT_MATERIALIZED;
+                    if (out_si) {
+                        if (inst->flags & 1u) {
+                            *out_si = inst_si;
+                        } else {
+                            *out_si = xf_surface_interaction(&inst->render_from_obj, &inst_si);
+                        }
+                        if (inst->material_override >= 0)   out_si->material_id   = inst->material_override;
+                        if (inst->area_light_override >= 0) out_si->area_light_id = inst->area_light_override;
+                        if (inst->has_medium_override) {
+                            out_si->medium_inside  = inst->medium_inside;
+                            out_si->medium_outside = inst->medium_outside;
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case PBRT_LEAF_GENERIC: {
+        const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
+        for (u32 i = 0; i < ml->count; ++i) {
+            SurfaceInteraction gen_si;
+            if (intersect_generic_prim(bvh, bvh->generic_refs[ml->first + i], *ray,
+                                       cur_tmax, alpha_fn, alpha_ctx, alpha_u,
+                                       out_si ? &gen_si : nullptr)) {
+                hit->kind = BVH_HIT_MATERIALIZED;
+                if (out_si) *out_si = gen_si;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+PBRT_NOINLINE static void bvh_materialize_other(
+    const PbrtBVH *bvh, const BVHCompactHit *hit, const Ray *ray, SurfaceInteraction *out_si) {
+    switch (hit->kind) {
+    case BVH_HIT_ALPHA: {
+        const PbrtShapeGroup *g = &bvh->groups[hit->u.tri.a];
+        pbrt_triangle_interaction_from_hit(bvh->trimeshes[g->shape_id], (i32)hit->u.tri.b,
+                                           hit->u.tri.th, ray->time, v3_neg(ray->d), out_si);
+        apply_group_meta(out_si, g, hit->u.tri.b);
+        break;
+    }
+    case BVH_HIT_CURVE: {
+        const PbrtHotCurve *hc = &bvh->hot_curves[hit->u.curve.idx];
+        pbrt_hot_curve_fill_si(hc, &hit->u.curve.ch, *ray, out_si);
+        apply_group_meta(out_si, &bvh->groups[pbrt_hot_curve_group(hc)], hit->u.curve.idx);
+        break;
+    }
+    case BVH_HIT_BLP: {
+        const PbrtHotBLP *q = &bvh->hot_blps[hit->u.blp.idx];
+        const PbrtShapeGroup *g = &bvh->groups[q->group_id];
+        pbrt_blp_interaction_from_hit(bvh->blpmeshes[g->shape_id], (i32)q->local_patch,
+                                      hit->u.blp.bh.uv, ray->time, v3_neg(ray->d), out_si);
+        apply_group_meta(out_si, g, q->local_patch);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+PBRT_INLINE void bvh_finish_hit(const PbrtBVH *bvh, const BVHCompactHit *hit,
+                                const Ray *ray, SurfaceInteraction *out_si) {
+    if (PBRT_LIKELY(hit->kind == BVH_HIT_TRI)) {
+        u32 gid = bvh->tri8_meta[hit->u.tri.a].group_id[hit->u.tri.b];
+        u32 tid = bvh->tri8_meta[hit->u.tri.a].local_tri[hit->u.tri.b];
+        const PbrtShapeGroup *g = &bvh->groups[gid];
+        pbrt_triangle_interaction_from_hit(bvh->trimeshes[g->shape_id], (i32)tid,
+                                           hit->u.tri.th, ray->time, v3_neg(ray->d), out_si);
+        apply_group_meta(out_si, g, tid);
+    } else if (hit->kind != BVH_HIT_MATERIALIZED) {
+        bvh_materialize_other(bvh, hit, ray, out_si);
+    }
+}
+
+PBRT_INLINE void bvh_dispatch_leaf_closest(
+    const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
+    const BVHRayTriCtx *rctx, BVHCurveRay *cray,
+    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
+    f32 *cur_tmax, BVHCompactHit *hit, SurfaceInteraction *out_si) {
+    if (PBRT_LIKELY(cur_kind >= PBRT_LEAF_TRI8 && cur_kind <= PBRT_LEAF_ALPHA8_MULTI)) {
+        const bool is_alpha = (cur_kind >= PBRT_LEAF_ALPHA8);
+        const PbrtTri8 *verts = is_alpha ? bvh->alpha_verts : bvh->tri8_verts;
+        u32 blk_idx  = cur_idx;
+        u32 blk_cnt  = 1u;
+        u8  last_cnt = cur_meta;
+        if (PBRT_UNLIKELY((cur_kind & 1u) != 0u)) {
+            const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
+            blk_idx  = ml->first;
+            blk_cnt  = ml->count;
+            last_cnt = ml->last_block_count;
+        }
+        for (u32 b = 0; b < blk_cnt; ++b) {
+            const PbrtTri8 *blk = &verts[blk_idx + b];
+            if (PBRT_UNLIKELY(b + 1u < blk_cnt)) {
+                __builtin_prefetch(blk + 1, 0, 1);
+                __builtin_prefetch((const u8 *)(blk + 1) + 64, 0, 1);
+            }
+            i32 cnt = (b + 1u == blk_cnt) ? (i32)last_cnt : 8;
+            f32x8 e0, e1, e2;
+            u32 cand = test_tri8_edges(blk, cnt, &rctx->rp, &e0, &e1, &e2);
+            if (PBRT_UNLIKELY(cand != 0u)) {
+                if (PBRT_LIKELY(!is_alpha)) {
+                    tri8_closest_tail(blk, cand, e0, e1, e2, rctx, cur_tmax, hit, blk_idx + b);
+                } else {
+                    alpha_tri8_closest_tail(blk, &bvh->alpha_meta[blk_idx + b], cand,
+                                            e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u,
+                                            cur_tmax, hit);
+                }
+            }
+        }
+    } else if (cur_kind == PBRT_LEAF_CURVE || cur_kind == PBRT_LEAF_CURVE_MULTI) {
+        bvh_leaf_curve_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray, cray,
+                               alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit);
+    } else if (cur_kind >= PBRT_LEAF_BLP) {
+        bvh_leaf_ext_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray,
+                             alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit, out_si);
+    }
+}
+
+/* Stackless fast path for leaf-only wide roots (e.g. small aggregates & small BLASes) */
+PBRT_NOINLINE static bool bvh_intersect_leaf_only_root(
+    const PbrtBVH *bvh, Ray ray, f32 t_max,
+    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
+    SurfaceInteraction *out_si, f32 *out_t_hit) {
+    BVHRayTriCtx rctx;
+    rctx.ray = ray;
+    f32x4 inv_d4 = bvh_prep_ray_inv_and_tri(ray, bvh->has_tri8, &rctx.rp);
+    bool neg_x = inv_d4[0] < 0.0f, neg_y = inv_d4[1] < 0.0f, neg_z = inv_d4[2] < 0.0f;
+    bool use_fast_slab = (c_fabsf(inv_d4[0]) < 1e18f &&
+                          c_fabsf(inv_d4[1]) < 1e18f &&
+                          c_fabsf(inv_d4[2]) < 1e18f);
+    f32x4 ray_o4 = { ray.o.x, ray.o.y, ray.o.z, 0.0f };
+    const PbrtCWBVH8Node *node = &bvh->nodes[0];
+
+    f32x8 tmin_v;
+    u32 hit_mask;
+    if (PBRT_LIKELY(use_fast_slab)) {
+        usize off_nx = neg_x ? offsetof(PbrtCWBVH8Node, qmax_x) : offsetof(PbrtCWBVH8Node, qmin_x);
+        usize off_fx = neg_x ? offsetof(PbrtCWBVH8Node, qmin_x) : offsetof(PbrtCWBVH8Node, qmax_x);
+        usize off_ny = neg_y ? offsetof(PbrtCWBVH8Node, qmax_y) : offsetof(PbrtCWBVH8Node, qmin_y);
+        usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, qmin_y) : offsetof(PbrtCWBVH8Node, qmax_y);
+        usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, qmax_z) : offsetof(PbrtCWBVH8Node, qmin_z);
+        usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, qmin_z) : offsetof(PbrtCWBVH8Node, qmax_z);
+        hit_mask = eval_cwbvh8_node_fast(node, ray_o4, inv_d4,
+                                         off_nx, off_fx, off_ny, off_fy, off_nz, off_fz,
+                                         t_max, &tmin_v);
+    } else {
+        hit_mask = eval_cwbvh8_node_slow(node, ray, t_max, &tmin_v);
+    }
+    if (!hit_mask) return false;
+
+    BVHCurveRay cray = { .init = false };
+    BVHCompactHit hit;
+    hit.kind = BVH_HIT_NONE;
+    f32 cur_tmax = t_max;
+
+    struct { u8 lane; f32 t; } items[8];
+    i32 n = 0;
+    i32 i0 = __builtin_ctz(hit_mask);
+    hit_mask &= hit_mask - 1u;
+    if (!hit_mask) {
+        items[0] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
+        n = 1;
+    } else {
+        i32 i1 = __builtin_ctz(hit_mask);
+        hit_mask &= hit_mask - 1u;
+        if (!hit_mask) {
+            if (tmin_v[i0] <= tmin_v[i1]) {
+                items[0] = (typeof(items[0])){ (u8)i1, tmin_v[i1] };
+                items[1] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
+            } else {
+                items[0] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
+                items[1] = (typeof(items[0])){ (u8)i1, tmin_v[i1] };
+            }
+            n = 2;
+        } else {
+            items[n++] = (typeof(items[0])){ (u8)i0, tmin_v[i0] };
+            items[n++] = (typeof(items[0])){ (u8)i1, tmin_v[i1] };
+            while (hit_mask) {
+                i32 lane = __builtin_ctz(hit_mask);
+                hit_mask &= hit_mask - 1u;
+                items[n++] = (typeof(items[0])){ (u8)lane, tmin_v[lane] };
+            }
+            for (i32 a = 1; a < n; ++a) {
+                typeof(items[0]) key = items[a];
+                i32 j = a - 1;
+                while (j >= 0 && items[j].t < key.t) {
+                    items[j + 1] = items[j];
+                    --j;
+                }
+                items[j + 1] = key;
+            }
+        }
+    }
+    for (i32 k = n - 1; k >= 0; --k) {
+        if (items[k].t > cur_tmax) continue;
+        i32 ln = items[k].lane;
+        bvh_dispatch_leaf_closest(bvh, node->leaf_idx[ln], node->leaf_kind[ln],
+                                  node->meta[ln], &rctx, &cray, alpha_fn, alpha_ctx,
+                                  alpha_u, &cur_tmax, &hit, out_si);
+    }
+
+    if (hit.kind == BVH_HIT_NONE) return false;
+    if (out_t_hit) *out_t_hit = cur_tmax;
+    if (out_si) bvh_finish_hit(bvh, &hit, &rctx.ray, out_si);
+    return true;
+}
+
 bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
                         PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
                         SurfaceInteraction *out_si, f32 *out_t_hit) {
@@ -2930,57 +3210,36 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
         v3_has_nan(ray.o) || v3_has_nan(ray.d) || v3_len_sq(ray.d) == 0.0f)
         return false;
 
-    Vec3f inv_d = vec3(1.0f / ray.d.x, 1.0f / ray.d.y, 1.0f / ray.d.z);
-    bool neg_x = inv_d.x < 0.0f, neg_y = inv_d.y < 0.0f, neg_z = inv_d.z < 0.0f;
-    bool use_fast_slab = (c_fabsf(inv_d.x) < 1e18f && c_fabsf(inv_d.y) < 1e18f && c_fabsf(inv_d.z) < 1e18f);
+    if (PBRT_UNLIKELY(bvh->root_leaf_only)) {
+        return bvh_intersect_leaf_only_root(bvh, ray, t_max, alpha_fn, alpha_ctx, alpha_u,
+                                            out_si, out_t_hit);
+    }
+
+    /* Single packed SIMD division for (1/dx, 1/dy, 1/dz) + exact Tri8 shear (-dx/dz, -dy/dz, 1/dz) */
+    BVHRayTriCtx rctx;
+    rctx.ray = ray;
+    f32x4 inv_d4 = bvh_prep_ray_inv_and_tri(ray, bvh->has_tri8, &rctx.rp);
+    bool neg_x = inv_d4[0] < 0.0f, neg_y = inv_d4[1] < 0.0f, neg_z = inv_d4[2] < 0.0f;
+    bool use_fast_slab = (c_fabsf(inv_d4[0]) < 1e18f &&
+                          c_fabsf(inv_d4[1]) < 1e18f &&
+                          c_fabsf(inv_d4[2]) < 1e18f);
     f32x4 ray_o4 = { ray.o.x, ray.o.y, ray.o.z, 0.0f };
-    f32x4 inv_d4 = { inv_d.x, inv_d.y, inv_d.z, 0.0f };
     usize off_nx = neg_x ? offsetof(PbrtCWBVH8Node, qmax_x) : offsetof(PbrtCWBVH8Node, qmin_x);
     usize off_fx = neg_x ? offsetof(PbrtCWBVH8Node, qmin_x) : offsetof(PbrtCWBVH8Node, qmax_x);
     usize off_ny = neg_y ? offsetof(PbrtCWBVH8Node, qmax_y) : offsetof(PbrtCWBVH8Node, qmin_y);
     usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, qmin_y) : offsetof(PbrtCWBVH8Node, qmax_y);
     usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, qmax_z) : offsetof(PbrtCWBVH8Node, qmin_z);
     usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, qmin_z) : offsetof(PbrtCWBVH8Node, qmax_z);
+    BVHCurveRay cray = { .init = false };
 
-    RayTriPrecomp tri_precomp;
-    if (bvh->has_tri8)
-        tri_precomp = make_ray_tri_precomp(ray);
-
-    f32 ray_len = 0.0f, inv_rl = 0.0f;
-    Vec3f ray_dir = vec3(0.0f, 0.0f, 0.0f);
-    if (bvh->has_hot_curves) {
-        ray_len = v3_len(ray.d);
-        inv_rl  = 1.0f / ray_len;
-        ray_dir = v3_scale(ray.d, inv_rl);
-    }
-
-    enum : u8 {
-        HIT_NONE     = 0,
-        HIT_TRI      = 1,
-        HIT_ALPHA    = 2,
-        HIT_CURVE    = 3,
-        HIT_BLP      = 4,
-        HIT_INSTANCE = 5,
-        HIT_GENERIC  = 6,
-    };
-
-    BVHStackItem stack[256];
+    BVHStackItem stack_buf[128];
+    BVHStackItem *stk = stack_buf;
+    i32 stk_cap = 128;
     i32 sp = 0;
 
-    u8  best_kind = HIT_NONE;
-    f32 cur_tmax  = t_max;
-
-    PbrtTriHit   best_tri;
-    u32          best_tri_blk = 0;
-    i32          best_tri_lane = 0;
-    u32          best_alpha_group = 0;
-    u32          best_alpha_tri = 0;
-    PbrtCurveHit best_curve;
-    u32          best_curve_idx = 0;
-    PbrtBLPHit   best_blp;
-    u32          best_blp_idx = 0;
-    u32          best_inst_idx = 0;
-    SurfaceInteraction best_si;
+    BVHCompactHit hit;
+    hit.kind = BVH_HIT_NONE;
+    f32 cur_tmax = t_max;
 
     u32 cur_idx  = 0u;
     u8  cur_kind = PBRT_LEAF_INTERIOR;
@@ -2997,7 +3256,7 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
                     off_nx, off_fx, off_ny, off_fy, off_nz, off_fz,
                     cur_tmax, &tmin_v);
             } else {
-                hit_mask = eval_cwbvh8_node_slow(node, ray, cur_tmax, &tmin_v);
+                hit_mask = eval_cwbvh8_node_slow(node, rctx.ray, cur_tmax, &tmin_v);
             }
 
             if (hit_mask) {
@@ -3010,193 +3269,63 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
                     continue;
                 }
 
+                if (PBRT_UNLIKELY(sp + 8 > stk_cap))
+                    bvh_stack_grow(&stk, &stk_cap, sp, stack_buf);
+
                 i32 i1 = __builtin_ctz(hit_mask);
                 hit_mask &= hit_mask - 1u;
                 if (!hit_mask) {
-                    if (tmin_v[i0] <= tmin_v[i1]) {
-                        cur_idx  = node->leaf_idx[i0];
-                        cur_kind = node->leaf_kind[i0];
-                        cur_meta = node->meta[i0];
-                        stack[sp++] = (BVHStackItem){ node->leaf_idx[i1], node->leaf_kind[i1],
-                                                      node->meta[i1], tmin_v[i1] };
-                    } else {
-                        cur_idx  = node->leaf_idx[i1];
-                        cur_kind = node->leaf_kind[i1];
-                        cur_meta = node->meta[i1];
-                        stack[sp++] = (BVHStackItem){ node->leaf_idx[i0], node->leaf_kind[i0],
-                                                      node->meta[i0], tmin_v[i0] };
-                    }
+                    i32 near_l = (tmin_v[i0] <= tmin_v[i1]) ? i0 : i1;
+                    i32 far_l  = (tmin_v[i0] <= tmin_v[i1]) ? i1 : i0;
+                    cur_idx  = node->leaf_idx[near_l];
+                    cur_kind = node->leaf_kind[near_l];
+                    cur_meta = node->meta[near_l];
+                    prefetch_bvh_child(bvh, cur_idx, cur_kind);
+                    stk[sp++] = (BVHStackItem){ node->leaf_idx[far_l], node->leaf_kind[far_l],
+                                                node->meta[far_l], tmin_v[far_l] };
                     continue;
                 }
 
                 i32 base_sp = sp;
-                stack[sp++] = (BVHStackItem){ node->leaf_idx[i0], node->leaf_kind[i0], node->meta[i0], tmin_v[i0] };
-                stack[sp++] = (BVHStackItem){ node->leaf_idx[i1], node->leaf_kind[i1], node->meta[i1], tmin_v[i1] };
+                f32 t0 = tmin_v[i0], t1 = tmin_v[i1];
+                i32 min_l = (t1 <= t0) ? i1 : i0;
+                f32 min_t = (t1 <= t0) ? t1 : t0;
+                stk[sp++] = (BVHStackItem){ node->leaf_idx[i0], node->leaf_kind[i0], node->meta[i0], t0 };
+                stk[sp++] = (BVHStackItem){ node->leaf_idx[i1], node->leaf_kind[i1], node->meta[i1], t1 };
                 while (hit_mask) {
                     i32 lane = __builtin_ctz(hit_mask);
                     hit_mask &= hit_mask - 1u;
-                    stack[sp++] = (BVHStackItem){ node->leaf_idx[lane], node->leaf_kind[lane],
-                                                  node->meta[lane], tmin_v[lane] };
+                    f32 tl = tmin_v[lane];
+                    if (tl <= min_t) { min_t = tl; min_l = lane; }
+                    stk[sp++] = (BVHStackItem){ node->leaf_idx[lane], node->leaf_kind[lane],
+                                                node->meta[lane], tl };
                 }
+                prefetch_bvh_child(bvh, node->leaf_idx[min_l], node->leaf_kind[min_l]);
                 /* Insertion sort descending by t_min so closest child is popped first */
                 for (i32 a = base_sp + 1; a < sp; ++a) {
-                    BVHStackItem key = stack[a];
+                    BVHStackItem key = stk[a];
                     i32 j = a - 1;
-                    while (j >= base_sp && stack[j].t_min < key.t_min) {
-                        stack[j + 1] = stack[j];
+                    while (j >= base_sp && stk[j].t_min < key.t_min) {
+                        stk[j + 1] = stk[j];
                         --j;
                     }
-                    stack[j + 1] = key;
+                    stk[j + 1] = key;
                 }
-                BVHStackItem top = stack[--sp];
+                BVHStackItem top = stk[--sp];
                 cur_idx  = top.idx;
                 cur_kind = top.kind;
                 cur_meta = top.meta;
                 continue;
             }
         } else {
-            switch (cur_kind) {
-            case PBRT_LEAF_TRI8: {
-                i32 lane = -1;
-                if (intersect_tri8_closest(&bvh->tri8_verts[cur_idx], (i32)cur_meta,
-                                           ray, &tri_precomp, &cur_tmax, &best_tri, &lane)) {
-                    best_tri_blk  = cur_idx;
-                    best_tri_lane = lane;
-                    best_kind     = HIT_TRI;
-                }
-                break;
-            }
-            case PBRT_LEAF_TRI8_MULTI: {
-                const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
-                for (u32 b = 0; b < ml->count; ++b) {
-                    i32 cnt = (b + 1u == ml->count) ? (i32)ml->last_block_count : 8;
-                    i32 lane = -1;
-                    if (intersect_tri8_closest(&bvh->tri8_verts[ml->first + b], cnt,
-                                               ray, &tri_precomp, &cur_tmax, &best_tri, &lane)) {
-                        best_tri_blk  = ml->first + b;
-                        best_tri_lane = lane;
-                        best_kind     = HIT_TRI;
-                    }
-                }
-                break;
-            }
-            case PBRT_LEAF_ALPHA8: {
-                if (intersect_alpha_tri8_closest(&bvh->alpha_verts[cur_idx], &bvh->alpha_meta[cur_idx],
-                                                 (i32)cur_meta, ray, &tri_precomp,
-                                                 alpha_fn, alpha_ctx, alpha_u,
-                                                 &cur_tmax, &best_tri,
-                                                 &best_alpha_group, &best_alpha_tri)) {
-                    best_kind = HIT_ALPHA;
-                }
-                break;
-            }
-            case PBRT_LEAF_ALPHA8_MULTI: {
-                const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
-                for (u32 b = 0; b < ml->count; ++b) {
-                    i32 cnt = (b + 1u == ml->count) ? (i32)ml->last_block_count : 8;
-                    if (intersect_alpha_tri8_closest(&bvh->alpha_verts[ml->first + b],
-                                                     &bvh->alpha_meta[ml->first + b],
-                                                     cnt, ray, &tri_precomp,
-                                                     alpha_fn, alpha_ctx, alpha_u,
-                                                     &cur_tmax, &best_tri,
-                                                     &best_alpha_group, &best_alpha_tri)) {
-                        best_kind = HIT_ALPHA;
-                    }
-                }
-                break;
-            }
-            case PBRT_LEAF_CURVE:
-            case PBRT_LEAF_CURVE_MULTI: {
-                u32 first = cur_idx, count = (u32)cur_meta;
-                if (cur_kind == PBRT_LEAF_CURVE_MULTI) {
-                    first = bvh->multi_leaves[cur_idx].first;
-                    count = bvh->multi_leaves[cur_idx].count;
-                }
-                for (u32 i = 0; i < count; ++i) {
-                    u32 hc_idx = first + i;
-                    const PbrtHotCurve *hc = &bvh->hot_curves[hc_idx];
-                    const PbrtCurveRibbonData *rib =
-                        (pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON && bvh->curve_ribbons && bvh->hot_curve_ribbon_idx)
-                            ? &bvh->curve_ribbons[bvh->hot_curve_ribbon_idx[hc_idx]] : nullptr;
-                    i32 alpha_tex_id = pbrt_hot_curve_has_alpha(hc)
-                                     ? bvh->groups[pbrt_hot_curve_group(hc)].alpha_tex_id : -1;
-                    PbrtCurveHit ch;
-                    if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, ray.o, ray_dir, ray_len, inv_rl,
-                                                     cur_tmax, alpha_fn, alpha_ctx, ray, alpha_u, &ch)) {
-                        cur_tmax = ch.t;
-                        best_curve = ch;
-                        best_curve_idx = hc_idx;
-                        best_kind = HIT_CURVE;
-                    }
-                }
-                break;
-            }
-            case PBRT_LEAF_BLP:
-            case PBRT_LEAF_BLP_MULTI: {
-                u32 first = cur_idx, count = (u32)cur_meta;
-                if (cur_kind == PBRT_LEAF_BLP_MULTI) {
-                    first = bvh->multi_leaves[cur_idx].first;
-                    count = bvh->multi_leaves[cur_idx].count;
-                }
-                for (u32 i = 0; i < count; ++i) {
-                    PbrtBLPHit bh;
-                    if (intersect_hot_blp_one(bvh, &bvh->hot_blps[first + i], ray, &cur_tmax,
-                                              alpha_fn, alpha_ctx, alpha_u, &bh)) {
-                        best_blp = bh;
-                        best_blp_idx = first + i;
-                        best_kind = HIT_BLP;
-                    }
-                }
-                break;
-            }
-            case PBRT_LEAF_INSTANCE:
-            case PBRT_LEAF_INSTANCE_MULTI: {
-                u32 first = cur_idx, count = (u32)cur_meta;
-                if (cur_kind == PBRT_LEAF_INSTANCE_MULTI) {
-                    first = bvh->multi_leaves[cur_idx].first;
-                    count = bvh->multi_leaves[cur_idx].count;
-                }
-                for (u32 i = 0; i < count; ++i) {
-                    const PbrtHotInstance *inst = &bvh->hot_instances[first + i];
-                    f32 tmax_obj = 0.0f, dt = 0.0f;
-                    Ray obj_ray = transform_hot_instance_ray(inst, ray, cur_tmax, &tmax_obj, &dt);
-                    if (!(tmax_obj > 0.0f)) continue;
-                    SurfaceInteraction inst_si;
-                    f32 t_obj = 0.0f;
-                    if (pbrt_bvh_intersect(inst->blas, obj_ray, tmax_obj,
-                                           alpha_fn, alpha_ctx, alpha_u,
-                                           out_si ? &inst_si : nullptr, &t_obj)) {
-                        f32 t_world = t_obj + dt;
-                        if (t_world <= cur_tmax) {
-                            cur_tmax = t_world;
-                            best_inst_idx = first + i;
-                            if (out_si) best_si = inst_si;
-                            best_kind = HIT_INSTANCE;
-                        }
-                    }
-                }
-                break;
-            }
-            case PBRT_LEAF_GENERIC: {
-                const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
-                for (u32 i = 0; i < ml->count; ++i) {
-                    if (intersect_generic_prim(bvh, bvh->generic_refs[ml->first + i], ray,
-                                               &cur_tmax, alpha_fn, alpha_ctx, alpha_u,
-                                               out_si)) {
-                        best_kind = HIT_GENERIC;
-                    }
-                }
-                break;
-            }
-            default:
-                break;
-            }
+            bvh_dispatch_leaf_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx, &cray,
+                                      alpha_fn, alpha_ctx, alpha_u, &cur_tmax, &hit, out_si);
         }
 
         /* Pop next unpruned stack entry */
         bool found = false;
         while (sp > 0) {
-            BVHStackItem next = stack[--sp];
+            BVHStackItem next = stk[--sp];
             if (next.t_min <= cur_tmax) {
                 cur_idx  = next.idx;
                 cur_kind = next.kind;
@@ -3208,64 +3337,175 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
         if (!found) break;
     }
 
-    if (best_kind == HIT_NONE) return false;
+    if (PBRT_UNLIKELY(stk != stack_buf)) sys_free(stk);
+    if (hit.kind == BVH_HIT_NONE) return false;
     if (out_t_hit) *out_t_hit = cur_tmax;
-    if (!out_si) return true;
-
-    /* Deferred SurfaceInteraction construction (runs AT MOST ONCE per ray!) */
-    switch (best_kind) {
-    case HIT_TRI: {
-        u32 gid = bvh->tri8_meta[best_tri_blk].group_id[best_tri_lane];
-        u32 tid = bvh->tri8_meta[best_tri_blk].local_tri[best_tri_lane];
-        const PbrtShapeGroup *g = &bvh->groups[gid];
-        pbrt_triangle_interaction_from_hit(bvh->trimeshes[g->shape_id], (i32)tid,
-                                           best_tri, ray.time, v3_neg(ray.d), out_si);
-        apply_group_meta(out_si, g, tid);
-        break;
-    }
-    case HIT_ALPHA: {
-        const PbrtShapeGroup *g = &bvh->groups[best_alpha_group];
-        pbrt_triangle_interaction_from_hit(bvh->trimeshes[g->shape_id], (i32)best_alpha_tri,
-                                           best_tri, ray.time, v3_neg(ray.d), out_si);
-        apply_group_meta(out_si, g, best_alpha_tri);
-        break;
-    }
-    case HIT_CURVE: {
-        const PbrtHotCurve *hc = &bvh->hot_curves[best_curve_idx];
-        pbrt_hot_curve_fill_si(hc, &best_curve, ray, out_si);
-        apply_group_meta(out_si, &bvh->groups[pbrt_hot_curve_group(hc)], best_curve_idx);
-        break;
-    }
-    case HIT_BLP: {
-        const PbrtHotBLP *q = &bvh->hot_blps[best_blp_idx];
-        const PbrtShapeGroup *g = &bvh->groups[q->group_id];
-        pbrt_blp_interaction_from_hit(bvh->blpmeshes[g->shape_id], (i32)q->local_patch,
-                                      best_blp.uv, ray.time, v3_neg(ray.d), out_si);
-        apply_group_meta(out_si, g, q->local_patch);
-        break;
-    }
-    case HIT_INSTANCE: {
-        const PbrtHotInstance *inst = &bvh->hot_instances[best_inst_idx];
-        if (inst->flags & 1u) {
-            *out_si = best_si;
-        } else {
-            *out_si = xf_surface_interaction(&inst->render_from_obj, &best_si);
-        }
-        if (inst->material_override >= 0)   out_si->material_id   = inst->material_override;
-        if (inst->area_light_override >= 0) out_si->area_light_id = inst->area_light_override;
-        if (inst->has_medium_override) {
-            out_si->medium_inside  = inst->medium_inside;
-            out_si->medium_outside = inst->medium_outside;
-        }
-        break;
-    }
-    case HIT_GENERIC:
-        /* Already populated directly into *out_si by intersect_generic_prim */
-        break;
-    default:
-        break;
-    }
+    if (out_si) bvh_finish_hit(bvh, &hit, &rctx.ray, out_si);
     return true;
+}
+
+PBRT_NOINLINE static bool bvh_leaf_ext_any(
+    const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
+    const Ray *ray, BVHCurveRay *cray,
+    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u, f32 t_max) {
+    switch (cur_kind) {
+    case PBRT_LEAF_CURVE:
+    case PBRT_LEAF_CURVE_MULTI: {
+        if (PBRT_UNLIKELY(!cray->init)) {
+            cray->len     = v3_len(ray->d);
+            cray->inv_len = 1.0f / cray->len;
+            cray->dir     = v3_scale(ray->d, cray->inv_len);
+            cray->init    = true;
+        }
+        u32 first = cur_idx, count = (u32)cur_meta;
+        if (cur_kind == PBRT_LEAF_CURVE_MULTI) {
+            first = bvh->multi_leaves[cur_idx].first;
+            count = bvh->multi_leaves[cur_idx].count;
+        }
+        const bool has_ribbons = (bvh->curve_ribbons != nullptr && bvh->hot_curve_ribbon_idx != nullptr);
+        for (u32 i = 0; i < count; ++i) {
+            u32 hc_idx = first + i;
+            const PbrtHotCurve *hc = &bvh->hot_curves[hc_idx];
+            const PbrtCurveRibbonData *rib =
+                (PBRT_UNLIKELY(has_ribbons && pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON))
+                    ? &bvh->curve_ribbons[bvh->hot_curve_ribbon_idx[hc_idx]] : nullptr;
+            i32 alpha_tex_id = PBRT_UNLIKELY(pbrt_hot_curve_has_alpha(hc))
+                             ? bvh->groups[pbrt_hot_curve_group(hc)].alpha_tex_id : -1;
+            if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, ray->o, cray->dir, cray->len,
+                                             cray->inv_len, t_max, alpha_fn, alpha_ctx,
+                                             *ray, alpha_u, nullptr))
+                return true;
+        }
+        return false;
+    }
+    case PBRT_LEAF_BLP:
+    case PBRT_LEAF_BLP_MULTI: {
+        u32 first = cur_idx, count = (u32)cur_meta;
+        if (cur_kind == PBRT_LEAF_BLP_MULTI) {
+            first = bvh->multi_leaves[cur_idx].first;
+            count = bvh->multi_leaves[cur_idx].count;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            f32 tl = t_max;
+            if (intersect_hot_blp_one(bvh, &bvh->hot_blps[first + i], *ray, &tl,
+                                      alpha_fn, alpha_ctx, alpha_u, nullptr))
+                return true;
+        }
+        return false;
+    }
+    case PBRT_LEAF_INSTANCE:
+    case PBRT_LEAF_INSTANCE_MULTI: {
+        u32 first = cur_idx, count = (u32)cur_meta;
+        if (cur_kind == PBRT_LEAF_INSTANCE_MULTI) {
+            first = bvh->multi_leaves[cur_idx].first;
+            count = bvh->multi_leaves[cur_idx].count;
+        }
+        for (u32 i = 0; i < count; ++i) {
+            const PbrtHotInstance *inst = &bvh->hot_instances[first + i];
+            f32 tmax_obj = 0.0f, dt = 0.0f;
+            Ray obj_ray = transform_hot_instance_ray(inst, *ray, t_max, &tmax_obj, &dt);
+            if (tmax_obj > 0.0f &&
+                pbrt_bvh_intersect_p(inst->blas, obj_ray, tmax_obj, alpha_fn, alpha_ctx, alpha_u))
+                return true;
+        }
+        return false;
+    }
+    case PBRT_LEAF_GENERIC: {
+        const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
+        for (u32 i = 0; i < ml->count; ++i) {
+            f32 tl = t_max;
+            if (intersect_generic_prim(bvh, bvh->generic_refs[ml->first + i], *ray,
+                                       &tl, alpha_fn, alpha_ctx, alpha_u, nullptr))
+                return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+PBRT_INLINE bool bvh_dispatch_leaf_any(
+    const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
+    const BVHRayTriCtx *rctx, BVHCurveRay *cray,
+    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u, f32 t_max) {
+    if (PBRT_LIKELY(cur_kind >= PBRT_LEAF_TRI8 && cur_kind <= PBRT_LEAF_ALPHA8_MULTI)) {
+        const bool is_alpha = (cur_kind >= PBRT_LEAF_ALPHA8);
+        const PbrtTri8 *verts = is_alpha ? bvh->alpha_verts : bvh->tri8_verts;
+        u32 blk_idx  = cur_idx;
+        u32 blk_cnt  = 1u;
+        u8  last_cnt = cur_meta;
+        if (PBRT_UNLIKELY((cur_kind & 1u) != 0u)) {
+            const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
+            blk_idx  = ml->first;
+            blk_cnt  = ml->count;
+            last_cnt = ml->last_block_count;
+        }
+        for (u32 b = 0; b < blk_cnt; ++b) {
+            const PbrtTri8 *blk = &verts[blk_idx + b];
+            if (PBRT_UNLIKELY(b + 1u < blk_cnt)) {
+                __builtin_prefetch(blk + 1, 0, 1);
+                __builtin_prefetch((const u8 *)(blk + 1) + 64, 0, 1);
+            }
+            i32 cnt = (b + 1u == blk_cnt) ? (i32)last_cnt : 8;
+            f32x8 e0, e1, e2;
+            u32 cand = test_tri8_edges(blk, cnt, &rctx->rp, &e0, &e1, &e2);
+            if (PBRT_UNLIKELY(cand != 0u)) {
+                if (PBRT_LIKELY(!is_alpha)) {
+                    if (tri8_any_tail(blk, cand, e0, e1, e2, rctx, t_max))
+                        return true;
+                } else {
+                    if (alpha_tri8_any_tail(blk, &bvh->alpha_meta[blk_idx + b], cand,
+                                            e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u, t_max))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+    return bvh_leaf_ext_any(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray, cray,
+                            alpha_fn, alpha_ctx, alpha_u, t_max);
+}
+
+PBRT_NOINLINE static bool bvh_intersect_p_leaf_only_root(
+    const PbrtBVH *bvh, Ray ray, f32 t_max,
+    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u) {
+    BVHRayTriCtx rctx;
+    rctx.ray = ray;
+    f32x4 inv_d4 = bvh_prep_ray_inv_and_tri(ray, bvh->has_tri8, &rctx.rp);
+    bool neg_x = inv_d4[0] < 0.0f, neg_y = inv_d4[1] < 0.0f, neg_z = inv_d4[2] < 0.0f;
+    bool use_fast_slab = (c_fabsf(inv_d4[0]) < 1e18f &&
+                          c_fabsf(inv_d4[1]) < 1e18f &&
+                          c_fabsf(inv_d4[2]) < 1e18f);
+    f32x4 ray_o4 = { ray.o.x, ray.o.y, ray.o.z, 0.0f };
+    const PbrtCWBVH8Node *node = &bvh->nodes[0];
+
+    u32 hit_mask;
+    if (PBRT_LIKELY(use_fast_slab)) {
+        usize off_nx = neg_x ? offsetof(PbrtCWBVH8Node, qmax_x) : offsetof(PbrtCWBVH8Node, qmin_x);
+        usize off_fx = neg_x ? offsetof(PbrtCWBVH8Node, qmin_x) : offsetof(PbrtCWBVH8Node, qmax_x);
+        usize off_ny = neg_y ? offsetof(PbrtCWBVH8Node, qmax_y) : offsetof(PbrtCWBVH8Node, qmin_y);
+        usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, qmin_y) : offsetof(PbrtCWBVH8Node, qmax_y);
+        usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, qmax_z) : offsetof(PbrtCWBVH8Node, qmin_z);
+        usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, qmin_z) : offsetof(PbrtCWBVH8Node, qmax_z);
+        hit_mask = eval_cwbvh8_node_fast(node, ray_o4, inv_d4,
+                                         off_nx, off_fx, off_ny, off_fy, off_nz, off_fz,
+                                         t_max, nullptr);
+    } else {
+        hit_mask = eval_cwbvh8_node_slow(node, ray, t_max, nullptr);
+    }
+    if (!hit_mask) return false;
+
+    BVHCurveRay cray = { .init = false };
+
+    while (hit_mask) {
+        i32 ln = __builtin_ctz(hit_mask);
+        hit_mask &= hit_mask - 1u;
+        if (bvh_dispatch_leaf_any(bvh, node->leaf_idx[ln], node->leaf_kind[ln], node->meta[ln],
+                                  &rctx, &cray, alpha_fn, alpha_ctx, alpha_u, t_max))
+            return true;
+    }
+    return false;
 }
 
 bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
@@ -3274,37 +3514,29 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
         v3_has_nan(ray.o) || v3_has_nan(ray.d) || v3_len_sq(ray.d) == 0.0f)
         return false;
 
-    Vec3f inv_d = vec3(1.0f / ray.d.x, 1.0f / ray.d.y, 1.0f / ray.d.z);
-    bool neg_x = inv_d.x < 0.0f, neg_y = inv_d.y < 0.0f, neg_z = inv_d.z < 0.0f;
-    bool use_fast_slab = (c_fabsf(inv_d.x) < 1e18f && c_fabsf(inv_d.y) < 1e18f && c_fabsf(inv_d.z) < 1e18f);
+    if (PBRT_UNLIKELY(bvh->root_leaf_only)) {
+        return bvh_intersect_p_leaf_only_root(bvh, ray, t_max, alpha_fn, alpha_ctx, alpha_u);
+    }
+
+    BVHRayTriCtx rctx;
+    rctx.ray = ray;
+    f32x4 inv_d4 = bvh_prep_ray_inv_and_tri(ray, bvh->has_tri8, &rctx.rp);
+    bool neg_x = inv_d4[0] < 0.0f, neg_y = inv_d4[1] < 0.0f, neg_z = inv_d4[2] < 0.0f;
+    bool use_fast_slab = (c_fabsf(inv_d4[0]) < 1e18f &&
+                          c_fabsf(inv_d4[1]) < 1e18f &&
+                          c_fabsf(inv_d4[2]) < 1e18f);
     f32x4 ray_o4 = { ray.o.x, ray.o.y, ray.o.z, 0.0f };
-    f32x4 inv_d4 = { inv_d.x, inv_d.y, inv_d.z, 0.0f };
     usize off_nx = neg_x ? offsetof(PbrtCWBVH8Node, qmax_x) : offsetof(PbrtCWBVH8Node, qmin_x);
     usize off_fx = neg_x ? offsetof(PbrtCWBVH8Node, qmin_x) : offsetof(PbrtCWBVH8Node, qmax_x);
     usize off_ny = neg_y ? offsetof(PbrtCWBVH8Node, qmax_y) : offsetof(PbrtCWBVH8Node, qmin_y);
     usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, qmin_y) : offsetof(PbrtCWBVH8Node, qmax_y);
     usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, qmax_z) : offsetof(PbrtCWBVH8Node, qmin_z);
     usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, qmin_z) : offsetof(PbrtCWBVH8Node, qmax_z);
+    BVHCurveRay cray = { .init = false };
 
-    RayTriPrecomp tri_precomp;
-    if (bvh->has_tri8)
-        tri_precomp = make_ray_tri_precomp(ray);
-
-    f32 ray_len = 0.0f, inv_rl = 0.0f;
-    Vec3f ray_dir = vec3(0.0f, 0.0f, 0.0f);
-    if (bvh->has_hot_curves) {
-        ray_len = v3_len(ray.d);
-        inv_rl  = 1.0f / ray_len;
-        ray_dir = v3_scale(ray.d, inv_rl);
-    }
-
-    typedef struct StackItemP {
-        u32 idx;
-        u8  kind;
-        u8  meta;
-    } StackItemP;
-
-    StackItemP stack[256];
+    BVHStackItemP stack_buf[128];
+    BVHStackItemP *stk = stack_buf;
+    i32 stk_cap = 128;
     i32 sp = 0;
 
     u32 cur_idx  = 0u;
@@ -3321,7 +3553,7 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
                     off_nx, off_fx, off_ny, off_fy, off_nz, off_fz,
                     t_max, nullptr);
             } else {
-                hit_mask = eval_cwbvh8_node_slow(node, ray, t_max, nullptr);
+                hit_mask = eval_cwbvh8_node_slow(node, rctx.ray, t_max, nullptr);
             }
 
             if (hit_mask) {
@@ -3330,120 +3562,33 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
                 cur_idx  = node->leaf_idx[i0];
                 cur_kind = node->leaf_kind[i0];
                 cur_meta = node->meta[i0];
-                while (hit_mask) {
-                    i32 lane = __builtin_ctz(hit_mask);
-                    hit_mask &= hit_mask - 1u;
-                    stack[sp++] = (StackItemP){ node->leaf_idx[lane], node->leaf_kind[lane], node->meta[lane] };
+                if (hit_mask) {
+                    prefetch_bvh_child(bvh, cur_idx, cur_kind);
+                    if (PBRT_UNLIKELY(sp + 8 > stk_cap))
+                        bvh_stack_p_grow(&stk, &stk_cap, sp, stack_buf);
+                    while (hit_mask) {
+                        i32 lane = __builtin_ctz(hit_mask);
+                        hit_mask &= hit_mask - 1u;
+                        stk[sp++] = (BVHStackItemP){ node->leaf_idx[lane], node->leaf_kind[lane], node->meta[lane] };
+                    }
                 }
                 continue;
             }
         } else {
-            switch (cur_kind) {
-            case PBRT_LEAF_TRI8:
-                if (intersect_tri8_any(&bvh->tri8_verts[cur_idx], (i32)cur_meta, ray, &tri_precomp, t_max))
-                    return true;
-                break;
-            case PBRT_LEAF_TRI8_MULTI: {
-                const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
-                for (u32 b = 0; b < ml->count; ++b) {
-                    i32 cnt = (b + 1u == ml->count) ? (i32)ml->last_block_count : 8;
-                    if (intersect_tri8_any(&bvh->tri8_verts[ml->first + b], cnt, ray, &tri_precomp, t_max))
-                        return true;
-                }
-                break;
-            }
-            case PBRT_LEAF_ALPHA8:
-                if (intersect_alpha_tri8_any(&bvh->alpha_verts[cur_idx], &bvh->alpha_meta[cur_idx],
-                                             (i32)cur_meta, ray, &tri_precomp,
-                                             alpha_fn, alpha_ctx, alpha_u, t_max))
-                    return true;
-                break;
-            case PBRT_LEAF_ALPHA8_MULTI: {
-                const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
-                for (u32 b = 0; b < ml->count; ++b) {
-                    i32 cnt = (b + 1u == ml->count) ? (i32)ml->last_block_count : 8;
-                    if (intersect_alpha_tri8_any(&bvh->alpha_verts[ml->first + b],
-                                                 &bvh->alpha_meta[ml->first + b],
-                                                 cnt, ray, &tri_precomp,
-                                                 alpha_fn, alpha_ctx, alpha_u, t_max))
-                        return true;
-                }
-                break;
-            }
-            case PBRT_LEAF_CURVE:
-            case PBRT_LEAF_CURVE_MULTI: {
-                u32 first = cur_idx, count = (u32)cur_meta;
-                if (cur_kind == PBRT_LEAF_CURVE_MULTI) {
-                    first = bvh->multi_leaves[cur_idx].first;
-                    count = bvh->multi_leaves[cur_idx].count;
-                }
-                for (u32 i = 0; i < count; ++i) {
-                    u32 hc_idx = first + i;
-                    const PbrtHotCurve *hc = &bvh->hot_curves[hc_idx];
-                    const PbrtCurveRibbonData *rib =
-                        (pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON && bvh->curve_ribbons && bvh->hot_curve_ribbon_idx)
-                            ? &bvh->curve_ribbons[bvh->hot_curve_ribbon_idx[hc_idx]] : nullptr;
-                    i32 alpha_tex_id = pbrt_hot_curve_has_alpha(hc)
-                                     ? bvh->groups[pbrt_hot_curve_group(hc)].alpha_tex_id : -1;
-                    if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, ray.o, ray_dir, ray_len, inv_rl,
-                                                     t_max, alpha_fn, alpha_ctx, ray, alpha_u, nullptr))
-                        return true;
-                }
-                break;
-            }
-            case PBRT_LEAF_BLP:
-            case PBRT_LEAF_BLP_MULTI: {
-                u32 first = cur_idx, count = (u32)cur_meta;
-                if (cur_kind == PBRT_LEAF_BLP_MULTI) {
-                    first = bvh->multi_leaves[cur_idx].first;
-                    count = bvh->multi_leaves[cur_idx].count;
-                }
-                for (u32 i = 0; i < count; ++i) {
-                    f32 tl = t_max;
-                    if (intersect_hot_blp_one(bvh, &bvh->hot_blps[first + i], ray, &tl,
-                                              alpha_fn, alpha_ctx, alpha_u, nullptr))
-                        return true;
-                }
-                break;
-            }
-            case PBRT_LEAF_INSTANCE:
-            case PBRT_LEAF_INSTANCE_MULTI: {
-                u32 first = cur_idx, count = (u32)cur_meta;
-                if (cur_kind == PBRT_LEAF_INSTANCE_MULTI) {
-                    first = bvh->multi_leaves[cur_idx].first;
-                    count = bvh->multi_leaves[cur_idx].count;
-                }
-                for (u32 i = 0; i < count; ++i) {
-                    const PbrtHotInstance *inst = &bvh->hot_instances[first + i];
-                    f32 tmax_obj = 0.0f, dt = 0.0f;
-                    Ray obj_ray = transform_hot_instance_ray(inst, ray, t_max, &tmax_obj, &dt);
-                    if (tmax_obj > 0.0f &&
-                        pbrt_bvh_intersect_p(inst->blas, obj_ray, tmax_obj, alpha_fn, alpha_ctx, alpha_u))
-                        return true;
-                }
-                break;
-            }
-            case PBRT_LEAF_GENERIC: {
-                const PbrtMultiLeaf *ml = &bvh->multi_leaves[cur_idx];
-                for (u32 i = 0; i < ml->count; ++i) {
-                    f32 tl = t_max;
-                    if (intersect_generic_prim(bvh, bvh->generic_refs[ml->first + i], ray,
-                                               &tl, alpha_fn, alpha_ctx, alpha_u, nullptr))
-                        return true;
-                }
-                break;
-            }
-            default:
-                break;
+            if (bvh_dispatch_leaf_any(bvh, cur_idx, cur_kind, cur_meta, &rctx, &cray,
+                                      alpha_fn, alpha_ctx, alpha_u, t_max)) {
+                if (PBRT_UNLIKELY(stk != stack_buf)) sys_free(stk);
+                return true;
             }
         }
 
         if (sp == 0) break;
-        StackItemP next = stack[--sp];
+        BVHStackItemP next = stk[--sp];
         cur_idx  = next.idx;
         cur_kind = next.kind;
         cur_meta = next.meta;
     }
+    if (PBRT_UNLIKELY(stk != stack_buf)) sys_free(stk);
     return false;
 }
 

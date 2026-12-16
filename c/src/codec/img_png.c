@@ -286,6 +286,189 @@ static bool png_unfilter_row(u8 *restrict cur, const u8 *restrict prev,
     }
 }
 
+/* Fused unfilter + filter-byte compaction directly from src (= dst + y + 1) into dst.
+ * Every read from src[i..] completes before writing dst[i..], so src > dst is 100% overlap-safe. */
+typedef u8 png_u8x32 __attribute__((ext_vector_type(32), aligned(1)));
+
+static bool png_unfilter_row_into(u8 *dst, const u8 *src, const u8 *prev,
+                                  usize row_bytes, usize bpp, u8 ftype) {
+    switch (ftype) {
+    case 0: // None
+        memmove(dst, src, row_bytes);
+        return true;
+    case 1: // Sub
+        if (bpp == 3 && row_bytes >= 3) {
+            u8 a0 = src[0], a1 = src[1], a2 = src[2];
+            dst[0] = a0; dst[1] = a1; dst[2] = a2;
+            usize i = 3;
+            for (; i + 3 <= row_bytes; i += 3) {
+                u8 s0 = src[i + 0], s1 = src[i + 1], s2 = src[i + 2];
+                a0 = (u8)(s0 + a0);
+                a1 = (u8)(s1 + a1);
+                a2 = (u8)(s2 + a2);
+                dst[i + 0] = a0;
+                dst[i + 1] = a1;
+                dst[i + 2] = a2;
+            }
+            for (; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + dst[i - 3]);
+        } else if (bpp == 4 && row_bytes >= 4) {
+            const png_i16x8 mask255 = { 255, 255, 255, 255, 0, 0, 0, 0 };
+            png_i16x8 a = { src[0], src[1], src[2], src[3], 0, 0, 0, 0 };
+            dst[0] = (u8)a[0]; dst[1] = (u8)a[1]; dst[2] = (u8)a[2]; dst[3] = (u8)a[3];
+            usize i = 4;
+            for (; i + 4 <= row_bytes; i += 4) {
+                png_i16x8 raw = { src[i], src[i + 1], src[i + 2], src[i + 3], 0, 0, 0, 0 };
+                a = (a + raw) & mask255;
+                dst[i + 0] = (u8)a[0];
+                dst[i + 1] = (u8)a[1];
+                dst[i + 2] = (u8)a[2];
+                dst[i + 3] = (u8)a[3];
+            }
+            for (; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + dst[i - 4]);
+        } else {
+            for (usize i = 0; i < bpp && i < row_bytes; ++i)
+                dst[i] = src[i];
+            for (usize i = bpp; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + dst[i - bpp]);
+        }
+        return true;
+    case 2: // Up
+        if (!prev) {
+            memmove(dst, src, row_bytes);
+        } else {
+            usize i = 0;
+            for (; i + 32 <= row_bytes; i += 32) {
+                png_u8x32 vs, vp;
+                __builtin_memcpy(&vs, src + i, 32);
+                __builtin_memcpy(&vp, prev + i, 32);
+                png_u8x32 vd = vs + vp;
+                __builtin_memcpy(dst + i, &vd, 32);
+            }
+            for (; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + prev[i]);
+        }
+        return true;
+    case 3: // Average
+        if (!prev) {
+            for (usize i = 0; i < bpp && i < row_bytes; ++i)
+                dst[i] = src[i];
+            for (usize i = bpp; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + (dst[i - bpp] >> 1));
+        } else if (bpp == 3 && row_bytes >= 3) {
+            const png_i16x8 mask255 = { 255, 255, 255, 0, 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((src[0] + (prev[0] >> 1)) & 0xFF),
+                (i16)((src[1] + (prev[1] >> 1)) & 0xFF),
+                (i16)((src[2] + (prev[2] >> 1)) & 0xFF),
+                0, 0, 0, 0, 0
+            };
+            dst[0] = (u8)a[0]; dst[1] = (u8)a[1]; dst[2] = (u8)a[2];
+            usize i = 3;
+            for (; i + 3 <= row_bytes; i += 3) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], 0, 0, 0, 0, 0 };
+                png_i16x8 raw = { src[i],  src[i + 1],  src[i + 2],  0, 0, 0, 0, 0 };
+                a = (raw + ((a + b) >> 1)) & mask255;
+                dst[i + 0] = (u8)a[0];
+                dst[i + 1] = (u8)a[1];
+                dst[i + 2] = (u8)a[2];
+            }
+            for (; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + (((u32)dst[i - 3] + (u32)prev[i]) >> 1));
+        } else if (bpp == 4 && row_bytes >= 4) {
+            const png_i16x8 mask255 = { 255, 255, 255, 255, 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((src[0] + (prev[0] >> 1)) & 0xFF),
+                (i16)((src[1] + (prev[1] >> 1)) & 0xFF),
+                (i16)((src[2] + (prev[2] >> 1)) & 0xFF),
+                (i16)((src[3] + (prev[3] >> 1)) & 0xFF),
+                0, 0, 0, 0
+            };
+            dst[0] = (u8)a[0]; dst[1] = (u8)a[1]; dst[2] = (u8)a[2]; dst[3] = (u8)a[3];
+            usize i = 4;
+            for (; i + 4 <= row_bytes; i += 4) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], prev[i + 3], 0, 0, 0, 0 };
+                png_i16x8 raw = { src[i],  src[i + 1],  src[i + 2],  src[i + 3],  0, 0, 0, 0 };
+                a = (raw + ((a + b) >> 1)) & mask255;
+                dst[i + 0] = (u8)a[0];
+                dst[i + 1] = (u8)a[1];
+                dst[i + 2] = (u8)a[2];
+                dst[i + 3] = (u8)a[3];
+            }
+            for (; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + (((u32)dst[i - 4] + (u32)prev[i]) >> 1));
+        } else {
+            for (usize i = 0; i < bpp && i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + (prev[i] >> 1));
+            for (usize i = bpp; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + (((u32)dst[i - bpp] + (u32)prev[i]) >> 1));
+        }
+        return true;
+    case 4: // Paeth
+        if (!prev) {
+            for (usize i = 0; i < bpp && i < row_bytes; ++i)
+                dst[i] = src[i];
+            for (usize i = bpp; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + dst[i - bpp]);
+        } else if (bpp == 3 && row_bytes >= 3) {
+            const png_i16x8 mask255 = { 255, 255, 255, 0, 0, 0, 0, 0 };
+            png_i16x8 c = { prev[0], prev[1], prev[2], 0, 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((src[0] + prev[0]) & 0xFF),
+                (i16)((src[1] + prev[1]) & 0xFF),
+                (i16)((src[2] + prev[2]) & 0xFF),
+                0, 0, 0, 0, 0
+            };
+            dst[0] = (u8)a[0]; dst[1] = (u8)a[1]; dst[2] = (u8)a[2];
+            usize i = 3;
+            for (; i + 3 <= row_bytes; i += 3) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], 0, 0, 0, 0, 0 };
+                png_i16x8 raw = { src[i],  src[i + 1],  src[i + 2],  0, 0, 0, 0, 0 };
+                a = (raw + png_paeth_vec(a, b, c)) & mask255;
+                c = b;
+                dst[i + 0] = (u8)a[0];
+                dst[i + 1] = (u8)a[1];
+                dst[i + 2] = (u8)a[2];
+            }
+            for (; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + paeth_predictor(dst[i - 3], prev[i], prev[i - 3]));
+        } else if (bpp == 4 && row_bytes >= 4) {
+            const png_i16x8 mask255 = { 255, 255, 255, 255, 0, 0, 0, 0 };
+            png_i16x8 c = { prev[0], prev[1], prev[2], prev[3], 0, 0, 0, 0 };
+            png_i16x8 a = {
+                (i16)((src[0] + prev[0]) & 0xFF),
+                (i16)((src[1] + prev[1]) & 0xFF),
+                (i16)((src[2] + prev[2]) & 0xFF),
+                (i16)((src[3] + prev[3]) & 0xFF),
+                0, 0, 0, 0
+            };
+            dst[0] = (u8)a[0]; dst[1] = (u8)a[1]; dst[2] = (u8)a[2]; dst[3] = (u8)a[3];
+            usize i = 4;
+            for (; i + 4 <= row_bytes; i += 4) {
+                png_i16x8 b   = { prev[i], prev[i + 1], prev[i + 2], prev[i + 3], 0, 0, 0, 0 };
+                png_i16x8 raw = { src[i],  src[i + 1],  src[i + 2],  src[i + 3],  0, 0, 0, 0 };
+                a = (raw + png_paeth_vec(a, b, c)) & mask255;
+                c = b;
+                dst[i + 0] = (u8)a[0];
+                dst[i + 1] = (u8)a[1];
+                dst[i + 2] = (u8)a[2];
+                dst[i + 3] = (u8)a[3];
+            }
+            for (; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + paeth_predictor(dst[i - 4], prev[i], prev[i - 4]));
+        } else {
+            for (usize i = 0; i < bpp && i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + prev[i]);
+            for (usize i = bpp; i < row_bytes; ++i)
+                dst[i] = (u8)(src[i] + paeth_predictor(dst[i - bpp], prev[i], prev[i - bpp]));
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
 PBRT_INLINE f32 decode_color_u16(u16 v, CImgEncoding enc, f32 gamma) {
     f32 x = (f32)v * (1.0f / 65535.0f);
     if (enc == CIMG_ENC_LINEAR)
@@ -725,13 +908,16 @@ static bool png_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 g
     }
 
     bool do_u8 = keep_u8 && (bit_depth <= 8);
+    bool direct_u8_inplace = do_u8 && (interlace == 0) && (bit_depth == 8) && !has_trns && (color_type != 3);
     f32 *pixels = nullptr;
     u8  *pixels_u8 = nullptr;
     if (do_u8) {
-        pixels_u8 = (u8 *)sys_alloc((usize)nfloats * sizeof(u8));
-        if (!pixels_u8) {
-            sys_free(raw);
-            return false;
+        if (!direct_u8_inplace) {
+            pixels_u8 = (u8 *)sys_alloc((usize)nfloats * sizeof(u8));
+            if (!pixels_u8) {
+                sys_free(raw);
+                return false;
+            }
         }
     } else {
         pixels = (f32 *)sys_alloc((usize)nfloats * sizeof(f32));
@@ -757,7 +943,23 @@ static bool png_read_mem_impl(const u8 *data, usize len, CImgEncoding enc, f32 g
         }
     }
 
-    if (interlace == 0) {
+    if (direct_u8_inplace) {
+        /* Fused single-pass in-place unfilter + filter-byte removal: zero second alloc/copy! */
+        usize row_bytes = (usize)width * (usize)out_ch;
+        usize stride = 1 + row_bytes;
+        const u8 *prev = nullptr;
+        for (u32 y = 0; y < height; ++y) {
+            const u8 *line = raw + (usize)y * stride;
+            u8 *dst = raw + (usize)y * row_bytes;
+            if (!png_unfilter_row_into(dst, line + 1, prev, row_bytes, filter_bpp, line[0])) {
+                sys_free(raw);
+                return false;
+            }
+            prev = dst;
+        }
+        pixels_u8 = raw;
+        raw = nullptr;
+    } else if (interlace == 0) {
         usize row_bytes = (usize)(((u64)width * bits_per_pixel + 7ull) >> 3);
         usize stride = 1 + row_bytes;
         const u8 *prev = nullptr;

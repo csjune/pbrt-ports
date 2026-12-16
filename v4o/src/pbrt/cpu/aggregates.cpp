@@ -4327,11 +4327,12 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
             return;
         }
 
-        // Generic fallback leaf
+        // Generic fallback leaf (store raw BVH index; direct curves < directSegCount
+        // are materialized below during generic leaf compaction)
         int firstPrim = int(cur.nGenericPrims);
         for (int i = 0; i < nPrims; ++i) {
             int pi = primPerm ? primPerm[primPtr[i]] : primPtr[i];
-            genericPrimIndices[cur.nGenericPrims++] = int(size_t(pi) - directSegCount);
+            genericPrimIndices[cur.nGenericPrims++] = pi;
         }
         outChild = int32_t(cur.nGenericLeaves);
         genericLeaves[cur.nGenericLeaves++] = GenericLeaf{firstPrim, nPrims};
@@ -4584,9 +4585,6 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
         }
         rootIsLeafOnly = allLeaves;
     }
-    if (hotCurves.empty())
-        std::vector<Material>().swap(curveMaterials);
-
     // Every non-generic leaf (Tri8, Tri8Alpha, HotCurve, HotQuad, HotInstance) is now
     // 100% self-contained! Drop primitives[] completely when genericLeaves is empty,
     // or compact it to ONLY the primitives referenced by genericLeaves.
@@ -4601,9 +4599,69 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
     } else {
         std::vector<Primitive> compactPrims;
         compactPrims.reserve(genericPrimIndices.size());
+#ifndef PBRT_CONSERVATIVE_FP
+        size_t nDirectGeneric = 0;
+        if (hasDirectCurves) {
+            for (int pi : genericPrimIndices)
+                if (size_t(pi) < directSegCount)
+                    ++nDirectGeneric;
+        }
+        Allocator directAlloc;
+        Curve *directCurveSlab =
+            nDirectGeneric > 0 ? directAlloc.allocate_object<Curve>(nDirectGeneric) : nullptr;
+        SimplePrimitive *directSpSlab =
+            nDirectGeneric > 0 ? directAlloc.allocate_object<SimplePrimitive>(nDirectGeneric)
+                               : nullptr;
+        std::unordered_map<size_t, CurveCommon *> directParentCommons;
+        size_t directCursor = 0;
+#endif
         for (int &pi : genericPrimIndices) {
             int newIdx = int(compactPrims.size());
-            Primitive gp = primitives[pi];
+            Primitive gp;
+#ifndef PBRT_CONSERVATIVE_FP
+            if (hasDirectCurves && size_t(pi) < directSegCount) {
+                size_t k = size_t(pi);
+                size_t parentIdx = 0;
+                int segIdx = 0;
+                if (directCurves->uniformSplitDepth >= 0) {
+                    uint32_t uSD = uint32_t(directCurves->uniformSplitDepth);
+                    parentIdx = k >> uSD;
+                    segIdx = int(k & ((size_t(1) << uSD) - 1));
+                } else {
+                    auto it = std::upper_bound(parentSegPrefix.begin(),
+                                               parentSegPrefix.end(), uint32_t(k));
+                    parentIdx = size_t(it - parentSegPrefix.begin()) - 1;
+                    segIdx = int(k - size_t(parentSegPrefix[parentIdx]));
+                }
+                const DirectCurveParent &parent = (*directCurves)[parentIdx];
+                const DirectCurveState &st = directCurves->states[parent.stateIdx];
+                auto [it, inserted] = directParentCommons.emplace(parentIdx, nullptr);
+                if (inserted) {
+                    CurveType ct =
+                        parent.isCylinder ? CurveType::Cylinder : CurveType::Flat;
+                    CurveCommon *cc = directAlloc.allocate_object<CurveCommon>(1);
+                    ::new (static_cast<void *>(cc)) CurveCommon(
+                        pstd::span<const Point3f>(parent.cpObj, 4), parent.width0,
+                        parent.width1, ct, pstd::span<const Normal3f>(),
+                        st.renderFromObject, st.objectFromRender, st.reverseOrientation);
+                    it->second = cc;
+                }
+                int nSub = 1 << int(parent.splitDepth);
+                Float uMin = segIdx / Float(nSub);
+                Float uMax = (segIdx + 1) / Float(nSub);
+                Material mat = curveMaterials[directStateMatIdx[parent.stateIdx]];
+                ::new (static_cast<void *>(&directCurveSlab[directCursor]))
+                    Curve(it->second, uMin, uMax);
+                ::new (static_cast<void *>(&directSpSlab[directCursor]))
+                    SimplePrimitive(Shape(&directCurveSlab[directCursor]), mat);
+                gp = &directSpSlab[directCursor];
+                ++directCursor;
+            } else {
+                gp = primitives[size_t(pi) - directSegCount];
+            }
+#else
+            gp = primitives[pi];
+#endif
             compactPrims.push_back(gp);
             pi = newIdx;
             if (const SimplePrimitive *sp = gp.CastOrNullptr<SimplePrimitive>()) {
@@ -4626,6 +4684,8 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
         }
         primitives.swap(compactPrims);
     }
+    if (hotCurves.empty())
+        std::vector<Material>().swap(curveMaterials);
 }
 #else
 void BVHAggregate::buildMBVH8(BVHBuildArena &, uint32_t, size_t, const int32_t *,

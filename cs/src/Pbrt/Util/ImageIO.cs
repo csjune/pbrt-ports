@@ -11,6 +11,7 @@
 //   stb_image -> Hdr.cs (a port of its HDR loader) and, for the other
 //     formats, StbImageSharp, the C# port of stb_image (NuGet package)
 
+using System.Buffers;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using StbImageSharp;
@@ -388,11 +389,11 @@ public sealed partial class Image
         return lut;
     });
 
-    private static void ConvertPng16ToHalf(byte[] src, int byteStep, int count, ColorEncoding encoding, Half[] dst)
+    private static void ConvertPng16ToHalf(ReadOnlySpan<byte> src, int byteStep, int count, ColorEncoding encoding, Half[] dst)
     {
         DCHECK_EQ(src.Length, count * byteStep);
         DCHECK_EQ(dst.Length, count);
-        ref byte sRef = ref MemoryMarshal.GetArrayDataReference(src);
+        ref byte sRef = ref MemoryMarshal.GetReference(src);
         ref Half dRef = ref MemoryMarshal.GetArrayDataReference(dst);
         if (encoding is LinearColorEncoding or sRGBColorEncoding)
         {
@@ -433,85 +434,127 @@ public sealed partial class Image
 
     private static ImageAndMetadata ReadPNG(string name, ColorEncoding? encoding)
     {
-        byte[] contents = ReadFileContents(name);
-
-        encoding ??= ColorEncoding.sRGB;
-
-        Png.Info info = default;
+        byte[]? rentedFile = null;
+        int fileLen = 0;
         try
         {
-            info = Png.Inspect(contents);
+            using FileStream fs = File.OpenRead(name);
+            long len64 = fs.Length;
+            if (len64 > Array.MaxLength)
+                ErrorExit($"{name}: file is too large");
+            fileLen = (int)len64;
+            rentedFile = ArrayPool<byte>.Shared.Rent(Math.Max(1, fileLen));
+            fs.ReadExactly(rentedFile.AsSpan(0, fileLen));
         }
-        catch (PngException e)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            ErrorExit($"{name}: {e.Message}");
+            if (rentedFile != null)
+                ArrayPool<byte>.Shared.Return(rentedFile);
+            ErrorExit($"{name}: {ErrorString(e)}");
+            return null!;
         }
-        int width = info.Width, height = info.Height;
 
-        Image image;
         try
         {
-            switch (info.ColorType)
+            ReadOnlySpan<byte> contents = rentedFile.AsSpan(0, fileLen);
+            encoding ??= ColorEncoding.sRGB;
+
+            Png.Info info = default;
+            try
             {
-                case PngColorType.Grey:
-                case PngColorType.GreyAlpha:
-                {
-                    int bpp = info.BitDepth == 16 ? 16 : 8;
-                    // (pbrt asks lodepng for 16-bit grey here, which lodepng
-                    // can't convert to, so pbrt fails on 16-bit grey+alpha and
-                    // on 16-bit grey with tRNS. 16-bit RGB conversion works for
-                    // all of them and repeats the grey value, so this decodes
-                    // to RGB and uses R.)
-                    int outStride = info.BitDepth == 16 ? 6 : 1;
-                    byte[] buf = Png.Decode(contents, info.BitDepth == 16 ? PngColorType.RGB : PngColorType.Grey, bpp);
+                info = Png.Inspect(contents);
+            }
+            catch (PngException e)
+            {
+                ErrorExit($"{name}: {e.Message}");
+            }
+            int width = info.Width, height = info.Height;
 
-                    if (info.BitDepth == 16)
-                    {
-                        image = new Image(PixelFormat.Half, new Point2i(width, height), ["Y"]);
-                        ConvertPng16ToHalf(buf, outStride, width * height, encoding, image.p16);
-                    }
-                    else
-                        image = new Image(buf, new Point2i(width, height), ["Y"], encoding);
-                    return new ImageAndMetadata(image, new ImageMetadata());
-                }
-                default:
+            Image image;
+            try
+            {
+                switch (info.ColorType)
                 {
-                    int bpp = info.BitDepth == 16 ? 16 : 8;
-                    bool hasAlpha = (info.ColorType == PngColorType.RGBA);
-                    // Force RGB if it's paletted or whatever.
-                    byte[] buf = Png.Decode(contents, hasAlpha ? PngColorType.RGBA : PngColorType.RGB, bpp);
-
-                    ImageMetadata metadata = new();
-                    metadata.colorSpace = RGBColorSpace.sRGB;
-                    if (info.BitDepth == 16)
+                    case PngColorType.Grey:
+                    case PngColorType.GreyAlpha:
                     {
-                        int nc = hasAlpha ? 4 : 3;
-                        image = new Image(PixelFormat.Half, new Point2i(width, height),
-                                          hasAlpha ? ["R", "G", "B", "A"] : ["R", "G", "B"]);
-                        ConvertPng16ToHalf(buf, 2, width * height * nc, encoding, image.p16);
-                        if (hasAlpha)
+                        if (info.BitDepth == 16)
                         {
-                            Half[] linLut = linear16ToHalfLut.Value;
-                            int total = width * height * 4;
-                            for (int i = 3; i < total; i += 4)
+                            // (pbrt asks lodepng for 16-bit grey here, which lodepng
+                            // can't convert to, so pbrt fails on 16-bit grey+alpha and
+                            // on 16-bit grey with tRNS. 16-bit RGB conversion works for
+                            // all of them and repeats the grey value, so this decodes
+                            // to RGB and uses R.)
+                            byte[] pooled = Png.DecodePooled(contents, PngColorType.RGB, 16, out int bufLen);
+                            try
                             {
-                                int u = (buf[i << 1] << 8) | buf[(i << 1) + 1];
-                                image.p16[i] = linLut[u];
+                                image = new Image(PixelFormat.Half, new Point2i(width, height), ["Y"]);
+                                ConvertPng16ToHalf(pooled.AsSpan(0, bufLen), 6, width * height, encoding, image.p16);
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(pooled);
                             }
                         }
+                        else
+                        {
+                            byte[] buf = Png.Decode(contents, PngColorType.Grey, 8);
+                            image = new Image(buf, new Point2i(width, height), ["Y"], encoding);
+                        }
+                        return new ImageAndMetadata(image, new ImageMetadata());
                     }
-                    else if (hasAlpha)
-                        image = new Image(buf, new Point2i(width, height), ["R", "G", "B", "A"], encoding);
-                    else
-                        image = new Image(buf, new Point2i(width, height), ["R", "G", "B"], encoding);
-                    return new ImageAndMetadata(image, metadata);
+                    default:
+                    {
+                        bool hasAlpha = (info.ColorType == PngColorType.RGBA);
+                        ImageMetadata metadata = new();
+                        metadata.colorSpace = RGBColorSpace.sRGB;
+                        if (info.BitDepth == 16)
+                        {
+                            int nc = hasAlpha ? 4 : 3;
+                            byte[] pooled = Png.DecodePooled(contents, hasAlpha ? PngColorType.RGBA : PngColorType.RGB, 16, out int bufLen);
+                            try
+                            {
+                                Span<byte> buf = pooled.AsSpan(0, bufLen);
+                                image = new Image(PixelFormat.Half, new Point2i(width, height),
+                                                  hasAlpha ? ["R", "G", "B", "A"] : ["R", "G", "B"]);
+                                ConvertPng16ToHalf(buf, 2, width * height * nc, encoding, image.p16);
+                                if (hasAlpha)
+                                {
+                                    Half[] linLut = linear16ToHalfLut.Value;
+                                    int total = width * height * 4;
+                                    for (int i = 3; i < total; i += 4)
+                                    {
+                                        int u = (buf[i << 1] << 8) | buf[(i << 1) + 1];
+                                        image.p16[i] = linLut[u];
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(pooled);
+                            }
+                        }
+                        else
+                        {
+                            // Force RGB if it's paletted or whatever; transfer decoded byte[] directly into Image.
+                            byte[] buf = Png.Decode(contents, hasAlpha ? PngColorType.RGBA : PngColorType.RGB, 8);
+                            image = hasAlpha
+                                ? new Image(buf, new Point2i(width, height), ["R", "G", "B", "A"], encoding)
+                                : new Image(buf, new Point2i(width, height), ["R", "G", "B"], encoding);
+                        }
+                        return new ImageAndMetadata(image, metadata);
+                    }
                 }
             }
+            catch (Exception e) when (e is PngException or InvalidDataException)
+            {
+                ErrorExit($"{name}: {e.Message}");
+                return null!;
+            }
         }
-        catch (Exception e) when (e is PngException or InvalidDataException)
+        finally
         {
-            ErrorExit($"{name}: {e.Message}");
-            return null!;
+            ArrayPool<byte>.Shared.Return(rentedFile);
         }
     }
 

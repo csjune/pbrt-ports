@@ -79,7 +79,14 @@ internal static class Png
 
     // lodepng::decode(): decodes to _outType_ (Grey, RGB or RGBA) with
     // _outBits_ (8 or 16) bits per sample.
-    public static byte[] Decode(ReadOnlySpan<byte> data, PngColorType outType, int outBits)
+    public static byte[] Decode(ReadOnlySpan<byte> data, PngColorType outType, int outBits) =>
+        DecodeCore(data, outType, outBits, rentOutput: false, out _);
+
+    internal static byte[] DecodePooled(ReadOnlySpan<byte> data, PngColorType outType, int outBits, out int length) =>
+        DecodeCore(data, outType, outBits, rentOutput: true, out length);
+
+    private static unsafe byte[] DecodeCore(ReadOnlySpan<byte> data, PngColorType outType, int outBits,
+                                            bool rentOutput, out int outLength)
     {
         CHECK(outType is PngColorType.Grey or PngColorType.RGB or PngColorType.RGBA);
         CHECK(outBits is 8 or 16);
@@ -141,6 +148,12 @@ internal static class Png
         if (nPixels > Array.MaxLength / Math.Max(4, outBytesPerPixel))
             throw new PngException("image is too large");
 
+        // lodepng only converts to a grey output at 8 bits: a 16-bit grey
+        // output works only when no conversion is needed (16-bit grey without tRNS).
+        if (outType == PngColorType.Grey && outBits == 16 &&
+            !(info.ColorType == PngColorType.Grey && info.BitDepth == 16 && trns == null))
+            throw new PngException("given output image colortype or bitdepth not supported for color conversion");
+
         int bpp = SamplesPerPixel(info.ColorType) * info.BitDepth;  // bits per pixel
         ReadOnlySpan<int> xStart = [0, 4, 0, 2, 0, 1, 0], yStart = [0, 0, 4, 0, 2, 0, 1];
         ReadOnlySpan<int> xStep = [8, 8, 4, 4, 2, 2, 1], yStep = [8, 8, 8, 4, 4, 2, 2];
@@ -170,73 +183,311 @@ internal static class Png
         if (requiredRaw > Array.MaxLength)
             throw new PngException("image is too large");
 
-        // Inflate the image data up to _requiredRaw_ bytes.
-        byte[] raw = InflateIdat(data, idatCount, firstIdatPos, firstIdatLen, totalIdatLen, requiredRaw);
+        // Max theoretical RFC 1951 deflate expansion is 1032:1.
+        bool plausibleSize = requiredRaw <= 1024 * 1024 || requiredRaw <= totalIdatLen * 1032L + 65536;
+        int outLen = (int)nPixels * outBytesPerPixel;
+        outLength = outLen;
 
-        // lodepng only converts to a grey output at 8 bits: a 16-bit grey
-        // output works only when no conversion is needed (16-bit grey
-        // without tRNS), so pbrt can't read 16-bit grey+alpha PNGs.
-        if (outType == PngColorType.Grey && outBits == 16 &&
-            !(info.ColorType == PngColorType.Grey && info.BitDepth == 16 && trns == null))
-            throw new PngException("given output image colortype or bitdepth not supported for color conversion");
-
-        // Fast direct scanline paths for non-interlaced 8-bit and 16-bit PNGs
-        // (avoids allocating a 4 * nPixels 16-bit RGBA intermediate buffer).
-        if (!info.Interlaced)
+        // Streaming non-interlaced fast paths: inflate row-by-row with a small pooled buffer
+        // directly into the output array (eliminates the full-image inflated LOH buffer!).
+        if (!info.Interlaced && plausibleSize)
         {
             int stride = (int)(((long)w * bpp + 7) / 8);
             int filterBpp = Math.Max(1, bpp / 8);
+            bool exactMatch = trns == null && info.ColorType == outType && info.BitDepth == outBits;
+            bool conv8 = !exactMatch && info.BitDepth == 8 && outBits == 8 &&
+                         (trns == null || info.ColorType == PngColorType.Palette);
+            bool grey16ToRgb16 = !exactMatch && !conv8 && info.BitDepth == 16 && outBits == 16 &&
+                                 outType == PngColorType.RGB && trns == null &&
+                                 info.ColorType is PngColorType.Grey or PngColorType.GreyAlpha;
 
-            // Exact format match (Grey/RGB/RGBA at 8 or 16 bits without tRNS):
-            // unfilter directly into the output array with zero extra copies.
-            if (trns == null && info.ColorType == outType && info.BitDepth == outBits)
+            if (exactMatch || conv8 || grey16ToRgb16)
             {
-                byte[] direct = new byte[(int)nPixels * outBytesPerPixel];
-                int rPos = 0;
-                for (int y = 0; y < h; ++y)
+                byte[] directArr = rentOutput
+                    ? ArrayPool<byte>.Shared.Rent(outLen)
+                    : GC.AllocateUninitializedArray<byte>(outLen);
+                try
                 {
-                    byte filter = raw[rPos++];
-                    ReadOnlySpan<byte> srcRow = raw.AsSpan(rPos, stride);
-                    Span<byte> dstRow = direct.AsSpan(y * stride, stride);
-                    ReadOnlySpan<byte> prevRow = y > 0 ? direct.AsSpan((y - 1) * stride, stride) : ReadOnlySpan<byte>.Empty;
-                    Unfilter(filter, srcRow, dstRow, prevRow, filterBpp);
-                    rPos += stride;
+                    StreamDecodeNonInterlaced(data, idatCount, firstIdatPos, firstIdatLen, totalIdatLen,
+                                              info, w, h, stride, filterBpp, outType, outBytesPerPixel,
+                                              palette, trns, exactMatch, conv8, directArr.AsSpan(0, outLen));
+                    return directArr;
                 }
-                return direct;
+                catch
+                {
+                    if (rentOutput)
+                        ArrayPool<byte>.Shared.Return(directArr);
+                    throw;
+                }
+            }
+        }
+
+        // General / interlaced / implausible-header path: inflate into pooled (or chunked) buffer.
+        byte[]? rentedRaw = null;
+        byte[] raw = InflateIdat(data, idatCount, firstIdatPos, firstIdatLen, totalIdatLen, requiredRaw,
+                                 plausibleSize, out rentedRaw);
+        ushort[]? rentedRgba = null;
+        try
+        {
+            // Fast non-interlaced paths if implausibleSize fell through (valid tiny-IDAT edge case)
+            if (!info.Interlaced)
+            {
+                int stride = (int)(((long)w * bpp + 7) / 8);
+                int filterBpp = Math.Max(1, bpp / 8);
+                if (trns == null && info.ColorType == outType && info.BitDepth == outBits)
+                {
+                    byte[] directArr = rentOutput
+                        ? ArrayPool<byte>.Shared.Rent(outLen)
+                        : GC.AllocateUninitializedArray<byte>(outLen);
+                    try
+                    {
+                        Span<byte> dst = directArr.AsSpan(0, outLen);
+                        int rPos = 0;
+                        for (int y = 0; y < h; ++y)
+                        {
+                            byte filter = raw[rPos++];
+                            ReadOnlySpan<byte> srcRow = raw.AsSpan(rPos, stride);
+                            Span<byte> dstRow = dst.Slice(y * stride, stride);
+                            ReadOnlySpan<byte> prevRow = y > 0 ? dst.Slice((y - 1) * stride, stride) : ReadOnlySpan<byte>.Empty;
+                            Unfilter(filter, srcRow, dstRow, prevRow, filterBpp);
+                            rPos += stride;
+                        }
+                        return directArr;
+                    }
+                    catch
+                    {
+                        if (rentOutput)
+                            ArrayPool<byte>.Shared.Return(directArr);
+                        throw;
+                    }
+                }
             }
 
-            // 8-bit -> 8-bit format conversions (RGB<->RGBA, Grey/GreyAlpha, Palette).
-            if (info.BitDepth == 8 && outBits == 8 && (trns == null || info.ColorType == PngColorType.Palette))
+            // General path: unfilter (and de-interlace) into pooled 16-bit RGBA, then convert.
+            int rgbaLen = 4 * (int)nPixels;
+            rentedRgba = ArrayPool<ushort>.Shared.Rent(rgbaLen);
+            ushort[] rgba = rentedRgba;
+            int rawPos = 0;
+            if (!info.Interlaced)
+                rawPos = DecodePass(raw, rawPos, info, palette, trns, rgba, w, h, 0, 0, 1, 1, bpp);
+            else
             {
-                byte[] direct = new byte[(int)nPixels * outBytesPerPixel];
-                byte[] prev = new byte[stride], cur = new byte[stride];
-                int outRowBytes = w * outBytesPerPixel;
-                int rPos = 0;
+                // Adam7
+                for (int pass = 0; pass < 7; ++pass)
+                {
+                    int pw = (int)(((long)w - xStart[pass] + xStep[pass] - 1) / xStep[pass]);
+                    int ph = (int)(((long)h - yStart[pass] + yStep[pass] - 1) / yStep[pass]);
+                    if (pw <= 0 || ph <= 0)
+                        continue;
+                    rawPos = DecodePass(raw, rawPos, info, palette, trns, rgba, pw, ph,
+                                        xStart[pass], yStart[pass], xStep[pass], yStep[pass], bpp);
+                }
+            }
+
+            byte[] resultArr = rentOutput
+                ? ArrayPool<byte>.Shared.Rent(outLen)
+                : GC.AllocateUninitializedArray<byte>(outLen);
+            Span<byte> result = resultArr.AsSpan(0, outLen);
+            Span<ushort> v = stackalloc ushort[4];
+            for (int i = 0; i < (int)nPixels; ++i)
+            {
+                if (outType == PngColorType.Grey)
+                    v[0] = rgba[4 * i];  // (lodepng requires grey input for grey output)
+                else
+                    for (int c = 0; c < nOut; ++c)
+                        v[c] = rgba[4 * i + c];
+                for (int c = 0; c < nOut; ++c)
+                {
+                    if (outBits == 16)
+                        BinaryPrimitives.WriteUInt16BigEndian(result.Slice(2 * (nOut * i + c)), v[c]);
+                    else
+                        result[nOut * i + c] = (byte)(v[c] >> 8);
+                }
+            }
+            return resultArr;
+        }
+        finally
+        {
+            if (rentedRaw != null)
+                ArrayPool<byte>.Shared.Return(rentedRaw);
+            if (rentedRgba != null)
+                ArrayPool<ushort>.Shared.Return(rentedRgba);
+        }
+    }
+
+    private ref struct BufferedZLibReader
+    {
+        private readonly ZLibStream z;
+        private readonly byte[] buf;
+        private int pos;
+        private int end;
+
+        public BufferedZLibReader(ZLibStream z, byte[] buf)
+        {
+            this.z = z;
+            this.buf = buf;
+            pos = 0;
+            end = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool ReadRow(int count, Span<byte> fallbackBuf, out ReadOnlySpan<byte> row)
+        {
+            int avail = end - pos;
+            if (avail >= count)
+            {
+                row = buf.AsSpan(pos, count);
+                pos += count;
+                return true;
+            }
+            return ReadRowSlow(count, fallbackBuf, out row);
+        }
+
+        private bool ReadRowSlow(int count, Span<byte> fallbackBuf, out ReadOnlySpan<byte> row)
+        {
+            int copied = 0;
+            int avail = end - pos;
+            if (avail > 0)
+            {
+                buf.AsSpan(pos, avail).CopyTo(fallbackBuf);
+                copied = avail;
+                pos = end;
+            }
+            while (copied < count)
+            {
+                int rem = count - copied;
+                if (rem >= buf.Length)
+                {
+                    int n = z.Read(fallbackBuf.Slice(copied, rem));
+                    if (n == 0)
+                    {
+                        row = default;
+                        return false;
+                    }
+                    copied += n;
+                }
+                else
+                {
+                    pos = 0;
+                    end = z.Read(buf, 0, buf.Length);
+                    if (end == 0)
+                    {
+                        row = default;
+                        return false;
+                    }
+                    int take = Math.Min(end, rem);
+                    buf.AsSpan(0, take).CopyTo(fallbackBuf.Slice(copied, take));
+                    pos = take;
+                    copied += take;
+                }
+            }
+            row = fallbackBuf.Slice(0, count);
+            return true;
+        }
+
+        public void VerifyEnd()
+        {
+            if (pos < end)
+                throw new PngException("decompressed image data is too large");
+            Span<byte> extra = stackalloc byte[1];
+            if (z.Read(extra) > 0)
+                throw new PngException("decompressed image data is too large");
+        }
+    }
+
+    private static unsafe void StreamDecodeNonInterlaced(
+        ReadOnlySpan<byte> data, int idatCount, int firstIdatPos, int firstIdatLen, long totalIdatLen,
+        Info info, int w, int h, int stride, int filterBpp, PngColorType outType, int outBytesPerPixel,
+        byte[]? palette, byte[]? trns, bool exactMatch, bool conv8, Span<byte> dst)
+    {
+        if (idatCount == 1)
+        {
+            ReadOnlySpan<byte> idatSpan = data.Slice(firstIdatPos, firstIdatLen);
+            byte dummy = 0;
+            fixed (byte* ptr = idatSpan)
+            {
+                using UnmanagedMemoryStream ums = new(idatSpan.IsEmpty ? &dummy : ptr, idatSpan.Length);
+                StreamDecodeFromIdatStream(ums, info, w, h, stride, filterBpp, outType, outBytesPerPixel,
+                                           palette, trns, exactMatch, conv8, dst);
+            }
+            return;
+        }
+        if (idatCount == 0)
+        {
+            using MemoryStream empty = new([], writable: false);
+            StreamDecodeFromIdatStream(empty, info, w, h, stride, filterBpp, outType, outBytesPerPixel,
+                                       palette, trns, exactMatch, conv8, dst);
+            return;
+        }
+        if (totalIdatLen > Array.MaxLength)
+            throw new PngException("image is too large");
+        byte[] idatBuf = ArrayPool<byte>.Shared.Rent((int)totalIdatLen);
+        try
+        {
+            CopyIdatChunks(data, idatBuf);
+            using MemoryStream ms = new(idatBuf, 0, (int)totalIdatLen, writable: false);
+            StreamDecodeFromIdatStream(ms, info, w, h, stride, filterBpp, outType, outBytesPerPixel,
+                                       palette, trns, exactMatch, conv8, dst);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(idatBuf);
+        }
+    }
+
+    private static void StreamDecodeFromIdatStream(
+        Stream idatStream, Info info, int w, int h, int stride, int filterBpp,
+        PngColorType outType, int outBytesPerPixel, byte[]? palette, byte[]? trns,
+        bool exactMatch, bool conv8, Span<byte> dst)
+    {
+        int rowBytes = 1 + stride;
+        byte[] readBuf = ArrayPool<byte>.Shared.Rent(Math.Max(65536, rowBytes));
+        byte[] rowFallback = ArrayPool<byte>.Shared.Rent(rowBytes);
+        byte[]? prevArr = exactMatch ? null : ArrayPool<byte>.Shared.Rent(stride);
+        byte[]? curArr = exactMatch ? null : ArrayPool<byte>.Shared.Rent(stride);
+        try
+        {
+            using ZLibStream z = new(idatStream, CompressionMode.Decompress);
+            BufferedZLibReader reader = new(z, readBuf);
+
+            if (exactMatch)
+            {
                 for (int y = 0; y < h; ++y)
                 {
-                    byte filter = raw[rPos++];
-                    Unfilter(filter, raw.AsSpan(rPos, stride), cur, y > 0 ? prev : ReadOnlySpan<byte>.Empty, filterBpp);
-                    rPos += stride;
-                    UnpackRow8(cur, direct.AsSpan(y * outRowBytes, outRowBytes), w, info.ColorType, outType, palette, trns);
+                    if (!reader.ReadRow(rowBytes, rowFallback, out ReadOnlySpan<byte> row))
+                        throw new PngException("image data is truncated");
+                    Span<byte> dstRow = dst.Slice(y * stride, stride);
+                    ReadOnlySpan<byte> prevRow = y > 0 ? dst.Slice((y - 1) * stride, stride) : ReadOnlySpan<byte>.Empty;
+                    Unfilter(row[0], row.Slice(1, stride), dstRow, prevRow, filterBpp);
+                }
+            }
+            else if (conv8)
+            {
+                int outRowBytes = w * outBytesPerPixel;
+                byte[] prev = prevArr!, cur = curArr!;
+                for (int y = 0; y < h; ++y)
+                {
+                    if (!reader.ReadRow(rowBytes, rowFallback, out ReadOnlySpan<byte> row))
+                        throw new PngException("image data is truncated");
+                    Unfilter(row[0], row.Slice(1, stride), cur.AsSpan(0, stride),
+                             y > 0 ? prev.AsSpan(0, stride) : ReadOnlySpan<byte>.Empty, filterBpp);
+                    UnpackRow8(cur.AsSpan(0, stride), dst.Slice(y * outRowBytes, outRowBytes),
+                               w, info.ColorType, outType, palette, trns);
                     (prev, cur) = (cur, prev);
                 }
-                return direct;
             }
-
-            // 16-bit Grey / GreyAlpha -> 16-bit RGB (used by ImageIO.ReadPNG).
-            if (info.BitDepth == 16 && outBits == 16 && outType == PngColorType.RGB && trns == null &&
-                info.ColorType is PngColorType.Grey or PngColorType.GreyAlpha)
+            else
             {
-                byte[] direct = new byte[(int)nPixels * 6];
-                byte[] prev = new byte[stride], cur = new byte[stride];
+                // 16-bit Grey / GreyAlpha -> 16-bit RGB
                 int step = info.ColorType == PngColorType.Grey ? 2 : 4;
-                int rPos = 0;
+                byte[] prev = prevArr!, cur = curArr!;
                 for (int y = 0; y < h; ++y)
                 {
-                    byte filter = raw[rPos++];
-                    Unfilter(filter, raw.AsSpan(rPos, stride), cur, y > 0 ? prev : ReadOnlySpan<byte>.Empty, filterBpp);
-                    rPos += stride;
-                    Span<byte> dstRow = direct.AsSpan(y * w * 6, w * 6);
+                    if (!reader.ReadRow(rowBytes, rowFallback, out ReadOnlySpan<byte> row))
+                        throw new PngException("image data is truncated");
+                    Unfilter(row[0], row.Slice(1, stride), cur.AsSpan(0, stride),
+                             y > 0 ? prev.AsSpan(0, stride) : ReadOnlySpan<byte>.Empty, filterBpp);
+                    Span<byte> dstRow = dst.Slice(y * w * 6, w * 6);
                     for (int x = 0, si = 0, di = 0; x < w; ++x, si += step, di += 6)
                     {
                         byte hi = cur[si], lo = cur[si + 1];
@@ -249,72 +500,27 @@ internal static class Png
                     }
                     (prev, cur) = (cur, prev);
                 }
-                return direct;
             }
-        }
 
-        // General path: unfilter (and de-interlace) into 16-bit RGBA, then convert.
-        ushort[] rgba = new ushort[4 * (int)nPixels];
-        int rawPos = 0;
-        if (!info.Interlaced)
-            rawPos = DecodePass(raw, rawPos, info, palette, trns, rgba, w, h, 0, 0, 1, 1, bpp);
-        else
-        {
-            // Adam7
-            for (int pass = 0; pass < 7; ++pass)
-            {
-                int pw = (int)(((long)w - xStart[pass] + xStep[pass] - 1) / xStep[pass]);
-                int ph = (int)(((long)h - yStart[pass] + yStep[pass] - 1) / yStep[pass]);
-                if (pw <= 0 || ph <= 0)
-                    continue;
-                rawPos = DecodePass(raw, rawPos, info, palette, trns, rgba, pw, ph,
-                                    xStart[pass], yStart[pass], xStep[pass], yStep[pass], bpp);
-            }
+            reader.VerifyEnd();
         }
-
-        byte[] result = new byte[(int)nPixels * outBytesPerPixel];
-        Span<ushort> v = stackalloc ushort[4];
-        for (int i = 0; i < (int)nPixels; ++i)
+        catch (Exception e) when (e is InvalidDataException or IOException)
         {
-            if (outType == PngColorType.Grey)
-                v[0] = rgba[4 * i];  // (lodepng requires grey input for grey output)
-            else
-                for (int c = 0; c < nOut; ++c)
-                    v[c] = rgba[4 * i + c];
-            for (int c = 0; c < nOut; ++c)
-            {
-                if (outBits == 16)
-                    BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(2 * (nOut * i + c)), v[c]);
-                else
-                    result[nOut * i + c] = (byte)(v[c] >> 8);
-            }
+            throw new PngException(e.Message);
         }
-        return result;
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(readBuf);
+            ArrayPool<byte>.Shared.Return(rowFallback);
+            if (prevArr != null)
+                ArrayPool<byte>.Shared.Return(prevArr);
+            if (curArr != null)
+                ArrayPool<byte>.Shared.Return(curArr);
+        }
     }
 
-    private static unsafe byte[] InflateIdat(ReadOnlySpan<byte> data, int idatCount, int firstIdatPos,
-                                             int firstIdatLen, long totalIdatLen, long requiredRaw)
+    private static void CopyIdatChunks(ReadOnlySpan<byte> data, byte[] idatBuf)
     {
-        if (idatCount == 1)
-        {
-            ReadOnlySpan<byte> idatSpan = data.Slice(firstIdatPos, firstIdatLen);
-            byte dummy = 0;
-            fixed (byte* ptr = idatSpan)
-            {
-                using UnmanagedMemoryStream ums = new(idatSpan.IsEmpty ? &dummy : ptr, idatSpan.Length);
-                return InflateStream(ums, totalIdatLen, requiredRaw);
-            }
-        }
-
-        if (idatCount == 0)
-        {
-            using MemoryStream empty = new([], writable: false);
-            return InflateStream(empty, 0, requiredRaw);
-        }
-
-        if (totalIdatLen > Array.MaxLength)
-            throw new PngException("image is too large");
-        byte[] idatBuf = new byte[(int)totalIdatLen];
         int dstPos = 0, p = 8;
         while (p <= data.Length - 12)
         {
@@ -329,22 +535,55 @@ internal static class Png
                 break;
             p += 12 + len;
         }
-        using MemoryStream ms = new(idatBuf, writable: false);
-        return InflateStream(ms, totalIdatLen, requiredRaw);
     }
 
-    private static byte[] InflateStream(Stream idatStream, long totalIdatLen, long requiredRaw)
+    private static unsafe byte[] InflateIdat(ReadOnlySpan<byte> data, int idatCount, int firstIdatPos,
+                                             int firstIdatLen, long totalIdatLen, long requiredRaw,
+                                             bool plausibleSize, out byte[]? rentedRaw)
     {
+        if (idatCount == 1)
+        {
+            ReadOnlySpan<byte> idatSpan = data.Slice(firstIdatPos, firstIdatLen);
+            byte dummy = 0;
+            fixed (byte* ptr = idatSpan)
+            {
+                using UnmanagedMemoryStream ums = new(idatSpan.IsEmpty ? &dummy : ptr, idatSpan.Length);
+                return InflateStream(ums, requiredRaw, plausibleSize, out rentedRaw);
+            }
+        }
+
+        if (idatCount == 0)
+        {
+            using MemoryStream empty = new([], writable: false);
+            return InflateStream(empty, requiredRaw, plausibleSize, out rentedRaw);
+        }
+
+        if (totalIdatLen > Array.MaxLength)
+            throw new PngException("image is too large");
+        byte[] idatBuf = ArrayPool<byte>.Shared.Rent((int)totalIdatLen);
+        try
+        {
+            CopyIdatChunks(data, idatBuf);
+            using MemoryStream ms = new(idatBuf, 0, (int)totalIdatLen, writable: false);
+            return InflateStream(ms, requiredRaw, plausibleSize, out rentedRaw);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(idatBuf);
+        }
+    }
+
+    private static byte[] InflateStream(Stream idatStream, long requiredRaw, bool plausibleSize, out byte[]? rentedRaw)
+    {
+        rentedRaw = null;
         try
         {
             using ZLibStream z = new(idatStream, CompressionMode.Decompress);
             byte[] raw;
-            // Max theoretical RFC 1951 deflate expansion is 1032:1. Pre-allocate
-            // directly for plausible sizes; use bounded chunked reads otherwise so
-            // corrupt headers claiming massive dimensions fail without huge allocation.
-            if (requiredRaw <= 1024 * 1024 || requiredRaw <= totalIdatLen * 1032L + 65536)
+            if (plausibleSize)
             {
-                raw = new byte[(int)requiredRaw];
+                raw = ArrayPool<byte>.Shared.Rent((int)requiredRaw);
+                rentedRaw = raw;
                 int offset = 0, remaining = (int)requiredRaw;
                 while (remaining > 0)
                 {
@@ -360,20 +599,27 @@ internal static class Png
             else
             {
                 using MemoryStream rawStream = new();
-                byte[] chunk = new byte[65536];
-                long remaining = requiredRaw;
-                while (remaining > 0)
+                byte[] chunk = ArrayPool<byte>.Shared.Rent(65536);
+                try
                 {
-                    int toRead = (int)Math.Min(chunk.Length, remaining);
-                    int n = z.Read(chunk, 0, toRead);
-                    if (n == 0)
-                        break;
-                    rawStream.Write(chunk, 0, n);
-                    remaining -= n;
+                    long remaining = requiredRaw;
+                    while (remaining > 0)
+                    {
+                        int toRead = (int)Math.Min(chunk.Length, remaining);
+                        int n = z.Read(chunk, 0, toRead);
+                        if (n == 0)
+                            break;
+                        rawStream.Write(chunk, 0, n);
+                        remaining -= n;
+                    }
+                    if (remaining > 0)
+                        throw new PngException("image data is truncated");
+                    raw = rawStream.ToArray();
                 }
-                if (remaining > 0)
-                    throw new PngException("image data is truncated");
-                raw = rawStream.ToArray();
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(chunk);
+                }
             }
             // Read one more byte to verify the zlib Adler-32 trailer and reject
             // excess decompressed data (matching lodepng's expected_size check).
@@ -382,9 +628,16 @@ internal static class Png
                 throw new PngException("decompressed image data is too large");
             return raw;
         }
-        catch (Exception e) when (e is InvalidDataException or IOException)
+        catch (Exception e)
         {
-            throw new PngException(e.Message);
+            if (rentedRaw != null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedRaw);
+                rentedRaw = null;
+            }
+            if (e is InvalidDataException or IOException)
+                throw new PngException(e.Message);
+            throw;
         }
     }
 

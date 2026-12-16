@@ -11,6 +11,7 @@
 // NanoVDBMedium uses the NanoVDB port in Util/NanoVDB.cs.
 
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace Pbrt;
 
@@ -890,6 +891,9 @@ public sealed class NanoVDBMedium : Medium
     // Precomputed bounds, transform flags, and achromatic fast-path parameters.
     private readonly Float boundsMinX, boundsMinY, boundsMinZ;
     private readonly Float invDiagX, invDiagY, invDiagZ;
+#if !PBRT_FLOAT_AS_DOUBLE
+    private readonly Vector128<float> vBoundsMin, vInvDiag;
+#endif
     private readonly bool validBoundsDiag;
     private readonly bool isIdentityTransform;
     private readonly bool isAffineTransform;
@@ -1015,6 +1019,10 @@ public sealed class NanoVDBMedium : Medium
             invDiagY = 1 / diagY;
             invDiagZ = 1 / diagZ;
         }
+#if !PBRT_FLOAT_AS_DOUBLE
+        vBoundsMin = Vector128.Create(boundsMinX, boundsMinY, boundsMinZ, 0f);
+        vInvDiag = Vector128.Create(invDiagX, invDiagY, invDiagZ, 0f);
+#endif
 
         if (isAffineTransform &&
             TryGetConstantSpectrumValue(sigma_a_spec, out Float constSa) &&
@@ -1284,30 +1292,43 @@ public sealed class NanoVDBMedium : Medium
         return new SampledSpectrum(1f);
     }
 
-    // Fused register-resident achromatic NanoVDB ratio tracking for scalar shadow transmittance
-    // (matches Integrator.Tr: exact RNG draw order, zero FastExp, zero SampledSpectrum, zero callbacks).
-    // Caller must check IsAchromatic before calling.
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public Float RatioTrackAchromatic(in Ray ray, Float tMax, ref RNG rng, ref NanoVDBFastAccessor acc)
+    // Compact 64^3 DDA setup (packed Vector128<float> XYZ in float builds; exact scalar in double builds).
+    // Uses remaining-step counters and pre-shifted voxel strides to reduce live register/stack pressure.
+    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetupDDA64(Point3f oMed, Vector3f dMed, Float t0,
+                            out int voxelIdx, out int remX, out int remY, out int remZ,
+                            out int strideX, out int strideY, out int strideZ,
+                            out Float nextX, out Float nextY, out Float nextZ,
+                            out Float deltaX, out Float deltaY, out Float deltaZ)
     {
-        DCHECK(isAchromatic);
-        Float u = rng.Uniform<Float>();
-        if (achromSigmaT <= 0 || !validBoundsDiag || tMax <= 0)
-            return 1f;
+#if !PBRT_FLOAT_AS_DOUBLE
+        Vector128<float> vO = Vector128.Create(oMed.x, oMed.y, oMed.z, 0f);
+        Vector128<float> vD = Vector128.Create(dMed.x, dMed.y, dMed.z, 0f);
+        Vector128<float> vGo = (vO - vBoundsMin) * vInvDiag;
+        Vector128<float> vGd = vD * vInvDiag;
+        Vector128<float> vGi = Vector128.FusedMultiplyAdd(Vector128.Create(t0), vGd, vGo);
+        Vector128<float> vZero = Vector128<float>.Zero;
+        Vector128<int> vVox = Vector128.ConvertToInt32(
+            Vector128.Floor(Vector128.Clamp(vGi * Vector128.Create(64f), vZero, Vector128.Create(63f))));
 
-        Float dLen = Length(ray.d);
-        if (dLen <= 0)
-            return 1f;
-        tMax *= dLen;
-        Float invDLen = 1 / dLen;
-        Vector3f rd = ray.d * invDLen;
+        Vector128<float> vInvGd = Vector128.Create(1f) / vGd;
+        Vector128<float> vNegMask = Vector128.LessThan(vGd, vZero);
+        Vector128<float> vZeroMask = Vector128.Equals(vGd, vZero);
+        Vector128<int> vNextVox = Vector128.ConditionalSelect(vNegMask.AsInt32(), vVox, vVox + Vector128.Create(1));
+        Vector128<float> vInf = Vector128.Create(float.PositiveInfinity);
+        Vector128<float> vInv64 = Vector128.Create(Inv64);
+        Vector128<float> vDelta = Vector128.ConditionalSelect(vZeroMask, vInf, Vector128.Abs(vInvGd) * vInv64);
+        Vector128<float> vNext = Vector128.ConditionalSelect(
+            vZeroMask, vInf, Vector128.Create(t0) + (Vector128.ConvertToSingle(vNextVox) * vInv64 - vGi) * vInvGd);
 
-        Point3f oMed = isIdentityTransform ? ray.o : renderFromMedium.ApplyInverse(ray.o);
-        Vector3f dMed = isIdentityTransform ? rd : renderFromMedium.ApplyInverse(rd);
-        if (!DDAMajorantIterator.IntersectBoundsFast(in bounds, oMed, dMed, tMax, out Float t0, out Float t1) || t0 >= t1)
-            return 1f;
-
-        // 64^3 DDA setup in local scalar registers
+        int voxX = vVox.GetElement(0), voxY = vVox.GetElement(1), voxZ = vVox.GetElement(2);
+        voxelIdx = (voxZ << 12) | (voxY << 6) | voxX;
+        if (dMed.x < 0f) { strideX = -1; remX = voxX + 1; } else { strideX = 1; remX = 64 - voxX; }
+        if (dMed.y < 0f) { strideY = -64; remY = voxY + 1; } else { strideY = 64; remY = 64 - voxY; }
+        if (dMed.z < 0f) { strideZ = -4096; remZ = voxZ + 1; } else { strideZ = 4096; remZ = 64 - voxZ; }
+        deltaX = vDelta.GetElement(0); deltaY = vDelta.GetElement(1); deltaZ = vDelta.GetElement(2);
+        nextX = vNext.GetElement(0); nextY = vNext.GetElement(1); nextZ = vNext.GetElement(2);
+#else
         Float goX = (oMed.x - boundsMinX) * invDiagX;
         Float goY = (oMed.y - boundsMinY) * invDiagY;
         Float goZ = (oMed.z - boundsMinZ) * invDiagZ;
@@ -1321,25 +1342,64 @@ public sealed class NanoVDBMedium : Medium
         int voxX = (int)Clamp(giX * 64, (Float)0, (Float)63);
         int voxY = (int)Clamp(giY * 64, (Float)0, (Float)63);
         int voxZ = (int)Clamp(giZ * 64, (Float)0, (Float)63);
+        voxelIdx = (voxZ << 12) | (voxY << 6) | voxX;
 
-        Float deltaX, nextX; int stepX, limitX;
-        if (gdX > 0) { Float inv = 1 / gdX; deltaX = inv * Inv64; nextX = t0 + ((Float)(voxX + 1) * Inv64 - giX) * inv; stepX = 1; limitX = 64; }
-        else if (gdX < 0) { Float inv = 1 / gdX; deltaX = -inv * Inv64; nextX = t0 + ((Float)voxX * Inv64 - giX) * inv; stepX = -1; limitX = -1; }
-        else { deltaX = Infinity; nextX = Infinity; stepX = 1; limitX = 64; }
+        if (gdX > 0) { Float inv = 1 / gdX; deltaX = inv * Inv64; nextX = t0 + ((Float)(voxX + 1) * Inv64 - giX) * inv; strideX = 1; remX = 64 - voxX; }
+        else if (gdX < 0) { Float inv = 1 / gdX; deltaX = -inv * Inv64; nextX = t0 + ((Float)voxX * Inv64 - giX) * inv; strideX = -1; remX = voxX + 1; }
+        else { deltaX = Infinity; nextX = Infinity; strideX = 1; remX = 64 - voxX; }
 
-        Float deltaY, nextY; int stepY, limitY;
-        if (gdY > 0) { Float inv = 1 / gdY; deltaY = inv * Inv64; nextY = t0 + ((Float)(voxY + 1) * Inv64 - giY) * inv; stepY = 1; limitY = 64; }
-        else if (gdY < 0) { Float inv = 1 / gdY; deltaY = -inv * Inv64; nextY = t0 + ((Float)voxY * Inv64 - giY) * inv; stepY = -1; limitY = -1; }
-        else { deltaY = Infinity; nextY = Infinity; stepY = 1; limitY = 64; }
+        if (gdY > 0) { Float inv = 1 / gdY; deltaY = inv * Inv64; nextY = t0 + ((Float)(voxY + 1) * Inv64 - giY) * inv; strideY = 64; remY = 64 - voxY; }
+        else if (gdY < 0) { Float inv = 1 / gdY; deltaY = -inv * Inv64; nextY = t0 + ((Float)voxY * Inv64 - giY) * inv; strideY = -64; remY = voxY + 1; }
+        else { deltaY = Infinity; nextY = Infinity; strideY = 64; remY = 64 - voxY; }
 
-        Float deltaZ, nextZ; int stepZ, limitZ;
-        if (gdZ > 0) { Float inv = 1 / gdZ; deltaZ = inv * Inv64; nextZ = t0 + ((Float)(voxZ + 1) * Inv64 - giZ) * inv; stepZ = 1; limitZ = 64; }
-        else if (gdZ < 0) { Float inv = 1 / gdZ; deltaZ = -inv * Inv64; nextZ = t0 + ((Float)voxZ * Inv64 - giZ) * inv; stepZ = -1; limitZ = -1; }
-        else { deltaZ = Infinity; nextZ = Infinity; stepZ = 1; limitZ = 64; }
+        if (gdZ > 0) { Float inv = 1 / gdZ; deltaZ = inv * Inv64; nextZ = t0 + ((Float)(voxZ + 1) * Inv64 - giZ) * inv; strideZ = 4096; remZ = 64 - voxZ; }
+        else if (gdZ < 0) { Float inv = 1 / gdZ; deltaZ = -inv * Inv64; nextZ = t0 + ((Float)voxZ * Inv64 - giZ) * inv; strideZ = -4096; remZ = voxZ + 1; }
+        else { deltaZ = Infinity; nextZ = Infinity; strideZ = 4096; remZ = 64 - voxZ; }
+#endif
+    }
 
-        densityFloatGrid.WorldToIndexPointAndDir(oMed, dMed,
-            out float iroX, out float iroY, out float iroZ,
-            out float irdX, out float irdY, out float irdZ);
+    // Fused register-resident achromatic NanoVDB ratio tracking for scalar shadow transmittance
+    // (matches Integrator.Tr: exact RNG draw order, zero FastExp, zero SampledSpectrum, zero callbacks).
+    // Caller must check IsAchromatic before calling.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Float RatioTrackAchromatic(in Ray ray, Float tMax, ref RNG rng, ref NanoVDBFastAccessor acc) =>
+        RatioTrackAchromatic(ray.o, ray.d, tMax, ref rng, ref acc);
+
+    [SkipLocalsInit]
+    public Float RatioTrackAchromatic(Point3f rayO, Vector3f rayD, Float tMax, ref RNG rng, ref NanoVDBFastAccessor acc)
+    {
+        DCHECK(isAchromatic);
+        Float u = rng.Uniform<Float>();
+        if (achromSigmaT <= 0 || !validBoundsDiag || tMax <= 0)
+            return 1f;
+
+        Float dLen2 = LengthSquared(rayD);
+        if (dLen2 <= 0)
+            return 1f;
+        Vector3f rd;
+        if (dLen2 == (Float)1)
+        {
+            rd = rayD;
+        }
+        else
+        {
+            Float dLen = FMath.Sqrt(dLen2);
+            tMax *= dLen;
+            rd = rayD * ((Float)1 / dLen);
+        }
+
+        Point3f oMed = isIdentityTransform ? rayO : renderFromMedium.ApplyInverse(rayO);
+        Vector3f dMed = isIdentityTransform ? rd : renderFromMedium.ApplyInverse(rd);
+        if (!DDAMajorantIterator.IntersectBoundsFast(in bounds, oMed, dMed, tMax, out Float t0, out Float t1) || t0 >= t1)
+            return 1f;
+
+        SetupDDA64(oMed, dMed, t0,
+                   out int voxelIdx, out int remX, out int remY, out int remZ,
+                   out int strideX, out int strideY, out int strideZ,
+                   out Float nextX, out Float nextY, out Float nextZ,
+                   out Float deltaX, out Float deltaY, out Float deltaZ);
+
+        densityFloatGrid.WorldToIndexPointAndDirVec(oMed, dMed, out Vector128<float> vIro, out Vector128<float> vIrd);
         acc.EnsureBound(densityFloatGrid);
 
         ref Float voxelsRef = ref MemoryMarshal.GetArrayDataReference(majorantVoxels);
@@ -1349,7 +1409,7 @@ public sealed class NanoVDBMedium : Medium
 
         while (curTMin < t1)
         {
-            Float majD = Unsafe.Add(ref voxelsRef, (voxZ << 12) | (voxY << 6) | voxX);
+            Float majD = Unsafe.Add(ref voxelsRef, voxelIdx);
             Float tVoxelExit, nextTMin;
             if (nextX < nextY)
             {
@@ -1357,16 +1417,16 @@ public sealed class NanoVDBMedium : Medium
                 {
                     tVoxelExit = FMath.Min(t1, nextX);
                     nextTMin = nextX > t1 ? t1 : tVoxelExit;
-                    voxX += stepX;
-                    if (voxX == limitX) nextTMin = t1;
+                    voxelIdx += strideX;
+                    if (--remX == 0) nextTMin = t1;
                     nextX += deltaX;
                 }
                 else
                 {
                     tVoxelExit = FMath.Min(t1, nextZ);
                     nextTMin = nextZ > t1 ? t1 : tVoxelExit;
-                    voxZ += stepZ;
-                    if (voxZ == limitZ) nextTMin = t1;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
                     nextZ += deltaZ;
                 }
             }
@@ -1376,16 +1436,16 @@ public sealed class NanoVDBMedium : Medium
                 {
                     tVoxelExit = FMath.Min(t1, nextY);
                     nextTMin = nextY > t1 ? t1 : tVoxelExit;
-                    voxY += stepY;
-                    if (voxY == limitY) nextTMin = t1;
+                    voxelIdx += strideY;
+                    if (--remY == 0) nextTMin = t1;
                     nextY += deltaY;
                 }
                 else
                 {
                     tVoxelExit = FMath.Min(t1, nextZ);
                     nextTMin = nextZ > t1 ? t1 : tVoxelExit;
-                    voxZ += stepZ;
-                    if (voxZ == limitZ) nextTMin = t1;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
                     nextZ += deltaZ;
                 }
             }
@@ -1401,11 +1461,8 @@ public sealed class NanoVDBMedium : Medium
                     u = rng.Uniform<Float>();
                     if (t >= tVoxelExit)
                         break;
-                    float tf = (float)t;
                     float d = acc.SampleTrilinearFastNoKeepAlive(
-                        MathF.FusedMultiplyAdd(tf, irdX, iroX),
-                        MathF.FusedMultiplyAdd(tf, irdY, iroY),
-                        MathF.FusedMultiplyAdd(tf, irdZ, iroZ));
+                        Vector128.FusedMultiplyAdd(Vector128.Create((float)t), vIrd, vIro));
                     if (d != 0f)
                     {
                         Float sn = majD - (Float)d;
@@ -1436,8 +1493,13 @@ public sealed class NanoVDBMedium : Medium
     // matches SampleLdTrCallback 100% (updates T_ray and r_u, leaves r_l unchanged, applies
     // exact Russian roulette at Tr.MaxComponentValue() < 0.05 with q = 0.75).
     // Caller must check IsAchromatic before calling.
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void RatioTrackAchromaticLd(in Ray ray, Float tMax, ref RNG rng, ref NanoVDBFastAccessor acc,
+                                       ref SampledSpectrum T_ray, ref SampledSpectrum r_l, ref SampledSpectrum r_u) =>
+        RatioTrackAchromaticLd(ray.o, ray.d, tMax, ref rng, ref acc, ref T_ray, ref r_l, ref r_u);
+
+    [SkipLocalsInit]
+    public void RatioTrackAchromaticLd(Point3f rayO, Vector3f rayD, Float tMax, ref RNG rng, ref NanoVDBFastAccessor acc,
                                        ref SampledSpectrum T_ray, ref SampledSpectrum r_l, ref SampledSpectrum r_u)
     {
         DCHECK(isAchromatic);
@@ -1449,50 +1511,33 @@ public sealed class NanoVDBMedium : Medium
         if (trMax0 <= 0)
             return;
 
-        Float dLen = Length(ray.d);
-        if (dLen <= 0)
+        Float dLen2 = LengthSquared(rayD);
+        if (dLen2 <= 0)
             return;
-        tMax *= dLen;
-        Float invDLen = 1 / dLen;
-        Vector3f rd = ray.d * invDLen;
+        Vector3f rd;
+        if (dLen2 == (Float)1)
+        {
+            rd = rayD;
+        }
+        else
+        {
+            Float dLen = FMath.Sqrt(dLen2);
+            tMax *= dLen;
+            rd = rayD * ((Float)1 / dLen);
+        }
 
-        Point3f oMed = isIdentityTransform ? ray.o : renderFromMedium.ApplyInverse(ray.o);
+        Point3f oMed = isIdentityTransform ? rayO : renderFromMedium.ApplyInverse(rayO);
         Vector3f dMed = isIdentityTransform ? rd : renderFromMedium.ApplyInverse(rd);
         if (!DDAMajorantIterator.IntersectBoundsFast(in bounds, oMed, dMed, tMax, out Float t0, out Float t1) || t0 >= t1)
             return;
 
-        Float goX = (oMed.x - boundsMinX) * invDiagX;
-        Float goY = (oMed.y - boundsMinY) * invDiagY;
-        Float goZ = (oMed.z - boundsMinZ) * invDiagZ;
-        Float gdX = dMed.x * invDiagX;
-        Float gdY = dMed.y * invDiagY;
-        Float gdZ = dMed.z * invDiagZ;
-        Float giX = FMA(t0, gdX, goX);
-        Float giY = FMA(t0, gdY, goY);
-        Float giZ = FMA(t0, gdZ, goZ);
+        SetupDDA64(oMed, dMed, t0,
+                   out int voxelIdx, out int remX, out int remY, out int remZ,
+                   out int strideX, out int strideY, out int strideZ,
+                   out Float nextX, out Float nextY, out Float nextZ,
+                   out Float deltaX, out Float deltaY, out Float deltaZ);
 
-        int voxX = (int)Clamp(giX * 64, (Float)0, (Float)63);
-        int voxY = (int)Clamp(giY * 64, (Float)0, (Float)63);
-        int voxZ = (int)Clamp(giZ * 64, (Float)0, (Float)63);
-
-        Float deltaX, nextX; int stepX, limitX;
-        if (gdX > 0) { Float inv = 1 / gdX; deltaX = inv * Inv64; nextX = t0 + ((Float)(voxX + 1) * Inv64 - giX) * inv; stepX = 1; limitX = 64; }
-        else if (gdX < 0) { Float inv = 1 / gdX; deltaX = -inv * Inv64; nextX = t0 + ((Float)voxX * Inv64 - giX) * inv; stepX = -1; limitX = -1; }
-        else { deltaX = Infinity; nextX = Infinity; stepX = 1; limitX = 64; }
-
-        Float deltaY, nextY; int stepY, limitY;
-        if (gdY > 0) { Float inv = 1 / gdY; deltaY = inv * Inv64; nextY = t0 + ((Float)(voxY + 1) * Inv64 - giY) * inv; stepY = 1; limitY = 64; }
-        else if (gdY < 0) { Float inv = 1 / gdY; deltaY = -inv * Inv64; nextY = t0 + ((Float)voxY * Inv64 - giY) * inv; stepY = -1; limitY = -1; }
-        else { deltaY = Infinity; nextY = Infinity; stepY = 1; limitY = 64; }
-
-        Float deltaZ, nextZ; int stepZ, limitZ;
-        if (gdZ > 0) { Float inv = 1 / gdZ; deltaZ = inv * Inv64; nextZ = t0 + ((Float)(voxZ + 1) * Inv64 - giZ) * inv; stepZ = 1; limitZ = 64; }
-        else if (gdZ < 0) { Float inv = 1 / gdZ; deltaZ = -inv * Inv64; nextZ = t0 + ((Float)voxZ * Inv64 - giZ) * inv; stepZ = -1; limitZ = -1; }
-        else { deltaZ = Infinity; nextZ = Infinity; stepZ = 1; limitZ = 64; }
-
-        densityFloatGrid.WorldToIndexPointAndDir(oMed, dMed,
-            out float iroX, out float iroY, out float iroZ,
-            out float irdX, out float irdY, out float irdZ);
+        densityFloatGrid.WorldToIndexPointAndDirVec(oMed, dMed, out Vector128<float> vIro, out Vector128<float> vIrd);
         acc.EnsureBound(densityFloatGrid);
 
         ref Float voxelsRef = ref MemoryMarshal.GetArrayDataReference(majorantVoxels);
@@ -1505,7 +1550,7 @@ public sealed class NanoVDBMedium : Medium
 
         while (curTMin < t1)
         {
-            Float majD = Unsafe.Add(ref voxelsRef, (voxZ << 12) | (voxY << 6) | voxX);
+            Float majD = Unsafe.Add(ref voxelsRef, voxelIdx);
             Float tVoxelExit, nextTMin;
             if (nextX < nextY)
             {
@@ -1513,16 +1558,16 @@ public sealed class NanoVDBMedium : Medium
                 {
                     tVoxelExit = FMath.Min(t1, nextX);
                     nextTMin = nextX > t1 ? t1 : tVoxelExit;
-                    voxX += stepX;
-                    if (voxX == limitX) nextTMin = t1;
+                    voxelIdx += strideX;
+                    if (--remX == 0) nextTMin = t1;
                     nextX += deltaX;
                 }
                 else
                 {
                     tVoxelExit = FMath.Min(t1, nextZ);
                     nextTMin = nextZ > t1 ? t1 : tVoxelExit;
-                    voxZ += stepZ;
-                    if (voxZ == limitZ) nextTMin = t1;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
                     nextZ += deltaZ;
                 }
             }
@@ -1532,16 +1577,16 @@ public sealed class NanoVDBMedium : Medium
                 {
                     tVoxelExit = FMath.Min(t1, nextY);
                     nextTMin = nextY > t1 ? t1 : tVoxelExit;
-                    voxY += stepY;
-                    if (voxY == limitY) nextTMin = t1;
+                    voxelIdx += strideY;
+                    if (--remY == 0) nextTMin = t1;
                     nextY += deltaY;
                 }
                 else
                 {
                     tVoxelExit = FMath.Min(t1, nextZ);
                     nextTMin = nextZ > t1 ? t1 : tVoxelExit;
-                    voxZ += stepZ;
-                    if (voxZ == limitZ) nextTMin = t1;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
                     nextZ += deltaZ;
                 }
             }
@@ -1557,11 +1602,8 @@ public sealed class NanoVDBMedium : Medium
                     u = rng.Uniform<Float>();
                     if (t >= tVoxelExit)
                         break;
-                    float tf = (float)t;
                     float d = acc.SampleTrilinearFastNoKeepAlive(
-                        MathF.FusedMultiplyAdd(tf, irdX, iroX),
-                        MathF.FusedMultiplyAdd(tf, irdY, iroY),
-                        MathF.FusedMultiplyAdd(tf, irdZ, iroZ));
+                        Vector128.FusedMultiplyAdd(Vector128.Create((float)t), vIrd, vIro));
                     if (d != 0f)
                     {
                         Float sn = majD - (Float)d;
@@ -1612,8 +1654,14 @@ public sealed class NanoVDBMedium : Medium
     // matches VolPathMediumCallback 100% mathematically (beta and r_u are invariant across null/real
     // scattering for achromatic media; r_l scales by rlScale on escape; zero FastExp / callbacks).
     // Caller must check IsAchromaticNonEmissive before calling.
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public MediumTrackingResult DeltaTrackAchromatic(in Ray ray, Float tMax, Float uInit, ref RNG rng,
+                                                     ref NanoVDBFastAccessor acc, out Float tScatter,
+                                                     out Point3f pScatter, out Float rlScale, out Float g) =>
+        DeltaTrackAchromatic(ray.o, ray.d, tMax, uInit, ref rng, ref acc, out tScatter, out pScatter, out rlScale, out g);
+
+    [SkipLocalsInit]
+    public MediumTrackingResult DeltaTrackAchromatic(Point3f rayO, Vector3f rayD, Float tMax, Float uInit, ref RNG rng,
                                                      ref NanoVDBFastAccessor acc, out Float tScatter,
                                                      out Point3f pScatter, out Float rlScale, out Float g)
     {
@@ -1626,50 +1674,33 @@ public sealed class NanoVDBMedium : Medium
         if (achromSigmaT <= 0 || !validBoundsDiag || tMax <= 0)
             return MediumTrackingResult.Escaped;
 
-        Float dLen = Length(ray.d);
-        if (dLen <= 0)
+        Float dLen2 = LengthSquared(rayD);
+        if (dLen2 <= 0)
             return MediumTrackingResult.Escaped;
-        tMax *= dLen;
-        Float invDLen = 1 / dLen;
-        Vector3f rd = ray.d * invDLen;
+        Vector3f rd;
+        if (dLen2 == (Float)1)
+        {
+            rd = rayD;
+        }
+        else
+        {
+            Float dLen = FMath.Sqrt(dLen2);
+            tMax *= dLen;
+            rd = rayD * ((Float)1 / dLen);
+        }
 
-        Point3f oMed = isIdentityTransform ? ray.o : renderFromMedium.ApplyInverse(ray.o);
+        Point3f oMed = isIdentityTransform ? rayO : renderFromMedium.ApplyInverse(rayO);
         Vector3f dMed = isIdentityTransform ? rd : renderFromMedium.ApplyInverse(rd);
         if (!DDAMajorantIterator.IntersectBoundsFast(in bounds, oMed, dMed, tMax, out Float t0, out Float t1) || t0 >= t1)
             return MediumTrackingResult.Escaped;
 
-        Float goX = (oMed.x - boundsMinX) * invDiagX;
-        Float goY = (oMed.y - boundsMinY) * invDiagY;
-        Float goZ = (oMed.z - boundsMinZ) * invDiagZ;
-        Float gdX = dMed.x * invDiagX;
-        Float gdY = dMed.y * invDiagY;
-        Float gdZ = dMed.z * invDiagZ;
-        Float giX = FMA(t0, gdX, goX);
-        Float giY = FMA(t0, gdY, goY);
-        Float giZ = FMA(t0, gdZ, goZ);
+        SetupDDA64(oMed, dMed, t0,
+                   out int voxelIdx, out int remX, out int remY, out int remZ,
+                   out int strideX, out int strideY, out int strideZ,
+                   out Float nextX, out Float nextY, out Float nextZ,
+                   out Float deltaX, out Float deltaY, out Float deltaZ);
 
-        int voxX = (int)Clamp(giX * 64, (Float)0, (Float)63);
-        int voxY = (int)Clamp(giY * 64, (Float)0, (Float)63);
-        int voxZ = (int)Clamp(giZ * 64, (Float)0, (Float)63);
-
-        Float deltaX, nextX; int stepX, limitX;
-        if (gdX > 0) { Float inv = 1 / gdX; deltaX = inv * Inv64; nextX = t0 + ((Float)(voxX + 1) * Inv64 - giX) * inv; stepX = 1; limitX = 64; }
-        else if (gdX < 0) { Float inv = 1 / gdX; deltaX = -inv * Inv64; nextX = t0 + ((Float)voxX * Inv64 - giX) * inv; stepX = -1; limitX = -1; }
-        else { deltaX = Infinity; nextX = Infinity; stepX = 1; limitX = 64; }
-
-        Float deltaY, nextY; int stepY, limitY;
-        if (gdY > 0) { Float inv = 1 / gdY; deltaY = inv * Inv64; nextY = t0 + ((Float)(voxY + 1) * Inv64 - giY) * inv; stepY = 1; limitY = 64; }
-        else if (gdY < 0) { Float inv = 1 / gdY; deltaY = -inv * Inv64; nextY = t0 + ((Float)voxY * Inv64 - giY) * inv; stepY = -1; limitY = -1; }
-        else { deltaY = Infinity; nextY = Infinity; stepY = 1; limitY = 64; }
-
-        Float deltaZ, nextZ; int stepZ, limitZ;
-        if (gdZ > 0) { Float inv = 1 / gdZ; deltaZ = inv * Inv64; nextZ = t0 + ((Float)(voxZ + 1) * Inv64 - giZ) * inv; stepZ = 1; limitZ = 64; }
-        else if (gdZ < 0) { Float inv = 1 / gdZ; deltaZ = -inv * Inv64; nextZ = t0 + ((Float)voxZ * Inv64 - giZ) * inv; stepZ = -1; limitZ = -1; }
-        else { deltaZ = Infinity; nextZ = Infinity; stepZ = 1; limitZ = 64; }
-
-        densityFloatGrid.WorldToIndexPointAndDir(oMed, dMed,
-            out float iroX, out float iroY, out float iroZ,
-            out float irdX, out float irdY, out float irdZ);
+        densityFloatGrid.WorldToIndexPointAndDirVec(oMed, dMed, out Vector128<float> vIro, out Vector128<float> vIrd);
         acc.EnsureBound(densityFloatGrid);
 
         ref Float voxelsRef = ref MemoryMarshal.GetArrayDataReference(majorantVoxels);
@@ -1682,7 +1713,7 @@ public sealed class NanoVDBMedium : Medium
 
         while (curTMin < t1)
         {
-            Float majD = Unsafe.Add(ref voxelsRef, (voxZ << 12) | (voxY << 6) | voxX);
+            Float majD = Unsafe.Add(ref voxelsRef, voxelIdx);
             Float tVoxelExit, nextTMin;
             if (nextX < nextY)
             {
@@ -1690,16 +1721,16 @@ public sealed class NanoVDBMedium : Medium
                 {
                     tVoxelExit = FMath.Min(t1, nextX);
                     nextTMin = nextX > t1 ? t1 : tVoxelExit;
-                    voxX += stepX;
-                    if (voxX == limitX) nextTMin = t1;
+                    voxelIdx += strideX;
+                    if (--remX == 0) nextTMin = t1;
                     nextX += deltaX;
                 }
                 else
                 {
                     tVoxelExit = FMath.Min(t1, nextZ);
                     nextTMin = nextZ > t1 ? t1 : tVoxelExit;
-                    voxZ += stepZ;
-                    if (voxZ == limitZ) nextTMin = t1;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
                     nextZ += deltaZ;
                 }
             }
@@ -1709,16 +1740,16 @@ public sealed class NanoVDBMedium : Medium
                 {
                     tVoxelExit = FMath.Min(t1, nextY);
                     nextTMin = nextY > t1 ? t1 : tVoxelExit;
-                    voxY += stepY;
-                    if (voxY == limitY) nextTMin = t1;
+                    voxelIdx += strideY;
+                    if (--remY == 0) nextTMin = t1;
                     nextY += deltaY;
                 }
                 else
                 {
                     tVoxelExit = FMath.Min(t1, nextZ);
                     nextTMin = nextZ > t1 ? t1 : tVoxelExit;
-                    voxZ += stepZ;
-                    if (voxZ == limitZ) nextTMin = t1;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
                     nextZ += deltaZ;
                 }
             }
@@ -1735,11 +1766,8 @@ public sealed class NanoVDBMedium : Medium
                     if (t >= tVoxelExit)
                         break;
 
-                    float tf = (float)t;
                     float d = acc.SampleTrilinearFastNoKeepAlive(
-                        MathF.FusedMultiplyAdd(tf, irdX, iroX),
-                        MathF.FusedMultiplyAdd(tf, irdY, iroY),
-                        MathF.FusedMultiplyAdd(tf, irdZ, iroZ));
+                        Vector128.FusedMultiplyAdd(Vector128.Create((float)t), vIrd, vIro));
                     Float um = rng.Uniform<Float>();
 
                     if (d > 0f)
@@ -1763,7 +1791,7 @@ public sealed class NanoVDBMedium : Medium
                         if (up < pAS)
                         {
                             tScatter = t;
-                            pScatter = ray.o + t * rd;
+                            pScatter = rayO + t * rd;
                             rlScale = rl;
                             GC.KeepAlive(densityFloatGrid);
                             return MediumTrackingResult.Scattered;

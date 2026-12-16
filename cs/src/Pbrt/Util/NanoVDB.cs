@@ -257,6 +257,7 @@ public sealed unsafe class NanoVDBFloatGrid
     internal readonly float invM10, invM11, invM12;
     internal readonly float invM20, invM21, invM22;
     internal readonly float vecFx, vecFy, vecFz;
+    internal readonly Vector128<float> invMCol0, invMCol1, invMCol2;
 
     // Open-addressing hash table for the root's tiles (first match wins,
     // matching NanoVDB's linear scan). rootTileIndices stores (tileIndex + 1),
@@ -292,6 +293,9 @@ public sealed unsafe class NanoVDBFloatGrid
         vecFx = F(VecFOffset + 0);
         vecFy = F(VecFOffset + 4);
         vecFz = F(VecFOffset + 8);
+        invMCol0 = Vector128.Create(invM00, invM10, invM20, 0f);
+        invMCol1 = Vector128.Create(invM01, invM11, invM21, 0f);
+        invMCol2 = Vector128.Create(invM02, invM12, invM22, 0f);
         background = F(rootOffset + RootBackgroundOffset);
 
         uint tableSize = Unsafe.ReadUnaligned<uint>(basePtr + rootOffset + RootTableSizeOffset);
@@ -441,6 +445,19 @@ public sealed unsafe class NanoVDBFloatGrid
         dx = MathF.FusedMultiplyAdd(vx, m00, MathF.FusedMultiplyAdd(vy, m01, vz * m02));
         dy = MathF.FusedMultiplyAdd(vx, m10, MathF.FusedMultiplyAdd(vy, m11, vz * m12));
         dz = MathF.FusedMultiplyAdd(vx, m20, MathF.FusedMultiplyAdd(vy, m21, vz * m22));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void WorldToIndexPointAndDirVec(Point3f o, Vector3f d,
+                                             out Vector128<float> vIro, out Vector128<float> vIrd)
+    {
+        float px = (float)o.x - vecFx, py = (float)o.y - vecFy, pz = (float)o.z - vecFz;
+        float vx = (float)d.x, vy = (float)d.y, vz = (float)d.z;
+        Vector128<float> c0 = invMCol0, c1 = invMCol1, c2 = invMCol2;
+        vIro = Vector128.FusedMultiplyAdd(Vector128.Create(px), c0,
+                   Vector128.FusedMultiplyAdd(Vector128.Create(py), c1, Vector128.Create(pz) * c2));
+        vIrd = Vector128.FusedMultiplyAdd(Vector128.Create(vx), c0,
+                   Vector128.FusedMultiplyAdd(Vector128.Create(vy), c1, Vector128.Create(vz) * c2));
     }
 
     // worldToIndexF() of a Vec3R: the subtraction and the products of z are
@@ -1252,11 +1269,46 @@ public unsafe struct NanoVDBFastAccessor
         return res;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private float GetValueNoKeepAlive(int i, int j, int k)
+    {
+        uint dx = (uint)(i - k0x);
+        uint dy = (uint)(j - k0y);
+        uint dz = (uint)(k - k0z);
+        float* lv = leafValues;
+        if (lv != null && ((dx | dy | dz) < 8u))
+            return lv[(dx << 6) | (dy << 3) | dz];
+        float* lvSlow = ProbeLeafSlow(i, j, k, out float constVal);
+        return lvSlow != null ? lvSlow[((i & 7) << 6) | ((j & 7) << 3) | (k & 7)] : constVal;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private float* ProbeNeighborLeafNoEvict(int i, int j, int k, out float constVal)
+    {
+        byte* n1 = node1;
+        if (n1 != null && ((((i & ~127) ^ k1x) | ((j & ~127) ^ k1y) | ((k & ~127) ^ k1z)) == 0))
+        {
+            uint n = NanoVDBFloatGrid.LowerOffset(i, j, k);
+            if (!NanoVDBFloatGrid.MaskIsOnPtr(n1 + NanoVDBFloatGrid.LowerChildMaskOffset, n))
+            {
+                constVal = Unsafe.ReadUnaligned<float>(n1 + NanoVDBFloatGrid.LowerTableOffset + 8 * n);
+                return null;
+            }
+            byte* leaf = n1 + Unsafe.ReadUnaligned<long>(n1 + NanoVDBFloatGrid.LowerTableOffset + 8 * n);
+            constVal = 0f;
+            return (float*)(leaf + NanoVDBFloatGrid.LeafValuesOffset);
+        }
+        return ProbeLeafSlow(i, j, k, out constVal);
+    }
+
     // Caller must hoist GC.KeepAlive(grid) outside the stepping loop!
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal float SampleTrilinearFastNoKeepAlive(float x, float y, float z)
+    internal float SampleTrilinearFastNoKeepAlive(float x, float y, float z) =>
+        SampleTrilinearFastNoKeepAlive(Vector128.Create(x, y, z, 0f));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal float SampleTrilinearFastNoKeepAlive(Vector128<float> vxyz)
     {
-        Vector128<float> vxyz = Vector128.Create(x, y, z, 0f);
         Vector128<float> vf = Vector128.Floor(vxyz);
         if (!Vector128.LessThanOrEqualAll(Vector128.Abs(vf), Vector128.Create(2147483520f)))
             return grid is not null ? grid.background : 0f;
@@ -1300,7 +1352,7 @@ public unsafe struct NanoVDBFastAccessor
         if (bx + by + bz == 1)
         {
             float* lv0 = ProbeLeaf(ci, cj, ck, out float c0Val);
-            float* lv1 = ProbeLeaf(ci + bx, cj + by, ck + bz, out float c1Val);
+            float* lv1 = ProbeNeighborLeafNoEvict(ci + bx, cj + by, ck + bz, out float c1Val);
             if (lv0 == null && lv1 == null)
             {
                 float w = bx != 0 ? ux : (by != 0 ? uy : uz);
@@ -1380,22 +1432,22 @@ public unsafe struct NanoVDBFastAccessor
 
         // 2-axis / 3-axis corner fallback (~4.3% of lookups)
         static float fmaLerp(float a, float b, float w) => MathF.FusedMultiplyAdd(w, b - a, a);
-        float vz = GetValue(ci, cj, ck);
-        float vz1 = GetValue(ci, cj, ck + 1);
+        float vz = GetValueNoKeepAlive(ci, cj, ck);
+        float vz1 = GetValueNoKeepAlive(ci, cj, ck + 1);
         float vy = fmaLerp(vz, vz1, uz);
 
-        vz1 = GetValue(ci, cj + 1, ck + 1);
-        vz = GetValue(ci, cj + 1, ck);
+        vz1 = GetValueNoKeepAlive(ci, cj + 1, ck + 1);
+        vz = GetValueNoKeepAlive(ci, cj + 1, ck);
         float vy1 = fmaLerp(vz, vz1, uz);
 
         float vx = fmaLerp(vy, vy1, uy);
 
-        vz = GetValue(ci + 1, cj + 1, ck);
-        vz1 = GetValue(ci + 1, cj + 1, ck + 1);
+        vz = GetValueNoKeepAlive(ci + 1, cj + 1, ck);
+        vz1 = GetValueNoKeepAlive(ci + 1, cj + 1, ck + 1);
         vy1 = fmaLerp(vz, vz1, uz);
 
-        vz1 = GetValue(ci + 1, cj, ck + 1);
-        vz = GetValue(ci + 1, cj, ck);
+        vz1 = GetValueNoKeepAlive(ci + 1, cj, ck + 1);
+        vz = GetValueNoKeepAlive(ci + 1, cj, ck);
         vy = fmaLerp(vz, vz1, uz);
 
         float vx1 = fmaLerp(vy, vy1, uy);

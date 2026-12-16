@@ -282,6 +282,9 @@ public struct TrowbridgeReitzDistribution
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly bool HasNonZeroD(Vector3f wm) => Sqr(Sqr(wm.z)) >= 1e-16f;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly bool EffectivelySmooth() => Max(alpha_x, alpha_y) < 1e-3f;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -298,6 +301,19 @@ public struct TrowbridgeReitzDistribution
             : Sqr(w.x * alpha_x) + Sqr(w.y * alpha_y);
         Float absWz = FMath.Abs(w.z);
         return (FMath.Sqrt(cos2Theta + num) - absWz) / (2 * absWz);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly Float LambdaWithInvAbsZ(Vector3f w, Float invAbsWz)
+    {
+        Float cos2Theta = Sqr(w.z);
+        if (cos2Theta == 0)
+            return 0;
+        Float num = alpha_x == alpha_y
+            ? Sqr(alpha_x) * (Sqr(w.x) + Sqr(w.y))
+            : Sqr(w.x * alpha_x) + Sqr(w.y * alpha_y);
+        Float absWz = FMath.Abs(w.z);
+        return (FMath.Sqrt(cos2Theta + num) - absWz) * ((Float)0.5 * invAbsWz);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

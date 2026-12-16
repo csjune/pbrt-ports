@@ -1107,223 +1107,335 @@ public sealed partial class Image
 
         int nLevels = 1 + Log2Int(Math.Max(image.resolution[0], image.resolution[1]));
         List<Image> pyramid = new(nLevels);
-        int startLevel = 0;
 
-        // Fast path for power-of-2 U256/Half images: avoid converting full-resolution
-        // level 0 to Float and then round-tripping back to U256/Half.
-        if (isPow2 && !Is32Bit(image.format))
+        // When origFormat != Float (U256 / Half — e.g. PNG/JPG/EXR-Half textures), intermediate
+        // Float mip levels are temporary scratch only. Ping-pong two ArrayPool<float>.Shared buffers
+        // across all levels to eliminate transient LOH float[] allocations.
+        if (origFormat != PixelFormat.Float)
         {
-            if (image.format == PixelFormat.Half || (image.format == PixelFormat.U256 && image.u256Lut != null))
+            string[] chNames = image.channelNames;
+            float[]? rentedA = null, rentedB = null;
+            try
             {
-                pyramid.Add(ownsImage ? image : image.Clone());
-                if (nLevels == 1)
-                    return pyramid;
+                float[] curBuf;
+                Point2i curRes;
+                int startLevel = 0;
 
-                Point2i nextResolution = new(Math.Max(1, image.resolution[0] / 2),
-                                             Math.Max(1, image.resolution[1] / 2));
-                Image nextImage = new(PixelFormat.Float, nextResolution, image.channelNames, origEncoding);
+                if (isPow2 && (image.format == PixelFormat.Half || (image.format == PixelFormat.U256 && image.u256Lut != null)))
+                {
+                    pyramid.Add(ownsImage ? image : image.Clone());
+                    if (nLevels == 1)
+                        return pyramid;
 
-                int d1 = nChannels;
-                int d2 = nChannels * image.resolution[0];
-                int d3 = nChannels * (image.resolution[0] + 1);
-                if (image.resolution[0] == 1)
-                {
-                    d1 = 0;
-                    d3 -= nChannels;
-                }
-                if (image.resolution[1] == 1)
-                {
-                    d2 = 0;
-                    d3 -= nChannels * image.resolution[0];
-                }
+                    curRes = new Point2i(Math.Max(1, image.resolution[0] / 2),
+                                         Math.Max(1, image.resolution[1] / 2));
+                    rentedA = ArrayPool<float>.Shared.Rent(curRes[0] * curRes[1] * nChannels);
+                    curBuf = rentedA;
 
-                Image src = image;
-                Action<long> downsampleLevel0 = (long y) =>
-                {
-                    int srcOffset = src.PixelOffset(new Point2i(0, 2 * (int)y));
-                    int nextOffset = nextImage.PixelOffset(new Point2i(0, (int)y));
-                    ref float dstRef = ref MemoryMarshal.GetArrayDataReference(nextImage.p32);
-                    int nx = nextResolution[0];
-                    if (src.format == PixelFormat.U256)
+                    int d1 = nChannels;
+                    int d2 = nChannels * image.resolution[0];
+                    int d3 = nChannels * (image.resolution[0] + 1);
+                    if (image.resolution[0] == 1)
                     {
-                        ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(src.p8);
-                        ref Float lutRef = ref MemoryMarshal.GetArrayDataReference(src.u256Lut!);
-                        int alphaCh = src.alphaChannel;
-                        if (nChannels == 4 && (alphaCh < 0 || alphaCh == 3))
+                        d1 = 0;
+                        d3 -= nChannels;
+                    }
+                    if (image.resolution[1] == 1)
+                    {
+                        d2 = 0;
+                        d3 -= nChannels * image.resolution[0];
+                    }
+
+                    Image src = image;
+                    float[] dstArr = curBuf;
+                    int nx = curRes[0];
+                    Action<long> downsampleLevel0 = (long y) =>
+                    {
+                        int srcOffset = src.PixelOffset(new Point2i(0, 2 * (int)y));
+                        int nextOffset = nChannels * ((int)y * nx);
+                        ref float dstRef = ref MemoryMarshal.GetArrayDataReference(dstArr);
+                        if (src.format == PixelFormat.U256)
                         {
-                            if (alphaCh == 3)
+                            ref byte srcRef = ref MemoryMarshal.GetArrayDataReference(src.p8);
+                            ref Float lutRef = ref MemoryMarshal.GetArrayDataReference(src.u256Lut!);
+                            int alphaCh = src.alphaChannel;
+                            if (nChannels == 4 && (alphaCh < 0 || alphaCh == 3))
                             {
-                                const float inv4x255 = 1f / (4f * 255f);
-                                for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
+                                if (alphaCh == 3)
                                 {
-                                    Unsafe.Add(ref dstRef, nextOffset) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 3) = (
-                                        Unsafe.Add(ref srcRef, srcOffset + 3) +
-                                        Unsafe.Add(ref srcRef, srcOffset + 3 + d1) +
-                                        Unsafe.Add(ref srcRef, srcOffset + 3 + d2) +
-                                        Unsafe.Add(ref srcRef, srcOffset + 3 + d3)) * inv4x255;
-                                }
-                            }
-                            else
-                            {
-                                for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
-                                {
-                                    Unsafe.Add(ref dstRef, nextOffset) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
-                                    Unsafe.Add(ref dstRef, nextOffset + 3) = (float)((
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d1)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d2)) +
-                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d3))) * (Float)0.25);
-                                }
-                            }
-                        }
-                        else if (nChannels == 3 && alphaCh < 0)
-                        {
-                            for (int x = 0; x < nx; ++x, srcOffset += 6, nextOffset += 3)
-                            {
-                                Unsafe.Add(ref dstRef, nextOffset) = (float)((
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                                Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
-                                Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
-                                    Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
-                            }
-                        }
-                        else
-                        {
-                            const float inv4x255 = 1f / (4f * 255f);
-                            for (int x = 0; x < nx; ++x, srcOffset += nChannels)
-                                for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
-                                    Unsafe.Add(ref dstRef, nextOffset) = (c == alphaCh)
-                                        ? (Unsafe.Add(ref srcRef, srcOffset) +
-                                           Unsafe.Add(ref srcRef, srcOffset + d1) +
-                                           Unsafe.Add(ref srcRef, srcOffset + d2) +
-                                           Unsafe.Add(ref srcRef, srcOffset + d3)) * inv4x255
-                                        : (float)((
+                                    const float inv4x255 = 1f / (4f * 255f);
+                                    for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
+                                    {
+                                        Unsafe.Add(ref dstRef, nextOffset) = (float)((
                                             Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
                                             Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
                                             Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
                                             Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
-                        }
-                    }
-                    else
-                    {
-                        ref Half srcRef = ref MemoryMarshal.GetArrayDataReference(src.p16);
-                        if (nChannels == 4)
-                        {
-                            for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
-                            {
-                                Unsafe.Add(ref dstRef, nextOffset) =
-                                    ((float)Unsafe.Add(ref srcRef, srcOffset) + (float)Unsafe.Add(ref srcRef, srcOffset + d1) +
-                                     (float)Unsafe.Add(ref srcRef, srcOffset + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
-                                Unsafe.Add(ref dstRef, nextOffset + 1) =
-                                    ((float)Unsafe.Add(ref srcRef, srcOffset + 1) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d1) +
-                                     (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d3)) * 0.25f;
-                                Unsafe.Add(ref dstRef, nextOffset + 2) =
-                                    ((float)Unsafe.Add(ref srcRef, srcOffset + 2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d1) +
-                                     (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d3)) * 0.25f;
-                                Unsafe.Add(ref dstRef, nextOffset + 3) =
-                                    ((float)Unsafe.Add(ref srcRef, srcOffset + 3) + (float)Unsafe.Add(ref srcRef, srcOffset + 3 + d1) +
-                                     (float)Unsafe.Add(ref srcRef, srcOffset + 3 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 3 + d3)) * 0.25f;
+                                        Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
+                                        Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
+                                        Unsafe.Add(ref dstRef, nextOffset + 3) = (
+                                            Unsafe.Add(ref srcRef, srcOffset + 3) +
+                                            Unsafe.Add(ref srcRef, srcOffset + 3 + d1) +
+                                            Unsafe.Add(ref srcRef, srcOffset + 3 + d2) +
+                                            Unsafe.Add(ref srcRef, srcOffset + 3 + d3)) * inv4x255;
+                                    }
+                                }
+                                else
+                                {
+                                    for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
+                                    {
+                                        Unsafe.Add(ref dstRef, nextOffset) = (float)((
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
+                                        Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
+                                        Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
+                                        Unsafe.Add(ref dstRef, nextOffset + 3) = (float)((
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d1)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d2)) +
+                                            Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 3 + d3))) * (Float)0.25);
+                                    }
+                                }
                             }
-                        }
-                        else if (nChannels == 3)
-                        {
-                            for (int x = 0; x < nx; ++x, srcOffset += 6, nextOffset += 3)
+                            else if (nChannels == 3 && alphaCh < 0)
                             {
-                                Unsafe.Add(ref dstRef, nextOffset) =
-                                    ((float)Unsafe.Add(ref srcRef, srcOffset) + (float)Unsafe.Add(ref srcRef, srcOffset + d1) +
-                                     (float)Unsafe.Add(ref srcRef, srcOffset + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
-                                Unsafe.Add(ref dstRef, nextOffset + 1) =
-                                    ((float)Unsafe.Add(ref srcRef, srcOffset + 1) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d1) +
-                                     (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d3)) * 0.25f;
-                                Unsafe.Add(ref dstRef, nextOffset + 2) =
-                                    ((float)Unsafe.Add(ref srcRef, srcOffset + 2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d1) +
-                                     (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d3)) * 0.25f;
+                                for (int x = 0; x < nx; ++x, srcOffset += 6, nextOffset += 3)
+                                {
+                                    Unsafe.Add(ref dstRef, nextOffset) = (float)((
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
+                                    Unsafe.Add(ref dstRef, nextOffset + 1) = (float)((
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d1)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d2)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 1 + d3))) * (Float)0.25);
+                                    Unsafe.Add(ref dstRef, nextOffset + 2) = (float)((
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d1)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d2)) +
+                                        Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + 2 + d3))) * (Float)0.25);
+                                }
+                            }
+                            else
+                            {
+                                const float inv4x255 = 1f / (4f * 255f);
+                                for (int x = 0; x < nx; ++x, srcOffset += nChannels)
+                                    for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
+                                        Unsafe.Add(ref dstRef, nextOffset) = (c == alphaCh)
+                                            ? (Unsafe.Add(ref srcRef, srcOffset) +
+                                               Unsafe.Add(ref srcRef, srcOffset + d1) +
+                                               Unsafe.Add(ref srcRef, srcOffset + d2) +
+                                               Unsafe.Add(ref srcRef, srcOffset + d3)) * inv4x255
+                                            : (float)((
+                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset)) +
+                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d1)) +
+                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d2)) +
+                                                Unsafe.Add(ref lutRef, Unsafe.Add(ref srcRef, srcOffset + d3))) * (Float)0.25);
                             }
                         }
                         else
                         {
-                            for (int x = 0; x < nx; ++x, srcOffset += nChannels)
-                                for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
+                            ref Half srcRef = ref MemoryMarshal.GetArrayDataReference(src.p16);
+                            if (nChannels == 4)
+                            {
+                                for (int x = 0; x < nx; ++x, srcOffset += 8, nextOffset += 4)
+                                {
                                     Unsafe.Add(ref dstRef, nextOffset) =
                                         ((float)Unsafe.Add(ref srcRef, srcOffset) + (float)Unsafe.Add(ref srcRef, srcOffset + d1) +
                                          (float)Unsafe.Add(ref srcRef, srcOffset + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
+                                    Unsafe.Add(ref dstRef, nextOffset + 1) =
+                                        ((float)Unsafe.Add(ref srcRef, srcOffset + 1) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d1) +
+                                         (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d3)) * 0.25f;
+                                    Unsafe.Add(ref dstRef, nextOffset + 2) =
+                                        ((float)Unsafe.Add(ref srcRef, srcOffset + 2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d1) +
+                                         (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d3)) * 0.25f;
+                                    Unsafe.Add(ref dstRef, nextOffset + 3) =
+                                        ((float)Unsafe.Add(ref srcRef, srcOffset + 3) + (float)Unsafe.Add(ref srcRef, srcOffset + 3 + d1) +
+                                         (float)Unsafe.Add(ref srcRef, srcOffset + 3 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 3 + d3)) * 0.25f;
+                                }
+                            }
+                            else if (nChannels == 3)
+                            {
+                                for (int x = 0; x < nx; ++x, srcOffset += 6, nextOffset += 3)
+                                {
+                                    Unsafe.Add(ref dstRef, nextOffset) =
+                                        ((float)Unsafe.Add(ref srcRef, srcOffset) + (float)Unsafe.Add(ref srcRef, srcOffset + d1) +
+                                         (float)Unsafe.Add(ref srcRef, srcOffset + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
+                                    Unsafe.Add(ref dstRef, nextOffset + 1) =
+                                        ((float)Unsafe.Add(ref srcRef, srcOffset + 1) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d1) +
+                                         (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 1 + d3)) * 0.25f;
+                                    Unsafe.Add(ref dstRef, nextOffset + 2) =
+                                        ((float)Unsafe.Add(ref srcRef, srcOffset + 2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d1) +
+                                         (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + 2 + d3)) * 0.25f;
+                                }
+                            }
+                            else
+                            {
+                                for (int x = 0; x < nx; ++x, srcOffset += nChannels)
+                                    for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
+                                        Unsafe.Add(ref dstRef, nextOffset) =
+                                            ((float)Unsafe.Add(ref srcRef, srcOffset) + (float)Unsafe.Add(ref srcRef, srcOffset + d1) +
+                                             (float)Unsafe.Add(ref srcRef, srcOffset + d2) + (float)Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
+                            }
                         }
-                    }
-                };
+                    };
 
-                if ((long)nextResolution[0] * nextResolution[1] >= 1024 && nextResolution[1] > 1)
-                    ParallelFor(0, nextResolution[1], downsampleLevel0);
+                    if ((long)curRes[0] * curRes[1] >= 1024 && curRes[1] > 1)
+                        ParallelFor(0, curRes[1], downsampleLevel0);
+                    else
+                        for (int y = 0; y < curRes[1]; ++y)
+                            downsampleLevel0(y);
+
+                    startLevel = 1;
+                }
                 else
-                    for (int y = 0; y < nextResolution[1]; ++y)
-                        downsampleLevel0(y);
+                {
+                    if (!Is32Bit(image.format))
+                        image = image.ConvertToFormat(PixelFormat.Float);
+                    curBuf = image.p32;
+                    curRes = image.resolution;
+                }
 
-                image = nextImage;
-                ownsImage = true;
-                startLevel = 1;
+                float[]? nextBuf = null;
+                for (int i = startLevel; i < nLevels - 1; ++i)
+                {
+                    Image level = new(origFormat, curRes, chNames, origEncoding);
+                    pyramid.Add(level);
+
+                    Point2i nextRes = new(Math.Max(1, curRes[0] / 2), Math.Max(1, curRes[1] / 2));
+                    int nextCount = nextRes[0] * nextRes[1] * nChannels;
+                    if (nextBuf == null || nextBuf.Length < nextCount)
+                    {
+                        rentedB = ArrayPool<float>.Shared.Rent(nextCount);
+                        nextBuf = rentedB;
+                    }
+
+                    int curResX = curRes[0], curResY = curRes[1];
+                    int nextResX = nextRes[0];
+                    int d1 = nChannels;
+                    int d2 = nChannels * curResX;
+                    int d3 = nChannels * (curResX + 1);
+                    if (curResX == 1)
+                    {
+                        d1 = 0;
+                        d3 -= nChannels;
+                    }
+                    if (curResY == 1)
+                    {
+                        d2 = 0;
+                        d3 -= nChannels * curResX;
+                    }
+
+                    float[] srcArr = curBuf;
+                    float[] dstArr = nextBuf;
+                    Action<long> downsampleRow = (long y) =>
+                    {
+                        int srcOffset = nChannels * (2 * (int)y * curResX);
+                        int nextOffset = nChannels * ((int)y * nextResX);
+                        ref float srcRef = ref MemoryMarshal.GetArrayDataReference(srcArr);
+                        ref float dstRef = ref MemoryMarshal.GetArrayDataReference(dstArr);
+                        if (nChannels == 4)
+                        {
+                            Vector128<float> quarter = Vector128.Create(0.25f);
+                            for (int x = 0; x < nextResX; ++x, srcOffset += 8, nextOffset += 4)
+                            {
+                                Vector128<float> v0 = Vector128.LoadUnsafe(ref srcRef, (nuint)srcOffset);
+                                Vector128<float> v1 = Vector128.LoadUnsafe(ref srcRef, (nuint)(srcOffset + d1));
+                                Vector128<float> v2 = Vector128.LoadUnsafe(ref srcRef, (nuint)(srcOffset + d2));
+                                Vector128<float> v3 = Vector128.LoadUnsafe(ref srcRef, (nuint)(srcOffset + d3));
+                                ((((v0 + v1) + v2) + v3) * quarter).StoreUnsafe(ref dstRef, (nuint)nextOffset);
+                            }
+                        }
+                        else if (nChannels == 3)
+                        {
+                            for (int x = 0; x < nextResX; ++x, srcOffset += 6, nextOffset += 3)
+                            {
+                                Unsafe.Add(ref dstRef, nextOffset) =
+                                    (Unsafe.Add(ref srcRef, srcOffset) + Unsafe.Add(ref srcRef, srcOffset + d1) +
+                                     Unsafe.Add(ref srcRef, srcOffset + d2) + Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
+                                Unsafe.Add(ref dstRef, nextOffset + 1) =
+                                    (Unsafe.Add(ref srcRef, srcOffset + 1) + Unsafe.Add(ref srcRef, srcOffset + 1 + d1) +
+                                     Unsafe.Add(ref srcRef, srcOffset + 1 + d2) + Unsafe.Add(ref srcRef, srcOffset + 1 + d3)) * 0.25f;
+                                Unsafe.Add(ref dstRef, nextOffset + 2) =
+                                    (Unsafe.Add(ref srcRef, srcOffset + 2) + Unsafe.Add(ref srcRef, srcOffset + 2 + d1) +
+                                     Unsafe.Add(ref srcRef, srcOffset + 2 + d2) + Unsafe.Add(ref srcRef, srcOffset + 2 + d3)) * 0.25f;
+                            }
+                        }
+                        else
+                        {
+                            for (int x = 0; x < nextResX; ++x, srcOffset += nChannels)
+                                for (int c = 0; c < nChannels; ++c, ++srcOffset, ++nextOffset)
+                                    Unsafe.Add(ref dstRef, nextOffset) =
+                                        (Unsafe.Add(ref srcRef, srcOffset) + Unsafe.Add(ref srcRef, srcOffset + d1) +
+                                         Unsafe.Add(ref srcRef, srcOffset + d2) + Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
+                        }
+
+                        int yStart = 2 * (int)y;
+                        int yEnd = Math.Min(2 * (int)y + 2, curResY);
+                        int offset = nChannels * (yStart * curResX);
+                        int count = (yEnd - yStart) * nChannels * curResX;
+                        level.CopyRectIn(
+                            new Bounds2i(new Point2i(0, yStart), new Point2i(curResX, yEnd)),
+                            srcArr.AsSpan(offset, count));
+                    };
+
+                    if ((long)nextRes[0] * nextRes[1] >= 1024 && nextRes[1] > 1)
+                        ParallelFor(0, nextRes[1], downsampleRow);
+                    else
+                        for (int y = 0; y < nextRes[1]; ++y)
+                            downsampleRow(y);
+
+                    (curBuf, nextBuf) = (nextBuf, curBuf);
+                    curRes = nextRes;
+                }
+
+                CHECK(curRes[0] == 1 && curRes[1] == 1);
+                Image topLevel = new(origFormat, new Point2i(1, 1), chNames, origEncoding);
+                topLevel.CopyRectIn(new Bounds2i(new Point2i(0, 0), new Point2i(1, 1)), curBuf.AsSpan(0, nChannels));
+                pyramid.Add(topLevel);
+                return pyramid;
             }
-            else
+            finally
             {
-                image = image.ConvertToFormat(PixelFormat.Float);
-                ownsImage = true;
+                if (rentedA != null)
+                    ArrayPool<float>.Shared.Return(rentedA);
+                if (rentedB != null)
+                    ArrayPool<float>.Shared.Return(rentedB);
             }
         }
+
         CHECK(Is32Bit(image.format));
 
-        // Initialize levels of pyramid from _image_
-        for (int i = startLevel; i < nLevels - 1; ++i)
+        // Float-format pyramid: each level is stored directly in _pyramid_ (no conversion copy).
+        for (int i = 0; i < nLevels - 1; ++i)
         {
-            // Initialize $i+1$st level from $i$th level and copy $i$th into pyramid
-            bool copyLevel = origFormat != PixelFormat.Float;
-            Image level = copyLevel
-                ? new Image(origFormat, image.resolution, image.channelNames, origEncoding)
-                : (ownsImage ? image : image.Clone());
+            Image level = ownsImage ? image : image.Clone();
             pyramid.Add(level);
 
-            // Initialize _nextImage_ for $i+1$st level
             Point2i nextResolution = new(Math.Max(1, image.resolution[0] / 2),
                                          Math.Max(1, image.resolution[1] / 2));
             Image nextImage = new(PixelFormat.Float, nextResolution, image.channelNames, origEncoding);
 
-            // Compute offsets from pixels to the 4 pixels used for downsampling
             int d1 = nChannels;
             int d2 = nChannels * image.resolution[0];
             int d3 = nChannels * (image.resolution[0] + 1);
@@ -1338,11 +1450,9 @@ public sealed partial class Image
                 d3 -= nChannels * image.resolution[0];
             }
 
-            // Downsample _image_ to create next level and update _pyramid_
             Image src = image;
             Action<long> downsampleRow = (long y) =>
             {
-                // Loop over pixels in scanline $y$ and downsample for the next pyramid level
                 int srcOffset = src.PixelOffset(new Point2i(0, 2 * (int)y));
                 int nextOffset = nextImage.PixelOffset(new Point2i(0, (int)y));
                 ref float srcRef = ref MemoryMarshal.GetArrayDataReference(src.p32);
@@ -1383,18 +1493,6 @@ public sealed partial class Image
                                 (Unsafe.Add(ref srcRef, srcOffset) + Unsafe.Add(ref srcRef, srcOffset + d1) +
                                  Unsafe.Add(ref srcRef, srcOffset + d2) + Unsafe.Add(ref srcRef, srcOffset + d3)) * 0.25f;
                 }
-
-                if (copyLevel)
-                {
-                    // Copy two scanlines from _image_ out to its pyramid level
-                    int yStart = 2 * (int)y;
-                    int yEnd = Math.Min(2 * (int)y + 2, src.resolution[1]);
-                    int offset = src.PixelOffset(new Point2i(0, yStart));
-                    int count = (yEnd - yStart) * nChannels * src.resolution[0];
-                    level.CopyRectIn(
-                        new Bounds2i(new Point2i(0, yStart), new Point2i(src.resolution[0], yEnd)),
-                        src.p32.AsSpan(offset, count));
-                }
             };
 
             if ((long)nextResolution[0] * nextResolution[1] >= 1024 && nextResolution[1] > 1)
@@ -1407,18 +1505,8 @@ public sealed partial class Image
             ownsImage = true;
         }
 
-        // Initialize top level of pyramid and return it
         CHECK(image.resolution[0] == 1 && image.resolution[1] == 1);
-        if (origFormat == PixelFormat.Float)
-        {
-            pyramid.Add(ownsImage ? image : image.Clone());
-        }
-        else
-        {
-            pyramid.Add(new Image(origFormat, new Point2i(1, 1), image.channelNames, origEncoding));
-            pyramid[nLevels - 1].CopyRectIn(new Bounds2i(new Point2i(0, 0), new Point2i(1, 1)),
-                                            image.p32.AsSpan(0, nChannels));
-        }
+        pyramid.Add(ownsImage ? image : image.Clone());
         return pyramid;
     }
 

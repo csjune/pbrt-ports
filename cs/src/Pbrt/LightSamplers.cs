@@ -417,6 +417,34 @@ public struct CompactLightBounds
         imp1 = b1.Importance(pRel, halfDiagScale, n, hasNormal);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly void DecodePrecomp(Vector3f halfDiagScale,
+                                         out Float cx, out Float cy, out Float cz,
+                                         out Float rad2, out Float rad,
+                                         out Float wx, out Float wy, out Float wz,
+                                         out Float cosO, out Float sinO, out Float cosE,
+                                         out Float phiOut, out bool twoSidedOut)
+    {
+        cx = (Float)(qb00 + qb10) * halfDiagScale.x;
+        cy = (Float)(qb01 + qb11) * halfDiagScale.y;
+        cz = (Float)(qb02 + qb12) * halfDiagScale.z;
+        Float hx = (Float)(qb10 - qb00) * halfDiagScale.x;
+        Float hy = (Float)(qb11 - qb01) * halfDiagScale.y;
+        Float hz = (Float)(qb12 - qb02) * halfDiagScale.z;
+        rad2 = hx * hx + hy * hy + hz * hz;
+        rad = FMath.Sqrt(FMath.Max(rad2, (Float)0));
+        Vector3f wn = (Vector3f)w;
+        wx = wn.x;
+        wy = wn.y;
+        wz = wn.z;
+        const Float kCosScale = (Float)2 / (Float)32767;
+        cosO = (Float)QCosTheta_o * kCosScale - 1;
+        sinO = SafeSqrt(1 - cosO * cosO);
+        cosE = (Float)QCosTheta_e * kCosScale - 1;
+        phiOut = phi;
+        twoSidedOut = TwoSided();
+    }
+
     // CompactLightBounds Private Methods
     // (The result is stored in a 15-bit field in pbrt.)
     private static uint QuantizeCos(Float c)
@@ -458,11 +486,159 @@ public sealed class BVHLightSampler : LightSampler
 {
     private static readonly StatMemoryCounter lightBVHBytes = new("Memory/Light BVH");
 
+    // Compact precomputed sibling-pair constants for full-importance LightBVH traversal
+    // (single contiguous fetch per level; eliminates per-ray box/octahedral decoding and rad/sinO sqrt).
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PrecompSiblingPair
+    {
+        public Float C0x, C0y, C0z, Rad2_0;
+        public Float W0x, W0y, W0z, Rad0;
+        public Float C1x, C1y, C1z, Rad2_1;
+        public Float W1x, W1y, W1z, Rad1;
+        public Float CosO0, CosO1, SinO0, SinO1;
+        public Float CosE0, CosE1, Phi0, Phi1;
+        public int Child0Target; // >= 0: next interiorPairs index; < 0: ~lightIndex
+        public int Child1Target;
+        public uint Flags;       // bit 0: child0 twoSided, bit 1: child1 twoSided
+        private uint _pad;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly void Importance2(Vector3f pRel, Normal3f n, bool hasNormal, out Float imp0, out Float imp1)
+        {
+#if !PBRT_FLOAT_AS_DOUBLE
+            if (Sse.IsSupported)
+            {
+                float dx0 = pRel.x - C0x, dy0 = pRel.y - C0y, dz0 = pRel.z - C0z;
+                float dx1 = pRel.x - C1x, dy1 = pRel.y - C1y, dz1 = pRel.z - C1z;
+                float rawD2_0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+                float rawD2_1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+
+                Vector128<float> zero = Vector128<float>.Zero;
+                Vector128<float> vRawD2 = Vector128.Create(rawD2_0, rawD2_1, 1f, 1f);
+                Vector128<float> vSafeD2 = Sse.Max(vRawD2, Vector128.Create(1e-30f));
+                Vector128<float> r = Sse.ReciprocalSqrt(vSafeD2);
+                r *= Vector128.Create(1.5f) - (Vector128.Create(0.5f) * vSafeD2) * (r * r);
+                r = Sse.And(Sse.CompareGreaterThan(vRawD2, zero), r);
+                float invD0 = r.GetElement(0), invD1 = r.GetElement(1);
+
+                float wix0 = dx0 * invD0, wiy0 = dy0 * invD0, wiz0 = dz0 * invD0;
+                float wix1 = dx1 * invD1, wiy1 = dy1 * invD1, wiz1 = dz1 * invD1;
+
+                float cosW0 = W0x * wix0 + W0y * wiy0 + W0z * wiz0;
+                if ((Flags & 1u) != 0)
+                    cosW0 = MathF.Abs(cosW0);
+                float cosW1 = W1x * wix1 + W1y * wiy1 + W1z * wiz1;
+                if ((Flags & 2u) != 0)
+                    cosW1 = MathF.Abs(cosW1);
+
+                bool in0 = rawD2_0 < Rad2_0;
+                bool in1 = rawD2_1 < Rad2_1;
+                float sin2Max0 = in0 ? 0f : MathF.Min(1f, Rad2_0 * invD0 * invD0);
+                float sin2Max1 = in1 ? 0f : MathF.Min(1f, Rad2_1 * invD1 * invD1);
+
+                // 4-wide sqrt: [sinTheta_w0, sinTheta_w1, cosTheta_b0, cosTheta_b1]
+                Vector128<float> rt2 = Sse.Sqrt(Sse.Max(
+                    Vector128.Create(1f - cosW0 * cosW0, 1f - cosW1 * cosW1, 1f - sin2Max0, 1f - sin2Max1), zero));
+                float sinW0 = rt2.GetElement(0), sinW1 = rt2.GetElement(1);
+                float cosB0 = in0 ? -1f : rt2.GetElement(2);
+                float cosB1 = in1 ? -1f : rt2.GetElement(3);
+                float sinB0 = in0 ? 0f : MathF.Min(1f, Rad0 * invD0);
+                float sinB1 = in1 ? 0f : MathF.Min(1f, Rad1 * invD1);
+
+                float cosX0 = cosW0 > CosO0 ? 1f : (cosW0 * CosO0 + sinW0 * SinO0);
+                float sinX0 = cosW0 > CosO0 ? 0f : (sinW0 * CosO0 - cosW0 * SinO0);
+                float cosP0 = cosX0 > cosB0 ? 1f : (cosX0 * cosB0 + sinX0 * sinB0);
+
+                float cosX1 = cosW1 > CosO1 ? 1f : (cosW1 * CosO1 + sinW1 * SinO1);
+                float sinX1 = cosW1 > CosO1 ? 0f : (sinW1 * CosO1 - cosW1 * SinO1);
+                float cosP1 = cosX1 > cosB1 ? 1f : (cosX1 * cosB1 + sinX1 * sinB1);
+
+                bool live0 = cosP0 > CosE0 && cosP0 > 0f;
+                bool live1 = cosP1 > CosE1 && cosP1 > 0f;
+                if (!live0 && !live1)
+                {
+                    imp0 = 0f;
+                    imp1 = 0f;
+                    return;
+                }
+
+                float cosPi0 = 1f, cosPi1 = 1f;
+                if (hasNormal)
+                {
+                    float cosI0 = MathF.Abs(wix0 * n.x + wiy0 * n.y + wiz0 * n.z);
+                    float cosI1 = MathF.Abs(wix1 * n.x + wiy1 * n.y + wiz1 * n.z);
+                    if (cosI0 <= cosB0 || cosI1 <= cosB1)
+                    {
+                        Vector128<float> rt3 = Sse.Sqrt(Sse.Max(
+                            Vector128.Create(1f - cosI0 * cosI0, 1f - cosI1 * cosI1, 0f, 0f), zero));
+                        cosPi0 = cosI0 > cosB0 ? 1f : (cosI0 * cosB0 + rt3.GetElement(0) * sinB0);
+                        cosPi1 = cosI1 > cosB1 ? 1f : (cosI1 * cosB1 + rt3.GetElement(1) * sinB1);
+                    }
+                }
+
+                float num0 = live0 ? (Phi0 * cosP0 * cosPi0) : 0f;
+                float num1 = live1 ? (Phi1 * cosP1 * cosPi1) : 0f;
+                float d2_0 = MathF.Max(rawD2_0, Rad0);
+                float d2_1 = MathF.Max(rawD2_1, Rad1);
+                Vector128<float> vImp = Sse.Divide(
+                    Vector128.Create(num0, num1, 0f, 0f),
+                    Vector128.Create(num0 > 0f ? d2_0 : 1f, num1 > 0f ? d2_1 : 1f, 1f, 1f));
+                vImp = Sse.Max(vImp, zero);
+                imp0 = vImp.GetElement(0);
+                imp1 = vImp.GetElement(1);
+                return;
+            }
+#endif
+            imp0 = ImportanceOne(C0x, C0y, C0z, Rad2_0, Rad0, W0x, W0y, W0z, CosO0, SinO0, CosE0, Phi0,
+                                 (Flags & 1u) != 0, pRel, n, hasNormal);
+            imp1 = ImportanceOne(C1x, C1y, C1z, Rad2_1, Rad1, W1x, W1y, W1z, CosO1, SinO1, CosE1, Phi1,
+                                 (Flags & 2u) != 0, pRel, n, hasNormal);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Float ImportanceOne(Float cx, Float cy, Float cz, Float rad2, Float rad,
+                                           Float wx, Float wy, Float wz, Float cosO, Float sinO, Float cosE,
+                                           Float phi, bool twoSided, Vector3f pRel, Normal3f n, bool hasNormal)
+        {
+            Float dx = pRel.x - cx, dy = pRel.y - cy, dz = pRel.z - cz;
+            Float rawD2 = dx * dx + dy * dy + dz * dz;
+            Float d2 = FMath.Max(rawD2, rad);
+            Float invD = rawD2 > 0 ? (Float)1 / FMath.Sqrt(rawD2) : 0;
+            Float wix = dx * invD, wiy = dy * invD, wiz = dz * invD;
+            Float cosW = wx * wix + wy * wiy + wz * wiz;
+            if (twoSided)
+                cosW = FMath.Abs(cosW);
+            Float sinW = SafeSqrt(1 - cosW * cosW);
+
+            bool inside = rawD2 < rad2;
+            Float sin2Max = inside ? 0 : FMath.Min((Float)1, rad2 * (invD * invD));
+            Float cosB = inside ? -1 : FMath.Sqrt(FMath.Max((Float)0, 1 - sin2Max));
+            Float sinB = inside ? 0 : FMath.Min((Float)1, rad * invD);
+
+            Float cosX = cosW > cosO ? 1 : (cosW * cosO + sinW * sinO);
+            Float sinX = cosW > cosO ? 0 : (sinW * cosO - cosW * sinO);
+            Float cosP = cosX > cosB ? 1 : (cosX * cosB + sinX * sinB);
+            if (cosP <= cosE)
+                return 0;
+
+            Float importance = phi * cosP / d2;
+            if (hasNormal)
+            {
+                Float cosI = FMath.Abs(wix * n.x + wiy * n.y + wiz * n.z);
+                Float sinI = SafeSqrt(1 - cosI * cosI);
+                Float cosPi = cosI > cosB ? 1 : (cosI * cosB + sinI * sinB);
+                importance *= cosPi;
+            }
+            return FMath.Max(importance, 0);
+        }
+    }
+
     // BVHLightSampler Private Members
     private readonly Light[] lights;
     private readonly Light[] infiniteLights;
     private Bounds3f allLightBounds = new();
     private readonly LightBVHNode[] nodes;
+    private readonly PrecompSiblingPair[] interiorPairs;
     private readonly int minUid;
     private readonly ulong[]? bitTrailById; // (1ul << 32) | bitTrail; 0 = absent/infinite
     private readonly Dictionary<Light, uint>? lightToBitTrailFallback;
@@ -520,6 +696,44 @@ public sealed class BVHLightSampler : LightSampler
         infinitePMFReturn = totalGroups > 0 ? (Float)1 / totalGroups : 0;
         halfDiagScale = (allLightBounds.pMax - allLightBounds.pMin) * ((Float)0.5 / (Float)65535);
 
+        // Precompute decoded sibling constants for all interior nodes (exact upstream importance).
+        if (nodes.Length > 1)
+        {
+            int[] nodeToTarget = new int[nodes.Length];
+            int nInterior = 0;
+            for (int i = 0; i < nodes.Length; ++i)
+                nodeToTarget[i] = nodes[i].isLeaf ? ~(int)nodes[i].childOrLightIndex : nInterior++;
+
+            PrecompSiblingPair[] pairs = new PrecompSiblingPair[nInterior];
+            int pi = 0;
+            for (int i = 0; i < nodes.Length; ++i)
+            {
+                if (nodes[i].isLeaf)
+                    continue;
+                int c0Idx = i + 1;
+                int c1Idx = (int)nodes[i].childOrLightIndex;
+                ref PrecompSiblingPair pair = ref pairs[pi++];
+                nodes[c0Idx].lightBounds.DecodePrecomp(
+                    halfDiagScale,
+                    out pair.C0x, out pair.C0y, out pair.C0z, out pair.Rad2_0, out pair.Rad0,
+                    out pair.W0x, out pair.W0y, out pair.W0z, out pair.CosO0, out pair.SinO0, out pair.CosE0,
+                    out pair.Phi0, out bool ts0);
+                nodes[c1Idx].lightBounds.DecodePrecomp(
+                    halfDiagScale,
+                    out pair.C1x, out pair.C1y, out pair.C1z, out pair.Rad2_1, out pair.Rad1,
+                    out pair.W1x, out pair.W1y, out pair.W1z, out pair.CosO1, out pair.SinO1, out pair.CosE1,
+                    out pair.Phi1, out bool ts1);
+                pair.Child0Target = nodeToTarget[c0Idx];
+                pair.Child1Target = nodeToTarget[c1Idx];
+                pair.Flags = (ts0 ? 1u : 0u) | (ts1 ? 2u : 0u);
+            }
+            interiorPairs = pairs;
+        }
+        else
+        {
+            interiorPairs = [];
+        }
+
         // (sizeof(LightBVHNode) is 32 (64 with Float = double), sizeof(uint32_t)
         // 4 and sizeof(Light) 8 in pbrt.)
         lightBVHBytes.Add(nodes.Length * (sizeof(Float) == sizeof(float) ? 32 : 64) + PbrtHashMapCapacity(bvhLights.Count) * 4 + lights.Length * 8 +
@@ -561,62 +775,56 @@ public sealed class BVHLightSampler : LightSampler
             Normal3f n = ctx.ns;
             Vector3f pRel = p - allLightBounds.pMin;
             bool hasNormal = n != new Normal3f(0, 0, 0);
+            if (nodes.Length == 1)
+            {
+                if (nodes[0].lightBounds.Importance(pRel, halfDiagScale, n, hasNormal) > 0)
+                {
+                    sampled = new SampledLight(lights[nodes[0].childOrLightIndex], oneMinusPInfinite);
+                    return true;
+                }
+                sampled = default;
+                return false;
+            }
             u = FMath.Min((u - pInfinite) / oneMinusPInfinite, OneMinusEpsilon);
-            int nodeIndex = 0;
+            int pairIndex = 0;
             Float pmf = oneMinusPInfinite;
 
-            ref LightBVHNode nodesBase = ref MemoryMarshal.GetArrayDataReference(nodes);
+            ref PrecompSiblingPair pairsBase = ref MemoryMarshal.GetArrayDataReference(interiorPairs);
             ref Light lightsBase = ref MemoryMarshal.GetArrayDataReference(lights);
             while (true)
             {
-                // Process light BVH node for light sampling
-                ref readonly LightBVHNode node = ref Unsafe.Add(ref nodesBase, nodeIndex);
-                if (!node.isLeaf)
+                ref readonly PrecompSiblingPair pair = ref Unsafe.Add(ref pairsBase, pairIndex);
+                pair.Importance2(pRel, n, hasNormal, out Float c0, out Float c1);
+                Float sum = c0 + c1;
+                if (sum == 0)
                 {
-                    // Compute light BVH child node importances in 2-wide pair
-                    int child1Idx = (int)node.childOrLightIndex;
-                    ref readonly LightBVHNode child0 = ref Unsafe.Add(ref nodesBase, nodeIndex + 1);
-                    ref readonly LightBVHNode child1 = ref Unsafe.Add(ref nodesBase, child1Idx);
-                    CompactLightBounds.Importance2(
-                        in child0.lightBounds, in child1.lightBounds,
-                        pRel, halfDiagScale, n, hasNormal, out Float c0, out Float c1);
-                    Float sum = c0 + c1;
-                    if (sum == 0)
-                    {
-                        sampled = default;
-                        return false;
-                    }
-
-                    // Inline 2-way discrete sample matching SampleDiscrete([c0, c1], u)
-                    Float up = u * sum;
-                    if (up == sum)
-                        up = NextFloatDown(up);
-                    if (up < c0)
-                    {
-                        pmf *= c0 / sum;
-                        u = FMath.Min(up / c0, OneMinusEpsilon);
-                        nodeIndex = nodeIndex + 1;
-                    }
-                    else
-                    {
-                        pmf *= c1 / sum;
-                        u = FMath.Min((up - c0) / c1, OneMinusEpsilon);
-                        nodeIndex = child1Idx;
-                    }
-                }
-                else
-                {
-                    // Confirm light has nonzero importance before returning light sample
-                    if (nodeIndex > 0)
-                        DCHECK_GT(node.lightBounds.Importance(pRel, halfDiagScale, n, hasNormal), 0);
-                    if (nodeIndex > 0 || node.lightBounds.Importance(pRel, halfDiagScale, n, hasNormal) > 0)
-                    {
-                        sampled = new SampledLight(Unsafe.Add(ref lightsBase, (int)node.childOrLightIndex), pmf);
-                        return true;
-                    }
                     sampled = default;
                     return false;
                 }
+
+                // Inline 2-way discrete sample matching SampleDiscrete([c0, c1], u)
+                Float up = u * sum;
+                if (up == sum)
+                    up = NextFloatDown(up);
+                int target;
+                if (up < c0)
+                {
+                    pmf *= c0 / sum;
+                    u = FMath.Min(up / c0, OneMinusEpsilon);
+                    target = pair.Child0Target;
+                }
+                else
+                {
+                    pmf *= c1 / sum;
+                    u = FMath.Min((up - c0) / c1, OneMinusEpsilon);
+                    target = pair.Child1Target;
+                }
+                if (target < 0)
+                {
+                    sampled = new SampledLight(Unsafe.Add(ref lightsBase, ~target), pmf);
+                    return true;
+                }
+                pairIndex = target;
             }
         }
     }
@@ -641,6 +849,12 @@ public sealed class BVHLightSampler : LightSampler
         else if (lightToBitTrailFallback is null || !lightToBitTrailFallback.TryGetValue(light, out bitTrail))
             return infinitePMFReturn;
 
+        if (nodes.Length == 1)
+        {
+            DCHECK(ReferenceEquals(light, lights[nodes[0].childOrLightIndex]));
+            return oneMinusPInfinite;
+        }
+
         // Initialize local variables for BVH traversal for PMF computation
         Point3f p = ctx.p();
         Normal3f n = ctx.ns;
@@ -648,32 +862,26 @@ public sealed class BVHLightSampler : LightSampler
         bool hasNormal = n != new Normal3f(0, 0, 0);
 
         Float pmf = oneMinusPInfinite;
-        int nodeIndex = 0;
+        int pairIndex = 0;
 
-        // Compute light's PMF by walking down tree nodes to the light
-        ref LightBVHNode nodesBase = ref MemoryMarshal.GetArrayDataReference(nodes);
+        // Compute light's PMF by walking down precomputed sibling pairs to the light
+        ref PrecompSiblingPair pairsBase = ref MemoryMarshal.GetArrayDataReference(interiorPairs);
         while (true)
         {
-            ref readonly LightBVHNode node = ref Unsafe.Add(ref nodesBase, nodeIndex);
-            if (node.isLeaf)
-            {
-                DCHECK(ReferenceEquals(light, lights[node.childOrLightIndex]));
-                return pmf;
-            }
-            // Compute child importances and update PMF for current node
-            int child1Idx = (int)node.childOrLightIndex;
-            ref readonly LightBVHNode child0 = ref Unsafe.Add(ref nodesBase, nodeIndex + 1);
-            ref readonly LightBVHNode child1 = ref Unsafe.Add(ref nodesBase, child1Idx);
-            CompactLightBounds.Importance2(
-                in child0.lightBounds, in child1.lightBounds,
-                pRel, halfDiagScale, n, hasNormal, out Float ci0, out Float ci1);
+            ref readonly PrecompSiblingPair pair = ref Unsafe.Add(ref pairsBase, pairIndex);
+            pair.Importance2(pRel, n, hasNormal, out Float ci0, out Float ci1);
             bool takeRight = (bitTrail & 1) != 0;
             Float cib = takeRight ? ci1 : ci0;
             DCHECK_GT(cib, 0);
             pmf *= cib / (ci0 + ci1);
 
-            // Use _bitTrail_ to find next node index and update its value
-            nodeIndex = takeRight ? child1Idx : (nodeIndex + 1);
+            int target = takeRight ? pair.Child1Target : pair.Child0Target;
+            if (target < 0)
+            {
+                DCHECK(ReferenceEquals(light, lights[~target]));
+                return pmf;
+            }
+            pairIndex = target;
             bitTrail >>= 1;
         }
     }

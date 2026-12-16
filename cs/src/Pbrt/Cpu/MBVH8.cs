@@ -951,13 +951,15 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public float TMin;
     }
 
+    // Pure unmanaged raw hit winner (ZERO managed references -> zero GC write barriers
+    // in traversal). Managed tree/transform references are resolved once from instances[InstIndex].
     internal struct RawHit
     {
         public byte HitKind;
         public float THit;
-        public MBVH8Tree? HitTree;
-        public Ray LocalRay;
-        public Transform? InstTransform;
+        public int InstIndex; // -1 = hit directly in target tree; >= 0 = index into instances[]
+        public Point3f LocalOrigin;
+        public Vector3f LocalDir;
         public TriangleIntersection BestTriTi;
         public int BestTriBlockIdx;
         public int BestTriLane;
@@ -1019,6 +1021,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     private readonly Primitive[] genericPrimitives;
 
     private readonly bool hasTri8;
+    private readonly bool rootIsLeafOnly;
 
     private struct FastSlab { }
     private struct SlowSlab { }
@@ -1392,6 +1395,21 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             if (genericLeaves != null && curveParentSegs.Length > 0)
                 mixedCurveParents = curveParentSegs;
             hasTri8 = tri8Verts != null || tri8AlphaVerts != null;
+            bool leafOnly = nNodes == 1;
+            if (leafOnly)
+            {
+                MBVH8Node* root = mbvhNodes;
+                byte vm = root->ValidMask;
+                for (int i = 0; i < 8; ++i)
+                {
+                    if ((vm & (1 << i)) != 0 && (root->ChildType[i] & 0x0F) == TAG_INTERIOR)
+                    {
+                        leafOnly = false;
+                        break;
+                    }
+                }
+            }
+            rootIsLeafOnly = leafOnly;
         }
         finally
         {
@@ -5007,10 +5025,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         return false;
     }
 
-    // ---- Main Closest-Hit Entry Points (Zero-Copy TryIntersect + Deferred BLAS/TLAS RawHit) ----
+    // ---- Main Closest-Hit Entry Points (Zero-Copy TryIntersect + Unmanaged RawHit) ----
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryIntersect(in Ray ray, float tMax, out ShapeIntersection si)
     {
         if (nNodes == 0 || !(tMax > 0f))
@@ -5025,30 +5043,503 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             si = default;
             return false;
         }
-        if (hit.HitKind != HIT_GENERIC)
-            hit.HitTree!.MaterializeHit(in hit, out si);
-        if (hit.InstTransform != null)
+        if (hit.InstIndex < 0)
         {
-            si.intr = hit.InstTransform.Apply(si.intr);
-            CHECK_GE(Dot(si.intr.n, si.intr.shading.n), 0f);
+            if (hit.HitKind != HIT_GENERIC)
+                MaterializeHit(in hit, ray.time, ray.medium, out si);
+        }
+        else
+        {
+            MaterializeInstanceHit(in hit, ray.time, ray.medium, ref si);
         }
         return true;
     }
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void MaterializeInstanceHit(in RawHit hit, float rayTime, Medium? rayMedium, ref ShapeIntersection si)
+    {
+        ref readonly HotInstanceEntry inst = ref instances[hit.InstIndex];
+        if (hit.HitKind != HIT_GENERIC)
+            inst.ChildTree.MaterializeHit(in hit, rayTime, rayMedium, out si);
+        si.intr = inst.RenderFromPrimitive.Apply(si.intr);
+        CHECK_GE(Dot(si.intr.n, si.intr.shading.n), 0f);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void MaterializeNestedInstanceHit(in HotInstanceEntry inst, float rayTime, Medium? rayMedium,
+                                                     ref RawHit outHit, ref ShapeIntersection outGenericSi)
+    {
+        ref readonly HotInstanceEntry innerInst = ref inst.ChildTree.instances[outHit.InstIndex];
+        if (outHit.HitKind != HIT_GENERIC)
+            innerInst.ChildTree.MaterializeHit(in outHit, rayTime, rayMedium, out outGenericSi);
+        outGenericSi.intr = innerInst.RenderFromPrimitive.Apply(outGenericSi.intr);
+        CHECK_GE(Dot(outGenericSi.intr.n, outGenericSi.intr.shading.n), 0f);
+        outGenericSi.intr = inst.RenderFromPrimitive.Apply(outGenericSi.intr);
+        CHECK_GE(Dot(outGenericSi.intr.n, outGenericSi.intr.shading.n), 0f);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool IntersectRaw(in Ray ray, float tMax, ref RawHit outHit, ref ShapeIntersection outGenericSi)
     {
         if (nNodes == 0 || !(tMax > 0f))
             return false;
         float invX = 1f / ray.d.x, invY = 1f / ray.d.y, invZ = 1f / ray.d.z;
-        if (MathF.Abs(invX) < 1e18f && MathF.Abs(invY) < 1e18f && MathF.Abs(invZ) < 1e18f)
+        bool fastSlab = MathF.Abs(invX) < 1e18f && MathF.Abs(invY) < 1e18f && MathF.Abs(invZ) < 1e18f;
+        if (rootIsLeafOnly)
+        {
+            return fastSlab
+                ? IntersectRootLeafOnly<FastSlab>(in ray, tMax, invX, invY, invZ, ref outHit, ref outGenericSi)
+                : IntersectRootLeafOnly<SlowSlab>(in ray, tMax, invX, invY, invZ, ref outHit, ref outGenericSi);
+        }
+        if (fastSlab)
             return IntersectRawCore<FastSlab>(in ray, tMax, invX, invY, invZ, ref outHit, ref outGenericSi);
         return IntersectRawCore<SlowSlab>(in ray, tMax, invX, invY, invZ, ref outHit, ref outGenericSi);
     }
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool IntersectTri8AlphaMultiClosest(int curIdx, in Ray ray, in RayTriPrecomp triPrecomp, float* triScratch,
+                                                ref float curTMax, ref TriangleIntersection bestTriTi,
+                                                ref long bestAlphaLaneIdx)
+    {
+        bool hit = false;
+        Tri8MultiLeaf ml = tri8AlphaMultiLeaves[curIdx];
+        for (int b = 0; b < ml.NumBlocks; ++b)
+        {
+            int blkIdx = ml.FirstBlock + b;
+            int cnt = (b + 1 == ml.NumBlocks) ? ml.LastBlockCount : 8;
+            int lane = -1;
+            if (IntersectTri8AlphaClosest(tri8AlphaVerts + (nint)blkIdx, tri8AlphaLanes + ((nint)blkIdx << 3),
+                                          cnt, in ray, in triPrecomp, triScratch,
+                                          ref curTMax, ref bestTriTi, ref lane))
+            {
+                bestAlphaLaneIdx = ((long)blkIdx << 3) + lane;
+                hit = true;
+            }
+        }
+        return hit;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool IntersectQuadLeafClosest(int curIdx, byte curType, byte curTag, in Ray ray,
+                                          ref float curTMax, ref BilinearIntersection bestBlpIsect, ref int bestQuadIdx)
+    {
+        bool hit = false;
+        int first = curIdx;
+        int cnt = curTag == TAG_QUAD_SINGLE ? (curType >> 4) : 0;
+        if (cnt == 0)
+        {
+            HotRangeLeaf rl = hotQuadMultiLeaves[curIdx];
+            first = rl.First;
+            cnt = rl.Count;
+        }
+        for (int i = 0; i < cnt; ++i)
+        {
+            HotQuad* q = hotQuads + (nint)(first + i);
+            if (i + 1 < cnt)
+                Sse.Prefetch0(q + 1);
+            if (BilinearPatch.TryIntersectBilinearPatch(in ray, curTMax, q->P00, q->P10, q->P01, q->P11,
+                                                        out BilinearIntersection bi))
+            {
+                curTMax = bi.t;
+                bestBlpIsect = bi;
+                bestQuadIdx = first + i;
+                hit = true;
+            }
+        }
+        return hit;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool IntersectInstanceLeafClosest(int curIdx, byte curType, byte curTag, in Ray ray,
+                                              ref float curTMax, ref byte bestHitKind,
+                                              ref RawHit outHit, ref ShapeIntersection outGenericSi, ref bool hasInstHit)
+    {
+        bool hit = false;
+        int first = curIdx;
+        int cnt = curTag == TAG_INSTANCE_SINGLE ? (curType >> 4) : 0;
+        if (cnt == 0)
+        {
+            HotRangeLeaf rl = hotInstMultiLeaves[curIdx];
+            first = rl.First;
+            cnt = rl.Count;
+        }
+        for (int i = 0; i < cnt; ++i)
+        {
+            int instIdx = hotInstIndices[first + i];
+            ref readonly HotInstanceEntry inst = ref instances[instIdx];
+            float instTMax = curTMax;
+            Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax);
+            if (inst.ChildTree.IntersectRaw(in instRay, instTMax, ref outHit, ref outGenericSi))
+            {
+                CHECK_LT((double)outHit.THit, 1.001 * instTMax);
+                curTMax = outHit.THit;
+                hit = true;
+                if (outHit.InstIndex < 0)
+                {
+                    outHit.InstIndex = instIdx;
+                    hasInstHit = true;
+                    bestHitKind = HIT_GENERIC; // sentinel so non-empty
+                }
+                else
+                {
+                    MaterializeNestedInstanceHit(in inst, ray.time, ray.medium, ref outHit, ref outGenericSi);
+                    hasInstHit = false;
+                    bestHitKind = HIT_GENERIC;
+                }
+            }
+        }
+        return hit;
+    }
+
+    // Stackless closest-hit traversal when the 8-wide root has only leaf children
+    // (eliminates the 224-entry traversal stack and interior loop while preserving exact closest-first order & ties).
+    [SkipLocalsInit]
+    private bool IntersectRootLeafOnly<TSlab>(in Ray ray, float tMax, float invX, float invY, float invZ,
+                                              ref RawHit outHit, ref ShapeIntersection outGenericSi)
+        where TSlab : struct
+    {
+        float rayOx = ray.o.x, rayOy = ray.o.y, rayOz = ray.o.z;
+        nint qxNear = invX < 0f ? 24 : 0, qxFar = 24 - qxNear;
+        nint qyNear = invY < 0f ? 32 : 8, qyFar = 40 - qyNear;
+        nint qzNear = invZ < 0f ? 40 : 16, qzFar = 56 - qzNear;
+
+        Vector256<float> vZero = Vector256<float>.Zero;
+        Vector256<float> vInf = Vector256.Create(float.PositiveInfinity);
+        Vector256<float> vPad = Vector256.Create(1f + 2f * Gamma(3));
+        float curTMax = tMax;
+        float slabTMax = float.IsPositiveInfinity(tMax) ? float.PositiveInfinity : NextFloatUp(tMax);
+        Vector256<float> vSlabTMax = Vector256.Create(slabTMax);
+
+        BVHAggregate.bvhNodesVisited.Add(1);
+        MBVH8Node* node = mbvhNodes;
+        byte* qBase = node->QMinX;
+
+        Vector256<float> tMinV;
+        uint hitMask;
+        if (typeof(TSlab) == typeof(FastSlab))
+        {
+            Vector256<float> vTOrgX = Vector256.Create((node->Origin[0] - rayOx) * invX);
+            Vector256<float> vTSclX = Vector256.Create(node->Scale[0] * invX);
+            Vector256<float> vTOrgY = Vector256.Create((node->Origin[1] - rayOy) * invY);
+            Vector256<float> vTSclY = Vector256.Create(node->Scale[1] * invY);
+            Vector256<float> vTOrgZ = Vector256.Create((node->Origin[2] - rayOz) * invZ);
+            Vector256<float> vTSclZ = Vector256.Create(node->Scale[2] * invZ);
+            Vector256<float> t0x = Fma.MultiplyAdd(LoadQ8(qBase + qxNear), vTSclX, vTOrgX);
+            Vector256<float> t1x = Fma.MultiplyAdd(LoadQ8(qBase + qxFar), vTSclX, vTOrgX);
+            Vector256<float> t0y = Fma.MultiplyAdd(LoadQ8(qBase + qyNear), vTSclY, vTOrgY);
+            Vector256<float> t1y = Fma.MultiplyAdd(LoadQ8(qBase + qyFar), vTSclY, vTOrgY);
+            Vector256<float> t0z = Fma.MultiplyAdd(LoadQ8(qBase + qzNear), vTSclZ, vTOrgZ);
+            Vector256<float> t1z = Fma.MultiplyAdd(LoadQ8(qBase + qzFar), vTSclZ, vTOrgZ);
+
+            tMinV = Avx.Max(t0z, Avx.Max(t0y, Avx.Max(t0x, vZero)));
+            Vector256<float> tMaxV = Avx.Multiply(Avx.Min(t1z, Avx.Min(t1y, Avx.Min(t1x, vInf))), vPad);
+            Vector256<float> hitV = Avx.And(
+                Avx.Compare(tMinV, tMaxV, FloatComparisonMode.OrderedLessThanOrEqualNonSignaling),
+                Avx.Compare(tMinV, vSlabTMax, FloatComparisonMode.OrderedLessThanNonSignaling));
+            hitMask = (uint)Avx.MoveMask(hitV) & node->ValidMask;
+        }
+        else
+        {
+            hitMask = TestNodeSlowSlab(node, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
+                                       rayOx, rayOy, rayOz, invX, invY, invZ,
+                                       vZero, vInf, vPad, vSlabTMax, out tMinV);
+        }
+
+        if (hitMask == 0)
+        {
+            GC.KeepAlive(this);
+            return false;
+        }
+
+        Unsafe.SkipInit(out RayTriPrecomp triPrecomp);
+        if (hasTri8)
+            triPrecomp = MakeRayTriPrecomp(in ray);
+        Unsafe.SkipInit(out CurveRayPrecomp curvePrecomp);
+        bool curvePrecompReady = false;
+        float* triScratch = stackalloc float[5 * 8];
+
+        byte bestHitKind = HIT_NONE;
+        Unsafe.SkipInit(out TriangleIntersection bestTriTi);
+        int bestTriBlockIdx = -1;
+        int bestTriLane = -1;
+        long bestAlphaLaneIdx = -1;
+        Unsafe.SkipInit(out HotCurveHit bestCurveHit);
+        Unsafe.SkipInit(out BilinearIntersection bestBlpIsect);
+        int bestQuadIdx = -1;
+        Unsafe.SkipInit(out PrimRef bestMixedRef);
+        bool hasInstHit = false;
+
+        int i0 = BitOperations.TrailingZeroCount(hitMask);
+        hitMask &= hitMask - 1;
+        if (hitMask == 0)
+        {
+            IntersectSingleLeafClosest(node->Child[i0], node->ChildType[i0], in ray, in triPrecomp,
+                                       ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                       ref curTMax, ref slabTMax, ref bestHitKind,
+                                       ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
+                                       ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                       ref outHit, ref outGenericSi, ref hasInstHit);
+        }
+        else
+        {
+            float* tMins = stackalloc float[8];
+            Avx.Store(tMins, tMinV);
+            int i1 = BitOperations.TrailingZeroCount(hitMask);
+            hitMask &= hitMask - 1;
+            if (hitMask == 0)
+            {
+                float tm0 = tMins[i0], tm1 = tMins[i1];
+                int firstChild, secondChild;
+                float secondTMin;
+                if (tm0 <= tm1)
+                {
+                    firstChild = i0;
+                    secondChild = i1;
+                    secondTMin = tm1;
+                }
+                else
+                {
+                    firstChild = i1;
+                    secondChild = i0;
+                    secondTMin = tm0;
+                }
+                IntersectSingleLeafClosest(node->Child[firstChild], node->ChildType[firstChild], in ray, in triPrecomp,
+                                           ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                           ref curTMax, ref slabTMax, ref bestHitKind,
+                                           ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
+                                           ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                           ref outHit, ref outGenericSi, ref hasInstHit);
+                if (secondTMin < slabTMax)
+                {
+                    IntersectSingleLeafClosest(node->Child[secondChild], node->ChildType[secondChild], in ray, in triPrecomp,
+                                               ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                               ref curTMax, ref slabTMax, ref bestHitKind,
+                                               ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
+                                               ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                               ref outHit, ref outGenericSi, ref hasInstHit);
+                }
+            }
+            else
+            {
+                StackItem* smallStack = stackalloc StackItem[8];
+                int sp = 0;
+                smallStack[sp++] = new StackItem { Index = node->Child[i0], Type = node->ChildType[i0], TMin = tMins[i0] };
+                smallStack[sp++] = new StackItem { Index = node->Child[i1], Type = node->ChildType[i1], TMin = tMins[i1] };
+                while (hitMask != 0)
+                {
+                    int ii = BitOperations.TrailingZeroCount(hitMask);
+                    hitMask &= hitMask - 1;
+                    smallStack[sp++] = new StackItem { Index = node->Child[ii], Type = node->ChildType[ii], TMin = tMins[ii] };
+                }
+                for (int a = 1; a < sp; ++a)
+                {
+                    StackItem key = smallStack[a];
+                    int b = a - 1;
+                    while (b >= 0 && smallStack[b].TMin < key.TMin)
+                    {
+                        smallStack[b + 1] = smallStack[b];
+                        --b;
+                    }
+                    smallStack[b + 1] = key;
+                }
+                while (sp > 0)
+                {
+                    StackItem next = smallStack[--sp];
+                    if (next.TMin >= slabTMax)
+                        break;
+                    IntersectSingleLeafClosest(next.Index, next.Type, in ray, in triPrecomp,
+                                               ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                               ref curTMax, ref slabTMax, ref bestHitKind,
+                                               ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
+                                               ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                               ref outHit, ref outGenericSi, ref hasInstHit);
+                }
+            }
+        }
+
+        GC.KeepAlive(this);
+        if (bestHitKind == HIT_NONE)
+            return false;
+        if (hasInstHit)
+            return true;
+
+        WriteRawHitWinner(bestHitKind, curTMax, in ray, in bestTriTi, bestTriBlockIdx, bestTriLane,
+                          bestAlphaLaneIdx, in bestCurveHit, in bestBlpIsect, bestQuadIdx, bestMixedRef, ref outHit);
+        return true;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void IntersectSingleLeafClosest(int curIdx, byte curType, in Ray ray, in RayTriPrecomp triPrecomp,
+                                            ref CurveRayPrecomp curvePrecomp, ref bool curvePrecompReady,
+                                            float* triScratch, ref float curTMax, ref float slabTMax,
+                                            ref byte bestHitKind, ref TriangleIntersection bestTriTi,
+                                            ref int bestTriBlockIdx, ref int bestTriLane, ref long bestAlphaLaneIdx,
+                                            ref HotCurveHit bestCurveHit, ref BilinearIntersection bestBlpIsect,
+                                            ref int bestQuadIdx, ref PrimRef bestMixedRef,
+                                            ref RawHit outHit, ref ShapeIntersection outGenericSi, ref bool hasInstHit)
+    {
+        byte curTag = (byte)(curType & 0x0F);
+        if (curTag == TAG_TRI8_SINGLE)
+        {
+            int lane = -1;
+            if (IntersectTri8Closest(tri8Verts + (nint)curIdx, curType >> 4, in ray, in triPrecomp, triScratch,
+                                     ref curTMax, ref bestTriTi, ref lane))
+            {
+                slabTMax = NextFloatUp(curTMax);
+                bestTriBlockIdx = curIdx;
+                bestTriLane = lane;
+                bestHitKind = HIT_TRI;
+                hasInstHit = false;
+            }
+        }
+        else if (curTag == TAG_TRI8_MULTI)
+        {
+            if (IntersectTri8MultiClosest(tri8Verts, tri8MultiLeaves[curIdx], in ray, in triPrecomp, triScratch,
+                                          ref curTMax, ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane))
+            {
+                slabTMax = NextFloatUp(curTMax);
+                bestHitKind = HIT_TRI;
+                hasInstHit = false;
+            }
+        }
+        else if (curTag == TAG_GENERIC_LEAF)
+        {
+            HotRangeLeaf gl = genericLeaves[curIdx];
+            for (int i = 0; i < gl.Count; ++i)
+            {
+                PrimRef pr = genericPrimRefs[(nint)(gl.First + i)];
+                if (IntersectMixedPrimClosest(pr, in ray, ref curTMax, ref bestHitKind,
+                                              ref bestTriTi, ref bestBlpIsect, ref bestCurveHit, ref bestMixedRef,
+                                              ref outHit, ref outGenericSi, ref hasInstHit))
+                {
+                    slabTMax = NextFloatUp(curTMax);
+                }
+            }
+        }
+        else if (curTag == TAG_TRI8_ALPHA_SINGLE)
+        {
+            int lane = -1;
+            if (IntersectTri8AlphaClosest(tri8AlphaVerts + (nint)curIdx, tri8AlphaLanes + ((nint)curIdx << 3),
+                                          curType >> 4, in ray, in triPrecomp, triScratch,
+                                          ref curTMax, ref bestTriTi, ref lane))
+            {
+                slabTMax = NextFloatUp(curTMax);
+                bestAlphaLaneIdx = ((long)curIdx << 3) + lane;
+                bestHitKind = HIT_TRI_ALPHA;
+                hasInstHit = false;
+            }
+        }
+        else if (curTag == TAG_TRI8_ALPHA_MULTI)
+        {
+            if (IntersectTri8AlphaMultiClosest(curIdx, in ray, in triPrecomp, triScratch,
+                                               ref curTMax, ref bestTriTi, ref bestAlphaLaneIdx))
+            {
+                slabTMax = NextFloatUp(curTMax);
+                bestHitKind = HIT_TRI_ALPHA;
+                hasInstHit = false;
+            }
+        }
+        else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
+        {
+            if (!curvePrecompReady)
+            {
+                curvePrecomp = MakeCurveRayPrecomp(in ray);
+                curvePrecompReady = true;
+            }
+            int first = curIdx;
+            int cnt = curTag == TAG_CURVE_SINGLE ? (curType >> 4) : 0;
+            if (cnt == 0)
+            {
+                HotRangeLeaf rl = hotCurveMultiLeaves[curIdx];
+                first = rl.First;
+                cnt = rl.Count;
+            }
+            HotCurve* hcPtr = hotCurves + (nint)first;
+            for (int i = 0; i < cnt; ++i)
+            {
+                if (i + 1 < cnt)
+                    Sse.Prefetch0(hcPtr + i + 1);
+                if (IntersectHotCurveClosest(hcPtr + i, in curvePrecomp, ref curTMax, ref bestCurveHit))
+                {
+                    slabTMax = NextFloatUp(curTMax);
+                    bestHitKind = HIT_CURVE;
+                    hasInstHit = false;
+                }
+            }
+        }
+        else if (curTag == TAG_QUAD_SINGLE || curTag == TAG_QUAD_MULTI)
+        {
+            if (IntersectQuadLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestBlpIsect, ref bestQuadIdx))
+            {
+                slabTMax = NextFloatUp(curTMax);
+                bestHitKind = HIT_QUAD;
+                hasInstHit = false;
+            }
+        }
+        else if (curTag == TAG_INSTANCE_SINGLE || curTag == TAG_INSTANCE_MULTI)
+        {
+            if (IntersectInstanceLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestHitKind,
+                                             ref outHit, ref outGenericSi, ref hasInstHit))
+            {
+                slabTMax = NextFloatUp(curTMax);
+            }
+        }
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteRawHitWinner(byte bestHitKind, float curTMax, in Ray ray,
+                                          in TriangleIntersection bestTriTi, int bestTriBlockIdx, int bestTriLane,
+                                          long bestAlphaLaneIdx, in HotCurveHit bestCurveHit,
+                                          in BilinearIntersection bestBlpIsect, int bestQuadIdx, PrimRef bestMixedRef,
+                                          ref RawHit outHit)
+    {
+        outHit.HitKind = bestHitKind;
+        outHit.THit = curTMax;
+        outHit.InstIndex = -1;
+        outHit.LocalOrigin = ray.o;
+        outHit.LocalDir = ray.d;
+        switch (bestHitKind)
+        {
+            case HIT_TRI:
+                outHit.BestTriTi = bestTriTi;
+                outHit.BestTriBlockIdx = bestTriBlockIdx;
+                outHit.BestTriLane = bestTriLane;
+                break;
+            case HIT_TRI_ALPHA:
+                outHit.BestTriTi = bestTriTi;
+                outHit.BestAlphaLaneIdx = bestAlphaLaneIdx;
+                break;
+            case HIT_CURVE:
+                outHit.BestCurveHit = bestCurveHit;
+                break;
+            case HIT_QUAD:
+                outHit.BestBlpIsect = bestBlpIsect;
+                outHit.BestQuadIdx = bestQuadIdx;
+                break;
+            case HIT_MIXED_TRI:
+                outHit.BestTriTi = bestTriTi;
+                outHit.BestMixedRef = bestMixedRef;
+                break;
+            case HIT_MIXED_QUAD:
+                outHit.BestBlpIsect = bestBlpIsect;
+                outHit.BestMixedRef = bestMixedRef;
+                break;
+            case HIT_MIXED_CURVE:
+                outHit.BestCurveHit = bestCurveHit;
+                outHit.BestMixedRef = bestMixedRef;
+                break;
+        }
+    }
+
+    [SkipLocalsInit]
     private bool IntersectRawCore<TSlab>(in Ray ray, float tMax, float invX, float invY, float invZ,
                                          ref RawHit outHit, ref ShapeIntersection outGenericSi)
         where TSlab : struct
@@ -5243,22 +5734,13 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
                 else if (curTag == TAG_TRI8_ALPHA_MULTI)
                 {
-                    Tri8MultiLeaf ml = tri8AlphaMultiLeaves[curIdx];
-                    for (int b = 0; b < ml.NumBlocks; ++b)
+                    if (IntersectTri8AlphaMultiClosest(curIdx, in ray, in triPrecomp, triScratch,
+                                                       ref curTMax, ref bestTriTi, ref bestAlphaLaneIdx))
                     {
-                        int blkIdx = ml.FirstBlock + b;
-                        int cnt = (b + 1 == ml.NumBlocks) ? ml.LastBlockCount : 8;
-                        int lane = -1;
-                        if (IntersectTri8AlphaClosest(tri8AlphaVerts + (nint)blkIdx, tri8AlphaLanes + ((nint)blkIdx << 3),
-                                                      cnt, in ray, in triPrecomp, triScratch,
-                                                      ref curTMax, ref bestTriTi, ref lane))
-                        {
-                            slabTMax = NextFloatUp(curTMax);
-                            vSlabTMax = Vector256.Create(slabTMax);
-                            bestAlphaLaneIdx = ((long)blkIdx << 3) + lane;
-                            bestHitKind = HIT_TRI_ALPHA;
-                            hasInstHit = false;
-                        }
+                        slabTMax = NextFloatUp(curTMax);
+                        vSlabTMax = Vector256.Create(slabTMax);
+                        bestHitKind = HIT_TRI_ALPHA;
+                        hasInstHit = false;
                     }
                 }
                 else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
@@ -5292,71 +5774,21 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
                 else if (curTag == TAG_QUAD_SINGLE || curTag == TAG_QUAD_MULTI)
                 {
-                    int first = curIdx;
-                    int cnt = curTag == TAG_QUAD_SINGLE ? (curType >> 4) : 0;
-                    if (cnt == 0)
+                    if (IntersectQuadLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestBlpIsect, ref bestQuadIdx))
                     {
-                        HotRangeLeaf rl = hotQuadMultiLeaves[curIdx];
-                        first = rl.First;
-                        cnt = rl.Count;
-                    }
-                    for (int i = 0; i < cnt; ++i)
-                    {
-                        HotQuad* q = hotQuads + (nint)(first + i);
-                        if (i + 1 < cnt)
-                            Sse.Prefetch0(q + 1);
-                        if (BilinearPatch.TryIntersectBilinearPatch(in ray, curTMax, q->P00, q->P10, q->P01, q->P11,
-                                                                    out BilinearIntersection bi))
-                        {
-                            curTMax = bi.t;
-                            slabTMax = NextFloatUp(curTMax);
-                            vSlabTMax = Vector256.Create(slabTMax);
-                            bestBlpIsect = bi;
-                            bestQuadIdx = first + i;
-                            bestHitKind = HIT_QUAD;
-                            hasInstHit = false;
-                        }
+                        slabTMax = NextFloatUp(curTMax);
+                        vSlabTMax = Vector256.Create(slabTMax);
+                        bestHitKind = HIT_QUAD;
+                        hasInstHit = false;
                     }
                 }
                 else if (curTag == TAG_INSTANCE_SINGLE || curTag == TAG_INSTANCE_MULTI)
                 {
-                    int first = curIdx;
-                    int cnt = curTag == TAG_INSTANCE_SINGLE ? (curType >> 4) : 0;
-                    if (cnt == 0)
+                    if (IntersectInstanceLeafClosest(curIdx, curType, curTag, in ray, ref curTMax, ref bestHitKind,
+                                                     ref outHit, ref outGenericSi, ref hasInstHit))
                     {
-                        HotRangeLeaf rl = hotInstMultiLeaves[curIdx];
-                        first = rl.First;
-                        cnt = rl.Count;
-                    }
-                    for (int i = 0; i < cnt; ++i)
-                    {
-                        ref readonly HotInstanceEntry inst = ref instances[hotInstIndices[first + i]];
-                        float instTMax = curTMax;
-                        Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax);
-                        if (inst.ChildTree.IntersectRaw(in instRay, instTMax, ref outHit, ref outGenericSi))
-                        {
-                            CHECK_LT((double)outHit.THit, 1.001 * instTMax);
-                            curTMax = outHit.THit;
-                            slabTMax = NextFloatUp(curTMax);
-                            vSlabTMax = Vector256.Create(slabTMax);
-                            if (outHit.InstTransform == null)
-                            {
-                                outHit.InstTransform = inst.RenderFromPrimitive;
-                                hasInstHit = true;
-                                bestHitKind = HIT_GENERIC; // sentinel so non-empty
-                            }
-                            else
-                            {
-                                if (outHit.HitKind != HIT_GENERIC)
-                                    outHit.HitTree!.MaterializeHit(in outHit, out outGenericSi);
-                                outGenericSi.intr = outHit.InstTransform.Apply(outGenericSi.intr);
-                                CHECK_GE(Dot(outGenericSi.intr.n, outGenericSi.intr.shading.n), 0f);
-                                outGenericSi.intr = inst.RenderFromPrimitive.Apply(outGenericSi.intr);
-                                CHECK_GE(Dot(outGenericSi.intr.n, outGenericSi.intr.shading.n), 0f);
-                                hasInstHit = false;
-                                bestHitKind = HIT_GENERIC;
-                            }
-                        }
+                        slabTMax = NextFloatUp(curTMax);
+                        vSlabTMax = Vector256.Create(slabTMax);
                     }
                 }
                 else if (curTag == TAG_GENERIC_LEAF)
@@ -5394,6 +5826,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
 
         BVHAggregate.bvhNodesVisited.Add(nodesVisited);
+        GC.KeepAlive(this);
 
         if (bestHitKind == HIT_NONE)
             return false;
@@ -5401,48 +5834,14 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         if (hasInstHit)
             return true;
 
-        outHit.HitKind = bestHitKind;
-        outHit.THit = curTMax;
-        outHit.HitTree = this;
-        outHit.LocalRay = ray;
-        outHit.InstTransform = null;
-        switch (bestHitKind)
-        {
-            case HIT_TRI:
-                outHit.BestTriTi = bestTriTi;
-                outHit.BestTriBlockIdx = bestTriBlockIdx;
-                outHit.BestTriLane = bestTriLane;
-                break;
-            case HIT_TRI_ALPHA:
-                outHit.BestTriTi = bestTriTi;
-                outHit.BestAlphaLaneIdx = bestAlphaLaneIdx;
-                break;
-            case HIT_CURVE:
-                outHit.BestCurveHit = bestCurveHit;
-                break;
-            case HIT_QUAD:
-                outHit.BestBlpIsect = bestBlpIsect;
-                outHit.BestQuadIdx = bestQuadIdx;
-                break;
-            case HIT_MIXED_TRI:
-                outHit.BestTriTi = bestTriTi;
-                outHit.BestMixedRef = bestMixedRef;
-                break;
-            case HIT_MIXED_QUAD:
-                outHit.BestBlpIsect = bestBlpIsect;
-                outHit.BestMixedRef = bestMixedRef;
-                break;
-            case HIT_MIXED_CURVE:
-                outHit.BestCurveHit = bestCurveHit;
-                outHit.BestMixedRef = bestMixedRef;
-                break;
-        }
+        WriteRawHitWinner(bestHitKind, curTMax, in ray, in bestTriTi, bestTriBlockIdx, bestTriLane,
+                          bestAlphaLaneIdx, in bestCurveHit, in bestBlpIsect, bestQuadIdx, bestMixedRef, ref outHit);
         return true;
     }
 
     // Handles a mixed-kind GenericLeaf entry without ever requiring managed Triangle/Quad/Curve objects
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private bool IntersectMixedPrimClosest(PrimRef pr, in Ray ray, ref float curTMax, ref byte bestHitKind,
                                            ref TriangleIntersection bestTriTi, ref BilinearIntersection bestBlpIsect,
                                            ref HotCurveHit bestCurveHit, ref PrimRef bestMixedRef,
@@ -5548,27 +5947,23 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
             case KIND_INSTANCE:
             {
-                ref readonly HotInstanceEntry inst = ref instances[pr.ElemIndex];
+                int instIdx = pr.ElemIndex;
+                ref readonly HotInstanceEntry inst = ref instances[instIdx];
                 float instTMax = curTMax;
                 Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax);
                 if (!inst.ChildTree.IntersectRaw(in instRay, instTMax, ref outHit, ref outGenericSi))
                     return false;
                 CHECK_LT((double)outHit.THit, 1.001 * instTMax);
                 curTMax = outHit.THit;
-                if (outHit.InstTransform == null)
+                if (outHit.InstIndex < 0)
                 {
-                    outHit.InstTransform = inst.RenderFromPrimitive;
+                    outHit.InstIndex = instIdx;
                     hasInstHit = true;
                     bestHitKind = HIT_GENERIC;
                 }
                 else
                 {
-                    if (outHit.HitKind != HIT_GENERIC)
-                        outHit.HitTree!.MaterializeHit(in outHit, out outGenericSi);
-                    outGenericSi.intr = outHit.InstTransform.Apply(outGenericSi.intr);
-                    CHECK_GE(Dot(outGenericSi.intr.n, outGenericSi.intr.shading.n), 0f);
-                    outGenericSi.intr = inst.RenderFromPrimitive.Apply(outGenericSi.intr);
-                    CHECK_GE(Dot(outGenericSi.intr.n, outGenericSi.intr.shading.n), 0f);
+                    MaterializeNestedInstanceHit(in inst, ray.time, ray.medium, ref outHit, ref outGenericSi);
                     hasInstHit = false;
                     bestHitKind = HIT_GENERIC;
                 }
@@ -5583,161 +5978,197 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     // ---- Deferred SurfaceInteraction Materialization (Called ONCE per winning ray hit) ----
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal void MaterializeHit(in RawHit hit, out ShapeIntersection si)
+    internal void MaterializeHit(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
+    {
+        if (hit.HitKind == HIT_TRI)
+        {
+            nint metaIdx = (nint)tri8BlockMetaBase[(nint)hit.BestTriBlockIdx] + hit.BestTriLane;
+            int batchIdx, elemIdx;
+            if (triMetaMode == 0)
+            {
+                batchIdx = 0;
+                elemIdx = (int)tri8TriIndices[metaIdx];
+            }
+            else if (triMetaMode == 1)
+            {
+                uint packed = tri8TriIndices[metaIdx];
+                batchIdx = (int)(packed >> 28);
+                elemIdx = (int)(packed & 0x0FFFFFFFu);
+            }
+            else
+            {
+                TriHitMeta hm = tri8HitMeta[metaIdx];
+                batchIdx = hm.BatchIdx;
+                elemIdx = hm.ElemIndex;
+            }
+            GC.KeepAlive(this);
+            TriMeshBatch b = opaqueTriBatches[batchIdx];
+            int triIdx = b.GetTriIndex(elemIdx);
+            si.tHit = hit.BestTriTi.t;
+            si.intr = Triangle.InteractionFromIntersection(
+                b.Mesh, triIdx, hit.BestTriTi, rayTime, -hit.LocalDir);
+            Light? areaLight = b.GetAreaLight(elemIdx);
+            if (b.HasMediumInterface)
+            {
+                MediumInterface? mi = b.MediumInterface;
+                si.intr.SetIntersectionProperties(b.Material, areaLight, in mi, rayMedium);
+            }
+            else
+            {
+                MediumInterface? noMi = null;
+                si.intr.SetIntersectionProperties(b.Material, areaLight, in noMi, rayMedium);
+            }
+            return;
+        }
+        MaterializeHitUncommon(in hit, rayTime, rayMedium, out si);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void MaterializeHitUncommon(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
     {
         switch (hit.HitKind)
         {
-            case HIT_TRI:
-            {
-                nint metaIdx = (nint)tri8BlockMetaBase[(nint)hit.BestTriBlockIdx] + hit.BestTriLane;
-                int batchIdx, elemIdx;
-                if (triMetaMode == 0)
-                {
-                    batchIdx = 0;
-                    elemIdx = (int)tri8TriIndices[metaIdx];
-                }
-                else if (triMetaMode == 1)
-                {
-                    uint packed = tri8TriIndices[metaIdx];
-                    batchIdx = (int)(packed >> 28);
-                    elemIdx = (int)(packed & 0x0FFFFFFFu);
-                }
-                else
-                {
-                    TriHitMeta hm = tri8HitMeta[metaIdx];
-                    batchIdx = hm.BatchIdx;
-                    elemIdx = hm.ElemIndex;
-                }
-                TriMeshBatch b = opaqueTriBatches[batchIdx];
-                int triIdx = b.GetTriIndex(elemIdx);
-                SurfaceInteraction intr = Triangle.InteractionFromIntersection(
-                    b.Mesh, triIdx, hit.BestTriTi, hit.LocalRay.time, -hit.LocalRay.d);
-                Light? areaLight = b.GetAreaLight(elemIdx);
-                if (b.HasMediumInterface)
-                {
-                    MediumInterface? mi = b.MediumInterface;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in mi, hit.LocalRay.medium);
-                }
-                else
-                {
-                    MediumInterface? noMi = null;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in noMi, hit.LocalRay.medium);
-                }
-                si = new ShapeIntersection(intr, hit.BestTriTi.t);
-                return;
-            }
-
-            case HIT_TRI_ALPHA:
-            {
-                Tri8AlphaLane lane = tri8AlphaLanes[(nint)hit.BestAlphaLaneIdx];
-                TriMeshBatch b = lane.BatchIdx >= 0 ? alphaTriBatches[lane.BatchIdx] : opaqueTriBatches[~lane.BatchIdx];
-                int triIdx = b.GetTriIndex(lane.ElemIndex);
-                SurfaceInteraction intr = Triangle.InteractionFromIntersection(
-                    b.Mesh, triIdx, hit.BestTriTi, hit.LocalRay.time, -hit.LocalRay.d);
-                Light? areaLight = b.GetAreaLight(lane.ElemIndex);
-                if (b.HasMediumInterface)
-                {
-                    MediumInterface? mi = b.MediumInterface;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in mi, hit.LocalRay.medium);
-                }
-                else
-                {
-                    MediumInterface? noMi = null;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in noMi, hit.LocalRay.medium);
-                }
-                si = new ShapeIntersection(intr, hit.BestTriTi.t);
-                return;
-            }
-
             case HIT_CURVE:
-            {
-                ref readonly HotCurveHit ch = ref hit.BestCurveHit;
-                HotCurveMeta cm = hotCurveMeta[(nint)ch.MetaIdx];
-                HotCurveParent cp = hotCurveParents[(nint)cm.ParentIdx];
-                CurveStyle style = curveStyles[cm.StyleIdx];
-
-                float u = Math.Clamp(Lerp(ch.SegS, cm.UMin, cm.UMax), cm.UMin, cm.UMax);
-                float ptCurveDist = MathF.Sqrt(ch.PtCurveDist2);
-                float edgeFunc = ch.Dpcdw.x * -ch.Pc.y + ch.Pc.x * ch.Dpcdw.y;
-                float v = (edgeFunc > 0f) ? 0.5f + ptCurveDist / ch.HitWidth : 0.5f - ptCurveDist / ch.HitWidth;
-
-                Span<Point3f> parentCp = [cp.Cp0, cp.Cp1, cp.Cp2, cp.Cp3];
-                EvaluateCubicBezier(parentCp, u, out Vector3f dpdu);
-                CHECK(new Vector3f(0, 0, 0) != dpdu);
-
-                Vector3f dpduPlane = new(Dot(ch.Ex, dpdu), Dot(ch.Ey, dpdu), Dot(ch.Ez, dpdu));
-                Vector3f dpdvPlane = Normalize(new Vector3f(-dpduPlane.y, dpduPlane.x, 0f)) * ch.HitWidth;
-                if (style.Type == CurveType.Cylinder)
-                {
-                    float rad = Radians(Lerp(v, -90f, 90f));
-                    Vector3f axis = Normalize(dpduPlane);
-                    dpdvPlane = dpdvPlane * MathF.Cos(rad) + Cross(axis, dpdvPlane) * MathF.Sin(rad);
-                }
-                Vector3f dpdv = ch.Ex * dpdvPlane.x + ch.Ey * dpdvPlane.y + ch.Ez * dpdvPlane.z;
-
-                Point3f pHit = hit.LocalRay.At(ch.THit);
-                Vector3f pError = new(ch.HitWidth, ch.HitWidth, ch.HitWidth);
-                if (!style.IsIdentityTransform)
-                    pError += Gamma(3) * Abs(new Vector3f(pHit));
-                Point3fi pi = new(pHit, pError);
-                SurfaceInteraction intr = new(pi, new Point2f(u, v), -ch.Ez, dpdu, dpdv,
-                                              new Normal3f(), new Normal3f(), hit.LocalRay.time,
-                                              style.ReverseOrientation);
-                if (style.HasMediumInterface)
-                {
-                    MediumInterface? mi = style.MediumInterface;
-                    intr.SetIntersectionProperties(style.Material, null, in mi, hit.LocalRay.medium);
-                }
-                else
-                {
-                    MediumInterface? noMi = null;
-                    intr.SetIntersectionProperties(style.Material, null, in noMi, hit.LocalRay.medium);
-                }
-                si = new ShapeIntersection(intr, ch.THit);
+                MaterializeCurveHit(in hit, rayTime, rayMedium, out si);
                 return;
-            }
-
+            case HIT_TRI_ALPHA:
+                MaterializeTriAlphaHit(in hit, rayTime, rayMedium, out si);
+                return;
             case HIT_QUAD:
-            {
-                HotQuad* q = hotQuads + (nint)hit.BestQuadIdx;
-                QuadMeshBatch b = quadBatches[q->BatchIdx];
-                SurfaceInteraction intr = BilinearPatch.InteractionFromIntersection(
-                    b.Mesh, q->BlpIndex, hit.BestBlpIsect.uv, hit.LocalRay.time, -hit.LocalRay.d);
-                Light? areaLight = b.GetAreaLight(q->ElemIndex);
-                if (b.HasMediumInterface)
-                {
-                    MediumInterface? mi = b.MediumInterface;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in mi, hit.LocalRay.medium);
-                }
-                else
-                {
-                    MediumInterface? noMi = null;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in noMi, hit.LocalRay.medium);
-                }
-                si = new ShapeIntersection(intr, hit.BestBlpIsect.t);
+                MaterializeQuadHit(in hit, rayTime, rayMedium, out si);
                 return;
-            }
+            default:
+                MaterializeMixedHit(in hit, rayTime, rayMedium, out si);
+                return;
+        }
+    }
 
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void MaterializeTriAlphaHit(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
+    {
+        Tri8AlphaLane lane = tri8AlphaLanes[(nint)hit.BestAlphaLaneIdx];
+        GC.KeepAlive(this);
+        TriMeshBatch b = lane.BatchIdx >= 0 ? alphaTriBatches[lane.BatchIdx] : opaqueTriBatches[~lane.BatchIdx];
+        int triIdx = b.GetTriIndex(lane.ElemIndex);
+        si.tHit = hit.BestTriTi.t;
+        si.intr = Triangle.InteractionFromIntersection(
+            b.Mesh, triIdx, hit.BestTriTi, rayTime, -hit.LocalDir);
+        Light? areaLight = b.GetAreaLight(lane.ElemIndex);
+        if (b.HasMediumInterface)
+        {
+            MediumInterface? mi = b.MediumInterface;
+            si.intr.SetIntersectionProperties(b.Material, areaLight, in mi, rayMedium);
+        }
+        else
+        {
+            MediumInterface? noMi = null;
+            si.intr.SetIntersectionProperties(b.Material, areaLight, in noMi, rayMedium);
+        }
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void MaterializeCurveHit(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
+    {
+        ref readonly HotCurveHit ch = ref hit.BestCurveHit;
+        HotCurveMeta cm = hotCurveMeta[(nint)ch.MetaIdx];
+        HotCurveParent cp = hotCurveParents[(nint)cm.ParentIdx];
+        GC.KeepAlive(this);
+        CurveStyle style = curveStyles[cm.StyleIdx];
+
+        float u = Math.Clamp(Lerp(ch.SegS, cm.UMin, cm.UMax), cm.UMin, cm.UMax);
+        float ptCurveDist = MathF.Sqrt(ch.PtCurveDist2);
+        float edgeFunc = ch.Dpcdw.x * -ch.Pc.y + ch.Pc.x * ch.Dpcdw.y;
+        float v = (edgeFunc > 0f) ? 0.5f + ptCurveDist / ch.HitWidth : 0.5f - ptCurveDist / ch.HitWidth;
+
+        Span<Point3f> parentCp = [cp.Cp0, cp.Cp1, cp.Cp2, cp.Cp3];
+        EvaluateCubicBezier(parentCp, u, out Vector3f dpdu);
+        CHECK(new Vector3f(0, 0, 0) != dpdu);
+
+        Vector3f dpduPlane = new(Dot(ch.Ex, dpdu), Dot(ch.Ey, dpdu), Dot(ch.Ez, dpdu));
+        Vector3f dpdvPlane = Normalize(new Vector3f(-dpduPlane.y, dpduPlane.x, 0f)) * ch.HitWidth;
+        if (style.Type == CurveType.Cylinder)
+        {
+            float rad = Radians(Lerp(v, -90f, 90f));
+            Vector3f axis = Normalize(dpduPlane);
+            dpdvPlane = dpdvPlane * MathF.Cos(rad) + Cross(axis, dpdvPlane) * MathF.Sin(rad);
+        }
+        Vector3f dpdv = ch.Ex * dpdvPlane.x + ch.Ey * dpdvPlane.y + ch.Ez * dpdvPlane.z;
+
+        Point3f pHit = hit.LocalOrigin + hit.LocalDir * ch.THit;
+        Vector3f pError = new(ch.HitWidth, ch.HitWidth, ch.HitWidth);
+        if (!style.IsIdentityTransform)
+            pError += Gamma(3) * Abs(new Vector3f(pHit));
+        Point3fi pi = new(pHit, pError);
+        si.tHit = ch.THit;
+        si.intr = new SurfaceInteraction(pi, new Point2f(u, v), -ch.Ez, dpdu, dpdv,
+                                         new Normal3f(), new Normal3f(), rayTime,
+                                         style.ReverseOrientation);
+        if (style.HasMediumInterface)
+        {
+            MediumInterface? mi = style.MediumInterface;
+            si.intr.SetIntersectionProperties(style.Material, null, in mi, rayMedium);
+        }
+        else
+        {
+            MediumInterface? noMi = null;
+            si.intr.SetIntersectionProperties(style.Material, null, in noMi, rayMedium);
+        }
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void MaterializeQuadHit(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
+    {
+        HotQuad* q = hotQuads + (nint)hit.BestQuadIdx;
+        int batchIdx = q->BatchIdx;
+        int blpIndex = q->BlpIndex;
+        int elemIndex = q->ElemIndex;
+        GC.KeepAlive(this);
+        QuadMeshBatch b = quadBatches[batchIdx];
+        si.tHit = hit.BestBlpIsect.t;
+        si.intr = BilinearPatch.InteractionFromIntersection(
+            b.Mesh, blpIndex, hit.BestBlpIsect.uv, rayTime, -hit.LocalDir);
+        Light? areaLight = b.GetAreaLight(elemIndex);
+        if (b.HasMediumInterface)
+        {
+            MediumInterface? mi = b.MediumInterface;
+            si.intr.SetIntersectionProperties(b.Material, areaLight, in mi, rayMedium);
+        }
+        else
+        {
+            MediumInterface? noMi = null;
+            si.intr.SetIntersectionProperties(b.Material, areaLight, in noMi, rayMedium);
+        }
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void MaterializeMixedHit(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
+    {
+        switch (hit.HitKind)
+        {
             case HIT_MIXED_TRI:
             {
                 PrimRef pr = hit.BestMixedRef;
                 TriMeshBatch b = pr.Kind() == KIND_TRI ? opaqueTriBatches[pr.SrcIdx()] : alphaTriBatches[pr.SrcIdx()];
                 int triIdx = b.GetTriIndex(pr.ElemIndex);
-                SurfaceInteraction intr = Triangle.InteractionFromIntersection(
-                    b.Mesh, triIdx, hit.BestTriTi, hit.LocalRay.time, -hit.LocalRay.d);
+                si.tHit = hit.BestTriTi.t;
+                si.intr = Triangle.InteractionFromIntersection(
+                    b.Mesh, triIdx, hit.BestTriTi, rayTime, -hit.LocalDir);
                 Light? areaLight = b.GetAreaLight(pr.ElemIndex);
                 if (b.HasMediumInterface)
                 {
                     MediumInterface? mi = b.MediumInterface;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in mi, hit.LocalRay.medium);
+                    si.intr.SetIntersectionProperties(b.Material, areaLight, in mi, rayMedium);
                 }
                 else
                 {
                     MediumInterface? noMi = null;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in noMi, hit.LocalRay.medium);
+                    si.intr.SetIntersectionProperties(b.Material, areaLight, in noMi, rayMedium);
                 }
-                si = new ShapeIntersection(intr, hit.BestTriTi.t);
                 return;
             }
 
@@ -5746,20 +6177,20 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 PrimRef pr = hit.BestMixedRef;
                 QuadMeshBatch b = quadBatches[pr.SrcIdx()];
                 int blpIdx = b.GetBlpIndex(pr.ElemIndex);
-                SurfaceInteraction intr = BilinearPatch.InteractionFromIntersection(
-                    b.Mesh, blpIdx, hit.BestBlpIsect.uv, hit.LocalRay.time, -hit.LocalRay.d);
+                si.tHit = hit.BestBlpIsect.t;
+                si.intr = BilinearPatch.InteractionFromIntersection(
+                    b.Mesh, blpIdx, hit.BestBlpIsect.uv, rayTime, -hit.LocalDir);
                 Light? areaLight = b.GetAreaLight(pr.ElemIndex);
                 if (b.HasMediumInterface)
                 {
                     MediumInterface? mi = b.MediumInterface;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in mi, hit.LocalRay.medium);
+                    si.intr.SetIntersectionProperties(b.Material, areaLight, in mi, rayMedium);
                 }
                 else
                 {
                     MediumInterface? noMi = null;
-                    intr.SetIntersectionProperties(b.Material, areaLight, in noMi, hit.LocalRay.medium);
+                    si.intr.SetIntersectionProperties(b.Material, areaLight, in noMi, rayMedium);
                 }
-                si = new ShapeIntersection(intr, hit.BestBlpIsect.t);
                 return;
             }
 
@@ -5791,25 +6222,25 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
                 Vector3f dpdv = ch.Ex * dpdvPlane.x + ch.Ey * dpdvPlane.y + ch.Ez * dpdvPlane.z;
 
-                Point3f pHit = hit.LocalRay.At(ch.THit);
+                Point3f pHit = hit.LocalOrigin + hit.LocalDir * ch.THit;
                 Vector3f pError = new(ch.HitWidth, ch.HitWidth, ch.HitWidth);
                 if (!style.IsIdentityTransform)
                     pError += Gamma(3) * Abs(new Vector3f(pHit));
                 Point3fi pi = new(pHit, pError);
-                SurfaceInteraction intr = new(pi, new Point2f(u, v), -ch.Ez, dpdu, dpdv,
-                                              new Normal3f(), new Normal3f(), hit.LocalRay.time,
-                                              style.ReverseOrientation);
+                si.tHit = ch.THit;
+                si.intr = new SurfaceInteraction(pi, new Point2f(u, v), -ch.Ez, dpdu, dpdv,
+                                                 new Normal3f(), new Normal3f(), rayTime,
+                                                 style.ReverseOrientation);
                 if (style.HasMediumInterface)
                 {
                     MediumInterface? mi = style.MediumInterface;
-                    intr.SetIntersectionProperties(style.Material, null, in mi, hit.LocalRay.medium);
+                    si.intr.SetIntersectionProperties(style.Material, null, in mi, rayMedium);
                 }
                 else
                 {
                     MediumInterface? noMi = null;
-                    intr.SetIntersectionProperties(style.Material, null, in noMi, hit.LocalRay.medium);
+                    si.intr.SetIntersectionProperties(style.Material, null, in noMi, rayMedium);
                 }
-                si = new ShapeIntersection(intr, ch.THit);
                 return;
             }
 
@@ -5822,19 +6253,234 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     // ---- Unlocked Any-Hit Shadow Ray IntersectP (Zero SurfaceInteraction, Immediate Early Exit) ----
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IntersectP(in Ray ray, float tMax)
     {
         if (nNodes == 0 || !(tMax > 0f))
             return false;
         float invX = 1f / ray.d.x, invY = 1f / ray.d.y, invZ = 1f / ray.d.z;
-        if (MathF.Abs(invX) < 1e18f && MathF.Abs(invY) < 1e18f && MathF.Abs(invZ) < 1e18f)
+        bool fastSlab = MathF.Abs(invX) < 1e18f && MathF.Abs(invY) < 1e18f && MathF.Abs(invZ) < 1e18f;
+        if (rootIsLeafOnly)
+        {
+            return fastSlab
+                ? IntersectPRootLeafOnly<FastSlab>(in ray, tMax, invX, invY, invZ)
+                : IntersectPRootLeafOnly<SlowSlab>(in ray, tMax, invX, invY, invZ);
+        }
+        if (fastSlab)
             return IntersectPCore<FastSlab>(in ray, tMax, invX, invY, invZ);
         return IntersectPCore<SlowSlab>(in ray, tMax, invX, invY, invZ);
     }
 
+    // Stackless any-hit shadow traversal when the 8-wide root has only leaf children.
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private bool IntersectPRootLeafOnly<TSlab>(in Ray ray, float tMax, float invX, float invY, float invZ)
+        where TSlab : struct
+    {
+        float rayOx = ray.o.x, rayOy = ray.o.y, rayOz = ray.o.z;
+        nint qxNear = invX < 0f ? 24 : 0, qxFar = 24 - qxNear;
+        nint qyNear = invY < 0f ? 32 : 8, qyFar = 40 - qyNear;
+        nint qzNear = invZ < 0f ? 40 : 16, qzFar = 56 - qzNear;
+
+        Vector256<float> vZero = Vector256<float>.Zero;
+        Vector256<float> vInf = Vector256.Create(float.PositiveInfinity);
+        Vector256<float> vPad = Vector256.Create(1f + 2f * Gamma(3));
+        float slabTMax = float.IsPositiveInfinity(tMax) ? float.PositiveInfinity : NextFloatUp(tMax);
+        Vector256<float> vSlabTMax = Vector256.Create(slabTMax);
+
+        MBVH8Node* node = mbvhNodes;
+        byte* qBase = node->QMinX;
+        uint hitMask;
+        if (typeof(TSlab) == typeof(FastSlab))
+        {
+            Vector256<float> vTOrgX = Vector256.Create((node->Origin[0] - rayOx) * invX);
+            Vector256<float> vTSclX = Vector256.Create(node->Scale[0] * invX);
+            Vector256<float> vTOrgY = Vector256.Create((node->Origin[1] - rayOy) * invY);
+            Vector256<float> vTSclY = Vector256.Create(node->Scale[1] * invY);
+            Vector256<float> vTOrgZ = Vector256.Create((node->Origin[2] - rayOz) * invZ);
+            Vector256<float> vTSclZ = Vector256.Create(node->Scale[2] * invZ);
+            Vector256<float> t0x = Fma.MultiplyAdd(LoadQ8(qBase + qxNear), vTSclX, vTOrgX);
+            Vector256<float> t1x = Fma.MultiplyAdd(LoadQ8(qBase + qxFar), vTSclX, vTOrgX);
+            Vector256<float> t0y = Fma.MultiplyAdd(LoadQ8(qBase + qyNear), vTSclY, vTOrgY);
+            Vector256<float> t1y = Fma.MultiplyAdd(LoadQ8(qBase + qyFar), vTSclY, vTOrgY);
+            Vector256<float> t0z = Fma.MultiplyAdd(LoadQ8(qBase + qzNear), vTSclZ, vTOrgZ);
+            Vector256<float> t1z = Fma.MultiplyAdd(LoadQ8(qBase + qzFar), vTSclZ, vTOrgZ);
+
+            Vector256<float> tMinV = Avx.Max(t0z, Avx.Max(t0y, Avx.Max(t0x, vZero)));
+            Vector256<float> tMaxV = Avx.Multiply(Avx.Min(t1z, Avx.Min(t1y, Avx.Min(t1x, vInf))), vPad);
+            Vector256<float> hitV = Avx.And(
+                Avx.Compare(tMinV, tMaxV, FloatComparisonMode.OrderedLessThanOrEqualNonSignaling),
+                Avx.Compare(tMinV, vSlabTMax, FloatComparisonMode.OrderedLessThanNonSignaling));
+            hitMask = (uint)Avx.MoveMask(hitV) & node->ValidMask;
+        }
+        else
+        {
+            hitMask = TestNodeSlowSlab(node, qBase, qxNear, qxFar, qyNear, qyFar, qzNear, qzFar,
+                                       rayOx, rayOy, rayOz, invX, invY, invZ,
+                                       vZero, vInf, vPad, vSlabTMax, out _);
+        }
+
+        if (hitMask == 0)
+        {
+            GC.KeepAlive(this);
+            return false;
+        }
+
+        Unsafe.SkipInit(out RayTriPrecomp triPrecomp);
+        if (hasTri8)
+            triPrecomp = MakeRayTriPrecomp(in ray);
+        Unsafe.SkipInit(out CurveRayPrecomp curvePrecomp);
+        float curveZMax = 0f;
+        bool curvePrecompReady = false;
+
+        bool hit = false;
+        while (hitMask != 0)
+        {
+            int ii = BitOperations.TrailingZeroCount(hitMask);
+            hitMask &= hitMask - 1;
+            int curIdx = node->Child[ii];
+            byte curType = node->ChildType[ii];
+            byte curTag = (byte)(curType & 0x0F);
+
+            if (curTag == TAG_TRI8_SINGLE)
+            {
+                if (IntersectTri8Any(tri8Verts + (nint)curIdx, curType >> 4, in ray, in triPrecomp, tMax))
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            else if (curTag == TAG_TRI8_MULTI)
+            {
+                if (IntersectTri8MultiAny(tri8Verts, tri8MultiLeaves[curIdx], in ray, in triPrecomp, tMax))
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            else if (curTag == TAG_GENERIC_LEAF)
+            {
+                HotRangeLeaf gl = genericLeaves[curIdx];
+                for (int i = 0; i < gl.Count; ++i)
+                {
+                    if (IntersectMixedPrimAny(genericPrimRefs[(nint)(gl.First + i)], in ray, tMax))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit)
+                    break;
+            }
+            else if (curTag == TAG_TRI8_ALPHA_SINGLE)
+            {
+                if (IntersectTri8AlphaAny(tri8AlphaVerts + (nint)curIdx, tri8AlphaLanes + ((nint)curIdx << 3),
+                                          curType >> 4, in ray, in triPrecomp, tMax))
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            else if (curTag == TAG_TRI8_ALPHA_MULTI)
+            {
+                Tri8MultiLeaf ml = tri8AlphaMultiLeaves[curIdx];
+                for (int b = 0; b < ml.NumBlocks; ++b)
+                {
+                    int blkIdx = ml.FirstBlock + b;
+                    int cnt = (b + 1 == ml.NumBlocks) ? ml.LastBlockCount : 8;
+                    if (IntersectTri8AlphaAny(tri8AlphaVerts + (nint)blkIdx, tri8AlphaLanes + ((nint)blkIdx << 3),
+                                              cnt, in ray, in triPrecomp, tMax))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit)
+                    break;
+            }
+            else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
+            {
+                if (!curvePrecompReady)
+                {
+                    curvePrecomp = MakeCurveRayPrecomp(in ray);
+                    curveZMax = curvePrecomp.RayLen * tMax;
+                    curvePrecompReady = true;
+                }
+                int first = curIdx;
+                int cnt = curTag == TAG_CURVE_SINGLE ? (curType >> 4) : 0;
+                if (cnt == 0)
+                {
+                    HotRangeLeaf rl = hotCurveMultiLeaves[curIdx];
+                    first = rl.First;
+                    cnt = rl.Count;
+                }
+                HotCurve* hcPtr = hotCurves + (nint)first;
+                for (int i = 0; i < cnt; ++i)
+                {
+                    if (i + 1 < cnt)
+                        Sse.Prefetch0(hcPtr + i + 1);
+                    if (IntersectHotCurveAny(hcPtr + i, in curvePrecomp, curveZMax))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit)
+                    break;
+            }
+            else if (curTag == TAG_QUAD_SINGLE || curTag == TAG_QUAD_MULTI)
+            {
+                int first = curIdx;
+                int cnt = curTag == TAG_QUAD_SINGLE ? (curType >> 4) : 0;
+                if (cnt == 0)
+                {
+                    HotRangeLeaf rl = hotQuadMultiLeaves[curIdx];
+                    first = rl.First;
+                    cnt = rl.Count;
+                }
+                for (int i = 0; i < cnt; ++i)
+                {
+                    HotQuad* q = hotQuads + (nint)(first + i);
+                    if (i + 1 < cnt)
+                        Sse.Prefetch0(q + 1);
+                    if (BilinearPatch.TryIntersectBilinearPatch(in ray, tMax, q->P00, q->P10, q->P01, q->P11, out _))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit)
+                    break;
+            }
+            else if (curTag == TAG_INSTANCE_SINGLE || curTag == TAG_INSTANCE_MULTI)
+            {
+                int first = curIdx;
+                int cnt = curTag == TAG_INSTANCE_SINGLE ? (curType >> 4) : 0;
+                if (cnt == 0)
+                {
+                    HotRangeLeaf rl = hotInstMultiLeaves[curIdx];
+                    first = rl.First;
+                    cnt = rl.Count;
+                }
+                for (int i = 0; i < cnt; ++i)
+                {
+                    ref readonly HotInstanceEntry inst = ref instances[hotInstIndices[first + i]];
+                    float instTMax = tMax;
+                    Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax);
+                    if (inst.ChildTree.IntersectP(in instRay, instTMax))
+                    {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit)
+                    break;
+            }
+        }
+        GC.KeepAlive(this);
+        return hit;
+    }
+
+    [SkipLocalsInit]
     private bool IntersectPCore<TSlab>(in Ray ray, float tMax, float invX, float invY, float invZ)
         where TSlab : struct
     {
@@ -5953,18 +6599,18 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 if (curTag == TAG_TRI8_SINGLE)
                 {
                     if (IntersectTri8Any(tri8Verts + (nint)curIdx, curType >> 4, in ray, in triPrecomp, tMax))
-                        return true;
+                        goto Hit;
                 }
                 else if (curTag == TAG_TRI8_MULTI)
                 {
                     if (IntersectTri8MultiAny(tri8Verts, tri8MultiLeaves[curIdx], in ray, in triPrecomp, tMax))
-                        return true;
+                        goto Hit;
                 }
                 else if (curTag == TAG_TRI8_ALPHA_SINGLE)
                 {
                     if (IntersectTri8AlphaAny(tri8AlphaVerts + (nint)curIdx, tri8AlphaLanes + ((nint)curIdx << 3),
                                               curType >> 4, in ray, in triPrecomp, tMax))
-                        return true;
+                        goto Hit;
                 }
                 else if (curTag == TAG_TRI8_ALPHA_MULTI)
                 {
@@ -5975,7 +6621,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         int cnt = (b + 1 == ml.NumBlocks) ? ml.LastBlockCount : 8;
                         if (IntersectTri8AlphaAny(tri8AlphaVerts + (nint)blkIdx, tri8AlphaLanes + ((nint)blkIdx << 3),
                                                   cnt, in ray, in triPrecomp, tMax))
-                            return true;
+                            goto Hit;
                     }
                 }
                 else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
@@ -6000,7 +6646,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         if (i + 1 < cnt)
                             Sse.Prefetch0(hcPtr + i + 1);
                         if (IntersectHotCurveAny(hcPtr + i, in curvePrecomp, curveZMax))
-                            return true;
+                            goto Hit;
                     }
                 }
                 else if (curTag == TAG_QUAD_SINGLE || curTag == TAG_QUAD_MULTI)
@@ -6019,7 +6665,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         if (i + 1 < cnt)
                             Sse.Prefetch0(q + 1);
                         if (BilinearPatch.TryIntersectBilinearPatch(in ray, tMax, q->P00, q->P10, q->P01, q->P11, out _))
-                            return true;
+                            goto Hit;
                     }
                 }
                 else if (curTag == TAG_INSTANCE_SINGLE || curTag == TAG_INSTANCE_MULTI)
@@ -6038,7 +6684,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         float instTMax = tMax;
                         Ray instRay = inst.RenderFromPrimitive.ApplyInverse(in ray, ref instTMax);
                         if (inst.ChildTree.IntersectP(in instRay, instTMax))
-                            return true;
+                            goto Hit;
                     }
                 }
                 else if (curTag == TAG_GENERIC_LEAF)
@@ -6047,21 +6693,28 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     for (int i = 0; i < gl.Count; ++i)
                     {
                         if (IntersectMixedPrimAny(genericPrimRefs[(nint)(gl.First + i)], in ray, tMax))
-                            return true;
+                            goto Hit;
                     }
                 }
             }
 
             if (sp == 0)
+            {
+                GC.KeepAlive(this);
                 return false;
+            }
             --sp;
             curIdx = stackIdx[sp];
             curType = stackType[sp];
         }
+
+    Hit:
+        GC.KeepAlive(this);
+        return true;
     }
 
     [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private bool IntersectMixedPrimAny(PrimRef pr, in Ray ray, float tMax)
     {
         byte kind = pr.Kind();

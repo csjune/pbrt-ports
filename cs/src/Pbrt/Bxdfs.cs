@@ -46,6 +46,10 @@ public interface IBxDFCore
                               BxDFReflTransFlags sampleFlags = BxDFReflTransFlags.All);
     BSDFSample? Sample_f(Vector3f wo, Float uc, Point2f u, TransportMode mode = TransportMode.Radiance,
                          BxDFReflTransFlags sampleFlags = BxDFReflTransFlags.All);
+    bool TrySampleDirection(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                            BxDFReflTransFlags sampleFlags, out Vector3f wi, out bool isReflection);
+    bool TrySampleDirectionPdf(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                               BxDFReflTransFlags sampleFlags, out Vector3f wi, out Float pdf);
     Float PDF(Vector3f wo, Vector3f wi, TransportMode mode,
               BxDFReflTransFlags sampleFlags = BxDFReflTransFlags.All);
     void Regularize();
@@ -95,6 +99,40 @@ public struct DiffuseBxDFCore : IBxDFCore
         Float pdf = CosineHemispherePDF(AbsCosTheta(wi));
 
         return new BSDFSample(R * InvPi, wi, pdf, BxDFFlags.DiffuseReflection);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TrySampleDirection(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                            BxDFReflTransFlags sampleFlags, out Vector3f wi, out bool isReflection)
+    {
+        if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0 || !R.IsNonZero())
+        {
+            wi = default;
+            isReflection = false;
+            return false;
+        }
+        wi = SampleCosineHemisphere(u);
+        if (wo.z < 0)
+            wi.z *= -1;
+        isReflection = true;
+        return CosineHemispherePDF(AbsCosTheta(wi)) > 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TrySampleDirectionPdf(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                               BxDFReflTransFlags sampleFlags, out Vector3f wi, out Float pdf)
+    {
+        if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0 || !R.IsNonZero())
+        {
+            wi = default;
+            pdf = 0;
+            return false;
+        }
+        wi = SampleCosineHemisphere(u);
+        if (wo.z < 0)
+            wi.z *= -1;
+        pdf = CosineHemispherePDF(AbsCosTheta(wi));
+        return pdf > 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -271,12 +309,22 @@ public sealed class DiffuseTransmissionBxDF : BxDF
 public struct DielectricBxDFCore : IBxDFCore
 {
     internal readonly Float eta;
+    internal readonly Float invEta;
     internal TrowbridgeReitzDistribution mfDistrib;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DielectricBxDFCore(Float eta, TrowbridgeReitzDistribution mfDistrib)
     {
         this.eta = eta;
+        this.invEta = 1 / eta;
+        this.mfDistrib = mfDistrib;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal DielectricBxDFCore(Float eta, Float invEta, TrowbridgeReitzDistribution mfDistrib)
+    {
+        this.eta = eta;
+        this.invEta = invEta;
         this.mfDistrib = mfDistrib;
     }
 
@@ -288,154 +336,333 @@ public struct DielectricBxDFCore : IBxDFCore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Float ComputeFresnelAndSnell(Float cosTheta_i_clamped, Float etaEff, Float invEtaEff,
+                                                out bool tir, out Float cosTheta_t)
+    {
+        Float sin2Theta_i = 1 - Sqr(cosTheta_i_clamped);
+        Float sin2Theta_t = sin2Theta_i * Sqr(invEtaEff);
+        if (sin2Theta_t >= 1)
+        {
+            tir = true;
+            cosTheta_t = 0;
+            return 1f;
+        }
+        tir = false;
+        cosTheta_t = FMath.Sqrt(1 - sin2Theta_t);
+        Float ec = etaEff * cosTheta_i_clamped;
+        Float et = etaEff * cosTheta_t;
+        Float r_parl = (ec - cosTheta_t) / (ec + cosTheta_t);
+        Float r_perp = (cosTheta_i_clamped - et) / (cosTheta_i_clamped + et);
+        return (Sqr(r_parl) + Sqr(r_perp)) * (Float)0.5;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool ResolveSamplingProbs(Float R, Float T, BxDFReflTransFlags sampleFlags,
+                                             out Float probR, out Float probT)
+    {
+        if (sampleFlags == BxDFReflTransFlags.All)
+        {
+            probR = R;
+            probT = T;
+            return true;
+        }
+        if (sampleFlags == BxDFReflTransFlags.Reflection)
+        {
+            probR = 1;
+            probT = 0;
+            return R != 0;
+        }
+        if (sampleFlags == BxDFReflTransFlags.Transmission)
+        {
+            probR = 0;
+            probT = 1;
+            return T != 0;
+        }
+        probR = 0;
+        probT = 0;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly BSDFSample? Sample_f(Vector3f wo, Float uc, Point2f u, TransportMode mode = TransportMode.Radiance,
                                          BxDFReflTransFlags sampleFlags = BxDFReflTransFlags.All)
     {
         if (eta == 1 || mfDistrib.EffectivelySmooth())
+            return SampleSmooth(wo, uc, mode, sampleFlags);
+        return SampleRough(wo, uc, u, mode, sampleFlags);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private readonly BSDFSample? SampleSmooth(Vector3f wo, Float uc, TransportMode mode, BxDFReflTransFlags sampleFlags)
+    {
+        Float cosTheta_o = CosTheta(wo);
+        bool flipped = cosTheta_o < 0;
+        Float etaEff = flipped ? invEta : eta;
+        Float invEtaEff = flipped ? eta : invEta;
+        Float cosTheta_i_abs = flipped ? -cosTheta_o : cosTheta_o;
+        Float cosTheta_i_clamped = FMath.Min(cosTheta_i_abs, (Float)1);
+        Float R = ComputeFresnelAndSnell(cosTheta_i_clamped, etaEff, invEtaEff, out bool tir, out Float cosTheta_t);
+        Float T = 1 - R;
+        if (!ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT))
+            return null;
+
+        if (uc < probR)
         {
-            // Sample perfect specular dielectric BSDF (fused FrDielectric + Refract)
-            Float cosTheta_o = CosTheta(wo);
-            bool flipped = cosTheta_o < 0;
-            Float etaEff = flipped ? (1 / eta) : eta;
-            Float cosTheta_i_abs = flipped ? -cosTheta_o : cosTheta_o;
-            Float cosTheta_i_clamped = FMath.Min(cosTheta_i_abs, (Float)1);
-            Float sin2Theta_i = 1 - Sqr(cosTheta_i_clamped);
-            Float sin2Theta_t = sin2Theta_i / Sqr(etaEff);
-            bool tir = sin2Theta_t >= 1;
-            Float cosTheta_t = 0;
-            Float R;
-            if (tir)
-            {
-                R = 1f;
-            }
-            else
-            {
-                cosTheta_t = FMath.Sqrt(1 - sin2Theta_t);
-                Float r_parl = (etaEff * cosTheta_i_clamped - cosTheta_t) /
-                               (etaEff * cosTheta_i_clamped + cosTheta_t);
-                Float r_perp = (cosTheta_i_clamped - etaEff * cosTheta_t) /
-                               (cosTheta_i_clamped + etaEff * cosTheta_t);
-                R = (Sqr(r_parl) + Sqr(r_perp)) / 2;
-            }
-            Float T = 1 - R;
-            Float pr = R, pt = T;
-            if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0)
-                pr = 0;
-            if ((sampleFlags & BxDFReflTransFlags.Transmission) == 0)
-                pt = 0;
-            if (pr == 0 && pt == 0)
-                return null;
-
-            Float probR = pr / (pr + pt);
-            if (uc < probR)
-            {
-                // Sample perfect specular dielectric BRDF
-                Vector3f wi = new(-wo.x, -wo.y, wo.z);
-                SampledSpectrum fr = new(R / AbsCosTheta(wi));
-                return new BSDFSample(fr, wi, probR, BxDFFlags.SpecularReflection);
-            }
-            else
-            {
-                // Sample perfect specular dielectric BTDF using fused Snell terms
-                CHECK_RARE(BxdfRareChecks.DielectricSpecRefract, tir);
-                if (tir)
-                    return null;
-                Float etap = etaEff;
-                Float nz = flipped ? (Float)(-1) : (Float)1;
-                Float invEta = 1 / etaEff;
-                Vector3f wi = new(-wo.x * invEta, -wo.y * invEta,
-                                  -wo.z * invEta + (cosTheta_i_abs * invEta - cosTheta_t) * nz);
-
-                SampledSpectrum ft = new(T / AbsCosTheta(wi));
-                if (mode == TransportMode.Radiance)
-                    ft /= Sqr(etap);
-
-                return new BSDFSample(ft, wi, pt / (pr + pt), BxDFFlags.SpecularTransmission, etap);
-            }
+            Vector3f wi = new(-wo.x, -wo.y, wo.z);
+            SampledSpectrum fr = new(R / cosTheta_i_abs);
+            return new BSDFSample(fr, wi, probR, BxDFFlags.SpecularReflection);
         }
         else
         {
-            // Sample rough dielectric BSDF (fused FrDielectric + Refract, CSE D(wm)/Lambda(wo))
+            CHECK_RARE(BxdfRareChecks.DielectricSpecRefract, tir);
+            if (tir)
+                return null;
+            Float nz = flipped ? (Float)(-1) : (Float)1;
+            Vector3f wi = new(-wo.x * invEtaEff, -wo.y * invEtaEff,
+                              -wo.z * invEtaEff + (cosTheta_i_abs * invEtaEff - cosTheta_t) * nz);
+
+            Float ftScalar = T / AbsCosTheta(wi);
+            if (mode == TransportMode.Radiance)
+                ftScalar *= Sqr(invEtaEff);
+
+            return new BSDFSample(new SampledSpectrum(ftScalar), wi, probT, BxDFFlags.SpecularTransmission, etaEff);
+        }
+    }
+
+    private readonly BSDFSample? SampleRough(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                             BxDFReflTransFlags sampleFlags)
+    {
+        Vector3f wm = mfDistrib.Sample_wm(wo, u);
+        Float dotWoWm = Dot(wo, wm);
+        bool flipped = dotWoWm < 0;
+        Float etaEff = flipped ? invEta : eta;
+        Float invEtaEff = flipped ? eta : invEta;
+        Float cosTheta_i_abs = flipped ? -dotWoWm : dotWoWm;
+        Float cosTheta_i_clamped = FMath.Min(cosTheta_i_abs, (Float)1);
+        Float R = ComputeFresnelAndSnell(cosTheta_i_clamped, etaEff, invEtaEff, out bool tir, out Float cosTheta_t);
+        Float T = 1 - R;
+        if (!ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT))
+            return null;
+
+        if (uc < probR)
+        {
+            // Sample reflection at rough dielectric interface
+            Vector3f wi = -wo + 2 * dotWoWm * wm;
+            if (!SameHemisphere(wo, wi))
+                return null;
+            Float invAbsCosO = 1 / AbsCosTheta(wo);
+            Float D_wm = mfDistrib.D(wm);
+            Float lambda_wo = mfDistrib.LambdaWithInvAbsZ(wo, invAbsCosO);
+            Float G1_wo = 1 / (1 + lambda_wo);
+            Float invFourCosO = (Float)0.25 * invAbsCosO;
+            Float pdf = G1_wo * D_wm * invFourCosO * probR;
+
+            DCHECK(!IsNaN(pdf));
+            Float fScalar = (D_wm * R * invFourCosO) / ((1 + lambda_wo + mfDistrib.Lambda(wi)) * AbsCosTheta(wi));
+            return new BSDFSample(new SampledSpectrum(fScalar), wi, pdf, BxDFFlags.GlossyReflection);
+        }
+        else
+        {
+            // Sample transmission at rough dielectric interface using fused Snell terms
+            CHECK_RARE(BxdfRareChecks.DielectricRoughTir, tir);
+            if (tir)
+                return null;
+            Vector3f nf = flipped ? -wm : wm;
+            Vector3f wi = -wo * invEtaEff + (cosTheta_i_abs * invEtaEff - cosTheta_t) * nf;
+            if (SameHemisphere(wo, wi) || wi.z == 0)
+                return null;
+            Float dotWiWm = Dot(wi, wm);
+            Float denom = Sqr(dotWiWm + dotWoWm * invEtaEff);
+            Float invDenom = 1 / denom;
+            Float invAbsCosO = 1 / AbsCosTheta(wo);
+            Float dwm_dwi = FMath.Abs(dotWiWm) * invDenom;
+            Float D_wm = mfDistrib.D(wm);
+            Float lambda_wo = mfDistrib.LambdaWithInvAbsZ(wo, invAbsCosO);
+            Float G1_wo = 1 / (1 + lambda_wo);
+            Float pdf_wm = G1_wo * invAbsCosO * D_wm * cosTheta_i_abs;
+            Float pdf = pdf_wm * dwm_dwi * probT;
+
+            CHECK(!IsNaN(pdf));
+            Float G = 1 / (1 + lambda_wo + mfDistrib.Lambda(wi));
+            Float ftScalar = T * D_wm * G * FMath.Abs(dotWiWm * dotWoWm * invDenom * invAbsCosO / CosTheta(wi));
+            if (mode == TransportMode.Radiance)
+                ftScalar *= Sqr(invEtaEff);
+
+            return new BSDFSample(new SampledSpectrum(ftScalar), wi, pdf, BxDFFlags.GlossyTransmission, etaEff);
+        }
+    }
+
+    // Lightweight direction-only sampler for LayeredBxDFHelper.PDF (skips D, Lambda, G, and f evaluation).
+    public readonly bool TrySampleDirection(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                            BxDFReflTransFlags sampleFlags, out Vector3f wi, out bool isReflection)
+    {
+        if (eta == 1 || mfDistrib.EffectivelySmooth())
+        {
+            Float cosTheta_o = CosTheta(wo);
+            bool flipped = cosTheta_o < 0;
+            Float etaEff = flipped ? invEta : eta;
+            Float invEtaEff = flipped ? eta : invEta;
+            Float cosTheta_i_abs = flipped ? -cosTheta_o : cosTheta_o;
+            Float cosTheta_i_clamped = FMath.Min(cosTheta_i_abs, (Float)1);
+            Float R = ComputeFresnelAndSnell(cosTheta_i_clamped, etaEff, invEtaEff, out bool tir, out Float cosTheta_t);
+            Float T = 1 - R;
+            if (!ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT))
+            {
+                wi = default;
+                isReflection = false;
+                return false;
+            }
+            if (uc < probR)
+            {
+                isReflection = true;
+                wi = new(-wo.x, -wo.y, wo.z);
+                return R > 0 && probR > 0;
+            }
+            isReflection = false;
+            if (tir || T == 0 || probT == 0)
+            {
+                wi = default;
+                return false;
+            }
+            Float nz = flipped ? (Float)(-1) : (Float)1;
+            wi = new(-wo.x * invEtaEff, -wo.y * invEtaEff,
+                     -wo.z * invEtaEff + (cosTheta_i_abs * invEtaEff - cosTheta_t) * nz);
+            return true;
+        }
+        else
+        {
             Vector3f wm = mfDistrib.Sample_wm(wo, u);
             Float dotWoWm = Dot(wo, wm);
             bool flipped = dotWoWm < 0;
-            Float etaEff = flipped ? (1 / eta) : eta;
+            Float etaEff = flipped ? invEta : eta;
+            Float invEtaEff = flipped ? eta : invEta;
             Float cosTheta_i_abs = flipped ? -dotWoWm : dotWoWm;
             Float cosTheta_i_clamped = FMath.Min(cosTheta_i_abs, (Float)1);
-            Float sin2Theta_i = 1 - Sqr(cosTheta_i_clamped);
-            Float sin2Theta_t = sin2Theta_i / Sqr(etaEff);
-            bool tir = sin2Theta_t >= 1;
-            Float cosTheta_t = 0;
-            Float R;
-            if (tir)
-            {
-                R = 1f;
-            }
-            else
-            {
-                cosTheta_t = FMath.Sqrt(1 - sin2Theta_t);
-                Float r_parl = (etaEff * cosTheta_i_clamped - cosTheta_t) /
-                               (etaEff * cosTheta_i_clamped + cosTheta_t);
-                Float r_perp = (cosTheta_i_clamped - etaEff * cosTheta_t) /
-                               (cosTheta_i_clamped + etaEff * cosTheta_t);
-                R = (Sqr(r_parl) + Sqr(r_perp)) / 2;
-            }
+            Float R = ComputeFresnelAndSnell(cosTheta_i_clamped, etaEff, invEtaEff, out bool tir, out Float cosTheta_t);
             Float T = 1 - R;
-            Float pr = R, pt = T;
-            if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0)
-                pr = 0;
-            if ((sampleFlags & BxDFReflTransFlags.Transmission) == 0)
-                pt = 0;
-            if (pr == 0 && pt == 0)
-                return null;
-
-            Float probR = pr / (pr + pt);
+            if (!ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT))
+            {
+                wi = default;
+                isReflection = false;
+                return false;
+            }
             if (uc < probR)
             {
-                // Sample reflection at rough dielectric interface
-                Vector3f wi = -wo + 2 * dotWoWm * wm;
-                if (!SameHemisphere(wo, wi))
-                    return null;
-                Float D_wm = mfDistrib.D(wm);
-                Float lambda_wo = mfDistrib.Lambda(wo);
-                Float G1_wo = 1 / (1 + lambda_wo);
-                Float pdf = G1_wo * D_wm / (4 * AbsCosTheta(wo)) * probR;
-
-                DCHECK(!IsNaN(pdf));
-                Float G = 1 / (1 + lambda_wo + mfDistrib.Lambda(wi));
-                SampledSpectrum f = new(D_wm * G * R / (4 * CosTheta(wi) * CosTheta(wo)));
-                return new BSDFSample(f, wi, pdf, BxDFFlags.GlossyReflection);
+                isReflection = true;
+                wi = -wo + 2 * dotWoWm * wm;
+                if (!SameHemisphere(wo, wi) || R == 0 || probR == 0)
+                    return false;
+                return mfDistrib.HasNonZeroD(wm);
             }
-            else
+            isReflection = false;
+            if (tir || T == 0 || probT == 0)
             {
-                // Sample transmission at rough dielectric interface using fused Snell terms
-                CHECK_RARE(BxdfRareChecks.DielectricRoughTir, tir);
-                if (tir)
-                    return null;
-                Float etap = etaEff;
-                Vector3f nf = flipped ? -wm : wm;
-                Float invEta = 1 / etaEff;
-                Vector3f wi = -wo * invEta + (cosTheta_i_abs * invEta - cosTheta_t) * nf;
-                if (SameHemisphere(wo, wi) || wi.z == 0)
-                    return null;
-                Float dotWiWm = Dot(wi, wm);
-                Float denom = Sqr(dotWiWm + dotWoWm / etap);
-                Float dwm_dwi = FMath.Abs(dotWiWm) / denom;
-                Float D_wm = mfDistrib.D(wm);
-                Float lambda_wo = mfDistrib.Lambda(wo);
-                Float G1_wo = 1 / (1 + lambda_wo);
-                Float pdf_wm = G1_wo / AbsCosTheta(wo) * D_wm * cosTheta_i_abs;
-                Float pdf = pdf_wm * dwm_dwi * pt / (pr + pt);
-
-                CHECK(!IsNaN(pdf));
-                Float G = 1 / (1 + lambda_wo + mfDistrib.Lambda(wi));
-                SampledSpectrum ft = new(T * D_wm * G *
-                                         FMath.Abs(dotWiWm * dotWoWm / (CosTheta(wi) * CosTheta(wo) * denom)));
-                if (mode == TransportMode.Radiance)
-                    ft /= Sqr(etap);
-
-                return new BSDFSample(ft, wi, pdf, BxDFFlags.GlossyTransmission, etap);
+                wi = default;
+                return false;
             }
+            Vector3f nf = flipped ? -wm : wm;
+            wi = -wo * invEtaEff + (cosTheta_i_abs * invEtaEff - cosTheta_t) * nf;
+            if (SameHemisphere(wo, wi) || wi.z == 0)
+                return false;
+            return dotWoWm != 0 && Dot(wi, wm) != 0 && mfDistrib.HasNonZeroD(wm);
+        }
+    }
+
+    // Lightweight direction+PDF sampler for LayeredBxDFHelper.PDF (skips Lambda(wi), G, and f evaluation).
+    public readonly bool TrySampleDirectionPdf(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                               BxDFReflTransFlags sampleFlags, out Vector3f wi, out Float pdf)
+    {
+        if (eta == 1 || mfDistrib.EffectivelySmooth())
+        {
+            Float cosTheta_o = CosTheta(wo);
+            bool flipped = cosTheta_o < 0;
+            Float etaEff = flipped ? invEta : eta;
+            Float invEtaEff = flipped ? eta : invEta;
+            Float cosTheta_i_abs = flipped ? -cosTheta_o : cosTheta_o;
+            Float cosTheta_i_clamped = FMath.Min(cosTheta_i_abs, (Float)1);
+            Float R = ComputeFresnelAndSnell(cosTheta_i_clamped, etaEff, invEtaEff, out bool tir, out Float cosTheta_t);
+            Float T = 1 - R;
+            if (!ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT))
+            {
+                wi = default;
+                pdf = 0;
+                return false;
+            }
+            if (uc < probR)
+            {
+                wi = new(-wo.x, -wo.y, wo.z);
+                pdf = probR;
+                return R > 0 && pdf > 0;
+            }
+            if (tir || T == 0 || probT == 0)
+            {
+                wi = default;
+                pdf = 0;
+                return false;
+            }
+            Float nz = flipped ? (Float)(-1) : (Float)1;
+            wi = new(-wo.x * invEtaEff, -wo.y * invEtaEff,
+                     -wo.z * invEtaEff + (cosTheta_i_abs * invEtaEff - cosTheta_t) * nz);
+            pdf = probT;
+            return pdf > 0;
+        }
+        else
+        {
+            Vector3f wm = mfDistrib.Sample_wm(wo, u);
+            Float dotWoWm = Dot(wo, wm);
+            bool flipped = dotWoWm < 0;
+            Float etaEff = flipped ? invEta : eta;
+            Float invEtaEff = flipped ? eta : invEta;
+            Float cosTheta_i_abs = flipped ? -dotWoWm : dotWoWm;
+            Float cosTheta_i_clamped = FMath.Min(cosTheta_i_abs, (Float)1);
+            Float R = ComputeFresnelAndSnell(cosTheta_i_clamped, etaEff, invEtaEff, out bool tir, out Float cosTheta_t);
+            Float T = 1 - R;
+            if (!ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT))
+            {
+                wi = default;
+                pdf = 0;
+                return false;
+            }
+            if (uc < probR)
+            {
+                wi = -wo + 2 * dotWoWm * wm;
+                if (!SameHemisphere(wo, wi) || R == 0)
+                {
+                    pdf = 0;
+                    return false;
+                }
+                Float invAbsCosO = 1 / AbsCosTheta(wo);
+                Float D_wm = mfDistrib.D(wm);
+                Float lambda_wo = mfDistrib.LambdaWithInvAbsZ(wo, invAbsCosO);
+                pdf = (1 / (1 + lambda_wo)) * D_wm * ((Float)0.25 * invAbsCosO) * probR;
+                return pdf > 0;
+            }
+            if (tir || T == 0)
+            {
+                wi = default;
+                pdf = 0;
+                return false;
+            }
+            Vector3f nf = flipped ? -wm : wm;
+            wi = -wo * invEtaEff + (cosTheta_i_abs * invEtaEff - cosTheta_t) * nf;
+            if (SameHemisphere(wo, wi) || wi.z == 0)
+            {
+                pdf = 0;
+                return false;
+            }
+            Float dotWiWm = Dot(wi, wm);
+            if (dotWiWm == 0 || dotWoWm == 0)
+            {
+                pdf = 0;
+                return false;
+            }
+            Float denom = Sqr(dotWiWm + dotWoWm * invEtaEff);
+            Float invAbsCosO2 = 1 / AbsCosTheta(wo);
+            Float D_wm2 = mfDistrib.D(wm);
+            Float lambda_wo2 = mfDistrib.LambdaWithInvAbsZ(wo, invAbsCosO2);
+            Float pdf_wm = (1 / (1 + lambda_wo2)) * invAbsCosO2 * D_wm2 * cosTheta_i_abs;
+            pdf = pdf_wm * (FMath.Abs(dotWiWm) / denom) * probT;
+            return pdf > 0;
         }
     }
 
@@ -447,8 +674,13 @@ public struct DielectricBxDFCore : IBxDFCore
         Float cosTheta_o = CosTheta(wo), cosTheta_i = CosTheta(wi);
         bool reflect = cosTheta_i * cosTheta_o > 0;
         float etap = 1;
+        Float invEtap = 1;
         if (!reflect)
-            etap = (float)(cosTheta_o > 0 ? eta : (1 / eta));
+        {
+            bool entering = cosTheta_o > 0;
+            etap = (float)(entering ? eta : invEta);
+            invEtap = entering ? invEta : eta;
+        }
         Vector3f wm = wi * etap + wo;
         CHECK_RARE(BxdfRareChecks.DielectricFWmZero, LengthSquared(wm) == 0);
         if (cosTheta_i == 0 || cosTheta_o == 0 || LengthSquared(wm) == 0)
@@ -467,10 +699,10 @@ public struct DielectricBxDFCore : IBxDFCore
         }
         else
         {
-            Float denom = Sqr(dotWiWm + dotWoWm / etap) * cosTheta_i * cosTheta_o;
+            Float denom = Sqr(dotWiWm + dotWoWm * invEtap) * cosTheta_i * cosTheta_o;
             Float ft = mfDistrib.D(wm) * (1 - F) * mfDistrib.G(wo, wi) * FMath.Abs(dotWiWm * dotWoWm / denom);
             if (mode == TransportMode.Radiance)
-                ft /= Sqr(etap);
+                ft *= Sqr(invEtap);
             return new SampledSpectrum(ft);
         }
     }
@@ -487,8 +719,13 @@ public struct DielectricBxDFCore : IBxDFCore
         Float cosTheta_o = CosTheta(wo), cosTheta_i = CosTheta(wi);
         bool reflect = cosTheta_i * cosTheta_o > 0;
         float etap = 1;
+        Float invEtap = 1;
         if (!reflect)
-            etap = (float)(cosTheta_o > 0 ? eta : (1 / eta));
+        {
+            bool entering = cosTheta_o > 0;
+            etap = (float)(entering ? eta : invEta);
+            invEtap = entering ? invEta : eta;
+        }
         Vector3f wm = wi * etap + wo;
         CHECK_RARE(BxdfRareChecks.DielectricFWmZero, LengthSquared(wm) == 0);
         if (cosTheta_i == 0 || cosTheta_o == 0 || LengthSquared(wm) == 0)
@@ -507,33 +744,35 @@ public struct DielectricBxDFCore : IBxDFCore
 
         Float R = FrDielectric(dotWoWm, eta);
         Float T = 1 - R;
-        Float pr = (sampleFlags & BxDFReflTransFlags.Reflection) != 0 ? R : 0;
-        Float pt = (sampleFlags & BxDFReflTransFlags.Transmission) != 0 ? T : 0;
+        bool hasProb = ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT);
 
+        Float invAbsCosO = 1 / FMath.Abs(cosTheta_o);
         Float D_wm = mfDistrib.D(wm);
-        Float lambda_wo = mfDistrib.Lambda(wo);
+        Float lambda_wo = mfDistrib.LambdaWithInvAbsZ(wo, invAbsCosO);
         Float G1_wo = 1 / (1 + lambda_wo);
         Float G = 1 / (1 + lambda_wo + mfDistrib.Lambda(wi));
 
         if (reflect)
         {
-            pdf = (pr == 0 && pt == 0) ? 0 : (G1_wo * D_wm / (4 * FMath.Abs(cosTheta_o)) * (pr / (pr + pt)));
-            return new SampledSpectrum(D_wm * G * R / FMath.Abs(4 * cosTheta_i * cosTheta_o));
+            Float invFourCosO = (Float)0.25 * invAbsCosO;
+            pdf = hasProb ? (G1_wo * D_wm * invFourCosO * probR) : 0;
+            return new SampledSpectrum(D_wm * G * R * invFourCosO / FMath.Abs(cosTheta_i));
         }
         else
         {
-            Float denomBase = Sqr(dotWiWm + dotWoWm / etap);
-            if (pr == 0 && pt == 0)
+            Float denomBase = Sqr(dotWiWm + dotWoWm * invEtap);
+            Float invDenomBase = 1 / denomBase;
+            if (!hasProb)
                 pdf = 0;
             else
             {
-                Float dwm_dwi = FMath.Abs(dotWiWm) / denomBase;
-                Float pdf_wm = G1_wo / FMath.Abs(cosTheta_o) * D_wm * FMath.Abs(dotWoWm);
-                pdf = pdf_wm * dwm_dwi * (pt / (pr + pt));
+                Float dwm_dwi = FMath.Abs(dotWiWm) * invDenomBase;
+                Float pdf_wm = G1_wo * invAbsCosO * D_wm * FMath.Abs(dotWoWm);
+                pdf = pdf_wm * dwm_dwi * probT;
             }
-            Float ft = D_wm * T * G * FMath.Abs(dotWiWm * dotWoWm / (denomBase * cosTheta_i * cosTheta_o));
+            Float ft = D_wm * T * G * FMath.Abs(dotWiWm * dotWoWm * invDenomBase * invAbsCosO / cosTheta_i);
             if (mode == TransportMode.Radiance)
-                ft /= Sqr(etap);
+                ft *= Sqr(invEtap);
             return new SampledSpectrum(ft);
         }
     }
@@ -547,8 +786,13 @@ public struct DielectricBxDFCore : IBxDFCore
         Float cosTheta_o = CosTheta(wo), cosTheta_i = CosTheta(wi);
         bool reflect = cosTheta_i * cosTheta_o > 0;
         float etap = 1;
+        Float invEtap = 1;
         if (!reflect)
-            etap = (float)(cosTheta_o > 0 ? eta : (1 / eta));
+        {
+            bool entering = cosTheta_o > 0;
+            etap = (float)(entering ? eta : invEta);
+            invEtap = entering ? invEta : eta;
+        }
         Vector3f wm = wi * etap + wo;
         CHECK_RARE(BxdfRareChecks.DielectricPdfWmZero, LengthSquared(wm) == 0);
         if (cosTheta_i == 0 || cosTheta_o == 0 || LengthSquared(wm) == 0)
@@ -561,21 +805,19 @@ public struct DielectricBxDFCore : IBxDFCore
 
         Float R = FrDielectric(dotWoWm, eta);
         Float T = 1 - R;
-        Float pr = R, pt = T;
-        if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0)
-            pr = 0;
-        if ((sampleFlags & BxDFReflTransFlags.Transmission) == 0)
-            pt = 0;
-        if (pr == 0 && pt == 0)
+        if (!ResolveSamplingProbs(R, T, sampleFlags, out Float probR, out Float probT))
             return 0;
 
+        Float invAbsCosO = 1 / FMath.Abs(cosTheta_o);
+        Float D_wm = mfDistrib.D(wm);
+        Float G1_wo = 1 / (1 + mfDistrib.LambdaWithInvAbsZ(wo, invAbsCosO));
         if (reflect)
-            return mfDistrib.G1(wo) * mfDistrib.D(wm) / (4 * FMath.Abs(cosTheta_o)) * pr / (pr + pt);
+            return G1_wo * D_wm * ((Float)0.25 * invAbsCosO) * probR;
         else
         {
-            Float denom = Sqr(dotWiWm + dotWoWm / etap);
+            Float denom = Sqr(dotWiWm + dotWoWm * invEtap);
             Float dwm_dwi = FMath.Abs(dotWiWm) / denom;
-            return mfDistrib.PDF(wo, wm) * dwm_dwi * pt / (pr + pt);
+            return G1_wo * invAbsCosO * D_wm * FMath.Abs(dotWoWm) * dwm_dwi * probT;
         }
     }
 
@@ -735,15 +977,93 @@ public struct ConductorBxDFCore : IBxDFCore
         if (cosTheta_i == 0 || cosTheta_o == 0)
             return null;
 
+        Float invCosO = 1 / cosTheta_o;
         Float D_wm = mfDistrib.D(wm);
-        Float lambda_wo = mfDistrib.Lambda(wo);
+        Float lambda_wo = mfDistrib.LambdaWithInvAbsZ(wo, invCosO);
         Float G1_wo = 1 / (1 + lambda_wo);
-        Float pdf = G1_wo * D_wm / (4 * cosTheta_o);
+        Float invFourCosO = (Float)0.25 * invCosO;
+        Float pdf = G1_wo * D_wm * invFourCosO;
         Float G = 1 / (1 + lambda_wo + mfDistrib.Lambda(wi));
 
         SampledSpectrum F = BxdfMath.FrComplexFast(FMath.Abs(dotWoWm), in eta, in k);
-        SampledSpectrum f = D_wm * F * G / (4 * cosTheta_i * cosTheta_o);
+        SampledSpectrum f = D_wm * F * (G * invFourCosO / cosTheta_i);
         return new BSDFSample(f, wi, pdf, BxDFFlags.GlossyReflection);
+    }
+
+    // Lightweight direction-only sampler for LayeredBxDFHelper.PDF (skips FrComplexFast, Lambda(wi), G).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TrySampleDirection(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                            BxDFReflTransFlags sampleFlags, out Vector3f wi, out bool isReflection)
+    {
+        if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0)
+        {
+            wi = default;
+            isReflection = false;
+            return false;
+        }
+        isReflection = true;
+        if (mfDistrib.EffectivelySmooth())
+        {
+            wi = new(-wo.x, -wo.y, wo.z);
+            return k.IsNonZero() || BxdfMath.FrComplexFast(AbsCosTheta(wi), in eta, in k).IsNonZero();
+        }
+        if (wo.z == 0)
+        {
+            wi = default;
+            return false;
+        }
+        Vector3f wm = mfDistrib.Sample_wm(wo, u);
+        Float dotWoWm = Dot(wo, wm);
+        wi = -wo + 2 * dotWoWm * wm;
+        if (!SameHemisphere(wo, wi) || wi.z == 0 || !mfDistrib.HasNonZeroD(wm))
+            return false;
+        return k.IsNonZero() || BxdfMath.FrComplexFast(FMath.Abs(dotWoWm), in eta, in k).IsNonZero();
+    }
+
+    // Lightweight direction+PDF sampler for LayeredBxDFHelper.PDF (skips FrComplexFast, Lambda(wi), G).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly bool TrySampleDirectionPdf(Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                               BxDFReflTransFlags sampleFlags, out Vector3f wi, out Float pdf)
+    {
+        if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0)
+        {
+            wi = default;
+            pdf = 0;
+            return false;
+        }
+        if (mfDistrib.EffectivelySmooth())
+        {
+            wi = new(-wo.x, -wo.y, wo.z);
+            pdf = 1;
+            return k.IsNonZero() || BxdfMath.FrComplexFast(AbsCosTheta(wi), in eta, in k).IsNonZero();
+        }
+        if (wo.z == 0)
+        {
+            wi = default;
+            pdf = 0;
+            return false;
+        }
+        Vector3f wm = mfDistrib.Sample_wm(wo, u);
+        Float dotWoWm = Dot(wo, wm);
+        wi = -wo + 2 * dotWoWm * wm;
+        if (!SameHemisphere(wo, wi))
+        {
+            pdf = 0;
+            return false;
+        }
+        Float cosTheta_o = AbsCosTheta(wo), cosTheta_i = AbsCosTheta(wi);
+        if (cosTheta_i == 0 || cosTheta_o == 0)
+        {
+            pdf = 0;
+            return false;
+        }
+        Float invCosO = 1 / cosTheta_o;
+        Float D_wm = mfDistrib.D(wm);
+        Float lambda_wo = mfDistrib.LambdaWithInvAbsZ(wo, invCosO);
+        pdf = (1 / (1 + lambda_wo)) * D_wm * ((Float)0.25 * invCosO);
+        if (pdf <= 0)
+            return false;
+        return k.IsNonZero() || BxdfMath.FrComplexFast(FMath.Abs(dotWoWm), in eta, in k).IsNonZero();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -918,6 +1238,26 @@ internal static class LayeredBxDFHelper
         where TTop : struct, IBxDFCore
         where TBottom : struct, IBxDFCore =>
         isTop ? top.Sample_f(wo, uc, u, mode, sampleFlags) : bottom.Sample_f(wo, uc, u, mode, sampleFlags);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool InterfaceTrySampleDirection<TTop, TBottom>(in TTop top, in TBottom bottom, bool isTop,
+                                                                   Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                                                   BxDFReflTransFlags sampleFlags,
+                                                                   out Vector3f wi, out bool isReflection)
+        where TTop : struct, IBxDFCore
+        where TBottom : struct, IBxDFCore =>
+        isTop ? top.TrySampleDirection(wo, uc, u, mode, sampleFlags, out wi, out isReflection)
+              : bottom.TrySampleDirection(wo, uc, u, mode, sampleFlags, out wi, out isReflection);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool InterfaceTrySampleDirectionPdf<TTop, TBottom>(in TTop top, in TBottom bottom, bool isTop,
+                                                                      Vector3f wo, Float uc, Point2f u, TransportMode mode,
+                                                                      BxDFReflTransFlags sampleFlags,
+                                                                      out Vector3f wi, out Float pdf)
+        where TTop : struct, IBxDFCore
+        where TBottom : struct, IBxDFCore =>
+        isTop ? top.TrySampleDirectionPdf(wo, uc, u, mode, sampleFlags, out wi, out pdf)
+              : bottom.TrySampleDirectionPdf(wo, uc, u, mode, sampleFlags, out wi, out pdf);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Float InterfacePDF<TTop, TBottom>(in TTop top, in TBottom bottom, bool isTop,
@@ -1261,8 +1601,9 @@ internal static class LayeredBxDFHelper
 
         bool enteredTop = twoSided || wo.z > 0;
         bool sameHemi = SameHemisphere(wo, wi);
-        if (!sameHemi && (!IsTransmissive(InterfaceFlags(in top, in bottom, enteredTop)) ||
-                          !IsTransmissive(InterfaceFlags(in top, in bottom, !enteredTop))))
+        BxDFFlags enterFlags = InterfaceFlags(in top, in bottom, enteredTop);
+        BxDFFlags otherFlags = InterfaceFlags(in top, in bottom, !enteredTop);
+        if (!sameHemi && (!IsTransmissive(enterFlags) || !IsTransmissive(otherFlags)))
             return Lerp(0.9f, Inv4Pi, 0);
 
         RNG rng = new(Hash(GetOptions().seed, wi), Hash(wo));
@@ -1274,6 +1615,11 @@ internal static class LayeredBxDFHelper
                                  : nSamples * bottom.PDF(wo, wi, mode, reflFlag);
         }
 
+        bool enterNonSpec = IsNonSpecular(enterFlags);
+        bool otherNonSpec = IsNonSpecular(otherFlags);
+        bool enterSpec = IsSpecular(enterFlags);
+        bool otherSpec = IsSpecular(otherFlags);
+
         for (int s = 0; s < nSamples; ++s)
         {
             if (sameHemi)
@@ -1283,32 +1629,42 @@ internal static class LayeredBxDFHelper
                 BxDFReflTransFlags trans = BxDFReflTransFlags.Transmission;
                 Point2f uo = R2Brace(ref rng);
                 Float uco = R(ref rng);
-                BSDFSample? wos = InterfaceSampleF(in top, in bottom, tIsTop, wo, uco, uo, mode, trans);
+                bool hasWos = InterfaceTrySampleDirection(in top, in bottom, tIsTop, wo, uco, uo, mode, trans,
+                                                          out Vector3f wosWi, out _);
                 Point2f ui = R2Brace(ref rng);
                 Float uci = R(ref rng);
-                BSDFSample? wis = InterfaceSampleF(in top, in bottom, tIsTop, wi, uci, ui, Flip(mode), trans);
+                Float wisPdf = 0;
+                bool hasWis = (enterNonSpec && otherNonSpec)
+                    ? InterfaceTrySampleDirectionPdf(in top, in bottom, tIsTop, wi, uci, ui, Flip(mode), trans,
+                                                     out Vector3f wisWi, out wisPdf)
+                    : InterfaceTrySampleDirection(in top, in bottom, tIsTop, wi, uci, ui, Flip(mode), trans,
+                                                  out wisWi, out _);
 
-                if (wos is { } wosv && wosv.f.IsNonZero() && wosv.pdf > 0 && wis is { } wisv && wisv.f.IsNonZero() && wisv.pdf > 0)
+                if (hasWos && hasWis)
                 {
-                    if (!IsNonSpecular(InterfaceFlags(in top, in bottom, tIsTop)))
-                        pdfSum += InterfacePDF(in top, in bottom, rIsTop, -wosv.wi, -wisv.wi, mode);
+                    if (!enterNonSpec)
+                        pdfSum += InterfacePDF(in top, in bottom, rIsTop, -wosWi, -wisWi, mode);
                     else
                     {
                         Point2f ur = R2Brace(ref rng);
                         Float ucr = R(ref rng);
-                        BSDFSample? ors = InterfaceSampleF(in top, in bottom, rIsTop, -wosv.wi, ucr, ur, mode);
-                        if (ors is { } rs && rs.f.IsNonZero() && rs.pdf > 0)
+                        if (!otherNonSpec)
                         {
-                            if (!IsNonSpecular(InterfaceFlags(in top, in bottom, rIsTop)))
-                                pdfSum += InterfacePDF(in top, in bottom, tIsTop, -rs.wi, wi, mode);
-                            else
+                            if (InterfaceTrySampleDirection(in top, in bottom, rIsTop, -wosWi, ucr, ur, mode,
+                                                            BxDFReflTransFlags.All, out Vector3f rsWi, out _))
+                                pdfSum += InterfacePDF(in top, in bottom, tIsTop, -rsWi, wi, mode);
+                        }
+                        else
+                        {
+                            if (InterfaceTrySampleDirectionPdf(in top, in bottom, rIsTop, -wosWi, ucr, ur, mode,
+                                                               BxDFReflTransFlags.All, out Vector3f rsWi, out Float rsPdf))
                             {
-                                Float rPDF = InterfacePDF(in top, in bottom, rIsTop, -wosv.wi, -wisv.wi, mode);
-                                Float wt = PowerHeuristic(1, wisv.pdf, 1, rPDF);
+                                Float rPDF = InterfacePDF(in top, in bottom, rIsTop, -wosWi, -wisWi, mode);
+                                Float wt = PowerHeuristic(1, wisPdf, 1, rPDF);
                                 pdfSum += wt * rPDF;
 
-                                Float tPDF = InterfacePDF(in top, in bottom, tIsTop, -rs.wi, wi, mode);
-                                wt = PowerHeuristic(1, rs.pdf, 1, tPDF);
+                                Float tPDF = InterfacePDF(in top, in bottom, tIsTop, -rsWi, wi, mode);
+                                wt = PowerHeuristic(1, rsPdf, 1, tPDF);
                                 pdfSum += wt * tPDF;
                             }
                         }
@@ -1322,23 +1678,25 @@ internal static class LayeredBxDFHelper
 
                 Float uc = R(ref rng);
                 Point2f u = R2Paren(ref rng);
-                BSDFSample? owos = InterfaceSampleF(in top, in bottom, toIsTop, wo, uc, u, mode);
-                if (owos is not { } wos || !wos.f || wos.pdf == 0 || wos.wi.z == 0 || wos.IsReflection())
+                if (!InterfaceTrySampleDirection(in top, in bottom, toIsTop, wo, uc, u, mode,
+                                                 BxDFReflTransFlags.All, out Vector3f wosWi, out bool wosRefl) ||
+                    wosWi.z == 0 || wosRefl)
                     continue;
 
                 uc = R(ref rng);
                 u = R2Paren(ref rng);
-                BSDFSample? owis = InterfaceSampleF(in top, in bottom, tiIsTop, wi, uc, u, Flip(mode));
-                if (owis is not { } wis || !wis.f || wis.pdf == 0 || wis.wi.z == 0 || wis.IsReflection())
+                if (!InterfaceTrySampleDirection(in top, in bottom, tiIsTop, wi, uc, u, Flip(mode),
+                                                 BxDFReflTransFlags.All, out Vector3f wisWi, out bool wisRefl) ||
+                    wisWi.z == 0 || wisRefl)
                     continue;
 
-                if (IsSpecular(InterfaceFlags(in top, in bottom, toIsTop)))
-                    pdfSum += InterfacePDF(in top, in bottom, tiIsTop, -wos.wi, wi, mode);
-                else if (IsSpecular(InterfaceFlags(in top, in bottom, tiIsTop)))
-                    pdfSum += InterfacePDF(in top, in bottom, toIsTop, wo, -wis.wi, mode);
+                if (enterSpec)
+                    pdfSum += InterfacePDF(in top, in bottom, tiIsTop, -wosWi, wi, mode);
+                else if (otherSpec)
+                    pdfSum += InterfacePDF(in top, in bottom, toIsTop, wo, -wisWi, mode);
                 else
-                    pdfSum += (InterfacePDF(in top, in bottom, toIsTop, wo, -wis.wi, mode) +
-                               InterfacePDF(in top, in bottom, tiIsTop, -wos.wi, wi, mode)) / 2;
+                    pdfSum += (InterfacePDF(in top, in bottom, toIsTop, wo, -wisWi, mode) +
+                               InterfacePDF(in top, in bottom, tiIsTop, -wosWi, wi, mode)) * (Float)0.5;
             }
         }
         return Lerp(0.9f, Inv4Pi, pdfSum / nSamples);
@@ -1711,6 +2069,9 @@ internal static class LayeredBxDFHelper
 
         // Independent-RNG 1-bounce PDF estimate (matches LayeredBxDFHelper.PDF, avoiding duplicate entrance reflection)
         RNG rngP = new(Hash(GetOptions().seed, wi), Hash(wo));
+        bool enterNonSpecP = IsNonSpecular(enterFlags);
+        bool nonExitNonSpecP = IsNonSpecular(nonExitFlags);
+        bool enterSpecP = IsSpecular(enterFlags);
         for (int s = 0; s < nSamples; ++s)
         {
             if (sameHemi)
@@ -1720,32 +2081,42 @@ internal static class LayeredBxDFHelper
                 BxDFReflTransFlags trans = BxDFReflTransFlags.Transmission;
                 Point2f uo = R2Brace(ref rngP);
                 Float uco = R(ref rngP);
-                BSDFSample? wos = InterfaceSampleF(in top, in bottom, tIsTop, wo, uco, uo, mode, trans);
+                bool hasWos = InterfaceTrySampleDirection(in top, in bottom, tIsTop, wo, uco, uo, mode, trans,
+                                                          out Vector3f wosWi, out _);
                 Point2f ui = R2Brace(ref rngP);
                 Float uci = R(ref rngP);
-                BSDFSample? wis = InterfaceSampleF(in top, in bottom, tIsTop, wi, uci, ui, Flip(mode), trans);
+                Float wisPdf = 0;
+                bool hasWis = (enterNonSpecP && nonExitNonSpecP)
+                    ? InterfaceTrySampleDirectionPdf(in top, in bottom, tIsTop, wi, uci, ui, Flip(mode), trans,
+                                                     out Vector3f wisWi, out wisPdf)
+                    : InterfaceTrySampleDirection(in top, in bottom, tIsTop, wi, uci, ui, Flip(mode), trans,
+                                                  out wisWi, out _);
 
-                if (wos is { } wosv && wosv.f.IsNonZero() && wosv.pdf > 0 && wis is { } wisv && wisv.f.IsNonZero() && wisv.pdf > 0)
+                if (hasWos && hasWis)
                 {
-                    if (!IsNonSpecular(enterFlags))
-                        pdfSum += InterfacePDF(in top, in bottom, rIsTop, -wosv.wi, -wisv.wi, mode);
+                    if (!enterNonSpecP)
+                        pdfSum += InterfacePDF(in top, in bottom, rIsTop, -wosWi, -wisWi, mode);
                     else
                     {
                         Point2f ur = R2Brace(ref rngP);
                         Float ucr = R(ref rngP);
-                        BSDFSample? ors = InterfaceSampleF(in top, in bottom, rIsTop, -wosv.wi, ucr, ur, mode);
-                        if (ors is { } rs && rs.f.IsNonZero() && rs.pdf > 0)
+                        if (!nonExitNonSpecP)
                         {
-                            if (!IsNonSpecular(nonExitFlags))
-                                pdfSum += InterfacePDF(in top, in bottom, tIsTop, -rs.wi, wi, mode);
-                            else
+                            if (InterfaceTrySampleDirection(in top, in bottom, rIsTop, -wosWi, ucr, ur, mode,
+                                                            BxDFReflTransFlags.All, out Vector3f rsWi, out _))
+                                pdfSum += InterfacePDF(in top, in bottom, tIsTop, -rsWi, wi, mode);
+                        }
+                        else
+                        {
+                            if (InterfaceTrySampleDirectionPdf(in top, in bottom, rIsTop, -wosWi, ucr, ur, mode,
+                                                               BxDFReflTransFlags.All, out Vector3f rsWi, out Float rsPdf))
                             {
-                                Float rPDF = InterfacePDF(in top, in bottom, rIsTop, -wosv.wi, -wisv.wi, mode);
-                                Float wt = PowerHeuristic(1, wisv.pdf, 1, rPDF);
+                                Float rPDF = InterfacePDF(in top, in bottom, rIsTop, -wosWi, -wisWi, mode);
+                                Float wt = PowerHeuristic(1, wisPdf, 1, rPDF);
                                 pdfSum += wt * rPDF;
 
-                                Float tPDF = InterfacePDF(in top, in bottom, tIsTop, -rs.wi, wi, mode);
-                                wt = PowerHeuristic(1, rs.pdf, 1, tPDF);
+                                Float tPDF = InterfacePDF(in top, in bottom, tIsTop, -rsWi, wi, mode);
+                                wt = PowerHeuristic(1, rsPdf, 1, tPDF);
                                 pdfSum += wt * tPDF;
                             }
                         }
@@ -1759,23 +2130,25 @@ internal static class LayeredBxDFHelper
 
                 Float uc = R(ref rngP);
                 Point2f u = R2Paren(ref rngP);
-                BSDFSample? owos = InterfaceSampleF(in top, in bottom, toIsTop, wo, uc, u, mode);
-                if (owos is not { } wos || !wos.f || wos.pdf == 0 || wos.wi.z == 0 || wos.IsReflection())
+                if (!InterfaceTrySampleDirection(in top, in bottom, toIsTop, wo, uc, u, mode,
+                                                 BxDFReflTransFlags.All, out Vector3f wosWi, out bool wosRefl) ||
+                    wosWi.z == 0 || wosRefl)
                     continue;
 
                 uc = R(ref rngP);
                 u = R2Paren(ref rngP);
-                BSDFSample? owis = InterfaceSampleF(in top, in bottom, tiIsTop, wi, uc, u, Flip(mode));
-                if (owis is not { } wis || !wis.f || wis.pdf == 0 || wis.wi.z == 0 || wis.IsReflection())
+                if (!InterfaceTrySampleDirection(in top, in bottom, tiIsTop, wi, uc, u, Flip(mode),
+                                                 BxDFReflTransFlags.All, out Vector3f wisWi, out bool wisRefl) ||
+                    wisWi.z == 0 || wisRefl)
                     continue;
 
-                if (IsSpecular(enterFlags))
-                    pdfSum += InterfacePDF(in top, in bottom, tiIsTop, -wos.wi, wi, mode);
-                else if (IsSpecular(exitFlags))
-                    pdfSum += InterfacePDF(in top, in bottom, toIsTop, wo, -wis.wi, mode);
+                if (enterSpecP)
+                    pdfSum += InterfacePDF(in top, in bottom, tiIsTop, -wosWi, wi, mode);
+                else if (exitSpecular)
+                    pdfSum += InterfacePDF(in top, in bottom, toIsTop, wo, -wisWi, mode);
                 else
-                    pdfSum += (InterfacePDF(in top, in bottom, toIsTop, wo, -wis.wi, mode) +
-                               InterfacePDF(in top, in bottom, tiIsTop, -wos.wi, wi, mode)) / 2;
+                    pdfSum += (InterfacePDF(in top, in bottom, toIsTop, wo, -wisWi, mode) +
+                               InterfacePDF(in top, in bottom, tiIsTop, -wosWi, wi, mode)) * (Float)0.5;
             }
         }
         pdf = Lerp(0.9f, Inv4Pi, pdfSum / nSamples);
@@ -3229,6 +3602,7 @@ internal struct InlineBxDF
     {
         kind = BxDFKind.Dielectric,
         f0 = eta,
+        f3 = 1 / eta,
         mf0 = mfDistrib,
     };
 
@@ -3261,6 +3635,7 @@ internal struct InlineBxDF
         s2 = albedo,
         f1 = FMath.Max(thickness, FloatMin),
         f2 = g,
+        f3 = top.invEta,
         i0 = maxDepth,
         i1 = nSamples,
     };
@@ -3279,6 +3654,7 @@ internal struct InlineBxDF
         s2 = albedo,
         f1 = FMath.Max(thickness, FloatMin),
         f2 = g,
+        f3 = top.invEta,
         i0 = maxDepth,
         i1 = nSamples,
     };
@@ -3336,8 +3712,8 @@ internal struct InlineBxDF
                                (mf0.EffectivelySmooth() ? BxDFFlags.Specular : BxDFFlags.Glossy),
         BxDFKind.ThinDielectric => BxDFFlags.Reflection | BxDFFlags.Transmission | BxDFFlags.Specular,
         BxDFKind.Conductor => mf0.EffectivelySmooth() ? BxDFFlags.SpecularReflection : BxDFFlags.GlossyReflection,
-        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.Flags(new DielectricBxDFCore(f0, mf0), new DiffuseBxDFCore(in s0), in s2),
-        BxDFKind.CoatedConductor => LayeredBxDFHelper.Flags(new DielectricBxDFCore(f0, mf0), new ConductorBxDFCore(in mf1, in s0, in s1), in s2),
+        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.Flags(new DielectricBxDFCore(f0, f3, mf0), new DiffuseBxDFCore(in s0), in s2),
+        BxDFKind.CoatedConductor => LayeredBxDFHelper.Flags(new DielectricBxDFCore(f0, f3, mf0), new ConductorBxDFCore(in mf1, in s0, in s1), in s2),
         BxDFKind.Hair => BxDFFlags.GlossyReflection,
         BxDFKind.NormalizedFresnel => BxDFFlags.Reflection | BxDFFlags.Diffuse,
         BxDFKind.Measured => BxDFFlags.Reflection | BxDFFlags.Glossy,
@@ -3350,12 +3726,12 @@ internal struct InlineBxDF
     {
         BxDFKind.Diffuse => SameHemisphere(wo, wi) ? s0 * InvPi : new SampledSpectrum(0f),
         BxDFKind.DiffuseTransmission => SameHemisphere(wo, wi) ? (InvPi * s0) : (InvPi * s1),
-        BxDFKind.Dielectric => new DielectricBxDFCore(f0, mf0).f(wo, wi, mode),
+        BxDFKind.Dielectric => new DielectricBxDFCore(f0, f3, mf0).f(wo, wi, mode),
         BxDFKind.ThinDielectric => new SampledSpectrum(0f),
         BxDFKind.Conductor => new ConductorBxDFCore(in mf0, in s0, in s1).f(wo, wi, mode),
-        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.f(new DielectricBxDFCore(f0, mf0), new DiffuseBxDFCore(in s0),
+        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.f(new DielectricBxDFCore(f0, f3, mf0), new DiffuseBxDFCore(in s0),
                                                       f1, in s2, f2, i0, i1, true, wo, wi, mode),
-        BxDFKind.CoatedConductor => LayeredBxDFHelper.f(new DielectricBxDFCore(f0, mf0), new ConductorBxDFCore(in mf1, in s0, in s1),
+        BxDFKind.CoatedConductor => LayeredBxDFHelper.f(new DielectricBxDFCore(f0, f3, mf0), new ConductorBxDFCore(in mf1, in s0, in s1),
                                                         f1, in s2, f2, i0, i1, true, wo, wi, mode),
         BxDFKind.Hair => ((HairPrecomputedParams)obj!).EvalF(f0, f1, f2, f3, in s0, wo, wi),
         BxDFKind.NormalizedFresnel => new NormalizedFresnelBxDFCore(f0, f1).f(wo, wi, mode),
@@ -3381,7 +3757,7 @@ internal struct InlineBxDF
             case BxDFKind.DiffuseTransmission:
                 return new DiffuseTransmissionBxDFCore(in s0, in s1).f_and_pdf(wo, wi, out pdf, sampleFlags);
             case BxDFKind.Dielectric:
-                return new DielectricBxDFCore(f0, mf0).f_and_pdf(wo, wi, mode, out pdf, sampleFlags);
+                return new DielectricBxDFCore(f0, f3, mf0).f_and_pdf(wo, wi, mode, out pdf, sampleFlags);
             case BxDFKind.ThinDielectric:
                 pdf = 0;
                 return new SampledSpectrum(0f);
@@ -3389,14 +3765,14 @@ internal struct InlineBxDF
                 return new ConductorBxDFCore(in mf0, in s0, in s1).f_and_pdf(wo, wi, mode, out pdf, sampleFlags);
             case BxDFKind.CoatedDiffuse:
             {
-                DielectricBxDFCore top = new(f0, mf0);
+                DielectricBxDFCore top = new(f0, f3, mf0);
                 DiffuseBxDFCore bot = new(in s0);
                 return LayeredBxDFHelper.f_and_pdf(in top, in bot, f1, in s2, f2, i0, i1, true,
                                                    wo, wi, mode, out pdf, sampleFlags);
             }
             case BxDFKind.CoatedConductor:
             {
-                DielectricBxDFCore top = new(f0, mf0);
+                DielectricBxDFCore top = new(f0, f3, mf0);
                 ConductorBxDFCore bot = new(in mf1, in s0, in s1);
                 return LayeredBxDFHelper.f_and_pdf(in top, in bot, f1, in s2, f2, i0, i1, true,
                                                    wo, wi, mode, out pdf, sampleFlags);
@@ -3455,12 +3831,12 @@ internal struct InlineBxDF
     {
         BxDFKind.Diffuse => new DiffuseBxDFCore(in s0).Sample_f(wo, uc, u, mode, sampleFlags),
         BxDFKind.DiffuseTransmission => new DiffuseTransmissionBxDFCore(in s0, in s1).Sample_f(wo, uc, u, mode, sampleFlags),
-        BxDFKind.Dielectric => new DielectricBxDFCore(f0, mf0).Sample_f(wo, uc, u, mode, sampleFlags),
+        BxDFKind.Dielectric => new DielectricBxDFCore(f0, f3, mf0).Sample_f(wo, uc, u, mode, sampleFlags),
         BxDFKind.ThinDielectric => new ThinDielectricBxDFCore(f0).Sample_f(wo, uc, u, mode, sampleFlags),
         BxDFKind.Conductor => new ConductorBxDFCore(in mf0, in s0, in s1).Sample_f(wo, uc, u, mode, sampleFlags),
-        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.Sample_f(new DielectricBxDFCore(f0, mf0), new DiffuseBxDFCore(in s0),
+        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.Sample_f(new DielectricBxDFCore(f0, f3, mf0), new DiffuseBxDFCore(in s0),
                                                              f1, in s2, f2, i0, true, wo, uc, u, mode, sampleFlags),
-        BxDFKind.CoatedConductor => LayeredBxDFHelper.Sample_f(new DielectricBxDFCore(f0, mf0), new ConductorBxDFCore(in mf1, in s0, in s1),
+        BxDFKind.CoatedConductor => LayeredBxDFHelper.Sample_f(new DielectricBxDFCore(f0, f3, mf0), new ConductorBxDFCore(in mf1, in s0, in s1),
                                                                f1, in s2, f2, i0, true, wo, uc, u, mode, sampleFlags),
         BxDFKind.Hair => ((HairPrecomputedParams)obj!).EvalSampleF(f0, f1, f2, f3, in s0, wo, uc, u),
         BxDFKind.NormalizedFresnel => new NormalizedFresnelBxDFCore(f0, f1).Sample_f(wo, uc, u, mode, sampleFlags),
@@ -3476,12 +3852,12 @@ internal struct InlineBxDF
         BxDFKind.Diffuse => ((sampleFlags & BxDFReflTransFlags.Reflection) != 0 && SameHemisphere(wo, wi))
                             ? AbsCosTheta(wi) * InvPi : 0,
         BxDFKind.DiffuseTransmission => new DiffuseTransmissionBxDFCore(in s0, in s1).PDF(wo, wi, mode, sampleFlags),
-        BxDFKind.Dielectric => new DielectricBxDFCore(f0, mf0).PDF(wo, wi, mode, sampleFlags),
+        BxDFKind.Dielectric => new DielectricBxDFCore(f0, f3, mf0).PDF(wo, wi, mode, sampleFlags),
         BxDFKind.ThinDielectric => 0,
         BxDFKind.Conductor => new ConductorBxDFCore(in mf0, in s0, in s1).PDF(wo, wi, mode, sampleFlags),
-        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.PDF(new DielectricBxDFCore(f0, mf0), new DiffuseBxDFCore(in s0),
+        BxDFKind.CoatedDiffuse => LayeredBxDFHelper.PDF(new DielectricBxDFCore(f0, f3, mf0), new DiffuseBxDFCore(in s0),
                                                         i1, true, wo, wi, mode, sampleFlags),
-        BxDFKind.CoatedConductor => LayeredBxDFHelper.PDF(new DielectricBxDFCore(f0, mf0), new ConductorBxDFCore(in mf1, in s0, in s1),
+        BxDFKind.CoatedConductor => LayeredBxDFHelper.PDF(new DielectricBxDFCore(f0, f3, mf0), new ConductorBxDFCore(in mf1, in s0, in s1),
                                                           i1, true, wo, wi, mode, sampleFlags),
         BxDFKind.Hair => ((HairPrecomputedParams)obj!).EvalPDF(f0, f1, f2, f3, in s0, wo, wi),
         BxDFKind.NormalizedFresnel => new NormalizedFresnelBxDFCore(f0, f1).PDF(wo, wi, mode, sampleFlags),

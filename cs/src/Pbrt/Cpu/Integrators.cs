@@ -149,7 +149,7 @@ public abstract partial class Integrator
 
                 if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
                 {
-                    Float tr = nvdb.RatioTrackAchromatic(in ray, 1f, ref rng, ref nvdbAcc);
+                    Float tr = nvdb.RatioTrackAchromatic(ray.o, ray.d, 1f, ref rng, ref nvdbAcc);
                     Tr *= tr;
                     if (!Tr)
                         return new SampledSpectrum(0.0f);
@@ -817,7 +817,7 @@ public sealed class PathIntegrator : RayIntegrator
 
     private static Point2f P(double x, double y) => new((Float)x, (Float)y);
 
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     public override SampledSpectrum Li(RayDifferential ray, ref SampledWavelengths lambda, Sampler sampler,
                                        bool initializeVisibleSurface, ref VisibleSurface visibleSurf)
     {
@@ -963,7 +963,7 @@ public sealed class PathIntegrator : RayIntegrator
         return L;
     }
 
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private SampledSpectrum SampleLd(in SurfaceInteraction intr, in BSDF bsdf, ref SampledWavelengths lambda,
                                      Sampler sampler)
     {
@@ -1218,7 +1218,7 @@ public sealed class VolPathIntegrator : RayIntegrator
     private static readonly BSDF EmptyBSDF = default;
 
     // VolPathIntegrator Method Definitions
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     public override SampledSpectrum Li(RayDifferential ray, ref SampledWavelengths lambda, Sampler sampler,
                                        bool initializeVisibleSurface, ref VisibleSurface visibleSurf)
     {
@@ -1226,7 +1226,7 @@ public sealed class VolPathIntegrator : RayIntegrator
         return Li(ray, ref lambda, sampler, initializeVisibleSurface, ref visibleSurf, ref nvdbAcc);
     }
 
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     internal override SampledSpectrum Li(RayDifferential ray, ref SampledWavelengths lambda, Sampler sampler,
                                          bool initializeVisibleSurface, ref VisibleSurface visibleSurf,
                                          ref NanoVDBFastAccessor nvdbAcc)
@@ -1261,9 +1261,8 @@ public sealed class VolPathIntegrator : RayIntegrator
                 {
                     if (!beta || !r_u)
                         return L;
-                    Ray medRay = ray;
                     MediumTrackingResult res = nvdb.DeltaTrackAchromatic(
-                        in medRay, tMax, uDist, ref rng, ref nvdbAcc,
+                        ray.o, ray.d, tMax, uDist, ref rng, ref nvdbAcc,
                         out _, out Point3f pScatter, out Float rlScale, out Float g);
                     if (res == MediumTrackingResult.Absorbed)
                         return L;
@@ -1562,7 +1561,7 @@ public sealed class VolPathIntegrator : RayIntegrator
                         ref nvdbAcc);
     }
 
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private SampledSpectrum SampleLd(in LightSampleContext ctx, in Interaction intr, Normal3f shadingN,
                                      in BSDF bsdf, bool hasBsdf, PhaseFunction? phase,
                                      ref SampledWavelengths lambda, Sampler sampler,
@@ -1661,7 +1660,7 @@ public sealed class VolPathIntegrator : RayIntegrator
                 Float tMax = hit ? s.tHit : (1 - ShadowEpsilon);
                 if (lightRay.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
                 {
-                    nvdb.RatioTrackAchromaticLd(in lightRay, tMax, ref rng, ref nvdbAcc,
+                    nvdb.RatioTrackAchromaticLd(lightRay.o, lightRay.d, tMax, ref rng, ref nvdbAcc,
                                                 ref T_ray, ref r_l, ref r_u);
                 }
                 else
@@ -1704,7 +1703,7 @@ public sealed class VolPathIntegrator : RayIntegrator
     // Media-free, subsurface-free fast path for VolPathIntegrator:
     // r_u is identically (1,1,1,1), r_l is scalar invPb, no medium tracking, and
     // shadow rays use fast IntersectP when !hasInterface.
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private SampledSpectrum LiNoMediaNoSubsurface(RayDifferential ray, ref SampledWavelengths lambda, Sampler sampler,
                                                   bool initializeVisibleSurface, ref VisibleSurface visibleSurf)
     {
@@ -1826,7 +1825,7 @@ public sealed class VolPathIntegrator : RayIntegrator
 
     // Media-free fast path for scenes with SubsurfaceMaterial (keeps r_u/r_l for chromatic BSSRDF MIS,
     // skips all medium checks and uses fast IntersectP shadow rays when !hasInterface).
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private SampledSpectrum LiNoMediaSubsurface(RayDifferential ray, ref SampledWavelengths lambda, Sampler sampler,
                                                 bool initializeVisibleSurface, ref VisibleSurface visibleSurf)
     {
@@ -2041,7 +2040,7 @@ public sealed class VolPathIntegrator : RayIntegrator
         return true;
     }
 
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private SampledSpectrum SampleLdNoMediaScalar(in SurfaceInteraction intr, in BSDF bsdf,
                                                   ref SampledWavelengths lambda, Sampler sampler,
                                                   SampledSpectrum beta)
@@ -2110,7 +2109,7 @@ public sealed class VolPathIntegrator : RayIntegrator
         return beta * f_hat * ls.L / (p_l + scatterPDF);
     }
 
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [SkipLocalsInit]
     private SampledSpectrum SampleLdNoMediaSpectral(in SurfaceInteraction intr, in BSDF bsdf,
                                                     ref SampledWavelengths lambda, Sampler sampler,
                                                     SampledSpectrum beta, SampledSpectrum r_p)

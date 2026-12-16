@@ -249,7 +249,16 @@ public sealed class InstanceSceneEntity
     public string name = "";
     public FileLoc loc = new();
     public AnimatedTransform? renderFromInstanceAnim = null;
-    public Transform? renderFromInstance = null;
+#if PBRT_FLOAT_AS_DOUBLE
+    public Transform? renderFromInstance;
+#else
+    internal StaticInstanceTransform? staticTransform;
+    public Transform? renderFromInstance
+    {
+        get => staticTransform?.Expand();
+        set => staticTransform = value == null ? null : new StaticInstanceTransform(value);
+    }
+#endif
 
     public InstanceSceneEntity() { }
 
@@ -362,6 +371,51 @@ public sealed class BasicScene
     private readonly List<AsyncJob<Light>> lightJobs = [];
     private readonly object areaLightMutex = new();
     private readonly List<SceneEntity> areaLights = [];
+
+    // Admit jobs before dispatch. Blocking workers on a semaphore here could
+    // deadlock a nested ParallelFor in the decoder or mip pyramid builder.
+    private const long TextureBudget = 128L << 20;
+    private long availableScratch = TextureBudget;
+    private readonly Queue<(long bytes, Action run)> pendingImages = new();
+
+    private AsyncJob<T> LoadImageAsync<T>(string filename, Func<T> load)
+    {
+        if (RunningThreads() == 1)
+            return RunAsync(load);
+        AsyncJob<T> result = new(load);
+        long bytes = Image.TextureScratchBytes(filename, TextureBudget);
+        lock (pendingImages)
+        {
+            pendingImages.Enqueue((bytes, result.DoWork));
+            DispatchImages();
+        }
+        return result;
+    }
+
+    private void DispatchImages()
+    {
+        while (pendingImages.TryPeek(out var next) && next.bytes <= availableScratch)
+        {
+            var job = pendingImages.Dequeue();
+            availableScratch -= job.bytes;
+            RunAsync(() =>
+            {
+                try
+                {
+                    job.run();
+                    return true;
+                }
+                finally
+                {
+                    lock (pendingImages)
+                    {
+                        availableScratch += job.bytes;
+                        DispatchImages();
+                    }
+                }
+            });
+        }
+    }
 
     private readonly object textureMutex = new();
     private readonly List<(string name, TextureSceneEntity texture)> serialFloatTextures = [];
@@ -549,7 +603,7 @@ public sealed class BasicScene
             // It's already in flight.
             return;
 
-        normalMapJobs[filename] = RunAsync(() =>
+        normalMapJobs[filename] = LoadImageAsync(filename, () =>
         {
             ImageAndMetadata immeta = Image.Read(filename, ColorEncoding.Linear);
             Image image = immeta.image;
@@ -585,6 +639,23 @@ public sealed class BasicScene
 
         lock (materialMutex)
         {
+            // Preload independent tensors only. Keep named material publication
+            // in declaration order so mix references and diagnostics stay ordered.
+            if (RunningThreads() > 1)
+            {
+                string[] files = namedMaterials
+                    .Where(m => m.material.parameters.GetOneString("type", "") == "measured")
+                    .Select(m => ResolveFilename(m.material.parameters.GetOneString("filename", "")))
+                    .Where(f => f.Length > 0).Distinct().ToArray();
+                int workers = Math.Min(files.Length, Math.Min(4, RunningThreads()));
+                if (workers > 1)
+                    ParallelFor(0, workers, (long worker) =>
+                    {
+                        for (int i = (int)worker; i < files.Length; i += workers)
+                            MeasuredBxDF.BRDFDataFromFile(files[i]);
+                    });
+            }
+
             // Named materials
             foreach ((string name, SceneEntity mtl) in namedMaterials)
             {
@@ -969,8 +1040,8 @@ public sealed class BasicScene
                 // empty instance
                 continue;
 
-            if (inst.renderFromInstance != null)
-                primitives.Add(new TransformedPrimitive(prim, inst.renderFromInstance));
+            if (inst.renderFromInstance is Transform transform)
+                primitives.Add(new TransformedPrimitive(prim, transform));
             else
                 primitives.Add(new AnimatedPrimitive(prim, inst.renderFromInstanceAnim!));
         }
@@ -1503,13 +1574,12 @@ public sealed class BasicScene
             if (prim == null)
                 continue;
 
-            if (inst.renderFromInstance != null)
+            if (inst.staticTransform is { } transform)
             {
                 if (prim is BVHAggregate childBvh && childBvh.MBVH is { IsEmpty: false } childTree)
-                    topBatch.AddInstance(childTree, inst.renderFromInstance,
-                                         inst.renderFromInstance.Apply(childTree.RootBounds));
+                    topBatch.AddInstance(childTree, transform, transform.Apply(childTree.RootBounds));
                 else
-                    topBatch.AddGeneric(new TransformedPrimitive(prim, inst.renderFromInstance));
+                    topBatch.AddGeneric(new TransformedPrimitive(prim, transform.Expand()));
             }
             else
             {
@@ -1646,7 +1716,7 @@ public sealed class BasicScene
             }
             loadingTextureFilenames.Add(filename);
 
-            floatTextureJobs[name] = RunAsync(() =>
+            floatTextureJobs[name] = LoadImageAsync(filename, () =>
             {
                 Transform renderFromTexture = texture.renderFromObject.startTransform;
                 // Pass no textures, since they shouldn't be accessed anyway.
@@ -1689,7 +1759,7 @@ public sealed class BasicScene
 
             asyncSpectrumTextures.Add((name, texture));
 
-            spectrumTextureJobs[name] = RunAsync(() =>
+            spectrumTextureJobs[name] = LoadImageAsync(filename, () =>
             {
                 Transform renderFromTexture = texture.renderFromObject.startTransform;
                 // No textures, as with float textures.
@@ -2362,7 +2432,9 @@ public sealed class BasicSceneBuilder : ParserTarget
             }
         }
 
-        Transform renderFromInstance = transformCache.Lookup(RenderFromObject(0) * worldFromRender);
+        // Per-instance placements are usually unique. Interning would keep
+        // every expanded transform alive alongside the compact representation.
+        Transform renderFromInstance = RenderFromObject(0) * worldFromRender;
         instanceUses.Add(new InstanceSceneEntity(name, loc, renderFromInstance));
     }
 

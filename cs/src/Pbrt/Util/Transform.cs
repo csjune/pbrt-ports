@@ -126,6 +126,12 @@ public sealed partial class Transform : IEquatable<Transform>
     {
         if (isIdentity)
             return new Point3f(p.x + 0, p.y + 0, p.z + 0);
+        return ApplyPointCols(mT, p);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Point3f ApplyPointCols(in SquareMatrix4 mT, Point3f p)
+    {
 #if PBRT_FLOAT_AS_DOUBLE
         Vector256<double> r = (mT.Row(0) * p.x + mT.Row(1) * p.y) + (mT.Row(2) * p.z + mT.Row(3));
 #else
@@ -363,6 +369,11 @@ public sealed partial class Transform : IEquatable<Transform>
     {
         if (isIdentity)
             return b;
+        return ApplyBounds(m, b);
+    }
+
+    internal static Bounds3f ApplyBounds(in SquareMatrix4 m, in Bounds3f b)
+    {
         // Arvo's affine fast path (matches corner transform for finite non-empty bounds).
         if (m[3, 0] == 0 && m[3, 1] == 0 && m[3, 2] == 0 && m[3, 3] == 1)
         {
@@ -387,9 +398,10 @@ public sealed partial class Transform : IEquatable<Transform>
                 return new Bounds3f(new Point3f(minX, minY, minZ), new Point3f(maxX, maxY, maxZ));
             }
         }
+        SquareMatrix4 columns = Transpose(m);
         Bounds3f bt = new();
         for (int i = 0; i < 8; ++i)
-            bt = Union(bt, Apply(b.Corner(i)));
+            bt = Union(bt, ApplyPointCols(columns, b.Corner(i)));
         return bt;
     }
 

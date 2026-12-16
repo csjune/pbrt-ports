@@ -13,6 +13,7 @@
 // reference GCC build evaluates them (right to left for function and
 // constructor arguments, left to right within braces).
 
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
@@ -2953,15 +2954,9 @@ internal sealed class Tensor
         /// Specifies both rank and size along each dimension
         public ulong[] shape = [];
 
-        /// The tensor's data
-        public byte[] data = [];
-
-        public float[] AsFloats()
-        {
-            float[] f = new float[data.Length / 4];
-            Buffer.BlockCopy(data, 0, f, 0, f.Length * 4);
-            return f;
-        }
+        // All fields share the file buffer until the interpolants have been built.
+        public ReadOnlyMemory<byte> data;
+        public ReadOnlySpan<float> AsFloats() => MemoryMarshal.Cast<byte, float>(data.Span);
     }
 
     private readonly Dictionary<string, Field> m_fields = [];
@@ -3050,11 +3045,12 @@ internal sealed class Tensor
             {
                 ulong size_value = BitConverter.ToUInt64(Read(8, "&size_value"));
                 shape[j] = size_value;
-                total_size *= shape[j];
+                Assert(size_value == 0 || total_size <= m_size / size_value, "Invalid field size.");
+                total_size *= size_value;
             }
 
-            Assert(offset + total_size <= (ulong)file.Length, "Unable to read data.get().");
-            byte[] data = file.AsSpan((int)offset, (int)total_size).ToArray();
+            Assert(offset <= m_size && total_size <= m_size - offset, "Unable to read data.get().");
+            ReadOnlyMemory<byte> data = file.AsMemory((int)offset, (int)total_size);
 
             m_fields[name] = new Field { dtype = (Type)dtype, offset = offset, shape = shape, data = data };
         }
@@ -3167,7 +3163,7 @@ public sealed class MeasuredBxDFData
         }
 
         MeasuredBxDFData brdf = new() { filename = filename, isotropic = phi_i.shape[0] <= 2 };
-        float[] phi_i_data = phi_i.AsFloats(), theta_i_data = theta_i.AsFloats();
+        float[] phi_i_data = phi_i.AsFloats().ToArray(), theta_i_data = theta_i.AsFloats().ToArray();
 
         if (!brdf.isotropic)
         {
@@ -3193,7 +3189,7 @@ public sealed class MeasuredBxDFData
                                                [(int)phi_i.shape[0], (int)theta_i.shape[0]], [phi_i_data, theta_i_data]);
 
         /* Copy wavelength information */
-        brdf.wavelengths = wavelengths.AsFloats();
+        brdf.wavelengths = wavelengths.AsFloats().ToArray();
 
         /* Construct spectral interpolant */
         brdf.spectra = new PiecewiseLinear2D(spectra.AsFloats(), (int)spectra.shape[4], (int)spectra.shape[3],
@@ -3216,7 +3212,7 @@ public sealed class MeasuredBxDF : BxDF
     private readonly MeasuredBxDFData brdf;
     private readonly SampledWavelengths lambda;
 
-    private static readonly Dictionary<string, MeasuredBxDFData?> loadedData = [];
+    private static readonly Dictionary<string, Lazy<MeasuredBxDFData?>> loadedData = [];
 
     // MeasuredBxDF Public Methods
     public MeasuredBxDF(MeasuredBxDFData brdf, in SampledWavelengths lambda)
@@ -3227,11 +3223,22 @@ public sealed class MeasuredBxDF : BxDF
 
     public static MeasuredBxDFData? BRDFDataFromFile(string filename)
     {
+        Lazy<MeasuredBxDFData?> load;
         lock (loadedData)
         {
-            if (!loadedData.ContainsKey(filename))
-                loadedData[filename] = MeasuredBxDFData.Create(filename);
-            return loadedData[filename];
+            if (!loadedData.TryGetValue(filename, out load!))
+                loadedData[filename] = load = new(() => MeasuredBxDFData.Create(filename));
+        }
+        try
+        {
+            return load.Value;
+        }
+        catch
+        {
+            lock (loadedData)
+                if (loadedData.GetValueOrDefault(filename) == load)
+                    loadedData.Remove(filename);
+            throw;
         }
     }
 

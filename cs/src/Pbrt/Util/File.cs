@@ -104,8 +104,9 @@ public static partial class Util
         }
     }
 
-    // ISIZE is little-endian and modulo 2^32. Never use the untrusted
-    // trailer to size the tokenizer's working set.
+    // GZipStream checks CRC and ISIZE independently for every member.
+    // The final ISIZE is only the last member's size modulo 2^32, never
+    // the total size of a concatenated stream.
     internal static GZipStream OpenGzip(string filename, out uint size)
     {
         FileStream file = File.OpenRead(filename);
@@ -138,9 +139,14 @@ public static partial class Util
                 throw new InvalidDataException("Gzip output too large for a byte array");
             byte[] result = GC.AllocateUninitializedArray<byte>((int)size);
             gz.ReadExactly(result);
-            if (gz.ReadByte() != -1)
-                throw new InvalidDataException("Invalid gzip size");
-            return result;
+            int extra = gz.ReadByte();
+            if (extra < 0)
+                return result;
+            using MemoryStream combined = new();
+            combined.Write(result);
+            combined.WriteByte((byte)extra);
+            gz.CopyTo(combined);
+            return combined.ToArray();
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
         {

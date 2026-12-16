@@ -126,6 +126,36 @@ public class FileTests
     }
 
     [Fact]
+    public void GzipMembersAreConcatenatedAndValidated()
+    {
+        string fn = inTestDir("members.gz");
+        string large = new('a', 80000);
+        using (FileStream output = File.Create(fn))
+        {
+            foreach (string member in new[] { large, "b tail" })
+            {
+                using var gzip = new System.IO.Compression.GZipStream(output,
+                    System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true);
+                gzip.Write(System.Text.Encoding.UTF8.GetBytes(member));
+            }
+        }
+        Assert.Equal(large + "b tail", System.Text.Encoding.UTF8.GetString(ReadDecompressedFileContents(fn)));
+        using (Tokenizer? tokens = Tokenizer.CreateFromFile(fn, (msg, _) => Assert.Fail(msg)))
+        {
+            Assert.NotNull(tokens);
+            Assert.Equal(large + "b", tokens.Next()?.token);
+            Assert.Equal("tail", tokens.Next()?.token);
+            Assert.Null(tokens.Next());
+        }
+
+        byte[] bytes = File.ReadAllBytes(fn);
+        bytes[^4] ^= 1; // Bad ISIZE in the second member.
+        File.WriteAllBytes(fn, bytes);
+        Assert.Throws<FatalErrorException>(() => ReadDecompressedFileContents(fn));
+        Assert.True(RemoveFile(fn));
+    }
+
+    [Fact]
     public void Decompress()
     {
         string fn = inTestDir("data.gz");

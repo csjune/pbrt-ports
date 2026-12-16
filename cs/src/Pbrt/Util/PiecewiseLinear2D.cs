@@ -213,15 +213,22 @@ public sealed class PiecewiseLinear2D
 
         int n_values = xSize * ySize;
 
-        m_data = new float[slices * n_values];
-        m_marginal_cdf = [];
-        m_conditional_cdf = [];
+        m_data = GC.AllocateUninitializedArray<float>(checked(slices * n_values));
+        m_marginal_cdf = m_conditional_cdf = [];
+        if (!buildCdf && !normalize)
+        {
+            // Spectral tables need only one uniform scaling pass.
+            float scale = (float)(1f / HProd(m_inv_patch_size));
+            for (int i = 0; i < m_data.Length; ++i)
+                m_data[i] = data[i] * scale;
+            return;
+        }
 
         int dataIn = 0;
         if (buildCdf)
         {
-            m_marginal_cdf = new float[slices * m_size.y];
-            m_conditional_cdf = new float[slices * n_values];
+            m_marginal_cdf = GC.AllocateUninitializedArray<float>(slices * m_size.y);
+            m_conditional_cdf = GC.AllocateUninitializedArray<float>(m_data.Length);
 
             Span<float> marginal_cdf = m_marginal_cdf, conditional_cdf = m_conditional_cdf,
                         data_out = m_data;
@@ -274,24 +281,19 @@ public sealed class PiecewiseLinear2D
 
             for (int slice = 0; slice < slices; ++slice)
             {
-                float normalization = (float)(1f / HProd(m_inv_patch_size));
-                if (normalize)
+                double sum = 0.0;
+                for (int y = 0; y < m_size.y - 1; ++y)
                 {
-                    double sum = 0.0;
-                    for (int y = 0; y < m_size.y - 1; ++y)
+                    int i = y * xSize;
+                    for (int x = 0; x < m_size.x - 1; ++x, ++i)
                     {
-                        int i = y * xSize;
-                        for (int x = 0; x < m_size.x - 1; ++x, ++i)
-                        {
-                            float v00 = data[dataIn + i], v10 = data[dataIn + i + 1],
-                                  v01 = data[dataIn + i + xSize], v11 = data[dataIn + i + 1 + xSize],
-                                  avg = .25f * (v00 + v10 + v01 + v11);
-                            sum += (double)avg;
-                        }
+                        float v00 = data[dataIn + i], v10 = data[dataIn + i + 1],
+                              v01 = data[dataIn + i + xSize], v11 = data[dataIn + i + 1 + xSize],
+                              avg = .25f * (v00 + v10 + v01 + v11);
+                        sum += (double)avg;
                     }
-                    normalization = (float)(1.0 / sum);
                 }
-
+                float normalization = (float)(1.0 / sum);
                 for (int k = 0; k < n_values; ++k)
                     data_out[k] = data[dataIn + k] * normalization;
 

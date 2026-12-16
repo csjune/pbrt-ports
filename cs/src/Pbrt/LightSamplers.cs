@@ -265,6 +265,7 @@ public struct CompactLightBounds
         Float radius2 = LengthSquared(halfDiag);
         Float radius = FMath.Sqrt(radius2);
         Float d2 = FMath.Max(rawD2, radius);
+        if (d2 == 0) d2 = (Float)1e-12;
 
         const Float kCosScale = (Float)2 / (Float)32767;
         Float cosTheta_o = (Float)QCosTheta_o * kCosScale - 1;
@@ -289,7 +290,7 @@ public struct CompactLightBounds
         if (cosThetap <= cosTheta_e)
             return 0;
 
-        Float importance = phi * cosThetap / d2;
+        Float importance = FMath.Min(phi * cosThetap / d2, Float.MaxValue);
         DCHECK_GE(importance, -(Float)1e-3);
         if (hasNormal)
         {
@@ -406,8 +407,8 @@ public struct CompactLightBounds
             float d2_1 = MathF.Max(rawD2_1, rad1);
             Vector128<float> vImp = Sse.Divide(
                 Vector128.Create(num0, num1, 0f, 0f),
-                Vector128.Create(num0 > 0f ? d2_0 : 1f, num1 > 0f ? d2_1 : 1f, 1f, 1f));
-            vImp = Sse.Max(vImp, zero);
+                Vector128.Create(d2_0 > 0 ? d2_0 : 1e-12f, d2_1 > 0 ? d2_1 : 1e-12f, 1f, 1f));
+            vImp = Sse.Min(Sse.Max(vImp, zero), Vector128.Create(float.MaxValue));
             imp0 = vImp.GetElement(0);
             imp1 = vImp.GetElement(1);
             return;
@@ -582,8 +583,8 @@ public sealed class BVHLightSampler : LightSampler
                 float d2_1 = MathF.Max(rawD2_1, Rad1);
                 Vector128<float> vImp = Sse.Divide(
                     Vector128.Create(num0, num1, 0f, 0f),
-                    Vector128.Create(num0 > 0f ? d2_0 : 1f, num1 > 0f ? d2_1 : 1f, 1f, 1f));
-                vImp = Sse.Max(vImp, zero);
+                    Vector128.Create(d2_0 > 0 ? d2_0 : 1e-12f, d2_1 > 0 ? d2_1 : 1e-12f, 1f, 1f));
+                vImp = Sse.Min(Sse.Max(vImp, zero), Vector128.Create(float.MaxValue));
                 imp0 = vImp.GetElement(0);
                 imp1 = vImp.GetElement(1);
                 return;
@@ -603,6 +604,7 @@ public sealed class BVHLightSampler : LightSampler
             Float dx = pRel.x - cx, dy = pRel.y - cy, dz = pRel.z - cz;
             Float rawD2 = dx * dx + dy * dy + dz * dz;
             Float d2 = FMath.Max(rawD2, rad);
+            if (d2 == 0) d2 = (Float)1e-12;
             Float invD = rawD2 > 0 ? (Float)1 / FMath.Sqrt(rawD2) : 0;
             Float wix = dx * invD, wiy = dy * invD, wiz = dz * invD;
             Float cosW = wx * wix + wy * wiy + wz * wiz;
@@ -621,7 +623,7 @@ public sealed class BVHLightSampler : LightSampler
             if (cosP <= cosE)
                 return 0;
 
-            Float importance = phi * cosP / d2;
+            Float importance = FMath.Min(phi * cosP / d2, Float.MaxValue);
             if (hasNormal)
             {
                 Float cosI = FMath.Abs(wix * n.x + wiy * n.y + wiz * n.z);
@@ -640,8 +642,10 @@ public sealed class BVHLightSampler : LightSampler
     private readonly LightBVHNode[] nodes;
     private readonly PrecompSiblingPair[] interiorPairs;
     private readonly int minUid;
-    private readonly ulong[]? bitTrailById; // (1ul << 32) | bitTrail; 0 = absent/infinite
-    private readonly Dictionary<Light, uint>? lightToBitTrailFallback;
+    private readonly ulong[]? bitTrailById;
+    private readonly bool[]? hasTrail;
+    internal int MaxDepth { get; private set; }
+    private readonly Dictionary<Light, ulong>? lightToBitTrailFallback;
     private readonly Float pInfinite;
     private readonly Float oneMinusPInfinite;
     private readonly Float infiniteLightPMF;
@@ -680,9 +684,10 @@ public sealed class BVHLightSampler : LightSampler
             {
                 minUid = minId;
                 bitTrailById = new ulong[(int)span];
+                hasTrail = new bool[(int)span];
             }
             else
-                lightToBitTrailFallback = new Dictionary<Light, uint>(bvhLights.Count, ReferenceEqualityComparer.Instance);
+                lightToBitTrailFallback = new Dictionary<Light, ulong>(bvhLights.Count, ReferenceEqualityComparer.Instance);
             buildBVH(buildNodes, CollectionsMarshal.AsSpan(bvhLights), 0, bvhLights.Count, 0, 0);
         }
         infiniteLights = [.. infLights];
@@ -734,22 +739,24 @@ public sealed class BVHLightSampler : LightSampler
             interiorPairs = [];
         }
 
-        // (sizeof(LightBVHNode) is 32 (64 with Float = double), sizeof(uint32_t)
-        // 4 and sizeof(Light) 8 in pbrt.)
-        lightBVHBytes.Add(nodes.Length * (sizeof(Float) == sizeof(float) ? 32 : 64) + PbrtHashMapCapacity(bvhLights.Count) * 4 + lights.Length * 8 +
-                          infiniteLights.Length * 8);
+        long trailBytes = bitTrailById != null ? bitTrailById.LongLength * (sizeof(ulong) + sizeof(bool))
+            : (long)(lightToBitTrailFallback?.EnsureCapacity(0) ?? 0) * (IntPtr.Size + sizeof(ulong) + 3 * sizeof(int));
+        lightBVHBytes.Add(nodes.LongLength * Unsafe.SizeOf<LightBVHNode>() +
+                          interiorPairs.LongLength * Unsafe.SizeOf<PrecompSiblingPair>() + trailBytes +
+                          (this.lights.LongLength + infiniteLights.LongLength) * IntPtr.Size);
     }
 
-    // The capacity of pbrt's HashMap after n insertions, for the memory
-    // statistic: it starts with 8 entries and grows to max(64, 2 * capacity)
-    // when more than a third full.
-    private static int PbrtHashMapCapacity(int n)
+    // Scale both weights together if their sum overflows. Both traversal
+    // directions must use exactly the same discrete distribution.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Float WeightSum(ref Float a, ref Float b)
     {
-        int capacity = 8;
-        for (int k = 1; k <= n; ++k)
-            if (3 * k > capacity)
-                capacity = Math.Max(64, 2 * capacity);
-        return capacity;
+        Float sum = a + b;
+        if (Float.IsFinite(sum))
+            return sum;
+        a = FMath.Min(a, Float.MaxValue) * (Float)0.5;
+        b = FMath.Min(b, Float.MaxValue) * (Float)0.5;
+        return a + b;
     }
 
     public override bool TrySample(in LightSampleContext ctx, Float u, out SampledLight sampled)
@@ -795,8 +802,8 @@ public sealed class BVHLightSampler : LightSampler
             {
                 ref readonly PrecompSiblingPair pair = ref Unsafe.Add(ref pairsBase, pairIndex);
                 pair.Importance2(pRel, n, hasNormal, out Float c0, out Float c1);
-                Float sum = c0 + c1;
-                if (sum == 0)
+                Float sum = WeightSum(ref c0, ref c1);
+                if (!(sum > 0))
                 {
                     sampled = default;
                     return false;
@@ -835,16 +842,13 @@ public sealed class BVHLightSampler : LightSampler
     public override Float PMF(in LightSampleContext ctx, Light light)
     {
         // Handle infinite _light_ PMF computation via O(1) dense lookup table
-        uint bitTrail;
+        ulong bitTrail;
         if (bitTrailById is not null)
         {
             uint off = (uint)(light.samplerUid - minUid);
-            if (off >= (uint)bitTrailById.Length)
+            if (off >= (uint)bitTrailById.Length || !hasTrail![off])
                 return infinitePMFReturn;
-            ulong entry = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bitTrailById), (int)off);
-            if (entry == 0)
-                return infinitePMFReturn;
-            bitTrail = (uint)entry;
+            bitTrail = bitTrailById[off];
         }
         else if (lightToBitTrailFallback is null || !lightToBitTrailFallback.TryGetValue(light, out bitTrail))
             return infinitePMFReturn;
@@ -870,10 +874,12 @@ public sealed class BVHLightSampler : LightSampler
         {
             ref readonly PrecompSiblingPair pair = ref Unsafe.Add(ref pairsBase, pairIndex);
             pair.Importance2(pRel, n, hasNormal, out Float ci0, out Float ci1);
+            Float sum = WeightSum(ref ci0, ref ci1);
+            if (!(sum > 0)) return 0;
             bool takeRight = (bitTrail & 1) != 0;
             Float cib = takeRight ? ci1 : ci0;
-            DCHECK_GT(cib, 0);
-            pmf *= cib / (ci0 + ci1);
+            if (!(cib > 0)) return 0;
+            pmf *= cib / sum;
 
             int target = takeRight ? pair.Child1Target : pair.Child0Target;
             if (target < 0)
@@ -928,19 +934,24 @@ public sealed class BVHLightSampler : LightSampler
     }
 
     private (int, LightBounds) buildBVH(List<LightBVHNode> buildNodes, Span<(int, LightBounds)> bvhLights,
-                                        int start, int end, uint bitTrail, int depth)
+                                        int start, int end, ulong bitTrail, int depth)
     {
         DCHECK_LT(start, end);
         // Initialize leaf node if only a single light remains
         if (end - start == 1)
         {
+            MaxDepth = Math.Max(MaxDepth, depth);
             int leafIndex = buildNodes.Count;
             CompactLightBounds leafBounds = new(bvhLights[start].Item2, allLightBounds);
             int lightIndex = bvhLights[start].Item1;
             buildNodes.Add(LightBVHNode.MakeLeaf((uint)lightIndex, leafBounds));
             Light leafLight = lights[lightIndex];
             if (bitTrailById is not null)
-                bitTrailById[leafLight.samplerUid - minUid] = (1ul << 32) | bitTrail;
+            {
+                int offset = leafLight.samplerUid - minUid;
+                bitTrailById[offset] = bitTrail;
+                hasTrail![offset] = true;
+            }
             else
                 lightToBitTrailFallback![leafLight] = bitTrail;
             return (leafIndex, bvhLights[start].Item2);
@@ -1028,7 +1039,7 @@ public sealed class BVHLightSampler : LightSampler
         CHECK_LT(depth, 64);
         (int, LightBounds) child0 = buildBVH(buildNodes, bvhLights, start, mid, bitTrail, depth + 1);
         DCHECK_EQ(nodeIndex + 1, child0.Item1);
-        (int, LightBounds) child1 = buildBVH(buildNodes, bvhLights, mid, end, bitTrail | (1u << depth), depth + 1);
+        (int, LightBounds) child1 = buildBVH(buildNodes, bvhLights, mid, end, bitTrail | (1UL << depth), depth + 1);
 
         // Initialize interior node and return node index and bounds
         LightBounds lbu = Union(child0.Item2, child1.Item2);

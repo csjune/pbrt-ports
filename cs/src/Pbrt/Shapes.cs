@@ -3139,11 +3139,28 @@ public sealed class BilinearPatch : Shape
     }
 
     // Bilinear Patch Inline Functions
+    private struct AnyHit { }
+    private struct ClosestHit { }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IntersectBilinearPatchP(in Ray r, Float tMax, Point3f p00, Point3f p10,
+                                                  Point3f p01, Point3f p11) =>
+        IntersectPatch<AnyHit>(in r, tMax, p00, p10, p01, p11, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryIntersectBilinearPatch(in Ray r, Float tMax, Point3f p00, Point3f p10,
+                                                 Point3f p01, Point3f p11, out BilinearIntersection isect) =>
+        IntersectPatch<ClosestHit>(in r, tMax, p00, p10, p01, p11, out isect);
+
+    // Specialize the shared solver so opaque visibility rays need neither UVs
+    // nor the second root after the first valid hit.
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static bool TryIntersectBilinearPatch(in Ray r, Float tMax, Point3f p00, Point3f p10,
-                                                 Point3f p01, Point3f p11, out BilinearIntersection isect)
+    private static bool IntersectPatch<TMode>(in Ray r, Float tMax, Point3f p00, Point3f p10,
+                                               Point3f p01, Point3f p11, out BilinearIntersection isect)
+        where TMode : struct
     {
+        Unsafe.SkipInit(out isect);
         // Find quadratic coefficients for distance from ray to $u$ iso-lines
         Vector3f e01 = p01 - p00;
         Vector3f e11 = p11 - p10;
@@ -3214,6 +3231,8 @@ public sealed class BilinearPatch : Shape
                 Float t1Val = t1 * invP2;
                 if (t1Val < t)
                 {
+                    if (typeof(TMode) == typeof(AnyHit))
+                        return true;
                     u = u1;
                     v = v1 * invP2;
                     t = t1Val;
@@ -3241,6 +3260,8 @@ public sealed class BilinearPatch : Shape
                 Float t2Val = t2 * invP2;
                 if (t2Val < t)
                 {
+                    if (typeof(TMode) == typeof(AnyHit))
+                        return true;
                     t = t2Val;
                     u = u2;
                     v = v2 * invP2;
@@ -3283,7 +3304,7 @@ public sealed class BilinearPatch : Shape
     public override bool IntersectP(in Ray ray, Float tMax = Infinity)
     {
         GetVertices(out Point3f p00, out Point3f p10, out Point3f p01, out Point3f p11);
-        return TryIntersectBilinearPatch(in ray, tMax, p00, p10, p01, p11, out _);
+        return IntersectBilinearPatchP(in ray, tMax, p00, p10, p01, p11);
     }
 
     [SkipLocalsInit]

@@ -10,6 +10,51 @@ namespace Pbrt.Tests;
 
 public class AggregatesTests
 {
+#if !PBRT_FLOAT_AS_DOUBLE
+    [Theory]
+    [InlineData(224)]
+    [InlineData(256)]
+    public void TraversalStackSpillsWithoutLosingPendingChildren(int capacity)
+    {
+        Span<int> stack = stackalloc int[capacity];
+        int sp = 0;
+        for (int node = 0; node < 150; ++node)
+        {
+            stack = MBVH8Tree.ReserveChildren(stack, sp);
+            for (int i = 0; i < 8; ++i)
+                stack[sp++] = node * 8 + i;
+            --sp;
+        }
+        Assert.True(stack.Length > capacity * 2);
+        while (sp > 0)
+        {
+            --sp;
+            Assert.Equal(sp / 7 * 8 + sp % 7, stack[sp]);
+        }
+    }
+
+    [Fact]
+    public void ParallelHoareSplitIsAPermutation()
+    {
+        var prims = new MBVH8Tree.BVHBuildPrim[65539];
+        for (int i = 0; i < prims.Length; ++i)
+        {
+            float x = i % 5 == 0 ? 0 : 10;
+            prims[i] = new() { MinX = x, MaxX = x + 1, MaxY = 1, MaxZ = 1, ElemIndex = i };
+        }
+        int left = MBVH8Tree.PartitionForTesting(prims, 0.5f, 10);
+        Assert.Equal((prims.Length + 4) / 5, left);
+        bool[] seen = new bool[prims.Length];
+        for (int i = 0; i < prims.Length; ++i)
+        {
+            int id = prims[i].ElemIndex;
+            Assert.False(seen[id]);
+            seen[id] = true;
+            Assert.Equal(i < left, id % 5 == 0);
+        }
+    }
+#endif
+
     private static List<Primitive> RandomScene(RNG rng, int nTris, int nSpheres, bool quantize)
     {
         Float Coord() => quantize ? (int)(rng.Uniform<Float>() * 17 - 8) * 0.5f : Lerp(rng.Uniform<Float>(), -10, 10);
@@ -172,6 +217,33 @@ public class AggregatesTests
     private sealed class ConstantAlpha(Float a) : FloatTexture
     {
         public override Float Evaluate(in TextureEvalContext ctx) => a;
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void TwoTriangleAlphaInstance(int opacity)
+    {
+        TriangleMesh mesh = new(new Transform(), false, [0, 1, 2, 1, 3, 2],
+            [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0), new(1, 1, 0)], null, null, null, null);
+        ConstantAlpha alpha = new(opacity);
+        List<Primitive> triangles = [];
+        foreach (Shape shape in Triangle.CreateTriangles(mesh))
+            triangles.Add(new GeometricPrimitive(shape, null, null, default, alpha));
+        Transform placement = Translate(new Vector3f(1, 2, 3)) * Scale(2, 1, 0.5f);
+        TransformedPrimitive instance = new(new BVHAggregate(triangles), placement);
+        BVHAggregate tree = new([instance]);
+        foreach (Float x in new Float[] { 0.25f, 0.5f, 0.75f, 1.5f })
+        {
+            Point3f origin = placement.Apply(new Point3f(x, 0.5f, -2));
+            Ray ray = new(origin, new Vector3f(0, 0, 1));
+            bool expected = opacity == 1 && x < 1;
+            Assert.False(tree.IntersectP(ray, 0.5f));
+            Assert.Equal(expected, tree.IntersectP(ray));
+            Assert.Equal(expected, tree.TryIntersect(ray, 2, out ShapeIntersection si));
+            if (expected)
+                Assert.True(Distance(si.intr.p(), new Point3f(origin.x, origin.y, 3)) < 1e-5f);
+        }
     }
 
     [Fact]

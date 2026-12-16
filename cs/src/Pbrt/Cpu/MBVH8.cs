@@ -130,13 +130,34 @@ internal struct CurveParentSegment
     }
 }
 
+// Static instances need the inverse columns for rays and the forward
+// matrix for bounds and winning hits. Keep both at full precision, including
+// the homogeneous row, without retaining the other two matrix copies.
+internal sealed class StaticInstanceTransform(Transform transform)
+{
+    private readonly SquareMatrix4 inverseColumns = Transpose(transform.GetInverseMatrix());
+    private readonly SquareMatrix4 forward = transform.GetMatrix();
+    private readonly bool identity = transform.IsIdentity();
+
+    public Transform Expand() => new(forward, Transpose(inverseColumns));
+
+    public Bounds3f Apply(in Bounds3f bounds) => identity ? bounds : Transform.ApplyBounds(forward, bounds);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Ray ApplyInverse(in Ray ray, ref float tMax) =>
+        identity ? ray : Transform.ApplyInverseRayCols(inverseColumns, ray, ref tMax);
+
+    public SurfaceInteraction Apply(in SurfaceInteraction si) =>
+        identity ? si : Transform.ApplySurfaceInteractionMatrices(forward, Transpose(inverseColumns), si);
+}
+
 internal readonly struct HotInstanceEntry
 {
     public readonly MBVH8Tree ChildTree;
-    public readonly Transform RenderFromPrimitive;
+    public readonly StaticInstanceTransform RenderFromPrimitive;
     public readonly Bounds3f WorldBounds;
 
-    public HotInstanceEntry(MBVH8Tree childTree, Transform renderFromPrimitive, Bounds3f worldBounds)
+    public HotInstanceEntry(MBVH8Tree childTree, StaticInstanceTransform renderFromPrimitive, Bounds3f worldBounds)
     {
         ChildTree = childTree;
         RenderFromPrimitive = renderFromPrimitive;
@@ -220,7 +241,7 @@ internal sealed class BVHBatchInput
         TotalPrimitives += seg.SubCount();
     }
 
-    public void AddInstance(MBVH8Tree childTree, Transform renderFromPrimitive, Bounds3f worldBounds)
+    public void AddInstance(MBVH8Tree childTree, StaticInstanceTransform renderFromPrimitive, Bounds3f worldBounds)
     {
         Instances.Add(new HotInstanceEntry(childTree, renderFromPrimitive, worldBounds));
         TotalPrimitives += 1;
@@ -469,7 +490,7 @@ internal sealed class BVHBatchInput
                      tp.InnerPrimitive is BVHAggregate childBvh &&
                      childBvh.MBVH is { IsEmpty: false } childTree)
             {
-                batch.AddInstance(childTree, tp.RenderFromPrimitive, tp.Bounds());
+                batch.AddInstance(childTree, new StaticInstanceTransform(tp.RenderFromPrimitive), tp.Bounds());
                 continue;
             }
 
@@ -597,7 +618,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     // ---- Unmanaged Build & Traversal Structs ----
 
     [StructLayout(LayoutKind.Sequential, Size = 32)]
-    private struct BVHBuildPrim
+    internal struct BVHBuildPrim
     {
         public float MinX, MinY, MinZ;
         public uint SourceId;
@@ -943,6 +964,20 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public Vector3f Ex, Ey, Ez;
     }
 
+    // Reserve a full fan-out once per branching node. The closest-hit sort
+    // temporarily pushes all eight, including the next child to visit.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Span<T> ReserveChildren<T>(Span<T> stack, int count) where T : unmanaged =>
+        count <= stack.Length - 8 ? stack : Grow(stack, count);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Span<T> Grow<T>(Span<T> stack, int count) where T : unmanaged
+    {
+        T[] larger = GC.AllocateUninitializedArray<T>(checked(stack.Length * 2));
+        stack[..count].CopyTo(larger);
+        return larger;
+    }
+
     private struct StackItem
     {
         public int Index;
@@ -1021,6 +1056,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     private readonly bool hasTri8;
     private readonly bool rootIsLeafOnly;
+    private readonly int smallAlphaCount;
 
     private struct FastSlab { }
     private struct SlowSlab { }
@@ -1396,6 +1432,9 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
             }
             rootIsLeafOnly = leafOnly;
+            if (leafOnly && mbvhNodes->ValidMask == 1 && mbvhNodes->Child[0] == 0 &&
+                (mbvhNodes->ChildType[0] & 0x0F) == TAG_TRI8_ALPHA_SINGLE && totalPrims <= 4)
+                smallAlphaCount = mbvhNodes->ChildType[0] >> 4;
         }
         finally
         {
@@ -2132,6 +2171,16 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
     }
 
+    internal static int PartitionForTesting(Span<BVHBuildPrim> primitives, float min, float extent)
+    {
+        fixed (BVHBuildPrim* p = primitives)
+        {
+            CHECK(TryParallelInPlaceSAHSplit(p, 0, primitives.Length, 0, min, extent, 4,
+                  new ParallelSplitScratch(), out int left, out _, out _, out _, out _));
+            return left;
+        }
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static bool TryParallelInPlaceSAHSplit(
@@ -2287,7 +2336,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 lOff = 0;
             }
         }
-        DCHECK(ir == nMisR && il == nMisL);
+        CHECK(ir == nMisR && il == nMisL);
 
         // Pass 2: Parallel in-place AVX2 32B disjoint range swaps (zero full-size scratch!)
         if (nJobs == 1)
@@ -5401,12 +5450,46 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         CHECK_GE(Dot(outGenericSi.intr.n, outGenericSi.intr.shading.n), 0f);
     }
 
+    // A one-block alpha prototype has no child ordering to resolve. Use
+    // the original watertight packet, fallback lanes and stochastic alpha test.
+    [SkipLocalsInit]
+    private bool IntersectSmallAlpha(in Ray ray, float tMax, ref RawHit hit)
+    {
+        RayTriPrecomp rp = MakeRayTriPrecomp(in ray);
+        float* scratch = stackalloc float[5 * 8];
+        Unsafe.SkipInit(out TriangleIntersection ti);
+        int lane = -1;
+        bool found = IntersectTri8AlphaClosest(tri8AlphaVerts, tri8AlphaLanes, smallAlphaCount,
+                                              in ray, in rp, scratch, ref tMax, ref ti, ref lane);
+        GC.KeepAlive(this);
+        if (!found)
+            return false;
+        hit.HitKind = HIT_TRI_ALPHA;
+        hit.THit = tMax;
+        hit.InstIndex = -1;
+        hit.LocalOrigin = ray.o;
+        hit.LocalDir = ray.d;
+        hit.BestTriTi = ti;
+        hit.BestAlphaLaneIdx = lane;
+        return true;
+    }
+
+    private bool IntersectSmallAlphaP(in Ray ray, float tMax)
+    {
+        RayTriPrecomp rp = MakeRayTriPrecomp(in ray);
+        bool found = IntersectTri8AlphaAny(tri8AlphaVerts, tri8AlphaLanes, smallAlphaCount, in ray, in rp, tMax);
+        GC.KeepAlive(this);
+        return found;
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool IntersectRaw(in Ray ray, float tMax, ref RawHit outHit, ref ShapeIntersection outGenericSi)
     {
         if (nNodes == 0 || !(tMax > 0f))
             return false;
+        if (smallAlphaCount != 0)
+            return IntersectSmallAlpha(in ray, tMax, ref outHit);
         float invX = 1f / ray.d.x, invY = 1f / ray.d.y, invZ = 1f / ray.d.z;
         bool fastSlab = MathF.Abs(invX) < 1e18f && MathF.Abs(invY) < 1e18f && MathF.Abs(invZ) < 1e18f;
         if (rootIsLeafOnly)
@@ -5881,7 +5964,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Unsafe.SkipInit(out CurveRayPrecomp curvePrecomp);
         bool curvePrecompReady = false;
 
-        StackItem* stack = stackalloc StackItem[224];
+        Span<StackItem> stack = stackalloc StackItem[224];
         float* tMins = stackalloc float[8];
         float* triScratch = stackalloc float[5 * 8];
         int sp = 0;
@@ -5958,6 +6041,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         continue;
                     }
 
+                    stack = ReserveChildren(stack, sp);
                     Avx.Store(tMins, tMinV);
                     int i1 = BitOperations.TrailingZeroCount(hitMask);
                     hitMask &= hitMask - 1;
@@ -6579,6 +6663,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     {
         if (nNodes == 0 || !(tMax > 0f))
             return false;
+        if (smallAlphaCount != 0)
+            return IntersectSmallAlphaP(in ray, tMax);
         float invX = 1f / ray.d.x, invY = 1f / ray.d.y, invZ = 1f / ray.d.z;
         bool fastSlab = MathF.Abs(invX) < 1e18f && MathF.Abs(invY) < 1e18f && MathF.Abs(invZ) < 1e18f;
         if (rootIsLeafOnly)
@@ -6763,7 +6849,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     HotQuad* q = hotQuads + (nint)(first + i);
                     if (i + 1 < cnt)
                         Sse.Prefetch0(q + 1);
-                    if (BilinearPatch.TryIntersectBilinearPatch(in ray, tMax, q->P00, q->P10, q->P01, q->P11, out _))
+                    if (BilinearPatch.IntersectBilinearPatchP(in ray, tMax, q->P00, q->P10, q->P01, q->P11))
                     {
                         hit = true;
                         break;
@@ -6824,8 +6910,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         float curveZMax = 0f;
         bool curvePrecompReady = false;
 
-        int* stackIdx = stackalloc int[256];
-        byte* stackType = stackalloc byte[256];
+        Span<int> stackIdx = stackalloc int[256];
+        Span<byte> stackType = stackalloc byte[256];
         int sp = 0;
 
         int curIdx = 0;
@@ -6881,6 +6967,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         continue;
                     }
 
+                    stackIdx = ReserveChildren(stackIdx, sp);
+                    stackType = ReserveChildren(stackType, sp);
                     // Prioritize leaf children first for faster shadow-ray early exit
                     int chosen = i0;
                     byte chosenType = node->ChildType[i0];
@@ -6985,7 +7073,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         HotQuad* q = hotQuads + (nint)(first + i);
                         if (i + 1 < cnt)
                             Sse.Prefetch0(q + 1);
-                        if (BilinearPatch.TryIntersectBilinearPatch(in ray, tMax, q->P00, q->P10, q->P01, q->P11, out _))
+                        if (BilinearPatch.IntersectBilinearPatchP(in ray, tMax, q->P00, q->P10, q->P01, q->P11))
                             goto Hit;
                     }
                 }
@@ -7081,9 +7169,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 long vi = (long)blpIdx * 4;
                 Point3f[] pts = b.Mesh.p;
                 int[] indices = b.Mesh.vertexIndices;
-                return BilinearPatch.TryIntersectBilinearPatch(
-                    in ray, tMax, pts[indices[vi]], pts[indices[vi + 1]], pts[indices[vi + 2]], pts[indices[vi + 3]],
-                    out _);
+                return BilinearPatch.IntersectBilinearPatchP(
+                    in ray, tMax, pts[indices[vi]], pts[indices[vi + 1]], pts[indices[vi + 2]], pts[indices[vi + 3]]);
             }
 
             case KIND_CURVE:

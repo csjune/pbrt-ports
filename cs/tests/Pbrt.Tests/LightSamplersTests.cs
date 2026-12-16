@@ -10,6 +10,65 @@ namespace Pbrt.Tests;
 [Collection("Options")]
 public class LightSamplersTests
 {
+    [Fact]
+    public void DeepLightTreePreservesRightTurnsBeyondBit31()
+    {
+        // Geometric spacing isolates the outermost light at each SAH split.
+        Light[] lights = new Light[38];
+        for (int i = 0; i < lights.Length; ++i)
+        {
+            Float x = Float.ScaleB(1, 3 * i - 57);
+            lights[i] = new PointLight(Translate(new Vector3f(x, x, 0)), default, new ConstantSpectrum(1), i + 1);
+        }
+        BVHLightSampler sampler = new(lights);
+        Assert.True(sampler.MaxDepth >= 33, $"depth {sampler.MaxDepth}");
+        Interaction ctx = new(new Point3f(0, 0, Float.ScaleB(1, 53)), 0, (Medium?)null);
+        HashSet<Light> sampled = [];
+        for (int i = 0; i < 4096; ++i)
+        {
+            Assert.True(sampler.TrySample(ctx, (i + (Float)0.5) / 4096, out SampledLight sample));
+            Assert.Equal(sample.p, sampler.PMF(ctx, sample.light));
+            sampled.Add(sample.light);
+        }
+        Assert.Contains(lights[1], sampled);
+        Assert.Contains(lights[2], sampled);
+    }
+
+    [Fact]
+    public void CoincidentPointLightsHaveFiniteImportanceAndPmf()
+    {
+        Light[] lights = [new PointLight(new Transform(), default, new ConstantSpectrum(1), 1),
+                          new PointLight(new Transform(), default, new ConstantSpectrum(1), 3)];
+        LightBounds lb = lights[0].Bounds()!.Value;
+        CompactLightBounds b = new(lb, lb.bounds);
+        Assert.True(Float.IsFinite(lb.Importance(default, default)));
+        Assert.True(Float.IsFinite(b.Importance(default, default, lb.bounds)));
+        CompactLightBounds.Importance2(b, b, default, default, default, false, out Float a, out Float c);
+        Assert.True(Float.IsFinite(a) && a > 0 && a == c);
+        BVHLightSampler sampler = new(lights);
+        LightSampleContext ctx = new(new Point3fi(new Point3f(0, 0, 0)), default, default);
+        AssertFloatEq(0.25f, sampler.PMF(ctx, lights[0]));
+        AssertFloatEq(0.75f, sampler.PMF(ctx, lights[1]));
+        foreach (Float u in new Float[] { 0, 0.5f })
+        {
+            Assert.True(sampler.TrySample(ctx, u, out SampledLight sample));
+            Assert.Equal(sample.p, sampler.PMF(ctx, sample.light));
+        }
+    }
+
+    [Fact]
+    public void LargeFiniteImportanceSumDoesNotOverflowPmf()
+    {
+        Float scale = Float.MaxValue / 32;
+        Light[] lights = [new PointLight(new Transform(), default, new ConstantSpectrum(1), scale),
+                          new PointLight(new Transform(), default, new ConstantSpectrum(1), scale)];
+        BVHLightSampler sampler = new(lights);
+        Interaction ctx = new(new Point3f(0, 0, 0.75f), 0, (Medium?)null);
+        Assert.True(sampler.TrySample(ctx, 0.75f, out SampledLight sample));
+        Assert.Equal((Float)0.5, sample.p);
+        Assert.Equal(sample.p, sampler.PMF(ctx, sample.light));
+    }
+
     // gtest's EXPECT_FLOAT_EQ: within 4 ULPs.
     private static void AssertFloatEq(Float expected, Float actual) =>
         Assert.True(Math.Abs(BitConverter.SingleToInt32Bits((float)expected) - BitConverter.SingleToInt32Bits((float)actual)) <= 4,

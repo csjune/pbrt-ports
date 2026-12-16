@@ -140,6 +140,7 @@ public struct LightBounds
         Float radius2 = LengthSquared(halfDiag);
         Float radius = FMath.Sqrt(radius2);
         Float d2 = FMath.Max(rawD2, radius);
+        if (d2 == 0) d2 = (Float)1e-12;
 
         // Compute sine and cosine of angle to vector _w_, $\theta_\roman{w}$
         Float invD = rawD2 > 0 ? (Float)1 / FMath.Sqrt(rawD2) : 0;
@@ -173,7 +174,7 @@ public struct LightBounds
             return 0;
 
         // Return final importance at reference point
-        Float importance = phi * cosThetap / d2;
+        Float importance = FMath.Min(phi * cosThetap / d2, Float.MaxValue);
         DCHECK_GE(importance, -(Float)1e-3);
         // Account for $\cos\theta_\roman{i}$ in importance at surfaces
         if (n != new Normal3f(0, 0, 0))

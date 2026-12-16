@@ -10,6 +10,7 @@
 // `WrapMode2D wrapMode = WrapMode::Clamp` defaults become overloads.
 
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -1083,6 +1084,32 @@ public sealed partial class Image
         });
 
         return resampledImage;
+    }
+
+    // Estimate live decode, resize and float pyramid scratch before queuing.
+    // Other formats and oversized PNGs get the entire budget to themselves.
+    internal static long TextureScratchBytes(string filename, long budget)
+    {
+        if (!HasExtension(filename, ".png"))
+            return budget;
+        Span<byte> header = stackalloc byte[24];
+        try
+        {
+            using FileStream file = File.OpenRead(filename);
+            file.ReadExactly(header);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return budget; // Let the decoder report the original error.
+        }
+        if (!header[12..16].SequenceEqual("IHDR"u8))
+            return budget;
+        int w = BinaryPrimitives.ReadInt32BigEndian(header[16..]);
+        int h = BinaryPrimitives.ReadInt32BigEndian(header[20..]);
+        if (w is < 1 or > 65536 || h is < 1 or > 65536)
+            return budget;
+        long pixels = (long)RoundUpPow2(w) * RoundUpPow2(h);
+        return Math.Clamp(pixels * 32, 1024 * 1024, budget);
     }
 
     public static List<Image> GeneratePyramid(Image image, WrapMode2D wrapMode) =>

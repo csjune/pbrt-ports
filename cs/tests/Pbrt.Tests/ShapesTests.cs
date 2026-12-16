@@ -356,6 +356,21 @@ public class ShapesTests
     }
 
     [Fact]
+    public void BilinearVisibilityChecksBothRootsAndStrictDistance()
+    {
+        // z = uv. The smaller u is farther away, so only the second root
+        // is visible when the segment ends between the two intersections.
+        Point3f p00 = new(0, 0, 0), p10 = new(1, 0, 0), p01 = new(0, 1, 0), p11 = new(1, 1, 1);
+        Ray ray = new(new Point3f(1, 1, 0.8125f), new Vector3f(-1, -1, -1));
+        foreach (Float limit in new Float[] { 0.25f, 0.5f, 1f })
+        {
+            bool visible = BilinearPatch.IntersectBilinearPatchP(ray, limit, p00, p10, p01, p11);
+            Assert.Equal(limit > 0.25f, visible);
+            Assert.Equal(IntersectBilinearPatch(ray, limit, p00, p10, p01, p11).HasValue, visible);
+        }
+    }
+
+    [Fact]
     public void BilinearPatchOffset()
     {
         RNG rng = new();

@@ -10,6 +10,23 @@ namespace Pbrt.Tests;
 [Collection("Options")]
 public class MediaTests
 {
+    [Fact]
+    public void ParallelSlabIncludesBothFacesForEitherSignedZero()
+    {
+        Bounds3f box = new(new Point3f(0, 0, 0), new Point3f(1, 1, 1));
+        foreach (Float zero in new Float[] { 0f, -0f })
+        foreach (Float face in new Float[] { 0, 1 })
+        {
+            Vector3f d = new(zero, 1, zero);
+            Assert.True(DDAMajorantIterator.IntersectBoundsFast(box, new Point3f(face, -1, 1 - face),
+                        d, 10, out Float near, out Float far));
+            Assert.Equal(1, near);
+            Assert.InRange(far, 2, (Float)2.00001);
+            Assert.False(DDAMajorantIterator.IntersectBoundsFast(box, new Point3f(face * 3 - 1, -1, face),
+                         d, 10, out _, out _));
+        }
+    }
+
     private static Medium MakeMedium(string type, string parameters, Transform? renderFromMedium = null) =>
         Medium.Create(type, ParamDictTests.Dict(parameters), renderFromMedium ?? new Transform(), null);
 

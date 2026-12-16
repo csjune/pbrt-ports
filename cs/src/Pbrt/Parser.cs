@@ -116,8 +116,6 @@ public sealed class Tokenizer : IDisposable
     private byte[] contents;
     private int pos, end;
     private Stream? input;
-    private uint? gzipSize;
-    private uint bytesRead;
     private bool pooled;
     private byte[]? escapeBuf;
 
@@ -147,10 +145,7 @@ public sealed class Tokenizer : IDisposable
             if (filename == "-")
                 tokenizer.input = Console.OpenStandardInput();
             else if (HasExtension(filename, ".gz"))
-            {
-                tokenizer.input = OpenGzip(filename, out uint size);
-                tokenizer.gzipSize = size;
-            }
+                tokenizer.input = OpenGzip(filename, out _);
             else
                 tokenizer.input = File.OpenRead(filename);
 
@@ -178,13 +173,13 @@ public sealed class Tokenizer : IDisposable
     {
         input?.Dispose();
         input = null;
+        tokenizerMemory.Add(-contents.LongLength - (escapeBuf?.LongLength ?? 0));
         if (pooled)
-        {
             ArrayPool<byte>.Shared.Return(contents);
-            contents = [];
-            pooled = false;
-            pos = end = 0;
-        }
+        contents = [];
+        escapeBuf = null;
+        pooled = false;
+        pos = end = 0;
     }
 
     // Retain at most the unfinished token. Re-scanning it from its original
@@ -197,6 +192,7 @@ public sealed class Tokenizer : IDisposable
         {
             byte[] larger = ArrayPool<byte>.Shared.Rent(checked(keep * 2));
             contents.CopyTo(larger, 0);
+            tokenizerMemory.Add(larger.Length - contents.Length);
             ArrayPool<byte>.Shared.Return(contents);
             contents = larger;
         }
@@ -208,13 +204,10 @@ public sealed class Tokenizer : IDisposable
         int space = contents.Length - keep;
         int n = input!.ReadAtLeast(contents.AsSpan(keep), space, throwOnEndOfStream: false);
         end = keep + n;
-        bytesRead += (uint)n;
         if (n < space)
         {
             input.Dispose();
             input = null;
-            if (gzipSize.HasValue && bytesRead != gzipSize.Value)
-                throw new InvalidDataException("Invalid gzip size");
         }
     }
 
@@ -405,7 +398,11 @@ public sealed class Tokenizer : IDisposable
 
                 int rawLen = p - tokenStart;
                 if (escapeBuf == null || escapeBuf.Length < rawLen)
-                    escapeBuf = new byte[Math.Max(256, rawLen)];
+                {
+                    byte[] larger = new byte[Math.Max(256, rawLen)];
+                    tokenizerMemory.Add(larger.Length - (escapeBuf?.Length ?? 0));
+                    escapeBuf = larger;
+                }
                 int outLen = 0;
                 for (int i = tokenStart; i < p; ++i)
                 {

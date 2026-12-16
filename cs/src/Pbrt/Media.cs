@@ -149,32 +149,28 @@ public struct DDAMajorantIterator
         Float t0 = 0, t1 = tMax;
         Float robust = 1 + 2 * Gamma(3);
 
-        Float invX = 1 / d.x;
-        Float tNear = (b.pMin.x - o.x) * invX;
-        Float tFar = (b.pMax.x - o.x) * invX;
-        if (tNear > tFar) (tNear, tFar) = (tFar, tNear);
-        tFar *= robust;
-        t0 = tNear > t0 ? tNear : t0;
-        t1 = tFar < t1 ? tFar : t1;
-        if (t0 > t1) { hitt0 = hitt1 = 0; return false; }
+        if (!ClipAxis(b.pMin.x, b.pMax.x, o.x, d.x, robust, ref t0, ref t1) ||
+            !ClipAxis(b.pMin.y, b.pMax.y, o.y, d.y, robust, ref t0, ref t1) ||
+            !ClipAxis(b.pMin.z, b.pMax.z, o.z, d.z, robust, ref t0, ref t1))
+        {
+            hitt0 = hitt1 = 0;
+            return false;
+        }
 
-        Float invY = 1 / d.y;
-        tNear = (b.pMin.y - o.y) * invY;
-        tFar = (b.pMax.y - o.y) * invY;
-        if (tNear > tFar) (tNear, tFar) = (tFar, tNear);
-        tFar *= robust;
-        t0 = tNear > t0 ? tNear : t0;
-        t1 = tFar < t1 ? tFar : t1;
-        if (t0 > t1) { hitt0 = hitt1 = 0; return false; }
-
-        Float invZ = 1 / d.z;
-        tNear = (b.pMin.z - o.z) * invZ;
-        tFar = (b.pMax.z - o.z) * invZ;
-        if (tNear > tFar) (tNear, tFar) = (tFar, tNear);
-        tFar *= robust;
-        t0 = tNear > t0 ? tNear : t0;
-        t1 = tFar < t1 ? tFar : t1;
-        if (t0 > t1) { hitt0 = hitt1 = 0; return false; }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool ClipAxis(Float min, Float max, Float origin, Float direction, Float pad,
+                             ref Float near, ref Float far)
+        {
+            if (direction == 0)
+                return origin >= min && origin <= max;
+            Float inv = 1 / direction;
+            Float a = (min - origin) * inv, b = (max - origin) * inv;
+            if (a > b) (a, b) = (b, a);
+            b *= pad;
+            near = a > near ? a : near;
+            far = b < far ? b : far;
+            return near <= far;
+        }
 
         hitt0 = t0;
         hitt1 = t1;

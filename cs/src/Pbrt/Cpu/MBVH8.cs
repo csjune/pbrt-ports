@@ -199,6 +199,12 @@ internal sealed class BVHBatchInput
         return idx;
     }
 
+    public void AddCurveParents(ReadOnlySpan<CurveParentSegment> parents, int depth)
+    {
+        CurveParents.AddRange(parents);
+        TotalPrimitives += parents.Length * (1 << depth);
+    }
+
     public void AddCurveParent(Point3f cp0, Point3f cp1, Point3f cp2, Point3f cp3,
                                float w0, float w1, float maxWidthEps, int splitDepth, int styleIdx,
                                float explicitUMin = 0f, float explicitUMax = 1f)

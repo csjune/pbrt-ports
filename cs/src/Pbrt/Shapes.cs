@@ -2239,6 +2239,13 @@ public sealed class CurveCommon
 // Curve Definition
 public sealed class Curve : Shape
 {
+    internal static void RecordBatchStats(int nSegments, int nSplits)
+    {
+        CurveCommon.RecordCurves(nSegments);
+        nSplitCurves.Add((long)nSegments * nSplits);
+        curveBytes.Add((long)nSegments * (120L + nSplits * 16L));
+    }
+
     private static readonly StatMemoryCounter curveBytes = new("Memory/Curves");
     private static readonly StatPercent nCurveHits = new("Intersections/Ray-curve intersection tests");
     private static readonly StatCounter nSplitCurves = new("Geometry/Split curves");
@@ -2822,9 +2829,7 @@ public sealed class Curve : Shape
                 batch.AddCurveParent(p0, p1, p2, p3, sw0, sw1, maxWidthEps, sd, styleIdx);
             }
 
-            CurveCommon.RecordCurves(nSegments);
-            nSplitCurves.Add((long)nSegments * nSplits);
-            curveBytes.Add((long)nSegments * (120L + nSplits * 16L));
+            RecordBatchStats(nSegments, nSplits);
             return true;
         }
         else

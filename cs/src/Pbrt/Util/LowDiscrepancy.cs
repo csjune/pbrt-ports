@@ -11,6 +11,9 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+
 namespace Pbrt;
 
 // DigitPermutation Definition
@@ -438,6 +441,58 @@ public static partial class Util
             v = randomizer.Randomize(v);
         }
         return Min(v * OneOver2Pow32, FloatOneMinusEpsilon);
+    }
+
+    // Transpose once, lazily. Bit reversal is linear over XOR, so store
+    // reversed directions and pay only the final reversal in FastOwen8.
+    private static class SobolBlocks
+    {
+        internal static readonly Vector256<uint>[] Directions = Transpose();
+
+        private static Vector256<uint>[] Transpose()
+        {
+            Vector256<uint>[] table = new Vector256<uint>[NSobolDimensions / 8 * SobolMatrixSize];
+            Span<uint> values = MemoryMarshal.Cast<Vector256<uint>, uint>(table);
+            ReadOnlySpan<uint> source = SobolMatrices32;
+            for (int d = 0; d < NSobolDimensions; ++d)
+                for (int b = 0; b < SobolMatrixSize; ++b)
+                    values[((d / 8) * SobolMatrixSize + b) * 8 + d % 8] = ReverseBits32(source[d * SobolMatrixSize + b]);
+            return table;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<uint> FastOwen8(Vector256<uint> v, Vector256<uint> seed)
+    {
+        v ^= v * 0x3d20adeau;
+        v += seed;
+        v *= (seed >> 16) | Vector256.Create(1u);
+        v ^= v * 0x05526c56u;
+        v ^= v * 0x53a22864u;
+
+        // Reverse the nibbles independently, then reverse byte order per lane.
+        var reverse = Vector256.Create(Vector128.Create((byte)0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15));
+        var order = Vector256.Create(Vector128.Create((byte)3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
+        var mask = Vector256.Create((byte)15);
+        var hi = Avx2.Shuffle(reverse, v.AsByte() & mask).AsUInt32() << 4;
+        var lo = Avx2.Shuffle(reverse, (v >> 4).AsByte() & mask);
+        return Avx2.Shuffle(hi.AsByte() | lo, order).AsUInt32();
+    }
+
+    // The caller checks AVX2. Keep the result as integers until consumption
+    // so both Float builds use precisely the same conversion as SobolSample.
+    internal static Vector256<uint> SobolFastOwen8(ulong index, int block, Vector256<uint> seeds)
+    {
+        DCHECK(index < (1ul << SobolMatrixSize));
+        var table = SobolBlocks.Directions;
+        int start = block * SobolMatrixSize;
+        var v = Vector256<uint>.Zero;
+        while (index != 0)
+        {
+            v = Avx2.Xor(v, table[start + BitOperations.TrailingZeroCount(index)]);
+            index &= index - 1;
+        }
+        return FastOwen8(v, seeds);
     }
 
     // Compact 24-byte packed 4-way permutations (2 bits per entry: d0 | (d1<<2) | (d2<<4) | (d3<<6)),

@@ -10,6 +10,9 @@
 
 using System.Runtime.InteropServices;
 
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+
 namespace Pbrt;
 
 // HaltonSampler Definition
@@ -759,6 +762,11 @@ public sealed class SobolSampler : Sampler
     private Point2i pixel;
     private int dimension;
     private long sobolIndex;
+    // Immutable seed vectors are shared by sampler clones. Cache values by
+    // value so a clone can independently seek to any dimension.
+    private readonly Vector256<uint>[]? blockSeeds;
+    private Vector256<uint> cachedValues;
+    private int cachedBlock = -1;
     private Point2i lastPixel = new(int.MinValue, int.MinValue);
     private int lastSampleIndex = int.MinValue;
 
@@ -772,6 +780,13 @@ public sealed class SobolSampler : Sampler
             Warning($"Non power-of-two sample count {samplesPerPixel} will perform suboptimally with the SobolSampler.");
         scale = RoundUpPow2(Math.Max(fullResolution.x, fullResolution.y));
         log2Scale = (uint)Log2Int(scale);
+        if (Avx2.IsSupported && randomize == RandomizeStrategy.FastOwen)
+        {
+            blockSeeds = new Vector256<uint>[NSobolDimensions / 8];
+            Span<uint> hashes = MemoryMarshal.Cast<Vector256<uint>, uint>(blockSeeds);
+            for (int d = 0; d < hashes.Length; ++d)
+                hashes[d] = (uint)HashInt2(d, seed);
+        }
     }
 
     public override int SamplesPerPixel() => samplesPerPixel;
@@ -784,6 +799,7 @@ public sealed class SobolSampler : Sampler
         lastPixel = p;
         lastSampleIndex = sampleIndex;
         pixel = p;
+        cachedBlock = -1;
         sobolIndex = (long)SobolIntervalToIndex(log2Scale, (ulong)(long)sampleIndex, pixel);
     }
 
@@ -818,6 +834,17 @@ public sealed class SobolSampler : Sampler
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private Float SampleDimension(int dimension)
     {
+        if (Avx2.IsSupported && blockSeeds != null)
+        {
+            int block = dimension >> 3;
+            if (block != cachedBlock)
+            {
+                cachedValues = SobolFastOwen8((ulong)sobolIndex, block, blockSeeds[block]);
+                cachedBlock = block;
+            }
+            return Min(cachedValues.GetElement(dimension & 7) * OneOver2Pow32, FloatOneMinusEpsilon);
+        }
+
         // Return un-randomized Sobol\+$'$ sample if appropriate
         if (randomize == RandomizeStrategy.None)
             return SobolSample(sobolIndex, dimension, new NoRandomizer());

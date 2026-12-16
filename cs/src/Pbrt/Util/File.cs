@@ -104,39 +104,47 @@ public static partial class Util
         }
     }
 
-    public static byte[] ReadDecompressedFileContents(string filename)
+    // ISIZE is little-endian and modulo 2^32. Never use the untrusted
+    // trailer to size the tokenizer's working set.
+    internal static GZipStream OpenGzip(string filename, out uint size)
     {
-        byte[] compressed = ReadFileContents(filename);
-
-        // Pre-size output buffer from gzip trailing 4-byte ISIZE (clamped sensibly
-        // so corrupt/huge ISIZE headers cannot trigger excessive allocation).
-        CHECK_GT(compressed.Length, 4);
-        int initialCapacity = 0;
-        if (compressed.Length >= 18)
-        {
-            uint isize = BinaryPrimitives.ReadUInt32LittleEndian(compressed.AsSpan(compressed.Length - 4, 4));
-            long maxSensible = Math.Min(256L * 1024 * 1024, (long)compressed.Length * 1032L + 65536L);
-            if (isize > 0 && isize <= maxSensible)
-                initialCapacity = (int)isize;
-        }
-
+        FileStream file = File.OpenRead(filename);
         try
         {
-            using MemoryStream input = new(compressed);
-            using GZipStream gz = new(input, CompressionMode.Decompress);
-            using MemoryStream output = initialCapacity > 0 ? new(initialCapacity) : new();
-            gz.CopyTo(output);
-            byte[] decompressed =
-                output.Capacity > 0 && output.Length == output.Capacity &&
-                output.TryGetBuffer(out ArraySegment<byte> seg) && seg.Offset == 0 && seg.Count == seg.Array!.Length
-                    ? seg.Array
-                    : output.ToArray();
-            LOG_VERBOSE($"Decompressed {filename} from {compressed.Length} to {decompressed.Length} bytes");
-            return decompressed;
+            if (file.Length < 18)
+                throw new InvalidDataException("Truncated gzip file");
+            Span<byte> trailer = stackalloc byte[4];
+            file.Position = file.Length - 4;
+            file.ReadExactly(trailer);
+            size = BinaryPrimitives.ReadUInt32LittleEndian(trailer);
+            if (size > file.Length * 1032L + 65536L)
+                throw new InvalidDataException("Invalid gzip size");
+            file.Position = 0;
+            return new GZipStream(file, CompressionMode.Decompress);
         }
-        catch (InvalidDataException)
+        catch
         {
-            ErrorExit($"{filename}: invalid or corrupt compressed data");
+            file.Dispose();
+            throw;
+        }
+    }
+
+    public static byte[] ReadDecompressedFileContents(string filename)
+    {
+        try
+        {
+            using GZipStream gz = OpenGzip(filename, out uint size);
+            if (size > Array.MaxLength)
+                throw new InvalidDataException("Gzip output too large for a byte array");
+            byte[] result = GC.AllocateUninitializedArray<byte>((int)size);
+            gz.ReadExactly(result);
+            if (gz.ReadByte() != -1)
+                throw new InvalidDataException("Invalid gzip size");
+            return result;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            ErrorExit($"{filename}: invalid or unreadable compressed data: {e.Message}");
             return [];
         }
     }

@@ -17,6 +17,8 @@
 global using MediumSceneEntity = Pbrt.TransformedSceneEntity;
 global using TextureSceneEntity = Pbrt.TransformedSceneEntity;
 
+using System.Buffers;
+
 namespace Pbrt;
 
 // SceneEntity Definition
@@ -82,8 +84,63 @@ public sealed class CameraSceneEntity : SceneEntity
         $"cameraTransform: {cameraTransform} medium: {medium} ]";
 }
 
+#if !PBRT_FLOAT_AS_DOUBLE
+// Adjacent curves with the same immutable scene state share one entity.
+// Only numeric parent segments go in the pool, never material references.
+internal sealed class ParsedCurves(CurveType type, bool identity, float scale)
+{
+    public readonly CurveType Type = type;
+    public readonly bool Identity = identity;
+    public readonly float Scale = scale;
+    public const int Capacity = 1024;
+    private CurveParentSegment[] parents = ArrayPool<CurveParentSegment>.Shared.Rent(16);
+    public int Count { get; private set; }
+
+    public void Append(ReadOnlySpan<float> p, float w0, float w1, Transform transform)
+    {
+        if (Count == parents.Length)
+        {
+            var next = ArrayPool<CurveParentSegment>.Shared.Rent(Count * 2);
+            parents.CopyTo(next, 0);
+            ArrayPool<CurveParentSegment>.Shared.Return(parents);
+            parents = next;
+        }
+        Point3f Convert(Point3f point) => Identity ? point : transform.Apply(point);
+        float sw0 = Lerp(0f, w0, w1) * Scale, sw1 = Lerp(1f, w0, w1) * Scale;
+        parents[Count++] = new CurveParentSegment
+        {
+            Cp0 = Convert(new(p[0], p[1], p[2])), Cp1 = Convert(new(p[3], p[4], p[5])),
+            Cp2 = Convert(new(p[6], p[7], p[8])), Cp3 = Convert(new(p[9], p[10], p[11])),
+            W0 = sw0, W1 = sw1, MaxWidthEps = MathF.Max(sw0, sw1) * 0.05f,
+            SplitDepth = Options.useGPU ? 0 : 3, ExplicitUMax = 1f
+        };
+    }
+
+    public void Resolve(BVHBatchInput batch, int style)
+    {
+        try
+        {
+            int depth = parents[0].SplitDepth;
+            for (int i = 0; i < Count; ++i)
+                parents[i].StyleIdx = style;
+            batch.AddCurveParents(parents.AsSpan(0, Count), depth);
+            Curve.RecordBatchStats(Count, 1 << depth);
+        }
+        finally
+        {
+            ArrayPool<CurveParentSegment>.Shared.Return(parents);
+            parents = [];
+            Count = 0;
+        }
+    }
+}
+#endif
+
 public sealed class ShapeSceneEntity : SceneEntity
 {
+#if !PBRT_FLOAT_AS_DOUBLE
+    internal ParsedCurves? curves;
+#endif
     public Transform renderFromObject = null!, objectFromRender = null!;
     public bool reverseOrientation = false;
     public int materialIndex; // one of these two...  std::variant?
@@ -1030,6 +1087,12 @@ public sealed class BasicScene
             MediumInterface mi = new(findMedium(sh.insideMedium, sh.loc), findMedium(sh.outsideMedium, sh.loc));
             bool hasMi = mi.IsMediumTransition();
 
+            if (sh.curves is { } curves)
+            {
+                int style = dst.AddCurveStyle(curves.Type, sh.reverseOrientation, curves.Identity, mtl, in mi, hasMi);
+                curves.Resolve(dst, style);
+                return;
+            }
             List<Light>? shapeAreaLights = null;
             if (sh.lightIndex != -1 && areaLightMap != null)
                 areaLightMap.TryGetValue(shapeIdx, out shapeAreaLights);
@@ -1088,8 +1151,14 @@ public sealed class BasicScene
                 return;
 
             List<int> nonDisp = new(n);
+            int prepared = 0, parentCount = 0;
             for (int i = 0; i < n; ++i)
             {
+                if (shapeList[i].curves is { } curves)
+                {
+                    prepared++;
+                    parentCount += curves.Count;
+                }
                 if (deferredDisplaced != null && HasDisplacement(shapeList[i]))
                     deferredDisplaced.Add(CreateDisplacedPlyJob(shapeList[i], i, areaLightMap, targetBatch, deferredDisplaced.Count));
                 else
@@ -1098,7 +1167,11 @@ public sealed class BasicScene
 
             if (nonDisp.Count == 0)
                 return;
-            if (nonDisp.Count == 1 || !allowParallel || !canPar)
+            if (parentCount != 0)
+                targetBatch.CurveParents.EnsureCapacity(targetBatch.CurveParents.Count + parentCount);
+            // Already converted batches need only a bulk copy. Avoid building
+            // an extra set of parallel range lists when these dominate.
+            if (nonDisp.Count == 1 || prepared * 2 >= nonDisp.Count || !allowParallel || !canPar)
             {
                 foreach (int idx in nonDisp)
                 {
@@ -2108,6 +2181,50 @@ public sealed class BasicSceneBuilder : ParserTarget
         scene.AddLight(new LightSceneEntity(name, dict, loc, RenderFromObject(),
                                             graphicsState.currentOutsideMedium));
     }
+
+#if !PBRT_FLOAT_AS_DOUBLE
+    // Match CreateAggregate's eligibility. Shape attributes and area lights
+    // need the full dictionary. A changed CTM always starts a new lookup.
+    internal bool CanBatchCurves =>
+        currentBlock == BlockState.WorldBlock && scene.accelerator.name == "bvh" &&
+        System.Runtime.Intrinsics.X86.Avx2.IsSupported && System.Runtime.Intrinsics.X86.Fma.IsSupported &&
+        graphicsState.shapeAttributes.Count == 0 && graphicsState.areaLightName.Length == 0 &&
+        !CTMIsAnimated();
+
+    private Transform? lastCurveCtm, lastCurveTransform, lastCurveInverse;
+    private float curveScale;
+    private bool curveEligible;
+
+    internal bool TryAppendCurve(ReadOnlySpan<float> p, float width0, float width1, CurveType type, FileLoc loc)
+    {
+        GraphicsState g = graphicsState;
+        if (!ReferenceEquals(lastCurveCtm, g.ctm[0]))
+        {
+            lastCurveCtm = g.ctm[0];
+            lastCurveTransform = transformCache.Lookup(RenderFromObject(0));
+            lastCurveInverse = transformCache.Lookup(Inverse(lastCurveTransform));
+            curveEligible = !lastCurveTransform.SwapsHandedness() &&
+                            MBVH8Tree.IsRigidUniformScale(lastCurveTransform, out curveScale);
+        }
+        if (!curveEligible)
+            return false;
+
+        var list = activeInstanceDefinition?.entity.shapes ?? shapes;
+        ShapeSceneEntity? last = list.Count > 0 ? list[^1] : null;
+        if (last?.curves is not { } curves || curves.Type != type || curves.Count == ParsedCurves.Capacity ||
+            !ReferenceEquals(last.renderFromObject, lastCurveTransform) || last.reverseOrientation != g.reverseOrientation ||
+            last.materialIndex != g.currentMaterialIndex || last.materialName != g.currentMaterialName ||
+            last.insideMedium != g.currentInsideMedium || last.outsideMedium != g.currentOutsideMedium)
+        {
+            curves = new ParsedCurves(type, lastCurveTransform!.IsIdentity(), curveScale);
+            list.Add(new ShapeSceneEntity("curve", new ParameterDictionary(), loc, lastCurveTransform,
+                lastCurveInverse!, g.reverseOrientation, g.currentMaterialIndex, g.currentMaterialName, -1,
+                g.currentInsideMedium, g.currentOutsideMedium) { curves = curves });
+        }
+        curves.Append(p, width0, width1, lastCurveTransform!);
+        return true;
+    }
+#endif
 
     public override void Shape(string name, List<ParsedParameter> parameters, FileLoc loc)
     {

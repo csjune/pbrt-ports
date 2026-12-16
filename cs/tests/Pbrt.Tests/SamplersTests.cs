@@ -6,10 +6,56 @@
 // Sampler.Create(), the MLTSampler and GetCameraSample() (not in pbrt's
 // tests).
 
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+
 namespace Pbrt.Tests;
 
 public class SamplersTests
 {
+    [Fact]
+    public void FastOwenBlocksMatchScalarBits()
+    {
+        if (!Avx2.IsSupported)
+            return;
+        Span<uint> seeds = stackalloc uint[8];
+        foreach (ulong index in new ulong[] { 0, 1, 0x12345abcd9876, 1ul << 51, (1ul << 52) - 1 })
+        for (int d = 0; d < NSobolDimensions; d += 8)
+        {
+            for (int i = 0; i < 8; ++i)
+                seeds[i] = (uint)HashInt2(d + i, -91);
+            var block = SobolFastOwen8(index, d / 8, Vector256.Create<uint>(seeds));
+            for (int i = 0; i < 8; ++i)
+            {
+                uint raw = 0;
+                for (int b = 0; b < SobolMatrixSize; ++b)
+                    if ((index & (1ul << b)) != 0)
+                        raw ^= SobolMatrices32[(d + i) * SobolMatrixSize + b];
+                Assert.Equal(new FastOwenScrambler(seeds[i]).Randomize(raw), block.GetElement(i));
+            }
+        }
+    }
+
+    [Fact]
+    public void FastOwenCacheSeeksAndWraps()
+    {
+        Point2i p = new(35, 17);
+        SobolSampler sampler = new(64, new Point2i(64, 64), RandomizeStrategy.FastOwen, 42);
+        foreach (int s in new[] { 0, 33, 33, 63 })
+        {
+            sampler.StartPixelSample(p, s, 7);
+            long index = (long)SobolIntervalToIndex(6, (ulong)s, p);
+            Float Reference(int d) => SobolSample(index, d, new FastOwenScrambler((uint)HashInt2(d, 42)));
+            Assert.Equal(new Point2f(Reference(7), Reference(8)), sampler.Get2D());
+            sampler.SetDimension(NSobolDimensions - 1);
+            Assert.Equal(new Point2f(Reference(2), Reference(3)), sampler.Get2D());
+            sampler.SetDimension(1);
+            for (int d = 2; d < NSobolDimensions; ++d)
+                Assert.Equal(Reference(d), sampler.Get1D());
+            Assert.Equal(Reference(2), sampler.Get1D());
+        }
+    }
+
     // Make sure all samplers give the same sample values if we go back to the
     // same pixel / sample index.
     [Fact]

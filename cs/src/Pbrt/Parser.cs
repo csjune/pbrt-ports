@@ -4,14 +4,14 @@
 //
 // C# port of src/pbrt/parser.h and parser.cpp
 //
-// Files are read and decoded as UTF-8 and tokenized as C# strings (pbrt
-// tokenizes the bytes of a memory-mapped file), so token columns count
-// UTF-16 characters. Tokens are strings rather than string_views.
+// File tokens are UTF-8 slices valid until the next advance of the
+// tokenizer. Columns count bytes, including pbrt's ungetChar adjustment.
 // FormattingParserTarget writes to a TextWriter (stdout by default), and its
 // destructor's error check happens in EndOfFiles(). Numbers are parsed as
 // pbrt does with double-conversion: decimal or hexadecimal integers, and
 // decimal floats rounded directly to Float.
 
+using System.Buffers;
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -101,7 +101,7 @@ internal readonly ref struct Utf8Token(ReadOnlySpan<byte> bytes, FileLoc loc)
 }
 
 // Tokenizer Definition
-public sealed class Tokenizer
+public sealed class Tokenizer : IDisposable
 {
     private static readonly StatMemoryCounter tokenizerMemory = new("Memory/Tokenizer buffers");
 
@@ -113,9 +113,12 @@ public sealed class Tokenizer
     // Tokenizer Private Members
     // This function is called if there is an error during lexing.
     private readonly Action<string, FileLoc?> errorCallback;
-    private readonly byte[] contents;
-    private int pos;
-    private readonly int end;
+    private byte[] contents;
+    private int pos, end;
+    private Stream? input;
+    private uint? gzipSize;
+    private uint bytesRead;
+    private bool pooled;
     private byte[]? escapeBuf;
 
     // Tokenizer Public Methods
@@ -138,36 +141,88 @@ public sealed class Tokenizer
 
     public static Tokenizer? CreateFromFile(string filename, Action<string, FileLoc?> errorCallback)
     {
-        if (filename == "-")
-        {
-            // Handle stdin by slurping everything into a byte buffer.
-            using Stream stdin = Console.OpenStandardInput();
-            using MemoryStream ms = new();
-            stdin.CopyTo(ms);
-            return new Tokenizer(ms.ToArray(), "<stdin>", errorCallback);
-        }
-
-        if (HasExtension(filename, ".gz"))
-            return new Tokenizer(ReadDecompressedFileContents(filename), filename, errorCallback);
-
-        byte[] bytes;
+        Tokenizer tokenizer = new([], filename == "-" ? "<stdin>" : filename, errorCallback, false);
         try
         {
-            bytes = File.ReadAllBytes(filename);
+            if (filename == "-")
+                tokenizer.input = Console.OpenStandardInput();
+            else if (HasExtension(filename, ".gz"))
+            {
+                tokenizer.input = OpenGzip(filename, out uint size);
+                tokenizer.gzipSize = size;
+            }
+            else
+                tokenizer.input = File.OpenRead(filename);
+
+            tokenizer.contents = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            tokenizer.pooled = true;
+            tokenizerMemory.Add(tokenizer.contents.Length);
+            tokenizer.Refill(0, tokenizer.loc);
+            tokenizer.CheckUTF(tokenizer.contents.AsSpan(0, tokenizer.end));
+            return tokenizer;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
-            errorCallback($"{filename}: {ErrorString(e)}", null);
+            tokenizer.Dispose();
+            errorCallback($"{filename}: {e.Message}", null);
             return null;
         }
-        return new Tokenizer(bytes, filename, errorCallback);
+        catch
+        {
+            tokenizer.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        input?.Dispose();
+        input = null;
+        if (pooled)
+        {
+            ArrayPool<byte>.Shared.Return(contents);
+            contents = [];
+            pooled = false;
+            pos = end = 0;
+        }
+    }
+
+    // Retain at most the unfinished token. Re-scanning it from its original
+    // location also handles a split escape or UTF-8 code point. Only tokens
+    // larger than a chunk cause growth, geometrically, never the whole file.
+    private void Refill(int start, FileLoc startLoc)
+    {
+        int keep = end - start;
+        if (keep == contents.Length)
+        {
+            byte[] larger = ArrayPool<byte>.Shared.Rent(checked(keep * 2));
+            contents.CopyTo(larger, 0);
+            ArrayPool<byte>.Shared.Return(contents);
+            contents = larger;
+        }
+        else if (keep != 0)
+            contents.AsSpan(start, keep).CopyTo(contents);
+
+        loc = startLoc;
+        pos = 0;
+        int space = contents.Length - keep;
+        int n = input!.ReadAtLeast(contents.AsSpan(keep), space, throwOnEndOfStream: false);
+        end = keep + n;
+        bytesRead += (uint)n;
+        if (n < space)
+        {
+            input.Dispose();
+            input = null;
+            if (gzipSize.HasValue && bytesRead != gzipSize.Value)
+                throw new InvalidDataException("Invalid gzip size");
+        }
     }
 
     public static Tokenizer CreateFromString(string str, Action<string, FileLoc?> errorCallback) =>
         new(str, "<stdin>", errorCallback);
 
     // Tokenizer Private Methods
-    private void CheckUTF(byte[] c)
+    private void CheckUTF(ReadOnlySpan<byte> c)
     {
         // https://en.wikipedia.org/wiki/Byte_order_mark
         if (c.Length >= 2 && ((c[0] == 0xfe && c[1] == 0xff) || (c[0] == 0xff && c[1] == 0xfe)))
@@ -203,6 +258,22 @@ public sealed class Tokenizer
 
     internal bool NextUtf8(out Utf8Token token)
     {
+        try
+        {
+            return Scan(out token);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException)
+        {
+            Dispose();
+            errorCallback($"{loc.filename}: {e.Message}", loc);
+            token = default;
+            return false;
+        }
+    }
+
+    private bool Scan(out Utf8Token token)
+    {
+    retry:
         byte[] buf = contents;
         ref byte data = ref MemoryMarshal.GetArrayDataReference(buf);
         int p = pos;
@@ -235,6 +306,12 @@ public sealed class Tokenizer
                 pos = p;
                 loc.line = line;
                 loc.column = col;
+                if (input != null)
+                {
+                    Refill(p, loc);
+                    goto retry;
+                }
+                Dispose();
                 token = default;
                 return false;
             }
@@ -253,6 +330,11 @@ public sealed class Tokenizer
                 {
                     if (p == e)
                     {
+                        if (input != null)
+                        {
+                            Refill(tokenStart, startLoc);
+                            goto retry;
+                        }
                         pos = p;
                         loc.line = line;
                         loc.column = col;
@@ -284,6 +366,11 @@ public sealed class Tokenizer
                         // Grab the next byte
                         if (p == e)
                         {
+                            if (input != null)
+                            {
+                                Refill(tokenStart, startLoc);
+                                goto retry;
+                            }
                             pos = p;
                             loc.line = line;
                             loc.column = col;
@@ -361,6 +448,11 @@ public sealed class Tokenizer
                     ++p;
                     ++col;
                 }
+                if (p == e && input != null)
+                {
+                    Refill(tokenStart, startLoc);
+                    goto retry;
+                }
                 pos = p;
                 loc.line = line;
                 loc.column = col;
@@ -386,6 +478,11 @@ public sealed class Tokenizer
                     }
                     ++p;
                     ++col;
+                }
+                if (p == e && input != null)
+                {
+                    Refill(tokenStart, startLoc);
+                    goto retry;
                 }
                 pos = p;
                 loc.line = line;
@@ -1124,9 +1221,124 @@ public static partial class Util
             }
         }
 
-        private List<ParsedParameter> ParseParameters()
+#if !PBRT_FLOAT_AS_DOUBLE
+        // Common single cubic, in any parameter order. Keep the declarations
+        // so an extra field, duplicate, wrong arity or type can resume normal
+        // parsing without seeking a compressed stream or losing diagnostics.
+        private struct CurveField
         {
-            List<ParsedParameter> parameterVector = [];
+            public FileLoc Loc;
+            public string Name;
+            public int Offset, Count;
+            public string? Text;
+
+            public readonly ParsedParameter Expand(ReadOnlySpan<float> data)
+            {
+                ParsedParameter p = new(Loc)
+                {
+                    name = Name, type = Name switch { "type" => "string", "P" => "point3", _ => "float" }
+                };
+                if (Text != null)
+                    p.AddString(Text);
+                else
+                    for (int i = 0; i < Count; ++i)
+                        p.AddFloat(data[Offset + i]);
+                return p;
+            }
+        }
+
+        private CurveField[]? curveFields;
+
+        private void ParseCurve(BasicSceneBuilder builder, FileLoc loc)
+        {
+            CurveField[] fields = curveFields ??= new CurveField[5];
+            Span<float> data = stackalloc float[15]; // P[12], width, width0, width1
+            data[12] = 1;
+            int n = 0, mask = 0;
+            string type = "flat";
+            ParsedParameter? overflow = null;
+            while (NextToken(TokenOptional, out Utf8Token t))
+            {
+                if (!isQuotedString(t.Bytes))
+                {
+                    Unget(t);
+                    break;
+                }
+                ReadOnlySpan<byte> decl = dequoteSpan(t);
+                int offset = decl.SequenceEqual("point3 P"u8) ? 0 :
+                             decl.SequenceEqual("float width"u8) ? 12 :
+                             decl.SequenceEqual("float width0"u8) ? 13 :
+                             decl.SequenceEqual("float width1"u8) ? 14 :
+                             decl.SequenceEqual("string type"u8) ? 15 : -1;
+                if (offset < 0 || (mask & (1 << offset)) != 0)
+                {
+                    Unget(t);
+                    goto fallback;
+                }
+                mask |= 1 << offset;
+                ref CurveField field = ref fields[n++];
+                field = new CurveField
+                {
+                    Loc = t.Loc, Offset = offset,
+                    Name = offset switch { 0 => "P", 12 => "width", 13 => "width0", 14 => "width1", _ => "type" }
+                };
+                NextTokenRequired(out Utf8Token value);
+                bool bracket = value.Bytes.SequenceEqual("["u8);
+                int count = offset == 0 ? 12 : 1;
+                ValType kind = ValType.Unknown;
+                do
+                {
+                    if (bracket)
+                    {
+                        NextTokenRequired(out value);
+                        if (value.Bytes.SequenceEqual("]"u8))
+                            break;
+                    }
+                    if (overflow == null && field.Count < count)
+                    {
+                        if (offset == 15 && isQuotedString(value.Bytes))
+                        {
+                            var text = dequoteSpan(value);
+                            type = text.SequenceEqual("flat"u8) ? "flat" :
+                                   text.SequenceEqual("cylinder"u8) ? "cylinder" : dequoteString(value);
+                            field.Text = type;
+                            field.Count++;
+                            kind = ValType.String;
+                            continue;
+                        }
+                        if (offset < 15 && !isQuotedString(value.Bytes) &&
+                            !value.Bytes.SequenceEqual("true"u8) && !value.Bytes.SequenceEqual("false"u8))
+                        {
+                            data[offset + field.Count++] = (Float)parseFloat(value);
+                            kind = ValType.Float;
+                            continue;
+                        }
+                    }
+                    overflow ??= field.Expand(data);
+                    AddParamValue(overflow, ref kind, value);
+                } while (bracket);
+                if (overflow != null || field.Count != count)
+                    goto fallback;
+            }
+
+            if ((mask & 1) != 0 && type is "flat" or "cylinder" &&
+                builder.TryAppendCurve(data[..12],
+                    (mask & (1 << 13)) == 0 ? data[12] : data[13],
+                    (mask & (1 << 14)) == 0 ? data[12] : data[14],
+                    type == "flat" ? CurveType.Flat : CurveType.Cylinder, loc))
+                return;
+
+        fallback:
+            List<ParsedParameter> prefix = new(n);
+            for (int i = 0; i < n; ++i)
+                prefix.Add(i == n - 1 && overflow != null ? overflow : fields[i].Expand(data));
+            builder.Shape("curve", ParseParameters(prefix), loc);
+        }
+#endif
+
+        private List<ParsedParameter> ParseParameters(List<ParsedParameter>? prefix = null)
+        {
+            List<ParsedParameter> parameterVector = prefix ?? [];
 
             while (true)
             {
@@ -1213,6 +1425,16 @@ public static partial class Util
         }
 
         public void Run()
+        {
+            try { ParseStatements(); }
+            finally
+            {
+                foreach (Tokenizer file in fileStack)
+                    file.Dispose();
+            }
+        }
+
+        private void ParseStatements()
         {
             while (NextToken(TokenOptional, out Utf8Token tok))
             {
@@ -1432,7 +1654,15 @@ public static partial class Util
 
                     case (byte)'S':
                         if (s.SequenceEqual("Shape"u8))
-                            target.Shape(ReadDequotedInterned(), ParseParameters(), tokLoc);
+                        {
+                            string name = ReadDequotedInterned();
+#if !PBRT_FLOAT_AS_DOUBLE
+                            if (name == "curve" && target is BasicSceneBuilder builder && builder.CanBatchCurves)
+                                ParseCurve(builder, tokLoc);
+                            else
+#endif
+                                target.Shape(name, ParseParameters(), tokLoc);
+                        }
                         else if (s.SequenceEqual("Sampler"u8))
                             target.Sampler(ReadDequotedInterned(), ParseParameters(), tokLoc);
                         else if (s.SequenceEqual("Scale"u8))

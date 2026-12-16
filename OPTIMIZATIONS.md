@@ -78,11 +78,11 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
     </tr>
     <tr>
       <td>O(1)-scratch in-place parallel Hoare BVH partitioning</td>
-      <td align="center">⚠️</td>
       <td align="center">✅</td>
-      <td align="center">⚠️</td>
       <td align="center">✅</td>
-      <td><code>v4o/</code> &amp; <code>ll/</code> partition in-place; <code>cs/</code> &amp; <code>c/</code> use a ping-pong buffer (<code>c/</code> frees it before <code>BVH2</code> page-faulting)</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>2-pass chunk-local Hoare + parallel misplaced-range AVX2 swaps across all 4 ports (zero full-size scratch buffer)</td>
     </tr>
     <tr>
       <td>Low-RSS geometry &amp; BVH build cleanup</td>
@@ -245,10 +245,9 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 
 ## Remaining Cross-Port Trade-offs
 
-All portable runtime and micro-architectural optimizations are now aligned across `cs/`, `v4o/`, `c/`, and `ll/`. Only two structural trade-offs differ by design:
+All portable runtime and micro-architectural optimizations are now aligned (`✅`) across `cs/`, `v4o/`, `c/`, and `ll/`. Only one structural trade-off differs by design:
 
-1. **O(1)-scratch in-place parallel Hoare BVH partition** — [`v4o/src/pbrt/cpu/aggregates.cpp`](v4o/src/pbrt/cpu/aggregates.cpp) and [`ll/lib/core/bvh.ll`](ll/lib/core/bvh.ll) partition in-place; [`cs/src/Pbrt/Cpu/MBVH8.cs`](cs/src/Pbrt/Cpu/MBVH8.cs) and [`c/src/geo/bvh.c`](c/src/geo/bvh.c) use a streaming ping-pong buffer (`c/` frees it prior to `BVH2` page-faulting so Peak RSS is unaffected).
-2. **Dynamic vs. Static PGO** — `.NET 11` (`cs/`) enables Dynamic PGO automatically at runtime, whereas AOT native builds (`v4o/`, `c/`, `ll/`) intentionally omit scene-specific static PGO/BOLT profiles to keep cross-scene benchmarks fair.
+1. **Dynamic vs. Static PGO** — `.NET 11` (`cs/`) enables Dynamic Tiered PGO automatically at runtime, whereas AOT native builds (`v4o/`, `c/`, `ll/`) intentionally omit scene-specific static PGO/BOLT profiles to keep cross-scene benchmarks fair.
 
 ## Unimplemented Future Candidates
 

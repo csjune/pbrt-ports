@@ -307,6 +307,20 @@ typedef struct PiecewiseLinear2D {
     f32  *conditional_cdf;
 } PiecewiseLinear2D;
 
+/* Measured VNDF, luminance and spectral tables share the first two axes.
+ * Prepare once on the 2D parameter grid, then reuse at all four wavelengths. */
+typedef struct PL2DAngles {
+    u32 offset;
+    f32 weights[4];
+} PL2DAngles;
+
+PL2DAngles pbrt_pl2d_angles(const PiecewiseLinear2D *pl, f32 phi, f32 theta);
+f32      pbrt_pl2d_eval2(const PiecewiseLinear2D *pl, Vec2f pos, const PL2DAngles *angles);
+PLSample pbrt_pl2d_sample2(const PiecewiseLinear2D *pl, Vec2f u, const PL2DAngles *angles);
+PLSample pbrt_pl2d_invert2(const PiecewiseLinear2D *pl, Vec2f sample, const PL2DAngles *angles);
+f32x4    pbrt_pl2d_eval_spectra(const PiecewiseLinear2D *pl, Vec2f pos,
+                                const PL2DAngles *angles, f32x4 lambda);
+
 void     pbrt_pl2d_init(PiecewiseLinear2D *pl, const f32 *data, i32 x_size, i32 y_size,
                         i32 dim, const i32 *param_res, const f32 *const *param_values,
                         bool normalize, bool build_cdf);

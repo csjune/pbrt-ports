@@ -1108,6 +1108,7 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                                   PbrtSampler *sampler,
                                   PbrtVisibleSurface *visible_surf,
                                   i64 *ray_count) {
+    PbrtBlackbodyCache bb_cache = {};
     SampledSpectrum L    = spec_zero();
     SampledSpectrum beta = spec_splat(1.0f);
     SampledSpectrum r_u  = spec_splat(1.0f);
@@ -1157,7 +1158,7 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                         med, rd.ray, t_max, u_maj, &rng,
                         nv_cache ? &nv_cache->acc_d : nullptr,
                         nv_cache ? &nv_cache->acc_t : nullptr,
-                        swl, depth < rctx->max_depth, beta, 1.0f / ru_avg_pre, &L,
+                        &bb_cache, swl, depth < rctx->max_depth, beta, 1.0f / ru_avg_pre, &L,
                         &t_scat, &rl_scale, &g_scat);
                 }
                 if (nv_rc == 2) {
@@ -1274,7 +1275,7 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
             }
         }
 
-        /* Compute ray differentials, resolve MixMaterial, Normal/Bump, BSDF & BSSRDF */
+        /* Compute ray differentials, resolve MixMaterial, Normal/Bump and BSDF */
         i32 orig_mat_id = si.material_id;
         if (orig_mat_id < 0 || orig_mat_id >= scene->materials.n_materials ||
             scene->materials.materials[orig_mat_id].kind == PBRT_MAT_NONE) {
@@ -1283,9 +1284,8 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
         }
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         PbrtBSDF bsdf;
-        TabulatedBSSRDF bssrdf;
         bool has_bssrdf = false;
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -1.0f, &bsdf, &bssrdf, &has_bssrdf)) {
+        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -1.0f, &bsdf, nullptr, &has_bssrdf)) {
             si_skip_intersection(&si, &rd, t_hit);
             continue;
         }
@@ -1335,10 +1335,14 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
 
         /* Subsurface scattering (TabulatedBSSRDF) */
         if (has_bssrdf && bxdf_is_transmissive(bs.flags)) {
+            TabulatedBSSRDF bssrdf;
+            if (!pbrt_material_get_bssrdf(&scene->materials, &scene->textures, si.material_id,
+                                          &si, swl, &bssrdf))
+                break;
             f32 u_bss1 = pbrt_sampler_get_1d(sampler);
             Vec2f u_bss2 = pbrt_sampler_get_2d(sampler);
             BSSRDFSample bss;
-            if (!pbrt_scene_sample_bssrdf_sp(scene, orig_mat_id, &bssrdf,
+            if (!pbrt_scene_sample_bssrdf_sp(scene, orig_mat_id, &bssrdf, rd.ray.time,
                                              u_bss1, u_bss2, &bss)) {
                 break;
             }
@@ -1566,9 +1570,8 @@ static SampledSpectrum path_li(const PbrtScene *scene,
         }
         maybe_compute_si_diffs(scene, rctx, &si, &rd, depth, visible_surf);
         PbrtBSDF bsdf;
-        TabulatedBSSRDF bssrdf;
         bool has_bssrdf = false;
-        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -1.0f, &bsdf, &bssrdf, &has_bssrdf)) {
+        if (!pbrt_scene_eval_bsdf(scene, &si, swl, true, -1.0f, &bsdf, nullptr, &has_bssrdf)) {
             specular_bounce = true;
             si_skip_intersection(&si, &rd, t_hit);
             continue;
@@ -1611,10 +1614,14 @@ static SampledSpectrum path_li(const PbrtScene *scene,
 
         /* Subsurface scattering (TabulatedBSSRDF — hero-wavelength unbiased across multi-SSS) */
         if (has_bssrdf && bxdf_is_transmissive(bs.flags)) {
+            TabulatedBSSRDF bssrdf;
+            if (!pbrt_material_get_bssrdf(&scene->materials, &scene->textures, si.material_id,
+                                          &si, swl, &bssrdf))
+                break;
             f32 u_bss1 = pbrt_sampler_get_1d(sampler);
             Vec2f u_bss2 = pbrt_sampler_get_2d(sampler);
             BSSRDFSample bss;
-            if (!pbrt_scene_sample_bssrdf_sp(scene, orig_mat_id, &bssrdf,
+            if (!pbrt_scene_sample_bssrdf_sp(scene, orig_mat_id, &bssrdf, rd.ray.time,
                                              u_bss1, u_bss2, &bss)) {
                 break;
             }

@@ -91,16 +91,17 @@ f32 pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl) {
  * Blackbody, Endpoint-Clamped Piecewise Linear, Named Spectra & CIE D
  * ============================================================================ */
 
+static constexpr f64 c_light = 299792458.0;
+static constexpr f64 planck_h = 6.62606957e-34;
+static constexpr f64 boltzmann_k = 1.3806488e-23;
+
 f32 pbrt_blackbody(f32 lambda_nm, f32 T) {
     if (T <= 0.0f || lambda_nm <= 0.0f) return 0.0f;
-    const f64 c = 299792458.0;
-    const f64 h = 6.62606957e-34;
-    const f64 kb = 1.3806488e-23;
     f64 l = (f64)lambda_nm * 1e-9;
     f64 l5 = l * l * l * l * l;
-    f64 expo = (h * c) / (l * kb * (f64)T);
+    f64 expo = (planck_h * c_light) / (l * boltzmann_k * (f64)T);
     if (expo > 700.0) return 0.0f;
-    f64 Le = (2.0 * h * c * c) / (l5 * (c_exp(expo) - 1.0));
+    f64 Le = (2.0 * planck_h * c_light * c_light) / (l5 * (c_exp(expo) - 1.0));
     return (f32)Le;
 }
 
@@ -112,19 +113,36 @@ f32 pbrt_blackbody_norm(f32 lambda_nm, f32 T) {
     return pbrt_blackbody(lambda_nm, T) / peak;
 }
 
-SampledSpectrum pbrt_blackbody_sample(f32 T, bool normalize, const SampledWavelengths *swl) {
+SampledSpectrum pbrt_blackbody_cached(f32 T, bool normalize, const SampledWavelengths *swl,
+                                      PbrtBlackbodyCache *cache) {
+    if (!(T > 0.0f)) return spec_zero();
+    if (!cache->ready) {
+        f64x4 l = __builtin_convertvector(swl->lambda, f64x4) * 1e-9;
+        cache->lambda5 = l * l * l * l * l;
+        cache->lambda_k = l * boltzmann_k;
+        cache->ready = true;
+    }
     f32 scale = 1.0f;
-    if (normalize && T > 0.0f) {
+    if (normalize) {
         f32 lambda_max = 2.8977721e-3f / T;
         f32 peak = pbrt_blackbody(lambda_max * 1e9f, T);
-        scale = peak > 0.0f ? (1.0f / peak) : 0.0f;
+        if (!(peak > 0.0f)) return spec_zero();
+        scale = 1.0f / peak;
     }
-    return (SampledSpectrum){
-        pbrt_blackbody(swl->lambda[0], T) * scale,
-        pbrt_blackbody(swl->lambda[1], T) * scale,
-        pbrt_blackbody(swl->lambda[2], T) * scale,
-        pbrt_blackbody(swl->lambda[3], T) * scale
-    };
+    /* Preserve the scalar exponent cutoff, c_exp and rounding before scale. */
+    f64x4 lk = cache->lambda_k;
+    f64x4 expo = (planck_h * c_light) / ((lk > 0.0 ? lk : (f64x4)1.0) * (f64)T);
+    f64x4 denom;
+    for (i32 i = 0; i < 4; ++i)
+        denom[i] = (lk[i] > 0.0 && expo[i] <= 700.0) ? c_exp(expo[i]) - 1.0 : 0.0;
+    f64x4 d = cache->lambda5 * denom;
+    f64x4 le = (2.0 * planck_h * c_light * c_light) / (d > 0.0 ? d : (f64x4)1.0);
+    return __builtin_convertvector(d > 0.0 ? le : (f64x4)0.0, f32x4) * scale;
+}
+
+SampledSpectrum pbrt_blackbody_sample(f32 T, bool normalize, const SampledWavelengths *swl) {
+    PbrtBlackbodyCache cache = {};
+    return pbrt_blackbody_cached(T, normalize, swl, &cache);
 }
 
 /* Exact PiecewiseLinearSpectrum::FromInterleaved endpoint clamping */

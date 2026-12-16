@@ -294,6 +294,18 @@ void pbrt_bssrdf_init(TabulatedBSSRDF *b, Vec3f po, Vec3f ns, Vec3f wo, f32 eta,
     b->sigma_t = sigma_a + sigma_s;
     b->rho = spec_safe_div(sigma_s, b->sigma_t);
     b->table = tbl;
+    for (i32 i = 0; i < 4; ++i) {
+        f32 *w = b->rho_weights[i];
+        b->rho_eff[i] = 0.0f;
+        if (!pbrt_catmull_rom_weights(tbl->rho_samples, PBRT_BSSRDF_N_RHO,
+                                      b->rho[i], &b->rho_offset[i], w)) {
+            b->rho_offset[i] = -2; /* First valid interval starts at -1. */
+            continue;
+        }
+        for (i32 j = 0; j < 4; ++j)
+            if (w[j] != 0.0f)
+                b->rho_eff[i] += tbl->rho_eff[b->rho_offset[i] + j] * w[j];
+    }
 }
 
 SampledSpectrum pbrt_bssrdf_eval_sr(const TabulatedBSSRDF *b, f32 r) {
@@ -301,9 +313,10 @@ SampledSpectrum pbrt_bssrdf_eval_sr(const TabulatedBSSRDF *b, f32 r) {
     const BSSRDFTable *t = b->table;
     for (i32 i = 0; i < 4; ++i) {
         f32 r_opt = r * b->sigma_t[i];
-        i32 rho_off = 0, rad_off = 0;
-        f32 rho_w[4], rad_w[4];
-        if (!pbrt_catmull_rom_weights(t->rho_samples, PBRT_BSSRDF_N_RHO, b->rho[i], &rho_off, rho_w) ||
+        i32 rho_off = b->rho_offset[i], rad_off = 0;
+        const f32 *rho_w = b->rho_weights[i];
+        f32 rad_w[4];
+        if (rho_off == -2 ||
             !pbrt_catmull_rom_weights(t->radius_samples, PBRT_BSSRDF_N_RADIUS, r_opt, &rad_off, rad_w))
             continue;
 
@@ -332,16 +345,16 @@ SampledSpectrum pbrt_bssrdf_pdf_sr(const TabulatedBSSRDF *b, f32 r) {
     const BSSRDFTable *t = b->table;
     for (i32 i = 0; i < 4; ++i) {
         f32 r_opt = r * b->sigma_t[i];
-        i32 rho_off = 0, rad_off = 0;
-        f32 rho_w[4], rad_w[4];
-        if (!pbrt_catmull_rom_weights(t->rho_samples, PBRT_BSSRDF_N_RHO, b->rho[i], &rho_off, rho_w) ||
+        i32 rho_off = b->rho_offset[i], rad_off = 0;
+        const f32 *rho_w = b->rho_weights[i];
+        f32 rad_w[4];
+        if (rho_off == -2 ||
             !pbrt_catmull_rom_weights(t->radius_samples, PBRT_BSSRDF_N_RADIUS, r_opt, &rad_off, rad_w))
             continue;
 
-        f32 sr = 0.0f, rho_eff = 0.0f;
+        f32 sr = 0.0f, rho_eff = b->rho_eff[i];
         for (i32 j = 0; j < 4; ++j) {
             if (rho_w[j] == 0.0f) continue;
-            rho_eff += t->rho_eff[rho_off + j] * rho_w[j];
             const f32 *row = &t->profile[(rho_off + j) * PBRT_BSSRDF_N_RADIUS];
             for (i32 k = 0; k < 4; ++k) {
                 if (rad_w[k] != 0.0f)
@@ -435,17 +448,13 @@ bool pbrt_bssrdf_sample_sp(const TabulatedBSSRDF *b, f32 u1, Vec2f u2,
     if (!pbrt_bssrdf_sample_probe_segment(b, u1, u2, &p0, &p1, &u1_rem))
         return false;
 
-    BSSRDFProbeHit hits[32];
-    i32 n_hits = probe_fn(probe_ctx, p0, p1, hits, 32);
-    if (n_hits <= 0) return false;
-    i32 stored = i32_min(n_hits, 32);
-    i32 chosen = i32_clamp((i32)(u1_rem * (f32)stored), 0, stored - 1);
+    BSSRDFProbeHit *h = &out_sample->hit;
+    u64 n_hits = probe_fn(probe_ctx, p0, p1, h, u1_rem);
+    if (!n_hits) return false;
 
-    const BSSRDFProbeHit *h = &hits[chosen];
     out_sample->Sp = pbrt_bssrdf_eval_sp(b, h->p);
-    out_sample->pdf = pbrt_bssrdf_pdf_sp(b, h->p, h->n) * (1.0f / (f32)stored);
+    out_sample->pdf = pbrt_bssrdf_pdf_sp(b, h->p, h->n) * (1.0f / (f32)n_hits);
     out_sample->Sw = pbrt_bxdf_normalized_fresnel(b->eta);
-    out_sample->hit = *h;
     out_sample->valid = true;
     return true;
 }

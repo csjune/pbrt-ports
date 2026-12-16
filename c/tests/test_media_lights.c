@@ -1291,6 +1291,62 @@ static void test_diffuse_area_lights(void) {
  * 12. Light Samplers: Uniform, Power (AliasTable), and Exact LightBVH
  * ============================================================================ */
 
+static void test_deep_light_trails(void) {
+    constexpr i32 N = 64;
+    PbrtLight lights[N];
+    /* Each of the first 30 SAH splits peels off a distant point. */
+    f32 x = 0x1p48f;
+    for (i32 i = 0; i < N; ++i) {
+        pbrt_light_init_point(&lights[i], xf_translate(vec3(x, x, 0)),
+                              pbrt_spec_param_const(1.0f + i), 1, -1);
+        x *= 0.125f;
+    }
+    PbrtLightSampler ls;
+    pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, N);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 1), 0);
+    i32 deep = 0;
+    for (i32 i = 0; i < 512; ++i) {
+        i32 idx = -1;
+        f32 pmf = 0;
+        bool ok = pbrt_light_sampler_sample(&ls, ctx, (i + 0.5f) / 512, &idx, &pmf);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        if (ls.light_bit_trails[idx] >> 32) ++deep;
+        EXPECT_TRUE(pmf > 0);
+        EXPECT_NEAR_F32(pmf, pbrt_light_sampler_pmf(&ls, ctx, idx), 1e-7f);
+    }
+    EXPECT_TRUE(deep > 0);
+    pbrt_light_sampler_destroy(&ls);
+    for (i32 i = 0; i < N; ++i) pbrt_light_destroy(&lights[i]);
+}
+
+static void test_achromatic_spectrum(void) {
+    PbrtMedium m;
+    PbrtSpecParam zero = pbrt_spec_param_const(0);
+    f32 pairs[] = {500, 0, 501, 1, 502, 0};
+    PbrtSpecParam sa = pbrt_spec_param_piecewise(pairs, 6, false);
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(!m.is_achromatic);
+    SampledWavelengths swl = { .lambda = {500, 501, 502, 503} };
+    PbrtMediumProps mp = pbrt_medium_sample_point(&m, vec3(0, 0, 0), &swl);
+    EXPECT_NEAR_F32(mp.sigma_a[1], 1, 0);
+    pbrt_medium_destroy(&m);
+    pairs[3] = 0;
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(m.is_achromatic);
+    pbrt_medium_destroy(&m);
+    f32 dense[PBRT_N_CIE_SAMPLES];
+    for (i32 i = 0; i < PBRT_N_CIE_SAMPLES; ++i) dense[i] = 1;
+    sa = (PbrtSpecParam){ .kind = PBRT_SP_DENSE, .dense = dense };
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(m.is_achromatic);
+    pbrt_medium_destroy(&m);
+    dense[141] = 1.000001f;
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(!m.is_achromatic);
+    pbrt_medium_destroy(&m);
+}
+
 static void test_light_samplers(void) {
     constexpr i32 N_LIGHTS = 22;
     PbrtLight lights[N_LIGHTS];
@@ -1540,6 +1596,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(portal_image_infinite_light);
     TEST_RUN(diffuse_area_lights);
     TEST_RUN(light_samplers);
+    TEST_RUN(deep_light_trails);
+    TEST_RUN(achromatic_spectrum);
 
     c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);
     return g_test_failed ? 1 : 0;

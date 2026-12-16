@@ -134,6 +134,14 @@ f32   pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl);
  * Blackbody, Piecewise Linear Endpoint-Clamped Eval, Named Spectra & CIE D
  * ============================================================================ */
 
+/* One cache per sampled wavelength packet, shared across emission events. */
+typedef struct PbrtBlackbodyCache {
+    f64x4 lambda5, lambda_k;
+    bool ready;
+} PbrtBlackbodyCache;
+
+SampledSpectrum pbrt_blackbody_cached(f32 T, bool normalize, const SampledWavelengths *swl,
+                                      PbrtBlackbodyCache *cache);
 f32             pbrt_blackbody(f32 lambda_nm, f32 T);
 f32             pbrt_blackbody_norm(f32 lambda_nm, f32 T);
 SampledSpectrum pbrt_blackbody_sample(f32 T, bool normalize, const SampledWavelengths *swl);

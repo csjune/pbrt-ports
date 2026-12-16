@@ -2011,7 +2011,7 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
                                              st->pixels.sample_idx[pidx], depth);
 
         BSSRDFSample bsp = {};
-        if (!pbrt_scene_sample_bssrdf_sp(scene, mat_id, &bssrdf, ss.probe_uc, ss.probe_u, &bsp))
+        if (!pbrt_scene_sample_bssrdf_sp(scene, mat_id, &bssrdf, time, ss.probe_uc, ss.probe_u, &bsp))
             continue;
         if (!bsp.valid || !(bsp.pdf[0] > 0.0f) || !c_isfinitef(bsp.pdf[0]) ||
             !spec_any_nonzero(bsp.Sp))

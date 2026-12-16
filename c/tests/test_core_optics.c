@@ -475,6 +475,60 @@ static void append_bytes(u8 *buf, usize *pos, const void *src, usize n) {
     *pos += n;
 }
 
+static void test_pl2d_specializations(void) {
+    const f32 phi[] = {-3, 0, 3}, theta[] = {0, 0.3f, 1.5f}, wl[] = {390, 470, 600, 730};
+    const f32 *axes[] = {phi, theta, wl};
+    f32 data[3 * 3 * 4 * 12];
+    PbrtRNG rng = pbrt_rng_make(74, 37);
+    for (usize i = 0; i < sizeof(data) / sizeof(data[0]); ++i) data[i] = pbrt_rng_f32(&rng);
+    for (i32 n = 1; n <= 3; ++n) {
+        PiecewiseLinear2D grid, spectra;
+        i32 res[] = {n, 3, 4};
+        pbrt_pl2d_init(&grid, data, 4, 3, 2, res, axes, true, true);
+        pbrt_pl2d_init(&spectra, data, 4, 3, 3, res, axes, false, false);
+        for (i32 i = 0; i < 64; ++i) {
+            f32 params[] = {7 * pbrt_rng_f32(&rng) - 3.5f, 2 * pbrt_rng_f32(&rng), 0};
+            PL2DAngles a = pbrt_pl2d_angles(&grid, params[0], params[1]);
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PLSample s = pbrt_pl2d_sample2(&grid, u, &a);
+            PLSample ref = pbrt_pl2d_sample(&grid, u, params);
+            EXPECT_NEAR_F32(s.pdf, ref.pdf, 0);
+            EXPECT_NEAR_F32(s.p.x, ref.p.x, 0);
+            EXPECT_NEAR_F32(s.p.y, ref.p.y, 0);
+            EXPECT_NEAR_F32(pbrt_pl2d_eval2(&grid, u, &a), pbrt_pl2d_eval(&grid, u, params), 0);
+            s = pbrt_pl2d_invert2(&grid, u, &a);
+            ref = pbrt_pl2d_invert(&grid, u, params);
+            EXPECT_NEAR_F32(s.pdf, ref.pdf, 0);
+            EXPECT_NEAR_F32(s.p.x, ref.p.x, 0);
+            EXPECT_NEAR_F32(s.p.y, ref.p.y, 0);
+            f32x4 lambda = {360, 464.5f, 613.2f, 830};
+            f32x4 values = pbrt_pl2d_eval_spectra(&spectra, u, &a, lambda);
+            for (i32 j = 0; j < 4; ++j) {
+                params[2] = lambda[j];
+                EXPECT_NEAR_F32(values[j], pbrt_pl2d_eval(&spectra, u, params), 0);
+            }
+        }
+        pbrt_pl2d_destroy(&spectra);
+        pbrt_pl2d_destroy(&grid);
+    }
+}
+
+static void test_blackbody_cache(void) {
+    SampledWavelengths swl = { .lambda = {360, 473.3f, 661.1f, 830} };
+    PbrtBlackbodyCache cache = {};
+    for (i32 i = 1; i <= 300; ++i) {
+        f32 T = 41.25f * i;
+        f32 peak = pbrt_blackbody((2.8977721e-3f / T) * 1e9f, T);
+        SampledSpectrum norm = pbrt_blackbody_cached(T, true, &swl, &cache);
+        SampledSpectrum raw = pbrt_blackbody_cached(T, false, &swl, &cache);
+        for (i32 j = 0; j < 4; ++j) {
+            f32 scalar = pbrt_blackbody(swl.lambda[j], T);
+            EXPECT_NEAR_F32(raw[j], scalar, 0);
+            EXPECT_NEAR_F32(norm[j], scalar * (1.0f / peak), 0);
+        }
+    }
+}
+
 static void test_measured_brdf_rgl(void) {
     /* Construct a valid minimal isotropic RGL binary tensor_file in memory */
     f32 phi_i[1]     = { 0.0f };
@@ -561,9 +615,9 @@ static void test_measured_brdf_rgl(void) {
  * ============================================================================ */
 
 /* Infinite plane z=0 probe callback for verifying SampleSp unbiasedness */
-static i32 plane_z0_probe(void *ctx, Vec3f p0, Vec3f p1, BSSRDFProbeHit *hits, i32 max_hits) {
+static u64 plane_z0_probe(void *ctx, Vec3f p0, Vec3f p1, BSSRDFProbeHit *hits, f32 u) {
     (void)ctx;
-    if (max_hits < 1) return 0;
+    (void)u;
     f32 dz = p1.z - p0.z;
     if (c_fabsf(dz) < 1e-12f) return 0;
     f32 t = -p0.z / dz;
@@ -671,6 +725,8 @@ int c_main(int argc, char **argv) {
     TEST_RUN(dielectric_bk7_and_regularize);
     TEST_RUN(coated_diffuse_551_mis);
     TEST_RUN(hair_white_furnace);
+    TEST_RUN(pl2d_specializations);
+    TEST_RUN(blackbody_cache);
     TEST_RUN(measured_brdf_rgl);
     TEST_RUN(bssrdf_skin1_and_sample_sp);
     c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);

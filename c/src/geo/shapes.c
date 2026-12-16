@@ -1085,9 +1085,10 @@ f32 pbrt_blp_area(const PbrtBilinearPatchMesh *mesh, i32 patch_idx) {
     return area;
 }
 
-i32 pbrt_intersect_blp_raw_all(Ray ray, f32 t_max,
-                               Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
-                               PbrtBLPHit out_hits[2]) {
+typedef enum { BLP_ANY, BLP_CLOSEST, BLP_ALL } BLPQuery;
+
+PBRT_INLINE i32 blp_solve(Ray ray, f32 t_max, Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
+                          BLPQuery query, PbrtBLPHit *out_hits) {
     if (!(t_max > 0.0f)) return 0;
 
     /* Exact pbrt-v4 quadratic UV solver for bilinear patch */
@@ -1099,16 +1100,18 @@ i32 pbrt_intersect_blp_raw_all(Ray ray, f32 t_max,
     if (!pbrt_quadratic_f32(a, b, c, &u1, &u2))
         return 0;
 
+    bool valid1 = u1 >= 0.0f && u1 <= 1.0f;
+    bool valid2 = u2 != u1 && u2 >= 0.0f && u2 <= 1.0f;
+    if (!valid1 && !valid2) return 0;
+
     f32 eps = pbrt_gamma(30) * (v3_max_comp(v3_abs(ray.o)) + v3_max_comp(v3_abs(ray.d)) +
                                 v3_max_comp(v3_abs(p00)) + v3_max_comp(v3_abs(p10)) +
                                 v3_max_comp(v3_abs(p01)) + v3_max_comp(v3_abs(p11)));
 
     i32 n_hits = 0;
-    f32 roots[2] = { u1, u2 };
-    i32 n_roots = (u2 != u1) ? 2 : 1;
+    i32 n_roots = valid1 && valid2 ? 2 : 1;
     for (i32 r = 0; r < n_roots; ++r) {
-        f32 ur = roots[r];
-        if (ur < 0.0f || ur > 1.0f) continue;
+        f32 ur = (valid1 && r == 0) ? u1 : u2;
 
         Vec3f uo = v3_lerp(ur, p00, p10);
         Vec3f ud = v3_sub(v3_lerp(ur, p01, p11), uo);
@@ -1128,15 +1131,19 @@ i32 pbrt_intersect_blp_raw_all(Ray ray, f32 t_max,
             { delta_o.z, ud.z, perp.z }
         }};
         f32 vr = mat3_det(mv);
+        if (!(vr >= 0.0f && vr <= p2)) continue;
         f32 tr = mat3_det(mt);
-        if (tr > p2 * eps && vr >= 0.0f && vr <= p2) {
-            f32 t = tr / p2;
-            if (t < t_max) {
-                out_hits[n_hits++] = (PbrtBLPHit){ vec2(ur, vr / p2), t };
-            }
+        if (!(tr > p2 * eps)) continue;
+        f32 t = tr / p2;
+        if (!(t < t_max)) continue;
+        if (query == BLP_ANY) return 1;
+        if (query == BLP_CLOSEST) {
+            t_max = t;
+            n_hits = 0;
         }
+        out_hits[n_hits++] = (PbrtBLPHit){ vec2(ur, vr / p2), t };
     }
-    if (n_hits == 2 && out_hits[1].t < out_hits[0].t) {
+    if (query == BLP_ALL && n_hits == 2 && out_hits[1].t < out_hits[0].t) {
         PbrtBLPHit tmp = out_hits[0];
         out_hits[0] = out_hits[1];
         out_hits[1] = tmp;
@@ -1144,14 +1151,18 @@ i32 pbrt_intersect_blp_raw_all(Ray ray, f32 t_max,
     return n_hits;
 }
 
+i32 pbrt_intersect_blp_raw_all(Ray ray, f32 t_max,
+                               Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
+                               PbrtBLPHit out_hits[2]) {
+    return blp_solve(ray, t_max, p00, p10, p01, p11, BLP_ALL, out_hits);
+}
+
 bool pbrt_intersect_blp_raw(Ray ray, f32 t_max,
                             Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
                             PbrtBLPHit *out_hit) {
-    PbrtBLPHit hits[2];
-    if (pbrt_intersect_blp_raw_all(ray, t_max, p00, p10, p01, p11, hits) == 0)
-        return false;
-    if (out_hit) *out_hit = hits[0];
-    return true;
+    if (!out_hit)
+        return blp_solve(ray, t_max, p00, p10, p01, p11, BLP_ANY, nullptr) != 0;
+    return blp_solve(ray, t_max, p00, p10, p01, p11, BLP_CLOSEST, out_hit) != 0;
 }
 
 void pbrt_blp_interaction_from_hit(const PbrtBilinearPatchMesh *mesh, i32 patch_idx,

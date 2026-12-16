@@ -4,6 +4,7 @@
  * Zero-CRT freestanding C23 matching pbrt-v4 & pbrt-ll parity.
  */
 #include "geo/lights.h"
+#include "geo/shapes.h"
 #include "sys/thread.h"
 
 /* ============================================================================
@@ -812,44 +813,9 @@ static LShapeHit lshape_intersect_tri(const PbrtLightShape *sh, Ray ray) {
 static LShapeHit lshape_intersect_blp(const PbrtLightShape *sh, Ray ray) {
     LShapeHit out = {};
     Vec3f p00 = sh->blp.p00, p10 = sh->blp.p10, p01 = sh->blp.p01, p11 = sh->blp.p11;
-    f32 a = v3_dot(v3_cross(v3_sub(p10, p00), v3_sub(p01, p11)), ray.d);
-    f32 c = v3_dot(v3_cross(v3_sub(p00, ray.o), ray.d), v3_sub(p01, p00));
-    f32 b = v3_dot(v3_cross(v3_sub(p10, ray.o), ray.d), v3_sub(p11, p10)) - (a + c);
-
-    f32 u1 = 0.0f, u2 = 0.0f;
-    if (!pbrt_quadratic_f32(a, b, c, &u1, &u2))
-        return out;
-
-    f32 eps = pbrt_gamma(30) * (v3_max_comp(v3_abs(ray.o)) + v3_max_comp(v3_abs(ray.d)) +
-                                v3_max_comp(v3_abs(p00)) + v3_max_comp(v3_abs(p10)) +
-                                v3_max_comp(v3_abs(p01)) + v3_max_comp(v3_abs(p11)));
-
-    f32 best_t = PBRT_INF, best_u = 0.0f, best_v = 0.0f;
-    f32 cand_u[2] = { u1, u2 };
-    for (i32 k = 0; k < 2; ++k) {
-        if (k == 1 && cand_u[1] == cand_u[0]) continue;
-        f32 uk = cand_u[k];
-        if (uk < 0.0f || uk > 1.0f) continue;
-        Vec3f uo = v3_lerp(uk, p00, p10);
-        Vec3f ud = v3_sub(v3_lerp(uk, p01, p11), uo);
-        Vec3f deltao = v3_sub(uo, ray.o);
-        Vec3f perp = v3_cross(ray.d, ud);
-        f32 p2 = v3_len_sq(perp);
-        if (p2 == 0.0f) continue;
-        Mat3 mv = {{ { deltao.x, ray.d.x, perp.x }, { deltao.y, ray.d.y, perp.y }, { deltao.z, ray.d.z, perp.z } }};
-        Mat3 mt = {{ { deltao.x, ud.x, perp.x },    { deltao.y, ud.y, perp.y },    { deltao.z, ud.z, perp.z } }};
-        f32 vk = mat3_det(mv);
-        f32 tk = mat3_det(mt);
-        if (vk >= 0.0f && vk <= p2 && tk > p2 * eps) {
-            f32 t_val = tk / p2;
-            if (t_val < best_t) {
-                best_t = t_val;
-                best_u = uk;
-                best_v = vk / p2;
-            }
-        }
-    }
-    if (!c_isfinitef(best_t)) return out;
+    PbrtBLPHit hit;
+    if (!pbrt_intersect_blp_raw(ray, PBRT_INF, p00, p10, p01, p11, &hit)) return out;
+    f32 best_t = hit.t, best_u = hit.uv.x, best_v = hit.uv.y;
 
     Vec3f pu0 = v3_lerp(best_v, p00, p01), pu1 = v3_lerp(best_v, p10, p11);
     Vec3f p = v3_lerp(best_u, pu0, pu1);
@@ -2976,7 +2942,7 @@ typedef struct BVHBuildRes {
 } BVHBuildRes;
 
 static BVHBuildRes bvh_build_rec(PbrtLightSampler *ls, BVHBuildLight *items,
-                                 i32 start, i32 end, u32 bit_trail, i32 depth) {
+                                 i32 start, i32 end, u64 bit_trail, i32 depth) {
     if (end - start == 1) {
         PbrtCompactLightBounds cb = clb_make(&items[start].lb, ls->all_light_bounds);
         i32 lidx = items[start].light_idx;
@@ -2999,8 +2965,8 @@ static BVHBuildRes bvh_build_rec(PbrtLightSampler *ls, BVHBuildLight *items,
     i32 min_split_bucket = -1;
     i32 min_split_dim = -1;
 
-    /* Guard bit_trail width (u32 supports depth <= 31): force balanced split if deep */
-    if (depth < 28) {
+    /* At depth 30, balancing i32 light counts needs at most 31 more bits. */
+    if (depth < 30) {
         for (i32 dim = 0; dim < 3; ++dim) {
             if (v3_comp(centroid_bounds.pmax, dim) == v3_comp(centroid_bounds.pmin, dim))
                 continue;
@@ -3038,7 +3004,7 @@ static BVHBuildRes bvh_build_rec(PbrtLightSampler *ls, BVHBuildLight *items,
 
     i32 mid;
     if (min_split_dim == -1) {
-        mid = (start + end) / 2;
+        mid = start + (end - start) / 2;
     } else {
         i32 lo = start, hi = end - 1;
         while (lo <= hi) {
@@ -3055,13 +3021,13 @@ static BVHBuildRes bvh_build_rec(PbrtLightSampler *ls, BVHBuildLight *items,
         }
         mid = lo;
         if (mid == start || mid == end)
-            mid = (start + end) / 2;
+            mid = start + (end - start) / 2;
     }
 
     PbrtLightBVHNode placeholder = {};
     i32 node_idx = bvh_push_node(ls, placeholder);
     BVHBuildRes c0 = bvh_build_rec(ls, items, start, mid, bit_trail, depth + 1);
-    BVHBuildRes c1 = bvh_build_rec(ls, items, mid, end, bit_trail | (1u << (u32)depth), depth + 1);
+    BVHBuildRes c1 = bvh_build_rec(ls, items, mid, end, bit_trail | (1ull << (u32)depth), depth + 1);
 
     PbrtLightBounds lb = pbrt_light_bounds_union(c0.lb, c1.lb);
     PbrtCompactLightBounds cb = clb_make(&lb, ls->all_light_bounds);
@@ -3100,7 +3066,7 @@ void pbrt_light_sampler_init(PbrtLightSampler *ls, PbrtLightSamplerKind kind,
 
     /* PBRT_LSAMPLER_BVH */
     ls->all_light_bounds = bounds3f_empty();
-    ls->light_bit_trails = (u32 *)sys_alloc_zero((usize)n_lights * sizeof(u32));
+    ls->light_bit_trails = (u64 *)sys_alloc_zero((usize)n_lights * sizeof(u64));
     ls->light_bvh_state  = (u8 *)sys_alloc_zero((usize)n_lights * sizeof(u8));
     ls->infinite_lights  = (i32 *)sys_alloc((usize)n_lights * sizeof(i32));
     BVHBuildLight *bvh_lights = (BVHBuildLight *)sys_alloc((usize)n_lights * sizeof(BVHBuildLight));
@@ -3239,7 +3205,7 @@ f32 pbrt_light_sampler_pmf(const PbrtLightSampler *ls, PbrtLightSampleCtx ctx, i
     if (state == 2)
         return 1.0f / denom;
 
-    u32 bit_trail = ls->light_bit_trails[light_idx];
+    u64 bit_trail = ls->light_bit_trails[light_idx];
     f32 p_inf = (f32)ls->n_infinite_lights / denom;
     f32 pmf = 1.0f - p_inf;
     i32 node_idx = 0;

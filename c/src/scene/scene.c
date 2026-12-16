@@ -5010,13 +5010,13 @@ bool pbrt_scene_eval_bsdf(const PbrtScene *s, SurfaceInteraction *si,
 }
 
 bool pbrt_scene_sample_bssrdf_sp(const PbrtScene *s, i32 material_id,
-                                 const TabulatedBSSRDF *bssrdf,
+                                 const TabulatedBSSRDF *bssrdf, f32 time,
                                  f32 u1, Vec2f u2, BSSRDFSample *out_sample) {
     if (!s || !s->bvh || !bssrdf || !out_sample) return false;
     PbrtBVHBSSRDFProbeCtx probe_ctx = {
         .bvh                = s->bvh,
         .target_material_id = material_id,
-        .time               = 0.0f,
+        .time               = time,
         .alpha_fn           = pbrt_tex_eval_alpha,
         .alpha_ctx          = (void *)&s->textures,
         .alpha_u            = PBRT_ALPHA_U_HASH,

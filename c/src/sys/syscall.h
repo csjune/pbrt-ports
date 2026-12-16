@@ -282,15 +282,19 @@ PBRT_INLINE i64 sys_sched_getaffinity(i32 pid, usize cpusetsize, void *mask) {
     return sys_call3(SYS_SCHED_GETAFFINITY, pid, (i64)cpusetsize, (i64)(uintptr_t)mask);
 }
 
-PBRT_INLINE u64 sys_clock_monotonic_ns(void) {
-    SysTimespec ts = {0, 0};
-    sys_call2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (i64)(uintptr_t)&ts);
-    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
-}
-
 PBRT_NORETURN PBRT_INLINE void sys_exit_group(i32 code) {
     sys_call1(SYS_EXIT_GROUP, code);
     __builtin_unreachable();
+}
+
+PBRT_INLINE u64 sys_clock_monotonic_ns(void) {
+    SysTimespec ts = {0, 0};
+    if (sys_call2(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (i64)(uintptr_t)&ts) < 0) {
+        static const char msg[] = "clock_gettime(CLOCK_MONOTONIC) failed\n";
+        sys_write(2, msg, sizeof(msg) - 1);
+        sys_exit_group(1);
+    }
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
 }
 
 extern i64 sys_clone_thread(u64 flags, void *stack_top, i32 *ptid, i32 *ctid,

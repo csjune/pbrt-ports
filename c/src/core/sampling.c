@@ -514,34 +514,53 @@ i32 pbrt_alias_sample(const AliasTable *t, f32 u, f32 *pmf, f32 *u_remapped) {
  * PiecewiseLinear2D (dim = 0..3, exact pbrt-v4 for MeasuredBxDF RGL)
  * ============================================================================ */
 
-static f32 pl2d_lookup(const PiecewiseLinear2D *pl, const f32 *data, u32 i0, u32 slice_size,
-                       const f32 *pw, i32 cur_dim) {
-    if (cur_dim == 0) return data[i0];
-    u32 i1 = i0 + pl->param_strides[cur_dim - 1] * slice_size;
-    f32 w0 = pw[2 * cur_dim - 2];
-    f32 w1 = pw[2 * cur_dim - 1];
-    f32 v0 = pl2d_lookup(pl, data, i0, slice_size, pw, cur_dim - 1);
-    f32 v1 = pl2d_lookup(pl, data, i1, slice_size, pw, cur_dim - 1);
-    return c_fmaf(v0, w0, v1 * w1);
+PBRT_INLINE f32 pl2d_lookup2(const PiecewiseLinear2D *pl, const f32 *data, u32 size,
+                            const f32 *w) {
+    u32 dp = pl->param_strides[0] * size, dt = pl->param_strides[1] * size;
+    if (!dp) return c_fmaf(data[0], w[2], data[dt] * w[3]);
+    f32 a = c_fmaf(data[0], w[0], data[dp] * w[1]);
+    f32 b = c_fmaf(data[dt], w[0], data[dt + dp] * w[1]);
+    return c_fmaf(a, w[2], b * w[3]);
+}
+
+PBRT_INLINE f32 pl2d_lookup(const PiecewiseLinear2D *pl, const f32 *data, u32 i0, u32 size,
+                           const f32 *w, i32 dim) {
+    data += i0;
+    if (dim == 0) return data[0];
+    if (dim == 1) return c_fmaf(data[0], w[0], data[pl->param_strides[0] * size] * w[1]);
+    f32 a = pl2d_lookup2(pl, data, size, w);
+    if (dim == 2) return a;
+    f32 b = pl2d_lookup2(pl, data + pl->param_strides[2] * size, size, w);
+    return c_fmaf(a, w[4], b * w[5]);
+}
+
+PBRT_INLINE u32 pl2d_axis(const PiecewiseLinear2D *pl, i32 d, f32 value, f32 *w) {
+    if (pl->param_size[d] <= 1) {
+        w[0] = 1.0f;
+        w[1] = 0.0f;
+        return 0;
+    }
+    const f32 *v = pl->param_values[d];
+    u32 idx = (u32)pbrt_find_interval_f32(pl->param_size[d], v, value);
+    f32 p0 = v[idx], p1 = v[idx + 1];
+    f32 t = p1 > p0 ? f32_clamp((value - p0) / (p1 - p0), 0.0f, 1.0f) : 0.0f;
+    w[0] = 1.0f - t;
+    w[1] = t;
+    return pl->param_strides[d] * idx;
 }
 
 static u32 pl2d_param_weights(const PiecewiseLinear2D *pl, const f32 *params, f32 pw[6]) {
-    u32 slice_offset = 0;
-    for (i32 d = 0; d < pl->dim; ++d) {
-        if (pl->param_size[d] <= 1) {
-            pw[2 * d] = 1.0f;
-            pw[2 * d + 1] = 0.0f;
-            continue;
-        }
-        u32 idx = (u32)pbrt_find_interval_f32((usize)pl->param_size[d], pl->param_values[d], params[d]);
-        f32 p0 = pl->param_values[d][idx];
-        f32 p1 = pl->param_values[d][idx + 1];
-        f32 t = (p1 > p0) ? f32_clamp((params[d] - p0) / (p1 - p0), 0.0f, 1.0f) : 0.0f;
-        pw[2 * d + 1] = t;
-        pw[2 * d] = 1.0f - t;
-        slice_offset += pl->param_strides[d] * idx;
-    }
-    return slice_offset;
+    u32 offset = 0;
+    for (i32 d = 0; d < pl->dim; ++d)
+        offset += pl2d_axis(pl, d, params[d], &pw[2 * d]);
+    return offset;
+}
+
+PL2DAngles pbrt_pl2d_angles(const PiecewiseLinear2D *pl, f32 phi, f32 theta) {
+    PL2DAngles a;
+    a.offset = pl2d_axis(pl, 0, phi, a.weights);
+    a.offset += pl2d_axis(pl, 1, theta, a.weights + 2);
+    return a;
 }
 
 void pbrt_pl2d_init(PiecewiseLinear2D *pl, const f32 *data, i32 x_size, i32 y_size,
@@ -638,10 +657,12 @@ void pbrt_pl2d_destroy(PiecewiseLinear2D *pl) {
     memset(pl, 0, sizeof(*pl));
 }
 
-f32 pbrt_pl2d_eval(const PiecewiseLinear2D *pl, Vec2f pos, const f32 *params) {
-    f32 pw[6] = {0};
-    u32 slice_offset = (pl->dim > 0) ? pl2d_param_weights(pl, params, pw) : 0;
+typedef struct PL2DPatch {
+    u32 index;
+    f32 wx[2], wy[2];
+} PL2DPatch;
 
+PBRT_INLINE PL2DPatch pl2d_patch(const PiecewiseLinear2D *pl, Vec2f pos) {
     f32 px = f32_clamp(pos.x * pl->inv_patch_size.x, 0.0f, pl->inv_patch_size.x);
     f32 py = f32_clamp(pos.y * pl->inv_patch_size.y, 0.0f, pl->inv_patch_size.y);
     i32 ox = i32_min((i32)px, pl->size_x - 2);
@@ -652,43 +673,59 @@ f32 pbrt_pl2d_eval(const PiecewiseLinear2D *pl, Vec2f pos, const f32 *params) {
     f32 w1x = px - (f32)ox, w1y = py - (f32)oy;
     f32 w0x = 1.0f - w1x,   w0y = 1.0f - w1y;
 
-    u32 slice_size = (u32)(pl->size_x * pl->size_y);
-    u32 index = (u32)(ox + oy * pl->size_x) + (pl->dim > 0 ? slice_offset * slice_size : 0u);
-
-    f32 v00 = pl2d_lookup(pl, pl->data, index, slice_size, pw, pl->dim);
-    f32 v10 = pl2d_lookup(pl, pl->data + 1, index, slice_size, pw, pl->dim);
-    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, index, slice_size, pw, pl->dim);
-    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, index, slice_size, pw, pl->dim);
-
-    f32 hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
-    return c_fmaf(w0y, c_fmaf(w0x, v00, w1x * v10), w1y * c_fmaf(w0x, v01, w1x * v11)) * hprod;
+    return (PL2DPatch){ (u32)(ox + oy * pl->size_x), {w0x, w1x}, {w0y, w1y} };
 }
 
-PLSample pbrt_pl2d_sample(const PiecewiseLinear2D *pl, Vec2f u, const f32 *params) {
-    f32 pw[6] = {0};
-    u32 slice_offset = (pl->dim > 0) ? pl2d_param_weights(pl, params, pw) : 0;
+PBRT_INLINE f32 pl2d_eval_impl(const PiecewiseLinear2D *pl, Vec2f pos, i32 dim,
+                                  u32 slice_offset, const f32 *pw) {
+    PL2DPatch patch = pl2d_patch(pl, pos);
+    u32 slice_size = (u32)(pl->size_x * pl->size_y);
+    u32 index = patch.index + slice_offset * slice_size;
 
+    f32 v00 = pl2d_lookup(pl, pl->data, index, slice_size, pw, dim);
+    f32 v10 = pl2d_lookup(pl, pl->data + 1, index, slice_size, pw, dim);
+    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, index, slice_size, pw, dim);
+    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, index, slice_size, pw, dim);
+
+    f32 hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
+    f32 a = c_fmaf(patch.wx[0], v00, patch.wx[1] * v10);
+    f32 b = c_fmaf(patch.wx[0], v01, patch.wx[1] * v11);
+    return c_fmaf(patch.wy[0], a, patch.wy[1] * b) * hprod;
+}
+
+f32 pbrt_pl2d_eval(const PiecewiseLinear2D *pl, Vec2f pos, const f32 *params) {
+    f32 pw[6];
+    u32 offset = pl2d_param_weights(pl, params, pw);
+    return pl2d_eval_impl(pl, pos, pl->dim, offset, pw);
+}
+
+f32 pbrt_pl2d_eval2(const PiecewiseLinear2D *pl, Vec2f pos, const PL2DAngles *angles) {
+    return pl2d_eval_impl(pl, pos, 2, angles->offset, angles->weights);
+}
+
+PBRT_INLINE PLSample pl2d_sample_impl(const PiecewiseLinear2D *pl, Vec2f u, i32 dim,
+                                  u32 slice_offset, const f32 *pw) {
     f32 sx = f32_clamp(u.x, 1.0f - PBRT_ONE_MINUS_EPS, PBRT_ONE_MINUS_EPS);
     f32 sy = f32_clamp(u.y, 1.0f - PBRT_ONE_MINUS_EPS, PBRT_ONE_MINUS_EPS);
 
-    u32 m_off = (pl->dim > 0) ? slice_offset * (u32)pl->size_y : 0u;
+    u32 m_off = slice_offset * (u32)pl->size_y;
     /* Binary search marginal CDF: last idx where fetch_marginal(idx) < sy */
     isize sz = (isize)pl->size_y - 2, first = 1;
     while (sz > 0) {
         usize half = (usize)sz >> 1;
         usize mid = (usize)first + half;
-        f32 mv = pl2d_lookup(pl, pl->marginal_cdf, m_off + (u32)mid, (u32)pl->size_y, pw, pl->dim);
+        f32 mv = pl2d_lookup(pl, pl->marginal_cdf, m_off + (u32)mid, (u32)pl->size_y, pw, dim);
         if (mv < sy) { first = (isize)mid + 1; sz -= (isize)half + 1; }
         else         { sz = (isize)half; }
     }
     u32 row = (u32)i32_clamp((i32)(first - 1), 0, pl->size_y - 2);
-    sy -= pl2d_lookup(pl, pl->marginal_cdf, m_off + row, (u32)pl->size_y, pw, pl->dim);
+    sy -= pl2d_lookup(pl, pl->marginal_cdf, m_off + row, (u32)pl->size_y, pw, dim);
 
     u32 slice_size = (u32)(pl->size_x * pl->size_y);
-    u32 off = row * (u32)pl->size_x + (pl->dim > 0 ? slice_offset * slice_size : 0u);
+    u32 off = row * (u32)pl->size_x + (slice_offset * slice_size);
 
-    f32 r0 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)pl->size_x - 1u, slice_size, pw, pl->dim);
-    f32 r1 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)(pl->size_x * 2 - 1), slice_size, pw, pl->dim);
+    f32 r0 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)pl->size_x - 1u, slice_size, pw, dim);
+    f32 r1 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)(pl->size_x * 2 - 1), slice_size, pw, dim);
 
     bool is_const = c_fabsf(r0 - r1) < 1e-4f * (r0 + r1);
     sy = is_const ? (2.0f * sy) : (r0 - c_safe_sqrtf(r0 * r0 - 2.0f * sy * (r0 - r1)));
@@ -701,23 +738,23 @@ PLSample pbrt_pl2d_sample(const PiecewiseLinear2D *pl, Vec2f u, const f32 *param
     while (sz > 0) {
         usize half = (usize)sz >> 1;
         usize mid = (usize)first + half;
-        f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)mid, slice_size, pw, pl->dim);
-        f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off + (u32)mid, slice_size, pw, pl->dim);
+        f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off + (u32)mid, slice_size, pw, dim);
+        f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off + (u32)mid, slice_size, pw, dim);
         if ((1.0f - sy) * v0 + sy * v1 < sx) { first = (isize)mid + 1; sz -= (isize)half + 1; }
         else                                 { sz = (isize)half; }
     }
     u32 col = (u32)i32_clamp((i32)(first - 1), 0, pl->size_x - 2);
     {
-        f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off + col, slice_size, pw, pl->dim);
-        f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off + col, slice_size, pw, pl->dim);
+        f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off + col, slice_size, pw, dim);
+        f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off + col, slice_size, pw, dim);
         sx -= (1.0f - sy) * v0 + sy * v1;
     }
 
     off += col;
-    f32 v00 = pl2d_lookup(pl, pl->data, off, slice_size, pw, pl->dim);
-    f32 v10 = pl2d_lookup(pl, pl->data + 1, off, slice_size, pw, pl->dim);
-    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, off, slice_size, pw, pl->dim);
-    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, off, slice_size, pw, pl->dim);
+    f32 v00 = pl2d_lookup(pl, pl->data, off, slice_size, pw, dim);
+    f32 v10 = pl2d_lookup(pl, pl->data + 1, off, slice_size, pw, dim);
+    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, off, slice_size, pw, dim);
+    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, off, slice_size, pw, dim);
     f32 c0 = c_fmaf(1.0f - sy, v00, sy * v01);
     f32 c1 = c_fmaf(1.0f - sy, v10, sy * v11);
 
@@ -733,10 +770,18 @@ PLSample pbrt_pl2d_sample(const PiecewiseLinear2D *pl, Vec2f u, const f32 *param
     };
 }
 
-PLSample pbrt_pl2d_invert(const PiecewiseLinear2D *pl, Vec2f sample, const f32 *params) {
-    f32 pw[6] = {0};
-    u32 slice_offset = (pl->dim > 0) ? pl2d_param_weights(pl, params, pw) : 0;
+PLSample pbrt_pl2d_sample(const PiecewiseLinear2D *pl, Vec2f u, const f32 *params) {
+    f32 pw[6];
+    u32 offset = pl2d_param_weights(pl, params, pw);
+    return pl2d_sample_impl(pl, u, pl->dim, offset, pw);
+}
 
+PLSample pbrt_pl2d_sample2(const PiecewiseLinear2D *pl, Vec2f u, const PL2DAngles *angles) {
+    return pl2d_sample_impl(pl, u, 2, angles->offset, angles->weights);
+}
+
+PBRT_INLINE PLSample pl2d_invert_impl(const PiecewiseLinear2D *pl, Vec2f sample, i32 dim,
+                                  u32 slice_offset, const f32 *pw) {
     f32 sx = f32_clamp(sample.x * pl->inv_patch_size.x, 0.0f, pl->inv_patch_size.x);
     f32 sy = f32_clamp(sample.y * pl->inv_patch_size.y, 0.0f, pl->inv_patch_size.y);
     i32 px = i32_min((i32)sx, pl->size_x - 2);
@@ -747,12 +792,12 @@ PLSample pbrt_pl2d_invert(const PiecewiseLinear2D *pl, Vec2f sample, const f32 *
     sy -= (f32)py;
 
     u32 slice_size = (u32)(pl->size_x * pl->size_y);
-    u32 off = (u32)(px + py * pl->size_x) + (pl->dim > 0 ? slice_offset * slice_size : 0u);
+    u32 off = (u32)(px + py * pl->size_x) + (slice_offset * slice_size);
 
-    f32 v00 = pl2d_lookup(pl, pl->data, off, slice_size, pw, pl->dim);
-    f32 v10 = pl2d_lookup(pl, pl->data + 1, off, slice_size, pw, pl->dim);
-    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, off, slice_size, pw, pl->dim);
-    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, off, slice_size, pw, pl->dim);
+    f32 v00 = pl2d_lookup(pl, pl->data, off, slice_size, pw, dim);
+    f32 v10 = pl2d_lookup(pl, pl->data + 1, off, slice_size, pw, dim);
+    f32 v01 = pl2d_lookup(pl, pl->data + pl->size_x, off, slice_size, pw, dim);
+    f32 v11 = pl2d_lookup(pl, pl->data + pl->size_x + 1, off, slice_size, pw, dim);
 
     f32 w0x = 1.0f - sx, w0y = 1.0f - sy;
     f32 c0 = c_fmaf(w0y, v00, sy * v01);
@@ -760,22 +805,77 @@ PLSample pbrt_pl2d_invert(const PiecewiseLinear2D *pl, Vec2f sample, const f32 *
     f32 pdf = c_fmaf(w0x, c0, sx * c1);
 
     sx *= c0 + 0.5f * sx * (c1 - c0);
-    f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off, slice_size, pw, pl->dim);
-    f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off, slice_size, pw, pl->dim);
+    f32 v0 = pl2d_lookup(pl, pl->conditional_cdf, off, slice_size, pw, dim);
+    f32 v1 = pl2d_lookup(pl, pl->conditional_cdf + pl->size_x, off, slice_size, pw, dim);
     sx += (1.0f - sy) * v0 + sy * v1;
 
-    u32 row_off = (u32)(py * pl->size_x) + (pl->dim > 0 ? slice_offset * slice_size : 0u);
-    f32 r0 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)pl->size_x - 1u, slice_size, pw, pl->dim);
-    f32 r1 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)(pl->size_x * 2 - 1), slice_size, pw, pl->dim);
+    u32 row_off = (u32)(py * pl->size_x) + (slice_offset * slice_size);
+    f32 r0 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)pl->size_x - 1u, slice_size, pw, dim);
+    f32 r1 = pl2d_lookup(pl, pl->conditional_cdf, row_off + (u32)(pl->size_x * 2 - 1), slice_size, pw, dim);
     f32 rinterp = (1.0f - sy) * r0 + sy * r1;
     sx = (rinterp > 0.0f) ? (sx / rinterp) : 0.0f;
 
     sy *= r0 + 0.5f * sy * (r1 - r0);
-    u32 m_off = (u32)py + (pl->dim > 0 ? slice_offset * (u32)pl->size_y : 0u);
-    sy += pl2d_lookup(pl, pl->marginal_cdf, m_off, (u32)pl->size_y, pw, pl->dim);
+    u32 m_off = (u32)py + (slice_offset * (u32)pl->size_y);
+    sy += pl2d_lookup(pl, pl->marginal_cdf, m_off, (u32)pl->size_y, pw, dim);
 
     f32 hprod = pl->inv_patch_size.x * pl->inv_patch_size.y;
     return (PLSample){ { sx, sy }, pdf * hprod };
+}
+
+PLSample pbrt_pl2d_invert(const PiecewiseLinear2D *pl, Vec2f sample, const f32 *params) {
+    f32 pw[6];
+    u32 offset = pl2d_param_weights(pl, params, pw);
+    return pl2d_invert_impl(pl, sample, pl->dim, offset, pw);
+}
+
+PLSample pbrt_pl2d_invert2(const PiecewiseLinear2D *pl, Vec2f sample, const PL2DAngles *angles) {
+    return pl2d_invert_impl(pl, sample, 2, angles->offset, angles->weights);
+}
+
+/* Process the four corners of one spectral patch together. Keep the scalar
+ * interpolation order phi, theta, wavelength, x, y (including FMA rounding). */
+PBRT_INLINE f32x4 pl2d_corners(const f32 *p, i32 width) {
+    return (f32x4){p[0], p[1], p[width], p[width + 1]};
+}
+
+PBRT_INLINE f32x4 pl2d_blend(f32x4 a, f32x4 b, const f32 *w) {
+    return __builtin_elementwise_fma(a, (f32x4)w[0], b * w[1]);
+}
+
+PBRT_INLINE f32x4 pl2d_angle_corners(const f32 *p, i32 width, u32 dp, u32 dt, const f32 *w) {
+    f32x4 a = pl2d_corners(p, width), b = pl2d_corners(p + dt, width);
+    if (dp) {
+        a = pl2d_blend(a, pl2d_corners(p + dp, width), w);
+        b = pl2d_blend(b, pl2d_corners(p + dt + dp, width), w);
+    }
+    return pl2d_blend(a, b, w + 2);
+}
+
+f32x4 pbrt_pl2d_eval_spectra(const PiecewiseLinear2D *pl, Vec2f pos,
+                             const PL2DAngles *angles, f32x4 lambda) {
+    PL2DPatch patch = pl2d_patch(pl, pos);
+    u32 slice_size = (u32)(pl->size_x * pl->size_y);
+    u32 dp = pl->param_strides[0] * slice_size;
+    u32 dt = pl->param_strides[1] * slice_size;
+    u32 dl = pl->param_strides[2] * slice_size;
+    const f32 *base = pl->data + patch.index +
+                      (usize)angles->offset * pl->param_size[2] * slice_size;
+    f32x4 corners[4];
+    for (i32 i = 0; i < 4; ++i) {
+        f32 w[2];
+        const f32 *p = base + pl2d_axis(pl, 2, lambda[i], w) * slice_size;
+        f32x4 a = pl2d_angle_corners(p, pl->size_x, dp, dt, angles->weights);
+        f32x4 b = pl2d_angle_corners(p + dl, pl->size_x, dp, dt, angles->weights);
+        corners[i] = pl2d_blend(a, b, w);
+    }
+    /* Transpose for spatial interpolation across all four wavelengths. */
+    f32x4 v[4];
+    for (i32 k = 0; k < 4; ++k)
+        v[k] = (f32x4){corners[0][k], corners[1][k], corners[2][k], corners[3][k]};
+    f32x4 a = pl2d_blend(v[0], v[1], patch.wx);
+    f32x4 b = pl2d_blend(v[2], v[3], patch.wx);
+    return pl2d_blend(a, b, patch.wy) * (pl->inv_patch_size.x * pl->inv_patch_size.y);
 }
 
 /* ============================================================================

@@ -201,7 +201,7 @@ bool pbrt_scene_eval_bsdf(const PbrtScene *s, SurfaceInteraction *si,
 
 /* Subsurface BSSRDF probe-ray sampling via scene BVH. */
 bool pbrt_scene_sample_bssrdf_sp(const PbrtScene *s, i32 material_id,
-                                 const TabulatedBSSRDF *bssrdf,
+                                 const TabulatedBSSRDF *bssrdf, f32 time,
                                  f32 u1, Vec2f u2, BSSRDFSample *out_sample);
 
 #endif /* PBRT_SCENE_SCENE_H */

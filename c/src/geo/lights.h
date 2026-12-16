@@ -421,7 +421,7 @@ typedef struct PbrtLightSampler {
     i32                  cap_nodes;
     i32                 *infinite_lights;    /* array of original light indices */
     i32                  n_infinite_lights;
-    u32                 *light_bit_trails;   /* indexed by light_idx [0..n_lights-1] */
+    u64                 *light_bit_trails;   /* indexed by light_idx [0..n_lights-1] */
     u8                  *light_bvh_state;    /* 0=zero-power/absent, 1=in BVH, 2=infinite */
 } PbrtLightSampler;
 

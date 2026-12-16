@@ -13,6 +13,7 @@
 #include "sys/mem.h"
 #include "sys/test_harness.h"
 #include "sys/thread.h"
+#include "sys/syscall.h"
 #include "sys/types.h"
 
 /* ============================================================================
@@ -24,6 +25,66 @@ static_assert(alignof(PbrtCWBVH8Node) == 64, "PbrtCWBVH8Node must be 64-byte ali
 static_assert(sizeof(PbrtTri8) == 288, "PbrtTri8 must be 288 bytes");
 static_assert(sizeof(PbrtHotCurve) == 64, "PbrtHotCurve must be 64 bytes");
 static_assert(sizeof(PbrtHotBLP) == 64, "PbrtHotBLP must be 64 bytes");
+
+/* Isolate fatal paths before worker creation. Raw Linux x86-64 syscalls. */
+static void test_bvh_allocation_guards(void) {
+    enum { FORK = 57, WAIT4 = 61, SETRLIMIT = 160, RLIMIT_AS = 9 };
+    /* Two overlapping children per level keep one pending item per descent,
+     * exhausting both inline stacks. The second child is an empty subtree. */
+    constexpr i32 depth = 140;
+    PbrtCWBVH8Node nodes[depth + 1] = {};
+    for (i32 i = 0; i < depth; ++i) {
+        nodes[i].valid_mask = nodes[i].imask = 3;
+        nodes[i].e[0] = nodes[i].e[1] = nodes[i].e[2] = 127;
+        for (i32 j = 0; j < 2; ++j) {
+            nodes[i].qmax_x[j] = nodes[i].qmax_y[j] = nodes[i].qmax_z[j] = 2;
+            nodes[i].leaf_kind[j] = PBRT_LEAF_INTERIOR;
+            nodes[i].leaf_idx[j] = j ? depth : i + 1;
+        }
+    }
+    PbrtBVH deep = { .nodes = nodes, .n_nodes = depth + 1 };
+    Ray ray = ray_make(vec3(-1, -1, -1), vec3(1, 1, 1), 0, -1);
+    for (i32 kind = 0; kind < 6; ++kind) {
+        i64 pid = sys_call0(FORK);
+        if (pid == 0) {
+            PbrtBVHBuilder b;
+            pbrt_bvh_builder_init(&b);
+            PbrtTriangleMesh mesh = { .n_tris = 1 };
+            if (kind == 0) {
+                b.n_prims = UINT32_MAX;
+                pbrt_bvh_builder_add_trimesh(&b, &mesh, 0, -1, -1, -1, -1);
+            } else if (kind == 1) {
+                b.n_curves = (1u << 26) - 127;
+                PbrtCurve curve = { .split_depth = 7 };
+                pbrt_bvh_builder_add_curves(&b, &curve, 1, 0, -1, -1, -1, -1);
+            } else {
+                pbrt_bvh_builder_add_trimesh(&b, &mesh, 0, -1, -1, -1, -1);
+                u64 limits[2] = {0, 0};
+                if (sys_call2(SETRLIMIT, RLIMIT_AS, (i64)(uintptr_t)limits)) sys_exit_group(2);
+                if (kind == 2) {
+                    mesh.n_tris = 1000000;
+                    pbrt_bvh_builder_add_trimesh(&b, &mesh, 0, -1, -1, -1, -1);
+                } else if (kind == 3) {
+                    b.n_prims = 1000000;
+                    PbrtBVH bvh;
+                    pbrt_bvh_build(&b, &bvh);
+                } else if (kind == 4) {
+                    pbrt_bvh_intersect(&deep, ray, 10, nullptr, nullptr, 0, nullptr, nullptr);
+                } else {
+                    pbrt_bvh_intersect_p(&deep, ray, 10, nullptr, nullptr, 0);
+                }
+            }
+            sys_exit_group(0);
+        }
+        EXPECT_TRUE(pid > 0);
+        if (pid <= 0) return;
+        i32 status = 0;
+        EXPECT_EQ_I64(sys_call4(WAIT4, pid, (i64)(uintptr_t)&status, 0, 0), pid);
+        EXPECT_EQ_I64(status, 1 << 8);
+    }
+    EXPECT_TRUE(!pbrt_bvh_intersect(&deep, ray, 10, nullptr, nullptr, 0, nullptr, nullptr));
+    EXPECT_TRUE(!pbrt_bvh_intersect_p(&deep, ray, 10, nullptr, nullptr, 0));
+}
 
 static void test_static_layouts(void) {
     EXPECT_EQ_I64(sizeof(PbrtCWBVH8Node), 128);
@@ -250,6 +311,11 @@ static f32 alpha_const_eval(void *ctx, i32 alpha_tex_id, Vec2f uv, i32 face_inde
     return vals[alpha_tex_id];
 }
 
+static f32 alpha_second_root(void *ctx, i32 id, Vec2f uv, i32 face) {
+    (void)ctx; (void)id; (void)face;
+    return uv.x > 0.5f ? 1.0f : 0.0f;
+}
+
 static void test_analytic_shapes_and_blp(void) {
     PbrtRNG rng = pbrt_rng_make(202, 7);
 
@@ -418,6 +484,22 @@ static void test_analytic_shapes_and_blp(void) {
         EXPECT_EQ_I64(nh, 2);
         if (nh == 2) {
             EXPECT_TRUE(hits[0].t > 0.0f && hits[0].t < hits[1].t);
+            EXPECT_TRUE(pbrt_blp_intersect(&bm, 1, r2, PBRT_INF, &si, &th));
+            EXPECT_NEAR_F32(th, hits[0].t, 0);
+            EXPECT_TRUE(!pbrt_blp_intersect_p(&bm, 1, r2, hits[0].t));
+            EXPECT_TRUE(pbrt_blp_intersect_p(&bm, 1, r2, hits[1].t));
+
+            PbrtBVHBuilder builder;
+            pbrt_bvh_builder_init(&builder);
+            pbrt_bvh_builder_add_blpmesh(&builder, &bm, 7, -1, -1, -1, 0);
+            PbrtBVH bvh;
+            EXPECT_TRUE(pbrt_bvh_build(&builder, &bvh));
+            EXPECT_TRUE(pbrt_bvh_intersect(&bvh, r2, PBRT_INF, alpha_second_root, nullptr, 0.5f, &si, &th));
+            EXPECT_NEAR_F32(th, hits[1].t, 0);
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&bvh, r2, hits[1].t, alpha_second_root, nullptr, 0.5f));
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&bvh, r2, PBRT_INF, alpha_second_root, nullptr, 0.5f));
+            pbrt_bvh_destroy(&bvh);
+            pbrt_bvh_builder_destroy(&builder);
         }
     }
 }
@@ -1176,6 +1258,57 @@ static void test_tlas_blas_instancing(void) {
  * 7. pbrt_bvh_probe_bssrdf (Multi-Layer Concentric Shells + BSSRDF Integration)
  * ============================================================================ */
 
+static void check_shell_probe(PbrtBVHBSSRDFProbeCtx *ctx, f32 y, f32 z) {
+    const f32 expected[] = { -2, -1, 1, 2 };
+    u32 seen = 0;
+    for (i32 i = 0; i < 64; ++i) {
+        BSSRDFProbeHit h = {};
+        EXPECT_EQ_I64(pbrt_bvh_probe_bssrdf(ctx, vec3(-3, y, z), vec3(3, y, z),
+                                           &h, (i + 0.5f) / 64), 4);
+        EXPECT_NEAR_F32(v3_len(h.n), 1, 1e-4f);
+        EXPECT_NEAR_F32(h.t, (h.p.x + 3) / 6, 1e-4f);
+        for (i32 j = 0; j < 4; ++j)
+            if (c_fabsf(h.p.x - expected[j]) < 1e-4f) seen |= 1u << j;
+    }
+    EXPECT_EQ_I64(seen, 15);
+}
+
+static void test_bvh_probe_reservoir(void) {
+    constexpr i32 N = 300;
+    PbrtTriangleMesh layers[N];
+    PbrtBVHBuilder builder;
+    pbrt_bvh_builder_init(&builder);
+    for (i32 i = 0; i < N; ++i) {
+        make_grid_trimesh(1, 1, -10, -10, 10, 10, (i - 150) * 0.001f, &layers[i]);
+        pbrt_bvh_builder_add_trimesh(&builder, &layers[i], 7, -1, -1, -1, -1);
+    }
+    PbrtBVH bvh;
+    EXPECT_TRUE(pbrt_bvh_build(&builder, &bvh));
+    pbrt_bvh_builder_destroy(&builder);
+    PbrtBVHBSSRDFProbeCtx ctx = { &bvh, 7, 0.75f, nullptr, nullptr, 0.5f };
+    TabulatedBSSRDF b;
+    pbrt_bssrdf_init(&b, vec3(0, 0, 0), vec3(0, 0, 1), vec3(0, 0, 1), 1.3f,
+                     spec_splat(0.15f), spec_splat(2), pbrt_bssrdf_table_get(0, 1.3f));
+    i32 early = 0, late = 0;
+    for (i32 i = 0; i < 512; ++i) {
+        BSSRDFSample bs;
+        EXPECT_TRUE(pbrt_bssrdf_sample_sp(&b, 0.5f + (i + 0.5f) / 1024, vec2(0.3f, 0.1f),
+                                          pbrt_bvh_probe_bssrdf, &ctx, &bs));
+        if (!bs.valid) continue;
+        if (bs.hit.p.z < -0.1185f) ++early;
+        if (bs.hit.p.z > 0.1055f) ++late;
+        SampledSpectrum pdf = pbrt_bssrdf_pdf_sp(&b, bs.hit.p, bs.hit.n);
+        EXPECT_TRUE(pdf[0] > 0);
+        for (i32 j = 0; j < 4; ++j)
+            EXPECT_NEAR_F32(bs.pdf[j] / pdf[j], 1.0f / N, 1e-8f);
+    }
+    /* The first 32 and final 44 surfaces have masses 32/300 and 44/300. */
+    EXPECT_TRUE(early > 20 && early < 90);
+    EXPECT_TRUE(late > 35 && late < 115);
+    pbrt_bvh_destroy(&bvh);
+    for (i32 i = 0; i < N; ++i) pbrt_trimesh_destroy(&layers[i]);
+}
+
 static void test_bvh_probe_bssrdf(void) {
     /* 7a. Concentric triangle-mesh boxes (mat=7) + interleaved occluder box (mat=99) */
     PbrtTriangleMesh outer_box = {}, mid_occluder = {}, inner_box = {};
@@ -1203,18 +1336,7 @@ static void test_bvh_probe_bssrdf(void) {
     };
 
     /* Probe straight across X from -3 to +3 (segment length 6) */
-    BSSRDFProbeHit hits[16];
-    i32 n_hits = pbrt_bvh_probe_bssrdf(&pctx, vec3(-3.0f, 0.1f, 0.05f),
-                                       vec3(3.0f, 0.1f, 0.05f), hits, 16);
-    EXPECT_EQ_I64(n_hits, 4);
-    if (n_hits == 4) {
-        f32 exp_x[4] = { -2.0f, -1.0f, 1.0f, 2.0f };
-        for (i32 i = 0; i < 4; ++i) {
-            EXPECT_NEAR_F32(hits[i].p.x, exp_x[i], 1e-4f);
-            EXPECT_NEAR_F32(v3_len(hits[i].n), 1.0f, 1e-4f);
-            if (i > 0) EXPECT_TRUE(hits[i].t > hits[i - 1].t);
-        }
-    }
+    check_shell_probe(&pctx, 0.1f, 0.05f);
 
     /* 7b. End-to-end TabulatedBSSRDF sample_sp integration using pbrt_bvh_probe_bssrdf! */
     const BSSRDFTable *tbl = pbrt_bssrdf_table_get(0.0f, 1.3f);
@@ -1260,16 +1382,9 @@ static void test_bvh_probe_bssrdf(void) {
         pbrt_bvh_builder_destroy(&bs);
 
         PbrtBVHBSSRDFProbeCtx sctx = { &bvh_s, 7, 0.0f, nullptr, nullptr, 0.5f };
-        BSSRDFProbeHit shits[16];
-        i32 ns = pbrt_bvh_probe_bssrdf(&sctx, vec3(-3.0f, 0.0f, 0.0f),
-                                       vec3(3.0f, 0.0f, 0.0f), shits, 16);
-        EXPECT_EQ_I64(ns, 4);
-        if (ns == 4) {
-            f32 exp_x[4] = { -2.0f, -1.0f, 1.0f, 2.0f };
-            for (i32 i = 0; i < 4; ++i)
-                EXPECT_NEAR_F32(shits[i].p.x, exp_x[i], 1e-4f);
-        }
-        pbrt_bvh_destroy(&bvh_s);
+        check_shell_probe(&sctx, 0.0f, 0.0f);
+
+    pbrt_bvh_destroy(&bvh_s);
     }
 }
 
@@ -1423,6 +1538,7 @@ int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     c_printf("=== P3-A: C23 Geo Shapes & CWBVH8/Tri8/HotCurve Tests ===\n");
     TEST_RUN(static_layouts);
+    TEST_RUN(bvh_allocation_guards);
     TEST_RUN(triangle_watertight_and_sampling);
     TEST_RUN(analytic_shapes_and_blp);
     TEST_RUN(curves_and_568_fix);
@@ -1430,6 +1546,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(cwbvh8_vs_bruteforce);
     TEST_RUN(tlas_blas_instancing);
     TEST_RUN(bvh_probe_bssrdf);
+    TEST_RUN(bvh_probe_reservoir);
     TEST_RUN(real_mesh_smoke_and_speed);
     c_printf("Summary: %d passed, %d failed\n", g_test_passed, g_test_failed);
     return g_test_failed == 0 ? 0 : 1;

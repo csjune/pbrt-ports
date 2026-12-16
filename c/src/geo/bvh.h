@@ -307,8 +307,8 @@ typedef struct PbrtBVHBSSRDFProbeCtx {
 } PbrtBVHBSSRDFProbeCtx;
 
 /* Exact PbrtBSSRDFProbeFn callback signature from core/bssrdf.h */
-i32      pbrt_bvh_probe_bssrdf(void *bvh_probe_ctx, Vec3f p0, Vec3f p1,
-                               BSSRDFProbeHit *hits, i32 max_hits);
+u64      pbrt_bvh_probe_bssrdf(void *bvh_probe_ctx, Vec3f p0, Vec3f p1,
+                               BSSRDFProbeHit *hit, f32 u);
 
 Bounds3f pbrt_bvh_bounds(const PbrtBVH *bvh);
 void     pbrt_bvh_destroy(PbrtBVH *bvh);

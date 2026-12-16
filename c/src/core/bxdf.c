@@ -1504,14 +1504,10 @@ static SampledSpectrum measured_f(const MeasuredBxDFData *brdf, f32x4 lambda, Ve
     Vec2f u_wm = { meas_theta2u(theta_m), meas_phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m) };
     u_wm.y -= c_floorf(u_wm.y);
 
-    f32 p2[2] = { phi_o, theta_o };
-    PLSample ui = pbrt_pl2d_invert(&brdf->vndf, u_wm, p2);
+    PL2DAngles angles = pbrt_pl2d_angles(&brdf->vndf, phi_o, theta_o);
+    PLSample ui = pbrt_pl2d_invert2(&brdf->vndf, u_wm, &angles);
 
-    SampledSpectrum fr;
-    for (i32 i = 0; i < 4; ++i) {
-        f32 p3[3] = { phi_o, theta_o, lambda[i] };
-        fr[i] = f32_max(0.0f, pbrt_pl2d_eval(&brdf->spectra, ui.p, p3));
-    }
+    SampledSpectrum fr = spec_clamp_zero(pbrt_pl2d_eval_spectra(&brdf->spectra, ui.p, &angles, lambda));
     f32 scale = pbrt_pl2d_eval(&brdf->ndf, u_wm, nullptr) /
                 f32_max(4.0f * pbrt_pl2d_eval(&brdf->sigma, u_wo, nullptr) * pbrt_cos_theta(wi), 1e-30f);
     return fr * scale;
@@ -1524,13 +1520,13 @@ static BSDFSample measured_sample_f(const MeasuredBxDFData *brdf, f32x4 lambda,
     if (wo.z <= 0.0f) { wo = v3_neg(wo); flip_wi = true; }
 
     f32 theta_o = pbrt_spherical_theta(wo), phi_o = c_atan2f(wo.y, wo.x);
-    f32 p2[2] = { phi_o, theta_o };
+    PL2DAngles angles = pbrt_pl2d_angles(&brdf->vndf, phi_o, theta_o);
 
-    PLSample sl = pbrt_pl2d_sample(&brdf->luminance, u, p2);
+    PLSample sl = pbrt_pl2d_sample2(&brdf->luminance, u, &angles);
     Vec2f ul = sl.p;
     f32 lum_pdf = sl.pdf;
 
-    PLSample sv = pbrt_pl2d_sample(&brdf->vndf, ul, p2);
+    PLSample sv = pbrt_pl2d_sample2(&brdf->vndf, ul, &angles);
     Vec2f u_wm = sv.p;
     f32 pdf = sv.pdf;
 
@@ -1542,11 +1538,7 @@ static BSDFSample measured_sample_f(const MeasuredBxDFData *brdf, f32x4 lambda,
     Vec3f wi = pbrt_reflect(wo, wm);
     if (wi.z <= 0.0f) return bsdf_invalid();
 
-    SampledSpectrum fr;
-    for (i32 i = 0; i < 4; ++i) {
-        f32 p3[3] = { phi_o, theta_o, lambda[i] };
-        fr[i] = f32_max(0.0f, pbrt_pl2d_eval(&brdf->spectra, ul, p3));
-    }
+    SampledSpectrum fr = spec_clamp_zero(pbrt_pl2d_eval_spectra(&brdf->spectra, ul, &angles, lambda));
     Vec2f u_wo = { meas_theta2u(theta_o), meas_phi2u(phi_o) };
     f32 scale = pbrt_pl2d_eval(&brdf->ndf, u_wm, nullptr) /
                 f32_max(4.0f * pbrt_pl2d_eval(&brdf->sigma, u_wo, nullptr) * pbrt_abs_cos_theta(wi), 1e-30f);
@@ -1571,9 +1563,9 @@ static f32 measured_pdf(const MeasuredBxDFData *brdf, Vec3f wo, Vec3f wi, u32 sa
     Vec2f u_wm = { meas_theta2u(theta_m), meas_phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m) };
     u_wm.y -= c_floorf(u_wm.y);
 
-    f32 p2[2] = { phi_o, theta_o };
-    PLSample ui = pbrt_pl2d_invert(&brdf->vndf, u_wm, p2);
-    f32 lum_pdf = pbrt_pl2d_eval(&brdf->luminance, ui.p, p2);
+    PL2DAngles angles = pbrt_pl2d_angles(&brdf->vndf, phi_o, theta_o);
+    PLSample ui = pbrt_pl2d_invert2(&brdf->vndf, u_wm, &angles);
+    f32 lum_pdf = pbrt_pl2d_eval2(&brdf->luminance, ui.p, &angles);
     f32 sin_tm = c_sqrtf(wm.x * wm.x + wm.y * wm.y);
     f32 jac = 4.0f * v3_dot(wo, wm) * f32_max(2.0f * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, 1e-6f);
     return jac > 0.0f ? (ui.pdf * lum_pdf / jac) : 0.0f;
@@ -1600,12 +1592,12 @@ static SampledSpectrum measured_f_and_pdf(const MeasuredBxDFData *brdf, f32x4 la
     Vec2f u_wm = { meas_theta2u(theta_m), meas_phi2u(brdf->isotropic ? (phi_m - phi_o) : phi_m) };
     u_wm.y -= c_floorf(u_wm.y);
 
-    f32 p2[2] = { phi_o, theta_o };
-    PLSample ui = pbrt_pl2d_invert(&brdf->vndf, u_wm, p2);
+    PL2DAngles angles = pbrt_pl2d_angles(&brdf->vndf, phi_o, theta_o);
+    PLSample ui = pbrt_pl2d_invert2(&brdf->vndf, u_wm, &angles);
 
     if (out_pdf) {
         if (sample_flags & PBRT_RT_REFLECTION) {
-            f32 lum_pdf = pbrt_pl2d_eval(&brdf->luminance, ui.p, p2);
+            f32 lum_pdf = pbrt_pl2d_eval2(&brdf->luminance, ui.p, &angles);
             f32 sin_tm  = c_sqrtf(wm.x * wm.x + wm.y * wm.y);
             f32 jac     = 4.0f * v3_dot(wo, wm) * f32_max(2.0f * PBRT_PI * PBRT_PI * u_wm.x * sin_tm, 1e-6f);
             *out_pdf    = jac > 0.0f ? (ui.pdf * lum_pdf / jac) : 0.0f;
@@ -1614,11 +1606,7 @@ static SampledSpectrum measured_f_and_pdf(const MeasuredBxDFData *brdf, f32x4 la
         }
     }
 
-    SampledSpectrum fr;
-    for (i32 i = 0; i < 4; ++i) {
-        f32 p3[3] = { phi_o, theta_o, lambda[i] };
-        fr[i] = f32_max(0.0f, pbrt_pl2d_eval(&brdf->spectra, ui.p, p3));
-    }
+    SampledSpectrum fr = spec_clamp_zero(pbrt_pl2d_eval_spectra(&brdf->spectra, ui.p, &angles, lambda));
     f32 scale = pbrt_pl2d_eval(&brdf->ndf, u_wm, nullptr) /
                 f32_max(4.0f * pbrt_pl2d_eval(&brdf->sigma, u_wo, nullptr) * pbrt_cos_theta(wi), 1e-30f);
     return fr * scale;

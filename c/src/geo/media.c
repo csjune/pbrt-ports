@@ -768,26 +768,25 @@ static bool spec_param_is_achromatic(const PbrtSpecParam *sp, f32 *out_val) {
         if (out_val) *out_val = sp->val;
         return true;
     }
-    if (sp->kind == PBRT_SP_BLACKBODY)
+    const f32 *values;
+    i32 count, stride;
+    if (sp->kind == PBRT_SP_PIECEWISE_LINEAR && sp->pairs &&
+        sp->n_floats >= 2 && sp->n_floats % 2 == 0) {
+        values = sp->pairs + 1;
+        count = sp->n_floats / 2;
+        stride = 2;
+    } else if (sp->kind == PBRT_SP_DENSE && sp->dense) {
+        values = sp->dense;
+        count = PBRT_N_CIE_SAMPLES;
+        stride = 1;
+    } else {
         return false;
-
-    f32 mn = PBRT_INF, mx = -PBRT_INF;
-    for (i32 i = 0; i < 16; ++i) {
-        f32 lam = 360.0f + (f32)i * ((830.0f - 360.0f) / 15.0f);
-        f32 v = pbrt_spec_param_eval(sp, lam);
-        if (!c_isfinitef(v) || v < 0.0f) return false;
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
     }
-    if (mx == 0.0f) {
-        if (out_val) *out_val = 0.0f;
-        return true;
-    }
-    if ((mx - mn) <= 1e-4f * mx) {
-        if (out_val) *out_val = 0.5f * (mn + mx);
-        return true;
-    }
-    return false;
+    if (!c_isfinitef(values[0]) || values[0] < 0.0f) return false;
+    for (i32 i = 1; i < count; ++i)
+        if (values[i * stride] != values[0]) return false;
+    if (out_val) *out_val = values[0];
+    return true;
 }
 
 static void medium_detect_achromatic(PbrtMedium *m) {
@@ -1229,6 +1228,7 @@ SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, f32 t_max,
     bool is_nvdb = (m->kind == PBRT_MEDIUM_NANOVDB);
     CNanoVdbAccessor acc_d = {};
     CNanoVdbAccessor acc_t = {};
+    PbrtBlackbodyCache bb_cache = {};
     f32 o_didx[3] = { 0.0f, 0.0f, 0.0f }, d_didx[3] = { 0.0f, 0.0f, 0.0f };
     f32 o_tidx[3] = { 0.0f, 0.0f, 0.0f }, d_tidx[3] = { 0.0f, 0.0f, 0.0f };
     SampledSpectrum sa_base = spec_zero(), ss_base = spec_zero();
@@ -1316,7 +1316,7 @@ SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, f32 t_max,
                         f32 temp = c_nanovdb_sample_index_acc(&acc_t, tx, ty, tz);
                         temp = (temp - m->temperature_offset) * m->temperature_scale;
                         if (temp > 100.0f)
-                            mp.Le = spec_splat(m->le_scale) * pbrt_blackbody_sample(temp, true, swl);
+                            mp.Le = spec_splat(m->le_scale) * pbrt_blackbody_cached(temp, true, swl, &bb_cache);
                     }
                 } else {
                     mp = pbrt_medium_sample_point(m, p, swl);
@@ -1547,7 +1547,8 @@ bool pbrt_medium_nvdb_ratio_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max
 PBRT_INLINE i32 nvdb_delta_impl(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
                                 f32 u, PbrtRNG *restrict rng, CNanoVdbAccessor *restrict acc_d,
                                 PbrtTrackingHit *restrict hit, const PbrtMedium *emit,
-                                CNanoVdbAccessor *acc_t, const SampledWavelengths *swl,
+                                CNanoVdbAccessor *acc_t, PbrtBlackbodyCache *bb_cache,
+                                const SampledWavelengths *swl,
                                 SampledSpectrum beta, f32 emit_base, SampledSpectrum *io_L) {
     hit->rl_scale = 1.0f;
     f32 st_sc = tr->st_delta;
@@ -1605,7 +1606,7 @@ PBRT_INLINE i32 nvdb_delta_impl(const PbrtNvdbTracking *tr, const PbrtTrackingRa
                         f32 temp = c_nanovdb_sample_index_acc_fast(acc_t, tx, ty, tz);
                         temp = (temp - emit->temperature_offset) * emit->temperature_scale;
                         if (temp > 100.0f) {
-                            SampledSpectrum bb = pbrt_blackbody_sample(temp, true, swl);
+                            SampledSpectrum bb = pbrt_blackbody_cached(temp, true, swl, bb_cache);
                             *io_L = *io_L + beta * bb * spec_splat(p_abs * emit_base);
                         }
                     }
@@ -1656,7 +1657,7 @@ PBRT_INLINE i32 nvdb_delta_impl(const PbrtNvdbTracking *tr, const PbrtTrackingRa
 PBRT_NOINLINE i32 pbrt_nvdb_delta(const PbrtNvdbTracking *tr, const PbrtTrackingRay *ray,
                                    f32 u, PbrtRNG *restrict rng, CNanoVdbAccessor *restrict acc,
                                    PbrtTrackingHit *restrict hit) {
-    return nvdb_delta_impl(tr, ray, u, rng, acc, hit, nullptr, nullptr, nullptr,
+    return nvdb_delta_impl(tr, ray, u, rng, acc, hit, nullptr, nullptr, nullptr, nullptr,
                            spec_zero(), 0, nullptr);
 }
 
@@ -1664,6 +1665,7 @@ i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_
                                             f32 u_init, PbrtRNG *rng,
                                             CNanoVdbAccessor *acc_d_cache,
                                             CNanoVdbAccessor *acc_t_cache,
+                                            PbrtBlackbodyCache *bb_cache,
                                             const SampledWavelengths *swl,
                                             bool allow_emit,
                                             SampledSpectrum beta,
@@ -1687,7 +1689,7 @@ i32 pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t_
         if (acc_t_cache == &local_t || acc_t_cache->grid != m->nvdb_temperature)
             c_nanovdb_accessor_init(acc_t_cache, m->nvdb_temperature);
         rc = nvdb_delta_impl(&m->tracking, &seg, u_init, rng, acc_d_cache, &hit, m,
-                             acc_t_cache, swl, beta, m->le_scale * inv_ru_avg, io_L);
+                             acc_t_cache, bb_cache, swl, beta, m->le_scale * inv_ru_avg, io_L);
     } else {
         rc = pbrt_nvdb_delta(&m->tracking, &seg, u_init, rng, acc_d_cache, &hit);
     }
@@ -1709,8 +1711,9 @@ i32 pbrt_medium_nvdb_delta_track_achrom(const PbrtMedium *m, Ray ray, f32 t_max,
                                         f32 *out_t,
                                         f32 *out_rl_scale,
                                         f32 *out_g) {
+    PbrtBlackbodyCache bb_cache = {};
     return pbrt_medium_nvdb_delta_track_achrom_acc(m, ray, t_max, u_init, rng,
-                                                   nullptr, nullptr, swl, allow_emit,
+                                                   nullptr, nullptr, &bb_cache, swl, allow_emit,
                                                    beta, inv_ru_avg, io_L,
                                                    out_t, out_rl_scale, out_g);
 }

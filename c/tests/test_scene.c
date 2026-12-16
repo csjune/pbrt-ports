@@ -303,7 +303,7 @@ static void test_synthetic_cornell_and_queries(void) {
         BSSRDFSample bsp = {};
         f32 u1 = pbrt_rng_f32(&rng);
         Vec2f u2 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
-        if (pbrt_scene_sample_bssrdf_sp(&scene, si.material_id, &bssrdf, u1, u2, &bsp)) {
+        if (pbrt_scene_sample_bssrdf_sp(&scene, si.material_id, &bssrdf, si.time, u1, u2, &bsp)) {
             if (bsp.pdf[0] > 0.0f && !spec_has_nan(bsp.Sp)) ++sss_probe_ok;
         }
     }
@@ -491,7 +491,7 @@ static void run_real_scene_test(const RealSceneSpec *spec) {
                         if (bssrdf_ok < 32) {
                             BSSRDFSample bsp = {};
                             if (pbrt_scene_sample_bssrdf_sp(
-                                    &scene, si.material_id, &bssrdf,
+                                    &scene, si.material_id, &bssrdf, si.time,
                                     pbrt_rng_f32(&rng),
                                     vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)),
                                     &bsp) && bsp.pdf[0] > 0.0f && !spec_has_nan(bsp.Sp)) {

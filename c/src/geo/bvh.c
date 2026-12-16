@@ -6,6 +6,7 @@
 #include "sys/math.h"
 #include "sys/mem.h"
 #include "sys/thread.h"
+#include "sys/syscall.h"
 
 /* ============================================================================
  * 1. Freestanding SIMD Vector Helpers (f32x4 / f32x8, Zero glibc/immintrin)
@@ -83,21 +84,43 @@ PBRT_INLINE f32 decode_cwbvh_scale(u8 exp_biased) {
  * 2. Dynamic Builder Helpers
  * ============================================================================ */
 
-#define BVH_VEC_GROW(ptr, len, cap, extra, T)                                     \
-    do {                                                                          \
-        usize _need = (usize)(len) + (usize)(extra);                              \
-        if (_need > (usize)(cap)) {                                               \
-            usize _nc;                                                            \
-            if ((cap) == 0u && _need >= 4096u) {                                  \
-                _nc = _need;                                                      \
-            } else {                                                              \
-                _nc = (cap) ? (usize)(cap) + ((usize)(cap) >> 1) : 16u;           \
-                if (_nc < (usize)(cap) + 16u) _nc = (usize)(cap) + 16u;           \
-                if (_nc < _need) _nc = _need;                                     \
-            }                                                                     \
-            (ptr) = (T *)sys_realloc((ptr), _nc * sizeof(T));                     \
-            (cap) = (u32)_nc;                                                     \
-        }                                                                         \
+PBRT_NORETURN PBRT_COLD static void bvh_fatal(const char *msg) {
+    sys_write(2, msg, strlen(msg));
+    sys_exit_group(1);
+}
+
+static usize bvh_bytes(usize count, usize elem_size) {
+    usize bytes;
+    /* Leave room for allocator metadata, alignment and page rounding. */
+    if (ckd_mul(&bytes, count, elem_size) || bytes > PTRDIFF_MAX)
+        bvh_fatal("BVH array size overflow\n");
+    return bytes;
+}
+
+static void *bvh_alloc(usize count, usize elem_size, usize alignment) {
+    void *p = sys_alloc_aligned(bvh_bytes(count, elem_size), alignment);
+    if (!p) bvh_fatal("BVH allocation failed (out of memory)\n");
+    return p;
+}
+
+static void *bvh_grow(void *ptr, u32 *cap, u32 need, usize elem_size) {
+    u32 next;
+    if (ckd_add(&next, *cap, usize_max(*cap >> 1, 16u)))
+        next = need; /* Skip optional spare capacity near UINT32_MAX. */
+    if (next < need) next = need;
+    void *tmp = sys_realloc(ptr, bvh_bytes(next, elem_size));
+    if (!tmp) bvh_fatal("BVH reallocation failed (out of memory)\n");
+    *cap = next;
+    return tmp;
+}
+
+#define BVH_VEC_GROW(ptr, len, cap, extra, T)                         \
+    do {                                                              \
+        u32 _need;                                                    \
+        if (ckd_add(&_need, (len), (extra)))                          \
+            bvh_fatal("BVH capacity overflow\n");                     \
+        if (_need > (cap))                                            \
+            (ptr) = bvh_grow((ptr), &(cap), _need, sizeof(T));        \
     } while (0)
 
 static u32 builder_push_group(PbrtBVHBuilder *b, PbrtShapeGroup grp) {
@@ -278,7 +301,7 @@ u32 pbrt_bvh_builder_add_curves(PbrtBVHBuilder *b, const PbrtCurve *curves, i32 
         ._pad           = {0},
     });
 
-    u32 add_curves = 0, add_prims = 0;
+    u64 add_curves = 0, add_prims = 0;
     for (i32 i = 0; i < n_curves; ++i) {
         if (curves[i].type == PBRT_CURVE_RIBBON) b->has_ribbon_curves = true;
         u8 sd = curves[i].split_depth;
@@ -291,6 +314,8 @@ u32 pbrt_bvh_builder_add_curves(PbrtBVHBuilder *b, const PbrtCurve *curves, i32 
             add_prims  += n_segs;
         }
     }
+    if (b->n_curves + add_curves > (1u << 26))
+        bvh_fatal("BVH expanded curve count exceeds 26-bit ID range\n");
     BVH_VEC_GROW(b->curves, b->n_curves, b->cap_curves, add_curves, PbrtCurve);
     BVH_VEC_GROW(b->prim_refs, b->n_prims, b->cap_prims, add_prims, PbrtPrimRef);
 
@@ -1310,7 +1335,7 @@ static void count_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
         if (np > 255u) c->n_multi_leaves += 1u;
         if (builder->has_ribbon_curves) {
             u32 stack_buf[16];
-            u32 *buf = (np <= 16u) ? stack_buf : (u32 *)sys_alloc((usize)np * sizeof(u32));
+            u32 *buf = (np <= 16u) ? stack_buf : (u32 *)bvh_alloc(np, sizeof(u32), 16);
             u32 cnt = 0;
             collect_subtree_prims(nodes, idx, prim_order, buf, &cnt);
             for (u32 i = 0; i < cnt; ++i) {
@@ -1336,7 +1361,7 @@ static void count_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
         c->n_multi_leaves += 1u;
         c->n_generic_prims += np;
         u32 stack_buf[32];
-        u32 *buf = (np <= 32u) ? stack_buf : (u32 *)sys_alloc((usize)np * sizeof(u32));
+        u32 *buf = (np <= 32u) ? stack_buf : (u32 *)bvh_alloc(np, sizeof(u32), 16);
         u32 cnt = 0;
         collect_subtree_prims(nodes, idx, prim_order, buf, &cnt);
         for (u32 i = 0; i < cnt; ++i) {
@@ -1462,7 +1487,7 @@ static void emit_cw_leaf(const BVH2Node *nodes, i32 idx, const u32 *prim_order,
     const BVH2Node *n = &nodes[idx];
     u32 np = n->subtree_prims;
     u32 stack_buf[32];
-    u32 *pbuf = (np <= 32u) ? stack_buf : (u32 *)sys_alloc((usize)np * sizeof(u32));
+    u32 *pbuf = (np <= 32u) ? stack_buf : (u32 *)bvh_alloc(np, sizeof(u32), 16);
     u32 cnt = 0;
     collect_subtree_prims(nodes, idx, prim_order, pbuf, &cnt);
 
@@ -1871,33 +1896,33 @@ static void compact_order_worker(i64 s0, i64 s1, i32 tid, void *vctx) {
 }
 
 static void alloc_cwbvh8_arrays(PbrtBVH *out_bvh, const CWCounts *totals) {
-    out_bvh->nodes = (PbrtCWBVH8Node *)sys_alloc_aligned((usize)totals->n_nodes * sizeof(PbrtCWBVH8Node), 64);
+    out_bvh->nodes = (PbrtCWBVH8Node *)bvh_alloc(totals->n_nodes, sizeof(PbrtCWBVH8Node), 64);
     if (totals->n_tri8_blocks > 0) {
-        out_bvh->tri8_verts = (PbrtTri8 *)sys_alloc_aligned((usize)totals->n_tri8_blocks * sizeof(PbrtTri8), 32);
-        out_bvh->tri8_meta  = (PbrtTri8Meta *)sys_alloc((usize)totals->n_tri8_blocks * sizeof(PbrtTri8Meta));
+        out_bvh->tri8_verts = (PbrtTri8 *)bvh_alloc(totals->n_tri8_blocks, sizeof(PbrtTri8), 32);
+        out_bvh->tri8_meta  = (PbrtTri8Meta *)bvh_alloc(totals->n_tri8_blocks, sizeof(PbrtTri8Meta), 16);
     }
     if (totals->n_alpha_blocks > 0) {
-        out_bvh->alpha_verts = (PbrtTri8 *)sys_alloc_aligned((usize)totals->n_alpha_blocks * sizeof(PbrtTri8), 32);
-        out_bvh->alpha_meta  = (PbrtAlphaTri8Meta *)sys_alloc_aligned((usize)totals->n_alpha_blocks * sizeof(PbrtAlphaTri8Meta), 32);
+        out_bvh->alpha_verts = (PbrtTri8 *)bvh_alloc(totals->n_alpha_blocks, sizeof(PbrtTri8), 32);
+        out_bvh->alpha_meta  = (PbrtAlphaTri8Meta *)bvh_alloc(totals->n_alpha_blocks, sizeof(PbrtAlphaTri8Meta), 32);
     }
     if (totals->n_hot_curves > 0) {
-        out_bvh->hot_curves = (PbrtHotCurve *)sys_alloc_aligned((usize)totals->n_hot_curves * sizeof(PbrtHotCurve), 64);
+        out_bvh->hot_curves = (PbrtHotCurve *)bvh_alloc(totals->n_hot_curves, sizeof(PbrtHotCurve), 64);
     }
     if (totals->n_curve_ribbons > 0) {
-        out_bvh->hot_curve_ribbon_idx = (u32 *)sys_alloc((usize)totals->n_hot_curves * sizeof(u32));
-        out_bvh->curve_ribbons = (PbrtCurveRibbonData *)sys_alloc((usize)totals->n_curve_ribbons * sizeof(PbrtCurveRibbonData));
+        out_bvh->hot_curve_ribbon_idx = (u32 *)bvh_alloc(totals->n_hot_curves, sizeof(u32), 16);
+        out_bvh->curve_ribbons = (PbrtCurveRibbonData *)bvh_alloc(totals->n_curve_ribbons, sizeof(PbrtCurveRibbonData), 16);
     }
     if (totals->n_hot_blps > 0) {
-        out_bvh->hot_blps = (PbrtHotBLP *)sys_alloc_aligned((usize)totals->n_hot_blps * sizeof(PbrtHotBLP), 64);
+        out_bvh->hot_blps = (PbrtHotBLP *)bvh_alloc(totals->n_hot_blps, sizeof(PbrtHotBLP), 64);
     }
     if (totals->n_hot_instances > 0) {
-        out_bvh->hot_instances = (PbrtHotInstance *)sys_alloc_aligned((usize)totals->n_hot_instances * sizeof(PbrtHotInstance), 64);
+        out_bvh->hot_instances = (PbrtHotInstance *)bvh_alloc(totals->n_hot_instances, sizeof(PbrtHotInstance), 64);
     }
     if (totals->n_multi_leaves > 0) {
-        out_bvh->multi_leaves = (PbrtMultiLeaf *)sys_alloc((usize)totals->n_multi_leaves * sizeof(PbrtMultiLeaf));
+        out_bvh->multi_leaves = (PbrtMultiLeaf *)bvh_alloc(totals->n_multi_leaves, sizeof(PbrtMultiLeaf), 16);
     }
     if (totals->n_generic_prims > 0) {
-        out_bvh->generic_refs = (PbrtPrimRef *)sys_alloc((usize)totals->n_generic_prims * sizeof(PbrtPrimRef));
+        out_bvh->generic_refs = (PbrtPrimRef *)bvh_alloc(totals->n_generic_prims, sizeof(PbrtPrimRef), 16);
     }
 }
 
@@ -1910,6 +1935,11 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     }
 
     u32 n_prims = b->n_prims;
+    /* BVH2 child indices are signed, including the parallel slice padding.
+     * Each CWBVH8 output count is bounded by the primitive or node count. */
+    usize max_bvh2_nodes = (usize)n_prims * 2u + 256u;
+    if (max_bvh2_nodes > INT32_MAX)
+        bvh_fatal("BVH node index overflow\n");
 
     /* Check if pure triangle build -> use leaf_stop = 4 for optimal Tri8 packing */
     bool pure_tris = (b->n_blpmeshes == 0 && b->n_spheres == 0 && b->n_cylinders == 0 &&
@@ -1917,7 +1947,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     u32 leaf_stop = pure_tris ? 4u : 1u;
 
     /* 1. Compute per-primitive bounds in parallel */
-    BVHBuildPrim *bprims = (BVHBuildPrim *)sys_alloc_aligned((usize)n_prims * sizeof(BVHBuildPrim), 64);
+    BVHBuildPrim *bprims = (BVHBuildPrim *)bvh_alloc(n_prims, sizeof(BVHBuildPrim), 64);
     FillBuildPrimsCtx fctx = { b, bprims };
     if (n_prims >= 16384u && sys_parallel_nthreads() > 1)
         sys_parallel_for(0, (i64)n_prims, 4096, fill_bprims_worker, &fctx);
@@ -1925,14 +1955,13 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
         fill_bprims_worker(0, (i64)n_prims, 0, &fctx);
 
     /* 2. Build SAH BVH2 (parallel top-level binning/partitioning + parallel subtrees) */
-    usize max_bvh2_nodes = (usize)n_prims * 2u + 256u;
-    BVH2Node *bvh2_nodes = (BVH2Node *)sys_alloc(max_bvh2_nodes * sizeof(BVH2Node));
+    BVH2Node *bvh2_nodes = (BVH2Node *)bvh_alloc(max_bvh2_nodes, sizeof(BVH2Node), 16);
     u32 bvh2_cnt = 0;
     i32 root_idx = build_bvh2_parallel(bprims, n_prims, leaf_stop, bvh2_nodes, &bvh2_cnt);
     out_bvh->world_bounds = bvh2_nodes[root_idx].bounds;
 
     /* Compact 32B BVHBuildPrim[] -> 4B prim_order[] and release bprims BEFORE classify/emit */
-    u32 *prim_order = (u32 *)sys_alloc((usize)n_prims * sizeof(u32));
+    u32 *prim_order = (u32 *)bvh_alloc(n_prims, sizeof(u32), 16);
     CompactOrderCtx co_ctx = { bprims, prim_order };
     if (n_prims >= 65536u && sys_parallel_nthreads() > 1)
         sys_parallel_for(0, (i64)n_prims, 8192, compact_order_worker, &co_ctx);
@@ -2135,32 +2164,32 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     } else {
         if (b->n_groups > 0) {
             out_bvh->n_groups = b->n_groups;
-            out_bvh->groups = (PbrtShapeGroup *)sys_alloc((usize)b->n_groups * sizeof(PbrtShapeGroup));
+            out_bvh->groups = (PbrtShapeGroup *)bvh_alloc(b->n_groups, sizeof(PbrtShapeGroup), 16);
             memcpy(out_bvh->groups, b->groups, (usize)b->n_groups * sizeof(PbrtShapeGroup));
         }
         if (b->n_trimeshes > 0) {
             out_bvh->n_trimeshes = b->n_trimeshes;
-            out_bvh->trimeshes = (const PbrtTriangleMesh **)sys_alloc((usize)b->n_trimeshes * sizeof(PbrtTriangleMesh *));
+            out_bvh->trimeshes = (const PbrtTriangleMesh **)bvh_alloc(b->n_trimeshes, sizeof(PbrtTriangleMesh *), 16);
             memcpy(out_bvh->trimeshes, b->trimeshes, (usize)b->n_trimeshes * sizeof(PbrtTriangleMesh *));
         }
         if (b->n_blpmeshes > 0) {
             out_bvh->n_blpmeshes = b->n_blpmeshes;
-            out_bvh->blpmeshes = (const PbrtBilinearPatchMesh **)sys_alloc((usize)b->n_blpmeshes * sizeof(PbrtBilinearPatchMesh *));
+            out_bvh->blpmeshes = (const PbrtBilinearPatchMesh **)bvh_alloc(b->n_blpmeshes, sizeof(PbrtBilinearPatchMesh *), 16);
             memcpy(out_bvh->blpmeshes, b->blpmeshes, (usize)b->n_blpmeshes * sizeof(PbrtBilinearPatchMesh *));
         }
         if (b->n_spheres > 0) {
             out_bvh->n_spheres = b->n_spheres;
-            out_bvh->spheres = (PbrtSphere *)sys_alloc((usize)b->n_spheres * sizeof(PbrtSphere));
+            out_bvh->spheres = (PbrtSphere *)bvh_alloc(b->n_spheres, sizeof(PbrtSphere), 16);
             memcpy(out_bvh->spheres, b->spheres, (usize)b->n_spheres * sizeof(PbrtSphere));
         }
         if (b->n_cylinders > 0) {
             out_bvh->n_cylinders = b->n_cylinders;
-            out_bvh->cylinders = (PbrtCylinder *)sys_alloc((usize)b->n_cylinders * sizeof(PbrtCylinder));
+            out_bvh->cylinders = (PbrtCylinder *)bvh_alloc(b->n_cylinders, sizeof(PbrtCylinder), 16);
             memcpy(out_bvh->cylinders, b->cylinders, (usize)b->n_cylinders * sizeof(PbrtCylinder));
         }
         if (b->n_disks > 0) {
             out_bvh->n_disks = b->n_disks;
-            out_bvh->disks = (PbrtDisk *)sys_alloc((usize)b->n_disks * sizeof(PbrtDisk));
+            out_bvh->disks = (PbrtDisk *)bvh_alloc(b->n_disks, sizeof(PbrtDisk), 16);
             memcpy(out_bvh->disks, b->disks, (usize)b->n_disks * sizeof(PbrtDisk));
         }
     }
@@ -2756,7 +2785,7 @@ PBRT_INLINE void apply_group_meta(SurfaceInteraction *si, const PbrtShapeGroup *
 
 static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray, f32 *cur_tmax,
                                    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
-                                   SurfaceInteraction *out_si) {
+                                   bool any_hit, SurfaceInteraction *out_si) {
     const PbrtShapeGroup *g = &bvh->groups[ref.group_id];
     f32 th = 0.0f;
 
@@ -2805,20 +2834,24 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
     case PBRT_SHAPE_BLP: {
         const PbrtBilinearPatchMesh *mesh = bvh->blpmeshes[g->shape_id];
         const i32 *v = &mesh->indices[4u * ref.prim_id];
+        if (g->alpha_tex_id < 0 || !alpha_fn) {
+            if (any_hit) return pbrt_blp_intersect_p(mesh, (i32)ref.prim_id, ray, *cur_tmax);
+            if (!pbrt_blp_intersect(mesh, (i32)ref.prim_id, ray, *cur_tmax, out_si, &th))
+                return false;
+            break;
+        }
         PbrtBLPHit hits[2];
         i32 nh = pbrt_intersect_blp_raw_all(ray, *cur_tmax, mesh->p[v[0]], mesh->p[v[1]],
                                             mesh->p[v[2]], mesh->p[v[3]], hits);
         bool ok = false;
         for (i32 k = 0; k < nh; ++k) {
-            if (g->alpha_tex_id >= 0 && alpha_fn) {
-                Vec2f st = hits[k].uv;
-                if (mesh->uv)
-                    st = v2_lerp(st.x, v2_lerp(st.y, mesh->uv[v[0]], mesh->uv[v[2]]),
-                                 v2_lerp(st.y, mesh->uv[v[1]], mesh->uv[v[3]]));
-                i32 fi = mesh->face_indices ? mesh->face_indices[ref.prim_id] : 0;
-                if (!pbrt_alpha_test(alpha_fn, alpha_ctx, g->alpha_tex_id, st, fi, ray, hits[k].t, alpha_u))
-                    continue;
-            }
+            Vec2f st = hits[k].uv;
+            if (mesh->uv)
+                st = v2_lerp(st.x, v2_lerp(st.y, mesh->uv[v[0]], mesh->uv[v[2]]),
+                             v2_lerp(st.y, mesh->uv[v[1]], mesh->uv[v[3]]));
+            i32 fi = mesh->face_indices ? mesh->face_indices[ref.prim_id] : 0;
+            if (!pbrt_alpha_test(alpha_fn, alpha_ctx, g->alpha_tex_id, st, fi, ray, hits[k].t, alpha_u))
+                continue;
             th = hits[k].t;
             if (out_si)
                 pbrt_blp_interaction_from_hit(mesh, (i32)ref.prim_id, hits[k].uv, ray.time, v3_neg(ray.d), out_si);
@@ -2890,22 +2923,26 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
 static bool intersect_hot_blp_one(const PbrtBVH *bvh, const PbrtHotBLP *q, Ray ray,
                                   f32 *cur_tmax, PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                   f32 alpha_u, PbrtBLPHit *out_hit) {
+    if (q->alpha_tex_id < 0 || !alpha_fn) {
+        if (!pbrt_intersect_blp_raw(ray, *cur_tmax, q->p00, q->p10, q->p01, q->p11, out_hit))
+            return false;
+        if (out_hit) *cur_tmax = out_hit->t;
+        return true;
+    }
     PbrtBLPHit hits[2];
     i32 nh = pbrt_intersect_blp_raw_all(ray, *cur_tmax, q->p00, q->p10, q->p01, q->p11, hits);
     for (i32 k = 0; k < nh; ++k) {
-        if (q->alpha_tex_id >= 0 && alpha_fn) {
-            const PbrtShapeGroup *g = &bvh->groups[q->group_id];
-            const PbrtBilinearPatchMesh *mesh = bvh->blpmeshes[g->shape_id];
-            Vec2f st = hits[k].uv;
-            if (mesh->uv) {
-                const i32 *v = &mesh->indices[4u * q->local_patch];
-                st = v2_lerp(st.x, v2_lerp(st.y, mesh->uv[v[0]], mesh->uv[v[2]]),
-                             v2_lerp(st.y, mesh->uv[v[1]], mesh->uv[v[3]]));
-            }
-            if (!pbrt_alpha_test(alpha_fn, alpha_ctx, q->alpha_tex_id, st, q->face_index,
-                                 ray, hits[k].t, alpha_u))
-                continue;
+        const PbrtShapeGroup *g = &bvh->groups[q->group_id];
+        const PbrtBilinearPatchMesh *mesh = bvh->blpmeshes[g->shape_id];
+        Vec2f st = hits[k].uv;
+        if (mesh->uv) {
+            const i32 *v = &mesh->indices[4u * q->local_patch];
+            st = v2_lerp(st.x, v2_lerp(st.y, mesh->uv[v[0]], mesh->uv[v[2]]),
+                         v2_lerp(st.y, mesh->uv[v[1]], mesh->uv[v[3]]));
         }
+        if (!pbrt_alpha_test(alpha_fn, alpha_ctx, q->alpha_tex_id, st, q->face_index,
+                             ray, hits[k].t, alpha_u))
+            continue;
         *cur_tmax = hits[k].t;
         if (out_hit) *out_hit = hits[k];
         return true;
@@ -2943,9 +2980,9 @@ PBRT_INLINE void prefetch_bvh_child(const PbrtBVH *bvh, u32 idx, u8 kind) {
 
 PBRT_NOINLINE PBRT_COLD static void bvh_stack_grow(
     BVHStackItem **stk_p, i32 *cap_p, i32 sp, const BVHStackItem *inline_buf) {
-    i32 ncap = (*cap_p) * 2;
-    BVHStackItem *nb = (BVHStackItem *)sys_alloc((usize)ncap * sizeof(BVHStackItem));
-    if (!nb) return;
+    i32 ncap;
+    if (ckd_mul(&ncap, *cap_p, 2)) bvh_fatal("BVH stack capacity overflow\n");
+    BVHStackItem *nb = (BVHStackItem *)bvh_alloc(ncap, sizeof(BVHStackItem), 16);
     memcpy(nb, *stk_p, (usize)sp * sizeof(BVHStackItem));
     if (*stk_p != inline_buf) sys_free(*stk_p);
     *stk_p = nb;
@@ -2954,9 +2991,9 @@ PBRT_NOINLINE PBRT_COLD static void bvh_stack_grow(
 
 PBRT_NOINLINE PBRT_COLD static void bvh_stack_p_grow(
     BVHStackItemP **stk_p, i32 *cap_p, i32 sp, const BVHStackItemP *inline_buf) {
-    i32 ncap = (*cap_p) * 2;
-    BVHStackItemP *nb = (BVHStackItemP *)sys_alloc((usize)ncap * sizeof(BVHStackItemP));
-    if (!nb) return;
+    i32 ncap;
+    if (ckd_mul(&ncap, *cap_p, 2)) bvh_fatal("BVH stack capacity overflow\n");
+    BVHStackItemP *nb = (BVHStackItemP *)bvh_alloc(ncap, sizeof(BVHStackItemP), 16);
     memcpy(nb, *stk_p, (usize)sp * sizeof(BVHStackItemP));
     if (*stk_p != inline_buf) sys_free(*stk_p);
     *stk_p = nb;
@@ -3067,7 +3104,7 @@ PBRT_NOINLINE static void bvh_leaf_ext_closest(
         for (u32 i = 0; i < ml->count; ++i) {
             SurfaceInteraction gen_si;
             if (intersect_generic_prim(bvh, bvh->generic_refs[ml->first + i], *ray,
-                                       cur_tmax, alpha_fn, alpha_ctx, alpha_u,
+                                       cur_tmax, alpha_fn, alpha_ctx, alpha_u, false,
                                        out_si ? &gen_si : nullptr)) {
                 hit->kind = BVH_HIT_MATERIALIZED;
                 if (out_si) *out_si = gen_si;
@@ -3323,7 +3360,7 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, f32 t_max,
                     continue;
                 }
 
-                if (PBRT_UNLIKELY(sp + 8 > stk_cap))
+                if (PBRT_UNLIKELY(sp > stk_cap - 8))
                     bvh_stack_grow(&stk, &stk_cap, sp, stack_buf);
 
                 i32 i1 = __builtin_ctz(hit_mask);
@@ -3469,7 +3506,7 @@ PBRT_NOINLINE static bool bvh_leaf_ext_any(
         for (u32 i = 0; i < ml->count; ++i) {
             f32 tl = t_max;
             if (intersect_generic_prim(bvh, bvh->generic_refs[ml->first + i], *ray,
-                                       &tl, alpha_fn, alpha_ctx, alpha_u, nullptr))
+                                       &tl, alpha_fn, alpha_ctx, alpha_u, true, nullptr))
                 return true;
         }
         return false;
@@ -3618,7 +3655,7 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
                 cur_meta = node->meta[i0];
                 if (hit_mask) {
                     prefetch_bvh_child(bvh, cur_idx, cur_kind);
-                    if (PBRT_UNLIKELY(sp + 8 > stk_cap))
+                    if (PBRT_UNLIKELY(sp > stk_cap - 8))
                         bvh_stack_p_grow(&stk, &stk_cap, sp, stack_buf);
                     while (hit_mask) {
                         i32 lane = __builtin_ctz(hit_mask);
@@ -3646,8 +3683,20 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, f32 t_max,
     return false;
 }
 
-i32 pbrt_bvh_probe_bssrdf(void *bvh_probe_ctx, Vec3f p0, Vec3f p1,
-                          BSSRDFProbeHit *hits, i32 max_hits) {
+/* Algorithm R: replace a uniform sample from n-1 hits with probability 1/n.
+ * Rejection avoids modulo bias even when the count exceeds one RNG word. */
+static bool bvh_reservoir_replace(PbrtRNG *rng, u64 n) {
+    if (n <= UINT32_MAX) return pbrt_rng_u32_bounded(rng, (u32)n) == 0;
+    u64 r;
+    do {
+        r = (u64)pbrt_rng_u32(rng) << 32;
+        r |= pbrt_rng_u32(rng);
+    } while (r < -n % n);
+    return r % n == 0;
+}
+
+u64 pbrt_bvh_probe_bssrdf(void *bvh_probe_ctx, Vec3f p0, Vec3f p1,
+                          BSSRDFProbeHit *hit, f32 u) {
     const PbrtBVHBSSRDFProbeCtx *ctx = (const PbrtBVHBSSRDFProbeCtx *)bvh_probe_ctx;
     if (!ctx || !ctx->bvh || ctx->bvh->n_nodes == 0) return 0;
 
@@ -3658,8 +3707,16 @@ i32 pbrt_bvh_probe_bssrdf(void *bvh_probe_ctx, Vec3f p0, Vec3f p1,
     Vec3f seg_dir = v3_div(seg_d, seg_len);
 
     Vec3f cur_o = p0;
-    i32 total_hits = 0;
-    for (i32 step = 0; step < 256; ++step) {
+    /* Initialize the reservoir with one stratified draw from a short batch.
+     * This preserves the sampler's ordered mapping for ordinary probes. The
+     * batch size never limits the traversal, candidate set or PDF. */
+    constexpr u32 batch_size = 32;
+    BSSRDFProbeHit batch[batch_size];
+    BSSRDFProbeHit *selected = nullptr;
+    u = f32_clamp(u, 0.0f, PBRT_ONE_MINUS_EPS);
+    u64 total_hits = 0;
+    PbrtRNG rng = {};
+    for (;;) {
         Vec3f rem = v3_sub(p1, cur_o);
         if (v3_dot(rem, seg_d) <= 0.0f) break;
 
@@ -3671,8 +3728,20 @@ i32 pbrt_bvh_probe_bssrdf(void *bvh_probe_ctx, Vec3f p0, Vec3f p1,
             break;
 
         if (si.material_id == ctx->target_material_id) {
-            if (hits && total_hits < max_hits) {
-                BSSRDFProbeHit *h = &hits[total_hits];
+            ++total_hits;
+            BSSRDFProbeHit *h = nullptr;
+            if (total_hits <= batch_size) {
+                h = &batch[total_hits - 1];
+            } else {
+                if (total_hits == batch_size + 1) {
+                    f32 scaled = u * batch_size;
+                    u32 slot = (u32)scaled;
+                    selected = &batch[slot];
+                    rng = pbrt_rng_make(pbrt_mix_bits(f32_to_u32(scaled - slot)), slot);
+                }
+                if (bvh_reservoir_replace(&rng, total_hits)) h = selected;
+            }
+            if (h) {
                 h->p     = si.p;
                 h->p_err = si.p_err;
                 h->n     = si.n;
@@ -3683,14 +3752,18 @@ i32 pbrt_bvh_probe_bssrdf(void *bvh_probe_ctx, Vec3f p0, Vec3f p1,
                 h->dpdvs = si.shading.dpdv;
                 h->t     = v3_dot(v3_sub(si.p, p0), seg_d) / seg_len_sq;
             }
-            ++total_hits;
         }
 
         Vec3f next_o = pbrt_offset_ray_origin(si.p, si.p_err, si.n, rem);
         if (v3_dot(v3_sub(next_o, cur_o), seg_dir) <= 0.0f) {
             next_o = v3_add(si.p, v3_scale(seg_dir, 1e-5f * seg_len));
+            if (!(v3_dot(v3_sub(next_o, cur_o), seg_dir) > 0.0f)) break;
         }
         cur_o = next_o;
+    }
+    if (hit && total_hits) {
+        if (!selected) selected = &batch[(u32)(u * (f32)total_hits)];
+        *hit = *selected;
     }
     return total_hits;
 }

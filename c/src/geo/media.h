@@ -322,6 +322,7 @@ i32  pbrt_medium_nvdb_delta_track_achrom_acc(const PbrtMedium *m, Ray ray, f32 t
                                              f32 u_init, PbrtRNG *rng,
                                              CNanoVdbAccessor *acc_d_cache,
                                              CNanoVdbAccessor *acc_t_cache,
+                                             PbrtBlackbodyCache *bb_cache,
                                              const SampledWavelengths *swl,
                                              bool allow_emit,
                                              SampledSpectrum beta,

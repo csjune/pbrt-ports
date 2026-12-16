@@ -67,6 +67,9 @@ typedef struct TabulatedBSSRDF {
     SampledSpectrum    sigma_t;
     SampledSpectrum    rho;
     const BSSRDFTable *table;
+    i32                rho_offset[4];
+    f32                rho_weights[4][4];
+    f32                rho_eff[4];
 } TabulatedBSSRDF;
 
 typedef struct BSSRDFProbeHit {
@@ -89,10 +92,10 @@ typedef struct BSSRDFSample {
 
 /*
  * Generic BVH probe-ray callback: intersects segment [p0, p1] against geometry
- * sharing the BSSRDF's material, writes up to max_hits hits, returns total count.
+ * sharing the BSSRDF's material, selects one uniform hit using u, returns total count.
  */
-typedef i32 (*PbrtBSSRDFProbeFn)(void *ctx, Vec3f p0, Vec3f p1,
-                                 BSSRDFProbeHit *hits, i32 max_hits);
+typedef u64 (*PbrtBSSRDFProbeFn)(void *ctx, Vec3f p0, Vec3f p1,
+                                 BSSRDFProbeHit *hit, f32 u);
 
 void            pbrt_bssrdf_init(TabulatedBSSRDF *b, Vec3f po, Vec3f ns, Vec3f wo, f32 eta,
                                  SampledSpectrum sigma_a, SampledSpectrum sigma_s,

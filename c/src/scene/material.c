@@ -1065,12 +1065,10 @@ bool pbrt_material_eval_bsdf(const PbrtMaterialStore *store,
                                        m->subsurface.remap_roughness);
         bxdf = pbrt_bxdf_dielectric(m->subsurface.eta, tr);
 
-        if (out_bssrdf) {
-            bool ok_sss = pbrt_material_get_bssrdf(store, tex_store, resolved_id, si, swl, out_bssrdf);
-            if (out_has_bssrdf) *out_has_bssrdf = ok_sss;
-        } else if (out_has_bssrdf) {
-            *out_has_bssrdf = true;
-        }
+        /* A null output defers texture and diffusion work until transmission. */
+        bool has_sss = !out_bssrdf ||
+            pbrt_material_get_bssrdf(store, tex_store, resolved_id, si, swl, out_bssrdf);
+        if (out_has_bssrdf) *out_has_bssrdf = has_sss;
         break;
     }
 

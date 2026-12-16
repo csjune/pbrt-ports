@@ -62,7 +62,7 @@
 ; Object instance (0:proto_bvh ptr, 1:worldFromObj Transform, 2:swaps_handedness)
 %struct.PbrtInstance = type { ptr, %struct.Transform, i32 }
 ; Object prototype (0:name, 1:meshes, 2:n_meshes, 3:cap_meshes, 4:shapes, 5:n_shapes, 6:cap_shapes,
-;                   7:curves, 8:n_curves, 9:cap_curves, 10:bvh, 11:last_textures, 12:is_built)
+;                   7:curves, 8:n_curves, 9:n_curve_parents, 10:bvh, 11:last_textures, 12:is_built)
 %struct.PbrtProto = type {
   ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
 }
@@ -90,7 +90,7 @@
 ; 18:lights, 19:n_lights, 20:cap_lights,
 ; 21:bvh, 22:light_sampler,
 ; 23:media, 24:n_media, 25:cap_media,
-; 26:curves, 27:n_curves, 28:cap_curves,
+; 26:curves, 27:n_curves, 28:n_curve_parents,
 ; 29:shapes, 30:n_shapes, 31:cap_shapes,
 ; 32:seed, 33:use_wavefront, 34:extra_int, 35:extra_float,
 ; 36:images, 37:n_images, 38:cap_images,
@@ -111,7 +111,9 @@
   ptr, i32, i32, ptr
 }
 
-declare ptr @lml_alloc_zero(i64)
+declare i32 @pbrt_curve_append(ptr, ptr, ptr, ptr, i32)
+declare void @pbrt_curve_store_free(ptr)
+declare ptr @pbrt_alloc_dense(i64)
 declare void @lml_free(ptr)
 declare ptr @lml_strdup(ptr)
 declare ptr @lml_path_dirname(ptr)
@@ -194,7 +196,7 @@ calc_grow:
   %mul_ov = extractvalue { i64, i1 } %mul_r, 1
   br i1 %mul_ov, label %fail_grow, label %alloc_grow
 alloc_grow:
-  %narr = call ptr @lml_alloc_zero(i64 %nbytes)
+  %narr = call ptr @pbrt_alloc_dense(i64 %nbytes)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %fail_grow, label %chk_cp
 chk_cp:
@@ -406,20 +408,17 @@ fail:
 
 define dso_local i32 @pbrt_scene_add_curve(ptr %sc, ptr %curve) nounwind {
 entry:
+  %id = call i32 @pbrt_scene_add_curve_parent(ptr %sc, ptr %curve, i32 0)
+  ret i32 %id
+}
+
+define dso_local i32 @pbrt_scene_add_curve_parent(ptr %sc, ptr %curve, i32 %depth) nounwind {
+entry:
   %ap = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 26
   %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 27
   %cp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 28
-  %idx = load i32, ptr %np, align 4
-  %sp = getelementptr %struct.PbrtCurve, ptr null, i64 1
-  %sz = ptrtoint ptr %sp to i64
-  %slot = call ptr @grow_array(ptr %ap, ptr %np, ptr %cp, i64 %sz)
-  %oom = icmp eq ptr %slot, null
-  br i1 %oom, label %fail, label %ok
-ok:
-  call void @llvm.memcpy.p0.p0.i64(ptr %slot, ptr %curve, i64 %sz, i1 false)
+  %idx = call i32 @pbrt_curve_append(ptr %ap, ptr %np, ptr %cp, ptr %curve, i32 %depth)
   ret i32 %idx
-fail:
-  ret i32 -1
 }
 
 define dso_local i32 @pbrt_scene_add_shape(ptr %sc, ptr %shape) nounwind {
@@ -455,7 +454,7 @@ ret_cur:
 alloc:
   %szp = getelementptr %struct.PbrtSceneAux, ptr null, i64 1
   %sz = ptrtoint ptr %szp to i64
-  %aux = call ptr @lml_alloc_zero(i64 %sz)
+  %aux = call ptr @pbrt_alloc_dense(i64 %sz)
   %oom = icmp eq ptr %aux, null
   br i1 %oom, label %ret_null, label %ok
 ok:
@@ -534,7 +533,7 @@ get_aux:
 alloc_pr:
   %szp = getelementptr %struct.PbrtProto, ptr null, i64 1
   %sz = ptrtoint ptr %szp to i64
-  %pr = call ptr @lml_alloc_zero(i64 %sz)
+  %pr = call ptr @pbrt_alloc_dense(i64 %sz)
   %oom_pr = icmp eq ptr %pr, null
   br i1 %oom_pr, label %ret_null, label %dup_nm
 dup_nm:
@@ -590,7 +589,7 @@ ht_cap_step:
 ht_alloc:
   %nhc64 = zext i32 %nhc to i64
   %nhb = shl nuw nsw i64 %nhc64, 2
-  %nht = call ptr @lml_alloc_zero(i64 %nhb)
+  %nht = call ptr @pbrt_alloc_dense(i64 %nhb)
   %nht_n = icmp eq ptr %nht, null
   br i1 %nht_n, label %ret_pr, label %ht_rehash_init
 ht_rehash_init:
@@ -687,6 +686,12 @@ fail:
 
 define dso_local i32 @pbrt_proto_add_curve(ptr %proto, ptr %curve) nounwind {
 entry:
+  %id = call i32 @pbrt_proto_add_curve_parent(ptr %proto, ptr %curve, i32 0)
+  ret i32 %id
+}
+
+define dso_local i32 @pbrt_proto_add_curve_parent(ptr %proto, ptr %curve, i32 %depth) nounwind {
+entry:
   %b0 = icmp eq ptr %proto, null
   %b1 = icmp eq ptr %curve, null
   %bad = or i1 %b0, %b1
@@ -695,14 +700,7 @@ go:
   %ap = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 7
   %np = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 8
   %cp = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 9
-  %idx = load i32, ptr %np, align 4
-  %sp = getelementptr %struct.PbrtCurve, ptr null, i64 1
-  %sz = ptrtoint ptr %sp to i64
-  %slot = call ptr @grow_array(ptr %ap, ptr %np, ptr %cp, i64 %sz)
-  %oom = icmp eq ptr %slot, null
-  br i1 %oom, label %fail, label %ok
-ok:
-  call void @llvm.memcpy.p0.p0.i64(ptr %slot, ptr %curve, i64 %sz, i1 false)
+  %idx = call i32 @pbrt_curve_append(ptr %ap, ptr %np, ptr %cp, ptr %curve, i32 %depth)
   ret i32 %idx
 fail:
   ret i32 -1
@@ -1138,7 +1136,7 @@ prep_lights:
 prep_l_alloc:
   %nl64 = sext i32 %n_lights to i64
   %ib = shl i64 %nl64, 2
-  %inf_ids = call ptr @lml_alloc_zero(i64 %ib)
+  %inf_ids = call ptr @pbrt_alloc_dense(i64 %ib)
   %inf_oom = icmp eq ptr %inf_ids, null
   br i1 %inf_oom, label %ret_fail, label %l_loop
 l_loop:
@@ -1368,7 +1366,7 @@ fsh_step:
   %shi1 = add i32 %shi, 1
   br label %fsh_loop
 fsh_done:
-  call void @lml_free(ptr %cv_ptr)
+  call void @pbrt_curve_store_free(ptr %cv_ptr)
   call void @lml_free(ptr %sh_ptr)
 
   ; Free accel_aux (object prototypes & instances)
@@ -1447,7 +1445,7 @@ fpr_sh_done:
   call void @lml_free(ptr %pr_shs)
   %pr_cvp = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 7
   %pr_cvs = load ptr, ptr %pr_cvp, align 8
-  call void @lml_free(ptr %pr_cvs)
+  call void @pbrt_curve_store_free(ptr %pr_cvs)
   call void @lml_free(ptr %pr)
   br label %fpr_next
 fpr_next:

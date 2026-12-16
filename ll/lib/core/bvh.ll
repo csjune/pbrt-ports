@@ -216,7 +216,7 @@
 ;                  7:shapes, 8:n_shapes, 9:curves, 10:n_curves, 11:kdtree
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 
-declare ptr @lml_alloc_zero(i64)
+declare ptr @pbrt_alloc_dense(i64)
 declare void @lml_free(ptr)
 declare i32 @lml_parallel_num_threads()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
@@ -263,6 +263,7 @@ declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare void @pbrt_blp_pack_hot(ptr, i32, i32, ptr)
 declare i32 @pbrt_blp_intersect_hot(ptr, %struct.Vec3f, %struct.Frame, float, float, ptr, ptr, ptr)
 declare void @pbrt_bilinear_fill_si(ptr, i32, %struct.Vec3f, float, float, float, ptr)
+declare ptr @pbrt_curve_resolve(ptr, i64, ptr)
 declare %struct.Bounds3f @pbrt_curve_bounds(ptr)
 declare void @pbrt_curve_pack_hot(ptr, i32, ptr)
 declare i32 @pbrt_curve_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -1180,6 +1181,7 @@ done:
 
 define internal void @fill_curve_worker(i64 %lo, i64 %hi, i32 %tid, ptr %ctx) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %c0 = getelementptr %struct.FillCurveCtx, ptr %ctx, i64 0, i32 0
   %c1 = getelementptr %struct.FillCurveCtx, ptr %ctx, i64 0, i32 1
   %c2 = getelementptr %struct.FillCurveCtx, ptr %ctx, i64 0, i32 2
@@ -1193,7 +1195,7 @@ entry:
 loop:
   %fc64 = phi i64 [ %lo, %entry ], [ %fc1, %loop ]
   %fc = trunc i64 %fc64 to i32
-  %cvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %fc64
+  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %fc64, ptr %resolved_curve)
   %cb = call %struct.Bounds3f @pbrt_curve_bounds(ptr %cvp)
   %pi64 = add i64 %base64, %fc64
   %dst = getelementptr %struct.BVHBuildPrim, ptr %bprims, i64 %pi64
@@ -2380,6 +2382,7 @@ entry:
 
 define dso_local i32 @pbrt_bvh_build_ex(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves, ptr %instances, i32 %n_instances, ptr %textures) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %raw_bprims = alloca ptr, align 8
   %node_cnt = alloca i32, align 4
   %ord_cnt = alloca i32, align 4
@@ -2524,12 +2527,12 @@ do_build:
   %bp_bytes = shl i64 %tot64, 5
   %bprims = call ptr @alloc_aligned64(i64 %bp_bytes, ptr %raw_bprims)
   %ord_bytes = shl i64 %tot64, 3
-  %ordered = call ptr @lml_alloc_zero(i64 %ord_bytes)
+  %ordered = call ptr @pbrt_alloc_dense(i64 %ord_bytes)
   ; Max nodes in binary tree = 2 * tot - 1; +512 headroom enables lock-free parallel task slices (up to 256 tasks)
   %max_nodes0 = shl i64 %tot64, 1
   %max_nodes = add i64 %max_nodes0, 512
   %node_bytes = shl i64 %max_nodes, 5
-  %nodes = call ptr @lml_alloc_zero(i64 %node_bytes)
+  %nodes = call ptr @pbrt_alloc_dense(i64 %node_bytes)
   %bp_n = icmp eq ptr %bprims, null
   %ord_n = icmp eq ptr %ordered, null
   %nd_n = icmp eq ptr %nodes, null
@@ -2631,7 +2634,7 @@ fill_cv:
   br i1 %fc_done, label %fill_inst, label %fill_cv_step
 fill_cv_step:
   %fc64 = sext i32 %fc to i64
-  %cvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %fc64
+  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %fc64, ptr %resolved_curve)
   %cb = call %struct.Bounds3f @pbrt_curve_bounds(ptr %cvp)
   %pic64 = sext i32 %pic_s to i64
   %cdst = getelementptr %struct.BVHBuildPrim, ptr %bprims, i64 %pic64
@@ -3212,7 +3215,7 @@ launch_tasks_go:
   ; Allocate exact-sized final_nodes (tot_nc * 32B) and compact in parallel!
   %tot_nc64 = sext i32 %tot_nc to i64
   %fin_bytes = shl i64 %tot_nc64, 5
-  %final_nodes = call ptr @lml_alloc_zero(i64 %fin_bytes)
+  %final_nodes = call ptr @pbrt_alloc_dense(i64 %fin_bytes)
   %fin_ok = icmp ne ptr %final_nodes, null
   br i1 %fin_ok, label %par_reloc, label %inplace_reloc
 
@@ -3336,7 +3339,7 @@ install_bvh:
 define internal ptr @alloc_aligned64(i64 %bytes, ptr %out_raw) nounwind {
 entry:
   %pad = add i64 %bytes, 64
-  %raw = call ptr @lml_alloc_zero(i64 %pad)
+  %raw = call ptr @pbrt_alloc_dense(i64 %pad)
   store ptr %raw, ptr %out_raw, align 8
   %is_null = icmp eq ptr %raw, null
   br i1 %is_null, label %ret_null, label %align
@@ -3618,6 +3621,7 @@ ret_cnt:
 ; Pack all curves in a pure-curve binary leaf into contiguous 64B SoA HotCurve records
 define internal i32 @pack_leaf_curves(i32 %bin_idx, ptr %bin_nodes, ptr %prims, ptr %curves, ptr %hot_curves, ptr %hc_cnt_p, ptr %out_first_hc) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %b64 = sext i32 %bin_idx to i64
   %bnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %b64
   %fp_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 1
@@ -3640,7 +3644,7 @@ loop:
   %tid_p = getelementptr %struct.BVHPrimRef, ptr %pref, i64 0, i32 1
   %cid = load i32, ptr %tid_p, align 4
   %cid64 = sext i32 %cid to i64
-  %cvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %cid64
+  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %cid64, ptr %resolved_curve)
   %hi = add i32 %first_hc, %k
   %hi64 = sext i32 %hi to i64
   %dst = getelementptr %struct.HotCurve, ptr %hot_curves, i64 %hi64
@@ -4882,7 +4886,7 @@ entry:
 alloc_sub:
   %nc64 = sext i32 %nc to i64
   %sub_bytes = shl i64 %nc64, 2
-  %sub_info = call ptr @lml_alloc_zero(i64 %sub_bytes)
+  %sub_info = call ptr @pbrt_alloc_dense(i64 %sub_bytes)
   %sub_null = icmp eq ptr %sub_info, null
   br i1 %sub_null, label %done, label %sub_choose
 
@@ -5030,7 +5034,7 @@ choose_collapse:
 alloc_par_scr:
   %scr_szp = getelementptr %struct.MBVH8ParScratch, ptr null, i64 1
   %scr_sz = ptrtoint ptr %scr_szp to i64
-  %scr = call ptr @lml_alloc_zero(i64 %scr_sz)
+  %scr = call ptr @pbrt_alloc_dense(i64 %scr_sz)
   %scr_null = icmp eq ptr %scr, null
   br i1 %scr_null, label %ser_count, label %par_m_init
 
@@ -5349,7 +5353,7 @@ alloc_pack:
 
   %pack_sz_p = getelementptr %struct.MBVH8Pack, ptr null, i64 1
   %pack_sz = ptrtoint ptr %pack_sz_p to i64
-  %pack = call ptr @lml_alloc_zero(i64 %pack_sz)
+  %pack = call ptr @pbrt_alloc_dense(i64 %pack_sz)
   %pk_null = icmp eq ptr %pack, null
   br i1 %pk_null, label %fail_sub, label %alloc_fin_mbvh
 
@@ -5374,14 +5378,14 @@ alloc_fin_tri:
 
 alloc_fin_tb:
   %fin_tb_bytes = shl i64 %nt8_64, 2 ; 4B i32 meta_base per block
-  %fin_tb_a = call ptr @lml_alloc_zero(i64 %fin_tb_bytes)
+  %fin_tb_a = call ptr @pbrt_alloc_dense(i64 %fin_tb_bytes)
   %ftb_null = icmp eq ptr %fin_tb_a, null
   br i1 %ftb_null, label %fail_fin_tv, label %alloc_fin_tp
 
 alloc_fin_tp:
   %nt8t_64 = sext i32 %n_tri8t to i64
   %fin_tp_bytes = shl i64 %nt8t_64, 3 ; 8B BVHPrimRef per actual opaque tri
-  %fin_tp_a = call ptr @lml_alloc_zero(i64 %fin_tp_bytes)
+  %fin_tp_a = call ptr @pbrt_alloc_dense(i64 %fin_tp_bytes)
   %ftp_null = icmp eq ptr %fin_tp_a, null
   br i1 %ftp_null, label %fail_fin_tb, label %chk_fin_alpha
 
@@ -5405,14 +5409,14 @@ alloc_fin_alpha:
 
 alloc_fin_ab:
   %fin_ab_bytes = shl i64 %na64, 2 ; 4B i32 meta_base per alpha block
-  %fin_ab_a = call ptr @lml_alloc_zero(i64 %fin_ab_bytes)
+  %fin_ab_a = call ptr @pbrt_alloc_dense(i64 %fin_ab_bytes)
   %fab_null = icmp eq ptr %fin_ab_a, null
   br i1 %fab_null, label %fail_fin_av, label %alloc_fin_al
 
 alloc_fin_al:
   %nat64 = sext i32 %n_alphat to i64
   %fin_al_bytes = mul i64 %nat64, 36 ; 36B AlphaLane per actual alpha tri!
-  %fin_al_a = call ptr @lml_alloc_zero(i64 %fin_al_bytes)
+  %fin_al_a = call ptr @pbrt_alloc_dense(i64 %fin_al_bytes)
   %fal_null = icmp eq ptr %fin_al_a, null
   br i1 %fal_null, label %fail_fin_ab, label %chk_fin_hc
 
@@ -8023,6 +8027,7 @@ ret_false:
 
 define internal void @mbvh8_leaf_ext_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr readonly captures(none) %prep, ptr noalias captures(none) %hit_state, ptr noalias captures(none) %out_si) nounwind noinline cold {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t = alloca float, align 4
   %tmp_b0 = alloca float, align 4
   %tmp_b1 = alloca float, align 4
@@ -8487,7 +8492,7 @@ g_cv_run:
   %gc_rl = phi float [ %grl_i, %g_init_cv ], [ %grl0, %g_load_cv ]
   %gc_irl = phi float [ %girl_i, %g_init_cv ], [ %girl_l, %g_load_cv ]
   %gc_dir = phi %struct.Vec3f [ %gcdir_i, %g_init_cv ], [ %gcdir_l, %g_load_cv ]
-  %gcvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %gtid64
+  %gcvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %gtid64, ptr %resolved_curve)
   %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %gc_dir, float %gc_rl, float %gc_irl, float %gtm, ptr %tmp_t, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
   %gc_b = icmp ne i32 %gc_ok, 0
   br i1 %gc_b, label %g_hit_cv, label %gen_next
@@ -8549,6 +8554,7 @@ done:
 ; Outlined cold shadow leaf dispatcher (HotCurve+Prefetch, HotBLP+Prefetch, Generic Leaves)
 define internal i32 @mbvh8_leaf_ext_p_cold(i32 %cur_idx, i32 %cur_meta, ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, ptr readonly captures(none) %prep, float %tmax, ptr noalias captures(none) %cv_prep) nounwind noinline cold {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %tmp_t2 = alloca [2 x float], align 4
   %tmp_u2 = alloca [2 x float], align 4
   %tmp_v2 = alloca [2 x float], align 4
@@ -8904,7 +8910,7 @@ g_cv_run:
   %gc_rl = phi float [ %grl_i, %g_init_cv ], [ %grl0, %g_load_cv ]
   %gc_irl = phi float [ %girl_i, %g_init_cv ], [ %girl_l, %g_load_cv ]
   %gc_dir = phi %struct.Vec3f [ %gcdir_i, %g_init_cv ], [ %gcdir_l, %g_load_cv ]
-  %gcvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %gtid64
+  %gcvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %gtid64, ptr %resolved_curve)
   %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %gc_dir, float %gc_rl, float %gc_irl, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
   br label %g_chk
 
@@ -8945,6 +8951,7 @@ ret0:
 
 define internal i32 @mbvh8_intersect(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %stk = alloca [128 x %struct.MBVH8StackEntry], align 16
   %t0_arr = alloca [8 x float], align 32
   %sort_l = alloca [8 x i32], align 16
@@ -9782,7 +9789,7 @@ build_cv_si:
   %wcnh = load %struct.Vec3f, ptr %hs_nh_f, align 4
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
-  %wcvp = getelementptr inbounds %struct.PbrtCurve, ptr %curves_fin, i64 %wcid64
+  %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
   call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Vec3f %wcdir, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
@@ -10206,6 +10213,7 @@ ret0:
 
 define internal i32 @bvh_bin_intersect_cold(ptr %bvh, ptr %nodes, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si) nounwind noinline cold {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %stack = alloca [128 x i32], align 4
   %f2 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
   %f4 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 4
@@ -10285,7 +10293,7 @@ hit_sh:
   %th_s = call i32 @pbrt_shape_intersect(ptr %sh_p, i32 %tid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %lt, ptr %out_si)
   br label %leaf_chk
 hit_cv:
-  %cv_p = getelementptr %struct.PbrtCurve, ptr %curves, i64 %tid64
+  %cv_p = call ptr @pbrt_curve_resolve(ptr %curves, i64 %tid64, ptr %resolved_curve)
   %th_c = call i32 @pbrt_curve_intersect(ptr %cv_p, i32 %tid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %lt, ptr %out_si)
   br label %leaf_chk
 leaf_chk:
@@ -10349,6 +10357,7 @@ finish:
 
 define internal i32 @bvh_bin_intersect_p_cold(ptr %bvh, ptr %nodes, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind noinline cold {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %stack = alloca [128 x i32], align 4
   %f2 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
   %f4 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 4
@@ -10422,7 +10431,7 @@ hit_sh_p:
   %th_s = call i32 @pbrt_shape_intersect_p(ptr %sh_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
   br label %leaf_chk_p
 hit_cv_p:
-  %cv_p = getelementptr %struct.PbrtCurve, ptr %curves, i64 %tid64
+  %cv_p = call ptr @pbrt_curve_resolve(ptr %curves, i64 %tid64, ptr %resolved_curve)
   %th_c = call i32 @pbrt_curve_intersect_p(ptr %cv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax)
   br label %leaf_chk_p
 leaf_chk_p:

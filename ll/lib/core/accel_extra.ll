@@ -45,7 +45,7 @@
 }
 %struct.KdTodo = type { i32, float, float }
 
-declare ptr @lml_alloc_zero(i64)
+declare ptr @pbrt_alloc_dense(i64)
 declare void @lml_free(ptr)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare float @llvm.fabs.f32(float)
@@ -66,6 +66,7 @@ declare i32 @pbrt_tri_intersect_p(ptr, i32, %struct.Vec3f, %struct.Vec3f, float)
 declare %struct.Bounds3f @pbrt_shape_bounds(ptr)
 declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
+declare ptr @pbrt_curve_resolve(ptr, i64, ptr)
 declare %struct.Bounds3f @pbrt_curve_bounds(ptr)
 declare i32 @pbrt_curve_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_curve_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
@@ -150,7 +151,7 @@ alloc:
   %n64 = sext i32 %n to i64
   %esize = ptrtoint ptr getelementptr (%struct.MortonPrim, ptr null, i64 1) to i64
   %bytes = mul i64 %n64, %esize
-  %tmp = call ptr @lml_alloc_zero(i64 %bytes)
+  %tmp = call ptr @pbrt_alloc_dense(i64 %bytes)
   %tmp_n = icmp eq ptr %tmp, null
   br i1 %tmp_n, label %fail_oom, label %pass_loop
 
@@ -392,6 +393,7 @@ recurse:
 ; Public entry: @pbrt_hlbvh_build (same signature as @pbrt_bvh_build_all)
 define dso_local void @pbrt_hlbvh_build(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %node_cnt = alloca i32, align 4
   %ord_cnt = alloca i32, align 4
 
@@ -458,7 +460,7 @@ alloc_p:
   %ntot = trunc i64 %ntot64 to i32
   %msz = ptrtoint ptr getelementptr (%struct.MortonPrim, ptr null, i64 1) to i64
   %mbytes = mul i64 %ntot64, %msz
-  %mprims = call ptr @lml_alloc_zero(i64 %mbytes)
+  %mprims = call ptr @pbrt_alloc_dense(i64 %mbytes)
   %mp_n = icmp eq ptr %mprims, null
   br i1 %mp_n, label %ret, label %pop_m
 
@@ -569,7 +571,7 @@ pop_cv:
   br i1 %cvd, label %encode_codes, label %pop_cv_step
 pop_cv_step:
   %cvi64 = sext i32 %cvi to i64
-  %cvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %cvi64
+  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %cvi64, ptr %resolved_curve)
   %cvb = call %struct.Bounds3f @pbrt_curve_bounds(ptr %cvp)
   %cp0 = extractvalue %struct.Bounds3f %cvb, 0
   %cp1 = extractvalue %struct.Bounds3f %cvb, 1
@@ -654,8 +656,8 @@ hl_alloc_out:
   %max_nodes = mul i64 %ntot64, 2
   %nbytes = shl i64 %max_nodes, 5 ; 32 bytes per LinearBVHNode
   %pbytes = shl i64 %ntot64, 3    ; 8 bytes per BVHPrimRef
-  %nodes = call ptr @lml_alloc_zero(i64 %nbytes)
-  %ordered = call ptr @lml_alloc_zero(i64 %pbytes)
+  %nodes = call ptr @pbrt_alloc_dense(i64 %nbytes)
+  %ordered = call ptr @pbrt_alloc_dense(i64 %pbytes)
   %nd_n = icmp eq ptr %nodes, null
   %or_n = icmp eq ptr %ordered, null
   %hl_oom = or i1 %nd_n, %or_n
@@ -705,7 +707,7 @@ do_grow:
   %ncap = select i1 %z, i32 1024, i32 %ncap0
   %ncap64 = sext i32 %ncap to i64
   %nbytes = shl i64 %ncap64, 3 ; 8 bytes per KdNode
-  %nmem = call ptr @lml_alloc_zero(i64 %nbytes)
+  %nmem = call ptr @pbrt_alloc_dense(i64 %nbytes)
   %nm_n = icmp eq ptr %nmem, null
   br i1 %nm_n, label %fail_n, label %alloc_ok_n
 fail_n:
@@ -759,7 +761,7 @@ grow:
   %ncap64 = select i1 %hi_c, i64 536870912, i64 %ncap64_0
   %ncap = trunc i64 %ncap64 to i32
   %nb = shl i64 %ncap64, 2
-  %nmem = call ptr @lml_alloc_zero(i64 %nb)
+  %nmem = call ptr @pbrt_alloc_dense(i64 %nb)
   %nm_n = icmp eq ptr %nmem, null
   br i1 %nm_n, label %fail_i, label %grow_ok
 grow_ok:
@@ -935,8 +937,8 @@ sah_done:
 do_split:
   %n64_s = sext i32 %n to i64
   %sbytes = shl i64 %n64_s, 2
-  %l_ids = call ptr @lml_alloc_zero(i64 %sbytes)
-  %r_ids = call ptr @lml_alloc_zero(i64 %sbytes)
+  %l_ids = call ptr @pbrt_alloc_dense(i64 %sbytes)
+  %r_ids = call ptr @pbrt_alloc_dense(i64 %sbytes)
   %ln = icmp eq ptr %l_ids, null
   %rn = icmp eq ptr %r_ids, null
   %lr_oom = or i1 %ln, %rn
@@ -1040,6 +1042,7 @@ store_int:
 
 define dso_local void @pbrt_kdtree_build(ptr %bvh, ptr %meshes, i32 %n_meshes, ptr %shapes, i32 %n_shapes, ptr %curves, i32 %n_curves) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %f0 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 1
   %f2 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
@@ -1101,13 +1104,13 @@ cm_done:
 alloc_kd:
   %ntot = trunc i64 %ntot64 to i32
   %kdsz = ptrtoint ptr getelementptr (%struct.KdTree, ptr null, i64 1) to i64
-  %kd = call ptr @lml_alloc_zero(i64 %kdsz)
+  %kd = call ptr @pbrt_alloc_dense(i64 %kdsz)
   %pr_bytes = shl i64 %ntot64, 3 ; 8B per BVHPrimRef
   %pb_bytes = mul i64 %ntot64, 24 ; 24B per Bounds3f
   %id_bytes = shl i64 %ntot64, 2
-  %prims = call ptr @lml_alloc_zero(i64 %pr_bytes)
-  %pbounds = call ptr @lml_alloc_zero(i64 %pb_bytes)
-  %init_ids = call ptr @lml_alloc_zero(i64 %id_bytes)
+  %prims = call ptr @pbrt_alloc_dense(i64 %pr_bytes)
+  %pbounds = call ptr @pbrt_alloc_dense(i64 %pb_bytes)
+  %init_ids = call ptr @pbrt_alloc_dense(i64 %id_bytes)
   %kd_n = icmp eq ptr %kd, null
   %pr_n = icmp eq ptr %prims, null
   %pb_n = icmp eq ptr %pbounds, null
@@ -1195,7 +1198,7 @@ pcv:
   br i1 %cvd, label %build_tree, label %pcv_s
 pcv_s:
   %cvi64 = sext i32 %cvi to i64
-  %cvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %cvi64
+  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %cvi64, ptr %resolved_curve)
   %cvb = call %struct.Bounds3f @pbrt_curve_bounds(ptr %cvp)
   %wb_c1 = call %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f %wb_c, %struct.Bounds3f %cvb)
   %ic64 = sext i32 %idx_c to i64
@@ -1375,6 +1378,7 @@ miss:
 
 define dso_local i32 @pbrt_kdtree_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr %out_si) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %todo = alloca [64 x %struct.KdTodo], align 8
   %t0_a = alloca float, align 4
   %t1_a = alloca float, align 4
@@ -1532,7 +1536,7 @@ h_sh:
   br label %h_chk
 h_cv:
   %c64 = sext i32 %subid to i64
-  %cvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %c64
+  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %c64, ptr %resolved_curve)
   %hc = call i32 @pbrt_curve_intersect(ptr %cvp, i32 %subid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %bt, ptr %out_si)
   br label %h_chk
 
@@ -1577,6 +1581,7 @@ ret0:
 
 define dso_local i32 @pbrt_kdtree_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in) nounwind {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %todo = alloca [64 x %struct.KdTodo], align 8
   %t0_a = alloca float, align 4
   %t1_a = alloca float, align 4
@@ -1726,7 +1731,7 @@ h_sh:
   br label %h_chk
 h_cv:
   %c64 = sext i32 %subid to i64
-  %cvp = getelementptr %struct.PbrtCurve, ptr %curves, i64 %c64
+  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %c64, ptr %resolved_curve)
   %hc = call i32 @pbrt_curve_intersect_p(ptr %cvp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in)
   br label %h_chk
 

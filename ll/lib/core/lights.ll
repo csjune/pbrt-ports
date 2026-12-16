@@ -74,6 +74,7 @@
 %struct.EnvCompCtx = type { ptr, ptr, i64, float }
 
 declare ptr @lml_alloc(i64)
+declare ptr @pbrt_alloc_dense(i64)
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
@@ -1164,13 +1165,13 @@ flat_alloc:
   %max_n = select i1 %nu_gt, i64 %nu64, i64 %nv64
   %wp_bytes = shl i64 %max_n, 3
   %wi_bytes = shl i64 %max_n, 2
-  %marg_alias = call ptr @lml_alloc_zero(i64 %marg_bytes)
-  %cond_alias = call ptr @lml_alloc_zero(i64 %cond_bytes)
-  %pdf_grid = call ptr @lml_alloc_zero(i64 %pdf_bytes)
-  %work_prob = call ptr @lml_alloc_zero(i64 %wp_bytes)
-  %work_small = call ptr @lml_alloc_zero(i64 %wi_bytes)
-  %work_large = call ptr @lml_alloc_zero(i64 %wi_bytes)
-  %marg_w = call ptr @lml_alloc_zero(i64 %marg_bytes)
+  %marg_alias = call ptr @pbrt_alloc_dense(i64 %marg_bytes)
+  %cond_alias = call ptr @pbrt_alloc_dense(i64 %cond_bytes)
+  %pdf_grid = call ptr @pbrt_alloc_dense(i64 %pdf_bytes)
+  %work_prob = call ptr @pbrt_alloc_dense(i64 %wp_bytes)
+  %work_small = call ptr @pbrt_alloc_dense(i64 %wi_bytes)
+  %work_large = call ptr @pbrt_alloc_dense(i64 %wi_bytes)
+  %marg_w = call ptr @pbrt_alloc_dense(i64 %marg_bytes)
   %n0 = icmp eq ptr %marg_alias, null
   %n1 = icmp eq ptr %cond_alias, null
   %n2 = icmp eq ptr %pdf_grid, null
@@ -1312,10 +1313,10 @@ cdf_alloc:
   %cg_hi = icmp sle i32 %nu, 65535
   %use_cg = and i1 %cg_lo, %cg_hi
 
-  %c_mcdf = call ptr @lml_alloc_zero(i64 %mcdf_bytes)
-  %c_ccdf = call ptr @lml_alloc_zero(i64 %ccdf_bytes)
-  %c_pdfs = call ptr @lml_alloc_zero(i64 %cpdf_bytes)
-  %c_marg_w = call ptr @lml_alloc_zero(i64 %cmw_bytes)
+  %c_mcdf = call ptr @pbrt_alloc_dense(i64 %mcdf_bytes)
+  %c_ccdf = call ptr @pbrt_alloc_dense(i64 %ccdf_bytes)
+  %c_pdfs = call ptr @pbrt_alloc_dense(i64 %cpdf_bytes)
+  %c_marg_w = call ptr @pbrt_alloc_dense(i64 %cmw_bytes)
   br i1 %use_mg, label %alloc_mg, label %skip_mg
 alloc_mg:
   %mg_alloc = call ptr @lml_alloc_zero(i64 258) ; 129 * 2B
@@ -1327,7 +1328,7 @@ chk_cg_alloc:
   br i1 %use_cg, label %alloc_cg, label %skip_cg
 alloc_cg:
   %cg_bytes = mul i64 %nv64, 258 ; nv * 129 * 2B
-  %cg_alloc = call ptr @lml_alloc_zero(i64 %cg_bytes)
+  %cg_alloc = call ptr @pbrt_alloc_dense(i64 %cg_bytes)
   br label %chk_cdf_oom
 skip_cg:
   br label %chk_cdf_oom
@@ -2170,7 +2171,7 @@ ka_load:
 ka_alloc:
   %nt64 = sext i32 %nt to i64
   %ab = shl i64 %nt64, 2
-  %areas = call ptr @lml_alloc_zero(i64 %ab)
+  %areas = call ptr @pbrt_alloc_dense(i64 %ab)
   %ar_null = icmp eq ptr %areas, null
   br i1 %ar_null, label %ka_empty, label %area_loop
 area_loop:
@@ -2328,7 +2329,7 @@ iy_done:
   %dsum = fptrunc double %dsum_d to float
   %pc2_sz_p = getelementptr %struct.PiecewiseConstant2D, ptr null, i64 1
   %pc2_sz = ptrtoint ptr %pc2_sz_p to i64
-  %pc2_full = call ptr @lml_alloc_zero(i64 %pc2_sz)
+  %pc2_full = call ptr @pbrt_alloc_dense(i64 %pc2_sz)
   %pf_null = icmp eq ptr %pc2_full, null
   br i1 %pf_null, label %img_fail_full, label %img_init_full
 img_fail_full:
@@ -2395,7 +2396,7 @@ fill_ones:
   %omore = icmp slt i64 %oi1, %npix
   br i1 %omore, label %fill_ones, label %build_comp
 build_comp:
-  %pc2_comp = call ptr @lml_alloc_zero(i64 %pc2_sz)
+  %pc2_comp = call ptr @pbrt_alloc_dense(i64 %pc2_sz)
   %pc_null = icmp eq ptr %pc2_comp, null
   br i1 %pc_null, label %img_fail_comp, label %img_init_comp
 img_fail_comp:
@@ -3689,7 +3690,7 @@ init_pow:
   ; Build power distribution (used by Power sampler, and fallback)
   %n64 = sext i32 %n_lights to i64
   %pb = shl i64 %n64, 2
-  %pows = call ptr @lml_alloc_zero(i64 %pb)
+  %pows = call ptr @pbrt_alloc_dense(i64 %pb)
   %pows_n = icmp eq ptr %pows, null
   br i1 %pows_n, label %pow_oom, label %ploop
 pow_oom:
@@ -3721,13 +3722,13 @@ chk_bvh:
 
 init_bvh:
   %pb64 = shl i64 %n64, 3 ; i64 trails per light
-  %inf_arr = call ptr @lml_alloc_zero(i64 %pb)
-  %trails = call ptr @lml_alloc_zero(i64 %pb64)
-  %depths = call ptr @lml_alloc_zero(i64 %pb)
-  %is_inf = call ptr @lml_alloc_zero(i64 %pb)
+  %inf_arr = call ptr @pbrt_alloc_dense(i64 %pb)
+  %trails = call ptr @pbrt_alloc_dense(i64 %pb64)
+  %depths = call ptr @pbrt_alloc_dense(i64 %pb)
+  %is_inf = call ptr @pbrt_alloc_dense(i64 %pb)
   ; sizeof(LBPrim) = 44 bytes
   %lpb = mul i64 %n64, 44
-  %lbprims = call ptr @lml_alloc_zero(i64 %lpb)
+  %lbprims = call ptr @pbrt_alloc_dense(i64 %lpb)
   %ia_n = icmp eq ptr %inf_arr, null
   %tr_n = icmp eq ptr %trails, null
   %dp_n = icmp eq ptr %depths, null
@@ -3847,7 +3848,7 @@ build_tree:
   %max_n = shl i64 %nf64_t, 1
   ; sizeof(LightBVHNode) = 32 bytes (2 nodes/CL, shl 5 indexing)
   %nb = shl i64 %max_n, 5
-  %nodes = call ptr @lml_alloc_zero(i64 %nb)
+  %nodes = call ptr @pbrt_alloc_dense(i64 %nb)
   %nodes_n = icmp eq ptr %nodes, null
   br i1 %nodes_n, label %fail_nodes, label %build_tree_ok
 fail_nodes:

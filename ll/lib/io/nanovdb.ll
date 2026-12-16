@@ -33,7 +33,7 @@
 ; Internal probe result: ptr != null => LeafData::mValues[0]; ptr == null => constant tile/bg value
 %struct.NanoLeafVals = type { ptr, float }
 
-declare ptr @lml_alloc_zero(i64)
+declare ptr @pbrt_alloc_dense(i64)
 declare void @lml_free(ptr)
 declare i32 @lml_str_len(ptr)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
@@ -207,7 +207,7 @@ p2_loop:
 
 alloc_hash:
   %hbytes = shl i64 %cap, 4 ; sizeof(NanoRootSlot) == 16
-  %htbl = call ptr @lml_alloc_zero(i64 %hbytes)
+  %htbl = call ptr @pbrt_alloc_dense(i64 %hbytes)
   %h_null = icmp eq ptr %htbl, null
   br i1 %h_null, label %fail, label %fill_hash_chk
 
@@ -500,7 +500,7 @@ pre_zsz:
 
 alloc_grid:
   %zsz_v = phi i64 [ 0, %pre_raw ], [ %zsz, %pre_zsz ]
-  %gbuf = call ptr @lml_alloc_zero(i64 %f_gsz)
+  %gbuf = call ptr @pbrt_alloc_dense(i64 %f_gsz)
   %g_null = icmp eq ptr %gbuf, null
   br i1 %g_null, label %fail, label %decode_pay
 

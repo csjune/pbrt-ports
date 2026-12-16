@@ -25,6 +25,7 @@
 %struct.PbrtPlArena = type { ptr, i64, i64, ptr, i32, i32 }
 
 declare ptr @lml_alloc(i64)
+declare ptr @pbrt_alloc_dense(i64)
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
 declare i32 @lml_str_eq(ptr captures(none), ptr captures(none)) nounwind memory(read)
@@ -167,7 +168,7 @@ do_grow:
   %ncap = select i1 %z, i32 16, i32 %dbl
   %nc64 = zext i32 %ncap to i64
   %nb = shl i64 %nc64, 3
-  %narr = call ptr @lml_alloc_zero(i64 %nb)
+  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %fail, label %chk_cp
 chk_cp:
@@ -203,7 +204,7 @@ entry:
   %no_ar = icmp eq ptr %arena, null
   br i1 %no_ar, label %heap_only, label %try_bump
 heap_only:
-  %hp = call ptr @lml_alloc_zero(i64 %nbytes)
+  %hp = call ptr @pbrt_alloc_dense(i64 %nbytes)
   ret ptr %hp
 try_bump:
   %small = icmp ule i64 %nbytes, 16384
@@ -227,7 +228,7 @@ do_bump:
   %res = getelementptr i8, ptr %buf, i64 %aligned
   ret ptr %res
 ovf_alloc:
-  %op = call ptr @lml_alloc_zero(i64 %nbytes)
+  %op = call ptr @pbrt_alloc_dense(i64 %nbytes)
   %oom = icmp eq ptr %op, null
   br i1 %oom, label %ret_null, label %reg_ovf
 reg_ovf:
@@ -414,7 +415,7 @@ do_grow:
   %dbl = shl i32 %cap, 1
   %ncap = select i1 %z_cap, i32 4096, i32 %dbl
   %nc64 = sext i32 %ncap to i64
-  %nsb = call ptr @lml_alloc_zero(i64 %nc64)
+  %nsb = call ptr @pbrt_alloc_dense(i64 %nc64)
   %oom = icmp eq ptr %nsb, null
   br i1 %oom, label %done, label %copy_grow
 copy_grow:
@@ -471,7 +472,7 @@ grow_loop:
   %gc_stop = or i1 %gc_ok, %gc_max
   br i1 %gc_stop, label %grow_alloc, label %grow_loop
 grow_alloc:
-  %nsb = call ptr @lml_alloc_zero(i64 %gc_next)
+  %nsb = call ptr @pbrt_alloc_dense(i64 %gc_next)
   %oom = icmp eq ptr %nsb, null
   br i1 %oom, label %done, label %grow_st
 grow_st:

@@ -156,6 +156,7 @@
   ptr, i32, i32
 }
 
+declare ptr @pbrt_alloc_dense(i64)
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
 declare i32 @lml_str_eq(ptr captures(none), ptr captures(none)) nounwind memory(read)
@@ -231,12 +232,12 @@ declare i32 @pbrt_scene_add_material(ptr, ptr)
 declare i32 @pbrt_scene_add_light(ptr, ptr)
 declare i32 @pbrt_scene_add_image(ptr, ptr)
 declare i32 @pbrt_scene_add_medium(ptr, ptr)
-declare i32 @pbrt_scene_add_curve(ptr, ptr)
+declare i32 @pbrt_scene_add_curve_parent(ptr, ptr, i32)
 declare i32 @pbrt_scene_add_shape(ptr, ptr)
 declare ptr @pbrt_scene_begin_proto(ptr, ptr)
 declare i32 @pbrt_proto_add_mesh(ptr, ptr)
 declare i32 @pbrt_proto_add_shape(ptr, ptr)
-declare i32 @pbrt_proto_add_curve(ptr, ptr)
+declare i32 @pbrt_proto_add_curve_parent(ptr, ptr, i32)
 declare i32 @pbrt_proto_finalize(ptr, ptr)
 declare ptr @pbrt_scene_find_proto(ptr, ptr)
 declare i32 @pbrt_scene_add_instance(ptr, ptr, ptr, i32)
@@ -728,7 +729,7 @@ grow_ok:
   %nc64 = zext i32 %ncap to i64
   %nc_p1 = add nuw nsw i64 %nc64, 1
   %nb = shl nuw nsw i64 %nc_p1, 4 ; 16 bytes per entry (+1 header slot)
-  %narr = call ptr @lml_alloc_zero(i64 %nb)
+  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_v, label %hdr_init
 hdr_init:
@@ -1113,7 +1114,7 @@ grow_ok:
   %eszp = getelementptr %struct.MipCacheEntry, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nb = mul i64 %nc64, %esz
-  %narr = call ptr @lml_alloc_zero(i64 %nb)
+  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_fail, label %chk_cp
 chk_cp:
@@ -1188,7 +1189,7 @@ ht_cap_step:
 ht_alloc:
   %nhc64 = zext i32 %nhc to i64
   %nhb = shl nuw nsw i64 %nhc64, 2
-  %nht = call ptr @lml_alloc_zero(i64 %nhb)
+  %nht = call ptr @pbrt_alloc_dense(i64 %nhb)
   %nht_n = icmp eq ptr %nht, null
   br i1 %nht_n, label %ret_ok, label %ht_rehash_init
 ht_rehash_init:
@@ -1303,7 +1304,7 @@ grow_ok:
   %eszp = getelementptr %struct.DeferredPly, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nb = mul i64 %nc64, %esz
-  %narr = call ptr @lml_alloc_zero(i64 %nb)
+  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_fail, label %chk_cp
 chk_cp:
@@ -1825,7 +1826,7 @@ mark_all_step:
 
 alloc_used:
   %nt64 = sext i32 %n_tex to i64
-  %used = call ptr @lml_alloc_zero(i64 %nt64)
+  %used = call ptr @pbrt_alloc_dense(i64 %nt64)
   %u_oom = icmp eq ptr %used, null
   br i1 %u_oom, label %mark_all_fb, label %scan_mats
 mark_all_fb:
@@ -2217,7 +2218,7 @@ free_used:
 collect_live:
   %nc64 = sext i32 %n_cache to i64
   %id_bytes = shl i64 %nc64, 2
-  %live_ids = call ptr @lml_alloc_zero(i64 %id_bytes)
+  %live_ids = call ptr @pbrt_alloc_dense(i64 %id_bytes)
   %li_oom = icmp eq ptr %live_ids, null
   br i1 %li_oom, label %cleanup_texs, label %clive_loop
 clive_loop:
@@ -2388,7 +2389,7 @@ grow_ok:
   %eszp = getelementptr %struct.DeferredDisp, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nb = mul i64 %nc64, %esz
-  %narr = call ptr @lml_alloc_zero(i64 %nb)
+  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_fail, label %chk_cp
 chk_cp:
@@ -2657,9 +2658,9 @@ run:
 alloc_heap:
   %b_i32 = shl i64 %c64, 2
   %b_f64 = shl i64 %c64, 3
-  %h_ord = call ptr @lml_alloc_zero(i64 %b_i32)
-  %h_rc = call ptr @lml_alloc_zero(i64 %b_i32)
-  %h_est = call ptr @lml_alloc_zero(i64 %b_f64)
+  %h_ord = call ptr @pbrt_alloc_dense(i64 %b_i32)
+  %h_rc = call ptr @pbrt_alloc_dense(i64 %b_i32)
+  %h_est = call ptr @pbrt_alloc_dense(i64 %b_f64)
   %o0 = icmp eq ptr %h_ord, null
   %o1 = icmp eq ptr %h_rc, null
   %o2 = icmp eq ptr %h_est, null
@@ -3030,7 +3031,7 @@ go:
 alloc_small:
   %np64_a = sext i32 %n_protos to i64
   %sb = shl i64 %np64_a, 3
-  %heap_sm = call ptr @lml_alloc_zero(i64 %sb)
+  %heap_sm = call ptr @pbrt_alloc_dense(i64 %sb)
   %sm_oom = icmp eq ptr %heap_sm, null
   br i1 %sm_oom, label %seq_all, label %part_init
 part_init:
@@ -3112,72 +3113,6 @@ done:
   ret void
 }
 
-; ============================================================================
-; Fast Midpoint de Casteljau Cubic Curve Subdivision (Exact on Dyadic u)
-; ============================================================================
-
-define internal %struct.Vec3f @v3_mid(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
-entry:
-  %ax = extractvalue %struct.Vec3f %a, 0
-  %ay = extractvalue %struct.Vec3f %a, 1
-  %az = extractvalue %struct.Vec3f %a, 2
-  %bx = extractvalue %struct.Vec3f %b, 0
-  %by = extractvalue %struct.Vec3f %b, 1
-  %bz = extractvalue %struct.Vec3f %b, 2
-  %sx = fadd float %ax, %bx
-  %sy = fadd float %ay, %by
-  %sz = fadd float %az, %bz
-  %rx = fmul float %sx, 0.5
-  %ry = fmul float %sy, 0.5
-  %rz = fmul float %sz, 0.5
-  %v0 = insertvalue %struct.Vec3f poison, float %rx, 0
-  %v1 = insertvalue %struct.Vec3f %v0, float %ry, 1
-  %v2 = insertvalue %struct.Vec3f %v1, float %rz, 2
-  ret %struct.Vec3f %v2
-}
-
-define internal void @emit_curve_subsegs(ptr %ctx, ptr %tpl, %struct.Vec3f %p0, %struct.Vec3f %p1, %struct.Vec3f %p2, %struct.Vec3f %p3, float %u0, float %u1, i32 %depth) nounwind {
-entry:
-  %f0 = getelementptr %struct.PbrtCurve, ptr %tpl, i64 0, i32 0
-  %f1 = getelementptr %struct.PbrtCurve, ptr %tpl, i64 0, i32 1
-  %f2 = getelementptr %struct.PbrtCurve, ptr %tpl, i64 0, i32 2
-  %f3 = getelementptr %struct.PbrtCurve, ptr %tpl, i64 0, i32 3
-  %f6 = getelementptr %struct.PbrtCurve, ptr %tpl, i64 0, i32 6
-  %f7 = getelementptr %struct.PbrtCurve, ptr %tpl, i64 0, i32 7
-  br label %loop
-loop:
-  %q0 = phi %struct.Vec3f [ %p0, %entry ], [ %p0123, %split ]
-  %q1 = phi %struct.Vec3f [ %p1, %entry ], [ %p123, %split ]
-  %q2 = phi %struct.Vec3f [ %p2, %entry ], [ %p23, %split ]
-  %q3 = phi %struct.Vec3f [ %p3, %entry ], [ %q3, %split ]
-  %ua = phi float [ %u0, %entry ], [ %um, %split ]
-  %ub = phi float [ %u1, %entry ], [ %ub, %split ]
-  %d = phi i32 [ %depth, %entry ], [ %d1, %split ]
-  %leaf = icmp sle i32 %d, 0
-  br i1 %leaf, label %emit, label %split
-split:
-  %p01 = call %struct.Vec3f @v3_mid(%struct.Vec3f %q0, %struct.Vec3f %q1)
-  %p12 = call %struct.Vec3f @v3_mid(%struct.Vec3f %q1, %struct.Vec3f %q2)
-  %p23 = call %struct.Vec3f @v3_mid(%struct.Vec3f %q2, %struct.Vec3f %q3)
-  %p012 = call %struct.Vec3f @v3_mid(%struct.Vec3f %p01, %struct.Vec3f %p12)
-  %p123 = call %struct.Vec3f @v3_mid(%struct.Vec3f %p12, %struct.Vec3f %p23)
-  %p0123 = call %struct.Vec3f @v3_mid(%struct.Vec3f %p012, %struct.Vec3f %p123)
-  %usum = fadd float %ua, %ub
-  %um = fmul float %usum, 0.5
-  %d1 = sub i32 %d, 1
-  call void @emit_curve_subsegs(ptr %ctx, ptr %tpl, %struct.Vec3f %q0, %struct.Vec3f %p01, %struct.Vec3f %p012, %struct.Vec3f %p0123, float %ua, float %um, i32 %d1)
-  br label %loop
-emit:
-  store %struct.Vec3f %q0, ptr %f0, align 4
-  store %struct.Vec3f %q1, ptr %f1, align 4
-  store %struct.Vec3f %q2, ptr %f2, align 4
-  store %struct.Vec3f %q3, ptr %f3, align 4
-  store float %ua, ptr %f6, align 4
-  store float %ub, ptr %f7, align 4
-  %cid = call i32 @add_curve_target(ptr %ctx, ptr %tpl)
-  ret void
-}
-
 define internal i32 @pack_mesh_flags(ptr %ctx, ptr %pl, i32 %rev) nounwind {
 entry:
   %ctex = alloca %struct.PbrtTexture, align 8
@@ -3255,18 +3190,18 @@ to_scene:
   ret i32 %sid
 }
 
-define internal i32 @add_curve_target(ptr %ctx, ptr %curve) nounwind {
+define internal i32 @add_curve_target(ptr %ctx, ptr %curve, i32 %depth) nounwind {
 entry:
   %cp_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 51
   %cp = load ptr, ptr %cp_p, align 8
   %has_p = icmp ne ptr %cp, null
   br i1 %has_p, label %to_proto, label %to_scene
 to_proto:
-  %pid = call i32 @pbrt_proto_add_curve(ptr %cp, ptr %curve)
+  %pid = call i32 @pbrt_proto_add_curve_parent(ptr %cp, ptr %curve, i32 %depth)
   ret i32 %pid
 to_scene:
   %sc = load ptr, ptr %ctx, align 8
-  %sid = call i32 @pbrt_scene_add_curve(ptr %sc, ptr %curve)
+  %sid = call i32 @pbrt_scene_add_curve_parent(ptr %sc, ptr %curve, i32 %depth)
   ret i32 %sid
 }
 
@@ -4583,8 +4518,8 @@ alloc:
   %nt64 = sext i32 %nt to i64
   %pbytes = mul i64 %nv64, 12
   %ibytes = mul i64 %nt64, 12
-  %dstP = call ptr @lml_alloc_zero(i64 %pbytes)
-  %dstI = call ptr @lml_alloc_zero(i64 %ibytes)
+  %dstP = call ptr @pbrt_alloc_dense(i64 %pbytes)
+  %dstI = call ptr @pbrt_alloc_dense(i64 %ibytes)
   %bad_p = icmp eq ptr %dstP, null
   %bad_i = icmp eq ptr %dstI, null
   %bad_a = or i1 %bad_p, %bad_i
@@ -4832,7 +4767,7 @@ build_tm:
 alloc_tm:
   %nv64 = sext i32 %n_verts to i64
   %p_bytes = mul i64 %nv64, 12
-  %dstP = call ptr @lml_alloc_zero(i64 %p_bytes)
+  %dstP = call ptr @pbrt_alloc_dense(i64 %p_bytes)
   %oom_P = icmp eq ptr %dstP, null
   br i1 %oom_P, label %done, label %vp_loop
 vp_loop:
@@ -4864,7 +4799,7 @@ chk_N:
   %ok_N = and i1 %has_N, %cnt_N
   br i1 %ok_N, label %alloc_N, label %no_N
 alloc_N:
-  %dstN0 = call ptr @lml_alloc_zero(i64 %p_bytes)
+  %dstN0 = call ptr @pbrt_alloc_dense(i64 %p_bytes)
   %oom_N = icmp eq ptr %dstN0, null
   br i1 %oom_N, label %tm_fail_p, label %vn_loop
 vn_loop:
@@ -4913,7 +4848,7 @@ got_uv:
   br i1 %ok_UV, label %alloc_UV, label %no_UV
 alloc_UV:
   %uv_bytes = shl i64 %nv64, 3
-  %dstUV0 = call ptr @lml_alloc_zero(i64 %uv_bytes)
+  %dstUV0 = call ptr @pbrt_alloc_dense(i64 %uv_bytes)
   %oom_UV = icmp eq ptr %dstUV0, null
   br i1 %oom_UV, label %tm_fail_pn, label %cp_UV
 cp_UV:
@@ -4927,7 +4862,7 @@ copy_idx:
   %nt3 = mul i32 %n_tris, 3
   %nt3_64 = sext i32 %nt3 to i64
   %ibytes = shl i64 %nt3_64, 2
-  %dstI = call ptr @lml_alloc_zero(i64 %ibytes)
+  %dstI = call ptr @pbrt_alloc_dense(i64 %ibytes)
   %oom_I = icmp eq ptr %dstI, null
   br i1 %oom_I, label %tm_fail_pnu, label %idx_val_loop
 
@@ -5396,10 +5331,12 @@ cv_add_al:
   call void @tessellate_curve_area_light(ptr %ctx, ptr %curve, i32 %nseg)
   br label %done
 cv_seg_prep:
-  ; Pre-blossomed midpoint de Casteljau subdivision (bit 8 marks pre-subdivided curve)
+  ; Reconstructed segments already have local control points (bit 8).
   %ctype_pre = or i32 %ctype, 256
   store i32 %ctype_pre, ptr %cf12, align 4
-  call void @emit_curve_subsegs(ptr %ctx, ptr %curve, %struct.Vec3f %p0w, %struct.Vec3f %p1w, %struct.Vec3f %p2w, %struct.Vec3f %p3w, float 0.0, float 1.0, i32 %sd)
+  store float 0.0, ptr %cf6, align 4
+  store float 1.0, ptr %cf7, align 4
+  %first_cv = call i32 @add_curve_target(ptr %ctx, ptr %curve, i32 %sd)
   br label %done
 
 do_bilin:
@@ -5581,7 +5518,7 @@ bl_al_fail:
   br label %bl_next
 
 bl_emit:
-  %bpd = call ptr @lml_alloc_zero(i64 %bpdsz)
+  %bpd = call ptr @pbrt_alloc_dense(i64 %bpdsz)
   %bpd_null = icmp eq ptr %bpd, null
   br i1 %bpd_null, label %bl_next, label %bl_store_pts
 bl_store_pts:
@@ -5957,7 +5894,7 @@ ug_fill:
   %ok_du = and i1 %has_du, %cnt_du
   br i1 %ok_du, label %ug_alloc_d, label %ug_chk_t
 ug_alloc_d:
-  %dst_du = call ptr @lml_alloc_zero(i64 %dbytes_u)
+  %dst_du = call ptr @pbrt_alloc_dense(i64 %dbytes_u)
   %du_ok = icmp ne ptr %dst_du, null
   br i1 %du_ok, label %ug_cp_d_ok, label %ug_chk_t
 ug_cp_d_ok:
@@ -5973,7 +5910,7 @@ ug_chk_t:
   %ok_tu = and i1 %has_tu, %cnt_tu
   br i1 %ok_tu, label %ug_alloc_t, label %ug_chk_le
 ug_alloc_t:
-  %dst_tu = call ptr @lml_alloc_zero(i64 %dbytes_u)
+  %dst_tu = call ptr @pbrt_alloc_dense(i64 %dbytes_u)
   %tu_ok = icmp ne ptr %dst_tu, null
   br i1 %tu_ok, label %ug_cp_t_ok, label %ug_chk_le
 ug_cp_t_ok:
@@ -6040,7 +5977,7 @@ rg_fill:
   %ok_sar = and i1 %has_sar, %cnt_sar
   br i1 %ok_sar, label %rg_alloc_sa, label %rg_chk_ss
 rg_alloc_sa:
-  %dst_sar = call ptr @lml_alloc_zero(i64 %rbytes)
+  %dst_sar = call ptr @pbrt_alloc_dense(i64 %rbytes)
   %sa_ok = icmp ne ptr %dst_sar, null
   br i1 %sa_ok, label %rg_cp_sa_ok, label %rg_chk_ss
 rg_cp_sa_ok:
@@ -6057,7 +5994,7 @@ rg_chk_ss:
   %ok_ssr = and i1 %has_ssr, %cnt_ssr
   br i1 %ok_ssr, label %rg_alloc_ss, label %rg_chk_le
 rg_alloc_ss:
-  %dst_ssr = call ptr @lml_alloc_zero(i64 %rbytes)
+  %dst_ssr = call ptr @pbrt_alloc_dense(i64 %rbytes)
   %ss_ok = icmp ne ptr %dst_ssr, null
   br i1 %ss_ok, label %rg_cp_ss_ok, label %rg_chk_le
 rg_cp_ss_ok:
@@ -6074,7 +6011,7 @@ rg_chk_le:
   %ok_ler = and i1 %has_ler, %cnt_ler
   br i1 %ok_ler, label %rg_alloc_le, label %rg_build
 rg_alloc_le:
-  %dst_ler = call ptr @lml_alloc_zero(i64 %rbytes)
+  %dst_ler = call ptr @pbrt_alloc_dense(i64 %rbytes)
   %le_ok = icmp ne ptr %dst_ler, null
   br i1 %le_ok, label %rg_cp_le_ok, label %rg_build
 rg_cp_le_ok:
@@ -6652,7 +6589,7 @@ chk_proc:
 do_proc:
   %pdsz_p = getelementptr %struct.PbrtProcTexData, ptr null, i64 1
   %pdsz = ptrtoint ptr %pdsz_p to i64
-  %pd = call ptr @lml_alloc_zero(i64 %pdsz)
+  %pd = call ptr @pbrt_alloc_dense(i64 %pdsz)
   %pd_oom = icmp eq ptr %pd, null
   br i1 %pd_oom, label %do_const, label %proc_init
 proc_init:
@@ -6882,7 +6819,7 @@ im_wrap_scale:
 im_alloc_pd:
   %sc_pdszp = getelementptr %struct.PbrtProcTexData, ptr null, i64 1
   %sc_pdsz = ptrtoint ptr %sc_pdszp to i64
-  %sc_pd = call ptr @lml_alloc_zero(i64 %sc_pdsz)
+  %sc_pd = call ptr @pbrt_alloc_dense(i64 %sc_pdsz)
   %sc_oom = icmp eq ptr %sc_pd, null
   br i1 %sc_oom, label %im_bind_inner, label %im_fill_scale
 
@@ -6936,7 +6873,7 @@ entry:
   %len32 = call i32 @lml_str_len(ptr %p)
   %len = sext i32 %len32 to i64
   %alloc_sz = add i64 %len, 2
-  %out = call ptr @lml_alloc_zero(i64 %alloc_sz)
+  %out = call ptr @pbrt_alloc_dense(i64 %alloc_sz)
   %oom = icmp eq ptr %out, null
   br i1 %oom, label %ret_null, label %init
 ret_null:
@@ -8408,7 +8345,7 @@ grow:
   %eszp = getelementptr %struct.NamedCoordSys, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nbytes = mul i64 %nc64, %esz
-  %ntbl = call ptr @lml_alloc_zero(i64 %nbytes)
+  %ntbl = call ptr @pbrt_alloc_dense(i64 %nbytes)
   %nok = icmp ne ptr %ntbl, null
   br i1 %nok, label %copy_old, label %done
 copy_old:

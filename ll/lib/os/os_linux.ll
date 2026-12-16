@@ -2,6 +2,7 @@
 ; Threading, futex, clocks, CPU count, and streaming file I/O come from lml/thread and lml/fs.
 
 declare void @lml_linux_save_startup(i64, ptr, ptr)
+declare ptr @lml_alloc_zero(i64)
 declare void @lml_exit(i32)
 declare i64 @lml_sys2(i32, i64, i64)
 declare i64 @lml_sys6(i32, i64, i64, i64, i64, i64, i64)
@@ -25,8 +26,13 @@ entry:
   br i1 %skip, label %done, label %do_madvise
 do_madvise:
   %addr = ptrtoint ptr %p to i64
+  ; Include the allocator header and any alignment gap in the first page.
+  ; Linux rounds the far end up, so keep the original end address.
+  %base = and i64 %addr, -4096
+  %delta = sub i64 %addr, %base
+  %span = add i64 %len, %delta
   ; Linux x86-64 SYS_madvise = 28, MADV_HUGEPAGE = 14 (hint only; ignore return value)
-  %madv_r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 28, i64 %addr, i64 %len, i64 14)
+  %madv_r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 28, i64 %base, i64 %span, i64 14)
   br label %done
 done:
   ret void
@@ -39,14 +45,8 @@ entry:
   %bad = icmp ugt i64 %r, -4096
   br i1 %bad, label %fail, label %ok
 ok:
-  %huge = icmp uge i64 %bytes, 2097152
-  br i1 %huge, label %do_thp, label %ret_ok
-do_thp:
-  ; Hint Transparent Huge Pages (MADV_HUGEPAGE = 14) on >= 2 MiB mappings via SYS_madvise = 28
-  %madv_r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 28, i64 %r, i64 %bytes, i64 14)
-  br label %ret_ok
-ret_ok:
   %p = inttoptr i64 %r to ptr
+  call void @pbrt_os_madvise_hugepage(ptr %p, i64 %bytes)
   ret ptr %p
 fail:
   ret ptr null
@@ -62,4 +62,14 @@ do_unmap:
   br label %done
 done:
   ret void
+}
+
+; Large lml allocations have untouched, OS-zeroed anonymous payloads.
+; Advise immediately, before filling or aligning the payload. Ownership
+; (including the header in front of it) stays with lml_free.
+define dso_local ptr @pbrt_alloc_dense(i64 %bytes) nounwind {
+entry:
+  %p = call ptr @lml_alloc_zero(i64 %bytes)
+  call void @pbrt_os_madvise_hugepage(ptr %p, i64 %bytes)
+  ret ptr %p
 }

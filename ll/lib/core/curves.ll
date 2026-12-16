@@ -250,6 +250,336 @@ entry:
   ret void
 }
 
+; Segmented curve store. The three directories index parents, segment->parent
+; IDs and optional ribbon data. Only the pointer directories ever move.
+; The low bit distinguishes a store handle from an aligned PbrtCurve array
+; supplied by the standalone intersection and accelerator APIs.
+%struct.CurvePages = type { ptr, i32, i32 }
+%struct.CurveStore = type { [3 x %struct.CurvePages], i32 }
+; Parent prefix = cp[4], widths and u range. Suffix = type and material IDs.
+; The path is segment ID - first ID, read high bit first at the stored depth.
+%struct.CurveParent = type { [64 x i8], [24 x i8], i32, i32, i32 }
+
+declare ptr @pbrt_alloc_dense(i64)
+declare ptr @lml_realloc(ptr, i64)
+declare void @lml_free(ptr)
+
+; A short first page avoids large reservations for small instance prototypes.
+define internal { i32, i32 } @curve_page_index(i32 %i, i32 %shift) nounwind memory(none) alwaysinline {
+entry:
+  %small = icmp ult i32 %i, 256
+  %j = sub i32 %i, 256
+  %block = lshr i32 %j, %shift
+  %b1 = add i32 %block, 1
+  %b = select i1 %small, i32 0, i32 %b1
+  %size = shl i32 1, %shift
+  %mask = sub i32 %size, 1
+  %local = and i32 %j, %mask
+  %k = select i1 %small, i32 %i, i32 %local
+  %r0 = insertvalue { i32, i32 } poison, i32 %b, 0
+  %r1 = insertvalue { i32, i32 } %r0, i32 %k, 1
+  ret { i32, i32 } %r1
+}
+
+define internal ptr @curve_slot(ptr %pages, i32 %i, i32 %shift, i64 %stride) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %idx = call { i32, i32 } @curve_page_index(i32 %i, i32 %shift)
+  %b = extractvalue { i32, i32 } %idx, 0
+  %k = extractvalue { i32, i32 } %idx, 1
+  %dir = load ptr, ptr %pages, align 8
+  %bp = getelementptr ptr, ptr %dir, i32 %b
+  %base = load ptr, ptr %bp, align 8
+  %k64 = zext i32 %k to i64
+  %off = mul i64 %k64, %stride
+  %slot = getelementptr i8, ptr %base, i64 %off
+  ret ptr %slot
+}
+
+define internal i1 @curve_reserve(ptr %pages, i32 %last, i32 %shift, i64 %stride) nounwind {
+entry:
+  %idx = call { i32, i32 } @curve_page_index(i32 %last, i32 %shift)
+  %b = extractvalue { i32, i32 } %idx, 0
+  %np = getelementptr %struct.CurvePages, ptr %pages, i64 0, i32 1
+  %cp = getelementptr %struct.CurvePages, ptr %pages, i64 0, i32 2
+  %n0 = load i32, ptr %np, align 4
+  %ok = icmp ult i32 %b, %n0
+  br i1 %ok, label %done, label %add
+add:
+  %n = phi i32 [ %n0, %entry ], [ %next, %commit ]
+  %cap = load i32, ptr %cp, align 4
+  %old = load ptr, ptr %pages, align 8
+  %full = icmp eq i32 %n, %cap
+  br i1 %full, label %grow, label %allocate
+grow:
+  %double = shl i32 %cap, 1
+  %empty = icmp eq i32 %cap, 0
+  %newcap = select i1 %empty, i32 4, i32 %double
+  %cap64 = zext i32 %newcap to i64
+  %bytes = shl i64 %cap64, 3
+  %new = call ptr @lml_realloc(ptr %old, i64 %bytes)
+  %bad = icmp eq ptr %new, null
+  br i1 %bad, label %fail, label %publish
+publish:
+  store ptr %new, ptr %pages, align 8
+  store i32 %newcap, ptr %cp, align 4
+  br label %allocate
+allocate:
+  %dir = phi ptr [ %old, %add ], [ %new, %publish ]
+  %first = icmp eq i32 %n, 0
+  %bits = select i1 %first, i32 8, i32 %shift
+  %bits64 = zext i32 %bits to i64
+  %size = shl i64 %stride, %bits64
+  %page = call ptr @pbrt_alloc_dense(i64 %size)
+  %oom = icmp eq ptr %page, null
+  br i1 %oom, label %fail, label %commit
+commit:
+  %slot = getelementptr ptr, ptr %dir, i32 %n
+  store ptr %page, ptr %slot, align 8
+  %next = add i32 %n, 1
+  store i32 %next, ptr %np, align 4
+  %more = icmp ult i32 %n, %b
+  br i1 %more, label %add, label %done
+fail:
+  ret i1 false
+done:
+  ret i1 true
+}
+
+define dso_local void @pbrt_curve_store_free(ptr %handle) nounwind {
+entry:
+  %empty = icmp eq ptr %handle, null
+  br i1 %empty, label %done, label %start
+start:
+  %store = getelementptr i8, ptr %handle, i64 -1
+  br label %stream
+stream:
+  %s = phi i32 [ 0, %start ], [ %s1, %end ]
+  %pages = getelementptr %struct.CurvePages, ptr %store, i32 %s
+  %dir = load ptr, ptr %pages, align 8
+  %np = getelementptr %struct.CurvePages, ptr %pages, i64 0, i32 1
+  %n = load i32, ptr %np, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %stream ], [ %i1, %free ]
+  %stop = icmp eq i32 %i, %n
+  br i1 %stop, label %end, label %free
+free:
+  %p = getelementptr ptr, ptr %dir, i32 %i
+  %page = load ptr, ptr %p, align 8
+  call void @lml_free(ptr %page)
+  %i1 = add i32 %i, 1
+  br label %loop
+end:
+  call void @lml_free(ptr %dir)
+  %s1 = add i32 %s, 1
+  %last = icmp eq i32 %s1, 3
+  br i1 %last, label %release, label %stream
+release:
+  call void @lml_free(ptr %store)
+  br label %done
+done:
+  ret void
+}
+
+; Reserve the full run before publishing any IDs. The parser limits depth
+; to seven. The same representation also handles deeper paths across pages,
+; up to the 30-bit ID limit in HotCurve. Never shift an unchecked depth.
+define dso_local i32 @pbrt_curve_append(ptr %ap, ptr %np, ptr %parent_count, ptr %curve, i32 %depth) nounwind {
+entry:
+  %invalid = icmp ugt i32 %depth, 30
+  br i1 %invalid, label %fail, label %check
+check:
+  %first = load i32, ptr %np, align 4
+  %count = shl i32 1, %depth
+  %limit = sub i32 1073741824, %count
+  %overflow = icmp ugt i32 %first, %limit
+  br i1 %overflow, label %fail, label %lookup
+lookup:
+  %handle = load ptr, ptr %ap, align 8
+  %empty = icmp eq ptr %handle, null
+  %old = getelementptr i8, ptr %handle, i64 -1
+  br i1 %empty, label %init, label %reserve
+init:
+  %new = call ptr @pbrt_alloc_dense(i64 ptrtoint (ptr getelementptr (%struct.CurveStore, ptr null, i64 1) to i64))
+  %oom = icmp eq ptr %new, null
+  br i1 %oom, label %fail, label %publish
+publish:
+  %tag = getelementptr i8, ptr %new, i64 1
+  store ptr %tag, ptr %ap, align 8
+  br label %reserve
+reserve:
+  %store = phi ptr [ %old, %lookup ], [ %new, %publish ]
+  %refs = getelementptr %struct.CurvePages, ptr %store, i64 1
+  %pid = load i32, ptr %parent_count, align 4
+  %end = add i32 %first, %count
+  %last = sub i32 %end, 1
+  %pok = call i1 @curve_reserve(ptr %store, i32 %pid, i32 15, i64 100)
+  %sok = call i1 @curve_reserve(ptr %refs, i32 %last, i32 19, i64 4)
+  %ok = and i1 %pok, %sok
+  br i1 %ok, label %type, label %fail
+type:
+  %tp = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 12
+  %ct = load i32, ptr %tp, align 4
+  %kind = and i32 %ct, 3
+  %ribbon = icmp eq i32 %kind, 2
+  br i1 %ribbon, label %normals, label %parent
+normals:
+  %ribs = getelementptr %struct.CurvePages, ptr %store, i64 2
+  %nrp = getelementptr %struct.CurveStore, ptr %store, i64 0, i32 1
+  %nr = load i32, ptr %nrp, align 4
+  %rok = call i1 @curve_reserve(ptr %ribs, i32 %nr, i32 16, i64 32)
+  br i1 %rok, label %copy_normals, label %fail
+copy_normals:
+  %r = call ptr @curve_slot(ptr %ribs, i32 %nr, i32 16, i64 32)
+  %norm = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %r, ptr %norm, i64 32, i1 false)
+  %nr1 = add i32 %nr, 1
+  store i32 %nr1, ptr %nrp, align 4
+  br label %parent
+parent:
+  %rid = phi i32 [ -1, %type ], [ %nr, %copy_normals ]
+  %p = call ptr @curve_slot(ptr %store, i32 %pid, i32 15, i64 100)
+  %meta = getelementptr %struct.CurveParent, ptr %p, i64 0, i32 1
+  %ip = getelementptr %struct.CurveParent, ptr %p, i64 0, i32 2
+  %dp = getelementptr %struct.CurveParent, ptr %p, i64 0, i32 3
+  %rp = getelementptr %struct.CurveParent, ptr %p, i64 0, i32 4
+  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %curve, i64 64, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %meta, ptr %tp, i64 24, i1 false)
+  store i32 %first, ptr %ip, align 4
+  store i32 %depth, ptr %dp, align 4
+  store i32 %rid, ptr %rp, align 4
+  br label %segments
+segments:
+  %i = phi i32 [ %first, %parent ], [ %i1, %segments ]
+  %ref = call ptr @curve_slot(ptr %refs, i32 %i, i32 19, i64 4)
+  store i32 %pid, ptr %ref, align 4
+  %i1 = add i32 %i, 1
+  %more = icmp ult i32 %i1, %end
+  br i1 %more, label %segments, label %done
+done:
+  %pid1 = add i32 %pid, 1
+  store i32 %pid1, ptr %parent_count, align 4
+  store i32 %end, ptr %np, align 4
+  ret i32 %first
+fail:
+  ret i32 -1
+}
+
+define internal %struct.Vec3f @v3_mid(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
+entry:
+  %ax = extractvalue %struct.Vec3f %a, 0
+  %ay = extractvalue %struct.Vec3f %a, 1
+  %az = extractvalue %struct.Vec3f %a, 2
+  %bx = extractvalue %struct.Vec3f %b, 0
+  %by = extractvalue %struct.Vec3f %b, 1
+  %bz = extractvalue %struct.Vec3f %b, 2
+  %sx = fadd float %ax, %bx
+  %sy = fadd float %ay, %by
+  %sz = fadd float %az, %bz
+  %rx = fmul float %sx, 0.5
+  %ry = fmul float %sy, 0.5
+  %rz = fmul float %sz, 0.5
+  %v0 = insertvalue %struct.Vec3f poison, float %rx, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %ry, 1
+  %v2 = insertvalue %struct.Vec3f %v1, float %rz, 2
+  ret %struct.Vec3f %v2
+}
+
+; Replay the original midpoint tree, including the parameter midpoints.
+; Arbitrary-interval blossoming is not bit-equivalent to this sequence.
+define dso_local ptr @pbrt_curve_resolve(ptr %base, i64 %index, ptr %dst) nounwind memory(argmem: readwrite) {
+entry:
+  %addr = ptrtoint ptr %base to i64
+  %tag = trunc i64 %addr to i1
+  br i1 %tag, label %lookup, label %raw
+raw:
+  %direct = getelementptr %struct.PbrtCurve, ptr %base, i64 %index
+  ret ptr %direct
+lookup:
+  %store = getelementptr i8, ptr %base, i64 -1
+  %refs = getelementptr %struct.CurvePages, ptr %store, i64 1
+  %id = trunc i64 %index to i32
+  %ref = call ptr @curve_slot(ptr %refs, i32 %id, i32 19, i64 4)
+  %pid = load i32, ptr %ref, align 4
+  %parent = call ptr @curve_slot(ptr %store, i32 %pid, i32 15, i64 100)
+  %meta = getelementptr %struct.CurveParent, ptr %parent, i64 0, i32 1
+  %ip = getelementptr %struct.CurveParent, ptr %parent, i64 0, i32 2
+  %dp = getelementptr %struct.CurveParent, ptr %parent, i64 0, i32 3
+  %rp = getelementptr %struct.CurveParent, ptr %parent, i64 0, i32 4
+  %first = load i32, ptr %ip, align 4
+  %depth = load i32, ptr %dp, align 4
+  %rid = load i32, ptr %rp, align 4
+  %path = sub i32 %id, %first
+  %tp = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 12
+  call void @llvm.memcpy.p0.p0.i64(ptr %tp, ptr %meta, i64 24, i1 false)
+  %ribbon = icmp sge i32 %rid, 0
+  br i1 %ribbon, label %normals, label %init
+normals:
+  %ribs = getelementptr %struct.CurvePages, ptr %store, i64 2
+  %r = call ptr @curve_slot(ptr %ribs, i32 %rid, i32 16, i64 32)
+  %norm = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %norm, ptr %r, i64 32, i1 false)
+  br label %init
+init:
+  %width = getelementptr %struct.PbrtCurve, ptr %parent, i64 0, i32 4
+  %out_width = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 4
+  call void @llvm.memcpy.p0.p0.i64(ptr %out_width, ptr %width, i64 8, i1 false)
+  %a1 = getelementptr %struct.Vec3f, ptr %parent, i64 1
+  %a2 = getelementptr %struct.Vec3f, ptr %parent, i64 2
+  %a3 = getelementptr %struct.Vec3f, ptr %parent, i64 3
+  %p0 = load %struct.Vec3f, ptr %parent, align 4
+  %p1 = load %struct.Vec3f, ptr %a1, align 4
+  %p2 = load %struct.Vec3f, ptr %a2, align 4
+  %p3 = load %struct.Vec3f, ptr %a3, align 4
+  %u0p = getelementptr %struct.PbrtCurve, ptr %parent, i64 0, i32 6
+  %u1p = getelementptr %struct.PbrtCurve, ptr %parent, i64 0, i32 7
+  %u0 = load float, ptr %u0p, align 4
+  %u1 = load float, ptr %u1p, align 4
+  br label %loop
+loop:
+  %q0 = phi %struct.Vec3f [ %p0, %init ], [ %n0, %split ]
+  %q1 = phi %struct.Vec3f [ %p1, %init ], [ %n1, %split ]
+  %q2 = phi %struct.Vec3f [ %p2, %init ], [ %n2, %split ]
+  %q3 = phi %struct.Vec3f [ %p3, %init ], [ %n3, %split ]
+  %ua = phi float [ %u0, %init ], [ %na, %split ]
+  %ub = phi float [ %u1, %init ], [ %nb, %split ]
+  %d = phi i32 [ %depth, %init ], [ %d1, %split ]
+  %leaf = icmp eq i32 %d, 0
+  br i1 %leaf, label %emit, label %split
+split:
+  %p01 = call %struct.Vec3f @v3_mid(%struct.Vec3f %q0, %struct.Vec3f %q1)
+  %p12 = call %struct.Vec3f @v3_mid(%struct.Vec3f %q1, %struct.Vec3f %q2)
+  %p23 = call %struct.Vec3f @v3_mid(%struct.Vec3f %q2, %struct.Vec3f %q3)
+  %p012 = call %struct.Vec3f @v3_mid(%struct.Vec3f %p01, %struct.Vec3f %p12)
+  %p123 = call %struct.Vec3f @v3_mid(%struct.Vec3f %p12, %struct.Vec3f %p23)
+  %p0123 = call %struct.Vec3f @v3_mid(%struct.Vec3f %p012, %struct.Vec3f %p123)
+  %usum = fadd float %ua, %ub
+  %um = fmul float %usum, 0.5
+  %d1 = sub i32 %d, 1
+  %bits = lshr i32 %path, %d1
+  %right = trunc i32 %bits to i1
+  %n0 = select i1 %right, %struct.Vec3f %p0123, %struct.Vec3f %q0
+  %n1 = select i1 %right, %struct.Vec3f %p123, %struct.Vec3f %p01
+  %n2 = select i1 %right, %struct.Vec3f %p23, %struct.Vec3f %p012
+  %n3 = select i1 %right, %struct.Vec3f %q3, %struct.Vec3f %p0123
+  %na = select i1 %right, float %um, float %ua
+  %nb = select i1 %right, float %ub, float %um
+  br label %loop
+emit:
+  %f1 = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 1
+  %f2 = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 2
+  %f3 = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 3
+  %f6 = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 6
+  %f7 = getelementptr %struct.PbrtCurve, ptr %dst, i64 0, i32 7
+  store %struct.Vec3f %q0, ptr %dst, align 4
+  store %struct.Vec3f %q1, ptr %f1, align 4
+  store %struct.Vec3f %q2, ptr %f2, align 4
+  store %struct.Vec3f %q3, ptr %f3, align 4
+  store float %ua, ptr %f6, align 4
+  store float %ub, ptr %f7, align 4
+  ret ptr %dst
+}
+
 ; Pre-blossom a split segment once during scene parse (sets bit 8 on curve_type)
 define dso_local void @pbrt_curve_prepare_subseg(ptr readonly captures(none) %src, float %uMin, float %uMax, ptr captures(none) %dst) nounwind memory(argmem: readwrite) {
 entry:
@@ -490,6 +820,7 @@ use_direct:
 ; Cold 12-deep de Casteljau subdivision & Bernstein leaf intersection (outlined so ~80% Z+Y+X early misses never touch the ~1 KB stack frame!)
 define internal i32 @curve_subdiv_hot(<4 x float> %rx, <4 x float> %ry, <4 x float> %rz, ptr readonly captures(none) %hot, ptr readonly captures(none) %curves_base, %struct.Vec3f %dir, float %ray_len, float %inv_rl, float %tmax_in, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_s, ptr writeonly captures(none) %out_v, ptr writeonly captures(none) %out_hw, ptr writeonly captures(none) %out_nhit) nounwind noinline cold memory(argmem: readwrite) {
 entry:
+  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %st_x = alloca [12 x <4 x float>], align 16
   %st_y = alloca [12 x <4 x float>], align 16
   %st_z = alloca [12 x <4 x float>], align 16
@@ -688,7 +1019,7 @@ eval_hit:
 rib_w:
   ; Cold path: only Ribbon curves (ctype == 2) read normals from %curves_base
   %cid64 = zext i32 %cid_hot to i64
-  %rcurve = getelementptr %struct.PbrtCurve, ptr %curves_base, i64 %cid64
+  %rcurve = call ptr @pbrt_curve_resolve(ptr %curves_base, i64 %cid64, ptr %resolved_curve)
   %ru0p = getelementptr %struct.PbrtCurve, ptr %rcurve, i64 0, i32 6
   %ru1p = getelementptr %struct.PbrtCurve, ptr %rcurve, i64 0, i32 7
   %n0p = getelementptr %struct.PbrtCurve, ptr %rcurve, i64 0, i32 8

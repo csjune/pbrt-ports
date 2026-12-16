@@ -68,7 +68,7 @@
 }
 @g_flt_cache = internal global [16 x %struct.FilterSamplerSlot] zeroinitializer, align 64
 
-declare ptr @lml_alloc_zero(i64)
+declare ptr @pbrt_alloc_dense(i64)
 declare void @lml_free(ptr)
 declare void @lml_thread_yield()
 declare float @llvm.fabs.f32(float)
@@ -1340,7 +1340,7 @@ do_clamp:
 
 do_alloc:
   %bytes = shl i64 %npix, 4 ; 4 floats = 16 bytes per pixel
-  %pix = call ptr @lml_alloc_zero(i64 %bytes)
+  %pix = call ptr @pbrt_alloc_dense(i64 %bytes)
   %pix_n = icmp eq ptr %pix, null
   br i1 %pix_n, label %ret_fail0, label %store_ok
 
@@ -2293,7 +2293,7 @@ alloc_ok:
   br i1 %np_hi, label %done, label %alloc_go
 alloc_go:
   %bytes = mul i64 %npix, 12
-  %buf = call ptr @lml_alloc_zero(i64 %bytes)
+  %buf = call ptr @pbrt_alloc_dense(i64 %bytes)
   store ptr %buf, ptr %f10, align 8
   br label %done
 done:

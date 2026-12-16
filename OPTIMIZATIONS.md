@@ -6,35 +6,242 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 
 ## Summary Table
 
-| Category | Optimization | `cs/` (.NET 11) | `v4o/` (C++20) | `c/` (Zero-CRT C23) | `ll/` (LLVM 23 IR) | Notes |
-|---|---|:---:|:---:|:---:|:---:|---|
-| **BVH & Geometry** | 8-wide quantized BVH (`CWBVH8` / `MBVH8`) + AVX2 watertight `Tri8` | ✅ | ✅ | ✅ | ✅ | 128B 2-cache-line nodes + 288B SoA `Tri8` vertex blocks; compact outlined traversal + stackless leaf-only root |
-| **BVH & Geometry** | Dedicated `AlphaTri8` SoA leaf (inline UV + alpha sidecar) | ✅ | ✅ | ✅ | ✅ | Avoids generic primitive fallback on alpha-masked foliage/meshes |
-| **BVH & Geometry** | 64B 1-cache-line `HotCurve` + parent-indexed curve ingestion | ✅ | ✅ | ✅ | ✅ | Pre-blossomed control points + quantized `u` range; parent-indexed batches avoid expanded curve arrays |
-| **BVH & Geometry** | 64B 1-cache-line inline `HotBLP` / `HotQuad` leaf | ✅ | ✅ | ✅ | ✅ | Inline 64B bilinear patch leaves with alpha-test & deferred SI across all 4 ports |
-| **BVH & Geometry** | 2-level TLAS/BLAS instancing + inline `HotInstance` | ✅ | ✅ | ✅ | ✅ | Direct ray transform into shared prototype BLAS with compact raw-hit BLAS traversal |
-| **BVH & Geometry** | Deferred `SurfaceInteraction` construction (closest hit only) | ✅ | ✅ | ✅ | ✅ | Evaluates shading normals/partials at most once per ray; unmanaged raw winner in `cs/` (zero hot write barriers) |
-| **BVH & Geometry** | Parallel SAH BVH2 + parallel CWBVH8 collapse + parallel displacement | ✅ | ✅ | ✅ | ✅ | Multi-threaded top-frontier binning, 32B indexed build nodes (`v4o/`), LPT subtree scheduling, BFS displace |
-| **BVH & Geometry** | O(1)-scratch in-place parallel Hoare BVH partitioning | ⚠️ | ✅ | ⚠️ | ✅ | `v4o/` & `ll/` partition in-place; `cs/` & `c/` use a ping-pong buffer (`c/` frees it before `BVH2` page-faulting) |
-| **BVH & Geometry** | Low-RSS geometry & BVH build cleanup | ✅ | ✅ | ✅ | ✅ | Compact prim refs, destructive/consume builds, staged large BLAS builds, early temp frees |
-| **BVH & Geometry** | Post-BVH original `mesh->p` vertex array drop *(future)* | ❌ | ❌ | ❌ | ❌ | `Tri8` already embeds vertex positions; dropping `mesh->p` on non-emissive meshes saves ~1.7 GiB steady RSS on `kroken` |
-| **Shading & Math** | Full-importance `LightBVH` 2-wide SIMD with precomputed sibling constants | ✅ | ✅ | ✅ | ✅ | Exact upstream directional/normal cone importance in `Sample` & `PMF` with decoded sibling-pair constants |
-| **Shading & Math** | 4-wide SIMD `SampledSpectrum` + vectorized `FastExp4` | ✅ | ✅ | ✅ | ✅ | `Vector128<float>` / `__m128` / `<4 x float>` / `f32x4` hero-wavelength math |
-| **Shading & Math** | 4-lobe SIMD `HairBxDF` + pre-baked melanin attenuation | ✅ | ✅ | ✅ | ✅ | Vectorized longitudinal/azimuthal lobes (`R`, `TT`, `TRT`, `TRRT+`) |
-| **Shading & Math** | `Diffuse` world-space fast path + deferred/compact `LayeredBxDF` + 4-wide `FrComplex` | ✅ | ✅ | ✅ | ✅ | Skips frame transforms on diffuse, defers expensive layered PDF past visibility, prepared per-hit shading (`ll/`) |
-| **Integrator & Sampling** | CPU Path/VolPath ray-differential skip + `!hasMedia` fast path + const spectrum pre-bake | ✅ | ✅ | ✅ | ✅ | Skips differentials when no filtered textures exist; bypasses media dispatch in vacuum scenes |
-| **Integrator & Sampling** | CPU tiled Wavefront integrator (`--wavefront`) | ✅ | ✅ | ✅ | ✅ | Cache-resident SoA per-tile ray queues on CPU |
-| **Integrator & Sampling** | 8-dimensional transposed SIMD Sobol + pixel/Morton sampler cache | ✅ | ✅ | ✅ | ✅ | Bit-exact 8-wide transposed direction-matrix Sobol + `FastOwen8` + per-pixel Morton/Halton metadata cache |
-| **Integrator & Sampling** | Lock-free per-tile `RGBFilm` flush | ✅ | ✅ | ✅ | ✅ | Eliminates per-sample atomic/mutex contention during film splatting |
-| **Integrator & Sampling** | Primary-ray 4/8-wide Ray Packet traversal *(future)* | ❌ | ❌ | ❌ | ❌ | Coherent camera-ray packet traversal not yet implemented in any port |
-| **Textures & Media** | Compact `u8`/`f16` MIPMap + parallel pyramid + SIMD EWA/Bilerp + `IsPow2` wrap | ✅ | ✅ | ✅ | ✅ | Zero-copy/pooled PNG→level-0 ingest, single-channel scalar filtering, up to 4x–5x texture RSS savings |
-| **Textures & Media** | NanoVDB `ReadAccessor` reuse + 2-leaf boundary fast path + achromatic tracking | ✅ | ✅ | ✅ | ✅ | Persistent cached accessor, single-axis 2-leaf trilinear, specialized non-emissive delta/ratio tracking |
-| **Textures & Media** | Inline zero-alloc 3D DDA `RGBGridMedium` majorant iterator | ✅ | ✅ | ✅ | ✅ | Stack-allocated SIMD-initialized 3D DDA empty-voxel skipping without heap or virtual overhead |
-| **Textures & Media** | Non-blocking parallel asset, texture, and PLY loading + streaming parser | ✅ | ✅ | ✅ | ✅ | Bounded worker pools, SIMD PNG/Adler-32, streaming UTF-8 parser (`cs/`), parallel PLY/MIPMap |
-| **Runtime & Build** | Transparent Huge Pages (`madvise(MADV_HUGEPAGE)`) for large allocations | ✅ | ✅ | ✅ | ✅ | Page-aligned `MADV_HUGEPAGE` on dense `>= 2 MiB` BVH/mesh/texture allocations on Linux across all 4 ports |
-| **Runtime & Build** | `preserve_all` calling convention for hot NanoVDB probes | ➖ | ✅ | ✅ | ✅ | Cold NanoVDB leaf-miss/boundary probes preserve caller registers (`preserve_allcc` / `__attribute__((preserve_all))`) |
-| **Runtime & Build** | LTO / aggressive inlining / Zero-CRT (`NeededLibraries: []`) | ✅ | ✅ | ✅ | ✅ | `.NET 11` Dynamic Tiered PGO (`cs/`), Clang 23 ThinLTO (`v4o/`, `c/`), LLVM 23 Full LTO (`ll/`); `c/` & `ll/` are Zero-CRT |
-| **Runtime & Build** | Profile-Guided Optimization (PGO) / BOLT *(future)* | ✅ | ❌ | ❌ | ❌ | `.NET 11` enables Dynamic PGO by default; static PGO/BOLT not yet wired for `v4o/`, `c/`, `ll/` |
+<table>
+  <thead>
+    <tr>
+      <th align="left">Category</th>
+      <th align="left">Optimization</th>
+      <th align="center"><code>cs/</code> (.NET 11)</th>
+      <th align="center"><code>v4o/</code> (C++20)</th>
+      <th align="center"><code>c/</code> (Zero-CRT C23)</th>
+      <th align="center"><code>ll/</code> (LLVM 23 IR)</th>
+      <th align="left">Notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="10"><strong>BVH &amp; Geometry</strong></td>
+      <td>8-wide quantized BVH (<code>CWBVH8</code> / <code>MBVH8</code>) + AVX2 watertight <code>Tri8</code></td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>128B 2-cache-line nodes + 288B SoA <code>Tri8</code> vertex blocks; compact outlined traversal + stackless leaf-only root</td>
+    </tr>
+    <tr>
+      <td>Dedicated <code>AlphaTri8</code> SoA leaf (inline UV + alpha sidecar)</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Avoids generic primitive fallback on alpha-masked foliage/meshes</td>
+    </tr>
+    <tr>
+      <td>64B 1-cache-line <code>HotCurve</code> + parent-indexed curve ingestion</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Pre-blossomed control points + quantized <code>u</code> range; parent-indexed batches avoid expanded curve arrays</td>
+    </tr>
+    <tr>
+      <td>64B 1-cache-line inline <code>HotBLP</code> / <code>HotQuad</code> leaf</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Inline 64B bilinear patch leaves with alpha-test &amp; deferred SI across all 4 ports</td>
+    </tr>
+    <tr>
+      <td>2-level TLAS/BLAS instancing + inline <code>HotInstance</code></td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Direct ray transform into shared prototype BLAS with compact raw-hit BLAS traversal</td>
+    </tr>
+    <tr>
+      <td>Deferred <code>SurfaceInteraction</code> construction (closest hit only)</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Evaluates shading normals/partials at most once per ray; unmanaged raw winner in <code>cs/</code> (zero hot write barriers)</td>
+    </tr>
+    <tr>
+      <td>Parallel SAH BVH2 + parallel CWBVH8 collapse + parallel displacement</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Multi-threaded top-frontier binning, 32B indexed build nodes (<code>v4o/</code>), LPT subtree scheduling, BFS displace</td>
+    </tr>
+    <tr>
+      <td>O(1)-scratch in-place parallel Hoare BVH partitioning</td>
+      <td align="center">⚠️</td>
+      <td align="center">✅</td>
+      <td align="center">⚠️</td>
+      <td align="center">✅</td>
+      <td><code>v4o/</code> &amp; <code>ll/</code> partition in-place; <code>cs/</code> &amp; <code>c/</code> use a ping-pong buffer (<code>c/</code> frees it before <code>BVH2</code> page-faulting)</td>
+    </tr>
+    <tr>
+      <td>Low-RSS geometry &amp; BVH build cleanup</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Compact prim refs, destructive/consume builds, staged large BLAS builds, early temp frees</td>
+    </tr>
+    <tr>
+      <td>Post-BVH original <code>mesh-&gt;p</code> vertex array drop <em>(future)</em></td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td><code>Tri8</code> already embeds vertex positions; dropping <code>mesh-&gt;p</code> on non-emissive meshes saves ~1.7 GiB steady RSS on <code>kroken</code></td>
+    </tr>
+    <tr>
+      <td rowspan="4"><strong>Shading &amp; Math</strong></td>
+      <td>Full-importance <code>LightBVH</code> 2-wide SIMD with precomputed sibling constants</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Exact upstream directional/normal cone importance in <code>Sample</code> &amp; <code>PMF</code> with decoded sibling-pair constants</td>
+    </tr>
+    <tr>
+      <td>4-wide SIMD <code>SampledSpectrum</code> + vectorized <code>FastExp4</code></td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td><code>Vector128&lt;float&gt;</code> / <code>__m128</code> / <code>&lt;4 x float&gt;</code> / <code>f32x4</code> hero-wavelength math</td>
+    </tr>
+    <tr>
+      <td>4-lobe SIMD <code>HairBxDF</code> + pre-baked melanin attenuation</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Vectorized longitudinal/azimuthal lobes (<code>R</code>, <code>TT</code>, <code>TRT</code>, <code>TRRT+</code>)</td>
+    </tr>
+    <tr>
+      <td><code>Diffuse</code> world-space fast path + deferred/compact <code>LayeredBxDF</code> + 4-wide <code>FrComplex</code></td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Skips frame transforms on diffuse, defers expensive layered PDF past visibility, prepared per-hit shading (<code>ll/</code>)</td>
+    </tr>
+    <tr>
+      <td rowspan="5"><strong>Integrator &amp; Sampling</strong></td>
+      <td>CPU Path/VolPath ray-differential skip + <code>!hasMedia</code> fast path + const spectrum pre-bake</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Skips differentials when no filtered textures exist; bypasses media dispatch in vacuum scenes</td>
+    </tr>
+    <tr>
+      <td>CPU tiled Wavefront integrator (<code>--wavefront</code>)</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Cache-resident SoA per-tile ray queues on CPU</td>
+    </tr>
+    <tr>
+      <td>8-dimensional transposed SIMD Sobol + pixel/Morton sampler cache</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Bit-exact 8-wide transposed direction-matrix Sobol + <code>FastOwen8</code> + per-pixel Morton/Halton metadata cache</td>
+    </tr>
+    <tr>
+      <td>Lock-free per-tile <code>RGBFilm</code> flush</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Eliminates per-sample atomic/mutex contention during film splatting</td>
+    </tr>
+    <tr>
+      <td>Primary-ray 4/8-wide Ray Packet traversal <em>(future)</em></td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td>Coherent camera-ray packet traversal not yet implemented in any port</td>
+    </tr>
+    <tr>
+      <td rowspan="4"><strong>Textures &amp; Media</strong></td>
+      <td>Compact <code>u8</code>/<code>f16</code> MIPMap + parallel pyramid + SIMD EWA/Bilerp + <code>IsPow2</code> wrap</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Zero-copy/pooled PNG→level-0 ingest, single-channel scalar filtering, up to 4x–5x texture RSS savings</td>
+    </tr>
+    <tr>
+      <td>NanoVDB <code>ReadAccessor</code> reuse + 2-leaf boundary fast path + achromatic tracking</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Persistent cached accessor, single-axis 2-leaf trilinear, specialized non-emissive delta/ratio tracking</td>
+    </tr>
+    <tr>
+      <td>Inline zero-alloc 3D DDA <code>RGBGridMedium</code> majorant iterator</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Stack-allocated SIMD-initialized 3D DDA empty-voxel skipping without heap or virtual overhead</td>
+    </tr>
+    <tr>
+      <td>Non-blocking parallel asset, texture, and PLY loading + streaming parser</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Bounded worker pools, SIMD PNG/Adler-32, streaming UTF-8 parser (<code>cs/</code>), parallel PLY/MIPMap</td>
+    </tr>
+    <tr>
+      <td rowspan="4"><strong>Runtime &amp; Build</strong></td>
+      <td>Transparent Huge Pages (<code>madvise(MADV_HUGEPAGE)</code>) for large allocations</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Page-aligned <code>MADV_HUGEPAGE</code> on dense &ge; 2 MiB BVH/mesh/texture allocations on Linux across all 4 ports</td>
+    </tr>
+    <tr>
+      <td><code>preserve_all</code> calling convention for hot NanoVDB probes</td>
+      <td align="center">➖</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Cold NanoVDB leaf-miss/boundary probes preserve caller registers (<code>preserve_allcc</code> / <code>__attribute__((preserve_all))</code>)</td>
+    </tr>
+    <tr>
+      <td>LTO / aggressive inlining / Zero-CRT (<code>NeededLibraries: []</code>)</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td><code>.NET 11</code> Dynamic Tiered PGO (<code>cs/</code>), Clang 23 ThinLTO (<code>v4o/</code>, <code>c/</code>), LLVM 23 Full LTO (<code>ll/</code>); <code>c/</code> &amp; <code>ll/</code> are Zero-CRT</td>
+    </tr>
+    <tr>
+      <td>Profile-Guided Optimization (PGO) / BOLT <em>(future)</em></td>
+      <td align="center">✅</td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td><code>.NET 11</code> enables Dynamic PGO by default; static PGO/BOLT not yet wired for <code>v4o/</code>, <code>c/</code>, <code>ll/</code></td>
+    </tr>
+  </tbody>
+</table>
 
 ## Remaining Cross-Port Trade-offs
 

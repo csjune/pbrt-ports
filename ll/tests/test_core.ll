@@ -16,6 +16,31 @@
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
+%struct.PbrtShape = type {
+  i32, %struct.Transform,
+  float, float, float, float, float, float,
+  ptr, i32, i32, i32, i32, i32, i32
+}
+%struct.BVHPrimRef = type { i32, i32 }
+%struct.MBVH8Node = type {
+  [3 x float],
+  i32,
+  [3 x float],
+  i32,
+  [2 x <8 x i8>],
+  [2 x <8 x i8>],
+  [2 x <8 x i8>],
+  [8 x i32],
+  [8 x i16]
+}
+%struct.MBVH8Pack = type {
+  ptr, ptr, i32, i32,
+  ptr, ptr, ptr, ptr,
+  ptr, i32, ptr,
+  ptr, ptr, i32,
+  ptr, ptr, ptr, ptr, i32,
+  ptr, ptr, i32, i32
+}
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,
@@ -913,6 +938,111 @@ fail_a:
   br label %done
 
 done:
+  call void @c_end()
+  ret void
+}
+
+@n_growth = private unnamed_addr constant [28 x i8] c"core/reg_mbvh8_stack_growth\00", align 1
+
+; Lane 0 is nearest and first in mask order. Each level defers seven
+; interior siblings, so both traversal orders reach 280 pending entries.
+@wide_node = private constant %struct.MBVH8Node {
+  [3 x float] [float -2.0, float -2.0, float -2.0], i32 255,
+  [3 x float] [float 1.0, float 1.0, float 1.0], i32 0,
+  [2 x <8 x i8>] [<8 x i8> zeroinitializer, <8 x i8> splat (i8 4)],
+  [2 x <8 x i8>] [<8 x i8> zeroinitializer, <8 x i8> splat (i8 4)],
+  [2 x <8 x i8>] [<8 x i8> zeroinitializer, <8 x i8> <i8 5, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>],
+  [8 x i32] [i32 0, i32 40, i32 40, i32 40, i32 40, i32 40, i32 40, i32 40],
+  [8 x i16] [i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1]
+}, align 64
+
+define internal void @test_mbvh8_stack_growth() nounwind {
+entry:
+  %nodes = alloca [42 x %struct.MBVH8Node], align 64
+  %pack = alloca %struct.MBVH8Pack, align 8
+  %bvh = alloca %struct.PbrtBVH, align 8
+  %prim = alloca %struct.BVHPrimRef, align 8
+  %sphere = alloca %struct.PbrtShape, align 16
+  %si = alloca %struct.SurfaceInteraction, align 16
+  call void @c_begin(ptr @n_growth)
+  store %struct.PbrtShape zeroinitializer, ptr %sphere
+  %xf = getelementptr %struct.PbrtShape, ptr %sphere, i64 0, i32 1
+  call void @pbrt_xform_identity(ptr %xf)
+  %radius = getelementptr %struct.PbrtShape, ptr %sphere, i64 0, i32 2
+  %lo = getelementptr %struct.PbrtShape, ptr %sphere, i64 0, i32 3
+  %hi = getelementptr %struct.PbrtShape, ptr %sphere, i64 0, i32 4
+  %phi = getelementptr %struct.PbrtShape, ptr %sphere, i64 0, i32 5
+  store float 1.0, ptr %radius
+  store float -1.0, ptr %lo
+  store float 1.0, ptr %hi
+  store float 0x401921FB60000000, ptr %phi
+  store %struct.BVHPrimRef { i32 -1, i32 0 }, ptr %prim
+  store %struct.PbrtBVH zeroinitializer, ptr %bvh
+  %count = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 1
+  %prims = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 2
+  %shapes = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
+  store ptr %pack, ptr %bvh
+  store i32 -42, ptr %count
+  store ptr %prim, ptr %prims
+  store ptr %sphere, ptr %shapes
+  store %struct.MBVH8Pack zeroinitializer, ptr %pack
+  %base = getelementptr %struct.MBVH8Pack, ptr %pack, i64 0, i32 1
+  %flags = getelementptr %struct.MBVH8Pack, ptr %pack, i64 0, i32 22
+  store ptr %nodes, ptr %base
+  %wide = load %struct.MBVH8Node, ptr @wide_node, align 64
+  br label %build
+
+build:
+  %i = phi i32 [ 0, %entry ], [ %next, %build ]
+  %next = add i32 %i, 1
+  %node = insertvalue %struct.MBVH8Node %wide, i32 %next, 7, 0
+  %dst = getelementptr %struct.MBVH8Node, ptr %nodes, i32 %i
+  store %struct.MBVH8Node %node, ptr %dst, align 64
+  %done = icmp eq i32 %next, 40
+  br i1 %done, label %setup, label %build
+
+setup:
+  ; Node 40 misses. Only node 41 leads to the sphere via a generic leaf.
+  %empty = getelementptr %struct.MBVH8Node, ptr %nodes, i64 40
+  store %struct.MBVH8Node zeroinitializer, ptr %empty, align 64
+  %leaf = getelementptr %struct.MBVH8Node, ptr %nodes, i64 41
+  %one = insertvalue %struct.MBVH8Node %wide, i32 1, 1
+  %target = insertvalue %struct.MBVH8Node %one, i16 32769, 8, 0
+  store %struct.MBVH8Node %target, ptr %leaf, align 64
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  br label %trace
+
+trace:
+  ; Exercise both cap_flags variants with the only hit pending before
+  ; the first growth, between growths, and after the second growth.
+  %case = phi i32 [ 0, %setup ], [ %inc, %trace ]
+  %tri = and i32 %case, 1
+  store i32 %tri, ptr %flags
+  %pair = lshr i32 %case, 1
+  %level = mul i32 %pair, 19
+  %slot = getelementptr %struct.MBVH8Node, ptr %nodes, i32 %level, i32 7, i64 7
+  store i32 41, ptr %slot
+  store %struct.SurfaceInteraction zeroinitializer, ptr %si
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, ptr %si)
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %tp
+  %ok_t = fcmp oeq float %t, 4.0
+  %ok_h = icmp eq i32 %hit, 1
+  call void @c_check(i1 %ok_h)
+  call void @c_check(i1 %ok_t)
+  %shadow = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0)
+  %ok_s = icmp eq i32 %shadow, 1
+  call void @c_check(i1 %ok_s)
+  store i32 40, ptr %slot
+  %miss = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0)
+  %ok_m = icmp eq i32 %miss, 0
+  call void @c_check(i1 %ok_m)
+  %inc = add i32 %case, 1
+  %last = icmp eq i32 %inc, 6
+  br i1 %last, label %end, label %trace
+
+end:
   call void @c_end()
   ret void
 }
@@ -2104,6 +2234,7 @@ entry:
   call void @test_film_filter()
   call void @test_parser_path_e2e()
   call void @test_reg_deep_bvh()
+  call void @test_mbvh8_stack_growth()
   call void @test_reg_lightbvh_depth32()
   call void @test_reg_coated_thick0()
   call void @test_reg_stratified_2d()

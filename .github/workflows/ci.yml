@@ -179,10 +179,17 @@ jobs:
           "$HOME/.local/llvm-23/bin/ld.lld" --version
           "$HOME/.local/llvm-23/bin/llvm-readobj" --version
 
+      - name: Fetch pinned lml CLI
+        uses: actions/checkout@v4
+        with:
+          repository: lml-pkg/lml
+          ref: 9e5d4840e7fe34e8cb8ba492436d1dd5607fd5a5
+          path: _lml
+          persist-credentials: false
+
       - name: Bootstrap lml CLI
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/lml-pkg/lml _lml
           (cd _lml && sh ./bootstrap.sh)
           echo "$PWD/_lml/build" >> "$GITHUB_PATH"
 

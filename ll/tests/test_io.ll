@@ -28,6 +28,7 @@ declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
 
 declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float)
 declare void @pbrt_mipmap_free(ptr)
+declare float @pbrt_mipmap_lookup_float(ptr, float, float, float, float, float, float)
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr, float, float, float, float, float, float)
 
 declare i32 @pbrt_ply_read(ptr, ptr)
@@ -493,6 +494,41 @@ free_map:
   br label %free_ref
 free_ref:
   call void @lml_img_free(ptr %ref)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
+@n_rect_mip = private unnamed_addr constant [20 x i8] c"io/mipmap_footprint\00"
+@rect_pixels = private constant [8 x float] [float 1.0, float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0]
+@rect_image = private constant %struct.PbrtImage { i32 2, i32 4, i32 1, i32 2, i32 0, i32 1, ptr @rect_pixels, i64 32 }
+
+define internal void @t_mip_footprint() nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 8
+  call void @io_begin(ptr @n_rect_mip)
+  %ok = call i32 @pbrt_mipmap_init(ptr %mm, ptr @rect_image, i32 1, i32 1, float 8.0)
+  %built = icmp ne i32 %ok, 0
+  call void @io_check(i1 %built)
+  br i1 %built, label %check, label %done
+check:
+  ; Both axes use Levels()-1 + log2(2 * max(abs(dst))). A 1/4
+  ; derivative selects level 1 even along the shorter dimension.
+  %rgb = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float 0.5, float 0.125, float 0.25, float 0.0, float 0.0, float 0.0)
+  %r = extractvalue %struct.Vec3f %rgb, 0
+  %rgb_ok = fcmp oeq float %r, 0.5
+  call void @io_check(i1 %rgb_ok)
+  %v = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.0, float -0.25, float 0.0)
+  %float_ok = fcmp oeq float %v, 0.5
+  call void @io_check(i1 %float_ok)
+  ; Upstream trilinear uses just level zero when floor(LOD) == 0.
+  %mode = getelementptr %struct.PbrtMIPMap, ptr %mm, i64 0, i32 2
+  store i32 2, ptr %mode, align 4
+  %base = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.1875, float 0.0, float 0.0)
+  %base_ok = fcmp oeq float %base, 1.0
+  call void @io_check(i1 %base_ok)
+  call void @pbrt_mipmap_free(ptr %mm)
   br label %done
 done:
   call void @io_end()
@@ -1078,6 +1114,7 @@ entry:
   call void @t_pfm_qoi_hdr()
   call void @t_mipmap()
   call void @t_u8_base()
+  call void @t_mip_footprint()
   call void @t_u8_mipmap()
   call void @t_ply()
   call void @t_io_mipmap_and_fs_regressions()

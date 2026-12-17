@@ -710,8 +710,62 @@ define dso_local void @pbrt_mipmap_free(ptr %mm) nounwind alwaysinline {
   ret void
 }
 
+declare float @llvm.maximum.f32(float, float)
+
+; PBRT measures isotropic footprints in normalized UV, using Levels()-1
+; for *both* axes. LML measures them in texels. Giving each axis the same
+; maximum component selects the longer side of a rectangular pyramid.
+; Preserve the full Jacobian for EWA, and LML's null/NaN fallback.
+define internal <4 x float> @pbrt_mip_footprint(ptr captures(none) %mm, float %sx, float %tx, float %sy, float %ty) nounwind memory(read) alwaysinline {
+entry:
+  %null = icmp eq ptr %mm, null
+  br i1 %null, label %original, label %mode
+mode:
+  %fp = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 2
+  %filter = load i32, ptr %fp, align 4
+  %ewa = icmp eq i32 %filter, 3
+  br i1 %ewa, label %original, label %isotropic
+original:
+  %a = insertelement <4 x float> poison, float %sx, i32 0
+  %b = insertelement <4 x float> %a, float %tx, i32 1
+  %c = insertelement <4 x float> %b, float %sy, i32 2
+  %d = insertelement <4 x float> %c, float %ty, i32 3
+  ret <4 x float> %d
+isotropic:
+  %asx = call float @llvm.fabs.f32(float %sx)
+  %atx = call float @llvm.fabs.f32(float %tx)
+  %asy = call float @llvm.fabs.f32(float %sy)
+  %aty = call float @llvm.fabs.f32(float %ty)
+  %x = call float @llvm.maximum.f32(float %asx, float %atx)
+  %y = call float @llvm.maximum.f32(float %asy, float %aty)
+  %m = call float @llvm.maximum.f32(float %x, float %y)
+  %tri = icmp eq i32 %filter, 2
+  br i1 %tri, label %trilinear, label %pack
+trilinear:
+  ; v4 MIPMap::Filter does not interpolate between levels 0 and 1.
+  ; LOD < 1 iff max(abs(dst)) * 2^(Levels()-1) < 1.
+  %nl = load i32, ptr %mm, align 4
+  %exp = add i32 %nl, 126
+  %bits = shl i32 %exp, 23
+  %side = bitcast i32 %bits to float
+  %span = fmul float %m, %side
+  %base = fcmp olt float %span, 1.0
+  %tm = select i1 %base, float 0.0, float %m
+  br label %pack
+pack:
+  %width = phi float [ %m, %isotropic ], [ %tm, %trilinear ]
+  %u = insertelement <4 x float> zeroinitializer, float %width, i32 0
+  %uv = insertelement <4 x float> %u, float %width, i32 1
+  ret <4 x float> %uv
+}
+
 define dso_local %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr noalias captures(none) %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy) nounwind memory(read) alwaysinline {
-  %c = call { float, float, float } @lml_mipmap_lookup_rgb(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
+  %diff = call <4 x float> @pbrt_mip_footprint(ptr %mm, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
+  %d0 = extractelement <4 x float> %diff, i32 0
+  %d1 = extractelement <4 x float> %diff, i32 1
+  %d2 = extractelement <4 x float> %diff, i32 2
+  %d3 = extractelement <4 x float> %diff, i32 3
+  %c = call { float, float, float } @lml_mipmap_lookup_rgb(ptr %mm, float %s, float %t, float %d0, float %d1, float %d2, float %d3)
   %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
   ret %struct.Vec3f %r
 }
@@ -723,7 +777,12 @@ define dso_local %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr noalias captures(none
 }
 
 define dso_local float @pbrt_mipmap_lookup_float(ptr noalias captures(none) %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1) nounwind memory(read) alwaysinline {
-  %r = call float @lml_mipmap_lookup_float(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
+  %diff = call <4 x float> @pbrt_mip_footprint(ptr %mm, float %du0, float %dv0, float %du1, float %dv1)
+  %d0 = extractelement <4 x float> %diff, i32 0
+  %d1 = extractelement <4 x float> %diff, i32 1
+  %d2 = extractelement <4 x float> %diff, i32 2
+  %d3 = extractelement <4 x float> %diff, i32 3
+  %r = call float @lml_mipmap_lookup_float(ptr %mm, float %u, float %v, float %d0, float %d1, float %d2, float %d3)
   ret float %r
 }
 

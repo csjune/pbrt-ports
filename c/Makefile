@@ -8,7 +8,10 @@ BUILD_NATIVE ?= 1
 LTO          ?= 1
 
 ARCH_FLAGS := $(if $(filter 1,$(BUILD_NATIVE)),-march=native,-march=x86-64-v3)
-ifeq ($(LTO),1)
+ifeq ($(LTO),full)
+LTO_FLAGS   := -flto=full
+LTO_LDFLAGS := -Wl,--lto-O3,--icf=safe
+else ifeq ($(LTO),1)
 LTO_FLAGS   := -flto=thin
 LTO_LDFLAGS := -Wl,--lto-O3,--icf=safe,-mllvm,-import-instr-limit=800
 else

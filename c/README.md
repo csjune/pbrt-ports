@@ -49,6 +49,11 @@ make -j apps test check-zero-crt
 
 # Portable x86-64-v3 build (used in CI):
 make BUILD_NATIVE=0 -j apps test check-zero-crt
+
+# Optional full LTO (default: LTO=1 for ThinLTO; LTO=0 disables it).
+# Use a separate build directory when changing compiler flags.
+make BUILD=build/full LTO=full -j build/full/pbrt build/full/c_test
+./build/full/c_test
 ```
 
 ## Verification & Parity

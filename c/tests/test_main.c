@@ -62,6 +62,30 @@ static void test_sys_mem_and_arena(void) {
     sys_free(n2);
 }
 
+static void test_exp4_matches_scalar(void) {
+    const f32x4 cases[] = {
+        {-103.972077f, -100.f, -87.5f, 88.72283905f},
+        {-104.f, 89.f, -0.f, 0.f},
+        {-PBRT_INF, PBRT_INF, u32_to_f32(0x7fc01234u), 1.f},
+        {-0x1p-149f, 0x1p-149f, -0.0001f, -0.001f},
+    };
+    for (usize i = 0; i < ARRAY_LEN(cases); ++i) {
+        f32x4 y = c_exp4f(cases[i]);
+        for (int j = 0; j < 4; ++j)
+            EXPECT_EQ_I64(f32_to_u32(y[j]), f32_to_u32(c_expf(cases[i][j])));
+    }
+    // Check both sides of each range-reduction boundary, including the
+    // subnormal tail. No tolerance: scalar and SIMD must round identically.
+    for (int k = -150; k <= 127; ++k) {
+        f32 x = (f32)((k + 0.5) * 0.69314718055994530942);
+        u32 b = f32_to_u32(x);
+        f32x4 v = {u32_to_f32(b - 1), x, u32_to_f32(b + 1), x * 0.5f};
+        f32x4 y = c_exp4f(v);
+        for (int j = 0; j < 4; ++j)
+            EXPECT_EQ_I64(f32_to_u32(y[j]), f32_to_u32(c_expf(v[j])));
+    }
+}
+
 static void test_sys_math(void) {
     // Trig
     for (int i = -20; i <= 20; ++i) {
@@ -171,6 +195,7 @@ int c_main(int argc, char **argv, char **envp) {
     TEST_RUN(sys_types_and_half);
     TEST_RUN(sys_mem_and_arena);
     TEST_RUN(sys_math);
+    TEST_RUN(exp4_matches_scalar);
     TEST_RUN(sys_fmt_and_parse);
     TEST_RUN(sys_thread_pool);
     TEST_RUN(sys_file_io);

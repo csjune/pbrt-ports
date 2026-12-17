@@ -2,11 +2,11 @@
 
 Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `c/`, `ll/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
 
-**Scope:** CPU implementations at `7364851`. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
+**Scope:** CPU implementations at `90b7a5d`. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
 
 **Legend:** `✅` Implemented · `⚠️` Partial / alternative implementation · `❌` Not implemented · `➖` Not applicable
 
-> The [19-scene benchmark](README.md#5-way-benchmark) measures `34a5a83`, before the changes below. In particular, the old `ll/` timings for `sportscar` include triangulated PLY quads. They do not measure the current bilinear intersection path.
+> The [19-scene benchmark](README.md#5-way-benchmark) at `90b7a5d` includes bilinear PLY intersections and FP32 mipmap reductions. The [higher-spp checks](README.md#higher-spp-spot-checks) distinguish crop-level luminance differences from whole-image averages.
 
 ## Summary Table
 
@@ -201,7 +201,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">⚠️</td>
-      <td><code>c/</code> filters in FP32 before encoding each stored level. The pinned <code>ll/</code> image library uses compact U8 levels for U8 inputs and FP32 levels for Half and Float inputs.</td>
+      <td><code>c/</code> filters in FP32 before encoding each stored level. <code>ll/</code> builds a linear FP32 pyramid first, then re-encodes U8 levels; Half and Float inputs retain FP32 levels.</td>
     </tr>
     <tr>
       <td>Image environment sampling without Half PDF quantization</td>
@@ -291,7 +291,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 
 - **Interval search.** [C sampling](c/src/core/sampling.c) narrows sorted lookups to 16 candidates, then compares two in-bounds vectors. Selecting the last entry `≤ x` skips zero-mass CDF runs. [Tests](c/tests/test_core_optics.c) cover ties, ZSobol cache boundaries and BSSRDF interpolation order.
 - **Measured materials and subsurface scattering.** `c/` shares angular lookups across wavelengths and defers BSSRDF construction until transmission. The interior 4×4 spline path preserves the order of profile and PDF products. Probe intersections use reservoir sampling rather than a fixed hit cap.
-- **MIPMap generation.** The [C pyramid builder](c/src/core/texture.c) retains an unquantized working level, trading temporary memory for correct coarse levels. Feeding rounded U8 or Half results back into the next reduction changes the average. [Pyramid tests](c/tests/test_tex_film.c) and [deep texture tests](c/tests/test_path.c) cover both filtering and its eligibility checks.
+- **MIPMap generation.** The [C pyramid builder](c/src/core/texture.c) and [LL U8 path](ll/lib/io/image.ll) use unquantized linear FP32 reductions, trading temporary memory for correct coarse levels. Feeding rounded U8 or Half results back into the next reduction changes the average. [LL rounding and alpha tests](ll/tests/test_io.ll), [C pyramid tests](c/tests/test_tex_film.c) and [deep texture tests](c/tests/test_path.c) cover both filtering and its eligibility checks.
 - **Volumes.** The [LLVM distance sampler](ll/lib/math/sampling.ll) accepts uniforms through `OneMinusEpsilon` (`1 − 2⁻²⁴`), not `0.9999`. This preserves the exponential tail in VolPath, Wavefront and specialized NanoVDB tracking. `c/` and `ll/` use double precision for the normalized Planck calculation before returning FP32 spectra.
 
 ## Measurement scope
@@ -304,7 +304,7 @@ The following **C-only** A/B isolates `28bfa5e` against `27d8eda`, before the la
 | `head` | 128 | 13.165 | 12.346 | 6.22% |
 | `sportscar` | 32 | 14.840 | 14.218 | 4.19% |
 
-At `7364851`, a separate **1-spp smoke test** covered `sportscar`, `ganesha`, `explosion` and `hair` on upstream and all four ports. All 20 EXRs were free of NaNs and infinities. This checks for numerical failures, not image convergence or speed. A fresh 19-scene run is needed for current cross-port timing comparisons.
+At `90b7a5d`, the 19-scene geometric mean wall-time ratios to upstream were 0.645 for C#, 0.410 for C++, 0.378 for C and 0.416 for LL. For `bistro`, the median time outside rendering was 1.59 s in C and 6.52 s in LL. This residual includes scene setup and output; it is not a direct measurement of BVH construction.
 
 ## Unimplemented Future Candidates
 

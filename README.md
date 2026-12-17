@@ -49,499 +49,99 @@ lml build
 
 ## 5-Way Benchmark
 
-Linux x86-64 (i9-12900K, 16 threads, `performance` mode), 19 scenes from [`mmp/pbrt-v4-scenes`](https://github.com/mmp/pbrt-v4-scenes), median of 3 runs after 1-spp warmup.
+Revision `90b7a5d`, upstream `5345b61`, [pbrt-v4-scenes at `30cf4a0`](https://github.com/mmp/pbrt-v4-scenes/tree/30cf4a0). Linux x86-64, i9-12900K, `performance` mode, 16 CPU threads. Each scene/engine pair had a 1-spp warmup followed by three runs at the listed spp (285 timed renders). The results include the bilinear PLY and linear-light mipmap fixes.
 
 ### Binary Size & Dependencies
 
+Decimal MB. Native sizes are the executables on disk; C# counts the top-level DLLs in each Release output, excluding the runtime. Dependencies are direct `DT_NEEDED` entries for the native renderers.
+
 | Engine | `pbrt` | `imgtool` | Dependencies |
 |---|---:|---:|---|
-| **`pbrt-v4`** *(baseline)* | `51.1 MB` | `50.8 MB` | 11 `.so` libs (`libc`, `libOpenEXR`, …) |
-| **`cs/`** (.NET 11) | 50.5 MB (+ .NET 11) | 50.9 MB (+ .NET 11) | .NET 11 runtime |
-| **`v4o/`** (Clang 23 ThinLTO) | 52.3 MB | 42.0 MB | 11 `.so` libs (`libc`, `libOpenEXR`, …) |
-| **`c/`** (Zero-CRT C23, Clang 23) | 44.1 MB | 0.79 MB | **`[]` (Zero-CRT)** |
-| **`ll/`** (Zero-CRT LLVM 23) | **43.5 MB** | **0.69 MB** | **`[]` (Zero-CRT)** |
+| `v4` (reference) | 51.11 MB | 50.80 MB | 11 shared libraries |
+| `cs` (.NET 11) | 48.25 MB | 48.62 MB | .NET 11 runtime |
+| `v4o` (Clang 23 ThinLTO) | 52.00 MB | 42.08 MB | 11 shared libraries |
+| `c` (Clang 23 ThinLTO) | 44.08 MB | 0.79 MB | **0** (Zero-CRT) |
+| `ll` (LLVM 23) | 43.49 MB | 0.70 MB | **0** (Zero-CRT) |
 
 ### Scene Results
 
-Each cell shows **Total time** (ratio vs `pbrt-v4`, lower is faster) / **Render-only time** / **Peak RSS (MB)**.
+**C had the shortest wall time in 11 of 19 scenes.** LL had the lowest peak RSS in 10. Ratios below are geometric means of per-scene ratios to `v4` (lower is better). Wins count the lowest value across all five engines, before rounding for display.
 
-<table>
-  <thead>
-    <tr>
-      <th align="left">Scene</th>
-      <th align="right"><code>pbrt-v4</code> <em>(baseline)</em></th>
-      <th align="right"><code>cs/</code></th>
-      <th align="right"><code>v4o/</code></th>
-      <th align="right"><code>c/</code></th>
-      <th align="right"><code>ll/</code></th>
-      <th align="left">Diff vs <code>v4</code> (Δ / FLIP)</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td rowspan="3"><code>barcelona-pavilion</code> day<br><sub>1600×850, 32 spp, <code>path</code></sub></td>
-      <td align="right"><code>23.96s</code></td>
-      <td align="right">17.92s (0.75×)</td>
-      <td align="right">11.25s (0.47×)</td>
-      <td align="right">10.48s (0.44×)</td>
-      <td align="right"><strong>9.47s (0.40×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.02% / 0.034<br><code>v4o</code> +0.02% / 0.034<br><code>c</code> +0.01% / 0.037<br><code>ll</code> -0.01% / 0.040</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>21.39s</code></sub></td>
-      <td align="right"><sub>15.00s (0.70×)</sub></td>
-      <td align="right"><sub>9.61s (0.45×)</sub></td>
-      <td align="right"><sub>9.32s (0.44×)</sub></td>
-      <td align="right"><sub><strong>8.35s (0.39×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>2,154 MB</code></sub></td>
-      <td align="right"><sub>2,380 MB</sub></td>
-      <td align="right"><sub>1,760 MB</sub></td>
-      <td align="right"><sub>1,450 MB</sub></td>
-      <td align="right"><sub><strong>1,167 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>barcelona-pavilion</code> night<br><sub>1600×850, 16 spp, <code>bdpt</code></sub></td>
-      <td align="right"><code>33.85s</code></td>
-      <td align="right">26.30s (0.78×)</td>
-      <td align="right">14.64s (0.43×)</td>
-      <td align="right">15.11s (0.45×)</td>
-      <td align="right"><strong>12.88s (0.38×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.25% / 0.048<br><code>v4o</code> +0.05% / 0.038<br><code>c</code> +0.08% / 0.038<br><code>ll</code> -0.11% / 0.066</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>30.94s</code></sub></td>
-      <td align="right"><sub>23.10s (0.75×)</sub></td>
-      <td align="right"><sub>12.90s (0.42×)</sub></td>
-      <td align="right"><sub>13.69s (0.44×)</sub></td>
-      <td align="right"><sub><strong>11.82s (0.38×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>2,208 MB</code></sub></td>
-      <td align="right"><sub>2,439 MB</sub></td>
-      <td align="right"><sub>1,763 MB</sub></td>
-      <td align="right"><sub>1,452 MB</sub></td>
-      <td align="right"><sub><strong>1,181 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>bistro</code> vespa<br><sub>1920×1080, 8 spp, <code>volpath</code></sub></td>
-      <td align="right"><code>18.38s</code></td>
-      <td align="right">12.11s (0.66×)</td>
-      <td align="right">7.47s (0.41×)</td>
-      <td align="right">6.63s (0.36×)</td>
-      <td align="right"><strong>5.84s (0.32×)</strong></td>
-      <td rowspan="3"><code>cs</code> -0.06% / 0.199<br><code>v4o</code> -0.06% / 0.198<br><code>c</code> -0.01% / 0.153<br><code>ll</code> +0.05% / 0.244</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>13.97s</code></sub></td>
-      <td align="right"><sub>7.95s (0.57×)</sub></td>
-      <td align="right"><sub>5.49s (0.39×)</sub></td>
-      <td align="right"><sub>5.13s (0.37×)</sub></td>
-      <td align="right"><sub><strong>4.45s (0.32×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>4,642 MB</code></sub></td>
-      <td align="right"><sub>5,270 MB</sub></td>
-      <td align="right"><sub><strong>4,235 MB</strong></sub></td>
-      <td align="right"><sub>4,558 MB</sub></td>
-      <td align="right"><sub>4,329 MB</sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>bmw-m6</code><br><sub>1400×1000, 64 spp, <code>volpath</code></sub></td>
-      <td align="right"><code>30.12s</code></td>
-      <td align="right">26.23s (0.87×)</td>
-      <td align="right">15.30s (0.51×)</td>
-      <td align="right">14.39s (0.48×)</td>
-      <td align="right"><strong>13.03s (0.43×)</strong></td>
-      <td rowspan="3"><code>cs</code> -0.03% / 0.040<br><code>v4o</code> +0.01% / 0.040<br><code>c</code> -0.13% / 0.039<br><code>ll</code> +0.03% / 0.041</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>29.66s</code></sub></td>
-      <td align="right"><sub>25.36s (0.86×)</sub></td>
-      <td align="right"><sub>14.78s (0.50×)</sub></td>
-      <td align="right"><sub>13.97s (0.47×)</sub></td>
-      <td align="right"><sub><strong>12.81s (0.43×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>458 MB</code></sub></td>
-      <td align="right"><sub>479 MB</sub></td>
-      <td align="right"><sub>440 MB</sub></td>
-      <td align="right"><sub><strong>320 MB</strong></sub></td>
-      <td align="right"><sub>331 MB</sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>bunny-cloud</code><br><sub>1920×1080, 16 spp, NanoVDB, <code>volpath</code></sub></td>
-      <td align="right"><code>27.65s</code></td>
-      <td align="right">16.42s (0.59×)</td>
-      <td align="right">11.76s (0.43×)</td>
-      <td align="right">10.07s (0.36×)</td>
-      <td align="right"><strong>8.98s (0.32×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.00% / 0.090<br><code>v4o</code> +0.00% / 0.087<br><code>c</code> -0.08% / 0.114<br><code>ll</code> -0.08% / 0.118</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>26.98s</code></sub></td>
-      <td align="right"><sub>15.64s (0.58×)</sub></td>
-      <td align="right"><sub>11.03s (0.41×)</sub></td>
-      <td align="right"><sub>9.42s (0.35×)</sub></td>
-      <td align="right"><sub><strong>8.43s (0.31×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>494 MB</code></sub></td>
-      <td align="right"><sub>598 MB</sub></td>
-      <td align="right"><sub>562 MB</sub></td>
-      <td align="right"><sub>431 MB</sub></td>
-      <td align="right"><sub><strong>403 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>bunny-fur</code><br><sub>1200×900, 8 spp, 1.51M curves, <code>volpath</code></sub></td>
-      <td align="right"><code>63.65s</code></td>
-      <td align="right">15.49s (0.24×)</td>
-      <td align="right">12.24s (0.19×)</td>
-      <td align="right">11.30s (0.18×)</td>
-      <td align="right"><strong>10.86s (0.17×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.07% / 0.128<br><code>v4o</code> +0.16% / 0.127<br><code>c</code> -0.01% / 0.147<br><code>ll</code> +0.06% / 0.144</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>54.42s</code></sub></td>
-      <td align="right"><sub>10.58s (0.19×)</sub></td>
-      <td align="right"><sub>9.28s (0.17×)</sub></td>
-      <td align="right"><sub><strong>8.74s (0.16×)</strong></sub></td>
-      <td align="right"><sub>8.97s (0.16×)</sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>4,978 MB</code></sub></td>
-      <td align="right"><sub>2,836 MB</sub></td>
-      <td align="right"><sub>2,567 MB</sub></td>
-      <td align="right"><sub>2,458 MB</sub></td>
-      <td align="right"><sub><strong>2,343 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>disney-cloud</code><br><sub>1280×720, 8 spp, NanoVDB, <code>volpath</code></sub></td>
-      <td align="right"><code>23.14s</code></td>
-      <td align="right">8.99s (0.39×)</td>
-      <td align="right">7.71s (0.33×)</td>
-      <td align="right">6.34s (0.27×)</td>
-      <td align="right"><strong>5.46s (0.24×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.03% / 0.064<br><code>v4o</code> -0.04% / 0.063<br><code>c</code> +0.14% / 0.121<br><code>ll</code> -0.11% / 0.153</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>22.78s</code></sub></td>
-      <td align="right"><sub>8.35s (0.37×)</sub></td>
-      <td align="right"><sub>7.33s (0.32×)</sub></td>
-      <td align="right"><sub>6.08s (0.27×)</sub></td>
-      <td align="right"><sub><strong>5.23s (0.23×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>203 MB</code></sub></td>
-      <td align="right"><sub>298 MB</sub></td>
-      <td align="right"><sub>203 MB</sub></td>
-      <td align="right"><sub>157 MB</sub></td>
-      <td align="right"><sub><strong>141 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>explosion</code><br><sub>1300×1800, 32 spp, NanoVDB, <code>volpath</code></sub></td>
-      <td align="right"><code>35.16s</code></td>
-      <td align="right">18.61s (0.53×)</td>
-      <td align="right">12.56s (0.36×)</td>
-      <td align="right">13.16s (0.37×)</td>
-      <td align="right"><strong>9.14s (0.26×)</strong></td>
-      <td rowspan="3"><code>cs</code> -0.11% / 0.063<br><code>v4o</code> -0.12% / 0.063<br><code>c</code> -0.12% / 0.103<br><code>ll</code> -0.17% / 0.110</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>34.83s</code></sub></td>
-      <td align="right"><sub>17.95s (0.52×)</sub></td>
-      <td align="right"><sub>12.26s (0.35×)</sub></td>
-      <td align="right"><sub>12.80s (0.37×)</sub></td>
-      <td align="right"><sub><strong>8.80s (0.25×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>386 MB</code></sub></td>
-      <td align="right"><sub>497 MB</sub></td>
-      <td align="right"><sub>466 MB</sub></td>
-      <td align="right"><sub>328 MB</sub></td>
-      <td align="right"><sub><strong>320 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>ganesha</code><br><sub>1440×1440, 64 spp, <code>volpath</code></sub></td>
-      <td align="right"><code>38.50s</code></td>
-      <td align="right">28.19s (0.73×)</td>
-      <td align="right">19.02s (0.49×)</td>
-      <td align="right">17.21s (0.45×)</td>
-      <td align="right"><strong>14.34s (0.37×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.00% / 0.015<br><code>v4o</code> +0.00% / 0.015<br><code>c</code> -0.01% / 0.039<br><code>ll</code> +0.00% / 0.048</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>35.73s</code></sub></td>
-      <td align="right"><sub>25.89s (0.72×)</sub></td>
-      <td align="right"><sub>16.79s (0.47×)</sub></td>
-      <td align="right"><sub>16.09s (0.45×)</sub></td>
-      <td align="right"><sub><strong>13.49s (0.38×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>1,326 MB</code></sub></td>
-      <td align="right"><sub>920 MB</sub></td>
-      <td align="right"><sub>918 MB</sub></td>
-      <td align="right"><sub>901 MB</sub></td>
-      <td align="right"><sub><strong>645 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>hair</code> blonde<br><sub>1024×1024, 2 spp, 3.29M curves, <code>volpath</code></sub></td>
-      <td align="right"><code>32.20s</code></td>
-      <td align="right">12.72s (0.40×)</td>
-      <td align="right">8.06s (0.25×)</td>
-      <td align="right">7.22s (0.22×)</td>
-      <td align="right"><strong>6.35s (0.20×)</strong></td>
-      <td rowspan="3"><code>cs</code> -0.13% / 0.221<br><code>v4o</code> -0.13% / 0.221<br><code>c</code> -0.07% / 0.237<br><code>ll</code> -0.02% / 0.237</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>16.25s</code></sub></td>
-      <td align="right"><sub>3.52s (0.22×)</sub></td>
-      <td align="right"><sub>3.07s (0.19×)</sub></td>
-      <td align="right"><sub>2.85s (0.18×)</sub></td>
-      <td align="right"><sub><strong>2.75s (0.17×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>11,583 MB</code></sub></td>
-      <td align="right"><sub>5,192 MB</sub></td>
-      <td align="right"><sub><strong>4,317 MB</strong></sub></td>
-      <td align="right"><sub>4,909 MB</sub></td>
-      <td align="right"><sub>5,050 MB</sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>head</code><br><sub>960×594, 128 spp, BSSRDF, <code>volpath</code></sub></td>
-      <td align="right"><code>25.16s</code></td>
-      <td align="right">18.04s (0.72×)</td>
-      <td align="right">11.55s (0.46×)</td>
-      <td align="right">13.95s (0.55×)</td>
-      <td align="right"><strong>10.70s (0.43×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.00% / 0.011<br><code>v4o</code> +0.00% / 0.011<br><code>c</code> +0.00% / 0.042<br><code>ll</code> +0.02% / 0.039</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>24.84s</code></sub></td>
-      <td align="right"><sub>17.44s (0.70×)</sub></td>
-      <td align="right"><sub>11.31s (0.46×)</sub></td>
-      <td align="right"><sub>13.67s (0.55×)</sub></td>
-      <td align="right"><sub><strong>10.48s (0.42×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>341 MB</code></sub></td>
-      <td align="right"><sub>452 MB</sub></td>
-      <td align="right"><sub>355 MB</sub></td>
-      <td align="right"><sub>206 MB</sub></td>
-      <td align="right"><sub><strong>205 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>kroken</code><br><sub>1500×1500, 4 spp, 288M displaced, <code>volpath</code></sub></td>
-      <td align="right"><code>71.29s</code></td>
-      <td align="right">44.91s (0.63×)</td>
-      <td align="right">35.05s (0.49×)</td>
-      <td align="right">28.18s (0.40×)</td>
-      <td align="right"><strong>23.70s (0.33×)</strong></td>
-      <td rowspan="3"><code>cs</code> -0.03% / 0.236<br><code>v4o</code> +0.02% / 0.233<br><code>c</code> +0.15% / 0.233<br><code>ll</code> +0.30% / 0.343</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>15.32s</code></sub></td>
-      <td align="right"><sub>8.02s (0.52×)</sub></td>
-      <td align="right"><sub>6.14s (0.40×)</sub></td>
-      <td align="right"><sub>5.94s (0.39×)</sub></td>
-      <td align="right"><sub><strong>4.62s (0.30×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>69,895 MB</code></sub></td>
-      <td align="right"><sub><strong>30,525 MB</strong></sub></td>
-      <td align="right"><sub>34,100 MB</sub></td>
-      <td align="right"><sub>32,856 MB</sub></td>
-      <td align="right"><sub>31,455 MB</sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>landscape</code><br><sub>3840×2160, 2 spp, 27.9M tris, <code>volpath</code></sub></td>
-      <td align="right"><code>37.81s</code></td>
-      <td align="right">25.87s (0.68×)</td>
-      <td align="right">15.93s (0.42×)</td>
-      <td align="right">14.20s (0.38×)</td>
-      <td align="right"><strong>12.57s (0.33×)</strong></td>
-      <td rowspan="3"><code>cs</code> -0.01% / 0.046<br><code>v4o</code> -0.02% / 0.046<br><code>c</code> +0.19% / 0.057<br><code>ll</code> +0.14% / 0.067</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>31.35s</code></sub></td>
-      <td align="right"><sub>14.10s (0.45×)</sub></td>
-      <td align="right"><sub>10.64s (0.34×)</sub></td>
-      <td align="right"><sub>10.66s (0.34×)</sub></td>
-      <td align="right"><sub><strong>9.46s (0.30×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>7,562 MB</code></sub></td>
-      <td align="right"><sub>6,240 MB</sub></td>
-      <td align="right"><sub>6,168 MB</sub></td>
-      <td align="right"><sub>5,776 MB</sub></td>
-      <td align="right"><sub><strong>5,238 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>sanmiguel</code><br><sub>724×1192, 16 spp, <code>volpath</code></sub></td>
-      <td align="right"><code>23.23s</code></td>
-      <td align="right">16.00s (0.69×)</td>
-      <td align="right">9.88s (0.43×)</td>
-      <td align="right">10.02s (0.43×)</td>
-      <td align="right"><strong>8.25s (0.36×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.00% / 0.026<br><code>v4o</code> +0.00% / 0.026<br><code>c</code> +0.09% / 0.076<br><code>ll</code> -0.12% / 0.086</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>21.73s</code></sub></td>
-      <td align="right"><sub>12.81s (0.59×)</sub></td>
-      <td align="right"><sub>8.59s (0.40×)</sub></td>
-      <td align="right"><sub>8.95s (0.41×)</sub></td>
-      <td align="right"><sub><strong>7.52s (0.35×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>1,808 MB</code></sub></td>
-      <td align="right"><sub>2,721 MB</sub></td>
-      <td align="right"><sub>1,497 MB</sub></td>
-      <td align="right"><sub>1,404 MB</sub></td>
-      <td align="right"><sub><strong>1,227 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>sportscar</code><br><sub>1920×1080, 32 spp, bilinear, <code>volpath</code></sub></td>
-      <td align="right"><code>26.52s</code></td>
-      <td align="right">26.03s (0.98×)</td>
-      <td align="right">17.25s (0.65×)</td>
-      <td align="right">23.57s (0.89×)</td>
-      <td align="right"><strong>11.72s (0.44×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.00% / 0.002<br><code>v4o</code> +0.00% / 0.002<br><code>c</code> +0.00% / 0.047<br><code>ll</code> +0.05% / 0.049</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>25.11s</code></sub></td>
-      <td align="right"><sub>21.96s (0.87×)</sub></td>
-      <td align="right"><sub>16.19s (0.64×)</sub></td>
-      <td align="right"><sub>22.90s (0.91×)</sub></td>
-      <td align="right"><sub><strong>11.13s (0.44×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>1,299 MB</code></sub></td>
-      <td align="right"><sub>945 MB</sub></td>
-      <td align="right"><sub>1,229 MB</sub></td>
-      <td align="right"><sub><strong>879 MB</strong></sub></td>
-      <td align="right"><sub>1,013 MB</sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>sssdragon</code><br><sub>1366×1024, 16 spp, BSSRDF, <code>volpath</code></sub></td>
-      <td align="right"><code>20.39s</code></td>
-      <td align="right">15.19s (0.74×)</td>
-      <td align="right">9.51s (0.47×)</td>
-      <td align="right">8.22s (0.40×)</td>
-      <td align="right"><strong>7.32s (0.36×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.01% / 0.190<br><code>v4o</code> +0.02% / 0.189<br><code>c</code> -0.15% / 0.245<br><code>ll</code> +0.00% / 0.243</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>17.20s</code></sub></td>
-      <td align="right"><sub>10.54s (0.61×)</sub></td>
-      <td align="right"><sub>7.09s (0.41×)</sub></td>
-      <td align="right"><sub>7.04s (0.41×)</sub></td>
-      <td align="right"><sub><strong>6.23s (0.36×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>2,039 MB</code></sub></td>
-      <td align="right"><sub>1,082 MB</sub></td>
-      <td align="right"><sub>1,229 MB</sub></td>
-      <td align="right"><sub>1,220 MB</sub></td>
-      <td align="right"><sub><strong>922 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>transparent-machines</code><br><sub>1920×840, 16 spp, dielectric, <code>volpath</code></sub></td>
-      <td align="right"><code>22.60s</code></td>
-      <td align="right">14.02s (0.62×)</td>
-      <td align="right">9.72s (0.43×)</td>
-      <td align="right">9.00s (0.40×)</td>
-      <td align="right"><strong>8.32s (0.37×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.00% / 0.056<br><code>v4o</code> -0.01% / 0.053<br><code>c</code> +0.02% / 0.109<br><code>ll</code> -0.01% / 0.110</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>21.81s</code></sub></td>
-      <td align="right"><sub>12.74s (0.58×)</sub></td>
-      <td align="right"><sub>8.98s (0.41×)</sub></td>
-      <td align="right"><sub>8.58s (0.39×)</sub></td>
-      <td align="right"><sub><strong>8.03s (0.37×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>625 MB</code></sub></td>
-      <td align="right"><sub>557 MB</sub></td>
-      <td align="right"><sub>619 MB</sub></td>
-      <td align="right"><sub><strong>425 MB</strong></sub></td>
-      <td align="right"><sub>434 MB</sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>villa</code> daylight<br><sub>1800×870, 32 spp, <code>volpath</code></sub></td>
-      <td align="right"><code>25.31s</code></td>
-      <td align="right">18.94s (0.75×)</td>
-      <td align="right">11.56s (0.46×)</td>
-      <td align="right">11.50s (0.45×)</td>
-      <td align="right"><strong>10.39s (0.41×)</strong></td>
-      <td rowspan="3"><code>cs</code> +0.09% / 0.288<br><code>v4o</code> +0.06% / 0.289<br><code>c</code> -0.02% / 0.282<br><code>ll</code> -0.08% / 0.307</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>23.89s</code></sub></td>
-      <td align="right"><sub>16.87s (0.71×)</sub></td>
-      <td align="right"><sub>10.51s (0.44×)</sub></td>
-      <td align="right"><sub>10.60s (0.44×)</sub></td>
-      <td align="right"><sub><strong>9.65s (0.40×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>1,060 MB</code></sub></td>
-      <td align="right"><sub>1,431 MB</sub></td>
-      <td align="right"><sub>1,049 MB</sub></td>
-      <td align="right"><sub>754 MB</sub></td>
-      <td align="right"><sub><strong>686 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><code>zero-day</code><br><sub>1920×840, 16 spp, <code>volpath</code></sub></td>
-      <td align="right"><code>23.70s</code></td>
-      <td align="right">17.95s (0.76×)</td>
-      <td align="right">11.16s (0.47×)</td>
-      <td align="right">10.24s (0.43×)</td>
-      <td align="right"><strong>8.54s (0.36×)</strong></td>
-      <td rowspan="3"><code>cs</code> -0.23% / 0.206<br><code>v4o</code> +0.00% / 0.211<br><code>c</code> -0.35% / 0.200<br><code>ll</code> +0.04% / 0.221</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>21.66s</code></sub></td>
-      <td align="right"><sub>14.41s (0.67×)</sub></td>
-      <td align="right"><sub>9.66s (0.45×)</sub></td>
-      <td align="right"><sub>9.09s (0.42×)</sub></td>
-      <td align="right"><sub><strong>7.66s (0.35×)</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>1,678 MB</code></sub></td>
-      <td align="right"><sub>2,370 MB</sub></td>
-      <td align="right"><sub>1,579 MB</sub></td>
-      <td align="right"><sub>1,450 MB</sub></td>
-      <td align="right"><sub><strong>1,214 MB</strong></sub></td>
-    </tr>
-    <tr>
-      <td rowspan="3"><strong>Geomean</strong><br><sub>19 scenes</sub></td>
-      <td align="right"><code>1.00×</code></td>
-      <td align="right">0.63×</td>
-      <td align="right">0.42×</td>
-      <td align="right">0.40×</td>
-      <td align="right"><strong>0.33×</strong></td>
-      <td rowspan="3"><code>cs</code> &lt; <code>v4</code>: 19/19 (RSS 1/19)<br><code>v4o</code> &lt; <code>v4</code>: 19/19 (RSS 2/19)<br><code>c</code> &lt; <code>v4</code>: 19/19 (render 1/19, RSS 3/19)<br><code>ll</code> fastest: 19/19 (RSS 13/19)</td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>1.00×</code></sub></td>
-      <td align="right"><sub>0.55×</sub></td>
-      <td align="right"><sub>0.39×</sub></td>
-      <td align="right"><sub>0.38×</sub></td>
-      <td align="right"><sub><strong>0.32×</strong></sub></td>
-    </tr>
-    <tr>
-      <td align="right"><sub><code>1.00×</code></sub></td>
-      <td align="right"><sub>0.93×</sub></td>
-      <td align="right"><sub>0.81×</sub></td>
-      <td align="right"><sub>0.68×</sub></td>
-      <td align="right"><sub><strong>0.63×</strong></sub></td>
-    </tr>
-  </tbody>
-</table>
+| Engine | Wall | Render | Other | Peak RSS | Wins: wall / render / RSS |
+|---|---:|---:|---:|---:|---:|
+| `v4` | 1.000× | 1.000× | 1.000× | 1.000× | 0 / 0 / 0 |
+| `cs` | 0.645× | 0.551× | 1.484× | 0.874× | 0 / 0 / 1 |
+| `v4o` | 0.410× | 0.382× | 0.714× | 0.818× | 3 / 2 / 2 |
+| `c` | 0.378× | 0.365× | 0.575× | 0.687× | 11 / 11 / 6 |
+| `ll` | 0.416× | 0.379× | 0.817× | 0.707× | 5 / 6 / 10 |
 
-> All four ports produce 0 NaN/Inf across all 19 scenes. `cs/` and `v4o/` match `pbrt-v4`'s sample stream (`|avg Δ| ≤ 0.25%` / `≤ 0.16%`; `v4o/` supports `-DPBRT_CONSERVATIVE_FP=ON` for bit-exact parity). `c/` and `ll/` use independent per-pixel sample streams (`|avg Δ| ≤ 0.35%` / `≤ 0.30%`; `MAE`/`FLIP` converges as $1/\sqrt{N}$).
+Wall and render are medians. Render is each engine’s EXR `renderTimeSeconds`; **other** is the median of each run’s wall minus render time. It includes startup, scene loading, acceleration structure construction and output, not just BVH build time. Peak RSS is the largest of the three runs, in decimal MB.
+
+Each cell lists **wall seconds / render seconds / peak RSS**. Bold indicates the fastest wall time. Scene links point to the exact input files.
+
+| Scene | Output | spp | `v4` | `cs` | `v4o` | `c` | `ll` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [pavilion-day](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/barcelona-pavilion/pavilion-day.pbrt) | 1600×850 | 32 | 24.36 / 21.80 / 2,146 | 18.35 / 15.27 / 2,011 | 11.30 / 9.61 / 1,754 | **10.51** / 9.18 / 1,450 | 14.61 / 11.02 / 1,349 |
+| [pavilion-night](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/barcelona-pavilion/pavilion-night.pbrt) | 1600×850 | 16 | 34.42 / 31.73 / 2,156 | 26.99 / 23.39 / 1,825 | **15.06** / 13.28 / 1,762 | 15.44 / 14.16 / 1,452 | 17.54 / 14.13 / 1,353 |
+| [bistro](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/bistro/bistro_vespa.pbrt) | 1920×1080 | 8 | 19.08 / 14.39 / 4,774 | 18.08 / 8.02 / 5,005 | 7.54 / 5.64 / 4,252 | **6.58** / 4.99 / 4,558 | 11.84 / 5.35 / 4,924 |
+| [bmw-m6](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/bmw-m6/bmw-m6.pbrt) | 1400×1000 | 64 | 30.78 / 30.31 / 452 | 27.10 / 26.19 / 476 | 15.32 / 14.86 / 440 | **14.85** / 14.41 / 320 | 15.13 / 14.82 / 332 |
+| [bunny-cloud](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/bunny-cloud/bunny-cloud.pbrt) | 1920×1080 | 16 | 28.22 / 27.64 / 494 | 17.11 / 16.19 / 600 | 11.74 / 11.05 / 594 | **10.45** / 9.67 / 431 | 10.85 / 10.20 / 403 |
+| [bunny-fur](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/bunny-fur/bunny-fur.pbrt) | 1200×900 | 8 | 64.14 / 56.48 / 4,978 | 15.97 / 10.93 / 2,840 | 12.34 / 9.36 / 2,568 | **11.78** / 9.20 / 2,458 | 13.24 / 10.76 / 2,343 |
+| [disney-cloud](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/disney-cloud/disney-cloud.pbrt) | 1280×720 | 8 | 23.63 / 23.27 / 203 | 9.22 / 8.57 / 299 | 7.86 / 7.45 / 204 | 6.56 / 6.26 / 157 | **5.65** / 5.41 / 141 |
+| [explosion](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/explosion/explosion.pbrt) | 1300×1800 | 32 | 36.02 / 35.71 / 396 | 19.15 / 18.52 / 498 | 12.57 / 12.23 / 465 | 12.00 / 11.62 / 328 | **11.50** / 11.04 / 320 |
+| [ganesha](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/ganesha/ganesha.pbrt) | 1440×1440 | 64 | 39.53 / 36.80 / 1,326 | 28.83 / 26.52 / 919 | 18.84 / 16.89 / 920 | **17.45** / 16.29 / 892 | 17.82 / 15.20 / 645 |
+| [hair](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/hair/hair-blonde-50-bounces.pbrt) | 1024×1024 | 2 | 35.27 / 16.80 / 11,584 | 12.59 / 3.60 / 5,196 | 8.30 / 3.24 / 4,317 | 7.39 / 3.04 / 4,909 | **6.73** / 3.11 / 5,049 |
+| [head](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/head/head.pbrt) | 960×594 | 128 | 25.77 / 25.49 / 340 | 18.93 / 18.31 / 452 | **11.83** / 11.54 / 355 | 12.92 / 12.58 / 206 | 12.27 / 11.46 / 273 |
+| [kroken](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/kroken/camera-1.pbrt) | 1500×1500 | 4 | 73.36 / 16.08 / 67,855 | 45.48 / 8.21 / 30,534 | 35.16 / 6.31 / 34,060 | 28.52 / 5.90 / 32,865 | **25.45** / 5.33 / 31,456 |
+| [landscape](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/landscape/view-0.pbrt) | 3840×2160 | 2 | 38.23 / 31.80 / 7,560 | 26.47 / 13.76 / 6,072 | 16.34 / 10.99 / 6,153 | **14.11** / 10.69 / 5,777 | 17.10 / 11.53 / 5,241 |
+| [sanmiguel](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/sanmiguel/sanmiguel-courtyard-second.pbrt) | 1580×986 | 16 | 23.38 / 21.96 / 1,791 | 16.22 / 12.67 / 2,148 | **9.96** / 8.72 / 1,496 | 10.09 / 8.98 / 1,404 | 12.48 / 10.27 / 1,363 |
+| [sportscar](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/sportscar/sportscar-sky.pbrt) | 1920×1080 | 32 | 26.75 / 25.37 / 1,295 | 27.17 / 22.82 / 942 | 15.53 / 14.49 / 1,218 | **14.75** / 14.03 / 879 | 20.64 / 19.52 / 2,339 |
+| [sssdragon](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/sssdragon/dragon_10.pbrt) | 1366×1024 | 16 | 20.69 / 17.36 / 2,040 | 14.51 / 10.78 / 1,079 | 9.41 / 7.10 / 1,229 | 8.01 / 6.84 / 1,220 | **7.71** / 6.68 / 929 |
+| [transparent-machines](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/transparent-machines/frame675.pbrt) | 1920×840 | 16 | 22.98 / 22.18 / 623 | 14.45 / 13.08 / 555 | 10.14 / 9.47 / 618 | **9.03** / 8.62 / 425 | 9.20 / 8.86 / 436 |
+| [villa](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/villa/villa-daylight.pbrt) | 1800×870 | 32 | 25.56 / 24.09 / 1,052 | 19.65 / 17.16 / 1,074 | 12.13 / 11.09 / 1,048 | **11.65** / 10.65 / 754 | 13.97 / 11.85 / 890 |
+| [zero-day](https://github.com/mmp/pbrt-v4-scenes/blob/30cf4a0/zero-day/frame25.pbrt) | 1920×840 | 16 | 23.87 / 21.85 / 1,641 | 19.02 / 14.73 / 1,803 | 11.30 / 9.77 / 1,665 | **10.31** / 9.11 / 1,545 | 11.29 / 9.45 / 1,711 |
+
+### Full-frame image differences
+
+The 95 final EXRs had no NaN or infinite RGB values. Each cell shows **signed mean Δ (%) / MAE / FLIP** from upstream `imgtool diff` against the corresponding final `v4` render (RGB only for the `kroken` G-buffer). Δ compares the image averages, not per-pixel luminance. A small average difference can hide local errors. The largest absolute mean shifts were `ll` on `landscape` (+3.13%) and `sportscar` (−1.31%).
+
+| Scene | `cs` | `v4o` | `c` | `ll` |
+|---|---:|---:|---:|---:|
+| pavilion-day | +0.023 / 0.0155 / 0.0344 | +0.017 / 0.0154 / 0.0341 | +0.035 / 0.0176 / 0.0371 | -0.019 / 0.0192 / 0.0398 |
+| pavilion-night | +0.247 / 0.0134 / 0.0480 | -0.246 / 0.0102 / 0.0382 | -0.213 / 0.0102 / 0.0376 | -0.156 / 0.0199 / 0.0665 |
+| bistro | -0.060 / 0.0836 / 0.1989 | -0.008 / 0.0834 / 0.1983 | -0.022 / 0.0632 / 0.1526 | +0.028 / 0.1488 / 0.2441 |
+| bmw-m6 | -0.041 / 0.0165 / 0.0404 | -0.011 / 0.0161 / 0.0399 | +0.028 / 0.0153 / 0.0391 | -0.003 / 0.0173 / 0.0417 |
+| bunny-cloud | -0.003 / 0.0347 / 0.0897 | +0.003 / 0.0330 / 0.0869 | -0.001 / 0.0529 / 0.1137 | -0.081 / 0.0576 / 0.1182 |
+| bunny-fur | +0.069 / 0.0744 / 0.1278 | -0.105 / 0.0740 / 0.1272 | +0.089 / 0.0872 / 0.1470 | -0.041 / 0.0843 / 0.1438 |
+| disney-cloud | +0.027 / 0.0294 / 0.0636 | +0.018 / 0.0293 / 0.0635 | +0.135 / 0.0827 / 0.1206 | -0.162 / 0.1262 / 0.1526 |
+| explosion | -0.113 / 0.0512 / 0.0629 | -0.121 / 0.0510 / 0.0627 | -0.100 / 0.2581 / 0.1030 | -0.170 / 0.2745 / 0.1102 |
+| ganesha | -0.000 / 0.0041 / 0.0152 | +0.001 / 0.0040 / 0.0151 | -0.004 / 0.0160 / 0.0391 | +0.001 / 0.0258 / 0.0482 |
+| hair | -0.176 / 0.2499 / 0.2207 | -0.294 / 0.2500 / 0.2209 | +0.005 / 0.2901 / 0.2378 | -0.407 / 0.2877 / 0.2369 |
+| head | -0.001 / 0.0029 / 0.0109 | -0.001 / 0.0029 / 0.0108 | +0.001 / 0.0198 / 0.0424 | +0.016 / 0.0160 / 0.0390 |
+| kroken | -0.030 / 0.1215 / 0.2363 | +0.051 / 0.1189 / 0.2333 | +0.084 / 0.1174 / 0.2320 | +0.727 / 0.3180 / 0.3431 |
+| landscape | -0.014 / 0.0069 / 0.0463 | -0.020 / 0.0069 / 0.0460 | -0.036 / 0.0086 / 0.0545 | +3.130 / 0.0188 / 0.0961 |
+| sanmiguel | +0.002 / 0.0040 / 0.0257 | +0.016 / 0.0036 / 0.0232 | +0.016 / 0.0209 / 0.0753 | -0.022 / 0.0300 / 0.0865 |
+| sportscar | +0.000 / 0.0003 / 0.0022 | +0.000 / 0.0003 / 0.0021 | -0.002 / 0.0187 / 0.0475 | -1.314 / 0.0237 / 0.0748 |
+| sssdragon | +0.011 / 0.1214 / 0.1903 | -0.014 / 0.1199 / 0.1882 | -0.029 / 0.1639 / 0.2449 | +0.021 / 0.1639 / 0.2431 |
+| transparent-machines | -0.001 / 0.0222 / 0.0556 | -0.002 / 0.0207 / 0.0530 | +0.020 / 0.0700 / 0.1091 | -0.012 / 0.0710 / 0.1100 |
+| villa | +0.086 / 0.1328 / 0.2876 | +0.058 / 0.1344 / 0.2890 | +0.013 / 0.1229 / 0.2784 | +0.021 / 0.1492 / 0.3070 |
+| zero-day | -0.233 / 0.0998 / 0.2057 | -0.002 / 0.1030 / 0.2103 | -0.047 / 0.1023 / 0.2004 | +0.186 / 0.1193 / 0.2217 |
+
+### Higher-spp spot checks
+
+A separate set of 270 renders used 96×96 pixel bounds, 16 and 256 spp, and seeds 11, 31 and 53. Each port is compared with `v4` at the **same** seed, spp and bounds. Each metric is averaged over the 27 scene/seed pairs at each spp. MAE and RMSE use decoded linear RGB; FLIP uses upstream `imgtool`. All 270 crops were finite.
+
+| Engine | MAE (16 → 256) | RMSE (16 → 256) | FLIP (16 → 256) |
+|---|---:|---:|---:|
+| `cs` | 0.06167 → 0.02447 | 0.16888 → 0.03884 | 0.10502 → 0.05768 |
+| `v4o` | 0.06220 → 0.02446 | 0.16440 → 0.03940 | 0.10513 → 0.05772 |
+| `c` | 0.11589 → 0.04053 | 0.27056 → 0.06622 | 0.17511 → 0.09106 |
+| `ll` | 0.13066 → 0.04493 | 0.29298 → 0.07331 | 0.18813 → 0.09869 |
+
+Mean RMSE decreased on all nine crops for all four ports. This does **not** establish unbiased convergence. At 256 spp, `ll` still showed mean relative luminance differences of −1.41% on `sportscar` and +11.41% on a dark region of `sanmiguel` (average of three per-seed percentages, using linear RGB weights 0.2126, 0.7152, 0.0722). Both differences were also present in the pre-update LL binary at seed 11. These local figures are not full-frame estimates.
+
+Crop centers `(x,y)`, with bounds `[x−48,x+48) × [y−48,y+48)`:
+`sportscar` (960,590), `ganesha` (720,720), `explosion` (650,900), `hair` (512,512), `bunny-cloud` (960,540), `disney-cloud` (640,360), `head` (480,297), `sssdragon` (683,512), `sanmiguel` (362,596).
 
 ## License
 

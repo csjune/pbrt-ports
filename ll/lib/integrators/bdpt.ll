@@ -144,6 +144,7 @@ declare float @pbrt_tri_sample_area(ptr, i32, %struct.Vec2f, ptr, ptr)
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 
+declare <4 x float> @pbrt_image_illuminant(ptr captures(none), %struct.Vec3f, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_rgb_poly4_illum_eval(<4 x float>, <4 x float>)
 declare %struct.Vec3f @pbrt_eval_texture_rgb(ptr, i32, %struct.Vec3f, %struct.Vec2f)
@@ -1164,7 +1165,7 @@ eval:
   %g = select i1 %g_p, float %g0, float 0.0
   %b = select i1 %b_p, float %b0, float 0.0
   %rgb = call %struct.Vec3f @pbrt_vec3_make(float %r, float %g, float %b)
-  %spec = call <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f %rgb, <4 x float> %lams)
+  %spec = call <4 x float> @pbrt_image_illuminant(ptr %img, %struct.Vec3f %rgb, <4 x float> %lams)
   %vs = call <4 x float> @splat4(float %scale)
   %res = fmul <4 x float> %spec, %vs
   ret <4 x float> %res

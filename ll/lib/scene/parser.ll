@@ -6110,7 +6110,6 @@ pr_read:
   %ok_pr = icmp ne i32 %prok, 0
   br i1 %ok_pr, label %pr_store, label %pr_fail
 pr_store:
-  call void @pbrt_image_convert_to_srgb(ptr %img_pr)
   %iid_pr = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_pr)
   %fov_pr = call float @pbrt_pl_get_float(ptr %pl, ptr @k_fov, float 45.0)
   %hfov_r = fmul float %fov_pr, 0x3F81DF46A0000000 ; * pi / 360
@@ -6217,7 +6216,7 @@ inf_read:
   %ok_i = icmp ne i32 %iok, 0
   br i1 %ok_i, label %store_img_inf, label %fail_img_inf
 store_img_inf:
-  call void @pbrt_image_convert_to_srgb(ptr %img_p)
+  ; Preserve source texels for the sampling distribution and RGBIlluminantSpectrum.
   %iid = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_p)
   store %struct.Vec3f %one, ptr %f2, align 4
   store ptr %img_p, ptr %f11, align 8

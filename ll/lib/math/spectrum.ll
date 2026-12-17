@@ -1612,6 +1612,22 @@ entry:
   ret ptr @g_cs_srgb
 }
 
+; Image IDs follow exr_detect_colorspace. Untagged images use sRGB.
+define dso_local ptr @pbrt_colorspace_for_image(i32 %id) nounwind memory(none) {
+entry:
+  switch i32 %id, label %srgb [ i32 2, label %p3
+                               i32 3, label %rec2020
+                               i32 4, label %aces ]
+p3:
+  ret ptr @g_cs_dcip3
+rec2020:
+  ret ptr @g_cs_rec2020
+aces:
+  ret ptr @g_cs_aces
+srgb:
+  ret ptr @g_cs_srgb
+}
+
 define dso_local ptr @pbrt_colorspace_get_named(ptr readonly captures(none) %name) nounwind memory(read) {
 entry:
   %e1 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_srgb)

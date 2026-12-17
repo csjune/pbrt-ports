@@ -1351,6 +1351,77 @@ entry:
   ret void
 }
 
+%struct.SquareMatrix3 = type { [9 x float] }
+%struct.RGBColorSpace = type {
+  %struct.Vec2f, %struct.Vec2f, %struct.Vec2f, %struct.Vec2f,
+  %struct.SquareMatrix3, %struct.SquareMatrix3, ptr, ptr
+}
+declare ptr @pbrt_colorspace_get_named(ptr captures(none)) nounwind memory(read)
+declare %struct.RGBSigmoidPoly @pbrt_rgb2spec_eval(ptr captures(none), %struct.Vec3f) nounwind memory(read)
+declare <4 x float> @pbrt_densely_sampled_eval4(ptr captures(none), <4 x float>) nounwind memory(read)
+@aces_name = private unnamed_addr constant [11 x i8] c"aces2065-1\00"
+@aces_env = private unnamed_addr constant [24 x i8] c"parity/aces_environment\00"
+
+; Non-neutral ACES2065-1 radiance needs both its own reconstruction
+; table and D60. A maximum of 0.5 fixes the spectrum scale at 1.
+define internal i1 @check_aces_env(i32 %size) nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  %lt = alloca %struct.PbrtLight, align 16
+  store %struct.PbrtLight zeroinitializer, ptr %lt, align 16
+  %rc = call i32 @lml_img_init(ptr %img, i32 %size, i32 %size, i32 3, i32 2, i32 0)
+  %allocated = icmp ne i32 %rc, 0
+  br i1 %allocated, label %init, label %fail
+fail:
+  ret i1 false
+init:
+  %csp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 5
+  store i32 4, ptr %csp, align 4
+  %rgb = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.25, float 0.125)
+  %pixels = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 6
+  %data = load ptr, ptr %pixels, align 8
+  %n = mul i32 %size, %size
+  br label %fill
+fill:
+  %i = phi i32 [ 0, %init ], [ %next, %fill ]
+  %p = getelementptr %struct.Vec3f, ptr %data, i32 %i
+  store %struct.Vec3f %rgb, ptr %p, align 4
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %fill, label %check
+check:
+  %xf = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 1
+  %sp = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 3
+  %ip = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 11
+  store i32 5, ptr %lt, align 4
+  call void @pbrt_xform_identity(ptr %xf)
+  store float 1.0, ptr %sp, align 4
+  store ptr %img, ptr %ip, align 8
+  call void @pbrt_light_preprocess(ptr %lt, ptr null, %struct.Bounds3f zeroinitializer)
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.25)
+  %lam = extractvalue %struct.SampledWavelengths %sw, 0
+  %cs = call ptr @pbrt_colorspace_get_named(ptr @aces_name)
+  %tp = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 7
+  %wp = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 6
+  %table = load ptr, ptr %tp, align 8
+  %white = load ptr, ptr %wp, align 8
+  %poly = call %struct.RGBSigmoidPoly @pbrt_rgb2spec_eval(ptr %table, %struct.Vec3f %rgb)
+  %raw = call <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly %poly, <4 x float> %lam)
+  %d60 = call <4 x float> @pbrt_densely_sampled_eval4(ptr %white, <4 x float> %lam)
+  %expected = fmul <4 x float> %raw, %d60
+  %s = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.125, float 0.25}, float 0.5, <4 x float> %lam, i32 0)
+  %wi = extractvalue %struct.LightLiSample %s, 1
+  %li = extractvalue %struct.LightLiSample %s, 0
+  %le = call <4 x float> @pbrt_light_le(ptr %lt, %struct.Vec3f %wi, <4 x float> %lam)
+  %eq_i = fcmp oeq <4 x float> %li, %expected
+  %eq_e = fcmp oeq <4 x float> %le, %expected
+  %both = and <4 x i1> %eq_i, %eq_e
+  %ok = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %both)
+  call void @pbrt_light_free(ptr %lt)
+  call void @lml_img_free(ptr %img)
+  ret i1 %ok
+}
+
 ; 4096 texels triggered the old Half packing. Left and right luminances
 ; are in a 1:2 ratio, with values that cannot be represented in Half.
 define internal void @test_fp_env() nounwind {
@@ -1593,6 +1664,11 @@ entry:
   call void @test_fix11_halton_dp_and_filtersamp()
   call void @test_fp_math()
   call void @test_fp_env()
+  %raw_env = call i1 @check_aces_env(i32 2)
+  %packed_env = call i1 @check_aces_env(i32 64)
+  %aces = and i1 %raw_env, %packed_env
+  %aces_ok = zext i1 %aces to i32
+  call void @lml_test_record(ptr @aces_env, i32 %aces_ok)
   call void @test_fp_geometry()
   ret void
 }

@@ -2516,6 +2516,20 @@ done:
 ; Light Evaluation (Le for Infinite lights, L for Area lights)
 ; ============================================================================
 
+declare ptr @pbrt_colorspace_for_image(i32) nounwind memory(none)
+declare <4 x float> @pbrt_illuminant_in_space(ptr captures(none), %struct.Vec3f, <4 x float>) nounwind memory(read)
+
+; Packed texels and the original image are in the same source gamut.
+; Reconstruct there, not after an RGB matrix conversion to sRGB.
+define dso_local <4 x float> @pbrt_image_illuminant(ptr captures(none) %img, %struct.Vec3f %rgb, <4 x float> %lams) nounwind memory(read) {
+entry:
+  %idp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 5
+  %id = load i32, ptr %idp, align 4
+  %cs = call ptr @pbrt_colorspace_for_image(i32 %id)
+  %spec = call <4 x float> @pbrt_illuminant_in_space(ptr %cs, %struct.Vec3f %rgb, <4 x float> %lams)
+  ret <4 x float> %spec
+}
+
 define internal <4 x float> @img_inf_le_uv(ptr captures(none) %img, float %scale, %struct.Vec2f %uv, <4 x float> %lams) nounwind memory(read) {
 entry:
   %wp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 0
@@ -2606,7 +2620,7 @@ got_rgb:
   %b_ok = and i1 %b_ok0, %b_ok1
   %b = select i1 %b_ok, float %b0, float 0.0
   %rgb = call %struct.Vec3f @pbrt_vec3_make(float %r, float %g, float %b)
-  %spec = call <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f %rgb, <4 x float> %lams)
+  %spec = call <4 x float> @pbrt_image_illuminant(ptr %img, %struct.Vec3f %rgb, <4 x float> %lams)
   %vs = call <4 x float> @splat4(float %scale)
   %res = fmul <4 x float> %spec, %vs
   ret <4 x float> %res
@@ -2697,7 +2711,7 @@ eval_pk_le:
   %g_le = extractelement <4 x float> %v4_le, i32 1
   %b_le = extractelement <4 x float> %v4_le, i32 2
   %rgb_le = call %struct.Vec3f @pbrt_vec3_make(float %r_le, float %g_le, float %b_le)
-  %spec_le = call <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f %rgb_le, <4 x float> %lams)
+  %spec_le = call <4 x float> @pbrt_image_illuminant(ptr %img, %struct.Vec3f %rgb_le, <4 x float> %lams)
   %vs_le = call <4 x float> @splat4(float %scale)
   %res_pk = fmul <4 x float> %spec_le, %vs_le
   ret <4 x float> %res_pk
@@ -3361,7 +3375,7 @@ si_ok:
   %has_rgb_pk = fcmp oge float %rx_pk, 0.0
   br i1 %has_rgb_pk, label %si_l_fast, label %si_l_slow
 si_l_fast:
-  %spec_if = call <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f %rgb_pk, <4 x float> %lams)
+  %spec_if = call <4 x float> @pbrt_image_illuminant(ptr %img_i, %struct.Vec3f %rgb_pk, <4 x float> %lams)
   %vsc_if = call <4 x float> @splat4(float %scale)
   %L_if = fmul <4 x float> %spec_if, %vsc_if
   br label %si_emit

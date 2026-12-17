@@ -232,7 +232,7 @@ entry:
   ret <4 x float> %spec
 }
 
-define dso_local <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %rgb_in, <4 x float> %lams) nounwind memory(read) {
+define internal <4 x float> @rgb_unbounded_in_space(ptr captures(none) %cs, %struct.Vec3f %rgb_in, <4 x float> %lams) nounwind memory(read) {
 entry:
   %r0 = extractvalue %struct.Vec3f %rgb_in, 0
   %g0 = extractvalue %struct.Vec3f %rgb_in, 1
@@ -255,21 +255,33 @@ lift:
   %gs = fmul float %g, %inv
   %bs = fmul float %b, %inv
   %rgb_n = call %struct.Vec3f @pbrt_vec3_make(float %rs, float %gs, float %bs)
-  %cs = call ptr @pbrt_colorspace_srgb()
   %tbl_p = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 7
   %tbl = load ptr, ptr %tbl_p, align 8
   %poly = call %struct.RGBSigmoidPoly @pbrt_rgb2spec_eval(ptr %tbl, %struct.Vec3f %rgb_n)
   %s0 = call <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly %poly, <4 x float> %lams)
-  %v0 = insertelement <4 x float> undef, float %sc, i32 0
-  %vsc = shufflevector <4 x float> %v0, <4 x float> undef, <4 x i32> zeroinitializer
+  %v0 = insertelement <4 x float> poison, float %sc, i32 0
+  %vsc = shufflevector <4 x float> %v0, <4 x float> poison, <4 x i32> zeroinitializer
   %res = fmul <4 x float> %s0, %vsc
   ret <4 x float> %res
 }
 
+define dso_local <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %rgb_in, <4 x float> %lams) nounwind memory(read) {
+entry:
+  %cs = call ptr @pbrt_colorspace_srgb()
+  %s = call <4 x float> @rgb_unbounded_in_space(ptr %cs, %struct.Vec3f %rgb_in, <4 x float> %lams)
+  ret <4 x float> %s
+}
+
 define dso_local <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f %rgb_in, <4 x float> %lams) nounwind memory(read) {
 entry:
-  %base = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %rgb_in, <4 x float> %lams)
   %cs = call ptr @pbrt_colorspace_srgb()
+  %s = call <4 x float> @pbrt_illuminant_in_space(ptr %cs, %struct.Vec3f %rgb_in, <4 x float> %lams)
+  ret <4 x float> %s
+}
+
+define dso_local <4 x float> @pbrt_illuminant_in_space(ptr captures(none) %cs, %struct.Vec3f %rgb_in, <4 x float> %lams) nounwind memory(read) {
+entry:
+  %base = call <4 x float> @rgb_unbounded_in_space(ptr %cs, %struct.Vec3f %rgb_in, <4 x float> %lams)
   %il_p = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 6
   %il = load ptr, ptr %il_p, align 8
   %vil = call <4 x float> @pbrt_densely_sampled_eval4(ptr %il, <4 x float> %lams)

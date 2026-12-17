@@ -132,6 +132,7 @@ declare float @llvm.fabs.f32(float)
 declare void @pbrt_colorspace_init_builtins()
 declare i16 @lml_f32_to_half(float)
 declare float @lml_half_to_f32(i16)
+declare float @pbrt_gamma(i32) memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare void @pbrt_xform_identity(ptr)
@@ -225,6 +226,7 @@ declare float @pbrt_render_path_film(ptr)
 @t_nvdb = private unnamed_addr constant [26 x i8] c"phase6/nanovdb_medium_dda\00", align 1
 @t_disp = private unnamed_addr constant [34 x i8] c"phase6/display_and_format_upgrade\00", align 1
 @t_e2e = private unnamed_addr constant [34 x i8] c"phase6/e2e_scene_parse_and_render\00", align 1
+@t_blp_error = private unnamed_addr constant [24 x i8] c"phase6/blp_error_bounds\00", align 1
 @t_hot_blp = private unnamed_addr constant [32 x i8] c"phase6/hot_blp_cwbvh8_alpha_mix\00", align 1
 
 @s_skin1 = private unnamed_addr constant [6 x i8] c"Skin1\00", align 1
@@ -1840,6 +1842,59 @@ entry:
 ; Test 11: 64B HotBLP CWBVH8 Leaf Path (Opaque, Alpha-Masked, Multi-Root Saddle, Mixed Generic Fallback)
 ; ============================================================================
 
+; Use the warped patch and saddle from the hot-leaf fixture below.
+define internal void @check_blp_error_bounds(ptr %bvh, ptr %warped, ptr %saddle) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
+  ; The center is at z=1/8. With |d|=2 the v4 t threshold is
+  ; gamma(30) * (z + 2 + 4), between 21/2^21 and 24/2^21.
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -2.0)
+  %near = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.12502002716064453125)
+  %far = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.12502288818359375)
+  %self = call i32 @pbrt_shape_intersect_p(ptr %warped, %struct.Vec3f %near, %struct.Vec3f %rd, float 1.0)
+  %shadow = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %near, %struct.Vec3f %rd, float 1.0)
+  %closest = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %near, %struct.Vec3f %rd, float 1.0, ptr %si)
+  %any = or i32 %shadow, %closest
+  %all = or i32 %any, %self
+  %miss = icmp eq i32 %all, 0
+  %blocker = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %far, %struct.Vec3f %rd, float 1.0)
+  %visible = icmp eq i32 %blocker, 1
+  %bounds = and i1 %miss, %visible
+
+  ; The position error is independent of the interpolation weights, even
+  ; where the positive and negative corner coordinates cancel at the center.
+  store %struct.SurfaceInteraction zeroinitializer, ptr %si, align 16
+  %hit = call i32 @pbrt_shape_intersect(ptr %warped, i32 0, %struct.Vec3f %far, %struct.Vec3f %rd, float 1.0, ptr %si)
+  %found = icmp eq i32 %hit, 1
+  %pep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
+  %pe = load %struct.Vec3f, ptr %pep, align 4
+  %x = extractvalue %struct.Vec3f %pe, 0
+  %z = extractvalue %struct.Vec3f %pe, 2
+  %g6 = call float @pbrt_gamma(i32 6)
+  %ex = fmul float %g6, 4.0
+  %ez = fmul float %g6, 0.5
+  %xok = fcmp oeq float %x, %ex
+  %zok = fcmp oeq float %z, %ez
+  %xyz = and i1 %xok, %zok
+  %offset = and i1 %found, %xyz
+
+  ; At x=10+u, y=v the saddle z=u+v-2uv has roots at t=2^-14 and
+  ; 0.5+2^-14. Only the second clears the translated patch's error bound.
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float 10.24993896484375, float 0.24993896484375, float 0.375)
+  %diag = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 0.0)
+  %root = call i32 @pbrt_shape_intersect(ptr %saddle, i32 4, %struct.Vec3f %ro, %struct.Vec3f %diag, float 1.0, ptr %si)
+  %kept = icmp eq i32 %root, 1
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %tp, align 4
+  %second = call i1 @p6_near(float %t, float 0.50006103515625, float 0.0000019073486328125)
+  %roots = and i1 %kept, %second
+  %warped_ok = and i1 %bounds, %offset
+  %ok = and i1 %warped_ok, %roots
+  %result = zext i1 %ok to i32
+  call void @lml_test_record(ptr @t_blp_error, i32 %result)
+  ret void
+}
+
 define internal void @t_p6_hot_blp() nounwind {
 entry:
   %bvh1 = alloca %struct.PbrtBVH, align 8
@@ -2179,6 +2234,7 @@ entry:
   call void @p6_check(i1 %k_m1)
   call void @p6_check(i1 %k_m2)
 
+  call void @check_blp_error_bounds(ptr %bvh1, ptr %sh1, ptr %s4_k)
   call void @pbrt_bvh_free(ptr %bvh1)
 
   ; --- Mixed-kind generic leaf fallback (coincident centroid (0,0,0): Sphere + Opaque BLP + Alpha=0 BLP) ---

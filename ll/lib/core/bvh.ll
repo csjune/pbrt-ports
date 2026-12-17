@@ -264,7 +264,7 @@ declare %struct.Bounds3f @pbrt_shape_bounds(ptr)
 declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare void @pbrt_blp_pack_hot(ptr, i32, i32, ptr)
-declare i32 @pbrt_blp_intersect_hot(ptr, %struct.Vec3f, %struct.Frame, float, float, ptr, ptr, ptr)
+declare i32 @pbrt_blp_intersect_hot(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Frame, float, float, ptr, ptr, ptr)
 declare void @pbrt_bilinear_fill_si(ptr, i32, %struct.Vec3f, float, float, float, ptr)
 declare ptr @pbrt_curve_resolve(ptr, i64, ptr)
 declare %struct.Bounds3f @pbrt_curve_bounds(ptr)
@@ -8163,7 +8163,7 @@ blp_loop:
   %bi64 = sext i32 %bi to i64
   %hbp = getelementptr %struct.HotBLP, ptr %hot_blps, i64 %bi64
   %btm = load float, ptr %hs_tmp_b, align 4
-  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Frame %fr_b, float %b_rl, float %btm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr_b, float %b_rl, float %btm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %got_bh = icmp sgt i32 %nh_b, 0
   br i1 %got_bh, label %blp_chk_alpha, label %blp_next
 
@@ -8456,7 +8456,7 @@ gb_run:
   %gb_rl = phi float [ %gbrl_i, %gb_init ], [ %gbrl0, %gb_load ]
   %gb_dir = phi %struct.Vec3f [ %gbdir_i, %gb_init ], [ %gbdir_l, %gb_load ]
   %gb_fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %gb_dir)
-  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Frame %gb_fr, float %gb_rl, float %gtm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %gb_fr, float %gb_rl, float %gtm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %gb_got = icmp sgt i32 %gb_nh, 0
   br i1 %gb_got, label %gb_aloop, label %gen_next
 
@@ -8672,7 +8672,7 @@ blp_loop:
 
   %bi64 = sext i32 %bi to i64
   %hbp = getelementptr %struct.HotBLP, ptr %hot_blps, i64 %bi64
-  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Frame %fr_b, float %b_rl, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr_b, float %b_rl, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %got_bh = icmp sgt i32 %nh_b, 0
   br i1 %got_bh, label %blp_chk_alpha, label %blp_cont
 
@@ -8887,7 +8887,7 @@ gb_run:
   %gb_rl = phi float [ %gbrl_i, %gb_init ], [ %gbrl0, %gb_load ]
   %gb_dir = phi %struct.Vec3f [ %gbdir_i, %gb_init ], [ %gbdir_l, %gb_load ]
   %gb_fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %gb_dir)
-  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Frame %gb_fr, float %gb_rl, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %gb_fr, float %gb_rl, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %gb_got = icmp sgt i32 %gb_nh, 0
   br i1 %gb_got, label %gb_aloop, label %gen_cont
 

@@ -99,7 +99,6 @@ declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare double @llvm.sqrt.f64(double)
 declare double @llvm.fabs.f64(double)
-declare double @llvm.maxnum.f64(double, double)
 declare i1 @llvm.expect.i1(i1, i1)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
@@ -288,9 +287,32 @@ entry:
   ret void
 }
 
+define internal %struct.Vec3f @blp_abs(%struct.Vec3f %p) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %p, 0
+  %y = extractvalue %struct.Vec3f %p, 1
+  %z = extractvalue %struct.Vec3f %p, 2
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %v = call %struct.Vec3f @pbrt_vec3_make(float %ax, float %ay, float %az)
+  ret %struct.Vec3f %v
+}
+
+define internal float @blp_max_abs(%struct.Vec3f %p) nounwind memory(none) alwaysinline {
+entry:
+  %a = call %struct.Vec3f @blp_abs(%struct.Vec3f %p)
+  %x = extractvalue %struct.Vec3f %a, 0
+  %y = extractvalue %struct.Vec3f %a, 1
+  %z = extractvalue %struct.Vec3f %a, 2
+  %xy = call float @llvm.maxnum.f32(float %x, float %y)
+  %xyz = call float @llvm.maxnum.f32(float %xy, float %z)
+  ret float %xyz
+}
+
 ; Core analytic ray-bilinear-patch intersection using prebuilt ray-aligned Frame:
 ; Returns 0, 1, or 2 valid hits sorted in ascending t into out_t2[0..1], out_u2[0..1], out_v2[0..1].
-define internal i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00w, %struct.Vec3f %p10w, %struct.Vec3f %p01w, %struct.Vec3f %p11w, %struct.Vec3f %ro, %struct.Frame %fr, float %rd_len, float %tmax, ptr writeonly captures(none) %out_t2, ptr writeonly captures(none) %out_u2, ptr writeonly captures(none) %out_v2) nounwind memory(argmem: write) {
+define internal i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00w, %struct.Vec3f %p10w, %struct.Vec3f %p01w, %struct.Vec3f %p11w, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr writeonly captures(none) %out_t2, ptr writeonly captures(none) %out_u2, ptr writeonly captures(none) %out_v2) nounwind memory(argmem: write) {
 entry:
   ; Project (p - ro) into ray-aligned local frame (ray is +z axis from origin)
   %d00 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p00w, %struct.Vec3f %ro)
@@ -399,8 +421,24 @@ test_roots:
   %tmax_d = fpext float %tmax to double
   %rdl_d = fpext float %rd_len to double
   %tmax_w = fmul double %tmax_d, %rdl_d
-  %g3_f = call float @pbrt_gamma(i32 3)
-  %g3_d = fpext float %g3_f to double
+  ; v4 IntersectBilinearPatch: a depth-only bound vanishes near the
+  ; surface. Use the original ray and corners, before frame projection.
+  %mo = call float @blp_max_abs(%struct.Vec3f %ro)
+  %md = call float @blp_max_abs(%struct.Vec3f %rd)
+  %m00 = call float @blp_max_abs(%struct.Vec3f %p00w)
+  %m10 = call float @blp_max_abs(%struct.Vec3f %p10w)
+  %m01 = call float @blp_max_abs(%struct.Vec3f %p01w)
+  %m11 = call float @blp_max_abs(%struct.Vec3f %p11w)
+  %mray = fadd float %mo, %md
+  %e0 = fadd float %mray, %m00
+  %e1 = fadd float %e0, %m10
+  %e2 = fadd float %e1, %m01
+  %e3 = fadd float %e2, %m11
+  %g30 = call float @pbrt_gamma(i32 30)
+  %eps = fmul float %g30, %e3
+  ; As with tMax, compare both roots in projected distance (t * |rd|).
+  %eps_d = fpext float %eps to double
+  %tmin_w = fmul double %eps_d, %rdl_d
   br label %r_loop
 
 r_loop:
@@ -478,13 +516,7 @@ comp_t:
   %tz0 = fmul double %omv, %pz0
   %tz1 = fmul double %vc, %pz1
   %tw = fadd double %tz0, %tz1
-  %apz0 = call double @llvm.fabs.f64(double %pz0)
-  %apz1 = call double @llvm.fabs.f64(double %pz1)
-  %mpz = call double @llvm.maxnum.f64(double %apz0, double %apz1)
-  %deltaT = fmul double %g3_d, %mpz
-  %t_pos0 = fcmp ogt double %tw, 0.0
-  %t_pos1 = fcmp ogt double %tw, %deltaT
-  %t_pos = and i1 %t_pos0, %t_pos1
+  %t_pos = fcmp ogt double %tw, %tmin_w
   %t_lt = fcmp olt double %tw, %tmax_w
   %t_ok = and i1 %t_pos, %t_lt
   br i1 %t_ok, label %upd_hit, label %r_next
@@ -562,7 +594,7 @@ miss:
 
 ; Direct 1-cache-line %struct.HotBLP intersection using prebuilt ray-aligned Frame:
 ; Returns 0, 1, or 2 sorted hits into out_t2[0..1], out_u2[0..1], out_v2[0..1].
-define dso_local i32 @pbrt_blp_intersect_hot(ptr readonly captures(none) %hbp, %struct.Vec3f %ro, %struct.Frame %fr, float %rd_len, float %tmax, ptr writeonly captures(none) %out_t2, ptr writeonly captures(none) %out_u2, ptr writeonly captures(none) %out_v2) nounwind memory(argmem: readwrite) {
+define dso_local i32 @pbrt_blp_intersect_hot(ptr captures(none) %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr writeonly captures(none) %out_t2, ptr writeonly captures(none) %out_u2, ptr writeonly captures(none) %out_v2) nounwind memory(argmem: readwrite) {
 entry:
   %h0 = getelementptr %struct.HotBLP, ptr %hbp, i64 0, i32 0
   %h1 = getelementptr %struct.HotBLP, ptr %hbp, i64 0, i32 1
@@ -572,7 +604,7 @@ entry:
   %p10 = load %struct.Vec3f, ptr %h1, align 4
   %p01 = load %struct.Vec3f, ptr %h2, align 4
   %p11 = load %struct.Vec3f, ptr %h3, align 4
-  %nh = call i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Frame %fr, float %rd_len, float %tmax, ptr %out_t2, ptr %out_u2, ptr %out_v2)
+  %nh = call i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr %out_t2, ptr %out_u2, ptr %out_v2)
   ret i32 %nh
 }
 
@@ -607,7 +639,7 @@ proj:
   %p01w = load %struct.Vec3f, ptr %f1, align 4
   %p10w = load %struct.Vec3f, ptr %f2, align 4
   %p11w = load %struct.Vec3f, ptr %f3, align 4
-  %nh = call i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00w, %struct.Vec3f %p10w, %struct.Vec3f %p01w, %struct.Vec3f %p11w, %struct.Vec3f %ro, %struct.Frame %fr, float %rd_len, float %tmax, ptr %t2, ptr %u2, ptr %v2)
+  %nh = call i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00w, %struct.Vec3f %p10w, %struct.Vec3f %p01w, %struct.Vec3f %p11w, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr %t2, ptr %u2, ptr %v2)
   %hit = icmp sgt i32 %nh, 0
   br i1 %hit, label %ret_hit, label %miss
 
@@ -730,63 +762,17 @@ def_uv:
 
 store_si:
   %uv_fin = phi %struct.Vec2f [ %uvi, %interp_uv ], [ %uvd, %def_uv ]
-  ; Conservative pError = gamma(7) * sum(|w_ij * p_ij|) so p_hit=(0,0,0) still has valid offset
-  %omu_e = fsub float 1.0, %u
-  %omv_e = fsub float 1.0, %v
-  %w00_e = fmul float %omu_e, %omv_e
-  %w01_e = fmul float %omu_e, %v
-  %w10_e = fmul float %u, %omv_e
-  %w11_e = fmul float %u, %v
-  %p00x = extractvalue %struct.Vec3f %p00, 0
-  %p00y = extractvalue %struct.Vec3f %p00, 1
-  %p00z = extractvalue %struct.Vec3f %p00, 2
-  %p01x = extractvalue %struct.Vec3f %p01, 0
-  %p01y = extractvalue %struct.Vec3f %p01, 1
-  %p01z = extractvalue %struct.Vec3f %p01, 2
-  %p10x = extractvalue %struct.Vec3f %p10, 0
-  %p10y = extractvalue %struct.Vec3f %p10, 1
-  %p10z = extractvalue %struct.Vec3f %p10, 2
-  %p11x = extractvalue %struct.Vec3f %p11, 0
-  %p11y = extractvalue %struct.Vec3f %p11, 1
-  %p11z = extractvalue %struct.Vec3f %p11, 2
-  %t00x = fmul float %w00_e, %p00x
-  %t01x = fmul float %w01_e, %p01x
-  %t10x = fmul float %w10_e, %p10x
-  %t11x = fmul float %w11_e, %p11x
-  %a00x = call float @llvm.fabs.f32(float %t00x)
-  %a01x = call float @llvm.fabs.f32(float %t01x)
-  %a10x = call float @llvm.fabs.f32(float %t10x)
-  %a11x = call float @llvm.fabs.f32(float %t11x)
-  %sx0 = fadd float %a00x, %a01x
-  %sx1 = fadd float %a10x, %a11x
-  %apx = fadd float %sx0, %sx1
-  %t00y = fmul float %w00_e, %p00y
-  %t01y = fmul float %w01_e, %p01y
-  %t10y = fmul float %w10_e, %p10y
-  %t11y = fmul float %w11_e, %p11y
-  %a00y = call float @llvm.fabs.f32(float %t00y)
-  %a01y = call float @llvm.fabs.f32(float %t01y)
-  %a10y = call float @llvm.fabs.f32(float %t10y)
-  %a11y = call float @llvm.fabs.f32(float %t11y)
-  %sy0 = fadd float %a00y, %a01y
-  %sy1 = fadd float %a10y, %a11y
-  %apy = fadd float %sy0, %sy1
-  %t00z = fmul float %w00_e, %p00z
-  %t01z = fmul float %w01_e, %p01z
-  %t10z = fmul float %w10_e, %p10z
-  %t11z = fmul float %w11_e, %p11z
-  %a00z = call float @llvm.fabs.f32(float %t00z)
-  %a01z = call float @llvm.fabs.f32(float %t01z)
-  %a10z = call float @llvm.fabs.f32(float %t10z)
-  %a11z = call float @llvm.fabs.f32(float %t11z)
-  %sz0 = fadd float %a00z, %a01z
-  %sz1 = fadd float %a10z, %a11z
-  %apz = fadd float %sz0, %sz1
-  %g7 = call float @pbrt_gamma(i32 7)
-  %ex = fmul float %g7, %apx
-  %ey = fmul float %g7, %apy
-  %ez = fmul float %g7, %apz
-  %pe = call %struct.Vec3f @pbrt_vec3_make(float %ex, float %ey, float %ez)
+  ; v4 InteractionFromIntersection bounds the error with all four
+  ; absolute corner positions, not their weighted contributions.
+  %a00 = call %struct.Vec3f @blp_abs(%struct.Vec3f %p00)
+  %a01 = call %struct.Vec3f @blp_abs(%struct.Vec3f %p01)
+  %a10 = call %struct.Vec3f @blp_abs(%struct.Vec3f %p10)
+  %a11 = call %struct.Vec3f @blp_abs(%struct.Vec3f %p11)
+  %sum0 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %a00, %struct.Vec3f %a01)
+  %sum1 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %sum0, %struct.Vec3f %a10)
+  %sum2 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %sum1, %struct.Vec3f %a11)
+  %g6 = call float @pbrt_gamma(i32 6)
+  %pe = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum2, float %g6)
   %wo0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
   %wo = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wo0)
 

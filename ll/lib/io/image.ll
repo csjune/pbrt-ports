@@ -3,6 +3,7 @@
 
 %struct.Vec3f = type { float, float, float }
 %struct.LmlImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.LmlMIPMap = type { i32, i32, i32, float, ptr }
 %struct.SrgbConvCtx = type { ptr, ptr, i64, i64, i32 }
 
 ; Core / FS / Thread
@@ -47,6 +48,7 @@ declare void @lml_imgproc_set_parallel_hooks(ptr, ptr)
 declare float @lml_aces_film(float)
 declare float @lml_img_bilerp_channel(ptr captures(none), float, float, i32, i32) nounwind memory(read)
 declare { float, float, float } @lml_img_bilerp_rgb(ptr captures(none), float, float, i32) nounwind memory(read)
+declare i32 @lml_img_convert_format(ptr, i32, i32, ptr)
 declare i32 @lml_mipmap_init(ptr, ptr, i32, i32, float)
 declare void @lml_mipmap_free(ptr)
 declare { float, float, float } @lml_mipmap_lookup_rgb(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
@@ -634,9 +636,62 @@ fail:
 
 define dso_local i32 @pbrt_mipmap_init(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso) nounwind {
 entry:
+  %linear = alloca %struct.LmlImage, align 8
+  %encoded = alloca %struct.LmlImage, align 8
   call void @pbrt_ensure_io_hooks()
+  %no_src = icmp eq ptr %src, null
+  %no_dst = icmp eq ptr %mm, null
+  %missing = or i1 %no_src, %no_dst
+  br i1 %missing, label %direct, label %format
+format:
+  %fp = getelementptr %struct.LmlImage, ptr %src, i64 0, i32 3
+  %fmt = load i32, ptr %fp, align 4
+  %u8 = icmp eq i32 %fmt, 0
+  br i1 %u8, label %decode, label %direct
+direct:
+  ; The library already builds Half and Float pyramids in linear FP32.
   %r = call i32 @lml_mipmap_init(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso)
   ret i32 %r
+
+decode:
+  ; As in Image::GeneratePyramid, no rounded texel may feed the next
+  ; reduction. Force the FP32 path, then encode only the finished levels.
+  store %struct.LmlMIPMap zeroinitializer, ptr %mm, align 8
+  %decoded = call i32 @lml_img_convert_format(ptr %src, i32 2, i32 0, ptr %linear)
+  %valid = icmp ne i32 %decoded, 0
+  br i1 %valid, label %build, label %fail
+build:
+  %built = call i32 @lml_mipmap_init(ptr %mm, ptr %linear, i32 %wrap, i32 %filter_mode, float %max_aniso)
+  call void @lml_img_free(ptr %linear)
+  %ok = icmp ne i32 %built, 0
+  br i1 %ok, label %levels, label %fail
+levels:
+  %ep = getelementptr %struct.LmlImage, ptr %src, i64 0, i32 4
+  %enc = load i32, ptr %ep, align 4
+  %count = load i32, ptr %mm, align 4
+  %lp = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 4
+  %images = load ptr, ptr %lp, align 8
+  br label %encode
+encode:
+  %i = phi i32 [ 0, %levels ], [ %next, %replace ]
+  %level = getelementptr %struct.LmlImage, ptr %images, i32 %i
+  %converted = call i32 @lml_img_convert_format(ptr %level, i32 0, i32 %enc, ptr %encoded)
+  %success = icmp ne i32 %converted, 0
+  br i1 %success, label %replace, label %cleanup
+replace:
+  call void @lml_img_free(ptr %level)
+  %image = load %struct.LmlImage, ptr %encoded, align 8
+  store %struct.LmlImage %image, ptr %level, align 8
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %count
+  br i1 %more, label %encode, label %done
+done:
+  ret i32 1
+cleanup:
+  call void @lml_mipmap_free(ptr %mm)
+  br label %fail
+fail:
+  ret i32 0
 }
 
 define dso_local void @pbrt_mipmap_free(ptr %mm) nounwind alwaysinline {

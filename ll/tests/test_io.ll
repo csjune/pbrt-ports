@@ -426,6 +426,59 @@ done:
 ; ============================================================================
 ; 5. MIPMap Pyramid & Trilinear Lookup
 ; ============================================================================
+@n_u8_mip = private unnamed_addr constant [24 x i8] c"io/mipmap_u8_reductions\00", align 1
+
+; The two left 2x2 blocks average half a code each. Rounding those
+; before the final average gives code 1 instead of round(1/4) = 0.
+@u8_codes = private constant [16 x i8] c"\01\01\00\00\00\00\00\00\01\01\00\00\00\00\00\00"
+@u8_image = private constant %struct.PbrtImage { i32 4, i32 4, i32 1, i32 0, i32 0, i32 1, ptr @u8_codes, i64 16 }
+; Average black and white in linear light, but never gamma-correct alpha.
+@rgba_codes = private constant [8 x i8] c"\FF\FF\FF\FF\00\00\00\00"
+@rgba_image = private constant %struct.PbrtImage { i32 2, i32 1, i32 4, i32 0, i32 1, i32 1, ptr @rgba_codes, i64 8 }
+
+define internal void @t_u8_mipmap() nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 8
+  call void @io_begin(ptr @n_u8_mip)
+  %ok = call i32 @pbrt_mipmap_init(ptr %mm, ptr @u8_image, i32 2, i32 2, float 8.0)
+  %built = icmp ne i32 %ok, 0
+  call void @io_check(i1 %built)
+  br i1 %built, label %linear, label %done
+linear:
+  %lp = getelementptr %struct.PbrtMIPMap, ptr %mm, i64 0, i32 4
+  %levels = load ptr, ptr %lp, align 8
+  %mid = getelementptr %struct.PbrtImage, ptr %levels, i64 1
+  %m = call float @lml_img_get_channel(ptr %mid, i32 0, i32 0, i32 0, i32 1)
+  %one = fdiv float 1.0, 255.0
+  %rounds_up = fcmp oeq float %m, %one
+  call void @io_check(i1 %rounds_up)
+  %top = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float 0.5, float 0.5, float 1.0, float 0.0, float 0.0, float 1.0)
+  %r = extractvalue %struct.Vec3f %top, 0
+  %rounds_down = fcmp oeq float %r, 0.0
+  call void @io_check(i1 %rounds_down)
+  call void @pbrt_mipmap_free(ptr %mm)
+  %ok2 = call i32 @pbrt_mipmap_init(ptr %mm, ptr @rgba_image, i32 1, i32 2, float 8.0)
+  %built2 = icmp ne i32 %ok2, 0
+  call void @io_check(i1 %built2)
+  br i1 %built2, label %srgb, label %done
+srgb:
+  %rgba = load ptr, ptr %lp, align 8
+  %last = getelementptr %struct.PbrtImage, ptr %rgba, i64 1
+  %rgb = call float @lml_img_get_channel(ptr %last, i32 0, i32 0, i32 0, i32 1)
+  %a = call float @lml_img_get_channel(ptr %last, i32 0, i32 0, i32 3, i32 1)
+  ; sRGB(0.5) rounds to 188, linear(0.5) to 128.
+  %rgb_ok = call i1 @near_f(float %rgb, float 0x3FE017A560000000, float 0x3F1A36E2E0000000)
+  %expected_a = fdiv float 128.0, 255.0
+  %a_ok = fcmp oeq float %a, %expected_a
+  call void @io_check(i1 %rgb_ok)
+  call void @io_check(i1 %a_ok)
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
 define internal void @t_mipmap() nounwind {
 entry:
   %src = alloca %struct.PbrtImage, align 8
@@ -951,6 +1004,7 @@ entry:
   call void @t_exr()
   call void @t_pfm_qoi_hdr()
   call void @t_mipmap()
+  call void @t_u8_mipmap()
   call void @t_ply()
   call void @t_io_mipmap_and_fs_regressions()
   call void @t_io_exr_2ch_and_codec_regressions()

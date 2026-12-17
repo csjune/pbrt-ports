@@ -1549,6 +1549,79 @@ fail:
   ret i1 false
 }
 
+declare float @llvm.sqrt.f32(float)
+@ns_test = private unnamed_addr constant [29 x i8] c"parity/vertex_normal_weights\00"
+@ns_ply_path = private unnamed_addr constant [22 x i8] c"/tmp/pbrt-normals.ply\00"
+@ns_scene_path = private unnamed_addr constant [23 x i8] c"/tmp/pbrt-normals.pbrt\00"
+@ns_ply = private unnamed_addr constant [253 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 3\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aproperty float nx\0Aproperty float ny\0Aproperty float nz\0Aelement face 1\0Aproperty list uchar int vertex_indices\0Aend_header\0A0 0 0 0 0 2\0A1 0 0 1 0 0\0A0 1 0 1 0 0\0A3 0 1 2\0A\00"
+@ns_scene = private unnamed_addr constant [564 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0ATranslate 2 0 0\0AScale 2 1 1\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0ATranslate 2 0 0\0AShape \22trianglemesh\22 \22point3 P\22 [0 0 0 1 0 0 0 1 0] \22normal N\22 [0 0 2 1 0 0 1 0 0] \22integer indices\22 [0 1 2]\0ATranslate 2 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0 1 0 0 0 1 0 1 1 0] \22normal N\22 [0 0 2 1 0 0 0 0 2 1 0 0] \22integer indices\22 [0 1 2 3]\0ATranslate 2 0 0\0AAreaLightSource \22diffuse\22\0AShape \22plymesh\22 \22string filename\22 \22pbrt-normals.ply\22\0A\00"
+
+; After Scale(2,1,1), half of the weight is on (0,0,2) and half
+; on (0.5,0,0). Normalize only their sum: ns = (1,0,4)/sqrt(17).
+; Without the scale, the expected z:x ratio is 2:1 instead.
+define internal i1 @check_normal_weights(ptr %bvh, float %x, float %ratio) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float %x, float 0.25, float 1.0)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 2.0, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  br i1 %found, label %check, label %fail
+check:
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %nx = extractvalue %struct.Vec3f %n, 0
+  %nz = extractvalue %struct.Vec3f %n, 2
+  %square = fmul float %ratio, %ratio
+  %len2 = fadd float %square, 1.0
+  %root = call float @llvm.sqrt.f32(float %len2)
+  %rx = fdiv float 1.0, %root
+  %rz = fdiv float %ratio, %root
+  %xok = call i1 @approx_f(float %nx, float %rx, float 0x3EB0C6F7A0000000)
+  %zok = call i1 @approx_f(float %nz, float %rz, float 0x3EB0C6F7A0000000)
+  %ok = and i1 %xok, %zok
+  ret i1 %ok
+fail:
+  ret i1 false
+}
+
+define internal void @test_normal_weights() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @pbrt_scene_init(ptr %sc)
+  %w0 = call i32 @pbrt_write_entire_file(ptr @ns_ply_path, ptr @ns_ply, i64 252)
+  %w1 = call i32 @pbrt_write_entire_file(ptr @ns_scene_path, ptr @ns_scene, i64 563)
+  %rc = call i32 @pbrt_parse_scene_file(ptr @ns_scene_path, ptr %sc)
+  %w = and i32 %w0, %w1
+  %r = and i32 %w, %rc
+  %parsed = icmp ne i32 %r, 0
+  br i1 %parsed, label %finalize, label %end
+finalize:
+  %fin = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %fin, 0
+  br i1 %ready, label %check, label %end
+check:
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %identity = call i1 @check_normal_weights(ptr %bvh, float 0.25, float 2.0)
+  %deferred = call i1 @check_normal_weights(ptr %bvh, float 2.5, float 4.0)
+  %tri = call i1 @check_normal_weights(ptr %bvh, float 6.5, float 4.0)
+  %blp = call i1 @check_normal_weights(ptr %bvh, float 11.0, float 4.0)
+  %emitter = call i1 @check_normal_weights(ptr %bvh, float 14.5, float 4.0)
+  %both = and i1 %identity, %deferred
+  %ply = and i1 %both, %emitter
+  %inline = and i1 %tri, %blp
+  %all = and i1 %ply, %inline
+  br label %end
+end:
+  %ok = phi i1 [ false, %entry ], [ false, %finalize ], [ %all, %check ]
+  %pass = zext i1 %ok to i32
+  call void @lml_test_record(ptr @ns_test, i32 %pass)
+  call void @pbrt_scene_free(ptr %sc)
+  %rm0 = call i32 @lml_fs_remove(ptr @ns_scene_path)
+  %rm1 = call i32 @lml_fs_remove(ptr @ns_ply_path)
+  ret void
+}
+
 define internal void @test_fp_geometry() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
@@ -1669,6 +1742,7 @@ entry:
   %aces = and i1 %raw_env, %packed_env
   %aces_ok = zext i1 %aces to i32
   call void @lml_test_record(ptr @aces_env, i32 %aces_ok)
+  call void @test_normal_weights()
   call void @test_fp_geometry()
   ret void
 }

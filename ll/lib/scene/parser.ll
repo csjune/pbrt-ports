@@ -1473,38 +1473,8 @@ xf_hoist:
   %oid = or <4 x i1> %o01, %o23
   %mid_b = bitcast <4 x i1> %oid to i4
   %is_id = icmp eq i4 %mid_b, 0
-  br i1 %is_id, label %xf_id_chk, label %xf_chk_aff
-
-xf_id_chk:
-  br i1 %has_pN, label %xf_id_n_loop, label %commit_chk_neg
-
-xf_id_n_loop:
-  %ini = phi i64 [ 0, %xf_id_chk ], [ %ini1, %xf_id_n_next ]
-  %inp = getelementptr inbounds %struct.Vec3f, ptr %pN_buf, i64 %ini
-  %in0 = load %struct.Vec3f, ptr %inp, align 4
-  %inx = extractvalue %struct.Vec3f %in0, 0
-  %iny = extractvalue %struct.Vec3f %in0, 1
-  %inz = extractvalue %struct.Vec3f %in0, 2
-  %inx2 = fmul contract nsz float %inx, %inx
-  %inxy2 = call float @llvm.fmuladd.f32(float %iny, float %iny, float %inx2)
-  %inl2 = call float @llvm.fmuladd.f32(float %inz, float %inz, float %inxy2)
-  %inpos = fcmp ogt float %inl2, 0.0
-  br i1 %inpos, label %xf_id_n_norm, label %xf_id_n_next
-xf_id_n_norm:
-  %inl = call float @llvm.sqrt.f32(float %inl2)
-  %ininv = fdiv contract nsz float 1.0, %inl
-  %inx1 = fmul contract nsz float %inx, %ininv
-  %iny1 = fmul contract nsz float %iny, %ininv
-  %inz1 = fmul contract nsz float %inz, %ininv
-  %inr0 = insertvalue %struct.Vec3f undef, float %inx1, 0
-  %inr1 = insertvalue %struct.Vec3f %inr0, float %iny1, 1
-  %inr2 = insertvalue %struct.Vec3f %inr1, float %inz1, 2
-  store %struct.Vec3f %inr2, ptr %inp, align 4
-  br label %xf_id_n_next
-xf_id_n_next:
-  %ini1 = add nuw nsw i64 %ini, 1
-  %inmore = icmp slt i64 %ini1, %pnv64
-  br i1 %inmore, label %xf_id_n_loop, label %commit_chk_neg
+  ; Identity transforms preserve positions and the original normal weights.
+  br i1 %is_id, label %commit_chk_neg, label %xf_chk_aff
 
 xf_chk_aff:
   %m3_b = bitcast <4 x i1> %ne3 to i4
@@ -1562,7 +1532,7 @@ xf_prep_pn:
   br label %xf_loop_pn
 
 xf_loop_pn:
-  %pni = phi i64 [ 0, %xf_prep_pn ], [ %pni1, %xf_pn_next ]
+  %pni = phi i64 [ 0, %xf_prep_pn ], [ %pni1, %xf_loop_pn ]
   %pnpp = getelementptr inbounds %struct.Vec3f, ptr %pP_buf, i64 %pni
   %pnp0 = load %struct.Vec3f, ptr %pnpp, align 4
   %pnpx = extractvalue %struct.Vec3f %pnp0, 0
@@ -1602,26 +1572,12 @@ xf_loop_pn:
   %nnx0 = extractelement <4 x float> %nnw2, i32 0
   %nny0 = extractelement <4 x float> %nnw2, i32 1
   %nnz0 = extractelement <4 x float> %nnw2, i32 2
-  %nnx2 = fmul contract nsz float %nnx0, %nnx0
-  %nnxy2 = call float @llvm.fmuladd.f32(float %nny0, float %nny0, float %nnx2)
-  %nnl2 = call float @llvm.fmuladd.f32(float %nnz0, float %nnz0, float %nnxy2)
-  %nnpos = fcmp ogt float %nnl2, 0.0
-  br i1 %nnpos, label %xf_pn_norm, label %xf_pn_st0
-xf_pn_norm:
-  %nnl = call float @llvm.sqrt.f32(float %nnl2)
-  %nninv = fdiv contract nsz float 1.0, %nnl
-  %nnx1 = fmul contract nsz float %nnx0, %nninv
-  %nny1 = fmul contract nsz float %nny0, %nninv
-  %nnz1 = fmul contract nsz float %nnz0, %nninv
-  %nnr0 = insertvalue %struct.Vec3f undef, float %nnx1, 0
-  %nnr1 = insertvalue %struct.Vec3f %nnr0, float %nny1, 1
-  %nnr2 = insertvalue %struct.Vec3f %nnr1, float %nnz1, 2
+  ; v4 preserves inverse-transpose normal lengths as interpolation weights.
+  ; Normalize the interpolated normal at the hit, not individual vertices.
+  %nnr0 = insertvalue %struct.Vec3f poison, float %nnx0, 0
+  %nnr1 = insertvalue %struct.Vec3f %nnr0, float %nny0, 1
+  %nnr2 = insertvalue %struct.Vec3f %nnr1, float %nnz0, 2
   store %struct.Vec3f %nnr2, ptr %pnnp, align 4
-  br label %xf_pn_next
-xf_pn_st0:
-  store %struct.Vec3f zeroinitializer, ptr %pnnp, align 4
-  br label %xf_pn_next
-xf_pn_next:
   %pni1 = add nuw nsw i64 %pni, 1
   %pnmore = icmp slt i64 %pni1, %pnv64
   br i1 %pnmore, label %xf_loop_pn, label %commit_chk_neg
@@ -1637,8 +1593,7 @@ v_loop:
 v_norm:
   %pn_p = getelementptr inbounds %struct.Vec3f, ptr %pN_buf, i64 %vi64
   %pn0 = load %struct.Vec3f, ptr %pn_p, align 4
-  %pnw0_v = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %pn0)
-  %pnw = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pnw0_v)
+  %pnw = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %pn0)
   store %struct.Vec3f %pnw, ptr %pn_p, align 4
   br label %v_next
 v_next:
@@ -4562,14 +4517,10 @@ bl_set_n:
   %n10_l = load %struct.Vec3f, ptr %n10_p, align 4
   %n01_l = load %struct.Vec3f, ptr %n01_p, align 4
   %n11_l = load %struct.Vec3f, ptr %n11_p, align 4
-  %n00_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n00_l)
-  %n01_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n01_l)
-  %n10_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n10_l)
-  %n11_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n11_l)
-  %n00_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n00_0)
-  %n01_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n01_0)
-  %n10_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n10_0)
-  %n11_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n11_0)
+  %n00_w = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n00_l)
+  %n01_w = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n01_l)
+  %n10_w = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n10_l)
+  %n11_w = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n11_l)
   %bd4 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 4
   %bd5 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 5
   %bd6 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 6
@@ -4746,8 +4697,7 @@ ply_v_loop:
 ply_vn:
   %pn_p = getelementptr %struct.Vec3f, ptr %pN_buf, i64 %pi64
   %pn0 = load %struct.Vec3f, ptr %pn_p, align 4
-  %pnw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm_m, %struct.Vec3f %pn0)
-  %pnw1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pnw0)
+  %pnw1 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm_m, %struct.Vec3f %pn0)
   %pnw_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %pnw1)
   %ply_neg_n = icmp ne i32 %rev, 0
   %pnw = select i1 %ply_neg_n, %struct.Vec3f %pnw_neg, %struct.Vec3f %pnw1
@@ -4920,8 +4870,7 @@ vn_loop:
   %ny = load float, ptr %nyp, align 4
   %nz = load float, ptr %nzp, align 4
   %nloc = call %struct.Vec3f @pbrt_vec3_make(float %nx, float %ny, float %nz)
-  %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %nloc)
-  %nw1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nw0)
+  %nw1 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %nloc)
   %nw_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %nw1)
   %tm_neg_n = icmp ne i32 %rev, 0
   %nw = select i1 %tm_neg_n, %struct.Vec3f %nw_neg, %struct.Vec3f %nw1

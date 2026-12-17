@@ -9,6 +9,16 @@ namespace Pbrt.Tests;
 public class RGBColorSpaceTests
 {
     [Fact]
+    public void NeutralSampleMatchesScalarSigmoid()
+    {
+        var polynomial = RGBColorSpace.sRGB.ToRGBCoeffs(new RGB(.25f, .25f, .25f));
+        var lambda = SampledWavelengths.SampleUniform(.25f);
+        var sample = polynomial.Sample(lambda);
+        for (int i = 0; i < 4; ++i)
+            Assert.Equal(polynomial.Evaluate(lambda[i]), sample[i]);
+    }
+
+    [Fact]
     public void RGBXYZ()
     {
         foreach (RGBColorSpace cs in (RGBColorSpace[])[RGBColorSpace.ACES2065_1, RGBColorSpace.Rec2020, RGBColorSpace.sRGB])

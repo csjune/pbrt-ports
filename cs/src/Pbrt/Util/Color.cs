@@ -12,7 +12,6 @@ using System.Buffers.Binary;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.X86;
 
 namespace Pbrt;
 
@@ -254,18 +253,7 @@ public readonly struct RGBSigmoidPolynomial
         Vector128<float> l = lambda.lambda;
         Vector128<float> x = SimdFma(l, SimdFma(l, Vector128.Create(c0), Vector128.Create(c1)), Vector128.Create(c2));
         Vector128<float> t = SimdFma(x, x, Vector128.Create(1f));
-        Vector128<float> res;
-        if (Sse.IsSupported)
-        {
-            // ReciprocalSqrt + 1 Newton-Raphson step gives ~23-bit precision
-            Vector128<float> r = Sse.ReciprocalSqrt(t);
-            r = r * SimdFma(Vector128.Create(-0.5f) * t, r * r, Vector128.Create(1.5f));
-            res = SimdFma(Vector128.Create(0.5f) * x, r, Vector128.Create(0.5f));
-        }
-        else
-        {
-            res = Vector128.Create(0.5f) + x / (Vector128.Create(2f) * Vector128.Sqrt(t));
-        }
+        Vector128<float> res = Vector128.Create(0.5f) + x / (Vector128.Create(2f) * Vector128.Sqrt(t));
         Vector128<float> hugeMask = Vector128.GreaterThanOrEqual(Vector128.Abs(x), Vector128.Create(1e19f));
         if (Vector128.ExtractMostSignificantBits(hugeMask) != 0)
         {

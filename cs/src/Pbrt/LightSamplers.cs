@@ -225,23 +225,16 @@ public struct CompactLightBounds
                         Lerp(qb11 / (Float)65535, allb.pMin.y, allb.pMax.y),
                         Lerp(qb12 / (Float)65535, allb.pMin.z, allb.pMax.z)));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float FastRsqrtNR(Float x)
-    {
 #if !PBRT_FLOAT_AS_DOUBLE
-        if (Sse.IsSupported)
-        {
-            Vector128<float> vx = Vector128.CreateScalarUnsafe(x);
-            Vector128<float> r = Sse.ReciprocalSqrtScalar(vx);
-            Vector128<float> halfx = Sse.MultiplyScalar(Vector128.CreateScalarUnsafe(0.5f), vx);
-            Vector128<float> nr = Sse.MultiplyScalar(
-                r, Sse.SubtractScalar(Vector128.CreateScalarUnsafe(1.5f),
-                                      Sse.MultiplyScalar(halfx, Sse.MultiplyScalar(r, r))));
-            return nr.ToScalar();
-        }
-#endif
-        return (Float)1 / FMath.Sqrt(x);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector128<float> InverseLengths(Vector128<float> lengthsSquared)
+    {
+        var positive = Vector128.GreaterThan(lengthsSquared, Vector128<float>.Zero);
+        var one = Vector128.Create(1f);
+        var safe = Vector128.ConditionalSelect(positive, lengthsSquared, one);
+        return positive & (one / Vector128.Sqrt(safe));
     }
+#endif
 
     public readonly Float Importance(Point3f p, Normal3f n, in Bounds3f allb)
     {
@@ -271,7 +264,7 @@ public struct CompactLightBounds
         Float cosTheta_o = (Float)QCosTheta_o * kCosScale - 1;
         Float cosTheta_e = (Float)QCosTheta_e * kCosScale - 1;
 
-        Float invD = rawD2 > 0 ? FastRsqrtNR(rawD2) : 0;
+        Float invD = rawD2 > 0 ? (Float)1 / FMath.Sqrt(rawD2) : 0;
         Vector3f wi = diff * invD;
         Float cosTheta_w = Dot((Vector3f)w, wi);
         if (TwoSided())
@@ -345,16 +338,13 @@ public struct CompactLightBounds
             float sinO0 = rt1.GetElement(2), sinO1 = rt1.GetElement(3);
 
             // Decode octahedral axes without scalar Sqrt/div; pack [rawD2_0, rawD2_1, w0Len2, w1Len2]
-            // into a single 4-wide rsqrt + 1 NR step to compute [invD0, invD1, invW0, invW1].
+            // into a single 4-wide sqrt and division to compute [invD0, invD1, invW0, invW1].
             Vector3f w0Raw = b0.w.DecodeUnnormalized();
             Vector3f w1Raw = b1.w.DecodeUnnormalized();
             float w0Len2 = LengthSquared(w0Raw), w1Len2 = LengthSquared(w1Raw);
 
             Vector128<float> vRawD2 = Vector128.Create(rawD2_0, rawD2_1, w0Len2, w1Len2);
-            Vector128<float> vSafeD2 = Sse.Max(vRawD2, Vector128.Create(1e-30f));
-            Vector128<float> r = Sse.ReciprocalSqrt(vSafeD2);
-            r *= Vector128.Create(1.5f) - (Vector128.Create(0.5f) * vSafeD2) * (r * r);
-            r = Sse.And(Sse.CompareGreaterThan(vRawD2, zero), r);
+            Vector128<float> r = InverseLengths(vRawD2);
             float invD0 = r.GetElement(0), invD1 = r.GetElement(1);
             float invW0 = r.GetElement(2), invW1 = r.GetElement(3);
 
@@ -516,10 +506,7 @@ public sealed class BVHLightSampler : LightSampler
 
                 Vector128<float> zero = Vector128<float>.Zero;
                 Vector128<float> vRawD2 = Vector128.Create(rawD2_0, rawD2_1, 1f, 1f);
-                Vector128<float> vSafeD2 = Sse.Max(vRawD2, Vector128.Create(1e-30f));
-                Vector128<float> r = Sse.ReciprocalSqrt(vSafeD2);
-                r *= Vector128.Create(1.5f) - (Vector128.Create(0.5f) * vSafeD2) * (r * r);
-                r = Sse.And(Sse.CompareGreaterThan(vRawD2, zero), r);
+                Vector128<float> r = CompactLightBounds.InverseLengths(vRawD2);
                 float invD0 = r.GetElement(0), invD1 = r.GetElement(1);
 
                 float wix0 = dx0 * invD0, wiy0 = dy0 * invD0, wiz0 = dz0 * invD0;

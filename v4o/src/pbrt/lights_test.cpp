@@ -20,6 +20,32 @@
 
 using namespace pbrt;
 
+TEST(ImageInfiniteLight, HalfRadianceKeepsFullCompensatedDensity) {
+    Image image(PixelFormat::Half, {8, 8}, {"R", "G", "B"});
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            for (int c = 0; c < 3; ++c)
+                image.SetChannel({x, y}, c, 1);
+    ImageInfiniteLight light(Transform(), std::move(image), RGBColorSpace::sRGB, 1,
+                             "unit", {});
+    LightSampleContext ctx(Point3fi(Point3f(0, 0, 0)), Normal3f(0, 0, 1), Normal3f(0, 0, 1));
+    auto lambda = SampledWavelengths::SampleUniform(0.25f);
+    for (bool compensated : {false, true}) {
+        auto sample = light.SampleLi(ctx, {.23f, .35f}, lambda, compensated);
+        ASSERT_TRUE(bool(sample));
+        EXPECT_EQ(1 / (4 * Pi), sample->pdf);
+        EXPECT_EQ(sample->pdf, light.PDF_Li(ctx, sample->wi, compensated));
+    }
+}
+
+TEST(RGBAlbedoSpectrum, NeutralSampleMatchesScalarSigmoid) {
+    auto lambda = SampledWavelengths::SampleUniform(0.25f);
+    RGBAlbedoSpectrum spec(*RGBColorSpace::sRGB, RGB(.25f, .25f, .25f));
+    auto sample = spec.Sample(lambda);
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        EXPECT_EQ(spec(lambda[i]), sample[i]);
+}
+
 TEST(SpotLight, Power) {
     static ConstantSpectrum I(10.);
     Transform id;

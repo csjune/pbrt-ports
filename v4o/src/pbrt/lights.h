@@ -655,28 +655,20 @@ class ImageInfiniteLight : public LightBase {
   private:
     // Co-located {r, g, b, compPdf} texel for single-cache-line RGB+PDF lookup
     struct alignas(16) PackedTexelF32 {
-        float r, g, b, compPdf;
+        float r, g, b;
+        Float compPdf;
     };
-    struct alignas(8) PackedTexelF16 {
-        Half r, g, b, compPdf;
-    };
-
     // ImageInfiniteLight Private Methods
     PBRT_CPU_GPU
     SampledSpectrum ImageLe(Point2f uv, const SampledWavelengths &lambda) const {
         RGB rgb;
-        if (!packedF16.empty() || !packedF32.empty()) {
+        if (!packedF32.empty()) {
             Point2i pi(int(uv.x * resX), int(uv.y * resY));
             if (unsigned(pi.x) >= unsigned(resX) || unsigned(pi.y) >= unsigned(resY))
                 RemapPixelCoords(&pi, {resX, resY}, WrapMode::OctahedralSphere);
             size_t idx = size_t(pi.y) * resX + pi.x;
-            if (!packedF16.empty()) {
-                const PackedTexelF16 &t = packedF16[idx];
-                rgb = RGB(Float(t.r), Float(t.g), Float(t.b));
-            } else {
-                const PackedTexelF32 &t = packedF32[idx];
-                rgb = RGB(t.r, t.g, t.b);
-            }
+            const PackedTexelF32 &t = packedF32[idx];
+            rgb = RGB(t.r, t.g, t.b);
         } else {
             rgb = ClampZero(image.LookupNearestRGB(uv, WrapMode::OctahedralSphere));
         }
@@ -692,7 +684,6 @@ class ImageInfiniteLight : public LightBase {
     Float sceneRadius;
     int resX = 0, resY = 0;
     pstd::vector<PackedTexelF32> packedF32;
-    pstd::vector<PackedTexelF16> packedF16;
     PiecewiseConstant2D distribution;
     PiecewiseConstant2D compensatedDistribution;
 };

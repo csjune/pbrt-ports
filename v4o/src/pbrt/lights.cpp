@@ -1017,7 +1017,6 @@ ImageInfiniteLight::ImageInfiniteLight(Transform renderFromLight, Image im,
       imageColorSpace(imageColorSpace),
       scale(scale),
       packedF32(alloc),
-      packedF16(alloc),
       distribution(alloc),
       compensatedDistribution(alloc) {
     // ImageInfiniteLight constructor implementation
@@ -1049,55 +1048,24 @@ ImageInfiniteLight::ImageInfiniteLight(Transform renderFromLight, Image im,
     resX = image.Resolution().x;
     resY = image.Resolution().y;
     const Float compInt = compensatedDistribution.Integral();
-    const Float invCompInt4Pi = (compInt > 0) ? (Float(1) / (compInt * 4 * Pi)) : Float(0);
     const size_t nTexels = size_t(resX) * size_t(resY);
 
-    bool useHalf = false;
-#ifndef PBRT_CONSERVATIVE_FP
-    if (image.Format() == PixelFormat::Half && nTexels > 0) {
-        std::atomic<bool> fitsHalf{true};
-        ParallelFor(0, resY, [&](int64_t y) {
-            if (!fitsHalf.load(std::memory_order_relaxed))
-                return;
-            for (int x = 0; x < resX; ++x) {
-                RGB rgb = ClampZero(image.GetRGB({x, int(y)}));
-                Float pdf = d(x, int(y)) * invCompInt4Pi;
-                if (rgb.r > 60000.f || rgb.g > 60000.f || rgb.b > 60000.f ||
-                    pdf > 60000.f || (pdf > 0 && pdf < 1e-3f)) {
-                    fitsHalf.store(false, std::memory_order_relaxed);
-                    return;
-                }
-            }
-        });
-        useHalf = fitsHalf.load(std::memory_order_relaxed);
-    }
-#endif
-    if (useHalf) {
-        packedF16.resize(nTexels);
-        ParallelFor(0, resY, [&](int64_t y) {
-            PackedTexelF16 *row = packedF16.data() + size_t(y) * resX;
-            for (int x = 0; x < resX; ++x) {
-                RGB rgb = ClampZero(image.GetRGB({x, int(y)}));
-                Float pdf = d(x, int(y)) * invCompInt4Pi;
-                row[x] = {Half(float(rgb.r)), Half(float(rgb.g)), Half(float(rgb.b)),
-                          Half(float(pdf))};
-            }
-        });
-        imageBytes += packedF16.size() * sizeof(PackedTexelF16);
-    } else if (nTexels > 0) {
+    // The sampling CDF uses Float even when radiance came from a Half image.
+    // Cache the same density and order of divisions as PDF_Li, never a Half PDF.
+    if (nTexels > 0) {
         packedF32.resize(nTexels);
         ParallelFor(0, resY, [&](int64_t y) {
             PackedTexelF32 *row = packedF32.data() + size_t(y) * resX;
             for (int x = 0; x < resX; ++x) {
                 RGB rgb = ClampZero(image.GetRGB({x, int(y)}));
-                Float pdf = d(x, int(y)) * invCompInt4Pi;
-                row[x] = {float(rgb.r), float(rgb.g), float(rgb.b), float(pdf)};
+                Float pdf = compInt > 0 ? (d(x, int(y)) / compInt) / (4 * Pi) : 0;
+                row[x] = {float(rgb.r), float(rgb.g), float(rgb.b), pdf};
             }
         });
         imageBytes += packedF32.size() * sizeof(PackedTexelF32);
     }
     // Release duplicate source image once co-located packed table is built
-    if (!packedF16.empty() || !packedF32.empty())
+    if (!packedF32.empty())
         image = Image();
 }
 
@@ -1107,12 +1075,11 @@ PBRT_CPU_GPU Float ImageInfiniteLight::PDF_Li(LightSampleContext ctx, Vector3f w
     Point2f uv = EqualAreaSphereToSquare(wLight);
     if (allowIncompletePDF) {
 #if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE)
-        if (!packedF16.empty() || !packedF32.empty()) {
+        if (!packedF32.empty()) {
             int iu = Clamp(int(uv.x * resX), 0, resX - 1);
             int iv = Clamp(int(uv.y * resY), 0, resY - 1);
             size_t idx = size_t(iv) * resX + iu;
-            return !packedF16.empty() ? Float(packedF16[idx].compPdf)
-                                      : Float(packedF32[idx].compPdf);
+            return packedF32[idx].compPdf;
         }
 #endif
         return compensatedDistribution.PDF(uv) / (4 * Pi);
@@ -1124,13 +1091,10 @@ SampledSpectrum ImageInfiniteLight::Phi(SampledWavelengths lambda) const {
     // We're computing fluence, then converting to power...
     SampledSpectrum sumL(0.);
 
-    if (!packedF16.empty() || !packedF32.empty()) {
+    if (!packedF32.empty()) {
         size_t nTexels = size_t(resX) * size_t(resY);
         for (size_t i = 0; i < nTexels; ++i) {
-            RGB rgb = !packedF16.empty()
-                          ? RGB(Float(packedF16[i].r), Float(packedF16[i].g),
-                                Float(packedF16[i].b))
-                          : RGB(packedF32[i].r, packedF32[i].g, packedF32[i].b);
+            RGB rgb(packedF32[i].r, packedF32[i].g, packedF32[i].b);
             sumL += RGBIlluminantSpectrum(*imageColorSpace, rgb).Sample(lambda);
         }
         return 4 * Pi * Pi * Sqr(sceneRadius) * scale * sumL / (resX * resY);

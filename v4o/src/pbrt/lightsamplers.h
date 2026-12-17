@@ -164,7 +164,7 @@ class CompactLightBounds {
         Float cosTheta_o = Float(qCosTheta_o) * (Float(2) / Float(32767)) - Float(1);
         Float cosTheta_e = Float(qCosTheta_e) * (Float(2) / Float(32767)) - Float(1);
 
-        Float invD = (rawD2 > 0) ? FastRsqrtNR(rawD2) : Float(0);
+        Float invD = (rawD2 > 0) ? Float(1) / std::sqrt(rawD2) : Float(0);
         Vector3f wi = diff * invD;
         Float cosTheta_w = Dot(Vector3f(w), wi);
         if (twoSided)
@@ -313,14 +313,11 @@ class CompactLightBounds {
         float sinO0 = b0.sinO, sinO1 = b1.sinO;
         float cosE0 = b0.cosE, cosE1 = b1.cosE;
 
-        // 2-wide rsqrt + 1 NR step for [invD0, invD1]
         __m128 vRawD2 = _mm_setr_ps(rawD2_0, rawD2_1, 1.f, 1.f);
-        __m128 vSafeD2 = _mm_max_ps(vRawD2, _mm_set1_ps(1e-30f));
-        __m128 r = _mm_rsqrt_ps(vSafeD2);
-        r = _mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(1.5f),
-                                     _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), vSafeD2),
-                                                _mm_mul_ps(r, r))));
-        r = _mm_and_ps(_mm_cmpgt_ps(vRawD2, _mm_setzero_ps()), r);
+        __m128 positive = _mm_cmpgt_ps(vRawD2, _mm_setzero_ps());
+        __m128 safe = _mm_or_ps(_mm_and_ps(positive, vRawD2),
+                                _mm_andnot_ps(positive, _mm_set1_ps(1.f)));
+        __m128 r = _mm_and_ps(positive, _mm_div_ps(_mm_set1_ps(1.f), _mm_sqrt_ps(safe)));
         float invD0 = _mm_cvtss_f32(r), invD1 = lane1(r);
 
         Vector3f wi0 = diff0 * invD0;
@@ -395,20 +392,6 @@ class CompactLightBounds {
         return d2 > 0 ? d2 : Float(1e-12);
     }
 
-    PBRT_CPU_GPU
-    static Float FastRsqrtNR(Float x) {
-#if !defined(PBRT_CONSERVATIVE_FP) && !defined(PBRT_FLOAT_AS_DOUBLE) && \
-    !defined(PBRT_IS_GPU_CODE) && defined(__SSE__)
-        __m128 vx = _mm_set_ss(x);
-        __m128 r = _mm_rsqrt_ss(vx);
-        __m128 halfx = _mm_mul_ss(_mm_set_ss(0.5f), vx);
-        __m128 nr =
-            _mm_mul_ss(r, _mm_sub_ss(_mm_set_ss(1.5f), _mm_mul_ss(halfx, _mm_mul_ss(r, r))));
-        return _mm_cvtss_f32(nr);
-#else
-        return Float(1) / std::sqrt(x);
-#endif
-    }
     PBRT_CPU_GPU
     static unsigned int QuantizeCos(Float c) {
         CHECK(c >= -1 && c <= 1);

@@ -820,13 +820,8 @@ inline SampledSpectrum EvaluateRGBSigmoid4(const RGBSigmoidPolynomial &rsp,
                                      lv),
                           _mm_set1_ps(rsp.C2()));
     __m128 t = _mm_add_ps(_mm_set1_ps(1.f), _mm_mul_ps(x, x));
-    __m128 r = _mm_rsqrt_ps(t);
-    // One Newton-Raphson step gives ~23-bit precision
-    r = _mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(1.5f),
-                                 _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), t),
-                                            _mm_mul_ps(r, r))));
-    __m128 res =
-        _mm_add_ps(_mm_set1_ps(0.5f), _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), x), r));
+    __m128 res = _mm_add_ps(_mm_set1_ps(0.5f),
+                            _mm_div_ps(x, _mm_mul_ps(_mm_set1_ps(2.f), _mm_sqrt_ps(t))));
     __m128 absX = _mm_andnot_ps(_mm_set1_ps(-0.0f), x);
     __m128 hugeMask = _mm_cmpge_ps(absX, _mm_set1_ps(1e19f));
     if (_mm_movemask_ps(hugeMask)) [[unlikely]] {
@@ -841,27 +836,7 @@ inline SampledSpectrum EvaluateRGBSigmoid4(const RGBSigmoidPolynomial &rsp,
 inline SampledSpectrum EvaluateRGBSigmoid4Scaled(const RGBSigmoidPolynomial &rsp,
                                                  Float scale,
                                                  const SampledWavelengths &lambda) {
-    __m128 lv = _mm_load_ps(lambda.LambdaData());
-    __m128 x = _mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(rsp.C0()), lv),
-                                                _mm_set1_ps(rsp.C1())),
-                                     lv),
-                          _mm_set1_ps(rsp.C2()));
-    __m128 t = _mm_add_ps(_mm_set1_ps(1.f), _mm_mul_ps(x, x));
-    __m128 r = _mm_rsqrt_ps(t);
-    r = _mm_mul_ps(r, _mm_sub_ps(_mm_set1_ps(1.5f),
-                                 _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), t),
-                                            _mm_mul_ps(r, r))));
-    __m128 res =
-        _mm_add_ps(_mm_set1_ps(0.5f), _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(0.5f), x), r));
-    __m128 absX = _mm_andnot_ps(_mm_set1_ps(-0.0f), x);
-    __m128 hugeMask = _mm_cmpge_ps(absX, _mm_set1_ps(1e19f));
-    if (_mm_movemask_ps(hugeMask)) [[unlikely]] {
-        __m128 infVal = _mm_and_ps(_mm_cmpgt_ps(x, _mm_setzero_ps()), _mm_set1_ps(1.f));
-        res = detail::SpectrumBlendVPS(res, infVal, hugeMask);
-    }
-    SampledSpectrum s;
-    _mm_store_ps(s.values.data(), _mm_mul_ps(_mm_set1_ps(scale), res));
-    return s;
+    return scale * EvaluateRGBSigmoid4(rsp, lambda);
 }
 #endif
 

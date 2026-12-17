@@ -4,6 +4,7 @@
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
+%struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 ; 0:p, 1:pError, 2:wo, 3:n, 4:ns, 5:dpdu, 6:dpdv, 7:uv, 8:t_hit, 9:mat_id, 10:area_light_id, 11:mesh_id, 12:tri_idx, 13:inside_med_id, 14:outside_med_id
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -127,4 +128,136 @@ entry:
   %r2 = insertvalue %struct.Ray %r1, float 0.0, 2
   %r3 = insertvalue %struct.Ray %r2, i32 %med, 3
   ret %struct.Ray %r3
+}
+
+declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
+declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
+
+; SurfaceInteraction::SkipIntersection: advance both auxiliary origins by
+; the main ray's hit distance without changing their directions.
+define dso_local void @pbrt_skip_ray_diffs(ptr captures(none) %si, ptr noalias captures(none) %diff) nounwind memory(argmem: readwrite) {
+entry:
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %t = load float, ptr %tp, align 4
+  %r = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %ox = extractvalue %struct.PbrtRayDiff %r, 0
+  %oy = extractvalue %struct.PbrtRayDiff %r, 1
+  %dx = extractvalue %struct.PbrtRayDiff %r, 2
+  %dy = extractvalue %struct.PbrtRayDiff %r, 3
+  %tx = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dx, float %t)
+  %ty = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dy, float %t)
+  %x = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ox, %struct.Vec3f %tx)
+  %y = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %oy, %struct.Vec3f %ty)
+  %yp = getelementptr %struct.PbrtRayDiff, ptr %diff, i64 0, i32 1
+  store %struct.Vec3f %x, ptr %diff, align 4
+  store %struct.Vec3f %y, ptr %yp, align 4
+  ret void
+}
+
+; One screen axis of v4 SurfaceInteraction::SpawnRay. eta is the actual
+; relative IOR of the sample, including when the ray leaves a dielectric.
+define internal %struct.Vec3f @specular_direction(%struct.Vec3f %rd, %struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %n, %struct.Vec3f %dndu, %struct.Vec3f %dndv, float %du, float %dv, i1 %transmit, float %eta) nounwind memory(none) alwaysinline {
+entry:
+  %nu = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dndu, float %du)
+  %nv = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dndv, float %dv)
+  %dn = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %nu, %struct.Vec3f %nv)
+  %neg_rd = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
+  %dwo = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %neg_rd, %struct.Vec3f %wo)
+  %cos_o = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %n)
+  %a = call float @pbrt_vec3_dot(%struct.Vec3f %dwo, %struct.Vec3f %n)
+  %b = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %dn)
+  %dcos = fadd float %a, %b
+  br i1 %transmit, label %refract, label %reflect
+reflect:
+  %base_r = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %wi, %struct.Vec3f %dwo)
+  %r1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dn, float %cos_o)
+  %r2 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n, float %dcos)
+  %r3 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %r1, %struct.Vec3f %r2)
+  %r4 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %r3, float 2.0)
+  %r = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %base_r, %struct.Vec3f %r4)
+  ret %struct.Vec3f %r
+refract:
+  ; Orient both n and dn toward wo. The sign cancels in dmu*n and
+  ; cos_o/cos_i, but not in mu*dn. Keep the oriented values explicit.
+  %back = fcmp olt float %cos_o, 0.0
+  %nn = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %n)
+  %ndn = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dn)
+  %nt = select i1 %back, %struct.Vec3f %nn, %struct.Vec3f %n
+  %dnt = select i1 %back, %struct.Vec3f %ndn, %struct.Vec3f %dn
+  %ndcos = fneg float %dcos
+  %dcos_t = select i1 %back, float %ndcos, float %dcos
+  %co = call float @llvm.fabs.f32(float %cos_o)
+  %ci = call float @pbrt_vec3_dot(%struct.Vec3f %wi, %struct.Vec3f %nt)
+  %abs_ci = call float @llvm.fabs.f32(float %ci)
+  %co_eta = fdiv float %co, %eta
+  %mu = fsub float %co_eta, %abs_ci
+  %inv_eta = fdiv float 1.0, %eta
+  %eta2 = fmul float %eta, %eta
+  %inv_eta2 = fdiv float 1.0, %eta2
+  %c1 = fmul float %inv_eta2, %co
+  %c2 = fdiv float %c1, %ci
+  %c3 = fadd float %inv_eta, %c2
+  %dmu = fmul float %dcos_t, %c3
+  %eta_dwo = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dwo, float %eta)
+  %base_t = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %wi, %struct.Vec3f %eta_dwo)
+  %t1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dnt, float %mu)
+  %t2 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %nt, float %dmu)
+  %t3 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %t1, %struct.Vec3f %t2)
+  %t = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %base_t, %struct.Vec3f %t3)
+  ret %struct.Vec3f %t
+}
+
+; Projection has already advanced the origins. Keep the pair only when
+; we have normal partials (triangle meshes) and a pure delta sample.
+define dso_local i1 @pbrt_specular_ray_diffs(ptr captures(none) %si, ptr noalias captures(none) %diff, <4 x float> %uv, %struct.Vec3f %wi, i32 %flags, float %eta) nounwind memory(argmem: readwrite) {
+entry:
+  %mp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 11
+  %mesh = load i32, ptr %mp, align 4
+  %triangle = icmp sge i32 %mesh, 0
+  %refl = icmp eq i32 %flags, 5
+  %trans = icmp eq i32 %flags, 6
+  %delta = or i1 %refl, %trans
+  %carry = and i1 %triangle, %delta
+  br i1 %carry, label %project, label %invalid
+project:
+  %wop = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 2
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
+  %up = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 15
+  %vp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 16
+  %wo = load %struct.Vec3f, ptr %wop, align 4
+  %n = load %struct.Vec3f, ptr %np, align 4
+  %dndu = load %struct.Vec3f, ptr %up, align 4
+  %dndv = load %struct.Vec3f, ptr %vp, align 4
+  %dudx = extractelement <4 x float> %uv, i32 0
+  %dvdx = extractelement <4 x float> %uv, i32 1
+  %dudy = extractelement <4 x float> %uv, i32 2
+  %dvdy = extractelement <4 x float> %uv, i32 3
+  %r = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %ox = extractvalue %struct.PbrtRayDiff %r, 0
+  %oy = extractvalue %struct.PbrtRayDiff %r, 1
+  %dx = extractvalue %struct.PbrtRayDiff %r, 2
+  %dy = extractvalue %struct.PbrtRayDiff %r, 3
+  %x = call %struct.Vec3f @specular_direction(%struct.Vec3f %dx, %struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %n, %struct.Vec3f %dndu, %struct.Vec3f %dndv, float %dudx, float %dvdx, i1 %trans, float %eta)
+  %y = call %struct.Vec3f @specular_direction(%struct.Vec3f %dy, %struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %n, %struct.Vec3f %dndu, %struct.Vec3f %dndv, float %dudy, float %dvdy, i1 %trans, float %eta)
+  ; Ordered comparisons also reject NaN from singular refraction.
+  %x2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %x)
+  %y2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %y)
+  %ox2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ox)
+  %oy2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %oy)
+  %x_ok = fcmp ole float %x2, 0x4341C37940000000 ; 1e16f
+  %y_ok = fcmp ole float %y2, 0x4341C37940000000
+  %ox_ok = fcmp ole float %ox2, 0x4341C37940000000
+  %oy_ok = fcmp ole float %oy2, 0x4341C37940000000
+  %dirs_ok = and i1 %x_ok, %y_ok
+  %origins_ok = and i1 %ox_ok, %oy_ok
+  %ok = and i1 %dirs_ok, %origins_ok
+  %xp = getelementptr %struct.PbrtRayDiff, ptr %diff, i64 0, i32 2
+  %yp = getelementptr %struct.PbrtRayDiff, ptr %diff, i64 0, i32 3
+  store %struct.Vec3f %x, ptr %xp, align 4
+  store %struct.Vec3f %y, ptr %yp, align 4
+  ret i1 %ok
+invalid:
+  ret i1 false
 }

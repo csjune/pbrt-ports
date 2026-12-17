@@ -11,6 +11,7 @@
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
 %struct.SampledWavelengths = type { <4 x float>, <4 x float> }
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
+%struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
@@ -156,7 +157,10 @@ declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, flo
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare float @pbrt_camera_diff_scale(i32)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
-declare <4 x float> @pbrt_si_compute_uv_diffs_primary(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
+declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
+declare { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
+declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
+declare i1 @pbrt_specular_ray_diffs(ptr, ptr, <4 x float>, %struct.Vec3f, i32, float) memory(argmem: readwrite)
 declare <4 x float> @pbrt_si_compute_uv_diffs_approx(ptr, ptr, float, ptr)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
@@ -1260,6 +1264,108 @@ done:
   ret void
 }
 
+@k_spec_diffs = private unnamed_addr constant [28 x i8] c"core/specular_differentials\00"
+
+; Two auxiliary rays through an interface and a smooth triangle, followed
+; by another textured surface. Use dyadic values so every check is exact.
+define internal void @test_specular_differentials() nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 4
+  %diff = alloca %struct.PbrtRayDiff, align 4
+  call void @c_begin(ptr @k_spec_diffs)
+  %z = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %nz = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %x = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %y = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
+  %s0 = insertvalue %struct.SurfaceInteraction zeroinitializer, %struct.Vec3f %z, 2
+  %s1 = insertvalue %struct.SurfaceInteraction %s0, %struct.Vec3f %z, 3
+  %s2 = insertvalue %struct.SurfaceInteraction %s1, %struct.Vec3f %z, 4
+  %s3 = insertvalue %struct.SurfaceInteraction %s2, %struct.Vec3f %x, 5
+  %s4 = insertvalue %struct.SurfaceInteraction %s3, %struct.Vec3f %y, 6
+  %s5 = insertvalue %struct.SurfaceInteraction %s4, float 0.5, 8
+  %s6 = insertvalue %struct.SurfaceInteraction %s5, %struct.Vec3f %x, 15
+  %surface = insertvalue %struct.SurfaceInteraction %s6, %struct.Vec3f {float 0.0, float -1.0, float 0.0}, 16
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  %r0 = insertvalue %struct.PbrtRayDiff poison, %struct.Vec3f %z, 0
+  %r1 = insertvalue %struct.PbrtRayDiff %r0, %struct.Vec3f %z, 1
+  %r2 = insertvalue %struct.PbrtRayDiff %r1, %struct.Vec3f {float 0.125, float 0.0, float -1.0}, 2
+  %r = insertvalue %struct.PbrtRayDiff %r2, %struct.Vec3f {float 0.0, float 0.25, float -1.0}, 3
+  store %struct.PbrtRayDiff %r, ptr %diff, align 4
+  call void @pbrt_skip_ray_diffs(ptr %si, ptr %diff)
+  %skipped = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %ox = extractvalue %struct.PbrtRayDiff %skipped, 0, 0
+  %oy = extractvalue %struct.PbrtRayDiff %skipped, 1, 1
+  %ox_ok = fcmp oeq float %ox, 0.0625
+  %oy_ok = fcmp oeq float %oy, 0.125
+  call void @c_check(i1 %ox_ok)
+  call void @c_check(i1 %oy_ok)
+  %first = call { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %valid = extractvalue { <4 x float>, i1 } %first, 1
+  call void @c_check(i1 %valid)
+  %uv = extractvalue { <4 x float>, i1 } %first, 0
+  %start = load %struct.PbrtRayDiff, ptr %diff, align 4
+
+  ; Reflection adds 2*dN. Project onto z=2 to exercise the next footprint.
+  %reflect = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %z, i32 5, float 1.0)
+  call void @c_check(i1 %reflect)
+  store %struct.Vec3f {float 0.0, float 0.0, float 2.0}, ptr %si, align 4
+  %second = call { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %uv2 = extractvalue { <4 x float>, i1 } %second, 0
+  %eq = fcmp oeq <4 x float> %uv2, <float 0.875, float 0.0, float 0.0, float -0.25>
+  %mask = bitcast <4 x i1> %eq to i4
+  %reflected = icmp eq i4 %mask, -1
+  call void @c_check(i1 %reflected)
+
+  ; Front-face transmission: eta=2, mu=-1/2, dmu=dcos/4. A nonzero
+  ; differential z component also checks the last term of the formula.
+  store %struct.SurfaceInteraction %surface, ptr %si, align 4
+  %tilted = insertvalue %struct.PbrtRayDiff %start, float -0.875, 2, 2
+  store %struct.PbrtRayDiff %tilted, ptr %diff, align 4
+  %front = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %nz, i32 6, float 2.0)
+  call void @c_check(i1 %front)
+  %t = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %tx = extractvalue %struct.PbrtRayDiff %t, 2, 0
+  %ty = extractvalue %struct.PbrtRayDiff %t, 3, 1
+  %tz = extractvalue %struct.PbrtRayDiff %t, 2, 2
+  %tx_ok = fcmp oeq float %tx, 0.1875
+  %ty_ok = fcmp oeq float %ty, 0.625
+  %tz_ok = fcmp oeq float %tz, -0.78125
+  call void @c_check(i1 %tx_ok)
+  call void @c_check(i1 %ty_ok)
+  call void @c_check(i1 %tz_ok)
+
+  ; Back face: orient both normal and normal derivatives, eta=1/2.
+  %back_si = insertvalue %struct.SurfaceInteraction %surface, %struct.Vec3f %nz, 4
+  store %struct.SurfaceInteraction %back_si, ptr %si, align 4
+  store %struct.PbrtRayDiff %start, ptr %diff, align 4
+  %back = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %nz, i32 6, float 0.5)
+  call void @c_check(i1 %back)
+  %b = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %bx = extractvalue %struct.PbrtRayDiff %b, 2, 0
+  %by = extractvalue %struct.PbrtRayDiff %b, 3, 1
+  %bx_ok = fcmp oeq float %bx, -0.0625
+  %by_ok = fcmp oeq float %by, 0.375
+  call void @c_check(i1 %bx_ok)
+  call void @c_check(i1 %by_ok)
+
+  ; No propagation after a diffuse sample, a singular projection, or
+  ; a differential beyond v4's squared length bound.
+  %diffuse = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %z, i32 1, float 1.0)
+  %parallel = insertvalue %struct.PbrtRayDiff %r, %struct.Vec3f %x, 2
+  store %struct.PbrtRayDiff %parallel, ptr %diff, align 4
+  %grazing = call { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %hit = extractvalue { <4 x float>, i1 } %grazing, 1
+  %large = insertvalue %struct.PbrtRayDiff %start, float 0x41A0000000000000, 1, 1
+  store %struct.PbrtRayDiff %large, ptr %diff, align 4
+  %huge = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %diff, <4 x float> %uv, %struct.Vec3f %z, i32 5, float 1.0)
+  %bad0 = or i1 %diffuse, %hit
+  %bad = or i1 %bad0, %huge
+  %rejected = xor i1 %bad, true
+  call void @c_check(i1 %rejected)
+  call void @c_end()
+  ret void
+}
+
 ; Regression 5: Sensor lookup, sensor-space negative sRGB preservation, MixMaterial stochastic resolution, and ray/UV differentials
 define internal void @test_reg_accuracy_parity() nounwind {
 entry:
@@ -1271,6 +1377,7 @@ entry:
   %xf = alloca %struct.Transform, align 16
   %cam = alloca %struct.PbrtCamera, align 16
   %md = alloca %struct.PbrtCamMinDiff, align 4
+  %diff = alloca %struct.PbrtRayDiff, align 4
   call void @c_begin(ptr @n_c11)
 
   ; 1. Camera sensor table lookup (17 real sensors + cie1931=0)
@@ -1382,7 +1489,11 @@ test_mix:
   %rd = extractvalue %struct.Ray %ray, 1
   %p0_z2 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 2.0)
   store %struct.Vec3f %p0_z2, ptr %si, align 4
-  %uvd_p = call <4 x float> @pbrt_si_compute_uv_diffs_primary(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f zeroinitializer, float 0.0, float 1.0, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %si)
+  call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f zeroinitializer, float 0.0, float 1.0, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %diff)
+  %proj = call { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %proj_ok = extractvalue { <4 x float>, i1 } %proj, 1
+  call void @c_check(i1 %proj_ok)
+  %uvd_p = extractvalue { <4 x float>, i1 } %proj, 0
   %dudx_p = extractelement <4 x float> %uvd_p, i32 0
   %adudx_p = call float @llvm.fabs.f32(float %dudx_p)
   %kd_p0 = fcmp ogt float %adudx_p, 0x3F8EB851E0000000 ; > 0.015
@@ -2240,6 +2351,7 @@ entry:
   call void @test_reg_coated_thick0()
   call void @test_reg_stratified_2d()
   call void @test_reg_accuracy_parity()
+  call void @test_specular_differentials()
   call void @test_reg_parser_556_robust()
   call void @test_sobol_sampler_simd8()
   call void @test_prepared_bsdf_parity()

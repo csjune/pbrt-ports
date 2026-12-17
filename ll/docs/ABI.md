@@ -104,6 +104,14 @@ Core OS, filesystem, math, compression, and threading primitives come directly f
   ptr                   ; 4:levels ([n_levels x %struct.PbrtImage])
 }
 
+; Auxiliary camera rays, carried separately from Ray in path / volpath.
+; An inactive state is never read. Projection replaces the origins with
+; p + dpdx, p + dpdy; specular scattering then updates the directions.
+%struct.PbrtRayDiff = type {
+  %struct.Vec3f, %struct.Vec3f, ; rxOrigin, ryOrigin
+  %struct.Vec3f, %struct.Vec3f  ; rxDirection, ryDirection
+}
+
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 0:p, 1:pError, 2:wo
   %struct.Vec3f, %struct.Vec3f,               ; 3:n, 4:shading n

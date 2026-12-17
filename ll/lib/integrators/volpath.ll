@@ -10,6 +10,7 @@
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
 %struct.SampledWavelengths = type { <4 x float>, <4 x float> }
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
+%struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
@@ -182,7 +183,10 @@ declare float @pbrt_bsdf_prepared_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x fl
 declare %struct.BSDFSample @pbrt_bsdf_prepared_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32)
 declare float @pbrt_camera_diff_scale(i32) memory(none)
 declare void @pbrt_camera_find_min_diffs(ptr, ptr)
-declare <4 x float> @pbrt_si_compute_uv_diffs_primary(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr) memory(read)
+declare void @pbrt_camera_ray_diffs(ptr, %struct.Vec2f, %struct.Vec2f, float, float, %struct.Vec3f, %struct.Vec3f, ptr)
+declare { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr, ptr) memory(argmem: readwrite)
+declare void @pbrt_skip_ray_diffs(ptr, ptr) memory(argmem: readwrite)
+declare i1 @pbrt_specular_ray_diffs(ptr, ptr, <4 x float>, %struct.Vec3f, i32, float) memory(argmem: readwrite)
 declare <4 x float> @pbrt_si_compute_uv_diffs_approx(ptr, ptr, float, ptr) memory(read)
 
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -1127,6 +1131,7 @@ ret_fail_sss:
 
 define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md) nounwind {
 entry:
+  %ray_diff = alloca %struct.PbrtRayDiff, align 4
   %si = alloca %struct.SurfaceInteraction, align 16
   %prep_bsdf = alloca %struct.PbrtPreparedBSDF, align 16
   %sss_out = alloca %struct.VolpathSssOut, align 16
@@ -1180,23 +1185,26 @@ entry:
   %n_inf = load i32, ptr %n_inf_p, align 4
 
   %one4 = call <4 x float> @splat4(float 1.0)
+  %scene_tex = icmp ne ptr %textures, null
+  %enable_diffs = and i1 %has_diffs_cfg, %scene_tex
   br label %bounce_loop
 
 bounce_loop:
-  %depth = phi i32 [ 0, %entry ], [ %depth_med_f, %med_scatter_next ], [ %depth, %iface_pass ], [ %depth_surf, %surf_next ]
-  %null_cnt = phi i32 [ 0, %entry ], [ 0, %med_scatter_next ], [ %null_cnt1, %iface_pass ], [ 0, %surf_next ]
-  %L = phi <4 x float> [ zeroinitializer, %entry ], [ %L_med_sc, %med_scatter_next ], [ %L_after_al, %iface_pass ], [ %L_cur_surf, %surf_next ]
-  %beta = phi <4 x float> [ %one4, %entry ], [ %beta_med_sc_f, %med_scatter_next ], [ %beta_post, %iface_pass ], [ %beta_surf, %surf_next ]
-  %r_u = phi <4 x float> [ %one4, %entry ], [ %ru_med_sc_f, %med_scatter_next ], [ %ru_post, %iface_pass ], [ %ru_cur_surf, %surf_next ]
-  %r_l = phi <4 x float> [ %one4, %entry ], [ %rl_med_sc, %med_scatter_next ], [ %rl_post, %iface_pass ], [ %rl_cur_surf, %surf_next ]
-  %eta_sc = phi float [ 1.0, %entry ], [ %eta_sc, %med_scatter_next ], [ %eta_sc, %iface_pass ], [ %eta_sc_surf, %surf_next ]
-  %spec_b = phi i32 [ 0, %entry ], [ 0, %med_scatter_next ], [ %spec_b, %iface_pass ], [ %spec_b_cur, %surf_next ]
-  %any_ns = phi i32 [ 0, %entry ], [ 1, %med_scatter_next ], [ %any_ns, %iface_pass ], [ %any_ns_cur, %surf_next ]
-  %prev_p = phi %struct.Vec3f [ %ro0, %entry ], [ %mpt, %med_scatter_next ], [ %prev_p, %iface_pass ], [ %cur_p_surf, %surf_next ]
-  %prev_n = phi %struct.Vec3f [ zeroinitializer, %entry ], [ zeroinitializer, %med_scatter_next ], [ %prev_n, %iface_pass ], [ %cur_ns_surf, %surf_next ]
-  %ro = phi %struct.Vec3f [ %ro0, %entry ], [ %mpt, %med_scatter_next ], [ %iro, %iface_pass ], [ %nro_surf, %surf_next ]
-  %rd = phi %struct.Vec3f [ %rd0, %entry ], [ %wi_med_sc, %med_scatter_next ], [ %rd, %iface_pass ], [ %nrd_surf, %surf_next ]
-  %med_id = phi i32 [ %med0, %entry ], [ %med_id, %med_scatter_next ], [ %imed_next, %iface_pass ], [ %nmed_surf, %surf_next ]
+  %live_diff = phi i1 [ %enable_diffs, %entry ], [ %live_diff, %iface_pass ], [ %keep_diff, %diff_next ], [ false, %med_scatter_next ]
+  %depth = phi i32 [ 0, %entry ], [ %depth_med_f, %med_scatter_next ], [ %depth, %iface_pass ], [ %depth_surf, %diff_next ]
+  %null_cnt = phi i32 [ 0, %entry ], [ 0, %med_scatter_next ], [ %null_cnt1, %iface_pass ], [ 0, %diff_next ]
+  %L = phi <4 x float> [ zeroinitializer, %entry ], [ %L_med_sc, %med_scatter_next ], [ %L_after_al, %iface_pass ], [ %L_cur_surf, %diff_next ]
+  %beta = phi <4 x float> [ %one4, %entry ], [ %beta_med_sc_f, %med_scatter_next ], [ %beta_post, %iface_pass ], [ %beta_surf, %diff_next ]
+  %r_u = phi <4 x float> [ %one4, %entry ], [ %ru_med_sc_f, %med_scatter_next ], [ %ru_post, %iface_pass ], [ %ru_cur_surf, %diff_next ]
+  %r_l = phi <4 x float> [ %one4, %entry ], [ %rl_med_sc, %med_scatter_next ], [ %rl_post, %iface_pass ], [ %rl_cur_surf, %diff_next ]
+  %eta_sc = phi float [ 1.0, %entry ], [ %eta_sc, %med_scatter_next ], [ %eta_sc, %iface_pass ], [ %eta_sc_surf, %diff_next ]
+  %spec_b = phi i32 [ 0, %entry ], [ 0, %med_scatter_next ], [ %spec_b, %iface_pass ], [ %spec_b_cur, %diff_next ]
+  %any_ns = phi i32 [ 0, %entry ], [ 1, %med_scatter_next ], [ %any_ns, %iface_pass ], [ %any_ns_cur, %diff_next ]
+  %prev_p = phi %struct.Vec3f [ %ro0, %entry ], [ %mpt, %med_scatter_next ], [ %prev_p, %iface_pass ], [ %cur_p_surf, %diff_next ]
+  %prev_n = phi %struct.Vec3f [ zeroinitializer, %entry ], [ zeroinitializer, %med_scatter_next ], [ %prev_n, %iface_pass ], [ %cur_ns_surf, %diff_next ]
+  %ro = phi %struct.Vec3f [ %ro0, %entry ], [ %mpt, %med_scatter_next ], [ %iro, %iface_pass ], [ %nro_surf, %diff_next ]
+  %rd = phi %struct.Vec3f [ %rd0, %entry ], [ %wi_med_sc, %med_scatter_next ], [ %rd, %iface_pass ], [ %nrd_surf, %diff_next ]
+  %med_id = phi i32 [ %med0, %entry ], [ %med_id, %med_scatter_next ], [ %imed_next, %iface_pass ], [ %nmed_surf, %diff_next ]
 
   %rd_len_sq = call float @pbrt_vec3_len_sq(%struct.Vec3f %rd)
   %rd_bad = fcmp ule float %rd_len_sq, 0.0
@@ -1731,6 +1739,16 @@ al_acc:
 after_al:
   %L_after_al = phi <4 x float> [ %L_post, %on_hit_go ], [ %L_post, %eval_al ], [ %L_post, %al_add ], [ %L_al, %al_acc ]
 
+  ; Generate on the first surface hit (including a null interface), not
+  ; at every bounce or only at the first *textured* material.
+  %first_step = or i32 %depth, %null_cnt
+  %camera_hit = icmp eq i32 %first_step, 0
+  %init_diff = and i1 %live_diff, %camera_hit
+  br i1 %init_diff, label %camera_diffs, label %check_material
+camera_diffs:
+  call void @pbrt_camera_ray_diffs(ptr %cam_li, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %ray_diff)
+  br label %check_material
+check_material:
   ; Interface material (kind == 6 or out-of-range mat_id): medium boundary pass-through!
   %mat_ok0 = icmp ne ptr %mats, null
   %mat_ok1 = icmp sge i32 %mat_id0, 0
@@ -1764,8 +1782,13 @@ after_mix:
   br i1 %is_iface, label %chk_null_cnt, label %chk_depth
 chk_null_cnt:
   %can_null = icmp slt i32 %null_cnt, 64
-  br i1 %can_null, label %iface_pass, label %ret_al_done
+  br i1 %can_null, label %iface_diffs, label %ret_al_done
 
+iface_diffs:
+  br i1 %live_diff, label %skip_diffs, label %iface_pass
+skip_diffs:
+  call void @pbrt_skip_ray_diffs(ptr %si, ptr %ray_diff)
+  br label %iface_pass
 iface_pass:
   %iray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %rd)
   %iro = extractvalue %struct.Ray %iray, 0
@@ -1792,7 +1815,7 @@ term_sec:
   br label %after_term_sec
 after_term_sec:
   %do_reg = and i32 %use_reg_cfg, %any_ns
-  ; Inline bump-map & texture guard: compute ray/UV differentials ONLY when material has textures or bump/normal maps
+  ; Only textured materials need the approximate footprint after the chain ends.
   %f17_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 17
   %f17 = load i32, ptr %f17_p, align 4
   %bm_bits = and i32 %f17, -16
@@ -1811,22 +1834,23 @@ after_term_sec:
   %ht01 = or i1 %ht0, %ht1
   %ht012 = or i1 %ht01, %ht2
   %has_tex = or i1 %ht012, %has_bm
-  %want_uvd = and i1 %has_tex, %has_diffs_cfg
-  br i1 %want_uvd, label %calc_uvd, label %after_uvd
-calc_uvd:
-  %is_prim_d = icmp eq i32 %depth, 0
-  br i1 %is_prim_d, label %uvd_prim, label %uvd_approx
-uvd_prim:
-  %uvd_p = call <4 x float> @pbrt_si_compute_uv_diffs_primary(ptr %cam_li, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, %struct.Vec3f %ro0, %struct.Vec3f %rd0, ptr %si)
-  br label %after_uvd
+  br i1 %live_diff, label %project_diffs, label %uvd_approx
+project_diffs:
+  %projected = call { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %ray_diff)
+  %uvd_p = extractvalue { <4 x float>, i1 } %projected, 0
+  %proj_ok = extractvalue { <4 x float>, i1 } %projected, 1
+  br i1 %proj_ok, label %after_uvd, label %uvd_approx
 uvd_approx:
   %has_md = icmp ne ptr %cam_md, null
-  br i1 %has_md, label %uvd_approx_go, label %after_uvd
+  %want_uvd = and i1 %has_tex, %has_diffs_cfg
+  %approx = and i1 %want_uvd, %has_md
+  br i1 %approx, label %uvd_approx_go, label %after_uvd
 uvd_approx_go:
   %uvd_a = call <4 x float> @pbrt_si_compute_uv_diffs_approx(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si)
   br label %after_uvd
 after_uvd:
-  %uv_diffs = phi <4 x float> [ zeroinitializer, %after_term_sec ], [ %uvd_p, %uvd_prim ], [ zeroinitializer, %uvd_approx ], [ %uvd_a, %uvd_approx_go ]
+  %uv_diffs = phi <4 x float> [ %uvd_p, %project_diffs ], [ zeroinitializer, %uvd_approx ], [ %uvd_a, %uvd_approx_go ]
+  %can_carry = phi i1 [ true, %project_diffs ], [ false, %uvd_approx ], [ false, %uvd_approx_go ]
   %has_bm_e = call i1 @llvm.expect.i1(i1 %has_bm, i1 false)
   br i1 %has_bm_e, label %do_bump, label %after_bump
 do_bump:
@@ -2031,9 +2055,16 @@ spawn_surf:
   %nro_surf = extractvalue %struct.Ray %nray, 0
   %nrd_surf = extractvalue %struct.Ray %nray, 1
   %nmed_surf = extractvalue %struct.Ray %nray, 3
-  br label %surf_next
-
-surf_next:
+  ; Only a specular surface sample can continue the camera differential.
+  ; spec_b_cur also excludes paths resampled by the BSSRDF.
+  %delta_bounce = icmp ne i32 %spec_b_cur, 0
+  %propagate = and i1 %can_carry, %delta_bounce
+  br i1 %propagate, label %spawn_diffs, label %diff_next
+spawn_diffs:
+  %spawned = call i1 @pbrt_specular_ray_diffs(ptr %si, ptr %ray_diff, <4 x float> %uv_diffs, %struct.Vec3f %bs_wi, i32 %bs_fl, float %bs_eta)
+  br label %diff_next
+diff_next:
+  %keep_diff = phi i1 [ false, %spawn_surf ], [ %spawned, %spawn_diffs ]
   br label %bounce_loop
 
 ret_done_entry:

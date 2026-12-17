@@ -23,6 +23,7 @@
   ptr, ptr
 }
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
+%struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 
@@ -4187,7 +4188,8 @@ store_out:
 define internal float @clamp_diff_val(double %v) nounwind memory(none) alwaysinline {
 entry:
   %vf = fptrunc double %v to float
-  %fin = fcmp oeq float %vf, %vf
+  %abs = call float @llvm.fabs.f32(float %vf)
+  %fin = fcmp olt float %abs, 0x7FF0000000000000
   %c_lo = fcmp ogt float %vf, -1.0e8
   %v0 = select i1 %c_lo, float %vf, float -1.0e8
   %c_hi = fcmp olt float %v0, 1.0e8
@@ -4263,16 +4265,17 @@ ret0:
   ret <4 x float> zeroinitializer
 }
 
-; Exact primary ray differential -> <dudx, dvdx, dudy, dvdy> matching v4 CameraBase::GenerateRayDifferential + ComputeDifferentials
-define dso_local <4 x float> @pbrt_si_compute_uv_diffs_primary(ptr readonly captures(none) %cam, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr readonly captures(none) %si) nounwind memory(read) {
+; Generate the auxiliary rays only once for a camera path, before any
+; transparent boundaries. The caller owns the four-vector state.
+define dso_local void @pbrt_camera_ray_diffs(ptr captures(none) %cam, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr noalias captures(none) %diff) nounwind memory(read, argmem: readwrite) {
 entry:
   %px = extractvalue %struct.Vec2f %pfilm, 0
   %py = extractvalue %struct.Vec2f %pfilm, 1
   %pxs = fadd float %px, 0.0625
   %pys = fadd float %py, 0.0625
-  %pfx0 = insertvalue %struct.Vec2f undef, float %pxs, 0
+  %pfx0 = insertvalue %struct.Vec2f poison, float %pxs, 0
   %pfx = insertvalue %struct.Vec2f %pfx0, float %py, 1
-  %pfy0 = insertvalue %struct.Vec2f undef, float %px, 0
+  %pfy0 = insertvalue %struct.Vec2f poison, float %px, 0
   %pfy = insertvalue %struct.Vec2f %pfy0, float %pys, 1
 
   %rx = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pfx, %struct.Vec2f %ulens, float %utime)
@@ -4299,15 +4302,31 @@ entry:
   %ddys = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ddy, float %s16)
   %ryd = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %rd, %struct.Vec3f %ddys)
 
+  %v0 = insertvalue %struct.PbrtRayDiff poison, %struct.Vec3f %rxo, 0
+  %v1 = insertvalue %struct.PbrtRayDiff %v0, %struct.Vec3f %ryo, 1
+  %v2 = insertvalue %struct.PbrtRayDiff %v1, %struct.Vec3f %rxd, 2
+  %v3 = insertvalue %struct.PbrtRayDiff %v2, %struct.Vec3f %ryd, 3
+  store %struct.PbrtRayDiff %v3, ptr %diff, align 4
+  ret void
+}
+
+; Project the auxiliary rays onto the geometric tangent plane. The returned
+; UVs drive texture filtering and normal derivatives; p + dp becomes the new
+; origin at a specular bounce. A parallel ray needs the camera fallback.
+define dso_local { <4 x float>, i1 } @pbrt_project_ray_diffs(ptr captures(none) %si, ptr noalias captures(none) %diff) nounwind memory(argmem: readwrite) {
+entry:
+  %r = load %struct.PbrtRayDiff, ptr %diff, align 4
+  %rxo = extractvalue %struct.PbrtRayDiff %r, 0
+  %ryo = extractvalue %struct.PbrtRayDiff %r, 1
+  %rxd = extractvalue %struct.PbrtRayDiff %r, 2
+  %ryd = extractvalue %struct.PbrtRayDiff %r, 3
   %p = load %struct.Vec3f, ptr %si, align 4
   %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %n = load %struct.Vec3f, ptr %np, align 4
   %dnx = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %rxd)
   %dny = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %ryd)
-  %adnx = call float @llvm.fabs.f32(float %dnx)
-  %adny = call float @llvm.fabs.f32(float %dny)
-  %okx = fcmp ogt float %adnx, 0x3D71979980000000 ; 1e-12
-  %oky = fcmp ogt float %adny, 0x3D71979980000000
+  %okx = fcmp one float %dnx, 0.0
+  %oky = fcmp one float %dny, 0.0
   %ok = and i1 %okx, %oky
   br i1 %ok, label %hit_plane, label %ret0
 
@@ -4326,10 +4345,16 @@ hit_plane:
   %py_h = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ryo, %struct.Vec3f %sy)
   %dpdy = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %py_h, %struct.Vec3f %p)
   %uvd = call <4 x float> @pbrt_si_uv_diffs_from_dp(ptr %si, %struct.Vec3f %dpdx, %struct.Vec3f %dpdy)
-  ret <4 x float> %uvd
-
+  %ox = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dpdx)
+  %oy = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dpdy)
+  %oyp = getelementptr %struct.PbrtRayDiff, ptr %diff, i64 0, i32 1
+  store %struct.Vec3f %ox, ptr %diff, align 4
+  store %struct.Vec3f %oy, ptr %oyp, align 4
+  %res0 = insertvalue { <4 x float>, i1 } poison, <4 x float> %uvd, 0
+  %res = insertvalue { <4 x float>, i1 } %res0, i1 true, 1
+  ret { <4 x float>, i1 } %res
 ret0:
-  ret <4 x float> zeroinitializer
+  ret { <4 x float>, i1 } zeroinitializer
 }
 
 ; Approximate bounced-ray differentials -> <dudx, dvdx, dudy, dvdy> matching v4 CameraBase::Approximate_dp_dxy

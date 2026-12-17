@@ -105,7 +105,7 @@ std::string MixMaterial::ToString() const {
                         materials[1], amount);
 }
 
-MixMaterial *MixMaterial::Create(Material materials[2],
+MixMaterial *MixMaterial::Create(Material materials[2], uint64_t pairKey,
                                  const TextureParameterDictionary &parameters,
                                  const FileLoc *loc, Allocator alloc) {
     FloatTexture amount = parameters.GetFloatTexture("amount", 0.5f, alloc);
@@ -124,7 +124,7 @@ MixMaterial *MixMaterial::Create(Material materials[2],
                        "for its \"amount\" parameter.");
 #endif
 
-    return alloc.new_object<MixMaterial>(materials, amount);
+    return alloc.new_object<MixMaterial>(materials, amount, pairKey);
 }
 
 // HairMaterial Method Definitions
@@ -757,7 +757,12 @@ Material Material::Create(const std::string &name,
                 ErrorExit("%s: an \"interface\" material cannot be used as an element of "
                           "the \"mix\" material.", materialNames[i]);
         }
-        material = MixMaterial::Create(materials, parameters, loc, alloc);
+        // Tagged material handles include process-specific addresses. Hash each
+        // name separately to preserve pair boundaries and order, including for
+        // nested mixes that share the same hit point and outgoing direction.
+        uint64_t pairKey = Hash(HashBuffer(materialNames[0].data(), materialNames[0].size()),
+                                HashBuffer(materialNames[1].data(), materialNames[1].size()));
+        material = MixMaterial::Create(materials, pairKey, parameters, loc, alloc);
     } else
         ErrorExit(loc, "%s: material type unknown.", name);
 

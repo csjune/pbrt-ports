@@ -14,6 +14,7 @@
 #include <pbrt/interaction.h>
 #include <pbrt/textures.h>
 #include <pbrt/util/check.h>
+#include <pbrt/util/hash.h>
 #include <pbrt/util/spectrum.h>
 #include <pbrt/util/taggedptr.h>
 #include <pbrt/util/transform.h>
@@ -386,7 +387,7 @@ class MixMaterial {
     using BSSRDF = void;
 
     // MixMaterial Public Methods
-    inline MixMaterial(Material m[2], FloatTexture amount);
+    inline MixMaterial(Material m[2], FloatTexture amount, uint64_t pairKey);
 
     template <typename TextureEvaluator>
     PBRT_CPU_GPU Material ChooseMaterial(TextureEvaluator texEval,
@@ -396,7 +397,7 @@ class MixMaterial {
             return materials[0];
         if (amt >= 1)
             return materials[1];
-        Float u = HashFloat(ctx.p, ctx.wo, materials[0], materials[1]);
+        Float u = HashFloat(ctx.p, ctx.wo, pairKey);
         return (amt < u) ? materials[0] : materials[1];
     }
 
@@ -427,7 +428,7 @@ class MixMaterial {
         return nullptr;
     }
 
-    static MixMaterial *Create(Material materials[2],
+    static MixMaterial *Create(Material materials[2], uint64_t pairKey,
                                const TextureParameterDictionary &parameters,
                                const FileLoc *loc, Allocator alloc);
 
@@ -460,6 +461,7 @@ class MixMaterial {
     // MixMaterial Private Members
     FloatTexture amount;
     Material materials[2];
+    uint64_t pairKey;
     bool needsDifferentials = true;
     bool amountNeedsDifferentials = true;
     bool constAmount = false;
@@ -1558,7 +1560,8 @@ PBRT_CPU_GPU inline bool Material::NeedsDifferentials() const {
     return Dispatch(needs);
 }
 
-inline MixMaterial::MixMaterial(Material m[2], FloatTexture amount) : amount(amount) {
+inline MixMaterial::MixMaterial(Material m[2], FloatTexture amount, uint64_t pairKey)
+    : amount(amount), pairKey(pairKey) {
     materials[0] = m[0];
     materials[1] = m[1];
     if (const FloatConstantTexture *ca = amount.CastOrNullptr<FloatConstantTexture>()) {

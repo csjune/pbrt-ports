@@ -1158,6 +1158,20 @@ l_free_pre:
   call void @pbrt_light_free(ptr %lp)
   br label %l_do_pre
 l_do_pre:
+  br i1 %is_area_r, label %l_bind_shape, label %l_preprocess
+l_bind_shape:
+  ; Resolve the borrowed pointer only after all reallocations; refresh on rebuild.
+  %lp_f8 = getelementptr %struct.PbrtLight, ptr %lp, i64 0, i32 8
+  %lp_f13 = getelementptr %struct.PbrtLight, ptr %lp, i64 0, i32 13
+  %enc = load i32, ptr %lp_f8, align 4
+  %sid = xor i32 %enc, -1
+  %is_sid = icmp ult i32 %sid, %n_shapes
+  %sid64 = zext i32 %sid to i64
+  %lshape = getelementptr %struct.PbrtShape, ptr %shapes, i64 %sid64
+  %borrow = select i1 %is_sid, ptr %lshape, ptr null
+  store ptr %borrow, ptr %lp_f13, align 8
+  br label %l_preprocess
+l_preprocess:
   call void @pbrt_light_preprocess(ptr %lp, ptr %meshes, %struct.Bounds3f %wb)
   ; Bind finalized textures array to DiffuseArea lights (field 12, unused by area lights) for AlphaMasked in SampleLi
   br i1 %is_area_r, label %l_bind_tex, label %l_chk_inf

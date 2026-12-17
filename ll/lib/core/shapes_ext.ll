@@ -190,16 +190,38 @@ comp:
   %p01 = load %struct.Vec3f, ptr %f1, align 4
   %p10 = load %struct.Vec3f, ptr %f2, align 4
   %p11 = load %struct.Vec3f, ptr %f3, align 4
-  %e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
-  %e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p00)
-  %e3 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
-  %c1 = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e1, %struct.Vec3f %e2)
-  %c2 = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e2, %struct.Vec3f %e3)
-  %l1 = call float @pbrt_vec3_len(%struct.Vec3f %c1)
-  %l2 = call float @pbrt_vec3_len(%struct.Vec3f %c2)
-  %s = fadd float %l1, %l2
-  %a = fmul float 0.5, %s
-  ret float %a
+  ; pbrt-v4 sums half the lengths of the crossed diagonals on a 3x3
+  ; grid. For a bilinear surface that is exactly the midpoint Jacobian
+  ; of each cell times 1/9. Only used for power / light selection.
+  %B = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
+  %C = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
+  %E = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p01)
+  %D = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %E, %struct.Vec3f %B)
+  br label %cells
+cells:
+  %i = phi i32 [ 0, %comp ], [ %next, %cells ]
+  %sum = phi float [ 0.0, %comp ], [ %acc, %cells ]
+  %x = udiv i32 %i, 3
+  %y = urem i32 %i, 3
+  %xf = uitofp i32 %x to float
+  %yf = uitofp i32 %y to float
+  %xc = fadd float %xf, 0.5
+  %yc = fadd float %yf, 0.5
+  %u = fdiv float %xc, 3.0
+  %v = fdiv float %yc, 3.0
+  %ud = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %D, float %u)
+  %vd = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %D, float %v)
+  %dpdu = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %B, %struct.Vec3f %vd)
+  %dpdv = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %C, %struct.Vec3f %ud)
+  %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdu, %struct.Vec3f %dpdv)
+  %len = call float @pbrt_vec3_len(%struct.Vec3f %cross)
+  %acc = fadd float %sum, %len
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 9
+  br i1 %more, label %cells, label %done
+done:
+  %area = fdiv float %acc, 9.0
+  ret float %area
 }
 
 ; Pack a BilinearPatch PbrtShape (kind==3) into a 64-byte 1-cache-line %struct.HotBLP record
@@ -1697,26 +1719,11 @@ ret:
   ret i64 %c
 }
 
-; Exact fallback for tiny subnormal lengths (0 < x < 2^-126); noinline prevents SimplifyCFG from dropping arcp
-define internal float @disp_rsqrt_subnormal(float %x) nounwind memory(none) noinline cold {
-entry:
-  %ss = call float @llvm.sqrt.f32(float %x)
-  %rs = fdiv float 1.0, %ss
-  ret float %rs
-}
-
-; Fast reciprocal square root (vrsqrtss + 1 NR via portable arcp on normal inputs; exact sqrt fallback on subnormals)
 define internal float @disp_rsqrt_f32(float %x) nounwind memory(none) alwaysinline {
 entry:
-  %is_norm = fcmp oge float %x, 0x3810000000000000 ; 2^-126 (FLT_MIN)
-  br i1 %is_norm, label %fast_p, label %slow_p
-fast_p:
-  %sf = call arcp float @llvm.sqrt.f32(float %x)
-  %rf = fdiv arcp float 1.0, %sf
-  ret float %rf
-slow_p:
-  %rs = call float @disp_rsqrt_subnormal(float %x)
-  ret float %rs
+  %s = call float @llvm.sqrt.f32(float %x)
+  %r = fdiv float 1.0, %s
+  ret float %r
 }
 
 define internal i32 @disp_ht_rehash(ptr captures(none) %st) nounwind cold noinline {

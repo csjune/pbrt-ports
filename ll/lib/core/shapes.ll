@@ -2211,3 +2211,158 @@ finish:
 miss:
   ret i32 0
 }
+
+; Area emitters use the intersection geometry. Quadrics sample uniformly in
+; object area (azimuth and z or squared radius); patches sample uniform (u,v).
+declare float @lml_cosf(float) nounwind memory(none)
+declare float @lml_sinf(float) nounwind memory(none)
+declare void @pbrt_bilinear_fill_si(ptr, i32, %struct.Vec3f, float, float, float, ptr)
+
+define dso_local i32 @pbrt_shape_sample_emitter(ptr %shape, %struct.Vec2f %u, ptr %out_p, ptr %out_n, ptr %out_uv) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %x = extractvalue %struct.Vec2f %u, 0
+  %y = extractvalue %struct.Vec2f %u, 1
+  %kind = load i32, ptr %shape, align 4
+  %patch = icmp eq i32 %kind, 3
+  br i1 %patch, label %bilinear, label %quadric
+bilinear:
+  ; Use the hit routine's UV interpolation and orientation, including custom ST.
+  %zaxis = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  call void @pbrt_bilinear_fill_si(ptr %shape, i32 -1, %struct.Vec3f %zaxis, float 0.0, float %x, float %y, ptr %si)
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
+  %stp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
+  %fp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %face = load i32, ptr %fp, align 4
+  %pbl = load %struct.Vec3f, ptr %si, align 4
+  %nbl = load %struct.Vec3f, ptr %np, align 4
+  %st = load %struct.Vec2f, ptr %stp, align 4
+  store %struct.Vec3f %pbl, ptr %out_p, align 4
+  store %struct.Vec3f %nbl, ptr %out_n, align 4
+  store %struct.Vec2f %st, ptr %out_uv, align 4
+  ret i32 %face
+quadric:
+  %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
+  %rp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %ap = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
+  %bp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
+  %pp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
+  %r = load float, ptr %rp, align 4
+  %a = load float, ptr %ap, align 4
+  %b = load float, ptr %bp, align 4
+  %pm = load float, ptr %pp, align 4
+  %phi = fmul float %pm, %x
+  %co = call float @lml_cosf(float %phi)
+  %sn = call float @lml_sinf(float %phi)
+  %r2 = fmul float %r, %r
+  %dy = fsub float %b, %a
+  %z0 = call float @llvm.fmuladd.f32(float %dy, float %y, float %a)
+  switch i32 %kind, label %cylinder [ i32 0, label %sphere i32 1, label %disk ]
+sphere:
+  %nz = fneg float %z0
+  %rsq = call float @llvm.fmuladd.f32(float %nz, float %z0, float %r2)
+  %rs = call float @lml_safe_sqrtf(float %rsq)
+  %ct = fdiv float %z0, %r
+  %theta = call float @pbrt_safe_acosf(float %ct)
+  %tp0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 6
+  %tp1 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 7
+  %t0 = load float, ptr %tp0, align 4
+  %t1 = load float, ptr %tp1, align 4
+  %dt = fsub float %t1, %t0
+  %dth = fsub float %theta, %t0
+  %vs = fdiv float %dth, %dt
+  br label %emit
+disk:
+  %ir2 = fmul float %b, %b
+  %dr2 = fsub float %r2, %ir2
+  %rd2 = call float @llvm.fmuladd.f32(float %y, float %dr2, float %ir2)
+  %rd = call float @llvm.sqrt.f32(float %rd2)
+  %d0 = fsub float %r, %rd
+  %dr = fsub float %r, %b
+  %vd = fdiv float %d0, %dr
+  br label %emit
+cylinder:
+  br label %emit
+emit:
+  %rho = phi float [ %rs, %sphere ], [ %rd, %disk ], [ %r, %cylinder ]
+  %z = phi float [ %z0, %sphere ], [ %a, %disk ], [ %z0, %cylinder ]
+  %v = phi float [ %vs, %sphere ], [ %vd, %disk ], [ %y, %cylinder ]
+  %px = fmul float %rho, %co
+  %py = fmul float %rho, %sn
+  %obj = call %struct.Vec3f @pbrt_vec3_make(float %px, float %py, float %z)
+  %world = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f %obj)
+  %disk_n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %cyl_n = call %struct.Vec3f @pbrt_vec3_make(float %co, float %sn, float 0.0)
+  %is_d = icmp eq i32 %kind, 1
+  %is_s = icmp eq i32 %kind, 0
+  %dc = select i1 %is_d, %struct.Vec3f %disk_n, %struct.Vec3f %cyl_n
+  %no = select i1 %is_s, %struct.Vec3f %obj, %struct.Vec3f %dc
+  %nw = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf, %struct.Vec3f %no)
+  %n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nw)
+  %rvp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  %swp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 12
+  %rv = load i32, ptr %rvp, align 4
+  %sw = load i32, ptr %swp, align 4
+  %orient = xor i32 %rv, %sw
+  %flip = trunc i32 %orient to i1
+  %nn = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %n)
+  %normal = select i1 %flip, %struct.Vec3f %nn, %struct.Vec3f %n
+  %uv = insertvalue %struct.Vec2f %u, float %v, 1
+  store %struct.Vec3f %world, ptr %out_p, align 4
+  store %struct.Vec3f %normal, ptr %out_n, align 4
+  store %struct.Vec2f %uv, ptr %out_uv, align 4
+  ret i32 0
+}
+
+; Return 1/pdf_area at a rendered point. This is NOT a constant for a warped
+; patch or under a non-uniform transform. No inverse texture mapping required.
+define dso_local float @pbrt_shape_emitter_measure(ptr captures(none) %shape, %struct.Vec3f %p, %struct.Vec3f %n, float %area) nounwind memory(read) {
+entry:
+  %tp = alloca %struct.Vec3f, align 4
+  %bp = alloca %struct.Vec3f, align 4
+  %kind = load i32, ptr %shape, align 4
+  %patch = icmp eq i32 %kind, 3
+  br i1 %patch, label %bilinear, label %quadric
+quadric:
+  ; Map a unit world tangent parallelogram back to object area.
+  %mi = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1, i32 1
+  call void @pbrt_coordinate_system(%struct.Vec3f %n, ptr %tp, ptr %bp)
+  %t = load %struct.Vec3f, ptr %tp, align 4
+  %bit = load %struct.Vec3f, ptr %bp, align 4
+  %ot = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %t)
+  %ob = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %bit)
+  %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ot, %struct.Vec3f %ob)
+  %inv = call float @pbrt_vec3_len(%struct.Vec3f %cross)
+  %good = fcmp ogt float %inv, 0.0
+  %q = fdiv float %area, %inv
+  %result = select i1 %good, float %q, float 0.0
+  ret float %result
+bilinear:
+  ; P = p - p00 = u B + v C + uv D. The Jacobian vector is A + u U + v V,
+  ; where A=B x C, U=B x D, V=D x C. Since P x D = u U - v V and
+  ; P x C = u (A + v V), J^2 = |A - P x D|^2 + 4 U . (P x C).
+  %ep = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
+  %data = load ptr, ptr %ep, align 8
+  %f01 = getelementptr %struct.Vec3f, ptr %data, i64 1
+  %f10 = getelementptr %struct.Vec3f, ptr %data, i64 2
+  %f11 = getelementptr %struct.Vec3f, ptr %data, i64 3
+  %p00 = load %struct.Vec3f, ptr %data, align 4
+  %p01 = load %struct.Vec3f, ptr %f01, align 4
+  %p10 = load %struct.Vec3f, ptr %f10, align 4
+  %p11 = load %struct.Vec3f, ptr %f11, align 4
+  %B = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
+  %C = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
+  %E = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p01)
+  %D = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %E, %struct.Vec3f %B)
+  %P = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p, %struct.Vec3f %p00)
+  %A = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %B, %struct.Vec3f %C)
+  %U = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %B, %struct.Vec3f %D)
+  %H = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %P, %struct.Vec3f %D)
+  %K = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %P, %struct.Vec3f %C)
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %A, %struct.Vec3f %H)
+  %base = call float @pbrt_vec3_len_sq(%struct.Vec3f %delta)
+  %uk = call float @pbrt_vec3_dot(%struct.Vec3f %U, %struct.Vec3f %K)
+  %j2 = call float @llvm.fmuladd.f32(float 4.0, float %uk, float %base)
+  %j = call float @lml_safe_sqrtf(float %j2)
+  ret float %j
+}

@@ -56,8 +56,7 @@ declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare float @lml_fast_expf(float)
-declare <4 x float> @lml_fast_exp4f(<4 x float>)
+declare <4 x float> @lml_exp4f(<4 x float>)
 declare float @lml_expf(float)
 declare float @lml_logf(float)
 declare float @lml_sinf(float)
@@ -2133,7 +2132,7 @@ ret0:
 go:
   %q = fdiv contract nsz float %adz, %awz
   %nq = fneg contract nsz float %q
-  %res = call float @lml_fast_expf(float %nq)
+  %res = call float @lml_expf(float %nq)
   ret float %res
 }
 
@@ -3175,12 +3174,6 @@ entry:
   %ax = call float @llvm.fabs.f32(float %x)
   %nax = fneg contract nsz float %ax
   %arg = fdiv contract nsz float %nax, %s
-  ; Skip expf when arg < -88.0 (exp(-88) < 1e-38 underflows to 0)
-  %under = fcmp olt float %arg, -88.0
-  br i1 %under, label %ret0, label %eval
-ret0:
-  ret float 0.0
-eval:
   %e = call float @lml_expf(float %arg)
   %ope = fadd contract nsz float 1.0, %e
   %ope2 = fmul contract nsz float %ope, %ope
@@ -3212,7 +3205,7 @@ entry:
   %cb = fdiv contract nsz float 1.0, %ope
   %ca = fmul contract nsz float %e, %cb
   %u0 = call float @lml_lerpf(float %u_in, float %ca, float %cb)
-  %u = call float @clamp_nan_b(float %u0, float 0x3EB0C6F7A0000000, float 0x3FEFFF2E40000000)
+  %u = call float @clamp_nan_b(float %u0, float 0.0, float 0x3FEFFFFFE0000000)
   %inv_u = fdiv contract nsz float 1.0, %u
   %arg = fsub contract nsz float %inv_u, 1.0
   %lg = call float @lml_logf(float %arg)
@@ -3281,7 +3274,7 @@ entry:
 }
 
 ; Vectorized 4-lobe longitudinal scattering Mp[0..3] in a single <4 x float> pass
-define internal <4 x float> @hair_mp4_fast(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %inv_v4, <4 x float> %mpc4, <4 x i1> %sm4) nounwind memory(none) alwaysinline {
+define internal <4 x float> @hair_mp4(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %inv_v4, <4 x float> %mpc4, <4 x i1> %sm4) nounwind memory(none) alwaysinline {
 entry:
   %vcti = call <4 x float> @spec_splat(float %cti)
   %vsti = call <4 x float> @spec_splat(float %sti)
@@ -3295,7 +3288,7 @@ entry:
   %a_safe = select <4 x i1> %gt12, <4 x float> %a4, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
   %inv_a = fdiv contract nsz <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %a_safe
   %log_in = select <4 x i1> %gt12, <4 x float> %inv_a, <4 x float> %i0_4
-  %lg4 = call <4 x float> @hair_fast_log4f(<4 x float> %log_in)
+  %lg4 = call <4 x float> @lml_log4f(<4 x float> %log_in)
   %inv_8a = fmul contract nsz <4 x float> <float 0.125, float 0.125, float 0.125, float 0.125>, %inv_a
   %s0 = fsub contract nsz <4 x float> %lg4, <float 0x3FFD67F1C0000000, float 0x3FFD67F1C0000000, float 0x3FFD67F1C0000000, float 0x3FFD67F1C0000000>
   %s1 = fadd contract nsz <4 x float> %s0, %inv_8a
@@ -3305,10 +3298,7 @@ entry:
   %arg_s = fadd contract nsz <4 x float> %arg_s0, %mpc4
   %arg_l = fneg contract nsz <4 x float> %b4
   %arg = select <4 x i1> %sm4, <4 x float> %arg_s, <4 x float> %arg_l
-  %under = fcmp olt <4 x float> %arg, <float -88.0, float -88.0, float -88.0, float -88.0>
-  %arg_c = select <4 x i1> %under, <4 x float> <float -88.0, float -88.0, float -88.0, float -88.0>, <4 x float> %arg
-  %e4_raw = call <4 x float> @lml_fast_exp4f(<4 x float> %arg_c)
-  %e4 = select <4 x i1> %under, <4 x float> zeroinitializer, <4 x float> %e4_raw
+  %e4 = call <4 x float> @lml_exp4f(<4 x float> %arg)
   %el_num = fmul contract nsz <4 x float> %e4, %i0_4
   %res_l = fmul contract nsz <4 x float> %el_num, %mpc4
   %res = select <4 x i1> %sm4, <4 x float> %e4, <4 x float> %res_l
@@ -3316,7 +3306,7 @@ entry:
 }
 
 ; Vectorized 4-lobe azimuthal scattering Np[0..2] + 1/(2*pi) for lobe 3 in one <4 x float> pass
-define internal <4 x float> @hair_np4_fast(float %phi, float %inv_s, float %inv_norm_over_s, float %go, float %gt) nounwind memory(none) alwaysinline {
+define internal <4 x float> @hair_np4(float %phi, float %s, float %inv_norm_over_s, float %go, float %gt) nounwind memory(none) alwaysinline {
 entry:
   %step = call contract nsz float @llvm.fmuladd.f32(float 2.0, float %gt, float 0x400921FB60000000)
   %neg2go = fmul contract nsz float -2.0, %go
@@ -3339,19 +3329,15 @@ entry:
   %d_cl = select <4 x i1> %le_hi, <4 x float> %d_c0, <4 x float> <float 0x400921FB60000000, float 0x400921FB60000000, float 0x400921FB60000000, float 0x400921FB60000000>
   %ax = call <4 x float> @llvm.fabs.v4f32(<4 x float> %d_cl)
   %nax = fneg contract nsz <4 x float> %ax
-  %vinv_s = call <4 x float> @spec_splat(float %inv_s)
-  %arg = fmul contract nsz <4 x float> %nax, %vinv_s
-  %under = fcmp olt <4 x float> %arg, <float -88.0, float -88.0, float -88.0, float -88.0>
-  %arg_c = select <4 x i1> %under, <4 x float> <float -88.0, float -88.0, float -88.0, float -88.0>, <4 x float> %arg
-  %e4 = call <4 x float> @lml_fast_exp4f(<4 x float> %arg_c)
+  %vs = call <4 x float> @spec_splat(float %s)
+  %arg = fdiv <4 x float> %nax, %vs
+  %e4 = call <4 x float> @lml_exp4f(<4 x float> %arg)
   %ope = fadd contract nsz <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %e4
   %ope2 = fmul contract nsz <4 x float> %ope, %ope
   %vinos = call <4 x float> @spec_splat(float %inv_norm_over_s)
   %num = fmul contract nsz <4 x float> %e4, %vinos
   %r_raw = fdiv contract nsz <4 x float> %num, %ope2
-  %not_u = xor <4 x i1> %under, <i1 true, i1 true, i1 true, i1 true>
-  %ok4 = and <4 x i1> %fin4, %not_u
-  %r012 = select <4 x i1> %ok4, <4 x float> %r_raw, <4 x float> zeroinitializer
+  %r012 = select <4 x i1> %fin4, <4 x float> %r_raw, <4 x float> zeroinitializer
   %res = insertelement <4 x float> %r012, float 0x3FC45F3060000000, i32 3
   ret <4 x float> %res
 }
@@ -3362,33 +3348,7 @@ entry:
   ret float %r
 }
 
-; Fast positive-input <4 x float> log for HairBxDF (deg-7 Estrin, max abs err <= 2.7e-6)
-define internal <4 x float> @hair_fast_log4f(<4 x float> %x) nounwind memory(none) alwaysinline {
-entry:
-  %bits = bitcast <4 x float> %x to <4 x i32>
-  %exp_u = lshr <4 x i32> %bits, <i32 23, i32 23, i32 23, i32 23>
-  %e0 = sub <4 x i32> %exp_u, <i32 127, i32 127, i32 127, i32 127>
-  %mant = and <4 x i32> %bits, <i32 8388607, i32 8388607, i32 8388607, i32 8388607>
-  %mb0 = or <4 x i32> %mant, <i32 1065353216, i32 1065353216, i32 1065353216, i32 1065353216>
-  %ge_sq2 = icmp uge <4 x i32> %mb0, <i32 1068827891, i32 1068827891, i32 1068827891, i32 1068827891>
-  %e1 = add <4 x i32> %e0, <i32 1, i32 1, i32 1, i32 1>
-  %e = select <4 x i1> %ge_sq2, <4 x i32> %e1, <4 x i32> %e0
-  %mb1 = sub <4 x i32> %mb0, <i32 8388608, i32 8388608, i32 8388608, i32 8388608>
-  %mb = select <4 x i1> %ge_sq2, <4 x i32> %mb1, <4 x i32> %mb0
-  %m = bitcast <4 x i32> %mb to <4 x float>
-  %f = fsub contract nsz <4 x float> %m, <float 1.0, float 1.0, float 1.0, float 1.0>
-  %f2 = fmul contract nsz <4 x float> %f, %f
-  %f4 = fmul contract nsz <4 x float> %f2, %f2
-  %q01 = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> <float 0xBFCFF0CF20000000, float 0xBFCFF0CF20000000, float 0xBFCFF0CF20000000, float 0xBFCFF0CF20000000>, <4 x float> %f, <4 x float> <float 0x3FD5550140000000, float 0x3FD5550140000000, float 0x3FD5550140000000, float 0x3FD5550140000000>)
-  %q23 = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> <float 0xBFC775FB60000000, float 0xBFC775FB60000000, float 0xBFC775FB60000000, float 0xBFC775FB60000000>, <4 x float> %f, <4 x float> <float 0x3FC9D83960000000, float 0x3FC9D83960000000, float 0x3FC9D83960000000, float 0x3FC9D83960000000>)
-  %q03 = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %q23, <4 x float> %f2, <4 x float> %q01)
-  %q = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> <float 0x3FC090A5A0000000, float 0x3FC090A5A0000000, float 0x3FC090A5A0000000, float 0x3FC090A5A0000000>, <4 x float> %f4, <4 x float> %q03)
-  %fq = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %f, <4 x float> %q, <4 x float> <float -0.5, float -0.5, float -0.5, float -0.5>)
-  %lm = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %f2, <4 x float> %fq, <4 x float> %f)
-  %ef = sitofp <4 x i32> %e to <4 x float>
-  %res = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %ef, <4 x float> <float 0x3FE62E4300000000, float 0x3FE62E4300000000, float 0x3FE62E4300000000, float 0x3FE62E4300000000>, <4 x float> %lm)
-  ret <4 x float> %res
-}
+declare <4 x float> @lml_log4f(<4 x float>) nounwind memory(none)
 
 ; Vectorized SIMD4 HairBxDF::SigmaAFromReflectance using precomputed inv_denom (0 scalar logf, 0 fdiv!)
 define internal <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %c, float %inv_denom) nounwind memory(none) alwaysinline {
@@ -3397,7 +3357,7 @@ entry:
   %c1 = select <4 x i1> %ge_lo, <4 x float> %c, <4 x float> <float 0x3EB0C6F7A0000000, float 0x3EB0C6F7A0000000, float 0x3EB0C6F7A0000000, float 0x3EB0C6F7A0000000>
   %le_hi = fcmp ole <4 x float> %c1, <float 1.0, float 1.0, float 1.0, float 1.0>
   %cc = select <4 x i1> %le_hi, <4 x float> %c1, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
-  %lg = call <4 x float> @hair_fast_log4f(<4 x float> %cc)
+  %lg = call <4 x float> @lml_log4f(<4 x float> %cc)
   %vid = call <4 x float> @spec_splat(float %inv_denom)
   %t = fmul contract nsz <4 x float> %lg, %vid
   %res = fmul contract nsz <4 x float> %t, %t
@@ -3780,7 +3740,7 @@ setup_done:
   %npath = fneg contract nsz float %path_c
   %vnpath = call <4 x float> @spec_splat(float %npath)
   %exp_arg = fmul contract nsz <4 x float> %sa, %vnpath
-  %T = call <4 x float> @lml_fast_exp4f(<4 x float> %exp_arg)
+  %T = call <4 x float> @lml_exp4f(<4 x float> %exp_arg)
 
   %need_p = icmp ne ptr %out_pdf, null
   %need_f = icmp ne i32 %want_f, 0
@@ -3797,8 +3757,8 @@ setup_done:
   %vnsto = call <4 x float> @spec_splat(float %nsto)
   %ctp4_raw = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vnsto, <4 x float> %sin_k4, <4 x float> %ctp4_0)
   %ctp4 = call <4 x float> @llvm.fabs.v4f32(<4 x float> %ctp4_raw)
-  %mp4 = call <4 x float> @hair_mp4_fast(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %inv_v_vec, <4 x float> %mpc_vec, <4 x i1> %sm_vec)
-  %np4 = call <4 x float> @hair_np4_fast(float %phi, float %inv_sv, float %inv_norm_os, float %go, float %gt)
+  %mp4 = call <4 x float> @hair_mp4(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %inv_v_vec, <4 x float> %mpc_vec, <4 x i1> %sm_vec)
+  %np4 = call <4 x float> @hair_np4(float %phi, float %sv_cl, float %inv_norm_os, float %go, float %gt)
   %mn4 = fmul contract nsz <4 x float> %mp4, %np4
 
   br i1 %need_p, label %do_p4, label %chk_f4
@@ -4038,7 +3998,7 @@ setup_done:
   %npath = fneg contract nsz float %path_c
   %vnpath = call <4 x float> @spec_splat(float %npath)
   %exp_arg = fmul contract nsz <4 x float> %sa, %vnpath
-  %T = call <4 x float> @lml_fast_exp4f(<4 x float> %exp_arg)
+  %T = call <4 x float> @lml_exp4f(<4 x float> %exp_arg)
   call void @hair_compute_ap(float %cto, float %eta, float %h, <4 x float> %T, ptr %ap4, ptr %pdf4)
 
   ; Precompute vectorized 4-lobe tilted sin/cos theta_o (used for both selected lobe & 4-lobe eval)
@@ -4092,7 +4052,7 @@ pick3:
 picked:
   %p_sel = phi i32 [ 0, %pick0 ], [ 1, %pick1 ], [ 2, %pick2 ], [ 3, %pick3 ]
   %uc_rem0 = phi float [ %u_r0, %pick0 ], [ %u_r1, %pick1 ], [ %u_r2, %pick2 ], [ %u_r3, %pick3 ]
-  %uc_rem = call float @pbrt_clampf(float %uc_rem0, float 0.0, float 0x3FEFFF2E40000000)
+  %uc_rem = call float @pbrt_clampf(float %uc_rem0, float 0.0, float 0x3FEFFFFFE0000000)
 
   %stpo = extractelement <4 x float> %stp4, i32 %p_sel
   %ctpo = extractelement <4 x float> %ctp4, i32 %p_sel
@@ -4146,8 +4106,8 @@ dphi_done:
   %wi = call %struct.Vec3f @pbrt_vec3_make(float %sti, float %wiy, float %wiz)
 
   ; Vectorized 4-lobe combined f and pdf evaluation
-  %mp4 = call <4 x float> @hair_mp4_fast(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %inv_v_vec, <4 x float> %mpc_vec, <4 x i1> %sm_vec)
-  %np4 = call <4 x float> @hair_np4_fast(float %dphi, float %inv_sv, float %inv_norm_os, float %go, float %gt)
+  %mp4 = call <4 x float> @hair_mp4(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %inv_v_vec, <4 x float> %mpc_vec, <4 x i1> %sm_vec)
+  %np4 = call <4 x float> @hair_np4(float %dphi, float %sv_cl, float %inv_norm_os, float %go, float %gt)
   %mn4 = fmul contract nsz <4 x float> %mp4, %np4
 
   %p_vec = fmul contract nsz <4 x float> %mn4, %ap_pdf_v

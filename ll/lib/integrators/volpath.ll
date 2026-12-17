@@ -118,9 +118,8 @@ declare float @llvm.sqrt.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare float @pbrt_fast_logf(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float) memory(none)
-declare <4 x float> @lml_fast_exp4f(<4 x float>) memory(none)
+declare <4 x float> @lml_exp4f(<4 x float>) memory(none)
 declare i64 @lml_time_now_ns()
 declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
 declare void @pbrt_exr_set_render_time(float)
@@ -247,19 +246,11 @@ entry:
   %is_z = fcmp ole <4 x float> %sig, zeroinitializer
   %prod = fmul contract nsz <4 x float> %sig, %vndt
   %arg = select <4 x i1> %is_z, <4 x float> zeroinitializer, <4 x float> %prod
-  %res = call <4 x float> @lml_fast_exp4f(<4 x float> %arg)
+  %res = call <4 x float> @lml_exp4f(<4 x float> %arg)
   ret <4 x float> %res
 }
 
-define internal float @sample_exp_dist_inv(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
-entry:
-  %u = call float @pbrt_clampf(float %u_in, float 0.0, float 0x3FEFFF2E40000000)
-  %omu = fsub contract nsz float 1.0, %u
-  %lg = call float @pbrt_fast_logf(float %omu)
-  %nlg = fneg float %lg
-  %t = fmul contract nsz float %nlg, %inv_sigma
-  ret float %t
-}
+declare float @pbrt_sample_exponential_inv(float, float) nounwind memory(none)
 
 define internal i32 @volpath_mat_is_pure_delta_fast(ptr readonly captures(none) %mats, i32 %n_mats, i32 %mat_id, i32 %mk, i32 %do_reg) nounwind memory(read) alwaysinline {
 entry:
@@ -822,7 +813,7 @@ rt_in_loop:
   %ru_in = phi <4 x float> [ %ru_s, %rt_seg_prep ], [ %ru_up, %rt_step_cont ]
   %u_in = phi float [ %u_rt_s, %rt_seg_prep ], [ %u_rt_n, %rt_step_cont ]
 
-  %dt_step = call float @sample_exp_dist_inv(float %u_in, float %inv_maj0)
+  %dt_step = call float @pbrt_sample_exponential_inv(float %u_in, float %inv_maj0)
   %t_next = fadd float %t_cur, %dt_step
   %u_rt_n = call float @lml_rng_uniform_f32(ptr %rng)
   %in_seg = fcmp olt float %t_next, %seg_t1
@@ -1339,7 +1330,7 @@ m_in_loop:
   %rl_in = phi <4 x float> [ %rl_ms, %m_seg_prep ], [ %rl_null, %m_null_cont ]
   %u_in_m = phi float [ %um_s, %m_seg_prep ], [ %u_maj_n, %m_null_cont ]
 
-  %mdt_st = call float @sample_exp_dist_inv(float %u_in_m, float %inv_mm0)
+  %mdt_st = call float @pbrt_sample_exponential_inv(float %u_in_m, float %inv_mm0)
   %mt_next = fadd float %mt_cur, %mdt_st
   %u_maj_n = call float @lml_rng_uniform_f32(ptr %rng)
   %m_in = fcmp olt float %mt_next, %ms_t1

@@ -783,6 +783,12 @@ done:
 define internal void @test_p5_reg_hair_inf() nounwind {
 entry:
   call void @p5_begin(ptr @n_p5_7)
+  ; x/s = 90: exp(-90) is subnormal, but dividing by s gives a normal PDF.
+  %tail = call float @pbrt_hair_np_eval(float 2.8125, i32 0, float 0.03125, float 1.0, float 0.0, float 0.0)
+  %above = fcmp ogt float %tail, 0x3821D844E0000000
+  %below = fcmp olt float %tail, 0x3821D85C40000000
+  %inside = and i1 %above, %below
+  call void @p5_chk(i1 %inside)
   %r_pinf = call float @pbrt_hair_np_eval(float 0x7FF0000000000000, i32 0, float 0.25, float 1.0, float 0.5, float 0.25)
   %r_ninf = call float @pbrt_hair_np_eval(float 0xFFF0000000000000, i32 1, float 0.25, float 1.0, float 0.5, float 0.25)
   %r_nan = call float @pbrt_hair_np_eval(float 0x7FF8000000000000, i32 2, float 0.25, float 1.0, float 0.5, float 0.25)

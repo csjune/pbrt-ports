@@ -1287,6 +1287,298 @@ entry:
   ret void
 }
 
+; Numerical and geometric fidelity: compare to analytic values, not just two
+; evaluation paths that could both have been rounded to the same value.
+%struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32 }
+%struct.RGBSigmoidPoly = type { float, float, float }
+%struct.PbrtShape = type { i32, %struct.Transform, float, float, float, float, float, float, ptr, i32, i32, i32, i32, i32, i32 }
+declare float @pbrt_sample_exponential_inv(float, float)
+declare <4 x float> @pbrt_blackbody_spec4(<4 x float>, float)
+declare float @pbrt_blackbody_normalized(float, float)
+declare <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly, <4 x float>)
+declare <4 x float> @pbrt_rgb_poly4_eval(<4 x float>, <4 x float>)
+declare <4 x float> @pbrt_light_le(ptr, %struct.Vec3f, <4 x float>)
+declare <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f, <4 x float>)
+declare i32 @pbrt_scene_finalize(ptr)
+declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
+declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr)
+declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
+declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
+declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
+declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
+
+@fp_tail = private unnamed_addr constant [29 x i8] c"parity/full_exponential_tail\00", align 1
+@fp_spec = private unnamed_addr constant [35 x i8] c"parity/spectral_sqrt_and_blackbody\00", align 1
+@fp_env = private unnamed_addr constant [40 x i8] c"parity/fp32_environment_rgb_and_density\00", align 1
+@fp_ply = private unnamed_addr constant [35 x i8] c"parity/mixed_ply_and_bilinear_hits\00", align 1
+@fp_quad = private unnamed_addr constant [34 x i8] c"parity/analytic_emitter_area_pdfs\00", align 1
+@fp_patch = private unnamed_addr constant [32 x i8] c"parity/warped_emitter_area_pdfs\00", align 1
+@fp_pmf = private unnamed_addr constant [33 x i8] c"parity/area_light_bvh_sample_pmf\00", align 1
+@fp_ply_file = private unnamed_addr constant [23 x i8] c"/tmp/pbrt-fp-mixed.ply\00", align 1
+@fp_pbrt_file = private unnamed_addr constant [24 x i8] c"/tmp/pbrt-fp-mixed.pbrt\00", align 1
+@fp_mesh = private unnamed_addr constant [246 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 7\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 2\0Aproperty list uchar int vertex_indices\0Aproperty int face_indices\0Aend_header\0A0 0 0\0A1 0 0\0A1 1 1\0A0 1 0\0A2 0 0\0A3 0 0\0A2 1 0\0A4 0 1 2 3 42\0A3 4 5 6 9\0A\00", align 1
+@fp_scene = private unnamed_addr constant [617 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 1 1]\0AAttributeBegin\0ATranslate 4 0 0\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAttributeEnd\0AAttributeBegin\0ATranslate 10 0 0\0AShape \22sphere\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 14 0 0\0AScale 2 3 1\0AShape \22disk\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 20 0 0\0AShape \22cylinder\22 \22float radius\22 1 \22float zmin\22 -1 \22float zmax\22 1\0AAttributeEnd\0ATranslate 24 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0  1 0 0  0 1 0  1 1 1]\0A\00", align 1
+
+define internal void @test_fp_math() nounwind {
+entry:
+  ; OneMinusEpsilon leaves a 2^-24 survival probability.
+  %t = call float @pbrt_sample_exponential_inv(float 0x3FEFFFFFE0000000, float 1.0)
+  %a = call i1 @approx_f(float %t, float 0x4030A2B240000000, float 0x3EC0C6F7A0000000)
+  %edge = call float @pbrt_sample_exponential_inv(float 1.0, float 0.5)
+  %b = call i1 @approx_f(float %edge, float 0x4020A2B240000000, float 0x3EC0C6F7A0000000)
+  %both = and i1 %a, %b
+  %pass = zext i1 %both to i32
+  call void @lml_test_record(ptr @fp_tail, i32 %pass)
+
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %sw, 0
+  %bb = call <4 x float> @pbrt_blackbody_spec4(<4 x float> %lams, float 1600.0)
+  %l0 = extractelement <4 x float> %lams, i32 0
+  %b0 = extractelement <4 x float> %bb, i32 0
+  %ref = call float @pbrt_blackbody_normalized(float %l0, float 1600.0)
+  %bbok = fcmp oeq float %b0, %ref
+  ; x = -1/sqrt(3) maps to 0.25 for both ordinary and baked spectra.
+  %raw = call <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly {float 0.0, float 0.0, float 0xBFE279A740000000}, <4 x float> %lams)
+  %bake = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> <float 0.0, float 0.0, float 0xBFE279A740000000, float 1.0>, <4 x float> %lams)
+  %same = fcmp oeq <4 x float> %raw, %bake
+  %exact = fcmp oeq <4 x float> %raw, <float 0.25, float 0.25, float 0.25, float 0.25>
+  %lanes = and <4 x i1> %same, %exact
+  %all = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %lanes)
+  %ok = and i1 %all, %bbok
+  %ok_i = zext i1 %ok to i32
+  call void @lml_test_record(ptr @fp_spec, i32 %ok_i)
+  ret void
+}
+
+; 4096 texels triggered the old Half packing. Left and right luminances
+; are in a 1:2 ratio, with values that cannot be represented in Half.
+define internal void @test_fp_env() nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  %lt = alloca %struct.PbrtLight, align 16
+  store %struct.PbrtLight zeroinitializer, ptr %lt, align 16
+  %rc = call i32 @lml_img_init(ptr %img, i32 64, i32 64, i32 3, i32 2, i32 0)
+  %allocated = icmp ne i32 %rc, 0
+  br i1 %allocated, label %fill, label %end
+fill:
+  %i = phi i32 [ 0, %entry ], [ %next, %fill ]
+  %x = and i32 %i, 63
+  %y = lshr i32 %i, 6
+  %left = icmp ult i32 %x, 32
+  %v = select i1 %left, float 1.000244140625, float 2.00048828125
+  call void @lml_img_set_channel(ptr %img, i32 %x, i32 %y, i32 0, float %v)
+  call void @lml_img_set_channel(ptr %img, i32 %x, i32 %y, i32 1, float %v)
+  call void @lml_img_set_channel(ptr %img, i32 %x, i32 %y, i32 2, float %v)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 4096
+  br i1 %more, label %fill, label %sample
+sample:
+  %xf = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 1
+  %sp = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 3
+  %ip = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 11
+  store i32 5, ptr %lt, align 4
+  call void @pbrt_xform_identity(ptr %xf)
+  store float 1.0, ptr %sp, align 4
+  store ptr %img, ptr %ip, align 8
+  call void @pbrt_light_preprocess(ptr %lt, ptr null, %struct.Bounds3f zeroinitializer)
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.25)
+  %lam = extractvalue %struct.SampledWavelengths %sw, 0
+  %s = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.125, float 0.25}, float 0.5, <4 x float> %lam, i32 0)
+  %wi = extractvalue %struct.LightLiSample %s, 1
+  %pdf = extractvalue %struct.LightLiSample %s, 2
+  %query = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %wi, i32 0)
+  %match = fcmp oeq float %pdf, %query
+  %density = call i1 @approx_f(float %pdf, float 0x3FAB2995E0000000, float 0x3E7AD7F2A0000000)
+  %L = extractvalue %struct.LightLiSample %s, 0
+  %rgb = call %struct.Vec3f @pbrt_vec3_make(float 1.000244140625, float 1.000244140625, float 1.000244140625)
+  %ref = call <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f %rgb, <4 x float> %lam)
+  %eq = fcmp oeq <4 x float> %L, %ref
+  %color = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %eq)
+  %m = and i1 %match, %density
+  ; Direct environment visibility must index the correct (bright) texel too.
+  %right = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f {float 0.75, float 0.25})
+  %le = call <4 x float> @pbrt_light_le(ptr %lt, %struct.Vec3f %right, <4 x float> %lam)
+  %rgb2 = call %struct.Vec3f @pbrt_vec3_make(float 2.00048828125, float 2.00048828125, float 2.00048828125)
+  %bright = call <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f %rgb2, <4 x float> %lam)
+  %eq2 = fcmp oeq <4 x float> %le, %bright
+  %direct = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %eq2)
+  %both = and i1 %direct, %color
+  %pass = and i1 %m, %both
+  call void @pbrt_light_free(ptr %lt)
+  call void @lml_img_free(ptr %img)
+  br label %end
+end:
+  %ok = phi i1 [ false, %entry ], [ %pass, %sample ]
+  %res = zext i1 %ok to i32
+  call void @lml_test_record(ptr @fp_env, i32 %res)
+  ret void
+}
+
+define internal i1 @check_fp_hit(ptr %bvh, float %x, float %y, float %z, i32 %lid) nounwind {
+entry:
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %o = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float 2.0)
+  %d = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %o, %struct.Vec3f %d, float 8.0, ptr %si)
+  %valid = icmp ne i32 %hit, 0
+  br i1 %valid, label %check, label %miss
+check:
+  %zp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 0, i32 2
+  %lp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 10
+  %actual = load float, ptr %zp, align 4
+  %id = load i32, ptr %lp, align 4
+  %a = call i1 @approx_f(float %actual, float %z, float 0x3EC0C6F7A0000000)
+  %b = icmp eq i32 %id, %lid
+  %ok = and i1 %a, %b
+  ret i1 %ok
+miss:
+  ret i1 false
+}
+
+; At the same (u,v), SampleLe, PDF_Le, SampleLi and PDF_Li must use
+; the local area measure. Place the reference one unit along the normal.
+define internal i1 @check_fp_area(ptr %lights, i64 %idx, float %area_pdf, %struct.Vec2f %uv) nounwind {
+entry:
+  %le = alloca %struct.LightLeSample, align 16
+  %pp = alloca float, align 4
+  %pd = alloca float, align 4
+  %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %idx
+  %sw = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.25)
+  %lam = extractvalue %struct.SampledWavelengths %sw, 0
+  %rc = call i32 @pbrt_light_sample_le(ptr %lt, ptr null, %struct.Vec2f %uv, %struct.Vec2f %uv, float 0.5, <4 x float> %lam, ptr %le)
+  %valid = icmp ne i32 %rc, 0
+  br i1 %valid, label %check, label %fail
+check:
+  %s = load %struct.LightLeSample, ptr %le, align 16
+  %p = extractvalue %struct.LightLeSample %s, 1
+  %d = extractvalue %struct.LightLeSample %s, 2
+  %n = extractvalue %struct.LightLeSample %s, 3
+  %pos = extractvalue %struct.LightLeSample %s, 4
+  %dir = extractvalue %struct.LightLeSample %s, 5
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %d, i32 1, ptr %pp, ptr %pd)
+  %qp = load float, ptr %pp, align 4
+  %qd = load float, ptr %pd, align 4
+  %ref = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %n)
+  %li = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %ref, %struct.Vec3f %n, %struct.Vec2f %uv, float 0.5, <4 x float> %lam, i32 0)
+  %wi = extractvalue %struct.LightLiSample %li, 1
+  %pdf = extractvalue %struct.LightLiSample %li, 2
+  %pdf2 = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %ref, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec3f %wi, i32 0)
+  %a = call i1 @approx_f(float %pos, float %area_pdf, float 0x3EC0C6F7A0000000)
+  %b = call i1 @approx_f(float %dir, float %qd, float 0x3EC0C6F7A0000000)
+  %c = call i1 @approx_f(float %pdf, float %area_pdf, float 0x3EE0C6F7A0000000)
+  %e = call i1 @approx_f(float %pdf, float %pdf2, float 0x3EC0C6F7A0000000)
+  %f = fcmp oeq float %pos, %qp
+  %ab = and i1 %a, %b
+  %ce = and i1 %c, %e
+  %both = and i1 %ab, %ce
+  %ok = and i1 %both, %f
+  ret i1 %ok
+fail:
+  ret i1 false
+}
+
+define internal void @test_fp_geometry() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %pmf = alloca float, align 4
+  call void @pbrt_scene_init(ptr %sc)
+  %w0 = call i32 @pbrt_write_entire_file(ptr @fp_ply_file, ptr @fp_mesh, i64 245)
+  %w1 = call i32 @pbrt_write_entire_file(ptr @fp_pbrt_file, ptr @fp_scene, i64 616)
+  %rc = call i32 @pbrt_parse_scene_file(ptr @fp_pbrt_file, ptr %sc)
+  %rc1 = call i32 @pbrt_scene_finalize(ptr %sc)
+  %nlp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
+  %nsp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 30
+  %nl = load i32, ptr %nlp, align 4
+  %ns = load i32, ptr %nsp, align 4
+  %l_ok = icmp eq i32 %nl, 6
+  %s_ok = icmp eq i32 %ns, 6
+  %sizes = and i1 %l_ok, %s_ok
+  %written = and i32 %w0, %w1
+  %scene_ok = and i32 %rc, %rc1
+  %ready = and i32 %written, %scene_ok
+  %parsed = icmp ne i32 %ready, 0
+  %run = and i1 %sizes, %parsed
+  br i1 %run, label %hits, label %end
+hits:
+  ; z = u*v: a triangulation would hit z=0 or z=1/2, not z=1/4.
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %p0 = call i1 @check_fp_hit(ptr %bvh, float 0.5, float 0.5, float 0.25, i32 -1)
+  %p1 = call i1 @check_fp_hit(ptr %bvh, float 4.5, float 0.5, float 0.25, i32 0)
+  %p2 = call i1 @check_fp_hit(ptr %bvh, float 6.25, float 0.25, float 0.0, i32 1)
+  %p3 = call i1 @check_fp_hit(ptr %bvh, float 24.5, float 0.5, float 0.25, i32 5)
+  %p4 = call i1 @check_fp_hit(ptr %bvh, float 10.5, float 0.0, float 0x3FEBB67AE0000000, i32 2)
+  %p5 = call i1 @check_fp_hit(ptr %bvh, float 2.25, float 0.25, float 0.0, i32 -1)
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 29
+  %sh = load ptr, ptr %sp, align 8
+  %fidp = getelementptr %struct.PbrtShape, ptr %sh, i64 0, i32 2
+  %fid = load i32, ptr %fidp, align 4
+  %face = icmp eq i32 %fid, 42
+  %h0 = and i1 %p0, %p1
+  %h1 = and i1 %p2, %p3
+  %h2 = and i1 %p4, %p5
+  %h3 = and i1 %h0, %h1
+  %h4 = and i1 %h2, %face
+  %hit = and i1 %h3, %h4
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
+  %ls = load ptr, ptr %lp, align 8
+  %midpoint = insertvalue %struct.Vec2f {float 0.5, float 0.0}, float 0.5, 1
+  ; Sphere/cylinder: 4*pi. Disk under Scale(2,3,1): 6*pi.
+  %a = call i1 @check_fp_area(ptr %ls, i64 2, float 0x3FB45F3060000000, %struct.Vec2f %midpoint)
+  %b = call i1 @check_fp_area(ptr %ls, i64 3, float 0x3FAB2995E0000000, %struct.Vec2f %midpoint)
+  %c = call i1 @check_fp_area(ptr %ls, i64 4, float 0x3FB45F3060000000, %struct.Vec2f %midpoint)
+  %ab = and i1 %a, %b
+  %quads = and i1 %ab, %c
+  ; |(1,0,v) x (0,1,u)| = sqrt(1.5) at the center of either patch.
+  %e = call i1 @check_fp_area(ptr %ls, i64 0, float 0x3FEA20BD80000000, %struct.Vec2f %midpoint)
+  %f = call i1 @check_fp_area(ptr %ls, i64 5, float 0x3FEA20BD80000000, %struct.Vec2f %midpoint)
+  %center_ok = and i1 %e, %f
+  ; A constant density matching the center would fail at (1/4, 3/4).
+  %off = call i1 @check_fp_area(ptr %ls, i64 5, float 0x3FE91A5560000000, %struct.Vec2f {float 0.25, float 0.75})
+  %pdf_ok = and i1 %center_ok, %off
+  ; Power uses the 3x3 midpoint estimate, not the area of two triangles.
+  %ap = getelementptr %struct.PbrtLight, ptr %ls, i64 0, i32 6
+  %estimate = load float, ptr %ap, align 4
+  %est_ok = call i1 @approx_f(float %estimate, float 0x3FF4651040000000, float 0x3EB0C6F7A0000000)
+  %patches = and i1 %pdf_ok, %est_ok
+  %sampler = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 22
+  %q = call %struct.Vec3f @pbrt_vec3_make(float 9.0, float 2.0, float 3.0)
+  br label %pmf_loop
+pmf_loop:
+  %i = phi i32 [ 0, %hits ], [ %next, %pmf_loop ]
+  %all = phi i1 [ true, %hits ], [ %acc, %pmf_loop ]
+  %x = uitofp i32 %i to float
+  %mid = fadd float %x, 0.5
+  %u = fmul float %mid, 0.015625
+  %id = call i32 @pbrt_light_sampler_sample(ptr %sampler, %struct.Vec3f %q, %struct.Vec3f zeroinitializer, float %u, ptr %pmf)
+  %prob = load float, ptr %pmf, align 4
+  %prob2 = call float @pbrt_light_sampler_pmf(ptr %sampler, %struct.Vec3f %q, %struct.Vec3f zeroinitializer, i32 %id)
+  %positive = fcmp ogt float %prob, 0.0
+  %eq = call i1 @approx_f(float %prob, float %prob2, float 0x3E7AD7F2A0000000)
+  %same = and i1 %positive, %eq
+  %acc = and i1 %all, %same
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 64
+  br i1 %more, label %pmf_loop, label %end
+end:
+  %r0 = phi i1 [ false, %entry ], [ %hit, %pmf_loop ]
+  %r1 = phi i1 [ false, %entry ], [ %quads, %pmf_loop ]
+  %r2 = phi i1 [ false, %entry ], [ %patches, %pmf_loop ]
+  %r3 = phi i1 [ false, %entry ], [ %acc, %pmf_loop ]
+  %i0 = zext i1 %r0 to i32
+  %i1 = zext i1 %r1 to i32
+  %i2 = zext i1 %r2 to i32
+  %i3 = zext i1 %r3 to i32
+  call void @lml_test_record(ptr @fp_ply, i32 %i0)
+  call void @lml_test_record(ptr @fp_quad, i32 %i1)
+  call void @lml_test_record(ptr @fp_patch, i32 %i2)
+  call void @lml_test_record(ptr @fp_pmf, i32 %i3)
+  call void @pbrt_scene_free(ptr %sc)
+  %d0 = call i32 @lml_fs_remove(ptr @fp_ply_file)
+  %d1 = call i32 @lml_fs_remove(ptr @fp_pbrt_file)
+  ret void
+}
+
 define dso_local void @test_parity_fixes_all() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
@@ -1299,5 +1591,8 @@ entry:
   call void @test_fix9_cond_tex_reflectance()
   call void @test_fix10_tri_n_bump_tan()
   call void @test_fix11_halton_dp_and_filtersamp()
+  call void @test_fp_math()
+  call void @test_fp_env()
+  call void @test_fp_geometry()
   ret void
 }

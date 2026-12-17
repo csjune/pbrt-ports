@@ -108,8 +108,11 @@
 %struct.PbrtPlArena = type { ptr, i64, i64, ptr, i32, i32 }
 ; Deferred unique MIPMap entry: (0:path, 1:wrap, 2:fmode, 3:max_aniso, 4:mm, 5:used, 6:decode_ok, 7:is_linear)
 %struct.MipCacheEntry = type { ptr, i32, i32, float, ptr, i32, i32, i32 }
-; Deferred non-emissive PLY mesh entry: (0:path, 1:ctm, 2:proto (null=scene), 3:mesh_idx, 4:skip_xform)
-%struct.DeferredPly = type { ptr, %struct.Transform, ptr, i32, i32 }
+; lml-ext/ply: arrays for vertices, triangle indices, bilinear indices and
+; optional face IDs (triangle IDs followed by quad IDs).
+%struct.LmlPlyTriQuadMesh = type { i32, i32, ptr, ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, ptr }
+; Deferred non-emissive PLY mesh entry: (0:path, 1:ctm, 2:proto (null=scene), 3:mesh_idx, 4:flags, 5:pending mixed mesh)
+%struct.DeferredPly = type { ptr, %struct.Transform, ptr, i32, i32, %struct.LmlPlyTriQuadMesh }
 ; Deferred geometric displacement entry: (0:proto (null=scene), 1:mesh_idx, 2:disp_tid, 3:edge_length, 4:has_ctm, 5:ctm)
 %struct.DeferredDisp = type { ptr, i32, i32, float, i32, %struct.Transform }
 ; Named coordinate system entry (CoordinateSystem / CoordSysTransform)
@@ -222,6 +225,8 @@ declare void @pbrt_image_convert_to_srgb(ptr)
 declare void @lml_img_free(ptr)
 declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float)
 declare i32 @pbrt_ply_read(ptr, ptr)
+declare i32 @lml_ply_triquad_read_file(ptr, ptr)
+declare void @lml_ply_triquad_free(ptr)
 
 declare ptr @pbrt_strdup(ptr)
 declare ptr @pbrt_path_dirname(ptr)
@@ -1331,6 +1336,8 @@ append:
   %d2 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 2
   %d3 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 3
   %d4 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 4
+  %d5 = getelementptr %struct.DeferredPly, ptr %dst, i64 0, i32 5
+  store %struct.LmlPlyTriQuadMesh zeroinitializer, ptr %d5, align 8
   store ptr %path_owned, ptr %d0, align 8
   call void @llvm.memcpy.p0.p0.i64(ptr %d1, ptr %ctm, i64 128, i1 false)
   store ptr %proto, ptr %d2, align 8
@@ -1398,9 +1405,28 @@ step:
   %sx_p = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 4
   %path = load ptr, ptr %ep_p, align 8
   call void @llvm.memset.p0.i64(ptr %tmp_mesh, i8 0, i64 %msz, i1 false)
+  %sx = load i32, ptr %sx_p, align 4
+  %displace = trunc i32 %sx to i1
+  br i1 %displace, label %triangulate, label %mixed
+triangulate:
+  ; Like upstream, geometric displacement operates on triangles in object space.
   %pok = call i32 @pbrt_ply_read(ptr %path, ptr %tmp_mesh)
   %ply_ok = icmp ne i32 %pok, 0
   br i1 %ply_ok, label %xform, label %next
+mixed:
+  %tq = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 5
+  %read = call i32 @lml_ply_triquad_read_file(ptr %path, ptr %tq)
+  %valid = icmp ne i32 %read, 0
+  br i1 %valid, label %check_quads, label %next
+check_quads:
+  %nqp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 8
+  %nq = load i32, ptr %nqp, align 4
+  %pending = icmp ne i32 %nq, 0
+  br i1 %pending, label %next, label %triangles
+triangles:
+  call void @take_triangles(ptr %tmp_mesh, ptr %tq)
+  call void @lml_ply_triquad_free(ptr %tq)
+  br label %xform
 xform:
   %pnvp = getelementptr %struct.PbrtTriMesh, ptr %tmp_mesh, i64 0, i32 0
   %pntp = getelementptr %struct.PbrtTriMesh, ptr %tmp_mesh, i64 0, i32 1
@@ -1702,11 +1728,40 @@ run:
   br i1 %is_one, label %run_one, label %run_par
 run_one:
   call void @load_ply_worker(i64 0, i64 1, i32 0, ptr %job)
-  br label %done
+  br label %merge
 run_par:
   %c64 = sext i32 %cnt to i64
   call void @lml_parallel_for(i64 0, i64 %c64, i64 1, ptr @load_ply_worker, ptr %job)
-  br label %done
+  br label %merge
+merge:
+  ; Never grow scene/prototype shape arrays on the worker threads.
+  %idx = phi i32 [ 0, %run_one ], [ 0, %run_par ], [ %inc, %next ]
+  %i = zext i32 %idx to i64
+  %e = getelementptr %struct.DeferredPly, ptr %arr, i64 %i
+  %tq = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 5
+  %nqp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 8
+  %nq = load i32, ptr %nqp, align 4
+  %pending = icmp ne i32 %nq, 0
+  br i1 %pending, label %install, label %next
+install:
+  %ctm = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 1
+  %prp = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 2
+  %mip = getelementptr %struct.DeferredPly, ptr %e, i64 0, i32 3
+  %pr = load ptr, ptr %prp, align 8
+  %mid = load i32, ptr %mip, align 4
+  %mid64 = zext i32 %mid to i64
+  %is_proto = icmp ne ptr %pr, null
+  %pmp = getelementptr %struct.PbrtProto, ptr %pr, i64 0, i32 1
+  %smp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %mp = select i1 %is_proto, ptr %pmp, ptr %smp
+  %meshes = load ptr, ptr %mp, align 8
+  %mesh = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %mid64
+  %has_tri = call i1 @install_ply(ptr %ctx, ptr %pr, ptr %ctm, ptr %mesh, ptr %tq, i1 false)
+  br label %next
+next:
+  %inc = add i32 %idx, 1
+  %more = icmp ult i32 %inc, %cnt
+  br i1 %more, label %merge, label %done
 done:
   ret void
 }
@@ -4091,13 +4146,22 @@ ret_fail:
 ; Attach AreaLight to newly added mesh if current GfxState has AreaLightSource
 ; ============================================================================
 
-define internal void @maybe_attach_area_light(ptr %ctx, i32 %mesh_id) nounwind {
+define internal void @maybe_attach_area_light(ptr %ctx, i32 %id) nounwind {
+entry:
+  call void @attach_emitter(ptr %ctx, i32 %id, i1 false)
+  ret void
+}
+
+; Keep indices while the scene arrays can move. Shapes use ~id and meshes use id.
+define internal void @attach_emitter(ptr %ctx, i32 %id, i1 %is_shape) nounwind {
 entry:
   %lt = alloca %struct.PbrtLight, align 16
   %cp_al_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 51
   %cp_al = load ptr, ptr %cp_al_p, align 8
   %in_pr_al = icmp ne ptr %cp_al, null
-  %bad_mid0 = icmp slt i32 %mesh_id, 0
+  %sid = xor i32 %id, -1
+  %mesh_id = select i1 %is_shape, i32 %sid, i32 %id
+  %bad_mid0 = icmp slt i32 %id, 0
   %bad_mid = or i1 %bad_mid0, %in_pr_al
   br i1 %bad_mid, label %done, label %chk_al
 chk_al:
@@ -4132,13 +4196,23 @@ make_al:
   %scale_eff = fmul float %aS, 0x3F832A7320000000 ; / CIE_Y_integral (106.856895)
 
   ; Detect constant zero-alpha invisible area light (matching v4 lights.cpp:691-707 -> is_delta=1 in l9 bit 1)
+  %idx = zext i32 %id to i64
+  br i1 %is_shape, label %al_shape, label %al_mesh
+al_shape:
+  %shp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 29
+  %shapes = load ptr, ptr %shp, align 8
+  %sh_flags = getelementptr %struct.PbrtShape, ptr %shapes, i64 %idx, i32 11
+  %sh_lid = getelementptr %struct.PbrtShape, ptr %shapes, i64 %idx, i32 10
+  br label %al_chk_inv
+al_mesh:
   %al_mp_arr = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
   %al_meshes = load ptr, ptr %al_mp_arr, align 8
-  %al_m_ok = icmp ne ptr %al_meshes, null
-  br i1 %al_m_ok, label %al_chk_inv, label %al_store_l9
+  %m_flags = getelementptr %struct.PbrtTriMesh, ptr %al_meshes, i64 %idx, i32 8
+  %m_lid = getelementptr %struct.PbrtTriMesh, ptr %al_meshes, i64 %idx, i32 7
+  br label %al_chk_inv
 al_chk_inv:
-  %al_m64 = sext i32 %mesh_id to i64
-  %al_mf8p = getelementptr %struct.PbrtTriMesh, ptr %al_meshes, i64 %al_m64, i32 8
+  %al_mf8p = phi ptr [ %sh_flags, %al_shape ], [ %m_flags, %al_mesh ]
+  %alp = phi ptr [ %sh_lid, %al_shape ], [ %m_lid, %al_mesh ]
   %al_mf8 = load i32, ptr %al_mf8p, align 4
   %al_ab = lshr i32 %al_mf8, 1
   %al_hab = icmp ugt i32 %al_ab, 0
@@ -4168,7 +4242,7 @@ al_chk_val:
   %al_inv_bit = select i1 %al_is_z, i32 2, i32 0
   br label %al_store_l9
 al_store_l9:
-  %al_inv = phi i32 [ 0, %make_al ], [ 0, %al_chk_inv ], [ 0, %al_chk_tex ], [ 0, %al_chk_t0 ], [ %al_inv_bit, %al_chk_val ]
+  %al_inv = phi i32 [ 0, %al_chk_inv ], [ 0, %al_chk_tex ], [ 0, %al_chk_t0 ], [ %al_inv_bit, %al_chk_val ]
   %aT_b0 = and i32 %aT, 1
   %aT_pk = or i32 %aT_b0, %al_inv
 
@@ -4184,15 +4258,6 @@ al_store_l9:
   %lid_bad = icmp slt i32 %lid, 0
   br i1 %lid_bad, label %done, label %patch_mesh
 patch_mesh:
-  ; Patch mesh.area_light_id = lid
-  %mp_arr = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
-  %meshes = load ptr, ptr %mp_arr, align 8
-  %m_null = icmp eq ptr %meshes, null
-  br i1 %m_null, label %done, label %do_patch
-do_patch:
-  %m64 = sext i32 %mesh_id to i64
-  %mp = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %m64
-  %alp = getelementptr %struct.PbrtTriMesh, ptr %mp, i64 0, i32 7
   store i32 %lid, ptr %alp, align 4
   br label %done
 done:
@@ -4200,283 +4265,8 @@ done:
 }
 
 ; ============================================================================
-; Area-Light Tessellation Helpers for Analytic Shapes (Sphere/Disk/Cyl/Curve)
+; Curve emitters
 ; ============================================================================
-
-define internal void @tessellate_quadric_area_light(ptr %ctx, ptr %shape, i32 %mesh_flags) nounwind {
-entry:
-  %mesh = alloca %struct.PbrtTriMesh, align 8
-  %sc = load ptr, ptr %ctx, align 8
-  %mszp = getelementptr %struct.PbrtTriMesh, ptr null, i64 1
-  %msz = ptrtoint ptr %mszp to i64
-  call void @llvm.memset.p0.i64(ptr %mesh, i8 0, i64 %msz, i1 false)
-
-  %sf0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 0
-  %sf1 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
-  %sf1_m = getelementptr %struct.Transform, ptr %sf1, i64 0, i32 0
-  %sf2 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
-  %sf3 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
-  %sf4 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
-  %sf5 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
-  %sf6 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 6
-  %sf7 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 7
-  %sf9 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 9
-  %sf11 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
-  %sf13 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 13
-  %sf14 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 14
-
-  %kind = load i32, ptr %sf0, align 4
-  %rad = load float, ptr %sf2, align 4
-  %p3 = load float, ptr %sf3, align 4
-  %p4 = load float, ptr %sf4, align 4
-  %phimax = load float, ptr %sf5, align 4
-  %tz0 = load float, ptr %sf6, align 4
-  %tz1 = load float, ptr %sf7, align 4
-  %mat_id = load i32, ptr %sf9, align 4
-  %rev = load i32, ptr %sf11, align 4
-  %imed = load i32, ptr %sf13, align 4
-  %omed = load i32, ptr %sf14, align 4
-
-  %rad_ok = fcmp ogt float %rad, 0.0
-  %phi_ok = fcmp ogt float %phimax, 0.0
-  %ok0 = and i1 %rad_ok, %phi_ok
-  br i1 %ok0, label %dispatch, label %ret_void
-
-dispatch:
-  %is_sph = icmp eq i32 %kind, 0
-  br i1 %is_sph, label %do_sph, label %do_ring
-
-do_sph:
-  ; 16 stacks x 32 slices -> 561 verts, 1024 tris
-  %spP = call ptr @lml_alloc_zero(i64 6732)
-  %spN = call ptr @lml_alloc_zero(i64 6732)
-  %spI = call ptr @lml_alloc_zero(i64 12288)
-  %sn0 = icmp eq ptr %spP, null
-  %sn1 = icmp eq ptr %spN, null
-  %sn2 = icmp eq ptr %spI, null
-  %sn01 = or i1 %sn0, %sn1
-  %sn_bad = or i1 %sn01, %sn2
-  br i1 %sn_bad, label %fail_sph, label %sph_v_j
-sph_v_j:
-  %sj = phi i32 [ 0, %do_sph ], [ %sj1, %sph_v_j_end ]
-  %sj_done = icmp sgt i32 %sj, 16
-  br i1 %sj_done, label %sph_i_j, label %sph_v_j_body
-sph_v_j_body:
-  %sjf = sitofp i32 %sj to float
-  %sv = fdiv float %sjf, 16.0
-  %dth = fsub float %tz0, %tz1
-  %th_o = fmul float %sv, %dth
-  %th = fadd float %tz1, %th_o
-  %sth = call float @lml_sinf(float %th)
-  %cth = call float @lml_cosf(float %th)
-  %sj33 = mul i32 %sj, 33
-  br label %sph_v_i
-sph_v_i:
-  %si = phi i32 [ 0, %sph_v_j_body ], [ %si1, %sph_v_i_step ]
-  %si_done = icmp sgt i32 %si, 32
-  br i1 %si_done, label %sph_v_j_end, label %sph_v_i_step
-sph_v_i_step:
-  %sif = sitofp i32 %si to float
-  %su = fdiv float %sif, 32.0
-  %sph = fmul float %su, %phimax
-  %sp_s = call float @lml_sinf(float %sph)
-  %cp_s = call float @lml_cosf(float %sph)
-  %nx_l = fmul float %sth, %cp_s
-  %ny_l = fmul float %sth, %sp_s
-  %px_l = fmul float %rad, %nx_l
-  %py_l = fmul float %rad, %ny_l
-  %pz_l = fmul float %rad, %cth
-  %pl_s = call %struct.Vec3f @pbrt_vec3_make(float %px_l, float %py_l, float %pz_l)
-  %nl_s = call %struct.Vec3f @pbrt_vec3_make(float %nx_l, float %ny_l, float %cth)
-  %pw_s = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %sf1_m, %struct.Vec3f %pl_s)
-  %nw0_s = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %sf1, %struct.Vec3f %nl_s)
-  %nw_s = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nw0_s)
-  %vidx = add i32 %sj33, %si
-  %vidx64 = sext i32 %vidx to i64
-  %dst_vp = getelementptr %struct.Vec3f, ptr %spP, i64 %vidx64
-  %dst_vn = getelementptr %struct.Vec3f, ptr %spN, i64 %vidx64
-  store %struct.Vec3f %pw_s, ptr %dst_vp, align 4
-  store %struct.Vec3f %nw_s, ptr %dst_vn, align 4
-  %si1 = add i32 %si, 1
-  br label %sph_v_i
-sph_v_j_end:
-  %sj1 = add i32 %sj, 1
-  br label %sph_v_j
-
-sph_i_j:
-  %tj = phi i32 [ 0, %sph_v_j ], [ %tj1, %sph_i_j_end ]
-  %tj_done = icmp sge i32 %tj, 16
-  br i1 %tj_done, label %emit_mesh, label %sph_i_i
-sph_i_i:
-  %ti = phi i32 [ 0, %sph_i_j ], [ %ti1, %sph_i_step ]
-  %ti_done = icmp sge i32 %ti, 32
-  br i1 %ti_done, label %sph_i_j_end, label %sph_i_step
-sph_i_step:
-  %tj33 = mul i32 %tj, 33
-  %v00 = add i32 %tj33, %ti
-  %v01 = add i32 %v00, 1
-  %v10 = add i32 %v00, 33
-  %v11 = add i32 %v10, 1
-  %tj32 = shl i32 %tj, 5
-  %qidx = add i32 %tj32, %ti
-  %base_i = mul i32 %qidx, 6
-  %b64 = sext i32 %base_i to i64
-  %ip0 = getelementptr i32, ptr %spI, i64 %b64
-  %ip1 = getelementptr i32, ptr %ip0, i64 1
-  %ip2 = getelementptr i32, ptr %ip0, i64 2
-  %ip3 = getelementptr i32, ptr %ip0, i64 3
-  %ip4 = getelementptr i32, ptr %ip0, i64 4
-  %ip5 = getelementptr i32, ptr %ip0, i64 5
-  store i32 %v00, ptr %ip0, align 4
-  store i32 %v10, ptr %ip1, align 4
-  store i32 %v11, ptr %ip2, align 4
-  store i32 %v00, ptr %ip3, align 4
-  store i32 %v11, ptr %ip4, align 4
-  store i32 %v01, ptr %ip5, align 4
-  %ti1 = add i32 %ti, 1
-  br label %sph_i_i
-sph_i_j_end:
-  %tj1 = add i32 %tj, 1
-  br label %sph_i_j
-
-fail_sph:
-  call void @lml_free(ptr %spP)
-  call void @lml_free(ptr %spN)
-  call void @lml_free(ptr %spI)
-  ret void
-
-do_ring:
-  ; Disk (kind==1) or Cylinder (kind==2): 32 segments -> 66 verts, 64 tris
-  %is_dsk = icmp eq i32 %kind, 1
-  %rgP = call ptr @lml_alloc_zero(i64 792)
-  %rgN = call ptr @lml_alloc_zero(i64 792)
-  %rgI = call ptr @lml_alloc_zero(i64 768)
-  %rn0 = icmp eq ptr %rgP, null
-  %rn1 = icmp eq ptr %rgN, null
-  %rn2 = icmp eq ptr %rgI, null
-  %rn01 = or i1 %rn0, %rn1
-  %rn_bad = or i1 %rn01, %rn2
-  br i1 %rn_bad, label %fail_ring, label %ring_v
-ring_v:
-  %ri = phi i32 [ 0, %do_ring ], [ %ri1, %ring_v_step ]
-  %ri_done = icmp sgt i32 %ri, 32
-  br i1 %ri_done, label %ring_i, label %ring_v_step
-ring_v_step:
-  %rif = sitofp i32 %ri to float
-  %ru = fdiv float %rif, 32.0
-  %rph = fmul float %ru, %phimax
-  %rcp = call float @lml_cosf(float %rph)
-  %rsp = call float @lml_sinf(float %rph)
-  %r0 = select i1 %is_dsk, float %p4, float %rad
-  %z0 = select i1 %is_dsk, float %p3, float %p3
-  %z1 = select i1 %is_dsk, float %p3, float %p4
-  %x0_r = fmul float %r0, %rcp
-  %y0_r = fmul float %r0, %rsp
-  %x1_r = fmul float %rad, %rcp
-  %y1_r = fmul float %rad, %rsp
-  %nx_r = select i1 %is_dsk, float 0.0, float %rcp
-  %ny_r = select i1 %is_dsk, float 0.0, float %rsp
-  %nz_r = select i1 %is_dsk, float 1.0, float 0.0
-  %p0l = call %struct.Vec3f @pbrt_vec3_make(float %x0_r, float %y0_r, float %z0)
-  %p1l = call %struct.Vec3f @pbrt_vec3_make(float %x1_r, float %y1_r, float %z1)
-  %nl_r = call %struct.Vec3f @pbrt_vec3_make(float %nx_r, float %ny_r, float %nz_r)
-  %p0w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %sf1_m, %struct.Vec3f %p0l)
-  %p1w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %sf1_m, %struct.Vec3f %p1l)
-  %nw0_r = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %sf1, %struct.Vec3f %nl_r)
-  %nw_r = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nw0_r)
-  %rv0 = shl i32 %ri, 1
-  %rv1 = add i32 %rv0, 1
-  %rv0_64 = sext i32 %rv0 to i64
-  %rv1_64 = sext i32 %rv1 to i64
-  %rp0 = getelementptr %struct.Vec3f, ptr %rgP, i64 %rv0_64
-  %rp1 = getelementptr %struct.Vec3f, ptr %rgP, i64 %rv1_64
-  %rn_p0 = getelementptr %struct.Vec3f, ptr %rgN, i64 %rv0_64
-  %rn_p1 = getelementptr %struct.Vec3f, ptr %rgN, i64 %rv1_64
-  store %struct.Vec3f %p0w, ptr %rp0, align 4
-  store %struct.Vec3f %p1w, ptr %rp1, align 4
-  store %struct.Vec3f %nw_r, ptr %rn_p0, align 4
-  store %struct.Vec3f %nw_r, ptr %rn_p1, align 4
-  %ri1 = add i32 %ri, 1
-  br label %ring_v
-
-ring_i:
-  %qi = phi i32 [ 0, %ring_v ], [ %qi1, %ring_i_step ]
-  %qi_done = icmp sge i32 %qi, 32
-  br i1 %qi_done, label %emit_mesh, label %ring_i_step
-ring_i_step:
-  %qv0 = shl i32 %qi, 1
-  %qv1 = add i32 %qv0, 1
-  %qv2 = add i32 %qv0, 2
-  %qv3 = add i32 %qv0, 3
-  %qb = mul i32 %qi, 6
-  %qb64 = sext i32 %qb to i64
-  %qip0 = getelementptr i32, ptr %rgI, i64 %qb64
-  %qip1 = getelementptr i32, ptr %qip0, i64 1
-  %qip2 = getelementptr i32, ptr %qip0, i64 2
-  %qip3 = getelementptr i32, ptr %qip0, i64 3
-  %qip4 = getelementptr i32, ptr %qip0, i64 4
-  %qip5 = getelementptr i32, ptr %qip0, i64 5
-  %t1b = select i1 %is_dsk, i32 %qv1, i32 %qv2
-  %t2c = select i1 %is_dsk, i32 %qv2, i32 %qv1
-  store i32 %qv0, ptr %qip0, align 4
-  store i32 %t1b, ptr %qip1, align 4
-  store i32 %qv3, ptr %qip2, align 4
-  store i32 %qv0, ptr %qip3, align 4
-  store i32 %qv3, ptr %qip4, align 4
-  store i32 %t2c, ptr %qip5, align 4
-  %qi1 = add i32 %qi, 1
-  br label %ring_i
-
-fail_ring:
-  call void @lml_free(ptr %rgP)
-  call void @lml_free(ptr %rgN)
-  call void @lml_free(ptr %rgI)
-  ret void
-
-emit_mesh:
-  %out_nv = phi i32 [ 561, %sph_i_j ], [ 66, %ring_i ]
-  %out_nt = phi i32 [ 1024, %sph_i_j ], [ 64, %ring_i ]
-  %out_P = phi ptr [ %spP, %sph_i_j ], [ %rgP, %ring_i ]
-  %out_N = phi ptr [ %spN, %sph_i_j ], [ %rgN, %ring_i ]
-  %out_I = phi ptr [ %spI, %sph_i_j ], [ %rgI, %ring_i ]
-
-  %mf0 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 0
-  %mf1 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
-  %mf2 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
-  %mf3 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 3
-  %mf4 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 4
-  %mf5 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
-  %mf6 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 6
-  %mf7 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 7
-  %mf8 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 8
-  %mf9 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 9
-  %mf10 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 10
-  store i32 %out_nv, ptr %mf0, align 4
-  store i32 %out_nt, ptr %mf1, align 4
-  store ptr %out_P, ptr %mf2, align 8
-  store ptr %out_N, ptr %mf3, align 8
-  store ptr null, ptr %mf4, align 8
-  store ptr %out_I, ptr %mf5, align 8
-  store i32 %mat_id, ptr %mf6, align 4
-  store i32 -1, ptr %mf7, align 4
-  store i32 %mesh_flags, ptr %mf8, align 4
-  store i32 %imed, ptr %mf9, align 4
-  store i32 %omed, ptr %mf10, align 4
-
-  %mid = call i32 @pbrt_scene_add_mesh(ptr %sc, ptr %mesh)
-  %mid_ok = icmp sge i32 %mid, 0
-  br i1 %mid_ok, label %attach_al, label %free_out
-attach_al:
-  call void @maybe_attach_area_light(ptr %ctx, i32 %mid)
-  ret void
-free_out:
-  call void @lml_free(ptr %out_P)
-  call void @lml_free(ptr %out_N)
-  call void @lml_free(ptr %out_I)
-  br label %ret_void
-ret_void:
-  ret void
-}
 
 define internal void @tessellate_curve_area_light(ptr %ctx, ptr %curve, i32 %nseg) nounwind {
 entry:
@@ -4658,10 +4448,325 @@ ret_v:
 ; Shape Handlers (trianglemesh, plymesh)
 ; ============================================================================
 
+; Transfer only the triangle buffers; keep quad indices and face IDs owned by tq.
+; The six-field mesh prefix leaves the reserved material and medium IDs intact.
+define internal void @take_triangles(ptr %mesh, ptr %tq) nounwind {
+entry:
+  %ntp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 5
+  %ip = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 7
+  %nt = load i32, ptr %ntp, align 4
+  %count = udiv i32 %nt, 3
+  %idx = load ptr, ptr %ip, align 8
+  call void @llvm.memcpy.p0.p0.i64(ptr %mesh, ptr %tq, i64 32, i1 false)
+  %n = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
+  %i = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
+  store i32 %count, ptr %n, align 4
+  store ptr %idx, ptr %i, align 8
+  %vp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 2
+  call void @llvm.memset.p0.i64(ptr %vp, i8 0, i64 24, i1 false)
+  store ptr null, ptr %ip, align 8
+  ret void
+}
+
+; The inline bilinearmesh and PLY loaders both supply p00,p10,p01,p11 indices.
+define internal void @append_patches(ptr %ctx, ptr %proto, ptr %ctm, i32 %bl_swh, i32 %mat_id, i32 %bl_f11, i32 %imed, i32 %omed, i1 %emissive,
+                                     i32 %bl_nv, ptr %bpPf, ptr %bpNf, ptr %bpUf, i32 %bl_nq, ptr %bpIi, ptr %bpFi) nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 16
+  %sc = load ptr, ptr %ctx, align 8
+  %in_proto = icmp ne ptr %proto, null
+  %ctm_m = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0
+  %bpdsz_p = getelementptr %struct.BilinearPatchData, ptr null, i64 1
+  %bpdsz = ptrtoint ptr %bpdsz_p to i64
+  %bshsz_p = getelementptr %struct.PbrtShape, ptr null, i64 1
+  %bshsz = ptrtoint ptr %bshsz_p to i64
+  br label %bl_loop
+bl_loop:
+  %qi = phi i32 [ 0, %entry ], [ %qi1, %bl_next ]
+  %qdone = icmp sge i32 %qi, %bl_nq
+  br i1 %qdone, label %done, label %bl_idx
+bl_idx:
+  %use_idx = icmp ne ptr %bpIi, null
+  br i1 %use_idx, label %bl_ld_q, label %bl_def_q
+bl_ld_q:
+  %qi64 = zext i32 %qi to i64
+  %q4_64 = shl i64 %qi64, 2
+  %ip0 = getelementptr i32, ptr %bpIi, i64 %q4_64
+  %ip1 = getelementptr i32, ptr %ip0, i64 1
+  %ip2 = getelementptr i32, ptr %ip0, i64 2
+  %ip3 = getelementptr i32, ptr %ip0, i64 3
+  %v0_l = load i32, ptr %ip0, align 4
+  %v1_l = load i32, ptr %ip1, align 4
+  %v2_l = load i32, ptr %ip2, align 4
+  %v3_l = load i32, ptr %ip3, align 4
+  br label %bl_chk_v
+bl_def_q:
+  br label %bl_chk_v
+bl_chk_v:
+  %iv0 = phi i32 [ %v0_l, %bl_ld_q ], [ 0, %bl_def_q ]
+  %iv1 = phi i32 [ %v1_l, %bl_ld_q ], [ 1, %bl_def_q ]
+  %iv2 = phi i32 [ %v2_l, %bl_ld_q ], [ 2, %bl_def_q ]
+  %iv3 = phi i32 [ %v3_l, %bl_ld_q ], [ 3, %bl_def_q ]
+  %ok0 = icmp ult i32 %iv0, %bl_nv
+  %ok1 = icmp ult i32 %iv1, %bl_nv
+  %ok2 = icmp ult i32 %iv2, %bl_nv
+  %ok3 = icmp ult i32 %iv3, %bl_nv
+  %ok01 = and i1 %ok0, %ok1
+  %ok23 = and i1 %ok2, %ok3
+  %ok_all = and i1 %ok01, %ok23
+  br i1 %ok_all, label %bl_load_pts, label %bl_next
+bl_load_pts:
+  ; pbrt-v4 order: v[0]=p00, v[1]=p10, v[2]=p01, v[3]=p11
+  ; BilinearPatchData fields: 0=p00, 1=p01, 2=p10, 3=p11
+  %i0_64 = sext i32 %iv0 to i64
+  %i1_64 = sext i32 %iv1 to i64
+  %i2_64 = sext i32 %iv2 to i64
+  %i3_64 = sext i32 %iv3 to i64
+  %o0 = mul i64 %i0_64, 3
+  %o1 = mul i64 %i1_64, 3
+  %o2 = mul i64 %i2_64, 3
+  %o3 = mul i64 %i3_64, 3
+  %p00_p = getelementptr float, ptr %bpPf, i64 %o0
+  %p10_p = getelementptr float, ptr %bpPf, i64 %o1
+  %p01_p = getelementptr float, ptr %bpPf, i64 %o2
+  %p11_p = getelementptr float, ptr %bpPf, i64 %o3
+  %p00_l = load %struct.Vec3f, ptr %p00_p, align 4
+  %p10_l = load %struct.Vec3f, ptr %p10_p, align 4
+  %p01_l = load %struct.Vec3f, ptr %p01_p, align 4
+  %p11_l = load %struct.Vec3f, ptr %p11_p, align 4
+  %p00_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p00_l)
+  %p01_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p01_l)
+  %p10_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p10_l)
+  %p11_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p11_l)
+  %bpd = call ptr @pbrt_alloc_dense(i64 %bpdsz)
+  %bpd_null = icmp eq ptr %bpd, null
+  br i1 %bpd_null, label %bl_next, label %bl_store_pts
+bl_store_pts:
+  %bd0 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 0
+  %bd1 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 1
+  %bd2 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 2
+  %bd3 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 3
+  store %struct.Vec3f %p00_w, ptr %bd0, align 4
+  store %struct.Vec3f %p01_w, ptr %bd1, align 4
+  store %struct.Vec3f %p10_w, ptr %bd2, align 4
+  store %struct.Vec3f %p11_w, ptr %bd3, align 4
+
+  %do_bn = icmp ne ptr %bpNf, null
+  br i1 %do_bn, label %bl_set_n, label %bl_chk_set_uv
+bl_set_n:
+  %n00_p = getelementptr float, ptr %bpNf, i64 %o0
+  %n10_p = getelementptr float, ptr %bpNf, i64 %o1
+  %n01_p = getelementptr float, ptr %bpNf, i64 %o2
+  %n11_p = getelementptr float, ptr %bpNf, i64 %o3
+  %n00_l = load %struct.Vec3f, ptr %n00_p, align 4
+  %n10_l = load %struct.Vec3f, ptr %n10_p, align 4
+  %n01_l = load %struct.Vec3f, ptr %n01_p, align 4
+  %n11_l = load %struct.Vec3f, ptr %n11_p, align 4
+  %n00_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n00_l)
+  %n01_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n01_l)
+  %n10_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n10_l)
+  %n11_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n11_l)
+  %n00_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n00_0)
+  %n01_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n01_0)
+  %n10_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n10_0)
+  %n11_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n11_0)
+  %bd4 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 4
+  %bd5 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 5
+  %bd6 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 6
+  %bd7 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 7
+  %bd12 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 12
+  store %struct.Vec3f %n00_w, ptr %bd4, align 4
+  store %struct.Vec3f %n01_w, ptr %bd5, align 4
+  store %struct.Vec3f %n10_w, ptr %bd6, align 4
+  store %struct.Vec3f %n11_w, ptr %bd7, align 4
+  store i32 1, ptr %bd12, align 4
+  br label %bl_chk_set_uv
+bl_chk_set_uv:
+  %do_buv = icmp ne ptr %bpUf, null
+  br i1 %do_buv, label %bl_set_uv, label %bl_add
+bl_set_uv:
+  %u0_o = shl i64 %i0_64, 1
+  %u1_o = shl i64 %i1_64, 1
+  %u2_o = shl i64 %i2_64, 1
+  %u3_o = shl i64 %i3_64, 1
+  %uv00_p = getelementptr float, ptr %bpUf, i64 %u0_o
+  %uv10_p = getelementptr float, ptr %bpUf, i64 %u1_o
+  %uv01_p = getelementptr float, ptr %bpUf, i64 %u2_o
+  %uv11_p = getelementptr float, ptr %bpUf, i64 %u3_o
+  %uv00_v = load %struct.Vec2f, ptr %uv00_p, align 4
+  %uv10_v = load %struct.Vec2f, ptr %uv10_p, align 4
+  %uv01_v = load %struct.Vec2f, ptr %uv01_p, align 4
+  %uv11_v = load %struct.Vec2f, ptr %uv11_p, align 4
+  %bd8 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 8
+  %bd9 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 9
+  %bd10 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 10
+  %bd11 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 11
+  %bd13 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 13
+  store %struct.Vec2f %uv00_v, ptr %bd8, align 4
+  store %struct.Vec2f %uv01_v, ptr %bd9, align 4
+  store %struct.Vec2f %uv10_v, ptr %bd10, align 4
+  store %struct.Vec2f %uv11_v, ptr %bd11, align 4
+  store i32 1, ptr %bd13, align 4
+  br label %bl_add
+bl_add:
+  call void @llvm.memset.p0.i64(ptr %shape, i8 0, i64 %bshsz, i1 false)
+  %bl_has_fi = icmp ne ptr %bpFi, null
+  br i1 %bl_has_fi, label %bl_ld_fi, label %bl_def_fi
+bl_ld_fi:
+  %qi64_fi = sext i32 %qi to i64
+  %fip = getelementptr i32, ptr %bpFi, i64 %qi64_fi
+  %fi_val = load i32, ptr %fip, align 4
+  br label %bl_fill_sh
+bl_def_fi:
+  br label %bl_fill_sh
+bl_fill_sh:
+  %bl_face = phi i32 [ %fi_val, %bl_ld_fi ], [ %qi, %bl_def_fi ]
+  %bl_face_f = bitcast i32 %bl_face to float
+  %bs0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 0
+  %bs1 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
+  %bs2 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %bs8 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
+  %bs9 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 9
+  %bs10 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 10
+  %bs11 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  %bs12 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 12
+  %bs13 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 13
+  %bs14 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 14
+  store i32 3, ptr %bs0, align 4
+  call void @llvm.memcpy.p0.p0.i64(ptr %bs1, ptr %ctm, i64 128, i1 false)
+  store float %bl_face_f, ptr %bs2, align 4
+  store ptr %bpd, ptr %bs8, align 8
+  store i32 %mat_id, ptr %bs9, align 4
+  store i32 -1, ptr %bs10, align 4
+  store i32 %bl_f11, ptr %bs11, align 4
+  store i32 %bl_swh, ptr %bs12, align 4
+  store i32 %imed, ptr %bs13, align 4
+  store i32 %omed, ptr %bs14, align 4
+  br i1 %in_proto, label %bl_proto, label %bl_scene
+bl_proto:
+  %pid = call i32 @pbrt_proto_add_shape(ptr %proto, ptr %shape)
+  br label %bl_added
+bl_scene:
+  %sid = call i32 @pbrt_scene_add_shape(ptr %sc, ptr %shape)
+  br i1 %emissive, label %bl_light, label %bl_added
+bl_light:
+  call void @attach_emitter(ptr %ctx, i32 %sid, i1 true)
+  br label %bl_added
+bl_added:
+  %sid_bl = phi i32 [ %pid, %bl_proto ], [ %sid, %bl_scene ], [ %sid, %bl_light ]
+  %sid_bl_bad = icmp slt i32 %sid_bl, 0
+  br i1 %sid_bl_bad, label %bl_free_bpd, label %bl_next
+bl_free_bpd:
+  call void @lml_free(ptr %bpd)
+  br label %bl_next
+bl_next:
+  %qi1 = add i32 %qi, 1
+  br label %bl_loop
+
+done:
+  ret void
+}
+
+; Called only on the parser thread. Copy patches before transferring and
+; transforming any shared vertex buffers. A quad-only mesh keeps no vertex copy.
+define internal i1 @install_ply(ptr %ctx, ptr %proto, ptr %ctm, ptr %mesh, ptr %tq, i1 %emissive) nounwind {
+entry:
+  %ntp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 5
+  %nqp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 8
+  %nt3 = load i32, ptr %ntp, align 4
+  %nq4 = load i32, ptr %nqp, align 4
+  %nt = udiv i32 %nt3, 3
+  %nq = udiv i32 %nq4, 4
+  %flags_p = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 8
+  %flags = load i32, ptr %flags_p, align 4
+  %swap = call i32 @pbrt_mat4_swaps_handedness(ptr %ctm)
+  %bl_flags = xor i32 %flags, %swap
+  %rev = and i32 %bl_flags, 1
+  %hasq = icmp ne i32 %nq, 0
+  br i1 %hasq, label %quads, label %tri
+quads:
+  %matp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 6
+  %inp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 9
+  %outp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 10
+  %mat = load i32, ptr %matp, align 4
+  %in = load i32, ptr %inp, align 4
+  %out = load i32, ptr %outp, align 4
+  %pp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 2
+  %np = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 3
+  %up = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 4
+  %ip = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 10
+  %fp = getelementptr %struct.LmlPlyTriQuadMesh, ptr %tq, i64 0, i32 13
+  %nv = load i32, ptr %tq, align 4
+  %p = load ptr, ptr %pp, align 8
+  %n = load ptr, ptr %np, align 8
+  %uv = load ptr, ptr %up, align 8
+  %ii = load ptr, ptr %ip, align 8
+  %fi = load ptr, ptr %fp, align 8
+  %has_fi = icmp ne ptr %fi, null
+  %nt64 = zext i32 %nt to i64
+  %qfi = getelementptr i32, ptr %fi, i64 %nt64
+  %ids = select i1 %has_fi, ptr %qfi, ptr null
+  call void @append_patches(ptr %ctx, ptr %proto, ptr %ctm, i32 %swap, i32 %mat, i32 %bl_flags, i32 %in, i32 %out, i1 %emissive,
+                            i32 %nv, ptr %p, ptr %n, ptr %uv, i32 %nq, ptr %ii, ptr %ids)
+  br label %tri
+tri:
+  %has_t = icmp ne i32 %nt, 0
+  br i1 %has_t, label %move, label %free
+move:
+  call void @take_triangles(ptr %mesh, ptr %tq)
+  call void @transform_ply_triangles(ptr %mesh, ptr %ctm, i32 %rev)
+  br label %free
+free:
+  call void @lml_ply_triquad_free(ptr %tq)
+  ret i1 %has_t
+}
+
+define internal void @transform_ply_triangles(ptr %mesh, ptr %ctm_m, i32 %rev) nounwind {
+entry:
+  %pnvp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 0
+  %pPp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
+  %pNp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 3
+  %pnv = load i32, ptr %pnvp, align 4
+  %pP_buf = load ptr, ptr %pPp, align 8
+  %pN_buf = load ptr, ptr %pNp, align 8
+  %has_pv0 = icmp sgt i32 %pnv, 0
+  %has_pPb = icmp ne ptr %pP_buf, null
+  %has_pv = and i1 %has_pv0, %has_pPb
+  br i1 %has_pv, label %ply_v_loop, label %done
+
+ply_v_loop:
+  %pi = phi i32 [ 0, %entry ], [ %pi1, %ply_v_next ]
+  %pi64 = sext i32 %pi to i64
+  %pv_p = getelementptr %struct.Vec3f, ptr %pP_buf, i64 %pi64
+  %pv0 = load %struct.Vec3f, ptr %pv_p, align 4
+  %pvw = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %pv0)
+  store %struct.Vec3f %pvw, ptr %pv_p, align 4
+  %has_pN = icmp ne ptr %pN_buf, null
+  br i1 %has_pN, label %ply_vn, label %ply_v_next
+ply_vn:
+  %pn_p = getelementptr %struct.Vec3f, ptr %pN_buf, i64 %pi64
+  %pn0 = load %struct.Vec3f, ptr %pn_p, align 4
+  %pnw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm_m, %struct.Vec3f %pn0)
+  %pnw1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pnw0)
+  %pnw_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %pnw1)
+  %ply_neg_n = icmp ne i32 %rev, 0
+  %pnw = select i1 %ply_neg_n, %struct.Vec3f %pnw_neg, %struct.Vec3f %pnw1
+  store %struct.Vec3f %pnw, ptr %pn_p, align 4
+  br label %ply_v_next
+ply_v_next:
+  %pi1 = add i32 %pi, 1
+  %pmore = icmp slt i32 %pi1, %pnv
+  br i1 %pmore, label %ply_v_loop, label %done
+
+done:
+  ret void
+}
+
 define internal void @handle_shape(ptr %ctx, ptr %shape_type, ptr %pl) nounwind {
 entry:
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %shape = alloca %struct.PbrtShape, align 16
+  %tq = alloca %struct.LmlPlyTriQuadMesh, align 8
   %curve = alloca %struct.PbrtCurve, align 4
   %ls_ov = alloca ptr, align 8
   %ls_onv = alloca i32, align 4
@@ -4962,7 +5067,7 @@ read_ply:
   br i1 %no_full, label %done, label %ply_chk_defer
 
 ply_chk_defer:
-  ; Emissive PLYs load synchronously so AreaLight triangles attach immediately;
+  ; Emissive PLYs load synchronously to attach triangle and patch emitters;
   ; all other PLYs reserve a mesh slot and load + transform in parallel post-parse!
   br i1 %is_al_st, label %read_ply_go, label %ply_defer
 
@@ -5014,52 +5119,8 @@ ply_defer_fail:
   br label %done
 
 read_ply_go:
-  %pok = call i32 @pbrt_ply_read(ptr %full, ptr %mesh)
-  call void @lml_free(ptr %full)
-  %ply_ok = icmp ne i32 %pok, 0
-  br i1 %ply_ok, label %xform_ply, label %done
-
-xform_ply:
   %sp_dtid = call i32 @lookup_shape_disp(ptr %ctx, ptr %pl, ptr %disp_el)
   %sp_has_d = icmp sge i32 %sp_dtid, 0
-  %pnvp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 0
-  %pPp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
-  %pNp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 3
-  %pnv = load i32, ptr %pnvp, align 4
-  %pP_buf = load ptr, ptr %pPp, align 8
-  %pN_buf = load ptr, ptr %pNp, align 8
-  %sp_want_xf = xor i1 %sp_has_d, true
-  %has_pv0 = icmp sgt i32 %pnv, 0
-  %has_pPb = icmp ne ptr %pP_buf, null
-  %has_pv1 = and i1 %has_pv0, %has_pPb
-  %has_pv = and i1 %has_pv1, %sp_want_xf
-  br i1 %has_pv, label %ply_v_loop, label %ply_store
-
-ply_v_loop:
-  %pi = phi i32 [ 0, %xform_ply ], [ %pi1, %ply_v_next ]
-  %pi64 = sext i32 %pi to i64
-  %pv_p = getelementptr %struct.Vec3f, ptr %pP_buf, i64 %pi64
-  %pv0 = load %struct.Vec3f, ptr %pv_p, align 4
-  %pvw = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %pv0)
-  store %struct.Vec3f %pvw, ptr %pv_p, align 4
-  %has_pN = icmp ne ptr %pN_buf, null
-  br i1 %has_pN, label %ply_vn, label %ply_v_next
-ply_vn:
-  %pn_p = getelementptr %struct.Vec3f, ptr %pN_buf, i64 %pi64
-  %pn0 = load %struct.Vec3f, ptr %pn_p, align 4
-  %pnw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %pn0)
-  %pnw1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pnw0)
-  %pnw_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %pnw1)
-  %ply_neg_n = icmp ne i32 %rev, 0
-  %pnw = select i1 %ply_neg_n, %struct.Vec3f %pnw_neg, %struct.Vec3f %pnw1
-  store %struct.Vec3f %pnw, ptr %pn_p, align 4
-  br label %ply_v_next
-ply_v_next:
-  %pi1 = add i32 %pi, 1
-  %pmore = icmp slt i32 %pi1, %pnv
-  br i1 %pmore, label %ply_v_loop, label %ply_store
-
-ply_store:
   %pm6 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 6
   %pm7 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 7
   %pm8 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 8
@@ -5073,6 +5134,21 @@ ply_store:
   store i32 %ply_f8, ptr %pm8, align 4
   store i32 %imed, ptr %pm9, align 4
   store i32 %omed, ptr %pm10, align 4
+  br i1 %sp_has_d, label %sp_triangulate, label %sp_mixed
+sp_triangulate:
+  %pok = call i32 @pbrt_ply_read(ptr %full, ptr %mesh)
+  call void @lml_free(ptr %full)
+  %ply_ok = icmp ne i32 %pok, 0
+  br i1 %ply_ok, label %ply_store, label %done
+sp_mixed:
+  %sp_read = call i32 @lml_ply_triquad_read_file(ptr %full, ptr %tq)
+  call void @lml_free(ptr %full)
+  %sp_valid = icmp ne i32 %sp_read, 0
+  br i1 %sp_valid, label %sp_install, label %done
+sp_install:
+  %sp_tri = call i1 @install_ply(ptr %ctx, ptr null, ptr %ctm, ptr %mesh, ptr %tq, i1 true)
+  br i1 %sp_tri, label %ply_store, label %done
+ply_store:
   %mid_ply = call i32 @add_mesh_target(ptr %ctx, ptr %mesh)
   %mid_ply_ok = icmp sge i32 %mid_ply, 0
   br i1 %mid_ply_ok, label %ply_attach, label %ply_fail_add
@@ -5093,6 +5169,10 @@ sp_xf_fb:
   %sp_rc = call i32 @pbrt_displace_mesh(ptr %sp_mp, ptr %ctm, ptr null, i32 0, i32 -1, float 0.0)
   br label %done
 ply_fail_add:
+  %pPp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
+  %pNp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 3
+  %pP_buf = load ptr, ptr %pPp, align 8
+  %pN_buf = load ptr, ptr %pNp, align 8
   %pf4 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 4
   %pf5 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
   %pUV_buf = load ptr, ptr %pf4, align 8
@@ -5177,13 +5257,10 @@ q_cyl:
   store float %cz1, ptr %sf4, align 4
   br label %q_add
 q_add:
-  br i1 %is_al_st, label %q_add_al, label %q_add_an
-q_add_al:
   %q_mflags = call i32 @pack_mesh_flags(ptr %ctx, ptr %pl, i32 %rev)
-  call void @tessellate_quadric_area_light(ptr %ctx, ptr %shape, i32 %q_mflags)
-  br label %done
-q_add_an:
+  store i32 %q_mflags, ptr %sf11, align 4
   %sid_q = call i32 @add_shape_target(ptr %ctx, ptr %shape)
+  call void @attach_emitter(ptr %ctx, i32 %sid_q, i1 true)
   br label %done
 
 do_curve:
@@ -5396,241 +5473,9 @@ bl_got_uv:
   %ok_bfi = and i1 %has_bfi, %cnt_bfi
   %bpFi = select i1 %ok_bfi, ptr %bpFi0, ptr null
   %bl_f11 = call i32 @pack_mesh_flags(ptr %ctx, ptr %pl, i32 %rev)
-  %bpdsz_p = getelementptr %struct.BilinearPatchData, ptr null, i64 1
-  %bpdsz = ptrtoint ptr %bpdsz_p to i64
-  %bshsz_p = getelementptr %struct.PbrtShape, ptr null, i64 1
-  %bshsz = ptrtoint ptr %bshsz_p to i64
-  br label %bl_loop
-bl_loop:
-  %qi = phi i32 [ 0, %bl_got_uv ], [ %qi1, %bl_next ]
-  %qdone = icmp sge i32 %qi, %bl_nq
-  br i1 %qdone, label %done, label %bl_idx
-bl_idx:
-  %use_idx = icmp ne ptr %bpIi, null
-  br i1 %use_idx, label %bl_ld_q, label %bl_def_q
-bl_ld_q:
-  %q4 = shl i32 %qi, 2
-  %q4_64 = sext i32 %q4 to i64
-  %ip0 = getelementptr i32, ptr %bpIi, i64 %q4_64
-  %ip1 = getelementptr i32, ptr %ip0, i64 1
-  %ip2 = getelementptr i32, ptr %ip0, i64 2
-  %ip3 = getelementptr i32, ptr %ip0, i64 3
-  %v0_l = load i32, ptr %ip0, align 4
-  %v1_l = load i32, ptr %ip1, align 4
-  %v2_l = load i32, ptr %ip2, align 4
-  %v3_l = load i32, ptr %ip3, align 4
-  br label %bl_chk_v
-bl_def_q:
-  br label %bl_chk_v
-bl_chk_v:
-  %iv0 = phi i32 [ %v0_l, %bl_ld_q ], [ 0, %bl_def_q ]
-  %iv1 = phi i32 [ %v1_l, %bl_ld_q ], [ 1, %bl_def_q ]
-  %iv2 = phi i32 [ %v2_l, %bl_ld_q ], [ 2, %bl_def_q ]
-  %iv3 = phi i32 [ %v3_l, %bl_ld_q ], [ 3, %bl_def_q ]
-  %ok0 = icmp ult i32 %iv0, %bl_nv
-  %ok1 = icmp ult i32 %iv1, %bl_nv
-  %ok2 = icmp ult i32 %iv2, %bl_nv
-  %ok3 = icmp ult i32 %iv3, %bl_nv
-  %ok01 = and i1 %ok0, %ok1
-  %ok23 = and i1 %ok2, %ok3
-  %ok_all = and i1 %ok01, %ok23
-  br i1 %ok_all, label %bl_load_pts, label %bl_next
-bl_load_pts:
-  ; pbrt-v4 order: v[0]=p00, v[1]=p10, v[2]=p01, v[3]=p11
-  ; BilinearPatchData fields: 0=p00, 1=p01, 2=p10, 3=p11
-  %i0_64 = sext i32 %iv0 to i64
-  %i1_64 = sext i32 %iv1 to i64
-  %i2_64 = sext i32 %iv2 to i64
-  %i3_64 = sext i32 %iv3 to i64
-  %o0 = mul i64 %i0_64, 3
-  %o1 = mul i64 %i1_64, 3
-  %o2 = mul i64 %i2_64, 3
-  %o3 = mul i64 %i3_64, 3
-  %p00_p = getelementptr float, ptr %bpPf, i64 %o0
-  %p10_p = getelementptr float, ptr %bpPf, i64 %o1
-  %p01_p = getelementptr float, ptr %bpPf, i64 %o2
-  %p11_p = getelementptr float, ptr %bpPf, i64 %o3
-  %p00_l = load %struct.Vec3f, ptr %p00_p, align 4
-  %p10_l = load %struct.Vec3f, ptr %p10_p, align 4
-  %p01_l = load %struct.Vec3f, ptr %p01_p, align 4
-  %p11_l = load %struct.Vec3f, ptr %p11_p, align 4
-  %p00_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p00_l)
-  %p01_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p01_l)
-  %p10_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p10_l)
-  %p11_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p11_l)
-  br i1 %is_al_st, label %bl_emit_al, label %bl_emit
-
-bl_emit_al:
-  ; Tessellate emissive bilinear patch into 2-triangle world-space TriMesh
-  %baP = call ptr @lml_alloc_zero(i64 48)
-  %baI = call ptr @lml_alloc_zero(i64 24)
-  %ba_np = icmp eq ptr %baP, null
-  %ba_ni = icmp eq ptr %baI, null
-  %ba_bad = or i1 %ba_np, %ba_ni
-  br i1 %ba_bad, label %bl_al_fail, label %bl_al_fill
-bl_al_fill:
-  %bap1 = getelementptr %struct.Vec3f, ptr %baP, i64 1
-  %bap2 = getelementptr %struct.Vec3f, ptr %baP, i64 2
-  %bap3 = getelementptr %struct.Vec3f, ptr %baP, i64 3
-  store %struct.Vec3f %p00_w, ptr %baP, align 4
-  store %struct.Vec3f %p10_w, ptr %bap1, align 4
-  store %struct.Vec3f %p01_w, ptr %bap2, align 4
-  store %struct.Vec3f %p11_w, ptr %bap3, align 4
-  %bai1 = getelementptr i32, ptr %baI, i64 1
-  %bai2 = getelementptr i32, ptr %baI, i64 2
-  %bai3 = getelementptr i32, ptr %baI, i64 3
-  %bai4 = getelementptr i32, ptr %baI, i64 4
-  %bai5 = getelementptr i32, ptr %baI, i64 5
-  store i32 0, ptr %baI, align 4
-  store i32 1, ptr %bai1, align 4
-  store i32 3, ptr %bai2, align 4
-  store i32 0, ptr %bai3, align 4
-  store i32 3, ptr %bai4, align 4
-  store i32 2, ptr %bai5, align 4
-  call void @llvm.memset.p0.i64(ptr %mesh, i8 0, i64 %msz, i1 false)
-  %bm0 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 0
-  %bm1 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 1
-  %bm2 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
-  %bm5 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 5
-  %bm6 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 6
-  %bm7 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 7
-  %bm8 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 8
-  %bm9 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 9
-  %bm10 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 10
-  store i32 4, ptr %bm0, align 4
-  store i32 2, ptr %bm1, align 4
-  store ptr %baP, ptr %bm2, align 8
-  store ptr %baI, ptr %bm5, align 8
-  store i32 %mat_id, ptr %bm6, align 4
-  store i32 -1, ptr %bm7, align 4
-  store i32 %rev, ptr %bm8, align 4
-  store i32 %imed, ptr %bm9, align 4
-  store i32 %omed, ptr %bm10, align 4
-  %mid_ba = call i32 @pbrt_scene_add_mesh(ptr %sc, ptr %mesh)
-  %ba_ok = icmp sge i32 %mid_ba, 0
-  br i1 %ba_ok, label %bl_al_attach, label %bl_al_fail
-bl_al_attach:
-  call void @maybe_attach_area_light(ptr %ctx, i32 %mid_ba)
-  br label %bl_next
-bl_al_fail:
-  call void @lml_free(ptr %baP)
-  call void @lml_free(ptr %baI)
-  br label %bl_next
-
-bl_emit:
-  %bpd = call ptr @pbrt_alloc_dense(i64 %bpdsz)
-  %bpd_null = icmp eq ptr %bpd, null
-  br i1 %bpd_null, label %bl_next, label %bl_store_pts
-bl_store_pts:
-  %bd0 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 0
-  %bd1 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 1
-  %bd2 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 2
-  %bd3 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 3
-  store %struct.Vec3f %p00_w, ptr %bd0, align 4
-  store %struct.Vec3f %p01_w, ptr %bd1, align 4
-  store %struct.Vec3f %p10_w, ptr %bd2, align 4
-  store %struct.Vec3f %p11_w, ptr %bd3, align 4
-
-  %do_bn = icmp ne ptr %bpNf, null
-  br i1 %do_bn, label %bl_set_n, label %bl_chk_set_uv
-bl_set_n:
-  %n00_p = getelementptr float, ptr %bpNf, i64 %o0
-  %n10_p = getelementptr float, ptr %bpNf, i64 %o1
-  %n01_p = getelementptr float, ptr %bpNf, i64 %o2
-  %n11_p = getelementptr float, ptr %bpNf, i64 %o3
-  %n00_l = load %struct.Vec3f, ptr %n00_p, align 4
-  %n10_l = load %struct.Vec3f, ptr %n10_p, align 4
-  %n01_l = load %struct.Vec3f, ptr %n01_p, align 4
-  %n11_l = load %struct.Vec3f, ptr %n11_p, align 4
-  %n00_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n00_l)
-  %n01_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n01_l)
-  %n10_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n10_l)
-  %n11_0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n11_l)
-  %n00_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n00_0)
-  %n01_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n01_0)
-  %n10_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n10_0)
-  %n11_w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n11_0)
-  %bd4 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 4
-  %bd5 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 5
-  %bd6 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 6
-  %bd7 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 7
-  %bd12 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 12
-  store %struct.Vec3f %n00_w, ptr %bd4, align 4
-  store %struct.Vec3f %n01_w, ptr %bd5, align 4
-  store %struct.Vec3f %n10_w, ptr %bd6, align 4
-  store %struct.Vec3f %n11_w, ptr %bd7, align 4
-  store i32 1, ptr %bd12, align 4
-  br label %bl_chk_set_uv
-bl_chk_set_uv:
-  %do_buv = icmp ne ptr %bpUf, null
-  br i1 %do_buv, label %bl_set_uv, label %bl_add
-bl_set_uv:
-  %u0_o = shl i64 %i0_64, 1
-  %u1_o = shl i64 %i1_64, 1
-  %u2_o = shl i64 %i2_64, 1
-  %u3_o = shl i64 %i3_64, 1
-  %uv00_p = getelementptr float, ptr %bpUf, i64 %u0_o
-  %uv10_p = getelementptr float, ptr %bpUf, i64 %u1_o
-  %uv01_p = getelementptr float, ptr %bpUf, i64 %u2_o
-  %uv11_p = getelementptr float, ptr %bpUf, i64 %u3_o
-  %uv00_v = load %struct.Vec2f, ptr %uv00_p, align 4
-  %uv10_v = load %struct.Vec2f, ptr %uv10_p, align 4
-  %uv01_v = load %struct.Vec2f, ptr %uv01_p, align 4
-  %uv11_v = load %struct.Vec2f, ptr %uv11_p, align 4
-  %bd8 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 8
-  %bd9 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 9
-  %bd10 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 10
-  %bd11 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 11
-  %bd13 = getelementptr %struct.BilinearPatchData, ptr %bpd, i64 0, i32 13
-  store %struct.Vec2f %uv00_v, ptr %bd8, align 4
-  store %struct.Vec2f %uv01_v, ptr %bd9, align 4
-  store %struct.Vec2f %uv10_v, ptr %bd10, align 4
-  store %struct.Vec2f %uv11_v, ptr %bd11, align 4
-  store i32 1, ptr %bd13, align 4
-  br label %bl_add
-bl_add:
-  call void @llvm.memset.p0.i64(ptr %shape, i8 0, i64 %bshsz, i1 false)
-  %bl_has_fi = icmp ne ptr %bpFi, null
-  br i1 %bl_has_fi, label %bl_ld_fi, label %bl_def_fi
-bl_ld_fi:
-  %qi64_fi = sext i32 %qi to i64
-  %fip = getelementptr i32, ptr %bpFi, i64 %qi64_fi
-  %fi_val = load i32, ptr %fip, align 4
-  br label %bl_fill_sh
-bl_def_fi:
-  br label %bl_fill_sh
-bl_fill_sh:
-  %bl_face = phi i32 [ %fi_val, %bl_ld_fi ], [ %qi, %bl_def_fi ]
-  %bl_face_f = bitcast i32 %bl_face to float
-  %bs0 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 0
-  %bs1 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
-  %bs2 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
-  %bs8 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 8
-  %bs9 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 9
-  %bs10 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 10
-  %bs11 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
-  %bs12 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 12
-  %bs13 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 13
-  %bs14 = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 14
-  store i32 3, ptr %bs0, align 4
-  call void @llvm.memcpy.p0.p0.i64(ptr %bs1, ptr %ctm, i64 128, i1 false)
-  store float %bl_face_f, ptr %bs2, align 4
-  store ptr %bpd, ptr %bs8, align 8
-  store i32 %mat_id, ptr %bs9, align 4
-  store i32 -1, ptr %bs10, align 4
-  store i32 %bl_f11, ptr %bs11, align 4
-  store i32 %bl_swh, ptr %bs12, align 4
-  store i32 %imed, ptr %bs13, align 4
-  store i32 %omed, ptr %bs14, align 4
-  %sid_bl = call i32 @add_shape_target(ptr %ctx, ptr %shape)
-  %sid_bl_bad = icmp slt i32 %sid_bl, 0
-  br i1 %sid_bl_bad, label %bl_free_bpd, label %bl_next
-bl_free_bpd:
-  call void @lml_free(ptr %bpd)
-  br label %bl_next
-bl_next:
-  %qi1 = add i32 %qi, 1
-  br label %bl_loop
+  call void @append_patches(ptr %ctx, ptr %cp_sh, ptr %ctm, i32 %bl_swh, i32 %mat_id, i32 %bl_f11, i32 %imed, i32 %omed, i1 %is_al_st,
+                            i32 %bl_nv, ptr %bpPf, ptr %bpNf, ptr %bpUf, i32 %bl_nq, ptr %bpIi, ptr %bpFi)
+  br label %done
 
 do_lsub:
   %lsPf = call ptr @pbrt_pl_get_floats(ptr %pl, ptr @k_P, ptr %arr_cnt)

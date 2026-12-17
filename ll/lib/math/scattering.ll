@@ -77,35 +77,6 @@ entry:
   ret { float, float } %res1
 }
 
-; Fast branchless positive-input f32 natural log (deg-7 Estrin polynomial, max abs err <= 2.7e-6).
-define dso_local float @pbrt_fast_logf(float %x) alwaysinline nounwind memory(none) {
-entry:
-  %bits = bitcast float %x to i32
-  %exp_u = lshr i32 %bits, 23
-  %e0 = sub nsw i32 %exp_u, 127
-  %mant = and i32 %bits, 8388607
-  %mb0 = or disjoint i32 %mant, 1065353216
-  %ge_sq2 = icmp uge i32 %mb0, 1068827891
-  %e1 = add nsw i32 %e0, 1
-  %e = select i1 %ge_sq2, i32 %e1, i32 %e0
-  %mb1 = sub i32 %mb0, 8388608
-  %mb = select i1 %ge_sq2, i32 %mb1, i32 %mb0
-  %m = bitcast i32 %mb to float
-  %f = fsub contract nsz float %m, 1.0
-  %f2 = fmul contract nsz float %f, %f
-  %f4 = fmul contract nsz float %f2, %f2
-  %q01 = call contract nsz float @llvm.fmuladd.f32(float 0xBFCFF0CF20000000, float %f, float 0x3FD5550140000000)
-  %q23 = call contract nsz float @llvm.fmuladd.f32(float 0xBFC775FB60000000, float %f, float 0x3FC9D83960000000)
-  %q03 = call contract nsz float @llvm.fmuladd.f32(float %q23, float %f2, float %q01)
-  %q = call contract nsz float @llvm.fmuladd.f32(float 0x3FC090A5A0000000, float %f4, float %q03)
-  %fq = call contract nsz float @llvm.fmuladd.f32(float %f, float %q, float -0.5)
-  %lm = call contract nsz float @llvm.fmuladd.f32(float %f2, float %fq, float %f)
-  %ef = sitofp i32 %e to float
-  %poly = call contract nsz float @llvm.fmuladd.f32(float %ef, float 0x3FE62E4300000000, float %lm)
-  %pos = fcmp ogt float %x, 0.0
-  %res = select i1 %pos, float %poly, float 0xFFF0000000000000
-  ret float %res
-}
 
 ; ============================================================================
 ; Reflect, Refract, FrDielectric, FrComplex

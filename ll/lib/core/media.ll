@@ -115,10 +115,8 @@ declare float @llvm.fmuladd.f32(float, float, float)
 declare <2 x float> @llvm.fmuladd.v2f32(<2 x float>, <2 x float>, <2 x float>)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare i1 @llvm.expect.i1(i1, i1)
-declare float @pbrt_fast_logf(float) memory(none)
 declare float @pbrt_clampf(float, float, float) memory(none)
 declare float @lml_lerpf(float, float, float) memory(none)
-declare <4 x float> @lml_fast_exp4f(<4 x float>) memory(none)
 declare float @pbrt_noise3(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -1649,38 +1647,24 @@ free_raw:
 ; SamplePoint: Evaluate (sigma_a, sigma_s, Le, g) at world point p
 ; ============================================================================
 
-define internal <4 x float> @blackbody_spec4(<4 x float> %lams, float %temp) nounwind memory(none) alwaysinline {
+declare float @pbrt_blackbody_normalized(float, float) nounwind memory(none)
+
+; Use the same double-precision Planck evaluation as non-volume emission.
+define dso_local <4 x float> @pbrt_blackbody_spec4(<4 x float> %lams, float %temp) nounwind memory(none) {
 entry:
-  %bad_t = fcmp ule float %temp, 0.0
-  br i1 %bad_t, label %ret0, label %comp
-ret0:
-  ret <4 x float> zeroinitializer
-comp:
-  ; Normalized Planck ratio: (lmax/lam)^5 * (exp(x_max) - 1) * exp(-x) / (1 - exp(-x))
-  ; where lmax = 2897772.1 / T (nm), x = 14387769.6 / (lam * T), exp(x_max)-1 = 142.32493
-  ; Reduced to 3 divisions total (1/T, 1/lam_safe in parallel, and num/den).
-  %inv_T = fdiv float 1.0, %temp
-  %lam_ok = fcmp ogt <4 x float> %lams, zeroinitializer
-  %lam_safe = select <4 x i1> %lam_ok, <4 x float> %lams, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
-  %inv_lam = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %lam_safe
-  %vinv_T0 = insertelement <4 x float> poison, float %inv_T, i32 0
-  %vinv_T = shufflevector <4 x float> %vinv_T0, <4 x float> poison, <4 x i32> zeroinitializer
-  %inv_lam_T = fmul contract nsz <4 x float> %inv_lam, %vinv_T
-  %r = fmul contract nsz <4 x float> %inv_lam_T, <float 0x41461BB600000000, float 0x41461BB600000000, float 0x41461BB600000000, float 0x41461BB600000000>
-  %r2 = fmul contract nsz <4 x float> %r, %r
-  %r4 = fmul contract nsz <4 x float> %r2, %r2
-  %r5 = fmul contract nsz <4 x float> %r4, %r
-  %nx = fmul contract nsz <4 x float> %inv_lam_T, <float 0xC16B714740000000, float 0xC16B714740000000, float 0xC16B714740000000, float 0xC16B714740000000>
-  %ex = call <4 x float> @lml_fast_exp4f(<4 x float> %nx)
-  %omex = fsub contract nsz <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %ex
-  %ex_ok = fcmp ogt <4 x float> %omex, zeroinitializer
-  %all_ok = and <4 x i1> %lam_ok, %ex_ok
-  %den = select <4 x i1> %all_ok, <4 x float> %omex, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
-  %num0 = fmul contract nsz <4 x float> %ex, <float 0x4061CA65C0000000, float 0x4061CA65C0000000, float 0x4061CA65C0000000, float 0x4061CA65C0000000>
-  %num = fmul contract nsz <4 x float> %r5, %num0
-  %val = fdiv <4 x float> %num, %den
-  %res = select <4 x i1> %all_ok, <4 x float> %val, <4 x float> zeroinitializer
-  ret <4 x float> %res
+  %l0 = extractelement <4 x float> %lams, i32 0
+  %b0 = call float @pbrt_blackbody_normalized(float %l0, float %temp)
+  %v0 = insertelement <4 x float> poison, float %b0, i32 0
+  %l1 = extractelement <4 x float> %lams, i32 1
+  %b1 = call float @pbrt_blackbody_normalized(float %l1, float %temp)
+  %v1 = insertelement <4 x float> %v0, float %b1, i32 1
+  %l2 = extractelement <4 x float> %lams, i32 2
+  %b2 = call float @pbrt_blackbody_normalized(float %l2, float %temp)
+  %v2 = insertelement <4 x float> %v1, float %b2, i32 2
+  %l3 = extractelement <4 x float> %lams, i32 3
+  %b3 = call float @pbrt_blackbody_normalized(float %l3, float %temp)
+  %v3 = insertelement <4 x float> %v2, float %b3, i32 3
+  ret <4 x float> %v3
 }
 
 ; Internal NanoVDB point sampler (shared by cached & uncached entrypoints)
@@ -1798,7 +1782,7 @@ nv_t_eval:
   br i1 %hot_nv, label %nv_bb, label %nv_fin
 
 nv_bb:
-  %bb_nv = call <4 x float> @blackbody_spec4(<4 x float> %lams, float %tnv)
+  %bb_nv = call <4 x float> @pbrt_blackbody_spec4(<4 x float> %lams, float %tnv)
   %vlsc_nv = call <4 x float> @splat4(float %lscale)
   %le_nv_bb = fmul <4 x float> %bb_nv, %vlsc_nv
   br label %nv_fin
@@ -2402,7 +2386,7 @@ ug_temp:
   %hot = fcmp ogt float %temp, 100.0
   br i1 %hot, label %ug_bb, label %ug_fin
 ug_bb:
-  %bb = call <4 x float> @blackbody_spec4(<4 x float> %lams, float %temp)
+  %bb = call <4 x float> @pbrt_blackbody_spec4(<4 x float> %lams, float %temp)
   %vlsc_b = call <4 x float> @splat4(float %lsc_v)
   %le_bb = fmul <4 x float> %bb, %vlsc_b
   br label %ug_fin
@@ -2689,7 +2673,7 @@ nv_em_temp:
   %hot = fcmp ogt float %tnv, 100.0
   br i1 %hot, label %nv_em_bb, label %nv_fin
 nv_em_bb:
-  %bb = call <4 x float> @blackbody_spec4(<4 x float> %lams, float %tnv)
+  %bb = call <4 x float> @pbrt_blackbody_spec4(<4 x float> %lams, float %tnv)
   %lsc_p = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 3
   %lsc = load float, ptr %lsc_p, align 4
   %vlsc = call <4 x float> @splat4(float %lsc)
@@ -3312,18 +3296,7 @@ ret_none:
 ; strictly in SSA registers and inlines @pbrt_nanovdb_sample_trilinear_fast.
 ; ============================================================================
 
-define internal float @med_sample_exp_inv(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
-entry:
-  %u_gt0 = fcmp ogt float %u_in, 0.0
-  %u0 = select i1 %u_gt0, float %u_in, float 0.0
-  %u_ltm = fcmp olt float %u0, 0x3FEFFF2E40000000
-  %u = select i1 %u_ltm, float %u0, float 0x3FEFFF2E40000000
-  %omu = fsub float 1.0, %u
-  %lg = call float @pbrt_fast_logf(float %omu)
-  %nlg = fneg float %lg
-  %t = fmul contract nsz float %nlg, %inv_sigma
-  ret float %t
-}
+declare float @pbrt_sample_exponential_inv(float, float) nounwind memory(none)
 
 ; Bit-exact inline PCG32 step matching lml_rng_uniform_f32 (Zero-CRT leaf loop helper).
 define internal { float, i64 } @pcg32_step_f32(i64 %old, i64 %inc) nounwind memory(none) alwaysinline {
@@ -3671,7 +3644,7 @@ in_loop:
   %u_in = phi float [ %u_s, %vox_prep ], [ %u_next, %step_cont ]
   %rng_in = phi i64 [ %rng_s, %vox_prep ], [ %rng_rr, %step_cont ]
 
-  %dt_step = call float @med_sample_exp_inv(float %u_in, float %inv_maj)
+  %dt_step = call float @pbrt_sample_exponential_inv(float %u_in, float %inv_maj)
   %t_next = fadd contract nsz float %t_cur, %dt_step
   %rng1_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in, i64 %rng_inc)
   %u_next = extractvalue { float, i64 } %rng1_p, 0
@@ -4053,7 +4026,7 @@ in_loop:
   %u_in = phi float [ %u_s, %vox_prep ], [ %u_next, %step_cont ]
   %rng_in = phi i64 [ %rng_s, %vox_prep ], [ %rng_in_2, %step_cont ]
 
-  %dt_step = call float @med_sample_exp_inv(float %u_in, float %inv_maj)
+  %dt_step = call float @pbrt_sample_exponential_inv(float %u_in, float %inv_maj)
   %t_next = fadd contract nsz float %t_cur, %dt_step
   %rng1_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in, i64 %rng_inc)
   %u_next = extractvalue { float, i64 } %rng1_p, 0

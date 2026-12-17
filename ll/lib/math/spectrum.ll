@@ -20,7 +20,6 @@ declare float @llvm.floor.f32(float)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
-declare <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float>)
 declare <3 x float> @llvm.fmuladd.v3f32(<3 x float>, <3 x float>, <3 x float>)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare double @lml_exp(double) memory(none)
@@ -861,33 +860,7 @@ compute:
   ret float %res
 }
 
-; Internal 4-wide Estrin deg-7 positive-input log for SampleVisibleWavelengths (max abs err <= 2.7e-6)
-define internal <4 x float> @swl_fast_log4f(<4 x float> %x) alwaysinline nounwind memory(none) {
-entry:
-  %bits = bitcast <4 x float> %x to <4 x i32>
-  %exp_u = lshr <4 x i32> %bits, <i32 23, i32 23, i32 23, i32 23>
-  %e0 = sub nsw <4 x i32> %exp_u, <i32 127, i32 127, i32 127, i32 127>
-  %mant = and <4 x i32> %bits, <i32 8388607, i32 8388607, i32 8388607, i32 8388607>
-  %mb0 = or disjoint <4 x i32> %mant, <i32 1065353216, i32 1065353216, i32 1065353216, i32 1065353216>
-  %ge_sq2 = icmp uge <4 x i32> %mb0, <i32 1068827891, i32 1068827891, i32 1068827891, i32 1068827891>
-  %e1 = add nsw <4 x i32> %e0, <i32 1, i32 1, i32 1, i32 1>
-  %e = select <4 x i1> %ge_sq2, <4 x i32> %e1, <4 x i32> %e0
-  %mb1 = sub <4 x i32> %mb0, <i32 8388608, i32 8388608, i32 8388608, i32 8388608>
-  %mb = select <4 x i1> %ge_sq2, <4 x i32> %mb1, <4 x i32> %mb0
-  %m = bitcast <4 x i32> %mb to <4 x float>
-  %f = fsub contract nsz <4 x float> %m, <float 1.0, float 1.0, float 1.0, float 1.0>
-  %f2 = fmul contract nsz <4 x float> %f, %f
-  %f4 = fmul contract nsz <4 x float> %f2, %f2
-  %q01 = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> <float 0xBFCFF0CF20000000, float 0xBFCFF0CF20000000, float 0xBFCFF0CF20000000, float 0xBFCFF0CF20000000>, <4 x float> %f, <4 x float> <float 0x3FD5550140000000, float 0x3FD5550140000000, float 0x3FD5550140000000, float 0x3FD5550140000000>)
-  %q23 = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> <float 0xBFC775FB60000000, float 0xBFC775FB60000000, float 0xBFC775FB60000000, float 0xBFC775FB60000000>, <4 x float> %f, <4 x float> <float 0x3FC9D83960000000, float 0x3FC9D83960000000, float 0x3FC9D83960000000, float 0x3FC9D83960000000>)
-  %q03 = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %q23, <4 x float> %f2, <4 x float> %q01)
-  %q = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> <float 0x3FC090A5A0000000, float 0x3FC090A5A0000000, float 0x3FC090A5A0000000, float 0x3FC090A5A0000000>, <4 x float> %f4, <4 x float> %q03)
-  %fq = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %f, <4 x float> %q, <4 x float> <float -0.5, float -0.5, float -0.5, float -0.5>)
-  %lm = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %f2, <4 x float> %fq, <4 x float> %f)
-  %ef = sitofp <4 x i32> %e to <4 x float>
-  %res = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %ef, <4 x float> <float 0x3FE62E4300000000, float 0x3FE62E4300000000, float 0x3FE62E4300000000, float 0x3FE62E4300000000>, <4 x float> %lm)
-  ret <4 x float> %res
-}
+declare <4 x float> @lml_log4f(<4 x float>) nounwind memory(none)
 
 ; Vectorized 4-wide SampledWavelengths::SampleVisible(u) (0 loop, 0 libm calls)
 define dso_local %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u) nounwind memory(none) {
@@ -903,7 +876,7 @@ entry:
   %opx = fadd contract nsz <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %x
   %omx = fsub contract nsz <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %x
   %q = fdiv contract nsz <4 x float> %opx, %omx
-  %lq = call <4 x float> @swl_fast_log4f(<4 x float> %q)
+  %lq = call <4 x float> @lml_log4f(<4 x float> %q)
   %ath = fmul contract nsz <4 x float> <float 0.5, float 0.5, float 0.5, float 0.5>, %lq
   %sc = fdiv contract nsz <4 x float> %ath, <float 0x3F7D7DBF40000000, float 0x3F7D7DBF40000000, float 0x3F7D7DBF40000000, float 0x3F7D7DBF40000000>
   %lams = fsub contract nsz <4 x float> <float 538.0, float 538.0, float 538.0, float 538.0>, %sc
@@ -1068,7 +1041,7 @@ entry:
 }
 
 ; ============================================================================
-; RGBSigmoidPolynomial (scalar + 4-wide SIMD rsqrt+NR) & RGBToSpectrumTable 3D LUT
+; RGBSigmoidPolynomial (scalar + 4-wide SIMD) & RGBToSpectrumTable 3D LUT
 ; ============================================================================
 
 define dso_local <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly %poly, <4 x float> %lams) nounwind memory(none) {
@@ -1085,15 +1058,12 @@ entry:
   ; x = (c0 * lam + c1) * lam + c2
   %t0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vc0, <4 x float> %lams, <4 x float> %vc1)
   %x = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %t0, <4 x float> %lams, <4 x float> %vc2)
-  ; s(x) = 0.5 + 0.5 * x * rsqrt(1 + x*x) with 1 Newton-Raphson step (~23.5-bit precision)
+  ; s(x) = 0.5 + 0.5 * x / sqrt(1 + x*x)
   %opx2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %x, <4 x float> %x, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
-  %r0 = call <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float> %opx2)
-  %r02 = fmul <4 x float> %r0, %r0
-  %hr = fmul <4 x float> %opx2, <float -0.5, float -0.5, float -0.5, float -0.5>
-  %nr = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %hr, <4 x float> %r02, <4 x float> <float 1.5, float 1.5, float 1.5, float 1.5>)
-  %inv_sq = fmul <4 x float> %r0, %nr
+  %den_sig = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %opx2)
   %hx = fmul <4 x float> %x, <float 0.5, float 0.5, float 0.5, float 0.5>
-  %s0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %hx, <4 x float> %inv_sq, <4 x float> <float 0.5, float 0.5, float 0.5, float 0.5>)
+  %ratio = fdiv <4 x float> %hx, %den_sig
+  %s0 = fadd <4 x float> %ratio, <float 0.5, float 0.5, float 0.5, float 0.5>
   ; Handle |x| >= 1e18 (incl. +-Inf) before x*x overflows float32: +huge -> 1.0, -huge -> 0.0
   %phi = fcmp oge <4 x float> %x, <float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000>
   %plo = fcmp ole <4 x float> %x, <float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000>
@@ -1193,13 +1163,10 @@ eval:
   %t0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vc0, <4 x float> %lams, <4 x float> %vc1)
   %x = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %t0, <4 x float> %lams, <4 x float> %vc2)
   %opx2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %x, <4 x float> %x, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
-  %r0 = call <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float> %opx2)
-  %r02 = fmul <4 x float> %r0, %r0
-  %hr = fmul <4 x float> %opx2, <float -0.5, float -0.5, float -0.5, float -0.5>
-  %nr = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %hr, <4 x float> %r02, <4 x float> <float 1.5, float 1.5, float 1.5, float 1.5>)
-  %inv_sq = fmul <4 x float> %r0, %nr
+  %den_sig = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %opx2)
   %hx = fmul <4 x float> %x, <float 0.5, float 0.5, float 0.5, float 0.5>
-  %s0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %hx, <4 x float> %inv_sq, <4 x float> <float 0.5, float 0.5, float 0.5, float 0.5>)
+  %ratio = fdiv <4 x float> %hx, %den_sig
+  %s0 = fadd <4 x float> %ratio, <float 0.5, float 0.5, float 0.5, float 0.5>
   %phi = fcmp oge <4 x float> %x, <float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000>
   %plo = fcmp ole <4 x float> %x, <float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000>
   %s1 = select <4 x i1> %phi, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %s0

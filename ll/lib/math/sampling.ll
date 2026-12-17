@@ -24,7 +24,6 @@ declare <8 x i32> @llvm.bitreverse.v8i32(<8 x i32>)
 declare i32 @llvm.ctlz.i32(i32, i1)
 declare i64 @llvm.cttz.i64(i64, i1)
 declare { float, float } @pbrt_fast_sincosf(float) memory(none)
-declare float @pbrt_fast_logf(float) memory(none)
 declare i64 @lml_mix_bits(i64) memory(none)
 declare i64 @lml_hash_u64(i64, i64) memory(none)
 declare void @lml_thread_yield()
@@ -275,10 +274,23 @@ done:
   ret %struct.Vec3f %res
 }
 
+declare float @lml_logf(float) nounwind memory(none)
+
+; VolPath, NanoVDB and wavefront share the full FP32 uniform range.
+define dso_local float @pbrt_sample_exponential_inv(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
+entry:
+  %u = call float @pbrt_clampf(float %u_in, float 0.0, float 0x3FEFFFFFE0000000)
+  %omu = fsub float 1.0, %u
+  %lg = call float @lml_logf(float %omu)
+  %nlg = fneg float %lg
+  %t = fmul float %nlg, %inv_sigma
+  ret float %t
+}
+
 define dso_local float @pbrt_sample_exponential(float %u, float %a) nounwind memory(none) {
 entry:
   %omu = fsub contract nsz float 1.0, %u
-  %l = call float @pbrt_fast_logf(float %omu)
+  %l = call float @lml_logf(float %omu)
   %nl = fneg contract nsz float %l
   %res = fdiv contract nsz float %nl, %a
   ret float %res

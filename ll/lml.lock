@@ -55,7 +55,7 @@
     },
     "lml-ext/ply": {
       "spec": "github:lml-pkg/lml-ext@main#ply",
-      "commit": "761fd5a639970c1a2c20b3c704238f764dfd549e"
+      "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
     },
     "pbrt/io": {
       "spec": "path:io"

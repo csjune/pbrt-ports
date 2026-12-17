@@ -111,11 +111,8 @@ declare double @llvm.fmuladd.f64(double, double, double)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @lml_expf(float) nounwind memory(none)
 declare double @lml_exp(double) nounwind memory(none)
-declare float @lml_fast_expf(float) nounwind memory(none)
-declare <4 x float> @lml_fast_exp4f(<4 x float>) nounwind memory(none)
 declare float @lml_logf(float) nounwind memory(none)
 declare double @lml_log(double) nounwind memory(none)
-declare float @pbrt_fast_logf(float) nounwind memory(none)
 declare float @lml_atan2f(float, float) nounwind memory(none)
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @pbrt_safe_acosf(float) nounwind memory(none)
@@ -457,7 +454,7 @@ ret0:
 go:
   %u = call float @bss_clamp_nan(float %u_in, float 0x3EB0C6F7A0000000, float 0x3FEFFFFFE0000000)
   %omu = fsub contract nsz float 1.0, %u
-  %l = call float @pbrt_fast_logf(float %omu)
+  %l = call float @lml_logf(float %omu)
   ; Asymptotic max(-2*log(1-u), -3*log(1-u) - 3*log(4/3)) converges in ~2 Newton steps across [0, 1)
   %r_lo = fmul float -2.0, %l
   %r_hi = call float @llvm.fmuladd.f32(float -3.0, float %l, float 0xBFEB9E1320000000)
@@ -468,7 +465,7 @@ newton:
   %x = phi float [ %r0, %go ], [ %x_next, %newton ]
   %nx = fneg float %x
   %nx3 = fmul float %nx, 0x3FD5555560000000 ; -x/3
-  %e3 = call float @lml_fast_expf(float %nx3)
+  %e3 = call float @lml_expf(float %nx3)
   %e32 = fmul float %e3, %e3
   %e1 = fmul float %e32, %e3 ; exp(-x) = exp(-x/3)^3
   ; CDF(x) - u = (1 - u) - 0.25*e1 - 0.75*e3

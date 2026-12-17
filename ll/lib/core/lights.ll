@@ -9,6 +9,10 @@
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.PbrtShape = type {
+  i32, %struct.Transform, float, float, float, float, float, float,
+  ptr, i32, i32, i32, i32, i32, i32
+}
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 
 ; Vose O(1) Alias Table bin (8 bytes, used for small <4096 distributions): 0:prob in [0,1], 1:alias bin index
@@ -20,10 +24,10 @@
 ; 5:cond_ptr   (flat alias: [nv*nu x AliasBin]*; CDF mode: [nv*(nu+1) x float]* conditional CDFs)
 ; 6:pdf_grid   ([nv*nu x float]*, freed & nulled when packed_pix is attached)
 ; 7:integral,
-; 8:flags      (bit0=cdf_mode, bit1=has_packed, bit2=packed_f16, bit3=has_marg_guide, bit4=has_cond_guide)
+; 8:flags      (bit0=cdf_mode, bit1=has_packed, bit2=reserved, bit3=has_marg_guide, bit4=has_cond_guide)
 ; 9:marg_guide ([129 x i16]* when bit3 set; null otherwise)
 ; 10:cond_guide ([nv*129 x i16]* when bit4 set; null otherwise)
-; 11:packed_pix ([nv*nu x <4 x half>]* if bit2 else [nv*nu x <4 x float>]*),
+; 11:packed_pix ([nv*nu x <4 x float>]*),
 ; 12:max_pdf
 %struct.PiecewiseConstant2D = type {
   i32, i32, float, float,
@@ -38,9 +42,9 @@
 ;   5=ImageInfinite, 6=Projection, 7=Goniometric, 8=PortalImageInfinite
 ; 0:kind, 1:render_from_light, 2:rgb, 3:scale (already divided by SpectrumToPhotometric),
 ; 4:pos_or_dir, 5:dir, 6:p0 (cosTotal/area/radius), 7:p1 (cosFalloff),
-; 8:mesh_id, 9:two_sided, 10:med_id,
+; 8:mesh_id or ~shape_id, 9:two_sided | (invisible << 1), 10:med_id,
 ; 11:aux_ptr (PC1D* for area tris OR PbrtImage* for ImageInfinite/Projection),
-; 12:pc2d_full (PiecewiseConstant2D*), 13:pc2d_comp (PiecewiseConstant2D*),
+; 12:pc2d_full or borrowed area textures, 13:pc2d_comp or borrowed area shape,
 ; 14:scene_center, 15:power
 %struct.PbrtLight = type {
   i32, %struct.Transform, %struct.Vec3f, float,
@@ -86,7 +90,7 @@
   ptr, i32, ptr, i32, ptr, ptr, ptr
 }
 
-%struct.Pc2dPackCtx = type { ptr, ptr, ptr, ptr, i64, i64, i32, i32 }
+%struct.Pc2dPackCtx = type { ptr, ptr, ptr, ptr, i64, i64, i32 }
 %struct.Pc2dCdfRowCtx = type { ptr, ptr, ptr, ptr, ptr, i32, i32, double }
 %struct.Pc2dNormCtx = type { ptr, ptr, i64, double }
 %struct.EnvPrepCtx = type { ptr, ptr, ptr, ptr, ptr, i64, i64, i32 }
@@ -113,7 +117,6 @@ declare <2 x float> @llvm.minnum.v2f32(<2 x float>, <2 x float>)
 declare <2 x float> @llvm.maxnum.v2f32(<2 x float>, <2 x float>)
 declare <4 x float> @llvm.minnum.v4f32(<4 x float>, <4 x float>)
 declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
-declare <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float>)
 declare float @llvm.floor.f32(float)
 
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
@@ -681,24 +684,15 @@ entry:
   ret float %res
 }
 
-; Single-load co-located {r, g, b, pdf} read (F16C vcvtph2ps for 8B f16, or 16B f32 for HDR sun > 60000)
-define internal <4 x float> @pc2d_read_packed(ptr captures(none) %packed, i32 %flags, i64 %cidx) nounwind memory(read) alwaysinline {
+; Keep radiance and density at source precision. The CDF is built from FP32 weights.
+define internal <4 x float> @pc2d_read_packed(ptr captures(none) %packed, i64 %cidx) nounwind memory(read) alwaysinline {
 entry:
-  %is_f16_b = and i32 %flags, 4
-  %is_f16 = icmp ne i32 %is_f16_b, 0
-  br i1 %is_f16, label %ld_f16, label %ld_f32
-ld_f16:
-  %hp = getelementptr inbounds <4 x half>, ptr %packed, i64 %cidx
-  %hv = load <4 x half>, ptr %hp, align 8
-  %fv16 = fpext <4 x half> %hv to <4 x float>
-  ret <4 x float> %fv16
-ld_f32:
   %fp = getelementptr inbounds <4 x float>, ptr %packed, i64 %cidx
   %fv32 = load <4 x float>, ptr %fp, align 16
   ret <4 x float> %fv32
 }
 
-define internal void @pc2d_store_packed_px(ptr noalias captures(none) %packed, ptr noalias captures(none) %pdfs, i64 %idx, float %r0, float %g0, float %b0, i1 %use_f16) nounwind alwaysinline {
+define internal void @pc2d_store_packed_px(ptr noalias captures(none) %packed, ptr noalias captures(none) %pdfs, i64 %idx, float %r0, float %g0, float %b0) nounwind alwaysinline {
 entry:
   %r_ok0 = fcmp ogt float %r0, 0.0
   %r_ok1 = fcmp olt float %r0, 0x7FF0000000000000
@@ -718,27 +712,12 @@ entry:
   %v1 = insertelement <4 x float> %v0, float %g, i32 1
   %v2 = insertelement <4 x float> %v1, float %b, i32 2
   %v4 = insertelement <4 x float> %v2, float %pdf, i32 3
-  br i1 %use_f16, label %st_f16, label %st_f32
-st_f16:
-  %h4 = fptrunc <4 x float> %v4 to <4 x half>
-  %pdf_pos = fcmp ogt float %pdf, 0.0
-  %hp_v = extractelement <4 x half> %h4, i32 3
-  %hp_i = bitcast half %hp_v to i16
-  %hp_z = icmp eq i16 %hp_i, 0
-  %fix_hp = and i1 %pdf_pos, %hp_z
-  %hp_fi = select i1 %fix_hp, i16 1, i16 %hp_i
-  %hp_f = bitcast i16 %hp_fi to half
-  %h4_fin = insertelement <4 x half> %h4, half %hp_f, i32 3
-  %dst_h = getelementptr inbounds <4 x half>, ptr %packed, i64 %idx
-  store <4 x half> %h4_fin, ptr %dst_h, align 8
-  ret void
-st_f32:
   %dst_f = getelementptr inbounds <4 x float>, ptr %packed, i64 %idx
   store <4 x float> %v4, ptr %dst_f, align 16
   ret void
 }
 
-define internal void @pc2d_pack_rows(ptr noalias captures(none) %packed, ptr noalias captures(none) %pdfs, ptr noalias captures(none) %ipix, ptr captures(none) %img, i64 %nu64, i64 %ich64, i32 %mode, i1 %use_f16, i64 %y0, i64 %y1) nounwind {
+define internal void @pc2d_pack_rows(ptr noalias captures(none) %packed, ptr noalias captures(none) %pdfs, ptr noalias captures(none) %ipix, ptr captures(none) %img, i64 %nu64, i64 %ich64, i32 %mode, i64 %y0, i64 %y1) nounwind {
 entry:
   %empty = icmp sge i64 %y0, %y1
   br i1 %empty, label %done, label %disp
@@ -762,7 +741,7 @@ f32_x:
   %cr32 = load float, ptr %fp0, align 4
   %cg32 = load float, ptr %fp1, align 4
   %cb32 = load float, ptr %fp2, align 4
-  call void @pc2d_store_packed_px(ptr %packed, ptr %pdfs, i64 %idx32, float %cr32, float %cg32, float %cb32, i1 %use_f16)
+  call void @pc2d_store_packed_px(ptr %packed, ptr %pdfs, i64 %idx32, float %cr32, float %cg32, float %cb32)
   %ix32_n = add nuw nsw i64 %ix32, 1
   %x32_more = icmp slt i64 %ix32_n, %nu64
   br i1 %x32_more, label %f32_x, label %f32_ynext
@@ -788,7 +767,7 @@ f16_x:
   %cr16 = fpext half %hr0 to float
   %cg16 = fpext half %hg0 to float
   %cb16 = fpext half %hb0 to float
-  call void @pc2d_store_packed_px(ptr %packed, ptr %pdfs, i64 %idx16, float %cr16, float %cg16, float %cb16, i1 %use_f16)
+  call void @pc2d_store_packed_px(ptr %packed, ptr %pdfs, i64 %idx16, float %cr16, float %cg16, float %cb16)
   %ix16_n = add nuw nsw i64 %ix16, 1
   %x16_more = icmp slt i64 %ix16_n, %nu64
   br i1 %x16_more, label %f16_x, label %f16_ynext
@@ -809,7 +788,7 @@ slow_x:
   %crs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 0, i32 3)
   %cgs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 1, i32 3)
   %cbs = call float @lml_img_get_channel(ptr %img, i32 %ixs32, i32 %iys32, i32 2, i32 3)
-  call void @pc2d_store_packed_px(ptr %packed, ptr %pdfs, i64 %idxs, float %crs, float %cgs, float %cbs, i1 %use_f16)
+  call void @pc2d_store_packed_px(ptr %packed, ptr %pdfs, i64 %idxs, float %crs, float %cgs, float %cbs)
   %ixs_n = add nuw nsw i64 %ixs, 1
   %xs_more = icmp slt i64 %ixs_n, %nu64
   br i1 %xs_more, label %slow_x, label %slow_ynext
@@ -831,7 +810,6 @@ entry:
   %c4 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %ctx, i64 0, i32 4
   %c5 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %ctx, i64 0, i32 5
   %c6 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %ctx, i64 0, i32 6
-  %c7 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %ctx, i64 0, i32 7
   %packed = load ptr, ptr %c0, align 8
   %pdfs = load ptr, ptr %c1, align 8
   %ipix = load ptr, ptr %c2, align 8
@@ -839,15 +817,12 @@ entry:
   %nu64 = load i64, ptr %c4, align 8
   %ich64 = load i64, ptr %c5, align 8
   %mode = load i32, ptr %c6, align 4
-  %uf16_i = load i32, ptr %c7, align 4
-  %use_f16 = icmp ne i32 %uf16_i, 0
-  call void @pc2d_pack_rows(ptr %packed, ptr %pdfs, ptr %ipix, ptr %img, i64 %nu64, i64 %ich64, i32 %mode, i1 %use_f16, i64 %y0, i64 %y1)
+  call void @pc2d_pack_rows(ptr %packed, ptr %pdfs, ptr %ipix, ptr %img, i64 %nu64, i64 %ich64, i32 %mode, i64 %y0, i64 %y1)
   ret void
 }
 
 ; Co-locate envmap {r, g, b, pdf} into ONE cache-line-friendly pixel array and free pdf_grid.
-; Uses 8B/px <4 x half> when npix >= 4096 && max_rgb <= 60000 && max_pdf <= 60000; else 16B/px <4 x float>.
-define internal void @pc2d_attach_rgb_pack(ptr noalias captures(none) %pc2, ptr noalias captures(none) %img, float %max_rgb) nounwind {
+define internal void @pc2d_attach_rgb_pack(ptr noalias captures(none) %pc2, ptr noalias captures(none) %img) nounwind {
 entry:
   %pctx = alloca %struct.Pc2dPackCtx, align 8
   %p_null = icmp eq ptr %pc2, null
@@ -866,7 +841,6 @@ ld_hdr:
   %nv = load i32, ptr %f1, align 4
   %pdfs = load ptr, ptr %f6, align 8
   %flags = load i32, ptr %f8, align 4
-  %max_pdf = load float, ptr %f12, align 4
   %nu_b = icmp sle i32 %nu, 0
   %nv_b = icmp sle i32 %nv, 0
   %pdf_n = icmp eq ptr %pdfs, null
@@ -878,14 +852,7 @@ alloc_pack:
   %nu64 = sext i32 %nu to i64
   %nv64 = sext i32 %nv to i64
   %npix = mul nsw i64 %nu64, %nv64
-  %big = icmp sge i64 %npix, 4096
-  %rgb_ok = fcmp ole float %max_rgb, 60000.0
-  %pdf_ok = fcmp ole float %max_pdf, 60000.0
-  %ok01 = and i1 %big, %rgb_ok
-  %use_f16 = and i1 %ok01, %pdf_ok
-  %b16 = shl i64 %npix, 3
-  %b32 = shl i64 %npix, 4
-  %bytes = select i1 %use_f16, i64 %b16, i64 %b32
+  %bytes = shl i64 %npix, 4
   %packed = call ptr @lml_alloc(i64 %bytes)
   %pk_null = icmp eq ptr %packed, null
   br i1 %pk_null, label %done, label %img_meta
@@ -916,7 +883,6 @@ img_meta:
   br i1 %do_par, label %pack_par, label %pack_ser
 
 pack_par:
-  %uf16_i = zext i1 %use_f16 to i32
   %k0 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %pctx, i64 0, i32 0
   %k1 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %pctx, i64 0, i32 1
   %k2 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %pctx, i64 0, i32 2
@@ -924,7 +890,6 @@ pack_par:
   %k4 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %pctx, i64 0, i32 4
   %k5 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %pctx, i64 0, i32 5
   %k6 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %pctx, i64 0, i32 6
-  %k7 = getelementptr inbounds %struct.Pc2dPackCtx, ptr %pctx, i64 0, i32 7
   store ptr %packed, ptr %k0, align 8
   store ptr %pdfs, ptr %k1, align 8
   store ptr %ipix, ptr %k2, align 8
@@ -932,7 +897,6 @@ pack_par:
   store i64 %nu64, ptr %k4, align 8
   store i64 %ich64, ptr %k5, align 8
   store i32 %mode, ptr %k6, align 4
-  store i32 %uf16_i, ptr %k7, align 4
   %nthr64 = sext i32 %nthr to i64
   %t4 = shl nuw nsw i64 %nthr64, 2
   %ch0 = sdiv i64 %nv64, %t4
@@ -942,15 +906,14 @@ pack_par:
   br label %commit
 
 pack_ser:
-  call void @pc2d_pack_rows(ptr %packed, ptr %pdfs, ptr %ipix, ptr %img, i64 %nu64, i64 %ich64, i32 %mode, i1 %use_f16, i64 0, i64 %nv64)
+  call void @pc2d_pack_rows(ptr %packed, ptr %pdfs, ptr %ipix, ptr %img, i64 %nu64, i64 %ich64, i32 %mode, i64 0, i64 %nv64)
   br label %commit
 
 commit:
   call void @lml_free(ptr %pdfs)
   store ptr null, ptr %f6, align 8
   store ptr %packed, ptr %f11, align 8
-  %add_bits = select i1 %use_f16, i32 6, i32 2
-  %new_flags = or i32 %flags, %add_bits
+  %new_flags = or i32 %flags, 2
   store i32 %new_flags, ptr %f8, align 4
   br label %done
 
@@ -1731,7 +1694,7 @@ do_read:
   br i1 %has_packed, label %read_pk, label %read_unpk
 
 read_pk:
-  %v4 = call <4 x float> @pc2d_read_packed(ptr %packed, i32 %flags, i64 %cidx)
+  %v4 = call <4 x float> @pc2d_read_packed(ptr %packed, i64 %cidx)
   br i1 %has_pdf, label %pk_st_pdf, label %pk_chk_rgb
 pk_st_pdf:
   %pk_pdf = extractelement <4 x float> %v4, i32 3
@@ -1820,7 +1783,7 @@ eval:
   %cidx = add i64 %row_off, %iu64
   br i1 %has_packed, label %ld_pk, label %ld_raw
 ld_pk:
-  %v4 = call <4 x float> @pc2d_read_packed(ptr %packed, i32 %flags, i64 %cidx)
+  %v4 = call <4 x float> @pc2d_read_packed(ptr %packed, i64 %cidx)
   %pdf_pk = extractelement <4 x float> %v4, i32 3
   ret float %pdf_pk
 ld_raw:
@@ -2183,6 +2146,17 @@ k_unif_inf:
   ret void
 
 k_area:
+  %sh = load ptr, ptr %f13, align 8
+  %is_sh = icmp ne ptr %sh, null
+  br i1 %is_sh, label %ka_shape, label %ka_tri
+ka_shape:
+  ; For quadrics, f6 is the object area. For patches this is a power
+  ; estimate only, never a substitute for the local area Jacobian.
+  %sh_area = call float @pbrt_shape_area(ptr %sh)
+  store float %sh_area, ptr %f6, align 4
+  store ptr null, ptr %f11, align 8
+  br label %ka_power
+ka_tri:
   %mid = load i32, ptr %f8, align 4
   %mid_bad = icmp slt i32 %mid, 0
   %m_null = icmp eq ptr %meshes, null
@@ -2243,10 +2217,13 @@ ka_fail_init:
   ret void
 ka_ok:
   store ptr %pc1, ptr %f11, align 8
+  br label %ka_power
+ka_power:
+  %measure = phi float [ %asum, %ka_ok ], [ %sh_area, %ka_shape ]
   %ts = load i32, ptr %f9, align 4
   %is_ts = icmp ne i32 %ts, 0
   %ts_m = select i1 %is_ts, float 2.0, float 1.0
-  %p0_a = fmul float %lum, %asum
+  %p0_a = fmul float %lum, %measure
   %p1_a = fmul float %p0_a, 0x400921FB60000000
   %pw_a = fmul float %p1_a, %ts_m
   store float %pw_a, ptr %f15, align 4
@@ -2382,7 +2359,7 @@ img_fail_finit:
   store ptr null, ptr %f13, align 8
   ret void
 img_full_ok:
-  call void @pc2d_attach_rgb_pack(ptr %pc2_full, ptr %img, float %mrgb)
+  call void @pc2d_attach_rgb_pack(ptr %pc2_full, ptr %img)
   store ptr %pc2_full, ptr %f12, align 8
   ; Compensated distribution: max(v - avg, 0) (parallelized by rows, reusing row_maxs as i32 row_any)
   %npix_f = sitofp i64 %npix to float
@@ -2445,7 +2422,7 @@ img_fail_cinit:
   store ptr null, ptr %f13, align 8
   br label %img_set_pow
 img_comp_ok:
-  call void @pc2d_attach_rgb_pack(ptr %pc2_comp, ptr %img, float %mrgb)
+  call void @pc2d_attach_rgb_pack(ptr %pc2_comp, ptr %img)
   store ptr %pc2_comp, ptr %f13, align 8
   call void @lml_free(ptr %darr)
   ; Both pc2_full and pc2_comp now have packed_pix ({r,g,b,pdf}); free raw img->pix (saves 50-200 MB!)
@@ -2715,7 +2692,7 @@ eval_pk_le:
   %iu64_le = sext i32 %iu_le to i64
   %ro_le = mul i64 %iv64_le, %nu64_le
   %cidx_le = add i64 %ro_le, %iu64_le
-  %v4_le = call <4 x float> @pc2d_read_packed(ptr %ppk, i32 %pfl, i64 %cidx_le)
+  %v4_le = call <4 x float> @pc2d_read_packed(ptr %ppk, i64 %cidx_le)
   %r_le = extractelement <4 x float> %v4_le, i32 0
   %g_le = extractelement <4 x float> %v4_le, i32 1
   %b_le = extractelement <4 x float> %v4_le, i32 2
@@ -2896,13 +2873,101 @@ ret0:
 ; Light::SampleLi & Light::PDF_Li
 ; ============================================================================
 
-define dso_local %struct.LightLiSample @pbrt_light_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 %allow_inc) nounwind {
+declare float @pbrt_shape_area(ptr) nounwind memory(read)
+declare %struct.Bounds3f @pbrt_shape_bounds(ptr) nounwind memory(read)
+declare float @pbrt_shape_emitter_measure(ptr, %struct.Vec3f, %struct.Vec3f, float) nounwind memory(read)
+declare i32 @pbrt_shape_sample_emitter(ptr, %struct.Vec2f, ptr, ptr, ptr) nounwind
+
+; Inverse area density, common to SampleLi / PDF_Li and SampleLe / PDF_Le.
+define dso_local float @pbrt_area_measure(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n) nounwind memory(read) {
+entry:
+  %f6 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
+  %f13 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %area = load float, ptr %f6, align 4
+  %sh = load ptr, ptr %f13, align 8
+  %mesh = icmp eq ptr %sh, null
+  br i1 %mesh, label %tri, label %shape
+tri:
+  ret float %area
+shape:
+  %j = call float @pbrt_shape_emitter_measure(ptr %sh, %struct.Vec3f %p, %struct.Vec3f %n, float %area)
+  ret float %j
+}
+
+define dso_local float @pbrt_area_sample_position(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a) nounwind {
 entry:
   %tri_pdf = alloca float, align 4
   %tri_idx = alloca i32, align 4
+  %uv_a = alloca %struct.Vec2f, align 4
+  %f6 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
+  %f8 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 8
+  %f9 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 9
+  %f11 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 11
+  %f12 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
+  %f13 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %mid = load i32, ptr %f8, align 4
+  %ts = load i32, ptr %f9, align 4
+  %pc1 = load ptr, ptr %f11, align 8
+  %tot_area = load float, ptr %f6, align 4
+  %shape = load ptr, ptr %f13, align 8
+  %shape_ok = icmp ne ptr %shape, null
+  br i1 %shape_ok, label %sa_shape, label %sa_mesh
+sa_shape:
+  %face = call i32 @pbrt_shape_sample_emitter(ptr %shape, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a, ptr %uv_a)
+  %sflags = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 11
+  br label %sa_point
+sa_mesh:
+  %bad_a0 = fcmp ule float %tot_area, 0.0
+  %bad_pc1 = icmp eq ptr %pc1, null
+  %bad_a = or i1 %bad_a0, %bad_pc1
+  br i1 %bad_a, label %fail, label %sa_pick
+sa_pick:
+  %dummy_x = call float @pbrt_pc1d_sample(ptr %pc1, float %u_tri, ptr %tri_pdf, ptr %tri_idx)
+  %tri = load i32, ptr %tri_idx, align 4
+  %mid64 = sext i32 %mid to i64
+  %mp = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %mid64
+  %mf8p_a = getelementptr %struct.PbrtTriMesh, ptr %mp, i64 0, i32 8
+  %apdf = call float @pbrt_tri_sample_area_uv(ptr %mp, i32 %tri, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a, ptr %uv_a)
+  br label %sa_point
+sa_point:
+  %tidx = phi i32 [ %tri, %sa_pick ], [ %face, %sa_shape ]
+  %flags = phi ptr [ %mf8p_a, %sa_pick ], [ %sflags, %sa_shape ]
+  %mf8_a = load i32, ptr %flags, align 4
+  %ab_a = lshr i32 %mf8_a, 1
+  %inv_a = and i32 %ts, 2
+  %texs_a = load ptr, ptr %f12, align 8
+  %ha0_a = icmp ugt i32 %ab_a, 0
+  %ha1_a = icmp eq i32 %inv_a, 0
+  %ha2_a = icmp ne ptr %texs_a, null
+  %ha01_a = and i1 %ha0_a, %ha1_a
+  %do_alpha_a = and i1 %ha01_a, %ha2_a
+  %pl_a = load %struct.Vec3f, ptr %pt_a, align 4
+  %nl_a = load %struct.Vec3f, ptr %pn_a, align 4
+  br i1 %do_alpha_a, label %sa_alpha, label %sa_dist
+sa_alpha:
+  %atid_a = sub i32 %ab_a, 1
+  %uva_v = load %struct.Vec2f, ptr %uv_a, align 4
+  %aval_a = call float @pbrt_eval_texture_float_full(ptr %texs_a, i32 %atid_a, float 1.0, %struct.Vec3f %pl_a, i32 %tidx, %struct.Vec2f %uva_v, %struct.Vec3f %nl_a)
+  %a_ge1 = fcmp oge float %aval_a, 1.0
+  br i1 %a_ge1, label %sa_dist, label %sa_alpha_lt1
+sa_alpha_lt1:
+  %a_le0 = fcmp ule float %aval_a, 0.0
+  br i1 %a_le0, label %fail, label %sa_alpha_hash
+sa_alpha_hash:
+  %hu_a = call float @light_hash_pt(%struct.Vec3f %pl_a)
+  %a_mask = fcmp ogt float %hu_a, %aval_a
+  br i1 %a_mask, label %fail, label %sa_dist
+sa_dist:
+  %j = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %pl_a, %struct.Vec3f %nl_a)
+  ret float %j
+fail:
+  ret float 0.0
+}
+
+define dso_local %struct.LightLiSample @pbrt_light_sample_li(ptr %light, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, i32 %allow_inc) nounwind {
+entry:
   %pt_a = alloca %struct.Vec3f, align 4
   %pn_a = alloca %struct.Vec3f, align 4
-  %uv_a = alloca %struct.Vec2f, align 4
   %map_pdf = alloca float, align 4
   %rgb_a = alloca %struct.Vec3f, align 4
 
@@ -3214,49 +3279,13 @@ s_distant:
   ret %struct.LightLiSample %rd5
 
 s_area:
-  %mid = load i32, ptr %f8, align 4
   %ts = load i32, ptr %f9, align 4
-  %pc1 = load ptr, ptr %f11, align 8
-  %tot_area = load float, ptr %f6, align 4
-  %bad_a0 = fcmp ule float %tot_area, 0.0
-  %bad_pc1 = icmp eq ptr %pc1, null
-  %bad_a = or i1 %bad_a0, %bad_pc1
-  br i1 %bad_a, label %fail, label %sa_pick
-sa_pick:
-  %dummy_x = call float @pbrt_pc1d_sample(ptr %pc1, float %u_tri, ptr %tri_pdf, ptr %tri_idx)
-  %tidx = load i32, ptr %tri_idx, align 4
-  %mid64 = sext i32 %mid to i64
-  %mp = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %mid64
-  ; Check DiffuseAreaLight::AlphaMasked (pbrt-v4 lights.cpp:753) unless constant zero-alpha invisible light (ts bit 1)
-  %mf8p_a = getelementptr %struct.PbrtTriMesh, ptr %mp, i64 0, i32 8
-  %mf8_a = load i32, ptr %mf8p_a, align 4
-  %ab_a = lshr i32 %mf8_a, 1
-  %inv_a = and i32 %ts, 2
-  %texs_a = load ptr, ptr %f12, align 8
-  %ha0_a = icmp ugt i32 %ab_a, 0
-  %ha1_a = icmp eq i32 %inv_a, 0
-  %ha2_a = icmp ne ptr %texs_a, null
-  %ha01_a = and i1 %ha0_a, %ha1_a
-  %do_alpha_a = and i1 %ha01_a, %ha2_a
-  %uv_out_a = select i1 %do_alpha_a, ptr %uv_a, ptr null
-  %apdf = call float @pbrt_tri_sample_area_uv(ptr %mp, i32 %tidx, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a, ptr %uv_out_a)
+  %tot_area = call float @pbrt_area_sample_position(ptr %light, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a)
+  %valid_a = fcmp ogt float %tot_area, 0.0
+  br i1 %valid_a, label %sa_dist, label %fail
+sa_dist:
   %pl_a = load %struct.Vec3f, ptr %pt_a, align 4
   %nl_a = load %struct.Vec3f, ptr %pn_a, align 4
-  br i1 %do_alpha_a, label %sa_alpha, label %sa_dist
-sa_alpha:
-  %atid_a = sub i32 %ab_a, 1
-  %uva_v = load %struct.Vec2f, ptr %uv_a, align 4
-  %aval_a = call float @pbrt_eval_texture_float_full(ptr %texs_a, i32 %atid_a, float 1.0, %struct.Vec3f %pl_a, i32 %tidx, %struct.Vec2f %uva_v, %struct.Vec3f %nl_a)
-  %a_ge1 = fcmp oge float %aval_a, 1.0
-  br i1 %a_ge1, label %sa_dist, label %sa_alpha_lt1
-sa_alpha_lt1:
-  %a_le0 = fcmp ule float %aval_a, 0.0
-  br i1 %a_le0, label %fail, label %sa_alpha_hash
-sa_alpha_hash:
-  %hu_a = call float @light_hash_pt(%struct.Vec3f %pl_a)
-  %a_mask = fcmp ogt float %hu_a, %aval_a
-  br i1 %a_mask, label %fail, label %sa_dist
-sa_dist:
   %dv_a = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pl_a, %struct.Vec3f %ref_p)
   %d2_a = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv_a)
   %z_a = fcmp ole float %d2_a, 0.0
@@ -3272,7 +3301,7 @@ sa_eval:
   %back_a = fcmp ole float %vis_a, 0.0
   br i1 %back_a, label %fail, label %sa_ok
 sa_ok:
-  ; Uniform over total mesh area => area PDF = 1 / tot_area => solid-angle PDF = d^2 / (tot_area * |cos_l|)
+  ; Solid-angle PDF = d^2 / (local area measure * |cos_l|)
   %den_a = fmul float %tot_area, %abs_cl
   %pdf_a = fdiv float %d2_a, %den_a
   %spec_a = call <4 x float> @light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
@@ -3430,7 +3459,7 @@ pp_fin:
   %pp_pdf = fdiv float %pt2, %pp_den
   ret float %pp_pdf
 p_area:
-  %tot_a = load float, ptr %f6, align 4
+  %tot_a = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n)
   %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %hit_p, %struct.Vec3f %ref_p)
   %d2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv)
   %nwi = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi)
@@ -4059,6 +4088,21 @@ gonio_done:
   br label %emit_lb
 
 k_area:
+  %sh_ptr = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
+  %sh = load ptr, ptr %sh_ptr, align 8
+  %is_sh = icmp ne ptr %sh, null
+  br i1 %is_sh, label %shape_lb, label %mesh_lb
+shape_lb:
+  ; A full cone conservatively includes every normal on clipped and curved emitters.
+  %sb = call %struct.Bounds3f @pbrt_shape_bounds(ptr %sh)
+  %sw = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %sa_sh = load float, ptr %f6, align 4
+  %flux = fmul float %max_spec, %sa_sh
+  %sp = fmul float %flux, 0x400921FB60000000
+  %sts0 = load i32, ptr %f9, align 4
+  %sts = and i32 %sts0, 1
+  br label %emit_lb
+mesh_lb:
   %mid_a = load i32, ptr %f8, align 4
   %mid_bad = icmp slt i32 %mid_a, 0
   %m_null = icmp eq ptr %meshes, null
@@ -4178,12 +4222,12 @@ fa_finish:
   br label %emit_lb
 
 emit_lb:
-  %eb = phi %struct.Bounds3f [ %bp, %k_point ], [ %bs, %k_spot ], [ %bpr, %proj_done ], [ %bgn, %gonio_done ], [ %ba, %fa_finish ]
-  %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %w_a, %fa_finish ]
-  %ephi = phi float [ %phi_p, %k_point ], [ %phi_s, %k_spot ], [ %phi_pr, %proj_done ], [ %phi_gn, %gonio_done ], [ %phi_a, %fa_finish ]
-  %eco = phi float [ -1.0, %k_point ], [ %cfal, %k_spot ], [ 1.0, %proj_done ], [ -1.0, %gonio_done ], [ %co_a, %fa_finish ]
-  %ece = phi float [ 0.0, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ 0.0, %gonio_done ], [ 0.0, %fa_finish ]
-  %ets = phi i32 [ 0, %k_point ], [ 0, %k_spot ], [ 0, %proj_done ], [ 0, %gonio_done ], [ %ts_a, %fa_finish ]
+  %eb = phi %struct.Bounds3f [ %bp, %k_point ], [ %bs, %k_spot ], [ %bpr, %proj_done ], [ %bgn, %gonio_done ], [ %ba, %fa_finish ], [ %sb, %shape_lb ]
+  %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %w_a, %fa_finish ], [ %sw, %shape_lb ]
+  %ephi = phi float [ %phi_p, %k_point ], [ %phi_s, %k_spot ], [ %phi_pr, %proj_done ], [ %phi_gn, %gonio_done ], [ %phi_a, %fa_finish ], [ %sp, %shape_lb ]
+  %eco = phi float [ -1.0, %k_point ], [ %cfal, %k_spot ], [ 1.0, %proj_done ], [ -1.0, %gonio_done ], [ %co_a, %fa_finish ], [ -1.0, %shape_lb ]
+  %ece = phi float [ 0.0, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ 0.0, %gonio_done ], [ 0.0, %fa_finish ], [ 0.0, %shape_lb ]
+  %ets = phi i32 [ 0, %k_point ], [ 0, %k_spot ], [ 0, %proj_done ], [ 0, %gonio_done ], [ %ts_a, %fa_finish ], [ %sts, %shape_lb ]
   %phi_pos = fcmp ogt float %ephi, 0.0
   br i1 %phi_pos, label %store_lb, label %ret_zero
 store_lb:
@@ -4467,18 +4511,11 @@ entry:
   %dxy2 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %dy, <2 x float> %dy, <2 x float> %dx2)
   %d2 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %dz, <2 x float> %dz, <2 x float> %dxy2)
 
-  ; 2-wide rsqrtps + 1 Newton-Raphson step (clamped [1e-30, 1e35], zero if d2 <= 0)
-  %d2_lo = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %d2, <2 x float> <float 0x39B4484C00000000, float 0x39B4484C00000000>)
-  %d2_safe = call <2 x float> @llvm.minnum.v2f32(<2 x float> %d2_lo, <2 x float> <float 0x4733426180000000, float 0x4733426180000000>)
-  %v4_d2 = shufflevector <2 x float> %d2_safe, <2 x float> <float 1.0, float 1.0>, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
-  %r0_4 = call <4 x float> @llvm.x86.sse.rsqrt.ps(<4 x float> %v4_d2)
-  %r0 = shufflevector <4 x float> %r0_4, <4 x float> poison, <2 x i32> <i32 0, i32 1>
-  %hd2 = fmul contract nsz <2 x float> %d2_safe, <float 0.5, float 0.5>
-  %r0sq = fmul contract nsz <2 x float> %r0, %r0
-  %nrp = fmul contract nsz <2 x float> %hd2, %r0sq
-  %nrf = fsub contract nsz <2 x float> <float 1.5, float 1.5>, %nrp
-  %r1 = fmul contract nsz <2 x float> %r0, %nrf
+  ; Preserve the zero-distance guard without clamping finite distances.
   %d2_pos = fcmp ogt <2 x float> %d2, zeroinitializer
+  %d2_safe = select <2 x i1> %d2_pos, <2 x float> %d2, <2 x float> <float 1.0, float 1.0>
+  %dist = call <2 x float> @llvm.sqrt.v2f32(<2 x float> %d2_safe)
+  %r1 = fdiv <2 x float> <float 1.0, float 1.0>, %dist
   %inv = select <2 x i1> %d2_pos, <2 x float> %r1, <2 x float> zeroinitializer
 
   ; wi = Normalize(p - pc)

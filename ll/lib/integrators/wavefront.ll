@@ -133,8 +133,7 @@ declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare <4 x float> @lml_fast_exp4f(<4 x float>) memory(none)
-declare float @pbrt_fast_logf(float) nounwind memory(none)
+declare <4 x float> @lml_exp4f(<4 x float>) memory(none)
 declare ptr @pbrt_os_mmap(i64)
 declare void @pbrt_os_munmap(ptr, i64)
 declare i64 @lml_time_now_ns()
@@ -258,20 +257,11 @@ comp:
   %is_z = fcmp ole <4 x float> %s, zeroinitializer
   %prod = fmul contract nsz <4 x float> %s, %vndt
   %arg = select <4 x i1> %is_z, <4 x float> zeroinitializer, <4 x float> %prod
-  %res = call <4 x float> @lml_fast_exp4f(<4 x float> %arg)
+  %res = call <4 x float> @lml_exp4f(<4 x float> %arg)
   ret <4 x float> %res
 }
 
-define internal float @wf_sample_exp_inv(float %u, float %inv_a) nounwind memory(none) alwaysinline {
-entry:
-  %u_lt = fcmp olt float %u, 0x3FEFFFFFE0000000
-  %u_c = select i1 %u_lt, float %u, float 0x3FEFFFFFE0000000
-  %om = fsub contract nsz float 1.0, %u_c
-  %l = call float @pbrt_fast_logf(float %om)
-  %nl = fneg float %l
-  %t = fmul contract nsz float %nl, %inv_a
-  ret float %t
-}
+declare float @pbrt_sample_exponential_inv(float, float) nounwind memory(none)
 
 define internal i32 @wf_mat_is_pure_delta_fast(ptr readonly captures(none) %mats, i32 %n_mats, i32 %mat_id, i32 %mk, i32 %do_reg) nounwind memory(read) alwaysinline {
 entry:
@@ -735,7 +725,7 @@ in_loop:
   %rl_in = phi <4 x float> [ %rl_s, %seg_prep ], [ %rl_nl, %null_cont ]
   %uin = phi float [ %um_s, %seg_prep ], [ %um_n, %null_cont ]
 
-  %dt = call float @wf_sample_exp_inv(float %uin, float %inv_mj0)
+  %dt = call float @pbrt_sample_exponential_inv(float %uin, float %inv_mj0)
   %tn = fadd contract nsz float %tc, %dt
   %um_n = call float @lml_rng_uniform_f32(ptr %rng)
   %in_s = fcmp olt float %tn, %st1
@@ -2077,7 +2067,7 @@ rt_in:
   %ru_in = phi <4 x float> [ %ru_s, %rt_seg_prep ], [ %ru_up, %rt_cont ]
   %uin = phi float [ %urt_s, %rt_seg_prep ], [ %urt_n, %rt_cont ]
 
-  %dt = call float @wf_sample_exp_inv(float %uin, float %inv_mj0)
+  %dt = call float @pbrt_sample_exponential_inv(float %uin, float %inv_mj0)
   %tn = fadd contract nsz float %tc, %dt
   %urt_n = call float @lml_rng_uniform_f32(ptr %rng)
   %ins = fcmp olt float %tn, %st1

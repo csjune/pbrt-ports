@@ -110,7 +110,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td>Exact upstream directional/normal cone importance in <code>Sample</code> &amp; <code>PMF</code> with decoded sibling-pair constants</td>
     </tr>
     <tr>
-      <td>4-wide SIMD <code>SampledSpectrum</code> + vectorized <code>FastExp4</code></td>
+      <td>4-wide SIMD <code>SampledSpectrum</code> arithmetic</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>

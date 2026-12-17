@@ -1188,10 +1188,11 @@ use_dyn:
   ret <4 x float> %sd
 }
 
+declare float @pbrt_area_measure(ptr, %struct.Vec3f, %struct.Vec3f) nounwind memory(read)
+declare float @pbrt_area_sample_position(ptr, ptr, %struct.Vec2f, float, ptr, ptr) nounwind
+
 define dso_local i32 @pbrt_light_sample_le(ptr %light, ptr %meshes, %struct.Vec2f %u1, %struct.Vec2f %u2, float %u_tri, <4 x float> %lams, ptr %out_s) nounwind {
 entry:
-  %tri_pdf = alloca float, align 4
-  %tri_idx = alloca i32, align 4
   %pt_a = alloca %struct.Vec3f, align 4
   %pn_a = alloca %struct.Vec3f, align 4
   %map_pdf = alloca float, align 4
@@ -1394,20 +1395,12 @@ le_distant:
   br label %store_out
 
 le_area:
-  %mid_a = load i32, ptr %f8, align 4
-  %ts_a = load i32, ptr %f9, align 4
-  %pc1_a = load ptr, ptr %f11, align 8
-  %tot_a = load float, ptr %f6, align 4
-  %bad_a0 = fcmp ole float %tot_a, 0.0
-  %bad_a1 = icmp eq ptr %pc1_a, null
-  %bad_a = or i1 %bad_a0, %bad_a1
+  %ts_raw = load i32, ptr %f9, align 4
+  %ts_a = and i32 %ts_raw, 1
+  %tot_a = call float @pbrt_area_sample_position(ptr %light, ptr %meshes, %struct.Vec2f %u1, float %u_tri, ptr %pt_a, ptr %pn_a)
+  %bad_a = fcmp ule float %tot_a, 0.0
   br i1 %bad_a, label %fail, label %la_pick
 la_pick:
-  %dx_a = call float @pbrt_pc1d_sample(ptr %pc1_a, float %u_tri, ptr %tri_pdf, ptr %tri_idx)
-  %tidx_a = load i32, ptr %tri_idx, align 4
-  %mid64_a = sext i32 %mid_a to i64
-  %mp_a = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %mid64_a
-  %apdf_a = call float @pbrt_tri_sample_area(ptr %mp_a, i32 %tidx_a, %struct.Vec2f %u1, ptr %pt_a, ptr %pn_a)
   %pl_a = load %struct.Vec3f, ptr %pt_a, align 4
   %nl_a = load %struct.Vec3f, ptr %pn_a, align 4
   %ppos_a = fdiv float 1.0, %tot_a
@@ -1644,8 +1637,9 @@ p_distant:
   ret void
 
 p_area:
-  %tot_a = load float, ptr %f6, align 4
-  %ts_a = load i32, ptr %f9, align 4
+  %tot_a = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %p, %struct.Vec3f %n)
+  %ts_raw = load i32, ptr %f9, align 4
+  %ts_a = and i32 %ts_raw, 1
   %za = fcmp ule float %tot_a, 0.0
   br i1 %za, label %ret0, label %pa_ok
 pa_ok:
@@ -3269,8 +3263,6 @@ ret_w:
 ; Helper: SampleLi returning both p_light AND surface normal n_light for DiffuseArea
 define internal %struct.LightLiSample @bdpt_sample_li_with_n(ptr %lt, ptr %meshes, %struct.Vec3f %ref_p, %struct.Vec3f %ref_n, %struct.Vec2f %u, float %u_tri, <4 x float> %lams, ptr %out_nl, ptr %out_has_n) nounwind {
 entry:
-  %tri_pdf = alloca float, align 4
-  %tri_idx = alloca i32, align 4
   %pt_a = alloca %struct.Vec3f, align 4
   %pn_a = alloca %struct.Vec3f, align 4
   %kp = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 0
@@ -3312,24 +3304,13 @@ do_std:
 do_area:
   %f2 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 2
   %f3 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 3
-  %f6 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 6
-  %f8 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 8
   %f9 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 9
-  %f11 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 11
-  %tot_a = load float, ptr %f6, align 4
-  %mid = load i32, ptr %f8, align 4
-  %ts = load i32, ptr %f9, align 4
-  %pc1 = load ptr, ptr %f11, align 8
-  %bad0 = fcmp ole float %tot_a, 0.0
-  %bad1 = icmp eq ptr %pc1, null
-  %bad = or i1 %bad0, %bad1
+  %ts_raw = load i32, ptr %f9, align 4
+  %ts = and i32 %ts_raw, 1
+  %tot_a = call float @pbrt_area_sample_position(ptr %lt, ptr %meshes, %struct.Vec2f %u, float %u_tri, ptr %pt_a, ptr %pn_a)
+  %bad = fcmp ule float %tot_a, 0.0
   br i1 %bad, label %fail, label %pick
 pick:
-  %dx = call float @pbrt_pc1d_sample(ptr %pc1, float %u_tri, ptr %tri_pdf, ptr %tri_idx)
-  %tidx = load i32, ptr %tri_idx, align 4
-  %m64 = sext i32 %mid to i64
-  %mp = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 %m64
-  %ap = call float @pbrt_tri_sample_area(ptr %mp, i32 %tidx, %struct.Vec2f %u, ptr %pt_a, ptr %pn_a)
   %pl = load %struct.Vec3f, ptr %pt_a, align 4
   %nl = load %struct.Vec3f, ptr %pn_a, align 4
   %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pl, %struct.Vec3f %ref_p)

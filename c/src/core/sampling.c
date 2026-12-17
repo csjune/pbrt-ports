@@ -38,6 +38,35 @@ i32 pbrt_sample_discrete(const f32 *weights, i32 n, f32 u, f32 *pmf, f32 *u_rema
     return offset;
 }
 
+/* Last entry <= x in a sorted array of n >= 16 candidates. The caller can
+ * narrow the inclusive range with a CDF LUT. Ties must skip zero-mass runs. */
+PBRT_INLINE i32 last_le_window(const f32 *v, i32 n, f32 x, usize lo, usize hi) {
+    for (usize span = hi - lo; span >= 16; span >>= 1) {
+        usize mid = lo + (span + 1) / 2;
+        lo = v[mid] <= x ? mid : lo;
+    }
+    /* The answer is now in [lo, lo+15]. Slide left at the end of the
+     * array so both unaligned loads stay in bounds, even for lo == n-1. */
+    usize start = usize_min(lo, (usize)n - 16);
+    f32x8 a, b;
+    __builtin_memcpy(&a, v + start, sizeof(a));
+    __builtin_memcpy(&b, v + start + 8, sizeof(b));
+#if defined(__AVX__)
+    u32 m0 = (u32)__builtin_ia32_movmskps256(__builtin_bit_cast(f32x8, a <= x));
+    u32 m1 = (u32)__builtin_ia32_movmskps256(__builtin_bit_cast(f32x8, b <= x));
+    i32 count = __builtin_popcount(m0 | (m1 << 8));
+#else
+    /* Clang vector comparisons produce -1 for each true lane. */
+    i32 count = -__builtin_reduce_add((a <= x) + (b <= x));
+#endif
+    return i32_max((i32)lo, (i32)start + count - 1);
+}
+
+PBRT_INLINE i32 sorted_interval(const f32 *nodes, i32 n, f32 x) {
+    if (n < 17) return (i32)pbrt_find_interval_f32((usize)n, nodes, x);
+    return last_le_window(nodes, n - 1, x, 0, (usize)n - 2);
+}
+
 /* ============================================================================
  * Catmull-Rom Splines (Exact pbrt-v4 Newton-Bisection)
  * ============================================================================ */
@@ -46,7 +75,7 @@ bool pbrt_catmull_rom_weights(const f32 *nodes, i32 n, f32 x, i32 *offset, f32 w
     if (n < 2 || !(x >= nodes[0] && x <= nodes[n - 1]))
         return false;
 
-    i32 idx = (i32)pbrt_find_interval_f32((usize)n, nodes, x);
+    i32 idx = sorted_interval(nodes, n, x);
     *offset = idx - 1;
     f32 x0 = nodes[idx], x1 = nodes[idx + 1];
 
@@ -83,7 +112,7 @@ bool pbrt_catmull_rom_weights(const f32 *nodes, i32 n, f32 x, i32 *offset, f32 w
 f32 pbrt_catmull_rom_eval(const f32 *nodes, const f32 *values, i32 n, f32 x) {
     if (n < 2 || !(x >= nodes[0] && x <= nodes[n - 1]))
         return 0.0f;
-    i32 idx = (i32)pbrt_find_interval_f32((usize)n, nodes, x);
+    i32 idx = sorted_interval(nodes, n, x);
     f32 x0 = nodes[idx], x1 = nodes[idx + 1];
     f32 f0 = values[idx], f1 = values[idx + 1];
     f32 width = x1 - x0;
@@ -321,20 +350,9 @@ f32 pbrt_pc1d_sample(const PiecewiseConstant1D *d, f32 u, f32 *pdf, i32 *offset)
         if (PBRT_UNLIKELY(b >= PBRT_PC1D_LUT_BINS)) b = PBRT_PC1D_LUT_BINS - 1;
         usize lo = d->cdf_lut[b];
         usize hi = d->cdf_lut[b + 1];
-        /* Keep the last CDF entry <= u, including runs of zero mass.
-         * Remaining span depends only on the LUT, never on the comparison. */
-        usize span = hi - lo;
-        while (span >= 16) {
-            usize mid = lo + (span + 1) / 2;
-            lo = cdf[mid] <= u ? mid : lo;
-            span >>= 1;
-        }
-        #pragma clang loop unroll(full)
-        for (usize step = 8; step; step >>= 1) {
-            usize mid = usize_min(lo + step, hi);
-            lo = cdf[mid] <= u ? mid : lo;
-        }
-        o = (i32)lo;
+        o = last_le_window(cdf, d->n, u, lo, hi);
+    } else if (d->n >= 16) {
+        o = last_le_window(cdf, d->n, u, 0, (usize)d->n - 1);
     } else {
         o = (i32)pbrt_find_interval_f32((usize)(d->n + 1), cdf, u);
     }
@@ -541,7 +559,7 @@ PBRT_INLINE u32 pl2d_axis(const PiecewiseLinear2D *pl, i32 d, f32 value, f32 *w)
         return 0;
     }
     const f32 *v = pl->param_values[d];
-    u32 idx = (u32)pbrt_find_interval_f32(pl->param_size[d], v, value);
+    u32 idx = (u32)sorted_interval(v, (i32)pl->param_size[d], value);
     f32 p0 = v[idx], p1 = v[idx + 1];
     f32 t = p1 > p0 ? f32_clamp((value - p0) / (p1 - p0), 0.0f, 1.0f) : 0.0f;
     w[0] = 1.0f - t;
@@ -1303,7 +1321,6 @@ void pbrt_sampler_init(PbrtSampler *s, PbrtSamplerKind kind, i32 spp, Point2i fu
     s->full_res = (Point2i){ full_res.x < 1 ? 1 : full_res.x, full_res.y < 1 ? 1 : full_res.y };
     s->rng = pbrt_rng_default();
     s->cached_pixel = (Point2i){ INT32_MIN, INT32_MIN };
-    s->cached_zsobol_shifted = UINT64_MAX;
 
     if (kind == PBRT_SAMPLER_HALTON) {
         for (i32 i = 0; i < 2; ++i) {
@@ -1352,8 +1369,7 @@ void pbrt_sampler_init(PbrtSampler *s, PbrtSamplerKind kind, i32 spp, Point2i fu
         u32 spp_u = (u32)s->spp;
         s->zsobol_log2_spp = pbrt_log2_int(spp_u);
         u32 res = pbrt_round_up_pow2((u32)i32_max(s->full_res.x, s->full_res.y));
-        i32 log4_spp = (s->zsobol_log2_spp + 1) / 2;
-        s->zsobol_n_base4_digits = pbrt_log2_int(res) + log4_spp;
+        s->zsobol_pixel_digits = pbrt_log2_int(res);
     } else if (kind == PBRT_SAMPLER_PMJ02BN) {
         i32 clamped_spp = i32_min(s->spp, PBRT_PMJ02BN_SAMPLES);
         s->spp = clamped_spp;
@@ -1400,7 +1416,6 @@ void pbrt_sampler_init_stratified(PbrtSampler *s, i32 x_samples, i32 y_samples,
     s->seed = seed;
     s->rng = pbrt_rng_default();
     s->cached_pixel = (Point2i){ INT32_MIN, INT32_MIN };
-    s->cached_zsobol_shifted = UINT64_MAX;
 }
 
 void pbrt_sampler_clone(PbrtSampler *dst, const PbrtSampler *src) {
@@ -1408,7 +1423,7 @@ void pbrt_sampler_clone(PbrtSampler *dst, const PbrtSampler *src) {
     dst->owns_digit_perms = false;
     dst->owns_pmj_samples = false;
     dst->cached_pixel = (Point2i){ INT32_MIN, INT32_MIN };
-    dst->cached_zsobol_shifted = UINT64_MAX;
+    dst->zsobol_valid = 0;
 }
 
 void pbrt_sampler_destroy(PbrtSampler *s) {
@@ -1491,45 +1506,6 @@ void pbrt_sampler_start_pixel(PbrtSampler *s, Point2i p, i32 sample_index, i32 d
             s->cached_pixel_meta = pbrt_encode_morton2((u32)p.x, (u32)p.y) << s->zsobol_log2_spp;
         }
         s->zsobol_morton = s->cached_pixel_meta | (u64)(u32)sample_index;
-
-        i32 pow2 = s->zsobol_log2_spp & 1;
-        i32 n_full = s->zsobol_n_base4_digits - pow2;
-        if (n_full <= 0) {
-            s->zsobol_n_active = 0;
-            s->zsobol_first_zero_shift = 0;
-            s->zsobol_has_zero_top = false;
-            s->zsobol_zero_fill_mask = 0;
-            break;
-        }
-        i32 min_shift = pow2;
-        i32 max_shift = min_shift + 2 * (n_full - 1);
-        u64 shifted = s->zsobol_morton >> (min_shift + 2);
-        if (shifted != s->cached_zsobol_shifted) {
-            s->cached_zsobol_shifted = shifted;
-            if (shifted == 0) {
-                s->zsobol_n_active = 0;
-                s->zsobol_has_zero_top = true;
-                s->zsobol_first_zero_shift = min_shift;
-            } else {
-                i32 active = ((63 - __builtin_clzll(shifted)) >> 1) + 1;
-                if (active >= n_full) {
-                    s->zsobol_n_active = n_full;
-                    s->zsobol_has_zero_top = false;
-                    s->zsobol_first_zero_shift = max_shift + 2;
-                } else {
-                    s->zsobol_n_active = active;
-                    s->zsobol_has_zero_top = true;
-                    s->zsobol_first_zero_shift = min_shift + 2 * active;
-                }
-            }
-            if (s->zsobol_has_zero_top && s->zsobol_first_zero_shift + 2 <= max_shift) {
-                i32 n_zero_above = (max_shift - s->zsobol_first_zero_shift) >> 1;
-                u64 pattern = ((1ULL << (2 * n_zero_above)) - 1ULL) / 3ULL;
-                s->zsobol_zero_fill_mask = pattern << (s->zsobol_first_zero_shift + 2);
-            } else {
-                s->zsobol_zero_fill_mask = 0;
-            }
-        }
         break;
     }
 
@@ -1539,7 +1515,8 @@ void pbrt_sampler_start_pixel(PbrtSampler *s, Point2i p, i32 sample_index, i32 d
     }
 }
 
-static u64 zsobol_get_sample_index(const PbrtSampler *s) {
+/* A base-4 digit's permutation only depends on the higher digits and dimension. */
+PBRT_INLINE u64 zsobol_permute_digits(u64 value, i32 count, u64 salt) {
 #define PACK4(a, b, c, d) ((u8)((a) | ((b) << 2) | ((c) << 4) | ((d) << 6)))
     static const u8 perm_packed[24] = {
         PACK4(0,1,2,3), PACK4(0,1,3,2), PACK4(0,2,1,3), PACK4(0,2,3,1),
@@ -1550,59 +1527,45 @@ static u64 zsobol_get_sample_index(const PbrtSampler *s) {
         PACK4(3,2,1,0), PACK4(3,2,0,1), PACK4(3,0,2,1), PACK4(3,0,1,2)
     };
 #undef PACK4
-    u64 sample_idx = 0;
+    u64 result = 0;
+    #pragma clang loop unroll_count(4)
+    for (i32 i = 0; i < count; ++i) {
+        u32 digit = (value >> (2 * i)) & 3u;
+        u64 higher = value >> (2 * i + 2);
+        u32 perm = (pbrt_mix_bits(higher ^ salt) >> 24) % 24u;
+        result |= (u64)((perm_packed[perm] >> (2 * digit)) & 3u) << (2 * i);
+    }
+    return result;
+}
+
+static u64 zsobol_get_sample_index(PbrtSampler *s) {
+    u32 dim = (u32)s->dimension;
+    u64 salt = 0x55555555u * dim;
+    i32 bits = s->zsobol_log2_spp;
     u64 morton = s->zsobol_morton;
-    i32 pow2 = s->zsobol_log2_spp & 1;
-    u64 dim_salt = (u64)(0x55555555u * (u32)s->dimension);
-
-    if (s->zsobol_has_zero_top) {
-        u32 p0 = (u32)((pbrt_mix_bits(dim_salt) >> 24) % 24ULL);
-        u8 pack0 = perm_packed[p0];
-        u32 top_digit = (u32)((morton >> s->zsobol_first_zero_shift) & 3ULL);
-        sample_idx |= ((u64)((pack0 >> (2u * top_digit)) & 3u) << s->zsobol_first_zero_shift);
-        if (s->zsobol_zero_fill_mask)
-            sample_idx |= (u64)(pack0 & 3u) * s->zsobol_zero_fill_mask;
+    /* Key on the actual Morton prefix: wavefront can restore the index directly,
+     * and a non-power-of-two sample count can spill into the pixel digits. */
+    u64 key = morton >> bits;
+    u64 prefix;
+    if (PBRT_LIKELY(dim < ARRAY_LEN(s->zsobol_prefix) && bits > 0)) {
+        if (key != s->zsobol_prefix_key) {
+            s->zsobol_prefix_key = key;
+            s->zsobol_valid = 0;
+        }
+        u64 bit = 1ULL << dim;
+        if (!(s->zsobol_valid & bit)) {
+            s->zsobol_prefix[dim] = zsobol_permute_digits(key, s->zsobol_pixel_digits, salt);
+            s->zsobol_valid |= bit;
+        }
+        prefix = s->zsobol_prefix[dim];
+    } else {
+        prefix = zsobol_permute_digits(key, s->zsobol_pixel_digits, salt);
     }
-
-    i32 sh = pow2;
-    i32 end_shift = pow2 + 2 * s->zsobol_n_active;
-    for (; sh + 6 < end_shift; sh += 8) {
-        u64 v0 = (morton >> (sh + 2)) ^ dim_salt;
-        u64 v1 = (morton >> (sh + 4)) ^ dim_salt;
-        u64 v2 = (morton >> (sh + 6)) ^ dim_salt;
-        u64 v3 = (morton >> (sh + 8)) ^ dim_salt;
-
-        v0 ^= (v0 >> 31); v1 ^= (v1 >> 31); v2 ^= (v2 >> 31); v3 ^= (v3 >> 31);
-        v0 *= 0x7fb5d329728ea185ULL; v1 *= 0x7fb5d329728ea185ULL;
-        v2 *= 0x7fb5d329728ea185ULL; v3 *= 0x7fb5d329728ea185ULL;
-        v0 ^= (v0 >> 27); v1 ^= (v1 >> 27); v2 ^= (v2 >> 27); v3 ^= (v3 >> 27);
-        v0 *= 0x81dadef4bc2dd44dULL; v1 *= 0x81dadef4bc2dd44dULL;
-        v2 *= 0x81dadef4bc2dd44dULL; v3 *= 0x81dadef4bc2dd44dULL;
-        v0 ^= (v0 >> 33); v1 ^= (v1 >> 33); v2 ^= (v2 >> 33); v3 ^= (v3 >> 33);
-
-        u32 p0 = (u32)((v0 >> 24) % 24ULL);
-        u32 p1 = (u32)((v1 >> 24) % 24ULL);
-        u32 p2 = (u32)((v2 >> 24) % 24ULL);
-        u32 p3 = (u32)((v3 >> 24) % 24ULL);
-
-        u64 d0 = (u64)((perm_packed[p0] >> (2u * (u32)((morton >> sh) & 3ULL))) & 3u);
-        u64 d1 = (u64)((perm_packed[p1] >> (2u * (u32)((morton >> (sh + 2)) & 3ULL))) & 3u);
-        u64 d2 = (u64)((perm_packed[p2] >> (2u * (u32)((morton >> (sh + 4)) & 3ULL))) & 3u);
-        u64 d3 = (u64)((perm_packed[p3] >> (2u * (u32)((morton >> (sh + 6)) & 3ULL))) & 3u);
-        sample_idx |= (d0 | (d1 << 2) | (d2 << 4) | (d3 << 6)) << sh;
-    }
-    for (; sh < end_shift; sh += 2) {
-        u32 digit = (u32)((morton >> sh) & 3ULL);
-        u64 higher = morton >> (sh + 2);
-        u32 p = (u32)((pbrt_mix_bits(higher ^ dim_salt) >> 24) % 24ULL);
-        u64 d = (u64)((perm_packed[p] >> (2u * digit)) & 3u);
-        sample_idx |= (d << sh);
-    }
-    if (pow2) {
-        u32 digit = (u32)(morton & 1ULL);
-        sample_idx |= (u64)(digit ^ (u32)(pbrt_mix_bits((morton >> 1) ^ dim_salt) & 1ULL));
-    }
-    return sample_idx;
+    /* The low sample digits still hash the entire higher Morton prefix. */
+    i32 odd = bits & 1;
+    u64 idx = (prefix << bits) | (zsobol_permute_digits(morton >> odd, bits / 2, salt) << odd);
+    if (odd) idx |= (morton ^ pbrt_mix_bits((morton >> 1) ^ salt)) & 1ULL;
+    return idx;
 }
 
 static f32 halton_sample_dim(const PbrtSampler *s, i32 dim) {

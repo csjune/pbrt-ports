@@ -413,17 +413,17 @@ typedef struct PbrtSampler {
     u32                   sobol_values[8];
     u8                    sobol_bits[PBRT_SOBOL_MATRIX_SIZE];
     i32                   zsobol_log2_spp;
-    i32                   zsobol_n_base4_digits;
+    i32                   zsobol_pixel_digits;
     u64                   zsobol_morton;
 
-    /* Per-pixel cached Morton / Halton / RNG hash & ZSobol active-digit metadata */
+    /* Per-pixel cached Morton / Halton / RNG hash */
     Point2i               cached_pixel;
     u64                   cached_pixel_meta;
-    u64                   cached_zsobol_shifted;
-    i32                   zsobol_n_active;
-    i32                   zsobol_first_zero_shift;
-    bool                  zsobol_has_zero_top;
-    u64                   zsobol_zero_fill_mask;
+
+    /* Lazy ZSobol permutation of the pixel digits, indexed by dimension. */
+    u64                   zsobol_prefix_key;
+    u64                   zsobol_valid;
+    u64                   zsobol_prefix[64];
 
     /* Stratified state */
     i32                   strat_x, strat_y;

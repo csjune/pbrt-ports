@@ -308,32 +308,57 @@ void pbrt_bssrdf_init(TabulatedBSSRDF *b, Vec3f po, Vec3f ns, Vec3f wo, f32 eta,
     }
 }
 
-SampledSpectrum pbrt_bssrdf_eval_sr(const TabulatedBSSRDF *b, f32 r) {
-    SampledSpectrum sr_out = spec_zero();
+/* Keep the original two multiplication orders: profile evaluation groups
+ * the weights, whereas the PDF weights the table entry by rho first. */
+PBRT_INLINE f32 bssrdf_profile(const TabulatedBSSRDF *b, i32 i, f32 r_opt, bool pdf) {
     const BSSRDFTable *t = b->table;
-    for (i32 i = 0; i < 4; ++i) {
-        f32 r_opt = r * b->sigma_t[i];
-        i32 rho_off = b->rho_offset[i], rad_off = 0;
-        const f32 *rho_w = b->rho_weights[i];
-        f32 rad_w[4];
-        if (rho_off == -2 ||
-            !pbrt_catmull_rom_weights(t->radius_samples, PBRT_BSSRDF_N_RADIUS, r_opt, &rad_off, rad_w))
-            continue;
+    i32 rho_off = b->rho_offset[i], rad_off;
+    const f32 *rho_w = b->rho_weights[i];
+    f32 rad_w[4];
+    if (rho_off == -2 ||
+        !pbrt_catmull_rom_weights(t->radius_samples, PBRT_BSSRDF_N_RADIUS, r_opt, &rad_off, rad_w))
+        return 0.0f;
 
-        f32 sr = 0.0f;
+    /* At the ends of the table an offset can be -1 and the corresponding
+     * weight is exactly zero. Only use the branch-free 4x4 stencil when
+     * all of its taps are active. Preserve the scalar accumulation order. */
+    f32x4 rw, dw;
+    __builtin_memcpy(&rw, rho_w, sizeof(rw));
+    __builtin_memcpy(&dw, rad_w, sizeof(dw));
+    f32 sr = 0.0f;
+    if (PBRT_LIKELY(__builtin_reduce_and((rw != 0.0f) & (dw != 0.0f)))) {
+        #pragma clang loop unroll(full)
+        for (i32 j = 0; j < 4; ++j) {
+            const f32 *row = &t->profile[(rho_off + j) * PBRT_BSSRDF_N_RADIUS + rad_off];
+            #pragma clang loop unroll(full)
+            for (i32 k = 0; k < 4; ++k) {
+                if (pdf) sr += row[k] * rho_w[j] * rad_w[k];
+                else     sr += (rho_w[j] * rad_w[k]) * row[k];
+            }
+        }
+    } else {
         for (i32 j = 0; j < 4; ++j) {
             if (rho_w[j] == 0.0f) continue;
             const f32 *row = &t->profile[(rho_off + j) * PBRT_BSSRDF_N_RADIUS];
             for (i32 k = 0; k < 4; ++k) {
-                f32 w = rho_w[j] * rad_w[k];
-                if (w != 0.0f) sr += w * row[rad_off + k];
+                if (pdf) {
+                    if (rad_w[k] != 0.0f) sr += row[rad_off + k] * rho_w[j] * rad_w[k];
+                } else {
+                    f32 w = rho_w[j] * rad_w[k];
+                    if (w != 0.0f) sr += w * row[rad_off + k];
+                }
             }
         }
-        if (r_opt != 0.0f) sr /= (2.0f * PBRT_PI * r_opt);
-        sr_out[i] = sr;
     }
-    sr_out = sr_out * (b->sigma_t * b->sigma_t);
-    return spec_clamp_zero(sr_out);
+    if (r_opt != 0.0f) sr /= (2.0f * PBRT_PI * r_opt);
+    return sr;
+}
+
+SampledSpectrum pbrt_bssrdf_eval_sr(const TabulatedBSSRDF *b, f32 r) {
+    SampledSpectrum sr_out;
+    for (i32 i = 0; i < 4; ++i)
+        sr_out[i] = bssrdf_profile(b, i, r * b->sigma_t[i], false);
+    return spec_clamp_zero(sr_out * (b->sigma_t * b->sigma_t));
 }
 
 SampledSpectrum pbrt_bssrdf_eval_sp(const TabulatedBSSRDF *b, Vec3f pi) {
@@ -342,27 +367,11 @@ SampledSpectrum pbrt_bssrdf_eval_sp(const TabulatedBSSRDF *b, Vec3f pi) {
 
 SampledSpectrum pbrt_bssrdf_pdf_sr(const TabulatedBSSRDF *b, f32 r) {
     SampledSpectrum pdf = spec_zero();
-    const BSSRDFTable *t = b->table;
     for (i32 i = 0; i < 4; ++i) {
-        f32 r_opt = r * b->sigma_t[i];
-        i32 rho_off = b->rho_offset[i], rad_off = 0;
-        const f32 *rho_w = b->rho_weights[i];
-        f32 rad_w[4];
-        if (rho_off == -2 ||
-            !pbrt_catmull_rom_weights(t->radius_samples, PBRT_BSSRDF_N_RADIUS, r_opt, &rad_off, rad_w))
-            continue;
-
-        f32 sr = 0.0f, rho_eff = b->rho_eff[i];
-        for (i32 j = 0; j < 4; ++j) {
-            if (rho_w[j] == 0.0f) continue;
-            const f32 *row = &t->profile[(rho_off + j) * PBRT_BSSRDF_N_RADIUS];
-            for (i32 k = 0; k < 4; ++k) {
-                if (rad_w[k] != 0.0f)
-                    sr += row[rad_off + k] * rho_w[j] * rad_w[k];
-            }
+        if (b->rho_eff[i] > 0.0f) {
+            f32 sr = bssrdf_profile(b, i, r * b->sigma_t[i], true);
+            pdf[i] = sr * b->sigma_t[i] * b->sigma_t[i] / b->rho_eff[i];
         }
-        if (r_opt != 0.0f) sr /= (2.0f * PBRT_PI * r_opt);
-        pdf[i] = (rho_eff > 0.0f) ? (sr * b->sigma_t[i] * b->sigma_t[i] / rho_eff) : 0.0f;
     }
     return spec_clamp_zero(pdf);
 }

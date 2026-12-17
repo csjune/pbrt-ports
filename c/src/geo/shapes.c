@@ -1087,14 +1087,30 @@ f32 pbrt_blp_area(const PbrtBilinearPatchMesh *mesh, i32 patch_idx) {
 
 typedef enum { BLP_ANY, BLP_CLOSEST, BLP_ALL } BLPQuery;
 
+PBRT_INLINE f32x4 blp_diff_of_products(f32x4 a, f32x4 b, f32x4 c, f32x4 d) {
+    f32x4 cd = c * d;
+    return __builtin_elementwise_fma(a, b, -cd) + __builtin_elementwise_fma(-c, d, cd);
+}
+
 PBRT_INLINE i32 blp_solve(Ray ray, f32 t_max, Vec3f p00, Vec3f p10, Vec3f p01, Vec3f p11,
                           BLPQuery query, PbrtBLPHit *out_hits) {
     if (!(t_max > 0.0f)) return 0;
 
-    /* Exact pbrt-v4 quadratic UV solver for bilinear patch */
-    f32 a = v3_dot(v3_cross(v3_sub(p10, p00), v3_sub(p01, p11)), ray.d);
-    f32 c = v3_dot(v3_cross(v3_sub(p00, ray.o), ray.d), v3_sub(p01, p00));
-    f32 b = v3_dot(v3_cross(v3_sub(p10, ray.o), ray.d), v3_sub(p11, p10)) - (a + c);
+    /* Three scalar triple products, evaluated in parallel. Each lane uses
+     * the same compensated cross product and dot order as v3_cross/v3_dot. */
+    Vec3f e = v3_sub(p10, p00), f = v3_sub(p01, p11);
+    Vec3f o0 = v3_sub(p00, ray.o), o1 = v3_sub(p10, ray.o);
+    Vec3f e0 = v3_sub(p01, p00), e1 = v3_sub(p11, p10);
+    f32x4 ux = { e.x, o0.x, o1.x, 0 }, vx = { f.x, ray.d.x, ray.d.x, 0 };
+    f32x4 uy = { e.y, o0.y, o1.y, 0 }, vy = { f.y, ray.d.y, ray.d.y, 0 };
+    f32x4 uz = { e.z, o0.z, o1.z, 0 }, vz = { f.z, ray.d.z, ray.d.z, 0 };
+    f32x4 cx = blp_diff_of_products(uy, vz, uz, vy);
+    f32x4 cy = blp_diff_of_products(uz, vx, ux, vz);
+    f32x4 cz = blp_diff_of_products(ux, vy, uy, vx);
+    f32x4 dots = cx * (f32x4){ ray.d.x, e0.x, e1.x, 0 } +
+                 cy * (f32x4){ ray.d.y, e0.y, e1.y, 0 } +
+                 cz * (f32x4){ ray.d.z, e0.z, e1.z, 0 };
+    f32 a = dots[0], c = dots[1], b = dots[2] - (a + c);
 
     f32 u1, u2;
     if (!pbrt_quadratic_f32(a, b, c, &u1, &u2))
@@ -1103,10 +1119,6 @@ PBRT_INLINE i32 blp_solve(Ray ray, f32 t_max, Vec3f p00, Vec3f p10, Vec3f p01, V
     bool valid1 = u1 >= 0.0f && u1 <= 1.0f;
     bool valid2 = u2 != u1 && u2 >= 0.0f && u2 <= 1.0f;
     if (!valid1 && !valid2) return 0;
-
-    f32 eps = pbrt_gamma(30) * (v3_max_comp(v3_abs(ray.o)) + v3_max_comp(v3_abs(ray.d)) +
-                                v3_max_comp(v3_abs(p00)) + v3_max_comp(v3_abs(p10)) +
-                                v3_max_comp(v3_abs(p01)) + v3_max_comp(v3_abs(p11)));
 
     i32 n_hits = 0;
     i32 n_roots = valid1 && valid2 ? 2 : 1;
@@ -1133,6 +1145,10 @@ PBRT_INLINE i32 blp_solve(Ray ray, f32 t_max, Vec3f p00, Vec3f p10, Vec3f p01, V
         f32 vr = mat3_det(mv);
         if (!(vr >= 0.0f && vr <= p2)) continue;
         f32 tr = mat3_det(mt);
+        /* Only surviving roots need the ray/patch error bound. */
+        f32 eps = pbrt_gamma(30) * (v3_max_comp(v3_abs(ray.o)) + v3_max_comp(v3_abs(ray.d)) +
+                                    v3_max_comp(v3_abs(p00)) + v3_max_comp(v3_abs(p10)) +
+                                    v3_max_comp(v3_abs(p01)) + v3_max_comp(v3_abs(p11)));
         if (!(tr > p2 * eps)) continue;
         f32 t = tr / p2;
         if (!(t < t_max)) continue;

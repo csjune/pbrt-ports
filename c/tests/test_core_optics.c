@@ -138,9 +138,94 @@ static void test_sampling_571_and_distributions(void) {
     pbrt_pc2d_destroy(&pc2);
 }
 
+static void test_cdf_windows(void) {
+    const i32 sizes[] = { 15, 16, 17, 32, 48, 63, 64, 65, 257, 4097 };
+    f32 weights[4097];
+    for (usize k = 0; k < ARRAY_LEN(sizes); ++k) {
+        i32 n = sizes[k];
+        for (i32 mode = 0; mode < 3; ++mode) {
+            for (i32 i = 0; i < n; ++i) {
+                /* Empty, long plateaus, and dense distributions. */
+                weights[i] = mode == 0 ? 0.0f : mode == 1 ? (f32)(i == n / 3 || i == n - 2)
+                                                          : (f32)((i * 31) % 17);
+            }
+            PiecewiseConstant1D d;
+            pbrt_pc1d_init(&d, weights, n, -2.0f, 3.0f);
+            for (i32 i = 0; i <= n; ++i) {
+                f32 knot = d.cdf[i];
+                f32 probes[] = { pbrt_next_float_down(knot), knot, pbrt_next_float_up(knot), (f32)i / n };
+                for (usize j = 0; j < ARRAY_LEN(probes); ++j) {
+                    f32 u = probes[j], pdf;
+                    i32 off;
+                    f32 x = pbrt_pc1d_sample(&d, u, &pdf, &off);
+                    i32 ref = (i32)pbrt_find_interval_f32((usize)n + 1, d.cdf, u);
+                    EXPECT_EQ_I64(off, ref);
+                    EXPECT_EQ_I64(f32_to_u32(pdf), f32_to_u32(d.func[ref] * d.inv_func_int));
+                    f32 du = u - d.cdf[ref], width = d.cdf[ref + 1] - d.cdf[ref];
+                    if (width > 0.0f) du /= width;
+                    f32 expected = f32_lerp(((f32)ref + du) * d.inv_n, d.min_val, d.max_val);
+                    EXPECT_EQ_I64(f32_to_u32(x), f32_to_u32(expected));
+                }
+            }
+            pbrt_pc1d_destroy(&d);
+        }
+    }
+}
+
 /* ============================================================================
  * 3. Low-Discrepancy Samplers (Halton, Sobol, ZSobol, PMJ02BN, Stratified, Indep)
  * ============================================================================ */
+
+/* Scalar full-digit reference, independent of the pixel/sample split. */
+static u64 zsobol_reference(const PbrtSampler *s) {
+    static const u8 perm[24][4] = {
+        {0,1,2,3}, {0,1,3,2}, {0,2,1,3}, {0,2,3,1}, {0,3,2,1}, {0,3,1,2},
+        {1,0,2,3}, {1,0,3,2}, {1,2,0,3}, {1,2,3,0}, {1,3,2,0}, {1,3,0,2},
+        {2,1,0,3}, {2,1,3,0}, {2,0,1,3}, {2,0,3,1}, {2,3,0,1}, {2,3,1,0},
+        {3,1,2,0}, {3,1,0,2}, {3,2,1,0}, {3,2,0,1}, {3,0,2,1}, {3,0,1,2}
+    };
+    i32 bits = pbrt_log2_int((u32)s->spp);
+    i32 digits = pbrt_log2_int(pbrt_round_up_pow2((u32)i32_max(s->full_res.x, s->full_res.y))) + (bits + 1) / 2;
+    u64 salt = 0x55555555u * (u32)s->dimension, morton = s->zsobol_morton, idx = 0;
+    for (i32 i = digits - 1; i >= (bits & 1); --i) {
+        i32 shift = 2 * i - (bits & 1);
+        u64 p = (pbrt_mix_bits((morton >> (shift + 2)) ^ salt) >> 24) % 24;
+        idx |= (u64)perm[p][(morton >> shift) & 3] << shift;
+    }
+    if (bits & 1) idx |= (morton ^ pbrt_mix_bits((morton >> 1) ^ salt)) & 1;
+    return idx;
+}
+
+static void test_zsobol_pixel_cache(void) {
+    const i32 counts[] = { 1, 2, 3, 4, 8, 16, 32, 128 };
+    const Point2i pixels[] = { {0,0}, {1920,1079}, {5,1}, {0,0} };
+    for (usize k = 0; k < ARRAY_LEN(counts); ++k) {
+        PbrtSampler s;
+        pbrt_sampler_init(&s, PBRT_SAMPLER_ZSOBOL, counts[k], pt2i(1921, 1080), PBRT_RAND_FAST_OWEN, -37);
+        for (usize p = 0; p < ARRAY_LEN(pixels); ++p) {
+            for (i32 j = 0; j < s.spp; ++j) {
+                pbrt_sampler_start_pixel(&s, pixels[p], j, 0);
+                /* Hit and miss the cache, including dimensions 63 and 64. */
+                while (s.dimension < 70) {
+                    i64 idx = (i64)zsobol_reference(&s);
+                    if (s.dimension % 3 == 0) {
+                        u32 h = (u32)pbrt_hash_i32_2(s.dimension + 1, s.seed);
+                        f32 ref = pbrt_sobol_sample(idx, 0, s.randomize, h);
+                        EXPECT_EQ_I64(f32_to_u32(pbrt_sampler_get_1d(&s)), f32_to_u32(ref));
+                    } else {
+                        u64 h = pbrt_hash_i32_2(s.dimension + 2, s.seed);
+                        Vec2f actual = pbrt_sampler_get_2d(&s);
+                        f32 x = pbrt_sobol_sample(idx, 0, s.randomize, (u32)h);
+                        f32 y = pbrt_sobol_sample(idx, 1, s.randomize, (u32)(h >> 32));
+                        EXPECT_EQ_I64(f32_to_u32(actual.x), f32_to_u32(x));
+                        EXPECT_EQ_I64(f32_to_u32(actual.y), f32_to_u32(y));
+                    }
+                }
+            }
+        }
+        pbrt_sampler_destroy(&s);
+    }
+}
 
 static void test_sobol_simd(void) {
     /* Compare all 32 scrambled bits, including those lost in float conversion. */
@@ -635,6 +720,46 @@ static u64 plane_z0_probe(void *ctx, Vec3f p0, Vec3f p1, BSSRDFProbeHit *hits, f
     return 1;
 }
 
+/* Unit extinction isolates the two different interpolation orders. Combine
+ * endpoint and interior albedos with both radius knots and their midpoints. */
+static void test_bssrdf_profile_stencil(void) {
+    const BSSRDFTable *t = pbrt_bssrdf_table_get(0.0f, 1.33f);
+    SampledSpectrum rho = spec_make(0.0f, 1.0f, 0.45f, 0.72f);
+    TabulatedBSSRDF b;
+    pbrt_bssrdf_init(&b, vec3(0, 0, 0), vec3(0, 0, 1), vec3(0, 0, 1), 1.33f,
+                     1.0f - rho, rho, t);
+    for (i32 n = 0; n < 2 * PBRT_BSSRDF_N_RADIUS - 1; ++n) {
+        f32 r = t->radius_samples[n / 2];
+        if (n & 1) r = 0.5f * (r + t->radius_samples[n / 2 + 1]);
+        f32 rw[4];
+        i32 off;
+        bool ok = pbrt_catmull_rom_weights(t->radius_samples, PBRT_BSSRDF_N_RADIUS, r, &off, rw);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        SampledSpectrum sr = pbrt_bssrdf_eval_sr(&b, r), pdf = pbrt_bssrdf_pdf_sr(&b, r);
+        for (i32 i = 0; i < 4; ++i) {
+            f32 value = 0.0f, density = 0.0f;
+            for (i32 j = 0; j < 4; ++j) {
+                f32 w = b.rho_weights[i][j];
+                if (w == 0.0f) continue;
+                for (i32 k = 0; k < 4; ++k) {
+                    if (rw[k] == 0.0f) continue;
+                    f32 tap = t->profile[(b.rho_offset[i] + j) * PBRT_BSSRDF_N_RADIUS + off + k];
+                    value += (w * rw[k]) * tap;
+                    density += tap * w * rw[k];
+                }
+            }
+            if (r != 0.0f) {
+                value /= 2.0f * PBRT_PI * r;
+                density /= 2.0f * PBRT_PI * r;
+            }
+            density = b.rho_eff[i] > 0.0f ? density / b.rho_eff[i] : 0.0f;
+            EXPECT_EQ_I64(f32_to_u32(sr[i]), f32_to_u32(f32_max(0.0f, value)));
+            EXPECT_EQ_I64(f32_to_u32(pdf[i]), f32_to_u32(f32_max(0.0f, density)));
+        }
+    }
+}
+
 static void test_bssrdf_skin1_and_sample_sp(void) {
     const SubsurfacePreset *skin1 = pbrt_find_subsurface_preset("Skin1");
     EXPECT_TRUE(skin1 != nullptr);
@@ -719,6 +844,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
     TEST_RUN(vecmath_and_transform);
     TEST_RUN(sampling_571_and_distributions);
+    TEST_RUN(cdf_windows);
+    TEST_RUN(zsobol_pixel_cache);
     TEST_RUN(sobol_simd);
     TEST_RUN(samplers);
     TEST_RUN(spectrum_and_nikon_d850);
@@ -728,6 +855,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(pl2d_specializations);
     TEST_RUN(blackbody_cache);
     TEST_RUN(measured_brdf_rgl);
+    TEST_RUN(bssrdf_profile_stencil);
     TEST_RUN(bssrdf_skin1_and_sample_sp);
     c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);
     return g_test_failed == 0 ? 0 : 1;

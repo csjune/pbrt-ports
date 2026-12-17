@@ -183,7 +183,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: 9e5d4840e7fe34e8cb8ba492436d1dd5607fd5a5
+          ref: 54128604a3cf8b64d1840405f88ad7af75b6454b
           path: _lml
           persist-credentials: false
 

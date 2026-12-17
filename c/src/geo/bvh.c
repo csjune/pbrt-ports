@@ -2267,8 +2267,8 @@ typedef struct BVHCompactHit {
     union {
         struct {
             PbrtTriHit th;
-            u32        a; /* tri8 block idx (TRI) or group_id (ALPHA) */
-            u32        b; /* tri8 lane (TRI) or local_tri (ALPHA) */
+            u32        block;
+            u32        lane;
         } tri;
         struct {
             PbrtCurveHit ch;
@@ -2384,9 +2384,9 @@ PBRT_NOINLINE PBRT_COLD static void tri8_closest_fallback(
         if (pbrt_intersect_triangle_raw(*ray, *cur_tmax, p0, p1, p2, &th)) {
             *cur_tmax    = th.t;
             hit->kind    = BVH_HIT_TRI;
-            hit->u.tri.th = th;
-            hit->u.tri.a  = blk_idx;
-            hit->u.tri.b  = (u32)lane;
+            hit->u.tri.th    = th;
+            hit->u.tri.block = blk_idx;
+            hit->u.tri.lane  = (u32)lane;
         }
     }
 }
@@ -2450,9 +2450,9 @@ PBRT_NOINLINE static void tri8_closest_tail(
 
         *cur_tmax     = t;
         hit->kind     = BVH_HIT_TRI;
-        hit->u.tri.th = (PbrtTriHit){ e0_l * inv_det, e1_l * inv_det, e2_l * inv_det, t };
-        hit->u.tri.a  = blk_idx;
-        hit->u.tri.b  = (u32)lane;
+        hit->u.tri.th    = (PbrtTriHit){ e0_l * inv_det, e1_l * inv_det, e2_l * inv_det, t };
+        hit->u.tri.block = blk_idx;
+        hit->u.tri.lane  = (u32)lane;
     }
 }
 
@@ -2537,7 +2537,7 @@ PBRT_NOINLINE static void alpha_tri8_closest_tail(
     f32x8 e0, f32x8 e1, f32x8 e2,
     const BVHRayTriCtx *rctx,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, f32 alpha_u,
-    f32 *cur_tmax, BVHCompactHit *hit) {
+    f32 *cur_tmax, BVHCompactHit *hit, u32 blk_idx) {
     const RayTriPrecomp *rp = &rctx->rp;
     const f32x8 vzero = v8_splat(0.0f);
 
@@ -2556,9 +2556,9 @@ PBRT_NOINLINE static void alpha_tri8_closest_tail(
                                         rctx->ray, alpha_fn, alpha_ctx, alpha_u)) {
                     *cur_tmax     = th.t;
                     hit->kind     = BVH_HIT_ALPHA;
-                    hit->u.tri.th = th;
-                    hit->u.tri.a  = am->group_id[lane];
-                    hit->u.tri.b  = am->local_tri[lane];
+                    hit->u.tri.th    = th;
+                    hit->u.tri.block = blk_idx;
+                    hit->u.tri.lane  = (u32)lane;
                 }
             }
         }
@@ -2600,9 +2600,9 @@ PBRT_NOINLINE static void alpha_tri8_closest_tail(
 
         *cur_tmax     = t;
         hit->kind     = BVH_HIT_ALPHA;
-        hit->u.tri.th = (PbrtTriHit){ b0, b1, b2, t };
-        hit->u.tri.a  = am->group_id[lane];
-        hit->u.tri.b  = am->local_tri[lane];
+        hit->u.tri.th    = (PbrtTriHit){ b0, b1, b2, t };
+        hit->u.tri.block = blk_idx;
+        hit->u.tri.lane  = (u32)lane;
     }
 }
 
@@ -3117,14 +3117,36 @@ PBRT_NOINLINE static void bvh_leaf_ext_closest(
     }
 }
 
+/* Both opaque and alpha winners identify the exact FP32 triangle used by
+ * traversal. Only the three positions can be absent; UVs, normals and face
+ * indices still come from the original indexed mesh. */
+PBRT_INLINE void finish_triangle(const PbrtBVH *bvh, const BVHCompactHit *hit,
+                                 const Ray *ray, SurfaceInteraction *out_si,
+                                 const PbrtTri8 *blk, u32 gid, u32 tid) {
+    const PbrtShapeGroup *g = &bvh->groups[gid];
+    const PbrtTriangleMesh *mesh = bvh->trimeshes[g->shape_id];
+    if (mesh->p) {
+        pbrt_triangle_interaction_from_hit(mesh, (i32)tid, hit->u.tri.th,
+                                           ray->time, v3_neg(ray->d), out_si);
+    } else {
+        u32 lane = hit->u.tri.lane;
+        Vec3f p0 = vec3(blk->p0[0][lane], blk->p0[1][lane], blk->p0[2][lane]);
+        Vec3f p1 = vec3(blk->p1[0][lane], blk->p1[1][lane], blk->p1[2][lane]);
+        Vec3f p2 = vec3(blk->p2[0][lane], blk->p2[1][lane], blk->p2[2][lane]);
+        pbrt_triangle_interaction_from_vertices(mesh, (i32)tid, p0, p1, p2,
+                                                hit->u.tri.th, ray->time, v3_neg(ray->d), out_si);
+    }
+    apply_group_meta(out_si, g, tid);
+}
+
 PBRT_NOINLINE static void bvh_materialize_other(
     const PbrtBVH *bvh, const BVHCompactHit *hit, const Ray *ray, SurfaceInteraction *out_si) {
     switch (hit->kind) {
     case BVH_HIT_ALPHA: {
-        const PbrtShapeGroup *g = &bvh->groups[hit->u.tri.a];
-        pbrt_triangle_interaction_from_hit(bvh->trimeshes[g->shape_id], (i32)hit->u.tri.b,
-                                           hit->u.tri.th, ray->time, v3_neg(ray->d), out_si);
-        apply_group_meta(out_si, g, hit->u.tri.b);
+        const PbrtAlphaTri8Meta *am = &bvh->alpha_meta[hit->u.tri.block];
+        u32 lane = hit->u.tri.lane;
+        finish_triangle(bvh, hit, ray, out_si, &bvh->alpha_verts[hit->u.tri.block],
+                        am->group_id[lane], am->local_tri[lane]);
         break;
     }
     case BVH_HIT_CURVE: {
@@ -3149,12 +3171,9 @@ PBRT_NOINLINE static void bvh_materialize_other(
 PBRT_INLINE void bvh_finish_hit(const PbrtBVH *bvh, const BVHCompactHit *hit,
                                 const Ray *ray, SurfaceInteraction *out_si) {
     if (PBRT_LIKELY(hit->kind == BVH_HIT_TRI)) {
-        u32 gid = bvh->tri8_meta[hit->u.tri.a].group_id[hit->u.tri.b];
-        u32 tid = bvh->tri8_meta[hit->u.tri.a].local_tri[hit->u.tri.b];
-        const PbrtShapeGroup *g = &bvh->groups[gid];
-        pbrt_triangle_interaction_from_hit(bvh->trimeshes[g->shape_id], (i32)tid,
-                                           hit->u.tri.th, ray->time, v3_neg(ray->d), out_si);
-        apply_group_meta(out_si, g, tid);
+        u32 gid = bvh->tri8_meta[hit->u.tri.block].group_id[hit->u.tri.lane];
+        u32 tid = bvh->tri8_meta[hit->u.tri.block].local_tri[hit->u.tri.lane];
+        finish_triangle(bvh, hit, ray, out_si, &bvh->tri8_verts[hit->u.tri.block], gid, tid);
     } else if (hit->kind != BVH_HIT_MATERIALIZED) {
         bvh_materialize_other(bvh, hit, ray, out_si);
     }
@@ -3192,7 +3211,7 @@ PBRT_INLINE void bvh_dispatch_leaf_closest(
                 } else {
                     alpha_tri8_closest_tail(blk, &bvh->alpha_meta[blk_idx + b], cand,
                                             e0, e1, e2, rctx, alpha_fn, alpha_ctx, alpha_u,
-                                            cur_tmax, hit);
+                                            cur_tmax, hit, blk_idx + b);
                 }
             }
         }

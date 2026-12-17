@@ -56,6 +56,19 @@ make BUILD=build/full LTO=full -j build/full/pbrt build/full/c_test
 ./build/full/c_test
 ```
 
+## Optional render-time mesh compaction
+
+`pbrt --compact-meshes scene.pbrt` releases the indexed position array of a
+scene-owned triangle mesh after its BVH is built. Shading reads the same three
+FP32 vertices from the winning opaque or alpha-tested triangle lane. Normals,
+UVs, tangents and indices stay indexed. Meshes referenced by area lights or
+generic leaves keep their positions. This can lower **resident memory during
+rendering**, not necessarily the peak during BVH construction.
+
+The option is off by default. Set `PbrtSceneOptions.compact_meshes` only for
+render-only scenes: `tri_meshes[i]->p` can be null, so direct indexed mesh
+queries are no longer valid. Standalone BVH builds never free caller data.
+
 ## Verification & Parity
 
 - **15 Zero-CRT unit test suites** (all 22 app + test binaries verified `NeededLibraries: []`, 0 compiler warnings under both `-march=native` and portable `BUILD_NATIVE=0`).

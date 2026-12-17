@@ -4304,6 +4304,33 @@ static void build_blas_outer_worker(i64 idx, void *raw) {
     pbrt_bvh_builder_destroy(&j->builder);
 }
 
+/* Only call on the scene builder's own BVHs. Each materialized triangle
+ * mesh belongs to one BVH, even when a prototype has many instances.
+ * A mesh can span several groups, and one generic primitive is enough to
+ * require all its original positions. Ordinary users of the BVH API may
+ * supply borrowed meshes and must never have their buffers released. */
+static void release_packed_positions(const PbrtBVH *bvh) {
+    if (!bvh->n_trimeshes) return;
+    bool *keep = sys_alloc_zero((usize)bvh->n_trimeshes * sizeof(bool));
+    if (!keep) return;
+    for (u32 i = 0; i < bvh->n_groups; ++i) {
+        const PbrtShapeGroup *g = &bvh->groups[i];
+        if (g->shape_kind == PBRT_SHAPE_TRIANGLE && g->area_light_id >= 0)
+            keep[g->shape_id] = true;
+    }
+    for (u32 i = 0; i < bvh->n_generic_prims; ++i) {
+        const PbrtShapeGroup *g = &bvh->groups[bvh->generic_refs[i].group_id];
+        if (g->shape_kind == PBRT_SHAPE_TRIANGLE) keep[g->shape_id] = true;
+    }
+    for (u32 i = 0; i < bvh->n_trimeshes; ++i) {
+        if (keep[i]) continue;
+        PbrtTriangleMesh *mesh = (PbrtTriangleMesh *)bvh->trimeshes[i];
+        sys_free(mesh->p);
+        mesh->p = nullptr;
+    }
+    sys_free(keep);
+}
+
 static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
     MeshStoreVec ms = {};
     LightVec     lv = {};
@@ -4369,6 +4396,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
                     bool ok = blas && pbrt_bvh_build_consume(&gb, blas);
                     blas_bvh_sec += sys_time_sec() - tg0;
                     if (ok && blas->n_nodes > 0u) {
+                        if (b->opts.compact_meshes) release_packed_positions(blas);
                         pr->blas = blas;
                         if (s->blas_list) s->blas_list[s->n_blas++] = blas;
                     } else {
@@ -4395,6 +4423,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
             blas_bvh_sec += sys_time_sec() - ts0;
             for (i32 i = 0; i < n_small_jobs; ++i) {
                 if (small_jobs[i].bvh && small_jobs[i].bvh->n_nodes > 0u) {
+                    if (b->opts.compact_meshes) release_packed_positions(small_jobs[i].bvh);
                     b->protos[small_jobs[i].proto_idx].blas = small_jobs[i].bvh;
                     if (s->blas_list) s->blas_list[s->n_blas++] = small_jobs[i].bvh;
                 } else if (small_jobs[i].bvh) {
@@ -4451,6 +4480,7 @@ static bool build_geometry_and_lights(SceneBuilder *b, PbrtScene *s) {
         pbrt_bvh_builder_destroy(&tlas_b);
         return false;
     }
+    if (b->opts.compact_meshes) release_packed_positions(s->bvh);
     f64 t_tlas1 = sys_time_sec();
 
     s->bvh_time_sec = blas_bvh_sec + (t_tlas1 - t_tlas0);
@@ -4503,6 +4533,7 @@ PbrtSceneOptions pbrt_scene_options_default(void) {
         .quick_render            = false,
         .quiet                   = false,
         .displacement_edge_scale = 1.0f,
+        .compact_meshes          = false,
     };
 }
 

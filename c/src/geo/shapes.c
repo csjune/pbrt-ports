@@ -688,7 +688,15 @@ void pbrt_triangle_interaction_from_hit(const PbrtTriangleMesh *mesh, i32 tri_id
                                         PbrtTriHit hit, f32 time, Vec3f wo,
                                         SurfaceInteraction *out_si) {
     const i32 *v = &mesh->indices[3 * tri_idx];
-    Vec3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
+    pbrt_triangle_interaction_from_vertices(mesh, tri_idx, mesh->p[v[0]], mesh->p[v[1]],
+                                            mesh->p[v[2]], hit, time, wo, out_si);
+}
+
+void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 tri_idx,
+                                             Vec3f p0, Vec3f p1, Vec3f p2,
+                                             PbrtTriHit hit, f32 time, Vec3f wo,
+                                             SurfaceInteraction *out_si) {
+    const i32 *v = &mesh->indices[3 * tri_idx];
     Vec2f uv[3];
     if (mesh->uv) {
         uv[0] = mesh->uv[v[0]];

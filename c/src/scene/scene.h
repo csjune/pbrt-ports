@@ -90,6 +90,7 @@ typedef struct PbrtSceneOptions {
     bool        quick_render;
     bool        quiet;
     f32         displacement_edge_scale;   /* <= 0 means 1.0f */
+    bool        compact_meshes;            /* render-only: eligible tri_meshes[i]->p may be null */
 } PbrtSceneOptions;
 
 PbrtSceneOptions pbrt_scene_options_default(void);

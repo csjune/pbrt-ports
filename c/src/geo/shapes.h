@@ -141,6 +141,10 @@ f32      pbrt_triangle_solid_angle(const PbrtTriangleMesh *mesh, i32 tri_idx, Ve
 
 bool pbrt_intersect_triangle_raw(Ray ray, f32 t_max, Vec3f p0, Vec3f p1, Vec3f p2,
                                  PbrtTriHit *out_hit);
+void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 tri_idx,
+                                             Vec3f p0, Vec3f p1, Vec3f p2,
+                                             PbrtTriHit hit, f32 time, Vec3f wo,
+                                             SurfaceInteraction *out_si);
 void pbrt_triangle_interaction_from_hit(const PbrtTriangleMesh *mesh, i32 tri_idx,
                                         PbrtTriHit hit, f32 time, Vec3f wo,
                                         SurfaceInteraction *out_si);

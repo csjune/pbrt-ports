@@ -37,6 +37,7 @@ static void pbrt_usage(const char *msg) {
         "  --seed <n>                    Set RNG seed (Default: 0).\n"
         "  --spp <n>                     Override pixel sample count.\n"
         "  --stats                       Print rendering statistics after completion.\n"
+        "  --compact-meshes              Release redundant packed triangle positions.\n"
         "  --wavefront                   Use CPU Tiled Wavefront volumetric path integrator.\n"
         "\n"
         "Reformatting options:\n"
@@ -269,6 +270,8 @@ int c_main(int argc, char **argv) {
             opts.quiet = true;
         } else if (match_flag(arg, "stats", &eq)) {
             print_stats = true;
+        } else if (match_flag(arg, "compact-meshes", &eq)) {
+            opts.compact_meshes = true;
         } else if (match_flag(arg, "wavefront", &eq)) {
             opts.use_wavefront = true;
         } else if (match_flag(arg, "format", &eq)) {

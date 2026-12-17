@@ -178,6 +178,62 @@ static const char SYNTH_SCENE_PBRT[] =
     "  ObjectInstance \"proto_pillar\"\n"
     "AttributeEnd\n";
 
+static void test_compact_triangle_positions(void) {
+    /* Two triangles share an edge. Exercise both SIMD and the exact-edge
+     * fallback, with an alpha texture, a reused BLAS and an area light. */
+    const char *src =
+        "Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\n"
+        "Camera \"perspective\"\nWorldBegin\n"
+        "Texture \"mask\" \"float\" \"constant\" \"float value\" 0.5\n"
+        "ObjectBegin \"pair\"\n"
+        "Shape \"trianglemesh\" \"point3 P\" [-1 -1 3  1 -1 3  1 1 3  -1 1 3] "
+        "\"integer indices\" [0 1 2 0 2 3] \"point2 uv\" [0 0 1 0 1 1 0 1] "
+        "\"normal N\" [0 0 1  0 1 1  0 0 1  0 1 1]\nObjectEnd\n"
+        "ObjectInstance \"pair\"\nAttributeBegin\nTranslate 4 0 0\n"
+        "ObjectInstance \"pair\"\nAttributeEnd\n"
+        "Shape \"trianglemesh\" \"point3 P\" [-5 -1 3 -3 -1 3 -3 1 3 -5 1 3] "
+        "\"integer indices\" [0 1 2 0 2 3] \"texture alpha\" \"mask\"\n"
+        "AreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\n"
+        "Shape \"trianglemesh\" \"point3 P\" [7 -1 3  9 -1 3  9 1 3] "
+        "\"integer indices\" [0 1 2]\n";
+    PbrtScene scenes[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        PbrtSceneOptions opts = pbrt_scene_options_default();
+        opts.compact_meshes = i != 0;
+        PbrtParseError err = {};
+        bool ok = pbrt_scene_build_string(src, strlen(src), "compact.pbrt", &opts, &scenes[i], &err);
+        EXPECT_TRUE(ok);
+        if (!ok) { c_eprintf("%s\n", err.message); goto done; }
+        EXPECT_EQ_I64(scenes[i].n_tri_meshes, 3);
+        EXPECT_TRUE(scenes[i].bvh->n_alpha_blocks > 0);
+        EXPECT_EQ_I64(scenes[i].n_blas, 1);
+        int retained = 0;
+        for (int m = 0; m < scenes[i].n_tri_meshes; ++m)
+            retained += scenes[i].tri_meshes[m]->p != nullptr;
+        EXPECT_EQ_I64(retained, i ? 1 : 3);
+        for (u32 j = 0; j < scenes[i].bvh->n_groups; ++j) {
+            const PbrtShapeGroup *g = &scenes[i].bvh->groups[j];
+            if (g->shape_kind == PBRT_SHAPE_TRIANGLE && g->area_light_id >= 0)
+                EXPECT_TRUE(scenes[i].bvh->trimeshes[g->shape_id]->p != nullptr);
+        }
+    }
+    for (int x = -4; x <= 8; x += 4) {
+        for (int edge = 0; edge < 2; ++edge) {
+            Ray r = ray_make(vec3((f32)x + (edge ? 0.f : 0.5f), 0, 0), vec3(0, 0, 1), 0, -1);
+            SurfaceInteraction a = {}, b = {};
+            f32 ta = 0, tb = 0;
+            EXPECT_TRUE(pbrt_scene_intersect(&scenes[0], r, PBRT_INF, 0.25f, &a, &ta));
+            EXPECT_TRUE(pbrt_scene_intersect(&scenes[1], r, PBRT_INF, 0.25f, &b, &tb));
+            EXPECT_TRUE(ta == tb && memcmp(&a, &b, sizeof(a)) == 0);
+            EXPECT_TRUE(pbrt_scene_intersect_p(&scenes[1], r, PBRT_INF, 0.25f));
+            if (x == -4) EXPECT_TRUE(!pbrt_scene_intersect_p(&scenes[1], r, PBRT_INF, 0.75f));
+        }
+    }
+done:
+    pbrt_scene_destroy(&scenes[0]);
+    pbrt_scene_destroy(&scenes[1]);
+}
+
 static void test_synthetic_cornell_and_queries(void) {
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
@@ -538,6 +594,7 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "synth")) {
         TEST_RUN(synthetic_cornell_and_queries);
+        TEST_RUN(compact_triangle_positions);
         TEST_RUN(ptex_texture_scene);
     }
 

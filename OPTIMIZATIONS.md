@@ -2,7 +2,11 @@
 
 Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `c/`, `ll/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
 
-**Legend:** `✅` Implemented · `⚠️` Partial / alternative trade-off · `❌` Not implemented · `➖` N/A for runtime
+**Scope:** CPU implementations at `7364851`. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
+
+**Legend:** `✅` Implemented · `⚠️` Partial / alternative implementation · `❌` Not implemented · `➖` Not applicable
+
+> The [19-scene benchmark](README.md#5-way-benchmark) measures `34a5a83`, before the changes below. In particular, the old `ll/` timings for `sportscar` include triangulated PLY quads. They do not measure the current bilinear intersection path.
 
 ## Summary Table
 
@@ -20,13 +24,21 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
   </thead>
   <tbody>
     <tr>
-      <td rowspan="10"><strong>BVH &amp; Geometry</strong></td>
+      <td rowspan="11"><strong>BVH &amp; Geometry</strong></td>
       <td>8-wide quantized BVH (<code>CWBVH8</code> / <code>MBVH8</code>) + AVX2 watertight <code>Tri8</code></td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td>128B 2-cache-line nodes + 288B SoA <code>Tri8</code> vertex blocks; compact outlined traversal + stackless leaf-only root</td>
+    </tr>
+    <tr>
+      <td>Inline traversal stack with an overflow path</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Keep common rays on the stack. Grow storage for deep traversals rather than dropping pending nodes; <code>v4o/</code> starts with 256 entries and <code>ll/</code> with 128.</td>
     </tr>
     <tr>
       <td>Dedicated <code>AlphaTri8</code> SoA leaf (inline UV + alpha sidecar)</td>
@@ -42,7 +54,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Pre-blossomed control points + quantized <code>u</code> range; parent-indexed batches avoid expanded curve arrays</td>
+      <td>Pre-blossomed control points and parent-indexed batches. <code>v4o/</code> materializes curve segments for mixed generic leaves and owns them for the lifetime of the accelerator.</td>
     </tr>
     <tr>
       <td>64B 1-cache-line inline <code>HotBLP</code> / <code>HotQuad</code> leaf</td>
@@ -50,7 +62,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Inline 64B bilinear patch leaves with alpha-test &amp; deferred SI across all 4 ports</td>
+      <td>Non-displaced PLY quads remain bilinear. <code>c/</code> computes the three compensated intersection coefficients in parallel, keeps both roots and defers the error bound until a candidate survives.</td>
     </tr>
     <tr>
       <td>2-level TLAS/BLAS instancing + inline <code>HotInstance</code></td>
@@ -58,7 +70,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Direct ray transform into shared prototype BLAS with compact raw-hit BLAS traversal</td>
+      <td>Transform rays into a shared prototype BLAS. <code>cs/</code> specializes instances containing one to four alpha-tested triangles.</td>
     </tr>
     <tr>
       <td>Deferred <code>SurfaceInteraction</code> construction (closest hit only)</td>
@@ -98,16 +110,16 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">❌</td>
       <td align="center">❌</td>
       <td align="center">❌</td>
-      <td><code>Tri8</code> already embeds vertex positions; dropping <code>mesh-&gt;p</code> on non-emissive meshes saves ~1.7 GiB steady RSS on <code>kroken</code></td>
+      <td>Requires proving that no shading, sampling, or fallback path still reads the original positions.</td>
     </tr>
     <tr>
-      <td rowspan="4"><strong>Shading &amp; Math</strong></td>
+      <td rowspan="5"><strong>Shading &amp; Math</strong></td>
       <td>Full-importance <code>LightBVH</code> 2-wide SIMD with precomputed sibling constants</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Exact upstream directional/normal cone importance in <code>Sample</code> &amp; <code>PMF</code> with decoded sibling-pair constants</td>
+      <td>64-bit branch trails preserve deep light paths. Sampling and PMF evaluation share the same importance calculation, using square root and division for inverse lengths.</td>
     </tr>
     <tr>
       <td>4-wide SIMD <code>SampledSpectrum</code> arithmetic</td>
@@ -118,12 +130,20 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td><code>Vector128&lt;float&gt;</code> / <code>__m128</code> / <code>&lt;4 x float&gt;</code> / <code>f32x4</code> hero-wavelength math</td>
     </tr>
     <tr>
+      <td>RGB sigmoid spectrum evaluation</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Evaluate four wavelengths together with square root and division, not a hardware reciprocal-square-root estimate plus one Newton step.</td>
+    </tr>
+    <tr>
       <td>4-lobe SIMD <code>HairBxDF</code> + pre-baked melanin attenuation</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Vectorized longitudinal/azimuthal lobes (<code>R</code>, <code>TT</code>, <code>TRT</code>, <code>TRRT+</code>)</td>
+      <td>Vectorized lobes (<code>R</code>, <code>TT</code>, <code>TRT</code>, <code>TRRT+</code>). <code>c/</code> and <code>ll/</code> retain small exponential tails instead of cutting them off at −88.</td>
     </tr>
     <tr>
       <td><code>Diffuse</code> world-space fast path + deferred/compact <code>LayeredBxDF</code> + 4-wide <code>FrComplex</code></td>
@@ -140,7 +160,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Skips differentials when no filtered textures exist; bypasses media dispatch in vacuum scenes</td>
+      <td>Skip differentials only when filtering is unnecessary. In <code>c/</code>, exceeding the analysis depth of 16 keeps differentials enabled.</td>
     </tr>
     <tr>
       <td>CPU tiled Wavefront integrator (<code>--wavefront</code>)</td>
@@ -156,7 +176,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Bit-exact 8-wide transposed direction-matrix Sobol + <code>FastOwen8</code> + per-pixel Morton/Halton metadata cache</td>
+      <td><code>c/</code> caches permuted ZSobol pixel digits for the first 64 dimensions, keyed by Morton prefix. The sample-dependent digits are still evaluated for every sample.</td>
     </tr>
     <tr>
       <td>Lock-free per-tile <code>RGBFilm</code> flush</td>
@@ -175,13 +195,21 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td>Coherent camera-ray packet traversal not yet implemented in any port</td>
     </tr>
     <tr>
-      <td rowspan="4"><strong>Textures &amp; Media</strong></td>
-      <td>Compact <code>u8</code>/<code>f16</code> MIPMap + parallel pyramid + SIMD EWA/Bilerp + <code>IsPow2</code> wrap</td>
+      <td rowspan="5"><strong>Textures &amp; Media</strong></td>
+      <td>Compact U8/Half MIPMap storage and parallel pyramid construction</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">⚠️</td>
+      <td><code>c/</code> filters in FP32 before encoding each stored level. The pinned <code>ll/</code> image library uses compact U8 levels for U8 inputs and FP32 levels for Half and Float inputs.</td>
+    </tr>
+    <tr>
+      <td>Image environment sampling without Half PDF quantization</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Zero-copy/pooled PNG→level-0 ingest, single-channel scalar filtering, up to 4x–5x texture RSS savings</td>
+      <td><code>v4o/</code> keeps the compensated PDF in <code>Float</code> even for Half images. <code>ll/</code> packs linear RGB and map density in one 16-byte FP32 texel.</td>
     </tr>
     <tr>
       <td>NanoVDB <code>ReadAccessor</code> reuse + 2-leaf boundary fast path + achromatic tracking</td>
@@ -189,7 +217,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Persistent cached accessor, single-axis 2-leaf trilinear, specialized non-emissive delta/ratio tracking</td>
+      <td>Keep the 64³ NanoVDB majorant. <code>c/</code> checks the full spectrum for achromatic eligibility; <code>ll/</code> shares distance sampling with VolPath and Wavefront.</td>
     </tr>
     <tr>
       <td>Inline zero-alloc 3D DDA <code>RGBGridMedium</code> majorant iterator</td>
@@ -200,15 +228,15 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td>Stack-allocated SIMD-initialized 3D DDA empty-voxel skipping without heap or virtual overhead</td>
     </tr>
     <tr>
-      <td>Non-blocking parallel asset, texture, and PLY loading + streaming parser</td>
+      <td>Parallel asset, texture and PLY loading</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Bounded worker pools, SIMD PNG/Adler-32, streaming UTF-8 parser (<code>cs/</code>), parallel PLY/MIPMap</td>
+      <td><code>cs/</code> budgets 128 MiB for texture decoding. <code>ll/</code> reads ordinary PLYs in parallel and merges patches serially; emissive PLYs load synchronously to bind area lights.</td>
     </tr>
     <tr>
-      <td rowspan="4"><strong>Runtime &amp; Build</strong></td>
+      <td rowspan="5"><strong>Runtime &amp; Build</strong></td>
       <td>Transparent Huge Pages (<code>madvise(MADV_HUGEPAGE)</code>) for large allocations</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
@@ -225,32 +253,61 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td>Cold NanoVDB leaf-miss/boundary probes preserve caller registers (<code>preserve_allcc</code> / <code>__attribute__((preserve_all))</code>)</td>
     </tr>
     <tr>
-      <td>LTO / aggressive inlining / Zero-CRT (<code>NeededLibraries: []</code>)</td>
+      <td>Native link-time optimization (LTO)</td>
+      <td align="center">➖</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td align="center">✅</td>
-      <td><code>.NET 11</code> Dynamic Tiered PGO (<code>cs/</code>), Clang 23 ThinLTO (<code>v4o/</code>, <code>c/</code>), LLVM 23 Full LTO (<code>ll/</code>); <code>c/</code> &amp; <code>ll/</code> are Zero-CRT</td>
+      <td>Release builds use Clang 23 ThinLTO in <code>v4o/</code> and <code>c/</code>, and LLVM 23 Full LTO in <code>ll/</code>.</td>
     </tr>
     <tr>
-      <td>Profile-Guided Optimization (PGO) / BOLT <em>(future)</em></td>
+      <td>Zero-CRT / no shared library dependencies</td>
+      <td align="center">❌</td>
+      <td align="center">❌</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>Check <code>NeededLibraries: []</code> for <code>c/</code> and <code>ll/</code>. The other ports use the .NET runtime or native shared libraries.</td>
+    </tr>
+    <tr>
+      <td>Profile-guided optimization (PGO)</td>
       <td align="center">✅</td>
       <td align="center">❌</td>
       <td align="center">❌</td>
       <td align="center">❌</td>
-      <td><code>.NET 11</code> enables Dynamic PGO by default; static PGO/BOLT not yet wired for <code>v4o/</code>, <code>c/</code>, <code>ll/</code></td>
+      <td><code>cs/</code> uses .NET 11 Dynamic PGO. The native builds do not use static training profiles or BOLT.</td>
     </tr>
   </tbody>
 </table>
 
-## Remaining Cross-Port Trade-offs
+## Precision-sensitive paths
 
-All portable runtime and micro-architectural optimizations are now aligned (`✅`) across `cs/`, `v4o/`, `c/`, and `ll/`. Only one structural trade-off differs by design:
+### Geometry and light sampling
 
-1. **Dynamic vs. Static PGO** — `.NET 11` (`cs/`) enables Dynamic Tiered PGO automatically at runtime, whereas AOT native builds (`v4o/`, `c/`, `ll/`) intentionally omit scene-specific static PGO/BOLT profiles to keep cross-scene benchmarks fair.
+- **PLY quads.** The [LLVM scene loader](ll/lib/scene/parser.ll) uses the mixed triangle/quad reader for ordinary and emissive PLYs. Geometric displacement still operates on triangles, as in upstream PBRT. For a warped patch with `z = u × v`, a center ray hits `z = 0.25`; either diagonal split would give `0` or `0.5`.
+- **Area emitters.** In `ll/`, spheres, disks, cylinders and bilinear patches use their intersection geometry for light sampling. A quadric samples object area and accounts for the transform. A patch samples uniform `(u,v)`, so its area PDF is `1 / |∂P/∂u × ∂P/∂v|`. The 3×3 patch area estimate is for light selection, **not** the PDF at a hit. [Direct lighting](ll/lib/core/lights.ll) and [bidirectional transport](ll/lib/integrators/bdpt.ll) share this [local area calculation](ll/lib/core/shapes.ll).
+- **Environment maps.** Compact source images do not justify rounding a computed PDF to Half. The [C++ regression](v4o/src/pbrt/lights_test.cpp) compares `SampleLi` and `PDF_Li` for a Half environment. The [LLVM regressions](ll/tests/test_parity_fixes.ll) also check direct visibility against a nonuniform map, area PDFs away from the patch center, and sampled light probabilities against the PMF.
+
+### Sampling, shading and filtering
+
+- **Interval search.** [C sampling](c/src/core/sampling.c) narrows sorted lookups to 16 candidates, then compares two in-bounds vectors. Selecting the last entry `≤ x` skips zero-mass CDF runs. [Tests](c/tests/test_core_optics.c) cover ties, ZSobol cache boundaries and BSSRDF interpolation order.
+- **Measured materials and subsurface scattering.** `c/` shares angular lookups across wavelengths and defers BSSRDF construction until transmission. The interior 4×4 spline path preserves the order of profile and PDF products. Probe intersections use reservoir sampling rather than a fixed hit cap.
+- **MIPMap generation.** The [C pyramid builder](c/src/core/texture.c) retains an unquantized working level, trading temporary memory for correct coarse levels. Feeding rounded U8 or Half results back into the next reduction changes the average. [Pyramid tests](c/tests/test_tex_film.c) and [deep texture tests](c/tests/test_path.c) cover both filtering and its eligibility checks.
+- **Volumes.** The [LLVM distance sampler](ll/lib/math/sampling.ll) accepts uniforms through `OneMinusEpsilon` (`1 − 2⁻²⁴`), not `0.9999`. This preserves the exponential tail in VolPath, Wavefront and specialized NanoVDB tracking. `c/` and `ll/` use double precision for the normalized Planck calculation before returning FP32 spectra.
+
+## Measurement scope
+
+The following **C-only** A/B isolates `28bfa5e` against `27d8eda`, before the later precision changes. Times are median render seconds from three alternating runs per binary at 16 threads. Decoded pixels matched the baseline in these comparisons.
+
+| Scene | SPP | `27d8eda` | `28bfa5e` | Render time reduction |
+|---|---:|---:|---:|---:|
+| `explosion` | 32 | 12.967 | 11.546 | 10.96% |
+| `head` | 128 | 13.165 | 12.346 | 6.22% |
+| `sportscar` | 32 | 14.840 | 14.218 | 4.19% |
+
+At `7364851`, a separate **1-spp smoke test** covered `sportscar`, `ganesha`, `explosion` and `hair` on upstream and all four ports. All 20 EXRs were free of NaNs and infinities. This checks for numerical failures, not image convergence or speed. A fresh 19-scene run is needed for current cross-port timing comparisons.
 
 ## Unimplemented Future Candidates
 
-- **Post-BVH `mesh->p` vertex drop**: Release original triangle vertex buffers on non-emissive meshes once `Tri8` blocks are packed (saves ~1.7 GiB steady-state RSS on `kroken`).
+- **Post-BVH `mesh->p` vertex drop**: Release original triangle vertex buffers on non-emissive meshes only when all remaining consumers can use packed data. Measure the RSS change separately.
 - **Static PGO / BOLT**: Add optional profile-guided build targets for Clang 23 / LLVM 23 (`v4o/`, `c/`, `ll/`).
 - **Primary-ray packets**: Coherent 4/8-wide camera-ray packet traversal for CPU cache efficiency.

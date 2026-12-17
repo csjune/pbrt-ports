@@ -557,7 +557,27 @@ entry:
   ret %struct.Vec3f %res
 }
 
+; Exact FP32 SoA lane. Successive coordinates are eight floats apart.
+define internal %struct.Vec3f @load_tri8_vertex(ptr captures(none) %x) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %y = getelementptr float, ptr %x, i64 8
+  %z = getelementptr float, ptr %x, i64 16
+  %a = load float, ptr %x, align 4
+  %b = load float, ptr %y, align 4
+  %c = load float, ptr %z, align 4
+  %v0 = insertvalue %struct.Vec3f poison, float %a, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %b, 1
+  %v2 = insertvalue %struct.Vec3f %v1, float %c, 2
+  ret %struct.Vec3f %v2
+}
+
 define dso_local void @pbrt_tri_fill_si(ptr readonly captures(none) %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %rd, float %t, float %b0, float %b1, float %b2, ptr noalias writeonly captures(none) %out_si) nounwind memory(read, argmem: readwrite) {
+entry:
+  tail call void @pbrt_tri_fill_si_lane(ptr %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %rd, float %t, float %b0, float %b1, float %b2, ptr %out_si, ptr null)
+  ret void
+}
+
+define dso_local void @pbrt_tri_fill_si_lane(ptr readonly captures(none) %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %rd, float %t, float %b0, float %b1, float %b2, ptr noalias writeonly captures(none) %out_si, ptr captures(none) %lane) nounwind memory(read, argmem: readwrite) {
 entry:
   %dpdu_a = alloca %struct.Vec3f, align 4
   %dpdv_a = alloca %struct.Vec3f, align 4
@@ -591,10 +611,27 @@ entry:
   %i0 = load i32, ptr %i0p, align 4
   %i1 = load i32, ptr %i1p, align 4
   %i2 = load i32, ptr %i2p, align 4
-  %v0 = call %struct.Vec3f @load_v3(ptr %P, i32 %i0)
-  %v1 = call %struct.Vec3f @load_v3(ptr %P, i32 %i1)
-  %v2 = call %struct.Vec3f @load_v3(ptr %P, i32 %i2)
+  %indexed = icmp eq ptr %lane, null
+  br i1 %indexed, label %from_mesh, label %from_block
 
+from_mesh:
+  %mv0 = call %struct.Vec3f @load_v3(ptr %P, i32 %i0)
+  %mv1 = call %struct.Vec3f @load_v3(ptr %P, i32 %i1)
+  %mv2 = call %struct.Vec3f @load_v3(ptr %P, i32 %i2)
+  br label %interpolate
+
+from_block:
+  %p1x = getelementptr float, ptr %lane, i64 24
+  %p2x = getelementptr float, ptr %lane, i64 48
+  %pv0 = call %struct.Vec3f @load_tri8_vertex(ptr %lane)
+  %pv1 = call %struct.Vec3f @load_tri8_vertex(ptr %p1x)
+  %pv2 = call %struct.Vec3f @load_tri8_vertex(ptr %p2x)
+  br label %interpolate
+
+interpolate:
+  %v0 = phi %struct.Vec3f [ %mv0, %from_mesh ], [ %pv0, %from_block ]
+  %v1 = phi %struct.Vec3f [ %mv1, %from_mesh ], [ %pv1, %from_block ]
+  %v2 = phi %struct.Vec3f [ %mv2, %from_mesh ], [ %pv2, %from_block ]
   ; Interpolate pHit and pError = gamma(7) * (|b0*v0| + |b1*v1| + |b2*v2|)
   %s0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v0, float %b0)
   %s1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v1, float %b1)

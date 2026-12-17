@@ -17,6 +17,9 @@
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
+%struct.PbrtProto = type {
+  ptr, ptr, i32, i32, ptr, i32, i32, ptr, i32, i32, %struct.PbrtBVH, ptr, i32
+}
 %struct.PbrtShape = type {
   i32, %struct.Transform,
   float, float, float, float, float, float,
@@ -177,6 +180,8 @@ declare ptr @pbrt_pl_get_ints(ptr, ptr, ptr)
 declare ptr @pbrt_pl_get_floats(ptr, ptr, ptr)
 declare void @pbrt_scene_init(ptr)
 declare void @pbrt_scene_free(ptr)
+declare void @pbrt_scene_compact_meshes(ptr)
+declare ptr @pbrt_scene_find_proto(ptr, ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
 declare i32 @pbrt_scene_finalize(ptr)
 declare float @pbrt_render_path_film(ptr)
@@ -700,6 +705,126 @@ sp_done:
 
   call void @lml_img_free(ptr %img)
   call void @pbrt_film_free(ptr %film)
+  call void @c_end()
+  ret void
+}
+
+@k_compact_name = private unnamed_addr constant [68 x i8] c"Core: compact opaque, alpha and instanced triangles; retain emitter\00", align 1
+@k_compact_proto = private unnamed_addr constant [4 x i8] c"tri\00", align 1
+@k_compact_path = private unnamed_addr constant [31 x i8] c"tests/data/compact-meshes.pbrt\00", align 1
+
+define internal void @test_compact_meshes() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %refs = alloca [4 x %struct.SurfaceInteraction], align 4
+  %hit = alloca %struct.SurfaceInteraction, align 4
+  %origins = alloca [4 x %struct.Vec3f], align 4
+  store [4 x %struct.Vec3f] [%struct.Vec3f {float -1.0, float 0.25, float 0.0},
+                             %struct.Vec3f {float 1.0, float 0.0, float 0.0},
+                             %struct.Vec3f {float 0.0, float -1.5, float 0.0},
+                             %struct.Vec3f {float 1.25, float -1.5, float 0.0}], ptr %origins, align 4
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %end = getelementptr %struct.SurfaceInteraction, ptr null, i64 1
+  %size = ptrtoint ptr %end to i64
+  call void @c_begin(ptr @k_compact_name)
+  call void @pbrt_scene_init(ptr %sc)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @k_compact_path, ptr %sc)
+  %valid = icmp ne i32 %parsed, 0
+  br i1 %valid, label %build, label %fail
+build:
+  %ok = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %ok, 0
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 10
+  %n = load i32, ptr %np, align 4
+  %three = icmp eq i32 %n, 3
+  %proto = call ptr @pbrt_scene_find_proto(ptr %sc, ptr @k_compact_proto)
+  %has_proto = icmp ne ptr %proto, null
+  %top_ready = and i1 %ready, %three
+  %usable = and i1 %top_ready, %has_proto
+  br i1 %usable, label %setup, label %fail
+setup:
+  %proto_mp = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 1
+  %proto_mesh = load ptr, ptr %proto_mp, align 8
+  %proto_pp = getelementptr %struct.PbrtTriMesh, ptr %proto_mesh, i64 0, i32 2
+  %before = load ptr, ptr %proto_pp, align 8
+  %present = icmp ne ptr %before, null
+  call void @c_check(i1 %present)
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
+  %meshes = load ptr, ptr %mp, align 8
+  %opaque = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 0, i32 2
+  %alpha = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 1, i32 2
+  %emitter = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 2, i32 2
+  %light = load ptr, ptr %emitter, align 8
+  %flags_p = getelementptr %struct.PbrtTriMesh, ptr %meshes, i64 1, i32 8
+  %flags = load i32, ptr %flags_p, align 4
+  %masked = icmp ugt i32 %flags, 1
+  call void @c_check(i1 %masked)
+  br label %baseline
+baseline:
+  %i = phi i32 [ 0, %setup ], [ %i1, %baseline ]
+  %ref = getelementptr %struct.SurfaceInteraction, ptr %refs, i32 %i
+  %op = getelementptr %struct.Vec3f, ptr %origins, i32 %i
+  %o = load %struct.Vec3f, ptr %op, align 4
+  call void @llvm.memset.p0.i64(ptr %ref, i8 0, i64 %size, i1 false)
+  %r = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %o, %struct.Vec3f %rd, float 10.0, ptr %ref)
+  %found = icmp eq i32 %r, 1
+  call void @c_check(i1 %found)
+  %i1 = add i32 %i, 1
+  %more = icmp ult i32 %i1, 4
+  br i1 %more, label %baseline, label %compact
+compact:
+  call void @pbrt_scene_compact_meshes(ptr %sc)
+  call void @pbrt_scene_compact_meshes(ptr %sc)
+  %after = load ptr, ptr %proto_pp, align 8
+  %released = icmp eq ptr %after, null
+  call void @c_check(i1 %released)
+  %a = load ptr, ptr %opaque, align 8
+  %b = load ptr, ptr %alpha, align 8
+  %c = load ptr, ptr %emitter, align 8
+  %a_ok = icmp eq ptr %a, null
+  %b_ok = icmp eq ptr %b, null
+  %c_ok = icmp eq ptr %c, %light
+  %live = icmp ne ptr %c, null
+  call void @c_check(i1 %a_ok)
+  call void @c_check(i1 %b_ok)
+  call void @c_check(i1 %c_ok)
+  call void @c_check(i1 %live)
+  br label %repeat
+repeat:
+  %j = phi i32 [ 0, %compact ], [ %j1, %next ]
+  %expected = getelementptr %struct.SurfaceInteraction, ptr %refs, i32 %j
+  %rp = getelementptr %struct.Vec3f, ptr %origins, i32 %j
+  %ro = load %struct.Vec3f, ptr %rp, align 4
+  call void @llvm.memset.p0.i64(ptr %hit, i8 0, i64 %size, i1 false)
+  %h = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, ptr %hit)
+  %shadow = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0)
+  %hit_ok = icmp eq i32 %h, 1
+  %shadow_ok = icmp eq i32 %shadow, 1
+  call void @c_check(i1 %hit_ok)
+  call void @c_check(i1 %shadow_ok)
+  br label %compare
+compare:
+  ; Compare all interaction fields bitwise, including partials and error bounds.
+  %k = phi i64 [ 0, %repeat ], [ %k1, %compare ]
+  %x = getelementptr i8, ptr %expected, i64 %k
+  %y = getelementptr i8, ptr %hit, i64 %k
+  %vx = load i32, ptr %x, align 4
+  %vy = load i32, ptr %y, align 4
+  %same = icmp eq i32 %vx, %vy
+  call void @c_check(i1 %same)
+  %k1 = add i64 %k, 4
+  %again = icmp ult i64 %k1, %size
+  br i1 %again, label %compare, label %next
+next:
+  %j1 = add i32 %j, 1
+  %more_j = icmp ult i32 %j1, 4
+  br i1 %more_j, label %repeat, label %done
+fail:
+  call void @c_check(i1 false)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
   call void @c_end()
   ret void
 }
@@ -2341,6 +2466,7 @@ entry:
   call void @pbrt_colorspace_init_builtins()
   call void @test_tri_zero_plane()
   call void @test_bvh()
+  call void @test_compact_meshes()
   call void @test_bsdf_all6()
   call void @test_samplers()
   call void @test_film_filter()

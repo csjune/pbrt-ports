@@ -73,6 +73,7 @@ declare void @pbrt_colorspace_init_builtins()
 declare void @pbrt_scene_init(ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
 declare i32 @pbrt_scene_finalize(ptr)
+declare void @pbrt_scene_compact_meshes(ptr)
 declare void @pbrt_scene_free(ptr)
 declare void @pbrt_film_free(ptr)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
@@ -97,6 +98,7 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @f_nt = private unnamed_addr constant [11 x i8] c"--nthreads\00", align 1
 @f_spp = private unnamed_addr constant [6 x i8] c"--spp\00", align 1
 @f_out = private unnamed_addr constant [10 x i8] c"--outfile\00", align 1
+@f_compact = private unnamed_addr constant [17 x i8] c"--compact-meshes\00", align 1
 @f_wf = private unnamed_addr constant [12 x i8] c"--wavefront\00", align 1
 @f_quiet = private unnamed_addr constant [8 x i8] c"--quiet\00", align 1
 @f_stats = private unnamed_addr constant [8 x i8] c"--stats\00", align 1
@@ -110,7 +112,7 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @s_disp_title = private unnamed_addr constant [5 x i8] c"pbrt\00", align 1
 
 @s_banner = private unnamed_addr constant [43 x i8] c"pbrt version 4 (pbrt-ll zero-CRT LLVM IR)\0A\00", align 1
-@s_usage = private unnamed_addr constant [170 x i8] c"usage: pbrt [--nthreads <n>] [--spp <n>] [--wavefront] [--outfile <file>] [--display-server <h:p>] [--format|--upgrade|--toply] [--quiet] [--stats] [--seed <n>] <scene>\0A\00", align 1
+@s_usage = private unnamed_addr constant [189 x i8] c"usage: pbrt [--nthreads <n>] [--spp <n>] [--wavefront] [--compact-meshes] [--outfile <file>] [--display-server <h:p>] [--format|--upgrade|--toply] [--quiet] [--stats] [--seed <n>] <scene>\0A\00", align 1
 @s_err_parse = private unnamed_addr constant [33 x i8] c"pbrt: failed to read scene file\0A\00", align 1
 @s_err_args = private unnamed_addr constant [32 x i8] c"pbrt: invalid or missing flags\0A\00", align 1
 @s_err_film = private unnamed_addr constant [37 x i8] c"pbrt: failed to initialize film/bvh\0A\00", align 1
@@ -194,7 +196,9 @@ entry:
   %disp_img = alloca %struct.PbrtImage, align 8
   %disp_srv = alloca ptr, align 8
   %fmt_mode = alloca i32, align 4
+  %compact = alloca i1, align 1
 
+  store i1 false, ptr %compact, align 1
   store i64 0, ptr %n_req, align 8
   store i64 -1, ptr %spp_req, align 8
   store i64 -1, ptr %seed_req, align 8
@@ -330,7 +334,15 @@ p_sd_ok:
 c_wf:
   %ewf = call i32 @lml_str_eq(ptr %arg, ptr @f_wf)
   %bwf = icmp ne i32 %ewf, 0
-  br i1 %bwf, label %p_wf, label %c_qt
+  br i1 %bwf, label %p_wf, label %c_compact
+c_compact:
+  %ec = call i32 @lml_str_eq(ptr %arg, ptr @f_compact)
+  %bc = icmp ne i32 %ec, 0
+  br i1 %bc, label %p_compact, label %c_qt
+p_compact:
+  store i1 true, ptr %compact, align 1
+  %i_compact = add i32 %i, 1
+  br label %arg_next
 p_wf:
   %i_wf = add i32 %i, 1
   br label %arg_next
@@ -467,14 +479,14 @@ err_args:
   ret i32 1
 
 arg_next:
-  %i_n = phi i32 [ %i_nt, %p_nt_ok ], [ %i_sp, %p_spp_ok ], [ %i_o, %p_out ], [ %i_sd, %p_sd_ok ], [ %i_wf, %p_wf ], [ %i_qt, %p_qt ], [ %i_st, %p_st ], [ %i_pb, %pb_done ], [ %i_cw, %cw_done ], [ %i_ds, %p_disp ], [ %i_fm, %p_fmt ], [ %i_up, %p_upg ], [ %i_tp, %p_toply ], [ %i_pos, %c_pos ]
-  %sp_n = phi ptr [ %scene_path, %p_nt_ok ], [ %scene_path, %p_spp_ok ], [ %scene_path, %p_out ], [ %scene_path, %p_sd_ok ], [ %scene_path, %p_wf ], [ %scene_path, %p_qt ], [ %scene_path, %p_st ], [ %scene_path, %pb_done ], [ %scene_path, %cw_done ], [ %scene_path, %p_disp ], [ %scene_path, %p_fmt ], [ %scene_path, %p_upg ], [ %scene_path, %p_toply ], [ %sp_pos, %c_pos ]
-  %ov_n = phi ptr [ %out_ov, %p_nt_ok ], [ %out_ov, %p_spp_ok ], [ %vs_o, %p_out ], [ %out_ov, %p_sd_ok ], [ %out_ov, %p_wf ], [ %out_ov, %p_qt ], [ %out_ov, %p_st ], [ %out_ov, %pb_done ], [ %out_ov, %cw_done ], [ %out_ov, %p_disp ], [ %out_ov, %p_fmt ], [ %out_ov, %p_upg ], [ %out_ov, %p_toply ], [ %out_ov, %c_pos ]
-  %wf_n = phi i32 [ %use_wf, %p_nt_ok ], [ %use_wf, %p_spp_ok ], [ %use_wf, %p_out ], [ %use_wf, %p_sd_ok ], [ 1, %p_wf ], [ %use_wf, %p_qt ], [ %use_wf, %p_st ], [ %use_wf, %pb_done ], [ %use_wf, %cw_done ], [ %use_wf, %p_disp ], [ %use_wf, %p_fmt ], [ %use_wf, %p_upg ], [ %use_wf, %p_toply ], [ %use_wf, %c_pos ]
-  %qt_n = phi i32 [ %quiet, %p_nt_ok ], [ %quiet, %p_spp_ok ], [ %quiet, %p_out ], [ %quiet, %p_sd_ok ], [ %quiet, %p_wf ], [ 1, %p_qt ], [ %quiet, %p_st ], [ %quiet, %pb_done ], [ %quiet, %cw_done ], [ %quiet, %p_disp ], [ %quiet, %p_fmt ], [ %quiet, %p_upg ], [ %quiet, %p_toply ], [ %quiet, %c_pos ]
-  %st_n = phi i32 [ %show_stats, %p_nt_ok ], [ %show_stats, %p_spp_ok ], [ %show_stats, %p_out ], [ %show_stats, %p_sd_ok ], [ %show_stats, %p_wf ], [ %show_stats, %p_qt ], [ 1, %p_st ], [ %show_stats, %pb_done ], [ %show_stats, %cw_done ], [ %show_stats, %p_disp ], [ %show_stats, %p_fmt ], [ %show_stats, %p_upg ], [ %show_stats, %p_toply ], [ %show_stats, %c_pos ]
-  %hpb_n = phi i32 [ %has_pb, %p_nt_ok ], [ %has_pb, %p_spp_ok ], [ %has_pb, %p_out ], [ %has_pb, %p_sd_ok ], [ %has_pb, %p_wf ], [ %has_pb, %p_qt ], [ %has_pb, %p_st ], [ 1, %pb_done ], [ %has_pb, %cw_done ], [ %has_pb, %p_disp ], [ %has_pb, %p_fmt ], [ %has_pb, %p_upg ], [ %has_pb, %p_toply ], [ %has_pb, %c_pos ]
-  %hcw_n = phi i32 [ %has_cw, %p_nt_ok ], [ %has_cw, %p_spp_ok ], [ %has_cw, %p_out ], [ %has_cw, %p_sd_ok ], [ %has_cw, %p_wf ], [ %has_cw, %p_qt ], [ %has_cw, %p_st ], [ %has_cw, %pb_done ], [ 1, %cw_done ], [ %has_cw, %p_disp ], [ %has_cw, %p_fmt ], [ %has_cw, %p_upg ], [ %has_cw, %p_toply ], [ %has_cw, %c_pos ]
+  %i_n = phi i32 [ %i_nt, %p_nt_ok ], [ %i_sp, %p_spp_ok ], [ %i_o, %p_out ], [ %i_sd, %p_sd_ok ], [ %i_wf, %p_wf ], [ %i_compact, %p_compact ], [ %i_qt, %p_qt ], [ %i_st, %p_st ], [ %i_pb, %pb_done ], [ %i_cw, %cw_done ], [ %i_ds, %p_disp ], [ %i_fm, %p_fmt ], [ %i_up, %p_upg ], [ %i_tp, %p_toply ], [ %i_pos, %c_pos ]
+  %sp_n = phi ptr [ %scene_path, %p_nt_ok ], [ %scene_path, %p_spp_ok ], [ %scene_path, %p_out ], [ %scene_path, %p_sd_ok ], [ %scene_path, %p_wf ], [ %scene_path, %p_compact ], [ %scene_path, %p_qt ], [ %scene_path, %p_st ], [ %scene_path, %pb_done ], [ %scene_path, %cw_done ], [ %scene_path, %p_disp ], [ %scene_path, %p_fmt ], [ %scene_path, %p_upg ], [ %scene_path, %p_toply ], [ %sp_pos, %c_pos ]
+  %ov_n = phi ptr [ %out_ov, %p_nt_ok ], [ %out_ov, %p_spp_ok ], [ %vs_o, %p_out ], [ %out_ov, %p_sd_ok ], [ %out_ov, %p_wf ], [ %out_ov, %p_compact ], [ %out_ov, %p_qt ], [ %out_ov, %p_st ], [ %out_ov, %pb_done ], [ %out_ov, %cw_done ], [ %out_ov, %p_disp ], [ %out_ov, %p_fmt ], [ %out_ov, %p_upg ], [ %out_ov, %p_toply ], [ %out_ov, %c_pos ]
+  %wf_n = phi i32 [ %use_wf, %p_nt_ok ], [ %use_wf, %p_spp_ok ], [ %use_wf, %p_out ], [ %use_wf, %p_sd_ok ], [ 1, %p_wf ], [ %use_wf, %p_compact ], [ %use_wf, %p_qt ], [ %use_wf, %p_st ], [ %use_wf, %pb_done ], [ %use_wf, %cw_done ], [ %use_wf, %p_disp ], [ %use_wf, %p_fmt ], [ %use_wf, %p_upg ], [ %use_wf, %p_toply ], [ %use_wf, %c_pos ]
+  %qt_n = phi i32 [ %quiet, %p_nt_ok ], [ %quiet, %p_spp_ok ], [ %quiet, %p_out ], [ %quiet, %p_sd_ok ], [ %quiet, %p_wf ], [ %quiet, %p_compact ], [ 1, %p_qt ], [ %quiet, %p_st ], [ %quiet, %pb_done ], [ %quiet, %cw_done ], [ %quiet, %p_disp ], [ %quiet, %p_fmt ], [ %quiet, %p_upg ], [ %quiet, %p_toply ], [ %quiet, %c_pos ]
+  %st_n = phi i32 [ %show_stats, %p_nt_ok ], [ %show_stats, %p_spp_ok ], [ %show_stats, %p_out ], [ %show_stats, %p_sd_ok ], [ %show_stats, %p_wf ], [ %show_stats, %p_compact ], [ %show_stats, %p_qt ], [ 1, %p_st ], [ %show_stats, %pb_done ], [ %show_stats, %cw_done ], [ %show_stats, %p_disp ], [ %show_stats, %p_fmt ], [ %show_stats, %p_upg ], [ %show_stats, %p_toply ], [ %show_stats, %c_pos ]
+  %hpb_n = phi i32 [ %has_pb, %p_nt_ok ], [ %has_pb, %p_spp_ok ], [ %has_pb, %p_out ], [ %has_pb, %p_sd_ok ], [ %has_pb, %p_wf ], [ %has_pb, %p_compact ], [ %has_pb, %p_qt ], [ %has_pb, %p_st ], [ 1, %pb_done ], [ %has_pb, %cw_done ], [ %has_pb, %p_disp ], [ %has_pb, %p_fmt ], [ %has_pb, %p_upg ], [ %has_pb, %p_toply ], [ %has_pb, %c_pos ]
+  %hcw_n = phi i32 [ %has_cw, %p_nt_ok ], [ %has_cw, %p_spp_ok ], [ %has_cw, %p_out ], [ %has_cw, %p_sd_ok ], [ %has_cw, %p_wf ], [ %has_cw, %p_compact ], [ %has_cw, %p_qt ], [ %has_cw, %p_st ], [ %has_cw, %pb_done ], [ 1, %cw_done ], [ %has_cw, %p_disp ], [ %has_cw, %p_fmt ], [ %has_cw, %p_upg ], [ %has_cw, %p_toply ], [ %has_cw, %c_pos ]
   br label %arg_loop
 
 run_main:
@@ -676,7 +688,13 @@ reinit_ok:
 do_fin:
   %fin_ok = call i32 @pbrt_scene_finalize(ptr %scene)
   %fin_bad = icmp eq i32 %fin_ok, 0
-  br i1 %fin_bad, label %err_film, label %do_render
+  br i1 %fin_bad, label %err_film, label %check_compact
+check_compact:
+  %drop_positions = load i1, ptr %compact, align 1
+  br i1 %drop_positions, label %do_compact, label %do_render
+do_compact:
+  call void @pbrt_scene_compact_meshes(ptr %scene)
+  br label %do_render
 
 err_film:
   call void @pbrt_err(ptr @s_err_film)

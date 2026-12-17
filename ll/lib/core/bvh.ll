@@ -100,7 +100,7 @@
 ; 11:raw_hot_curves, 12:hot_curves (64B-aligned HotCurve* or null), 13:n_hot_curves,
 ; 14:raw_alpha_verts, 15:alpha_verts (Tri8Verts*), 16:alpha_meta_base (i32*), 17:alpha_lanes (AlphaLane*), 18:n_alpha_blks,
 ; 19:raw_hot_blps, 20:hot_blps (64B-aligned HotBLP* or null), 21:n_hot_blps,
-; 22:cap_flags (bit0=has_tris, bit1=has_curves, bit2=leaf_only_root)
+; 22:cap_flags (bit0=has_tris, bit1=has_curves, bit2=leaf_only_root, bit3=all mesh triangles packed)
 %struct.MBVH8Pack = type {
   ptr, ptr, i32, i32,
   ptr, ptr, ptr, ptr,
@@ -125,12 +125,13 @@
 ; 0:tmax, 1:win_kind (0=none/si_done, 1=tri, 2=curve, 3=blp), 2:hit,
 ; 3:win_mid, 4:win_tid, 5:win_b0, 6:win_b1, 7:win_b2,
 ; 8:win_cid (or win_shape_id for blp), 9:win_s (or win_u for blp), 10:win_v, 11:win_hw, 12:win_nhit,
-; 13:c_rl (0.0 until lazily computed), 14:c_irl, 15:cdir, 16:ro, 17:rd
+; 13:c_rl (0.0 until lazily computed), 14:c_irl, 15:cdir, 16:ro, 17:rd,
+; 18:winning Tri8 block (~block for alpha), 19:lane. Only read for a compact mesh.
 %struct.MBVH8HitState = type {
   float, i32, i32,
   i32, i32, float, float, float,
   i32, float, float, float, %struct.Vec3f,
-  float, float, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f
+  float, float, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, i32
 }
 ; Lazy curve ray prep + ray copy for shadow traversal
 %struct.CurveRayPrep = type { float, float, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
@@ -260,7 +261,7 @@ declare i32 @pbrt_bounds3_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float, 
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_tri_intersect_p(ptr, i32, %struct.Vec3f, %struct.Vec3f, float)
-declare void @pbrt_tri_fill_si(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr)
+declare void @pbrt_tri_fill_si_lane(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr)
 declare %struct.Bounds3f @pbrt_shape_bounds(ptr)
 declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
@@ -3332,7 +3333,7 @@ install_bvh:
   store i32 %n_curves, ptr %f10, align 4
   store ptr null, ptr %f11, align 8
   ; Collapse binary SAH BVH into 128B CWBVH8 + 288B Tri8Verts + 36B AlphaLane + HotCurve
-  call void @mbvh8_upgrade(ptr %bvh, ptr %instances, i32 %ni_c, ptr %textures)
+  call void @mbvh8_upgrade(ptr %bvh, ptr %instances, i32 %ni_c, ptr %textures, i64 %tot_t64)
   ret i32 1
 }
 
@@ -4845,7 +4846,7 @@ done:
 
 ; Upgrade binary SAH PbrtBVH in-place to 128B CWBVH8Pack (sets n_nodes = -n_mbvh8)
 ; Parallelizes sub_info (256 tasks), count_rec, and collapse_rec + Tri8Verts/AlphaLane/HotCurve/HotBLP packing (up to 2048 frontiers) for nc >= 16384!
-define internal void @mbvh8_upgrade(ptr %bvh, ptr %instances, i32 %n_instances, ptr %textures) nounwind {
+define internal void @mbvh8_upgrade(ptr %bvh, ptr %instances, i32 %n_instances, ptr %textures, i64 %n_mesh_tris) nounwind {
 entry:
   %raw_m_fin = alloca ptr, align 8
   %raw_t_fin = alloca ptr, align 8
@@ -5808,7 +5809,7 @@ store_pack:
   store ptr %fin_blp, ptr %pk20, align 8
   store i32 %n_blp_fin, ptr %pk21, align 4
 
-  ; Compute immutable aggregate capability flags (bit0=has_tris, bit1=has_curves, bit2=leaf_only_root)
+  ; Compute immutable aggregate capability flags (bit0=has_tris, bit1=has_curves, bit2=leaf_only_root, bit3=all mesh triangles packed)
   %cap_has_gen = xor i1 %no_gen_leaves, true
   %cap_f5 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 5
   %cap_f10 = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 10
@@ -5835,7 +5836,14 @@ store_pack:
   %cap_b1 = select i1 %cap_has_curves, i32 2, i32 0
   %cap_b2 = select i1 %cap_leaf_root, i32 4, i32 0
   %cap_01 = or i32 %cap_b0, %cap_b1
-  %cap_all = or i32 %cap_01, %cap_b2
+  %cap_012 = or i32 %cap_01, %cap_b2
+  ; Each SAH primitive occurs once. Count actual lanes, not padded blocks:
+  ; a single triangle in a mixed generic leaf must keep indexed positions.
+  %packed_tris = add i32 %n_tri8t, %n_alphat
+  %packed64 = zext i32 %packed_tris to i64
+  %complete = icmp eq i64 %packed64, %n_mesh_tris
+  %cap_b3 = select i1 %complete, i32 8, i32 0
+  %cap_all = or i32 %cap_012, %cap_b3
   store i32 %cap_all, ptr %pk22, align 4
 
   ; Free temporary binary SAH nodes and install MBVH8Pack (tagged by negative n_nodes)
@@ -6586,6 +6594,12 @@ accept_hit:
   %hs_b2 = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 7
   store i32 1, ptr %hs_wk, align 4
   store i32 1, ptr %hs_hit, align 4
+  %block_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 18
+  %lane_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 19
+  %alpha_block = xor i32 %bi, -1
+  %block_id = select i1 %is_alpha, i32 %alpha_block, i32 %bi
+  store i32 %block_id, ptr %block_p, align 4
+  store i32 %hl, ptr %lane_p, align 4
   store i32 %hmid, ptr %hs_mid, align 4
   store i32 %htid, ptr %hs_tid, align 4
   store float %b0, ptr %hs_b0, align 4
@@ -9055,6 +9069,48 @@ ready:
   ret ptr %base
 }
 
+define internal void @materialize_tri(ptr captures(none) %bvh, ptr captures(none) %pack, ptr captures(none) %hit_state, %struct.Vec3f %rd, float %t, ptr captures(none) %out_si) nounwind {
+entry:
+  %f4_fin = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 4
+  %meshes_fin = load ptr, ptr %f4_fin, align 8
+  %hs_mid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 3
+  %hs_tid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 4
+  %hs_b0_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
+  %hs_b1_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 6
+  %hs_b2_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 7
+  %wmid = load i32, ptr %hs_mid_f, align 4
+  %wtid = load i32, ptr %hs_tid_f, align 4
+  %wb0 = load float, ptr %hs_b0_f, align 4
+  %wb1 = load float, ptr %hs_b1_f, align 4
+  %wb2 = load float, ptr %hs_b2_f, align 4
+  %wmid64 = sext i32 %wmid to i64
+  %wmesh = getelementptr inbounds %struct.PbrtTriMesh, ptr %meshes_fin, i64 %wmid64
+  %pp = getelementptr inbounds %struct.PbrtTriMesh, ptr %wmesh, i64 0, i32 2
+  %positions = load ptr, ptr %pp, align 8
+  %compact = icmp eq ptr %positions, null
+  br i1 %compact, label %packed, label %fill
+
+packed:
+  %block_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 18
+  %lane_p = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 19
+  %id = load i32, ptr %block_p, align 4
+  %lane = load i32, ptr %lane_p, align 4
+  %alpha = icmp slt i32 %id, 0
+  %inv_id = xor i32 %id, -1
+  %bi = select i1 %alpha, i32 %inv_id, i32 %id
+  %opaque_p = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 5
+  %alpha_p = getelementptr inbounds %struct.MBVH8Pack, ptr %pack, i64 0, i32 15
+  %blocks_p = select i1 %alpha, ptr %alpha_p, ptr %opaque_p
+  %blocks = load ptr, ptr %blocks_p, align 8
+  %p0x = getelementptr inbounds %struct.Tri8Verts, ptr %blocks, i32 %bi, i32 0, i32 0, i32 %lane
+  br label %fill
+
+fill:
+  %lane_p0x = phi ptr [ null, %entry ], [ %p0x, %packed ]
+  call void @pbrt_tri_fill_si_lane(ptr %wmesh, i32 %wmid, i32 %wtid, %struct.Vec3f %rd, float %t, float %wb0, float %wb1, float %wb2, ptr %out_si, ptr %lane_p0x)
+  ret void
+}
+
 define internal i32 @mbvh8_intersect_tri(ptr readonly captures(none) %bvh, ptr readonly captures(none) %pack, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax_in, ptr noalias captures(none) %out_si) nounwind noinline {
 entry:
   %resolved_curve = alloca %struct.PbrtCurve, align 4
@@ -9789,21 +9845,7 @@ finish:
   br i1 %is_wtri, label %build_tri_si, label %chk_wcv
 
 build_tri_si:
-  %f4_fin = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 4
-  %meshes_fin = load ptr, ptr %f4_fin, align 8
-  %hs_mid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 3
-  %hs_tid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 4
-  %hs_b0_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
-  %hs_b1_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 6
-  %hs_b2_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 7
-  %wmid = load i32, ptr %hs_mid_f, align 4
-  %wtid = load i32, ptr %hs_tid_f, align 4
-  %wb0 = load float, ptr %hs_b0_f, align 4
-  %wb1 = load float, ptr %hs_b1_f, align 4
-  %wb2 = load float, ptr %hs_b2_f, align 4
-  %wmid64 = sext i32 %wmid to i64
-  %wmesh = getelementptr inbounds %struct.PbrtTriMesh, ptr %meshes_fin, i64 %wmid64
-  call void @pbrt_tri_fill_si(ptr %wmesh, i32 %wmid, i32 %wtid, %struct.Vec3f %rd, float %pop_cur_tm, float %wb0, float %wb1, float %wb2, ptr %out_si)
+  call void @materialize_tri(ptr %bvh, ptr %pack, ptr %hit_state, %struct.Vec3f %rd, float %pop_cur_tm, ptr %out_si)
   ret i32 1
 
 chk_wcv:
@@ -10805,21 +10847,7 @@ finish:
   br i1 %is_wtri, label %build_tri_si, label %chk_wcv
 
 build_tri_si:
-  %f4_fin = getelementptr inbounds %struct.PbrtBVH, ptr %bvh, i64 0, i32 4
-  %meshes_fin = load ptr, ptr %f4_fin, align 8
-  %hs_mid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 3
-  %hs_tid_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 4
-  %hs_b0_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 5
-  %hs_b1_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 6
-  %hs_b2_f = getelementptr inbounds %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 7
-  %wmid = load i32, ptr %hs_mid_f, align 4
-  %wtid = load i32, ptr %hs_tid_f, align 4
-  %wb0 = load float, ptr %hs_b0_f, align 4
-  %wb1 = load float, ptr %hs_b1_f, align 4
-  %wb2 = load float, ptr %hs_b2_f, align 4
-  %wmid64 = sext i32 %wmid to i64
-  %wmesh = getelementptr inbounds %struct.PbrtTriMesh, ptr %meshes_fin, i64 %wmid64
-  call void @pbrt_tri_fill_si(ptr %wmesh, i32 %wmid, i32 %wtid, %struct.Vec3f %rd, float %cur_tm, float %wb0, float %wb1, float %wb2, ptr %out_si)
+  call void @materialize_tri(ptr %bvh, ptr %pack, ptr %hit_state, %struct.Vec3f %rd, float %cur_tm, ptr %out_si)
   ret i32 1
 
 chk_wcv:

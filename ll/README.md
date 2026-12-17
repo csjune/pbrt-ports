@@ -45,7 +45,7 @@ Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml
 python3 tools/gen_tables.py
 ./tools/gen_rgb2spec.sh
 
-# 2. Main renderer & library (121 unit/E2E tests)
+# 2. Main renderer & library (122 unit/E2E tests)
 lml lint
 lml test
 lml build
@@ -56,6 +56,15 @@ for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
 done
 (cd apps/imgtool && lml test)
 ```
+
+## Optional render-time mesh compaction
+
+`--compact-meshes` is off by default. After scene finalization it releases
+non-emissive mesh positions only in MBVH8 trees that packed **all** their
+triangles. The top level and each shared object prototype qualify separately.
+Shading reads the winning opaque or alpha-tested lane's original FP32 vertices;
+indices, normals and UVs remain available. Generic triangle leaves, binary
+BVHs and KdTrees retain their indexed positions.
 
 ## Documentation & Benchmarks
 

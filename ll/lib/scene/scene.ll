@@ -1212,6 +1212,90 @@ ret_fail:
   ret i32 0
 }
 
+; Only finalized scene meshes own their point buffers. Do not compact a
+; stand-alone BVH: its positions may be borrowed (or even stack-allocated).
+define internal void @compact_owned_meshes(ptr captures(none) %bvh) nounwind {
+entry:
+  %nodes_p = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 0
+  %nn_p = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 1
+  %nodes = load ptr, ptr %nodes_p, align 8
+  %nn = load i32, ptr %nn_p, align 4
+  %mbvh = icmp slt i32 %nn, 0
+  %valid = icmp ne ptr %nodes, null
+  %packed = and i1 %mbvh, %valid
+  br i1 %packed, label %check, label %done
+check:
+  %flags_p = getelementptr %struct.MBVH8Pack, ptr %nodes, i64 0, i32 22
+  %flags = load i32, ptr %flags_p, align 4
+  %mask = and i32 %flags, 8
+  %complete = icmp ne i32 %mask, 0
+  br i1 %complete, label %start, label %done
+start:
+  %meshes_p = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 4
+  %nm_p = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 5
+  %meshes = load ptr, ptr %meshes_p, align 8
+  %nm = load i32, ptr %nm_p, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %start ], [ %next, %step ]
+  %more = icmp slt i32 %i, %nm
+  br i1 %more, label %mesh, label %done
+mesh:
+  %positions_p = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 %i, i32 2
+  %light_p = getelementptr %struct.PbrtTriMesh, ptr %meshes, i32 %i, i32 7
+  %positions = load ptr, ptr %positions_p, align 8
+  %light = load i32, ptr %light_p, align 4
+  %present = icmp ne ptr %positions, null
+  %nonemissive = icmp slt i32 %light, 0
+  %drop = and i1 %present, %nonemissive
+  br i1 %drop, label %release, label %step
+release:
+  store ptr null, ptr %positions_p, align 8
+  call void @lml_free(ptr %positions)
+  br label %step
+step:
+  %next = add i32 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+; Render-only transition: after finalization, before launching workers. Visit
+; prototype owners once, not each instance that borrows their BVH.
+define dso_local void @pbrt_scene_compact_meshes(ptr captures(none) %sc) nounwind {
+entry:
+  %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21
+  call void @compact_owned_meshes(ptr %bvh)
+  %aux_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 42
+  %aux = load ptr, ptr %aux_p, align 8
+  %has_aux = icmp ne ptr %aux, null
+  br i1 %has_aux, label %start, label %done
+start:
+  %protos_p = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 3
+  %count_p = getelementptr %struct.PbrtSceneAux, ptr %aux, i64 0, i32 4
+  %protos = load ptr, ptr %protos_p, align 8
+  %count = load i32, ptr %count_p, align 4
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %start ], [ %next, %step ]
+  %more = icmp slt i32 %i, %count
+  br i1 %more, label %check, label %done
+check:
+  %slot = getelementptr ptr, ptr %protos, i32 %i
+  %proto = load ptr, ptr %slot, align 8
+  %valid = icmp ne ptr %proto, null
+  br i1 %valid, label %compact, label %step
+compact:
+  %child = getelementptr %struct.PbrtProto, ptr %proto, i64 0, i32 10
+  call void @compact_owned_meshes(ptr %child)
+  br label %step
+step:
+  %next = add i32 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
 define dso_local void @pbrt_scene_free(ptr %sc) nounwind {
 entry:
   %bvh = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 21

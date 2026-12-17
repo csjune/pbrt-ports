@@ -1341,65 +1341,18 @@ PBRT_INLINE void accum_tri_normal_serial(const f32 *p, f32 *n, i32 nv, i32 v0, i
     }
 }
 
-typedef struct {
-    const f32   *p;
-    const i32   *idx;
-    _Atomic u32 *accum;
-    f32         *norms;
-    i32          nv;
-} ComputeNormalsParCtx;
-
-static void cn_accum_worker(i64 s, i64 e, i32 tid, void *raw) {
+static void normalize_vertex_normals(i64 start, i64 end, i32 tid, void *raw) {
     (void)tid;
-    const ComputeNormalsParCtx *c = (const ComputeNormalsParCtx *)raw;
-    const f32 *p = c->p;
-    const i32 *idx = c->idx;
-    _Atomic u32 *accum = c->accum;
-    i32 nv = c->nv;
-    for (i64 t = s; t < e; ++t) {
-        i32 v0 = idx[3 * t + 0], v1 = idx[3 * t + 1], v2 = idx[3 * t + 2];
-        if ((u32)v0 >= (u32)nv || (u32)v1 >= (u32)nv || (u32)v2 >= (u32)nv)
-            continue;
-        const f32 *p0 = p + (usize)v0 * 3;
-        const f32 *p1 = p + (usize)v1 * 3;
-        const f32 *p2 = p + (usize)v2 * 3;
-        f32 ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
-        f32 bx = p2[0] - p1[0], by = p2[1] - p1[1], bz = p2[2] - p1[2];
-        f32 cx = diff_of_products_f32(ay, bz, az, by);
-        f32 cy = diff_of_products_f32(az, bx, ax, bz);
-        f32 cz = diff_of_products_f32(ax, by, ay, bx);
-        f32 l2 = cx * cx + cy * cy + cz * cz;
+    f32 *norms = raw;
+    for (i64 i = start; i < end; ++i) {
+        f32 *vn = norms + (usize)i * 3;
+        f32 l2 = vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2];
         if (l2 > 0.0f) {
             f32 inv = 1.0f / c_sqrtf(l2);
-            f32 nx = cx * inv, ny = cy * inv, nz = cz * inv;
-            sys_atomic_add_f32(&accum[(usize)v0 * 3 + 0], nx);
-            sys_atomic_add_f32(&accum[(usize)v0 * 3 + 1], ny);
-            sys_atomic_add_f32(&accum[(usize)v0 * 3 + 2], nz);
-            sys_atomic_add_f32(&accum[(usize)v1 * 3 + 0], nx);
-            sys_atomic_add_f32(&accum[(usize)v1 * 3 + 1], ny);
-            sys_atomic_add_f32(&accum[(usize)v1 * 3 + 2], nz);
-            sys_atomic_add_f32(&accum[(usize)v2 * 3 + 0], nx);
-            sys_atomic_add_f32(&accum[(usize)v2 * 3 + 1], ny);
-            sys_atomic_add_f32(&accum[(usize)v2 * 3 + 2], nz);
+            vn[0] *= inv;
+            vn[1] *= inv;
+            vn[2] *= inv;
         }
-    }
-}
-
-static void cn_norm_from_accum_worker(i64 s, i64 e, i32 tid, void *raw) {
-    (void)tid;
-    const ComputeNormalsParCtx *c = (const ComputeNormalsParCtx *)raw;
-    for (i64 i = s; i < e; ++i) {
-        f32 nx = u32_to_f32(atomic_load_explicit(&c->accum[(usize)i * 3 + 0], memory_order_relaxed));
-        f32 ny = u32_to_f32(atomic_load_explicit(&c->accum[(usize)i * 3 + 1], memory_order_relaxed));
-        f32 nz = u32_to_f32(atomic_load_explicit(&c->accum[(usize)i * 3 + 2], memory_order_relaxed));
-        f32 l2 = nx * nx + ny * ny + nz * nz;
-        if (l2 > 0.0f) {
-            f32 inv = 1.0f / c_sqrtf(l2);
-            nx *= inv; ny *= inv; nz *= inv;
-        }
-        c->norms[(usize)i * 3 + 0] = nx;
-        c->norms[(usize)i * 3 + 1] = ny;
-        c->norms[(usize)i * 3 + 2] = nz;
     }
 }
 
@@ -1412,19 +1365,8 @@ void c_triquad_compute_normals(CTriQuadMesh *m) {
     if (!norms)
         return;
 
-    if (m->n_tris >= 16384 && m->n_quads == 0 && m->tri_indices && sys_parallel_nthreads() > 1) {
-        _Atomic u32 *accum = (_Atomic u32 *)sys_alloc_zero((usize)nv * 3 * sizeof(_Atomic u32));
-        if (accum) {
-            ComputeNormalsParCtx ctx = {m->p, m->tri_indices, accum, norms, nv};
-            sys_parallel_for(0, m->n_tris, 4096, cn_accum_worker, &ctx);
-            sys_parallel_for(0, nv, 4096, cn_norm_from_accum_worker, &ctx);
-            sys_free(accum);
-            sys_free(m->n);
-            m->n = norms;
-            return;
-        }
-    }
-
+    // Atomic FP additions are race-free but not order-independent. Accumulate
+    // faces in mesh order, then normalize disjoint vertex ranges in parallel.
     if (m->tri_indices) {
         for (i32 i = 0; i < m->n_tris; ++i) {
             accum_tri_normal_serial(m->p, norms, nv,
@@ -1443,16 +1385,7 @@ void c_triquad_compute_normals(CTriQuadMesh *m) {
             accum_tri_normal_serial(m->p, norms, nv, q0, q3, q2);
         }
     }
-    for (i32 i = 0; i < nv; ++i) {
-        f32 *vn = norms + (usize)i * 3;
-        f32 l2 = vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2];
-        if (l2 > 0.0f) {
-            f32 inv = 1.0f / c_sqrtf(l2);
-            vn[0] *= inv;
-            vn[1] *= inv;
-            vn[2] *= inv;
-        }
-    }
+    sys_parallel_for(0, nv, 4096, normalize_vertex_normals, norms);
 
     sys_free(m->n);
     m->n = norms;

@@ -324,6 +324,32 @@ static void wave_displace_eval(f32 *p, const f32 *n, const f32 *uv, i32 nv, void
     }
 }
 
+static void test_ply_normal_order(void) {
+    // Non-coplanar faces sharing a vertex across multiple parallel work ranges.
+    // Each range has a different normal, so reordering the sums is observable.
+    f32 p[] = {0,0,0, 1,0,0, 0,1,1, 0,1,-2, 0,2,3, 0,1,0};
+    constexpr i32 count = 4 * 4096;
+    i32 *tris = sys_alloc((usize)count * 3 * sizeof(i32));
+    EXPECT_TRUE(tris != nullptr);
+    for (i32 i = 0; i < count; ++i) {
+        tris[3*i] = 0;
+        tris[3*i + 1] = 1;
+        tris[3*i + 2] = 2 + i / 4096;
+    }
+    CTriQuadMesh m = {.n_verts = 6, .p = p, .n_tris = count, .tri_indices = tris};
+    sys_parallel_init(1);
+    c_triquad_compute_normals(&m);
+    EXPECT_TRUE(m.n != nullptr);
+    f32 reference[18];
+    memcpy(reference, m.n, sizeof(reference));
+    sys_parallel_init(4);
+    c_triquad_compute_normals(&m);
+    sys_parallel_cleanup();
+    EXPECT_TRUE(m.n != nullptr && memcmp(reference, m.n, sizeof(reference)) == 0);
+    sys_free(m.n);
+    sys_free(tris);
+}
+
 static void test_ply_displace_dfs_and_bfs(void) {
     // 4a. Small mesh -> Serial DFS path (with quad + tri + face_indices)
     {
@@ -811,6 +837,7 @@ int c_main(int argc, char **argv, char **envp) {
     TEST_RUN(ply_ascii_mixed_556);
     TEST_RUN(ply_binary_le_and_be);
     TEST_RUN(ply_convert_normals_roundtrip);
+    TEST_RUN(ply_normal_order);
     TEST_RUN(ply_displace_dfs_and_bfs);
     TEST_RUN(ply_real_files);
     TEST_RUN(nanovdb_synthetic_types);

@@ -48,6 +48,7 @@ declare void @lml_imgproc_set_parallel_hooks(ptr, ptr)
 declare float @lml_aces_film(float)
 declare float @lml_img_bilerp_channel(ptr captures(none), float, float, i32, i32) nounwind memory(read)
 declare { float, float, float } @lml_img_bilerp_rgb(ptr captures(none), float, float, i32) nounwind memory(read)
+declare i1 @llvm.vector.reduce.and.v3i1(<3 x i1>)
 declare i32 @lml_img_convert_format(ptr, i32, i32, ptr)
 declare i32 @lml_mipmap_init(ptr, ptr, i32, i32, float)
 declare void @lml_mipmap_free(ptr)
@@ -671,11 +672,21 @@ levels:
   %count = load i32, ptr %mm, align 4
   %lp = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 4
   %images = load ptr, ptr %lp, align 8
+  ; Only the unchanged base can use the converter's byte-copy path.
+  ; Compare width, height AND channels: the builder can resample NPOT
+  ; images or strip opaque alpha. The copy must outlive the caller's image.
+  %src_whc = load <3 x i32>, ptr %src, align 4
+  %dst_whc = load <3 x i32>, ptr %images, align 4
+  %same = icmp eq <3 x i32> %src_whc, %dst_whc
+  %unchanged = call i1 @llvm.vector.reduce.and.v3i1(<3 x i1> %same)
   br label %encode
 encode:
   %i = phi i32 [ 0, %levels ], [ %next, %replace ]
   %level = getelementptr %struct.LmlImage, ptr %images, i32 %i
-  %converted = call i32 @lml_img_convert_format(ptr %level, i32 0, i32 %enc, ptr %encoded)
+  %base = icmp eq i32 %i, 0
+  %copy = and i1 %base, %unchanged
+  %input = select i1 %copy, ptr %src, ptr %level
+  %converted = call i32 @lml_img_convert_format(ptr %input, i32 0, i32 %enc, ptr %encoded)
   %success = icmp ne i32 %converted, 0
   br i1 %success, label %replace, label %cleanup
 replace:

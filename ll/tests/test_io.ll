@@ -17,6 +17,7 @@ declare i32 @lml_adler32(ptr, i64)
 declare i32 @lml_zlib_compress(ptr, i64, ptr, i64, ptr)
 declare i32 @lml_zlib_decompress(ptr, i64, ptr, i64, ptr)
 
+declare i32 @lml_img_convert_format(ptr, i32, i32, ptr)
 declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
 declare void @lml_img_free(ptr)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
@@ -426,6 +427,78 @@ done:
 ; ============================================================================
 ; 5. MIPMap Pyramid & Trilinear Lookup
 ; ============================================================================
+@n_u8_base = private unnamed_addr constant [18 x i8] c"io/mipmap_u8_base\00"
+
+; All sRGB and linear alpha codes must round-trip just like the original
+; FP32-to-U8 converter. A mipmap must never borrow caller-owned pixels.
+define internal void @t_u8_base() nounwind {
+entry:
+  %m = alloca %struct.PbrtMIPMap, align 8
+  %src = alloca %struct.PbrtImage, align 8
+  %lin = alloca %struct.PbrtImage, align 8
+  %ref = alloca %struct.PbrtImage, align 8
+  %bytes = alloca [256 x i32], align 4
+  call void @io_begin(ptr @n_u8_base)
+  store %struct.PbrtImage { i32 256, i32 1, i32 4, i32 0, i32 1, i32 1, ptr null, i64 1024 }, ptr %src, align 8
+  %pixels = getelementptr %struct.PbrtImage, ptr %src, i64 0, i32 6
+  store ptr %bytes, ptr %pixels, align 8
+  br label %fill
+fill:
+  %x = phi i32 [ 0, %entry ], [ %nx, %fill ]
+  %four = mul i32 %x, 16843009
+  %at = getelementptr i32, ptr %bytes, i32 %x
+  store i32 %four, ptr %at, align 4
+  %nx = add i32 %x, 1
+  %more = icmp ult i32 %nx, 256
+  br i1 %more, label %fill, label %linear
+linear:
+  %r = call i32 @lml_img_convert_format(ptr %src, i32 2, i32 0, ptr %lin)
+  %ok = icmp ne i32 %r, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %encode, label %done
+encode:
+  %q = call i32 @lml_img_convert_format(ptr %lin, i32 0, i32 1, ptr %ref)
+  call void @lml_img_free(ptr %lin)
+  %good = icmp ne i32 %q, 0
+  call void @io_check(i1 %good)
+  br i1 %good, label %build, label %done
+build:
+  %b = call i32 @pbrt_mipmap_init(ptr %m, ptr %src, i32 1, i32 2, float 8.0)
+  %built = icmp ne i32 %b, 0
+  call void @io_check(i1 %built)
+  br i1 %built, label %base, label %free_ref
+base:
+  %lp = getelementptr %struct.PbrtMIPMap, ptr %m, i64 0, i32 4
+  %l = load ptr, ptr %lp, align 8
+  %ap = getelementptr %struct.PbrtImage, ptr %l, i64 0, i32 6
+  %a = load ptr, ptr %ap, align 8
+  %rp = getelementptr %struct.PbrtImage, ptr %ref, i64 0, i32 6
+  %e = load ptr, ptr %rp, align 8
+  %owned = icmp ne ptr %a, %bytes
+  call void @io_check(i1 %owned)
+  br i1 %owned, label %compare, label %free_ref
+compare:
+  %i = phi i32 [ 0, %base ], [ %next, %compare ]
+  %pa = getelementptr i32, ptr %a, i32 %i
+  %pe = getelementptr i32, ptr %e, i32 %i
+  %actual = load i32, ptr %pa, align 1
+  %expect = load i32, ptr %pe, align 1
+  %match = icmp eq i32 %actual, %expect
+  call void @io_check(i1 %match)
+  %next = add i32 %i, 1
+  %again = icmp ult i32 %next, 256
+  br i1 %again, label %compare, label %free_map
+free_map:
+  call void @pbrt_mipmap_free(ptr %m)
+  br label %free_ref
+free_ref:
+  call void @lml_img_free(ptr %ref)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
 @n_u8_mip = private unnamed_addr constant [24 x i8] c"io/mipmap_u8_reductions\00", align 1
 
 ; The two left 2x2 blocks average half a code each. Rounding those
@@ -1004,6 +1077,7 @@ entry:
   call void @t_exr()
   call void @t_pfm_qoi_hdr()
   call void @t_mipmap()
+  call void @t_u8_base()
   call void @t_u8_mipmap()
   call void @t_ply()
   call void @t_io_mipmap_and_fs_regressions()

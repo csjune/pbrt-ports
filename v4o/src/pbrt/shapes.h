@@ -1065,7 +1065,16 @@ class Triangle {
                                                           TriangleIntersection ti,
                                                           Float time, Vector3f wo) {
         const int *v = &mesh->vertexIndices[3 * triIndex];
-        Point3f p0 = mesh->p[v[0]], p1 = mesh->p[v[1]], p2 = mesh->p[v[2]];
+        return InteractionFromVertices(mesh, triIndex, ti, time, wo, mesh->p[v[0]],
+                                       mesh->p[v[1]], mesh->p[v[2]]);
+    }
+
+    PBRT_CPU_GPU
+    static SurfaceInteraction InteractionFromVertices(const TriangleMesh *mesh, int triIndex,
+                                                       TriangleIntersection ti, Float time,
+                                                       Vector3f wo, Point3f p0, Point3f p1,
+                                                       Point3f p2) {
+        const int *v = &mesh->vertexIndices[3 * triIndex];
         // Compute triangle partial derivatives
         // Compute deltas and matrix determinant for triangle partial derivatives
         // Get triangle texture coordinates in _uv_ array

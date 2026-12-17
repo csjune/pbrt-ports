@@ -166,6 +166,13 @@ TriangleMesh::TriangleMesh(const Transform &renderFromObject, bool reverseOrient
     CHECK_LE(indices.size(), std::numeric_limits<int>::max());
 }
 
+void TriangleMesh::ReleasePositions() const {
+    if (p) {
+        point3BufferCache->ReleasePositions(p, nVertices);
+        p = nullptr;
+    }
+}
+
 std::string TriangleMesh::ToString() const {
     std::string np = "(nullptr)";
     return StringPrintf(

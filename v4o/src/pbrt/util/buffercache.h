@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_set>
@@ -39,9 +40,10 @@ class BufferCache {
         mutex[shardIndex].lock_shared();
         if (auto iter = cache[shardIndex].find(lookupBuffer);
             iter != cache[shardIndex].end()) {
+            iter->Retain();
             const T *ptr = iter->ptr;
             mutex[shardIndex].unlock_shared();
-            DCHECK(std::memcmp(buf.data(), iter->ptr, buf.size() * sizeof(T)) == 0);
+            DCHECK(std::memcmp(buf.data(), ptr, buf.size() * sizeof(T)) == 0);
             ++nBufferCacheHits;
             redundantBufferBytes += buf.size() * sizeof(T);
             return ptr;
@@ -56,11 +58,11 @@ class BufferCache {
         } else {
             std::copy(buf.begin(), buf.end(), ptr);
         }
-        bytesUsed += buf.size() * sizeof(T);
         mutex[shardIndex].lock();
         // Handle the case of another thread adding the buffer first
         if (auto iter = cache[shardIndex].find(lookupBuffer);
             iter != cache[shardIndex].end()) {
+            iter->Retain();
             const T *cachePtr = iter->ptr;
             mutex[shardIndex].unlock();
             alloc.deallocate_object(ptr, buf.size());
@@ -69,23 +71,51 @@ class BufferCache {
             return cachePtr;
         }
 
-        cache[shardIndex].insert(Buffer(ptr, buf.size(), lookupBuffer.hash));
+        cache[shardIndex].emplace(ptr, buf.size(), lookupBuffer.hash, alloc);
+        bytesUsed += buf.size() * sizeof(T);
         mutex[shardIndex].unlock();
         return ptr;
     }
 
     size_t BytesUsed() const { return bytesUsed; }
 
+    // Balance a position lookup after the last use by this mesh. Other triangle
+    // and bilinear-patch meshes can still own the same allocation. Never leave
+    // a freed key in the content-addressed cache, even during parallel BLAS builds.
+    void ReleasePositions(const Point3f *ptr, size_t count) {
+        static_assert(std::is_same_v<T, Point3f>);
+        Buffer key(ptr, count);
+        int shard = uint32_t(key.hash) >> (32 - logShards);
+        std::unique_lock lock(mutex[shard]);
+        auto iter = cache[shard].find(key);
+        CHECK(iter != cache[shard].end() && iter->ptr == ptr);
+        if (--iter->owners != 0)
+            return;
+        Allocator alloc = iter->alloc;
+        cache[shard].erase(iter);
+        bytesUsed -= count * sizeof(T);
+        lock.unlock();
+        alloc.deallocate_object(const_cast<T *>(ptr), count);
+    }
+
   private:
     // BufferCache::Buffer Definition
-    struct Buffer {
+    struct PositionOwners {
+        explicit PositionOwners(Allocator alloc) : alloc(alloc) {}
+        void Retain() const { owners.fetch_add(1, std::memory_order_relaxed); }
+        Allocator alloc;
+        mutable std::atomic<size_t> owners{1};
+    };
+    struct Permanent {
+        explicit Permanent(Allocator) {}
+        void Retain() const {}
+    };
+    using Owners = std::conditional_t<std::is_same_v<T, Point3f>, PositionOwners, Permanent>;
+    struct Buffer : Owners {
         // BufferCache::Buffer Public Methods
-        Buffer() = default;
-        Buffer(const T *ptr, size_t size) : ptr(ptr), size(size) {
-            hash = HashBuffer(ptr, size);
-        }
-        Buffer(const T *ptr, size_t size, size_t hash)
-            : ptr(ptr), size(size), hash(hash) {}
+        Buffer(const T *ptr, size_t size) : Buffer(ptr, size, HashBuffer(ptr, size), {}) {}
+        Buffer(const T *ptr, size_t size, size_t hash, Allocator alloc)
+            : Owners(alloc), ptr(ptr), size(size), hash(hash) {}
 
         bool operator==(const Buffer &b) const {
             return size == b.size && hash == b.hash &&

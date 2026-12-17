@@ -39,10 +39,13 @@ class TriangleMesh {
 
     static void Init(Allocator alloc);
 
+    // Render-only: safe once a CPU BVH has packed every reference to this mesh.
+    void ReleasePositions() const;
+
     // TriangleMesh Public Members
     int nTriangles, nVertices;
     const int *vertexIndices = nullptr;
-    const Point3f *p = nullptr;
+    mutable const Point3f *p = nullptr;
     const Normal3f *n = nullptr;
     const Vector3f *s = nullptr;
     const Point2f *uv = nullptr;

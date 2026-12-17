@@ -36,7 +36,7 @@ cmake -S v4o -B v4o/build -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++
 ninja -C v4o/build pbrt imgtool pbrt_test
 
-# Run full unit test suite (471 tests)
+# Run full unit test suite
 ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 ```
 
@@ -76,6 +76,15 @@ cmake -S v4o -B v4o/build-pgo-use -G Ninja -DCMAKE_BUILD_TYPE=Release \
 ninja -C v4o/build-pgo-use pbrt imgtool pbrt_test
 ctest --test-dir v4o/build-pgo-use -R pbrt_unit_test --output-on-failure
 ```
+
+## Optional render-time mesh compaction
+
+Use `--compact-meshes` to release redundant indexed positions after CPU MBVH8
+construction. Only complete, non-emissive triangle slabs in BVHs without
+fallback triangle references qualify. Shading reads the same FP32 positions
+from the winning opaque or alpha-tested lane. Shared buffers stay live until
+the last owner releases them. The option is off by default; GPU, scalar and
+double-precision builds retain indexed positions.
 
 ## Benchmarks
 

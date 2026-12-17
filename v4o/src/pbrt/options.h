@@ -42,6 +42,7 @@ struct PBRTOptions : BasicPBRTOptions {
     bool writePartialImages = false;
     bool recordPixelStatistics = false;
     bool printStatistics = false;
+    bool compactMeshes = false;
     pstd::optional<int> pixelSamples;
     pstd::optional<int> gpuDevice;
     bool quickRender = false;

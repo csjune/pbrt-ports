@@ -1634,6 +1634,10 @@ Primitive BasicScene::CreateAggregate(
     // Track temporary wrapper slabs so dead SimplePrimitive / alpha-only GeometricPrimitive /
     // non-area-light Triangle* / Curve* / CurveCommon* slabs can be freed immediately once
     // MBVH8 packs them into self-contained leaf arrays.
+    struct FreeableTriSlab {
+        Triangle *triangles;
+        const TriangleMesh *mesh;
+    };
     struct FreeableCurveSlab {
         Curve *curves;
         CurveCommon *commons;
@@ -1645,7 +1649,7 @@ Primitive BasicScene::CreateAggregate(
         std::vector<std::pair<SimplePrimitive *, size_t>> simpleCurveSlabs;
         std::vector<std::pair<SimplePrimitive *, size_t>> simpleOtherSlabs;
         std::vector<std::pair<GeometricPrimitive *, size_t>> alphaOnlyTriGeomSlabs;
-        std::vector<std::pair<Triangle *, size_t>> freeableTriSlabs;
+        std::vector<FreeableTriSlab> freeableTriSlabs;
         std::vector<FreeableCurveSlab> freeableCurveSlabs;
     };
 
@@ -1656,9 +1660,14 @@ Primitive BasicScene::CreateAggregate(
             for (const auto &s : slabs.simpleTriSlabs)
                 alloc.deallocate_object(s.first, s.second);
             std::vector<std::pair<SimplePrimitive *, size_t>>().swap(slabs.simpleTriSlabs);
-            for (const auto &ts : slabs.freeableTriSlabs)
-                alloc.deallocate_object(ts.first, ts.second);
-            std::vector<std::pair<Triangle *, size_t>>().swap(slabs.freeableTriSlabs);
+            // Only complete, non-emissive mesh slabs reach this point. The
+            // retained-triangle flag covers both simple and geometric fallbacks.
+            for (const auto &ts : slabs.freeableTriSlabs) {
+                if (Options->compactMeshes && !Options->useGPU)
+                    ts.mesh->ReleasePositions();
+                alloc.deallocate_object(ts.triangles, ts.mesh->nTriangles);
+            }
+            std::vector<FreeableTriSlab>().swap(slabs.freeableTriSlabs);
         }
         if (!bvh->RetainsAlphaOnlyTriangles()) {
             for (const auto &s : slabs.alphaOnlyTriGeomSlabs)
@@ -1798,12 +1807,13 @@ Primitive BasicScene::CreateAggregate(
                 if (shVec.front().Is<Triangle>() && shVec.back().Is<Triangle>()) {
                     const Triangle *t0 = shVec.front().Cast<Triangle>();
                     const Triangle *tN = shVec.back().Cast<Triangle>();
+                    const TriangleMesh *mesh = t0->GetMesh();
                     if (tN >= t0 && size_t(tN - t0) + 1 == n &&
-                        n == size_t(t0->GetMesh()->nTriangles)) {
+                        n == size_t(mesh->nTriangles)) {
                         isContiguousTris = true;
                         if (outSlabs && !areaLights && sh.lightIndex == -1) {
-                            outSlabs->freeableTriSlabs.emplace_back(
-                                const_cast<Triangle *>(t0), n);
+                            outSlabs->freeableTriSlabs.push_back(
+                                {const_cast<Triangle *>(t0), mesh});
                         }
                     }
                 } else if (sh.name == "curve" && shVec.front().Is<Curve>() &&

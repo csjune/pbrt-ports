@@ -2886,7 +2886,7 @@ static inline bool PassTriAlpha(const Tri8Verts &blk, const Tri8AlphaMeta &am, i
 
 [[gnu::noinline]] static bool IntersectTri8AlphaClosestFallback(
     const Tri8Verts &blk, const Tri8AlphaMeta &am, uint32_t fbMask, const Ray &ray,
-    float &tMax, TriangleIntersection &bestTi, const Tri8HitMeta *&bestAlphaMeta) {
+    float &tMax, TriangleIntersection &bestTi, int &bestLane) {
     bool hitAny = false;
     while (fbMask) {
         int lane = __builtin_ctz(fbMask);
@@ -2899,7 +2899,7 @@ static inline bool PassTriAlpha(const Tri8Verts &blk, const Tri8AlphaMeta &am, i
                 continue;
             tMax = ti->t;
             bestTi = *ti;
-            bestAlphaMeta = &am.hitMeta[lane];
+            bestLane = lane;
             hitAny = true;
         }
     }
@@ -2926,7 +2926,7 @@ static inline bool PassTriAlpha(const Tri8Verts &blk, const Tri8AlphaMeta &am, i
 PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaClosestHitTail(
     const Tri8Verts &blk, const Tri8AlphaMeta &am, uint32_t candMask, __m256 e0,
     __m256 e1, __m256 e2, const Ray &ray, const RayTriPrecomp &rp, float &tMax,
-    TriangleIntersection &bestTi, const Tri8HitMeta *&bestAlphaMeta) {
+    TriangleIntersection &bestTi, int &bestLane) {
     __m256 vZero = _mm256_setzero_ps();
     bool hitAny = false;
 
@@ -2937,7 +2937,7 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaClosestHitTail
     if (fbMask) [[unlikely]] {
         candMask &= ~fbMask;
         hitAny = IntersectTri8AlphaClosestFallback(blk, am, fbMask, ray, tMax, bestTi,
-                                                   bestAlphaMeta);
+                                                   bestLane);
         if (!candMask)
             return hitAny;
     }
@@ -3035,7 +3035,7 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaClosestHitTail
 
         tMax = t;
         bestTi = TriangleIntersection{b0, b1, b2, t};
-        bestAlphaMeta = &am.hitMeta[lane];
+        bestLane = lane;
         hitAny = true;
     }
     return hitAny;
@@ -3045,7 +3045,7 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaClosestHitTail
 PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectTri8AlphaClosest(
     const Tri8Verts &blk, const Tri8AlphaMeta &am, int count, const Ray &ray,
     const RayTriPrecomp &rp, float &tMax, TriangleIntersection &bestTi,
-    const Tri8HitMeta *&bestAlphaMeta) {
+    int &bestLane) {
     uint32_t validMask = (1u << count) - 1u;
     __m256 e0, e1, e2;
     ComputeTri8Edges(blk, rp, e0, e1, e2);
@@ -3060,7 +3060,7 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectTri8AlphaCl
         return false;
 
     return IntersectTri8AlphaClosestHitTail(blk, am, candMask, e0, e1, e2, ray, rp, tMax,
-                                            bestTi, bestAlphaMeta);
+                                            bestTi, bestLane);
 }
 
 PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaAnyHitTail(
@@ -4842,7 +4842,6 @@ struct MBVH8RawHit {
             float b0, b1, b2, t;
             int32_t blockIdx;
             int32_t lane;
-            const Tri8HitMeta *alphaMeta;
         } tri;
 #ifndef PBRT_CONSERVATIVE_FP
         struct {
@@ -4902,6 +4901,18 @@ static inline void StoreHotCurveRawHit(MBVH8RawHit &hit, const BVHAggregate *own
 }
 #endif
 
+// Use the original, unquantized positions of the winning lane. The indexed
+// mesh still supplies the UVs, normals, tangents and face index.
+static inline SurfaceInteraction MaterializeTriangle(const TriangleMesh *mesh,
+        int index, TriangleIntersection ti, const Ray &ray, const Tri8Verts &blk, int lane) {
+    if (mesh->p)
+        return Triangle::InteractionFromIntersection(mesh, index, ti, ray.time, -ray.d);
+    Point3f p0(blk.p0[0][lane], blk.p0[1][lane], blk.p0[2][lane]);
+    Point3f p1(blk.p1[0][lane], blk.p1[1][lane], blk.p1[2][lane]);
+    Point3f p2(blk.p2[0][lane], blk.p2[1][lane], blk.p2[2][lane]);
+    return Triangle::InteractionFromVertices(mesh, index, ti, ray.time, -ray.d, p0, p1, p2);
+}
+
 [[gnu::noinline]] pstd::optional<ShapeIntersection> BVHAggregate::materializeMBVH8Hit(
     const Ray &topRay, const MBVH8RawHit &hit,
     pstd::optional<ShapeIntersection> &genericSi) {
@@ -4924,16 +4935,18 @@ static inline void StoreHotCurveRawHit(MBVH8RawHit &hit, const BVHAggregate *own
         if (!owner->tri8Groups.empty()) {
             uint32_t packed = owner->tri8TriIndices[metaIdx];
             const Tri8Group &g = owner->tri8Groups[packed >> 28];
-            SurfaceInteraction intr = Triangle::InteractionFromIntersection(
-                g.mesh, int(packed & 0x0FFFFFFFu), ti, localRay.time, -localRay.d);
+            SurfaceInteraction intr = MaterializeTriangle(
+                g.mesh, int(packed & 0x0FFFFFFFu), ti, localRay,
+                owner->tri8Verts[hit.u.tri.blockIdx], hit.u.tri.lane);
             intr.SetIntersectionProperties(g.material, nullptr, nullptr, localRay.medium);
             si = ShapeIntersection{intr, ti.t};
         } else {
             const Tri8HitMeta &meta = owner->tri8HitMeta[metaIdx];
             const TriangleMesh *mesh =
                 Triangle::GetMeshByIndex(int(meta.meshIndexAndFlags & 0x7FFFFFFFu));
-            SurfaceInteraction intr = Triangle::InteractionFromIntersection(
-                mesh, meta.triIndex, ti, localRay.time, -localRay.d);
+            SurfaceInteraction intr = MaterializeTriangle(
+                mesh, meta.triIndex, ti, localRay,
+                owner->tri8Verts[hit.u.tri.blockIdx], hit.u.tri.lane);
             if (meta.meshIndexAndFlags & 0x80000000u) [[unlikely]] {
                 const GeometricPrimitive *gp = meta.GetExtraGP();
                 intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
@@ -4947,11 +4960,13 @@ static inline void StoreHotCurveRawHit(MBVH8RawHit &hit, const BVHAggregate *own
         }
     } else if (hit.kind == MBVH8_HIT_TRI_ALPHA) {
         TriangleIntersection ti{hit.u.tri.b0, hit.u.tri.b1, hit.u.tri.b2, hit.u.tri.t};
-        const Tri8HitMeta &meta = *hit.u.tri.alphaMeta;
+        const Tri8HitMeta &meta =
+            owner->tri8AlphaMeta[hit.u.tri.blockIdx].hitMeta[hit.u.tri.lane];
         const TriangleMesh *mesh =
             Triangle::GetMeshByIndex(int(meta.meshIndexAndFlags & 0x7FFFFFFFu));
-        SurfaceInteraction intr = Triangle::InteractionFromIntersection(
-            mesh, meta.triIndex, ti, localRay.time, -localRay.d);
+        SurfaceInteraction intr = MaterializeTriangle(
+            mesh, meta.triIndex, ti, localRay,
+            owner->tri8AlphaVerts[hit.u.tri.blockIdx], hit.u.tri.lane);
         if (meta.meshIndexAndFlags & 0x80000000u) [[unlikely]] {
             const GeometricPrimitive *gp = meta.GetExtraGP();
             intr.SetIntersectionProperties(gp->GetMaterial(), gp->GetAreaLight(),
@@ -5088,10 +5103,10 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH
         for (int b = 0; b < ml.numBlocks; ++b) {
             int cnt = (b + 1 == ml.numBlocks) ? int(ml.lastBlockCount) : 8;
             TriangleIntersection ti;
-            const Tri8HitMeta *alphaMeta = nullptr;
+            int alphaLane = -1;
             if (IntersectTri8AlphaClosest(tri8AlphaVerts[ml.firstBlock + b],
                                           tri8AlphaMeta[ml.firstBlock + b], cnt, ray,
-                                          triPrecomp, curTMax, ti, alphaMeta)) {
+                                          triPrecomp, curTMax, ti, alphaLane)) {
                 hit.owner = this;
                 hit.t = curTMax;
                 hit.kind = MBVH8_HIT_TRI_ALPHA;
@@ -5100,7 +5115,8 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH
                 hit.u.tri.b1 = ti.b1;
                 hit.u.tri.b2 = ti.b2;
                 hit.u.tri.t = ti.t;
-                hit.u.tri.alphaMeta = alphaMeta;
+                hit.u.tri.blockIdx = ml.firstBlock + b;
+                hit.u.tri.lane = alphaLane;
                 hitAny = true;
             }
         }
@@ -5427,10 +5443,10 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8LeafOnlyRoo
                             hit.u.tri.lane = hitLane;
                         }
                     } else {
-                        const Tri8HitMeta *alphaMeta = nullptr;
+                        int alphaLane = -1;
                         if (IntersectTri8AlphaClosestHitTail(
                                 blk, self->tri8AlphaMeta[cIdx], candMask, e0, e1, e2, ray,
-                                triPrecomp, curTMax, ti, alphaMeta)) {
+                                triPrecomp, curTMax, ti, alphaLane)) {
                             hit.owner = self;
                             hit.t = curTMax;
                             hit.kind = MBVH8_HIT_TRI_ALPHA;
@@ -5439,7 +5455,8 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8LeafOnlyRoo
                             hit.u.tri.b1 = ti.b1;
                             hit.u.tri.b2 = ti.b2;
                             hit.u.tri.t = ti.t;
-                            hit.u.tri.alphaMeta = alphaMeta;
+                            hit.u.tri.blockIdx = cIdx;
+                            hit.u.tri.lane = alphaLane;
                         }
                     }
                 }
@@ -5801,11 +5818,11 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
                             hit.u.tri.lane = lane;
                         }
                     } else {
-                        const Tri8HitMeta *alphaMeta = nullptr;
+                        int alphaLane = -1;
                         if (IntersectTri8AlphaClosestHitTail(blk, tri8AlphaMeta[curIdx],
                                                              candMask, e0, e1, e2, ray,
                                                              triPrecomp, curTMax, ti,
-                                                             alphaMeta)) {
+                                                             alphaLane)) {
                             hit.owner = this;
                             hit.t = curTMax;
                             hit.kind = MBVH8_HIT_TRI_ALPHA;
@@ -5814,7 +5831,8 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
                             hit.u.tri.b1 = ti.b1;
                             hit.u.tri.b2 = ti.b2;
                             hit.u.tri.t = ti.t;
-                            hit.u.tri.alphaMeta = alphaMeta;
+                            hit.u.tri.blockIdx = curIdx;
+                            hit.u.tri.lane = alphaLane;
                         }
                     }
                 }

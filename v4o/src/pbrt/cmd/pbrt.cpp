@@ -41,6 +41,7 @@ Rendering options:
                                 and come from error message text.)
   --disable-image-textures      Always return the average value of image textures.
   --disable-pixel-jitter        Always sample pixels at their centers.
+  --compact-meshes              Drop redundant CPU BVH triangle positions.
   --disable-texture-filtering   Point-sample all textures.
   --disable-wavelength-jitter   Always sample the same %d wavelengths of light.
   --displacement-edge-scale <s> Scale target triangle edge length by given value.
@@ -166,6 +167,7 @@ int main(int argc, char *argv[]) {
                      &options.disableImageTextures, onError) ||
             ParseArg(&iter, args.end(), "disable-pixel-jitter",
                      &options.disablePixelJitter, onError) ||
+            ParseArg(&iter, args.end(), "compact-meshes", &options.compactMeshes, onError) ||
             ParseArg(&iter, args.end(), "disable-texture-filtering",
                      &options.disableTextureFiltering, onError) ||
             ParseArg(&iter, args.end(), "disable-wavelength-jitter",

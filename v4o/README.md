@@ -36,7 +36,7 @@ cmake -S v4o -B v4o/build -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++
 ninja -C v4o/build pbrt imgtool pbrt_test
 
-# Run full unit test suite (470 tests)
+# Run full unit test suite (471 tests)
 ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 ```
 

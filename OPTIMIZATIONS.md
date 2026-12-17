@@ -2,7 +2,7 @@
 
 Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `c/`, `ll/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
 
-**Scope:** CPU implementations through `365d20b`. The [follow-up experiments](#follow-up-experiments) are separate from the `90b7a5d` benchmark. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
+**Scope:** CPU implementations through `4380d4c`. The [follow-up experiments](#follow-up-experiments) are separate from the `90b7a5d` benchmark. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
 
 **Legend:** `✅` Implemented · `⚠️` Partial / alternative implementation · `❌` Not implemented · `➖` Not applicable
 
@@ -294,6 +294,16 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 - **MIPMap generation.** The [C pyramid builder](c/src/core/texture.c) and [LL U8 path](ll/lib/io/image.ll) use unquantized linear FP32 reductions, trading temporary memory for correct coarse levels. Feeding rounded U8 or Half results back into the next reduction changes the average. [LL rounding and alpha tests](ll/tests/test_io.ll), [C pyramid tests](c/tests/test_tex_film.c) and [deep texture tests](c/tests/test_path.c) cover both filtering and its eligibility checks.
 - **Volumes.** The [LLVM distance sampler](ll/lib/math/sampling.ll) accepts uniforms through `OneMinusEpsilon` (`1 − 2⁻²⁴`), not `0.9999`. This preserves the exponential tail in VolPath, Wavefront and specialized NanoVDB tracking. `c/` and `ll/` use double precision for the normalized Planck calculation before returning FP32 spectra.
 
+### LL image accuracy
+
+The [image recheck](README.md#ll-accuracy-recheck) combines these fixes. It is not an isolated timing comparison.
+
+- **Texture footprints.** The [LL lookup](ll/lib/io/image.ll) measures the largest normalized UV derivative against the longer side of the mip pyramid for point, bilinear and trilinear filtering. Trilinear filtering stays on level zero below LOD 1. Using the short side for one axis selected overly detailed levels on rectangular leaf textures in `landscape`. EWA still receives the full Jacobian. [Rectangular texture tests](ll/tests/test_io.ll) cover RGB and scalar lookups.
+- **Image lights.** [Spectral reconstruction](ll/lib/core/lights.ll) uses the source gamut and illuminant, including ACES2065-1 with D60, rather than converting the RGB values to sRGB first. The [environment tests](ll/tests/test_parity_fixes.ll) cover direct and packed samples.
+- **Bilinear patches.** The `sportscar` floor exposed self-intersections. Both [direct and BVH intersections](ll/lib/core/shapes_ext.ll) use the original ray direction and the four corners for the near-hit bound. [Tests](ll/tests/test_phase6.ll) check that rejecting a root within that bound does not discard a valid second root.
+- **Vertex normals.** The [loader](ll/lib/scene/parser.ll) preserves the length of each inverse-transpose normal. Normalizing before interpolation changed reflection directions on `sanmiguel` glass. The [geometry tests](ll/tests/test_parity_fixes.ll) include unequal lengths and identity and nonuniform transforms.
+- **Specular differentials.** [Path](ll/lib/integrators/path.ll) and [VolPath](ll/lib/integrators/volpath.ll) carry auxiliary camera rays through null interfaces and chains of specular triangle reflections and transmissions, even when the glass itself has no texture. Triangle normal derivatives also contribute to bump mapping. Non-triangle specular hits, scattering and invalid differentials end propagation; subsequent textured hits use the camera approximation when available. [Tests](ll/tests/test_core.ll) check the projected footprint and outgoing ray directions.
+
 ## Measurement scope
 
 The following **C-only** A/B isolates `28bfa5e` against `27d8eda`, before the later precision changes. Times are median render seconds from three alternating runs per binary at 16 threads. Decoded pixels matched the baseline in these comparisons.
@@ -350,6 +360,8 @@ Setup RSS is one `/proc` reading at the scene-ready message at 1 spp. Peak is th
 
 The first three scenes matched in every run. Independent `kroken` runs differed even with compaction **off**. To isolate the change, a paired test rendered the same BVH at 1500×1500, 4 spp, released eligible positions, reset the film and rendered again. All 2,250,000 RGB pixels matched.
 
+**Repeatability follow-up.** The original variation was independent of compaction. C now sums vertex normals in face order (`a378758`), uses the same refinement order for large displaced meshes on one or many workers (`1942ff0`), and fixes the BVH partition and emission boundaries independently of worker count (`feaf768`). See the [PLY](c/tests/test_codec_geo.c) and [BVH](c/tests/test_geo_bvh.c) regressions. Separate `kroken` runs at 1 spp, seed 0, matched on all 2,250,000 RGB pixels at 1, 8 and 16 threads.
+
 ## Profile-guided builds
 
 Native PGO and BOLT are **not defaults**. See [C and LL instructions](tools/README.md) and the [C++ CMake example](v4o/README.md#optional-pgo-build-example-clang). Training used 256×256 crops of `ganesha`, `explosion` and `sportscar` at 4 spp, 8 threads. Evaluation used full frames of **different** scenes: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), with the timing protocol above.
@@ -367,7 +379,7 @@ C PGO uses the renderer's actual object order, not sorted filenames. The C and L
 
 `725eb22` keeps the [importance kernel](v4o/src/pbrt/lightsamplers.h) out of line so sampling and PMF evaluation cannot independently contract different operations. The [tests](v4o/src/pbrt/lightsamplers_test.cpp) now require exact probability agreement. All 470 tests passed with and without PGO, under both FP settings. This does not guarantee identical renders: in 176×176 crops at 8 spp, seed 31, default-FP PGO still differed on `bunny-cloud`, `head` and `villa` at one thread. With `PBRT_CONSERVATIVE_FP=ON` in both builds, those three matched at both one and eight threads. `bmw-m6` still varied: at one thread, 81 pixels differed between ordinary repeats and 75 between PGO and the first ordinary render. At eight threads those counts were 76 and 87.
 
-**Follow-up.** `408d38f` replaced the process-specific material addresses in the mix sampler with an ordered pair of scene-name hashes. Both PGO modes now enable conservative FP, and Clang tracks changes to the merged profile even when its filename is unchanged. With a new training run, all 471 tests passed and the same four crops matched the repeated conservative non-PGO renders at both one and eight threads, including `bmw-m6`. This comparison is not against the default FP build.
+**Follow-up.** `408d38f` replaced the process-specific material addresses in the mix sampler with an [ordered pair of scene-name hashes](v4o/src/pbrt/bsdfs_test.cpp). The `bmw-m6` crop then matched across three one-thread and two 16-thread runs. As of `452642e`, both PGO modes enable conservative FP, and Clang tracks changes to the merged profile even when its filename is unchanged. With a new training run, all 471 tests passed and the same four crops matched the repeated conservative non-PGO renders at both one and eight threads, including `bmw-m6`. This comparison is not against the default FP build.
 
 ## Primary-ray packets
 

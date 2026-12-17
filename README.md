@@ -51,7 +51,7 @@ lml build
 
 Revision `90b7a5d`, upstream `5345b61`, [pbrt-v4-scenes at `30cf4a0`](https://github.com/mmp/pbrt-v4-scenes/tree/30cf4a0). Linux x86-64, i9-12900K, `performance` mode, 16 CPU threads. Each scene/engine pair had a 1-spp warmup followed by three runs at the listed spp (285 timed renders). The results include the bilinear PLY and linear-light mipmap fixes.
 
-For changes **after** this baseline, see the [optimization matrix and targeted comparisons](OPTIMIZATIONS.md#follow-up-experiments). The results below do not include the faster LL texture setup, C SIMD exponential, optional mesh compaction or native profile-guided builds.
+For changes **after** this baseline, see the [LL accuracy recheck](#ll-accuracy-recheck) and [targeted optimization comparisons](OPTIMIZATIONS.md#follow-up-experiments). The original timing tables do not include the later accuracy fixes, faster LL texture setup, C SIMD exponential, optional mesh compaction or native profile-guided builds.
 
 ### Binary Size & Dependencies
 
@@ -140,10 +140,31 @@ A separate set of 270 renders used 96×96 pixel bounds, 16 and 256 spp, and seed
 | `c` | 0.11589 → 0.04053 | 0.27056 → 0.06622 | 0.17511 → 0.09106 |
 | `ll` | 0.13066 → 0.04493 | 0.29298 → 0.07331 | 0.18813 → 0.09869 |
 
-Mean RMSE decreased on all nine crops for all four ports. This does **not** establish unbiased convergence. At 256 spp, `ll` still showed mean relative luminance differences of −1.41% on `sportscar` and +11.41% on a dark region of `sanmiguel` (average of three per-seed percentages, using linear RGB weights 0.2126, 0.7152, 0.0722). Both differences were also present in the pre-update LL binary at seed 11. These local figures are not full-frame estimates.
+Mean RMSE decreased on all nine crops for all four ports. This does **not** establish unbiased convergence. At `90b7a5d` and 256 spp, `ll` showed mean relative luminance differences of −1.41% on `sportscar` and +11.41% on a dark region of `sanmiguel` (average of three per-seed percentages, using linear RGB weights 0.2126, 0.7152, 0.0722). Both differences were also present in the pre-update LL binary at seed 11. These local figures are not full-frame estimates.
 
 Crop centers `(x,y)`, with bounds `[x−48,x+48) × [y−48,y+48)`:
 `sportscar` (960,590), `ganesha` (720,720), `explosion` (650,900), `hair` (512,512), `bunny-cloud` (960,540), `disney-cloud` (640,360), `head` (480,297), `sssdragon` (683,512), `sanmiguel` (362,596).
+
+### LL accuracy recheck
+
+After the [LL filtering, lighting and geometry fixes](OPTIMIZATIONS.md#ll-image-accuracy), we rerendered three full frames at `4380d4c` using the original settings and `v4` references. This is an image comparison, not a new timing run. The columns show `90b7a5d` → `4380d4c`. All three images were finite.
+
+| Full frame | SPP | Mean RGB Δ (%) | MAE | FLIP |
+|---|---:|---:|---:|---:|
+| `landscape` | 2 | +3.130 → −0.027 | 0.0188 → 0.0090 | 0.0961 → 0.0581 |
+| `sportscar` | 32 | −1.314 → +0.028 | 0.0237 → 0.0181 | 0.0748 → 0.0472 |
+| `sanmiguel` | 16 | −0.022 → +0.157 | 0.0300 → 0.0252 | 0.0865 → 0.0801 |
+
+On `sanmiguel`, MAE and FLIP improved even though the absolute difference in whole-image means grew. The dark crop below measures **luminance**, not the full-frame RGB average.
+
+All 54 LL rerenders of the [nine crops](#higher-spp-spot-checks) were finite. Across the 27 scene/seed pairs at each sample count, mean RGB RMSE fell from 0.29205 at 16 spp to 0.07208 at 256 spp. Each crop's three-seed mean RMSE decreased with increasing spp.
+
+| 96×96 crop, 256 spp | Mean luminance Δ (%) | RGB RMSE | FLIP |
+|---|---:|---:|---:|
+| `sportscar` | −1.414 → +0.024 | 0.00834 → 0.00734 | 0.02337 → 0.01320 |
+| `sanmiguel` | +11.413 → +0.629 | 0.01753 → 0.00753 | 0.01859 → 0.01002 |
+
+**Residual difference.** At 2048 spp on the same dark `sanmiguel` crop (seeds 11, 31, 53, 73, 97), mean luminance at `4380d4c` was **+0.771%** relative to `v4` (per-seed range +0.092% to +1.876%). Before adding triangle normal derivatives and specular ray differentials, the intermediate build `da33347` measured −1.656% at the same settings. Mean RGB RMSE decreased from 0.00303 to 0.00264. The five positive differences warrant further investigation; these samples do not establish unbiased convergence.
 
 ## License
 

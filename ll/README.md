@@ -22,13 +22,13 @@ Every executable links directly against raw Linux syscalls (`_start` + `clone`/`
 
 ## Zero-CRT Binaries (7 Executables)
 
-Sizes below are for the unprofiled native build at `8599671` on an i9-12900K (LLVM 23.1.7). They vary with CPU and toolchain.
+Sizes below are for the unprofiled native build at `4380d4c` on an i9-12900K (LLVM 23.1.7). They vary with CPU and toolchain.
 
 All 7 binaries build with LLVM/Clang 23 `-O3 -flto` (`-mcpu=native`) and pass `llvm-readobj --needed-libs` with **`NeededLibraries: []`**:
 
 | Binary | Size | `NeededLibraries` | Description |
 |---|---:|---|---|
-| `build/pbrt` | 43.49 MB (43,493,128 B) | `[]` | Main renderer (includes 39.5 MB embedded 4-gamut RGB2Spec + Sobol/PMJ02BN/BlueNoise/CIE tables) |
+| `build/pbrt` | 43.50 MB (43,502,040 B) | `[]` | Main renderer (includes 39.5 MB embedded 4-gamut RGB2Spec + Sobol/PMJ02BN/BlueNoise/CIE tables) |
 | `apps/imgtool/build/imgtool` | 704 KB (704,136 B) | `[]` | Image inspection, conversion, diff (`MAE`/`MSE`/`MRSE`/`FLIP` w/ 2-pass AVX2), parallel EXR (incl. PIZ/PXR24/DWAA/DWAB/tiled/multipart), sky models, `assemble`/`splitn`/`noisybit` |
 | `apps/plytool/build/plytool` | 206 KB (206,336 B) | `[]` | PLY mesh inspection and processing (`info`, `cat`, `displace`, `split`) with full `pbrt/io` + `lml-ext/img` support |
 | `apps/pspec/build/pspec` | 4.26 MB (4,258,304 B) | `[]` | 2D Fourier power spectrum analyzer for sample point sets (`halton`, `sobol`, `pmj02bn`, `stratified`, `lhs`, etc.) |
@@ -45,7 +45,7 @@ Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml
 python3 tools/gen_tables.py
 ./tools/gen_rgb2spec.sh
 
-# 2. Main renderer & library (116 unit/E2E tests)
+# 2. Main renderer & library (121 unit/E2E tests)
 lml lint
 lml test
 lml build
@@ -61,7 +61,8 @@ done
 
 - [Optional LLVM profile builds](../tools/README.md) (PGO or BOLT, separate from `lml build`)
 - **ABI & Internal Layout**: [docs/ABI.md](docs/ABI.md)
-- **5-Way Benchmarks**: See the [root README](../README.md#5-way-benchmark).
+- [5-way benchmark](../README.md#5-way-benchmark) and [LL accuracy recheck](../README.md#ll-accuracy-recheck)
+- [Texture filtering, shading normals and specular differentials](../OPTIMIZATIONS.md#ll-image-accuracy)
 
 ## License
 

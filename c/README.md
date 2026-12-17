@@ -21,15 +21,15 @@ Every executable starts from a custom x86-64 `_start` trampoline and talks direc
 
 ## Zero-CRT Binaries (7 Executables)
 
-Sizes below are for the unprofiled native build at `365d20b` on an i9-12900K (LLVM 23.1.7). They vary with CPU and toolchain.
+Sizes below are for the unprofiled native build at `feaf768` on an i9-12900K (LLVM 23.1.7). They vary with CPU and toolchain.
 
 All 7 binaries build cleanly with zero warnings (`Clang 23 -std=c23 -O3 -flto=thin -march=native`) and pass `llvm-readobj --needed-libs` with **`NeededLibraries: []`**:
 
 | Binary | Size | `NeededLibraries` | Description |
 |---|---:|---|---|
-| `build/pbrt` | 44.08 MB (44,078,464 B) | `[]` | Main renderer (includes ~39.5 MB `#embed` RGB2Spec + Sobol/PMJ02BN/BlueNoise/CIE/BSSRDF tables) |
+| `build/pbrt` | 44.08 MB (44,077,152 B) | `[]` | Main renderer (includes ~39.5 MB `#embed` RGB2Spec + Sobol/PMJ02BN/BlueNoise/CIE/BSSRDF tables) |
 | `build/imgtool` | 787 KB (787,072 B) | `[]` | Image inspection, conversion, diff (`MAE`/`MSE`/`MRSE`/`RMSE`/`FLIP`), EXR/PNG/PFM/QOI/HDR, sky models, `assemble`/`average`/`bloom`/`falsecolor`/`pad`/`splitn`/`whitebalance`/`noisybit` |
-| `build/plytool` | 270 KB (270,296 B) | `[]` | PLY mesh inspection & processing (`info`, `cat`, `displace`, `split`) |
+| `build/plytool` | 269 KB (268,856 B) | `[]` | PLY mesh inspection & processing (`info`, `cat`, `displace`, `split`) |
 | `build/pspec` | 4.55 MB (4,549,040 B) | `[]` | 2D Fourier power spectrum analyzer for sample point sets |
 | `build/nanovdb2pbrt` | 63 KB (63,104 B) | `[]` | NanoVDB `.nvdb` to `.pbrt` medium converter |
 | `build/rgb2spec_opt` | 47 KB (46,976 B) | `[]` | Jakob-Hanika 64³ RGB-to-spectrum 3D table optimizer |
@@ -75,7 +75,8 @@ queries are no longer valid. Standalone BVH builds never free caller data.
 
 ## Verification & Parity
 
-- **15 Zero-CRT unit test suites** (all 22 app + test binaries verified `NeededLibraries: []`, 0 compiler warnings under both `-march=native` and portable `BUILD_NATIVE=0`).
+- **141 tests in 15 Zero-CRT suites** (all 22 app + test binaries verified `NeededLibraries: []`, 0 compiler warnings under both `-march=native` and portable `BUILD_NATIVE=0`).
+- **Repeatability:** on `kroken` (1500×1500, 1 spp, seed 0), the decoded RGB values matched across independent runs with 1, 8 and 16 threads. See [mesh and BVH ordering](../OPTIMIZATIONS.md#c-mesh-compaction).
 - **19-scene CPU comparison** at `90b7a5d`: the largest absolute shift in mean RGB versus `v4` was 0.213% (`pavilion-night`), with no non-finite pixels. See [full-frame results](../README.md#full-frame-image-differences) and [follow-up experiments](../OPTIMIZATIONS.md#follow-up-experiments). This is not a bound on individual pixel errors.
 - **8/8 `--wavefront` parity**: `bmw-m6`, `bunny-cloud`, `explosion`, `sssdragon`, `sanmiguel`, `bistro`, `pavilion-day`, and `zero-day` all match `pbrt-v4` within **`±0.13%`** (`0 NaN`, `0 Inf`).
 

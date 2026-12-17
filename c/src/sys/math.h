@@ -85,55 +85,10 @@ f32  c_ldexpf(f32 x, i32 exp);
 PBRT_INLINE f32 c_safe_acosf(f32 x) { return c_acosf(f32_clamp(x, -1.0f, 1.0f)); }
 PBRT_INLINE f32 c_safe_asinf(f32 x) { return c_asinf(f32_clamp(x, -1.0f, 1.0f)); }
 
-// Fast inline approximations for hot rendering loops (matching pbrt-v4 FastExp / fast sincos / fast log)
-PBRT_INLINE f32 c_fast_expf(f32 x) {
-    if (x < -88.0f) return 0.0f;
-    if (x > 88.0f)  return PBRT_INF;
-    f32 xp = x * 1.44269504088896341f;
-    f32 fxp = c_floorf(xp);
-    f32 f = xp - fxp;
-    f32 two_to_f = c_fmaf(c_fmaf(c_fmaf(c_fmaf(0.0096181291f, f, 0.0555041086f), f,
-                                        0.240226507f), f, 0.693147182f), f, 1.0f);
-    i32 k = (i32)fxp;
-    if (k < -126) {
-        // Subnormal scale via two multiplies
-        f32 s1 = u32_to_f32((u32)(k + 64 + 127) << 23);
-        f32 s2 = u32_to_f32((u32)(-64 + 127) << 23);
-        return two_to_f * s1 * s2;
-    }
-    f32 scale = u32_to_f32((u32)(k + 127) << 23);
-    return two_to_f * scale;
-}
-
-PBRT_INLINE f32x4 c_fast_exp4f(f32x4 x) {
-    // True 4-wide branchless SIMD fast exp (exact zero below -87.33, +inf above 88.72)
-    f32x4 vmin  = { -87.33654475f, -87.33654475f, -87.33654475f, -87.33654475f };
-    f32x4 vmax  = {  88.72283905f,  88.72283905f,  88.72283905f,  88.72283905f };
-    f32x4 vzero = { 0.0f, 0.0f, 0.0f, 0.0f };
-    f32x4 vinf  = { PBRT_INF, PBRT_INF, PBRT_INF, PBRT_INF };
-    i32x4 under = (x < vmin);
-    i32x4 over  = (x > vmax);
-    f32x4 xc    = under ? vmin : (over ? vmax : x);
-    f32x4 xp    = xc * 1.44269504088896341f;
-    f32x4 fxp   = __builtin_elementwise_floor(xp);
-    f32x4 f     = xp - fxp;
-    f32x4 c4    = { 0.0096181291f, 0.0096181291f, 0.0096181291f, 0.0096181291f };
-    f32x4 c3    = { 0.0555041086f, 0.0555041086f, 0.0555041086f, 0.0555041086f };
-    f32x4 c2    = { 0.240226507f,  0.240226507f,  0.240226507f,  0.240226507f  };
-    f32x4 c1    = { 0.693147182f,  0.693147182f,  0.693147182f,  0.693147182f  };
-    f32x4 c0    = { 1.0f, 1.0f, 1.0f, 1.0f };
-    f32x4 two_f = __builtin_elementwise_fma(
-        __builtin_elementwise_fma(
-            __builtin_elementwise_fma(
-                __builtin_elementwise_fma(c4, f, c3), f, c2), f, c1), f, c0);
-    i32x4 k     = __builtin_convertvector(fxp, i32x4);
-    i32x4 bits  = (k + 127) << 23;
-    f32x4 scale;
-    __builtin_memcpy(&scale, &bits, sizeof(scale));
-    f32x4 res   = two_f * scale;
-    res = under ? vzero : res;
-    res = over  ? vinf  : res;
-    return res;
+// Use the same range reduction, precision and subnormal handling as c_expf.
+// The old floor-based polynomial jumped by ~7.5e-4 immediately below zero.
+PBRT_INLINE f32x4 c_exp4f(f32x4 x) {
+    return (f32x4){ c_expf(x[0]), c_expf(x[1]), c_expf(x[2]), c_expf(x[3]) };
 }
 
 // True 4-wide branchless SIMD logf for positive normal f32x4 (< 1 ULP, zero branches)

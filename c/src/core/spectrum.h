@@ -87,13 +87,7 @@ PBRT_INLINE SampledSpectrum spec_safe_div(SampledSpectrum a, SampledSpectrum b) 
 }
 
 PBRT_INLINE SampledSpectrum spec_exp(SampledSpectrum s) {
-    return (SampledSpectrum){
-        c_expf(s[0]), c_expf(s[1]), c_expf(s[2]), c_expf(s[3])
-    };
-}
-
-PBRT_INLINE SampledSpectrum spec_fast_exp(SampledSpectrum s) {
-    return c_fast_exp4f(s);
+    return c_exp4f(s);
 }
 
 PBRT_INLINE SampledSpectrum spec_sqrt(SampledSpectrum s) {

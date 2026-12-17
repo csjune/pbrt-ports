@@ -760,6 +760,16 @@ static void test_bssrdf_profile_stencil(void) {
     }
 }
 
+static void test_hair_low_absorption(void) {
+    PbrtBxDF hair = pbrt_bxdf_hair(0, 1.55f, spec_splat(0.00005f), .3f, .3f, 0);
+    Vec3f wo = vec3(0, .6f, .8f), wi = vec3(0, -.6f, -.8f);
+    SampledSpectrum f = pbrt_bxdf_f(&hair, wo, wi, PBRT_TRANSPORT_RADIANCE);
+    f32 pdf = pbrt_bxdf_pdf(&hair, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    // pbrt-v4 reference; its longitudinal lobe uses FastExp rather than exp.
+    EXPECT_NEAR_F32(f[0], 6.65904331f, 0.001f);
+    EXPECT_NEAR_F32(pdf, 5.32776833f, 0.001f);
+}
+
 static void test_bssrdf_skin1_and_sample_sp(void) {
     const SubsurfacePreset *skin1 = pbrt_find_subsurface_preset("Skin1");
     EXPECT_TRUE(skin1 != nullptr);
@@ -851,6 +861,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(spectrum_and_nikon_d850);
     TEST_RUN(dielectric_bk7_and_regularize);
     TEST_RUN(coated_diffuse_551_mis);
+    TEST_RUN(hair_low_absorption);
     TEST_RUN(hair_white_furnace);
     TEST_RUN(pl2d_specializations);
     TEST_RUN(blackbody_cache);

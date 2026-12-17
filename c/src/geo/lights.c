@@ -1588,15 +1588,9 @@ typedef struct LightSiblingPair {
 } LightSiblingPair;
 
 PBRT_INLINE LightPair clb_inv_length(LightPair d2) {
-    f32x4 raw = { d2[0], d2[1], 1, 1 };
-    f32x4 safe = (raw > 1e-30f) ? raw : (f32x4)1e-30f;
-#ifdef __SSE__
-    f32x4 r = __builtin_ia32_rsqrtps(safe);
-    r = r * (1.5f - 0.5f * safe * r * r);
-#else
-    f32x4 r = 1.0f / __builtin_elementwise_sqrt(safe);
-#endif
-    return d2 > 0.0f ? r.xy : (LightPair)0.0f;
+    LightPair safe = d2 > 0.0f ? d2 : (LightPair)1.0f;
+    LightPair r = 1.0f / __builtin_elementwise_sqrt(safe);
+    return d2 > 0.0f ? r : (LightPair)0.0f;
 }
 
 static void clb_prepare_siblings(PbrtLightSampler *ls, i32 n_pairs) {

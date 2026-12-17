@@ -93,9 +93,11 @@ PBRT_INLINE void compute_si_diffs(const PbrtScene *scene, SurfaceInteraction *si
 }
 
 /* Pre-analysis helpers: determine which materials need ray differentials (bit 0) or can
- * propagate specular ray differentials to subsequent hits (bit 1). */
+ * propagate specular ray differentials to subsequent hits (bit 1). The depth
+ * limit bounds analysis cost only; unknown subtrees need conservative flags. */
 static bool path_float_tex_needs_diffs(const PbrtTextureStore *ts, i32 id, i32 depth) {
-    if (!ts || id < 0 || id >= ts->n_float || depth > 16) return false;
+    if (!ts || id < 0 || id >= ts->n_float) return false;
+    if (depth > 16) return true;
     const PbrtFloatTex *t = &ts->float_texs[id];
     switch (t->kind) {
     case PBRT_TEX_CONSTANT:
@@ -116,7 +118,8 @@ static bool path_float_tex_needs_diffs(const PbrtTextureStore *ts, i32 id, i32 d
 }
 
 static bool path_spec_tex_needs_diffs(const PbrtTextureStore *ts, i32 id, i32 depth) {
-    if (!ts || id < 0 || id >= ts->n_spec || depth > 16) return false;
+    if (!ts || id < 0 || id >= ts->n_spec) return false;
+    if (depth > 16) return true;
     const PbrtSpecTex *t = &ts->spec_texs[id];
     switch (t->kind) {
     case PBRT_TEX_CONSTANT:
@@ -138,7 +141,8 @@ static bool path_spec_tex_needs_diffs(const PbrtTextureStore *ts, i32 id, i32 de
 
 static u8 path_material_diff_flags(const PbrtMaterialStore *ms, const PbrtTextureStore *ts,
                                    i32 mat_id, i32 depth) {
-    if (!ms || mat_id < 0 || mat_id >= ms->n_materials || depth > 16) return 0u;
+    if (!ms || mat_id < 0 || mat_id >= ms->n_materials) return 0u;
+    if (depth > 16) return 3u;
     const PbrtMaterial *m = &ms->materials[mat_id];
     if (m->kind == PBRT_MAT_NONE) return 0u;
     if (m->kind == PBRT_MAT_MIX) {
@@ -233,6 +237,11 @@ static u8 path_material_diff_flags(const PbrtMaterialStore *ms, const PbrtTextur
         break;
     }
     return flags;
+}
+
+u8 pbrt_path_material_diff_flags(const PbrtMaterialStore *ms, const PbrtTextureStore *ts,
+                                 i32 mat_id) {
+    return path_material_diff_flags(ms, ts, mat_id, 0);
 }
 
 /* Exact pbrt-v4 SurfaceInteraction::SkipIntersection */
@@ -667,7 +676,7 @@ static void run_ray_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
     for (i32 i = 0; i < n_mats; ++i) {
         u8 fl = scene->force_diffuse
                 ? 0u
-                : path_material_diff_flags(&scene->materials, &scene->textures, i, 0);
+                : pbrt_path_material_diff_flags(&scene->materials, &scene->textures, i);
         if (mat_needs_diffs) mat_needs_diffs[i] = fl;
         if (fl & 1u) any_mat_needs_diffs = true;
     }

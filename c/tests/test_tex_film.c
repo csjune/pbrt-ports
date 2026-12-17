@@ -693,6 +693,27 @@ static void test_cameras_projective_and_spherical(void) {
     pbrt_filter_destroy(&box);
 }
 
+static void test_mipmap_unquantized_reductions(void) {
+    u8 values[16] = { 1,1,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0 };
+    CImage img = { .width=4, .height=4, .n_channels=1, .fmt=CIMG_FMT_U8, .pixels_u8=values };
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.encoding = CIMG_ENC_LINEAR;
+    PbrtMIPMap mm;
+    EXPECT_TRUE(pbrt_mipmap_init_from_image(&mm, &img, opt));
+    EXPECT_EQ_I64(mm.levels[1].data_u8[0], 1);
+    EXPECT_EQ_I64(mm.levels[2].data_u8[0], 0);  // Round 1/4, not round(round(1/2)/2).
+    pbrt_mipmap_destroy(&mm);
+
+    // Half-way ties in level 1 round down, but the true mean is above the tie.
+    f32 half[16];
+    for (i32 i = 0; i < 16; ++i)
+        half[i] = 1.0f + ((i % 2 == 0 || i == 1) ? 0x1p-10f : 0.0f);
+    img = (CImage){ .width=4, .height=4, .n_channels=1, .fmt=CIMG_FMT_HALF, .pixels_f32=half };
+    EXPECT_TRUE(pbrt_mipmap_init_from_image(&mm, &img, opt));
+    EXPECT_EQ_I64(mm.levels[2].data_f16[0], f32_to_half(1.0f + 0x1p-10f));
+    pbrt_mipmap_destroy(&mm);
+}
+
 static void test_realistic_camera(void) {
     PbrtFilter box;
     pbrt_filter_init_box(&box, vec2(0.5f, 0.5f));
@@ -770,6 +791,7 @@ int c_main(int argc, char **argv) {
 
     TEST_RUN(spectrum_descriptor);
     TEST_RUN(mipmap_filters_and_wrap);
+    TEST_RUN(mipmap_unquantized_reductions);
     TEST_RUN(mipmap_level0_normal_unblurred);
     TEST_RUN(procedural_and_real_textures);
     TEST_RUN(bump_and_normal_map);

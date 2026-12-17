@@ -16,6 +16,9 @@ typedef struct PbrtRenderStats {
 } PbrtRenderStats;
 
 /* P5-A: Path, VolPath, SimplePath, SimpleVolPath, AO, RandomWalk (src/integrators/path.c) */
+/* Bit 0: evaluate ray differentials; bit 1: propagate through specular hits. */
+u8 pbrt_path_material_diff_flags(const PbrtMaterialStore *ms, const PbrtTextureStore *ts,
+                                 i32 mat_id);
 void pbrt_integrate_path(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 void pbrt_integrate_volpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 void pbrt_integrate_simple_path(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);

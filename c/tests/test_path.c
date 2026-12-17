@@ -635,6 +635,25 @@ static void run_prod_smoke(const char *label, const char *path,
     pbrt_scene_destroy(&scene);
 }
 
+static void test_deep_diff_analysis(void) {
+    PbrtSpecTex tx[18] = { 0 };
+    tx[0].kind = PBRT_TEX_IMAGEMAP;
+    PbrtFloatTex one = { .kind=PBRT_TEX_CONSTANT, .constant=1.0f };
+    PbrtTextureStore ts = { .float_texs=&one, .n_float=1, .spec_texs=tx, .n_spec=18 };
+    PbrtMaterial m = pbrt_mat_default(PBRT_MAT_DIFFUSE);
+    PbrtMaterialStore ms = { .materials=&m, .n_materials=1 };
+    for (i32 i = 1; i < 18; ++i) {
+        tx[i].kind = PBRT_TEX_SCALE;
+        tx[i].scale.spec_tex_id = i - 1;
+        tx[i].scale.scale_float_id = 0;
+        m.diffuse.reflectance_tex = i;
+        EXPECT_TRUE(pbrt_path_material_diff_flags(&ms, &ts, 0) & 1);
+    }
+    m.diffuse.reflectance_tex = 1;
+    tx[0].kind = PBRT_TEX_CONSTANT;
+    EXPECT_EQ_I64(pbrt_path_material_diff_flags(&ms, &ts, 0), 0);
+}
+
 static void test_production_scenes_smoke(void) {
     /* barcelona-pavilion/pavilion-day.pbrt: 1600x850 -> architecture/pool 128x128 crop [850..978) x [500..628) */
     run_prod_smoke("pavilion-day",
@@ -666,6 +685,8 @@ int c_main(int argc, char **argv) {
     const char *filter = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : nullptr;
     c_printf("=== P5-A C23 Path / VolPath / SimplePath / SimpleVolPath / AO / RandomWalk Test Suite ===\n");
 
+    if (!filter || c_streq(filter, "diffs"))
+        TEST_RUN(deep_diff_analysis);
     if (!filter || c_streq(filter, "cornell"))
         TEST_RUN(cornell_cross_integrator_parity);
     if (!filter || c_streq(filter, "557"))

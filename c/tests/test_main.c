@@ -84,8 +84,11 @@ static void test_sys_math(void) {
     EXPECT_NEAR_F64(c_log(c_exp(3.7)), 3.7, 1e-14);
     EXPECT_NEAR_F64(c_pow(2.5, 3.2), c_exp(3.2 * c_log(2.5)), 1e-13);
     EXPECT_NEAR_F64(c_cbrt(-27.0), -3.0, 1e-14);
-    EXPECT_NEAR_F32(c_fast_expf(-2.0f), c_expf(-2.0f), 2e-5f);
-    EXPECT_EQ_I64(c_fast_expf(-100.0f) == 0.0f, 1);
+    f32x4 x = { -0.0001f, -0.001f, -0.1f, -100.0f };
+    f32x4 exp4 = c_exp4f(x);
+    for (i32 i = 0; i < 4; ++i)
+        EXPECT_TRUE(exp4[i] == (f32)c_exp((f64)x[i]));
+    EXPECT_TRUE(exp4[3] > 0.0f);
     EXPECT_NEAR_F32(c_fast_logf(3.5f), c_logf(3.5f), 2e-5f);
 
     // Erf / ErfInv roundtrip

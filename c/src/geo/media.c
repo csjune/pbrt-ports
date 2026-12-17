@@ -1208,7 +1208,7 @@ PBRT_INLINE SampledSpectrum safe_exp_neg_tau(f32 dt, SampledSpectrum sigma) {
         (sigma[2] > 0.0f) ? (-dt * sigma[2]) : 0.0f,
         (sigma[3] > 0.0f) ? (-dt * sigma[3]) : 0.0f
     };
-    return spec_fast_exp(arg);
+    return spec_exp(arg);
 }
 
 SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, f32 t_max,

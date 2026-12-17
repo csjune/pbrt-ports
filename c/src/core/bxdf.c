@@ -656,7 +656,7 @@ static PbrtTransportMode flip_mode(PbrtTransportMode m) {
 
 static f32 layered_tr(f32 dz, Vec3f w) {
     if (c_fabsf(dz) <= PBRT_FLOAT_MIN) return 1.0f;
-    return c_fast_expf(-c_fabsf(dz / w.z));
+    return c_expf(-c_fabsf(dz / w.z));
 }
 
 static u32 layered_iface_flags(const LayeredBxDFData *ld, bool is_conductor, bool is_top) {
@@ -1080,31 +1080,6 @@ PBRT_NOINLINE static f32 layered_pdf(const LayeredBxDFData *ld, bool is_conducto
  * HairBxDF (Exact Marschner / Chiang pbrt-v4, 4-Lobe f32x4 SIMD Vectorized)
  * ============================================================================ */
 
-/* Fast positive-input 4-wide logf (deg-7 Estrin, max abs err <= 2.7e-6) */
-PBRT_INLINE f32x4 hair_fast_log4f(f32x4 x) {
-    i32x4 bits;
-    __builtin_memcpy(&bits, &x, sizeof(bits));
-    i32x4 exp_u  = (i32x4)((u32x4)bits >> 23);
-    i32x4 e0     = exp_u - 127;
-    i32x4 mant   = bits & 0x007FFFFF;
-    i32x4 mb0    = mant | 0x3F800000;
-    i32x4 ge_sq2 = (i32x4)((u32x4)mb0 >= (u32)0x3FB504F3u);
-    i32x4 e      = ge_sq2 ? (e0 + 1) : e0;
-    i32x4 mb     = ge_sq2 ? (mb0 - 0x00800000) : mb0;
-    f32x4 m;
-    __builtin_memcpy(&m, &mb, sizeof(m));
-    f32x4 f   = m - 1.0f;
-    f32x4 f2  = f * f;
-    f32x4 f4  = f2 * f2;
-    f32x4 q01 = f * (-0.24953630f) + 0.33331335f;
-    f32x4 q23 = f * (-0.18328801f) + 0.20191112f;
-    f32x4 q03 = q23 * f2 + q01;
-    f32x4 q   = f4 * 0.12941428f + q03;
-    f32x4 lm  = f2 * (f * q - 0.5f) + f;
-    f32x4 ef  = __builtin_convertvector(e, f32x4);
-    return ef * 0.69314718f + lm;
-}
-
 /* 10-term Horner Bessel I0 across all 4 lobes simultaneously */
 PBRT_INLINE f32x4 hair_i0_4(f32x4 x) {
     f32x4 x2 = x * x;
@@ -1131,25 +1106,21 @@ PBRT_INLINE f32x4 hair_mp4(const HairBxDFData *hd, f32 cos_ti, f32 sin_ti, f32 c
 
     f32x4 v12    = { 12.0f, 12.0f, 12.0f, 12.0f };
     f32x4 v1     = { 1.0f, 1.0f, 1.0f, 1.0f };
-    f32x4 vzero  = { 0.0f, 0.0f, 0.0f, 0.0f };
     i32x4 gt12   = (a4 > v12);
     f32x4 a_poly = gt12 ? v12 : a4;
     f32x4 i0_4   = hair_i0_4(a_poly);
     f32x4 a_safe = gt12 ? a4 : v1;
     f32x4 inv_a  = v1 / a_safe;
     f32x4 log_in = gt12 ? inv_a : i0_4;
-    f32x4 lg4    = hair_fast_log4f(log_in);
+    f32x4 lg4    = (f32x4){ c_logf(log_in[0]), c_logf(log_in[1]),
+                              c_logf(log_in[2]), c_logf(log_in[3]) };
     f32x4 asym   = a4 + 0.5f * (lg4 - 1.83787707f + 0.125f * inv_a);
     f32x4 log_i0 = gt12 ? asym : lg4;
 
     f32x4 arg_s  = (log_i0 - b4) + hd->mp_c;
     f32x4 arg_l  = -b4;
     f32x4 arg    = hd->mp_small ? arg_s : arg_l;
-    f32x4 vmin   = { -88.0f, -88.0f, -88.0f, -88.0f };
-    i32x4 under  = (arg < vmin);
-    f32x4 arg_c  = under ? vmin : arg;
-    f32x4 e4_raw = c_fast_exp4f(arg_c);
-    f32x4 e4     = under ? vzero : e4_raw;
+    f32x4 e4     = c_exp4f(arg);
     f32x4 res_l  = (e4 * i0_4) * hd->mp_c;
     return hd->mp_small ? e4 : res_l;
 }
@@ -1163,13 +1134,9 @@ PBRT_INLINE f32x4 hair_np4(const HairBxDFData *hd, f32 phi, f32 gamma_t) {
     f32x4 dp   = phi - phip;
     f32x4 turns = __builtin_elementwise_floor((dp + PBRT_PI) * PBRT_INV_2PI);
     f32x4 d    = dp - turns * (2.0f * PBRT_PI);
-    f32x4 arg  = -__builtin_elementwise_abs(d) * hd->inv_s;
-    f32x4 vmin = { -88.0f, -88.0f, -88.0f, -88.0f };
-    f32x4 vzero = { 0.0f, 0.0f, 0.0f, 0.0f };
-    i32x4 under = (arg < vmin);
-    f32x4 e4   = c_fast_exp4f(under ? vmin : arg);
+    f32x4 e4   = c_exp4f(-__builtin_elementwise_abs(d) / hd->s);
     f32x4 ope  = 1.0f + e4;
-    f32x4 np4  = under ? vzero : ((e4 * hd->inv_norm_s) / (ope * ope));
+    f32x4 np4  = (e4 * hd->inv_norm_s) / (ope * ope);
     np4[3]     = PBRT_INV_2PI;
     return np4;
 }
@@ -1215,7 +1182,7 @@ static void hair_compute_ap_and_pdf(const HairBxDFData *hd, f32 sin_to, f32 cos_
     f32 cos_gt = c_safe_sqrtf(1.0f - sin_gt * sin_gt);
     if (out_gamma_t) *out_gamma_t = c_safe_asinf(sin_gt);
 
-    SampledSpectrum T = spec_fast_exp(-hd->sigma_a * (2.0f * cos_gt / f32_max(cos_tt, 1e-6f)));
+    SampledSpectrum T = spec_exp(-hd->sigma_a * (2.0f * cos_gt / f32_max(cos_tt, 1e-6f)));
     hair_ap(cos_to, hd->eta, hd->cos_go, T, ap);
     if (ap_pdf) {
         f32 y0 = spec_avg(ap[0]), y1 = spec_avg(ap[1]), y2 = spec_avg(ap[2]), y3 = spec_avg(ap[3]);
@@ -1287,7 +1254,7 @@ static BSDFSample hair_sample_f(const HairBxDFData *hd, Vec3f wo, f32 uc, Vec2f 
     f32 sin_tp, cos_tp;
     hair_scale_tilt(hd, p, sin_to, cos_to, &sin_tp, &cos_tp);
 
-    f32 cos_t = 1.0f + hd->v[p] * c_logf(f32_max(u.x, 1e-5f) + (1.0f - u.x) * c_fast_expf(-2.0f * hd->inv_v[p]));
+    f32 cos_t = 1.0f + hd->v[p] * c_logf(f32_max(u.x, 1e-5f) + (1.0f - u.x) * c_expf(-2.0f * hd->inv_v[p]));
     f32 sin_t = c_safe_sqrtf(1.0f - cos_t * cos_t);
     f32 cos_p = c_cosf(2.0f * PBRT_PI * u.y);
     f32 sin_ti = -cos_t * sin_tp + sin_t * cos_p * cos_tp;
@@ -1328,7 +1295,7 @@ SampledSpectrum pbrt_hair_sigma_a_from_reflectance(SampledSpectrum c, f32 beta_n
     f32x4 vhi = { 1.0f, 1.0f, 1.0f, 1.0f };
     f32x4 cc  = (c > vlo) ? c : vlo;
     cc        = (cc < vhi) ? cc : vhi;
-    f32x4 q   = hair_fast_log4f(cc) * inv_denom;
+    f32x4 q   = ((f32x4){ c_logf(cc[0]), c_logf(cc[1]), c_logf(cc[2]), c_logf(cc[3]) }) * inv_denom;
     return q * q;
 }
 

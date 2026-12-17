@@ -958,21 +958,22 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
     SimdBox root_b, root_c2;
     compute_range_bounds_par(bprims, 0u, n_prims, nthreads, &root_b, &root_c2);
 
-    if (nthreads <= 1 || n_prims < 8192u) {
+    if (n_prims < 8192u) {
         u32 cnt = 0;
         i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, leaf_stop, root_b, root_c2, nodes, &cnt);
         *out_node_cnt = cnt;
         return r;
     }
 
-    /* Expand top frontier (largest-range-first) up to min(128, 8*nthreads) parallel tasks */
-    i32 max_tasks = i32_min(BVH2_MAX_TASKS, nthreads * 8);
+    /* Block and recursive Hoare partitioning do not preserve the same order.
+     * Keep their boundary independent of the worker count so equal-distance
+     * hits see the same primitive order, including on a single worker. */
     BVH2Task tasks[BVH2_MAX_TASKS];
     i32 n_tasks = 1;
     u32 top_nodes = 0;
     tasks[0] = (BVH2Task){ -1, 0, 0u, n_prims, 0, root_b, root_c2, 0u };
 
-    while (n_tasks < max_tasks) {
+    while (n_tasks < BVH2_MAX_TASKS) {
         i32 best = -1;
         u32 best_n = 2048u;
         for (i32 i = 0; i < n_tasks; ++i) {
@@ -1973,9 +1974,9 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     classify_bvh2_parallel(bvh2_nodes, root_idx, n_prims, prim_order, b->prim_refs, b->groups);
 
     /* 4-6. Count, allocate & emit CWBVH8 (parallel subtree collapse for large meshes) */
-    i32 nthreads = sys_parallel_nthreads();
-    if (nthreads > 1 && n_prims >= BVH2_PAR_THRESH && !bvh2_is_cw_leaf(&bvh2_nodes[root_idx])) {
-        i32 target_front = i32_min(128, nthreads * 8);
+    /* Use the same top-level emission order and leaf offsets for every pool. */
+    if (n_prims >= BVH2_PAR_THRESH && !bvh2_is_cw_leaf(&bvh2_nodes[root_idx])) {
+        constexpr i32 target_front = BVH2_MAX_TASKS;
         CWTopItem top_items[CW_MAX_TOP];
         i32 n_top = 0;
         struct { i32 bvh2_idx; u32 dst_node_idx; } queue[CW_MAX_TOP + CW_MAX_FRONT + 16];

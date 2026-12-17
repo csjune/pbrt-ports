@@ -895,6 +895,29 @@ static bool brute_force_intersect(const BruteForceScene *sc, Ray ray, f32 t_max,
     return hit;
 }
 
+static void test_cwbvh8_worker_order(void) {
+    // More than 32768 primitives trigger the block partitioner. A different
+    // order within a leaf changes the winning lane for exactly tied hits.
+    PbrtTriangleMesh mesh = {};
+    make_grid_trimesh(151, 139, -1, -1, 1, 1, 2, &mesh);
+    PbrtBVHBuilder builder;
+    pbrt_bvh_builder_init(&builder);
+    pbrt_bvh_builder_add_trimesh(&builder, &mesh, 0, -1, -1, -1, -1);
+    PbrtBVH a = {}, b = {};
+    sys_parallel_init(1);
+    EXPECT_TRUE(pbrt_bvh_build(&builder, &a));
+    sys_parallel_init(4);
+    EXPECT_TRUE(pbrt_bvh_build(&builder, &b));
+    sys_parallel_cleanup();
+    EXPECT_EQ_I64(a.n_nodes, b.n_nodes);
+    EXPECT_TRUE(a.n_tri8_blocks && a.n_tri8_blocks == b.n_tri8_blocks &&
+                memcmp(a.tri8_meta, b.tri8_meta, a.n_tri8_blocks * sizeof(PbrtTri8Meta)) == 0);
+    pbrt_bvh_destroy(&a);
+    pbrt_bvh_destroy(&b);
+    pbrt_bvh_builder_destroy(&builder);
+    pbrt_trimesh_destroy(&mesh);
+}
+
 static void test_cwbvh8_vs_bruteforce(void) {
     /* Build diverse mixed scene: opaque sphere mesh + 3 alpha grids + BLP + analytic + curves */
     PbrtTriangleMesh sph_mesh = {};
@@ -1543,6 +1566,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(analytic_shapes_and_blp);
     TEST_RUN(curves_and_568_fix);
     TEST_RUN(loop_subdiv);
+    TEST_RUN(cwbvh8_worker_order);
     TEST_RUN(cwbvh8_vs_bruteforce);
     TEST_RUN(tlas_blas_instancing);
     TEST_RUN(bvh_probe_bssrdf);

@@ -21,8 +21,9 @@ list (INSERT CMAKE_MODULE_PATH 0 "${PBRT_SOURCE_CODE}/cmake")
 
 option (PBRT_FLOAT_AS_DOUBLE "Use 64-bit floats" OFF)
 option (PBRT_BUILD_NATIVE_EXECUTABLE "Build executable optimized for CPU architecture of system pbrt was built on" ON)
-option (PBRT_ENABLE_LTO "Enable ThinLTO/LTO in Release builds" ON)
-option (PBRT_CONSERVATIVE_FP "Disable FP contraction (-ffp-contract=off) for strict bit-exactness" OFF)
+option (PBRT_ENABLE_LTO "Enable link-time optimization in Release builds" ON)
+option (PBRT_USE_THIN_LTO "Use ThinLTO instead of Full LTO for Clang Release builds" OFF)
+option (PBRT_CONSERVATIVE_FP "Use conservative kernels and disable implicit FP contraction" OFF)
 set (PBRT_PGO_MODE "OFF" CACHE STRING "PGO mode: OFF, GENERATE, USE")
 set_property (CACHE PBRT_PGO_MODE PROPERTY STRINGS "OFF" "GENERATE" "USE")
 set (PBRT_PGO_PROFILE "" CACHE FILEPATH "Merged PGO profile data path for PBRT_PGO_MODE=USE")
@@ -147,6 +148,10 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION GREATER
   if (PBRT_CONSERVATIVE_FP)
     message (STATUS "Disabling -ffp-contract (PBRT_CONSERVATIVE_FP=ON)")
     list (APPEND PBRT_CXX_FLAGS "-ffp-contract=off")
+  elseif (PBRT_ENABLE_LTO)
+    # Cross-file inlining must not change rounding. Match upstream Clang's
+    # contraction policy without disabling explicit FMA or optimized kernels.
+    list (APPEND PBRT_CXX_FLAGS "$<IF:$<CONFIG:Release>,-ffp-contract=off,-ffp-contract=fast>")
   else ()
     message (STATUS "Allowing selective -ffp-contract=fast (PBRT_CONSERVATIVE_FP=OFF)")
     list (APPEND PBRT_CXX_FLAGS "-ffp-contract=fast")
@@ -182,7 +187,7 @@ if (PBRT_CONSERVATIVE_FP)
   target_compile_definitions (pbrt_opt INTERFACE PBRT_CONSERVATIVE_FP)
 endif ()
 
-# Stage 1-A conservative IEEE-754-exact codegen & ThinLTO/lld flags
+# Release code generation and link-time optimization
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   target_compile_options (pbrt_opt INTERFACE
     "$<$<AND:$<COMPILE_LANGUAGE:CXX,C>,$<CONFIG:Release,RelWithDebInfo>>:-fno-math-errno;-fno-trapping-math>"
@@ -196,24 +201,23 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   endif ()
   if (PBRT_ENABLE_LTO)
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      if (PBRT_USE_THIN_LTO)
+        set (_pbrt_lto thin)
+      else ()
+        set (_pbrt_lto full)
+      endif ()
+      target_compile_options (pbrt_opt INTERFACE
+        "$<$<AND:$<COMPILE_LANGUAGE:CXX,C>,$<CONFIG:Release>>:-flto=${_pbrt_lto}>"
+      )
+      target_link_options (pbrt_opt INTERFACE "$<$<CONFIG:Release>:-flto=${_pbrt_lto}>")
+      message (STATUS "v4o: Enabling Clang -flto=${_pbrt_lto} in Release")
       get_filename_component (_pbrt_cc_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
       find_program (PBRT_LLD_LINKER NAMES ld.lld lld HINTS "${_pbrt_cc_dir}")
       if (PBRT_LLD_LINKER)
-        target_compile_options (pbrt_opt INTERFACE
-          "$<$<AND:$<COMPILE_LANGUAGE:CXX,C>,$<CONFIG:Release>>:-flto=thin>"
-        )
         target_link_options (pbrt_opt INTERFACE
-          "$<$<CONFIG:Release>:-flto=thin;-fuse-ld=lld;-Wl,--icf=safe;-Wl,--lto-O3;-Wl,-mllvm,-import-instr-limit=300>"
+          "$<$<CONFIG:Release>:-fuse-ld=lld;-Wl,--icf=safe;-Wl,--lto-O3>"
+          "$<$<AND:$<CONFIG:Release>,$<BOOL:${PBRT_USE_THIN_LTO}>>:-Wl,-mllvm,-import-instr-limit=300>"
         )
-        message (STATUS "v4o: Enabling Clang ThinLTO + lld (--icf=safe, --lto-O3, import-instr-limit=300) in Release")
-      else ()
-        target_compile_options (pbrt_opt INTERFACE
-          "$<$<AND:$<COMPILE_LANGUAGE:CXX,C>,$<CONFIG:Release>>:-flto=thin>"
-        )
-        target_link_options (pbrt_opt INTERFACE
-          "$<$<CONFIG:Release>:-flto=thin>"
-        )
-        message (STATUS "v4o: Enabling Clang ThinLTO in Release")
       endif ()
     elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
       target_compile_options (pbrt_opt INTERFACE
@@ -236,7 +240,7 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
       message (FATAL_ERROR "PBRT_PGO_MODE=USE requires PBRT_PGO_PROFILE to be set")
     endif ()
     # A re-merged profile often has the same filename. Track the input and
-    # change the compiler command when its contents change, or ThinLTO may
+    # change the compiler command when its contents change, or LTO may
     # combine objects with conflicting ProfileSummary metadata.
     set (_pbrt_profile "${PBRT_PGO_PROFILE}")
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT IS_DIRECTORY "${PBRT_PGO_PROFILE}")
@@ -466,7 +470,7 @@ if (COMPILER_SUPPORTS_MARCH_NATIVE AND PBRT_BUILD_NATIVE_EXECUTABLE)
           "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler >-march=native")
 endif ()
 
-# Propagate Release codegen & ThinLTO flags privately to hot vendored static ext libraries
+# Propagate Release codegen & LTO flags privately to hot vendored static ext libraries
 # (and their helper binaries so LTO archives link cleanly).
 foreach (_pbrt_ext_target Ptex_static double-conversion deflate utf8proc)
   if (TARGET ${_pbrt_ext_target})

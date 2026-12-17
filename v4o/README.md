@@ -5,8 +5,8 @@ An aggressively optimized, standalone C++20 fork of [pbrt-v4](https://github.com
 ## Key Optimizations
 
 - **Build & Toolchain (`CMakeLists.txt`)**:
-  - C++20, Clang 23 ThinLTO + `ld.lld` (`--icf=safe`, `--lto-O3`, `-import-instr-limit=300`), hidden visibility, `-fno-math-errno -fno-trapping-math -fno-plt -fomit-frame-pointer`, Release builds without `-rdynamic`, runtime AVX2+FMA multi-versioning (`[[gnu::target("avx2,fma")]]`) for portable builds, and unified optimization flags across `pbrt_lib`, `flip_lib`, `sky_lib`, and `pspec`.
-  - Configurable `PBRT_CONSERVATIVE_FP` (`OFF` by default for selective `-ffp-contract=fast` while preserving `#pragma clang fp contract(off)` on exact-rounding primitives like `TwoProd`, `TwoSum`, `DifferenceOfProducts`, `AddRoundUp/Down`, and `IntersectTriangle`; set `ON` to disable implicit FP contraction).
+  - C++20, Clang 23 Full LTO + `ld.lld` (`--icf=safe`, `--lto-O3`), hidden visibility, `-fno-math-errno -fno-trapping-math -fno-plt -fomit-frame-pointer`, Release builds without `-rdynamic`, runtime AVX2+FMA multi-versioning (`[[gnu::target("avx2,fma")]]`) for portable builds, and unified optimization flags across `pbrt_lib`, `flip_lib`, `sky_lib`, and `pspec`.
+  - Clang Release LTO builds disable implicit FP contraction (`-ffp-contract=off`) to keep rounding independent of cross-file inlining. Explicit FMA and the optimized SIMD kernels remain available.
   - Built-in optional PGO hooks (`PBRT_PGO_MODE=GENERATE|USE` + `PBRT_PGO_PROFILE`).
 - **8-Wide MBVH8, Inline Triangle/Curve Blocks & Fast Scene Build (`cpu/aggregates.h/.cpp`, `util/mesh.cpp`, `parser.cpp`)**:
   - Collapses the SAH binary BVH (built with 32B SIMD bounds + ping-pong parallel top-splits + LPT scheduling) into 64-byte-aligned 8-wide **MBVH8** nodes (256 B = 4 cache lines) with AVX2 8-wide slab tests (6-FMA fast path guarded against axis-aligned `0 * Inf` NaNs) and front-to-back `tMin`-pruned traversal.
@@ -29,7 +29,7 @@ An aggressively optimized, standalone C++20 fork of [pbrt-v4](https://github.com
 Requires a C++20 compiler (Clang 23+ with `ld.lld` recommended; Clang 18+ and GCC also work), CMake, Ninja, and standard X11/Wayland/OpenGL development headers:
 
 ```sh
-# Standard optimized Release build (ThinLTO + selective FMA + -march=native)
+# Standard optimized Release build (Full LTO + explicit FMA + -march=native)
 cmake -S v4o -B v4o/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang \
@@ -44,8 +44,9 @@ ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 
 | CMake Option | Default | Description |
 |---|---|---|
-| `PBRT_CONSERVATIVE_FP` | `OFF` | Set `ON` for `-ffp-contract=off` and the original 2D FLIP path. This does not ensure identical renders across builds. |
-| `PBRT_ENABLE_LTO` | `ON` | Enables Clang ThinLTO + `ld.lld --icf=safe` (or GCC `-flto=auto`) in Release builds. |
+| `PBRT_CONSERVATIVE_FP` | `OFF` | Set `ON` for conservative geometry, lighting and 2D FLIP paths as well as `-ffp-contract=off`. This does not ensure identical renders across builds. |
+| `PBRT_ENABLE_LTO` | `ON` | Enables Clang Full LTO (plus `ld.lld --icf=safe` when available) or GCC `-flto=auto` in Release builds. |
+| `PBRT_USE_THIN_LTO` | `OFF` | Use ThinLTO instead of Full LTO when Clang Release LTO is enabled. |
 | `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
 | `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |
 | `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Both modes enable `PBRT_CONSERVATIVE_FP`; training uses atomic counters. Check the [image comparisons](../OPTIMIZATIONS.md#profile-guided-builds) before using a profile. |
@@ -54,7 +55,7 @@ ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 
 Use separate directories. `GENERATE` and `USE` enable `PBRT_CONSERVATIVE_FP`
 even when its cache entry is `OFF`. Compare to a non-PGO build with that option
-explicitly on, not to the default Release configuration. On the default FP path, PGO
+explicitly on, not to the default Release configuration. With the former `-ffp-contract=fast` setting, PGO
 changed decoded pixels even in scenes with repeatable non-PGO renders. The
 conservative setting also selects different geometry and lighting kernels;
 it does not guarantee deterministic renders. Clang builds track the contents

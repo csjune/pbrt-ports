@@ -8,8 +8,8 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 |---|---|---|---|
 | [`v4/`](v4/) | **C++ (`mmp/pbrt-v4`)** | Upstream reference implementation (`git submodule`, pinned commit) | [v4/README.md](https://github.com/mmp/pbrt-v4) |
 | [`cs/`](cs/) | **C# (.NET 11 / C# 15)** | C# CPU & Wavefront port | [cs/README.md](cs/README.md) |
-| [`v4o/`](v4o/) | **C++20 (Clang ThinLTO)** | Optimized standalone C++20 fork | [v4o/README.md](v4o/README.md) |
-| [`c/`](c/) | **Zero-CRT C23 (Clang 23 ThinLTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
+| [`v4o/`](v4o/) | **C++20 (Clang Full LTO)** | Optimized standalone C++20 fork | [v4o/README.md](v4o/README.md) |
+| [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 
 ## Quick Build & Test
@@ -51,7 +51,7 @@ lml build
 
 Revision `90b7a5d`, upstream `5345b61`, [pbrt-v4-scenes at `30cf4a0`](https://github.com/mmp/pbrt-v4-scenes/tree/30cf4a0). Linux x86-64, i9-12900K, `performance` mode, 16 CPU threads. Each scene/engine pair had a 1-spp warmup followed by three runs at the listed spp (285 timed renders). The results include the bilinear PLY and linear-light mipmap fixes.
 
-For changes **after** this baseline, see the [LL accuracy recheck](#ll-accuracy-recheck) and [targeted optimization comparisons](OPTIMIZATIONS.md#follow-up-experiments). The original timing tables do not include the later accuracy fixes, faster LL texture setup, C SIMD exponential, optional mesh compaction or native profile-guided builds.
+For changes **after** this baseline, see the [LL accuracy recheck](#ll-accuracy-recheck) and [targeted optimization comparisons](OPTIMIZATIONS.md#follow-up-experiments). C and v4o used ThinLTO for these measurements, not the current Full LTO default. The original timing tables do not include the later accuracy fixes, faster LL texture setup, C SIMD exponential, optional mesh compaction or native profile-guided builds.
 
 ### Binary Size & Dependencies
 

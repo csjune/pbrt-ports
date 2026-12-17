@@ -52,6 +52,7 @@ def main():
     src = ROOT / args.port
     build = args.build.resolve() if args.build else src / 'build'
     ll = args.port == 'll'
+    thin = False
     if ll:
         inputs = ll_inputs(build)
         entry = 'pbrt_entry'
@@ -60,9 +61,14 @@ def main():
     else:
         inputs = [Path(p) for p in (build / 'pbrt.objects').read_text().splitlines()]
         entry = 'c_main'
-        linker = ['clang', '-nostdlib', '-fuse-ld=lld', '-flto=thin',
-                  '-Wl,-e,_start,--gc-sections,--icf=safe,--lto-O3,--build-id=none',
-                  '-Wl,-mllvm,-import-instr-limit=800']
+        lto = (build / 'obj/.lto').read_text().strip()
+        if lto not in ('-flto=full', '-flto=thin'):
+            raise SystemExit('C profiling requires Full LTO or ThinLTO objects')
+        thin = lto == '-flto=thin'
+        linker = ['clang', '-nostdlib', '-fuse-ld=lld', lto,
+                  '-Wl,-e,_start,--gc-sections,--icf=safe,--lto-O3,--build-id=none']
+        if thin:
+            linker.append('-Wl,-mllvm,-import-instr-limit=800')
         # Match the Clang PIE driver for normal builds. Static BOLT instrumentation
         # uses a periodic dump instead of the CRT's missing DT_FINI hook.
         if args.relocs:
@@ -75,7 +81,7 @@ def main():
             linker += [ld + '--emit-relocs', *inputs]
         else:
             opts = ['opt', '-disable-vp']  # compiler-rt buffer API only, no value profiler
-            if not ll:
+            if thin:
                 opts += ['-module-summary', '-module-hash']  # preserve ThinLTO
             if args.generate:
                 opts += ['-passes=pgo-instr-gen,instrprof', '-instrprof-atomic-counter-update-all']

@@ -258,7 +258,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Release builds use Clang 23 ThinLTO in <code>v4o/</code> and <code>c/</code>, and LLVM 23 Full LTO in <code>ll/</code>. C also accepts <code>LTO=full</code>.</td>
+      <td>Clang/LLVM 23 Release builds default to Full LTO in all three native ports. ThinLTO is selectable with <code>LTO=thin</code> in C or <code>PBRT_USE_THIN_LTO=ON</code> in v4o.</td>
     </tr>
     <tr>
       <td>Zero-CRT / no shared library dependencies</td>
@@ -340,10 +340,10 @@ Against scalar ThinLTO on `hair` (2 spp), `explosion` (8), `disney-cloud` (4), `
 
 | Change in isolation | Wall | Render | Matching renders |
 |---|---:|---:|---:|
-| SIMD, ThinLTO (new default) | 0.9883× | 0.9898× | 15/15 |
+| SIMD, ThinLTO (at the time) | 0.9883× | 0.9898× | 15/15 |
 | Scalar, Full LTO | 0.9684× | 0.9711× | 15/15 |
 
-The combined SIMD + Full LTO build also matched on all five scenes. The isolated speedups are not additive. [Full LTO](c/README.md) is optional; use a separate build directory.
+The combined SIMD + Full LTO build also matched on all five scenes. The isolated speedups are not additive. C and v4o now default to Full LTO. With Clang 23, v4o disables implicit contraction in Release LTO builds (explicit FMA and SIMD remain enabled). The prior `-ffp-contract=fast` made pixels depend on the LTO mode. With the new settings, both C and v4o matched their respective ThinLTO builds on eight 176×176 crops at 8 spp, seed 31 (`bmw-m6`, `bunny-cloud`, `head`, `villa`, `sportscar`, `explosion`, `hair`, `ganesha`). This was an image check, not a timing run.
 
 ### C mesh compaction
 

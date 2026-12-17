@@ -288,6 +288,15 @@ jobs:
           "$HOME/.local/llvm-23/bin/ld.lld" --version
           "$HOME/.local/llvm-23/bin/llvm-readobj" --version
 
+      - name: Check incremental switch from ThinLTO to default Full LTO
+        working-directory: c
+        run: |
+          set -euo pipefail
+          obj=build/lto-check/obj/sys/math.o
+          make BUILD=build/lto-check BUILD_NATIVE=0 LTO=thin "$obj"
+          make BUILD=build/lto-check BUILD_NATIVE=0 "$obj"
+          clang -S -emit-llvm -x ir "$obj" -o - | grep -F '!"ThinLTO", i32 0'
+
       - name: "Cache #embed binary LUTs"
         id: cache-c-data
         uses: actions/cache@v4
@@ -396,6 +405,8 @@ jobs:
           set -euo pipefail
           ccache -z
           ninja -C v4o/build pbrt imgtool pbrt_test
+          obj=v4o/build/CMakeFiles/pbrt_exe.dir/src/pbrt/cmd/pbrt.cpp.o
+          clang -S -emit-llvm -x ir "$obj" -o - | grep -F '!"ThinLTO", i32 0'
           ccache -s
           if [ "${{ steps.cache-v4o-rgb2spec.outputs.cache-hit }}" != "true" ]; then
             mkdir -p v4o/.ci-rgbspectrum

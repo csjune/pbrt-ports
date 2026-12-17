@@ -1,6 +1,6 @@
 # pbrt-c (Zero-CRT / Zero-libc C23 Port)
 
-A standalone **Zero-CRT, Zero-libc C23** port of [pbrt-v4](https://github.com/mmp/pbrt-v4)'s spectral CPU & Wavefront renderer and all 6 companion CLI tools, built with Clang 23 (`-std=c23 -ffreestanding -nostdlib -nodefaultlibs -flto=thin`) and `ld.lld`.
+A standalone **Zero-CRT, Zero-libc C23** port of [pbrt-v4](https://github.com/mmp/pbrt-v4)'s spectral CPU & Wavefront renderer and all 6 companion CLI tools, built with Clang 23 (`-std=c23 -ffreestanding -nostdlib -nodefaultlibs -flto=full`) and `ld.lld`.
 
 Every executable starts from a custom x86-64 `_start` trampoline and talks directly to the Linux kernel via raw syscalls (`clone`/`futex`/`mmap`/`openat`/`read`/`write`/`clock_gettime`/`socket`) with **zero shared library dependencies** (`NeededLibraries: []` — no `libc`, `libm`, `libstdc++`, `libpthread`, `libz`, or `libOpenEXR`). Static lookup tables (~39.5 MB) are embedded directly via C23 `#embed`.
 
@@ -21,9 +21,9 @@ Every executable starts from a custom x86-64 `_start` trampoline and talks direc
 
 ## Zero-CRT Binaries (7 Executables)
 
-Sizes below are for the unprofiled native build at `feaf768` on an i9-12900K (LLVM 23.1.7). They vary with CPU and toolchain.
+Sizes below are for the earlier unprofiled native ThinLTO build at `feaf768` on an i9-12900K (LLVM 23.1.7). They vary with CPU and toolchain.
 
-All 7 binaries build cleanly with zero warnings (`Clang 23 -std=c23 -O3 -flto=thin -march=native`) and pass `llvm-readobj --needed-libs` with **`NeededLibraries: []`**:
+All 7 binaries in that build compiled without warnings (`Clang 23 -std=c23 -O3 -flto=thin -march=native`) and passed `llvm-readobj --needed-libs` with **`NeededLibraries: []`**:
 
 | Binary | Size | `NeededLibraries` | Description |
 |---|---:|---|---|
@@ -52,13 +52,12 @@ make -j apps test check-zero-crt
 # Portable x86-64-v3 build (used in CI):
 make BUILD=build/v3 BUILD_NATIVE=0 -j apps test check-zero-crt
 
-# Optional full LTO (default: LTO=1 for ThinLTO; LTO=0 disables it).
-# Use a separate build directory when changing compiler flags.
-make BUILD=build/full LTO=full -j build/full/pbrt build/full/c_test
-./build/full/c_test
+# Default: LTO=full. LTO=thin (or LTO=1) selects ThinLTO; LTO=0 disables LTO.
+make BUILD=build/thin LTO=thin -j build/thin/pbrt build/thin/c_test
+./build/thin/c_test
 ```
 
-For separate C ThinLTO instrumentation, profile reuse and BOLT inputs, see the [optional LLVM profile builds](../tools/README.md).
+Changing LTO mode rebuilds the C objects. For other flag or toolchain changes, use a separate build directory. See [optional LLVM profile builds](../tools/README.md) for instrumentation, profile reuse and BOLT inputs.
 
 ## Optional render-time mesh compaction
 

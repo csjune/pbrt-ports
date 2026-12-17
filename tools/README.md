@@ -10,7 +10,7 @@ settings. See the [measured limitations](../OPTIMIZATIONS.md#profile-guided-buil
 ## IR instrumentation: C and LL
 
 ```bash
-# Prepare the port(s) you want. Use a fresh build directory for C ThinLTO.
+# Prepare the port(s) you want. Use a fresh build directory for C (Full LTO by default).
 make -C c BUILD=build/profile -j build/profile/pbrt build/profile/pbrt.objects
 (cd ll && lml lint && lml build)
 
@@ -37,7 +37,9 @@ modes reject shared library dependencies and check that the writer and counter
 symbols are present only during training.
 
 The C object list comes from the renderer target, not a scan of the build
-cache. LL expects the pinned CLI's `lml-link-v2` stamp and native Full LTO.
+cache. The relinker reads the C build's LTO mode; for ThinLTO, add `LTO=thin`
+to the `make` command. Regenerate `pbrt.objects` after changing modes.
+LL expects the pinned CLI's `lml-link-v2` stamp and native Full LTO.
 LML's `--profile` takes a **sample** profile, not this instrumentation data.
 Do not mix profiles across ports or reuse them after changing code, toolchain
 or build settings. For C++, use the [CMake hooks](../v4o/README.md#optional-pgo-build-example-clang).

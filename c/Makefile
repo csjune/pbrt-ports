@@ -5,13 +5,13 @@ READOBJ  := $(LLVM_BIN)/llvm-readobj
 BUILD    := build
 
 BUILD_NATIVE ?= 1
-LTO          ?= 1
+LTO          ?= full
 
 ARCH_FLAGS := $(if $(filter 1,$(BUILD_NATIVE)),-march=native,-march=x86-64-v3)
 ifeq ($(LTO),full)
 LTO_FLAGS   := -flto=full
 LTO_LDFLAGS := -Wl,--lto-O3,--icf=safe
-else ifeq ($(LTO),1)
+else ifneq ($(filter 1 thin,$(LTO)),)
 LTO_FLAGS   := -flto=thin
 LTO_LDFLAGS := -Wl,--lto-O3,--icf=safe,-mllvm,-import-instr-limit=800
 else
@@ -84,24 +84,32 @@ all: apps
 
 apps: $(APP_BINS)
 
+# Make does not track flag changes. Invalidate old bitcode on a mode change,
+# including the first build after upgrading from the previous ThinLTO default.
+LTO_STAMP := $(BUILD)/obj/.lto
+.PHONY: FORCE
+$(LTO_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@if [ ! -f $@ ] || [ "$$(cat $@)" != "$(LTO_FLAGS)" ]; then printf '%s\n' '$(LTO_FLAGS)' > $@; fi
+
 $(BUILD)/obj/sys/start_x86_64.o: $(SYS_ASM)
 	@mkdir -p $(dir $@)
 	$(CC) -c $< -o $@
 
 # mem.c MUST be compiled with -fno-builtin so memcpy/memset/memmove never self-recurse
-$(BUILD)/obj/sys/mem.o: $(MEM_SRC) src/sys/mem.h src/sys/types.h src/sys/syscall.h
+$(BUILD)/obj/sys/mem.o: $(MEM_SRC) src/sys/mem.h src/sys/types.h src/sys/syscall.h $(LTO_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_COMMON) -fno-builtin -c $< -o $@
 
-$(BUILD)/obj/data/embedded_luts.o: src/data/embedded_luts.c $(RGB2SPEC_DATA)
+$(BUILD)/obj/data/embedded_luts.o: src/data/embedded_luts.c $(RGB2SPEC_DATA) $(LTO_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 
-$(BUILD)/obj/%.o: src/%.c
+$(BUILD)/obj/%.o: src/%.c $(LTO_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 
-$(BUILD)/obj/tests/%.o: tests/%.c
+$(BUILD)/obj/tests/%.o: tests/%.c $(LTO_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 

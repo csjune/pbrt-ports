@@ -34,6 +34,22 @@ public sealed class TriangleMesh
     public readonly int[]? faceIndices;
     public readonly bool reverseOrientation, transformSwapsHandedness;
 
+    // A render-only view for a packed BVH batch. Do not mutate an array (or
+    // a mesh) still reachable by an area light, another BVH or a caller.
+    internal TriangleMesh(TriangleMesh source)
+    {
+        nTriangles = source.nTriangles;
+        nVertices = source.nVertices;
+        vertexIndices = source.vertexIndices;
+        p = [];
+        n = source.n;
+        s = source.s;
+        uv = source.uv;
+        faceIndices = source.faceIndices;
+        reverseOrientation = source.reverseOrientation;
+        transformSwapsHandedness = source.transformSwapsHandedness;
+    }
+
     // TriangleMesh Public Methods
     public TriangleMesh(Transform renderFromObject, bool reverseOrientation, IReadOnlyList<int> indices,
                         IReadOnlyList<Point3f> p, IReadOnlyList<Vector3f>? s, IReadOnlyList<Normal3f>? n,

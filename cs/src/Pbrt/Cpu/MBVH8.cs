@@ -1045,6 +1045,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     private HotRangeLeaf* genericLeaves;
     private PrimRef* genericPrimRefs;
+    private long nGenericPrims;
 
     private readonly TriMeshBatch[] opaqueTriBatches;
     private readonly TriMeshBatch[] alphaTriBatches;
@@ -1446,6 +1447,37 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     if (taskTrees[i].Nodes != null)
                         NativeMemory.AlignedFree(taskTrees[i].Nodes);
             }
+        }
+    }
+
+    // Run once, after collapse and before publishing the tree. A batch may
+    // have both packed leaves and a mixed leaf that still uses indexed points.
+    internal int CompactMeshes()
+    {
+        HashSet<TriMeshBatch> keep = [];
+        for (long i = 0; i < nGenericPrims; ++i)
+        {
+            PrimRef pr = genericPrimRefs[(nint)i];
+            if (pr.Kind() == KIND_TRI)
+                keep.Add(opaqueTriBatches[pr.SrcIdx()]);
+            else if (pr.Kind() == KIND_TRI_ALPHA)
+                keep.Add(alphaTriBatches[pr.SrcIdx()]);
+        }
+        return Compact(opaqueTriBatches) + Compact(alphaTriBatches);
+
+        int Compact(TriMeshBatch[] batches)
+        {
+            int count = 0;
+            for (int i = 0; i < batches.Length; ++i)
+            {
+                TriMeshBatch b = batches[i];
+                if (b.AreaLights != null || b.Mesh.p.Length == 0 || keep.Contains(b))
+                    continue;
+                batches[i] = new TriMeshBatch(new TriangleMesh(b.Mesh), b.Material, null,
+                                              in b.MediumInterface, b.HasMediumInterface, b.Alpha, b.TriSubset);
+                ++count;
+            }
+            return count;
         }
     }
 
@@ -3525,6 +3557,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
         genericLeaves = AllocAligned<HotRangeLeaf>(t.NGenericLeaves);
         genericPrimRefs = AllocAligned<PrimRef>(t.NGenericPrims);
+        nGenericPrims = t.NGenericPrims;
 
         long totalBytes =
             t.NNodes * sizeof(MBVH8Node) +
@@ -6382,6 +6415,19 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
     // ---- Deferred SurfaceInteraction Materialization (Called ONCE per winning ray hit) ----
 
+    private SurfaceInteraction MaterializePackedTriangle(TriangleMesh mesh, int triIdx, in RawHit hit,
+                                                          float time, Tri8Verts* blocks, long blockIdx, int lane)
+    {
+        if (mesh.p.Length != 0)
+            return Triangle.InteractionFromIntersection(mesh, triIdx, hit.BestTriTi, time, -hit.LocalDir);
+        Tri8Verts* blk = blocks + (nint)blockIdx;
+        Point3f p0 = new(blk->P0X[lane], blk->P0Y[lane], blk->P0Z[lane]);
+        Point3f p1 = new(blk->P1X[lane], blk->P1Y[lane], blk->P1Z[lane]);
+        Point3f p2 = new(blk->P2X[lane], blk->P2Y[lane], blk->P2Z[lane]);
+        GC.KeepAlive(this);
+        return Triangle.InteractionFromVertices(mesh, triIdx, hit.BestTriTi, time, -hit.LocalDir, p0, p1, p2);
+    }
+
     [SkipLocalsInit]
     internal void MaterializeHit(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
     {
@@ -6410,8 +6456,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             TriMeshBatch b = opaqueTriBatches[batchIdx];
             int triIdx = b.GetTriIndex(elemIdx);
             si.tHit = hit.BestTriTi.t;
-            si.intr = Triangle.InteractionFromIntersection(
-                b.Mesh, triIdx, hit.BestTriTi, rayTime, -hit.LocalDir);
+            si.intr = MaterializePackedTriangle(b.Mesh, triIdx, in hit, rayTime, tri8Verts,
+                                                 hit.BestTriBlockIdx, hit.BestTriLane);
             Light? areaLight = b.GetAreaLight(elemIdx);
             if (b.HasMediumInterface)
             {
@@ -6458,8 +6504,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         TriMeshBatch b = lane.BatchIdx >= 0 ? alphaTriBatches[lane.BatchIdx] : opaqueTriBatches[~lane.BatchIdx];
         int triIdx = b.GetTriIndex(lane.ElemIndex);
         si.tHit = hit.BestTriTi.t;
-        si.intr = Triangle.InteractionFromIntersection(
-            b.Mesh, triIdx, hit.BestTriTi, rayTime, -hit.LocalDir);
+        si.intr = MaterializePackedTriangle(b.Mesh, triIdx, in hit, rayTime, tri8AlphaVerts,
+                                             hit.BestAlphaLaneIdx >> 3, (int)(hit.BestAlphaLaneIdx & 7));
         Light? areaLight = b.GetAreaLight(lane.ElemIndex);
         if (b.HasMediumInterface)
         {

@@ -39,6 +39,7 @@ public sealed class PBRTOptions : BasicPBRTOptions
     public bool writePartialImages = false;
     public bool recordPixelStatistics = false;
     public bool printStatistics = false;
+    public bool compactMeshes = false;
     public int? pixelSamples;
     public int? gpuDevice;
     public bool quickRender = false;

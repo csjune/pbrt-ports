@@ -12,6 +12,67 @@ public class AggregatesTests
 {
 #if !PBRT_FLOAT_AS_DOUBLE
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PackedMeshPositions(bool alpha)
+    {
+        if (!System.Runtime.Intrinsics.X86.Avx2.IsSupported || !System.Runtime.Intrinsics.X86.Fma.IsSupported)
+            return;
+        TriangleMesh mesh = new(new Transform(), false, [0, 1, 2, 2, 1, 3],
+            [new(0, 0, 0), new(2, 0, 0), new(0, 2, 0), new(2, 2, 0)], null, null,
+            [new(0, 0), new(1, 0), new(0, 1), new(1, 1)], [17, 29]);
+        BVHBatchInput batch = new();
+        batch.AddTriMesh(mesh, null, null, default, false, null, [0]);
+        batch.AddTriMesh(mesh, null, null, default, false, alpha ? new ConstantAlpha(1) : null, [1]);
+        using var child = MBVH8Tree.Build(batch, 1, BVHAggregate.SplitMethod.SAH);
+        Transform transform = Translate(new Vector3f(1, 2, 3)) * Scale(2, 1, 0.5f);
+        BVHBatchInput instances = new();
+        instances.AddInstance(child, new StaticInstanceTransform(transform), transform.Apply(child.RootBounds));
+        using var tree = MBVH8Tree.Build(instances, 1, BVHAggregate.SplitMethod.SAH);
+        Ray[] rays = [new(new Point3f(2, 2.5f, 0), new Vector3f(0, 0, 1)),
+                      new(new Point3f(4, 3.5f, 0), new Vector3f(0, 0, 1)),
+                      new(new Point3f(3, 3, 0), new Vector3f(0, 0, 1))];
+        ShapeIntersection[] expected = new ShapeIntersection[rays.Length];
+        for (int i = 0; i < rays.Length; ++i)
+            Assert.True(tree.TryIntersect(rays[i], Infinity, out expected[i]));
+        Assert.Equal(2, child.CompactMeshes());
+        Assert.Equal(0, child.CompactMeshes());
+        Assert.Equal(4, mesh.p.Length); // caller-owned mesh is still usable
+        for (int i = 0; i < rays.Length; ++i)
+        {
+            Assert.True(tree.IntersectP(rays[i], Infinity));
+            Assert.True(tree.TryIntersect(rays[i], Infinity, out var hit));
+            Assert.Equal(expected[i].tHit, hit.tHit);
+            Assert.Equal(expected[i].intr.p(), hit.intr.p());
+            Assert.Equal(expected[i].intr.n, hit.intr.n);
+            Assert.Equal(expected[i].intr.uv, hit.intr.uv);
+            Assert.Equal(expected[i].intr.dpdu, hit.intr.dpdu);
+            Assert.Equal(expected[i].intr.faceIndex, hit.intr.faceIndex);
+        }
+    }
+
+    [Fact]
+    public void PreserveAreaAndMixedTrianglePositions()
+    {
+        if (!System.Runtime.Intrinsics.X86.Avx2.IsSupported || !System.Runtime.Intrinsics.X86.Fma.IsSupported)
+            return;
+        TriangleMesh mesh = new(new Transform(), false, [0, 1, 2],
+            [new(-1, -1, 0), new(1, -1, 0), new(0, 1, 0)], null, null, null, null);
+        BVHBatchInput area = new();
+        area.AddTriMesh(mesh, null, new Light?[1], default, false, null);
+        using var lightTree = MBVH8Tree.Build(area, 1, BVHAggregate.SplitMethod.SAH);
+        Assert.Equal(0, lightTree.CompactMeshes());
+        BVHBatchInput mixed = new();
+        mixed.AddTriMesh(mesh, null, null, default, false, null);
+        Sphere sphere = new(new Transform(), new Transform(), false, 0.1f, -0.1f, 0.1f, 360);
+        mixed.AddGeneric(new SimplePrimitive(sphere, null)); // force a shared-centroid mixed leaf
+        using var mixedTree = MBVH8Tree.Build(mixed, 1, BVHAggregate.SplitMethod.SAH);
+        Assert.Equal(0, mixedTree.CompactMeshes());
+        Assert.True(mixedTree.TryIntersect(new Ray(new Point3f(0.25f, 0, -1), new Vector3f(0, 0, 1)),
+                                           Infinity, out _));
+    }
+
+    [Theory]
     [InlineData(224)]
     [InlineData(256)]
     public void TraversalStackSpillsWithoutLosingPendingChildren(int capacity)

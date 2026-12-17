@@ -29,6 +29,7 @@ Rendering options:
                                 and come from error message text.)
   --disable-image-textures      Always return the average value of image textures.
   --disable-pixel-jitter        Always sample pixels at their centers.
+  --compact-meshes              Drop redundant CPU BVH triangle positions.
   --disable-texture-filtering   Point-sample all textures.
   --disable-wavelength-jitter   Always sample the same {NSpectrumSamples} wavelengths of light.
   --displacement-edge-scale <s> Scale target triangle edge length by given value.
@@ -182,6 +183,7 @@ Reformatting options:
             else if (ParseArg(args, ref iter, "debugstart", ref options.debugStart, onError) ||
                      ParseArg(args, ref iter, "disable-image-textures", ref options.disableImageTextures, onError) ||
                      ParseArg(args, ref iter, "disable-pixel-jitter", ref options.disablePixelJitter, onError) ||
+                     ParseArg(args, ref iter, "compact-meshes", ref options.compactMeshes, onError) ||
                      ParseArg(args, ref iter, "disable-texture-filtering", ref options.disableTextureFiltering,
                               onError) ||
                      ParseArg(args, ref iter, "disable-wavelength-jitter", ref options.disableWavelengthJitter,

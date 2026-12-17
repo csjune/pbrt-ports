@@ -184,6 +184,8 @@ public sealed class BVHAggregate : Primitive
         primitives = [];
         CHECK(batch.TotalPrimitives != 0);
         mbvh = MBVH8Tree.Build(batch, this.maxPrimsInNode, splitMethod, allowParallel);
+        if (Options.compactMeshes)
+            mbvh.CompactMeshes();
         rootBounds = mbvh.RootBounds;
     }
 

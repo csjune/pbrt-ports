@@ -1600,6 +1600,9 @@ public sealed class BasicScene
             aggregate = BVHAggregate.Create(topBatch, accelerator.parameters);
             accelerator.parameters.ReportUnused();
         }
+        // The regular CPU path already clears all build caches before rendering.
+        if (Options.compactMeshes && Options.wavefront)
+            BufferCaches.point3BufferCache.Clear();
         LastAggregateHasNullMaterial = hasNullMaterial;
         LOG_VERBOSE($"Finished top-level accelerator");
         return aggregate;

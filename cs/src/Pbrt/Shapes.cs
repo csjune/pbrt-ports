@@ -1905,9 +1905,19 @@ public sealed partial class Triangle : Shape
     {
         int vi = 3 * triIndex;
         int[] indices = mesh.vertexIndices;
-        int v2 = indices[vi + 2], v0 = indices[vi], v1 = indices[vi + 1];
         Point3f[] pts = mesh.p;
-        Point3f p0 = pts[v0], p1 = pts[v1], p2 = pts[v2];
+        return InteractionFromVertices(mesh, triIndex, ti, time, wo, pts[indices[vi]],
+                                       pts[indices[vi + 1]], pts[indices[vi + 2]]);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static SurfaceInteraction InteractionFromVertices(TriangleMesh mesh, int triIndex,
+        TriangleIntersection ti, Float time, Vector3f wo, Point3f p0, Point3f p1, Point3f p2)
+    {
+        int vi = 3 * triIndex;
+        int[] indices = mesh.vertexIndices;
+        int v2 = indices[vi + 2], v0 = indices[vi], v1 = indices[vi + 1];
         // Compute triangle partial derivatives
         // Compute deltas and matrix determinant for triangle partial derivatives
         GetUVs(mesh, v0, v1, v2, out Point2f uv0, out Point2f uv1, out Point2f uv2);

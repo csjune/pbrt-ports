@@ -367,6 +367,8 @@ C PGO uses the renderer's actual object order, not sorted filenames. The C and L
 
 `725eb22` keeps the [importance kernel](v4o/src/pbrt/lightsamplers.h) out of line so sampling and PMF evaluation cannot independently contract different operations. The [tests](v4o/src/pbrt/lightsamplers_test.cpp) now require exact probability agreement. All 470 tests passed with and without PGO, under both FP settings. This does not guarantee identical renders: in 176×176 crops at 8 spp, seed 31, default-FP PGO still differed on `bunny-cloud`, `head` and `villa` at one thread. With `PBRT_CONSERVATIVE_FP=ON` in both builds, those three matched at both one and eight threads. `bmw-m6` still varied: at one thread, 81 pixels differed between ordinary repeats and 75 between PGO and the first ordinary render. At eight threads those counts were 76 and 87.
 
+**Follow-up.** `408d38f` replaced the process-specific material addresses in the mix sampler with an ordered pair of scene-name hashes. Both PGO modes now enable conservative FP, and Clang tracks changes to the merged profile even when its filename is unchanged. With a new training run, all 471 tests passed and the same four crops matched the repeated conservative non-PGO renders at both one and eight threads, including `bmw-m6`. This comparison is not against the default FP build.
+
 ## Primary-ray packets
 
 A C Wavefront prototype grouped four camera rays only while they followed one common interior child. It resumed ordinary traversal on divergence and retained scalar tails and the media path. Hit results matched for 10,000 test rays. Odd-sized 87×89 crops at 5 spp also matched with and without compaction.

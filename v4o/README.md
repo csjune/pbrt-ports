@@ -48,16 +48,18 @@ ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 | `PBRT_ENABLE_LTO` | `ON` | Enables Clang ThinLTO + `ld.lld --icf=safe` (or GCC `-flto=auto`) in Release builds. |
 | `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
 | `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |
-| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Training uses atomic counters. Check the [image comparisons](../OPTIMIZATIONS.md#profile-guided-builds) before using a profile. |
+| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Both modes enable `PBRT_CONSERVATIVE_FP`; training uses atomic counters. Check the [image comparisons](../OPTIMIZATIONS.md#profile-guided-builds) before using a profile. |
 
 ### Optional PGO Build Example (Clang)
 
-Use fresh directories. This example uses `PBRT_CONSERVATIVE_FP=ON` for
-**both** training and use. Compare to a non-PGO build with that option also
-on, not to the default Release configuration. On the default FP path, PGO
+Use separate directories. `GENERATE` and `USE` enable `PBRT_CONSERVATIVE_FP`
+even when its cache entry is `OFF`. Compare to a non-PGO build with that option
+explicitly on, not to the default Release configuration. On the default FP path, PGO
 changed decoded pixels even in scenes with repeatable non-PGO renders. The
 conservative setting also selects different geometry and lighting kernels;
-it does not guarantee deterministic renders. See the [comparison](../OPTIMIZATIONS.md#profile-guided-builds).
+it does not guarantee deterministic renders. Clang builds track the contents
+of the merged profile, so replacing it at the same path rebuilds the affected
+objects. See the [comparison](../OPTIMIZATIONS.md#profile-guided-builds).
 
 ```sh
 cmake -S v4o -B v4o/build-pgo-gen -G Ninja -DCMAKE_BUILD_TYPE=Release \

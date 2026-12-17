@@ -133,6 +133,13 @@ else ()
   message (STATUS "Found -lprofiler: ${PROFILE_LIB}")
 endif ()
 
+# Profile-guided inlining must not change implicit FP contractions between
+# training and use. Compare these builds with a conservative non-PGO build.
+if (PBRT_PGO_MODE STREQUAL "GENERATE" OR PBRT_PGO_MODE STREQUAL "USE")
+  message (STATUS "v4o: Enabling PBRT_CONSERVATIVE_FP for PGO")
+  set (PBRT_CONSERVATIVE_FP ON)
+endif ()
+
 if (PBRT_CONSERVATIVE_FP)
   list (APPEND PBRT_DEFINITIONS "PBRT_CONSERVATIVE_FP")
 endif ()
@@ -228,8 +235,17 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     if (PBRT_PGO_PROFILE STREQUAL "")
       message (FATAL_ERROR "PBRT_PGO_MODE=USE requires PBRT_PGO_PROFILE to be set")
     endif ()
-    target_compile_options (pbrt_opt INTERFACE "$<$<COMPILE_LANGUAGE:CXX,C>:-fprofile-use=${PBRT_PGO_PROFILE};-Wno-profile-instr-out-of-date;-Wno-profile-instr-unprofiled>")
-    target_link_options (pbrt_opt INTERFACE "-fprofile-use=${PBRT_PGO_PROFILE}")
+    # A re-merged profile often has the same filename. Track the input and
+    # change the compiler command when its contents change, or ThinLTO may
+    # combine objects with conflicting ProfileSummary metadata.
+    set (_pbrt_profile "${PBRT_PGO_PROFILE}")
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT IS_DIRECTORY "${PBRT_PGO_PROFILE}")
+      file (SHA256 "${PBRT_PGO_PROFILE}" _pbrt_profile_hash)
+      set (_pbrt_profile "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/pbrt-${_pbrt_profile_hash}.profdata")
+      configure_file ("${PBRT_PGO_PROFILE}" "${_pbrt_profile}" COPYONLY)
+    endif ()
+    target_compile_options (pbrt_opt INTERFACE "$<$<COMPILE_LANGUAGE:CXX,C>:-fprofile-use=${_pbrt_profile};-Wno-profile-instr-out-of-date;-Wno-profile-instr-unprofiled>")
+    target_link_options (pbrt_opt INTERFACE "-fprofile-use=${_pbrt_profile}")
   endif ()
 endif ()
 

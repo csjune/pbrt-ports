@@ -2039,8 +2039,9 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, f32 max
     }
 
     if (!bm.oom) {
-        if (est_tris < 8192.0 || sys_parallel_nthreads() <= 1 || max_dist <= 0.0f || !c_isfinitef(max_dist)) {
-            // Serial DFS path (small meshes or single-threaded)
+        // Refinement order determines the order of the final face-normal sums.
+        // Use the same level order for large meshes even with a single worker.
+        if (est_tris < 8192.0 || max_dist <= 0.0f || !c_isfinitef(max_dist)) {
             for (usize i = 0; i < n_old_tris && !bm.oom; ++i) {
                 disp_refine_dfs(&bm, &emap, dist_fn, ctx, max_dist,
                                 old_tris[3 * i + 0], old_tris[3 * i + 1], old_tris[3 * i + 2], 0);

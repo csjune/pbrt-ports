@@ -350,6 +350,36 @@ static void test_ply_normal_order(void) {
     sys_free(tris);
 }
 
+static void test_ply_displacement_order(void) {
+    // Adjacent triangles with unequal refinement depths finish in different
+    // orders under DFS and BFS. Face order also controls the normal sum.
+    f32 p[] = { 0,0,0, 10,0,0, 10,10,0, 0,1,0 };
+    f32 uv[] = { 0,0, 1,0, 1,1, 0,0.1f };
+    i32 tris[] = { 0,1,2, 0,2,3 }, faces[] = { 7, 42 };
+    CTriQuadMesh in = { .p = p, .uv = uv, .n_verts = 4, .n_tris = 2,
+                        .tri_indices = tris, .tri_face_indices = faces };
+    CTriQuadMesh a = {}, b = {};
+    f32 amp = 0.5f;
+    sys_parallel_init(1);
+    EXPECT_TRUE(c_triquad_displace(&in, nullptr, 0.12f, wave_displace_eval, &amp, &a));
+    sys_parallel_init(4);
+    EXPECT_TRUE(c_triquad_displace(&in, nullptr, 0.12f, wave_displace_eval, &amp, &b));
+    sys_parallel_cleanup();
+    // Threads can claim shared midpoints in any order. Compare the actual
+    // corner attributes, not the allocation-dependent vertex indices.
+    bool same = a.n_tris > 8192 && a.n_tris == b.n_tris && a.n_verts == b.n_verts &&
+                memcmp(a.tri_face_indices, b.tri_face_indices, (usize)a.n_tris * sizeof(i32)) == 0;
+    for (i32 i = 0; same && i < 3 * a.n_tris; ++i) {
+        i32 ia = a.tri_indices[i], ib = b.tri_indices[i];
+        same = memcmp(a.p + 3 * ia, b.p + 3 * ib, 3 * sizeof(f32)) == 0 &&
+               memcmp(a.n + 3 * ia, b.n + 3 * ib, 3 * sizeof(f32)) == 0 &&
+               memcmp(a.uv + 2 * ia, b.uv + 2 * ib, 2 * sizeof(f32)) == 0;
+    }
+    EXPECT_TRUE(same);
+    c_triquad_free(&a);
+    c_triquad_free(&b);
+}
+
 static void test_ply_displace_dfs_and_bfs(void) {
     // 4a. Small mesh -> Serial DFS path (with quad + tri + face_indices)
     {
@@ -839,6 +869,7 @@ int c_main(int argc, char **argv, char **envp) {
     TEST_RUN(ply_convert_normals_roundtrip);
     TEST_RUN(ply_normal_order);
     TEST_RUN(ply_displace_dfs_and_bfs);
+    TEST_RUN(ply_displacement_order);
     TEST_RUN(ply_real_files);
     TEST_RUN(nanovdb_synthetic_types);
 #ifndef STUB_GZIP

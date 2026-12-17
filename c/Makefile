@@ -106,7 +106,13 @@ $(BUILD)/obj/tests/%.o: tests/%.c
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 
 # All 7 Zero-CRT, Zero-libc PBRT-v4 CLI Binaries
-$(BUILD)/pbrt: $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(SCENE_OBJS) $(INT_OBJS) $(BUILD)/obj/apps/pbrt_main.o
+PBRT_OBJS := $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(SCENE_OBJS) $(INT_OBJS) $(BUILD)/obj/apps/pbrt_main.o
+
+# Only renderer inputs, in link order (no stale test or tool objects).
+$(BUILD)/pbrt.objects: $(PBRT_OBJS) Makefile
+	@printf '%s\n' $(abspath $(PBRT_OBJS)) > $@
+
+$(BUILD)/pbrt: $(PBRT_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) $^ -o $@
 

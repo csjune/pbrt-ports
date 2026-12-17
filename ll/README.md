@@ -43,7 +43,7 @@ Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml
 python3 tools/gen_tables.py
 ./tools/gen_rgb2spec.sh
 
-# 2. Main renderer & library (77 files, 85 unit/E2E tests)
+# 2. Main renderer & library (116 unit/E2E tests)
 lml lint
 lml test
 lml build
@@ -57,8 +57,9 @@ done
 
 ## Documentation & Benchmarks
 
+- [Optional LLVM profile builds](../tools/README.md) (PGO or BOLT, separate from `lml build`)
 - **ABI & Internal Layout**: [docs/ABI.md](docs/ABI.md)
-- **4-Way Benchmarks (`pbrt-v4` vs `cs/` vs `v4o/` vs `ll/`)**: See the [root README](../README.md#4-way-benchmark).
+- **5-Way Benchmarks**: See the [root README](../README.md#5-way-benchmark).
 
 ## License
 

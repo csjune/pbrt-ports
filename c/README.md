@@ -56,6 +56,8 @@ make BUILD=build/full LTO=full -j build/full/pbrt build/full/c_test
 ./build/full/c_test
 ```
 
+For separate C ThinLTO instrumentation, profile reuse and BOLT inputs, see the [optional LLVM profile builds](../tools/README.md).
+
 ## Optional render-time mesh compaction
 
 `pbrt --compact-meshes scene.pbrt` releases the indexed position array of a

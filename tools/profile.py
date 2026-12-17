@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Relink the C/LL renderer for LLVM 23 IR profiling or BOLT (Linux x86-64)."""
+
+import argparse
+from pathlib import Path
+import re
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def ll_inputs(build):
+    # The pinned LML CLI records the *ordered* renderer inputs here. Do not
+    # glob the object cache: it can contain tests, stale packages and other CPUs.
+    stamp = (build / 'pbrt.link.stamp').read_bytes()
+    header, _, body = stamp.partition(b'bcs:\n')
+    bcs, _, libs = body.partition(b'libs:\n')
+    # v2: binary digest + marker, compiler digest, linker, target, arch,
+    # OS/opt/ThinLTO/ELF/Windows/noCRT and CPU, sample profile, entry, ...
+    fields = header[16:].split(b'\0')
+    settings = b'1\n4\n0\n0\n0\n0\nnative'  # Linux, O3, Full LTO, default ELF
+    if (not header[16:].startswith(b'lml-link-v2\n') or
+            fields[3:7] != [b'x86_64', settings, b'', b'_start'] or
+            len(libs) != 16 or not bcs):
+        raise SystemExit('Expected a native Linux x86-64 LML v2 Full LTO build without libraries')
+    return [Path(bc.decode()) for bc in bcs.split(b'\0') if bc]
+
+
+def verify(exe, entry, training):
+    deps = sp.check_output(['llvm-readobj', '--needed-libs', exe], text=True)
+    if not re.search(r'NeededLibraries\s*\[\s*\]', deps):
+        raise SystemExit(deps)
+    symbols = set(sp.check_output(['llvm-nm', '--defined-only', '--just-symbol-name', exe],
+                                  text=True).splitlines())
+    markers = {f'__wrap_{entry}', '__llvm_profile_write_buffer', '__start___llvm_prf_cnts'}
+    if training and not markers <= symbols:
+        raise SystemExit('Missing profile writer or counters')
+    if not training and markers & symbols:
+        raise SystemExit('Training instrumentation found in a non-training binary')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('port', choices=['c', 'll'])
+    parser.add_argument('--build', type=Path, help='input directory (default: PORT/build)')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--generate', action='store_true', help='write raw profiles to fd 9')
+    mode.add_argument('--use', type=Path, metavar='PROFILE', help='merged IR profile')
+    mode.add_argument('--relocs', action='store_true', help='static input for llvm-bolt')
+    args = parser.parse_args()
+    src = ROOT / args.port
+    build = args.build.resolve() if args.build else src / 'build'
+    ll = args.port == 'll'
+    if ll:
+        inputs = ll_inputs(build)
+        entry = 'pbrt_entry'
+        linker = ['ld.lld', '-plugin-opt=mcpu=native', '-static', '-z', 'noseparate-code',
+                  '--gc-sections', '--icf=safe', '--lto-O3', '--build-id=none', '-e', '_start']
+    else:
+        inputs = [Path(p) for p in (build / 'pbrt.objects').read_text().splitlines()]
+        entry = 'c_main'
+        linker = ['clang', '-nostdlib', '-fuse-ld=lld', '-flto=thin',
+                  '-Wl,-e,_start,--gc-sections,--icf=safe,--lto-O3,--build-id=none',
+                  '-Wl,-mllvm,-import-instr-limit=800']
+        # Match the Clang PIE driver for normal builds. Static BOLT instrumentation
+        # uses a periodic dump instead of the CRT's missing DT_FINI hook.
+        if args.relocs:
+            linker.append('-static')
+    ld = '' if ll else '-Wl,'
+    name = 'pbrt-gen' if args.generate else 'pbrt-pgo' if args.use else 'pbrt-relocs'
+    with tempfile.TemporaryDirectory(dir=build) as tmp:
+        work = Path(tmp)
+        if args.relocs:
+            linker += [ld + '--emit-relocs', *inputs]
+        else:
+            opts = ['opt', '-disable-vp']  # compiler-rt buffer API only, no value profiler
+            if not ll:
+                opts += ['-module-summary', '-module-hash']  # preserve ThinLTO
+            if args.generate:
+                opts += ['-passes=pgo-instr-gen,instrprof', '-instrprof-atomic-counter-update-all']
+            else:
+                opts += ['-passes=pgo-instr-use', f'-pgo-test-profile-file={args.use.resolve()}']
+            for i, obj in enumerate(inputs):
+                if not ll and obj.name == 'start_x86_64.o':  # assembly
+                    linker.append(obj)
+                    continue
+                out = work / f'{i}.o'
+                sp.run([*opts, obj, '-o', out], check=True)
+                linker.append(out)
+            if args.generate:
+                writer = work / 'writer.o'
+                sp.run(['clang', '-ffreestanding', '-fno-stack-protector', '-O2',
+                        *(['-DPBRT_LL'] if ll else []), '-c', ROOT / 'tools/profile_writer.c',
+                        '-o', writer], check=True)
+                rt = sp.check_output(['clang', '--print-runtime-dir'], text=True).strip()
+                linker += [ld + f'--wrap={entry}', writer, Path(rt) / 'libclang_rt.profile.a']
+        exe = work / name
+        sp.run([*linker, '-o', exe], cwd=src, check=True)
+        verify(exe, entry, args.generate)
+        print(exe.replace(build / name))
+
+
+if __name__ == '__main__':
+    main()

@@ -27,7 +27,8 @@
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
-  float, i32, i32, i32, i32, i32, i32
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f ; shading dndu, dndv
 }
 ; Prepared per-interaction BSDF shading state (LL3: evaluate frame, roughness,
 ; regularization, dispersion eta, and textured spectral albedos once per hit).
@@ -1173,8 +1174,17 @@ bump_tang_done:
   %gv = fdiv float %dd_v, %dv
   %ns_u = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ns, float %gu)
   %ns_v = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ns, float %gv)
-  %dpdus = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %dpdu, %struct.Vec3f %ns_u)
-  %dpdvs = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %dpdv, %struct.Vec3f %ns_v)
+  ; d(P + h*N)/du = dP/du + dh/du*N + h*dN/du (and likewise for v).
+  %dnu_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 15
+  %dnv_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 16
+  %dnu = load %struct.Vec3f, ptr %dnu_p, align 4
+  %dnv = load %struct.Vec3f, ptr %dnv_p, align 4
+  %hu = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dnu, float %d0)
+  %hv = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dnv, float %d0)
+  %pu0 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %dpdu, %struct.Vec3f %ns_u)
+  %pv0 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %dpdv, %struct.Vec3f %ns_v)
+  %dpdus = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pu0, %struct.Vec3f %hu)
+  %dpdvs = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pv0, %struct.Vec3f %hv)
 
   %ns_raw = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdus, %struct.Vec3f %dpdvs)
   %l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ns_raw)

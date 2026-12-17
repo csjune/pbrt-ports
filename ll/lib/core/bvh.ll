@@ -14,7 +14,8 @@
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
-  float, i32, i32, i32, i32, i32, i32
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f ; shading dndu, dndv
 }
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 %struct.PbrtShape = type {
@@ -7856,6 +7857,15 @@ xform_hit:
   store %struct.Vec3f %ns_w, ptr %op4, align 4
   store %struct.Vec3f %dpdu_w, ptr %op5, align 4
   store %struct.Vec3f %dpdv_w, ptr %op6, align 4
+  ; Normal partials transform as normals, without unit normalization.
+  %op15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15
+  %op16 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 16
+  %du_obj = load %struct.Vec3f, ptr %op15, align 4
+  %dv_obj = load %struct.Vec3f, ptr %op16, align 4
+  %du_w = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %du_obj)
+  %dv_w = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %dv_obj)
+  store %struct.Vec3f %du_w, ptr %op15, align 4
+  store %struct.Vec3f %dv_w, ptr %op16, align 4
   ret i32 1
 
 miss:

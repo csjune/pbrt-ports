@@ -104,6 +104,14 @@ Core OS, filesystem, math, compression, and threading primitives come directly f
   ptr                   ; 4:levels ([n_levels x %struct.PbrtImage])
 }
 
+%struct.SurfaceInteraction = type {
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ; 0:p, 1:pError, 2:wo
+  %struct.Vec3f, %struct.Vec3f,               ; 3:n, 4:shading n
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, ; 5:dpdu, 6:dpdv, 7:uv
+  float, i32, i32, i32, i32, i32, i32,         ; 8:t, material, light, mesh, face, inside, outside
+  %struct.Vec3f, %struct.Vec3f                ; 15,16:shading dndu,dndv (zero if unavailable)
+}
+
 %struct.PbrtTriMeshData = type {
   i32, i32, ; 0:n_verts, 1:n_tris
   ptr,      ; 2:P (n_verts * 3 float)

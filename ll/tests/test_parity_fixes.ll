@@ -63,7 +63,8 @@
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
-  float, i32, i32, i32, i32, i32, i32
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f ; shading dndu, dndv
 }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PbrtSampler = type {
@@ -1054,6 +1055,7 @@ entry:
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %pts = alloca [3 x %struct.Vec3f], align 4
   %nrms = alloca [3 x %struct.Vec3f], align 4
+  %zero_uvs = alloca [3 x %struct.Vec2f], align 4
   %idxs = alloca [3 x i32], align 4
 
   ; 1. Verify pbrt_tri_intersect sets bit 30 (1073741824) in si.f11 iff mesh.N != null
@@ -1106,6 +1108,25 @@ entry:
   %ok_h2 = icmp ne i32 %h2, 0
   %ok_flag0 = icmp eq i32 %f11_1, 7
   %ok_flag1 = icmp eq i32 %f11_2, 1073741831 ; 7 | (1 << 30)
+
+  ; Collapsed UVs with non-collinear normals still have a normal frame.
+  store [3 x %struct.Vec2f] zeroinitializer, ptr %zero_uvs, align 4
+  %mf4 = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 4
+  store ptr %zero_uvs, ptr %mf4, align 8
+  store %struct.Vec3f { float 1.0, float 0.0, float 1.0 }, ptr %n1p, align 4
+  store %struct.Vec3f { float 0.0, float 1.0, float 1.0 }, ptr %n2p, align 4
+  %h3 = call i32 @pbrt_tri_intersect(ptr %mesh, i32 7, i32 0, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, ptr %si_hit2)
+  %du3p = getelementptr %struct.SurfaceInteraction, ptr %si_hit2, i64 0, i32 15
+  %dv3p = getelementptr %struct.SurfaceInteraction, ptr %si_hit2, i64 0, i32 16
+  %du3 = load %struct.Vec3f, ptr %du3p, align 4
+  %dv3 = load %struct.Vec3f, ptr %dv3p, align 4
+  %len_u = call float @pbrt_vec3_len_sq(%struct.Vec3f %du3)
+  %len_v = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv3)
+  %unit_u = fcmp oeq float %len_u, 1.0
+  %unit_v = fcmp oeq float %len_v, 1.0
+  %unit = and i1 %unit_u, %unit_v
+  %ok_h3 = icmp ne i32 %h3, 0
+  %frame_ok = and i1 %ok_h3, %unit
 
   ; 2. Verify pbrt_apply_bump_map_diff on h(u,v)=v with |dpdu|=4, |dpdv|=5:
   ;    no-N:  ns.y / ns.z = -1/5 = -0.20 (uses geometric dpdv)
@@ -1169,11 +1190,25 @@ chk_f10:
   %ok_sa = call i1 @approx_f(float %slope_a, float 0xBFC99999A0000000, float 0x3F50624DE0000000) ; -0.20 +- 0.001
   %ok_sb = call i1 @approx_f(float %slope_b, float -0.25, float 0x3F50624DE0000000) ; -0.25 +- 0.001
 
+  ; At v=0.5 a dN/dv of (0,2,0) increases the bitangent's y from 4 to 5.
+  store %struct.SurfaceInteraction %si_v, ptr %si_has_n, align 4
+  store i32 1073741824, ptr %sb_f11, align 4
+  %dv_p = getelementptr %struct.SurfaceInteraction, ptr %si_has_n, i64 0, i32 16
+  store %struct.Vec3f { float 0.0, float 2.0, float 0.0 }, ptr %dv_p, align 4
+  call void @pbrt_apply_bump_map_diff(ptr %mats, i32 %nm, ptr %texs, ptr %si_has_n, <4 x float> zeroinitializer)
+  %nsc = load %struct.Vec3f, ptr %sb_ns, align 4
+  %cy = extractvalue %struct.Vec3f %nsc, 1
+  %cz = extractvalue %struct.Vec3f %nsc, 2
+  %slope_c = fdiv float %cy, %cz
+  %ok_sc = call i1 @approx_f(float %slope_c, float 0xBFC99999A0000000, float 0x3F50624DE0000000)
+
   %c0 = and i1 %ok_h1, %ok_h2
   %c1 = and i1 %ok_flag0, %ok_flag1
   %c2 = and i1 %ok_sa, %ok_sb
   %c01 = and i1 %c0, %c1
-  %ok10 = and i1 %c01, %c2
+  %tangents = and i1 %c01, %c2
+  %slopes = and i1 %tangents, %ok_sc
+  %ok10 = and i1 %slopes, %frame_ok
   %ok10_i = zext i1 %ok10 to i32
   call void @lml_test_record(ptr @t_fix10, i32 %ok10_i)
   call void @pbrt_scene_free(ptr %sc)
@@ -1549,6 +1584,7 @@ fail:
   ret i1 false
 }
 
+declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 declare float @llvm.sqrt.f32(float)
 @ns_test = private unnamed_addr constant [29 x i8] c"parity/vertex_normal_weights\00"
 @ns_ply_path = private unnamed_addr constant [22 x i8] c"/tmp/pbrt-normals.ply\00"
@@ -1579,7 +1615,27 @@ check:
   %rz = fdiv float %ratio, %root
   %xok = call i1 @approx_f(float %nx, float %rx, float 0x3EB0C6F7A0000000)
   %zok = call i1 @approx_f(float %nz, float %rz, float 0x3EB0C6F7A0000000)
-  %ok = and i1 %xok, %zok
+  %normal = and i1 %xok, %zok
+  ; With default triangle UVs, dN/du = N1-N0, dN/dv = N2-N1.
+  ; These must preserve the same unnormalized source weights as ns.
+  %mesh_p = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 11
+  %mesh = load i32, ptr %mesh_p, align 4
+  %tri = icmp sge i32 %mesh, 0
+  %up = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 15
+  %vp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 16
+  %u = load %struct.Vec3f, ptr %up, align 4
+  %v = load %struct.Vec3f, ptr %vp, align 4
+  %ux = extractvalue %struct.Vec3f %u, 0
+  %uz = extractvalue %struct.Vec3f %u, 2
+  %target = fdiv float 2.0, %ratio
+  %ux_ok = fcmp oeq float %ux, %target
+  %uz_ok = fcmp oeq float %uz, -2.0
+  %u_ok = and i1 %ux_ok, %uz_ok
+  %v2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %v)
+  %v_ok = fcmp oeq float %v2, 0.0
+  %partials = and i1 %u_ok, %v_ok
+  %checked = select i1 %tri, i1 %partials, i1 true
+  %ok = and i1 %normal, %checked
   ret i1 %ok
 fail:
   ret i1 false

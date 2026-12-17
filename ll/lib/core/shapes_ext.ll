@@ -18,7 +18,8 @@
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
-  float, i32, i32, i32, i32, i32, i32
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f ; shading dndu, dndv
 }
 
 ; Stored in PbrtShape.extra_ptr when kind == 3 (world-space control points)
@@ -806,6 +807,10 @@ store_si:
   store i32 %shape_id, ptr %s12, align 4
   store i32 %in_med, ptr %s13, align 4
   store i32 %out_med, ptr %s14, align 4
+  %s15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15
+  store %struct.Vec3f zeroinitializer, ptr %s15, align 4
+  %s16 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 16
+  store %struct.Vec3f zeroinitializer, ptr %s16, align 4
   ret void
 }
 

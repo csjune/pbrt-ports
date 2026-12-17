@@ -10,7 +10,8 @@
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
-  float, i32, i32, i32, i32, i32, i32
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f ; shading dndu, dndv
 }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,

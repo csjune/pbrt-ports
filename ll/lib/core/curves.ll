@@ -12,7 +12,8 @@
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
-  float, i32, i32, i32, i32, i32, i32
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f ; shading dndu, dndv
 }
 
 ; %struct.PbrtCurve (120 bytes, world-space cubic Bezier curve segment):
@@ -1623,6 +1624,10 @@ dpdv_done:
   store i32 %curve_id, ptr %si12, align 4
   store i32 %in_med, ptr %si13, align 4
   store i32 %out_med, ptr %si14, align 4
+  %si15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15
+  store %struct.Vec3f zeroinitializer, ptr %si15, align 4
+  %si16 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 16
+  store %struct.Vec3f zeroinitializer, ptr %si16, align 4
   ret void
 }
 

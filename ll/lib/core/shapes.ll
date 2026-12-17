@@ -11,7 +11,8 @@
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec2f,
-  float, i32, i32, i32, i32, i32, i32
+  float, i32, i32, i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f ; shading dndu, dndv
 }
 ; 0:n_verts, 1:n_tris, 2:P (float* 3*nv), 3:N (float* 3*nv or null),
 ; 4:UV (float* 2*nv or null), 5:indices (i32* 3*nt),
@@ -537,6 +538,25 @@ entry:
   ret i32 %ok
 }
 
+declare float @pbrt_diff_of_products(float, float, float, float) nounwind memory(none)
+
+; Compute each component of (a*x - b*y)/det with cancellation compensation.
+define internal %struct.Vec3f @tri_partial(float %a, %struct.Vec3f %x, float %b, %struct.Vec3f %y, float %inv_det) nounwind memory(none) alwaysinline {
+entry:
+  %x0 = extractvalue %struct.Vec3f %x, 0
+  %x1 = extractvalue %struct.Vec3f %x, 1
+  %x2 = extractvalue %struct.Vec3f %x, 2
+  %y0 = extractvalue %struct.Vec3f %y, 0
+  %y1 = extractvalue %struct.Vec3f %y, 1
+  %y2 = extractvalue %struct.Vec3f %y, 2
+  %n0 = call float @pbrt_diff_of_products(float %a, float %x0, float %b, float %y0)
+  %n1 = call float @pbrt_diff_of_products(float %a, float %x1, float %b, float %y1)
+  %n2 = call float @pbrt_diff_of_products(float %a, float %x2, float %b, float %y2)
+  %numer = call %struct.Vec3f @pbrt_vec3_make(float %n0, float %n1, float %n2)
+  %res = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %numer, float %inv_det)
+  ret %struct.Vec3f %res
+}
+
 define dso_local void @pbrt_tri_fill_si(ptr readonly captures(none) %mesh, i32 %mesh_id, i32 %tri_idx, %struct.Vec3f %rd, float %t, float %b0, float %b1, float %b2, ptr noalias writeonly captures(none) %out_si) nounwind memory(read, argmem: readwrite) {
 entry:
   %dpdu_a = alloca %struct.Vec3f, align 4
@@ -642,6 +662,9 @@ interp_n:
 use_gn:
   br label %done_n
 done_n:
+  %n0_in = phi %struct.Vec3f [ %n0, %interp_n ], [ zeroinitializer, %use_gn ]
+  %n1_in = phi %struct.Vec3f [ %n1, %interp_n ], [ zeroinitializer, %use_gn ]
+  %n2_in = phi %struct.Vec3f [ %n2, %interp_n ], [ zeroinitializer, %use_gn ]
   %ns = phi %struct.Vec3f [ %ns_c, %interp_n ], [ %gn, %use_gn ]
   %n_fin = call %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %gn, %struct.Vec3f %ns)
 
@@ -689,36 +712,24 @@ done_uv:
   %duv12y = fsub float %c_v1, %c_v2
   %dp02 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v0, %struct.Vec3f %v2)
   %dp12 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v2)
-  %d02x_d = fpext float %duv02x to double
-  %d02y_d = fpext float %duv02y to double
-  %d12x_d = fpext float %duv12x to double
-  %d12y_d = fpext float %duv12y to double
-  %uv_d0 = fmul double %d02x_d, %d12y_d
-  %uv_d1 = fmul double %d02y_d, %d12x_d
-  %uv_det_d = fsub double %uv_d0, %uv_d1
-  %uv_det_abs = call double @llvm.fabs.f64(double %uv_det_d)
-  %uv_det_ok = fcmp ogt double %uv_det_abs, 1.0e-12
+  %det_uv = call float @pbrt_diff_of_products(float %duv02x, float %duv12y, float %duv02y, float %duv12x)
+  %det_abs = call float @llvm.fabs.f32(float %det_uv)
+  %uv_det_ok = fcmp oge float %det_abs, 0x3E112E0BE0000000 ; 1e-9f
   br i1 %uv_det_ok, label %uv_deriv, label %fb_deriv
 
 uv_deriv:
-  %inv_uvd_d = fdiv double 1.0, %uv_det_d
-  %inv_uvd = fptrunc double %inv_uvd_d to float
-  %s_du0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dp02, float %duv12y)
-  %s_du1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dp12, float %duv02y)
-  %s_du2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %s_du0, %struct.Vec3f %s_du1)
-  %dpdu_uv = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %s_du2, float %inv_uvd)
-  %nd12x = fneg float %duv12x
-  %s_dv0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dp02, float %nd12x)
-  %s_dv1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dp12, float %duv02x)
-  %s_dv2 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %s_dv0, %struct.Vec3f %s_dv1)
-  %dpdv_uv = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %s_dv2, float %inv_uvd)
+  %inv_uvd = fdiv float 1.0, %det_uv
+  %dpdu_uv = call %struct.Vec3f @tri_partial(float %duv12y, %struct.Vec3f %dp02, float %duv02y, %struct.Vec3f %dp12, float %inv_uvd)
+  %dpdv_uv = call %struct.Vec3f @tri_partial(float %duv02x, %struct.Vec3f %dp12, float %duv12x, %struct.Vec3f %dp02, float %inv_uvd)
   %uv_cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dpdu_uv, %struct.Vec3f %dpdv_uv)
   %uv_cr2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %uv_cr)
   %uv_cr_ok = fcmp ogt float %uv_cr2, 0.0
   br i1 %uv_cr_ok, label %done_deriv, label %fb_deriv
 
 fb_deriv:
-  call void @pbrt_coordinate_system(%struct.Vec3f %ns, ptr %dpdu_a, ptr %dpdv_a)
+  ; v4 uses Cross(p2 - p0, p1 - p0) for the fallback frame.
+  %fb_normal = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
+  call void @pbrt_coordinate_system(%struct.Vec3f %fb_normal, ptr %dpdu_a, ptr %dpdv_a)
   %dpdu_fb = load %struct.Vec3f, ptr %dpdu_a, align 4
   %dpdv_fb = load %struct.Vec3f, ptr %dpdv_a, align 4
   br label %done_deriv
@@ -762,6 +773,36 @@ done_deriv:
   store i32 %tri_idx, ptr %f12, align 4
   store i32 %in_med, ptr %f13, align 4
   store i32 %out_med, ptr %f14, align 4
+  %f15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15
+  %f16 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 16
+  br i1 %has_n, label %normal_deltas, label %flat
+
+normal_deltas:
+  ; Differentiate the vertex normals, not the normalized shading normal.
+  %dn02 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %n0_in, %struct.Vec3f %n2_in)
+  %dn12 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %n1_in, %struct.Vec3f %n2_in)
+  br i1 %uv_det_ok, label %normal_deriv, label %degenerate_uv
+normal_deriv:
+  %inv_dn = fdiv float 1.0, %det_uv
+  %dndu = call %struct.Vec3f @tri_partial(float %duv12y, %struct.Vec3f %dn02, float %duv02y, %struct.Vec3f %dn12, float %inv_dn)
+  %dndv = call %struct.Vec3f @tri_partial(float %duv02x, %struct.Vec3f %dn12, float %duv12x, %struct.Vec3f %dn02, float %inv_dn)
+  store %struct.Vec3f %dndu, ptr %f15, align 4
+  store %struct.Vec3f %dndv, ptr %f16, align 4
+  ret void
+degenerate_uv:
+  ; v4 falls back to a frame in normal space if the UVs collapse.
+  %dn20 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dn02)
+  %dn10 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %n1_in, %struct.Vec3f %n0_in)
+  %dn = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dn20, %struct.Vec3f %dn10)
+  %dn2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %dn)
+  %varying = fcmp ogt float %dn2, 0.0
+  br i1 %varying, label %normal_frame, label %flat
+normal_frame:
+  call void @pbrt_coordinate_system(%struct.Vec3f %dn, ptr %f15, ptr %f16)
+  ret void
+flat:
+  store %struct.Vec3f zeroinitializer, ptr %f15, align 4
+  store %struct.Vec3f zeroinitializer, ptr %f16, align 4
   ret void
 }
 
@@ -1998,6 +2039,10 @@ store_sph_fast:
   store i32 %shape_id, ptr %sf12, align 4
   store i32 %in_med_sf, ptr %sf13, align 4
   store i32 %out_med_sf, ptr %sf14, align 4
+  %sf15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15
+  store %struct.Vec3f zeroinitializer, ptr %sf15, align 4
+  %sf16 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 16
+  store %struct.Vec3f zeroinitializer, ptr %sf16, align 4
   ret i32 1
 
 do_sph_full:
@@ -2206,6 +2251,10 @@ finish:
   store i32 %shape_id, ptr %f12, align 4
   store i32 %in_med, ptr %f13, align 4
   store i32 %out_med, ptr %f14, align 4
+  %f15 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 15
+  store %struct.Vec3f zeroinitializer, ptr %f15, align 4
+  %f16 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 16
+  store %struct.Vec3f zeroinitializer, ptr %f16, align 4
   ret i32 1
 
 miss:

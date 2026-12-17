@@ -177,7 +177,7 @@ TEST(BVHLightSampling, Point) {
             EXPECT_GT(sampledLight->p, 0);
             sumWt[lightToIndex[sampledLight->light]] += 1 / (sampledLight->p * nSamples);
 
-            EXPECT_FLOAT_EQ(sampledLight->p, distrib.PMF(intr, sampledLight->light));
+            EXPECT_EQ(sampledLight->p, distrib.PMF(intr, sampledLight->light));
         }
 
         for (int i = 0; i < lights.size(); ++i) {
@@ -229,7 +229,7 @@ TEST(BVHLightSampling, PointVaryPower) {
             EXPECT_GT(pdf, 0);
             sumWt[lightToIndex[light]] += 1 / (pdf * nSamples);
 
-            EXPECT_LT(std::abs(distrib.PMF(intr, light) - pdf) / pdf, 1e-4);
+            EXPECT_EQ(pdf, distrib.PMF(intr, light));
         }
 
         for (int i = 0; i < lights.size(); ++i) {
@@ -260,7 +260,7 @@ TEST(BVHLightSampling, PointVaryPower) {
             EXPECT_GT(pdf, 0);
             ++counts[lightToIndex[light]];
 
-            EXPECT_FLOAT_EQ(pdf, distrib.PMF(intr, light));
+            EXPECT_EQ(pdf, distrib.PMF(intr, light));
         }
 
         for (int i = 0; i < lights.size(); ++i) {
@@ -371,7 +371,7 @@ TEST(BVHLightSampling, PdfMethod) {
             // It's actually legit to sometimes get no lights; as the bounds
             // tighten up as we get deeper in the tree, it may turn out that
             // the path we followed didn't have any lights after all.
-            EXPECT_FLOAT_EQ(sampledLight->p, distrib.PMF(intr, sampledLight->light));
+            EXPECT_EQ(sampledLight->p, distrib.PMF(intr, sampledLight->light));
     }
 }
 

@@ -220,13 +220,10 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
   endif ()
 
   if (PBRT_PGO_MODE STREQUAL "GENERATE")
-    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-      target_compile_options (pbrt_opt INTERFACE "$<$<COMPILE_LANGUAGE:CXX,C>:-fprofile-generate>")
-      target_link_options (pbrt_opt INTERFACE "-fprofile-generate")
-    else ()
-      target_compile_options (pbrt_opt INTERFACE "$<$<COMPILE_LANGUAGE:CXX,C>:-fprofile-generate>")
-      target_link_options (pbrt_opt INTERFACE "-fprofile-generate")
-    endif ()
+    # Multiple render workers update the same counters during training.
+    target_compile_options (pbrt_opt INTERFACE
+      "$<$<COMPILE_LANGUAGE:CXX,C>:-fprofile-generate;-fprofile-update=atomic>")
+    target_link_options (pbrt_opt INTERFACE "-fprofile-generate")
   elseif (PBRT_PGO_MODE STREQUAL "USE")
     if (PBRT_PGO_PROFILE STREQUAL "")
       message (FATAL_ERROR "PBRT_PGO_MODE=USE requires PBRT_PGO_PROFILE to be set")

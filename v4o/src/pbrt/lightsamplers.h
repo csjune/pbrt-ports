@@ -284,6 +284,9 @@ class CompactLightBounds {
     };
     Decoded Decode(Vector3f scale) const;
 
+    // Sample and PMF must evaluate the same weights. Inlining this kernel
+    // separately can change FMA contraction between the two paths under PGO.
+    PBRT_NOINLINE
     static void Importance2(const Siblings &siblings, Vector3f pRel,
                             Vector3f halfDiagScale, Normal3f n, bool hasNormal,
                             Float *imp0, Float *imp1) {

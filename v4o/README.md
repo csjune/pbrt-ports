@@ -36,7 +36,7 @@ cmake -S v4o -B v4o/build -G Ninja \
   -DCMAKE_CXX_COMPILER=clang++
 ninja -C v4o/build pbrt imgtool pbrt_test
 
-# Run full unit test suite (446 tests incl. 165 AnalyticTestScenes)
+# Run full unit test suite (470 tests)
 ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 ```
 
@@ -48,26 +48,35 @@ ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 | `PBRT_ENABLE_LTO` | `ON` | Enables Clang ThinLTO + `ld.lld --icf=safe` (or GCC `-flto=auto`) in Release builds. |
 | `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
 | `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |
-| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Measured **+6∼9% additional speedup** (and ∼1.5∼2 MB lower RSS) across benchmark scenes on top of Release ThinLTO. |
+| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Training uses atomic counters. Check the [image comparisons](../OPTIMIZATIONS.md#profile-guided-builds) before using a profile. |
 
 ### Optional PGO Build Example (Clang)
 
+Use fresh directories. This example uses `PBRT_CONSERVATIVE_FP=ON` for
+**both** training and use. Compare to a non-PGO build with that option also
+on, not to the default Release configuration. On the default FP path, PGO
+changed decoded pixels even in scenes with repeatable non-PGO renders. The
+conservative setting also selects different geometry and lighting kernels;
+it does not guarantee deterministic renders. See the [comparison](../OPTIMIZATIONS.md#profile-guided-builds).
+
 ```sh
 cmake -S v4o -B v4o/build-pgo-gen -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DPBRT_PGO_MODE=GENERATE
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DPBRT_CONSERVATIVE_FP=ON -DPBRT_PGO_MODE=GENERATE
 ninja -C v4o/build-pgo-gen pbrt imgtool
-LLVM_PROFILE_FILE="v4o/pgo_%p_%m.profraw" v4o/build-pgo-gen/pbrt --spp 16 scene.pbrt
-llvm-profdata merge -output=v4o/v4o.profdata v4o/pgo_*.profraw
+LLVM_PROFILE_FILE="v4o/build-pgo-gen/pgo_%p_%m.profraw" v4o/build-pgo-gen/pbrt --spp 16 scene.pbrt
+llvm-profdata merge -output=v4o/build-pgo-gen/train.profdata v4o/build-pgo-gen/pgo_*.profraw
 
-cmake -S v4o -B v4o/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -S v4o -B v4o/build-pgo-use -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-  -DPBRT_PGO_MODE=USE -DPBRT_PGO_PROFILE="$PWD/v4o/v4o.profdata"
-ninja -C v4o/build pbrt imgtool
+  -DPBRT_CONSERVATIVE_FP=ON -DPBRT_PGO_MODE=USE \
+  -DPBRT_PGO_PROFILE="$PWD/v4o/build-pgo-gen/train.profdata"
+ninja -C v4o/build-pgo-use pbrt imgtool pbrt_test
+ctest --test-dir v4o/build-pgo-use -R pbrt_unit_test --output-on-failure
 ```
 
 ## Benchmarks
 
-For full apples-to-apples **4-Way Benchmarks (`pbrt-v4` vs `cs/` vs `v4o/` vs `ll/`)**, see the [root README](../README.md#4-way-benchmark).
+For full apples-to-apples **5-Way Benchmarks**, see the [root README](../README.md#5-way-benchmark).
 
 ## License
 

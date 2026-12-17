@@ -6,7 +6,7 @@ An aggressively optimized, standalone C++20 fork of [pbrt-v4](https://github.com
 
 - **Build & Toolchain (`CMakeLists.txt`)**:
   - C++20, Clang 23 ThinLTO + `ld.lld` (`--icf=safe`, `--lto-O3`, `-import-instr-limit=300`), hidden visibility, `-fno-math-errno -fno-trapping-math -fno-plt -fomit-frame-pointer`, Release builds without `-rdynamic`, runtime AVX2+FMA multi-versioning (`[[gnu::target("avx2,fma")]]`) for portable builds, and unified optimization flags across `pbrt_lib`, `flip_lib`, `sky_lib`, and `pspec`.
-  - Configurable `PBRT_CONSERVATIVE_FP` (`OFF` by default for selective `-ffp-contract=fast` while preserving `#pragma clang fp contract(off)` on exact-rounding primitives like `TwoProd`, `TwoSum`, `DifferenceOfProducts`, `AddRoundUp/Down`, and `IntersectTriangle`; set `ON` for strict bit-exact mode).
+  - Configurable `PBRT_CONSERVATIVE_FP` (`OFF` by default for selective `-ffp-contract=fast` while preserving `#pragma clang fp contract(off)` on exact-rounding primitives like `TwoProd`, `TwoSum`, `DifferenceOfProducts`, `AddRoundUp/Down`, and `IntersectTriangle`; set `ON` to disable implicit FP contraction).
   - Built-in optional PGO hooks (`PBRT_PGO_MODE=GENERATE|USE` + `PBRT_PGO_PROFILE`).
 - **8-Wide MBVH8, Inline Triangle/Curve Blocks & Fast Scene Build (`cpu/aggregates.h/.cpp`, `util/mesh.cpp`, `parser.cpp`)**:
   - Collapses the SAH binary BVH (built with 32B SIMD bounds + ping-pong parallel top-splits + LPT scheduling) into 64-byte-aligned 8-wide **MBVH8** nodes (256 B = 4 cache lines) with AVX2 8-wide slab tests (6-FMA fast path guarded against axis-aligned `0 * Inf` NaNs) and front-to-back `tMin`-pruned traversal.
@@ -19,7 +19,7 @@ An aggressively optimized, standalone C++20 fork of [pbrt-v4](https://github.com
 - **SIMD Spectral Math, Shading, Geometry & Sampling**:
   - Hardware F16C `Half <-> float` (`util/float.h`), SSE2/AVX2 `SampledSpectrum` / `DenselySampledSpectrum` / `FastExp4` / Cody-Waite `Exp4` / `EvaluateRGBSigmoid4` / `FrComplex` / `RGBToSpectrumTable` trilinear lookup + interleaved `CIE_XYZ` & `PixelSensor` SIMD LUTs (`util/math.h`, `util/color.cpp`, `util/spectrum.h`, `film.h`), and `SampleVisible` `1 - t²` identity.
   - 16-way flat `TaggedPointer::Dispatch`, fused `BSDF::f_and_PDF`, `Material::NeedsDifferentials` gating, algebraic `sin²θ` cancellation in `TrowbridgeReitzDistribution::D/Lambda` (`util/scattering.h`), precomputed `HairBxDF` constants + fused single-pass `HairBxDF::Sample_f` (`bxdfs.h/.cpp`).
-  - Simplified `CompactLightBounds::Importance` + inlined 2-way `BVHLightSampler::Sample` (`lightsamplers.h`), co-located `ImageInfiniteLight` texels + parallel `PiecewiseConstant2D`, and achromatic register-DDA NanoVDB/Grid tracking with active-leaf `majorantGrid`.
+  - Shared out-of-line `CompactLightBounds::Importance2` for light selection and PMF evaluation (`lightsamplers.h`), co-located `ImageInfiniteLight` texels + parallel `PiecewiseConstant2D`, and achromatic register-DDA NanoVDB/Grid tracking with active-leaf `majorantGrid`.
   - O(1) bit-twiddle `SobolSample` (dim 0/1) + `FastOwenScrambler::ApplyToReversed` + compact 24-byte `permPacked` (`util/lowdiscrepancy.h`, `samplers.h`).
   - Fast RGB `Image::GetRGB` / `BilerpRGB` / `LookupNearestRGB` + power-of-2 repeat bitmask + `MIPMap::Filter` early exit & EWA row chords + thread-local Ptex LRU cache (`util/image.h`, `util/mipmap.cpp`, `textures.cpp`).
   - Lock-free atomic fast-slot `ThreadLocal::Get()`, lock-free chunk dispatch in `ParallelFor`, and 64-byte-aligned block headers with exact address rounding in `pstd::pmr::monotonic_buffer_resource` (`util/parallel.h/.cpp`, `util/pstd.h/.cpp`).
@@ -44,7 +44,7 @@ ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 
 | CMake Option | Default | Description |
 |---|---|---|
-| `PBRT_CONSERVATIVE_FP` | `OFF` | Set `ON` for strict `-ffp-contract=off` and exact 2D FLIP (bit-exact vs unmodified Clang build). |
+| `PBRT_CONSERVATIVE_FP` | `OFF` | Set `ON` for `-ffp-contract=off` and the original 2D FLIP path. This does not ensure identical renders across builds. |
 | `PBRT_ENABLE_LTO` | `ON` | Enables Clang ThinLTO + `ld.lld --icf=safe` (or GCC `-flto=auto`) in Release builds. |
 | `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
 | `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |

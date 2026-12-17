@@ -28,7 +28,7 @@ dotnet test Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
 
 ## Benchmarks
 
-For full apples-to-apples **4-Way Benchmarks (`pbrt-v4` vs `cs/` vs `v4o/` vs `ll/`)**, see the [root README](../README.md#4-way-benchmark).
+See the [five-way benchmark](../README.md#5-way-benchmark) for timing, memory and image comparisons with `v4`, `v4o`, `c` and `ll`.
 
 ## License
 

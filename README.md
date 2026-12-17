@@ -51,6 +51,8 @@ lml build
 
 Revision `90b7a5d`, upstream `5345b61`, [pbrt-v4-scenes at `30cf4a0`](https://github.com/mmp/pbrt-v4-scenes/tree/30cf4a0). Linux x86-64, i9-12900K, `performance` mode, 16 CPU threads. Each scene/engine pair had a 1-spp warmup followed by three runs at the listed spp (285 timed renders). The results include the bilinear PLY and linear-light mipmap fixes.
 
+For changes **after** this baseline, see the [optimization matrix and targeted comparisons](OPTIMIZATIONS.md#follow-up-experiments). The results below do not include the faster LL texture setup, C SIMD exponential, optional mesh compaction or native profile-guided builds.
+
 ### Binary Size & Dependencies
 
 Decimal MB. Native sizes are the executables on disk; C# counts the top-level DLLs in each Release output, excluding the runtime. Dependencies are direct `DT_NEEDED` entries for the native renderers.

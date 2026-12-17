@@ -2,7 +2,7 @@
 
 Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `c/`, `ll/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
 
-**Scope:** CPU implementations at `90b7a5d`. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
+**Scope:** CPU implementations through `365d20b`. The [follow-up experiments](#follow-up-experiments) are separate from the `90b7a5d` benchmark. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
 
 **Legend:** `✅` Implemented · `⚠️` Partial / alternative implementation · `❌` Not implemented · `➖` Not applicable
 
@@ -105,12 +105,12 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td>Compact prim refs, destructive/consume builds, staged large BLAS builds, early temp frees</td>
     </tr>
     <tr>
-      <td>Post-BVH original <code>mesh-&gt;p</code> vertex array drop <em>(future)</em></td>
+      <td>Release redundant vertex positions after BVH construction</td>
       <td align="center">❌</td>
       <td align="center">❌</td>
+      <td align="center">✅</td>
       <td align="center">❌</td>
-      <td align="center">❌</td>
-      <td>Requires proving that no shading, sampling, or fallback path still reads the original positions.</td>
+      <td>Opt-in <code>--compact-meshes</code> in C. Only scene-owned meshes with no emitter or generic-leaf references are eligible.</td>
     </tr>
     <tr>
       <td rowspan="5"><strong>Shading &amp; Math</strong></td>
@@ -187,12 +187,12 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td>Eliminates per-sample atomic/mutex contention during film splatting</td>
     </tr>
     <tr>
-      <td>Primary-ray 4/8-wide Ray Packet traversal <em>(future)</em></td>
+      <td>Primary-ray packet traversal</td>
       <td align="center">❌</td>
       <td align="center">❌</td>
       <td align="center">❌</td>
       <td align="center">❌</td>
-      <td>Coherent camera-ray packet traversal not yet implemented in any port</td>
+      <td>No shipped packet path. The <a href="#primary-ray-packets">four-ray C experiment</a> did not reduce render time.</td>
     </tr>
     <tr>
       <td rowspan="5"><strong>Textures &amp; Media</strong></td>
@@ -201,7 +201,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">⚠️</td>
-      <td><code>c/</code> filters in FP32 before encoding each stored level. <code>ll/</code> builds a linear FP32 pyramid first, then re-encodes U8 levels; Half and Float inputs retain FP32 levels.</td>
+      <td><code>c/</code> filters in FP32 before encoding each stored level. <code>ll/</code> builds a linear FP32 pyramid first, then stores U8 levels (byte-copying an unchanged base); Half and Float inputs retain FP32 levels.</td>
     </tr>
     <tr>
       <td>Image environment sampling without Half PDF quantization</td>
@@ -258,7 +258,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Release builds use Clang 23 ThinLTO in <code>v4o/</code> and <code>c/</code>, and LLVM 23 Full LTO in <code>ll/</code>.</td>
+      <td>Release builds use Clang 23 ThinLTO in <code>v4o/</code> and <code>c/</code>, and LLVM 23 Full LTO in <code>ll/</code>. C also accepts <code>LTO=full</code>.</td>
     </tr>
     <tr>
       <td>Zero-CRT / no shared library dependencies</td>
@@ -271,10 +271,10 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
     <tr>
       <td>Profile-guided optimization (PGO)</td>
       <td align="center">✅</td>
-      <td align="center">❌</td>
-      <td align="center">❌</td>
-      <td align="center">❌</td>
-      <td><code>cs/</code> uses .NET 11 Dynamic PGO. The native builds do not use static training profiles or BOLT.</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td align="center">✅</td>
+      <td>.NET 11 Dynamic PGO in C#. Native PGO is opt-in via CMake (C++) or <code>tools/profile.py</code> (C and LL). See <a href="#profile-guided-builds">image checks and limitations</a>.</td>
     </tr>
   </tbody>
 </table>
@@ -306,8 +306,69 @@ The following **C-only** A/B isolates `28bfa5e` against `27d8eda`, before the la
 
 At `90b7a5d`, the 19-scene geometric mean wall-time ratios to upstream were 0.645 for C#, 0.410 for C++, 0.378 for C and 0.416 for LL. For `bistro`, the median time outside rendering was 1.59 s in C and 6.52 s in LL. This residual includes scene setup and output; it is not a direct measurement of BVH construction.
 
-## Unimplemented Future Candidates
+## Follow-up experiments
 
-- **Post-BVH `mesh->p` vertex drop**: Release original triangle vertex buffers on non-emissive meshes only when all remaining consumers can use packed data. Measure the RSS change separately.
-- **Static PGO / BOLT**: Add optional profile-guided build targets for Clang 23 / LLVM 23 (`v4o/`, `c/`, `ll/`).
-- **Primary-ray packets**: Coherent 4/8-wide camera-ray packet traversal for CPU cache efficiency.
+These are **within-port** comparisons, not a new five-way ranking. Timings use the same i9-12900K in performance mode, 16 threads, a 1-spp warmup and three timed runs per configuration with rotating order. Ratios are geometric means of per-scene median times divided by the corresponding baseline (lower is better). Image comparisons use finite, decoded linear RGB, not EXR file bytes. Small timing differences need not be repeatable.
+
+### CPU profiles and LL texture setup
+
+`SIGPROF` sampled the whole process, including scene setup. Each cell is the share of samples in a selected hot function, **not** the fraction of wall time a change would save. Profiling was separate from timing; inlining and unmapped addresses, especially in the JIT, affect attribution.
+
+| Scene (spp) | C# | C++ | C | LL |
+|---|---|---|---|---|
+| `sportscar` (8) | SAH subtree build 22.6% | Bilinear intersection 15.2% | Bilinear intersection 22.3% | `angle_dd` 23.3% |
+| `bistro` (4) | BVH traversal 6.7% | BVH traversal 13.7% | BVH traversal 16.1% | Image format conversion 47.3% |
+| `explosion` (8) | NanoVDB sampling 10.2% | ZSobol index 9.3% | NanoVDB tracking 16.5% | VolPath tile worker 17.6% |
+
+In `8599671`, LL skips re-encoding **only** an unchanged U8 base level. Width, height and channel count must all match; every reduction still uses linear FP32. Against `90b7a5d` at 4 spp, median wall time fell from **9.268 to 6.721 s** on `bistro`. `pavilion-day` (4.903 → 4.909 s) and `sanmiguel` (4.657 → 4.617 s) barely changed. All nine comparisons matched, as did a separate render at the published spp for each scene.
+
+### C exponential and LTO
+
+[Four-lane `c_exp4f`](c/src/sys/math.h) in `8666c88` uses the scalar binary64 range reduction and FMA order, with scalar fallback for exceptional inputs. A sweep of all 2³² FP32 input patterns on x86-64-v3 matched `c_expf` bit for bit. This tests equivalence to the scalar implementation, not correct rounding against a mathematical oracle. [Unit tests](c/tests/test_main.c) exercise boundary and mixed lanes.
+
+Against scalar ThinLTO on `hair` (2 spp), `explosion` (8), `disney-cloud` (4), `sportscar` (8) and `ganesha` (8):
+
+| Change in isolation | Wall | Render | Matching renders |
+|---|---:|---:|---:|
+| SIMD, ThinLTO (new default) | 0.9883× | 0.9898× | 15/15 |
+| Scalar, Full LTO | 0.9684× | 0.9711× | 15/15 |
+
+The combined SIMD + Full LTO build also matched on all five scenes. The isolated speedups are not additive. [Full LTO](c/README.md) is optional; use a separate build directory.
+
+### C mesh compaction
+
+[Optional `--compact-meshes`](c/README.md#optional-render-time-mesh-compaction) (`c994e41`) reads the exact FP32 vertices from the winning opaque or alpha-tested BVH lane when the indexed positions have been released. [Tests](c/tests/test_scene.c) cover shading, alpha, emitters and instances. This ownership rule is specific to the C scene builder; the other ports still use indexed positions or shared buffers.
+
+| Scene | After setup, MB (off → on) | Peak, MB (off → on) | Peak test spp |
+|---|---:|---:|---:|
+| `ganesha` | 516 → 487 | 892 → 892 | 4 |
+| `bistro` | 4,321 → 4,226 | 4,558 → 4,558 | 2 |
+| `sanmiguel` | 1,199 → 1,113 | 1,404 → 1,374 | 2 |
+| `kroken` | 30,626 → 27,942 | 32,860 → 30,564 | 1 |
+
+Setup RSS is one `/proc` reading at the scene-ready message at 1 spp. Peak is the maximum sampled RSS across three timed runs, in decimal MB. Releasing memory after construction cannot undo a peak already reached during the build.
+
+The first three scenes matched in every run. Independent `kroken` runs differed even with compaction **off**. To isolate the change, a paired test rendered the same BVH at 1500×1500, 4 spp, released eligible positions, reset the film and rendered again. All 2,250,000 RGB pixels matched.
+
+## Profile-guided builds
+
+Native PGO and BOLT are **not defaults**. See [C and LL instructions](tools/README.md) and the [C++ CMake example](v4o/README.md#optional-pgo-build-example-clang). Training used 256×256 crops of `ganesha`, `explosion` and `sportscar` at 4 spp, 8 threads. Evaluation used full frames of **different** scenes: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), with the timing protocol above.
+
+| Experiment | Paired baseline | Wall | Render | Matching renders |
+|---|---|---:|---:|---:|
+| C IR PGO | Ordinary ThinLTO | 0.9417× | 0.9431× | 12/12 |
+| LL IR PGO | Ordinary Full LTO | 0.9675× | 0.9380× | 12/12 |
+| C BOLT | Static input with relocations | 0.9854× | 0.9916× | 12/12 |
+| LL BOLT | Static input with relocations | 1.0537× | 0.9738× | 12/12 |
+
+C PGO uses the renderer's actual object order, not sorted filenames. The C and LL training binaries write profile data to descriptor 9; the optimized binaries have neither training instrumentation nor shared library dependencies. BOLT used `ext-tsp` and `hfsort+` with function splitting. Compare to the exact uninstrumented relocation-bearing input, **not** the ordinary build.
+
+**C++ caveat.** The initial `v4o` PGO build failed three light-probability tests and none of its 12 images matched the first ordinary build render for each scene. BOLT matched the relocation input on three scenes, but `bmw-m6` varied between runs. These trials are not evidence for a production speedup.
+
+`725eb22` keeps the [importance kernel](v4o/src/pbrt/lightsamplers.h) out of line so sampling and PMF evaluation cannot independently contract different operations. The [tests](v4o/src/pbrt/lightsamplers_test.cpp) now require exact probability agreement. All 470 tests passed with and without PGO, under both FP settings. This does not guarantee identical renders: in 176×176 crops at 8 spp, seed 31, default-FP PGO still differed on `bunny-cloud`, `head` and `villa` at one thread. With `PBRT_CONSERVATIVE_FP=ON` in both builds, those three matched at both one and eight threads. `bmw-m6` still varied: at one thread, 81 pixels differed between ordinary repeats and 75 between PGO and the first ordinary render. At eight threads those counts were 76 and 87.
+
+## Primary-ray packets
+
+A C Wavefront prototype grouped four camera rays only while they followed one common interior child. It resumed ordinary traversal on divergence and retained scalar tails and the media path. Hit results matched for 10,000 test rays. Odd-sized 87×89 crops at 5 spp also matched with and without compaction.
+
+At 4 spp on `ganesha`, `sportscar`, `bmw-m6` and `sanmiguel`, all 12 packet renders matched `--wavefront` in the same binary. The render-time ratio was **1.0003×** and wall time **1.0309×**. With no demonstrated benefit, this prototype is not shipped.

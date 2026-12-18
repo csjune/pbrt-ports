@@ -53,6 +53,8 @@ Revision `90b7a5d`, upstream `5345b61`, [pbrt-v4-scenes at `30cf4a0`](https://gi
 
 For changes **after** this baseline, see the [LL accuracy recheck](#ll-accuracy-recheck) and [targeted optimization comparisons](OPTIMIZATIONS.md#follow-up-experiments). C and v4o used ThinLTO for these measurements, not the current Full LTO default. The original timing tables do not include the later accuracy fixes, faster LL texture setup, C SIMD exponential, optional mesh compaction or native profile-guided builds.
 
+The [guarded runner](tools/README.md#guarded-five-way-benchmark) plans the same 19 inputs with a stricter protocol for future measurements. It does not reproduce the original three-run procedure. The original measurements did not continuously monitor host contention or thermal throttling; small timing differences need independent confirmation.
+
 ### Binary Size & Dependencies
 
 Decimal MB. Native sizes are the executables on disk; C# counts the top-level DLLs in each Release output, excluding the runtime. Dependencies are direct `DT_NEEDED` entries for the native renderers.
@@ -164,7 +166,16 @@ All 54 LL rerenders of the [nine crops](#higher-spp-spot-checks) were finite. Ac
 | `sportscar` | −1.414 → +0.024 | 0.00834 → 0.00734 | 0.02337 → 0.01320 |
 | `sanmiguel` | +11.413 → +0.629 | 0.01753 → 0.00753 | 0.01859 → 0.01002 |
 
-**Residual difference.** At 2048 spp on the same dark `sanmiguel` crop (seeds 11, 31, 53, 73, 97), mean luminance at `4380d4c` was **+0.771%** relative to `v4` (per-seed range +0.092% to +1.876%). Before adding triangle normal derivatives and specular ray differentials, the intermediate build `da33347` measured −1.656% at the same settings. Mean RGB RMSE decreased from 0.00303 to 0.00264. The five positive differences warrant further investigation; these samples do not establish unbiased convergence.
+**Dark `sanmiguel` crop, 2048 spp.** The earlier intermediate `da33347` differed from `v4` by −1.656% in mean luminance (mean RGB RMSE 0.00303). After the normal and ray differential fixes, the five differences at `4380d4c` were all positive. The [four-tap resize correction](OPTIMIZATIONS.md#ll-image-accuracy) addresses a further discrepancy in the door's non-power-of-two textures.
+
+| Same 96×96 bounds, seeds 11, 31, 53, 73, 97 | `4380d4c` | With four-tap resize |
+|---|---:|---:|
+| Mean signed luminance Δ | +0.771% | +0.077% |
+| Range of per-seed Δ | +0.092% to +1.876% | −0.735% to +1.090% |
+| Mean of absolute per-seed Δ | 0.771% | 0.708% |
+| Mean RGB RMSE | 0.002640 | 0.002604 |
+
+All five new crops were finite and RGB RMSE decreased for each seed. The smaller signed mean partly reflects cancellation; the new per-seed sample standard deviation is 0.844 percentage points. This does **not** establish unbiased convergence or a full-frame improvement. The comparison reuses 16-thread `v4` and previous LL images; the new LL crops used two threads. These five runs used the filter before the large-coordinate safeguard in `4e08fbb` and the RGB(A) optimization in `1780485`. The latter build reproduced the seed-11 crop bit for bit. No timing table was updated.
 
 ## License
 

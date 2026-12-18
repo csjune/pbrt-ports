@@ -2,7 +2,7 @@
 
 Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `c/`, `ll/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
 
-**Scope:** CPU implementations through `f577997`. The [follow-up experiments](#follow-up-experiments) are separate from the `90b7a5d` benchmark. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
+**Scope:** CPU implementations through `1780485`. The [follow-up experiments](#follow-up-experiments) are separate from the `90b7a5d` benchmark. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
 
 **Legend:** `✅` Implemented · `⚠️` Partial / alternative implementation · `❌` Not implemented · `➖` Not applicable
 
@@ -298,6 +298,8 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 
 The [image recheck](README.md#ll-accuracy-recheck) combines these fixes. It is not an isolated timing comparison.
 
+- **Non-power-of-two images.** The [upstream resize](https://github.com/csjune/pbrt-v4/blob/5345b6198f5a96432e00ef7a10296702a18725b5/src/pbrt/util/image.cpp#L208-L315) filters in linear light with four normalized windowed-sinc taps (radius and tau 2) on each axis. `4e08fbb` replaces the generic bilinear resize in [LL](ll/lib/io/image.ll), preserving negative horizontal lobes until the vertical pass and applying the image wrap mode at the boundary. The [tests](ll/tests/test_io.ll) distinguish the filter from bilinear interpolation, early clipping, and encoding alpha as sRGB. Power-of-two images do not go through this resize.
+- **Where the difference showed up.** The two 422×900 textures on `Puerta 01` affect reflectance and bump mapping. In an isolated mesh check under the original sky (64 spp, seed 11), mean luminance Δ on a fixed door mask went from −1.286% to +0.176%. With the full scene at 2048 spp, the same 2,916 pixels out of 9,216 averaged +2.062% → +0.340% across five seeds. These are center-hit material labels, not a decomposition of all camera paths. On the glass mask, mean RGB RMSE was nearly unchanged (0.002613 → 0.002615). See the [whole crop](README.md#ll-accuracy-recheck) for the spread across seeds.
 - **Texture footprints.** The [LL lookup](ll/lib/io/image.ll) measures the largest normalized UV derivative against the longer side of the mip pyramid for point, bilinear and trilinear filtering. Trilinear filtering stays on level zero below LOD 1. Using the short side for one axis selected overly detailed levels on rectangular leaf textures in `landscape`. EWA still receives the full Jacobian. [Rectangular texture tests](ll/tests/test_io.ll) cover RGB and scalar lookups.
 - **Image lights.** [Spectral reconstruction](ll/lib/core/lights.ll) uses the source gamut and illuminant, including ACES2065-1 with D60, rather than converting the RGB values to sRGB first. The [environment tests](ll/tests/test_parity_fixes.ll) cover direct and packed samples.
 - **Bilinear patches.** The `sportscar` floor exposed self-intersections. Both [direct and BVH intersections](ll/lib/core/shapes_ext.ll) use the original ray direction and the four corners for the near-hit bound. [Tests](ll/tests/test_phase6.ll) check that rejecting a root within that bound does not discard a valid second root.
@@ -331,6 +333,10 @@ These are **within-port** comparisons, not a new five-way ranking. Timings use t
 | `explosion` (8) | NanoVDB sampling 10.2% | ZSobol index 9.3% | NanoVDB tracking 16.5% | VolPath tile worker 17.6% |
 
 In `8599671`, LL skips re-encoding **only** an unchanged U8 base level. Width, height and channel count must all match; every reduction still uses linear FP32. Against `90b7a5d` at 4 spp, median wall time fell from **9.268 to 6.721 s** on `bistro`. `pavilion-day` (4.903 → 4.909 s) and `sanmiguel` (4.657 → 4.617 s) barely changed. All nine comparisons matched, as did a separate render at the published spp for each scene.
+
+**Texture setup across ports.** [C#](cs/src/Pbrt/Util/Image.cs), [v4o](v4o/src/pbrt/util/image.cpp), [C](c/src/core/texture.c) and [LL](ll/lib/io/image.ll) all have a path that retains or copies eligible unchanged U8 base texels rather than re-encoding them. They also all have four-tap windowed-sinc enlargement, but format, ownership, unchanged-axis handling and scratch storage differ. This is not a guarantee of bitwise agreement across ports.
+
+`1780485` uses a single coordinate remap per horizontal tap for LL RGB and RGBA, instead of three or four. It keeps the original FP32 multiply and add order **within** each channel. Other channel counts use the scalar path. The [lane test](ll/tests/test_io.ll) compares each component with a separate scalar resize. Decoded RGB before and after the optimization matched exactly in five 96×96, 64-spp door checks (seed 11, two threads): diffuse with and without bump mapping and coated diffuse under a constant light, plus diffuse and coated diffuse with bump mapping under the original sky. No speedup was measured.
 
 ### C exponential and LTO
 
@@ -377,7 +383,7 @@ The first three scenes matched in every run. Independent `kroken` runs differed 
 
 ## Profile-guided builds
 
-Native PGO and BOLT are **not defaults**. See [C and LL instructions](tools/README.md) and the [C++ CMake example](v4o/README.md#optional-pgo-build-example-clang). Training used 256×256 crops of `ganesha`, `explosion` and `sportscar` at 4 spp, 8 threads. Evaluation used full frames of **different** scenes: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), with the timing protocol above.
+Native PGO and BOLT are **not defaults**. `67b02ef` supports emitting a relocation-bearing PGO input for all three native ports. This is not a combined performance result; the following experiments measured each technique separately. See [C and LL instructions](tools/README.md) and the [C++ CMake example](v4o/README.md#optional-pgo-build-example-clang). Training used 256×256 crops of `ganesha`, `explosion` and `sportscar` at 4 spp, 8 threads. Evaluation used full frames of **different** scenes: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), with the timing protocol above.
 
 | Experiment | Paired baseline | Wall | Render | Matching renders |
 |---|---|---:|---:|---:|

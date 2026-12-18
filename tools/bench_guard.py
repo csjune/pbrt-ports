@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess as sp
@@ -12,6 +13,27 @@ import time
 
 HZ = os.sysconf('SC_CLK_TCK')
 PAGE_KIB = os.sysconf('SC_PAGE_SIZE') // 1024
+P_CORE_MASK = Path('/sys/bus/event_source/devices/cpu_core/cpus')
+
+
+def p_core_cpus():
+    """Online Intel P-core logical CPUs within this process's affinity mask."""
+    try:
+        mask = P_CORE_MASK.read_text().strip()
+    except OSError as exc:
+        raise ValueError(f'cannot verify P-core CPUs via {P_CORE_MASK}: {exc}') from exc
+    # Linux cpulist syntax, e.g. 0-7,16,18-19. Never assume the first N IDs
+    # are P-cores, or silently fall back to all CPUs on missing topology.
+    cpus = set()
+    for group in mask.split(','):
+        match = re.fullmatch(r'(\d+)(?:-(\d+))?', group)
+        if not match or (match[2] and int(match[2]) < int(match[1])):
+            raise ValueError(f'invalid P-core CPU list: {mask!r}')
+        cpus.update(range(int(match[1]), int(match[2] or match[1]) + 1))
+    cpus &= os.sched_getaffinity(0)
+    if not cpus:
+        raise ValueError('no P-core CPUs available in the current affinity mask')
+    return cpus
 
 
 def profile(*args):

@@ -125,9 +125,15 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
 - Requires Linux, Python 3.11+, `pidfd_open`, `powerprofilesctl`, readable
   `/proc`, CPU temperature, frequency and hardware throttle counters in
   `/sys`. This targets the Intel benchmark host. Missing telemetry or failure
-  to enter `performance` stops the run. CPU affinity defaults to logical CPUs
-  0–15; `--cpus 0,2,4,6` selects four CPUs and four render threads for all
-  five programs. The runner checks the profile before and after each process
+  to enter `performance` stops the run.
+- **P-cores only.** The runner intersects Linux's Intel P-core CPU list
+  (`/sys/bus/event_source/devices/cpu_core/cpus`) with its allowed affinity.
+  It refuses to guess when the list is missing, malformed or inaccessible,
+  or if no P-cores are available. `--cpus` can narrow this set, not add E-cores.
+  All five renderers inherit the same affinity for warmups and timed runs,
+  with one render thread per selected logical CPU. Use a new output directory
+  when switching from older mixed-core measurements; never pool the results.
+- The runner checks the profile before and after each process
   and restores the original profile and affinity on normal exit, errors,
   Ctrl+C, SIGHUP or SIGTERM. SIGKILL and power loss cannot be caught.
 - Before **each scene** and after a rejected attempt, require 60 consecutive

@@ -266,19 +266,25 @@ def main(argv=None):
         parser.add_argument('--' + port, type=Path, required=True, help='renderer executable (or C# DLL)')
     parser.add_argument('--imgtool', type=Path, help='upstream imgtool (default: next to --v4)')
     parser.add_argument('--out', type=Path, required=True, help='new results directory')
-    parser.add_argument('--cpus', default=','.join(map(str, range(16))), help='comma-separated CPU IDs')
+    parser.add_argument('--cpus', help='comma-separated subset of available P-core CPU IDs (default: all P-cores)')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--compact-meshes', action='store_true', help='all ports except upstream v4')
     parser.add_argument('--resume', action='store_true', help='continue after the last accepted render')
     parser.add_argument('--execute', action='store_true', help='actually change power mode and render')
     args = parser.parse_args(argv)
     try:
-        cpus = list(map(int, args.cpus.split(',')))
+        available = guard.p_core_cpus()
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        cpus = sorted(available) if args.cpus is None else list(map(int, args.cpus.split(',')))
     except ValueError:
         parser.error('expected comma-separated CPU numbers')
-    if args.runs < 5 or min(cpus) < 0 or len(set(cpus)) != len(cpus):
-        parser.error('require at least five runs and distinct, non-negative CPU IDs')
     args.cpus = set(cpus)
+    if args.runs < 5 or len(args.cpus) != len(cpus):
+        parser.error('require at least five runs and distinct CPU IDs')
+    if not args.cpus <= available:
+        parser.error(f'only available P-core CPUs are allowed: {sorted(available)}')
     args.out = args.out.resolve()
     args.imgtool = args.imgtool or args.v4.with_name('imgtool')
     binaries = commands(args)
@@ -287,8 +293,6 @@ def main(argv=None):
                               warmups=len(PORTS) * len(SCENES), min_runs=len(PORTS) * len(SCENES) * args.runs),
                          indent=2))
         return
-    if not args.cpus <= os.sched_getaffinity(0):
-        parser.error('requested CPUs outside the available affinity mask')
 
     def stop(signum, frame):
         raise SystemExit(128 + signum)

@@ -9,3 +9,7 @@ Apply this rule to every port (`cs/`, `v4o/`, `c/`, `ll/`), including build flag
 - Add or extend a regression test for the affected path. Compare against the unoptimized implementation under identical settings and check representative renders for NaNs and infinities. For deterministic changes, check decoded pixels; if sampling changes, verify the distribution and convergence rather than relying on a single noisy render. A faster benchmark alone is not evidence of correctness.
 
 For LLVM IR work, also follow [the LL authoring rules](ll/AGENTS.md).
+
+## CPU benchmarks
+
+Use only verified performance cores (P-cores) for benchmark warmups and timed runs across all ports and upstream `v4`. Pin the same CPU set and match the render thread count to it. Do not guess CPU IDs or fall back to E-cores. Keep results and resume checkpoints separate when CPU sets change.

@@ -81,14 +81,47 @@ class BenchTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name) / 'out'
-        self.argv = ['--scenes', tmp.name, '--out', str(self.out), '--cpus', '0,2']
+        self.argv = ['--scenes', tmp.name, '--out', str(self.out)]
         for port in bench.PORTS:
             self.argv.extend(['--' + port, port])
 
+    def test_p_core_selection(self):
+        mask = self.out.parent / 'cpus'
+        mask.write_text('0-3,8,10-11\n')
+        with (patch.object(guard, 'P_CORE_MASK', mask),
+              patch.object(guard.os, 'sched_getaffinity', return_value={1, 2, 4, 8, 11})):
+            self.assertEqual(guard.p_core_cpus(), {1, 2, 8, 11})
+            mask.write_text('5-7')
+            with self.assertRaises(ValueError):
+                guard.p_core_cpus()
+            mask.write_text('3-1')
+            with self.assertRaises(ValueError):
+                guard.p_core_cpus()
+            mask.unlink()
+            with self.assertRaises(ValueError):
+                guard.p_core_cpus()
+
+    @patch.object(guard, 'p_core_cpus', return_value={0, 1, 4, 5})
     @patch.object(bench, 'execute')
-    def test_safe_plan(self, execute):
+    def test_only_p_cores_in_default_and_compact_runs(self, execute, cores):
+        for extra in ([], ['--compact-meshes']):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bench.main([*self.argv, *extra])
+            plan = json.loads(out.getvalue())
+            self.assertEqual(plan['cpus'], [0, 1, 4, 5])
+            for cmd in plan['commands'].values():
+                self.assertEqual(cmd[cmd.index('--nthreads') + 1], '4')
+        for ids in ('0,2', '2', '1,1', '-1'):
+            with self.subTest(ids=ids), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.main([*self.argv, '--cpus', ids, '--execute'])
+        execute.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    @patch.object(guard, 'p_core_cpus', return_value={0, 2, 4})
+    @patch.object(bench, 'execute')
+    def test_safe_plan(self, execute, cores):
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            bench.main([*self.argv, '--compact-meshes'])
+            bench.main([*self.argv, '--cpus', '0,2', '--compact-meshes'])
         plan = json.loads(out.getvalue())
         self.assertEqual(plan['warmups'], 95)
         self.assertEqual(plan['min_runs'], 475)
@@ -161,6 +194,10 @@ class BenchTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bench.execute(args, binaries)
             args.ll.write_bytes(b'')
+            args.cpus = {0}
+            with self.assertRaises(ValueError):
+                bench.execute(args, binaries)
+            args.cpus = {0, 1}
             bench.execute(args, binaries)
             self.assertEqual([c.args[3] for c in run.call_args_list], ['first', 'second', 'second'])
             data = json.loads((self.out / 'results.json').read_text())

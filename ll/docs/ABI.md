@@ -4,19 +4,22 @@ This document is the single source of truth for cross-module `%struct.*` layouts
 
 ## 1. OS & Standard Library Layer (`lml-std` + `lib/os/`)
 
-Core OS, filesystem, math, compression, and threading primitives come directly from [`lml-std`](https://github.com/lml-pkg/lml-std) (`lml/core`, `lml/fs`, `lml/math`, `lml/thread`, `lml/compress`):
+Core OS, filesystem, math, compression, threading and TCP primitives come directly from [`lml-std`](https://github.com/lml-pkg/lml-std) (`lml/core`, `lml/fs`, `lml/math`, `lml/thread`, `lml/compress`, `lml/cli`, `lml/net`):
 - Process startup & args: `@lml_linux_save_startup`, `@lml_os_argc`, `@lml_os_argv`, `@lml_exit`
 - Streaming file I/O: `@lml_fs_open`, `@lml_fs_read`, `@lml_fs_write`, `@lml_fs_seek`, `@lml_fs_close`
 - Threading & clocks: `@lml_thread_spawn`, `@lml_thread_join`, `@lml_thread_num_cpus`, `@lml_thread_yield`, `@lml_futex_wait`, `@lml_futex_wake`, `@lml_time_now_ns`, `@lml_parallel_{init,cleanup,num_threads,for,for_2d}`
 - Arena, RNG, hash, fmt, libm, DEFLATE/zlib/gzip: `@lml_arena_*`, `@lml_rng_*`, `@lml_hash_*`/`@lml_mix_bits`/`@lml_murmur_hash64a`, `@lml_fmt_*`/`@lml_parse_*`, `@lml_{sin,cos,exp,pow,...}`, `@lml_{adler32,crc32,inflate_raw,deflate_raw,zlib_*,gzip_*}`
+- Display transport: `@lml_ipv4_parse_endpoint` returns the IPv4 address in network byte order and the port in host byte order. `@lml_tcp_connect_ipv4`, `@lml_tcp_send_all` and `@lml_tcp_close` own the Linux socket operations; `lib/io/display.ll` owns the tev protocol.
 
-`lib/os/` (`pbrt/os`: `os_linux.ll` + `os_linux_x64.ll`) provides only the minimal PBRT-specific ELF `_start` shim and anonymous `mmap` helpers:
+`lib/os/` (`pbrt/os`: `os_linux.ll` + `os_linux_x64.ll`) provides the PBRT-specific ELF `_start` shim and memory helpers:
 
 | Symbol | Signature | Description |
 |---|---|---|
 | `@pbrt_entry` | `i32 ()` | Implemented by executable (`pbrt_main.ll`) or test runner (`test_main.ll`); called by `_start` -> `@pbrt_linux_start` after `@lml_linux_save_startup`. |
 | `@pbrt_os_mmap` | `ptr (i64 %bytes)` | Anonymous RW page mapping (`null` on error). |
 | `@pbrt_os_munmap` | `void (ptr %addr, i64 %bytes)` | Unmap pages from `@pbrt_os_mmap`. |
+| `@pbrt_alloc_dense` | `ptr (i64 %bytes)` | Zeroed `@lml_alloc_dense` buffer; release with `@lml_free`, **not** `@pbrt_os_munmap`. |
+| `@pbrt_os_madvise_hugepage` | `void (ptr %addr, i64 %bytes)` | Best-effort `@lml_advise_hugepage` hint. Does not change ownership. |
 
 ## 2. Core Runtime Structs (`lml-std` ABI-Compatible)
 
@@ -77,20 +80,27 @@ Core OS, filesystem, math, compression, and threading primitives come directly f
 - `SampledSpectrum`: `<4 x float>` (16 bytes, align 16).
 - `RGBToSpectrumTable` binary format (produced by `apps/rgb2spec_opt` and embedded via `lib/data/rgb2spec_tables.ll`):
   - `i32 res` (= 64), `float scale[res]`, `float data[3][res][res][res][3]` (little-endian, 9,437,444 bytes per gamut).
-- Package hierarchy (`platforms: ["linux-x86_64"]`):
-  - `lib/os/lml-pkg.json` (`pbrt/os`): minimal `_start` + `mmap`/`munmap` shim on `lml/core`
-  - `lib/runtime/lml-pkg.json` (`pbrt/runtime`): depends on `pbrt/os` + `lml/{core,fs,math,thread,compress}`; provides PBRT `stats.ll` & `args_log.ll`
-  - `lib/data/lml-pkg.json` (`pbrt/spectrum_data`): `spectrum_data.ll`
-  - `lib/math/lml-pkg.json` (`pbrt/math_core`): `float_bits.ll`, `vecmath.ll`, `matrix.ll`, `spectrum.ll`
-  - `lib/io/lml-pkg.json` (`pbrt/io`): depends on `pbrt/runtime`, `pbrt/math_core`, `lml-ext/img`; provides `image.ll` (MIPMap/dispatch), `exr.ll`, `exr_dwa.ll` (shared by `pbrt/lib`, `apps/imgtool`, and `apps/plytool`)
-  - `lib/lml-pkg.json` (`pbrt/lib`): depends on `pbrt/{runtime,math_core,io}`; includes renderer tables, samplers, Ptex/NanoVDB/PLY/display, shapes, materials, media, lights, cameras, parser, and integrators
+- `Interval` matches `lml/math`'s `LmlInterval`. The rounded operators step outward even for exact arithmetic; constructing an interval with zero error preserves the input, including signed zero.
+- The first 104 bytes of `RGBColorSpace` match `lml-ext/color`'s `LmlColorSpace`. The renderer integrates the spectral white, passes it to `@lml_color_matrices`, and retains the two spectrum pointers. The generic space has **no** trailing pointers.
+- `PiecewiseConstant1D` matches `lml-ext/sampling`'s `LmlPiecewiseConstant1D`. The renderer and `pspec` supply their own direction, point and noise tables. The renderer also owns the 32-byte-aligned SIMD Sobol cache and chooses the dimension mapping.
 
-## 4. Zero-CRT Image Codecs & Geometry I/O (`lml-ext/img` + `lib/io/`)
+### Package hierarchy (`linux-x86_64`)
+
+| Local package | Responsibilities and dependencies |
+|---|---|
+| `pbrt/os` | Process startup and mapping helpers over `lml/core`. |
+| `pbrt/runtime` | PBRT statistics, logging and arguments over `pbrt/os` and `lml/{core,fs,math,thread,compress,cli}`. |
+| `pbrt/spectrum_data` | Embedded spectral data (`spectrum_data.ll`). |
+| `pbrt/math_core` | `float_bits.ll`, `linalg_shims.ll` and `spectrum.ll` over `pbrt/{runtime,spectrum_data}` and `lml-ext/{linalg,color}`. |
+| `pbrt/io` | `image.ll` dispatch and threading hooks shared by the renderer, `imgtool` and `plytool`; uses `pbrt/{runtime,math_core}` and `lml-ext/{img,exr,imgproc,ply}`. |
+| `pbrt/lib` | Renderer over `pbrt/{runtime,math_core,io}`, `lml/net` and `lml-ext/{sampling,nanovdb,ptex,mesh}`. |
+
+## 4. Zero-CRT Image Codecs & Geometry I/O (`lml-ext` + `lib/io/`)
 
 `%struct.PbrtImage` is layout-identical to `%struct.LmlImage` from [`lml-ext/img`](https://github.com/lml-pkg/lml-ext) (40 bytes, align 8), which provides `@lml_img_*` and `@lml_{png,pfm,qoi,hdr}_{decode,encode}`.
 
 ```llvm
-; Format enum: 0=U256, 1=Half, 2=Float
+; Format enum: 0=U8, 1=Half, 2=Float
 ; Encoding enum: 0=Linear, 1=sRGB
 ; WrapMode enum: 0=Black, 1=Clamp, 2=Repeat, 3=OctahedralSphere
 %struct.PbrtImage = type {
@@ -129,6 +139,10 @@ Core OS, filesystem, math, compression, and threading primitives come directly f
 }
 ```
 
+`PbrtMIPMap` matches `LmlMIPMap`. `@pbrt_mipmap_init` sets both `@lml_mipmap_init_ex` flags (Lanczos enlargement and linear FP32 reductions); the normalized-UV LOD policy remains in `image.ll`. The pyramid owns its levels independently of the source. Release with `@pbrt_mipmap_free`.
+
+`PbrtTriMeshData` matches `LmlPlyMesh`, **not** the 80-byte `LmlPlyTriQuadMesh` used for mixed faces. The latter stores separate index buffers and optional face IDs in triangle-then-quad order. `@lml_ply_triquad_to_triangles` duplicates each quad ID for both output triangles. `plytool` passes the owned mesh to `@lml_mesh_displace_image` and frees it with `@lml_ply_triquad_free`. The renderer keeps non-displaced quads bilinear. `@pbrt_loopsubdiv_build` clamps levels to 0–5 and passes whole index triples to `@lml_mesh_loop_subdivide`.
+
 ### Render-only triangle positions
 
 `pbrt_scene_compact_meshes` is an optional, idempotent transition **after**
@@ -142,10 +156,15 @@ BVH builds never take ownership of vertex arrays.
 
 ## 5. Extended I/O & Phase 6 Tagged-Union Extensions
 
-### Extended I/O Structs (`lib/io/{ptex,nanovdb,exr_dwa}.ll`)
+### Extended I/O Structs (`lml-ext/{exr,ptex,nanovdb}`)
+
+`LmlExrMetadata` contains copied values, never pointers into the input. Bits 0–5 denote data window, display window, chromaticities, render time, samples per pixel and MSE. Both windows have inclusive maxima.
+
 ```llvm
 ; Channel descriptor for OpenEXR extended block decompressors (PIZ/PXR24/DWAA/DWAB)
 %struct.PbrtExrChannelDesc = type { ptr, i32, i32 } ; 0:name, 1:pixel_type (0=UINT,1=HALF,2=FLOAT), 2:p_linear
+
+%struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float } ; 84 bytes, align 4
 
 ; Ptex handle (112 bytes, align 8)
 %struct.PbrtPtex = type { ptr, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, ptr, ptr, ptr, ptr }
@@ -154,6 +173,8 @@ BVH builds never take ownership of vertex arrays.
 %struct.PbrtNanoVDBGrid = type { ptr, i64, i64, i32, i32, i32, float, [9 x float], [3 x float], i64, ptr, i32, i32 }
 %struct.PbrtNanoVDBAccessor = type { ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i64, i64 }
 ```
+
+`PbrtPtex`, `PbrtNanoVDBGrid` and `PbrtNanoVDBAccessor` keep the corresponding `Lml*` layouts. Ptex publishes lazy face data atomically and uses the renderer's yield hook. A NanoVDB accessor is private to one thread; field 10 holds a sticky invalid-child flag and field 11 caches a pointer into the borrowed grid. Keep the grid alive and immutable until all accessors are finished. Free both grid and texture handles only after all readers have stopped.
 
 ### Phase 6 Core Tagged-Union IDs (`lib/core/`, `lib/scene/`)
 - **Accelerator** (`PbrtScene.accel_kind`, field 41): `0=SAH BVH`, `1=KdTree`, `2=HLBVH` (when `PbrtBVH.field11 != null`, BVH intersectors delegate to KdTree).

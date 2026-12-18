@@ -122,26 +122,26 @@ declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
-declare %struct.Vec3f @pbrt_mat4_apply_point(ptr readonly captures(none), %struct.Vec3f) memory(read)
-declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr readonly captures(none), %struct.Vec3f) memory(read)
+declare %struct.Vec3f @pbrt_mat4_apply_point(ptr captures(none), %struct.Vec3f) memory(read)
+declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr captures(none), %struct.Vec3f) memory(read)
 declare <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f, <4 x float>) memory(read)
 declare <4 x float> @pbrt_rgb_to_illuminant_spec4(%struct.Vec3f, <4 x float>) memory(read)
 declare ptr @pbrt_colorspace_srgb() memory(read)
-declare <4 x float> @pbrt_densely_sampled_eval4(ptr readonly captures(none), <4 x float>) memory(read)
+declare <4 x float> @pbrt_densely_sampled_eval4(ptr captures(none), <4 x float>) memory(read)
 declare <4 x float> @pbrt_rgb_unbounded_bake(%struct.Vec3f) memory(read)
 declare <4 x float> @pbrt_rgb_poly4_eval(<4 x float>, <4 x float>) memory(none)
 declare <4 x float> @pbrt_rgb_poly4_illum_eval(<4 x float>, <4 x float>) memory(read)
-declare void @pbrt_nanovdb_free(ptr)
-declare void @pbrt_nanovdb_extrema(ptr readonly captures(none), ptr captures(none), ptr captures(none))
-declare void @pbrt_nanovdb_index_bounds(ptr readonly captures(none), ptr captures(none), ptr captures(none))
-declare void @pbrt_nanovdb_accessor_init(ptr captures(none), ptr)
-declare float @pbrt_nanovdb_bbox_max(ptr readonly captures(none), ptr captures(none), i32, i32, i32, i32, i32, i32)
-declare float @pbrt_nanovdb_sample_trilinear_acc(ptr captures(none), %struct.Vec3f)
-declare float @pbrt_nanovdb_sample_trilinear_fast(ptr noalias captures(none), ptr readonly captures(none), ptr readonly captures(none), i64, float, float, float)
-declare float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr noalias captures(none), ptr readonly captures(none), ptr readonly captures(none), i64, <4 x float>)
-declare float @pbrt_nanovdb_sample_world(ptr readonly captures(none), %struct.Vec3f)
-declare %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr readonly captures(none), %struct.Vec3f) memory(read)
-declare %struct.Vec3f @pbrt_nanovdb_world_to_index_vec(ptr readonly captures(none), %struct.Vec3f) memory(read)
+declare void @pbrt_nanovdb_free(ptr) nounwind
+declare void @pbrt_nanovdb_extrema(ptr, ptr, ptr) nounwind
+declare void @pbrt_nanovdb_index_bounds(ptr, ptr, ptr) nounwind
+declare void @pbrt_nanovdb_accessor_init(ptr captures(address_is_null), ptr) nounwind memory(argmem: write)
+declare float @pbrt_nanovdb_bbox_max(ptr, ptr, i32, i32, i32, i32, i32, i32) nounwind
+declare float @pbrt_nanovdb_sample_trilinear_acc(ptr captures(address_is_null), %struct.Vec3f) nounwind
+; The accessor keeps a leaf pointer into the third argument across samples.
+declare float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr noalias captures(none), ptr captures(none), ptr, i64, <4 x float>) nounwind
+declare float @pbrt_nanovdb_sample_world(ptr, %struct.Vec3f) nounwind
+declare %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
+declare %struct.Vec3f @pbrt_nanovdb_world_to_index_vec(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
 
 define internal <4 x float> @splat4(float %v) nounwind memory(none) alwaysinline {
 entry:
@@ -339,7 +339,7 @@ entry:
   ret i32 %iv
 }
 
-define internal float @grid_f32_at(ptr noalias readonly captures(none) %vals, i32 %nx, i32 %ny, i32 %nz, i32 %x, i32 %y, i32 %z) nounwind memory(argmem: read) alwaysinline {
+define internal float @grid_f32_at(ptr noalias captures(none) %vals, i32 %nx, i32 %ny, i32 %nz, i32 %x, i32 %y, i32 %z) nounwind memory(argmem: read) alwaysinline {
 entry:
   %vn = icmp eq ptr %vals, null
   %lx = icmp slt i32 %x, 0
@@ -372,7 +372,7 @@ ld:
   ret float %v
 }
 
-define internal float @grid_f32_lookup(ptr noalias readonly captures(none) %vals, i32 %nx, i32 %ny, i32 %nz, %struct.Vec3f %p) nounwind memory(argmem: read) {
+define internal float @grid_f32_lookup(ptr noalias captures(none) %vals, i32 %nx, i32 %ny, i32 %nz, %struct.Vec3f %p) nounwind memory(argmem: read) {
 entry:
   %vn = icmp eq ptr %vals, null
   %bx = icmp sle i32 %nx, 0
@@ -537,7 +537,7 @@ do_unb:
   ret <4 x float> %su
 }
 
-define internal <4 x float> @grid_rgb_lookup_spec4(ptr noalias readonly captures(none) %vals, i32 %nx, i32 %ny, i32 %nz, %struct.Vec3f %p, <4 x float> %lams, i32 %is_illum) nounwind memory(read) {
+define internal <4 x float> @grid_rgb_lookup_spec4(ptr noalias captures(none) %vals, i32 %nx, i32 %ny, i32 %nz, %struct.Vec3f %p, <4 x float> %lams, i32 %is_illum) nounwind memory(read) {
 entry:
   %vn = icmp eq ptr %vals, null
   %bx = icmp sle i32 %nx, 0
@@ -625,7 +625,7 @@ ld:
   ret <4 x float> %spec
 }
 
-define internal <4 x float> @grid_poly4_lookup_spec4(ptr noalias readonly captures(none) %polys, i32 %nx, i32 %ny, i32 %nz, %struct.Vec3f %p, <4 x float> %lams, i32 %is_illum) nounwind memory(read) {
+define internal <4 x float> @grid_poly4_lookup_spec4(ptr noalias captures(none) %polys, i32 %nx, i32 %ny, i32 %nz, %struct.Vec3f %p, <4 x float> %lams, i32 %is_illum) nounwind memory(read) {
 entry:
   %vn = icmp eq ptr %polys, null
   %bx = icmp sle i32 %nx, 0
@@ -886,7 +886,7 @@ corner_loop:
   %ccx = select i1 %cx_b, float %cw_x1, float %cw_x0
   %ccy = select i1 %cy_b, float %cw_y1, float %cw_y0
   %ccz = select i1 %cz_b, float %cw_z1, float %cw_z0
-  %cp0 = insertvalue %struct.Vec3f undef, float %ccx, 0
+  %cp0 = insertvalue %struct.Vec3f poison, float %ccx, 0
   %cp1 = insertvalue %struct.Vec3f %cp0, float %ccy, 1
   %cw_pt = insertvalue %struct.Vec3f %cp1, float %ccz, 2
   %ci_pt = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %nv_d, %struct.Vec3f %cw_pt)
@@ -1808,7 +1808,7 @@ nv_le_sc:
 
 nv_fin:
   %le_nv = phi <4 x float> [ zeroinitializer, %nv_got_s ], [ zeroinitializer, %nv_chk_lsc ], [ zeroinitializer, %nv_t_eval ], [ %le_nv_bb, %nv_bb ], [ %le_nv_sp, %nv_le_sc ]
-  %rnv0 = insertvalue %struct.MediumProps undef, <4 x float> %sa_nv, 0
+  %rnv0 = insertvalue %struct.MediumProps poison, <4 x float> %sa_nv, 0
   %rnv1 = insertvalue %struct.MediumProps %rnv0, <4 x float> %ss_nv, 1
   %rnv2 = insertvalue %struct.MediumProps %rnv1, <4 x float> %le_nv, 2
   %rnv3 = insertvalue %struct.MediumProps %rnv2, float %g, 3
@@ -2286,7 +2286,7 @@ homo_le_sc:
   br label %homo_fin
 homo_fin:
   %le_h = phi <4 x float> [ zeroinitializer, %homo_got ], [ %le_hv, %homo_le_sc ]
-  %rh0 = insertvalue %struct.MediumProps undef, <4 x float> %sa_h, 0
+  %rh0 = insertvalue %struct.MediumProps poison, <4 x float> %sa_h, 0
   %rh1 = insertvalue %struct.MediumProps %rh0, <4 x float> %ss_h, 1
   %rh2 = insertvalue %struct.MediumProps %rh1, <4 x float> %le_h, 2
   %rh3 = insertvalue %struct.MediumProps %rh2, float %g, 3
@@ -2407,7 +2407,7 @@ ug_le_sc:
   br label %ug_fin
 ug_fin:
   %le_u = phi <4 x float> [ zeroinitializer, %ug_got_s ], [ zeroinitializer, %ug_lsc_ok ], [ zeroinitializer, %ug_temp ], [ %le_bb, %ug_bb ], [ %le_sp, %ug_le_sc ]
-  %ru0 = insertvalue %struct.MediumProps undef, <4 x float> %sa_u, 0
+  %ru0 = insertvalue %struct.MediumProps poison, <4 x float> %sa_u, 0
   %ru1 = insertvalue %struct.MediumProps %ru0, <4 x float> %ss_u, 1
   %ru2 = insertvalue %struct.MediumProps %ru1, <4 x float> %le_u, 2
   %ru3 = insertvalue %struct.MediumProps %ru2, float %g, 3
@@ -2498,7 +2498,7 @@ rg_le_sc:
   br label %rg_fin
 rg_fin:
   %le_r = phi <4 x float> [ zeroinitializer, %rg_chk_le ], [ %le_rv, %rg_le_sc ]
-  %rr0 = insertvalue %struct.MediumProps undef, <4 x float> %sa_r, 0
+  %rr0 = insertvalue %struct.MediumProps poison, <4 x float> %sa_r, 0
   %rr1 = insertvalue %struct.MediumProps %rr0, <4 x float> %ss_r, 1
   %rr2 = insertvalue %struct.MediumProps %rr1, <4 x float> %le_r, 2
   %rr3 = insertvalue %struct.MediumProps %rr2, float %g, 3
@@ -2534,7 +2534,7 @@ cloud_dyn:
 cloud_ret:
   %sa_c = phi <4 x float> [ zeroinitializer, %do_cloud ], [ %sa_cbs, %cloud_baked ], [ %sa_cds, %cloud_dyn ]
   %ss_c = phi <4 x float> [ zeroinitializer, %do_cloud ], [ %ss_cbs, %cloud_baked ], [ %ss_cds, %cloud_dyn ]
-  %rc0 = insertvalue %struct.MediumProps undef, <4 x float> %sa_c, 0
+  %rc0 = insertvalue %struct.MediumProps poison, <4 x float> %sa_c, 0
   %rc1 = insertvalue %struct.MediumProps %rc0, <4 x float> %ss_c, 1
   %rc2 = insertvalue %struct.MediumProps %rc1, <4 x float> zeroinitializer, 2
   %rc3 = insertvalue %struct.MediumProps %rc2, float %g, 3
@@ -2566,7 +2566,7 @@ nv_fast:
   %ix = call float @llvm.fmuladd.f32(float %t, float %dx, float %ox)
   %iy = call float @llvm.fmuladd.f32(float %t, float %dy, float %oy)
   %iz = call float @llvm.fmuladd.f32(float %t, float %dz, float %oz)
-  %p0 = insertvalue %struct.Vec3f undef, float %ix, 0
+  %p0 = insertvalue %struct.Vec3f poison, float %ix, 0
   %p1 = insertvalue %struct.Vec3f %p0, float %iy, 1
   %idx_d = insertvalue %struct.Vec3f %p1, float %iz, 2
   %dnv0 = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_d, %struct.Vec3f %idx_d)
@@ -2590,7 +2590,7 @@ fallback:
   %px = call float @llvm.fmuladd.f32(float %t, float %ux, float %rx)
   %py = call float @llvm.fmuladd.f32(float %t, float %uy, float %ry)
   %pz = call float @llvm.fmuladd.f32(float %t, float %uz, float %rz)
-  %wp0 = insertvalue %struct.Vec3f undef, float %px, 0
+  %wp0 = insertvalue %struct.Vec3f poison, float %px, 0
   %wp1 = insertvalue %struct.Vec3f %wp0, float %py, 1
   %pt = insertvalue %struct.Vec3f %wp1, float %pz, 2
   %fb = call <4 x float> @pbrt_medium_sample_sigma_t_cached(ptr %med, %struct.Vec3f %pt, <4 x float> %lams, ptr %acc_d)
@@ -2623,7 +2623,7 @@ nv_fast:
   %ix = call float @llvm.fmuladd.f32(float %t, float %dx, float %ox)
   %iy = call float @llvm.fmuladd.f32(float %t, float %dy, float %oy)
   %iz = call float @llvm.fmuladd.f32(float %t, float %dz, float %oz)
-  %p0 = insertvalue %struct.Vec3f undef, float %ix, 0
+  %p0 = insertvalue %struct.Vec3f poison, float %ix, 0
   %p1 = insertvalue %struct.Vec3f %p0, float %iy, 1
   %idx_d = insertvalue %struct.Vec3f %p1, float %iz, 2
   %dnv0 = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_d, %struct.Vec3f %idx_d)
@@ -2660,7 +2660,7 @@ nv_em_temp:
   %tix = call float @llvm.fmuladd.f32(float %t, float %tdx, float %tox)
   %tiy = call float @llvm.fmuladd.f32(float %t, float %tdy, float %toy)
   %tiz = call float @llvm.fmuladd.f32(float %t, float %tdz, float %toz)
-  %tp0 = insertvalue %struct.Vec3f undef, float %tix, 0
+  %tp0 = insertvalue %struct.Vec3f poison, float %tix, 0
   %tp1 = insertvalue %struct.Vec3f %tp0, float %tiy, 1
   %idx_t = insertvalue %struct.Vec3f %tp1, float %tiz, 2
   %tnv_raw = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_t, %struct.Vec3f %idx_t)
@@ -2686,7 +2686,7 @@ nv_em_rgb:
   br label %nv_fin
 nv_fin:
   %le = phi <4 x float> [ zeroinitializer, %nv_hit ], [ zeroinitializer, %nv_em_temp ], [ %le_bb, %nv_em_bb ], [ %le_rgb, %nv_em_rgb ]
-  %r0 = insertvalue %struct.MediumProps undef, <4 x float> %sa, 0
+  %r0 = insertvalue %struct.MediumProps poison, <4 x float> %sa, 0
   %r1 = insertvalue %struct.MediumProps %r0, <4 x float> %ss, 1
   %r2 = insertvalue %struct.MediumProps %r1, <4 x float> %le, 2
   %r3 = insertvalue %struct.MediumProps %r2, float %g, 3
@@ -2701,7 +2701,7 @@ fallback:
   %px = call float @llvm.fmuladd.f32(float %t, float %ux, float %rx)
   %py = call float @llvm.fmuladd.f32(float %t, float %uy, float %ry)
   %pz = call float @llvm.fmuladd.f32(float %t, float %uz, float %rz)
-  %wp0 = insertvalue %struct.Vec3f undef, float %px, 0
+  %wp0 = insertvalue %struct.Vec3f poison, float %px, 0
   %wp1 = insertvalue %struct.Vec3f %wp0, float %py, 1
   %pt = insertvalue %struct.Vec3f %wp1, float %pz, 2
   %fb = call %struct.MediumProps @pbrt_medium_sample_point_cached(ptr %med, %struct.Vec3f %pt, <4 x float> %lams, ptr %acc_d, ptr %acc_t)
@@ -3119,7 +3119,7 @@ emit_homo:
   br i1 %h_bad, label %ret_none, label %emit_homo_ok
 emit_homo_ok:
   %hst = load <4 x float>, ptr %i4, align 16
-  %h0 = insertvalue %struct.MajorantSeg undef, float %ht0, 0
+  %h0 = insertvalue %struct.MajorantSeg poison, float %ht0, 0
   %h1 = insertvalue %struct.MajorantSeg %h0, float %ht1, 1
   %h2 = insertvalue %struct.MajorantSeg %h1, <4 x float> %hst, 2
   %h3 = insertvalue %struct.MajorantSeg %h2, i32 1, 3
@@ -3275,7 +3275,7 @@ dda_emit:
   %vmaj = call <4 x float> @splat4(float %maj_d)
   %st_base = load <4 x float>, ptr %i4, align 16
   %sig_maj = fmul <4 x float> %st_base, %vmaj
-  %s0 = insertvalue %struct.MajorantSeg undef, float %cur_tmin, 0
+  %s0 = insertvalue %struct.MajorantSeg poison, float %cur_tmin, 0
   %s1 = insertvalue %struct.MajorantSeg %s0, float %texit, 1
   %s2 = insertvalue %struct.MajorantSeg %s1, <4 x float> %sig_maj, 2
   %s3 = insertvalue %struct.MajorantSeg %s2, i32 1, 3
@@ -3342,7 +3342,7 @@ entry:
 ; Fused achromatic NanoVDB ratio-tracking shadow transmittance.
 ; Uses pre-baked MedBaked constants & column-major index transform + XMM-packed DDA/index state (zero register spills!).
 ; Returns 1 if handled (writing *out_Tr, *out_rl, *out_ru), 0 if caller must fall back to general path.
-define dso_local i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr readonly captures(none) %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, ptr noalias captures(none) %acc_d, ptr noalias captures(none) %rng, float %Tr_in, float %rl_in, float %ru_in, ptr writeonly captures(none) %out_Tr, ptr writeonly captures(none) %out_rl, ptr writeonly captures(none) %out_ru) nounwind {
+define dso_local i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr captures(none) %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, ptr noalias captures(none) %acc_d, ptr noalias captures(none) %rng, float %Tr_in, float %rl_in, float %ru_in, ptr writeonly captures(none) %out_Tr, ptr writeonly captures(none) %out_rl, ptr writeonly captures(none) %out_ru) nounwind {
 entry:
   %t0_a = alloca float, align 4
   %t1_a = alloca float, align 4
@@ -3733,7 +3733,7 @@ done:
 ; algebraically simplified null-first event selection (eliminates albedo & inv_maj_d from inner loop!).
 ; Returns: -1 = not eligible (fallback), 0 = unscattered (*out_rl_scale),
 ;           1 = scattered (*out_t, *out_rl_scale, *out_g), 2 = absorbed/terminated.
-define dso_local i32 @pbrt_medium_nvdb_delta_track_achrom(ptr readonly captures(none) %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, float %u_init, ptr noalias captures(none) %acc_d, ptr noalias captures(none) %rng, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_rl_scale, ptr writeonly captures(none) %out_g) nounwind {
+define dso_local i32 @pbrt_medium_nvdb_delta_track_achrom(ptr captures(none) %med, %struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %tmax, float %u_init, ptr noalias captures(none) %acc_d, ptr noalias captures(none) %rng, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_rl_scale, ptr writeonly captures(none) %out_g) nounwind {
 entry:
   %t0_a = alloca float, align 4
   %t1_a = alloca float, align 4

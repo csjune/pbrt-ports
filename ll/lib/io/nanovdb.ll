@@ -141,7 +141,7 @@ entry:
 
 declare float @lml_nanovdb_sample_trilinear_fast_v4(ptr, ptr, ptr, i64, <4 x float>) nounwind
 
-define dso_local float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr captures(none) %data, i64 %dsz, <4 x float> %vxyz) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, <4 x float> %vxyz) nounwind alwaysinline {
 entry:
   %result = call float @lml_nanovdb_sample_trilinear_fast_v4(ptr %acc, ptr %grid, ptr %data, i64 %dsz, <4 x float> %vxyz)
   ret float %result
@@ -149,7 +149,7 @@ entry:
 
 declare float @lml_nanovdb_sample_trilinear_fast(ptr, ptr, ptr, i64, float, float, float) nounwind
 
-define dso_local float @pbrt_nanovdb_sample_trilinear_fast(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr captures(none) %data, i64 %dsz, float %x, float %y, float %z) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_sample_trilinear_fast(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, float %x, float %y, float %z) nounwind alwaysinline {
 entry:
   %result = call float @lml_nanovdb_sample_trilinear_fast(ptr %acc, ptr %grid, ptr %data, i64 %dsz, float %x, float %y, float %z)
   ret float %result

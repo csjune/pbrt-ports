@@ -27,9 +27,9 @@ declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
 declare float @pbrt_mipmap_lookup_float(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
-declare i32 @pbrt_ptex_num_faces(ptr captures(none)) nounwind memory(read)
-declare %struct.Vec3f @pbrt_ptex_eval_rgb(ptr captures(none), i32, float, float, float, float, float, float) nounwind
-declare float @pbrt_ptex_eval_float(ptr captures(none), i32, float, float, float, float, float, float) nounwind
+declare i32 @pbrt_ptex_num_faces(ptr captures(address_is_null)) nounwind memory(read)
+declare %struct.Vec3f @pbrt_ptex_eval_rgb(ptr captures(address_is_null), i32, float, float, float, float, float, float) nounwind
+declare float @pbrt_ptex_eval_float(ptr captures(address_is_null), i32, float, float, float, float, float, float) nounwind
 
 define internal float @v3_avg(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:

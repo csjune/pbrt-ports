@@ -6,9 +6,9 @@ Every executable links directly against raw Linux syscalls (`_start` + `clone`/`
 
 ## Feature Set
 
-- **Zero-CRT OS & Runtime (`lml-std` + `lib/os/`, `lib/runtime/`)**: Built directly on [`lml-std`](https://github.com/lml-pkg/lml-std) (`lml/core`, `lml/fs`, `lml/math`, `lml/thread`, `lml/compress`) for direct Linux x86-64 syscalls, futex work-stealing thread pool (`ParallelFor` / `ParallelFor2D`), bump `LmlArena`, PCG32 `LmlRng`, MurmurHash64A, bounded formatting/parsing, pure-IR IEEE-754 `libm` (Payne-Hanek `sin`/`cos`/`tan`, double-double `pow`, `<= 1 ULP` native f32 + branchless NaN/Inf-safe `FastExp`/`FastExp4`/`ErfInv`), and RFC 1951/1952/1950 DEFLATE/zlib/gzip, paired with minimal PBRT-specific `_start`/`mmap` shims, atomic stats, and CLI logging.
+- **Zero-CRT OS & Runtime (`lml-std` + `lib/os/`, `lib/runtime/`)**: Built directly on [`lml-std`](https://github.com/lml-pkg/lml-std) (`lml/core`, `lml/fs`, `lml/math`, `lml/thread`, `lml/compress`, `lml/cli`, `lml/net`) for direct Linux x86-64 syscalls, futex work-stealing thread pool (`ParallelFor` / `ParallelFor2D`), bump `LmlArena`, PCG32 `LmlRng`, MurmurHash64A, bounded formatting/parsing, pure-IR IEEE-754 `libm` (Payne-Hanek `sin`/`cos`/`tan`, double-double `pow`, `<= 1 ULP` native f32 + branchless NaN/Inf-safe `FastExp`/`FastExp4`/`ErfInv`), and RFC 1951/1952/1950 DEFLATE/zlib/gzip, paired with minimal PBRT-specific `_start`/`mmap` shims, atomic stats, and CLI logging.
 - **Spectral Math & Sampling (`lib/math/`, `lib/data/`)**: `Vec2f`/`Vec3f`/`Frame`/`Bounds3f`/`Transform`/`Interval`, 4-wavelength SIMD `<4 x float>` `SampledSpectrum` (`1 - x^2` visible wavelength sampling, SIMD `pbrt_swl_to_xyz`, SIMD square root and division for `RGBSigmoidPoly`, pre-baked `{c0, c1, c2, scale}` spectral coefficients), embedded CIE 1931 / illuminant / metal / glass spectra, Jakob-Hanika 3D `RGBToSpectrumTable` (sRGB, DCI-P3, Rec.2020, ACES2065-1) with SIMD trilinear lookup, Halton/Sobol/ZSobol (O(1) dim 0/1 + `cttz` sparse loop + compact 24B perms)/PMJ02BN/Stratified/Independent samplers, Trowbridge-Reitz GGX VNDF & Henyey-Greenstein scattering, Perlin/fBm/Turbulence noise.
-- **Zero-CRT Image & Geometry Codecs (`lml-ext/img` + `lib/io/`)**: [`lml-ext/img`](https://github.com/lml-pkg/lml-ext) for PNG, PFM, QOI, Radiance RGBE HDR, and `LmlImage` pixel/wrapping primitives, extended with multi-threaded OpenEXR scanline chunk decoding (NONE, RLE, ZIPS, ZIP, PIZ, PXR24, DWAA, DWAB, tiled, multipart, half/float/uint), fast `MIPMap` (4-tap windowed sinc for non-power-of-two images, 128-entry `EWA` LUT + pow2 fast paths), PLY (binary/ASCII; non-displaced quads stay bilinear), Ptex (face/quad/corner-valence), NanoVDB (raw/ZIP grids + `ReadAccessor`), and 2-pass fused planar AVX2 `<8 x float>` FMA separable `FLIP` in `imgtool`.
+- **Zero-CRT Image & Geometry Codecs (`lml-ext` + `lib/io/`)**: [`lml-ext/img`](https://github.com/lml-pkg/lml-ext) for PNG, PFM, QOI, Radiance RGBE HDR, and `LmlImage` pixel/wrapping primitives, extended with multi-threaded OpenEXR scanline chunk decoding (NONE, RLE, ZIPS, ZIP, PIZ, PXR24, DWAA, DWAB, tiled, multipart, half/float/uint), fast `MIPMap` (4-tap windowed sinc for non-power-of-two images, 128-entry `EWA` LUT + pow2 fast paths), PLY (binary/ASCII; non-displaced quads stay bilinear), Ptex (face/quad/corner-valence), NanoVDB (raw/ZIP grids + `ReadAccessor`), and 2-pass fused planar AVX2 `<8 x float>` FMA separable `FLIP` in `imgtool`.
 - **Shapes & Accelerators (`lib/core/`)**: `TriangleMesh`, `Sphere`, `Disk`, `Cylinder`, `Curve` (Flat/Cylinder/Ribbon cubic Bézier with parse-time sub-segment blossoming & zero-sqrt narrow-axis rejection), `BilinearPatch`, `LoopSubdiv`; 8-wide AVX2 **MBVH8** (64B-aligned 256B nodes, `vdivps`, SSA `tmax`, branchless 64-bit register sorting networks, inline 384B SoA `Tri8Block` leaves, deferred `SurfaceInteraction`), HLBVH, and KdTree; plus Clinger fast ASCII float/int lexer and O(1) FNV-1a scene/mip/prototype tables.
 - **Materials & Textures (`lib/core/`)**: `Diffuse` (world-space fast path), `Conductor` (`<4 x float>` `FrComplex`), `Dielectric`, `ThinDielectric`, `DiffuseTransmission`, `CoatedDiffuse`, `CoatedConductor` (stochastic `LayeredBxDF`), `Hair` (`<4 x float>` 4-lobe SIMD Marschner/Chiang + unified single-pass eval/sample), `Mix`, `Subsurface` (outlined random-walk BSSRDF), `Measured` (Fourier/Merl) with pre-baked constant spectra/alphas and fused NEE `f_and_pdf`; `Constant`, `ImageMap`, `Bilerp`, `Checkerboard`, `Scale`, `Mix`, `Fbm`, `Wrinkled`, `Windy`, `Marble`, `Dots`, `DirectionMix`, and `Ptex` textures.
 - **Media, Lights, Cameras & Film (`lib/core/`)**: `Homogeneous`, `UniformGrid`, `RGBGrid` (with pre-baked per-voxel spectral poly4 grids and double-precision normalized Planck evaluation), `Cloud`, and `NanoVDB` media with 16³ grid and 64³ NanoVDB DDA majorants; `Point`, `Spot`, `Distant`, `DiffuseArea`, `UniformInfinite`, `ImageInfinite`, `Projection`, `Goniometric`, and `PortalImageInfinite` lights (analytic quadric and bilinear area emitters, FP32 environment RGB and PDFs, pre-baked constant spectra and compact `LightBVHNode`); `Perspective`, `Orthographic`, `Spherical` (`equalarea`/`equirectangular`), and `Realistic` (thick-lens raytracing + autofocus) cameras; `RGB`, `GBuffer`, and `Spectral` films with Box/Triangle/Gaussian/Mitchell/Lanczos filters + `tev` TCP DisplayServer & `--format`/`--toply`/`--upgrade`.
@@ -19,6 +19,12 @@ Every executable links directly against raw Linux syscalls (`_start` + `clone`/`
   - `mlt` (Kelemen Primary Sample Space Metropolis Light Transport)
   - `sppm` (Stochastic Progressive Photon Mapping with lock-free spatial hash grid)
   - `--wavefront` (persistent-worker 8×8 L1D-resident tiled CPU Wavefront volumetric path tracer)
+
+## Shared packages and renderer policy
+
+[`lml-std`](https://github.com/lml-pkg/lml-std) provides outward-rounded interval math, zeroed dense buffers and the IPv4/TCP transport used by the tev display. [`lml-ext`](https://github.com/lml-pkg/lml-ext) provides color matrices, sampling primitives, image processing, EXR metadata, PLY, mesh subdivision and displacement, Ptex and NanoVDB. These are LLVM IR source dependencies, not shared objects. The renderer and each tool pin their dependencies in separate `lml.lock` files.
+
+The renderer retains the spectral white point calculation, large lookup tables, sample dimension assignments, normalized-UV mip level selection, scene texture evaluation and render algorithms. See [the package and ownership rules](docs/ABI.md#package-hierarchy-linux-x86_64).
 
 ## Zero-CRT Binaries (7 Executables)
 
@@ -45,7 +51,7 @@ Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml
 python3 tools/gen_tables.py
 ./tools/gen_rgb2spec.sh
 
-# 2. Main renderer & library (123 unit/E2E tests)
+# 2. Main renderer & library (124 unit/E2E tests)
 lml lint
 lml test
 lml build
@@ -55,6 +61,7 @@ for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
   (cd "apps/$app" && lml lint && lml build)
 done
 (cd apps/imgtool && lml test)
+python3 apps/plytool/test_displace.py
 ```
 
 ## Optional render-time mesh compaction

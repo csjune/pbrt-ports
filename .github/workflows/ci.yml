@@ -78,6 +78,14 @@ jobs:
           echo "v4o=$v4o" >> "$GITHUB_OUTPUT"
           echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o"
 
+  test-tools:
+    name: Benchmark and profile tool tests (no render or training)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tools -v
+
   build-and-test-cs:
     name: cs (ubuntu-latest, ${{ matrix.float }})
     needs: changes

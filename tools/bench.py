@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Plan the 19-scene CPU comparison. Only --execute can start a measurement."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import statistics
+import struct
+import subprocess as sp
+import time
+
+if __package__:
+    from . import bench_guard as guard
+else:
+    import bench_guard as guard
+
+
+PORTS = ('v4', 'cs', 'v4o', 'c', 'll')
+SCENES = {
+    'pavilion-day': ('barcelona-pavilion/pavilion-day.pbrt', 32),
+    'pavilion-night': ('barcelona-pavilion/pavilion-night.pbrt', 16),
+    'bistro': ('bistro/bistro_vespa.pbrt', 8),
+    'bmw-m6': ('bmw-m6/bmw-m6.pbrt', 64),
+    'bunny-cloud': ('bunny-cloud/bunny-cloud.pbrt', 16),
+    'bunny-fur': ('bunny-fur/bunny-fur.pbrt', 8),
+    'disney-cloud': ('disney-cloud/disney-cloud.pbrt', 8),
+    'explosion': ('explosion/explosion.pbrt', 32),
+    'ganesha': ('ganesha/ganesha.pbrt', 64),
+    'hair': ('hair/hair-blonde-50-bounces.pbrt', 2),
+    'head': ('head/head.pbrt', 128),
+    'kroken': ('kroken/camera-1.pbrt', 4),
+    'landscape': ('landscape/view-0.pbrt', 2),
+    'sanmiguel': ('sanmiguel/sanmiguel-courtyard-second.pbrt', 16),
+    'sportscar': ('sportscar/sportscar-sky.pbrt', 32),
+    'sssdragon': ('sssdragon/dragon_10.pbrt', 16),
+    'transparent-machines': ('transparent-machines/frame675.pbrt', 16),
+    'villa': ('villa/villa-daylight.pbrt', 32),
+    'zero-day': ('zero-day/frame25.pbrt', 16),
+}
+
+
+def render_time(path):
+    """Read the original floating-point metadata, not rounded imgtool output."""
+    with path.open('rb') as src:
+        if src.read(4) != b'\x76\x2f\x31\x01':
+            raise ValueError(f'not an EXR: {path}')
+        src.read(4)  # version
+
+        def string():
+            value = bytearray()
+            while len(value) <= 255:
+                c = src.read(1)
+                if c == b'\0':
+                    return bytes(value)
+                if not c:
+                    break
+                value.extend(c)
+            raise ValueError(f'invalid EXR header: {path}')
+
+        while True:
+            name = string()
+            if not name:
+                break
+            kind = string()
+            size, = struct.unpack('<I', src.read(4))
+            if name == b'renderTimeSeconds' and kind == b'float' and size == 4:
+                value, = struct.unpack('<f', src.read(4))
+                if math.isfinite(value) and value > 0:
+                    return value
+                break
+            src.seek(size, 1)
+    raise ValueError(f'no valid renderTimeSeconds: {path}')
+
+
+def check_rgb(imgtool, path):
+    info = sp.check_output([imgtool, 'info', path], text=True)
+    channels = re.findall(r'^\s*([RGB]):[^\n]*\((\d+) infinite, (\d+) not-a-number\)',
+                          info, re.MULTILINE)
+    if sorted(channels) != [(c, '0', '0') for c in 'BGR']:
+        raise ValueError(f'missing or non-finite RGB in {path}: {channels}')
+
+
+def accuracy(imgtool, reference, path):
+    result = {}
+    for metric in ('MAE', 'FLIP'):
+        proc = sp.run([imgtool, 'diff', '--reference', reference, '--metric', metric,
+                       '--channels', 'R,G,B', path], text=True, capture_output=True)
+        out = re.sub(r'\x1b\[[0-9;]*m', '', proc.stdout).strip()
+        # Upstream exits 1 on differences *and* on errors. No output and
+        # success means zero metric; a zero FLIP does not imply zero mean delta.
+        if proc.returncode == 0 and not out:
+            result[metric] = 0.0
+            continue
+        match = re.search(r'avg = .*?\(([-+.\deE]+)% delta\), ' + metric +
+                          r' = ([-+.\deE]+)$', out)
+        if proc.returncode != 1 or not match:
+            raise ValueError(f'imgtool {metric} failed: {out} {proc.stderr}')
+        result['avg_delta'], result[metric] = map(float, match.groups())
+    result.setdefault('avg_delta', 0.0)
+    if not all(math.isfinite(v) for v in result.values()):
+        raise ValueError(f'non-finite metric: {path}')
+    return result
+
+
+def summarize(rows):
+    stats = {'peak_rss_kib': max(r['peak_rss_kib'] for r in rows)}
+    for key in ('wall_s', 'render_s'):
+        values = [r[key] for r in rows]
+        sd = statistics.stdev(values)
+        stats[key] = dict(samples=values, median=statistics.median(values), stdev=sd,
+                          cv=sd / statistics.mean(values))
+    return stats
+
+
+def order(round_index):
+    offset = round_index % len(PORTS)
+    return PORTS[offset:] + PORTS[:offset]
+
+
+def commands(args):
+    binaries = {port: [str(getattr(args, port).resolve())] for port in PORTS}
+    if args.cs.suffix == '.dll':
+        binaries['cs'].insert(0, shutil.which('dotnet') or 'dotnet')
+    for port, command in binaries.items():
+        command.extend(['--quiet', '--nthreads', str(len(args.cpus)), '--seed', '0'])
+        if args.compact_meshes and port != 'v4':
+            command.append('--compact-meshes')
+    return binaries
+
+
+def attempt(probe, record, name, command, scene, spp, out):
+    image = out / 'pending.exr'
+    cmd = [*command, '--spp', str(spp), '--outfile', image, scene.name]
+    for retry in range(3):
+        image.unlink(missing_ok=True)
+        log = out / f'{name}-{retry}.log'
+        sample = guard.measure(probe, cmd, scene.parent, log)
+        sample['render_s'] = render_time(image)
+        record(dict(name=name, retry=retry, spp=spp, **sample))
+        if not sample['reasons']:
+            return sample
+        print(f"Discarding {name}: {sample['reasons']}", flush=True)
+        if retry < 2:
+            guard.wait_idle(probe, record)
+    raise RuntimeError(f'repeated interference: {name}')
+
+
+def scene_run(args, probe, record, sid, binaries):
+    rel, spp = SCENES[sid]
+    scene = args.scenes / rel
+    out = args.out
+    rows = {port: [] for port in PORTS}
+    images = {port: out / f'{sid}-{port}.exr' for port in PORTS}
+    # No concurrent renders. Rotate first position across the five timed rounds.
+    guard.wait_idle(probe, record)
+    for port in PORTS:
+        attempt(probe, record, f'{sid}-{port}-warm', binaries[port], scene, 1, out)
+    target = args.runs
+    for index in range(max(7, target)):
+        for port in order(index):
+            sample = attempt(probe, record, f'{sid}-{port}-{index}', binaries[port], scene, spp, out)
+            rows[port].append(sample)
+            (out / 'pending.exr').replace(images[port])
+        if index + 1 == target:
+            summary = {port: summarize(samples) for port, samples in rows.items()}
+            if target >= 7 or all(v[k]['cv'] <= 0.03 for v in summary.values()
+                                  for k in ('wall_s', 'render_s')):
+                break
+            target = 7  # extend *all* ports, never cherry-pick the low times
+    for port, path in images.items():
+        check_rgb(args.imgtool, path)
+        if port != 'v4':
+            summary[port]['accuracy'] = accuracy(args.imgtool, images['v4'], path)
+    return summary
+
+
+def manifest(args, binaries):
+    files = [getattr(args, port) for port in PORTS] + [args.imgtool]
+    if args.cs.suffix == '.dll':
+        files.extend(sorted(args.cs.parent.glob('*.dll')))
+        files.extend([args.cs.with_suffix('.runtimeconfig.json'), args.cs.with_suffix('.deps.json')])
+        files.append(Path(binaries['cs'][0]))
+    files.extend(args.scenes / rel for rel, spp in SCENES.values())
+    digests = {}
+    for path in dict.fromkeys(files):
+        with path.open('rb') as src:
+            digests[str(path.resolve())] = hashlib.file_digest(src, 'sha256').hexdigest()
+    root = Path(__file__).resolve().parents[1]
+    revision = sp.check_output(['git', '-C', root, 'rev-parse', 'HEAD'], text=True).strip()
+    scenes_rev = None
+    if (args.scenes / '.git').exists():
+        scenes_rev = sp.check_output(['git', '-C', args.scenes, 'rev-parse', 'HEAD'], text=True).strip()
+    return dict(revision=revision, scenes_revision=scenes_rev, cpus=sorted(args.cpus),
+                runs=args.runs, commands=binaries, sha256=digests,
+                spp={key: spp for key, (_, spp) in SCENES.items()})
+
+
+def execute(args, binaries):
+    info = manifest(args, binaries)
+    probe = guard.Probe(args.cpus)
+    probe.sample()  # fail before any profile change if telemetry is unavailable
+    results = args.out / 'results.json'
+    if args.resume:
+        data = json.loads(results.read_text())
+        if info != data['manifest']:
+            raise ValueError('different revision, inputs, commands, CPU list or repetitions')
+    else:
+        args.out.mkdir(parents=True, exist_ok=False)
+        data = dict(manifest=info, scenes={})
+    if all(sid in data['scenes'] for sid in SCENES):
+        return
+
+    def save():
+        temp = results.with_suffix('.tmp')
+        temp.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n')
+        temp.replace(results)
+
+    save()
+    with (args.out / 'samples.jsonl').open('a') as log, guard.performance(args.cpus) as old:
+        def record(sample):
+            print(json.dumps(dict(at=time.time(), **sample), allow_nan=False), file=log, flush=True)
+
+        record(dict(previous_profile=old, profile='performance'))
+        for sid in SCENES:
+            if sid not in data['scenes']:
+                print(f'{sid}: waiting for 60 idle seconds', flush=True)
+                data['scenes'][sid] = scene_run(args, probe, record, sid, binaries)
+                save()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--scenes', type=Path, required=True, help='pbrt-v4-scenes root')
+    for port in PORTS:
+        parser.add_argument('--' + port, type=Path, required=True, help='renderer executable (or C# DLL)')
+    parser.add_argument('--imgtool', type=Path, help='upstream imgtool (default: next to --v4)')
+    parser.add_argument('--out', type=Path, required=True, help='new results directory')
+    parser.add_argument('--cpus', default=','.join(map(str, range(16))), help='comma-separated CPU IDs')
+    parser.add_argument('--runs', type=int, default=5)
+    parser.add_argument('--compact-meshes', action='store_true', help='all ports except upstream v4')
+    parser.add_argument('--resume', action='store_true', help='continue after the last completed scene')
+    parser.add_argument('--execute', action='store_true', help='actually change power mode and render')
+    args = parser.parse_args(argv)
+    try:
+        cpus = list(map(int, args.cpus.split(',')))
+    except ValueError:
+        parser.error('expected comma-separated CPU numbers')
+    if args.runs < 5 or min(cpus) < 0 or len(set(cpus)) != len(cpus):
+        parser.error('require at least five runs and distinct, non-negative CPU IDs')
+    args.cpus = set(cpus)
+    args.out = args.out.resolve()
+    args.imgtool = args.imgtool or args.v4.with_name('imgtool')
+    binaries = commands(args)
+    if not args.execute:
+        print(json.dumps(dict(execute=False, cpus=cpus, commands=binaries, scenes=SCENES,
+                              warmups=len(PORTS) * len(SCENES), min_runs=len(PORTS) * len(SCENES) * args.runs),
+                         indent=2))
+        return
+    if not args.cpus <= os.sched_getaffinity(0):
+        parser.error('requested CPUs outside the available affinity mask')
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    with socket.socket(socket.AF_UNIX) as lock:
+        lock.bind('\0pbrt-ports-cpu-benchmark')
+        execute(args, binaries)
+
+
+if __name__ == '__main__':
+    main()

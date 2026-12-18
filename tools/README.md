@@ -1,4 +1,8 @@
-# Optional LLVM profiles (Linux x86-64, LLVM 23)
+# CPU profiling and benchmark tools
+
+For the timing protocol and dry run, see [Guarded five-way benchmark](#guarded-five-way-benchmark).
+
+## Optional LLVM profiles (Linux x86-64, LLVM 23)
 
 Use the same LLVM installation for the compiler, linker, `opt`, `llvm-profdata`
 and `llvm-readobj` / `llvm-nm`. Run from the repository root after generating the normal
@@ -98,3 +102,63 @@ The measurements used `--reorder-functions=hfsort+`; LLVM 23 recommends
 `cdsort` instead of that deprecated spelling. Use the **same** `base` for instrumentation and rewriting. Only time the
 uninstrumented binaries. No profile or rewritten binary is part of the
 normal build or the published five-way benchmark.
+
+## Guarded five-way benchmark
+
+[`bench.py`](bench.py) uses the [published 19 inputs and sample counts](../README.md#scene-results).
+**Planning is the default.** The following example only prints the plan. Use
+fresh, uninstrumented Release builds. Pass paths to the binaries you actually
+want to compare, including a separately built upstream `v4` with its `imgtool`.
+
+```bash
+python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
+  --v4 /path/to/upstream-build/pbrt --v4o v4o/build/pbrt \
+  --cs cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll \
+  --c c/build/pbrt --ll ll/build/pbrt --out /path/to/new-results
+```
+
+- Add `--execute` **only on an otherwise idle machine**. No builds, training
+  or BOLT rewriting are performed. To compare compaction, repeat with
+  `--compact-meshes` and a new output directory. That flag applies to all four
+  ports but never to the upstream reference. No native PGO or BOLT is selected
+  implicitly. The .NET runtime's Dynamic PGO remains a separate mechanism.
+- Requires Linux, Python 3.11+, `pidfd_open`, `powerprofilesctl`, readable
+  `/proc`, CPU temperature, frequency and hardware throttle counters in
+  `/sys`. This targets the Intel benchmark host. Missing telemetry or failure
+  to enter `performance` stops the run. CPU affinity defaults to logical CPUs
+  0–15; `--cpus 0,2,4,6` selects four CPUs and four render threads for all
+  five programs. The runner checks the profile before and after each process
+  and restores the original profile and affinity on normal exit, errors,
+  Ctrl+C, SIGHUP or SIGTERM. SIGKILL and power loss cannot be caught.
+- Before **each scene** and after a rejected attempt, require 60 consecutive
+  seconds of at least 95% host idle time (five-minute timeout). During renders,
+  sample about once a second and at exit. Reject on swap traffic, a throttle
+  counter increment, or external work above half a logical CPU. The guard
+  compares visible task CPU deltas with host busy time minus renderer CPU
+  time, allowing a 0.25 s minimum accounting window and 0.1 CPU-seconds of
+  skew on the host estimate. Retry twice at most. A dropped attempt never
+  enters the summary. This is interference detection, not CPU isolation;
+  brief bursts, memory contention and changes between samples can go unnoticed.
+- One 1-spp warmup per program and scene, then at least five measured rounds
+  (`--runs`, default 5). Rotate first position each round. If any wall or
+  render sample CV exceeds 3%, extend the whole scene to at least seven
+  rounds. Keep all valid samples, even when the final spread remains high.
+  Renderers are launched serially with seed 0. Only the last accepted EXR
+  per scene/engine is retained and checked for finite RGB; upstream `imgtool`
+  compares RGB with `v4` outside the timed interval. Missing metadata or failed
+  comparisons stop the run rather than silently reporting zero error.
+- `results.json` is checkpointed per completed scene. It contains per-run wall
+  and EXR render seconds, medians, sample standard deviations and CVs (fractions),
+  peak RSS in KiB, and signed mean differences (percent), MAE and FLIP.
+  `samples.jsonl` includes warmups, rejected attempts, CPU and memory samples,
+  clocks, temperatures and rejection reasons. **Keep these files local**:
+  they can include absolute paths, process IDs and scene details.
+- To restart, repeat the exact command with `--execute --resume`. Incomplete
+  scenes restart from warmup. A mismatch in Git revision, commands, CPU mask,
+  run count, binary hashes or top-level scene files prevents resumption. Keep
+  the host, runtime, environment and referenced assets unchanged; the manifest
+  does not hash every external texture or shared library.
+
+Run `python3 -m unittest discover -s tools -v` for the guard, parser, scheduler,
+checkpoint and profile tests. These tests do not change the power profile or
+render scenes. The synthetic profile links require the full LLVM 23 toolchain.

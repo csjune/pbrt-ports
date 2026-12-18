@@ -11,7 +11,8 @@
     "pbrt/io": "path:io",
     "lml/net": "github:lml-pkg/lml-std@main#net",
     "lml-ext/sampling": "github:lml-pkg/lml-ext@main#sampling",
-    "lml-ext/nanovdb": "github:lml-pkg/lml-ext@main#nanovdb"
+    "lml-ext/nanovdb": "github:lml-pkg/lml-ext@main#nanovdb",
+    "lml-ext/ptex": "github:lml-pkg/lml-ext@main#ptex"
   },
   "sources": [
     "data/sobol_matrices.ll",

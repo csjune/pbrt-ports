@@ -42,26 +42,26 @@
     },
     "lml-ext/linalg": {
       "spec": "github:lml-pkg/lml-ext@main#linalg",
-      "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
     },
     "pbrt/io": {
       "spec": "path:io"
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
-      "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
     },
     "lml-ext/exr": {
       "spec": "github:lml-pkg/lml-ext@main#exr",
-      "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
     },
     "lml-ext/imgproc": {
       "spec": "github:lml-pkg/lml-ext@main#imgproc",
-      "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
     },
     "lml-ext/ply": {
       "spec": "github:lml-pkg/lml-ext@main#ply",
-      "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
     },
     "lml/net": {
       "spec": "github:lml-pkg/lml-std@main#net",
@@ -70,6 +70,38 @@
     "lml/test": {
       "spec": "github:lml-pkg/lml-std@main#test",
       "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
+    },
+    "lml-ext/portal": {
+      "spec": "github:lml-pkg/lml-ext@main#portal",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
+    },
+    "lml-ext/tray": {
+      "spec": "github:lml-pkg/lml-ext@main#tray",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
+    },
+    "lml-ext/cairo": {
+      "spec": "github:lml-pkg/lml-ext@main#cairo",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
+    },
+    "lml-ext/wayland": {
+      "spec": "github:lml-pkg/lml-ext@main#wayland",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
+    },
+    "lml-ext/linux": {
+      "spec": "github:lml-pkg/lml-ext@main#linux",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
+    },
+    "lml-ext/win": {
+      "spec": "github:lml-pkg/lml-ext@main#win",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
+    },
+    "lml-ext/secret": {
+      "spec": "github:lml-pkg/lml-ext@main#secret",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
+    },
+    "lml-ext/gfx": {
+      "spec": "github:lml-pkg/lml-ext@main#gfx",
+      "commit": "df7119d696bab801f91149b79bf198c39a9cc25c"
     }
   }
 }

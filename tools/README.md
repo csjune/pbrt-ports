@@ -171,6 +171,36 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   the host, runtime, environment and referenced assets unchanged; the manifest
   does not hash every external texture or shared library.
 
+### Short benchmark steps
+
+Append `--step` to the example above to preview the **next round only**.
+Use these suffixes with the same paths, CPU list, sample settings and mesh mode:
+
+| Suffix | Action |
+|---|---|
+| `--step --execute` | Create a new run and measure at most the first round. |
+| `--step --resume` | Preview the next round in an existing run without executing it. |
+| `--step --resume --execute` | Finish at most that round, then restore the power profile and exit. |
+| `--step 5 --resume --execute` | Same, with a five-minute soft budget instead of ten. |
+
+One round is one timed render per engine for a single scene. A partially saved
+round finishes only its missing engines, in rotation order. Each invocation
+that needs renders repeats the idle check and all five warmups. This adds
+setup time compared with continuous mode; it does **not** reduce spp, alter
+repetitions or skip CV extensions. At the default five rounds, one mesh mode
+needs 95–133 rounds, not counting retries or interruptions. The plan's
+`min_runs` is for the entire mode; `next_step.remaining` lists only this
+step's timed engines. An empty list means validation only; `next_step: null`
+means all scenes are validated.
+
+The optional budget is in whole minutes (minimum two), including idle checks,
+warmups and retries. Once it expires, no new render starts. An in-flight
+render or final validation may finish later; a slow valid sample is never
+dropped to meet the budget. If warmups alone exhaust the budget, use a
+longer step. Keep `--step` on **every** invocation: `--resume --execute`
+without it continues through all remaining scenes. No step starts the next
+scene automatically, even when it finishes validation early.
+
 Run `python3 -m unittest discover -s tools -v` for the guard, parser, scheduler,
 checkpoint and profile tests. These tests do not change the power profile or
 render scenes. The synthetic profile links require the full LLVM 23 toolchain.

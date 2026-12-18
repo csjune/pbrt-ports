@@ -52,6 +52,14 @@ class GuardTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             guard.wait_idle(probe, recorded.append, required=2, timeout=2)
 
+    @patch.object(guard.time, 'sleep')
+    def test_idle_wait_respects_step_budget(self, sleep):
+        probe = Mock()
+        probe.sample.side_effect = [sample(0), sample(1)]
+        with patch.object(guard.time, 'monotonic', side_effect=[59, 60]), self.assertRaises(guard.StepExpired):
+            guard.wait_idle(probe, Mock(), deadline=60)
+        sleep.assert_called_once()
+
     @patch.object(guard.os, 'sched_getaffinity', side_effect=[{0, 1}, {1}])
     @patch.object(guard.os, 'sched_setaffinity')
     @patch.object(guard, 'profile', side_effect=['balanced', '', 'performance', '', 'balanced'])
@@ -133,6 +141,30 @@ class BenchTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             bench.main([*self.argv, '--runs', '3'])
 
+    @patch.object(guard, 'p_core_cpus', return_value={1})
+    @patch.object(bench, 'execute')
+    def test_step_plan_is_read_only(self, execute, cores):
+        def plan(*extra):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                bench.main([*self.argv, '--step', *extra])
+            return json.loads(out.getvalue())
+
+        start = plan()
+        self.assertEqual(start['step_minutes'], 10)
+        self.assertEqual(start['next_step'], dict(scene='pavilion-day', round=1, target=5,
+                                                  warmups=5, remaining=list(bench.PORTS)))
+        self.assertFalse(self.out.exists())
+        (self.out / 'accepted').mkdir(parents=True)
+        bench.save_json(self.out / 'results.json', {'scenes': {'pavilion-day': {}}})
+        bench.save_json(self.out / 'accepted/pavilion-night.json', {'pavilion-night-v4-0': {}})
+        resume = plan('4', '--resume')
+        self.assertEqual(resume['step_minutes'], 4)
+        self.assertEqual(resume['next_step'], dict(scene='pavilion-night', round=1, target=5,
+                                                   warmups=5, remaining=list(bench.PORTS[1:])))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            plan('1', '--execute')
+        execute.assert_not_called()
+
     def test_exr_header_and_nonfinite_rgb(self):
         self.out.write_bytes(header(2.75))
         self.assertEqual(bench.render_time(self.out), 2.75)
@@ -172,7 +204,7 @@ class BenchTest(unittest.TestCase):
 
     def test_checkpoint_requires_matching_inputs(self):
         root = self.out.parent
-        args = Mock(scenes=root, out=self.out, runs=5, cpus={0, 1}, resume=False,
+        args = Mock(scenes=root, out=self.out, runs=5, cpus={0, 1}, resume=False, step=None,
                     imgtool=root / 'imgtool')
         args.imgtool.touch()
         binaries = {}
@@ -203,6 +235,65 @@ class BenchTest(unittest.TestCase):
             data = json.loads((self.out / 'results.json').read_text())
             self.assertEqual(list(data['scenes']), list(scenes))
 
+    def test_one_round_steps_with_deadlines_extension_and_validation_only_resume(self):
+        scenes = {'first': ('a.pbrt', 4), 'second': ('b.pbrt', 2)}
+        args = Mock(scenes=self.out, out=self.out, cpus={0}, resume=False, runs=5, step=10)
+        binaries = {p: [p] for p in bench.PORTS}
+        measured = []
+        profiles = []
+
+        @contextlib.contextmanager
+        def power(cpus):
+            profiles.append('performance')
+            try:
+                yield 'balanced'
+            finally:
+                profiles.append('restored')
+
+        def measure(probe, cmd, cwd, log):
+            (self.out / 'pending.exr').write_bytes(header())
+            if cmd[cmd.index('--spp') + 1] != '1':
+                measured.append(cmd[0])
+                # A slow valid sample crosses the budget mid-round, then later
+                # between the last render of the scene and its validation.
+                if len(measured) in (2, 35):
+                    clock.return_value += 601
+            return dict(wall_s=2 if log.stem == 'first-ll-3-0' else 1, peak_rss_kib=3, reasons=[])
+
+        def step():
+            bench.execute(args, binaries)
+            self.assertEqual(profiles[-2:], ['performance', 'restored'])
+            args.resume = True
+            return bench.step_plan(self.out, args.runs)
+
+        with (patch.object(bench, 'SCENES', scenes), patch.object(bench, 'manifest', return_value={}),
+              patch.object(bench.time, 'monotonic', return_value=0) as clock,
+              patch.object(guard, 'performance', power), patch.object(guard, 'Probe'),
+              patch.object(guard, 'wait_idle') as idle, patch.object(guard, 'measure', measure),
+              patch.object(bench, 'check_rgb') as rgb, patch.object(bench, 'accuracy', return_value={}) as diff,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(step()['remaining'], list(bench.PORTS[2:]))
+            for i in range(1, 7):
+                work = step()
+                self.assertEqual(work['round'], i + 1)
+                self.assertEqual(work['remaining'], list(bench.order(i)))
+                self.assertEqual(work['target'], 5 if i < 5 else 7)
+            self.assertEqual(step()['remaining'], [])
+            rgb.assert_not_called()
+            self.assertFalse(json.loads((self.out / 'results.json').read_text())['scenes'])
+            self.assertEqual(step()['scene'], 'second')  # validate only, no extra warmup or render
+            self.assertEqual(idle.call_count, 8)
+            self.assertEqual(measured, [p for i in range(7) for p in bench.order(i)])
+            for i in range(5):
+                work = step()
+            self.assertIsNone(work)
+            self.assertEqual(measured[35:], [p for i in range(5) for p in bench.order(i)])
+            self.assertEqual(rgb.call_count, 10)
+            self.assertEqual(diff.call_count, 8)
+            self.assertEqual(len(profiles), 2 * 14)
+            self.assertIsNone(step())
+            self.assertEqual(len(profiles), 2 * 14)  # finished: no further profile change
+
     @patch.object(bench, 'accuracy', return_value={})
     @patch.object(bench, 'check_rgb')
     @patch.object(guard, 'wait_idle')
@@ -211,7 +302,7 @@ class BenchTest(unittest.TestCase):
         args = Mock(out=self.out, scenes=self.out, runs=5)
         sequence = []
 
-        def attempt(probe, record, name, port, scene, spp, out):
+        def attempt(probe, record, name, port, scene, spp, out, *, deadline=None):
             (out / 'pending.exr').write_bytes(header())
             sequence.append(port)
             return dict(wall_s=2 if name == 'hair-c-2' else 1, render_s=1, peak_rss_kib=3)
@@ -236,7 +327,7 @@ class BenchTest(unittest.TestCase):
         accepted = []
         interrupted = False
 
-        def render(probe, record, name, port, scene, spp, out):
+        def render(probe, record, name, port, scene, spp, out, *, deadline=None):
             nonlocal interrupted
             if not name.endswith('-warm'):
                 if len(accepted) == 7 and not interrupted:

@@ -171,14 +171,25 @@ def interval(before, after, pid=None, final_cpu=None):
                 **after.sensors, reasons=reasons)
 
 
-def wait_idle(probe, record, *, required=60, timeout=300):
+class StepExpired(Exception):
+    """Stop between attempts, never censor a slow measurement."""
+
+
+def check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise StepExpired
+
+
+def wait_idle(probe, record, *, required=60, timeout=300, deadline=None):
     previous = probe.sample()
     start = quiet_since = previous.at
+    check_deadline(deadline)
     while previous.at - start < timeout:
         time.sleep(1)
         current = probe.sample()
         stats = interval(previous, current)
         record(stats)
+        check_deadline(deadline)
         if stats['reasons']:
             quiet_since = current.at
         if current.at - quiet_since >= required:

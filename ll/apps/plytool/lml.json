@@ -6,11 +6,11 @@
   ],
   "optLevel": "O3",
   "sources": [
-    "triquad_ply.ll",
     "plytool.ll"
   ],
   "dependencies": {
-    "pbrt/io": "path:../../lib/io"
+    "pbrt/io": "path:../../lib/io",
+    "lml-ext/mesh": "github:lml-pkg/lml-ext@main#mesh"
   },
   "targets": {
     "linux": {

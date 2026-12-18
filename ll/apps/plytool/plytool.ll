@@ -41,9 +41,12 @@ declare double @llvm.floor.f64(double)
 declare i32 @lml_ply_triquad_read_file(ptr, ptr)
 declare i32 @lml_ply_triquad_write_file(ptr, ptr)
 declare void @lml_ply_triquad_free(ptr)
-declare i32 @tq_displace(ptr, ptr, float, float, float)
+declare i32 @lml_mesh_displace_image(ptr, ptr, float, float, float)
+declare void @pbrt_ensure_io_hooks()
 declare i32 @pbrt_image_read(ptr, ptr)
 declare void @lml_img_free(ptr)
+
+@s_err_nouv = private unnamed_addr constant [57 x i8] c"Vertex uvs are currently required by Displace(). Sorry.\0A\00", align 1
 
 ; Command names & options
 @s_cmd_help = private unnamed_addr constant [5 x i8] c"help\00", align 1
@@ -1893,8 +1896,18 @@ err_rd_img:
   ret i32 1
 
 do_disp:
+  %uvp = getelementptr %struct.TriQuadMesh, ptr %mesh, i64 0, i32 4
+  %uv = load ptr, ptr %uvp, align 8
+  %missing_uv = icmp eq ptr %uv, null
+  br i1 %missing_uv, label %err_no_uv, label %run_displace
+err_no_uv:
+  call void @pbrt_err(ptr @s_err_nouv)
+  call void @lml_img_free(ptr %img)
+  br label %fail_disp
+run_displace:
   call void @lml_parallel_init(i32 0)
-  %d_ok = call i32 @tq_displace(ptr %mesh, ptr %img, float %scale, float %uv_scale, float %edge_len)
+  call void @pbrt_ensure_io_hooks()
+  %d_ok = call i32 @lml_mesh_displace_image(ptr %mesh, ptr %img, float %scale, float %uv_scale, float %edge_len)
   call void @lml_parallel_cleanup()
   call void @lml_img_free(ptr %img)
   %d_good = icmp ne i32 %d_ok, 0

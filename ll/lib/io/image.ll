@@ -22,6 +22,7 @@ declare float @llvm.fmuladd.f32(float, float, float)
 ; lml-ext/img
 declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
 declare void @lml_img_free(ptr)
+declare <4 x float> @lml_img_get_channels_rgba(ptr captures(none), i32, i32, i32) nounwind memory(read)
 declare float @lml_img_get_channel(ptr captures(none), i32, i32, i32, i32) nounwind memory(read)
 declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
 declare i32 @lml_img_decode(ptr, i64, ptr)
@@ -727,6 +728,9 @@ entry:
   %width = extractvalue %ResizeCtx %args, 4
   %channels = extractvalue %ResizeCtx %args, 5
   %wrap = extractvalue %ResizeCtx %args, 6
+  %rgb = icmp eq i64 %channels, 3
+  %rgba = icmp eq i64 %channels, 4
+  %packed = or i1 %rgb, %rgba
   br label %row
 row:
   %y = phi i64 [ %lo, %entry ], [ %yn, %endrow ]
@@ -745,7 +749,33 @@ col:
   %w = extractvalue %ResizeTap %tap, 1
   %idx = add i64 %base, %x
   %off = mul i64 %idx, %channels
-  br label %channel
+  br i1 %packed, label %color, label %channel
+; Remap once per tap, not once per channel. Each lane keeps the scalar
+; multiply/add order, sRGB decoding and linear alpha. The gathered fourth
+; lane for RGB must not overwrite the next pixel (or the end of the row).
+color:
+  %k = phi i32 [ 0, %col ], [ %kn, %color ]
+  %acc = phi <4 x float> [ zeroinitializer, %col ], [ %result, %color ]
+  %px = add i32 %first, %k
+  %texel = call <4 x float> @lml_img_get_channels_rgba(ptr %src, i32 %px, i32 %sy, i32 %wrap)
+  %wk = extractelement <4 x float> %w, i32 %k
+  %one = insertelement <4 x float> poison, float %wk, i32 0
+  %weights = shufflevector <4 x float> %one, <4 x float> poison, <4 x i32> zeroinitializer
+  %prod = fmul <4 x float> %texel, %weights
+  %result = fadd <4 x float> %acc, %prod
+  %kn = add i32 %k, 1
+  %again = icmp ult i32 %kn, 4
+  br i1 %again, label %color, label %store_color
+store_color:
+  %out = getelementptr float, ptr %tmp, i64 %off
+  br i1 %rgba, label %store_rgba, label %store_rgb
+store_rgba:
+  store <4 x float> %result, ptr %out, align 4
+  br label %endcol
+store_rgb:
+  %three = shufflevector <4 x float> %result, <4 x float> poison, <3 x i32> <i32 0, i32 1, i32 2>
+  store <3 x float> %three, ptr %out, align 4
+  br label %endcol
 channel:
   %c = phi i64 [ 0, %col ], [ %cn, %save ]
   %c32 = trunc i64 %c to i32

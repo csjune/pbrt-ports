@@ -596,6 +596,72 @@ done:
   ret void
 }
 
+; Compare every resized RGB(A) lane to an independent one-channel resize.
+; Distinct fractional values catch lane swaps, the RGB stride, and changes
+; in rounding across the negative filter lobes at the repeat boundary.
+@n_resize_lanes = private unnamed_addr constant [23 x i8] c"io/mipmap_resize_lanes\00"
+@lanes = private constant [12 x float] [float 0.25, float 0.5, float 1.25, float 0.125, float 7.0, float 2.5, float 0.75, float 0.0625, float 0.375, float 0.25, float 0.0, float 0.875]
+
+define internal void @check_resize_lanes(i32 %nc) nounwind {
+entry:
+  %src = alloca %struct.PbrtImage, align 8
+  %channel = alloca %struct.PbrtImage, align 8
+  %values = alloca [3 x float], align 4
+  %packed = alloca %struct.PbrtMIPMap, align 8
+  %single = alloca %struct.PbrtMIPMap, align 8
+  %a = insertvalue %struct.PbrtImage { i32 3, i32 1, i32 0, i32 2, i32 0, i32 1, ptr @lanes, i64 48 }, i32 %nc, 2
+  store %struct.PbrtImage %a, ptr %src, align 8
+  %b = insertvalue %struct.PbrtImage { i32 3, i32 1, i32 1, i32 2, i32 0, i32 1, ptr null, i64 12 }, ptr %values, 6
+  store %struct.PbrtImage %b, ptr %channel, align 8
+  %r = call i32 @pbrt_mipmap_init(ptr %packed, ptr %src, i32 2, i32 1, float 8.0)
+  %ok = icmp ne i32 %r, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %lane, label %done
+lane:
+  %c = phi i32 [ 0, %entry ], [ %next, %free ]
+  br label %copy
+copy:
+  %i = phi i32 [ 0, %lane ], [ %in, %copy ]
+  %v = call float @lml_img_get_channel(ptr %src, i32 %i, i32 0, i32 %c, i32 2)
+  %p = getelementptr float, ptr %values, i32 %i
+  store float %v, ptr %p, align 4
+  %in = add i32 %i, 1
+  %more = icmp ult i32 %in, 3
+  br i1 %more, label %copy, label %resize
+resize:
+  %res = call i32 @pbrt_mipmap_init(ptr %single, ptr %channel, i32 2, i32 1, float 8.0)
+  %valid = icmp ne i32 %res, 0
+  call void @io_check(i1 %valid)
+  br i1 %valid, label %base, label %finish
+base:
+  %pp = getelementptr %struct.PbrtMIPMap, ptr %packed, i64 0, i32 4
+  %ps = getelementptr %struct.PbrtMIPMap, ptr %single, i64 0, i32 4
+  %rgb = load ptr, ptr %pp, align 8
+  %gray = load ptr, ptr %ps, align 8
+  br label %compare
+compare:
+  %x = phi i32 [ 0, %base ], [ %xn, %compare ]
+  %ref = call float @lml_img_get_channel(ptr %gray, i32 %x, i32 0, i32 0, i32 2)
+  %got = call float @lml_img_get_channel(ptr %rgb, i32 %x, i32 0, i32 %c, i32 2)
+  %rb = bitcast float %ref to i32
+  %gb = bitcast float %got to i32
+  %same = icmp eq i32 %rb, %gb
+  call void @io_check(i1 %same)
+  %xn = add i32 %x, 1
+  %mx = icmp ult i32 %xn, 4
+  br i1 %mx, label %compare, label %free
+free:
+  call void @pbrt_mipmap_free(ptr %single)
+  %next = add i32 %c, 1
+  %mc = icmp ult i32 %next, %nc
+  br i1 %mc, label %lane, label %finish
+finish:
+  call void @pbrt_mipmap_free(ptr %packed)
+  br label %done
+done:
+  ret void
+}
+
 @n_rect_mip = private unnamed_addr constant [20 x i8] c"io/mipmap_footprint\00"
 @rect_pixels = private constant [8 x float] [float 1.0, float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0]
 @rect_image = private constant %struct.PbrtImage { i32 2, i32 4, i32 1, i32 2, i32 0, i32 1, ptr @rect_pixels, i64 32 }
@@ -1211,6 +1277,10 @@ entry:
   call void @t_mipmap()
   call void @t_u8_base()
   call void @t_mip_lanczos()
+  call void @io_begin(ptr @n_resize_lanes)
+  call void @check_resize_lanes(i32 3)
+  call void @check_resize_lanes(i32 4)
+  call void @io_end()
   call void @t_mip_footprint()
   call void @t_u8_mipmap()
   call void @t_ply()

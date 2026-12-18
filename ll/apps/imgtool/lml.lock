@@ -1,35 +1,41 @@
 {
   "version": 1,
   "packages": {
-    "lml/core": {
-      "spec": "github:lml-pkg/lml-std@main#core",
-      "commit": "2ddb431caeac333aa655c1868190c486acd1208b"
+    "pbrt/io": {
+      "spec": "path:../../lib/io"
+    },
+    "pbrt/runtime": {
+      "spec": "path:../runtime"
     },
     "pbrt/os": {
       "spec": "path:../os"
     },
+    "lml/core": {
+      "spec": "github:lml-pkg/lml-std@main#core",
+      "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
+    },
     "lml/fs": {
       "spec": "github:lml-pkg/lml-std@main#fs",
-      "commit": "2ddb431caeac333aa655c1868190c486acd1208b"
+      "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
     },
     "lml/math": {
       "spec": "github:lml-pkg/lml-std@main#math",
-      "commit": "2ddb431caeac333aa655c1868190c486acd1208b"
+      "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
     },
     "lml/thread": {
       "spec": "github:lml-pkg/lml-std@main#thread",
-      "commit": "2ddb431caeac333aa655c1868190c486acd1208b"
+      "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
     },
     "lml/compress": {
       "spec": "github:lml-pkg/lml-std@main#compress",
-      "commit": "2ddb431caeac333aa655c1868190c486acd1208b"
+      "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
     },
     "lml/cli": {
       "spec": "github:lml-pkg/lml-std@main#cli",
-      "commit": "2ddb431caeac333aa655c1868190c486acd1208b"
+      "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
     },
-    "pbrt/runtime": {
-      "spec": "path:../runtime"
+    "pbrt/math_core": {
+      "spec": "path:../math"
     },
     "pbrt/spectrum_data": {
       "spec": "path:../data"
@@ -37,9 +43,6 @@
     "lml-ext/linalg": {
       "spec": "github:lml-pkg/lml-ext@main#linalg",
       "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
-    },
-    "pbrt/math_core": {
-      "spec": "path:../math"
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
@@ -57,12 +60,9 @@
       "spec": "github:lml-pkg/lml-ext@main#ply",
       "commit": "8e514535679ba1053b3bd4f46d2ff5b3f45548d8"
     },
-    "pbrt/io": {
-      "spec": "path:../../lib/io"
-    },
     "lml/test": {
       "spec": "github:lml-pkg/lml-std@main#test",
-      "commit": "2ddb431caeac333aa655c1868190c486acd1208b"
+      "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
     }
   }
 }

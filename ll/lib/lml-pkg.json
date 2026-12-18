@@ -8,7 +8,8 @@
   "dependencies": {
     "pbrt/runtime": "path:runtime",
     "pbrt/math_core": "path:math",
-    "pbrt/io": "path:io"
+    "pbrt/io": "path:io",
+    "lml/net": "github:lml-pkg/lml-std@main#net"
   },
   "sources": [
     "data/primes_data.ll",

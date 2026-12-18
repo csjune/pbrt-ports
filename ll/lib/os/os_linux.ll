@@ -2,13 +2,15 @@
 ; Threading, futex, clocks, CPU count, and streaming file I/O come from lml/thread and lml/fs.
 
 declare void @lml_linux_save_startup(i64, ptr, ptr)
-declare ptr @lml_alloc_zero(i64)
 declare void @lml_exit(i32)
 declare i64 @lml_sys2(i32, i64, i64)
 declare i64 @lml_sys6(i32, i64, i64, i64, i64, i64, i64)
 
 ; Entrypoint provided by executable or test runner
 declare i32 @pbrt_entry()
+
+declare ptr @lml_alloc_dense(i64) nounwind
+declare void @lml_advise_hugepage(ptr, i64) nounwind
 
 define dso_local void @pbrt_linux_start(i64 %argc, ptr %argv, ptr %envp) nounwind {
 entry:
@@ -18,23 +20,9 @@ entry:
   unreachable
 }
 
-define dso_local void @pbrt_os_madvise_hugepage(ptr %p, i64 %len) nounwind {
+define dso_local void @pbrt_os_madvise_hugepage(ptr %p, i64 %len) nounwind alwaysinline {
 entry:
-  %is_null = icmp eq ptr %p, null
-  %small = icmp ult i64 %len, 2097152
-  %skip = or i1 %is_null, %small
-  br i1 %skip, label %done, label %do_madvise
-do_madvise:
-  %addr = ptrtoint ptr %p to i64
-  ; Include the allocator header and any alignment gap in the first page.
-  ; Linux rounds the far end up, so keep the original end address.
-  %base = and i64 %addr, -4096
-  %delta = sub i64 %addr, %base
-  %span = add i64 %len, %delta
-  ; Linux x86-64 SYS_madvise = 28, MADV_HUGEPAGE = 14 (hint only; ignore return value)
-  %madv_r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 28, i64 %base, i64 %span, i64 14)
-  br label %done
-done:
+  call void @lml_advise_hugepage(ptr %p, i64 %len)
   ret void
 }
 
@@ -67,9 +55,8 @@ done:
 ; Large lml allocations have untouched, OS-zeroed anonymous payloads.
 ; Advise immediately, before filling or aligning the payload. Ownership
 ; (including the header in front of it) stays with lml_free.
-define dso_local ptr @pbrt_alloc_dense(i64 %bytes) nounwind {
+define dso_local ptr @pbrt_alloc_dense(i64 %bytes) nounwind alwaysinline {
 entry:
-  %p = call ptr @lml_alloc_zero(i64 %bytes)
-  call void @pbrt_os_madvise_hugepage(ptr %p, i64 %bytes)
-  ret ptr %p
+  %res = call ptr @lml_alloc_dense(i64 %bytes)
+  ret ptr %res
 }

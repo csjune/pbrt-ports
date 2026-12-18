@@ -7,7 +7,6 @@
   i32, i32, ptr, ptr, ptr,
   i32, i32, ptr,
   i32, i32, ptr,
-  i32, i32, ptr,
   i32, i32, ptr
 }
 
@@ -39,9 +38,9 @@ declare void @llvm.memset.p0.i8.i64(ptr, i8, i64, i1)
 declare double @llvm.fabs.f64(double)
 declare double @llvm.floor.f64(double)
 
-declare i32 @tq_ply_read(ptr, ptr)
-declare i32 @tq_ply_write(ptr, ptr)
-declare void @tq_mesh_free(ptr)
+declare i32 @lml_ply_triquad_read_file(ptr, ptr)
+declare i32 @lml_ply_triquad_write_file(ptr, ptr)
+declare void @lml_ply_triquad_free(ptr)
 declare i32 @tq_displace(ptr, ptr, float, float, float)
 declare i32 @pbrt_image_read(ptr, ptr)
 declare void @lml_img_free(ptr)
@@ -781,7 +780,7 @@ err_extra:
 do_read:
   %a2p = getelementptr ptr, ptr %argv, i64 2
   %fname = load ptr, ptr %a2p, align 8
-  %ok = call i32 @tq_ply_read(ptr %fname, ptr %mesh)
+  %ok = call i32 @lml_ply_triquad_read_file(ptr %fname, ptr %mesh)
   %good = icmp ne i32 %ok, 0
   br i1 %good, label %emit, label %err_read
 err_read:
@@ -991,7 +990,7 @@ vu_next:
 done:
   call void @flush_fd(i64 1, ptr %obuf)
   call void @lml_buf_free(ptr %obuf)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   ret i32 0
 }
 
@@ -1015,7 +1014,7 @@ file_body:
   %fi64 = sext i32 %fi to i64
   %ap = getelementptr ptr, ptr %argv, i64 %fi64
   %fname = load ptr, ptr %ap, align 8
-  %ok = call i32 @tq_ply_read(ptr %fname, ptr %mesh)
+  %ok = call i32 @lml_ply_triquad_read_file(ptr %fname, ptr %mesh)
   %good = icmp ne i32 %ok, 0
   br i1 %good, label %print_info, label %err_read
 err_read:
@@ -1034,8 +1033,7 @@ print_info:
   %ti_p = getelementptr %struct.TriQuadMesh, ptr %mesh, i64 0, i32 7
   %nqi_p = getelementptr %struct.TriQuadMesh, ptr %mesh, i64 0, i32 8
   %qi_p = getelementptr %struct.TriQuadMesh, ptr %mesh, i64 0, i32 10
-  %ntfi_p = getelementptr %struct.TriQuadMesh, ptr %mesh, i64 0, i32 11
-  %nqfi_p = getelementptr %struct.TriQuadMesh, ptr %mesh, i64 0, i32 14
+  %nfi_p = getelementptr %struct.TriQuadMesh, ptr %mesh, i64 0, i32 11
 
   %nv = load i32, ptr %nv_p, align 4
   %p_arr = load ptr, ptr %p_p, align 8
@@ -1045,9 +1043,7 @@ print_info:
   %ti_arr = load ptr, ptr %ti_p, align 8
   %nqi = load i32, ptr %nqi_p, align 4
   %qi_arr = load ptr, ptr %qi_p, align 8
-  %ntfi = load i32, ptr %ntfi_p, align 4
-  %nqfi = load i32, ptr %nqfi_p, align 4
-  %nfi = add i32 %ntfi, %nqfi
+  %nfi = load i32, ptr %nfi_p, align 4
 
   %ntris = sdiv i32 %nti, 3
   %nquads = sdiv i32 %nqi, 4
@@ -1091,7 +1087,7 @@ print_info:
   br i1 %u_null, label %err_info_oom, label %mt_loop
 err_info_oom:
   call void @lml_buf_free(ptr %obuf)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @pbrt_err(ptr @s_err_oom)
   ret i32 1
 mt_loop:
@@ -1195,7 +1191,7 @@ emit_bb:
   call void @fmt_f32_compact(ptr %obuf, float %mxz)
   %b2 = call i32 @lml_buf_push_cstr(ptr %obuf, ptr @s_inf_bb2)
   call void @flush_fd(i64 1, ptr %obuf)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   br label %file_next
 
 file_next:
@@ -1364,7 +1360,7 @@ do_read:
   %bz = call i32 @lml_buf_push_u8(ptr %base_buf, i8 0)
   %bb_dp = getelementptr %struct.LmlByteBuf, ptr %base_buf, i64 0, i32 0
   %base_str = load ptr, ptr %bb_dp, align 8
-  %ok = call i32 @tq_ply_read(ptr %in_ply, ptr %mesh)
+  %ok = call i32 @lml_ply_triquad_read_file(ptr %in_ply, ptr %mesh)
   %good = icmp ne i32 %ok, 0
   br i1 %good, label %chk_mesh, label %err_read
 err_read:
@@ -1383,7 +1379,7 @@ chk_mesh:
 err_quad:
   call void @pbrt_err(ptr %in_ply)
   call void @pbrt_err(ptr @s_split_quad)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
   ret i32 1
 chk_fi:
@@ -1392,7 +1388,7 @@ chk_fi:
 err_fi:
   call void @pbrt_err(ptr %in_ply)
   call void @pbrt_err(ptr @s_split_fi)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
   ret i32 1
 
@@ -1421,7 +1417,7 @@ emit_nosplit:
   %e2 = call i32 @lml_buf_push_cstr(ptr %ebuf, ptr @s_split_n1)
   call void @flush_fd(i64 2, ptr %ebuf)
   call void @lml_buf_free(ptr %ebuf)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
   ret i32 0
 
@@ -1451,7 +1447,7 @@ do_split:
   br i1 %rm_null, label %err_split_oom0, label %split_init
 err_split_oom0:
   call void @pbrt_err(ptr @s_err_oom)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
   ret i32 1
 split_init:
@@ -1525,7 +1521,7 @@ err_sub_oom:
   call void @pbrt_err(ptr @s_err_oom)
   call void @lml_buf_free(ptr %path_buf)
   call void @lml_free(ptr %remap)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
   ret i32 1
 
@@ -1633,8 +1629,8 @@ emit_mi:
   %pdp = getelementptr %struct.LmlByteBuf, ptr %path_buf, i64 0, i32 0
   %out_path = load ptr, ptr %pdp, align 8
 
-  %w_ok = call i32 @tq_ply_write(ptr %out_path, ptr %sub)
-  call void @tq_mesh_free(ptr %sub)
+  %w_ok = call i32 @lml_ply_triquad_write_file(ptr %out_path, ptr %sub)
+  call void @lml_ply_triquad_free(ptr %sub)
   %w_bad = icmp eq i32 %w_ok, 0
   br i1 %w_bad, label %err_wr, label %mesh_next
 err_wr:
@@ -1642,7 +1638,7 @@ err_wr:
   call void @pbrt_err(ptr @s_wr_err)
   call void @lml_buf_free(ptr %path_buf)
   call void @lml_free(ptr %remap)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
   ret i32 1
 
@@ -1653,7 +1649,7 @@ mesh_next:
 split_done:
   call void @lml_buf_free(ptr %path_buf)
   call void @lml_free(ptr %remap)
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
   ret i32 0
 }
@@ -1877,7 +1873,7 @@ err_noimg:
   unreachable
 
 run_disp:
-  %m_ok = call i32 @tq_ply_read(ptr %fname, ptr %mesh)
+  %m_ok = call i32 @lml_ply_triquad_read_file(ptr %fname, ptr %mesh)
   %m_good = icmp ne i32 %m_ok, 0
   br i1 %m_good, label %rd_img, label %err_rd_ply
 err_rd_ply:
@@ -1891,7 +1887,7 @@ rd_img:
   %i_good = icmp ne i32 %i_ok, 0
   br i1 %i_good, label %do_disp, label %err_rd_img
 err_rd_img:
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   call void @pbrt_err(ptr %img_fn)
   call void @pbrt_err(ptr @s_img_err)
   ret i32 1
@@ -1904,12 +1900,12 @@ do_disp:
   %d_good = icmp ne i32 %d_ok, 0
   br i1 %d_good, label %do_wr, label %fail_disp
 fail_disp:
-  call void @tq_mesh_free(ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   ret i32 1
 
 do_wr:
-  %w_ok = call i32 @tq_ply_write(ptr %out_fn, ptr %mesh)
-  call void @tq_mesh_free(ptr %mesh)
+  %w_ok = call i32 @lml_ply_triquad_write_file(ptr %out_fn, ptr %mesh)
+  call void @lml_ply_triquad_free(ptr %mesh)
   %w_good = icmp ne i32 %w_ok, 0
   br i1 %w_good, label %ret0, label %err_wr
 err_wr:

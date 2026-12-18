@@ -232,6 +232,7 @@ jobs:
             (cd "apps/$app" && lml lint && lml build)
           done
           (cd apps/imgtool && lml test)
+          python3 apps/plytool/test_displace.py
 
       - name: Verify Zero-CRT across all 7 binaries
         working-directory: ll

@@ -8,7 +8,8 @@
   "dependencies": {
     "pbrt/runtime": "path:../runtime",
     "pbrt/spectrum_data": "path:../data",
-    "lml-ext/linalg": "github:lml-pkg/lml-ext@main#linalg"
+    "lml-ext/linalg": "github:lml-pkg/lml-ext@main#linalg",
+    "lml-ext/color": "github:lml-pkg/lml-ext@main#color"
   },
   "sources": [
     "float_bits.ll",

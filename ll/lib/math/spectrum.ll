@@ -1419,13 +1419,12 @@ ok:
   ret %struct.Vec3f %r
 }
 
+declare i32 @lml_color_matrices(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
+
 define dso_local void @pbrt_colorspace_init(ptr %cs, %struct.Vec2f %r_xy, %struct.Vec2f %g_xy, %struct.Vec2f %b_xy, ptr %illum_name, ptr %rgb2spec_bin) nounwind {
 entry:
   %nf = alloca i32, align 4
   %norm = alloca i32, align 4
-  %rgb_m = alloca %struct.SquareMatrix3, align 4
-  %rgb_inv = alloca %struct.SquareMatrix3, align 4
-  %diag_m = alloca %struct.SquareMatrix3, align 4
   %xyz_from_rgb = alloca %struct.SquareMatrix3, align 4
   %rgb_from_xyz = alloca %struct.SquareMatrix3, align 4
   store i32 0, ptr %nf, align 4
@@ -1503,57 +1502,14 @@ build_mats:
 compute_mats:
   %w_x = fdiv float %Wx, %wsum
   %w_y = fdiv float %Wy, %wsum
-  %w_xy0 = insertvalue %struct.Vec2f undef, float %w_x, 0
+  %w_xy0 = insertvalue %struct.Vec2f poison, float %w_x, 0
   %w_xy = insertvalue %struct.Vec2f %w_xy0, float %w_y, 1
   %R = call %struct.Vec3f @xyz_from_xy(%struct.Vec2f %r_xy)
   %G = call %struct.Vec3f @xyz_from_xy(%struct.Vec2f %g_xy)
   %B = call %struct.Vec3f @xyz_from_xy(%struct.Vec2f %b_xy)
-  %Rx = extractvalue %struct.Vec3f %R, 0
-  %Ry = extractvalue %struct.Vec3f %R, 1
-  %Rz = extractvalue %struct.Vec3f %R, 2
-  %Gx = extractvalue %struct.Vec3f %G, 0
-  %Gy = extractvalue %struct.Vec3f %G, 1
-  %Gz = extractvalue %struct.Vec3f %G, 2
-  %Bx = extractvalue %struct.Vec3f %B, 0
-  %By = extractvalue %struct.Vec3f %B, 1
-  %Bz = extractvalue %struct.Vec3f %B, 2
-  %rm0 = getelementptr float, ptr %rgb_m, i64 0
-  %rm1 = getelementptr float, ptr %rgb_m, i64 1
-  %rm2 = getelementptr float, ptr %rgb_m, i64 2
-  %rm3 = getelementptr float, ptr %rgb_m, i64 3
-  %rm4 = getelementptr float, ptr %rgb_m, i64 4
-  %rm5 = getelementptr float, ptr %rgb_m, i64 5
-  %rm6 = getelementptr float, ptr %rgb_m, i64 6
-  %rm7 = getelementptr float, ptr %rgb_m, i64 7
-  %rm8 = getelementptr float, ptr %rgb_m, i64 8
-  store float %Rx, ptr %rm0, align 4
-  store float %Gx, ptr %rm1, align 4
-  store float %Bx, ptr %rm2, align 4
-  store float %Ry, ptr %rm3, align 4
-  store float %Gy, ptr %rm4, align 4
-  store float %By, ptr %rm5, align 4
-  store float %Rz, ptr %rm6, align 4
-  store float %Gz, ptr %rm7, align 4
-  store float %Bz, ptr %rm8, align 4
-  %ok1 = call i32 @pbrt_mat3_invert(ptr %rgb_m, ptr %rgb_inv)
-  %b_ok1 = icmp ne i32 %ok1, 0
-  br i1 %b_ok1, label %inv1_ok, label %fail_free
-inv1_ok:
-  %C = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %rgb_inv, %struct.Vec3f %W)
-  %Cx = extractvalue %struct.Vec3f %C, 0
-  %Cy = extractvalue %struct.Vec3f %C, 1
-  %Cz = extractvalue %struct.Vec3f %C, 2
-  store [9 x float] zeroinitializer, ptr %diag_m, align 4
-  %dm0 = getelementptr float, ptr %diag_m, i64 0
-  %dm4 = getelementptr float, ptr %diag_m, i64 4
-  %dm8 = getelementptr float, ptr %diag_m, i64 8
-  store float %Cx, ptr %dm0, align 4
-  store float %Cy, ptr %dm4, align 4
-  store float %Cz, ptr %dm8, align 4
-  call void @pbrt_mat3_mul(ptr %rgb_m, ptr %diag_m, ptr %xyz_from_rgb)
-  %ok2 = call i32 @pbrt_mat3_invert(ptr %xyz_from_rgb, ptr %rgb_from_xyz)
-  %b_ok2 = icmp ne i32 %ok2, 0
-  br i1 %b_ok2, label %commit_cs, label %fail_free
+  %solved = call i32 @lml_color_matrices(%struct.Vec3f %R, %struct.Vec3f %G, %struct.Vec3f %B, %struct.Vec3f %W, ptr %xyz_from_rgb, ptr %rgb_from_xyz)
+  %ok = icmp ne i32 %solved, 0
+  br i1 %ok, label %commit_cs, label %fail_free
 commit_cs:
   %f0 = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 0
   %f1 = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 1

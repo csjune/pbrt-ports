@@ -33,11 +33,11 @@
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
-      "commit": "87a84854eb106fbedfe89051af4b3499336127dd"
+      "commit": "8aacdb311c3f5163088f2fb3e04af2d2869de566"
     },
     "lml-ext/exr": {
       "spec": "github:lml-pkg/lml-ext@main#exr",
-      "commit": "87a84854eb106fbedfe89051af4b3499336127dd"
+      "commit": "8aacdb311c3f5163088f2fb3e04af2d2869de566"
     }
   }
 }

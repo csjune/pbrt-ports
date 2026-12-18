@@ -55,15 +55,11 @@ declare i32 @lml_cli_arg_bool(i32, ptr, ptr, ptr, ptr)
 declare i32 @lml_cli_parse_csv_ints(ptr, ptr, i32)
 declare i32 @lml_cli_parse_csv_f32s(ptr, ptr, i32)
 
-declare float @llvm.fabs.f32(float)
 declare double @llvm.fabs.f64(double)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare float @lml_floorf(float)
 declare float @lml_lerpf(float, float, float)
 
-declare void @pbrt_mat3_identity(ptr)
-declare void @pbrt_mat3_mul(ptr, ptr, ptr)
-declare i32 @pbrt_mat3_invert(ptr, ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 
@@ -99,42 +95,18 @@ declare void @pbrt_err(ptr)
 @s_warn_cs0 = private unnamed_addr constant [10 x i8] c"Warning: \00", align 1
 @s_warn_cs1 = private unnamed_addr constant [65 x i8] c": converting pixel colors to sRGB to match output image format.\0A\00", align 1
 
-; Bradford matrices matching pbrt-v4 color.h
-@g_lms_from_xyz = private constant [9 x float] [
-  float 0x3FECA4A8C0000000, float 0x3FD10CB2A0000000, float 0xBFC4A8C160000000,
-  float 0xBFE801A360000000, float 0x3FFB6A7F00000000, float 0x3FA2CA57A0000000,
-  float 0x3FA3EAB360000000, float 0xBFB1893740000000, float 0x3FF0793DE0000000
-], align 4
-
-@g_xyz_from_lms = private constant [9 x float] [
-  float 0x3FEF957260000000, float 0xBFC2D2AA60000000, float 0x3FC479AAE0000000,
-  float 0x3FDBAAE2A0000000, float 0x3FE09667C0000000, float 0x3FA93CB240000000,
-  float 0xBF81777960000000, float 0x3FA4807D60000000, float 0x3FEEFDD880000000
-], align 4
-
 ; ============================================================================
 ; EXR / PNG Header Metadata Peek & Chromaticities Writer
 ; ============================================================================
 
-define dso_local i1 @imgtool_chroma_close(float %a, float %b) nounwind memory(none) {
+declare void @lml_color_white_balance(float, float, float, float, ptr) nounwind
+declare void @lml_color_conversion(ptr, ptr, ptr) nounwind
+declare i1 @lml_color_chroma_close(float, float) nounwind memory(none)
+
+define dso_local i1 @imgtool_chroma_close(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %eq = fcmp oeq float %a, %b
-  br i1 %eq, label %yes, label %rel
-yes:
-  ret i1 true
-rel:
-  %d = fsub float %a, %b
-  %ad = call float @llvm.fabs.f32(float %d)
-  %ab = call float @llvm.fabs.f32(float %b)
-  %b_z = fcmp oeq float %ab, 0.0
-  br i1 %b_z, label %abs_cmp, label %rel_cmp
-abs_cmp:
-  %ok_abs = fcmp olt float %ad, 0x3F50624DE0000000 ; 1e-3
-  ret i1 %ok_abs
-rel_cmp:
-  %q = fdiv float %ad, %ab
-  %ok = fcmp olt float %q, 0x3F50624DE0000000 ; 1e-3
-  ret i1 %ok
+  %res = call i1 @lml_color_chroma_close(float %a, float %b)
+  ret i1 %res
 }
 
 define internal i32 @match_colorspace_chroma(ptr %c8) nounwind memory(read) {
@@ -960,81 +932,24 @@ ret_v:
 ; Bradford WhiteBalance & ColorSpace Conversion Matrices
 ; ============================================================================
 
-define internal %struct.Vec3f @xy_to_xyz(float %x, float %y) nounwind memory(none) {
+define dso_local void @imgtool_white_balance_mat(float %sx, float %sy, float %tx, float %ty, ptr %out_m) nounwind alwaysinline {
 entry:
-  %yz = fcmp oeq float %y, 0.0
-  br i1 %yz, label %ret_z, label %calc
-ret_z:
-  %rz = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
-  ret %struct.Vec3f %rz
-calc:
-  %X = fdiv float %x, %y
-  %s = fadd float %x, %y
-  %om = fsub float 1.0, %s
-  %Z = fdiv float %om, %y
-  %r = call %struct.Vec3f @pbrt_vec3_make(float %X, float 1.0, float %Z)
-  ret %struct.Vec3f %r
-}
-
-define dso_local void @imgtool_white_balance_mat(float %sx, float %sy, float %tx, float %ty, ptr %out_m) nounwind {
-entry:
-  %diag = alloca %struct.SquareMatrix3, align 4
-  %tmp = alloca %struct.SquareMatrix3, align 4
-  %sxyz = call %struct.Vec3f @xy_to_xyz(float %sx, float %sy)
-  %txyz = call %struct.Vec3f @xy_to_xyz(float %tx, float %ty)
-  %slms = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr @g_lms_from_xyz, %struct.Vec3f %sxyz)
-  %tlms = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr @g_lms_from_xyz, %struct.Vec3f %txyz)
-  %s0 = extractvalue %struct.Vec3f %slms, 0
-  %s1 = extractvalue %struct.Vec3f %slms, 1
-  %s2 = extractvalue %struct.Vec3f %slms, 2
-  %t0 = extractvalue %struct.Vec3f %tlms, 0
-  %t1 = extractvalue %struct.Vec3f %tlms, 1
-  %t2 = extractvalue %struct.Vec3f %tlms, 2
-  %z0 = fcmp oeq float %s0, 0.0
-  %z1 = fcmp oeq float %s1, 0.0
-  %z2 = fcmp oeq float %s2, 0.0
-  %q0 = fdiv float %t0, %s0
-  %q1 = fdiv float %t1, %s1
-  %q2 = fdiv float %t2, %s2
-  %d0 = select i1 %z0, float 0.0, float %q0
-  %d1 = select i1 %z1, float 0.0, float %q1
-  %d2 = select i1 %z2, float 0.0, float %q2
-  store [9 x float] zeroinitializer, ptr %diag, align 4
-  %p0 = getelementptr float, ptr %diag, i64 0
-  %p4 = getelementptr float, ptr %diag, i64 4
-  %p8 = getelementptr float, ptr %diag, i64 8
-  store float %d0, ptr %p0, align 4
-  store float %d1, ptr %p4, align 4
-  store float %d2, ptr %p8, align 4
-  call void @pbrt_mat3_mul(ptr @g_xyz_from_lms, ptr %diag, ptr %tmp)
-  call void @pbrt_mat3_mul(ptr %tmp, ptr @g_lms_from_xyz, ptr %out_m)
+  call void @lml_color_white_balance(float %sx, float %sy, float %tx, float %ty, ptr %out_m)
   ret void
 }
 
-define dso_local void @imgtool_convert_cs_mat(ptr %src_cs, ptr %dst_cs, ptr %out_m) nounwind {
+define dso_local void @imgtool_convert_cs_mat(ptr %src_cs, ptr %dst_cs, ptr %out_m) nounwind alwaysinline {
 entry:
-  %same = icmp eq ptr %src_cs, %dst_cs
-  br i1 %same, label %ident, label %mul
-ident:
-  call void @pbrt_mat3_identity(ptr %out_m)
-  ret void
-mul:
-  %s_xfr = getelementptr %struct.RGBColorSpace, ptr %src_cs, i64 0, i32 4
-  %d_rfx = getelementptr %struct.RGBColorSpace, ptr %dst_cs, i64 0, i32 5
-  call void @pbrt_mat3_mul(ptr %d_rfx, ptr %s_xfr, ptr %out_m)
+  call void @lml_color_conversion(ptr %src_cs, ptr %dst_cs, ptr %out_m)
   ret void
 }
+
+declare i32 @lml_color_init(ptr, ptr)
 
 ; Resolve ImgMeta to an RGBColorSpace*, constructing a temporary RGBColorSpace in *tmp_cs
 ; when cs_id == 5 (custom EXR chromaticities) and falling back to sRGB on invalid/singular chroma.
 define dso_local ptr @imgtool_meta_to_colorspace(ptr %meta, ptr %tmp_cs) nounwind {
 entry:
-  %rgb_m = alloca %struct.SquareMatrix3, align 4
-  %rgb_inv = alloca %struct.SquareMatrix3, align 4
-  %diag_m = alloca %struct.SquareMatrix3, align 4
-  %xyz_from_rgb = alloca %struct.SquareMatrix3, align 4
-  %rgb_from_xyz = alloca %struct.SquareMatrix3, align 4
-
   %m_null = icmp eq ptr %meta, null
   br i1 %m_null, label %ret_srgb, label %chk_id
 
@@ -1059,131 +974,13 @@ build_custom:
   br i1 %t_null, label %ret_srgb, label %load_chroma
 
 load_chroma:
-  %p0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 0
-  %p1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 1
-  %p2 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 2
-  %p3 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 3
-  %p4 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 4
-  %p5 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 5
-  %p6 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 6
-  %p7 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 7
-  %rx = load float, ptr %p0, align 4
-  %ry = load float, ptr %p1, align 4
-  %gx = load float, ptr %p2, align 4
-  %gy = load float, ptr %p3, align 4
-  %bx = load float, ptr %p4, align 4
-  %by = load float, ptr %p5, align 4
-  %wx = load float, ptr %p6, align 4
-  %wy = load float, ptr %p7, align 4
-
-  ; Validate finite coordinates and positive y chromaticities (non-degenerate CIE xy)
-  %arx = call float @llvm.fabs.f32(float %rx)
-  %agx = call float @llvm.fabs.f32(float %gx)
-  %abx = call float @llvm.fabs.f32(float %bx)
-  %awx = call float @llvm.fabs.f32(float %wx)
-  %fx0 = fcmp olt float %arx, 0x7FF0000000000000
-  %fx1 = fcmp olt float %agx, 0x7FF0000000000000
-  %fx2 = fcmp olt float %abx, 0x7FF0000000000000
-  %fx3 = fcmp olt float %awx, 0x7FF0000000000000
-  %ry0 = fcmp ogt float %ry, 0.0
-  %ry1 = fcmp olt float %ry, 0x7FF0000000000000
-  %gy0 = fcmp ogt float %gy, 0.0
-  %gy1 = fcmp olt float %gy, 0x7FF0000000000000
-  %by0 = fcmp ogt float %by, 0.0
-  %by1 = fcmp olt float %by, 0x7FF0000000000000
-  %wy0 = fcmp ogt float %wy, 0.0
-  %wy1 = fcmp olt float %wy, 0x7FF0000000000000
-  %ok_x0 = and i1 %fx0, %fx1
-  %ok_x1 = and i1 %fx2, %fx3
-  %ok_x = and i1 %ok_x0, %ok_x1
-  %ok_ry = and i1 %ry0, %ry1
-  %ok_gy = and i1 %gy0, %gy1
-  %ok_by = and i1 %by0, %by1
-  %ok_wy = and i1 %wy0, %wy1
-  %ok_y0 = and i1 %ok_ry, %ok_gy
-  %ok_y1 = and i1 %ok_by, %ok_wy
-  %ok_y = and i1 %ok_y0, %ok_y1
-  %ok_xy = and i1 %ok_x, %ok_y
-  br i1 %ok_xy, label %compute_mats, label %ret_srgb
-
-compute_mats:
-  %R = call %struct.Vec3f @xy_to_xyz(float %rx, float %ry)
-  %G = call %struct.Vec3f @xy_to_xyz(float %gx, float %gy)
-  %B = call %struct.Vec3f @xy_to_xyz(float %bx, float %by)
-  %W = call %struct.Vec3f @xy_to_xyz(float %wx, float %wy)
-  %Rx = extractvalue %struct.Vec3f %R, 0
-  %Ry = extractvalue %struct.Vec3f %R, 1
-  %Rz = extractvalue %struct.Vec3f %R, 2
-  %Gx = extractvalue %struct.Vec3f %G, 0
-  %Gy = extractvalue %struct.Vec3f %G, 1
-  %Gz = extractvalue %struct.Vec3f %G, 2
-  %Bx = extractvalue %struct.Vec3f %B, 0
-  %By = extractvalue %struct.Vec3f %B, 1
-  %Bz = extractvalue %struct.Vec3f %B, 2
-  %rm0 = getelementptr float, ptr %rgb_m, i64 0
-  %rm1 = getelementptr float, ptr %rgb_m, i64 1
-  %rm2 = getelementptr float, ptr %rgb_m, i64 2
-  %rm3 = getelementptr float, ptr %rgb_m, i64 3
-  %rm4 = getelementptr float, ptr %rgb_m, i64 4
-  %rm5 = getelementptr float, ptr %rgb_m, i64 5
-  %rm6 = getelementptr float, ptr %rgb_m, i64 6
-  %rm7 = getelementptr float, ptr %rgb_m, i64 7
-  %rm8 = getelementptr float, ptr %rgb_m, i64 8
-  store float %Rx, ptr %rm0, align 4
-  store float %Gx, ptr %rm1, align 4
-  store float %Bx, ptr %rm2, align 4
-  store float %Ry, ptr %rm3, align 4
-  store float %Gy, ptr %rm4, align 4
-  store float %By, ptr %rm5, align 4
-  store float %Rz, ptr %rm6, align 4
-  store float %Gz, ptr %rm7, align 4
-  store float %Bz, ptr %rm8, align 4
-  %ok1 = call i32 @pbrt_mat3_invert(ptr %rgb_m, ptr %rgb_inv)
-  %b_ok1 = icmp ne i32 %ok1, 0
-  br i1 %b_ok1, label %inv1_ok, label %ret_srgb
-
-inv1_ok:
-  %C = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %rgb_inv, %struct.Vec3f %W)
-  %Cx = extractvalue %struct.Vec3f %C, 0
-  %Cy = extractvalue %struct.Vec3f %C, 1
-  %Cz = extractvalue %struct.Vec3f %C, 2
-  store [9 x float] zeroinitializer, ptr %diag_m, align 4
-  %dm0 = getelementptr float, ptr %diag_m, i64 0
-  %dm4 = getelementptr float, ptr %diag_m, i64 4
-  %dm8 = getelementptr float, ptr %diag_m, i64 8
-  store float %Cx, ptr %dm0, align 4
-  store float %Cy, ptr %dm4, align 4
-  store float %Cz, ptr %dm8, align 4
-  call void @pbrt_mat3_mul(ptr %rgb_m, ptr %diag_m, ptr %xyz_from_rgb)
-  %ok2 = call i32 @pbrt_mat3_invert(ptr %xyz_from_rgb, ptr %rgb_from_xyz)
-  %b_ok2 = icmp ne i32 %ok2, 0
-  br i1 %b_ok2, label %commit_cs, label %ret_srgb
-
+  %c = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15
+  %built = call i32 @lml_color_init(ptr %c, ptr %tmp_cs)
+  %ok = icmp ne i32 %built, 0
+  br i1 %ok, label %commit_cs, label %ret_srgb
 commit_cs:
-  %r_xy0 = insertvalue %struct.Vec2f undef, float %rx, 0
-  %r_xy = insertvalue %struct.Vec2f %r_xy0, float %ry, 1
-  %g_xy0 = insertvalue %struct.Vec2f undef, float %gx, 0
-  %g_xy = insertvalue %struct.Vec2f %g_xy0, float %gy, 1
-  %b_xy0 = insertvalue %struct.Vec2f undef, float %bx, 0
-  %b_xy = insertvalue %struct.Vec2f %b_xy0, float %by, 1
-  %w_xy0 = insertvalue %struct.Vec2f undef, float %wx, 0
-  %w_xy = insertvalue %struct.Vec2f %w_xy0, float %wy, 1
-  %f0 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 0
-  %f1 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 1
-  %f2 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 2
-  %f3 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 3
-  %f4 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 4
-  %f5 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 5
   %f6 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 6
   %f7 = getelementptr %struct.RGBColorSpace, ptr %tmp_cs, i64 0, i32 7
-  store %struct.Vec2f %r_xy, ptr %f0, align 4
-  store %struct.Vec2f %g_xy, ptr %f1, align 4
-  store %struct.Vec2f %b_xy, ptr %f2, align 4
-  store %struct.Vec2f %w_xy, ptr %f3, align 4
-  %m_xfr = load %struct.SquareMatrix3, ptr %xyz_from_rgb, align 4
-  %m_rfx = load %struct.SquareMatrix3, ptr %rgb_from_xyz, align 4
-  store %struct.SquareMatrix3 %m_xfr, ptr %f4, align 4
-  store %struct.SquareMatrix3 %m_rfx, ptr %f5, align 4
   store ptr null, ptr %f6, align 8
   store ptr null, ptr %f7, align 8
   ret ptr %tmp_cs

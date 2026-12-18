@@ -68,15 +68,6 @@ declare i32 @lml_ply_write_file(ptr, ptr)
 @s_ext_qoi = private unnamed_addr constant [5 x i8] c".qoi\00", align 1
 @s_ext_hdr = private unnamed_addr constant [5 x i8] c".hdr\00", align 1
 
-; Standard RGBColorSpace chromaticities [rx, ry, gx, gy, bx, by, wx, wy] matching pbrt-v4:
-;   row 0 (id=1): sRGB, row 1 (id=2): DCI-P3, row 2 (id=3): Rec2020, row 3 (id=4): ACES2065-1
-@g_std_chroma = private unnamed_addr constant [4 x [8 x float]] [
-  [8 x float] [ float 0x3FE47AE140000000, float 0x3FD51EB860000000, float 0x3FD3333340000000, float 0x3FE3333340000000, float 0x3FC3333340000000, float 0x3FAEB851E0000000, float 0x3FD403B7E0000000, float 0x3FD50EB760000000 ],
-  [8 x float] [ float 0x3FE5C28F60000000, float 0x3FD47AE140000000, float 0x3FD0F5C280000000, float 0x3FE6147AE0000000, float 0x3FC3333340000000, float 0x3FAEB851E0000000, float 0x3FD403B7E0000000, float 0x3FD50EB760000000 ],
-  [8 x float] [ float 0x3FE6A7EFA0000000, float 0x3FD2B020C0000000, float 0x3FC5C28F60000000, float 0x3FE9810620000000, float 0x3FC0C49BA0000000, float 0x3FA78D4FE0000000, float 0x3FD403B7E0000000, float 0x3FD50EB760000000 ],
-  [8 x float] [ float 0x3FE782A9A0000000, float 0x3FD0FAACE0000000, float 0.0, float 1.0, float 0x3F1A36E2E0000000, float 0xBFB3B645A0000000, float 0x3FD49664A0000000, float 0x3FD59C6B80000000 ]
-], align 4
-
 ; Exact 3x3 sRGB.RGBFromXYZ * src.XYZFromRGB matrices matching pbrt-v4 ConvertRGBColorSpace:
 @g_dcip3_to_srgb = private unnamed_addr constant [9 x float] [
   float 0x3FF3993080000000, float 0xBFCCC983A0000000, float 0.0,
@@ -191,26 +182,7 @@ define dso_local float @pbrt_aces_film(float %x) nounwind memory(none) alwaysinl
 ; OpenEXR Chromaticities Detection & ColorSpace -> Linear sRGB Conversion
 ; ============================================================================
 
-define internal i1 @img_chroma_close(float %a, float %b) nounwind memory(none) {
-entry:
-  %eq = fcmp oeq float %a, %b
-  br i1 %eq, label %yes, label %rel
-yes:
-  ret i1 true
-rel:
-  %d = fsub float %a, %b
-  %ad = call float @llvm.fabs.f32(float %d)
-  %ab = call float @llvm.fabs.f32(float %b)
-  %bz = fcmp oeq float %ab, 0.0
-  br i1 %bz, label %abs_c, label %rel_c
-abs_c:
-  %ok0 = fcmp olt float %ad, 0x3F50624DE0000000 ; 1e-3
-  ret i1 %ok0
-rel_c:
-  %q = fdiv float %ad, %ab
-  %ok1 = fcmp olt float %q, 0x3F50624DE0000000 ; 1e-3
-  ret i1 %ok1
-}
+declare i32 @lml_color_identify(ptr) nounwind memory(read)
 
 ; Returns 0 for unspecified/custom chromaticities.
 define internal i32 @exr_detect_colorspace(ptr %raw) nounwind memory(read) {
@@ -221,32 +193,8 @@ entry:
   br i1 %has, label %match_init, label %ret0
 match_init:
   %vp = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 4
-  br label %match_row
-match_row:
-  %row = phi i64 [ 0, %match_init ], [ %row1, %match_next ]
-  %row_done = icmp sge i64 %row, 4
-  br i1 %row_done, label %ret0, label %match_elem
-match_elem:
-  %col = phi i64 [ 0, %match_row ], [ %col1, %match_col_ok ]
-  %col_done = icmp sge i64 %col, 8
-  br i1 %col_done, label %match_found, label %match_cmp
-match_cmp:
-  %fp = getelementptr float, ptr %vp, i64 %col
-  %fv = load float, ptr %fp, align 1
-  %rp = getelementptr [4 x [8 x float]], ptr @g_std_chroma, i64 0, i64 %row, i64 %col
-  %rv = load float, ptr %rp, align 4
-  %ok_c = call i1 @img_chroma_close(float %fv, float %rv)
-  br i1 %ok_c, label %match_col_ok, label %match_next
-match_col_ok:
-  %col1 = add i64 %col, 1
-  br label %match_elem
-match_found:
-  %id64 = add i64 %row, 1
-  %id32 = trunc i64 %id64 to i32
-  ret i32 %id32
-match_next:
-  %row1 = add i64 %row, 1
-  br label %match_row
+  %id = call i32 @lml_color_identify(ptr %vp)
+  ret i32 %id
 ret0:
   ret i32 0
 }

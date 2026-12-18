@@ -179,7 +179,7 @@ class BenchTest(unittest.TestCase):
             sequence.append(port)
             return dict(wall_s=2 if name == 'hair-c-2' else 1, render_s=1, peak_rss_kib=3)
 
-        with patch.object(bench, 'attempt', attempt):
+        with patch.object(bench, 'attempt', attempt), contextlib.redirect_stdout(io.StringIO()):
             stats = bench.scene_run(args, None, None, 'hair', {p: p for p in bench.PORTS})
         self.assertEqual(len(sequence), 5 * (1 + 7))
         for i in range(5):
@@ -188,6 +188,43 @@ class BenchTest(unittest.TestCase):
             self.assertEqual(len(stats[port]['wall_s']['samples']), 7)
         self.assertGreater(stats['c']['wall_s']['cv'], 0.03)
         self.assertEqual(stats['c']['wall_s']['median'], 1)
+
+    @patch.object(bench, 'accuracy', return_value={})
+    @patch.object(bench, 'check_rgb')
+    @patch.object(guard, 'wait_idle')
+    def test_resume_partial_round_without_recounting_or_timing_warmups(self, idle, check, diff):
+        self.out.mkdir()
+        args = Mock(out=self.out, scenes=self.out, runs=5)
+        binaries = {p: p for p in bench.PORTS}
+        accepted = []
+        interrupted = False
+
+        def render(probe, record, name, port, scene, spp, out):
+            nonlocal interrupted
+            if not name.endswith('-warm'):
+                if len(accepted) == 7 and not interrupted:
+                    interrupted = True
+                    (out / 'pending.exr').write_bytes(b'incomplete')
+                    raise KeyboardInterrupt
+                accepted.append(name)
+            (out / 'pending.exr').write_bytes(header())
+            return dict(wall_s=10 if name.endswith('-warm') else 1, render_s=1, peak_rss_kib=3)
+
+        def run():
+            return bench.scene_run(args, None, None, 'hair', binaries)
+
+        with patch.object(bench, 'attempt', render), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                run()
+            self.assertEqual(len(json.loads((self.out / 'accepted/hair.json').read_text())), 7)
+            stats = run()
+            self.assertEqual(stats['cs']['wall_s']['samples'], [1] * 5)
+            self.assertEqual(stats, run())  # interrupted after rendering but before validation
+            self.assertEqual(idle.call_count, 2)
+            self.assertEqual(accepted, [f'hair-{p}-{i}' for i in range(5) for p in bench.order(i)])
+            (self.out / 'accepted/hair-v4-0.exr').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'changed checkpoint image'):
+                run()
 
 
 if __name__ == '__main__':

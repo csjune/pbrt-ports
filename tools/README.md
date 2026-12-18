@@ -143,8 +143,9 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   (`--runs`, default 5). Rotate first position each round. If any wall or
   render sample CV exceeds 3%, extend the whole scene to at least seven
   rounds. Keep all valid samples, even when the final spread remains high.
-  Renderers are launched serially with seed 0. Only the last accepted EXR
-  per scene/engine is retained and checked for finite RGB; upstream `imgtool`
+  Renderers are launched serially with seed 0. Every accepted timed EXR is
+  retained under `accepted/`; the final copy per scene/engine is checked
+  for finite RGB. Upstream `imgtool`
   compares RGB with `v4` outside the timed interval. Missing metadata or failed
   comparisons stop the run rather than silently reporting zero error.
 - `results.json` is checkpointed per completed scene. It contains per-run wall
@@ -153,8 +154,13 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   `samples.jsonl` includes warmups, rejected attempts, CPU and memory samples,
   clocks, temperatures and rejection reasons. **Keep these files local**:
   they can include absolute paths, process IDs and scene details.
-- To restart, repeat the exact command with `--execute --resume`. Incomplete
-  scenes restart from warmup. A mismatch in Git revision, commands, CPU mask,
+- Stop with Ctrl+C or SIGTERM. Restart with the same command plus `--resume`.
+  Each `accepted/<scene>.json` is atomically updated after a successful timed
+  render and includes the EXR hash. An interrupted render never counts. A
+  partial scene rechecks saved EXRs, waits for idle and repeats warmups before
+  the first missing render in the original rotation. Completed scenes are
+  skipped. Allow disk space for up to seven images per scene and engine plus
+  the final copy. A mismatch in Git revision, commands, CPU mask,
   run count, binary hashes or top-level scene files prevents resumption. Keep
   the host, runtime, environment and referenced assets unchanged; the manifest
   does not hash every external texture or shared library.

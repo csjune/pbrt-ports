@@ -152,22 +152,51 @@ def attempt(probe, record, name, command, scene, spp, out):
     raise RuntimeError(f'repeated interference: {name}')
 
 
+def save_json(path, data):
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n')
+    temp.replace(path)
+
+
+def digest(path):
+    with path.open('rb') as src:
+        return hashlib.file_digest(src, 'sha256').hexdigest()
+
+
 def scene_run(args, probe, record, sid, binaries):
     rel, spp = SCENES[sid]
     scene = args.scenes / rel
     out = args.out
     rows = {port: [] for port in PORTS}
     images = {port: out / f'{sid}-{port}.exr' for port in PORTS}
-    # No concurrent renders. Rotate first position across the five timed rounds.
-    guard.wait_idle(probe, record)
-    for port in PORTS:
-        attempt(probe, record, f'{sid}-{port}-warm', binaries[port], scene, 1, out)
+    archive = out / 'accepted'
+    archive.mkdir(exist_ok=True)
+    journal = archive / f'{sid}.json'
+    saved = json.loads(journal.read_text()) if journal.exists() else {}
+    # Only the atomic journal update commits an attempt. An interruption between
+    # the EXR rename and that update leaves an uncommitted file to overwrite.
+    for name, row in saved.items():
+        if digest(archive / f'{name}.exr') != row['sha256']:
+            raise ValueError(f'changed checkpoint image: {name}')
+    warmed = False
     target = args.runs
     for index in range(max(7, target)):
         for port in order(index):
-            sample = attempt(probe, record, f'{sid}-{port}-{index}', binaries[port], scene, spp, out)
-            rows[port].append(sample)
-            (out / 'pending.exr').replace(images[port])
+            name = f'{sid}-{port}-{index}'
+            if name not in saved:
+                if not warmed:
+                    print(f'{sid}: {len(saved)} saved; waiting for 60 idle seconds', flush=True)
+                    guard.wait_idle(probe, record)
+                    for engine in PORTS:
+                        attempt(probe, record, f'{sid}-{engine}-warm', binaries[engine], scene, 1, out)
+                    warmed = True
+                sample = attempt(probe, record, name, binaries[port], scene, spp, out)
+                image = (out / 'pending.exr').replace(archive / f'{name}.exr')
+                saved[name] = {k: sample[k] for k in ('wall_s', 'render_s', 'peak_rss_kib')}
+                saved[name].update(sha256=digest(image), at=time.time())
+                save_json(journal, saved)
+                print(f'{sid}: {len(saved)}/{len(PORTS) * target} accepted ({name})', flush=True)
+            rows[port].append(saved[name])
         if index + 1 == target:
             summary = {port: summarize(samples) for port, samples in rows.items()}
             if target >= 7 or all(v[k]['cv'] <= 0.03 for v in summary.values()
@@ -175,6 +204,7 @@ def scene_run(args, probe, record, sid, binaries):
                 break
             target = 7  # extend *all* ports, never cherry-pick the low times
     for port, path in images.items():
+        shutil.copyfile(archive / f'{sid}-{port}-{target - 1}.exr', path)
         check_rgb(args.imgtool, path)
         if port != 'v4':
             summary[port]['accuracy'] = accuracy(args.imgtool, images['v4'], path)
@@ -190,8 +220,7 @@ def manifest(args, binaries):
     files.extend(args.scenes / rel for rel, spp in SCENES.values())
     digests = {}
     for path in dict.fromkeys(files):
-        with path.open('rb') as src:
-            digests[str(path.resolve())] = hashlib.file_digest(src, 'sha256').hexdigest()
+        digests[str(path.resolve())] = digest(path)
     root = Path(__file__).resolve().parents[1]
     revision = sp.check_output(['git', '-C', root, 'rev-parse', 'HEAD'], text=True).strip()
     scenes_rev = None
@@ -217,12 +246,7 @@ def execute(args, binaries):
     if all(sid in data['scenes'] for sid in SCENES):
         return
 
-    def save():
-        temp = results.with_suffix('.tmp')
-        temp.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n')
-        temp.replace(results)
-
-    save()
+    save_json(results, data)
     with (args.out / 'samples.jsonl').open('a') as log, guard.performance(args.cpus) as old:
         def record(sample):
             print(json.dumps(dict(at=time.time(), **sample), allow_nan=False), file=log, flush=True)
@@ -230,9 +254,9 @@ def execute(args, binaries):
         record(dict(previous_profile=old, profile='performance'))
         for sid in SCENES:
             if sid not in data['scenes']:
-                print(f'{sid}: waiting for 60 idle seconds', flush=True)
                 data['scenes'][sid] = scene_run(args, probe, record, sid, binaries)
-                save()
+                save_json(results, data)
+                print(f"{sid}: validated {len(data['scenes'])}/{len(SCENES)} scenes", flush=True)
 
 
 def main(argv=None):
@@ -245,7 +269,7 @@ def main(argv=None):
     parser.add_argument('--cpus', default=','.join(map(str, range(16))), help='comma-separated CPU IDs')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--compact-meshes', action='store_true', help='all ports except upstream v4')
-    parser.add_argument('--resume', action='store_true', help='continue after the last completed scene')
+    parser.add_argument('--resume', action='store_true', help='continue after the last accepted render')
     parser.add_argument('--execute', action='store_true', help='actually change power mode and render')
     args = parser.parse_args(argv)
     try:

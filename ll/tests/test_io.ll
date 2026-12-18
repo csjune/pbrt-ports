@@ -500,6 +500,102 @@ done:
   ret void
 }
 
+@n_npot = private unnamed_addr constant [18 x i8] c"io/mipmap_lanczos\00"
+@impulse = private constant [9 x float] [float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0]
+@impulse_image = private constant %struct.PbrtImage { i32 3, i32 3, i32 1, i32 2, i32 0, i32 1, ptr @impulse, i64 36 }
+@impulse8 = private constant [3 x i8] c"\FF\00\00"
+@impulse8_image = private constant %struct.PbrtImage { i32 3, i32 1, i32 1, i32 0, i32 0, i32 1, ptr @impulse8, i64 3 }
+
+@npot_half = private constant [3 x i16] [i16 15360, i16 0, i16 0]
+@npot_half_image = private constant %struct.PbrtImage { i32 1, i32 3, i32 1, i32 1, i32 0, i32 1, ptr @npot_half, i64 6 }
+@npot_rgba = private constant [12 x i8] c"\FF\00\00\FF\00\00\00\00\00\00\00\00"
+@npot_rgba_image = private constant %struct.PbrtImage { i32 1, i32 3, i32 4, i32 0, i32 1, i32 1, ptr @npot_rgba, i64 12 }
+
+; The first red and alpha texels are both one. At y=1, their linear
+; value is .392065; only red is sRGB-encoded. Half rounds once on store.
+define internal void @check_resize_format(ptr %src, i32 %fmt) nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 8
+  %built = call i32 @pbrt_mipmap_init(ptr %mm, ptr %src, i32 2, i32 1, float 8.0)
+  %ok = icmp ne i32 %built, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %sample, label %done
+sample:
+  %lp = getelementptr %struct.PbrtMIPMap, ptr %mm, i64 0, i32 4
+  %base = load ptr, ptr %lp, align 8
+  %img = load %struct.PbrtImage, ptr %base, align 8
+  %storage = extractvalue %struct.PbrtImage %img, 3
+  %match = icmp eq i32 %storage, %fmt
+  call void @io_check(i1 %match)
+  %r = call float @lml_img_get_channel(ptr %base, i32 0, i32 1, i32 0, i32 2)
+  %red = call i1 @near_f(float %r, float 0x3FD9179800000000, float 0.00390625)
+  call void @io_check(i1 %red)
+  %rgba = icmp eq i32 %fmt, 0
+  br i1 %rgba, label %alpha, label %free
+alpha:
+  %a = call float @lml_img_get_channel(ptr %base, i32 0, i32 1, i32 3, i32 2)
+  %code = fmul float %a, 255.0
+  %linear = call i1 @near_f(float %code, float 100.0, float 0x3F1A36E2E0000000)
+  call void @io_check(i1 %linear)
+  br label %free
+free:
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  ret void
+}
+
+; Image::FloatResizeUp on a corner impulse, radius = tau = 2. At (2,2)
+; two negative lobes multiply: clipping after the horizontal pass loses it.
+define internal void @check_lanczos(i32 %wrap, float %center, float %tail) nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 8
+  %built = call i32 @pbrt_mipmap_init(ptr %mm, ptr @impulse_image, i32 %wrap, i32 1, float 8.0)
+  %ok = icmp ne i32 %built, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %sample, label %done
+sample:
+  %a = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.375, float 0.375, float 0.0, float 0.0, float 0.0, float 0.0)
+  %b = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.625, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
+  %c = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.375, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
+  %ca = call i1 @near_f(float %a, float %center, float 0x3EC0C6F7A0000000)
+  %cb = call i1 @near_f(float %b, float %tail, float 0x3EC0C6F7A0000000)
+  %cc = fcmp oeq float %c, 0.0
+  call void @io_check(i1 %ca)
+  call void @io_check(i1 %cb)
+  call void @io_check(i1 %cc)
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  ret void
+}
+
+define internal void @t_mip_lanczos() nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 8
+  call void @io_begin(ptr @n_npot)
+  call void @check_resize_format(ptr @npot_half_image, i32 1)
+  call void @check_resize_format(ptr @npot_rgba_image, i32 0)
+  call void @check_lanczos(i32 0, float 0x3FC3ACEEE0000000, float 0x3F7AE09600000000)
+  call void @check_lanczos(i32 1, float 0x3FBFF4D320000000, float 0x3F7AE09600000000)
+  call void @check_lanczos(i32 2, float 0x3FC3ACEEE0000000, float 0x3F8D5F55A0000000)
+  ; Repeat reaches the impulse across the right edge. Store round(.099025*255).
+  %built = call i32 @pbrt_mipmap_init(ptr %mm, ptr @impulse8_image, i32 2, i32 1, float 8.0)
+  %ok = icmp ne i32 %built, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %sample, label %done
+sample:
+  %v = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.875, float 0.5, float 0.0, float 0.0, float 0.0, float 0.0)
+  %code = fmul float %v, 255.0
+  %c = call i1 @near_f(float %code, float 25.0, float 0x3F1A36E2E0000000)
+  call void @io_check(i1 %c)
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
 @n_rect_mip = private unnamed_addr constant [20 x i8] c"io/mipmap_footprint\00"
 @rect_pixels = private constant [8 x float] [float 1.0, float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0]
 @rect_image = private constant %struct.PbrtImage { i32 2, i32 4, i32 1, i32 2, i32 0, i32 1, ptr @rect_pixels, i64 32 }
@@ -1114,6 +1210,7 @@ entry:
   call void @t_pfm_qoi_hdr()
   call void @t_mipmap()
   call void @t_u8_base()
+  call void @t_mip_lanczos()
   call void @t_mip_footprint()
   call void @t_u8_mipmap()
   call void @t_ply()

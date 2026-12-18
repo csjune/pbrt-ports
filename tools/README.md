@@ -32,8 +32,8 @@ alone links the buffer API from Clang's `libclang_rt.profile.a`. The
 [writer](profile_writer.c) sends the raw profile to **file descriptor 9**
 before `_start` exits. A missing descriptor, write error or profile larger
 than 16 MiB fails the training run. `--use` starts again from the original
-objects; neither the writer nor the profiling runtime is linked. All three
-modes reject shared library dependencies and check that the writer and counter
+objects; neither the writer nor the profiling runtime is linked. All modes
+reject shared library dependencies and check that the writer and counter
 symbols are present only during training.
 
 The C object list comes from the renderer target, not a scan of the build
@@ -47,16 +47,27 @@ or build settings. For C++, use the [CMake hooks](../v4o/README.md#optional-pgo-
 ## BOLT: separate layout experiment
 
 Prepare **one** input, with relocations and symbols. C and LL use static
-linking here; compare against **that** input, not a PIE or a PGO build.
+linking here. Compare the rewrite against **that exact input** with the same
+profile and link mode; a PIE or a different PGO build is not a control.
 
 ```bash
 # C or LL with port and dir set as above:
 python3 tools/profile.py "$port" --build "$dir" --relocs
 base="$PWD/$dir/pbrt-relocs"
 
-# Alternatively for v4o: build a fresh Release target with CMake option
-# -DCMAKE_EXE_LINKER_FLAGS=-Wl,--emit-relocs and set base to that pbrt.
+# Or combine PGO and BOLT: start with the merged profile from above.
+python3 tools/profile.py "$port" --build "$dir" --use "$dir/train.profdata" --relocs
+base="$PWD/$dir/pbrt-pgo-relocs"
 ```
+
+For v4o, use a **separate** Release build with `-DPBRT_BOLT_RELOCS=ON` and
+`PBRT_PGO_MODE=OFF` or [USE](../v4o/README.md#optional-pgo-build-example-clang).
+Set `base` to the absolute path of its `pbrt`. The option applies only to
+that executable. Neither `--generate --relocs` nor `GENERATE` with
+`PBRT_BOLT_RELOCS` is supported. Never run BOLT on a PGO training binary.
+The BOLT profile must be collected **after** the PGO link, not reused from
+an ordinary build. `python3 tools/test_profile.py` checks the C/LL link modes
+with synthetic counts on LLVM 23; it does not train or render.
 
 The following Bash example uses BOLT instrumentation instead of `perf`.
 The freestanding programs have no CRT finalizer, so use periodic cumulative

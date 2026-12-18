@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Relink the C/LL renderer for LLVM 23 IR profiling or BOLT (Linux x86-64)."""
+"""Relink the C/LL renderer for LLVM 23 IR profiling and/or BOLT (Linux x86-64)."""
 
 import argparse
 from pathlib import Path
@@ -27,7 +27,7 @@ def ll_inputs(build):
     return [Path(bc.decode()) for bc in bcs.split(b'\0') if bc]
 
 
-def verify(exe, entry, training):
+def verify(exe, entry, training, relocs):
     deps = sp.check_output(['llvm-readobj', '--needed-libs', exe], text=True)
     if not re.search(r'NeededLibraries\s*\[\s*\]', deps):
         raise SystemExit(deps)
@@ -38,17 +38,28 @@ def verify(exe, entry, training):
         raise SystemExit('Missing profile writer or counters')
     if not training and markers & symbols:
         raise SystemExit('Training instrumentation found in a non-training binary')
+    if relocs:
+        sections = sp.check_output(['llvm-readobj', '--sections', exe], text=True)
+        if not re.search(r'Name: \.rela\.text(?:\s|\.)', sections):
+            raise SystemExit('Missing text relocations for llvm-bolt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('port', choices=['c', 'll'])
     parser.add_argument('--build', type=Path, help='input directory (default: PORT/build)')
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--generate', action='store_true', help='write raw profiles to fd 9')
     mode.add_argument('--use', type=Path, metavar='PROFILE', help='merged IR profile')
-    mode.add_argument('--relocs', action='store_true', help='static input for llvm-bolt')
+    parser.add_argument('--relocs', action='store_true',
+                        help='emit a static BOLT input, optionally with --use')
     args = parser.parse_args()
+    if not (args.generate or args.use or args.relocs):
+        parser.error('specify --generate, --use PROFILE, or --relocs')
+    if args.generate and args.relocs:
+        parser.error('BOLT requires a non-training binary; use --relocs with --use instead')
+    if args.use and (not args.use.is_file() or not args.use.stat().st_size):
+        parser.error('--use requires a non-empty profile file')
     src = ROOT / args.port
     build = args.build.resolve() if args.build else src / 'build'
     ll = args.port == 'll'
@@ -74,11 +85,14 @@ def main():
         if args.relocs:
             linker.append('-static')
     ld = '' if ll else '-Wl,'
-    name = 'pbrt-gen' if args.generate else 'pbrt-pgo' if args.use else 'pbrt-relocs'
+    name = 'pbrt-gen' if args.generate else 'pbrt-pgo' if args.use else 'pbrt'
+    if args.relocs:
+        name += '-relocs'
+        linker.append(ld + '--emit-relocs')
     with tempfile.TemporaryDirectory(dir=build) as tmp:
         work = Path(tmp)
-        if args.relocs:
-            linker += [ld + '--emit-relocs', *inputs]
+        if not (args.generate or args.use):
+            linker.extend(inputs)
         else:
             opts = ['opt', '-disable-vp']  # compiler-rt buffer API only, no value profiler
             if thin:
@@ -103,7 +117,7 @@ def main():
                 linker += [ld + f'--wrap={entry}', writer, Path(rt) / 'libclang_rt.profile.a']
         exe = work / name
         sp.run([*linker, '-o', exe], cwd=src, check=True)
-        verify(exe, entry, args.generate)
+        verify(exe, entry, args.generate, args.relocs)
         print(exe.replace(build / name))
 
 

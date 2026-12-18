@@ -50,6 +50,7 @@ ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 | `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
 | `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |
 | `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Both modes enable `PBRT_CONSERVATIVE_FP`; training uses atomic counters. Check the [image comparisons](../OPTIMIZATIONS.md#profile-guided-builds) before using a profile. |
+| `PBRT_BOLT_RELOCS` | `OFF` | Linux Clang/GCC: keep relocations only in `pbrt`, for a [separate BOLT step](../tools/README.md#bolt-separate-layout-experiment). Use a dedicated build directory with PGO `OFF` or `USE`, never `GENERATE`. |
 
 ### Optional PGO Build Example (Clang)
 

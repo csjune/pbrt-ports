@@ -9,7 +9,6 @@
 ; Core / FS / Thread
 declare void @lml_free(ptr)
 declare i32 @lml_str_len(ptr)
-declare i32 @lml_str_eq(ptr, ptr)
 declare i32 @lml_str_eq_icase(ptr, ptr)
 declare ptr @lml_fs_read_file_alloc(ptr, ptr)
 declare i32 @lml_fs_write_file_raw(ptr, ptr, i64)
@@ -30,6 +29,8 @@ declare i32 @lml_img_encode(ptr, i32, ptr, ptr)
 ; lml-ext/exr
 declare void @lml_exr_set_parallel_hooks(ptr, ptr, ptr)
 declare void @lml_exr_set_render_time(float)
+%struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float }
+declare i32 @lml_exr_decode_with_metadata(ptr, i64, ptr, ptr)
 declare i32 @lml_exr_decode(ptr, i64, ptr)
 declare i32 @lml_exr_encode(ptr, ptr, ptr)
 declare i32 @lml_exr_lines_per_block(i32)
@@ -66,7 +67,6 @@ declare i32 @lml_ply_write_file(ptr, ptr)
 @s_ext_pfm = private unnamed_addr constant [5 x i8] c".pfm\00", align 1
 @s_ext_qoi = private unnamed_addr constant [5 x i8] c".qoi\00", align 1
 @s_ext_hdr = private unnamed_addr constant [5 x i8] c".hdr\00", align 1
-@s_exr_chroma = private unnamed_addr constant [15 x i8] c"chromaticities\00", align 1
 
 ; Standard RGBColorSpace chromaticities [rx, ry, gx, gy, bx, by, wx, wy] matching pbrt-v4:
 ;   row 0 (id=1): sRGB, row 1 (id=2): DCI-P3, row 2 (id=3): Rec2020, row 3 (id=4): ACES2065-1
@@ -212,69 +212,15 @@ rel_c:
   ret i1 %ok1
 }
 
-; Bounds-safe scan of an OpenEXR header for the 32-byte "chromaticities" attribute.
-; Returns 0=unspecified/custom, 1=sRGB, 2=DCI-P3, 3=Rec2020, 4=ACES2065-1.
-define internal i32 @exr_detect_colorspace(ptr %buf, i64 %len) nounwind memory(read) {
+; Returns 0 for unspecified/custom chromaticities.
+define internal i32 @exr_detect_colorspace(ptr %raw) nounwind memory(read) {
 entry:
-  %ge8 = icmp sge i64 %len, 8
-  br i1 %ge8, label %hdr_loop, label %ret0
-hdr_loop:
-  %pos = phi i64 [ 8, %entry ], [ %next_pos, %attr_next ]
-  %inb = icmp slt i64 %pos, %len
-  br i1 %inb, label %chk_term, label %ret0
-chk_term:
-  %np = getelementptr i8, ptr %buf, i64 %pos
-  %c0 = load i8, ptr %np, align 1
-  %is0 = icmp eq i8 %c0, 0
-  br i1 %is0, label %ret0, label %scan_name
-scan_name:
-  %sn_i = phi i64 [ %pos, %chk_term ], [ %sn_i1, %sn_step ]
-  %sn_inb = icmp slt i64 %sn_i, %len
-  br i1 %sn_inb, label %sn_step, label %ret0
-sn_step:
-  %sn_p = getelementptr i8, ptr %buf, i64 %sn_i
-  %sn_c = load i8, ptr %sn_p, align 1
-  %sn_z = icmp eq i8 %sn_c, 0
-  %sn_i1 = add i64 %sn_i, 1
-  br i1 %sn_z, label %scan_type_init, label %scan_name
-scan_type_init:
-  %nlen = sub i64 %sn_i, %pos
-  br label %scan_type
-scan_type:
-  %st_i = phi i64 [ %sn_i1, %scan_type_init ], [ %st_i1, %st_step ]
-  %st_inb = icmp slt i64 %st_i, %len
-  br i1 %st_inb, label %st_step, label %ret0
-st_step:
-  %st_p = getelementptr i8, ptr %buf, i64 %st_i
-  %st_c = load i8, ptr %st_p, align 1
-  %st_z = icmp eq i8 %st_c, 0
-  %st_i1 = add i64 %st_i, 1
-  br i1 %st_z, label %read_sz, label %scan_type
-read_sz:
-  %v_off = add i64 %st_i1, 4
-  %fit_s = icmp sle i64 %v_off, %len
-  br i1 %fit_s, label %chk_sz, label %ret0
-chk_sz:
-  %szp = getelementptr i8, ptr %buf, i64 %st_i1
-  %asz32 = load i32, ptr %szp, align 1
-  %neg_sz = icmp slt i32 %asz32, 0
-  br i1 %neg_sz, label %ret0, label %chk_v
-chk_v:
-  %asz = zext i32 %asz32 to i64
-  %next_pos = add i64 %v_off, %asz
-  %fit_v = icmp sle i64 %next_pos, %len
-  br i1 %fit_v, label %chk_chroma, label %ret0
-chk_chroma:
-  %is_l14 = icmp eq i64 %nlen, 14
-  %is_s32 = icmp eq i32 %asz32, 32
-  %cand = and i1 %is_l14, %is_s32
-  br i1 %cand, label %cmp_chroma, label %attr_next
-cmp_chroma:
-  %eq_ch = call i32 @lml_str_eq(ptr %np, ptr @s_exr_chroma)
-  %is_ch = icmp ne i32 %eq_ch, 0
-  br i1 %is_ch, label %match_init, label %attr_next
+  %flags = load i32, ptr %raw, align 4
+  %bit = and i32 %flags, 4
+  %has = icmp ne i32 %bit, 0
+  br i1 %has, label %match_init, label %ret0
 match_init:
-  %vp = getelementptr i8, ptr %buf, i64 %v_off
+  %vp = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 4
   br label %match_row
 match_row:
   %row = phi i64 [ 0, %match_init ], [ %row1, %match_next ]
@@ -301,8 +247,6 @@ match_found:
 match_next:
   %row1 = add i64 %row, 1
   br label %match_row
-attr_next:
-  br label %hdr_loop
 ret0:
   ret i32 0
 }
@@ -501,6 +445,15 @@ done:
 
 define dso_local i32 @pbrt_image_read(ptr %path, ptr %out_img) nounwind {
 entry:
+  %raw = alloca %struct.LmlExrMetadata, align 4
+  %r = call i32 @pbrt_image_read_meta(ptr %path, ptr %out_img, ptr %raw)
+  ret i32 %r
+}
+
+; A zero mask indicates a non-EXR image. Encode PNG/QOI's implicit sRGB
+; in the optional format tag for imgtool without reopening the file.
+define dso_local i32 @pbrt_image_read_meta(ptr %path, ptr %out_img, ptr %raw) nounwind {
+entry:
   %flen = alloca i64, align 8
   %p_null = icmp eq ptr %path, null
   %o_null = icmp eq ptr %out_img, null
@@ -533,11 +486,11 @@ chk_exr:
   %is_exr = and i1 %ea, %eb
   br i1 %is_exr, label %do_exr, label %do_img
 do_exr:
-  %r_exr = call i32 @lml_exr_decode(ptr %buf, i64 %len, ptr %out_img)
+  %r_exr = call i32 @lml_exr_decode_with_metadata(ptr %buf, i64 %len, ptr %out_img, ptr %raw)
   %exr_ok = icmp ne i32 %r_exr, 0
   br i1 %exr_ok, label %exr_cs, label %exr_done
 exr_cs:
-  %cs_id = call i32 @exr_detect_colorspace(ptr %buf, i64 %len)
+  %cs_id = call i32 @exr_detect_colorspace(ptr %raw)
   %cs_p = getelementptr %struct.LmlImage, ptr %out_img, i64 0, i32 5
   store i32 %cs_id, ptr %cs_p, align 4
   br label %exr_done
@@ -545,6 +498,14 @@ exr_done:
   call void @lml_free(ptr %buf)
   ret i32 %r_exr
 do_img:
+  store %struct.LmlExrMetadata zeroinitializer, ptr %raw, align 4
+  %signature = load i32, ptr %buf, align 1
+  %png = icmp eq i32 %signature, 1196314761
+  %qoi = icmp eq i32 %signature, 1718185841
+  %srgb = or i1 %png, %qoi
+  %tag = zext i1 %srgb to i32
+  %tagp = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 1
+  store i32 %tag, ptr %tagp, align 4
   %r_img = call i32 @lml_img_decode(ptr %buf, i64 %len, ptr %out_img)
   call void @lml_free(ptr %buf)
   ret i32 %r_img

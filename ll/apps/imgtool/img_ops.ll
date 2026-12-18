@@ -12,6 +12,7 @@
 }
 %struct.LmlByteBuf = type { ptr, i32, i32 }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float }
 %struct.ImgMeta = type {
   i32,                ; 0: cs_id (0=unspec, 1=sRGB, 2=DCI-P3, 3=Rec2020, 4=ACES, 5=custom)
   i32,                ; 1: has_full_res
@@ -34,7 +35,6 @@ declare i32 @lml_buf_push_u8(ptr, i8)
 declare i32 @lml_buf_push_bytes(ptr, ptr, i32)
 declare i32 @lml_str_len(ptr)
 declare ptr @lml_strdup(ptr)
-declare i32 @lml_str_eq(ptr, ptr)
 declare i32 @lml_str_eq_icase(ptr, ptr)
 declare i32 @lml_str_cmp(ptr, ptr)
 declare i32 @lml_str_starts_with(ptr, ptr)
@@ -79,9 +79,7 @@ declare void @lml_img_flipy(ptr)
 declare i32 @lml_img_gaussian_filter(ptr, i32, float, ptr)
 declare float @lml_img_average(ptr, ptr)
 declare i32 @lml_img_diff_metric(ptr, ptr, i32, ptr, ptr)
-declare i32 @pbrt_image_read(ptr, ptr)
 declare i32 @pbrt_image_write(ptr, ptr)
-declare i32 @pbrt_exr_encode(ptr, ptr, ptr)
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
 
 declare ptr @pbrt_colorspace_srgb()
@@ -92,13 +90,6 @@ declare void @pbrt_err(ptr)
 ; Constants
 ; ============================================================================
 
-@s_a_chroma = private unnamed_addr constant [15 x i8] c"chromaticities\00", align 1
-@s_a_comp = private unnamed_addr constant [12 x i8] c"compression\00", align 1
-@s_a_dw = private unnamed_addr constant [11 x i8] c"dataWindow\00", align 1
-@s_a_dispw = private unnamed_addr constant [14 x i8] c"displayWindow\00", align 1
-@s_a_rt = private unnamed_addr constant [18 x i8] c"renderTimeSeconds\00", align 1
-@s_a_spp = private unnamed_addr constant [16 x i8] c"samplesPerPixel\00", align 1
-@s_a_mse = private unnamed_addr constant [4 x i8] c"MSE\00", align 1
 @s_ext_exr = private unnamed_addr constant [5 x i8] c".exr\00", align 1
 @s_cs_n1 = private unnamed_addr constant [5 x i8] c"srgb\00", align 1
 @s_cs_n2 = private unnamed_addr constant [7 x i8] c"dci-p3\00", align 1
@@ -217,8 +208,144 @@ custom:
   ret i32 5
 }
 
+declare i32 @lml_exr_read_metadata(ptr, i64, ptr)
+declare i32 @lml_exr_encode_with_metadata(ptr, i32, ptr, ptr, ptr)
+declare i32 @pbrt_image_read_meta(ptr, ptr, ptr)
+
+; Convert inclusive EXR windows to imgtool's exclusive bounds and extent.
+define internal void @imgtool_from_metadata(ptr %raw, ptr %meta) nounwind {
+entry:
+  store %struct.ImgMeta zeroinitializer, ptr %meta, align 4
+  %flags = load i32, ptr %raw, align 4
+  %exr = icmp ne i32 %flags, 0
+  br i1 %exr, label %chroma, label %other
+other:
+  %tagp = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 1
+  %tag = load i32, ptr %tagp, align 4
+  store i32 %tag, ptr %meta, align 4
+  ret void
+chroma:
+  %bit = and i32 %flags, 4
+  %has = icmp ne i32 %bit, 0
+  br i1 %has, label %on_chroma, label %on_dw
+on_chroma:
+  %vp = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 4
+  %cid = call i32 @match_colorspace_chroma(ptr %vp)
+  %m_cs = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 0
+  store i32 %cid, ptr %m_cs, align 4
+  %m_cc = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15
+  call void @llvm.memcpy.p0.p0.i64(ptr %m_cc, ptr %vp, i64 32, i1 false)
+  br label %on_dw
+
+on_dw:
+  %data = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 2
+  %dx0p = getelementptr i32, ptr %data, i64 0
+  %dy0p = getelementptr i32, ptr %data, i64 1
+  %dx1p = getelementptr i32, ptr %data, i64 2
+  %dy1p = getelementptr i32, ptr %data, i64 3
+  %dx0 = load i32, ptr %dx0p, align 1
+  %dy0 = load i32, ptr %dy0p, align 1
+  %dx1 = load i32, ptr %dx1p, align 1
+  %dy1 = load i32, ptr %dy1p, align 1
+  %dx0_64 = sext i32 %dx0 to i64
+  %dy0_64 = sext i32 %dy0 to i64
+  %dx1_64 = sext i32 %dx1 to i64
+  %dy1_64 = sext i32 %dy1 to i64
+  %dx1_e64 = add i64 %dx1_64, 1
+  %dy1_e64 = add i64 %dy1_64, 1
+  %dw_ox = icmp sle i64 %dx0_64, %dx1_64
+  %dw_oy = icmp sle i64 %dy0_64, %dy1_64
+  %dw_rx = icmp sle i64 %dx1_e64, 2147483647
+  %dw_ry = icmp sle i64 %dy1_e64, 2147483647
+  %dw_o0 = and i1 %dw_ox, %dw_oy
+  %dw_r0 = and i1 %dw_rx, %dw_ry
+  %dw_ok = and i1 %dw_o0, %dw_r0
+  br i1 %dw_ok, label %st_dw, label %on_dispw
+
+st_dw:
+  %dx1_e = trunc i64 %dx1_e64 to i32
+  %dy1_e = trunc i64 %dy1_e64 to i32
+  %m_hpb = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 4
+  %m_x0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 5
+  %m_y0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 6
+  %m_x1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 7
+  %m_y1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 8
+  store i32 1, ptr %m_hpb, align 4
+  store i32 %dx0, ptr %m_x0, align 4
+  store i32 %dy0, ptr %m_y0, align 4
+  store i32 %dx1_e, ptr %m_x1, align 4
+  store i32 %dy1_e, ptr %m_y1, align 4
+  br label %on_dispw
+
+on_dispw:
+  %display = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 3
+  %wx0p = getelementptr i32, ptr %display, i64 0
+  %wy0p = getelementptr i32, ptr %display, i64 1
+  %wx1p = getelementptr i32, ptr %display, i64 2
+  %wy1p = getelementptr i32, ptr %display, i64 3
+  %wx0 = load i32, ptr %wx0p, align 1
+  %wy0 = load i32, ptr %wy0p, align 1
+  %wx1 = load i32, ptr %wx1p, align 1
+  %wy1 = load i32, ptr %wy1p, align 1
+  %wx0_64 = sext i32 %wx0 to i64
+  %wy0_64 = sext i32 %wy0 to i64
+  %wx1_64 = sext i32 %wx1 to i64
+  %wy1_64 = sext i32 %wy1 to i64
+  %fw0_64 = sub i64 %wx1_64, %wx0_64
+  %fw64 = add i64 %fw0_64, 1
+  %fh0_64 = sub i64 %wy1_64, %wy0_64
+  %fh64 = add i64 %fh0_64, 1
+  %fw_lo = icmp sge i64 %fw64, 1
+  %fw_hi = icmp sle i64 %fw64, 2147483647
+  %fh_lo = icmp sge i64 %fh64, 1
+  %fh_hi = icmp sle i64 %fh64, 2147483647
+  %f_ok0 = and i1 %fw_lo, %fw_hi
+  %f_ok1 = and i1 %fh_lo, %fh_hi
+  %f_ok = and i1 %f_ok0, %f_ok1
+  br i1 %f_ok, label %st_dispw, label %extras
+
+st_dispw:
+  %fw = trunc i64 %fw64 to i32
+  %fh = trunc i64 %fh64 to i32
+  %m_hfr = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 1
+  %m_fw = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 2
+  %m_fh = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 3
+  store i32 1, ptr %m_hfr, align 4
+  store i32 %fw, ptr %m_fw, align 4
+  store i32 %fh, ptr %m_fh, align 4
+  br label %extras
+
+extras:
+  %mask0 = lshr i32 %flags, 3
+  %present0 = and i32 %mask0, 1
+  %a0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 9
+  %b0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 10
+  %src0 = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 5
+  %val0 = load i32, ptr %src0, align 4
+  store i32 %present0, ptr %a0, align 4
+  store i32 %val0, ptr %b0, align 4
+  %mask1 = lshr i32 %flags, 4
+  %present1 = and i32 %mask1, 1
+  %a1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 11
+  %b1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 12
+  %src1 = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 6
+  %val1 = load i32, ptr %src1, align 4
+  store i32 %present1, ptr %a1, align 4
+  store i32 %val1, ptr %b1, align 4
+  %mask2 = lshr i32 %flags, 5
+  %present2 = and i32 %mask2, 1
+  %a2 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 13
+  %b2 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 14
+  %src2 = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 7
+  %val2 = load i32, ptr %src2, align 4
+  store i32 %present2, ptr %a2, align 4
+  store i32 %val2, ptr %b2, align 4
+  ret void
+}
+
 define dso_local void @imgtool_peek_metadata(ptr %path, ptr %meta) nounwind {
 entry:
+  %raw = alloca %struct.LmlExrMetadata, align 4
   call void @llvm.memset.p0.i8.i64(ptr %meta, i8 0, i64 92, i1 false)
   %fd = call i64 @lml_fs_open(ptr %path, i32 0, i32 0)
   %bad = icmp slt i64 %fd, 0
@@ -283,243 +410,36 @@ chk_exr:
   %is_exr = icmp eq i32 %magic, 20000630
   br i1 %is_exr, label %exr_loop, label %close_free0
 
-; Dynamically grows header buffer when EXR header exceeds initial 8KB (up to 16MB cap).
 exr_loop:
-  %hdr = phi ptr [ %hdr0, %chk_exr ], [ %hdr, %exr_next ], [ %hdr_g, %grow_ok ]
-  %n = phi i64 [ %n0, %chk_exr ], [ %n, %exr_next ], [ %n_g, %grow_ok ]
-  %cap = phi i64 [ 8192, %chk_exr ], [ %cap, %exr_next ], [ %cap_g, %grow_ok ]
-  %pos = phi i64 [ 8, %chk_exr ], [ %next_pos, %exr_next ], [ %pos, %grow_ok ]
-  %eof = phi i1 [ false, %chk_exr ], [ %eof, %exr_next ], [ %eof_g, %grow_ok ]
-  %inb = icmp slt i64 %pos, %n
-  br i1 %inb, label %chk_term, label %need_more
-
-chk_term:
-  %np = getelementptr i8, ptr %hdr, i64 %pos
-  %c0 = load i8, ptr %np, align 1
-  %is0 = icmp eq i8 %c0, 0
-  br i1 %is0, label %finish_exr, label %rd_attr
-
-rd_attr:
-  %nlen32 = call i32 @lml_str_len(ptr %np)
-  %nlen = zext i32 %nlen32 to i64
-  %t0 = add i64 %pos, %nlen
-  %t_off = add i64 %t0, 1
-  %t_ok = icmp slt i64 %t_off, %n
-  br i1 %t_ok, label %rd_type, label %need_more
-
-rd_type:
-  %tp = getelementptr i8, ptr %hdr, i64 %t_off
-  %tlen32 = call i32 @lml_str_len(ptr %tp)
-  %tlen = zext i32 %tlen32 to i64
-  %s0 = add i64 %t_off, %tlen
-  %s_off = add i64 %s0, 1
-  %v_off = add i64 %s_off, 4
-  %fit_s = icmp sle i64 %v_off, %n
-  br i1 %fit_s, label %rd_sz, label %need_more
-
-rd_sz:
-  %szp = getelementptr i8, ptr %hdr, i64 %s_off
-  %asz32 = load i32, ptr %szp, align 1
-  %neg_sz = icmp slt i32 %asz32, 0
-  br i1 %neg_sz, label %finish_exr, label %chk_fit_v
-
-chk_fit_v:
-  %asz = zext i32 %asz32 to i64
-  %next_pos = add i64 %v_off, %asz
-  %fit_v = icmp sle i64 %next_pos, %n
-  br i1 %fit_v, label %dispatch, label %need_more
-
-need_more:
-  %cant_grow0 = icmp sge i64 %cap, 16777216 ; 16 MiB cap
-  %cant_grow = or i1 %eof, %cant_grow0
-  br i1 %cant_grow, label %finish_exr, label %do_grow
-
-do_grow:
-  %cap_g = shl i64 %cap, 1
-  %alloc_g = add i64 %cap_g, 1
-  %hdr_g = call ptr @lml_realloc(ptr %hdr, i64 %alloc_g)
-  %bad_g = icmp eq ptr %hdr_g, null
-  br i1 %bad_g, label %finish_exr_fail, label %rd_more
-
-finish_exr_fail:
-  %_lml_cl_3 = call i32 @lml_fs_close(i64 %fd)
-  call void @lml_free(ptr %hdr)
+  %hdr = phi ptr [ %hdr0, %chk_exr ], [ %larger, %more ]
+  %size = phi i64 [ %n0, %chk_exr ], [ %size2, %more ]
+  %cap = phi i64 [ 8192, %chk_exr ], [ %next, %more ]
+  %read = call i32 @lml_exr_read_metadata(ptr %hdr, i64 %size, ptr %raw)
+  %parsed = icmp ne i32 %read, 0
+  br i1 %parsed, label %copy, label %check
+copy:
+  call void @imgtool_from_metadata(ptr %raw, ptr %meta)
+  br label %finish
+check:
+  %room = icmp ult i64 %cap, 16777216
+  br i1 %room, label %grow, label %finish
+grow:
+  %next = shl i64 %cap, 1
+  %larger = call ptr @lml_realloc(ptr %hdr, i64 %next)
+  %oom = icmp eq ptr %larger, null
+  br i1 %oom, label %finish, label %more
+more:
+  %dst = getelementptr i8, ptr %larger, i64 %size
+  %remaining = sub i64 %next, %size
+  %n = call i64 @lml_fs_read(i64 %fd, ptr %dst, i64 %remaining)
+  %size2 = add i64 %size, %n
+  %got = icmp sgt i64 %n, 0
+  br i1 %got, label %exr_loop, label %finish
+finish:
+  %owned = phi ptr [ %hdr, %copy ], [ %hdr, %check ], [ %hdr, %grow ], [ %larger, %more ]
+  %closed = call i32 @lml_fs_close(i64 %fd)
+  call void @lml_free(ptr %owned)
   br label %done
-
-rd_more:
-  %rem_g = sub i64 %cap_g, %n
-  %dst_g = getelementptr i8, ptr %hdr_g, i64 %n
-  %got_g = call i64 @lml_fs_read(i64 %fd, ptr %dst_g, i64 %rem_g)
-  %eof_g = icmp sle i64 %got_g, 0
-  %got_pos = select i1 %eof_g, i64 0, i64 %got_g
-  %n_g = add i64 %n, %got_pos
-  %nul_pg = getelementptr i8, ptr %hdr_g, i64 %n_g
-  store i8 0, ptr %nul_pg, align 1
-  br label %grow_ok
-
-grow_ok:
-  br label %exr_loop
-
-dispatch:
-  %vp = getelementptr i8, ptr %hdr, i64 %v_off
-  ; chromaticities (32B)
-  %is_ch = call i32 @lml_str_eq(ptr %np, ptr @s_a_chroma)
-  %b_ch = icmp ne i32 %is_ch, 0
-  %sz32 = icmp eq i32 %asz32, 32
-  %do_ch = and i1 %b_ch, %sz32
-  br i1 %do_ch, label %on_chroma, label %chk_dw
-
-on_chroma:
-  %cid = call i32 @match_colorspace_chroma(ptr %vp)
-  %m_cs = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 0
-  store i32 %cid, ptr %m_cs, align 4
-  %m_cc = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15
-  call void @llvm.memcpy.p0.p0.i64(ptr %m_cc, ptr %vp, i64 32, i1 false)
-  br label %exr_next
-
-chk_dw:
-  %is_dw = call i32 @lml_str_eq(ptr %np, ptr @s_a_dw)
-  %b_dw = icmp ne i32 %is_dw, 0
-  %sz16a = icmp eq i32 %asz32, 16
-  %do_dw = and i1 %b_dw, %sz16a
-  br i1 %do_dw, label %on_dw, label %chk_dispw
-
-on_dw:
-  %dx0p = getelementptr i32, ptr %vp, i64 0
-  %dy0p = getelementptr i32, ptr %vp, i64 1
-  %dx1p = getelementptr i32, ptr %vp, i64 2
-  %dy1p = getelementptr i32, ptr %vp, i64 3
-  %dx0 = load i32, ptr %dx0p, align 1
-  %dy0 = load i32, ptr %dy0p, align 1
-  %dx1 = load i32, ptr %dx1p, align 1
-  %dy1 = load i32, ptr %dy1p, align 1
-  %dx0_64 = sext i32 %dx0 to i64
-  %dy0_64 = sext i32 %dy0 to i64
-  %dx1_64 = sext i32 %dx1 to i64
-  %dy1_64 = sext i32 %dy1 to i64
-  %dx1_e64 = add i64 %dx1_64, 1
-  %dy1_e64 = add i64 %dy1_64, 1
-  %dw_ox = icmp sle i64 %dx0_64, %dx1_64
-  %dw_oy = icmp sle i64 %dy0_64, %dy1_64
-  %dw_rx = icmp sle i64 %dx1_e64, 2147483647
-  %dw_ry = icmp sle i64 %dy1_e64, 2147483647
-  %dw_o0 = and i1 %dw_ox, %dw_oy
-  %dw_r0 = and i1 %dw_rx, %dw_ry
-  %dw_ok = and i1 %dw_o0, %dw_r0
-  br i1 %dw_ok, label %st_dw, label %exr_next
-
-st_dw:
-  %dx1_e = trunc i64 %dx1_e64 to i32
-  %dy1_e = trunc i64 %dy1_e64 to i32
-  %m_hpb = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 4
-  %m_x0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 5
-  %m_y0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 6
-  %m_x1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 7
-  %m_y1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 8
-  store i32 1, ptr %m_hpb, align 4
-  store i32 %dx0, ptr %m_x0, align 4
-  store i32 %dy0, ptr %m_y0, align 4
-  store i32 %dx1_e, ptr %m_x1, align 4
-  store i32 %dy1_e, ptr %m_y1, align 4
-  br label %exr_next
-
-chk_dispw:
-  %is_dpw = call i32 @lml_str_eq(ptr %np, ptr @s_a_dispw)
-  %b_dpw = icmp ne i32 %is_dpw, 0
-  %sz16b = icmp eq i32 %asz32, 16
-  %do_dpw = and i1 %b_dpw, %sz16b
-  br i1 %do_dpw, label %on_dispw, label %chk_rt
-
-on_dispw:
-  %wx0p = getelementptr i32, ptr %vp, i64 0
-  %wy0p = getelementptr i32, ptr %vp, i64 1
-  %wx1p = getelementptr i32, ptr %vp, i64 2
-  %wy1p = getelementptr i32, ptr %vp, i64 3
-  %wx0 = load i32, ptr %wx0p, align 1
-  %wy0 = load i32, ptr %wy0p, align 1
-  %wx1 = load i32, ptr %wx1p, align 1
-  %wy1 = load i32, ptr %wy1p, align 1
-  %wx0_64 = sext i32 %wx0 to i64
-  %wy0_64 = sext i32 %wy0 to i64
-  %wx1_64 = sext i32 %wx1 to i64
-  %wy1_64 = sext i32 %wy1 to i64
-  %fw0_64 = sub i64 %wx1_64, %wx0_64
-  %fw64 = add i64 %fw0_64, 1
-  %fh0_64 = sub i64 %wy1_64, %wy0_64
-  %fh64 = add i64 %fh0_64, 1
-  %fw_lo = icmp sge i64 %fw64, 1
-  %fw_hi = icmp sle i64 %fw64, 2147483647
-  %fh_lo = icmp sge i64 %fh64, 1
-  %fh_hi = icmp sle i64 %fh64, 2147483647
-  %f_ok0 = and i1 %fw_lo, %fw_hi
-  %f_ok1 = and i1 %fh_lo, %fh_hi
-  %f_ok = and i1 %f_ok0, %f_ok1
-  br i1 %f_ok, label %st_dispw, label %exr_next
-
-st_dispw:
-  %fw = trunc i64 %fw64 to i32
-  %fh = trunc i64 %fh64 to i32
-  %m_hfr = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 1
-  %m_fw = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 2
-  %m_fh = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 3
-  store i32 1, ptr %m_hfr, align 4
-  store i32 %fw, ptr %m_fw, align 4
-  store i32 %fh, ptr %m_fh, align 4
-  br label %exr_next
-
-chk_rt:
-  %is_rt = call i32 @lml_str_eq(ptr %np, ptr @s_a_rt)
-  %b_rt = icmp ne i32 %is_rt, 0
-  %sz4a = icmp eq i32 %asz32, 4
-  %do_rt = and i1 %b_rt, %sz4a
-  br i1 %do_rt, label %on_rt, label %chk_spp
-
-on_rt:
-  %rtv = load float, ptr %vp, align 1
-  %m_hrt = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 9
-  %m_rt = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 10
-  store i32 1, ptr %m_hrt, align 4
-  store float %rtv, ptr %m_rt, align 4
-  br label %exr_next
-
-chk_spp:
-  %is_spp = call i32 @lml_str_eq(ptr %np, ptr @s_a_spp)
-  %b_spp = icmp ne i32 %is_spp, 0
-  %sz4b = icmp eq i32 %asz32, 4
-  %do_spp = and i1 %b_spp, %sz4b
-  br i1 %do_spp, label %on_spp, label %chk_mse
-
-on_spp:
-  %sppv = load i32, ptr %vp, align 1
-  %m_hspp = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 11
-  %m_spp = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 12
-  store i32 1, ptr %m_hspp, align 4
-  store i32 %sppv, ptr %m_spp, align 4
-  br label %exr_next
-
-chk_mse:
-  %is_mse = call i32 @lml_str_eq(ptr %np, ptr @s_a_mse)
-  %b_mse = icmp ne i32 %is_mse, 0
-  %sz4c = icmp eq i32 %asz32, 4
-  %do_mse = and i1 %b_mse, %sz4c
-  br i1 %do_mse, label %on_mse, label %exr_next
-
-on_mse:
-  %msev = load float, ptr %vp, align 1
-  %m_hmse = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 13
-  %m_mse = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 14
-  store i32 1, ptr %m_hmse, align 4
-  store float %msev, ptr %m_mse, align 4
-  br label %exr_next
-
-exr_next:
-  br label %exr_loop
-
-finish_exr:
-  %_lml_cl_4 = call i32 @lml_fs_close(i64 %fd)
-  call void @lml_free(ptr %hdr)
-  br label %done
-
 done:
   ret void
 }
@@ -542,14 +462,15 @@ entry:
 
 define dso_local i32 @imgtool_read_image_meta(ptr %path, ptr %out_img, ptr %out_meta) nounwind {
 entry:
-  %ok = call i32 @pbrt_image_read(ptr %path, ptr %out_img)
+  %raw = alloca %struct.LmlExrMetadata, align 4
+  %ok = call i32 @pbrt_image_read_meta(ptr %path, ptr %out_img, ptr %raw)
   %good = icmp ne i32 %ok, 0
   br i1 %good, label %peek, label %fail
 peek:
   %has_m = icmp ne ptr %out_meta, null
   br i1 %has_m, label %do_peek, label %ret1
 do_peek:
-  call void @imgtool_peek_metadata(ptr %path, ptr %out_meta)
+  call void @imgtool_from_metadata(ptr %raw, ptr %out_meta)
   br label %ret1
 ret1:
   ret i32 1
@@ -558,13 +479,12 @@ fail:
 }
 
 ; Write image with optional EXR metadata (chromaticities, dataWindow, displayWindow).
-; Dynamically detects compression block height from the encoded EXR header.
+; The encoder emits the offset table and absolute scanline coordinates.
 define dso_local i32 @imgtool_write_image_exr_meta(ptr %path, ptr %img, ptr %meta) nounwind {
 entry:
   %out_buf = alloca ptr, align 8
   %out_len = alloca i64, align 8
-  %ch_val = alloca [8 x float], align 4
-  %sz_i32 = alloca i32, align 4
+  %raw = alloca %struct.LmlExrMetadata, align 4
   %tmp_im = alloca %struct.PbrtImage, align 8
   %cmat = alloca %struct.SquareMatrix3, align 4
   %tmp_cs = alloca %struct.RGBColorSpace, align 8
@@ -584,9 +504,7 @@ chk_meta:
   %want_cs = and i1 %want_cs0, %want_cs1
   %want_fr = icmp ne i32 %hfr, 0
   %want_pb = icmp ne i32 %hpb, 0
-  %want_w = or i1 %want_fr, %want_pb
-  %want_any = or i1 %want_cs, %want_w
-  br i1 %want_any, label %chk_ext, label %plain
+  br label %chk_ext
 
 chk_ext:
   %plen32 = call i32 @lml_str_len(ptr %path)
@@ -663,182 +581,33 @@ plain:
   ret i32 %r0
 
 encode_exr:
-  store ptr null, ptr %out_buf, align 8
-  store i64 0, ptr %out_len, align 8
-  %eok = call i32 @pbrt_exr_encode(ptr %img, ptr %out_buf, ptr %out_len)
-  %egood = icmp ne i32 %eok, 0
-  br i1 %egood, label %scan_hdr, label %fail
-
-scan_hdr:
-  %buf = load ptr, ptr %out_buf, align 8
-  %len = load i64, ptr %out_len, align 8
-  br label %find_end
-
-find_end:
-  %pos = phi i64 [ 8, %scan_hdr ], [ %np, %skip_next ]
-  %comp = phi i32 [ 3, %scan_hdr ], [ %comp_n, %skip_next ]
-  %dw_off = phi i64 [ -1, %scan_hdr ], [ %dw_off_n, %skip_next ]
-  %dpw_off = phi i64 [ -1, %scan_hdr ], [ %dpw_off_n, %skip_next ]
-  %inb = icmp slt i64 %pos, %len
-  br i1 %inb, label %chk0, label %write_raw
-chk0:
-  %p_cur = getelementptr i8, ptr %buf, i64 %pos
-  %b_cur = load i8, ptr %p_cur, align 1
-  %is_end = icmp eq i8 %b_cur, 0
-  br i1 %is_end, label %do_patch, label %skip_a
-skip_a:
-  %nl32 = call i32 @lml_str_len(ptr %p_cur)
-  %nl = zext i32 %nl32 to i64
-  %to0 = add i64 %pos, %nl
-  %to = add i64 %to0, 1
-  %to_ok = icmp slt i64 %to, %len
-  br i1 %to_ok, label %skip_t, label %write_raw
-skip_t:
-  %tp = getelementptr i8, ptr %buf, i64 %to
-  %tl32 = call i32 @lml_str_len(ptr %tp)
-  %tl = zext i32 %tl32 to i64
-  %so0 = add i64 %to, %tl
-  %so = add i64 %so0, 1
-  %vo = add i64 %so, 4
-  %vo_ok = icmp sle i64 %vo, %len
-  br i1 %vo_ok, label %skip_v, label %write_raw
-skip_v:
-  %sp = getelementptr i8, ptr %buf, i64 %so
-  %asz32 = load i32, ptr %sp, align 1
-  %neg_a = icmp slt i32 %asz32, 0
-  br i1 %neg_a, label %write_raw, label %skip_chk
-skip_chk:
-  %asz = zext i32 %asz32 to i64
-  %np = add i64 %vo, %asz
-  %np_ok = icmp sle i64 %np, %len
-  br i1 %np_ok, label %rec_attr, label %write_raw
-
-rec_attr:
-  %ic0 = call i32 @lml_str_eq(ptr %p_cur, ptr @s_a_comp)
-  %bic = icmp ne i32 %ic0, 0
-  %csz1 = icmp eq i32 %asz32, 1
-  %is_cp = and i1 %bic, %csz1
-  br i1 %is_cp, label %rec_comp, label %rec_dw
-
-rec_comp:
-  %vp = getelementptr i8, ptr %buf, i64 %vo
-  %cbyte = load i8, ptr %vp, align 1
-  %cval = zext i8 %cbyte to i32
-  br label %rec_dw
-
-rec_dw:
-  %comp_n = phi i32 [ %comp, %rec_attr ], [ %cval, %rec_comp ]
-  %idw0 = call i32 @lml_str_eq(ptr %p_cur, ptr @s_a_dw)
-  %bidw = icmp ne i32 %idw0, 0
-  %dsz16 = icmp eq i32 %asz32, 16
-  %is_dw = and i1 %bidw, %dsz16
-  %dw_off_n = select i1 %is_dw, i64 %vo, i64 %dw_off
-
-  %idpw0 = call i32 @lml_str_eq(ptr %p_cur, ptr @s_a_dispw)
-  %bidpw = icmp ne i32 %idpw0, 0
-  %is_dpw = and i1 %bidpw, %dsz16
-  %dpw_off_n = select i1 %is_dpw, i64 %vo, i64 %dpw_off
-  br label %skip_next
-skip_next:
-  br label %find_end
-
-do_patch:
-  ; Compute lines_per_chunk from compression attribute: 0/1/2->1, 3/4/6/7->16, 8/9->32
-  %hp = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
-  %h = load i32, ptr %hp, align 4
-  %c_le2 = icmp sle i32 %comp, 2
-  %c_ge8 = icmp sge i32 %comp, 8
-  %lpc0 = select i1 %c_ge8, i32 32, i32 16
-  %lpc = select i1 %c_le2, i32 1, i32 %lpc0
-  %lpcm1 = sub i32 %lpc, 1
-  %hlpc = add i32 %h, %lpcm1
-  %n_chunks = sdiv i32 %hlpc, %lpc
-
-  ; Patch displayWindow in-place if requested
-  %do_dpw = and i1 %want_fr, true
-  %has_dpw_o = icmp sge i64 %dpw_off, 0
-  %patch_dpw = and i1 %do_dpw, %has_dpw_o
-  br i1 %patch_dpw, label %wr_dpw, label %chk_patch_dw
-wr_dpw:
-  %pfw = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 2
-  %pfh = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 3
-  %fw = load i32, ptr %pfw, align 4
-  %fh = load i32, ptr %pfh, align 4
-  %fwm1 = sub i32 %fw, 1
-  %fhm1 = sub i32 %fh, 1
-  %dpwp = getelementptr i8, ptr %buf, i64 %dpw_off
-  %dpw0 = getelementptr i32, ptr %dpwp, i64 0
-  %dpw1 = getelementptr i32, ptr %dpwp, i64 1
-  %dpw2 = getelementptr i32, ptr %dpwp, i64 2
-  %dpw3 = getelementptr i32, ptr %dpwp, i64 3
-  store i32 0, ptr %dpw0, align 1
-  store i32 0, ptr %dpw1, align 1
-  store i32 %fwm1, ptr %dpw2, align 1
-  store i32 %fhm1, ptr %dpw3, align 1
-  br label %chk_patch_dw
-
-chk_patch_dw:
-  %has_dw_o = icmp sge i64 %dw_off, 0
-  %patch_dw = and i1 %want_pb, %has_dw_o
-  br i1 %patch_dw, label %wr_dw, label %chk_chroma
-wr_dw:
-  %px0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 5
-  %py0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 6
-  %px1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 7
-  %py1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 8
-  %bx0 = load i32, ptr %px0, align 4
-  %by0 = load i32, ptr %py0, align 4
-  %bx1 = load i32, ptr %px1, align 4
-  %by1 = load i32, ptr %py1, align 4
-  %bx1m = sub i32 %bx1, 1
-  %by1m = sub i32 %by1, 1
-  %dwp = getelementptr i8, ptr %buf, i64 %dw_off
-  %dw0 = getelementptr i32, ptr %dwp, i64 0
-  %dw1 = getelementptr i32, ptr %dwp, i64 1
-  %dw2 = getelementptr i32, ptr %dwp, i64 2
-  %dw3 = getelementptr i32, ptr %dwp, i64 3
-  store i32 %bx0, ptr %dw0, align 1
-  store i32 %by0, ptr %dw1, align 1
-  store i32 %bx1m, ptr %dw2, align 1
-  store i32 %by1m, ptr %dw3, align 1
-  ; Shift each scanline chunk's leading i32 y_coord by +by0
-  %nz_y0 = icmp ne i32 %by0, 0
-  %has_ck_y = icmp sgt i32 %n_chunks, 0
-  %do_sy = and i1 %nz_y0, %has_ck_y
-  br i1 %do_sy, label %shift_y_prep, label %chk_chroma
-shift_y_prep:
-  %otbl_raw_off = add i64 %pos, 1
-  %otbl_raw_p = getelementptr i8, ptr %buf, i64 %otbl_raw_off
-  br label %shift_y_loop
-shift_y_loop:
-  %yi = phi i32 [ 0, %shift_y_prep ], [ %yi1, %shift_y_next ]
-  %yi64 = sext i32 %yi to i64
-  %ybyte0 = shl i64 %yi64, 3
-  %ybyte1 = add i64 %otbl_raw_off, %ybyte0
-  %ybyte_end = add i64 %ybyte1, 8
-  %yt_ok = icmp sle i64 %ybyte_end, %len
-  br i1 %yt_ok, label %shift_y_ld, label %chk_chroma
-shift_y_ld:
-  %yep = getelementptr i64, ptr %otbl_raw_p, i64 %yi64
-  %coff = load i64, ptr %yep, align 1
-  %c_ge0 = icmp sge i64 %coff, 0
-  %c_end = add i64 %coff, 4
-  %c_le = icmp sle i64 %c_end, %len
-  %c_ok = and i1 %c_ge0, %c_le
-  br i1 %c_ok, label %shift_y_st, label %shift_y_next
-shift_y_st:
-  %cyp = getelementptr i8, ptr %buf, i64 %coff
-  %old_y = load i32, ptr %cyp, align 1
-  %new_y = add i32 %old_y, %by0
-  store i32 %new_y, ptr %cyp, align 1
-  br label %shift_y_next
-shift_y_next:
-  %yi1 = add i32 %yi, 1
-  %ymore = icmp slt i32 %yi1, %n_chunks
-  br i1 %ymore, label %shift_y_loop, label %chk_chroma
-
+  store %struct.LmlExrMetadata zeroinitializer, ptr %raw, align 4
+  %data = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 2
+  %display = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 3
+  %ch_val = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 4
+  %dbit = zext i1 %want_pb to i32
+  %vbit = select i1 %want_fr, i32 2, i32 0
+  %cbit = select i1 %want_cs, i32 4, i32 0
+  %bits = or i32 %dbit, %vbit
+  %base = or i32 %bits, %cbit
+  br i1 %want_pb, label %bounds, label %full
+bounds:
+  %pb = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 5
+  %box = load <4 x i32>, ptr %pb, align 4
+  %inclusive = sub <4 x i32> %box, <i32 0, i32 0, i32 1, i32 1>
+  store <4 x i32> %inclusive, ptr %data, align 4
+  br label %full
+full:
+  br i1 %want_fr, label %dimensions, label %chk_chroma
+dimensions:
+  %sz = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 2
+  %wh = load <2 x i32>, ptr %sz, align 4
+  %max = sub <2 x i32> %wh, <i32 1, i32 1>
+  %hi = getelementptr i32, ptr %display, i64 2
+  store <2 x i32> %max, ptr %hi, align 4
+  br label %chk_chroma
 chk_chroma:
-  br i1 %want_cs, label %inject_chroma, label %write_raw
+  br i1 %want_cs, label %inject_chroma, label %extras
 
 inject_chroma:
   %is5 = icmp eq i32 %cs_id, 5
@@ -846,7 +615,7 @@ inject_chroma:
 from_custom:
   %m_cc = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15
   call void @llvm.memcpy.p0.p0.i64(ptr %ch_val, ptr %m_cc, i64 32, i1 false)
-  br label %build_patched
+  br label %extras
 from_std:
   %is1 = icmp eq i32 %cs_id, 1
   %is2 = icmp eq i32 %cs_id, 2
@@ -856,67 +625,43 @@ from_std:
   %nm = select i1 %is1, ptr @s_cs_n1, ptr %nm1
   %cs = call ptr @pbrt_colorspace_get_named(ptr %nm)
   call void @llvm.memcpy.p0.p0.i64(ptr %ch_val, ptr %cs, i64 32, i1 false)
-  br label %build_patched
+  br label %extras
 
-build_patched:
-  store i32 32, ptr %sz_i32, align 4
-  %len_ovf = icmp ugt i64 %len, 9223372036854775741
-  br i1 %len_ovf, label %fail_buf, label %alloc_patched
-alloc_patched:
-  %new_len = add i64 %len, 66
-  %nbuf = call ptr @lml_alloc_zero(i64 %new_len)
-  %nb_null = icmp eq ptr %nbuf, null
-  br i1 %nb_null, label %fail_buf, label %fill_patched
-fail_buf:
-  call void @lml_free(ptr %buf)
-  ret i32 0
-fill_patched:
-  call void @llvm.memcpy.p0.p0.i64(ptr %nbuf, ptr %buf, i64 %pos, i1 false)
-  %q0 = getelementptr i8, ptr %nbuf, i64 %pos
-  call void @llvm.memcpy.p0.p0.i64(ptr %q0, ptr @s_a_chroma, i64 15, i1 false)
-  %o1 = add i64 %pos, 15
-  %q1 = getelementptr i8, ptr %nbuf, i64 %o1
-  call void @llvm.memcpy.p0.p0.i64(ptr %q1, ptr @s_a_chroma, i64 15, i1 false)
-  %o2 = add i64 %o1, 15
-  %q2 = getelementptr i8, ptr %nbuf, i64 %o2
-  call void @llvm.memcpy.p0.p0.i64(ptr %q2, ptr %sz_i32, i64 4, i1 false)
-  %o3 = add i64 %o2, 4
-  %q3 = getelementptr i8, ptr %nbuf, i64 %o3
-  call void @llvm.memcpy.p0.p0.i64(ptr %q3, ptr %ch_val, i64 32, i1 false)
-  %o4 = add i64 %o3, 32
-  %tail_len = sub i64 %len, %pos
-  %src_tail = getelementptr i8, ptr %buf, i64 %pos
-  %dst_tail = getelementptr i8, ptr %nbuf, i64 %o4
-  call void @llvm.memcpy.p0.p0.i64(ptr %dst_tail, ptr %src_tail, i64 %tail_len, i1 false)
-
-  %otbl_off = add i64 %o4, 1
-  %otbl_p = getelementptr i8, ptr %nbuf, i64 %otbl_off
-  %has_ck0 = icmp sgt i32 %n_chunks, 0
-  %nck64 = sext i32 %n_chunks to i64
-  %otbl_bytes = shl i64 %nck64, 3
-  %otbl_end = add i64 %otbl_off, %otbl_bytes
-  %otbl_fit = icmp sle i64 %otbl_end, %new_len
-  %has_ck = and i1 %has_ck0, %otbl_fit
-  br i1 %has_ck, label %shift_loop, label %flush_patched
-
-shift_loop:
-  %si = phi i32 [ 0, %fill_patched ], [ %si1, %shift_loop ]
-  %si64 = sext i32 %si to i64
-  %ep = getelementptr i64, ptr %otbl_p, i64 %si64
-  %ov = load i64, ptr %ep, align 1
-  %nv = add i64 %ov, 66
-  store i64 %nv, ptr %ep, align 1
-  %si1 = add i32 %si, 1
-  %smore = icmp slt i32 %si1, %n_chunks
-  br i1 %smore, label %shift_loop, label %flush_patched
-
-flush_patched:
-  call void @lml_free(ptr %buf)
-  %wok = call i32 @pbrt_write_entire_file(ptr %path, ptr %nbuf, i64 %new_len)
-  call void @lml_free(ptr %nbuf)
-  ret i32 %wok
-
-write_raw:
+extras:
+  %a0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 9
+  %b0 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 10
+  %dst0 = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 5
+  %present0 = load i32, ptr %a0, align 4
+  %has0 = icmp ne i32 %present0, 0
+  %mask0 = select i1 %has0, i32 8, i32 0
+  %flags0 = or i32 %base, %mask0
+  %val0 = load i32, ptr %b0, align 4
+  store i32 %val0, ptr %dst0, align 4
+  %a1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 11
+  %b1 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 12
+  %dst1 = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 6
+  %present1 = load i32, ptr %a1, align 4
+  %has1 = icmp ne i32 %present1, 0
+  %mask1 = select i1 %has1, i32 16, i32 0
+  %flags1 = or i32 %flags0, %mask1
+  %val1 = load i32, ptr %b1, align 4
+  store i32 %val1, ptr %dst1, align 4
+  %a2 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 13
+  %b2 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 14
+  %dst2 = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 7
+  %present2 = load i32, ptr %a2, align 4
+  %has2 = icmp ne i32 %present2, 0
+  %mask2 = select i1 %has2, i32 32, i32 0
+  %flags2 = or i32 %flags1, %mask2
+  %val2 = load i32, ptr %b2, align 4
+  store i32 %val2, ptr %dst2, align 4
+  store i32 %flags2, ptr %raw, align 4
+  %ok = call i32 @lml_exr_encode_with_metadata(ptr %img, i32 3, ptr %raw, ptr %out_buf, ptr %out_len)
+  %encoded = icmp ne i32 %ok, 0
+  br i1 %encoded, label %write, label %fail
+write:
+  %buf = load ptr, ptr %out_buf, align 8
+  %len = load i64, ptr %out_len, align 8
   %wok2 = call i32 @pbrt_write_entire_file(ptr %path, ptr %buf, i64 %len)
   call void @lml_free(ptr %buf)
   ret i32 %wok2

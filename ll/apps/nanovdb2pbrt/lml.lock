@@ -30,6 +30,13 @@
     "lml/cli": {
       "spec": "github:lml-pkg/lml-std@main#cli",
       "commit": "639fa1e07373bd7aa3c7186511950d049177049d"
+    },
+    "lml-ext/nanovdb": {
+      "spec": "github:lml-pkg/lml-ext@main#nanovdb",
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
+    },
+    "lml-ext/linalg": {
+      "spec": "path:../linalg"
     }
   }
 }

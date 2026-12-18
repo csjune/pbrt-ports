@@ -9,7 +9,8 @@
     "nanovdb2pbrt.ll"
   ],
   "dependencies": {
-    "pbrt/runtime": "path:../../lib/runtime"
+    "pbrt/runtime": "path:../../lib/runtime",
+    "lml-ext/nanovdb": "github:lml-pkg/lml-ext@main#nanovdb"
   },
   "targets": {
     "linux": {

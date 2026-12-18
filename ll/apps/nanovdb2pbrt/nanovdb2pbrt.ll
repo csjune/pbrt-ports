@@ -3,41 +3,26 @@
 ; and emits pbrt-v4 grid medium parameters to stdout.
 
 %struct.LmlByteBuf = type { ptr, i32, i32 }
-%struct.SegMeta = type { i64, i64, i64, ptr } ; gridSize, fileSize, nameKey, namePtr
-%struct.NvdbGrid = type {
-  ptr,   ; 0: raw buffer
-  i64,   ; 1: buffer size
-  i64,   ; 2: rootOffset
-  float, ; 3: background
-  ptr,   ; 4: hash keys (u64*)
-  ptr,   ; 5: hash vals (i32*, -1=empty)
-  i64    ; 6: hash mask (cap - 1)
-}
-%struct.NvdbAcc = type {
-  ptr, ; 0: NvdbGrid*
-  i32, i32, i32, ; 1..3: leafKeyX, Y, Z
-  i32, i32, i32, ; 4..6: lowerKeyX, Y, Z
-  i32, i32, i32, ; 7..9: upperKeyX, Y, Z
-  i64, i64, i64  ; 10..12: leaf, lower, upper offsets
-}
+
+declare i32 @lml_nanovdb_read_file_status(ptr, ptr, ptr)
+declare void @lml_nanovdb_free(ptr)
+declare i32 @lml_nanovdb_grid_class(ptr)
+declare i32 @lml_nanovdb_grid_type(ptr)
+declare void @lml_nanovdb_world_bounds(ptr, ptr, ptr)
+declare void @lml_nanovdb_index_bounds(ptr, ptr, ptr)
+declare void @lml_nanovdb_accessor_init(ptr, ptr)
+declare float @lml_nanovdb_accessor_get(ptr, i32, i32, i32)
+declare i32 @lml_nanovdb_accessor_error(ptr)
 
 declare i32 @lml_os_argc()
 declare ptr @lml_os_argv()
-declare i64 @lml_fs_open(ptr, i32, i32)
-declare i64 @lml_fs_read(i64, ptr, i64)
 declare i64 @lml_fs_write(i64, ptr, i64)
-declare i64 @lml_fs_seek(i64, i64, i32)
-declare i32 @lml_fs_close(i64)
 declare void @pbrt_err(ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
 declare void @lml_fmt_i64(ptr, i64)
 declare void @lml_fmt_u64(ptr, i64)
 declare void @lml_fmt_f64(ptr, double, i32)
-declare i64 @lml_mix_bits(i64)
-declare i32 @lml_zlib_decompress(ptr, i64, ptr, i64, ptr)
 
-declare ptr @lml_alloc_zero(i64)
-declare void @lml_free(ptr)
 declare void @lml_exit(i32)
 declare void @lml_buf_init(ptr)
 declare void @lml_buf_free(ptr)
@@ -48,7 +33,6 @@ declare i32 @lml_buf_push_bytes(ptr, ptr, i32)
 declare i32 @lml_str_eq(ptr, ptr)
 declare double @llvm.fabs.f64(double)
 declare double @llvm.floor.f64(double)
-declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
 
 ; CLI & error strings
 @s_default_grid = private unnamed_addr constant [8 x i8] c"density\00", align 1
@@ -126,27 +110,6 @@ entry:
   unreachable
 }
 
-; Reads up to n bytes; returns exact number of bytes read (0 on immediate EOF)
-define internal i64 @read_at_least(i64 %fd, ptr %buf, i64 %n) nounwind {
-entry:
-  br label %loop
-loop:
-  %tot = phi i64 [ 0, %entry ], [ %tot1, %step ]
-  %done = icmp sge i64 %tot, %n
-  br i1 %done, label %ret_tot, label %step
-step:
-  %rem = sub i64 %n, %tot
-  %dst = getelementptr i8, ptr %buf, i64 %tot
-  %got = call i64 @lml_fs_read(i64 %fd, ptr %dst, i64 %rem)
-  %eof = icmp sle i64 %got, 0
-  %tot1 = add i64 %tot, %got
-  br i1 %eof, label %ret_eof, label %loop
-ret_eof:
-  ret i64 %tot
-ret_tot:
-  ret i64 %tot
-}
-
 define internal i32 @flush_stdout(ptr %buf) nounwind {
 entry:
   %lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
@@ -183,28 +146,6 @@ wr_fail:
   ret i32 0
 ret_ok:
   ret i32 1
-}
-
-; nanovdb::io::stringHash()
-define internal i64 @nvdb_string_hash(ptr %s) nounwind memory(read) {
-entry:
-  br label %loop
-loop:
-  %p = phi ptr [ %s, %entry ], [ %p1, %step ]
-  %h = phi i64 [ 0, %entry ], [ %h2, %step ]
-  %c8 = load i8, ptr %p, align 1
-  %is0 = icmp eq i8 %c8, 0
-  br i1 %is0, label %done, label %step
-step:
-  %ov = lshr i64 %h, 56
-  %h1 = mul i64 %h, 67
-  %c64 = zext i8 %c8 to i64
-  %co = add i64 %c64, %ov
-  %h2 = add i64 %h1, %co
-  %p1 = getelementptr i8, ptr %p, i64 1
-  br label %loop
-done:
-  ret i64 %h
 }
 
 define internal void @fmt_f64_fixed6(ptr %buf, double %v) nounwind {
@@ -405,739 +346,6 @@ no:
 }
 
 ; ============================================================================
-; NanoVDB Reader & Grid Accessor
-; ============================================================================
-
-define internal ptr @nvdb_read_payload(i64 %fd, i64 %grid_size, i16 %codec, ptr %fname) nounwind {
-entry:
-  %sz_buf = alloca i64, align 8
-  %out_len = alloca i64, align 8
-  %bad_gs = icmp sle i64 %grid_size, 0
-  br i1 %bad_gs, label %bad_alloc, label %do_alloc
-bad_alloc:
-  call void @die_nvdb(ptr %fname, ptr @s_err_tree)
-  unreachable
-do_alloc:
-  %data = call ptr @lml_alloc_zero(i64 %grid_size)
-  %null_d = icmp eq ptr %data, null
-  br i1 %null_d, label %bad_alloc, label %chk_codec
-chk_codec:
-  %c32 = zext i16 %codec to i32
-  switch i32 %c32, label %bad_codec [
-    i32 0, label %raw
-    i32 1, label %zip
-    i32 2, label %blosc
-  ]
-bad_codec:
-  call void @lml_free(ptr %data)
-  call void @die_nvdb(ptr %fname, ptr @s_err_codec)
-  unreachable
-blosc:
-  call void @lml_free(ptr %data)
-  call void @die_nvdb(ptr %fname, ptr @s_err_blosc)
-  unreachable
-zip:
-  %got8 = call i64 @read_at_least(i64 %fd, ptr %sz_buf, i64 8)
-  %ok8 = icmp eq i64 %got8, 8
-  br i1 %ok8, label %zip_rd, label %zip_fail_rd
-zip_rd:
-  %csz = load i64, ptr %sz_buf, align 8
-  %bad_csz = icmp sle i64 %csz, 0
-  br i1 %bad_csz, label %zip_fail_rd, label %zip_alloc
-zip_alloc:
-  %tmp = call ptr @lml_alloc_zero(i64 %csz)
-  %null_t = icmp eq ptr %tmp, null
-  br i1 %null_t, label %zip_fail_rd, label %zip_rd2
-zip_rd2:
-  %got_c = call i64 @read_at_least(i64 %fd, ptr %tmp, i64 %csz)
-  %ok_c = icmp eq i64 %got_c, %csz
-  br i1 %ok_c, label %zip_inf, label %zip_fail_c
-zip_fail_c:
-  call void @lml_free(ptr %tmp)
-  br label %zip_fail_rd
-zip_fail_rd:
-  call void @lml_free(ptr %data)
-  call void @die_nvdb(ptr %fname, ptr @s_err_tree)
-  unreachable
-zip_inf:
-  store i64 0, ptr %out_len, align 8
-  %z_ok = call i32 @lml_zlib_decompress(ptr %tmp, i64 %csz, ptr %data, i64 %grid_size, ptr %out_len)
-  call void @lml_free(ptr %tmp)
-  %olen = load i64, ptr %out_len, align 8
-  %z_good = icmp ne i32 %z_ok, 0
-  %sz_good = icmp eq i64 %olen, %grid_size
-  %all_ok = and i1 %z_good, %sz_good
-  br i1 %all_ok, label %ret_data, label %zip_fail_sz
-zip_fail_sz:
-  call void @lml_free(ptr %data)
-  call void @die_nvdb(ptr %fname, ptr @s_err_unzip)
-  unreachable
-raw:
-  %got_r = call i64 @read_at_least(i64 %fd, ptr %data, i64 %grid_size)
-  %ok_r = icmp eq i64 %got_r, %grid_size
-  br i1 %ok_r, label %ret_data, label %raw_fail
-raw_fail:
-  call void @lml_free(ptr %data)
-  call void @die_nvdb(ptr %fname, ptr @s_err_tree)
-  unreachable
-ret_data:
-  ret ptr %data
-}
-
-; Reads matching grid from filename; returns raw buffer (and stores size in *out_size), or null if not found.
-define internal ptr @nvdb_read_grid(ptr %fname, ptr %grid_name, ptr %out_size) nounwind {
-entry:
-  %seghdr = alloca [16 x i8], align 8
-  %mdbuf = alloca [176 x i8], align 8
-  %fd = call i64 @lml_fs_open(ptr %fname, i32 0, i32 0)
-  %bad_fd = icmp slt i64 %fd, 0
-  br i1 %bad_fd, label %fail_open, label %start
-fail_open:
-  call void @die_nvdb(ptr %fname, ptr @s_err_open1)
-  unreachable
-start:
-  %target_key = call i64 @nvdb_string_hash(ptr %grid_name)
-  br label %seg_loop
-
-seg_loop:
-  %hn = call i64 @read_at_least(i64 %fd, ptr %seghdr, i64 16)
-  %is_eof = icmp eq i64 %hn, 0
-  br i1 %is_eof, label %not_found, label %chk_seg
-chk_seg:
-  %short_h = icmp slt i64 %hn, 16
-  br i1 %short_h, label %bad_magic, label %rd_fields
-rd_fields:
-  %magic = load i64, ptr %seghdr, align 8
-  %vp = getelementptr i8, ptr %seghdr, i64 8
-  %version = load i32, ptr %vp, align 4
-  %gcp = getelementptr i8, ptr %seghdr, i64 12
-  %gcnt16 = load i16, ptr %gcp, align 2
-  %cp = getelementptr i8, ptr %seghdr, i64 14
-  %codec = load i16, ptr %cp, align 2
-  ; Magic = 0x304244566f6e614e = 3477417000310825294
-  %ok_m = icmp eq i64 %magic, 3477417000310825294
-  br i1 %ok_m, label %chk_ver, label %chk_rev
-chk_rev:
-  ; Reversed = 0x4e616e6f56444230 = 5647916832167051824
-  %is_rev = icmp eq i64 %magic, 5647916832167051824
-  br i1 %is_rev, label %bad_rev, label %bad_magic
-bad_rev:
-  %_lml_cl_1 = call i32 @lml_fs_close(i64 %fd)
-  call void @die_nvdb(ptr %fname, ptr @s_err_rev)
-  unreachable
-bad_magic:
-  %_lml_cl_2 = call i32 @lml_fs_close(i64 %fd)
-  call void @die_nvdb(ptr %fname, ptr @s_err_magic)
-  unreachable
-chk_ver:
-  %maj0 = lshr i32 %version, 21
-  %maj = and i32 %maj0, 2047
-  %ok_v = icmp eq i32 %maj, 32
-  br i1 %ok_v, label %rd_metas, label %bad_ver
-bad_ver:
-  %_lml_cl_3 = call i32 @lml_fs_close(i64 %fd)
-  call void @die_nvdb(ptr %fname, ptr @s_err_ver)
-  unreachable
-
-rd_metas:
-  %gcnt = zext i16 %gcnt16 to i64
-  %m_bytes0 = mul i64 %gcnt, 32 ; sizeof(SegMeta) = 32
-  %m_z = icmp eq i64 %m_bytes0, 0
-  %m_bytes = select i1 %m_z, i64 32, i64 %m_bytes0
-  %metas = call ptr @lml_alloc_zero(i64 %m_bytes)
-  %metas_null = icmp eq ptr %metas, null
-  br i1 %metas_null, label %bad_meta_alloc, label %meta_loop
-bad_meta_alloc:
-  %_lml_cl_ma = call i32 @lml_fs_close(i64 %fd)
-  call void @die_nvdb(ptr %fname, ptr @s_err_meta)
-  unreachable
-
-meta_loop:
-  %mi = phi i64 [ 0, %rd_metas ], [ %mi1, %meta_next ]
-  %mmore = icmp ult i64 %mi, %gcnt
-  br i1 %mmore, label %meta_body, label %search_meta
-meta_body:
-  %mn = call i64 @read_at_least(i64 %fd, ptr %mdbuf, i64 176)
-  %mok = icmp eq i64 %mn, 176
-  br i1 %mok, label %meta_name, label %bad_meta
-meta_name:
-  %gs = load i64, ptr %mdbuf, align 8
-  %fsp = getelementptr i8, ptr %mdbuf, i64 8
-  %fs = load i64, ptr %fsp, align 8
-  %fs_neg = icmp slt i64 %fs, 0
-  br i1 %fs_neg, label %bad_meta, label %meta_rd_name
-meta_rd_name:
-  %nkp = getelementptr i8, ptr %mdbuf, i64 16
-  %nk = load i64, ptr %nkp, align 8
-  %nsp = getelementptr i8, ptr %mdbuf, i64 136
-  %ns32 = load i32, ptr %nsp, align 4
-  %ns = zext i32 %ns32 to i64
-  %ns_p1 = add i64 %ns, 1
-  %nbuf = call ptr @lml_alloc_zero(i64 %ns_p1)
-  %nb_null = icmp eq ptr %nbuf, null
-  br i1 %nb_null, label %bad_meta, label %rd_name_go
-rd_name_go:
-  %nn = call i64 @read_at_least(i64 %fd, ptr %nbuf, i64 %ns)
-  %nok = icmp eq i64 %nn, %ns
-  br i1 %nok, label %meta_store, label %bad_meta_nbuf
-bad_meta_nbuf:
-  call void @lml_free(ptr %nbuf)
-  br label %bad_meta
-bad_meta:
-  br label %free_bm_loop
-free_bm_loop:
-  %bmi = phi i64 [ 0, %bad_meta ], [ %bmi1, %free_bm_body ]
-  %bmmore = icmp ult i64 %bmi, %mi
-  br i1 %bmmore, label %free_bm_body, label %free_bm_done
-free_bm_body:
-  %bme = getelementptr %struct.SegMeta, ptr %metas, i64 %bmi, i32 3
-  %bmnp = load ptr, ptr %bme, align 8
-  call void @lml_free(ptr %bmnp)
-  %bmi1 = add i64 %bmi, 1
-  br label %free_bm_loop
-free_bm_done:
-  call void @lml_free(ptr %metas)
-  %_lml_cl_4 = call i32 @lml_fs_close(i64 %fd)
-  call void @die_nvdb(ptr %fname, ptr @s_err_meta)
-  unreachable
-meta_store:
-  %me = getelementptr %struct.SegMeta, ptr %metas, i64 %mi
-  %me0 = getelementptr %struct.SegMeta, ptr %me, i64 0, i32 0
-  %me1 = getelementptr %struct.SegMeta, ptr %me, i64 0, i32 1
-  %me2 = getelementptr %struct.SegMeta, ptr %me, i64 0, i32 2
-  %me3 = getelementptr %struct.SegMeta, ptr %me, i64 0, i32 3
-  store i64 %gs, ptr %me0, align 8
-  store i64 %fs, ptr %me1, align 8
-  store i64 %nk, ptr %me2, align 8
-  store ptr %nbuf, ptr %me3, align 8
-  br label %meta_next
-meta_next:
-  %mi1 = add i64 %mi, 1
-  br label %meta_loop
-
-search_meta:
-  br label %s_loop
-s_loop:
-  %si = phi i64 [ 0, %search_meta ], [ %si1, %s_adv ]
-  %seek_off = phi i64 [ 0, %search_meta ], [ %seek_off1, %s_adv ]
-  %smore = icmp ult i64 %si, %gcnt
-  br i1 %smore, label %s_body, label %skip_seg
-s_body:
-  %se = getelementptr %struct.SegMeta, ptr %metas, i64 %si
-  %se0 = getelementptr %struct.SegMeta, ptr %se, i64 0, i32 0
-  %se1 = getelementptr %struct.SegMeta, ptr %se, i64 0, i32 1
-  %se2 = getelementptr %struct.SegMeta, ptr %se, i64 0, i32 2
-  %se3 = getelementptr %struct.SegMeta, ptr %se, i64 0, i32 3
-  %s_gs = load i64, ptr %se0, align 8
-  %s_fs = load i64, ptr %se1, align 8
-  %s_nk = load i64, ptr %se2, align 8
-  %s_np = load ptr, ptr %se3, align 8
-  %s_fs_neg = icmp slt i64 %s_fs, 0
-  br i1 %s_fs_neg, label %bad_seek, label %s_chk_key
-s_chk_key:
-  %key_eq = icmp eq i64 %s_nk, %target_key
-  br i1 %key_eq, label %chk_name, label %s_next
-chk_name:
-  %neq = call i32 @lml_str_eq(ptr %s_np, ptr %grid_name)
-  %is_match = icmp ne i32 %neq, 0
-  br i1 %is_match, label %found_grid, label %s_next
-s_next:
-  %sk_add = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %seek_off, i64 %s_fs)
-  %seek_off1 = extractvalue { i64, i1 } %sk_add, 0
-  %sk_ov = extractvalue { i64, i1 } %sk_add, 1
-  br i1 %sk_ov, label %bad_seek, label %s_adv
-s_adv:
-  %si1 = add i64 %si, 1
-  br label %s_loop
-
-bad_seek:
-  br label %free_bs_loop
-free_bs_loop:
-  %bsi = phi i64 [ 0, %bad_seek ], [ %bsi1, %free_bs_body ]
-  %bsmore = icmp ult i64 %bsi, %gcnt
-  br i1 %bsmore, label %free_bs_body, label %free_bs_done
-free_bs_body:
-  %bse = getelementptr %struct.SegMeta, ptr %metas, i64 %bsi, i32 3
-  %bsnp = load ptr, ptr %bse, align 8
-  call void @lml_free(ptr %bsnp)
-  %bsi1 = add i64 %bsi, 1
-  br label %free_bs_loop
-free_bs_done:
-  call void @lml_free(ptr %metas)
-  %_lml_cl_bs = call i32 @lml_fs_close(i64 %fd)
-  call void @die_nvdb(ptr %fname, ptr @s_err_tree)
-  unreachable
-
-found_grid:
-  %sk_r = call i64 @lml_fs_seek(i64 %fd, i64 %seek_off, i32 1) ; SEEK_CUR
-  %sk_r_bad = icmp slt i64 %sk_r, 0
-  br i1 %sk_r_bad, label %bad_seek, label %found_read
-found_read:
-  %payload = call ptr @nvdb_read_payload(i64 %fd, i64 %s_gs, i16 %codec, ptr %fname)
-  ; Free segment metadata
-  br label %free_f_loop
-free_f_loop:
-  %fi = phi i64 [ 0, %found_read ], [ %fi1, %free_f_body ]
-  %fmore = icmp ult i64 %fi, %gcnt
-  br i1 %fmore, label %free_f_body, label %free_f_done
-free_f_body:
-  %fe = getelementptr %struct.SegMeta, ptr %metas, i64 %fi, i32 3
-  %fnp = load ptr, ptr %fe, align 8
-  call void @lml_free(ptr %fnp)
-  %fi1 = add i64 %fi, 1
-  br label %free_f_loop
-free_f_done:
-  call void @lml_free(ptr %metas)
-  %_lml_cl_5 = call i32 @lml_fs_close(i64 %fd)
-  store i64 %s_gs, ptr %out_size, align 8
-  ret ptr %payload
-
-skip_seg:
-  %sk_seg = call i64 @lml_fs_seek(i64 %fd, i64 %seek_off, i32 1)
-  %sk_seg_bad = icmp slt i64 %sk_seg, 0
-  br i1 %sk_seg_bad, label %bad_seek, label %free_s_loop
-free_s_loop:
-  %sfi = phi i64 [ 0, %skip_seg ], [ %sfi1, %free_s_body ]
-  %sfmore = icmp ult i64 %sfi, %gcnt
-  br i1 %sfmore, label %free_s_body, label %free_s_done
-free_s_body:
-  %sfe = getelementptr %struct.SegMeta, ptr %metas, i64 %sfi, i32 3
-  %sfnp = load ptr, ptr %sfe, align 8
-  call void @lml_free(ptr %sfnp)
-  %sfi1 = add i64 %sfi, 1
-  br label %free_s_loop
-free_s_done:
-  call void @lml_free(ptr %metas)
-  br label %seg_loop
-
-not_found:
-  %_lml_cl_6 = call i32 @lml_fs_close(i64 %fd)
-  store i64 0, ptr %out_size, align 8
-  ret ptr null
-}
-
-; Build root tile hash map for O(1) lookup; returns 1 on success, 0 on corrupt offsets.
-define internal i32 @nvdb_grid_init(ptr %g, ptr %buf, i64 %sz) nounwind {
-entry:
-  %f0 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 0
-  %f1 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 1
-  %f2 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 2
-  %f3 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 3
-  %f4 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 4
-  %f5 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 5
-  %f6 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 6
-  store ptr %buf, ptr %f0, align 8
-  store i64 %sz, ptr %f1, align 8
-  store ptr null, ptr %f4, align 8
-  store ptr null, ptr %f5, align 8
-  store i64 0, ptr %f6, align 8
-
-  ; rootOffset = 672 + u64[672 + 24]
-  %rp_p = getelementptr i8, ptr %buf, i64 696
-  %rrel = load i64, ptr %rp_p, align 1
-  %max_rrel = sub i64 %sz, 736 ; sz >= 736 guaranteed by caller
-  %bad_rrel = icmp ugt i64 %rrel, %max_rrel
-  br i1 %bad_rrel, label %fail, label %rd_root
-rd_root:
-  %roff = add i64 672, %rrel
-  store i64 %roff, ptr %f2, align 8
-
-  ; tableSize = u32[roff + 24], background = f32[roff + 28]
-  %ts_off = add i64 %roff, 24
-  %bg_off = add i64 %roff, 28
-  %ts_p = getelementptr i8, ptr %buf, i64 %ts_off
-  %bg_p = getelementptr i8, ptr %buf, i64 %bg_off
-  %ts32 = load i32, ptr %ts_p, align 1
-  %bg = load float, ptr %bg_p, align 1
-  store float %bg, ptr %f3, align 4
-  %ts = zext i32 %ts32 to i64
-  %tiles_base = add i64 %roff, 64
-  %rem_after_root = sub i64 %sz, %tiles_base
-  %max_tiles = lshr i64 %rem_after_root, 5 ; / 32
-  %bad_ts = icmp ugt i64 %ts, %max_tiles
-  br i1 %bad_ts, label %fail, label %cap_prep
-
-cap_prep:
-  ; Compute power-of-2 capacity >= max(16, ts * 2)
-  %need = shl i64 %ts, 1
-  br label %cap_loop
-cap_loop:
-  %cap = phi i64 [ 16, %cap_prep ], [ %cap2, %cap_loop ]
-  %too_sm = icmp ult i64 %cap, %need
-  %cap2 = shl i64 %cap, 1
-  br i1 %too_sm, label %cap_loop, label %alloc_hm
-alloc_hm:
-  %kbytes = shl i64 %cap, 3
-  %vbytes = shl i64 %cap, 2
-  %keys = call ptr @lml_alloc_zero(i64 %kbytes)
-  %vals = call ptr @lml_alloc_zero(i64 %vbytes)
-  %nk = icmp eq ptr %keys, null
-  %nv = icmp eq ptr %vals, null
-  %n_any = or i1 %nk, %nv
-  br i1 %n_any, label %fail_hm, label %init_hm
-fail_hm:
-  call void @lml_free(ptr %keys)
-  call void @lml_free(ptr %vals)
-  ret i32 0
-init_hm:
-  %mask = sub i64 %cap, 1
-  store ptr %keys, ptr %f4, align 8
-  store ptr %vals, ptr %f5, align 8
-  store i64 %mask, ptr %f6, align 8
-  ; Fill vals with -1
-  br label %fill_loop
-fill_loop:
-  %fi = phi i64 [ 0, %init_hm ], [ %fi1, %fill_loop ]
-  %vp = getelementptr i32, ptr %vals, i64 %fi
-  store i32 -1, ptr %vp, align 4
-  %fi1 = add i64 %fi, 1
-  %fmore = icmp ult i64 %fi1, %cap
-  br i1 %fmore, label %fill_loop, label %ins_prep
-
-ins_prep:
-  br label %ins_loop
-ins_loop:
-  %ti = phi i64 [ 0, %ins_prep ], [ %ti1, %ins_next ]
-  %tmore = icmp ult i64 %ti, %ts
-  br i1 %tmore, label %ins_body, label %done
-ins_body:
-  %toff0 = shl i64 %ti, 5 ; * 32
-  %toff = add i64 %tiles_base, %toff0
-  %kp = getelementptr i8, ptr %buf, i64 %toff
-  %key = load i64, ptr %kp, align 1
-  %h0 = call i64 @lml_mix_bits(i64 %key)
-  %slot0 = and i64 %h0, %mask
-  br label %probe
-probe:
-  %slot = phi i64 [ %slot0, %ins_body ], [ %slot_n, %probe_next ]
-  %svp = getelementptr i32, ptr %vals, i64 %slot
-  %sv = load i32, ptr %svp, align 4
-  %is_emp = icmp eq i32 %sv, -1
-  br i1 %is_emp, label %store_slot, label %chk_dup
-chk_dup:
-  %skp = getelementptr i64, ptr %keys, i64 %slot
-  %sk = load i64, ptr %skp, align 8
-  %dup = icmp eq i64 %sk, %key
-  br i1 %dup, label %ins_next, label %probe_next
-probe_next:
-  %s1 = add i64 %slot, 1
-  %slot_n = and i64 %s1, %mask
-  br label %probe
-store_slot:
-  %skp2 = getelementptr i64, ptr %keys, i64 %slot
-  store i64 %key, ptr %skp2, align 8
-  %ti32 = trunc i64 %ti to i32
-  store i32 %ti32, ptr %svp, align 4
-  br label %ins_next
-ins_next:
-  %ti1 = add i64 %ti, 1
-  br label %ins_loop
-done:
-  ret i32 1
-fail:
-  ret i32 0
-}
-
-define internal void @nvdb_grid_free(ptr %g) nounwind {
-entry:
-  %f0 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 0
-  %f4 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 4
-  %f5 = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 5
-  %p0 = load ptr, ptr %f0, align 8
-  %p4 = load ptr, ptr %f4, align 8
-  %p5 = load ptr, ptr %f5, align 8
-  call void @lml_free(ptr %p0)
-  call void @lml_free(ptr %p4)
-  call void @lml_free(ptr %p5)
-  ret void
-}
-
-define internal void @nvdb_acc_init(ptr %acc, ptr %g) nounwind {
-entry:
-  %f0 = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 0
-  %f1 = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 1
-  %f4 = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 4
-  %f7 = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 7
-  store ptr %g, ptr %f0, align 8
-  store i32 2147483647, ptr %f1, align 4
-  store i32 2147483647, ptr %f4, align 4
-  store i32 2147483647, ptr %f7, align 4
-  ret void
-}
-
-define internal i1 @mask_is_on(ptr %buf, i64 %mask_off, i32 %n) nounwind memory(read) alwaysinline {
-entry:
-  %w_idx = lshr i32 %n, 6
-  %w_idx64 = zext i32 %w_idx to i64
-  %boff = shl i64 %w_idx64, 3
-  %off = add i64 %mask_off, %boff
-  %p = getelementptr i8, ptr %buf, i64 %off
-  %word = load i64, ptr %p, align 1
-  %bit_i = and i32 %n, 63
-  %bit_i64 = zext i32 %bit_i to i64
-  %shifted = lshr i64 %word, %bit_i64
-  %b = and i64 %shifted, 1
-  %res = icmp ne i64 %b, 0
-  ret i1 %res
-}
-
-define internal float @leaf_value(ptr %buf, i64 %leaf, i32 %i, i32 %j, i32 %k) nounwind memory(read) alwaysinline {
-entry:
-  %im = and i32 %i, 7
-  %jm = and i32 %j, 7
-  %km = and i32 %k, 7
-  %is = shl i32 %im, 6
-  %js = shl i32 %jm, 3
-  %ij = or i32 %is, %js
-  %idx = or i32 %ij, %km
-  %idx64 = zext i32 %idx to i64
-  %boff = shl i64 %idx64, 2
-  %o0 = add i64 %leaf, 96
-  %off = add i64 %o0, %boff
-  %p = getelementptr i8, ptr %buf, i64 %off
-  %v = load float, ptr %p, align 1
-  ret float %v
-}
-
-define internal float @nvdb_get_value(ptr %acc, i32 %i, i32 %j, i32 %k) nounwind {
-entry:
-  %gp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 0
-  %g = load ptr, ptr %gp, align 8
-  %bp = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 0
-  %buf = load ptr, ptr %bp, align 8
-
-  ; Check leaf cache
-  %li = and i32 %i, -8
-  %lj = and i32 %j, -8
-  %lk = and i32 %k, -8
-  %lkxp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 1
-  %lkyp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 2
-  %lkzp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 3
-  %lkx = load i32, ptr %lkxp, align 4
-  %lky = load i32, ptr %lkyp, align 4
-  %lkz = load i32, ptr %lkzp, align 4
-  %lm0 = icmp eq i32 %li, %lkx
-  %lm1 = icmp eq i32 %lj, %lky
-  %lm2 = icmp eq i32 %lk, %lkz
-  %lm01 = and i1 %lm0, %lm1
-  %lm = and i1 %lm01, %lm2
-  br i1 %lm, label %hit_leaf, label %chk_lower
-hit_leaf:
-  %lf_p = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 10
-  %lf = load i64, ptr %lf_p, align 8
-  %lv = call float @leaf_value(ptr %buf, i64 %lf, i32 %i, i32 %j, i32 %k)
-  ret float %lv
-
-chk_lower:
-  %mi = and i32 %i, -128
-  %mj = and i32 %j, -128
-  %mk = and i32 %k, -128
-  %mkxp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 4
-  %mkyp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 5
-  %mkzp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 6
-  %mkx = load i32, ptr %mkxp, align 4
-  %mky = load i32, ptr %mkyp, align 4
-  %mkz = load i32, ptr %mkzp, align 4
-  %mm0 = icmp eq i32 %mi, %mkx
-  %mm1 = icmp eq i32 %mj, %mky
-  %mm2 = icmp eq i32 %mk, %mkz
-  %mm01 = and i1 %mm0, %mm1
-  %mm = and i1 %mm01, %mm2
-  br i1 %mm, label %hit_lower, label %chk_upper
-hit_lower:
-  %lo_p = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 11
-  %lo_cached = load i64, ptr %lo_p, align 8
-  br label %eval_lower
-
-chk_upper:
-  %ui = and i32 %i, -4096
-  %uj = and i32 %j, -4096
-  %uk = and i32 %k, -4096
-  %ukxp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 7
-  %ukyp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 8
-  %ukzp = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 9
-  %ukx = load i32, ptr %ukxp, align 4
-  %uky = load i32, ptr %ukyp, align 4
-  %ukz = load i32, ptr %ukzp, align 4
-  %um0 = icmp eq i32 %ui, %ukx
-  %um1 = icmp eq i32 %uj, %uky
-  %um2 = icmp eq i32 %uk, %ukz
-  %um01 = and i1 %um0, %um1
-  %um = and i1 %um01, %um2
-  br i1 %um, label %hit_upper, label %root_lookup
-hit_upper:
-  %up_p = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 12
-  %up_cached = load i64, ptr %up_p, align 8
-  br label %eval_upper
-
-root_lookup:
-  ; key = (u64)(u32(k)>>12) | ((u64)(u32(j)>>12)<<21) | ((u64)(u32(i)>>12)<<42)
-  %ks = lshr i32 %k, 12
-  %js = lshr i32 %j, 12
-  %is = lshr i32 %i, 12
-  %k64 = zext i32 %ks to i64
-  %j64 = zext i32 %js to i64
-  %i64 = zext i32 %is to i64
-  %jsh = shl i64 %j64, 21
-  %ish = shl i64 %i64, 42
-  %kj = or i64 %k64, %jsh
-  %rkey = or i64 %kj, %ish
-
-  %hkp = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 4
-  %hvp = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 5
-  %hmp = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 6
-  %hkeys = load ptr, ptr %hkp, align 8
-  %hvals = load ptr, ptr %hvp, align 8
-  %hmask = load i64, ptr %hmp, align 8
-  %rh = call i64 @lml_mix_bits(i64 %rkey)
-  %rslot0 = and i64 %rh, %hmask
-  br label %rprobe
-rprobe:
-  %rslot = phi i64 [ %rslot0, %root_lookup ], [ %rslot_n, %rprobe_next ]
-  %rvp = getelementptr i32, ptr %hvals, i64 %rslot
-  %rt_idx = load i32, ptr %rvp, align 4
-  %remp = icmp eq i32 %rt_idx, -1
-  br i1 %remp, label %ret_bg, label %rchk_k
-rchk_k:
-  %rkp = getelementptr i64, ptr %hkeys, i64 %rslot
-  %rk = load i64, ptr %rkp, align 8
-  %req = icmp eq i64 %rk, %rkey
-  br i1 %req, label %rfound, label %rprobe_next
-rprobe_next:
-  %rs1 = add i64 %rslot, 1
-  %rslot_n = and i64 %rs1, %hmask
-  br label %rprobe
-
-ret_bg:
-  %bgp = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 3
-  %bgv = load float, ptr %bgp, align 4
-  ret float %bgv
-
-rfound:
-  %rop = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 2
-  %roff = load i64, ptr %rop, align 8
-  %rt64 = sext i32 %rt_idx to i64
-  %rt_off0 = shl i64 %rt64, 5 ; * 32
-  %rt_off1 = add i64 %roff, 64
-  %tile = add i64 %rt_off1, %rt_off0
-  %ch_off = add i64 %tile, 8
-  %ch_p = getelementptr i8, ptr %buf, i64 %ch_off
-  %child = load i64, ptr %ch_p, align 1
-  %no_ch = icmp eq i64 %child, 0
-  br i1 %no_ch, label %ret_tile_val, label %cache_upper
-ret_tile_val:
-  %tv_off = add i64 %tile, 20
-  %tv_p = getelementptr i8, ptr %buf, i64 %tv_off
-  %tv = load float, ptr %tv_p, align 1
-  ret float %tv
-cache_upper:
-  %szp_u = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 1
-  %gsz_u = load i64, ptr %szp_u, align 8
-  %up_new = add i64 %roff, %child
-  %u_bad0 = icmp ult i64 %gsz_u, 270400
-  %u_max = sub i64 %gsz_u, 270400
-  %u_bad1 = icmp ugt i64 %up_new, %u_max
-  %u_bad = or i1 %u_bad0, %u_bad1
-  br i1 %u_bad, label %die_corrupt, label %store_upper
-store_upper:
-  %up_p2 = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 12
-  store i64 %up_new, ptr %up_p2, align 8
-  store i32 %ui, ptr %ukxp, align 4
-  store i32 %uj, ptr %ukyp, align 4
-  store i32 %uk, ptr %ukzp, align 4
-  br label %eval_upper
-
-eval_upper:
-  %up_node = phi i64 [ %up_cached, %hit_upper ], [ %up_new, %store_upper ]
-  ; UpperOffset = (((i & 4095) >> 7) << 10) | (((j & 4095) >> 7) << 5) | ((k & 4095) >> 7)
-  %ui0 = and i32 %i, 4095
-  %uj0 = and i32 %j, 4095
-  %uk0 = and i32 %k, 4095
-  %ui1 = lshr i32 %ui0, 7
-  %uj1 = lshr i32 %uj0, 7
-  %uk1 = lshr i32 %uk0, 7
-  %ui2 = shl i32 %ui1, 10
-  %uj2 = shl i32 %uj1, 5
-  %uij = or i32 %ui2, %uj2
-  %un = or i32 %uij, %uk1
-  %umoff = add i64 %up_node, 4128
-  %u_on = call i1 @mask_is_on(ptr %buf, i64 %umoff, i32 %un)
-  %un64 = zext i32 %un to i64
-  %ue_off0 = shl i64 %un64, 3
-  %ue_off1 = add i64 %up_node, 8256
-  %ue_off = add i64 %ue_off1, %ue_off0
-  %ue_p = getelementptr i8, ptr %buf, i64 %ue_off
-  br i1 %u_on, label %u_child, label %u_val
-u_val:
-  %uv = load float, ptr %ue_p, align 1
-  ret float %uv
-u_child:
-  %szp_l = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 1
-  %gsz_l = load i64, ptr %szp_l, align 8
-  %u_rel = load i64, ptr %ue_p, align 1
-  %lo_new = add i64 %up_node, %u_rel
-  %l_bad0 = icmp ult i64 %gsz_l, 33856
-  %l_max = sub i64 %gsz_l, 33856
-  %l_bad1 = icmp ugt i64 %lo_new, %l_max
-  %l_bad = or i1 %l_bad0, %l_bad1
-  br i1 %l_bad, label %die_corrupt, label %store_lower
-store_lower:
-  %lo_p2 = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 11
-  store i64 %lo_new, ptr %lo_p2, align 8
-  store i32 %mi, ptr %mkxp, align 4
-  store i32 %mj, ptr %mkyp, align 4
-  store i32 %mk, ptr %mkzp, align 4
-  br label %eval_lower
-
-eval_lower:
-  %lo_node = phi i64 [ %lo_cached, %hit_lower ], [ %lo_new, %store_lower ]
-  ; LowerOffset = (((i & 127) >> 3) << 8) | (((j & 127) >> 3) << 4) | ((k & 127) >> 3)
-  %li0 = and i32 %i, 127
-  %lj0 = and i32 %j, 127
-  %lk0 = and i32 %k, 127
-  %li1 = lshr i32 %li0, 3
-  %lj1 = lshr i32 %lj0, 3
-  %lk1 = lshr i32 %lk0, 3
-  %li2 = shl i32 %li1, 8
-  %lj2 = shl i32 %lj1, 4
-  %lij = or i32 %li2, %lj2
-  %ln = or i32 %lij, %lk1
-  %lmoff = add i64 %lo_node, 544
-  %l_on = call i1 @mask_is_on(ptr %buf, i64 %lmoff, i32 %ln)
-  %ln64 = zext i32 %ln to i64
-  %le_off0 = shl i64 %ln64, 3
-  %le_off1 = add i64 %lo_node, 1088
-  %le_off = add i64 %le_off1, %le_off0
-  %le_p = getelementptr i8, ptr %buf, i64 %le_off
-  br i1 %l_on, label %l_child, label %l_val
-l_val:
-  %lv_tile = load float, ptr %le_p, align 1
-  ret float %lv_tile
-l_child:
-  %szp_f = getelementptr %struct.NvdbGrid, ptr %g, i64 0, i32 1
-  %gsz_f = load i64, ptr %szp_f, align 8
-  %l_rel = load i64, ptr %le_p, align 1
-  %lf_new = add i64 %lo_node, %l_rel
-  %f_bad0 = icmp ult i64 %gsz_f, 2144
-  %f_max = sub i64 %gsz_f, 2144
-  %f_bad1 = icmp ugt i64 %lf_new, %f_max
-  %f_bad = or i1 %f_bad0, %f_bad1
-  br i1 %f_bad, label %die_corrupt, label %store_leaf
-store_leaf:
-  %lf_p2 = getelementptr %struct.NvdbAcc, ptr %acc, i64 0, i32 10
-  store i64 %lf_new, ptr %lf_p2, align 8
-  store i32 %li, ptr %lkxp, align 4
-  store i32 %lj, ptr %lkyp, align 4
-  store i32 %lk, ptr %lkzp, align 4
-  %lv2 = call float @leaf_value(ptr %buf, i64 %lf_new, i32 %i, i32 %j, i32 %k)
-  ret float %lv2
-die_corrupt:
-  call void @pbrt_err(ptr @s_err_corrupt)
-  call void @lml_exit(i32 1)
-  unreachable
-}
-
-; ============================================================================
 ; Entrypoint
 ; ============================================================================
 
@@ -1147,9 +355,10 @@ entry:
   %opt_val = alloca ptr, align 8
   %endp = alloca ptr, align 8
   %tmp_i64 = alloca i64, align 8
-  %grid_sz = alloca i64, align 8
-  %grid = alloca %struct.NvdbGrid, align 8
-  %acc = alloca %struct.NvdbAcc, align 8
+  %grid = alloca [14 x i64], align 8 ; LmlNanoVDBGrid
+  %acc = alloca [9 x i64], align 8 ; LmlNanoVDBAccessor
+  %world = alloca [6 x double], align 8
+  %bounds = alloca [6 x i32], align 4
   %obuf = alloca %struct.LmlByteBuf, align 8
 
   %argc = call i32 @lml_os_argc()
@@ -1265,9 +474,41 @@ err_nofn:
   unreachable
 
 do_read:
-  %buf = call ptr @nvdb_read_grid(ptr %fname, ptr %gname, ptr %grid_sz)
-  %not_fnd = icmp eq ptr %buf, null
-  br i1 %not_fnd, label %err_notfound, label %chk_meta
+  %status = call i32 @lml_nanovdb_read_file_status(ptr %fname, ptr %gname, ptr %grid)
+  switch i32 %status, label %err_tree [
+    i32 1, label %chk_cls
+    i32 0, label %err_notfound
+    i32 -1, label %err_open1
+    i32 -2, label %err_rev
+    i32 -3, label %err_magic
+    i32 -4, label %err_ver
+    i32 -5, label %err_meta
+    i32 -6, label %err_blosc
+    i32 -7, label %err_codec
+    i32 -8, label %err_unzip
+  ]
+err_open1:
+  br label %read_failed
+err_rev:
+  br label %read_failed
+err_magic:
+  br label %read_failed
+err_ver:
+  br label %read_failed
+err_meta:
+  br label %read_failed
+err_blosc:
+  br label %read_failed
+err_codec:
+  br label %read_failed
+err_unzip:
+  br label %read_failed
+err_tree:
+  br label %read_failed
+read_failed:
+  %msg = phi ptr [ @s_err_tree, %err_tree ], [ @s_err_open1, %err_open1 ], [ @s_err_rev, %err_rev ], [ @s_err_magic, %err_magic ], [ @s_err_ver, %err_ver ], [ @s_err_meta, %err_meta ], [ @s_err_blosc, %err_blosc ], [ @s_err_codec, %err_codec ], [ @s_err_unzip, %err_unzip ]
+  call void @die_nvdb(ptr %fname, ptr %msg)
+  unreachable
 err_notfound:
   call void @pbrt_err(ptr %fname)
   call void @pbrt_err(ptr @s_err_notfound0)
@@ -1275,29 +516,15 @@ err_notfound:
   call void @pbrt_err(ptr @s_err_notfound1)
   ret i32 1
 
-chk_meta:
-  %gsz = load i64, ptr %grid_sz, align 8
-  %too_small = icmp ult i64 %gsz, 736
-  br i1 %too_small, label %err_small, label %chk_gmagic
-chk_gmagic:
-  %gmagic = load i64, ptr %buf, align 1
-  %gm_ok = icmp eq i64 %gmagic, 3477417000310825294
-  br i1 %gm_ok, label %chk_cls, label %err_small
-err_small:
-  call void @lml_free(ptr %buf)
-  call void @die_nvdb(ptr %fname, ptr @s_err_tree)
-  unreachable
 chk_cls:
-  %gclass_p = getelementptr i8, ptr %buf, i64 632
-  %gtype_p = getelementptr i8, ptr %buf, i64 636
-  %gclass = load i32, ptr %gclass_p, align 1
-  %gtype = load i32, ptr %gtype_p, align 1
+  %gclass = call i32 @lml_nanovdb_grid_class(ptr %grid)
+  %gtype = call i32 @lml_nanovdb_grid_type(ptr %grid)
   %is_fog = icmp eq i32 %gclass, 2
   %is_unk = icmp eq i32 %gclass, 0
   %ok_cls = or i1 %is_fog, %is_unk
   br i1 %ok_cls, label %chk_type, label %err_notfog
 err_notfog:
-  call void @lml_free(ptr %buf)
+  call void @lml_nanovdb_free(ptr %grid)
   call void @pbrt_err(ptr %fname)
   call void @pbrt_err(ptr @s_err_notfog0)
   call void @pbrt_err(ptr %gname)
@@ -1305,29 +532,25 @@ err_notfog:
   ret i32 1
 chk_type:
   %is_flt = icmp eq i32 %gtype, 1
-  br i1 %is_flt, label %init_grid, label %err_notflt
+  br i1 %is_flt, label %init_acc, label %err_notflt
 err_notflt:
-  call void @lml_free(ptr %buf)
+  call void @lml_nanovdb_free(ptr %grid)
   call void @pbrt_err(ptr %fname)
   call void @pbrt_err(ptr @s_err_notfog0)
   call void @pbrt_err(ptr %gname)
   call void @pbrt_err(ptr @s_err_notflt1)
   ret i32 1
 
-init_grid:
-  %g_ok = call i32 @nvdb_grid_init(ptr %grid, ptr %buf, i64 %gsz)
-  %g_bad = icmp eq i32 %g_ok, 0
-  br i1 %g_bad, label %err_small, label %init_acc
 init_acc:
-  call void @nvdb_acc_init(ptr %acc, ptr %grid)
-
-  ; WorldBBox at offset 560 (6 doubles -> cast to float as Bounds3f, then extend to double for %f)
-  %wb0p = getelementptr i8, ptr %buf, i64 560
-  %wb1p = getelementptr i8, ptr %buf, i64 568
-  %wb2p = getelementptr i8, ptr %buf, i64 576
-  %wb3p = getelementptr i8, ptr %buf, i64 584
-  %wb4p = getelementptr i8, ptr %buf, i64 592
-  %wb5p = getelementptr i8, ptr %buf, i64 600
+  call void @lml_nanovdb_accessor_init(ptr %acc, ptr %grid)
+  ; PBRT rounds bounds to float before formatting them as doubles.
+  %wb0p = getelementptr double, ptr %world, i64 0
+  %wb1p = getelementptr double, ptr %world, i64 1
+  %wb2p = getelementptr double, ptr %world, i64 2
+  %wb3p = getelementptr double, ptr %world, i64 3
+  %wb4p = getelementptr double, ptr %world, i64 4
+  %wb5p = getelementptr double, ptr %world, i64 5
+  call void @lml_nanovdb_world_bounds(ptr %grid, ptr %wb0p, ptr %wb3p)
   %wb0d = load double, ptr %wb0p, align 1
   %wb1d = load double, ptr %wb1p, align 1
   %wb2d = load double, ptr %wb2p, align 1
@@ -1347,20 +570,13 @@ init_acc:
   %p1y = fpext float %wb4f to double
   %p1z = fpext float %wb5f to double
 
-  ; IndexBBox at rootOffset
-  %rop = getelementptr %struct.NvdbGrid, ptr %grid, i64 0, i32 2
-  %roff = load i64, ptr %rop, align 8
-  %ix0p = getelementptr i8, ptr %buf, i64 %roff
-  %o4 = add i64 %roff, 4
-  %iy0p = getelementptr i8, ptr %buf, i64 %o4
-  %o8 = add i64 %roff, 8
-  %iz0p = getelementptr i8, ptr %buf, i64 %o8
-  %o12 = add i64 %roff, 12
-  %ix1p = getelementptr i8, ptr %buf, i64 %o12
-  %o16 = add i64 %roff, 16
-  %iy1p = getelementptr i8, ptr %buf, i64 %o16
-  %o20 = add i64 %roff, 20
-  %iz1p = getelementptr i8, ptr %buf, i64 %o20
+  %ix0p = getelementptr i32, ptr %bounds, i64 0
+  %iy0p = getelementptr i32, ptr %bounds, i64 1
+  %iz0p = getelementptr i32, ptr %bounds, i64 2
+  %ix1p = getelementptr i32, ptr %bounds, i64 3
+  %iy1p = getelementptr i32, ptr %bounds, i64 4
+  %iz1p = getelementptr i32, ptr %bounds, i64 5
+  call void @lml_nanovdb_index_bounds(ptr %grid, ptr %ix0p, ptr %ix1p)
   %x0_32 = load i32, ptr %ix0p, align 1
   %y0_32 = load i32, ptr %iy0p, align 1
   %z0_32 = load i32, ptr %iz0p, align 1
@@ -1380,7 +596,7 @@ init_acc:
   %bad_bb = or i1 %bad_b0, %bad_bz
   br i1 %bad_bb, label %err_bbox, label %emit_hdr
 err_bbox:
-  call void @nvdb_grid_free(ptr %grid)
+  call void @lml_nanovdb_free(ptr %grid)
   call void @die_nvdb(ptr %fname, ptr @s_err_tree)
   unreachable
 emit_hdr:
@@ -1445,7 +661,16 @@ x_body:
   %x32 = trunc i64 %x to i32
   %y32 = trunc i64 %y to i32
   %z32 = trunc i64 %z to i32
-  %d = call float @nvdb_get_value(ptr %acc, i32 %x32, i32 %y32, i32 %z32)
+  %d = call float @lml_nanovdb_accessor_get(ptr %acc, i32 %x32, i32 %y32, i32 %z32)
+  %err = call i32 @lml_nanovdb_accessor_error(ptr %acc)
+  %corrupt = icmp ne i32 %err, 0
+  br i1 %corrupt, label %bad_tree, label %emit_value
+bad_tree:
+  call void @lml_buf_free(ptr %obuf)
+  call void @lml_nanovdb_free(ptr %grid)
+  call void @pbrt_err(ptr @s_err_corrupt)
+  ret i32 1
+emit_value:
   %is_z = fcmp oeq float %d, 0.0
   br i1 %is_z, label %emit_z, label %emit_f
 emit_z:
@@ -1494,10 +719,10 @@ finish:
 fail_write:
   call void @pbrt_err(ptr @s_err_write)
   call void @lml_buf_free(ptr %obuf)
-  call void @nvdb_grid_free(ptr %grid)
+  call void @lml_nanovdb_free(ptr %grid)
   ret i32 1
 finish_ok:
   call void @lml_buf_free(ptr %obuf)
-  call void @nvdb_grid_free(ptr %grid)
+  call void @lml_nanovdb_free(ptr %grid)
   ret i32 0
 }

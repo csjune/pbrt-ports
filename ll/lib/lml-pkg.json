@@ -10,7 +10,8 @@
     "pbrt/math_core": "path:math",
     "pbrt/io": "path:io",
     "lml/net": "github:lml-pkg/lml-std@main#net",
-    "lml-ext/sampling": "github:lml-pkg/lml-ext@main#sampling"
+    "lml-ext/sampling": "github:lml-pkg/lml-ext@main#sampling",
+    "lml-ext/nanovdb": "github:lml-pkg/lml-ext@main#nanovdb"
   },
   "sources": [
     "data/sobol_matrices.ll",

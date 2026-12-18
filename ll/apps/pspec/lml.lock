@@ -33,15 +33,15 @@
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/exr": {
       "spec": "github:lml-pkg/lml-ext@main#exr",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/sampling": {
       "spec": "github:lml-pkg/lml-ext@main#sampling",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/linalg": {
       "spec": "path:../linalg"

@@ -42,27 +42,27 @@
     },
     "lml-ext/linalg": {
       "spec": "github:lml-pkg/lml-ext@main#linalg",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/color": {
       "spec": "github:lml-pkg/lml-ext@main#color",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/exr": {
       "spec": "github:lml-pkg/lml-ext@main#exr",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/imgproc": {
       "spec": "github:lml-pkg/lml-ext@main#imgproc",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     },
     "lml-ext/ply": {
       "spec": "github:lml-pkg/lml-ext@main#ply",
-      "commit": "85d5e1ac4d9ffbe622ecdc9edfce467bcdeaff99"
+      "commit": "7a965f14ddea78877c29fa880513e9fd650b2612"
     }
   }
 }

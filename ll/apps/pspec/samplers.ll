@@ -10,14 +10,10 @@
 declare ptr @lml_alloc_zero(i64)
 declare ptr @lml_realloc(ptr, i64)
 declare void @lml_free(ptr)
-declare void @lml_exit(i32)
 declare ptr @lml_strdup(ptr)
-declare i32 @lml_str_eq(ptr, ptr)
 declare i32 @lml_str_starts_with(ptr, ptr)
 declare i32 @lml_fs_list_dir(ptr, ptr, ptr)
-declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
-declare i32 @llvm.bitreverse.i32(i32)
 declare i32 @llvm.cttz.i32(i32, i1)
 declare double @llvm.sqrt.f64(double)
 
@@ -32,11 +28,9 @@ declare i32 @lml_rng_uniform_u32_bound(ptr, i32)
 declare float @lml_rng_uniform_f32(ptr)
 declare void @lml_rng_advance(ptr, i64)
 declare i32 @lml_parse_f64(ptr, ptr, ptr)
-declare void @pbrt_err(ptr)
 declare void @pbrt_warn(ptr)
 declare void @pbrt_error_exit(ptr)
 
-@g_sobol2 = external constant [104 x i32]
 @g_pmj02_samples = external constant [2621440 x i8]
 @g_bluenoise_textures = external constant [1572864 x i8]
 
@@ -118,266 +112,24 @@ entry:
   ret i64 %h
 }
 
-define internal i32 @permutation_element(i32 %i_in, i32 %l, i32 %p) nounwind memory(none) {
-entry:
-  %w0 = sub i32 %l, 1
-  %s1 = lshr i32 %w0, 1
-  %w1 = or i32 %w0, %s1
-  %s2 = lshr i32 %w1, 2
-  %w2 = or i32 %w1, %s2
-  %s4 = lshr i32 %w2, 4
-  %w3 = or i32 %w2, %s4
-  %s8 = lshr i32 %w3, 8
-  %w4 = or i32 %w3, %s8
-  %s16 = lshr i32 %w4, 16
-  %w = or i32 %w4, %s16
-  %p16 = lshr i32 %p, 16
-  %p8 = lshr i32 %p, 8
-  %p23 = lshr i32 %p, 23
-  %p27 = lshr i32 %p, 27
-  %pm = or i32 %p27, 1
-  br label %loop
-loop:
-  %i = phi i32 [ %i_in, %entry ], [ %i16, %loop ]
-  %i1 = xor i32 %i, %p
-  %i2 = mul i32 %i1, -512718531 ; 0xe170893d
-  %i3 = xor i32 %i2, %p16
-  %t4 = and i32 %i3, %w
-  %t4s = lshr i32 %t4, 4
-  %i4 = xor i32 %i3, %t4s
-  %i5 = xor i32 %i4, %p8
-  %i6 = mul i32 %i5, 153742143 ; 0x0929eb3f
-  %i7 = xor i32 %i6, %p23
-  %t8 = and i32 %i7, %w
-  %t8s = lshr i32 %t8, 1
-  %i8 = xor i32 %i7, %t8s
-  %i9 = mul i32 %i8, %pm
-  %i10 = mul i32 %i9, 1765145193 ; 0x6935fa69
-  %t11 = and i32 %i10, %w
-  %t11s = lshr i32 %t11, 11
-  %i11 = xor i32 %i10, %t11s
-  %i12 = mul i32 %i11, 1960620803 ; 0x74dcb303
-  %t13 = and i32 %i12, %w
-  %t13s = lshr i32 %t13, 2
-  %i13 = xor i32 %i12, %t13s
-  %i14 = mul i32 %i13, -1638916925 ; 0x9e501cc3
-  %t15 = and i32 %i14, %w
-  %t15s = lshr i32 %t15, 2
-  %i15 = xor i32 %i14, %t15s
-  %i15m = mul i32 %i15, -933190689 ; 0xc860a3df
-  %i15w = and i32 %i15m, %w
-  %t16 = lshr i32 %i15w, 5
-  %i16 = xor i32 %i15w, %t16
-  %again = icmp uge i32 %i16, %l
-  br i1 %again, label %loop, label %done
-done:
-  %sum = add i32 %i16, %p
-  %res = urem i32 %sum, %l
-  ret i32 %res
-}
+declare i32 @lml_permutation_element(i32, i32, i32) nounwind memory(none)
+declare i64 @lml_encode_morton2(i32, i32) nounwind memory(none)
+declare float @lml_radical_inverse_f32(i64, i64, float, i64) nounwind memory(none)
+declare float @lml_owen_base3_f32(i64, i32) nounwind memory(none)
+declare float @lml_sobol_sample(ptr, i64, i32, i32, i32) nounwind memory(read)
+declare i16 @lml_bluenoise_texel(ptr, i32, i32, i32) nounwind memory(read)
 
-define internal i32 @fast_owen_scramble(i32 %v_in, i32 %seed) nounwind memory(none) {
+define internal float @sobol_sample_2d(i64 %index, i32 %dim, i32 %mode, i32 %hash) nounwind memory(read) {
 entry:
-  %r0 = call i32 @llvm.bitreverse.i32(i32 %v_in)
-  %t1 = mul i32 %r0, 1025551850 ; 0x3d20adea
-  %v1 = xor i32 %r0, %t1
-  %v2 = add i32 %v1, %seed
-  %sh = lshr i32 %seed, 16
-  %m = or i32 %sh, 1
-  %v3 = mul i32 %v2, %m
-  %t2 = mul i32 %v3, 89287766 ; 0x05526c56
-  %v4 = xor i32 %v3, %t2
-  %t3 = mul i32 %v4, 1403136100 ; 0x53a22864
-  %v5 = xor i32 %v4, %t3
-  %res = call i32 @llvm.bitreverse.i32(i32 %v5)
-  ret i32 %res
-}
-
-define internal i32 @owen_scramble(i32 %v_in, i32 %seed) nounwind memory(none) {
-entry:
-  %s0 = and i32 %seed, 1
-  %flip0 = icmp ne i32 %s0, 0
-  %vx0 = xor i32 %v_in, -2147483648 ; 1u << 31
-  %v0 = select i1 %flip0, i32 %vx0, i32 %v_in
-  br label %loop
-loop:
-  %b = phi i32 [ 1, %entry ], [ %b1, %loop ]
-  %v = phi i32 [ %v0, %entry ], [ %vn, %loop ]
-  %sh = sub i32 32, %b
-  %mask = shl i32 -1, %sh
-  %vm = and i32 %v, %mask
-  %x = xor i32 %vm, %seed
-  %x64 = zext i32 %x to i64
-  %mb = call i64 @lml_mix_bits(i64 %x64)
-  %mb32 = trunc i64 %mb to i32
-  %bitb = shl i32 1, %b
-  %tst = and i32 %mb32, %bitb
-  %do_f = icmp ne i32 %tst, 0
-  %fsh = sub i32 31, %b
-  %fbit = shl i32 1, %fsh
-  %vf = xor i32 %v, %fbit
-  %vn = select i1 %do_f, i32 %vf, i32 %v
-  %b1 = add i32 %b, 1
-  %more = icmp slt i32 %b1, 32
-  br i1 %more, label %loop, label %done
-done:
-  ret i32 %vn
-}
-
-; SobolSample(a, dim(0 or 1), mode(0=None,1=Permute,2=FastOwen,3=Owen), hash)
-define internal float @sobol_sample_2d(i64 %a_in, i32 %dim, i32 %mode, i32 %hash) nounwind memory(read) {
-entry:
-  %d64 = sext i32 %dim to i64
-  %row = mul i64 %d64, 52
-  br label %loop
-loop:
-  %a = phi i64 [ %a_in, %entry ], [ %a1, %step ]
-  %i = phi i64 [ %row, %entry ], [ %i1, %step ]
-  %v = phi i32 [ 0, %entry ], [ %v_n, %step ]
-  %more = icmp ne i64 %a, 0
-  br i1 %more, label %step, label %rand
-step:
-  %bit = and i64 %a, 1
-  %set = icmp ne i64 %bit, 0
-  %mp = getelementptr [104 x i32], ptr @g_sobol2, i64 0, i64 %i
-  %mv = load i32, ptr %mp, align 4
-  %vx = xor i32 %v, %mv
-  %v_n = select i1 %set, i32 %vx, i32 %v
-  %a1 = lshr i64 %a, 1
-  %i1 = add i64 %i, 1
-  br label %loop
-rand:
-  switch i32 %mode, label %to_f [
-    i32 1, label %r_perm
-    i32 2, label %r_fast
-    i32 3, label %r_owen
-  ]
-r_perm:
-  %vp = xor i32 %v, %hash
-  br label %to_f
-r_fast:
-  %vf = call i32 @fast_owen_scramble(i32 %v, i32 %hash)
-  br label %to_f
-r_owen:
-  %vo = call i32 @owen_scramble(i32 %v, i32 %hash)
-  br label %to_f
-to_f:
-  %vfin = phi i32 [ %v, %rand ], [ %vp, %r_perm ], [ %vf, %r_fast ], [ %vo, %r_owen ]
-  %f0 = uitofp i32 %vfin to float
-  %f = fmul float %f0, 0x3DF0000000000000 ; 2^-32
-  %over = fcmp ogt float %f, 0x3FEFFFFFE0000000 ; OneMinusEpsilon
-  %res = select i1 %over, float 0x3FEFFFFFE0000000, float %f
-  ret float %res
-}
-
-define internal float @radical_inverse_base(i64 %base, i64 %limit, float %inv_base, i64 %a_in) nounwind memory(none) {
-entry:
-  br label %loop
-loop:
-  %a = phi i64 [ %a_in, %entry ], [ %next, %step ]
-  %rev = phi i64 [ 0, %entry ], [ %rev1, %step ]
-  %inv_m = phi float [ 1.0, %entry ], [ %inv_m1, %step ]
-  %nz = icmp ne i64 %a, 0
-  %under = icmp ult i64 %rev, %limit
-  %more = and i1 %nz, %under
-  br i1 %more, label %step, label %done
-step:
-  %next = udiv i64 %a, %base
-  %mul_n = mul i64 %next, %base
-  %dig = sub i64 %a, %mul_n
-  %rev0 = mul i64 %rev, %base
-  %rev1 = add i64 %rev0, %dig
-  %inv_m1 = fmul float %inv_m, %inv_base
-  br label %loop
-done:
-  %rf = uitofp i64 %rev to float
-  %v = fmul float %rf, %inv_m
-  %over = fcmp ogt float %v, 0x3FEFFFFFE0000000
-  %res = select i1 %over, float 0x3FEFFFFFE0000000, float %v
-  ret float %res
-}
-
-define internal float @owen_scrambled_ri_base3(i64 %a_in, i32 %hash) nounwind memory(none) {
-entry:
-  %h64 = zext i32 %hash to i64
-  br label %loop
-loop:
-  %a = phi i64 [ %a_in, %entry ], [ %next, %step ]
-  %rev = phi i64 [ 0, %entry ], [ %rev1, %step ]
-  %inv_m = phi float [ 1.0, %entry ], [ %inv_m1, %step ]
-  %om = fsub float 1.0, %inv_m
-  %c1 = fcmp olt float %om, 1.0
-  %c2 = icmp ult i64 %rev, 6148914691236517202 ; lim3
-  %more = and i1 %c1, %c2
-  br i1 %more, label %step, label %done
-step:
-  %next = udiv i64 %a, 3
-  %mul_n = mul i64 %next, 3
-  %dig64 = sub i64 %a, %mul_n
-  %dig32 = trunc i64 %dig64 to i32
-  %xr = xor i64 %h64, %rev
-  %dh64 = call i64 @lml_mix_bits(i64 %xr)
-  %dh32 = trunc i64 %dh64 to i32
-  %pdig = call i32 @permutation_element(i32 %dig32, i32 3, i32 %dh32)
-  %pdig64 = zext i32 %pdig to i64
-  %rev0 = mul i64 %rev, 3
-  %rev1 = add i64 %rev0, %pdig64
-  %inv_m1 = fmul float %inv_m, 0x3FD5555560000000 ; 1/3
-  br label %loop
-done:
-  %rf = uitofp i64 %rev to float
-  %v = fmul float %inv_m, %rf
-  %over = fcmp ogt float %v, 0x3FEFFFFFE0000000
-  %res = select i1 %over, float 0x3FEFFFFFE0000000, float %v
-  ret float %res
-}
-
-define internal i64 @left_shift2(i64 %x0) nounwind memory(none) {
-entry:
-  %x = and i64 %x0, 4294967295
-  %s1 = shl i64 %x, 16
-  %x1 = xor i64 %x, %s1
-  %m1 = and i64 %x1, 281470681808895
-  %s2 = shl i64 %m1, 8
-  %x2 = xor i64 %m1, %s2
-  %m2 = and i64 %x2, 71777214294589695
-  %s3 = shl i64 %m2, 4
-  %x3 = xor i64 %m2, %s3
-  %m3 = and i64 %x3, 1085102592571150095
-  %s4 = shl i64 %m3, 2
-  %x4 = xor i64 %m3, %s4
-  %m4 = and i64 %x4, 3689348814741910323
-  %s5 = shl i64 %m4, 1
-  %x5 = xor i64 %m4, %s5
-  %res = and i64 %x5, 6148914691236517205
-  ret i64 %res
-}
-
-define internal i64 @encode_morton2(i32 %x, i32 %y) nounwind memory(none) {
-entry:
-  %x64 = zext i32 %x to i64
-  %y64 = zext i32 %y to i64
-  %lx = call i64 @left_shift2(i64 %x64)
-  %ly = call i64 @left_shift2(i64 %y64)
-  %ly1 = shl i64 %ly, 1
-  %res = or i64 %ly1, %lx
-  ret i64 %res
+  ; The first two dimensions are analytical, no direction table needed.
+  %v = call float @lml_sobol_sample(ptr null, i64 %index, i32 %dim, i32 %hash, i32 %mode)
+  ret float %v
 }
 
 define internal float @bluenoise_val(i32 %tex_idx, i32 %px, i32 %py) nounwind memory(read) {
 entry:
-  %t = urem i32 %tex_idx, 48
-  %x = and i32 %px, 127
-  %y = and i32 %py, 127
-  %t64 = zext i32 %t to i64
-  %x64 = zext i32 %x to i64
-  %y64 = zext i32 %y to i64
-  %tx0 = shl i64 %t64, 7
-  %tx1 = add i64 %tx0, %x64
-  %idx0 = shl i64 %tx1, 7
-  %idx = add i64 %idx0, %y64
-  %p = getelementptr i16, ptr @g_bluenoise_textures, i64 %idx
-  %v16 = load i16, ptr %p, align 2
+  ; Preserve pspec's [x][y] convention and single precision division.
+  %v16 = call i16 @lml_bluenoise_texel(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %py, i32 %px)
   %v32 = zext i16 %v16 to i32
   %vf = uitofp i32 %v32 to float
   %res = fdiv float %vf, 65535.0
@@ -1049,8 +801,8 @@ h_loop:
   br i1 %hm, label %h_step, label %h_done
 h_step:
   %hi64 = sext i32 %hi to i64
-  %hx = call float @radical_inverse_base(i64 2, i64 9223372036854775805, float 0.5, i64 %hi64)
-  %hy = call float @radical_inverse_base(i64 3, i64 6148914691236517202, float 0x3FD5555560000000, i64 %hi64)
+  %hx = call float @lml_radical_inverse_f32(i64 2, i64 9223372036854775805, float 0.5, i64 %hi64)
+  %hy = call float @lml_radical_inverse_f32(i64 3, i64 6148914691236517202, float 0x3FD5555560000000, i64 %hi64)
   %hb = shl i64 %hi64, 1
   %hb1 = add i64 %hb, 1
   %hxp = getelementptr float, ptr %out_pts, i64 %hb
@@ -1079,8 +831,8 @@ dp2_loop:
 dp2_step:
   %ds2 = call i64 @hash_3i32(i32 2, i32 %d2, i32 %pseed2)
   %ds2_32 = trunc i64 %ds2 to i32
-  %p2_0 = call i32 @permutation_element(i32 0, i32 2, i32 %ds2_32)
-  %p2_1 = call i32 @permutation_element(i32 1, i32 2, i32 %ds2_32)
+  %p2_0 = call i32 @lml_permutation_element(i32 0, i32 2, i32 %ds2_32)
+  %p2_1 = call i32 @lml_permutation_element(i32 1, i32 2, i32 %ds2_32)
   %p2_0s = trunc i32 %p2_0 to i16
   %p2_1s = trunc i32 %p2_1 to i16
   %d2_64 = sext i32 %d2 to i64
@@ -1099,9 +851,9 @@ dp3_loop:
 dp3_step:
   %ds3 = call i64 @hash_3i32(i32 3, i32 %d3, i32 %pseed3)
   %ds3_32 = trunc i64 %ds3 to i32
-  %p3_0 = call i32 @permutation_element(i32 0, i32 3, i32 %ds3_32)
-  %p3_1 = call i32 @permutation_element(i32 1, i32 3, i32 %ds3_32)
-  %p3_2 = call i32 @permutation_element(i32 2, i32 3, i32 %ds3_32)
+  %p3_0 = call i32 @lml_permutation_element(i32 0, i32 3, i32 %ds3_32)
+  %p3_1 = call i32 @lml_permutation_element(i32 1, i32 3, i32 %ds3_32)
+  %p3_2 = call i32 @lml_permutation_element(i32 2, i32 3, i32 %ds3_32)
   %p3_0s = trunc i32 %p3_0 to i16
   %p3_1s = trunc i32 %p3_1 to i16
   %p3_2s = trunc i32 %p3_2 to i16
@@ -1213,7 +965,7 @@ ho_loop:
 ho_step:
   %hoi64 = sext i32 %hoi to i64
   %hox = call float @sobol_sample_2d(i64 %hoi64, i32 0, i32 3, i32 %hr0)
-  %hoy = call float @owen_scrambled_ri_base3(i64 %hoi64, i32 %hr1)
+  %hoy = call float @lml_owen_base3_f32(i64 %hoi64, i32 %hr1)
   %hob = shl i64 %hoi64, 1
   %hob1 = add i64 %hob, 1
   %hoxp = getelementptr float, ptr %out_pts, i64 %hob
@@ -1275,7 +1027,7 @@ st_step:
   %sti64 = sext i32 %sti to i64
   %st_adv = shl i64 %sti64, 16
   call void @lml_rng_advance(ptr %rng, i64 %st_adv)
-  %strat = call i32 @permutation_element(i32 %sti, i32 %spp_s, i32 %st_h4_32)
+  %strat = call i32 @lml_permutation_element(i32 %sti, i32 %spp_s, i32 %st_h4_32)
   %sx_i = srem i32 %strat, %sqs
   %sy_i = sdiv i32 %strat, %sqs
   %dx = call float @lml_rng_uniform_f32(ptr %rng)
@@ -1374,7 +1126,7 @@ ps_loop:
   %psm = icmp slt i32 %psi, %npoints
   br i1 %psm, label %ps_step, label %ps_done
 ps_step:
-  %pidx = call i32 @permutation_element(i32 %psi, i32 %npoints, i32 %psh0)
+  %pidx = call i32 @lml_permutation_element(i32 %psi, i32 %npoints, i32 %psh0)
   %pidx64 = zext i32 %pidx to i64
   %psx = call float @sobol_sample_2d(i64 %pidx64, i32 0, i32 %rmode, i32 %psh0)
   %psy = call float @sobol_sample_2d(i64 %pidx64, i32 1, i32 %rmode, i32 %psh1)
@@ -1432,7 +1184,7 @@ zx_loop:
   br i1 %zxm, label %zx_body, label %zy_next
 
 zx_body:
-  %m0 = call i64 @encode_morton2(i32 %zx, i32 %zy)
+  %m0 = call i64 @lml_encode_morton2(i32 %zx, i32 %zy)
   %morton = shl i64 %m0, %l2spp64
   %zxf = sitofp i32 %zx to float
   %zyf = sitofp i32 %zy to float

@@ -18,7 +18,6 @@ declare float @llvm.floor.f32(float)
 declare float @llvm.roundeven.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @pbrt_clampf(float, float, float) memory(none)
-declare float @lml_lerpf(float, float, float) memory(none)
 declare float @lml_safe_sqrtf(float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -27,7 +26,6 @@ declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
-declare %struct.Vec2f @pbrt_sample_uniform_disk_polar(%struct.Vec2f) memory(none)
 declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f) memory(none)
 
@@ -35,48 +33,15 @@ declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f) memor
 ; Fast Zero-CRT Transcendentals (Branchless Cephes SinCos, Estrin Log)
 ; ============================================================================
 
-; Branchless f32 Cephes minimax sincos(x) with 3-term Cody-Waite range reduction (< 1 ULP).
+; Same angle reduction as the geometric samplers.
 ; Returns { sin(x), cos(x) }.
+declare { float, float } @lml_sampling_sincosf(float) nounwind
+
 define dso_local { float, float } @pbrt_fast_sincosf(float %x) alwaysinline nounwind memory(none) {
 entry:
-  %ax = call float @llvm.fabs.f32(float %x)
-  %in_rng = fcmp olt float %ax, 0x41D0000000000000 ; 2^30 (guards NaN/Inf/huge before fptosi)
-  %xs = select i1 %in_rng, float %x, float 0.0
-  %t4 = fmul contract nsz float %xs, 0x3FE45F3060000000 ; 2 / pi
-  %qf = call float @llvm.roundeven.f32(float %t4)
-  %qi = fptosi float %qf to i32
-  ; 3-term Cody-Waite reduction: r = xs - qf * (DP1 + DP2 + DP3)
-  %r0 = call contract nsz float @llvm.fmuladd.f32(float %qf, float 0xBFF9200000000000, float %xs)
-  %r1 = call contract nsz float @llvm.fmuladd.f32(float %qf, float 0xBF3FB40000000000, float %r0)
-  %r = call contract nsz float @llvm.fmuladd.f32(float %qf, float 0xBE74442D20000000, float %r1)
-  %r2 = fmul contract nsz float %r, %r
-  %r3 = fmul contract nsz float %r, %r2
-  %sp0 = call contract nsz float @llvm.fmuladd.f32(float %r2, float 0xBF29943F20000000, float 0x3F811073C0000000)
-  %sp1 = call contract nsz float @llvm.fmuladd.f32(float %r2, float %sp0, float 0xBFC5555460000000)
-  %sin_r = call contract nsz float @llvm.fmuladd.f32(float %r3, float %sp1, float %r)
-  %cp0 = call contract nsz float @llvm.fmuladd.f32(float %r2, float 0x3EF99EB9C0000000, float 0xBF56C0C340000000)
-  %cp1 = call contract nsz float @llvm.fmuladd.f32(float %r2, float %cp0, float 0x3FA55554A0000000)
-  %cp2 = call contract nsz float @llvm.fmuladd.f32(float %r2, float %cp1, float -0.5)
-  %cos_r = call contract nsz float @llvm.fmuladd.f32(float %r2, float %cp2, float 1.0)
-  %q = and i32 %qi, 3
-  %q_b0 = and i32 %q, 1
-  %swap = icmp ne i32 %q_b0, 0
-  %s_abs = select i1 %swap, float %cos_r, float %sin_r
-  %c_abs = select i1 %swap, float %sin_r, float %cos_r
-  %q_b1 = and i32 %q, 2
-  %s_neg = icmp ne i32 %q_b1, 0
-  %ns_abs = fneg contract nsz float %s_abs
-  %sp = select i1 %s_neg, float %ns_abs, float %s_abs
-  %qp1 = add i32 %q, 1
-  %qp1_b1 = and i32 %qp1, 2
-  %c_neg = icmp ne i32 %qp1_b1, 0
-  %nc_abs = fneg contract nsz float %c_abs
-  %cp = select i1 %c_neg, float %nc_abs, float %c_abs
-  %res0 = insertvalue { float, float } poison, float %sp, 0
-  %res1 = insertvalue { float, float } %res0, float %cp, 1
-  ret { float, float } %res1
+  %result = call { float, float } @lml_sampling_sincosf(float %x)
+  ret { float, float } %result
 }
-
 
 ; ============================================================================
 ; Reflect, Refract, FrDielectric, FrComplex

@@ -3613,69 +3613,7 @@ ret_idx:
 }
 
 ; Exact pbrt-v4 Kensler PermutationElement(i, l, p): bijection on [0, l)
-define internal i32 @permute_element(i32 %i_in, i32 %l, i32 %p) nounwind memory(none) {
-entry:
-  %le1 = icmp ule i32 %l, 1
-  br i1 %le1, label %ret0, label %prep
-ret0:
-  ret i32 0
-prep:
-  %i0 = urem i32 %i_in, %l
-  %w0 = sub i32 %l, 1
-  %w1s = lshr i32 %w0, 1
-  %w1 = or i32 %w0, %w1s
-  %w2s = lshr i32 %w1, 2
-  %w2 = or i32 %w1, %w2s
-  %w3s = lshr i32 %w2, 4
-  %w3 = or i32 %w2, %w3s
-  %w4s = lshr i32 %w3, 8
-  %w4 = or i32 %w3, %w4s
-  %w5s = lshr i32 %w4, 16
-  %w = or i32 %w4, %w5s
-  %p16 = lshr i32 %p, 16
-  %p8 = lshr i32 %p, 8
-  %p23 = lshr i32 %p, 23
-  %p27 = lshr i32 %p, 27
-  %m27 = or i32 %p27, 1
-  br label %walk
-walk:
-  %x0 = phi i32 [ %i0, %prep ], [ %x17, %walk ]
-  %x1 = xor i32 %x0, %p
-  %x2 = mul i32 %x1, -512718531 ; 0xe170893d
-  %x3 = xor i32 %x2, %p16
-  %xw3 = and i32 %x3, %w
-  %x3s = lshr i32 %xw3, 4
-  %x4 = xor i32 %x3, %x3s
-  %x5 = xor i32 %x4, %p8
-  %x6 = mul i32 %x5, 153742143 ; 0x0929eb3f
-  %x7 = xor i32 %x6, %p23
-  %xw7 = and i32 %x7, %w
-  %x7s = lshr i32 %xw7, 1
-  %x8 = xor i32 %x7, %x7s
-  %x9 = mul i32 %x8, %m27
-  %x10 = mul i32 %x9, 1765145193 ; 0x6935fa69
-  %xw10 = and i32 %x10, %w
-  %x10s = lshr i32 %xw10, 11
-  %x11 = xor i32 %x10, %x10s
-  %x12 = mul i32 %x11, 1960620803 ; 0x74dcb303
-  %xw12 = and i32 %x12, %w
-  %x12s = lshr i32 %xw12, 2
-  %x13 = xor i32 %x12, %x12s
-  %x14 = mul i32 %x13, -1638916925 ; 0x9e501cc3
-  %xw14 = and i32 %x14, %w
-  %x14s = lshr i32 %xw14, 2
-  %x15 = xor i32 %x14, %x14s
-  %x16 = mul i32 %x15, -933190689 ; 0xc860a3df
-  %xw16 = and i32 %x16, %w
-  %x16s = lshr i32 %xw16, 5
-  %x17 = xor i32 %xw16, %x16s
-  %oob = icmp uge i32 %x17, %l
-  br i1 %oob, label %walk, label %done
-done:
-  %sum = add i32 %x17, %p
-  %res = urem i32 %sum, %l
-  ret i32 %res
-}
+declare i32 @lml_permutation_element(i32, i32, i32) nounwind memory(none)
 
 define internal i32 @dim_seed(i32 %seed, i32 %dim, i32 %extra) nounwind memory(none) alwaysinline {
 entry:
@@ -3875,7 +3813,7 @@ k_strat:
   %ex_st0 = shl i32 %py_st, 16
   %ex_st = xor i32 %ex_st0, %px_st
   %h_st = call i32 @dim_seed(i32 %seed_st, i32 %dim, i32 %ex_st)
-  %stratum = call i32 @permute_element(i32 %sidx_st, i32 %spp_st, i32 %h_st)
+  %stratum = call i32 @lml_permutation_element(i32 %sidx_st, i32 %spp_st, i32 %h_st)
   %jit = call float @lml_rng_uniform_f32(ptr %f9)
   %sf = sitofp i32 %stratum to float
   %nf = sitofp i32 %spp_st to float
@@ -4004,7 +3942,7 @@ strat_2d:
   %ex_s20 = shl i32 %py_s2, 16
   %ex_s2 = xor i32 %ex_s20, %px_s2
   %h_s2 = call i32 @dim_seed(i32 %seed_s2, i32 %dim_s2, i32 %ex_s2)
-  %cell = call i32 @permute_element(i32 %sidx_s2, i32 %ncells, i32 %h_s2)
+  %cell = call i32 @lml_permutation_element(i32 %sidx_s2, i32 %ncells, i32 %h_s2)
   %sx_i = urem i32 %cell, %nx_2d
   %sy_i = udiv i32 %cell, %nx_2d
   %jx = call float @lml_rng_uniform_f32(ptr %f9)

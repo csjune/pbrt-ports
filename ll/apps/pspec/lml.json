@@ -13,7 +13,8 @@
   "dependencies": {
     "pbrt/runtime": "path:../../lib/runtime",
     "lml-ext/img": "github:lml-pkg/lml-ext@main#img",
-    "lml-ext/exr": "github:lml-pkg/lml-ext@main#exr"
+    "lml-ext/exr": "github:lml-pkg/lml-ext@main#exr",
+    "lml-ext/sampling": "github:lml-pkg/lml-ext@main#sampling"
   },
   "targets": {
     "linux": {

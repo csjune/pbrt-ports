@@ -9,10 +9,10 @@
     "pbrt/runtime": "path:runtime",
     "pbrt/math_core": "path:math",
     "pbrt/io": "path:io",
-    "lml/net": "github:lml-pkg/lml-std@main#net"
+    "lml/net": "github:lml-pkg/lml-std@main#net",
+    "lml-ext/sampling": "github:lml-pkg/lml-ext@main#sampling"
   },
   "sources": [
-    "data/primes_data.ll",
     "data/sobol_matrices.ll",
     "data/pmj02_tables.ll",
     "data/bluenoise_data.ll",

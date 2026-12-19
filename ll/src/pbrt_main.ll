@@ -1,6 +1,7 @@
 ; src/pbrt_main.ll -- `pbrt` CLI entrypoint (Zero-CRT pure LLVM IR).
 ; Full CLI: --nthreads, --spp, --outfile, --wavefront, --quiet, --stats,
-; --seed, --pixelbounds, --cropwindow, --help, --version, <scene.pbrt>.
+; --compact-meshes, --no-compact-meshes, --seed, --pixelbounds, --cropwindow,
+; --help, --version, <scene.pbrt>.
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
@@ -99,6 +100,7 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @f_spp = private unnamed_addr constant [6 x i8] c"--spp\00", align 1
 @f_out = private unnamed_addr constant [10 x i8] c"--outfile\00", align 1
 @f_compact = private unnamed_addr constant [17 x i8] c"--compact-meshes\00", align 1
+@f_no_compact = private unnamed_addr constant [20 x i8] c"--no-compact-meshes\00", align 1
 @f_wf = private unnamed_addr constant [12 x i8] c"--wavefront\00", align 1
 @f_quiet = private unnamed_addr constant [8 x i8] c"--quiet\00", align 1
 @f_stats = private unnamed_addr constant [8 x i8] c"--stats\00", align 1
@@ -112,7 +114,9 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @s_disp_title = private unnamed_addr constant [5 x i8] c"pbrt\00", align 1
 
 @s_banner = private unnamed_addr constant [43 x i8] c"pbrt version 4 (pbrt-ll zero-CRT LLVM IR)\0A\00", align 1
-@s_usage = private unnamed_addr constant [189 x i8] c"usage: pbrt [--nthreads <n>] [--spp <n>] [--wavefront] [--compact-meshes] [--outfile <file>] [--display-server <h:p>] [--format|--upgrade|--toply] [--quiet] [--stats] [--seed <n>] <scene>\0A\00", align 1
+@s_usage = private unnamed_addr constant [219 x i8] c"usage: pbrt [--nthreads <n>] [--spp <n>] [--wavefront] [--compact-meshes (default)|--no-compact-meshes] [--outfile <file>] [--display-server <h:p>] [--format|--upgrade|--toply] [--quiet] [--stats] [--seed <n>] <scene>\0A\00", align 1
+@s_compact_on = private unnamed_addr constant [28 x i8] c"Mesh compaction option: on\0A\00", align 1
+@s_compact_off = private unnamed_addr constant [29 x i8] c"Mesh compaction option: off\0A\00", align 1
 @s_err_parse = private unnamed_addr constant [33 x i8] c"pbrt: failed to read scene file\0A\00", align 1
 @s_err_args = private unnamed_addr constant [32 x i8] c"pbrt: invalid or missing flags\0A\00", align 1
 @s_err_film = private unnamed_addr constant [37 x i8] c"pbrt: failed to initialize film/bvh\0A\00", align 1
@@ -198,7 +202,7 @@ entry:
   %fmt_mode = alloca i32, align 4
   %compact = alloca i1, align 1
 
-  store i1 false, ptr %compact, align 1
+  store i1 true, ptr %compact, align 1
   store i64 0, ptr %n_req, align 8
   store i64 -1, ptr %spp_req, align 8
   store i64 -1, ptr %seed_req, align 8
@@ -337,10 +341,13 @@ c_wf:
   br i1 %bwf, label %p_wf, label %c_compact
 c_compact:
   %ec = call i32 @lml_str_eq(ptr %arg, ptr @f_compact)
-  %bc = icmp ne i32 %ec, 0
+  %enc = call i32 @lml_str_eq(ptr %arg, ptr @f_no_compact)
+  %either_compact = or i32 %ec, %enc
+  %bc = icmp ne i32 %either_compact, 0
   br i1 %bc, label %p_compact, label %c_qt
 p_compact:
-  store i1 true, ptr %compact, align 1
+  %enable_compact = icmp ne i32 %ec, 0
+  store i1 %enable_compact, ptr %compact, align 1
   %i_compact = add i32 %i, 1
   br label %arg_next
 p_wf:
@@ -778,6 +785,8 @@ finish_render:
   %do_st = icmp ne i32 %show_stats, 0
   br i1 %do_st, label %print_stats, label %cleanup_render
 print_stats:
+  %compact_msg = select i1 %drop_positions, ptr @s_compact_on, ptr @s_compact_off
+  call void @pbrt_out(ptr %compact_msg)
   %nm_p = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 10
   %nmat_p = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 16
   %nlt_p = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 19

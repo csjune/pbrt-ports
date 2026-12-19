@@ -110,7 +110,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>Opt-in <a href="#render-time-mesh-compaction"><code>--compact-meshes</code></a> on all four ports. Emitters and generic triangle references keep their positions.</td>
+      <td>Enabled by default in all four CPU render CLIs. Opt out with <a href="#render-time-mesh-compaction"><code>--no-compact-meshes</code></a>. Emitters and generic triangle references keep their positions.</td>
     </tr>
     <tr>
       <td rowspan="5"><strong>Shading &amp; Math</strong></td>
@@ -353,16 +353,18 @@ The combined SIMD + Full LTO build also matched on all five scenes. The isolated
 
 ### Render-time mesh compaction
 
-`--compact-meshes` is **off by default** in all four ports. After the CPU BVH is built, eligible meshes can release their indexed positions. Shading uses the exact FP32 vertices from the winning opaque or alpha-tested lane, not reconstructed edges or quantized bounds. Keep the same flag setting across ports when comparing them. The upstream `v4` reference is unchanged.
+Vertex Drop (`--compact-meshes`) is **on by default** in all four renderer CLIs. Use `--no-compact-meshes` to retain original positions. The last flag wins. `--stats` reports the selected option, not how many meshes qualified. Library defaults are unchanged.
+
+After the CPU BVH is built, eligible meshes can release their indexed positions. Shading uses the exact FP32 vertices from the winning opaque or alpha-tested lane, not reconstructed edges or quantized bounds. Keep the same flag setting across ports when comparing them. The upstream `v4` reference is unchanged.
 
 | Port | When positions can be released |
 |---|---|
-| [C#](cs/README.md#optional-render-time-mesh-compaction) | An FP32 MBVH8 batch with no area lights or generic triangle references gets a position-free view. The GC can reclaim the array once no other owner or cache refers to it. |
-| [v4o](v4o/README.md#optional-render-time-mesh-compaction) | A complete non-emissive triangle slab in a CPU MBVH8 without fallback triangle references releases its share of the position buffer. The last owner frees it. |
-| [C](c/README.md#optional-render-time-mesh-compaction) | A scene-owned mesh with no area light or generic triangle references can release its positions. |
-| [LL](ll/README.md#optional-render-time-mesh-compaction) | A finalized MBVH8 must have packed every triangle in that tree. Non-emissive meshes in the top level and each shared object prototype are considered separately. |
+| [C#](cs/README.md#render-time-mesh-compaction) | An FP32 MBVH8 batch with no area lights or generic triangle references gets a position-free view. The GC can reclaim the array once no other owner or cache refers to it. |
+| [v4o](v4o/README.md#render-time-mesh-compaction) | A complete non-emissive triangle slab in a CPU MBVH8 without fallback triangle references releases its share of the position buffer. The last owner frees it. |
+| [C](c/README.md#render-time-mesh-compaction) | A scene-owned mesh with no area light or generic triangle references can release its positions. |
+| [LL](ll/README.md#render-time-mesh-compaction) | A finalized MBVH8 must have packed every triangle in that tree. Non-emissive meshes in the top level and each shared object prototype are considered separately. |
 
-**Correctness check, not a benchmark.** With and without the option, decoded RGB matched bit for bit **within each port** and all channels were finite. The checks used 48×48 images, one worker and seed 31: the [opaque, alpha, emitter and instance scene](ll/tests/data/compact-meshes.pbrt) in CPU and wavefront modes, a mixed triangle/sphere scene with BVH and KdTree, and a 100-triangle scene spanning multiple blocks. C#, v4o and LL each ran all five pairs; C# FP64 also ran the first four as fallback checks. The test does not imply pixel equality between ports.
+**Correctness check, not a benchmark.** The [CLI regression check](tools/check_mesh_cli.py) verifies the default, both explicit settings and flag order on the same scene. With compaction enabled and disabled, decoded RGB matched bit for bit **within each port** and all channels were finite. The checks used 48×48 images, one worker and seed 31: the [opaque, alpha, emitter and instance scene](ll/tests/data/compact-meshes.pbrt) in CPU and wavefront modes, a mixed triangle/sphere scene with BVH and KdTree, and a 100-triangle scene spanning multiple blocks. C#, v4o and LL each ran all five pairs; C# FP64 also ran the first four as fallback checks. The test does not imply pixel equality between ports.
 
 ### C mesh compaction
 

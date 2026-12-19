@@ -111,14 +111,17 @@ class BenchTest(unittest.TestCase):
 
     @patch.object(guard, 'p_core_cpus', return_value={0, 1, 4, 5})
     @patch.object(bench, 'execute')
-    def test_only_p_cores_in_default_and_compact_runs(self, execute, cores):
-        for extra in ([], ['--compact-meshes']):
+    def test_p_cores_and_mesh_flags_in_all_modes(self, execute, cores):
+        on, off = '--compact-meshes', '--no-compact-meshes'
+        for extra, expected in (([], on), ([on], on), ([off], off), ([off, on], on), ([on, off], off)):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 bench.main([*self.argv, *extra])
             plan = json.loads(out.getvalue())
             self.assertEqual(plan['cpus'], [0, 1, 4, 5])
-            for cmd in plan['commands'].values():
+            for port, cmd in plan['commands'].items():
                 self.assertEqual(cmd[cmd.index('--nthreads') + 1], '4')
+                flags = [arg for arg in cmd if arg in (on, off)]
+                self.assertEqual(flags, [] if port == 'v4' else [expected])
         for ids in ('0,2', '2', '1,1', '-1'):
             with self.subTest(ids=ids), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 bench.main([*self.argv, '--cpus', ids, '--execute'])

@@ -37,7 +37,8 @@ static void pbrt_usage(const char *msg) {
         "  --seed <n>                    Set RNG seed (Default: 0).\n"
         "  --spp <n>                     Override pixel sample count.\n"
         "  --stats                       Print rendering statistics after completion.\n"
-        "  --compact-meshes              Release redundant packed triangle positions.\n"
+        "  --compact-meshes              Release redundant CPU mesh positions (default).\n"
+        "  --no-compact-meshes           Keep original mesh positions.\n"
         "  --wavefront                   Use CPU Tiled Wavefront volumetric path integrator.\n"
         "\n"
         "Reformatting options:\n"
@@ -170,6 +171,7 @@ static void dispatch_integrator(PbrtScene *scene, const PbrtSceneOptions *opts,
 
 int c_main(int argc, char **argv) {
     PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.compact_meshes = true;  /* Render CLI only; library callers may need indexed positions. */
     bool do_format = false;
     bool do_upgrade = false;
     bool do_toply = false;
@@ -272,6 +274,8 @@ int c_main(int argc, char **argv) {
             print_stats = true;
         } else if (match_flag(arg, "compact-meshes", &eq)) {
             opts.compact_meshes = true;
+        } else if (match_flag(arg, "no-compact-meshes", &eq)) {
+            opts.compact_meshes = false;
         } else if (match_flag(arg, "wavefront", &eq)) {
             opts.use_wavefront = true;
         } else if (match_flag(arg, "format", &eq)) {
@@ -452,6 +456,7 @@ int c_main(int argc, char **argv) {
         c_printf("Rendering finished in %.3fs (write %.3fs, total %.3fs, peak RSS %.1f MB) -> %s\n",
                  stats.render_time_sec, t_write_elapsed, t_total, sys_peak_rss_mb(), out_path);
         if (print_stats) {
+            c_printf("Mesh compaction option: %s\n", opts.compact_meshes ? "on" : "off");
             c_printf("  total_rays=%lld samples=%lld\n",
                      (long long)stats.total_rays, (long long)stats.samples_completed);
         }

@@ -64,11 +64,12 @@ done
 python3 apps/plytool/test_displace.py
 ```
 
-## Optional render-time mesh compaction
+## Render-time mesh compaction
 
-`--compact-meshes` is off by default. After scene finalization it releases
-non-emissive mesh positions only in MBVH8 trees that packed **all** their
-triangles. The top level and each shared object prototype qualify separately.
+The renderer CLI enables `--compact-meshes` by default. Use
+`--no-compact-meshes` to keep original positions. After scene finalization,
+the CLI releases non-emissive mesh positions only in MBVH8 trees that packed
+**all** their triangles. The top level and each shared object prototype qualify separately.
 Shading reads the winning opaque or alpha-tested lane's original FP32 vertices;
 indices, normals and UVs remain available. Generic triangle leaves, binary
 BVHs and KdTrees retain their indexed positions.

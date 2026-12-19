@@ -146,7 +146,8 @@ Core OS, filesystem, math, compression, threading and TCP primitives come direct
 ### Render-only triangle positions
 
 `pbrt_scene_compact_meshes` is an optional, idempotent transition **after**
-`pbrt_scene_finalize` and **before** starting workers. In a finalized scene's
+`pbrt_scene_finalize` and **before** starting workers. The CLI calls it by
+default unless `--no-compact-meshes` is set. In a finalized scene's
 `PbrtTriMesh` (not the interchange `PbrtTriMeshData` above), field 2 may then be
 null for a non-emitter. `MBVH8Pack.cap_flags` bit 3 certifies that every mesh
 triangle in this tree has a packed lane. The winning lane supplies positions

@@ -78,14 +78,17 @@ ninja -C v4o/build-pgo-use pbrt imgtool pbrt_test
 ctest --test-dir v4o/build-pgo-use -R pbrt_unit_test --output-on-failure
 ```
 
-## Optional render-time mesh compaction
+## Render-time mesh compaction
 
-Use `--compact-meshes` to release redundant indexed positions after CPU MBVH8
-construction. Only complete, non-emissive triangle slabs in BVHs without
+The renderer CLI enables `--compact-meshes` by default. Use
+`--no-compact-meshes` to keep original positions. For library callers,
+`PBRTOptions::compactMeshes` still defaults to `false`.
+
+Only complete, non-emissive CPU MBVH8 triangle slabs without
 fallback triangle references qualify. Shading reads the same FP32 positions
 from the winning opaque or alpha-tested lane. Shared buffers stay live until
-the last owner releases them. The option is off by default; GPU, scalar and
-double-precision builds retain indexed positions.
+the last owner releases them. GPU, scalar and double-precision paths retain
+indexed positions.
 
 ## Benchmarks
 

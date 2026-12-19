@@ -41,7 +41,8 @@ Rendering options:
                                 and come from error message text.)
   --disable-image-textures      Always return the average value of image textures.
   --disable-pixel-jitter        Always sample pixels at their centers.
-  --compact-meshes              Drop redundant CPU BVH triangle positions.
+  --compact-meshes              Release redundant CPU mesh positions (default).
+  --no-compact-meshes           Keep original mesh positions.
   --disable-texture-filtering   Point-sample all textures.
   --disable-wavelength-jitter   Always sample the same %d wavelengths of light.
   --displacement-edge-scale <s> Scale target triangle edge length by given value.
@@ -109,6 +110,7 @@ int main(int argc, char *argv[]) {
 
     // Declare variables for parsed command line
     PBRTOptions options;
+    options.compactMeshes = true;
     std::vector<std::string> filenames;
     std::string logLevel = "error";
     std::string renderCoordSys = "cameraworld";
@@ -127,7 +129,10 @@ int main(int argc, char *argv[]) {
         };
 
         std::string cropWindow, pixelBounds, pixel, pixelMaterial;
-        if (ParseArg(&iter, args.end(), "cropwindow", &cropWindow, onError)) {
+        bool noCompactMeshes = false;
+        if (ParseArg(&iter, args.end(), "no-compact-meshes", &noCompactMeshes, onError)) {
+            options.compactMeshes = !noCompactMeshes;
+        } else if (ParseArg(&iter, args.end(), "cropwindow", &cropWindow, onError)) {
             std::vector<Float> c = SplitStringToFloats(cropWindow, ',');
             if (c.size() != 4) {
                 usage("Didn't find four values after --cropwindow");
@@ -289,6 +294,8 @@ int main(int argc, char *argv[]) {
         else
             RenderCPU(scene);
 
+        if (Options->printStatistics)
+            printf("Mesh compaction option: %s\n", Options->compactMeshes ? "on" : "off");
         LOG_VERBOSE("Memory used after post-render cleanup: %s", GetCurrentRSS());
         // Clean up after rendering the scene
         CleanupPBRT();

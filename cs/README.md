@@ -26,9 +26,13 @@ dotnet build Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
 dotnet test Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
 ```
 
-## Optional render-time mesh compaction
+## Render-time mesh compaction
 
-`--compact-meshes` is off by default. In the FP32 AVX2/FMA scene builder,
+The renderer CLI enables `--compact-meshes` by default. Use
+`--no-compact-meshes` to keep original positions. For library callers,
+`PBRTOptions.compactMeshes` still defaults to `false`.
+
+In the FP32 AVX2/FMA scene builder,
 the CPU MBVH8 keeps a position-free view of each eligible triangle batch and
 reads the exact three vertices from the winning opaque or alpha-tested lane.
 Area-light and mixed-leaf batches keep their positions. The original mesh is

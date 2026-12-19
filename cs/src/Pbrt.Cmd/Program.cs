@@ -29,7 +29,8 @@ Rendering options:
                                 and come from error message text.)
   --disable-image-textures      Always return the average value of image textures.
   --disable-pixel-jitter        Always sample pixels at their centers.
-  --compact-meshes              Drop redundant CPU BVH triangle positions.
+  --compact-meshes              Release redundant CPU mesh positions (default).
+  --no-compact-meshes           Keep original mesh positions.
   --disable-texture-filtering   Point-sample all textures.
   --disable-wavelength-jitter   Always sample the same {NSpectrumSamples} wavelengths of light.
   --displacement-edge-scale <s> Scale target triangle edge length by given value.
@@ -118,7 +119,7 @@ Reformatting options:
         List<string> args = GetCommandLineArguments(argv);
 
         // Declare variables for parsed command line
-        PBRTOptions options = new();
+        PBRTOptions options = new() { compactMeshes = true };
         List<string> filenames = [];
         string logLevel = "error";
         string renderCoordSys = "cameraworld";
@@ -140,7 +141,10 @@ Reformatting options:
             }
 
             string cropWindow = "", pixelBounds = "", pixel = "", pixelMaterial = "";
-            if (ParseArg(args, ref iter, "cropwindow", ref cropWindow, onError))
+            bool noCompactMeshes = false;
+            if (ParseArg(args, ref iter, "no-compact-meshes", ref noCompactMeshes, onError))
+                options.compactMeshes = !noCompactMeshes;
+            else if (ParseArg(args, ref iter, "cropwindow", ref cropWindow, onError))
             {
                 List<Float> c = SplitStringToFloats(cropWindow, ',');
                 if (c.Count != 4)
@@ -293,6 +297,8 @@ Reformatting options:
             else
                 RenderCPU(scene);
 
+            if (Options.printStatistics)
+                Console.WriteLine($"Mesh compaction option: {(Options.compactMeshes ? "on" : "off")}");
             LOG_VERBOSE($"Memory used after post-render cleanup: {GetCurrentRSS()}");
 
             bool fastExit = options.logFile.Length == 0 && !options.logUtilization &&

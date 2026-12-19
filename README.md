@@ -12,6 +12,8 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 
+The four ports enable [Vertex Drop](OPTIMIZATIONS.md#render-time-mesh-compaction) by default for eligible CPU meshes. Use `--no-compact-meshes` to retain original positions or `--compact-meshes` to enable it explicitly. Neither flag applies to upstream `v4`.
+
 ## Quick Build & Test
 
 ### C# (.NET 11)
@@ -51,7 +53,7 @@ lml build
 
 Revision `90b7a5d`, upstream `5345b61`, [pbrt-v4-scenes at `30cf4a0`](https://github.com/mmp/pbrt-v4-scenes/tree/30cf4a0). Linux x86-64, i9-12900K, `performance` mode, 16 CPU threads. Each scene/engine pair had a 1-spp warmup followed by three runs at the listed spp (285 timed renders). The results include the bilinear PLY and linear-light mipmap fixes.
 
-For changes **after** this baseline, see the [LL accuracy recheck](#ll-accuracy-recheck) and [targeted optimization comparisons](OPTIMIZATIONS.md#follow-up-experiments). C and v4o used ThinLTO for these measurements, not the current Full LTO default. The original timing tables do not include the later accuracy fixes, faster LL texture setup, C SIMD exponential, optional mesh compaction or native profile-guided builds.
+For changes **after** this baseline, see the [LL accuracy recheck](#ll-accuracy-recheck) and [targeted optimization comparisons](OPTIMIZATIONS.md#follow-up-experiments). C and v4o used ThinLTO for these measurements, not the current Full LTO default. The original timing tables do not include the later accuracy fixes, faster LL texture setup, C SIMD exponential, mesh compaction or native profile-guided builds.
 
 The [guarded runner](tools/README.md#guarded-five-way-benchmark) plans the same 19 inputs with a stricter protocol for future measurements. It does not reproduce the original three-run procedure. The original measurements did not continuously monitor host contention or thermal throttling; small timing differences need independent confirmation.
 

@@ -118,10 +118,12 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
 ```
 
 - Add `--execute` **only on an otherwise idle machine**. No builds, training
-  or BOLT rewriting are performed. To compare compaction, repeat with
-  `--compact-meshes` and a new output directory. That flag applies to all four
-  ports but never to the upstream reference. No native PGO or BOLT is selected
+  or BOLT rewriting are performed. No native PGO or BOLT is selected
   implicitly. The .NET runtime's Dynamic PGO remains a separate mechanism.
+- Vertex Drop is **on by default**. The runner passes `--compact-meshes` to
+  all four ports, never to upstream `v4`. For the other condition, pass
+  `--no-compact-meshes` and use a new output directory. Both modes are explicit
+  in the recorded commands; use matching binaries and flags when resuming.
 - Requires Linux, Python 3.11+, `pidfd_open`, `powerprofilesctl`, readable
   `/proc`, CPU temperature, frequency and hardware throttle counters in
   `/sys`. This targets the Intel benchmark host. Missing telemetry or failure

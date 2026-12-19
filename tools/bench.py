@@ -131,8 +131,8 @@ def commands(args):
         binaries['cs'].insert(0, shutil.which('dotnet') or 'dotnet')
     for port, command in binaries.items():
         command.extend(['--quiet', '--nthreads', str(len(args.cpus)), '--seed', '0'])
-        if args.compact_meshes and port != 'v4':
-            command.append('--compact-meshes')
+        if port != 'v4':
+            command.append('--compact-meshes' if args.compact_meshes else '--no-compact-meshes')
     return binaries
 
 
@@ -315,7 +315,8 @@ def main(argv=None):
     parser.add_argument('--out', type=Path, required=True, help='new results directory')
     parser.add_argument('--cpus', help='comma-separated subset of available P-core CPU IDs (default: all P-cores)')
     parser.add_argument('--runs', type=int, default=5)
-    parser.add_argument('--compact-meshes', action='store_true', help='all ports except upstream v4')
+    parser.add_argument('--compact-meshes', action=argparse.BooleanOptionalAction, default=True,
+                        help='compact eligible CPU meshes in all ports except upstream v4 (default: on)')
     parser.add_argument('--resume', action='store_true', help='continue after the last accepted render')
     parser.add_argument('--step', nargs='?', type=int, const=10, metavar='MINUTES',
                         help='finish at most the current round; soft time budget (default 10 minutes)')

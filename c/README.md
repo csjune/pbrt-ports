@@ -59,17 +59,18 @@ make BUILD=build/thin LTO=thin -j build/thin/pbrt build/thin/c_test
 
 Changing LTO mode rebuilds the C objects. For other flag or toolchain changes, use a separate build directory. See [optional LLVM profile builds](../tools/README.md) for instrumentation, profile reuse and BOLT inputs.
 
-## Optional render-time mesh compaction
+## Render-time mesh compaction
 
-`pbrt --compact-meshes scene.pbrt` releases the indexed position array of a
-scene-owned triangle mesh after its BVH is built. Shading reads the same three
-FP32 vertices from the winning opaque or alpha-tested triangle lane. Normals,
+The renderer CLI enables `--compact-meshes` by default. Use
+`--no-compact-meshes` to keep original positions. After BVH construction, eligible
+scene-owned triangle meshes can release their indexed positions. Shading reads
+the same three FP32 vertices from the winning opaque or alpha-tested lane. Normals,
 UVs, tangents and indices stay indexed. Meshes referenced by area lights or
 generic leaves keep their positions. This can lower **resident memory during
 rendering**, not necessarily the peak during BVH construction.
 
-The option is off by default. Set `PbrtSceneOptions.compact_meshes` only for
-render-only scenes: `tri_meshes[i]->p` can be null, so direct indexed mesh
+The C API still defaults to retaining positions. Set
+`PbrtSceneOptions.compact_meshes` only for render-only scenes: `tri_meshes[i]->p` can be null, so direct indexed mesh
 queries are no longer valid. Standalone BVH builds never free caller data.
 
 ## Verification & Parity

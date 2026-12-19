@@ -499,27 +499,33 @@ static void test_media_interface_infinite_dispersive(void) {
 
     Bounds2i full = scene.film.pixel_bounds;
 
-    PbrtRenderStats st_bdpt = {};
-    pbrt_integrate_bdpt(&scene, &opts, &st_bdpt);
-    FilmStats f_bdpt = compute_film_stats(&scene.film, full, st_bdpt.splat_scale);
-
-    pbrt_film_reset(&scene.film);
+    /* A single short chain ensemble can miss or overrepresent the BK7
+     * caustic. Compare the mean over the same fixed seeds in both estimators;
+     * keep the per-run sample budget and check every film independently. */
+    constexpr i32 n_seeds = 8;
+    f64 bdpt_sum = 0, mlt_sum = 0;
     scene.integrator.bootstrap_samples   = 20000;
     scene.integrator.chains              = 128;
     scene.integrator.mutations_per_pixel = 32;
-    PbrtRenderStats st_mlt = {};
-    pbrt_integrate_mlt(&scene, &opts, &st_mlt);
-    FilmStats f_mlt = compute_film_stats(&scene.film, full, st_mlt.splat_scale);
-
-    f64 d = rel_diff(f_bdpt.mean_rgb, f_mlt.mean_rgb);
-    c_printf("    Media+Env+BK7: BDPT=%.4f (rays=%lld) MLT=%.4f (rays=%lld) diff=%.2f%%\n",
-             f_bdpt.mean_rgb, (long long)st_bdpt.total_rays,
-             f_mlt.mean_rgb, (long long)st_mlt.total_rays, d * 100.0);
-
-    EXPECT_EQ_I64(f_bdpt.bad_count, 0);
-    EXPECT_EQ_I64(f_mlt.bad_count, 0);
-    EXPECT_TRUE(f_bdpt.mean_rgb > 0.1);
-    EXPECT_TRUE(f_mlt.mean_rgb > 0.1);
+    for (i32 seed = 0; seed < n_seeds; ++seed) {
+        opts.seed = seed;
+        PbrtRenderStats st_bdpt = {}, st_mlt = {};
+        pbrt_film_reset(&scene.film);
+        pbrt_integrate_bdpt(&scene, &opts, &st_bdpt);
+        FilmStats bdpt = compute_film_stats(&scene.film, full, st_bdpt.splat_scale);
+        pbrt_film_reset(&scene.film);
+        pbrt_integrate_mlt(&scene, &opts, &st_mlt);
+        FilmStats mlt = compute_film_stats(&scene.film, full, st_mlt.splat_scale);
+        EXPECT_EQ_I64(bdpt.bad_count, 0);
+        EXPECT_EQ_I64(mlt.bad_count, 0);
+        EXPECT_TRUE(bdpt.mean_rgb > 0.1);
+        EXPECT_TRUE(mlt.mean_rgb > 0.1);
+        bdpt_sum += bdpt.mean_rgb;
+        mlt_sum += mlt.mean_rgb;
+    }
+    f64 d = rel_diff(bdpt_sum / n_seeds, mlt_sum / n_seeds);
+    c_printf("    Media+Env+BK7 (%d seeds): BDPT=%.4f MLT=%.4f diff=%.2f%%\n",
+             n_seeds, bdpt_sum / n_seeds, mlt_sum / n_seeds, d * 100.0);
     EXPECT_TRUE(d < 0.04);
 
     pbrt_scene_destroy(&scene);

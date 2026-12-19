@@ -340,6 +340,21 @@ static void test_analytic_shapes_and_blp(void) {
         EXPECT_TRUE(!pbrt_sphere_intersect(&sph, r, PBRT_INF, alpha_const_eval, alpha_vals, 0, 0.5f, &si, &th));
         EXPECT_TRUE(pbrt_sphere_intersect(&sph, r, PBRT_INF, alpha_const_eval, alpha_vals, 1, 0.5f, &si, &th));
 
+        /* v4 rejects a root straddling tMax and an uncertain discriminant
+         * even when a point-valued double solve would report a hit. */
+        PbrtSphere unit = pbrt_sphere_make(xf_identity(), false, 1.0f, -1.0f, 1.0f, 360.0f);
+        Ray edge = ray_make(vec3(0.0f, 0.0f, -3.0f), vec3(0.0f, 0.0f, 1.0f), 0.0f, -1);
+        EXPECT_TRUE(!pbrt_sphere_intersect_p(&unit, edge, 2.0f, nullptr, nullptr, -1, 0.0f));
+        EXPECT_TRUE(!pbrt_sphere_intersect_p(&unit, edge, 2.0f, alpha_const_eval, alpha_vals, 1, 0.0f));
+        EXPECT_TRUE(!pbrt_sphere_intersect_interface(&unit, edge, 2.0f, nullptr, nullptr));
+        EXPECT_TRUE(pbrt_sphere_intersect(&unit, edge, 2.001f, nullptr, nullptr, -1, 0.0f, &si, &th));
+        EXPECT_NEAR_F32(th, 2.0f, 1e-6f);
+        edge.o.x = pbrt_next_float_down(1.0f);
+        EXPECT_TRUE(!pbrt_sphere_intersect_p(&unit, edge, 10.0f, nullptr, nullptr, -1, 0.0f));
+        edge.o.x = 0.5f;
+        EXPECT_TRUE(pbrt_sphere_intersect_interface(&unit, edge, 10.0f, nullptr, &th));
+        EXPECT_NEAR_F32(th, 0x1.112614p+1f, 1e-6f);
+
         /* SampleFromCtx / PDFFromCtx consistency & solid-angle integral */
         PbrtShapeSampleContext ctx = {};
         ctx.p = vec3(1.0f, -2.0f, -3.0f); /* distance d = 6, radius r = 1.5 */

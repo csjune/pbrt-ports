@@ -1548,7 +1548,10 @@ f32 pbrt_sphere_area(const PbrtSphere *s) {
     return s->phi_max * s->radius * (s->z_max - s->z_min);
 }
 
-static i32 sphere_basic_intersect_all_iv(const PbrtSphere *s, Ray r, f32 t_max, QuadricHit out[2]) {
+/* Same interval and tMax tests for ordinary rays, alpha and medium boundaries.
+ * Only the alpha path needs to retain a second accepted intersection. */
+static i32 sphere_basic_intersect(const PbrtSphere *s, Ray r, f32 t_max, bool both,
+                                  QuadricHit out[2]) {
     if (!(t_max > 0.0f)) return 0;
     Vec3iv oi = xf_inv_point_iv(&s->render_from_obj, r.o);
     Vec3iv di = xf_inv_vec_iv(&s->render_from_obj, r.d);
@@ -1567,8 +1570,8 @@ static i32 sphere_basic_intersect_all_iv(const PbrtSphere *s, Ray r, f32 t_max, 
     PbrtInterval vy = iv_sub(oi.y, iv_mul(f, di.y));
     PbrtInterval vz = iv_sub(oi.z, iv_mul(f, di.z));
     PbrtInterval len = iv_sqrt(iv_add(iv_add(iv_sqr(vx), iv_sqr(vy)), iv_sqr(vz)));
-    PbrtInterval discrim = iv_mul(iv_scale(4.0f, a),
-                                  iv_mul(iv_add(rad_iv, len), iv_sub(rad_iv, len)));
+    PbrtInterval discrim = iv_mul(iv_mul(iv_scale(4.0f, a), iv_add(rad_iv, len)),
+                                  iv_sub(rad_iv, len));
     if (!(discrim.lo >= 0.0f)) return 0;
 
     PbrtInterval root_disc = iv_sqrt(discrim);
@@ -1576,7 +1579,7 @@ static i32 sphere_basic_intersect_all_iv(const PbrtSphere *s, Ray r, f32 t_max, 
                    ? iv_scale(-0.5f, iv_sub(b, root_disc))
                    : iv_scale(-0.5f, iv_add(b, root_disc));
     PbrtInterval t0 = iv_div(q, a);
-    PbrtInterval t1 = (q.lo <= 0.0f && q.hi >= 0.0f) ? t0 : iv_div(c, q);
+    PbrtInterval t1 = iv_div(c, q);
     if (t0.lo > t1.lo) { PbrtInterval tmp = t0; t0 = t1; t1 = tmp; }
 
     if (t0.hi > t_max || t1.lo <= 0.0f) return 0;
@@ -1585,7 +1588,7 @@ static i32 sphere_basic_intersect_all_iv(const PbrtSphere *s, Ray r, f32 t_max, 
     Vec3f d_mid = vec3(iv_mid(di.x), iv_mid(di.y), iv_mid(di.z));
     PbrtInterval cands[2] = { t0, t1 };
     i32 n_out = 0;
-    for (i32 k = 0; k < 2; ++k) {
+    for (i32 k = 0; k < 2 && (both || !n_out); ++k) {
         if (k == 1 && cands[1].lo == cands[0].lo && cands[1].hi == cands[0].hi)
             break;
         if (!(cands[k].lo > 0.0f) || !(cands[k].hi <= t_max)) continue;
@@ -1608,167 +1611,6 @@ static i32 sphere_basic_intersect_all_iv(const PbrtSphere *s, Ray r, f32 t_max, 
         out[n_out++] = (QuadricHit){ th, ph, phi };
     }
     return n_out;
-}
-
-/* Fast f64 guarded sphere intersection (matching v4o Sphere::BasicIntersect):
- * avoids expensive f32 Interval arithmetic except on rare grazing/near-boundary hits,
- * and skips atan2 completely for full spheres. */
-static bool sphere_basic_intersect_fast(const PbrtSphere *s, Ray r, f32 t_max, QuadricHit *out) {
-    if (!(t_max > 0.0f)) return false;
-    const Mat4 *mi = &s->render_from_obj.m_inv;
-    if (PBRT_UNLIKELY(mi->m[3][0] != 0.0f || mi->m[3][1] != 0.0f ||
-                      mi->m[3][2] != 0.0f || mi->m[3][3] != 1.0f)) {
-        QuadricHit hits[2];
-        if (sphere_basic_intersect_all_iv(s, r, t_max, hits) > 0) {
-            *out = hits[0];
-            return true;
-        }
-        return false;
-    }
-
-    f64 rx = (f64)r.o.x, ry = (f64)r.o.y, rz = (f64)r.o.z;
-    f64 rdx = (f64)r.d.x, rdy = (f64)r.d.y, rdz = (f64)r.d.z;
-    f64 ox, oy, oz, dx, dy, dz;
-    if (s->is_identity) {
-        ox = rx; oy = ry; oz = rz;
-        dx = rdx; dy = rdy; dz = rdz;
-    } else if (s->is_translate_only) {
-        ox = rx + (f64)mi->m[0][3];
-        oy = ry + (f64)mi->m[1][3];
-        oz = rz + (f64)mi->m[2][3];
-        dx = rdx; dy = rdy; dz = rdz;
-    } else {
-        ox = (f64)mi->m[0][0] * rx + (f64)mi->m[0][1] * ry + (f64)mi->m[0][2] * rz + (f64)mi->m[0][3];
-        oy = (f64)mi->m[1][0] * rx + (f64)mi->m[1][1] * ry + (f64)mi->m[1][2] * rz + (f64)mi->m[1][3];
-        oz = (f64)mi->m[2][0] * rx + (f64)mi->m[2][1] * ry + (f64)mi->m[2][2] * rz + (f64)mi->m[2][3];
-        dx = (f64)mi->m[0][0] * rdx + (f64)mi->m[0][1] * rdy + (f64)mi->m[0][2] * rdz;
-        dy = (f64)mi->m[1][0] * rdx + (f64)mi->m[1][1] * rdy + (f64)mi->m[1][2] * rdz;
-        dz = (f64)mi->m[2][0] * rdx + (f64)mi->m[2][1] * rdy + (f64)mi->m[2][2] * rdz;
-    }
-
-    f64 a = dx * dx + dy * dy + dz * dz;
-    if (!(a > 0.0)) return false;
-    f64 half_b = ox * dx + oy * dy + oz * dz;
-    f64 o2 = ox * ox + oy * oy + oz * oz;
-    f64 rad = (f64)s->radius;
-    f64 rad2 = rad * rad;
-
-    if (o2 > 4.0 * rad2 && half_b >= 0.0)
-        return false;
-
-    f64 inv_a = 1.0 / a;
-    f64 t_mid = -half_b * inv_a;
-    f64 vx = ox + t_mid * dx;
-    f64 vy = oy + t_mid * dy;
-    f64 vz = oz + t_mid * dz;
-    f64 discrim = rad2 - (vx * vx + vy * vy + vz * vz);
-    if (discrim < 0.0)
-        return false;
-
-    f64 root_disc = c_sqrt(a * discrim);
-    f64 t0, t1;
-    if (o2 > 4.0 * rad2) {
-        f64 dt = root_disc * inv_a;
-        t0 = t_mid - dt;
-        t1 = t_mid + dt;
-    } else {
-        f64 c = o2 - rad2;
-        f64 q = (half_b < 0.0) ? -(half_b - root_disc) : -(half_b + root_disc);
-        if (q == 0.0) return false;
-        t0 = q * inv_a;
-        t1 = c / q;
-        if (t0 > t1) { f64 tmp = t0; t0 = t1; t1 = tmp; }
-    }
-
-    f64 dt_max = (f64)t_max;
-    if (!(t0 <= dt_max) || !(t1 > 0.0))
-        return false;
-
-    /* Conservative self-intersection / grazing guard -> exact Interval fallback (division-free!) */
-    if (!s->is_identity) {
-        f64 g3 = (f64)pbrt_gamma(3);
-        f64 err_o, err_d;
-        if (s->is_translate_only) {
-            err_o = g3 * (c_fabs(rx) + c_fabs((f64)mi->m[0][3]) +
-                          c_fabs(ry) + c_fabs((f64)mi->m[1][3]) +
-                          c_fabs(rz) + c_fabs((f64)mi->m[2][3]));
-            err_d = 0.0;
-        } else {
-            err_o = g3 * (c_fabs((f64)mi->m[0][0] * rx) + c_fabs((f64)mi->m[0][1] * ry) +
-                          c_fabs((f64)mi->m[0][2] * rz) + c_fabs((f64)mi->m[0][3]) +
-                          c_fabs((f64)mi->m[1][0] * rx) + c_fabs((f64)mi->m[1][1] * ry) +
-                          c_fabs((f64)mi->m[1][2] * rz) + c_fabs((f64)mi->m[1][3]) +
-                          c_fabs((f64)mi->m[2][0] * rx) + c_fabs((f64)mi->m[2][1] * ry) +
-                          c_fabs((f64)mi->m[2][2] * rz) + c_fabs((f64)mi->m[2][3]));
-            err_d = g3 * (c_fabs((f64)mi->m[0][0] * rdx) + c_fabs((f64)mi->m[0][1] * rdy) +
-                          c_fabs((f64)mi->m[0][2] * rdz) +
-                          c_fabs((f64)mi->m[1][0] * rdx) + c_fabs((f64)mi->m[1][1] * rdy) +
-                          c_fabs((f64)mi->m[1][2] * rdz) +
-                          c_fabs((f64)mi->m[2][0] * rdx) + c_fabs((f64)mi->m[2][1] * rdy) +
-                          c_fabs((f64)mi->m[2][2] * rdz));
-        }
-        f64 rhs   = 4.0 * c_fabs(rad);
-        f64 err_v = err_o + c_fabs(t_mid) * err_d;
-        f64 e0    = rhs * (err_o + c_fabs(t0) * err_d);
-        f64 e1    = rhs * (err_o + c_fabs(t1) * err_d);
-        if (PBRT_UNLIKELY(discrim <= rhs * err_v ||
-                          (t0 > 0.0 && t0 * root_disc <= e0) ||
-                          t1 * root_disc <= e1 ||
-                          (c_isfinite(dt_max) && (c_fabs(t0 - dt_max) * root_disc <= e0 ||
-                                                  c_fabs(t1 - dt_max) * root_disc <= e1)))) {
-            QuadricHit hits[2];
-            if (sphere_basic_intersect_all_iv(s, r, t_max, hits) > 0) {
-                *out = hits[0];
-                return true;
-            }
-            return false;
-        }
-    } else if (PBRT_UNLIKELY(discrim <= 0.0)) {
-        QuadricHit hits[2];
-        if (sphere_basic_intersect_all_iv(s, r, t_max, hits) > 0) {
-            *out = hits[0];
-            return true;
-        }
-        return false;
-    }
-
-    f64 t_hit = t0;
-    if (t_hit <= 0.0) {
-        t_hit = t1;
-        if (t_hit > dt_max) return false;
-    }
-    if (!c_isfinite(t_hit)) return false;
-
-    Vec3f ph = vec3((f32)(ox + t_hit * dx), (f32)(oy + t_hit * dy), (f32)(oz + t_hit * dz));
-    f32 dist = v3_len(ph);
-    if (dist > 0.0f) ph = v3_scale(ph, s->radius / dist);
-
-    if (s->is_full_sphere) {
-        *out = (QuadricHit){ (f32)t_hit, ph, 0.0f };
-        return true;
-    }
-
-    if (ph.x == 0.0f && ph.y == 0.0f) ph.x = 1e-5f * s->radius;
-    f32 phi = c_atan2f(ph.y, ph.x);
-    if (phi < 0.0f) phi += 2.0f * PBRT_PI;
-    if ((s->z_min > -s->radius && ph.z < s->z_min) ||
-        (s->z_max < s->radius && ph.z > s->z_max) ||
-        phi > s->phi_max) {
-        if (t_hit == t1 || t1 > dt_max || !c_isfinite(t1)) return false;
-        t_hit = t1;
-        ph = vec3((f32)(ox + t_hit * dx), (f32)(oy + t_hit * dy), (f32)(oz + t_hit * dz));
-        dist = v3_len(ph);
-        if (dist > 0.0f) ph = v3_scale(ph, s->radius / dist);
-        if (ph.x == 0.0f && ph.y == 0.0f) ph.x = 1e-5f * s->radius;
-        phi = c_atan2f(ph.y, ph.x);
-        if (phi < 0.0f) phi += 2.0f * PBRT_PI;
-        if ((s->z_min > -s->radius && ph.z < s->z_min) ||
-            (s->z_max < s->radius && ph.z > s->z_max) ||
-            phi > s->phi_max)
-            return false;
-    }
-    *out = (QuadricHit){ (f32)t_hit, ph, phi };
-    return true;
 }
 
 static SurfaceInteraction sphere_si_from_hit(const PbrtSphere *s, QuadricHit qh,
@@ -1821,16 +1663,15 @@ bool pbrt_sphere_intersect(const PbrtSphere *s, Ray ray, f32 t_max,
                            PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                            i32 alpha_tex_id, f32 alpha_u,
                            SurfaceInteraction *out_si, f32 *out_t_hit) {
-    if (PBRT_LIKELY(alpha_tex_id < 0 || !alpha_fn)) {
-        QuadricHit hit;
-        if (!sphere_basic_intersect_fast(s, ray, t_max, &hit))
-            return false;
-        if (out_si) *out_si = sphere_si_from_hit(s, hit, v3_neg(ray.d), ray.time);
-        if (out_t_hit) *out_t_hit = hit.t_hit;
+    bool alpha = alpha_tex_id >= 0 && alpha_fn;
+    QuadricHit hits[2];
+    i32 n = sphere_basic_intersect(s, ray, t_max, alpha, hits);
+    if (PBRT_LIKELY(!alpha)) {
+        if (!n) return false;
+        if (out_si) *out_si = sphere_si_from_hit(s, hits[0], v3_neg(ray.d), ray.time);
+        if (out_t_hit) *out_t_hit = hits[0].t_hit;
         return true;
     }
-    QuadricHit hits[2];
-    i32 n = sphere_basic_intersect_all_iv(s, ray, t_max, hits);
     for (i32 i = 0; i < n; ++i) {
         f32 phi = hits[i].phi;
         if (s->is_full_sphere) {
@@ -1857,9 +1698,9 @@ bool pbrt_sphere_intersect(const PbrtSphere *s, Ray ray, f32 t_max,
 /* Fast path for medium-only ("interface") spheres: skips atan2, acos, tangents & curvature. */
 bool pbrt_sphere_intersect_interface(const PbrtSphere *s, Ray ray, f32 t_max,
                                      SurfaceInteraction *out_si, f32 *out_t_hit) {
-    QuadricHit hit;
-    if (!sphere_basic_intersect_fast(s, ray, t_max, &hit))
-        return false;
+    QuadricHit hits[2];
+    if (!sphere_basic_intersect(s, ray, t_max, false, hits)) return false;
+    QuadricHit hit = hits[0];
     if (out_si) {
         if (PBRT_UNLIKELY(!(s->radius > 0.0f))) {
             *out_si = sphere_si_from_hit(s, hit, v3_neg(ray.d), ray.time);

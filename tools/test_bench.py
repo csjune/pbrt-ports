@@ -89,6 +89,9 @@ class BenchTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name) / 'out'
+        # A developer may have real cooling configured. Never touch it from tests.
+        self.enterContext(patch.object(bench.cooling, 'CONFIG', self.out.parent / 'cooling.json'))
+        self.enterContext(patch.object(bench.cooling, 'PENDING', self.out.parent / 'restore.json'))
         self.argv = ['--scenes', tmp.name, '--out', str(self.out)]
         for port in bench.PORTS:
             self.argv.extend(['--' + port, port])
@@ -305,7 +308,7 @@ class BenchTest(unittest.TestCase):
         args = Mock(out=self.out, scenes=self.out, runs=5)
         sequence = []
 
-        def attempt(probe, record, name, port, scene, spp, out, *, deadline=None):
+        def attempt(probe, record, name, port, scene, spp, out, *, deadline=None, check_cooling=None):
             (out / 'pending.exr').write_bytes(header())
             sequence.append(port)
             return dict(wall_s=2 if name == 'hair-c-2' else 1, render_s=1, peak_rss_kib=3)
@@ -330,7 +333,7 @@ class BenchTest(unittest.TestCase):
         accepted = []
         interrupted = False
 
-        def render(probe, record, name, port, scene, spp, out, *, deadline=None):
+        def render(probe, record, name, port, scene, spp, out, *, deadline=None, check_cooling=None):
             nonlocal interrupted
             if not name.endswith('-warm'):
                 if len(accepted) == 7 and not interrupted:

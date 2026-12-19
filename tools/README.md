@@ -173,6 +173,36 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   the host, runtime, environment and referenced assets unchanged; the manifest
   does not hash every external texture or shared library.
 
+### Optional OpenLinkHub cooling
+
+The runner does not discover or change cooling devices by default. To opt in,
+create `~/.config/pbrt-ports/openlinkhub.json` **on the benchmark host only**.
+Use the controller ID and the individual speed-channel numbers from the local
+OpenLinkHub API. For example, for a pump on 0 and fans on 1 and 2:
+
+```json
+{"deviceId": "REPLACEWITHCONTROLLERID", "channelIds": [0, 1, 2]}
+```
+
+Create a `Benchmark` speed profile in OpenLinkHub first: a single fixed
+100% fan and pump range with Zero RPM disabled. The runner uses the local
+OpenLinkHub 0.9.7 API at `127.0.0.1:27003`. It never edits profile definitions.
+Planning, completed runs and validation-only steps do not contact the controller.
+With `--execute`, before the first idle wait the runner saves each selected
+channel's current profile, assigns `Benchmark` if needed and checks the active
+profiles. It checks again before and after every warmup and timed render, outside
+the timed interval. A missing or invalid profile, unavailable controller or
+unexpected assignment stops the run. The manifest records the cooling condition;
+do not mix samples taken with and without it.
+
+Normal exit, step boundaries, errors and handled signals restore the previous
+profiles, not a hard-coded default. A channel already changed to another profile
+(e.g. an emergency override) is not overwritten. After a hard kill or failed
+restore, keep the configuration and the local snapshot in
+`~/.local/state/pbrt-ports/restore-cooling.json`. With OpenLinkHub available,
+run `python3 tools/bench_cooling.py --restore` to retry without rendering.
+The next measurement also retries pending recovery before taking a new snapshot.
+
 ### Short benchmark steps
 
 Append `--step` to the example above to preview the **next round only**.
@@ -182,7 +212,7 @@ Use these suffixes with the same paths, CPU list, sample settings and mesh mode:
 |---|---|
 | `--step --execute` | Create a new run and measure at most the first round. |
 | `--step --resume` | Preview the next round in an existing run without executing it. |
-| `--step --resume --execute` | Finish at most that round, then restore the power profile and exit. |
+| `--step --resume --execute` | Finish at most that round, restore cooling and power profiles, then exit. |
 | `--step 5 --resume --execute` | Same, with a five-minute soft budget instead of ten. |
 
 One round is one timed render per engine for a single scene. A partially saved

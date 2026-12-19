@@ -18,8 +18,9 @@ import subprocess as sp
 import time
 
 if __package__:
-    from . import bench_guard as guard
+    from . import bench_cooling as cooling, bench_guard as guard
 else:
+    import bench_cooling as cooling
     import bench_guard as guard
 
 
@@ -136,14 +137,19 @@ def commands(args):
     return binaries
 
 
-def attempt(probe, record, name, command, scene, spp, out, *, deadline=None):
+def attempt(probe, record, name, command, scene, spp, out, *, deadline=None, check_cooling=None):
     image = out / 'pending.exr'
     cmd = [*command, '--spp', str(spp), '--outfile', image, scene.name]
     for retry in range(3):
         guard.check_deadline(deadline)
         image.unlink(missing_ok=True)
         log = out / f'{name}-{retry}.log'
+        if check_cooling:
+            check_cooling()
+            guard.check_deadline(deadline)
         sample = guard.measure(probe, cmd, scene.parent, log)
+        if check_cooling:
+            check_cooling()
         sample['render_s'] = render_time(image)
         record(dict(name=name, retry=retry, spp=spp, **sample))
         if not sample['reasons']:
@@ -203,7 +209,7 @@ def step_plan(out, runs):
     return None
 
 
-def scene_run(args, probe, record, sid, binaries, *, deadline=None):
+def scene_run(args, probe, record, sid, binaries, *, deadline=None, check_cooling=None):
     rel, spp = SCENES[sid]
     scene = args.scenes / rel
     out = args.out
@@ -219,15 +225,19 @@ def scene_run(args, probe, record, sid, binaries, *, deadline=None):
             raise ValueError(f'changed checkpoint image: {name}')
     work = next_round(sid, saved, args.runs)
     if work.remaining:
+        guard.check_deadline(deadline)
+        if check_cooling:
+            check_cooling()
         print(f'{sid}: {len(saved)} saved; waiting for 60 idle seconds', flush=True)
         guard.wait_idle(probe, record, deadline=deadline)
         for engine in PORTS:
             attempt(probe, record, f'{sid}-{engine}-warm', binaries[engine], scene, 1, out,
-                    deadline=deadline)
+                    deadline=deadline, check_cooling=check_cooling)
     while work.remaining:
         for port in work.remaining:
             name = f'{sid}-{port}-{work.index}'
-            sample = attempt(probe, record, name, binaries[port], scene, spp, out, deadline=deadline)
+            sample = attempt(probe, record, name, binaries[port], scene, spp, out,
+                             deadline=deadline, check_cooling=check_cooling)
             image = (out / 'pending.exr').replace(archive / f'{name}.exr')
             saved[name] = {k: sample[k] for k in ('wall_s', 'render_s', 'peak_rss_kib')}
             saved[name].update(sha256=digest(image), at=time.time())
@@ -269,13 +279,16 @@ def manifest(args, binaries):
 def execute(args, binaries):
     deadline = time.monotonic() + 60 * args.step if args.step else None
     info = manifest(args, binaries)
+    settings = cooling.configuration()
+    if settings:
+        info['cooling'] = cooling.manifest(settings)
     probe = guard.Probe(args.cpus)
     probe.sample()  # fail before any profile change if telemetry is unavailable
     results = args.out / 'results.json'
     if args.resume:
         data = json.loads(results.read_text())
         if info != data['manifest']:
-            raise ValueError('different revision, inputs, commands, CPU list or repetitions')
+            raise ValueError('different revision, inputs, commands, CPU list, cooling or repetitions')
     else:
         args.out.mkdir(parents=True, exist_ok=False)
         data = dict(manifest=info, scenes={})
@@ -283,7 +296,8 @@ def execute(args, binaries):
         return
 
     save_json(results, data)
-    with (args.out / 'samples.jsonl').open('a') as log, guard.performance(args.cpus) as old:
+    with ((args.out / 'samples.jsonl').open('a') as log, guard.performance(args.cpus) as old,
+          cooling.benchmark(settings) as check_cooling):
         def record(sample):
             print(json.dumps(dict(at=time.time(), **sample), allow_nan=False), file=log, flush=True)
 
@@ -292,7 +306,8 @@ def execute(args, binaries):
             if sid in data['scenes']:
                 continue
             try:
-                summary = scene_run(args, probe, record, sid, binaries, deadline=deadline)
+                summary = scene_run(args, probe, record, sid, binaries, deadline=deadline,
+                                    check_cooling=check_cooling)
             except guard.StepExpired:
                 print(f'{sid}: step time budget reached; checkpoint retained', flush=True)
                 record(dict(scene=sid, step_expired=True))
@@ -320,7 +335,7 @@ def main(argv=None):
     parser.add_argument('--resume', action='store_true', help='continue after the last accepted render')
     parser.add_argument('--step', nargs='?', type=int, const=10, metavar='MINUTES',
                         help='finish at most the current round; soft time budget (default 10 minutes)')
-    parser.add_argument('--execute', action='store_true', help='actually change power mode and render')
+    parser.add_argument('--execute', action='store_true', help='change power mode and configured cooling, then render')
     args = parser.parse_args(argv)
     if args.step is not None and args.step < 2:
         parser.error('a step needs at least two minutes including the 60-second idle check')
@@ -343,6 +358,9 @@ def main(argv=None):
     if not args.execute:
         plan = dict(execute=False, cpus=cpus, commands=binaries, scenes=SCENES,
                     min_runs=len(PORTS) * len(SCENES) * args.runs)
+        settings = cooling.configuration()
+        if settings:
+            plan['cooling'] = cooling.manifest(settings)
         if args.step:
             plan.update(step_minutes=args.step,
                         next_step=step_plan(args.out if args.resume else None, args.runs))
@@ -357,7 +375,7 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
     with socket.socket(socket.AF_UNIX) as lock:
-        lock.bind('\0pbrt-ports-cpu-benchmark')
+        lock.bind(cooling.BENCHMARK_LOCK)
         execute(args, binaries)
 
 

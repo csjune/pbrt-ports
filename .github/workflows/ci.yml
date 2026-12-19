@@ -62,7 +62,7 @@ jobs:
           echo "Changed files:"
           printf '%s\n' "$FILES"
 
-          if printf '%s\n' "$FILES" | grep -qE '^(\.github/workflows/ci\.yml|tools/check_mesh_cli\.py|ll/tests/data/compact-meshes\.pbrt)$'; then
+          if printf '%s\n' "$FILES" | grep -qE '^(\.github/workflows/ci\.yml|tools/(check_mesh_cli|check_release_pgo|train_pgo|profile)\.py|tools/(profile_writer\.c|pgo\.mk|pgo/.*)|ll/tests/data/compact-meshes\.pbrt)$'; then
             run_all
           fi
 
@@ -169,7 +169,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v2
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
 
       - name: Install slim LLVM ${{ env.LLVM_VER }}
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -182,7 +182,8 @@ jobs:
               '*/bin/lld' '*/bin/ld.lld' \
               '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
               '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
-              '*/lib/clang/23/include/*'
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
 
       - name: Configure LLVM 23 PATH
         run: |
@@ -226,7 +227,8 @@ jobs:
           set -euo pipefail
           lml lint
           lml test
-          lml build
+          make
+          python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/unprofiled/pbrt
           python3 ../tools/check_mesh_cli.py build/pbrt
 
       - name: Lint, build, and test companion CLIs
@@ -280,7 +282,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v2
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
 
       - name: Install slim LLVM ${{ env.LLVM_VER }}
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -293,7 +295,8 @@ jobs:
               '*/bin/lld' '*/bin/ld.lld' \
               '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
               '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
-              '*/lib/clang/23/include/*'
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
 
       - name: Configure LLVM 23 PATH
         run: |
@@ -331,6 +334,11 @@ jobs:
         run: |
           set -euo pipefail
           make BUILD_NATIVE=0 -j apps test check-zero-crt
+          make BUILD_NATIVE=0 PGO=0 build/pbrt
+          cmp build/pbrt build/pbrt-base
+          make BUILD_NATIVE=0 build/pbrt
+          cmp build/pbrt build/pgo/pbrt
+          python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
           python3 ../tools/check_mesh_cli.py build/pbrt
 
   build-and-test-v4o:
@@ -354,7 +362,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v2
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
 
       - name: Install slim LLVM ${{ env.LLVM_VER }}
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -367,7 +375,8 @@ jobs:
               '*/bin/lld' '*/bin/ld.lld' \
               '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
               '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
-              '*/lib/clang/23/include/*'
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
 
       - name: Configure LLVM 23 PATH
         run: |
@@ -431,4 +440,5 @@ jobs:
       - name: Run unit tests
         run: |
           ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
+          python3 tools/check_release_pgo.py v4o/build v4o/build/pbrt_train
           python3 tools/check_mesh_cli.py v4o/build/pbrt

@@ -6,6 +6,7 @@ BUILD    := build
 
 BUILD_NATIVE ?= 1
 LTO          ?= full
+PGO          ?= $(if $(LTO_FLAGS),1,0)
 
 ARCH_FLAGS := $(if $(filter 1,$(BUILD_NATIVE)),-march=native,-march=x86-64-v3)
 ifeq ($(LTO),full)
@@ -120,9 +121,15 @@ PBRT_OBJS := $(SYS_OBJS) $(DATA_OBJS) $(CODEC_OBJS) $(CORE_OBJS) $(GEO_OBJS) $(S
 $(BUILD)/pbrt.objects: $(PBRT_OBJS) Makefile
 	@printf '%s\n' $(abspath $(PBRT_OBJS)) > $@
 
-$(BUILD)/pbrt: $(PBRT_OBJS)
+$(BUILD)/pbrt-base: $(PBRT_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LDFLAGS) $^ -o $@
+
+PGO_PORT := c
+PGO_BUILD := $(BUILD)
+PGO_INPUTS := $(BUILD)/pbrt.objects
+PGO_BASE := $(BUILD)/pbrt-base
+include ../tools/pgo.mk
 
 $(BUILD)/rgb2spec_opt: $(SYS_OBJS) $(BUILD)/obj/apps/rgb2spec_opt_main.o
 	@mkdir -p $(dir $@)

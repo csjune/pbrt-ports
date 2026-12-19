@@ -18,6 +18,10 @@ __pycache__/
 *.tmp
 *.pfm
 
+# Local LLVM training data can include absolute source paths
+*.profraw
+*.profdata
+
 # Render outputs
 *.exr
 *.png

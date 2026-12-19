@@ -25,8 +25,8 @@ option (PBRT_ENABLE_LTO "Enable link-time optimization in Release builds" ON)
 option (PBRT_USE_THIN_LTO "Use ThinLTO instead of Full LTO for Clang Release builds" OFF)
 option (PBRT_BOLT_RELOCS "Keep Linux renderer relocations for a separate BOLT step" OFF)
 option (PBRT_CONSERVATIVE_FP "Use conservative kernels and disable implicit FP contraction" OFF)
-set (PBRT_PGO_MODE "OFF" CACHE STRING "PGO mode: OFF, GENERATE, USE")
-set_property (CACHE PBRT_PGO_MODE PROPERTY STRINGS "OFF" "GENERATE" "USE")
+set (PBRT_PGO_MODE "AUTO" CACHE STRING "PGO mode: AUTO, OFF, GENERATE, USE")
+set_property (CACHE PBRT_PGO_MODE PROPERTY STRINGS "AUTO" "OFF" "GENERATE" "USE")
 set (PBRT_PGO_PROFILE "" CACHE FILEPATH "Merged PGO profile data path for PBRT_PGO_MODE=USE")
 option (PBRT_DBG_LOGGING "Enable (very verbose!) debug logging" OFF)
 option (PBRT_NVTX "Insert NVTX annotations for NVIDIA Profiling and Debugging Tools" OFF)
@@ -137,7 +137,22 @@ endif ()
 
 # Profile-guided inlining must not change implicit FP contractions between
 # training and use. Compare these builds with a conservative non-PGO build.
-if (PBRT_PGO_MODE STREQUAL "GENERATE" OR PBRT_PGO_MODE STREQUAL "USE")
+set (PBRT_AUTO_PGO OFF)
+if (PBRT_PGO_MODE STREQUAL "AUTO")
+  # Native, single-config builds can execute a training renderer on the host.
+  # Never run target code in a cross build or instrument debug configurations.
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING AND
+      NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE MATCHES "^Release$" AND
+      CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 18)
+    set (PBRT_AUTO_PGO ON)
+    message (STATUS "v4o: automatic Release PGO (instrument, train, use)")
+  else ()
+    message (STATUS "v4o: AUTO PGO inactive (requires native single-config Linux Clang 18+ Release)")
+  endif ()
+elseif (NOT PBRT_PGO_MODE MATCHES "^(GENERATE|USE|OFF)$")
+  message (FATAL_ERROR "PBRT_PGO_MODE must be AUTO, OFF, GENERATE or USE")
+endif ()
+if (PBRT_AUTO_PGO OR PBRT_PGO_MODE STREQUAL "GENERATE" OR PBRT_PGO_MODE STREQUAL "USE")
   message (STATUS "v4o: Enabling PBRT_CONSERVATIVE_FP for PGO")
   set (PBRT_CONSERVATIVE_FP ON)
 endif ()
@@ -948,64 +963,69 @@ set_property (TARGET soac PROPERTY FOLDER "cmd")
 ######################
 # pbrt_lib
 
-add_library (pbrt_lib STATIC
-  ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_srgb.cpp
-  ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_dci_p3.cpp
-  ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_rec2020.cpp
-  ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_aces.cpp
-  ${PBRT_SOA_GENERATED}
-  ${PBRT_SOURCE}
-  ${PBRT_SOURCE_HEADERS}
-  ${PBRT_CPU_SOURCE}
-  ${PBRT_CPU_SOURCE_HEADERS}
-  ${PBRT_UTIL_SOURCE}
-  ${PBRT_UTIL_SOURCE_HEADERS}
-  ${PBRT_WAVEFRONT_SOURCE}
-  ${PBRT_WAVEFRONT_SOURCE_HEADERS}
-  ${PBRT_GPU_SOURCE}
-  ${PBRT_GPU_SOURCE_HEADERS}
+# The instrumented and final libraries must have identical sources and FP policy.
+function (pbrt_renderer_library target)
+  add_library (${target} STATIC
+    ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_srgb.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_dci_p3.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_rec2020.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/rgbspectrum_aces.cpp
+    ${PBRT_SOA_GENERATED}
+    ${PBRT_SOURCE}
+    ${PBRT_SOURCE_HEADERS}
+    ${PBRT_CPU_SOURCE}
+    ${PBRT_CPU_SOURCE_HEADERS}
+    ${PBRT_UTIL_SOURCE}
+    ${PBRT_UTIL_SOURCE_HEADERS}
+    ${PBRT_WAVEFRONT_SOURCE}
+    ${PBRT_WAVEFRONT_SOURCE_HEADERS}
+    ${PBRT_GPU_SOURCE}
+    ${PBRT_GPU_SOURCE_HEADERS}
 
-  src/ext/gtest/gtest-all.cc
-  src/ext/lodepng/lodepng.cpp
-  src/ext/rply/rply.cpp
+    src/ext/gtest/gtest-all.cc
+    src/ext/lodepng/lodepng.cpp
+    src/ext/rply/rply.cpp
+    )
+
+  add_dependencies (${target} pbrt_soa_generated)
+
+  target_compile_definitions (${target} PRIVATE ${PBRT_DEFINITIONS})
+
+  # Attempt to work-around Windows/CUDA build issues.
+  # As per https://stackoverflow.com/a/51566919, this works around a cmake
+  # bug that leads to undefined symbols...
+  set_property(TARGET ${target} PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+
+  target_include_directories (${target} PUBLIC
+    src
+    src/ext
+    ${STB_INCLUDE}
+    ${QOI_INCLUDE}
+    ${ZLIB_INCLUDE_DIRS}
+    ${LIBDEFLATE_INCLUDE_DIRS}
+    ${FILESYSTEM_INCLUDE}
+    ${PTEX_INCLUDE}
+    ${DOUBLE_CONVERSION_INCLUDE}
+    ${NANOVDB_INCLUDE}
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${GLFW_INCLUDE}
+    ${GLAD_INCLUDE}
   )
+
+  if (PBRT_CUDA_ENABLED AND PBRT_OPTIX_PATH)
+      target_include_directories (${target} SYSTEM PUBLIC ${PBRT_OPTIX_PATH}/include)
+  endif ()
+
+  target_compile_options (${target} PUBLIC ${PBRT_CXX_FLAGS})
+
+  target_compile_features (${target} PUBLIC cxx_std_20)
+  target_link_libraries (${target} PRIVATE OpenEXR::OpenEXR pbrt_warnings pbrt_opt $<$<BOOL:PBRT_CUDA_ENABLED>:cuda_build_configuration>)
+
+  add_sanitizers (${target})
+endfunction ()
+
+pbrt_renderer_library (pbrt_lib)
 add_library (pbrt::pbrt_lib ALIAS pbrt_lib)
-
-add_dependencies (pbrt_lib pbrt_soa_generated)
-
-target_compile_definitions (pbrt_lib PRIVATE ${PBRT_DEFINITIONS})
-
-# Attempt to work-around Windows/CUDA build issues.
-# As per https://stackoverflow.com/a/51566919, this works around a cmake
-# bug that leads to undefined symbols...
-set_property(TARGET pbrt_lib PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-
-target_include_directories (pbrt_lib PUBLIC
-  src
-  src/ext
-  ${STB_INCLUDE}
-  ${QOI_INCLUDE}
-  ${ZLIB_INCLUDE_DIRS}
-  ${LIBDEFLATE_INCLUDE_DIRS}
-  ${FILESYSTEM_INCLUDE}
-  ${PTEX_INCLUDE}
-  ${DOUBLE_CONVERSION_INCLUDE}
-  ${NANOVDB_INCLUDE}
-  ${CMAKE_CURRENT_BINARY_DIR}
-  ${GLFW_INCLUDE}
-  ${GLAD_INCLUDE}
-)
-
-if (PBRT_CUDA_ENABLED AND PBRT_OPTIX_PATH)
-    target_include_directories (pbrt_lib SYSTEM PUBLIC ${PBRT_OPTIX_PATH}/include)
-endif ()
-
-target_compile_options (pbrt_lib PUBLIC ${PBRT_CXX_FLAGS})
-
-target_compile_features (pbrt_lib PUBLIC cxx_std_20)
-target_link_libraries (pbrt_lib PRIVATE OpenEXR::OpenEXR pbrt_warnings pbrt_opt $<$<BOOL:PBRT_CUDA_ENABLED>:cuda_build_configuration>)
-
-add_sanitizers (pbrt_lib)
 
 if (WIN32)
   # Avoid a name clash when building on Visual Studio
@@ -1079,13 +1099,20 @@ set_property (TARGET rgb2spec_opt PROPERTY FOLDER "cmd")
 ######################
 # Main renderer
 
-add_executable (pbrt_exe src/pbrt/cmd/pbrt.cpp)
-add_executable (pbrt::pbrt_exe ALIAS pbrt_exe)
+function (pbrt_renderer_executable target)
+  add_executable (${target} src/pbrt/cmd/pbrt.cpp)
 
-target_compile_definitions (pbrt_exe PRIVATE ${PBRT_DEFINITIONS})
-target_compile_options (pbrt_exe PRIVATE ${PBRT_CXX_FLAGS})
-target_include_directories (pbrt_exe PRIVATE src src/ext)
-target_link_libraries (pbrt_exe PRIVATE ${ALL_PBRT_LIBS} pbrt_opt pbrt_warnings)
+  target_compile_definitions (${target} PRIVATE ${PBRT_DEFINITIONS})
+  target_compile_options (${target} PRIVATE ${PBRT_CXX_FLAGS})
+  target_include_directories (${target} PRIVATE src src/ext)
+  target_link_libraries (${target} PRIVATE ${ARGN} pbrt_opt pbrt_warnings)
+endfunction ()
+
+pbrt_renderer_executable (pbrt_exe ${ALL_PBRT_LIBS})
+add_executable (pbrt::pbrt_exe ALIAS pbrt_exe)
+if (PBRT_AUTO_PGO)
+  include (cmake/AutoPGO.cmake)
+endif ()
 
 set_target_properties (pbrt_exe PROPERTIES OUTPUT_NAME pbrt)
 if (PBRT_BOLT_RELOCS)

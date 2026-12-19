@@ -48,6 +48,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('port', choices=['c', 'll'])
     parser.add_argument('--build', type=Path, help='input directory (default: PORT/build)')
+    parser.add_argument('--output', type=Path, help='override output path for isolated release builds')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--generate', action='store_true', help='write raw profiles to fd 9')
     mode.add_argument('--use', type=Path, metavar='PROFILE', help='merged IR profile')
@@ -118,7 +119,7 @@ def main():
         exe = work / name
         sp.run([*linker, '-o', exe], cwd=src, check=True)
         verify(exe, entry, args.generate, args.relocs)
-        print(exe.replace(build / name))
+        print(exe.replace(args.output or build / name))
 
 
 if __name__ == '__main__':

@@ -2051,7 +2051,8 @@ void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts,
     for (i32 i = 0; i < n_boot_total; ++i)
         w_sum += (f64)boot_weights[i];
 
-    f32 b = (f32)(w_sum / (f64)n_bootstrap);
+    // v4 forms this ratio in Float before multiplying the double sum.
+    f32 b = (f32)(((f32)n_depths / (f32)n_boot_total) * w_sum);
     i64 total_rays = atomic_load_explicit(&bctx.total_rays, memory_order_relaxed);
     i64 total_muts = 0;
 

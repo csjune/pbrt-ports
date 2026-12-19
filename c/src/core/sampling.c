@@ -305,14 +305,12 @@ static void pc1d_build(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val,
     d->max_val = max_val;
     for (i32 i = 0; i < n; ++i) d->func[i] = c_fabsf(f[i]);
     d->cdf[0] = 0.0f;
-    f32 step = (max_val - min_val) / (f32)n;
+    f32 span = max_val - min_val;
     for (i32 i = 1; i <= n; ++i)
-        d->cdf[i] = d->cdf[i - 1] + d->func[i - 1] * step;
+        d->cdf[i] = d->cdf[i - 1] + d->func[i - 1] * span / (f32)n;
     d->func_int = d->cdf[n];
-    d->inv_func_int = (d->func_int > 0.0f) ? (1.0f / d->func_int) : 0.0f;
-    d->inv_n = (n > 0) ? (1.0f / (f32)n) : 0.0f;
     if (d->func_int == 0.0f) {
-        for (i32 i = 1; i <= n; ++i) d->cdf[i] = (f32)i * d->inv_n;
+        for (i32 i = 1; i <= n; ++i) d->cdf[i] = (f32)i / (f32)n;
     } else {
         for (i32 i = 1; i <= n; ++i) d->cdf[i] /= d->func_int;
     }
@@ -360,14 +358,14 @@ f32 pbrt_pc1d_sample(const PiecewiseConstant1D *d, f32 u, f32 *pdf, i32 *offset)
     f32 du = u - cdf[o];
     f32 span = cdf[o + 1] - cdf[o];
     if (span > 0.0f) du /= span;
-    if (pdf) *pdf = d->func[o] * d->inv_func_int;
-    return f32_lerp(((f32)o + du) * d->inv_n, d->min_val, d->max_val);
+    if (pdf) *pdf = d->func_int > 0.0f ? d->func[o] / d->func_int : 0.0f;
+    return f32_lerp(((f32)o + du) / (f32)d->n, d->min_val, d->max_val);
 }
 
 f32 pbrt_pc1d_pdf(const PiecewiseConstant1D *d, f32 x) {
     if (x < d->min_val || x > d->max_val || d->func_int == 0.0f) return 0.0f;
     i32 o = i32_clamp((i32)((x - d->min_val) / (d->max_val - d->min_val) * (f32)d->n), 0, d->n - 1);
-    return d->func[o] * d->inv_func_int;
+    return d->func[o] / d->func_int;
 }
 
 bool pbrt_pc1d_invert(const PiecewiseConstant1D *d, f32 x, f32 *u_out) {
@@ -455,8 +453,11 @@ void pbrt_alias_init(AliasTable *t, const f32 *weights, i32 n) {
     t->bins = (AliasBin *)sys_alloc_zero((usize)n * sizeof(AliasBin));
     if (n <= 0) return;
 
-    f64 sum = 0.0;
-    for (i32 i = 0; i < n; ++i) sum += (f64)weights[i];
+    /* v4 accumulates from a double zero and assigns the result to Float
+     * before computing any probability or balancing the work lists. */
+    f64 total = 0.0;
+    for (i32 i = 0; i < n; ++i) total += (f64)weights[i];
+    f32 sum = (f32)total;
     if (sum <= 0.0) {
         for (i32 i = 0; i < n; ++i) {
             t->bins[i].p = 1.0f / (f32)n;
@@ -466,7 +467,9 @@ void pbrt_alias_init(AliasTable *t, const f32 *weights, i32 n) {
         return;
     }
 
-    for (i32 i = 0; i < n; ++i) t->bins[i].p = (f32)((f64)weights[i] / sum);
+    /* For finite inputs whose sum overflows Float, preserve a usable PMF. */
+    for (i32 i = 0; i < n; ++i)
+        t->bins[i].p = c_isfinitef(sum) ? weights[i] / sum : (f32)((f64)weights[i] / total);
 
     AliasOutcome *under = (AliasOutcome *)sys_alloc((usize)n * sizeof(AliasOutcome));
     AliasOutcome *over  = (AliasOutcome *)sys_alloc((usize)n * sizeof(AliasOutcome));

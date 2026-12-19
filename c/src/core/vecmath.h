@@ -739,7 +739,6 @@ PBRT_INLINE Vec2f pbrt_wrap_equal_area_square(Vec2f uv) {
  * ============================================================================ */
 
 typedef struct Mat3 { f32 m[3][3]; } Mat3;
-typedef struct Mat3d { f64 m[3][3]; } Mat3d;
 typedef struct Mat4 { f32 m[4][4]; } Mat4;
 
 PBRT_INLINE Mat3 mat3_identity(void) {
@@ -758,11 +757,73 @@ PBRT_INLINE Mat3 mat3_transpose(Mat3 a) {
     return r;
 }
 
+/* pbrt-v4 FastExp: cubic on the fractional base-2 exponent. Guard the
+ * conversion to i32 before flooring very large or non-finite inputs. */
+PBRT_INLINE f32 pbrt_fast_exp(f32 x) {
+    f32 xp = x * 1.442695041f;
+    if (xp != xp) return xp;
+    if (xp < -127.0f) return 0.0f;
+    if (xp >= 128.0f) return __builtin_inff();
+    f32 i = c_floorf(xp), f = xp - i;
+    f32 q = c_fmaf(f, 0.0781455737f, 0.226173572f);
+    q = c_fmaf(f, q, 0.695556856f);
+    u32 bits = __builtin_bit_cast(u32, c_fmaf(f, q, 1.0f));
+    i32 e = (i32)(bits >> 23) + (i32)i;
+    if (e <= 0) return 0.0f;
+    if (e >= 255) return __builtin_inff();
+    return __builtin_bit_cast(f32, (bits & 0x7fffffu) | ((u32)e << 23));
+}
+
+/* pbrt-v4 util/math.h: evaluate TwoProd and TwoSum from the last pair
+ * towards the first, including the grouping of the compensation terms. */
+typedef struct { f32 value, error; } PbrtProduct;
+
+PBRT_INLINE PbrtProduct pbrt_two_prod(f32 a, f32 b) {
+    f32 p = a * b;
+    return (PbrtProduct){p, c_fmaf(a, b, -p)};
+}
+
+PBRT_INLINE PbrtProduct pbrt_dot_prepend(f32 a, f32 b, PbrtProduct tail) {
+    PbrtProduct ab = pbrt_two_prod(a, b);
+    f32 s = ab.value + tail.value, delta = s - ab.value;
+    f32 error = (ab.value - (s - delta)) + (tail.value - delta);
+    return (PbrtProduct){s, ab.error + (tail.error + error)};
+}
+
+PBRT_INLINE f32 pbrt_dot3(f32 a0, f32 b0, f32 a1, f32 b1, f32 a2, f32 b2) {
+    PbrtProduct p = pbrt_two_prod(a2, b2);
+    p = pbrt_dot_prepend(a1, b1, p);
+    p = pbrt_dot_prepend(a0, b0, p);
+    return p.value + p.error;
+}
+
+PBRT_INLINE f32 pbrt_dot4(f32 a0, f32 b0, f32 a1, f32 b1, f32 a2, f32 b2,
+                          f32 a3, f32 b3) {
+    PbrtProduct p = pbrt_two_prod(a3, b3);
+    p = pbrt_dot_prepend(a2, b2, p);
+    p = pbrt_dot_prepend(a1, b1, p);
+    p = pbrt_dot_prepend(a0, b0, p);
+    return p.value + p.error;
+}
+
+PBRT_INLINE f32 pbrt_dot6(f32 a0, f32 b0, f32 a1, f32 b1, f32 a2, f32 b2,
+                          f32 a3, f32 b3, f32 a4, f32 b4, f32 a5, f32 b5) {
+    PbrtProduct p = pbrt_two_prod(a5, b5);
+    p = pbrt_dot_prepend(a4, b4, p);
+    p = pbrt_dot_prepend(a3, b3, p);
+    p = pbrt_dot_prepend(a2, b2, p);
+    p = pbrt_dot_prepend(a1, b1, p);
+    p = pbrt_dot_prepend(a0, b0, p);
+    return p.value + p.error;
+}
+
 PBRT_INLINE Mat3 mat3_mul(Mat3 a, Mat3 b) {
     Mat3 r;
     for (i32 i = 0; i < 3; ++i)
         for (i32 j = 0; j < 3; ++j)
-            r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
+            r.m[i][j] = pbrt_dot3(a.m[i][0], b.m[0][j],
+                                    a.m[i][1], b.m[1][j],
+                                    a.m[i][2], b.m[2][j]);
     return r;
 }
 
@@ -778,45 +839,24 @@ PBRT_INLINE f32 mat3_det(Mat3 a) {
     f32 minor0 = pbrt_diff_of_products(a.m[1][1], a.m[2][2], a.m[1][2], a.m[2][1]);
     f32 minor1 = pbrt_diff_of_products(a.m[1][0], a.m[2][2], a.m[1][2], a.m[2][0]);
     f32 minor2 = pbrt_diff_of_products(a.m[1][0], a.m[2][1], a.m[1][1], a.m[2][0]);
-    return a.m[0][0] * minor0 - a.m[0][1] * minor1 + a.m[0][2] * minor2;
-}
-
-PBRT_INLINE bool mat3d_inverse(Mat3d a, Mat3d *out) {
-    f64 c00 = a.m[1][1] * a.m[2][2] - a.m[1][2] * a.m[2][1];
-    f64 c01 = -(a.m[1][0] * a.m[2][2] - a.m[1][2] * a.m[2][0]);
-    f64 c02 = a.m[1][0] * a.m[2][1] - a.m[1][1] * a.m[2][0];
-    f64 det = a.m[0][0] * c00 + a.m[0][1] * c01 + a.m[0][2] * c02;
-    if (c_fabs(det) < 1e-30) return false;
-    f64 inv = 1.0 / det;
-    out->m[0][0] = c00 * inv;
-    out->m[1][0] = c01 * inv;
-    out->m[2][0] = c02 * inv;
-    out->m[0][1] = -(a.m[0][1] * a.m[2][2] - a.m[0][2] * a.m[2][1]) * inv;
-    out->m[1][1] =  (a.m[0][0] * a.m[2][2] - a.m[0][2] * a.m[2][0]) * inv;
-    out->m[2][1] = -(a.m[0][0] * a.m[2][1] - a.m[0][1] * a.m[2][0]) * inv;
-    out->m[0][2] =  (a.m[0][1] * a.m[1][2] - a.m[0][2] * a.m[1][1]) * inv;
-    out->m[1][2] = -(a.m[0][0] * a.m[1][2] - a.m[0][2] * a.m[1][0]) * inv;
-    out->m[2][2] =  (a.m[0][0] * a.m[1][1] - a.m[0][1] * a.m[1][0]) * inv;
-    return true;
-}
-
-PBRT_INLINE Mat3d mat3d_mul(Mat3d a, Mat3d b) {
-    Mat3d r;
-    for (i32 i = 0; i < 3; ++i)
-        for (i32 j = 0; j < 3; ++j)
-            r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
-    return r;
+    return c_fmaf(a.m[0][2], minor2,
+                  pbrt_diff_of_products(a.m[0][0], minor0, a.m[0][1], minor1));
 }
 
 PBRT_INLINE bool mat3_inverse(Mat3 a, Mat3 *out) {
-    Mat3d ad, invd;
-    for (i32 i = 0; i < 3; ++i)
-        for (i32 j = 0; j < 3; ++j)
-            ad.m[i][j] = (f64)a.m[i][j];
-    if (!mat3d_inverse(ad, &invd)) return false;
-    for (i32 i = 0; i < 3; ++i)
-        for (i32 j = 0; j < 3; ++j)
-            out->m[i][j] = (f32)invd.m[i][j];
+    f32 det = mat3_det(a);
+    if (det == 0 || !c_isfinitef(det)) return false;
+    f32 inv = 1.0f / det;
+    Mat3 r;
+    for (i32 i = 0; i < 3; ++i) {
+        i32 x = (i + 1) % 3, y = (i + 2) % 3;
+        for (i32 j = 0; j < 3; ++j) {
+            i32 u = (j + 1) % 3, v = (j + 2) % 3;
+            r.m[i][j] = inv * pbrt_diff_of_products(a.m[u][x], a.m[v][y], a.m[u][y], a.m[v][x]);
+            if (!c_isfinitef(r.m[i][j])) return false;
+        }
+    }
+    *out = r;
     return true;
 }
 
@@ -841,10 +881,10 @@ PBRT_INLINE Mat4 mat4_mul(Mat4 a, Mat4 b) {
     Mat4 r;
     for (i32 i = 0; i < 4; ++i)
         for (i32 j = 0; j < 4; ++j)
-            r.m[i][j] = (f32)((f64)a.m[i][0] * (f64)b.m[0][j] +
-                              (f64)a.m[i][1] * (f64)b.m[1][j] +
-                              (f64)a.m[i][2] * (f64)b.m[2][j] +
-                              (f64)a.m[i][3] * (f64)b.m[3][j]);
+            r.m[i][j] = pbrt_dot4(a.m[i][0], b.m[0][j],
+                                    a.m[i][1], b.m[1][j],
+                                    a.m[i][2], b.m[2][j],
+                                    a.m[i][3], b.m[3][j]);
     return r;
 }
 
@@ -852,81 +892,50 @@ PBRT_INLINE f32 mat4_det3x3(Mat4 a) {
     f32 minor0 = pbrt_diff_of_products(a.m[1][1], a.m[2][2], a.m[1][2], a.m[2][1]);
     f32 minor1 = pbrt_diff_of_products(a.m[1][0], a.m[2][2], a.m[1][2], a.m[2][0]);
     f32 minor2 = pbrt_diff_of_products(a.m[1][0], a.m[2][1], a.m[1][1], a.m[2][0]);
-    return a.m[0][0] * minor0 - a.m[0][1] * minor1 + a.m[0][2] * minor2;
+    return c_fmaf(a.m[0][2], minor2,
+                  pbrt_diff_of_products(a.m[0][0], minor0, a.m[0][1], minor1));
 }
 
-/* Gauss-Jordan 4x4 matrix inversion in f64 (matches pbrt-v4 Inverse<4>) */
+/* Compensated Laplace expansion from pbrt-v4 (via Google Ion, Apache-2.0).
+ * The signs and order of the six products in the determinant matter. */
 PBRT_INLINE bool mat4_inverse(Mat4 a, Mat4 *out) {
-    i32 indxc[4], indxr[4], ipiv[4] = { 0, 0, 0, 0 };
-    f64 minv[4][4];
+    const f32 (*m)[4] = a.m;
+    f32 s0 = pbrt_diff_of_products(m[0][0], m[1][1], m[1][0], m[0][1]);
+    f32 s1 = pbrt_diff_of_products(m[0][0], m[1][2], m[1][0], m[0][2]);
+    f32 s2 = pbrt_diff_of_products(m[0][0], m[1][3], m[1][0], m[0][3]);
+    f32 s3 = pbrt_diff_of_products(m[0][1], m[1][2], m[1][1], m[0][2]);
+    f32 s4 = pbrt_diff_of_products(m[0][1], m[1][3], m[1][1], m[0][3]);
+    f32 s5 = pbrt_diff_of_products(m[0][2], m[1][3], m[1][2], m[0][3]);
+    f32 c0 = pbrt_diff_of_products(m[2][0], m[3][1], m[3][0], m[2][1]);
+    f32 c1 = pbrt_diff_of_products(m[2][0], m[3][2], m[3][0], m[2][2]);
+    f32 c2 = pbrt_diff_of_products(m[2][0], m[3][3], m[3][0], m[2][3]);
+    f32 c3 = pbrt_diff_of_products(m[2][1], m[3][2], m[3][1], m[2][2]);
+    f32 c4 = pbrt_diff_of_products(m[2][1], m[3][3], m[3][1], m[2][3]);
+    f32 c5 = pbrt_diff_of_products(m[2][2], m[3][3], m[3][2], m[2][3]);
+    f32 det = pbrt_dot6(s0, c5, -s1, c4, s2, c3, s3, c2, s5, c0, -s4, c1);
+    if (det == 0 || !c_isfinitef(det)) return false;
+    f32 inv = 1.0f / det;
+    Mat4 r;
+    r.m[0][0] = inv * pbrt_dot3(m[1][1], c5, m[1][3], c3, -m[1][2], c4);
+    r.m[0][1] = inv * pbrt_dot3(-m[0][1], c5, m[0][2], c4, -m[0][3], c3);
+    r.m[0][2] = inv * pbrt_dot3(m[3][1], s5, m[3][3], s3, -m[3][2], s4);
+    r.m[0][3] = inv * pbrt_dot3(-m[2][1], s5, m[2][2], s4, -m[2][3], s3);
+    r.m[1][0] = inv * pbrt_dot3(-m[1][0], c5, m[1][2], c2, -m[1][3], c1);
+    r.m[1][1] = inv * pbrt_dot3(m[0][0], c5, m[0][3], c1, -m[0][2], c2);
+    r.m[1][2] = inv * pbrt_dot3(-m[3][0], s5, m[3][2], s2, -m[3][3], s1);
+    r.m[1][3] = inv * pbrt_dot3(m[2][0], s5, m[2][3], s1, -m[2][2], s2);
+    r.m[2][0] = inv * pbrt_dot3(m[1][0], c4, m[1][3], c0, -m[1][1], c2);
+    r.m[2][1] = inv * pbrt_dot3(-m[0][0], c4, m[0][1], c2, -m[0][3], c0);
+    r.m[2][2] = inv * pbrt_dot3(m[3][0], s4, m[3][3], s0, -m[3][1], s2);
+    r.m[2][3] = inv * pbrt_dot3(-m[2][0], s4, m[2][1], s2, -m[2][3], s0);
+    r.m[3][0] = inv * pbrt_dot3(-m[1][0], c3, m[1][1], c1, -m[1][2], c0);
+    r.m[3][1] = inv * pbrt_dot3(m[0][0], c3, m[0][2], c0, -m[0][1], c1);
+    r.m[3][2] = inv * pbrt_dot3(-m[3][0], s3, m[3][1], s1, -m[3][2], s0);
+    r.m[3][3] = inv * pbrt_dot3(m[2][0], s3, m[2][2], s0, -m[2][1], s1);
     for (i32 i = 0; i < 4; ++i)
         for (i32 j = 0; j < 4; ++j)
-            minv[i][j] = (f64)a.m[i][j];
-
-    for (i32 i = 0; i < 4; ++i) {
-        i32 irow = 0, icol = 0;
-        f64 big = 0.0;
-        for (i32 j = 0; j < 4; ++j) {
-            if (ipiv[j] != 1) {
-                for (i32 k = 0; k < 4; ++k) {
-                    if (ipiv[k] == 0) {
-                        if (c_fabs(minv[j][k]) >= big) {
-                            big = c_fabs(minv[j][k]);
-                            irow = j;
-                            icol = k;
-                        }
-                    } else if (ipiv[k] > 1) {
-                        return false;
-                    }
-                }
-            }
-        }
-        ++ipiv[icol];
-        if (irow != icol) {
-            for (i32 k = 0; k < 4; ++k) {
-                f64 tmp = minv[irow][k];
-                minv[irow][k] = minv[icol][k];
-                minv[icol][k] = tmp;
-            }
-        }
-        indxr[i] = irow;
-        indxc[i] = icol;
-        if (minv[icol][icol] == 0.0) return false;
-
-        f64 pivinv = 1.0 / minv[icol][icol];
-        minv[icol][icol] = 1.0;
-        for (i32 j = 0; j < 4; ++j) minv[icol][j] *= pivinv;
-
-        for (i32 j = 0; j < 4; ++j) {
-            if (j != icol) {
-                f64 save = minv[j][icol];
-                minv[j][icol] = 0.0;
-                for (i32 k = 0; k < 4; ++k)
-                    minv[j][k] = c_fma(-minv[icol][k], save, minv[j][k]);
-            }
-        }
-    }
-
-    for (i32 j = 3; j >= 0; --j) {
-        if (indxr[j] != indxc[j]) {
-            for (i32 k = 0; k < 4; ++k) {
-                f64 tmp = minv[k][indxr[j]];
-                minv[k][indxr[j]] = minv[k][indxc[j]];
-                minv[k][indxc[j]] = tmp;
-            }
-        }
-    }
-    bool is_affine = (a.m[3][0] == 0.0f && a.m[3][1] == 0.0f &&
-                      a.m[3][2] == 0.0f && a.m[3][3] == 1.0f);
-    for (i32 i = 0; i < 4; ++i)
-        for (i32 j = 0; j < 4; ++j)
-            out->m[i][j] = (f32)minv[i][j];
-    if (is_affine) {
-        out->m[3][0] = 0.0f;
-        out->m[3][1] = 0.0f;
-        out->m[3][2] = 0.0f;
-        out->m[3][3] = 1.0f;
-    }
+            if (!c_isfinitef(r.m[i][j])) return false;
+    *out = r;
     return true;
 }
 

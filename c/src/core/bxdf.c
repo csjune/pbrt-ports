@@ -90,9 +90,11 @@ SampledSpectrum pbrt_fr_complex(f32 cos_theta_i, SampledSpectrum eta, SampledSpe
 
 f32 pbrt_fresnel_moment1(f32 eta) {
     f32 eta2 = eta * eta, eta3 = eta2 * eta, eta4 = eta3 * eta, eta5 = eta4 * eta;
+    /* v4's unsuffixed cubic coefficient promotes the partial sum, but
+     * not the individual fourth- and fifth-order products. */
     if (eta < 1.0f)
-        return 0.45966f - 1.73965f * eta + 3.37668f * eta2 - 3.904945f * eta3 +
-               2.49277f * eta4 - 0.68441f * eta5;
+        return (f32)(0.45966f - 1.73965f * eta + 3.37668f * eta2 - 3.904945 * eta3 +
+                     2.49277f * eta4 - 0.68441f * eta5);
     else
         return -4.61686f + 11.1136f * eta - 10.4646f * eta2 + 5.11455f * eta3 -
                1.27198f * eta4 + 0.12746f * eta5;

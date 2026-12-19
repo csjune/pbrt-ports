@@ -91,34 +91,36 @@ f32 pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl) {
  * Blackbody, Endpoint-Clamped Piecewise Linear, Named Spectra & CIE D
  * ============================================================================ */
 
-static constexpr f64 c_light = 299792458.0;
-static constexpr f64 planck_h = 6.62606957e-34;
-static constexpr f64 boltzmann_k = 1.3806488e-23;
+static constexpr f32 c_light = 299792458.0f;
+static constexpr f32 planck_h = 6.62606957e-34f;
+static constexpr f32 boltzmann_k = 1.3806488e-23f;
+
+/* Same Pow<5> grouping and rounding for scalar and cached emission. */
+static f32 planck_radiance(f32 lambda5, f32 lambda_k, f32 T) {
+    f32 arg = (planck_h * c_light) / (lambda_k * T);
+    f32 denom = lambda5 * (pbrt_fast_exp(arg) - 1.0f);
+    return denom > 0.0f ? (2.0f * planck_h * c_light * c_light) / denom : 0.0f;
+}
 
 f32 pbrt_blackbody(f32 lambda_nm, f32 T) {
-    if (T <= 0.0f || lambda_nm <= 0.0f) return 0.0f;
-    f64 l = (f64)lambda_nm * 1e-9;
-    f64 l5 = l * l * l * l * l;
-    f64 expo = (planck_h * c_light) / (l * boltzmann_k * (f64)T);
-    if (expo > 700.0) return 0.0f;
-    f64 Le = (2.0 * planck_h * c_light * c_light) / (l5 * (c_exp(expo) - 1.0));
-    return (f32)Le;
+    if (!(T > 0.0f && lambda_nm > 0.0f)) return 0.0f;
+    f32 l = lambda_nm * 1e-9f, l2 = l * l;
+    return planck_radiance(l2 * l2 * l, l * boltzmann_k, T);
 }
 
 f32 pbrt_blackbody_norm(f32 lambda_nm, f32 T) {
-    if (T <= 0.0f) return 0.0f;
+    if (!(T > 0.0f)) return 0.0f;
     f32 lambda_max = 2.8977721e-3f / T;
     f32 peak = pbrt_blackbody(lambda_max * 1e9f, T);
-    if (peak <= 0.0f) return 0.0f;
-    return pbrt_blackbody(lambda_nm, T) / peak;
+    return peak > 0.0f ? pbrt_blackbody(lambda_nm, T) * (1.0f / peak) : 0.0f;
 }
 
 SampledSpectrum pbrt_blackbody_cached(f32 T, bool normalize, const SampledWavelengths *swl,
                                       PbrtBlackbodyCache *cache) {
     if (!(T > 0.0f)) return spec_zero();
     if (!cache->ready) {
-        f64x4 l = __builtin_convertvector(swl->lambda, f64x4) * 1e-9;
-        cache->lambda5 = l * l * l * l * l;
+        f32x4 l = swl->lambda * 1e-9f, l2 = l * l;
+        cache->lambda5 = l2 * l2 * l;
         cache->lambda_k = l * boltzmann_k;
         cache->ready = true;
     }
@@ -129,15 +131,10 @@ SampledSpectrum pbrt_blackbody_cached(f32 T, bool normalize, const SampledWavele
         if (!(peak > 0.0f)) return spec_zero();
         scale = 1.0f / peak;
     }
-    /* Preserve the scalar exponent cutoff, c_exp and rounding before scale. */
-    f64x4 lk = cache->lambda_k;
-    f64x4 expo = (planck_h * c_light) / ((lk > 0.0 ? lk : (f64x4)1.0) * (f64)T);
-    f64x4 denom;
+    SampledSpectrum le;
     for (i32 i = 0; i < 4; ++i)
-        denom[i] = (lk[i] > 0.0 && expo[i] <= 700.0) ? c_exp(expo[i]) - 1.0 : 0.0;
-    f64x4 d = cache->lambda5 * denom;
-    f64x4 le = (2.0 * planck_h * c_light * c_light) / (d > 0.0 ? d : (f64x4)1.0);
-    return __builtin_convertvector(d > 0.0 ? le : (f64x4)0.0, f32x4) * scale;
+        le[i] = cache->lambda_k[i] > 0.0f ? planck_radiance(cache->lambda5[i], cache->lambda_k[i], T) : 0.0f;
+    return le * scale;
 }
 
 SampledSpectrum pbrt_blackbody_sample(f32 T, bool normalize, const SampledWavelengths *swl) {
@@ -180,13 +177,13 @@ static void ensure_named_norm_scales(void) {
             const f32 *pairs = g_named_spectra[id].data;
             i32 nf = g_named_spectra[id].num_floats;
             if (g_named_spectra[id].normalize) {
-                f64 ip = 0.0;
+                f32 ip = 0.0f;
                 for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
                     f32 lam = PBRT_LAMBDA_MIN + (f32)k;
                     f32 v = pbrt_eval_pairs_clamped(pairs, nf, lam);
-                    ip += (f64)v * (f64)g_spec_CIE_Y[k];
+                    ip += v * g_spec_CIE_Y[k];
                 }
-                g_named_norm_scales[id] = (ip > 0.0) ? (f32)((f64)PBRT_CIE_Y_INTEGRAL / ip) : 1.0f;
+                g_named_norm_scales[id] = (ip > 0.0f) ? PBRT_CIE_Y_INTEGRAL / ip : 1.0f;
             } else {
                 g_named_norm_scales[id] = 1.0f;
             }
@@ -294,34 +291,33 @@ SampledSpectrum pbrt_named_spectrum_sample(i32 id, const SampledWavelengths *swl
 }
 
 f32 pbrt_cie_d_spectrum(f32 temperature, f32 lambda_nm) {
-    f64 cct = (f64)temperature * (1.4388 / 1.4380);
-    if (cct < 4000.0) {
-        return pbrt_blackbody_norm(lambda_nm, (f32)cct);
-    }
-    f64 x;
-    if (cct <= 7000.0) {
-        x = -4.6070e9 / (cct * cct * cct) + 2.9678e6 / (cct * cct) + 0.09911e3 / cct + 0.244063;
-    } else {
-        x = -2.0064e9 / (cct * cct * cct) + 1.9018e6 / (cct * cct) + 0.24748e3 / cct + 0.237040;
-    }
-    f64 y = -3.000 * x * x + 2.870 * x - 0.275;
-    f64 M = 0.0241 + 0.2562 * x - 0.7341 * y;
-    f64 M1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / M;
-    f64 M2 = (0.0300 - 31.4424 * x + 30.0717 * y) / M;
+    f32 cct = temperature * 1.4388f / 1.4380f;
+    if (cct < 4000.0f) return pbrt_blackbody_norm(lambda_nm, cct);
+    f32 x;
+    if (cct <= 7000.0f)
+        x = -4.607f * 1e9f / (cct * cct * cct) + 2.9678f * 1e6f / (cct * cct) +
+            0.09911f * 1e3f / cct + 0.244063f;
+    else
+        x = -2.0064f * 1e9f / (cct * cct * cct) + 1.9018f * 1e6f / (cct * cct) +
+            0.24748f * 1e3f / cct + 0.23704f;
+    f32 y = -3.0f * x * x + 2.870f * x - 0.275f;
+    f32 M = 0.0241f + 0.2562f * x - 0.7341f * y;
+    f32 M1 = (-1.3515f - 1.7703f * x + 5.9114f * y) / M;
+    f32 M2 = (0.0300f - 31.4424f * x + 30.0717f * y) / M;
 
     /* CIE S0/S1/S2 table: 107 points from 300..830nm in 5nm steps */
     const i32 n_s = 107;
     if (lambda_nm < g_spec_CIE_S_lambda[0] || lambda_nm > g_spec_CIE_S_lambda[n_s - 1])
         return 0.0f;
     i32 idx = (i32)pbrt_find_interval_f32((usize)n_s, g_spec_CIE_S_lambda, lambda_nm);
-    f64 l0 = (f64)g_spec_CIE_S_lambda[idx];
-    f64 l1 = (f64)g_spec_CIE_S_lambda[idx + 1];
-    f64 t = (l1 > l0) ? (((f64)lambda_nm - l0) / (l1 - l0)) : 0.0;
-    f64 s0 = f64_lerp(t, (f64)g_spec_CIE_S0[idx], (f64)g_spec_CIE_S0[idx + 1]);
-    f64 s1 = f64_lerp(t, (f64)g_spec_CIE_S1[idx], (f64)g_spec_CIE_S1[idx + 1]);
-    f64 s2 = f64_lerp(t, (f64)g_spec_CIE_S2[idx], (f64)g_spec_CIE_S2[idx + 1]);
-    f64 val = 0.01 * (s0 + M1 * s1 + M2 * s2);
-    return val > 0.0 ? (f32)val : 0.0f;
+    f32 l0 = g_spec_CIE_S_lambda[idx];
+    f32 l1 = g_spec_CIE_S_lambda[idx + 1];
+    f32 t = (l1 > l0) ? ((lambda_nm - l0) / (l1 - l0)) : 0.0f;
+    /* D() forms each knot before interpolating; the final 0.01 literal is double. */
+    f32 a = (f32)((g_spec_CIE_S0[idx] + M1 * g_spec_CIE_S1[idx] + M2 * g_spec_CIE_S2[idx]) * 0.01);
+    ++idx;
+    f32 b = (f32)((g_spec_CIE_S0[idx] + M1 * g_spec_CIE_S1[idx] + M2 * g_spec_CIE_S2[idx]) * 0.01);
+    return f32_lerp(t, a, b);
 }
 
 /* ============================================================================
@@ -344,17 +340,17 @@ static void init_single_colorspace(RGBColorSpace *cs, PbrtColorSpaceId id, const
     cs->rgb2spec_blob = blob;
 
     /* Integrate illuminant against CIE X/Y/Z over [360..830]nm */
-    f64 wx = 0.0, wy = 0.0, wz = 0.0;
+    f32 wx = 0.0f, wy = 0.0f, wz = 0.0f;
     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
         f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-        f64 iv = (f64)pbrt_named_spectrum_eval(cs->illuminant_id, lam);
-        wx += iv * (f64)g_spec_CIE_X[k];
-        wy += iv * (f64)g_spec_CIE_Y[k];
-        wz += iv * (f64)g_spec_CIE_Z[k];
+        f32 iv = pbrt_named_spectrum_eval(cs->illuminant_id, lam);
+        wx += iv * g_spec_CIE_X[k];
+        wy += iv * g_spec_CIE_Y[k];
+        wz += iv * g_spec_CIE_Z[k];
     }
-    Vec3f W = { (f32)(wx / PBRT_CIE_Y_INTEGRAL),
-                (f32)(wy / PBRT_CIE_Y_INTEGRAL),
-                (f32)(wz / PBRT_CIE_Y_INTEGRAL) };
+    Vec3f W = { wx / PBRT_CIE_Y_INTEGRAL,
+                wy / PBRT_CIE_Y_INTEGRAL,
+                wz / PBRT_CIE_Y_INTEGRAL };
     cs->w = pbrt_xyz_to_xy(W);
 
     Vec3f R = pbrt_xy_to_xyz(r, 1.0f);
@@ -664,14 +660,14 @@ static const f32 g_swatches[24][36] = {
       0.032f,0.032f,0.032f,0.032f,0.032f,0.032f,0.032f,0.032f,0.032f,0.032f,0.032f,0.033f }
 };
 
-static f64 eval_swatch_clamped(i32 swatch_idx, f32 lambda_nm) {
-    if (lambda_nm <= 380.0f) return (f64)g_swatches[swatch_idx][0];
-    if (lambda_nm >= 730.0f) return (f64)g_swatches[swatch_idx][35];
+static f32 eval_swatch_clamped(i32 swatch_idx, f32 lambda_nm) {
+    if (lambda_nm <= 380.0f) return g_swatches[swatch_idx][0];
+    if (lambda_nm >= 730.0f) return g_swatches[swatch_idx][35];
     f32 pos = (lambda_nm - 380.0f) * 0.1f;
     i32 i0 = (i32)pos;
-    if (i0 >= 35) return (f64)g_swatches[swatch_idx][35];
-    f64 t = (f64)(pos - (f32)i0);
-    return f64_lerp(t, (f64)g_swatches[swatch_idx][i0], (f64)g_swatches[swatch_idx][i0 + 1]);
+    if (i0 >= 35) return g_swatches[swatch_idx][35];
+    f32 t = pos - (f32)i0;
+    return f32_lerp(t, g_swatches[swatch_idx][i0], g_swatches[swatch_idx][i0 + 1]);
 }
 
 i32 pbrt_find_sensor_id(const char *sensor_name) {
@@ -708,17 +704,17 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
         memcpy(s->b_lut, g_spec_CIE_Z, sizeof(s->b_lut));
 
         if (wb_temp > 0.0f) {
-            f64 wx = 0.0, wy = 0.0, wz = 0.0;
+            f32 wx = 0.0f, wy = 0.0f, wz = 0.0f;
             for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
                 f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-                f64 d = (f64)pbrt_cie_d_spectrum(wb_temp, lam);
-                wx += d * (f64)g_spec_CIE_X[k];
-                wy += d * (f64)g_spec_CIE_Y[k];
-                wz += d * (f64)g_spec_CIE_Z[k];
+                f32 d = pbrt_cie_d_spectrum(wb_temp, lam);
+                wx += d * g_spec_CIE_X[k];
+                wy += d * g_spec_CIE_Y[k];
+                wz += d * g_spec_CIE_Z[k];
             }
-            Vec3f src_xyz = { (f32)(wx / PBRT_CIE_Y_INTEGRAL),
-                              (f32)(wy / PBRT_CIE_Y_INTEGRAL),
-                              (f32)(wz / PBRT_CIE_Y_INTEGRAL) };
+            Vec3f src_xyz = { wx / PBRT_CIE_Y_INTEGRAL,
+                              wy / PBRT_CIE_Y_INTEGRAL,
+                              wz / PBRT_CIE_Y_INTEGRAL };
             s->xyz_from_sensor_rgb = pbrt_white_balance_mat(pbrt_xyz_to_xy(src_xyz), out_cs->w);
         } else {
             s->xyz_from_sensor_rgb = mat3_identity();
@@ -744,54 +740,53 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
     f32 temp = (wb_temp > 0.0f) ? wb_temp : 6500.0f;
 
     /* Precompute sensorIllum = D(temp) and outIllum over [360..830]nm */
-    f64 sensor_illum[PBRT_N_CIE_SAMPLES];
-    f64 out_illum[PBRT_N_CIE_SAMPLES];
-    f64 sensor_white_g = 0.0;
-    f64 sensor_white_y = 0.0;
-    f64 out_white_y = 0.0;
+    f32 sensor_illum[PBRT_N_CIE_SAMPLES];
+    f32 out_illum[PBRT_N_CIE_SAMPLES];
+    f32 sensor_white_g = 0.0f;
+    f32 sensor_white_y = 0.0f;
+    f32 out_white_y = 0.0f;
 
     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
         f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-        sensor_illum[k] = (f64)pbrt_cie_d_spectrum(temp, lam);
-        out_illum[k] = (f64)pbrt_named_spectrum_eval(out_cs->illuminant_id, lam);
-        sensor_white_g += sensor_illum[k] * (f64)s->g_lut[k];
-        sensor_white_y += sensor_illum[k] * (f64)g_spec_CIE_Y[k];
-        out_white_y += out_illum[k] * (f64)g_spec_CIE_Y[k];
+        sensor_illum[k] = pbrt_cie_d_spectrum(temp, lam);
+        out_illum[k] = pbrt_named_spectrum_eval(out_cs->illuminant_id, lam);
+        sensor_white_g += sensor_illum[k] * s->g_lut[k];
+        sensor_white_y += sensor_illum[k] * g_spec_CIE_Y[k];
+        out_white_y += out_illum[k] * g_spec_CIE_Y[k];
     }
 
     /* Project all 24 ColorChecker swatches over full [360..830]nm with [380..730]nm clamping */
-    f64 A[24][3];
-    f64 B[24][3];
-    f64 y_scale = (sensor_white_y / sensor_white_g) / out_white_y;
+    f32 A[24][3];
+    f32 B[24][3];
+    if (!(sensor_white_g > 0.0f && out_white_y > 0.0f)) return false;
+    f32 y_scale = sensor_white_y / sensor_white_g;
 
     for (i32 sw = 0; sw < 24; ++sw) {
-        f64 cr = 0.0, cg = 0.0, cb = 0.0;
-        f64 ox = 0.0, oy = 0.0, oz = 0.0;
+        f32 cr = 0.0f, cg = 0.0f, cb = 0.0f;
+        f32 ox = 0.0f, oy = 0.0f, oz = 0.0f;
         for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
             f32 lam = PBRT_LAMBDA_MIN + (f32)k;
-            f64 refl = eval_swatch_clamped(sw, lam);
-            f64 rs = refl * sensor_illum[k];
-            f64 ro = refl * out_illum[k];
-            cr += rs * (f64)s->r_lut[k];
-            cg += rs * (f64)s->g_lut[k];
-            cb += rs * (f64)s->b_lut[k];
-            ox += ro * (f64)g_spec_CIE_X[k];
-            oy += ro * (f64)g_spec_CIE_Y[k];
-            oz += ro * (f64)g_spec_CIE_Z[k];
+            f32 refl = eval_swatch_clamped(sw, lam);
+            cr += s->r_lut[k] * refl * sensor_illum[k];
+            cg += s->g_lut[k] * refl * sensor_illum[k];
+            cb += s->b_lut[k] * refl * sensor_illum[k];
+            ox += g_spec_CIE_X[k] * refl * out_illum[k];
+            oy += g_spec_CIE_Y[k] * refl * out_illum[k];
+            oz += g_spec_CIE_Z[k] * refl * out_illum[k];
         }
         A[sw][0] = cr / sensor_white_g;
         A[sw][1] = cg / sensor_white_g;
         A[sw][2] = cb / sensor_white_g;
-        B[sw][0] = ox * y_scale;
-        B[sw][1] = oy * y_scale;
-        B[sw][2] = oz * y_scale;
+        B[sw][0] = (ox / out_white_y) * y_scale;
+        B[sw][1] = (oy / out_white_y) * y_scale;
+        B[sw][2] = (oz / out_white_y) * y_scale;
     }
 
-    /* Linear least squares in f64: M = Transpose(Inverse(A^T A) * (A^T B)) */
-    Mat3d AtA = {{{0}}}, AtB = {{{0}}};
+    /* Linear least squares in f32: M = Transpose(Inverse(A^T A) * (A^T B)) */
+    Mat3 AtA = {{{0}}}, AtB = {{{0}}};
     for (i32 i = 0; i < 3; ++i) {
         for (i32 j = 0; j < 3; ++j) {
-            f64 s_ata = 0.0, s_atb = 0.0;
+            f32 s_ata = 0.0f, s_atb = 0.0f;
             for (i32 r = 0; r < 24; ++r) {
                 s_ata += A[r][i] * A[r][j];
                 s_atb += A[r][i] * B[r][j];
@@ -800,15 +795,15 @@ bool pbrt_pixel_sensor_init(PixelSensor *s, const char *sensor_name,
             AtB.m[i][j] = s_atb;
         }
     }
-    Mat3d AtA_inv;
-    if (!mat3d_inverse(AtA, &AtA_inv)) {
+    Mat3 AtA_inv;
+    if (!mat3_inverse(AtA, &AtA_inv)) {
         s->xyz_from_sensor_rgb = mat3_identity();
         return false;
     }
-    Mat3d Mt = mat3d_mul(AtA_inv, AtB);
+    Mat3 Mt = mat3_mul(AtA_inv, AtB);
     for (i32 i = 0; i < 3; ++i)
         for (i32 j = 0; j < 3; ++j)
-            s->xyz_from_sensor_rgb.m[i][j] = (f32)Mt.m[j][i];
+            s->xyz_from_sensor_rgb.m[i][j] = Mt.m[j][i];
 
     return true;
 }

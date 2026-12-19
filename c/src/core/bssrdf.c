@@ -12,64 +12,62 @@
 
 f32 pbrt_beam_diffusion_ms(f32 sigma_s, f32 sigma_a, f32 g, f32 eta, f32 r) {
     const i32 n_samples = 100;
-    f64 sigmap_s = (f64)sigma_s * (1.0 - (f64)g);
-    f64 sigmap_t = (f64)sigma_a + sigmap_s;
-    if (sigmap_t <= 0.0) return 0.0f;
-    f64 rhop = sigmap_s / sigmap_t;
+    f32 sigmap_s = sigma_s * (1.0f - g);
+    f32 sigmap_t = sigma_a + sigmap_s;
+    if (sigmap_t <= 0.0f) return 0.0f;
+    f32 rhop = sigmap_s / sigmap_t;
 
-    f64 D_g = (2.0 * (f64)sigma_a + sigmap_s) / (3.0 * sigmap_t * sigmap_t);
-    f64 sigma_tr = c_safe_sqrt((f64)sigma_a / D_g);
+    f32 D_g = (2.0f * sigma_a + sigmap_s) / (3.0f * sigmap_t * sigmap_t);
+    f32 sigma_tr = c_safe_sqrtf(sigma_a / D_g);
 
-    f64 fm1 = (f64)pbrt_fresnel_moment1(eta);
-    f64 fm2 = (f64)pbrt_fresnel_moment2(eta);
-    f64 ze = -2.0 * D_g * (1.0 + 3.0 * fm2) / (1.0 - 2.0 * fm1);
-    f64 c_phi = 0.25 * (1.0 - 2.0 * fm1);
-    f64 c_e = 0.5 * (1.0 - 3.0 * fm2);
+    f32 fm1 = pbrt_fresnel_moment1(eta);
+    f32 fm2 = pbrt_fresnel_moment2(eta);
+    f32 ze = -2.0f * D_g * (1.0f + 3.0f * fm2) / (1.0f - 2.0f * fm1);
+    f32 c_phi = 0.25f * (1.0f - 2.0f * fm1);
+    f32 c_e = 0.5f * (1.0f - 3.0f * fm2);
 
-    f64 rd = (f64)r;
-    f64 r2 = rd * rd;
-    f64 inv4pi = 1.0 / (4.0 * PBRT_PI_D);
-    f64 Ed = 0.0;
+    f32 r2 = r * r;
+    f32 inv4pi = PBRT_INV_4PI;
+    f32 Ed = 0.0f;
 
     for (i32 i = 0; i < n_samples; ++i) {
-        f64 u = ((f64)i + 0.5) / (f64)n_samples;
-        f64 zr = -c_log(1.0 - u) / sigmap_t;
-        f64 zv = -zr + 2.0 * ze;
-        f64 dr = c_sqrt(r2 + zr * zr);
-        f64 dv = c_sqrt(r2 + zv * zv);
+        f32 u = ((f32)i + 0.5f) / n_samples;
+        f32 zr = -c_logf(1.0f - u) / sigmap_t;
+        f32 zv = -zr + 2.0f * ze;
+        f32 dr = c_sqrtf(r2 + zr * zr);
+        f32 dv = c_sqrtf(r2 + zv * zv);
 
-        f64 exp_r = c_exp(-sigma_tr * dr);
-        f64 exp_v = c_exp(-sigma_tr * dv);
-        f64 phi_d = (inv4pi / D_g) * (exp_r / dr - exp_v / dv);
-        f64 Edn = inv4pi * (zr * (1.0 + sigma_tr * dr) * exp_r / (dr * dr * dr) -
-                            zv * (1.0 + sigma_tr * dv) * exp_v / (dv * dv * dv));
-        f64 E = phi_d * c_phi + Edn * c_e;
-        f64 kappa = 1.0 - c_exp(-2.0 * sigmap_t * (dr + zr));
+        f32 exp_r = pbrt_fast_exp(-sigma_tr * dr);
+        f32 exp_v = pbrt_fast_exp(-sigma_tr * dv);
+        f32 phi_d = (inv4pi / D_g) * (exp_r / dr - exp_v / dv);
+        f32 Edn = inv4pi * (zr * (1.0f + sigma_tr * dr) * exp_r / (dr * dr * dr) -
+                            zv * (1.0f + sigma_tr * dv) * exp_v / (dv * dv * dv));
+        f32 E = phi_d * c_phi + Edn * c_e;
+        f32 kappa = 1.0f - pbrt_fast_exp(-2.0f * sigmap_t * (dr + zr));
         Ed += kappa * rhop * rhop * E;
     }
-    return (f32)(Ed / (f64)n_samples);
+    return Ed / n_samples;
 }
 
 f32 pbrt_beam_diffusion_ss(f32 sigma_s, f32 sigma_a, f32 g, f32 eta, f32 r) {
-    f64 sigma_t = (f64)sigma_a + (f64)sigma_s;
-    if (sigma_t <= 0.0) return 0.0f;
-    f64 rho = (f64)sigma_s / sigma_t;
-    f64 rd = (f64)r;
-    f64 t_crit = rd * c_safe_sqrt((f64)eta * (f64)eta - 1.0);
+    f32 sigma_t = sigma_a + sigma_s;
+    if (sigma_t <= 0.0f) return 0.0f;
+    f32 rho = sigma_s / sigma_t;
+    f32 t_crit = r * c_safe_sqrtf(eta * eta - 1.0f);
 
     const i32 n_samples = 100;
-    f64 Ess = 0.0;
+    f32 Ess = 0.0f;
     for (i32 i = 0; i < n_samples; ++i) {
-        f64 u = ((f64)i + 0.5) / (f64)n_samples;
-        f64 ti = t_crit - c_log(1.0 - u) / sigma_t;
-        f64 d = c_sqrt(rd * rd + ti * ti);
-        f64 cos_to = ti / d;
-        f64 hg = (f64)pbrt_hg_p((f32)cos_to, g);
-        f64 fr = (f64)pbrt_fr_dielectric((f32)(-cos_to), eta);
-        Ess += rho * c_exp(-sigma_t * (d + t_crit)) / (d * d) *
-               hg * (1.0 - fr) * c_fabs(cos_to);
+        f32 u = ((f32)i + 0.5f) / n_samples;
+        f32 ti = t_crit - c_logf(1.0f - u) / sigma_t;
+        f32 d = c_sqrtf(r * r + ti * ti);
+        f32 cos_to = ti / d;
+        f32 hg = pbrt_hg_p(cos_to, g);
+        f32 fr = pbrt_fr_dielectric(-cos_to, eta);
+        Ess += rho * pbrt_fast_exp(-sigma_t * (d + t_crit)) / (d * d) *
+               hg * (1.0f - fr) * c_fabsf(cos_to);
     }
-    return (f32)(Ess / (f64)n_samples);
+    return Ess / n_samples;
 }
 
 typedef struct BSSRDFComputeCtx {
@@ -106,13 +104,9 @@ void pbrt_compute_beam_diffusion_bssrdf(f32 g, f32 eta, BSSRDFTable *tbl) {
     for (i32 i = 2; i < PBRT_BSSRDF_N_RADIUS; ++i)
         tbl->radius_samples[i] = tbl->radius_samples[i - 1] * 1.2f;
 
-    f64 denom = 1.0 - c_exp(-8.0);
-    for (i32 i = 0; i < PBRT_BSSRDF_N_RHO; ++i) {
-        if (i == PBRT_BSSRDF_N_RHO - 1)
-            tbl->rho_samples[i] = 1.0f;
-        else
-            tbl->rho_samples[i] = (f32)((1.0 - c_exp(-8.0 * (f64)i / (f64)(PBRT_BSSRDF_N_RHO - 1))) / denom);
-    }
+    f32 denom = 1.0f - pbrt_fast_exp(-8.0f);
+    for (i32 i = 0; i < PBRT_BSSRDF_N_RHO; ++i)
+        tbl->rho_samples[i] = (1.0f - pbrt_fast_exp(-8.0f * (f32)i / (PBRT_BSSRDF_N_RHO - 1))) / denom;
 
     BSSRDFComputeCtx ctx = { tbl, g, eta };
     if (sys_parallel_nthreads() > 1)

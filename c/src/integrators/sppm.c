@@ -917,29 +917,28 @@ static void sppm_write_film_worker(i64 start, i64 end, i32 tid, void *raw) {
     PbrtFilm *film = &ctx->scene->film;
     const SPPMPixel *pixels = ctx->pixels;
 
-    const f64 inv_n = 1.0 / (f64)ctx->n_iterations;
-    const f64 total_photons = (f64)ctx->n_iterations * (f64)ctx->photons_per_iter;
-    const f64 max_comp = (f64)film->max_component_value;
-    const bool has_clamp = c_isfinite(max_comp) && max_comp > 0.0;
+    // RGB output is reconstructed in Float. Keep the photon count integral
+    // until the multiply by Pi, and widen only the completed pixel for Film.
+    const f32 n = (f32)ctx->n_iterations;
+    const u64 total_photons = (u64)ctx->n_iterations * (u64)ctx->photons_per_iter;
+    const f32 max_comp = film->max_component_value;
+    const bool has_clamp = c_isfinitef(max_comp) && max_comp > 0.0f;
 
     for (i64 i = start; i < end; ++i) {
         const SPPMPixel *p = &pixels[i];
-        f64 r = (f64)p->radius;
-        f64 denom = total_photons * PBRT_PI_D * r * r;
-        f64 inv_denom = (denom > 0.0) ? (1.0 / denom) : 0.0;
+        f32 denom = (f32)total_photons * PBRT_PI * (p->radius * p->radius);
+        f32 lr = p->ld.x / n + (denom > 0.0f ? p->tau.x / denom : 0.0f);
+        f32 lg = p->ld.y / n + (denom > 0.0f ? p->tau.y / denom : 0.0f);
+        f32 lb = p->ld.z / n + (denom > 0.0f ? p->tau.z / denom : 0.0f);
 
-        f64 lr = (f64)p->ld.x * inv_n + (f64)p->tau.x * inv_denom;
-        f64 lg = (f64)p->ld.y * inv_n + (f64)p->tau.y * inv_denom;
-        f64 lb = (f64)p->ld.z * inv_n + (f64)p->tau.z * inv_denom;
-
-        if (!c_isfinite(lr)) lr = 0.0;
-        if (!c_isfinite(lg)) lg = 0.0;
-        if (!c_isfinite(lb)) lb = 0.0;
+        if (!c_isfinitef(lr)) lr = 0.0f;
+        if (!c_isfinitef(lg)) lg = 0.0f;
+        if (!c_isfinitef(lb)) lb = 0.0f;
 
         if (has_clamp) {
-            f64 m = f64_max(lr, f64_max(lg, lb));
-            if (m > max_comp && m > 0.0) {
-                f64 s = max_comp / m;
+            f32 m = f32_max(lr, f32_max(lg, lb));
+            if (m > max_comp && m > 0.0f) {
+                f32 s = max_comp / m;
                 lr *= s;
                 lg *= s;
                 lb *= s;

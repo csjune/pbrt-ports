@@ -138,7 +138,7 @@ f32   pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl);
 
 /* One cache per sampled wavelength packet, shared across emission events. */
 typedef struct PbrtBlackbodyCache {
-    f64x4 lambda5, lambda_k;
+    f32x4 lambda5, lambda_k;
     bool ready;
 } PbrtBlackbodyCache;
 

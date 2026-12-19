@@ -138,6 +138,46 @@ static void test_sampling_571_and_distributions(void) {
     pbrt_pc2d_destroy(&pc2);
 }
 
+static void test_v4_arithmetic(void) {
+    /* CPU v4 FastExp / Blackbody (550 nm). Ordinary exp is not the same
+     * function. Allow small logf/Fresnel differences in BeamDiffusion. */
+    EXPECT_EQ_I64(f32_to_u32(pbrt_fast_exp(1.0f)), 0x402df485);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(550.0f, 2700.0f)), 0x52089c92);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(550.0f, 6500.0f)), 0x561ca713);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_fresnel_moment1(0.8f)), 0x3cd8b709);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_fresnel_moment2(1.5f)), 0x3e1de4b5);
+    EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(0.75f, 0.25f, 0.0f, 1.5f, 0.5f),
+                    0.0132634351f, 3e-7f);
+    EXPECT_NEAR_F32(pbrt_beam_diffusion_ss(0.75f, 0.25f, 0.0f, 1.5f, 0.5f),
+                    0.005918721668f, 1e-7f);
+
+    /* A plain float dot loses the unit term; a plain double dot does too. */
+    Mat4 a = {0}, b = {0};
+    a.m[0][0] = 0x1p60f;
+    a.m[0][1] = 1.0f;
+    a.m[0][2] = -0x1p60f;
+    b.m[0][0] = b.m[1][0] = b.m[2][0] = 1.0f;
+    EXPECT_TRUE(mat4_mul(a, b).m[0][0] == 1.0f);
+
+    /* (7 * 1) / 3 differs by one ulp from 7 * (1 / 3). */
+    const f32 w[3] = {7.0f, 0.0f, 0.0f};
+    PiecewiseConstant1D d;
+    pbrt_pc1d_init(&d, w, 3, 0.0f, 1.0f);
+    EXPECT_EQ_I64(f32_to_u32(d.func_int), 0x40155555);
+    pbrt_pc1d_destroy(&d);
+    /* Rounding the double total to Float is intentional; an overflowed
+     * total must not turn a valid distribution into two zero PMFs. */
+    const f32 skew[2] = {1.0f, 0x1p-24f};
+    const f32 hdr[2] = {0x1p127f, 0x1p127f};
+    AliasTable table;
+    pbrt_alias_init(&table, skew, 2);
+    EXPECT_TRUE(table.bins[0].p == 1.0f && table.bins[1].p == 0x1p-24f);
+    pbrt_alias_destroy(&table);
+    pbrt_alias_init(&table, hdr, 2);
+    EXPECT_TRUE(table.bins[0].p == 0.5f && table.bins[1].p == 0.5f);
+    pbrt_alias_destroy(&table);
+}
+
 static void test_cdf_windows(void) {
     const i32 sizes[] = { 15, 16, 17, 32, 48, 63, 64, 65, 257, 4097 };
     f32 weights[4097];
@@ -160,10 +200,10 @@ static void test_cdf_windows(void) {
                     f32 x = pbrt_pc1d_sample(&d, u, &pdf, &off);
                     i32 ref = (i32)pbrt_find_interval_f32((usize)n + 1, d.cdf, u);
                     EXPECT_EQ_I64(off, ref);
-                    EXPECT_EQ_I64(f32_to_u32(pdf), f32_to_u32(d.func[ref] * d.inv_func_int));
+                    EXPECT_EQ_I64(f32_to_u32(pdf), f32_to_u32(d.func_int > 0 ? d.func[ref] / d.func_int : 0.0f));
                     f32 du = u - d.cdf[ref], width = d.cdf[ref + 1] - d.cdf[ref];
                     if (width > 0.0f) du /= width;
-                    f32 expected = f32_lerp(((f32)ref + du) * d.inv_n, d.min_val, d.max_val);
+                    f32 expected = f32_lerp(((f32)ref + du) / (f32)n, d.min_val, d.max_val);
                     EXPECT_EQ_I64(f32_to_u32(x), f32_to_u32(expected));
                 }
             }
@@ -854,6 +894,7 @@ int c_main(int argc, char **argv) {
     c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
     TEST_RUN(vecmath_and_transform);
     TEST_RUN(sampling_571_and_distributions);
+    TEST_RUN(v4_arithmetic);
     TEST_RUN(cdf_windows);
     TEST_RUN(zsobol_pixel_cache);
     TEST_RUN(sobol_simd);

@@ -247,8 +247,6 @@ typedef struct PiecewiseConstant1D {
     f32  min_val;
     f32  max_val;
     f32  func_int;
-    f32  inv_func_int;
-    f32  inv_n;
 } PiecewiseConstant1D;
 
 void pbrt_pc1d_init(PiecewiseConstant1D *d, const f32 *f, i32 n, f32 min_val, f32 max_val);

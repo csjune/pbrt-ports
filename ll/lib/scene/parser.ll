@@ -40,9 +40,11 @@
   [4 x float], [4 x float], [4 x float], [4 x float], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -156,7 +158,8 @@
   ptr, i32, i32, %struct.PbrtPlArena, float,
   ptr, i32, i32,
   ptr, i32, i32,
-  ptr, i32, i32
+  ptr, i32, i32,
+  ptr, %struct.FilmOptions
 }
 
 declare ptr @pbrt_alloc_dense(i64)
@@ -637,6 +640,10 @@ done:
 @k_lensfile = private unnamed_addr constant [9 x i8] c"lensfile\00", align 1
 @k_apdiam = private unnamed_addr constant [17 x i8] c"aperturediameter\00", align 1
 @k_focusdist = private unnamed_addr constant [14 x i8] c"focusdistance\00", align 1
+declare ptr @pbrt_colorspace_get_named(ptr captures(none)) nounwind memory(read)
+@k_nbuckets = private unnamed_addr constant [9 x i8] c"nbuckets\00"
+@k_lambdamin = private unnamed_addr constant [10 x i8] c"lambdamin\00"
+@k_lambdamax = private unnamed_addr constant [10 x i8] c"lambdamax\00"
 @k_gbuffer = private unnamed_addr constant [8 x i8] c"gbuffer\00", align 1
 @k_spectral = private unnamed_addr constant [9 x i8] c"spectral\00", align 1
 @k_measured = private unnamed_addr constant [9 x i8] c"measured\00", align 1
@@ -4035,6 +4042,10 @@ film_ok:
   %fk_v = load i32, ptr %fkp_ctx, align 4
   %sc_fk = getelementptr %struct.PbrtFilm, ptr %sc_film, i64 0, i32 8
   store i32 %fk_v, ptr %sc_fk, align 4
+  %fo_src = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 67
+  %fo = load %struct.FilmOptions, ptr %fo_src, align 8
+  %fo_dst = getelementptr %struct.PbrtFilm, ptr %sc_film, i64 0, i32 12
+  store %struct.FilmOptions %fo, ptr %fo_dst, align 8
 
   ; Initialize Camera with final resolution
   %sc_cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
@@ -7537,6 +7548,18 @@ do_film:
   %exr_flag = select i1 %float_exr, i32 8, i32 0
   %film_flags = or i32 %fk_fin, %exr_flag
   store i32 %film_flags, ptr %fkp_d, align 4
+  ; Capture the active color space at Film, not the last one in the world.
+  %f_cs_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 66
+  %f_cs_val = load ptr, ptr %f_cs_p, align 8
+  %buckets = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_nbuckets, i32 16)
+  %lambda_min = call float @pbrt_pl_get_float(ptr %pl, ptr @k_lambdamin, float 360.0)
+  %lambda_max = call float @pbrt_pl_get_float(ptr %pl, ptr @k_lambdamax, float 830.0)
+  %fo1 = insertvalue %struct.FilmOptions zeroinitializer, ptr %f_cs_val, 1
+  %fo2 = insertvalue %struct.FilmOptions %fo1, i32 %buckets, 2
+  %fo3 = insertvalue %struct.FilmOptions %fo2, float %lambda_min, 3
+  %fo4 = insertvalue %struct.FilmOptions %fo3, float %lambda_max, 4
+  %fo_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 67
+  store %struct.FilmOptions %fo4, ptr %fo_p, align 8
   %fn_f = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_filename, ptr null)
   %has_fnf = icmp ne ptr %fn_f, null
   br i1 %has_fnf, label %st_ofn, label %film_res
@@ -7660,7 +7683,7 @@ do_pf:
   %dr = select i1 %bfb, float 0.5, float 1.5
   %dr2 = select i1 %bft, float 2.0, float %dr
   %dr3 = select i1 %bfm, float 2.0, float %dr2
-  %dr4 = select i1 %bfs, float 3.0, float %dr3
+  %dr4 = select i1 %bfs, float 4.0, float %dr3
   %rad_f = call float @pbrt_pl_get_float(ptr %pl, ptr @k_radius, float %dr4)
   %xrad = call float @pbrt_pl_get_float(ptr %pl, ptr @k_xradius, float %rad_f)
   %yrad = call float @pbrt_pl_get_float(ptr %pl, ptr @k_yradius, float %rad_f)
@@ -7696,8 +7719,12 @@ do_cs:
   %cs_is_s = icmp eq i32 %cs_k, 2
   br i1 %cs_is_s, label %cs_eat, label %tok_loop
 cs_eat:
-  call void @pbrt_lex_consume(ptr %lex)
-  br label %tok_loop
+  %cs_name = call ptr @consume_string_arena(ptr %lex, ptr %arena)
+  %cs_named = call ptr @pbrt_colorspace_get_named(ptr %cs_name)
+  %cs_current = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 66
+  store ptr %cs_named, ptr %cs_current, align 8
+  %cs_found = icmp ne ptr %cs_named, null
+  br i1 %cs_found, label %reset_arena, label %cleanup_fail
 
 ; --- Include / Import ---
 do_inc:

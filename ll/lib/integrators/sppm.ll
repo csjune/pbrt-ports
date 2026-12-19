@@ -23,9 +23,11 @@
   [4 x float], [4 x float], [4 x float], [4 x float], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -224,16 +226,7 @@ entry:
   ret %struct.Vec3f %v2
 }
 
-define internal float @power_heuristic(float %f, float %g) nounwind memory(none) alwaysinline {
-entry:
-  %f2 = fmul contract nsz float %f, %f
-  %g2 = fmul contract nsz float %g, %g
-  %sum = fadd contract nsz float %f2, %g2
-  %z = fcmp ole float %sum, 0.0
-  %q = fdiv float %f2, %sum
-  %r = select i1 %z, float 0.0, float %q
-  ret float %r
-}
+declare float @pbrt_power_heuristic(i32, float, i32, float) nounwind memory(none)
 
 define internal void @atomic_fadd(ptr captures(none) %addr, float %delta) nounwind alwaysinline {
 entry:
@@ -719,7 +712,7 @@ accum:
   br i1 %is_dl, label %fin, label %mis
 mis:
   %bpdf = call float @pbrt_bsdf_pdf_full(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.Vec3f %si_wo, %struct.Vec3f %ls_wi, <4 x float> %lams)
-  %w_m = call float @power_heuristic(float %p_light, float %bpdf)
+  %w_m = call float @pbrt_power_heuristic(i32 1, float %p_light, i32 1, float %bpdf)
   br label %fin
 fin:
   %w = phi float [ 1.0, %accum ], [ %w_m, %mis ]
@@ -898,7 +891,7 @@ inf_mis:
   %pl_i = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, i32 %ilid)
   %lpdf_i = call float @pbrt_light_pdf_li(ptr %ilt, %struct.Vec3f %prev_p, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, %struct.Vec3f %rd, i32 1)
   %pdfl_i = fmul float %pl_i, %lpdf_i
-  %w_i = call float @power_heuristic(float %prev_pdf, float %pdfl_i)
+  %w_i = call float @pbrt_power_heuristic(i32 1, float %prev_pdf, i32 1, float %pdfl_i)
   br label %inf_add
 inf_add:
   %wi_f = phi float [ 1.0, %inf_w ], [ %w_i, %inf_mis ]
@@ -996,7 +989,7 @@ al_mis:
   %pl_a = call float @pbrt_light_sampler_pmf(ptr %lsamp, %struct.Vec3f %prev_p, %struct.Vec3f %prev_n, i32 %al_id)
   %lpdf_a = call float @pbrt_light_pdf_li(ptr %alt, %struct.Vec3f %prev_p, %struct.Vec3f %si_p, %struct.Vec3f %si_n, %struct.Vec3f %rd, i32 1)
   %pdfl_a = fmul float %pl_a, %lpdf_a
-  %w_a = call float @power_heuristic(float %prev_pdf, float %pdfl_a)
+  %w_a = call float @pbrt_power_heuristic(i32 1, float %prev_pdf, i32 1, float %pdfl_a)
   br label %al_add
 al_add:
   %wa_f = phi float [ 1.0, %al_w ], [ %w_a, %al_mis ]
@@ -2021,13 +2014,13 @@ wx_step:
 wx_store:
   %wx64 = sext i32 %wx to i64
   %fidx = add nsw i64 %frow, %wx64
-  %foff = shl nsw i64 %fidx, 2
-  %fp0 = getelementptr inbounds float, ptr %film_pix, i64 %foff
-  %v0 = insertelement <4 x float> undef, float %rf, i32 0
+  %fp0 = getelementptr inbounds <4 x double>, ptr %film_pix, i64 %fidx
+  %v0 = insertelement <4 x float> poison, float %rf, i32 0
   %v1 = insertelement <4 x float> %v0, float %gf, i32 1
   %v2 = insertelement <4 x float> %v1, float %bf, i32 2
   %v3 = insertelement <4 x float> %v2, float 1.0, i32 3
-  store <4 x float> %v3, ptr %fp0, align 4
+  %rgbw = fpext <4 x float> %v3 to <4 x double>
+  store <4 x double> %rgbw, ptr %fp0, align 8
   br label %wx_next
 
 wx_next:

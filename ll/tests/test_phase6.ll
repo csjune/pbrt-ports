@@ -74,9 +74,11 @@
 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -1817,14 +1819,13 @@ entry:
   %pix_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1, i32 9
   %pix = load ptr, ptr %pix_p, align 8
   ; Pixel (4, 4) in 8x8 film: index = 4*8 + 4 = 36, offset = 36*4 = 144
-  %prp = getelementptr float, ptr %pix, i64 144
-  %pgp = getelementptr float, ptr %pix, i64 145
-  %pbp = getelementptr float, ptr %pix, i64 146
-  %pwp = getelementptr float, ptr %pix, i64 147
-  %pr = load float, ptr %prp, align 4
-  %pg = load float, ptr %pgp, align 4
-  %pb = load float, ptr %pbp, align 4
-  %pw = load float, ptr %pwp, align 4
+  %cell = getelementptr <4 x double>, ptr %pix, i64 36
+  %rgbw = load <4 x double>, ptr %cell, align 8
+  %values = fptrunc <4 x double> %rgbw to <4 x float>
+  %pr = extractelement <4 x float> %values, i32 0
+  %pg = extractelement <4 x float> %values, i32 1
+  %pb = extractelement <4 x float> %values, i32 2
+  %pw = extractelement <4 x float> %values, i32 3
   %s0 = fadd float %pr, %pg
   %sum = fadd float %s0, %pb
   %kr0 = fcmp ogt float %pw, 0.0

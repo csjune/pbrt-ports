@@ -1175,10 +1175,238 @@ quad_a:
   ret float %qa
 }
 
-; Core double-precision Sphere intersection (object space)
-; Returns 1 if hit, writing non-null out_t, out_p, out_phi.
-; Uses pure-translate/affine ray transform (0 w-div), interior c<0 single-div solver,
-; exterior hb>=0 early miss & o2>4*r2 single-div solver, and skips atan2f when full phi & out_phi==null.
+; v4 Sphere/Cylinder::BasicIntersect. Keep *bounds* until both roots
+; have passed clipping. A midpoint on its own cannot classify a grazing ray.
+%struct.Interval = type { float, float }
+%struct.QuadricRoots = type { %struct.Vec3f, %struct.Vec3f, float, float, i1, i1 }
+declare %struct.Interval @pbrt_interval_from_err(float, float) nounwind memory(none)
+declare %struct.Interval @pbrt_interval_add(%struct.Interval, %struct.Interval) nounwind memory(none)
+declare %struct.Interval @pbrt_interval_sub(%struct.Interval, %struct.Interval) nounwind memory(none)
+declare %struct.Interval @pbrt_interval_mul(%struct.Interval, %struct.Interval) nounwind memory(none)
+declare float @lml_next_float_up(float) nounwind memory(none)
+declare float @lml_next_float_down(float) nounwind memory(none)
+declare float @llvm.minnum.f32(float, float)
+declare float @llvm.vector.reduce.fmin.v4f32(<4 x float>)
+declare float @llvm.vector.reduce.fmax.v4f32(<4 x float>)
+
+define internal float @qi_mid(%struct.Interval %i) nounwind alwaysinline memory(none) {
+entry:
+  %lo = extractvalue %struct.Interval %i, 0
+  %hi = extractvalue %struct.Interval %i, 1
+  %s = fadd float %lo, %hi
+  %m = fmul float %s, 0.5
+  ret float %m
+}
+
+define internal %struct.Interval @qi_sqr(%struct.Interval %i) nounwind alwaysinline memory(none) {
+entry:
+  %l = extractvalue %struct.Interval %i, 0
+  %h = extractvalue %struct.Interval %i, 1
+  %al = call float @llvm.fabs.f32(float %l)
+  %ah = call float @llvm.fabs.f32(float %h)
+  %m = call float @llvm.minnum.f32(float %al, float %ah)
+  %n = call float @llvm.maxnum.f32(float %al, float %ah)
+  %m2 = fmul float %m, %m
+  %n2 = fmul float %n, %n
+  %l2 = call float @lml_next_float_down(float %m2)
+  %hi = call float @lml_next_float_up(float %n2)
+  %neg = fcmp ole float %l, 0.0
+  %pos = fcmp oge float %h, 0.0
+  %cross = and i1 %neg, %pos
+  %lo = select i1 %cross, float 0.0, float %l2
+  %v = insertvalue %struct.Interval poison, float %lo, 0
+  %r = insertvalue %struct.Interval %v, float %hi, 1
+  ret %struct.Interval %r
+}
+
+define internal %struct.Interval @qi_sqrt(%struct.Interval %i) nounwind alwaysinline memory(none) {
+entry:
+  %l = extractvalue %struct.Interval %i, 0
+  %h = extractvalue %struct.Interval %i, 1
+  %lc = call float @llvm.maxnum.f32(float %l, float 0.0)
+  %a = call float @llvm.sqrt.f32(float %lc)
+  %b = call float @llvm.sqrt.f32(float %h)
+  %down = call float @lml_next_float_down(float %a)
+  %lo = call float @llvm.maxnum.f32(float %down, float 0.0)
+  %hi = call float @lml_next_float_up(float %b)
+  %v = insertvalue %struct.Interval poison, float %lo, 0
+  %r = insertvalue %struct.Interval %v, float %hi, 1
+  ret %struct.Interval %r
+}
+
+; min/max commute with a one-ULP outward step. Include all four quotients.
+define internal %struct.Interval @qi_div(%struct.Interval %a, %struct.Interval %b) nounwind alwaysinline memory(none) {
+entry:
+  %a0 = extractvalue %struct.Interval %a, 0
+  %a1 = extractvalue %struct.Interval %a, 1
+  %b0 = extractvalue %struct.Interval %b, 0
+  %b1 = extractvalue %struct.Interval %b, 1
+  %left = fcmp ole float %b0, 0.0
+  %right = fcmp oge float %b1, 0.0
+  %cross = and i1 %left, %right
+  %x0 = insertelement <4 x float> poison, float %a0, i32 0
+  %x1 = insertelement <4 x float> %x0, float %a1, i32 1
+  %y0 = insertelement <4 x float> poison, float %b0, i32 0
+  %y1 = insertelement <4 x float> %y0, float %b1, i32 1
+  %x = shufflevector <4 x float> %x1, <4 x float> poison, <4 x i32> <i32 0, i32 1, i32 0, i32 1>
+  %y = shufflevector <4 x float> %y1, <4 x float> poison, <4 x i32> <i32 0, i32 0, i32 1, i32 1>
+  %q = fdiv <4 x float> %x, %y
+  %l = call float @llvm.vector.reduce.fmin.v4f32(<4 x float> %q)
+  %h = call float @llvm.vector.reduce.fmax.v4f32(<4 x float> %q)
+  %lo = call float @lml_next_float_down(float %l)
+  %hi = call float @lml_next_float_up(float %h)
+  %v = insertvalue %struct.Interval poison, float %lo, 0
+  %r = insertvalue %struct.Interval %v, float %hi, 1
+  %out = select i1 %cross, %struct.Interval { float 0xFFF0000000000000, float 0x7FF0000000000000 }, %struct.Interval %r
+  ret %struct.Interval %out
+}
+
+; Transform exact world coordinates into object-space intervals. Affine
+; translation contributes to the point error only, never to the vector.
+define internal %struct.Interval @qi_transform(<4 x float> %row, %struct.Vec3f %p, i1 %point) nounwind alwaysinline memory(none) {
+entry:
+  %x = extractvalue %struct.Vec3f %p, 0
+  %y = extractvalue %struct.Vec3f %p, 1
+  %z = extractvalue %struct.Vec3f %p, 2
+  %m0 = extractelement <4 x float> %row, i32 0
+  %m1 = extractelement <4 x float> %row, i32 1
+  %m2 = extractelement <4 x float> %row, i32 2
+  %m3 = extractelement <4 x float> %row, i32 3
+  %a = fmul float %m0, %x
+  %b = fmul float %m1, %y
+  %c = fmul float %m2, %z
+  %d = select i1 %point, float %m3, float 0.0
+  %ab = fadd float %a, %b
+  %cd = fadd float %c, %d
+  %s = fadd float %ab, %cd
+  %aa = call float @llvm.fabs.f32(float %a)
+  %bb = call float @llvm.fabs.f32(float %b)
+  %cc = call float @llvm.fabs.f32(float %c)
+  %dd = call float @llvm.fabs.f32(float %d)
+  %sum2 = fadd float %aa, %bb
+  %sum3 = fadd float %sum2, %cc
+  %sum4 = fadd float %sum3, %dd
+  %gamma = call float @pbrt_gamma(i32 3)
+  %e = fmul float %gamma, %sum4
+  %i = call %struct.Interval @pbrt_interval_from_err(float %s, float %e)
+  ret %struct.Interval %i
+}
+
+define internal %struct.QuadricRoots @quadric_roots(ptr captures(none) %mi, %struct.Vec3f %ro, %struct.Vec3f %rd, float %radius, float %tmax, i1 %sphere) nounwind memory(argmem: read) {
+entry:
+  %rowpx = getelementptr <4 x float>, ptr %mi, i64 0
+  %rowx = load <4 x float>, ptr %rowpx, align 4
+  %ox = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %ro, i1 true)
+  %dx = call %struct.Interval @qi_transform(<4 x float> %rowx, %struct.Vec3f %rd, i1 false)
+  %rowpy = getelementptr <4 x float>, ptr %mi, i64 1
+  %rowy = load <4 x float>, ptr %rowpy, align 4
+  %oy = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %ro, i1 true)
+  %dy = call %struct.Interval @qi_transform(<4 x float> %rowy, %struct.Vec3f %rd, i1 false)
+  %rowpz = getelementptr <4 x float>, ptr %mi, i64 2
+  %rowz = load <4 x float>, ptr %rowpz, align 4
+  %oz = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %ro, i1 true)
+  %dz = call %struct.Interval @qi_transform(<4 x float> %rowz, %struct.Vec3f %rd, i1 false)
+  ; a = dot(d,d), b = 2 dot(d,o), c = dot(o,o) - r^2 (omit z for cylinders).
+  %r0 = insertvalue %struct.Interval poison, float %radius, 0
+  %r = insertvalue %struct.Interval %r0, float %radius, 1
+  %ax = call %struct.Interval @qi_sqr(%struct.Interval %dx)
+  %ay = call %struct.Interval @qi_sqr(%struct.Interval %dy)
+  %az = call %struct.Interval @qi_sqr(%struct.Interval %dz)
+  %axy = call %struct.Interval @pbrt_interval_add(%struct.Interval %ax, %struct.Interval %ay)
+  %axyz = call %struct.Interval @pbrt_interval_add(%struct.Interval %axy, %struct.Interval %az)
+  %a = select i1 %sphere, %struct.Interval %axyz, %struct.Interval %axy
+  %odx = call %struct.Interval @pbrt_interval_mul(%struct.Interval %dx, %struct.Interval %ox)
+  %ody = call %struct.Interval @pbrt_interval_mul(%struct.Interval %dy, %struct.Interval %oy)
+  %odz = call %struct.Interval @pbrt_interval_mul(%struct.Interval %dz, %struct.Interval %oz)
+  %odxy = call %struct.Interval @pbrt_interval_add(%struct.Interval %odx, %struct.Interval %ody)
+  %odxyz = call %struct.Interval @pbrt_interval_add(%struct.Interval %odxy, %struct.Interval %odz)
+  %od = select i1 %sphere, %struct.Interval %odxyz, %struct.Interval %odxy
+  %oox = call %struct.Interval @qi_sqr(%struct.Interval %ox)
+  %ooy = call %struct.Interval @qi_sqr(%struct.Interval %oy)
+  %ooz = call %struct.Interval @qi_sqr(%struct.Interval %oz)
+  %ooxy = call %struct.Interval @pbrt_interval_add(%struct.Interval %oox, %struct.Interval %ooy)
+  %ooxyz = call %struct.Interval @pbrt_interval_add(%struct.Interval %ooxy, %struct.Interval %ooz)
+  %oo = select i1 %sphere, %struct.Interval %ooxyz, %struct.Interval %ooxy
+  %b = call %struct.Interval @pbrt_interval_mul(%struct.Interval %od, %struct.Interval { float 2.0, float 2.0 })
+  %rsq = call %struct.Interval @qi_sqr(%struct.Interval %r)
+  %c = call %struct.Interval @pbrt_interval_sub(%struct.Interval %oo, %struct.Interval %rsq)
+  ; Evaluate the discriminant via the closest point, not b*b - 4*a*c.
+  %a2 = call %struct.Interval @pbrt_interval_mul(%struct.Interval %a, %struct.Interval { float 2.0, float 2.0 })
+  %f = call %struct.Interval @qi_div(%struct.Interval %b, %struct.Interval %a2)
+  %fdx = call %struct.Interval @pbrt_interval_mul(%struct.Interval %f, %struct.Interval %dx)
+  %vx = call %struct.Interval @pbrt_interval_sub(%struct.Interval %ox, %struct.Interval %fdx)
+  %fdy = call %struct.Interval @pbrt_interval_mul(%struct.Interval %f, %struct.Interval %dy)
+  %vy = call %struct.Interval @pbrt_interval_sub(%struct.Interval %oy, %struct.Interval %fdy)
+  %fdz = call %struct.Interval @pbrt_interval_mul(%struct.Interval %f, %struct.Interval %dz)
+  %vz = call %struct.Interval @pbrt_interval_sub(%struct.Interval %oz, %struct.Interval %fdz)
+  %len2x = call %struct.Interval @qi_sqr(%struct.Interval %vx)
+  %len2y = call %struct.Interval @qi_sqr(%struct.Interval %vy)
+  %len2z = call %struct.Interval @qi_sqr(%struct.Interval %vz)
+  %len2xy = call %struct.Interval @pbrt_interval_add(%struct.Interval %len2x, %struct.Interval %len2y)
+  %len2xyz = call %struct.Interval @pbrt_interval_add(%struct.Interval %len2xy, %struct.Interval %len2z)
+  %len2 = select i1 %sphere, %struct.Interval %len2xyz, %struct.Interval %len2xy
+  %len = call %struct.Interval @qi_sqrt(%struct.Interval %len2)
+  %a4 = call %struct.Interval @pbrt_interval_mul(%struct.Interval %a, %struct.Interval { float 4.0, float 4.0 })
+  %sum = call %struct.Interval @pbrt_interval_add(%struct.Interval %r, %struct.Interval %len)
+  %part = call %struct.Interval @pbrt_interval_mul(%struct.Interval %a4, %struct.Interval %sum)
+  %diff = call %struct.Interval @pbrt_interval_sub(%struct.Interval %r, %struct.Interval %len)
+  %disc = call %struct.Interval @pbrt_interval_mul(%struct.Interval %part, %struct.Interval %diff)
+  %lower = extractvalue %struct.Interval %disc, 0
+  %real = fcmp oge float %lower, 0.0
+  br i1 %real, label %solve, label %miss
+solve:
+  %sqrt = call %struct.Interval @qi_sqrt(%struct.Interval %disc)
+  %bm = call float @qi_mid(%struct.Interval %b)
+  %neg = fcmp olt float %bm, 0.0
+  %minus = call %struct.Interval @pbrt_interval_sub(%struct.Interval %b, %struct.Interval %sqrt)
+  %plus = call %struct.Interval @pbrt_interval_add(%struct.Interval %b, %struct.Interval %sqrt)
+  %term = select i1 %neg, %struct.Interval %minus, %struct.Interval %plus
+  %q = call %struct.Interval @pbrt_interval_mul(%struct.Interval %term, %struct.Interval { float -0.5, float -0.5 })
+  %u = call %struct.Interval @qi_div(%struct.Interval %q, %struct.Interval %a)
+  %v = call %struct.Interval @qi_div(%struct.Interval %c, %struct.Interval %q)
+  %ul = extractvalue %struct.Interval %u, 0
+  %vl = extractvalue %struct.Interval %v, 0
+  %swap = fcmp ogt float %ul, %vl
+  %t0 = select i1 %swap, %struct.Interval %v, %struct.Interval %u
+  %t1 = select i1 %swap, %struct.Interval %u, %struct.Interval %v
+  %l0 = extractvalue %struct.Interval %t0, 0
+  %h0 = extractvalue %struct.Interval %t0, 1
+  %l1 = extractvalue %struct.Interval %t1, 0
+  %h1 = extractvalue %struct.Interval %t1, 1
+  %inside = fcmp ole float %l0, 0.0
+  %end = select i1 %inside, float %h1, float %h0
+  %positive = fcmp ogt float %l1, 0.0
+  %fits = fcmp ole float %end, %tmax
+  %near_fits = fcmp ole float %h0, %tmax
+  %ok = and i1 %fits, %near_fits
+  %valid = and i1 %ok, %positive
+  br i1 %valid, label %hit, label %miss
+miss:
+  ret %struct.QuadricRoots zeroinitializer
+hit:
+  %omx = call float @qi_mid(%struct.Interval %ox)
+  %omy = call float @qi_mid(%struct.Interval %oy)
+  %omz = call float @qi_mid(%struct.Interval %oz)
+  %oi = call %struct.Vec3f @pbrt_vec3_make(float %omx, float %omy, float %omz)
+  %dmx = call float @qi_mid(%struct.Interval %dx)
+  %dmy = call float @qi_mid(%struct.Interval %dy)
+  %dmz = call float @qi_mid(%struct.Interval %dz)
+  %di = call %struct.Vec3f @pbrt_vec3_make(float %dmx, float %dmy, float %dmz)
+  %near = call float @qi_mid(%struct.Interval %t0)
+  %far = call float @qi_mid(%struct.Interval %t1)
+  %first = select i1 %inside, float %far, float %near
+  %can_retry = fcmp ole float %h1, %tmax
+  %outside = xor i1 %inside, true
+  %retry = and i1 %can_retry, %outside
+  %res0 = insertvalue %struct.QuadricRoots poison, %struct.Vec3f %oi, 0
+  %res1 = insertvalue %struct.QuadricRoots %res0, %struct.Vec3f %di, 1
+  %res2 = insertvalue %struct.QuadricRoots %res1, float %first, 2
+  %res3 = insertvalue %struct.QuadricRoots %res2, float %far, 3
+  %res4 = insertvalue %struct.QuadricRoots %res3, i1 %retry, 4
+  %res5 = insertvalue %struct.QuadricRoots %res4, i1 true, 5
+  ret %struct.QuadricRoots %res5
+}
+
 define internal i32 @sphere_basic_intersect(ptr readonly captures(none) %shape, %struct.Vec3f %ro_w, %struct.Vec3f %rd_w, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_p, ptr writeonly captures(none) %out_phi) nounwind memory(argmem: readwrite) {
 entry:
   %xfp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
@@ -1191,148 +1419,21 @@ entry:
   %zmin = load float, ptr %p1p, align 4
   %zmax = load float, ptr %p2p, align 4
   %phimax = load float, ptr %p3p, align 4
-
-  %is_tr = call i1 @mat4_is_pure_translate(ptr %mi)
-  br i1 %is_tr, label %xf_tr, label %xf_aff
-
-xf_tr:
-  %tr0p = getelementptr %struct.SquareMatrix4, ptr %mi, i64 0, i32 0, i64 0, i64 3
-  %tr1p = getelementptr %struct.SquareMatrix4, ptr %mi, i64 0, i32 0, i64 1, i64 3
-  %tr2p = getelementptr %struct.SquareMatrix4, ptr %mi, i64 0, i32 0, i64 2, i64 3
-  %tx_i = load float, ptr %tr0p, align 4
-  %ty_i = load float, ptr %tr1p, align 4
-  %tz_i = load float, ptr %tr2p, align 4
-  %rwx = extractvalue %struct.Vec3f %ro_w, 0
-  %rwy = extractvalue %struct.Vec3f %ro_w, 1
-  %rwz = extractvalue %struct.Vec3f %ro_w, 2
-  %otx = fadd float %rwx, %tx_i
-  %oty = fadd float %rwy, %ty_i
-  %otz = fadd float %rwz, %tz_i
-  %oi_tr = call %struct.Vec3f @pbrt_vec3_make(float %otx, float %oty, float %otz)
-  br label %xf_done
-
-xf_aff:
-  %oi_af = call %struct.Vec3f @mat4_apply_point_affine(ptr %mi, %struct.Vec3f %ro_w)
-  %di_af = call %struct.Vec3f @mat4_apply_vec_affine(ptr %mi, %struct.Vec3f %rd_w)
-  br label %xf_done
-
-xf_done:
-  %oi = phi %struct.Vec3f [ %oi_tr, %xf_tr ], [ %oi_af, %xf_aff ]
-  %di = phi %struct.Vec3f [ %rd_w, %xf_tr ], [ %di_af, %xf_aff ]
-
-  %oix = extractvalue %struct.Vec3f %oi, 0
-  %oiy = extractvalue %struct.Vec3f %oi, 1
-  %oiz = extractvalue %struct.Vec3f %oi, 2
-  %dix = extractvalue %struct.Vec3f %di, 0
-  %diy = extractvalue %struct.Vec3f %di, 1
-  %diz = extractvalue %struct.Vec3f %di, 2
-  %oxd = fpext float %oix to double
-  %oyd = fpext float %oiy to double
-  %ozd = fpext float %oiz to double
-  %dxd = fpext float %dix to double
-  %dyd = fpext float %diy to double
-  %dzd = fpext float %diz to double
-  %rd = fpext float %rad to double
-  %tmaxd = fpext float %tmax to double
-
-  ; a = |d|^2, hb = dot(d, o), o2 = |o|^2, r2 = rad^2
-  %ax = fmul double %dxd, %dxd
-  %a0 = call double @llvm.fmuladd.f64(double %dyd, double %dyd, double %ax)
-  %a = call double @llvm.fmuladd.f64(double %dzd, double %dzd, double %a0)
-  %azero = fcmp ule double %a, 0.0
-  %tm_bad = fcmp ule double %tmaxd, 0.0
-  %s_bad = or i1 %azero, %tm_bad
-  br i1 %s_bad, label %miss, label %classify
-
-classify:
-  %bx = fmul double %dxd, %oxd
-  %b0 = call double @llvm.fmuladd.f64(double %dyd, double %oyd, double %bx)
-  %hb = call double @llvm.fmuladd.f64(double %dzd, double %ozd, double %b0)
-  %cx = fmul double %oxd, %oxd
-  %c0 = call double @llvm.fmuladd.f64(double %oyd, double %oyd, double %cx)
-  %o2 = call double @llvm.fmuladd.f64(double %ozd, double %ozd, double %c0)
-  %r2 = fmul double %rd, %rd
-  %c = fsub double %o2, %r2
-  %inside = fcmp olt double %c, 0.0
-  br i1 %inside, label %solve_inside, label %solve_outside
-
-; Ray starts INSIDE sphere (c < 0): hb^2 + a*(-c) is sum of two positives (zero cancellation!),
-; and t0 < 0 < t1 guaranteed -> single vsqrtsd + single vdivsd!
-solve_inside:
-  %neg_c = fsub double %r2, %o2
-  %hb2 = fmul double %hb, %hb
-  %hd2_in = call double @llvm.fmuladd.f64(double %a, double %neg_c, double %hb2)
-  %hd_in = call double @llvm.sqrt.f64(double %hd2_in)
-  %hb_ge0 = fcmp oge double %hb, 0.0
-  %hd_p_hb = fadd double %hd_in, %hb
-  %hd_m_hb = fsub double %hd_in, %hb
-  %num_in = select i1 %hb_ge0, double %neg_c, double %hd_m_hb
-  %den_in = select i1 %hb_ge0, double %hd_p_hb, double %a
-  %t1_in = fdiv double %num_in, %den_in
-  %in_far = fcmp ugt double %t1_in, %tmaxd
-  %in_lo = fcmp ule double %t1_in, 0.0
-  %in_bad = or i1 %in_far, %in_lo
-  br i1 %in_bad, label %miss, label %chk_anyhit_fast
-
-; Ray starts OUTSIDE/ON sphere (c >= 0): if hb >= 0, no positive root exists -> instant miss (0 div, 0 sqrt!)
-solve_outside:
-  %away = fcmp uge double %hb, 0.0
-  br i1 %away, label %miss, label %out_disc
-
-out_disc:
-  %inv_a = fdiv double 1.0, %a
-  %nhb = fneg double %hb
-  %tmid = fmul double %nhb, %inv_a
-  %vx = call double @llvm.fmuladd.f64(double %tmid, double %dxd, double %oxd)
-  %vy = call double @llvm.fmuladd.f64(double %tmid, double %dyd, double %oyd)
-  %vz = call double @llvm.fmuladd.f64(double %tmid, double %dzd, double %ozd)
-  %vx2 = fmul double %vx, %vx
-  %v2a = call double @llvm.fmuladd.f64(double %vy, double %vy, double %vx2)
-  %v2 = call double @llvm.fmuladd.f64(double %vz, double %vz, double %v2a)
-  %r2mv2 = fsub double %r2, %v2
-  %neg_d = fcmp ult double %r2mv2, 0.0
-  br i1 %neg_d, label %miss, label %out_roots
-
-out_roots:
-  %hdisc2 = fmul double %a, %r2mv2
-  %hdisc = call double @llvm.sqrt.f64(double %hdisc2)
-  %q = fadd double %nhb, %hdisc ; > 0 strictly since nhb > 0 & hdisc >= 0
-  %t1_out = fmul double %q, %inv_a
-  %r2_4 = fmul double 4.0, %r2
-  %is_far = fcmp ogt double %o2, %r2_4
-  br i1 %is_far, label %t0_far, label %t0_near
-
-t0_far:
-  %dt_far = fmul double %hdisc, %inv_a
-  %t0_f = fsub double %tmid, %dt_far
-  br label %out_pick
-
-t0_near:
-  %t0_n = fdiv double %c, %q
-  br label %out_pick
-
-out_pick:
-  %t0_out = phi double [ %t0_f, %t0_far ], [ %t0_n, %t0_near ]
-  %o0 = fcmp ugt double %t0_out, %tmaxd
-  br i1 %o0, label %miss, label %out_sel
-
-out_sel:
-  %use_t1_o = fcmp ule double %t0_out, 0.0
-  %th0_o = select i1 %use_t1_o, double %t1_out, double %t0_out
-  %too_far0 = fcmp ugt double %th0_o, %tmaxd
-  %too_lo0 = fcmp ule double %th0_o, 0.0
-  %bad_th0 = or i1 %too_far0, %too_lo0
-  br i1 %bad_th0, label %miss, label %chk_anyhit_fast
-
-chk_anyhit_fast:
-  %th0 = phi double [ %t1_in, %solve_inside ], [ %th0_o, %out_sel ]
-  %t1 = phi double [ %t1_in, %solve_inside ], [ %t1_out, %out_sel ]
-  %use_t1 = phi i1 [ true, %solve_inside ], [ %use_t1_o, %out_sel ]
+  %roots = call %struct.QuadricRoots @quadric_roots(ptr %mi, %struct.Vec3f %ro_w, %struct.Vec3f %rd_w, float %rad, float %tmax, i1 true)
+  %oi = extractvalue %struct.QuadricRoots %roots, 0
+  %di = extractvalue %struct.QuadricRoots %roots, 1
+  %th0 = extractvalue %struct.QuadricRoots %roots, 2
+  %t1 = extractvalue %struct.QuadricRoots %roots, 3
+  %retry = extractvalue %struct.QuadricRoots %roots, 4
+  %valid = extractvalue %struct.QuadricRoots %roots, 5
+  %last = xor i1 %retry, true
+  br i1 %valid, label %pick, label %miss
+pick:
   %nrad = fneg float %rad
   %full_z0 = fcmp ole float %zmin, %nrad
   %full_z1 = fcmp oge float %zmax, %rad
   %full_z = and i1 %full_z0, %full_z1
-  %full_phi = fcmp oge float %phimax, 0x401921FA00000000 ; >= 6.28318 (~2*pi)
+  %full_phi = fcmp oge float %phimax, 0x401921FB60000000
   %no_out_p = icmp eq ptr %out_p, null
   %no_out_phi = icmp eq ptr %out_phi, null
   %skip_phi = and i1 %full_phi, %no_out_phi
@@ -1344,16 +1445,14 @@ anyhit_ok:
   %has_ot_a = icmp ne ptr %out_t, null
   br i1 %has_ot_a, label %anyhit_st_t, label %anyhit_ret
 anyhit_st_t:
-  %thf_a = fptrunc double %th0 to float
-  store float %thf_a, ptr %out_t, align 4
+  store float %th0, ptr %out_t, align 4
   br label %anyhit_ret
 anyhit_ret:
   ret i32 1
 
 test_hit:
-  %th = phi double [ %th0, %chk_anyhit_fast ], [ %t1, %retry_t1 ]
-  %is_second = phi i1 [ %use_t1, %chk_anyhit_fast ], [ true, %retry_t1 ]
-  %thf = fptrunc double %th to float
+  %thf = phi float [ %th0, %pick ], [ %t1, %retry_t1 ]
+  %is_second = phi i1 [ %last, %pick ], [ true, %retry_t1 ]
   %dt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %di, float %thf)
   %ph0 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %oi, %struct.Vec3f %dt)
   %plen = call float @pbrt_vec3_len(%struct.Vec3f %ph0)
@@ -1397,12 +1496,7 @@ eval_phi:
   br i1 %clipped_p, label %chk_retry, label %hit_ok
 
 chk_retry:
-  br i1 %is_second, label %miss, label %chk_t1
-chk_t1:
-  %t1_far = fcmp ugt double %t1, %tmaxd
-  %t1_lo = fcmp ule double %t1, 0.0
-  %t1_bad = or i1 %t1_far, %t1_lo
-  br i1 %t1_bad, label %miss, label %retry_t1
+  br i1 %is_second, label %miss, label %retry_t1
 retry_t1:
   br label %test_hit
 
@@ -1512,7 +1606,7 @@ miss:
   ret i32 0
 }
 
-; Core double-precision Cylinder intersection (object space); skips atan2f/reproj when full phi & intersect_p.
+; Cylinder in object space; skips atan2f/reproj when full phi & intersect_p.
 define internal i32 @cylinder_basic_intersect(ptr readonly captures(none) %shape, %struct.Vec3f %ro_w, %struct.Vec3f %rd_w, float %tmax, ptr writeonly captures(none) %out_t, ptr writeonly captures(none) %out_p, ptr writeonly captures(none) %out_phi) nounwind memory(argmem: readwrite) {
 entry:
   %xfp = getelementptr inbounds %struct.PbrtShape, ptr %shape, i64 0, i32 1
@@ -1525,79 +1619,31 @@ entry:
   %zmin = load float, ptr %p1p, align 4
   %zmax = load float, ptr %p2p, align 4
   %phimax = load float, ptr %p3p, align 4
-
-  %oi = call %struct.Vec3f @mat4_apply_point_affine(ptr %mi, %struct.Vec3f %ro_w)
-  %di = call %struct.Vec3f @mat4_apply_vec_affine(ptr %mi, %struct.Vec3f %rd_w)
+  %roots = call %struct.QuadricRoots @quadric_roots(ptr %mi, %struct.Vec3f %ro_w, %struct.Vec3f %rd_w, float %rad, float %tmax, i1 false)
+  %oi = extractvalue %struct.QuadricRoots %roots, 0
+  %di = extractvalue %struct.QuadricRoots %roots, 1
+  %th0 = extractvalue %struct.QuadricRoots %roots, 2
+  %t1 = extractvalue %struct.QuadricRoots %roots, 3
+  %retry = extractvalue %struct.QuadricRoots %roots, 4
+  %valid = extractvalue %struct.QuadricRoots %roots, 5
+  %last = xor i1 %retry, true
+  br i1 %valid, label %pick, label %miss
+pick:
   %oix = extractvalue %struct.Vec3f %oi, 0
   %oiy = extractvalue %struct.Vec3f %oi, 1
   %dix = extractvalue %struct.Vec3f %di, 0
   %diy = extractvalue %struct.Vec3f %di, 1
-  %oxd = fpext float %oix to double
-  %oyd = fpext float %oiy to double
-  %dxd = fpext float %dix to double
-  %dyd = fpext float %diy to double
-  %rd = fpext float %rad to double
-  %tmaxd = fpext float %tmax to double
-
-  %ax = fmul double %dxd, %dxd
-  %ay = fmul double %dyd, %dyd
-  %a = fadd double %ax, %ay
-  %az = fcmp ule double %a, 0.0
-  %tm_bad = fcmp ule double %tmaxd, 0.0
-  %c_bad = or i1 %az, %tm_bad
-  br i1 %c_bad, label %miss, label %solve
-solve:
-  %bx = fmul double %dxd, %oxd
-  %by = fmul double %dyd, %oyd
-  %b0 = fadd double %bx, %by
-  %b = fmul double 2.0, %b0
-  %cx = fmul double %oxd, %oxd
-  %cy = fmul double %oyd, %oyd
-  %c0 = fadd double %cx, %cy
-  %r2 = fmul double %rd, %rd
-  %c = fsub double %c0, %r2
-  %b2 = fmul double %b, %b
-  %ac4a = fmul double 4.0, %a
-  %ac4 = fmul double %ac4a, %c
-  %disc = fsub double %b2, %ac4
-  %negd = fcmp ult double %disc, 0.0
-  br i1 %negd, label %miss, label %roots
-roots:
-  %rdisc = call double @llvm.sqrt.f64(double %disc)
-  %bneg = fcmp olt double %b, 0.0
-  %bmr = fsub double %b, %rdisc
-  %bpr = fadd double %b, %rdisc
-  %bsel = select i1 %bneg, double %bmr, double %bpr
-  %q = fmul double -0.5, %bsel
-  %t0_raw = fdiv double %q, %a
-  %qz = fcmp oeq double %q, 0.0
-  %t1_div = fdiv double %c, %q
-  %t1_raw = select i1 %qz, double %t0_raw, double %t1_div
-  %sw = fcmp ogt double %t0_raw, %t1_raw
-  %t0 = select i1 %sw, double %t1_raw, double %t0_raw
-  %t1 = select i1 %sw, double %t0_raw, double %t1_raw
-  %o0 = fcmp ugt double %t0, %tmaxd
-  %o1 = fcmp ule double %t1, 0.0
-  %oob = or i1 %o0, %o1
-  br i1 %oob, label %miss, label %pick
-pick:
-  %use1 = fcmp ule double %t0, 0.0
-  %th0 = select i1 %use1, double %t1, double %t0
-  %tf0 = fcmp ugt double %th0, %tmaxd
-  %tl0 = fcmp ule double %th0, 0.0
-  %tbad0 = or i1 %tf0, %tl0
-  %full_phi = fcmp oge float %phimax, 0x401921FA00000000 ; >= 6.28318 (~2*pi)
+  %full_phi = fcmp oge float %phimax, 0x401921FB60000000
   %no_ophi = icmp eq ptr %out_phi, null
   %no_op = icmp eq ptr %out_p, null
   %skip_phi = and i1 %full_phi, %no_ophi
   %skip_reproj = and i1 %skip_phi, %no_op
   %oiz = extractvalue %struct.Vec3f %oi, 2
   %diz = extractvalue %struct.Vec3f %di, 2
-  br i1 %tbad0, label %miss, label %test_h
+  br label %test_h
 test_h:
-  %th = phi double [ %th0, %pick ], [ %t1, %retry1 ]
-  %is2 = phi i1 [ %use1, %pick ], [ true, %retry1 ]
-  %thf = fptrunc double %th to float
+  %thf = phi float [ %th0, %pick ], [ %t1, %retry1 ]
+  %is2 = phi i1 [ %last, %pick ], [ true, %retry1 ]
   %pz = call float @llvm.fmuladd.f32(float %diz, float %thf, float %oiz)
   %cz0 = fcmp ult float %pz, %zmin
   %cz1 = fcmp ugt float %pz, %zmax
@@ -1638,12 +1684,7 @@ eval_phi:
   %cp = fcmp ugt float %phi, %phimax
   br i1 %cp, label %chk_r1, label %hit
 chk_r1:
-  br i1 %is2, label %miss, label %chk_t1
-chk_t1:
-  %t1f = fcmp ugt double %t1, %tmaxd
-  %t1l = fcmp ule double %t1, 0.0
-  %t1bad = or i1 %t1f, %t1l
-  br i1 %t1bad, label %miss, label %retry1
+  br i1 %is2, label %miss, label %retry1
 retry1:
   br label %test_h
 hit:

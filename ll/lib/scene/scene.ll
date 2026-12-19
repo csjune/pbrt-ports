@@ -39,9 +39,11 @@
   [4 x float], [4 x float], [4 x float], [4 x float], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -1009,12 +1011,15 @@ do_film_init:
   %fir = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 6
   %ff8 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
   %saved_ir = load float, ptr %fir, align 4
+  %opt_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12
+  %saved_opts = load %struct.FilmOptions, ptr %opt_p, align 8
   %saved_f8 = load i32, ptr %ff8, align 4
   %mc = load float, ptr %fmc, align 4
   %ok_f = call i32 @pbrt_film_init(ptr %film, i32 %w, i32 %h, i32 %x0, i32 %y0, i32 %x1, i32 %y1, float %mc, ptr %fflt)
   %ok_fb = icmp ne i32 %ok_f, 0
   br i1 %ok_fb, label %restore_ir, label %ret_fail
 restore_ir:
+  store %struct.FilmOptions %saved_opts, ptr %opt_p, align 8
   store i32 %saved_f8, ptr %ff8, align 4
   %has_ir = fcmp ogt float %saved_ir, 0.0
   br i1 %has_ir, label %do_restore_ir, label %sync_cam

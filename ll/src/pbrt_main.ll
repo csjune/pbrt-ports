@@ -11,9 +11,11 @@
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -605,6 +607,8 @@ reinit_load:
   %fir_p = getelementptr %struct.PbrtFilm, ptr %flm, i64 0, i32 6
   %fir_save = load float, ptr %fir_p, align 4
   %fmc = load float, ptr %fmcp, align 4
+  %opt_p = getelementptr %struct.PbrtFilm, ptr %flm, i64 0, i32 12
+  %saved_opts = load %struct.FilmOptions, ptr %opt_p, align 8
   %ffk_save = load i32, ptr %ffkp, align 4
   %flt_v = load %struct.PbrtFilter, ptr %fflt, align 4
   store %struct.PbrtFilter %flt_v, ptr %flt_copy, align 4
@@ -689,6 +693,7 @@ call_reinit:
   br i1 %fok_bad, label %err_film, label %reinit_ok
 reinit_ok:
   store float %fir_save, ptr %fir_p, align 4
+  store %struct.FilmOptions %saved_opts, ptr %opt_p, align 8
   store i32 %ffk_save, ptr %ffkp, align 4
   br label %do_fin
 

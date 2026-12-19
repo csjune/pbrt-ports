@@ -32,11 +32,13 @@
 %struct.PbrtFilter = type { i32, float, float, float, float }
 
 ; 0:width, 1:height, 2:x0, 3:y0, 4:x1, 5:y1, 6:imaging_ratio, 7:max_component,
-; 8:packed film flags (see below), 9:pixels (float* w*h*4),
-; 10:splats (float* w*h*3 or null), 11:filter
+; 8:packed film flags (see below), 9:pixels (double* w*h*4),
+; 10:splats (double* w*h*3 or null), 11:filter
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 
 ; 0:kind (0=Perspective,1=Orthographic,2=Spherical),
@@ -58,7 +60,7 @@
   i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
 }
 %struct.FilmToImgCtx = type {
-  ptr, ptr, ptr, ptr, i64, i64, i32, i32, i32, i32, float
+  ptr, ptr, ptr, ptr, i64, i64, i32, i32, i32, float, float
 }
 ; Separable 1D PiecewiseConstant FilterSampler cache (exact pbrt-v4 FilterSampler for Gaussian/Mitchell/Lanczos)
 ; 0:state (0=free,1=building,2=ready), 1..5:key (kind,rx,ry,pa,pb_eff),
@@ -587,12 +589,14 @@ ret0:
 define internal float @sinc_1d(float %x_in) nounwind memory(none) {
 entry:
   %ax = call float @llvm.fabs.f32(float %x_in)
-  %sm = fcmp olt float %ax, 0x3EE4F8B580000000 ; 1e-5
+  %px = fmul float %ax, 0x400921FB60000000 ; pi
+  %xx = fmul float %px, %px
+  %diff = fsub float 1.0, %xx
+  %sm = fcmp oeq float %diff, 1.0
   br i1 %sm, label %ret1, label %eval
 ret1:
   ret float 1.0
 eval:
-  %px = fmul float %ax, 0x400921FB60000000 ; pi
   %s = call float @lml_sinf(float %px)
   %r = fdiv float %s, %px
   ret float %r
@@ -609,8 +613,7 @@ ret0:
   ret float 0.0
 eval:
   %s1 = call float @sinc_1d(float %ax)
-  %xr = fdiv float %ax, %r
-  %xrt = fmul float %xr, %tau
+  %xrt = fdiv float %ax, %tau
   %s2 = call float @sinc_1d(float %xrt)
   %res = fmul float %s1, %s2
   ret float %res
@@ -699,31 +702,52 @@ k_sinc:
   ret float %lr
 }
 
-; Exact filter integral matching @pbrt_filter_eval scale (v4 filters.h / filters.cpp)
-define internal float @lanczos_integral_1d(float %r, float %tau) nounwind memory(none) {
+declare void @lml_rng_init_default(ptr captures(none)) nounwind memory(argmem: write)
+declare i32 @lml_rng_uniform_u32(ptr captures(none)) nounwind memory(argmem: readwrite)
+
+; As in v4 RNG::Uniform<Float>, round all 32 bits, then cap at OneMinusEpsilon.
+define internal float @lanczos_coord(ptr %rng, i32 %i, float %r) nounwind alwaysinline {
 entry:
-  %r_bad = fcmp ule float %r, 0.0
-  br i1 %r_bad, label %ret0, label %prep
-ret0:
-  ret float 0.0
-prep:
-  ; 64-point midpoint quadrature over [0, r], doubled by symmetry
-  %dx = fdiv float %r, 64.0
+  %bits = call i32 @lml_rng_uniform_u32(ptr %rng)
+  %un = uitofp i32 %bits to float
+  %uf = fmul float %un, 0x3DF0000000000000
+  %u = call float @llvm.minnum.f32(float %uf, float 0x3FEFFFFFE0000000)
+  %fi = uitofp i32 %i to float
+  %t0 = fadd float %fi, %u
+  %t = fdiv float %t0, 64.0
+  %one = fsub float 1.0, %t
+  %a = fmul float %one, %r
+  %b = fmul float %t, %r
+  %p = fsub float %b, %a
+  ret float %p
+}
+
+; Match the 64x64 stratification in LanczosSincFilter::Integral. As in the
+; GCC reference and C#, draw y first. Never consume the path sampler here.
+define internal float @lanczos_integral(float %rx, float %ry, float %tau) nounwind memory(none) {
+entry:
+  %rng = alloca %struct.PbrtRNG, align 8
+  call void @lml_rng_init_default(ptr %rng)
   br label %loop
 loop:
-  %i = phi i32 [ 0, %prep ], [ %i1, %loop ]
-  %sum = phi float [ 0.0, %prep ], [ %sum1, %loop ]
-  %fi = sitofp i32 %i to float
-  %mid = fadd float %fi, 0.5
-  %x = fmul float %mid, %dx
-  %v = call float @lanczos_1d(float %x, float %r, float %tau)
-  %sum1 = fadd float %sum, %v
-  %i1 = add nuw nsw i32 %i, 1
-  %more = icmp slt i32 %i1, 64
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %sum = phi float [ 0.0, %entry ], [ %acc, %loop ]
+  %y = lshr i32 %i, 6
+  %x = and i32 %i, 63
+  %py = call float @lanczos_coord(ptr %rng, i32 %y, float %ry)
+  %px = call float @lanczos_coord(ptr %rng, i32 %x, float %rx)
+  %fx = call float @lanczos_1d(float %px, float %rx, float %tau)
+  %fy = call float @lanczos_1d(float %py, float %ry, float %tau)
+  %v = fmul float %fx, %fy
+  %acc = fadd float %sum, %v
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, 4096
   br i1 %more, label %loop, label %done
 done:
-  %area = fmul float %sum1, %dx
-  %res = fmul float %area, 2.0
+  %mean = fdiv float %acc, 4096.0
+  %rx4 = fmul float %rx, 4.0
+  %area = fmul float %rx4, %ry
+  %res = fmul float %mean, %area
   ret float %res
 }
 
@@ -808,16 +832,8 @@ k_mitch:
   %m1 = fmul float %m0, 0.25
   ret float %m1
 k_sinc:
-  %lix = call float @lanczos_integral_1d(float %rx, float %pa)
-  %same_rs = fcmp oeq float %rx, %ry
-  br i1 %same_rs, label %s_sq, label %s_y
-s_sq:
-  %ssq = fmul float %lix, %lix
-  ret float %ssq
-s_y:
-  %liy = call float @lanczos_integral_1d(float %ry, float %pa)
-  %sxy = fmul float %lix, %liy
-  ret float %sxy
+  %li = call float @lanczos_integral(float %rx, float %ry, float %pa)
+  ret float %li
 }
 
 ; 1D separable filter evaluation matching @pbrt_filter_eval (kind: 2=Gaussian, 3=Mitchell, 4=LanczosSinc)
@@ -1279,6 +1295,10 @@ init_z:
   %f9 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
   %f10 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 10
   %f11 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 11
+  %opts = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12
+  %aux = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 13
+  store %struct.FilmOptions zeroinitializer, ptr %opts, align 8
+  store ptr null, ptr %aux, align 8
   store i32 0, ptr %f0, align 4
   store i32 0, ptr %f1, align 4
   store i32 0, ptr %f2, align 4
@@ -1344,7 +1364,7 @@ do_clamp:
   br i1 %empty_pb, label %ret_fail0, label %do_alloc
 
 do_alloc:
-  %bytes = shl i64 %npix, 4 ; 4 floats = 16 bytes per pixel
+  %bytes = shl i64 %npix, 5 ; four doubles per pixel (sensor RGB, weight)
   %pix = call ptr @pbrt_alloc_dense(i64 %bytes)
   %pix_n = icmp eq ptr %pix, null
   br i1 %pix_n, label %ret_fail0, label %store_ok
@@ -1382,7 +1402,7 @@ done:
 ;   bits 0..2:  film_kind (0=RGB, 1=GBuffer, 2=Spectral)
 ;   bit 3:      FLOAT EXR output (savefp16=false)
 ;   bits 4..8:  sensor_id (0=cie1931, 1..17=named camera sensors)
-;   bits 9..31: round(wb_temp * 10) (0 = disabled, max 838860.7 K)
+; White balance is a separate Float (FilmOptions), not part of the flags.
 
 define internal float @film_eval_pairs(ptr %pairs, i32 %nfloats, float %lam) nounwind memory(read) {
 entry:
@@ -1640,25 +1660,12 @@ entry:
   %fn = icmp eq ptr %film, null
   br i1 %fn, label %done, label %chk
 chk:
-  %f8 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
-  %old8 = load i32, ptr %f8, align 4
-  ; Preserve kind, EXR precision and sensor_id (bits 0..8)
-  %keep = and i32 %old8, 511
-  %pos = fcmp ogt float %wb_temp, 0.0
-  %sub = fsub float %wb_temp, %wb_temp
-  %fin = fcmp oeq float %sub, 0.0
-  %ok = and i1 %pos, %fin
-  br i1 %ok, label %pack, label %clr
-pack:
-  %sc0 = call float @llvm.fmuladd.f32(float %wb_temp, float 10.0, float 0.5)
-  %sc = call float @pbrt_clampf(float %sc0, float 1.0, float 8388607.0)
-  %u = fptoui float %sc to i32
-  %bits = shl i32 %u, 9
-  %n8 = or i32 %keep, %bits
-  store i32 %n8, ptr %f8, align 4
-  br label %done
-clr:
-  store i32 %keep, ptr %f8, align 4
+  %dst = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 0
+  %positive = fcmp ogt float %wb_temp, 0.0
+  %finite = fcmp olt float %wb_temp, 0x7FF0000000000000
+  %ok = and i1 %positive, %finite
+  %wb = select i1 %ok, float %wb_temp, float 0.0
+  store float %wb, ptr %dst, align 4
   br label %done
 done:
   ret void
@@ -2181,14 +2188,16 @@ fail:
   ret i32 0
 }
 
-; Compute final 3x3 outputRGBFromSensorRGB = sRGB.RGBFromXYZ * XYZFromSensorRGB
-define internal void @film_compute_out_rgb_from_sensor(i32 %sid, float %wb_temp, ptr %out_mat) nounwind {
+; Compute final 3x3 outputRGBFromSensorRGB = outputColorSpace.RGBFromXYZ * XYZFromSensorRGB
+define internal void @film_compute_out_rgb_from_sensor(i32 %sid, float %wb_temp, ptr %output_cs, ptr %out_mat) nounwind {
 entry:
   %diag = alloca %struct.SquareMatrix3, align 4
   %tmp1 = alloca %struct.SquareMatrix3, align 4
   %xyz_from_sens = alloca %struct.SquareMatrix3, align 4
 
-  %cs = call ptr @pbrt_colorspace_srgb()
+  %srgb = call ptr @pbrt_colorspace_srgb()
+  %specified = icmp ne ptr %output_cs, null
+  %cs = select i1 %specified, ptr %output_cs, ptr %srgb
   %il_p = getelementptr %struct.RGBColorSpace, ptr %cs, i64 0, i32 6
   %il = load ptr, ptr %il_p, align 8
   %has_cs = icmp ne ptr %il, null
@@ -2298,7 +2307,7 @@ alloc_ok:
   %np_hi = icmp sgt i64 %npix, 268435456
   br i1 %np_hi, label %done, label %alloc_go
 alloc_go:
-  %bytes = mul i64 %npix, 12
+  %bytes = mul i64 %npix, 24 ; three atomic doubles per pixel
   %buf = call ptr @pbrt_alloc_dense(i64 %bytes)
   store ptr %buf, ptr %f10, align 8
   br label %done
@@ -2325,6 +2334,78 @@ entry:
   ret %struct.Vec3f %rgb
 }
 
+; One implementation for register-resident tile sums and standalone AddSample.
+declare i1 @llvm.expect.i1(i1, i1)
+
+define dso_local <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr captures(none) %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %weight, float %ir, float %mc) nounwind memory(read) alwaysinline {
+entry:
+  %sw_chk = fsub float %weight, %weight
+  %w_ok = fcmp oeq float %sw_chk, 0.0
+  %w_ok_e = call i1 @llvm.expect.i1(i1 %w_ok, i1 true)
+  br i1 %w_ok_e, label %chk_blk, label %done
+chk_blk:
+  %lz = fcmp oeq <4 x float> %L, zeroinitializer
+  %lzb = bitcast <4 x i1> %lz to i4
+  %is_blk = icmp eq i4 %lzb, -1
+  br i1 %is_blk, label %add_blk, label %eval_rgb
+add_blk:
+  %wd = fpext float %weight to double
+  %wa = insertelement <4 x double> zeroinitializer, double %wd, i32 3
+  %acc_blk = fadd <4 x double> %acc, %wa
+  ret <4 x double> %acc_blk
+eval_rgb:
+  %rgb = call %struct.Vec3f @pbrt_swl_to_lut4(ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl)
+  %r_raw = extractvalue %struct.Vec3f %rgb, 0
+  %g_raw = extractvalue %struct.Vec3f %rgb, 1
+  %b_raw = extractvalue %struct.Vec3f %rgb, 2
+  %r0 = fmul contract nsz float %r_raw, %ir
+  %g0 = fmul contract nsz float %g_raw, %ir
+  %b0 = fmul contract nsz float %b_raw, %ir
+  %sr = fsub float %r0, %r0
+  %sg = fsub float %g0, %g0
+  %sb = fsub float %b0, %b0
+  %ok_r = fcmp oeq float %sr, 0.0
+  %ok_g = fcmp oeq float %sg, 0.0
+  %ok_b = fcmp oeq float %sb, 0.0
+  %ok0 = and i1 %ok_r, %ok_g
+  %ok = and i1 %ok0, %ok_b
+  %ok_e = call i1 @llvm.expect.i1(i1 %ok, i1 true)
+  br i1 %ok_e, label %accum, label %done
+accum:
+  %c_gb = fcmp ogt float %g0, %b0
+  %gb_max = select i1 %c_gb, float %g0, float %b0
+  %c_m = fcmp ogt float %r0, %gb_max
+  %m = select i1 %c_m, float %r0, float %gb_max
+  %gt_mc = fcmp ogt float %m, %mc
+  %m_pos = fcmp ogt float %m, 0.0
+  %need_sc = and i1 %gt_mc, %m_pos
+  %need_sc_e = call i1 @llvm.expect.i1(i1 %need_sc, i1 false)
+  br i1 %need_sc_e, label %do_scale, label %clamp_neg
+do_scale:
+  %sc = fdiv float %mc, %m
+  %r_sc = fmul contract nsz float %r0, %sc
+  %g_sc = fmul contract nsz float %g0, %sc
+  %b_sc = fmul contract nsz float %b0, %sc
+  br label %clamp_neg
+clamp_neg:
+  %r = phi float [ %r0, %accum ], [ %r_sc, %do_scale ]
+  %g = phi float [ %g0, %accum ], [ %g_sc, %do_scale ]
+  %b = phi float [ %b0, %accum ], [ %b_sc, %do_scale ]
+  %v0 = insertelement <4 x float> poison, float %r, i32 0
+  %v1 = insertelement <4 x float> %v0, float %g, i32 1
+  %v2 = insertelement <4 x float> %v1, float %b, i32 2
+  %v3 = insertelement <4 x float> %v2, float 1.0, i32 3
+  %wv0 = insertelement <4 x float> poison, float %weight, i32 0
+  %wvec = shufflevector <4 x float> %wv0, <4 x float> poison, <4 x i32> zeroinitializer
+  ; v4 forms weight * sensorRGB in Float, then adds it to double RGB sums.
+  %filtered = fmul <4 x float> %wvec, %v3
+  %delta = fpext <4 x float> %filtered to <4 x double>
+  %next = fadd <4 x double> %acc, %delta
+  ret <4 x double> %next
+done:
+  ret <4 x double> %acc
+}
+
 ; Add one radiance sample to pixel (px, py); thread-safe when tiles do not overlap!
 define dso_local void @pbrt_film_add_sample(ptr noalias captures(none) %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %weight) nounwind {
 entry:
@@ -2336,8 +2417,6 @@ entry:
   %h = load i32, ptr %f1, align 4
   %pix = load ptr, ptr %f9, align 8
   %pix_n = icmp eq ptr %pix, null
-  %sw_chk = fsub float %weight, %weight
-  %w_bad = fcmp une float %sw_chk, 0.0
   %lt0x = icmp slt i32 %px, 0
   %gewx = icmp sge i32 %px, %w
   %lt0y = icmp slt i32 %py, 0
@@ -2345,84 +2424,34 @@ entry:
   %ox = or i1 %lt0x, %gewx
   %oy = or i1 %lt0y, %gehy
   %oob0 = or i1 %ox, %oy
-  %oob1 = or i1 %pix_n, %w_bad
-  %oob = or i1 %oob0, %oob1
+  %oob = or i1 %oob0, %pix_n
   br i1 %oob, label %done, label %eval
 eval:
-  %rgb = call %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr %film, <4 x float> %L, %struct.SampledWavelengths %swl)
-  %r_raw = extractvalue %struct.Vec3f %rgb, 0
-  %g_raw = extractvalue %struct.Vec3f %rgb, 1
-  %b_raw = extractvalue %struct.Vec3f %rgb, 2
+  %lut = call ptr @pbrt_film_sensor_lut(ptr %film)
   %f6 = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 6
   %ir_raw = load float, ptr %f6, align 4
   %ir_pos = fcmp ogt float %ir_raw, 0.0
   %ir = select i1 %ir_pos, float %ir_raw, float 1.0
-  %r0 = fmul contract nsz float %r_raw, %ir
-  %g0 = fmul contract nsz float %g_raw, %ir
-  %b0 = fmul contract nsz float %b_raw, %ir
-  ; Guard NaN / Inf (pbrt-v4 skips non-finite radiance samples)
-  %sr = fsub float %r0, %r0
-  %sg = fsub float %g0, %g0
-  %sb = fsub float %b0, %b0
-  %ok_r = fcmp oeq float %sr, 0.0
-  %ok_g = fcmp oeq float %sg, 0.0
-  %ok_b = fcmp oeq float %sb, 0.0
-  %ok0 = and i1 %ok_r, %ok_g
-  %ok = and i1 %ok0, %ok_b
-  br i1 %ok, label %accum, label %done
-accum:
   %mc = load float, ptr %f7, align 4
-  %gb_max = call float @llvm.maxnum.f32(float %g0, float %b0)
-  %m = call float @llvm.maxnum.f32(float %r0, float %gb_max)
-  %gt_mc = fcmp ogt float %m, %mc
-  %m_pos = fcmp ogt float %m, 0.0
-  %need_sc = and i1 %gt_mc, %m_pos
-  br i1 %need_sc, label %do_scale, label %clamp_neg
-do_scale:
-  %sc = fdiv float %mc, %m
-  %r_sc = fmul contract nsz float %r0, %sc
-  %g_sc = fmul contract nsz float %g0, %sc
-  %b_sc = fmul contract nsz float %b0, %sc
-  br label %clamp_neg
-clamp_neg:
-  %r = phi float [ %r0, %accum ], [ %r_sc, %do_scale ]
-  %g = phi float [ %g0, %accum ], [ %g_sc, %do_scale ]
-  %b = phi float [ %b0, %accum ], [ %b_sc, %do_scale ]
   %y64 = zext nneg i32 %py to i64
   %w64 = zext nneg i32 %w to i64
   %x64 = zext nneg i32 %px to i64
   %row = mul nuw nsw i64 %y64, %w64
   %idx = add nuw nsw i64 %row, %x64
-  %p0 = getelementptr inbounds <4 x float>, ptr %pix, i64 %idx
-  %v0 = insertelement <4 x float> poison, float %r, i32 0
-  %v1 = insertelement <4 x float> %v0, float %g, i32 1
-  %v2 = insertelement <4 x float> %v1, float %b, i32 2
-  %v3 = insertelement <4 x float> %v2, float 1.0, i32 3
-  %wv0 = insertelement <4 x float> poison, float %weight, i32 0
-  %wvec = shufflevector <4 x float> %wv0, <4 x float> poison, <4 x i32> zeroinitializer
-  %cur = load <4 x float>, ptr %p0, align 4
-  %next = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %wvec, <4 x float> %v3, <4 x float> %cur)
-  store <4 x float> %next, ptr %p0, align 4
+  %p0 = getelementptr inbounds <4 x double>, ptr %pix, i64 %idx
+  %cur = load <4 x double>, ptr %p0, align 8
+  %next = call <4 x double> @pbrt_film_accum_sample(<4 x double> %cur, ptr %lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %weight, float %ir, float %mc)
+  store <4 x double> %next, ptr %p0, align 8
   br label %done
 done:
   ret void
 }
 
-; Atomic float add helper for thread-safe BDPT/MLT/SPPM splats
-define internal void @atomic_fadd(ptr noalias captures(none) %addr, float %delta) nounwind alwaysinline {
+; AtomicDouble::Add: widen each Float contribution, never the rounded sum.
+define internal void @film_add_splat_channel(ptr captures(none) %addr, float %delta) nounwind alwaysinline {
 entry:
-  %init_i = load atomic i32, ptr %addr monotonic, align 4
-  br label %cas
-cas:
-  %old_i = phi i32 [ %init_i, %entry ], [ %cur_i, %cas ]
-  %old_f = bitcast i32 %old_i to float
-  %new_f = fadd float %old_f, %delta
-  %new_i = bitcast float %new_f to i32
-  %res = cmpxchg ptr %addr, i32 %old_i, i32 %new_i monotonic monotonic, align 4
-  %cur_i = extractvalue { i32, i1 } %res, 0
-  %ok = extractvalue { i32, i1 } %res, 1
-  br i1 %ok, label %done, label %cas
-done:
+  %d = fpext float %delta to double
+  %old = atomicrmw fadd ptr %addr, double %d monotonic, align 8
   ret void
 }
 
@@ -2432,7 +2461,7 @@ entry:
   ret i32 %r
 }
 
-; Splat radiance at continuous film point p, convolved with filter.Evaluate(p - (pi + 0.5)) / filter.Integral()
+; Accumulate filter.Evaluate * sensor RGB. Divide by filter.Integral once at readout.
 define dso_local void @pbrt_film_add_splat_f(ptr noalias captures(none) %film, %struct.Vec2f %p, <4 x float> %L, %struct.SampledWavelengths %swl) nounwind {
 entry:
   %f0 = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 0
@@ -2525,13 +2554,8 @@ bounds:
   %ex = icmp sge i32 %sx0, %sx1
   %ey = icmp sge i32 %sy0, %sy1
   %empty = or i1 %ex, %ey
-  br i1 %empty, label %done, label %chk_int
-chk_int:
-  %fint = call float @pbrt_filter_integral(ptr %f11)
-  %int_ok = fcmp ogt float %fint, 0.0
-  br i1 %int_ok, label %eval, label %done
+  br i1 %empty, label %done, label %eval
 eval:
-  %inv_int = fdiv float 1.0, %fint
   %rgb = call %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr %film, <4 x float> %L, %struct.SampledWavelengths %swl)
   %r_raw = extractvalue %struct.Vec3f %rgb, 0
   %g_raw = extractvalue %struct.Vec3f %rgb, 1
@@ -2571,9 +2595,6 @@ prep_loop:
   %r_c = phi float [ %r0, %chk_mc ], [ %r_sc, %do_scale ]
   %g_c = phi float [ %g0, %chk_mc ], [ %g_sc, %do_scale ]
   %b_c = phi float [ %b0, %chk_mc ], [ %b_sc, %do_scale ]
-  %r = fmul contract nsz float %r_c, %inv_int
-  %g = fmul contract nsz float %g_c, %inv_int
-  %b = fmul contract nsz float %b_c, %inv_int
   %w64 = zext nneg i32 %w to i64
   br label %y_loop
 y_loop:
@@ -2595,37 +2616,37 @@ x_body:
   %ixf = sitofp i32 %ix to float
   %ixc = fadd float %ixf, 0.5
   %dx = fsub float %px, %ixc
-  %fp0 = insertvalue %struct.Vec2f undef, float %dx, 0
+  %fp0 = insertvalue %struct.Vec2f poison, float %dx, 0
   %fp = insertvalue %struct.Vec2f %fp0, float %dy, 1
   %wt = call float @pbrt_filter_eval(ptr %f11, %struct.Vec2f %fp)
   %wt_nz = fcmp one float %wt, 0.0
   br i1 %wt_nz, label %add_px, label %x_next
 add_px:
-  %dr = fmul contract nsz float %wt, %r
-  %dg = fmul contract nsz float %wt, %g
-  %db = fmul contract nsz float %wt, %b
+  %dr = fmul float %wt, %r_c
+  %dg = fmul float %wt, %g_c
+  %db = fmul float %wt, %b_c
   %x64 = zext nneg i32 %ix to i64
   %idx = add nuw nsw i64 %row, %x64
   %off = mul nuw nsw i64 %idx, 3
-  %p0 = getelementptr inbounds float, ptr %spl, i64 %off
-  %p1 = getelementptr inbounds float, ptr %p0, i64 1
-  %p2 = getelementptr inbounds float, ptr %p0, i64 2
+  %p0 = getelementptr inbounds double, ptr %spl, i64 %off
+  %p1 = getelementptr inbounds double, ptr %p0, i64 1
+  %p2 = getelementptr inbounds double, ptr %p0, i64 2
   %r_nz = fcmp one float %dr, 0.0
   br i1 %r_nz, label %add_r, label %chk_g
 add_r:
-  call void @atomic_fadd(ptr %p0, float %dr)
+  call void @film_add_splat_channel(ptr %p0, float %dr)
   br label %chk_g
 chk_g:
   %g_nz = fcmp one float %dg, 0.0
   br i1 %g_nz, label %add_g, label %chk_b
 add_g:
-  call void @atomic_fadd(ptr %p1, float %dg)
+  call void @film_add_splat_channel(ptr %p1, float %dg)
   br label %chk_b
 chk_b:
   %b_nz = fcmp one float %db, 0.0
   br i1 %b_nz, label %add_b, label %x_next
 add_b:
-  call void @atomic_fadd(ptr %p2, float %db)
+  call void @film_add_splat_channel(ptr %p2, float %db)
   br label %x_next
 x_next:
   %ix1 = add nsw i32 %ix, 1
@@ -2650,7 +2671,7 @@ entry:
 }
 
 ; Direct contiguous row conversion kernel for pbrt_film_to_image (serial or lml_parallel_for)
-define internal void @film_to_img_rows(ptr noalias captures(none) %pix, ptr captures(none) %spl, ptr noalias captures(none) %out_pix, ptr captures(none) %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, i1 %has_wb, float %splat_scale, i64 %oy_lo, i64 %oy_hi) nounwind {
+define internal void @film_to_img_rows(ptr noalias captures(none) %pix, ptr captures(none) %spl, ptr noalias captures(none) %out_pix, ptr captures(none) %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, float %integral, float %splat_scale, i64 %oy_lo, i64 %oy_hi) nounwind {
 entry:
   %empty = icmp sge i64 %oy_lo, %oy_hi
   br i1 %empty, label %done, label %prep
@@ -2659,6 +2680,8 @@ prep:
   %y0_64 = zext nneg i32 %y0 to i64
   %x0_64 = zext nneg i32 %x0 to i64
   %has_spl = icmp ne ptr %spl, null
+  %scale = fpext float %splat_scale to double
+  %denom = fpext float %integral to double
   br label %row_loop
 
 row_loop:
@@ -2674,60 +2697,63 @@ row_init:
   br label %col_loop
 
 col_loop:
-  %ox = phi i64 [ 0, %row_init ], [ %ox_n, %write_px ]
+  %ox = phi i64 [ 0, %row_init ], [ %ox_n, %store_px ]
   %xdone = icmp sge i64 %ox, %cw64
   br i1 %xdone, label %row_next, label %col_load
 
 col_load:
   %x64 = add nuw nsw i64 %x0_64, %ox
   %idx = add nuw nsw i64 %in_row, %x64
-  %p0 = getelementptr inbounds <4 x float>, ptr %pix, i64 %idx
-  %v4 = load <4 x float>, ptr %p0, align 4
+  ; Match RGBFilm::GetPixelRGB: camera sums and weight are narrowed before
+  ; normalization. Keep each splat in double through the addition to Float RGB.
+  %p0 = getelementptr inbounds <4 x double>, ptr %pix, i64 %idx
+  %sums = load <4 x double>, ptr %p0, align 8
+  %v4 = fptrunc <4 x double> %sums to <4 x float>
   %sr = extractelement <4 x float> %v4, i32 0
   %sg = extractelement <4 x float> %v4, i32 1
   %sb = extractelement <4 x float> %v4, i32 2
   %sw = extractelement <4 x float> %v4, i32 3
   %nz = fcmp one float %sw, 0.0
-  %inv_w = fdiv float 1.0, %sw
-  %r0 = fmul contract nsz float %sr, %inv_w
-  %g0 = fmul contract nsz float %sg, %inv_w
-  %b0 = fmul contract nsz float %sb, %inv_w
-  %r1 = select i1 %nz, float %r0, float 0.0
-  %g1 = select i1 %nz, float %g0, float 0.0
-  %b1 = select i1 %nz, float %b0, float 0.0
+  %weight = select i1 %nz, float %sw, float 1.0
+  %r1 = fdiv float %sr, %weight
+  %g1 = fdiv float %sg, %weight
+  %b1 = fdiv float %sb, %weight
   br i1 %has_spl, label %add_spl, label %store_px
 
 add_spl:
   %soff = mul nuw nsw i64 %idx, 3
-  %sp0 = getelementptr inbounds float, ptr %spl, i64 %soff
-  %sp1 = getelementptr inbounds float, ptr %sp0, i64 1
-  %sp2 = getelementptr inbounds float, ptr %sp0, i64 2
-  %vr = load float, ptr %sp0, align 4
-  %vg = load float, ptr %sp1, align 4
-  %vb = load float, ptr %sp2, align 4
-  %r2 = call contract nsz float @llvm.fmuladd.f32(float %splat_scale, float %vr, float %r1)
-  %g2 = call contract nsz float @llvm.fmuladd.f32(float %splat_scale, float %vg, float %g1)
-  %b2 = call contract nsz float @llvm.fmuladd.f32(float %splat_scale, float %vb, float %b1)
+  %sp0 = getelementptr inbounds double, ptr %spl, i64 %soff
+  %sp1 = getelementptr inbounds double, ptr %sp0, i64 1
+  %sp2 = getelementptr inbounds double, ptr %sp0, i64 2
+  %vr = load double, ptr %sp0, align 8
+  %r_scaled = fmul double %scale, %vr
+  %r_norm = fdiv double %r_scaled, %denom
+  %r_cam = fpext float %r1 to double
+  %r_sum = fadd double %r_cam, %r_norm
+  %r2 = fptrunc double %r_sum to float
+  %vg = load double, ptr %sp1, align 8
+  %g_scaled = fmul double %scale, %vg
+  %g_norm = fdiv double %g_scaled, %denom
+  %g_cam = fpext float %g1 to double
+  %g_sum = fadd double %g_cam, %g_norm
+  %g2 = fptrunc double %g_sum to float
+  %vb = load double, ptr %sp2, align 8
+  %b_scaled = fmul double %scale, %vb
+  %b_norm = fdiv double %b_scaled, %denom
+  %b_cam = fpext float %b1 to double
+  %b_sum = fadd double %b_cam, %b_norm
+  %b2 = fptrunc double %b_sum to float
   br label %store_px
 
 store_px:
   %rf0 = phi float [ %r1, %col_load ], [ %r2, %add_spl ]
   %gf0 = phi float [ %g1, %col_load ], [ %g2, %add_spl ]
   %bf0 = phi float [ %b1, %col_load ], [ %b2, %add_spl ]
-  br i1 %has_wb, label %apply_wb, label %write_px
-
-apply_wb:
   %v_in = call %struct.Vec3f @pbrt_vec3_make(float %rf0, float %gf0, float %bf0)
   %v_wb = call %struct.Vec3f @pbrt_mat3_mul_vec3(ptr %wb_mat, %struct.Vec3f %v_in)
-  %rf_w = extractvalue %struct.Vec3f %v_wb, 0
-  %gf_w = extractvalue %struct.Vec3f %v_wb, 1
-  %bf_w = extractvalue %struct.Vec3f %v_wb, 2
-  br label %write_px
-
-write_px:
-  %rf = phi float [ %rf0, %store_px ], [ %rf_w, %apply_wb ]
-  %gf = phi float [ %gf0, %store_px ], [ %gf_w, %apply_wb ]
-  %bf = phi float [ %bf0, %store_px ], [ %bf_w, %apply_wb ]
+  %rf = extractvalue %struct.Vec3f %v_wb, 0
+  %gf = extractvalue %struct.Vec3f %v_wb, 1
+  %bf = extractvalue %struct.Vec3f %v_wb, 2
   %ox3 = mul nuw nsw i64 %ox, 3
   %doff = add nuw nsw i64 %out_row_f, %ox3
   %dp0 = getelementptr inbounds float, ptr %out_pix, i64 %doff
@@ -2769,10 +2795,9 @@ entry:
   %x0 = load i32, ptr %c6, align 4
   %y0 = load i32, ptr %c7, align 4
   %x1 = load i32, ptr %c8, align 4
-  %hwb32 = load i32, ptr %c9, align 4
+  %integral = load float, ptr %c9, align 4
   %splat_scale = load float, ptr %c10, align 4
-  %has_wb = icmp ne i32 %hwb32, 0
-  call void @film_to_img_rows(ptr %pix, ptr %spl, ptr %out_pix, ptr %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, i1 %has_wb, float %splat_scale, i64 %oy0, i64 %oy1)
+  call void @film_to_img_rows(ptr %pix, ptr %spl, ptr %out_pix, ptr %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, float %integral, float %splat_scale, i64 %oy0, i64 %oy1)
   ret void
 }
 
@@ -2799,10 +2824,9 @@ entry:
   %f8_v = load i32, ptr %f8, align 4
   %sid_sh = lshr i32 %f8_v, 4
   %sid = and i32 %sid_sh, 31
-  %wb_u = lshr i32 %f8_v, 9
-  %has_wb = icmp ne i32 1, 0
+
   %pix = load ptr, ptr %f9, align 8
-  %spl = load ptr, ptr %f10, align 8
+  %raw_splats = load ptr, ptr %f10, align 8
 
   ; D3-C4: Validate full_w, full_h, pix != null, and clamp [x0,x1)x[y0,y1) inside [0,full_w]x[0,full_h]
   %fw_b = icmp sle i32 %full_w, 0
@@ -2849,12 +2873,23 @@ chk_outpix:
   br i1 %op_null, label %fail, label %prep_wb
 
 prep_wb:
-  %wb_uf = uitofp i32 %wb_u to float
-  %wb_t = fdiv float %wb_uf, 10.0
-  call void @film_compute_out_rgb_from_sensor(i32 %sid, float %wb_t, ptr %wb_mat)
+  %wb_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 0
+  %cs_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 1
+  %wb_t = load float, ptr %wb_p, align 4
+  %output_cs = load ptr, ptr %cs_p, align 8
+  call void @film_compute_out_rgb_from_sensor(i32 %sid, float %wb_t, ptr %output_cs, ptr %wb_mat)
+  %have_splats = icmp ne ptr %raw_splats, null
+  br i1 %have_splats, label %filter_norm, label %dispatch
+filter_norm:
+  %filter = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 11
+  %fint = call float @pbrt_filter_integral(ptr %filter)
+  %valid = fcmp ogt float %fint, 0.0
+  %filtered = select i1 %valid, ptr %raw_splats, ptr null
   br label %dispatch
 
 dispatch:
+  %integral = phi float [ 1.0, %prep_wb ], [ %fint, %filter_norm ]
+  %spl = phi ptr [ null, %prep_wb ], [ %filtered, %filter_norm ]
   %fw64 = zext nneg i32 %full_w to i64
   %cw64 = zext nneg i32 %cw to i64
   %ch64 = zext nneg i32 %ch to i64
@@ -2868,7 +2903,6 @@ dispatch:
   br i1 %do_par, label %run_par, label %run_ser
 
 run_par:
-  %hwb32 = zext i1 %has_wb to i32
   %cp0 = getelementptr inbounds %struct.FilmToImgCtx, ptr %ctx, i64 0, i32 0
   %cp1 = getelementptr inbounds %struct.FilmToImgCtx, ptr %ctx, i64 0, i32 1
   %cp2 = getelementptr inbounds %struct.FilmToImgCtx, ptr %ctx, i64 0, i32 2
@@ -2889,7 +2923,7 @@ run_par:
   store i32 %x0, ptr %cp6, align 4
   store i32 %y0, ptr %cp7, align 4
   store i32 %x1, ptr %cp8, align 4
-  store i32 %hwb32, ptr %cp9, align 4
+  store float %integral, ptr %cp9, align 4
   store float %splat_scale, ptr %cp10, align 4
   %chunk0 = udiv i64 4096, %cw64
   %chunk_z = icmp eq i64 %chunk0, 0
@@ -2898,7 +2932,7 @@ run_par:
   ret i32 1
 
 run_ser:
-  call void @film_to_img_rows(ptr %pix, ptr %spl, ptr %out_pix, ptr %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, i1 %has_wb, float %splat_scale, i64 0, i64 %ch64)
+  call void @film_to_img_rows(ptr %pix, ptr %spl, ptr %out_pix, ptr %wb_mat, i64 %fw64, i64 %cw64, i32 %x0, i32 %y0, i32 %x1, float %integral, float %splat_scale, i64 0, i64 %ch64)
   ret i32 1
 
 fail:

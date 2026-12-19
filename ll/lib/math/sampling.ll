@@ -24,11 +24,25 @@ entry:
   ret float %result
 }
 
-declare float @lml_power_heuristic(i32, float, i32, float) nounwind
-
+; PBRT uses Float here (including the square) and tests the numerator
+; before dividing. Keep the empty-distribution guard used by all callers.
 define dso_local float @pbrt_power_heuristic(i32 %nf, float %fpdf, i32 %ng, float %gpdf) nounwind memory(none) alwaysinline {
 entry:
-  %result = call float @lml_power_heuristic(i32 %nf, float %fpdf, i32 %ng, float %gpdf)
+  %a = sitofp i32 %nf to float
+  %b = sitofp i32 %ng to float
+  %f = fmul float %a, %fpdf
+  %g = fmul float %b, %gpdf
+  %f2 = fmul float %f, %f
+  %inf = fcmp oeq float %f2, 0x7FF0000000000000
+  br i1 %inf, label %full, label %ratio
+full:
+  ret float 1.0
+ratio:
+  %g2 = fmul float %g, %g
+  %sum = fadd float %f2, %g2
+  %empty = fcmp oeq float %sum, 0.0
+  %den = select i1 %empty, float 1.0, float %sum
+  %result = fdiv float %f2, %den
   ret float %result
 }
 

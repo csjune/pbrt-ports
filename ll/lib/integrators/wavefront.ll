@@ -61,9 +61,11 @@
 }
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -132,7 +134,6 @@ declare float @llvm.sqrt.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
-declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare <4 x float> @lml_exp4f(<4 x float>) memory(none)
 declare ptr @pbrt_os_mmap(i64)
 declare void @pbrt_os_munmap(ptr, i64)
@@ -168,7 +169,7 @@ declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare ptr @pbrt_film_sensor_lut(ptr)
-declare %struct.Vec3f @pbrt_swl_to_lut4(ptr readonly captures(none), <4 x float>, %struct.SampledWavelengths) memory(read)
+declare <4 x double> @pbrt_film_accum_sample(<4 x double>, ptr captures(none), <4 x float>, %struct.SampledWavelengths, float, float, float) nounwind memory(read)
 declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare void @pbrt_exr_set_render_time(float)
@@ -2333,70 +2334,6 @@ done:
   ret void
 }
 
-define internal <4 x float> @wf_film_accum_sample(<4 x float> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %weight, float %ir, float %mc) nounwind memory(read) alwaysinline {
-entry:
-  %sw_chk = fsub float %weight, %weight
-  %w_ok = fcmp oeq float %sw_chk, 0.0
-  %w_ok_e = call i1 @llvm.expect.i1(i1 %w_ok, i1 true)
-  br i1 %w_ok_e, label %chk_blk, label %done
-chk_blk:
-  %lz = fcmp oeq <4 x float> %L, zeroinitializer
-  %lzb = bitcast <4 x i1> %lz to i4
-  %is_blk = icmp eq i4 %lzb, -1
-  br i1 %is_blk, label %add_blk, label %eval_rgb
-add_blk:
-  %wa = insertelement <4 x float> zeroinitializer, float %weight, i32 3
-  %acc_blk = fadd contract nsz <4 x float> %acc, %wa
-  ret <4 x float> %acc_blk
-eval_rgb:
-  %rgb = call %struct.Vec3f @pbrt_swl_to_lut4(ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl)
-  %r_raw = extractvalue %struct.Vec3f %rgb, 0
-  %g_raw = extractvalue %struct.Vec3f %rgb, 1
-  %b_raw = extractvalue %struct.Vec3f %rgb, 2
-  %r0 = fmul contract nsz float %r_raw, %ir
-  %g0 = fmul contract nsz float %g_raw, %ir
-  %b0 = fmul contract nsz float %b_raw, %ir
-  %sr = fsub float %r0, %r0
-  %sg = fsub float %g0, %g0
-  %sb = fsub float %b0, %b0
-  %ok_r = fcmp oeq float %sr, 0.0
-  %ok_g = fcmp oeq float %sg, 0.0
-  %ok_b = fcmp oeq float %sb, 0.0
-  %ok0 = and i1 %ok_r, %ok_g
-  %ok = and i1 %ok0, %ok_b
-  %ok_e = call i1 @llvm.expect.i1(i1 %ok, i1 true)
-  br i1 %ok_e, label %accum, label %done
-accum:
-  %c_gb = fcmp ogt float %g0, %b0
-  %gb_max = select i1 %c_gb, float %g0, float %b0
-  %c_m = fcmp ogt float %r0, %gb_max
-  %m = select i1 %c_m, float %r0, float %gb_max
-  %gt_mc = fcmp ogt float %m, %mc
-  %m_pos = fcmp ogt float %m, 0.0
-  %need_sc = and i1 %gt_mc, %m_pos
-  %need_sc_e = call i1 @llvm.expect.i1(i1 %need_sc, i1 false)
-  br i1 %need_sc_e, label %do_scale, label %clamp_neg
-do_scale:
-  %sc = fdiv float %mc, %m
-  %r_sc = fmul contract nsz float %r0, %sc
-  %g_sc = fmul contract nsz float %g0, %sc
-  %b_sc = fmul contract nsz float %b0, %sc
-  br label %clamp_neg
-clamp_neg:
-  %r = phi float [ %r0, %accum ], [ %r_sc, %do_scale ]
-  %g = phi float [ %g0, %accum ], [ %g_sc, %do_scale ]
-  %b = phi float [ %b0, %accum ], [ %b_sc, %do_scale ]
-  %v0 = insertelement <4 x float> poison, float %r, i32 0
-  %v1 = insertelement <4 x float> %v0, float %g, i32 1
-  %v2 = insertelement <4 x float> %v1, float %b, i32 2
-  %v3 = insertelement <4 x float> %v2, float 1.0, i32 3
-  %wvec = call <4 x float> @wf_splat4(float %weight)
-  %next = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %wvec, <4 x float> %v3, <4 x float> %acc)
-  ret <4 x float> %next
-done:
-  ret <4 x float> %acc
-}
-
 ; ============================================================================
 ; Stage 7: UpdateFilm (Splat completed batch directly to Film pixels)
 ; ============================================================================
@@ -2453,10 +2390,10 @@ accum:
   %py64 = zext nneg i32 %py to i64
   %row = mul nuw nsw i64 %py64, %fw64
   %pidx = add nuw nsw i64 %row, %px64
-  %cell = getelementptr inbounds <4 x float>, ptr %film_pix, i64 %pidx
-  %old_v = load <4 x float>, ptr %cell, align 4
-  %new_v = call <4 x float> @wf_film_accum_sample(<4 x float> %old_v, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
-  store <4 x float> %new_v, ptr %cell, align 4
+  %cell = getelementptr inbounds <4 x double>, ptr %film_pix, i64 %pidx
+  %old_v = load <4 x double>, ptr %cell, align 8
+  %new_v = call <4 x double> @pbrt_film_accum_sample(<4 x double> %old_v, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
+  store <4 x double> %new_v, ptr %cell, align 8
   br label %next
 
 next:

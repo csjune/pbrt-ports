@@ -18,9 +18,11 @@
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -109,6 +111,8 @@ declare float @pbrt_halton_scrambled_radical_inverse(i32, i64, i32)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_alloc_splats(ptr)
+declare void @pbrt_film_scale_splats(ptr, float)
+declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare void @pbrt_film_free(ptr)
 declare void @pbrt_film_add_splat_f(ptr, %struct.Vec2f, <4 x float>, %struct.SampledWavelengths)
 declare i32 @pbrt_film_to_image(ptr, float, ptr)
@@ -551,7 +555,7 @@ entry:
   store float 3.0, ptr %fry, align 4
   store float 3.0, ptr %fpa, align 4
   %is = call float @pbrt_filter_integral(ptr %flt)
-  %is_ok = fcmp ogt float %is, 0.5
+  %is_ok = call i1 @approx_f(float %is, float 0x3FEFBA76E0000000, float 0x3EE4F8B580000000)
 
   store i32 2, ptr %fk, align 4
   store float 2.5, ptr %frx, align 4
@@ -1782,6 +1786,78 @@ end:
   ret void
 }
 
+@film_double = private unnamed_addr constant [32 x i8] c"parity/film_double_accumulators\00", align 1
+
+; Both the camera and atomic splat sums must retain a contribution 2^-28
+; as large as the first. A box of radius 1 has weight 1 and integral 4.
+define internal void @test_film_double() nounwind {
+entry:
+  %film = alloca %struct.PbrtFilm, align 16
+  %filter = alloca %struct.PbrtFilter, align 4
+  %img = alloca %struct.PbrtImage, align 8
+  store %struct.PbrtFilter { i32 0, float 1.0, float 1.0, float 0.0, float 0.0 }, ptr %filter, align 4
+  %rc = call i32 @pbrt_film_init(ptr %film, i32 1, i32 1, i32 0, i32 0, i32 1, i32 1, float 1000.0, ptr %filter)
+  %ok = icmp ne i32 %rc, 0
+  br i1 %ok, label %allocate, label %end
+allocate:
+  call void @pbrt_film_alloc_splats(ptr %film)
+  %pp = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
+  %sp = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 10
+  %pix = load ptr, ptr %pp, align 8
+  %spl = load ptr, ptr %sp, align 8
+  %have = icmp ne ptr %spl, null
+  br i1 %have, label %add, label %end
+add:
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  call void @pbrt_film_add_sample(ptr %film, i32 0, i32 0, <4 x float> splat (float 1.0), %struct.SampledWavelengths %swl, float 1.0)
+  %y = getelementptr double, ptr %pix, i64 1
+  %w = getelementptr double, ptr %pix, i64 3
+  %first = load double, ptr %y, align 8
+  call void @pbrt_film_add_sample(ptr %film, i32 0, i32 0, <4 x float> splat (float 1.0), %struct.SampledWavelengths %swl, float 0x3E30000000000000)
+  call void @pbrt_film_add_splat_f(ptr %film, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> splat (float 1.0), %struct.SampledWavelengths %swl)
+  call void @pbrt_film_add_splat_f(ptr %film, %struct.Vec2f { float 0.5, float 0.5 }, <4 x float> splat (float 0x3E30000000000000), %struct.SampledWavelengths %swl)
+  %sy = getelementptr double, ptr %spl, i64 1
+  %sum = load double, ptr %y, align 8
+  %weight = load double, ptr %w, align 8
+  %splat = load double, ptr %sy, align 8
+  %factor = fadd double 1.0, 0x3E30000000000000
+  %expected = fmul double %first, %factor
+  %nonzero = fcmp ogt double %first, 0.0
+  %c = fcmp oeq double %sum, %expected
+  %d = fcmp oeq double %weight, %factor
+  %e = fcmp oeq double %splat, %expected
+  %cd = and i1 %c, %d
+  %nz = and i1 %e, %nonzero
+  %sums = and i1 %cd, %nz
+
+  ; -1 + (1 + 2^-28) survives the integration scale, filter division
+  ; and RGB addition only if the splat is not prematurely narrowed.
+  store <4 x double> <double -1.0, double 0.0, double 0.0, double 1.0>, ptr %pix, align 8
+  %bright = fmul double 8.0, %factor
+  %sz = getelementptr double, ptr %spl, i64 2
+  store double %bright, ptr %spl, align 8
+  store double 0.0, ptr %sy, align 8
+  store double 0.0, ptr %sz, align 8
+  call void @pbrt_film_scale_splats(ptr %film, float 0.5)
+  %converted = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %img)
+  %valid = icmp ne i32 %converted, 0
+  br i1 %valid, label %check, label %end
+check:
+  %red = call float @lml_img_get_channel(ptr %img, i32 0, i32 0, i32 0, i32 1)
+  %positive = fcmp ogt float %red, 0.0
+  %small = fcmp olt float %red, 0x3E50000000000000
+  %residual = and i1 %positive, %small
+  %pass = and i1 %sums, %residual
+  call void @lml_img_free(ptr %img)
+  br label %end
+end:
+  %result = phi i1 [ false, %entry ], [ false, %allocate ], [ false, %add ], [ %pass, %check ]
+  call void @pbrt_film_free(ptr %film)
+  %success = zext i1 %result to i32
+  call void @lml_test_record(ptr @film_double, i32 %success)
+  ret void
+}
+
 @film_storage = private unnamed_addr constant [26 x i8] c"parity/film_exr_precision\00", align 1
 @film_file = private unnamed_addr constant [26 x i8] c"build/film-precision.pbrt\00", align 1
 @film_exr = private unnamed_addr constant [25 x i8] c"build/film-precision.EXR\00", align 1
@@ -1813,7 +1889,7 @@ fill:
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %pp = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
   %pix = load ptr, ptr %pp, align 8
-  store <4 x float> <float 32768.0, float 2.5, float 3.5, float 1.0>, ptr %pix, align 4
+  store <4 x double> <double 32768.0, double 2.5, double 3.5, double 1.0>, ptr %pix, align 8
   %saved = call i32 @pbrt_scene_write_film(ptr %sc, ptr %path, float 1.0)
   %good = icmp ne i32 %saved, 0
   br i1 %good, label %decode, label %end
@@ -1878,6 +1954,121 @@ entry:
   ret void
 }
 
+; The last invalid index takes us across the parallel threshold without
+; changing any contribution. Vertex zero is shared by every valid face.
+@normal_reduction = private unnamed_addr constant [24 x i8] c"parity/normal_reduction\00"
+@normal_vertices = private constant [4 x %struct.Vec3f] [
+  %struct.Vec3f zeroinitializer,
+  %struct.Vec3f { float 1.0, float 0.0, float 0.0 },
+  %struct.Vec3f { float 0.0, float 1.0, float 1.0 },
+  %struct.Vec3f { float 0.0, float 2.0, float -1.0 } ]
+@normal_indices = internal global [32768 x [3 x i32]] zeroinitializer
+
+declare void @pbrt_displacement_accum_normals(ptr, ptr, i32, ptr, i32)
+
+define internal void @test_normal_reduction() nounwind {
+entry:
+  %seq = alloca [4 x %struct.Vec3f], align 16
+  %par = alloca [4 x %struct.Vec3f], align 16
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %a = getelementptr [3 x i32], ptr @normal_indices, i64 %i
+  %b = getelementptr i32, ptr %a, i64 1
+  %c = getelementptr i32, ptr %a, i64 2
+  %last = icmp eq i64 %i, 32767
+  %first = select i1 %last, i32 -1, i32 0
+  %bit = trunc i64 %i to i1
+  %idx = select i1 %bit, i32 2, i32 3
+  store i32 %first, ptr %a, align 4
+  store i32 1, ptr %b, align 4
+  store i32 %idx, ptr %c, align 4
+  %next = add nuw i64 %i, 1
+  br i1 %last, label %reduce, label %loop
+reduce:
+  call void @pbrt_displacement_accum_normals(ptr @normal_vertices, ptr %seq, i32 4, ptr @normal_indices, i32 32767)
+  call void @pbrt_displacement_accum_normals(ptr @normal_vertices, ptr %par, i32 4, ptr @normal_indices, i32 32768)
+  %x = load <12 x i32>, ptr %seq, align 16
+  %y = load <12 x i32>, ptr %par, align 16
+  %eq = icmp eq <12 x i32> %x, %y
+  %mask = bitcast <12 x i1> %eq to i12
+  %all = icmp eq i12 %mask, -1
+  %z = extractelement <12 x i32> %x, i32 2
+  %nz = icmp ne i32 %z, 0
+  %ok = and i1 %all, %nz
+  %pass = zext i1 %ok to i32
+  call void @lml_test_record(ptr @normal_reduction, i32 %pass)
+  ret void
+}
+
+@quadric_test = private unnamed_addr constant [25 x i8] c"parity/quadric_intervals\00"
+declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float) nounwind memory(read)
+
+define internal i1 @check_quadric(i32 %kind) nounwind {
+entry:
+  %shape = alloca %struct.PbrtShape, align 16
+  store %struct.PbrtShape zeroinitializer, ptr %shape, align 16
+  store i32 %kind, ptr %shape, align 4
+  %xf = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1
+  call void @pbrt_xform_identity(ptr %xf)
+  %radius = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 2
+  %zmin = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 3
+  %zmax = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 4
+  %phi = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 5
+  store float 1.0, ptr %radius, align 4
+  store float -1.0, ptr %zmin, align 4
+  store float 1.0, ptr %zmax, align 4
+  store float 0x401921FB60000000, ptr %phi, align 4
+  ; v4 rejects an interval straddling tMax or a tangent's zero discriminant.
+  %got0 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 2.0)
+  %ok0 = icmp eq i32 %got0, 0
+  %all0 = and i1 true, %ok0
+  %got1 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 2.125)
+  %ok1 = icmp eq i32 %got1, 1
+  %all1 = and i1 %all0, %ok1
+  %got2 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 1.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 5.0)
+  %ok2 = icmp eq i32 %got2, 0
+  %all2 = and i1 %all1, %ok2
+  %got3 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 0.9990234375, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 5.0)
+  %ok3 = icmp eq i32 %got3, 1
+  %all3 = and i1 %all2, %ok3
+  %got4 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float 0.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 2.0)
+  %ok4 = icmp eq i32 %got4, 1
+  %all4 = and i1 %all3, %ok4
+  %got5 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -8192.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 8500.0)
+  %ok5 = icmp eq i32 %got5, 1
+  %all5 = and i1 %all4, %ok5
+  ; Clip the near root at phi=pi, retry the far root at phi=0.
+  store float 1.0, ptr %phi, align 4
+  %got6 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 4.0)
+  %ok6 = icmp eq i32 %got6, 0
+  %all6 = and i1 %all5, %ok6
+  %got7 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 5.0)
+  %ok7 = icmp eq i32 %got7, 1
+  %all7 = and i1 %all6, %ok7
+  ; An x scale of two moves the far root from 4 to 5.
+  %inverse = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  store float 0.5, ptr %inverse, align 4
+  store float 2.0, ptr %xf, align 4
+  %got8 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 4.5)
+  %ok8 = icmp eq i32 %got8, 0
+  %all8 = and i1 %all7, %ok8
+  %got9 = call i32 @pbrt_shape_intersect_p(ptr %shape, %struct.Vec3f { float -3.0, float 0.0, float 0.0 }, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float 5.5)
+  %ok9 = icmp eq i32 %got9, 1
+  %all9 = and i1 %all8, %ok9
+  ret i1 %all9
+}
+
+define internal void @test_quadric_intervals() nounwind {
+entry:
+  %a = call i1 @check_quadric(i32 0)
+  %b = call i1 @check_quadric(i32 2)
+  %ok = and i1 %a, %b
+  %pass = zext i1 %ok to i32
+  call void @lml_test_record(ptr @quadric_test, i32 %pass)
+  ret void
+}
+
 define dso_local void @test_parity_fixes_all() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
@@ -1898,7 +2089,10 @@ entry:
   %aces_ok = zext i1 %aces to i32
   call void @lml_test_record(ptr @aces_env, i32 %aces_ok)
   call void @test_normal_weights()
+  call void @test_normal_reduction()
+  call void @test_quadric_intervals()
   call void @test_fp_geometry()
+  call void @test_film_double()
   call void @test_film_storage()
   ret void
 }

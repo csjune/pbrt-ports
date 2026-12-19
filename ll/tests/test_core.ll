@@ -53,9 +53,11 @@
   [4 x float], [4 x float], [4 x float], [4 x float], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -1157,7 +1159,8 @@ trace:
   %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, ptr %si)
   %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
   %t = load float, ptr %tp
-  %ok_t = fcmp oeq float %t, 4.0
+  ; v4 returns the midpoint of [3.999988, 4.0000114], one ULP below 4.
+  %ok_t = fcmp oeq float %t, 0x400FFFFFE0000000
   %ok_h = icmp eq i32 %hit, 1
   call void @c_check(i1 %ok_h)
   call void @c_check(i1 %ok_t)

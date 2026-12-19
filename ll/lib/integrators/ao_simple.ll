@@ -25,9 +25,11 @@
   [4 x float], [4 x float], [4 x float], [4 x float], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
-  float, float, i32, ptr, ptr, %struct.PbrtFilter
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
 }
 %struct.PbrtCamera = type {
   i32, %struct.Transform, float, float,
@@ -79,7 +81,6 @@
 declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
-declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare i64 @lml_time_now_ns()
 declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
@@ -128,7 +129,7 @@ declare i32 @pbrt_light_sampler_sample(ptr, %struct.Vec3f, %struct.Vec3f, float,
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare void @pbrt_film_alloc_splats(ptr)
 declare ptr @pbrt_film_sensor_lut(ptr)
-declare %struct.Vec3f @pbrt_swl_to_lut4(ptr noalias captures(none), <4 x float>, %struct.SampledWavelengths) memory(read)
+declare <4 x double> @pbrt_film_accum_sample(<4 x double>, ptr captures(none), <4 x float>, %struct.SampledWavelengths, float, float, float) nounwind memory(read)
 declare void @pbrt_film_add_splat_f(ptr, %struct.Vec2f, <4 x float>, %struct.SampledWavelengths)
 declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
@@ -191,70 +192,6 @@ ret1:
   ret i32 1
 ret0:
   ret i32 0
-}
-
-define internal <4 x float> @ao_film_accum_sample(<4 x float> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %weight, float %ir, float %mc) nounwind memory(read) alwaysinline {
-entry:
-  %sw_chk = fsub float %weight, %weight
-  %w_ok = fcmp oeq float %sw_chk, 0.0
-  %w_ok_e = call i1 @llvm.expect.i1(i1 %w_ok, i1 true)
-  br i1 %w_ok_e, label %chk_blk, label %done
-chk_blk:
-  %lz = fcmp oeq <4 x float> %L, zeroinitializer
-  %lzb = bitcast <4 x i1> %lz to i4
-  %is_blk = icmp eq i4 %lzb, -1
-  br i1 %is_blk, label %add_blk, label %eval_rgb
-add_blk:
-  %wa = insertelement <4 x float> zeroinitializer, float %weight, i32 3
-  %acc_blk = fadd contract nsz <4 x float> %acc, %wa
-  ret <4 x float> %acc_blk
-eval_rgb:
-  %rgb = call %struct.Vec3f @pbrt_swl_to_lut4(ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl)
-  %r_raw = extractvalue %struct.Vec3f %rgb, 0
-  %g_raw = extractvalue %struct.Vec3f %rgb, 1
-  %b_raw = extractvalue %struct.Vec3f %rgb, 2
-  %r0 = fmul contract nsz float %r_raw, %ir
-  %g0 = fmul contract nsz float %g_raw, %ir
-  %b0 = fmul contract nsz float %b_raw, %ir
-  %sr = fsub float %r0, %r0
-  %sg = fsub float %g0, %g0
-  %sb = fsub float %b0, %b0
-  %ok_r = fcmp oeq float %sr, 0.0
-  %ok_g = fcmp oeq float %sg, 0.0
-  %ok_b = fcmp oeq float %sb, 0.0
-  %ok0 = and i1 %ok_r, %ok_g
-  %ok = and i1 %ok0, %ok_b
-  %ok_e = call i1 @llvm.expect.i1(i1 %ok, i1 true)
-  br i1 %ok_e, label %accum, label %done
-accum:
-  %c_gb = fcmp ogt float %g0, %b0
-  %gb_max = select i1 %c_gb, float %g0, float %b0
-  %c_m = fcmp ogt float %r0, %gb_max
-  %m = select i1 %c_m, float %r0, float %gb_max
-  %gt_mc = fcmp ogt float %m, %mc
-  %m_pos = fcmp ogt float %m, 0.0
-  %need_sc = and i1 %gt_mc, %m_pos
-  %need_sc_e = call i1 @llvm.expect.i1(i1 %need_sc, i1 false)
-  br i1 %need_sc_e, label %do_scale, label %clamp_neg
-do_scale:
-  %sc = fdiv float %mc, %m
-  %r_sc = fmul contract nsz float %r0, %sc
-  %g_sc = fmul contract nsz float %g0, %sc
-  %b_sc = fmul contract nsz float %b0, %sc
-  br label %clamp_neg
-clamp_neg:
-  %r = phi float [ %r0, %accum ], [ %r_sc, %do_scale ]
-  %g = phi float [ %g0, %accum ], [ %g_sc, %do_scale ]
-  %b = phi float [ %b0, %accum ], [ %b_sc, %do_scale ]
-  %v0 = insertelement <4 x float> poison, float %r, i32 0
-  %v1 = insertelement <4 x float> %v0, float %g, i32 1
-  %v2 = insertelement <4 x float> %v1, float %b, i32 2
-  %v3 = insertelement <4 x float> %v2, float 1.0, i32 3
-  %wvec = call <4 x float> @splat4(float %weight)
-  %next = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %wvec, <4 x float> %v3, <4 x float> %acc)
-  ret <4 x float> %next
-done:
-  ret <4 x float> %acc
 }
 
 define internal %struct.Vec3f @make_pos_err(%struct.Vec3f %p) nounwind memory(none) alwaysinline {
@@ -476,12 +413,12 @@ x_prep:
 x_load_pix:
   %px64 = zext nneg i32 %px to i64
   %pidx = add nuw nsw i64 %row_off, %px64
-  %pix_cell = getelementptr inbounds <4 x float>, ptr %film_pix, i64 %pidx
-  %acc_init = load <4 x float>, ptr %pix_cell, align 4
+  %pix_cell = getelementptr inbounds <4 x double>, ptr %film_pix, i64 %pidx
+  %acc_init = load <4 x double>, ptr %pix_cell, align 8
   br label %s_loop
 s_loop:
   %s = phi i32 [ 0, %x_prep ], [ 0, %x_load_pix ], [ %s1, %s_join ]
-  %acc = phi <4 x float> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
+  %acc = phi <4 x double> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
   %cell_p = phi ptr [ null, %x_prep ], [ %pix_cell, %x_load_pix ], [ %cell_p, %s_join ]
   %sdone = icmp sge i32 %s, %spp
   br i1 %sdone, label %x_flush, label %s_step
@@ -504,16 +441,16 @@ s_step:
   %L = call <4 x float> @ao_li_ex(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
-  %acc_new = call <4 x float> @ao_film_accum_sample(<4 x float> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
+  %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   br label %s_join
 s_join:
-  %acc_next = phi <4 x float> [ %acc, %s_step ], [ %acc_new, %s_acc ]
+  %acc_next = phi <4 x double> [ %acc, %s_step ], [ %acc_new, %s_acc ]
   %s1 = add nuw nsw i32 %s, 1
   br label %s_loop
 x_flush:
   br i1 %pix_ok_e, label %x_store, label %x_next
 x_store:
-  store <4 x float> %acc, ptr %cell_p, align 4
+  store <4 x double> %acc, ptr %cell_p, align 8
   br label %x_next
 x_next:
   %px1 = add nsw i32 %px, 1
@@ -965,12 +902,12 @@ x_prep:
 x_load_pix:
   %px64 = zext nneg i32 %px to i64
   %pidx = add nuw nsw i64 %row_off, %px64
-  %pix_cell = getelementptr inbounds <4 x float>, ptr %film_pix, i64 %pidx
-  %acc_init = load <4 x float>, ptr %pix_cell, align 4
+  %pix_cell = getelementptr inbounds <4 x double>, ptr %film_pix, i64 %pidx
+  %acc_init = load <4 x double>, ptr %pix_cell, align 8
   br label %s_loop
 s_loop:
   %s = phi i32 [ 0, %x_prep ], [ 0, %x_load_pix ], [ %s1, %s_join ]
-  %acc = phi <4 x float> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
+  %acc = phi <4 x double> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
   %cell_p = phi ptr [ null, %x_prep ], [ %pix_cell, %x_load_pix ], [ %cell_p, %s_join ]
   %sdone = icmp sge i32 %s, %spp
   br i1 %sdone, label %x_flush, label %s_step
@@ -993,16 +930,16 @@ s_step:
   %L = call <4 x float> @simplepath_li_ex(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
-  %acc_new = call <4 x float> @ao_film_accum_sample(<4 x float> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
+  %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   br label %s_join
 s_join:
-  %acc_next = phi <4 x float> [ %acc, %s_step ], [ %acc_new, %s_acc ]
+  %acc_next = phi <4 x double> [ %acc, %s_step ], [ %acc_new, %s_acc ]
   %s1 = add nuw nsw i32 %s, 1
   br label %s_loop
 x_flush:
   br i1 %pix_ok_e, label %x_store, label %x_next
 x_store:
-  store <4 x float> %acc, ptr %cell_p, align 4
+  store <4 x double> %acc, ptr %cell_p, align 8
   br label %x_next
 x_next:
   %px1 = add nsw i32 %px, 1
@@ -1308,12 +1245,12 @@ x_prep:
 x_load_pix:
   %px64 = zext nneg i32 %px to i64
   %pidx = add nuw nsw i64 %row_off, %px64
-  %pix_cell = getelementptr inbounds <4 x float>, ptr %film_pix, i64 %pidx
-  %acc_init = load <4 x float>, ptr %pix_cell, align 4
+  %pix_cell = getelementptr inbounds <4 x double>, ptr %film_pix, i64 %pidx
+  %acc_init = load <4 x double>, ptr %pix_cell, align 8
   br label %s_loop
 s_loop:
   %s = phi i32 [ 0, %x_prep ], [ 0, %x_load_pix ], [ %s1, %s_join ]
-  %acc = phi <4 x float> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
+  %acc = phi <4 x double> [ zeroinitializer, %x_prep ], [ %acc_init, %x_load_pix ], [ %acc_next, %s_join ]
   %cell_p = phi ptr [ null, %x_prep ], [ %pix_cell, %x_load_pix ], [ %cell_p, %s_join ]
   %sdone = icmp sge i32 %s, %spp
   br i1 %sdone, label %x_flush, label %s_step
@@ -1336,16 +1273,16 @@ s_step:
   %L = call <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
-  %acc_new = call <4 x float> @ao_film_accum_sample(<4 x float> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
+  %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   br label %s_join
 s_join:
-  %acc_next = phi <4 x float> [ %acc, %s_step ], [ %acc_new, %s_acc ]
+  %acc_next = phi <4 x double> [ %acc, %s_step ], [ %acc_new, %s_acc ]
   %s1 = add nuw nsw i32 %s, 1
   br label %s_loop
 x_flush:
   br i1 %pix_ok_e, label %x_store, label %x_next
 x_store:
-  store <4 x float> %acc, ptr %cell_p, align 4
+  store <4 x double> %acc, ptr %cell_p, align 8
   br label %x_next
 x_next:
   %px1 = add nsw i32 %px, 1

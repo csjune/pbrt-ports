@@ -58,7 +58,7 @@
 %struct.DispEvalCtx = type { ptr, ptr, ptr, ptr, i32 }
 %struct.DispNormCtx = type { ptr }
 %struct.DispXformCtx = type { ptr, ptr, ptr }
-%struct.DispAccumCtx = type { ptr, ptr, ptr, i32, i32 }
+%struct.DispAccumCtx = type { ptr, ptr, ptr, i32, ptr }
 ; Parallel BFS displacement refinement structs (modeled on v4o/c level-synchronous BFS)
 %struct.BfsSplitTri = type { i32, i32, i32 }
 %struct.BfsNewEdge = type { i32, i32, i32 }
@@ -2995,35 +2995,29 @@ ret_v:
   ret void
 }
 
-; Race-free parallel/sequential triangle face-normal accumulation worker.
-; Uses zero-atomic loads/stores when handling the whole mesh sequentially (small mesh or nested
-; lml_parallel_for across distinct meshes), and lock-free atomicrmw fadd when sharded across cores!
+; Independent faces can run in parallel. Store one contribution per face in
+; index order and reduce in that order, never in scheduler order. With no
+; scratch (small meshes or allocation failure) reduce immediately instead.
 define internal void @disp_accum_worker(i64 %start, i64 %end, i32 %tid, ptr readonly captures(none) %job) nounwind {
 entry:
   %Pp = getelementptr inbounds %struct.DispAccumCtx, ptr %job, i64 0, i32 0
   %Np = getelementptr inbounds %struct.DispAccumCtx, ptr %job, i64 0, i32 1
   %Ip = getelementptr inbounds %struct.DispAccumCtx, ptr %job, i64 0, i32 2
   %nvp = getelementptr inbounds %struct.DispAccumCtx, ptr %job, i64 0, i32 3
-  %ntp = getelementptr inbounds %struct.DispAccumCtx, ptr %job, i64 0, i32 4
+  %facesp = getelementptr inbounds %struct.DispAccumCtx, ptr %job, i64 0, i32 4
+  %faces = load ptr, ptr %facesp, align 8
+  %stage = icmp ne ptr %faces, null
   %P = load ptr, ptr %Pp, align 8
   %N = load ptr, ptr %Np, align 8
   %I = load ptr, ptr %Ip, align 8
   %nv = load i32, ptr %nvp, align 4
-  %nt = load i32, ptr %ntp, align 4
-  %nt64 = sext i32 %nt to i64
   %idx_s = mul nsw i64 %start, 3
   %idx_e = mul nsw i64 %end, 3
   %has_w = icmp slt i64 %idx_s, %idx_e
-  br i1 %has_w, label %dispatch, label %done
-
-dispatch:
-  %s0 = icmp eq i64 %start, 0
-  %en = icmp eq i64 %end, %nt64
-  %is_whole = and i1 %s0, %en
-  br i1 %is_whole, label %seq_loop, label %par_loop
+  br i1 %has_w, label %seq_loop, label %done
 
 seq_loop:
-  %idx = phi i64 [ %idx_s, %dispatch ], [ %idx3, %seq_next ]
+  %idx = phi i64 [ %idx_s, %entry ], [ %idx3, %seq_next ]
   %idx1 = add nuw nsw i64 %idx, 1
   %idx2 = add nuw nsw i64 %idx, 2
   %p0 = getelementptr inbounds i32, ptr %I, i64 %idx
@@ -3085,6 +3079,33 @@ seq_add:
   %vny = fmul contract nsz float %vny0, %inv_fl
   %vnz = fmul contract nsz float %vnz0, %inv_fl
 
+  %v0 = insertvalue %struct.Vec3f poison, float %vnx, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %vny, 1
+  %v = insertvalue %struct.Vec3f %v1, float %vnz, 2
+  br i1 %stage, label %save, label %direct
+save:
+  %fi = udiv exact i64 %idx, 3
+  %face = getelementptr inbounds %struct.Vec3f, ptr %faces, i64 %fi
+  store %struct.Vec3f %v, ptr %face, align 4
+  br label %seq_next
+direct:
+  call void @disp_add_face(ptr %N, i64 %i0_64, i64 %i1_64, i64 %i2_64, %struct.Vec3f %v)
+  br label %seq_next
+
+seq_next:
+  %idx3 = add nuw nsw i64 %idx, 3
+  %tmore = icmp slt i64 %idx3, %idx_e
+  br i1 %tmore, label %seq_loop, label %done
+
+done:
+  ret void
+}
+
+define internal void @disp_add_face(ptr captures(none) %N, i64 %i0_64, i64 %i1_64, i64 %i2_64, %struct.Vec3f %v) nounwind alwaysinline memory(argmem: readwrite) {
+entry:
+  %vnx = extractvalue %struct.Vec3f %v, 0
+  %vny = extractvalue %struct.Vec3f %v, 1
+  %vnz = extractvalue %struct.Vec3f %v, 2
   %na_p = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %i0_64
   %nb_p = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %i1_64
   %nc_p = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %i2_64
@@ -3121,107 +3142,10 @@ seq_add:
   store %struct.Vec3f %na_r2, ptr %na_p, align 4
   store %struct.Vec3f %nb_r2, ptr %nb_p, align 4
   store %struct.Vec3f %nc_r2, ptr %nc_p, align 4
-  br label %seq_next
-
-seq_next:
-  %idx3 = add nuw nsw i64 %idx, 3
-  %tmore = icmp slt i64 %idx3, %idx_e
-  br i1 %tmore, label %seq_loop, label %done
-
-par_loop:
-  %pidx = phi i64 [ %idx_s, %dispatch ], [ %pidx3, %par_next ]
-  %pidx1 = add nuw nsw i64 %pidx, 1
-  %pidx2 = add nuw nsw i64 %pidx, 2
-  %pp0 = getelementptr inbounds i32, ptr %I, i64 %pidx
-  %pp1 = getelementptr inbounds i32, ptr %I, i64 %pidx1
-  %pp2 = getelementptr inbounds i32, ptr %I, i64 %pidx2
-  %pi0 = load i32, ptr %pp0, align 4
-  %pi1 = load i32, ptr %pp1, align 4
-  %pi2 = load i32, ptr %pp2, align 4
-  %pok0 = icmp ult i32 %pi0, %nv
-  %pok1 = icmp ult i32 %pi1, %nv
-  %pok2 = icmp ult i32 %pi2, %nv
-  %pok01 = and i1 %pok0, %pok1
-  %pok = and i1 %pok01, %pok2
-  br i1 %pok, label %par_acc, label %par_next
-
-par_acc:
-  %pi0_64 = zext i32 %pi0 to i64
-  %pi1_64 = zext i32 %pi1 to i64
-  %pi2_64 = zext i32 %pi2 to i64
-  %pvp0 = getelementptr inbounds %struct.Vec3f, ptr %P, i64 %pi0_64
-  %pvp1 = getelementptr inbounds %struct.Vec3f, ptr %P, i64 %pi1_64
-  %pvp2 = getelementptr inbounds %struct.Vec3f, ptr %P, i64 %pi2_64
-  %pa = load %struct.Vec3f, ptr %pvp0, align 4
-  %pb = load %struct.Vec3f, ptr %pvp1, align 4
-  %pc = load %struct.Vec3f, ptr %pvp2, align 4
-  %pax = extractvalue %struct.Vec3f %pa, 0
-  %pay = extractvalue %struct.Vec3f %pa, 1
-  %paz = extractvalue %struct.Vec3f %pa, 2
-  %pbx = extractvalue %struct.Vec3f %pb, 0
-  %pby = extractvalue %struct.Vec3f %pb, 1
-  %pbz = extractvalue %struct.Vec3f %pb, 2
-  %pcx = extractvalue %struct.Vec3f %pc, 0
-  %pcy = extractvalue %struct.Vec3f %pc, 1
-  %pcz = extractvalue %struct.Vec3f %pc, 2
-  %pv10x = fsub contract nsz float %pbx, %pax
-  %pv10y = fsub contract nsz float %pby, %pay
-  %pv10z = fsub contract nsz float %pbz, %paz
-  %pv21x = fsub contract nsz float %pcx, %pbx
-  %pv21y = fsub contract nsz float %pcy, %pby
-  %pv21z = fsub contract nsz float %pcz, %pbz
-  %pcx1 = fmul contract nsz float %pv10z, %pv21y
-  %pneg_cx1 = fneg float %pcx1
-  %pvnx0 = call contract nsz float @llvm.fmuladd.f32(float %pv10y, float %pv21z, float %pneg_cx1)
-  %pcy1 = fmul contract nsz float %pv10x, %pv21z
-  %pneg_cy1 = fneg float %pcy1
-  %pvny0 = call contract nsz float @llvm.fmuladd.f32(float %pv10z, float %pv21x, float %pneg_cy1)
-  %pcz1 = fmul contract nsz float %pv10y, %pv21x
-  %pneg_cz1 = fneg float %pcz1
-  %pvnz0 = call contract nsz float @llvm.fmuladd.f32(float %pv10x, float %pv21y, float %pneg_cz1)
-  %pl2_0 = fmul contract nsz float %pvnx0, %pvnx0
-  %pl2_1 = call contract nsz float @llvm.fmuladd.f32(float %pvny0, float %pvny0, float %pl2_0)
-  %pl2 = call contract nsz float @llvm.fmuladd.f32(float %pvnz0, float %pvnz0, float %pl2_1)
-  %plpos = fcmp ogt float %pl2, 0.0
-  br i1 %plpos, label %par_add, label %par_next
-
-par_add:
-  %pinv_fl = call float @disp_rsqrt_f32(float %pl2)
-  %pvnx = fmul contract nsz float %pvnx0, %pinv_fl
-  %pvny = fmul contract nsz float %pvny0, %pinv_fl
-  %pvnz = fmul contract nsz float %pvnz0, %pinv_fl
-
-  %pna_x = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi0_64, i32 0
-  %pna_y = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi0_64, i32 1
-  %pna_z = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi0_64, i32 2
-  %pnb_x = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi1_64, i32 0
-  %pnb_y = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi1_64, i32 1
-  %pnb_z = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi1_64, i32 2
-  %pnc_x = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi2_64, i32 0
-  %pnc_y = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi2_64, i32 1
-  %pnc_z = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pi2_64, i32 2
-  %a0x = atomicrmw fadd ptr %pna_x, float %pvnx monotonic, align 4
-  %a0y = atomicrmw fadd ptr %pna_y, float %pvny monotonic, align 4
-  %a0z = atomicrmw fadd ptr %pna_z, float %pvnz monotonic, align 4
-  %a1x = atomicrmw fadd ptr %pnb_x, float %pvnx monotonic, align 4
-  %a1y = atomicrmw fadd ptr %pnb_y, float %pvny monotonic, align 4
-  %a1z = atomicrmw fadd ptr %pnb_z, float %pvnz monotonic, align 4
-  %a2x = atomicrmw fadd ptr %pnc_x, float %pvnx monotonic, align 4
-  %a2y = atomicrmw fadd ptr %pnc_y, float %pvny monotonic, align 4
-  %a2z = atomicrmw fadd ptr %pnc_z, float %pvnz monotonic, align 4
-  br label %par_next
-
-par_next:
-  %pidx3 = add nuw nsw i64 %pidx, 3
-  %pmore = icmp slt i64 %pidx3, %idx_e
-  br i1 %pmore, label %par_loop, label %done
-
-done:
   ret void
 }
 
-; Zero N and accumulate unit face normals per triangle (parallelized via atomicrmw for large meshes)
-define internal void @disp_accum_normals_inplace(ptr %P, ptr %N, i32 %nv, ptr %I, i32 %nt) nounwind {
+define dso_local void @pbrt_displacement_accum_normals(ptr %P, ptr %N, i32 %nv, ptr %I, i32 %nt) nounwind {
 entry:
   %ac = alloca %struct.DispAccumCtx, align 8
   %nv64 = sext i32 %nv to i64
@@ -3241,15 +3165,51 @@ prep:
   store ptr %N, ptr %c1, align 8
   store ptr %I, ptr %c2, align 8
   store i32 %nv, ptr %c3, align 4
-  store i32 %nt, ptr %c4, align 4
   %use_par = icmp sge i64 %nt64, 32768
-  br i1 %use_par, label %run_par, label %run_seq
-
+  br i1 %use_par, label %scratch, label %run_seq
+scratch:
+  %bytes = mul nuw i64 %nt64, 12
+  %faces = call ptr @lml_alloc_zero(i64 %bytes)
+  %allocated = icmp ne ptr %faces, null
+  br i1 %allocated, label %run_par, label %run_seq
 run_par:
-  call void @lml_parallel_for(i64 0, i64 %nt64, i64 16384, ptr @disp_accum_worker, ptr %ac)
+  store ptr %faces, ptr %c4, align 8
+  call void @lml_parallel_for(i64 0, i64 %nt64, i64 4096, ptr @disp_accum_worker, ptr %ac)
+  br label %reduce
+reduce:
+  %f = phi i64 [ 0, %run_par ], [ %f1, %next ]
+  %src = getelementptr inbounds %struct.Vec3f, ptr %faces, i64 %f
+  %v = load %struct.Vec3f, ptr %src, align 4
+  ; Invalid indices and degenerate faces have a zero scratch slot.
+  %lo = load i64, ptr %src, align 4
+  %hi_p = getelementptr inbounds i32, ptr %src, i64 2
+  %hi = load i32, ptr %hi_p, align 4
+  %nzlo = icmp ne i64 %lo, 0
+  %nzhi = icmp ne i32 %hi, 0
+  %valid = or i1 %nzlo, %nzhi
+  br i1 %valid, label %add, label %next
+add:
+  %idx = mul nuw i64 %f, 3
+  %p0 = getelementptr inbounds i32, ptr %I, i64 %idx
+  %p1 = getelementptr inbounds i32, ptr %p0, i64 1
+  %p2 = getelementptr inbounds i32, ptr %p0, i64 2
+  %a = load i32, ptr %p0, align 4
+  %b = load i32, ptr %p1, align 4
+  %c = load i32, ptr %p2, align 4
+  %a64 = zext i32 %a to i64
+  %b64 = zext i32 %b to i64
+  %c64 = zext i32 %c to i64
+  call void @disp_add_face(ptr %N, i64 %a64, i64 %b64, i64 %c64, %struct.Vec3f %v)
+  br label %next
+next:
+  %f1 = add nuw i64 %f, 1
+  %more = icmp ult i64 %f1, %nt64
+  br i1 %more, label %reduce, label %free
+free:
+  call void @lml_free(ptr %faces)
   ret void
-
 run_seq:
+  store ptr null, ptr %c4, align 8
   call void @disp_accum_worker(i64 0, i64 %nt64, i32 0, ptr %ac)
   ret void
 
@@ -3261,7 +3221,7 @@ done:
 define internal void @disp_compute_normals_inplace(ptr %P, ptr %N, i32 %nv, ptr %I, i32 %nt) nounwind {
 entry:
   %nc = alloca %struct.DispNormCtx, align 8
-  call void @disp_accum_normals_inplace(ptr %P, ptr %N, i32 %nv, ptr %I, i32 %nt)
+  call void @pbrt_displacement_accum_normals(ptr %P, ptr %N, i32 %nv, ptr %I, i32 %nt)
   store ptr %N, ptr %nc, align 8
   %nv64 = sext i32 %nv to i64
   %use_par = icmp sge i64 %nv64, 4096
@@ -4129,7 +4089,7 @@ ld:
   br i1 %ok, label %run, label %done
 
 run:
-  call void @disp_accum_normals_inplace(ptr %P, ptr %N, i32 %nv, ptr %I, i32 %nt)
+  call void @pbrt_displacement_accum_normals(ptr %P, ptr %N, i32 %nv, ptr %I, i32 %nt)
   ret void
 
 done:

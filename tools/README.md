@@ -161,13 +161,17 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   `/proc`, CPU temperature, frequency and hardware throttle counters in
   `/sys`. This targets the Intel benchmark host. Missing telemetry or failure
   to enter `performance` stops the run.
-- **P-cores only.** The runner intersects Linux's Intel P-core CPU list
-  (`/sys/bus/event_source/devices/cpu_core/cpus`) with its allowed affinity.
-  It refuses to guess when the list is missing, malformed or inaccessible,
-  or if no P-cores are available. `--cpus` can narrow this set, not add E-cores.
-  All five renderers inherit the same affinity for warmups and timed runs,
-  with one render thread per selected logical CPU. Use a new output directory
-  when switching from older mixed-core measurements; never pool the results.
+- **Official default: six threads on six physical P-cores** (CPUs
+  `0,1,2,3,6,7` on the reference i9-12900K). The same affinity and `--nthreads 6`
+  apply to warmups and timed runs for all five renderers. The runner checks
+  Linux's Intel P-core mask (`/sys/bus/event_source/devices/cpu_core/cpus`),
+  the allowed affinity and distinct package/core IDs. Missing cores, duplicate
+  SMT siblings or unverifiable topology stop the run; it never substitutes
+  other CPUs or silently changes the thread count.
+- For **separate experiments** on a different mask, pass an explicit
+  comma-separated `--cpus` list of available P-core CPU IDs. The renderer
+  thread count follows the list length. Always use a fresh output directory
+  when the CPU set changes; do not resume or pool measurements across masks.
 - Before changing power or cooling, require a temporary `idle:sleep` block
   inhibitor. Keep it through rollback and refuse unprotected execution if the
   helper fails. This does not edit desktop power settings. A forced suspend

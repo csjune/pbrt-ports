@@ -12,4 +12,6 @@ For LLVM IR work, also follow [the LL authoring rules](ll/AGENTS.md).
 
 ## CPU benchmarks
 
+For official five-way runs use **six threads on six physical P-cores**. The validated reference-host CPU IDs are `0,1,2,3,6,7`. If any is unavailable, not a P-core or shares a physical core with another selected CPU, stop rather than substituting CPUs. Other masks are for separate experiments only.
+
 Use only verified performance cores (P-cores) for benchmark warmups and timed runs across all ports and upstream `v4`. Pin the same CPU set and match the render thread count to it. Do not guess CPU IDs or fall back to E-cores. Keep results and resume checkpoints separate when CPU sets change.

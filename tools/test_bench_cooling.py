@@ -58,7 +58,7 @@ class CoolingTest(unittest.TestCase):
         response.read.return_value = json.dumps(dict(code=200, **result)).encode()
 
     def test_plans_or_validation_only_never_contact_controller(self):
-        argv = ['--scenes', '.', '--out', '.', '--step']
+        argv = ['--scenes', '.', '--out', '.', '--cpus', '0', '--step']
         for port in bench.PORTS:
             argv.extend(['--' + port, port])
         with patch.object(bench.guard, 'p_core_cpus', return_value={0}):

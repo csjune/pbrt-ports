@@ -328,7 +328,8 @@ def main(argv=None):
         parser.add_argument('--' + port, type=Path, required=True, help='renderer executable (or C# DLL)')
     parser.add_argument('--imgtool', type=Path, help='upstream imgtool (default: next to --v4)')
     parser.add_argument('--out', type=Path, required=True, help='new results directory')
-    parser.add_argument('--cpus', help='comma-separated subset of available P-core CPU IDs (default: all P-cores)')
+    parser.add_argument('--cpus', help='override the official six P-cores for a separate run '
+                        f'(default: {",".join(map(str, guard.OFFICIAL_CPUS))})')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--compact-meshes', action=argparse.BooleanOptionalAction, default=True,
                         help='compact eligible CPU meshes in all ports except upstream v4 (default: on)')
@@ -339,19 +340,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.step is not None and args.step < 2:
         parser.error('a step needs at least two minutes including the 60-second idle check')
+    if args.runs < 5:
+        parser.error('require at least five runs')
     try:
-        available = guard.p_core_cpus()
-    except ValueError as exc:
-        parser.error(str(exc))
-    try:
-        cpus = sorted(available) if args.cpus is None else list(map(int, args.cpus.split(',')))
+        requested = None if args.cpus is None else list(map(int, args.cpus.split(',')))
     except ValueError:
         parser.error('expected comma-separated CPU numbers')
+    try:
+        cpus = guard.benchmark_cpus(requested)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.cpus = set(cpus)
-    if args.runs < 5 or len(args.cpus) != len(cpus):
-        parser.error('require at least five runs and distinct CPU IDs')
-    if not args.cpus <= available:
-        parser.error(f'only available P-core CPUs are allowed: {sorted(available)}')
     args.out = args.out.resolve()
     args.imgtool = args.imgtool or args.v4.with_name('imgtool')
     binaries = commands(args)

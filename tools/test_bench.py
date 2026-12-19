@@ -158,22 +158,55 @@ class BenchTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 guard.p_core_cpus()
 
-    @patch.object(guard, 'p_core_cpus', return_value={0, 1, 4, 5})
+    def official_topology(self):
+        root = self.out.parent / 'cpu'
+        self.enterContext(patch.object(guard, 'CPU_ROOT', root))
+        for i in range(8):
+            path = root / f'cpu{i}/topology'
+            path.mkdir(parents=True)
+            (path / 'physical_package_id').write_text('0')
+            (path / 'core_id').write_text(str(i * 4))
+        return root
+
+    @patch.object(guard, 'p_core_cpus', return_value=set(range(8)))
     @patch.object(bench, 'execute')
     def test_p_cores_and_mesh_flags_in_all_modes(self, execute, cores):
+        self.official_topology()
         on, off = '--compact-meshes', '--no-compact-meshes'
         for extra, expected in (([], on), ([on], on), ([off], off), ([off, on], on), ([on, off], off)):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 bench.main([*self.argv, *extra])
             plan = json.loads(out.getvalue())
-            self.assertEqual(plan['cpus'], [0, 1, 4, 5])
+            self.assertEqual(plan['cpus'], [0, 1, 2, 3, 6, 7])
+            self.assertEqual(set(plan['commands']), set(bench.PORTS))
             for port, cmd in plan['commands'].items():
-                self.assertEqual(cmd[cmd.index('--nthreads') + 1], '4')
+                self.assertEqual(cmd[cmd.index('--nthreads') + 1], '6')
                 flags = [arg for arg in cmd if arg in (on, off)]
                 self.assertEqual(flags, [] if port == 'v4' else [expected])
-        for ids in ('0,2', '2', '1,1', '-1'):
+        for ids in ('0,8', '8', '1,1', '-1', '0,'):
             with self.subTest(ids=ids), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 bench.main([*self.argv, '--cpus', ids, '--execute'])
+        execute.assert_not_called()
+        self.assertFalse(self.out.exists())
+
+    @patch.object(guard, 'p_core_cpus')
+    @patch.object(bench, 'execute')
+    def test_official_mask_fails_closed(self, execute, available):
+        root = self.official_topology()
+        # Do not silently fill in CPU 7 with a different available P-core.
+        available.return_value = set(range(7))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            bench.main([*self.argv, '--execute'])
+        available.return_value = {0, 1, 2, 3, 6, 7}  # systemd-restricted worker
+        self.assertEqual(guard.benchmark_cpus(), (0, 1, 2, 3, 6, 7))
+        core = root / 'cpu7/topology/core_id'
+        for value in ('24', '-1', 'invalid', None):
+            if value is None:
+                core.unlink()
+            else:
+                core.write_text(value)
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.main([*self.argv, '--execute'])
         execute.assert_not_called()
         self.assertFalse(self.out.exists())
 
@@ -198,7 +231,7 @@ class BenchTest(unittest.TestCase):
     def test_step_plan_is_read_only(self, execute, cores):
         def plan(*extra):
             with contextlib.redirect_stdout(io.StringIO()) as out:
-                bench.main([*self.argv, '--step', *extra])
+                bench.main([*self.argv, '--cpus', '1', '--step', *extra])
             return json.loads(out.getvalue())
 
         start = plan()

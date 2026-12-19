@@ -57,7 +57,7 @@ Revision `90b7a5d`, upstream `5345b61`, [pbrt-v4-scenes at `30cf4a0`](https://gi
 
 For changes **after** this baseline, see the [LL accuracy recheck](#ll-accuracy-recheck) and [targeted optimization comparisons](OPTIMIZATIONS.md#follow-up-experiments). C and v4o used ThinLTO for these measurements, not the current Full LTO default. The original timing tables do not include the later accuracy fixes, faster LL texture setup, C SIMD exponential, mesh compaction or native profile-guided builds.
 
-The [guarded runner](tools/README.md#guarded-five-way-benchmark) plans the same 19 inputs with a stricter protocol for future measurements. It does not reproduce the original three-run procedure. The original measurements did not continuously monitor host contention or thermal throttling; small timing differences need independent confirmation.
+For future official measurements, the [guarded runner](tools/README.md#guarded-five-way-benchmark) uses the same 19 inputs with **six threads on six physical P-cores** (reference host: CPUs `0,1,2,3,6,7`). It does not reproduce the original three-run procedure. The original measurements did not continuously monitor host contention or thermal throttling; small timing differences need independent confirmation.
 
 ### Binary Size & Dependencies
 

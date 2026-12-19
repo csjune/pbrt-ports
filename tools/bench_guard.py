@@ -15,6 +15,10 @@ import time
 HZ = os.sysconf('SC_CLK_TCK')
 PAGE_KIB = os.sysconf('SC_PAGE_SIZE') // 1024
 P_CORE_MASK = Path('/sys/bus/event_source/devices/cpu_core/cpus')
+CPU_ROOT = Path('/sys/devices/system/cpu')
+# The sustained-load-tested mask on the reference host, not an assumption
+# about CPU numbering. Other machines can explicitly supply their own mask.
+OFFICIAL_CPUS = (0, 1, 2, 3, 6, 7)
 
 
 def p_core_cpus():
@@ -34,6 +38,33 @@ def p_core_cpus():
     cpus &= os.sched_getaffinity(0)
     if not cpus:
         raise ValueError('no P-core CPUs available in the current affinity mask')
+    return cpus
+
+
+def benchmark_cpus(requested=None):
+    """Validate the fixed official mask or an explicit experimental subset."""
+    cpus = OFFICIAL_CPUS if requested is None else tuple(requested)
+    selected = set(cpus)
+    if not selected or len(selected) != len(cpus):
+        raise ValueError('require distinct CPU IDs')
+    available = p_core_cpus()
+    if not selected <= available:
+        raise ValueError(f'CPUs {sorted(selected - available)} unavailable or not P-cores; '
+                         f'use --cpus to select from {sorted(available)} for a separate run')
+    if selected == set(OFFICIAL_CPUS):
+        # A P-core mask can contain both SMT siblings. Six logical CPUs are
+        # not sufficient for the official protocol unless physically distinct.
+        physical = set()
+        for cpu in cpus:
+            topology = CPU_ROOT / f'cpu{cpu}/topology'
+            try:
+                package = int((topology / 'physical_package_id').read_text())
+                core = int((topology / 'core_id').read_text())
+            except (OSError, ValueError) as exc:
+                raise ValueError(f'cannot verify topology of CPU {cpu}') from exc
+            if min(package, core) < 0 or (package, core) in physical:
+                raise ValueError('official benchmarks require six distinct physical P-cores')
+            physical.add((package, core))
     return cpus
 
 
@@ -141,9 +172,8 @@ class Sample:
 
 class Probe:
     def __init__(self, cpus):
-        root = Path('/sys/devices/system/cpu')
-        self.clocks = [root / f'cpu{i}/cpufreq/scaling_cur_freq' for i in sorted(cpus)]
-        self.throttles = list(root.glob('cpu[0-9]*/thermal_throttle/*_throttle_count'))
+        self.clocks = [CPU_ROOT / f'cpu{i}/cpufreq/scaling_cur_freq' for i in sorted(cpus)]
+        self.throttles = list(CPU_ROOT.glob('cpu[0-9]*/thermal_throttle/*_throttle_count'))
         self.temps = [p for d in Path('/sys/class/hwmon').glob('hwmon*')
                       if (d / 'name').read_text().strip() in {'coretemp', 'k10temp', 'zenpower'}
                       for p in d.glob('temp*_input')]

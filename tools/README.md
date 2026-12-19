@@ -124,7 +124,8 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   all four ports, never to upstream `v4`. For the other condition, pass
   `--no-compact-meshes` and use a new output directory. Both modes are explicit
   in the recorded commands; use matching binaries and flags when resuming.
-- Requires Linux, Python 3.11+, `pidfd_open`, `powerprofilesctl`, readable
+- Requires Linux, Python 3.11+, `pidfd_open`, `powerprofilesctl`,
+  `systemd-inhibit` (logind), `/bin/cat`, readable
   `/proc`, CPU temperature, frequency and hardware throttle counters in
   `/sys`. This targets the Intel benchmark host. Missing telemetry or failure
   to enter `performance` stops the run.
@@ -135,6 +136,11 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   All five renderers inherit the same affinity for warmups and timed runs,
   with one render thread per selected logical CPU. Use a new output directory
   when switching from older mixed-core measurements; never pool the results.
+- Before changing power or cooling, require a temporary `idle:sleep` block
+  inhibitor. Keep it through rollback and refuse unprotected execution if the
+  helper fails. This does not edit desktop power settings. A forced suspend
+  can bypass inhibition; a jump over 100 ms in `CLOCK_BOOTTIME` relative to
+  `CLOCK_MONOTONIC` resets the idle window or rejects the affected attempt.
 - The runner checks the profile before and after each process
   and restores the original profile and affinity on normal exit, errors,
   Ctrl+C, SIGHUP or SIGTERM. SIGKILL and power loss cannot be caught.
@@ -197,8 +203,12 @@ do not mix samples taken with and without it.
 
 Normal exit, step boundaries, errors and handled signals restore the previous
 profiles, not a hard-coded default. A channel already changed to another profile
-(e.g. an emergency override) is not overwritten. After a hard kill or failed
-restore, keep the configuration and the local snapshot in
+(e.g. an emergency override) is not overwritten. If OpenLinkHub or individual
+channels are still reappearing after resume, recovery retries with backoff for
+about a minute, checking the assignments after each pass. When using a systemd
+service, allow time for recovery (e.g. `TimeoutStopSec=120s`) and use the
+`--restore` command below as `ExecStopPost` for another chance after a crash.
+After a hard kill or failed restore, keep the configuration and the local snapshot in
 `~/.local/state/pbrt-ports/restore-cooling.json`. With OpenLinkHub available,
 run `python3 tools/bench_cooling.py --restore` to retry without rendering.
 The next measurement also retries pending recovery before taking a new snapshot.

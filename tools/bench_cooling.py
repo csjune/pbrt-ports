@@ -14,6 +14,10 @@ import time
 
 BENCHMARK_LOCK = '\0pbrt-ports-cpu-benchmark'
 PROFILE = 'Benchmark'
+# The API can be up before USB discovery completes after a system resume.
+# Try immediately, then back off for a minute. Bound even a slow API by
+# checking the deadline between passes, not between individual channels.
+RESTORE_DELAYS = (0, 0.5, 1.5, 3, 5, 10, 10, 10, 10, 10)
 CONFIG = Path.home() / '.config/pbrt-ports/openlinkhub.json'
 PENDING = Path.home() / '.local/state/pbrt-ports/restore-cooling.json'
 
@@ -64,15 +68,16 @@ def request(path, payload=None):
 
 def assignments(settings, *, partial=False):
     device = settings['deviceId']
-    hub = request('/api/devices/' + device)['device']
-    if hub['serial'] != device or hub.get('Exit'):
+    hub = request('/api/devices/' + device).get('device')
+    if (not isinstance(hub, dict) or hub.get('serial') != device or hub.get('Exit') or
+            not isinstance(hub.get('devices'), dict)):
         raise RuntimeError('OpenLinkHub controller unavailable or changed')
     result = {}
     for number in settings['channelIds']:
         key = str(number)
         channel = hub['devices'].get(key)
-        if (not channel or channel.get('channelId') != number or channel.get('HasSpeed') is not True or
-                channel.get('IsTemperatureProbe') or not channel.get('profile')):
+        if (not isinstance(channel, dict) or channel.get('channelId') != number or
+                channel.get('HasSpeed') is not True or channel.get('IsTemperatureProbe') or not channel.get('profile')):
             if partial:  # A missing fan must not prevent restoring the pump or other fans.
                 continue
             raise RuntimeError(f'OpenLinkHub: invalid speed channel {key}')
@@ -124,9 +129,15 @@ def restore(settings):
     if set(previous) != {str(i) for i in settings['channelIds']}:
         raise RuntimeError(f'invalid channel snapshot: {PENDING}')
     with defer_stop():
-        for attempt in range(3):
-            if attempt:
-                time.sleep(0.3)
+        deadline = time.monotonic() + sum(RESTORE_DELAYS)
+        for delay in RESTORE_DELAYS:
+            if delay:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait = min(delay, remaining)
+                print(f'[cooling] restore pending, retrying in {wait:g}s', flush=True)
+                time.sleep(wait)
             try:
                 current = assignments(settings, partial=True)
                 for key, name in previous.items():

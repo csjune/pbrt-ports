@@ -20,7 +20,7 @@ class CoolingTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(cooling, 'CONFIG', root / 'config.json'))
         self.enterContext(patch.object(cooling, 'PENDING', root / 'state' / 'restore.json'))
-        self.enterContext(patch.object(cooling.time, 'sleep'))
+        self.sleep = self.enterContext(patch.object(cooling.time, 'sleep'))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.http = self.enterContext(patch.object(cooling, 'HTTPConnection')).return_value
         self.http.request.side_effect = self.request
@@ -134,6 +134,35 @@ class CoolingTest(unittest.TestCase):
             check()
         self.assertEqual(self.active, ['aioCriticalTemperature', *self.previous[1:]])
 
+    def test_resume_waits_for_usb_rediscovery(self):
+        # The HTTP server comes back before the controller and then its fans.
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        def rediscover(*args):
+            self.assertTrue(cooling.PENDING.exists())
+            if elapsed < 2:
+                raise ConnectionRefusedError
+            if elapsed < 10:
+                response = self.http.getresponse.return_value
+                response.status = 200
+                response.read.return_value = b'{"code":200,"status":0}'
+                return
+            self.missing = 1 if elapsed < 30 else None
+            self.request(*args)
+
+        self.sleep.side_effect = advance
+        with cooling.benchmark(self.config) as check:
+            check()
+            self.http.request.side_effect = rediscover
+        self.assertEqual(elapsed, 30)
+        self.assertEqual(self.writes[2:], [(0, 'Normal'), (1, 'Quiet')])
+        self.assertEqual(self.active, self.previous)
+        self.assertFalse(cooling.PENDING.exists())
+
     def test_missing_channel_does_not_prevent_other_restores(self):
         self.missing = 1
         with self.assertRaisesRegex(RuntimeError, 'invalid speed'), cooling.benchmark(self.config) as check:
@@ -163,6 +192,7 @@ class CoolingTest(unittest.TestCase):
             check()
             self.offline = True
         self.assertTrue(cooling.PENDING.exists())
+        self.assertAlmostEqual(sum(c.args[0] for c in self.sleep.call_args_list), 60)
         self.offline = False
         with self.assertRaisesRegex(RuntimeError, 'configuration changed'):
             cooling.restore(dict(self.config, deviceId='AnotherCore'))

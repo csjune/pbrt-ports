@@ -60,6 +60,52 @@ class GuardTest(unittest.TestCase):
             guard.wait_idle(probe, Mock(), deadline=60)
         sleep.assert_called_once()
 
+    @patch.object(guard.time, 'sleep')
+    def test_suspend_invalidates_render_and_restarts_idle(self, sleep):
+        samples = [sample(i, i * 4 * guard.HZ) for i in range(5)]
+        for item in samples[2:]:
+            item.suspended_s = 8234.5
+        self.assertEqual(guard.interval(*samples[1:3], pid=42)['reasons'], ['suspend'])
+        self.assertFalse(guard.interval(*samples[2:4], pid=42)['reasons'])
+        probe = Mock()
+        probe.sample.side_effect = samples
+        log = []
+        guard.wait_idle(probe, log.append, required=2, timeout=5)
+        self.assertEqual([item['reasons'] for item in log], [[], ['suspend'], [], []])
+        self.assertEqual(log[1]['suspended_s'], 8234.5)
+
+    @patch.object(guard, 'profile')
+    @patch.object(guard.select, 'select')
+    @patch.object(guard.sp, 'Popen')
+    def test_inhibitor_must_be_ready_before_power_changes(self, popen, select, profile):
+        proc = popen.return_value.__enter__.return_value
+        for ready in [[], [proc.stdout]]:
+            select.return_value = (ready, [], [])
+            proc.stdout.read.return_value = b''
+            with self.assertRaisesRegex(RuntimeError, 'inhibitor'), guard.performance({1}):
+                self.fail('unprotected execution')
+            proc.stdin.close.assert_called()
+            proc.wait.assert_called()
+            profile.assert_not_called()
+        self.assertIn('--what=idle:sleep', popen.call_args.args[0])
+        self.assertIn('--mode=block', popen.call_args.args[0])
+
+    @patch.object(guard, 'profile', return_value='performance')
+    @patch.object(guard.select, 'select', return_value=([1], [], []))
+    @patch.object(guard.sp, 'Popen')
+    def test_inhibitor_loss_and_cleanup(self, popen, select, profile):
+        proc = popen.return_value.__enter__.return_value
+        proc.stdout.read.return_value = b'!'
+        proc.poll.side_effect = [None, 1]
+        with self.assertRaisesRegex(RuntimeError, 'lost'), guard.inhibit_sleep():
+            guard.check_power()
+            proc.stdin.close.assert_not_called()
+            guard.check_power()
+        proc.stdin.close.assert_called_once()
+        proc.wait.assert_called_once()
+        guard.check_power()  # no stale helper outside the guard
+
+    @patch.object(guard, 'inhibit_sleep', contextlib.nullcontext)
     @patch.object(guard.os, 'sched_getaffinity', side_effect=[{0, 1}, {1}])
     @patch.object(guard.os, 'sched_setaffinity')
     @patch.object(guard, 'profile', side_effect=['balanced', '', 'performance', '', 'balanced'])

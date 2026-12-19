@@ -1,6 +1,7 @@
 """Linux telemetry and process isolation for the five-way CPU benchmark."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -40,7 +41,41 @@ def profile(*args):
     return sp.check_output(['powerprofilesctl', *args], text=True, timeout=10).strip()
 
 
+_inhibitor = ContextVar('benchmark_inhibitor', default=None)
+
+
+@contextmanager
+def inhibit_sleep():
+    """Require logind's block lock before changing host settings, through rollback."""
+    # systemd-inhibit starts cat only after acquiring the lock. Its echo is
+    # our readiness handshake. EOF releases it even if Python is SIGKILLed;
+    # isolate the helper from terminal signals while we restore the host.
+    cmd = ['systemd-inhibit', '--what=idle:sleep', '--mode=block',
+           '--who=PBRT Benchmark', '--why=CPU benchmark and profile restoration', '/bin/cat']
+    with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0, start_new_session=True) as proc:
+        try:
+            proc.stdin.write(b'!')
+            if not select.select([proc.stdout], [], [], 10)[0] or proc.stdout.read(1) != b'!':
+                raise RuntimeError('could not acquire idle/sleep inhibitor')
+            token = _inhibitor.set(proc)
+            try:
+                print('[power] idle/sleep inhibitor acquired', flush=True)
+                yield
+            finally:
+                _inhibitor.reset(token)
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except sp.TimeoutExpired:
+                proc.kill()
+                raise
+
+
 def check_power():
+    inhibitor = _inhibitor.get()
+    if inhibitor is not None and inhibitor.poll() is not None:
+        raise RuntimeError('lost idle/sleep inhibitor')
     if profile('get') != 'performance':
         raise RuntimeError('power profile is not performance')
 
@@ -48,24 +83,25 @@ def check_power():
 @contextmanager
 def performance(cpus):
     """Renderers inherit the requested affinity. Always undo our changes."""
-    old_cpus = os.sched_getaffinity(0)
-    old_power = profile('get')
-    if not old_power:
-        raise RuntimeError('cannot determine the original power profile')
-    try:
-        os.sched_setaffinity(0, cpus)
-        if os.sched_getaffinity(0) != cpus:
-            raise RuntimeError('requested CPUs are not all available')
-        if old_power != 'performance':
-            profile('set', 'performance')
-        check_power()
-        yield old_power
-    finally:
-        os.sched_setaffinity(0, old_cpus)
-        if old_power != 'performance':
-            profile('set', old_power)
-            if profile('get') != old_power:
-                raise RuntimeError('failed to restore power profile')
+    with inhibit_sleep():
+        old_cpus = os.sched_getaffinity(0)
+        old_power = profile('get')
+        if not old_power:
+            raise RuntimeError('cannot determine the original power profile')
+        try:
+            os.sched_setaffinity(0, cpus)
+            if os.sched_getaffinity(0) != cpus:
+                raise RuntimeError('requested CPUs are not all available')
+            if old_power != 'performance':
+                profile('set', 'performance')
+            check_power()
+            yield old_power
+        finally:
+            os.sched_setaffinity(0, old_cpus)
+            if old_power != 'performance':
+                profile('set', old_power)
+                if profile('get') != old_power:
+                    raise RuntimeError('failed to restore power profile')
 
 
 def read_tasks():
@@ -100,6 +136,7 @@ class Sample:
     swap: int
     throttles: int
     sensors: dict
+    suspended_s: float = 0.0
 
 
 class Probe:
@@ -118,6 +155,9 @@ class Probe:
         with open('/proc/stat') as stats:
             cpu = [int(v) for v in stats.readline().split()[1:9]]  # exclude guest time
         at = time.monotonic()
+        # BOOTTIME includes suspend, MONOTONIC does not. Wall clock changes
+        # (e.g. NTP) must not cause a false rejection.
+        suspended = time.clock_gettime(time.CLOCK_BOOTTIME) - at
         total = sum(cpu)
         clocks = [int(p.read_text()) / 1000 for p in self.clocks]
         mem = next(line for line in Path('/proc/meminfo').read_text().splitlines()
@@ -126,7 +166,7 @@ class Probe:
                        min_mhz=min(clocks), max_mhz=max(clocks),
                        available_kib=int(mem.split()[1]))
         return Sample(at, total, cpu[3], total - cpu[3] - cpu[4], tasks, read_swap(),
-                      sum(int(p.read_text()) for p in self.throttles), sensors)
+                      sum(int(p.read_text()) for p in self.throttles), sensors, suspended)
 
 
 def interval(before, after, pid=None, final_cpu=None):
@@ -151,6 +191,11 @@ def interval(before, after, pid=None, final_cpu=None):
     external = max(0, (after.busy - before.busy) / HZ - child)
     visible = sum(item[0] for item in other)
     reasons = []
+    # A privileged or forced sleep can still bypass logind. Allow for skew
+    # between the two clock reads, not for a suspend across an idle/render window.
+    slept = max(0, after.suspended_s - before.suspended_s)
+    if slept > 0.1:
+        reasons.append('suspend')
     if after.swap != before.swap:
         reasons.append('swap')
     if after.throttles != before.throttles:
@@ -164,7 +209,7 @@ def interval(before, after, pid=None, final_cpu=None):
         budget = 0.5 * max(elapsed, 0.25)
         if visible > budget or external > budget + 0.1:
             reasons.append('external CPU')
-    return dict(seconds=elapsed, idle=idle, external_cpu_s=external, visible_cpu_s=visible,
+    return dict(seconds=elapsed, suspended_s=slept, idle=idle, external_cpu_s=external, visible_cpu_s=visible,
                 top_cpu=[dict(pid=p, cpu_s=t, rss_kib=m) for t, p, m in sorted(other, reverse=True)[:5]],
                 max_other_rss_kib=max((m for _, _, m in other), default=0),
                 swap_pages=after.swap - before.swap, throttled=after.throttles != before.throttles,

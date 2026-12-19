@@ -5,8 +5,8 @@
 - `lml` binary: `lml` on `PATH` (or `LML=/path/to/lml`)
 - Lint (mandatory before every test/commit): `lml lint`
 - Test: `lml test`
-- Build (Release O3 + native + Zero-CRT check): `lml build`
-- Clean rebuild: `lml build --rebuild`
+- Release renderer (O3 + native + Full LTO + PGO, Zero-CRT): `make` in `ll/`. Use `make PGO=0` for the unprofiled control.
+- Raw LML verification: `lml build` or `lml build --rebuild`. This does not apply PGO; run `make` last to leave `build/pbrt` in Release mode.
 
 ## Strict LLVM IR Rules (`lml lint` + Zero-CRT + LLVM 23)
 1. **No `target datalayout` or `target triple`** in portable `.ll` files (`lml` injects `-target`).

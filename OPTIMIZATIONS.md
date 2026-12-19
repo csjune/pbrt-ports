@@ -274,7 +274,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
       <td align="center">✅</td>
       <td align="center">✅</td>
       <td align="center">✅</td>
-      <td>.NET 11 Dynamic PGO in C#. Native PGO is opt-in via CMake (C++) or <code>tools/profile.py</code> (C and LL). See <a href="#profile-guided-builds">image checks and limitations</a>.</td>
+      <td>.NET 11 Dynamic PGO in C#. Native Linux Release builds train locally by default via Clang CMake (C++) or Make (C and LL). BOLT remains off. See <a href="#profile-guided-builds">image checks and limitations</a>.</td>
     </tr>
   </tbody>
 </table>
@@ -385,7 +385,21 @@ The first three scenes matched in every run. Independent `kroken` runs differed 
 
 ## Profile-guided builds
 
-Native PGO and BOLT are **not defaults**. `67b02ef` supports emitting a relocation-bearing PGO input for all three native ports. This is not a combined performance result; the following experiments measured each technique separately. See [C and LL instructions](tools/README.md) and the [C++ CMake example](v4o/README.md#optional-pgo-build-example-clang). Training used 256×256 crops of `ganesha`, `explosion` and `sportscar` at 4 spp, 8 threads. Evaluation used full frames of **different** scenes: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), with the timing protocol above.
+**Current default (`553ebb6`).** [Release builds](tools/README.md#automatic-release-pgo) use static LLVM PGO in C, LL and v4o (native, single-config Linux Clang Release). They train on two self-contained surface and volume scenes and ship a renderer without counters. BOLT is a separate, disabled post-link experiment. On LLVM 23.1.7, the new defaults matched each port's non-PGO Full LTO baseline in all 12 full-frame RGB comparisons: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), seed 0, four P-cores, Vertex Drop on. No NaN or infinity was found. The v4o control used conservative FP. This is an accuracy check, **not** a timing result for the bundled training scenes.
+
+**Separate Full LTO experiment.** Revision `a343ae8` used custom training (`ganesha`, `explosion`, `sportscar`), not the bundled workloads. We measured four builds per port on the four held-out scenes above, five runs each (240 valid renders). Each port's decoded RGB was identical across its four builds and all repeats. Time reductions below are geometric means of per-scene median ratios; positive is faster. The BOLT comparison uses the actual relocation-bearing PGO input as its control, not the ordinary PGO build.
+
+| Port | PGO vs plain: render | PGO vs plain: wall | BOLT vs PGO input: render | BOLT vs PGO input: wall |
+|---|---:|---:|---:|---:|
+| C | 6.08% | 5.52% | 0.01% | 0.06% |
+| LL | 4.40% | 4.55% | 0.21% | 0.08% |
+| v4o | 3.25% | 3.71% | &lt;0.01% | 0.14% |
+
+BOLT's additional effect was small relative to run-to-run variation (maximum time CV 0.756%). The historical five-way tables have not been remeasured with Release PGO.
+
+### Earlier experiments
+
+`67b02ef` supports emitting a relocation-bearing PGO input for all three native ports. This is not a combined performance result; the following experiments measured each technique separately. See [C and LL instructions](tools/README.md) and the [C++ CMake example](v4o/README.md#optional-pgo-build-example-clang). Training used 256×256 crops of `ganesha`, `explosion` and `sportscar` at 4 spp, 8 threads. Evaluation used full frames of **different** scenes: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), with the timing protocol above.
 
 | Experiment | Paired baseline | Wall | Render | Matching renders |
 |---|---|---:|---:|---:|

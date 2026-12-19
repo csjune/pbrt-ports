@@ -37,7 +37,7 @@ All 7 binaries in that build compiled without warnings (`Clang 23 -std=c23 -O3 -
 
 ## Build & Test (Linux x86-64)
 
-Requires Clang 23+ (`-std=c23` with `#embed`), `ld.lld`, `llvm-readobj`, Python 3, and GNU Make:
+Requires Clang 23+ (`-std=c23` with `#embed`), `ld.lld`, `llvm-readobj`, Python 3, and GNU Make. For the default [Release PGO](../tools/README.md#automatic-release-pgo) also install `opt`, `llvm-nm`, `llvm-profdata` and the compiler-rt profile library from the same LLVM toolchain:
 
 ```sh
 cd c
@@ -52,12 +52,13 @@ make -j apps test check-zero-crt
 # Portable x86-64-v3 build (used in CI):
 make BUILD=build/v3 BUILD_NATIVE=0 -j apps test check-zero-crt
 
-# Default: LTO=full. LTO=thin (or LTO=1) selects ThinLTO; LTO=0 disables LTO.
+# Default: LTO=full PGO=1. For a plain renderer use make PGO=0 build/pbrt.
+# LTO=thin (or LTO=1) retains PGO; LTO=0 disables both.
 make BUILD=build/thin LTO=thin -j build/thin/pbrt build/thin/c_test
 ./build/thin/c_test
 ```
 
-Changing LTO mode rebuilds the C objects. For other flag or toolchain changes, use a separate build directory. See [optional LLVM profile builds](../tools/README.md) for instrumentation, profile reuse and BOLT inputs.
+Only `pbrt` trains. Switching `PGO=0` ↔ `PGO=1` in one build directory selects the corresponding renderer; changing LTO mode rebuilds the C objects. For other flag or toolchain changes, use a separate build directory. See [manual profile builds](../tools/README.md#ir-instrumentation-c-and-ll) for custom training and separate BOLT inputs.
 
 ## Render-time mesh compaction
 

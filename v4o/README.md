@@ -6,8 +6,8 @@ An aggressively optimized, standalone C++20 fork of [pbrt-v4](https://github.com
 
 - **Build & Toolchain (`CMakeLists.txt`)**:
   - C++20, Clang 23 Full LTO + `ld.lld` (`--icf=safe`, `--lto-O3`), hidden visibility, `-fno-math-errno -fno-trapping-math -fno-plt -fomit-frame-pointer`, Release builds without `-rdynamic`, runtime AVX2+FMA multi-versioning (`[[gnu::target("avx2,fma")]]`) for portable builds, and unified optimization flags across `pbrt_lib`, `flip_lib`, `sky_lib`, and `pspec`.
-  - Clang Release LTO builds disable implicit FP contraction (`-ffp-contract=off`) to keep rounding independent of cross-file inlining. Explicit FMA and the optimized SIMD kernels remain available.
-  - Built-in optional PGO hooks (`PBRT_PGO_MODE=GENERATE|USE` + `PBRT_PGO_PROFILE`).
+  - Clang Release LTO builds disable implicit FP contraction (`-ffp-contract=off`) to keep rounding independent of cross-file inlining. Explicit FMA remains available. PGO additionally enables conservative geometry, lighting and FLIP kernels.
+  - Automatic [Release PGO](../tools/README.md#automatic-release-pgo) for native Linux builds with Clang 18+; optional manual `GENERATE` / `USE` modes.
 - **8-Wide MBVH8, Inline Triangle/Curve Blocks & Fast Scene Build (`cpu/aggregates.h/.cpp`, `util/mesh.cpp`, `parser.cpp`)**:
   - Collapses the SAH binary BVH (built with 32B SIMD bounds + ping-pong parallel top-splits + LPT scheduling) into 64-byte-aligned 8-wide **MBVH8** nodes (256 B = 4 cache lines) with AVX2 8-wide slab tests (6-FMA fast path guarded against axis-aligned `0 * Inf` NaNs) and front-to-back `tMin`-pruned traversal.
   - Packs leaves into zero-spill SoA **`Tri8Block`** batches (AVX2 Woop-Benthin-Wald watertight intersection with outlined cold hit tails, deferred `SurfaceInteraction`, and any-hit `IntersectP`), 64B SoA **`HotCurve`** Bezier leaves, and **`HotInstance`** TLAS→BLAS dispatch, plus parallel `TriQuadMesh::Refine`, `std::from_chars` array parsing, and bulk little-endian binary PLY loading.
@@ -26,10 +26,10 @@ An aggressively optimized, standalone C++20 fork of [pbrt-v4](https://github.com
 
 ## Build & Test
 
-Requires a C++20 compiler (Clang 23+ with `ld.lld` recommended; Clang 18+ and GCC also work), CMake, Ninja, and standard X11/Wayland/OpenGL development headers:
+Requires a C++20 compiler (Clang 23+ with `ld.lld` recommended; Clang 18+ and GCC also work), CMake, Ninja, and standard X11/Wayland/OpenGL development headers. Automatic PGO requires Python 3, a matching `llvm-profdata` and the compiler-rt profile library:
 
 ```sh
-# Standard optimized Release build (Full LTO + explicit FMA + -march=native)
+# Standard optimized Release build (Full LTO + automatic PGO + -march=native)
 cmake -S v4o -B v4o/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang \
@@ -40,6 +40,12 @@ ninja -C v4o/build pbrt imgtool pbrt_test
 ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 ```
 
+New single-configuration Linux Clang Release directories default to `AUTO`.
+To opt in from an existing `OFF` cache, reconfigure once with
+`cmake -S v4o -B v4o/build -DPBRT_PGO_MODE=AUTO` and rebuild. Use `OFF` to
+skip training. Debug, other compilers, cross builds and multi-config generators
+stay unprofiled in `AUTO` mode. No external scenes or downloaded profiles are needed.
+
 ### Build Options
 
 | CMake Option | Default | Description |
@@ -49,14 +55,15 @@ ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 | `PBRT_USE_THIN_LTO` | `OFF` | Use ThinLTO instead of Full LTO when Clang Release LTO is enabled. |
 | `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
 | `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |
-| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `OFF` | Optional two-stage PGO (`GENERATE` → `llvm-profdata merge` → `USE`). Both modes enable `PBRT_CONSERVATIVE_FP`; training uses atomic counters. Check the [image comparisons](../OPTIMIZATIONS.md#profile-guided-builds) before using a profile. |
+| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `AUTO` / empty | Train and use a build-local profile, or choose `OFF`, `GENERATE`, or `USE` with an explicit profile. Active PGO enables `PBRT_CONSERVATIVE_FP`; training uses atomic counters. See [image comparisons](../OPTIMIZATIONS.md#profile-guided-builds). |
 | `PBRT_BOLT_RELOCS` | `OFF` | Linux Clang/GCC: keep relocations only in `pbrt`, for a [separate BOLT step](../tools/README.md#bolt-separate-layout-experiment). Use a dedicated build directory with PGO `OFF` or `USE`, never `GENERATE`. |
 
 ### Optional PGO Build Example (Clang)
 
-Use separate directories. `GENERATE` and `USE` enable `PBRT_CONSERVATIVE_FP`
-even when its cache entry is `OFF`. Compare to a non-PGO build with that option
-explicitly on, not to the default Release configuration. With the former `-ffp-contract=fast` setting, PGO
+For custom training, use separate directories. `AUTO` (when active),
+`GENERATE` and `USE` enable `PBRT_CONSERVATIVE_FP` even when its cache entry
+is `OFF`. For an unprofiled comparison, set `-DPBRT_PGO_MODE=OFF` and
+`-DPBRT_CONSERVATIVE_FP=ON`. With the former `-ffp-contract=fast` setting, PGO
 changed decoded pixels even in scenes with repeatable non-PGO renders. The
 conservative setting also selects different geometry and lighting kernels;
 it does not guarantee deterministic renders. Clang builds track the contents

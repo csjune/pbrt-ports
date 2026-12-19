@@ -44,7 +44,7 @@ All 7 binaries build with LLVM/Clang 23 `-O3 -flto` (`-mcpu=native`) and pass `l
 
 ## Build & Test (Linux x86-64)
 
-Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml):
+Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml). The [Release PGO](../tools/README.md#automatic-release-pgo) wrapper also needs GNU Make, Python 3, `opt`, `llvm-nm`, `llvm-readobj`, `llvm-profdata` and the matching compiler-rt profile library. Run from `ll/`:
 
 ```sh
 # 1. Generate gitignored binary LUTs (PMJ02/BlueNoise from v4/ + 4× 64^3 RGB2Spec tables)
@@ -54,7 +54,7 @@ python3 tools/gen_tables.py
 # 2. Main renderer & library (124 unit/E2E tests)
 lml lint
 lml test
-lml build
+make                         # Full LTO + PGO → build/pbrt
 
 # 3. Companion CLI tools (apps/imgtool also includes 8 unit tests)
 for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
@@ -63,6 +63,12 @@ done
 (cd apps/imgtool && lml test)
 python3 apps/plytool/test_displace.py
 ```
+
+`make` runs LML with a separate `build/unprofiled/pbrt` output, then uses
+LLVM IR instrumentation and relinks `build/pbrt` without a profiling runtime.
+Use `make PGO=0` to select the plain binary. Raw `lml build` is still a
+non-PGO build; LML's `--profile` accepts samples, not instrumentation counts.
+Run `make` again after a raw build to select the PGO renderer.
 
 ## Render-time mesh compaction
 
@@ -76,7 +82,7 @@ BVHs and KdTrees retain their indexed positions.
 
 ## Documentation & Benchmarks
 
-- [Optional LLVM profile builds](../tools/README.md) (PGO or BOLT, separate from `lml build`)
+- [Automatic Release PGO and manual LLVM profiles](../tools/README.md#automatic-release-pgo)
 - **ABI & Internal Layout**: [docs/ABI.md](docs/ABI.md)
 - [5-way benchmark](../README.md#5-way-benchmark) and [LL accuracy recheck](../README.md#ll-accuracy-recheck)
 - [Texture filtering, shading normals and specular differentials](../OPTIMIZATIONS.md#ll-image-accuracy)

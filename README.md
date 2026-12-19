@@ -16,6 +16,8 @@ The four ports enable [Vertex Drop](OPTIMIZATIONS.md#render-time-mesh-compaction
 
 ## Quick Build & Test
 
+The following native Linux builds use **Full LTO + [automatic PGO](tools/README.md#automatic-release-pgo)** for `pbrt`. They train locally on two small bundled scenes, not your projects. Use a matching LLVM toolchain including `llvm-profdata` and the compiler-rt profile library (LLVM 23 in CI). BOLT stays off. C# uses .NET Dynamic PGO; upstream `v4` is unchanged.
+
 ### C# (.NET 11)
 ```sh
 cd cs
@@ -46,7 +48,7 @@ python3 tools/gen_tables.py  # generates gitignored PMJ02/BlueNoise bins from v4
 ./tools/gen_rgb2spec.sh      # generates gitignored 64^3 RGB2Spec LUTs (~9s)
 lml lint
 lml test
-lml build
+make                         # LML Full LTO + IR PGO; plain lml build skips PGO
 ```
 
 ## 5-Way Benchmark

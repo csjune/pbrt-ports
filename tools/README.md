@@ -2,6 +2,35 @@
 
 For the timing protocol and dry run, see [Guarded five-way benchmark](#guarded-five-way-benchmark).
 
+## Automatic Release PGO
+
+Profile-guided optimization (PGO) uses execution counts to guide compiler
+decisions such as inlining and branch layout. After the usual table generation
+steps in the port READMEs, these builds train `pbrt` **by default**:
+
+| Renderer | Release build | Unprofiled control |
+|---|---|---|
+| [C](../c/README.md) | `make -C c -j apps` | `make -C c PGO=0 build/pbrt` |
+| [LL](../ll/README.md) | `make -C ll` | `make -C ll PGO=0` |
+| [v4o](../v4o/README.md) | Native Linux Clang 18+ single-config Release, `PBRT_PGO_MODE=AUTO` | `-DPBRT_PGO_MODE=OFF -DPBRT_CONSERVATIVE_FP=ON` |
+
+Use Python 3 and matching Clang, `llvm-profdata` and compiler-rt profile
+library. C and LL also use `opt`, `llvm-nm`, `llvm-readobj` and `ld.lld`
+from LLVM 23. LL requires the `lml-link-v2` stamp; plain `lml build` skips
+PGO. For a new compiler, architecture or build configuration use a fresh
+directory. C's `LTO=0` disables PGO; its Full and ThinLTO builds support it.
+
+1. Build a separate training renderer with atomic LLVM IR counters.
+2. [Train locally](train_pgo.py) on [surface](pgo/surface.pbrt) and
+   [volume](pgo/volume.pbrt) at 4 spp, one thread, seed 0. Each scene gets a
+   separate raw file in a fresh temporary directory. No downloads, benchmarks or host profile changes.
+3. Merge the two raw files into `build/pgo/train.profdata`. Reuse it until
+   training inputs change. An unsuccessful training step fails the build.
+4. Build the final `build/pbrt` **without counters**. It does not read a
+   profile at runtime, collect user data or run BOLT. Only distribute the final
+   renderer, not the trainer, profiles or build directory. Profiles may contain
+   local source paths. See [validation and limitations](../OPTIMIZATIONS.md#profile-guided-builds).
+
 ## Optional LLVM profiles (Linux x86-64, LLVM 23)
 
 Use the same LLVM installation for the compiler, linker, `opt`, `llvm-profdata`
@@ -15,12 +44,12 @@ settings. See the [measured limitations](../OPTIMIZATIONS.md#profile-guided-buil
 
 ```bash
 # Prepare the port(s) you want. Use a fresh build directory for C (Full LTO by default).
-make -C c BUILD=build/profile -j build/profile/pbrt build/profile/pbrt.objects
-(cd ll && lml lint && lml build)
+make -C c BUILD=build/profile PGO=0 -j build/profile/pbrt build/profile/pbrt.objects
+(cd ll && lml lint && mkdir -p build/profile && lml build --lto full -o build/profile/pbrt)
 
 # Choose one pair:
 port=c;  dir=c/build/profile
-# port=ll; dir=ll/build
+# port=ll; dir=ll/build/profile
 python3 tools/profile.py "$port" --build "$dir" --generate
 
 # Supply your own scenes. Use a distinct profile for every process.
@@ -49,6 +78,8 @@ Do not mix profiles across ports or reuse them after changing code, toolchain
 or build settings. For C++, use the [CMake hooks](../v4o/README.md#optional-pgo-build-example-clang).
 
 ## BOLT: separate layout experiment
+
+BOLT (Binary Optimization and Layout Tool) rewrites machine-code layout after linking. It is **not** part of the default build.
 
 Prepare **one** input, with relocations and symbols. C and LL use static
 linking here. Compare the rewrite against **that exact input** with the same
@@ -118,8 +149,9 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
 ```
 
 - Add `--execute` **only on an otherwise idle machine**. No builds, training
-  or BOLT rewriting are performed. No native PGO or BOLT is selected
-  implicitly. The .NET runtime's Dynamic PGO remains a separate mechanism.
+  or BOLT rewriting are performed. The runner uses the supplied binaries as
+  built; the native Release instructions above already include PGO. The .NET
+  runtime's Dynamic PGO remains a separate mechanism.
 - Vertex Drop is **on by default**. The runner passes `--compact-meshes` to
   all four ports, never to upstream `v4`. For the other condition, pass
   `--no-compact-meshes` and use a new output directory. Both modes are explicit

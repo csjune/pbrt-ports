@@ -37,6 +37,10 @@
   ptr, float
 }
 
+%struct.PortalSample = type { %struct.Vec3f, float, %struct.Vec3f }
+declare ptr @pbrt_portal_init(ptr, ptr, ptr)
+declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1, i1) memory(read)
+
 ; Light kinds:
 ;   0=Point, 1=Spot, 2=Distant, 3=DiffuseArea, 4=UniformInfinite,
 ;   5=ImageInfinite, 6=Projection, 7=Goniometric, 8=PortalImageInfinite
@@ -45,6 +49,7 @@
 ; 8:mesh_id or ~shape_id, 9:two_sided | (invisible << 1), 10:med_id,
 ; 11:aux_ptr (PC1D* for area tris OR PbrtImage* for ImageInfinite/Projection),
 ; 12:pc2d_full or borrowed area textures, 13:pc2d_comp or borrowed area shape,
+; For kind 8, field 12 owns a portal map and field 13 owns the four vertices.
 ; 14:scene_center, 15:power
 %struct.PbrtLight = type {
   i32, %struct.Transform, %struct.Vec3f, float,
@@ -2112,6 +2117,13 @@ k_gonio:
   ret void
 
 k_portal:
+  %pt_points = load ptr, ptr %f13, align 8
+  %pt_image = load ptr, ptr %f11, align 8
+  %pt_inv = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 1, i32 1
+  %old_pt = load ptr, ptr %f12, align 8
+  call void @lml_free(ptr %old_pt)
+  %pt = call ptr @pbrt_portal_init(ptr %pt_points, ptr %pt_image, ptr %pt_inv)
+  store ptr %pt, ptr %f12, align 8
   store float %rad, ptr %f6, align 4
   %r2_pt = fmul float %rad, %rad
   %k_pt = fmul float 0x402921FB60000000, %r2_pt
@@ -2488,7 +2500,12 @@ chk_inf:
   %ha = icmp ne ptr %pc2a, null
   br i1 %ha, label %fi_a, label %chk_inf2
 fi_a:
+  %flat = icmp eq i32 %kind, 8
+  br i1 %flat, label %release, label %unpack
+unpack:
   call void @pbrt_pc2d_free(ptr %pc2a)
+  br label %release
+release:
   call void @lml_free(ptr %pc2a)
   store ptr null, ptr %f12, align 8
   br label %chk_inf2
@@ -2650,8 +2667,13 @@ do_unif:
 chk_img:
   %is_img5 = icmp eq i32 %kind, 5
   %is_img8 = icmp eq i32 %kind, 8
-  %is_img = or i1 %is_img5, %is_img8
-  br i1 %is_img, label %do_img, label %ret0
+  br i1 %is_img8, label %portal, label %other
+portal:
+  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %ray_d, i1 false, i1 true)
+  %pl = call <4 x float> @portal_radiance(ptr %light, %struct.PortalSample %sample, <4 x float> %lams)
+  ret <4 x float> %pl
+other:
+  br i1 %is_img5, label %do_img, label %ret0
 do_img:
   %img = load ptr, ptr %f11, align 8
   %null_i = icmp eq ptr %img, null
@@ -2722,142 +2744,72 @@ ret0:
   ret <4 x float> zeroinitializer
 }
 
-; Ray-aware Le (required for PortalImageInfiniteLight: enforces one-sidedness & portal quad bounds)
-define dso_local <4 x float> @pbrt_light_le_ray(ptr %light, %struct.Vec3f %ray_o, %struct.Vec3f %ray_d, <4 x float> %lams) nounwind memory(read) {
+define internal %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f %w, i1 %draw, i1 %full) nounwind memory(read) {
 entry:
-  %f0 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 0
-  %kind = load i32, ptr %f0, align 4
-  %is_ptl = icmp eq i32 %kind, 8
-  br i1 %is_ptl, label %chk_ptl, label %std_le
-chk_ptl:
-  %rd_lsq = call float @pbrt_vec3_len_sq(%struct.Vec3f %ray_d)
-  %rd_zero = fcmp ule float %rd_lsq, 0.0
-  br i1 %rd_zero, label %ret_z, label %ptl_ld
-ptl_ld:
+  %f12 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 12
   %f13 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
-  %pv_p = load ptr, ptr %f13, align 8
-  %bad_pv = icmp eq ptr %pv_p, null
-  br i1 %bad_pv, label %ret_z, label %ptl_geom
-ptl_geom:
-  %wd = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ray_d)
-  %q0 = load %struct.Vec3f, ptr %pv_p, align 4
-  %q1p = getelementptr %struct.Vec3f, ptr %pv_p, i64 1
-  %q3p = getelementptr %struct.Vec3f, ptr %pv_p, i64 3
-  %q1 = load %struct.Vec3f, ptr %q1p, align 4
-  %q3 = load %struct.Vec3f, ptr %q3p, align 4
-  %pe1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q1, %struct.Vec3f %q0)
-  %pe2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q3, %struct.Vec3f %q0)
-  ; pbrt-v4 portalFrame = Frame::FromXY(p03, p01) => z = Normalize(Cross(p3 - p0, p1 - p0))
-  %pcr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %pe2, %struct.Vec3f %pe1)
-  %parea = call float @pbrt_vec3_len(%struct.Vec3f %pcr)
-  %pza = fcmp ole float %parea, 0.0
-  br i1 %pza, label %ret_z, label %ptl_side
-ptl_side:
-  %pn = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pcr)
-  %pden = call float @pbrt_vec3_dot(%struct.Vec3f %wd, %struct.Vec3f %pn)
-  %pden_bad = fcmp ole float %pden, 0x3EB0C6F7A0000000
-  br i1 %pden_bad, label %ret_z, label %ptl_t
-ptl_t:
-  %q0mr = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q0, %struct.Vec3f %ray_o)
-  %pnum = call float @pbrt_vec3_dot(%struct.Vec3f %q0mr, %struct.Vec3f %pn)
-  %pnum_bad = fcmp ole float %pnum, 0.0
-  br i1 %pnum_bad, label %ret_z, label %ptl_uv
-ptl_uv:
-  %pt = fdiv float %pnum, %pden
-  %pstep = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wd, float %pt)
-  %phit = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ray_o, %struct.Vec3f %pstep)
-  %rel = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %phit, %struct.Vec3f %q0)
-  %e1l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pe1)
-  %e2l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pe2)
-  %el0 = fcmp ule float %e1l2, 0.0
-  %el1 = fcmp ule float %e2l2, 0.0
-  %el_bad = or i1 %el0, %el1
-  br i1 %el_bad, label %ret_z, label %ptl_uv_ok
-ptl_uv_ok:
-  %ru_dot = call float @pbrt_vec3_dot(%struct.Vec3f %rel, %struct.Vec3f %pe1)
-  %rv_dot = call float @pbrt_vec3_dot(%struct.Vec3f %rel, %struct.Vec3f %pe2)
-  %pu = fdiv float %ru_dot, %e1l2
-  %pv = fdiv float %rv_dot, %e2l2
-  %u0 = fcmp oge float %pu, 0.0
-  %u1 = fcmp ole float %pu, 1.0
-  %v0 = fcmp oge float %pv, 0.0
-  %v1 = fcmp ole float %pv, 1.0
-  %uok = and i1 %u0, %u1
-  %vok = and i1 %v0, %v1
-  %in_q = and i1 %uok, %vok
-  br i1 %in_q, label %std_le, label %ret_z
-std_le:
-  %r_std = tail call <4 x float> @pbrt_light_le(ptr %light, %struct.Vec3f %ray_d, <4 x float> %lams)
-  ret <4 x float> %r_std
-ret_z:
-  ret <4 x float> zeroinitializer
+  %data = load ptr, ptr %f12, align 8
+  %points = load ptr, ptr %f13, align 8
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr %data, ptr %points, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f %w, i1 %draw, i1 %full)
+  ret %struct.PortalSample %q
 }
 
-; Line-based portal Le for BDPT/MLT/SPPM SampleLe (ray starts on sky bounding disk, travels -ray_d into scene)
-define dso_local <4 x float> @pbrt_light_le_portal_line(ptr %light, %struct.Vec3f %ray_o, %struct.Vec3f %ray_d, <4 x float> %lams) nounwind memory(read) {
+define internal <4 x float> @portal_radiance(ptr %light, %struct.PortalSample %q, <4 x float> %lams) nounwind memory(read) {
 entry:
-  %f0 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 0
-  %kind = load i32, ptr %f0, align 4
-  %is_ptl = icmp eq i32 %kind, 8
-  br i1 %is_ptl, label %chk_ptl, label %std_le
-chk_ptl:
-  %rd_lsq = call float @pbrt_vec3_len_sq(%struct.Vec3f %ray_d)
-  %rd_zero = fcmp ule float %rd_lsq, 0.0
-  br i1 %rd_zero, label %ret_z, label %ptl_ld
-ptl_ld:
-  %f13 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 13
-  %pv_p = load ptr, ptr %f13, align 8
-  %bad_pv = icmp eq ptr %pv_p, null
-  br i1 %bad_pv, label %ret_z, label %ptl_geom
-ptl_geom:
-  %wd = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ray_d)
-  %q0 = load %struct.Vec3f, ptr %pv_p, align 4
-  %q1p = getelementptr %struct.Vec3f, ptr %pv_p, i64 1
-  %q3p = getelementptr %struct.Vec3f, ptr %pv_p, i64 3
-  %q1 = load %struct.Vec3f, ptr %q1p, align 4
-  %q3 = load %struct.Vec3f, ptr %q3p, align 4
-  %pe1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q1, %struct.Vec3f %q0)
-  %pe2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q3, %struct.Vec3f %q0)
-  %pcr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %pe2, %struct.Vec3f %pe1)
-  %parea = call float @pbrt_vec3_len(%struct.Vec3f %pcr)
-  %pza = fcmp ole float %parea, 0.0
-  br i1 %pza, label %ret_z, label %ptl_side
-ptl_side:
-  %pn = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pcr)
-  %pden = call float @pbrt_vec3_dot(%struct.Vec3f %wd, %struct.Vec3f %pn)
-  %pden_bad = fcmp ole float %pden, 0x3EB0C6F7A0000000
-  br i1 %pden_bad, label %ret_z, label %ptl_uv
-ptl_uv:
-  %q0mr = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q0, %struct.Vec3f %ray_o)
-  %pnum = call float @pbrt_vec3_dot(%struct.Vec3f %q0mr, %struct.Vec3f %pn)
-  %pt = fdiv float %pnum, %pden
-  %pstep = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wd, float %pt)
-  %phit = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ray_o, %struct.Vec3f %pstep)
-  %rel = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %phit, %struct.Vec3f %q0)
-  %e1l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pe1)
-  %e2l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pe2)
-  %el0 = fcmp ule float %e1l2, 0.0
-  %el1 = fcmp ule float %e2l2, 0.0
-  %el_bad = or i1 %el0, %el1
-  br i1 %el_bad, label %ret_z, label %ptl_uv_ok
-ptl_uv_ok:
-  %ru_dot = call float @pbrt_vec3_dot(%struct.Vec3f %rel, %struct.Vec3f %pe1)
-  %rv_dot = call float @pbrt_vec3_dot(%struct.Vec3f %rel, %struct.Vec3f %pe2)
-  %pu = fdiv float %ru_dot, %e1l2
-  %pv = fdiv float %rv_dot, %e2l2
-  %u0 = fcmp oge float %pu, 0.0
-  %u1 = fcmp ole float %pu, 1.0
-  %v0 = fcmp oge float %pv, 0.0
-  %v1 = fcmp ole float %pv, 1.0
-  %uok = and i1 %u0, %u1
-  %vok = and i1 %v0, %v1
-  %in_q = and i1 %uok, %vok
-  br i1 %in_q, label %std_le, label %ret_z
+  %f11 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 11
+  %f3 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 3
+  %image = load ptr, ptr %f11, align 8
+  %scale = load float, ptr %f3, align 4
+  %color = extractvalue %struct.PortalSample %q, 2
+  %spec = call <4 x float> @pbrt_image_illuminant(ptr %image, %struct.Vec3f %color, <4 x float> %lams)
+  %v = call <4 x float> @splat4(float %scale)
+  %res = fmul <4 x float> %spec, %v
+  ret <4 x float> %res
+}
+
+define dso_local <4 x float> @pbrt_light_le_ray(ptr %light, %struct.Vec3f %ray_o, %struct.Vec3f %ray_d, <4 x float> %lams) nounwind memory(read) {
+entry:
+  %kind = load i32, ptr %light, align 4
+  %portal = icmp eq i32 %kind, 8
+  br i1 %portal, label %window, label %std_le
+window:
+  %sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ray_o, %struct.Vec2f zeroinitializer, %struct.Vec3f %ray_d, i1 false, i1 false)
+  %l = call <4 x float> @portal_radiance(ptr %light, %struct.PortalSample %sample, <4 x float> %lams)
+  ret <4 x float> %l
 std_le:
-  %r_std = tail call <4 x float> @pbrt_light_le(ptr %light, %struct.Vec3f %ray_d, <4 x float> %lams)
-  ret <4 x float> %r_std
-ret_z:
-  ret <4 x float> zeroinitializer
+  %r = tail call <4 x float> @pbrt_light_le(ptr %light, %struct.Vec3f %ray_d, <4 x float> %lams)
+  ret <4 x float> %r
+}
+
+define dso_local float @pbrt_portal_emission_pdf(ptr %light, %struct.Vec3f %wi) nounwind memory(read) {
+entry:
+  %q = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 true)
+  %pdf = extractvalue %struct.PortalSample %q, 1
+  ret float %pdf
+}
+
+define dso_local %struct.LightLiSample @pbrt_portal_sample(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, <4 x float> %lams, i1 %full) nounwind memory(read) {
+entry:
+  %q = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref, %struct.Vec2f %u, %struct.Vec3f zeroinitializer, i1 true, i1 %full)
+  %pdf = extractvalue %struct.PortalSample %q, 1
+  %ok = fcmp ogt float %pdf, 0.0
+  br i1 %ok, label %emit, label %fail
+fail:
+  ret %struct.LightLiSample zeroinitializer
+emit:
+  %wi = extractvalue %struct.PortalSample %q, 0
+  %L = call <4 x float> @portal_radiance(ptr %light, %struct.PortalSample %q, <4 x float> %lams)
+  %f6 = getelementptr %struct.PbrtLight, ptr %light, i64 0, i32 6
+  %rad = load float, ptr %f6, align 4
+  %dist = fmul float 2.0, %rad
+  %step = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wi, float %dist)
+  %p = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ref, %struct.Vec3f %step)
+  %r0 = insertvalue %struct.LightLiSample zeroinitializer, <4 x float> %L, 0
+  %r1 = insertvalue %struct.LightLiSample %r0, %struct.Vec3f %wi, 1
+  %r2 = insertvalue %struct.LightLiSample %r1, float %pdf, 2
+  %r3 = insertvalue %struct.LightLiSample %r2, %struct.Vec3f %p, 3
+  %r = insertvalue %struct.LightLiSample %r3, i32 1, 5
+  ret %struct.LightLiSample %r
 }
 
 define dso_local <4 x float> @pbrt_light_area_l(ptr %light, %struct.Vec3f %n, %struct.Vec3f %w, <4 x float> %lams) nounwind memory(read) {
@@ -3153,66 +3105,8 @@ sgn_emit:
   ret %struct.LightLiSample %rgn5
 
 s_portal:
-  %img_pt = load ptr, ptr %f11, align 8
-  %pv_ptr = load ptr, ptr %f13, align 8
-  %bad_pt0 = icmp eq ptr %img_pt, null
-  %bad_pt1 = icmp eq ptr %pv_ptr, null
-  %bad_pt = or i1 %bad_pt0, %bad_pt1
-  br i1 %bad_pt, label %fail, label %spt_eval
-spt_eval:
-  %pp0 = load %struct.Vec3f, ptr %pv_ptr, align 4
-  %p1p = getelementptr %struct.Vec3f, ptr %pv_ptr, i64 1
-  %p3p = getelementptr %struct.Vec3f, ptr %pv_ptr, i64 3
-  %pp1 = load %struct.Vec3f, ptr %p1p, align 4
-  %pp3 = load %struct.Vec3f, ptr %p3p, align 4
-  %e1_pt = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pp1, %struct.Vec3f %pp0)
-  %e2_pt = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pp3, %struct.Vec3f %pp0)
-  ; pbrt-v4 portalFrame = Frame::FromXY(p03, p01) => z = Normalize(Cross(p3 - p0, p1 - p0))
-  %cr_pt = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e2_pt, %struct.Vec3f %e1_pt)
-  %area_pt = call float @pbrt_vec3_len(%struct.Vec3f %cr_pt)
-  %za_pt = fcmp ole float %area_pt, 0.0
-  br i1 %za_pt, label %fail, label %spt_side
-spt_side:
-  %n_pt = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cr_pt)
-  %q0mr_pt = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pp0, %struct.Vec3f %ref_p)
-  %zref_pt = call float @pbrt_vec3_dot(%struct.Vec3f %q0mr_pt, %struct.Vec3f %n_pt)
-  %behind_pt = fcmp ole float %zref_pt, 0.0
-  br i1 %behind_pt, label %fail, label %spt_samp
-spt_samp:
-  %u_pt = extractvalue %struct.Vec2f %u, 0
-  %v_pt = extractvalue %struct.Vec2f %u, 1
-  %s1_pt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %e1_pt, float %u_pt)
-  %s2_pt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %e2_pt, float %v_pt)
-  %q0_pt = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pp0, %struct.Vec3f %s1_pt)
-  %p_pt = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %q0_pt, %struct.Vec3f %s2_pt)
-  %dv_pt = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p_pt, %struct.Vec3f %ref_p)
-  %d2_pt = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv_pt)
-  %zd_pt = fcmp ole float %d2_pt, 0.0
-  br i1 %zd_pt, label %fail, label %spt_ok
-spt_ok:
-  %wi_pt = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv_pt)
-  %cos_pt = call float @pbrt_vec3_dot(%struct.Vec3f %n_pt, %struct.Vec3f %wi_pt)
-  %zc_pt = fcmp ole float %cos_pt, 0x3EB0C6F7A0000000
-  br i1 %zc_pt, label %fail, label %spt_emit
-spt_emit:
-  %den_pt = fmul float %area_pt, %cos_pt
-  %pdf_pt = fdiv float %d2_pt, %den_pt
-  %mi_pt = getelementptr %struct.Transform, ptr %f1, i64 0, i32 1
-  %wl_pt0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_pt, %struct.Vec3f %wi_pt)
-  %wl_pt = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_pt0)
-  %uv_pt = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl_pt)
-  %L_pt = call <4 x float> @img_inf_le_uv(ptr %img_pt, float %scale, %struct.Vec2f %uv_pt, <4 x float> %lams)
-  %rad_pt = load float, ptr %f6, align 4
-  %dist_pt = fmul float 2.0, %rad_pt
-  %step_pt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wi_pt, float %dist_pt)
-  %pl_pt = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ref_p, %struct.Vec3f %step_pt)
-  %rpt0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_pt, 0
-  %rpt1 = insertvalue %struct.LightLiSample %rpt0, %struct.Vec3f %wi_pt, 1
-  %rpt2 = insertvalue %struct.LightLiSample %rpt1, float %pdf_pt, 2
-  %rpt3 = insertvalue %struct.LightLiSample %rpt2, %struct.Vec3f %pl_pt, 3
-  %rpt4 = insertvalue %struct.LightLiSample %rpt3, i32 0, 4
-  %rpt5 = insertvalue %struct.LightLiSample %rpt4, i32 1, 5
-  ret %struct.LightLiSample %rpt5
+  %ptl_sample = call %struct.LightLiSample @pbrt_portal_sample(ptr %light, %struct.Vec3f %ref_p, %struct.Vec2f %u, <4 x float> %lams, i1 false)
+  ret %struct.LightLiSample %ptl_sample
 
 s_point:
   %pos_p = load %struct.Vec3f, ptr %f4, align 4
@@ -3415,63 +3309,9 @@ entry:
     i32 8, label %p_portal
   ]
 p_portal:
-  %pv_p = load ptr, ptr %f13, align 8
-  %bad_pp = icmp eq ptr %pv_p, null
-  br i1 %bad_pp, label %ret0, label %pp_eval
-pp_eval:
-  %q0 = load %struct.Vec3f, ptr %pv_p, align 4
-  %q1p = getelementptr %struct.Vec3f, ptr %pv_p, i64 1
-  %q3p = getelementptr %struct.Vec3f, ptr %pv_p, i64 3
-  %q1 = load %struct.Vec3f, ptr %q1p, align 4
-  %q3 = load %struct.Vec3f, ptr %q3p, align 4
-  %pe1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q1, %struct.Vec3f %q0)
-  %pe2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q3, %struct.Vec3f %q0)
-  ; pbrt-v4 portalFrame = Frame::FromXY(p03, p01) => z = Normalize(Cross(p3 - p0, p1 - p0))
-  %pcr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %pe2, %struct.Vec3f %pe1)
-  %parea = call float @pbrt_vec3_len(%struct.Vec3f %pcr)
-  %pza = fcmp ole float %parea, 0.0
-  br i1 %pza, label %ret0, label %pp_ray
-pp_ray:
-  %pn = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pcr)
-  %pden = call float @pbrt_vec3_dot(%struct.Vec3f %wi, %struct.Vec3f %pn)
-  %pzd = fcmp ole float %pden, 0x3EB0C6F7A0000000
-  br i1 %pzd, label %ret0, label %pp_t
-pp_t:
-  %q0mr = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q0, %struct.Vec3f %ref_p)
-  %pnum = call float @pbrt_vec3_dot(%struct.Vec3f %q0mr, %struct.Vec3f %pn)
-  %pnum_ok = fcmp ogt float %pnum, 0.0
-  br i1 %pnum_ok, label %pp_uv0, label %ret0
-pp_uv0:
-  %pt = fdiv float %pnum, %pden
-  br label %pp_uv
-pp_uv:
-  %pstep = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wi, float %pt)
-  %phit = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ref_p, %struct.Vec3f %pstep)
-  %rel = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %phit, %struct.Vec3f %q0)
-  %e1l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pe1)
-  %e2l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pe2)
-  %el_b0 = fcmp ule float %e1l2, 0.0
-  %el_b1 = fcmp ule float %e2l2, 0.0
-  %el_bad = or i1 %el_b0, %el_b1
-  br i1 %el_bad, label %ret0, label %pp_uv_ok
-pp_uv_ok:
-  %ru_dot = call float @pbrt_vec3_dot(%struct.Vec3f %rel, %struct.Vec3f %pe1)
-  %rv_dot = call float @pbrt_vec3_dot(%struct.Vec3f %rel, %struct.Vec3f %pe2)
-  %pu = fdiv float %ru_dot, %e1l2
-  %pv = fdiv float %rv_dot, %e2l2
-  %u0_ok = fcmp oge float %pu, 0.0
-  %u1_ok = fcmp ole float %pu, 1.0
-  %v0_ok = fcmp oge float %pv, 0.0
-  %v1_ok = fcmp ole float %pv, 1.0
-  %uok = and i1 %u0_ok, %u1_ok
-  %vok = and i1 %v0_ok, %v1_ok
-  %in_q = and i1 %uok, %vok
-  br i1 %in_q, label %pp_fin, label %ret0
-pp_fin:
-  %pt2 = fmul float %pt, %pt
-  %pp_den = fmul float %parea, %pden
-  %pp_pdf = fdiv float %pt2, %pp_den
-  ret float %pp_pdf
+  %ptl_sample = call %struct.PortalSample @portal_get(ptr %light, %struct.Vec3f %ref_p, %struct.Vec2f zeroinitializer, %struct.Vec3f %wi, i1 false, i1 false)
+  %ptl_pdf = extractvalue %struct.PortalSample %ptl_sample, 1
+  ret float %ptl_pdf
 p_area:
   %tot_a = call float @pbrt_area_measure(ptr %light, %struct.Vec3f %hit_p, %struct.Vec3f %hit_n)
   %dv = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %hit_p, %struct.Vec3f %ref_p)

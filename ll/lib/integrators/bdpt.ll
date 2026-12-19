@@ -170,7 +170,8 @@ declare float @pbrt_pc2d_pdf(ptr, %struct.Vec2f)
 
 declare <4 x float> @pbrt_light_le(ptr, %struct.Vec3f, <4 x float>)
 declare <4 x float> @pbrt_light_le_ray(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
-declare <4 x float> @pbrt_light_le_portal_line(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
+declare float @pbrt_portal_emission_pdf(ptr, %struct.Vec3f) memory(read)
+declare %struct.LightLiSample @pbrt_portal_sample(ptr, %struct.Vec3f, %struct.Vec2f, <4 x float>, i1) memory(read)
 declare <4 x float> @pbrt_light_area_l(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
 declare %struct.LightLiSample @pbrt_light_sample_li(ptr, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float, <4 x float>, i32)
 declare float @pbrt_light_pdf_li(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32)
@@ -1163,7 +1164,7 @@ entry:
     i32 5, label %le_img_inf
     i32 6, label %le_proj
     i32 7, label %le_gonio
-    i32 8, label %le_unif_inf
+    i32 8, label %le_portal
   ]
 
 le_proj:
@@ -1383,8 +1384,23 @@ la_fin:
   %L_a = call <4 x float> @pbrt_light_area_l(ptr %light, %struct.Vec3f %nl_a, %struct.Vec3f %dir_a, <4 x float> %lams)
   br label %store_out
 
+le_portal:
+  %ps = call %struct.LightLiSample @pbrt_portal_sample(ptr %light, %struct.Vec3f zeroinitializer, %struct.Vec2f %u1, <4 x float> %lams, i1 true)
+  %pd_portal = extractvalue %struct.LightLiSample %ps, 2
+  %sky = extractvalue %struct.LightLiSample %ps, 1
+  %dir_ptl = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %sky)
+  %l_ptl = extractvalue %struct.LightLiSample %ps, 0
+  %pt_ok = fcmp ogt float %pd_portal, 0.0
+  br i1 %pt_ok, label %sky_disk, label %fail
 le_unif_inf:
-  %dir_u = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u1)
+  %dir_ui = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u1)
+  %d_ui = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dir_ui)
+  %l_ui = call <4 x float> @pbrt_light_le(ptr %light, %struct.Vec3f %d_ui, <4 x float> %lams)
+  br label %sky_disk
+sky_disk:
+  %dir_u = phi %struct.Vec3f [ %dir_ui, %le_unif_inf ], [ %dir_ptl, %le_portal ]
+  %L_u = phi <4 x float> [ %l_ui, %le_unif_inf ], [ %l_ptl, %le_portal ]
+  %pdir_u = phi float [ 0x3FB45F3060000000, %le_unif_inf ], [ %pd_portal, %le_portal ]
   %rad_u0 = load float, ptr %f6, align 4
   %rad_u_ok = fcmp ogt float %rad_u0, 0x3F1A36E2E0000000
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
@@ -1403,7 +1419,6 @@ le_unif_inf:
   %r2_u = fmul float %rad_u, %rad_u
   %pr2_u = fmul float 0x400921FB60000000, %r2_u
   %ppos_u = fdiv float 1.0, %pr2_u
-  %L_u = call <4 x float> @pbrt_light_le_portal_line(ptr %light, %struct.Vec3f %pos_u, %struct.Vec3f %ndir_u, <4 x float> %lams)
   br label %store_out
 
 le_img_inf:
@@ -1443,13 +1458,13 @@ li_ok:
   br label %store_out
 
 store_out:
-  %out_L = phi <4 x float> [ %L_p, %le_point ], [ %L_s, %le_spot ], [ %L_d, %le_distant ], [ %L_a, %la_fin ], [ %L_u, %le_unif_inf ], [ %L_i, %li_ok ], [ %L_pr, %lpr_fin ], [ %L_gn, %lgn_emit ]
-  %out_p = phi %struct.Vec3f [ %pos_p, %le_point ], [ %pos_s, %le_spot ], [ %pos_d, %le_distant ], [ %pl_a, %la_fin ], [ %pos_u, %le_unif_inf ], [ %pos_i, %li_ok ], [ %pos_pr, %lpr_fin ], [ %pos_gn, %lgn_emit ]
-  %out_d = phi %struct.Vec3f [ %dir_p, %le_point ], [ %dir_s, %le_spot ], [ %dir_d, %le_distant ], [ %dir_a, %la_fin ], [ %dir_u, %le_unif_inf ], [ %dir_i, %li_ok ], [ %dir_pr, %lpr_fin ], [ %dir_gn, %lgn_emit ]
-  %out_n = phi %struct.Vec3f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %nl_a, %la_fin ], [ zeroinitializer, %le_unif_inf ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
-  %out_pp = phi float [ 1.0, %le_point ], [ 1.0, %le_spot ], [ %ppos_d, %le_distant ], [ %ppos_a, %la_fin ], [ %ppos_u, %le_unif_inf ], [ %ppos_i, %li_ok ], [ 1.0, %lpr_fin ], [ 1.0, %lgn_emit ]
-  %out_pd = phi float [ 0x3FB45F3060000000, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ 0x3FB45F3060000000, %le_unif_inf ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ 0x3FB45F3060000000, %lgn_emit ]
-  %out_hn = phi i32 [ 0, %le_point ], [ 0, %le_spot ], [ 0, %le_distant ], [ 1, %la_fin ], [ 0, %le_unif_inf ], [ 0, %li_ok ], [ 0, %lpr_fin ], [ 0, %lgn_emit ]
+  %out_L = phi <4 x float> [ %L_p, %le_point ], [ %L_s, %le_spot ], [ %L_d, %le_distant ], [ %L_a, %la_fin ], [ %L_u, %sky_disk ], [ %L_i, %li_ok ], [ %L_pr, %lpr_fin ], [ %L_gn, %lgn_emit ]
+  %out_p = phi %struct.Vec3f [ %pos_p, %le_point ], [ %pos_s, %le_spot ], [ %pos_d, %le_distant ], [ %pl_a, %la_fin ], [ %pos_u, %sky_disk ], [ %pos_i, %li_ok ], [ %pos_pr, %lpr_fin ], [ %pos_gn, %lgn_emit ]
+  %out_d = phi %struct.Vec3f [ %dir_p, %le_point ], [ %dir_s, %le_spot ], [ %dir_d, %le_distant ], [ %dir_a, %la_fin ], [ %dir_u, %sky_disk ], [ %dir_i, %li_ok ], [ %dir_pr, %lpr_fin ], [ %dir_gn, %lgn_emit ]
+  %out_n = phi %struct.Vec3f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %nl_a, %la_fin ], [ zeroinitializer, %sky_disk ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
+  %out_pp = phi float [ 1.0, %le_point ], [ 1.0, %le_spot ], [ %ppos_d, %le_distant ], [ %ppos_a, %la_fin ], [ %ppos_u, %sky_disk ], [ %ppos_i, %li_ok ], [ 1.0, %lpr_fin ], [ 1.0, %lgn_emit ]
+  %out_pd = phi float [ 0x3FB45F3060000000, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ %pdir_u, %sky_disk ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ 0x3FB45F3060000000, %lgn_emit ]
+  %out_hn = phi i32 [ 0, %le_point ], [ 0, %le_spot ], [ 0, %le_distant ], [ 1, %la_fin ], [ 0, %sky_disk ], [ 0, %li_ok ], [ 0, %lpr_fin ], [ 0, %lgn_emit ]
 
   %o0 = getelementptr %struct.LightLeSample, ptr %out_s, i64 0, i32 0
   %o1 = getelementptr %struct.LightLeSample, ptr %out_s, i64 0, i32 1
@@ -1495,7 +1510,7 @@ entry:
     i32 5, label %p_img_inf
     i32 6, label %p_proj
     i32 7, label %p_point
-    i32 8, label %p_unif_inf
+    i32 8, label %p_portal
   ]
 
 p_proj:
@@ -1596,7 +1611,15 @@ pa_ok:
   store float %pd_a, ptr %out_pdf_dir, align 4
   ret void
 
+p_portal:
+  %sky = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %d)
+  %pd_sky = call float @pbrt_portal_emission_pdf(ptr %light, %struct.Vec3f %sky)
+  %pt_ok = fcmp ogt float %pd_sky, 0.0
+  br i1 %pt_ok, label %p_sky, label %ret0
 p_unif_inf:
+  br label %p_sky
+p_sky:
+  %dir_pdf = phi float [ %pd_sky, %p_portal ], [ 0x3FB45F3060000000, %p_unif_inf ]
   %rad_u0 = load float, ptr %f6, align 4
   %rad_u_ok = fcmp ogt float %rad_u0, 0x3F1A36E2E0000000
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
@@ -1604,7 +1627,7 @@ p_unif_inf:
   %pr2_u = fmul float 0x400921FB60000000, %r2_u
   %pp_u = fdiv float 1.0, %pr2_u
   store float %pp_u, ptr %out_pdf_pos, align 4
-  store float 0x3FB45F3060000000, ptr %out_pdf_dir, align 4
+  store float %dir_pdf, ptr %out_pdf_dir, align 4
   ret void
 
 p_img_inf:
@@ -1645,8 +1668,11 @@ ret0:
 
 define internal float @infinite_light_density(ptr %sc, ptr %power_ls, %struct.Vec3f %w_into_scene) nounwind {
 entry:
-  %pp_inf = alloca float, align 4
-  %pd_inf = alloca float, align 4
+  ; v4's InfiniteLightDensity uses PDF_Li(Interaction(), -w), not
+  ; PDF_Le(ray). Its CameraWorld origin is the camera in our world space.
+  %xf = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0, i32 1, i32 0
+  %ref = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f zeroinitializer)
+  %sky = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %w_into_scene)
   %lights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 18
   %nlights_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
   %inf_ids_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 39
@@ -1677,8 +1703,7 @@ step:
 step_eval:
   %lid64 = sext i32 %lid to i64
   %lt = getelementptr %struct.PbrtLight, ptr %lights, i64 %lid64
-  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %w_into_scene, i32 0, ptr %pp_inf, ptr %pd_inf)
-  %lpdf = load float, ptr %pd_inf, align 4
+  %lpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %ref, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f %sky, i32 0)
   %pmf = call float @pbrt_light_sampler_pmf(ptr %power_ls, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, i32 %lid)
   %term = fmul float %lpdf, %pmf
   %sum_a = fadd float %sum, %term
@@ -3207,32 +3232,7 @@ entry:
   %kp = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 0
   %kind = load i32, ptr %kp, align 4
   %is_area = icmp eq i32 %kind, 3
-  br i1 %is_area, label %do_area, label %chk_portal
-
-chk_portal:
-  %is_ptl = icmp eq i32 %kind, 8
-  br i1 %is_ptl, label %do_portal, label %do_std
-
-do_portal:
-  ; Match SampleLe/PDF_Le uniform-sphere directional PDF 1/(4*pi) for exact Veach MIS!
-  store %struct.Vec3f zeroinitializer, ptr %out_nl, align 4
-  store i32 0, ptr %out_has_n, align 4
-  %wi_pt = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u)
-  %f6_pt = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 6
-  %rad_pt0 = load float, ptr %f6_pt, align 4
-  %rad_pt_ok = fcmp ogt float %rad_pt0, 0x3F1A36E2E0000000
-  %rad_pt = select i1 %rad_pt_ok, float %rad_pt0, float 1.0
-  %dist_pt = fmul float 2.0, %rad_pt
-  %step_pt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wi_pt, float %dist_pt)
-  %pl_pt = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ref_p, %struct.Vec3f %step_pt)
-  %L_pt = call <4 x float> @pbrt_light_le_ray(ptr %lt, %struct.Vec3f %ref_p, %struct.Vec3f %wi_pt, <4 x float> %lams)
-  %rp0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_pt, 0
-  %rp1 = insertvalue %struct.LightLiSample %rp0, %struct.Vec3f %wi_pt, 1
-  %rp2 = insertvalue %struct.LightLiSample %rp1, float 0x3FB45F3060000000, 2
-  %rp3 = insertvalue %struct.LightLiSample %rp2, %struct.Vec3f %pl_pt, 3
-  %rp4 = insertvalue %struct.LightLiSample %rp3, i32 0, 4
-  %rp5 = insertvalue %struct.LightLiSample %rp4, i32 1, 5
-  ret %struct.LightLiSample %rp5
+  br i1 %is_area, label %do_area, label %do_std
 
 do_std:
   store %struct.Vec3f zeroinitializer, ptr %out_nl, align 4

@@ -1259,6 +1259,14 @@ l_bind_shape:
   br label %l_preprocess
 l_preprocess:
   call void @pbrt_light_preprocess(ptr %lp, ptr %meshes, %struct.Bounds3f %wb)
+  %portal = icmp eq i32 %k, 8
+  br i1 %portal, label %check_portal, label %bind_light
+check_portal:
+  %map_p = getelementptr %struct.PbrtLight, ptr %lp, i64 0, i32 12
+  %map = load ptr, ptr %map_p, align 8
+  %map_ok = icmp ne ptr %map, null
+  br i1 %map_ok, label %bind_light, label %ret_fail
+bind_light:
   ; Bind finalized textures array to DiffuseArea lights (field 12, unused by area lights) for AlphaMasked in SampleLi
   br i1 %is_area_r, label %l_bind_tex, label %l_chk_inf
 l_bind_tex:

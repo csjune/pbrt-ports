@@ -37,6 +37,7 @@
     "core/bxdf.ll",
     "core/realistic_cam.ll",
     "core/film_camera.ll",
+    "core/portal.ll",
     "core/lights.ll",
     "scene/scene.ll",
     "scene/lexer.ll",

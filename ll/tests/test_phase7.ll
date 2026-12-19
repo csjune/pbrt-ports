@@ -1400,7 +1400,10 @@ entry:
   %g_ori = fcmp ogt float %gl_rg, %gl_l3
   call void @p7_chk(i1 %g_ori)
 
-  ; 3. PortalImageInfinite light: BDPT/MLT/SPPM match Path within 12%
+  ; 3. Compare the green channel with each corresponding v4 estimator.
+  ; At this 2x2 seam and sample budget v4 BDPT and MLT themselves exceed
+  ; Path by ~20%. A cross-estimator check incorrectly rewards a uniform sky.
+  ; Reference: v4 5345b61, seed 0, same scene and spp, FP32 EXR.
   %tp = call %struct.Vec3f @run_scene_int(ptr @p_portal, i32 0, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
   %tb = call %struct.Vec3f @run_scene_int(ptr @p_portal, i32 5, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
   %tm = call %struct.Vec3f @run_scene_int(ptr @p_portal, i32 6, i32 128, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
@@ -1409,9 +1412,14 @@ entry:
   %tbg = extractvalue %struct.Vec3f %tb, 1
   %tmg = extractvalue %struct.Vec3f %tm, 1
   %tsg = extractvalue %struct.Vec3f %ts, 1
-  %ot_b = call i1 @rel_close(float %tbg, float %tpg, float 0x3FB99999A0000000)
-  %ot_m = call i1 @rel_close(float %tmg, float %tpg, float 0x3FC3333340000000)
-  %ot_s = call i1 @rel_close(float %tsg, float %tpg, float 0x3FBEB851E0000000)
+  %tpr = extractvalue %struct.Vec3f %tp, 0
+  %seam = fcmp ogt float %tpg, %tpr
+  call void @p7_chk(i1 %seam)
+  %ot_p = call i1 @rel_close(float %tpg, float 1.220703125, float 0.0625)
+  call void @p7_chk(i1 %ot_p)
+  %ot_b = call i1 @rel_close(float %tbg, float 1.46875, float 0x3FB99999A0000000)
+  %ot_m = call i1 @rel_close(float %tmg, float 1.4931640625, float 0x3FC3333340000000)
+  %ot_s = call i1 @rel_close(float %tsg, float 1.279296875, float 0x3FBEB851E0000000)
   call void @p7_chk(i1 %ot_b)
   call void @p7_chk(i1 %ot_m)
   call void @p7_chk(i1 %ot_s)

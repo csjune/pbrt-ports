@@ -1451,6 +1451,38 @@ test_lights:
   call void @p6_check(i1 %kpt5)
   call void @p6_check(i1 %kpt6)
 
+  ; Check the same clipped distribution away from the center of the portal.
+  %outpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %miss_d, i32 0)
+  %outside = fcmp oeq float %outpdf, 0.0
+  call void @p6_check(i1 %outside)
+  %backpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %bk_o, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %fwd, i32 0)
+  %noclip = fcmp oeq float %backpdf, 0.0
+  call void @p6_check(i1 %noclip)
+  br label %portal_loop
+portal_loop:
+  %pt_i = phi i32 [ 0, %test_lights ], [ %pt_next, %portal_loop ]
+  %pt_x = and i32 %pt_i, 7
+  %pt_y = lshr i32 %pt_i, 3
+  %pt_f = uitofp i32 %pt_x to float
+  %pt_g = uitofp i32 %pt_y to float
+  %pt_u0 = fmul float %pt_f, 0.125
+  %pt_v0 = fmul float %pt_g, 0.125
+  %pt_u = fadd float %pt_u0, 0.0625
+  %pt_v = fadd float %pt_v0, 0.0625
+  %pt_uv0 = insertvalue %struct.Vec2f poison, float %pt_u, 0
+  %pt_uv = insertvalue %struct.Vec2f %pt_uv0, float %pt_v, 1
+  %pt_li = call %struct.LightLiSample @pbrt_light_sample_li(ptr %lt, ptr null, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec2f %pt_uv, float 0.5, <4 x float> %lams, i32 1)
+  %pt_w = extractvalue %struct.LightLiSample %pt_li, 1
+  %pt_sampled = extractvalue %struct.LightLiSample %pt_li, 2
+  %pt_pdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %pt_w, i32 1)
+  %pt_nonzero = fcmp ogt float %pt_sampled, 0.0
+  %pt_match = call i1 @p6_near(float %pt_pdf, float %pt_sampled, float 0.00006103515625)
+  %pt_pass = and i1 %pt_nonzero, %pt_match
+  call void @p6_check(i1 %pt_pass)
+  %pt_next = add i32 %pt_i, 1
+  %pt_more = icmp ult i32 %pt_next, 64
+  br i1 %pt_more, label %portal_loop, label %portal_done
+portal_done:
   call void @pbrt_light_free(ptr %lt)
   call void @lml_img_free(ptr %img)
   call void @p6_end()

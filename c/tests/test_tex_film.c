@@ -400,6 +400,8 @@ static void test_filters_and_sampler(void) {
     pbrt_filter_init_mitchell(&filters[3], vec2(2.0f, 2.0f), 1.0f / 3.0f, 1.0f / 3.0f);
     pbrt_filter_init_lanczos(&filters[4], vec2(4.0f, 4.0f), 3.0f);
 
+    EXPECT_NEAR_F32(pbrt_filter_integral(&filters[4]), 0x1.056acp+0f, 1e-5f);
+
     /* Box & Triangle exact values */
     EXPECT_NEAR_F32(pbrt_filter_eval(&filters[0], vec2(0.0f, 0.0f)), 1.0f, 1e-6f);
     EXPECT_NEAR_F32(pbrt_filter_eval(&filters[0], vec2(0.6f, 0.0f)), 0.0f, 1e-6f);
@@ -445,6 +447,69 @@ static void test_filters_and_sampler(void) {
 /* ============================================================================
  * 6. Film Tests (AddSample, Filter-Convolved AddSplat, nikon_d850 WB, EXR/PNG)
  * ============================================================================ */
+
+/* A term 2^-28 as large as the first one disappears in a float sum. Check the
+ * buffers directly and also exercise the final double splat + Float RGB add. */
+static void test_film_double_accumulators(void) {
+    EXPECT_EQ_I64(pbrt_spectral_index(359.5f), 0);
+    EXPECT_EQ_I64(pbrt_spectral_index(500.49997f), 140);
+    EXPECT_EQ_I64(pbrt_spectral_index(500.5f), 141);
+    EXPECT_EQ_I64(pbrt_spectral_index(830.5f), -1);
+    EXPECT_TRUE(pbrt_cie_xyz_eval(500.5f).y == pbrt_cie_xyz_eval(501).y);
+    const PbrtFilmKind kinds[] = { PBRT_FILM_RGB, PBRT_FILM_GBUFFER, PBRT_FILM_SPECTRAL };
+    PbrtFilter box;
+    pbrt_filter_init_box(&box, vec2(0.5f, 0.5f));
+    for (i32 k = 0; k < 3; ++k) {
+        PbrtFilmConfig cfg = pbrt_film_config_default(1, 1);
+        cfg.kind = kinds[k];
+        PbrtFilm film;
+        EXPECT_TRUE(pbrt_film_init(&film, &cfg, &box));
+        SampledWavelengths swl = pbrt_film_sample_wavelengths(&film, 0.42f);
+        const f32 tiny = 0x1p-28f;
+        const Point2i p = pt2i(0, 0);
+        const Vec2f center = vec2(0.5f, 0.5f);
+        pbrt_film_add_sample(&film, p, spec_splat(1.0f), &swl, nullptr, 1.0f);
+        pbrt_film_add_sample(&film, p, spec_splat(1.0f), &swl, nullptr, tiny);
+        f64 w = film.rgb_pixels ? u64_to_f64(film.rgb_pixels->weight_sum) :
+                film.gbuf_pixels ? film.gbuf_pixels->weight_sum : u64_to_f64(film.spec_pixels->rgb_weight_sum);
+        EXPECT_TRUE(w == 1.0 + tiny);
+        _Atomic u64 *splat = film.rgb_pixels ? film.rgb_pixels->splat_rgb :
+                             film.gbuf_pixels ? film.gbuf_pixels->splat_rgb : film.spec_pixels->splat_rgb;
+        pbrt_film_add_splat(&film, center, spec_splat(1.0f), &swl);
+        f64 first = u64_to_f64(splat[1]);
+        EXPECT_TRUE(first > 0.0);
+        f64 bucket = 0;
+        if (film.bucket_splats)
+            for (i32 b = 0; b < film.n_buckets; ++b) bucket += u64_to_f64(film.bucket_splats[b]);
+        pbrt_film_add_splat(&film, center, spec_splat(tiny), &swl);
+        EXPECT_TRUE(u64_to_f64(splat[1]) == first + tiny * first);
+        if (film.bucket_splats) {
+            f64 sum = 0;
+            for (i32 b = 0; b < film.n_buckets; ++b) sum += u64_to_f64(film.bucket_splats[b]);
+            EXPECT_TRUE(bucket > 0 && sum == bucket + tiny * bucket);
+        }
+        pbrt_film_reset(&film);
+        EXPECT_TRUE(u64_to_f64(splat[1]) == 0.0);
+        if (film.bucket_splats)
+            for (i32 b = 0; b < film.n_buckets; ++b) EXPECT_TRUE(film.bucket_splats[b] == 0);
+        if (film.rgb_pixels) {
+            // A Float * Float product rounds before promotion to double.
+            SampledSpectrum L = spec_splat(0.7f);
+            Vec3f rgb = pbrt_pixel_sensor_to_sensor_rgb(&film.sensor, L, &swl);
+            pbrt_film_add_sample(&film, p, L, &swl, nullptr, 0.3f);
+            EXPECT_TRUE(u64_to_f64(film.rgb_pixels->rgb_sum[0]) == (f64)(rgb.x * 0.3f));
+            pbrt_film_reset(&film);  // isolate the cancellation check from the sensor sample
+            film.rgb_pixels->rgb_sum[0] = f64_to_u64(-1.0);
+            film.rgb_pixels->weight_sum = f64_to_u64(1.0);
+            splat[0] = f64_to_u64(1.0 + tiny);
+            Vec3f expected = mat3_mul_vec(film.output_rgb_from_sensor_rgb, vec3(tiny, 0, 0));
+            Vec3f actual = pbrt_film_get_pixel_rgb(&film, p, 1.0f);
+            EXPECT_TRUE(actual.x != 0 && actual.x == expected.x);
+        }
+        pbrt_film_destroy(&film);
+    }
+    pbrt_filter_destroy(&box);
+}
 
 static void test_film_rgb_splat_sensor_io(void) {
     PbrtFilter gauss;
@@ -797,6 +862,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(bump_and_normal_map);
     TEST_RUN(animated_transform);
     TEST_RUN(filters_and_sampler);
+    TEST_RUN(film_double_accumulators);
     TEST_RUN(film_rgb_splat_sensor_io);
     TEST_RUN(cameras_projective_and_spherical);
     TEST_RUN(realistic_camera);

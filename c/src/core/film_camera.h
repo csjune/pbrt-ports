@@ -154,10 +154,11 @@ typedef struct PbrtFilmConfig {
     i32                   n_buckets;    /* default 16 */
 } PbrtFilmConfig;
 
+/* RGB, weight and splat accumulators hold double values (atomic IEEE-754 bits). */
 typedef struct PbrtRGBPixel {
     _Atomic u64 rgb_sum[3];
     _Atomic u64 weight_sum;
-    _Atomic u32 splat_rgb[3];
+    _Atomic u64 splat_rgb[3];
 } PbrtRGBPixel;
 
 typedef struct PbrtVarianceEst {
@@ -171,7 +172,7 @@ typedef struct PbrtGBufferPixel {
     f64             rgb_sum[3];
     f64             weight_sum;
     f64             gbuffer_weight_sum;
-    _Atomic u32     splat_rgb[3];
+    _Atomic u64     splat_rgb[3];
     Vec3f           p_sum;
     f32             dzdx_sum;
     f32             dzdy_sum;
@@ -185,7 +186,7 @@ typedef struct PbrtGBufferPixel {
 typedef struct PbrtSpectralPixel {
     _Atomic u64 rgb_sum[3];
     _Atomic u64 rgb_weight_sum;
-    _Atomic u32 splat_rgb[3];
+    _Atomic u64 splat_rgb[3];
 } PbrtSpectralPixel;
 
 typedef struct PbrtFilm {
@@ -217,7 +218,7 @@ typedef struct PbrtFilm {
     i32                   n_buckets;
     _Atomic u64          *bucket_sums;
     _Atomic u64          *bucket_weights;
-    _Atomic u32          *bucket_splats;
+    _Atomic u64          *bucket_splats;
 } PbrtFilm;
 
 PbrtFilmConfig     pbrt_film_config_default(i32 width, i32 height);

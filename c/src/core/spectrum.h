@@ -120,6 +120,14 @@ PBRT_INLINE void pbrt_swl_terminate_secondary(SampledWavelengths *swl) {
     swl->secondary_terminated = true;
 }
 
+/* DenselySampledSpectrum uses lround, not ties-to-even. Guard the
+ * conversion before truncating: NaN and out-of-range wavelengths have no bin. */
+PBRT_INLINE i32 pbrt_spectral_index(f32 lambda_nm) {
+    if (!(lambda_nm >= PBRT_LAMBDA_MIN - 0.5f && lambda_nm < PBRT_LAMBDA_MAX + 0.5f))
+        return -1;
+    return (i32)(lambda_nm + 0.5f) - (i32)PBRT_LAMBDA_MIN;
+}
+
 Vec3f pbrt_cie_xyz_eval(f32 lambda_nm);
 Vec3f pbrt_swl_to_xyz(SampledSpectrum L, const SampledWavelengths *swl);
 f32   pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl);

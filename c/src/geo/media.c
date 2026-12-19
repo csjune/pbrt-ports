@@ -249,7 +249,7 @@ f32 pbrt_spec_param_eval(const PbrtSpecParam *sp, f32 lambda_nm) {
         return pbrt_eval_pairs_clamped(sp->pairs, sp->n_floats, lambda_nm);
     case PBRT_SP_DENSE: {
         if (!sp->dense) return 0.0f;
-        i32 idx = (i32)c_rintf(lambda_nm) - (i32)PBRT_LAMBDA_MIN;
+        i32 idx = pbrt_spectral_index(lambda_nm);
         if (idx < 0 || idx >= PBRT_N_CIE_SAMPLES) return 0.0f;
         return sp->dense[idx];
     }

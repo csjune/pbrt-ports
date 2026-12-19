@@ -386,13 +386,13 @@ static f32 mitchell_1d(f32 x, f32 B, f32 C) {
     return 0.0f;
 }
 
+static f32 sinc(f32 x) {
+    f32 px = PBRT_PI * x;
+    return 1.0f - px * px == 1.0f ? 1.0f : c_sinf(px) / px;
+}
+
 static f32 lanczos_sinc_1d(f32 x, f32 radius, f32 tau) {
-    x = c_fabsf(x);
-    if (x > radius) return 0.0f;
-    f32 s1 = (x < 1e-5f) ? 1.0f : (c_sinf(PBRT_PI * x) / (PBRT_PI * x));
-    f32 xt = x / tau;
-    f32 s2 = (xt < 1e-5f) ? 1.0f : (c_sinf(PBRT_PI * xt) / (PBRT_PI * xt));
-    return s1 * s2;
+    return c_fabsf(x) > radius ? 0.0f : sinc(x) * sinc(x / tau);
 }
 
 static f32 sample_tent_1d(f32 u, f32 r) {
@@ -475,18 +475,20 @@ void pbrt_filter_init_lanczos(PbrtFilter *f, Vec2f radius, f32 tau) {
     f->radius = radius;
     f->tau = tau > 0.0f ? tau : 3.0f;
 
-    /* High-accuracy separable 1D midpoint integration */
-    constexpr i32 N = 4096;
-    f64 sum_x = 0.0, sum_y = 0.0;
-    f64 dx = 2.0 * (f64)radius.x / (f64)N;
-    f64 dy = 2.0 * (f64)radius.y / (f64)N;
-    for (i32 i = 0; i < N; ++i) {
-        f32 px = (f32)(-(f64)radius.x + ((f64)i + 0.5) * dx);
-        f32 py = (f32)(-(f64)radius.y + ((f64)i + 0.5) * dy);
-        sum_x += (f64)lanczos_sinc_1d(px, radius.x, f->tau);
-        sum_y += (f64)lanczos_sinc_1d(py, radius.y, f->tau);
+    /* LanczosSincFilter::Integral. Draw y first as in the GCC reference
+     * and C#; do not depend on the order of evaluation of arguments. */
+    PbrtRNG rng = pbrt_rng_default();
+    f32 sum = 0.0f;
+    for (i32 y = 0; y < 64; ++y) {
+        for (i32 x = 0; x < 64; ++x) {
+            f32 uy = ((f32)y + pbrt_rng_f32(&rng)) / 64.0f;
+            f32 ux = ((f32)x + pbrt_rng_f32(&rng)) / 64.0f;
+            Vec2f p = vec2(f32_lerp(ux, -radius.x, radius.x),
+                           f32_lerp(uy, -radius.y, radius.y));
+            sum += pbrt_filter_eval(f, p);
+        }
     }
-    f->integral = (f32)((sum_x * dx) * (sum_y * dy));
+    f->integral = sum / 4096.0f * (2.0f * radius.x * 2.0f * radius.y);
     filter_build_sampler(f);
 }
 
@@ -682,7 +684,7 @@ bool pbrt_film_init(PbrtFilm *film, const PbrtFilmConfig *cfg, const PbrtFilter 
         film->spec_pixels = (PbrtSpectralPixel *)sys_alloc_zero(npix * sizeof(PbrtSpectralPixel));
         film->bucket_sums = (_Atomic u64 *)sys_alloc_zero(nb * sizeof(_Atomic u64));
         film->bucket_weights = (_Atomic u64 *)sys_alloc_zero(nb * sizeof(_Atomic u64));
-        film->bucket_splats = (_Atomic u32 *)sys_alloc_zero(nb * sizeof(_Atomic u32));
+        film->bucket_splats = (_Atomic u64 *)sys_alloc_zero(nb * sizeof(_Atomic u64));
         if (!film->spec_pixels || !film->bucket_sums || !film->bucket_weights || !film->bucket_splats) {
             pbrt_film_destroy(film);
             return false;
@@ -713,7 +715,7 @@ void pbrt_film_reset(PbrtFilm *film) {
         usize nb = npix * (usize)film->n_buckets;
         memset(film->bucket_sums, 0, nb * sizeof(_Atomic u64));
         memset(film->bucket_weights, 0, nb * sizeof(_Atomic u64));
-        memset(film->bucket_splats, 0, nb * sizeof(_Atomic u32));
+        memset(film->bucket_splats, 0, nb * sizeof(_Atomic u64));
     }
 }
 
@@ -774,9 +776,9 @@ void pbrt_film_add_sample(PbrtFilm *film, Point2i p_film, SampledSpectrum L,
 
     if (film->kind == PBRT_FILM_RGB) {
         PbrtRGBPixel *px = &film->rgb_pixels[idx];
-        sys_atomic_add_f64(&px->rgb_sum[0], (f64)weight * (f64)rgb.x);
-        sys_atomic_add_f64(&px->rgb_sum[1], (f64)weight * (f64)rgb.y);
-        sys_atomic_add_f64(&px->rgb_sum[2], (f64)weight * (f64)rgb.z);
+        sys_atomic_add_f64(&px->rgb_sum[0], weight * rgb.x);
+        sys_atomic_add_f64(&px->rgb_sum[1], weight * rgb.y);
+        sys_atomic_add_f64(&px->rgb_sum[2], weight * rgb.z);
         sys_atomic_add_f64(&px->weight_sum, (f64)weight);
     } else if (film->kind == PBRT_FILM_GBUFFER) {
         PbrtGBufferPixel *px = &film->gbuf_pixels[idx];
@@ -811,20 +813,20 @@ void pbrt_film_add_sample(PbrtFilm *film, Point2i p_film, SampledSpectrum L,
             SampledSpectrum ill = pbrt_named_spectrum_sample(film->colorspace->illuminant_id, swl);
             Vec3f alb_xyz = pbrt_swl_to_xyz(vs->albedo * ill, swl);
             Vec3f alb_rgb = mat3_mul_vec(film->colorspace->rgb_from_xyz, alb_xyz);
-            px->albedo_sum[0] += (f64)weight * (f64)alb_rgb.x;
-            px->albedo_sum[1] += (f64)weight * (f64)alb_rgb.y;
-            px->albedo_sum[2] += (f64)weight * (f64)alb_rgb.z;
+            px->albedo_sum[0] += weight * alb_rgb.x;
+            px->albedo_sum[1] += weight * alb_rgb.y;
+            px->albedo_sum[2] += weight * alb_rgb.z;
         }
-        px->rgb_sum[0] += (f64)weight * (f64)rgb.x;
-        px->rgb_sum[1] += (f64)weight * (f64)rgb.y;
-        px->rgb_sum[2] += (f64)weight * (f64)rgb.z;
+        px->rgb_sum[0] += weight * rgb.x;
+        px->rgb_sum[1] += weight * rgb.y;
+        px->rgb_sum[2] += weight * rgb.z;
         px->weight_sum += (f64)weight;
         sys_spin_unlock(&px->lock);
     } else if (film->kind == PBRT_FILM_SPECTRAL) {
         PbrtSpectralPixel *px = &film->spec_pixels[idx];
-        sys_atomic_add_f64(&px->rgb_sum[0], (f64)weight * (f64)rgb.x);
-        sys_atomic_add_f64(&px->rgb_sum[1], (f64)weight * (f64)rgb.y);
-        sys_atomic_add_f64(&px->rgb_sum[2], (f64)weight * (f64)rgb.z);
+        sys_atomic_add_f64(&px->rgb_sum[0], weight * rgb.x);
+        sys_atomic_add_f64(&px->rgb_sum[1], weight * rgb.y);
+        sys_atomic_add_f64(&px->rgb_sum[2], weight * rgb.z);
         sys_atomic_add_f64(&px->rgb_weight_sum, (f64)weight);
 
         bool terminated = swl->secondary_terminated;
@@ -888,26 +890,25 @@ void pbrt_film_add_splat(PbrtFilm *film, Vec2f p_film, SampledSpectrum L,
 
             usize idx = (usize)(py - film->pixel_bounds.pmin.y) * (usize)film->width +
                         (usize)(px - film->pixel_bounds.pmin.x);
-            if (film->kind == PBRT_FILM_RGB) {
-                PbrtRGBPixel *pix = &film->rgb_pixels[idx];
-                sys_atomic_add_f32(&pix->splat_rgb[0], wt * rgb.x);
-                sys_atomic_add_f32(&pix->splat_rgb[1], wt * rgb.y);
-                sys_atomic_add_f32(&pix->splat_rgb[2], wt * rgb.z);
-            } else if (film->kind == PBRT_FILM_GBUFFER) {
-                PbrtGBufferPixel *pix = &film->gbuf_pixels[idx];
-                sys_atomic_add_f32(&pix->splat_rgb[0], wt * rgb.x);
-                sys_atomic_add_f32(&pix->splat_rgb[1], wt * rgb.y);
-                sys_atomic_add_f32(&pix->splat_rgb[2], wt * rgb.z);
-            } else if (film->kind == PBRT_FILM_SPECTRAL) {
-                PbrtSpectralPixel *pix = &film->spec_pixels[idx];
-                sys_atomic_add_f32(&pix->splat_rgb[0], wt * rgb.x);
-                sys_atomic_add_f32(&pix->splat_rgb[1], wt * rgb.y);
-                sys_atomic_add_f32(&pix->splat_rgb[2], wt * rgb.z);
+            _Atomic u64 *splat;
+            if (film->kind == PBRT_FILM_RGB)
+                splat = film->rgb_pixels[idx].splat_rgb;
+            else if (film->kind == PBRT_FILM_GBUFFER)
+                splat = film->gbuf_pixels[idx].splat_rgb;
+            else if (film->kind == PBRT_FILM_SPECTRAL)
+                splat = film->spec_pixels[idx].splat_rgb;
+            else
+                return;
+            /* Like RGBFilm::AddSplat, widen the filtered contribution before summing. */
+            sys_atomic_add_f64(&splat[0], wt * rgb.x);
+            sys_atomic_add_f64(&splat[1], wt * rgb.y);
+            sys_atomic_add_f64(&splat[2], wt * rgb.z);
+            if (film->kind == PBRT_FILM_SPECTRAL) {
                 usize base = idx * (usize)film->n_buckets;
                 for (i32 i = 0; i < 4; ++i) {
                     if (L_spec[i] != 0.0f) {
                         i32 b = spectral_lambda_to_bucket(film, swl->lambda[i]);
-                        sys_atomic_add_f32(&film->bucket_splats[base + (usize)b], wt * L_spec[i]);
+                        sys_atomic_add_f64(&film->bucket_splats[base + (usize)b], wt * L_spec[i]);
                     }
                 }
             }
@@ -925,7 +926,7 @@ Vec3f pbrt_film_get_pixel_rgb(const PbrtFilm *film, Point2i p, f32 splat_scale) 
                 (usize)(p.x - film->pixel_bounds.pmin.x);
 
     f64 r = 0.0, g = 0.0, b = 0.0, wsum = 0.0;
-    f32 sr = 0.0f, sg = 0.0f, sb = 0.0f;
+    const _Atomic u64 *splat;
 
     if (film->kind == PBRT_FILM_RGB) {
         const PbrtRGBPixel *px = &film->rgb_pixels[idx];
@@ -933,39 +934,40 @@ Vec3f pbrt_film_get_pixel_rgb(const PbrtFilm *film, Point2i p, f32 splat_scale) 
         g = u64_to_f64(atomic_load_explicit(&px->rgb_sum[1], memory_order_relaxed));
         b = u64_to_f64(atomic_load_explicit(&px->rgb_sum[2], memory_order_relaxed));
         wsum = u64_to_f64(atomic_load_explicit(&px->weight_sum, memory_order_relaxed));
-        sr = u32_to_f32(atomic_load_explicit(&px->splat_rgb[0], memory_order_relaxed));
-        sg = u32_to_f32(atomic_load_explicit(&px->splat_rgb[1], memory_order_relaxed));
-        sb = u32_to_f32(atomic_load_explicit(&px->splat_rgb[2], memory_order_relaxed));
+        splat = px->splat_rgb;
     } else if (film->kind == PBRT_FILM_GBUFFER) {
         const PbrtGBufferPixel *px = &film->gbuf_pixels[idx];
         r = px->rgb_sum[0];
         g = px->rgb_sum[1];
         b = px->rgb_sum[2];
         wsum = px->weight_sum;
-        sr = u32_to_f32(atomic_load_explicit(&px->splat_rgb[0], memory_order_relaxed));
-        sg = u32_to_f32(atomic_load_explicit(&px->splat_rgb[1], memory_order_relaxed));
-        sb = u32_to_f32(atomic_load_explicit(&px->splat_rgb[2], memory_order_relaxed));
+        splat = px->splat_rgb;
     } else if (film->kind == PBRT_FILM_SPECTRAL) {
         const PbrtSpectralPixel *px = &film->spec_pixels[idx];
         r = u64_to_f64(atomic_load_explicit(&px->rgb_sum[0], memory_order_relaxed));
         g = u64_to_f64(atomic_load_explicit(&px->rgb_sum[1], memory_order_relaxed));
         b = u64_to_f64(atomic_load_explicit(&px->rgb_sum[2], memory_order_relaxed));
         wsum = u64_to_f64(atomic_load_explicit(&px->rgb_weight_sum, memory_order_relaxed));
-        sr = u32_to_f32(atomic_load_explicit(&px->splat_rgb[0], memory_order_relaxed));
-        sg = u32_to_f32(atomic_load_explicit(&px->splat_rgb[1], memory_order_relaxed));
-        sb = u32_to_f32(atomic_load_explicit(&px->splat_rgb[2], memory_order_relaxed));
+        splat = px->splat_rgb;
+    } else {
+        return vec3(0, 0, 0);
     }
 
     Vec3f rgb = vec3((f32)r, (f32)g, (f32)b);
-    if (wsum != 0.0) {
-        f32 inv_w = (f32)(1.0 / wsum);
-        rgb = v3_scale(rgb, inv_w);
+    /* v4 normalizes the camera RGB as Float, then adds the scaled double splat. */
+    f32 weight = (f32)wsum;
+    if (weight != 0.0f) {
+        rgb.x /= weight;
+        rgb.y /= weight;
+        rgb.z /= weight;
     }
 
-    f32 s_fac = splat_scale / film->filter_integral;
-    rgb.x += s_fac * sr;
-    rgb.y += s_fac * sg;
-    rgb.z += s_fac * sb;
+    f64 sr = u64_to_f64(atomic_load_explicit(&splat[0], memory_order_relaxed));
+    f64 sg = u64_to_f64(atomic_load_explicit(&splat[1], memory_order_relaxed));
+    f64 sb = u64_to_f64(atomic_load_explicit(&splat[2], memory_order_relaxed));
+    rgb.x += splat_scale * sr / film->filter_integral;
+    rgb.y += splat_scale * sg / film->filter_integral;
+    rgb.z += splat_scale * sb / film->filter_integral;
 
     return mat3_mul_vec(film->output_rgb_from_sensor_rgb, rgb);
 }
@@ -1172,7 +1174,6 @@ static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixe
 static f32 clamp_fp16_if_needed(f32 v, bool fp16) {
     if (!fp16) return v;
     if (v > 65504.0f) return 65504.0f;
-    if (v < -65504.0f) return -65504.0f;
     return v;
 }
 
@@ -1268,8 +1269,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
         }
         for (i32 c = 0; c < n_ch; ++c) planes[c] = slab + (usize)c * npix;
 
-        f32 splat_fac = splat_scale * PBRT_CIE_Y_INTEGRAL * (f32)film->n_buckets /
-                        ((film->lambda_max - film->lambda_min) * film->filter_integral);
+        f32 denominator = (film->lambda_max - film->lambda_min) * film->filter_integral;
         for (i32 y = 0; y < film->height; ++y) {
             for (i32 x = 0; x < film->width; ++x) {
                 usize idx = (usize)y * (usize)film->width + (usize)x;
@@ -1285,10 +1285,10 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
                                                                memory_order_relaxed));
                     f64 bw = u64_to_f64(atomic_load_explicit(&film->bucket_weights[base + (usize)b],
                                                              memory_order_relaxed));
-                    f32 bs = u32_to_f32(atomic_load_explicit(&film->bucket_splats[base + (usize)b],
+                    f64 bs = u64_to_f64(atomic_load_explicit(&film->bucket_splats[base + (usize)b],
                                                              memory_order_relaxed));
-                    f32 val = splat_fac * bs;
-                    if (bw > 0.0) val += (f32)(bsum / bw);
+                    f32 val = (f32)(splat_scale * bs * PBRT_CIE_Y_INTEGRAL * film->n_buckets / denominator);
+                    if (bw > 0.0) val += bsum / bw;
                     slab[(usize)(3 + b) * npix + idx] = clamp_fp16_if_needed(val, film->write_fp16);
                 }
             }

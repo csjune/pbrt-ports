@@ -54,7 +54,7 @@ SampledWavelengths pbrt_swl_sample_uniform(f32 u, f32 lambda_min, f32 lambda_max
 }
 
 Vec3f pbrt_cie_xyz_eval(f32 lambda_nm) {
-    i32 idx = (i32)c_rintf(lambda_nm) - (i32)PBRT_LAMBDA_MIN;
+    i32 idx = pbrt_spectral_index(lambda_nm);
     if (idx < 0 || idx >= PBRT_N_CIE_SAMPLES)
         return (Vec3f){ 0.0f, 0.0f, 0.0f };
     return (Vec3f){ g_spec_CIE_X[idx], g_spec_CIE_Y[idx], g_spec_CIE_Z[idx] };
@@ -64,7 +64,7 @@ Vec3f pbrt_swl_to_xyz(SampledSpectrum L, const SampledWavelengths *swl) {
     SampledSpectrum Lv = spec_safe_div(L, swl->pdf);
     f32 sx = 0.0f, sy = 0.0f, sz = 0.0f;
     for (i32 i = 0; i < 4; ++i) {
-        i32 idx = (i32)c_rintf(swl->lambda[i]) - (i32)PBRT_LAMBDA_MIN;
+        i32 idx = pbrt_spectral_index(swl->lambda[i]);
         if (idx >= 0 && idx < PBRT_N_CIE_SAMPLES) {
             f32 lv = Lv[i];
             sx += g_spec_CIE_X[idx] * lv;
@@ -80,7 +80,7 @@ f32 pbrt_swl_to_y(SampledSpectrum L, const SampledWavelengths *swl) {
     SampledSpectrum Lv = spec_safe_div(L, swl->pdf);
     f32 sy = 0.0f;
     for (i32 i = 0; i < 4; ++i) {
-        i32 idx = (i32)c_rintf(swl->lambda[i]) - (i32)PBRT_LAMBDA_MIN;
+        i32 idx = pbrt_spectral_index(swl->lambda[i]);
         if (idx >= 0 && idx < PBRT_N_CIE_SAMPLES)
             sy += g_spec_CIE_Y[idx] * Lv[i];
     }
@@ -818,7 +818,7 @@ Vec3f pbrt_pixel_sensor_to_sensor_rgb(const PixelSensor *s, SampledSpectrum L,
     SampledSpectrum Lv = spec_safe_div(L, swl->pdf);
     f32 sr = 0.0f, sg = 0.0f, sb = 0.0f;
     for (i32 i = 0; i < 4; ++i) {
-        i32 idx = (i32)c_rintf(swl->lambda[i]) - (i32)PBRT_LAMBDA_MIN;
+        i32 idx = pbrt_spectral_index(swl->lambda[i]);
         if (idx >= 0 && idx < PBRT_N_CIE_SAMPLES) {
             f32 lv = Lv[i];
             sr += s->r_lut[idx] * lv;

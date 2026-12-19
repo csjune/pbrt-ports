@@ -593,10 +593,10 @@ static void ray_tile_worker(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *raw) 
                         f32 m = f32_max(rgb.x, f32_max(rgb.y, rgb.z));
                         if (m > max_c && m > 0.0f)
                             rgb = v3_scale(rgb, max_c / m);
-                        f64 wt = (f64)cs.filter_weight;
-                        sum_r += wt * (f64)rgb.x;
-                        sum_g += wt * (f64)rgb.y;
-                        sum_b += wt * (f64)rgb.z;
+                        f32 wt = cs.filter_weight;
+                        sum_r += wt * rgb.x;
+                        sum_g += wt * rgb.y;
+                        sum_b += wt * rgb.z;
                         sum_w += wt;
                     }
                 } else {

@@ -7,7 +7,6 @@
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
-%struct.Frame = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
 %struct.PbrtShape = type {
@@ -93,8 +92,6 @@ declare float @llvm.sqrt.f32(float)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @llvm.maxnum.f32(float, float)
-declare double @llvm.sqrt.f64(double)
-declare double @llvm.fabs.f64(double)
 declare i1 @llvm.expect.i1(i1, i1)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
@@ -108,8 +105,6 @@ declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr readonly captures(none), %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr readonly captures(none), %struct.Vec3f) memory(read)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f) memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_empty() memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f) memory(none)
 declare float @pbrt_gamma(i32) memory(none)
@@ -121,8 +116,10 @@ declare float @pbrt_proc_tex_eval_float_face(ptr readonly captures(none), i32, %
 
 define internal float @ext_lerpf(float %t, float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %d = fsub contract nsz float %b, %a
-  %r = call contract nsz float @llvm.fmuladd.f32(float %t, float %d, float %a)
+  %one_minus = fsub float 1.0, %t
+  %left = fmul float %one_minus, %a
+  %right = fmul float %t, %b
+  %r = fadd float %left, %right
   ret float %r
 }
 
@@ -305,291 +302,154 @@ entry:
   ret float %xyz
 }
 
-; Core analytic ray-bilinear-patch intersection using prebuilt ray-aligned Frame:
-; Returns 0, 1, or 2 valid hits sorted in ascending t into out_t2[0..1], out_u2[0..1], out_v2[0..1].
-define internal i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00w, %struct.Vec3f %p10w, %struct.Vec3f %p01w, %struct.Vec3f %p11w, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr writeonly captures(none) %out_t2, ptr writeonly captures(none) %out_u2, ptr writeonly captures(none) %out_v2) nounwind memory(argmem: write) {
+declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare float @pbrt_diff_of_products(float, float, float, float) memory(none)
+declare i32 @pbrt_quadratic(float, float, float, ptr captures(none), ptr captures(none))
+declare float @llvm.fma.f32(float, float, float)
+
+; Determinant of [a b c] (columns), in the order of v4's Determinant<3>.
+define internal float @blp_det(%struct.Vec3f %a, %struct.Vec3f %b, %struct.Vec3f %c) nounwind memory(none) alwaysinline {
 entry:
-  ; Project (p - ro) into ray-aligned local frame (ray is +z axis from origin)
-  %d00 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p00w, %struct.Vec3f %ro)
-  %d01 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01w, %struct.Vec3f %ro)
-  %d10 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10w, %struct.Vec3f %ro)
-  %d11 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11w, %struct.Vec3f %ro)
-  %q00 = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %d00)
-  %q01 = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %d01)
-  %q10 = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %d10)
-  %q11 = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %d11)
+  %ax = extractvalue %struct.Vec3f %a, 0
+  %ay = extractvalue %struct.Vec3f %a, 1
+  %az = extractvalue %struct.Vec3f %a, 2
+  %bx = extractvalue %struct.Vec3f %b, 0
+  %by = extractvalue %struct.Vec3f %b, 1
+  %bz = extractvalue %struct.Vec3f %b, 2
+  %cx = extractvalue %struct.Vec3f %c, 0
+  %cy = extractvalue %struct.Vec3f %c, 1
+  %cz = extractvalue %struct.Vec3f %c, 2
+  %m12 = call float @pbrt_diff_of_products(float %by, float %cz, float %cy, float %bz)
+  %m02 = call float @pbrt_diff_of_products(float %ay, float %cz, float %cy, float %az)
+  %m01 = call float @pbrt_diff_of_products(float %ay, float %bz, float %by, float %az)
+  %d = call float @pbrt_diff_of_products(float %ax, float %m12, float %bx, float %m02)
+  %det = call float @llvm.fma.f32(float %cx, float %m01, float %d)
+  ret float %det
+}
 
-  ; 2D projected coordinates (x, y) and depth z in double precision
-  %x00f = extractvalue %struct.Vec3f %q00, 0
-  %y00f = extractvalue %struct.Vec3f %q00, 1
-  %z00f = extractvalue %struct.Vec3f %q00, 2
-  %x01f = extractvalue %struct.Vec3f %q01, 0
-  %y01f = extractvalue %struct.Vec3f %q01, 1
-  %z01f = extractvalue %struct.Vec3f %q01, 2
-  %x10f = extractvalue %struct.Vec3f %q10, 0
-  %y10f = extractvalue %struct.Vec3f %q10, 1
-  %z10f = extractvalue %struct.Vec3f %q10, 2
-  %x11f = extractvalue %struct.Vec3f %q11, 0
-  %y11f = extractvalue %struct.Vec3f %q11, 1
-  %z11f = extractvalue %struct.Vec3f %q11, 2
+; IntersectBilinearPatch (v4 shapes.h). Retain *both* valid roots for alpha
+; rejection, not only the closest. Use tMax as the miss sentinel.
+define internal {float, float} @blp_root(float %u, i1 %first, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %eps, float %tmax) nounwind memory(none) alwaysinline {
+entry:
+  %low = fcmp oge float %u, 0.0
+  %high = fcmp ole float %u, 1.0
+  %within = and i1 %low, %high
+  br i1 %within, label %project, label %miss
+project:
+  %uo = call %struct.Vec3f @v3_lerp(float %u, %struct.Vec3f %p00, %struct.Vec3f %p10)
+  %other = call %struct.Vec3f @v3_lerp(float %u, %struct.Vec3f %p01, %struct.Vec3f %p11)
+  %ud = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %other, %struct.Vec3f %uo)
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %uo, %struct.Vec3f %ro)
+  %perp = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %rd, %struct.Vec3f %ud)
+  %p2 = call float @pbrt_vec3_dot(%struct.Vec3f %perp, %struct.Vec3f %perp)
+  %vn = call float @blp_det(%struct.Vec3f %delta, %struct.Vec3f %rd, %struct.Vec3f %perp)
+  %vl = fcmp oge float %vn, 0.0
+  %vh = fcmp ole float %vn, %p2
+  %vok = and i1 %vl, %vh
+  %nz = fcmp ogt float %p2, 0.0
+  %valid = and i1 %nz, %vok
+  br i1 %valid, label %dist, label %miss
+dist:
+  %tn = call float @blp_det(%struct.Vec3f %delta, %struct.Vec3f %ud, %struct.Vec3f %perp)
+  %t = fdiv float %tn, %p2
+  %threshold = fmul float %p2, %eps
+  %a = fcmp ogt float %tn, %threshold
+  %b = fcmp ogt float %t, %eps
+  %front = select i1 %first, i1 %a, i1 %b
+  %near = fcmp olt float %t, %tmax
+  %ok = and i1 %front, %near
+  br i1 %ok, label %hit, label %miss
+hit:
+  %v = fdiv float %vn, %p2
+  %h0 = insertvalue {float, float} poison, float %t, 0
+  %h1 = insertvalue {float, float} %h0, float %v, 1
+  ret {float, float} %h1
+miss:
+  %no = insertvalue {float, float} zeroinitializer, float %tmax, 0
+  ret {float, float} %no
+}
 
-  %ax00 = fpext float %x00f to double
-  %ay00 = fpext float %y00f to double
-  %az00 = fpext float %z00f to double
-  %ax01 = fpext float %x01f to double
-  %ay01 = fpext float %y01f to double
-  %az01 = fpext float %z01f to double
-  %ax10 = fpext float %x10f to double
-  %ay10 = fpext float %y10f to double
-  %az10 = fpext float %z10f to double
-  %ax11 = fpext float %x11f to double
-  %ay11 = fpext float %y11f to double
-  %az11 = fpext float %z11f to double
-
-  ; Edge vectors at v=0: e0(u) = q00 + u*(q10 - q00); at v=1: e1(u) = q01 + u*(q11 - q01)
-  ; Ray passes through origin (0,0) in XY iff det(e0(u), e1(u)) = 0
-  %Bx = fsub double %ax10, %ax00
-  %By = fsub double %ay10, %ay00
-  %Dx = fsub double %ax11, %ax01
-  %Dy = fsub double %ay11, %ay01
-
-  %qa0 = fmul double %Bx, %Dy
-  %qa1 = fmul double %By, %Dx
-  %qa = fsub double %qa0, %qa1
-
-  %qb0 = fmul double %ax00, %Dy
-  %qb1 = fmul double %ay00, %Dx
-  %qb2 = fsub double %qb0, %qb1
-  %qb3 = fmul double %Bx, %ay01
-  %qb4 = fmul double %By, %ax01
-  %qb5 = fsub double %qb3, %qb4
-  %qb = fadd double %qb2, %qb5
-
-  %qc0 = fmul double %ax00, %ay01
-  %qc1 = fmul double %ay00, %ax01
-  %qc = fsub double %qc0, %qc1
-
-  %disc0 = fmul double %qb, %qb
-  %ac4 = fmul double 4.0, %qa
-  %ac4c = fmul double %ac4, %qc
-  %disc = fsub double %disc0, %ac4c
-  %neg_d = fcmp ult double %disc, 0.0
-  br i1 %neg_d, label %miss, label %solve_u
-
-solve_u:
-  %abs_qa = call double @llvm.sqrt.f64(double %disc) ; rdisc
-  %aqa = call double @llvm.fabs.f64(double %qa)
-  %aqb = call double @llvm.fabs.f64(double %qb)
-  %aqc = call double @llvm.fabs.f64(double %qc)
-  %sbc = fadd double %aqb, %aqc
-  %qa_eps = fmul double 1.0e-12, %sbc
-  %qa_lin = fcmp ule double %aqa, %qa_eps
-  br i1 %qa_lin, label %lin_u, label %quad_u
-
-lin_u:
-  %qb_eps = fmul double 1.0e-15, %aqc
-  %qb_z = fcmp ule double %aqb, %qb_eps
-  br i1 %qb_z, label %miss, label %lin_u_ok
-lin_u_ok:
-  %nqc = fneg double %qc
-  %ul = fdiv double %nqc, %qb
-  br label %test_roots
-
-quad_u:
-  %qb_neg = fcmp olt double %qb, 0.0
-  %bmr = fsub double %qb, %abs_qa
-  %bpr = fadd double %qb, %abs_qa
-  %bsel = select i1 %qb_neg, double %bmr, double %bpr
-  %qq = fmul double -0.5, %bsel
-  %u0_q = fdiv double %qq, %qa
-  %qqz = fcmp oeq double %qq, 0.0
-  %u1_div = fdiv double %qc, %qq
-  %u1_q = select i1 %qqz, double -1.0, double %u1_div
-  %same_u = fcmp oeq double %u0_q, %u1_q
-  %nr_q = select i1 %same_u, i32 1, i32 2
-  br label %test_roots
-
-test_roots:
-  %u_c0 = phi double [ %ul, %lin_u_ok ], [ %u0_q, %quad_u ]
-  %u_c1 = phi double [ -1.0, %lin_u_ok ], [ %u1_q, %quad_u ]
-  %n_roots = phi i32 [ 1, %lin_u_ok ], [ %nr_q, %quad_u ]
-  %tmax_d = fpext float %tmax to double
-  %rdl_d = fpext float %rd_len to double
-  %tmax_w = fmul double %tmax_d, %rdl_d
-  ; v4 IntersectBilinearPatch: a depth-only bound vanishes near the
-  ; surface. Use the original ray and corners, before frame projection.
-  %mo = call float @blp_max_abs(%struct.Vec3f %ro)
-  %md = call float @blp_max_abs(%struct.Vec3f %rd)
-  %m00 = call float @blp_max_abs(%struct.Vec3f %p00w)
-  %m10 = call float @blp_max_abs(%struct.Vec3f %p10w)
-  %m01 = call float @blp_max_abs(%struct.Vec3f %p01w)
-  %m11 = call float @blp_max_abs(%struct.Vec3f %p11w)
-  %mray = fadd float %mo, %md
-  %e0 = fadd float %mray, %m00
-  %e1 = fadd float %e0, %m10
-  %e2 = fadd float %e1, %m01
-  %e3 = fadd float %e2, %m11
-  %g30 = call float @pbrt_gamma(i32 30)
-  %eps = fmul float %g30, %e3
-  ; As with tMax, compare both roots in projected distance (t * |rd|).
-  %eps_d = fpext float %eps to double
-  %tmin_w = fmul double %eps_d, %rdl_d
-  br label %r_loop
-
-r_loop:
-  %ri = phi i32 [ 0, %test_roots ], [ %ri1, %r_next ]
-  %nh = phi i32 [ 0, %test_roots ], [ %nh1, %r_next ]
-  %h0_t = phi double [ 0.0, %test_roots ], [ %h0_t1, %r_next ]
-  %h0_u = phi double [ 0.0, %test_roots ], [ %h0_u1, %r_next ]
-  %h0_v = phi double [ 0.0, %test_roots ], [ %h0_v1, %r_next ]
-  %h1_t = phi double [ 0.0, %test_roots ], [ %h1_t1, %r_next ]
-  %h1_u = phi double [ 0.0, %test_roots ], [ %h1_u1, %r_next ]
-  %h1_v = phi double [ 0.0, %test_roots ], [ %h1_v1, %r_next ]
-  %rdone = icmp sge i32 %ri, %n_roots
-  br i1 %rdone, label %fin, label %r_step
-
-r_step:
-  %is0 = icmp eq i32 %ri, 0
-  %u = select i1 %is0, double %u_c0, double %u_c1
-  %u_ge = fcmp oge double %u, -1.0e-6
-  %u_le = fcmp ole double %u, 1.000001
-  %u_ok = and i1 %u_ge, %u_le
-  br i1 %u_ok, label %eval_v, label %r_next
-
-eval_v:
-  %ug0 = fcmp olt double %u, 0.0
-  %u_cl1 = select i1 %ug0, double 0.0, double %u
-  %ug1 = fcmp ogt double %u_cl1, 1.0
-  %uc = select i1 %ug1, double 1.0, double %u_cl1
-
-  %omu = fsub double 1.0, %uc
-  %px0a = fmul double %omu, %ax00
-  %px0b = fmul double %uc, %ax10
-  %px0 = fadd double %px0a, %px0b
-  %py0a = fmul double %omu, %ay00
-  %py0b = fmul double %uc, %ay10
-  %py0 = fadd double %py0a, %py0b
-  %pz0a = fmul double %omu, %az00
-  %pz0b = fmul double %uc, %az10
-  %pz0 = fadd double %pz0a, %pz0b
-
-  %px1a = fmul double %omu, %ax01
-  %px1b = fmul double %uc, %ax11
-  %px1 = fadd double %px1a, %px1b
-  %py1a = fmul double %omu, %ay01
-  %py1b = fmul double %uc, %ay11
-  %py1 = fadd double %py1a, %py1b
-  %pz1a = fmul double %omu, %az01
-  %pz1b = fmul double %uc, %az11
-  %pz1 = fadd double %pz1a, %pz1b
-
-  %vx = fsub double %px1, %px0
-  %vy = fsub double %py1, %py0
-  %vx2 = fmul double %vx, %vx
-  %vy2 = fmul double %vy, %vy
-  %vden = fadd double %vx2, %vy2
-  %v_small = fcmp ule double %vden, 0.0
-  br i1 %v_small, label %r_next, label %comp_v
-
-comp_v:
-  %n0 = fmul double %px0, %vx
-  %n1 = fmul double %py0, %vy
-  %nsum = fadd double %n0, %n1
-  %nneg = fneg double %nsum
-  %v = fdiv double %nneg, %vden
-  %v_ge = fcmp oge double %v, -1.0e-6
-  %v_le = fcmp ole double %v, 1.000001
-  %v_ok = and i1 %v_ge, %v_le
-  br i1 %v_ok, label %comp_t, label %r_next
-
-comp_t:
-  %vg0 = fcmp olt double %v, 0.0
-  %vc0 = select i1 %vg0, double 0.0, double %v
-  %vg1 = fcmp ogt double %vc0, 1.0
-  %vc = select i1 %vg1, double 1.0, double %vc0
-  %omv = fsub double 1.0, %vc
-  %tz0 = fmul double %omv, %pz0
-  %tz1 = fmul double %vc, %pz1
-  %tw = fadd double %tz0, %tz1
-  %t_pos = fcmp ogt double %tw, %tmin_w
-  %t_lt = fcmp olt double %tw, %tmax_w
-  %t_ok = and i1 %t_pos, %t_lt
-  br i1 %t_ok, label %upd_hit, label %r_next
-
-upd_hit:
-  %is_first = icmp eq i32 %nh, 0
-  %nh_inc = add i32 %nh, 1
-  %nt0 = select i1 %is_first, double %tw, double %h0_t
-  %nu0 = select i1 %is_first, double %uc, double %h0_u
-  %nv0 = select i1 %is_first, double %vc, double %h0_v
-  %nt1 = select i1 %is_first, double %h1_t, double %tw
-  %nu1 = select i1 %is_first, double %h1_u, double %uc
-  %nv1 = select i1 %is_first, double %h1_v, double %vc
-  br label %r_next
-
-r_next:
-  %nh1 = phi i32 [ %nh, %r_step ], [ %nh, %eval_v ], [ %nh, %comp_v ], [ %nh, %comp_t ], [ %nh_inc, %upd_hit ]
-  %h0_t1 = phi double [ %h0_t, %r_step ], [ %h0_t, %eval_v ], [ %h0_t, %comp_v ], [ %h0_t, %comp_t ], [ %nt0, %upd_hit ]
-  %h0_u1 = phi double [ %h0_u, %r_step ], [ %h0_u, %eval_v ], [ %h0_u, %comp_v ], [ %h0_u, %comp_t ], [ %nu0, %upd_hit ]
-  %h0_v1 = phi double [ %h0_v, %r_step ], [ %h0_v, %eval_v ], [ %h0_v, %comp_v ], [ %h0_v, %comp_t ], [ %nv0, %upd_hit ]
-  %h1_t1 = phi double [ %h1_t, %r_step ], [ %h1_t, %eval_v ], [ %h1_t, %comp_v ], [ %h1_t, %comp_t ], [ %nt1, %upd_hit ]
-  %h1_u1 = phi double [ %h1_u, %r_step ], [ %h1_u, %eval_v ], [ %h1_u, %comp_v ], [ %h1_u, %comp_t ], [ %nu1, %upd_hit ]
-  %h1_v1 = phi double [ %h1_v, %r_step ], [ %h1_v, %eval_v ], [ %h1_v, %comp_v ], [ %h1_v, %comp_t ], [ %nv1, %upd_hit ]
-  %ri1 = add i32 %ri, 1
-  br label %r_loop
-
-fin:
-  %ok_h = icmp sgt i32 %nh, 0
-  br i1 %ok_h, label %ret_hits, label %miss
-
-ret_hits:
-  %has2 = icmp eq i32 %nh, 2
-  br i1 %has2, label %ret_two, label %ret_one
-
-ret_one:
-  %t0_ray = fdiv double %h0_t, %rdl_d
-  %t0f = fptrunc double %t0_ray to float
-  %u0f = fptrunc double %h0_u to float
-  %v0f = fptrunc double %h0_v to float
-  store float %t0f, ptr %out_t2, align 4
-  store float %u0f, ptr %out_u2, align 4
-  store float %v0f, ptr %out_v2, align 4
-  ret i32 1
-
-ret_two:
-  %sw_t = fcmp olt double %h1_t, %h0_t
-  %s0_t = select i1 %sw_t, double %h1_t, double %h0_t
-  %s0_u = select i1 %sw_t, double %h1_u, double %h0_u
-  %s0_v = select i1 %sw_t, double %h1_v, double %h0_v
-  %s1_t = select i1 %sw_t, double %h0_t, double %h1_t
-  %s1_u = select i1 %sw_t, double %h0_u, double %h1_u
-  %s1_v = select i1 %sw_t, double %h0_v, double %h1_v
-  %tr0 = fdiv double %s0_t, %rdl_d
-  %tr1 = fdiv double %s1_t, %rdl_d
-  %tf0 = fptrunc double %tr0 to float
-  %uf0 = fptrunc double %s0_u to float
-  %vf0 = fptrunc double %s0_v to float
-  %tf1 = fptrunc double %tr1 to float
-  %uf1 = fptrunc double %s1_u to float
-  %vf1 = fptrunc double %s1_v to float
-  store float %tf0, ptr %out_t2, align 4
-  store float %uf0, ptr %out_u2, align 4
-  store float %vf0, ptr %out_v2, align 4
+define internal i32 @bilinear_solve_pts(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr captures(none) %out_t2, ptr captures(none) %out_u2, ptr captures(none) %out_v2) nounwind memory(argmem: write) {
+entry:
+  %lo = alloca float, align 4
+  %hi = alloca float, align 4
+  %e0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %p00)
+  %e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p11)
+  %ea = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e0, %struct.Vec3f %e1)
+  %a = call float @pbrt_vec3_dot(%struct.Vec3f %ea, %struct.Vec3f %rd)
+  %v00 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p00, %struct.Vec3f %ro)
+  %ec = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %v00, %struct.Vec3f %rd)
+  %e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p01, %struct.Vec3f %p00)
+  %c = call float @pbrt_vec3_dot(%struct.Vec3f %ec, %struct.Vec3f %e2)
+  %v10 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p10, %struct.Vec3f %ro)
+  %eb = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %v10, %struct.Vec3f %rd)
+  %e3 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p10)
+  %bp = call float @pbrt_vec3_dot(%struct.Vec3f %eb, %struct.Vec3f %e3)
+  %ac = fadd float %a, %c
+  %b = fsub float %bp, %ac
+  %has = call i32 @pbrt_quadratic(float %a, float %b, float %c, ptr %lo, ptr %hi)
+  %solved = icmp ne i32 %has, 0
+  br i1 %solved, label %roots, label %miss
+roots:
+  %m0 = call float @blp_max_abs(%struct.Vec3f %ro)
+  %m1 = call float @blp_max_abs(%struct.Vec3f %rd)
+  %s1 = fadd float %m0, %m1
+  %m2 = call float @blp_max_abs(%struct.Vec3f %p00)
+  %s2 = fadd float %s1, %m2
+  %m3 = call float @blp_max_abs(%struct.Vec3f %p10)
+  %s3 = fadd float %s2, %m3
+  %m4 = call float @blp_max_abs(%struct.Vec3f %p01)
+  %s4 = fadd float %s3, %m4
+  %m5 = call float @blp_max_abs(%struct.Vec3f %p11)
+  %s5 = fadd float %s4, %m5
+  %gamma = call float @pbrt_gamma(i32 30)
+  %eps = fmul float %gamma, %s5
+  %u0 = load float, ptr %lo, align 4
+  %u1 = load float, ptr %hi, align 4
+  %r0 = call {float, float} @blp_root(float %u0, i1 true, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %eps, float %tmax)
+  %t0 = extractvalue {float, float} %r0, 0
+  %v0 = extractvalue {float, float} %r0, 1
+  %distinct = fcmp one float %u0, %u1
+  br i1 %distinct, label %second, label %order
+second:
+  %r1 = call {float, float} @blp_root(float %u1, i1 false, %struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %eps, float %tmax)
+  %t1r = extractvalue {float, float} %r1, 0
+  %v1r = extractvalue {float, float} %r1, 1
+  br label %order
+order:
+  %t1 = phi float [ %tmax, %roots ], [ %t1r, %second ]
+  %v1 = phi float [ 0.0, %roots ], [ %v1r, %second ]
+  %swap = fcmp olt float %t1, %t0
+  %first_t = select i1 %swap, float %t1, float %t0
+  %hit = fcmp olt float %first_t, %tmax
+  br i1 %hit, label %emit, label %miss
+emit:
+  %first_u = select i1 %swap, float %u1, float %u0
+  %first_v = select i1 %swap, float %v1, float %v0
+  store float %first_t, ptr %out_t2, align 4
+  store float %first_u, ptr %out_u2, align 4
+  store float %first_v, ptr %out_v2, align 4
+  %second_t = select i1 %swap, float %t0, float %t1
+  %both = fcmp olt float %second_t, %tmax
+  br i1 %both, label %two, label %one
+two:
+  %second_u = select i1 %swap, float %u0, float %u1
+  %second_v = select i1 %swap, float %v0, float %v1
   %ot1 = getelementptr float, ptr %out_t2, i64 1
   %ou1 = getelementptr float, ptr %out_u2, i64 1
   %ov1 = getelementptr float, ptr %out_v2, i64 1
-  store float %tf1, ptr %ot1, align 4
-  store float %uf1, ptr %ou1, align 4
-  store float %vf1, ptr %ov1, align 4
+  store float %second_t, ptr %ot1, align 4
+  store float %second_u, ptr %ou1, align 4
+  store float %second_v, ptr %ov1, align 4
   ret i32 2
-
+one:
+  ret i32 1
 miss:
   ret i32 0
 }
 
-; Direct 1-cache-line %struct.HotBLP intersection using prebuilt ray-aligned Frame:
 ; Returns 0, 1, or 2 sorted hits into out_t2[0..1], out_u2[0..1], out_v2[0..1].
-define dso_local i32 @pbrt_blp_intersect_hot(ptr captures(none) %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr writeonly captures(none) %out_t2, ptr writeonly captures(none) %out_u2, ptr writeonly captures(none) %out_v2) nounwind memory(argmem: readwrite) {
+define dso_local i32 @pbrt_blp_intersect_hot(ptr captures(none) %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr captures(none) %out_t2, ptr captures(none) %out_u2, ptr captures(none) %out_v2) nounwind memory(argmem: readwrite) {
 entry:
   %h0 = getelementptr %struct.HotBLP, ptr %hbp, i64 0, i32 0
   %h1 = getelementptr %struct.HotBLP, ptr %hbp, i64 0, i32 1
@@ -599,7 +459,7 @@ entry:
   %p10 = load %struct.Vec3f, ptr %h1, align 4
   %p01 = load %struct.Vec3f, ptr %h2, align 4
   %p11 = load %struct.Vec3f, ptr %h3, align 4
-  %nh = call i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr %out_t2, ptr %out_u2, ptr %out_v2)
+  %nh = call i32 @bilinear_solve_pts(%struct.Vec3f %p00, %struct.Vec3f %p10, %struct.Vec3f %p01, %struct.Vec3f %p11, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %out_t2, ptr %out_u2, ptr %out_v2)
   ret i32 %nh
 }
 
@@ -623,9 +483,6 @@ entry:
   br i1 %rb, label %miss, label %proj
 
 proj:
-  %inv_rl = fdiv float 1.0, %rd_len
-  %rd_n = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float %inv_rl)
-  %fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %rd_n)
   %f0 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 0
   %f1 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 1
   %f2 = getelementptr %struct.BilinearPatchData, ptr %d, i64 0, i32 2
@@ -634,7 +491,7 @@ proj:
   %p01w = load %struct.Vec3f, ptr %f1, align 4
   %p10w = load %struct.Vec3f, ptr %f2, align 4
   %p11w = load %struct.Vec3f, ptr %f3, align 4
-  %nh = call i32 @bilinear_solve_pts_frame(%struct.Vec3f %p00w, %struct.Vec3f %p10w, %struct.Vec3f %p01w, %struct.Vec3f %p11w, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr, float %rd_len, float %tmax, ptr %t2, ptr %u2, ptr %v2)
+  %nh = call i32 @bilinear_solve_pts(%struct.Vec3f %p00w, %struct.Vec3f %p10w, %struct.Vec3f %p01w, %struct.Vec3f %p11w, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %t2, ptr %u2, ptr %v2)
   %hit = icmp sgt i32 %nh, 0
   br i1 %hit, label %ret_hit, label %miss
 

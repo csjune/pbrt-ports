@@ -1917,7 +1917,7 @@ entry:
   %max_comp = load float, ptr %mc_p, align 4
   %film_pix = load ptr, ptr %fp_p, align 8
   %n_mc = fneg float %max_comp
-  %ppi_d = sitofp i64 %ppi to double
+  %ppi_f = sitofp i64 %ppi to float
   %cw64 = sext i32 %cw to i64
   %fw64 = sext i32 %full_w to i64
   %y_start = trunc i64 %start to i32
@@ -1961,37 +1961,36 @@ wx_step:
   %wtau = load %struct.Vec3f, ptr %wtau_p, align 4
   %wsum = load float, ptr %wws_p, align 4
   %ws_pos = fcmp ogt float %wsum, 0x3EB0C6F7A0000000 ; 1e-6
-  %inv_ws0 = fdiv float 1.0, %wsum
-  %inv_ws = select i1 %ws_pos, float %inv_ws0, float 0.0
-
+  ; Keep this port's filter-weight sum, but reconstruct in Float. A direct
+  ; division avoids rounding the reciprocal before the RGB multiply.
+  %ws = select i1 %ws_pos, float %wsum, float 1.0
+  %eff_ph = fmul float %wsum, %ppi_f
+  %np_pi = fmul float %eff_ph, 0x400921FB60000000
+  %r2 = fmul float %wrad, %wrad
+  %den = fmul float %np_pi, %r2
+  %den_pos = fcmp ogt float %den, 0.0
+  %safe_den = select i1 %den_pos, float %den, float 1.0
   %ldr = extractvalue %struct.Vec3f %wld, 0
-  %ldg = extractvalue %struct.Vec3f %wld, 1
-  %ldb = extractvalue %struct.Vec3f %wld, 2
-  %r_dir = fmul contract nsz float %ldr, %inv_ws
-  %g_dir = fmul contract nsz float %ldg, %inv_ws
-  %b_dir = fmul contract nsz float %ldb, %inv_ws
-
-  %wsum_d = fpext float %wsum to double
-  %eff_ph_d = fmul double %wsum_d, %ppi_d
-  %rad_d = fpext float %wrad to double
-  %r2_d = fmul double %rad_d, %rad_d
-  %pr2_d = fmul double 0x400921FB54442D18, %r2_d ; exact double pi
-  %den_d = fmul double %eff_ph_d, %pr2_d
-  %den_pos = fcmp ogt double %den_d, 0.0
-  %inv_den_d = fdiv double 1.0, %den_d
-  %inv_den = fptrunc double %inv_den_d to float
-  %tau_sc = select i1 %den_pos, float %inv_den, float 0.0
-
   %tr = extractvalue %struct.Vec3f %wtau, 0
+  %r_dir0 = fdiv float %ldr, %ws
+  %r_ind0 = fdiv float %tr, %safe_den
+  %r_dir = select i1 %ws_pos, float %r_dir0, float 0.0
+  %r_ind = select i1 %den_pos, float %r_ind0, float 0.0
+  %r0 = fadd float %r_dir, %r_ind
+  %ldg = extractvalue %struct.Vec3f %wld, 1
   %tg = extractvalue %struct.Vec3f %wtau, 1
+  %g_dir0 = fdiv float %ldg, %ws
+  %g_ind0 = fdiv float %tg, %safe_den
+  %g_dir = select i1 %ws_pos, float %g_dir0, float 0.0
+  %g_ind = select i1 %den_pos, float %g_ind0, float 0.0
+  %g0 = fadd float %g_dir, %g_ind
+  %ldb = extractvalue %struct.Vec3f %wld, 2
   %tb = extractvalue %struct.Vec3f %wtau, 2
-  %r_ind = fmul contract nsz float %tr, %tau_sc
-  %g_ind = fmul contract nsz float %tg, %tau_sc
-  %b_ind = fmul contract nsz float %tb, %tau_sc
-
-  %r0 = fadd contract nsz float %r_dir, %r_ind
-  %g0 = fadd contract nsz float %g_dir, %g_ind
-  %b0 = fadd contract nsz float %b_dir, %b_ind
+  %b_dir0 = fdiv float %ldb, %ws
+  %b_ind0 = fdiv float %tb, %safe_den
+  %b_dir = select i1 %ws_pos, float %b_dir0, float 0.0
+  %b_ind = select i1 %den_pos, float %b_ind0, float 0.0
+  %b0 = fadd float %b_dir, %b_ind
   %r1_c = fcmp olt float %r0, %max_comp
   %r1 = select i1 %r1_c, float %r0, float %max_comp
   %g1_c = fcmp olt float %g0, %max_comp

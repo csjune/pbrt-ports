@@ -96,24 +96,20 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 declare float @llvm.fabs.f32(float)
-declare double @llvm.fabs.f64(double)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
 declare float @llvm.sqrt.f32(float)
-declare double @llvm.sqrt.f64(double)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare float @llvm.floor.f32(float)
 declare float @llvm.maxnum.f32(float, float)
-declare double @llvm.maxnum.f64(double, double)
 declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
 declare float @llvm.minnum.f32(float, float)
-declare double @llvm.minnum.f64(double, double)
+declare float @llvm.fma.f32(float, float, float)
+declare double @llvm.fma.f64(double, double, double)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare double @llvm.fmuladd.f64(double, double, double)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @lml_expf(float) nounwind memory(none)
-declare double @lml_exp(double) nounwind memory(none)
 declare float @lml_logf(float) nounwind memory(none)
-declare double @lml_log(double) nounwind memory(none)
 declare float @lml_atan2f(float, float) nounwind memory(none)
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @pbrt_safe_acosf(float) nounwind memory(none)
@@ -495,49 +491,68 @@ done:
   ret float %r
 }
 
-; Exact pbrt-v4 FresnelMoment1 & FresnelMoment2 (util/scattering.cpp:10-31)
+; Fresnel moments (v4 util/scattering.cpp). Form powers first; a Horner
+; rearrangement changes the cancellation in the eta >= 1 second moment.
 define dso_local float @pbrt_fresnel_moment1(float %eta) nounwind memory(none) {
 entry:
+  %e2 = fmul float %eta, %eta
+  %e3 = fmul float %e2, %eta
+  %e4 = fmul float %e3, %eta
+  %e5 = fmul float %e4, %eta
   %lt1 = fcmp olt float %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %p4 = call float @llvm.fmuladd.f32(float 0xBFE5E6AFC0000000, float %eta, float 0x4003F13160000000)
-  %p3 = call float @llvm.fmuladd.f32(float %p4, float %eta, float 0xC00F3D53C0000000)
-  %p2 = call float @llvm.fmuladd.f32(float %p3, float %eta, float 0x400B0370C0000000)
-  %p1 = call float @llvm.fmuladd.f32(float %p2, float %eta, float 0xBFFBD59B40000000)
-  %r0 = call float @llvm.fmuladd.f32(float %p1, float %eta, float 0x3FDD6B11C0000000)
-  ret float %r0
+  %lo1 = call float @llvm.fma.f32(float 0xBFFBD59B40000000, float %eta, float 0x3FDD6B11C0000000)
+  %lo2 = call float @llvm.fma.f32(float 0x400B0370C0000000, float %e2, float %lo1)
+  ; The unsuffixed 3.904945 promotes the sum, not the eta^4, eta^5 products.
+  %pre = fpext float %lo2 to double
+  %cube = fpext float %e3 to double
+  %third = call double @llvm.fma.f64(double 0xC00F3D53CDDD6E05, double %cube, double %pre)
+  %a = fmul float 0x4003F13160000000, %e4
+  %b = fmul float 0x3FE5E6AFC0000000, %e5
+  %aw = fpext float %a to double
+  %bw = fpext float %b to double
+  %fourth = fadd double %third, %aw
+  %fifth = fsub double %fourth, %bw
+  %result = fptrunc double %fifth to float
+  ret float %result
 hi:
-  %q4 = call float @llvm.fmuladd.f32(float 0x3FC0509C00000000, float %eta, float 0xBFF45A07C0000000)
-  %q3 = call float @llvm.fmuladd.f32(float %q4, float %eta, float 0x4014754CA0000000)
-  %q2 = call float @llvm.fmuladd.f32(float %q3, float %eta, float 0xC024EDE000000000)
-  %q1 = call float @llvm.fmuladd.f32(float %q2, float %eta, float 0x40263A29C0000000)
-  %r1 = call float @llvm.fmuladd.f32(float %q1, float %eta, float 0xC01277AA20000000)
-  ret float %r1
+  %hi1 = call float @llvm.fma.f32(float 0x40263A29C0000000, float %eta, float 0xC01277AA20000000)
+  %hi2 = call float @llvm.fma.f32(float 0xC024EDE000000000, float %e2, float %hi1)
+  %hi3 = call float @llvm.fma.f32(float 0x4014754CA0000000, float %e3, float %hi2)
+  %hi4 = call float @llvm.fma.f32(float 0xBFF45A07C0000000, float %e4, float %hi3)
+  %hi5 = call float @llvm.fma.f32(float 0x3FC0509C00000000, float %e5, float %hi4)
+  ret float %hi5
 }
 
 define dso_local float @pbrt_fresnel_moment2(float %eta) nounwind memory(none) {
 entry:
+  %e2 = fmul float %eta, %eta
+  %e3 = fmul float %e2, %eta
+  %e4 = fmul float %e3, %eta
+  %e5 = fmul float %e4, %eta
   %lt1 = fcmp olt float %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %p4 = call float @llvm.fmuladd.f32(float 0x3FA8E21960000000, float %eta, float 0x3FB42E33E0000000)
-  %p3 = call float @llvm.fmuladd.f32(float %p4, float %eta, float 0xBFE4D49520000000)
-  %p2 = call float @llvm.fmuladd.f32(float %p3, float %eta, float 0x3FF1EEAC80000000)
-  %p1 = call float @llvm.fmuladd.f32(float %p2, float %eta, float 0xBFEBF3B640000000)
-  %r0 = call float @llvm.fmuladd.f32(float %p1, float %eta, float 0x3FD1AC4720000000)
-  ret float %r0
+  %lo1 = call float @llvm.fma.f32(float 0xBFEBF3B640000000, float %eta, float 0x3FD1AC4720000000)
+  %lo2 = call float @llvm.fma.f32(float 0x3FF1EEAC80000000, float %e2, float %lo1)
+  %lo3 = call float @llvm.fma.f32(float 0xBFE4D49520000000, float %e3, float %lo2)
+  %lo4 = call float @llvm.fma.f32(float 0x3FB42E33E0000000, float %e4, float %lo3)
+  %lo5 = call float @llvm.fma.f32(float 0x3FA8E21960000000, float %e5, float %lo4)
+  ret float %lo5
 hi:
-  %re = fdiv float 1.0, %eta
-  %rn2 = call float @llvm.fmuladd.f32(float 0x4046A78380000000, float %re, float 0xC06B573340000000)
-  %rn1 = call float @llvm.fmuladd.f32(float %rn2, float %re, float 0x407CAD7CE0000000)
-  %rn0 = call float @llvm.fmuladd.f32(float %rn1, float %re, float 0xC0811843A0000000)
-  %qp4 = call float @llvm.fmuladd.f32(float 0x3FE47620E0000000, float %eta, float 0xC022031660000000)
-  %qp3 = call float @llvm.fmuladd.f32(float %qp4, float %eta, float 0x404B7762C0000000)
-  %qp2 = call float @llvm.fmuladd.f32(float %qp3, float %eta, float 0xC067B09BA0000000)
-  %qp1 = call float @llvm.fmuladd.f32(float %qp2, float %eta, float 0x407948E980000000)
-  %r1 = call float @llvm.fmuladd.f32(float %qp1, float %eta, float %rn0)
-  ret float %r1
+  %r = fdiv float 1.0, %eta
+  %r2 = fmul float %r, %r
+  %r3 = fmul float %r2, %r
+  %hi1 = call float @llvm.fma.f32(float 0x4046A78380000000, float %r3, float 0xC0811843A0000000)
+  %hi2 = call float @llvm.fma.f32(float 0xC06B573340000000, float %r2, float %hi1)
+  %hi3 = call float @llvm.fma.f32(float 0x407CAD7CE0000000, float %r, float %hi2)
+  %hi4 = call float @llvm.fma.f32(float 0x407948E980000000, float %eta, float %hi3)
+  %hi5 = call float @llvm.fma.f32(float 0xC067B09BA0000000, float %e2, float %hi4)
+  %hi6 = call float @llvm.fma.f32(float 0x404B7762C0000000, float %e3, float %hi5)
+  %hi7 = call float @llvm.fma.f32(float 0xC022031660000000, float %e4, float %hi6)
+  %hi8 = call float @llvm.fma.f32(float 0x3FE47620E0000000, float %e5, float %hi7)
+  ret float %hi8
 }
 
 ; ============================================================================
@@ -644,7 +659,7 @@ store_w:
   ret i32 1
 }
 
-define dso_local float @pbrt_integrate_catmull_rom(ptr readonly captures(none) %nodes, ptr readonly captures(none) %f, i32 %size, ptr writeonly captures(none) %cdf) nounwind memory(argmem: readwrite) {
+define dso_local float @pbrt_integrate_catmull_rom(ptr captures(none) %nodes, ptr captures(none) %f, i32 %size, ptr captures(none) %cdf) nounwind memory(argmem: readwrite) {
 entry:
   %sz_ok = icmp sge i32 %size, 2
   br i1 %sz_ok, label %go, label %ret0
@@ -656,7 +671,7 @@ go:
   br label %loop
 loop:
   %i = phi i32 [ 0, %go ], [ %i1, %next ]
-  %sum = phi double [ 0.0, %go ], [ %sum_n, %next ]
+  %sum = phi float [ 0.0, %go ], [ %sum_n, %next ]
   %done = icmp sge i32 %i, %nm1
   br i1 %done, label %finish, label %body
 body:
@@ -670,12 +685,8 @@ body:
   %x1f = load float, ptr %px1, align 4
   %f0f = load float, ptr %pf0, align 4
   %f1f = load float, ptr %pf1, align 4
-  %x0 = fpext float %x0f to double
-  %x1 = fpext float %x1f to double
-  %f0 = fpext float %f0f to double
-  %f1 = fpext float %f1f to double
-  %w = fsub double %x1, %x0
-  %df = fsub double %f1, %f0
+  %w = fsub float %x1f, %x0f
+  %df = fsub float %f1f, %f0f
 
   %gt0 = icmp sgt i32 %i, 0
   br i1 %gt0, label %calc_d0, label %d0_edge
@@ -685,17 +696,15 @@ calc_d0:
   %pfm1 = getelementptr inbounds float, ptr %f, i64 %im1_64
   %xm1f = load float, ptr %pxm1, align 4
   %fm1f = load float, ptr %pfm1, align 4
-  %xm1 = fpext float %xm1f to double
-  %fm1 = fpext float %fm1f to double
-  %d0_num0 = fsub double %f1, %fm1
-  %d0_num = fmul double %w, %d0_num0
-  %d0_den = fsub double %x1, %xm1
-  %d0_i = fdiv double %d0_num, %d0_den
+  %d0_num0 = fsub float %f1f, %fm1f
+  %d0_num = fmul float %w, %d0_num0
+  %d0_den = fsub float %x1f, %xm1f
+  %d0_i = fdiv float %d0_num, %d0_den
   br label %chk_d1
 d0_edge:
   br label %chk_d1
 chk_d1:
-  %d0 = phi double [ %d0_i, %calc_d0 ], [ %df, %d0_edge ]
+  %d0 = phi float [ %d0_i, %calc_d0 ], [ %df, %d0_edge ]
   %ip2 = add nsw i32 %i, 2
   %lt_sz = icmp slt i32 %ip2, %size
   br i1 %lt_sz, label %calc_d1, label %d1_edge
@@ -705,30 +714,28 @@ calc_d1:
   %pfp2 = getelementptr inbounds float, ptr %f, i64 %ip2_64
   %xp2f = load float, ptr %pxp2, align 4
   %fp2f = load float, ptr %pfp2, align 4
-  %xp2 = fpext float %xp2f to double
-  %fp2 = fpext float %fp2f to double
-  %d1_num0 = fsub double %fp2, %f0
-  %d1_num = fmul double %w, %d1_num0
-  %d1_den = fsub double %xp2, %x0
-  %d1_i = fdiv double %d1_num, %d1_den
+  %d1_num0 = fsub float %fp2f, %f0f
+  %d1_num = fmul float %w, %d1_num0
+  %d1_den = fsub float %xp2f, %x0f
+  %d1_i = fdiv float %d1_num, %d1_den
   br label %next
 d1_edge:
   br label %next
 next:
-  %d1 = phi double [ %d1_i, %calc_d1 ], [ %df, %d1_edge ]
-  %fs = fadd double %f0, %f1
-  %favg = fmul double %fs, 0.5
-  %dd = fsub double %d0, %d1
-  %seg_in = call double @llvm.fmuladd.f64(double %dd, double 0x3FB5555555555555, double %favg) ; (f0+f1)/2 + (d0-d1)/12
-  %sum_n = call double @llvm.fmuladd.f64(double %w, double %seg_in, double %sum)
-  %sum_f = fptrunc double %sum_n to float
+  %d1 = phi float [ %d1_i, %calc_d1 ], [ %df, %d1_edge ]
+  %fs = fadd float %f0f, %f1f
+  %favg = fmul float %fs, 0.5
+  %dd = fsub float %d0, %d1
+  %delta = fdiv float %dd, 12.0
+  %seg_in = fadd float %favg, %delta ; (f0+f1)/2 + (d0-d1)/12
+  %seg = fmul float %w, %seg_in
+  %sum_n = fadd float %sum, %seg
   %pcdf = getelementptr inbounds float, ptr %cdf, i64 %i1_64
-  store float %sum_f, ptr %pcdf, align 4
+  store float %sum_n, ptr %pcdf, align 4
   %i1 = add nsw i32 %i, 1
   br label %loop
 finish:
-  %res = fptrunc double %sum to float
-  ret float %res
+  ret float %sum
 }
 
 define dso_local float @pbrt_invert_catmull_rom(ptr readonly captures(none) %nodes, ptr readonly captures(none) %f, i32 %size, float %u) nounwind memory(argmem: read) {
@@ -1162,318 +1169,227 @@ ret_x:
 
 ; ============================================================================
 ; Exact pbrt-v4 BeamDiffusionMS, BeamDiffusionSS & ComputeBeamDiffusionBSSRDF
-; (v4/src/pbrt/bssrdf.cpp:26-128, double-precision internal quadrature)
+; (v4/src/pbrt/bssrdf.cpp:26-128, binary32 quadrature and FastExp)
 ; ============================================================================
 
-define internal double @bss_fm1_f64(double %eta) nounwind memory(none) {
-entry:
-  %lt1 = fcmp olt double %eta, 1.0
-  br i1 %lt1, label %lo, label %hi
-lo:
-  %p4 = call double @llvm.fmuladd.f64(double 0xBFE5E6AFCCE1C582, double %eta, double 0x4003F13165D39970)
-  %p3 = call double @llvm.fmuladd.f64(double %p4, double %eta, double 0xC00F3D53CDDD6E05)
-  %p2 = call double @llvm.fmuladd.f64(double %p3, double %eta, double 0x400B0370CDC8754F)
-  %p1 = call double @llvm.fmuladd.f64(double %p2, double %eta, double 0xBFFBD59B3D07C84B)
-  %r0 = call double @llvm.fmuladd.f64(double %p1, double %eta, double 0x3FDD6B11C6D1E109)
-  ret double %r0
-hi:
-  %q4 = call double @llvm.fmuladd.f64(double 0x3FC0509BF9C62A1B, double %eta, double 0xBFF45A07B352A844)
-  %q3 = call double @llvm.fmuladd.f64(double %q4, double %eta, double 0x4014754C985F06F7)
-  %q2 = call double @llvm.fmuladd.f64(double %q3, double %eta, double 0xC024EDE00D1B7176)
-  %q1 = call double @llvm.fmuladd.f64(double %q2, double %eta, double 0x40263A29C779A6B5)
-  %r1 = call double @llvm.fmuladd.f64(double %q1, double %eta, double 0xC01277AA25D8D79D)
-  ret double %r1
-}
+declare float @pbrt_fast_exp(float) nounwind memory(none)
+declare float @pbrt_hg_p(float, float) nounwind memory(none)
 
-define internal double @bss_fm2_f64(double %eta) nounwind memory(none) {
+define internal float @bss_beam_diffusion_ms_fast(float %sigma_s, float %sigma_a, float %g, float %f1, float %f2, float %cPhi, float %cE, float %r, ptr captures(none) %exp_samps) nounwind memory(argmem: read) {
 entry:
-  %lt1 = fcmp olt double %eta, 1.0
-  br i1 %lt1, label %lo, label %hi
-lo:
-  %p4 = call double @llvm.fmuladd.f64(double 0x3FA8E219652BD3C3, double %eta, double 0x3FB42E33EFF19503)
-  %p3 = call double @llvm.fmuladd.f64(double %p4, double %eta, double 0xBFE4D495182A9931)
-  %p2 = call double @llvm.fmuladd.f64(double %p3, double %eta, double 0x3FF1EEAC8605681F)
-  %p1 = call double @llvm.fmuladd.f64(double %p2, double %eta, double 0xBFEBF3B645A1CAC1)
-  %r0 = call double @llvm.fmuladd.f64(double %p1, double %eta, double 0x3FD1AC471B478423)
-  ret double %r0
-hi:
-  %re = fdiv double 1.0, %eta
-  %rn2 = call double @llvm.fmuladd.f64(double 0x4046A7837B4A233A, double %re, double 0xC06B573333333333)
-  %rn1 = call double @llvm.fmuladd.f64(double %rn2, double %re, double 0x407CAD7CED916873)
-  %rn0 = call double @llvm.fmuladd.f64(double %rn1, double %re, double 0xC081184395810625)
-  %qp4 = call double @llvm.fmuladd.f64(double 0x3FE47620EE8D10F5, double %eta, double 0xC02203165D3996FB)
-  %qp3 = call double @llvm.fmuladd.f64(double %qp4, double %eta, double 0x404B7762B6AE7D56)
-  %qp2 = call double @llvm.fmuladd.f64(double %qp3, double %eta, double 0xC067B09BA5E353F8)
-  %qp1 = call double @llvm.fmuladd.f64(double %qp2, double %eta, double 0x407948E978D4FDF4)
-  %r1 = call double @llvm.fmuladd.f64(double %qp1, double %eta, double %rn0)
-  ret double %r1
-}
-
-define internal double @bss_fr_dielectric_f64(double %cos_in, double %eta_in) nounwind memory(none) alwaysinline {
-entry:
-  %c0 = call double @llvm.maxnum.f64(double %cos_in, double -1.0)
-  %c1 = call double @llvm.minnum.f64(double %c0, double 1.0)
-  %neg = fcmp olt double %c1, 0.0
-  %inv_e = fdiv double 1.0, %eta_in
-  %eta = select i1 %neg, double %inv_e, double %eta_in
-  %nc1 = fneg double %c1
-  %ci = select i1 %neg, double %nc1, double %c1
-  %ci2 = fmul double %ci, %ci
-  %s2i0 = fsub double 1.0, %ci2
-  %s2i = call double @llvm.maxnum.f64(double %s2i0, double 0.0)
-  %e2 = fmul double %eta, %eta
-  %s2t = fdiv double %s2i, %e2
-  %tir = fcmp oge double %s2t, 1.0
-  br i1 %tir, label %ret1, label %eval
-ret1:
-  ret double 1.0
-eval:
-  %c2t0 = fsub double 1.0, %s2t
-  %c2t = call double @llvm.maxnum.f64(double %c2t0, double 0.0)
-  %ct = call double @llvm.sqrt.f64(double %c2t)
-  %eci = fmul double %eta, %ci
-  %ect = fmul double %eta, %ct
-  %rp_n = fsub double %eci, %ct
-  %rp_d = fadd double %eci, %ct
-  %rp = fdiv double %rp_n, %rp_d
-  %rs_n = fsub double %ci, %ect
-  %rs_d = fadd double %ci, %ect
-  %rs = fdiv double %rs_n, %rs_d
-  %rp2 = fmul double %rp, %rp
-  %rs2 = fmul double %rs, %rs
-  %sum = fadd double %rp2, %rs2
-  %res = fmul double 0.5, %sum
-  ret double %res
-}
-
-define internal double @bss_hg_f64(double %cos_t, double %g_in) nounwind memory(none) alwaysinline {
-entry:
-  %g0 = call double @llvm.maxnum.f64(double %g_in, double 0xBFEFAE147AE147AE) ; -0.99
-  %g = call double @llvm.minnum.f64(double %g0, double 0x3FEFAE147AE147AE)    ;  0.99
-  %g2 = fmul double %g, %g
-  %num0 = fsub double 1.0, %g2
-  %num = fmul double 0x3FB45F306DC9C883, %num0 ; Inv4Pi * (1 - g^2)
-  %t2g = fmul double 2.0, %g
-  %opg2 = fadd double 1.0, %g2
-  %den0 = call double @llvm.fmuladd.f64(double %t2g, double %cos_t, double %opg2)
-  %den = call double @llvm.maxnum.f64(double %den0, double 0x3D719799812DEA11) ; 1e-12
-  %sden = call double @llvm.sqrt.f64(double %den)
-  %den32 = fmul double %den, %sden
-  %res = fdiv double %num, %den32
-  ret double %res
-}
-
-define internal double @bss_beam_diffusion_ms_fast(double %sigma_s, double %sigma_a, double %g, double %f1, double %f2, double %cPhi, double %cE, double %r, ptr readonly captures(none) %exp_samps) nounwind memory(argmem: read) {
-entry:
-  %omg = fsub double 1.0, %g
-  %sp_s = fmul double %sigma_s, %omg
-  %sp_t = fadd double %sigma_a, %sp_s
-  %spt_ok = fcmp ogt double %sp_t, 0.0
+  %omg = fsub float 1.0, %g
+  %sp_s = fmul float %sigma_s, %omg
+  %sp_t = fadd float %sigma_a, %sp_s
+  %spt_ok = fcmp ogt float %sp_t, 0.0
   br i1 %spt_ok, label %prep, label %ret0
 ret0:
-  ret double 0.0
+  ret float 0.0
 prep:
-  %rhop = fdiv double %sp_s, %sp_t
-  %rhop2 = fmul double %rhop, %rhop
-  %rhop_ok = fcmp ogt double %rhop2, 0.0
+  %rhop = fdiv float %sp_s, %sp_t
+  %rhop2 = fmul float %rhop, %rhop
+  %rhop_ok = fcmp ogt float %rhop2, 0.0
   br i1 %rhop_ok, label %go, label %ret0
 go:
-  %dg_num = call double @llvm.fmuladd.f64(double 2.0, double %sigma_a, double %sp_s)
-  %spt2 = fmul double %sp_t, %sp_t
-  %dg_den = fmul double 3.0, %spt2
-  %dg = fdiv double %dg_num, %dg_den
-  %st_arg0 = fdiv double %sigma_a, %dg
-  %st_arg = call double @llvm.maxnum.f64(double %st_arg0, double 0.0)
-  %sig_tr = call double @llvm.sqrt.f64(double %st_arg)
+  %dg_num_mul = fmul float 2.0, %sigma_a
+  %dg_num = fadd float %dg_num_mul, %sp_s
+  %spt3 = fmul float 3.0, %sp_t
+  %dg_den = fmul float %spt3, %sp_t
+  %dg = fdiv float %dg_num, %dg_den
+  %st_arg0 = fdiv float %sigma_a, %dg
+  %st_arg = call float @llvm.maxnum.f32(float %st_arg0, float 0.0)
+  %sig_tr = call float @llvm.sqrt.f32(float %st_arg)
 
-  %ze_n0 = call double @llvm.fmuladd.f64(double 3.0, double %f2, double 1.0)
-  %ze_n = fmul double -2.0, %dg
-  %ze_n1 = fmul double %ze_n, %ze_n0
-  %ze_d = call double @llvm.fmuladd.f64(double -2.0, double %f1, double 1.0)
-  %ze = fdiv double %ze_n1, %ze_d
-  %ze2 = fmul double 2.0, %ze
-  %r2 = fmul double %r, %r
-  %inv_spt = fdiv double 1.0, %sp_t
-  %inv_4pi_dg = fdiv double 0x3FB45F306DC9C883, %dg
-  %neg_sig_tr = fneg double %sig_tr
-  %neg_2spt = fmul double -2.0, %sp_t
+  %ze_n0_mul = fmul float 3.0, %f2
+  %ze_n0 = fadd float %ze_n0_mul, 1.0
+  %ze_n = fmul float -2.0, %dg
+  %ze_n1 = fmul float %ze_n, %ze_n0
+  %ze_d_mul = fmul float -2.0, %f1
+  %ze_d = fadd float %ze_d_mul, 1.0
+  %ze = fdiv float %ze_n1, %ze_d
+  %ze2 = fmul float 2.0, %ze
+  %r2 = fmul float %r, %r
+  %inv_4pi_dg = fdiv float 0x3FB45F3060000000, %dg
+  %neg_sig_tr = fneg float %sig_tr
+  %neg_2spt = fmul float -2.0, %sp_t
   br label %loop
 loop:
   %k = phi i32 [ 0, %go ], [ %k1, %loop ]
-  %ed = phi double [ 0.0, %go ], [ %ed_n, %loop ]
+  %ed = phi float [ 0.0, %go ], [ %ed_n, %loop ]
   %k64 = sext i32 %k to i64
-  %pe = getelementptr inbounds double, ptr %exp_samps, i64 %k64
-  %es = load double, ptr %pe, align 8
-  %zr = fmul double %es, %inv_spt
-  %nzr = fneg double %zr
-  %zv = fadd double %nzr, %ze2
-  %dr2 = call double @llvm.fmuladd.f64(double %zr, double %zr, double %r2)
-  %dv2 = call double @llvm.fmuladd.f64(double %zv, double %zv, double %r2)
-  %dr = call double @llvm.sqrt.f64(double %dr2)
-  %dv = call double @llvm.sqrt.f64(double %dv2)
+  %pe = getelementptr inbounds float, ptr %exp_samps, i64 %k64
+  %es = load float, ptr %pe, align 4
+  %zr = fdiv float %es, %sp_t
+  %nzr = fneg float %zr
+  %zv = fadd float %nzr, %ze2
+  %dr2_mul = fmul float %zr, %zr
+  %dr2 = fadd float %dr2_mul, %r2
+  %dv2_mul = fmul float %zv, %zv
+  %dv2 = fadd float %dv2_mul, %r2
+  %dr = call float @llvm.sqrt.f32(float %dr2)
+  %dv = call float @llvm.sqrt.f32(float %dv2)
 
-  %ar = fmul double %neg_sig_tr, %dr
-  %av = fmul double %neg_sig_tr, %dv
-  %er = call double @lml_exp(double %ar)
-  %ev = call double @lml_exp(double %av)
+  %ar = fmul float %neg_sig_tr, %dr
+  %av = fmul float %neg_sig_tr, %dv
+  %er = call float @pbrt_fast_exp(float %ar)
+  %ev = call float @pbrt_fast_exp(float %av)
 
-  %er_dr = fdiv double %er, %dr
-  %ev_dv = fdiv double %ev, %dv
-  %phi_diff = fsub double %er_dr, %ev_dv
-  %phiD = fmul double %inv_4pi_dg, %phi_diff
+  %er_dr = fdiv float %er, %dr
+  %ev_dv = fdiv float %ev, %dv
+  %phi_diff = fsub float %er_dr, %ev_dv
+  %phiD = fmul float %inv_4pi_dg, %phi_diff
 
-  %tr_r1 = call double @llvm.fmuladd.f64(double %sig_tr, double %dr, double 1.0)
-  %tr_v1 = call double @llvm.fmuladd.f64(double %sig_tr, double %dv, double 1.0)
-  %dr3 = fmul double %dr2, %dr
-  %dv3 = fmul double %dv2, %dv
-  %er_n0 = fmul double %zr, %tr_r1
-  %er_n = fmul double %er_n0, %er
-  %er_term = fdiv double %er_n, %dr3
-  %ev_n0 = fmul double %zv, %tr_v1
-  %ev_n = fmul double %ev_n0, %ev
-  %ev_term = fdiv double %ev_n, %dv3
-  %edn_diff = fsub double %er_term, %ev_term
-  %EDn = fmul double 0x3FB45F306DC9C883, %edn_diff
+  %tr_r1_mul = fmul float %sig_tr, %dr
+  %tr_r1 = fadd float %tr_r1_mul, 1.0
+  %tr_v1_mul = fmul float %sig_tr, %dv
+  %tr_v1 = fadd float %tr_v1_mul, 1.0
+  %dr_sq = fmul float %dr, %dr
+  %dr3 = fmul float %dr_sq, %dr
+  %dv_sq = fmul float %dv, %dv
+  %dv3 = fmul float %dv_sq, %dv
+  %er_n0 = fmul float %zr, %tr_r1
+  %er_n = fmul float %er_n0, %er
+  %er_term = fdiv float %er_n, %dr3
+  %ev_n0 = fmul float %zv, %tr_v1
+  %ev_n = fmul float %ev_n0, %ev
+  %ev_term = fdiv float %ev_n, %dv3
+  %edn_diff = fsub float %er_term, %ev_term
+  %EDn = fmul float 0x3FB45F3060000000, %edn_diff
 
-  %E0 = fmul double %phiD, %cPhi
-  %E = call double @llvm.fmuladd.f64(double %EDn, double %cE, double %E0)
+  %E0 = fmul float %phiD, %cPhi
+  %E_mul = fmul float %EDn, %cE
+  %E = fadd float %E_mul, %E0
 
-  %dr_p_zr = fadd double %dr, %zr
-  %ak = fmul double %neg_2spt, %dr_p_zr
-  %ek = call double @lml_exp(double %ak)
-  %kappa = fsub double 1.0, %ek
-  %contrib0 = fmul double %kappa, %rhop2
-  %ed_n = call double @llvm.fmuladd.f64(double %contrib0, double %E, double %ed)
+  %dr_p_zr = fadd float %dr, %zr
+  %ak = fmul float %neg_2spt, %dr_p_zr
+  %ek = call float @pbrt_fast_exp(float %ak)
+  %kappa = fsub float 1.0, %ek
+  %kr = fmul float %kappa, %rhop
+  %contrib0 = fmul float %kr, %rhop
+  %ed_n_mul = fmul float %contrib0, %E
+  %ed_n = fadd float %ed_n_mul, %ed
 
   %k1 = add nuw nsw i32 %k, 1
   %more = icmp slt i32 %k1, 100
   br i1 %more, label %loop, label %done
 done:
-  %res = fmul double %ed_n, 0x3F847AE147AE147B ; / 100.0
-  ret double %res
+  %res = fdiv float %ed_n, 100.0
+  ret float %res
 }
 
-define internal double @bss_beam_diffusion_ss_fast(double %sigma_s, double %sigma_a, double %g, double %eta, double %r, ptr readonly captures(none) %exp_samps) nounwind memory(argmem: read) {
+define internal float @bss_beam_diffusion_ss_fast(float %sigma_s, float %sigma_a, float %g, float %eta, float %r, ptr captures(none) %exp_samps) nounwind memory(argmem: read) {
 entry:
-  %st = fadd double %sigma_a, %sigma_s
-  %st_ok = fcmp ogt double %st, 0.0
+  %st = fadd float %sigma_a, %sigma_s
+  %st_ok = fcmp ogt float %st, 0.0
   br i1 %st_ok, label %prep, label %ret0
 ret0:
-  ret double 0.0
+  ret float 0.0
 prep:
-  %rho = fdiv double %sigma_s, %st
-  %rho_ok = fcmp ogt double %rho, 0.0
+  %rho = fdiv float %sigma_s, %st
+  %rho_ok = fcmp ogt float %rho, 0.0
   br i1 %rho_ok, label %go, label %ret0
 go:
-  %e2 = fmul double %eta, %eta
-  %e2m10 = fsub double %e2, 1.0
-  %e2m1 = call double @llvm.maxnum.f64(double %e2m10, double 0.0)
-  %se2m1 = call double @llvm.sqrt.f64(double %e2m1)
-  %tcrit = fmul double %r, %se2m1
-  %r2 = fmul double %r, %r
-  %inv_st = fdiv double 1.0, %st
-  %neg_st = fneg double %st
+  %e2 = fmul float %eta, %eta
+  %e2m10 = fsub float %e2, 1.0
+  %e2m1 = call float @llvm.maxnum.f32(float %e2m10, float 0.0)
+  %se2m1 = call float @llvm.sqrt.f32(float %e2m1)
+  %tcrit = fmul float %r, %se2m1
+  %r2 = fmul float %r, %r
+  %neg_st = fneg float %st
   br label %loop
 loop:
   %k = phi i32 [ 0, %go ], [ %k1, %loop ]
-  %ess = phi double [ 0.0, %go ], [ %ess_n, %loop ]
+  %ess = phi float [ 0.0, %go ], [ %ess_n, %loop ]
   %k64 = sext i32 %k to i64
-  %pe = getelementptr inbounds double, ptr %exp_samps, i64 %k64
-  %es = load double, ptr %pe, align 8
-  %ti = call double @llvm.fmuladd.f64(double %es, double %inv_st, double %tcrit)
-  %d2 = call double @llvm.fmuladd.f64(double %ti, double %ti, double %r2)
-  %d = call double @llvm.sqrt.f64(double %d2)
-  %cos_o = fdiv double %ti, %d
-  %ncos_o = fneg double %cos_o
-  %dp_tc = fadd double %d, %tcrit
-  %ae = fmul double %neg_st, %dp_tc
-  %ex = call double @lml_exp(double %ae)
-  %hg = call double @bss_hg_f64(double %cos_o, double %g)
-  %fr = call double @bss_fr_dielectric_f64(double %ncos_o, double %eta)
-  %omfr = fsub double 1.0, %fr
-  %acos_o = call double @llvm.fabs.f64(double %cos_o)
+  %pe = getelementptr inbounds float, ptr %exp_samps, i64 %k64
+  %es = load float, ptr %pe, align 4
+  %step = fdiv float %es, %st
+  %ti = fadd float %tcrit, %step
+  %d2_mul = fmul float %ti, %ti
+  %d2 = fadd float %d2_mul, %r2
+  %d = call float @llvm.sqrt.f32(float %d2)
+  %cos_o = fdiv float %ti, %d
+  %ncos_o = fneg float %cos_o
+  %dp_tc = fadd float %d, %tcrit
+  %ae = fmul float %neg_st, %dp_tc
+  %ex = call float @pbrt_fast_exp(float %ae)
+  %hg = call float @pbrt_hg_p(float %cos_o, float %g)
+  %fr = call float @pbrt_fresnel_dielectric(float %ncos_o, float %eta)
+  %omfr = fsub float 1.0, %fr
+  %acos_o = call float @llvm.fabs.f32(float %cos_o)
 
-  %c0 = fmul double %rho, %ex
-  %c1 = fdiv double %c0, %d2
-  %c2 = fmul double %c1, %hg
-  %c3 = fmul double %c2, %omfr
-  %ess_n = call double @llvm.fmuladd.f64(double %c3, double %acos_o, double %ess)
+  %c0 = fmul float %rho, %ex
+  %sq = fmul float %d, %d
+  %c1 = fdiv float %c0, %sq
+  %c2 = fmul float %c1, %hg
+  %c3 = fmul float %c2, %omfr
+  %ess_n_mul = fmul float %c3, %acos_o
+  %ess_n = fadd float %ess_n_mul, %ess
 
   %k1 = add nuw nsw i32 %k, 1
   %more = icmp slt i32 %k1, 100
   br i1 %more, label %loop, label %done
 done:
-  %res = fmul double %ess_n, 0x3F847AE147AE147B ; / 100.0
-  ret double %res
+  %res = fdiv float %ess_n, 100.0
+  ret float %res
 }
 
 define dso_local float @pbrt_beam_diffusion_ms(float %sigma_s, float %sigma_a, float %g, float %eta, float %r) nounwind {
 entry:
-  %exp_samps = alloca [100 x double], align 8
+  %exp_samps = alloca [100 x float], align 4
   br label %init
 init:
   %k = phi i32 [ 0, %entry ], [ %k1, %init ]
-  %kf = sitofp i32 %k to double
-  %kh = fadd double %kf, 0.5
-  %u = fmul double %kh, 0x3F847AE147AE147B
-  %omu = fsub double 1.0, %u
-  %l = call double @lml_log(double %omu)
-  %nl = fneg double %l
+  %kf = sitofp i32 %k to float
+  %kh = fadd float %kf, 0.5
+  %u = fdiv float %kh, 100.0
+  %omu = fsub float 1.0, %u
+  %l = call float @lml_logf(float %omu)
+  %nl = fneg float %l
   %k64 = sext i32 %k to i64
-  %pe = getelementptr inbounds [100 x double], ptr %exp_samps, i64 0, i64 %k64
-  store double %nl, ptr %pe, align 8
+  %pe = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %k64
+  store float %nl, ptr %pe, align 4
   %k1 = add nuw nsw i32 %k, 1
   %more = icmp slt i32 %k1, 100
   br i1 %more, label %init, label %eval
 eval:
-  %ss_d = fpext float %sigma_s to double
-  %sa_d = fpext float %sigma_a to double
-  %g_d = fpext float %g to double
-  %eta_d = fpext float %eta to double
-  %r_d = fpext float %r to double
-  %f1 = call double @bss_fm1_f64(double %eta_d)
-  %f2 = call double @bss_fm2_f64(double %eta_d)
-  %cPhi0 = call double @llvm.fmuladd.f64(double -2.0, double %f1, double 1.0)
-  %cPhi = fmul double 0.25, %cPhi0
-  %cE0 = call double @llvm.fmuladd.f64(double -3.0, double %f2, double 1.0)
-  %cE = fmul double 0.5, %cE0
-  %v = call double @bss_beam_diffusion_ms_fast(double %ss_d, double %sa_d, double %g_d, double %f1, double %f2, double %cPhi, double %cE, double %r_d, ptr %exp_samps)
-  %vf = fptrunc double %v to float
-  ret float %vf
+  %f1 = call float @pbrt_fresnel_moment1(float %eta)
+  %f2 = call float @pbrt_fresnel_moment2(float %eta)
+  %cPhi0_mul = fmul float -2.0, %f1
+  %cPhi0 = fadd float %cPhi0_mul, 1.0
+  %cPhi = fmul float 0.25, %cPhi0
+  %cE0_mul = fmul float -3.0, %f2
+  %cE0 = fadd float %cE0_mul, 1.0
+  %cE = fmul float 0.5, %cE0
+  %v = call float @bss_beam_diffusion_ms_fast(float %sigma_s, float %sigma_a, float %g, float %f1, float %f2, float %cPhi, float %cE, float %r, ptr %exp_samps)
+  ret float %v
 }
 
 define dso_local float @pbrt_beam_diffusion_ss(float %sigma_s, float %sigma_a, float %g, float %eta, float %r) nounwind {
 entry:
-  %exp_samps = alloca [100 x double], align 8
+  %exp_samps = alloca [100 x float], align 4
   br label %init
 init:
   %k = phi i32 [ 0, %entry ], [ %k1, %init ]
-  %kf = sitofp i32 %k to double
-  %kh = fadd double %kf, 0.5
-  %u = fmul double %kh, 0x3F847AE147AE147B
-  %omu = fsub double 1.0, %u
-  %l = call double @lml_log(double %omu)
-  %nl = fneg double %l
+  %kf = sitofp i32 %k to float
+  %kh = fadd float %kf, 0.5
+  %u = fdiv float %kh, 100.0
+  %omu = fsub float 1.0, %u
+  %l = call float @lml_logf(float %omu)
+  %nl = fneg float %l
   %k64 = sext i32 %k to i64
-  %pe = getelementptr inbounds [100 x double], ptr %exp_samps, i64 0, i64 %k64
-  store double %nl, ptr %pe, align 8
+  %pe = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %k64
+  store float %nl, ptr %pe, align 4
   %k1 = add nuw nsw i32 %k, 1
   %more = icmp slt i32 %k1, 100
   br i1 %more, label %init, label %eval
 eval:
-  %ss_d = fpext float %sigma_s to double
-  %sa_d = fpext float %sigma_a to double
-  %g_d = fpext float %g to double
-  %eta_d = fpext float %eta to double
-  %r_d = fpext float %r to double
-  %v = call double @bss_beam_diffusion_ss_fast(double %ss_d, double %sa_d, double %g_d, double %eta_d, double %r_d, ptr %exp_samps)
-  %vf = fptrunc double %v to float
-  ret float %vf
+  %v = call float @bss_beam_diffusion_ss_fast(float %sigma_s, float %sigma_a, float %g, float %eta, float %r, ptr %exp_samps)
+  ret float %v
 }
 
 define dso_local void @pbrt_compute_beam_diffusion_bssrdf(float %g_in, float %eta_in, ptr %tbl) nounwind {
 entry:
-  %exp_samps = alloca [100 x double], align 8
+  %exp_samps = alloca [100 x float], align 4
   %null_t = icmp eq ptr %tbl, null
   br i1 %null_t, label %done, label %init_hdr
 init_hdr:
@@ -1510,14 +1426,14 @@ rad_loop:
 
 rho_loop:
   %ri = phi i32 [ 0, %rad_loop ], [ %ri1, %rho_loop ]
-  %rif = sitofp i32 %ri to double
-  %arg_e = fmul double %rif, 0xBFB4AFD6A052BF5B ; -8.0 / 99.0
-  %ev = call double @lml_exp(double %arg_e)
-  %om_ev = fsub double 1.0, %ev
-  %rho_d0 = fdiv double %om_ev, 0x3FEFFD407BDF7DFB ; 1 - exp(-8)
-  %is_last_r = icmp eq i32 %ri, 99
-  %rho_d = select i1 %is_last_r, double 1.0, double %rho_d0
-  %rho_f = fptrunc double %rho_d to float
+  %rif = sitofp i32 %ri to float
+  %neg8i = fmul float -8.0, %rif
+  %arg_e = fdiv float %neg8i, 99.0
+  %ev = call float @pbrt_fast_exp(float %arg_e)
+  %om_ev = fsub float 1.0, %ev
+  %exp8 = call float @pbrt_fast_exp(float -8.0)
+  %den8 = fsub float 1.0, %exp8
+  %rho_f = fdiv float %om_ev, %den8
   %ri64 = sext i32 %ri to i64
   %pri = getelementptr inbounds float, ptr %rho_arr, i64 %ri64
   store float %rho_f, ptr %pri, align 4
@@ -1527,28 +1443,28 @@ rho_loop:
 
 exp_loop:
   %ek = phi i32 [ 0, %rho_loop ], [ %ek1, %exp_loop ]
-  %ekf = sitofp i32 %ek to double
-  %ekh = fadd double %ekf, 0.5
-  %eu = fmul double %ekh, 0x3F847AE147AE147B ; / 100.0
-  %eomu = fsub double 1.0, %eu
-  %el = call double @lml_log(double %eomu)
-  %enl = fneg double %el
+  %ekf = sitofp i32 %ek to float
+  %ekh = fadd float %ekf, 0.5
+  %eu = fdiv float %ekh, 100.0
+  %eomu = fsub float 1.0, %eu
+  %el = call float @lml_logf(float %eomu)
+  %enl = fneg float %el
   %ek64 = sext i32 %ek to i64
-  %pek = getelementptr inbounds [100 x double], ptr %exp_samps, i64 0, i64 %ek64
-  store double %enl, ptr %pek, align 8
+  %pek = getelementptr inbounds [100 x float], ptr %exp_samps, i64 0, i64 %ek64
+  store float %enl, ptr %pek, align 4
   %ek1 = add nuw nsw i32 %ek, 1
   %emore = icmp slt i32 %ek1, 100
   br i1 %emore, label %exp_loop, label %tab_prep
 
 tab_prep:
-  %g_d = fpext float %g_in to double
-  %eta_d = fpext float %eta_in to double
-  %f1 = call double @bss_fm1_f64(double %eta_d)
-  %f2 = call double @bss_fm2_f64(double %eta_d)
-  %cPhi0 = call double @llvm.fmuladd.f64(double -2.0, double %f1, double 1.0)
-  %cPhi = fmul double 0.25, %cPhi0
-  %cE0 = call double @llvm.fmuladd.f64(double -3.0, double %f2, double 1.0)
-  %cE = fmul double 0.5, %cE0
+  %f1 = call float @pbrt_fresnel_moment1(float %eta_in)
+  %f2 = call float @pbrt_fresnel_moment2(float %eta_in)
+  %cPhi0_mul = fmul float -2.0, %f1
+  %cPhi0 = fadd float %cPhi0_mul, 1.0
+  %cPhi = fmul float 0.25, %cPhi0
+  %cE0_mul = fmul float -3.0, %f2
+  %cE0 = fadd float %cE0_mul, 1.0
+  %cE = fmul float 0.5, %cE0
   br label %outer_rho
 
 outer_rho:
@@ -1556,8 +1472,7 @@ outer_rho:
   %oi64 = sext i32 %oi to i64
   %prho_i = getelementptr inbounds float, ptr %rho_arr, i64 %oi64
   %rhof_i = load float, ptr %prho_i, align 4
-  %rho_i = fpext float %rhof_i to double
-  %sa_i = fsub double 1.0, %rho_i
+  %sa_i = fsub float 1.0, %rhof_i
   %row_off = mul nuw nsw i64 %oi64, 64
   %prof_row = getelementptr inbounds float, ptr %prof_arr, i64 %row_off
   %cdf_row = getelementptr inbounds float, ptr %cdf_arr, i64 %row_off
@@ -1569,15 +1484,13 @@ inner_rad:
   %oj64 = sext i32 %oj to i64
   %prad_j = getelementptr inbounds float, ptr %rad_arr, i64 %oj64
   %rf_j = load float, ptr %prad_j, align 4
-  %r_j = fpext float %rf_j to double
-  %ss_v = call double @bss_beam_diffusion_ss_fast(double %rho_i, double %sa_i, double %g_d, double %eta_d, double %r_j, ptr %exp_samps)
-  %ms_v = call double @bss_beam_diffusion_ms_fast(double %rho_i, double %sa_i, double %g_d, double %f1, double %f2, double %cPhi, double %cE, double %r_j, ptr %exp_samps)
-  %sum_sm = fadd double %ss_v, %ms_v
-  %tpir = fmul double 0x401921FB54442D18, %r_j ; 2 * Pi * r
-  %pv_d = fmul double %tpir, %sum_sm
-  %pv_f = fptrunc double %pv_d to float
+  %ss_v = call float @bss_beam_diffusion_ss_fast(float %rhof_i, float %sa_i, float %g_in, float %eta_in, float %rf_j, ptr %exp_samps)
+  %ms_v = call float @bss_beam_diffusion_ms_fast(float %rhof_i, float %sa_i, float %g_in, float %f1, float %f2, float %cPhi, float %cE, float %rf_j, ptr %exp_samps)
+  %sum_sm = fadd float %ss_v, %ms_v
+  %tpir = fmul float 0x401921FB60000000, %rf_j ; 2 * Pi * r
+  %pv_d = fmul float %tpir, %sum_sm
   %pprof_j = getelementptr inbounds float, ptr %prof_row, i64 %oj64
-  store float %pv_f, ptr %pprof_j, align 4
+  store float %pv_d, ptr %pprof_j, align 4
   %oj1 = add nuw nsw i32 %oj, 1
   %jmore = icmp slt i32 %oj1, 64
   br i1 %jmore, label %inner_rad, label %outer_next

@@ -42,30 +42,30 @@
     },
     "lml-ext/linalg": {
       "spec": "github:lml-pkg/lml-ext@main#linalg",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml-ext/color": {
       "spec": "github:lml-pkg/lml-ext@main#color",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "pbrt/io": {
       "spec": "path:io"
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml-ext/exr": {
       "spec": "github:lml-pkg/lml-ext@main#exr",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml-ext/imgproc": {
       "spec": "github:lml-pkg/lml-ext@main#imgproc",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml-ext/ply": {
       "spec": "github:lml-pkg/lml-ext@main#ply",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml/net": {
       "spec": "github:lml-pkg/lml-std@main#net",
@@ -73,19 +73,19 @@
     },
     "lml-ext/sampling": {
       "spec": "github:lml-pkg/lml-ext@main#sampling",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml-ext/nanovdb": {
       "spec": "github:lml-pkg/lml-ext@main#nanovdb",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml-ext/ptex": {
       "spec": "github:lml-pkg/lml-ext@main#ptex",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml-ext/mesh": {
       "spec": "github:lml-pkg/lml-ext@main#mesh",
-      "commit": "ff9e321b56765b8cd789004435cb024355f71a29"
+      "commit": "c328a5d975192e5dd272693c1c37a8007d5cfff5"
     },
     "lml/test": {
       "spec": "github:lml-pkg/lml-std@main#test",

@@ -182,11 +182,11 @@ entry:
   ret %struct.Vec2f %result
 }
 
-declare i32 @lml_pc1d_init(ptr, ptr, i32, float, float) nounwind
+declare i32 @lml_pc1d_init_v4(ptr, ptr, i32, float, float) nounwind
 
 define dso_local i32 @pbrt_pc1d_init(ptr noalias captures(address_is_null) %pc, ptr noalias captures(address_is_null) %values, i32 %n, float %min_v, float %max_v) nounwind alwaysinline {
 entry:
-  %result = call i32 @lml_pc1d_init(ptr %pc, ptr %values, i32 %n, float %min_v, float %max_v)
+  %result = call i32 @lml_pc1d_init_v4(ptr %pc, ptr %values, i32 %n, float %min_v, float %max_v)
   ret i32 %result
 }
 
@@ -206,19 +206,19 @@ entry:
   ret float %result
 }
 
-declare float @lml_radical_inverse(i32, i64) nounwind
+declare float @lml_radical_inverse_indexed_f32(i32, i64) nounwind
 
 define dso_local float @pbrt_radical_inverse(i32 %base_idx, i64 %a_in) nounwind memory(read) alwaysinline {
 entry:
-  %result = call float @lml_radical_inverse(i32 %base_idx, i64 %a_in)
+  %result = call float @lml_radical_inverse_indexed_f32(i32 %base_idx, i64 %a_in)
   ret float %result
 }
 
-declare float @lml_owen_scrambled_radical_inverse(i32, i64, i32) nounwind
+declare float @lml_owen_scrambled_radical_inverse_f32(i32, i64, i32) nounwind
 
 define dso_local float @pbrt_owen_scrambled_radical_inverse(i32 %base_idx, i64 %a_in, i32 %hash) nounwind memory(read) alwaysinline {
 entry:
-  %result = call float @lml_owen_scrambled_radical_inverse(i32 %base_idx, i64 %a_in, i32 %hash)
+  %result = call float @lml_owen_scrambled_radical_inverse_f32(i32 %base_idx, i64 %a_in, i32 %hash)
   ret float %result
 }
 

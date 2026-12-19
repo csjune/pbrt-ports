@@ -15,13 +15,10 @@
 }
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 
-; Vose O(1) Alias Table bin (8 bytes, used for small <4096 distributions): 0:prob in [0,1], 1:alias bin index
-%struct.AliasBin = type { float, i32 }
-
 ; PiecewiseConstant2D (internal layout, dynamically sized via GEP):
 ; 0:nu, 1:nv, 2:inv_nu, 3:inv_nv,
-; 4:marg_ptr   (flat alias: [nv x AliasBin]*;    CDF mode: [nv+1 x float]* marginal CDF)
-; 5:cond_ptr   (flat alias: [nv*nu x AliasBin]*; CDF mode: [nv*(nu+1) x float]* conditional CDFs)
+; 4:marg_ptr   ([nv+1 x float]* marginal CDF)
+; 5:cond_ptr   ([nv*(nu+1) x float]* conditional CDFs)
 ; 6:pdf_grid   ([nv*nu x float]*, freed & nulled when packed_pix is attached)
 ; 7:integral,
 ; 8:flags      (bit0=cdf_mode, bit1=has_packed, bit2=reserved, bit3=has_marg_guide, bit4=has_cond_guide)
@@ -96,8 +93,8 @@ declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct
 }
 
 %struct.Pc2dPackCtx = type { ptr, ptr, ptr, ptr, i64, i64, i32 }
-%struct.Pc2dCdfRowCtx = type { ptr, ptr, ptr, ptr, ptr, i32, i32, double }
-%struct.Pc2dNormCtx = type { ptr, ptr, i64, double }
+%struct.Pc2dCdfRowCtx = type { ptr, ptr, ptr, ptr, ptr, i32, i32 }
+%struct.Pc2dNormCtx = type { ptr, ptr, i64, float }
 %struct.EnvPrepCtx = type { ptr, ptr, ptr, ptr, ptr, i64, i64, i32 }
 %struct.EnvCompCtx = type { ptr, ptr, i64, float }
 
@@ -331,169 +328,6 @@ entry:
   ret i32 %res
 }
 
-; Build a 1D Vose O(1) Alias Table in double precision from non-negative weights in work_prob[0..n-1].
-; Uses FIFO small queue + LIFO large stack and redirects any leftover zero-weight bin to last_pos
-; so zero-weight bins can NEVER be sampled when sum > 0.
-define internal void @alias_build_from_prob(i32 %n, double %sum, i32 %last_pos, ptr %out_bins, ptr %work_prob, ptr %work_small, ptr %work_large) nounwind {
-entry:
-  %n64 = sext i32 %n to i64
-  %is_zero = fcmp ule double %sum, 0.0
-  br i1 %is_zero, label %fill_unif, label %part_init
-
-fill_unif:
-  %ui = phi i32 [ 0, %entry ], [ %ui1, %fill_unif ]
-  %ui64 = sext i32 %ui to i64
-  %ubp = getelementptr %struct.AliasBin, ptr %out_bins, i64 %ui64
-  %up_p = getelementptr %struct.AliasBin, ptr %ubp, i64 0, i32 0
-  %ua_p = getelementptr %struct.AliasBin, ptr %ubp, i64 0, i32 1
-  store float 1.0, ptr %up_p, align 4
-  store i32 %ui, ptr %ua_p, align 4
-  %ui1 = add i32 %ui, 1
-  %umore = icmp slt i32 %ui1, %n
-  br i1 %umore, label %fill_unif, label %done
-
-part_init:
-  %nd = sitofp i32 %n to double
-  %scale = fdiv double %nd, %sum
-  br label %part_loop
-
-part_loop:
-  %pi = phi i32 [ 0, %part_init ], [ %pi1, %part_next ]
-  %st = phi i32 [ 0, %part_init ], [ %st_n, %part_next ]
-  %lt = phi i32 [ 0, %part_init ], [ %lt_n, %part_next ]
-  %pdone = icmp sge i32 %pi, %n
-  br i1 %pdone, label %pair_loop, label %part_body
-
-part_body:
-  %pi64 = sext i32 %pi to i64
-  %wp = getelementptr double, ptr %work_prob, i64 %pi64
-  %w0 = load double, ptr %wp, align 8
-  %p = fmul double %w0, %scale
-  store double %p, ptr %wp, align 8
-  %is_sm = fcmp olt double %p, 1.0
-  br i1 %is_sm, label %push_sm, label %push_lg
-
-push_sm:
-  %st64 = sext i32 %st to i64
-  %sp_p = getelementptr i32, ptr %work_small, i64 %st64
-  store i32 %pi, ptr %sp_p, align 4
-  %st1 = add i32 %st, 1
-  br label %part_next
-
-push_lg:
-  %lt64 = sext i32 %lt to i64
-  %lp_p = getelementptr i32, ptr %work_large, i64 %lt64
-  store i32 %pi, ptr %lp_p, align 4
-  %lt1 = add i32 %lt, 1
-  br label %part_next
-
-part_next:
-  %st_n = phi i32 [ %st1, %push_sm ], [ %st, %push_lg ]
-  %lt_n = phi i32 [ %lt, %push_sm ], [ %lt1, %push_lg ]
-  %pi1 = add i32 %pi, 1
-  br label %part_loop
-
-pair_loop:
-  %sh = phi i32 [ 0, %part_loop ], [ %sh1, %pair_next ]
-  %st_p = phi i32 [ %st, %part_loop ], [ %st_p_n, %pair_next ]
-  %lt_p = phi i32 [ %lt, %part_loop ], [ %lt_p_n, %pair_next ]
-  %has_s = icmp slt i32 %sh, %st_p
-  %has_l = icmp sgt i32 %lt_p, 0
-  %both = and i1 %has_s, %has_l
-  br i1 %both, label %pair_step, label %drain_lg
-
-pair_step:
-  %sh64 = sext i32 %sh to i64
-  %s_ptr = getelementptr i32, ptr %work_small, i64 %sh64
-  %s_idx = load i32, ptr %s_ptr, align 4
-  %sh1 = add i32 %sh, 1
-  %lt_dec = sub i32 %lt_p, 1
-  %lt_d64 = sext i32 %lt_dec to i64
-  %l_ptr = getelementptr i32, ptr %work_large, i64 %lt_d64
-  %l_idx = load i32, ptr %l_ptr, align 4
-  %s64 = sext i32 %s_idx to i64
-  %l64 = sext i32 %l_idx to i64
-  %ps_ptr = getelementptr double, ptr %work_prob, i64 %s64
-  %pl_ptr = getelementptr double, ptr %work_prob, i64 %l64
-  %ps = load double, ptr %ps_ptr, align 8
-  %pl = load double, ptr %pl_ptr, align 8
-  %ps_f0 = fptrunc double %ps to float
-  %ps_ge0 = fcmp oge float %ps_f0, 0.0
-  %ps_c0 = select i1 %ps_ge0, float %ps_f0, float 0.0
-  %ps_le1 = fcmp ole float %ps_c0, 1.0
-  %ps_f = select i1 %ps_le1, float %ps_c0, float 1.0
-  %ob_s = getelementptr %struct.AliasBin, ptr %out_bins, i64 %s64
-  %ob_sp = getelementptr %struct.AliasBin, ptr %ob_s, i64 0, i32 0
-  %ob_sa = getelementptr %struct.AliasBin, ptr %ob_s, i64 0, i32 1
-  store float %ps_f, ptr %ob_sp, align 4
-  store i32 %l_idx, ptr %ob_sa, align 4
-  %pl_sum = fadd double %pl, %ps
-  %pl_new = fsub double %pl_sum, 1.0
-  store double %pl_new, ptr %pl_ptr, align 8
-  %rem_sm = fcmp olt double %pl_new, 1.0
-  br i1 %rem_sm, label %repush_sm, label %repush_lg
-
-repush_sm:
-  %stp64 = sext i32 %st_p to i64
-  %rs_p = getelementptr i32, ptr %work_small, i64 %stp64
-  store i32 %l_idx, ptr %rs_p, align 4
-  %st_p1 = add i32 %st_p, 1
-  br label %pair_next
-
-repush_lg:
-  store i32 %l_idx, ptr %l_ptr, align 4
-  br label %pair_next
-
-pair_next:
-  %st_p_n = phi i32 [ %st_p1, %repush_sm ], [ %st_p, %repush_lg ]
-  %lt_p_n = phi i32 [ %lt_dec, %repush_sm ], [ %lt_p, %repush_lg ]
-  br label %pair_loop
-
-drain_lg:
-  %dl = phi i32 [ %lt_p, %pair_loop ], [ %dl1, %drain_lg_step ]
-  %dl_ok = icmp sgt i32 %dl, 0
-  br i1 %dl_ok, label %drain_lg_step, label %drain_sm
-
-drain_lg_step:
-  %dl1 = sub i32 %dl, 1
-  %dl64 = sext i32 %dl1 to i64
-  %dlp = getelementptr i32, ptr %work_large, i64 %dl64
-  %g_idx = load i32, ptr %dlp, align 4
-  %g64 = sext i32 %g_idx to i64
-  %ob_g = getelementptr %struct.AliasBin, ptr %out_bins, i64 %g64
-  %ob_gp = getelementptr %struct.AliasBin, ptr %ob_g, i64 0, i32 0
-  %ob_ga = getelementptr %struct.AliasBin, ptr %ob_g, i64 0, i32 1
-  store float 1.0, ptr %ob_gp, align 4
-  store i32 %g_idx, ptr %ob_ga, align 4
-  br label %drain_lg
-
-drain_sm:
-  %ds = phi i32 [ %sh, %drain_lg ], [ %ds1, %drain_sm_step ]
-  %ds_ok = icmp slt i32 %ds, %st_p
-  br i1 %ds_ok, label %drain_sm_step, label %done
-
-drain_sm_step:
-  %ds64 = sext i32 %ds to i64
-  %dsp = getelementptr i32, ptr %work_small, i64 %ds64
-  %sm_idx = load i32, ptr %dsp, align 4
-  %sm64 = sext i32 %sm_idx to i64
-  %smp_p = getelementptr double, ptr %work_prob, i64 %sm64
-  %smp = load double, ptr %smp_p, align 8
-  %sm_z = fcmp ule double %smp, 0.0
-  %fin_q = select i1 %sm_z, float 0.0, float 1.0
-  %fin_a = select i1 %sm_z, i32 %last_pos, i32 %sm_idx
-  %ob_sm = getelementptr %struct.AliasBin, ptr %out_bins, i64 %sm64
-  %ob_smp = getelementptr %struct.AliasBin, ptr %ob_sm, i64 0, i32 0
-  %ob_sma = getelementptr %struct.AliasBin, ptr %ob_sm, i64 0, i32 1
-  store float %fin_q, ptr %ob_smp, align 4
-  store i32 %fin_a, ptr %ob_sma, align 4
-  %ds1 = add i32 %ds, 1
-  br label %drain_sm
-
-done:
-  ret void
-}
-
 ; Build 128-entry uint16_t inverse-CDF guide table (129 entries: guide[0..128])
 ; Exact v4o bracket invariant: for any u in [0, 1) with b = clamp(int(u * 128), 0, 127),
 ;   guide[b] <= o* <= guide[b+1] AND cdf[guide[b]] <= u
@@ -613,52 +447,13 @@ bs_done:
   ret i32 %base
 }
 
-; Branchless O(1) 1D Alias Table sample returning index and exact remapped residual in [0, 1)
-define internal i32 @alias_sample_1d_rem(ptr %bins, i32 %n, float %u_in, ptr %out_rem) nounwind memory(read, argmem: readwrite) alwaysinline {
-entry:
-  %u_ge0 = fcmp oge float %u_in, 0.0
-  %u0 = select i1 %u_ge0, float %u_in, float 0.0
-  %u_le = fcmp ole float %u0, 0x3FEFFFFFE0000000
-  %u = select i1 %u_le, float %u0, float 0x3FEFFFFFE0000000
-  %nf = sitofp i32 %n to float
-  %un = fmul float %u, %nf
-  %nm1 = sub i32 %n, 1
-  %offset = call i32 @safe_fptosi_clamped(float %un, i32 %nm1)
-  %off_f = sitofp i32 %offset to float
-  %up0 = fsub float %un, %off_f
-  %up_ge0 = fcmp oge float %up0, 0.0
-  %up1 = select i1 %up_ge0, float %up0, float 0.0
-  %up_le = fcmp ole float %up1, 0x3FEFFFFFE0000000
-  %up = select i1 %up_le, float %up1, float 0x3FEFFFFFE0000000
-  %off64 = sext i32 %offset to i64
-  %bp = getelementptr %struct.AliasBin, ptr %bins, i64 %off64
-  %qp = getelementptr %struct.AliasBin, ptr %bp, i64 0, i32 0
-  %ap = getelementptr %struct.AliasBin, ptr %bp, i64 0, i32 1
-  %q = load float, ptr %qp, align 4
-  %alias = load i32, ptr %ap, align 4
-  %take_self = fcmp olt float %up, %q
-  %up_mq = fsub float %up, %q
-  %omq = fsub float 1.0, %q
-  %num = select i1 %take_self, float %up, float %up_mq
-  %den0 = select i1 %take_self, float %q, float %omq
-  %den = call float @llvm.maxnum.f32(float %den0, float 0x39B0000000000000) ; >= ~1e-30
-  %rem0 = fdiv float %num, %den
-  %r_ge0 = fcmp oge float %rem0, 0.0
-  %r1 = select i1 %r_ge0, float %rem0, float 0.0
-  %r_le = fcmp ole float %r1, 0x3FEFFFFFE0000000
-  %rem = select i1 %r_le, float %r1, float 0x3FEFFFFFE0000000
-  %idx = select i1 %take_self, i32 %offset, i32 %alias
-  store float %rem, ptr %out_rem, align 4
-  ret i32 %idx
-}
-
 ; Compute continuous coordinate in [idx/n, (idx+1)/n) such that floor(pos*n) == idx ALWAYS (zero ULP spill!).
-define internal float @pc2d_cell_pos(i32 %idx, float %rem, i32 %n, float %inv_n) nounwind memory(none) alwaysinline {
+define internal float @pc2d_cell_pos(i32 %idx, float %rem, i32 %n) nounwind memory(none) alwaysinline {
 entry:
   %idxf = sitofp i32 %idx to float
   %nf = sitofp i32 %n to float
   %p0 = fadd float %idxf, %rem
-  %p1 = fmul float %p0, %inv_n
+  %p1 = fdiv float %p0, %nf
   %ge0 = fcmp oge float %p1, 0.0
   %p2 = select i1 %ge0, float %p1, float 0.0
   %le1 = fcmp ole float %p2, 0x3FEFFFFFE0000000
@@ -926,7 +721,55 @@ done:
   ret void
 }
 
-define internal void @pc2d_cdf_rows(ptr noalias captures(none) %values, ptr noalias captures(none) %c_pdfs, ptr noalias captures(none) %c_ccdf, ptr noalias captures(none) %c_marg_w, ptr captures(none) %c_cg, i32 %nu, i1 %use_cg, double %inv_nu_d, i64 %v0, i64 %v1) nounwind {
+; v4 PiecewiseConstant1D over [0,1]: divide before adding each term,
+; then divide the rounded prefix sums by the rounded integral. The same
+; routine builds every conditional CDF and the marginal over row integrals.
+define internal float @pc2d_build_cdf(ptr captures(none) %src, ptr captures(none) %pdf, ptr noalias captures(none) %cdf, i32 %n) nounwind memory(argmem: readwrite) {
+entry:
+  %count = zext i32 %n to i64
+  %nf = sitofp i32 %n to float
+  store float 0.0, ptr %cdf, align 4
+  br label %sum
+sum:
+  %i = phi i64 [ 0, %entry ], [ %next, %sum ]
+  %acc = phi float [ 0.0, %entry ], [ %total, %sum ]
+  %sp = getelementptr inbounds float, ptr %src, i64 %i
+  %raw = load float, ptr %sp, align 4
+  %av = call float @llvm.fabs.f32(float %raw)
+  %finite = fcmp olt float %av, 0x7FF0000000000000
+  %val = select i1 %finite, float %av, float 0.0
+  %fp = getelementptr inbounds float, ptr %pdf, i64 %i
+  store float %val, ptr %fp, align 4
+  %area = fdiv float %val, %nf
+  %total = fadd float %acc, %area
+  %next = add nuw nsw i64 %i, 1
+  %pc = getelementptr inbounds float, ptr %cdf, i64 %next
+  store float %total, ptr %pc, align 4
+  %more = icmp ult i64 %next, %count
+  br i1 %more, label %sum, label %prepare
+prepare:
+  %pos = fcmp ogt float %total, 0.0
+  %ok = fcmp olt float %total, 0x7FF0000000000000
+  %usable = and i1 %pos, %ok
+  %den = select i1 %usable, float %total, float %nf
+  br label %normalize
+normalize:
+  %j = phi i64 [ 1, %prepare ], [ %j1, %normalize ]
+  %ptr = getelementptr inbounds float, ptr %cdf, i64 %j
+  %prefix = load float, ptr %ptr, align 4
+  %jf = uitofp i64 %j to float
+  %num = select i1 %usable, float %prefix, float %jf
+  %v = fdiv float %num, %den
+  store float %v, ptr %ptr, align 4
+  %j1 = add nuw nsw i64 %j, 1
+  %again = icmp ult i64 %j, %count
+  br i1 %again, label %normalize, label %done
+done:
+  %integral = select i1 %usable, float %total, float 0.0
+  ret float %integral
+}
+
+define internal void @pc2d_cdf_rows(ptr noalias captures(none) %values, ptr noalias captures(none) %c_pdfs, ptr noalias captures(none) %c_ccdf, ptr noalias captures(none) %c_marg_w, ptr captures(none) %c_cg, i32 %nu, i1 %use_cg, i64 %v0, i64 %v1) nounwind {
 entry:
   %nu64 = sext i32 %nu to i64
   %nu_p1 = add nuw nsw i64 %nu64, 1
@@ -941,75 +784,9 @@ v_init:
   %c_row_px = mul nuw nsw i64 %cv64, %nu64
   %c_row_cdf_off = mul nuw nsw i64 %cv64, %nu_p1
   %c_row_cdf = getelementptr inbounds float, ptr %c_ccdf, i64 %c_row_cdf_off
-  br label %u_sum
-
-u_sum:
-  %cu = phi i32 [ 0, %v_init ], [ %cu1, %u_sum ]
-  %crsum = phi double [ 0.0, %v_init ], [ %crsum1, %u_sum ]
-  %crlast = phi i32 [ 0, %v_init ], [ %crlast1, %u_sum ]
-  %cu64 = zext i32 %cu to i64
-  %cgidx = add nuw nsw i64 %c_row_px, %cu64
-  %cvp = getelementptr inbounds float, ptr %values, i64 %cgidx
-  %craw = load float, ptr %cvp, align 4
-  %cav = call float @llvm.fabs.f32(float %craw)
-  %cfin = fcmp olt float %cav, 0x7FF0000000000000
-  %ccl = select i1 %cfin, float %cav, float 0.0
-  %cpp = getelementptr inbounds float, ptr %c_pdfs, i64 %cgidx
-  store float %ccl, ptr %cpp, align 4
-  %ccd = fpext float %ccl to double
-  %crsum1 = fadd double %crsum, %ccd
-  %cu_pos = fcmp ogt float %ccl, 0.0
-  %crlast1 = select i1 %cu_pos, i32 %cu, i32 %crlast
-  %cu1 = add nuw nsw i32 %cu, 1
-  %cu_more = icmp slt i32 %cu1, %nu
-  br i1 %cu_more, label %u_sum, label %u_build
-
-u_build:
-  store float 0.0, ptr %c_row_cdf, align 4
-  %cr_pos = fcmp ogt double %crsum1, 0.0
-  br i1 %cr_pos, label %u_pos_init, label %u_unif
-
-u_pos_init:
-  %inv_rsum = fdiv double 1.0, %crsum1
-  br label %u_pos
-
-u_pos:
-  %cu2 = phi i32 [ 0, %u_pos_init ], [ %cu2_n, %u_pos ]
-  %cacc = phi double [ 0.0, %u_pos_init ], [ %cacc1, %u_pos ]
-  %cu2_64 = zext i32 %cu2 to i64
-  %cgidx2 = add nuw nsw i64 %c_row_px, %cu2_64
-  %cpp2 = getelementptr inbounds float, ptr %c_pdfs, i64 %cgidx2
-  %cpv2 = load float, ptr %cpp2, align 4
-  %cpvd2 = fpext float %cpv2 to double
-  %cacc1 = fadd double %cacc, %cpvd2
-  %c_at_end = icmp sge i32 %cu2, %crlast1
-  %c_rat = fmul double %cacc1, %inv_rsum
-  %c_f0 = fptrunc double %c_rat to float
-  %c_le1 = fcmp ole float %c_f0, 1.0
-  %c_f1 = select i1 %c_le1, float %c_f0, float 1.0
-  %c_val = select i1 %c_at_end, float 1.0, float %c_f1
-  %cu2_p1 = add nuw nsw i64 %cu2_64, 1
-  %cdst = getelementptr inbounds float, ptr %c_row_cdf, i64 %cu2_p1
-  store float %c_val, ptr %cdst, align 4
-  %cu2_n = add nuw nsw i32 %cu2, 1
-  %cu2_more = icmp slt i32 %cu2_n, %nu
-  br i1 %cu2_more, label %u_pos, label %u_guide_chk
-
-u_unif:
-  %cu3 = phi i32 [ 0, %u_build ], [ %cu3_n, %u_unif ]
-  %cu3_n = add nuw nsw i32 %cu3, 1
-  %cu3_n64 = zext i32 %cu3_n to i64
-  %cu3_last = icmp eq i32 %cu3_n, %nu
-  %cu3_d = sitofp i32 %cu3_n to double
-  %cu3_r = fmul double %cu3_d, %inv_nu_d
-  %cu3_f = fptrunc double %cu3_r to float
-  %cu3_v = select i1 %cu3_last, float 1.0, float %cu3_f
-  %cu3_dst = getelementptr inbounds float, ptr %c_row_cdf, i64 %cu3_n64
-  store float %cu3_v, ptr %cu3_dst, align 4
-  %cu3_more = icmp slt i32 %cu3_n, %nu
-  br i1 %cu3_more, label %u_unif, label %u_guide_chk
-
-u_guide_chk:
+  %src = getelementptr inbounds float, ptr %values, i64 %c_row_px
+  %dst = getelementptr inbounds float, ptr %c_pdfs, i64 %c_row_px
+  %integral = call float @pc2d_build_cdf(ptr %src, ptr %dst, ptr %c_row_cdf, i32 %nu)
   br i1 %use_cg, label %do_cg, label %v_next
 
 do_cg:
@@ -1019,8 +796,8 @@ do_cg:
   br label %v_next
 
 v_next:
-  %cmw_p = getelementptr inbounds double, ptr %c_marg_w, i64 %cv64
-  store double %crsum1, ptr %cmw_p, align 8
+  %cmw_p = getelementptr inbounds float, ptr %c_marg_w, i64 %cv64
+  store float %integral, ptr %cmw_p, align 4
   %cv64_n = add nuw nsw i64 %cv64, 1
   br label %v_loop
 
@@ -1037,7 +814,6 @@ entry:
   %c4 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 4
   %c5 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 5
   %c6 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 6
-  %c7 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %ctx, i64 0, i32 7
   %values = load ptr, ptr %c0, align 8
   %c_pdfs = load ptr, ptr %c1, align 8
   %c_ccdf = load ptr, ptr %c2, align 8
@@ -1045,13 +821,12 @@ entry:
   %c_cg = load ptr, ptr %c4, align 8
   %nu = load i32, ptr %c5, align 4
   %ucg_i = load i32, ptr %c6, align 4
-  %inv_nu_d = load double, ptr %c7, align 8
   %use_cg = icmp ne i32 %ucg_i, 0
-  call void @pc2d_cdf_rows(ptr %values, ptr %c_pdfs, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, double %inv_nu_d, i64 %v0, i64 %v1)
+  call void @pc2d_cdf_rows(ptr %values, ptr %c_pdfs, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, i64 %v0, i64 %v1)
   ret void
 }
 
-define internal void @pc2d_norm_rows(ptr noalias captures(none) %c_pdfs, ptr noalias captures(none) %row_max_d, i64 %nu64, double %cscale_pdf, i64 %v0, i64 %v1) nounwind {
+define internal void @pc2d_norm_rows(ptr noalias captures(none) %c_pdfs, ptr noalias captures(none) %row_max, i64 %nu64, float %integral, i64 %v0, i64 %v1) nounwind {
 entry:
   br label %v_loop
 v_loop:
@@ -1067,18 +842,15 @@ u_loop:
   %idx = add nuw nsw i64 %base, %cu
   %ckp = getelementptr inbounds float, ptr %c_pdfs, i64 %idx
   %ckv = load float, ptr %ckp, align 4
-  %ckd = fpext float %ckv to double
-  %ckpdf_d = fmul double %ckd, %cscale_pdf
-  %ckpdf = fptrunc double %ckpdf_d to float
+  %ckpdf = fdiv float %ckv, %integral
   store float %ckpdf, ptr %ckp, align 4
   %rmax1 = call float @fmax_z(float %rmax, float %ckpdf)
   %cu_n = add nuw nsw i64 %cu, 1
   %umore = icmp slt i64 %cu_n, %nu64
   br i1 %umore, label %u_loop, label %v_next
 v_next:
-  %rm_d = fpext float %rmax1 to double
-  %rmp = getelementptr inbounds double, ptr %row_max_d, i64 %cv
-  store double %rm_d, ptr %rmp, align 8
+  %rmp = getelementptr inbounds float, ptr %row_max, i64 %cv
+  store float %rmax1, ptr %rmp, align 4
   %cv_n = add nuw nsw i64 %cv, 1
   br label %v_loop
 done:
@@ -1092,10 +864,10 @@ entry:
   %c2 = getelementptr inbounds %struct.Pc2dNormCtx, ptr %ctx, i64 0, i32 2
   %c3 = getelementptr inbounds %struct.Pc2dNormCtx, ptr %ctx, i64 0, i32 3
   %c_pdfs = load ptr, ptr %c0, align 8
-  %row_max_d = load ptr, ptr %c1, align 8
+  %row_max = load ptr, ptr %c1, align 8
   %nu64 = load i64, ptr %c2, align 8
-  %cscale_pdf = load double, ptr %c3, align 8
-  call void @pc2d_norm_rows(ptr %c_pdfs, ptr %row_max_d, i64 %nu64, double %cscale_pdf, i64 %v0, i64 %v1)
+  %integral = load float, ptr %c3, align 4
+  call void @pc2d_norm_rows(ptr %c_pdfs, ptr %row_max, i64 %nu64, float %integral, i64 %v0, i64 %v1)
   ret void
 }
 
@@ -1147,156 +919,12 @@ chk_size:
   %np_lo = icmp sle i64 %npix, 0
   %np_hi = icmp sgt i64 %npix, 268435456
   %np_bad = or i1 %np_lo, %np_hi
-  br i1 %np_bad, label %ret_fail, label %dispatch
-
-dispatch:
-  %use_cdf = icmp sge i64 %npix, 4096
-  br i1 %use_cdf, label %cdf_alloc, label %flat_alloc
+  br i1 %np_bad, label %ret_fail, label %cdf_alloc
 
 ret_fail:
   ret i32 0
 
-; ---- Small distributions (< 4096 px): flat Vose 2D alias table ----
-flat_alloc:
-  %marg_bytes = shl i64 %nv64, 3
-  %cond_bytes = shl i64 %npix, 3
-  %pdf_bytes = shl i64 %npix, 2
-  %nu_gt = icmp sgt i64 %nu64, %nv64
-  %max_n = select i1 %nu_gt, i64 %nu64, i64 %nv64
-  %wp_bytes = shl i64 %max_n, 3
-  %wi_bytes = shl i64 %max_n, 2
-  %marg_alias = call ptr @pbrt_alloc_dense(i64 %marg_bytes)
-  %cond_alias = call ptr @pbrt_alloc_dense(i64 %cond_bytes)
-  %pdf_grid = call ptr @pbrt_alloc_dense(i64 %pdf_bytes)
-  %work_prob = call ptr @pbrt_alloc_dense(i64 %wp_bytes)
-  %work_small = call ptr @pbrt_alloc_dense(i64 %wi_bytes)
-  %work_large = call ptr @pbrt_alloc_dense(i64 %wi_bytes)
-  %marg_w = call ptr @pbrt_alloc_dense(i64 %marg_bytes)
-  %n0 = icmp eq ptr %marg_alias, null
-  %n1 = icmp eq ptr %cond_alias, null
-  %n2 = icmp eq ptr %pdf_grid, null
-  %n3 = icmp eq ptr %work_prob, null
-  %n4 = icmp eq ptr %work_small, null
-  %n5 = icmp eq ptr %work_large, null
-  %n6 = icmp eq ptr %marg_w, null
-  %o01 = or i1 %n0, %n1
-  %o23 = or i1 %n2, %n3
-  %o45 = or i1 %n4, %n5
-  %o03 = or i1 %o01, %o23
-  %o46 = or i1 %o45, %n6
-  %any_oom = or i1 %o03, %o46
-  br i1 %any_oom, label %fail_flat, label %row_loop
-
-fail_flat:
-  call void @lml_free(ptr %marg_alias)
-  call void @lml_free(ptr %cond_alias)
-  call void @lml_free(ptr %pdf_grid)
-  call void @lml_free(ptr %work_prob)
-  call void @lml_free(ptr %work_small)
-  call void @lml_free(ptr %work_large)
-  call void @lml_free(ptr %marg_w)
-  ret i32 0
-
-row_loop:
-  %v = phi i32 [ 0, %flat_alloc ], [ %v1, %row_finish ]
-  %tot_sum = phi double [ 0.0, %flat_alloc ], [ %tot_sum1, %row_finish ]
-  %m_last = phi i32 [ 0, %flat_alloc ], [ %m_last1, %row_finish ]
-  %vdone = icmp sge i32 %v, %nv
-  br i1 %vdone, label %build_marg, label %row_init
-
-row_init:
-  %v64 = sext i32 %v to i64
-  %row_off = mul i64 %v64, %nu64
-  br label %u_loop
-
-u_loop:
-  %u = phi i32 [ 0, %row_init ], [ %u1, %u_loop ]
-  %rsum = phi double [ 0.0, %row_init ], [ %rsum1, %u_loop ]
-  %rlast = phi i32 [ 0, %row_init ], [ %rlast1, %u_loop ]
-  %u64 = sext i32 %u to i64
-  %gidx = add i64 %row_off, %u64
-  %vp = getelementptr float, ptr %values, i64 %gidx
-  %raw = load float, ptr %vp, align 4
-  %av = call float @llvm.fabs.f32(float %raw)
-  %is_fin = fcmp olt float %av, 0x7FF0000000000000
-  %clean = select i1 %is_fin, float %av, float 0.0
-  %pp = getelementptr float, ptr %pdf_grid, i64 %gidx
-  store float %clean, ptr %pp, align 4
-  %cd = fpext float %clean to double
-  %wp_u = getelementptr double, ptr %work_prob, i64 %u64
-  store double %cd, ptr %wp_u, align 8
-  %rsum1 = fadd double %rsum, %cd
-  %u_pos = fcmp ogt float %clean, 0.0
-  %rlast1 = select i1 %u_pos, i32 %u, i32 %rlast
-  %u1 = add i32 %u, 1
-  %umore = icmp slt i32 %u1, %nu
-  br i1 %umore, label %u_loop, label %row_finish
-
-row_finish:
-  %cond_row = getelementptr %struct.AliasBin, ptr %cond_alias, i64 %row_off
-  call void @alias_build_from_prob(i32 %nu, double %rsum1, i32 %rlast1, ptr %cond_row, ptr %work_prob, ptr %work_small, ptr %work_large)
-  %mw_p = getelementptr double, ptr %marg_w, i64 %v64
-  store double %rsum1, ptr %mw_p, align 8
-  %tot_sum1 = fadd double %tot_sum, %rsum1
-  %r_pos = fcmp ogt double %rsum1, 0.0
-  %m_last1 = select i1 %r_pos, i32 %v, i32 %m_last
-  %v1 = add i32 %v, 1
-  br label %row_loop
-
-build_marg:
-  call void @alias_build_from_prob(i32 %nv, double %tot_sum, i32 %m_last, ptr %marg_alias, ptr %marg_w, ptr %work_small, ptr %work_large)
-  call void @lml_free(ptr %work_prob)
-  call void @lml_free(ptr %work_small)
-  call void @lml_free(ptr %work_large)
-  call void @lml_free(ptr %marg_w)
-  %tot_pos = fcmp ogt double %tot_sum, 0.0
-  br i1 %tot_pos, label %norm_pdf_init, label %finish_zero
-
-norm_pdf_init:
-  %npix_d = sitofp i64 %npix to double
-  %int_d = fdiv double %tot_sum, %npix_d
-  %int_f = fptrunc double %int_d to float
-  %scale_pdf = fdiv double %npix_d, %tot_sum
-  br label %norm_pdf_loop
-
-norm_pdf_loop:
-  %ki = phi i64 [ 0, %norm_pdf_init ], [ %ki1, %norm_pdf_loop ]
-  %f_mpdf = phi float [ 0.0, %norm_pdf_init ], [ %f_mpdf1, %norm_pdf_loop ]
-  %kp = getelementptr float, ptr %pdf_grid, i64 %ki
-  %kv = load float, ptr %kp, align 4
-  %kd = fpext float %kv to double
-  %kpdf_d = fmul double %kd, %scale_pdf
-  %kpdf = fptrunc double %kpdf_d to float
-  store float %kpdf, ptr %kp, align 4
-  %f_mpdf1 = call float @llvm.maxnum.f32(float %f_mpdf, float %kpdf)
-  %ki1 = add i64 %ki, 1
-  %kmore = icmp slt i64 %ki1, %npix
-  br i1 %kmore, label %norm_pdf_loop, label %finish_flat
-
-finish_zero:
-  br label %finish_flat
-
-finish_flat:
-  %int_fin = phi float [ %int_f, %norm_pdf_loop ], [ 0.0, %finish_zero ]
-  %mpdf_fin = phi float [ %f_mpdf1, %norm_pdf_loop ], [ 0.0, %finish_zero ]
-  %nuf = sitofp i32 %nu to float
-  %nvf = sitofp i32 %nv to float
-  %inv_nu = fdiv float 1.0, %nuf
-  %inv_nv = fdiv float 1.0, %nvf
-  store i32 %nu, ptr %f0, align 4
-  store i32 %nv, ptr %f1, align 4
-  store float %inv_nu, ptr %f2, align 4
-  store float %inv_nv, ptr %f3, align 4
-  store ptr %marg_alias, ptr %f4, align 8
-  store ptr %cond_alias, ptr %f5, align 8
-  store ptr %pdf_grid, ptr %f6, align 8
-  store float %int_fin, ptr %f7, align 4
-  store i32 0, ptr %f8, align 4
-  store float %mpdf_fin, ptr %f12, align 4
-  ret i32 1
-
-; ---- Large distributions (>= 4096 px): v4o-style contiguous CDF + 128-entry uint16_t guide tables ----
-; Only touches bright sky pixels during sampling (L2/L3 resident!), halves table RAM vs alias, preserves 2D QMC stratification!
+; Use v4's conditional/marginal decomposition for small maps as well.
 cdf_alloc:
   %nu_p1 = add i64 %nu64, 1
   %nv_p1 = add i64 %nv64, 1
@@ -1304,7 +932,7 @@ cdf_alloc:
   %ccdf_cnt = mul i64 %nv64, %nu_p1
   %ccdf_bytes = shl i64 %ccdf_cnt, 2
   %cpdf_bytes = shl i64 %npix, 2
-  %cmw_bytes = shl i64 %nv64, 3
+  %cmw_bytes = shl i64 %nv64, 2
 
   %mg_lo = icmp sgt i32 %nv, 16
   %mg_hi = icmp sle i32 %nv, 65535
@@ -1359,10 +987,6 @@ fail_cdf:
   ret i32 0
 
 cdf_row_prep:
-  %nu_d = sitofp i32 %nu to double
-  %inv_nu_d = fdiv double 1.0, %nu_d
-  %nv_d = sitofp i32 %nv to double
-  %inv_nv_d = fdiv double 1.0, %nv_d
   %cdf_thr = call i32 @lml_parallel_num_threads()
   %cp0 = icmp sge i64 %npix, 16384
   %cp1 = icmp sgt i32 %nv, 1
@@ -1380,7 +1004,6 @@ cdf_rows_par:
   %rc4 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 4
   %rc5 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 5
   %rc6 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 6
-  %rc7 = getelementptr inbounds %struct.Pc2dCdfRowCtx, ptr %rctx, i64 0, i32 7
   store ptr %values, ptr %rc0, align 8
   store ptr %c_pdfs, ptr %rc1, align 8
   store ptr %c_ccdf, ptr %rc2, align 8
@@ -1388,7 +1011,6 @@ cdf_rows_par:
   store ptr %c_cg, ptr %rc4, align 8
   store i32 %nu, ptr %rc5, align 4
   store i32 %ucg_i, ptr %rc6, align 4
-  store double %inv_nu_d, ptr %rc7, align 8
   %cthr64 = sext i32 %cdf_thr to i64
   %ct4 = shl nuw nsw i64 %cthr64, 2
   %cch0 = sdiv i64 %nv64, %ct4
@@ -1398,67 +1020,12 @@ cdf_rows_par:
   br label %cdf_v_reduce
 
 cdf_rows_ser:
-  call void @pc2d_cdf_rows(ptr %values, ptr %c_pdfs, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, double %inv_nu_d, i64 0, i64 %nv64)
+  call void @pc2d_cdf_rows(ptr %values, ptr %c_pdfs, ptr %c_ccdf, ptr %c_marg_w, ptr %c_cg, i32 %nu, i1 %use_cg, i64 0, i64 %nv64)
   br label %cdf_v_reduce
 
 cdf_v_reduce:
-  %cv = phi i32 [ 0, %cdf_rows_par ], [ 0, %cdf_rows_ser ], [ %cv1, %cdf_v_reduce ]
-  %c_tot_sum_p = phi double [ 0.0, %cdf_rows_par ], [ 0.0, %cdf_rows_ser ], [ %c_tot_sum, %cdf_v_reduce ]
-  %cm_last_p = phi i32 [ 0, %cdf_rows_par ], [ 0, %cdf_rows_ser ], [ %cm_last, %cdf_v_reduce ]
-  %cv64 = zext i32 %cv to i64
-  %cmw_rp = getelementptr inbounds double, ptr %c_marg_w, i64 %cv64
-  %crsum_v = load double, ptr %cmw_rp, align 8
-  %c_tot_sum = fadd double %c_tot_sum_p, %crsum_v
-  %cr_pos_r = fcmp ogt double %crsum_v, 0.0
-  %cm_last = select i1 %cr_pos_r, i32 %cv, i32 %cm_last_p
-  %cv1 = add nuw nsw i32 %cv, 1
-  %cv_more = icmp slt i32 %cv1, %nv
-  br i1 %cv_more, label %cdf_v_reduce, label %cdf_build_marg
-
-cdf_build_marg:
-  store float 0.0, ptr %c_mcdf, align 4
-  %c_tot_pos = fcmp ogt double %c_tot_sum, 0.0
-  br i1 %c_tot_pos, label %cdf_m_pos_init, label %cdf_m_unif
-
-cdf_m_pos_init:
-  %inv_tot_sum = fdiv double 1.0, %c_tot_sum
-  br label %cdf_m_pos
-
-cdf_m_pos:
-  %cm = phi i32 [ 0, %cdf_m_pos_init ], [ %cm_n, %cdf_m_pos ]
-  %cmacc = phi double [ 0.0, %cdf_m_pos_init ], [ %cmacc1, %cdf_m_pos ]
-  %cm64 = zext i32 %cm to i64
-  %cmwp = getelementptr inbounds double, ptr %c_marg_w, i64 %cm64
-  %cmw = load double, ptr %cmwp, align 8
-  %cmacc1 = fadd double %cmacc, %cmw
-  %cm_end = icmp sge i32 %cm, %cm_last
-  %cm_rat = fmul double %cmacc1, %inv_tot_sum
-  %cm_f0 = fptrunc double %cm_rat to float
-  %cm_le1 = fcmp ole float %cm_f0, 1.0
-  %cm_f1 = select i1 %cm_le1, float %cm_f0, float 1.0
-  %cm_val = select i1 %cm_end, float 1.0, float %cm_f1
-  %cm_p1 = add nuw nsw i64 %cm64, 1
-  %cmdst = getelementptr inbounds float, ptr %c_mcdf, i64 %cm_p1
-  store float %cm_val, ptr %cmdst, align 4
-  %cm_n = add nuw nsw i32 %cm, 1
-  %cm_more = icmp slt i32 %cm_n, %nv
-  br i1 %cm_more, label %cdf_m_pos, label %cdf_m_done
-
-cdf_m_unif:
-  %cm2 = phi i32 [ 0, %cdf_build_marg ], [ %cm2_n, %cdf_m_unif ]
-  %cm2_n = add nuw nsw i32 %cm2, 1
-  %cm2_n64 = zext i32 %cm2_n to i64
-  %cm2_last = icmp eq i32 %cm2_n, %nv
-  %cm2_d = sitofp i32 %cm2_n to double
-  %cm2_r = fmul double %cm2_d, %inv_nv_d
-  %cm2_f = fptrunc double %cm2_r to float
-  %cm2_v = select i1 %cm2_last, float 1.0, float %cm2_f
-  %cm2_dst = getelementptr inbounds float, ptr %c_mcdf, i64 %cm2_n64
-  store float %cm2_v, ptr %cm2_dst, align 4
-  %cm2_more = icmp slt i32 %cm2_n, %nv
-  br i1 %cm2_more, label %cdf_m_unif, label %cdf_m_done
-
-cdf_m_done:
+  %integral = call float @pc2d_build_cdf(ptr %c_marg_w, ptr %c_marg_w, ptr %c_mcdf, i32 %nv)
+  %c_tot_pos = fcmp ogt float %integral, 0.0
   br i1 %use_mg, label %cdf_do_mg, label %cdf_norm_chk
 
 cdf_do_mg:
@@ -1469,10 +1036,6 @@ cdf_norm_chk:
   br i1 %c_tot_pos, label %cdf_norm_init, label %cdf_zero_fin
 
 cdf_norm_init:
-  %cnpix_d = sitofp i64 %npix to double
-  %cint_d = fdiv double %c_tot_sum, %cnpix_d
-  %cint_f = fptrunc double %cint_d to float
-  %cscale_pdf = fdiv double %cnpix_d, %c_tot_sum
   br i1 %cdf_par, label %cdf_norm_par, label %cdf_norm_ser
 
 cdf_norm_par:
@@ -1483,7 +1046,7 @@ cdf_norm_par:
   store ptr %c_pdfs, ptr %nc0, align 8
   store ptr %c_marg_w, ptr %nc1, align 8
   store i64 %nu64, ptr %nc2, align 8
-  store double %cscale_pdf, ptr %nc3, align 8
+  store float %integral, ptr %nc3, align 4
   %nt64 = sext i32 %cdf_thr to i64
   %nt4 = shl nuw nsw i64 %nt64, 2
   %nch0 = sdiv i64 %nv64, %nt4
@@ -1493,15 +1056,14 @@ cdf_norm_par:
   br label %cdf_norm_red
 
 cdf_norm_ser:
-  call void @pc2d_norm_rows(ptr %c_pdfs, ptr %c_marg_w, i64 %nu64, double %cscale_pdf, i64 0, i64 %nv64)
+  call void @pc2d_norm_rows(ptr %c_pdfs, ptr %c_marg_w, i64 %nu64, float %integral, i64 0, i64 %nv64)
   br label %cdf_norm_red
 
 cdf_norm_red:
   %rvi = phi i64 [ 0, %cdf_norm_par ], [ 0, %cdf_norm_ser ], [ %rvi_n, %cdf_norm_red ]
   %c_mpdf = phi float [ 0.0, %cdf_norm_par ], [ 0.0, %cdf_norm_ser ], [ %c_mpdf1, %cdf_norm_red ]
-  %rm_p = getelementptr inbounds double, ptr %c_marg_w, i64 %rvi
-  %rm_v = load double, ptr %rm_p, align 8
-  %rm_f = fptrunc double %rm_v to float
+  %rm_p = getelementptr inbounds float, ptr %c_marg_w, i64 %rvi
+  %rm_f = load float, ptr %rm_p, align 4
   %c_mpdf1 = call float @fmax_z(float %c_mpdf, float %rm_f)
   %rvi_n = add nuw nsw i64 %rvi, 1
   %rv_more = icmp slt i64 %rvi_n, %nv64
@@ -1516,7 +1078,6 @@ cdf_zero_fin:
   br label %finish_cdf
 
 finish_cdf:
-  %cint_fin = phi float [ %cint_f, %cdf_norm_done ], [ 0.0, %cdf_zero_fin ]
   %cmpdf_fin = phi float [ %c_mpdf1, %cdf_norm_done ], [ 0.0, %cdf_zero_fin ]
   %nuf_c = sitofp i32 %nu to float
   %nvf_c = sitofp i32 %nv to float
@@ -1533,7 +1094,7 @@ finish_cdf:
   store ptr %c_mcdf, ptr %f4, align 8
   store ptr %c_ccdf, ptr %f5, align 8
   store ptr %c_pdfs, ptr %f6, align 8
-  store float %cint_fin, ptr %f7, align 4
+  store float %integral, ptr %f7, align 4
   store i32 %fl_c, ptr %f8, align 4
   store ptr %c_mg, ptr %f9, align 8
   store ptr %c_cg, ptr %f10, align 8
@@ -1582,7 +1143,7 @@ done:
   ret void
 }
 
-; Core PC2D sampler supporting both CDF+guide (large) and flat alias (small) modes + co-located {r,g,b,pdf} fetch.
+; Both density queries share one Float grid (optionally co-located with RGB).
 ; If out_rgb != null and packed_pix is not attached, stores sentinel r = -1.0 into out_rgb.
 define internal %struct.Vec2f @pc2d_sample_core(ptr %pc2, %struct.Vec2f %u, ptr %out_pdf, ptr %out_rgb) nounwind {
 entry:
@@ -1637,16 +1198,9 @@ ret_z:
   ret %struct.Vec2f zeroinitializer
 
 go:
-  %inv_nu = load float, ptr %f2, align 4
-  %inv_nv = load float, ptr %f3, align 4
   %ux = extractvalue %struct.Vec2f %u, 0
   %uy = extractvalue %struct.Vec2f %u, 1
   %nu64 = sext i32 %nu to i64
-  %is_cdf_b = and i32 %flags, 1
-  %is_cdf = icmp ne i32 %is_cdf_b, 0
-  br i1 %is_cdf, label %sample_cdf, label %sample_flat
-
-sample_cdf:
   %f9 = getelementptr %struct.PiecewiseConstant2D, ptr %pc2, i64 0, i32 9
   %f10 = getelementptr %struct.PiecewiseConstant2D, ptr %pc2, i64 0, i32 10
   %mguide = load ptr, ptr %f9, align 8
@@ -1665,31 +1219,14 @@ sample_cdf:
   %u_idx_c = call i32 @cdf_sample_1d_rem(ptr %row_cdf, i32 %nu, ptr %row_guide, float %ux, ptr %rem_x_a)
   %rx_c = load float, ptr %rem_x_a, align 4
   %ry_c = load float, ptr %rem_y_a, align 4
-  %px_c = call float @pc2d_cell_pos(i32 %u_idx_c, float %rx_c, i32 %nu, float %inv_nu)
-  %py_c = call float @pc2d_cell_pos(i32 %v_idx_c, float %ry_c, i32 %nv, float %inv_nv)
+  %pos_x = call float @pc2d_cell_pos(i32 %u_idx_c, float %rx_c, i32 %nu)
+  %pos_y = call float @pc2d_cell_pos(i32 %v_idx_c, float %ry_c, i32 %nv)
   %u64_c = sext i32 %u_idx_c to i64
   %ro_c = mul i64 %v64_c, %nu64
-  %cidx_c = add i64 %ro_c, %u64_c
-  br label %emit_sample
-
-sample_flat:
-  %v_idx_f = call i32 @alias_sample_1d_rem(ptr %marg, i32 %nv, float %uy, ptr %rem_y_a)
-  %v64_f = sext i32 %v_idx_f to i64
-  %row_off_f = mul i64 %v64_f, %nu64
-  %cond_row_f = getelementptr %struct.AliasBin, ptr %cond, i64 %row_off_f
-  %u_idx_f = call i32 @alias_sample_1d_rem(ptr %cond_row_f, i32 %nu, float %ux, ptr %rem_x_a)
-  %u64_f = sext i32 %u_idx_f to i64
-  %cidx_f = add i64 %row_off_f, %u64_f
-  %rx_f = load float, ptr %rem_x_a, align 4
-  %ry_f = load float, ptr %rem_y_a, align 4
-  %px_f = call float @pc2d_cell_pos(i32 %u_idx_f, float %rx_f, i32 %nu, float %inv_nu)
-  %py_f = call float @pc2d_cell_pos(i32 %v_idx_f, float %ry_f, i32 %nv, float %inv_nv)
+  %cidx = add i64 %ro_c, %u64_c
   br label %emit_sample
 
 emit_sample:
-  %cidx = phi i64 [ %cidx_c, %sample_cdf ], [ %cidx_f, %sample_flat ]
-  %pos_x = phi float [ %px_c, %sample_cdf ], [ %px_f, %sample_flat ]
-  %pos_y = phi float [ %py_c, %sample_cdf ], [ %py_f, %sample_flat ]
   %has_pdf = icmp ne ptr %out_pdf, null
   %has_rgb = icmp ne ptr %out_rgb, null
   %need_read = or i1 %has_pdf, %has_rgb
@@ -2347,7 +1884,6 @@ iy_reduce:
   br i1 %ry_m, label %iy_reduce, label %iy_done
 iy_done:
   call void @lml_free(ptr %row_sums)
-  %dsum = fptrunc double %dsum_d to float
   %pc2_sz_p = getelementptr %struct.PiecewiseConstant2D, ptr null, i64 1
   %pc2_sz = ptrtoint ptr %pc2_sz_p to i64
   %pc2_full = call ptr @pbrt_alloc_dense(i64 %pc2_sz)
@@ -2374,8 +1910,9 @@ img_full_ok:
   call void @pc2d_attach_rgb_pack(ptr %pc2_full, ptr %img)
   store ptr %pc2_full, ptr %f12, align 8
   ; Compensated distribution: max(v - avg, 0) (parallelized by rows, reusing row_maxs as i32 row_any)
-  %npix_f = sitofp i64 %npix to float
-  %avg = fdiv float %dsum, %npix_f
+  %npix_d = sitofp i64 %npix to double
+  %avg_d = fdiv double %dsum_d, %npix_d
+  %avg = fptrunc double %avg_d to float
   br i1 %epar, label %comp_par, label %comp_ser
 comp_par:
   %ck0 = getelementptr inbounds %struct.EnvCompCtx, ptr %ec_ctx, i64 0, i32 0

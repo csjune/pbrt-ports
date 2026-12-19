@@ -1649,7 +1649,7 @@ free_raw:
 
 declare float @pbrt_blackbody_normalized(float, float) nounwind memory(none)
 
-; Use the same double-precision Planck evaluation as non-volume emission.
+; Use the same FP32 FastExp/Planck evaluation as non-volume emission.
 define dso_local <4 x float> @pbrt_blackbody_spec4(<4 x float> %lams, float %temp) nounwind memory(none) {
 entry:
   %l0 = extractelement <4 x float> %lams, i32 0

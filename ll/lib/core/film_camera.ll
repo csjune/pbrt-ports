@@ -110,6 +110,7 @@ declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare void @pbrt_mat3_mul(ptr, ptr, ptr)
+declare i32 @pbrt_mat3_invert(ptr, ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
@@ -1691,7 +1692,8 @@ calc:
 define internal void @film_build_d_illum(float %temp_k, ptr %out471) nounwind {
 entry:
   %svals = alloca [107 x float], align 4
-  %cct = fmul float %temp_k, 0x3FF0024760000000 ; 1.4388 / 1.4380
+  %scaled = fmul float %temp_k, 0x3FF7055320000000
+  %cct = fdiv float %scaled, 0x3FF7020C40000000
   %lt4k = fcmp olt float %cct, 4000.0
   br i1 %lt4k, label %bb_loop, label %cie_d
 bb_loop:
@@ -1706,20 +1708,24 @@ bb_loop:
   %bmore = icmp slt i32 %bi1, 471
   br i1 %bmore, label %bb_loop, label %done
 cie_d:
-  %inv_t = fdiv float 1.0, %cct
-  %inv_t2 = fmul float %inv_t, %inv_t
-  %inv_t3 = fmul float %inv_t2, %inv_t
+  %t_sq = fmul float %cct, %cct
+  %t_cube = fmul float %t_sq, %cct
   %le7k = fcmp ole float %cct, 7000.0
-  %c3 = select i1 %le7k, float 0xC1F12993E0000000, float 0xC1DDE5CF00000000
+  %c3 = select i1 %le7k, float 0xC1F12993E0000000, float 0xC1DDE5CF20000000
   %c2 = select i1 %le7k, float 0x4146A47C00000000, float 0x413D04E800000000
-  %c1 = select i1 %le7k, float 0x4058C70A40000000, float 0x406EEF5C20000000
+  %c1 = select i1 %le7k, float 0x4058C70A40000000, float 0x406EEF5C40000000
   %c0 = select i1 %le7k, float 0x3FCF3D74E0000000, float 0x3FCE5753A0000000
-  %x0 = call float @llvm.fmuladd.f32(float %c3, float %inv_t3, float %c0)
-  %x1 = call float @llvm.fmuladd.f32(float %c2, float %inv_t2, float %x0)
-  %x = call float @llvm.fmuladd.f32(float %c1, float %inv_t, float %x1)
-  %xx = fmul float %x, %x
-  %y0 = call float @llvm.fmuladd.f32(float -3.0, float %xx, float 0xBFD19999A0000000)
-  %y = call float @llvm.fmuladd.f32(float 0x4006F5C280000000, float %x, float %y0)
+  %x3 = fdiv float %c3, %t_cube
+  %x2 = fdiv float %c2, %t_sq
+  %x1 = fdiv float %c1, %cct
+  %x32 = fadd float %x3, %x2
+  %x321 = fadd float %x32, %x1
+  %x = fadd float %x321, %c0
+  %mx = fmul float -3.0, %x
+  %mx2 = fmul float %mx, %x
+  %y0 = fmul float 0x4006F5C280000000, %x
+  %y1 = fadd float %mx2, %y0
+  %y = fsub float %y1, 0x3FD19999A0000000
   %ma = call float @llvm.fmuladd.f32(float 0x3FD06594A0000000, float %x, float 0x3F98ADABA0000000)
   %M = call float @llvm.fmuladd.f32(float 0xBFE77DBF40000000, float %y, float %ma)
   %m1a = call float @llvm.fmuladd.f32(float 0xBFFC532620000000, float %x, float 0xBFF59FBE80000000)
@@ -1740,7 +1746,10 @@ sv_loop:
   %v2s = load float, ptr %s2p, align 4
   %t1 = call float @llvm.fmuladd.f32(float %v1s, float %M1, float %v0s)
   %t2 = call float @llvm.fmuladd.f32(float %v2s, float %M2, float %t1)
-  %sv = fmul float %t2, 0x3F847AE140000000 ; 0.01
+  ; Spectra::D has an unsuffixed 0.01 after the FP32 sum.
+  %knot = fpext float %t2 to double
+  %sv_d = fmul double %knot, 0.01
+  %sv = fptrunc double %sv_d to float
   %svp = getelementptr [107 x float], ptr %svals, i64 0, i64 %si64
   store float %sv, ptr %svp, align 4
   %si1 = add i32 %si, 1
@@ -1807,9 +1816,10 @@ entry:
   %d65_ill = alloca [471 x float], align 4
   %nf_d65 = alloca i32, align 4
   %dn_d65 = alloca i32, align 4
-  %ata = alloca [9 x double], align 8
-  %atb = alloca [9 x double], align 8
-  %atai = alloca [9 x double], align 8
+  %ata = alloca [9 x float], align 4
+  %atb = alloca [9 x float], align 4
+  %atai = alloca [9 x float], align 4
+  %mt = alloca [9 x float], align 4
 
   %slut = call ptr @film_ensure_sensor_lut(i32 %sid)
   %wb_pos = fcmp ogt float %wb_temp, 0.0
@@ -1825,9 +1835,9 @@ build_d65:
   br label %d65_loop
 d65_loop:
   %k = phi i32 [ 0, %build_d65 ], [ %k1, %d65_loop ]
-  %wg = phi double [ 0.0, %build_d65 ], [ %wg1, %d65_loop ]
-  %wy = phi double [ 0.0, %build_d65 ], [ %wy1, %d65_loop ]
-  %d65y = phi double [ 0.0, %build_d65 ], [ %d65y1, %d65_loop ]
+  %wg = phi float [ 0.0, %build_d65 ], [ %wg1, %d65_loop ]
+  %wy = phi float [ 0.0, %build_d65 ], [ %wy1, %d65_loop ]
+  %d65y = phi float [ 0.0, %build_d65 ], [ %d65y1, %d65_loop ]
   %kl_i = add i32 %k, 360
   %kl_f = sitofp i32 %kl_i to float
   %v65 = call float @film_eval_pairs(ptr %d65_p, i32 %nfd65, float %kl_f)
@@ -1841,32 +1851,26 @@ d65_loop:
   %sl_g = extractelement <4 x float> %sl_v, i32 1
   %cy_p = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %k64
   %cy = load float, ptr %cy_p, align 4
-  %vdi_d = fpext float %vdi to double
-  %v65_d = fpext float %v65 to double
-  %slg_d = fpext float %sl_g to double
-  %cy_d = fpext float %cy to double
-  %p_wg = fmul double %vdi_d, %slg_d
-  %p_wy = fmul double %vdi_d, %cy_d
-  %p_65 = fmul double %v65_d, %cy_d
-  %wg1 = fadd double %wg, %p_wg
-  %wy1 = fadd double %wy, %p_wy
-  %d65y1 = fadd double %d65y, %p_65
+  %p_wg = fmul float %vdi, %sl_g
+  %p_wy = fmul float %vdi, %cy
+  %p_65 = fmul float %v65, %cy
+  %wg1 = fadd float %wg, %p_wg
+  %wy1 = fadd float %wy, %p_wy
+  %d65y1 = fadd float %d65y, %p_65
   %k1 = add i32 %k, 1
   %kmore = icmp slt i32 %k1, 471
   br i1 %kmore, label %d65_loop, label %chk_ints
 
 chk_ints:
-  %wg_ok = fcmp ogt double %wg1, 0.0
-  %d65_ok = fcmp ogt double %d65y1, 0.0
+  %wg_ok = fcmp ogt float %wg1, 0.0
+  %d65_ok = fcmp ogt float %d65y1, 0.0
   %ints_ok = and i1 %wg_ok, %d65_ok
   br i1 %ints_ok, label %zero_ab, label %fail
 
 zero_ab:
-  %inv_wg = fdiv double 1.0, %wg1
-  %ratio = fdiv double %wy1, %wg1
-  %out_sc = fdiv double %ratio, %d65y1
-  store [9 x double] zeroinitializer, ptr %ata, align 8
-  store [9 x double] zeroinitializer, ptr %atb, align 8
+  %ratio = fdiv float %wy1, %wg1
+  store [9 x float] zeroinitializer, ptr %ata, align 4
+  store [9 x float] zeroinitializer, ptr %atb, align 4
   br label %sw_loop
 
 sw_loop:
@@ -1882,12 +1886,12 @@ sw_init:
 lam_loop:
   ; Full [360..830]nm integration (lk in 0..470) with ColorChecker swatches clamped at [380..730]nm endpoints
   %lk = phi i32 [ 0, %sw_init ], [ %lk1, %lam_loop ]
-  %cr = phi double [ 0.0, %sw_init ], [ %cr1, %lam_loop ]
-  %cg = phi double [ 0.0, %sw_init ], [ %cg1, %lam_loop ]
-  %cb = phi double [ 0.0, %sw_init ], [ %cb1, %lam_loop ]
-  %ox = phi double [ 0.0, %sw_init ], [ %ox1, %lam_loop ]
-  %oy = phi double [ 0.0, %sw_init ], [ %oy1, %lam_loop ]
-  %oz = phi double [ 0.0, %sw_init ], [ %oz1, %lam_loop ]
+  %cr = phi float [ 0.0, %sw_init ], [ %cr1, %lam_loop ]
+  %cg = phi float [ 0.0, %sw_init ], [ %cg1, %lam_loop ]
+  %cb = phi float [ 0.0, %sw_init ], [ %cb1, %lam_loop ]
+  %ox = phi float [ 0.0, %sw_init ], [ %ox1, %lam_loop ]
+  %oy = phi float [ 0.0, %sw_init ], [ %oy1, %lam_loop ]
+  %oz = phi float [ 0.0, %sw_init ], [ %oz1, %lam_loop ]
   %lk_lt20 = icmp slt i32 %lk, 20
   %lk_lo = select i1 %lk_lt20, i32 20, i32 %lk
   %lk_gt370 = icmp sgt i32 %lk_lo, 370
@@ -1899,7 +1903,7 @@ lam_loop:
   %si_a = select i1 %seg_is35, i32 34, i32 %seg
   %si_b = add i32 %si_a, 1
   %rem_f = sitofp i32 %rem to float
-  %tf0 = fmul float %rem_f, 0x3FB99999A0000000 ; 0.1
+  %tf0 = fdiv float %rem_f, 10.0
   %tf = select i1 %seg_is35, float 1.0, float %tf0
   %sia64 = zext nneg i32 %si_a to i64
   %sib64 = zext nneg i32 %si_b to i64
@@ -1908,26 +1912,18 @@ lam_loop:
   %swv0 = load float, ptr %swp0, align 4
   %swv1 = load float, ptr %swp1, align 4
   %sw_f = call float @lml_lerpf(float %tf, float %swv0, float %swv1)
-  %sw_d = fpext float %sw_f to double
 
   %lk64 = zext nneg i32 %lk to i64
   %ldi_p = getelementptr [471 x float], ptr %d_ill, i64 0, i64 %lk64
   %ld65_p = getelementptr [471 x float], ptr %d65_ill, i64 0, i64 %lk64
   %ldi_f = load float, ptr %ldi_p, align 4
   %ld65_f = load float, ptr %ld65_p, align 4
-  %ldi_d = fpext float %ldi_f to double
-  %ld65_d = fpext float %ld65_f to double
-  %w_cam = fmul double %sw_d, %ldi_d
-  %w_out = fmul double %sw_d, %ld65_d
 
   %lsl_p = getelementptr inbounds <4 x float>, ptr %slut, i64 %lk64
   %lsl_v = load <4 x float>, ptr %lsl_p, align 16
   %sr_f = extractelement <4 x float> %lsl_v, i32 0
   %sg_f = extractelement <4 x float> %lsl_v, i32 1
   %sb_f = extractelement <4 x float> %lsl_v, i32 2
-  %sr_d = fpext float %sr_f to double
-  %sg_d = fpext float %sg_f to double
-  %sb_d = fpext float %sb_f to double
 
   %lcx_p = getelementptr [471 x float], ptr @g_spec_CIE_X, i64 0, i64 %lk64
   %lcy_p = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %lk64
@@ -1935,253 +1931,154 @@ lam_loop:
   %lcx_f = load float, ptr %lcx_p, align 4
   %lcy_f = load float, ptr %lcy_p, align 4
   %lcz_f = load float, ptr %lcz_p, align 4
-  %lcx_d = fpext float %lcx_f to double
-  %lcy_d = fpext float %lcy_f to double
-  %lcz_d = fpext float %lcz_f to double
 
-  %dcr = fmul double %w_cam, %sr_d
-  %dcg = fmul double %w_cam, %sg_d
-  %dcb = fmul double %w_cam, %sb_d
-  %dox = fmul double %w_out, %lcx_d
-  %doy = fmul double %w_out, %lcy_d
-  %doz = fmul double %w_out, %lcz_d
-  %cr1 = fadd double %cr, %dcr
-  %cg1 = fadd double %cg, %dcg
-  %cb1 = fadd double %cb, %dcb
-  %ox1 = fadd double %ox, %dox
-  %oy1 = fadd double %oy, %doy
-  %oz1 = fadd double %oz, %doz
+  %dcr_r = fmul float %sr_f, %sw_f
+  %dcr = fmul float %dcr_r, %ldi_f
+  %dcg_r = fmul float %sg_f, %sw_f
+  %dcg = fmul float %dcg_r, %ldi_f
+  %dcb_r = fmul float %sb_f, %sw_f
+  %dcb = fmul float %dcb_r, %ldi_f
+  %dox_r = fmul float %lcx_f, %sw_f
+  %dox = fmul float %dox_r, %ld65_f
+  %doy_r = fmul float %lcy_f, %sw_f
+  %doy = fmul float %doy_r, %ld65_f
+  %doz_r = fmul float %lcz_f, %sw_f
+  %doz = fmul float %doz_r, %ld65_f
+  %cr1 = fadd float %cr, %dcr
+  %cg1 = fadd float %cg, %dcg
+  %cb1 = fadd float %cb, %dcb
+  %ox1 = fadd float %ox, %dox
+  %oy1 = fadd float %oy, %doy
+  %oz1 = fadd float %oz, %doz
   %lk1 = add i32 %lk, 1
   %lmore = icmp sle i32 %lk1, 470
   br i1 %lmore, label %lam_loop, label %sw_accum
 
 sw_accum:
-  %a0 = fmul double %cr1, %inv_wg
-  %a1 = fmul double %cg1, %inv_wg
-  %a2 = fmul double %cb1, %inv_wg
-  %b0 = fmul double %ox1, %out_sc
-  %b1 = fmul double %oy1, %out_sc
-  %b2 = fmul double %oz1, %out_sc
+  %a0 = fdiv float %cr1, %wg1
+  %a1 = fdiv float %cg1, %wg1
+  %a2 = fdiv float %cb1, %wg1
+  %b0_n = fdiv float %ox1, %d65y1
+  %b0 = fmul float %b0_n, %ratio
+  %b1_n = fdiv float %oy1, %d65y1
+  %b1 = fmul float %b1_n, %ratio
+  %b2_n = fdiv float %oz1, %d65y1
+  %b2 = fmul float %b2_n, %ratio
 
-  %aa0 = getelementptr double, ptr %ata, i64 0
-  %aa1 = getelementptr double, ptr %ata, i64 1
-  %aa2 = getelementptr double, ptr %ata, i64 2
-  %aa3 = getelementptr double, ptr %ata, i64 3
-  %aa4 = getelementptr double, ptr %ata, i64 4
-  %aa5 = getelementptr double, ptr %ata, i64 5
-  %aa6 = getelementptr double, ptr %ata, i64 6
-  %aa7 = getelementptr double, ptr %ata, i64 7
-  %aa8 = getelementptr double, ptr %ata, i64 8
-  %ab0 = getelementptr double, ptr %atb, i64 0
-  %ab1 = getelementptr double, ptr %atb, i64 1
-  %ab2 = getelementptr double, ptr %atb, i64 2
-  %ab3 = getelementptr double, ptr %atb, i64 3
-  %ab4 = getelementptr double, ptr %atb, i64 4
-  %ab5 = getelementptr double, ptr %atb, i64 5
-  %ab6 = getelementptr double, ptr %atb, i64 6
-  %ab7 = getelementptr double, ptr %atb, i64 7
-  %ab8 = getelementptr double, ptr %atb, i64 8
+  %aa0 = getelementptr float, ptr %ata, i64 0
+  %aa1 = getelementptr float, ptr %ata, i64 1
+  %aa2 = getelementptr float, ptr %ata, i64 2
+  %aa3 = getelementptr float, ptr %ata, i64 3
+  %aa4 = getelementptr float, ptr %ata, i64 4
+  %aa5 = getelementptr float, ptr %ata, i64 5
+  %aa6 = getelementptr float, ptr %ata, i64 6
+  %aa7 = getelementptr float, ptr %ata, i64 7
+  %aa8 = getelementptr float, ptr %ata, i64 8
+  %ab0 = getelementptr float, ptr %atb, i64 0
+  %ab1 = getelementptr float, ptr %atb, i64 1
+  %ab2 = getelementptr float, ptr %atb, i64 2
+  %ab3 = getelementptr float, ptr %atb, i64 3
+  %ab4 = getelementptr float, ptr %atb, i64 4
+  %ab5 = getelementptr float, ptr %atb, i64 5
+  %ab6 = getelementptr float, ptr %atb, i64 6
+  %ab7 = getelementptr float, ptr %atb, i64 7
+  %ab8 = getelementptr float, ptr %atb, i64 8
 
-  %va0 = load double, ptr %aa0, align 8
-  %va1 = load double, ptr %aa1, align 8
-  %va2 = load double, ptr %aa2, align 8
-  %va3 = load double, ptr %aa3, align 8
-  %va4 = load double, ptr %aa4, align 8
-  %va5 = load double, ptr %aa5, align 8
-  %va6 = load double, ptr %aa6, align 8
-  %va7 = load double, ptr %aa7, align 8
-  %va8 = load double, ptr %aa8, align 8
-  %pa00 = fmul double %a0, %a0
-  %pa01 = fmul double %a0, %a1
-  %pa02 = fmul double %a0, %a2
-  %pa11 = fmul double %a1, %a1
-  %pa12 = fmul double %a1, %a2
-  %pa22 = fmul double %a2, %a2
-  %na0 = fadd double %va0, %pa00
-  %na1 = fadd double %va1, %pa01
-  %na2 = fadd double %va2, %pa02
-  %na3 = fadd double %va3, %pa01
-  %na4 = fadd double %va4, %pa11
-  %na5 = fadd double %va5, %pa12
-  %na6 = fadd double %va6, %pa02
-  %na7 = fadd double %va7, %pa12
-  %na8 = fadd double %va8, %pa22
-  store double %na0, ptr %aa0, align 8
-  store double %na1, ptr %aa1, align 8
-  store double %na2, ptr %aa2, align 8
-  store double %na3, ptr %aa3, align 8
-  store double %na4, ptr %aa4, align 8
-  store double %na5, ptr %aa5, align 8
-  store double %na6, ptr %aa6, align 8
-  store double %na7, ptr %aa7, align 8
-  store double %na8, ptr %aa8, align 8
+  %va0 = load float, ptr %aa0, align 4
+  %va1 = load float, ptr %aa1, align 4
+  %va2 = load float, ptr %aa2, align 4
+  %va3 = load float, ptr %aa3, align 4
+  %va4 = load float, ptr %aa4, align 4
+  %va5 = load float, ptr %aa5, align 4
+  %va6 = load float, ptr %aa6, align 4
+  %va7 = load float, ptr %aa7, align 4
+  %va8 = load float, ptr %aa8, align 4
+  %pa00 = fmul float %a0, %a0
+  %pa01 = fmul float %a0, %a1
+  %pa02 = fmul float %a0, %a2
+  %pa11 = fmul float %a1, %a1
+  %pa12 = fmul float %a1, %a2
+  %pa22 = fmul float %a2, %a2
+  %na0 = fadd float %va0, %pa00
+  %na1 = fadd float %va1, %pa01
+  %na2 = fadd float %va2, %pa02
+  %na3 = fadd float %va3, %pa01
+  %na4 = fadd float %va4, %pa11
+  %na5 = fadd float %va5, %pa12
+  %na6 = fadd float %va6, %pa02
+  %na7 = fadd float %va7, %pa12
+  %na8 = fadd float %va8, %pa22
+  store float %na0, ptr %aa0, align 4
+  store float %na1, ptr %aa1, align 4
+  store float %na2, ptr %aa2, align 4
+  store float %na3, ptr %aa3, align 4
+  store float %na4, ptr %aa4, align 4
+  store float %na5, ptr %aa5, align 4
+  store float %na6, ptr %aa6, align 4
+  store float %na7, ptr %aa7, align 4
+  store float %na8, ptr %aa8, align 4
 
-  %vb0 = load double, ptr %ab0, align 8
-  %vb1 = load double, ptr %ab1, align 8
-  %vb2 = load double, ptr %ab2, align 8
-  %vb3 = load double, ptr %ab3, align 8
-  %vb4 = load double, ptr %ab4, align 8
-  %vb5 = load double, ptr %ab5, align 8
-  %vb6 = load double, ptr %ab6, align 8
-  %vb7 = load double, ptr %ab7, align 8
-  %vb8 = load double, ptr %ab8, align 8
-  %pb00 = fmul double %a0, %b0
-  %pb01 = fmul double %a0, %b1
-  %pb02 = fmul double %a0, %b2
-  %pb10 = fmul double %a1, %b0
-  %pb11 = fmul double %a1, %b1
-  %pb12 = fmul double %a1, %b2
-  %pb20 = fmul double %a2, %b0
-  %pb21 = fmul double %a2, %b1
-  %pb22 = fmul double %a2, %b2
-  %nb0 = fadd double %vb0, %pb00
-  %nb1 = fadd double %vb1, %pb01
-  %nb2 = fadd double %vb2, %pb02
-  %nb3 = fadd double %vb3, %pb10
-  %nb4 = fadd double %vb4, %pb11
-  %nb5 = fadd double %vb5, %pb12
-  %nb6 = fadd double %vb6, %pb20
-  %nb7 = fadd double %vb7, %pb21
-  %nb8 = fadd double %vb8, %pb22
-  store double %nb0, ptr %ab0, align 8
-  store double %nb1, ptr %ab1, align 8
-  store double %nb2, ptr %ab2, align 8
-  store double %nb3, ptr %ab3, align 8
-  store double %nb4, ptr %ab4, align 8
-  store double %nb5, ptr %ab5, align 8
-  store double %nb6, ptr %ab6, align 8
-  store double %nb7, ptr %ab7, align 8
-  store double %nb8, ptr %ab8, align 8
+  %vb0 = load float, ptr %ab0, align 4
+  %vb1 = load float, ptr %ab1, align 4
+  %vb2 = load float, ptr %ab2, align 4
+  %vb3 = load float, ptr %ab3, align 4
+  %vb4 = load float, ptr %ab4, align 4
+  %vb5 = load float, ptr %ab5, align 4
+  %vb6 = load float, ptr %ab6, align 4
+  %vb7 = load float, ptr %ab7, align 4
+  %vb8 = load float, ptr %ab8, align 4
+  %pb00 = fmul float %a0, %b0
+  %pb01 = fmul float %a0, %b1
+  %pb02 = fmul float %a0, %b2
+  %pb10 = fmul float %a1, %b0
+  %pb11 = fmul float %a1, %b1
+  %pb12 = fmul float %a1, %b2
+  %pb20 = fmul float %a2, %b0
+  %pb21 = fmul float %a2, %b1
+  %pb22 = fmul float %a2, %b2
+  %nb0 = fadd float %vb0, %pb00
+  %nb1 = fadd float %vb1, %pb01
+  %nb2 = fadd float %vb2, %pb02
+  %nb3 = fadd float %vb3, %pb10
+  %nb4 = fadd float %vb4, %pb11
+  %nb5 = fadd float %vb5, %pb12
+  %nb6 = fadd float %vb6, %pb20
+  %nb7 = fadd float %vb7, %pb21
+  %nb8 = fadd float %vb8, %pb22
+  store float %nb0, ptr %ab0, align 4
+  store float %nb1, ptr %ab1, align 4
+  store float %nb2, ptr %ab2, align 4
+  store float %nb3, ptr %ab3, align 4
+  store float %nb4, ptr %ab4, align 4
+  store float %nb5, ptr %ab5, align 4
+  store float %nb6, ptr %ab6, align 4
+  store float %nb7, ptr %ab7, align 4
+  store float %nb8, ptr %ab8, align 4
 
   %s1 = add i32 %s, 1
   br label %sw_loop
 
 solve:
-  %m00 = load double, ptr %ata, align 8
-  %m01p = getelementptr double, ptr %ata, i64 1
-  %m02p = getelementptr double, ptr %ata, i64 2
-  %m10p = getelementptr double, ptr %ata, i64 3
-  %m11p = getelementptr double, ptr %ata, i64 4
-  %m12p = getelementptr double, ptr %ata, i64 5
-  %m20p = getelementptr double, ptr %ata, i64 6
-  %m21p = getelementptr double, ptr %ata, i64 7
-  %m22p = getelementptr double, ptr %ata, i64 8
-  %m01 = load double, ptr %m01p, align 8
-  %m02 = load double, ptr %m02p, align 8
-  %m10 = load double, ptr %m10p, align 8
-  %m11 = load double, ptr %m11p, align 8
-  %m12 = load double, ptr %m12p, align 8
-  %m20 = load double, ptr %m20p, align 8
-  %m21 = load double, ptr %m21p, align 8
-  %m22 = load double, ptr %m22p, align 8
-
-  ; Cofactors of AtA
-  %c00a = fmul double %m11, %m22
-  %c00b = fmul double %m12, %m21
-  %c00 = fsub double %c00a, %c00b
-  %c01a = fmul double %m02, %m21
-  %c01b = fmul double %m01, %m22
-  %c01 = fsub double %c01a, %c01b
-  %c02a = fmul double %m01, %m12
-  %c02b = fmul double %m02, %m11
-  %c02 = fsub double %c02a, %c02b
-
-  %c10a = fmul double %m12, %m20
-  %c10b = fmul double %m10, %m22
-  %c10 = fsub double %c10a, %c10b
-  %c11a = fmul double %m00, %m22
-  %c11b = fmul double %m02, %m20
-  %c11 = fsub double %c11a, %c11b
-  %c12a = fmul double %m02, %m10
-  %c12b = fmul double %m00, %m12
-  %c12 = fsub double %c12a, %c12b
-
-  %c20a = fmul double %m10, %m21
-  %c20b = fmul double %m11, %m20
-  %c20 = fsub double %c20a, %c20b
-  %c21a = fmul double %m01, %m20
-  %c21b = fmul double %m00, %m21
-  %c21 = fsub double %c21a, %c21b
-  %c22a = fmul double %m00, %m11
-  %c22b = fmul double %m01, %m10
-  %c22 = fsub double %c22a, %c22b
-
-  %dt0 = fmul double %m00, %c00
-  %dt1 = fmul double %m01, %c10
-  %dt2 = fmul double %m02, %c20
-  %dt01 = fadd double %dt0, %dt1
-  %det = fadd double %dt01, %dt2
-  %det_ok = fcmp one double %det, 0.0
-  br i1 %det_ok, label %finish_solve, label %fail
-
-finish_solve:
-  %idet = fdiv double 1.0, %det
-  %i00 = fmul double %c00, %idet
-  %i01 = fmul double %c01, %idet
-  %i02 = fmul double %c02, %idet
-  %i10 = fmul double %c10, %idet
-  %i11 = fmul double %c11, %idet
-  %i12 = fmul double %c12, %idet
-  %i20 = fmul double %c20, %idet
-  %i21 = fmul double %c21, %idet
-  %i22 = fmul double %c22, %idet
-  %ip0 = getelementptr double, ptr %atai, i64 0
-  %ip1 = getelementptr double, ptr %atai, i64 1
-  %ip2 = getelementptr double, ptr %atai, i64 2
-  %ip3 = getelementptr double, ptr %atai, i64 3
-  %ip4 = getelementptr double, ptr %atai, i64 4
-  %ip5 = getelementptr double, ptr %atai, i64 5
-  %ip6 = getelementptr double, ptr %atai, i64 6
-  %ip7 = getelementptr double, ptr %atai, i64 7
-  %ip8 = getelementptr double, ptr %atai, i64 8
-  store double %i00, ptr %ip0, align 8
-  store double %i01, ptr %ip1, align 8
-  store double %i02, ptr %ip2, align 8
-  store double %i10, ptr %ip3, align 8
-  store double %i11, ptr %ip4, align 8
-  store double %i12, ptr %ip5, align 8
-  store double %i20, ptr %ip6, align 8
-  store double %i21, ptr %ip7, align 8
-  store double %i22, ptr %ip8, align 8
-  ; XYZFromSensorRGB = Transpose(AtAi * AtB) => out[r][c] = sum_q AtAi[c][q] * AtB[q][r]
-  br label %out_r
-out_r:
-  %rr = phi i64 [ 0, %finish_solve ], [ %rr1, %out_r_next ]
-  %rdone = icmp uge i64 %rr, 3
-  br i1 %rdone, label %ret_ok, label %out_c
-out_c:
-  %cc = phi i64 [ 0, %out_r ], [ %cc1, %out_c ]
-  %c3 = mul i64 %cc, 3
-  %q0p = getelementptr double, ptr %atai, i64 %c3
-  %q1p = getelementptr double, ptr %q0p, i64 1
-  %q2p = getelementptr double, ptr %q0p, i64 2
-  %a_0 = load double, ptr %q0p, align 8
-  %a_1 = load double, ptr %q1p, align 8
-  %a_2 = load double, ptr %q2p, align 8
-  %b0p = getelementptr double, ptr %atb, i64 %rr
-  %b1o = add i64 %rr, 3
-  %b2o = add i64 %rr, 6
-  %b1p = getelementptr double, ptr %atb, i64 %b1o
-  %b2p = getelementptr double, ptr %atb, i64 %b2o
-  %b_0 = load double, ptr %b0p, align 8
-  %b_1 = load double, ptr %b1p, align 8
-  %b_2 = load double, ptr %b2p, align 8
-  %t0d = fmul double %a_0, %b_0
-  %t1d = fmul double %a_1, %b_1
-  %t2d = fmul double %a_2, %b_2
-  %ts0 = fadd double %t0d, %t1d
-  %ts = fadd double %ts0, %t2d
-  %ts_f = fptrunc double %ts to float
-  %r3 = mul i64 %rr, 3
-  %oidx = add i64 %r3, %cc
-  %op = getelementptr float, ptr %out_xyz_from_sensor, i64 %oidx
-  store float %ts_f, ptr %op, align 4
-  %cc1 = add i64 %cc, 1
-  %cmore = icmp ult i64 %cc1, 3
-  br i1 %cmore, label %out_c, label %out_r_next
-out_r_next:
-  %rr1 = add i64 %rr, 1
-  br label %out_r
+  ; LinearLeastSquares<3>: transpose(Inverse(AtA) * AtB).
+  %inv = call i32 @pbrt_mat3_invert(ptr %ata, ptr %atai)
+  %success = icmp ne i32 %inv, 0
+  br i1 %success, label %mul, label %fail
+mul:
+  call void @pbrt_mat3_mul(ptr %atai, ptr %atb, ptr %mt)
+  br label %transpose
+transpose:
+  %n = phi i64 [ 0, %mul ], [ %next, %transpose ]
+  %row = udiv i64 %n, 3
+  %col = urem i64 %n, 3
+  %off = mul i64 %col, 3
+  %src = add i64 %off, %row
+  %ip = getelementptr float, ptr %mt, i64 %src
+  %v = load float, ptr %ip, align 4
+  %op = getelementptr float, ptr %out_xyz_from_sensor, i64 %n
+  store float %v, ptr %op, align 4
+  %next = add i64 %n, 1
+  %more = icmp ult i64 %next, 9
+  br i1 %more, label %transpose, label %ret_ok
 ret_ok:
   ret i32 1
 fail:

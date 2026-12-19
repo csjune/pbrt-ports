@@ -22,7 +22,6 @@ declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare <3 x float> @llvm.fmuladd.v3f32(<3 x float>, <3 x float>, <3 x float>)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare double @lml_exp(double) memory(none)
 declare float @lml_powf(float, float) memory(none)
 declare float @lml_coshf(float) memory(none)
 declare float @lml_logf(float) memory(none)
@@ -600,60 +599,90 @@ entry:
 ; Blackbody & PiecewiseLinear / DenselySampled Spectra
 ; ============================================================================
 
-; Exact Planck Blackbody radiance in double precision matching pbrt-v4
-define dso_local float @pbrt_blackbody(float %lambda_nm, float %T_f) nounwind memory(none) {
+declare float @llvm.fma.f32(float, float, float)
+
+; pbrt-v4 util/math.h: the same cubic and binary32 exponent cutoff, not
+; the differently approximated general-purpose lml_fast_expf.
+define dso_local float @pbrt_fast_exp(float %x) nounwind memory(none) alwaysinline {
 entry:
-  %bad_t = fcmp ule float %T_f, 0.0
-  %bad_l = fcmp ule float %lambda_nm, 0.0
-  %bad = or i1 %bad_t, %bad_l
-  br i1 %bad, label %ret0, label %compute
-ret0:
-  ret float 0.0
-compute:
-  %T = fpext float %T_f to double
-  %lam_nm = fpext float %lambda_nm to double
-  %l = fmul double %lam_nm, 1.0e-9
-  %l2 = fmul double %l, %l
-  %l4 = fmul double %l2, %l2
-  %l5 = fmul double %l4, %l
-  ; h*c / (l * k_b * T) = 0.014387768775039337 / (l * T)
-  ; Exact pbrt-v4 constants: c=299792458, h=6.62606957e-34, kb=1.3806488e-23
-  %hc = fmul double 6.62606957e-34, 299792458.0
-  %lkb = fmul double %l, 1.3806488e-23
-  %lkbT = fmul double %lkb, %T
-  %arg = fdiv double %hc, %lkbT
-  %ex = call double @lml_exp(double %arg)
-  %exm1 = fsub double %ex, 1.0
-  %num = fmul double 2.0, %hc
-  %num2 = fmul double %num, 299792458.0
-  %den = fmul double %l5, %exm1
-  %bad_d = fcmp ule double %den, 0.0
-  br i1 %bad_d, label %ret0, label %div_ok
-div_ok:
-  %Le = fdiv double %num2, %den
-  %res = fptrunc double %Le to float
+  %xp = fmul float %x, 0x3FF7154760000000
+  %normal = fcmp oge float %xp, -127.0
+  br i1 %normal, label %high, label %low
+low:
+  %nan = fcmp uno float %x, %x
+  %zero = select i1 %nan, float %x, float 0.0
+  ret float %zero
+high:
+  %over = fcmp oge float %xp, 128.0
+  br i1 %over, label %inf, label %eval
+inf:
+  ret float 0x7FF0000000000000
+eval:
+  %floor = call float @llvm.floor.f32(float %xp)
+  %i = fptosi float %floor to i32
+  %f = fsub float %xp, %floor
+  %q2 = call float @llvm.fma.f32(float %f, float 0x3FB4015920000000, float 0x3FCCF34160000000)
+  %q1 = call float @llvm.fma.f32(float %f, float %q2, float 0x3FE6420080000000)
+  %p = call float @llvm.fma.f32(float %f, float %q1, float 1.0)
+  %bits = bitcast float %p to i32
+  %bias = lshr i32 %bits, 23
+  %e = add i32 %bias, %i
+  %small = icmp sle i32 %e, 0
+  %big = icmp sge i32 %e, 255
+  %exp = shl i32 %e, 23
+  %mantissa = and i32 %bits, 8388607
+  %raw = or i32 %mantissa, %exp
+  %v = bitcast i32 %raw to float
+  %hi = select i1 %big, float 0x7FF0000000000000, float %v
+  %res = select i1 %small, float 0.0, float %hi
   ret float %res
 }
 
-define dso_local float @pbrt_blackbody_normalized(float %lambda_nm, float %T_f) nounwind memory(none) {
+define dso_local float @pbrt_blackbody(float %lambda_nm, float %T) nounwind memory(none) {
 entry:
-  %bad_t = fcmp ule float %T_f, 0.0
+  %bad_t = fcmp ule float %T, 0.0
   %bad_l = fcmp ule float %lambda_nm, 0.0
   %bad = or i1 %bad_t, %bad_l
   br i1 %bad, label %ret0, label %compute
 ret0:
   ret float 0.0
 compute:
-  %T = fpext float %T_f to double
-  %lmax_m = fdiv double 2.8977721e-3, %T
-  %lmax_nm = fmul double %lmax_m, 1.0e9
-  %lmax_f = fptrunc double %lmax_nm to float
-  %peak = call float @pbrt_blackbody(float %lmax_f, float %T_f)
+  %l = fmul float %lambda_nm, 0x3E112E0BE0000000
+  %l2 = fmul float %l, %l
+  %l4 = fmul float %l2, %l2
+  %l5 = fmul float %l4, %l
+  %hc = fmul float 0x390B860BC0000000, 0x41B1DE7840000000
+  %lkb = fmul float %l, 0x3B30B0E6A0000000
+  %lkbT = fmul float %lkb, %T
+  %arg = fdiv float %hc, %lkbT
+  %ex = call float @pbrt_fast_exp(float %arg)
+  %exm1 = fsub float %ex, 1.0
+  %den = fmul float %l5, %exm1
+  %bad_d = fcmp ule float %den, 0.0
+  br i1 %bad_d, label %ret0, label %div_ok
+div_ok:
+  %num = fmul float 2.0, %hc
+  %num2 = fmul float %num, 0x41B1DE7840000000
+  %Le = fdiv float %num2, %den
+  ret float %Le
+}
+
+define dso_local float @pbrt_blackbody_normalized(float %lambda_nm, float %T) nounwind memory(none) {
+entry:
+  %bad = fcmp ule float %T, 0.0
+  br i1 %bad, label %ret0, label %compute
+ret0:
+  ret float 0.0
+compute:
+  %lmax_m = fdiv float 0x3F67BD1180000000, %T
+  %lmax_nm = fmul float %lmax_m, 1000000000.0
+  %peak = call float @pbrt_blackbody(float %lmax_nm, float %T)
   %bad_p = fcmp ule float %peak, 0.0
   br i1 %bad_p, label %ret0, label %div_p
 div_p:
-  %val = call float @pbrt_blackbody(float %lambda_nm, float %T_f)
-  %res = fdiv float %val, %peak
+  %scale = fdiv float 1.0, %peak
+  %val = call float @pbrt_blackbody(float %lambda_nm, float %T)
+  %res = fmul float %val, %scale
   ret float %res
 }
 

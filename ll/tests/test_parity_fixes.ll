@@ -1362,6 +1362,146 @@ declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
 @fp_mesh = private unnamed_addr constant [246 x i8] c"ply\0Aformat ascii 1.0\0Aelement vertex 7\0Aproperty float x\0Aproperty float y\0Aproperty float z\0Aelement face 2\0Aproperty list uchar int vertex_indices\0Aproperty int face_indices\0Aend_header\0A0 0 0\0A1 0 0\0A1 1 1\0A0 1 0\0A2 0 0\0A3 0 0\0A2 1 0\0A4 0 1 2 3 42\0A3 4 5 6 9\0A\00", align 1
 @fp_scene = private unnamed_addr constant [617 x i8] c"Film \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAreaLightSource \22diffuse\22 \22rgb L\22 [1 1 1]\0AAttributeBegin\0ATranslate 4 0 0\0AShape \22plymesh\22 \22string filename\22 \22pbrt-fp-mixed.ply\22\0AAttributeEnd\0AAttributeBegin\0ATranslate 10 0 0\0AShape \22sphere\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 14 0 0\0AScale 2 3 1\0AShape \22disk\22 \22float radius\22 1\0AAttributeEnd\0AAttributeBegin\0ATranslate 20 0 0\0AShape \22cylinder\22 \22float radius\22 1 \22float zmin\22 -1 \22float zmax\22 1\0AAttributeEnd\0ATranslate 24 0 0\0AShape \22bilinearmesh\22 \22point3 P\22 [0 0 0  1 0 0  0 1 0  1 1 1]\0A\00", align 1
 
+declare float @pbrt_fresnel_moment1(float) memory(none)
+declare float @pbrt_fresnel_moment2(float) memory(none)
+declare float @pbrt_fast_exp(float) memory(none)
+declare float @pbrt_blackbody(float, float) memory(none)
+declare float @pbrt_beam_diffusion_ms(float, float, float, float, float)
+declare float @pbrt_beam_diffusion_ss(float, float, float, float, float)
+declare i32 @pbrt_blp_intersect_hot(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
+declare i32 @pbrt_pc2d_init(ptr, ptr, i32, i32)
+declare void @pbrt_pc2d_free(ptr)
+declare %struct.Vec2f @pbrt_pc2d_sample(ptr, %struct.Vec2f, ptr)
+declare float @pbrt_pc2d_pdf(ptr, %struct.Vec2f)
+
+@fp_beam = private unnamed_addr constant [31 x i8] c"parity/v4_planck_and_diffusion\00"
+@fp_roots = private unnamed_addr constant [29 x i8] c"parity/v4_sorted_patch_roots\00"
+@fp_cdf2 = private unnamed_addr constant [26 x i8] c"parity/v4_conditional_cdf\00"
+
+; Reference values from v4 (Float = float), not a second port. Allow
+; small differences in logf and Fresnel in the two 100-sample integrals.
+define internal void @test_v4_beam() nounwind {
+entry:
+  %exp = call float @pbrt_fast_exp(float 1.0)
+  %bb0 = call float @pbrt_blackbody(float 550.0, float 2700.0)
+  %bb1 = call float @pbrt_blackbody(float 550.0, float 6500.0)
+  %eb = bitcast float %exp to i32
+  %b0 = bitcast float %bb0 to i32
+  %b1 = bitcast float %bb1 to i32
+  %x = icmp eq i32 %eb, 1076753541
+  %y = icmp eq i32 %b0, 1376296082
+  %z = icmp eq i32 %b1, 1444718355
+  %xy = and i1 %x, %y
+  %xyz = and i1 %xy, %z
+  %ms = call float @pbrt_beam_diffusion_ms(float 0.75, float 0.25, float 0.0, float 1.5, float 0.5)
+  %ss = call float @pbrt_beam_diffusion_ss(float 0.75, float 0.25, float 0.0, float 1.5, float 0.5)
+  %m = call i1 @approx_f(float %ms, float 0x3F8B29DC20000000, float 0x3E9421F600000000)
+  %s = call i1 @approx_f(float %ss, float 0x3F783E3AC0000000, float 0x3E7AD7F2A0000000)
+  %both = and i1 %m, %s
+  %fm1 = call float @pbrt_fresnel_moment1(float 0x3FE99999A0000000)
+  %fm2 = call float @pbrt_fresnel_moment2(float 1.5)
+  %fm1_ok = fcmp oeq float %fm1, 0x3F9B16E120000000
+  %fm2_ok = fcmp oeq float %fm2, 0x3FC3BC96A0000000
+  %moments = and i1 %fm1_ok, %fm2_ok
+  %beam = and i1 %moments, %both
+  %all = and i1 %xyz, %beam
+  %ok = zext i1 %all to i32
+  call void @lml_test_record(ptr @fp_beam, i32 %ok)
+  ret void
+}
+
+; P(u,v) = (u,v,u*v). On y = 1-x, z = 3/16 we have u = 1/4 or
+; 3/4. Trace in decreasing u so the larger root must be returned first.
+@fp_saddle = private constant [16 x float] [
+  float 0.0, float 0.0, float 0.0, float 1.0, float 0.0, float 0.0,
+  float 0.0, float 1.0, float 0.0, float 1.0, float 1.0, float 1.0,
+  float 0.0, float 0.0, float 0.0, float 0.0 ]
+
+define internal void @test_v4_roots() nounwind {
+entry:
+  %t = alloca [2 x float], align 4
+  %u = alloca [2 x float], align 4
+  %v = alloca [2 x float], align 4
+  %ro = insertvalue %struct.Vec3f {float 1.0, float 0.0, float 0.0}, float 0.1875, 2
+  %rd = insertvalue %struct.Vec3f {float -1.0, float 0.0, float 0.0}, float 1.0, 1
+  %n = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float 1.0, ptr %t, ptr %u, ptr %v)
+  %two = icmp eq i32 %n, 2
+  br i1 %two, label %check, label %done
+check:
+  %ts = load <2 x float>, ptr %t, align 4
+  %us = load <2 x float>, ptr %u, align 4
+  %vs = load <2 x float>, ptr %v, align 4
+  %ordered = fcmp oeq <2 x float> %ts, <float 0.25, float 0.75>
+  %reverse = fcmp oeq <2 x float> %us, <float 0.75, float 0.25>
+  %same = fcmp oeq <2 x float> %vs, %ts
+  %a = and <2 x i1> %ordered, %reverse
+  %b = and <2 x i1> %a, %same
+  %b0 = extractelement <2 x i1> %b, i32 0
+  %b1 = extractelement <2 x i1> %b, i32 1
+  %sorted = and i1 %b0, %b1
+  %m = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.75, ptr %t, ptr %u, ptr %v)
+  %one = icmp eq i32 %m, 1
+  %k = call i32 @pbrt_blp_intersect_hot(ptr @fp_saddle, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.25, ptr %t, ptr %u, ptr %v)
+  %none = icmp eq i32 %k, 0
+  %limits = and i1 %one, %none
+  %pass = and i1 %limits, %sorted
+  br label %done
+done:
+  %ok = phi i1 [ false, %entry ], [ %pass, %check ]
+  %ret = zext i1 %ok to i32
+  call void @lml_test_record(ptr @fp_roots, i32 %ret)
+  ret void
+}
+
+; Four equiprobable strata per axis, repeated eight times. Both rows
+; integrate to 2, with conditionals (1/4,3/4) and (1,0), respectively.
+@fp_weights = private constant [4 x float] [float 1.0, float 3.0, float 4.0, float 0.0]
+%struct.PiecewiseConstant2D = type { i32, i32, float, float, ptr, ptr, ptr, float, i32, ptr, ptr, ptr, float }
+
+define internal void @test_v4_cdf() nounwind {
+entry:
+  %pc = alloca %struct.PiecewiseConstant2D, align 8
+  %pdf = alloca float, align 4
+  %init = call i32 @pbrt_pc2d_init(ptr %pc, ptr @fp_weights, i32 2, i32 2)
+  %ready = icmp ne i32 %init, 0
+  br i1 %ready, label %loop, label %done
+loop:
+  %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
+  %ok = phi i1 [ true, %entry ], [ %still, %loop ]
+  %ix = and i32 %i, 31
+  %iy = lshr i32 %i, 5
+  %fx = uitofp i32 %ix to float
+  %fy = uitofp i32 %iy to float
+  %xx = fadd float %fx, 0.5
+  %yy = fadd float %fy, 0.5
+  %x = fmul float %xx, 0.03125
+  %y = fmul float %yy, 0.03125
+  %q = insertvalue %struct.Vec2f poison, float %x, 0
+  %uv = insertvalue %struct.Vec2f %q, float %y, 1
+  %p = call %struct.Vec2f @pbrt_pc2d_sample(ptr %pc, %struct.Vec2f %uv, ptr %pdf)
+  %s = load float, ptr %pdf, align 4
+  %e = call float @pbrt_pc2d_pdf(ptr %pc, %struct.Vec2f %p)
+  %row0 = icmp ult i32 %iy, 16
+  %left = icmp ult i32 %ix, 8
+  %w0 = select i1 %left, float 0.5, float 1.5
+  %want = select i1 %row0, float %w0, float 2.0
+  %same = fcmp oeq float %s, %e
+  %dist = fcmp oeq float %s, %want
+  %valid = and i1 %same, %dist
+  %still = and i1 %ok, %valid
+  %inc = add i32 %i, 1
+  %next = icmp ult i32 %inc, 1024
+  br i1 %next, label %loop, label %free
+free:
+  call void @pbrt_pc2d_free(ptr %pc)
+  br label %done
+done:
+  %pass = phi i1 [ false, %entry ], [ %still, %free ]
+  %ret = zext i1 %pass to i32
+  call void @lml_test_record(ptr @fp_cdf2, i32 %ret)
+  ret void
+}
+
 define internal void @test_fp_math() nounwind {
 entry:
   ; OneMinusEpsilon leaves a 2^-24 survival probability.
@@ -2082,6 +2222,9 @@ entry:
   call void @test_fix10_tri_n_bump_tan()
   call void @test_fix11_halton_dp_and_filtersamp()
   call void @test_fp_math()
+  call void @test_v4_beam()
+  call void @test_v4_roots()
+  call void @test_v4_cdf()
   call void @test_fp_env()
   %raw_env = call i1 @check_aces_env(i32 2)
   %packed_env = call i1 @check_aces_env(i32 64)

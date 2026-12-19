@@ -246,7 +246,6 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
@@ -266,7 +265,7 @@ declare %struct.Bounds3f @pbrt_shape_bounds(ptr)
 declare i32 @pbrt_shape_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_shape_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare void @pbrt_blp_pack_hot(ptr, i32, i32, ptr)
-declare i32 @pbrt_blp_intersect_hot(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Frame, float, float, ptr, ptr, ptr)
+declare i32 @pbrt_blp_intersect_hot(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
 declare void @pbrt_bilinear_fill_si(ptr, i32, %struct.Vec3f, float, float, float, ptr)
 declare ptr @pbrt_curve_resolve(ptr, i64, ptr)
 declare %struct.Bounds3f @pbrt_curve_bounds(ptr)
@@ -8128,42 +8127,6 @@ do_blp_leaf:
   %f7_b = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
   %shapes_b = load ptr, ptr %f7_b, align 8
   %has_tex_b = icmp ne ptr %textures_b, null
-  ; Lazy ray-len + unit dir prep (shared with HotCurve, computed at most ONCE per ray!)
-  %hs_rlp_b = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 13
-  %hs_irlp_b = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 14
-  %hs_dirp_b = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 15
-  %rl_cur_b = load float, ptr %hs_rlp_b, align 4
-  %need_bp = fcmp oeq float %rl_cur_b, 0.0
-  br i1 %need_bp, label %init_bp, label %load_bp
-
-init_bp:
-  %dx_b = extractvalue %struct.Vec3f %rd, 0
-  %dy_b = extractvalue %struct.Vec3f %rd, 1
-  %dz_b = extractvalue %struct.Vec3f %rd, 2
-  %rl0_b = fmul float %dx_b, %dx_b
-  %rl1_b = call float @llvm.fmuladd.f32(float %dy_b, float %dy_b, float %rl0_b)
-  %rl2_b = call float @llvm.fmuladd.f32(float %dz_b, float %dz_b, float %rl1_b)
-  %rl_init_b = call float @llvm.sqrt.f32(float %rl2_b)
-  %irl_init_b = fdiv float 1.0, %rl_init_b
-  %bdx = fmul float %dx_b, %irl_init_b
-  %bdy = fmul float %dy_b, %irl_init_b
-  %bdz = fmul float %dz_b, %irl_init_b
-  %bd0 = insertvalue %struct.Vec3f undef, float %bdx, 0
-  %bd1 = insertvalue %struct.Vec3f %bd0, float %bdy, 1
-  %bdir_init = insertvalue %struct.Vec3f %bd1, float %bdz, 2
-  store float %rl_init_b, ptr %hs_rlp_b, align 4
-  store float %irl_init_b, ptr %hs_irlp_b, align 4
-  store %struct.Vec3f %bdir_init, ptr %hs_dirp_b, align 4
-  br label %blp_start
-
-load_bp:
-  %bdir_ld = load %struct.Vec3f, ptr %hs_dirp_b, align 4
-  br label %blp_start
-
-blp_start:
-  %b_rl = phi float [ %rl_init_b, %init_bp ], [ %rl_cur_b, %load_bp ]
-  %bdir = phi %struct.Vec3f [ %bdir_init, %init_bp ], [ %bdir_ld, %load_bp ]
-  %fr_b = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %bdir)
   %n_blp = sub i32 %cur_meta, 40960
   %blp_end = add i32 %cur_idx, %n_blp
   %blp_last = sub i32 %blp_end, 1
@@ -8176,7 +8139,7 @@ blp_start:
   br label %blp_loop
 
 blp_loop:
-  %bi = phi i32 [ %cur_idx, %blp_start ], [ %bi1, %blp_next ]
+  %bi = phi i32 [ %cur_idx, %do_blp_leaf ], [ %bi1, %blp_next ]
   %bi1 = add i32 %bi, 1
   %bpf_lt = icmp slt i32 %bi1, %blp_last
   %bpf_i = select i1 %bpf_lt, i32 %bi1, i32 %blp_last
@@ -8187,7 +8150,7 @@ blp_loop:
   %bi64 = sext i32 %bi to i64
   %hbp = getelementptr %struct.HotBLP, ptr %hot_blps, i64 %bi64
   %btm = load float, ptr %hs_tmp_b, align 4
-  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr_b, float %b_rl, float %btm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %btm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %got_bh = icmp sgt i32 %nh_b, 0
   br i1 %got_bh, label %blp_chk_alpha, label %blp_next
 
@@ -8445,47 +8408,12 @@ g_sh_blp_chk:
 
 g_sh_blp_alpha:
   call void @pbrt_blp_pack_hot(ptr %gshp, i32 %gtid, i32 1, ptr %tmp_hbp)
-  %gb_rlp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 13
-  %gb_irlp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 14
-  %gb_dirp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 15
-  %gbrl0 = load float, ptr %gb_rlp, align 4
-  %gb_need = fcmp oeq float %gbrl0, 0.0
-  br i1 %gb_need, label %gb_init, label %gb_load
-
-gb_init:
-  %gdx_b = extractvalue %struct.Vec3f %rd, 0
-  %gdy_b = extractvalue %struct.Vec3f %rd, 1
-  %gdz_b = extractvalue %struct.Vec3f %rd, 2
-  %gbr0 = fmul float %gdx_b, %gdx_b
-  %gbr1 = call float @llvm.fmuladd.f32(float %gdy_b, float %gdy_b, float %gbr0)
-  %gbr2 = call float @llvm.fmuladd.f32(float %gdz_b, float %gdz_b, float %gbr1)
-  %gbrl_i = call float @llvm.sqrt.f32(float %gbr2)
-  %gbirl_i = fdiv float 1.0, %gbrl_i
-  %gbdx = fmul float %gdx_b, %gbirl_i
-  %gbdy = fmul float %gdy_b, %gbirl_i
-  %gbdz = fmul float %gdz_b, %gbirl_i
-  %gbd0 = insertvalue %struct.Vec3f undef, float %gbdx, 0
-  %gbd1 = insertvalue %struct.Vec3f %gbd0, float %gbdy, 1
-  %gbdir_i = insertvalue %struct.Vec3f %gbd1, float %gbdz, 2
-  store float %gbrl_i, ptr %gb_rlp, align 4
-  store float %gbirl_i, ptr %gb_irlp, align 4
-  store %struct.Vec3f %gbdir_i, ptr %gb_dirp, align 4
-  br label %gb_run
-
-gb_load:
-  %gbdir_l = load %struct.Vec3f, ptr %gb_dirp, align 4
-  br label %gb_run
-
-gb_run:
-  %gb_rl = phi float [ %gbrl_i, %gb_init ], [ %gbrl0, %gb_load ]
-  %gb_dir = phi %struct.Vec3f [ %gbdir_i, %gb_init ], [ %gbdir_l, %gb_load ]
-  %gb_fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %gb_dir)
-  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %gb_fr, float %gb_rl, float %gtm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %gb_got = icmp sgt i32 %gb_nh, 0
   br i1 %gb_got, label %gb_aloop, label %gen_next
 
 gb_aloop:
-  %gbk = phi i32 [ 0, %gb_run ], [ %gbk1, %gb_anext ]
+  %gbk = phi i32 [ 0, %g_sh_blp_alpha ], [ %gbk1, %gb_anext ]
   %gbk64 = sext i32 %gbk to i64
   %gbtp = getelementptr [2 x float], ptr %tmp_t2, i64 0, i64 %gbk64
   %gbup = getelementptr [2 x float], ptr %tmp_u2, i64 0, i64 %gbk64
@@ -8645,48 +8573,13 @@ do_blp_leaf:
   %f7_b = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 7
   %shapes_b = load ptr, ptr %f7_b, align 8
   %has_tex_b = icmp ne ptr %textures_b, null
-  %cp_rlp_b = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 0
-  %cp_irlp_b = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 1
-  %cp_dirp_b = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 2
-  %rl_cur_b = load float, ptr %cp_rlp_b, align 4
-  %need_bp = fcmp oeq float %rl_cur_b, 0.0
-  br i1 %need_bp, label %init_bp, label %load_bp
-
-init_bp:
-  %dx_b = extractvalue %struct.Vec3f %rd, 0
-  %dy_b = extractvalue %struct.Vec3f %rd, 1
-  %dz_b = extractvalue %struct.Vec3f %rd, 2
-  %rl0_b = fmul float %dx_b, %dx_b
-  %rl1_b = call float @llvm.fmuladd.f32(float %dy_b, float %dy_b, float %rl0_b)
-  %rl2_b = call float @llvm.fmuladd.f32(float %dz_b, float %dz_b, float %rl1_b)
-  %rl_init_b = call float @llvm.sqrt.f32(float %rl2_b)
-  %irl_init_b = fdiv float 1.0, %rl_init_b
-  %bdx = fmul float %dx_b, %irl_init_b
-  %bdy = fmul float %dy_b, %irl_init_b
-  %bdz = fmul float %dz_b, %irl_init_b
-  %bd0 = insertvalue %struct.Vec3f undef, float %bdx, 0
-  %bd1 = insertvalue %struct.Vec3f %bd0, float %bdy, 1
-  %bdir_init = insertvalue %struct.Vec3f %bd1, float %bdz, 2
-  store float %rl_init_b, ptr %cp_rlp_b, align 4
-  store float %irl_init_b, ptr %cp_irlp_b, align 4
-  store %struct.Vec3f %bdir_init, ptr %cp_dirp_b, align 4
-  br label %blp_start
-
-load_bp:
-  %bdir_ld = load %struct.Vec3f, ptr %cp_dirp_b, align 4
-  br label %blp_start
-
-blp_start:
-  %b_rl = phi float [ %rl_init_b, %init_bp ], [ %rl_cur_b, %load_bp ]
-  %bdir = phi %struct.Vec3f [ %bdir_init, %init_bp ], [ %bdir_ld, %load_bp ]
-  %fr_b = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %bdir)
   %n_blp = sub i32 %cur_meta, 40960
   %blp_end = add i32 %cur_idx, %n_blp
   %blp_last = sub i32 %blp_end, 1
   br label %blp_loop
 
 blp_loop:
-  %bi = phi i32 [ %cur_idx, %blp_start ], [ %bi1, %blp_cont ]
+  %bi = phi i32 [ %cur_idx, %do_blp_leaf ], [ %bi1, %blp_cont ]
   %bi1 = add i32 %bi, 1
   %bpf_lt = icmp slt i32 %bi1, %blp_last
   %bpf_i = select i1 %bpf_lt, i32 %bi1, i32 %blp_last
@@ -8696,7 +8589,7 @@ blp_loop:
 
   %bi64 = sext i32 %bi to i64
   %hbp = getelementptr %struct.HotBLP, ptr %hot_blps, i64 %bi64
-  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %fr_b, float %b_rl, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %nh_b = call i32 @pbrt_blp_intersect_hot(ptr %hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %got_bh = icmp sgt i32 %nh_b, 0
   br i1 %got_bh, label %blp_chk_alpha, label %blp_cont
 
@@ -8876,47 +8769,12 @@ g_sh_blp_chk:
 
 g_sh_blp_alpha:
   call void @pbrt_blp_pack_hot(ptr %gshp, i32 %gtid, i32 1, ptr %tmp_hbp)
-  %gb_rlp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 0
-  %gb_irlp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 1
-  %gb_dirp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 2
-  %gbrl0 = load float, ptr %gb_rlp, align 4
-  %gb_need = fcmp oeq float %gbrl0, 0.0
-  br i1 %gb_need, label %gb_init, label %gb_load
-
-gb_init:
-  %gdx_b = extractvalue %struct.Vec3f %rd, 0
-  %gdy_b = extractvalue %struct.Vec3f %rd, 1
-  %gdz_b = extractvalue %struct.Vec3f %rd, 2
-  %gbr0 = fmul float %gdx_b, %gdx_b
-  %gbr1 = call float @llvm.fmuladd.f32(float %gdy_b, float %gdy_b, float %gbr0)
-  %gbr2 = call float @llvm.fmuladd.f32(float %gdz_b, float %gdz_b, float %gbr1)
-  %gbrl_i = call float @llvm.sqrt.f32(float %gbr2)
-  %gbirl_i = fdiv float 1.0, %gbrl_i
-  %gbdx = fmul float %gdx_b, %gbirl_i
-  %gbdy = fmul float %gdy_b, %gbirl_i
-  %gbdz = fmul float %gdz_b, %gbirl_i
-  %gbd0 = insertvalue %struct.Vec3f undef, float %gbdx, 0
-  %gbd1 = insertvalue %struct.Vec3f %gbd0, float %gbdy, 1
-  %gbdir_i = insertvalue %struct.Vec3f %gbd1, float %gbdz, 2
-  store float %gbrl_i, ptr %gb_rlp, align 4
-  store float %gbirl_i, ptr %gb_irlp, align 4
-  store %struct.Vec3f %gbdir_i, ptr %gb_dirp, align 4
-  br label %gb_run
-
-gb_load:
-  %gbdir_l = load %struct.Vec3f, ptr %gb_dirp, align 4
-  br label %gb_run
-
-gb_run:
-  %gb_rl = phi float [ %gbrl_i, %gb_init ], [ %gbrl0, %gb_load ]
-  %gb_dir = phi %struct.Vec3f [ %gbdir_i, %gb_init ], [ %gbdir_l, %gb_load ]
-  %gb_fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %gb_dir)
-  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Frame %gb_fr, float %gb_rl, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
+  %gb_nh = call i32 @pbrt_blp_intersect_hot(ptr %tmp_hbp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %tmp_t2, ptr %tmp_u2, ptr %tmp_v2)
   %gb_got = icmp sgt i32 %gb_nh, 0
   br i1 %gb_got, label %gb_aloop, label %gen_cont
 
 gb_aloop:
-  %gbk = phi i32 [ 0, %gb_run ], [ %gbk1, %gb_anext ]
+  %gbk = phi i32 [ 0, %g_sh_blp_alpha ], [ %gbk1, %gb_anext ]
   %gbk64 = sext i32 %gbk to i64
   %gbtp = getelementptr [2 x float], ptr %tmp_t2, i64 0, i64 %gbk64
   %gbup = getelementptr [2 x float], ptr %tmp_u2, i64 0, i64 %gbk64

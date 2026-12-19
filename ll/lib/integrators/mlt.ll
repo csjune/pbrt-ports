@@ -963,8 +963,12 @@ sum_step:
   br label %sum_loop
 
 sum_done:
-  %nb_d = sitofp i64 %n_boot to double
-  %b_d = fdiv double %sum_d, %nb_d
+  ; v4 multiplies the double sum by a Float ratio.
+  %n_depths_f = sitofp i64 %nd64 to float
+  %bsamp_f = sitofp i64 %n_bsamp to float
+  %boot_ratio = fdiv float %n_depths_f, %bsamp_f
+  %boot_scale = fpext float %boot_ratio to double
+  %b_d = fmul double %sum_d, %boot_scale
   %b = fptrunc double %b_d to float
   %b_pos = fcmp ogt float %b, 0.0
   br i1 %b_pos, label %run_chains, label %cleanup_zero

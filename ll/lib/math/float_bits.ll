@@ -4,11 +4,11 @@
 %struct.Interval = type { float, float }
 
 declare float @lml_fclamp(float, float, float) memory(none)
-declare float @lml_diff_of_products(float, float, float, float) memory(none)
-declare float @lml_sum_of_products(float, float, float, float) memory(none)
+declare float @lml_diff_of_products_compensated(float, float, float, float) memory(none)
+declare float @lml_sum_of_products_compensated(float, float, float, float) memory(none)
 declare float @lml_safe_asinf(float) memory(none)
 declare float @lml_safe_acosf(float) memory(none)
-declare i32 @lml_quadratic(float, float, float, ptr captures(none), ptr captures(none))
+declare i32 @lml_quadratic_compensated(float, float, float, ptr captures(none), ptr captures(none))
 declare i32 @lml_find_interval_f32(i32, ptr captures(none), float) memory(read)
 
 ; ============================================================================
@@ -91,12 +91,12 @@ entry:
 ; ============================================================================
 
 define dso_local float @pbrt_diff_of_products(float %a, float %b, float %c, float %d) nounwind memory(none) alwaysinline {
-  %r = call float @lml_diff_of_products(float %a, float %b, float %c, float %d)
+  %r = call float @lml_diff_of_products_compensated(float %a, float %b, float %c, float %d)
   ret float %r
 }
 
 define dso_local float @pbrt_sum_of_products(float %a, float %b, float %c, float %d) nounwind memory(none) alwaysinline {
-  %r = call float @lml_sum_of_products(float %a, float %b, float %c, float %d)
+  %r = call float @lml_sum_of_products_compensated(float %a, float %b, float %c, float %d)
   ret float %r
 }
 
@@ -116,7 +116,7 @@ define dso_local float @pbrt_safe_acosf(float %x) nounwind memory(none) alwaysin
 }
 
 define dso_local i32 @pbrt_quadratic(float %af, float %bf, float %cf, ptr captures(none) %out_t0, ptr captures(none) %out_t1) nounwind alwaysinline {
-  %r = call i32 @lml_quadratic(float %af, float %bf, float %cf, ptr %out_t0, ptr %out_t1)
+  %r = call i32 @lml_quadratic_compensated(float %af, float %bf, float %cf, ptr %out_t0, ptr %out_t1)
   ret i32 %r
 }
 

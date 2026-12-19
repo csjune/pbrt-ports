@@ -139,7 +139,9 @@ Core OS, filesystem, math, compression, threading and TCP primitives come direct
 }
 ```
 
-`PbrtMIPMap` matches `LmlMIPMap`. `@pbrt_mipmap_init` calls `@lml_mipmap_init_v4` (Lanczos enlargement, sequential FP32 reductions). Pass normalized UV derivatives directly to the `@lml_mipmap_lookup_*_v4` functions. They apply the level policy and accumulate EWA in FP32, not the wider HDR mode of the original entry points. The pyramid owns its levels independently of the source. Release with `@pbrt_mipmap_free`.
+`PbrtMIPMap` matches `LmlMIPMap`. `@pbrt_mipmap_init` calls `@lml_mipmap_init_f32` (Lanczos enlargement, sequential FP32 reductions). Pass normalized UV derivatives directly to the `@lml_mipmap_lookup_*_f32` functions. They apply the level policy and accumulate EWA in FP32, not the wider HDR mode of the original entry points. The pyramid owns its levels independently of the source. Release with `@pbrt_mipmap_free`.
+
+`@pbrt_pc1d_init` calls `@lml_pc1d_init_f32_sequential`. Each bin contributes `(abs(value) * span) / count` in FP32. Sampling and release still use the standard `LmlPiecewiseConstant1D` layout.
 
 `@pbrt_blp_intersect_hot` takes a hot bilinear patch, the ray origin and direction, `tMax` and three writable arrays of two floats each (`t`, `u`, `v`). It returns 0–2 intersections in increasing distance order. The FP32 solver needs no caller-supplied projection frame. The second root remains available to alpha-tested traversal.
 

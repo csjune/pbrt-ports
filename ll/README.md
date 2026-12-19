@@ -24,7 +24,7 @@ Every executable links directly against raw Linux syscalls (`_start` + `clone`/`
 
 [`lml-std`](https://github.com/lml-pkg/lml-std) provides outward-rounded interval math, zeroed dense buffers and the IPv4/TCP transport used by the tev display. [`lml-ext`](https://github.com/lml-pkg/lml-ext) provides color matrices, sampling primitives, image processing, EXR metadata, PLY, mesh subdivision and displacement, Ptex and NanoVDB. These are LLVM IR source dependencies, not shared objects. The renderer and each tool pin their dependencies in separate `lml.lock` files.
 
-The renderer retains the spectral white point calculation, large lookup tables, sample dimension assignments, scene texture evaluation and render algorithms. It opts into the [v4 arithmetic APIs](https://github.com/lml-pkg/lml-ext/blob/c328a5d975192e5dd272693c1c37a8007d5cfff5/docs/ABI.md#opt-in-pbrt-v4-arithmetic) for normalized-UV mip filtering, compensated matrices, vector math and sampling. The default APIs for other library users are unchanged. See [the package and ownership rules](docs/ABI.md#package-hierarchy-linux-x86_64).
+The renderer retains the spectral white point calculation, large lookup tables, sample dimension assignments, scene texture evaluation and render algorithms. It opts into the [FP32 arithmetic APIs](https://github.com/lml-pkg/lml-ext/blob/832704c5da20ea10b19f5bcc159090970eec49c1/docs/ABI.md#opt-in-fp32-arithmetic) for normalized-UV mip filtering, compensated matrices, vector math and sampling. The default APIs for other library users are unchanged. See [the package and ownership rules](docs/ABI.md#package-hierarchy-linux-x86_64).
 
 ## Zero-CRT Binaries (7 Executables)
 

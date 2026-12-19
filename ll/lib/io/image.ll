@@ -48,12 +48,12 @@ declare i32 @lml_exr_decode_raw(ptr, i64, ptr, ptr, ptr, ptr, ptr)
 ; lml-ext/imgproc
 declare void @lml_imgproc_set_parallel_hooks(ptr, ptr)
 declare float @lml_aces_film(float)
-declare float @lml_img_bilerp_channel_v4(ptr captures(address_is_null), float, float, i32, i32) nounwind memory(read)
-declare { float, float, float } @lml_img_bilerp_rgb_v4(ptr captures(address_is_null), float, float, i32) nounwind memory(read)
+declare float @lml_img_bilerp_channel_f32(ptr captures(address_is_null), float, float, i32, i32) nounwind memory(read)
+declare { float, float, float } @lml_img_bilerp_rgb_f32(ptr captures(address_is_null), float, float, i32) nounwind memory(read)
 declare void @lml_mipmap_free(ptr)
-declare { float, float, float } @lml_mipmap_lookup_rgb_v4(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
-declare { float, float, float } @lml_mipmap_lookup_ewa_v4(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
-declare float @lml_mipmap_lookup_float_v4(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
+declare { float, float, float } @lml_mipmap_lookup_rgb_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
+declare { float, float, float } @lml_mipmap_lookup_ewa_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
+declare float @lml_mipmap_lookup_float_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
 
 ; lml-ext/ply
 declare void @lml_ply_free(ptr)
@@ -159,17 +159,17 @@ define dso_local void @pbrt_image_set_channel(ptr %img, i32 %x, i32 %y, i32 %c, 
 }
 
 define dso_local float @pbrt_image_bilerp(ptr noalias captures(none) %img, float %u, float %v, i32 %c, i32 %wrap) nounwind memory(read) alwaysinline {
-  %r = call float @lml_img_bilerp_channel_v4(ptr %img, float %u, float %v, i32 %c, i32 %wrap)
+  %r = call float @lml_img_bilerp_channel_f32(ptr %img, float %u, float %v, i32 %c, i32 %wrap)
   ret float %r
 }
 
 define dso_local float @pbrt_image_bilerp_channel(ptr noalias captures(none) %img, float %u, float %v, i32 %c, i32 %wrap) nounwind memory(read) alwaysinline {
-  %r = call float @lml_img_bilerp_channel_v4(ptr %img, float %u, float %v, i32 %c, i32 %wrap)
+  %r = call float @lml_img_bilerp_channel_f32(ptr %img, float %u, float %v, i32 %c, i32 %wrap)
   ret float %r
 }
 
 define dso_local %struct.Vec3f @pbrt_image_bilerp_rgb(ptr noalias captures(none) %img, float %u, float %v, i32 %wrap) nounwind memory(read) alwaysinline {
-  %t = call { float, float, float } @lml_img_bilerp_rgb_v4(ptr %img, float %u, float %v, i32 %wrap)
+  %t = call { float, float, float } @lml_img_bilerp_rgb_f32(ptr %img, float %u, float %v, i32 %wrap)
   %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %t)
   ret %struct.Vec3f %r
 }
@@ -579,12 +579,12 @@ fail:
 ; ============================================================================
 
 ; Explicitly select Lanczos NPOT enlargement and linear FP32 reductions.
-declare i32 @lml_mipmap_init_v4(ptr, ptr, i32, i32, float)
+declare i32 @lml_mipmap_init_f32(ptr, ptr, i32, i32, float)
 
 define dso_local i32 @pbrt_mipmap_init(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso) nounwind {
 entry:
   call void @pbrt_ensure_io_hooks()
-  %r = call i32 @lml_mipmap_init_v4(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso)
+  %r = call i32 @lml_mipmap_init_f32(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso)
   ret i32 %r
 }
 
@@ -593,22 +593,22 @@ define dso_local void @pbrt_mipmap_free(ptr %mm) nounwind alwaysinline {
   ret void
 }
 
-; v4 entry points take the original normalized UV derivatives and apply
+; FP32 entry points take the original normalized UV derivatives and apply
 ; their own level selection, including the trilinear base-level exception.
 define dso_local %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr noalias captures(none) %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy) nounwind memory(read) alwaysinline {
-  %c = call { float, float, float } @lml_mipmap_lookup_rgb_v4(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
+  %c = call { float, float, float } @lml_mipmap_lookup_rgb_f32(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
   %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
   ret %struct.Vec3f %r
 }
 
 define dso_local %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr noalias captures(none) %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy) nounwind memory(read) alwaysinline {
-  %c = call { float, float, float } @lml_mipmap_lookup_ewa_v4(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
+  %c = call { float, float, float } @lml_mipmap_lookup_ewa_f32(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
   %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
   ret %struct.Vec3f %r
 }
 
 define dso_local float @pbrt_mipmap_lookup_float(ptr noalias captures(none) %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1) nounwind memory(read) alwaysinline {
-  %r = call float @lml_mipmap_lookup_float_v4(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
+  %r = call float @lml_mipmap_lookup_float_f32(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
   ret float %r
 }
 

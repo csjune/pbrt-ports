@@ -182,11 +182,11 @@ entry:
   ret %struct.Vec2f %result
 }
 
-declare i32 @lml_pc1d_init_v4(ptr, ptr, i32, float, float) nounwind
+declare i32 @lml_pc1d_init_f32_sequential(ptr, ptr, i32, float, float) nounwind
 
 define dso_local i32 @pbrt_pc1d_init(ptr noalias captures(address_is_null) %pc, ptr noalias captures(address_is_null) %values, i32 %n, float %min_v, float %max_v) nounwind alwaysinline {
 entry:
-  %result = call i32 @lml_pc1d_init_v4(ptr %pc, ptr %values, i32 %n, float %min_v, float %max_v)
+  %result = call i32 @lml_pc1d_init_f32_sequential(ptr %pc, ptr %values, i32 %n, float %min_v, float %max_v)
   ret i32 %result
 }
 

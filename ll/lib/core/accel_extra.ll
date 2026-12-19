@@ -46,7 +46,7 @@
 }
 %struct.KdTodo = type { i32, float, float }
 
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare void @lml_free(ptr)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare float @llvm.fabs.f32(float)
@@ -59,7 +59,7 @@ declare %struct.Bounds3f @pbrt_bounds3_empty()
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
-declare i32 @pbrt_bounds3_max_dim(%struct.Bounds3f)
+declare i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f)
 
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -152,7 +152,7 @@ alloc:
   %n64 = sext i32 %n to i64
   %esize = ptrtoint ptr getelementptr (%struct.MortonPrim, ptr null, i64 1) to i64
   %bytes = mul i64 %n64, %esize
-  %tmp = call ptr @pbrt_alloc_dense(i64 %bytes)
+  %tmp = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %bytes)
   %tmp_n = icmp eq ptr %tmp, null
   br i1 %tmp_n, label %fail_oom, label %pass_loop
 
@@ -372,7 +372,7 @@ bsearch_done:
 median_split:
   %half = ashr i32 %cnt, 1
   %split_m = add i32 %start, %half
-  %ax_m = call i32 @pbrt_bounds3_max_dim(%struct.Bounds3f %b_acc1)
+  %ax_m = call i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f %b_acc1)
   br label %recurse
 
 recurse:
@@ -461,7 +461,7 @@ alloc_p:
   %ntot = trunc i64 %ntot64 to i32
   %msz = ptrtoint ptr getelementptr (%struct.MortonPrim, ptr null, i64 1) to i64
   %mbytes = mul i64 %ntot64, %msz
-  %mprims = call ptr @pbrt_alloc_dense(i64 %mbytes)
+  %mprims = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %mbytes)
   %mp_n = icmp eq ptr %mprims, null
   br i1 %mp_n, label %ret, label %pop_m
 
@@ -657,8 +657,8 @@ hl_alloc_out:
   %max_nodes = mul i64 %ntot64, 2
   %nbytes = shl i64 %max_nodes, 5 ; 32 bytes per LinearBVHNode
   %pbytes = shl i64 %ntot64, 3    ; 8 bytes per BVHPrimRef
-  %nodes = call ptr @pbrt_alloc_dense(i64 %nbytes)
-  %ordered = call ptr @pbrt_alloc_dense(i64 %pbytes)
+  %nodes = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nbytes)
+  %ordered = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pbytes)
   %nd_n = icmp eq ptr %nodes, null
   %or_n = icmp eq ptr %ordered, null
   %hl_oom = or i1 %nd_n, %or_n
@@ -708,7 +708,7 @@ do_grow:
   %ncap = select i1 %z, i32 1024, i32 %ncap0
   %ncap64 = sext i32 %ncap to i64
   %nbytes = shl i64 %ncap64, 3 ; 8 bytes per KdNode
-  %nmem = call ptr @pbrt_alloc_dense(i64 %nbytes)
+  %nmem = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nbytes)
   %nm_n = icmp eq ptr %nmem, null
   br i1 %nm_n, label %fail_n, label %alloc_ok_n
 fail_n:
@@ -762,7 +762,7 @@ grow:
   %ncap64 = select i1 %hi_c, i64 536870912, i64 %ncap64_0
   %ncap = trunc i64 %ncap64 to i32
   %nb = shl i64 %ncap64, 2
-  %nmem = call ptr @pbrt_alloc_dense(i64 %nb)
+  %nmem = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nb)
   %nm_n = icmp eq ptr %nmem, null
   br i1 %nm_n, label %fail_i, label %grow_ok
 grow_ok:
@@ -825,7 +825,7 @@ eval_sah:
   ; Evaluate 8 SAH split candidates along longest axis (fallback to other axes if degenerate)
   %bmin = extractvalue %struct.Bounds3f %nbnd, 0
   %bmax = extractvalue %struct.Bounds3f %nbnd, 1
-  %ax = call i32 @pbrt_bounds3_max_dim(%struct.Bounds3f %nbnd)
+  %ax = call i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f %nbnd)
   %lo_a = call float @v3_ax(%struct.Vec3f %bmin, i32 %ax)
   %hi_a = call float @v3_ax(%struct.Vec3f %bmax, i32 %ax)
   %span = fsub float %hi_a, %lo_a
@@ -938,8 +938,8 @@ sah_done:
 do_split:
   %n64_s = sext i32 %n to i64
   %sbytes = shl i64 %n64_s, 2
-  %l_ids = call ptr @pbrt_alloc_dense(i64 %sbytes)
-  %r_ids = call ptr @pbrt_alloc_dense(i64 %sbytes)
+  %l_ids = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sbytes)
+  %r_ids = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sbytes)
   %ln = icmp eq ptr %l_ids, null
   %rn = icmp eq ptr %r_ids, null
   %lr_oom = or i1 %ln, %rn
@@ -1105,13 +1105,13 @@ cm_done:
 alloc_kd:
   %ntot = trunc i64 %ntot64 to i32
   %kdsz = ptrtoint ptr getelementptr (%struct.KdTree, ptr null, i64 1) to i64
-  %kd = call ptr @pbrt_alloc_dense(i64 %kdsz)
+  %kd = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %kdsz)
   %pr_bytes = shl i64 %ntot64, 3 ; 8B per BVHPrimRef
   %pb_bytes = mul i64 %ntot64, 24 ; 24B per Bounds3f
   %id_bytes = shl i64 %ntot64, 2
-  %prims = call ptr @pbrt_alloc_dense(i64 %pr_bytes)
-  %pbounds = call ptr @pbrt_alloc_dense(i64 %pb_bytes)
-  %init_ids = call ptr @pbrt_alloc_dense(i64 %id_bytes)
+  %prims = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pr_bytes)
+  %pbounds = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pb_bytes)
+  %init_ids = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %id_bytes)
   %kd_n = icmp eq ptr %kd, null
   %pr_n = icmp eq ptr %prims, null
   %pb_n = icmp eq ptr %pbounds, null

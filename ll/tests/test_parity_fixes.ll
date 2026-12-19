@@ -1334,7 +1334,7 @@ entry:
 %struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32 }
 %struct.RGBSigmoidPoly = type { float, float, float }
 %struct.PbrtShape = type { i32, %struct.Transform, float, float, float, float, float, float, ptr, i32, i32, i32, i32, i32, i32 }
-declare float @pbrt_sample_exponential_inv(float, float)
+declare float @pbrt_sample_exponential_with_inv_rate(float, float)
 declare <4 x float> @pbrt_blackbody_spec4(<4 x float>, float)
 declare float @pbrt_blackbody_normalized(float, float)
 declare <4 x float> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly, <4 x float>)
@@ -1505,9 +1505,9 @@ done:
 define internal void @test_fp_math() nounwind {
 entry:
   ; OneMinusEpsilon leaves a 2^-24 survival probability.
-  %t = call float @pbrt_sample_exponential_inv(float 0x3FEFFFFFE0000000, float 1.0)
+  %t = call float @pbrt_sample_exponential_with_inv_rate(float 0x3FEFFFFFE0000000, float 1.0)
   %a = call i1 @approx_f(float %t, float 0x4030A2B240000000, float 0x3EC0C6F7A0000000)
-  %edge = call float @pbrt_sample_exponential_inv(float 1.0, float 0.5)
+  %edge = call float @pbrt_sample_exponential_with_inv_rate(float 1.0, float 0.5)
   %b = call i1 @approx_f(float %edge, float 0x4020A2B240000000, float 0x3EC0C6F7A0000000)
   %both = and i1 %a, %b
   %pass = zext i1 %both to i32

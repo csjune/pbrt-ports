@@ -35,7 +35,7 @@ declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr readonly captures(none), %struct.V
 declare ptr @pbrt_find_named_spectrum(ptr readonly captures(none), ptr captures(none), ptr captures(none))
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
-declare i32 @lml_str_eq_icase(ptr readonly captures(none), ptr readonly captures(none)) memory(read)
+declare i32 @lml_str_eq_ascii_icase(ptr captures(address_is_null), ptr captures(address_is_null)) nounwind memory(read)
 
 @g_spec_CIE_X = external constant [471 x float]
 @g_spec_CIE_Y = external constant [471 x float]
@@ -602,7 +602,7 @@ entry:
 declare float @llvm.fma.f32(float, float, float)
 
 ; pbrt-v4 util/math.h: the same cubic and binary32 exponent cutoff, not
-; the differently approximated general-purpose lml_fast_expf.
+; the differently approximated general-purpose lml_expf_approx.
 define dso_local float @pbrt_fast_exp(float %x) nounwind memory(none) alwaysinline {
 entry:
   %xp = fmul float %x, 0x3FF7154760000000
@@ -1615,25 +1615,25 @@ srgb:
 
 define dso_local ptr @pbrt_colorspace_get_named(ptr readonly captures(none) %name) nounwind memory(read) {
 entry:
-  %e1 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_srgb)
+  %e1 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_srgb)
   %b1 = icmp ne i32 %e1, 0
   br i1 %b1, label %r_srgb, label %c2
 r_srgb:
   ret ptr @g_cs_srgb
 c2:
-  %e2 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_dcip3)
+  %e2 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_dcip3)
   %b2 = icmp ne i32 %e2, 0
   br i1 %b2, label %r_p3, label %c3
 r_p3:
   ret ptr @g_cs_dcip3
 c3:
-  %e3 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_rec2020)
+  %e3 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_rec2020)
   %b3 = icmp ne i32 %e3, 0
   br i1 %b3, label %r_2020, label %c4
 r_2020:
   ret ptr @g_cs_rec2020
 c4:
-  %e4 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_aces)
+  %e4 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_aces)
   %b4 = icmp ne i32 %e4, 0
   br i1 %b4, label %r_aces, label %r_null
 r_aces:

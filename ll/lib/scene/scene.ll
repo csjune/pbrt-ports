@@ -115,11 +115,11 @@
 
 declare i32 @pbrt_curve_append(ptr, ptr, ptr, ptr, i32)
 declare void @pbrt_curve_store_free(ptr)
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare void @lml_free(ptr)
 declare ptr @lml_strdup(ptr)
-declare ptr @lml_path_dirname(ptr)
-declare ptr @lml_path_join(ptr, ptr)
+declare ptr @lml_path_dirname_alloc(ptr)
+declare ptr @lml_path_join_alloc(ptr, ptr)
 declare i32 @lml_str_eq(ptr captures(none), ptr captures(none)) nounwind memory(read)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
@@ -167,13 +167,13 @@ define dso_local ptr @pbrt_strdup(ptr %s) nounwind alwaysinline {
   ret ptr %r
 }
 
-define dso_local ptr @pbrt_path_dirname(ptr %path) nounwind alwaysinline {
-  %r = call ptr @lml_path_dirname(ptr %path)
+define dso_local ptr @pbrt_path_dirname_alloc(ptr %path) nounwind alwaysinline {
+  %r = call ptr @lml_path_dirname_alloc(ptr %path)
   ret ptr %r
 }
 
-define dso_local ptr @pbrt_path_join(ptr %dir, ptr %rel) nounwind alwaysinline {
-  %r = call ptr @lml_path_join(ptr %dir, ptr %rel)
+define dso_local ptr @pbrt_path_join_alloc(ptr %dir, ptr %rel) nounwind alwaysinline {
+  %r = call ptr @lml_path_join_alloc(ptr %dir, ptr %rel)
   ret ptr %r
 }
 
@@ -206,7 +206,7 @@ calc_grow:
   %mul_ov = extractvalue { i64, i1 } %mul_r, 1
   br i1 %mul_ov, label %fail_grow, label %alloc_grow
 alloc_grow:
-  %narr = call ptr @pbrt_alloc_dense(i64 %nbytes)
+  %narr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nbytes)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %fail_grow, label %chk_cp
 chk_cp:
@@ -614,7 +614,7 @@ ret_cur:
 alloc:
   %szp = getelementptr %struct.PbrtSceneAux, ptr null, i64 1
   %sz = ptrtoint ptr %szp to i64
-  %aux = call ptr @pbrt_alloc_dense(i64 %sz)
+  %aux = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sz)
   %oom = icmp eq ptr %aux, null
   br i1 %oom, label %ret_null, label %ok
 ok:
@@ -693,7 +693,7 @@ get_aux:
 alloc_pr:
   %szp = getelementptr %struct.PbrtProto, ptr null, i64 1
   %sz = ptrtoint ptr %szp to i64
-  %pr = call ptr @pbrt_alloc_dense(i64 %sz)
+  %pr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sz)
   %oom_pr = icmp eq ptr %pr, null
   br i1 %oom_pr, label %ret_null, label %dup_nm
 dup_nm:
@@ -749,7 +749,7 @@ ht_cap_step:
 ht_alloc:
   %nhc64 = zext i32 %nhc to i64
   %nhb = shl nuw nsw i64 %nhc64, 2
-  %nht = call ptr @pbrt_alloc_dense(i64 %nhb)
+  %nht = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nhb)
   %nht_n = icmp eq ptr %nht, null
   br i1 %nht_n, label %ret_pr, label %ht_rehash_init
 ht_rehash_init:
@@ -1302,7 +1302,7 @@ prep_lights:
 prep_l_alloc:
   %nl64 = sext i32 %n_lights to i64
   %ib = shl i64 %nl64, 2
-  %inf_ids = call ptr @pbrt_alloc_dense(i64 %ib)
+  %inf_ids = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ib)
   %inf_oom = icmp eq ptr %inf_ids, null
   br i1 %inf_oom, label %ret_fail, label %l_loop
 l_loop:

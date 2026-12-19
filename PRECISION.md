@@ -1,6 +1,6 @@
 # 렌더러 수치 정밀도 조사 — v4, v4o, C#, C, LL
 
-**수치 변경 기준:** C `fe4d116` · LL `69eee76` · **현재 외부 의존성:** `lml-std` `b339fea`, `lml-ext` `abf2fce` · **원본:** [v4 `5345b61`][ref] · 기본 CPU 수치 설정(`Float = FP32`).
+**수치 변경 기준:** C `fe4d116` · LL `69eee76` · **현재 외부 의존성:** `lml-std` `161d0c1`, `lml-ext` `375cdd3` · **원본:** [v4 `5345b61`][ref] · 기본 CPU 수치 설정(`Float = FP32`).
 
 [수정 결과](#current)와 [검증 범위](#validation)를 먼저 읽는다. **1–11절의 표는 수정 전 `bf494f5`의 소스 감사 기록**이다. 그 표의 `기준→변경안`은 감사 당시의 중간 패치를 구별하는 표기이며, 아래에 정리한 최종 구현과 다르다. 과거 코드 링크는 당시 리비전에 고정했다.
 
@@ -20,7 +20,7 @@
 | 수열·분포 | LL 일반·Owen 역근수는 정수 자릿수와 FP32 스케일을 쓴다. 두 포트의 구간 상수 1D 적분은 `(abs(f) × 폭) / n` 순서다. LL 환경광은 소형 맵도 FP32 조건부·주변 CDF를 사용한다. C Alias는 FP64 합을 FP32로 반올림한 뒤 나눈다. | [C](c/src/core/sampling.c) · [C 회귀](c/tests/test_core_optics.c) · [LL 수열](ll/lib/math/sampling.ll) · [LL 환경광](ll/lib/core/lights.ll) |
 | 적분기 | MLT는 FP32 비율을 FP64 부트스트랩 합에 곱하고 FP32로 줄인다. SPPM은 정수 광자 수와 FP32 재구성을 사용한다. 필름 RGB·가중치·splat과 포털 누적 면적표는 FP64를 유지한다. | [C MLT](c/src/integrators/bdpt.c) · [LL MLT](ll/lib/integrators/mlt.ll) · [C SPPM](c/src/integrators/sppm.c) · [LL SPPM](ll/lib/integrators/sppm.ll) |
 
-**외부 패키지:** LL 본체와 도구 6개가 [lml-std `b339fea`](https://github.com/lml-pkg/lml-std/tree/b339fea1cc61e83f47d1da887f16cb702a0387ae)를, 본체와 도구 4개가 [lml-ext `abf2fce`](https://github.com/lml-pkg/lml-ext/blob/abf2fcec00027e73d0ce0e47e3e05958fa45d037/docs/ABI.md#opt-in-fp32-arithmetic)를 고정한다. `imgproc`의 `_f32`, `linalg`의 `_compensated`·`_f32`, `sampling`의 `_f32_sequential`·`_f32`는 별도 함수다. 표준 6개·확장 8개 함수는 새 이름으로만 제공하며, 앞서 남겨 둔 FP32 호환 별칭 7개도 제거했다. 이전 버전에서 옮길 때는 선언과 호출을 갱신하고 다시 링크해야 한다. 매개변수·반환형·공유 구조체·HDR 누적 방식은 그대로다. 이식 가능한 FP32 FMA 구현은 단일 반올림을 재현하기 위해 내부에서 더 넓은 임시값을 쓴다. 이는 여러 항을 FP64로 누적하는 것과 다르다.
+**외부 패키지:** LL 본체와 도구 6개가 [lml-std `161d0c1`](https://github.com/lml-pkg/lml-std/tree/161d0c127812f96ffb9562e4bc364aaf1644796b)를, 본체와 도구 4개가 [lml-ext `375cdd3`](https://github.com/lml-pkg/lml-ext/blob/375cdd3cdfa3f9f4be34e9252774ba32146e40ee/docs/ABI.md#opt-in-fp32-arithmetic)를 고정한다. `imgproc`의 `_f32`, `linalg`의 `_compensated`·`_f32`, `sampling`의 `_f32_sequential`·`_f32`는 별도 함수다. 표준 6개·확장 8개 함수는 새 이름으로만 제공하며, 앞서 남겨 둔 FP32 호환 별칭 7개도 제거했다. 이전 버전에서 옮길 때는 선언과 호출을 갱신하고 다시 링크해야 한다. 매개변수·반환형·공유 구조체·HDR 누적 방식은 그대로다. 이식 가능한 FP32 FMA 구현은 단일 반올림을 재현하기 위해 내부에서 더 넓은 임시값을 쓴다. 이는 여러 항을 FP64로 누적하는 것과 다르다.
 
 **한계:** C Alias는 유한한 가중치의 합만 FP32 범위를 넘으면 FP64 정규화로 복구한다. FP32 CDF는 인접 항이 같은 값으로 반올림될 수 있다. 채널 반올림, 로그 구현, FMA 사용 여부와 표본 순서까지 모든 플랫폼·장면에서 비트 일치한다는 의미는 아니다.
 
@@ -73,10 +73,12 @@
 <a id="validation"></a>
 ### 검증 범위
 
-- **현재 비PGO 빌드:** C 144/144, LL 131/131, LL imgtool 8/8. [공통 CLI 시험](tools/check_film_cli.py)과 [LL 채널 시험](ll/tests/check_film.py)도 통과했다. SPPM과 분광 필름의 조합은 지원 대상이 아니다.
-- **외부 라이브러리:** `lml-std` 63/63 및 네트워크·수학 등 추가 회귀 18/18, `lml-ext` 89/89. LLVM IR 87개 검증과 대상별 교차 컴파일 598건 통과. Linux x86-64에서는 정적·동적 실행을 모두 검사했다. Linux ARM64는 정적 링크까지, Windows·macOS는 교차 컴파일까지만 검사했다.
-- **API 이름 변경 확인:** Linux·Windows의 x86-64와 ARM64, macOS ARM64 오브젝트에서 새 공개 심볼 14개가 모두 정의되고 옛 이름 14개와 호환 별칭 7개가 사라졌음을 확인했다. `18cd04f` 대비 비PGO LL 실행 파일은 32바이트 커졌지만, 위와 같은 56장(186,312픽셀)의 디코딩 RGB는 모두 비트 일치했고 NaN·Inf는 없었다.
-- **현재 반복성:** `pavilion-night` **320×170 축소판**을 BDPT, `savefp16=false`, 16 spp, 시드 0, 물리 P코어 6개·스레드 6개, Vertex Drop 활성 상태로 포트별 세 번 실행했다. C와 LL 각각 세 쌍 모두 디코딩 RGB의 비트 차이 0픽셀, 최대 절대차 0이었다. 서로 다른 포트 사이의 일치가 아니며, 전체 해상도·모든 장면의 결정성을 보장하지 않는다. FP64 원자 덧셈도 합산 순서를 고정하지 않는다.
+- **비PGO 회귀:** C 144/144(기존 검증, C 코드 변경 없음), LL 131/131, LL imgtool 8/8. LL 도구 6개를 모두 다시 빌드했다. [공통 CLI 시험](tools/check_film_cli.py)과 [LL 채널 시험](ll/tests/check_film.py)도 통과했다. SPPM과 분광 필름의 조합은 지원 대상이 아니다.
+- **외부 라이브러리:** `lml-std` 69/69 및 네트워크·수학 등 추가 회귀 18/18, `lml-ext` 96/96(정적 83개, 동적 13개). LLVM IR 87개 검증과 대상별 교차 컴파일 598건 통과. Linux x86-64에서는 정적·동적 실행을 모두 검사했다. Linux ARM64는 정적 링크까지, Windows·macOS는 교차 컴파일까지만 검사했다.
+- **공개 API 전수 검토 반영:** [표준판](https://github.com/lml-pkg/lml-std/blob/161d0c127812f96ffb9562e4bc364aaf1644796b/docs/API.md) 49개와 [확장판](https://github.com/lml-pkg/lml-ext/blob/375cdd3cdfa3f9f4be34e9252774ba32146e40ee/docs/API.md) 62개를 개명하고, 중복된 4레인 로그 래퍼는 `lml_log4f`로 통합했다. 별칭은 없다. 5개 타깃의 오브젝트 158개에서 지원 대상별 공개 심볼과 옛 심볼 제거를 확인했다. [LML 컴파일러](https://github.com/lml-pkg/lml/commit/2217337d2f502cc3083d5fed075ebf7171aa5766)는 기본 및 O2 회귀 각각 55/55를 통과했다.
+- **이름 변경 전후:** `ee55878` 대비 비PGO LL 실행 파일과 같은 설정의 56장(186,312픽셀) 디코딩 RGB가 각각 바이트 단위로 일치했다. NaN·Inf는 없었고 기존 v4 56장·C# 16장 대비 오차도 변하지 않았다. 포트 간 이미지가 서로 같다는 뜻은 아니다.
+- **직전 API 이름 변경(`ee55878`):** Linux·Windows의 x86-64와 ARM64, macOS ARM64 오브젝트에서 새 공개 심볼 14개가 모두 정의되고 옛 이름 14개와 호환 별칭 7개가 사라졌음을 확인했다. `18cd04f` 대비 비PGO LL 실행 파일은 32바이트 커졌지만, 위와 같은 56장(186,312픽셀)의 디코딩 RGB는 모두 비트 일치했고 NaN·Inf는 없었다.
+- **필름 누적 변경 당시의 반복성:** `pavilion-night` **320×170 축소판**을 BDPT, `savefp16=false`, 16 spp, 시드 0, 물리 P코어 6개·스레드 6개, Vertex Drop 활성 상태로 포트별 세 번 실행했다. C와 LL 각각 세 쌍 모두 디코딩 RGB의 비트 차이 0픽셀, 최대 절대차 0이었다. 서로 다른 포트 사이의 일치가 아니며, 전체 해상도·모든 장면의 결정성을 보장하지 않는다. FP64 원자 덧셈도 합산 순서를 고정하지 않는다.
 - **이전 필름 변경 검증(`cdb2635`):** [표면 장면](tools/pgo/surface.pbrt)의 적분기를 `bdpt`로 바꾼 192×128 반복과 축소 야간 반복이 일치했다. 별도 11개 입력에서 v4·C#·C·LL의 EXR 채널 집합·형식·픽셀 수가 일치했고 NaN·Inf가 없었다. LL GBuffer·분광 HALF와 독립적으로 반올림한 FP32, 크롭과 원영상의 동일 좌표도 일치했다.
 - **성능 측정과 분리:** PGO 재학습이나 공식 벤치마크 재개 없이 정확도만 검증했다. 반복 검사 중 외부 CPU 활동이 관측된 실행도 픽셀만 비교했다. 위 결과에서 성능 변화는 추론하지 않는다.
 
@@ -290,7 +292,7 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 
 - **Path·VolPath·AO·Wavefront:** 광선·경로 상태와 필름은 별개다. [원본][vwf], [v4o][owf], [C#][swf]의 Wavefront는 필름 `AddSample`로 넘어간다. C와 LL은 [C 전용 합산][cwave], [LL Path][llpath]·[VolPath][llvol]·[AO][llao]·[Wavefront][llwave]의 직접 버퍼 쓰기도 점검해야 한다.
 - **SPPM:** 반복 안의 `Phi`는 다음 반복의 `tau`를 만드는 **추정기 내부 상태**다. 원본도 `AtomicFloat`이다. 이를 `RGBFilm::rgbSplat`로 보고 FP64 변경의 누락이라고 분류하면 안 된다. 광자 수 `m`은 정수, 유효 광자 수 `n`은 부동소수점이다.
-- **매질:** 샘플의 유효 범위와 지수·로그 구현은 비트 폭과 별개다. 예를 들어 LL은 [거리 샘플러][llsample] → `lml_sample_exponential_inv`에서 상한 `1−2⁻²⁴`를 사용한다. 상한을 임의로 내리면 분포 꼬리를 바꾼다.
+- **매질:** 샘플의 유효 범위와 지수·로그 구현은 비트 폭과 별개다. 예를 들어 LL은 [거리 샘플러][llsample] → `lml_sample_exponential_with_inv_rate`에서 상한 `1−2⁻²⁴`를 사용한다. 상한을 임의로 내리면 분포 꼬리를 바꾼다.
 
 | 소스 근거 | v4 | v4o | C# | C | LL |
 |---|---|---|---|---|---|

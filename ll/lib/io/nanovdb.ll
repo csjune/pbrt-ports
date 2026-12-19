@@ -59,11 +59,11 @@ entry:
   ret i64 %result
 }
 
-declare void @lml_nanovdb_world_bounds(ptr, ptr, ptr) nounwind
+declare void @lml_nanovdb_world_bounds_f64(ptr, ptr, ptr) nounwind
 
-define dso_local void @pbrt_nanovdb_world_bounds(ptr %grid, ptr %out_min_f64, ptr %out_max_f64) nounwind alwaysinline {
+define dso_local void @pbrt_nanovdb_world_bounds_f64(ptr %grid, ptr %out_min_f64, ptr %out_max_f64) nounwind alwaysinline {
 entry:
-  call void @lml_nanovdb_world_bounds(ptr %grid, ptr %out_min_f64, ptr %out_max_f64)
+  call void @lml_nanovdb_world_bounds_f64(ptr %grid, ptr %out_min_f64, ptr %out_max_f64)
   ret void
 }
 
@@ -91,19 +91,19 @@ entry:
   ret void
 }
 
-declare %struct.Vec3f @lml_nanovdb_world_to_index(ptr, %struct.Vec3f) nounwind
+declare %struct.Vec3f @lml_nanovdb_world_to_index_point(ptr, %struct.Vec3f) nounwind
 
-define dso_local %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr captures(address_is_null) %grid, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
+define dso_local %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr captures(address_is_null) %grid, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
 entry:
-  %result = call %struct.Vec3f @lml_nanovdb_world_to_index(ptr %grid, %struct.Vec3f %p)
+  %result = call %struct.Vec3f @lml_nanovdb_world_to_index_point(ptr %grid, %struct.Vec3f %p)
   ret %struct.Vec3f %result
 }
 
-declare %struct.Vec3f @lml_nanovdb_world_to_index_vec(ptr, %struct.Vec3f) nounwind
+declare %struct.Vec3f @lml_nanovdb_world_to_index_vector(ptr, %struct.Vec3f) nounwind
 
-define dso_local %struct.Vec3f @pbrt_nanovdb_world_to_index_vec(ptr captures(address_is_null) %grid, %struct.Vec3f %v) nounwind memory(argmem: read) alwaysinline {
+define dso_local %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr captures(address_is_null) %grid, %struct.Vec3f %v) nounwind memory(argmem: read) alwaysinline {
 entry:
-  %result = call %struct.Vec3f @lml_nanovdb_world_to_index_vec(ptr %grid, %struct.Vec3f %v)
+  %result = call %struct.Vec3f @lml_nanovdb_world_to_index_vector(ptr %grid, %struct.Vec3f %v)
   ret %struct.Vec3f %result
 }
 
@@ -131,11 +131,11 @@ entry:
   ret float %result
 }
 
-declare float @lml_nanovdb_bbox_max(ptr, ptr, i32, i32, i32, i32, i32, i32) nounwind
+declare float @lml_nanovdb_max_nonnegative_in_index_box(ptr, ptr, i32, i32, i32, i32, i32, i32) nounwind
 
-define dso_local float @pbrt_nanovdb_bbox_max(ptr %grid, ptr %acc, i32 %x0, i32 %y0, i32 %z0, i32 %x1, i32 %y1, i32 %z1) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_max_nonnegative_in_index_box(ptr %grid, ptr %acc, i32 %x0, i32 %y0, i32 %z0, i32 %x1, i32 %y1, i32 %z1) nounwind alwaysinline {
 entry:
-  %result = call float @lml_nanovdb_bbox_max(ptr %grid, ptr %acc, i32 %x0, i32 %y0, i32 %z0, i32 %x1, i32 %y1, i32 %z1)
+  %result = call float @lml_nanovdb_max_nonnegative_in_index_box(ptr %grid, ptr %acc, i32 %x0, i32 %y0, i32 %z0, i32 %x1, i32 %y1, i32 %z1)
   ret float %result
 }
 
@@ -147,34 +147,34 @@ entry:
   ret float %result
 }
 
-declare float @lml_nanovdb_sample_trilinear_fast(ptr, ptr, ptr, i64, float, float, float) nounwind
+declare float @lml_nanovdb_sample_trilinear_prevalidated_f32(ptr, ptr, ptr, i64, float, float, float) nounwind
 
-define dso_local float @pbrt_nanovdb_sample_trilinear_fast(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, float %x, float %y, float %z) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_sample_trilinear_prevalidated_f32(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, float %x, float %y, float %z) nounwind alwaysinline {
 entry:
-  %result = call float @lml_nanovdb_sample_trilinear_fast(ptr %acc, ptr %grid, ptr %data, i64 %dsz, float %x, float %y, float %z)
+  %result = call float @lml_nanovdb_sample_trilinear_prevalidated_f32(ptr %acc, ptr %grid, ptr %data, i64 %dsz, float %x, float %y, float %z)
   ret float %result
 }
 
-declare float @lml_nanovdb_sample_trilinear_acc(ptr, %struct.Vec3f) nounwind
+declare float @lml_nanovdb_sample_trilinear_index_with_accessor(ptr, %struct.Vec3f) nounwind
 
-define dso_local float @pbrt_nanovdb_sample_trilinear_acc(ptr captures(address_is_null) %acc, %struct.Vec3f %idx_xyz) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr captures(address_is_null) %acc, %struct.Vec3f %idx_xyz) nounwind alwaysinline {
 entry:
-  %result = call float @lml_nanovdb_sample_trilinear_acc(ptr %acc, %struct.Vec3f %idx_xyz)
+  %result = call float @lml_nanovdb_sample_trilinear_index_with_accessor(ptr %acc, %struct.Vec3f %idx_xyz)
   ret float %result
 }
 
-declare float @lml_nanovdb_sample_trilinear(ptr, %struct.Vec3f) nounwind
+declare float @lml_nanovdb_sample_trilinear_index(ptr, %struct.Vec3f) nounwind
 
-define dso_local float @pbrt_nanovdb_sample_trilinear(ptr %grid, %struct.Vec3f %idx_xyz) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %idx_xyz) nounwind alwaysinline {
 entry:
-  %result = call float @lml_nanovdb_sample_trilinear(ptr %grid, %struct.Vec3f %idx_xyz)
+  %result = call float @lml_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %idx_xyz)
   ret float %result
 }
 
-declare float @lml_nanovdb_sample_world(ptr, %struct.Vec3f) nounwind
+declare float @lml_nanovdb_sample_trilinear_world(ptr, %struct.Vec3f) nounwind
 
-define dso_local float @pbrt_nanovdb_sample_world(ptr %grid, %struct.Vec3f %world_p) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %world_p) nounwind alwaysinline {
 entry:
-  %result = call float @lml_nanovdb_sample_world(ptr %grid, %struct.Vec3f %world_p)
+  %result = call float @lml_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %world_p)
   ret float %result
 }

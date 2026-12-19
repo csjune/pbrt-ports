@@ -12,7 +12,7 @@ declare ptr @lml_os_argv()
 declare i64 @lml_fs_open(ptr, i32, i32)
 declare i64 @lml_fs_write(i64, ptr, i64)
 declare i32 @lml_fs_close(i64)
-declare i32 @lml_fs_write_file_raw(ptr, ptr, i64)
+declare i32 @lml_fs_write_file_direct_status(ptr, ptr, i64)
 declare void @pbrt_err(ptr)
 declare void @pbrt_error_exit(ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
@@ -127,7 +127,7 @@ copy_pix:
 do_write:
   %ebuf = load ptr, ptr %exr_buf, align 8
   %elen = load i64, ptr %exr_len, align 8
-  %wrc = call i32 @lml_fs_write_file_raw(ptr %path, ptr %ebuf, i64 %elen)
+  %wrc = call i32 @lml_fs_write_file_direct_status(ptr %path, ptr %ebuf, i64 %elen)
   call void @lml_free(ptr %ebuf)
   %wok = icmp eq i32 %wrc, 0
   %res_i = zext i1 %wok to i32

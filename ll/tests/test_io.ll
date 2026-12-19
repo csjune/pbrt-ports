@@ -28,7 +28,7 @@ declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
 
 declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float)
 declare void @pbrt_mipmap_free(ptr)
-declare float @pbrt_mipmap_lookup_float(ptr, float, float, float, float, float, float)
+declare float @pbrt_mipmap_lookup_scalar(ptr, float, float, float, float, float, float)
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr, float, float, float, float, float, float)
 
 declare i32 @pbrt_ply_read(ptr, ptr)
@@ -555,9 +555,9 @@ entry:
   call void @io_check(i1 %ok)
   br i1 %ok, label %sample, label %done
 sample:
-  %a = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.375, float 0.375, float 0.0, float 0.0, float 0.0, float 0.0)
-  %b = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.625, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
-  %c = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.375, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
+  %a = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.375, float 0.375, float 0.0, float 0.0, float 0.0, float 0.0)
+  %b = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.625, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
+  %c = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.375, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
   %ca = call i1 @near_f(float %a, float %center, float 0x3EC0C6F7A0000000)
   %cb = call i1 @near_f(float %b, float %tail, float 0x3EC0C6F7A0000000)
   %cc = fcmp oeq float %c, 0.0
@@ -585,7 +585,7 @@ entry:
   call void @io_check(i1 %ok)
   br i1 %ok, label %sample, label %done
 sample:
-  %v = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.875, float 0.5, float 0.0, float 0.0, float 0.0, float 0.0)
+  %v = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.875, float 0.5, float 0.0, float 0.0, float 0.0, float 0.0)
   %code = fmul float %v, 255.0
   %c = call i1 @near_f(float %code, float 25.0, float 0x3F1A36E2E0000000)
   call void @io_check(i1 %c)
@@ -681,13 +681,13 @@ check:
   %r = extractvalue %struct.Vec3f %rgb, 0
   %rgb_ok = fcmp oeq float %r, 0.5
   call void @io_check(i1 %rgb_ok)
-  %v = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.0, float -0.25, float 0.0)
+  %v = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.0, float -0.25, float 0.0)
   %float_ok = fcmp oeq float %v, 0.5
   call void @io_check(i1 %float_ok)
   ; Upstream trilinear uses just level zero when floor(LOD) == 0.
   %mode = getelementptr %struct.PbrtMIPMap, ptr %mm, i64 0, i32 2
   store i32 2, ptr %mode, align 4
-  %base = call float @pbrt_mipmap_lookup_float(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.1875, float 0.0, float 0.0)
+  %base = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.1875, float 0.0, float 0.0)
   %base_ok = fcmp oeq float %base, 1.0
   call void @io_check(i1 %base_ok)
   call void @pbrt_mipmap_free(ptr %mm)

@@ -26,7 +26,7 @@ declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f) memory(none)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f) memory(none)
 
 ; ============================================================================
@@ -556,7 +556,7 @@ build_dir:
   %lx = fmul contract nsz float %st, %cp
   %ly = fmul contract nsz float %st, %sp
   %loc = call %struct.Vec3f @pbrt_vec3_make(float %lx, float %ly, float %ct)
-  %fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %wo)
+  %fr = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %wo)
   %wi = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr, %struct.Vec3f %loc)
   store %struct.Vec3f %wi, ptr %out_wi, align 4
   ret float %pdf

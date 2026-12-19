@@ -118,17 +118,17 @@ declare i32 @llvm.ctlz.i32(i32, i1 immarg)
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.prefetch.p0(ptr captures(none), i32 immarg, i32 immarg, i32 immarg)
 
-declare i64 @lml_time_now_ns()
+declare i64 @lml_time_monotonic_ns()
 declare i32 @lml_parallel_num_threads()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
-declare void @pbrt_exr_set_render_time(float)
+declare void @pbrt_exr_set_default_render_time_sec(float)
 declare void @lml_arena_init(ptr, i64)
 declare ptr @lml_arena_alloc(ptr, i64, i64)
 declare void @lml_arena_reset(ptr)
 declare void @lml_arena_free(ptr)
 declare i64 @lml_hash_u64(i64, i64) memory(none)
-declare float @pbrt_radical_inverse(i32, i64) memory(read)
+declare float @pbrt_radical_inverse_indexed(i32, i64) memory(read)
 declare float @pbrt_tr_roughness_to_alpha(float) memory(none)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
@@ -573,7 +573,7 @@ entry:
 define internal float @sppm_halton_sample(i32 %dim, i64 %idx, i32 %seed) nounwind memory(read) alwaysinline {
 entry:
   %b = urem i32 %dim, 1000
-  %ri = call float @pbrt_radical_inverse(i32 %b, i64 %idx)
+  %ri = call float @pbrt_radical_inverse_indexed(i32 %b, i64 %idx)
   %d64 = zext i32 %dim to i64
   %s64 = zext i32 %seed to i64
   %h = call i64 @lml_hash_u64(i64 %d64, i64 %s64)
@@ -2043,7 +2043,7 @@ entry:
   %shoot_ls = alloca %struct.PbrtLightSampler, align 8
   %ctx = alloca %struct.SPPMCtx, align 16
 
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %fw_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 0
   %fh_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 1
@@ -2106,12 +2106,12 @@ chk_npix:
   br i1 %empty_f, label %done_empty, label %setup
 
 done_empty:
-  %te = call i64 @lml_time_now_ns()
+  %te = call i64 @lml_time_monotonic_ns()
   %dte = sub i64 %te, %t0
   %dte_d = sitofp i64 %dte to double
   %sece_d = fdiv double %dte_d, 1.0e9
   %sece = fptrunc double %sece_d to float
-  call void @pbrt_exr_set_render_time(float %sece)
+  call void @pbrt_exr_set_default_render_time_sec(float %sece)
   ret float %sece
 
 setup:
@@ -2334,7 +2334,7 @@ iter_loop:
 iter_cam:
   store i32 %iter, ptr %c10, align 4
   %it64_l = zext i32 %iter to i64
-  %ri0 = call float @pbrt_radical_inverse(i32 0, i64 %it64_l)
+  %ri0 = call float @pbrt_radical_inverse_indexed(i32 0, i64 %it64_l)
   %nit_f = sitofp i32 %n_iters to float
   %h_step = fdiv float 0.5, %nit_f
   %ri1 = fadd float %ri0, %h_step
@@ -2522,12 +2522,12 @@ free_all:
   call void @lml_free(ptr %pixels)
   call void @pbrt_light_sampler_free(ptr %shoot_ls)
 
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 

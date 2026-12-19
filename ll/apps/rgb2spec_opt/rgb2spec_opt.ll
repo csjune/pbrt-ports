@@ -28,7 +28,7 @@ declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
 declare void @pbrt_out(ptr)
 declare void @pbrt_err(ptr)
-declare i32 @lml_str_eq_icase(ptr, ptr)
+declare i32 @lml_str_eq_ascii_icase(ptr, ptr)
 
 @g_cie_x = external constant [95 x double]
 @g_cie_y = external constant [95 x double]
@@ -969,43 +969,43 @@ done:
 
 define internal i32 @parse_gamut(ptr %s) nounwind {
 entry:
-  %e0 = call i32 @lml_str_eq_icase(ptr %s, ptr @s_srgb)
+  %e0 = call i32 @lml_str_eq_ascii_icase(ptr %s, ptr @s_srgb)
   %b0 = icmp ne i32 %e0, 0
   br i1 %b0, label %r0, label %c1
 r0:
   ret i32 0
 c1:
-  %e1 = call i32 @lml_str_eq_icase(ptr %s, ptr @s_prophoto)
+  %e1 = call i32 @lml_str_eq_ascii_icase(ptr %s, ptr @s_prophoto)
   %b1 = icmp ne i32 %e1, 0
   br i1 %b1, label %r1, label %c2
 r1:
   ret i32 1
 c2:
-  %e2 = call i32 @lml_str_eq_icase(ptr %s, ptr @s_aces)
+  %e2 = call i32 @lml_str_eq_ascii_icase(ptr %s, ptr @s_aces)
   %b2 = icmp ne i32 %e2, 0
   br i1 %b2, label %r2, label %c3
 r2:
   ret i32 2
 c3:
-  %e3 = call i32 @lml_str_eq_icase(ptr %s, ptr @s_rec2020)
+  %e3 = call i32 @lml_str_eq_ascii_icase(ptr %s, ptr @s_rec2020)
   %b3 = icmp ne i32 %e3, 0
   br i1 %b3, label %r3, label %c4
 r3:
   ret i32 3
 c4:
-  %e4 = call i32 @lml_str_eq_icase(ptr %s, ptr @s_ergb)
+  %e4 = call i32 @lml_str_eq_ascii_icase(ptr %s, ptr @s_ergb)
   %b4 = icmp ne i32 %e4, 0
   br i1 %b4, label %r4, label %c5
 r4:
   ret i32 4
 c5:
-  %e5 = call i32 @lml_str_eq_icase(ptr %s, ptr @s_xyz)
+  %e5 = call i32 @lml_str_eq_ascii_icase(ptr %s, ptr @s_xyz)
   %b5 = icmp ne i32 %e5, 0
   br i1 %b5, label %r5, label %c6
 r5:
   ret i32 5
 c6:
-  %e6 = call i32 @lml_str_eq_icase(ptr %s, ptr @s_dcip3)
+  %e6 = call i32 @lml_str_eq_ascii_icase(ptr %s, ptr @s_dcip3)
   %b6 = icmp ne i32 %e6, 0
   br i1 %b6, label %r6, label %bad
 r6:

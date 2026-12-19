@@ -99,7 +99,7 @@ declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct
 %struct.EnvCompCtx = type { ptr, ptr, i64, float }
 
 declare ptr @lml_alloc(i64)
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
@@ -141,12 +141,12 @@ declare float @pbrt_vec3_len(%struct.Vec3f)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
-declare float @pbrt_angle_between(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_empty()
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
-declare i32 @pbrt_bounds3_max_dim(%struct.Bounds3f)
+declare i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 
 declare %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f)
@@ -941,10 +941,10 @@ cdf_alloc:
   %cg_hi = icmp sle i32 %nu, 65535
   %use_cg = and i1 %cg_lo, %cg_hi
 
-  %c_mcdf = call ptr @pbrt_alloc_dense(i64 %mcdf_bytes)
-  %c_ccdf = call ptr @pbrt_alloc_dense(i64 %ccdf_bytes)
-  %c_pdfs = call ptr @pbrt_alloc_dense(i64 %cpdf_bytes)
-  %c_marg_w = call ptr @pbrt_alloc_dense(i64 %cmw_bytes)
+  %c_mcdf = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %mcdf_bytes)
+  %c_ccdf = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ccdf_bytes)
+  %c_pdfs = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %cpdf_bytes)
+  %c_marg_w = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %cmw_bytes)
   br i1 %use_mg, label %alloc_mg, label %skip_mg
 alloc_mg:
   %mg_alloc = call ptr @lml_alloc_zero(i64 258) ; 129 * 2B
@@ -956,7 +956,7 @@ chk_cg_alloc:
   br i1 %use_cg, label %alloc_cg, label %skip_cg
 alloc_cg:
   %cg_bytes = mul i64 %nv64, 258 ; nv * 129 * 2B
-  %cg_alloc = call ptr @pbrt_alloc_dense(i64 %cg_bytes)
+  %cg_alloc = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %cg_bytes)
   br label %chk_cdf_oom
 skip_cg:
   br label %chk_cdf_oom
@@ -1726,7 +1726,7 @@ ka_load:
 ka_alloc:
   %nt64 = sext i32 %nt to i64
   %ab = shl i64 %nt64, 2
-  %areas = call ptr @pbrt_alloc_dense(i64 %ab)
+  %areas = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ab)
   %ar_null = icmp eq ptr %areas, null
   br i1 %ar_null, label %ka_empty, label %area_loop
 area_loop:
@@ -1886,7 +1886,7 @@ iy_done:
   call void @lml_free(ptr %row_sums)
   %pc2_sz_p = getelementptr %struct.PiecewiseConstant2D, ptr null, i64 1
   %pc2_sz = ptrtoint ptr %pc2_sz_p to i64
-  %pc2_full = call ptr @pbrt_alloc_dense(i64 %pc2_sz)
+  %pc2_full = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pc2_sz)
   %pf_null = icmp eq ptr %pc2_full, null
   br i1 %pf_null, label %img_fail_full, label %img_init_full
 img_fail_full:
@@ -1954,7 +1954,7 @@ fill_ones:
   %omore = icmp slt i64 %oi1, %npix
   br i1 %omore, label %fill_ones, label %build_comp
 build_comp:
-  %pc2_comp = call ptr @pbrt_alloc_dense(i64 %pc2_sz)
+  %pc2_comp = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pc2_sz)
   %pc_null = icmp eq ptr %pc2_comp, null
   br i1 %pc_null, label %img_fail_comp, label %img_init_comp
 img_fail_comp:
@@ -2962,7 +2962,7 @@ merge:
   %wb = extractvalue %struct.DirectionCone %b, 0
   %ta = call float @pbrt_safe_acosf(float %ca)
   %tb = call float @pbrt_safe_acosf(float %cb)
-  %td = call float @pbrt_angle_between(%struct.Vec3f %wa, %struct.Vec3f %wb)
+  %td = call float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %wa, %struct.Vec3f %wb)
   %td_b = fadd float %td, %tb
   %mb = call float @llvm.minnum.f32(float %td_b, float 0x400921FB60000000) ; pi
   %in_a = fcmp ole float %mb, %ta
@@ -4045,7 +4045,7 @@ init_pow:
   ; Build power distribution (used by Power sampler, and fallback)
   %n64 = sext i32 %n_lights to i64
   %pb = shl i64 %n64, 2
-  %pows = call ptr @pbrt_alloc_dense(i64 %pb)
+  %pows = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pb)
   %pows_n = icmp eq ptr %pows, null
   br i1 %pows_n, label %pow_oom, label %ploop
 pow_oom:
@@ -4077,14 +4077,14 @@ chk_bvh:
 
 init_bvh:
   %pb64 = shl i64 %n64, 3 ; i64 trails per light
-  %inf_arr = call ptr @pbrt_alloc_dense(i64 %pb)
-  %trails = call ptr @pbrt_alloc_dense(i64 %pb64)
-  %depths = call ptr @pbrt_alloc_dense(i64 %pb)
-  %is_inf = call ptr @pbrt_alloc_dense(i64 %pb)
+  %inf_arr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pb)
+  %trails = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pb64)
+  %depths = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pb)
+  %is_inf = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pb)
   %lbp_sz_p = getelementptr %struct.LBPrim, ptr null, i64 1
   %lbp_sz = ptrtoint ptr %lbp_sz_p to i64
   %lpb = mul i64 %n64, %lbp_sz
-  %lbprims = call ptr @pbrt_alloc_dense(i64 %lpb)
+  %lbprims = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %lpb)
   %ia_n = icmp eq ptr %inf_arr, null
   %tr_n = icmp eq ptr %trails, null
   %dp_n = icmp eq ptr %depths, null
@@ -4180,7 +4180,7 @@ build_tree:
   %bdata_sz_p = getelementptr %struct.LightBVHData, ptr null, i64 1
   %bdata_sz = ptrtoint ptr %bdata_sz_p to i64
   %bdata = call ptr @lml_alloc_zero(i64 %bdata_sz)
-  %pairs_raw = call ptr @pbrt_alloc_dense(i64 %pbytes)
+  %pairs_raw = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pbytes)
   %bd_n = icmp eq ptr %bdata, null
   %pr_n = icmp eq ptr %pairs_raw, null
   %bt_oom = or i1 %bd_n, %pr_n

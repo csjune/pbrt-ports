@@ -123,9 +123,9 @@ declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
 declare float @pbrt_clampf(float, float, float) memory(none)
 declare <4 x float> @lml_exp4f(<4 x float>) memory(none)
-declare i64 @lml_time_now_ns()
+declare i64 @lml_time_monotonic_ns()
 declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
-declare void @pbrt_exr_set_render_time(float)
+declare void @pbrt_exr_set_default_render_time_sec(float)
 
 declare void @lml_rng_set_sequence(ptr, i64, i64)
 declare float @lml_rng_uniform_f32(ptr)
@@ -258,7 +258,7 @@ entry:
   ret <4 x float> %res
 }
 
-declare float @pbrt_sample_exponential_inv(float, float) nounwind memory(none)
+declare float @pbrt_sample_exponential_with_inv_rate(float, float) nounwind memory(none)
 
 define internal i32 @volpath_mat_is_pure_delta_fast(ptr readonly captures(none) %mats, i32 %n_mats, i32 %mat_id, i32 %mk, i32 %do_reg) nounwind memory(read) alwaysinline {
 entry:
@@ -757,7 +757,7 @@ rt_in_loop:
   %ru_in = phi <4 x float> [ %ru_s, %rt_seg_prep ], [ %ru_up, %rt_step_cont ]
   %u_in = phi float [ %u_rt_s, %rt_seg_prep ], [ %u_rt_n, %rt_step_cont ]
 
-  %dt_step = call float @pbrt_sample_exponential_inv(float %u_in, float %inv_maj0)
+  %dt_step = call float @pbrt_sample_exponential_with_inv_rate(float %u_in, float %inv_maj0)
   %t_next = fadd float %t_cur, %dt_step
   %u_rt_n = call float @lml_rng_uniform_f32(ptr %rng)
   %in_seg = fcmp olt float %t_next, %seg_t1
@@ -1281,7 +1281,7 @@ m_in_loop:
   %rl_in = phi <4 x float> [ %rl_ms, %m_seg_prep ], [ %rl_null, %m_null_cont ]
   %u_in_m = phi float [ %um_s, %m_seg_prep ], [ %u_maj_n, %m_null_cont ]
 
-  %mdt_st = call float @pbrt_sample_exponential_inv(float %u_in_m, float %inv_mm0)
+  %mdt_st = call float @pbrt_sample_exponential_with_inv_rate(float %u_in_m, float %inv_mm0)
   %mt_next = fadd float %mt_cur, %mdt_st
   %u_maj_n = call float @lml_rng_uniform_f32(ptr %rng)
   %m_in = fcmp olt float %mt_next, %ms_t1
@@ -2287,14 +2287,14 @@ run_tiles:
 
 define dso_local i32 @pbrt_render_volpath(ptr %sc, ptr %out_override) nounwind {
 entry:
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @pbrt_render_volpath_film(ptr %sc)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt_ns = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt_ns to double
   %dt_s = fmul double %dt_d, 1.0e-9
   %dt_f = fptrunc double %dt_s to float
-  call void @pbrt_exr_set_render_time(float %dt_f)
+  call void @pbrt_exr_set_default_render_time_sec(float %dt_f)
   %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %wok
 }

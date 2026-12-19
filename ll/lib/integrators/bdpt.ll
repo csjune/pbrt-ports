@@ -107,9 +107,9 @@ declare float @llvm.fmuladd.f32(float, float, float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg)
 
-declare i64 @lml_time_now_ns()
+declare i64 @lml_time_monotonic_ns()
 declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
-declare void @pbrt_exr_set_render_time(float)
+declare void @pbrt_exr_set_default_render_time_sec(float)
 declare float @lml_acosf(float) memory(none)
 declare float @lml_atan2f(float, float) memory(none)
 declare float @pbrt_clampf(float, float, float) memory(none)
@@ -124,7 +124,7 @@ declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
@@ -1290,7 +1290,7 @@ le_spot:
   %cfall_s = load float, ptr %f7, align 4
   %wl_s = call %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f %u1, float %ctot_s)
   %pdir_s = call float @pbrt_uniform_cone_pdf(float %ctot_s)
-  %fr_s = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %ax_s)
+  %fr_s = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %ax_s)
   %dir_s = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr_s, %struct.Vec3f %wl_s)
   %ct_s = extractvalue %struct.Vec3f %wl_s, 2
   %in_c = fcmp oge float %ct_s, %cfall_s
@@ -1317,7 +1317,7 @@ le_distant:
   %rad_d_ok = fcmp ogt float %rad_d0, 0x3F1A36E2E0000000
   %rad_d = select i1 %rad_d_ok, float %rad_d0, float 1.0
   %ctr_d = load %struct.Vec3f, ptr %f14, align 4
-  %fr_d = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %wi_d)
+  %fr_d = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %wi_d)
   %cd_d = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u1)
   %cdx_d = extractvalue %struct.Vec2f %cd_d, 0
   %cdy_d = extractvalue %struct.Vec2f %cd_d, 1
@@ -1381,7 +1381,7 @@ la_dir_done:
   %zpd_a = fcmp ole float %pdir_a, 0.0
   br i1 %zpd_a, label %fail, label %la_fin
 la_fin:
-  %fr_a = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %nl_a)
+  %fr_a = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %nl_a)
   %dir_a = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr_a, %struct.Vec3f %wl_a)
   %L_a = call <4 x float> @pbrt_light_area_l(ptr %light, %struct.Vec3f %nl_a, %struct.Vec3f %dir_a, <4 x float> %lams)
   br label %store_out
@@ -1408,7 +1408,7 @@ sky_disk:
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
   %ctr_u = load %struct.Vec3f, ptr %f14, align 4
   %ndir_u = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dir_u)
-  %fr_u = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %ndir_u)
+  %fr_u = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %ndir_u)
   %cd_u = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u2)
   %cdx_u = extractvalue %struct.Vec2f %cd_u, 0
   %cdy_u = extractvalue %struct.Vec2f %cd_u, 1
@@ -1442,7 +1442,7 @@ li_ok:
   %rad_i_ok = fcmp ogt float %rad_i0, 0x3F1A36E2E0000000
   %rad_i = select i1 %rad_i_ok, float %rad_i0, float 1.0
   %ctr_i = load %struct.Vec3f, ptr %f14, align 4
-  %fr_i = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %wi_i)
+  %fr_i = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %wi_i)
   %cd_i = call %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u2)
   %cdx_i = extractvalue %struct.Vec2f %cd_i, 0
   %cdy_i = extractvalue %struct.Vec2f %cd_i, 1
@@ -3982,9 +3982,9 @@ entry:
   %x1 = load i32, ptr %x1p, align 4
   %y1 = load i32, ptr %y1p, align 4
 
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @bdpt_tile_worker, ptr %ctx)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
 
   call void @pbrt_light_sampler_free(ptr %power_ls)
 
@@ -4000,7 +4000,7 @@ entry:
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 

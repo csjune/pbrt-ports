@@ -33,7 +33,7 @@ declare i32 @lml_buf_push_u8(ptr, i8)
 declare i32 @lml_buf_push_cstr(ptr, ptr)
 declare void @lml_stdout_write(ptr, i32)
 declare i32 @lml_str_len(ptr)
-declare i32 @lml_str_eq_icase(ptr, ptr)
+declare i32 @lml_str_eq_ascii_icase(ptr, ptr)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i8.i64(ptr, i8, i64, i1)
 
@@ -1512,9 +1512,9 @@ chk_req:
 
 chk_m:
   %ms = load ptr, ptr %metric_s, align 8
-  %m0 = call i32 @lml_str_eq_icase(ptr %ms, ptr @s_e_mae)
-  %m1 = call i32 @lml_str_eq_icase(ptr %ms, ptr @s_e_mse)
-  %m2 = call i32 @lml_str_eq_icase(ptr %ms, ptr @s_e_mrse)
+  %m0 = call i32 @lml_str_eq_ascii_icase(ptr %ms, ptr @s_e_mae)
+  %m1 = call i32 @lml_str_eq_ascii_icase(ptr %ms, ptr @s_e_mse)
+  %m2 = call i32 @lml_str_eq_ascii_icase(ptr %ms, ptr @s_e_mrse)
   %b0 = icmp ne i32 %m0, 0
   %b1 = icmp ne i32 %m1, 0
   %b2 = icmp ne i32 %m2, 0

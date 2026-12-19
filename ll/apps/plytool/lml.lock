@@ -12,27 +12,27 @@
     },
     "lml/core": {
       "spec": "github:lml-pkg/lml-std@main#core",
-      "commit": "b339fea1cc61e83f47d1da887f16cb702a0387ae"
+      "commit": "161d0c127812f96ffb9562e4bc364aaf1644796b"
     },
     "lml/fs": {
       "spec": "github:lml-pkg/lml-std@main#fs",
-      "commit": "b339fea1cc61e83f47d1da887f16cb702a0387ae"
+      "commit": "161d0c127812f96ffb9562e4bc364aaf1644796b"
     },
     "lml/math": {
       "spec": "github:lml-pkg/lml-std@main#math",
-      "commit": "b339fea1cc61e83f47d1da887f16cb702a0387ae"
+      "commit": "161d0c127812f96ffb9562e4bc364aaf1644796b"
     },
     "lml/thread": {
       "spec": "github:lml-pkg/lml-std@main#thread",
-      "commit": "b339fea1cc61e83f47d1da887f16cb702a0387ae"
+      "commit": "161d0c127812f96ffb9562e4bc364aaf1644796b"
     },
     "lml/compress": {
       "spec": "github:lml-pkg/lml-std@main#compress",
-      "commit": "b339fea1cc61e83f47d1da887f16cb702a0387ae"
+      "commit": "161d0c127812f96ffb9562e4bc364aaf1644796b"
     },
     "lml/cli": {
       "spec": "github:lml-pkg/lml-std@main#cli",
-      "commit": "b339fea1cc61e83f47d1da887f16cb702a0387ae"
+      "commit": "161d0c127812f96ffb9562e4bc364aaf1644796b"
     },
     "pbrt/math_core": {
       "spec": "path:../math"
@@ -42,31 +42,31 @@
     },
     "lml-ext/linalg": {
       "spec": "github:lml-pkg/lml-ext@main#linalg",
-      "commit": "abf2fcec00027e73d0ce0e47e3e05958fa45d037"
+      "commit": "375cdd3cdfa3f9f4be34e9252774ba32146e40ee"
     },
     "lml-ext/color": {
       "spec": "github:lml-pkg/lml-ext@main#color",
-      "commit": "abf2fcec00027e73d0ce0e47e3e05958fa45d037"
+      "commit": "375cdd3cdfa3f9f4be34e9252774ba32146e40ee"
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
-      "commit": "abf2fcec00027e73d0ce0e47e3e05958fa45d037"
+      "commit": "375cdd3cdfa3f9f4be34e9252774ba32146e40ee"
     },
     "lml-ext/exr": {
       "spec": "github:lml-pkg/lml-ext@main#exr",
-      "commit": "abf2fcec00027e73d0ce0e47e3e05958fa45d037"
+      "commit": "375cdd3cdfa3f9f4be34e9252774ba32146e40ee"
     },
     "lml-ext/imgproc": {
       "spec": "github:lml-pkg/lml-ext@main#imgproc",
-      "commit": "abf2fcec00027e73d0ce0e47e3e05958fa45d037"
+      "commit": "375cdd3cdfa3f9f4be34e9252774ba32146e40ee"
     },
     "lml-ext/ply": {
       "spec": "github:lml-pkg/lml-ext@main#ply",
-      "commit": "abf2fcec00027e73d0ce0e47e3e05958fa45d037"
+      "commit": "375cdd3cdfa3f9f4be34e9252774ba32146e40ee"
     },
     "lml-ext/mesh": {
       "spec": "github:lml-pkg/lml-ext@main#mesh",
-      "commit": "abf2fcec00027e73d0ce0e47e3e05958fa45d037"
+      "commit": "375cdd3cdfa3f9f4be34e9252774ba32146e40ee"
     }
   }
 }

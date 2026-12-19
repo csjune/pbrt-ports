@@ -8,7 +8,7 @@ declare i32 @lml_nanovdb_read_file_status(ptr, ptr, ptr)
 declare void @lml_nanovdb_free(ptr)
 declare i32 @lml_nanovdb_grid_class(ptr)
 declare i32 @lml_nanovdb_grid_type(ptr)
-declare void @lml_nanovdb_world_bounds(ptr, ptr, ptr)
+declare void @lml_nanovdb_world_bounds_f64(ptr, ptr, ptr)
 declare void @lml_nanovdb_index_bounds(ptr, ptr, ptr)
 declare void @lml_nanovdb_accessor_init(ptr, ptr)
 declare float @lml_nanovdb_accessor_get(ptr, i32, i32, i32)
@@ -550,7 +550,7 @@ init_acc:
   %wb3p = getelementptr double, ptr %world, i64 3
   %wb4p = getelementptr double, ptr %world, i64 4
   %wb5p = getelementptr double, ptr %world, i64 5
-  call void @lml_nanovdb_world_bounds(ptr %grid, ptr %wb0p, ptr %wb3p)
+  call void @lml_nanovdb_world_bounds_f64(ptr %grid, ptr %wb0p, ptr %wb3p)
   %wb0d = load double, ptr %wb0p, align 1
   %wb1d = load double, ptr %wb1p, align 1
   %wb2d = load double, ptr %wb2p, align 1

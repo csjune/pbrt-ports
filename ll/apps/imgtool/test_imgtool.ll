@@ -44,9 +44,9 @@ declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
 declare i32 @pbrt_image_read(ptr, ptr)
 declare ptr @pbrt_read_entire_file(ptr, ptr)
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
-declare i64 @lml_sys1(i32, i64)
-declare i64 @lml_sys2(i32, i64, i64)
-declare i64 @lml_sys3(i32, i64, i64, i64)
+declare i64 @lml_linux_syscall1_by_id(i32, i64)
+declare i64 @lml_linux_syscall2_by_id(i32, i64, i64)
+declare i64 @lml_linux_syscall3_by_id(i32, i64, i64, i64)
 declare void @pbrt_mat3_mul(ptr, ptr, ptr)
 declare i32 @lml_hdr_encode(ptr, ptr, ptr)
 declare i32 @lml_hdr_decode(ptr, i64, ptr)
@@ -209,21 +209,21 @@ declare i32 @imgtool_cmd_noisybit(i32, ptr)
 define internal void @test_unlink(ptr %path) nounwind {
 entry:
   %p = ptrtoint ptr %path to i64
-  %r = call i64 @lml_sys3(i32 15, i64 -100, i64 %p, i64 0)
+  %r = call i64 @lml_linux_syscall3_by_id(i32 15, i64 -100, i64 %p, i64 0)
   ret void
 }
 
 define internal i64 @test_getcwd(ptr %buf, i64 %sz) nounwind {
 entry:
   %p = ptrtoint ptr %buf to i64
-  %r = call i64 @lml_sys2(i32 9, i64 %p, i64 %sz)
+  %r = call i64 @lml_linux_syscall2_by_id(i32 9, i64 %p, i64 %sz)
   ret i64 %r
 }
 
 define internal i64 @test_chdir(ptr %path) nounwind {
 entry:
   %p = ptrtoint ptr %path to i64
-  %r = call i64 @lml_sys1(i32 10, i64 %p)
+  %r = call i64 @lml_linux_syscall1_by_id(i32 10, i64 %p)
   ret i64 %r
 }
 

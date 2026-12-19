@@ -62,7 +62,7 @@ declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none
 declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
-declare void @pbrt_coordinate_system(%struct.Vec3f, ptr captures(none), ptr captures(none)) memory(argmem: write)
+declare void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr captures(none), ptr captures(none)) memory(argmem: write)
 declare %struct.Bounds3f @pbrt_bounds3_empty() memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f) memory(none)
 
@@ -261,7 +261,7 @@ entry:
 ; The path is segment ID - first ID, read high bit first at the stored depth.
 %struct.CurveParent = type { [64 x i8], [24 x i8], i32, i32, i32 }
 
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare ptr @lml_realloc(ptr, i64)
 declare void @lml_free(ptr)
 
@@ -330,7 +330,7 @@ allocate:
   %bits = select i1 %first, i32 8, i32 %shift
   %bits64 = zext i32 %bits to i64
   %size = shl i64 %stride, %bits64
-  %page = call ptr @pbrt_alloc_dense(i64 %size)
+  %page = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %size)
   %oom = icmp eq ptr %page, null
   br i1 %oom, label %fail, label %commit
 commit:
@@ -401,7 +401,7 @@ lookup:
   %old = getelementptr i8, ptr %handle, i64 -1
   br i1 %empty, label %init, label %reserve
 init:
-  %new = call ptr @pbrt_alloc_dense(i64 ptrtoint (ptr getelementptr (%struct.CurveStore, ptr null, i64 1) to i64))
+  %new = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 ptrtoint (ptr getelementptr (%struct.CurveStore, ptr null, i64 1) to i64))
   %oom = icmp eq ptr %new, null
   br i1 %oom, label %fail, label %publish
 publish:
@@ -1514,7 +1514,7 @@ basis_norm:
   br label %basis_ready
 
 basis_fb:
-  call void @pbrt_coordinate_system(%struct.Vec3f %dir, ptr %dx_fb, ptr %dy_fb)
+  call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %dir, ptr %dx_fb, ptr %dy_fb)
   %up_b = load %struct.Vec3f, ptr %dx_fb, align 4
   br label %basis_ready
 

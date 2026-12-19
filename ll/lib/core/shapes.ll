@@ -61,10 +61,10 @@ declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare void @pbrt_coordinate_system(%struct.Vec3f, ptr captures(none), ptr captures(none)) memory(argmem: write)
+declare void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr captures(none), ptr captures(none)) memory(argmem: write)
 declare %struct.Bounds3f @pbrt_bounds3_empty() memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_sample_uniform_triangle(%struct.Vec2f) memory(none)
+declare %struct.Vec3f @pbrt_sample_uniform_triangle_barycentric(%struct.Vec2f) memory(none)
 declare %struct.Bounds3f @pbrt_bilinear_bounds(ptr readonly captures(none)) memory(read)
 declare float @pbrt_bilinear_area(ptr readonly captures(none)) memory(read)
 declare i32 @pbrt_bilinear_intersect_p(ptr readonly captures(none), %struct.Vec3f, %struct.Vec3f, float) memory(read)
@@ -198,7 +198,7 @@ entry:
   %v1 = call %struct.Vec3f @load_v3(ptr %P, i32 %i1)
   %v2 = call %struct.Vec3f @load_v3(ptr %P, i32 %i2)
 
-  %b = call %struct.Vec3f @pbrt_sample_uniform_triangle(%struct.Vec2f %u)
+  %b = call %struct.Vec3f @pbrt_sample_uniform_triangle_barycentric(%struct.Vec2f %u)
   %b0 = extractvalue %struct.Vec3f %b, 0
   %b1 = extractvalue %struct.Vec3f %b, 1
   %b2 = extractvalue %struct.Vec3f %b, 2
@@ -766,7 +766,7 @@ uv_deriv:
 fb_deriv:
   ; v4 uses Cross(p2 - p0, p1 - p0) for the fallback frame.
   %fb_normal = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
-  call void @pbrt_coordinate_system(%struct.Vec3f %fb_normal, ptr %dpdu_a, ptr %dpdv_a)
+  call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %fb_normal, ptr %dpdu_a, ptr %dpdv_a)
   %dpdu_fb = load %struct.Vec3f, ptr %dpdu_a, align 4
   %dpdv_fb = load %struct.Vec3f, ptr %dpdv_a, align 4
   br label %done_deriv
@@ -835,7 +835,7 @@ degenerate_uv:
   %varying = fcmp ogt float %dn2, 0.0
   br i1 %varying, label %normal_frame, label %flat
 normal_frame:
-  call void @pbrt_coordinate_system(%struct.Vec3f %dn, ptr %f15, ptr %f16)
+  call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %dn, ptr %f15, ptr %f16)
   ret void
 flat:
   store %struct.Vec3f zeroinitializer, ptr %f15, align 4
@@ -2453,7 +2453,7 @@ entry:
 quadric:
   ; Map a unit world tangent parallelogram back to object area.
   %mi = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 1, i32 1
-  call void @pbrt_coordinate_system(%struct.Vec3f %n, ptr %tp, ptr %bp)
+  call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %n, ptr %tp, ptr %bp)
   %t = load %struct.Vec3f, ptr %tp, align 4
   %bit = load %struct.Vec3f, ptr %bp, align 4
   %ot = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi, %struct.Vec3f %t)

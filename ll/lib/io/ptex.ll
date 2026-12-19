@@ -3,13 +3,13 @@
 %struct.Vec3f = type { float, float, float }
 
 declare void @lml_thread_yield()
-declare void @lml_ptex_set_yield_hook(ptr) nounwind
+declare void @lml_ptex_set_global_yield_hook(ptr) nounwind
 
 declare i32 @lml_ptex_open_mem(ptr, i64, ptr) nounwind
 
 define dso_local i32 @pbrt_ptex_open_mem(ptr %buf, i64 %len, ptr %out_ptex) nounwind alwaysinline {
 entry:
-  call void @lml_ptex_set_yield_hook(ptr @lml_thread_yield)
+  call void @lml_ptex_set_global_yield_hook(ptr @lml_thread_yield)
   %result = call i32 @lml_ptex_open_mem(ptr %buf, i64 %len, ptr %out_ptex)
   ret i32 %result
 }
@@ -18,7 +18,7 @@ declare i32 @lml_ptex_open(ptr, ptr) nounwind
 
 define dso_local i32 @pbrt_ptex_open(ptr %path, ptr %out_ptex) nounwind alwaysinline {
 entry:
-  call void @lml_ptex_set_yield_hook(ptr @lml_thread_yield)
+  call void @lml_ptex_set_global_yield_hook(ptr @lml_thread_yield)
   %result = call i32 @lml_ptex_open(ptr %path, ptr %out_ptex)
   ret i32 %result
 }
@@ -63,11 +63,11 @@ entry:
   ret i32 %result
 }
 
-declare i32 @lml_ptex_face_res(ptr, i32, ptr, ptr) nounwind
+declare i32 @lml_ptex_face_resolution(ptr, i32, ptr, ptr) nounwind
 
-define dso_local i32 @pbrt_ptex_face_res(ptr %ptex, i32 %faceid, ptr %out_u, ptr %out_v) nounwind alwaysinline {
+define dso_local i32 @pbrt_ptex_face_resolution(ptr %ptex, i32 %faceid, ptr %out_u, ptr %out_v) nounwind alwaysinline {
 entry:
-  %result = call i32 @lml_ptex_face_res(ptr %ptex, i32 %faceid, ptr %out_u, ptr %out_v)
+  %result = call i32 @lml_ptex_face_resolution(ptr %ptex, i32 %faceid, ptr %out_u, ptr %out_v)
   ret i32 %result
 }
 
@@ -79,11 +79,11 @@ entry:
   ret i32 %result
 }
 
-declare i32 @lml_ptex_get_const(ptr, i32, i32, i32, ptr) nounwind
+declare i32 @lml_ptex_get_face_constant(ptr, i32, i32, i32, ptr) nounwind
 
-define dso_local i32 @pbrt_ptex_get_const(ptr %ptex, i32 %faceid, i32 %first_chan, i32 %n_chans, ptr %out_floats) nounwind alwaysinline {
+define dso_local i32 @pbrt_ptex_get_face_constant(ptr %ptex, i32 %faceid, i32 %first_chan, i32 %n_chans, ptr %out_floats) nounwind alwaysinline {
 entry:
-  %result = call i32 @lml_ptex_get_const(ptr %ptex, i32 %faceid, i32 %first_chan, i32 %n_chans, ptr %out_floats)
+  %result = call i32 @lml_ptex_get_face_constant(ptr %ptex, i32 %faceid, i32 %first_chan, i32 %n_chans, ptr %out_floats)
   ret i32 %result
 }
 
@@ -127,10 +127,10 @@ entry:
   ret %struct.Vec3f %result
 }
 
-declare float @lml_ptex_eval_float(ptr, i32, float, float, float, float, float, float) nounwind
+declare float @lml_ptex_eval_scalar(ptr, i32, float, float, float, float, float, float) nounwind
 
-define dso_local float @pbrt_ptex_eval_float(ptr captures(address_is_null) %ptex, i32 %faceid, float %u, float %v, float %du1, float %dv1, float %du2, float %dv2) nounwind alwaysinline {
+define dso_local float @pbrt_ptex_eval_scalar(ptr captures(address_is_null) %ptex, i32 %faceid, float %u, float %v, float %du1, float %dv1, float %du2, float %dv2) nounwind alwaysinline {
 entry:
-  %result = call float @lml_ptex_eval_float(ptr %ptex, i32 %faceid, float %u, float %v, float %du1, float %dv1, float %du2, float %dv2)
+  %result = call float @lml_ptex_eval_scalar(ptr %ptex, i32 %faceid, float %u, float %v, float %du1, float %dv1, float %du2, float %dv2)
   ret float %result
 }

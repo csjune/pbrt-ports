@@ -35,7 +35,7 @@ declare i32 @lml_buf_push_u8(ptr, i8)
 declare i32 @lml_buf_push_bytes(ptr, ptr, i32)
 declare i32 @lml_str_len(ptr)
 declare ptr @lml_strdup(ptr)
-declare i32 @lml_str_eq_icase(ptr, ptr)
+declare i32 @lml_str_eq_ascii_icase(ptr, ptr)
 declare i32 @lml_str_cmp(ptr, ptr)
 declare i32 @lml_str_starts_with(ptr, ptr)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
@@ -99,8 +99,8 @@ declare void @pbrt_err(ptr)
 ; EXR / PNG Header Metadata Peek & Chromaticities Writer
 ; ============================================================================
 
-declare void @lml_color_white_balance(float, float, float, float, ptr) nounwind
-declare void @lml_color_conversion(ptr, ptr, ptr) nounwind
+declare void @lml_color_white_balance_matrix(float, float, float, float, ptr) nounwind
+declare void @lml_color_rgb_conversion_matrix(ptr, ptr, ptr) nounwind
 declare i1 @lml_color_chroma_close(float, float) nounwind memory(none)
 
 define dso_local i1 @imgtool_chroma_close(float %a, float %b) nounwind memory(none) alwaysinline {
@@ -486,7 +486,7 @@ chk_ext:
 cmp_ext:
   %eoff = sub i64 %plen, 4
   %ext = getelementptr i8, ptr %path, i64 %eoff
-  %is_exr = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_exr)
+  %is_exr = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_exr)
   %b_exr = icmp ne i32 %is_exr, 0
   br i1 %b_exr, label %encode_exr, label %non_exr
 
@@ -934,13 +934,13 @@ ret_v:
 
 define dso_local void @imgtool_white_balance_mat(float %sx, float %sy, float %tx, float %ty, ptr %out_m) nounwind alwaysinline {
 entry:
-  call void @lml_color_white_balance(float %sx, float %sy, float %tx, float %ty, ptr %out_m)
+  call void @lml_color_white_balance_matrix(float %sx, float %sy, float %tx, float %ty, ptr %out_m)
   ret void
 }
 
 define dso_local void @imgtool_convert_cs_mat(ptr %src_cs, ptr %dst_cs, ptr %out_m) nounwind alwaysinline {
 entry:
-  call void @lml_color_conversion(ptr %src_cs, ptr %dst_cs, ptr %out_m)
+  call void @lml_color_rgb_conversion_matrix(ptr %src_cs, ptr %dst_cs, ptr %out_m)
   ret void
 }
 

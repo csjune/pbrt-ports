@@ -126,7 +126,7 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare float @pbrt_vec3_len(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_reflect(%struct.Vec3f, %struct.Vec3f)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f)
@@ -2410,7 +2410,7 @@ entry:
 ret0:
   ret %struct.BSDFSample zeroinitializer
 eval:
-  %fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %ns)
+  %fr = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %ns)
   %wi_w = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr, %struct.Vec3f %wi_loc)
   %eta = call float @bss_safe_eta(float %eta_in)
   %inv_eta = fdiv contract nsz float 1.0, %eta
@@ -2501,7 +2501,7 @@ build_seg:
 
 pick_axis:
   ; Exact v4 Frame::FromX(ns) for u1 < 0.25, Frame::FromY(ns) for u1 < 0.5, Frame::FromZ(ns) otherwise
-  %base = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %ns)
+  %base = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %ns)
   %vx = extractvalue %struct.Frame %base, 0
   %vy = extractvalue %struct.Frame %base, 1
   %vz = extractvalue %struct.Frame %base, 2

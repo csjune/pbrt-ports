@@ -73,7 +73,7 @@
 }
 @g_flt_cache = internal global [16 x %struct.FilterSamplerSlot] zeroinitializer, align 64
 
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare void @lml_free(ptr)
 declare void @lml_thread_yield()
 declare float @llvm.fabs.f32(float)
@@ -106,7 +106,7 @@ declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare void @pbrt_mat3_mul(ptr, ptr, ptr)
@@ -451,10 +451,10 @@ declare float @lml_rng_uniform_f32(ptr)
 declare i64 @pbrt_encode_morton2(i32, i32)
 declare float @pbrt_sobol_sample(i64, i32, i32, i32)
 declare void @pbrt_sobol_simd_init()
-declare <8 x float> @pbrt_sobol_sample_block8_fast(i64, i32, <8 x i32>, i32) memory(read)
+declare <8 x float> @pbrt_sobol_sample_prepared_block8(i64, i32, <8 x i32>, i32) memory(read)
 declare %struct.Ray @pbrt_realistic_generate_ray(ptr, i32, %struct.Vec2f, %struct.Vec2f, float, i32)
 declare %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f)
-declare float @pbrt_radical_inverse(i32, i64)
+declare float @pbrt_radical_inverse_indexed(i32, i64)
 declare void @pbrt_halton_lut_init()
 declare float @pbrt_halton_scrambled_radical_inverse(i32, i64, i32)
 declare float @pbrt_halton_scrambled_radical_inverse_preinitialized(i32, i64, i32)
@@ -1366,7 +1366,7 @@ do_clamp:
 
 do_alloc:
   %bytes = shl i64 %npix, 5 ; four doubles per pixel (sensor RGB, weight)
-  %pix = call ptr @pbrt_alloc_dense(i64 %bytes)
+  %pix = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %bytes)
   %pix_n = icmp eq ptr %pix, null
   br i1 %pix_n, label %ret_fail0, label %store_ok
 
@@ -2212,7 +2212,7 @@ alloc_ok:
   br i1 %np_hi, label %done, label %alloc_go
 alloc_go:
   %bytes = mul i64 %npix, 24 ; three atomic doubles per pixel
-  %buf = call ptr @pbrt_alloc_dense(i64 %bytes)
+  %buf = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %bytes)
   store ptr %buf, ptr %f10, align 8
   br label %done
 done:
@@ -3643,7 +3643,7 @@ entry:
   %sv6 = insertelement <8 x i32> %sv5, i32 %sd6, i32 6
   %sv7 = insertelement <8 x i32> %sv6, i32 %sd7, i32 7
   %s64 = zext i32 %sidx to i64
-  %vals = call <8 x float> @pbrt_sobol_sample_block8_fast(i64 %s64, i32 %blk_idx, <8 x i32> %sv7, i32 1)
+  %vals = call <8 x float> @pbrt_sobol_sample_prepared_block8(i64 %s64, i32 %blk_idx, <8 x i32> %sv7, i32 1)
   store <8 x float> %vals, ptr %f12, align 4
   store i32 %blk_idx, ptr %f10, align 4
   ret void
@@ -3922,8 +3922,8 @@ halton_pix:
   %hidx = load i64, ptr %f4, align 8
   %hx = lshr i64 %hidx, 7
   %hy = udiv i64 %hidx, 243
-  %ux = call float @pbrt_radical_inverse(i32 0, i64 %hx)
-  %uy = call float @pbrt_radical_inverse(i32 1, i64 %hy)
+  %ux = call float @pbrt_radical_inverse_indexed(i32 0, i64 %hx)
+  %uy = call float @pbrt_radical_inverse_indexed(i32 1, i64 %hy)
   %r0 = insertvalue %struct.Vec2f poison, float %ux, 0
   %r1 = insertvalue %struct.Vec2f %r0, float %uy, 1
   ret %struct.Vec2f %r1
@@ -4021,7 +4021,7 @@ step:
   %ryd_s = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %rd, %struct.Vec3f %ddy1)
   %ryd_n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ryd_s)
 
-  %frm = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %rd_n)
+  %frm = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %rd_n)
   %dxf_l0 = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %frm, %struct.Vec3f %rxd_n)
   %dxf_l = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dxf_l0)
   %dxf = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %dxf_l, %struct.Vec3f %zvec)
@@ -4279,7 +4279,7 @@ do_approx:
   %ncam0 = call %struct.Vec3f @pbrt_vec3_make(float %ncx, float %ncy, float %ncz)
   %ncam = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ncam0)
 
-  %frm = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %pdir)
+  %frm = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %pdir)
   %ndz = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %frm, %struct.Vec3f %ncam)
   %ndz_z = extractvalue %struct.Vec3f %ndz, 2
   %d = fmul float %ndz_z, %plen

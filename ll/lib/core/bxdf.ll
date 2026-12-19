@@ -88,8 +88,8 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
-declare void @pbrt_coordinate_system(%struct.Vec3f, ptr, ptr)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
+declare void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr, ptr)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 
@@ -123,7 +123,7 @@ declare float @pbrt_tr_d_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3
 declare %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec2f)
 
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr, float, float, float, float, float, float)
-declare float @pbrt_mipmap_lookup_float(ptr, float, float, float, float, float, float)
+declare float @pbrt_mipmap_lookup_scalar(ptr, float, float, float, float, float, float)
 declare %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f)
 declare %struct.Vec3f @pbrt_proc_tex_eval_rgb_face(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32)
 declare float @pbrt_proc_tex_eval_float_face(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32)
@@ -939,7 +939,7 @@ do_img_lu:
   %dsdy = fmul float %us, %dudy
   %dtdy0 = fmul float %vs, %dvdy
   %dtdy = fneg float %dtdy0
-  %v = call float @pbrt_mipmap_lookup_float(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
+  %v = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
   ret float %v
 }
 
@@ -1107,7 +1107,7 @@ bump_tri_ss:
   %ss_sn = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %ts_sn, %struct.Vec3f %ns)
   br label %bump_tang_done
 bump_tri_cs:
-  call void @pbrt_coordinate_system(%struct.Vec3f %ns, ptr %cs_ss_a, ptr %cs_ts_a)
+  call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %ns, ptr %cs_ss_a, ptr %cs_ts_a)
   %ss_cs = load %struct.Vec3f, ptr %cs_ss_a, align 4
   %ts_cs = load %struct.Vec3f, ptr %cs_ts_a, align 4
   br label %bump_tang_done
@@ -3107,7 +3107,7 @@ build:
   %f2 = insertvalue %struct.Frame %f1, %struct.Vec3f %ns, 2
   ret %struct.Frame %f2
 fb:
-  %fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %ns)
+  %fr = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %ns)
   ret %struct.Frame %fr
 }
 

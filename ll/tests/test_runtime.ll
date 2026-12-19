@@ -13,8 +13,8 @@ declare void @lml_buf_free(ptr)
 declare i32 @lml_str_eq(ptr, ptr)
 
 ; OS layer
-declare i32 @lml_thread_num_cpus()
-declare i64 @lml_time_now_ns()
+declare i32 @lml_thread_affinity_cpu_count()
+declare i64 @lml_time_monotonic_ns()
 declare i32 @lml_thread_spawn(ptr, ptr, ptr, i64)
 declare void @lml_thread_join(ptr)
 declare i64 @lml_fs_open(ptr, i32, i32)
@@ -83,8 +83,8 @@ declare void @lml_sincosf(float, ptr, ptr)
 declare float @lml_expf(float)
 declare float @lml_logf(float)
 declare float @lml_erfinvf(float)
-declare float @lml_fast_expf(float)
-declare <4 x float> @lml_fast_exp4f(<4 x float>)
+declare float @lml_expf_approx(float)
+declare <4 x float> @lml_exp4f_approx(<4 x float>)
 declare float @lml_frexpf(float, ptr)
 declare double @llvm.fabs.f64(double)
 declare float @llvm.fabs.f32(float)
@@ -214,9 +214,9 @@ entry:
   %sc_c = alloca float, align 4
 
   ; 1. OS CPU count & monotonic clock
-  %ncpu = call i32 @lml_thread_num_cpus()
-  %t0 = call i64 @lml_time_now_ns()
-  %t1 = call i64 @lml_time_now_ns()
+  %ncpu = call i32 @lml_thread_affinity_cpu_count()
+  %t0 = call i64 @lml_time_monotonic_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %o1 = icmp sge i32 %ncpu, 1
   %o2 = icmp sgt i64 %t0, 0
   %o3 = icmp sge i64 %t1, %t0
@@ -499,7 +499,7 @@ entry:
   %m64oki = zext i1 %m64ok to i32
   call void @lml_test_record(ptr @t_libm64, i32 %m64oki)
 
-  ; 11. libm_f32 + frexpf + erfinvf + SIMD fast_exp4f
+  ; 11. libm_f32 + frexpf + erfinvf + SIMD exp4f_approx
   %fs1 = call float @lml_sinf(float 1.0)
   %fc1 = call float @lml_cosf(float 1.0)
   %fe1 = call float @lml_expf(float 1.0)
@@ -507,7 +507,7 @@ entry:
   %frx = call float @lml_frexpf(float 6.0, ptr %fexp) ; 0.75 * 2^3
   %fexv = load i32, ptr %fexp, align 4
   %einv = call float @lml_erfinvf(float 0.5) ; ~0.47693628
-  %fex4 = call <4 x float> @lml_fast_exp4f(<4 x float> <float 0.0, float 1.0, float -1.0, float 2.0>)
+  %fex4 = call <4 x float> @lml_exp4f_approx(<4 x float> <float 0.0, float 1.0, float -1.0, float 2.0>)
   %v0 = extractelement <4 x float> %fex4, i32 0
   %v1 = extractelement <4 x float> %fex4, i32 1
   %v2 = extractelement <4 x float> %fex4, i32 2
@@ -565,16 +565,16 @@ entry:
   %eb2 = and i1 %ea3, %ea4
   %eb3 = and i1 %eb1, %eb2
   %eb4 = and i1 %eb3, %ea5
-  ; Regression checks: fast_expf/fast_exp4f NaN/Inf/large-x, sinf(-0.0) sign, expf/logf <= 1 ULP
-  %fxf_big = call float @lml_fast_expf(float 0x4202A05F20000000) ; 1e10
-  %fxf_pinf = call float @lml_fast_expf(float 0x7FF0000000000000)
-  %fxf_ninf = call float @lml_fast_expf(float 0xFFF0000000000000)
-  %fxf_nan = call float @lml_fast_expf(float 0x7FF8000000000000)
+  ; Regression checks: expf_approx/exp4f_approx NaN/Inf/large-x, sinf(-0.0) sign, expf/logf <= 1 ULP
+  %fxf_big = call float @lml_expf_approx(float 0x4202A05F20000000) ; 1e10
+  %fxf_pinf = call float @lml_expf_approx(float 0x7FF0000000000000)
+  %fxf_ninf = call float @lml_expf_approx(float 0xFFF0000000000000)
+  %fxf_nan = call float @lml_expf_approx(float 0x7FF8000000000000)
   %r_fxb = fcmp oeq float %fxf_big, 0x7FF0000000000000
   %r_fxpi = fcmp oeq float %fxf_pinf, 0x7FF0000000000000
   %r_fxni = fcmp oeq float %fxf_ninf, 0.0
   %r_fxn = fcmp uno float %fxf_nan, %fxf_nan
-  %fx4_edge = call <4 x float> @lml_fast_exp4f(<4 x float> <float 0x7FF8000000000000, float 0x7FF0000000000000, float 0xFFF0000000000000, float 0.0>)
+  %fx4_edge = call <4 x float> @lml_exp4f_approx(<4 x float> <float 0x7FF8000000000000, float 0x7FF0000000000000, float 0xFFF0000000000000, float 0.0>)
   %fx4_0 = extractelement <4 x float> %fx4_edge, i32 0
   %fx4_1 = extractelement <4 x float> %fx4_edge, i32 1
   %fx4_2 = extractelement <4 x float> %fx4_edge, i32 2

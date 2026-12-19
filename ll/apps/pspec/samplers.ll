@@ -115,9 +115,9 @@ entry:
 declare i32 @lml_permutation_element(i32, i32, i32) nounwind memory(none)
 declare i64 @lml_encode_morton2(i32, i32) nounwind memory(none)
 declare float @lml_radical_inverse_with_base_f32(i64, i64, float, i64) nounwind memory(none)
-declare float @lml_owen_base3_f32(i64, i32) nounwind memory(none)
+declare float @lml_owen_scrambled_radical_inverse_base3_f32(i64, i32) nounwind memory(none)
 declare float @lml_sobol_sample(ptr, i64, i32, i32, i32) nounwind memory(read)
-declare i16 @lml_bluenoise_texel(ptr, i32, i32, i32) nounwind memory(read)
+declare i16 @lml_bluenoise_texel_u16(ptr, i32, i32, i32) nounwind memory(read)
 
 define internal float @sobol_sample_2d(i64 %index, i32 %dim, i32 %mode, i32 %hash) nounwind memory(read) {
 entry:
@@ -129,7 +129,7 @@ entry:
 define internal float @bluenoise_val(i32 %tex_idx, i32 %px, i32 %py) nounwind memory(read) {
 entry:
   ; Preserve pspec's [x][y] convention and single precision division.
-  %v16 = call i16 @lml_bluenoise_texel(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %py, i32 %px)
+  %v16 = call i16 @lml_bluenoise_texel_u16(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %py, i32 %px)
   %v32 = zext i16 %v16 to i32
   %vf = uitofp i32 %v32 to float
   %res = fdiv float %vf, 65535.0
@@ -965,7 +965,7 @@ ho_loop:
 ho_step:
   %hoi64 = sext i32 %hoi to i64
   %hox = call float @sobol_sample_2d(i64 %hoi64, i32 0, i32 3, i32 %hr0)
-  %hoy = call float @lml_owen_base3_f32(i64 %hoi64, i32 %hr1)
+  %hoy = call float @lml_owen_scrambled_radical_inverse_base3_f32(i64 %hoi64, i32 %hr1)
   %hob = shl i64 %hoi64, 1
   %hob1 = add i64 %hob, 1
   %hoxp = getelementptr float, ptr %out_pts, i64 %hob

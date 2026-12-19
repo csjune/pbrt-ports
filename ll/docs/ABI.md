@@ -4,10 +4,14 @@ This document is the single source of truth for cross-module `%struct.*` layouts
 
 ## 1. OS & Standard Library Layer (`lml-std` + `lib/os/`)
 
+The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/161d0c127812f96ffb9562e4bc364aaf1644796b/docs/API.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/375cdd3cdfa3f9f4be34e9252774ba32146e40ee/docs/API.md). Rebuild all callers together; prior link names are not aliases.
+
+`@pbrt_sobol_sample_block8` handles lazy setup. Call `@pbrt_sobol_sample_prepared_block8` only after the renderer's table is prepared. Both sample eight consecutive dimensions, not eight paths.
+
 Core OS, filesystem, math, compression, threading and TCP primitives come directly from [`lml-std`](https://github.com/lml-pkg/lml-std) (`lml/core`, `lml/fs`, `lml/math`, `lml/thread`, `lml/compress`, `lml/cli`, `lml/net`):
 - Process startup & args: `@lml_linux_save_startup`, `@lml_os_argc`, `@lml_os_argv`, `@lml_exit`
 - Streaming file I/O: `@lml_fs_open`, `@lml_fs_read`, `@lml_fs_write`, `@lml_fs_seek`, `@lml_fs_close`
-- Threading & clocks: `@lml_thread_spawn`, `@lml_thread_join`, `@lml_thread_num_cpus`, `@lml_thread_yield`, `@lml_futex_wait`, `@lml_futex_wake`, `@lml_time_now_ns`, `@lml_parallel_{init,cleanup,num_threads,for,for_2d}`
+- Threading & clocks: `@lml_thread_spawn`, `@lml_thread_join`, `@lml_thread_affinity_cpu_count`, `@lml_thread_yield`, `@lml_futex_wait`, `@lml_futex_wake`, `@lml_time_monotonic_ns`, `@lml_parallel_{init,cleanup,num_threads,for,for_2d}`
 - Arena, RNG, hash, fmt, libm, DEFLATE/zlib/gzip: `@lml_arena_*`, `@lml_rng_*`, `@lml_hash_*`/`@lml_mix_bits`/`@lml_murmur_hash64a`, `@lml_fmt_*`/`@lml_parse_*`, `@lml_{sin,cos,exp,pow,...}`, `@lml_{adler32,crc32,inflate_raw,deflate_raw,zlib_*,gzip_*}`
 - Display transport: `@lml_ipv4_parse_endpoint` returns the IPv4 address in network byte order and the port in host byte order. `@lml_tcp_connect_ipv4`, `@lml_tcp_send_all` and `@lml_tcp_close` own the Linux socket operations; `lib/io/display.ll` owns the tev protocol.
 
@@ -18,7 +22,7 @@ Core OS, filesystem, math, compression, threading and TCP primitives come direct
 | `@pbrt_entry` | `i32 ()` | Implemented by executable (`pbrt_main.ll`) or test runner (`test_main.ll`); called by `_start` -> `@pbrt_linux_start` after `@lml_linux_save_startup`. |
 | `@pbrt_os_mmap` | `ptr (i64 %bytes)` | Anonymous RW page mapping (`null` on error). |
 | `@pbrt_os_munmap` | `void (ptr %addr, i64 %bytes)` | Unmap pages from `@pbrt_os_mmap`. |
-| `@pbrt_alloc_dense` | `ptr (i64 %bytes)` | Zeroed `@lml_alloc_dense` buffer; release with `@lml_free`, **not** `@pbrt_os_munmap`. |
+| `@pbrt_alloc_zero_with_hugepage_hint` | `ptr (i64 %bytes)` | Zeroed `@lml_alloc_zero_with_hugepage_hint` buffer; release with `@lml_free`, **not** `@pbrt_os_munmap`. |
 | `@pbrt_os_madvise_hugepage` | `void (ptr %addr, i64 %bytes)` | Best-effort `@lml_advise_hugepage` hint. Does not change ownership. |
 
 ## 2. Core Runtime Structs (`lml-std` ABI-Compatible)
@@ -145,7 +149,7 @@ Core OS, filesystem, math, compression, threading and TCP primitives come direct
 
 `@pbrt_blp_intersect_hot` takes a hot bilinear patch, the ray origin and direction, `tMax` and three writable arrays of two floats each (`t`, `u`, `v`). It returns 0–2 intersections in increasing distance order. The FP32 solver needs no caller-supplied projection frame. The second root remains available to alpha-tested traversal.
 
-`PbrtTriMeshData` matches `LmlPlyMesh`, **not** the 80-byte `LmlPlyTriQuadMesh` used for mixed faces. The latter stores separate index buffers and optional face IDs in triangle-then-quad order. `@lml_ply_triquad_to_triangles` duplicates each quad ID for both output triangles. `plytool` passes the owned mesh to `@lml_mesh_displace_image` and frees it with `@lml_ply_triquad_free`. The renderer keeps non-displaced quads bilinear. `@pbrt_loopsubdiv_build` clamps levels to 0–5 and passes whole index triples to `@lml_mesh_loop_subdivide`.
+`PbrtTriMeshData` matches `LmlPlyMesh`, **not** the 80-byte `LmlPlyTriQuadMesh` used for mixed faces. The latter stores separate index buffers and optional face IDs in triangle-then-quad order. `@lml_ply_triquad_triangulate_inplace` duplicates each quad ID for both output triangles. `plytool` passes the owned mesh to `@lml_mesh_displace_triquad_from_image_inplace` and frees it with `@lml_ply_triquad_free`. The renderer keeps non-displaced quads bilinear. `@pbrt_loopsubdiv_build` clamps levels to 0–5 and passes whole index triples to `@lml_mesh_loop_subdivide`.
 
 ### Render-only triangle positions
 

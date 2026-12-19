@@ -21,9 +21,9 @@ declare float @lml_vec3_len_sq(%struct.Vec3f)
 declare float @lml_vec3_len_f32(%struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_normalize_f32(%struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
-declare void @lml_coordinate_system(%struct.Vec3f, ptr, ptr)
-declare float @lml_angle_between_f32(%struct.Vec3f, %struct.Vec3f)
-declare %struct.Frame @lml_frame_from_z(%struct.Vec3f)
+declare void @lml_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr, ptr)
+declare float @lml_angle_between_unit_vectors_rad_f32(%struct.Vec3f, %struct.Vec3f)
+declare %struct.Frame @lml_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @lml_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @lml_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare i32 @lml_octahedral_encode(%struct.Vec3f)
@@ -32,7 +32,7 @@ declare %struct.Bounds3f @lml_bounds3_empty()
 declare %struct.Bounds3f @lml_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @lml_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare float @lml_bounds3_surface_area(%struct.Bounds3f)
-declare i32 @lml_bounds3_max_dim(%struct.Bounds3f)
+declare i32 @lml_bounds3_longest_axis(%struct.Bounds3f)
 declare i32 @lml_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 
 declare void @lml_mat3_identity(ptr)
@@ -46,15 +46,15 @@ declare i32 @lml_mat4_invert_compensated(ptr, ptr)
 declare void @lml_xform_identity(ptr)
 declare void @lml_xform_translate(%struct.Vec3f, ptr)
 declare void @lml_xform_scale(float, float, float, ptr)
-declare void @lml_xform_rotate_f32(float, %struct.Vec3f, ptr)
+declare void @lml_xform_rotate_deg_f32(float, %struct.Vec3f, ptr)
 declare void @lml_xform_mul_compensated(ptr, ptr, ptr)
 declare %struct.Vec3f @lml_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @lml_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @lml_xform_apply_normal(ptr, %struct.Vec3f)
 declare void @lml_xform_look_at_compensated(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
-declare void @lml_xform_perspective_f32(float, float, float, ptr)
+declare void @lml_xform_perspective_fov_deg_f32(float, float, float, ptr)
 
-declare float @lml_noise3(float, float, float)
+declare float @lml_perlin_noise3(float, float, float)
 declare %struct.Vec3f @lml_eval_cubic_bezier(ptr, float, ptr)
 
 ; ============================================================================
@@ -121,18 +121,18 @@ define dso_local %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %v, %struct
   ret %struct.Vec3f %r
 }
 
-define dso_local void @pbrt_coordinate_system(%struct.Vec3f %v1, ptr %out_v2, ptr %out_v3) nounwind alwaysinline {
-  call void @lml_coordinate_system(%struct.Vec3f %v1, ptr %out_v2, ptr %out_v3)
+define dso_local void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %v1, ptr %out_v2, ptr %out_v3) nounwind alwaysinline {
+  call void @lml_orthonormal_basis_from_unit_vector(%struct.Vec3f %v1, ptr %out_v2, ptr %out_v3)
   ret void
 }
 
-define dso_local float @pbrt_angle_between(%struct.Vec3f %v1, %struct.Vec3f %v2) nounwind memory(none) alwaysinline {
-  %r = call float @lml_angle_between_f32(%struct.Vec3f %v1, %struct.Vec3f %v2)
+define dso_local float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %v1, %struct.Vec3f %v2) nounwind memory(none) alwaysinline {
+  %r = call float @lml_angle_between_unit_vectors_rad_f32(%struct.Vec3f %v1, %struct.Vec3f %v2)
   ret float %r
 }
 
-define dso_local %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %z) nounwind memory(none) alwaysinline {
-  %r = call %struct.Frame @lml_frame_from_z(%struct.Vec3f %z)
+define dso_local %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %z) nounwind memory(none) alwaysinline {
+  %r = call %struct.Frame @lml_frame_from_unit_z(%struct.Vec3f %z)
   ret %struct.Frame %r
 }
 
@@ -176,8 +176,8 @@ define dso_local float @pbrt_bounds3_surface_area(%struct.Bounds3f %b) nounwind 
   ret float %r
 }
 
-define dso_local i32 @pbrt_bounds3_max_dim(%struct.Bounds3f %b) nounwind memory(none) alwaysinline {
-  %r = call i32 @lml_bounds3_max_dim(%struct.Bounds3f %b)
+define dso_local i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f %b) nounwind memory(none) alwaysinline {
+  %r = call i32 @lml_bounds3_longest_axis(%struct.Bounds3f %b)
   ret i32 %r
 }
 
@@ -245,8 +245,8 @@ define dso_local void @pbrt_xform_scale(float %sx, float %sy, float %sz, ptr %ou
   ret void
 }
 
-define dso_local void @pbrt_xform_rotate(float %theta_deg, %struct.Vec3f %axis, ptr %out) nounwind alwaysinline {
-  call void @lml_xform_rotate_f32(float %theta_deg, %struct.Vec3f %axis, ptr %out)
+define dso_local void @pbrt_xform_rotate_deg(float %theta_deg, %struct.Vec3f %axis, ptr %out) nounwind alwaysinline {
+  call void @lml_xform_rotate_deg_f32(float %theta_deg, %struct.Vec3f %axis, ptr %out)
   ret void
 }
 
@@ -275,8 +275,8 @@ define dso_local void @pbrt_xform_look_at(%struct.Vec3f %pos, %struct.Vec3f %loo
   ret void
 }
 
-define dso_local void @pbrt_xform_perspective(float %fov_deg, float %n, float %f, ptr %out) nounwind alwaysinline {
-  call void @lml_xform_perspective_f32(float %fov_deg, float %n, float %f, ptr %out)
+define dso_local void @pbrt_xform_perspective_fov_deg(float %fov_deg, float %n, float %f, ptr %out) nounwind alwaysinline {
+  call void @lml_xform_perspective_fov_deg_f32(float %fov_deg, float %n, float %f, ptr %out)
   ret void
 }
 
@@ -284,8 +284,8 @@ define dso_local void @pbrt_xform_perspective(float %fov_deg, float %n, float %f
 ; Perlin Noise & Cubic Bezier Forwarding Shims
 ; ============================================================================
 
-define dso_local float @pbrt_noise3(float %x, float %y, float %z) nounwind memory(read) alwaysinline {
-  %r = call float @lml_noise3(float %x, float %y, float %z)
+define dso_local float @pbrt_perlin_noise3(float %x, float %y, float %z) nounwind memory(read) alwaysinline {
+  %r = call float @lml_perlin_noise3(float %x, float %y, float %z)
   ret float %r
 }
 

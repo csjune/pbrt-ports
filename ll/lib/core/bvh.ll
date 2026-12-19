@@ -219,7 +219,7 @@
 ;                  7:shapes, 8:n_shapes, 9:curves, 10:n_curves, 11:kdtree
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare ptr @lml_alloc(i64)
 declare void @lml_free(ptr)
 declare void @pbrt_error_exit(ptr)
@@ -255,7 +255,7 @@ declare %struct.Bounds3f @pbrt_bounds3_empty()
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
-declare i32 @pbrt_bounds3_max_dim(%struct.Bounds3f)
+declare i32 @pbrt_bounds3_longest_axis(%struct.Bounds3f)
 declare i32 @pbrt_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -2531,12 +2531,12 @@ do_build:
   %bp_bytes = shl i64 %tot64, 5
   %bprims = call ptr @alloc_aligned64(i64 %bp_bytes, ptr %raw_bprims)
   %ord_bytes = shl i64 %tot64, 3
-  %ordered = call ptr @pbrt_alloc_dense(i64 %ord_bytes)
+  %ordered = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ord_bytes)
   ; Max nodes in binary tree = 2 * tot - 1; +512 headroom enables lock-free parallel task slices (up to 256 tasks)
   %max_nodes0 = shl i64 %tot64, 1
   %max_nodes = add i64 %max_nodes0, 512
   %node_bytes = shl i64 %max_nodes, 5
-  %nodes = call ptr @pbrt_alloc_dense(i64 %node_bytes)
+  %nodes = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %node_bytes)
   %bp_n = icmp eq ptr %bprims, null
   %ord_n = icmp eq ptr %ordered, null
   %nd_n = icmp eq ptr %nodes, null
@@ -3219,7 +3219,7 @@ launch_tasks_go:
   ; Allocate exact-sized final_nodes (tot_nc * 32B) and compact in parallel!
   %tot_nc64 = sext i32 %tot_nc to i64
   %fin_bytes = shl i64 %tot_nc64, 5
-  %final_nodes = call ptr @pbrt_alloc_dense(i64 %fin_bytes)
+  %final_nodes = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %fin_bytes)
   %fin_ok = icmp ne ptr %final_nodes, null
   br i1 %fin_ok, label %par_reloc, label %inplace_reloc
 
@@ -3343,7 +3343,7 @@ install_bvh:
 define internal ptr @alloc_aligned64(i64 %bytes, ptr %out_raw) nounwind {
 entry:
   %pad = add i64 %bytes, 64
-  %raw = call ptr @pbrt_alloc_dense(i64 %pad)
+  %raw = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pad)
   store ptr %raw, ptr %out_raw, align 8
   %is_null = icmp eq ptr %raw, null
   br i1 %is_null, label %ret_null, label %align
@@ -4890,7 +4890,7 @@ entry:
 alloc_sub:
   %nc64 = sext i32 %nc to i64
   %sub_bytes = shl i64 %nc64, 2
-  %sub_info = call ptr @pbrt_alloc_dense(i64 %sub_bytes)
+  %sub_info = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sub_bytes)
   %sub_null = icmp eq ptr %sub_info, null
   br i1 %sub_null, label %done, label %sub_choose
 
@@ -5038,7 +5038,7 @@ choose_collapse:
 alloc_par_scr:
   %scr_szp = getelementptr %struct.MBVH8ParScratch, ptr null, i64 1
   %scr_sz = ptrtoint ptr %scr_szp to i64
-  %scr = call ptr @pbrt_alloc_dense(i64 %scr_sz)
+  %scr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %scr_sz)
   %scr_null = icmp eq ptr %scr, null
   br i1 %scr_null, label %ser_count, label %par_m_init
 
@@ -5357,7 +5357,7 @@ alloc_pack:
 
   %pack_sz_p = getelementptr %struct.MBVH8Pack, ptr null, i64 1
   %pack_sz = ptrtoint ptr %pack_sz_p to i64
-  %pack = call ptr @pbrt_alloc_dense(i64 %pack_sz)
+  %pack = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pack_sz)
   %pk_null = icmp eq ptr %pack, null
   br i1 %pk_null, label %fail_sub, label %alloc_fin_mbvh
 
@@ -5382,14 +5382,14 @@ alloc_fin_tri:
 
 alloc_fin_tb:
   %fin_tb_bytes = shl i64 %nt8_64, 2 ; 4B i32 meta_base per block
-  %fin_tb_a = call ptr @pbrt_alloc_dense(i64 %fin_tb_bytes)
+  %fin_tb_a = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %fin_tb_bytes)
   %ftb_null = icmp eq ptr %fin_tb_a, null
   br i1 %ftb_null, label %fail_fin_tv, label %alloc_fin_tp
 
 alloc_fin_tp:
   %nt8t_64 = sext i32 %n_tri8t to i64
   %fin_tp_bytes = shl i64 %nt8t_64, 3 ; 8B BVHPrimRef per actual opaque tri
-  %fin_tp_a = call ptr @pbrt_alloc_dense(i64 %fin_tp_bytes)
+  %fin_tp_a = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %fin_tp_bytes)
   %ftp_null = icmp eq ptr %fin_tp_a, null
   br i1 %ftp_null, label %fail_fin_tb, label %chk_fin_alpha
 
@@ -5413,14 +5413,14 @@ alloc_fin_alpha:
 
 alloc_fin_ab:
   %fin_ab_bytes = shl i64 %na64, 2 ; 4B i32 meta_base per alpha block
-  %fin_ab_a = call ptr @pbrt_alloc_dense(i64 %fin_ab_bytes)
+  %fin_ab_a = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %fin_ab_bytes)
   %fab_null = icmp eq ptr %fin_ab_a, null
   br i1 %fab_null, label %fail_fin_av, label %alloc_fin_al
 
 alloc_fin_al:
   %nat64 = sext i32 %n_alphat to i64
   %fin_al_bytes = mul i64 %nat64, 36 ; 36B AlphaLane per actual alpha tri!
-  %fin_al_a = call ptr @pbrt_alloc_dense(i64 %fin_al_bytes)
+  %fin_al_a = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %fin_al_bytes)
   %fal_null = icmp eq ptr %fin_al_a, null
   br i1 %fal_null, label %fail_fin_ab, label %chk_fin_hc
 

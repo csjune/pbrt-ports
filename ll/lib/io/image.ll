@@ -9,9 +9,9 @@
 ; Core / FS / Thread
 declare void @lml_free(ptr)
 declare i32 @lml_str_len(ptr)
-declare i32 @lml_str_eq_icase(ptr, ptr)
+declare i32 @lml_str_eq_ascii_icase(ptr, ptr)
 declare ptr @lml_fs_read_file_alloc(ptr, ptr)
-declare i32 @lml_fs_write_file_raw(ptr, ptr, i64)
+declare i32 @lml_fs_write_file_direct_status(ptr, ptr, i64)
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare i32 @lml_parallel_num_threads()
 declare void @lml_thread_yield()
@@ -27,33 +27,33 @@ declare i32 @lml_img_decode(ptr, i64, ptr)
 declare i32 @lml_img_encode(ptr, i32, ptr, ptr)
 
 ; lml-ext/exr
-declare void @lml_exr_set_parallel_hooks(ptr, ptr, ptr)
-declare void @lml_exr_set_render_time(float)
+declare void @lml_exr_set_global_parallel_hooks(ptr, ptr, ptr)
+declare void @lml_exr_set_default_render_time_sec(float)
 %struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float }
 declare i32 @lml_exr_decode_with_metadata(ptr, i64, ptr, ptr)
 declare i32 @lml_exr_decode(ptr, i64, ptr)
 declare i32 @lml_exr_encode(ptr, ptr, ptr)
 declare i32 @lml_exr_encode_with_metadata(ptr, i32, ptr, ptr, ptr)
 declare i32 @lml_exr_lines_per_block(i32)
-declare i32 @lml_exr_huf_decompress(ptr, i64, ptr, i64)
-declare void @lml_exr_wav2d_decode(ptr, i64, i32, i32, i32, i32, i16)
+declare i32 @lml_exr_huffman_decompress_u16(ptr, i64, ptr, i64)
+declare void @lml_exr_wav2d_decode_inplace(ptr, i64, i32, i32, i32, i32, i16)
 declare i32 @lml_exr_piz_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
 declare i32 @lml_exr_pxr24_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
 declare i16 @lml_exr_dwa_to_linear(i16)
-declare void @lml_exr_dwa_idct8x8(ptr, i32)
+declare void @lml_exr_dwa_idct8x8_inplace(ptr, i32)
 declare i32 @lml_exr_dwa_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
 declare i32 @lml_exr_decompress_block(i32, ptr, i64, ptr, i64, ptr, i32, i32, i32)
-declare i32 @lml_exr_decode_raw(ptr, i64, ptr, ptr, ptr, ptr, ptr)
+declare i32 @lml_exr_decode_interleaved_f32_alloc(ptr, i64, ptr, ptr, ptr, ptr, ptr)
 
 ; lml-ext/imgproc
-declare void @lml_imgproc_set_parallel_hooks(ptr, ptr)
-declare float @lml_aces_film(float)
+declare void @lml_imgproc_set_global_parallel_hooks(ptr, ptr)
+declare float @lml_aces_filmic_fit(float)
 declare float @lml_img_bilerp_channel_f32(ptr captures(address_is_null), float, float, i32, i32) nounwind memory(read)
 declare { float, float, float } @lml_img_bilerp_rgb_f32(ptr captures(address_is_null), float, float, i32) nounwind memory(read)
 declare void @lml_mipmap_free(ptr)
 declare { float, float, float } @lml_mipmap_lookup_rgb_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
 declare { float, float, float } @lml_mipmap_lookup_ewa_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
-declare float @lml_mipmap_lookup_float_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
+declare float @lml_mipmap_lookup_scalar_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
 
 ; lml-ext/ply
 declare void @lml_ply_free(ptr)
@@ -98,8 +98,8 @@ entry:
   %is_init = icmp ne i32 %done, 0
   br i1 %is_init, label %ret_done, label %do_init
 do_init:
-  call void @lml_exr_set_parallel_hooks(ptr @lml_parallel_for, ptr @lml_parallel_num_threads, ptr @lml_thread_yield)
-  call void @lml_imgproc_set_parallel_hooks(ptr @lml_parallel_for, ptr @lml_parallel_num_threads)
+  call void @lml_exr_set_global_parallel_hooks(ptr @lml_parallel_for, ptr @lml_parallel_num_threads, ptr @lml_thread_yield)
+  call void @lml_imgproc_set_global_parallel_hooks(ptr @lml_parallel_for, ptr @lml_parallel_num_threads)
   store atomic i32 1, ptr @g_io_hooks_init release, align 4
   ret void
 ret_done:
@@ -125,10 +125,10 @@ define dso_local ptr @pbrt_read_entire_file(ptr %path, ptr %out_len) nounwind al
   ret ptr %p
 }
 
-; Note: lml_fs_write_file_raw returns 0 on success (<0 on error);
+; Note: lml_fs_write_file_direct_status returns 0 on success (<0 on error);
 ; pbrt_write_entire_file returns 1 on success, 0 on failure.
 define dso_local i32 @pbrt_write_entire_file(ptr %path, ptr %data, i64 %len) nounwind alwaysinline {
-  %rc = call i32 @lml_fs_write_file_raw(ptr %path, ptr %data, i64 %len)
+  %rc = call i32 @lml_fs_write_file_direct_status(ptr %path, ptr %data, i64 %len)
   %ok = icmp eq i32 %rc, 0
   %res = zext i1 %ok to i32
   ret i32 %res
@@ -174,8 +174,8 @@ define dso_local %struct.Vec3f @pbrt_image_bilerp_rgb(ptr noalias captures(none)
   ret %struct.Vec3f %r
 }
 
-define dso_local float @pbrt_aces_film(float %x) nounwind memory(none) alwaysinline {
-  %r = call float @lml_aces_film(float %x)
+define dso_local float @pbrt_aces_filmic_fit(float %x) nounwind memory(none) alwaysinline {
+  %r = call float @lml_aces_filmic_fit(float %x)
   ret float %r
 }
 
@@ -486,7 +486,7 @@ entry:
   %valid = icmp ne ptr %ext, null
   br i1 %valid, label %check, label %fail
 check:
-  %match = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_exr)
+  %match = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_exr)
   %exr = icmp ne i32 %match, 0
   ret i1 %exr
 fail:
@@ -515,7 +515,7 @@ go:
   %valid_ext = icmp ne ptr %ext, null
   br i1 %valid_ext, label %chk_ext, label %fail
 chk_ext:
-  %is_exr = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_exr)
+  %is_exr = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_exr)
   %b_exr = icmp ne i32 %is_exr, 0
   br i1 %b_exr, label %do_exr, label %c_png
 do_exr:
@@ -529,7 +529,7 @@ plain_exr:
   br label %flush
 
 c_png:
-  %is_png = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_png)
+  %is_png = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_png)
   %b_png = icmp ne i32 %is_png, 0
   br i1 %b_png, label %do_png, label %c_qoi
 do_png:
@@ -537,7 +537,7 @@ do_png:
   br label %flush
 
 c_qoi:
-  %is_qoi = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_qoi)
+  %is_qoi = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_qoi)
   %b_qoi = icmp ne i32 %is_qoi, 0
   br i1 %b_qoi, label %do_qoi, label %c_pfm
 do_qoi:
@@ -545,7 +545,7 @@ do_qoi:
   br label %flush
 
 c_pfm:
-  %is_pfm = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_pfm)
+  %is_pfm = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_pfm)
   %b_pfm = icmp ne i32 %is_pfm, 0
   br i1 %b_pfm, label %do_pfm, label %c_hdr
 do_pfm:
@@ -553,7 +553,7 @@ do_pfm:
   br label %flush
 
 c_hdr:
-  %is_hdr = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_hdr)
+  %is_hdr = call i32 @lml_str_eq_ascii_icase(ptr %ext, ptr @s_ext_hdr)
   %b_hdr = icmp ne i32 %is_hdr, 0
   br i1 %b_hdr, label %do_hdr, label %fail
 do_hdr:
@@ -607,8 +607,8 @@ define dso_local %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr noalias captures(none
   ret %struct.Vec3f %r
 }
 
-define dso_local float @pbrt_mipmap_lookup_float(ptr noalias captures(none) %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1) nounwind memory(read) alwaysinline {
-  %r = call float @lml_mipmap_lookup_float_f32(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
+define dso_local float @pbrt_mipmap_lookup_scalar(ptr noalias captures(none) %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1) nounwind memory(read) alwaysinline {
+  %r = call float @lml_mipmap_lookup_scalar_f32(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
   ret float %r
 }
 
@@ -624,9 +624,9 @@ entry:
   ret float %v
 }
 
-define dso_local void @pbrt_exr_set_render_time(float %sec) nounwind alwaysinline {
+define dso_local void @pbrt_exr_set_default_render_time_sec(float %sec) nounwind alwaysinline {
   store float %sec, ptr @film_seconds, align 4
-  call void @lml_exr_set_render_time(float %sec)
+  call void @lml_exr_set_default_render_time_sec(float %sec)
   ret void
 }
 
@@ -657,13 +657,13 @@ define dso_local i32 @pbrt_exr_lines_per_block(i32 %comp) nounwind memory(none) 
   ret i32 %r
 }
 
-define dso_local i32 @pbrt_exr_huf_decompress(ptr %src, i64 %src_len, ptr %dst_u16, i64 %dst_count) nounwind alwaysinline {
-  %r = call i32 @lml_exr_huf_decompress(ptr %src, i64 %src_len, ptr %dst_u16, i64 %dst_count)
+define dso_local i32 @pbrt_exr_huffman_decompress_u16(ptr %src, i64 %src_len, ptr %dst_u16, i64 %dst_count) nounwind alwaysinline {
+  %r = call i32 @lml_exr_huffman_decompress_u16(ptr %src, i64 %src_len, ptr %dst_u16, i64 %dst_count)
   ret i32 %r
 }
 
-define dso_local void @pbrt_exr_wav2d_decode(ptr %buf, i64 %i0, i32 %nx, i32 %ox, i32 %ny, i32 %oy, i16 %mx) nounwind alwaysinline {
-  call void @lml_exr_wav2d_decode(ptr %buf, i64 %i0, i32 %nx, i32 %ox, i32 %ny, i32 %oy, i16 %mx)
+define dso_local void @pbrt_exr_wav2d_decode_inplace(ptr %buf, i64 %i0, i32 %nx, i32 %ox, i32 %ny, i32 %oy, i16 %mx) nounwind alwaysinline {
+  call void @lml_exr_wav2d_decode_inplace(ptr %buf, i64 %i0, i32 %nx, i32 %ox, i32 %ny, i32 %oy, i16 %mx)
   ret void
 }
 
@@ -682,8 +682,8 @@ define dso_local i16 @pbrt_exr_dwa_to_linear(i16 %h) nounwind alwaysinline {
   ret i16 %r
 }
 
-define dso_local void @pbrt_exr_dwa_idct8x8(ptr %data, i32 %zeroed_rows) nounwind alwaysinline {
-  call void @lml_exr_dwa_idct8x8(ptr %data, i32 %zeroed_rows)
+define dso_local void @pbrt_exr_dwa_idct8x8_inplace(ptr %data, i32 %zeroed_rows) nounwind alwaysinline {
+  call void @lml_exr_dwa_idct8x8_inplace(ptr %data, i32 %zeroed_rows)
   ret void
 }
 
@@ -697,10 +697,10 @@ define dso_local i32 @pbrt_exr_decompress_block(i32 %comp, ptr %src, i64 %src_le
   ret i32 %r
 }
 
-define dso_local i32 @pbrt_exr_decode_raw(ptr %buf, i64 %len, ptr %out_w, ptr %out_h, ptr %out_nch, ptr %out_fmt, ptr %out_pixels_f32) nounwind {
+define dso_local i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr %buf, i64 %len, ptr %out_w, ptr %out_h, ptr %out_nch, ptr %out_fmt, ptr %out_pixels_f32) nounwind {
 entry:
   call void @pbrt_ensure_io_hooks()
-  %r = call i32 @lml_exr_decode_raw(ptr %buf, i64 %len, ptr %out_w, ptr %out_h, ptr %out_nch, ptr %out_fmt, ptr %out_pixels_f32)
+  %r = call i32 @lml_exr_decode_interleaved_f32_alloc(ptr %buf, i64 %len, ptr %out_w, ptr %out_h, ptr %out_nch, ptr %out_fmt, ptr %out_pixels_f32)
   ret i32 %r
 }
 

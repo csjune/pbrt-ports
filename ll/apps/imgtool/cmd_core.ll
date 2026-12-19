@@ -24,13 +24,13 @@ declare i32 @lml_buf_push_u8(ptr, i8)
 declare i32 @lml_buf_push_bytes(ptr, ptr, i32)
 declare i32 @lml_buf_push_cstr(ptr, ptr)
 declare void @lml_stdout_write(ptr, i32)
-declare i32 @lml_str_eq_icase(ptr, ptr)
+declare i32 @lml_str_eq_ascii_icase(ptr, ptr)
 
 declare void @pbrt_out(ptr)
 declare void @pbrt_err(ptr)
 declare void @pbrt_warn(ptr)
 declare void @lml_parallel_init(i32)
-declare i32 @lml_thread_num_cpus()
+declare i32 @lml_thread_affinity_cpu_count()
 declare void @pbrt_ensure_io_hooks()
 declare void @lml_fmt_i64(ptr, i64)
 declare void @lml_fmt_f64(ptr, double, i32)
@@ -42,7 +42,7 @@ declare float @llvm.fmuladd.f32(float, float, float)
 declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)
 declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 declare float @lml_powf(float, float)
-declare float @lml_aces_film(float)
+declare float @lml_aces_filmic_fit(float)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 
@@ -277,25 +277,25 @@ fail:
 
 define internal i32 @cs_name_to_id(ptr %name) nounwind memory(read) {
 entry:
-  %e1 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_k1)
+  %e1 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_k1)
   %b1 = icmp ne i32 %e1, 0
   br i1 %b1, label %r1, label %c2
 r1:
   ret i32 1
 c2:
-  %e2 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_k2)
+  %e2 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_k2)
   %b2 = icmp ne i32 %e2, 0
   br i1 %b2, label %r2, label %c3
 r2:
   ret i32 2
 c3:
-  %e3 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_k3)
+  %e3 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_k3)
   %b3 = icmp ne i32 %e3, 0
   br i1 %b3, label %r3, label %c4
 r3:
   ret i32 3
 c4:
-  %e4 = call i32 @lml_str_eq_icase(ptr %name, ptr @s_cs_k4)
+  %e4 = call i32 @lml_str_eq_ascii_icase(ptr %name, ptr @s_cs_k4)
   %b4 = icmp ne i32 %e4, 0
   br i1 %b4, label %r4, label %r0
 r4:
@@ -817,10 +817,10 @@ chk_args:
 
 chk_metric:
   %ms = load ptr, ptr %metric_s, align 8
-  %m0 = call i32 @lml_str_eq_icase(ptr %ms, ptr @s_m_mae)
-  %m1 = call i32 @lml_str_eq_icase(ptr %ms, ptr @s_m_mse)
-  %m2 = call i32 @lml_str_eq_icase(ptr %ms, ptr @s_m_mrse)
-  %m3 = call i32 @lml_str_eq_icase(ptr %ms, ptr @s_m_flip)
+  %m0 = call i32 @lml_str_eq_ascii_icase(ptr %ms, ptr @s_m_mae)
+  %m1 = call i32 @lml_str_eq_ascii_icase(ptr %ms, ptr @s_m_mse)
+  %m2 = call i32 @lml_str_eq_ascii_icase(ptr %ms, ptr @s_m_mrse)
+  %m3 = call i32 @lml_str_eq_ascii_icase(ptr %ms, ptr @s_m_flip)
   %b0 = icmp ne i32 %m0, 0
   %b1 = icmp ne i32 %m1, 0
   %b2 = icmp ne i32 %m2, 0
@@ -860,7 +860,7 @@ fix_crop:
   br label %read_both
 
 read_both:
-  %ncpu_d = call i32 @lml_thread_num_cpus()
+  %ncpu_d = call i32 @lml_thread_affinity_cpu_count()
   %gt16_d = icmp sgt i32 %ncpu_d, 16
   %nt_d = select i1 %gt16_d, i32 16, i32 %ncpu_d
   call void @lml_parallel_init(i32 %nt_d)
@@ -2179,7 +2179,7 @@ ac_x:
 ac_c:
   %acc = phi i32 [ 0, %ac_x ], [ %acc1, %ac_c ]
   %av0 = call float @lml_img_get_channel(ptr %img, i32 %acx, i32 %acy, i32 %acc, i32 1)
-  %av1 = call float @lml_aces_film(float %av0)
+  %av1 = call float @lml_aces_filmic_fit(float %av0)
   call void @lml_img_set_channel(ptr %img, i32 %acx, i32 %acy, i32 %acc, float %av1)
   %acc1 = add i32 %acc, 1
   %acm = icmp slt i32 %acc1, %ch

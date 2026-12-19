@@ -17,7 +17,7 @@ declare i32 @lml_buf_push_u8(ptr, i8)
 declare i32 @lml_buf_push_bytes(ptr, ptr, i32)
 declare i32 @lml_buf_push_cstr(ptr, ptr)
 declare i32 @lml_str_len(ptr)
-declare i32 @lml_str_eq_icase(ptr, ptr)
+declare i32 @lml_str_eq_ascii_icase(ptr, ptr)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare void @llvm.memset.p0.i8.i64(ptr, i8, i64, i1)
 
@@ -299,7 +299,7 @@ chk_ext:
 cmp_exr:
   %eoff = sub i64 %flen, 4
   %extp = getelementptr i8, ptr %fn, i64 %eoff
-  %isexr = call i32 @lml_str_eq_icase(ptr %extp, ptr @s_m_ext_exr)
+  %isexr = call i32 @lml_str_eq_ascii_icase(ptr %extp, ptr @s_m_ext_exr)
   %bexr = icmp ne i32 %isexr, 0
   br i1 %bexr, label %do_read, label %err_exr_only
 

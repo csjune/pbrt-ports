@@ -84,9 +84,9 @@ declare float @llvm.floor.f32(float)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare i1 @llvm.expect.i1(i1, i1)
 
-declare i64 @lml_time_now_ns()
+declare i64 @lml_time_monotonic_ns()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
-declare void @pbrt_exr_set_render_time(float)
+declare void @pbrt_exr_set_default_render_time_sec(float)
 declare float @lml_erfinvf(float) memory(none)
 declare float @pbrt_clampf(float, float, float) memory(none)
 declare float @lml_lerpf(float, float, float) memory(none)
@@ -822,7 +822,7 @@ entry:
   %bctx = alloca %struct.MLTBootCtx, align 8
   %cctx = alloca %struct.MLTChainCtx, align 8
 
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   call void @pbrt_film_alloc_splats(ptr %film)
 
@@ -836,12 +836,12 @@ entry:
   br i1 %nol, label %done_empty, label %setup
 
 done_empty:
-  %t_e = call i64 @lml_time_now_ns()
+  %t_e = call i64 @lml_time_monotonic_ns()
   %dte = sub i64 %t_e, %t0
   %dte_d = sitofp i64 %dte to double
   %sece_d = fdiv double %dte_d, 1.0e9
   %sece = fptrunc double %sece_d to float
-  call void @pbrt_exr_set_render_time(float %sece)
+  call void @pbrt_exr_set_default_render_time_sec(float %sece)
   ret float %sece
 
 setup:
@@ -1012,12 +1012,12 @@ run_chains_go:
 cleanup_zero:
   call void @lml_free(ptr %weights)
   call void @pbrt_light_sampler_free(ptr %power_ls)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 

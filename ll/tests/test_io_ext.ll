@@ -36,8 +36,8 @@ declare i32 @pbrt_ptex_num_faces(ptr)
 declare i32 @pbrt_ptex_num_channels(ptr)
 declare i32 @pbrt_ptex_mesh_type(ptr)
 declare i32 @pbrt_ptex_data_type(ptr)
-declare i32 @pbrt_ptex_face_res(ptr, i32, ptr, ptr)
-declare i32 @pbrt_ptex_get_const(ptr, i32, i32, i32, ptr)
+declare i32 @pbrt_ptex_face_resolution(ptr, i32, ptr, ptr)
+declare i32 @pbrt_ptex_get_face_constant(ptr, i32, i32, i32, ptr)
 declare i32 @pbrt_ptex_get_pixel(ptr, i32, i32, i32, i32, i32, ptr)
 declare i32 @pbrt_ptex_eval_point(ptr, i32, float, float, i32, i32, ptr)
 declare i32 @pbrt_ptex_eval_bilinear(ptr, i32, float, float, i32, i32, ptr)
@@ -52,27 +52,27 @@ declare void @pbrt_nanovdb_free(ptr)
 declare i32 @pbrt_nanovdb_grid_type(ptr)
 declare i32 @pbrt_nanovdb_grid_class(ptr)
 declare i64 @pbrt_nanovdb_active_voxel_count(ptr)
-declare void @pbrt_nanovdb_world_bounds(ptr, ptr, ptr)
+declare void @pbrt_nanovdb_world_bounds_f64(ptr, ptr, ptr)
 declare %struct.Bounds3f @pbrt_nanovdb_world_bounds_f32(ptr)
 declare void @pbrt_nanovdb_index_bounds(ptr, ptr, ptr)
 declare void @pbrt_nanovdb_extrema(ptr, ptr, ptr)
-declare %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr, %struct.Vec3f)
 declare void @pbrt_nanovdb_accessor_init(ptr, ptr)
 declare float @pbrt_nanovdb_accessor_get(ptr, i32, i32, i32)
 declare float @pbrt_nanovdb_get_value(ptr, i32, i32, i32)
-declare float @pbrt_nanovdb_sample_trilinear(ptr, %struct.Vec3f)
-declare float @pbrt_nanovdb_sample_world(ptr, %struct.Vec3f)
+declare float @pbrt_nanovdb_sample_trilinear_index(ptr, %struct.Vec3f)
+declare float @pbrt_nanovdb_sample_trilinear_world(ptr, %struct.Vec3f)
 
 ; OpenEXR Extended API (lib/io/exr_dwa.ll)
 declare i32 @pbrt_exr_lines_per_block(i32)
-declare i32 @pbrt_exr_huf_decompress(ptr, i64, ptr, i64)
-declare void @pbrt_exr_wav2d_decode(ptr, i64, i32, i32, i32, i32, i16)
+declare i32 @pbrt_exr_huffman_decompress_u16(ptr, i64, ptr, i64)
+declare void @pbrt_exr_wav2d_decode_inplace(ptr, i64, i32, i32, i32, i32, i16)
 declare i32 @pbrt_exr_piz_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
 declare i32 @pbrt_exr_pxr24_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
 declare i16 @pbrt_exr_dwa_to_linear(i16)
 declare i32 @pbrt_exr_dwa_decompress(ptr, i64, ptr, i64, ptr, i32, i32, i32)
 declare i32 @pbrt_exr_decompress_block(i32, ptr, i64, ptr, i64, ptr, i32, i32, i32)
-declare i32 @pbrt_exr_decode_raw(ptr, i64, ptr, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr, i64, ptr, ptr, ptr, ptr, ptr)
 declare i32 @pbrt_exr_decode(ptr, i64, ptr)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
 declare void @lml_img_free(ptr)
@@ -222,7 +222,7 @@ verify:
   call void @ie_check(i1 %k2)
   call void @ie_check(i1 %k3)
 
-  %rok = call i32 @pbrt_ptex_face_res(ptr %pt, i32 0, ptr %ru, ptr %rv)
+  %rok = call i32 @pbrt_ptex_face_resolution(ptr %pt, i32 0, ptr %ru, ptr %rv)
   %ruv = load i32, ptr %ru, align 4
   %rvv = load i32, ptr %rv, align 4
   %kr0 = icmp ne i32 %rok, 0
@@ -237,7 +237,7 @@ verify:
   %p2 = getelementptr [3 x float], ptr %px, i64 0, i64 2
 
   ; Face 0 const average: (0.234375, 0.51249975, 0.5137146)
-  %cok = call i32 @pbrt_ptex_get_const(ptr %pt, i32 0, i32 0, i32 3, ptr %p0)
+  %cok = call i32 @pbrt_ptex_get_face_constant(ptr %pt, i32 0, i32 0, i32 3, ptr %p0)
   %c0 = load float, ptr %p0, align 4
   %c1 = load float, ptr %p1, align 4
   %c2 = load float, ptr %p2, align 4
@@ -344,7 +344,7 @@ entry:
 
 chk_s1:
   ; Face 0 edited const = [128/255, 127/255]
-  %gc0 = call i32 @pbrt_ptex_get_const(ptr %pt, i32 0, i32 0, i32 2, ptr %p0)
+  %gc0 = call i32 @pbrt_ptex_get_face_constant(ptr %pt, i32 0, i32 0, i32 2, ptr %p0)
   %ec0 = load float, ptr %p0, align 4
   %k_ec = call i1 @ie_near(float %ec0, float 0.5, float 0x3F847AE140000000) ; ~0.502 +- 0.01
   call void @ie_check(i1 %k_ec)
@@ -805,7 +805,7 @@ acc_loop:
 chk_bounds:
   %wm0 = getelementptr [3 x double], ptr %wmin, i64 0, i64 0
   %wx0 = getelementptr [3 x double], ptr %wmax, i64 0, i64 0
-  call void @pbrt_nanovdb_world_bounds(ptr %grid, ptr %wm0, ptr %wx0)
+  call void @pbrt_nanovdb_world_bounds_f64(ptr %grid, ptr %wm0, ptr %wx0)
   %wmin_x = load double, ptr %wm0, align 8
   %wmax_x = load double, ptr %wx0, align 8
   %kw0 = fcmp oeq double %wmin_x, 1.0
@@ -838,7 +838,7 @@ chk_bounds:
 
   ; WorldToIndex((1.5, 0.5, 1.5)) == (1.0, 1.0, 3.0)
   %wp = call %struct.Vec3f @pbrt_vec3_make(float 1.5, float 0.5, float 1.5)
-  %ip = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %grid, %struct.Vec3f %wp)
+  %ip = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %grid, %struct.Vec3f %wp)
   %ipx = extractvalue %struct.Vec3f %ip, 0
   %ipy = extractvalue %struct.Vec3f %ip, 1
   %ipz = extractvalue %struct.Vec3f %ip, 2
@@ -851,14 +851,14 @@ chk_bounds:
 
   ; Trilinear at voxel center (5,6,1) == LeafValue(5,6,1)
   %vc = call %struct.Vec3f @pbrt_vec3_make(float 5.0, float 6.0, float 1.0)
-  %tr_c = call float @pbrt_nanovdb_sample_trilinear(ptr %grid, %struct.Vec3f %vc)
+  %tr_c = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %vc)
   %ec = call float @nvdb_test_leaf_val(i32 5, i32 6, i32 1)
   %ktr0 = fcmp oeq float %tr_c, %ec
   call void @ie_check(i1 %ktr0)
 
   ; Trilinear across leaf edge (7.5, 0, 0) == lerp(LeafValue(7,0,0), 7.0, 0.5)
   %ve = call %struct.Vec3f @pbrt_vec3_make(float 7.5, float 0.0, float 0.0)
-  %tr_e = call float @pbrt_nanovdb_sample_trilinear(ptr %grid, %struct.Vec3f %ve)
+  %tr_e = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %ve)
   %lv7 = call float @nvdb_test_leaf_val(i32 7, i32 0, i32 0)
   %ed0 = fsub float 7.0, %lv7
   %ed1 = fmul float 0.5, %ed0
@@ -867,7 +867,7 @@ chk_bounds:
   call void @ie_check(i1 %ktr1)
 
   ; SampleWorld((1.5, 0.5, 1.5)) == LeafValue(1, 1, 3)
-  %sw = call float @pbrt_nanovdb_sample_world(ptr %grid, %struct.Vec3f %wp)
+  %sw = call float @pbrt_nanovdb_sample_trilinear_world(ptr %grid, %struct.Vec3f %wp)
   %e113 = call float @nvdb_test_leaf_val(i32 1, i32 1, i32 3)
   %ksw = fcmp oeq float %sw, %e113
   call void @ie_check(i1 %ksw)
@@ -1005,7 +1005,7 @@ entry:
 
   ; B. Huffman >14-bit long codes (len 15,16,17) + RLE
   %ho0 = getelementptr [22 x i16], ptr %huf_out, i64 0, i64 0
-  %hok = call i32 @pbrt_exr_huf_decompress(ptr @c_huf_long, i64 59, ptr %ho0, i64 22)
+  %hok = call i32 @pbrt_exr_huffman_decompress_u16(ptr @c_huf_long, i64 59, ptr %ho0, i64 22)
   %hb = icmp ne i32 %hok, 0
   call void @ie_check(i1 %hb)
   %hcrc = call i32 @lml_crc32(ptr %ho0, i64 44, i32 0)
@@ -1015,7 +1015,7 @@ entry:
   ; C. 2D Wavelet w16 (mx=65535 >= 16384, odd 7x5)
   %wb0 = getelementptr [35 x i16], ptr %w16_buf, i64 0, i64 0
   call void @llvm.memcpy.p0.p0.i64(ptr %wb0, ptr @c_w16_enc, i64 70, i1 false)
-  call void @pbrt_exr_wav2d_decode(ptr %wb0, i64 0, i32 7, i32 1, i32 5, i32 7, i16 -1)
+  call void @pbrt_exr_wav2d_decode_inplace(ptr %wb0, i64 0, i32 7, i32 1, i32 5, i32 7, i16 -1)
   %wcrc = call i32 @lml_crc32(ptr %wb0, i64 70, i32 0)
   %kwc = icmp eq i32 %wcrc, -420694961
   call void @ie_check(i1 %kwc)
@@ -1097,8 +1097,8 @@ entry:
   call void @ie_check(i1 %kxc2)
 
   ; F. Corrupt / truncated inputs rejected cleanly
-  %e_h1 = call i32 @pbrt_exr_huf_decompress(ptr @c_huf_long, i64 10, ptr %ho0, i64 22)
-  %e_h2 = call i32 @pbrt_exr_huf_decompress(ptr @c_huf_long, i64 59, ptr %ho0, i64 21) ; wrong dst_count
+  %e_h1 = call i32 @pbrt_exr_huffman_decompress_u16(ptr @c_huf_long, i64 10, ptr %ho0, i64 22)
+  %e_h2 = call i32 @pbrt_exr_huffman_decompress_u16(ptr @c_huf_long, i64 59, ptr %ho0, i64 21) ; wrong dst_count
   %e_p1 = call i32 @pbrt_exr_piz_decompress(ptr @c_piz_chunk, i64 20, ptr %po0, i64 210, ptr %pt0, i32 2, i32 7, i32 5)
   %e_x1 = call i32 @pbrt_exr_pxr24_decompress(ptr @c_pxr24_chunk, i64 10, ptr %xo0, i64 150, ptr %xt0, i32 3, i32 5, i32 3)
   %e_d1 = call i32 @pbrt_exr_decompress_block(i32 8, ptr @c_pxr24_chunk, i64 40, ptr %xo0, i64 150, ptr %xch0, i32 3, i32 5, i32 3)
@@ -1138,7 +1138,7 @@ entry:
 
 dec:
   %len = load i64, ptr %flen, align 8
-  %ok = call i32 @pbrt_exr_decode_raw(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %ok = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   call void @lml_free(ptr %buf)
   %ob = icmp ne i32 %ok, 0
   call void @ie_check(i1 %ob)
@@ -1238,7 +1238,7 @@ entry:
 
 dec:
   %len = load i64, ptr %flen, align 8
-  %ok = call i32 @pbrt_exr_decode_raw(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %ok = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   call void @lml_free(ptr %buf)
   %ob = icmp ne i32 %ok, 0
   call void @ie_check(i1 %ob)
@@ -1312,7 +1312,7 @@ entry:
 
 dec1:
   %l1 = load i64, ptr %flen, align 8
-  %ok1 = call i32 @pbrt_exr_decode_raw(ptr %b1, i64 %l1, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %ok1 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr %b1, i64 %l1, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   call void @lml_free(ptr %b1)
   %ob1 = icmp ne i32 %ok1, 0
   call void @ie_check(i1 %ob1)
@@ -1400,7 +1400,7 @@ do_mp:
 
 dec2:
   %l2 = load i64, ptr %flen, align 8
-  %ok2 = call i32 @pbrt_exr_decode_raw(ptr %b2, i64 %l2, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %ok2 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr %b2, i64 %l2, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   call void @lml_free(ptr %b2)
   %ob2 = icmp ne i32 %ok2, 0
   call void @ie_check(i1 %ob2)
@@ -1477,7 +1477,7 @@ entry:
   br i1 %nz, label %do_dec, label %done
 do_dec:
   %len = load i64, ptr %flen, align 8
-  %ok = call i32 @pbrt_exr_decode_raw(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %ok = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   call void @lml_free(ptr %buf)
   %k0 = icmp eq i32 %ok, 0
   call void @ie_check(i1 %k0)
@@ -1500,7 +1500,7 @@ entry:
   br i1 %nz, label %do_dec, label %done
 do_dec:
   %len = load i64, ptr %flen, align 8
-  %ok = call i32 @pbrt_exr_decode_raw(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %ok = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr %buf, i64 %len, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   call void @lml_free(ptr %buf)
   %ob = icmp ne i32 %ok, 0
   call void @ie_check(i1 %ob)
@@ -1553,7 +1553,7 @@ entry:
   call void @t_exr_check_bad_file(ptr @p_bad_inv)
 
   ; Null buffer & PXR24 unknown pixel type rejected cleanly
-  %enul = call i32 @pbrt_exr_decode_raw(ptr null, i64 64, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %enul = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr null, i64 64, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   %knul = icmp eq i32 %enul, 0
   call void @ie_check(i1 %knul)
 
@@ -1651,7 +1651,7 @@ ptex_sec:
   br i1 %kp1, label %chk_p1, label %exr_sec
 
 chk_p1:
-  %rok_bad = call i32 @pbrt_ptex_face_res(ptr %pt, i32 0, ptr %ru, ptr %rv)
+  %rok_bad = call i32 @pbrt_ptex_face_resolution(ptr %pt, i32 0, ptr %ru, ptr %rv)
   %k_rbad = icmp eq i32 %rok_bad, 0
   call void @ie_check(i1 %k_rbad)
   call void @pbrt_ptex_free(ptr %pt)
@@ -1659,12 +1659,12 @@ chk_p1:
 
 exr_sec:
   ; 5. EXR unterminated attr, truncated chlist, INT64_MAX boff, 65536x65536 n_chunks overflow, xSampling=2
-  %e1 = call i32 @pbrt_exr_decode_raw(ptr @c_exr_no_nul, i64 32, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
-  %e2 = call i32 @pbrt_exr_decode_raw(ptr @c_exr_trunc_ch, i64 30, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
-  %e3 = call i32 @pbrt_exr_decode_raw(ptr @c_exr_boff_wrap, i64 93, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
-  %e4 = call i32 @pbrt_exr_decode_raw(ptr @c_exr_nchunks_ovf, i64 113, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %e1 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr @c_exr_no_nul, i64 32, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %e2 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr @c_exr_trunc_ch, i64 30, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %e3 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr @c_exr_boff_wrap, i64 93, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %e4 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr @c_exr_nchunks_ovf, i64 113, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   %p4 = load ptr, ptr %pix, align 8
-  %e5 = call i32 @pbrt_exr_decode_raw(ptr @c_exr_xsamp2, i64 48, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %e5 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr @c_exr_xsamp2, i64 48, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   %ke1 = icmp eq i32 %e1, 0
   %ke2 = icmp eq i32 %e2, 0
   %ke3 = icmp eq i32 %e3, 0
@@ -2056,9 +2056,9 @@ exr_sec_direct:
   %k_b44 = icmp eq i32 %r_b44, 0
   call void @ie_check(i1 %k_b44)
 
-  %r_dsp1 = call i32 @pbrt_exr_decode_raw(ptr @c_exr_deep_sp, i64 132, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %r_dsp1 = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr @c_exr_deep_sp, i64 132, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   %r_dsp2 = call i32 @pbrt_exr_decode(ptr @c_exr_deep_sp, i64 132, ptr %im)
-  %r_dmp = call i32 @pbrt_exr_decode_raw(ptr @c_exr_mp_deep, i64 165, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
+  %r_dmp = call i32 @pbrt_exr_decode_interleaved_f32_alloc(ptr @c_exr_mp_deep, i64 165, ptr %w, ptr %h, ptr %nch, ptr %fmt, ptr %pix)
   %k_dsp1 = icmp eq i32 %r_dsp1, 0
   %k_dsp2 = icmp eq i32 %r_dsp2, 0
   %k_dmp = icmp eq i32 %r_dmp, 0
@@ -2100,11 +2100,11 @@ chk_nv_low:
   ; NaN & huge (> 2^31) trilinear coordinates safely return background 0.25
   %qnan = bitcast i32 2143289344 to float
   %p_nan = call %struct.Vec3f @pbrt_vec3_make(float %qnan, float 0.0, float 0.0)
-  %v_nan = call float @pbrt_nanovdb_sample_trilinear(ptr %grid, %struct.Vec3f %p_nan)
+  %v_nan = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %p_nan)
   %kv_nan = fcmp oeq float %v_nan, 0.25
   call void @ie_check(i1 %kv_nan)
   %p_big = call %struct.Vec3f @pbrt_vec3_make(float 0x4415AF1D80000000, float 0.0, float 0.0) ; 1e20
-  %v_big = call float @pbrt_nanovdb_sample_trilinear(ptr %grid, %struct.Vec3f %p_big)
+  %v_big = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %p_big)
   %kv_big = fcmp oeq float %v_big, 0.25
   call void @ie_check(i1 %kv_big)
   call void @pbrt_nanovdb_free(ptr %grid)

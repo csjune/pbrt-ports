@@ -88,9 +88,9 @@
 
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
-declare i64 @lml_time_now_ns()
+declare i64 @lml_time_monotonic_ns()
 declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
-declare void @pbrt_exr_set_render_time(float)
+declare void @pbrt_exr_set_default_render_time_sec(float)
 
 declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
@@ -1218,14 +1218,14 @@ entry:
   store float %ds_r, ptr %c2, align 4
   call void @pbrt_camera_find_min_diffs(ptr %cam_r, ptr %c3)
 
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @path_tile_worker, ptr %ctx)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 

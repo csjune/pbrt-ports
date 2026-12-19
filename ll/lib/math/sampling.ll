@@ -110,19 +110,19 @@ entry:
   ret float %result
 }
 
-declare %struct.Vec3f @lml_sample_uniform_triangle(%struct.Vec2f) nounwind
+declare %struct.Vec3f @lml_sample_uniform_triangle_barycentric(%struct.Vec2f) nounwind
 
-define dso_local %struct.Vec3f @pbrt_sample_uniform_triangle(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
+define dso_local %struct.Vec3f @pbrt_sample_uniform_triangle_barycentric(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
 entry:
-  %result = call %struct.Vec3f @lml_sample_uniform_triangle(%struct.Vec2f %u)
+  %result = call %struct.Vec3f @lml_sample_uniform_triangle_barycentric(%struct.Vec2f %u)
   ret %struct.Vec3f %result
 }
 
-declare float @lml_sample_exponential_inv(float, float) nounwind
+declare float @lml_sample_exponential_with_inv_rate(float, float) nounwind
 
-define dso_local float @pbrt_sample_exponential_inv(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_sample_exponential_with_inv_rate(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
 entry:
-  %result = call float @lml_sample_exponential_inv(float %u_in, float %inv_sigma)
+  %result = call float @lml_sample_exponential_with_inv_rate(float %u_in, float %inv_sigma)
   ret float %result
 }
 
@@ -208,17 +208,17 @@ entry:
 
 declare float @lml_radical_inverse_indexed_f32(i32, i64) nounwind
 
-define dso_local float @pbrt_radical_inverse(i32 %base_idx, i64 %a_in) nounwind memory(read) alwaysinline {
+define dso_local float @pbrt_radical_inverse_indexed(i32 %base_idx, i64 %a_in) nounwind memory(read) alwaysinline {
 entry:
   %result = call float @lml_radical_inverse_indexed_f32(i32 %base_idx, i64 %a_in)
   ret float %result
 }
 
-declare float @lml_owen_scrambled_radical_inverse_f32(i32, i64, i32) nounwind
+declare float @lml_owen_scrambled_radical_inverse_indexed_f32(i32, i64, i32) nounwind
 
-define dso_local float @pbrt_owen_scrambled_radical_inverse(i32 %base_idx, i64 %a_in, i32 %hash) nounwind memory(read) alwaysinline {
+define dso_local float @pbrt_owen_scrambled_radical_inverse_indexed(i32 %base_idx, i64 %a_in, i32 %hash) nounwind memory(read) alwaysinline {
 entry:
-  %result = call float @lml_owen_scrambled_radical_inverse_f32(i32 %base_idx, i64 %a_in, i32 %hash)
+  %result = call float @lml_owen_scrambled_radical_inverse_indexed_f32(i32 %base_idx, i64 %a_in, i32 %hash)
   ret float %result
 }
 
@@ -301,11 +301,11 @@ done:
   ret void
 }
 
-declare <8 x float> @lml_sobol_sample_block8(ptr, i64, i32, <8 x i32>, i32) nounwind
+declare <8 x float> @lml_sobol_sample_prepared_block8(ptr, i64, i32, <8 x i32>, i32) nounwind
 
-define dso_local <8 x float> @pbrt_sobol_sample_block8_fast(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble) nounwind memory(read) alwaysinline {
+define dso_local <8 x float> @pbrt_sobol_sample_prepared_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble) nounwind memory(read) alwaysinline {
 entry:
-  %result = call <8 x float> @lml_sobol_sample_block8(ptr @g_sobol_matrices32_rev, i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble)
+  %result = call <8 x float> @lml_sobol_sample_prepared_block8(ptr @g_sobol_matrices32_rev, i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble)
   ret <8 x float> %result
 }
 
@@ -318,7 +318,7 @@ init:
   call void @sobol_rev_ensure_init()
   br label %go
 go:
-  %r = tail call <8 x float> @pbrt_sobol_sample_block8_fast(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble)
+  %r = tail call <8 x float> @pbrt_sobol_sample_prepared_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble)
   ret <8 x float> %r
 }
 
@@ -335,7 +335,7 @@ go:
   %blk64 = zext nneg i32 %blk to i64
   %sp = getelementptr inbounds [128 x <8 x i32>], ptr @g_sobol_dim_seed0, i64 0, i64 %blk64
   %seeds = load <8 x i32>, ptr %sp, align 32
-  %r = tail call <8 x float> @pbrt_sobol_sample_block8_fast(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 1)
+  %r = tail call <8 x float> @pbrt_sobol_sample_prepared_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 1)
   ret <8 x float> %r
 }
 
@@ -347,11 +347,11 @@ entry:
   ret %struct.Vec2f %result
 }
 
-declare float @lml_bluenoise(ptr, i32, i32, i32) nounwind
+declare float @lml_bluenoise_unorm_f32(ptr, i32, i32, i32) nounwind
 
-define dso_local float @pbrt_bluenoise(i32 %tex_idx, i32 %px, i32 %py) nounwind memory(read) alwaysinline {
+define dso_local float @pbrt_bluenoise_unorm_f32(i32 %tex_idx, i32 %px, i32 %py) nounwind memory(read) alwaysinline {
 entry:
-  %result = call float @lml_bluenoise(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %px, i32 %py)
+  %result = call float @lml_bluenoise_unorm_f32(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %px, i32 %py)
   ret float %result
 }
 

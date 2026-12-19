@@ -41,7 +41,7 @@ declare double @llvm.floor.f64(double)
 declare i32 @lml_ply_triquad_read_file(ptr, ptr)
 declare i32 @lml_ply_triquad_write_file(ptr, ptr)
 declare void @lml_ply_triquad_free(ptr)
-declare i32 @lml_mesh_displace_image(ptr, ptr, float, float, float)
+declare i32 @lml_mesh_displace_triquad_from_image_inplace(ptr, ptr, float, float, float)
 declare void @pbrt_ensure_io_hooks()
 declare i32 @pbrt_image_read(ptr, ptr)
 declare void @lml_img_free(ptr)
@@ -1907,7 +1907,7 @@ err_no_uv:
 run_displace:
   call void @lml_parallel_init(i32 0)
   call void @pbrt_ensure_io_hooks()
-  %d_ok = call i32 @lml_mesh_displace_image(ptr %mesh, ptr %img, float %scale, float %uv_scale, float %edge_len)
+  %d_ok = call i32 @lml_mesh_displace_triquad_from_image_inplace(ptr %mesh, ptr %img, float %scale, float %uv_scale, float %edge_len)
   call void @lml_parallel_cleanup()
   call void @lml_img_free(ptr %img)
   %d_good = icmp ne i32 %d_ok, 0

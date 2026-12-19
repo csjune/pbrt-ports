@@ -9,8 +9,8 @@
 %struct.LmlByteBuf = type { ptr, i32, i32 }
 
 declare ptr @pbrt_read_entire_file(ptr, ptr)
-declare ptr @pbrt_path_dirname(ptr)
-declare ptr @pbrt_path_join(ptr, ptr)
+declare ptr @pbrt_path_dirname_alloc(ptr)
+declare ptr @pbrt_path_join_alloc(ptr, ptr)
 declare i32 @pbrt_ply_write_binary(ptr, ptr)
 declare void @lml_free(ptr)
 declare i32 @lml_str_eq(ptr, ptr)
@@ -748,7 +748,7 @@ chk_u:
 do_write_ply:
   %ndp = getelementptr %struct.LmlByteBuf, ptr %name_bb, i64 0, i32 0
   %rel_name = load ptr, ptr %ndp, align 8
-  %full_ply = call ptr @pbrt_path_join(ptr %dir, ptr %rel_name)
+  %full_ply = call ptr @pbrt_path_join_alloc(ptr %dir, ptr %rel_name)
   %fp_null = icmp eq ptr %full_ply, null
   br i1 %fp_null, label %free_fail, label %call_ply_w
 call_ply_w:
@@ -791,7 +791,7 @@ init:
   %len = load i64, ptr %flen, align 8
   call void @pbrt_lex_init(ptr %lex, ptr %src, i64 %len)
   call void @lml_buf_init(ptr %out_buf)
-  %scene_dir = call ptr @pbrt_path_dirname(ptr %path)
+  %scene_dir = call ptr @pbrt_path_dirname_alloc(ptr %path)
   %do_upg = icmp eq i32 %mode, 2
   %do_toply = icmp eq i32 %mode, 3
   %hdr = select i1 %do_upg, ptr @s_hdr_upg, ptr @s_hdr_fmt

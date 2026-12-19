@@ -25,7 +25,7 @@
 %struct.PbrtPlArena = type { ptr, i64, i64, ptr, i32, i32 }
 
 declare ptr @lml_alloc(i64)
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
 declare i32 @lml_str_eq(ptr captures(none), ptr captures(none)) nounwind memory(read)
@@ -34,8 +34,8 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare i1 @llvm.expect.i1(i1, i1)
 declare i32 @lml_parse_f32(ptr, ptr, ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
-declare i32 @lml_parse_f64_n(ptr, i64, ptr, ptr)
-declare i32 @lml_parse_i64_n(ptr, i64, ptr, ptr)
+declare i32 @lml_parse_f64_slice(ptr, i64, ptr, ptr)
+declare i32 @lml_parse_i64_slice(ptr, i64, ptr, ptr)
 
 ; Exact IEEE-754 double powers of 10 (10^0 .. 10^22, every entry is exact in 53-bit mantissa)
 @g_pow10_d = private unnamed_addr constant [23 x double] [
@@ -168,7 +168,7 @@ do_grow:
   %ncap = select i1 %z, i32 16, i32 %dbl
   %nc64 = zext i32 %ncap to i64
   %nb = shl i64 %nc64, 3
-  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
+  %narr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %fail, label %chk_cp
 chk_cp:
@@ -204,7 +204,7 @@ entry:
   %no_ar = icmp eq ptr %arena, null
   br i1 %no_ar, label %heap_only, label %try_bump
 heap_only:
-  %hp = call ptr @pbrt_alloc_dense(i64 %nbytes)
+  %hp = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nbytes)
   ret ptr %hp
 try_bump:
   %small = icmp ule i64 %nbytes, 16384
@@ -228,7 +228,7 @@ do_bump:
   %res = getelementptr i8, ptr %buf, i64 %aligned
   ret ptr %res
 ovf_alloc:
-  %op = call ptr @pbrt_alloc_dense(i64 %nbytes)
+  %op = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nbytes)
   %oom = icmp eq ptr %op, null
   br i1 %oom, label %ret_null, label %reg_ovf
 reg_ovf:
@@ -415,7 +415,7 @@ do_grow:
   %dbl = shl i32 %cap, 1
   %ncap = select i1 %z_cap, i32 4096, i32 %dbl
   %nc64 = sext i32 %ncap to i64
-  %nsb = call ptr @pbrt_alloc_dense(i64 %nc64)
+  %nsb = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nc64)
   %oom = icmp eq ptr %nsb, null
   br i1 %oom, label %done, label %copy_grow
 copy_grow:
@@ -472,7 +472,7 @@ grow_loop:
   %gc_stop = or i1 %gc_ok, %gc_max
   br i1 %gc_stop, label %grow_alloc, label %grow_loop
 grow_alloc:
-  %nsb = call ptr @pbrt_alloc_dense(i64 %gc_next)
+  %nsb = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %gc_next)
   %oom = icmp eq ptr %nsb, null
   br i1 %oom, label %done, label %grow_st
 grow_st:
@@ -749,7 +749,7 @@ entry:
 }
 
 ; Single-pass Clinger fast ASCII float parser (bit-exact IEEE-754 double -> float for <= 15 sig digits & |exp| <= 22;
-; falls back to lml_parse_f64_n outside that range or for inf/nan/malformed tokens).
+; falls back to lml_parse_f64_slice outside that range or for inf/nan/malformed tokens).
 ; Returns { new_pos, float_val, ok (1=parsed full token, 0=invalid) }.
 define internal { i64, float, i32 } @lex_parse_f32_fast(ptr captures(none) %buf, i64 %len, i64 %p0, ptr captures(none) %dv_a, ptr captures(none) %end_p) nounwind alwaysinline {
 entry:
@@ -995,7 +995,7 @@ fb_parse:
   %ft_end = getelementptr inbounds i8, ptr %buf, i64 %p_fb
   store double 0.0, ptr %dv_a, align 8
   store ptr null, ptr %end_p, align 8
-  %fok = call i32 @lml_parse_f64_n(ptr %ft_ptr, i64 %ft_len, ptr %end_p, ptr %dv_a)
+  %fok = call i32 @lml_parse_f64_slice(ptr %ft_ptr, i64 %ft_len, ptr %end_p, ptr %dv_a)
   %fok_b = icmp ne i32 %fok, 0
   br i1 %fok_b, label %fb_chk_end, label %fb_fail
 fb_chk_end:
@@ -1016,7 +1016,7 @@ fb_fail:
   ret { i64, float, i32 } %rb2
 }
 
-; Single-pass inline ASCII integer parser (falls back to lml_parse_i64_n on > 18 digits or non-decimal tokens).
+; Single-pass inline ASCII integer parser (falls back to lml_parse_i64_slice on > 18 digits or non-decimal tokens).
 ; Returns { new_pos, i32_val, ok (1=parsed full token, 0=invalid) }.
 define internal { i64, i32, i32 } @lex_parse_i32_fast(ptr captures(none) %buf, i64 %len, i64 %p0, ptr captures(none) %iv_a, ptr captures(none) %end_p) nounwind alwaysinline {
 entry:
@@ -1104,7 +1104,7 @@ fb_parse:
   %it_end = getelementptr inbounds i8, ptr %buf, i64 %p_fb
   store i64 0, ptr %iv_a, align 8
   store ptr null, ptr %end_p, align 8
-  %iok = call i32 @lml_parse_i64_n(ptr %it_ptr, i64 %it_len, ptr %end_p, ptr %iv_a)
+  %iok = call i32 @lml_parse_i64_slice(ptr %it_ptr, i64 %it_len, ptr %end_p, ptr %iv_a)
   %iok_b = icmp ne i32 %iok, 0
   br i1 %iok_b, label %fb_chk_end, label %fb_fail
 fb_chk_end:

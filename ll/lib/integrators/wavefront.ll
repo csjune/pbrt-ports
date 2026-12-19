@@ -138,7 +138,7 @@ declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr no
 declare <4 x float> @lml_exp4f(<4 x float>) memory(none)
 declare ptr @pbrt_os_mmap(i64)
 declare void @pbrt_os_munmap(ptr, i64)
-declare i64 @lml_time_now_ns()
+declare i64 @lml_time_monotonic_ns()
 declare i64 @lml_hash_u64(i64, i64) memory(none)
 declare void @lml_rng_set_sequence(ptr, i64, i64)
 declare float @lml_rng_uniform_f32(ptr)
@@ -177,7 +177,7 @@ declare ptr @pbrt_film_sensor_lut(ptr)
 declare <4 x double> @pbrt_film_accum_sample(<4 x double>, ptr captures(none), <4 x float>, %struct.SampledWavelengths, float, float, float) nounwind memory(read)
 declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare i32 @pbrt_scene_write_film(ptr, ptr, float)
-declare void @pbrt_exr_set_render_time(float)
+declare void @pbrt_exr_set_default_render_time_sec(float)
 
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
@@ -265,7 +265,7 @@ comp:
   ret <4 x float> %res
 }
 
-declare float @pbrt_sample_exponential_inv(float, float) nounwind memory(none)
+declare float @pbrt_sample_exponential_with_inv_rate(float, float) nounwind memory(none)
 
 define internal i32 @wf_mat_is_pure_delta_fast(ptr readonly captures(none) %mats, i32 %n_mats, i32 %mat_id, i32 %mk, i32 %do_reg) nounwind memory(read) alwaysinline {
 entry:
@@ -731,7 +731,7 @@ in_loop:
   %rl_in = phi <4 x float> [ %rl_s, %seg_prep ], [ %rl_nl, %null_cont ]
   %uin = phi float [ %um_s, %seg_prep ], [ %um_n, %null_cont ]
 
-  %dt = call float @pbrt_sample_exponential_inv(float %uin, float %inv_mj0)
+  %dt = call float @pbrt_sample_exponential_with_inv_rate(float %uin, float %inv_mj0)
   %tn = fadd contract nsz float %tc, %dt
   %um_n = call float @lml_rng_uniform_f32(ptr %rng)
   %in_s = fcmp olt float %tn, %st1
@@ -2088,7 +2088,7 @@ rt_in:
   %ru_in = phi <4 x float> [ %ru_s, %rt_seg_prep ], [ %ru_up, %rt_cont ]
   %uin = phi float [ %urt_s, %rt_seg_prep ], [ %urt_n, %rt_cont ]
 
-  %dt = call float @pbrt_sample_exponential_inv(float %uin, float %inv_mj0)
+  %dt = call float @pbrt_sample_exponential_with_inv_rate(float %uin, float %inv_mj0)
   %tn = fadd contract nsz float %tc, %dt
   %urt_n = call float @lml_rng_uniform_f32(ptr %rng)
   %ins = fcmp olt float %tn, %st1
@@ -2723,14 +2723,14 @@ ret:
 
 define dso_local i32 @pbrt_render_wavefront(ptr %sc, ptr %out_override) nounwind {
 entry:
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @pbrt_render_wavefront_film(ptr %sc)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt_ns = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt_ns to double
   %dt_s = fmul double %dt_d, 1.0e-9
   %dt_f = fptrunc double %dt_s to float
-  call void @pbrt_exr_set_render_time(float %dt_f)
+  call void @pbrt_exr_set_default_render_time_sec(float %dt_f)
   %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %wok
 }

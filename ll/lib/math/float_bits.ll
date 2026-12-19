@@ -15,14 +15,14 @@ declare i32 @lml_find_interval_f32(i32, ptr captures(none), float) memory(read)
 ; Gamma & Rounded Arithmetic
 ; ============================================================================
 
-declare float @lml_add_round_up(float, float) nounwind memory(none)
-declare float @lml_add_round_down(float, float) nounwind memory(none)
-declare float @lml_sub_round_up(float, float) nounwind memory(none)
-declare float @lml_sub_round_down(float, float) nounwind memory(none)
-declare float @lml_mul_round_up(float, float) nounwind memory(none)
-declare float @lml_mul_round_down(float, float) nounwind memory(none)
-declare float @lml_div_round_up(float, float) nounwind memory(none)
-declare float @lml_div_round_down(float, float) nounwind memory(none)
+declare float @lml_add_then_next_up(float, float) nounwind memory(none)
+declare float @lml_add_then_next_down(float, float) nounwind memory(none)
+declare float @lml_sub_then_next_up(float, float) nounwind memory(none)
+declare float @lml_sub_then_next_down(float, float) nounwind memory(none)
+declare float @lml_mul_then_next_up(float, float) nounwind memory(none)
+declare float @lml_mul_then_next_down(float, float) nounwind memory(none)
+declare float @lml_div_then_next_up(float, float) nounwind memory(none)
+declare float @lml_div_then_next_down(float, float) nounwind memory(none)
 declare %struct.Interval @lml_interval_from_error(float, float) nounwind memory(none)
 declare %struct.Interval @lml_interval_add(%struct.Interval, %struct.Interval) nounwind memory(none)
 declare %struct.Interval @lml_interval_sub(%struct.Interval, %struct.Interval) nounwind memory(none)
@@ -38,51 +38,51 @@ entry:
   ret float %res
 }
 
-define dso_local float @pbrt_add_round_up(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_add_then_next_up(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_add_round_up(float %a, float %b)
+  %res = call float @lml_add_then_next_up(float %a, float %b)
   ret float %res
 }
 
-define dso_local float @pbrt_add_round_down(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_add_then_next_down(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_add_round_down(float %a, float %b)
+  %res = call float @lml_add_then_next_down(float %a, float %b)
   ret float %res
 }
 
-define dso_local float @pbrt_sub_round_up(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_sub_then_next_up(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_sub_round_up(float %a, float %b)
+  %res = call float @lml_sub_then_next_up(float %a, float %b)
   ret float %res
 }
 
-define dso_local float @pbrt_sub_round_down(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_sub_then_next_down(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_sub_round_down(float %a, float %b)
+  %res = call float @lml_sub_then_next_down(float %a, float %b)
   ret float %res
 }
 
-define dso_local float @pbrt_mul_round_up(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_mul_then_next_up(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_mul_round_up(float %a, float %b)
+  %res = call float @lml_mul_then_next_up(float %a, float %b)
   ret float %res
 }
 
-define dso_local float @pbrt_mul_round_down(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_mul_then_next_down(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_mul_round_down(float %a, float %b)
+  %res = call float @lml_mul_then_next_down(float %a, float %b)
   ret float %res
 }
 
-define dso_local float @pbrt_div_round_up(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_div_then_next_up(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_div_round_up(float %a, float %b)
+  %res = call float @lml_div_then_next_up(float %a, float %b)
   ret float %res
 }
 
-define dso_local float @pbrt_div_round_down(float %a, float %b) nounwind memory(none) alwaysinline {
+define dso_local float @pbrt_div_then_next_down(float %a, float %b) nounwind memory(none) alwaysinline {
 entry:
-  %res = call float @lml_div_round_down(float %a, float %b)
+  %res = call float @lml_div_then_next_down(float %a, float %b)
   ret float %res
 }
 

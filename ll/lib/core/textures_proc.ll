@@ -20,16 +20,16 @@ declare i1 @llvm.expect.i1(i1, i1)
 declare float @lml_sinf(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @lml_lerpf(float, float, float)
-declare float @pbrt_noise3(float, float, float)
+declare float @pbrt_perlin_noise3(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
-declare float @pbrt_mipmap_lookup_float(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
+declare float @pbrt_mipmap_lookup_scalar(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
 declare i32 @pbrt_ptex_num_faces(ptr captures(address_is_null)) nounwind memory(read)
 declare %struct.Vec3f @pbrt_ptex_eval_rgb(ptr captures(address_is_null), i32, float, float, float, float, float, float) nounwind
-declare float @pbrt_ptex_eval_float(ptr captures(address_is_null), i32, float, float, float, float, float, float) nounwind
+declare float @pbrt_ptex_eval_scalar(ptr captures(address_is_null), i32, float, float, float, float, float, float) nounwind
 
 define internal float @v3_avg(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
@@ -140,7 +140,7 @@ loop:
   %qx = fmul float %px, %freq
   %qy = fmul float %py, %freq
   %qz = fmul float %pz, %freq
-  %nv = call float @pbrt_noise3(float %qx, float %qy, float %qz)
+  %nv = call float @pbrt_perlin_noise3(float %qx, float %qy, float %qz)
   %sum1 = call float @llvm.fmuladd.f32(float %amp, float %nv, float %sum)
   %amp1 = fmul float %amp, %omega
   %freq1 = fmul float %freq, 0x3FFFD70A40000000 ; 1.99
@@ -169,7 +169,7 @@ loop:
   %qx = fmul float %px, %freq
   %qy = fmul float %py, %freq
   %qz = fmul float %pz, %freq
-  %nv = call float @pbrt_noise3(float %qx, float %qy, float %qz)
+  %nv = call float @pbrt_perlin_noise3(float %qx, float %qy, float %qz)
   %anv = call float @llvm.fabs.f32(float %nv)
   %sum1 = call float @llvm.fmuladd.f32(float %amp, float %anv, float %sum)
   %amp1 = fmul float %amp, %omega
@@ -505,7 +505,7 @@ do_dots:
   %dvf = call float @llvm.floor.f32(float %dt_sv)
   %cell_u = fadd float %duf, 0.5
   %cell_v = fadd float %dvf, 0.5
-  %n_has = call float @pbrt_noise3(float %cell_u, float %cell_v, float 0.5)
+  %n_has = call float @pbrt_perlin_noise3(float %cell_u, float %cell_v, float 0.5)
   %has_dot = fcmp ogt float %n_has, 0.0
   br i1 %has_dot, label %dots_rad, label %dots_out
 dots_rad:
@@ -633,7 +633,7 @@ lu_mm:
   %im_dtdx = fmul float %im_vs, %im_dvdx
   %im_dsdy = fmul float %im_us, %im_dudy
   %im_dtdy = fmul float %im_vs, %im_dvdy
-  %im_f = call float @pbrt_mipmap_lookup_float(ptr %mm, float %su, float %sv_fl, float %im_dsdx, float %im_dtdx, float %im_dsdy, float %im_dtdy)
+  %im_f = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float %su, float %sv_fl, float %im_dsdx, float %im_dtdx, float %im_dsdy, float %im_dtdy)
   ret float %im_f
 
 chk_ptex:
@@ -677,7 +677,7 @@ ptex_f_go:
   %v_pt0 = fsub float %pt_sv, %fv_pt0
   %u_pt = call float @clamp_nan(float %u_pt0, float 0.0, float 1.0)
   %v_pt = call float @clamp_nan(float %v_pt0, float 0.0, float 1.0)
-  %pt_f = call float @pbrt_ptex_eval_float(ptr %d_pt, i32 %fid, float %u_pt, float %v_pt, float 0.0, float 0.0, float 0.0, float 0.0)
+  %pt_f = call float @pbrt_ptex_eval_scalar(ptr %d_pt, i32 %fid, float %u_pt, float %v_pt, float 0.0, float 0.0, float 0.0, float 0.0)
   ret float %pt_f
 
 chk_sm:

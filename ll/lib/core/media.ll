@@ -117,7 +117,7 @@ declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @pbrt_clampf(float, float, float) memory(none)
 declare float @lml_lerpf(float, float, float) memory(none)
-declare float @pbrt_noise3(float, float, float) memory(none)
+declare float @pbrt_perlin_noise3(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -135,13 +135,13 @@ declare void @pbrt_nanovdb_free(ptr) nounwind
 declare void @pbrt_nanovdb_extrema(ptr, ptr, ptr) nounwind
 declare void @pbrt_nanovdb_index_bounds(ptr, ptr, ptr) nounwind
 declare void @pbrt_nanovdb_accessor_init(ptr captures(address_is_null), ptr) nounwind memory(argmem: write)
-declare float @pbrt_nanovdb_bbox_max(ptr, ptr, i32, i32, i32, i32, i32, i32) nounwind
-declare float @pbrt_nanovdb_sample_trilinear_acc(ptr captures(address_is_null), %struct.Vec3f) nounwind
+declare float @pbrt_nanovdb_max_nonnegative_in_index_box(ptr, ptr, i32, i32, i32, i32, i32, i32) nounwind
+declare float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr captures(address_is_null), %struct.Vec3f) nounwind
 ; The accessor keeps a leaf pointer into the third argument across samples.
 declare float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr noalias captures(none), ptr captures(none), ptr, i64, <4 x float>) nounwind
-declare float @pbrt_nanovdb_sample_world(ptr, %struct.Vec3f) nounwind
-declare %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
-declare %struct.Vec3f @pbrt_nanovdb_world_to_index_vec(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
+declare float @pbrt_nanovdb_sample_trilinear_world(ptr, %struct.Vec3f) nounwind
+declare %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
+declare %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
 
 define internal <4 x float> @splat4(float %v) nounwind memory(none) alwaysinline {
 entry:
@@ -889,7 +889,7 @@ corner_loop:
   %cp0 = insertvalue %struct.Vec3f poison, float %ccx, 0
   %cp1 = insertvalue %struct.Vec3f %cp0, float %ccy, 1
   %cw_pt = insertvalue %struct.Vec3f %cp1, float %ccz, 2
-  %ci_pt = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %nv_d, %struct.Vec3f %cw_pt)
+  %ci_pt = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %nv_d, %struct.Vec3f %cw_pt)
   %cix = extractvalue %struct.Vec3f %ci_pt, 0
   %ciy = extractvalue %struct.Vec3f %ci_pt, 1
   %ciz = extractvalue %struct.Vec3f %ci_pt, 2
@@ -959,7 +959,7 @@ corner_done:
   br i1 %is_emp, label %st_cell, label %do_bbox
 
 do_bbox:
-  %bmax = call float @pbrt_nanovdb_bbox_max(ptr %nv_d, ptr %nv_acc, i32 %nxi0, i32 %nyi0, i32 %nzi0, i32 %nxi1, i32 %nyi1, i32 %nzi1)
+  %bmax = call float @pbrt_nanovdb_max_nonnegative_in_index_box(ptr %nv_d, ptr %nv_acc, i32 %nxi0, i32 %nyi0, i32 %nzi0, i32 %nxi1, i32 %nyi1, i32 %nzi1)
   br label %st_cell
 
 st_cell:
@@ -1688,12 +1688,12 @@ nv_ld_d:
   br i1 %use_ad, label %nv_d_cached, label %nv_d_cold
 
 nv_d_cached:
-  %idx_d = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
-  %dnv_c = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_d, %struct.Vec3f %idx_d)
+  %idx_d = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
+  %dnv_c = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc_d, %struct.Vec3f %idx_d)
   br label %nv_d_merge
 
 nv_d_cold:
-  %dnv_u = call float @pbrt_nanovdb_sample_world(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
+  %dnv_u = call float @pbrt_nanovdb_sample_trilinear_world(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
   br label %nv_d_merge
 
 nv_d_merge:
@@ -1762,12 +1762,12 @@ nv_temp:
   br i1 %use_at, label %nv_t_cached, label %nv_t_cold
 
 nv_t_cached:
-  %idx_t = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %tgrid_nv, %struct.Vec3f %pm_nv)
-  %tnv_c = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_t, %struct.Vec3f %idx_t)
+  %idx_t = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %tgrid_nv, %struct.Vec3f %pm_nv)
+  %tnv_c = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc_t, %struct.Vec3f %idx_t)
   br label %nv_t_eval
 
 nv_t_cold:
-  %tnv_u = call float @pbrt_nanovdb_sample_world(ptr %tgrid_nv, %struct.Vec3f %pm_nv)
+  %tnv_u = call float @pbrt_nanovdb_sample_trilinear_world(ptr %tgrid_nv, %struct.Vec3f %pm_nv)
   br label %nv_t_eval
 
 nv_t_eval:
@@ -1882,12 +1882,12 @@ wisp_loop:
   %wym = fsub float %wqy, 0x3F50000000000000
   %wzp = fadd float %wqz, 0x3F50000000000000
   %wzm = fsub float %wqz, 0x3F50000000000000
-  %nxp_w = call float @pbrt_noise3(float %wxp, float %wqy, float %wqz)
-  %nxm_w = call float @pbrt_noise3(float %wxm, float %wqy, float %wqz)
-  %nyp_w = call float @pbrt_noise3(float %wqx, float %wyp, float %wqz)
-  %nym_w = call float @pbrt_noise3(float %wqx, float %wym, float %wqz)
-  %nzp_w = call float @pbrt_noise3(float %wqx, float %wqy, float %wzp)
-  %nzm_w = call float @pbrt_noise3(float %wqx, float %wqy, float %wzm)
+  %nxp_w = call float @pbrt_perlin_noise3(float %wxp, float %wqy, float %wqz)
+  %nxm_w = call float @pbrt_perlin_noise3(float %wxm, float %wqy, float %wqz)
+  %nyp_w = call float @pbrt_perlin_noise3(float %wqx, float %wyp, float %wqz)
+  %nym_w = call float @pbrt_perlin_noise3(float %wqx, float %wym, float %wqz)
+  %nzp_w = call float @pbrt_perlin_noise3(float %wqx, float %wqy, float %wzp)
+  %nzm_w = call float @pbrt_perlin_noise3(float %wqx, float %wqy, float %wzm)
   %gnx0 = fsub float %nxp_w, %nxm_w
   %gny0 = fsub float %nyp_w, %nym_w
   %gnz0 = fsub float %nzp_w, %nzm_w
@@ -1915,7 +1915,7 @@ fbm_loop:
   %lpx = extractvalue %struct.Vec3f %lp, 0
   %lpy = extractvalue %struct.Vec3f %lp, 1
   %lpz = extractvalue %struct.Vec3f %lp, 2
-  %nv = call float @pbrt_noise3(float %lpx, float %lpy, float %lpz)
+  %nv = call float @pbrt_perlin_noise3(float %lpx, float %lpy, float %lpz)
   %d_acc1 = call float @llvm.fmuladd.f32(float %om, float %nv, float %d_acc)
   %om1 = fmul float %om, 0.5
   %lam1 = fmul float %lam, 0x3FFFD70A40000000 ; 1.99
@@ -1962,12 +1962,12 @@ nv_ld_d:
   br i1 %use_ad, label %nv_d_cached, label %nv_d_cold
 
 nv_d_cached:
-  %idx_d = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
-  %dnv_c = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_d, %struct.Vec3f %idx_d)
+  %idx_d = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
+  %dnv_c = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc_d, %struct.Vec3f %idx_d)
   br label %nv_d_merge
 
 nv_d_cold:
-  %dnv_u = call float @pbrt_nanovdb_sample_world(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
+  %dnv_u = call float @pbrt_nanovdb_sample_trilinear_world(ptr %dgrid_nv, %struct.Vec3f %pm_nv)
   br label %nv_d_merge
 
 nv_d_merge:
@@ -2569,7 +2569,7 @@ nv_fast:
   %p0 = insertvalue %struct.Vec3f poison, float %ix, 0
   %p1 = insertvalue %struct.Vec3f %p0, float %iy, 1
   %idx_d = insertvalue %struct.Vec3f %p1, float %iz, 2
-  %dnv0 = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_d, %struct.Vec3f %idx_d)
+  %dnv0 = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc_d, %struct.Vec3f %idx_d)
   %dnv_pos = fcmp ogt float %dnv0, 0.0
   br i1 %dnv_pos, label %nv_mul, label %ret_z
 nv_mul:
@@ -2626,7 +2626,7 @@ nv_fast:
   %p0 = insertvalue %struct.Vec3f poison, float %ix, 0
   %p1 = insertvalue %struct.Vec3f %p0, float %iy, 1
   %idx_d = insertvalue %struct.Vec3f %p1, float %iz, 2
-  %dnv0 = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_d, %struct.Vec3f %idx_d)
+  %dnv0 = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc_d, %struct.Vec3f %idx_d)
   %dnv_pos = fcmp ogt float %dnv0, 0.0
   br i1 %dnv_pos, label %nv_hit, label %nv_zero
 nv_zero:
@@ -2663,7 +2663,7 @@ nv_em_temp:
   %tp0 = insertvalue %struct.Vec3f poison, float %tix, 0
   %tp1 = insertvalue %struct.Vec3f %tp0, float %tiy, 1
   %idx_t = insertvalue %struct.Vec3f %tp1, float %tiz, 2
-  %tnv_raw = call float @pbrt_nanovdb_sample_trilinear_acc(ptr %acc_t, %struct.Vec3f %idx_t)
+  %tnv_raw = call float @pbrt_nanovdb_sample_trilinear_index_with_accessor(ptr %acc_t, %struct.Vec3f %idx_t)
   %toff_p = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 12
   %tsc_p = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 13
   %toff = load float, ptr %toff_p, align 4
@@ -2998,8 +2998,8 @@ fill_nv_cache:
 fill_nv_go:
   %f8_nc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 8
   %g_nc = load float, ptr %f8_nc, align 4
-  %idx_dro = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %dgrid_nc, %struct.Vec3f %ro_m)
-  %idx_drd = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vec(ptr %dgrid_nc, %struct.Vec3f %rd_m)
+  %idx_dro = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %dgrid_nc, %struct.Vec3f %ro_m)
+  %idx_drd = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %dgrid_nc, %struct.Vec3f %rd_m)
   %nc0 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 0
   %nc1 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 1
   %nc2 = getelementptr %struct.MedRayCache, ptr %cache, i64 0, i32 2
@@ -3039,8 +3039,8 @@ fill_nv_chk_tg:
   br i1 %has_tg_nc, label %fill_nv_temp, label %fill_nv_rgb
 
 fill_nv_temp:
-  %idx_tro = call %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr %tgrid_nc, %struct.Vec3f %ro_m)
-  %idx_trd = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vec(ptr %tgrid_nc, %struct.Vec3f %rd_m)
+  %idx_tro = call %struct.Vec3f @pbrt_nanovdb_world_to_index_point(ptr %tgrid_nc, %struct.Vec3f %ro_m)
+  %idx_trd = call %struct.Vec3f @pbrt_nanovdb_world_to_index_vector(ptr %tgrid_nc, %struct.Vec3f %rd_m)
   %f9_nc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 9
   %f10_nc = getelementptr %struct.PbrtMedium, ptr %med, i64 0, i32 10
   %toff_nc = load float, ptr %f9_nc, align 4
@@ -3293,10 +3293,10 @@ ret_none:
 ; ============================================================================
 ; Fused Register-Resident Achromatic NanoVDB Ratio & Delta Tracking
 ; Keeps 64^3 DDA state, index-space ray, and scalar transmittance/weights
-; strictly in SSA registers and inlines @pbrt_nanovdb_sample_trilinear_fast.
+; strictly in SSA registers and inlines @pbrt_nanovdb_sample_trilinear_prevalidated_f32.
 ; ============================================================================
 
-declare float @pbrt_sample_exponential_inv(float, float) nounwind memory(none)
+declare float @pbrt_sample_exponential_with_inv_rate(float, float) nounwind memory(none)
 
 ; Bit-exact inline PCG32 step matching lml_rng_uniform_f32 (Zero-CRT leaf loop helper).
 define internal { float, i64 } @pcg32_step_f32(i64 %old, i64 %inc) nounwind memory(none) alwaysinline {
@@ -3644,7 +3644,7 @@ in_loop:
   %u_in = phi float [ %u_s, %vox_prep ], [ %u_next, %step_cont ]
   %rng_in = phi i64 [ %rng_s, %vox_prep ], [ %rng_rr, %step_cont ]
 
-  %dt_step = call float @pbrt_sample_exponential_inv(float %u_in, float %inv_maj)
+  %dt_step = call float @pbrt_sample_exponential_with_inv_rate(float %u_in, float %inv_maj)
   %t_next = fadd contract nsz float %t_cur, %dt_step
   %rng1_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in, i64 %rng_inc)
   %u_next = extractvalue { float, i64 } %rng1_p, 0
@@ -4026,7 +4026,7 @@ in_loop:
   %u_in = phi float [ %u_s, %vox_prep ], [ %u_next, %step_cont ]
   %rng_in = phi i64 [ %rng_s, %vox_prep ], [ %rng_in_2, %step_cont ]
 
-  %dt_step = call float @pbrt_sample_exponential_inv(float %u_in, float %inv_maj)
+  %dt_step = call float @pbrt_sample_exponential_with_inv_rate(float %u_in, float %inv_maj)
   %t_next = fadd contract nsz float %t_cur, %dt_step
   %rng1_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in, i64 %rng_inc)
   %u_next = extractvalue { float, i64 } %rng1_p, 0

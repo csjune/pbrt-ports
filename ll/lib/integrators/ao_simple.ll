@@ -82,9 +82,9 @@ declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
-declare i64 @lml_time_now_ns()
+declare i64 @lml_time_monotonic_ns()
 declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
-declare void @pbrt_exr_set_render_time(float)
+declare void @pbrt_exr_set_default_render_time_sec(float)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
@@ -93,7 +93,7 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f) memory(none)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f) memory(none)
 
 declare %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f) memory(none)
@@ -301,7 +301,7 @@ test_occ:
   br i1 %pdf_ok, label %trace_ao, label %ret0
 
 trace_ao:
-  %fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %n)
+  %fr = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %n)
   %wi = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr, %struct.Vec3f %wi_loc)
   %ao_ray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %wi)
   %ao_o = extractvalue %struct.Ray %ao_ray, 0
@@ -481,14 +481,14 @@ entry:
   %c1 = getelementptr %struct.AoRenderCtx, ptr %ctx, i64 0, i32 1
   store ptr %sc, ptr %c0, align 8
   store i32 %hi, ptr %c1, align 4
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @ao_tile_worker, ptr %ctx)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 
@@ -971,14 +971,14 @@ entry:
   %c1 = getelementptr %struct.AoRenderCtx, ptr %ctx, i64 0, i32 1
   store ptr %sc, ptr %c0, align 8
   store i32 %hi, ptr %c1, align 4
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @simplepath_tile_worker, ptr %ctx)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 
@@ -1309,14 +1309,14 @@ entry:
   %y0 = load i32, ptr %y0p, align 4
   %x1 = load i32, ptr %x1p, align 4
   %y1 = load i32, ptr %y1p, align 4
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @randomwalk_tile_worker, ptr %sc)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
   %dt = sub i64 %t1, %t0
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 
@@ -1778,9 +1778,9 @@ entry:
   store float %crop_sc, ptr %c2, align 4
   store i32 %hi, ptr %c3, align 4
 
-  %t0 = call i64 @lml_time_now_ns()
+  %t0 = call i64 @lml_time_monotonic_ns()
   call void @lml_parallel_for_2d(i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr @lightpath_tile_worker, ptr %ctx)
-  %t1 = call i64 @lml_time_now_ns()
+  %t1 = call i64 @lml_time_monotonic_ns()
 
   call void @pbrt_light_sampler_free(ptr %power_ls)
 
@@ -1796,7 +1796,7 @@ entry:
   %dt_d = sitofp i64 %dt to double
   %sec_d = fdiv double %dt_d, 1.0e9
   %sec = fptrunc double %sec_d to float
-  call void @pbrt_exr_set_render_time(float %sec)
+  call void @pbrt_exr_set_default_render_time_sec(float %sec)
   ret float %sec
 }
 

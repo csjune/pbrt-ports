@@ -77,7 +77,7 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
-declare %struct.Frame @pbrt_frame_from_z(%struct.Vec3f)
+declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare i32 @pbrt_octahedral_encode(%struct.Vec3f)
@@ -93,7 +93,7 @@ declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
 declare void @pbrt_mat4_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat4_invert(ptr, ptr)
 declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
-declare void @pbrt_xform_rotate(float, %struct.Vec3f, ptr)
+declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
 declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
@@ -110,21 +110,21 @@ declare %struct.Vec2f @pbrt_invert_bilinear_sample(%struct.Vec2f, ptr)
 declare %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f)
 declare %struct.Vec2f @pbrt_sample_uniform_disk_polar(%struct.Vec2f)
 declare %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f)
-declare %struct.Vec3f @pbrt_sample_uniform_triangle(%struct.Vec2f)
+declare %struct.Vec3f @pbrt_sample_uniform_triangle_barycentric(%struct.Vec2f)
 declare i32 @pbrt_pc1d_init(ptr, ptr, i32, float, float)
 declare void @pbrt_pc1d_free(ptr)
 declare float @pbrt_pc1d_sample(ptr, float, ptr, ptr)
-declare float @pbrt_radical_inverse(i32, i64)
+declare float @pbrt_radical_inverse_indexed(i32, i64)
 declare i32 @pbrt_fast_owen_scramble(i32, i32)
 declare float @pbrt_sobol_sample(i64, i32, i32, i32)
 declare <8 x float> @pbrt_sobol_sample_block8(i64, i32, <8 x i32>, i32)
 declare <8 x float> @pbrt_sobol_sample_block8_seed0(i64, i32)
 declare i64 @lml_hash_u64(i64, i64)
 declare %struct.Vec2f @pbrt_get_pmj02bn_sample(i32, i32)
-declare float @pbrt_bluenoise(i32, i32, i32)
+declare float @pbrt_bluenoise_unorm_f32(i32, i32, i32)
 declare i64 @pbrt_encode_morton2(i32, i32)
 
-declare float @pbrt_noise3(float, float, float)
+declare float @pbrt_perlin_noise3(float, float, float)
 declare %struct.Vec3f @pbrt_eval_cubic_bezier(ptr, float, ptr)
 
 declare float @pbrt_blackbody(float, float)
@@ -252,7 +252,7 @@ entry:
 
   %z0 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 2.0, float 3.0)
   %z = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %z0)
-  %fr = call %struct.Frame @pbrt_frame_from_z(%struct.Vec3f %z)
+  %fr = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %z)
   %v0 = call %struct.Vec3f @pbrt_vec3_make(float -0.5, float 0.25, float 0.75)
   %v = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %v0)
   %vl = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %fr, %struct.Vec3f %v)
@@ -388,7 +388,7 @@ entry:
   %dt = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 2.0, float 3.0)
   %ax = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   call void @pbrt_xform_translate(%struct.Vec3f %dt, ptr %xf_t)
-  call void @pbrt_xform_rotate(float 90.0, %struct.Vec3f %ax, ptr %xf_r)
+  call void @pbrt_xform_rotate_deg(float 90.0, %struct.Vec3f %ax, ptr %xf_r)
   call void @pbrt_xform_mul(ptr %xf_t, ptr %xf_r, ptr %xf_c)
   %pt = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
   %xf_m = getelementptr %struct.Transform, ptr %xf_c, i64 0, i32 0
@@ -445,7 +445,7 @@ entry:
   call void @lml_test_assert_true(i32 %ok2, ptr @m_ok)
 
   ; Uniform triangle barycentrics sum to 1
-  %b = call %struct.Vec3f @pbrt_sample_uniform_triangle(%struct.Vec2f %u)
+  %b = call %struct.Vec3f @pbrt_sample_uniform_triangle_barycentric(%struct.Vec2f %u)
   %b0 = extractvalue %struct.Vec3f %b, 0
   %b1 = extractvalue %struct.Vec3f %b, 1
   %b2 = extractvalue %struct.Vec3f %b, 2
@@ -485,9 +485,9 @@ entry:
   call void @lml_test_begin(ptr @n_t6)
 
   ; RadicalInverse base 2 (index 0): 1->0.5, 2->0.25, 3->0.75
-  %ri1 = call float @pbrt_radical_inverse(i32 0, i64 1)
-  %ri2 = call float @pbrt_radical_inverse(i32 0, i64 2)
-  %ri3 = call float @pbrt_radical_inverse(i32 0, i64 3)
+  %ri1 = call float @pbrt_radical_inverse_indexed(i32 0, i64 1)
+  %ri2 = call float @pbrt_radical_inverse_indexed(i32 0, i64 2)
+  %ri3 = call float @pbrt_radical_inverse_indexed(i32 0, i64 3)
   %ok1 = call i32 @near_f32(float %ri1, float 0.5, float 0.0)
   %ok2 = call i32 @near_f32(float %ri2, float 0.25, float 0.0)
   %ok3 = call i32 @near_f32(float %ri3, float 0.75, float 0.0)
@@ -515,7 +515,7 @@ entry:
   call void @lml_test_assert_true(i32 %pmj_i, ptr @m_ok)
 
   ; BlueNoise sample in [0, 1]
-  %bn = call float @pbrt_bluenoise(i32 0, i32 13, i32 29)
+  %bn = call float @pbrt_bluenoise_unorm_f32(i32 0, i32 13, i32 29)
   %bn0 = fcmp oge float %bn, 0.0
   %bn1 = fcmp ole float %bn, 1.0
   %bn_ok = and i1 %bn0, %bn1
@@ -539,7 +539,7 @@ entry:
   %deriv = alloca %struct.Vec3f, align 4
   call void @lml_test_begin(ptr @n_t7)
 
-  %nv = call float @pbrt_noise3(float 1.25, float -2.5, float 0.75)
+  %nv = call float @pbrt_perlin_noise3(float 1.25, float -2.5, float 0.75)
   %anv = call float @llvm.fabs.f32(float %nv)
   %nok = fcmp ole float %anv, 1.0
   %noki = zext i1 %nok to i32
@@ -903,9 +903,9 @@ entry:
   call void @lml_test_assert_true(i32 %bh_i, ptr @m_ok)
 
   ; 7. Noise3 with NaN / Inf / huge float returns 0.0 cleanly (no UB)
-  %nn1 = call float @pbrt_noise3(float 0x7FF8000000000000, float 0.0, float 0.0)
-  %nn2 = call float @pbrt_noise3(float 0x7FF0000000000000, float 0.0, float 0.0)
-  %nn3 = call float @pbrt_noise3(float 0x4410000000000000, float 0.0, float 0.0)
+  %nn1 = call float @pbrt_perlin_noise3(float 0x7FF8000000000000, float 0.0, float 0.0)
+  %nn2 = call float @pbrt_perlin_noise3(float 0x7FF0000000000000, float 0.0, float 0.0)
+  %nn3 = call float @pbrt_perlin_noise3(float 0x4410000000000000, float 0.0, float 0.0)
   %n_ok1 = call i32 @near_f32(float %nn1, float 0.0, float 0.0)
   %n_ok2 = call i32 @near_f32(float %nn2, float 0.0, float 0.0)
   %n_ok3 = call i32 @near_f32(float %nn3, float 0.0, float 0.0)
@@ -928,11 +928,11 @@ entry:
   call void @lml_test_begin(ptr @n_t12)
 
   ; 1. Halton base_idx >= 1000, negative base_idx, huge a_in
-  %ri_w = call float @pbrt_radical_inverse(i32 1000, i64 1) ; wraps to base 2 -> 0.5
+  %ri_w = call float @pbrt_radical_inverse_indexed(i32 1000, i64 1) ; wraps to base 2 -> 0.5
   %ok_riw = call i32 @near_f32(float %ri_w, float 0.5, float 0.0)
   call void @lml_test_assert_true(i32 %ok_riw, ptr @m_ok)
-  %ri_neg = call float @pbrt_radical_inverse(i32 -1, i64 7)
-  %ri_big = call float @pbrt_radical_inverse(i32 999, i64 -1)
+  %ri_neg = call float @pbrt_radical_inverse_indexed(i32 -1, i64 7)
+  %ri_big = call float @pbrt_radical_inverse_indexed(i32 999, i64 -1)
   %rnb0 = fcmp oge float %ri_neg, 0.0
   %rnb1 = fcmp olt float %ri_neg, 1.0
   %rbb0 = fcmp oge float %ri_big, 0.0

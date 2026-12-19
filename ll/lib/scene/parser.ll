@@ -162,7 +162,7 @@
   ptr, %struct.FilmOptions
 }
 
-declare ptr @pbrt_alloc_dense(i64)
+declare ptr @pbrt_alloc_zero_with_hugepage_hint(i64)
 declare ptr @lml_alloc_zero(i64)
 declare void @lml_free(ptr)
 declare i32 @lml_str_eq(ptr captures(none), ptr captures(none)) nounwind memory(read)
@@ -183,13 +183,13 @@ declare float @lml_floorf(float)
 declare float @lml_ceilf(float)
 
 declare ptr @pbrt_read_entire_file(ptr, ptr)
-declare i32 @lml_gzip_decompress_capped(ptr, i64, i64, ptr, ptr)
+declare i32 @lml_gzip_decompress_capped_alloc(ptr, i64, i64, ptr, ptr)
 declare float @lml_cosf(float)
 declare float @lml_sinf(float)
 declare float @lml_tanf(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @pbrt_safe_acosf(float)
-declare float @pbrt_angle_between(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
@@ -205,7 +205,7 @@ declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bound
 declare void @pbrt_xform_identity(ptr)
 declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
 declare void @pbrt_xform_scale(float, float, float, ptr)
-declare void @pbrt_xform_rotate(float, %struct.Vec3f, ptr)
+declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
 declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat4_invert(ptr, ptr)
@@ -232,8 +232,8 @@ declare i32 @lml_ply_triquad_read_file(ptr, ptr)
 declare void @lml_ply_triquad_free(ptr)
 
 declare ptr @pbrt_strdup(ptr)
-declare ptr @pbrt_path_dirname(ptr)
-declare ptr @pbrt_path_join(ptr, ptr)
+declare ptr @pbrt_path_dirname_alloc(ptr)
+declare ptr @pbrt_path_join_alloc(ptr, ptr)
 declare i32 @pbrt_scene_add_mesh(ptr, ptr)
 declare i32 @pbrt_scene_add_texture(ptr, ptr)
 declare i32 @pbrt_scene_add_material(ptr, ptr)
@@ -743,7 +743,7 @@ grow_ok:
   %nc64 = zext i32 %ncap to i64
   %nc_p1 = add nuw nsw i64 %nc64, 1
   %nb = shl nuw nsw i64 %nc_p1, 4 ; 16 bytes per entry (+1 header slot)
-  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
+  %narr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_v, label %hdr_init
 hdr_init:
@@ -1128,7 +1128,7 @@ grow_ok:
   %eszp = getelementptr %struct.MipCacheEntry, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nb = mul i64 %nc64, %esz
-  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
+  %narr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_fail, label %chk_cp
 chk_cp:
@@ -1203,7 +1203,7 @@ ht_cap_step:
 ht_alloc:
   %nhc64 = zext i32 %nhc to i64
   %nhb = shl nuw nsw i64 %nhc64, 2
-  %nht = call ptr @pbrt_alloc_dense(i64 %nhb)
+  %nht = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nhb)
   %nht_n = icmp eq ptr %nht, null
   br i1 %nht_n, label %ret_ok, label %ht_rehash_init
 ht_rehash_init:
@@ -1318,7 +1318,7 @@ grow_ok:
   %eszp = getelementptr %struct.DeferredPly, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nb = mul i64 %nc64, %esz
-  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
+  %narr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_fail, label %chk_cp
 chk_cp:
@@ -1845,7 +1845,7 @@ mark_all_step:
 
 alloc_used:
   %nt64 = sext i32 %n_tex to i64
-  %used = call ptr @pbrt_alloc_dense(i64 %nt64)
+  %used = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nt64)
   %u_oom = icmp eq ptr %used, null
   br i1 %u_oom, label %mark_all_fb, label %scan_mats
 mark_all_fb:
@@ -2237,7 +2237,7 @@ free_used:
 collect_live:
   %nc64 = sext i32 %n_cache to i64
   %id_bytes = shl i64 %nc64, 2
-  %live_ids = call ptr @pbrt_alloc_dense(i64 %id_bytes)
+  %live_ids = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %id_bytes)
   %li_oom = icmp eq ptr %live_ids, null
   br i1 %li_oom, label %cleanup_texs, label %clive_loop
 clive_loop:
@@ -2408,7 +2408,7 @@ grow_ok:
   %eszp = getelementptr %struct.DeferredDisp, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nb = mul i64 %nc64, %esz
-  %narr = call ptr @pbrt_alloc_dense(i64 %nb)
+  %narr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nb)
   %oom = icmp eq ptr %narr, null
   br i1 %oom, label %ret_fail, label %chk_cp
 chk_cp:
@@ -2677,9 +2677,9 @@ run:
 alloc_heap:
   %b_i32 = shl i64 %c64, 2
   %b_f64 = shl i64 %c64, 3
-  %h_ord = call ptr @pbrt_alloc_dense(i64 %b_i32)
-  %h_rc = call ptr @pbrt_alloc_dense(i64 %b_i32)
-  %h_est = call ptr @pbrt_alloc_dense(i64 %b_f64)
+  %h_ord = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %b_i32)
+  %h_rc = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %b_i32)
+  %h_est = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %b_f64)
   %o0 = icmp eq ptr %h_ord, null
   %o1 = icmp eq ptr %h_rc, null
   %o2 = icmp eq ptr %h_est, null
@@ -3050,7 +3050,7 @@ go:
 alloc_small:
   %np64_a = sext i32 %n_protos to i64
   %sb = shl i64 %np64_a, 3
-  %heap_sm = call ptr @pbrt_alloc_dense(i64 %sb)
+  %heap_sm = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sb)
   %sm_oom = icmp eq ptr %heap_sm, null
   br i1 %sm_oom, label %seq_all, label %part_init
 part_init:
@@ -3435,7 +3435,7 @@ chk_nm_ne:
 load_nm:
   %nm_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %nm_cd = load ptr, ptr %nm_cdp, align 8
-  %nm_full = call ptr @pbrt_path_join(ptr %nm_cd, ptr %nm_fn)
+  %nm_full = call ptr @pbrt_path_join_alloc(ptr %nm_cd, ptr %nm_fn)
   %nm_f_ok = icmp ne ptr %nm_full, null
   br i1 %nm_f_ok, label %nm_lookup, label %st_f17
 nm_lookup:
@@ -3882,7 +3882,7 @@ m_meas:
 ms_join:
   %ms_cd_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %ms_cd = load ptr, ptr %ms_cd_p, align 8
-  %ms_full = call ptr @pbrt_path_join(ptr %ms_cd, ptr %ms_fn)
+  %ms_full = call ptr @pbrt_path_join_alloc(ptr %ms_cd, ptr %ms_fn)
   %ms_id0 = call i32 @pbrt_measured_bsdf_load(ptr %ms_full)
   call void @lml_free(ptr %ms_full)
   br label %ms_store
@@ -4276,8 +4276,8 @@ alloc:
   %nt64 = sext i32 %nt to i64
   %pbytes = mul i64 %nv64, 12
   %ibytes = mul i64 %nt64, 12
-  %dstP = call ptr @pbrt_alloc_dense(i64 %pbytes)
-  %dstI = call ptr @pbrt_alloc_dense(i64 %ibytes)
+  %dstP = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pbytes)
+  %dstI = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ibytes)
   %bad_p = icmp eq ptr %dstP, null
   %bad_i = icmp eq ptr %dstI, null
   %bad_a = or i1 %bad_p, %bad_i
@@ -4506,7 +4506,7 @@ bl_load_pts:
   %p01_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p01_l)
   %p10_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p10_l)
   %p11_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm_m, %struct.Vec3f %p11_l)
-  %bpd = call ptr @pbrt_alloc_dense(i64 %bpdsz)
+  %bpd = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %bpdsz)
   %bpd_null = icmp eq ptr %bpd, null
   br i1 %bpd_null, label %bl_next, label %bl_store_pts
 bl_store_pts:
@@ -4835,7 +4835,7 @@ build_tm:
 alloc_tm:
   %nv64 = sext i32 %n_verts to i64
   %p_bytes = mul i64 %nv64, 12
-  %dstP = call ptr @pbrt_alloc_dense(i64 %p_bytes)
+  %dstP = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %p_bytes)
   %oom_P = icmp eq ptr %dstP, null
   br i1 %oom_P, label %done, label %vp_loop
 vp_loop:
@@ -4867,7 +4867,7 @@ chk_N:
   %ok_N = and i1 %has_N, %cnt_N
   br i1 %ok_N, label %alloc_N, label %no_N
 alloc_N:
-  %dstN0 = call ptr @pbrt_alloc_dense(i64 %p_bytes)
+  %dstN0 = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %p_bytes)
   %oom_N = icmp eq ptr %dstN0, null
   br i1 %oom_N, label %tm_fail_p, label %vn_loop
 vn_loop:
@@ -4915,7 +4915,7 @@ got_uv:
   br i1 %ok_UV, label %alloc_UV, label %no_UV
 alloc_UV:
   %uv_bytes = shl i64 %nv64, 3
-  %dstUV0 = call ptr @pbrt_alloc_dense(i64 %uv_bytes)
+  %dstUV0 = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %uv_bytes)
   %oom_UV = icmp eq ptr %dstUV0, null
   br i1 %oom_UV, label %tm_fail_pn, label %cp_UV
 cp_UV:
@@ -4929,7 +4929,7 @@ copy_idx:
   %nt3 = mul i32 %n_tris, 3
   %nt3_64 = sext i32 %nt3 to i64
   %ibytes = shl i64 %nt3_64, 2
-  %dstI = call ptr @pbrt_alloc_dense(i64 %ibytes)
+  %dstI = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %ibytes)
   %oom_I = icmp eq ptr %dstI, null
   br i1 %oom_I, label %tm_fail_pnu, label %idx_val_loop
 
@@ -5024,7 +5024,7 @@ do_ply:
 read_ply:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
-  %full = call ptr @pbrt_path_join(ptr %cdir, ptr %fn)
+  %full = call ptr @pbrt_path_join_alloc(ptr %cdir, ptr %fn)
   %no_full = icmp eq ptr %full, null
   br i1 %no_full, label %done, label %ply_chk_defer
 
@@ -5343,7 +5343,7 @@ cv_set_n:
   %nv1w0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %nv1l)
   %nv0w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nv0w0)
   %nv1w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nv1w0)
-  %nang = call float @pbrt_angle_between(%struct.Vec3f %nv0w, %struct.Vec3f %nv1w)
+  %nang = call float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %nv0w, %struct.Vec3f %nv1w)
   %snang = call float @lml_sinf(float %nang)
   %snz = fcmp oeq float %snang, 0.0
   %inv_sn0 = fdiv float 1.0, %snang
@@ -5701,7 +5701,7 @@ ug_fill:
   %ok_du = and i1 %has_du, %cnt_du
   br i1 %ok_du, label %ug_alloc_d, label %ug_chk_t
 ug_alloc_d:
-  %dst_du = call ptr @pbrt_alloc_dense(i64 %dbytes_u)
+  %dst_du = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %dbytes_u)
   %du_ok = icmp ne ptr %dst_du, null
   br i1 %du_ok, label %ug_cp_d_ok, label %ug_chk_t
 ug_cp_d_ok:
@@ -5717,7 +5717,7 @@ ug_chk_t:
   %ok_tu = and i1 %has_tu, %cnt_tu
   br i1 %ok_tu, label %ug_alloc_t, label %ug_chk_le
 ug_alloc_t:
-  %dst_tu = call ptr @pbrt_alloc_dense(i64 %dbytes_u)
+  %dst_tu = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %dbytes_u)
   %tu_ok = icmp ne ptr %dst_tu, null
   br i1 %tu_ok, label %ug_cp_t_ok, label %ug_chk_le
 ug_cp_t_ok:
@@ -5784,7 +5784,7 @@ rg_fill:
   %ok_sar = and i1 %has_sar, %cnt_sar
   br i1 %ok_sar, label %rg_alloc_sa, label %rg_chk_ss
 rg_alloc_sa:
-  %dst_sar = call ptr @pbrt_alloc_dense(i64 %rbytes)
+  %dst_sar = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %rbytes)
   %sa_ok = icmp ne ptr %dst_sar, null
   br i1 %sa_ok, label %rg_cp_sa_ok, label %rg_chk_ss
 rg_cp_sa_ok:
@@ -5801,7 +5801,7 @@ rg_chk_ss:
   %ok_ssr = and i1 %has_ssr, %cnt_ssr
   br i1 %ok_ssr, label %rg_alloc_ss, label %rg_chk_le
 rg_alloc_ss:
-  %dst_ssr = call ptr @pbrt_alloc_dense(i64 %rbytes)
+  %dst_ssr = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %rbytes)
   %ss_ok = icmp ne ptr %dst_ssr, null
   br i1 %ss_ok, label %rg_cp_ss_ok, label %rg_chk_le
 rg_cp_ss_ok:
@@ -5818,7 +5818,7 @@ rg_chk_le:
   %ok_ler = and i1 %has_ler, %cnt_ler
   br i1 %ok_ler, label %rg_alloc_le, label %rg_build
 rg_alloc_le:
-  %dst_ler = call ptr @pbrt_alloc_dense(i64 %rbytes)
+  %dst_ler = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %rbytes)
   %le_ok = icmp ne ptr %dst_ler, null
   br i1 %le_ok, label %rg_cp_le_ok, label %rg_build
 rg_cp_le_ok:
@@ -5866,7 +5866,7 @@ do_nvdb:
 nv_load:
   %nv_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %nv_cd = load ptr, ptr %nv_cdp, align 8
-  %nv_full = call ptr @pbrt_path_join(ptr %nv_cd, ptr %fn_nv)
+  %nv_full = call ptr @pbrt_path_join_alloc(ptr %nv_cd, ptr %fn_nv)
   %nv_fn_null = icmp eq ptr %nv_full, null
   br i1 %nv_fn_null, label %nv_chk_le, label %nv_alloc_dg
 nv_alloc_dg:
@@ -6056,7 +6056,7 @@ pr_got_fn:
 pr_load:
   %pr_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %pr_cd = load ptr, ptr %pr_cdp, align 8
-  %pr_full = call ptr @pbrt_path_join(ptr %pr_cd, ptr %fn_pr)
+  %pr_full = call ptr @pbrt_path_join_alloc(ptr %pr_cd, ptr %fn_pr)
   %pr_fn_n = icmp eq ptr %pr_full, null
   br i1 %pr_fn_n, label %done, label %pr_alloc
 pr_alloc:
@@ -6122,7 +6122,7 @@ gn_got_fn:
 gn_load:
   %gn_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %gn_cd = load ptr, ptr %gn_cdp, align 8
-  %gn_full = call ptr @pbrt_path_join(ptr %gn_cd, ptr %fn_gn)
+  %gn_full = call ptr @pbrt_path_join_alloc(ptr %gn_cd, ptr %fn_gn)
   %gn_fn_n = icmp eq ptr %gn_full, null
   br i1 %gn_fn_n, label %gn_add, label %gn_alloc
 gn_alloc:
@@ -6162,7 +6162,7 @@ do_inf:
 do_img_inf:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
-  %full = call ptr @pbrt_path_join(ptr %cdir, ptr %fn_inf)
+  %full = call ptr @pbrt_path_join_alloc(ptr %cdir, ptr %fn_inf)
   %inf_fn_n = icmp eq ptr %full, null
   br i1 %inf_fn_n, label %done, label %inf_alloc
 inf_alloc:
@@ -6335,7 +6335,7 @@ do_ptex:
 load_ptex:
   %ptx_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %ptx_cd = load ptr, ptr %ptx_cdp, align 8
-  %ptx_full = call ptr @pbrt_path_join(ptr %ptx_cd, ptr %fn_ptx)
+  %ptx_full = call ptr @pbrt_path_join_alloc(ptr %ptx_cd, ptr %fn_ptx)
   %ptx_fn_n = icmp eq ptr %ptx_full, null
   br i1 %ptx_fn_n, label %do_const, label %ptex_alloc
 ptex_alloc:
@@ -6395,7 +6395,7 @@ chk_proc:
 do_proc:
   %pdsz_p = getelementptr %struct.PbrtProcTexData, ptr null, i64 1
   %pdsz = ptrtoint ptr %pdsz_p to i64
-  %pd = call ptr @pbrt_alloc_dense(i64 %pdsz)
+  %pd = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %pdsz)
   %pd_oom = icmp eq ptr %pd, null
   br i1 %pd_oom, label %do_const, label %proc_init
 proc_init:
@@ -6514,7 +6514,7 @@ do_im:
 load_im:
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %cdir = load ptr, ptr %cdir_p, align 8
-  %full = call ptr @pbrt_path_join(ptr %cdir, ptr %fn)
+  %full = call ptr @pbrt_path_join_alloc(ptr %cdir, ptr %fn)
   %im_fn_n = icmp eq ptr %full, null
   br i1 %im_fn_n, label %do_const, label %im_parse_opts
 
@@ -6625,7 +6625,7 @@ im_wrap_scale:
 im_alloc_pd:
   %sc_pdszp = getelementptr %struct.PbrtProcTexData, ptr null, i64 1
   %sc_pdsz = ptrtoint ptr %sc_pdszp to i64
-  %sc_pd = call ptr @pbrt_alloc_dense(i64 %sc_pdsz)
+  %sc_pd = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %sc_pdsz)
   %sc_oom = icmp eq ptr %sc_pd, null
   br i1 %sc_oom, label %im_bind_inner, label %im_fill_scale
 
@@ -6679,7 +6679,7 @@ entry:
   %len32 = call i32 @lml_str_len(ptr %p)
   %len = sext i32 %len32 to i64
   %alloc_sz = add i64 %len, 2
-  %out = call ptr @pbrt_alloc_dense(i64 %alloc_sz)
+  %out = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %alloc_sz)
   %oom = icmp eq ptr %out, null
   br i1 %oom, label %ret_null, label %init
 ret_null:
@@ -6888,7 +6888,7 @@ chk_gz_magic:
 do_gunzip:
   store ptr null, ptr %dec_buf, align 8
   store i64 0, ptr %dec_len, align 8
-  %gz_ok = call i32 @lml_gzip_decompress_capped(ptr %raw_buf, i64 %raw_len, i64 2147483648, ptr %dec_buf, ptr %dec_len)
+  %gz_ok = call i32 @lml_gzip_decompress_capped_alloc(ptr %raw_buf, i64 %raw_len, i64 2147483648, ptr %dec_buf, ptr %dec_len)
   call void @lml_free(ptr %raw_buf)
   %gz_good = icmp ne i32 %gz_ok, 0
   br i1 %gz_good, label %gz_loaded, label %ret_fail_norm
@@ -6912,7 +6912,7 @@ init_lex:
   call void @pbrt_lex_init(ptr %lex, ptr %buf, i64 %len)
   %cdir_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %old_dir = load ptr, ptr %cdir_p, align 8
-  %cur_file_dir = call ptr @pbrt_path_dirname(ptr %path)
+  %cur_file_dir = call ptr @pbrt_path_dirname_alloc(ptr %path)
   ; Match pbrt-v4 SetSearchDirectory: keep top-level root dir (depth == 0) in ctx.cdir
   %is_top = icmp eq i32 %depth, 0
   %no_old = icmp eq ptr %old_dir, null
@@ -7155,7 +7155,7 @@ do_rotate:
   %ay = call float @pbrt_lex_next_f32(ptr %lex)
   %az = call float @pbrt_lex_next_f32(ptr %lex)
   %av = call %struct.Vec3f @pbrt_vec3_make(float %ax, float %ay, float %az)
-  call void @pbrt_xform_rotate(float %ang, %struct.Vec3f %av, ptr %xf)
+  call void @pbrt_xform_rotate_deg(float %ang, %struct.Vec3f %av, ptr %xf)
   call void @ctm_concat(ptr %ctx, ptr %xf)
   br label %tok_loop
 
@@ -7316,7 +7316,7 @@ cam_real:
 cam_real_join:
   %rc_cdp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 1
   %rc_cd = load ptr, ptr %rc_cdp, align 8
-  %rc_full = call ptr @pbrt_path_join(ptr %rc_cd, ptr %lf_s)
+  %rc_full = call ptr @pbrt_path_join_alloc(ptr %rc_cd, ptr %lf_s)
   %lid_j = call i32 @pbrt_realistic_lens_load(ptr %rc_full, float %ap_d, float %f_dst)
   call void @lml_free(ptr %rc_full)
   br label %cam_real_fin
@@ -7746,7 +7746,7 @@ do_inc:
 run_inc:
   ; Resolve relative to top-level scene root dir first (pbrt-v4 ResolveFilename), then fallback to cur_file_dir
   %root_dir = load ptr, ptr %cdir_p, align 8
-  %inc_root = call ptr @pbrt_path_join(ptr %root_dir, ptr %inc_fn)
+  %inc_root = call ptr @pbrt_path_join_alloc(ptr %root_dir, ptr %inc_fn)
   %inc_r_ok = icmp ne ptr %inc_root, null
   br i1 %inc_r_ok, label %chk_inc_root, label %inc_fail_fn
 inc_fail_fn:
@@ -7764,7 +7764,7 @@ chk_inc_diff:
   %diff_dir = icmp eq i32 %same_dir, 0
   br i1 %diff_dir, label %try_inc_cur, label %run_inc_go
 try_inc_cur:
-  %inc_cur = call ptr @pbrt_path_join(ptr %cur_file_dir, ptr %inc_fn)
+  %inc_cur = call ptr @pbrt_path_join_alloc(ptr %cur_file_dir, ptr %inc_fn)
   %inc_c_ok = icmp ne ptr %inc_cur, null
   br i1 %inc_c_ok, label %chk_inc_cur, label %run_inc_go
 chk_inc_cur:
@@ -8084,7 +8084,7 @@ entry:
   %sc_bd = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 8
   %old_bd = load ptr, ptr %sc_bd, align 8
   call void @lml_free(ptr %old_bd)
-  %new_bd = call ptr @pbrt_path_dirname(ptr %path)
+  %new_bd = call ptr @pbrt_path_dirname_alloc(ptr %path)
   store ptr %new_bd, ptr %sc_bd, align 8
 
   %ok = call i32 @parse_stream(ptr %ctx, ptr %path, i32 0)
@@ -8182,7 +8182,7 @@ grow:
   %eszp = getelementptr %struct.NamedCoordSys, ptr null, i64 1
   %esz = ptrtoint ptr %eszp to i64
   %nbytes = mul i64 %nc64, %esz
-  %ntbl = call ptr @pbrt_alloc_dense(i64 %nbytes)
+  %ntbl = call ptr @pbrt_alloc_zero_with_hugepage_hint(i64 %nbytes)
   %nok = icmp ne ptr %ntbl, null
   br i1 %nok, label %copy_old, label %done
 copy_old:

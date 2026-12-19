@@ -722,11 +722,11 @@ entry:
   ret void
 }
 
-declare ptr @lml_mesh_smooth_normals(ptr, i32, ptr, i32) nounwind
+declare ptr @lml_mesh_smooth_normals_alloc(ptr, i32, ptr, i32) nounwind
 
 define dso_local ptr @pbrt_compute_smooth_normals(ptr %verts, i32 %nv, ptr %idx, i32 %ni) nounwind alwaysinline {
 entry:
-  %result = call ptr @lml_mesh_smooth_normals(ptr %verts, i32 %nv, ptr %idx, i32 %ni)
+  %result = call ptr @lml_mesh_smooth_normals_alloc(ptr %verts, i32 %nv, ptr %idx, i32 %ni)
   ret ptr %result
 }
 

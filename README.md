@@ -14,6 +14,8 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 
 The four ports enable [Vertex Drop](OPTIMIZATIONS.md#render-time-mesh-compaction) by default for eligible CPU meshes. Use `--no-compact-meshes` to retain original positions or `--compact-meshes` to enable it explicitly. Neither flag applies to upstream `v4`.
 
+See the [five-way numerical precision audit](PRECISION.md) (한국어) for film accumulation, rendering math, output formats and reproducibility limits.
+
 ## Quick Build & Test
 
 The following native Linux builds use **Full LTO + [automatic PGO](tools/README.md#automatic-release-pgo)** for `pbrt`. They train locally on two small bundled scenes, not your projects. Use a matching LLVM toolchain including `llvm-profdata` and the compiler-rt profile library (LLVM 23 in CI). BOLT stays off. C# uses .NET Dynamic PGO; upstream `v4` is unchanged.

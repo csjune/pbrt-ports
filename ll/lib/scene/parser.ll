@@ -135,7 +135,7 @@
 ; 25:cam_sw0, 26:cam_sw1, 27:cam_sw2, 28:cam_sw3,
 ; 29:film_w, 30:film_h, 31:film_has_crop, 32:crop_x0, 33:crop_x1, 34:crop_y0, 35:crop_y1,
 ; 36:film_has_pb, 37:pb_x0, 38:pb_x1, 39:pb_y0, 40:pb_y1,
-; 41:film_max_comp, 42:film_flt, 43:film_kind, 44:mlt_mpp, 45:inc_paths[64], 46:in_object_def,
+; 41:film_max_comp, 42:film_flt, 43:film_kind + EXR precision, 44:mlt_mpp, 45:inc_paths[64], 46:in_object_def,
 ; 47:film_iso, 48:mip_cache, 49:n_mip_cache, 50:cap_mip_cache, 51:cur_proto,
 ; 52:ply_q, 53:n_ply_q, 54:cap_ply_q, 55:pl_arena, 56:film_wb,
 ; 57:disp_q, 58:n_disp_q, 59:cap_disp_q, 60:mip_ht (i32* open-addressing table), 61:mip_ht_cap,
@@ -499,6 +499,7 @@ done:
 @k_yresolution = private unnamed_addr constant [12 x i8] c"yresolution\00", align 1
 @k_cropwindow = private unnamed_addr constant [11 x i8] c"cropwindow\00", align 1
 @k_pixelbounds = private unnamed_addr constant [12 x i8] c"pixelbounds\00", align 1
+@k_savefp16 = private unnamed_addr constant [9 x i8] c"savefp16\00", align 1
 @k_maxcomponentvalue = private unnamed_addr constant [18 x i8] c"maxcomponentvalue\00", align 1
 @k_iso = private unnamed_addr constant [4 x i8] c"iso\00", align 1
 
@@ -7530,7 +7531,12 @@ do_film:
   %fk_0 = select i1 %bgb, i32 1, i32 0
   %fk_fin = select i1 %bsp_f, i32 2, i32 %fk_0
   %fkp_d = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 43
-  store i32 %fk_fin, ptr %fkp_d, align 4
+  ; Bit 3 opts out of HALF EXR output. A zero-initialized film defaults to HALF.
+  %savefp16 = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_savefp16, i32 1)
+  %float_exr = icmp eq i32 %savefp16, 0
+  %exr_flag = select i1 %float_exr, i32 8, i32 0
+  %film_flags = or i32 %fk_fin, %exr_flag
+  store i32 %film_flags, ptr %fkp_d, align 4
   %fn_f = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_filename, ptr null)
   %has_fnf = icmp ne ptr %fn_f, null
   br i1 %has_fnf, label %st_ofn, label %film_res

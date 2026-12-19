@@ -15,7 +15,6 @@
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PbrtArena = type { ptr, ptr, i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
-%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,
@@ -166,15 +165,13 @@ declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr, <4 x float>, %struct.SampledWavelengths)
-declare i32 @pbrt_film_to_image(ptr, float, ptr)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
-declare i32 @pbrt_image_write(ptr, ptr)
-declare void @lml_img_free(ptr)
 
 ; Shared helpers from lib/integrators/bdpt.ll
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
@@ -2544,20 +2541,8 @@ free_all:
 
 define dso_local i32 @pbrt_render_sppm(ptr %sc, ptr %out_override) nounwind {
 entry:
-  %img = alloca %struct.PbrtImage, align 8
   %sec = call float @pbrt_render_sppm_film(ptr %sc)
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  %iok = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %img)
-  %ok_im = icmp ne i32 %iok, 0
-  br i1 %ok_im, label %write_out, label %fail
-write_out:
-  %has_ov = icmp ne ptr %out_override, null
-  %sc_ofp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 7
-  %sc_of = load ptr, ptr %sc_ofp, align 8
-  %out_p = select i1 %has_ov, ptr %out_override, ptr %sc_of
-  %wok = call i32 @pbrt_image_write(ptr %out_p, ptr %img)
-  call void @lml_img_free(ptr %img)
+  %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %wok
-fail:
-  ret i32 0
 }

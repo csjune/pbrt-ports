@@ -112,6 +112,9 @@ declare void @pbrt_film_alloc_splats(ptr)
 declare void @pbrt_film_free(ptr)
 declare void @pbrt_film_add_splat_f(ptr, %struct.Vec2f, <4 x float>, %struct.SampledWavelengths)
 declare i32 @pbrt_film_to_image(ptr, float, ptr)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
+declare i32 @pbrt_image_read(ptr, ptr)
+declare i32 @lml_str_len(ptr)
 declare i32 @pbrt_film_sensor_xyz_from_rgb(i32, float, ptr)
 
 declare %struct.TrowbridgeReitz @pbrt_tr_regularize(%struct.TrowbridgeReitz)
@@ -1779,6 +1782,102 @@ end:
   ret void
 }
 
+@film_storage = private unnamed_addr constant [26 x i8] c"parity/film_exr_precision\00", align 1
+@film_file = private unnamed_addr constant [26 x i8] c"build/film-precision.pbrt\00", align 1
+@film_exr = private unnamed_addr constant [25 x i8] c"build/film-precision.EXR\00", align 1
+@film_pfm = private unnamed_addr constant [25 x i8] c"build/film-precision.pfm\00", align 1
+@film_default = private unnamed_addr constant [71 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1\0AWorldBegin\0A\00", align 1
+@film_half = private unnamed_addr constant [94 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1 \22bool savefp16\22 [true]\0AWorldBegin\0A\00", align 1
+@film_float = private unnamed_addr constant [93 x i8] c"Film \22rgb\22 \22integer xresolution\22 1 \22integer yresolution\22 1 \22bool savefp16\22 false\0AWorldBegin\0A\00", align 1
+
+; A CIE sample with a highlight beyond HALF, a negative channel and a
+; fractional channel. Compare the decoded file with the unrounded image.
+define internal i1 @check_film_storage(ptr %src, ptr %path, i32 %want_fmt) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %ref = alloca %struct.PbrtImage, align 8
+  %file = alloca %struct.PbrtImage, align 8
+  call void @pbrt_scene_init(ptr %sc)
+  %len = call i32 @lml_str_len(ptr %src)
+  %len64 = zext i32 %len to i64
+  %written = call i32 @pbrt_write_entire_file(ptr @film_file, ptr %src, i64 %len64)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @film_file, ptr %sc)
+  %both = and i32 %written, %parsed
+  %ok = icmp ne i32 %both, 0
+  br i1 %ok, label %finalize, label %end
+finalize:
+  %fin = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %fin, 0
+  br i1 %ready, label %fill, label %end
+fill:
+  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %pp = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
+  %pix = load ptr, ptr %pp, align 8
+  store <4 x float> <float 32768.0, float 2.5, float 3.5, float 1.0>, ptr %pix, align 4
+  %saved = call i32 @pbrt_scene_write_film(ptr %sc, ptr %path, float 1.0)
+  %good = icmp ne i32 %saved, 0
+  br i1 %good, label %decode, label %end
+decode:
+  %read = call i32 @pbrt_image_read(ptr %path, ptr %file)
+  %loaded = icmp ne i32 %read, 0
+  br i1 %loaded, label %reference, label %end
+reference:
+  %converted = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %ref)
+  %valid = icmp ne i32 %converted, 0
+  br i1 %valid, label %check, label %free_file
+check:
+  %fmt_p = getelementptr %struct.PbrtImage, ptr %file, i64 0, i32 3
+  %fmt = load i32, ptr %fmt_p, align 4
+  %format_ok = icmp eq i32 %fmt, %want_fmt
+  %half = icmp eq i32 %want_fmt, 1
+  %red = call float @lml_img_get_channel(ptr %ref, i32 0, i32 0, i32 0, i32 1)
+  %hdr = fcmp ogt float %red, 65504.0
+  %base = and i1 %format_ok, %hdr
+  br label %channel
+channel:
+  %c = phi i32 [ 0, %check ], [ %next, %channel ]
+  %passed = phi i1 [ %base, %check ], [ %all, %channel ]
+  %v = call float @lml_img_get_channel(ptr %ref, i32 0, i32 0, i32 %c, i32 1)
+  %h = fptrunc float %v to half
+  %rounded = fpext half %h to float
+  %is_red = icmp eq i32 %c, 0
+  %bounded = select i1 %is_red, float 65504.0, float %rounded
+  %expected = select i1 %half, float %bounded, float %v
+  %actual = call float @lml_img_get_channel(ptr %file, i32 0, i32 0, i32 %c, i32 1)
+  %eq = fcmp oeq float %expected, %actual
+  %all = and i1 %passed, %eq
+  %next = add nuw nsw i32 %c, 1
+  %more = icmp ult i32 %next, 3
+  br i1 %more, label %channel, label %free_ref
+free_ref:
+  call void @lml_img_free(ptr %ref)
+  br label %free_file
+free_file:
+  %result = phi i1 [ false, %reference ], [ %all, %free_ref ]
+  call void @lml_img_free(ptr %file)
+  br label %end
+end:
+  %pass = phi i1 [ false, %entry ], [ false, %finalize ], [ false, %fill ], [ false, %decode ], [ %result, %free_file ]
+  call void @pbrt_scene_free(ptr %sc)
+  %rm0 = call i32 @lml_fs_remove(ptr @film_file)
+  %rm1 = call i32 @lml_fs_remove(ptr %path)
+  ret i1 %pass
+}
+
+define internal void @test_film_storage() nounwind {
+entry:
+  %default = call i1 @check_film_storage(ptr @film_default, ptr @film_exr, i32 1)
+  %half = call i1 @check_film_storage(ptr @film_half, ptr @film_exr, i32 1)
+  %float = call i1 @check_film_storage(ptr @film_float, ptr @film_exr, i32 2)
+  %pfm = call i1 @check_film_storage(ptr @film_default, ptr @film_pfm, i32 2)
+  %a = and i1 %default, %half
+  %b = and i1 %float, %pfm
+  %ok = and i1 %a, %b
+  %pass = zext i1 %ok to i32
+  call void @lml_test_record(ptr @film_storage, i32 %pass)
+  ret void
+}
+
 define dso_local void @test_parity_fixes_all() nounwind {
 entry:
   call void @pbrt_colorspace_init_builtins()
@@ -1800,5 +1899,6 @@ entry:
   call void @lml_test_record(ptr @aces_env, i32 %aces_ok)
   call void @test_normal_weights()
   call void @test_fp_geometry()
+  call void @test_film_storage()
   ret void
 }

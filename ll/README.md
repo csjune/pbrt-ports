@@ -51,7 +51,7 @@ Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml
 python3 tools/gen_tables.py
 ./tools/gen_rgb2spec.sh
 
-# 2. Main renderer & library (124 unit/E2E tests)
+# 2. Main renderer & library (125 unit/E2E tests)
 lml lint
 lml test
 make                         # Full LTO + PGO → build/pbrt
@@ -69,6 +69,20 @@ LLVM IR instrumentation and relinks `build/pbrt` without a profiling runtime.
 Use `make PGO=0` to select the plain binary. Raw `lml build` is still a
 non-PGO build; LML's `--profile` accepts samples, not instrumentation counts.
 Run `make` again after a raw build to select the PGO renderer.
+
+## EXR film output
+
+Like pbrt-v4, the renderer writes HALF (16-bit floating point per channel)
+by default. For FLOAT (32-bit) EXR output, set `savefp16` on the film:
+
+```pbrt
+Film "rgb" "bool savefp16" false
+```
+
+Only the final EXR image is rounded. The film accumulators, display, other
+output formats and `imgtool` retain their existing precision. In particular,
+parallel BDPT splats can still differ in the low bits between renders;
+HALF output is not a reproducibility guarantee.
 
 ## Render-time mesh compaction
 

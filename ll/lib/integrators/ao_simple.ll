@@ -17,7 +17,6 @@
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
-%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,
@@ -131,15 +130,13 @@ declare void @pbrt_film_alloc_splats(ptr)
 declare ptr @pbrt_film_sensor_lut(ptr)
 declare %struct.Vec3f @pbrt_swl_to_lut4(ptr noalias captures(none), <4 x float>, %struct.SampledWavelengths) memory(read)
 declare void @pbrt_film_add_splat_f(ptr, %struct.Vec2f, <4 x float>, %struct.SampledWavelengths)
-declare i32 @pbrt_film_to_image(ptr, float, ptr)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
-declare i32 @pbrt_image_write(ptr, ptr)
-declare void @lml_img_free(ptr)
 
 ; Shared helpers from lib/integrators/bdpt.ll
 declare i32 @pbrt_bdpt_camera_sample_wi(ptr, %struct.Vec3f, %struct.Vec2f, ptr)
@@ -276,25 +273,6 @@ entry:
   %ez = fmul float %ez0, 0x3F1A36E2E0000000
   %res = call %struct.Vec3f @pbrt_vec3_make(float %ex, float %ey, float %ez)
   ret %struct.Vec3f %res
-}
-
-define internal i32 @write_film_out(ptr %sc, ptr %out_override) nounwind {
-entry:
-  %img = alloca %struct.PbrtImage, align 8
-  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  %iok = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %img)
-  %ok_im = icmp ne i32 %iok, 0
-  br i1 %ok_im, label %write_out, label %fail
-write_out:
-  %has_ov = icmp ne ptr %out_override, null
-  %sc_ofp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 7
-  %sc_of = load ptr, ptr %sc_ofp, align 8
-  %out_p = select i1 %has_ov, ptr %out_override, ptr %sc_of
-  %wok = call i32 @pbrt_image_write(ptr %out_p, ptr %img)
-  call void @lml_img_free(ptr %img)
-  ret i32 %wok
-fail:
-  ret i32 0
 }
 
 ; ============================================================================
@@ -578,7 +556,7 @@ entry:
 define dso_local i32 @pbrt_render_ao(ptr %sc, ptr %out_override) nounwind {
 entry:
   %sec = call float @pbrt_render_ao_film(ptr %sc)
-  %ok = call i32 @write_film_out(ptr %sc, ptr %out_override)
+  %ok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %ok
 }
 
@@ -1067,7 +1045,7 @@ entry:
 define dso_local i32 @pbrt_render_simplepath(ptr %sc, ptr %out_override) nounwind {
 entry:
   %sec = call float @pbrt_render_simplepath_film(ptr %sc)
-  %ok = call i32 @write_film_out(ptr %sc, ptr %out_override)
+  %ok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %ok
 }
 
@@ -1404,7 +1382,7 @@ entry:
 define dso_local i32 @pbrt_render_randomwalk(ptr %sc, ptr %out_override) nounwind {
 entry:
   %sec = call float @pbrt_render_randomwalk_film(ptr %sc)
-  %ok = call i32 @write_film_out(ptr %sc, ptr %out_override)
+  %ok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %ok
 }
 
@@ -1884,6 +1862,6 @@ entry:
 define dso_local i32 @pbrt_render_lightpath(ptr %sc, ptr %out_override) nounwind {
 entry:
   %sec = call float @pbrt_render_lightpath_film(ptr %sc)
-  %ok = call i32 @write_film_out(ptr %sc, ptr %out_override)
+  %ok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %ok
 }

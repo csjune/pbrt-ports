@@ -464,6 +464,34 @@ fail:
   ret i32 0
 }
 
+; All encoders supported here have three-letter extensions.
+define internal ptr @image_extension(ptr %path) nounwind {
+entry:
+  %plen_32 = call i32 @lml_str_len(ptr %path)
+  %plen = zext i32 %plen_32 to i64
+  %ge4 = icmp sge i64 %plen, 4
+  br i1 %ge4, label %chk_ext, label %fail
+chk_ext:
+  %eoff = sub i64 %plen, 4
+  %ext = getelementptr i8, ptr %path, i64 %eoff
+  ret ptr %ext
+fail:
+  ret ptr null
+}
+
+define dso_local i1 @pbrt_image_is_exr(ptr %path) nounwind {
+entry:
+  %ext = call ptr @image_extension(ptr %path)
+  %valid = icmp ne ptr %ext, null
+  br i1 %valid, label %check, label %fail
+check:
+  %match = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_exr)
+  %exr = icmp ne i32 %match, 0
+  ret i1 %exr
+fail:
+  ret i1 false
+}
+
 define dso_local i32 @pbrt_image_write(ptr %path, ptr %img) nounwind {
 entry:
   %out_buf = alloca ptr, align 8
@@ -476,14 +504,10 @@ go:
   call void @pbrt_ensure_io_hooks()
   store ptr null, ptr %out_buf, align 8
   store i64 0, ptr %out_len, align 8
-  %plen_32 = call i32 @lml_str_len(ptr %path)
-  %plen = zext i32 %plen_32 to i64
-  %ge4 = icmp sge i64 %plen, 4
-  br i1 %ge4, label %chk_ext, label %fail
+  %ext = call ptr @image_extension(ptr %path)
+  %valid_ext = icmp ne ptr %ext, null
+  br i1 %valid_ext, label %chk_ext, label %fail
 chk_ext:
-  %eoff = sub i64 %plen, 4
-  %ext = getelementptr i8, ptr %path, i64 %eoff
-
   %is_exr = call i32 @lml_str_eq_icase(ptr %ext, ptr @s_ext_exr)
   %b_exr = icmp ne i32 %is_exr, 0
   br i1 %b_exr, label %do_exr, label %c_png

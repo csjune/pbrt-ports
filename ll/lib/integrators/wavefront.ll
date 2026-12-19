@@ -21,7 +21,6 @@
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
-%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr }
@@ -171,9 +170,7 @@ declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f,
 declare ptr @pbrt_film_sensor_lut(ptr)
 declare %struct.Vec3f @pbrt_swl_to_lut4(ptr readonly captures(none), <4 x float>, %struct.SampledWavelengths) memory(read)
 declare void @pbrt_film_add_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
-declare i32 @pbrt_film_to_image(ptr, float, ptr)
-declare i32 @pbrt_image_write(ptr, ptr)
-declare void @lml_img_free(ptr)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare void @pbrt_exr_set_render_time(float)
 
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -2764,9 +2761,6 @@ ret:
 
 define dso_local i32 @pbrt_render_wavefront(ptr %sc, ptr %out_override) nounwind {
 entry:
-  %img = alloca %struct.PbrtImage, align 8
-  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-
   %t0 = call i64 @lml_time_now_ns()
   call void @pbrt_render_wavefront_film(ptr %sc)
   %t1 = call i64 @lml_time_now_ns()
@@ -2775,20 +2769,6 @@ entry:
   %dt_s = fmul double %dt_d, 1.0e-9
   %dt_f = fptrunc double %dt_s to float
   call void @pbrt_exr_set_render_time(float %dt_f)
-
-  %ok_img = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %img)
-  %img_ok = icmp ne i32 %ok_img, 0
-  br i1 %img_ok, label %write_out, label %fail
-
-write_out:
-  %has_ov = icmp ne ptr %out_override, null
-  %sc_out_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 7
-  %sc_out = load ptr, ptr %sc_out_p, align 8
-  %dst = select i1 %has_ov, ptr %out_override, ptr %sc_out
-  %wok = call i32 @pbrt_image_write(ptr %dst, ptr %img)
-  call void @lml_img_free(ptr %img)
+  %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %wok
-
-fail:
-  ret i32 0
 }

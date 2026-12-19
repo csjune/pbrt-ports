@@ -14,7 +14,6 @@
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
-%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.PbrtFilm = type {
@@ -104,9 +103,7 @@ declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
 declare void @pbrt_light_sampler_free(ptr)
 declare void @pbrt_film_alloc_splats(ptr)
 declare void @pbrt_film_add_splat_f(ptr, %struct.Vec2f, <4 x float>, %struct.SampledWavelengths)
-declare i32 @pbrt_film_to_image(ptr, float, ptr)
-declare i32 @pbrt_image_write(ptr, ptr)
-declare void @lml_img_free(ptr)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 
 ; BDPT subpath & connection engine from lib/integrators/bdpt.ll
 declare i32 @pbrt_scene_has_interface(ptr)
@@ -1020,20 +1017,8 @@ cleanup_zero:
 
 define dso_local i32 @pbrt_render_mlt(ptr %sc, ptr %out_override) nounwind {
 entry:
-  %img = alloca %struct.PbrtImage, align 8
   %sec = call float @pbrt_render_mlt_film(ptr %sc)
   %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  %iok = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %img)
-  %ok_im = icmp ne i32 %iok, 0
-  br i1 %ok_im, label %write_out, label %fail
-write_out:
-  %has_ov = icmp ne ptr %out_override, null
-  %sc_ofp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 7
-  %sc_of = load ptr, ptr %sc_ofp, align 8
-  %out_p = select i1 %has_ov, ptr %out_override, ptr %sc_of
-  %wok = call i32 @pbrt_image_write(ptr %out_p, ptr %img)
-  call void @lml_img_free(ptr %img)
+  %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
   ret i32 %wok
-fail:
-  ret i32 0
 }

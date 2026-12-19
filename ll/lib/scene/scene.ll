@@ -128,6 +128,10 @@ declare void @pbrt_filter_init_default(ptr)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_set_imaging_ratio(ptr, float)
 declare void @pbrt_film_free(ptr)
+declare i32 @pbrt_film_to_image(ptr, float, ptr)
+declare i1 @pbrt_image_is_exr(ptr)
+declare i32 @pbrt_image_write(ptr, ptr)
+declare void @pbrt_warn(ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
 declare void @pbrt_hlbvh_build(ptr, ptr, i32, ptr, i32, ptr, i32)
@@ -298,6 +302,83 @@ entry:
   store i32 1, ptr %m12, align 4
   %m0_id = call i32 @pbrt_scene_add_material(ptr %sc, ptr %def_mat)
   ret void
+}
+
+@s_half_clamp = private unnamed_addr constant [44 x i8] c"Pixel values clamped to maximum fp16 value.\00", align 1
+
+; Only the writer owns this temporary linear Float RGB image. Pack it forward
+; in place: a HALF store never overlaps a future Float load. Leave the film,
+; display and general-purpose image I/O at their original precision.
+define internal void @pack_film_half(ptr captures(none) %img) nounwind {
+entry:
+  %fmt = getelementptr inbounds %struct.PbrtImage, ptr %img, i64 0, i32 3
+  %data = getelementptr inbounds %struct.PbrtImage, ptr %img, i64 0, i32 6
+  %size = getelementptr inbounds %struct.PbrtImage, ptr %img, i64 0, i32 7
+  %pixels = load ptr, ptr %data, align 8
+  %bytes = load i64, ptr %size, align 8
+  %count = lshr i64 %bytes, 2
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %convert ]
+  %clamped = phi i1 [ false, %entry ], [ %any, %convert ]
+  %done = icmp eq i64 %i, %count
+  br i1 %done, label %finish, label %convert
+convert:
+  %src = getelementptr inbounds float, ptr %pixels, i64 %i
+  %x = load float, ptr %src, align 4
+  ; RGBFilm::GetImage limits positive highlights after the sensor transform.
+  %over = fcmp ogt float %x, 65504.0
+  %bounded = select i1 %over, float 65504.0, float %x
+  %h = fptrunc float %bounded to half
+  %dst = getelementptr inbounds half, ptr %pixels, i64 %i
+  store half %h, ptr %dst, align 2
+  %any = or i1 %clamped, %over
+  %next = add nuw nsw i64 %i, 1
+  br label %loop
+finish:
+  %half_bytes = lshr i64 %bytes, 1
+  store i32 1, ptr %fmt, align 4
+  store i64 %half_bytes, ptr %size, align 8
+  br i1 %clamped, label %warn, label %return
+warn:
+  call void @pbrt_warn(ptr @s_half_clamp)
+  br label %return
+return:
+  ret void
+}
+
+; Resolve --outfile before selecting EXR precision, for every integrator.
+define dso_local i32 @pbrt_scene_write_film(ptr %sc, ptr %override, float %splat_scale) nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  %filename = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 7
+  %default = load ptr, ptr %filename, align 8
+  %has_override = icmp ne ptr %override, null
+  %path = select i1 %has_override, ptr %override, ptr %default
+  %missing = icmp eq ptr %path, null
+  br i1 %missing, label %fail, label %convert
+convert:
+  %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %rc = call i32 @pbrt_film_to_image(ptr %film, float %splat_scale, ptr %img)
+  %ok = icmp ne i32 %rc, 0
+  br i1 %ok, label %format, label %fail
+format:
+  %flags_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  %flags = load i32, ptr %flags_p, align 4
+  %fp32 = and i32 %flags, 8
+  %savefp16 = icmp eq i32 %fp32, 0
+  %exr = call i1 @pbrt_image_is_exr(ptr %path)
+  %half_exr = and i1 %savefp16, %exr
+  br i1 %half_exr, label %pack, label %write
+pack:
+  call void @pack_film_half(ptr %img)
+  br label %write
+write:
+  %result = call i32 @pbrt_image_write(ptr %path, ptr %img)
+  call void @lml_img_free(ptr %img)
+  ret i32 %result
+fail:
+  ret i32 0
 }
 
 define dso_local i32 @pbrt_scene_add_mesh(ptr %sc, ptr %mesh) nounwind {

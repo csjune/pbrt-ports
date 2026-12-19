@@ -13,7 +13,6 @@
 %struct.PbrtRayDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.PbrtRNG = type { i64, i64 }
 %struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
-%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtTriMesh = type { i32, i32, ptr, ptr, ptr, ptr, i32, i32, i32, i32, i32 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr }
@@ -138,7 +137,7 @@ declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare ptr @pbrt_film_sensor_lut(ptr)
 declare %struct.Vec3f @pbrt_swl_to_lut4(ptr noalias captures(none), <4 x float>, %struct.SampledWavelengths) memory(read)
-declare i32 @pbrt_film_to_image(ptr, float, ptr)
+declare i32 @pbrt_scene_write_film(ptr, ptr, float)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_set_resolution(ptr, i32, i32)
@@ -146,8 +145,6 @@ declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_2d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
-declare i32 @pbrt_image_write(ptr, ptr)
-declare void @lml_img_free(ptr)
 
 define internal <4 x float> @splat4(float %v) nounwind memory(none) alwaysinline {
 entry:
@@ -1267,26 +1264,13 @@ entry:
 
 define dso_local i32 @pbrt_render_path(ptr %sc, ptr %out_path_override) nounwind {
 entry:
-  %img = alloca %struct.PbrtImage, align 8
   %sec = call float @pbrt_render_path_film(ptr %sc)
-  %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %spp_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 3
   %spp_raw = load i32, ptr %spp_p, align 4
   %spp_ok = icmp sgt i32 %spp_raw, 0
   %spp = select i1 %spp_ok, i32 %spp_raw, i32 1
   %sppf = sitofp i32 %spp to float
   %splat_sc = fdiv float 1.0, %sppf
-  %iok = call i32 @pbrt_film_to_image(ptr %film, float %splat_sc, ptr %img)
-  %ok_im = icmp ne i32 %iok, 0
-  br i1 %ok_im, label %write_out, label %fail
-write_out:
-  %has_ov = icmp ne ptr %out_path_override, null
-  %sc_ofp = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 7
-  %sc_of = load ptr, ptr %sc_ofp, align 8
-  %out_p = select i1 %has_ov, ptr %out_path_override, ptr %sc_of
-  %wok = call i32 @pbrt_image_write(ptr %out_p, ptr %img)
-  call void @lml_img_free(ptr %img)
+  %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_path_override, float %splat_sc)
   ret i32 %wok
-fail:
-  ret i32 0
 }

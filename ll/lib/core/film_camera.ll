@@ -32,7 +32,7 @@
 %struct.PbrtFilter = type { i32, float, float, float, float }
 
 ; 0:width, 1:height, 2:x0, 3:y0, 4:x1, 5:y1, 6:imaging_ratio, 7:max_component,
-; 8:film_kind (0=RGB,1=GBuffer,2=Spectral), 9:pixels (float* w*h*4),
+; 8:packed film flags (see below), 9:pixels (float* w*h*4),
 ; 10:splats (float* w*h*3 or null), 11:filter
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
@@ -1378,8 +1378,9 @@ done:
   ret void
 }
 
-; Zero-ABI-change whitebalance + sensor packing in film.f8:
-;   bits 0..3:  film_kind (0=RGB, 1=GBuffer, 2=Spectral)
+; Film flags in field 8:
+;   bits 0..2:  film_kind (0=RGB, 1=GBuffer, 2=Spectral)
+;   bit 3:      FLOAT EXR output (savefp16=false)
 ;   bits 4..8:  sensor_id (0=cie1931, 1..17=named camera sensors)
 ;   bits 9..31: round(wb_temp * 10) (0 = disabled, max 838860.7 K)
 
@@ -1641,7 +1642,7 @@ entry:
 chk:
   %f8 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
   %old8 = load i32, ptr %f8, align 4
-  ; Preserve film_kind (bits 0..3) and sensor_id (bits 4..8)
+  ; Preserve kind, EXR precision and sensor_id (bits 0..8)
   %keep = and i32 %old8, 511
   %pos = fcmp ogt float %wb_temp, 0.0
   %sub = fsub float %wb_temp, %wb_temp

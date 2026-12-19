@@ -62,7 +62,7 @@ jobs:
           echo "Changed files:"
           printf '%s\n' "$FILES"
 
-          if printf '%s\n' "$FILES" | grep -qE '^(\.github/workflows/ci\.yml|tools/(check_mesh_cli|check_release_pgo|train_pgo|profile)\.py|tools/(profile_writer\.c|pgo\.mk|pgo/.*)|ll/tests/data/compact-meshes\.pbrt)$'; then
+          if printf '%s\n' "$FILES" | grep -qE '^(\.github/workflows/ci\.yml|tools/(check_mesh_cli|check_film_cli|check_release_pgo|train_pgo|profile)\.py|tools/(profile_writer\.c|pgo\.mk|pgo/.*)|ll/tests/data/compact-meshes\.pbrt)$'; then
             run_all
           fi
 
@@ -230,6 +230,8 @@ jobs:
           make
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/unprofiled/pbrt
           python3 ../tools/check_mesh_cli.py build/pbrt
+          python3 ../tools/check_film_cli.py build/pbrt
+          python3 tests/check_film.py build/pbrt
 
       - name: Lint, build, and test companion CLIs
         working-directory: ll
@@ -340,6 +342,7 @@ jobs:
           cmp build/pbrt build/pgo/pbrt
           python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
           python3 ../tools/check_mesh_cli.py build/pbrt
+          python3 ../tools/check_film_cli.py build/pbrt
 
   build-and-test-v4o:
     name: v4o (ubuntu-latest, Clang 23 Release)

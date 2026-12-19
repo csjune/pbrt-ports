@@ -2272,8 +2272,15 @@ mul_rfx:
   ret void
 }
 
+declare void @pbrt_spectral_splat(ptr, i64, <4 x float>, %struct.SampledWavelengths, float)
+declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
+
 define dso_local void @pbrt_film_free(ptr %film) nounwind {
 entry:
+  %aux_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 13
+  %aux = load ptr, ptr %aux_p, align 8
+  call void @lml_free(ptr %aux)
+  store ptr null, ptr %aux_p, align 8
   %f9 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 9
   %f10 = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 10
   %pix = load ptr, ptr %f9, align 8
@@ -2439,6 +2446,7 @@ eval:
   %row = mul nuw nsw i64 %y64, %w64
   %idx = add nuw nsw i64 %row, %x64
   %p0 = getelementptr inbounds <4 x double>, ptr %pix, i64 %idx
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %weight)
   %cur = load <4 x double>, ptr %p0, align 8
   %next = call <4 x double> @pbrt_film_accum_sample(<4 x double> %cur, ptr %lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %weight, float %ir, float %mc)
   store <4 x double> %next, ptr %p0, align 8
@@ -2627,6 +2635,7 @@ add_px:
   %db = fmul float %wt, %b_c
   %x64 = zext nneg i32 %ix to i64
   %idx = add nuw nsw i64 %row, %x64
+  call void @pbrt_spectral_splat(ptr %film, i64 %idx, <4 x float> %L, %struct.SampledWavelengths %swl, float %wt)
   %off = mul nuw nsw i64 %idx, 3
   %p0 = getelementptr inbounds double, ptr %spl, i64 %off
   %p1 = getelementptr inbounds double, ptr %p0, i64 1
@@ -4331,7 +4340,7 @@ ret0:
 }
 
 ; Approximate bounced-ray differentials -> <dudx, dvdx, dudy, dvdy> matching v4 CameraBase::Approximate_dp_dxy
-define dso_local <4 x float> @pbrt_si_compute_uv_diffs_approx(ptr readonly captures(none) %cam, ptr readonly captures(none) %md, float %diff_scale, ptr readonly captures(none) %si) nounwind memory(read) {
+define internal <4 x float> @si_approx(ptr captures(none) %cam, ptr captures(none) %md, float %diff_scale, ptr captures(none) %si, ptr captures(none) %outputs) nounwind {
 entry:
   %m_wfc = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 0
   %mi_cfw = getelementptr inbounds %struct.PbrtCamera, ptr %cam, i64 0, i32 1, i32 1
@@ -4420,9 +4429,35 @@ calc_dp:
   %dpdy_w = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_wfc, %struct.Vec3f %dpdy_c)
   %dpdx = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dpdx_w, float %diff_scale)
   %dpdy = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dpdy_w, float %diff_scale)
+  %want_dp = icmp ne ptr %outputs, null
+  br i1 %want_dp, label %save_dp, label %compute_uv
+save_dp:
+  %origin_x = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dpdx)
+  %origin_y = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dpdy)
+  %origin_y_p = getelementptr %struct.Vec3f, ptr %outputs, i64 1
+  store %struct.Vec3f %origin_x, ptr %outputs, align 4
+  store %struct.Vec3f %origin_y, ptr %origin_y_p, align 4
+  br label %compute_uv
+compute_uv:
   %uvd = call <4 x float> @pbrt_si_uv_diffs_from_dp(ptr %si, %struct.Vec3f %dpdx, %struct.Vec3f %dpdy)
   ret <4 x float> %uvd
 
 ret0:
   ret <4 x float> zeroinitializer
+}
+
+define dso_local <4 x float> @pbrt_si_compute_uv_diffs_approx(ptr %cam, ptr %md, float %scale, ptr %si) nounwind memory(read) {
+entry:
+  %r = call <4 x float> @si_approx(ptr %cam, ptr %md, float %scale, ptr %si, ptr null)
+  ret <4 x float> %r
+}
+
+define dso_local void @pbrt_si_position_diffs(ptr %cam, ptr %md, float %scale, ptr %si, ptr %origins) nounwind {
+entry:
+  %p = load %struct.Vec3f, ptr %si, align 4
+  %yp = getelementptr %struct.Vec3f, ptr %origins, i64 1
+  store %struct.Vec3f %p, ptr %origins, align 4
+  store %struct.Vec3f %p, ptr %yp, align 4
+  %ignore = call <4 x float> @si_approx(ptr %cam, ptr %md, float %scale, ptr %si, ptr %origins)
+  ret void
 }

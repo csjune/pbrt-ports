@@ -98,7 +98,7 @@ declare i32 @pbrt_pc1d_init(ptr, ptr, i32, float, float)
 declare void @pbrt_pc1d_free(ptr)
 declare float @pbrt_pc1d_sample(ptr, float, ptr, ptr)
 
-declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
+declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
 declare %struct.Vec3f @pbrt_swl_to_xyz(<4 x float>, %struct.SampledWavelengths)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare void @pbrt_light_sampler_init(ptr, i32, ptr, i32, ptr)
@@ -518,13 +518,13 @@ have_st:
   %s = phi i32 [ 0, %strat_d0 ], [ %s_n, %strat_dn ]
   %t = phi i32 [ 2, %strat_d0 ], [ %t_n, %strat_dn ]
 
+  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %u_lam = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   store %struct.SampledWavelengths %swl, ptr %out_swl, align 16
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
 
   %cam = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0
-  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %x0p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 2
   %y0p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 3
   %x1p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 4

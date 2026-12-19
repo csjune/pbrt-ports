@@ -101,7 +101,8 @@ declare float @pbrt_cosine_hemisphere_pdf(float) memory(none)
 declare %struct.Vec3f @pbrt_sample_uniform_hemisphere(%struct.Vec2f) memory(none)
 declare %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f) memory(none)
 
-declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float) memory(none)
+declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
+declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare i32 @pbrt_spec_is_black(<4 x float>) memory(none)
 declare <4 x float> @pbrt_densely_sampled_eval4(ptr readonly captures(none), <4 x float>) memory(read)
 declare ptr @pbrt_colorspace_srgb() memory(read)
@@ -425,7 +426,7 @@ s_loop:
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
   %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
@@ -441,6 +442,7 @@ s_step:
   %L = call <4 x float> @ao_li_ex(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
   %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   br label %s_join
 s_join:
@@ -914,7 +916,7 @@ s_loop:
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
   %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
@@ -930,6 +932,7 @@ s_step:
   %L = call <4 x float> @simplepath_li_ex(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
   %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   br label %s_join
 s_join:
@@ -1257,7 +1260,7 @@ s_loop:
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
   %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
@@ -1273,6 +1276,7 @@ s_step:
   %L = call <4 x float> @pbrt_randomwalk_li(ptr %sc, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 s_acc:
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
   %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   br label %s_join
 s_join:
@@ -1361,7 +1365,7 @@ start_lp:
   %n_mats = load i32, ptr %nmats_p, align 4
 
   %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
 
   %u_ls = call float @pbrt_sampler_get_1d(ptr %samp)

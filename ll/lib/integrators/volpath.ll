@@ -54,6 +54,7 @@
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
+%struct.Visible = type { i32, [13 x float], <4 x float> }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
   float, float, i32, ptr, ptr, %struct.PbrtFilter,
@@ -138,7 +139,11 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 
-declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
+declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
+declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr)
+declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, <4 x float>, <4 x float>)
+declare void @pbrt_gbuffer_add(ptr, ptr, i32, i32, ptr, <4 x float>, %struct.SampledWavelengths, float, float, float)
+declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare void @pbrt_swl_terminate_secondary_ptr(ptr captures(none))
 declare i32 @pbrt_spec_is_black(<4 x float>)
 declare float @pbrt_spec_avg(<4 x float>)
@@ -1063,7 +1068,7 @@ ret_fail_sss:
 ; Volumetric Path Radiance Estimator: @pbrt_volpath_li
 ; ============================================================================
 
-define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md) nounwind {
+define internal <4 x float> @volpath_li_ex(ptr noalias readonly captures(none) %sc, %struct.Ray %ray0, ptr noalias captures(none) %swl_p, ptr noalias captures(none) %samp, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %ulens, float %utime, float %diff_scale, ptr readonly captures(none) %cam_md, ptr noalias captures(none) %visible) nounwind {
 entry:
   %ray_diff = alloca %struct.PbrtRayDiff, align 4
   %si = alloca %struct.SurfaceInteraction, align 16
@@ -1120,7 +1125,10 @@ entry:
 
   %one4 = call <4 x float> @splat4(float 1.0)
   %scene_tex = icmp ne ptr %textures, null
-  %enable_diffs = and i1 %has_diffs_cfg, %scene_tex
+  ; Depth derivatives are required even without any texture lookups.
+  %vis_active = icmp ne ptr %visible, null
+  %need_dp = or i1 %scene_tex, %vis_active
+  %enable_diffs = and i1 %has_diffs_cfg, %need_dp
   br label %bounce_loop
 
 bounce_loop:
@@ -1732,7 +1740,11 @@ iface_pass:
 
 chk_depth:
   %hit_max = icmp sge i32 %depth, %max_depth
-  br i1 %hit_max, label %ret_al_done, label %do_nee
+  %vis_first = icmp eq i32 %depth, 0
+  %capture = and i1 %vis_active, %vis_first
+  %skip = xor i1 %capture, true
+  %stop = and i1 %hit_max, %skip
+  br i1 %stop, label %ret_al_done, label %do_nee
 ret_al_done:
   ret <4 x float> %L_after_al
 
@@ -1795,6 +1807,21 @@ after_bump:
   %si_dpdu_ptr = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 5
   %si_ns = load %struct.Vec3f, ptr %si_ns_ptr, align 4
   %si_dpdu = load %struct.Vec3f, ptr %si_dpdu_ptr, align 4
+  br i1 %capture, label %record_visible, label %shade_surface
+record_visible:
+  %approx_vis = icmp ne ptr %cam_md, null
+  %no_projection = xor i1 %can_carry, true
+  %fallback = and i1 %no_projection, %approx_vis
+  br i1 %fallback, label %approx_position, label %save_visible
+approx_position:
+  call void @pbrt_si_position_diffs(ptr %cam_li, ptr %cam_md, float %diff_scale, ptr %si, ptr %ray_diff)
+  br label %save_visible
+save_visible:
+  %have_dp = or i1 %can_carry, %fallback
+  %vis_film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  call void @pbrt_visible_capture(ptr %visible, ptr %vis_film, ptr %cam_li, ptr %si, ptr %ray_diff, i1 %have_dp, ptr %mats, i32 %mat_id, ptr %textures, <4 x float> %uv_diffs, <4 x float> %lams)
+  br i1 %hit_max, label %ret_al_done, label %shade_surface
+shade_surface:
   %depth_surf = add nuw nsw i32 %depth, 1
   %has_lights0 = icmp sgt i32 %n_lights, 0
   %has_lights1 = icmp ne ptr %lights, null
@@ -2018,7 +2045,7 @@ entry:
   store %struct.SampledWavelengths %swl, ptr %swl_a, align 16
   store i32 -1, ptr %acc_med, align 4
   %hi = call i32 @pbrt_scene_has_interface(ptr %sc)
-  %r = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray0, ptr %swl_a, ptr %samp, i32 %hi, ptr %acc_d, ptr %acc_t, ptr %acc_med, %struct.Vec2f zeroinitializer, %struct.Vec2f zeroinitializer, float 0.0, float 0.0, ptr null)
+  %r = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray0, ptr %swl_a, ptr %samp, i32 %hi, ptr %acc_d, ptr %acc_t, ptr %acc_med, %struct.Vec2f zeroinitializer, %struct.Vec2f zeroinitializer, float 0.0, float 0.0, ptr null, ptr null)
   ret <4 x float> %r
 }
 
@@ -2030,6 +2057,7 @@ define internal void @volpath_tile_worker(i32 %x0, i32 %y0, i32 %x1, i32 %y1, i3
 entry:
   %samp = alloca %struct.PbrtSampler, align 8
   %fw_a = alloca float, align 4
+  %vis_storage = alloca %struct.Visible, align 16
   %swl_a = alloca %struct.SampledWavelengths, align 16
   %stk_acc_d = alloca %struct.PbrtNanoVDBAccessor, align 8
   %stk_acc_t = alloca %struct.PbrtNanoVDBAccessor, align 8
@@ -2069,6 +2097,11 @@ acc_ready:
 
   %cam = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
   %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %vis_flag_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 8
+  %vis_flags = load i32, ptr %vis_flag_p, align 4
+  %vis_kind = and i32 %vis_flags, 7
+  %gbuffer = icmp eq i32 %vis_kind, 1
+  %visible = select i1 %gbuffer, ptr %vis_storage, ptr null
   %flt = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 11
   %sk_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 2
   %spp_p = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 3
@@ -2145,7 +2178,7 @@ s_loop:
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %si_idx, i32 0)
   %u_lu = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lu)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lu)
   %u_f = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %f_off = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_f, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
@@ -2159,16 +2192,23 @@ s_step:
   %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pfilm, %struct.Vec2f %u_lens, float %u_time)
   store %struct.SampledWavelengths %swl, ptr %swl_a, align 16
-  %L = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray, ptr %swl_a, ptr %samp, i32 %has_iface, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %u_lens, float %u_time, float %diff_scale, ptr %cam_md)
+  store i32 0, ptr %vis_storage, align 16
+  %L = call <4 x float> @volpath_li_ex(ptr %sc, %struct.Ray %ray, ptr %swl_a, ptr %samp, i32 %has_iface, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, %struct.Vec2f %pfilm, %struct.Vec2f %u_lens, float %u_time, float %diff_scale, ptr %cam_md, ptr %visible)
   br i1 %pix_ok_e, label %s_acc, label %s_join
 
 s_acc:
   %swl_out = load %struct.SampledWavelengths, ptr %swl_a, align 16
+  br i1 %gbuffer, label %acc_geometry, label %acc_rgb
+acc_geometry:
+  call void @pbrt_gbuffer_add(ptr %film, ptr %visible, i32 %px, i32 %py, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl_out, float %fw, float %ir, float %mc)
+  br label %acc_rgb
+acc_rgb:
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl_out, float %fw)
   %acc_new = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl_out, float %fw, float %ir, float %mc)
   br label %s_join
 
 s_join:
-  %acc_next = phi <4 x double> [ %acc, %s_step ], [ %acc_new, %s_acc ]
+  %acc_next = phi <4 x double> [ %acc, %s_step ], [ %acc_new, %acc_rgb ]
   %si1 = add nuw nsw i32 %si_idx, 1
   br label %s_loop
 

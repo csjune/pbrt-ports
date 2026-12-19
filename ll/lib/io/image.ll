@@ -33,6 +33,7 @@ declare void @lml_exr_set_render_time(float)
 declare i32 @lml_exr_decode_with_metadata(ptr, i64, ptr, ptr)
 declare i32 @lml_exr_decode(ptr, i64, ptr)
 declare i32 @lml_exr_encode(ptr, ptr, ptr)
+declare i32 @lml_exr_encode_with_metadata(ptr, i32, ptr, ptr, ptr)
 declare i32 @lml_exr_lines_per_block(i32)
 declare i32 @lml_exr_huf_decompress(ptr, i64, ptr, i64)
 declare void @lml_exr_wav2d_decode(ptr, i64, i32, i32, i32, i32, i16)
@@ -494,6 +495,12 @@ fail:
 
 define dso_local i32 @pbrt_image_write(ptr %path, ptr %img) nounwind {
 entry:
+  %ok = call i32 @pbrt_image_write_meta(ptr %path, ptr %img, ptr null)
+  ret i32 %ok
+}
+
+define dso_local i32 @pbrt_image_write_meta(ptr %path, ptr %img, ptr %metadata) nounwind {
+entry:
   %out_buf = alloca ptr, align 8
   %out_len = alloca i64, align 8
   %p_null = icmp eq ptr %path, null
@@ -512,6 +519,12 @@ chk_ext:
   %b_exr = icmp ne i32 %is_exr, 0
   br i1 %b_exr, label %do_exr, label %c_png
 do_exr:
+  %plain = icmp eq ptr %metadata, null
+  br i1 %plain, label %plain_exr, label %film_exr
+film_exr:
+  %ok_film = call i32 @lml_exr_encode_with_metadata(ptr %img, i32 3, ptr %metadata, ptr %out_buf, ptr %out_len)
+  br label %flush
+plain_exr:
   %ok_exr = call i32 @lml_exr_encode(ptr %img, ptr %out_buf, ptr %out_len)
   br label %flush
 
@@ -548,7 +561,7 @@ do_hdr:
   br label %flush
 
 flush:
-  %enc_ok = phi i32 [ %ok_exr, %do_exr ], [ %ok_png, %do_png ], [ %ok_qoi, %do_qoi ], [ %ok_pfm, %do_pfm ], [ %ok_hdr, %do_hdr ]
+  %enc_ok = phi i32 [ %ok_exr, %plain_exr ], [ %ok_film, %film_exr ], [ %ok_png, %do_png ], [ %ok_qoi, %do_qoi ], [ %ok_pfm, %do_pfm ], [ %ok_hdr, %do_hdr ]
   %eok = icmp ne i32 %enc_ok, 0
   br i1 %eok, label %write_disk, label %fail
 write_disk:
@@ -660,7 +673,16 @@ define dso_local float @pbrt_mipmap_lookup_float(ptr noalias captures(none) %mm,
 ; OpenEXR Forwarding Shims (via lml-ext/exr)
 ; ============================================================================
 
+@film_seconds = internal global float 0.0, align 4
+
+define dso_local float @pbrt_film_render_time() nounwind memory(read) {
+entry:
+  %v = load float, ptr @film_seconds, align 4
+  ret float %v
+}
+
 define dso_local void @pbrt_exr_set_render_time(float %sec) nounwind alwaysinline {
+  store float %sec, ptr @film_seconds, align 4
   call void @lml_exr_set_render_time(float %sec)
   ret void
 }

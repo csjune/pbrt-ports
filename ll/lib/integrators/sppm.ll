@@ -141,7 +141,7 @@ declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_empty() memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f) memory(none)
 
-declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
+declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
 declare i32 @pbrt_spec_is_black(<4 x float>)
 
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
@@ -167,7 +167,7 @@ declare float @pbrt_light_sampler_pmf(ptr, %struct.Vec3f, %struct.Vec3f, i32)
 
 declare %struct.Vec2f @pbrt_filter_sample(ptr, %struct.Vec2f, ptr)
 declare %struct.Vec3f @pbrt_film_spectrum_to_sensor_rgb(ptr, <4 x float>, %struct.SampledWavelengths)
-declare i32 @pbrt_scene_write_film(ptr, ptr, float)
+declare i32 @pbrt_scene_write_sppm(ptr, ptr)
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare void @pbrt_sampler_init(ptr, i32, i32, i32)
 declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
@@ -2348,7 +2348,7 @@ iter_cam:
   %q_f = sitofp i32 %q_idx to float
   %u_in_q = fmul float 0.25, %ri_w
   %u_lam = call float @llvm.fmuladd.f32(float 0.25, float %q_f, float %u_in_q)
-  %pass_swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %pass_swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   store %struct.SampledWavelengths %pass_swl, ptr %c16, align 16
 
   ; Precompute exact [3 x <4 x float>] spectrum -> sensorRGB matrix ONCE per iteration
@@ -2535,7 +2535,6 @@ free_all:
 define dso_local i32 @pbrt_render_sppm(ptr %sc, ptr %out_override) nounwind {
 entry:
   %sec = call float @pbrt_render_sppm_film(ptr %sc)
-  %film = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
-  %wok = call i32 @pbrt_scene_write_film(ptr %sc, ptr %out_override, float 1.0)
+  %wok = call i32 @pbrt_scene_write_sppm(ptr %sc, ptr %out_override)
   ret i32 %wok
 }

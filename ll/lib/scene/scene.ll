@@ -130,9 +130,13 @@ declare void @pbrt_filter_init_default(ptr)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_set_imaging_ratio(ptr, float)
 declare void @pbrt_film_free(ptr)
+declare i1 @pbrt_film_init_aux(ptr)
 declare i32 @pbrt_film_to_image(ptr, float, ptr)
 declare i1 @pbrt_image_is_exr(ptr)
-declare i32 @pbrt_image_write(ptr, ptr)
+%struct.LmlExrMetadata = type { i32, i32, [4 x i32], [4 x i32], [8 x float], float, i32, float }
+declare i32 @pbrt_image_write_meta(ptr, ptr, ptr)
+declare float @pbrt_film_render_time() memory(read)
+declare ptr @pbrt_colorspace_srgb() memory(none)
 declare void @pbrt_warn(ptr)
 declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
 declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
@@ -349,10 +353,27 @@ return:
   ret void
 }
 
+declare i32 @pbrt_film_write_aux(ptr, ptr, ptr, float, i1)
+
 ; Resolve --outfile before selecting EXR precision, for every integrator.
 define dso_local i32 @pbrt_scene_write_film(ptr %sc, ptr %override, float %splat_scale) nounwind {
 entry:
+  %saved = call i32 @scene_write_image(ptr %sc, ptr %override, float %splat_scale, i1 false)
+  ret i32 %saved
+}
+
+; SPPM reconstructs RGB directly instead of sampling a film. As in v4's
+; SPPMIntegrator::Render, it writes a FLOAT RGB image, not empty aux planes.
+define dso_local i32 @pbrt_scene_write_sppm(ptr %sc, ptr %override) nounwind {
+entry:
+  %saved = call i32 @scene_write_image(ptr %sc, ptr %override, float 1.0, i1 true)
+  ret i32 %saved
+}
+
+define internal i32 @scene_write_image(ptr %sc, ptr %override, float %splat_scale, i1 %sppm) nounwind {
+entry:
   %img = alloca %struct.PbrtImage, align 8
+  %md = alloca %struct.LmlExrMetadata, align 8
   %filename = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 7
   %default = load ptr, ptr %filename, align 8
   %has_override = icmp ne ptr %override, null
@@ -363,20 +384,76 @@ convert:
   %film = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 1
   %rc = call i32 @pbrt_film_to_image(ptr %film, float %splat_scale, ptr %img)
   %ok = icmp ne i32 %rc, 0
-  br i1 %ok, label %format, label %fail
+  br i1 %ok, label %choose, label %fail
+choose:
+  br i1 %sppm, label %write, label %format
 format:
   %flags_p = getelementptr inbounds %struct.PbrtFilm, ptr %film, i64 0, i32 8
   %flags = load i32, ptr %flags_p, align 4
   %fp32 = and i32 %flags, 8
   %savefp16 = icmp eq i32 %fp32, 0
   %exr = call i1 @pbrt_image_is_exr(ptr %path)
+  %kind = and i32 %flags, 7
+  %rgb = icmp eq i32 %kind, 0
+  br i1 %rgb, label %rgb_format, label %aux_format
+aux_format:
+  br i1 %exr, label %aux_write, label %invalid
+invalid:
+  call void @lml_img_free(ptr %img)
+  br label %fail
+aux_write:
+  %written = call i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %savefp16)
+  call void @lml_img_free(ptr %img)
+  ret i32 %written
+rgb_format:
   %half_exr = and i1 %savefp16, %exr
   br i1 %half_exr, label %pack, label %write
 pack:
   call void @pack_film_half(ptr %img)
   br label %write
 write:
-  %result = call i32 @pbrt_image_write(ptr %path, ptr %img)
+  ; The LML encoder takes inclusive bounds. Keep ordinary image writes and
+  ; imgtool independent of the camera's crop and color space.
+  store %struct.LmlExrMetadata zeroinitializer, ptr %md, align 8
+  %xy = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 2
+  %origin = load <2 x i32>, ptr %xy, align 4
+  %full = load <2 x i32>, ptr %film, align 4
+  %extent = load <2 x i32>, ptr %img, align 4
+  %end = add <2 x i32> %origin, %extent
+  %ones = sub <2 x i32> %end, <i32 1, i32 1>
+  %last = sub <2 x i32> %full, <i32 1, i32 1>
+  %dw = getelementptr %struct.LmlExrMetadata, ptr %md, i64 0, i32 2
+  %dw1 = getelementptr i32, ptr %dw, i64 2
+  %vw1 = getelementptr %struct.LmlExrMetadata, ptr %md, i64 0, i32 3, i32 2
+  store <2 x i32> %origin, ptr %dw, align 4
+  store <2 x i32> %ones, ptr %dw1, align 4
+  store <2 x i32> %last, ptr %vw1, align 4
+  %tp = getelementptr %struct.LmlExrMetadata, ptr %md, i64 0, i32 5
+  %time = call float @pbrt_film_render_time()
+  store float %time, ptr %tp, align 4
+  %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %spp = load i32, ptr %spp_p, align 4
+  %sp = getelementptr %struct.LmlExrMetadata, ptr %md, i64 0, i32 6
+  store i32 %spp, ptr %sp, align 4
+  %cs_p = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 12, i32 1
+  %cs = load ptr, ptr %cs_p, align 8
+  %srgb = call ptr @pbrt_colorspace_srgb()
+  %known = icmp ne ptr %cs, null
+  %wide = icmp ne ptr %cs, %srgb
+  %chroma = and i1 %known, %wide
+  br i1 %chroma, label %primaries, label %encode
+primaries:
+  ; The first four members of RGBColorSpace are R, G, B and white xy.
+  %dst = getelementptr %struct.LmlExrMetadata, ptr %md, i64 0, i32 4
+  %pairs = load [8 x float], ptr %cs, align 4
+  store [8 x float] %pairs, ptr %dst, align 4
+  br label %encode
+encode:
+  ; dataWindow | displayWindow | renderTimeSeconds | samplesPerPixel, plus
+  ; chromaticities for non-sRGB films.
+  %bits = phi i32 [ 27, %write ], [ 31, %primaries ]
+  store i32 %bits, ptr %md, align 4
+  %result = call i32 @pbrt_image_write_meta(ptr %path, ptr %img, ptr %md)
   call void @lml_img_free(ptr %img)
   ret i32 %result
 fail:
@@ -1048,6 +1125,9 @@ sync_cam:
   br label %build_bvh
 
 build_bvh:
+  %aux_ok = call i1 @pbrt_film_init_aux(ptr %film)
+  br i1 %aux_ok, label %build_accel, label %ret_fail
+build_accel:
   %mp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 9
   %nmp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 10
   %cvp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 26

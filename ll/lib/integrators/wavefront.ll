@@ -62,6 +62,7 @@
 %struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
+%struct.Visible = type { i32, [13 x float], <4 x float> }
 %struct.PbrtFilm = type {
   i32, i32, i32, i32, i32, i32,
   float, float, i32, ptr, ptr, %struct.PbrtFilter,
@@ -119,7 +120,7 @@
   float, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f,
   %struct.Vec3f,
-  %struct.PbrtSampler
+  %struct.PbrtSampler, %struct.Visible
 }
 %struct.WfRayItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.WfHitItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32, i32, %struct.SurfaceInteraction }
@@ -152,7 +153,11 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
 
-declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
+declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
+declare void @pbrt_si_position_diffs(ptr, ptr, float, ptr, ptr)
+declare void @pbrt_visible_capture(ptr, ptr, ptr, ptr, ptr, i1, ptr, i32, ptr, <4 x float>, <4 x float>)
+declare void @pbrt_gbuffer_add(ptr, ptr, i32, i32, ptr, <4 x float>, %struct.SampledWavelengths, float, float, float)
+declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
 declare void @pbrt_swl_terminate_secondary_ptr(ptr captures(none))
 declare i32 @pbrt_spec_is_black(<4 x float>)
 declare float @pbrt_spec_avg(<4 x float>)
@@ -335,7 +340,7 @@ x_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s_idx, i32 0)
 
   %u_lu = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lu)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lu)
   %u_f = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %f_off = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_f, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
@@ -370,6 +375,8 @@ x_step:
   %s12 = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 12
   %s13 = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 13
   %s14 = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 14
+  %vp = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 16
+  store i32 0, ptr %vp, align 4
   store i32 %px, ptr %s0, align 4
   store i32 %py, ptr %s1, align 4
   store float %fw, ptr %s2, align 4
@@ -1247,6 +1254,12 @@ entry:
   %b_counts = alloca [12 x i32], align 16
   %h_kinds = alloca [64 x i8], align 16
   %h_order = alloca [64 x i32], align 16
+  %vis_origins = alloca [2 x %struct.Vec3f], align 4
+  %film_g = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %vis_flag_p = getelementptr %struct.PbrtFilm, ptr %film_g, i64 0, i32 8
+  %vis_flags = load i32, ptr %vis_flag_p, align 4
+  %vis_kind = and i32 %vis_flags, 7
+  %gbuffer = icmp eq i32 %vis_kind, 1
   %cam_wf = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 0
   %has_wf_diffs = fcmp ogt float %diff_scale, 0.0
 
@@ -1591,6 +1604,15 @@ after_bump:
   %sidu_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 5
   %si_ns = load %struct.Vec3f, ptr %sins_p, align 4
   %si_dpdu = load %struct.Vec3f, ptr %sidu_p, align 4
+  %first = icmp eq i32 %depth, 0
+  %capture = and i1 %first, %gbuffer
+  br i1 %capture, label %record_visible, label %shade_surface
+record_visible:
+  %vis = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 16
+  call void @pbrt_si_position_diffs(ptr %cam_wf, ptr %cam_md, float %diff_scale, ptr %si, ptr %vis_origins)
+  call void @pbrt_visible_capture(ptr %vis, ptr %film_g, ptr %cam_wf, ptr %si, ptr %vis_origins, i1 true, ptr %mats, i32 %mat_id, ptr %textures, <4 x float> %uv_diffs, <4 x float> %lams)
+  br label %shade_surface
+shade_surface:
   %depth1 = add nsw i32 %depth, 1
   %hl0 = icmp sgt i32 %n_lights, 0
   %hl1 = icmp ne ptr %lights, null
@@ -2392,6 +2414,9 @@ accum:
   %pidx = add nuw nsw i64 %row, %px64
   %cell = getelementptr inbounds <4 x double>, ptr %film_pix, i64 %pidx
   %old_v = load <4 x double>, ptr %cell, align 8
+  %vis = getelementptr %struct.WfPathState, ptr %st, i64 0, i32 16
+  call void @pbrt_gbuffer_add(ptr %film, ptr %vis, i32 %px, i32 %py, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
   %new_v = call <4 x double> @pbrt_film_accum_sample(<4 x double> %old_v, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   store <4 x double> %new_v, ptr %cell, align 8
   br label %next

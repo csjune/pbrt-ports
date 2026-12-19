@@ -137,7 +137,9 @@ declare %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f, float)
 declare float @pbrt_uniform_cone_pdf(float)
 declare float @pbrt_pc1d_sample(ptr, float, ptr, ptr)
 
-declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
+declare %struct.SampledWavelengths @pbrt_film_wavelengths(ptr, float) memory(read)
+declare void @pbrt_spectral_sample(ptr, i32, i32, <4 x float>, %struct.SampledWavelengths, float)
+declare void @pbrt_spectral_scale(ptr, i64, double)
 declare i32 @pbrt_spec_is_black(<4 x float>)
 
 declare %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f)
@@ -3847,7 +3849,7 @@ s_loop:
 s_step:
   call void @pbrt_sampler_start_pixel(ptr %samp, i32 %px, i32 %py, i32 %s, i32 0)
   %u_lam = call float @pbrt_sampler_get_1d(ptr %samp)
-  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float %u_lam)
+  %swl = call %struct.SampledWavelengths @pbrt_film_wavelengths(ptr %film, float %u_lam)
   %u_flt = call %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr %samp)
   %foff = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f %u_flt, ptr %fw_a)
   %fw = load float, ptr %fw_a, align 4
@@ -3862,6 +3864,7 @@ s_step:
   %u_lens = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
   %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time)
   %L = call <4 x float> @bdpt_li_ex(ptr %sc, ptr %power_ls, %struct.Ray %ray, %struct.SampledWavelengths %swl, ptr %samp, i32 %has_iface, float %splat_sc, float %inv_splat_sc, ptr %cam_verts, ptr %light_verts, ptr %cmd_p, float %diff_scale)
+  call void @pbrt_spectral_sample(ptr %film, i32 %px, i32 %py, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw)
   %acc_next = call <4 x double> @pbrt_film_accum_sample(<4 x double> %acc_rgbw, ptr %sensor_lut, <4 x float> %L, %struct.SampledWavelengths %swl, float %fw, float %ir, float %mc)
   %s1 = add nuw nsw i32 %s, 1
   br label %s_loop
@@ -3911,6 +3914,7 @@ prep:
   %np = mul nsw i64 %w64, %h64
   %n3 = mul nsw i64 %np, 3
   %factor = fpext float %scale to double
+  call void @pbrt_spectral_scale(ptr %film, i64 %np, double %factor)
   br label %loop
 loop:
   %i = phi i64 [ 0, %prep ], [ %next, %step ]

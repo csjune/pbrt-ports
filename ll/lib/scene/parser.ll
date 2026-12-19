@@ -540,6 +540,7 @@ done:
 @k_linear = private unnamed_addr constant [7 x i8] c"linear\00", align 1
 @k_gamma1 = private unnamed_addr constant [8 x i8] c"gamma 1\00", align 1
 @k_gamma10 = private unnamed_addr constant [10 x i8] c"gamma 1.0\00", align 1
+@k_coordinatesystem = private unnamed_addr constant [17 x i8] c"coordinatesystem\00"
 @k_camera_cs = private unnamed_addr constant [7 x i8] c"camera\00", align 1
 @k_world_cs = private unnamed_addr constant [6 x i8] c"world\00", align 1
 
@@ -7546,7 +7547,17 @@ do_film:
   %savefp16 = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_savefp16, i32 1)
   %float_exr = icmp eq i32 %savefp16, 0
   %exr_flag = select i1 %float_exr, i32 8, i32 0
-  %film_flags = or i32 %fk_fin, %exr_flag
+  %coords = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_coordinatesystem, ptr @k_camera_cs)
+  %camera_eq = call i32 @lml_str_eq(ptr %coords, ptr @k_camera_cs)
+  %world_eq = call i32 @lml_str_eq(ptr %coords, ptr @k_world_cs)
+  %world_out = icmp ne i32 %world_eq, 0
+  %coordinate_ok = or i32 %camera_eq, %world_eq
+  %bad_coord = icmp eq i32 %coordinate_ok, 0
+  %reject_coord = and i1 %bgb, %bad_coord
+  %world_bit = select i1 %world_out, i32 512, i32 0
+  %coord_bits = select i1 %reject_coord, i32 1024, i32 %world_bit
+  %storage = or i32 %fk_fin, %exr_flag
+  %film_flags = or i32 %storage, %coord_bits
   store i32 %film_flags, ptr %fkp_d, align 4
   ; Capture the active color space at Film, not the last one in the world.
   %f_cs_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 66

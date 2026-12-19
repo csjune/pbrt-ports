@@ -51,7 +51,7 @@ Requires LLVM/Clang 23+ with `ld.lld` and [`lml`](https://github.com/lml-pkg/lml
 python3 tools/gen_tables.py
 ./tools/gen_rgb2spec.sh
 
-# 2. Main renderer & library (125 unit/E2E tests)
+# 2. Main renderer & library (128 unit/E2E tests)
 lml lint
 lml test
 make                         # Full LTO + PGO → build/pbrt
@@ -79,10 +79,24 @@ by default. For FLOAT (32-bit) EXR output, set `savefp16` on the film:
 Film "rgb" "bool savefp16" false
 ```
 
-Only the final EXR image is rounded. The film accumulators, display, other
-output formats and `imgtool` retain their existing precision. In particular,
-parallel BDPT splats can still differ in the low bits between renders;
-HALF output is not a reproducibility guarantee.
+Only the final EXR is converted to HALF. Camera RGB and weight sums and
+atomic splat sums are FP64; individual weighted contributions and the final
+color conversion are FP32. FP64 reduces sensitivity to the order of parallel
+additions, but does not guarantee bitwise reproducibility on every scene.
+
+- `Film "gbuffer"` writes 25 channels, including geometric and shading normals,
+  position, depth derivatives, UVs, albedo and variance. `coordinatesystem`
+  defaults to `camera`; set it to `world` for world-space output. First-hit
+  data is populated by Path, VolPath and Wavefront.
+- `Film "spectral"` writes RGB plus `nbuckets` named spectral channels
+  (default: 16, `lambdamin` = 360, `lambdamax` = 830 nm). The named-film
+  writer streams uncompressed OpenEXR scanlines. Use `.exr` for these films.
+- SPPM writes its own FLOAT RGB reconstruction, including for GBuffer input.
+  Like v4, SPPM does not support a spectral film. The CLI rejects this combination
+  before rendering instead of producing a misleading RGB-only file.
+
+Run `python3 tests/check_film.py build/pbrt` and
+`python3 ../tools/check_film_cli.py build/pbrt` from `ll/` to check the files.
 
 ## Render-time mesh compaction
 

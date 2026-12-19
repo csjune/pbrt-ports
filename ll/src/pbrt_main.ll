@@ -121,6 +121,7 @@ declare i32 @pbrt_display_send_image(ptr, ptr, ptr)
 @s_compact_off = private unnamed_addr constant [29 x i8] c"Mesh compaction option: off\0A\00", align 1
 @s_err_parse = private unnamed_addr constant [33 x i8] c"pbrt: failed to read scene file\0A\00", align 1
 @s_err_args = private unnamed_addr constant [32 x i8] c"pbrt: invalid or missing flags\0A\00", align 1
+@s_err_sppm = private unnamed_addr constant [43 x i8] c"pbrt: SPPM does not support spectral film\0A\00", align 1
 @s_err_film = private unnamed_addr constant [37 x i8] c"pbrt: failed to initialize film/bvh\0A\00", align 1
 @s_err_write = private unnamed_addr constant [36 x i8] c"pbrt: failed to write output image\0A\00", align 1
 @s_threads_pfx = private unnamed_addr constant [19 x i8] c"  worker threads: \00", align 1
@@ -733,7 +734,7 @@ chk_ik:
     i32 6, label %call_rw
     i32 7, label %call_bdpt
     i32 8, label %call_mlt
-    i32 9, label %call_sppm
+    i32 9, label %check_sppm
   ]
 call_vp:
   %wok_vp = call i32 @pbrt_render_volpath(ptr %scene, ptr %out_ov)
@@ -756,6 +757,17 @@ call_bdpt:
 call_mlt:
   %wok_mlt = call i32 @pbrt_render_mlt(ptr %scene, ptr %out_ov)
   br label %after_render
+check_sppm:
+  %sf = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 1, i32 8
+  %sf_flags = load i32, ptr %sf, align 4
+  %sf_kind = and i32 %sf_flags, 7
+  %no_rgb = icmp eq i32 %sf_kind, 2
+  br i1 %no_rgb, label %err_sppm, label %call_sppm
+err_sppm:
+  call void @pbrt_err(ptr @s_err_sppm)
+  call void @pbrt_scene_free(ptr %scene)
+  call void @lml_parallel_cleanup()
+  ret i32 1
 call_sppm:
   %wok_sppm = call i32 @pbrt_render_sppm(ptr %scene, ptr %out_ov)
   br label %after_render

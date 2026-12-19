@@ -138,7 +138,7 @@ declare void @pbrt_nanovdb_accessor_init(ptr captures(address_is_null), ptr) nou
 declare float @pbrt_nanovdb_bbox_max(ptr, ptr, i32, i32, i32, i32, i32, i32) nounwind
 declare float @pbrt_nanovdb_sample_trilinear_acc(ptr captures(address_is_null), %struct.Vec3f) nounwind
 ; The accessor keeps a leaf pointer into the third argument across samples.
-declare float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr noalias captures(none), ptr captures(none), ptr, i64, <4 x float>) nounwind
+declare float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr noalias captures(none), ptr captures(none), ptr, i64, <4 x float>) nounwind
 declare float @pbrt_nanovdb_sample_world(ptr, %struct.Vec3f) nounwind
 declare %struct.Vec3f @pbrt_nanovdb_world_to_index(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
 declare %struct.Vec3f @pbrt_nanovdb_world_to_index_vec(ptr captures(address_is_null), %struct.Vec3f) nounwind memory(argmem: read)
@@ -3661,7 +3661,7 @@ in_exit_cont:
 sample_d:
   %vt = call <4 x float> @splat4(float %t_next)
   %vpos = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vt, <4 x float> %v_ird, <4 x float> %v_iro)
-  %d = call float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr %acc_d, ptr %dgrid, ptr %data, i64 %dsz, <4 x float> %vpos)
+  %d = call float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc_d, ptr %dgrid, ptr %data, i64 %dsz, <4 x float> %vpos)
   %d_pos = fcmp ogt float %d, 0.0
   ; When d <= 0, Tr and ru are unchanged -> skip redundant chk_rr/rr_test!
   br i1 %d_pos, label %upd_nz, label %step_cont
@@ -4043,7 +4043,7 @@ in_exit_cont:
 sample_d:
   %vt = call <4 x float> @splat4(float %t_next)
   %vpos = call contract nsz <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vt, <4 x float> %v_ird, <4 x float> %v_iro)
-  %d = call float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr %acc_d, ptr %dgrid, ptr %data, i64 %dsz, <4 x float> %vpos)
+  %d = call float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc_d, ptr %dgrid, ptr %data, i64 %dsz, <4 x float> %vpos)
   %rng2_p = call { float, i64 } @pcg32_step_f32(i64 %rng_in_1, i64 %rng_inc)
   %u_ev = extractvalue { float, i64 } %rng2_p, 0
   %rng_in_2 = extractvalue { float, i64 } %rng2_p, 1

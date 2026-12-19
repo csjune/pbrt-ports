@@ -230,11 +230,11 @@ entry:
   ret void
 }
 
-declare float @lml_halton_scrambled_radical_inverse_fast(i32, i64, i32) nounwind
+declare float @lml_halton_scrambled_radical_inverse_preinitialized(i32, i64, i32) nounwind
 
-define dso_local float @pbrt_halton_scrambled_radical_inverse_fast(i32 %base_idx, i64 %a_in, i32 %seed) nounwind alwaysinline {
+define dso_local float @pbrt_halton_scrambled_radical_inverse_preinitialized(i32 %base_idx, i64 %a_in, i32 %seed) nounwind alwaysinline {
 entry:
-  %result = call float @lml_halton_scrambled_radical_inverse_fast(i32 %base_idx, i64 %a_in, i32 %seed)
+  %result = call float @lml_halton_scrambled_radical_inverse_preinitialized(i32 %base_idx, i64 %a_in, i32 %seed)
   ret float %result
 }
 

@@ -64,9 +64,9 @@ declare float @imgtool_image_diff_metric(ptr, ptr, i32, ptr, ptr)
 declare i32 @imgtool_image_crop(ptr, ptr, i32, i32, i32, i32)
 declare i32 @imgtool_gaussian_filter(ptr, ptr, i32, float)
 declare void @imgtool_white_balance_mat(float, float, float, float, ptr)
-declare void @imgtool_fmt_g(ptr, double, i32)
+declare void @imgtool_fmt_f64_general(ptr, double, i32)
 declare i32 @imgtool_cs_compat(i32, i32)
-declare i32 @imgtool_parse_csv_ints(ptr, ptr, i32)
+declare i32 @imgtool_parse_csv_i32s(ptr, ptr, i32)
 declare i32 @imgtool_parse_csv_f32s(ptr, ptr, i32)
 
 declare void @imgtool_hosek_init(ptr, double, double, double)
@@ -513,9 +513,9 @@ chk_crop:
   call void @t_check(i1 %wb4)
   call void @t_check(i1 %wb8)
 
-  ; fmt_g("0" and "1.23e-05")
+  ; fmt_f64_general("0" and "1.23e-05")
   call void @lml_buf_init(ptr %buf)
-  call void @imgtool_fmt_g(ptr %buf, double 0.0, i32 6)
+  call void @imgtool_fmt_f64_general(ptr %buf, double 0.0, i32 6)
   %z0 = call i32 @lml_buf_push_u8(ptr %buf, i8 0)
   %dp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 0
   %lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
@@ -525,7 +525,7 @@ chk_crop:
   call void @t_check(i1 %beq0)
 
   store i32 0, ptr %lp, align 4
-  call void @imgtool_fmt_g(ptr %buf, double 1.23e-5, i32 6)
+  call void @imgtool_fmt_f64_general(ptr %buf, double 1.23e-5, i32 6)
   %z1 = call i32 @lml_buf_push_u8(ptr %buf, i8 0)
   %d1 = load ptr, ptr %dp, align 8
   %eq1 = call i32 @lml_str_eq(ptr %d1, ptr @s_exp_sci)
@@ -609,12 +609,12 @@ entry:
   call void @t_check(i1 %wb_ord)
 
   ; 6. CSV parser rejects trailing garbage and excess items, accepts exact
-  %ci_ok = call i32 @imgtool_parse_csv_ints(ptr @s_csv_i_ok, ptr %iv, i32 2)
-  %ci_tr = call i32 @imgtool_parse_csv_ints(ptr @s_csv_i_tr, ptr %iv, i32 2)
-  %ci_ex = call i32 @imgtool_parse_csv_ints(ptr @s_csv_i_ex, ptr %iv, i32 2)
+  %ci_ok = call i32 @imgtool_parse_csv_i32s(ptr @s_csv_i_ok, ptr %iv, i32 2)
+  %ci_tr = call i32 @imgtool_parse_csv_i32s(ptr @s_csv_i_tr, ptr %iv, i32 2)
+  %ci_ex = call i32 @imgtool_parse_csv_i32s(ptr @s_csv_i_ex, ptr %iv, i32 2)
   %cf_ok = call i32 @imgtool_parse_csv_f32s(ptr @s_csv_f_ok, ptr %fv, i32 2)
   %cf_tr = call i32 @imgtool_parse_csv_f32s(ptr @s_csv_f_tr, ptr %fv, i32 2)
-  %ci_ov = call i32 @imgtool_parse_csv_ints(ptr @s_csv_i_ovf, ptr %iv, i32 2)
+  %ci_ov = call i32 @imgtool_parse_csv_i32s(ptr @s_csv_i_ovf, ptr %iv, i32 2)
   %bi_ok = icmp eq i32 %ci_ok, 1
   %bi_tr = icmp eq i32 %ci_tr, 0
   %bi_ex = icmp eq i32 %ci_ex, 0

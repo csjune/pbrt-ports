@@ -62,19 +62,19 @@ declare i32 @imgtool_image_clone(ptr, ptr)
 declare i32 @imgtool_image_convert_format(ptr, ptr, i32)
 declare i32 @imgtool_image_crop(ptr, ptr, i32, i32, i32, i32)
 declare i32 @imgtool_image_select_channels(ptr, ptr, ptr, i32)
-declare void @imgtool_image_flipy(ptr)
+declare void @imgtool_image_flip_y_inplace(ptr)
 declare i32 @imgtool_gaussian_filter(ptr, ptr, i32, float)
 declare float @imgtool_image_average(ptr, ptr)
 declare float @imgtool_image_diff_metric(ptr, ptr, i32, ptr, ptr)
 declare void @imgtool_convert_cs_mat(ptr, ptr, ptr)
 declare ptr @imgtool_meta_to_colorspace(ptr, ptr)
-declare void @imgtool_fmt_g(ptr, double, i32)
-declare void @imgtool_fmt_g_pad(ptr, double, i32, i32)
+declare void @imgtool_fmt_f64_general(ptr, double, i32)
+declare void @imgtool_fmt_f64_general_pad(ptr, double, i32, i32)
 declare i32 @imgtool_arg_str(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_i32(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_f32(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_bool(i32, ptr, ptr, ptr, ptr)
-declare i32 @imgtool_parse_csv_ints(ptr, ptr, i32)
+declare i32 @imgtool_parse_csv_i32s(ptr, ptr, i32)
 
 declare i32 @lml_flip_compute(ptr, ptr, i32, i32, float, ptr, ptr)
 
@@ -529,7 +529,7 @@ emit_rt_hms:
 
 emit_rt_raw:
   %rr0 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_rt_pfx)
-  call void @imgtool_fmt_g(ptr %buf, double %rttd, i32 6)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %rttd, i32 6)
   %rr1 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_s_end)
   br label %chk_spp
 
@@ -557,7 +557,7 @@ emit_mse:
   %mse = load float, ptr %pmse, align 4
   %msed = fpext float %mse to double
   %ms0 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_mse_pfx)
-  call void @imgtool_fmt_g(ptr %buf, double %msed, i32 6)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %msed, i32 6)
   %ms1 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_nl)
   br label %emit_ch_hdr
 
@@ -650,14 +650,14 @@ emit_ch:
   %e1 = call i32 @lml_buf_push_u8(ptr %buf, i8 %ch_char)
   %e2 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_ch_min)
   %mind = fpext float %vmin to double
-  call void @imgtool_fmt_g_pad(ptr %buf, double %mind, i32 6, i32 12)
+  call void @imgtool_fmt_f64_general_pad(ptr %buf, double %mind, i32 6, i32 12)
   %e3 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_ch_max)
   %maxd = fpext float %vmax to double
-  call void @imgtool_fmt_g_pad(ptr %buf, double %maxd, i32 6, i32 12)
+  call void @imgtool_fmt_f64_general_pad(ptr %buf, double %maxd, i32 6, i32 12)
   %e4 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_ch_avg)
   %nval_d = sitofp i32 %nval to double
   %avgd = fdiv double %vsum, %nval_d
-  call void @imgtool_fmt_g_pad(ptr %buf, double %avgd, i32 6, i32 12)
+  call void @imgtool_fmt_f64_general_pad(ptr %buf, double %avgd, i32 6, i32 12)
   %e5 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_ch_inf0)
   %ninf64 = sext i32 %ninf to i64
   %nnan64 = sext i32 %nnan to i64
@@ -841,7 +841,7 @@ parse_crop:
   %has_cr = icmp ne ptr %cs_p, null
   br i1 %has_cr, label %do_pcrop, label %read_both
 do_pcrop:
-  %cok = call i32 @imgtool_parse_csv_ints(ptr %cs_p, ptr %cw0, i32 4)
+  %cok = call i32 @imgtool_parse_csv_i32s(ptr %cs_p, ptr %cw0, i32 4)
   %cgood = icmp ne i32 %cok, 0
   br i1 %cgood, label %fix_crop, label %bad_arg
 fix_crop:
@@ -1317,18 +1317,18 @@ print_diff:
   %rad = fpext float %ref_avg to double
   %dd = fpext float %delta to double
   %evd = fpext float %err_val to double
-  call void @imgtool_fmt_g(ptr %buf, double %iad, i32 8)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %iad, i32 8)
   %o5 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_diff_slash)
-  call void @imgtool_fmt_g(ptr %buf, double %rad, i32 8)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %rad, i32 8)
   %o6 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_diff_lp)
-  call void @imgtool_fmt_g(ptr %buf, double %dd, i32 8)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %dd, i32 8)
   %o7 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_diff_pct)
   %mstr0 = select i1 %b3, ptr @s_m_flip, ptr @s_m_mse
   %mstr1 = select i1 %b2, ptr @s_m_mrse, ptr %mstr0
   %mstr = select i1 %b0, ptr @s_m_mae, ptr %mstr1
   %o8 = call i32 @lml_buf_push_cstr(ptr %buf, ptr %mstr)
   %o9 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_diff_eq)
-  call void @imgtool_fmt_g(ptr %buf, double %evd, i32 8)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %evd, i32 8)
   %o10 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_nl)
   call void @flush_stdout_buf(ptr %buf)
   call void @lml_buf_free(ptr %buf)
@@ -1628,7 +1628,7 @@ step_crop:
   %has_cr = icmp ne ptr %crsp, null
   br i1 %has_cr, label %do_crop, label %step_promote
 do_crop:
-  %pcok = call i32 @imgtool_parse_csv_ints(ptr %crsp, ptr %cw0, i32 4)
+  %pcok = call i32 @imgtool_parse_csv_i32s(ptr %crsp, ptr %cw0, i32 4)
   %pcg = icmp ne i32 %pcok, 0
   br i1 %pcg, label %ap_crop, label %fail_free
 ap_crop:
@@ -2308,7 +2308,7 @@ step_flipy:
   %do_fy = icmp ne i32 %fy_v, 0
   br i1 %do_fy, label %ap_fy, label %step_fp16
 ap_fy:
-  call void @imgtool_image_flipy(ptr %img)
+  call void @imgtool_image_flip_y_inplace(ptr %img)
   %fm_hfr_p = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 1
   %fm_hpb_p = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 4
   %fm_hfr = load i32, ptr %fm_hfr_p, align 4
@@ -2949,7 +2949,7 @@ emit_sc:
   %sc = phi i32 [ 0, %emit_s_row ], [ %sc1, %emit_sc ]
   %sv_val = call float @lml_img_get_channel(ptr %img, i32 %sx, i32 %sy, i32 %sc, i32 1)
   %svd = fpext float %sv_val to double
-  call void @imgtool_fmt_g(ptr %buf, double %svd, i32 8)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %svd, i32 8)
   %sc1 = add i32 %sc, 1
   %slast = icmp sge i32 %sc1, %ch
   %sep = select i1 %slast, i8 10, i8 44
@@ -3035,7 +3035,7 @@ plain_c:
   %pc = phi i32 [ 0, %plain_pfx ], [ 0, %emit_xy ], [ %pc1, %plain_c ]
   %pv = call float @lml_img_get_channel(ptr %img, i32 %px, i32 %py, i32 %pc, i32 1)
   %pvd = fpext float %pv to double
-  call void @imgtool_fmt_g(ptr %buf, double %pvd, i32 8)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %pvd, i32 8)
   %pc1 = add i32 %pc, 1
   %plast = icmp sge i32 %pc1, %ch
   %psep2 = select i1 %plast, i8 10, i8 44

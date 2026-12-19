@@ -24,7 +24,7 @@ declare i64 @lml_murmur_hash64a(ptr, i64, i64)
 declare i64 @lml_mix_bits(i64)
 declare void @lml_rng_set_sequence(ptr, i64, i64)
 declare i32 @lml_rng_uniform_u32(ptr)
-declare i32 @lml_rng_uniform_u32_bound(ptr, i32)
+declare i32 @lml_rng_uniform_u32_below(ptr, i32)
 declare float @lml_rng_uniform_f32(ptr)
 declare void @lml_rng_advance(ptr, i64)
 declare i32 @lml_parse_f64(ptr, ptr, ptr)
@@ -114,7 +114,7 @@ entry:
 
 declare i32 @lml_permutation_element(i32, i32, i32) nounwind memory(none)
 declare i64 @lml_encode_morton2(i32, i32) nounwind memory(none)
-declare float @lml_radical_inverse_f32(i64, i64, float, i64) nounwind memory(none)
+declare float @lml_radical_inverse_with_base_f32(i64, i64, float, i64) nounwind memory(none)
 declare float @lml_owen_base3_f32(i64, i32) nounwind memory(none)
 declare float @lml_sobol_sample(ptr, i64, i32, i32, i32) nounwind memory(read)
 declare i16 @lml_bluenoise_texel(ptr, i32, i32, i32) nounwind memory(read)
@@ -774,7 +774,7 @@ lhs_shuf:
   br i1 %sm, label %lhs_sstep, label %lhs_done
 lhs_sstep:
   %rem_l = sub i32 %npoints, %si
-  %off_l = call i32 @lml_rng_uniform_u32_bound(ptr %rng, i32 %rem_l)
+  %off_l = call i32 @lml_rng_uniform_u32_below(ptr %rng, i32 %rem_l)
   %oth = add i32 %si, %off_l
   %si64 = sext i32 %si to i64
   %ot64 = sext i32 %oth to i64
@@ -801,8 +801,8 @@ h_loop:
   br i1 %hm, label %h_step, label %h_done
 h_step:
   %hi64 = sext i32 %hi to i64
-  %hx = call float @lml_radical_inverse_f32(i64 2, i64 9223372036854775805, float 0.5, i64 %hi64)
-  %hy = call float @lml_radical_inverse_f32(i64 3, i64 6148914691236517202, float 0x3FD5555560000000, i64 %hi64)
+  %hx = call float @lml_radical_inverse_with_base_f32(i64 2, i64 9223372036854775805, float 0.5, i64 %hi64)
+  %hy = call float @lml_radical_inverse_with_base_f32(i64 3, i64 6148914691236517202, float 0x3FD5555560000000, i64 %hi64)
   %hb = shl i64 %hi64, 1
   %hb1 = add i64 %hb, 1
   %hxp = getelementptr float, ptr %out_pts, i64 %hb

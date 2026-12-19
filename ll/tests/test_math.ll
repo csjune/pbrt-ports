@@ -85,7 +85,7 @@ declare %struct.Vec3f @pbrt_octahedral_decode(i32)
 declare %struct.Bounds3f @pbrt_bounds3_empty()
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
-declare i32 @pbrt_bounds3_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
+declare i32 @pbrt_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 
 declare void @pbrt_mat3_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat3_invert(ptr, ptr)
@@ -157,7 +157,7 @@ declare float @pbrt_hg_sample(%struct.Vec3f, float, %struct.Vec2f, ptr)
 
 @n_t1 = private unnamed_addr constant [25 x i8] c"math/half_and_float_bits\00", align 1
 @n_t2 = private unnamed_addr constant [25 x i8] c"math/vec3_frame_octahedr\00", align 1
-@n_t3 = private unnamed_addr constant [25 x i8] c"math/bounds3_intersect_p\00", align 1
+@n_t3 = private unnamed_addr constant [28 x i8] c"math/bounds3_intersects_ray\00", align 1
 @n_t4 = private unnamed_addr constant [26 x i8] c"math/matrix_and_transform\00", align 1
 @n_t5 = private unnamed_addr constant [23 x i8] c"math/sampling_and_pc1d\00", align 1
 @n_t6 = private unnamed_addr constant [28 x i8] c"math/lowdiscrepancy_and_lut\00", align 1
@@ -298,40 +298,40 @@ entry:
   ; Hit ray from (0, 0, -5) along +Z -> inv_d = (inf, inf, 1), mask = 0
   %ro1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -5.0)
   %id1 = call %struct.Vec3f @pbrt_vec3_make(float 0x7FF0000000000000, float 0x7FF0000000000000, float 1.0)
-  %h1 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro1, %struct.Vec3f %id1, float 100.0, i32 0)
+  %h1 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro1, %struct.Vec3f %id1, float 100.0, i32 0)
   call void @lml_test_assert_true(i32 %h1, ptr @m_ok)
 
   ; Hit ray from (0, 0, 5) along -Z -> inv_d = (inf, inf, -1), mask = 4 (z neg)
   %ro2 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
   %id2 = call %struct.Vec3f @pbrt_vec3_make(float 0x7FF0000000000000, float 0x7FF0000000000000, float -1.0)
-  %h2 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro2, %struct.Vec3f %id2, float 100.0, i32 4)
+  %h2 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro2, %struct.Vec3f %id2, float 100.0, i32 4)
   call void @lml_test_assert_true(i32 %h2, ptr @m_ok)
 
   ; Miss ray from (2, 0, -5) along +Z
   %ro3 = call %struct.Vec3f @pbrt_vec3_make(float 2.0, float 0.0, float -5.0)
-  %h3 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro3, %struct.Vec3f %id1, float 100.0, i32 0)
+  %h3 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro3, %struct.Vec3f %id1, float 100.0, i32 0)
   %m3 = icmp eq i32 %h3, 0
   %m3i = zext i1 %m3 to i32
   call void @lml_test_assert_true(i32 %m3i, ptr @m_ok)
 
   ; Grazing ray on pMin.x (-1, 0, -5) along +Z: 0 * Inf = NaN -> MUST hit
   %ro4 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 0.0, float -5.0)
-  %h4 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro4, %struct.Vec3f %id1, float 100.0, i32 0)
+  %h4 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro4, %struct.Vec3f %id1, float 100.0, i32 0)
   call void @lml_test_assert_true(i32 %h4, ptr @m_ok)
 
   ; Grazing ray on pMax.x (1, 0, -5) along +Z: 0 * Inf = NaN -> MUST hit
   %ro5 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float -5.0)
-  %h5 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro5, %struct.Vec3f %id1, float 100.0, i32 0)
+  %h5 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro5, %struct.Vec3f %id1, float 100.0, i32 0)
   call void @lml_test_assert_true(i32 %h5, ptr @m_ok)
 
   ; Grazing corner ray (-1, 1, -5) along +Z with ray_tmax = +Inf -> MUST hit
   %ro6 = call %struct.Vec3f @pbrt_vec3_make(float -1.0, float 1.0, float -5.0)
-  %h6 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro6, %struct.Vec3f %id1, float 0x7FF0000000000000, i32 0)
+  %h6 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro6, %struct.Vec3f %id1, float 0x7FF0000000000000, i32 0)
   call void @lml_test_assert_true(i32 %h6, ptr @m_ok)
 
   ; Parallel outside ray (-2, 0, -5) along +Z with ray_tmax = +Inf -> MUST miss
   %ro7 = call %struct.Vec3f @pbrt_vec3_make(float -2.0, float 0.0, float -5.0)
-  %h7 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro7, %struct.Vec3f %id1, float 0x7FF0000000000000, i32 0)
+  %h7 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro7, %struct.Vec3f %id1, float 0x7FF0000000000000, i32 0)
   %m7 = icmp eq i32 %h7, 0
   %m7i = zext i1 %m7 to i32
   call void @lml_test_assert_true(i32 %m7i, ptr @m_ok)
@@ -891,9 +891,9 @@ entry:
   %ro_nan = call %struct.Vec3f @pbrt_vec3_make(float 0x7FF8000000000000, float 0.0, float -5.0)
   %id_ok = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
   %id_nan = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0x7FF8000000000000, float 1.0)
-  %bn_h1 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro_nan, %struct.Vec3f %id_ok, float 100.0, i32 0)
-  %bn_h2 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro_ok, %struct.Vec3f %id_nan, float 100.0, i32 0)
-  %bn_h3 = call i32 @pbrt_bounds3_intersect_p(ptr %box, %struct.Vec3f %ro_ok, %struct.Vec3f %id_ok, float 0x7FF8000000000000, i32 0)
+  %bn_h1 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro_nan, %struct.Vec3f %id_ok, float 100.0, i32 0)
+  %bn_h2 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro_ok, %struct.Vec3f %id_nan, float 100.0, i32 0)
+  %bn_h3 = call i32 @pbrt_bounds3_intersects_ray(ptr %box, %struct.Vec3f %ro_ok, %struct.Vec3f %id_ok, float 0x7FF8000000000000, i32 0)
   %bh1 = icmp eq i32 %bn_h1, 0
   %bh2 = icmp eq i32 %bn_h2, 0
   %bh3 = icmp eq i32 %bn_h3, 0

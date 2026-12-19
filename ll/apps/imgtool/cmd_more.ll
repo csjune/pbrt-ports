@@ -47,7 +47,7 @@ declare i32 @imgtool_cs_compat(i32, i32)
 declare i32 @imgtool_arg_str(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_i32(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_f32(i32, ptr, ptr, ptr, ptr)
-declare i32 @imgtool_parse_csv_ints(ptr, ptr, i32)
+declare i32 @imgtool_parse_csv_i32s(ptr, ptr, i32)
 
 @s_m_outfile = private unnamed_addr constant [8 x i8] c"outfile\00", align 1
 @s_m_cropsize = private unnamed_addr constant [9 x i8] c"cropsize\00", align 1
@@ -946,7 +946,7 @@ parse_crop:
   br i1 %too_many, label %bad_crop, label %do_pcrop
 do_pcrop:
   %cs_p = load ptr, ptr %crop_str, align 8
-  %pcok = call i32 @imgtool_parse_csv_ints(ptr %cs_p, ptr %crop_pair, i32 2)
+  %pcok = call i32 @imgtool_parse_csv_i32s(ptr %cs_p, ptr %crop_pair, i32 2)
   %pcg = icmp ne i32 %pcok, 0
   br i1 %pcg, label %st_crop, label %bad_crop
 st_crop:
@@ -1496,7 +1496,7 @@ p1_ok:
   br i1 %h1, label %parse_pix, label %p2
 parse_pix:
   %psp = load ptr, ptr %pix_str, align 8
-  %ppok = call i32 @imgtool_parse_csv_ints(ptr %psp, ptr %pix, i32 2)
+  %ppok = call i32 @imgtool_parse_csv_i32s(ptr %psp, ptr %pix, i32 2)
   %ppg = icmp ne i32 %ppok, 0
   br i1 %ppg, label %anext, label %bad_req
 

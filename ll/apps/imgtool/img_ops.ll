@@ -45,14 +45,14 @@ declare i64 @lml_fs_open(ptr, i32, i32)
 declare i64 @lml_fs_read(i64, ptr, i64)
 declare i32 @lml_fs_close(i64)
 declare i32 @lml_fs_list_dir(ptr, ptr, ptr)
-declare void @lml_fmt_g(ptr, double, i32)
+declare void @lml_fmt_f64_general(ptr, double, i32)
 
 declare i32 @lml_cli_match_flag(ptr, ptr, ptr)
 declare i32 @lml_cli_arg_str(i32, ptr, ptr, ptr, ptr)
 declare i32 @lml_cli_arg_i32(i32, ptr, ptr, ptr, ptr)
 declare i32 @lml_cli_arg_f32(i32, ptr, ptr, ptr, ptr)
 declare i32 @lml_cli_arg_bool(i32, ptr, ptr, ptr, ptr)
-declare i32 @lml_cli_parse_csv_ints(ptr, ptr, i32)
+declare i32 @lml_cli_parse_csv_i32s(ptr, ptr, i32)
 declare i32 @lml_cli_parse_csv_f32s(ptr, ptr, i32)
 
 declare double @llvm.fabs.f64(double)
@@ -71,7 +71,7 @@ declare i32 @lml_img_clone(ptr, ptr)
 declare i32 @lml_img_convert_format(ptr, i32, i32, ptr)
 declare i32 @lml_img_crop(ptr, i32, i32, i32, i32, ptr)
 declare i32 @lml_img_select_channels(ptr, ptr, i32, ptr)
-declare void @lml_img_flipy(ptr)
+declare void @lml_img_flip_y_inplace(ptr)
 declare i32 @lml_img_gaussian_filter(ptr, i32, float, ptr)
 declare float @lml_img_average(ptr, ptr)
 declare i32 @lml_img_diff_metric(ptr, ptr, i32, ptr, ptr)
@@ -683,9 +683,9 @@ entry:
   ret i32 %r
 }
 
-define dso_local void @imgtool_image_flipy(ptr %img) nounwind {
+define dso_local void @imgtool_image_flip_y_inplace(ptr %img) nounwind {
 entry:
-  call void @lml_img_flipy(ptr %img)
+  call void @lml_img_flip_y_inplace(ptr %img)
   ret void
 }
 
@@ -1247,17 +1247,17 @@ ret_nonempty:
 ; Clean %g / %.*g Floating-Point Formatter (via lml/core)
 ; ============================================================================
 
-define dso_local void @imgtool_fmt_g(ptr %buf, double %v_in, i32 %sig_in) nounwind {
+define dso_local void @imgtool_fmt_f64_general(ptr %buf, double %v_in, i32 %sig_in) nounwind {
 entry:
-  call void @lml_fmt_g(ptr %buf, double %v_in, i32 %sig_in)
+  call void @lml_fmt_f64_general(ptr %buf, double %v_in, i32 %sig_in)
   ret void
 }
 
-define dso_local void @imgtool_fmt_g_pad(ptr %buf, double %v, i32 %sig, i32 %width) nounwind {
+define dso_local void @imgtool_fmt_f64_general_pad(ptr %buf, double %v, i32 %sig, i32 %width) nounwind {
 entry:
   %tmp = alloca %struct.LmlByteBuf, align 8
   call void @lml_buf_init(ptr %tmp)
-  call void @lml_fmt_g(ptr %tmp, double %v, i32 %sig)
+  call void @lml_fmt_f64_general(ptr %tmp, double %v, i32 %sig)
   %lp = getelementptr %struct.LmlByteBuf, ptr %tmp, i64 0, i32 1
   %dp = getelementptr %struct.LmlByteBuf, ptr %tmp, i64 0, i32 0
   %len = load i32, ptr %lp, align 4
@@ -1311,9 +1311,9 @@ entry:
   ret i32 %r
 }
 
-define dso_local i32 @imgtool_parse_csv_ints(ptr %s, ptr %out_arr, i32 %n) nounwind {
+define dso_local i32 @imgtool_parse_csv_i32s(ptr %s, ptr %out_arr, i32 %n) nounwind {
 entry:
-  %r = call i32 @lml_cli_parse_csv_ints(ptr %s, ptr %out_arr, i32 %n)
+  %r = call i32 @lml_cli_parse_csv_i32s(ptr %s, ptr %out_arr, i32 %n)
   ret i32 %r
 }
 

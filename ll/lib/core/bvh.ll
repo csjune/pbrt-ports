@@ -256,7 +256,7 @@ declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare float @pbrt_bounds3_surface_area(%struct.Bounds3f)
 declare i32 @pbrt_bounds3_max_dim(%struct.Bounds3f)
-declare i32 @pbrt_bounds3_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
+declare i32 @pbrt_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 declare %struct.Bounds3f @pbrt_tri_bounds(ptr, i32)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_tri_intersect_p(ptr, i32, %struct.Vec3f, %struct.Vec3f, float)
@@ -11933,7 +11933,7 @@ trav_loop:
 
   %cur64 = sext i32 %cur to i64
   %node_p = getelementptr %struct.LinearBVHNode, ptr %nodes, i64 %cur64
-  %box_hit = call i32 @pbrt_bounds3_intersect_p(ptr %node_p, %struct.Vec3f %ro, %struct.Vec3f %inv_d, float %tmax, i32 %neg_mask)
+  %box_hit = call i32 @pbrt_bounds3_intersects_ray(ptr %node_p, %struct.Vec3f %ro, %struct.Vec3f %inv_d, float %tmax, i32 %neg_mask)
   %bh = icmp ne i32 %box_hit, 0
   br i1 %bh, label %chk_node, label %pop
 
@@ -12074,7 +12074,7 @@ trav_loop:
   %sp = phi i32 [ 0, %entry ], [ %sp_n, %next_node ]
   %cur64 = sext i32 %cur to i64
   %node_p = getelementptr %struct.LinearBVHNode, ptr %nodes, i64 %cur64
-  %box_hit = call i32 @pbrt_bounds3_intersect_p(ptr %node_p, %struct.Vec3f %ro, %struct.Vec3f %inv_d, float %tmax, i32 %neg_mask)
+  %box_hit = call i32 @pbrt_bounds3_intersects_ray(ptr %node_p, %struct.Vec3f %ro, %struct.Vec3f %inv_d, float %tmax, i32 %neg_mask)
   %bh = icmp ne i32 %box_hit, 0
   br i1 %bh, label %chk_node, label %pop
 

@@ -139,11 +139,11 @@ entry:
   ret float %result
 }
 
-declare float @lml_nanovdb_sample_trilinear_fast_v4(ptr, ptr, ptr, i64, <4 x float>) nounwind
+declare float @lml_nanovdb_sample_trilinear_prevalidated_f32x4(ptr, ptr, ptr, i64, <4 x float>) nounwind
 
-define dso_local float @pbrt_nanovdb_sample_trilinear_fast_v4(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, <4 x float> %vxyz) nounwind alwaysinline {
+define dso_local float @pbrt_nanovdb_sample_trilinear_prevalidated_f32x4(ptr noalias captures(none) %acc, ptr captures(none) %grid, ptr %data, i64 %dsz, <4 x float> %vxyz) nounwind alwaysinline {
 entry:
-  %result = call float @lml_nanovdb_sample_trilinear_fast_v4(ptr %acc, ptr %grid, ptr %data, i64 %dsz, <4 x float> %vxyz)
+  %result = call float @lml_nanovdb_sample_trilinear_prevalidated_f32x4(ptr %acc, ptr %grid, ptr %data, i64 %dsz, <4 x float> %vxyz)
   ret float %result
 }
 

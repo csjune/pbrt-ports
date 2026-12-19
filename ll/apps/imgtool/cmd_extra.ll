@@ -80,12 +80,12 @@ declare float @imgtool_bilerp_repeat_clamp(ptr, float, float, i32)
 declare float @imgtool_image_diff_metric(ptr, ptr, i32, ptr, ptr)
 declare void @imgtool_white_balance_mat(float, float, float, float, ptr)
 declare i32 @imgtool_matching_filenames(ptr, ptr)
-declare void @imgtool_fmt_g(ptr, double, i32)
+declare void @imgtool_fmt_f64_general(ptr, double, i32)
 declare i32 @imgtool_arg_str(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_i32(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_f32(i32, ptr, ptr, ptr, ptr)
 declare i32 @imgtool_arg_bool(i32, ptr, ptr, ptr, ptr)
-declare i32 @imgtool_parse_csv_ints(ptr, ptr, i32)
+declare i32 @imgtool_parse_csv_i32s(ptr, ptr, i32)
 declare i32 @imgtool_parse_csv_f32s(ptr, ptr, i32)
 
 declare void @imgtool_hosek_init(ptr, double, double, double)
@@ -1529,7 +1529,7 @@ parse_cr:
   %has_cr = icmp ne ptr %csp, null
   br i1 %has_cr, label %do_cr, label %res_files
 do_cr:
-  %cok = call i32 @imgtool_parse_csv_ints(ptr %csp, ptr %cw0, i32 4)
+  %cok = call i32 @imgtool_parse_csv_i32s(ptr %csp, ptr %cw0, i32 4)
   %cgood = icmp ne i32 %cok, 0
   br i1 %cgood, label %fix_cr, label %bad_req
 fix_cr:
@@ -1774,7 +1774,7 @@ finish_err:
   %mstr = select i1 %b0, ptr @s_e_mae, ptr %mstr0
   %p_a = call i32 @lml_buf_push_cstr(ptr %buf, ptr %mstr)
   %p_b = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_e_est)
-  call void @imgtool_fmt_g(ptr %buf, double %est, i32 9)
+  call void @imgtool_fmt_f64_general(ptr %buf, double %est, i32 9)
   %p_c = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_e_nl)
   %bdp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 0
   %blp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1

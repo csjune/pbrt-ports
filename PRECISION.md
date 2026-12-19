@@ -1,6 +1,6 @@
 # 렌더러 수치 정밀도 조사 — v4, v4o, C#, C, LL
 
-**수치 변경 기준:** C `fe4d116` · LL `69eee76` · **현재 외부 의존성:** `lml-ext` `832704c` · **원본:** [v4 `5345b61`][ref] · 기본 CPU 수치 설정(`Float = FP32`).
+**수치 변경 기준:** C `fe4d116` · LL `69eee76` · **현재 외부 의존성:** `lml-std` `b339fea`, `lml-ext` `abf2fce` · **원본:** [v4 `5345b61`][ref] · 기본 CPU 수치 설정(`Float = FP32`).
 
 [수정 결과](#current)와 [검증 범위](#validation)를 먼저 읽는다. **1–11절의 표는 수정 전 `bf494f5`의 소스 감사 기록**이다. 그 표의 `기준→변경안`은 감사 당시의 중간 패치를 구별하는 표기이며, 아래에 정리한 최종 구현과 다르다. 과거 코드 링크는 당시 리비전에 고정했다.
 
@@ -20,7 +20,7 @@
 | 수열·분포 | LL 일반·Owen 역근수는 정수 자릿수와 FP32 스케일을 쓴다. 두 포트의 구간 상수 1D 적분은 `(abs(f) × 폭) / n` 순서다. LL 환경광은 소형 맵도 FP32 조건부·주변 CDF를 사용한다. C Alias는 FP64 합을 FP32로 반올림한 뒤 나눈다. | [C](c/src/core/sampling.c) · [C 회귀](c/tests/test_core_optics.c) · [LL 수열](ll/lib/math/sampling.ll) · [LL 환경광](ll/lib/core/lights.ll) |
 | 적분기 | MLT는 FP32 비율을 FP64 부트스트랩 합에 곱하고 FP32로 줄인다. SPPM은 정수 광자 수와 FP32 재구성을 사용한다. 필름 RGB·가중치·splat과 포털 누적 면적표는 FP64를 유지한다. | [C MLT](c/src/integrators/bdpt.c) · [LL MLT](ll/lib/integrators/mlt.ll) · [C SPPM](c/src/integrators/sppm.c) · [LL SPPM](ll/lib/integrators/sppm.ll) |
 
-**외부 패키지:** LL 본체·도구 4개가 [lml-ext `832704c`](https://github.com/lml-pkg/lml-ext/blob/832704c5da20ea10b19f5bcc159090970eec49c1/docs/ABI.md#opt-in-fp32-arithmetic)를 고정한다. `imgproc`의 `_f32`, `linalg`의 `_compensated`·`_f32`, `sampling`의 `_f32_sequential`·`_f32`는 별도 함수다. LL은 정밀도를 명시한 이름으로 호출하고, 외부 패키지는 예전 `_v4` 심볼을 호환 별칭으로만 제공한다. 기존 API·공유 구조체·HDR 누적 방식은 바꾸지 않았다. 이식 가능한 FP32 FMA 구현은 단일 반올림을 재현하기 위해 내부에서 더 넓은 임시값을 쓴다. 이는 여러 항을 FP64로 누적하는 것과 다르다.
+**외부 패키지:** LL 본체와 도구 6개가 [lml-std `b339fea`](https://github.com/lml-pkg/lml-std/tree/b339fea1cc61e83f47d1da887f16cb702a0387ae)를, 본체와 도구 4개가 [lml-ext `abf2fce`](https://github.com/lml-pkg/lml-ext/blob/abf2fcec00027e73d0ce0e47e3e05958fa45d037/docs/ABI.md#opt-in-fp32-arithmetic)를 고정한다. `imgproc`의 `_f32`, `linalg`의 `_compensated`·`_f32`, `sampling`의 `_f32_sequential`·`_f32`는 별도 함수다. 표준 6개·확장 8개 함수는 새 이름으로만 제공하며, 앞서 남겨 둔 FP32 호환 별칭 7개도 제거했다. 이전 버전에서 옮길 때는 선언과 호출을 갱신하고 다시 링크해야 한다. 매개변수·반환형·공유 구조체·HDR 누적 방식은 그대로다. 이식 가능한 FP32 FMA 구현은 단일 반올림을 재현하기 위해 내부에서 더 넓은 임시값을 쓴다. 이는 여러 항을 FP64로 누적하는 것과 다르다.
 
 **한계:** C Alias는 유한한 가중치의 합만 FP32 범위를 넘으면 FP64 정규화로 복구한다. FP32 CDF는 인접 항이 같은 값으로 반올림될 수 있다. 채널 반올림, 로그 구현, FMA 사용 여부와 표본 순서까지 모든 플랫폼·장면에서 비트 일치한다는 의미는 아니다.
 
@@ -74,8 +74,8 @@
 ### 검증 범위
 
 - **현재 비PGO 빌드:** C 144/144, LL 131/131, LL imgtool 8/8. [공통 CLI 시험](tools/check_film_cli.py)과 [LL 채널 시험](ll/tests/check_film.py)도 통과했다. SPPM과 분광 필름의 조합은 지원 대상이 아니다.
-- **외부 라이브러리:** 86/86, LLVM IR 43개 검증, 지원 대상별 교차 컴파일 340건 통과. Linux x86-64에서는 정적·동적 실행을 모두 검사했다. Linux ARM64는 정적 링크까지, Windows·macOS는 교차 컴파일까지만 검사했다.
-- **API 이름 변경 확인:** `lml-ext`의 FP32 함수 7개를 이름으로 구분하고 LL 호출부를 옮긴 뒤 비PGO 실행 파일이 변경 전과 바이트 단위로 같았다. 위 비교에 사용한 LL 56장(186,312픽셀)을 다시 렌더해 디코딩한 RGB도 전부 비트 일치했다. 구 심볼과 새 심볼이 5개 대상의 오브젝트에서 각각 같은 주소를 가리켰고, Linux x86-64에서는 구 이름으로 링크한 정적 회귀도 73/73 통과했다.
+- **외부 라이브러리:** `lml-std` 63/63 및 네트워크·수학 등 추가 회귀 18/18, `lml-ext` 89/89. LLVM IR 87개 검증과 대상별 교차 컴파일 598건 통과. Linux x86-64에서는 정적·동적 실행을 모두 검사했다. Linux ARM64는 정적 링크까지, Windows·macOS는 교차 컴파일까지만 검사했다.
+- **API 이름 변경 확인:** Linux·Windows의 x86-64와 ARM64, macOS ARM64 오브젝트에서 새 공개 심볼 14개가 모두 정의되고 옛 이름 14개와 호환 별칭 7개가 사라졌음을 확인했다. `18cd04f` 대비 비PGO LL 실행 파일은 32바이트 커졌지만, 위와 같은 56장(186,312픽셀)의 디코딩 RGB는 모두 비트 일치했고 NaN·Inf는 없었다.
 - **현재 반복성:** `pavilion-night` **320×170 축소판**을 BDPT, `savefp16=false`, 16 spp, 시드 0, 물리 P코어 6개·스레드 6개, Vertex Drop 활성 상태로 포트별 세 번 실행했다. C와 LL 각각 세 쌍 모두 디코딩 RGB의 비트 차이 0픽셀, 최대 절대차 0이었다. 서로 다른 포트 사이의 일치가 아니며, 전체 해상도·모든 장면의 결정성을 보장하지 않는다. FP64 원자 덧셈도 합산 순서를 고정하지 않는다.
 - **이전 필름 변경 검증(`cdb2635`):** [표면 장면](tools/pgo/surface.pbrt)의 적분기를 `bdpt`로 바꾼 192×128 반복과 축소 야간 반복이 일치했다. 별도 11개 입력에서 v4·C#·C·LL의 EXR 채널 집합·형식·픽셀 수가 일치했고 NaN·Inf가 없었다. LL GBuffer·분광 HALF와 독립적으로 반올림한 FP32, 크롭과 원영상의 동일 좌표도 일치했다.
 - **성능 측정과 분리:** PGO 재학습이나 공식 벤치마크 재개 없이 정확도만 검증했다. 반복 검사 중 외부 CPU 활동이 관측된 실행도 픽셀만 비교했다. 위 결과에서 성능 변화는 추론하지 않는다.
@@ -311,7 +311,7 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 | 최종 EXR과 텍스처 | 필름 형식과 별개 | 동일 | 동일 | 동일 | 동일 |
 
 1. 파서의 **반환형**이 `double`인 것만 보고 십진 입력이 항상 64로 해석된다고 할 수 없다. [v4][vparser]와 [v4o][oparser]는 기본 설정에서 소수부가 있는 숫자의 일반 변환기로 `StringToFloat`를 선택한다. [C#][sparser]도 `Float`를 거치는 경로가 있다. [C][clex]·[LL][lllex]은 토큰 종류와 빠른 경로에 따라 다르다. 파일의 64비트 좌표가 [C PLY][cply]나 [LL PLY][xply]에서 해석돼도 최종 정점 좌표가 64라는 뜻은 아니다.
-2. 원본 `Image::GeneratePyramid`는 원본 형식으로 **저장할 레벨**과 다음 축소에 사용할 선형 FP32 자료를 구별한다. [C][ctex]도 다음 단계에 양자화 전 자료를 쓴다. [LL 래퍼][llimage]는 `lml_mipmap_init_ex(..., 3)`을 호출한다. 고정된 [resize.ll][xresize]에서 U8과 비-2의 거듭제곱 해상도는 별도 준비·재인코딩 경로를 거친다. 이미 가로·세로 모두 2의 거듭제곱인 HALF 입력은 [mipmap.ll][xmip]의 선형 32 경로로 직접 들어간다. **모든 HALF 텍스처가 HALF 상태로 필터링되는 것은 아니다.**
+2. 원본 `Image::GeneratePyramid`는 원본 형식으로 **저장할 레벨**과 다음 축소에 사용할 선형 FP32 자료를 구별한다. [C][ctex]도 다음 단계에 양자화 전 자료를 쓴다. [LL 래퍼][llimage]는 밉맵 초기화에 플래그 3을 전달한다. 고정된 [resize.ll][xresize]에서 U8과 비-2의 거듭제곱 해상도는 별도 준비·재인코딩 경로를 거친다. 이미 가로·세로 모두 2의 거듭제곱인 HALF 입력은 [mipmap.ll][xmip]의 선형 32 경로로 직접 들어간다. **모든 HALF 텍스처가 HALF 상태로 필터링되는 것은 아니다.**
 3. LL의 `ewa_add`는 32 샘플을 넓혀 64 가중합을 만든다. 이것은 **전체 텍스처 조회가 FP64**라는 뜻이 아니다. 미분·LOD·반환 형식과 필터 전체 표본 영역도 따로 봐야 한다. U8 색 텍스처의 sRGB 디코딩 차이를 부동소수점 정밀도 오차와 혼동하지 않는다.
 
 | 근거 | v4 | v4o | C# | C | LL |

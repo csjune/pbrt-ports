@@ -33,7 +33,7 @@ declare %struct.Bounds3f @lml_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f)
 declare %struct.Bounds3f @lml_bounds3_union_box(%struct.Bounds3f, %struct.Bounds3f)
 declare float @lml_bounds3_surface_area(%struct.Bounds3f)
 declare i32 @lml_bounds3_max_dim(%struct.Bounds3f)
-declare i32 @lml_bounds3_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
+declare i32 @lml_bounds3_intersects_ray(ptr, %struct.Vec3f, %struct.Vec3f, float, i32)
 
 declare void @lml_mat3_identity(ptr)
 declare void @lml_mat3_mul_compensated(ptr, ptr, ptr)
@@ -181,8 +181,8 @@ define dso_local i32 @pbrt_bounds3_max_dim(%struct.Bounds3f %b) nounwind memory(
   ret i32 %r
 }
 
-define dso_local i32 @pbrt_bounds3_intersect_p(ptr %bounds_p, %struct.Vec3f %ray_o, %struct.Vec3f %inv_d, float %ray_tmax, i32 %dir_is_neg_mask) nounwind memory(read) alwaysinline {
-  %r = call i32 @lml_bounds3_intersect_p(ptr %bounds_p, %struct.Vec3f %ray_o, %struct.Vec3f %inv_d, float %ray_tmax, i32 %dir_is_neg_mask)
+define dso_local i32 @pbrt_bounds3_intersects_ray(ptr %bounds_p, %struct.Vec3f %ray_o, %struct.Vec3f %inv_d, float %ray_tmax, i32 %dir_is_neg_mask) nounwind memory(read) alwaysinline {
+  %r = call i32 @lml_bounds3_intersects_ray(ptr %bounds_p, %struct.Vec3f %ray_o, %struct.Vec3f %inv_d, float %ray_tmax, i32 %dir_is_neg_mask)
   ret i32 %r
 }
 

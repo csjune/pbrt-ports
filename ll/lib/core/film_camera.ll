@@ -457,7 +457,7 @@ declare %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f)
 declare float @pbrt_radical_inverse(i32, i64)
 declare void @pbrt_halton_lut_init()
 declare float @pbrt_halton_scrambled_radical_inverse(i32, i64, i32)
-declare float @pbrt_halton_scrambled_radical_inverse_fast(i32, i64, i32)
+declare float @pbrt_halton_scrambled_radical_inverse_preinitialized(i32, i64, i32)
 declare %struct.Vec2f @pbrt_get_pmj02bn_sample(i32, i32)
 
 ; ============================================================================
@@ -3700,7 +3700,7 @@ k_halton:
   %dm2 = sub i32 %h_dim_cl, 2
   %bm2 = urem i32 %dm2, 998
   %b_h = add i32 %bm2, 2
-  %u_h = call float @pbrt_halton_scrambled_radical_inverse_fast(i32 %b_h, i64 %hidx_h, i32 %seed_h)
+  %u_h = call float @pbrt_halton_scrambled_radical_inverse_preinitialized(i32 %b_h, i64 %hidx_h, i32 %seed_h)
   ret float %u_h
 
 k_sobol:

@@ -450,18 +450,36 @@ f32 pbrt_turbulence(Vec3f p, Vec3f dpdx, Vec3f dpdy, f32 omega, i32 max_octaves)
 
 constexpr i32 MIP_EWA_LUT_SIZE = 128;
 
-static f32 g_ewa_lut[MIP_EWA_LUT_SIZE];
-static _Atomic i32 g_ewa_lut_ready = 0;
+/* pbrt-v4 util/mipmap.cpp (Apache-2.0). Keep the rounded FP32 table,
+ * rather than regenerating it with the platform exponential at startup. */
+static const f32 g_ewa_lut[MIP_EWA_LUT_SIZE] = {
+    0.864664733f, 0.849040031f, 0.83365953f, 0.818519294f, 0.80361563f, 0.788944781f,
+    0.774503231f, 0.760287285f, 0.746293485f, 0.732518315f, 0.718958378f, 0.705610275f,
+    0.692470789f, 0.679536581f, 0.666804492f, 0.654271305f, 0.641933978f, 0.629789352f,
+    0.617834508f, 0.606066525f, 0.594482362f, 0.583079159f, 0.571854174f, 0.560804546f,
+    0.549927592f, 0.539220572f, 0.528680861f, 0.518305838f, 0.50809288f, 0.498039544f,
+    0.488143265f, 0.478401601f, 0.468812168f, 0.45937258f, 0.450080454f, 0.440933526f,
+    0.431929469f, 0.423066139f, 0.414341331f, 0.405752778f, 0.397298455f, 0.388976216f,
+    0.380784035f, 0.372719884f, 0.364781618f, 0.356967449f, 0.34927541f, 0.341703475f,
+    0.334249914f, 0.32691282f, 0.319690347f, 0.312580705f, 0.305582166f, 0.298692942f,
+    0.291911423f, 0.285235822f, 0.278664529f, 0.272195935f, 0.265828371f, 0.259560347f,
+    0.253390193f, 0.247316495f, 0.241337672f, 0.235452279f, 0.229658857f, 0.223955944f,
+    0.21834214f, 0.212816045f, 0.207376286f, 0.202021524f, 0.196750447f, 0.191561714f,
+    0.186454013f, 0.181426153f, 0.176476851f, 0.171604887f, 0.166809067f, 0.162088141f,
+    0.157441005f, 0.152866468f, 0.148363426f, 0.143930718f, 0.139567271f, 0.135272011f,
+    0.131043866f, 0.126881793f, 0.122784719f, 0.11875169f, 0.114781633f, 0.11087364f,
+    0.107026696f, 0.103239879f, 0.0995122194f, 0.0958427936f, 0.0922307223f, 0.0886750817f,
+    0.0851749927f, 0.0817295909f, 0.0783380121f, 0.0749994367f, 0.0717130303f, 0.0684779733f,
+    0.0652934611f, 0.0621587038f, 0.0590728968f, 0.0560353249f, 0.0530452281f, 0.0501018465f,
+    0.0472044498f, 0.0443523228f, 0.0415447652f, 0.0387810767f, 0.0360605568f, 0.0333825648f,
+    0.0307464004f, 0.0281514227f, 0.0255970061f, 0.0230824798f, 0.0206072628f, 0.0181707144f,
+    0.0157722086f, 0.013411209f, 0.0110870898f, 0.0087992847f, 0.0065472275f, 0.00433036685f,
+    0.0021481365f, 0.0f,
+};
 
-static void ensure_ewa_lut(void) {
-    if (atomic_load_explicit(&g_ewa_lut_ready, memory_order_acquire)) return;
-    constexpr f32 alpha = 2.0f;
-    f32 exp_neg_a = c_expf(-alpha);
-    for (i32 i = 0; i < MIP_EWA_LUT_SIZE; ++i) {
-        f32 r2 = (f32)i / (f32)(MIP_EWA_LUT_SIZE - 1);
-        g_ewa_lut[i] = c_expf(-alpha * r2) - exp_neg_a;
-    }
-    atomic_store_explicit(&g_ewa_lut_ready, 1, memory_order_release);
+/* Log2 in pbrt is log(x) * log2(e); the native build contracts the level offset. */
+PBRT_INLINE f32 mip_level(i32 n_levels, f32 width) {
+    return c_fmaf(c_logf(width), 1.4426950408889634f, (f32)(n_levels - 1));
 }
 
 static f32 sinc_f32(f32 x) {
@@ -957,7 +975,6 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
         img->width <= 0 || img->height <= 0 || img->n_channels <= 0)
         return false;
 
-    ensure_ewa_lut();
     memset(mm, 0, sizeof(*mm));
 
     i32 nc = i32_clamp(img->n_channels, 1, 4);
@@ -1397,7 +1414,7 @@ static void mipmap_point_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st
 
 static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, Vec2f dst0, Vec2f dst1,
                              f32 out[4]) {
-    if (level >= mm->n_levels - 1) {
+    if (level >= mm->n_levels) {
         mipmap_fetch_filtered(mm, ch, mm->n_levels - 1, 0, 0, out);
         return;
     }
@@ -1422,9 +1439,14 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
     B *= inv_f;
     C *= inv_f;
 
-    f32 inv_d = 1.0f / (-B * B + 4.0f * A * C);
-    f32 u_sqrt = c_safe_sqrtf(4.0f * C * inv_d);
-    f32 v_sqrt = c_safe_sqrtf(4.0f * A * inv_d);
+    f32 d = -B * B + 4.0f * A * C;
+    if (!(d > 0.0f) || !c_isfinitef(d)) {
+        mipmap_bilerp_level(mm, ch, level, st, out);
+        return;
+    }
+    f32 inv_d = 1.0f / d;
+    f32 u_sqrt = 2.0f * inv_d * c_safe_sqrtf(d * C);
+    f32 v_sqrt = 2.0f * inv_d * c_safe_sqrtf(A * d);
     i32 s0 = (i32)c_ceilf(s - u_sqrt);
     i32 s1 = (i32)c_floorf(s + u_sqrt);
     i32 t0 = (i32)c_ceilf(t - v_sqrt);
@@ -1447,11 +1469,9 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
         for (i32 it = t0; it <= t1; ++it) {
             f32 tt = (f32)it - t;
             const u8 *row = lv->data_u8 + (usize)((u32)it & my) * w3;
-            f32 c_tt2 = C * tt * tt;
-            f32 b_tt  = B * tt;
             for (i32 is = s0; is <= s1; ++is) {
                 f32 ss = (f32)is - s;
-                f32 r2 = (A * ss + b_tt) * ss + c_tt2;
+                f32 r2 = A * (ss * ss) + B * ss * tt + C * (tt * tt);
                 if (r2 < 1.0f) {
                     i32 idx = i32_clamp((i32)(r2 * (f32)MIP_EWA_LUT_SIZE), 0, MIP_EWA_LUT_SIZE - 1);
                     f32 wt = g_ewa_lut[idx];
@@ -1468,10 +1488,9 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
             }
         }
         if (sum_wts > 0.0f) {
-            f32 inv_w = 1.0f / sum_wts;
-            out[0] = s0_c * inv_w;
-            out[1] = s1_c * inv_w;
-            out[2] = s2_c * inv_w;
+            out[0] = s0_c / sum_wts;
+            out[1] = s1_c / sum_wts;
+            out[2] = s2_c / sum_wts;
             out[3] = 1.0f;
         } else {
             mipmap_bilerp_level(mm, ch, level, st, out);
@@ -1483,7 +1502,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
         f32 tt = (f32)it - t;
         for (i32 is = s0; is <= s1; ++is) {
             f32 ss = (f32)is - s;
-            f32 r2 = A * ss * ss + B * ss * tt + C * tt * tt;
+            f32 r2 = A * (ss * ss) + B * ss * tt + C * (tt * tt);
             if (r2 < 1.0f) {
                 i32 idx = i32_clamp((i32)(r2 * (f32)MIP_EWA_LUT_SIZE), 0, MIP_EWA_LUT_SIZE - 1);
                 f32 wt = g_ewa_lut[idx];
@@ -1499,8 +1518,7 @@ static void mipmap_ewa_level(const PbrtMIPMap *mm, i32 ch, i32 level, Vec2f st, 
         }
     }
     if (sum_wts > 0.0f) {
-        f32 inv_w = 1.0f / sum_wts;
-        for (i32 c = 0; c < 4; ++c) out[c] = sum[c] * inv_w;
+        for (i32 c = 0; c < 4; ++c) out[c] = sum[c] / sum_wts;
     } else {
         mipmap_bilerp_level(mm, ch, level, st, out);
     }
@@ -1517,7 +1535,7 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, i32 ch, Vec2f st, Vec2f dst0
         /* Exact pbrt-v4 MIPMap::Filter non-EWA level selection (factor of 2 * max derivative) */
         f32 width = 2.0f * f32_max(f32_max(c_fabsf(dst0.x), c_fabsf(dst0.y)),
                                    f32_max(c_fabsf(dst1.x), c_fabsf(dst1.y)));
-        f32 level = (f32)(mm->n_levels - 1) + c_fast_log2f(f32_max(width, 1e-8f));
+        f32 level = mip_level(mm->n_levels, f32_max(width, 1e-8f));
         if (level >= (f32)(mm->n_levels - 1)) {
             mipmap_fetch_filtered(mm, ch, mm->n_levels - 1, 0, 0, out);
             return;
@@ -1559,17 +1577,13 @@ static void mipmap_lookup_raw(const PbrtMIPMap *mm, i32 ch, Vec2f st, Vec2f dst0
         mipmap_bilerp_level(mm, ch, 0, st, out);
         return;
     }
-    f32 lod = f32_max(0.0f, (f32)(mm->n_levels - 1) + c_fast_log2f(minor_len));
+    f32 lod = f32_max(0.0f, mip_level(mm->n_levels, minor_len));
     i32 i_lod = (i32)c_floorf(lod);
-    if (i_lod >= mm->n_levels - 1) {
+    if (i_lod >= mm->n_levels) {
         mipmap_fetch_filtered(mm, ch, mm->n_levels - 1, 0, 0, out);
         return;
     }
     f32 delta = lod - (f32)i_lod;
-    if (delta == 0.0f) {
-        mipmap_ewa_level(mm, ch, i_lod, st, dst0, dst1, out);
-        return;
-    }
     f32 a[4], b[4];
     mipmap_ewa_level(mm, ch, i_lod, st, dst0, dst1, a);
     mipmap_ewa_level(mm, ch, i_lod + 1, st, dst0, dst1, b);

@@ -126,6 +126,27 @@ static void test_mipmap_filters_and_wrap(void) {
     sys_free(cimg.pixels_f32);
 }
 
+static void test_ewa_fp32_reference(void) {
+    /* pbrt-v4 MIPMap::Filter<RGB>, symmetric footprint at the image center.
+     * R separates sequential FP32 from HDR accumulation, B exposes an early
+     * reciprocal rounding or a recalculated LUT entry. */
+    f32 pixels[12] = {0x1p26f, 1, 65504, 1, 2, 65504, -0x1p26f, 3, 65504, 0, 4, 65504};
+    CImage img = {.width = 2, .height = 2, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                  .colorspace = CIMG_CS_SRGB, .pixels_f32 = pixels};
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.filter_mode = PBRT_FILTER_EWA;
+    opt.wrap_x = opt.wrap_y = PBRT_WRAP_REPEAT;
+    PbrtMIPMap mm = {};
+    bool ok = pbrt_mipmap_init_from_image(&mm, &img, opt);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    Vec3f rgb = pbrt_mipmap_lookup_rgb(&mm, vec2(0.5f, 0.5f), vec2(0.25f, 0), vec2(0, 0.25f));
+    EXPECT_TRUE(rgb.x == 0.0f);
+    EXPECT_TRUE(rgb.y == 2.5f);
+    EXPECT_TRUE(rgb.z == 0x1.ffc002p+15f);
+    pbrt_mipmap_destroy(&mm);
+}
+
 static void test_mipmap_level0_normal_unblurred(void) {
     /* 16x16 high-contrast 1-texel checkerboard normal map:
      * even texels = (0.1, 0.5, 0.9), odd texels = (0.9, 0.5, 0.9).
@@ -872,6 +893,7 @@ int c_main(int argc, char **argv) {
 
     TEST_RUN(spectrum_descriptor);
     TEST_RUN(mipmap_filters_and_wrap);
+    TEST_RUN(ewa_fp32_reference);
     TEST_RUN(mipmap_unquantized_reductions);
     TEST_RUN(mipmap_level0_normal_unblurred);
     TEST_RUN(procedural_and_real_textures);

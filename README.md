@@ -14,7 +14,7 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 
 The four ports enable [Vertex Drop](OPTIMIZATIONS.md#render-time-mesh-compaction) by default for eligible CPU meshes. Use `--no-compact-meshes` to retain original positions or `--compact-meshes` to enable it explicitly. Neither flag applies to upstream `v4`.
 
-See the [five-way numerical precision audit](PRECISION.md) (한국어) for film accumulation, rendering math, output formats and reproducibility limits.
+See the [precision fixes, validation and five-way numerical audit](PRECISION.md) (한국어) for film accumulation, rendering math, output formats and reproducibility limits.
 
 ## Quick Build & Test
 

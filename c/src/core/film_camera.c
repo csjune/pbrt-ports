@@ -677,9 +677,16 @@ bool pbrt_film_init(PbrtFilm *film, const PbrtFilmConfig *cfg, const PbrtFilter 
             return false;
         }
     } else if (film->kind == PBRT_FILM_SPECTRAL) {
-        film->lambda_min = (cfg->lambda_min > 0.0f) ? cfg->lambda_min : PBRT_LAMBDA_MIN;
-        film->lambda_max = (cfg->lambda_max > film->lambda_min) ? cfg->lambda_max : PBRT_LAMBDA_MAX;
-        film->n_buckets = (cfg->n_buckets > 0) ? cfg->n_buckets : 16;
+        film->lambda_min = cfg->lambda_min;
+        film->lambda_max = cfg->lambda_max;
+        film->n_buckets = cfg->n_buckets;
+        if (!(film->lambda_min >= PBRT_LAMBDA_MIN && film->lambda_max <= PBRT_LAMBDA_MAX &&
+              film->lambda_min < film->lambda_max) || film->n_buckets <= 0 ||
+            film->n_buckets > (film->lambda_max - film->lambda_min) * 1000.0f ||
+            npix > (usize)-1 / sizeof(_Atomic u64) / (usize)film->n_buckets) {
+            pbrt_filter_destroy(&film->filter);
+            return false;
+        }
         usize nb = npix * (usize)film->n_buckets;
         film->spec_pixels = (PbrtSpectralPixel *)sys_alloc_zero(npix * sizeof(PbrtSpectralPixel));
         film->bucket_sums = (_Atomic u64 *)sys_alloc_zero(nb * sizeof(_Atomic u64));
@@ -736,25 +743,16 @@ SampledWavelengths pbrt_film_sample_wavelengths(const PbrtFilm *film, f32 u) {
 }
 
 PBRT_INLINE i32 spectral_lambda_to_bucket(const PbrtFilm *film, f32 lambda) {
-    f32 t = (lambda - film->lambda_min) / (film->lambda_max - film->lambda_min);
-    return i32_clamp((i32)c_floorf(t * (f32)film->n_buckets), 0, film->n_buckets - 1);
+    f32 b = (f32)film->n_buckets * (lambda - film->lambda_min) /
+            (film->lambda_max - film->lambda_min);
+    return i32_clamp((i32)b, 0, film->n_buckets - 1);
 }
 
-PBRT_INLINE void variance_add(PbrtVarianceEst *ve, f64 x) {
-    ve->count += 1;
-    f64 delta = x - ve->mean;
-    ve->mean += delta / (f64)ve->count;
-    f64 delta2 = x - ve->mean;
-    ve->s += delta * delta2;
-}
-
-PBRT_INLINE f32 variance_get(const PbrtVarianceEst *ve) {
-    return (ve->count > 1) ? (f32)(ve->s / (f64)(ve->count - 1)) : 0.0f;
-}
-
-PBRT_INLINE f32 variance_get_relative(const PbrtVarianceEst *ve) {
-    if (ve->count <= 1 || ve->mean == 0.0) return 0.0f;
-    return (f32)((ve->s / (f64)(ve->count - 1)) / (ve->mean * ve->mean));
+PBRT_INLINE void variance_add(PbrtVarianceEst *ve, f32 x) {
+    ++ve->count;
+    f32 delta = x - ve->mean;
+    ve->mean += delta / (f32)ve->count;
+    ve->s += delta * (x - ve->mean);
 }
 
 void pbrt_film_add_sample(PbrtFilm *film, Point2i p_film, SampledSpectrum L,
@@ -785,9 +783,9 @@ void pbrt_film_add_sample(PbrtFilm *film, Point2i p_film, SampledSpectrum L,
         sys_spin_lock(&px->lock);
         if (vs && vs->set) {
             px->gbuffer_weight_sum += (f64)weight;
-            variance_add(&px->variance[0], (f64)rgb.x);
-            variance_add(&px->variance[1], (f64)rgb.y);
-            variance_add(&px->variance[2], (f64)rgb.z);
+            variance_add(&px->variance[0], rgb.x);
+            variance_add(&px->variance[1], rgb.y);
+            variance_add(&px->variance[2], rgb.z);
 
             Vec3f gp, gn, gns, gdpdx, gdpdy;
             if (film->apply_inverse) {
@@ -1030,7 +1028,7 @@ static void mc_deinterleave_predict(const u8 *src, u8 *dst, usize n) {
 static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixel_bounds,
                                    Point2i full_res, PbrtColorSpaceId cs_id, bool write_half,
                                    f32 render_time_sec, i32 spp,
-                                   i32 n_ch, const char *const *ch_names, const f32 *const *planes) {
+                                   bool spectral, i32 n_ch, const char *const *ch_names, const f32 *const *planes) {
     /* OpenEXR requires channels sorted lexicographically by name */
     i32 *order = (i32 *)sys_alloc((usize)n_ch * sizeof(i32));
     if (!order) return false;
@@ -1099,6 +1097,10 @@ static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixe
     if (spp > 0)
         mc_push_attr(&ob, "samplesPerPixel", "int", &spp, 4);
 
+    if (spectral) {
+        mc_push_attr(&ob, "spectralLayoutVersion", "string", "1.0", 3);
+        mc_push_attr(&ob, "emissiveUnits", "string", "W.m^-2.sr^-1", 12);
+    }
     mc_push_u8(&ob, 0); /* End header */
 
     constexpr i32 LPB = 16;
@@ -1177,6 +1179,8 @@ static f32 clamp_fp16_if_needed(f32 v, bool fp16) {
     return v;
 }
 
+static bool write_rgb_image(const PbrtFilm *film, const char *path, f32 splat_scale, bool half);
+
 bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_scale) {
     if (!film || !path || film->width <= 0 || film->height <= 0) return false;
     usize npix = (usize)film->width * (usize)film->height;
@@ -1205,10 +1209,13 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
                 Vec3f rgb = pbrt_film_get_pixel_rgb(film, p, splat_scale);
                 const PbrtGBufferPixel *px = &film->gbuf_pixels[idx];
 
-                f32 inv_w = (px->weight_sum != 0.0) ? (f32)(1.0 / px->weight_sum) : 0.0f;
-                f32 inv_gw = (px->gbuffer_weight_sum != 0.0) ? (f32)(1.0 / px->gbuffer_weight_sum) : 0.0f;
-                Vec3f pt = v3_scale(px->p_sum, inv_gw);
-                Vec2f uv = v2_scale(px->uv_sum, inv_gw);
+                /* v4 casts sums to Float before division. Albedo includes the
+                 * background weight; position and derivatives do not. */
+                f32 w = (f32)px->weight_sum, gw = (f32)px->gbuffer_weight_sum;
+                if (w == 0.0f) w = 1.0f;
+                if (gw == 0.0f) gw = 1.0f;
+                Vec3f pt = vec3(px->p_sum.x / gw, px->p_sum.y / gw, px->p_sum.z / gw);
+                Vec2f uv = vec2(px->uv_sum.x / gw, px->uv_sum.y / gw);
                 Vec3f n = (v3_len_sq(px->n_sum) > 0.0f) ? v3_norm(px->n_sum) : vec3(0, 0, 0);
                 Vec3f ns = (v3_len_sq(px->ns_sum) > 0.0f) ? v3_norm(px->ns_sum) : vec3(0, 0, 0);
 
@@ -1216,21 +1223,21 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
                     clamp_fp16_if_needed(rgb.x, film->write_fp16),
                     clamp_fp16_if_needed(rgb.y, film->write_fp16),
                     clamp_fp16_if_needed(rgb.z, film->write_fp16),
-                    (f32)(px->albedo_sum[0] * inv_w),
-                    (f32)(px->albedo_sum[1] * inv_w),
-                    (f32)(px->albedo_sum[2] * inv_w),
+                    (f32)px->albedo_sum[0] / w,
+                    (f32)px->albedo_sum[1] / w,
+                    (f32)px->albedo_sum[2] / w,
                     pt.x, pt.y, pt.z,
-                    c_fabsf(px->dzdx_sum * inv_gw),
-                    c_fabsf(px->dzdy_sum * inv_gw),
+                    c_fabsf(px->dzdx_sum / gw),
+                    c_fabsf(px->dzdy_sum / gw),
                     n.x, n.y, n.z,
                     ns.x, ns.y, ns.z,
                     uv.x, uv.y,
-                    variance_get(&px->variance[0]),
-                    variance_get(&px->variance[1]),
-                    variance_get(&px->variance[2]),
-                    variance_get_relative(&px->variance[0]),
-                    variance_get_relative(&px->variance[1]),
-                    variance_get_relative(&px->variance[2])
+                    pbrt_variance(&px->variance[0]),
+                    pbrt_variance(&px->variance[1]),
+                    pbrt_variance(&px->variance[2]),
+                    pbrt_relative_variance(&px->variance[0]),
+                    pbrt_relative_variance(&px->variance[1]),
+                    pbrt_relative_variance(&px->variance[2])
                 };
                 for (i32 c = 0; c < 25; ++c)
                     slab[(usize)c * npix + idx] = vals[c];
@@ -1239,7 +1246,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
         bool ok = write_multichannel_exr(path, film->width, film->height, film->pixel_bounds,
                                          film->full_resolution, film->colorspace->id,
                                          film->write_fp16, film->render_time_sec, film->spp,
-                                         25, gbuf_names, planes);
+                                         false, 25, gbuf_names, planes);
         sys_free(slab);
         return ok;
     }
@@ -1265,6 +1272,10 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
             /* OpenEXR spectral convention: '.' in number -> ',' */
             for (char *p = dst + 3; *p; ++p)
                 if (*p == '.') *p = ',';
+            if (b && strcmp(dst, names[2 + b]) == 0) {
+                sys_free(slab); sys_free(names); sys_free(name_buf); sys_free(planes);
+                return false;
+            }
             names[3 + b] = dst;
         }
         for (i32 c = 0; c < n_ch; ++c) planes[c] = slab + (usize)c * npix;
@@ -1296,15 +1307,25 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
         bool ok = write_multichannel_exr(path, film->width, film->height, film->pixel_bounds,
                                          film->full_resolution, film->colorspace->id,
                                          film->write_fp16, film->render_time_sec, film->spp,
-                                         n_ch, names, planes);
+                                         true, n_ch, names, planes);
         sys_free(slab); sys_free(names); sys_free(name_buf); sys_free(planes);
         return ok;
     }
 
+    return write_rgb_image(film, path, splat_scale, film->write_fp16);
+}
+
+bool pbrt_film_write_float_rgb(const PbrtFilm *film, const char *path, f32 splat_scale) {
+    return film && path && film->width > 0 && film->height > 0 &&
+           write_rgb_image(film, path, splat_scale, false);
+}
+
+static bool write_rgb_image(const PbrtFilm *film, const char *path, f32 splat_scale, bool half) {
+    usize npix = (usize)film->width * (usize)film->height;
     /* Standard RGB image output (EXR / PNG / PFM / QOI) */
     f32 *pixels = (f32 *)sys_alloc(npix * 3 * sizeof(f32));
     if (!pixels) return false;
-    bool clamp_half = ends_with_ci(path, ".exr") && film->write_fp16;
+    bool clamp_half = ends_with_ci(path, ".exr") && half;
     for (i32 y = 0; y < film->height; ++y) {
         for (i32 x = 0; x < film->width; ++x) {
             Point2i p = pt2i(film->pixel_bounds.pmin.x + x, film->pixel_bounds.pmin.y + y);
@@ -1320,7 +1341,7 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
         .width = film->width,
         .height = film->height,
         .n_channels = 3,
-        .fmt = film->write_fp16 ? CIMG_FMT_HALF : CIMG_FMT_FLOAT,
+        .fmt = half ? CIMG_FMT_HALF : CIMG_FMT_FLOAT,
         .colorspace = (CImgColorSpace)film->colorspace->id,
         .has_alpha = false,
         .alpha_linear = false,
@@ -1337,8 +1358,11 @@ bool pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_sca
     };
 
     bool ok;
-    if (ends_with_ci(path, ".exr"))      ok = c_exr_write(path, &img, film->write_fp16);
-    else if (ends_with_ci(path, ".png")) ok = c_png_write(path, &img);
+    if (ends_with_ci(path, ".exr")) {
+        const RGBColorSpace *cs = film->colorspace;
+        f32 xy[8] = { cs->r.x, cs->r.y, cs->g.x, cs->g.y, cs->b.x, cs->b.y, cs->w.x, cs->w.y };
+        ok = c_exr_write_chromaticities(path, &img, half, xy);
+    } else if (ends_with_ci(path, ".png")) ok = c_png_write(path, &img);
     else if (ends_with_ci(path, ".pfm")) ok = c_pfm_write(path, &img);
     else if (ends_with_ci(path, ".qoi")) ok = c_qoi_write(path, &img);
     else                                 ok = c_image_write(path, &img);

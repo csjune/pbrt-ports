@@ -74,9 +74,19 @@ The C API still defaults to retaining positions. Set
 `PbrtSceneOptions.compact_meshes` only for render-only scenes: `tri_meshes[i]->p` can be null, so direct indexed mesh
 queries are no longer valid. Standalone BVH builds never free caller data.
 
+## Film precision
+
+The default EXR pixel type is HALF. Use `"bool savefp16" false` on the film
+for FLOAT. Weighted samples are formed in FP32 and added to FP64 camera,
+weight and atomic splat sums. GBuffer variance uses the same FP32 estimator
+as v4 (`RelativeVariance = Variance / Mean` when the mean is nonzero).
+SPPM reconstructs its own FLOAT RGB image, not a set of film channels;
+`Film "spectral"` is not supported with SPPM. Verify these CLI cases with
+`python3 ../tools/check_film_cli.py build/pbrt` from `c/`.
+
 ## Verification & Parity
 
-- **141 tests in 15 Zero-CRT suites** (all 22 app + test binaries verified `NeededLibraries: []`, 0 compiler warnings under both `-march=native` and portable `BUILD_NATIVE=0`).
+- **142 tests in 15 Zero-CRT suites** (`make test`).
 - **Repeatability:** on `kroken` (1500×1500, 1 spp, seed 0), the decoded RGB values matched across independent runs with 1, 8 and 16 threads. See [mesh and BVH ordering](../OPTIMIZATIONS.md#c-mesh-compaction).
 - **19-scene CPU comparison** at `90b7a5d`: the largest absolute shift in mean RGB versus `v4` was 0.213% (`pavilion-night`), with no non-finite pixels. See [full-frame results](../README.md#full-frame-image-differences) and [follow-up experiments](../OPTIMIZATIONS.md#follow-up-experiments). This is not a bound on individual pixel errors.
 - **8/8 `--wavefront` parity**: `bmw-m6`, `bunny-cloud`, `explosion`, `sssdragon`, `sanmiguel`, `bistro`, `pavilion-day`, and `zero-day` all match `pbrt-v4` within **`±0.13%`** (`0 NaN`, `0 Inf`).

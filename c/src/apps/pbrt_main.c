@@ -427,6 +427,15 @@ int c_main(int argc, char **argv) {
         return 0;
     }
 
+    bool sppm = scene.integrator.kind == PBRT_INTEGRATOR_SPPM &&
+                !scene.use_wavefront && !opts.use_wavefront;
+    if (sppm && scene.film.kind == PBRT_FILM_SPECTRAL) {
+        c_eprintf("pbrt: SPPM does not support spectral film\n");
+        pbrt_scene_destroy(&scene);
+        sys_parallel_cleanup();
+        return 1;
+    }
+
     PbrtRenderStats stats;
     f64 t_render_start = sys_time_sec();
     dispatch_integrator(&scene, &opts, &stats);
@@ -441,7 +450,8 @@ int c_main(int argc, char **argv) {
     scene.film.spp = eff_spp;
 
     f64 t_write_start = sys_time_sec();
-    bool wrote = pbrt_film_write_image(&scene.film, out_path, stats.splat_scale);
+    bool wrote = sppm ? pbrt_film_write_float_rgb(&scene.film, out_path, stats.splat_scale)
+                      : pbrt_film_write_image(&scene.film, out_path, stats.splat_scale);
     f64 t_write_elapsed = sys_time_sec() - t_write_start;
 
     if (!wrote) {

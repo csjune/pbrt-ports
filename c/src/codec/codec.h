@@ -86,6 +86,9 @@ bool c_tga_read_mem(const u8 *data, usize len, CImgEncoding enc, CImage *out);
 bool c_hdr_read_mem(const u8 *data, usize len, CImage *out);
 bool c_exr_read_mem(const u8 *data, usize len, CImage *out);
 bool c_exr_write(const char *path, const CImage *img, bool write_half);
+// Optional R,G,B,white xy pairs from the actual output color space.
+bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_half,
+                                const f32 xy[8]);
 
 // ============================================================================
 // 3. Ptex Texture Reader & Filter (kroken)

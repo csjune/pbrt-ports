@@ -610,6 +610,11 @@ static void test_film_rgb_splat_sensor_io(void) {
     pbrt_film_destroy(&f32k);
 
     /* GBufferFilm & SpectralFilm multi-channel EXR write/read check */
+    // For samples 1 and 3, variance / mean is 1 (not variance / mean^2).
+    PbrtVarianceEst ve = { .count = 2, .mean = 2.0f, .s = 2.0f };
+    EXPECT_TRUE(pbrt_variance(&ve) == 2.0f && pbrt_relative_variance(&ve) == 1.0f);
+    ve.mean = 0.0f;
+    EXPECT_TRUE(pbrt_relative_variance(&ve) == 0.0f);
     PbrtFilmConfig gcfg = pbrt_film_config_default(8, 8);
     gcfg.kind = PBRT_FILM_GBUFFER;
     PbrtFilm gfilm;
@@ -641,6 +646,17 @@ static void test_film_rgb_splat_sensor_io(void) {
     EXPECT_EQ_I64(rs.width, 8);
     c_image_free(&rs);
     pbrt_film_destroy(&sfilm);
+
+    // Multiplying after division would round down to bucket 6 instead of 7.
+    scfg.n_buckets = 9;
+    EXPECT_TRUE(pbrt_film_init(&sfilm, &scfg, &gauss));
+    sw_u.lambda = spec_splat(725.5555419921875f);
+    pbrt_film_add_sample(&sfilm, pt2i(0, 0), spec_splat(1.0f), &sw_u, nullptr, 1.0f);
+    EXPECT_TRUE(u64_to_f64(sfilm.bucket_weights[7]) == 4.0);
+    EXPECT_TRUE(u64_to_f64(sfilm.bucket_weights[6]) == 0.0);
+    pbrt_film_destroy(&sfilm);
+    scfg.n_buckets = 0;
+    EXPECT_TRUE(!pbrt_film_init(&sfilm, &scfg, &gauss));
 
     pbrt_filter_destroy(&gauss);
 }

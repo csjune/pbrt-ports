@@ -2312,6 +2312,11 @@ static bool eb_push_attr(ExrOutBuf *b, const char *name, const char *type, const
 }
 
 bool c_exr_write(const char *path, const CImage *img, bool write_half) {
+    return c_exr_write_chromaticities(path, img, write_half, nullptr);
+}
+
+bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_half,
+                                const f32 xy[8]) {
     if (!path || !img || img->width <= 0 || img->height <= 0 || img->n_channels <= 0)
         return false;
     if (!img->pixels_f32 && !img->pixels_u8)
@@ -2398,8 +2403,8 @@ bool c_exr_write(const char *path, const CImage *img, bool write_half) {
 
     if (img->colorspace != CIMG_CS_SRGB) {
         f32 chr[8];
-        exr_get_cs_chromaticities(img->colorspace, chr);
-        eb_push_attr(&ob, "chromaticities", "chromaticities", chr, 32);
+        if (!xy) exr_get_cs_chromaticities(img->colorspace, chr);
+        eb_push_attr(&ob, "chromaticities", "chromaticities", xy ? xy : chr, 32);
     }
     if (img->render_time_sec > 0.0f)
         eb_push_attr(&ob, "renderTimeSeconds", "float", &img->render_time_sec, 4);

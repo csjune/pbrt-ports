@@ -163,9 +163,17 @@ typedef struct PbrtRGBPixel {
 
 typedef struct PbrtVarianceEst {
     i64 count;
-    f64 mean;
-    f64 s;
+    f32 mean;
+    f32 s;
 } PbrtVarianceEst;
+
+PBRT_INLINE f32 pbrt_variance(const PbrtVarianceEst *ve) {
+    return ve->count > 1 ? ve->s / (f32)(ve->count - 1) : 0.0f;
+}
+
+PBRT_INLINE f32 pbrt_relative_variance(const PbrtVarianceEst *ve) {
+    return ve->mean != 0.0f ? pbrt_variance(ve) / ve->mean : 0.0f;
+}
 
 typedef struct PbrtGBufferPixel {
     SysSpinlock     lock;
@@ -240,6 +248,8 @@ void               pbrt_film_add_splat(PbrtFilm *film, Vec2f p_film, SampledSpec
 Vec3f              pbrt_film_get_pixel_rgb(const PbrtFilm *film, Point2i p, f32 splat_scale);
 Vec3f              pbrt_film_to_output_rgb(const PbrtFilm *film, SampledSpectrum L,
                                            const SampledWavelengths *swl);
+/* SPPM outputs the reconstructed RGB image, not the film's named channels. */
+bool               pbrt_film_write_float_rgb(const PbrtFilm *film, const char *path, f32 splat_scale);
 bool               pbrt_film_write_image(const PbrtFilm *film, const char *path, f32 splat_scale);
 
 /* ============================================================================

@@ -1,167 +1,167 @@
-# CPU 네 포트의 v4 비교 — 수정과 재검증
+# v4 Parity Across the Four CPU Ports — Fixes and Revalidation
 
-[수정 전 감사](V4_PARITY_AUDIT.md) `00d8d81` → 수정판 `ce90100`. 기준은 [v4 `5345b61`](https://github.com/csjune/pbrt-v4/tree/5345b6198f5a96432e00ef7a10296702a18725b5/src/pbrt)의 기본 FP32 CPU 렌더러다. 원본은 수정하지 않았다. 이 문서는 **비PGO 정확도 실험**이며 공식 19장면의 성능 측정이나 새 순위가 아니다.
+[Pre-fix audit](V4_PARITY_AUDIT.md) `00d8d81` → fixed revision `ce90100`. Baseline is the default FP32 CPU renderer of [v4 `5345b61`](https://github.com/csjune/pbrt-v4/tree/5345b6198f5a96432e00ef7a10296702a18725b5/src/pbrt). Upstream was not modified. This document reports a **non-PGO accuracy experiment**, not an official 19-scene performance run or new ranking.
 
-**[후속 실험 `fa67789` — 전체 해상도 야간 반복, 4시드 밝기, 파장 경계, 코팅과 표면하 산란](V4_PARITY_FOLLOWUP.md)**. 이 문서의 표와 남은 과제는 `ce90100` 기준이다.
+**[Follow-up experiment `fa67789` — full-resolution night repeatability, 4-seed brightness, wavelength boundaries, coated materials, and subsurface scattering](V4_PARITY_FOLLOWUP.md)**. Tables and remaining items in this document reflect `ce90100`.
 
-**결론:** 원본이 설정 변경에 반응하는지 여부는 시험한 87쌍에서 네 포트가 모두 일치했다. 반면 원본과 출력 RGB 전체가 같은 입력은 포트당 157개 중 2개다. 옵션 누락, 알고리즘 차이, 부동소수점 반올림, 반복 재현성은 별도로 판정한다.
+**Summary:** All four ports matched upstream on whether configuration changes affected output across all 87 tested pairs. Conversely, only 2 of 157 inputs per port matched upstream across all RGB bytes. Missing options, algorithmic differences, floating-point rounding, and repeatability are evaluated separately.
 
-- [설정과 이미지](#images) · [감사 번호별 조치](#fixes) · [경계와 수치](#numeric)
-- [다중 시드 수렴](#convergence) · [SPPM](#sppm) · [파빌리온 반복성](#repeat) · [남은 차이](#remaining) · [회귀 검사](#tests)
+- [Config and Images](#images) · [Actions by Audit ID](#fixes) · [Boundaries and Numerics](#numeric)
+- [Multi-Seed Convergence](#convergence) · [SPPM](#sppm) · [Pavilion Repeatability](#repeat) · [Remaining Differences](#remaining) · [Regression Checks](#tests)
 
 <a id="images"></a>
-## 1. 설정 반영과 픽셀 일치는 다르다
+## 1. Config Propagation vs. Pixel Parity
 
-Linux x86-64, 24×16, 한 스레드, `savefp16=false`. 감사 입력 157개(입력 내용·시드 기준 고유 156개, 중복 기준 1개 포함)의 장면 파일 및 원본·구판 RGB 해시를 대조했다. 원본 기준 이미지와 네 수정판을 다시 디코딩한 **785장, 904,320개 채널값 모두 유한**했다. 기본 저장 형식을 바꾸지 않고 비교용 EXR만 FLOAT로 지정했다.
+Linux x86-64, 24×16, single thread, `savefp16=false`. Scene files and upstream/prior RGB hashes were verified across 157 audit inputs (156 unique by input content and seed, including 1 reused reference). All **785 re-decoded images (904,320 channel values)** across the upstream reference and four fixed ports were finite. The default output format was left unchanged; only the comparison EXRs were forced to FLOAT.
 
-| 포트 | 반응 불일치 / 87쌍 (전 → 후) | 변경 픽셀 수 일치 / 87쌍 (전 → 후) | RGB 비트 일치 / 157장 (후) | 평균 RGB MAE (전 → 후) | MAE 감소 / 증가 / 동일 |
+| Port | Response mismatch / 87 pairs (before → after) | Changed-pixel-count match / 87 pairs (before → after) | Bit-exact RGB / 157 images (after) | Mean RGB MAE (before → after) | MAE decreased / increased / unchanged |
 |---|---:|---:|---:|---:|---:|
 | v4o | 0 → 0 | 72 → 70 | 2 | 0.00645323 → 0.00644284 | 116 / 34 / 7 |
 | C# | 0 → 0 | 67 → 68 | 2 | 0.01021288 → 0.01033608 | 62 / 88 / 7 |
 | C | 13 → 0 | 65 → 75 | 2 | 0.01669339 → 0.00451092 | 128 / 27 / 2 |
 | LL | 58 → 0 | 24 → 74 | 2 | 0.03546436 → 0.00633612 | 99 / 47 / 11 |
 
-- **반응**은 같은 포트에서 설정 A와 B를 비교해 RGB가 달라진 픽셀이 0개인지 1개 이상인지 보는 검사다. 원본은 32쌍이 불변, 55쌍이 변화다. **변경 픽셀 수**가 같더라도 위치·RGB 값까지 같다는 뜻은 아니다.
-- **비트 일치**는 같은 설정의 원본과 포트 사이에서 디코딩한 RGB 바이트 전체를 비교한다. 일치한 두 입력은 절단면이 보이는 검정 대조군 `phicut`, `phiwide`다. EXR 헤더를 비교한 것이 아니다.
-- **MAE**는 각 입력에서 원본과 같은 시드의 선형 RGB 채널 절대차 평균을 구한 뒤 157개를 동일 가중한 값이다. 설정 변화에 민감한 소형 입력이 반복되어 있다. 특히 C#은 평균이 증가했고 v4o는 변경 픽셀 수가 일치하는 쌍이 감소했다. 모든 입력의 정확도가 향상됐다거나 실제 장면의 평균 오차라고 해석하지 않는다.
+- **Response** checks whether comparing configs A and B within the same port yields 0 vs. ≥1 pixels with changed RGB. Upstream has 32 unchanged pairs and 55 changed pairs. Matching the **changed-pixel count** does not imply identical pixel locations or RGB values.
+- **Bit-exact** compares all decoded RGB bytes between upstream and each port for the same config. The two matching inputs are the black clipped-view controls `phicut` and `phiwide`. EXR headers are not compared.
+- **MAE** averages the mean absolute linear-RGB channel difference against same-seed upstream equally across the 157 inputs. Small inputs sensitive to configuration changes are heavily represented. In particular, C#'s mean increased and v4o matched changed-pixel counts on fewer pairs. Do not interpret this as uniform accuracy improvement across every input or average error on real scenes.
 
 <a id="fixes"></a>
-## 2. 감사 번호별 조치
+## 2. Actions by Audit ID
 
-아래 ID는 [이미지 A](V4_PARITY_AUDIT.md#paired), [수치 B](V4_PARITY_AUDIT.md#numeric), [정적 후보 C](V4_PARITY_AUDIT.md#static)에 대응한다. 같은 코드가 여러 행에 속할 수 있다. ‘복원’은 명시된 경로와 검사에 한정된다.
+IDs below correspond to [paired images A](V4_PARITY_AUDIT.md#paired), [numeric checks B](V4_PARITY_AUDIT.md#numeric), and [static candidates C](V4_PARITY_AUDIT.md#static). The same code may appear in multiple rows. "Restored" applies only to the stated path and check.
 
-| ID | 포트 | 수정한 동작과 검사 범위 |
+| ID | Port | Changed Behavior and Test Scope |
 |---|---|---|
-| A01 · B01 | C | [스레드 초기화](../c/src/sys/thread.c)에서 FTZ·DAZ를 강제하지 않고 호출 환경을 상속한다. [형상 교차](../c/src/geo/shapes.c)는 완전한 구로 간주하는 각도 여유를 제거했다. 359.9997° 발광 구체 절단면이 원본처럼 검정이다. |
-| A02 | C·LL | [C Path](../c/src/integrators/path.c)와 [LL Path](../ll/lib/integrators/path.ll)에서 별도 BSSRDF 탐색을 제거했다. 네 시드에서 `scale` 변경으로 바뀐 픽셀은 0개이고 VolPath는 계속 반응한다. |
-| A03–05 · C11 | C·LL | [C](../c/src/core/bxdf.c)·[LL](../ll/lib/core/bxdf.ll) 코팅층 전역 시드와 `FastExp` 감쇠, LL의 두께·`g` 텍스처, `maxdepth`·`nsamples` 및 평가와 PDF의 난수 소비를 복원했다. 고정 샘플러 시드에서 전역 시드만 바꾸는 시험과 동일 두께 상수/텍스처 시험을 분리했다. |
-| A06–07 | C·LL | LL의 8단 텍스처·혼합 재질, C의 32단 혼합 재질 제한을 유효 그래프에 맞게 변경했다. 9·33단 이미지, 64단 혼합 재질과 잘못된 참조에 대한 보호를 구분한다. |
-| A08–10 | C·LL | Independent 기본 4 spp. LL은 [실제 격자와 난수화](../ll/lib/core/film_camera.ll)를 사용한다. Halton·Sobol·ZSobol·PaddedSobol 및 Stratified의 여러 해상도·시드·모드에서 직접 대조한 1,203,840개 반환값이 원본과 일치했다. |
-| A11–12 | LL | [장면 옵션](../ll/lib/scene/parser.ll)의 픽셀·파장 지터, 공용 카메라 차원 소비 및 [BDPT](../ll/lib/integrators/bdpt.ll)·MLT의 경로별 비정반사 이후 `regularize`를 반영했다. 기본 BDPT 변경 픽셀 수 0 → 269, MLT 0 → 384로 원본과 같다. 모든 `Option`을 구현했다는 의미는 아니다. |
-| A13 · C01 | C·LL | [C](../c/src/geo/lights.c)·[LL](../ll/lib/core/lights.ll)에 Exhaustive의 순차 가중 선택과 기하 법선 PMF를 적용했다. 삼각형 방향 PDF용 셰이딩 법선과 구분한다. 근접 광원의 **양수** 거리² 하한을 제거했다. 정확히 0인 특이점은 예외다. |
-| A14 · C02 · C08 | C·LL | 이미지 방출량을 순서대로 FP32 합산한다. LL은 분광 광량에서 Power 가중치를 만들고 개별 `0.0001` 하한을 없앴다. 검은 점광원 추가 시 4시드 각각 384 → 0픽셀. LL은 변위 후 메시의 삼각형별 광원 ID·면적·경계와 역방향 PMF를 연결한다. AliasTable은 두 포트 모두 FP64 합을 FP32로 반올림해 분모로 쓴다. |
-| B02 | 네 포트 | [C](../c/src/core/texture.c)의 4,096칸 초과 쌍선형 대체를 없애고 EWA에서만 연산 결합을 제한했다. [v4o](../v4o/src/pbrt/util/mipmap.cpp)·[C#](../cs/src/Pbrt/Util/MIPMap.cs)은 행별 탐색 축소·재배열 대신 원본 타원식과 텍셀별 가중합을 쓴다. [LL](../ll/lib/io/image.ll)은 기존 외부 FP32 함수를 검산했다. |
-| B03–04 | v4o·C# | [v4o](../v4o/src/pbrt/bssrdf.h)·[C#](../cs/src/Pbrt/Bssrdf.cs)의 근사 탐색 반경·역변환과 구체 FP64 빠른 교차를 원본의 직접 계산·FP32 구간 산술로 복원했다. C#은 항등 변환에서도 좌표의 오차 구간을 유지한다. |
-| B05 · C12 | 네 포트 | 헤어 I₀의 10개 항을 원본 순서로 합산한다. C·LL은 종방향 `FastExp`와 방위각 로지스틱의 일반 지수함수를 구분했다. LL의 분산 상한 등 추가 보정은 제거하고 원본 재질의 `beta_m`, `beta_n` 하한은 유지했다. |
-| B06 | C·LL | [C](../c/src/core/film_camera.c)·[LL](../ll/lib/core/film_camera.ll)은 필터 격자를 축당 4,096칸 또는 256²로 줄이지 않는다. 1,056×1,024와 4,128×64 격자를 각각 검산했다. 주소와 할당 크기 검사는 유지한다. |
-| B07 | C·LL | [SPPM](#sppm)의 셀 좌표 추가 검사 대신 원본의 해시 충돌 방문을 복원했다. C 카메라 표본·가우시안 표·반경 갱신 순서도 수정했다. |
-| C03–04 | C·LL | 잘린 구·원판도 원본처럼 전체 형상에서 면적 표본을 만들고 변환 전 면적을 사용한다. 역방향 PDF는 실제 교차를 검사한다. LL은 구의 원뿔 표본과 역방향 식을 구분하고 구·원판·원기둥의 방출 위치 오차를 형상·변환에서 전파한다. 모든 패치의 표본 분포를 검증한 것은 아니다. |
-| C05–06 | C·LL | LL BDPT 60·MLT 30 상한을 요청 깊이별 저장 공간으로 바꿨다. 두 포트에서 MLT 기본 표본 인덱스·부트스트랩 예산을 보존하고 표현 불가능한 표는 거부한다. 빈 경계는 산란 깊이와 분리했다. 66겹 유전체, 1,027겹 빈 경계, 1,048,578번째 표본을 검사했다. |
-| C07 | C·LL | [C](../c/src/geo/bvh.c)·[LL](../ll/lib/core/bssrdf.ll)은 64회 상한·후보 일괄 선택 대신 선분의 유효 교차 후보를 원본 순서로 처리한다. CPU VolPath의 별도 난수와 Wavefront의 선분 해시를 구분했다. 300층에서 16개 시드의 선택 위치와 1/300 확률을 확인했다. |
-| C09 | C·LL | C의 강제 1 ULP 이동과 첫 파장 투과율 조기 종료를 제거하고 `FastExp`를 적용했다. NanoVDB 이동은 `−log(1−u)/σ`로 나눈다. 별개로 `MakeNamedMedium`의 선언 시점 변환을 복원해 카메라 변환이 격자에 중복 적용되는 문제를 수정했다. |
-| C10 | LL | [원근 카메라 연결](../ll/lib/integrators/bdpt.ll)에 고정 `cosθ` 하한 대신 필터 모서리에서 구한 시야 원뿔과 필름 영역을 적용했다. 비대칭 화면을 검사했다. |
-| C13 | 네 포트 | 도체 Fresnel을 파장별 복소수 연산으로 복원했다. C 측정 BRDF에서 양수 분모를 키우는 보정을 없애고 v4의 야코비안 하한은 유지했다. |
-| C14 | 네 포트 | 위치·방향의 원래 비트와 순서가 있는 64비트 키 두 개를 사용한다. **재질 주소 자체는 재현하지 않는다.** [아래 예외](#remaining) 참조. |
-| C15 | v4o | [변위 법선](../v4o/src/pbrt/util/mesh.cpp)에서 원자적 병렬 합산 대신 면 순서를 복원했다. 공유 정점, 20,003개 삼각형, 1·2스레드에서 검사했다. C#이 동일한 문제를 보였다는 근거는 없다. |
-| C16–17 | LL·전체 | LL 본체에서 `nnan`, `nsz`, `contract`를 제거하고 [재도입 검사](../ll/tests/check_packages.py)를 추가했다. 명시적 FMA와 외부 라이브러리, C/C++ 컴파일러·JIT의 차이는 별도다. 네 빌드의 수학 라이브러리나 모든 반올림을 동일하게 만든 것은 아니다. |
+| A01 · B01 | C | [Thread initialization](../c/src/sys/thread.c) no longer forces FTZ/DAZ and inherits the caller environment. [Shape intersection](../c/src/geo/shapes.c) removes the angular tolerance that treated nearly closed spheres as full spheres. The cut opening of a 359.9997° emissive sphere is now black like upstream. |
+| A02 | C · LL | Removed the separate BSSRDF search from [C Path](../c/src/integrators/path.c) and [LL Path](../ll/lib/integrators/path.ll). Changing `scale` alters 0 pixels across four seeds, while VolPath continues to respond. |
+| A03–05 · C11 | C · LL | Restored the coated-layer global seed and `FastExp` attenuation in [C](../c/src/core/bxdf.c) and [LL](../ll/lib/core/bxdf.ll), plus LL's thickness/`g` textures, `maxdepth`/`nsamples`, and RNG consumption for evaluation and PDF. Separated tests that vary only the global seed under a fixed sampler seed from constant-vs-texture equal-thickness tests. |
+| A06–07 | C · LL | Updated LL's 8-level texture/mix-material limit and C's 32-level mix-material limit to accommodate valid graphs. Distinguishes 9- and 33-level images from 64-level mix materials and protection against invalid references. |
+| A08–10 | C · LL | Independent defaults to 4 spp. LL uses [actual strata and randomization](../ll/lib/core/film_camera.ll). Across multiple resolutions, seeds, and modes of Halton, Sobol, ZSobol, PaddedSobol, and Stratified, all 1,203,840 directly compared return values matched upstream. |
+| A11–12 | LL | Applied pixel/wavelength jitter from [scene options](../ll/lib/scene/parser.ll), shared camera dimension consumption, and per-path `regularize` after non-specular bounces in [BDPT](../ll/lib/integrators/bdpt.ll) and MLT. Changed-pixel counts match upstream: default BDPT 0 → 269, MLT 0 → 384. This does not imply all `Option` directives are implemented. |
+| A13 · C01 | C · LL | Implemented Exhaustive's sequential weighted selection and geometric-normal PMF in [C](../c/src/geo/lights.c) and [LL](../ll/lib/core/lights.ll), distinct from the shading normal used by triangle directional PDFs. Removed the **positive** squared-distance floor for nearby lights; exact zero singularity remains guarded. |
+| A14 · C02 · C08 | C · LL | Sums image emission sequentially in FP32. LL computes Power weights from spectral power and removes the per-light `0.0001` floor; adding a black point light changed 384 → 0 pixels across each of 4 seeds. LL wires per-triangle light ID, area, bounds, and reverse PMF for displaced meshes. AliasTable in both ports rounds the FP64 sum to FP32 as the denominator. |
+| B02 | All 4 | Removed the >4,096-texel bilinear fallback in [C](../c/src/core/texture.c) and restricted contraction only inside EWA. [v4o](../v4o/src/pbrt/util/mipmap.cpp) and [C#](../cs/src/Pbrt/Util/MIPMap.cs) use upstream's ellipse equation and per-texel weighted sum instead of row-wise search reduction/reordering. [LL](../ll/lib/io/image.ll) verified the existing external FP32 function. |
+| B03–04 | v4o · C# | Replaced approximate search radius/inversion and fast FP64 sphere intersection in [v4o](../v4o/src/pbrt/bssrdf.h) and [C#](../cs/src/Pbrt/Bssrdf.cs) with upstream direct evaluation and FP32 interval arithmetic. C# also retains coordinate error intervals under the identity transform. |
+| B05 · C12 | All 4 | Sums the 10 terms of hair I₀ in upstream order. C and LL distinguish longitudinal `FastExp` from standard `exp` in the azimuthal logistic function. Removed extra clamps such as LL's variance ceiling while retaining upstream material floors on `beta_m` and `beta_n`. |
+| B06 | C · LL | [C](../c/src/core/film_camera.c) and [LL](../ll/lib/core/film_camera.ll) no longer shrink filter tables to 4,096 entries per axis or 256². Verified 1,056×1,024 and 4,128×64 tables respectively. Address and allocation-size checks remain. |
+| B07 | C · LL | Replaced the extra cell-coordinate check in [SPPM](#sppm) with upstream hash-collision traversal. Also fixed C's camera sample, Gaussian table, and radius update order. |
+| C03–04 | C · LL | Partial spheres and disks sample area over the full shape and use pre-transform area like upstream; reverse PDF checks actual intersection. LL separates sphere cone sampling from its reverse formula and propagates emission position error across shapes and transforms for spheres, disks, and cylinders. Sample distributions for every patch type were not verified. |
+| C05–06 | C · LL | Replaced LL's BDPT 60 and MLT 30 caps with storage sized to the requested depth. Both ports preserve MLT's primary sample index and bootstrap budget, rejecting unrepresentable tables. Empty media boundaries are separated from scattering depth. Tested 66 dielectric layers, 1,027 empty boundaries, and sample index 1,048,578. |
+| C07 | C · LL | [C](../c/src/geo/bvh.c) and [LL](../ll/lib/core/bssrdf.ll) process valid segment intersections in upstream order instead of capping at 64 or batch-selecting candidates. Distinguishes CPU VolPath's separate RNG from Wavefront's segment hash. Confirmed hit locations and 1/300 probability across 16 seeds with 300 layers. |
+| C09 | C · LL | Removed C's forced 1-ULP step and early exit on the first-wavelength transmittance, and applied `FastExp`. NanoVDB step divides `−log(1−u)/σ`. Separately restored declaration-time transform on `MakeNamedMedium`, fixing duplicate camera transform application to grids. |
+| C10 | LL | Applied the view cone and film area derived from filter corners instead of a fixed `cosθ` floor in [perspective camera connection](../ll/lib/integrators/bdpt.ll). Tested asymmetric film planes. |
+| C13 | All 4 | Restored per-wavelength complex arithmetic for conductor Fresnel. Removed the positive-denominator boost in C's measured BRDF while retaining v4's Jacobian floor. |
+| C14 | All 4 | Uses original position/direction bits and two ordered 64-bit keys. **Does not reproduce material pointer addresses themselves.** See [exceptions below](#remaining). |
+| C15 | v4o | Restored face-order accumulation instead of parallel atomic summation for [displaced normals](../v4o/src/pbrt/util/mesh.cpp). Tested shared vertices, 20,003 triangles, and 1/2 threads. There is no evidence C# exhibited the same issue. |
+| C16–17 | LL · All | Removed `nnan`, `nsz`, and `contract` from LL core modules and added a [regression guard](../ll/tests/check_packages.py). Explicit FMA, external libraries, and C/C++ compiler/JIT differences are separate. Math libraries and every rounding step across the four builds were not unified. |
 
 <a id="numeric"></a>
-## 3. 함수와 수치 경계에서 확인한 것
+## 3. Function and Numeric Boundary Checks
 
-**EWA.** 256×256 FP32, `x=128` 열만 흰색, Repeat, `maxAnisotropy=128`. `st=(128.5,128.5)/256`, `dx=(d,d)/256`, `dy=(0,1)/256`. 19개 `d`의 직접 반환값을 비교했다. FMA 결합을 끈 원본은 별도 진단 조건이며 기본 원본 수치를 대체하지 않는다.
+**EWA.** 256×256 FP32, single white column at `x=128`, Repeat, `maxAnisotropy=128`. `st=(128.5,128.5)/256`, `dx=(d,d)/256`, `dy=(0,1)/256`. Compared direct return values across 19 values of `d`. Upstream with FMA contraction disabled is a separate diagnostic condition and does not replace default upstream values.
 
-| d | 기본 v4 | 결합을 끈 v4 | v4o·C#·C·LL 수정판 |
+| d | Default v4 | v4 (no contraction) | Fixed v4o · C# · C · LL |
 |---:|---:|---:|---:|
 | 40 | 0.024687104 | 0.024687104 | 0.024687104 |
 | 60 | 0.016479373 | 0.016479373 | 0.016479373 |
 | 64 | 0.015472172 | 0.015472172 | 0.015472172 |
 | 80 | 0.012357058 | 0.012358066 | 0.012358066 |
 
-기본 v4와의 불일치는 v4o 3→1, C# 7→1, C 13→1, LL 1→1개다. 결합을 끈 원본과는 모두 19/19 일치했다. `d=60`에서 C는 탐색 상한을 없앤 뒤에도 0.016477667이었다. 해당 함수의 곱·합 결합만 제한해 가중치 표의 인덱스가 달라지는 문제를 구분했다. [C 검사](../c/tests/test_tex_film.c) · [v4o 검사](../v4o/src/pbrt/util/image_test.cpp) · [C# 검사](../cs/tests/Pbrt.Tests/Util/MIPMapTests.cs).
+Mismatches vs. default v4: v4o 3→1, C# 7→1, C 13→1, LL 1→1. All four matched contraction-disabled upstream 19/19. At `d=60`, C returned 0.016477667 even after removing the search cap; restricting multiply-add contraction inside that function isolated the weight-table indexing shift. [C test](../c/tests/test_tex_film.c) · [v4o test](../v4o/src/pbrt/util/image_test.cpp) · [C# test](../cs/tests/Pbrt.Tests/Util/MIPMapTests.cs).
 
-| 독립 대조 | 결과 및 한계 |
+| Independent check | Result and limits |
 |---|---|
-| 구체 65,536개 광선 | v4o·C# 적중·거리 차이 0건. 재투영 Z는 v4o 0건, C# 3,292건(최대 1.1921×10⁻⁷). 결합을 끈 원본과 C#은 0건. |
-| BSSRDF 반경·역변환 | v4o·C# 각 65,535입력에서 해당 표의 직접 계산과 차이 0건. 서로 다른 플랫폼의 확산 테이블까지 비트 일치한다는 검사는 아니다. |
-| 헤어·도체 | I₀ 입력 65,536개, C·LL 헤어 BSDF·PDF 5조건. 도체 반사율은 결합을 끈 원본과 네 포트의 검산 함수가 65,536개 모두 일치했다. 기본 결합 조건에서는 차이가 남는다. |
-| Exhaustive·근접 광원 | C·LL에서 첫 64회 선택 순서와 65,536회 중 세 번째 광원 49,230회가 원본과 일치했다. 거리 10⁻⁷과 2×10⁻⁷의 같은 두 광원은 0.5:0.5 대신 0.8:0.2다. |
-| HDR 가중치 | 유한한 세 항의 합만 FP32에서 넘치는 시험은 원본·C·LL 모두 PMF가 세 항 전부 0이다. 이는 원본 경계 동작의 재현이지 정상화된 분포가 아니다. [환경맵 내부 CDF](PRECISION.md#cdf-boundary)와 별도다. |
-| C 가우시안 | 196,608개 커널 평가가 원본과 일치했다. 표를 통한 역변환 좌표·가중치에는 최대 약 2.15×10⁻⁶의 차이가 남았다. |
-| LL 연산 속성 | `nsz`·`nnan`만 제거하면 직전판과 157장 일치. `contract`도 제거하면 120장이 바뀌고 평균 MAE 0.00633401 → 0.00633612. 기준은 그때그때 오차가 작은 쪽이 아니라 명시한 연산 순서다. |
+| Sphere 65,536 rays | v4o and C# have 0 hit/distance mismatches. Reprojected Z mismatches: v4o 0, C# 3,292 (max 1.1921×10⁻⁷); C# matches contraction-disabled upstream with 0 mismatches. |
+| BSSRDF radius & inversion | v4o and C# each have 0 mismatches against direct evaluation of the same table across 65,535 inputs. Does not test bit-exact diffusion tables across platforms. |
+| Hair & conductor | 65,536 I₀ inputs; 5 C/LL hair BSDF/PDF conditions. Conductor reflectance in all four ports' checked routines matched contraction-disabled upstream across all 65,536 inputs. Differences remain under default contraction. |
+| Exhaustive & nearby lights | In C and LL, the first 64 selections and 49,230 third-light picks out of 65,536 matched upstream. Two identical lights at distances 10⁻⁷ and 2×10⁻⁷ select 0.8:0.2 instead of 0.5:0.5. |
+| HDR weights | When the sum of three finite terms overflows FP32, upstream, C, and LL all yield zero PMF across all three terms. This reproduces upstream boundary behavior rather than a normalized distribution. Separate from the [envmap internal CDF](PRECISION.md#cdf-boundary). |
+| C Gaussian | 196,608 kernel evaluations matched upstream. Table-based inverse coordinates and weights retain up to approx. 2.15×10⁻⁶ difference. |
+| LL math flags | Removing only `nsz` and `nnan` kept all 157 images identical to the previous build. Also removing `contract` changed 120 images, shifting mean MAE 0.00633401 → 0.00633612. The criterion is the specified operation order, not whichever build happens to score lower MAE. |
 
 <a id="convergence"></a>
-## 4. 다중 시드 수렴과 남은 밝기 차이
+## 4. Multi-Seed Convergence and Remaining Brightness Differences
 
-24×16, 시드 0–3. 각 장면의 시드별 이미지를 먼저 평균했다. 아래 MAE의 기준은 **원본 최고 표본 수의 4시드 평균 이미지**로, 물리적 참값이 아니다. 마지막 열의 Δ는 최고 표본 수에서 시드별 `(포트 평균 RGB / 원본 평균 RGB − 1) × 100`을 평균한 값이다. 혼합 재질의 원본은 프로세스별 해시가 달라진다. 일반 입력 8 → 128 → 1,024 spp, NanoVDB만 4 → 32 → 128 spp다.
+24×16, seeds 0–3. Per-seed images for each scene were averaged first. The MAE reference below is the **upstream 4-seed average at the highest spp**, not physical ground truth. Δ in the last column averages per-seed `(port mean RGB / upstream mean RGB − 1) × 100` at the highest spp. Upstream mixed materials vary by per-process hash. Standard inputs use 8 → 128 → 1,024 spp; NanoVDB uses 4 → 32 → 128 spp.
 
-| 입력 | C MAE (낮음 → 중간 → 높음) | LL MAE (낮음 → 중간 → 높음) | Δ C / LL |
+| Input | C MAE (low → mid → high) | LL MAE (low → mid → high) | Δ C / LL |
 |---|---|---|---:|
-| 코팅 은 | 0.0248008 → 0.0050494 → 0.0014080 | 0.0253741 → 0.0050591 → 0.0013645 | +0.02626% / −0.04034% |
-| 코팅 확산 | 0.0250215 → 0.0045680 → 0.0010463 | 0.0250944 → 0.0045251 → 0.0010240 | −0.01844% / −0.01096% |
+| Coated silver | 0.0248008 → 0.0050494 → 0.0014080 | 0.0253741 → 0.0050591 → 0.0013645 | +0.02626% / −0.04034% |
+| Coated diffuse | 0.0250215 → 0.0045680 → 0.0010463 | 0.0250944 → 0.0045251 → 0.0010240 | −0.01844% / −0.01096% |
 | Exhaustive Path | 0.0757499 → 0.0175542 → 0.0022632 | 0.0698951 → 0.0161623 → 0.0021340 | +0.03456% / +0.03056% |
 | Exhaustive VolPath | 0.0900899 → 0.0178957 → 0.0020033 | 0.0841268 → 0.0164822 → 0.0018029 | −0.01270% / +0.03659% |
-| 표면하 산란 VolPath | 0.0336056 → 0.0072409 → 0.0000004 | 0.0343115 → 0.0075050 → 0.0006848 | −0.00009% / +0.00987% |
-| 격자 매질 | 0.0691028 → 0.0193711 → 0.0051785 | 0.0671214 → 0.0191367 → 0.0052098 | −0.14923% / +0.02916% |
-| 균질 매질 | 0.0646554 → 0.0167736 → 0.0042474 | 0.0649627 → 0.0172002 → 0.0041087 | +0.09713% / −0.06330% |
+| Subsurface VolPath | 0.0336056 → 0.0072409 → 0.0000004 | 0.0343115 → 0.0075050 → 0.0006848 | −0.00009% / +0.00987% |
+| Grid medium | 0.0691028 → 0.0193711 → 0.0051785 | 0.0671214 → 0.0191367 → 0.0052098 | −0.14923% / +0.02916% |
+| Homogeneous medium | 0.0646554 → 0.0167736 → 0.0042474 | 0.0649627 → 0.0172002 → 0.0041087 | +0.09713% / −0.06330% |
 | NanoVDB | 0.0647727 → 0.0193957 → 0.0093854 | 0.0658555 → 0.0203675 → 0.0084473 | −0.08608% / −0.13212% |
-| 혼합 재질 | 0.0960257 → 0.0263180 → 0.0100999 | 0.1041565 → 0.0259346 → 0.0097046 | −0.15680% / −0.07125% |
+| Mix material | 0.0960257 → 0.0263180 → 0.0100999 | 0.1041565 → 0.0259346 → 0.0097046 | −0.15680% / −0.07125% |
 
-- 원본·C·LL은 각각 **22입력 × 3단계 × 4시드 = 264장**에 혼합 재질 반복 4장을 더해 268장씩 검사했다. 각 입력에서 위 MAE가 세 단계에 걸쳐 감소했다. 구·원판·원기둥 × Path·BDPT 6조건의 최고 spp Δ 절댓값은 C 최대 0.00044%, LL 최대 0.00501%였다. 작은 평균 차이는 픽셀 일치나 무편향의 증명이 아니다.
-- v4o·C#은 코팅 2입력의 24장과 혼합 재질 16장씩을 따로 검사했다. 1,024 spp 코팅 은의 Δ는 v4o +0.02019%, C# +0.05005%, 코팅 확산은 v4o +0.02671%, C# +0.03231%였다. 코팅의 MAE는 두 포트 모두 세 단계에서 감소했다. 157장 저표본 세트에서 증가한 C# MAE를 이 결과로 상쇄하지 않는다.
-- 카메라 선언 전후의 격자 배치 오류는 균질 매질 대조군에서 드러나지 않았다. [공통 검사](../tools/check_transport_cli.py)는 `LookAt` 전과 후에 매질을 선언하는 두 입력을 원본 평균 0.36192와 0.26721에 각각 대조한다.
+- Upstream, C, and LL each checked **22 inputs × 3 levels × 4 seeds = 264 images** plus 4 repeated mix-material images (268 each). MAE decreased across all three levels for every input above. Across the 6 sphere/disk/cylinder × Path/BDPT conditions, max |Δ| at highest spp was 0.00044% (C) and 0.00501% (LL). Small mean differences do not prove pixel parity or unbiasedness.
+- v4o and C# separately checked 24 coated images (2 inputs) and 16 mix-material images each. At 1,024 spp, coated silver Δ was v4o +0.02019%, C# +0.05005%; coated diffuse was v4o +0.02671%, C# +0.03231%. Coated MAE decreased across all three levels for both ports. This does not offset C#'s higher MAE on the 157-image low-spp set.
+- Grid placement errors before vs. after camera declaration did not show up in the homogeneous medium control. The [shared check](../tools/check_transport_cli.py) compares two inputs declaring the medium before and after `LookAt` against upstream means 0.36192 and 0.26721 respectively.
 
 <a id="sppm"></a>
-### SPPM: 충돌 시 누적 횟수와 덧셈 순서
+### SPPM: Collision Accumulation Count and Summation Order
 
-[C](../c/src/integrators/sppm.c)와 [LL](../ll/lib/integrators/sppm.ll)은 v4처럼 픽셀 수 기준 소수 개수의 버킷과 `Hash(Point3i)`를 사용한다. 같은 가시점이 충돌한 버킷에 여러 번 있으면 개별 기여를 여러 번 더한다. 새 셀 일치 검사를 넣지 않는다. 단, 병렬 광자 추적 후 **광자 번호 순서의 개별 FP32 덧셈**은 유지한다. 원본의 임의 스레드 도착 순서를 재현하는 것은 아니다.
+[C](../c/src/integrators/sppm.c) and [LL](../ll/lib/integrators/sppm.ll) use prime-sized hash buckets based on pixel count and `Hash(Point3i)`, matching v4. When the same visible point appears multiple times in a colliding bucket, each contribution is added multiple times; no new cell-match guard is inserted. However, after parallel photon tracing, **per-photon FP32 summation in photon-index order** is retained rather than reproducing upstream's arbitrary thread arrival order.
 
-| 크기 · 반복 · 반경 | 원본 평균 RGB | C 상대차 | LL 상대차 |
+| Size · iterations · radius | Upstream mean RGB | C rel. diff | LL rel. diff |
 |---|---:|---:|---:|
 | 24×16 · 64 · 1 | 0.333323345 | −0.00114% | +0.00391% |
 | 8×5 · 16 · 0.04 | 0.325596299 | −0.00006% | −0.00013% |
 | 2×2 · 16 · 1 | 0.456888941 | −0.18987% | −0.20581% |
 | 3×2 · 16 · 1 | 0.380882019 | +0.53436% | +0.51130% |
 
-8조건 × 4시드에서 **평균 RGB의 4시드 평균끼리의 비율**을 계산했다. 저장된 입력을 재확인하면 24×16은 패스당 1,536광자, 8×5는 2,048광자, 2×2와 3×2는 각각 **1,024광자**다. [재현 설정](../tools/check_path_parity.py) 참조. 8×5 시드 3의 7번째 패스에서 C의 가우시안 표 차이로 격자 X축 크기가 228 대신 227이 됐고 1,502번 광자가 같은 가시점에 3회 반영됐다. 수정 후 원본과 같은 228칸, 17번 버킷 1회였다. 극소 해상도에서 남은 차이는 별도 문제다. [회귀 검사](../tools/check_sppm.py).
+Across 8 conditions × 4 seeds, ratios compare the **4-seed averages of mean RGB**. Rechecking the saved inputs shows 1,536 photons/pass at 24×16, 2,048 at 8×5, and **1,024** each at 2×2 and 3×2. See [reproduction config](../tools/check_path_parity.py). On pass 7 of 8×5 seed 3, C's Gaussian table difference shrank grid X size from 228 to 227, applying photon 1,502 three times to the same visible point. After the fix, it matched upstream's 228 cells and 1 hit in bucket 17. Remaining differences at tiny resolutions are separate. [Regression check](../tools/check_sppm.py).
 
 <a id="repeat"></a>
-## 5. 파빌리온: 두 가지 서로 다른 반복성 문제
+## 5. Pavilion: Two Distinct Repeatability Issues
 
-**예전 LL의 동일 6스레드 실행 간 차이.** `ce25e57` 시점에 보존한 전체 크기 BDPT 진단에서는 카메라 RGBW가 같았다. 광원 기여분의 원자 덧셈은 실행당 12,591,360건으로, (픽셀·채널·피연산자 비트)를 정렬하면 두 실행이 같았다. 실제 순서로 FP32 재합산하면 각 실행의 광원 버퍼가 그대로 재현됐지만 서로 470픽셀이 달랐다. 두 순서를 FP64로 재합산해 FP32로 반올림하면 차이가 사라졌다. [기존 필름 복원과 당시 전체 크기 검증](PRECISION.md#validation)의 근거다. HALF 출력으로 감춘 문제가 아니다. 원자적 FP64 합도 덧셈 순서를 보장하지는 않는다.
+**Prior LL run-to-run drift at 6 threads.** In the preserved full-resolution BDPT diagnostic at `ce25e57`, camera RGBW matched. Atomic additions of light contributions totaled 12,591,360 per run; sorting by `(pixel, channel, operand bits)` matched across runs. Re-summing in actual arrival order in FP32 reproduced each run's light buffer verbatim, yet the two runs differed on 470 pixels. Re-summing both orders in FP64 and rounding to FP32 eliminated the difference—the basis for the [film fix and full-resolution validation](PRECISION.md#validation). This was not hidden by HALF output; atomic FP64 adds also do not guarantee addition order.
 
-**이번 LL의 스레드 수 변경 시 차이.** `1987c98` 비PGO에서 160×85, 16 spp, 시드 0, FP32 EXR로 검사했다. 같은 6스레드의 야간 7회는 같았지만 1스레드와 비교하면 밤 `(143,28)` 최대 9.5442×10⁻⁶, 낮 `(137,43)` 최대 0.00261217로 각각 한 픽셀이 달랐다. 이번에는 야간 해당 픽셀의 광원 RGB 합이 네 조건에서 같고 **카메라 RGB 합이 달랐다**.
+**Current LL thread-count sensitivity.** Tested non-PGO `1987c98` at 160×85, 16 spp, seed 0, FP32 EXR. Seven 6-thread night runs matched each other, but vs. 1 thread, one pixel differed in night (`(143,28)`, max 9.5442×10⁻⁶) and one in day (`(137,43)`, max 0.00261217). This time the night pixel's light RGB sum matched across all four conditions, while its **camera RGB sum differed**.
 
-| 진단 조건 | 렌더 스레드 | 대형 BVH 상위 분할 | 야간 RGB 해시 앞 14자리 |
+| Diagnostic condition | Render threads | Top-level split for large BVH | Night RGB hash (first 14 hex chars) |
 |---|---:|---|---|
-| 기존 | 1 | 재귀 | `9d365aae438345` |
-| 기존 | 6 | 블록 분할 | `c27a1217ecf022` |
-| 분할 방식만 교환 | 1 | 블록 분할 | `c27a1217ecf022` |
-| 분할 방식만 교환 | 6 | 재귀 | `9d365aae438345` |
+| Baseline | 1 | Recursive | `9d365aae438345` |
+| Baseline | 6 | Block split | `c27a1217ecf022` |
+| Swap split strategy only | 1 | Block split | `c27a1217ecf022` |
+| Swap split strategy only | 6 | Recursive | `9d365aae438345` |
 
-같은 교차 실험에서 낮의 두 해시도 서로 바뀌었다. [LL BVH](../ll/lib/core/bvh.ll)는 이제 32,768개 이상에서 워커 수와 관계없이 같은 상위 분할과 64개 목표 서브트리 기준을 쓴다. 실행만 워커에 분배한다. [65,536개 겹친 삼각형 검사](../ll/tests/test_core.ll)는 같은 광선에 선택한 실제 삼각형 ID가 1·2스레드에서 같은지 확인한다. 수정 전 이 검사만 실패했고 수정 후 통과했다. 실장면의 어떤 면이 갈렸는지까지 식별한 실험은 아니다.
+The same crossover swapped the two day hashes as well. [LL BVH](../ll/lib/core/bvh.ll) now uses the same top-level split and 64-subtree target regardless of worker count when primitive count ≥ 32,768, distributing only execution across workers. The [65,536-overlapping-triangle test](../ll/tests/test_core.ll) verifies that 1 and 2 threads pick the same triangle ID for the same ray; only this test failed before the fix and passed afterward. The exact triangle that diverged in the real scene was not identified.
 
-최종판의 입력은 `pavilion-day`(기본 VolPath), `pavilion-night`(BDPT)의 해상도를 160×85로 줄이고 **두 장면 모두** 16 spp·시드 0을 적용했다. 이웃 장면 폴더의 텍스처·PLY 상대 참조가 빠진 예비 시도는 제외했다. 한 스레드 기준의 원본 대비 결과는 다음과 같다.
+Final inputs scaled `pavilion-day` (default VolPath) and `pavilion-night` (BDPT) to 160×85 with **16 spp and seed 0 on both scenes**. Preliminary attempts missing relative texture/PLY references in sibling scene directories were excluded. Single-thread results vs. upstream:
 
-| 포트 | 낮 평균 RGB 차이 | 낮 MAE | 밤 평균 RGB 차이 | 밤 MAE |
+| Port | Day mean RGB diff | Day MAE | Night mean RGB diff | Night MAE |
 |---|---:|---:|---:|---:|
 | v4o | −0.16548% | 0.020488 | −0.57685% | 0.008286 |
 | C# | −0.02677% | 0.020443 | +2.07429% | 0.010511 |
 | C | −0.27498% | 0.016500 | +0.79011% | 0.008337 |
 | LL | −0.13050% | 0.016516 | +2.57597% | 0.007955 |
 
-- LL의 밤은 1스레드 3회, 2·3·4스레드 각 1회, 6스레드 7회(13장), 낮은 1·2·3·4스레드 각 1회, 6스레드 2회(6장). **각 장면 안에서 모든 RGB 바이트가 일치**했다. C도 장면마다 1스레드 1회·6스레드 2회가 일치했다. 원본·v4o·C#은 이 장면에서 각 1회 대조했다.
-- 밤의 LL +2.57597%는 같은 시드의 **원본 대비 차이**다. 동일 포트의 반복 차이가 아니며, 단일 저표본 실험으로 편향이나 원인을 확정할 수 없다. 이번 수정판의 1600×850 결과도 아니다.
+- LL night ran 1 thread ×3, 2/3/4 threads ×1 each, and 6 threads ×7 (13 images); LL day ran 1/2/3/4 threads ×1 each and 6 threads ×2 (6 images). **All RGB bytes matched within each scene.** C likewise matched across 1 thread ×1 and 6 threads ×2 per scene. Upstream, v4o, and C# were each compared once per scene.
+- LL's +2.57597% on night is the **difference vs. upstream** at the same seed—not within-port repeatability drift—and a single low-spp run cannot establish bias or root cause. It is also not a 1600×850 result for this revision.
 
 <a id="remaining"></a>
-## 6. 남은 차이와 검증 순서
+## 6. Remaining Differences and Next Verification Steps
 
-1. **실장면 오차:** 야간 BDPT의 밝기와 C# 저표본 MAE는 축소판 다중 시드·고표본 대조와 기여 전략별 검사가 필요하다. 평균 RGB, 같은 시드 MAE, 고표본 기준 MAE를 섞지 않는다. SPPM 3×2, 매질과 혼합 재질에도 잔차가 남았다.
-2. **재현성을 위한 차이:** 원본 혼합 재질은 객체 주소를 포함해 8 spp·시드 0·다른 프로세스 5회에서 5개 해시였다. 각 포트는 안정적인 식별자로 1개였다. 같은 키를 넣은 해시 수열 검사는 키 자체가 주소와 같다는 증명이 아니다. SPPM도 광자 도착 순서 대신 고정 순서로 합한다.
-3. **유한성·지원 범위:** 점광원과 평가점이 정확히 겹쳐 원본 중요도가 NaN인 경우의 보호, 잘못된 그래프·할당 불가 크기의 거부는 유지한다. 잘린 형상의 원본 표본과 역방향 PDF 불일치를 임의로 보정하지 않는다. 패치 광원, 모든 텍스처 형식·장면 옵션, 비정상 입력 전체에 대한 동일성은 확인하지 않았다.
-4. **빌드:** 기본 컴파일러 결합과 명시적 FMA, 시스템 수학·JIT·독립 수학 함수는 다르다. 비교 전 활성 빌드 모드를 남긴다. 원본 고정, 동일 조건의 전체 해상도 반복·수렴 검증이 다음 단계다. PGO·공식 측정 및 성능 원인 분석은 이 결과에 포함하지 않았다.
+1. **Real-scene error:** Night BDPT brightness and C# low-spp MAE require scaled multi-seed, high-spp comparisons and per-strategy contribution checks. Keep mean RGB, same-seed MAE, and high-spp-reference MAE distinct. Residuals also remain in SPPM 3×2, media, and mix materials.
+2. **Differences kept for repeatability:** Upstream mix materials include object addresses, producing 5 distinct hashes across 5 processes at 8 spp, seed 0. Each port produced 1 hash using stable identifiers. Hash-sequence tests given identical keys do not prove the keys themselves equal upstream addresses. SPPM likewise sums photons in fixed order instead of arrival order.
+3. **Finiteness and support scope:** Keeps guards where a point light exactly coincides with the shading point (producing NaN importance in upstream) and rejects invalid graphs or unallocatable sizes. Does not arbitrarily alter upstream's clipped-shape sampling vs. reverse PDF mismatch. Full parity across patch lights, all texture formats/scene options, and arbitrary invalid inputs was not verified.
+4. **Builds:** Default compiler contraction vs. explicit FMA, system math, JIT, and standalone math libraries differ. Record active build modes before comparing. Next steps are pinned upstream plus full-resolution repeatability and convergence checks under matched settings. PGO, official benchmarks, and performance attribution are excluded from these results.
 
 <a id="tests"></a>
-## 7. 검사 범위와 재실행
+## 7. Test Scope and Reproduction
 
-| 구현 | 통과 | 조건 |
+| Implementation | Passed | Configuration |
 |---|---:|---|
 | v4o | 479 | Release, `PBRT_PGO_MODE=OFF`, `PBRT_ENABLE_LTO=OFF`, `PBRT_CONSERVATIVE_FP=OFF` |
 | C# | 549 | .NET 11, Release FP32, `TieredPGO=false` |
 | C | 151 | Clang 23, Full LTO, `PGO=0` |
-| LL | 153 | LLVM 23, Full LTO 비교판 `PGO=0`, 별도 `lml lint`·`lml test`·`lml build` 및 패키지 검사 |
-| LL imgtool | 8 | 별도 lint·test·Zero-CRT 빌드 |
+| LL | 153 | LLVM 23, Full LTO comparison build `PGO=0`, plus separate `lml lint`, `lml test`, `lml build`, and package checks |
+| LL imgtool | 8 | Separate lint, test, and Zero-CRT build |
 
-포트별 테스트 묶음은 총 **1,340건**이다. 서로 같은 항목을 검사한다는 뜻은 아니다. 별도로 C·LL에서 다음 CLI를 실행했다. 마지막 인자에는 해당 포트의 **비PGO 렌더러 실행 파일**을 준다. `check_transport_cli.py`는 [두 CI 작업](../.github/workflows/ci.yml)에도 등록했다.
+The per-port test suites total **1,340 checks** (not identical test sets across ports). The following CLI checks were run separately on C and LL; pass the port's **non-PGO renderer executable** as the final argument. `check_transport_cli.py` is also registered in [two CI jobs](../.github/workflows/ci.yml).
 
 ```sh
 python3 tools/check_transport_cli.py "$renderer"
@@ -171,4 +171,4 @@ python3 tools/check_mesh_cli.py "$renderer"
 python3 tools/check_film_cli.py "$renderer"
 ```
 
-작은 회귀 장면은 검사 코드에서 생성한다. 감사에 사용한 외부 장면 자산, 실험 바이너리, 대량 EXR, 호스트별 체크섬은 공개 저장소에 포함하지 않는다. 모든 분기 동등성·성능·새 공식 측정의 유효성을 보장하는 테스트는 아니다.
+Small regression scenes are generated by the test scripts. External scene assets, experiment binaries, bulk EXRs, and host-specific checksums used in the audit are not committed to the public repository. These tests do not guarantee full branch equivalence, performance, or validity of new official benchmarks.

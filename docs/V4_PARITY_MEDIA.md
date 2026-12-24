@@ -1,46 +1,46 @@
-# VolPath 매질 경로: 표면·균질·격자·NanoVDB 검산
+# VolPath Media Paths: Surface, Homogeneous, Grid, and NanoVDB Verification
 
-[코팅·분광표·야간 BDPT 수정](V4_PARITY_COATING.md) · [검사 색인](V4_PARITY_TESTS.md) · [삼각형 면광원](V4_PARITY_TRIANGLES.md) · [직전 표본·매질 검산](V4_PARITY_SAMPLING.md) · [장면 생성·원본 대조](../tools/check_path_parity.py)
+[Coating, spectral tables & night BDPT fixes](V4_PARITY_COATING.md) · [Test index](V4_PARITY_TESTS.md) · [Triangle area lights](V4_PARITY_TRIANGLES.md) · [Previous sampling & media check](V4_PARITY_SAMPLING.md) · [Scene generator & reference harness](../tools/check_path_parity.py)
 
-> 후속 검산: [코팅·분광표·야간 BDPT 수정](V4_PARITY_COATING.md)으로 아래 당시 미해결 코팅 7건(`cc`, `cd`, `ccmd`, `cdmd`, `cc_front`, `cc_direct`, `cc_flat`)까지 네 포트 모두 통과해 자체 경로 대조 48/48을 달성했다. 아래 수치는 `7138c14` 판의 기록이다.
+> Follow-up: With the [coating, spectral table, and night BDPT fixes](V4_PARITY_COATING.md), the 7 coating cases unresolved below (`cc`, `cd`, `ccmd`, `cdmd`, `cc_front`, `cc_direct`, `cc_flat`) now also pass on all four ports, reaching 48/48 on the self-generated path suite. The numbers below reflect revision `7138c14`.
 
-**결과:** 이전에 네 포트 모두 실패한 매질 경로 5건(`fog_surface`, `homogeneous`, `grid_point`, `grid`, 외부 `nanovdb`)이 네 포트 모두 통과했다. 원본 v4 `5345b61`은 수정하지 않았다. 직전판 `a09774e`와 수정판 `7138c14`(외부 패키지 `lml-ext` `c80292a`)를 같은 CPU FP32·비PGO 설정에서 비교했다. 공식 성능 측정이나 전체 해상도 19장면 검사가 아니다.
+**Result:** All five medium paths that previously failed on all four ports (`fog_surface`, `homogeneous`, `grid_point`, `grid`, and external `nanovdb`) now pass on all four ports. Upstream v4 `5345b61` was not modified. The previous revision `a09774e` and fixed revision `7138c14` (external package `lml-ext` `c80292a`) were compared under the same CPU FP32, non-PGO configuration. This is not an official performance benchmark or a full-resolution 19-scene check.
 
-## 최초 분기와 수정
+## Initial Divergences and Fixes
 
-1. **표면 반사와 균질 방 (`fog_surface`, `homogeneous`).** 점광원·균질 안개에 거친 도체 표면(`fog_surface`, 깊이 2)을 더했을 때 `SurfaceInteraction`의 `wo` 정규화, `Reflect`, GGX `Sample_wm`의 반올림 순서가 원본 CPU와 달랐다. 반사 방향의 마지막 비트가 바뀌면 다음 매질 충돌점과 그림자 난수열이 갈라진다. 네 포트 모두 표면 `wo`·법선의 `y`-우선 FMA 정규화, `Reflect`의 FMA 반사식, `Sample_wm`의 반구 스트레칭·FMA 순서를 맞췄다.
-2. **균일 격자와 역변환 광선 (`grid_point`, `grid`).**
-   - `Transform::ApplyInverse(Ray, Float *tMax)`의 `Point3fi` 원점 오차와 `y`-우선 FMA 방향 변환을 맞췄다. 원점이 정확히 `(0, 0, 0)`인 광선에서 불필요한 오차가 끼어들면 `tMax`와 첫 격자 진입점이 밀린다.
-   - `DDAMajorantIterator`의 셀 경계 교차 거리를 역수 곱 대신 직접 나눗셈으로 맞추고, 길이 0인 경계 세그먼트에서도 원본 `SampleT_maj`와 똑같이 지수 거리와 난수 1개를 소비하게 했다.
-   - `SampledGrid` 삼선형 보간을 `(1 - t) * a + t * b` 순서로 통일하고, LL 파서의 `RenderFromObject` 행렬 재역변환과 이차곡면 `wo` 정규화를 원본과 맞췄다.
-3. **NanoVDB·원판·환경맵·무한 광원 (`nanovdb`, 축소판 `bunny-cloud` 24×16, 128 spp, `maxdepth 8`).**
-   - **NanoVDB 삼선형 보간과 majorant 격자:** 원본 NanoVDB의 `Z → Y → X` FMA 삼선형 보간 순서(C# `SampleTrilinearExact`, C `nanovdb.c`, `lml-ext` `c80292a`에서 `contract nsz` 제거)를 통일했다. C·LL의 majorant 격자 생성을 원본 `NanoVDB::Map::applyInverseMapF(Vec3R)`(double 뺄셈·z-곱 후 float FMA)와 `int(i0 - 1) .. int(i1 + 1)` 범위로 맞췄다.
-   - **단축 경로 제거:** v4o·C#·C·LL에서 `NanoVDBMedium::SampleT_maj`의 무채색(`FastExp` 생략) 및 아핀 인덱스 광선 단축 경로를 제거해, 매 이벤트마다 원본처럼 `FastExp`, `renderFromMedium.ApplyInverse(ray(t))`, `worldToIndexF`를 정확히 평가하게 했다.
-   - **원판·EqualArea·벡터 변환·삼각형:** `Disk::BasicIntersect` FMA 충돌점, `EqualAreaSquareToSphere`의 `FMA(-r, r, 1/2)`와 `(cosPhi * r) * rad`, `Transform::Apply/ApplyInverse(Vector3f)`의 `y`-우선 FMA, C# `Triangle::InteractionFromVertices`의 `y`-우선 법선·`wo` 정규화를 맞췄다.
-   - **무한 광원 끝점 FMA:** 원본 GCC는 `DistantLight`·`UniformInfiniteLight`·`ImageInfiniteLight`·`PortalImageInfiniteLight`의 `SampleLi`에서 `pLight = ctx.p() + wi * (2 * sceneRadius)`를 `FMA(wi, 2 * sceneRadius, ctx.p())`로 융합한다. Clang·C#·C·LL은 비융합으로 반올림되어 1 ULP 차이로 `VolPathIntegrator::SampleLd`의 그림자 `RNG(Hash(lightRay.o), Hash(lightRay.d))` 시드가 갈라졌다. 네 포트 모두 명시적 FMA로 통일했다.
-   - **C·LL 환경맵과 C 볼륨 그림자·디스크 오차:** C·LL `ImageInfiniteLight`의 픽셀 평균(`/ 3.0f`)과 비정규화 `wi`를 맞췄다. C에서는 `volpath_sample_ld`가 정규화된 방향 대신 원본처럼 `SpawnRayTo`의 비정규화 방향과 `1 - ShadowEpsilon`을 그대로 쓰도록 고쳤고, `pbrt_disk_intersect`·`cylinder_si_from_hit`에 `Point3fi` 외향 반올림(`round_hit_bounds`)을 추가했으며, `|x| <= 2*pi` 구간의 `c_fast_sincosf`에 Arm `optimized-routines`(MIT) 다항식을 적용해 glibc `sincosf` 및 LL과 비트 일치시켰다.
+1. **Surface reflection and homogeneous room (`fog_surface`, `homogeneous`).** Adding a rough conductor surface (`fog_surface`, depth 2) to the point light and homogeneous fog exposed rounding-order differences against upstream CPU in `SurfaceInteraction` `wo` normalization, `Reflect`, and GGX `Sample_wm`. Flipping the last bit of the reflected direction splits the next medium collision point and shadow RNG sequence. All four ports now match the `y`-first FMA normalization of surface `wo` and normals, FMA `Reflect`, and the hemisphere stretching and FMA order in `Sample_wm`.
+2. **Uniform grid and inverse-transformed rays (`grid_point`, `grid`).**
+   - Matched `Point3fi` origin error and `y`-first FMA direction transformation in `Transform::ApplyInverse(Ray, Float *tMax)`. Introducing spurious error for a ray originating at exactly `(0, 0, 0)` shifts `tMax` and the first grid entry point.
+   - Switched `DDAMajorantIterator` cell-boundary intersection distances from reciprocal multiplication to direct division, and matched upstream `SampleT_maj` by still consuming one exponential distance and RNG sample on zero-length boundary segments.
+   - Unified `SampledGrid` trilinear interpolation to `(1 - t) * a + t * b`, and matched the LL parser's `RenderFromObject` matrix re-inversion and quadric `wo` normalization to upstream.
+3. **NanoVDB, disk, environment map, and infinite lights (`nanovdb`, downscaled `bunny-cloud` 24×16, 128 spp, `maxdepth 8`).**
+   - **NanoVDB trilinear interpolation and majorant grid:** Unified upstream NanoVDB's `Z → Y → X` FMA trilinear order (C# `SampleTrilinearExact`, C `nanovdb.c`, and removing `contract nsz` in `lml-ext` `c80292a`). Matched C and LL majorant-grid construction to upstream `NanoVDB::Map::applyInverseMapF(Vec3R)` (`double` subtraction and z-multiply followed by `float` FMA) and the `int(i0 - 1) .. int(i1 + 1)` range.
+   - **Removed shortcuts:** Removed the achromatic (`FastExp`-skipping) and affine index-ray shortcuts in `NanoVDBMedium::SampleT_maj` across v4o, C#, C, and LL so every event evaluates `FastExp`, `renderFromMedium.ApplyInverse(ray(t))`, and `worldToIndexF` exactly as upstream does.
+   - **Disk, EqualArea, vector transform, and triangle:** Matched `Disk::BasicIntersect` FMA hit point, `EqualAreaSquareToSphere` `FMA(-r, r, 1/2)` and `(cosPhi * r) * rad`, `Transform::Apply/ApplyInverse(Vector3f)` `y`-first FMA, and C# `Triangle::InteractionFromVertices` `y`-first normal and `wo` normalization.
+   - **Infinite-light endpoint FMA:** Upstream GCC fuses `pLight = ctx.p() + wi * (2 * sceneRadius)` into `FMA(wi, 2 * sceneRadius, ctx.p())` in `SampleLi` for `DistantLight`, `UniformInfiniteLight`, `ImageInfiniteLight`, and `PortalImageInfiniteLight`. Unfused rounding in Clang, C#, C, and LL differed by 1 ULP, splitting the `VolPathIntegrator::SampleLd` shadow seed `RNG(Hash(lightRay.o), Hash(lightRay.d))`. All four ports now use explicit FMA.
+   - **C/LL environment maps and C volume shadow / disk error:** Matched pixel averaging (`/ 3.0f`) and unnormalized `wi` in C and LL `ImageInfiniteLight`. In C, updated `volpath_sample_ld` to keep `SpawnRayTo`'s unnormalized direction and `1 - ShadowEpsilon` as upstream does instead of normalizing, added `Point3fi` outward rounding (`round_hit_bounds`) to `pbrt_disk_intersect` and `cylinder_si_from_hit`, and applied Arm `optimized-routines` (MIT) polynomials to `c_fast_sincosf` for `|x| <= 2*pi` to match glibc `sincosf` and LL bit-for-bit.
 
-핵심 구현: [v4o 매질](../v4o/src/pbrt/media.h)·[광원](../v4o/src/pbrt/lights.h)·[도형](../v4o/src/pbrt/shapes.h)·[수학](../v4o/src/pbrt/util/math.cpp)·[변환](../v4o/src/pbrt/util/transform.h)·[산란](../v4o/src/pbrt/util/scattering.h), [C# 매질](../cs/src/Pbrt/Media.cs)·[NanoVDB](../cs/src/Pbrt/Util/NanoVDB.cs)·[광원](../cs/src/Pbrt/Lights.cs)·[도형](../cs/src/Pbrt/Shapes.cs)·[변환](../cs/src/Pbrt/Util/Transform.cs)·[산란](../cs/src/Pbrt/Util/Scattering.cs), [C 매질](../c/src/geo/media.c)·[NanoVDB](../c/src/codec/nanovdb.c)·[광원](../c/src/geo/lights.c)·[도형](../c/src/geo/shapes.c)·[경로](../c/src/integrators/path.c)·[수학](../c/src/sys/math.h), [LL 매질](../ll/lib/core/media.ll)·[광원](../ll/lib/core/lights.ll)·[VolPath](../ll/lib/integrators/volpath.ll)·[Wavefront](../ll/lib/integrators/wavefront.ll)·[선형대수](../ll/lib/math/linalg_shims.ll) 및 `lml-ext` `c80292a`.
+Key implementations: [v4o media](../v4o/src/pbrt/media.h) · [lights](../v4o/src/pbrt/lights.h) · [shapes](../v4o/src/pbrt/shapes.h) · [math](../v4o/src/pbrt/util/math.cpp) · [transforms](../v4o/src/pbrt/util/transform.h) · [scattering](../v4o/src/pbrt/util/scattering.h), [C# media](../cs/src/Pbrt/Media.cs) · [NanoVDB](../cs/src/Pbrt/Util/NanoVDB.cs) · [lights](../cs/src/Pbrt/Lights.cs) · [shapes](../cs/src/Pbrt/Shapes.cs) · [transforms](../cs/src/Pbrt/Util/Transform.cs) · [scattering](../cs/src/Pbrt/Util/Scattering.cs), [C media](../c/src/geo/media.c) · [NanoVDB](../c/src/codec/nanovdb.c) · [lights](../c/src/geo/lights.c) · [shapes](../c/src/geo/shapes.c) · [paths](../c/src/integrators/path.c) · [math](../c/src/sys/math.h), [LL media](../ll/lib/core/media.ll) · [lights](../ll/lib/core/lights.ll) · [VolPath](../ll/lib/integrators/volpath.ll) · [Wavefront](../ll/lib/integrators/wavefront.ll) · [linear algebra](../ll/lib/math/linalg_shims.ll), and `lml-ext` `c80292a`.
 
-## 같은 입력으로 다시 비교한 결과
+## Re-comparison with Identical Inputs
 
-기준 환경은 24×16, 1스레드, 선형 RGB FP32 PFM 디코딩 MAE다. 기존 진단 기준 `MAE ≤ 1e-5`는 유지했다. `nanovdb`는 외부 `bunny-cloud` 축소판(24×16, 128 spp, `maxdepth 8`), 나머지 자체 생성 장면은 32 spp(시드 0)와 128 spp(시드 0∼3)를 측정했다.
+The reference configuration is 24×16, 1 thread, and linear RGB FP32 PFM decoded MAE. The existing diagnostic threshold `MAE ≤ 1e-5` is unchanged. `nanovdb` is the external downscaled `bunny-cloud` (24×16, 128 spp, `maxdepth 8`); the remaining self-generated scenes were measured at 32 spp (seed 0) and 128 spp (seeds 0–3).
 
-### 시드 0 (자체 장면 32 spp, `nanovdb` 128 spp): 이전판(`a09774e`) → 수정판(`7138c14`)
+### Seed 0 (self-generated scenes 32 spp, `nanovdb` 128 spp): previous (`a09774e`) → fixed (`7138c14`)
 
-| 장면 | v4o | C# | C | LL |
+| Scene | v4o | C# | C | LL |
 |---|---:|---:|---:|---:|
 | `fog_surface` | 0.000337459 → 5.27992e-9 | 0.000359228 → 9.77444e-9 | 0.000364034 → 3.49408e-8 | 0.000367012 → 3.65601e-8 |
 | `homogeneous` | 0.000909613 → 1.30211e-8 | 0.00250760 → 2.29427e-8 | 0.00187286 → 9.87218e-8 | 0.00208320 → 1.03568e-7 |
 | `grid_point` | 0.00679008 → 2.48484e-9 | 0.00190615 → 4.14447e-9 | 0.00545379 → 1.50557e-8 | 0.00681895 → 1.57621e-8 |
 | `grid` | 0.0362944 → 2.53591e-8 | 0.0137231 → 4.56251e-8 | 0.0413026 → 1.64825e-7 | 0.0431888 → 1.78293e-7 |
 | `nanovdb` (128 spp) | 0.00792386 → 1.30255e-6 | 0.0100499 → 8.53803e-7 | 0.0167484 → 5.51317e-7 | 0.0151718 → 1.35043e-6 |
-| `fog_point` 대조군 | 2.44907e-9 | 4.27766e-9 | 1.55078e-8 | 1.64726e-8 |
-| `fog_area` 대조군 | 6.10008e-9 | 1.01031e-8 | 3.53717e-8 | 4.14046e-8 |
+| `fog_point` control | 2.44907e-9 | 4.27766e-9 | 1.55078e-8 | 1.64726e-8 |
+| `fog_area` control | 6.10008e-9 | 1.01031e-8 | 3.53717e-8 | 4.14046e-8 |
 
-### 128 spp, 시드 0∼3: 4시드 평균 영상 사이의 MAE (괄호는 단일 시드 최대 MAE)
+### 128 spp, seeds 0–3: MAE between 4-seed averaged images (max single-seed MAE in parentheses)
 
-| 장면 | v4o | C# | C | LL |
+| Scene | v4o | C# | C | LL |
 |---|---:|---:|---:|---:|
 | `fog_surface` | 4.09657e-9 (5.77630e-9) | 9.01390e-9 (1.33950e-8) | 3.64778e-8 (4.67674e-8) | 3.90058e-8 (4.68863e-8) |
 | `homogeneous` | 1.20207e-8 (2.39605e-8) | 2.03036e-8 (2.33704e-8) | 1.12650e-7 (1.60348e-7) | 1.25684e-7 (1.64786e-7) |
@@ -56,32 +56,32 @@
 | `fog_clear` | 1.10078e-8 (1.34549e-8) | 1.85806e-8 (2.21521e-8) | 7.48488e-8 (7.99312e-8) | 9.32179e-8 (9.48848e-8) |
 | `fog_absorption` | 3.18475e-9 (4.35163e-9) | 7.37837e-9 (8.62003e-9) | 3.09925e-8 (3.29789e-8) | 3.10420e-8 (3.17738e-8) |
 
-- 매질·대조군 13개 장면 × 4시드 × 5개 바이너리(원본 포함) = **260장(299,520개 FP32 채널값)** 에서 NaN·Inf **0개**. 포트별 개별 시드 대조 **208/208** 통과, 전체 단일 시드 최대 MAE `1.64492e-6`.
-- [자체 생성 경로 대조](../tools/check_path_parity.py) 전체 48건(32 spp, 시드 0)은 네 포트 모두 **41/48 통과**. 남은 7건은 매질과 별개인 코팅 재질 경로(`cc`, `cd`, `ccmd`, `cdmd`, `cc_front`, `cc_direct`, `cc_flat`)뿐이다.
-- 최종 영상이 원본과 비트 일치한다거나 모든 전체 해상도·야간 BDPT·코팅 장면까지 동등하다는 뜻은 아니다.
+- 13 media/control scenes × 4 seeds × 5 binaries (including upstream) = **260 images (299,520 FP32 channel values)** with **0** NaNs or infinities. Per-seed port comparisons passed **208/208**, with an overall max single-seed MAE of `1.64492e-6`.
+- Across all 48 [self-generated path cases](../tools/check_path_parity.py) (32 spp, seed 0), all four ports passed **41/48**. The remaining 7 were solely the separate coated-material paths (`cc`, `cd`, `ccmd`, `cdmd`, `cc_front`, `cc_direct`, `cc_flat`).
+- This does not mean final images are bit-identical to upstream or equivalent across all full-resolution, night BDPT, or coated scenes.
 
-## 회귀 검사와 재현
+## Regression Tests and Reproduction
 
-| 실패를 확인한 테스트 커밋 | 후속 수정 커밋 | 검증 대상 |
+| Test commit confirming failure | Follow-up fix commit | What it verifies |
 |---|---|---|
-| `cadcb6c` | `b644257` | 거친 도체 `Sample_wm`·`Reflect`·표면 `wo` 정규화 (`fog_surface`, `homogeneous`) |
-| `848e2bc` | `2f5afdf` | `ApplyInverse(Ray, tMax)` 원점 오차·경계 DDA·삼선형 보간 (`grid_point`, `grid`) |
-| `e535fce` (`lml-ext` `a604861`) | `7138c14` (`lml-ext` `c80292a`) | Disk FMA·EqualArea FMA·벡터 변환·`ImageInfiniteLight`·무한 광원 `pLight` FMA·NanoVDB 삼선형/majorant·C 볼륨 그림자/sincosf/원판 오차 (`nanovdb`) |
+| `cadcb6c` | `b644257` | Rough conductor `Sample_wm`, `Reflect`, and surface `wo` normalization (`fog_surface`, `homogeneous`) |
+| `848e2bc` | `2f5afdf` | `ApplyInverse(Ray, tMax)` origin error, boundary DDA, and trilinear interpolation (`grid_point`, `grid`) |
+| `e535fce` (`lml-ext` `a604861`) | `7138c14` (`lml-ext` `c80292a`) | Disk FMA, EqualArea FMA, vector transforms, `ImageInfiniteLight`, infinite-light `pLight` FMA, NanoVDB trilinear/majorant, C volume shadow/sincosf/disk error (`nanovdb`) |
 
-전체 단위·공용 회귀 집계(`7138c14` 기준, 비PGO):
-- 단위 검사: v4o **503/503**, C# FP32 **601/601**, C# FP64 **535 통과·15 건너뜀**, C **153/153**, LL **179/179**(lint 75파일 0오류·패키지 검사·Zero-CRT `make PGO=0` 통과), `lml-ext` **114/114**(lint 45파일 0오류), Python 검사 도구 **8/8** 통과.
-- [공용 CLI 검사](../tools/check_parity_cli.py): 네 포트 모두 **104/104** 통과.
+Full unit and shared regression totals (at `7138c14`, non-PGO):
+- Unit tests: v4o **503/503**, C# FP32 **601/601**, C# FP64 **535 passed, 15 skipped**, C **153/153**, LL **179/179** (lint 75 files 0 errors, package checks, Zero-CRT `make PGO=0` passed), `lml-ext` **114/114** (lint 45 files 0 errors), Python harness tests **8/8** passed.
+- [Shared CLI check](../tools/check_parity_cli.py): **104/104** passed on all four ports.
 
-검증에 사용한 비PGO 실행 파일 SHA-256:
-- 원본 `v4` (`5345b61`): `a80ddcaa586bc1ad82c5af6b94d25919e083c4f986ff45d47384f2336f30badf`
+Non-PGO executable SHA-256 digests used for verification:
+- Upstream `v4` (`5345b61`): `a80ddcaa586bc1ad82c5af6b94d25919e083c4f986ff45d47384f2336f30badf`
 - `v4o`: `18bc0c7b23c7499570d2d9256fb3e129ed0eec75b4c1c3741a75ad6f47d5a23e`
 - `cs`: `Pbrt.Cmd` `a1bf1aa88587a146746b6240875758e1cea79f09448d7610b5fe1a08d1b4b04f`, `Pbrt.dll` `5dada7b68bc9461e0aec84f456d251b07c6ef3c296c5898fac36af3dfea8cd0d`
 - `c`: `8eabad456ec4563658cb06d485f704753d30491ea8e936266ce7a0db6434381c`
 - `ll`: `4e9719e10fc38d0fc5f3d0da4a4d8601c2e3b58156848dfa9488e30f284949e9`
 
 ```sh
-# PORT: 해당 비PGO 포트 실행 파일. REF: 수정하지 않은 CPU v4 실행 파일.
-# SCENES: 로컬 pbrt-v4-scenes 사본 경로.
+# PORT: corresponding non-PGO port executable. REF: unmodified CPU v4 executable.
+# SCENES: path to local pbrt-v4-scenes checkout.
 python3 tools/check_parity_cli.py "$PORT" -v
 for args in '--spp 32 --seeds 1' '--spp 128 --seeds 4'; do
     python3 tools/check_path_parity.py "$PORT" "$REF" --threads 1 $args \

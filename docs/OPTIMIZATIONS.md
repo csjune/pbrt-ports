@@ -8,9 +8,7 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 
 > The [19-scene benchmark](../README.md#5-way-benchmark) at `90b7a5d` includes bilinear PLY intersections and FP32 mipmap reductions. The [higher-spp checks](../README.md#higher-spp-spot-checks) distinguish crop-level luminance differences from whole-image averages.
 
-See the [v4 parity audit at `00d8d81`](V4_PARITY_AUDIT.md) for results that change with guards, approximations, configuration handling or work limits. See the [follow-up corrections and validation](V4_PARITY_RESULTS.md) for the current EWA, light selection, BSSRDF, SPPM, path limits and other numerical changes. For subsequent changes to GGX, layering, light selection, camera sampling and surface visibility, see the [CPU transport follow-up](V4_PARITY_FOLLOWUP.md). The historical matrix is not proof of numerical equivalence.
-
-The [CPU path comparison](V4_PARITY_PATHS.md) separates changes to sampling inputs and transport semantics from CPU rounding differences, including the resulting image checks at `790ad44`.
+See [Numerical Precision & Parity Policy](PRECISION.md) for the current floating-point policy, film accumulation, rendering math, and cross-port parity fixes, and [Regression Tests by CPU Port Defect](V4_PARITY_TESTS.md) for the CLI parity harnesses and defect-to-test index. The optimization matrix below summarizes implementation features, not proof of numerical equivalence.
 
 ## Summary Table
 

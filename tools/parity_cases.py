@@ -1,4 +1,4 @@
-"""Small, asset-free CPU regression inputs for docs/V4_PARITY_AUDIT.md.
+"""Small, asset-free CPU regression inputs for docs/V4_PARITY_TESTS.md.
 
 Case names are stable keys for historical results, not filenames to load.
 Generate each pair from a common parent, changing just the requested control.

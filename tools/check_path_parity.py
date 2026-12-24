@@ -18,7 +18,7 @@ from check_sppm import SCENE as PHOTON_ROOM, render
 from parity_cases import audit_cases, room
 
 
-# docs/V4_PARITY_RESULTS.md: width, height, passes, photons/pass, initial radius.
+# SPPM grid configs (docs/V4_PARITY_TESTS.md): width, height, passes, photons/pass, initial radius.
 GRIDS = [(24, 16, 64, 1536, 1), (8, 6, 16, 2048, 1), (8, 5, 16, 2048, .04),
          (6, 4, 16, 1024, 2), (4, 3, 16, 1024, 2), (3, 3, 16, 1024, 1),
          (3, 2, 16, 1024, 1), (2, 2, 16, 1024, 1)]

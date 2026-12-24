@@ -6,8 +6,6 @@ Feature-by-feature comparison of CPU performance and memory optimizations across
 
 **Legend:** `✅` Implemented · `⚠️` Partial / alternative implementation · `❌` Not implemented · `➖` Not applicable
 
-> The [19-scene benchmark](../README.md#5-way-benchmark) at `90b7a5d` includes bilinear PLY intersections and FP32 mipmap reductions. The [higher-spp checks](../README.md#higher-spp-spot-checks) distinguish crop-level luminance differences from whole-image averages.
-
 See [Numerical Precision & Parity Policy](PRECISION.md) for the current floating-point policy, film accumulation, rendering math, and cross-port parity fixes, and [Regression Tests by CPU Port Defect](V4_PARITY_TESTS.md) for the CLI parity harnesses and defect-to-test index. The optimization matrix below summarizes implementation features, not proof of numerical equivalence.
 
 ## Summary Table
@@ -299,10 +297,10 @@ See [Numerical Precision & Parity Policy](PRECISION.md) for the current floating
 
 ### LL image accuracy
 
-The [image recheck](../README.md#ll-accuracy-recheck) combines these fixes. It is not an isolated timing comparison.
+The fixes below address image-accuracy differences independently of timing.
 
 - **Non-power-of-two images.** The [upstream resize](https://github.com/csjune/pbrt-v4/blob/5345b6198f5a96432e00ef7a10296702a18725b5/src/pbrt/util/image.cpp#L208-L315) filters in linear light with four normalized windowed-sinc taps (radius and tau 2) on each axis. `4e08fbb` replaces the generic bilinear resize in [LL](../ll/lib/io/image.ll), preserving negative horizontal lobes until the vertical pass and applying the image wrap mode at the boundary. The [tests](../ll/tests/test_io.ll) distinguish the filter from bilinear interpolation, early clipping, and encoding alpha as sRGB. Power-of-two images do not go through this resize.
-- **Where the difference showed up.** The two 422×900 textures on `Puerta 01` affect reflectance and bump mapping. In an isolated mesh check under the original sky (64 spp, seed 11), mean luminance Δ on a fixed door mask went from −1.286% to +0.176%. With the full scene at 2048 spp, the same 2,916 pixels out of 9,216 averaged +2.062% → +0.340% across five seeds. These are center-hit material labels, not a decomposition of all camera paths. On the glass mask, mean RGB RMSE was nearly unchanged (0.002613 → 0.002615). See the [whole crop](../README.md#ll-accuracy-recheck) for the spread across seeds.
+- **Where the difference showed up.** The two 422×900 textures on `Puerta 01` affect reflectance and bump mapping. In an isolated mesh check under the original sky (64 spp, seed 11), mean luminance Δ on a fixed door mask went from −1.286% to +0.176%. With the full scene at 2048 spp, the same 2,916 pixels out of 9,216 averaged +2.062% → +0.340% across five seeds. These are center-hit material labels, not a decomposition of all camera paths. On the glass mask, mean RGB RMSE was nearly unchanged (0.002613 → 0.002615).
 - **Texture footprints.** The [LL lookup](../ll/lib/io/image.ll) measures the largest normalized UV derivative against the longer side of the mip pyramid for point, bilinear and trilinear filtering. Trilinear filtering stays on level zero below LOD 1. Using the short side for one axis selected overly detailed levels on rectangular leaf textures in `landscape`. EWA still receives the full Jacobian. [Rectangular texture tests](../ll/tests/test_io.ll) cover RGB and scalar lookups.
 - **Image lights.** [Spectral reconstruction](../ll/lib/core/lights.ll) uses the source gamut and illuminant, including ACES2065-1 with D60, rather than converting the RGB values to sRGB first. The [environment tests](../ll/tests/test_parity_fixes.ll) cover direct and packed samples.
 - **Bilinear patches.** The `sportscar` floor exposed self-intersections. Both [direct and BVH intersections](../ll/lib/core/shapes_ext.ll) use the original ray direction and the four corners for the near-hit bound. [Tests](../ll/tests/test_phase6.ll) check that rejecting a root within that bound does not discard a valid second root.

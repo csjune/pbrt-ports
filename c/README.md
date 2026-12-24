@@ -99,7 +99,6 @@ SPPM reconstructs its own FLOAT RGB image, not a set of film channels;
 - **192 tests in 15 Zero-CRT suites** in `FLOAT_AS_DOUBLE=1` (190 in default FP32) (`make test`; all 20 real-asset checks also run and pass when `PBRT_SCENES_DIR` is set).
 - **CLI compatibility:** implements `--render-coord-sys`, `--disable-image-textures`, and Zero-CRT raw Linux TCP `tev` `--display-server`, and emits explicit stderr warnings for the 8 unsupported compatibility flags (`--log-level`, `--log-file`, `--mse-reference-image`, `--mse-reference-out`, `--debugstart`, `--pixelstats`, `--log-utilization`, `--write-partial-images`), verified by `python3 ../tools/check_cli_flags.py --port c build/pbrt`.
 - **Repeatability:** on `kroken` (1500×1500, 1 spp, seed 0), the decoded RGB values matched across independent runs with 1, 8 and 16 threads. See [mesh and BVH ordering](../docs/OPTIMIZATIONS.md#c-mesh-compaction).
-- **19-scene CPU comparison** at `90b7a5d`: the largest absolute shift in mean RGB versus `v4` was 0.213% (`pavilion-night`), with no non-finite pixels. See [full-frame results](../README.md#full-frame-image-differences) and [follow-up experiments](../docs/OPTIMIZATIONS.md#follow-up-experiments). This is not a bound on individual pixel errors.
 - **8/8 `--wavefront` parity**: `bmw-m6`, `bunny-cloud`, `explosion`, `sssdragon`, `sanmiguel`, `bistro`, `pavilion-day`, and `zero-day` all match `pbrt-v4` within **`±0.13%`** (`0 NaN`, `0 Inf`).
 
 ## Parser & Codec Limitations

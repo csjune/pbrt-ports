@@ -1,6 +1,6 @@
 # pbrt-cs (C# / .NET 11 Port)
 
-An aggressively optimized C# (.NET 11 / C# 15) port of [pbrt-v4](https://github.com/mmp/pbrt-v4)'s spectral CPU & Wavefront renderer and companion CLI tools, optimized for .NET 11 SIMD/JIT. See [the 5-way benchmark](../README.md#5-way-benchmark) for cross-port timing and image comparisons.
+An aggressively optimized C# (.NET 11 / C# 15) port of [pbrt-v4](https://github.com/mmp/pbrt-v4)'s spectral CPU & Wavefront renderer and companion CLI tools, optimized for .NET 11 SIMD/JIT.
 
 ## Key Optimizations
 
@@ -58,10 +58,6 @@ reads the exact three vertices from the winning opaque or alpha-tested lane.
 Area-light and mixed-leaf batches keep their positions. The original mesh is
 never mutated: the GC can reclaim its position array only after the build cache
 and all other owners let go. Double-precision and scalar builds are unchanged.
-
-## Benchmarks
-
-See the [five-way benchmark](../README.md#5-way-benchmark) for timing, memory and image comparisons with `v4`, `v4o`, `c` and `ll`.
 
 ## License
 

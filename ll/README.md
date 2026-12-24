@@ -131,11 +131,11 @@ Shading reads the winning opaque or alpha-tested lane's original FP32 vertices;
 indices, normals and UVs remain available. Generic triangle leaves, binary
 BVHs and KdTrees retain their indexed positions.
 
-## Documentation & Benchmarks
+## Documentation
 
 - [Automatic Release PGO and manual LLVM profiles](../tools/README.md#automatic-release-pgo)
 - **ABI & Internal Layout**: [docs/ABI.md](docs/ABI.md)
-- [5-way benchmark](../README.md#5-way-benchmark) and [LL accuracy recheck](../README.md#ll-accuracy-recheck)
+- [Numerical precision & parity policy](../docs/PRECISION.md) and [regression test index](../docs/V4_PARITY_TESTS.md)
 - [Texture filtering, shading normals and specular differentials](../docs/OPTIMIZATIONS.md#ll-image-accuracy)
 
 ## License

@@ -132,11 +132,11 @@ llvm-readobj --needed-libs "$work/pbrt-bolt"
 The measurements used `--reorder-functions=hfsort+`; LLVM 23 recommends
 `cdsort` instead of that deprecated spelling. Use the **same** `base` for instrumentation and rewriting. Only time the
 uninstrumented binaries. No profile or rewritten binary is part of the
-normal build or the published five-way benchmark.
+normal build or the guarded five-way benchmark.
 
 ## Guarded five-way benchmark
 
-[`bench.py`](bench.py) uses the [published 19 inputs and sample counts](../README.md#scene-results).
+[`bench.py`](bench.py) runs the 19-scene `pbrt-v4-scenes` suite with fixed sample counts.
 **Planning is the default.** The following example only prints the plan. Use
 fresh, uninstrumented Release builds. Pass paths to the binaries you actually
 want to compare, including a separately built upstream `v4` with its `imgtool`.

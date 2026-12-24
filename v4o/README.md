@@ -104,10 +104,6 @@ from the winning opaque or alpha-tested lane. Shared buffers stay live until
 the last owner releases them. GPU, scalar and double-precision paths retain
 indexed positions.
 
-## Benchmarks
-
-For full apples-to-apples **5-Way Benchmarks**, see the [root README](../README.md#5-way-benchmark).
-
 ## License
 
 Licensed under the Apache License 2.0, the same as `pbrt-v4`, except for files derived from third-party code (see [LICENSE.txt](../LICENSE.txt) and [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)).

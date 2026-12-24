@@ -1,0 +1,2694 @@
+/*
+ * tests/test_media_lights.c — Comprehensive Zero-CRT unit & real-asset parity tests
+ * for geo/media.{h,c} and geo/lights.{h,c}.
+ */
+
+#include "sys/types.h"
+#include "sys/math.h"
+#include "sys/mem.h"
+#include "sys/syscall.h"
+#include "sys/io_fmt.h"
+#include "sys/test_harness.h"
+#include "codec/codec.h"
+#include "core/vecmath.h"
+#include "core/transform.h"
+#include "core/sampling.h"
+#include "core/spectrum.h"
+#include "core/texture.h"
+#include "geo/media.h"
+#include "geo/shapes.h"
+#include "geo/lights.h"
+
+static const char *const BUNNY_NVDB_REL = "bunny-cloud/bunny_cloud.nvdb";
+static const char *const FIRE_NVDB_REL = "explosion/fire.nvdb";
+static const char *const PAVILION_NIGHT_EXR_REL = "barcelona-pavilion/textures/night.exr";
+
+static SampledWavelengths make_fixed_swl(Float u) {
+    return pbrt_swl_sample_uniform(u, PBRT_LAMBDA_MIN, PBRT_LAMBDA_MAX);
+}
+
+static SampledWavelengths rotate_swl(SampledWavelengths swl, i32 shift) {
+    SampledWavelengths out = swl;
+    for (i32 i = 0; i < 4; ++i) {
+        i32 j = (i + shift) & 3;
+        out.lambda[i] = swl.lambda[j];
+        out.pdf[i]    = swl.pdf[j];
+    }
+    return out;
+}
+
+static CImage make_synth_image(i32 w, i32 h, Vec3f (*fn)(i32 x, i32 y, i32 w, i32 h)) {
+    CImage img = {};
+    img.width = w;
+    img.height = h;
+    img.n_channels = 3;
+    img.fmt = CIMG_FMT_FLOAT;
+    img.colorspace = CIMG_CS_SRGB;
+    img.pixels_f32 = (f32 *)sys_alloc((usize)w * (usize)h * 3u * sizeof(f32));
+    for (i32 y = 0; y < h; ++y) {
+        for (i32 x = 0; x < w; ++x) {
+            Vec3f c = fn(x, y, w, h);
+            usize idx = ((usize)y * (usize)w + (usize)x) * 3u;
+            img.pixels_f32[idx + 0] = c.x;
+            img.pixels_f32[idx + 1] = c.y;
+            img.pixels_f32[idx + 2] = c.z;
+        }
+    }
+    return img;
+}
+
+/* Numerical midpoint Beer-Lambert transmittance along [0, t_max] */
+static SampledSpectrum numerical_transmittance(const PbrtMedium *m, Ray ray, Float t_max,
+                                               const SampledWavelengths *swl, i32 n_steps) {
+    Float dir_len = v3_len(ray.d);
+    ray.d = v3_scale(ray.d, PBRT_F(1.0) / dir_len);
+    t_max *= dir_len;
+
+    Float dt = t_max / (Float)n_steps;
+    SampledSpectrum tau = spec_zero();
+    for (i32 i = 0; i < n_steps; ++i) {
+        Float t = ((Float)i + PBRT_F(0.5)) * dt;
+        Vec3f p = ray_at(ray, t);
+        PbrtMediumProps mp = pbrt_medium_sample_point(m, p, swl);
+        tau += (mp.sigma_a + mp.sigma_s) * spec_splat(dt);
+    }
+    return (SampledSpectrum){ cf_exp(-tau[0]), cf_exp(-tau[1]), cf_exp(-tau[2]), cf_exp(-tau[3]) };
+}
+
+/* ============================================================================
+ * 1. HomogeneousMedium + Presets + MediumStore
+ * ============================================================================ */
+
+/* DenselySampledSpectrum from the CPU fog_point control. The first RGB
+ * distinguishes channel division, the second isolates the sigmoid square. */
+static void test_fog_spectra(void) {
+    const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+    const Vec3f rgb[] = {{PBRT_F(.15), PBRT_F(.10), PBRT_F(.05)}, {PBRT_F(.10), PBRT_F(.15), PBRT_F(.20)}};
+    const Float expected[][4] = {
+        {PBRT_F(0.0278721489), PBRT_F(0.03983360529), PBRT_F(0.1331357062), PBRT_F(0.1658869684)},
+        {PBRT_F(0.2294083089), PBRT_F(0.2127260417), PBRT_F(0.1170311347), PBRT_F(0.0735007301)},
+    };
+    SampledWavelengths sw = {.lambda = {365, 410, 608, 710}};
+    for (int j = 0; j < 2; ++j) {
+        PbrtSpecParam baked = pbrt_spec_param_rgb_unbounded(cs, rgb[j]);
+        PbrtSpecParam live = baked;
+        live.baked_valid = false;
+        PbrtSpectrum tex = pbrt_spec_rgb_unbounded(rgb[j], PBRT_CS_SRGB);
+        PbrtSpectrum uncached = tex;
+        uncached.baked_valid = false;
+        SampledSpectrum t = pbrt_spectrum_eval(&tex, &sw);
+        SampledSpectrum u = pbrt_spectrum_eval(&uncached, &sw);
+        SampledSpectrum a = pbrt_spec_param_sample_tabulated(&baked, &sw);
+        SampledSpectrum b = pbrt_spec_param_sample_tabulated(&live, &sw);
+        for (int i = 0; i < 4; ++i) {
+#ifndef PBRT_FLOAT_AS_DOUBLE
+            EXPECT_TRUE(t[i] == expected[j][i]);
+            EXPECT_TRUE(u[i] == expected[j][i]);
+            EXPECT_TRUE(pbrt_spectrum_eval_lambda(&tex, sw.lambda[i]) == expected[j][i]);
+            EXPECT_TRUE(pbrt_spectrum_eval_lambda(&uncached, sw.lambda[i]) == expected[j][i]);
+            EXPECT_TRUE(a[i] == expected[j][i]);
+            EXPECT_TRUE(b[i] == expected[j][i]);
+            EXPECT_TRUE(pbrt_spec_param_eval(&baked, sw.lambda[i]) == expected[j][i]);
+            EXPECT_TRUE(pbrt_spec_param_eval(&live, sw.lambda[i]) == expected[j][i]);
+#else
+            EXPECT_NEAR_F32(t[i], expected[j][i], 1e-6);
+            EXPECT_TRUE(u[i] == t[i]);
+            EXPECT_TRUE(pbrt_spectrum_eval_lambda(&tex, sw.lambda[i]) == t[i]);
+            EXPECT_TRUE(pbrt_spectrum_eval_lambda(&uncached, sw.lambda[i]) == t[i]);
+            EXPECT_NEAR_F32(a[i], expected[j][i], 1e-6);
+            EXPECT_TRUE(b[i] == a[i]);
+            EXPECT_TRUE(pbrt_spec_param_eval(&baked, sw.lambda[i]) == a[i]);
+            EXPECT_TRUE(pbrt_spec_param_eval(&live, sw.lambda[i]) == a[i]);
+#endif
+        }
+    }
+}
+
+static void test_homogeneous_medium(void) {
+    PbrtMedium m;
+    pbrt_medium_init_homogeneous(
+        &m,
+        pbrt_spec_param_const(PBRT_F(0.25)),
+        pbrt_spec_param_const(PBRT_F(0.75)),
+        PBRT_F(1.5),
+        pbrt_spec_param_const(PBRT_F(2.0)),
+        PBRT_F(0.5),
+        PBRT_F(0.6));
+
+    EXPECT_TRUE(pbrt_medium_is_emissive(&m));
+
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.37));
+    PbrtMediumProps mp = pbrt_medium_sample_point(&m, vec3(PBRT_F(1.0), -PBRT_F(2.0), PBRT_F(3.0)), &swl);
+    EXPECT_NEAR_F32(mp.sigma_a[0], PBRT_F(0.375), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(mp.sigma_s[0], PBRT_F(1.125), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(mp.Le[0], PBRT_F(1.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(mp.g, PBRT_F(0.6), PBRT_F(1e-6));
+
+    /* SampleRay yields exactly one segment covering [0, t_max] */
+    Ray ray = { vec3(0, 0, 0), v3_norm(vec3(1, 2, 3)), PBRT_F(0.0), -1 };
+    PbrtRayMajIter it;
+    pbrt_medium_sample_ray(&m, ray, PBRT_F(2.0), &swl, &it);
+    PbrtRayMajSeg seg;
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &seg));
+    EXPECT_NEAR_F32(seg.t_min, PBRT_F(0.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(seg.t_max, PBRT_F(2.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(seg.sigma_maj[0], PBRT_F(1.5), PBRT_F(1e-6));
+    EXPECT_TRUE(!pbrt_ray_maj_next(&it, &seg));
+
+    /* Beer-Lambert ratio tracking convergence */
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0x11223344ULL, 1ULL);
+    f64 sum_tr = 0.0;
+    constexpr i32 N = 8192;
+    Float dist = PBRT_F(1.2);
+    for (i32 i = 0; i < N; ++i) {
+        SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, dist, &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr));
+        sum_tr += (f64)tr[0];
+    }
+    f64 mc_tr = sum_tr / (f64)N;
+    f64 ref_tr = (f64)cf_exp(-PBRT_F(1.5) * dist);
+    EXPECT_NEAR_F64(mc_tr, ref_tr, 0.02);
+
+    /* Presets & MediumStore */
+    PbrtSpecParam pa, ps;
+    EXPECT_TRUE(pbrt_medium_get_scattering_preset("Cream", &pa, &ps));
+    EXPECT_TRUE(pbrt_spec_param_max_value(&ps) > pbrt_spec_param_max_value(&pa));
+    EXPECT_TRUE(!pbrt_medium_get_scattering_preset("NonExistentPresetXYZ", &pa, &ps));
+    pbrt_spec_param_destroy(&pa);
+    pbrt_spec_param_destroy(&ps);
+
+    PbrtMediumStore store;
+    pbrt_medium_store_init(&store);
+    i32 id = pbrt_medium_store_add(&store, m);
+    EXPECT_EQ_I64(id, 0);
+    EXPECT_TRUE(pbrt_medium_store_get(&store, id) != nullptr);
+    EXPECT_TRUE(pbrt_medium_store_get(&store, 1) == nullptr);
+    pbrt_medium_store_destroy(&store);
+}
+
+/* ============================================================================
+ * 2. UniformGridMedium (Density + Temperature Blackbody + DDA + Ratio Tracking)
+ * ============================================================================ */
+
+static void test_uniform_grid_medium(void) {
+    constexpr i32 nx = 8, ny = 8, nz = 8;
+    Float density[nx * ny * nz];
+    Float temperature[nx * ny * nz];
+
+    for (i32 z = 0; z < nz; ++z) {
+        for (i32 y = 0; y < ny; ++y) {
+            for (i32 x = 0; x < nx; ++x) {
+                i32 idx = x + nx * (y + ny * z);
+                Float fx = (Float)x / (Float)(nx - 1);
+                Float fy = (Float)y / (Float)(ny - 1);
+                Float fz = (Float)z / (Float)(nz - 1);
+                density[idx] = PBRT_F(0.2) + PBRT_F(1.4) * fx + PBRT_F(0.6) * fy * fz;
+                /* Cold for z < 4 (T <= 50), hot for z >= 4 (T up to 3200 K) */
+                temperature[idx] = (z < 4) ? PBRT_F(0.5) : (PBRT_F(10.0) + PBRT_F(22.0) * fz);
+            }
+        }
+    }
+
+    Transform xf = xf_compose(xf_translate(vec3(PBRT_F(1.0), -PBRT_F(0.5), PBRT_F(0.25))),
+                              xf_rotate(PBRT_F(25.0), vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0))));
+    Bounds3f bounds = { vec3(-PBRT_F(1.0), -PBRT_F(1.0), -PBRT_F(1.0)), vec3(PBRT_F(1.0), PBRT_F(1.0), PBRT_F(1.0)) };
+    PbrtMedium m;
+    pbrt_medium_init_uniform_grid(
+        &m, xf, bounds,
+        pbrt_spec_param_const(PBRT_F(0.3)), pbrt_spec_param_const(PBRT_F(0.7)), PBRT_F(1.0),
+        PBRT_F(0.2), nx, ny, nz, density,
+        temperature, PBRT_F(1.0), PBRT_F(100.0),
+        pbrt_spec_param_const(PBRT_F(0.0)), nullptr, 0, 0, 0, PBRT_F(3.0), 8);
+
+    EXPECT_TRUE(pbrt_medium_is_emissive(&m));
+
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.42));
+
+    /* Cold voxel check: z=0 in medium space => temp=0.5 => (0.5 - 1)*100 = -50 <= 100 => Le=0 */
+    Vec3f p_cold_world = xf_point(&xf, vec3(PBRT_F(0.0), PBRT_F(0.0), -PBRT_F(0.95)));
+    PbrtMediumProps mp_cold = pbrt_medium_sample_point(&m, p_cold_world, &swl);
+    EXPECT_TRUE(spec_is_zero(mp_cold.Le));
+    EXPECT_TRUE(mp_cold.sigma_a[0] > PBRT_F(0.0) && mp_cold.sigma_s[0] > PBRT_F(0.0));
+
+    /* Hot voxel center check: voxel (7,7,7) center is po=(7.5/8) => pm = +0.875 in [-1,1]^3,
+     * where temp = 32.0 => T = (32 - 1)*100 = 3100 K (exact SampledGrid voxel-center mapping) */
+    Vec3f p_hot_world = xf_point(&xf, vec3(PBRT_F(0.875), PBRT_F(0.875), PBRT_F(0.875)));
+    PbrtMediumProps mp_hot = pbrt_medium_sample_point(&m, p_hot_world, &swl);
+    SampledSpectrum ref_bb = spec_splat(PBRT_F(3.0)) * pbrt_blackbody_sample(PBRT_F(3100.0), true, &swl);
+    for (i32 c = 0; c < 4; ++c)
+        EXPECT_NEAR_F32(mp_hot.Le[c], ref_bb[c], PBRT_F(1e-3) * ref_bb[c] + PBRT_F(1e-5));
+
+    /* DDA contiguity & conservative majorant check */
+    Ray ray = {
+        xf_point(&xf, vec3(-PBRT_F(1.5), -PBRT_F(0.4), -PBRT_F(0.3))),
+        v3_norm(xf_vec(&xf, vec3(PBRT_F(1.0), PBRT_F(0.35), PBRT_F(0.25)))),
+        PBRT_F(0.0), -1
+    };
+    Float ray_tmax = PBRT_F(5.0);
+    PbrtRayMajIter it;
+    pbrt_medium_sample_ray(&m, ray, ray_tmax, &swl, &it);
+
+    PbrtRayMajSeg seg;
+    i32 n_segs = 0;
+    Float prev_tmax = -PBRT_F(1.0);
+    while (pbrt_ray_maj_next(&it, &seg)) {
+        EXPECT_TRUE(seg.t_max >= seg.t_min);
+        if (n_segs > 0)
+            EXPECT_NEAR_F32(seg.t_min, prev_tmax, PBRT_F(1e-5));
+        prev_tmax = seg.t_max;
+        for (i32 k = 0; k < 5; ++k) {
+            Float t = cf_lerp(((Float)k + PBRT_F(0.5)) / PBRT_F(5.0), seg.t_min, seg.t_max);
+            PbrtMediumProps mp = pbrt_medium_sample_point(&m, ray_at(ray, t), &swl);
+            SampledSpectrum st = mp.sigma_a + mp.sigma_s;
+            for (i32 c = 0; c < 4; ++c)
+                EXPECT_TRUE(st[c] <= seg.sigma_maj[c] + PBRT_F(1e-4));
+        }
+        ++n_segs;
+    }
+    EXPECT_TRUE(n_segs >= 4);
+
+    /* Monte Carlo ratio tracking vs numerical Beer-Lambert integral */
+    SampledSpectrum ref_tr = numerical_transmittance(&m, ray, ray_tmax, &swl, 1024);
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0x22334455ULL, 7ULL);
+    f64 sum_tr = 0.0;
+    constexpr i32 N = 12000;
+    for (i32 i = 0; i < N; ++i) {
+        SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, ray_tmax, &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr));
+        sum_tr += (f64)tr[0];
+    }
+    EXPECT_NEAR_F64(sum_tr / (f64)N, (f64)ref_tr[0], 0.02);
+
+    pbrt_medium_destroy(&m);
+}
+
+/* ============================================================================
+ * 3. RGBGridMedium (Chromatic RGB Unbounded + Illuminant + Ratio Tracking)
+ * ============================================================================ */
+
+static void test_rgb_grid_medium(void) {
+    constexpr i32 nx = 4, ny = 4, nz = 4;
+    Vec3f sa[nx * ny * nz], ss[nx * ny * nz], le[nx * ny * nz];
+    for (i32 z = 0; z < nz; ++z) {
+        for (i32 y = 0; y < ny; ++y) {
+            for (i32 x = 0; x < nx; ++x) {
+                i32 idx = x + nx * (y + ny * z);
+                Float fx = (Float)x / PBRT_F(3.0);
+                Float fy = (Float)y / PBRT_F(3.0);
+                sa[idx] = vec3(PBRT_F(0.2) + PBRT_F(0.6) * fx, PBRT_F(0.1) + PBRT_F(0.2) * fy, PBRT_F(0.05));
+                ss[idx] = vec3(PBRT_F(0.1), PBRT_F(0.4) + PBRT_F(0.4) * fx, PBRT_F(0.8) * fy + PBRT_F(0.1));
+                le[idx] = vec3(PBRT_F(0.3) * fx, PBRT_F(0.1), PBRT_F(0.05));
+            }
+        }
+    }
+
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    Bounds3f bounds = { vec3(0, 0, 0), vec3(1, 1, 1) };
+    PbrtMedium m;
+    pbrt_medium_init_rgb_grid(&m, xf_identity(), bounds, srgb, nx, ny, nz,
+                              sa, ss, PBRT_F(1.0), le, PBRT_F(2.0), PBRT_F(0.1), 4);
+
+    EXPECT_TRUE(pbrt_medium_is_emissive(&m));
+
+    SampledWavelengths base_swl = make_fixed_swl(PBRT_F(0.13));
+    PbrtMediumProps mp = pbrt_medium_sample_point(&m, vec3(PBRT_F(0.7), PBRT_F(0.5), PBRT_F(0.4)), &base_swl);
+    /* Verify genuinely chromatic spectra */
+    EXPECT_TRUE(cf_fabs(mp.sigma_a[0] - mp.sigma_a[2]) > PBRT_F(0.02) ||
+                cf_fabs(mp.sigma_s[0] - mp.sigma_s[2]) > PBRT_F(0.02));
+    EXPECT_TRUE(!spec_is_zero(mp.Le));
+
+    Ray ray = { vec3(-PBRT_F(0.2), PBRT_F(0.45), PBRT_F(0.55)), v3_norm(vec3(PBRT_F(1.0), PBRT_F(0.15), -PBRT_F(0.1))), PBRT_F(0.0), -1 };
+    Float tmax = PBRT_F(2.0);
+
+    /* Check DDA conservative majorant across all 4 wavelengths */
+    PbrtRayMajIter it;
+    pbrt_medium_sample_ray(&m, ray, tmax, &base_swl, &it);
+    PbrtRayMajSeg seg;
+    i32 n_segs = 0;
+    while (pbrt_ray_maj_next(&it, &seg)) {
+        for (i32 k = 0; k < 4; ++k) {
+            Float t = cf_lerp(((Float)k + PBRT_F(0.5)) / PBRT_F(4.0), seg.t_min, seg.t_max);
+            PbrtMediumProps pmp = pbrt_medium_sample_point(&m, ray_at(ray, t), &base_swl);
+            SampledSpectrum st = pmp.sigma_a + pmp.sigma_s;
+            for (i32 c = 0; c < 4; ++c)
+                EXPECT_TRUE(st[c] <= seg.sigma_maj[c] + PBRT_F(1e-3));
+        }
+        ++n_segs;
+    }
+    EXPECT_TRUE(n_segs >= 2);
+
+    /* Unbiased Hero-MIS spectral ratio tracking across cyclic hero wavelength rotations */
+    SampledSpectrum ref_tr = numerical_transmittance(&m, ray, tmax, &base_swl, 512);
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0x33445566ULL, 3ULL);
+    f64 sum_tr[4] = { 0, 0, 0, 0 };
+    constexpr i32 N = 16000;
+    for (i32 i = 0; i < N; ++i) {
+        i32 shift = i & 3;
+        SampledWavelengths swl = rotate_swl(base_swl, shift);
+        SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, tmax, &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr));
+        for (i32 c = 0; c < 4; ++c)
+            sum_tr[(c + shift) & 3] += (f64)tr[c];
+    }
+    for (i32 c = 0; c < 4; ++c)
+        EXPECT_NEAR_F64(sum_tr[c] / (f64)N, (f64)ref_tr[c], 0.025);
+
+    pbrt_medium_destroy(&m);
+}
+
+/* ============================================================================
+ * 4. Real NanoVDB Media: bunny_cloud.nvdb & explosion/fire.nvdb
+ * ============================================================================ */
+
+static void test_nanovdb_bunny_cloud(void) {
+    char bunny_path[512];
+    if (!test_scene_path(bunny_path, sizeof(bunny_path), BUNNY_NVDB_REL) ||
+        !sys_file_exists(bunny_path)) {
+        c_printf("    [SKIP] missing %s\n", BUNNY_NVDB_REL);
+        return;
+    }
+    PbrtMedium m;
+    bool ok = pbrt_medium_init_nanovdb_file(
+        &m, xf_identity(), bunny_path, "density", "temperature",
+        pbrt_spec_param_const(PBRT_F(0.5)), pbrt_spec_param_const(PBRT_F(1.5)), PBRT_F(0.1),
+        PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0));
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    EXPECT_TRUE(!pbrt_medium_is_emissive(&m));
+    EXPECT_TRUE(m.nvdb_density != nullptr);
+    EXPECT_EQ_I64(m.majorant_grid.res[0], 64);
+    EXPECT_EQ_I64(m.majorant_grid.res[1], 64);
+    EXPECT_EQ_I64(m.majorant_grid.res[2], 64);
+
+    Vec3f center = bounds3f_lerp(m.bounds, vec3_splat(PBRT_F(0.5)));
+    Vec3f diag = bounds3f_diagonal(m.bounds);
+    EXPECT_TRUE(diag.x > PBRT_F(0.0) && diag.y > PBRT_F(0.0) && diag.z > PBRT_F(0.0));
+
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    Ray ray = {
+        v3_sub(center, vec3(diag.x, PBRT_F(0.0), PBRT_F(0.0))),
+        vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)),
+        PBRT_F(0.0), -1
+    };
+    Float tmax = PBRT_F(2.0) * diag.x;
+
+    /* Verify DDA majorant conservatism and contiguity on real NanoVDB */
+    PbrtRayMajIter it;
+    pbrt_medium_sample_ray(&m, ray, tmax, &swl, &it);
+    PbrtRayMajSeg seg;
+    i32 n_segs = 0;
+    Float prev_tmax = -PBRT_F(1.0);
+    Float max_sig_seen = PBRT_F(0.0);
+    while (pbrt_ray_maj_next(&it, &seg)) {
+        if (n_segs > 0)
+            EXPECT_NEAR_F32(seg.t_min, prev_tmax, PBRT_F(1e-4));
+        prev_tmax = seg.t_max;
+        for (i32 k = 0; k < 3; ++k) {
+            Float t = cf_lerp(((Float)k + PBRT_F(0.5)) / PBRT_F(3.0), seg.t_min, seg.t_max);
+            PbrtMediumProps mp = pbrt_medium_sample_point(&m, ray_at(ray, t), &swl);
+            Float st = mp.sigma_a[0] + mp.sigma_s[0];
+            if (st > max_sig_seen) max_sig_seen = st;
+            EXPECT_TRUE(st <= seg.sigma_maj[0] + PBRT_F(1e-3));
+        }
+        ++n_segs;
+    }
+    EXPECT_TRUE(n_segs >= 16);
+    EXPECT_TRUE(max_sig_seen > PBRT_F(0.0));
+
+    /* Ratio tracking matches numerical integral through bunny cloud */
+    SampledSpectrum ref_tr = numerical_transmittance(&m, ray, tmax, &swl, 1024);
+    EXPECT_TRUE(ref_tr[0] > PBRT_F(0.001) && ref_tr[0] < PBRT_F(0.999));
+
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0x44556677ULL, 11ULL);
+    f64 sum_tr = 0.0;
+    constexpr i32 N = 4096;
+    for (i32 i = 0; i < N; ++i) {
+        SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, tmax, &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr));
+        sum_tr += (f64)tr[0];
+    }
+    EXPECT_NEAR_F64(sum_tr / (f64)N, (f64)ref_tr[0], 0.03);
+
+    pbrt_medium_destroy(&m);
+}
+
+static void test_nanovdb_explosion_fire(void) {
+    char fire_path[512];
+    if (!test_scene_path(fire_path, sizeof(fire_path), FIRE_NVDB_REL) ||
+        !sys_file_exists(fire_path)) {
+        c_printf("    [SKIP] missing %s\n", FIRE_NVDB_REL);
+        return;
+    }
+    /* Exact explosion.pbrt parameters: temperaturecutoff=1, temperaturescale=100, Lescale=5 */
+    PbrtMedium m;
+    bool ok = pbrt_medium_init_nanovdb_file(
+        &m, xf_identity(), fire_path, "density", "temperature",
+        pbrt_spec_param_const(PBRT_F(10.0)), pbrt_spec_param_const(PBRT_F(10.0)), PBRT_F(1.0),
+        PBRT_F(0.0), PBRT_F(5.0), PBRT_F(1.0), PBRT_F(100.0));
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    EXPECT_TRUE(m.nvdb_density != nullptr);
+    EXPECT_TRUE(m.nvdb_temperature != nullptr);
+    EXPECT_TRUE(pbrt_medium_is_emissive(&m));
+
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    /* Probe volume to find both hot emissive points and cold non-emissive points */
+    i32 n_hot = 0, n_cold = 0;
+    Float max_le = PBRT_F(0.0);
+    for (i32 iz = 0; iz < 10; ++iz) {
+        for (i32 iy = 0; iy < 10; ++iy) {
+            for (i32 ix = 0; ix < 10; ++ix) {
+                Vec3f u = vec3(((Float)ix + PBRT_F(0.5)) / PBRT_F(10.0),
+                               ((Float)iy + PBRT_F(0.5)) / PBRT_F(10.0),
+                               ((Float)iz + PBRT_F(0.5)) / PBRT_F(10.0));
+                Vec3f p = bounds3f_lerp(m.bounds, u);
+                PbrtMediumProps mp = pbrt_medium_sample_point(&m, p, &swl);
+                EXPECT_TRUE(!spec_has_nan(mp.Le));
+                if (mp.Le[0] > PBRT_F(0.0)) {
+                    ++n_hot;
+                    if (mp.Le[0] > max_le) max_le = mp.Le[0];
+                    /* Cross-check exact blackbody formula */
+                    f32 pw[3] = { (f32)p.x, (f32)p.y, (f32)p.z };
+                    Float raw_t = c_nanovdb_sample_world(m.nvdb_temperature, pw);
+                    Float T = (raw_t - PBRT_F(1.0)) * PBRT_F(100.0);
+                    EXPECT_TRUE(T > PBRT_F(100.0));
+                    SampledSpectrum exp_le = spec_splat(PBRT_F(5.0)) * pbrt_blackbody_sample(T, true, &swl);
+                    EXPECT_NEAR_F32(mp.Le[0], exp_le[0], PBRT_F(1e-4) * exp_le[0] + PBRT_F(1e-5));
+                } else {
+                    ++n_cold;
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(n_hot > 0);
+    EXPECT_TRUE(n_cold > 0);
+    EXPECT_TRUE(max_le > PBRT_F(0.1));
+
+    /* Ratio tracking through fireball: zero NaNs/Infs, valid transmittance */
+    Vec3f center = bounds3f_lerp(m.bounds, vec3_splat(PBRT_F(0.5)));
+    Vec3f diag = bounds3f_diagonal(m.bounds);
+    Ray ray = { v3_sub(center, vec3(diag.x, PBRT_F(0.0), PBRT_F(0.0))), vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.0), -1 };
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0x55667788ULL, 13ULL);
+    for (i32 i = 0; i < 256; ++i) {
+        SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, PBRT_F(2.0) * diag.x, &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr));
+        for (i32 c = 0; c < 4; ++c)
+            EXPECT_TRUE(cf_isfinite(tr[c]) && tr[c] >= PBRT_F(0.0));
+    }
+
+    pbrt_medium_destroy(&m);
+}
+
+/* ============================================================================
+ * 5. #535 Ratio-Tracking Safety Guards (Zero sigma_maj, Subnormal, T_maj->0, Inf)
+ * ============================================================================ */
+
+static bool dummy_always_continue_cb(Vec3f p, PbrtMediumProps mp,
+                                     SampledSpectrum sigma_maj,
+                                     SampledSpectrum T_maj, void *ctx) {
+    (void)p; (void)mp; (void)sigma_maj; (void)T_maj;
+    i32 *count = (i32 *)ctx;
+    ++(*count);
+    return (*count) < 64;
+}
+
+static bool capture_first_event(Vec3f p, PbrtMediumProps props, SampledSpectrum majorant,
+                                SampledSpectrum tr, void *ctx) {
+    (void)props;
+    (void)majorant;
+    Float *event = ctx;
+    event[0] = p.z;
+    event[1] = tr[0];
+    return false;
+}
+
+static bool capture_collision_point(Vec3f p, PbrtMediumProps props, SampledSpectrum majorant,
+                                    SampledSpectrum tr, void *ctx) {
+    (void)props;
+    (void)majorant;
+    (void)tr;
+    *(Vec3f *)ctx = p;
+    return false;
+}
+
+static void test_majorant_scatter_position(void) {
+    // First collisions from the CPU fog_neutral scene. The shadow RNG hashes
+    // every bit of p: neither reciprocal multiplication nor reassociation is safe.
+    static const struct { Vec3f direction; Float u; Vec3f point; } samples[] = {
+        {{-PBRT_F(0.17148483), -PBRT_F(0.4331907), PBRT_F(0.8848382)}, PBRT_F(0.89239603),
+         {-PBRT_F(1.5291632), -PBRT_F(3.8628447), PBRT_F(7.8902726)}},
+        {{-PBRT_F(0.4130139), -PBRT_F(0.38155666), PBRT_F(0.82694256)}, PBRT_F(0.90060216),
+         {-PBRT_F(3.8139772), -PBRT_F(3.5234852), PBRT_F(7.6364017)}},
+        {{-PBRT_F(0.35857248), -PBRT_F(0.36075738), PBRT_F(0.8609761)}, PBRT_F(0.8189316),
+         {-PBRT_F(2.4510298), -PBRT_F(2.4659648), PBRT_F(5.8852205)}},
+    };
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 535, 1);
+    PbrtMedium m;
+    pbrt_medium_init_homogeneous(&m, pbrt_spec_param_const(PBRT_F(.10)), pbrt_spec_param_const(PBRT_F(.15)),
+                                 1, pbrt_spec_param_const(0), 0, 0);
+    for (i32 i = 0; i < 3; ++i) {
+        Ray ray = ray_make(vec3(0, 0, 0), samples[i].direction, 0, -1);
+        Vec3f p = {};
+        pbrt_sample_t_maj(&m, ray, PBRT_INF, samples[i].u, &rng, &swl, capture_collision_point, &p);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(p.x == samples[i].point.x && p.y == samples[i].point.y && p.z == samples[i].point.z);
+#else
+        EXPECT_NEAR_F32(p.x, samples[i].point.x, 1e-5);
+        EXPECT_NEAR_F32(p.y, samples[i].point.y, 1e-5);
+        EXPECT_NEAR_F32(p.z, samples[i].point.z, 1e-5);
+#endif
+    }
+    // Second collision, nonzero origin. A separate multiply and add changes
+    // all three coordinates in this recorded fog_neutral sample.
+    Ray next = ray_make(vec3(-PBRT_F(.4865855), -PBRT_F(.61537629), PBRT_F(1.5193783)),
+                        vec3(-PBRT_F(.89092582), -PBRT_F(.24332856), -PBRT_F(.38346118)), 0, -1);
+    Vec3f p = {};
+    pbrt_sample_t_maj(&m, next, PBRT_INF, PBRT_F(.61387312), &rng, &swl, capture_collision_point, &p);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(p.x == -PBRT_F(3.8777673) && p.y == -PBRT_F(1.5415717) && p.z == PBRT_F(.059788112));
+#else
+    EXPECT_NEAR_F32(p.x, -3.8777673, 1e-5);
+    EXPECT_NEAR_F32(p.y, -1.5415717, 1e-5);
+    EXPECT_NEAR_F32(p.z, .059788112, 1e-5);
+#endif
+    pbrt_medium_destroy(&m);
+}
+
+static void test_grid_boundary_and_ray_inverse(void) {
+    /* Camera ray from (0,0,0) under Translate(0,-1.6,5)^-1 gets conservative
+     * translation rounding error (+|mInv[i][3]|, ISS-49), advancing rayMed.o
+     * strictly into voxel (7, 6, 1) with no spurious zero-length segment. */
+    Transform xf = xf_translate(vec3(PBRT_F(0.0), -PBRT_F(1.6), PBRT_F(5.0)));
+    Vec3f rd = vec3(-PBRT_F(0.421390265), PBRT_F(0.343649507), PBRT_F(0.839246869));
+    Bounds3f bounds = { vec3(-PBRT_F(5.0), -PBRT_F(1.0), -PBRT_F(6.0)), vec3(PBRT_F(5.0), PBRT_F(5.0), PBRT_F(3.0)) };
+    const Float density[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    PbrtMedium m;
+    pbrt_medium_init_uniform_grid(
+        &m, xf, bounds,
+        pbrt_spec_param_const(PBRT_F(0.1)), pbrt_spec_param_const(PBRT_F(0.15)), PBRT_F(1.0),
+        PBRT_F(0.0), 2, 2, 2, density,
+        nullptr, PBRT_F(1.0), PBRT_F(0.0),
+        pbrt_spec_param_const(PBRT_F(0.0)), nullptr, 0, 0, 0, PBRT_F(0.0), 16);
+
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    Ray ray = ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), rd, PBRT_F(0.0), -1);
+    PbrtRayMajIter it;
+    pbrt_medium_sample_ray(&m, ray, PBRT_F(100.0), &swl, &it);
+    PbrtRayMajSeg s0, s1, s2;
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &s0));
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &s1));
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &s2));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(s0.t_min == PBRT_F(0.0) && s0.t_max == PBRT_F(0.0727474317));
+    EXPECT_TRUE(s1.t_min == PBRT_F(0.0727474317) && s1.t_max == PBRT_F(0.148941949));
+    EXPECT_TRUE(s2.t_min == PBRT_F(0.148941949) && s2.t_max == PBRT_F(0.819185734));
+#else
+    EXPECT_TRUE(s0.t_min == 0.0 && c_fabs(s0.t_max - 0.0727489889) < 1e-5);
+    EXPECT_TRUE(s1.t_min == s0.t_max && c_fabs(s1.t_max - 0.148943067) < 1e-5);
+    EXPECT_TRUE(s2.t_min == s1.t_max && c_fabs(s2.t_max - 0.819187) < 1e-4);
+#endif
+
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0ULL, 1ULL);
+    Vec3f hit = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+    pbrt_sample_t_maj(&m, ray, PBRT_F(100.0), PBRT_F(0.01), &rng, &swl, capture_collision_point, &hit);
+    Float hit_t = v3_len(hit);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(hit_t > PBRT_F(0.039) && hit_t < PBRT_F(0.042));
+#else
+    /* With 53-bit RNG draws in FP64, the collision can land in either segment. */
+    EXPECT_TRUE(hit_t > 0.0 && hit_t < 100.0);
+#endif
+
+    pbrt_medium_destroy(&m);
+}
+
+static void test_exponential_rounding(void) {
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    // -logf(1-u) is rounded before division; these variates distinguish
+    // the CPU kernel from both the shorter series and the FP32-only log.
+    EXPECT_TRUE(pbrt_sample_exponential(PBRT_F(0x1p-23), 1) == PBRT_F(0x1p-23));
+    EXPECT_TRUE(pbrt_sample_exponential(PBRT_F(0x1.c3a9cp-3), 1) == PBRT_F(0x1.fe437ap-3));
+    EXPECT_TRUE(pbrt_sample_exponential(PBRT_F(0x1.c7362p-2), 1) == PBRT_F(0x1.2d097ep-1));
+    EXPECT_TRUE(pbrt_sample_exponential(PBRT_F(0x1.5485fep-1), 1) == PBRT_F(0x1.180862p+0));
+#else
+    EXPECT_NEAR_F32(pbrt_sample_exponential(0x1p-23, 1.0), -c_log(1.0 - 0x1p-23), 1e-15);
+    EXPECT_NEAR_F32(pbrt_sample_exponential(0x1.c3a9cp-3, 1.0), -c_log(1.0 - 0x1.c3a9cp-3), 1e-15);
+    EXPECT_NEAR_F32(pbrt_sample_exponential(0x1.c7362p-2, 1.0), -c_log(1.0 - 0x1.c7362p-2), 1e-15);
+    EXPECT_NEAR_F32(pbrt_sample_exponential(0x1.5485fep-1, 1.0), -c_log(1.0 - 0x1.5485fep-1), 1e-15);
+#endif
+}
+
+static void test_exponential_support(void) {
+    EXPECT_TRUE(cf_isfinite(pbrt_sample_exponential(PBRT_ONE_MINUS_EPS, 1)));
+    EXPECT_TRUE(pbrt_sample_exponential(1, 1) == PBRT_INF);
+}
+
+static void test_majorant_float_events(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    Ray ray = { vec3(0, 0, 0), vec3(0, 0, 1), PBRT_F(0.0), -1 };
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 535, 1);
+    PbrtMedium m;
+    pbrt_medium_init_homogeneous(&m, pbrt_spec_param_const(1), pbrt_spec_param_const(0), 1,
+                                 pbrt_spec_param_const(0), 0, 0);
+    /* Both the surviving segment and a collision use v4 FastExp. */
+    Float event[2] = { -1, -1 };
+    SampledSpectrum tr = pbrt_sample_t_maj(&m, ray, PBRT_F(0.25), PBRT_F(0.75), &rng, &swl, capture_first_event, event);
+    EXPECT_TRUE(event[0] == -1 && tr[0] == pbrt_fast_exp(-PBRT_F(0.25)));
+    pbrt_sample_t_maj(&m, ray, 2, PBRT_F(0.75), &rng, &swl, capture_first_event, event);
+    EXPECT_TRUE(event[0] > 0 && event[1] == pbrt_fast_exp(-event[0]));
+    pbrt_medium_destroy(&m);
+
+    /* 128 + log(2) / 1e8 rounds to 128. Advancing one ULP instead
+       inserts a huge optical depth and loses the first event. */
+    const Float density[] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    Bounds3f b = { vec3(-1, -1, 128), vec3(1, 1, 129) };
+    pbrt_medium_init_uniform_grid(&m, xf_identity(), b, pbrt_spec_param_const(PBRT_F(1e8)),
+        pbrt_spec_param_const(0), 1, 0, 2, 2, 2, density, nullptr, 1, 1,
+        pbrt_spec_param_const(0), nullptr, 0, 0, 0, 0, 1);
+    event[0] = event[1] = -1;
+    pbrt_sample_t_maj(&m, ray, 200, PBRT_F(0.5), &rng, &swl, capture_first_event, event);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(event[0] == 128 && event[1] == 1);
+#else
+    /* In FP64, 128 + log(2)/1e8 > 128 so the event sits strictly inside [128, 129]. */
+    EXPECT_TRUE(event[0] >= 128.0 && event[0] < 128.00001 && event[1] > 0.0 && event[1] <= 1.0);
+#endif
+    pbrt_medium_destroy(&m);
+}
+
+static void test_ratio_tracking_535_guards(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    Ray ray = { vec3(0, 0, 0), vec3(0, 0, 1), PBRT_F(0.0), -1 };
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0x535ULL, 1ULL);
+
+    /* Case A: sigma_a = sigma_s = 0, t_max = +Inf */
+    {
+        PbrtMedium m;
+        pbrt_medium_init_homogeneous(&m, pbrt_spec_param_const(PBRT_F(0.0)),
+                                     pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(1.0),
+                                     pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(0.0), PBRT_F(0.0));
+        SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, PBRT_INF, &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr));
+        for (i32 c = 0; c < 4; ++c)
+            EXPECT_NEAR_F32(tr[c], PBRT_F(1.0), PBRT_F(1e-6));
+        pbrt_medium_destroy(&m);
+    }
+
+    /* Case B: Subnormal sigma_maj = 1e-40 (reciprocal 1/sigma_maj overflows to Inf!) */
+    {
+        PbrtMedium m;
+        pbrt_medium_init_homogeneous(&m, pbrt_spec_param_const(PBRT_F(1e-40)),
+                                     pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(1.0),
+                                     pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(0.0), PBRT_F(0.0));
+        SampledSpectrum tr_fin = pbrt_medium_tr_ratio(&m, ray, PBRT_F(100.0), &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr_fin));
+        EXPECT_NEAR_F32(tr_fin[0], PBRT_F(1.0), PBRT_F(1e-5));
+
+        SampledSpectrum tr_inf = pbrt_medium_tr_ratio(&m, ray, PBRT_INF, &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr_inf));
+        EXPECT_TRUE(cf_isfinite(tr_inf[0]) && tr_inf[0] >= PBRT_F(0.0) && tr_inf[0] <= PBRT_F(1.0));
+        pbrt_medium_destroy(&m);
+    }
+
+    /* Case C: Huge optical depth (T_maj underflows to 0) */
+    {
+        PbrtMedium m;
+        pbrt_medium_init_homogeneous(&m, pbrt_spec_param_const(PBRT_F(1e5)),
+                                     pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(1.0),
+                                     pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(0.0), PBRT_F(0.0));
+        SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, PBRT_F(1000.0), &rng, &swl);
+        EXPECT_TRUE(!spec_has_nan(tr));
+        for (i32 c = 0; c < 4; ++c)
+            EXPECT_NEAR_F32(tr[c], PBRT_F(0.0), PBRT_F(1e-6));
+
+        i32 calls = 0;
+        SampledSpectrum trem = pbrt_sample_t_maj(&m, ray, PBRT_INF, PBRT_F(0.5), &rng, &swl,
+                                                 dummy_always_continue_cb, &calls);
+        EXPECT_TRUE(!spec_has_nan(trem));
+        pbrt_medium_destroy(&m);
+    }
+
+    /* Case D: Chromatic zero hero sigma_maj[0] == 0 while sigma_maj[1..3] > 0 */
+    {
+        /* Piecewise linear: 0 below 490nm, 4.0 above 500nm */
+        const Float pairs[8] = { PBRT_F(360.0), PBRT_F(0.0), PBRT_F(490.0), PBRT_F(0.0), PBRT_F(500.0), PBRT_F(4.0), PBRT_F(830.0), PBRT_F(4.0) };
+        PbrtMedium m;
+        pbrt_medium_init_homogeneous(
+            &m,
+            pbrt_spec_param_piecewise(pairs, 8, false),
+            pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(1.0),
+            pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(0.0), PBRT_F(0.0));
+
+        SampledWavelengths base_swl = make_fixed_swl(PBRT_F(0.05)); /* lambda[0] ~ 383nm => sigma[0]==0 */
+        PbrtMediumProps mp = pbrt_medium_sample_point(&m, vec3(0, 0, 0), &base_swl);
+        EXPECT_NEAR_F32(mp.sigma_a[0], PBRT_F(0.0), PBRT_F(1e-6));
+        EXPECT_TRUE(mp.sigma_a[2] > PBRT_F(3.5));
+
+        f64 sum_tr[4] = { 0, 0, 0, 0 };
+        constexpr i32 N = 4096;
+        Float dist = PBRT_F(0.4);
+        for (i32 i = 0; i < N; ++i) {
+            i32 shift = i & 3;
+            SampledWavelengths rswl = rotate_swl(base_swl, shift);
+            SampledSpectrum tr = pbrt_medium_tr_ratio(&m, ray, dist, &rng, &rswl);
+            EXPECT_TRUE(!spec_has_nan(tr));
+            for (i32 c = 0; c < 4; ++c) {
+                EXPECT_TRUE(cf_isfinite(tr[c]));
+                sum_tr[(c + shift) & 3] += (f64)tr[c];
+            }
+        }
+        /* Wavelength 0 has sigma=0 => Tr=1.0; wavelengths with sigma=4 => Tr=exp(-1.6) */
+        EXPECT_NEAR_F64(sum_tr[0] / (f64)N, 1.0, 0.03);
+        EXPECT_NEAR_F64(sum_tr[2] / (f64)N, (f64)cf_exp(-PBRT_F(4.0) * dist), 0.03);
+        pbrt_medium_destroy(&m);
+    }
+}
+
+/* ============================================================================
+ * 6. Delta Lights: Point, Distant, Spot
+ * ============================================================================ */
+
+static void test_point_distant_spot_lights(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.31));
+    Bounds3f scene_bounds = { vec3(-10, -10, -10), vec3(10, 10, 10) };
+
+    /* PointLight */
+    {
+        PbrtLight l;
+        pbrt_light_init_point(&l, xf_translate(vec3(3, 4, 0)),
+                              pbrt_spec_param_const(PBRT_F(2.5)), PBRT_F(2.0), -1);
+        pbrt_light_preprocess(&l, scene_bounds);
+
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), PBRT_F(0.0));
+        PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(ls.valid && ls.is_delta);
+        /* dist^2 = 25, I = 5.0 => L = 5/25 = 0.2 */
+        EXPECT_NEAR_F32(ls.L[0], PBRT_F(0.2), PBRT_F(1e-5));
+        EXPECT_NEAR_F32(ls.pdf, PBRT_F(1.0), PBRT_F(1e-6));
+        EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, ls.wi, true), PBRT_F(0.0), PBRT_F(1e-6));
+
+        SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+        EXPECT_NEAR_F32(phi[0], PBRT_F(4.0) * PBRT_PI * PBRT_F(5.0), PBRT_F(1e-4));
+
+        PbrtLightLeSample le = pbrt_light_sample_le(&l, vec2(PBRT_F(0.3), PBRT_F(0.7)), vec2(PBRT_F(0.4), PBRT_F(0.6)), &swl, PBRT_F(0.0), nullptr, nullptr);
+        EXPECT_TRUE(le.valid);
+        Float pdf_pos = PBRT_F(0.0), pdf_dir = PBRT_F(0.0);
+        pbrt_light_pdf_le_inf(&l, le.ray, &pdf_pos, &pdf_dir);
+        EXPECT_NEAR_F32(pdf_pos, PBRT_F(0.0), PBRT_F(1e-6));
+        EXPECT_NEAR_F32(pdf_dir, le.pdf_dir, PBRT_F(1e-6));
+        pbrt_light_pdf_le_pos(&l, le.p_light, le.n_light, le.uv_light, le.ray.d, &pdf_pos, &pdf_dir);
+        EXPECT_NEAR_F32(pdf_dir, le.pdf_dir, PBRT_F(1e-6));
+        EXPECT_NEAR_F32(le.L[0] / le.pdf_dir, phi[0], PBRT_F(1e-4));
+
+        PbrtLightBounds lb;
+        EXPECT_TRUE(pbrt_light_bounds(&l, &lb));
+        EXPECT_NEAR_F32(lb.cos_theta_o, -PBRT_F(1.0), PBRT_F(1e-6));
+        EXPECT_NEAR_F32(lb.cos_theta_e, PBRT_F(0.0), PBRT_F(1e-6));
+        pbrt_light_destroy(&l);
+    }
+
+    /* PointLight::Bounds uses the maximum of the tabulated emission, not
+     * the product of maxima or the peak outside the visible range. */
+    {
+        const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+        PbrtSpecParam sources[] = {
+            pbrt_spec_param_rgb_illuminant(cs, vec3(1, 0, 0)),
+            pbrt_spec_param_rgb_illuminant(cs, vec3(0, 0, 1)),
+            pbrt_spec_param_blackbody(2500),
+        };
+        for (int j = 0; j < 3; ++j) {
+            PbrtLight light;
+            pbrt_light_init_point(&light, xf_identity(), sources[j], PBRT_F(1.0), -1);
+            PbrtLightBounds bounds;
+            EXPECT_TRUE(pbrt_light_bounds(&light, &bounds));
+            Float peak = 0;
+            for (int nm = 360; nm <= 830; ++nm)
+                peak = cf_max(peak, pbrt_spec_param_eval(&sources[j], (Float)nm));
+            EXPECT_NEAR_F32(bounds.phi, PBRT_F(4.0) * PBRT_PI * peak, PBRT_F(2e-6));
+            pbrt_light_destroy(&light);
+        }
+    }
+
+    /* DistantLight */
+    {
+        PbrtLight l;
+        pbrt_light_init_distant(&l, xf_rotate(PBRT_F(30.0), vec3(1, 0, 0)),
+                                pbrt_spec_param_const(PBRT_F(3.0)), PBRT_F(1.5));
+        pbrt_light_preprocess(&l, scene_bounds);
+        EXPECT_TRUE(l.scene_radius > PBRT_F(17.0));
+
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(1, 2, 3), PBRT_F(0.0));
+        PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx, vec2(PBRT_F(0.2), PBRT_F(0.8)), &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(ls.valid && ls.is_delta);
+        EXPECT_NEAR_F32(ls.L[0], PBRT_F(4.5), PBRT_F(1e-5));
+        EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, ls.wi, false), PBRT_F(0.0), PBRT_F(1e-6));
+
+        SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+        EXPECT_NEAR_F32(phi[0], PBRT_PI * l.scene_radius * l.scene_radius * PBRT_F(4.5), PBRT_F(1e-2));
+
+        PbrtLightLeSample le = pbrt_light_sample_le(&l, vec2(PBRT_F(0.25), PBRT_F(0.75)), vec2(PBRT_F(0.1), PBRT_F(0.9)), &swl, PBRT_F(0.0), nullptr, nullptr);
+        EXPECT_TRUE(le.valid);
+        Float pdf_pos = PBRT_F(0.0), pdf_dir = PBRT_F(0.0);
+        pbrt_light_pdf_le_inf(&l, le.ray, &pdf_pos, &pdf_dir);
+        EXPECT_NEAR_F32(pdf_pos, le.pdf_pos, PBRT_F(1e-6));
+        EXPECT_NEAR_F32(pdf_dir, PBRT_F(0.0), PBRT_F(1e-6));
+        EXPECT_NEAR_F32(le.L[0] / le.pdf_pos, phi[0], PBRT_F(1e-1));
+
+        PbrtLightBounds lb;
+        EXPECT_TRUE(!pbrt_light_bounds(&l, &lb));
+        pbrt_light_destroy(&l);
+    }
+
+    /* SpotLight (smooth falloff + degenerate hard-edge total_width == falloff_start) */
+    for (i32 mode = 0; mode < 2; ++mode) {
+        Float tw = PBRT_F(40.0);
+        Float fs = (mode == 0) ? PBRT_F(20.0) : PBRT_F(40.0);
+        PbrtLight l;
+        pbrt_light_init_spot(&l, xf_identity(), pbrt_spec_param_const(PBRT_F(2.0)), PBRT_F(1.5), tw, fs, -1);
+        pbrt_light_preprocess(&l, scene_bounds);
+
+        /* Inside inner cone: full intensity */
+        PbrtLightLiSample ls_in = pbrt_light_sample_li(
+            &l, pbrt_light_ctx_point(vec3(0, 0, PBRT_F(2.0)), PBRT_F(0.0)),
+            vec2(0, 0), &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(ls_in.valid);
+        EXPECT_NEAR_F32(ls_in.L[0], PBRT_F(3.0) / PBRT_F(4.0), PBRT_F(1e-5));
+
+        /* Outside total cone: zero */
+        PbrtLightLiSample ls_out = pbrt_light_sample_li(
+            &l, pbrt_light_ctx_point(vec3(PBRT_F(2.0), 0, PBRT_F(0.1)), PBRT_F(0.0)),
+            vec2(0, 0), &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(!ls_out.valid);
+
+        /* Phi matches SampleLe (exact importance sampling!) and PDF_Le matches SampleLe */
+        SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+        PbrtRNG rng;
+        pbrt_rng_set_sequence(&rng, 0x7711ULL + (u64)mode, 1ULL);
+        f64 sum_est = 0.0;
+        constexpr i32 N = 1024;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u1 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLeSample le = pbrt_light_sample_le(&l, u1, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, PBRT_F(0.0), nullptr, nullptr);
+            EXPECT_TRUE(le.valid && le.pdf_dir > PBRT_F(0.0));
+            Float ppos = PBRT_F(0.0), pdir = PBRT_F(0.0);
+            pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
+            EXPECT_NEAR_F32(pdir, le.pdf_dir, PBRT_F(1e-4));
+            /* SpotLight SampleLe is zero-variance: every single sample equals Phi! */
+            EXPECT_NEAR_F32(le.L[0] / le.pdf_dir, phi[0], PBRT_F(1e-3) * phi[0] + PBRT_F(1e-4));
+            sum_est += (f64)(le.L[0] / le.pdf_dir);
+        }
+        EXPECT_NEAR_F64(sum_est / (f64)N, (f64)phi[0], 0.01 * (f64)phi[0] + 1e-3);
+        pbrt_light_destroy(&l);
+    }
+}
+
+/* ============================================================================
+ * 7. ProjectionLight & GoniometricLight
+ * ============================================================================ */
+
+static Vec3f synth_quadrant_img(i32 x, i32 y, i32 w, i32 h) {
+    Float u = ((Float)x + PBRT_F(0.5)) / (Float)w;
+    Float v = ((Float)y + PBRT_F(0.5)) / (Float)h;
+    if (u < PBRT_F(0.5) && v < PBRT_F(0.5)) return vec3(PBRT_F(4.0), PBRT_F(2.0), PBRT_F(1.0));
+    if (u >= PBRT_F(0.5) && v >= PBRT_F(0.5)) return vec3(PBRT_F(0.5), PBRT_F(1.5), PBRT_F(3.0));
+    return vec3(PBRT_F(0.2), PBRT_F(0.2), PBRT_F(0.2));
+}
+
+static void test_projection_goniometric_lights(void) {
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.45));
+    Bounds3f scene_bounds = { vec3(-10, -10, -10), vec3(10, 10, 10) };
+
+    /* ProjectionLight */
+    {
+        CImage img = make_synth_image(16, 16, synth_quadrant_img);
+        PbrtLight l;
+        EXPECT_TRUE(pbrt_light_init_projection(&l, xf_identity(), img, true, srgb, PBRT_F(1.0), PBRT_F(60.0), -1));
+        pbrt_light_preprocess(&l, scene_bounds);
+
+        /* Inside frustum */
+        PbrtLightLiSample ls_in = pbrt_light_sample_li(
+            &l, pbrt_light_ctx_point(vec3(-PBRT_F(0.3), PBRT_F(0.2), PBRT_F(2.0)), PBRT_F(0.0)),
+            vec2(0, 0), &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(ls_in.valid && ls_in.L[0] > PBRT_F(0.0));
+
+        /* Behind projector => zero */
+        PbrtLightLiSample ls_behind = pbrt_light_sample_li(
+            &l, pbrt_light_ctx_point(vec3(PBRT_F(0.0), PBRT_F(0.0), -PBRT_F(2.0)), PBRT_F(0.0)),
+            vec2(0, 0), &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(!ls_behind.valid);
+
+        /* SampleLe / PDF_Le consistency and Monte Carlo power match */
+        SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+        PbrtRNG rng;
+        pbrt_rng_set_sequence(&rng, 0x8811ULL, 1ULL);
+        f64 sum_phi = 0.0;
+        constexpr i32 N = 4096;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u1 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLeSample le = pbrt_light_sample_le(&l, u1, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, PBRT_F(0.0), nullptr, nullptr);
+            EXPECT_TRUE(le.valid && le.pdf_dir > PBRT_F(0.0));
+            Float ppos = PBRT_F(0.0), pdir = PBRT_F(0.0);
+            pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
+            EXPECT_NEAR_F32(pdir, le.pdf_dir, PBRT_F(1e-3) * le.pdf_dir + PBRT_F(1e-4));
+            sum_phi += (f64)(le.L[0] / le.pdf_dir);
+        }
+        EXPECT_NEAR_F64(sum_phi / (f64)N, (f64)phi[0], 0.03 * (f64)phi[0] + 1e-3);
+        /* Compare against uniform-hemisphere integral of SampleLi*d^2 over frustum */
+        f64 sum_ref = 0.0;
+        constexpr i32 M = 16384;
+        for (i32 i = 0; i < M; ++i) {
+            Vec3f w = pbrt_sample_uniform_hemisphere(vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+            PbrtLightLiSample ls = pbrt_light_sample_li(
+                &l, pbrt_light_ctx_point(w, PBRT_F(0.0)), vec2(0, 0), &swl, true, nullptr, nullptr);
+            if (ls.valid)
+                sum_ref += (f64)ls.L[0] * (2.0 * (f64)PBRT_PI);
+        }
+        EXPECT_NEAR_F64(sum_phi / (f64)N, sum_ref / (f64)M, 0.05 * (sum_ref / (f64)M) + 1e-3);
+        pbrt_light_destroy(&l);
+    }
+
+    /* In scan order, 2^24 + 1 rounds to 2^24 at every step. The reference
+     * Phi uses a Float sum, not a double sum rounded after the last pixel. */
+    {
+        CImage img = make_synth_image(2, 2, synth_quadrant_img);
+        for (i32 i = 0; i < 4; ++i)
+            img.pixels_f32[3 * i] = i == 0 ? PBRT_F(0x1p24) : PBRT_F(1.0);
+        PbrtLight l;
+        EXPECT_TRUE(pbrt_light_init_goniometric(&l, xf_identity(),
+                                                pbrt_spec_param_const(PBRT_F(1.0)), PBRT_F(1.0),
+                                                img, true, -1));
+        SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        for (i32 i = 0; i < 4; ++i)
+            EXPECT_TRUE(phi[i] == PBRT_PI * PBRT_F(0x1p24));
+        PbrtLightBounds bounds;
+        EXPECT_TRUE(pbrt_light_bounds(&l, &bounds));
+        EXPECT_TRUE(bounds.phi == PBRT_PI * PBRT_F(0x1p24));
+#else
+        for (i32 i = 0; i < 4; ++i)
+            EXPECT_NEAR_F32(phi[i], PBRT_PI * (0x1p24 + 3.0), 1e-6);
+        PbrtLightBounds bounds;
+        EXPECT_TRUE(pbrt_light_bounds(&l, &bounds));
+        EXPECT_NEAR_F32(bounds.phi, PBRT_PI * (0x1p24 + 3.0), 1e-6);
+#endif
+        pbrt_light_destroy(&l);
+    }
+
+    /* Projection uses the maximum channel per pixel; area bounds add all
+     * channels in scan order. The first value dominates in Float only. */
+    {
+        CImage img = make_synth_image(2, 2, synth_quadrant_img);
+        for (int i = 0; i < 12; ++i)
+            img.pixels_f32[i] = i == 0 ? PBRT_F(0x1p24) : PBRT_F(1.0);
+        PbrtLight l;
+        PbrtLightBounds bounds;
+        EXPECT_TRUE(pbrt_light_init_projection(&l, xf_identity(), img, false, srgb, PBRT_F(1.0), PBRT_F(60.0), -1));
+        EXPECT_TRUE(pbrt_light_bounds(&l, &bounds));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(bounds.phi == PBRT_F(0x1p22));
+#else
+        EXPECT_NEAR_F32(bounds.phi, (0x1p24 + 3.0) * 0.25, 1e-6);
+#endif
+        pbrt_light_destroy(&l);
+        PbrtLightShape tri = pbrt_lshape_triangle(vec3(0, 0, 0), vec3(2, 0, 0), vec3(0, 1, 0),
+                                                  nullptr, nullptr, 0, false);
+        pbrt_light_init_diffuse_area(&l, xf_identity(), tri, pbrt_spec_param_const(PBRT_F(1.0)),
+                                     &img, true, srgb, PBRT_F(1.0), false, -1, false, -1);
+        EXPECT_TRUE(pbrt_light_bounds(&l, &bounds));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(bounds.phi == (PBRT_F(0x1p24) / PBRT_F(12.0)) * PBRT_PI);
+#else
+        EXPECT_NEAR_F32(bounds.phi, ((0x1p24 + 11.0) / 12.0) * PBRT_PI, 1e-6);
+#endif
+        pbrt_light_destroy(&l);
+    }
+
+    /* GoniometricLight */
+    {
+        CImage img = make_synth_image(16, 16, synth_quadrant_img);
+        PbrtLight l;
+        EXPECT_TRUE(pbrt_light_init_goniometric(&l, xf_identity(),
+                                                pbrt_spec_param_const(PBRT_F(2.0)), PBRT_F(1.0),
+                                                img, true, -1));
+        pbrt_light_preprocess(&l, scene_bounds);
+
+        PbrtRNG rng;
+        pbrt_rng_set_sequence(&rng, 0x8822ULL, 1ULL);
+        f64 sum_phi = 0.0;
+        constexpr i32 N = 4096;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u1 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLeSample le = pbrt_light_sample_le(&l, u1, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, PBRT_F(0.0), nullptr, nullptr);
+            EXPECT_TRUE(le.valid && le.pdf_dir > PBRT_F(0.0));
+            Float ppos = PBRT_F(0.0), pdir = PBRT_F(0.0);
+            pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
+            EXPECT_NEAR_F32(pdir, le.pdf_dir, PBRT_F(1e-3) * le.pdf_dir + PBRT_F(1e-4));
+            sum_phi += (f64)(le.L[0] / le.pdf_dir);
+        }
+        SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+        EXPECT_NEAR_F64(sum_phi / (f64)N, (f64)phi[0], 0.04 * (f64)phi[0] + 1e-2);
+        pbrt_light_destroy(&l);
+    }
+}
+
+/* ============================================================================
+ * 8. UniformInfiniteLight (4 * pi^2 * R^2 Power Parity!)
+ * ============================================================================ */
+
+static void test_uniform_infinite_light(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.51));
+    Bounds3f scene_bounds = { vec3(-4, -3, -2), vec3(4, 3, 2) };
+
+    PbrtLight l;
+    pbrt_light_init_uniform_infinite(&l, xf_identity(), pbrt_spec_param_const(PBRT_F(2.0)), PBRT_F(1.5));
+    pbrt_light_preprocess(&l, scene_bounds);
+
+    Float R = l.scene_radius;
+    EXPECT_TRUE(R > PBRT_F(5.0));
+
+    /* Critical parity check: Phi = 4 * pi^2 * R^2 * scale * L */
+    SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+    Float expected_phi = PBRT_F(4.0) * PBRT_PI * PBRT_PI * R * R * PBRT_F(3.0);
+    EXPECT_NEAR_F32(phi[0], expected_phi, PBRT_F(1e-3) * expected_phi);
+
+    /* Le on ray miss */
+    Ray r = { vec3(0, 0, 0), v3_norm(vec3(1, -2, 3)), PBRT_F(0.0), -1 };
+    EXPECT_NEAR_F32(pbrt_light_le(&l, r, &swl)[0], PBRT_F(3.0), PBRT_F(1e-6));
+
+    /* SampleLi: allow_incomplete_pdf=true => invalid; false => uniform sphere */
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), PBRT_F(0.0));
+    PbrtLightLiSample ls_inc = pbrt_light_sample_li(&l, ctx, vec2(PBRT_F(0.3), PBRT_F(0.7)), &swl, true, nullptr, nullptr);
+    EXPECT_TRUE(!ls_inc.valid);
+    EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, r.d, true), PBRT_F(0.0), PBRT_F(1e-6));
+
+    PbrtLightLiSample ls_full = pbrt_light_sample_li(&l, ctx, vec2(PBRT_F(0.3), PBRT_F(0.7)), &swl, false, nullptr, nullptr);
+    EXPECT_TRUE(ls_full.valid);
+    EXPECT_NEAR_F32(ls_full.pdf, PBRT_INV_4PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, ls_full.wi, false), ls_full.pdf, PBRT_F(1e-6));
+
+    /* SampleLe / PDF_Le_inf consistency: L / (pdf_pos * pdf_dir) == 4 * pi^2 * R^2 * L */
+    PbrtLightLeSample le = pbrt_light_sample_le(&l, vec2(PBRT_F(0.4), PBRT_F(0.6)), vec2(PBRT_F(0.2), PBRT_F(0.8)), &swl, PBRT_F(0.0), nullptr, nullptr);
+    EXPECT_TRUE(le.valid);
+    Float ppos = PBRT_F(0.0), pdir = PBRT_F(0.0);
+    pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
+    EXPECT_NEAR_F32(ppos, le.pdf_pos, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(pdir, le.pdf_dir, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(le.L[0] / (le.pdf_pos * le.pdf_dir), expected_phi, PBRT_F(1e-3) * expected_phi);
+
+    pbrt_light_destroy(&l);
+
+    /* The fixed light is dense, but an RGB texel's sigmoid is continuous. */
+    const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+    Vec3f rgb = vec3(PBRT_F(0.125), PBRT_F(0.75), PBRT_F(0.375));
+    PbrtSpecParam sp = pbrt_spec_param_rgb_illuminant(cs, rgb);
+    pbrt_light_init_uniform_infinite(&l, xf_identity(), sp, PBRT_F(1.0));
+    SampledWavelengths f = { .lambda = { PBRT_F(449.25), PBRT_F(550.5), PBRT_F(359.5), PBRT_F(830.5) } };
+    SampledWavelengths knots = { .lambda = { 449, 551, 360, 830 } };
+    SampledSpectrum fixed = pbrt_light_le(&l, r, &f);
+    SampledSpectrum at_knots = pbrt_spec_param_sample(&sp, &knots);
+    SampledSpectrum texel = pbrt_rgb_illuminant_sample(cs, rgb, &f);
+    SampledSpectrum mod = pbrt_rgb_unbounded_sample(cs, rgb, &f);
+    for (int i = 0; i < 3; ++i) {
+        Float ill = pbrt_named_spectrum_eval(cs->illuminant_id, knots.lambda[i]);
+        EXPECT_TRUE(ill > 0 && fixed[i] == at_knots[i]);
+        EXPECT_NEAR_F32(texel[i], mod[i] * ill, PBRT_F(1e-6));
+        EXPECT_TRUE(pbrt_illuminant_eval(cs, f.lambda[i]) == ill);
+    }
+    EXPECT_TRUE(texel[1] != fixed[1]);
+    EXPECT_TRUE(fixed[3] == 0 && texel[3] == 0);
+    pbrt_light_destroy(&l);
+}
+
+/* ============================================================================
+ * 9. ImageInfiniteLight on Real Scene EXR (Compensated vs Raw + 4*pi^2*R^2!)
+ * ============================================================================ */
+
+static void test_image_infinite_rounded_uv(void) {
+    /* Only (1,0) or (3,0) is bright. UV.x rounds to 0.5 or 1; respectively
+     * the adjacent texel and the opposite row at the octahedral seam are black. */
+    for (i32 x = 1; x <= 3; x += 2) {
+        f32 pixels[4 * 4 * 3] = {};
+        pixels[3 * x] = pixels[3 * x + 1] = pixels[3 * x + 2] = 1;
+        CImage img = { .width = 4, .height = 4, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                       .colorspace = CIMG_CS_SRGB, .pixels_f32 = pixels };
+        PbrtLight l;
+        EXPECT_TRUE(pbrt_light_init_image_infinite(&l, xf_identity(), img, false, nullptr, 1));
+        SampledWavelengths swl = make_fixed_swl(PBRT_F(.42));
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), 0);
+        Vec2f u = vec2(PBRT_ONE_MINUS_EPS, PBRT_F(.5));
+        for (i32 comp = 0; comp < 2; ++comp) {
+            PbrtLightLiSample mid = pbrt_light_sample_li(&l, ctx, vec2(PBRT_F(.5), PBRT_F(.5)), &swl, comp, nullptr, nullptr);
+            PbrtLightLiSample li = pbrt_light_sample_li(&l, ctx, u, &swl, comp, nullptr, nullptr);
+            EXPECT_TRUE(mid.valid && mid.L[0] > 0);
+            EXPECT_TRUE(li.valid && li.pdf == 16 * PBRT_INV_4PI && li.L[0] == 0);
+        }
+        PbrtLightLeSample le = pbrt_light_sample_le(&l, u, vec2(PBRT_F(.5), PBRT_F(.5)), &swl, 0, nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.pdf_dir == 16 * PBRT_INV_4PI && le.L[0] == 0);
+        pbrt_light_destroy(&l);
+    }
+}
+
+static void test_image_infinite_light_real_exr(void) {
+    char exr_path[512];
+    if (!test_scene_path(exr_path, sizeof(exr_path), PAVILION_NIGHT_EXR_REL) ||
+        !sys_file_exists(exr_path)) {
+        c_printf("    [SKIP] missing %s\n", PAVILION_NIGHT_EXR_REL);
+        return;
+    }
+    CImage img = {};
+    bool ok = c_image_read(exr_path, CIMG_ENC_AUTO, PBRT_F(1.0), &img);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.42));
+    Bounds3f scene_bounds = { vec3(-5, -5, -5), vec3(5, 5, 5) };
+
+    PbrtLight l;
+    Transform xf = xf_rotate(PBRT_F(35.0), vec3(0, 1, 0));
+    EXPECT_TRUE(pbrt_light_init_image_infinite(&l, xf, img, true, srgb, PBRT_F(1.25)));
+    pbrt_light_preprocess(&l, scene_bounds);
+
+    /* Verify Phi matches 4 * pi^2 * R^2 * mean(L_spectral(pixel)) */
+    f64 sum_spec0 = 0.0;
+    usize npix = (usize)l.image.width * (usize)l.image.height;
+    for (usize i = 0; i < npix; ++i) {
+        const f32 *px = &l.image.pixels_f32[i * (usize)l.image.n_channels];
+        Vec3f rgb = vec3(cf_max(px[0], PBRT_F(0.0)), cf_max(px[1], PBRT_F(0.0)), cf_max(px[2], PBRT_F(0.0)));
+        sum_spec0 += (f64)(PBRT_F(1.25) * pbrt_rgb_illuminant_sample(srgb, rgb, &swl)[0]);
+    }
+    f64 avg_spec0 = sum_spec0 / (f64)npix;
+    SampledSpectrum phi = pbrt_light_phi(&l, &swl);
+    f64 factor_4pi2R2 = 4.0 * PBRT_PI_D * PBRT_PI_D * (f64)l.scene_radius * (f64)l.scene_radius;
+    EXPECT_NEAR_F64((f64)phi[0], factor_4pi2R2 * avg_spec0, 1e-4 * (f64)phi[0] + 1e-4);
+
+    /* Verify SampleLi PDF matches PDF_Li in BOTH compensated and uncompensated modes,
+     * AND uncompensated Monte Carlo integral matches 4*pi * avg_L!
+     * Note: Under 35-deg rotation, ~0.5% of samples fall within 1e-6 of a texel edge on a
+     * high-res discontinuous EXR and round to an adjacent texel; verify >98.5% exact match! */
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), PBRT_F(0.0));
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0x9911ULL, 1ULL);
+
+    f64 mc_raw_L = 0.0;
+    i32 n_comp_zero_raw_pos = 0;
+    i32 n_pdf_diff = 0;
+    i32 n_raw_edge_mismatch = 0;
+    i32 n_comp_edge_mismatch = 0;
+    constexpr i32 N = 8192;
+    for (i32 i = 0; i < N; ++i) {
+        Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+
+        /* Uncompensated (allow_incomplete_pdf = false) */
+        PbrtLightLiSample ls_raw = pbrt_light_sample_li(&l, ctx, u, &swl, false, nullptr, nullptr);
+        EXPECT_TRUE(ls_raw.valid && ls_raw.pdf > PBRT_F(0.0));
+        Float pdf_raw = pbrt_light_pdf_li(&l, ctx, ls_raw.wi, false);
+        if (cf_fabs(pdf_raw - ls_raw.pdf) > PBRT_F(1e-3) * ls_raw.pdf + PBRT_F(1e-5))
+            ++n_raw_edge_mismatch;
+        mc_raw_L += (f64)(ls_raw.L[0] / ls_raw.pdf);
+
+        /* Compare compensated PDF at the same direction */
+        Float pdf_comp_at_raw = pbrt_light_pdf_li(&l, ctx, ls_raw.wi, true);
+        if (pdf_comp_at_raw == PBRT_F(0.0) && pdf_raw > PBRT_F(0.0))
+            ++n_comp_zero_raw_pos;
+        if (cf_fabs(pdf_comp_at_raw - pdf_raw) > PBRT_F(1e-4))
+            ++n_pdf_diff;
+
+        /* Compensated (allow_incomplete_pdf = true) */
+        PbrtLightLiSample ls_comp = pbrt_light_sample_li(&l, ctx, u, &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(ls_comp.valid && ls_comp.pdf > PBRT_F(0.0));
+        Float pdf_comp = pbrt_light_pdf_li(&l, ctx, ls_comp.wi, true);
+        if (cf_fabs(pdf_comp - ls_comp.pdf) > PBRT_F(1e-3) * ls_comp.pdf + PBRT_F(1e-5))
+            ++n_comp_edge_mismatch;
+    }
+
+    EXPECT_TRUE(n_raw_edge_mismatch < N / 100);
+    EXPECT_TRUE(n_comp_edge_mismatch < N / 100);
+
+    /* Compensated distribution MUST strictly zero out below-average pixels */
+    EXPECT_TRUE(n_comp_zero_raw_pos > 100);
+    EXPECT_TRUE(n_pdf_diff > 1000);
+
+    /* Uncompensated Monte Carlo integral == 4 * pi * avg_L */
+    f64 expected_sph_int = 4.0 * PBRT_PI_D * avg_spec0;
+    EXPECT_NEAR_F64(mc_raw_L / (f64)N, expected_sph_int, 0.03 * expected_sph_int + 1e-4);
+
+    /* SampleLe / PDF_Le_inf consistency and Phi check */
+    f64 mc_phi = 0.0;
+    i32 n_le_edge_mismatch = 0;
+    constexpr i32 N_LE = 4096;
+    for (i32 i = 0; i < N_LE; ++i) {
+        Vec2f u1 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        Vec2f u2 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        PbrtLightLeSample le = pbrt_light_sample_le(&l, u1, u2, &swl, PBRT_F(0.0), nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.pdf_pos > PBRT_F(0.0) && le.pdf_dir > PBRT_F(0.0));
+        Float ppos = PBRT_F(0.0), pdir = PBRT_F(0.0);
+        pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
+        EXPECT_NEAR_F32(ppos, le.pdf_pos, PBRT_F(1e-5));
+        if (cf_fabs(pdir - le.pdf_dir) > PBRT_F(1e-3) * le.pdf_dir + PBRT_F(1e-5))
+            ++n_le_edge_mismatch;
+        mc_phi += (f64)(le.L[0] / (le.pdf_pos * le.pdf_dir));
+    }
+    EXPECT_TRUE(n_le_edge_mismatch < N_LE / 100);
+    EXPECT_NEAR_F64(mc_phi / (f64)N_LE, (f64)phi[0], 0.04 * (f64)phi[0] + 1e-3);
+
+    pbrt_light_destroy(&l);
+}
+
+/* ============================================================================
+ * 10. PortalImageInfiniteLight (WindowedPC2D, Zero Outside Portal, Solid Angle)
+ * ============================================================================ */
+
+static Vec3f synth_env_img(i32 x, i32 y, i32 w, i32 h) {
+    Float u = ((Float)x + PBRT_F(0.5)) / (Float)w;
+    Float v = ((Float)y + PBRT_F(0.5)) / (Float)h;
+    Float bright = PBRT_F(0.4) + PBRT_F(3.0) * cf_sin(u * PBRT_PI) * cf_sin(v * PBRT_PI);
+    Float spot = ((u - PBRT_F(0.35)) * (u - PBRT_F(0.35)) + (v - PBRT_F(0.6)) * (v - PBRT_F(0.6)) < PBRT_F(0.04)) ? PBRT_F(8.0) : PBRT_F(0.0);
+    return vec3(bright + spot, PBRT_F(0.8) * bright + PBRT_F(0.5) * spot, PBRT_F(0.5) * bright);
+}
+
+static void test_portal_image_infinite_light(void) {
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.38));
+    CImage eq_img = make_synth_image(32, 32, synth_env_img);
+
+    /* Tilted rectangular portal in render space */
+    Transform rot = xf_rotate(PBRT_F(22.0), vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0)));
+    Vec3f portal[4] = {
+        xf_point(&rot, vec3(-PBRT_F(1.2), -PBRT_F(0.8), PBRT_F(2.0))),
+        xf_point(&rot, vec3( PBRT_F(1.2), -PBRT_F(0.8), PBRT_F(2.0))),
+        xf_point(&rot, vec3( PBRT_F(1.2),  PBRT_F(0.8), PBRT_F(2.0))),
+        xf_point(&rot, vec3(-PBRT_F(1.2),  PBRT_F(0.8), PBRT_F(2.0))),
+    };
+
+    PbrtLight l;
+    EXPECT_TRUE(pbrt_light_init_portal_infinite(&l, xf_identity(), &eq_img, srgb, PBRT_F(1.0), portal));
+    c_image_free(&eq_img);
+    pbrt_light_preprocess(&l, (Bounds3f){ vec3(-5, -5, -5), vec3(5, 5, 5) });
+
+    /* Portal frame z = Cross(p03, p01) = -z in rotated space, so front side (room interior)
+     * is at z = +4.0 looking in -z through the portal at z = +2.0! */
+    Vec3f p_in = xf_point(&rot, vec3(PBRT_F(0.15), -PBRT_F(0.1), PBRT_F(4.0)));
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(p_in, PBRT_F(0.0));
+
+    /* Back side of portal (z = 0) cannot see through the portal */
+    PbrtLightSampleCtx ctx_back = pbrt_light_ctx_point(xf_point(&rot, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0))), PBRT_F(0.0));
+    EXPECT_TRUE(!pbrt_light_sample_li(&l, ctx_back, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, true, nullptr, nullptr).valid);
+
+    /* Le MUST be strictly ZERO for directions outside the portal & away from portal */
+    Vec3f dir_away = v3_norm(xf_vec(&rot, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0))));
+    EXPECT_TRUE(spec_is_zero(pbrt_light_le(&l, (Ray){ p_in, dir_away, PBRT_F(0.0), -1 }, &swl)));
+    Vec3f dir_miss = v3_norm(xf_vec(&rot, vec3(PBRT_F(5.0), PBRT_F(0.0), -PBRT_F(2.0))));
+    EXPECT_TRUE(spec_is_zero(pbrt_light_le(&l, (Ray){ p_in, dir_miss, PBRT_F(0.0), -1 }, &swl)));
+    EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, dir_miss, true), PBRT_F(0.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(pbrt_light_pdf_li(&l, ctx, dir_away, true), PBRT_F(0.0), PBRT_F(1e-6));
+
+    /* MIS uses the same window integral for every forward direction,
+     * even when SampleLi from that window could not have sampled it. */
+    Vec3f center = v3_neg(dir_away);
+    Float inside = pbrt_light_pdf_li(&l, ctx, center, false);
+    Float outside = pbrt_light_infinite_origin_pdf(&l, p_in, dir_miss);
+    EXPECT_TRUE(inside > 0 && outside > 0);
+    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, p_in, center) == inside);
+    EXPECT_TRUE(pbrt_light_pdf_li(&l, ctx, dir_miss, false) == 0);
+    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, p_in, dir_away) == 0);
+    EXPECT_TRUE(pbrt_light_infinite_origin_pdf(&l, ctx_back.p, center) == 0);
+    Float full_in, full_out;
+    pbrt_light_pdf_le_inf(&l, ray_make(p_in, v3_neg(center), 0, -1), nullptr, &full_in);
+    pbrt_light_pdf_le_inf(&l, ray_make(p_in, v3_neg(dir_miss), 0, -1), nullptr, &full_out);
+    EXPECT_TRUE(full_in > 0 && full_in < inside && full_out > 0);
+    EXPECT_NEAR_F32(outside * full_in, inside * full_out, PBRT_F(1e-5) * inside * full_out);
+
+    /* Exact analytical solid angle of portal from p_in */
+    Float expected_omega = pbrt_spherical_quad_area(
+        v3_norm(v3_sub(portal[0], p_in)),
+        v3_norm(v3_sub(portal[1], p_in)),
+        v3_norm(v3_sub(portal[2], p_in)),
+        v3_norm(v3_sub(portal[3], p_in)));
+    EXPECT_TRUE(expected_omega > PBRT_F(0.3) && expected_omega < PBRT_F(2.0));
+
+    /* SampleLi / PDF_Li exact consistency + Monte Carlo solid angle & radiance integral */
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0xA11CEULL, 1ULL);
+    f64 sum_inv_pdf = 0.0;
+    f64 sum_L_over_pdf = 0.0;
+    i32 n_portal_edge = 0;
+    constexpr i32 N = 8192;
+    for (i32 i = 0; i < N; ++i) {
+        Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx, u, &swl, true, nullptr, nullptr);
+        EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+
+        Float pdf_check = pbrt_light_pdf_li(&l, ctx, ls.wi, true);
+        if (cf_fabs(pdf_check - ls.pdf) > PBRT_F(2e-3) * ls.pdf + PBRT_F(1e-4))
+            ++n_portal_edge;
+
+        SampledSpectrum le_check = pbrt_light_le(&l, (Ray){ p_in, ls.wi, PBRT_F(0.0), -1 }, &swl);
+        if (cf_fabs(le_check[0] - ls.L[0]) > PBRT_F(2e-3) * ls.L[0] + PBRT_F(1e-4))
+            ++n_portal_edge;
+
+        sum_inv_pdf += 1.0 / (f64)ls.pdf;
+        sum_L_over_pdf += (f64)(ls.L[0] / ls.pdf);
+    }
+    EXPECT_TRUE(n_portal_edge < N / 100);
+    EXPECT_NEAR_F64(sum_inv_pdf / (f64)N, (f64)expected_omega, 0.025 * (f64)expected_omega);
+
+    /* Cross-check irradiance integral with uniform sphere rejection sampling */
+    f64 ref_L_int = 0.0;
+    constexpr i32 M = 65536;
+    for (i32 i = 0; i < M; ++i) {
+        Vec3f w = pbrt_sample_uniform_sphere(vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)));
+        SampledSpectrum le = pbrt_light_le(&l, (Ray){ p_in, w, PBRT_F(0.0), -1 }, &swl);
+        ref_L_int += (f64)le[0] * (4.0 * (f64)PBRT_PI);
+    }
+    ref_L_int /= (f64)M;
+    EXPECT_NEAR_F64(sum_L_over_pdf / (f64)N, ref_L_int, 0.04 * ref_L_int + 1e-3);
+
+    /* SampleLe / PDF_Le_inf consistency */
+    for (i32 i = 0; i < 512; ++i) {
+        Vec2f u1 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        Vec2f u2 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        PbrtLightLeSample le = pbrt_light_sample_le(&l, u1, u2, &swl, PBRT_F(0.0), nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.pdf_pos > PBRT_F(0.0) && le.pdf_dir > PBRT_F(0.0));
+        Float ppos = PBRT_F(0.0), pdir = PBRT_F(0.0);
+        pbrt_light_pdf_le_inf(&l, le.ray, &ppos, &pdir);
+        EXPECT_NEAR_F32(ppos, le.pdf_pos, PBRT_F(1e-4));
+        EXPECT_NEAR_F32(pdir, le.pdf_dir, PBRT_F(2e-3) * le.pdf_dir + PBRT_F(1e-4));
+    }
+
+    pbrt_light_destroy(&l);
+}
+
+/* ============================================================================
+ * 11. DiffuseAreaLight (Triangle, BLP, Textured BLP, Sphere, Disk, Cylinder, Alpha)
+ * ============================================================================ */
+
+static Float checker_alpha_cb(void *ctx, i32 alpha_tex_id, Vec2f uv, i32 face_index) {
+    (void)ctx; (void)face_index;
+    if (alpha_tex_id != 42) return PBRT_F(1.0);
+    return (uv.x >= PBRT_F(0.5)) ? PBRT_F(1.0) : PBRT_F(0.0);
+}
+
+static void verify_area_light_le(const PbrtLight *l, const SampledWavelengths *swl, u64 seed) {
+    SampledSpectrum phi = pbrt_light_phi(l, swl);
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, seed, 1ULL);
+    f64 sum_phi = 0.0;
+    constexpr i32 N = 4096;
+    for (i32 i = 0; i < N; ++i) {
+        Vec2f u1 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        Vec2f u2 = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+        PbrtLightLeSample le = pbrt_light_sample_le(l, u1, u2, swl, PBRT_F(0.0), nullptr, nullptr);
+        EXPECT_TRUE(le.valid && le.pdf_pos > PBRT_F(0.0) && le.pdf_dir > PBRT_F(0.0));
+        Float ppos = PBRT_F(0.0), pdir = PBRT_F(0.0);
+        pbrt_light_pdf_le_pos(l, le.p_light, le.n_light, le.uv_light, le.ray.d, &ppos, &pdir);
+        EXPECT_NEAR_F32(ppos, le.pdf_pos, PBRT_F(1e-3) * le.pdf_pos + PBRT_F(1e-5));
+        EXPECT_NEAR_F32(pdir, le.pdf_dir, PBRT_F(1e-3) * le.pdf_dir + PBRT_F(1e-5));
+        Float cos_n = v3_abs_dot(le.n_light, le.ray.d);
+        sum_phi += (f64)(le.L[0] * cos_n / (le.pdf_pos * le.pdf_dir));
+    }
+    EXPECT_NEAR_F64(sum_phi / (f64)N, (f64)phi[0], 0.03 * (f64)phi[0] + 1e-3);
+}
+
+/* First medium vertex in fog_tri_single. v4 hashes the exact shadow ray. */
+static void test_triangle_medium_vertex(void) {
+    Vec3f v[] = {vec3(-2, PBRT_F(2.4), 4), vec3(1, PBRT_F(2.4), 4), vec3(1, PBRT_F(2.4), 6)};
+    Vec3f p = vec3(-PBRT_F(.533063114), PBRT_F(.232054368), PBRT_F(1.30021596));
+    Float pdf;
+    Vec3f b = pbrt_sample_spherical_triangle(v, p, vec2(PBRT_F(.360257745), PBRT_F(.658791959)), &pdf);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(b.x == PBRT_F(.579848766));
+    EXPECT_TRUE(b.y == PBRT_F(.205030769));
+    EXPECT_TRUE(b.z == PBRT_F(.215120405));
+    EXPECT_TRUE(pdf == PBRT_F(10.0406818));
+
+    /* Verify the rounded Point3fi endpoint before the shadow offset. */
+    i32 indices[] = {0, 1, 2};
+    PbrtTriangleMesh mesh = {.indices = indices, .p = v, .n_tris = 1};
+    PbrtShapeSampleContext ctx = {.p = vec3(-PBRT_F(1.13824642), PBRT_F(.340398312), PBRT_F(2.84526849))};
+    PbrtShapeSample ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(PBRT_F(.620486677), PBRT_F(.542191386)));
+    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(.224253386) && ss.p.y == PBRT_F(2.4000001) && ss.p.z == PBRT_F(4.66419363));
+    EXPECT_TRUE(ss.p_err.y == PBRT_F(1.1920929e-6));
+
+    /* A floor vertex in fog_area also warps u with the shading normal. */
+    ctx.p = vec3(PBRT_F(.621968746), -PBRT_F(1.59999919), PBRT_F(3.87044764));
+    ctx.ns = vec3(0, 1, 0);
+    ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(PBRT_F(.684673131), PBRT_F(.934282303)));
+    EXPECT_TRUE(ss.valid && ss.p.x == PBRT_F(.0994436741) && ss.p.y == PBRT_F(2.4000001) && ss.p.z == PBRT_F(5.31996679));
+    EXPECT_TRUE(ss.pdf == PBRT_F(5.8341589));
+
+    /* Non-axis-aligned normal: exercise v4's compensated normal dot. */
+    ctx.p = vec3(-PBRT_F(.219585404), -PBRT_F(.485771805), PBRT_F(5.14683676));
+    ctx.ns = vec3(-PBRT_F(.89948076), PBRT_F(.392784745), -PBRT_F(.191453934));
+    ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(PBRT_F(.561192632), PBRT_F(.788225651)));
+    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(.736964941) && ss.p.z == PBRT_F(4.70803022));
+    EXPECT_TRUE(ss.pdf == PBRT_F(6.17741585));
+#else
+    EXPECT_NEAR_F32(b.x, .579848766, 1e-5);
+    EXPECT_NEAR_F32(b.y, .205030769, 1e-5);
+    EXPECT_NEAR_F32(b.z, .215120405, 1e-5);
+    EXPECT_NEAR_F32(pdf, 10.0406818, 1e-4);
+    i32 indices[] = {0, 1, 2};
+    PbrtTriangleMesh mesh = {.indices = indices, .p = v, .n_tris = 1};
+    PbrtShapeSampleContext ctx = {.p = vec3(-1.13824642, .340398312, 2.84526849)};
+    PbrtShapeSample ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(.620486677, .542191386));
+    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x + .224253386) < 1e-5 && c_fabs(ss.p.y - 2.4) < 1e-6 && c_fabs(ss.p.z - 4.66419363) < 1e-5);
+    EXPECT_TRUE(ss.p_err.y > 0.0 && ss.p_err.y < 1e-12);
+    ctx.p = vec3(.621968746, -1.59999919, 3.87044764);
+    ctx.ns = vec3(0, 1, 0);
+    ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(.684673131, .934282303));
+    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x - .0994436741) < 1e-5 && c_fabs(ss.p.z - 5.31996679) < 1e-5);
+    EXPECT_NEAR_F32(ss.pdf, 5.8341589, 1e-4);
+    ctx.p = vec3(-.219585404, -.485771805, 5.14683676);
+    ctx.ns = vec3(-.89948076, .392784745, -.191453934);
+    ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(.561192632, .788225651));
+    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x + .736964941) < 1e-5 && c_fabs(ss.p.z - 4.70803022) < 1e-5);
+    EXPECT_NEAR_F32(ss.pdf, 6.17741585, 1e-4);
+#endif
+}
+
+static void test_diffuse_area_lights(void) {
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.29));
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0xD1FFULL, 1ULL);
+
+    /* A. Triangle Area Light (Spherical Triangle + Shading-Normal Cosine Warp + Alpha Callback) */
+    {
+        Vec2f uvs[3] = { vec2(0, 0), vec2(1, 0), vec2(0, 1) };
+        PbrtLightShape tri = pbrt_lshape_triangle(
+            vec3(-PBRT_F(1.0), -PBRT_F(0.5), PBRT_F(2.0)),
+            vec3( PBRT_F(1.2), -PBRT_F(0.3), PBRT_F(2.2)),
+            vec3( PBRT_F(0.1),  PBRT_F(1.3), PBRT_F(1.8)),
+            uvs, nullptr, 0, false);
+        /* Reverse orientation so normal faces -z (towards origin) */
+        tri.reverse_orientation = true;
+        PbrtLight l;
+        pbrt_light_init_diffuse_area(&l, xf_identity(), tri, pbrt_spec_param_const(PBRT_F(2.0)),
+                                     nullptr, false, nullptr, PBRT_F(1.0), false, -1, false, -1);
+
+        Vec3f p_ref = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+        Float ref_omega = pbrt_spherical_triangle_area(
+            v3_norm(v3_sub(tri.tri.p0, p_ref)),
+            v3_norm(v3_sub(tri.tri.p1, p_ref)),
+            v3_norm(v3_sub(tri.tri.p2, p_ref)));
+
+        /* 1) Medium context (ns == 0): exact spherical triangle solid angle */
+        PbrtLightSampleCtx ctx_med = pbrt_light_ctx_point(p_ref, PBRT_F(0.0));
+        f64 sum_inv = 0.0;
+        constexpr i32 N = 4096;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx_med, u, &swl, true, nullptr, nullptr);
+            EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+            Float pdf_c = pbrt_light_pdf_li(&l, ctx_med, ls.wi, true);
+            EXPECT_NEAR_F32(pdf_c, ls.pdf, PBRT_F(2e-3) * ls.pdf + PBRT_F(1e-4));
+            sum_inv += 1.0 / (f64)ls.pdf;
+        }
+        EXPECT_NEAR_F64(sum_inv / (f64)N, (f64)ref_omega, 0.02 * (f64)ref_omega);
+
+        /* 2) Surface context (ns != 0): cosine-warped spherical triangle sampling */
+        PbrtLightSampleCtx ctx_surf = pbrt_light_ctx_surface(
+            p_ref, vec3(0, 0, 0), vec3(0, 0, 1), v3_norm(vec3(PBRT_F(0.3), PBRT_F(0.2), PBRT_F(1.0))), PBRT_F(0.0));
+        f64 sum_inv_s = 0.0;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx_surf, u, &swl, true, nullptr, nullptr);
+            EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+            Float pdf_c = pbrt_light_pdf_li(&l, ctx_surf, ls.wi, true);
+            EXPECT_NEAR_F32(pdf_c, ls.pdf, PBRT_F(3e-3) * ls.pdf + PBRT_F(1e-4));
+            sum_inv_s += 1.0 / (f64)ls.pdf;
+        }
+        EXPECT_NEAR_F64(sum_inv_s / (f64)N, (f64)ref_omega, 0.03 * (f64)ref_omega);
+
+        /* 3) SampleLe / PDF_Le consistency */
+        verify_area_light_le(&l, &swl, 0xD101ULL);
+
+        /* 4) Alpha callback test */
+        l.alpha_tex_id = 42;
+        SampledSpectrum la0 = pbrt_light_l_area(&l, vec3(0, 0, 2), vec3(0, 0, -1),
+                                                vec2(PBRT_F(0.25), PBRT_F(0.2)), vec3(0, 0, -1),
+                                                &swl, checker_alpha_cb, nullptr);
+        SampledSpectrum la1 = pbrt_light_l_area(&l, vec3(0, 0, 2), vec3(0, 0, -1),
+                                                vec2(PBRT_F(0.75), PBRT_F(0.2)), vec3(0, 0, -1),
+                                                &swl, checker_alpha_cb, nullptr);
+        EXPECT_TRUE(spec_is_zero(la0));
+        EXPECT_NEAR_F32(la1[0], PBRT_F(2.0), PBRT_F(1e-5));
+        /* Back-face of one-sided light returns 0 */
+        SampledSpectrum l_back = pbrt_light_l_area(&l, vec3(0, 0, 2), vec3(0, 0, -1),
+                                                   vec2(PBRT_F(0.75), PBRT_F(0.2)), vec3(0, 0, 1),
+                                                   &swl, checker_alpha_cb, nullptr);
+        EXPECT_TRUE(spec_is_zero(l_back));
+
+        pbrt_light_destroy(&l);
+    }
+
+    /* B. Bilinear Patch (Rectangle + Textured BLP with PiecewiseConstant2D emission_distrib) */
+    for (i32 textured = 0; textured < 2; ++textured) {
+        PbrtLightShape blp = pbrt_lshape_blp(
+            vec3(-PBRT_F(1.0), -PBRT_F(0.5), PBRT_F(2.5)),
+            vec3( PBRT_F(1.0), -PBRT_F(0.5), PBRT_F(2.5)),
+            vec3(-PBRT_F(1.0),  PBRT_F(0.5), PBRT_F(2.5)),
+            vec3( PBRT_F(1.0),  PBRT_F(0.5), PBRT_F(2.5)),
+            nullptr, nullptr, 0, true);
+        EXPECT_TRUE(blp.blp.is_rectangle);
+        EXPECT_NEAR_F32(blp.area, PBRT_F(2.0), PBRT_F(1e-5));
+
+        CImage tex = {};
+        if (textured)
+            tex = make_synth_image(16, 16, synth_quadrant_img);
+
+        PbrtLight l;
+        pbrt_light_init_diffuse_area(&l, xf_identity(), blp, pbrt_spec_param_const(PBRT_F(3.0)),
+                                     textured ? &tex : nullptr, textured != 0,
+                                     textured ? srgb : nullptr, PBRT_F(1.0), true, -1, false, -1);
+
+        Vec3f p_ref = vec3(PBRT_F(0.2), -PBRT_F(0.1), PBRT_F(0.0));
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(p_ref, PBRT_F(0.0));
+        Float ref_omega = pbrt_spherical_quad_area(
+            v3_norm(v3_sub(blp.blp.p00, p_ref)),
+            v3_norm(v3_sub(blp.blp.p10, p_ref)),
+            v3_norm(v3_sub(blp.blp.p11, p_ref)),
+            v3_norm(v3_sub(blp.blp.p01, p_ref)));
+
+        f64 sum_inv = 0.0;
+        constexpr i32 N = 4096;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx, u, &swl, true, nullptr, nullptr);
+            EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+            Float pdf_c = pbrt_light_pdf_li(&l, ctx, ls.wi, true);
+            EXPECT_NEAR_F32(pdf_c, ls.pdf, PBRT_F(2e-3) * ls.pdf + PBRT_F(1e-4));
+            sum_inv += 1.0 / (f64)ls.pdf;
+        }
+        EXPECT_NEAR_F64(sum_inv / (f64)N, (f64)ref_omega, 0.03 * (f64)ref_omega);
+
+        verify_area_light_le(&l, &swl, 0xD200ULL + (u64)textured);
+        pbrt_light_destroy(&l);
+    }
+
+    /* v4 samples the complete unit sphere / concentric disk even on cuts.
+       The angular, z and inner-radius limits still enter UVs and Area(). */
+    {
+        Transform t = xf_translate(vec3(0, 0, 4));
+        PbrtLightShape cut[2] = {
+            pbrt_lshape_sphere(t, 1, 0, 1, 90, false),
+            pbrt_lshape_disk(t, 0, 1, PBRT_F(0.5), 90, false),
+        };
+        for (i32 i = 0; i < 2; ++i) {
+            PbrtLight l;
+            pbrt_light_init_diffuse_area(&l, t, cut[i], pbrt_spec_param_const(1),
+                                         nullptr, false, nullptr, 1, true, -1, false, -1);
+            PbrtLightLeSample le = pbrt_light_sample_le(&l, vec2(PBRT_F(0.625), PBRT_F(0.5)), vec2(PBRT_F(0.25), PBRT_F(0.5)),
+                                                        &swl, 0, nullptr, nullptr);
+            EXPECT_TRUE(le.valid);
+            EXPECT_NEAR_F32(le.p_light.x, i ? PBRT_F(0.25) : -PBRT_F(0.96824584), PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.p_light.z, i ? 4 : PBRT_F(3.75), PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.uv_light.x, i ? 0 : 2, PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.uv_light.y, i ? PBRT_F(1.5) : -PBRT_F(0.16086125), PBRT_F(2e-6));
+            EXPECT_NEAR_F32(le.pdf_pos, i ? PBRT_F(1.6976527) : PBRT_F(0.63661975), PBRT_F(2e-6));
+            pbrt_light_destroy(&l);
+        }
+    }
+
+    /* C. Sphere Area Light (External Cone Sampling + Internal Sampling) */
+    {
+        PbrtLightShape sph = pbrt_lshape_sphere(xf_translate(vec3(0, 0, PBRT_F(4.0))),
+                                                PBRT_F(1.0), -PBRT_F(1.0), PBRT_F(1.0), PBRT_F(360.0), false);
+        PbrtLight l;
+        pbrt_light_init_diffuse_area(&l, xf_translate(vec3(0, 0, PBRT_F(4.0))), sph,
+                                     pbrt_spec_param_const(PBRT_F(1.5)), nullptr, false,
+                                     nullptr, PBRT_F(1.0), true, -1, false, -1);
+
+        /* Outside sphere at origin (dist=4, r=1 => sin_theta_max = 0.25) */
+        PbrtLightSampleCtx ctx_out = pbrt_light_ctx_point(vec3(0, 0, 0), PBRT_F(0.0));
+        Float cos_tmax = cf_sqrt(PBRT_F(1.0) - PBRT_F(1.0) / PBRT_F(16.0));
+        Float expected_omega = PBRT_F(2.0) * PBRT_PI * (PBRT_F(1.0) - cos_tmax);
+        f64 sum_inv = 0.0;
+        constexpr i32 N = 4096;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx_out, u, &swl, true, nullptr, nullptr);
+            EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+            Float pdf_c = pbrt_light_pdf_li(&l, ctx_out, ls.wi, true);
+            EXPECT_NEAR_F32(pdf_c, ls.pdf, PBRT_F(2e-3) * ls.pdf + PBRT_F(1e-4));
+            sum_inv += 1.0 / (f64)ls.pdf;
+        }
+        EXPECT_NEAR_F64(sum_inv / (f64)N, (f64)expected_omega, 0.02 * (f64)expected_omega);
+
+        /* Inside sphere at (0, 0, 4.1): solid angle == 4*pi */
+        PbrtLightSampleCtx ctx_in = pbrt_light_ctx_point(vec3(0, 0, PBRT_F(4.1)), PBRT_F(0.0));
+        f64 sum_in = 0.0;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx_in, u, &swl, true, nullptr, nullptr);
+            EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+            Float pdf_c = pbrt_light_pdf_li(&l, ctx_in, ls.wi, true);
+            EXPECT_NEAR_F32(pdf_c, ls.pdf, PBRT_F(2e-3) * ls.pdf + PBRT_F(1e-4));
+            sum_in += 1.0 / (f64)ls.pdf;
+        }
+        EXPECT_NEAR_F64(sum_in / (f64)N, 4.0 * (f64)PBRT_PI, 0.03 * 4.0 * (f64)PBRT_PI);
+
+        verify_area_light_le(&l, &swl, 0xD301ULL);
+        pbrt_light_destroy(&l);
+    }
+
+    /* D. Disk Area Light */
+    {
+        PbrtLightShape disk = pbrt_lshape_disk(xf_translate(vec3(0, 0, PBRT_F(3.0))),
+                                               PBRT_F(0.0), PBRT_F(1.5), PBRT_F(0.0), PBRT_F(360.0), true);
+        PbrtLight l;
+        pbrt_light_init_diffuse_area(&l, xf_translate(vec3(0, 0, PBRT_F(3.0))), disk,
+                                     pbrt_spec_param_const(PBRT_F(2.0)), nullptr, false,
+                                     nullptr, PBRT_F(1.0), false, -1, false, -1);
+
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), PBRT_F(0.0));
+        /* Solid angle of disk of radius 1.5 at z=3 from origin: 2*pi*(1 - 3/sqrt(9+2.25)) */
+        Float expected_omega = PBRT_F(2.0) * PBRT_PI * (PBRT_F(1.0) - PBRT_F(3.0) / cf_sqrt(PBRT_F(11.25)));
+        f64 sum_inv = 0.0;
+        constexpr i32 N = 4096;
+        for (i32 i = 0; i < N; ++i) {
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx, u, &swl, true, nullptr, nullptr);
+            EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+            Float pdf_c = pbrt_light_pdf_li(&l, ctx, ls.wi, true);
+            EXPECT_NEAR_F32(pdf_c, ls.pdf, PBRT_F(2e-3) * ls.pdf + PBRT_F(1e-4));
+            sum_inv += 1.0 / (f64)ls.pdf;
+        }
+        EXPECT_NEAR_F64(sum_inv / (f64)N, (f64)expected_omega, 0.025 * (f64)expected_omega);
+
+        verify_area_light_le(&l, &swl, 0xD401ULL);
+        pbrt_light_destroy(&l);
+    }
+
+    /* E. Cylinder Area Light */
+    {
+        PbrtLightShape cyl = pbrt_lshape_cylinder(xf_translate(vec3(0, 0, PBRT_F(5.0))),
+                                                  PBRT_F(0.8), -PBRT_F(1.0), PBRT_F(1.0), PBRT_F(360.0), false);
+        PbrtLight l;
+        pbrt_light_init_diffuse_area(&l, xf_translate(vec3(0, 0, PBRT_F(5.0))), cyl,
+                                     pbrt_spec_param_const(PBRT_F(1.0)), nullptr, false,
+                                     nullptr, PBRT_F(1.0), true, -1, false, -1);
+
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(PBRT_F(3.0), PBRT_F(0.0), PBRT_F(5.0)), PBRT_F(0.0));
+        i32 n_front = 0;
+        for (i32 i = 0; i < 512; ++i) {
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PbrtLightLiSample ls = pbrt_light_sample_li(&l, ctx, u, &swl, true, nullptr, nullptr);
+            EXPECT_TRUE(ls.valid && ls.pdf > PBRT_F(0.0));
+            Float pdf_c = pbrt_light_pdf_li(&l, ctx, ls.wi, true);
+            /* Closest-hit ray intersection matches SampleLi exactly on visible front half;
+             * back half is self-occluded so nearest-hit PDF has smaller d^2 */
+            Float cos_cyl = v3_dot(ls.n_light, v3_neg(ls.wi));
+            if (cos_cyl > PBRT_F(0.05)) {
+                ++n_front;
+                EXPECT_NEAR_F32(pdf_c, ls.pdf, PBRT_F(2e-3) * ls.pdf + PBRT_F(1e-4));
+            } else if (cos_cyl < -PBRT_F(0.05)) {
+                EXPECT_TRUE(pdf_c > PBRT_F(0.0) && pdf_c <= ls.pdf * PBRT_F(1.01));
+            }
+        }
+        EXPECT_TRUE(n_front > 100);
+
+        verify_area_light_le(&l, &swl, 0xD501ULL);
+        pbrt_light_destroy(&l);
+    }
+}
+
+/* ============================================================================
+ * 12. Light Samplers: Uniform, Power (AliasTable), and Exact LightBVH
+ * ============================================================================ */
+
+/* Reference BVHLightSampler: (x, y, power), one u in the leaf's interval,
+ * and the PMF from the corresponding traversal. Check both directions. */
+typedef struct TreeLightProbe {
+    Float x, y, power, u, pmf;
+} TreeLightProbe;
+
+static void check_light_tree(const TreeLightProbe *data, i32 n, Vec3f p) {
+    PbrtLight lights[6];
+    PbrtLightSampler ls;
+    PbrtSpecParam white = pbrt_spec_param_rgb_illuminant(pbrt_colorspace_get(PBRT_CS_SRGB), vec3(1,1,1));
+    for (i32 i = 0; i < n; ++i)
+        pbrt_light_init_point(&lights[i], xf_translate(vec3(data[i].x, data[i].y, 0)),
+                              white, data[i].power, -1);
+    pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, n);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(p, 0);
+    for (i32 i = 0; i < n; ++i) {
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_NEAR_F32(pbrt_light_sampler_pmf(&ls, ctx, i), data[i].pmf, PBRT_F(1e-6));
+        i32 id = -1;
+        Float pmf = 0;
+        EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, data[i].u, &id, &pmf));
+        EXPECT_EQ_I64(id, i);
+        EXPECT_NEAR_F32(pmf, data[i].pmf, PBRT_F(1e-6));
+#else
+        EXPECT_NEAR_F32(pbrt_light_sampler_pmf(&ls, ctx, i), data[i].pmf, 1e-4);
+        i32 id = -1;
+        Float pmf = 0;
+        EXPECT_TRUE(pbrt_light_sampler_sample(&ls, ctx, data[i].u, &id, &pmf));
+        EXPECT_EQ_I64(id, i);
+        EXPECT_NEAR_F32(pmf, data[i].pmf, 1e-4);
+#endif
+    }
+    pbrt_light_sampler_destroy(&ls);
+    for (i32 i = 0; i < n; ++i) pbrt_light_destroy(&lights[i]);
+}
+
+static void test_light_tree_intervals(void) {
+    /* X bucket 0 costs less but is not a candidate. v4 splits on Y. */
+    const TreeLightProbe split[] = {
+        {-3,-5,  1, PBRT_F(.005), PBRT_F(.012178779)}, {-4,-4,100, PBRT_F(.50), PBRT_F(.979556978)},
+        { 4,-6,  1, PBRT_F(.016), PBRT_F(.008264231)}
+    };
+    check_light_tree(split, 3, vec3(0, 0, 2));
+    /* X and Y costs tie to within 1 ULP in the symmetric layout. The
+     * asymmetric extent here distinguishes order without depending on FMA. */
+    const TreeLightProbe partition[] = {
+        { 1,-6,   1, PBRT_F(.00005), PBRT_F(.000137047)}, {-3, 4,1000, PBRT_F(.75),   PBRT_F(.463705391)},
+        {-2, 2,   5, PBRT_F(.534),   PBRT_F(.005603064)}, {-3,-2,1000, PBRT_F(.25),   PBRT_F(.528775692)},
+        { 0,-4,   2, PBRT_F(.0004),  PBRT_F(.000561893)}, { 6,-4,  10, PBRT_F(.0012), PBRT_F(.001216906)}
+    };
+    check_light_tree(partition, 6, vec3(0, 0, 2));
+
+    /* Decode endpoints before averaging, even for translated point lights. */
+    const TreeLightProbe translated[] = {
+        {999997,     0, 1, PBRT_F(.50),  PBRT_F(.661213398)}, {PBRT_F(999997.125), 0, 1, PBRT_F(.9),    PBRT_F(.330606699)},
+        {PBRT_F(999998.5),  0, 1, PBRT_F(.995), PBRT_F(.007166203)}, {1000001,     0, 1, PBRT_F(.9999), PBRT_F(.001013756)}
+    };
+    check_light_tree(translated, 4, vec3(999997, 0, PBRT_F(.125)));
+}
+
+static void test_deep_light_trails(void) {
+    constexpr i32 N = 64;
+    PbrtLight lights[N];
+    /* Each of the first 30 SAH splits peels off a distant point. */
+    Float x = PBRT_F(0x1p48);
+    for (i32 i = 0; i < N; ++i) {
+        pbrt_light_init_point(&lights[i], xf_translate(vec3(x, x, 0)),
+                              pbrt_spec_param_const(PBRT_F(1.0) + i), 1, -1);
+        x *= PBRT_F(0.125);
+    }
+    PbrtLightSampler ls;
+    pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, N);
+    PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 1), 0);
+    i32 deep = 0;
+    for (i32 i = 0; i < 512; ++i) {
+        i32 idx = -1;
+        Float pmf = 0;
+        bool ok = pbrt_light_sampler_sample(&ls, ctx, (i + PBRT_F(0.5)) / 512, &idx, &pmf);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        if (ls.light_bit_trails[idx] >> 32) ++deep;
+        EXPECT_TRUE(pmf > 0);
+        EXPECT_NEAR_F32(pmf, pbrt_light_sampler_pmf(&ls, ctx, idx), PBRT_F(1e-7));
+    }
+    EXPECT_TRUE(deep > 0);
+    pbrt_light_sampler_destroy(&ls);
+    for (i32 i = 0; i < N; ++i) pbrt_light_destroy(&lights[i]);
+}
+
+static void test_achromatic_spectrum(void) {
+    PbrtMedium m;
+    PbrtSpecParam zero = pbrt_spec_param_const(0);
+    Float pairs[] = {500, 0, 501, 1, 502, 0};
+    PbrtSpecParam sa = pbrt_spec_param_piecewise(pairs, 6, false);
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(!m.is_achromatic);
+    SampledWavelengths swl = { .lambda = {500, 501, 502, 503} };
+    PbrtMediumProps mp = pbrt_medium_sample_point(&m, vec3(0, 0, 0), &swl);
+    EXPECT_NEAR_F32(mp.sigma_a[1], 1, 0);
+    /* The continuous input is triangular, but both tracking and collisions
+     * read the rounded 1 nm table. A half-integer tie rounds upwards. */
+    swl = (SampledWavelengths){ .lambda = {PBRT_F(500.25), PBRT_F(500.5), PBRT_F(501.25), PBRT_F(501.5)} };
+    EXPECT_NEAR_F32(pbrt_spec_param_sample(&sa, &swl)[0], PBRT_F(0.25), 0);
+    mp = pbrt_medium_sample_point(&m, vec3(0, 0, 0), &swl);
+    Ray ray = { vec3(0, 0, 0), vec3(1, 0, 0), 0, -1 };
+    PbrtRayMajIter it;
+    PbrtRayMajSeg seg;
+    pbrt_medium_sample_ray(&m, ray, 1, &swl, &it);
+    EXPECT_TRUE(pbrt_ray_maj_next(&it, &seg));
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_NEAR_F32(mp.sigma_a[i], i == 1 || i == 2 ? PBRT_F(1.0) : PBRT_F(0.0), 0);
+        EXPECT_NEAR_F32(seg.sigma_maj[i], mp.sigma_a[i], 0);
+    }
+    pbrt_medium_destroy(&m);
+    pairs[3] = 0;
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(m.is_achromatic);
+    pbrt_medium_destroy(&m);
+    Float dense[PBRT_N_CIE_SAMPLES];
+    for (i32 i = 0; i < PBRT_N_CIE_SAMPLES; ++i) dense[i] = 1;
+    sa = (PbrtSpecParam){ .kind = PBRT_SP_DENSE, .dense = dense };
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(m.is_achromatic);
+    pbrt_medium_destroy(&m);
+    dense[141] = PBRT_F(1.000001);
+    pbrt_medium_init_homogeneous(&m, sa, zero, 1, zero, 0, 0);
+    EXPECT_TRUE(!m.is_achromatic);
+    pbrt_medium_destroy(&m);
+}
+
+static void test_light_samplers(void) {
+    constexpr i32 N_LIGHTS = 22;
+    PbrtLight lights[N_LIGHTS];
+    i32 k = 0;
+
+    /* 0: Bright nearby point light at (1, 1, 1) */
+    pbrt_light_init_point(&lights[k++], xf_translate(vec3(PBRT_F(1.0), PBRT_F(1.0), PBRT_F(1.0))),
+                          pbrt_spec_param_const(PBRT_F(200.0)), PBRT_F(1.0), -1);
+    /* 1: Far dim point light at (-25, -20, -30) */
+    pbrt_light_init_point(&lights[k++], xf_translate(vec3(-PBRT_F(25.0), -PBRT_F(20.0), -PBRT_F(30.0))),
+                          pbrt_spec_param_const(PBRT_F(0.2)), PBRT_F(1.0), -1);
+    /* 2..5: Spread-out point lights */
+    const Vec3f pt_pos[4] = {
+        vec3(-8, 6, 3), vec3(12, -4, 7), vec3(4, 15, -9), vec3(-14, 2, 11)
+    };
+    const Float pt_pow[4] = { PBRT_F(5.0), PBRT_F(40.0), PBRT_F(15.0), PBRT_F(80.0) };
+    for (i32 i = 0; i < 4; ++i)
+        pbrt_light_init_point(&lights[k++], xf_translate(pt_pos[i]),
+                              pbrt_spec_param_const(pt_pow[i]), PBRT_F(1.0), -1);
+
+    /* 6..9: Spot lights aimed in different directions */
+    pbrt_light_init_spot(&lights[k++], xf_translate(vec3(0, 10, 0)),
+                         pbrt_spec_param_const(PBRT_F(30.0)), PBRT_F(1.0), PBRT_F(45.0), PBRT_F(25.0), -1);
+    pbrt_light_init_spot(&lights[k++], xf_compose(xf_translate(vec3(5, 5, -5)), xf_rotate(PBRT_F(90.0), vec3(1, 0, 0))),
+                         pbrt_spec_param_const(PBRT_F(60.0)), PBRT_F(1.0), PBRT_F(35.0), PBRT_F(20.0), -1);
+    pbrt_light_init_spot(&lights[k++], xf_compose(xf_translate(vec3(-6, 3, 6)), xf_rotate(-PBRT_F(60.0), vec3(0, 1, 0))),
+                         pbrt_spec_param_const(PBRT_F(12.0)), PBRT_F(1.0), PBRT_F(50.0), PBRT_F(30.0), -1);
+    pbrt_light_init_spot(&lights[k++], xf_compose(xf_translate(vec3(2, -8, 2)), xf_rotate(PBRT_F(180.0), vec3(1, 0, 0))),
+                         pbrt_spec_param_const(PBRT_F(25.0)), PBRT_F(1.0), PBRT_F(60.0), PBRT_F(40.0), -1);
+
+    /* 10..13: One-sided and two-sided Triangle area lights */
+    for (i32 i = 0; i < 4; ++i) {
+        Vec3f o = vec3((Float)(i - 2) * PBRT_F(5.0), PBRT_F(4.0), (Float)(i % 2) * PBRT_F(6.0) - PBRT_F(3.0));
+        PbrtLightShape tri = pbrt_lshape_triangle(
+            v3_add(o, vec3(-1, 0, -1)),
+            v3_add(o, vec3( 1, 0, -1)),
+            v3_add(o, vec3( 0, 0,  1)),
+            nullptr, nullptr, 0, (i & 1) != 0);
+        pbrt_light_init_diffuse_area(&lights[k++], xf_identity(), tri,
+                                     pbrt_spec_param_const(PBRT_F(10.0) * (Float)(i + 1)),
+                                     nullptr, false, nullptr, PBRT_F(1.0), (i >= 2), -1, false, -1);
+    }
+
+    /* 14..15: BLP & Sphere area lights */
+    PbrtLightShape blp = pbrt_lshape_blp(
+        vec3(8, 2, -2), vec3(10, 2, -2), vec3(8, 4, -2), vec3(10, 4, -2),
+        nullptr, nullptr, 0, false);
+    pbrt_light_init_diffuse_area(&lights[k++], xf_identity(), blp,
+                                 pbrt_spec_param_const(PBRT_F(18.0)), nullptr, false,
+                                 nullptr, PBRT_F(1.0), true, -1, false, -1);
+
+    PbrtLightShape sph = pbrt_lshape_sphere(xf_translate(vec3(-4, -3, 8)), PBRT_F(0.75), -PBRT_F(0.75), PBRT_F(0.75), PBRT_F(360.0), false);
+    pbrt_light_init_diffuse_area(&lights[k++], xf_translate(vec3(-4, -3, 8)), sph,
+                                 pbrt_spec_param_const(PBRT_F(22.0)), nullptr, false,
+                                 nullptr, PBRT_F(1.0), true, -1, false, -1);
+
+    /* 16..17: Disk area lights */
+    PbrtLightShape d1 = pbrt_lshape_disk(xf_translate(vec3(0, 8, 5)), PBRT_F(0.0), PBRT_F(1.2), PBRT_F(0.0), PBRT_F(360.0), true);
+    pbrt_light_init_diffuse_area(&lights[k++], xf_translate(vec3(0, 8, 5)), d1,
+                                 pbrt_spec_param_const(PBRT_F(15.0)), nullptr, false,
+                                 nullptr, PBRT_F(1.0), false, -1, false, -1);
+    PbrtLightShape d2 = pbrt_lshape_disk(xf_translate(vec3(6, -5, -10)), PBRT_F(0.0), PBRT_F(0.8), PBRT_F(0.0), PBRT_F(360.0), false);
+    pbrt_light_init_diffuse_area(&lights[k++], xf_translate(vec3(6, -5, -10)), d2,
+                                 pbrt_spec_param_const(PBRT_F(3.0)), nullptr, false,
+                                 nullptr, PBRT_F(1.0), false, -1, false, -1);
+
+    /* 18: Zero-power bounded light (must have PMF == 0 in Power & BVH!) */
+    pbrt_light_init_point(&lights[k++], xf_translate(vec3(2, 2, 2)),
+                          pbrt_spec_param_const(PBRT_F(0.0)), PBRT_F(1.0), -1);
+
+    /* 19..21: Infinite lights (Distant + UniformInfinite + ImageInfinite) */
+    pbrt_light_init_distant(&lights[k++], xf_rotate(PBRT_F(40.0), vec3(1, 1, 0)),
+                            pbrt_spec_param_const(PBRT_F(1.2)), PBRT_F(1.0));
+    pbrt_light_init_uniform_infinite(&lights[k++], xf_identity(),
+                                     pbrt_spec_param_const(PBRT_F(0.15)), PBRT_F(1.0));
+    CImage env = make_synth_image(16, 16, synth_env_img);
+    EXPECT_TRUE(pbrt_light_init_image_infinite(&lights[k++], xf_identity(), env, true,
+                                               pbrt_colorspace_get(PBRT_CS_SRGB), PBRT_F(0.1)));
+
+    EXPECT_EQ_I64(k, N_LIGHTS);
+
+    Bounds3f scene_bounds = { vec3(-30, -25, -35), vec3(20, 20, 20) };
+    for (i32 i = 0; i < N_LIGHTS; ++i)
+        pbrt_light_preprocess(&lights[i], scene_bounds);
+
+    /* v4 reservoir trace: a black bounded light in the middle must consume a draw. */
+    PbrtLight points[3];
+    for (i32 i = 0; i < 3; ++i)
+        pbrt_light_init_point(&points[i], xf_translate(vec3(0, 0, 1)),
+                              pbrt_spec_param_const(PBRT_F(1.0)), i == 1 ? PBRT_F(0.0) : (Float)(i + 1), -1);
+    PbrtLightSampler ex;
+    pbrt_light_sampler_init(&ex, PBRT_LSAMPLER_EXHAUSTIVE, points, 3);
+    PbrtLightSampleCtx q = pbrt_light_ctx_surface(vec3(0,0,0), vec3(0,0,0), vec3(0,0,1), vec3(0,1,0), 0);
+    u64 bits = 0;
+    i32 count = 0;
+    for (i32 i = 0; i < 65536; ++i) {
+        i32 id = -1;
+        Float pmf = 0;
+        EXPECT_TRUE(pbrt_light_sampler_sample(&ex, q, ((Float)i + PBRT_F(0.5)) / PBRT_F(65536.0), &id, &pmf));
+        EXPECT_TRUE(id == 0 || id == 2);
+        EXPECT_NEAR_F32(pmf, id == 2 ? PBRT_F(0.75) : PBRT_F(0.25), PBRT_F(1e-6));
+        if (id == 2) {
+            count++;
+            if (i < 64) bits |= 1ull << i;
+        }
+    }
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ_I64(count, 49230);
+    EXPECT_TRUE(bits == 13308136413463576059ull);
+#else
+    (void)bits;
+    EXPECT_TRUE(count > 48000 && count < 50500);
+#endif
+    pbrt_light_sampler_destroy(&ex);
+    pbrt_light_sampler_init(&ex, PBRT_LSAMPLER_EXHAUSTIVE, &points[1], 1);
+    EXPECT_TRUE(!pbrt_light_sampler_sample(&ex, q, PBRT_F(0.25), nullptr, nullptr));
+    pbrt_light_sampler_destroy(&ex);
+
+    /* Positive d^2 below 1e-12 must still give the v4 inverse-square ratio. */
+    for (i32 i = 0; i < 2; ++i)
+        pbrt_light_init_point(&points[i], xf_translate(vec3(0, 0, (i + 1) * PBRT_F(0x1p-22))),
+                              pbrt_spec_param_const(PBRT_F(1.0)), PBRT_F(1.0), -1);
+    pbrt_light_sampler_init(&ex, PBRT_LSAMPLER_BVH, points, 2);
+    q = pbrt_light_ctx_point(vec3(0, 0, 0), PBRT_F(0.0));
+    EXPECT_NEAR_F32(pbrt_light_sampler_pmf(&ex, q, 0), PBRT_F(0.8), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(pbrt_light_sampler_pmf(&ex, q, 1), PBRT_F(0.2), PBRT_F(1e-6));
+    pbrt_light_sampler_destroy(&ex);
+
+    const PbrtLightSamplerKind kinds[4] = {
+        PBRT_LSAMPLER_UNIFORM, PBRT_LSAMPLER_POWER, PBRT_LSAMPLER_BVH, PBRT_LSAMPLER_EXHAUSTIVE
+    };
+
+    PbrtRNG rng;
+    pbrt_rng_set_sequence(&rng, 0xB745ULL, 1ULL);
+
+    for (i32 ki = 0; ki < 4; ++ki) {
+        PbrtLightSampler ls;
+        pbrt_light_sampler_init(&ls, kinds[ki], lights, N_LIGHTS);
+
+        /* 1) Check sum(PMF) == 1.0 across 32 random shading contexts (surface + medium) */
+        for (i32 c = 0; c < 32; ++c) {
+            Vec3f p = vec3((pbrt_rng_f32(&rng) - PBRT_F(0.5)) * PBRT_F(30.0),
+                           (pbrt_rng_f32(&rng) - PBRT_F(0.5)) * PBRT_F(20.0),
+                           (pbrt_rng_f32(&rng) - PBRT_F(0.5)) * PBRT_F(30.0));
+            Vec3f ns = (c < 24)
+                           ? pbrt_sample_uniform_sphere(vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)))
+                           : vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+            PbrtLightSampleCtx ctx = pbrt_light_ctx_surface(p, vec3(0, 0, 0), ns, ns, PBRT_F(0.0));
+
+            f64 sum_pmf = 0.0;
+            for (i32 i = 0; i < N_LIGHTS; ++i) {
+                Float pmf = pbrt_light_sampler_pmf(&ls, ctx, i);
+                EXPECT_TRUE(cf_isfinite(pmf) && pmf >= PBRT_F(0.0) && pmf <= PBRT_F(1.0001));
+                sum_pmf += (f64)pmf;
+            }
+            if (kinds[ki] != PBRT_LSAMPLER_BVH) {
+                EXPECT_NEAR_F64(sum_pmf, 1.0, 1e-5);
+            } else {
+                /* Exact pbrt-v4 LightBVH: sum(PMF) <= 1.0 (dead branches where parent union
+                 * cone overlaps p while both directional child cones miss p have prob 1 - sum) */
+                EXPECT_TRUE(sum_pmf > 0.75 && sum_pmf <= 1.0 + 1e-5);
+            }
+
+            /* Zero-power bounded light #18 must have PMF == 0 for Power & BVH */
+            if (kinds[ki] != PBRT_LSAMPLER_UNIFORM)
+                EXPECT_NEAR_F32(pbrt_light_sampler_pmf(&ls, ctx, 18), PBRT_F(0.0), PBRT_F(1e-7));
+
+            /* Verify every successful Sample(ctx, u) returns exact PMF(ctx, idx) */
+            for (i32 s = 0; s < 64; ++s) {
+                i32 idx = -1;
+                Float spmf = PBRT_F(0.0);
+                bool ok_s = pbrt_light_sampler_sample(&ls, ctx, pbrt_rng_f32(&rng), &idx, &spmf);
+                if (kinds[ki] != PBRT_LSAMPLER_BVH)
+                    EXPECT_TRUE(ok_s);
+                if (ok_s) {
+                    EXPECT_TRUE(idx >= 0 && idx < N_LIGHTS);
+                    Float ref_pmf = pbrt_light_sampler_pmf(&ls, ctx, idx);
+                    EXPECT_NEAR_F32(spmf, ref_pmf, PBRT_F(1e-6));
+                }
+            }
+        }
+
+        /* 2) Histogram verification against PMF at fixed shading point (including null branch rate) */
+        PbrtLightSampleCtx ctx_h = pbrt_light_ctx_surface(
+            vec3(PBRT_F(0.5), PBRT_F(0.5), PBRT_F(0.5)), vec3(0, 0, 0),
+            v3_norm(vec3(1, 1, 1)), v3_norm(vec3(1, 1, 1)), PBRT_F(0.0));
+        i32 counts[N_LIGHTS] = {};
+        i32 null_count = 0;
+        constexpr i32 N_HIST = 40000;
+        for (i32 s = 0; s < N_HIST; ++s) {
+            i32 idx = -1;
+            Float spmf = PBRT_F(0.0);
+            if (pbrt_light_sampler_sample(&ls, ctx_h, pbrt_rng_f32(&rng), &idx, &spmf))
+                counts[idx]++;
+            else
+                null_count++;
+        }
+        f64 sum_th = 0.0;
+        for (i32 i = 0; i < N_LIGHTS; ++i) {
+            f64 emp = (f64)counts[i] / (f64)N_HIST;
+            f64 th  = (f64)pbrt_light_sampler_pmf(&ls, ctx_h, i);
+            sum_th += th;
+            EXPECT_NEAR_F64(emp, th, 0.01);
+        }
+        EXPECT_NEAR_F64((f64)null_count / (f64)N_HIST, 1.0 - sum_th, 0.01);
+
+        /* 3) Context-less sampling / PMF sum == 1.0 */
+        f64 sum_noctx = 0.0;
+        for (i32 i = 0; i < N_LIGHTS; ++i)
+            sum_noctx += (f64)pbrt_light_sampler_pmf_no_ctx(&ls, i);
+        EXPECT_NEAR_F64(sum_noctx, 1.0, 1e-5);
+        for (i32 s = 0; s < 64; ++s) {
+            i32 idx = -1;
+            Float spmf = PBRT_F(0.0);
+            EXPECT_TRUE(pbrt_light_sampler_sample_no_ctx(&ls, pbrt_rng_f32(&rng), &idx, &spmf));
+            EXPECT_NEAR_F32(spmf, pbrt_light_sampler_pmf_no_ctx(&ls, idx), PBRT_F(1e-6));
+        }
+
+        /* 4) BVH importance selectivity: 3 infinite lights => BVH share is 1/(3+1)=0.25;
+         * nearby bright light #0 gets most of the BVH share and >> 100x far dim light #1! */
+        if (kinds[ki] == PBRT_LSAMPLER_BVH) {
+            Float pmf_near_bright = pbrt_light_sampler_pmf(&ls, ctx_h, 0);
+            Float pmf_far_dim     = pbrt_light_sampler_pmf(&ls, ctx_h, 1);
+            EXPECT_TRUE(pmf_near_bright > PBRT_F(0.10));
+            EXPECT_TRUE(pmf_near_bright > PBRT_F(1000.0) * pmf_far_dim);
+        }
+
+        pbrt_light_sampler_destroy(&ls);
+    }
+
+    /* 5) Pure isotropic BVHLightSampler (no directional dead branches): exact sum(PMF) == 1.0! */
+    {
+        constexpr i32 N_ISO = 13;
+        PbrtLight iso_lights[N_ISO];
+        for (i32 i = 0; i < 12; ++i) {
+            Vec3f pos = vec3((Float)(i % 4) * PBRT_F(5.0) - PBRT_F(7.5),
+                             (Float)((i / 4) % 3) * PBRT_F(4.0) - PBRT_F(4.0),
+                             (Float)(i - 6) * PBRT_F(2.0));
+            pbrt_light_init_point(&iso_lights[i], xf_translate(pos),
+                                  pbrt_spec_param_const(PBRT_F(1.0) + (Float)(i * i)), PBRT_F(1.0), -1);
+            pbrt_light_preprocess(&iso_lights[i], scene_bounds);
+        }
+        pbrt_light_init_distant(&iso_lights[12], xf_identity(), pbrt_spec_param_const(PBRT_F(1.0)), PBRT_F(1.0));
+        pbrt_light_preprocess(&iso_lights[12], scene_bounds);
+
+        PbrtLightSampler bvh_iso;
+        pbrt_light_sampler_init(&bvh_iso, PBRT_LSAMPLER_BVH, iso_lights, N_ISO);
+        for (i32 c = 0; c < 32; ++c) {
+            Vec3f p = vec3((pbrt_rng_f32(&rng) - PBRT_F(0.5)) * PBRT_F(20.0),
+                           (pbrt_rng_f32(&rng) - PBRT_F(0.5)) * PBRT_F(20.0),
+                           (pbrt_rng_f32(&rng) - PBRT_F(0.5)) * PBRT_F(20.0));
+            Vec3f ns = (c < 20)
+                           ? pbrt_sample_uniform_sphere(vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng)))
+                           : vec3(0, 0, 0);
+            PbrtLightSampleCtx ctx = pbrt_light_ctx_surface(p, vec3(0, 0, 0), ns, ns, PBRT_F(0.0));
+            f64 sum = 0.0;
+            for (i32 i = 0; i < N_ISO; ++i)
+                sum += (f64)pbrt_light_sampler_pmf(&bvh_iso, ctx, i);
+            EXPECT_NEAR_F64(sum, 1.0, 1e-5);
+        }
+        pbrt_light_sampler_destroy(&bvh_iso);
+        for (i32 i = 0; i < N_ISO; ++i)
+            pbrt_light_destroy(&iso_lights[i]);
+    }
+
+    for (i32 i = 0; i < N_LIGHTS; ++i)
+        pbrt_light_destroy(&lights[i]);
+}
+
+static const u8 TEST_NVDB_FIXTURE[695] = {
+    0x4e, 0x61, 0x6e, 0x6f, 0x56, 0x44, 0x42, 0x30, 0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00,
+    0x20, 0xb0, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x18, 0x02, 0x08, 0x6c, 0x5a, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x64, 0x65, 0x6e, 0x73, 0x69, 0x74, 0x79, 0x00, 0xe7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x78, 0xda, 0xed, 0xda, 0x31, 0x4e, 0xc3, 0x30, 0x14, 0x00, 0x50, 0x07, 0x55, 0x32, 0x57, 0x60,
+    0xeb, 0x11, 0x90, 0x32, 0x13, 0x5b, 0x88, 0x11, 0x31, 0xa2, 0x8e, 0xb0, 0x64, 0x84, 0x2b, 0x30,
+    0x70, 0x89, 0x74, 0xca, 0x11, 0x38, 0x48, 0x7b, 0x26, 0x08, 0x02, 0xa9, 0xae, 0x48, 0x28, 0x94,
+    0x05, 0xb5, 0xef, 0x49, 0x5f, 0x76, 0xf2, 0xa5, 0x6f, 0xe5, 0xc7, 0xde, 0x7c, 0x73, 0xff, 0xf0,
+    0x78, 0x7b, 0x75, 0x79, 0x1e, 0x46, 0x54, 0x43, 0xcc, 0x5f, 0x66, 0x81, 0x9f, 0x7a, 0x4a, 0xbf,
+    0x7b, 0x3e, 0x34, 0x8b, 0x3c, 0x3e, 0x7e, 0x75, 0xf2, 0xb9, 0xbf, 0xf6, 0x95, 0x77, 0xe4, 0x4f,
+    0x47, 0xde, 0xc5, 0x22, 0xb6, 0xd7, 0xee, 0x77, 0x95, 0x0b, 0x77, 0xc5, 0x99, 0x18, 0x56, 0x1f,
+    0xfd, 0x8f, 0x65, 0x7d, 0x00, 0x00, 0x00, 0xe0, 0x78, 0x54, 0x5a, 0x00, 0x00, 0x00, 0x00, 0x47,
+    0x62, 0xfa, 0x7e, 0x41, 0x9e, 0xbb, 0x5f, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x4c, 0x8b, 0x45, 0xc0, 0xbb, 0x4a, 0x0b, 0x08, 0x7d, 0x9e, 0xca,
+    0xe4, 0x67, 0xdd, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x80, 0x52, 0x8c, 0x31, 0xbc, 0xfe, 0xd1, 0x47, 0xa5, 0x3e, 0x6f, 0xaa, 0x96, 0x73,
+    0xd8, 0xcf, 0x7a, 0xb5, 0xba, 0xa8, 0xeb, 0x3a, 0x4d, 0xe5, 0x97, 0x5d, 0xd7, 0xb4, 0x6d, 0x9b,
+    0x0e, 0xf7, 0xfb, 0xaf, 0x9b, 0x65, 0x77, 0x96, 0xbe, 0xc9, 0xa7, 0xa1, 0x47, 0x8d, 0x9d, 0x02,
+    0xfc, 0x17, 0x6f, 0x4e, 0x8f, 0x5d, 0xa7
+};
+
+static u32 test_f32_bits(f32 v) { u32 u; __builtin_memcpy(&u, &v, 4); return u; }
+static f32 test_u32_f32(u32 u)  { f32 v; __builtin_memcpy(&v, &u, 4); return v; }
+
+static void test_nanovdb_disk_equal_area_and_light_parity(void) {
+    /* 1. Disk::BasicIntersect FMA hit point -> dpdu.x bit-exact parity with v4 */
+    {
+        PbrtDisk disk = {
+            .render_from_obj = xf_identity(),
+            .height = PBRT_F(0.0), .radius = PBRT_F(1000.0), .inner_radius = PBRT_F(0.0),
+            .phi_max = PBRT_F(2.0) * PBRT_PI, .reverse_orientation = false
+        };
+        Ray r = ray_make(vec3(PBRT_F(0.0), PBRT_F(170.0), PBRT_F(50.0)),
+                         vec3(test_u32_f32(0x3e54e296u), test_u32_f32(0xbf63e0b8u), test_u32_f32(0xbecf9b7cu)),
+                         PBRT_F(0.0), -1);
+        SurfaceInteraction si = {};
+        Float t_hit = PBRT_F(0.0);
+        EXPECT_TRUE(pbrt_disk_intersect(&disk, r, PBRT_INF, nullptr, nullptr, -1, PBRT_F(0.0), &si, &t_hit));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(t_hit), 0x42f69e90u);
+        EXPECT_EQ_I64(test_f32_bits(si.dpdu.x), 0xc3bd3ccdu);
+#else
+        EXPECT_NEAR_F32(t_hit, test_u32_f32(0x42f69e90u), 1e-4);
+        EXPECT_NEAR_F32(si.dpdu.x, test_u32_f32(0xc3bd3ccdu), 1e-3);
+#endif
+
+        /* Translated disk must apply Point3fi outward-rounded error bounds before ray offset. */
+        PbrtDisk dtrans = disk;
+        dtrans.render_from_obj = xf_translate(vec3(PBRT_F(0.0), PBRT_F(0.0), -PBRT_F(50.0)));
+        Ray r2 = ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), vec3(PBRT_F(0.0), PBRT_F(0.0), -PBRT_F(1.0)), PBRT_F(0.0), -1);
+        SurfaceInteraction si2 = {};
+        Float t2 = PBRT_F(0.0);
+        EXPECT_TRUE(pbrt_disk_intersect(&dtrans, r2, PBRT_INF, nullptr, nullptr, -1, PBRT_F(0.0), &si2, &t2));
+        Vec3f po = pbrt_offset_ray_origin(si2.p, si2.p_err, si2.n, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(po.z), 0xc247fffcu);
+#else
+        EXPECT_TRUE(po.z > -50.0 && po.z < -50.0 + 1e-10);
+#endif
+    }
+
+    /* 2. EqualAreaSquareToSphere FMA(-r, r, 1/2), (cosPhi * r) * rad, and glibc/Arm sincosf parity */
+    {
+        Float sc_s = PBRT_F(0.0), sc_c = PBRT_F(0.0);
+        cf_sincos(test_u32_f32(0x3f8e53edu), &sc_s, &sc_c);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(sc_c), 0x3ee2c740u);
+#else
+        EXPECT_NEAR_F32(sc_c, test_u32_f32(0x3ee2c740u), 1e-6);
+#endif
+        cf_sincos(test_u32_f32(0x3f7d559bu), &sc_s, &sc_c);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(sc_c), 0x3f0c8d89u);
+#else
+        EXPECT_NEAR_F32(sc_c, test_u32_f32(0x3f0c8d89u), 1e-6);
+#endif
+        Vec3f ea0 = pbrt_equal_area_square_to_sphere(vec2(test_u32_f32(0x3b808000u), test_u32_f32(0x3f101000u)));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(ea0.x), 0xbf799e9fu);
+        EXPECT_EQ_I64(test_f32_bits(ea0.y), 0x3c5f1292u);
+        EXPECT_EQ_I64(test_f32_bits(ea0.z), 0xbe62c3d2u);
+#else
+        EXPECT_NEAR_F32(ea0.x, test_u32_f32(0xbf799e9fu), 1e-6);
+        EXPECT_NEAR_F32(ea0.y, test_u32_f32(0x3c5f1292u), 1e-6);
+        EXPECT_NEAR_F32(ea0.z, test_u32_f32(0xbe62c3d2u), 1e-6);
+#endif
+        Vec3f ea1 = pbrt_equal_area_square_to_sphere(vec2(test_u32_f32(0x3effb535u), test_u32_f32(0x3f0faf57u)));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(ea1.z), 0x3f7c1585u);
+#else
+        EXPECT_NEAR_F32(ea1.z, test_u32_f32(0x3f7c1585u), 1e-6);
+#endif
+    }
+
+    /* 3. mat4_apply_vec y-first FMA matching v4 Transform::Apply(Vector3f) */
+    {
+        Transform rot = xf_rotate(PBRT_F(10.0), vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)));
+        Vec3f rv = xf_vec(&rot, vec3(PBRT_F(0.125), PBRT_F(0.25), PBRT_F(0.875)));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(rv.y), 0x3dc10b45u);
+        EXPECT_EQ_I64(test_f32_bits(rv.z), 0x3f67b5deu);
+#else
+        EXPECT_NEAR_F32(rv.y, test_u32_f32(0x3dc10b45u), 1e-6);
+        EXPECT_NEAR_F32(rv.z, test_u32_f32(0x3f67b5deu), 1e-6);
+#endif
+    }
+
+    /* 4. ImageInfiniteLight: / 3.0f pixel average and unnormalized wi */
+    {
+        f32 px2[2 * 1 * 3] = { 2.0f, 2.0f, 1.0f, 0.25f, 0.25f, 0.25f };
+        CImage img2 = { .width = 2, .height = 1, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                        .colorspace = CIMG_CS_SRGB, .pixels_f32 = px2 };
+        PbrtLight l2;
+        EXPECT_TRUE(pbrt_light_init_image_infinite(&l2, xf_identity(), img2, false, nullptr, PBRT_F(1.0)));
+        SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+        PbrtLightSampleCtx ctx = pbrt_light_ctx_point(vec3(0, 0, 0), PBRT_F(0.0));
+        PbrtLightLiSample ls2 = pbrt_light_sample_li(&l2, ctx, vec2(PBRT_F(0.25), PBRT_F(0.5)), &swl, false, nullptr, nullptr);
+        EXPECT_TRUE(ls2.valid);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(ls2.pdf), 0x3e0db793u);
+#else
+        EXPECT_NEAR_F32(ls2.pdf, test_u32_f32(0x3e0db793u), 1e-6);
+#endif
+        pbrt_light_destroy(&l2);
+
+        f32 px16[16 * 16 * 3] = {};
+        usize idx = (7u * 16u + 1u) * 3u;
+        px16[idx + 0] = px16[idx + 1] = px16[idx + 2] = PBRT_F(1.0);
+        CImage img16 = { .width = 16, .height = 16, .n_channels = 3, .fmt = CIMG_FMT_FLOAT,
+                         .colorspace = CIMG_CS_SRGB, .pixels_f32 = px16 };
+        PbrtLight l16;
+        EXPECT_TRUE(pbrt_light_init_image_infinite(&l16, xf_identity(), img16, false, nullptr, PBRT_F(1.0)));
+        pbrt_light_preprocess(&l16, (Bounds3f){ vec3(-PBRT_F(1000.5), PBRT_F(0.0), PBRT_F(0.0)), vec3(PBRT_F(1000.5), PBRT_F(0.0), PBRT_F(0.0)) });
+        PbrtLightSampleCtx ctx_fma = pbrt_light_ctx_point(vec3(PBRT_F(3.0) / PBRT_F(16384.0), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.0));
+        PbrtLightLiSample ls16 = pbrt_light_sample_li(&l16, ctx_fma, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, false, nullptr, nullptr);
+        EXPECT_TRUE(ls16.valid);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_EQ_I64(test_f32_bits(ls16.wi.z), 0x3e700000u);
+        EXPECT_EQ_I64(test_f32_bits(ls16.p_light.x), 0xc4f1a10du);
+#else
+        EXPECT_NEAR_F32(ls16.wi.z, test_u32_f32(0x3e700000u), 1e-6);
+        EXPECT_NEAR_F32(ls16.p_light.x, test_u32_f32(0xc4f1a10du), 1e-2);
+#endif
+        pbrt_light_destroy(&l16);
+    }
+
+    /* 5. NanoVDB Z-Y-X trilinear order & exact v4 majorantGrid int(i0-1)..int(i1+1) bounds */
+    {
+        const char *tmp_path = "build/test_tmp/pbrt_c_test_nvdb_parity.nvdb";
+        EXPECT_TRUE(sys_write_entire_file(tmp_path, TEST_NVDB_FIXTURE, sizeof(TEST_NVDB_FIXTURE)));
+        CNanoVdbGrid *g = c_nanovdb_load(tmp_path, "density");
+        sys_unlink(tmp_path);
+        EXPECT_TRUE(g != nullptr);
+        if (g) {
+            CNanoVdbAccessor acc;
+            c_nanovdb_accessor_init(&acc, g);
+            f32 s0 = c_nanovdb_sample_index_acc(&acc, 2.125f, 2.375f, 2.625f);
+            f32 s1 = c_nanovdb_sample_index_acc_fast(&acc, 2.125f, 2.375f, 2.625f);
+            EXPECT_EQ_I64(test_f32_bits(s0), 0x3f0accccu);
+            EXPECT_EQ_I64(test_f32_bits(s1), 0x3f0accccu);
+
+            f32 *maj = (f32 *)sys_alloc(64u * 64u * 64u * sizeof(f32));
+            c_nanovdb_build_majorant(g, 64, 64, 64, maj);
+            /* Cell (1,0,0) spans world x=[1.5,3.0]: v4 int(1.5-1)=0 includes voxel (0,0,0)=5.0. */
+            EXPECT_EQ_I64(test_f32_bits(maj[1]), test_f32_bits(5.0f));
+            sys_free(maj);
+            c_nanovdb_free(g);
+        }
+    }
+}
+
+typedef struct NvdbDeltaRefCtx {
+    PbrtRNG *rng;
+    bool scattered;
+    bool absorbed;
+    bool lane_mismatch;
+    Float scatter_t;
+    Vec3f ray_o, ray_d;
+} NvdbDeltaRefCtx;
+
+static bool nvdb_delta_ref_cb(Vec3f p, PbrtMediumProps mp,
+                              SampledSpectrum sigma_maj, SampledSpectrum T_maj, void *raw) {
+    NvdbDeltaRefCtx *ctx = (NvdbDeltaRefCtx *)raw;
+    for (i32 lane = 1; lane < 4; ++lane) {
+        if (cf_fabs(mp.sigma_a[lane] - mp.sigma_a[0]) > PBRT_F(1e-6) ||
+            cf_fabs(mp.sigma_s[lane] - mp.sigma_s[0]) > PBRT_F(1e-6) ||
+            cf_fabs(sigma_maj[lane] - sigma_maj[0]) > PBRT_F(1e-6) ||
+            cf_fabs(T_maj[lane] - T_maj[0]) > PBRT_F(1e-6)) {
+            ctx->lane_mismatch = true;
+        }
+    }
+    Float sm = sigma_maj[0];
+    if (!(sm > PBRT_F(0.0))) return true;
+    Float p_abs = mp.sigma_a[0] / sm;
+    Float p_sct = mp.sigma_s[0] / sm;
+    if (!(p_abs > PBRT_F(0.0) || p_sct > PBRT_F(0.0)))
+        return true;
+    Float u_mode = pbrt_rng_float(ctx->rng);
+    if (u_mode < p_abs) {
+        ctx->absorbed = true;
+        return false;
+    } else if (u_mode < p_abs + p_sct) {
+        ctx->scattered = true;
+        ctx->scatter_t = v3_dot(v3_sub(p, ctx->ray_o), ctx->ray_d) / v3_dot(ctx->ray_d, ctx->ray_d);
+        return false;
+    }
+    return true;
+}
+
+static void test_nvdb_dda_positive_and_negative_rays(void) {
+    /* Exercise fused NanoVDB DDA fast paths (ratio + delta tracking) in all 8 octants
+     * (+x,+y,+z through -x,-y,-z) against generic pbrt_medium_tr_ratio / pbrt_sample_t_maj.
+     * Directly catches DDA edge-offset sign bugs (vox + positive vs vox - positive) and
+     * RNG stream advance mismatches in FP64. */
+    const char *tmp_path = "build/test_tmp/pbrt_c_test_nvdb_dda_octants.nvdb";
+    EXPECT_TRUE(sys_write_entire_file(tmp_path, TEST_NVDB_FIXTURE, sizeof(TEST_NVDB_FIXTURE)));
+    CNanoVdbGrid *g = c_nanovdb_load(tmp_path, "density");
+    sys_unlink(tmp_path);
+    EXPECT_TRUE(g != nullptr);
+    if (!g) return;
+
+    PbrtMedium m;
+    EXPECT_TRUE(pbrt_medium_init_nanovdb(
+        &m, xf_identity(), g, true, nullptr, false,
+        pbrt_spec_param_const(PBRT_F(0.2)), pbrt_spec_param_const(PBRT_F(0.8)),
+        PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
+
+    /* Aim through active voxel cluster around (2.125, 2.375, 2.625) so rays traverse
+     * multiple 64^3 majorant cells and hit non-zero density in all 8 octants. */
+    Vec3f target = vec3(PBRT_F(2.125), PBRT_F(2.375), PBRT_F(2.625));
+    Float span = PBRT_F(16.0);
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.35));
+
+    for (i32 oct = 0; oct < 8; ++oct) {
+        Vec3f dir = v3_norm(vec3(
+            (oct & 1) ? PBRT_F(0.61) : -PBRT_F(0.61),
+            (oct & 2) ? PBRT_F(0.47) : -PBRT_F(0.47),
+            (oct & 4) ? PBRT_F(0.64) : -PBRT_F(0.64)));
+        Vec3f orig = v3_sub(target, v3_scale(dir, span * PBRT_F(0.5)));
+        Ray ray = ray_make(orig, dir, PBRT_F(0.0), -1);
+
+        /* 1. Ratio tracking: fast path vs generic pbrt_medium_tr_ratio */
+        f64 sum_fast = 0.0, sum_gen = 0.0;
+        constexpr i32 N = 512;
+        for (i32 i = 0; i < N; ++i) {
+            PbrtRNG rng_fast = pbrt_rng_make(0xA11CE000ull + (u64)oct * 1024u + (u64)i, 7ull);
+            PbrtRNG rng_gen  = rng_fast;
+
+            SampledSpectrum tr_fast = spec_splat(PBRT_F(1.0));
+            EXPECT_TRUE(pbrt_medium_nvdb_ratio_track_achrom(&m, ray, span, &rng_fast, &tr_fast, nullptr, nullptr));
+            SampledSpectrum tr_gen = pbrt_medium_tr_ratio(&m, ray, span, &rng_gen, &swl);
+
+            EXPECT_TRUE(cf_isfinite(tr_fast[0]) && tr_fast[0] >= PBRT_F(0.0));
+            /* Same RNG stream + identical DDA traversal => all 4 lanes of Tr and RNG state match.
+             * Checking lanes 0..3 catches YMM upper-128-bit clobbering (e.g., AVX vzeroupper
+             * inside cold preserve_all NanoVDB miss helpers corrupting f64x4 lanes 2..3). */
+            for (i32 lane = 0; lane < 4; ++lane) {
+                EXPECT_TRUE(cf_isfinite(tr_gen[lane]) && tr_gen[lane] >= PBRT_F(0.0));
+                EXPECT_NEAR_F64((f64)tr_fast[lane], (f64)tr_gen[lane], 1e-4);
+                EXPECT_NEAR_F64((f64)tr_gen[lane], (f64)tr_gen[0], 1e-6);
+            }
+            EXPECT_EQ_I64((i64)rng_fast.state, (i64)rng_gen.state);
+            sum_fast += (f64)tr_fast[0];
+            sum_gen  += (f64)tr_gen[0];
+        }
+        EXPECT_NEAR_F64(sum_fast / (f64)N, sum_gen / (f64)N, 1e-4);
+        /* Volume has non-trivial density along ray, so mean transmittance must be < 0.9 */
+        EXPECT_TRUE(sum_fast / (f64)N < 0.9);
+
+        /* 2. Delta tracking: fast path vs generic pbrt_sample_t_maj */
+        i32 n_events = 0;
+        for (i32 i = 0; i < 64; ++i) {
+            PbrtRNG rng_fast = pbrt_rng_make(0xD317A000ull + (u64)oct * 1024u + (u64)i, 19ull);
+            PbrtRNG rng_gen  = rng_fast;
+            Float u_init = pbrt_rng_float(&rng_fast);
+            Float u_init_g = pbrt_rng_float(&rng_gen);
+            EXPECT_TRUE(u_init == u_init_g);
+
+            SampledSpectrum L = spec_splat(PBRT_F(0.0));
+            Float out_t = PBRT_F(0.0), out_rl = PBRT_F(1.0), out_g = PBRT_F(0.0);
+            i32 ev_fast = pbrt_medium_nvdb_delta_track_achrom(
+                &m, ray, span, u_init, &rng_fast, &swl, false,
+                spec_splat(PBRT_F(1.0)), PBRT_F(1.0), &L, &out_t, &out_rl, &out_g);
+
+            NvdbDeltaRefCtx ctx = { .rng = &rng_gen, .ray_o = orig, .ray_d = dir };
+            SampledSpectrum T_rem = pbrt_sample_t_maj(&m, ray, span, u_init_g, &rng_gen, &swl, nvdb_delta_ref_cb, &ctx);
+            i32 ev_gen = ctx.absorbed ? 2 : (ctx.scattered ? 1 : 0);
+
+            EXPECT_TRUE(!ctx.lane_mismatch);
+            for (i32 lane = 1; lane < 4; ++lane)
+                EXPECT_NEAR_F64((f64)T_rem[lane], (f64)T_rem[0], 1e-6);
+            EXPECT_EQ_I64(ev_fast, ev_gen);
+            EXPECT_EQ_I64((i64)rng_fast.state, (i64)rng_gen.state);
+            if (ev_fast > 0) ++n_events;
+            if (ev_fast == 1)
+                EXPECT_NEAR_F64((f64)out_t, (f64)ctx.scatter_t, 1e-4);
+        }
+        EXPECT_TRUE(n_events > 0);
+    }
+
+    pbrt_medium_destroy(&m);
+}
+
+static void test_iss45_49_lights_and_erfinv(void) {
+    /* 1. BoundSubtendedDirections zero-extent coincident point */
+    Bounds3f zero_b = { vec3(0, 0, 0), vec3(0, 0, 0) };
+    PbrtDirCone cone = pbrt_bound_subtended_directions(zero_b, vec3(0, 0, 0));
+    EXPECT_TRUE(cf_isfinite(cone.cos_theta) && cone.cos_theta == PBRT_F(1.0));
+
+    /* 2. BVHLightSampler coincident + overflow lights stay finite with matching Sample/PMF */
+    PbrtLight lights[3];
+    PbrtSpecParam white = pbrt_spec_param_const(PBRT_F(1.0));
+    Float huge = PBRT_FLOAT_MAX / PBRT_F(1e4);
+    pbrt_light_init_point(&lights[0], xf_translate(vec3(0, 0, 0)), white, huge, -1);
+    pbrt_light_init_point(&lights[1], xf_translate(vec3(0, 0, 0)), white, huge, -1);
+    pbrt_light_init_point(&lights[2], xf_translate(vec3(0, 0, PBRT_F(1e-3))), white, huge, -1);
+
+    PbrtLightSampler ls;
+    pbrt_light_sampler_init(&ls, PBRT_LSAMPLER_BVH, lights, 3);
+    PbrtRNG rng = pbrt_rng_make(1337, 1);
+    Vec3f normals[2] = { vec3(0, 0, 0), vec3(0, 0, 1) };
+    for (int ni = 0; ni < 2; ++ni) {
+        PbrtLightSampleCtx ctx = { vec3(0, 0, 0), vec3(0, 0, 0), normals[ni], normals[ni], PBRT_F(0.0) };
+        for (int i = 0; i < 64; ++i) {
+            i32 lid = -1;
+            Float pmf = PBRT_F(0.0);
+            bool ok = pbrt_light_sampler_sample(&ls, ctx, pbrt_rng_f32(&rng), &lid, &pmf);
+            EXPECT_TRUE(ok && lid >= 0 && lid < 3);
+            EXPECT_TRUE(cf_isfinite(pmf) && pmf > PBRT_F(0.0));
+            Float pmf2 = pbrt_light_sampler_pmf(&ls, ctx, lid);
+            EXPECT_TRUE(cf_isfinite(pmf2));
+            EXPECT_NEAR_F32(pmf, pmf2, pmf * PBRT_F(1e-5));
+        }
+    }
+    pbrt_light_sampler_destroy(&ls);
+
+    /* 3. c_erfinv tails and +/-1 clamp */
+    EXPECT_TRUE(c_erfinv(0.0) == 0.0);
+    EXPECT_TRUE(c_isfinite(c_erfinv(1.0)) && c_erfinv(1.0) > 0.0);
+    EXPECT_TRUE(c_isfinite(c_erfinv(-1.0)) && c_erfinv(-1.0) < 0.0);
+    const f64 xs[4] = { 0.5, 0.99, 1.0 - 1e-12, 0x1.fffffffffffffp-1 };
+    for (int i = 0; i < 4; ++i) {
+        f64 y = c_erfinv(xs[i]);
+        EXPECT_TRUE(c_isfinite(y));
+        EXPECT_NEAR_F64(c_erf(y), xs[i], 1e-12);
+        EXPECT_NEAR_F64(c_erfinv(-xs[i]), -y, 1e-12);
+    }
+}
+
+typedef struct TestShadowCtx {
+    SampledSpectrum T_ray, r_l, r_u;
+    PbrtRNG *rng;
+} TestShadowCtx;
+
+static bool test_shadow_cb(Vec3f p, PbrtMediumProps mp, SampledSpectrum sigma_maj,
+                           SampledSpectrum T_maj, void *raw) {
+    (void)p;
+    TestShadowCtx *st = (TestShadowCtx *)raw;
+    Float pdf = T_maj[0] * sigma_maj[0];
+    if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf)) { st->T_ray = spec_zero(); return false; }
+    SampledSpectrum sigma_n = spec_clamp_zero(sigma_maj - mp.sigma_a - mp.sigma_s);
+    SampledSpectrum vpdf = spec_splat(pdf);
+    st->T_ray = (st->T_ray * T_maj * sigma_n) / vpdf;
+    st->r_l   = (st->r_l * T_maj * sigma_maj) / vpdf;
+    st->r_u   = (st->r_u * T_maj * sigma_n) / vpdf;
+    Float avg_r = spec_avg(st->r_l + st->r_u);
+    if (!(avg_r > PBRT_F(0.0)) || !cf_isfinite(avg_r)) { st->T_ray = spec_zero(); return false; }
+    SampledSpectrum Tr = st->T_ray / spec_splat(avg_r);
+    if (spec_max_comp(Tr) < PBRT_F(0.05)) {
+        if (pbrt_rng_float(st->rng) < PBRT_F(0.75)) st->T_ray = spec_zero();
+        else st->T_ray = st->T_ray / spec_splat(PBRT_F(0.25));
+    }
+    return spec_any_nonzero(st->T_ray);
+}
+
+typedef struct TestVolCtx {
+    PbrtRNG *rng;
+    SampledSpectrum beta, r_u, r_l, T_hit, sigma_s_hit;
+    Vec3f p_hit;
+    i32 status;
+} TestVolCtx;
+
+static bool test_vol_cb(Vec3f p, PbrtMediumProps mp, SampledSpectrum sigma_maj,
+                        SampledSpectrum T_maj, void *raw) {
+    TestVolCtx *st = (TestVolCtx *)raw;
+    if (!spec_any_nonzero(st->beta) || !(sigma_maj[0] > PBRT_F(0.0)) || !(T_maj[0] > PBRT_F(0.0))) {
+        st->status = PBRT_NVDB_STEP_TERMINATED;
+        return false;
+    }
+    Float p_absorb  = cf_max(PBRT_F(0.0), mp.sigma_a[0] / sigma_maj[0]);
+    Float p_scatter = cf_max(PBRT_F(0.0), mp.sigma_s[0] / sigma_maj[0]);
+    Float p_null    = cf_max(PBRT_F(0.0), PBRT_F(1.0) - p_absorb - p_scatter);
+    Float p_sum     = p_absorb + p_scatter + p_null;
+    if (!(p_sum > PBRT_F(0.0)) || !cf_isfinite(p_sum)) {
+        st->status = PBRT_NVDB_STEP_TERMINATED;
+        return false;
+    }
+    Float um = pbrt_rng_float(st->rng) * p_sum;
+    if (um < p_absorb) { st->status = PBRT_NVDB_STEP_TERMINATED; return false; }
+    if (um < p_absorb + p_scatter) {
+        st->status = PBRT_NVDB_STEP_SCATTERED;
+        st->T_hit = T_maj;
+        st->p_hit = p;
+        st->sigma_s_hit = mp.sigma_s;
+        return false;
+    }
+    SampledSpectrum sigma_n = spec_clamp_zero(sigma_maj - mp.sigma_a - mp.sigma_s);
+    Float pdf = T_maj[0] * sigma_n[0];
+    if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf)) { st->beta = spec_zero(); return false; }
+    SampledSpectrum vpdf = spec_splat(pdf);
+    st->beta = (st->beta * T_maj * sigma_n) / vpdf;
+    st->r_u  = (st->r_u * T_maj * sigma_n) / vpdf;
+    st->r_l  = (st->r_l * T_maj * sigma_maj) / vpdf;
+    return spec_any_nonzero(st->beta) && spec_any_nonzero(st->r_u);
+}
+
+static void test_iss64_nvdb_specialized_tracking(void) {
+    char bunny_path[512];
+    if (!test_scene_path(bunny_path, sizeof(bunny_path), BUNNY_NVDB_REL) ||
+        !sys_file_exists(bunny_path)) {
+        c_printf("    [SKIP] missing %s\n", BUNNY_NVDB_REL);
+        return;
+    }
+    PbrtMedium m;
+    bool ok = pbrt_medium_init_nanovdb_file(
+        &m, xf_identity(), bunny_path, "density", "temperature",
+        pbrt_spec_param_const(PBRT_F(0.5)), pbrt_spec_param_const(PBRT_F(1.5)), PBRT_F(0.2),
+        PBRT_F(0.3), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0));
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+
+    Vec3f center = bounds3f_lerp(m.bounds, vec3_splat(PBRT_F(0.5)));
+    Vec3f diag = bounds3f_diagonal(m.bounds);
+    SampledWavelengths swl = make_fixed_swl(PBRT_F(0.5));
+    Ray ray = {
+        v3_sub(center, vec3(diag.x, PBRT_F(0.0), PBRT_F(0.0))),
+        v3_norm(vec3(PBRT_F(1.0), PBRT_F(0.08), -PBRT_F(0.05))),
+        PBRT_F(0.0), -1
+    };
+    Float tmax = PBRT_F(2.5) * diag.x;
+
+    CNanoVdbAccessor acc_d_cache = {};
+    CNanoVdbAccessor acc_t_cache = {};
+    for (u64 seed = 1; seed <= 32; ++seed) {
+        PbrtRNG rng_ref = pbrt_rng_make(seed, 17);
+        PbrtRNG rng_fast = rng_ref;
+        Float u_ref = pbrt_rng_float(&rng_ref);
+        Float u_fast = pbrt_rng_float(&rng_fast);
+        TestShadowCtx sctx = { spec_splat(PBRT_F(1.0)), spec_splat(PBRT_F(1.0)), spec_splat(PBRT_F(1.0)), &rng_ref };
+        SampledSpectrum tm_ref = pbrt_sample_t_maj(&m, ray, tmax, u_ref, &rng_ref, &swl, test_shadow_cb, &sctx);
+        SampledSpectrum tr_f = spec_splat(PBRT_F(1.0)), rl_f = spec_splat(PBRT_F(1.0)), ru_f = spec_splat(PBRT_F(1.0));
+        SampledSpectrum tm_fast = pbrt_nvdb_sample_t_maj_shadow(&m, ray, tmax, u_fast, &rng_fast, &swl, &acc_d_cache, &tr_f, &rl_f, &ru_f);
+        for (i32 c = 0; c < 4; ++c) {
+            EXPECT_TRUE(tm_ref[c] == tm_fast[c]);
+            EXPECT_TRUE(sctx.T_ray[c] == tr_f[c]);
+            EXPECT_TRUE(sctx.r_l[c] == rl_f[c]);
+            EXPECT_TRUE(sctx.r_u[c] == ru_f[c]);
+        }
+
+        rng_ref = pbrt_rng_make(seed, 99);
+        rng_fast = rng_ref;
+        u_ref = pbrt_rng_float(&rng_ref);
+        u_fast = pbrt_rng_float(&rng_fast);
+        TestVolCtx vctx = { &rng_ref, spec_splat(PBRT_F(1.0)), spec_splat(PBRT_F(1.0)), spec_splat(PBRT_F(1.0)), spec_zero(), spec_zero(), vec3(0,0,0), PBRT_NVDB_STEP_ESCAPED };
+        SampledSpectrum vtm_ref = pbrt_sample_t_maj(&m, ray, tmax, u_ref, &rng_ref, &swl, test_vol_cb, &vctx);
+        SampledSpectrum L_f = spec_zero(), beta_f = spec_splat(PBRT_F(1.0)), ru_vf = spec_splat(PBRT_F(1.0)), rl_vf = spec_splat(PBRT_F(1.0));
+        SampledSpectrum vtm_fast = spec_zero(), ss_f = spec_zero();
+        Vec3f p_f = vec3(0,0,0);
+        Float g_f = PBRT_F(0.0);
+        PbrtNvdbStepStatus st = pbrt_nvdb_sample_t_maj_volpath(&m, ray, tmax, u_fast, &rng_fast, &swl,
+                                                               &acc_d_cache, &acc_t_cache, 0, 5,
+                                                               &L_f, &beta_f, &ru_vf, &rl_vf,
+                                                               &vtm_fast, &p_f, &ss_f, &g_f);
+        EXPECT_EQ_I64((i64)st, (i64)vctx.status);
+        for (i32 c = 0; c < 4; ++c) {
+            EXPECT_TRUE(beta_f[c] == vctx.beta[c]);
+            EXPECT_TRUE(ru_vf[c] == vctx.r_u[c]);
+            EXPECT_TRUE(rl_vf[c] == vctx.r_l[c]);
+            if (st == PBRT_NVDB_STEP_ESCAPED)
+                EXPECT_TRUE(vtm_fast[c] == vtm_ref[c]);
+            else if (st == PBRT_NVDB_STEP_SCATTERED) {
+                EXPECT_TRUE(vtm_fast[c] == vctx.T_hit[c]);
+                EXPECT_TRUE(ss_f[c] == vctx.sigma_s_hit[c]);
+            }
+        }
+        if (st == PBRT_NVDB_STEP_SCATTERED) {
+            EXPECT_TRUE(p_f.x == vctx.p_hit.x && p_f.y == vctx.p_hit.y && p_f.z == vctx.p_hit.z);
+            EXPECT_TRUE(g_f == PBRT_F(0.3));
+        }
+    }
+    pbrt_medium_destroy(&m);
+}
+
+/* ============================================================================
+ * Zero-CRT Test Entrypoint
+ * ============================================================================ */
+
+int c_main(int argc, char **argv) {
+    test_ensure_tmp_dir();
+    (void)argc;
+    (void)argv;
+    c_printf("=== Media & Lights Test Suite ===\n");
+
+    TEST_RUN(fog_spectra);
+    TEST_RUN(homogeneous_medium);
+    TEST_RUN(uniform_grid_medium);
+    TEST_RUN(grid_boundary_and_ray_inverse);
+    TEST_RUN(nanovdb_disk_equal_area_and_light_parity);
+    TEST_RUN(nvdb_dda_positive_and_negative_rays);
+    TEST_RUN(rgb_grid_medium);
+    TEST_RUN(nanovdb_bunny_cloud);
+    TEST_RUN(nanovdb_explosion_fire);
+    TEST_RUN(majorant_scatter_position);
+    TEST_RUN(exponential_support);
+    TEST_RUN(exponential_rounding);
+    TEST_RUN(majorant_float_events);
+    TEST_RUN(ratio_tracking_535_guards);
+
+    TEST_RUN(point_distant_spot_lights);
+    TEST_RUN(projection_goniometric_lights);
+    TEST_RUN(uniform_infinite_light);
+    TEST_RUN(image_infinite_rounded_uv);
+    TEST_RUN(image_infinite_light_real_exr);
+    TEST_RUN(portal_image_infinite_light);
+    TEST_RUN(triangle_medium_vertex);
+    TEST_RUN(diffuse_area_lights);
+    TEST_RUN(light_samplers);
+    TEST_RUN(light_tree_intervals);
+    TEST_RUN(deep_light_trails);
+    TEST_RUN(achromatic_spectrum);
+    TEST_RUN(iss45_49_lights_and_erfinv);
+    TEST_RUN(iss64_nvdb_specialized_tracking);
+
+    c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);
+    return g_test_failed ? 1 : 0;
+}

@@ -1,0 +1,54 @@
+{
+  "name": "pbrt-imgtool",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "macos-aarch64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "skymodel_data.ll",
+    "skymodel.ll",
+    "img_ops.ll",
+    "cmd_core.ll",
+    "cmd_extra.ll",
+    "cmd_more.ll",
+    "imgtool_main.ll"
+  ],
+  "testSources": [
+    "test_imgtool.ll"
+  ],
+  "testExclude": [
+    "imgtool_main.ll"
+  ],
+  "dependencies": {
+    "pbrt/io": "path:../../lib/io"
+  },
+  "devDependencies": {
+    "lml/test": "github:lml-pkg/lml-std@main#test"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/imgtool"
+    },
+    "linux-x86_64": {
+      "cpu": "native"
+    },
+    "windows": {
+      "subsystem": "console",
+      "entry": "mainCRTStartup",
+      "out": "build/imgtool.exe"
+    },
+    "windows-x86_64": {
+      "cpu": "x86-64-v3"
+    },
+    "macos": {
+      "entry": "main",
+      "out": "build/imgtool"
+    }
+  }
+}

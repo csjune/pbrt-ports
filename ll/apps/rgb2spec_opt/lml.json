@@ -1,0 +1,40 @@
+{
+  "name": "pbrt-rgb2spec-opt",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "macos-aarch64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "cie_data.ll",
+    "rgb2spec_opt.ll"
+  ],
+  "dependencies": {
+    "pbrt/runtime": "path:../../lib/runtime"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/rgb2spec_opt"
+    },
+    "linux-x86_64": {
+      "cpu": "native"
+    },
+    "windows": {
+      "subsystem": "console",
+      "entry": "mainCRTStartup",
+      "out": "build/rgb2spec_opt.exe"
+    },
+    "windows-x86_64": {
+      "cpu": "x86-64-v3"
+    },
+    "macos": {
+      "entry": "main",
+      "out": "build/rgb2spec_opt"
+    }
+  }
+}

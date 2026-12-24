@@ -1,0 +1,15 @@
+# Sobol stream parity: two equal-area emitter faces above a diffuse floor.
+Film "rgb" "bool savefp16" false "integer xresolution" 24 "integer yresolution" 16
+LookAt 0 1.6 -5  0 0.95 0.5  0 1 0
+Camera "perspective" "float fov" 36
+Sampler "sobol" "integer pixelsamples" 8
+Integrator "lightpath" "integer maxdepth" 4
+WorldBegin
+
+AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [12 10 8] "bool twosided" true
+    Shape "trianglemesh" "point3 P" [-2 4 -1  1 4 -1  1 4 1  -2 4 1] "integer indices" [0 1 2  0 2 3]
+AttributeEnd
+Material "diffuse" "rgb reflectance" [0.6 0.65 0.7]
+Shape "trianglemesh" "point3 P" [-7 0 -4  7 0 -4  7 0 4  -7 0 4  -7 6 4  7 6 4]
+    "integer indices" [0 2 1  0 3 2  3 4 5  3 5 2]

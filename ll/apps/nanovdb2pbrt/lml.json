@@ -1,0 +1,40 @@
+{
+  "name": "pbrt-nanovdb2pbrt",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "macos-aarch64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "nanovdb2pbrt.ll"
+  ],
+  "dependencies": {
+    "pbrt/runtime": "path:../../lib/runtime",
+    "lml-ext/nanovdb": "github:lml-pkg/lml-ext@main#nanovdb"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/nanovdb2pbrt"
+    },
+    "linux-x86_64": {
+      "cpu": "native"
+    },
+    "windows": {
+      "subsystem": "console",
+      "entry": "mainCRTStartup",
+      "out": "build/nanovdb2pbrt.exe"
+    },
+    "windows-x86_64": {
+      "cpu": "x86-64-v3"
+    },
+    "macos": {
+      "entry": "main",
+      "out": "build/nanovdb2pbrt"
+    }
+  }
+}

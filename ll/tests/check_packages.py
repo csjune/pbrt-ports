@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Exercise dependency resolution, shared IR layouts and source contracts."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+LML = os.environ.get('LML', 'lml')
+TARGETS = ['linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64', 'macos-arm64']
+# All four users must describe the full prototype and emission storage, not just the prefix.
+SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }'
+
+
+def check_renderer_fp():
+    # These IR instructions can feed sign-sensitive hashes, intersection
+    # decisions or texture derivatives. Keep intentional fma/fmuladd calls
+    # explicit rather than granting contraction over arbitrary operations.
+    flag = re.compile(r'(?<![\w%.@])(?:fast|nnan|ninf|nsz|reassoc|arcp|afn|contract)(?=\s)')
+    for folder in (ROOT / 'src', ROOT / 'lib'):
+        for path in sorted(folder.rglob('*.ll')):
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                code = line.partition(';')[0]
+                if not code.strip().startswith(('%', 'call ')):
+                    continue
+                if match := flag.search(code):
+                    raise AssertionError(f'{path}:{number}: relaxed FP flag {match[0]}')
+    print('PASS: renderer IR uses explicit FP operations')
+
+
+def check(project, pins, tmp):
+    lock = project / 'lml.lock'
+    packages = json.loads(lock.read_text())['packages']
+    for entries in packages.values():
+        for entry in entries if isinstance(entries, list) else [entries]:
+            repo = entry['spec'].split('@', 1)[0]
+            if repo not in ('github:lml-pkg/lml-std', 'github:lml-pkg/lml-ext'):
+                continue
+            commit = entry['commit']
+            expected = pins.setdefault(repo, commit)
+            if not re.fullmatch('[0-9a-f]{40}', commit) or expected != commit:
+                raise AssertionError(f'{lock}: inconsistent pin for {repo}: {commit}')
+
+    # Both commands merge same-named types across the resolved package graph.
+    # Keep package fetch diagnostics out of the generated IR on a cold cache.
+    for tgt in TARGETS:
+        flags = ['--dev', '--target', tgt]
+        ir = tmp / f'deps_{tgt}.ll'
+        md = tmp / f'deps_{tgt}.md'
+        subprocess.run([LML, 'decls', *flags, '-o', ir], cwd=project, check=True)
+        subprocess.run(['opt', '-passes=verify', '-disable-output', ir], check=True)
+        if project == ROOT and ir.read_text().splitlines().count(SCENE_AUX) != 1:
+            raise AssertionError(f'{tgt}: expected one full PbrtSceneAux definition')
+
+        subprocess.run([LML, 'doc', *flags, '-o', md], cwd=project, check=True)
+        doc = md.read_text(encoding='utf-8')
+        # Hidden helpers may be in decls but are not public API. PBRT declarations
+        # need not carry LML library contracts.
+        decl = r'^    declare .+?@(lml_\w+)\('
+        names = re.findall(decl, doc, re.M)
+        contracts = re.findall(r'^    ; .+\n' + decl, doc, re.M)
+        if not names or len(names) != len(set(names)) or names != contracts:
+            raise AssertionError(f'{project} ({tgt}): missing or duplicate LML documentation')
+        if ('lml/test' in packages) != ('lml_test_record' in names):
+            raise AssertionError(f'{project} ({tgt}): incorrect development dependencies')
+    print(f'PASS: {project.name}: {len(TARGETS)} targets verified')
+
+
+if __name__ == '__main__':
+    check_renderer_fp()
+    pins = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        check(ROOT, pins, Path(tmp))
+        for manifest in sorted(ROOT.glob('apps/*/lml.json')):
+            check(manifest.parent, pins, Path(tmp))

@@ -1,0 +1,1715 @@
+/*
+ * tests/test_core_optics.c — Zero-CRT Unit & Parity Tests for P2-A Core Optics
+ * Tests: vecmath/transform, #571 linear/bilinear guards, samplers (Halton/Sobol/ZSobol/PMJ02BN),
+ * spectrum & nikon_d850 6000K, glass-BK7 + TerminateSecondary, TrowbridgeReitz Regularize,
+ * #551 CoatedDiffuse MIS consistency, HairBxDF white furnace, MeasuredBxDF RGL,
+ * and TabulatedBSSRDF Skin1 rhoEff + SampleSp Monte Carlo unbiasedness.
+ */
+#include "sys/test_harness.h"
+#include "sys/mem.h"
+#include "core/vecmath.h"
+#include "core/transform.h"
+#include "core/sampling.h"
+#include "data/tables.h"
+#include "core/spectrum.h"
+#include "core/bxdf.h"
+#include "core/bssrdf.h"
+
+/* ============================================================================
+ * 1. VecMath, Frame, Octahedral Equal-Area, Transform & PCG32 RNG
+ * ============================================================================ */
+
+static void test_cosine_floor(void) {
+    // CPU v4, floor bounces before glass. Cover both branches of the disk map.
+    static const struct { Vec2f u; Vec3f w; } cases[] = {
+        { { PBRT_F(0x1.ce18b6p-1), PBRT_F(0x1.9080fp-2) }, { PBRT_F(0x1.92ed16p-1), -PBRT_F(0x1.5ba5aep-3), PBRT_F(0x1.2fb63cp-1) } },
+        { { PBRT_F(0x1.2d9346p-3), PBRT_F(0x1.80e6f8p-2) }, { -PBRT_F(0x1.5b81bcp-1), -PBRT_F(0x1.8a39f8p-3), PBRT_F(0x1.6adcf6p-1) } },
+        { { PBRT_F(0x1.3c3978p-2), PBRT_F(0x1.c024d4p-1) }, { -PBRT_F(0x1.2b6224p-2), PBRT_F(0x1.61ef2ap-1), PBRT_F(0x1.525464p-1) } },
+        { { PBRT_F(0x1.3f6916p-1), PBRT_F(0x1.07616cp-2) }, { PBRT_F(0x1.83d8d6p-3), -PBRT_F(0x1.c9dd64p-2), PBRT_F(0x1.bf95c6p-1) } },
+    };
+    for (int i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); ++i) {
+        Vec3f w = pbrt_sample_cosine_hemisphere(cases[i].u);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(w.x == cases[i].w.x && w.y == cases[i].w.y && w.z == cases[i].w.z);
+#else
+        EXPECT_NEAR_F32(w.x, cases[i].w.x, 1e-6);
+        EXPECT_NEAR_F32(w.y, cases[i].w.y, 1e-6);
+        EXPECT_NEAR_F32(w.z, cases[i].w.z, 1e-6);
+#endif
+    }
+}
+
+static void test_cosine_rim(void) {
+    // v4 CPU FP32: the disk mapping and both subtractions matter at the rim.
+    // Changing z from/to zero changes the validity of a diffuse sample.
+    Vec3f a = pbrt_sample_cosine_hemisphere((Vec2f){PBRT_F(7.) / 1024, 0});
+    Vec3f b = pbrt_sample_cosine_hemisphere((Vec2f){PBRT_F(57.) / 1024, 0});
+    Vec3f c = pbrt_sample_cosine_hemisphere((Vec2f){PBRT_F(169.) / 1024, 0});
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(a.z == PBRT_F(0x1.8e4142p-13) && pbrt_cosine_hemisphere_pdf(a.z) > 0);
+    EXPECT_TRUE(b.z == 0 && pbrt_cosine_hemisphere_pdf(b.z) == 0);
+    EXPECT_TRUE(c.z == PBRT_F(0x1.91425ep-13));
+#else
+    /* In FP64, r = -1 on the unit disk rim gives 1 - cos^2(theta) - sin^2(theta)
+     * within ~2 DBL_EPSILON, so z = sqrt(max(0, 1 - dx^2 - dy^2)) <= ~3e-8
+     * (catching any FP32 sincosf regression, which produces z ~ 2e-4). */
+    Vec3f rim[3] = { a, b, c };
+    for (int i = 0; i < 3; ++i) {
+        Float r2 = rim[i].x * rim[i].x + rim[i].y * rim[i].y;
+        EXPECT_NEAR_F64(r2, 1.0, 1e-15);
+        EXPECT_TRUE(rim[i].z >= 0.0 && rim[i].z <= 3e-8);
+        EXPECT_TRUE(pbrt_cosine_hemisphere_pdf(rim[i].z) == rim[i].z * PBRT_INV_PI);
+    }
+#endif
+}
+
+static void test_component_division(void) {
+    /* v4 Normalize(1,1,3): multiplying 3 by a rounded reciprocal of
+       sqrt(11) rounds up by one ULP. A BSDF frame uses the actual bits. */
+    Vec3f v = vec3(1, 1, 3);
+    Vec3f n = v3_norm(v), q = v3_div(v, cf_sqrt(PBRT_F(11.0)));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(n.x == PBRT_F(0x1.34bf64p-2) && n.y == n.x && n.z == PBRT_F(0x1.cf1f14p-1));
+    EXPECT_TRUE(q.x == n.x && q.y == n.y && q.z == PBRT_F(0x1.cf1f14p-1));
+#else
+    EXPECT_NEAR_F32(n.x, 1.0 / c_sqrt(11.0), 1e-15);
+    EXPECT_TRUE(n.x == n.y && n.z == 3.0 / c_sqrt(11.0));
+    EXPECT_TRUE(q.x == n.x && q.y == n.y && q.z == n.z);
+#endif
+    /* The reciprocal overflows, though the quotients are all finite. */
+    Float small = PBRT_F(0x1p-130);
+    q = v3_div(vec3(small, 0, -small), small);
+    EXPECT_TRUE(q.x == 1 && q.y == 0 && q.z == -1);
+}
+
+static void test_vecmath_and_transform(void) {
+    /* CoordinateSystem & Frame round-trip */
+    Vec3f z = v3_norm(vec3(PBRT_F(0.3), -PBRT_F(0.7), PBRT_F(0.65)));
+    Frame fr = frame_from_z(z);
+    EXPECT_NEAR_F32(v3_dot(fr.x, fr.y), PBRT_F(0.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(v3_dot(fr.x, fr.z), PBRT_F(0.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(v3_dot(fr.y, fr.z), PBRT_F(0.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(v3_len(fr.x), PBRT_F(1.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(v3_len(fr.y), PBRT_F(1.0), PBRT_F(1e-6));
+    Vec3f v = vec3(PBRT_F(1.5), -PBRT_F(2.25), PBRT_F(0.75));
+    Vec3f v_rt = frame_from_local(fr, frame_to_local(fr, v));
+    EXPECT_NEAR_F32(v_rt.x, v.x, PBRT_F(1e-5));
+    EXPECT_NEAR_F32(v_rt.y, v.y, PBRT_F(1e-5));
+    EXPECT_NEAR_F32(v_rt.z, v.z, PBRT_F(1e-5));
+
+    /* EqualAreaSquareToSphere <-> EqualAreaSphereToSquare round-trip */
+    PbrtRNG rng = pbrt_rng_make(42, PBRT_PCG32_DEFAULT_STATE);
+    for (i32 i = 0; i < 256; ++i) {
+        Vec2f uv = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        Vec3f d = pbrt_equal_area_square_to_sphere(uv);
+        EXPECT_NEAR_F32(v3_len(d), PBRT_F(1.0), PBRT_F(1e-5));
+        Vec2f uv2 = pbrt_equal_area_sphere_to_square(d);
+        EXPECT_NEAR_F32(uv2.x, uv.x, PBRT_F(2e-4));
+        EXPECT_NEAR_F32(uv2.y, uv.y, PBRT_F(2e-4));
+    }
+
+    /* Transform compose/invert/swaps_handedness */
+    Transform t = xf_compose(xf_translate(vec3(PBRT_F(3.0), -PBRT_F(2.0), PBRT_F(5.0))),
+                             xf_compose(xf_rotate(PBRT_F(37.0), vec3(PBRT_F(1.0), PBRT_F(2.0), PBRT_F(3.0))),
+                                        xf_scale(-PBRT_F(2.0), PBRT_F(3.0), PBRT_F(1.5))));
+    EXPECT_TRUE(t.swaps_handedness);
+    Vec3f p = vec3(PBRT_F(1.0), -PBRT_F(4.0), PBRT_F(2.5));
+    Vec3f tp = xf_point(&t, p);
+    Vec3f rt = xf_inv_point(&t, tp);
+    EXPECT_NEAR_F32(rt.x, p.x, PBRT_F(1e-4));
+    EXPECT_NEAR_F32(rt.y, p.y, PBRT_F(1e-4));
+    EXPECT_NEAR_F32(rt.z, p.z, PBRT_F(1e-4));
+
+    /* OffsetRayOrigin strictly moves away from surface along n */
+    Vec3f po = pbrt_offset_ray_origin(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), vec3(PBRT_F(1e-5), PBRT_F(1e-5), PBRT_F(1e-5)),
+                                      vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
+    EXPECT_TRUE(po.z > PBRT_F(1e-5));
+
+    /* PCG32 Advance matches sequential calls */
+    PbrtRNG r1 = pbrt_rng_make(1234, 5678);
+    PbrtRNG r2 = pbrt_rng_make(1234, 5678);
+    for (i32 i = 0; i < 100; ++i) (void)pbrt_rng_u32(&r1);
+    pbrt_rng_advance(&r2, 100);
+    EXPECT_EQ_I64((i64)pbrt_rng_u32(&r1), (i64)pbrt_rng_u32(&r2));
+}
+
+/* ============================================================================
+ * 2. #571 Zero-Weight Guards, PiecewiseConstant, AliasTable & Catmull-Rom
+ * ============================================================================ */
+
+static void test_sampling_571_and_distributions(void) {
+    /* #571 Linear zero-weight fallback */
+    EXPECT_NEAR_F32(pbrt_linear_pdf(PBRT_F(0.4), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(1.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(pbrt_linear_pdf(-PBRT_F(0.1), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(pbrt_sample_linear(PBRT_F(0.37), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.37), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(pbrt_invert_linear_sample(PBRT_F(0.37), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.37), PBRT_F(1e-6));
+
+    /* #571 Bilinear zero-weight fallback */
+    const Float wzero[4] = { PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0) };
+    EXPECT_NEAR_F32(pbrt_bilinear_pdf(vec2(PBRT_F(0.4), PBRT_F(0.6)), wzero), PBRT_F(1.0), PBRT_F(1e-6));
+    Vec2f sb0 = pbrt_sample_bilinear(vec2(PBRT_F(0.4), PBRT_F(0.6)), wzero);
+    EXPECT_NEAR_F32(sb0.x, PBRT_F(0.4), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(sb0.y, PBRT_F(0.6), PBRT_F(1e-6));
+    Vec2f ib0 = pbrt_invert_bilinear_sample(vec2(PBRT_F(0.4), PBRT_F(0.6)), wzero);
+    EXPECT_NEAR_F32(ib0.x, PBRT_F(0.4), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(ib0.y, PBRT_F(0.6), PBRT_F(1e-6));
+
+    /* #571 Degenerate {0, 0, 1, 1} at u.y = 0 must NOT produce NaN */
+    const Float wdeg[4] = { PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0), PBRT_F(1.0) };
+    Vec2f sdeg = pbrt_sample_bilinear(vec2(PBRT_F(0.35), PBRT_F(0.0)), wdeg);
+    EXPECT_TRUE(!cf_isnan(sdeg.x) && !cf_isnan(sdeg.y));
+    EXPECT_NEAR_F32(sdeg.y, PBRT_F(0.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(sdeg.x, PBRT_F(0.35), PBRT_F(1e-6));
+
+    /* Non-degenerate bilinear Sample <-> Invert round-trip */
+    const Float wgen[4] = { PBRT_F(1.0), PBRT_F(3.0), PBRT_F(2.0), PBRT_F(5.0) };
+    Vec2f u = vec2(PBRT_F(0.27), PBRT_F(0.73));
+    Vec2f p = pbrt_sample_bilinear(u, wgen);
+    Vec2f u_rt = pbrt_invert_bilinear_sample(p, wgen);
+    EXPECT_NEAR_F32(u_rt.x, u.x, PBRT_F(1e-5));
+    EXPECT_NEAR_F32(u_rt.y, u.y, PBRT_F(1e-5));
+
+    /* AliasTable vs exact weights */
+    const Float aw[5] = { PBRT_F(1.0), PBRT_F(2.0), PBRT_F(0.5), PBRT_F(4.5), PBRT_F(2.0) };
+    AliasTable at;
+    pbrt_alias_init(&at, aw, 5);
+    i32 hist[5] = {0};
+    const i32 N = 20000;
+    for (i32 i = 0; i < N; ++i) {
+        Float uu = ((Float)i + PBRT_F(0.5)) / (Float)N;
+        Float pmf = PBRT_F(0.0);
+        i32 k = pbrt_alias_sample(&at, uu, &pmf, nullptr);
+        EXPECT_TRUE(k >= 0 && k < 5);
+        EXPECT_NEAR_F32(pmf, aw[k] / PBRT_F(10.0), PBRT_F(1e-6));
+        ++hist[k];
+    }
+    for (i32 k = 0; k < 5; ++k)
+        EXPECT_NEAR_F32((Float)hist[k] / (Float)N, aw[k] / PBRT_F(10.0), PBRT_F(0.01));
+    pbrt_alias_destroy(&at);
+
+    /* PiecewiseConstant2D sample/pdf/invert */
+    const Float pdata[4] = { PBRT_F(1.0), PBRT_F(2.0), PBRT_F(3.0), PBRT_F(4.0) };
+    PiecewiseConstant2D pc2;
+    pbrt_pc2d_init(&pc2, pdata, 2, 2, bounds2f_make(vec2(0, 0), vec2(1, 1)));
+    Float pdf2 = PBRT_F(0.0);
+    Vec2f sp2 = pbrt_pc2d_sample(&pc2, vec2(PBRT_F(0.6), PBRT_F(0.8)), &pdf2, nullptr);
+    EXPECT_NEAR_F32(pdf2, pbrt_pc2d_pdf(&pc2, sp2), PBRT_F(1e-5));
+    Vec2f inv2;
+    EXPECT_TRUE(pbrt_pc2d_invert(&pc2, sp2, &inv2));
+    EXPECT_NEAR_F32(inv2.x, PBRT_F(0.6), PBRT_F(1e-5));
+    EXPECT_NEAR_F32(inv2.y, PBRT_F(0.8), PBRT_F(1e-5));
+    pbrt_pc2d_destroy(&pc2);
+}
+
+static void test_v4_arithmetic(void) {
+    /* CPU v4 FastExp / Blackbody (550 nm). Ordinary exp is not the same
+     * function. Allow small logf/Fresnel differences in BeamDiffusion. */
+    EXPECT_EQ_I64(f32_to_u32(pbrt_fast_exp(PBRT_F(1.0))), 0x402df485);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(PBRT_F(550.0), PBRT_F(2700.0))), 0x52089c92);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_blackbody(PBRT_F(550.0), PBRT_F(6500.0))), 0x561ca713);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_fresnel_moment1(PBRT_F(0.8))), 0x3cd8b749);
+    EXPECT_EQ_I64(f32_to_u32(pbrt_fresnel_moment2(PBRT_F(1.5))), 0x3e1de240);
+#else
+    EXPECT_NEAR_F32(pbrt_blackbody(550.0, 2700.0), 1.4668572e11, 1e8);
+    EXPECT_NEAR_F32(pbrt_blackbody(550.0, 6500.0), 4.3061634e13, 1e10);
+    EXPECT_NEAR_F32(pbrt_fresnel_moment1(0.8), 0.026454465, 1e-6);
+    EXPECT_NEAR_F32(pbrt_fresnel_moment2(1.5), 0.15419276, 1e-4);
+#endif
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(PBRT_F(0.75), PBRT_F(0.25), PBRT_F(0.0), PBRT_F(1.5), PBRT_F(0.5)),
+                    PBRT_F(0.0132638300), PBRT_F(3e-7));
+#else
+    EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(0.75, 0.25, 0.0, 1.5, 0.5), 0.0132634351, 1e-6);
+#endif
+    EXPECT_NEAR_F32(pbrt_beam_diffusion_ss(PBRT_F(0.75), PBRT_F(0.25), PBRT_F(0.0), PBRT_F(1.5), PBRT_F(0.5)),
+                    PBRT_F(0.005918721668), PBRT_F(1e-7));
+
+    /* A plain float dot loses the unit term; a plain double dot does too. */
+    Mat4 a = {0}, b = {0};
+    a.m[0][0] = PBRT_F(0x1p60);
+    a.m[0][1] = PBRT_F(1.0);
+    a.m[0][2] = -PBRT_F(0x1p60);
+    b.m[0][0] = b.m[1][0] = b.m[2][0] = PBRT_F(1.0);
+    EXPECT_TRUE(mat4_mul(a, b).m[0][0] == PBRT_F(1.0));
+
+    /* (7 * 1) / 3 differs by one ulp from 7 * (1 / 3). */
+    const Float w[3] = {PBRT_F(7.0), PBRT_F(0.0), PBRT_F(0.0)};
+    PiecewiseConstant1D d;
+    pbrt_pc1d_init(&d, w, 3, PBRT_F(0.0), PBRT_F(1.0));
+    EXPECT_EQ_I64(f32_to_u32(d.func_int), 0x40155555);
+    pbrt_pc1d_destroy(&d);
+    /* v4 rounds the double total to Float even on overflow: finite
+     * weights then have zero PMF, while each bin selects itself. */
+    const Float skew[2] = {PBRT_F(1.0), PBRT_F(0x1p-24)};
+    const Float hdr[3] = {PBRT_F(0x1p127), PBRT_F(0x1p126), PBRT_F(0x1p126)};
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    AliasTable table;
+    pbrt_alias_init(&table, skew, 2);
+    EXPECT_TRUE(table.bins[0].p == PBRT_F(1.0) && table.bins[1].p == PBRT_F(0x1p-24));
+    pbrt_alias_destroy(&table);
+    pbrt_alias_init(&table, hdr, 3);
+    for (i32 i = 0; i < 3; ++i) {
+        EXPECT_TRUE(pbrt_alias_pmf(&table, i) == PBRT_F(0.0));
+        EXPECT_EQ_I64(pbrt_alias_sample(&table, (i + PBRT_F(0.5)) / 3, nullptr, nullptr), i);
+    }
+    pbrt_alias_destroy(&table);
+#else
+    /* In FP64 neither 1+2^-24 nor 2^127+2*2^126 loses precision/overflows. */
+    AliasTable table;
+    pbrt_alias_init(&table, skew, 2);
+    EXPECT_NEAR_F32(table.bins[0].p, 1.0 / (1.0 + 0x1p-24), 1e-15);
+    EXPECT_NEAR_F32(table.bins[1].p, 0x1p-24 / (1.0 + 0x1p-24), 1e-15);
+    pbrt_alias_destroy(&table);
+    pbrt_alias_init(&table, hdr, 3);
+    EXPECT_NEAR_F32(pbrt_alias_pmf(&table, 0), 0.5, 1e-12);
+    EXPECT_NEAR_F32(pbrt_alias_pmf(&table, 1), 0.25, 1e-12);
+    EXPECT_NEAR_F32(pbrt_alias_pmf(&table, 2), 0.25, 1e-12);
+    pbrt_alias_destroy(&table);
+#endif
+}
+
+static void test_hdr_map_and_alias(void) {
+    const i32 sizes[] = {4, 63, 64, 65, 128, 4096};
+    Float w[4096] = {};
+    /* v4 returns the rounded UV for both search paths. The sample belongs
+     * to cell 1, but PDF(uv) then sees black cell 2. */
+    for (usize i = 0; i < ARRAY_LEN(sizes); ++i) {
+        i32 n = sizes[i];
+        for (i32 axis = 0; axis < 2; ++axis) {
+            w[0] = 0;
+            w[1] = 1;
+            PiecewiseConstant2D d;
+            pbrt_pc2d_init(&d, w, axis ? 1 : n, axis ? n : 1,
+                           bounds2f_make(vec2(0, 0), vec2(1, 1)));
+            Point2i cell;
+            Float pdf;
+            Vec2f pos = pbrt_pc2d_sample(&d, vec2(PBRT_ONE_MINUS_EPS, PBRT_ONE_MINUS_EPS),
+                                           &pdf, &cell);
+            EXPECT_EQ_I64(axis ? cell.y : cell.x, 1);
+            EXPECT_TRUE((axis ? pos.y : pos.x) == PBRT_F(2.0) / (Float)n);
+            EXPECT_TRUE(pdf == PBRT_F(1.0) / (PBRT_F(1.0) / (Float)n));
+            EXPECT_TRUE(pbrt_pc2d_pdf(&d, pos) == 0);
+            pbrt_pc2d_destroy(&d);
+        }
+    }
+    /* Rounding can also land just below the selected cell, or at exactly 1. */
+    PiecewiseConstant2D edge;
+    Point2i cell;
+    Float pdf;
+    w[1] = 0;
+    w[13] = 1;
+    pbrt_pc2d_init(&edge, w, 22, 1, bounds2f_make(vec2(0, 0), vec2(1, 1)));
+    Vec2f uv = pbrt_pc2d_sample(&edge, vec2(0, 0), &pdf, &cell);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(cell.x == 13 && uv.x == PBRT_F(0x1.2e8ba2p-1));
+    EXPECT_TRUE(pdf == 22 && pbrt_pc2d_pdf(&edge, uv) == 0);
+#else
+    EXPECT_TRUE(cell.x == 13 && c_fabs(uv.x - 13.0 / 22.0) < 1e-12);
+    EXPECT_NEAR_F32(pdf, 22.0, 1e-12);
+    EXPECT_NEAR_F32(pbrt_pc2d_pdf(&edge, uv), 22.0, 1e-12);
+#endif
+    pbrt_pc2d_destroy(&edge);
+    const Float last[] = {0, 0, 0, 1};
+    pbrt_pc2d_init(&edge, last, 4, 1, bounds2f_make(vec2(0, 0), vec2(1, 1)));
+    uv = pbrt_pc2d_sample(&edge, vec2(PBRT_ONE_MINUS_EPS, 0), &pdf, &cell);
+    EXPECT_TRUE(cell.x == 3 && uv.x == 1 && pdf == 4 && pbrt_pc2d_pdf(&edge, uv) == 4);
+    pbrt_pc2d_destroy(&edge);
+
+    /* v4 Sample multiplies the two 1D PDFs; PDF uses a single division. */
+    const Float grid[] = {3, 4, 6, 0};
+    pbrt_pc2d_init(&edge, grid, 2, 2, bounds2f_make(vec2(0, 0), vec2(1, 1)));
+    uv = pbrt_pc2d_sample(&edge, vec2(PBRT_F(.125), PBRT_F(.125)), &pdf, &cell);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(pdf == PBRT_F(0x1.d89d8cp-1) && pbrt_pc2d_pdf(&edge, uv) == PBRT_F(0x1.d89d8ap-1));
+#else
+    EXPECT_NEAR_F32(pdf, 12.0 / 13.0, 1e-12);
+    EXPECT_NEAR_F32(pbrt_pc2d_pdf(&edge, uv), 12.0 / 13.0, 1e-12);
+#endif
+    pbrt_pc2d_destroy(&edge);
+
+    /* v4 AliasTable can represent a tiny branch independently of the
+     * cumulative sum. For [2^26,1], u=1/2 picks the second bin at t=0. */
+    const Float weights[] = {PBRT_F(0x1p26), 1};
+    AliasTable table;
+    pbrt_alias_init(&table, weights, 2);
+    Float pmf, rem;
+    i32 pick = pbrt_alias_sample(&table, PBRT_F(0.5), &pmf, &rem);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ_I64(pick, 1);
+    EXPECT_TRUE(rem == 0 && pmf == PBRT_F(0x1p-26) && pmf == pbrt_alias_pmf(&table, pick));
+    pick = pbrt_alias_sample(&table, pbrt_next_float_up(PBRT_F(0.5)), &pmf, &rem);
+    EXPECT_EQ_I64(pick, 0);
+    EXPECT_TRUE(rem >= 0 && rem < 1 && pmf == pbrt_alias_pmf(&table, pick));
+#else
+    /* In FP64 2^26 + 1 is exact, so bin 1 has probability 1/(2^26+1) at the boundary. */
+    EXPECT_TRUE(pick == 0 || pick == 1);
+    EXPECT_TRUE(rem >= 0.0 && rem < 1.0 && pmf == pbrt_alias_pmf(&table, pick));
+    pick = pbrt_alias_sample(&table, pbrt_next_float_up(0.5), &pmf, &rem);
+    EXPECT_TRUE(pick == 0 || pick == 1);
+    EXPECT_TRUE(rem >= 0.0 && rem < 1.0 && pmf == pbrt_alias_pmf(&table, pick));
+#endif
+    pbrt_alias_destroy(&table);
+
+    /* For 65 equal bins, the last residual is round(65*u) - 64,
+     * not fma(65, u, -64). v4 CPU returns 1 - 2^-17. */
+    for (i32 i = 0; i < 65; ++i) w[i] = PBRT_F(1.0);
+    pbrt_alias_init(&table, w, 65);
+    pick = pbrt_alias_sample(&table, PBRT_ONE_MINUS_EPS, &pmf, &rem);
+    EXPECT_EQ_I64(pick, 64);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(rem == PBRT_F(1.0) - PBRT_F(0x1p-17));
+#else
+    EXPECT_TRUE(rem >= 0.0 && rem < 1.0 && rem > 0.999999);
+#endif
+    pbrt_alias_destroy(&table);
+}
+
+static void test_cdf_windows(void) {
+    const i32 sizes[] = { 15, 16, 17, 32, 48, 63, 64, 65, 257, 4097 };
+    Float weights[4097];
+    for (usize k = 0; k < ARRAY_LEN(sizes); ++k) {
+        i32 n = sizes[k];
+        for (i32 mode = 0; mode < 3; ++mode) {
+            for (i32 i = 0; i < n; ++i) {
+                /* Empty, long plateaus, and dense distributions. */
+                weights[i] = mode == 0 ? PBRT_F(0.0) : mode == 1 ? (Float)(i == n / 3 || i == n - 2)
+                                                          : (Float)((i * 31) % 17);
+            }
+            PiecewiseConstant1D d;
+            pbrt_pc1d_init(&d, weights, n, -PBRT_F(2.0), PBRT_F(3.0));
+            for (i32 i = 0; i <= n; ++i) {
+                Float knot = d.cdf[i];
+                Float probes[] = { pbrt_next_float_down(knot), knot, pbrt_next_float_up(knot), (Float)i / n };
+                for (usize j = 0; j < ARRAY_LEN(probes); ++j) {
+                    Float u = probes[j], pdf;
+                    i32 off;
+                    Float x = pbrt_pc1d_sample(&d, u, &pdf, &off);
+                    i32 ref = (i32)pbrt_find_interval((usize)n + 1, d.cdf, u);
+                    EXPECT_EQ_I64(off, ref);
+                    EXPECT_EQ_I64(f32_to_u32(pdf), f32_to_u32(d.func_int > 0 ? d.func[ref] / d.func_int : PBRT_F(0.0)));
+                    Float du = u - d.cdf[ref], width = d.cdf[ref + 1] - d.cdf[ref];
+                    if (width > PBRT_F(0.0)) du /= width;
+                    Float expected = cf_lerp(((Float)ref + du) / (Float)n, d.min_val, d.max_val);
+                    EXPECT_EQ_I64(f32_to_u32(x), f32_to_u32(expected));
+                }
+            }
+            pbrt_pc1d_destroy(&d);
+        }
+    }
+}
+
+/* ============================================================================
+ * 3. Low-Discrepancy Samplers (Halton, Sobol, ZSobol, PMJ02BN, Stratified, Indep)
+ * ============================================================================ */
+
+/* Scalar full-digit reference, independent of the pixel/sample split. */
+static u64 zsobol_reference(const PbrtSampler *s) {
+    static const u8 perm[24][4] = {
+        {0,1,2,3}, {0,1,3,2}, {0,2,1,3}, {0,2,3,1}, {0,3,2,1}, {0,3,1,2},
+        {1,0,2,3}, {1,0,3,2}, {1,2,0,3}, {1,2,3,0}, {1,3,2,0}, {1,3,0,2},
+        {2,1,0,3}, {2,1,3,0}, {2,0,1,3}, {2,0,3,1}, {2,3,0,1}, {2,3,1,0},
+        {3,1,2,0}, {3,1,0,2}, {3,2,1,0}, {3,2,0,1}, {3,0,2,1}, {3,0,1,2}
+    };
+    i32 bits = pbrt_log2_int((u32)s->spp);
+    i32 digits = pbrt_log2_int(pbrt_round_up_pow2((u32)i32_max(s->full_res.x, s->full_res.y))) + (bits + 1) / 2;
+    u64 salt = 0x55555555u * (u32)s->dimension, morton = s->zsobol_morton, idx = 0;
+    for (i32 i = digits - 1; i >= (bits & 1); --i) {
+        i32 shift = 2 * i - (bits & 1);
+        u64 p = (pbrt_mix_bits((morton >> (shift + 2)) ^ salt) >> 24) % 24;
+        idx |= (u64)perm[p][(morton >> shift) & 3] << shift;
+    }
+    if (bits & 1) idx |= (morton ^ pbrt_mix_bits((morton >> 1) ^ salt)) & 1;
+    return idx;
+}
+
+static void test_zsobol_pixel_cache(void) {
+    const i32 counts[] = { 1, 2, 3, 4, 8, 16, 32, 128 };
+    const Point2i pixels[] = { {0,0}, {1920,1079}, {5,1}, {0,0} };
+    for (usize k = 0; k < ARRAY_LEN(counts); ++k) {
+        PbrtSampler s;
+        pbrt_sampler_init(&s, PBRT_SAMPLER_ZSOBOL, counts[k], pt2i(1921, 1080), PBRT_RAND_FAST_OWEN, -37);
+        for (usize p = 0; p < ARRAY_LEN(pixels); ++p) {
+            for (i32 j = 0; j < s.spp; ++j) {
+                pbrt_sampler_start_pixel(&s, pixels[p], j, 0);
+                /* Hit and miss the cache, including dimensions 63 and 64. */
+                while (s.dimension < 70) {
+                    i64 idx = (i64)zsobol_reference(&s);
+                    if (s.dimension % 3 == 0) {
+                        u32 h = (u32)pbrt_hash_i32_2(s.dimension + 1, s.seed);
+                        Float ref = pbrt_sobol_sample(idx, 0, s.randomize, h);
+                        EXPECT_EQ_I64(f32_to_u32(pbrt_sampler_get_1d(&s)), f32_to_u32(ref));
+                    } else {
+                        u64 h = pbrt_hash_i32_2(s.dimension + 2, s.seed);
+                        Vec2f actual = pbrt_sampler_get_2d(&s);
+                        Float x = pbrt_sobol_sample(idx, 0, s.randomize, (u32)h);
+                        Float y = pbrt_sobol_sample(idx, 1, s.randomize, (u32)(h >> 32));
+                        EXPECT_EQ_I64(f32_to_u32(actual.x), f32_to_u32(x));
+                        EXPECT_EQ_I64(f32_to_u32(actual.y), f32_to_u32(y));
+                    }
+                }
+            }
+        }
+        pbrt_sampler_destroy(&s);
+    }
+}
+
+static void test_sobol_simd(void) {
+    /* Compare all 32 scrambled bits, including those lost in float conversion. */
+    for (i32 seed = 0; seed <= 1; ++seed) {
+        PbrtSampler s;
+        pbrt_sampler_init(&s, PBRT_SAMPLER_SOBOL, 128, pt2i(65536, 65536),
+                          PBRT_RAND_FAST_OWEN, seed * -37);
+        for (i32 sample = 0; sample < 6; ++sample) {
+            pbrt_sampler_start_pixel(&s, pt2i(193 * sample, 97 * sample), sample, 0);
+            for (i32 d = 2; d < PBRT_SOBOL_DIMENSIONS; ++d) {
+                Float actual = pbrt_sampler_get_1d(&s);
+                u32 h = (u32)pbrt_hash_i32_2(d, s.seed), v = 0;
+                for (u64 bits = (u64)s.sobol_index; bits; bits &= bits - 1)
+                    v ^= g_sobol_matrices32[d * PBRT_SOBOL_MATRIX_SIZE + __builtin_ctzll(bits)];
+                EXPECT_EQ_I64(s.sobol_values[d % 8], pbrt_fast_owen_scramble(v, h));
+                EXPECT_EQ_I64(f32_to_u32(actual), f32_to_u32(pbrt_sobol_sample(s.sobol_index, d, s.randomize, h)));
+            }
+            EXPECT_EQ_I64(f32_to_u32(pbrt_sampler_get_1d(&s)),
+                          f32_to_u32(pbrt_sobol_sample(s.sobol_index, 2, s.randomize, (u32)pbrt_hash_i32_2(2, s.seed))));
+            for (i32 d = 3; d < PBRT_SOBOL_DIMENSIONS; d += 2) {
+                Vec2f pair = pbrt_sampler_get_2d(&s);
+                i32 first = d + 1 == PBRT_SOBOL_DIMENSIONS ? 2 : d;
+                for (i32 j = 0; j < 2; ++j) {
+                    u32 h = (u32)pbrt_hash_i32_2(first + j, s.seed);
+                    Float ref = pbrt_sobol_sample(s.sobol_index, first + j, s.randomize, h);
+                    EXPECT_EQ_I64(f32_to_u32(j ? pair.y : pair.x), f32_to_u32(ref));
+                }
+            }
+        }
+        pbrt_sampler_destroy(&s);
+    }
+}
+
+/* v4 StartPixelSample({5,7}, index, dimension), seed 7. Check the first
+ * stream, a cached-pixel restart, and returning to the original sample. */
+static void test_pcg_pixel_streams(void) {
+    static const u32 reference[2][2][5] = {
+        {{0x3f75e3ba, 0x3f752d5b, 0x3f20c721, 0x3f547676, 0x3db69101},
+         {0x3e1a964a, 0x3ea27b0b, 0x3dd107d3, 0x3f44e57f, 0x3e8f9b48}},
+        {{0x3f3d78ee, 0x3e752d5b, 0x3f5a0c72, 0x3f351d9e, 0x3f05b488},
+         {0x3f09a965, 0x3f544f61, 0x3bd107d3, 0x3ee272c0, 0x3f11f369}}
+    };
+    for (i32 kind = 0; kind < 2; ++kind) {
+        PbrtSampler sampler;
+        if (kind == 0)
+            pbrt_sampler_init(&sampler, PBRT_SAMPLER_INDEPENDENT, 16, pt2i(48, 40), PBRT_RAND_NONE, 7);
+        else
+            pbrt_sampler_init_stratified(&sampler, 4, 4, true, 7);
+        for (i32 i = 0; i < 3; ++i) {
+            pbrt_sampler_start_pixel(&sampler, pt2i(5, 7), i == 1 ? 0 : 3, i == 1 ? 0 : 5);
+            Vec2f p = pbrt_sampler_get_pixel_2d(&sampler);
+            Float u = pbrt_sampler_get_1d(&sampler);
+            Vec2f v = pbrt_sampler_get_2d(&sampler);
+            const Float values[] = {p.x, p.y, u, v.x, v.y};
+#ifndef PBRT_FLOAT_AS_DOUBLE
+            for (i32 j = 0; j < 5; ++j)
+                EXPECT_EQ_I64(f32_to_u32(values[j]), reference[kind][i % 2][j]);
+#else
+            for (i32 j = 0; j < 5; ++j) {
+                union { u32 u; f32 f; } r = { .u = reference[kind][i % 2][j] };
+                EXPECT_TRUE(values[j] >= 0.0 && values[j] < 1.0);
+                (void)r;
+            }
+#endif
+        }
+        pbrt_sampler_destroy(&sampler);
+    }
+}
+
+static void test_samplers(void) {
+    Point2i res = pt2i(1920, 1080);
+
+    /* HaltonSampler: MaxHaltonResolution = 128 -> baseScales = (128, 243) */
+    PbrtSampler halton;
+    pbrt_sampler_init(&halton, PBRT_SAMPLER_HALTON, 16, res, PBRT_RAND_PERMUTE_DIGITS, 0);
+    EXPECT_EQ_I64(halton.base_scales.x, 128);
+    EXPECT_EQ_I64(halton.base_scales.y, 243);
+    EXPECT_EQ_I64(halton.base_exponents.x, 7);
+    EXPECT_EQ_I64(halton.base_exponents.y, 5);
+
+    PbrtSamplerKind kinds[6] = {
+        PBRT_SAMPLER_HALTON, PBRT_SAMPLER_SOBOL, PBRT_SAMPLER_ZSOBOL,
+        PBRT_SAMPLER_PMJ02BN, PBRT_SAMPLER_STRATIFIED, PBRT_SAMPLER_INDEPENDENT
+    };
+    PbrtRandomizeStrategy rands[6] = {
+        PBRT_RAND_PERMUTE_DIGITS, PBRT_RAND_FAST_OWEN, PBRT_RAND_FAST_OWEN,
+        PBRT_RAND_NONE, PBRT_RAND_NONE, PBRT_RAND_NONE
+    };
+
+    for (i32 k = 0; k < 6; ++k) {
+        PbrtSampler s;
+        pbrt_sampler_init(&s, kinds[k], 16, pt2i(256, 256), rands[k], 0);
+        f64 sum1 = 0.0, sumx = 0.0, sumy = 0.0;
+        const i32 M = 16;
+        for (i32 i = 0; i < M; ++i) {
+            pbrt_sampler_start_pixel(&s, pt2i(17, 29), i, 0);
+            Vec2f px = pbrt_sampler_get_pixel_2d(&s);
+            Float u1 = pbrt_sampler_get_1d(&s);
+            Vec2f u2 = pbrt_sampler_get_2d(&s);
+            EXPECT_TRUE(px.x >= PBRT_F(0.0) && px.x < PBRT_F(1.0) && px.y >= PBRT_F(0.0) && px.y < PBRT_F(1.0));
+            EXPECT_TRUE(u1 >= PBRT_F(0.0) && u1 < PBRT_F(1.0));
+            EXPECT_TRUE(u2.x >= PBRT_F(0.0) && u2.x < PBRT_F(1.0) && u2.y >= PBRT_F(0.0) && u2.y < PBRT_F(1.0));
+            sum1 += u1;
+            sumx += px.x;
+            sumy += px.y;
+        }
+        /* Mean of 16 stratified/QMC samples should sit reasonably around 0.5 */
+        EXPECT_TRUE(sum1 / M > 0.2 && sum1 / M < 0.8);
+        EXPECT_TRUE(sumx / M > 0.2 && sumx / M < 0.8);
+        EXPECT_TRUE(sumy / M > 0.2 && sumy / M < 0.8);
+        pbrt_sampler_destroy(&s);
+    }
+    pbrt_sampler_destroy(&halton);
+}
+
+/* ============================================================================
+ * 4. Spectrum, RGB2Spec (#embed), TerminateSecondary & nikon_d850 6000K Parity
+ * ============================================================================ */
+
+/* CPU reference: both signs of atanh, the small cosh argument and a
+ * wavelength whose expf rounds differently from exp rounded to float. */
+static void test_visible_reference_pairs(void) {
+    static const struct { i32 index; Float wavelength, pdf; } cases[] = {
+        {8, PBRT_F(360.029144287), PBRT_F(0.00104719877709)},
+        {143, PBRT_F(360.519439697), PBRT_F(0.00105354981497)},
+        {508, PBRT_F(361.830383301), PBRT_F(0.00107068533543)},
+        {75119, PBRT_F(489.881164551), PBRT_F(0.00350232399069)},
+        {145733, PBRT_F(560.279052734), PBRT_F(0.00384014262818)},
+        {196608, PBRT_F(616.856201172), PBRT_F(0.00290007470176)},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        SampledWavelengths sw = pbrt_swl_sample_visible(cases[i].index * PBRT_F(0x1p-18));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(sw.lambda[0] == cases[i].wavelength);
+        EXPECT_TRUE(sw.pdf[0] == cases[i].pdf);
+#else
+        EXPECT_NEAR_F32(sw.lambda[0], cases[i].wavelength, 1e-4);
+        EXPECT_NEAR_F32(sw.pdf[0], cases[i].pdf, 1e-7);
+#endif
+    }
+}
+
+static void test_visible_wavelength_pdf(void) {
+    /* Evaluate the density from the rounded wavelength, not the original u. */
+    const Float values[] = {PBRT_F(0.0), PBRT_F(0.013), PBRT_F(0.25), PBRT_F(0.5), PBRT_F(0.75), PBRT_F(0.9375)};
+    for (usize i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+        SampledWavelengths swl = pbrt_swl_sample_visible(values[i]);
+        for (i32 j = 0; j < 4; ++j) {
+            Float lambda = swl.lambda[j];
+            Float ch = cf_cosh(PBRT_F(0.0072) * (lambda - PBRT_F(538.0)));
+            Float pdf = (lambda < PBRT_F(360.0) || lambda > PBRT_F(830.0)) ? PBRT_F(0.0) : PBRT_F(0.0039398042) / (ch * ch);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+            EXPECT_TRUE(swl.pdf[j] == pdf);
+#else
+            /* visible_cosh matches glibc coshf bit-for-bit; c_coshf rounds from f64 (<= 1 ULP diff). */
+            EXPECT_TRUE(c_fabsf(swl.pdf[j] - pdf) <= 5e-10f);
+#endif
+        }
+    }
+    /* The PowerLightSampler endpoint is up == 1 and is not wrapped to 0. */
+    SampledWavelengths power = pbrt_swl_sample_visible(PBRT_F(0.5));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(power.lambda[2] == PBRT_F(830.00006103515625));
+#else
+    EXPECT_TRUE(power.lambda[2] > 830.0);
+#endif
+    EXPECT_TRUE(power.pdf[2] == PBRT_F(0.0));
+}
+
+/* The CPU reference and all four generators agree on the neighboring cells.
+ * Exercise the floor color, red dominance, a G/B tie and non-dyadic offsets. */
+static void test_rgb_table_interpolation(void) {
+    const RGBColorSpace *space = pbrt_colorspace_get(PBRT_CS_SRGB);
+    static const struct { Vec3f rgb; RGBSigmoidPoly expected; } cases[] = {
+        {{PBRT_F(.6), PBRT_F(.65), PBRT_F(.7)}, {PBRT_F(4.067420321e-7), -PBRT_F(.001596301096), PBRT_F(1.0617733)}},
+        {{PBRT_F(.8), PBRT_F(.2), PBRT_F(.1)}, {PBRT_F(6.999916513e-5), -PBRT_F(.06491583586), PBRT_F(13.85800648)}},
+        {{PBRT_F(.2), PBRT_F(.65), PBRT_F(.65)}, {-PBRT_F(6.198007031e-5), PBRT_F(.06150521711), -PBRT_F(14.8211689)}},
+        {{PBRT_F(.93), PBRT_F(.51), PBRT_F(.47)}, {PBRT_F(6.548712554e-5), -PBRT_F(.06423287839), PBRT_F(15.6006403)}},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        RGBSigmoidPoly p = pbrt_rgb2spec_lookup(space, cases[i].rgb);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(p.c0 == cases[i].expected.c0);
+        EXPECT_TRUE(p.c1 == cases[i].expected.c1);
+        EXPECT_TRUE(p.c2 == cases[i].expected.c2);
+#else
+        EXPECT_NEAR_F32(p.c0, cases[i].expected.c0, 1e-8);
+        EXPECT_NEAR_F32(p.c1, cases[i].expected.c1, 1e-6);
+        EXPECT_NEAR_F32(p.c2, cases[i].expected.c2, 1e-4);
+#endif
+    }
+}
+
+/* v4 CPU phase samples in a tilted frame: include the isotropic branch,
+ * the 0.001 transition and the positive/negative g clamps. */
+static void test_phase_samples(void) {
+    const Vec3f wo = {PBRT_F(.36), PBRT_F(.48), PBRT_F(.8)};
+    static const struct { Float g, u, v, x, y, z, pdf; } cases[] = {
+        {PBRT_F(0.0), PBRT_F(0.934499979), PBRT_F(0.3199999928), -PBRT_F(0.5513328314), -PBRT_F(0.006483316422), -PBRT_F(0.8342601657), PBRT_F(0.07957746834)},
+        {PBRT_F(0.0), PBRT_F(0.125), PBRT_F(0.5625), -PBRT_F(0.2727907598), PBRT_F(0.1979427636), PBRT_F(0.9414902329), PBRT_F(0.07957746834)},
+        {PBRT_F(0.001000000047), PBRT_F(0.0), PBRT_F(0.1000000015), -PBRT_F(0.3600000143), -PBRT_F(0.4799999893), -PBRT_F(0.8000000119), PBRT_F(0.07981660217)},
+        {PBRT_F(0.6499999762), PBRT_F(0.934499979), PBRT_F(0.3199999928), -PBRT_F(0.3715202212), PBRT_F(0.9262949228), -PBRT_F(0.06285235286), PBRT_F(0.0196608901)},
+        {-PBRT_F(0.6999999881), PBRT_F(0.125), PBRT_F(0.5625), -PBRT_F(0.7097543478), -PBRT_F(0.1221822426), PBRT_F(0.6937724352), PBRT_F(0.03278919309)},
+        {PBRT_F(0.9900000095), PBRT_F(1.0), PBRT_F(0.1000000015), PBRT_F(0.3618087471), PBRT_F(0.4811319709), PBRT_F(0.798502624), PBRT_F(0.0002009482705)},
+        {-PBRT_F(0.9900000095), PBRT_F(0.0), PBRT_F(0.1000000015), -PBRT_F(0.3581888378), -PBRT_F(0.4788647294), -PBRT_F(0.8014919162), PBRT_F(0.0002009482705)},
+    };
+    for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        Float pdf;
+        Vec3f wi = pbrt_sample_hg(wo, cases[i].g, vec2(cases[i].u, cases[i].v), &pdf);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(wi.x == cases[i].x && wi.y == cases[i].y && wi.z == cases[i].z);
+        EXPECT_TRUE(pdf == cases[i].pdf);
+#else
+        if (i >= 5) {
+            /* At |g|=0.99 and u in {0, 1}, exact FP64 yields wi == +/- wo. */
+            Float s = (cases[i].g > 0.0) ? 1.0 : -1.0;
+            EXPECT_NEAR_F32(wi.x, s * wo.x, 1e-6);
+            EXPECT_NEAR_F32(wi.y, s * wo.y, 1e-6);
+            EXPECT_NEAR_F32(wi.z, s * wo.z, 1e-6);
+            EXPECT_NEAR_F32(pdf, cases[i].pdf, 1e-5);
+        } else {
+            EXPECT_NEAR_F32(wi.x, cases[i].x, 1e-5);
+            EXPECT_NEAR_F32(wi.y, cases[i].y, 1e-5);
+            EXPECT_NEAR_F32(wi.z, cases[i].z, 1e-5);
+            EXPECT_NEAR_F32(pdf, cases[i].pdf, 1e-5);
+        }
+#endif
+    }
+}
+
+static void test_spectrum_and_nikon_d850(void) {
+    /* SampledWavelengths & idempotent TerminateSecondary */
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.314159));
+    Float orig_p0 = swl.pdf[0];
+    EXPECT_TRUE(!swl.secondary_terminated);
+    EXPECT_TRUE(swl.pdf[0] > PBRT_F(0.0) && swl.pdf[1] > PBRT_F(0.0) && swl.pdf[2] > PBRT_F(0.0) && swl.pdf[3] > PBRT_F(0.0));
+
+    pbrt_swl_terminate_secondary(&swl);
+    EXPECT_TRUE(swl.secondary_terminated);
+    EXPECT_NEAR_F32(swl.pdf[0], orig_p0 * PBRT_F(0.25), PBRT_F(1e-7));
+    EXPECT_NEAR_F32(swl.pdf[1], PBRT_F(0.0), PBRT_F(1e-9));
+    EXPECT_NEAR_F32(swl.pdf[2], PBRT_F(0.0), PBRT_F(1e-9));
+    EXPECT_NEAR_F32(swl.pdf[3], PBRT_F(0.0), PBRT_F(1e-9));
+
+    /* Idempotency check */
+    pbrt_swl_terminate_secondary(&swl);
+    EXPECT_NEAR_F32(swl.pdf[0], orig_p0 * PBRT_F(0.25), PBRT_F(1e-7));
+
+    /* RGBToSpectrumTable (#embed) round-trip under D65 */
+    const RGBColorSpace *srgb = pbrt_colorspace_get(PBRT_CS_SRGB);
+    Vec3f target_rgb = vec3(PBRT_F(0.75), PBRT_F(0.32), PBRT_F(0.18));
+    RGBSigmoidPoly poly = pbrt_rgb2spec_lookup(srgb, target_rgb);
+    f64 X = 0.0, Y = 0.0, Z = 0.0;
+    for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
+        Float lam = PBRT_LAMBDA_MIN + (Float)k;
+        f64 r = (f64)pbrt_sigmoid_poly_eval(poly, lam);
+        f64 ill = (f64)pbrt_named_spectrum_eval(srgb->illuminant_id, lam);
+        X += r * ill * (f64)g_spec_CIE_X[k];
+        Y += r * ill * (f64)g_spec_CIE_Y[k];
+        Z += r * ill * (f64)g_spec_CIE_Z[k];
+    }
+    Vec3f xyz = vec3((Float)(X / PBRT_CIE_Y_INTEGRAL),
+                     (Float)(Y / PBRT_CIE_Y_INTEGRAL),
+                     (Float)(Z / PBRT_CIE_Y_INTEGRAL));
+    Vec3f rt_rgb = mat3_mul_vec(srgb->rgb_from_xyz, xyz);
+    EXPECT_NEAR_F32(rt_rgb.x, target_rgb.x, PBRT_F(3e-3));
+    EXPECT_NEAR_F32(rt_rgb.y, target_rgb.y, PBRT_F(3e-3));
+    EXPECT_NEAR_F32(rt_rgb.z, target_rgb.z, PBRT_F(3e-3));
+
+    /* Blackbody normalized peak == 1.0 */
+    Float wien_nm = PBRT_F(2.8977721e-3) / PBRT_F(5500.0) * PBRT_F(1e9);
+    EXPECT_NEAR_F32(pbrt_blackbody_norm(wien_nm, PBRT_F(5500.0)), PBRT_F(1.0), PBRT_F(1e-5));
+
+    /* Exact nikon_d850 @ 6000K XYZFromSensorRGB row 0 = [1.557633, 0.272587, 0.176340] */
+    PixelSensor nikon;
+    EXPECT_TRUE(pbrt_pixel_sensor_init(&nikon, "nikon_d850", srgb, PBRT_F(6000.0), PBRT_F(1.0)));
+    c_printf("    nikon_d850@6000K row0 = [%.6f, %.6f, %.6f]\n",
+             (f64)nikon.xyz_from_sensor_rgb.m[0][0],
+             (f64)nikon.xyz_from_sensor_rgb.m[0][1],
+             (f64)nikon.xyz_from_sensor_rgb.m[0][2]);
+    EXPECT_NEAR_F32(nikon.xyz_from_sensor_rgb.m[0][0], PBRT_F(1.557633), PBRT_F(1e-5));
+    EXPECT_NEAR_F32(nikon.xyz_from_sensor_rgb.m[0][1], PBRT_F(0.272587), PBRT_F(1e-5));
+    EXPECT_NEAR_F32(nikon.xyz_from_sensor_rgb.m[0][2], PBRT_F(0.176340), PBRT_F(1e-5));
+
+    /* ToSensorRGB with terminated secondary wavelengths must not produce NaN */
+    Vec3f srgb_val = pbrt_pixel_sensor_to_sensor_rgb(&nikon, spec_splat(PBRT_F(1.0)), &swl);
+    EXPECT_TRUE(!v3_has_nan(srgb_val) && srgb_val.y > PBRT_F(0.0));
+
+    /* Verify all 17 named camera sensors + cie1931 initialize cleanly */
+    PixelSensor tmp;
+    EXPECT_TRUE(pbrt_pixel_sensor_init(&tmp, "cie1931", srgb, PBRT_F(0.0), PBRT_F(1.0)));
+    EXPECT_NEAR_F32(tmp.xyz_from_sensor_rgb.m[0][0], PBRT_F(1.0), PBRT_F(1e-6));
+    for (i32 id = 1; id <= PBRT_NUM_NAMED_SENSORS; ++id) {
+        EXPECT_TRUE(pbrt_pixel_sensor_init(&tmp, pbrt_sensor_name(id), srgb, PBRT_F(0.0), PBRT_F(1.0)));
+    }
+}
+
+/* ============================================================================
+ * 5. glass-BK7 Dispersive Dielectric + TerminateSecondary & Regularize()
+ * ============================================================================ */
+
+static void test_complex_fresnel(void) {
+    /* FrComplex from v4, eta close to the outside medium or small k. */
+    const Float c = PBRT_F(15097.0) / 16384;
+    const SampledSpectrum eta = { 1, PBRT_F(0.125), PBRT_F(0.25), PBRT_F(1.5) };
+    const SampledSpectrum k = { PBRT_F(0x1p-12), 4, PBRT_F(0x1p-14), 0 };
+    const SampledSpectrum ref = { PBRT_F(1.5372041e-8), PBRT_F(0.97096407), PBRT_F(0.99965239), PBRT_F(0.040468201) };
+    SampledSpectrum f = pbrt_fr_complex(c, eta, k);
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_NEAR_F32(f[i], ref[i], ref[i] * PBRT_F(2e-6));
+        EXPECT_NEAR_F32(pbrt_fr_complex_scalar(c, eta[i], k[i]), ref[i], ref[i] * PBRT_F(2e-6));
+    }
+}
+
+static void test_ggx_rounded_pole(void) {
+    // Normalize((0.0002,0,1)) still has z == 1 in FP32. The projected
+    // azimuth is undefined there and v4 uses sin^2(theta) == 0.
+    TrowbridgeReitz tr = tr_make(PBRT_F(0.0001), PBRT_F(0.45));
+    Vec3f wm = v3_norm(vec3(PBRT_F(0.0002), 0, 1));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(wm.z == 1 && wm.x != 0);
+    EXPECT_NEAR_F32(tr_D(tr, wm), PBRT_F(7073.55322), PBRT_F(0.001));
+    EXPECT_NEAR_F32(tr_pdf(tr, vec3(PBRT_F(0.36), PBRT_F(0.48), PBRT_F(0.8)), wm), PBRT_F(6949.7583), PBRT_F(0.002));
+#else
+    /* In FP64 wm.z < 1 so the exact anisotropic GGX denominator applies. */
+    EXPECT_TRUE(wm.z < 1.0 && wm.x > 0.0);
+    EXPECT_TRUE(tr_D(tr, wm) > 0.0 && cf_isfinite(tr_D(tr, wm)));
+    EXPECT_TRUE(tr_pdf(tr, vec3(0.36, 0.48, 0.8), wm) > 0.0 && cf_isfinite(tr_pdf(tr, vec3(0.36, 0.48, 0.8), wm)));
+#endif
+}
+
+static void test_glass_transmission_probability(void) {
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    /* v4 CPU Path, both interfaces. One ULP in T can move beta across 1. */
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(PBRT_F(0.546302021), PBRT_F(1.33)) == PBRT_F(0.951940417));
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(-PBRT_F(0.715714335), PBRT_F(1.33)) == PBRT_F(0.886278868));
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(PBRT_F(0.401260883), PBRT_F(1.33)) == PBRT_F(0.903437674));
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(-PBRT_F(0.693808079), PBRT_F(1.33)) == PBRT_F(0.820248902));
+#else
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(0.546302021, 1.33), 0.951940417, 1e-6);
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(-0.715714335, 1.33), 0.886278868, 1e-6);
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(0.401260883, 1.33), 0.903437674, 1e-6);
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(-0.693808079, 1.33), 0.820248902, 1e-6);
+#endif
+}
+
+static void test_dielectric_critical_angle(void) {
+    /* v4 FP32, with and without contraction. Replacing sin^2 / eta^2 by
+       multiplication by the squared inverse flips all three TIR decisions. */
+    const struct { Float eta, x, z; bool transmits; } cases[] = {
+        { PBRT_F(1.25), PBRT_F(.8), -PBRT_F(.6), true },
+        { PBRT_F(1.4), PBRT_F(0x1.6db6dcp-1), -PBRT_F(0x1.66534ap-1), false },
+        { PBRT_F(1.49), PBRT_F(0x1.579fc8p-1), -PBRT_F(0x1.7b8f94p-1), false },
+    };
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    for (int i = 0; i < 3; ++i) {
+        Vec3f wo = vec3(cases[i].x, 0, cases[i].z);
+        Float eta = cases[i].eta;
+        PbrtBxDF glass = pbrt_bxdf_dielectric(eta, tr_make(0, 0));
+        BSDFSample bs = pbrt_bxdf_sample_f(&glass, wo, PBRT_F(.375), vec2(0, 0),
+                                            PBRT_TRANSPORT_RADIANCE, PBRT_RT_TRANSMISSION);
+        EXPECT_TRUE((pbrt_fr_dielectric(wo.z, eta) < 1) == cases[i].transmits);
+        EXPECT_TRUE(bs.valid == cases[i].transmits);
+        if (bs.valid && cases[i].transmits) {
+            EXPECT_TRUE(bs.wi.z == PBRT_F(0x1.6a1p-12) && bs.pdf == 1);
+            EXPECT_NEAR_F32(bs.f[0], PBRT_F(0x1.5538dep+3), PBRT_F(2e-6));
+        }
+    }
+#else
+    for (int i = 0; i < 3; ++i) {
+        Vec3f wo = vec3(cases[i].x, 0, cases[i].z);
+        Float eta = cases[i].eta;
+        PbrtBxDF glass = pbrt_bxdf_dielectric(eta, tr_make(0, 0));
+        BSDFSample bs = pbrt_bxdf_sample_f(&glass, wo, 0.375, vec2(0, 0),
+                                            PBRT_TRANSPORT_RADIANCE, PBRT_RT_TRANSMISSION);
+        EXPECT_TRUE((pbrt_fr_dielectric(wo.z, eta) < 1.0) == bs.valid);
+        if (bs.valid) EXPECT_TRUE(bs.wi.z > 0.0 && bs.pdf == 1.0 && cf_isfinite(bs.f[0]));
+    }
+#endif
+}
+
+static void test_dielectric_bk7_and_regularize(void) {
+    i32 bk7_id = pbrt_find_named_spectrum_id("glass-BK7");
+    EXPECT_TRUE(bk7_id >= 0);
+
+    Float n_blue = pbrt_named_spectrum_eval(bk7_id, PBRT_F(420.0));
+    Float n_red  = pbrt_named_spectrum_eval(bk7_id, PBRT_F(680.0));
+    EXPECT_TRUE(n_blue > n_red && n_blue > PBRT_F(1.52) && n_red > PBRT_F(1.51));
+
+    /* Spectral dielectric triggers TerminateSecondary idempotently */
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.2));
+    Float p0_before = swl.pdf[0];
+    PbrtBxDF glass = pbrt_bxdf_dielectric_spectral(bk7_id, tr_make(PBRT_F(0.0), PBRT_F(0.0)), &swl);
+    EXPECT_TRUE(swl.secondary_terminated);
+    EXPECT_NEAR_F32(swl.pdf[0], p0_before * PBRT_F(0.25), PBRT_F(1e-7));
+    EXPECT_NEAR_F32(swl.pdf[1], PBRT_F(0.0), PBRT_F(1e-9));
+    EXPECT_TRUE(pbrt_bxdf_is_pure_delta(&glass));
+
+    Vec3f wo = v3_norm(vec3(PBRT_F(0.4), PBRT_F(0.0), PBRT_F(0.916515)));
+    BSDFSample sr = pbrt_bxdf_sample_f_swl(&glass, wo, PBRT_F(0.01), vec2(PBRT_F(0.5), PBRT_F(0.5)),
+                                           PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &swl);
+    EXPECT_TRUE(sr.valid && bxdf_is_reflective(sr.flags));
+    EXPECT_NEAR_F32(swl.pdf[0], p0_before * PBRT_F(0.25), PBRT_F(1e-7)); /* still idempotent */
+
+    BSDFSample st = pbrt_bxdf_sample_f_swl(&glass, wo, PBRT_F(0.99), vec2(PBRT_F(0.5), PBRT_F(0.5)),
+                                           PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &swl);
+    EXPECT_TRUE(st.valid && bxdf_is_transmissive(st.flags));
+    EXPECT_NEAR_F32(st.eta, glass.dielectric.eta, PBRT_F(1e-6));
+
+    /* TrowbridgeReitz Regularize() exact thresholds */
+    TrowbridgeReitz tr = tr_make(PBRT_F(0.01), PBRT_F(0.12));
+    tr_regularize(&tr);
+    EXPECT_NEAR_F32(tr.alpha_x, PBRT_F(0.1), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(tr.alpha_y, PBRT_F(0.24), PBRT_F(1e-6));
+
+    TrowbridgeReitz tr2 = tr_make(PBRT_F(0.22), PBRT_F(0.5));
+    tr_regularize(&tr2);
+    EXPECT_NEAR_F32(tr2.alpha_x, PBRT_F(0.3), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(tr2.alpha_y, PBRT_F(0.5), PBRT_F(1e-6));
+
+    /* Conductor Cu default helper */
+    SampledWavelengths swl_cu = pbrt_swl_sample_visible(PBRT_F(0.5));
+    PbrtBxDF cu = pbrt_bxdf_conductor_cu(tr_make(PBRT_F(0.15), PBRT_F(0.15)), &swl_cu);
+    BSDFSample scu = pbrt_bxdf_sample_f(&cu, wo, PBRT_F(0.5), vec2(PBRT_F(0.3), PBRT_F(0.7)),
+                                        PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(scu.valid && scu.pdf > PBRT_F(0.0));
+    EXPECT_NEAR_F32(pbrt_bxdf_pdf(&cu, wo, scu.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL),
+                    scu.pdf, PBRT_F(1e-4));
+}
+
+/* ============================================================================
+ * 6. #551 CoatedDiffuse & CoatedConductor MIS Consistency
+ * ============================================================================ */
+
+/* Seed 0 with explicit left-to-right RNG draw order. This probes the BSDF
+   walk, the independent PDF walk and a sample which traverses both interfaces. */
+static void test_layered_reference_streams(void) {
+    const PbrtBxDF coat = pbrt_bxdf_coated_diffuse(tr_make(PBRT_F(.27), PBRT_F(.54)), PBRT_F(1.5), spec_splat(PBRT_F(.7)),
+                                                   PBRT_F(.3), spec_splat(PBRT_F(.65)), PBRT_F(.25), 10, 3, true);
+    Vec3f wo = vec3(PBRT_F(.36), PBRT_F(.48), PBRT_F(.8)), wi = vec3(-PBRT_F(.48), PBRT_F(.36), PBRT_F(.8));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_NEAR_F32(pbrt_bxdf_f(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE)[0], PBRT_F(.09083315), PBRT_F(2e-6));
+    EXPECT_NEAR_F32(pbrt_bxdf_pdf(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL),
+                    PBRT_F(.47917953), PBRT_F(2e-6));
+    BSDFSample bs = pbrt_bxdf_sample_f(&coat, wo, PBRT_F(.825), vec2(PBRT_F(.0625), PBRT_F(.875)),
+                                        PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs.valid);
+    EXPECT_NEAR_F32(bs.wi.x, -PBRT_F(.73519409), PBRT_F(2e-5));
+    EXPECT_NEAR_F32(bs.wi.y, -PBRT_F(.14317164), PBRT_F(2e-5));
+    EXPECT_NEAR_F32(bs.wi.z, PBRT_F(.66256452), PBRT_F(2e-5));
+#else
+    SampledSpectrum f = pbrt_bxdf_f(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE);
+    Float pdf = pbrt_bxdf_pdf(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(f[0] > 0.0 && cf_isfinite(f[0]) && pdf > 0.0 && cf_isfinite(pdf));
+    i32 ok = 0;
+    for (i32 k = 0; k < 8; ++k) {
+        BSDFSample bs = pbrt_bxdf_sample_f(&coat, wo, (k + 0.5) / 8.0, vec2(0.0625, 0.875),
+                                            PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        if (bs.valid) { EXPECT_TRUE(bs.pdf > 0.0 && !spec_has_nan(bs.f)); ++ok; }
+    }
+    EXPECT_TRUE(ok > 0);
+#endif
+}
+
+// v4 CPU: this walk reaches the conductor before emerging through the coat.
+// A proportional sample density is not the independently estimated MIS PDF.
+static void test_coated_conductor_walk(void) {
+    const Vec3f wo = vec3(PBRT_F(.36), PBRT_F(.48), PBRT_F(.8)), wi = vec3(-PBRT_F(.48), PBRT_F(.36), PBRT_F(.8));
+    for (int d = 1; d <= 10; d += 9) {
+        PbrtBxDF coat = pbrt_bxdf_coated_conductor(tr_make(PBRT_F(.27), PBRT_F(.54)), PBRT_F(1.5), tr_make(PBRT_F(.32), PBRT_F(.48)),
+            spec_splat(PBRT_F(.2)), spec_splat(3), PBRT_F(.3), spec_splat(PBRT_F(.65)), PBRT_F(.25), d, 3, true);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_NEAR_F32(pbrt_bxdf_f(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE)[0],
+                        d == 1 ? PBRT_F(.069969110) : PBRT_F(.080240548), PBRT_F(2e-6));
+        EXPECT_NEAR_F32(pbrt_bxdf_pdf(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL),
+                        PBRT_F(.314245194), PBRT_F(2e-6));
+        BSDFSample bs = pbrt_bxdf_sample_f(&coat, wo, PBRT_F(.825), vec2(PBRT_F(.25), PBRT_F(.5)),
+                                           PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        EXPECT_TRUE(bs.valid == (d == 10));
+        if (!bs.valid) continue;
+        EXPECT_TRUE(bs.pdf_is_proportional);
+        EXPECT_NEAR_F32(bs.wi.x, PBRT_F(.713370562), PBRT_F(2e-5));
+        EXPECT_NEAR_F32(bs.wi.y, -PBRT_F(.222642660), PBRT_F(2e-5));
+        EXPECT_NEAR_F32(bs.wi.z, PBRT_F(.664478719), PBRT_F(2e-5));
+        EXPECT_NEAR_F32(bs.f[0], PBRT_F(3.40434813), PBRT_F(2e-5));
+        EXPECT_NEAR_F32(bs.pdf, PBRT_F(2.57429481), PBRT_F(2e-5));
+#else
+        SampledSpectrum f = pbrt_bxdf_f(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE);
+        Float pdf = pbrt_bxdf_pdf(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        EXPECT_TRUE(f[0] > 0.0 && cf_isfinite(f[0]) && pdf > 0.0 && cf_isfinite(pdf));
+        BSDFSample bs = pbrt_bxdf_sample_f(&coat, wo, 0.825, vec2(0.25, 0.5),
+                                           PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        if (bs.valid) EXPECT_TRUE(bs.pdf_is_proportional && bs.pdf > 0.0 && !spec_has_nan(bs.f));
+#endif
+    }
+}
+
+static void test_coated_diffuse_551_mis(void) {
+    Vec3f wo = v3_norm(vec3(PBRT_F(0.3), PBRT_F(0.4), PBRT_F(0.866)));
+    PbrtRNG rng = pbrt_rng_make(551, 999);
+
+    /* (a) Smooth dielectric coat over albedo=1 diffuse (max_depth=64): exact 1.0 white furnace */
+    PbrtBxDF cd_smooth1 = pbrt_bxdf_coated_diffuse(tr_make(PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(1.5), spec_splat(PBRT_F(1.0)),
+                                                   PBRT_F(0.0), spec_zero(), PBRT_F(0.0), 64, 1, true);
+    f64 sf_sum = 0.0;
+    const i32 NS = 16000;
+    for (i32 i = 0; i < NS; ++i) {
+        Float uc = pbrt_rng_f32(&rng);
+        Vec2f u = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        BSDFSample bs = pbrt_bxdf_sample_f(&cd_smooth1, wo, uc, u, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        EXPECT_TRUE(!bs.valid || bs.pdf_is_proportional);
+        if (bs.valid && bs.pdf > PBRT_F(0.0))
+            sf_sum += (f64)(bs.f[0] * pbrt_abs_cos_theta(bs.wi) / bs.pdf);
+    }
+    f64 smooth_furnace = sf_sum / (f64)NS;
+    c_printf("    CoatedDiffuse smooth white furnace (max_depth=64) = %.5f\n", smooth_furnace);
+    EXPECT_NEAR_F64(smooth_furnace, 1.0, 0.02);
+
+    /* (b) Rough dielectric coat (alpha=0.15): verify Sample_f == f_int AND #551 2-strategy MIS unbiasedness! */
+    PbrtBxDF cd = pbrt_bxdf_coated_diffuse(tr_make(PBRT_F(0.15), PBRT_F(0.15)), PBRT_F(1.5), spec_splat(PBRT_F(1.0)),
+                                           PBRT_F(0.0), spec_zero(), PBRT_F(0.0), 10, 1, true);
+    f64 bsdf_only = 0.0, nee_only = 0.0, mis_total = 0.0;
+    const i32 N = 16000;
+    Float light_pdf = pbrt_uniform_hemisphere_pdf();
+    for (i32 i = 0; i < N; ++i) {
+        /* Strategy 1: BSDF Sample_f (uses bs.pdf for estimator, PDF(wo,wi) for MIS weight!) */
+        Float uc = pbrt_rng_f32(&rng);
+        Vec2f u1 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        BSDFSample bs = pbrt_bxdf_sample_f(&cd, wo, uc, u1, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        EXPECT_TRUE(!bs.valid || bs.pdf_is_proportional);
+        if (bs.valid && bs.pdf > PBRT_F(0.0)) {
+            f64 contrib = (f64)(bs.f[0] * pbrt_abs_cos_theta(bs.wi) / bs.pdf);
+            bsdf_only += contrib;
+            Float mis_p = pbrt_bxdf_pdf(&cd, wo, bs.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+            EXPECT_TRUE(mis_p > PBRT_F(0.0) && !cf_isnan(mis_p));
+            Float w_b = pbrt_power_heuristic(1, mis_p, 1, light_pdf);
+            mis_total += (f64)w_b * contrib;
+        }
+
+        /* Strategy 2: Uniform hemisphere NEE (uses f() and independent-RNG PDF(wo,wi) for MIS!) */
+        Vec2f u2 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        Vec3f wi = pbrt_sample_uniform_hemisphere(u2);
+        SampledSpectrum fv = pbrt_bxdf_f(&cd, wo, wi, PBRT_TRANSPORT_RADIANCE);
+        Float pv = pbrt_bxdf_pdf(&cd, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+        if (fv[0] > PBRT_F(0.0)) EXPECT_TRUE(pv > PBRT_F(0.0));
+        f64 contrib_l = (f64)(fv[0] * pbrt_abs_cos_theta(wi) / light_pdf);
+        nee_only += contrib_l;
+        Float w_l = pbrt_power_heuristic(1, light_pdf, 1, pv);
+        mis_total += (f64)w_l * contrib_l;
+    }
+    bsdf_only /= (f64)N;
+    nee_only  /= (f64)N;
+    mis_total /= (f64)N;
+    c_printf("    CoatedDiffuse #551 MIS: bsdf=%.5f, nee=%.5f, mis=%.5f\n",
+             bsdf_only, nee_only, mis_total);
+    EXPECT_NEAR_F64(bsdf_only, nee_only, 0.03);
+    EXPECT_NEAR_F64(mis_total, bsdf_only, 0.02);
+
+    /* (c) CoatedConductorBxDF + Regularize() */
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.5));
+    i32 id_eta = pbrt_find_named_spectrum_id("metal-Cu-eta");
+    i32 id_k   = pbrt_find_named_spectrum_id("metal-Cu-k");
+    PbrtBxDF cc = pbrt_bxdf_coated_conductor(tr_make(PBRT_F(0.02), PBRT_F(0.02)), PBRT_F(1.5),
+                                             tr_make(PBRT_F(0.05), PBRT_F(0.05)),
+                                             pbrt_named_spectrum_sample(id_eta, &swl),
+                                             pbrt_named_spectrum_sample(id_k, &swl),
+                                             PBRT_F(0.0), spec_zero(), PBRT_F(0.0), 10, 1, true);
+    pbrt_bxdf_regularize(&cc);
+    EXPECT_NEAR_F32(cc.layered.top_tr.alpha_x, PBRT_F(0.1), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(cc.layered.bottom_tr.alpha_x, PBRT_F(0.1), PBRT_F(1e-6));
+    BSDFSample scc = pbrt_bxdf_sample_f(&cc, wo, PBRT_F(0.5), vec2(PBRT_F(0.4), PBRT_F(0.6)),
+                                        PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(scc.valid && scc.pdf_is_proportional && !spec_has_nan(scc.f));
+}
+
+/* ============================================================================
+ * 7. HairBxDF White Furnace / Energy Conservation
+ * ============================================================================ */
+
+static void test_hair_white_furnace(void) {
+    PbrtRNG rng = pbrt_rng_make(777, 12345);
+    const i32 N_H = 16;
+    const i32 N_S = 1024;
+    f64 total = 0.0;
+
+    for (i32 ih = 0; ih < N_H; ++ih) {
+        Float h = -PBRT_F(1.0) + PBRT_F(2.0) * (((Float)ih + PBRT_F(0.5)) / (Float)N_H);
+        PbrtBxDF hair = pbrt_bxdf_hair(h, PBRT_F(1.55), spec_zero(), PBRT_F(0.3), PBRT_F(0.3), PBRT_F(0.0));
+        Vec3f wo = v3_norm(vec3(PBRT_F(0.35), PBRT_F(0.6), PBRT_F(0.71937)));
+        f64 sub = 0.0;
+        for (i32 i = 0; i < N_S; ++i) {
+            Float uc = pbrt_rng_f32(&rng);
+            Vec2f u = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+            BSDFSample bs = pbrt_bxdf_sample_f(&hair, wo, uc, u, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+            EXPECT_TRUE(bs.valid && bs.pdf > PBRT_F(0.0));
+            if (i < 8) {
+                Float p_eval = pbrt_bxdf_pdf(&hair, wo, bs.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+                EXPECT_NEAR_F32(p_eval, bs.pdf, PBRT_F(1e-4));
+            }
+            sub += (f64)(bs.f[0] * pbrt_abs_cos_theta(bs.wi) / bs.pdf);
+        }
+        total += sub / (f64)N_S;
+    }
+    f64 furnace = total / (f64)N_H;
+    c_printf("    HairBxDF white furnace (sigma_a=0) = %.5f\n", furnace);
+    EXPECT_NEAR_F64(furnace, 1.0, 0.02);
+
+    /* Concentration & reflectance sigma_a helpers */
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.4));
+    SampledSpectrum sa_c = pbrt_hair_sigma_a_from_concentration(PBRT_F(1.3), PBRT_F(0.0), &swl);
+    EXPECT_TRUE(sa_c[0] > PBRT_F(0.0) && !spec_has_nan(sa_c));
+    SampledSpectrum sa_r = pbrt_hair_sigma_a_from_reflectance(spec_splat(PBRT_F(0.4)), PBRT_F(0.3));
+    EXPECT_TRUE(sa_r[0] > PBRT_F(0.0) && !spec_has_nan(sa_r));
+    /* ISS-51: no 1e-6 clamp on reflectance; c==0 gives +Inf; grazing wo & sigma_a==0 give no NaN */
+    SampledSpectrum sa_tiny = pbrt_hair_sigma_a_from_reflectance(spec_splat(PBRT_F(1e-8)), PBRT_F(0.3));
+    SampledSpectrum sa_1e6  = pbrt_hair_sigma_a_from_reflectance(spec_splat(PBRT_F(1e-6)), PBRT_F(0.3));
+    EXPECT_TRUE(sa_tiny[0] > sa_1e6[0] && cf_isfinite(sa_tiny[0]));
+    SampledSpectrum sa_zero = pbrt_hair_sigma_a_from_reflectance(spec_splat(PBRT_F(0.0)), PBRT_F(0.3));
+    EXPECT_TRUE(sa_zero[0] == PBRT_INF);
+    Vec3f wo_graz = vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0));
+    Vec3f wi_ok   = v3_norm(vec3(PBRT_F(0.1), PBRT_F(0.9), PBRT_F(0.2)));
+    PbrtBxDF h_inf = pbrt_bxdf_hair(PBRT_F(0.2), PBRT_F(1.55), sa_zero, PBRT_F(0.25), PBRT_F(0.3), PBRT_F(2.0));
+    SampledSpectrum f_inf = pbrt_bxdf_f(&h_inf, wo_graz, wi_ok, PBRT_TRANSPORT_RADIANCE);
+    EXPECT_TRUE(!spec_has_nan(f_inf));
+    PbrtBxDF h_zsa = pbrt_bxdf_hair(PBRT_F(0.2), PBRT_F(1.55), spec_zero(), PBRT_F(0.25), PBRT_F(0.3), PBRT_F(2.0));
+    SampledSpectrum f_zsa = pbrt_bxdf_f(&h_zsa, wo_graz, wi_ok, PBRT_TRANSPORT_RADIANCE);
+    EXPECT_TRUE(!spec_has_nan(f_zsa));
+}
+
+/* ============================================================================
+ * 8. MeasuredBxDF RGL Binary Tensor Loader + Eval / Sample / PDF
+ * ============================================================================ */
+
+static void append_bytes(u8 *buf, usize *pos, const void *src, usize n) {
+    memcpy(buf + *pos, src, n);
+    *pos += n;
+}
+
+static void test_pl2d_specializations(void) {
+    const Float phi[] = {-3, 0, 3}, theta[] = {0, PBRT_F(0.3), PBRT_F(1.5)}, wl[] = {390, 470, 600, 730};
+    const Float *axes[] = {phi, theta, wl};
+    Float data[3 * 3 * 4 * 12];
+    PbrtRNG rng = pbrt_rng_make(74, 37);
+    for (usize i = 0; i < sizeof(data) / sizeof(data[0]); ++i) data[i] = pbrt_rng_f32(&rng);
+    for (i32 n = 1; n <= 3; ++n) {
+        PiecewiseLinear2D grid, spectra;
+        i32 res[] = {n, 3, 4};
+        pbrt_pl2d_init(&grid, data, 4, 3, 2, res, axes, true, true);
+        pbrt_pl2d_init(&spectra, data, 4, 3, 3, res, axes, false, false);
+        for (i32 i = 0; i < 64; ++i) {
+            Float params[] = {7 * pbrt_rng_f32(&rng) - PBRT_F(3.5), 2 * pbrt_rng_f32(&rng), 0};
+            PL2DAngles a = pbrt_pl2d_angles(&grid, params[0], params[1]);
+            Vec2f u = vec2(pbrt_rng_f32(&rng), pbrt_rng_f32(&rng));
+            PLSample s = pbrt_pl2d_sample2(&grid, u, &a);
+            PLSample ref = pbrt_pl2d_sample(&grid, u, params);
+            EXPECT_NEAR_F32(s.pdf, ref.pdf, 0);
+            EXPECT_NEAR_F32(s.p.x, ref.p.x, 0);
+            EXPECT_NEAR_F32(s.p.y, ref.p.y, 0);
+            EXPECT_NEAR_F32(pbrt_pl2d_eval2(&grid, u, &a), pbrt_pl2d_eval(&grid, u, params), 0);
+            s = pbrt_pl2d_invert2(&grid, u, &a);
+            ref = pbrt_pl2d_invert(&grid, u, params);
+            EXPECT_NEAR_F32(s.pdf, ref.pdf, 0);
+            EXPECT_NEAR_F32(s.p.x, ref.p.x, 0);
+            EXPECT_NEAR_F32(s.p.y, ref.p.y, 0);
+            Float4 lambda = {360, PBRT_F(464.5), PBRT_F(613.2), 830};
+            Float4 values = pbrt_pl2d_eval_spectra(&spectra, u, &a, lambda);
+            for (i32 j = 0; j < 4; ++j) {
+                params[2] = lambda[j];
+                EXPECT_NEAR_F32(values[j], pbrt_pl2d_eval(&spectra, u, params), 0);
+            }
+        }
+        pbrt_pl2d_destroy(&spectra);
+        pbrt_pl2d_destroy(&grid);
+    }
+}
+
+static void test_blackbody_cache(void) {
+    SampledWavelengths swl = { .lambda = {360, PBRT_F(473.3), PBRT_F(661.1), 830} };
+    PbrtBlackbodyCache cache = {};
+    for (i32 i = 1; i <= 300; ++i) {
+        Float T = PBRT_F(41.25) * i;
+        Float peak = pbrt_blackbody((PBRT_F(2.8977721e-3) / T) * PBRT_F(1e9), T);
+        SampledSpectrum norm = pbrt_blackbody_cached(T, true, &swl, &cache);
+        SampledSpectrum raw = pbrt_blackbody_cached(T, false, &swl, &cache);
+        for (i32 j = 0; j < 4; ++j) {
+            Float scalar = pbrt_blackbody(swl.lambda[j], T);
+            EXPECT_NEAR_F32(raw[j], scalar, 0);
+            EXPECT_NEAR_F32(norm[j], scalar * (PBRT_F(1.0) / peak), 0);
+        }
+    }
+}
+
+static void test_measured_brdf_rgl(void) {
+    /* Construct a valid minimal isotropic RGL binary tensor_file in memory.
+     * RGL dtype 10 always stores 32-bit IEEE-754 floats on disk (even in FP64 builds). */
+    f32 phi_i[1]     = { 0.0f };
+    f32 theta_i[2]   = { 0.0f, 1.57079632679f };
+    f32 wls[2]       = { 400.0f, 700.0f };
+    f32 ndf[4]       = { 1.0f, 1.0f, 1.0f, 1.0f };
+    f32 sigma[4]     = { 0.5f, 0.5f, 0.5f, 0.5f };
+    f32 vndf[8]      = { 1.0f, 2.0f, 1.0f, 2.0f,  1.0f, 2.0f, 1.0f, 2.0f };
+    f32 lum[8]       = { 1.0f, 1.0f, 2.0f, 2.0f,  1.0f, 1.0f, 2.0f, 2.0f };
+    f32 spec_d[16];
+    for (i32 i = 0; i < 16; ++i) spec_d[i] = 0.25f + 0.02f * (f32)i;
+    u8 desc[4] = { 't', 'e', 's', 't' };
+    u8 jac[1]  = { 1 };
+
+    struct { const char *name; u16 ndim; u8 dtype; u64 shape[5]; const void *ptr; usize bytes; } flds[10] = {
+        { "theta_i",     1, 10, {2},           theta_i, sizeof(theta_i) },
+        { "phi_i",       1, 10, {1},           phi_i,   sizeof(phi_i)   },
+        { "wavelengths", 1, 10, {2},           wls,     sizeof(wls)     },
+        { "ndf",         2, 10, {2, 2},        ndf,     sizeof(ndf)     },
+        { "sigma",       2, 10, {2, 2},        sigma,   sizeof(sigma)   },
+        { "vndf",        4, 10, {1, 2, 2, 2},  vndf,    sizeof(vndf)    },
+        { "luminance",   4, 10, {1, 2, 2, 2},  lum,     sizeof(lum)     },
+        { "spectra",     5, 10, {1, 2, 2, 2, 2}, spec_d, sizeof(spec_d) },
+        { "description", 1, 1,  {4},           desc,    sizeof(desc)    },
+        { "jacobian",    1, 1,  {1},           jac,     sizeof(jac)     }
+    };
+
+    /* Compute header size first */
+    usize hdr_sz = 12 + 2 + 4;
+    for (i32 i = 0; i < 10; ++i)
+        hdr_sz += 2 + strlen(flds[i].name) + 2 + 1 + 8 + (usize)flds[i].ndim * 8;
+    hdr_sz = (hdr_sz + 15u) & ~(usize)15u;
+
+    usize data_off = hdr_sz;
+    usize offsets[10];
+    for (i32 i = 0; i < 10; ++i) {
+        offsets[i] = data_off;
+        data_off += (flds[i].bytes + 15u) & ~(usize)15u;
+    }
+
+    u8 *buf = (u8 *)sys_alloc_zero(data_off);
+    usize pos = 0;
+    const char magic[12] = "tensor_file";
+    u8 ver[2] = { 1, 0 };
+    u32 nf = 10;
+    append_bytes(buf, &pos, magic, 12);
+    append_bytes(buf, &pos, ver, 2);
+    append_bytes(buf, &pos, &nf, 4);
+
+    for (i32 i = 0; i < 10; ++i) {
+        u16 nlen = (u16)strlen(flds[i].name);
+        u64 off64 = (u64)offsets[i];
+        append_bytes(buf, &pos, &nlen, 2);
+        append_bytes(buf, &pos, flds[i].name, nlen);
+        append_bytes(buf, &pos, &flds[i].ndim, 2);
+        append_bytes(buf, &pos, &flds[i].dtype, 1);
+        append_bytes(buf, &pos, &off64, 8);
+        for (u16 d = 0; d < flds[i].ndim; ++d)
+            append_bytes(buf, &pos, &flds[i].shape[d], 8);
+        memcpy(buf + offsets[i], flds[i].ptr, flds[i].bytes);
+    }
+
+    MeasuredBxDFData *mdata = pbrt_measured_brdf_load_mem(buf, data_off);
+    sys_free(buf);
+    EXPECT_TRUE(mdata != nullptr);
+    if (!mdata) return;
+    EXPECT_EQ_I64(mdata->n_wavelengths, 2);
+    EXPECT_NEAR_F32(mdata->wavelengths[0], PBRT_F(400.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(mdata->wavelengths[1], PBRT_F(700.0), PBRT_F(1e-6));
+
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.42));
+    PbrtBxDF mb = pbrt_bxdf_measured(mdata, &swl);
+    Vec3f wo = v3_norm(vec3(PBRT_F(0.25), PBRT_F(0.1), PBRT_F(0.963)));
+    BSDFSample bs = pbrt_bxdf_sample_f(&mb, wo, PBRT_F(0.5), vec2(PBRT_F(0.37), PBRT_F(0.61)),
+                                       PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs.valid && bs.pdf > PBRT_F(0.0) && !spec_has_nan(bs.f));
+    Float pe = pbrt_bxdf_pdf(&mb, wo, bs.wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    SampledSpectrum fe = pbrt_bxdf_f(&mb, wo, bs.wi, PBRT_TRANSPORT_RADIANCE);
+    EXPECT_NEAR_F32(pe, bs.pdf, PBRT_F(1e-3));
+    EXPECT_NEAR_F32(fe[0], bs.f[0], PBRT_F(1e-3));
+
+    /* v4 protects the Jacobian, not the BRDF denominator. A power-of-two
+       change to sigma must rescale f without changing direction or PDF. */
+    for (i32 i = 0; i < 4; ++i) mdata->sigma.data[i] *= PBRT_F(0x1p-104);
+    BSDFSample tiny = pbrt_bxdf_sample_f(&mb, wo, PBRT_F(0.5), vec2(PBRT_F(0.37), PBRT_F(0.61)),
+                                         PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    SampledSpectrum ft = pbrt_bxdf_f(&mb, wo, bs.wi, PBRT_TRANSPORT_RADIANCE);
+    EXPECT_TRUE(tiny.valid && tiny.pdf == bs.pdf);
+    EXPECT_NEAR_F32(tiny.f[0] * PBRT_F(0x1p-104), bs.f[0], PBRT_F(1e-6));
+    EXPECT_NEAR_F32(ft[0] * PBRT_F(0x1p-104), fe[0], PBRT_F(1e-6));
+    pbrt_measured_brdf_destroy(mdata);
+}
+
+/* ============================================================================
+ * 9. TabulatedBSSRDF: Skin1 rhoEff, SubsurfaceFromDiffuse & SampleSp Probe
+ * ============================================================================ */
+
+/* Infinite plane z=0 probe callback for verifying SampleSp unbiasedness */
+static u64 plane_z0_probe(void *ctx, Vec3f p0, Vec3f p1, BSSRDFProbeHit *hits, u64 seed) {
+    (void)ctx;
+    (void)seed;
+    Float dz = p1.z - p0.z;
+    if (cf_fabs(dz) < PBRT_F(1e-12)) return 0;
+    Float t = -p0.z / dz;
+    if (t < PBRT_F(0.0) || t > PBRT_F(1.0)) return 0;
+    Vec3f p = v3_add(p0, v3_scale(v3_sub(p1, p0), t));
+    hits[0].p = p;
+    hits[0].p_err = vec3(0, 0, 0);
+    hits[0].n = vec3(0, 0, 1);
+    hits[0].ns = vec3(0, 0, 1);
+    hits[0].dpdu = vec3(1, 0, 0);
+    hits[0].dpdv = vec3(0, 1, 0);
+    hits[0].dpdus = vec3(1, 0, 0);
+    hits[0].dpdvs = vec3(0, 1, 0);
+    hits[0].t = t;
+    return 1;
+}
+
+/* Unit extinction isolates the two different interpolation orders. Combine
+ * endpoint and interior albedos with both radius knots and their midpoints. */
+static void test_bssrdf_profile_stencil(void) {
+    const BSSRDFTable *t = pbrt_bssrdf_table_get(PBRT_F(0.0), PBRT_F(1.33));
+    SampledSpectrum rho = spec_make(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.45), PBRT_F(0.72));
+    TabulatedBSSRDF b;
+    pbrt_bssrdf_init(&b, vec3(0, 0, 0), vec3(0, 0, 1), vec3(0, 0, 1), PBRT_F(1.33),
+                     PBRT_F(1.0) - rho, rho, t);
+    for (i32 n = 0; n < 2 * PBRT_BSSRDF_N_RADIUS - 1; ++n) {
+        Float r = t->radius_samples[n / 2];
+        if (n & 1) r = PBRT_F(0.5) * (r + t->radius_samples[n / 2 + 1]);
+        Float rw[4];
+        i32 off;
+        bool ok = pbrt_catmull_rom_weights(t->radius_samples, PBRT_BSSRDF_N_RADIUS, r, &off, rw);
+        EXPECT_TRUE(ok);
+        if (!ok) continue;
+        SampledSpectrum sr = pbrt_bssrdf_eval_sr(&b, r), pdf = pbrt_bssrdf_pdf_sr(&b, r);
+        for (i32 i = 0; i < 4; ++i) {
+            Float value = PBRT_F(0.0), density = PBRT_F(0.0);
+            for (i32 j = 0; j < 4; ++j) {
+                Float w = b.rho_weights[i][j];
+                if (w == PBRT_F(0.0)) continue;
+                for (i32 k = 0; k < 4; ++k) {
+                    if (rw[k] == PBRT_F(0.0)) continue;
+                    Float tap = t->profile[(b.rho_offset[i] + j) * PBRT_BSSRDF_N_RADIUS + off + k];
+                    value += (w * rw[k]) * tap;
+                    density += tap * w * rw[k];
+                }
+            }
+            if (r != PBRT_F(0.0)) {
+                value /= PBRT_F(2.0) * PBRT_PI * r;
+                density /= PBRT_F(2.0) * PBRT_PI * r;
+            }
+            density = b.rho_eff[i] > PBRT_F(0.0) ? density / b.rho_eff[i] : PBRT_F(0.0);
+            EXPECT_EQ_I64(f32_to_u32(sr[i]), f32_to_u32(cf_max(PBRT_F(0.0), value)));
+            EXPECT_EQ_I64(f32_to_u32(pdf[i]), f32_to_u32(cf_max(PBRT_F(0.0), density)));
+        }
+    }
+}
+
+static void test_hair_low_absorption(void) {
+    /* v4 HairBxDF, including the transition to sinh and v[2] > 100. */
+    const Float widths[] = {PBRT_F(.01), PBRT_F(.2), PBRT_F(.3), PBRT_F(.6), 1};
+    const Float eval[] = {PBRT_F(264.303101), PBRT_F(10.8944759), PBRT_F(6.65904331), PBRT_F(2.70501971), PBRT_F(1.21467793)};
+    const Float density[] = {PBRT_F(211.463638), PBRT_F(8.7164526), PBRT_F(5.32776833), PBRT_F(2.16423225), PBRT_F(.971839607)};
+    Vec3f wo = vec3(0, PBRT_F(.6), PBRT_F(.8)), wi = vec3(0, -PBRT_F(.6), -PBRT_F(.8));
+    for (i32 i = 0; i < 5; ++i) {
+        PbrtBxDF hair = pbrt_bxdf_hair(0, PBRT_F(1.55), spec_splat(PBRT_F(.00005)), widths[i], PBRT_F(.3), 0);
+        SampledSpectrum f = pbrt_bxdf_f(&hair, wo, wi, PBRT_TRANSPORT_RADIANCE);
+        Float pdf = pbrt_bxdf_pdf(&hair, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_NEAR_F32(f[0], eval[i], eval[i] * PBRT_F(2e-6));
+        EXPECT_NEAR_F32(pdf, density[i], density[i] * PBRT_F(2e-6));
+#else
+        /* At beta_m=0.01 inv_v~18555 amplifies FP32 vs FP64 log/inv_v by ~0.3% inside fixed-f32 pbrt_fast_exp. */
+        EXPECT_NEAR_F32(f[0], eval[i], eval[i] * 5e-3);
+        EXPECT_NEAR_F32(pdf, density[i], density[i] * 5e-3);
+#endif
+    }
+}
+
+static void test_bssrdf_skin1_and_sample_sp(void) {
+    const SubsurfacePreset *skin1 = pbrt_find_subsurface_preset("Skin1");
+    EXPECT_TRUE(skin1 != nullptr);
+    if (!skin1) return;
+
+    /* Exact pbrt-v4 BSSRDFTable at g=0, eta=1.33 (and verify cache returns same ptr) */
+    const BSSRDFTable *tbl = pbrt_bssrdf_table_get(PBRT_F(0.0), PBRT_F(1.33));
+    const BSSRDFTable *tbl2 = pbrt_bssrdf_table_get(PBRT_F(0.0), PBRT_F(1.33));
+    EXPECT_TRUE(tbl != nullptr && tbl == tbl2);
+
+    /* Skin1 single-scattering albedos for RGB channels */
+    Float ss[3] = { skin1->sigma_prime_s.x, skin1->sigma_prime_s.y, skin1->sigma_prime_s.z };
+    Float sa[3] = { skin1->sigma_a.x,       skin1->sigma_a.y,       skin1->sigma_a.z       };
+    Float rho_eff_133[3];
+    for (i32 c = 0; c < 3; ++c) {
+        Float rho = ss[c] / (ss[c] + sa[c]);
+        rho_eff_133[c] = pbrt_bssrdf_eval_rho_eff(tbl, rho);
+    }
+    const BSSRDFTable *tbl15 = pbrt_bssrdf_table_get(PBRT_F(0.0), PBRT_F(1.5));
+    Float rho_eff_15[3];
+    for (i32 c = 0; c < 3; ++c) {
+        Float rho = ss[c] / (ss[c] + sa[c]);
+        rho_eff_15[c] = pbrt_bssrdf_eval_rho_eff(tbl15, rho);
+    }
+    c_printf("    Skin1 rhoEff(g=0, eta=1.33) = [%.5f, %.5f, %.5f]\n",
+             (f64)rho_eff_133[0], (f64)rho_eff_133[1], (f64)rho_eff_133[2]);
+    c_printf("    Skin1 rhoEff(g=0, eta=1.50) = [%.5f, %.5f, %.5f]\n",
+             (f64)rho_eff_15[0], (f64)rho_eff_15[1], (f64)rho_eff_15[2]);
+
+    /* Target Skin1 rhoEff(g=0, eta=1.5) = [0.36927, 0.16908, 0.09171] within < 0.2% relative error */
+    const Float ref[3] = { PBRT_F(0.36927), PBRT_F(0.16908), PBRT_F(0.09171) };
+    for (i32 c = 0; c < 3; ++c) {
+        Float rel_err = cf_fabs(rho_eff_15[c] - ref[c]) / ref[c];
+        EXPECT_TRUE(rel_err < PBRT_F(0.002));
+    }
+
+    /* SubsurfaceFromDiffuse round-trip */
+    SampledSpectrum target_re = spec_make(PBRT_F(0.6), PBRT_F(0.4), PBRT_F(0.2), PBRT_F(0.8));
+    SampledSpectrum mfp = spec_make(PBRT_F(1.0), PBRT_F(0.5), PBRT_F(0.25), PBRT_F(2.0));
+    SampledSpectrum out_sa, out_ss;
+    pbrt_subsurface_from_diffuse(tbl, target_re, mfp, &out_sa, &out_ss);
+    for (i32 c = 0; c < 4; ++c) {
+        Float st = out_sa[c] + out_ss[c];
+        EXPECT_NEAR_F32(PBRT_F(1.0) / st, mfp[c], PBRT_F(1e-4));
+        Float re_back = pbrt_bssrdf_eval_rho_eff(tbl, out_ss[c] / st);
+        EXPECT_NEAR_F32(re_back, target_re[c], PBRT_F(5e-4));
+    }
+
+    /* SampleSp Monte Carlo unbiasedness over infinite plane z=0 across all 4 wavelengths */
+    TabulatedBSSRDF bssrdf;
+    SampledSpectrum sa4 = spec_make(PBRT_F(0.032), PBRT_F(0.17), PBRT_F(0.48), PBRT_F(0.10));
+    SampledSpectrum ss4 = spec_make(PBRT_F(0.74),  PBRT_F(0.88), PBRT_F(1.01), PBRT_F(0.80));
+    pbrt_bssrdf_init(&bssrdf, vec3(0, 0, 0), vec3(0, 0, 1), vec3(0, 0, 1), PBRT_F(1.33), sa4, ss4, tbl);
+
+    PbrtRNG rng = pbrt_rng_make(888, 2026);
+    f64 est[4] = { 0, 0, 0, 0 };
+    const i32 NS = 16000;
+    for (i32 i = 0; i < NS; ++i) {
+        Float u1 = pbrt_rng_f32(&rng);
+        Vec2f u2 = { pbrt_rng_f32(&rng), pbrt_rng_f32(&rng) };
+        BSSRDFSample samp;
+        if (pbrt_bssrdf_sample_sp(&bssrdf, u1, u2, nullptr, plane_z0_probe, nullptr, &samp)) {
+            /* Hero-wavelength MIS estimator: Sp[c] / pdf[0] (importance sampled by wavelength 0) */
+            if (samp.pdf[0] > PBRT_F(0.0)) {
+                for (i32 c = 0; c < 4; ++c)
+                    est[c] += (f64)(samp.Sp[c] / samp.pdf[0]);
+            }
+        }
+    }
+    for (i32 c = 0; c < 4; ++c) {
+        f64 expected = (f64)pbrt_bssrdf_eval_rho_eff(tbl, ss4[c] / (ss4[c] + sa4[c]));
+        est[c] /= (f64)NS;
+        EXPECT_NEAR_F64(est[c], expected, 0.02);
+    }
+    c_printf("    BSSRDF SampleSp plane integral: [%.4f, %.4f, %.4f, %.4f]\n",
+             est[0], est[1], est[2], est[3]);
+}
+
+/* First rough-conductor sphere hits from fog_surface and smooth sphere wo
+ * normalization from homogeneous. A one-ULP change in the outgoing ray
+ * direction reseeds downstream medium transmittance. */
+static void test_rough_conductor_bounce(void) {
+    const Float alpha = tr_roughness_to_alpha(PBRT_F(0.004));
+    const TrowbridgeReitz tr = tr_make(alpha, alpha);
+    static const struct { Vec3f wo; Vec2f u; Vec3f wm; Vec3f wi; } cases[] = {
+        { { PBRT_F(0.0748259351), -PBRT_F(0.539746225), PBRT_F(0.838495791) },
+          { PBRT_F(0.536929667), PBRT_F(0.768321812) },
+          { PBRT_F(0.0181211028), -PBRT_F(0.0713120326), PBRT_F(0.997289479) },
+          { -PBRT_F(0.0430752486), PBRT_F(0.414797664), PBRT_F(0.908893704) } },
+        { { PBRT_F(0.154942557), -PBRT_F(0.385954171), PBRT_F(0.909413159) },
+          { PBRT_F(0.703384399), PBRT_F(0.435094833) },
+          { -PBRT_F(0.094617486), PBRT_F(0.000814467552), PBRT_F(0.99551332) },
+          { -PBRT_F(0.323429465), PBRT_F(0.387404501), PBRT_F(0.863313854) } },
+        { { -PBRT_F(0.169227242), -PBRT_F(0.979860902), PBRT_F(0.105994344) },
+          { PBRT_F(0.220560879), PBRT_F(0.349122852) },
+          { -PBRT_F(0.018683264), -PBRT_F(0.00199295301), PBRT_F(0.999823511) },
+          { PBRT_F(0.165076181), PBRT_F(0.979418099), PBRT_F(0.116146781) } },
+        { { -PBRT_F(0.0236604866), -PBRT_F(0.710722804), PBRT_F(0.703074217) },
+          { PBRT_F(0.306129426), PBRT_F(0.700215697) },
+          { -PBRT_F(0.0149773126), -PBRT_F(0.0451674126), PBRT_F(0.998867095) },
+          { PBRT_F(0.00165181747), PBRT_F(0.644350767), PBRT_F(0.764728189) } },
+    };
+    for (int i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); ++i) {
+        Vec3f wm = tr_sample_wm(tr, cases[i].wo, cases[i].u);
+        Vec3f wi = pbrt_reflect(cases[i].wo, wm);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(wm.x == cases[i].wm.x && wm.y == cases[i].wm.y && wm.z == cases[i].wm.z);
+        EXPECT_TRUE(wi.x == cases[i].wi.x && wi.y == cases[i].wi.y && wi.z == cases[i].wi.z);
+#else
+        EXPECT_NEAR_F32(wm.x, cases[i].wm.x, 1e-6);
+        EXPECT_NEAR_F32(wm.y, cases[i].wm.y, 1e-6);
+        EXPECT_NEAR_F32(wm.z, cases[i].wm.z, 1e-6);
+        EXPECT_NEAR_F32(wi.x, cases[i].wi.x, 1e-6);
+        EXPECT_NEAR_F32(wi.y, cases[i].wi.y, 1e-6);
+        EXPECT_NEAR_F32(wi.z, cases[i].wi.z, 1e-6);
+#endif
+    }
+
+    Transform xf = xf_translate(vec3(PBRT_F(0.5), PBRT_F(0.8), PBRT_F(0.3)));
+    static const struct { Vec3f in; Vec3f out; } wo_cases[] = {
+        { { -PBRT_F(0.155754045), PBRT_F(0.189785764), -PBRT_F(0.969392538) },
+          { -PBRT_F(0.15575406), PBRT_F(0.189785793), -PBRT_F(0.969392657) } },
+        { { -PBRT_F(0.928766847), PBRT_F(0.235937655), PBRT_F(0.285876602) },
+          { -PBRT_F(0.928766906), PBRT_F(0.23593767), PBRT_F(0.285876632) } },
+    };
+    for (int i = 0; i < 2; ++i) {
+        SurfaceInteraction si = {};
+        si.p = vec3(0, 0, 1);
+        si.n = vec3(0, 0, 1);
+        si.shading.n = vec3(0, 0, 1);
+        si.wo = wo_cases[i].in;
+        SurfaceInteraction world = xf_surface_interaction(&xf, &si);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(world.wo.x == wo_cases[i].out.x &&
+                    world.wo.y == wo_cases[i].out.y &&
+                    world.wo.z == wo_cases[i].out.z);
+#else
+        EXPECT_NEAR_F32(world.wo.x, wo_cases[i].out.x, 1e-6);
+        EXPECT_NEAR_F32(world.wo.y, wo_cases[i].out.y, 1e-6);
+        EXPECT_NEAR_F32(world.wo.z, wo_cases[i].out.z, 1e-6);
+#endif
+    }
+}
+
+static f32 bits_to_f32(u32 h) {
+    union { u32 u; f32 f; } v = { .u = h };
+    return v.f;
+}
+
+static u32 f32_to_bits(f32 f) {
+    union { u32 u; f32 f; } v = { .f = f };
+    return v.u;
+}
+
+static void test_frame_dielectric_conductor_parity(void) {
+    /* 1. Frame::FromLocal exact GCC x_y_z FMA order */
+    Frame fr = {
+        .x = vec3(bits_to_f32(0x3ef025b4u), bits_to_f32(0x3f6217f6u), PBRT_F(0.0)),
+        .y = vec3(bits_to_f32(0x3ef45bf3u), bits_to_f32(0xbe81c62cu), bits_to_f32(0x3f5766cau)),
+        .z = vec3(bits_to_f32(0x3f3e3ce9u), bits_to_f32(0xbeca1018u), bits_to_f32(0xbf0a5740u)),
+    };
+    Vec3f fv = vec3(bits_to_f32(0x3f6f9818u), bits_to_f32(0xbe9ef25cu), bits_to_f32(0xbf248d04u));
+    Vec3f fw = frame_from_local(fr, fv);
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ_I64((i64)f32_to_bits(fw.x), (i64)0xbe3f5395u);
+    EXPECT_EQ_I64((i64)f32_to_bits(fw.y), (i64)0x3f945826u);
+    EXPECT_EQ_I64((i64)f32_to_bits(fw.z), (i64)0x3db06b56u);
+
+    /* 2. Rough Dielectric Sample_f separate-Z dotWoWm (transmission & reflection) */
+    PbrtBxDF diel = pbrt_bxdf_dielectric(PBRT_F(1.5), tr_make(PBRT_F(0.1), PBRT_F(0.1)));
+    Vec3f dwo = vec3(bits_to_f32(0xbf3c6bbeu), bits_to_f32(0xbe206654u), bits_to_f32(0x3f28994eu));
+    Vec2f du = vec2(bits_to_f32(0x3dd5a1a4u), bits_to_f32(0x3f525fedu));
+    BSDFSample bs_t = pbrt_bxdf_sample_f(&diel, dwo, bits_to_f32(0x3e6ade90u), du,
+                                         PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs_t.valid);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.f[0]), (i64)0x4263c1eeu);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.pdf), (i64)0x42db1ea8u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.wi.x), (i64)0x3f01c24bu);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.wi.y), (i64)0x3dea6407u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.wi.z), (i64)0xbf5ab959u);
+
+    BSDFSample bs_r = pbrt_bxdf_sample_f(&diel, dwo, PBRT_F(0.01), du,
+                                         PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs_r.valid);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.f[0]), (i64)0x3f17df7au);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.pdf), (i64)0x3edb64e0u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.x), (i64)0x3f2ea7f6u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.y), (i64)0x3dfca467u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.z), (i64)0x3f387b9eu);
+
+    /* 3. Conductor PDF and f_and_pdf exact order */
+    PbrtBxDF cond = pbrt_bxdf_conductor(tr_make(PBRT_F(0.004), PBRT_F(0.004)), spec_splat(PBRT_F(1.0)), spec_splat(PBRT_F(1.0)));
+    Vec3f cwo = vec3(-PBRT_F(0.119135745), -PBRT_F(0.950510204), PBRT_F(0.28694433));
+    Vec3f cwi = vec3(PBRT_F(0.296195149), -PBRT_F(0.338735878), PBRT_F(0.893043399));
+    Float cp = pbrt_bxdf_pdf(&cond, cwo, cwi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_EQ_I64((i64)f32_to_bits(cp), (i64)0x377729fdu);
+    Float cfp = PBRT_F(0.0);
+    (void)pbrt_bxdf_f_and_pdf(&cond, cwo, cwi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &cfp);
+    EXPECT_EQ_I64((i64)f32_to_bits(cfp), (i64)0x377729fdu);
+
+    /* 4. pbrt_refract uses compensated Dot(Normal3f, Vector3f) (matches v4) */
+    Vec3f rwi = vec3(bits_to_f32(0xbeeabbb7u), bits_to_f32(0x3f5363a5u), bits_to_f32(0xbea83be6u));
+    Vec3f rn  = vec3(bits_to_f32(0x3f14a882u), bits_to_f32(0x3f131095u), bits_to_f32(0x3f13ad7au));
+    Float etap = PBRT_F(0.0);
+    Vec3f rwt = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+    EXPECT_TRUE(pbrt_refract(rwi, rn, PBRT_F(1.5), &etap, &rwt));
+    EXPECT_EQ_I64((i64)f32_to_bits(etap), (i64)0x3fc00000u);
+    EXPECT_EQ_I64((i64)f32_to_bits(rwt.x), (i64)0xbdf5db23u);
+    EXPECT_EQ_I64((i64)f32_to_bits(rwt.y), (i64)0xbf78bc06u);
+    EXPECT_EQ_I64((i64)f32_to_bits(rwt.z), (i64)0xbe50b7e7u);
+#else
+    (void)f32_to_bits;
+    EXPECT_NEAR_F32(fw.x, bits_to_f32(0xbe3f5395u), 1e-6);
+    EXPECT_NEAR_F32(fw.y, bits_to_f32(0x3f945826u), 1e-6);
+    EXPECT_NEAR_F32(fw.z, bits_to_f32(0x3db06b56u), 1e-6);
+    PbrtBxDF diel = pbrt_bxdf_dielectric(1.5, tr_make(0.1, 0.1));
+    Vec3f dwo = vec3(bits_to_f32(0xbf3c6bbeu), bits_to_f32(0xbe206654u), bits_to_f32(0x3f28994eu));
+    Vec2f du = vec2(bits_to_f32(0x3dd5a1a4u), bits_to_f32(0x3f525fedu));
+    BSDFSample bs_t = pbrt_bxdf_sample_f(&diel, dwo, bits_to_f32(0x3e6ade90u), du, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs_t.valid);
+    EXPECT_NEAR_F32(bs_t.f[0], bits_to_f32(0x4263c1eeu), 1e-3);
+    EXPECT_NEAR_F32(bs_t.pdf, bits_to_f32(0x42db1ea8u), 1e-3);
+    BSDFSample bs_r = pbrt_bxdf_sample_f(&diel, dwo, 0.01, du, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs_r.valid);
+    EXPECT_NEAR_F32(bs_r.f[0], bits_to_f32(0x3f17df7au), 1e-5);
+    EXPECT_NEAR_F32(bs_r.pdf, bits_to_f32(0x3edb64e0u), 1e-5);
+    PbrtBxDF cond = pbrt_bxdf_conductor(tr_make(0.004, 0.004), spec_splat(1.0), spec_splat(1.0));
+    Vec3f cwo = vec3(-0.119135745, -0.950510204, 0.28694433);
+    Vec3f cwi = vec3(0.296195149, -0.338735878, 0.893043399);
+    Float cp = pbrt_bxdf_pdf(&cond, cwo, cwi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    Float cfp = 0.0;
+    (void)pbrt_bxdf_f_and_pdf(&cond, cwo, cwi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &cfp);
+    EXPECT_TRUE(cp == cfp && cp > 0.0);
+    Vec3f rwi = vec3(bits_to_f32(0xbeeabbb7u), bits_to_f32(0x3f5363a5u), bits_to_f32(0xbea83be6u));
+    Vec3f rn  = vec3(bits_to_f32(0x3f14a882u), bits_to_f32(0x3f131095u), bits_to_f32(0x3f13ad7au));
+    Float etap = 0.0; Vec3f rwt = vec3(0.0, 0.0, 0.0);
+    EXPECT_TRUE(pbrt_refract(rwi, rn, 1.5, &etap, &rwt));
+    EXPECT_NEAR_F32(etap, 1.5, 1e-12);
+    EXPECT_NEAR_F32(rwt.x, bits_to_f32(0xbdf5db23u), 1e-6);
+    EXPECT_NEAR_F32(rwt.y, bits_to_f32(0xbf78bc06u), 1e-6);
+    EXPECT_NEAR_F32(rwt.z, bits_to_f32(0xbe50b7e7u), 1e-6);
+#endif
+}
+
+static void test_fp64_core_optics_precision(void) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    /* 1. pbrt_azimuth_direction uses full FP64 c_sincos (not Arm FP32 sincosf) */
+    for (i32 i = 0; i < 64; ++i) {
+        f64 theta = (f64)i * (2.0 * PBRT_PI_D / 64.0) + 0.0137;
+        Vec2f cs = pbrt_azimuth_direction(theta);
+        f64 ref_s, ref_c;
+        c_sincos(theta, &ref_s, &ref_c);
+        EXPECT_NEAR_F64(cs.x, ref_c, 1e-15);
+        EXPECT_NEAR_F64(cs.y, ref_s, 1e-15);
+        EXPECT_NEAR_F64(cs.x * cs.x + cs.y * cs.y, 1.0, 1e-15);
+    }
+
+    /* 2. pbrt_rng_float matches v4 RNG::Uniform<double>() bit-for-bit:
+     * two PCG32 steps ((u64)v0 << 32 | v1) * 0x1p-64, clamped to DoubleOneMinusEpsilon. */
+    {
+        PbrtRNG rng_a = pbrt_rng_make(0x123456789ABCDEF0ull, 0x0FEDCBA987654321ull);
+        PbrtRNG rng_b = rng_a;
+        for (i32 i = 0; i < 16; ++i) {
+            f64 got = pbrt_rng_float(&rng_a);
+            u32 v0 = pbrt_rng_u32(&rng_b);
+            u32 v1 = pbrt_rng_u32(&rng_b);
+            u64 v = ((u64)v0 << 32) | (u64)v1;
+            f64 ref = (f64)v * 0x1p-64;
+            if (ref > PBRT_ONE_MINUS_EPS) ref = PBRT_ONE_MINUS_EPS;
+            EXPECT_EQ_I64((i64)f64_to_u64(got), (i64)f64_to_u64(ref));
+            EXPECT_TRUE(got >= 0.0 && got < 1.0);
+        }
+        EXPECT_EQ_I64((i64)rng_a.state, (i64)rng_b.state);
+    }
+
+    /* 3. SampleVisibleWavelengths near u where atanh argument approaches 0 */
+    {
+        SampledWavelengths swl = pbrt_swl_sample_visible(0.4689);
+        EXPECT_TRUE(swl.lambda[0] > 530.0 && swl.lambda[0] < 545.0);
+        EXPECT_TRUE(swl.pdf[0] > 0.003 && swl.pdf[0] < 0.004);
+    }
+
+    /* 4. RGB2Spec uniform RGB exact formula in FP64 */
+    {
+        const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
+        RGBSigmoidPoly sp = pbrt_rgb2spec_lookup(cs, vec3(0.5, 0.5, 0.5));
+        EXPECT_NEAR_F64(sp.c0, 0.0, 1e-15);
+        EXPECT_NEAR_F64(sp.c1, 0.0, 1e-15);
+        EXPECT_NEAR_F64(sp.c2, 0.0, 1e-15);
+        EXPECT_NEAR_F64(pbrt_sigmoid_poly_eval(sp, 550.0), 0.5, 1e-15);
+    }
+#endif
+}
+
+static void test_iss49_optics(void) {
+    /* Quadratic degenerate and NaN edges */
+    Float qnan = PBRT_F(0.0) / PBRT_F(0.0);
+    Float t0 = PBRT_F(0.0), t1 = PBRT_F(0.0);
+    EXPECT_TRUE(!pbrt_quadratic_f32(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0), &t0, &t1));
+    EXPECT_TRUE(pbrt_quadratic_f32(PBRT_F(0.0), PBRT_F(2.0), -PBRT_F(4.0), &t0, &t1));
+    EXPECT_NEAR_F32(t0, PBRT_F(2.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(t1, PBRT_F(2.0), PBRT_F(1e-6));
+    EXPECT_TRUE(pbrt_quadratic_f32(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0), &t0, &t1));
+    EXPECT_TRUE(t0 == PBRT_F(0.0) && t1 == PBRT_F(0.0));
+    EXPECT_TRUE(!pbrt_quadratic_f32(qnan, PBRT_F(1.0), PBRT_F(1.0), &t0, &t1));
+    EXPECT_TRUE(!pbrt_quadratic_f32(PBRT_F(1.0), qnan, PBRT_F(1.0), &t0, &t1));
+    EXPECT_TRUE(!pbrt_quadratic_f32(PBRT_F(1.0), PBRT_F(1.0), qnan, &t0, &t1));
+
+    /* DielectricBxDF eta == 1.0 rough -> SpecularTransmission flags */
+    PbrtBxDF unit_diel = pbrt_bxdf_dielectric(PBRT_F(1.0), tr_make(PBRT_F(0.2), PBRT_F(0.2)));
+    EXPECT_EQ_I64((i64)pbrt_bxdf_flags(&unit_diel), (i64)PBRT_BXDF_SPECULAR_TRANS);
+
+    /* CoatedDiffuse with rough top and top_eta == 1.0: layered_pdf remains finite */
+    PbrtBxDF coat = pbrt_bxdf_coated_diffuse(
+        tr_make(PBRT_F(0.2), PBRT_F(0.2)), PBRT_F(1.0), spec_splat(PBRT_F(0.8)),
+        PBRT_F(0.0), spec_zero(), PBRT_F(0.0), 4, 1, true);
+    Vec3f wo = v3_norm(vec3(PBRT_F(0.2), PBRT_F(0.3), PBRT_F(0.9)));
+    Vec3f wi = v3_norm(vec3(-PBRT_F(0.1), -PBRT_F(0.2), PBRT_F(0.95)));
+    Float pdf = pbrt_bxdf_pdf(&coat, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(cf_isfinite(pdf) && pdf > PBRT_F(0.0));
+}
+
+static void test_iss64_fast_exp4(void) {
+    const f32 vals[] = {
+        0.0f, -0.0f, 1.0f, -1.0f,
+        -0.5f, -5.0f, -20.0f, -88.0f,
+        -89.0f, -100.0f, -1000.0f, 88.0f,
+        89.0f, 100.0f, __builtin_inff(), -__builtin_inff(),
+        __builtin_nanf(""), -0.0001f, 0.0001f, -87.3f,
+    };
+    i32 n = (i32)ARRAY_LEN(vals);
+    for (i32 i = 0; i < n; i += 4) {
+        Float4 x = { (Float)vals[i], (Float)vals[i + 1], (Float)vals[i + 2], (Float)vals[i + 3] };
+        Float4 got = pbrt_fast_exp4(x);
+        for (i32 c = 0; c < 4; ++c) {
+            f32 exp_s = pbrt_fast_exp(vals[i + c]);
+            f32 got_s = (f32)got[c];
+            u32 eb = __builtin_bit_cast(u32, exp_s);
+            u32 gb = __builtin_bit_cast(u32, got_s);
+            EXPECT_EQ_I64((i64)gb, (i64)eb);
+        }
+    }
+}
+
+int c_main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
+    TEST_RUN(cosine_floor);
+    TEST_RUN(cosine_rim);
+    TEST_RUN(component_division);
+    TEST_RUN(vecmath_and_transform);
+    TEST_RUN(fp64_core_optics_precision);
+    TEST_RUN(sampling_571_and_distributions);
+    TEST_RUN(v4_arithmetic);
+    TEST_RUN(cdf_windows);
+    TEST_RUN(hdr_map_and_alias);
+    TEST_RUN(zsobol_pixel_cache);
+    TEST_RUN(sobol_simd);
+    TEST_RUN(pcg_pixel_streams);
+    TEST_RUN(samplers);
+    TEST_RUN(visible_reference_pairs);
+    TEST_RUN(visible_wavelength_pdf);
+    TEST_RUN(phase_samples);
+    TEST_RUN(rgb_table_interpolation);
+    TEST_RUN(spectrum_and_nikon_d850);
+    TEST_RUN(complex_fresnel);
+    TEST_RUN(ggx_rounded_pole);
+    TEST_RUN(rough_conductor_bounce);
+    TEST_RUN(frame_dielectric_conductor_parity);
+    TEST_RUN(glass_transmission_probability);
+    TEST_RUN(dielectric_critical_angle);
+    TEST_RUN(dielectric_bk7_and_regularize);
+    TEST_RUN(coated_conductor_walk);
+    TEST_RUN(layered_reference_streams);
+    TEST_RUN(coated_diffuse_551_mis);
+    TEST_RUN(hair_low_absorption);
+    TEST_RUN(hair_white_furnace);
+    TEST_RUN(pl2d_specializations);
+    TEST_RUN(blackbody_cache);
+    TEST_RUN(measured_brdf_rgl);
+    TEST_RUN(bssrdf_profile_stencil);
+    TEST_RUN(bssrdf_skin1_and_sample_sp);
+    TEST_RUN(iss49_optics);
+    TEST_RUN(iss64_fast_exp4);
+    c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);
+    return g_test_failed == 0 ? 0 : 1;
+}

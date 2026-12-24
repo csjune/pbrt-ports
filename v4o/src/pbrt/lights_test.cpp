@@ -1,0 +1,386 @@
+// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+// The pbrt source code is licensed under the Apache License, Version 2.0.
+// SPDX: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <pbrt/pbrt.h>
+
+#include <pbrt/lights.h>
+#include <pbrt/cameras.h>
+#include <pbrt/paramdict.h>
+#include <pbrt/shapes.h>
+#include <pbrt/util/mesh.h>
+#include <pbrt/util/color.h>
+#include <pbrt/util/colorspace.h>
+#include <pbrt/util/file.h>
+#include <pbrt/util/image.h>
+#include <pbrt/util/lowdiscrepancy.h>
+#include <pbrt/util/sampling.h>
+#include <pbrt/util/spectrum.h>
+#include <pbrt/util/transform.h>
+
+#include <cmath>
+#include <memory>
+
+using namespace pbrt;
+
+#ifndef PBRT_FLOAT_AS_DOUBLE
+TEST(DiffuseAreaLight, TriangleIncidentDirectionAndAreaFallback) {
+    Transform identity;
+    TriangleMesh mesh(identity, false, {0, 1, 2},
+                      {{-2, 2.4f, 4}, {1, 2.4f, 4}, {1, 2.4f, 6}}, {}, {}, {}, {},
+                      Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    ConstantSpectrum one(1);
+    DiffuseAreaLight light(identity, {}, &one, 1, tris[0], nullptr, {}, nullptr, true);
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    // The shading direction is normalized before applying the shadow offset.
+    Point3f p(-1.99531925f, .763685286f, 4.49036169f);
+    auto ls = light.SampleLi(LightSampleContext(p, {}, {}), {.830098391f, .356813461f},
+                             lambda, true);
+    ASSERT_TRUE(ls.has_value());
+    EXPECT_EQ(ls->wi, Vector3f(.806542516f, .578554451f, .121506691f));
+
+    // Below the spherical-area threshold, the same distance enters the PDF.
+    Point3f far(2.11287785f, 2.38192511f, 16.9384594f);
+    auto area = light.SampleLi(LightSampleContext(far, {}, {}), {.832102418f, .547049284f},
+                               lambda, true);
+    ASSERT_TRUE(area.has_value());
+    EXPECT_EQ(area->pdf, 39657.7539f);
+}
+#endif
+
+TEST(ImageInfiniteLight, HalfRadianceKeepsFullCompensatedDensity) {
+    Image image(PixelFormat::Half, {8, 8}, {"R", "G", "B"});
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            for (int c = 0; c < 3; ++c)
+                image.SetChannel({x, y}, c, 1);
+    ImageInfiniteLight light(Transform(), std::move(image), RGBColorSpace::sRGB, 1,
+                             "unit", {});
+    LightSampleContext ctx(Point3fi(Point3f(0, 0, 0)), Normal3f(0, 0, 1), Normal3f(0, 0, 1));
+    auto lambda = SampledWavelengths::SampleUniform(0.25f);
+    for (bool compensated : {false, true}) {
+        auto sample = light.SampleLi(ctx, {.23f, .35f}, lambda, compensated);
+        ASSERT_TRUE(bool(sample));
+        EXPECT_EQ(1 / (4 * Pi), sample->pdf);
+        EXPECT_EQ(sample->pdf, light.PDF_Li(ctx, sample->wi, compensated));
+    }
+}
+
+TEST(RGBAlbedoSpectrum, NeutralSampleMatchesScalarSigmoid) {
+    auto lambda = SampledWavelengths::SampleUniform(0.25f);
+    RGBAlbedoSpectrum spec(*RGBColorSpace::sRGB, RGB(.25f, .25f, .25f));
+    auto sample = spec.Sample(lambda);
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        EXPECT_EQ(spec(lambda[i]), sample[i]);
+}
+
+TEST(SpotLight, Power) {
+    static ConstantSpectrum I(10.);
+    Transform id;
+    SpotLight light(id, MediumInterface(), &I, 1.f /* scale */, 60 /* total width */,
+                    40 /* falloff start */);
+
+    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+    SampledSpectrum phi = light.Phi(lambda);
+
+    int nSamples = 1024 * 1024;
+    double phiSampled = 0;
+    for (int i = 0; i < nSamples; ++i) {
+        Vector3f w = SampleUniformSphere({RadicalInverse(0, i), RadicalInverse(1, i)});
+        phiSampled += light.I(w, lambda)[0];
+    }
+    phiSampled /= (nSamples * UniformSpherePDF());
+
+    EXPECT_LT(std::abs(phiSampled - phi[0]), 1e-3)
+        << " qmc: " << phiSampled << ", closed-form: " << phi[0];
+}
+
+TEST(SpotLight, Sampling) {
+    static ConstantSpectrum I(10.);
+    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+
+    int widthStart[][2] = {{50, 0}, {40, 10}, {60, 5}, {70, 70}};
+    Transform id;
+    for (auto ws : widthStart) {
+        SpotLight light(id, MediumInterface(), &I, 1.f /* scale */,
+                        ws[0] /* total width */, ws[1] /* falloff start */);
+
+        RNG rng;
+        for (int i = 0; i < 100; ++i) {
+            Point2f u1{rng.Uniform<Float>(), rng.Uniform<Float>()};
+            Point2f u2{rng.Uniform<Float>(), rng.Uniform<Float>()};
+            pstd::optional<LightLeSample> ls =
+                light.SampleLe(u1, u2, lambda, 0 /* time */);
+            EXPECT_TRUE(ls.has_value());
+            EXPECT_TRUE(ls->ray.o == Point3f(0, 0, 0));
+            EXPECT_EQ(1, ls->pdfPos);
+            // Importance should be perfect, so a single sample should
+            // compute power with zero variance.
+            EXPECT_LT(std::abs(light.Phi(lambda)[0] - (ls->L / ls->pdfDir)[0]), 1e-3);
+        }
+    }
+}
+
+static Image MakeLightImage(Point2i res) {
+    Image image(PixelFormat::Float, res, {"R", "G", "B"});
+    for (int y = 0; y < res[1]; ++y)
+        for (int x = 0; x < res[0]; ++x) {
+            Float val = 0;
+            if (((x >= 30 && x <= 200) || x > 400) && y >= 40 && y <= 220) {
+                val = .2 + std::sin(100 * x * y / Float(res[0] * res[1]));
+                val = std::max(Float(0), val);
+            }
+            image.SetChannels({x, y}, {val, val, val});
+        }
+    return image;
+}
+
+TEST(GoniometricLight, Power) {
+    Image image = MakeLightImage({256, 256});
+    image = image.SelectChannels(image.GetChannelDesc({"R"}));
+
+    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+    static ConstantSpectrum I(10.);
+    Transform id;
+    GoniometricLight light(id, MediumInterface(), &I, 1.f, std::move(image), Allocator());
+
+    SampledSpectrum phi = light.Phi(lambda);
+
+    int sqrtSamples = 1024;
+    int nSamples = sqrtSamples * sqrtSamples;
+    double phiSampled = 0;
+    for (Point2f u : Hammersley2D(nSamples)) {
+        Vector3f w = SampleUniformSphere(u);
+        phiSampled += light.I(w, lambda).Average();
+    }
+    phiSampled /= (nSamples * UniformSpherePDF());
+
+    EXPECT_LT(std::abs(phiSampled - phi[0]), 3e-3)
+        << " qmc: " << phiSampled << ", closed-form: " << phi[0];
+}
+
+static void testPhiVsSampled(Light light, SampledWavelengths &lambda) {
+    double sum = 0;
+    int count = 100000;
+    for (int i = 0; i < count; ++i) {
+        Point2f u1{RadicalInverse(0, i), RadicalInverse(1, i)};
+        Point2f u2{RadicalInverse(2, i), RadicalInverse(3, i)};
+        pstd::optional<LightLeSample> ls = light.SampleLe(u1, u2, lambda, 0 /* time */);
+        if (!ls)
+            continue;
+
+        EXPECT_TRUE(ls->ray.o == Point3f(0, 0, 0));
+        EXPECT_EQ(1, ls->pdfPos);
+        sum += ls->L[0] / ls->pdfDir;
+    }
+    SampledSpectrum Phi = light.Phi(lambda);
+    EXPECT_LT(std::abs(sum / count - Phi[0]) / Phi[0], 1e-2)
+        << Phi[0] << ", sampled " << sum / count;
+}
+
+TEST(GoniometricLight, Sampling) {
+    Image image = MakeLightImage({256, 256});
+    image = image.SelectChannels(image.GetChannelDesc({"R"}));
+
+    static ConstantSpectrum I(10.);
+    static Transform id;
+    GoniometricLight light(id, MediumInterface(), &I, 1.f, std::move(image), Allocator());
+    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+    testPhiVsSampled(Light(&light), lambda);
+}
+
+TEST(ProjectionLight, Power) {
+    SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+    for (Point2i res : {Point2i(512, 256), Point2i(300, 900)}) {
+        Image image = MakeLightImage(res);
+
+        ProjectionLight light(Transform(), MediumInterface(), std::move(image),
+                              RGBColorSpace::sRGB, 10 /* scale */, 30 /* fov */,
+                              Allocator());
+
+        SampledSpectrum phi = light.Phi(lambda);
+
+        int nSamples = 1024 * 1024;
+        double phiSampled = 0;
+        for (Point2f u : Hammersley2D(nSamples)) {
+            Vector3f w = SampleUniformSphere(u);
+            phiSampled += light.I(w, lambda)[0];
+        }
+        phiSampled /= (nSamples * UniformSpherePDF());
+
+        EXPECT_LT(std::abs(phiSampled - phi[0]), 1e-3)
+            << "res: " << res << " qmc: " << phiSampled << ", closed-form: " << phi[0];
+    }
+}
+
+TEST(ProjectionLight, Sampling) {
+    for (Point2i res : {Point2i(512, 256), Point2i(300, 900)}) {
+        Image image = MakeLightImage(res);
+
+        SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+        ProjectionLight light(Transform(), MediumInterface(), std::move(image),
+                              RGBColorSpace::sRGB, 10 /* scale */, 30 /* fov */,
+                              Allocator());
+
+        testPhiVsSampled(Light(&light), lambda);
+    }
+}
+
+TEST(LightBounds, Basics) {
+    LightBounds bounds(Bounds3f(Point3f(0, 0, 0), Point3f(.1, .1, .01)),
+                       Vector3f(0, 0, 1), 1.f /* phi */,
+                       std::cos(0.f) /* theta_o: normal spread */,
+                       std::cos(Pi / 2) /* theta_e: falloff given visible normal */,
+                       false /* two-sided */);
+
+    // Positive importance for point on the emissive side
+    {
+        Interaction intr(Point3f(1, 1, 1), 0.f /* time */, (MediumInterface *)nullptr);
+        EXPECT_GT(bounds.Importance(intr.p(), intr.n), 0);
+    }
+
+    // Zero importance for point on the non-emissive side
+    {
+        Interaction intr(Point3f(1, 1, -1), 0.f /* time */, (MediumInterface *)nullptr);
+        EXPECT_EQ(bounds.Importance(intr.p(), intr.n), 0);
+    }
+
+    // Low importance when close to the emitter's plane (since cos theta)
+    {
+        Interaction intrHigh(Point3f(1, 1, 1), 0.f /* time */,
+                             (MediumInterface *)nullptr);
+        Float impHigh = bounds.Importance(intrHigh.p(), intrHigh.n);
+
+        Interaction intrLow(Point3f(1, 1, .02), 0.f /* time */,
+                            (MediumInterface *)nullptr);
+        Float impLow = bounds.Importance(intrLow.p(), intrLow.n);
+
+        EXPECT_LT(impLow / impHigh, .2);
+    }
+}
+
+TEST(ImageInfiniteLight, IlluminanceChannelOrderAndAreaIlluminant) {
+    auto makeParamF = [](const char *type, const char *name, Float v) {
+        auto *p = new ParsedParameter(FileLoc());
+        p->type = type;
+        p->name = name;
+        p->AddFloat(v);
+        return p;
+    };
+    auto makeParamS = [](const char *name, const std::string &v) {
+        auto *p = new ParsedParameter(FileLoc());
+        p->type = "string";
+        p->name = name;
+        p->AddString(v);
+        return p;
+    };
+    auto writeExr = [](const std::string &path, int w, int h,
+                       const std::vector<std::string> &ch,
+                       const std::vector<float> &vals,
+                       const RGBColorSpace *cs = RGBColorSpace::sRGB) {
+        Image img(PixelFormat::Float, {w, h}, ch);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                for (size_t c = 0; c < ch.size(); ++c)
+                    img.SetChannel({x, y}, int(c), vals[c]);
+        ImageMetadata md;
+        md.colorSpace = cs;
+        ASSERT_TRUE(img.Write(path, md));
+    };
+
+    const std::string pUnif = "iss37_v4o_unif.exr";
+    const std::string pBgr = "iss37_v4o_bgr.exr";
+    const std::string pAbgr = "iss37_v4o_abgr.exr";
+    const std::string pBgrz = "iss37_v4o_bgrz.exr";
+    const std::string pZero = "iss37_v4o_zero.exr";
+    const std::string pAces = "iss37_v4o_aces.exr";
+
+    writeExr(pUnif, 64, 64, {"R", "G", "B"}, {1.f, 1.f, 1.f});
+    writeExr(pBgr, 16, 16, {"B", "G", "R"}, {0.f, 0.f, 10.f});
+    writeExr(pAbgr, 16, 16, {"A", "B", "G", "R"}, {0.f, 0.f, 0.f, 10.f});
+    writeExr(pBgrz, 16, 16, {"B", "G", "R", "Z"}, {0.f, 0.f, 10.f, 0.f});
+    writeExr(pZero, 16, 16, {"R", "G", "B"}, {0.f, 0.f, 0.f});
+    writeExr(pAces, 4, 4, {"R", "G", "B"}, {1.f, 1.f, 1.f}, RGBColorSpace::ACES2065_1);
+
+    CameraTransform camT((AnimatedTransform(Transform())));
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
+    Ray upRay(Point3f(0, 0, 0), Vector3f(0, 0, 1));
+
+    ParsedParameterVector pvRef{makeParamF("float", "illuminance", 10.f)};
+    ParameterDictionary dRef(pvRef, RGBColorSpace::sRGB);
+    Light lRef = Light::Create("infinite", dRef, Transform(), camT, nullptr, nullptr,
+                               Allocator());
+    Float leRef = lRef.Le(upRay, lambda)[0];
+    for (auto *p : pvRef)
+        delete p;
+
+    auto evalInf = [&](const std::string &fn) {
+        ParsedParameterVector pv{makeParamS("filename", fn),
+                                 makeParamF("float", "illuminance", 10.f)};
+        ParameterDictionary d(pv, RGBColorSpace::sRGB);
+        Light l = Light::Create("infinite", d, Transform(), camT, nullptr, nullptr,
+                                Allocator());
+        Float v = l.Le(upRay, lambda)[0];
+        for (auto *p : pv)
+            delete p;
+        return v;
+    };
+    Float leImg = evalInf(pUnif);
+    EXPECT_NEAR(leImg, leRef, leRef * 0.01f);
+
+    Float leBgr = evalInf(pBgr);
+    Float leAbgr = evalInf(pAbgr);
+    Float leBgrz = evalInf(pBgrz);
+    EXPECT_TRUE(std::isfinite(leBgr) && leBgr > 0);
+    EXPECT_NEAR(leAbgr, leBgr, leBgr * 1e-4f);
+    EXPECT_NEAR(leBgrz, leBgr, leBgr * 1e-4f);
+
+    Float leZero = evalInf(pZero);
+    EXPECT_TRUE(std::isfinite(leZero));
+    EXPECT_EQ(leZero, 0.f);
+
+    // Textured DiffuseAreaLight uses imageColorSpace->illuminant (ACES2065-1),
+    // not the scene colorSpace->illuminant (5x scaled here to catch mismatch strictly).
+    ConstantSpectrum scaledSceneIllum(5.f);
+    RGBColorSpace sceneCS(RGBColorSpace::sRGB->r, RGBColorSpace::sRGB->g,
+                          RGBColorSpace::sRGB->b, &scaledSceneIllum,
+                          RGBToSpectrumTable::sRGB, Allocator());
+    TriangleMesh mesh(Transform(), false, {0, 1, 2},
+                      {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, {}, {}, {}, {}, Allocator());
+    pstd::vector<Shape> tris = Triangle::CreateTriangles(&mesh, Allocator());
+    ASSERT_EQ(tris.size(), 1u);
+    ParsedParameterVector pvAces{makeParamS("filename", pAces)};
+    ParameterDictionary dAces(pvAces, &sceneCS);
+    DiffuseAreaLight *alAces = DiffuseAreaLight::Create(
+        Transform(), nullptr, dAces, &sceneCS, nullptr, Allocator(), tris[0],
+        nullptr);
+    for (auto *p : pvAces)
+        delete p;
+    SampledSpectrum expectedAces =
+        RGBColorSpace::ACES2065_1->illuminant.Sample(lambda) /
+        SpectrumToPhotometric(&RGBColorSpace::ACES2065_1->illuminant);
+    SampledSpectrum gotAces =
+        alAces->L(Point3f(0.1f, 0.1f, 0), Normal3f(0, 0, 1), Point2f(0.5f, 0.5f),
+                  Vector3f(0, 0, 1), lambda);
+    EXPECT_NEAR(gotAces[0], expectedAces[0], expectedAces[0] * 1e-4f);
+
+    ParsedParameterVector pvAZero{makeParamS("filename", pZero),
+                                  makeParamF("float", "power", 10.f)};
+    ParameterDictionary dAZero(pvAZero, RGBColorSpace::sRGB);
+    DiffuseAreaLight *alZero = DiffuseAreaLight::Create(
+        Transform(), nullptr, dAZero, RGBColorSpace::sRGB, nullptr, Allocator(), tris[0],
+        nullptr);
+    for (auto *p : pvAZero)
+        delete p;
+    SampledSpectrum gotAZero =
+        alZero->L(Point3f(0.1f, 0.1f, 0), Normal3f(0, 0, 1), Point2f(0.5f, 0.5f),
+                  Vector3f(0, 0, 1), lambda);
+    EXPECT_TRUE(std::isfinite(gotAZero[0]));
+    EXPECT_EQ(gotAZero[0], 0.f);
+
+    for (const auto &fn : {pUnif, pBgr, pAbgr, pBgrz, pZero, pAces})
+        RemoveFile(fn);
+}

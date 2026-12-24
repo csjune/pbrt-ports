@@ -1,0 +1,23 @@
+{
+  "name": "pbrt/io",
+  "version": "0.1.0",
+  "description": "PBRT Image dispatch, MIPMap, OpenEXR, and PLY shims built on lml-ext",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "macos-aarch64"
+  ],
+  "dependencies": {
+    "pbrt/runtime": "path:../runtime",
+    "pbrt/math_core": "path:../math",
+    "lml-ext/img": "github:lml-pkg/lml-ext@main#img",
+    "lml-ext/exr": "github:lml-pkg/lml-ext@main#exr",
+    "lml-ext/imgproc": "github:lml-pkg/lml-ext@main#imgproc",
+    "lml-ext/ply": "github:lml-pkg/lml-ext@main#ply"
+  },
+  "sources": [
+    "image.ll"
+  ]
+}

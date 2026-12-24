@@ -1,0 +1,115 @@
+/*
+ * integrators/integrator.h — Shared Phase 5 Integrator Dispatch Contract
+ * Zero-CRT freestanding C23 matching pbrt-v4 / v4o / pbrt-ll parity.
+ */
+#ifndef PBRT_INTEGRATORS_INTEGRATOR_H
+#define PBRT_INTEGRATORS_INTEGRATOR_H
+
+#include "scene/scene.h"
+
+/* Optional stats returned by each integrator render call */
+typedef struct PbrtRenderStats {
+    f64 render_time_sec;
+    i64 total_rays;
+    i64 samples_completed;
+    Float splat_scale; /* passed to pbrt_film_write_image (1.0/spp for Path/BDPT/LightPath, etc.) */
+} PbrtRenderStats;
+
+#define PBRT_SHADOW_EPS PBRT_F(1e-4)
+
+/* SurfaceInteraction::SpawnRay, shared by surface, bidirectional and
+ * photon-mapping camera walks. eta is the sampled relative index, including
+ * on exit. The incident direction derivative is multiplied by eta, not 1/eta. */
+static inline RayDiff pbrt_si_spawn_ray_diff(const SurfaceInteraction *si, const RayDiff *rayi,
+                                             Vec3f wi, u32 flags, Float eta) {
+    i32 medium = rayi->ray.medium_id;
+    if (si->medium_inside != si->medium_outside)
+        medium = v3_dot_normal(wi, si->n) > PBRT_F(0.0) ? si->medium_outside : si->medium_inside;
+    RayDiff rd = { .ray = pbrt_spawn_ray(si->p, si->p_err, si->n, si->time, wi, medium) };
+    if (!rayi->has_diffs ||
+        (flags != PBRT_BXDF_SPECULAR_REFL && flags != PBRT_BXDF_SPECULAR_TRANS))
+        return rd;
+
+    Vec3f n = si->shading.n;
+    Vec3f dndx = v3_add(v3_scale(si->shading.dndu, si->dudx),
+                        v3_scale(si->shading.dndv, si->dvdx));
+    Vec3f dndy = v3_add(v3_scale(si->shading.dndu, si->dudy),
+                        v3_scale(si->shading.dndv, si->dvdy));
+    Vec3f dwodx = v3_sub(v3_neg(rayi->rx_d), si->wo);
+    Vec3f dwody = v3_sub(v3_neg(rayi->ry_d), si->wo);
+    if (flags == PBRT_BXDF_SPECULAR_TRANS && v3_dot(si->wo, n) < PBRT_F(0.0)) {
+        n = v3_neg(n);
+        dndx = v3_neg(dndx);
+        dndy = v3_neg(dndy);
+    }
+    Float wo_n = v3_dot(si->wo, n);
+    Float dx = v3_dot(dwodx, n) + v3_dot(si->wo, dndx);
+    Float dy = v3_dot(dwody, n) + v3_dot(si->wo, dndy);
+    rd.rx_o = v3_add(si->p, si->dpdx);
+    rd.ry_o = v3_add(si->p, si->dpdy);
+    if (flags == PBRT_BXDF_SPECULAR_REFL) {
+        rd.rx_d = v3_add(v3_sub(wi, dwodx),
+                         v3_scale(v3_add(v3_scale(dndx, wo_n), v3_scale(n, dx)), PBRT_F(2.0)));
+        rd.ry_d = v3_add(v3_sub(wi, dwody),
+                         v3_scale(v3_add(v3_scale(dndy, wo_n), v3_scale(n, dy)), PBRT_F(2.0)));
+    } else {
+        Float wi_n = v3_dot(wi, n);
+        if (wi_n == PBRT_F(0.0) || eta == PBRT_F(0.0)) return rd;
+        Float mu = wo_n / eta - cf_fabs(wi_n);
+        Float dmu = PBRT_F(1.0) / eta + (PBRT_F(1.0) / (eta * eta)) * wo_n / wi_n;
+        rd.rx_d = v3_add(v3_sub(wi, v3_scale(dwodx, eta)),
+                         v3_add(v3_scale(dndx, mu), v3_scale(n, dx * dmu)));
+        rd.ry_d = v3_add(v3_sub(wi, v3_scale(dwody, eta)),
+                         v3_add(v3_scale(dndy, mu), v3_scale(n, dy * dmu)));
+    }
+    rd.has_diffs = v3_len_sq(rd.rx_d) <= PBRT_F(1e16) && v3_len_sq(rd.ry_d) <= PBRT_F(1e16) &&
+                   v3_len_sq(rd.rx_o) <= PBRT_F(1e16) && v3_len_sq(rd.ry_o) <= PBRT_F(1e16);
+    return rd;
+}
+
+/* Per-bounce surface weight, before multiplying beta or an adjoint factor. */
+static inline SampledSpectrum pbrt_surface_weight(SampledSpectrum f, Float abs_cos, Float pdf) {
+    /* Rounding abs_cos / pdf first can flip the roulette test at one. */
+    return (f * spec_splat(abs_cos)) / spec_splat(pdf);
+}
+
+/* Intersect the segment as a whole, as in v4 Integrator::Unoccluded.
+ * VolPath and BDPT instead use their own medium-aware transmittance. */
+static inline bool pbrt_surface_unoccluded(const PbrtScene *scene,
+                                           Vec3f p0, Vec3f err0, Vec3f n0,
+                                           Vec3f p1, Vec3f err1, Vec3f n1,
+                                           Float time, i64 *ray_count) {
+    Vec3f origin = pbrt_offset_ray_origin(p0, err0, n0, v3_sub(p1, p0));
+    Vec3f target = pbrt_offset_ray_origin(p1, err1, n1, v3_sub(origin, p1));
+    Vec3f segment = v3_sub(target, origin);
+    Float dist2 = v3_len_sq(segment);
+    if (!(dist2 > PBRT_F(0.0)) || !cf_isfinite(dist2)) return true;
+    ++(*ray_count);
+    return !pbrt_scene_intersect_p(scene, ray_make(origin, segment, time, -1),
+                                   PBRT_F(1.0) - PBRT_SHADOW_EPS, PBRT_ALPHA_U_HASH);
+}
+
+/* P5-A: Path, VolPath, SimplePath, SimpleVolPath, AO, RandomWalk (src/integrators/path.c) */
+/* Bit 0: evaluate ray differentials; bit 1: propagate through specular hits. */
+u8 pbrt_path_material_diff_flags(const PbrtMaterialStore *ms, const PbrtTextureStore *ts,
+                                 i32 mat_id);
+void pbrt_integrate_path(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+void pbrt_integrate_volpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+void pbrt_integrate_simple_path(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+void pbrt_integrate_simple_volpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+void pbrt_integrate_ao(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+void pbrt_integrate_random_walk(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+
+/* P5-B: BDPT, LightPath, MLT (src/integrators/bdpt.c) */
+void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+void pbrt_integrate_lightpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+
+/* P5-C: SPPM (src/integrators/sppm.c) */
+void pbrt_integrate_sppm(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+
+/* P5-D: CPU Tiled Wavefront (src/integrators/wavefront.c) */
+void pbrt_wf_sampler_seek_cached(PbrtSampler *s, Point2i p_pixel, i32 sample_idx, u64 saved, i32 dim);
+void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+
+#endif /* PBRT_INTEGRATORS_INTEGRATOR_H */

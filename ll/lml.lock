@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "packages": {
+    "pbrt/lib": {
+      "spec": "path:lib"
+    },
+    "pbrt/runtime": {
+      "spec": "path:runtime"
+    },
+    "pbrt/os": {
+      "spec": "path:../os"
+    },
+    "lml/core": {
+      "spec": "github:lml-pkg/lml-std@main#core",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    },
+    "lml/fs": {
+      "spec": "github:lml-pkg/lml-std@main#fs",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    },
+    "lml/math": {
+      "spec": "github:lml-pkg/lml-std@main#math",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    },
+    "lml/thread": {
+      "spec": "github:lml-pkg/lml-std@main#thread",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    },
+    "lml/compress": {
+      "spec": "github:lml-pkg/lml-std@main#compress",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    },
+    "lml/cli": {
+      "spec": "github:lml-pkg/lml-std@main#cli",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    },
+    "pbrt/math_core": {
+      "spec": "path:math"
+    },
+    "pbrt/spectrum_data": {
+      "spec": "path:../data"
+    },
+    "lml-ext/linalg": {
+      "spec": "github:lml-pkg/lml-ext@main#linalg",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml-ext/color": {
+      "spec": "github:lml-pkg/lml-ext@main#color",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "pbrt/io": {
+      "spec": "path:io"
+    },
+    "lml-ext/img": {
+      "spec": "github:lml-pkg/lml-ext@main#img",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml-ext/exr": {
+      "spec": "github:lml-pkg/lml-ext@main#exr",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml-ext/imgproc": {
+      "spec": "github:lml-pkg/lml-ext@main#imgproc",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml-ext/ply": {
+      "spec": "github:lml-pkg/lml-ext@main#ply",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml/net": {
+      "spec": "github:lml-pkg/lml-std@main#net",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    },
+    "lml-ext/sampling": {
+      "spec": "github:lml-pkg/lml-ext@main#sampling",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml-ext/nanovdb": {
+      "spec": "github:lml-pkg/lml-ext@main#nanovdb",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml-ext/ptex": {
+      "spec": "github:lml-pkg/lml-ext@main#ptex",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml-ext/mesh": {
+      "spec": "github:lml-pkg/lml-ext@main#mesh",
+      "commit": "2852306ba80b7a2e8fd1117c759598629614746a"
+    },
+    "lml/test": {
+      "spec": "github:lml-pkg/lml-std@main#test",
+      "commit": "857d944e9dee88f211ca828a7e15461d6788656e"
+    }
+  }
+}

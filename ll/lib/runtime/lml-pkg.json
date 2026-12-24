@@ -1,0 +1,25 @@
+{
+  "name": "pbrt/runtime",
+  "version": "0.1.0",
+  "description": "PBRT-specific stats and CLI arg/logging helpers built on lml-std",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "macos-aarch64"
+  ],
+  "dependencies": {
+    "pbrt/os": "path:../os",
+    "lml/core": "github:lml-pkg/lml-std@main#core",
+    "lml/fs": "github:lml-pkg/lml-std@main#fs",
+    "lml/math": "github:lml-pkg/lml-std@main#math",
+    "lml/thread": "github:lml-pkg/lml-std@main#thread",
+    "lml/compress": "github:lml-pkg/lml-std@main#compress",
+    "lml/cli": "github:lml-pkg/lml-std@main#cli"
+  },
+  "sources": [
+    "stats.ll",
+    "args_log.ll"
+  ]
+}

@@ -1,0 +1,38 @@
+# Self-contained PGO workload: triangle traversal, instancing and surface sampling.
+Film "rgb" "integer xresolution" 192 "integer yresolution" 128
+LookAt 0 1.6 -5  0 0.95 0.5  0 1 0
+Camera "perspective" "float fov" 36
+Sampler "sobol" "integer pixelsamples" 4
+Integrator "path" "integer maxdepth" 6
+WorldBegin
+LightSource "infinite" "rgb L" [0.14 0.18 0.24]
+AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [12 10 8] "bool twosided" true
+    Shape "trianglemesh" "point3 P" [-2 4 -1  1 4 -1  1 4 1  -2 4 1] "integer indices" [0 1 2  0 2 3]
+AttributeEnd
+Material "diffuse" "rgb reflectance" [0.6 0.65 0.7]
+Shape "trianglemesh" "point3 P" [-7 0 -4  7 0 -4  7 0 4  -7 0 4  -7 6 4  7 6 4]
+    "integer indices" [0 2 1  0 3 2  3 4 5  3 5 2]
+ObjectBegin "pyramid"
+    Material "diffuse" "rgb reflectance" [0.7 0.2 0.08]
+    Shape "trianglemesh" "point3 P" [-0.7 0 -0.7  0.7 0 -0.7  0.7 0 0.7  -0.7 0 0.7  0 1.7 0]
+        "integer indices" [0 4 1  1 4 2  2 4 3  3 4 0  0 1 2  0 2 3]
+ObjectEnd
+AttributeBegin
+    Translate -1.8 0 0
+    ObjectInstance "pyramid"
+    Translate 1.6 0 2
+    ObjectInstance "pyramid"
+    Translate 1.8 0 0
+    ObjectInstance "pyramid"
+AttributeEnd
+AttributeBegin
+    Material "dielectric" "float eta" 1.5
+    Translate -0.3 0.85 0
+    Shape "sphere" "float radius" 0.85
+AttributeEnd
+AttributeBegin
+    Material "conductor" "float roughness" 0.24
+    Translate 1.45 0.8 0.3
+    Shape "sphere" "float radius" 0.8
+AttributeEnd

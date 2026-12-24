@@ -1,0 +1,66 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>Pbrt</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Pbrt.Tests" />
+  </ItemGroup>
+
+  <!-- Large data tables converted from pbrt's sources by tools/gen-tables.ps1. -->
+  <ItemGroup>
+    <EmbeddedResource Include="Data\*.bin" LogicalName="Pbrt.Data.%(Filename).bin" />
+  </ItemGroup>
+
+  <!-- RGB to spectrum tables (util/color.cpp). By default, embed the canonical
+       shared tables committed in data/rgbspectrum/ so all ports share identical
+       64^3 coefficients. Set -p:PbrtRegenerateRgbTables=true (or build outside
+       the monorepo) to regenerate them via src/Pbrt.Rgb2SpecOpt. -->
+  <PropertyGroup>
+    <SharedRgbSpectrumDir>$(MSBuildThisFileDirectory)..\..\..\data\rgbspectrum\</SharedRgbSpectrumDir>
+    <Rgb2SpecOptProject>$(MSBuildThisFileDirectory)..\Pbrt.Rgb2SpecOpt\Pbrt.Rgb2SpecOpt.csproj</Rgb2SpecOptProject>
+    <RgbSpectrumDir>$(BaseIntermediateOutputPath)rgbspectrum\</RgbSpectrumDir>
+    <RgbSpectrumRes>64</RgbSpectrumRes>
+    <DotnetHost>$(DOTNET_HOST_PATH)</DotnetHost>
+    <DotnetHost Condition="'$(DotnetHost)' == ''">dotnet</DotnetHost>
+    <!-- Runs before PrepareResourceNames so the tables get resource names. -->
+    <PrepareResourcesDependsOn Condition="!Exists('$(SharedRgbSpectrumDir)rgbspectrum_srgb.bin') Or '$(PbrtRegenerateRgbTables)' == 'true'">EmbedRgbToSpectrumTables;$(PrepareResourcesDependsOn)</PrepareResourcesDependsOn>
+  </PropertyGroup>
+
+  <ItemGroup Condition="Exists('$(SharedRgbSpectrumDir)rgbspectrum_srgb.bin') And '$(PbrtRegenerateRgbTables)' != 'true'">
+    <EmbeddedResource Include="$(SharedRgbSpectrumDir)rgbspectrum_srgb.bin" LogicalName="Pbrt.RGBToSpectrumTable.sRGB.bin" />
+    <EmbeddedResource Include="$(SharedRgbSpectrumDir)rgbspectrum_dci_p3.bin" LogicalName="Pbrt.RGBToSpectrumTable.DCI_P3.bin" />
+    <EmbeddedResource Include="$(SharedRgbSpectrumDir)rgbspectrum_rec2020.bin" LogicalName="Pbrt.RGBToSpectrumTable.REC2020.bin" />
+    <EmbeddedResource Include="$(SharedRgbSpectrumDir)rgbspectrum_aces2065_1.bin" LogicalName="Pbrt.RGBToSpectrumTable.ACES2065_1.bin" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <RgbSpectrumGamut Include="sRGB;DCI_P3;REC2020;ACES2065_1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="StbImageSharp" Version="2.30.16" />
+    <!-- GLFW (with its native libraries) and OpenGL for the interactive mode (util/gui) -->
+    <PackageReference Include="Silk.NET.GLFW" Version="2.23.0" />
+    <PackageReference Include="Silk.NET.OpenGL.Legacy" Version="2.23.0" />
+  </ItemGroup>
+
+  <Target Name="BuildRgb2SpecOpt" Condition="!Exists('$(SharedRgbSpectrumDir)rgbspectrum_srgb.bin') Or '$(PbrtRegenerateRgbTables)' == 'true'">
+    <MSBuild Projects="$(Rgb2SpecOptProject)" Targets="Restore" Properties="Configuration=Release;MSBuildRestoreSessionId=$([System.Guid]::NewGuid())" />
+    <MSBuild Projects="$(Rgb2SpecOptProject)" Targets="Build" Properties="Configuration=Release">
+      <Output TaskParameter="TargetOutputs" ItemName="Rgb2SpecOptAssembly" />
+    </MSBuild>
+  </Target>
+
+  <Target Name="GenerateRgbToSpectrumTables" DependsOnTargets="BuildRgb2SpecOpt" Condition="!Exists('$(SharedRgbSpectrumDir)rgbspectrum_srgb.bin') Or '$(PbrtRegenerateRgbTables)' == 'true'" Inputs="@(Rgb2SpecOptAssembly)" Outputs="$(RgbSpectrumDir)%(RgbSpectrumGamut.Identity).bin">
+    <Exec Command="&quot;$(DotnetHost)&quot; &quot;@(Rgb2SpecOptAssembly)&quot; $(RgbSpectrumRes) &quot;$(RgbSpectrumDir)%(RgbSpectrumGamut.Identity).bin&quot; %(RgbSpectrumGamut.Identity)" />
+  </Target>
+
+  <Target Name="EmbedRgbToSpectrumTables" DependsOnTargets="GenerateRgbToSpectrumTables" Condition="!Exists('$(SharedRgbSpectrumDir)rgbspectrum_srgb.bin') Or '$(PbrtRegenerateRgbTables)' == 'true'">
+    <ItemGroup>
+      <EmbeddedResource Include="$(RgbSpectrumDir)%(RgbSpectrumGamut.Identity).bin" LogicalName="Pbrt.RGBToSpectrumTable.%(RgbSpectrumGamut.Identity).bin" />
+    </ItemGroup>
+  </Target>
+
+</Project>

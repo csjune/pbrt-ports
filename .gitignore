@@ -1,0 +1,37 @@
+# C# (.NET)
+bin/
+obj/
+bin-double/
+obj-double/
+.vs/
+*.user
+TestResults/
+
+# C++ optimized port (v4o/)
+v4o/build*/
+
+# LLVM IR (ll/)
+ll/build/
+ll/build-double/
+ll/apps/*/build/
+ll/lib/data/bin/rgbspectrum_*.bin
+__pycache__/
+*.tmp
+*.pfm
+
+# Local LLVM training data can include absolute source paths
+*.profraw
+*.profdata
+
+# Render outputs
+*.exr
+*.png
+!docs/**/*.png
+
+# Test fixtures
+!cs/tests/Pbrt.Tests/Data/*.exr
+!ll/tests/data/*.exr
+!ll/tests/data/*.png
+
+# Porting notes (kept out of the repository)
+PORTING.md

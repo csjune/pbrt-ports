@@ -1,0 +1,11 @@
+The visible-wavelength log1p and expm1 polynomials in c/src/core/spectrum.c
+and ll/lib/math/spectrum.ll use coefficients and reductions from fdlibm.
+The half-chord asin in c/src/geo/shapes.c and ll/lib/core/spherical_triangle.ll
+also uses the fdlibm half-angle reduction.
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.

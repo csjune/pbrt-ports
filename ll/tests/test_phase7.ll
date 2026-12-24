@@ -1,0 +1,2035 @@
+; tests/test_phase7.ll -- Phase 7 Integrator Unit, Convergence, Parity & Caustic Tests
+; Covers all 7 remaining integrators:
+;   AO, SimplePath, RandomWalk, LightPath, BDPT, MLT, SPPM
+
+%struct.Vec2f = type { float, float }
+%struct.Vec3f = type { float, float, float }
+%struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
+%struct.SquareMatrix4 = type { [4 x <4 x float>] }
+%struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
+%struct.SampledWavelengths = type { <4 x float>, <4 x float> }
+%struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
+%struct.PbrtRNG = type { i64, i64 }
+%struct.PiecewiseConstant1D = type { ptr, ptr, float, float, float, i32 }
+%struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
+%struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
+%struct.PbrtFilter = type { i32, float, float, float, float }
+%struct.FilmOptions = type { float, ptr, i32, float, float }
+%struct.PbrtFilm = type {
+  i32, i32, i32, i32, i32, i32,
+  float, float, i32, ptr, ptr, %struct.PbrtFilter,
+  %struct.FilmOptions, ptr
+}
+%struct.PbrtCamera = type {
+  i32, %struct.Transform, float, float,
+  float, float, float, float,
+  float, float, float, float,
+  i32, i32, i32, %struct.Vec3f
+}
+%struct.PbrtLight = type {
+  i32, %struct.Transform, %struct.Vec3f, float,
+  %struct.Vec3f, %struct.Vec3f, float, float,
+  i32, i32, i32, ptr, ptr, ptr, %struct.Vec3f, float,
+  [4 x float], i32, ptr
+}
+%struct.PowerAlias = type { ptr, ptr, ptr, double }
+%struct.PbrtLightSampler = type {
+  i32, i32, ptr, %struct.PowerAlias,
+  ptr, i32, ptr, i32, ptr, ptr, ptr
+}
+%struct.PbrtScene = type {
+  %struct.PbrtCamera, %struct.PbrtFilm,
+  i32, i32, i32, i32, i32, ptr, ptr,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  %struct.PbrtBVH, %struct.PbrtLightSampler,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  ptr, i32, i32,
+  i32, i32, i32, float,
+  ptr, i32, i32,
+  ptr, i32, i32, ptr,
+  i32, float,
+  i32, i32, i32, i32, i32
+}
+%struct.PbrtMaterial = type {
+  i32, i32, i32, i32,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  float, float, float, float, float, i32,
+  [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
+  i32, i32, i32, i32, i32
+}
+%struct.BDPTCameraWiSample = type { float, %struct.Vec3f, float, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f }
+%struct.LightLeSample = type { <4 x float>, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, i32, i32, %struct.Vec3f, %struct.Vec2f }
+%struct.MLTSampler = type {
+  %struct.PbrtRNG, float, float, i32,
+  ptr, i32, i32,
+  i64, i32, i64,
+  i32, i32
+}
+
+declare void @lml_test_record(ptr, i32)
+declare i32 @lml_fs_remove(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare float @llvm.fabs.f32(float)
+
+declare void @pbrt_colorspace_init_builtins()
+declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
+declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
+declare void @pbrt_xform_identity(ptr)
+declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
+declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
+declare float @pbrt_spec_avg(<4 x float>)
+
+declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, float, float, i32, i32, float, float, float, float)
+declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
+declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
+
+declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+declare void @pbrt_scene_init(ptr)
+declare void @pbrt_scene_free(ptr)
+declare i32 @pbrt_parse_scene_file(ptr, ptr)
+declare i32 @pbrt_scene_finalize(ptr)
+declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
+declare void @pbrt_film_free(ptr)
+declare i32 @pbrt_film_to_image(ptr, float, ptr)
+declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
+declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
+declare i32 @pbrt_image_write(ptr, ptr)
+declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
+declare void @lml_img_free(ptr)
+
+; Reference PathIntegrator + Phase 7 Integrators
+declare float @pbrt_render_path_film(ptr)
+declare void @pbrt_render_wavefront_film(ptr)
+declare float @pbrt_render_ao_film(ptr)
+declare float @pbrt_render_simplepath_film(ptr)
+declare float @pbrt_render_randomwalk_film(ptr)
+declare float @pbrt_render_lightpath_film(ptr)
+declare float @pbrt_render_bdpt_film(ptr)
+declare float @pbrt_render_mlt_film(ptr)
+declare float @pbrt_render_sppm_film(ptr)
+
+declare i32 @pbrt_render_ao(ptr, ptr)
+declare i32 @pbrt_render_simplepath(ptr, ptr)
+declare i32 @pbrt_render_randomwalk(ptr, ptr)
+declare i32 @pbrt_render_lightpath(ptr, ptr)
+declare i32 @pbrt_render_bdpt(ptr, ptr)
+declare i32 @pbrt_render_mlt(ptr, ptr)
+declare i32 @pbrt_render_sppm(ptr, ptr)
+
+; Phase 7 unit APIs
+declare i32 @pbrt_mat_is_delta(ptr, i32)
+declare float @pbrt_bdpt_camera_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr)
+declare void @pbrt_bdpt_camera_pdf_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, ptr, ptr)
+declare i32 @pbrt_bdpt_camera_sample_wi(ptr, ptr, %struct.Vec3f, %struct.Vec2f, ptr)
+declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
+declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr)
+declare void @pbrt_mlt_sampler_init(ptr, i64, i32, float, float, i32)
+declare void @pbrt_mlt_sampler_free(ptr)
+declare void @pbrt_mlt_sampler_start_iteration(ptr)
+declare void @pbrt_mlt_sampler_accept(ptr)
+declare void @pbrt_mlt_sampler_reject(ptr)
+declare void @pbrt_mlt_sampler_start_stream(ptr, i32)
+declare float @pbrt_mlt_sampler_get_1d(ptr)
+
+@g_p7_name = internal global ptr null, align 8
+@g_p7_ok = internal global i32 1, align 4
+
+@n_p7_1 = private unnamed_addr constant [32 x i8] c"phase7/cam_we_light_le_mlt_unit\00", align 1
+@n_p7_2 = private unnamed_addr constant [29 x i8] c"phase7/ao_unoccluded_and_box\00", align 1
+@n_p7_3 = private unnamed_addr constant [32 x i8] c"phase7/cornell_simple_rw_lp_par\00", align 1
+@n_p7_4 = private unnamed_addr constant [33 x i8] c"phase7/cornell_bdpt_mlt_sppm_par\00", align 1
+@n_p7_5 = private unnamed_addr constant [33 x i8] c"phase7/specular_caustic_all4_par\00", align 1
+@n_p7_6 = private unnamed_addr constant [30 x i8] c"phase7/infsky_and_empty_edges\00", align 1
+@n_p7_7 = private unnamed_addr constant [32 x i8] c"phase7/crop_spot_distant_parity\00", align 1
+@n_p7_8 = private unnamed_addr constant [32 x i8] c"phase7/mix_iface_mitchell_sppm4\00", align 1
+@n_p7_9 = private unnamed_addr constant [29 x i8] c"phase7/proj_gonio_portal_dof\00", align 1
+@n_p7_10 = private unnamed_addr constant [32 x i8] c"phase7/reg_path_wf_iface_shadow\00", align 1
+@n_p7_11 = private unnamed_addr constant [34 x i8] c"phase7/reg_simplepath_iface_nodbl\00", align 1
+@n_p7_bounds = private unnamed_addr constant [33 x i8] c"phase7/perspective_sample_bounds\00", align 1
+@n_p7_12 = private unnamed_addr constant [22 x i8] c"phase7/reg_ortho_bdpt\00", align 1
+@n_p7_sppm_iso = private unnamed_addr constant [24 x i8] c"phase7/sppm_iso_scaling\00", align 1
+
+@p_ao_plane = private unnamed_addr constant [39 x i8] c"build/test_tmp/pbrt_ll_p7_aoplane.pbrt\00", align 1
+@p_cornell = private unnamed_addr constant [39 x i8] c"build/test_tmp/pbrt_ll_p7_cornell.pbrt\00", align 1
+@p_caustic = private unnamed_addr constant [39 x i8] c"build/test_tmp/pbrt_ll_p7_caustic.pbrt\00", align 1
+@p_infsky = private unnamed_addr constant [38 x i8] c"build/test_tmp/pbrt_ll_p7_infsky.pbrt\00", align 1
+@p_empty = private unnamed_addr constant [37 x i8] c"build/test_tmp/pbrt_ll_p7_empty.pbrt\00", align 1
+@p_crop = private unnamed_addr constant [36 x i8] c"build/test_tmp/pbrt_ll_p7_crop.pbrt\00", align 1
+@p_spot = private unnamed_addr constant [36 x i8] c"build/test_tmp/pbrt_ll_p7_spot.pbrt\00", align 1
+@p_dist = private unnamed_addr constant [36 x i8] c"build/test_tmp/pbrt_ll_p7_dist.pbrt\00", align 1
+@p_mixd = private unnamed_addr constant [36 x i8] c"build/test_tmp/pbrt_ll_p7_mixd.pbrt\00", align 1
+@p_iface = private unnamed_addr constant [37 x i8] c"build/test_tmp/pbrt_ll_p7_iface.pbrt\00", align 1
+@p_mitch = private unnamed_addr constant [37 x i8] c"build/test_tmp/pbrt_ll_p7_mitch.pbrt\00", align 1
+@p_proj = private unnamed_addr constant [36 x i8] c"build/test_tmp/pbrt_ll_p7_proj.pbrt\00", align 1
+@p_gonio = private unnamed_addr constant [37 x i8] c"build/test_tmp/pbrt_ll_p7_gonio.pbrt\00", align 1
+@p_portal = private unnamed_addr constant [38 x i8] c"build/test_tmp/pbrt_ll_p7_portal.pbrt\00", align 1
+@p_dof = private unnamed_addr constant [35 x i8] c"build/test_tmp/pbrt_ll_p7_dof.pbrt\00", align 1
+@p_sp_iface = private unnamed_addr constant [40 x i8] c"build/test_tmp/pbrt_ll_p7_sp_iface.pbrt\00", align 1
+@p_ortho = private unnamed_addr constant [37 x i8] c"build/test_tmp/pbrt_ll_p7_ortho.pbrt\00", align 1
+@p_sppm_iso100 = private unnamed_addr constant [38 x i8] c"build/test_tmp/pbrt_ll_p7_iso100.pbrt\00", align 1
+@p_sppm_iso500 = private unnamed_addr constant [38 x i8] c"build/test_tmp/pbrt_ll_p7_iso500.pbrt\00", align 1
+@p_map_rg = private unnamed_addr constant [33 x i8] c"build/test_tmp/pbrt_ll_p7_rg.pfm\00", align 1
+@p_map_as = private unnamed_addr constant [33 x i8] c"build/test_tmp/pbrt_ll_p7_as.pfm\00", align 1
+@p_out_pfm = private unnamed_addr constant [34 x i8] c"build/test_tmp/pbrt_ll_p7_out.pfm\00", align 1
+
+@s_ao_plane = private unnamed_addr constant [393 x i8] c"LookAt 0 0 3  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 45\0ASampler \22zsobol\22 \22integer pixelsamples\22 16\0AIntegrator \22ambientocclusion\22\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0AWorldBegin\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.8 0.8 0.8 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -4 -4 0  4 -4 0  4 4 0  -4 4 0 ]\0AAttributeEnd\0A\00", align 1
+@s_cornell = private unnamed_addr constant [1439 x i8] c"LookAt 0 0 3.2  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 32\0AIntegrator \22path\22 \22integer maxdepth\22 5\0AFilm \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0AWorldBegin\0AAttributeBegin\0A  AreaLightSource \22diffuse\22 \22rgb L\22 [ 12 12 12 ]\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0 0 0 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -0.5 0.99 -0.5  0.5 0.99 -0.5  0.5 0.99 0.5  -0.5 0.99 0.5 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.72 0.72 0.72 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1 -1 -1  1 -1 -1  1 -1 1  -1 -1 1 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.72 0.72 0.72 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 2 1 0 3 2 ] \22point3 P\22 [ -1 1 -1  1 1 -1  1 1 1  -1 1 1 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.72 0.72 0.72 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.75 0.12 0.12 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1 -1 1  -1 -1 -1  -1 1 -1  -1 1 1 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.12 0.75 0.12 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ 1 -1 -1  1 -1 1  1 1 1  1 1 -1 ]\0AAttributeEnd\0A\00", align 1
+@s_caustic = private unnamed_addr constant [640 x i8] c"LookAt 0 1.4 2.4  0 -0.5 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 32\0AIntegrator \22bdpt\22 \22integer maxdepth\22 5\0AFilm \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0 1.8 0 ] \22rgb I\22 [ 25 25 25 ]\0AAttributeBegin\0A  Material \22dielectric\22 \22float eta\22 1.5 \22float roughness\22 0\0A  Translate 0 0.1 0\0A  Shape \22sphere\22 \22float radius\22 0.55\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.8 0.8 0.8 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -0.6 -2  2 -0.6 -2  2 -0.6 2  -2 -0.6 2 ]\0AAttributeEnd\0A\00", align 1
+@s_infsky = private unnamed_addr constant [466 x i8] c"LookAt 0 1.0 3.0  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 32\0AIntegrator \22path\22 \22integer maxdepth\22 3\0AFilm \22rgb\22 \22integer xresolution\22 12 \22integer yresolution\22 12\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [ 1 1 1 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.6 0.6 0.6 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\0AAttributeEnd\0A\00", align 1
+@s_empty = private unnamed_addr constant [220 x i8] c"LookAt 0 0 3  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 45\0ASampler \22independent\22 \22integer pixelsamples\22 4\0AIntegrator \22path\22 \22integer maxdepth\22 3\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0AWorldBegin\0A\00", align 1
+@s_crop = private unnamed_addr constant [524 x i8] c"LookAt 0 0 3.2  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16 \22float cropwindow\22 [ 0.25 0.75 0.25 0.75 ]\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0 0.8 0.5 ] \22rgb I\22 [ 4 4 4 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.7 0.7 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -2 -1  2 -2 -1  2 2 -1  -2 2 -1 ]\0AAttributeEnd\0A\00", align 1
+@s_spot = private unnamed_addr constant [563 x i8] c"LookAt 0 1.2 2.8  0 -0.2 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 12 \22integer yresolution\22 12\0AWorldBegin\0ALightSource \22spot\22 \22point3 from\22 [ 0 2.0 0 ] \22point3 to\22 [ 0 -0.5 0 ] \22float coneangle\22 45 \22float conedeltaangle\22 10 \22rgb I\22 [ 8 8 8 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.7 0.7 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\0AAttributeEnd\0A\00", align 1
+@s_dist = private unnamed_addr constant [520 x i8] c"LookAt 0 1.2 2.8  0 -0.2 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 12 \22integer yresolution\22 12\0AWorldBegin\0ALightSource \22distant\22 \22point3 from\22 [ 0.5 2.0 0.5 ] \22point3 to\22 [ 0 0 0 ] \22rgb L\22 [ 3 3 3 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.7 0.7 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\0AAttributeEnd\0A\00", align 1
+@s_mixd = private unnamed_addr constant [980 x i8] c"LookAt 0 0 2.0  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 45\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 5\0AFilm \22rgb\22 \22integer xresolution\22 10 \22integer yresolution\22 10\0APixelFilter \22box\22 \22float xradius\22 0.5 \22float yradius\22 0.5\0AWorldBegin\0AMakeNamedMaterial \22md\22 \22string type\22 \22diffuse\22 \22rgb reflectance\22 [ 0.5 0.2 0.2 ]\0AMakeNamedMaterial \22me\22 \22string type\22 \22dielectric\22 \22float eta\22 1.5 \22float roughness\22 0.3 \22bool remaproughness\22 false\0AAttributeBegin\0A  Material \22mix\22 \22string materials\22 [ \22md\22 \22me\22 ] \22float amount\22 0.5\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -5 -5 0  5 -5 0  5 5 0  -5 5 0 ]\0AAttributeEnd\0AAttributeBegin\0A  AreaLightSource \22diffuse\22 \22rgb L\22 [ 10 10 10 ]\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0 0 0 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -4 -4 -2  4 -4 -2  4 4 -2  -4 4 -2 ]\0AAttributeEnd\0ALightSource \22point\22 \22point3 from\22 [ 0 1 1.5 ] \22rgb I\22 [ 12 12 12 ]\0A\00", align 1
+@s_iface = private unnamed_addr constant [647 x i8] c"LookAt 0 0 3.0  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 45\0ASampler \22independent\22 \22integer pixelsamples\22 32\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0 0 1.8 ] \22rgb I\22 [ 6 6 6 ]\0AAttributeBegin\0A  Material \22interface\22\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -3 -3 0.8  3 -3 0.8  3 3 0.8  -3 3 0.8 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.8 0.8 0.8 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -4 -4 -0.5  4 -4 -0.5  4 4 -0.5  -4 4 -0.5 ]\0AAttributeEnd\0A\00", align 1
+@s_mitch = private unnamed_addr constant [1367 x i8] c"LookAt 0 0 3.2  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 40\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 5\0AFilm \22rgb\22 \22integer xresolution\22 10 \22integer yresolution\22 10\0APixelFilter \22mitchell\22 \22float xradius\22 2.0 \22float yradius\22 2.0 \22float B\22 0.333333 \22float C\22 0.333333\0AWorldBegin\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.7 0.7 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1 -1 -1  1 -1 -1  1 -1 1  -1 -1 1 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1 1 1  1 1 1  1 1 -1  -1 1 -1 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.1 0.1 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1 -1 1  -1 -1 -1  -1 1 -1  -1 1 1 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.1 0.7 0.1 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ 1 -1 -1  1 -1 1  1 1 1  1 1 -1 ]\0AAttributeEnd\0AAttributeBegin\0A  AreaLightSource \22diffuse\22 \22rgb L\22 [ 15 15 15 ]\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0 0 0 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -0.35 0.99 -0.35  0.35 0.99 -0.35  0.35 0.99 0.35  -0.35 0.99 0.35 ]\0AAttributeEnd\0A\00", align 1
+@s_proj = private unnamed_addr constant [588 x i8] c"LookAt 0 0 3.0  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 3\0AFilm \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0AWorldBegin\0AAttributeBegin\0A  Translate 0 0 1.5\0A  Rotate 180 0 1 0\0A  LightSource \22projection\22 \22string filename\22 \22pbrt_ll_p7_rg.pfm\22 \22float fov\22 60 \22float scale\22 2.0\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.8 0.8 0.8 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\0AAttributeEnd\0A\00", align 1
+@s_gonio = private unnamed_addr constant [555 x i8] c"LookAt 0 0 3.0  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 3\0AFilm \22rgb\22 \22integer xresolution\22 16 \22integer yresolution\22 16\0AWorldBegin\0AAttributeBegin\0A  Translate 0 0 1.5\0A  LightSource \22goniometric\22 \22string filename\22 \22pbrt_ll_p7_as.pfm\22 \22rgb I\22 [ 2 2 2 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.8 0.8 0.8 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\0AAttributeEnd\0A\00", align 1
+@s_portal = private unnamed_addr constant [565 x i8] c"LookAt 0 0.5 3.0  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 10 \22integer yresolution\22 10\0AWorldBegin\0ALightSource \22infinite\22 \22string filename\22 \22pbrt_ll_p7_rg.pfm\22 \22point3 portal\22 [ -1.0 -0.5 -2.0  1.0 -0.5 -2.0  1.0 1.5 -2.0  -1.0 1.5 -2.0 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.7 0.7 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\0AAttributeEnd\0A\00", align 1
+@s_dof = private unnamed_addr constant [544 x i8] c"LookAt 0 0 3.0  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50 \22float lensradius\22 0.12 \22float focaldistance\22 2.5\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 10 \22integer yresolution\22 10\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0.5 1.0 1.5 ] \22rgb I\22 [ 8 8 8 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.75 0.75 0.75 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\0AAttributeEnd\0A\00", align 1
+@s_sp_iface = private unnamed_addr constant [841 x i8] c"LookAt 0 0.5 3.0  0 -0.5 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 45\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0AWorldBegin\0AAttributeBegin\0A  AreaLightSource \22diffuse\22 \22rgb L\22 [ 10 10 10 ]\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0 0 0 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -1.5 2.0 -1.5  1.5 2.0 -1.5  1.5 2.0 1.5  -1.5 2.0 1.5 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22interface\22\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -3 1.0 -3  3 1.0 -3  3 1.0 3  -3 1.0 3 ]\0AAttributeEnd\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.8 0.8 0.8 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 2 1 0 3 2 ] \22point3 P\22 [ -3 -0.5 -3  3 -0.5 -3  3 -0.5 3  -3 -0.5 3 ]\0AAttributeEnd\0A\00", align 1
+@s_ortho = private unnamed_addr constant [521 x i8] c"LookAt 0 0 3.0  0 0 0  0 1 0\0ACamera \22orthographic\22 \22float screenwindow\22 [ -1.5 1.5 -1.5 1.5 ]\0ASampler \22independent\22 \22integer pixelsamples\22 64\0AIntegrator \22path\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 10 \22integer yresolution\22 10\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0 0.5 1.5 ] \22rgb I\22 [ 10 10 10 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.8 0.8 0.8 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\0AAttributeEnd\0A\00", align 1
+@s_sppm_iso100 = private unnamed_addr constant [494 x i8] c"LookAt 0 0 3.2  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 4\0AIntegrator \22sppm\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8 \22float iso\22 100\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0 0.8 0.5 ] \22rgb I\22 [ 4 4 4 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.7 0.7 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -2 -1  2 -2 -1  2 2 -1  -2 2 -1 ]\0AAttributeEnd\0A\00", align 1
+@s_sppm_iso500 = private unnamed_addr constant [494 x i8] c"LookAt 0 0 3.2  0 0 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 50\0ASampler \22independent\22 \22integer pixelsamples\22 4\0AIntegrator \22sppm\22 \22integer maxdepth\22 4\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8 \22float iso\22 500\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0 0.8 0.5 ] \22rgb I\22 [ 4 4 4 ]\0AAttributeBegin\0A  Material \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.7 0.7 ]\0A  Shape \22trianglemesh\22 \22integer indices\22 [ 0 1 2 0 2 3 ] \22point3 P\22 [ -2 -2 -1  2 -2 -1  2 2 -1  -2 2 -1 ]\0AAttributeEnd\0A\00", align 1
+
+define internal void @p7_begin(ptr %name) nounwind {
+entry:
+  store ptr %name, ptr @g_p7_name, align 8
+  store i32 1, ptr @g_p7_ok, align 4
+  ret void
+}
+
+define internal void @p7_chk(i1 %cond) nounwind {
+entry:
+  br i1 %cond, label %ok, label %bad
+bad:
+  store i32 0, ptr @g_p7_ok, align 4
+  br label %ok
+ok:
+  ret void
+}
+
+define internal void @p7_end() nounwind {
+entry:
+  %n = load ptr, ptr @g_p7_name, align 8
+  %ok = load i32, ptr @g_p7_ok, align 4
+  call void @lml_test_record(ptr %n, i32 %ok)
+  ret void
+}
+
+; Helper: compute mean RGB over rectangular region [x0, x1) x [y0, y1) and verify all finite
+define internal %struct.Vec3f @img_region_mean(ptr %img, i32 %x0, i32 %y0, i32 %x1, i32 %y1, ptr %out_all_finite) nounwind {
+entry:
+  br label %yl
+yl:
+  %y = phi i32 [ %y0, %entry ], [ %y1_n, %yn ]
+  %sr_y = phi float [ 0.0, %entry ], [ %sr_x, %yn ]
+  %sg_y = phi float [ 0.0, %entry ], [ %sg_x, %yn ]
+  %sb_y = phi float [ 0.0, %entry ], [ %sb_x, %yn ]
+  %ok_y = phi i32 [ 1, %entry ], [ %ok_x, %yn ]
+  %yd = icmp sge i32 %y, %y1
+  br i1 %yd, label %done, label %xl
+xl:
+  %x = phi i32 [ %x0, %yl ], [ %x1_n, %xs ]
+  %sr_x = phi float [ %sr_y, %yl ], [ %sr1, %xs ]
+  %sg_x = phi float [ %sg_y, %yl ], [ %sg1, %xs ]
+  %sb_x = phi float [ %sb_y, %yl ], [ %sb1, %xs ]
+  %ok_x = phi i32 [ %ok_y, %yl ], [ %ok1, %xs ]
+  %xd = icmp sge i32 %x, %x1
+  br i1 %xd, label %yn, label %xs
+xs:
+  %r = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 0, i32 1)
+  %g = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 1, i32 1)
+  %b = call float @lml_img_get_channel(ptr %img, i32 %x, i32 %y, i32 2, i32 1)
+  %fr = fsub float %r, %r
+  %fg = fsub float %g, %g
+  %fb = fsub float %b, %b
+  %o0 = fcmp oeq float %fr, 0.0
+  %o1 = fcmp oeq float %fg, 0.0
+  %o2 = fcmp oeq float %fb, 0.0
+  %o3 = fcmp oge float %r, 0xBFA99999A0000000 ; >= -0.05 (allows tiny out-of-gamut sRGB splat overshoot)
+  %o4 = fcmp oge float %g, 0xBFA99999A0000000
+  %o5 = fcmp oge float %b, 0xBFA99999A0000000
+  %oa = and i1 %o0, %o1
+  %ob = and i1 %o2, %o3
+  %oc = and i1 %o4, %o5
+  %oab = and i1 %oa, %ob
+  %oall = and i1 %oab, %oc
+  %oi = zext i1 %oall to i32
+  %ok1 = and i32 %ok_x, %oi
+  %sr1 = fadd float %sr_x, %r
+  %sg1 = fadd float %sg_x, %g
+  %sb1 = fadd float %sb_x, %b
+  %x1_n = add i32 %x, 1
+  br label %xl
+yn:
+  %y1_n = add i32 %y, 1
+  br label %yl
+done:
+  store i32 %ok_y, ptr %out_all_finite, align 4
+  %dx = sub i32 %x1, %x0
+  %dy = sub i32 %y1, %y0
+  %cnt = mul i32 %dx, %dy
+  %cntf = sitofp i32 %cnt to float
+  %mr = fdiv float %sr_y, %cntf
+  %mg = fdiv float %sg_y, %cntf
+  %mb = fdiv float %sb_y, %cntf
+  %res = call %struct.Vec3f @pbrt_vec3_make(float %mr, float %mg, float %mb)
+  ret %struct.Vec3f %res
+}
+
+define internal i1 @rel_close(float %val, float %ref, float %tol) nounwind memory(none) {
+entry:
+  %d = fsub float %val, %ref
+  %ad = call float @llvm.fabs.f32(float %d)
+  %thr = fmul float %ref, %tol
+  %ok = fcmp olt float %ad, %thr
+  ret i1 %ok
+}
+
+; Render a scene file with integrator id (0=path,1=ao,2=simplepath,3=randomwalk,4=lightpath,5=bdpt,6=mlt,7=sppm)
+; Overrides spp, extra_int, extra_float, and returns region mean RGB + left/right wall color check.
+define internal %struct.Vec3f @run_scene_int(ptr %path, i32 %int_id, i32 %spp_ov, i32 %ei_ov, float %ef_ov, i32 %w, i32 %h, ptr %out_fin, ptr %out_left, ptr %out_right) nounwind {
+entry:
+  %rgb = call %struct.Vec3f @run_scene_seeded(ptr %path, i32 %int_id, i32 %spp_ov, i32 %ei_ov, float %ef_ov, i32 %w, i32 %h, ptr %out_fin, ptr %out_left, ptr %out_right, i32 -1)
+  ret %struct.Vec3f %rgb
+}
+
+define internal %struct.Vec3f @run_scene_seeded(ptr %path, i32 %int_id, i32 %spp_ov, i32 %ei_ov, float %ef_ov, i32 %w, i32 %h, ptr %out_fin, ptr %out_left, ptr %out_right, i32 %seed_ov) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %img = alloca %struct.PbrtImage, align 8
+  %fin_l = alloca i32, align 4
+  %fin_r = alloca i32, align 4
+
+  call void @pbrt_scene_init(ptr %sc)
+  %p_ok = call i32 @pbrt_parse_scene_file(ptr %path, ptr %sc)
+  %sp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 32
+  %scene_seed = load i32, ptr %sp, align 4
+  %use_seed = icmp sge i32 %seed_ov, 0
+  %seed = select i1 %use_seed, i32 %seed_ov, i32 %scene_seed
+  store i32 %seed, ptr %sp, align 4
+  %has_spp = icmp sgt i32 %spp_ov, 0
+  br i1 %has_spp, label %set_spp, label %set_ex
+set_spp:
+  %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  store i32 %spp_ov, ptr %spp_p, align 4
+  br label %set_ex
+set_ex:
+  %ei_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
+  %ef_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 35
+  store i32 %ei_ov, ptr %ei_p, align 4
+  store float %ef_ov, ptr %ef_p, align 4
+  %f_ok = call i32 @pbrt_scene_finalize(ptr %sc)
+
+  switch i32 %int_id, label %r_path [
+    i32 0, label %r_path
+    i32 1, label %r_ao
+    i32 2, label %r_sp
+    i32 3, label %r_rw
+    i32 4, label %r_lp
+    i32 5, label %r_bd
+    i32 6, label %r_mlt
+    i32 7, label %r_sppm
+    i32 8, label %r_wf
+  ]
+r_path:
+  %t0 = call float @pbrt_render_path_film(ptr %sc)
+  br label %extract
+r_ao:
+  %t1 = call float @pbrt_render_ao_film(ptr %sc)
+  br label %extract
+r_sp:
+  %t2 = call float @pbrt_render_simplepath_film(ptr %sc)
+  br label %extract
+r_rw:
+  %t3 = call float @pbrt_render_randomwalk_film(ptr %sc)
+  br label %extract
+r_lp:
+  %t4 = call float @pbrt_render_lightpath_film(ptr %sc)
+  br label %extract
+r_bd:
+  %t5 = call float @pbrt_render_bdpt_film(ptr %sc)
+  br label %extract
+r_mlt:
+  %t6 = call float @pbrt_render_mlt_film(ptr %sc)
+  br label %extract
+r_sppm:
+  %t7 = call float @pbrt_render_sppm_film(ptr %sc)
+  br label %extract
+r_wf:
+  call void @pbrt_render_wavefront_film(ptr %sc)
+  br label %extract
+
+extract:
+  %flm = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %iok = call i32 @pbrt_film_to_image(ptr %flm, float 1.0, ptr %img)
+  %mean = call %struct.Vec3f @img_region_mean(ptr %img, i32 0, i32 0, i32 %w, i32 %h, ptr %out_fin)
+
+  %want_lr = icmp ne ptr %out_left, null
+  br i1 %want_lr, label %do_lr, label %cleanup
+do_lr:
+  ; Left strip [1, 4) x [5, 11) (world +X = green wall in left-handed LookAt)
+  ; Right strip [12, 15) x [5, 11) (world -X = red wall in left-handed LookAt)
+  %ml = call %struct.Vec3f @img_region_mean(ptr %img, i32 1, i32 5, i32 4, i32 11, ptr %fin_l)
+  %mr = call %struct.Vec3f @img_region_mean(ptr %img, i32 12, i32 5, i32 15, i32 11, ptr %fin_r)
+  store %struct.Vec3f %ml, ptr %out_left, align 4
+  store %struct.Vec3f %mr, ptr %out_right, align 4
+  br label %cleanup
+
+cleanup:
+  call void @lml_img_free(ptr %img)
+  call void @pbrt_scene_free(ptr %sc)
+  ret %struct.Vec3f %mean
+}
+
+; ============================================================================
+; Test 1: Camera We/PDF_We/SampleWi, Light SampleLe/PDF_Le, MLTSampler Unit
+; ============================================================================
+
+define internal void @test_p7_unit() nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 16
+  %cam = alloca %struct.PbrtCamera, align 16
+  %film = alloca %struct.PbrtFilm, align 8
+  %pr_out = alloca %struct.Vec2f, align 4
+  %pdf_pos = alloca float, align 4
+  %pdf_dir = alloca float, align 4
+  %cws = alloca %struct.BDPTCameraWiSample, align 8
+  %lt = alloca %struct.PbrtLight, align 16
+  %les = alloca %struct.LightLeSample, align 16
+  %ms = alloca %struct.MLTSampler, align 8
+  %mats = alloca [5 x %struct.PbrtMaterial], align 16
+
+  call void @p7_begin(ptr @n_p7_1)
+  call void @pbrt_colorspace_init_builtins()
+
+  ; Camera at (0,0,3) looking at (0,0,0), fov 60, 100x100
+  %pos = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 3.0)
+  %look = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %up = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
+  call void @pbrt_xform_look_at(%struct.Vec3f %pos, %struct.Vec3f %look, %struct.Vec3f %up, ptr %xf)
+  ; Note: world_from_cam is inverse of cam_from_world! pbrt_xform_look_at stores m=cam_from_world, mInv=world_from_cam
+  %xf_w = alloca %struct.Transform, align 16
+  %m_src = getelementptr %struct.Transform, ptr %xf, i64 0, i32 0
+  %mi_src = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  %m_dst = getelementptr %struct.Transform, ptr %xf_w, i64 0, i32 0
+  %mi_dst = getelementptr %struct.Transform, ptr %xf_w, i64 0, i32 1
+  %m_val = load %struct.SquareMatrix4, ptr %m_src, align 16
+  %mi_val = load %struct.SquareMatrix4, ptr %mi_src, align 16
+  store %struct.SquareMatrix4 %mi_val, ptr %m_dst, align 16
+  store %struct.SquareMatrix4 %m_val, ptr %mi_dst, align 16
+
+  %film_init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 0, i32 100, i32 100, float 0x7FF0000000000000, ptr null)
+  %film_ok = icmp ne i32 %film_init, 0
+  call void @p7_chk(i1 %film_ok)
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf_w, float 60.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+
+  ; GenerateRay at (32.5, 67.25) -> We should project back to (32.5, 67.25)!
+  %pf0 = insertvalue %struct.Vec2f undef, float 32.5, 0
+  %pf = insertvalue %struct.Vec2f %pf0, float 67.25, 1
+  %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f zeroinitializer, float 0.0)
+  %ro = extractvalue %struct.Ray %ray, 0
+  %rd = extractvalue %struct.Ray %ray, 1
+  %we = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %pr_out)
+  %pr = load %struct.Vec2f, ptr %pr_out, align 4
+  %rx = extractvalue %struct.Vec2f %pr, 0
+  %ry = extractvalue %struct.Vec2f %pr, 1
+  %dx = fsub float %rx, 32.5
+  %dy = fsub float %ry, 67.25
+  %adx = call float @llvm.fabs.f32(float %dx)
+  %ady = call float @llvm.fabs.f32(float %dy)
+  %c1 = fcmp ogt float %we, 0.0
+  %c2 = fcmp olt float %adx, 0x3F50624DE0000000 ; 1e-3
+  %c3 = fcmp olt float %ady, 0x3F50624DE0000000
+  call void @p7_chk(i1 %c1)
+  call void @p7_chk(i1 %c2)
+  call void @p7_chk(i1 %c3)
+
+  call void @pbrt_bdpt_camera_pdf_we(ptr %cam, ptr %film, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %pdf_pos, ptr %pdf_dir)
+  %pp_c = load float, ptr %pdf_pos, align 4
+  %pd_c = load float, ptr %pdf_dir, align 4
+  %c4 = fcmp oeq float %pp_c, 1.0
+  %c5 = fcmp ogt float %pd_c, 0.0
+  call void @p7_chk(i1 %c4)
+  call void @p7_chk(i1 %c5)
+
+  ; SampleWi on point along ray (t = 2.5) -> must hit same raster pixel!
+  %step = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float 2.5)
+  %pt_in = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %step)
+  %ok_sw = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %pt_in, %struct.Vec2f zeroinitializer, ptr %cws)
+  %c6 = icmp eq i32 %ok_sw, 1
+  call void @p7_chk(i1 %c6)
+  %sw_pr_p = getelementptr %struct.BDPTCameraWiSample, ptr %cws, i64 0, i32 3
+  %sw_pr = load %struct.Vec2f, ptr %sw_pr_p, align 4
+  %sx = extractvalue %struct.Vec2f %sw_pr, 0
+  %sy = extractvalue %struct.Vec2f %sw_pr, 1
+  %dsx = fsub float %sx, 32.5
+  %dsy = fsub float %sy, 67.25
+  %adsx = call float @llvm.fabs.f32(float %dsx)
+  %adsy = call float @llvm.fabs.f32(float %dsy)
+  %c7 = fcmp olt float %adsx, 0x3F50624DE0000000
+  %c8 = fcmp olt float %adsy, 0x3F50624DE0000000
+  call void @p7_chk(i1 %c7)
+  call void @p7_chk(i1 %c8)
+
+  ; Point behind camera -> SampleWi must fail (return 0)
+  %pt_beh = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 6.0)
+  %ok_beh = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %pt_beh, %struct.Vec2f zeroinitializer, ptr %cws)
+  call void @pbrt_film_free(ptr %film)
+  %c9 = icmp eq i32 %ok_beh, 0
+  call void @p7_chk(i1 %c9)
+
+  ; Light SampleLe + PDF_Le for PointLight
+  %lsz_p = getelementptr %struct.PbrtLight, ptr null, i64 1
+  %lsz = ptrtoint ptr %lsz_p to i64
+  call void @llvm.memset.p0.i64(ptr %lt, i8 0, i64 %lsz, i1 false)
+  %lf0 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 0
+  %lf2 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 2
+  %lf3 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 3
+  %lf4 = getelementptr %struct.PbrtLight, ptr %lt, i64 0, i32 4
+  store i32 0, ptr %lf0, align 4
+  %w1 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
+  store %struct.Vec3f %w1, ptr %lf2, align 4
+  store float 1.0, ptr %lf3, align 4
+  store %struct.Vec3f %up, ptr %lf4, align 4
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lams = extractvalue %struct.SampledWavelengths %swl, 0
+  %u0 = insertvalue %struct.Vec2f undef, float 0.25, 0
+  %u = insertvalue %struct.Vec2f %u0, float 0.75, 1
+  %ok_le = call i32 @pbrt_light_sample_le(ptr %lt, ptr null, %struct.Vec2f %u, %struct.Vec2f %u, float 0.5, <4 x float> %lams, ptr %les)
+  %c10 = icmp eq i32 %ok_le, 1
+  call void @p7_chk(i1 %c10)
+  %le_L = load <4 x float>, ptr %les, align 16
+  %avg_le = call float @pbrt_spec_avg(<4 x float> %le_L)
+  %c11 = fcmp ogt float %avg_le, 0.0
+  call void @p7_chk(i1 %c11)
+  %le_pd_p = getelementptr %struct.LightLeSample, ptr %les, i64 0, i32 5
+  %le_pd = load float, ptr %le_pd_p, align 4
+  call void @pbrt_light_pdf_le(ptr %lt, %struct.Vec3f %up, %struct.Vec3f zeroinitializer, %struct.Vec3f %up, i32 0, ptr %pdf_pos, ptr %pdf_dir)
+  %pd_l = load float, ptr %pdf_dir, align 4
+  %dpl = fsub float %le_pd, %pd_l
+  %adpl = call float @llvm.fabs.f32(float %dpl)
+  %c12 = fcmp olt float %adpl, 0x3EE4F8B580000000 ; 1e-5
+  call void @p7_chk(i1 %c12)
+
+  ; MLTSampler: StartIteration, small/large step, Reject exact rollback!
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 0.0, i32 3)
+  call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 0)
+  %v0_a = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
+  %v0_b = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
+  %b0 = fcmp oge float %v0_a, 0.0
+  %b1 = fcmp olt float %v0_a, 1.0
+  call void @p7_chk(i1 %b0)
+  call void @p7_chk(i1 %b1)
+
+  ; Small-step proposal -> reject -> next proposal must mutate from ORIGINAL v0_a
+  call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
+  call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 0)
+  %v1_a = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
+  %b2 = fcmp oge float %v1_a, 0.0
+  %b3 = fcmp olt float %v1_a, 1.0
+  call void @p7_chk(i1 %b2)
+  call void @p7_chk(i1 %b3)
+  call void @pbrt_mlt_sampler_reject(ptr %ms)
+  ; Check internal restored value in X[0] == v0_a
+  %xp = getelementptr %struct.MLTSampler, ptr %ms, i64 0, i32 4
+  %xarr = load ptr, ptr %xp, align 8
+  %x0_rest = load float, ptr %xarr, align 4
+  %c13 = fcmp oeq float %x0_rest, %v0_a
+  call void @p7_chk(i1 %c13)
+  call void @pbrt_mlt_sampler_free(ptr %ms)
+
+  ; pbrt_mat_is_delta unit checks: remap=0 smooth conductor, eta=1.0 rough dielectric, Mix(smooth, diffuse), Mix(smooth, thin)
+  %msz_p = getelementptr [5 x %struct.PbrtMaterial], ptr null, i64 1
+  %msz = ptrtoint ptr %msz_p to i64
+  call void @llvm.memset.p0.i64(ptr %mats, i8 0, i64 %msz, i1 false)
+  ; mat[0] = Diffuse (kind=0)
+  ; mat[1] = Conductor(ru=0.0005, remap=0) -> delta=1
+  %m1 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 1
+  %m1_k = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 0
+  %m1_ru = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 7
+  store i32 1, ptr %m1_k, align 4
+  store float 0x3F40624DE0000000, ptr %m1_ru, align 4 ; 0.0005
+  ; mat[2] = Dielectric(ru=0.3, eta=1.0, remap=0) -> delta=1
+  %m2 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 2
+  %m2_k = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 0
+  %m2_ru = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 7
+  %m2_e = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 9
+  store i32 2, ptr %m2_k, align 4
+  store float 0x3FD3333340000000, ptr %m2_ru, align 4 ; 0.3
+  store float 1.0, ptr %m2_e, align 4
+  ; mat[3] = Mix(mat[1], mat[0]) -> delta=0
+  %m3 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 3
+  %m3_k = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 0
+  %m3_a = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 1
+  %m3_b = getelementptr %struct.PbrtMaterial, ptr %m3, i64 0, i32 2
+  store i32 9, ptr %m3_k, align 4
+  store i32 1, ptr %m3_a, align 4
+  store i32 0, ptr %m3_b, align 4
+  ; mat[4] = Mix(mat[1], mat[2]) -> delta=1
+  %m4 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 4
+  %m4_k = getelementptr %struct.PbrtMaterial, ptr %m4, i64 0, i32 0
+  %m4_a = getelementptr %struct.PbrtMaterial, ptr %m4, i64 0, i32 1
+  %m4_b = getelementptr %struct.PbrtMaterial, ptr %m4, i64 0, i32 2
+  store i32 9, ptr %m4_k, align 4
+  store i32 1, ptr %m4_a, align 4
+  store i32 2, ptr %m4_b, align 4
+
+  %dm1 = call i32 @pbrt_mat_is_delta(ptr %mats, i32 1)
+  %dm2 = call i32 @pbrt_mat_is_delta(ptr %mats, i32 2)
+  %dm3 = call i32 @pbrt_mat_is_delta(ptr %mats, i32 3)
+  %dm4 = call i32 @pbrt_mat_is_delta(ptr %mats, i32 4)
+  %cm1 = icmp eq i32 %dm1, 1
+  %cm2 = icmp eq i32 %dm2, 1
+  %cm3 = icmp eq i32 %dm3, 0
+  %cm4 = icmp eq i32 %dm4, 1
+  call void @p7_chk(i1 %cm1)
+  call void @p7_chk(i1 %cm2)
+  call void @p7_chk(i1 %cm3)
+  call void @p7_chk(i1 %cm4)
+
+  call void @p7_end()
+  ret void
+}
+
+; Exercise both directions of camera sampling at the same raster location.
+define internal void @check_camera_support(ptr %cam, ptr %film, float %x, float %y, i1 %expected) nounwind {
+entry:
+  %pos = alloca float, align 4
+  %dir = alloca float, align 4
+  %sample = alloca %struct.BDPTCameraWiSample, align 8
+  %p0 = insertvalue %struct.Vec2f poison, float %x, 0
+  %p = insertvalue %struct.Vec2f %p0, float %y, 1
+  %r = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %p, %struct.Vec2f zeroinitializer, float 0.0)
+  %o = extractvalue %struct.Ray %r, 0
+  %d = extractvalue %struct.Ray %r, 1
+  %w = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f %o, %struct.Vec3f %d, ptr null)
+  call void @pbrt_bdpt_camera_pdf_we(ptr %cam, ptr %film, %struct.Vec3f %o, %struct.Vec3f %d, ptr %pos, ptr %dir)
+  %pp = load float, ptr %pos, align 4
+  %pd = load float, ptr %dir, align 4
+  %ref = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %o, %struct.Vec3f %d)
+  %valid = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %ref, %struct.Vec2f zeroinitializer, ptr %sample)
+  %want = zext i1 %expected to i32
+  %sw_ok = icmp eq i32 %valid, %want
+  %pos_expected = uitofp i1 %expected to float
+  %pp_ok = fcmp oeq float %pp, %pos_expected
+  %w_pos = fcmp ogt float %w, 0.0
+  %w_zero = fcmp oeq float %w, 0.0
+  %w_ok = select i1 %expected, i1 %w_pos, i1 %w_zero
+  %pd_pos = fcmp ogt float %pd, 0.0
+  %pd_zero = fcmp oeq float %pd, 0.0
+  %pd_ok = select i1 %expected, i1 %pd_pos, i1 %pd_zero
+  call void @p7_chk(i1 %sw_ok)
+  call void @p7_chk(i1 %pp_ok)
+  call void @p7_chk(i1 %w_ok)
+  call void @p7_chk(i1 %pd_ok)
+  ret void
+}
+
+declare i1 @pbrt_alias_build(ptr, ptr, i32, double, ptr)
+declare i32 @pbrt_alias_sample(ptr, ptr, i32, float, ptr)
+
+; MLTSampler in v4: seed=1, sequence=42, sigma=.01, three streams.
+; The two columns are consecutive values from one stream. Small steps
+; involve a logarithm; allow two ULPs, but require exact uniform samples.
+define internal void @p7_mlt_pair(ptr %ms, i32 %stream, i32 %a, i32 %b, i32 %tol) nounwind {
+entry:
+  call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 %stream)
+  %x = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
+  %y = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
+  %i = bitcast float %x to i32
+  %j = bitcast float %y to i32
+  %ia = sub i32 %i, %a
+  %jb = sub i32 %j, %b
+  %dx = add i32 %ia, %tol
+  %dy = add i32 %jb, %tol
+  %range = shl i32 %tol, 1
+  %okx = icmp ule i32 %dx, %range
+  %oky = icmp ule i32 %dy, %range
+  call void @p7_chk(i1 %okx)
+  call void @p7_chk(i1 %oky)
+  ret void
+}
+
+@n_p7_mlt = private unnamed_addr constant [40 x i8] c"phase7/mlt_streams_alias_and_parameters\00"
+@p_mlt_opts = private unnamed_addr constant [30 x i8] c"pbrt_ll_test_mlt_options.pbrt\00"
+@s_mlt_opts = private unnamed_addr constant [247 x i8] c"Integrator \22mlt\22 \22integer chains\22 7 \22integer bootstrapsamples\22 91 \22float largestepprobability\22 0.125 \22integer mutationsperpixel\22 17\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0ACamera \22perspective\22\0AWorldBegin\0ALightSource \22infinite\22\0A\00"
+@p7_alias_expected = private constant [24 x i8] [i8 5, i8 5, i8 5, i8 5, i8 1, i8 5, i8 5, i8 5, i8 2, i8 2, i8 2, i8 2, i8 3, i8 3, i8 3, i8 5, i8 5, i8 5, i8 5, i8 5, i8 2, i8 2, i8 2, i8 2]
+
+define internal void @test_p7_mlt_streams() nounwind {
+entry:
+  %ms = alloca %struct.MLTSampler, align 8
+  %sc = alloca %struct.PbrtScene, align 16
+  %weights = alloca [6 x float], align 4
+  %hdr_pmf = alloca [3 x float], align 4
+  %aliases = alloca [6 x i32], align 4
+  call void @p7_begin(ptr @n_p7_mlt)
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 0.0, i32 3)
+  call void @p7_mlt_pair(ptr %ms, i32 0, i32 1058559456, i32 1054483288, i32 0)
+  call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060408320, i32 1021087749, i32 0)
+  call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
+  call void @p7_mlt_pair(ptr %ms, i32 0, i32 1058580654, i32 1054544909, i32 2)
+  call void @pbrt_mlt_sampler_accept(ptr %ms)
+  call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
+  call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060660766, i32 1021580083, i32 2)
+  call void @pbrt_mlt_sampler_reject(ptr %ms)
+  call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
+  call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060235070, i32 1024388825, i32 2)
+  call void @pbrt_mlt_sampler_free(ptr %ms)
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 1.0, i32 3)
+  call void @p7_mlt_pair(ptr %ms, i32 0, i32 1058559456, i32 1054483288, i32 0)
+  call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060408320, i32 1021087749, i32 0)
+  call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
+  call void @p7_mlt_pair(ptr %ms, i32 0, i32 1057808025, i32 1058186889, i32 0)
+  call void @pbrt_mlt_sampler_accept(ptr %ms)
+  call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
+  call void @p7_mlt_pair(ptr %ms, i32 1, i32 1057398319, i32 1047410688, i32 0)
+  call void @pbrt_mlt_sampler_reject(ptr %ms)
+  call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
+  call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060896784, i32 1063199902, i32 0)
+  call void @pbrt_mlt_sampler_free(ptr %ms)
+
+  ; Jump to dimension 3*349526. A fresh sampler still consumes its first
+  ; PCG draw, even when the requested index is larger than one million.
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 1.0, i32 3)
+  %sample_ptr = getelementptr %struct.MLTSampler, ptr %ms, i64 0, i32 11
+  store i32 349526, ptr %sample_ptr, align 4
+  %deep = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
+  %deep_bits = bitcast float %deep to i32
+  %deep_ok = icmp eq i32 %deep_bits, 1058559456
+  call void @p7_chk(i1 %deep_ok)
+  call void @pbrt_mlt_sampler_free(ptr %ms)
+
+  ; CPU v4: 2^127 + 2^126 + 2^126 is finite as double but rounds to
+  ; Float infinity. PMF returns zero while each bin still selects itself.
+  store [3 x float] [float 0x47E0000000000000, float 0x47D0000000000000, float 0x47D0000000000000], ptr %weights, align 4
+  %hdr_ok = call i1 @pbrt_alias_build(ptr %weights, ptr %aliases, i32 3, double 0x47F0000000000000, ptr %hdr_pmf)
+  call void @p7_chk(i1 %hdr_ok)
+  br i1 %hdr_ok, label %check_hdr, label %normal_weights
+check_hdr:
+  %hdr_i = phi i32 [ 0, %entry ], [ %hdr_next, %check_hdr ]
+  %hdr_ptr = getelementptr float, ptr %hdr_pmf, i32 %hdr_i
+  %hdr_p = load float, ptr %hdr_ptr, align 4
+  %hdr_zero = fcmp oeq float %hdr_p, 0.0
+  call void @p7_chk(i1 %hdr_zero)
+  %hdr_f = uitofp i32 %hdr_i to float
+  %hdr_c = fadd float %hdr_f, 0.5
+  %hdr_u = fdiv float %hdr_c, 3.0
+  %hdr_sel = call i32 @pbrt_alias_sample(ptr %weights, ptr %aliases, i32 3, float %hdr_u, ptr null)
+  %hdr_same = icmp eq i32 %hdr_sel, %hdr_i
+  call void @p7_chk(i1 %hdr_same)
+  %hdr_next = add i32 %hdr_i, 1
+  %hdr_more = icmp ult i32 %hdr_next, 3
+  br i1 %hdr_more, label %check_hdr, label %normal_weights
+normal_weights:
+  ; Non-monotone v4 alias indices, including two zero-mass bins.
+  store [6 x float] [float 0.0, float 1.0, float 5.0, float 2.0, float 0.0, float 8.0], ptr %weights, align 4
+  %init = call i1 @pbrt_alias_build(ptr %weights, ptr %aliases, i32 6, double 16.0, ptr null)
+  call void @p7_chk(i1 %init)
+  br i1 %init, label %sample, label %parse
+sample:
+  %i = phi i32 [ 0, %normal_weights ], [ %next, %sample ]
+  %f = uitofp i32 %i to float
+  %mid = fadd float %f, 0.5
+  %u = fdiv float %mid, 24.0
+  %sel = call i32 @pbrt_alias_sample(ptr %weights, ptr %aliases, i32 6, float %u, ptr null)
+  %p = getelementptr [24 x i8], ptr @p7_alias_expected, i64 0, i32 %i
+  %b = load i8, ptr %p, align 1
+  %k = zext i8 %b to i32
+  %match = icmp eq i32 %sel, %k
+  call void @p7_chk(i1 %match)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 24
+  br i1 %more, label %sample, label %parse
+parse:
+  call void @pbrt_scene_init(ptr %sc)
+  %np = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
+  %lp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 44
+  %n0 = load i32, ptr %np, align 4
+  %l0 = load float, ptr %lp, align 4
+  %default_n = icmp eq i32 %n0, 1000
+  %default_l = fcmp oeq float %l0, 0x3FD3333340000000
+  call void @p7_chk(i1 %default_n)
+  call void @p7_chk(i1 %default_l)
+  %written = call i32 @pbrt_write_entire_file(ptr @p_mlt_opts, ptr @s_mlt_opts, i64 246)
+  %parsed = call i32 @pbrt_parse_scene_file(ptr @p_mlt_opts, ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @p_mlt_opts)
+  %ok = icmp ne i32 %parsed, 0
+  call void @p7_chk(i1 %ok)
+  %n = load i32, ptr %np, align 4
+  %l = load float, ptr %lp, align 4
+  %n_ok = icmp eq i32 %n, 7
+  %l_ok = fcmp oeq float %l, 0.125
+  call void @p7_chk(i1 %n_ok)
+  call void @p7_chk(i1 %l_ok)
+  call void @pbrt_scene_free(ptr %sc)
+  call void @p7_end()
+  ret void
+}
+
+define internal void @test_p7_camera_bounds() nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 16
+  %cam = alloca %struct.PbrtCamera, align 16
+  %film = alloca %struct.PbrtFilm, align 8
+  %filter = alloca %struct.PbrtFilter, align 4
+  call void @p7_begin(ptr @n_p7_bounds)
+  call void @pbrt_xform_identity(ptr %xf)
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 60.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  ; Gaussian radii (1.5, 2.5), crop [0,100) x [10,80): samples extend
+  ; beyond full resolution in x, but in y stop at the expanded crop.
+  store %struct.PbrtFilter {i32 2, float 1.5, float 2.5, float 0.5, float 0.0}, ptr %filter, align 4
+  %init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 10, i32 100, i32 80, float 0x7FF0000000000000, ptr %filter)
+  %ok = icmp ne i32 %init, 0
+  call void @p7_chk(i1 %ok)
+  call void @check_camera_support(ptr %cam, ptr %film, float -0.75, float 50.0, i1 true)
+  call void @check_camera_support(ptr %cam, ptr %film, float -1.25, float 50.0, i1 false)
+  call void @check_camera_support(ptr %cam, ptr %film, float 100.75, float 50.0, i1 true)
+  call void @check_camera_support(ptr %cam, ptr %film, float 101.25, float 50.0, i1 false)
+  call void @check_camera_support(ptr %cam, ptr %film, float 50.0, float 8.25, i1 true)
+  call void @check_camera_support(ptr %cam, ptr %film, float 50.0, float 7.75, i1 false)
+  call void @check_camera_support(ptr %cam, ptr %film, float 50.0, float 81.75, i1 true)
+  call void @check_camera_support(ptr %cam, ptr %film, float 50.0, float 82.25, i1 false)
+  ; v4 derives cosTotalWidth from raster (-radius.x, -radius.y), not
+  ; from an arbitrary epsilon or the cropped film. On this shifted screen
+  ; the right side of the raster falls outside the resulting cone.
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 60.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 1, float 0.0, float 3.0, float -1.0, float 1.0)
+  call void @check_camera_support(ptr %cam, ptr %film, float 34.0, float 50.0, i1 true)
+  call void @check_camera_support(ptr %cam, ptr %film, float 36.0, float 50.0, i1 false)
+  ; A wide symmetric screen can conversely have valid rays with cos < 1e-6.
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 90.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 1, float -4194304.0, float 4194304.0, float -1.0, float 1.0)
+  call void @check_camera_support(ptr %cam, ptr %film, float 75.0, float 50.0, i1 true)
+  call void @pbrt_film_free(ptr %film)
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 2: AOIntegrator — Unoccluded Plane (exact 1.0) & Open-Front Cornell Box
+; ============================================================================
+
+define internal void @test_p7_ao() nounwind {
+entry:
+  %fin1 = alloca i32, align 4
+  %fin2 = alloca i32, align 4
+  %fin3 = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_2)
+
+  %w1 = call i32 @pbrt_write_entire_file(ptr @p_ao_plane, ptr @s_ao_plane, i64 392)
+  %w2 = call i32 @pbrt_write_entire_file(ptr @p_cornell, ptr @s_cornell, i64 1438)
+  %okw = and i32 %w1, %w2
+  %bw = icmp ne i32 %okw, 0
+  call void @p7_chk(i1 %bw)
+
+  ; 1. Cosine-weighted AO on unoccluded plane -> exact (1.0, 1.0, 1.0)
+  %m_cos = call %struct.Vec3f @run_scene_int(ptr @p_ao_plane, i32 1, i32 16, i32 0, float 0.0, i32 8, i32 8, ptr %fin1, ptr null, ptr null)
+  %f1 = load i32, ptr %fin1, align 4
+  %cf1 = icmp eq i32 %f1, 1
+  call void @p7_chk(i1 %cf1)
+  %cr = extractvalue %struct.Vec3f %m_cos, 0
+  %cg = extractvalue %struct.Vec3f %m_cos, 1
+  %cb = extractvalue %struct.Vec3f %m_cos, 2
+  %dr = call i1 @rel_close(float %cr, float 1.0, float 0x3FA99999A0000000) ; 5%
+  %dg = call i1 @rel_close(float %cg, float 1.0, float 0x3FA99999A0000000)
+  %db = call i1 @rel_close(float %cb, float 1.0, float 0x3FA99999A0000000)
+  call void @p7_chk(i1 %dr)
+  call void @p7_chk(i1 %dg)
+  call void @p7_chk(i1 %db)
+
+  ; 2. Uniform hemisphere AO (extra_int = 1, 64 spp) -> also converges to 1.0
+  %m_unif = call %struct.Vec3f @run_scene_int(ptr @p_ao_plane, i32 1, i32 64, i32 1, float 0.0, i32 8, i32 8, ptr %fin2, ptr null, ptr null)
+  %f2 = load i32, ptr %fin2, align 4
+  %cf2 = icmp eq i32 %f2, 1
+  call void @p7_chk(i1 %cf2)
+  %ug = extractvalue %struct.Vec3f %m_unif, 1
+  %dug = call i1 @rel_close(float %ug, float 1.0, float 0x3FB99999A0000000) ; 10%
+  call void @p7_chk(i1 %dug)
+
+  ; 3. AO inside open-front Cornell box -> occluded (< 0.65) and non-black (> 0.05)
+  %m_box = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 1, i32 16, i32 0, float 0.0, i32 16, i32 16, ptr %fin3, ptr null, ptr null)
+  %f3 = load i32, ptr %fin3, align 4
+  %cf3 = icmp eq i32 %f3, 1
+  call void @p7_chk(i1 %cf3)
+  %bg = extractvalue %struct.Vec3f %m_box, 1
+  %b_lo = fcmp ogt float %bg, 0x3FA99999A0000000 ; > 0.05
+  %b_hi = fcmp olt float %bg, 0x3FE6666660000000 ; < 0.7
+  call void @p7_chk(i1 %b_lo)
+  call void @p7_chk(i1 %b_hi)
+
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 3: Cornell Box Parity — SimplePath, RandomWalk, LightPath vs Path
+; ============================================================================
+
+define internal void @test_p7_cornell_basic() nounwind {
+entry:
+  %fin_p = alloca i32, align 4
+  %fin_s = alloca i32, align 4
+  %fin_r = alloca i32, align 4
+  %fin_l = alloca i32, align 4
+  %lp_p = alloca %struct.Vec3f, align 4
+  %rp_p = alloca %struct.Vec3f, align 4
+  %lp_s = alloca %struct.Vec3f, align 4
+  %rp_s = alloca %struct.Vec3f, align 4
+  %lp_r = alloca %struct.Vec3f, align 4
+  %rp_r = alloca %struct.Vec3f, align 4
+  %lp_l = alloca %struct.Vec3f, align 4
+  %rp_l = alloca %struct.Vec3f, align 4
+
+  call void @p7_begin(ptr @n_p7_3)
+
+  ; Reference: PathIntegrator (64 spp)
+  %m_path = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 0, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin_p, ptr %lp_p, ptr %rp_p)
+  %pr = extractvalue %struct.Vec3f %m_path, 0
+  %pg = extractvalue %struct.Vec3f %m_path, 1
+  %pb = extractvalue %struct.Vec3f %m_path, 2
+  %p_pos = fcmp ogt float %pg, 0x3FB99999A0000000 ; > 0.1
+  call void @p7_chk(i1 %p_pos)
+
+  ; SimplePath (64 spp)
+  %m_sp = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 2, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin_s, ptr %lp_s, ptr %rp_s)
+  %fs = load i32, ptr %fin_s, align 4
+  %cfs = icmp eq i32 %fs, 1
+  call void @p7_chk(i1 %cfs)
+  %sr = extractvalue %struct.Vec3f %m_sp, 0
+  %sg = extractvalue %struct.Vec3f %m_sp, 1
+  %sb = extractvalue %struct.Vec3f %m_sp, 2
+  %sp_r = call i1 @rel_close(float %sr, float %pr, float 0x3FC3333340000000) ; 15%
+  %sp_g = call i1 @rel_close(float %sg, float %pg, float 0x3FC3333340000000)
+  %sp_b = call i1 @rel_close(float %sb, float %pb, float 0x3FC3333340000000)
+  call void @p7_chk(i1 %sp_r)
+  call void @p7_chk(i1 %sp_g)
+  call void @p7_chk(i1 %sp_b)
+
+  ; RandomWalk (128 spp)
+  %m_rw = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 3, i32 128, i32 0, float 0.0, i32 16, i32 16, ptr %fin_r, ptr %lp_r, ptr %rp_r)
+  %fr = load i32, ptr %fin_r, align 4
+  %cfr = icmp eq i32 %fr, 1
+  call void @p7_chk(i1 %cfr)
+  %rr = extractvalue %struct.Vec3f %m_rw, 0
+  %rg = extractvalue %struct.Vec3f %m_rw, 1
+  %rb = extractvalue %struct.Vec3f %m_rw, 2
+  %rw_r = call i1 @rel_close(float %rr, float %pr, float 0x3FC99999A0000000) ; 20%
+  %rw_g = call i1 @rel_close(float %rg, float %pg, float 0x3FC99999A0000000)
+  %rw_b = call i1 @rel_close(float %rb, float %pb, float 0x3FC99999A0000000)
+  call void @p7_chk(i1 %rw_r)
+  call void @p7_chk(i1 %rw_g)
+  call void @p7_chk(i1 %rw_b)
+
+  ; LightPath (64 spp) + verify red/green wall color separation!
+  %m_lp = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 4, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin_l, ptr %lp_l, ptr %rp_l)
+  %fl = load i32, ptr %fin_l, align 4
+  %cfl = icmp eq i32 %fl, 1
+  call void @p7_chk(i1 %cfl)
+  %lr = extractvalue %struct.Vec3f %m_lp, 0
+  %lg = extractvalue %struct.Vec3f %m_lp, 1
+  %lb = extractvalue %struct.Vec3f %m_lp, 2
+  %lp_ok_r = call i1 @rel_close(float %lr, float %pr, float 0x3FC3333340000000) ; 15%
+  %lp_ok_g = call i1 @rel_close(float %lg, float %pg, float 0x3FC3333340000000)
+  %lp_ok_b = call i1 @rel_close(float %lb, float %pb, float 0x3FC3333340000000)
+  call void @p7_chk(i1 %lp_ok_r)
+  call void @p7_chk(i1 %lp_ok_g)
+  call void @p7_chk(i1 %lp_ok_b)
+
+  ; Check color bleeding on left (green) and right (red) walls for LightPath
+  %lwall = load %struct.Vec3f, ptr %lp_l, align 4
+  %rwall = load %struct.Vec3f, ptr %rp_l, align 4
+  %lw_r = extractvalue %struct.Vec3f %lwall, 0
+  %lw_g = extractvalue %struct.Vec3f %lwall, 1
+  %rw_r2 = extractvalue %struct.Vec3f %rwall, 0
+  %rw_g2 = extractvalue %struct.Vec3f %rwall, 1
+  %l_is_green = fcmp ogt float %lw_g, %lw_r
+  %r_is_red = fcmp ogt float %rw_r2, %rw_g2
+  call void @p7_chk(i1 %l_is_green)
+  call void @p7_chk(i1 %r_is_red)
+
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 4: Cornell Box Parity — BDPT, MLT, SPPM vs PathIntegrator
+; ============================================================================
+
+define internal void @test_p7_cornell_advanced() nounwind {
+entry:
+  %fin_p = alloca i32, align 4
+  %fin_b = alloca i32, align 4
+  %fin_m = alloca i32, align 4
+  %fin_s = alloca i32, align 4
+  %lp_b = alloca %struct.Vec3f, align 4
+  %rp_b = alloca %struct.Vec3f, align 4
+  %lp_m = alloca %struct.Vec3f, align 4
+  %rp_m = alloca %struct.Vec3f, align 4
+  %lp_s = alloca %struct.Vec3f, align 4
+  %rp_s = alloca %struct.Vec3f, align 4
+
+  call void @p7_begin(ptr @n_p7_4)
+
+  ; Reference: PathIntegrator (64 spp)
+  %m_path = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 0, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin_p, ptr null, ptr null)
+  %pr = extractvalue %struct.Vec3f %m_path, 0
+  %pg = extractvalue %struct.Vec3f %m_path, 1
+  %pb = extractvalue %struct.Vec3f %m_path, 2
+
+  ; BDPT (32 spp) — tight 10% parity with PathIntegrator + color bleeding
+  %m_bd = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 5, i32 32, i32 0, float 0.0, i32 16, i32 16, ptr %fin_b, ptr %lp_b, ptr %rp_b)
+  %fb = load i32, ptr %fin_b, align 4
+  %cfb = icmp eq i32 %fb, 1
+  call void @p7_chk(i1 %cfb)
+  %br = extractvalue %struct.Vec3f %m_bd, 0
+  %bg = extractvalue %struct.Vec3f %m_bd, 1
+  %bb = extractvalue %struct.Vec3f %m_bd, 2
+  %bd_r = call i1 @rel_close(float %br, float %pr, float 0x3FB99999A0000000) ; 10%
+  %bd_g = call i1 @rel_close(float %bg, float %pg, float 0x3FB99999A0000000)
+  %bd_b = call i1 @rel_close(float %bb, float %pb, float 0x3FB99999A0000000)
+  call void @p7_chk(i1 %bd_r)
+  call void @p7_chk(i1 %bd_g)
+  call void @p7_chk(i1 %bd_b)
+  %lbv = load %struct.Vec3f, ptr %lp_b, align 4
+  %rbv = load %struct.Vec3f, ptr %rp_b, align 4
+  %lb_ok = fcmp ogt float 0.0, -1.0
+  %lbr = extractvalue %struct.Vec3f %lbv, 0
+  %lbg = extractvalue %struct.Vec3f %lbv, 1
+  %rbr = extractvalue %struct.Vec3f %rbv, 0
+  %rbg = extractvalue %struct.Vec3f %rbv, 1
+  %bd_grn = fcmp ogt float %lbg, %lbr
+  %bd_red = fcmp ogt float %rbr, %rbg
+  call void @p7_chk(i1 %bd_grn)
+  call void @p7_chk(i1 %bd_red)
+
+  ; MLT (128 mutations/pixel) — 15% parity + color bleeding
+  %m_mlt = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 6, i32 128, i32 0, float 0.0, i32 16, i32 16, ptr %fin_m, ptr %lp_m, ptr %rp_m)
+  %fm = load i32, ptr %fin_m, align 4
+  %cfm = icmp eq i32 %fm, 1
+  call void @p7_chk(i1 %cfm)
+  %mr = extractvalue %struct.Vec3f %m_mlt, 0
+  %mg = extractvalue %struct.Vec3f %m_mlt, 1
+  %mb = extractvalue %struct.Vec3f %m_mlt, 2
+  %ml_r = call i1 @rel_close(float %mr, float %pr, float 0x3FC3333340000000) ; 15%
+  %ml_g = call i1 @rel_close(float %mg, float %pg, float 0x3FC3333340000000)
+  %ml_b = call i1 @rel_close(float %mb, float %pb, float 0x3FC3333340000000)
+  call void @p7_chk(i1 %ml_r)
+  call void @p7_chk(i1 %ml_g)
+  call void @p7_chk(i1 %ml_b)
+  %lmv = load %struct.Vec3f, ptr %lp_m, align 4
+  %rmv = load %struct.Vec3f, ptr %rp_m, align 4
+  %lmr = extractvalue %struct.Vec3f %lmv, 0
+  %lmg = extractvalue %struct.Vec3f %lmv, 1
+  %rmr = extractvalue %struct.Vec3f %rmv, 0
+  %rmg = extractvalue %struct.Vec3f %rmv, 1
+  %ml_grn = fcmp ogt float %lmg, %lmr
+  %ml_red = fcmp ogt float %rmr, %rmg
+  call void @p7_chk(i1 %ml_grn)
+  call void @p7_chk(i1 %ml_red)
+
+  ; SPPM (16 iterations, 8192 photons/iter, auto radius) — 12% parity + color bleeding
+  %m_sppm = call %struct.Vec3f @run_scene_int(ptr @p_cornell, i32 7, i32 16, i32 8192, float 0.0, i32 16, i32 16, ptr %fin_s, ptr %lp_s, ptr %rp_s)
+  %fs = load i32, ptr %fin_s, align 4
+  %cfs = icmp eq i32 %fs, 1
+  call void @p7_chk(i1 %cfs)
+  %sr = extractvalue %struct.Vec3f %m_sppm, 0
+  %sg = extractvalue %struct.Vec3f %m_sppm, 1
+  %sb = extractvalue %struct.Vec3f %m_sppm, 2
+  %sp_r = call i1 @rel_close(float %sr, float %pr, float 0x3FBEB851E0000000) ; 12%
+  %sp_g = call i1 @rel_close(float %sg, float %pg, float 0x3FBEB851E0000000)
+  %sp_b = call i1 @rel_close(float %sb, float %pb, float 0x3FBEB851E0000000)
+  call void @p7_chk(i1 %sp_r)
+  call void @p7_chk(i1 %sp_g)
+  call void @p7_chk(i1 %sp_b)
+  %lsv = load %struct.Vec3f, ptr %lp_s, align 4
+  %rsv = load %struct.Vec3f, ptr %rp_s, align 4
+  %lsr = extractvalue %struct.Vec3f %lsv, 0
+  %lsg = extractvalue %struct.Vec3f %lsv, 1
+  %rsr = extractvalue %struct.Vec3f %rsv, 0
+  %rsg = extractvalue %struct.Vec3f %rsv, 1
+  %sp_grn = fcmp ogt float %lsg, %lsr
+  %sp_red = fcmp ogt float %rsr, %rsg
+  call void @p7_chk(i1 %sp_grn)
+  call void @p7_chk(i1 %sp_red)
+
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 5: Specular Glass-Sphere Caustic — LightPath, BDPT, MLT, SPPM vs Path
+; ============================================================================
+
+define internal float @caustic_center_luma(ptr %path, i32 %int_id, i32 %spp_ov, i32 %ei_ov, float %ef_ov, ptr %out_fin) nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %img = alloca %struct.PbrtImage, align 8
+  %fin_c = alloca i32, align 4
+  call void @pbrt_scene_init(ptr %sc)
+  %p_ok = call i32 @pbrt_parse_scene_file(ptr %path, ptr %sc)
+  %spp_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %ei_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
+  %ef_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 35
+  store i32 %spp_ov, ptr %spp_p, align 4
+  store i32 %ei_ov, ptr %ei_p, align 4
+  store float %ef_ov, ptr %ef_p, align 4
+  %f_ok = call i32 @pbrt_scene_finalize(ptr %sc)
+
+  switch i32 %int_id, label %r_path [
+    i32 0, label %r_path
+    i32 4, label %r_lp
+    i32 5, label %r_bd
+    i32 6, label %r_mlt
+    i32 7, label %r_sppm
+  ]
+r_path:
+  %t0 = call float @pbrt_render_path_film(ptr %sc)
+  br label %meas
+r_lp:
+  %t4 = call float @pbrt_render_lightpath_film(ptr %sc)
+  br label %meas
+r_bd:
+  %t5 = call float @pbrt_render_bdpt_film(ptr %sc)
+  br label %meas
+r_mlt:
+  %t6 = call float @pbrt_render_mlt_film(ptr %sc)
+  br label %meas
+r_sppm:
+  %t7 = call float @pbrt_render_sppm_film(ptr %sc)
+  br label %meas
+
+meas:
+  %flm = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %iok = call i32 @pbrt_film_to_image(ptr %flm, float 1.0, ptr %img)
+  ; Verify whole image finite
+  %m_all = call %struct.Vec3f @img_region_mean(ptr %img, i32 0, i32 0, i32 16, i32 16, ptr %out_fin)
+  ; Measure actual shadow + caustic focus patch [6, 10) x [7, 10) directly beneath glass sphere
+  %m_cen = call %struct.Vec3f @img_region_mean(ptr %img, i32 6, i32 7, i32 10, i32 10, ptr %fin_c)
+  %cg = extractvalue %struct.Vec3f %m_cen, 1
+  call void @lml_img_free(ptr %img)
+  call void @pbrt_scene_free(ptr %sc)
+  ret float %cg
+}
+
+define internal void @test_p7_caustic() nounwind {
+entry:
+  %f0 = alloca i32, align 4
+  %f4 = alloca i32, align 4
+  %f5 = alloca i32, align 4
+  %f6 = alloca i32, align 4
+  %f7 = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_5)
+
+  %w = call i32 @pbrt_write_entire_file(ptr @p_caustic, ptr @s_caustic, i64 639)
+  %bw = icmp ne i32 %w, 0
+  call void @p7_chk(i1 %bw)
+
+  ; PathIntegrator cannot trace point-light -> delta glass -> diffuse caustic (dark shadow)!
+  %c_path = call float @caustic_center_luma(ptr @p_caustic, i32 0, i32 64, i32 0, float 0.0, ptr %f0)
+  ; LightPath, BDPT, MLT, SPPM all capture the focused caustic under the glass sphere!
+  %c_lp = call float @caustic_center_luma(ptr @p_caustic, i32 4, i32 128, i32 0, float 0.0, ptr %f4)
+  %c_bd = call float @caustic_center_luma(ptr @p_caustic, i32 5, i32 128, i32 0, float 0.0, ptr %f5)
+  %c_mlt = call float @caustic_center_luma(ptr @p_caustic, i32 6, i32 128, i32 0, float 0.0, ptr %f6)
+  %c_sppm = call float @caustic_center_luma(ptr @p_caustic, i32 7, i32 32, i32 16384, float 0x3FB47AE140000000, ptr %f7) ; r=0.08
+
+  %ok0 = load i32, ptr %f0, align 4
+  %ok4 = load i32, ptr %f4, align 4
+  %ok5 = load i32, ptr %f5, align 4
+  %ok6 = load i32, ptr %f6, align 4
+  %ok7 = load i32, ptr %f7, align 4
+  %a0 = icmp eq i32 %ok0, 1
+  %a4 = icmp eq i32 %ok4, 1
+  %a5 = icmp eq i32 %ok5, 1
+  %a6 = icmp eq i32 %ok6, 1
+  %a7 = icmp eq i32 %ok7, 1
+  call void @p7_chk(i1 %a0)
+  call void @p7_chk(i1 %a4)
+  call void @p7_chk(i1 %a5)
+  call void @p7_chk(i1 %a6)
+  call void @p7_chk(i1 %a7)
+
+  ; PathIntegrator sees dark shadow (< 0.15), while all 4 caustic integrators see bright caustic (> 0.8)!
+  %p_dark = fcmp olt float %c_path, 0x3FC3333340000000 ; < 0.15
+  %g4 = fcmp ogt float %c_lp, 0x3FE99999A0000000 ; > 0.8
+  %g5 = fcmp ogt float %c_bd, 0x3FE99999A0000000
+  %g6 = fcmp ogt float %c_mlt, 0x3FE99999A0000000
+  %g7 = fcmp ogt float %c_sppm, 0x3FE99999A0000000
+  call void @p7_chk(i1 %p_dark)
+  call void @p7_chk(i1 %g4)
+  call void @p7_chk(i1 %g5)
+  call void @p7_chk(i1 %g6)
+  call void @p7_chk(i1 %g7)
+
+  ; Cross-integrator quantitative caustic energy parity vs BDPT
+  %eq_lp = call i1 @rel_close(float %c_lp, float %c_bd, float 0x3FC99999A0000000) ; 20%
+  %eq_sp = call i1 @rel_close(float %c_sppm, float %c_bd, float 0.25) ; 25%
+  %eq_ml = call i1 @rel_close(float %c_mlt, float %c_bd, float 0x3FD6666660000000) ; 35%
+  call void @p7_chk(i1 %eq_lp)
+  call void @p7_chk(i1 %eq_sp)
+  call void @p7_chk(i1 %eq_ml)
+
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 6: Edge Cases — Empty Scene (0 geometry, 0 lights) & Infinite Sky Parity
+;         + Verify top-level @pbrt_render_* file-writing entrypoints
+; ============================================================================
+
+define internal void @test_p7_edges() nounwind {
+entry:
+  %fin = alloca i32, align 4
+  %sc = alloca %struct.PbrtScene, align 16
+  %img0 = alloca %struct.PbrtImage, align 8
+  call void @p7_begin(ptr @n_p7_6)
+
+  %w1 = call i32 @pbrt_write_entire_file(ptr @p_empty, ptr @s_empty, i64 219)
+  %w2 = call i32 @pbrt_write_entire_file(ptr @p_infsky, ptr @s_infsky, i64 465)
+  %okw = and i32 %w1, %w2
+  %bw = icmp ne i32 %okw, 0
+  call void @p7_chk(i1 %bw)
+
+  ; 1. Empty scene across ALL 7 integrators: must succeed with exact 0.0 and finite!
+  br label %emp_loop
+emp_loop:
+  %iid = phi i32 [ 1, %entry ], [ %iid1, %emp_step ]
+  %edone = icmp sgt i32 %iid, 7
+  br i1 %edone, label %inf_test, label %emp_step
+emp_step:
+  %me = call %struct.Vec3f @run_scene_int(ptr @p_empty, i32 %iid, i32 4, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %fe = load i32, ptr %fin, align 4
+  %fe_ok = icmp eq i32 %fe, 1
+  %eg = extractvalue %struct.Vec3f %me, 1
+  %ez = fcmp oeq float %eg, 0.0
+  call void @p7_chk(i1 %fe_ok)
+  call void @p7_chk(i1 %ez)
+  %iid1 = add i32 %iid, 1
+  br label %emp_loop
+
+inf_test:
+  ; 2. Infinite sky + diffuse floor: Path, SimplePath, RandomWalk, BDPT, MLT, SPPM agree!
+  %m_p = call %struct.Vec3f @run_scene_int(ptr @p_infsky, i32 0, i32 32, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %pg = extractvalue %struct.Vec3f %m_p, 1
+  %p_ok = fcmp ogt float %pg, 0.5
+  call void @p7_chk(i1 %p_ok)
+
+  %m_sp = call %struct.Vec3f @run_scene_int(ptr @p_infsky, i32 2, i32 32, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %m_rw = call %struct.Vec3f @run_scene_int(ptr @p_infsky, i32 3, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %m_bd = call %struct.Vec3f @run_scene_int(ptr @p_infsky, i32 5, i32 32, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %m_ml = call %struct.Vec3f @run_scene_int(ptr @p_infsky, i32 6, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %m_pm = call %struct.Vec3f @run_scene_int(ptr @p_infsky, i32 7, i32 16, i32 4096, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+
+  %spg = extractvalue %struct.Vec3f %m_sp, 1
+  %rwg = extractvalue %struct.Vec3f %m_rw, 1
+  %bdg = extractvalue %struct.Vec3f %m_bd, 1
+  %mlg = extractvalue %struct.Vec3f %m_ml, 1
+  %pmg = extractvalue %struct.Vec3f %m_pm, 1
+
+  %ok_sp = call i1 @rel_close(float %spg, float %pg, float 0x3FB99999A0000000) ; 10%
+  %ok_rw = call i1 @rel_close(float %rwg, float %pg, float 0x3FC3333340000000) ; 15%
+  %ok_bd = call i1 @rel_close(float %bdg, float %pg, float 0x3FB99999A0000000) ; 10%
+  %ok_ml = call i1 @rel_close(float %mlg, float %pg, float 0x3FC3333340000000) ; 15%
+  %ok_pm = call i1 @rel_close(float %pmg, float %pg, float 0x3FB99999A0000000) ; 10%
+  call void @p7_chk(i1 %ok_sp)
+  call void @p7_chk(i1 %ok_rw)
+  call void @p7_chk(i1 %ok_bd)
+  call void @p7_chk(i1 %ok_ml)
+  call void @p7_chk(i1 %ok_pm)
+
+  ; 3. Degenerate maxdepth = 0 edge case across SimplePath..SPPM on Cornell box
+  br label %d0_loop
+d0_loop:
+  %d0i = phi i32 [ 2, %inf_test ], [ %d0i1, %d0_next ]
+  %d0d = icmp sgt i32 %d0i, 7
+  br i1 %d0d, label %w_loop, label %d0_step
+d0_step:
+  call void @pbrt_scene_init(ptr %sc)
+  %p0 = call i32 @pbrt_parse_scene_file(ptr @p_cornell, ptr %sc)
+  %spp0_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 3
+  %md0_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 5
+  store i32 4, ptr %spp0_p, align 4
+  store i32 0, ptr %md0_p, align 4
+  %f0_ok = call i32 @pbrt_scene_finalize(ptr %sc)
+  switch i32 %d0i, label %d0_2 [
+    i32 2, label %d0_2
+    i32 3, label %d0_3
+    i32 4, label %d0_4
+    i32 5, label %d0_5
+    i32 6, label %d0_6
+    i32 7, label %d0_7
+  ]
+d0_2: %dt2 = call float @pbrt_render_simplepath_film(ptr %sc)
+  br label %d0_chk
+d0_3: %dt3 = call float @pbrt_render_randomwalk_film(ptr %sc)
+  br label %d0_chk
+d0_4: %dt4 = call float @pbrt_render_lightpath_film(ptr %sc)
+  br label %d0_chk
+d0_5: %dt5 = call float @pbrt_render_bdpt_film(ptr %sc)
+  br label %d0_chk
+d0_6: %dt6 = call float @pbrt_render_mlt_film(ptr %sc)
+  br label %d0_chk
+d0_7: %dt7 = call float @pbrt_render_sppm_film(ptr %sc)
+  br label %d0_chk
+d0_chk:
+  %flm0 = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 1
+  %iok0 = call i32 @pbrt_film_to_image(ptr %flm0, float 1.0, ptr %img0)
+  %m0 = call %struct.Vec3f @img_region_mean(ptr %img0, i32 0, i32 0, i32 16, i32 16, ptr %fin)
+  %fin0 = load i32, ptr %fin, align 4
+  %fin0_ok = icmp eq i32 %fin0, 1
+  call void @p7_chk(i1 %fin0_ok)
+  call void @lml_img_free(ptr %img0)
+  call void @pbrt_scene_free(ptr %sc)
+  br label %d0_next
+d0_next:
+  %d0i1 = add i32 %d0i, 1
+  br label %d0_loop
+
+  ; 4. Exercise all 7 top-level @pbrt_render_* file-write entrypoints on tiny empty scene
+w_loop:
+  %wi = phi i32 [ 0, %d0_loop ], [ %wi1, %w_next ]
+  %wd = icmp sge i32 %wi, 7
+  br i1 %wd, label %done, label %w_step
+w_step:
+  call void @pbrt_scene_init(ptr %sc)
+  %pe2 = call i32 @pbrt_parse_scene_file(ptr @p_empty, ptr %sc)
+  %fe2 = call i32 @pbrt_scene_finalize(ptr %sc)
+  switch i32 %wi, label %w0 [
+    i32 0, label %w0
+    i32 1, label %w1_c
+    i32 2, label %w2_c
+    i32 3, label %w3_c
+    i32 4, label %w4_c
+    i32 5, label %w5_c
+    i32 6, label %w6_c
+  ]
+w0:
+  %r0 = call i32 @pbrt_render_ao(ptr %sc, ptr @p_out_pfm)
+  br label %w_chk
+w1_c:
+  %r1 = call i32 @pbrt_render_simplepath(ptr %sc, ptr @p_out_pfm)
+  br label %w_chk
+w2_c:
+  %r2 = call i32 @pbrt_render_randomwalk(ptr %sc, ptr @p_out_pfm)
+  br label %w_chk
+w3_c:
+  %r3 = call i32 @pbrt_render_lightpath(ptr %sc, ptr @p_out_pfm)
+  br label %w_chk
+w4_c:
+  %r4 = call i32 @pbrt_render_bdpt(ptr %sc, ptr @p_out_pfm)
+  br label %w_chk
+w5_c:
+  %r5 = call i32 @pbrt_render_mlt(ptr %sc, ptr @p_out_pfm)
+  br label %w_chk
+w6_c:
+  %r6 = call i32 @pbrt_render_sppm(ptr %sc, ptr @p_out_pfm)
+  br label %w_chk
+w_chk:
+  %rc = phi i32 [ %r0, %w0 ], [ %r1, %w1_c ], [ %r2, %w2_c ], [ %r3, %w3_c ], [ %r4, %w4_c ], [ %r5, %w5_c ], [ %r6, %w6_c ]
+  %rok = icmp ne i32 %rc, 0
+  call void @p7_chk(i1 %rok)
+  call void @pbrt_scene_free(ptr %sc)
+  br label %w_next
+w_next:
+  %wi1 = add i32 %wi, 1
+  br label %w_loop
+
+done:
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 7: CropWindow MIS, SpotLight & DistantLight Parity (LightPath/BDPT/MLT/SPPM)
+; ============================================================================
+
+define internal void @test_p7_crop_spot_dist() nounwind {
+entry:
+  %fin = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_7)
+
+  %w1 = call i32 @pbrt_write_entire_file(ptr @p_crop, ptr @s_crop, i64 523)
+  %w2 = call i32 @pbrt_write_entire_file(ptr @p_spot, ptr @s_spot, i64 562)
+  %w3 = call i32 @pbrt_write_entire_file(ptr @p_dist, ptr @s_dist, i64 519)
+  %w12 = and i32 %w1, %w2
+  %w123 = and i32 %w12, %w3
+  %bw = icmp ne i32 %w123, 0
+  call void @p7_chk(i1 %bw)
+
+  ; 1. CropWindow [0.25 0.75 0.25 0.75] (8x8 output): LightPath, BDPT, MLT, SPPM match Path within 10%!
+  %cp = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 0, i32 64, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %cl = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 4, i32 64, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %cb = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 5, i32 64, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %cm = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 6, i32 128, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %cs = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 7, i32 16, i32 4096, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %cpg = extractvalue %struct.Vec3f %cp, 1
+  %clg = extractvalue %struct.Vec3f %cl, 1
+  %cbg = extractvalue %struct.Vec3f %cb, 1
+  %cmg = extractvalue %struct.Vec3f %cm, 1
+  %csg = extractvalue %struct.Vec3f %cs, 1
+  %oc_l = call i1 @rel_close(float %clg, float %cpg, float 0x3FB99999A0000000) ; 10%
+  %oc_b = call i1 @rel_close(float %cbg, float %cpg, float 0x3FB99999A0000000)
+  %oc_m = call i1 @rel_close(float %cmg, float %cpg, float 0x3FB99999A0000000)
+  %oc_s = call i1 @rel_close(float %csg, float %cpg, float 0x3FB99999A0000000)
+  call void @p7_chk(i1 %oc_l)
+  call void @p7_chk(i1 %oc_b)
+  call void @p7_chk(i1 %oc_m)
+  call void @p7_chk(i1 %oc_s)
+
+  ; 2. SpotLight parity (12x12): LightPath, BDPT, MLT, SPPM match Path within 10%
+  %sp = call %struct.Vec3f @run_scene_int(ptr @p_spot, i32 0, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %sl = call %struct.Vec3f @run_scene_int(ptr @p_spot, i32 4, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %sb = call %struct.Vec3f @run_scene_int(ptr @p_spot, i32 5, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %sm = call %struct.Vec3f @run_scene_int(ptr @p_spot, i32 6, i32 128, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %ss = call %struct.Vec3f @run_scene_int(ptr @p_spot, i32 7, i32 16, i32 4096, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %spg = extractvalue %struct.Vec3f %sp, 1
+  %slg = extractvalue %struct.Vec3f %sl, 1
+  %sbg = extractvalue %struct.Vec3f %sb, 1
+  %smg = extractvalue %struct.Vec3f %sm, 1
+  %ssg = extractvalue %struct.Vec3f %ss, 1
+  %os_l = call i1 @rel_close(float %slg, float %spg, float 0x3FB99999A0000000)
+  %os_b = call i1 @rel_close(float %sbg, float %spg, float 0x3FB99999A0000000)
+  ; v4 MLT, spot, 128 mutations/pixel, seed 0: mean G = 0.151798.
+  ; The expanded SampleBounds mutation count makes tiny filtered frames
+  ; differ from Path even in v4. Compare the same estimator (5%).
+  %os_m = call i1 @rel_close(float %smg, float 0x3FC36E1DE0000000, float 0x3FA99999A0000000)
+  %os_s = call i1 @rel_close(float %ssg, float %spg, float 0x3FB99999A0000000)
+  call void @p7_chk(i1 %os_l)
+  call void @p7_chk(i1 %os_b)
+  call void @p7_chk(i1 %os_m)
+  call void @p7_chk(i1 %os_s)
+
+  ; 3. DistantLight parity (12x12): LightPath, BDPT, MLT, SPPM match Path within 10%
+  %dp = call %struct.Vec3f @run_scene_int(ptr @p_dist, i32 0, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %dl = call %struct.Vec3f @run_scene_int(ptr @p_dist, i32 4, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %db = call %struct.Vec3f @run_scene_int(ptr @p_dist, i32 5, i32 64, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %dm = call %struct.Vec3f @run_scene_int(ptr @p_dist, i32 6, i32 128, i32 0, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %ds = call %struct.Vec3f @run_scene_int(ptr @p_dist, i32 7, i32 16, i32 4096, float 0.0, i32 12, i32 12, ptr %fin, ptr null, ptr null)
+  %dpg = extractvalue %struct.Vec3f %dp, 1
+  %dlg = extractvalue %struct.Vec3f %dl, 1
+  %dbg = extractvalue %struct.Vec3f %db, 1
+  %dmg = extractvalue %struct.Vec3f %dm, 1
+  %dsg = extractvalue %struct.Vec3f %ds, 1
+  %od_l = call i1 @rel_close(float %dlg, float %dpg, float 0x3FB99999A0000000)
+  %od_b = call i1 @rel_close(float %dbg, float %dpg, float 0x3FB99999A0000000)
+  ; v4 MLT, distant, 128 mutations/pixel, seed 0: mean G = 0.447037.
+  ; The expanded SampleBounds mutation count makes tiny filtered frames
+  ; differ from Path even in v4. Compare the same estimator (5%).
+  %od_m = call i1 @rel_close(float %dmg, float 0x3FDC9C4120000000, float 0x3FA99999A0000000)
+  %od_s = call i1 @rel_close(float %dsg, float %dpg, float 0x3FB99999A0000000)
+  call void @p7_chk(i1 %od_l)
+  call void @p7_chk(i1 %od_b)
+  call void @p7_chk(i1 %od_m)
+  call void @p7_chk(i1 %od_s)
+
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 8: Mix Importance eta^2, Interface Blocker, Mitchell Filter, SPPM 4-Iter
+; ============================================================================
+
+define internal void @test_p7_mix_iface_mitchell() nounwind {
+entry:
+  %fin = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_8)
+
+  %w1 = call i32 @pbrt_write_entire_file(ptr @p_mixd, ptr @s_mixd, i64 979)
+  %w2 = call i32 @pbrt_write_entire_file(ptr @p_iface, ptr @s_iface, i64 646)
+  %w3 = call i32 @pbrt_write_entire_file(ptr @p_mitch, ptr @s_mitch, i64 1366)
+  %w12 = and i32 %w1, %w2
+  %w123 = and i32 %w12, %w3
+  %bw = icmp ne i32 %w123, 0
+  call void @p7_chk(i1 %bw)
+
+  ; 1. Mix(diffuse, rough dielectric) single slab: catches 2.25x Importance-mode eta^2 bug!
+  %mp = call %struct.Vec3f @run_scene_int(ptr @p_mixd, i32 0, i32 128, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  ; LightPath has rare large camera splats through the rough dielectric.
+  ; Retain seed 0 and the 12% bound, but test the mean of four PCG streams.
+  br label %lp_seeds
+lp_seeds:
+  %seed = phi i32 [ 0, %entry ], [ %sn, %lp_seeds ]
+  %total = phi float [ 0.0, %entry ], [ %sum, %lp_seeds ]
+  %ml = call %struct.Vec3f @run_scene_seeded(ptr @p_mixd, i32 4, i32 1024, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null, i32 %seed)
+  %lp_fin = load i32, ptr %fin, align 4
+  %lp_ok = icmp ne i32 %lp_fin, 0
+  call void @p7_chk(i1 %lp_ok)
+  %g = extractvalue %struct.Vec3f %ml, 1
+  %sum = fadd float %total, %g
+  %sn = add i32 %seed, 1
+  %more_seeds = icmp ult i32 %sn, 4
+  br i1 %more_seeds, label %lp_seeds, label %lp_mean
+lp_mean:
+  %mlg = fmul float %sum, 0.25
+  %mb = call %struct.Vec3f @run_scene_int(ptr @p_mixd, i32 5, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %mm = call %struct.Vec3f @run_scene_int(ptr @p_mixd, i32 6, i32 128, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %ms = call %struct.Vec3f @run_scene_int(ptr @p_mixd, i32 7, i32 16, i32 4096, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %mpg = extractvalue %struct.Vec3f %mp, 1
+  %mbg = extractvalue %struct.Vec3f %mb, 1
+  %mmg = extractvalue %struct.Vec3f %mm, 1
+  %msg = extractvalue %struct.Vec3f %ms, 1
+  %om_l = call i1 @rel_close(float %mlg, float %mpg, float 0x3FBEB851E0000000) ; 12%
+  %om_b = call i1 @rel_close(float %mbg, float %mpg, float 0x3FB99999A0000000) ; 10%
+  %om_m = call i1 @rel_close(float %mmg, float %mpg, float 0x3FC3333340000000) ; 15%
+  %om_s = call i1 @rel_close(float %msg, float %mpg, float 0x3FB99999A0000000) ; 10%
+  call void @p7_chk(i1 %om_l)
+  call void @p7_chk(i1 %om_b)
+  call void @p7_chk(i1 %om_m)
+  call void @p7_chk(i1 %om_s)
+
+  ; 2. v4 IntersectP blocks surface connections; BDPT and MLT instead use Tr.
+  %ia = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 1, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %iag = extractvalue %struct.Vec3f %ia, 1
+  %ia_ok = call i1 @rel_close(float %iag, float 0x3FC44553C0000000, float 0x3F747AE140000000) ; AO: partial occlusion
+  call void @p7_chk(i1 %ia_ok)
+
+  %isp = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 2, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %ilp = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 4, i32 64, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %ibd = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 5, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %iml = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 6, i32 64, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %ism = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 7, i32 16, i32 4096, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %ispg = extractvalue %struct.Vec3f %isp, 1
+  %ilpg = extractvalue %struct.Vec3f %ilp, 1
+  %ibdg = extractvalue %struct.Vec3f %ibd, 1
+  %imlg = extractvalue %struct.Vec3f %iml, 1
+  %ismg = extractvalue %struct.Vec3f %ism, 1
+  %oi_p = fcmp oeq float %ispg, 0.0
+  %oi_l = fcmp oeq float %ilpg, 0.0
+  %oi_b = call i1 @rel_close(float %ibdg, float 0x3FCAD055E0000000, float 0x3F747AE140000000)
+  %oi_m = call i1 @rel_close(float %imlg, float %ibdg, float 0x3FC3333340000000)
+  %oi_s = fcmp oeq float %ismg, 0.0
+  call void @p7_chk(i1 %oi_p)
+  call void @p7_chk(i1 %oi_l)
+  call void @p7_chk(i1 %oi_b)
+  call void @p7_chk(i1 %oi_m)
+  call void @p7_chk(i1 %oi_s)
+
+  ; 3. Mitchell negative-lobe filter on Cornell Box: BDPT & SPPM match Path within 8%!
+  %fp = call %struct.Vec3f @run_scene_int(ptr @p_mitch, i32 0, i32 256, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %fb = call %struct.Vec3f @run_scene_int(ptr @p_mitch, i32 5, i32 128, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %fs = call %struct.Vec3f @run_scene_int(ptr @p_mitch, i32 7, i32 128, i32 4096, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %fpg = extractvalue %struct.Vec3f %fp, 1
+  %fbg = extractvalue %struct.Vec3f %fb, 1
+  %fsg = extractvalue %struct.Vec3f %fs, 1
+  %of_b = call i1 @rel_close(float %fbg, float %fpg, float 0x3FB47AE140000000) ; 8%
+  %of_s = call i1 @rel_close(float %fsg, float %fpg, float 0x3FB47AE140000000) ; 8%
+  call void @p7_chk(i1 %of_b)
+  call void @p7_chk(i1 %of_s)
+
+  ; 4. v4 and C# agree on (0.215017, 0.229777, 0.238447) after four
+  ; SPPM base-3 wavelength draws. The red mean is 6.8% below Path at 32 spp
+  ; even in v4; check the same estimator at 0.1%, then Path convergence below.
+  %s4s = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 7, i32 4, i32 4096, float 1.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %s4sr = extractvalue %struct.Vec3f %s4s, 0
+  %s4sg = extractvalue %struct.Vec3f %s4s, 1
+  %s4sb = extractvalue %struct.Vec3f %s4s, 2
+  %o4r = call i1 @rel_close(float %s4sr, float 0x3FCB85AD60000000, float 0x3F50624DE0000000)
+  %o4g = call i1 @rel_close(float %s4sg, float 0x3FCD695520000000, float 0x3F50624DE0000000)
+  %o4b = call i1 @rel_close(float %s4sb, float 0x3FCE856E60000000, float 0x3F50624DE0000000)
+  call void @p7_chk(i1 %o4r)
+  call void @p7_chk(i1 %o4g)
+  call void @p7_chk(i1 %o4b)
+
+  ; Keep the independent Path check for all three channels with enough passes.
+  %s4p = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 0, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %s64 = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 7, i32 64, i32 4096, float 1.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %s4pr = extractvalue %struct.Vec3f %s4p, 0
+  %s64r = extractvalue %struct.Vec3f %s64, 0
+  %o64r = call i1 @rel_close(float %s64r, float %s4pr, float 0x3FAEB851E0000000)
+  call void @p7_chk(i1 %o64r)
+  %s4pg = extractvalue %struct.Vec3f %s4p, 1
+  %s64g = extractvalue %struct.Vec3f %s64, 1
+  %o64g = call i1 @rel_close(float %s64g, float %s4pg, float 0x3FAEB851E0000000)
+  call void @p7_chk(i1 %o64g)
+  %s4pb = extractvalue %struct.Vec3f %s4p, 2
+  %s64b = extractvalue %struct.Vec3f %s64, 2
+  %o64b = call i1 @rel_close(float %s64b, float %s4pb, float 0x3FAEB851E0000000)
+  call void @p7_chk(i1 %o64b)
+
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Test 9: Phase 6 Lights (Projection, Goniometric, PortalImageInfinite) & DOF
+; ============================================================================
+
+define internal void @test_p7_phase6_lights_dof() nounwind {
+entry:
+  %img = alloca %struct.PbrtImage, align 8
+  %fin = alloca i32, align 4
+  %ml = alloca %struct.Vec3f, align 4
+  %mr = alloca %struct.Vec3f, align 4
+  call void @p7_begin(ptr @n_p7_9)
+
+  ; Write 2x2 RG map (left RED=(10,0.5,0.5), right GREEN=(0.5,10,0.5))
+  %ok_rg = call i32 @lml_img_init(ptr %img, i32 2, i32 2, i32 3, i32 2, i32 0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 0, float 10.0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 1, float 0.5)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 2, float 0.5)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 1, i32 0, float 10.0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 1, i32 1, float 0.5)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 1, i32 2, float 0.5)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 0, float 0.5)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 1, float 10.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 2, float 0.5)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 1, i32 0, float 0.5)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 1, i32 1, float 10.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 1, i32 2, float 0.5)
+  %w_rg = call i32 @pbrt_image_write(ptr @p_map_rg, ptr %img)
+  call void @lml_img_free(ptr %img)
+
+  ; Write 2x2 asymmetric goniometric map (x=0 -> 12.0, x=1 -> 1.0)
+  %ok_as = call i32 @lml_img_init(ptr %img, i32 2, i32 2, i32 3, i32 2, i32 0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 0, float 12.0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 1, float 12.0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 2, float 12.0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 1, i32 0, float 12.0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 1, i32 1, float 12.0)
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 1, i32 2, float 12.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 0, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 1, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 2, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 1, i32 0, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 1, i32 1, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 1, i32 2, float 1.0)
+  %w_as = call i32 @pbrt_image_write(ptr @p_map_as, ptr %img)
+  call void @lml_img_free(ptr %img)
+
+  %ws1 = call i32 @pbrt_write_entire_file(ptr @p_proj, ptr @s_proj, i64 592)
+  %ws2 = call i32 @pbrt_write_entire_file(ptr @p_gonio, ptr @s_gonio, i64 559)
+  %ws3 = call i32 @pbrt_write_entire_file(ptr @p_portal, ptr @s_portal, i64 569)
+  %ws4 = call i32 @pbrt_write_entire_file(ptr @p_dof, ptr @s_dof, i64 543)
+  %wa0 = and i32 %ok_rg, %w_rg
+  %wa1 = and i32 %ok_as, %w_as
+  %wa2 = and i32 %ws1, %ws2
+  %wa3 = and i32 %ws3, %ws4
+  %wa01 = and i32 %wa0, %wa1
+  %wa23 = and i32 %wa2, %wa3
+  %wall = and i32 %wa01, %wa23
+  %bwall = icmp ne i32 %wall, 0
+  call void @p7_chk(i1 %bwall)
+
+  ; 1. Projection light: LP/BDPT/MLT/SPPM match Path + spatial RED-left / GREEN-right check
+  %pp = call %struct.Vec3f @run_scene_int(ptr @p_proj, i32 0, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %pl = call %struct.Vec3f @run_scene_int(ptr @p_proj, i32 4, i32 128, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr %ml, ptr %mr)
+  %pb = call %struct.Vec3f @run_scene_int(ptr @p_proj, i32 5, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %pm = call %struct.Vec3f @run_scene_int(ptr @p_proj, i32 6, i32 128, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %ps = call %struct.Vec3f @run_scene_int(ptr @p_proj, i32 7, i32 16, i32 4096, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %ppg = extractvalue %struct.Vec3f %pp, 1
+  %plg = extractvalue %struct.Vec3f %pl, 1
+  %pbg = extractvalue %struct.Vec3f %pb, 1
+  %pmg = extractvalue %struct.Vec3f %pm, 1
+  %psg = extractvalue %struct.Vec3f %ps, 1
+  %op_l = call i1 @rel_close(float %plg, float %ppg, float 0x3FB99999A0000000)
+  %op_b = call i1 @rel_close(float %pbg, float %ppg, float 0x3FB99999A0000000)
+  ; v4 MLT, projection, 128 mutations/pixel, seed 0: mean G = 0.294512.
+  ; The expanded SampleBounds mutation count makes tiny filtered frames
+  ; differ from Path even in v4. Compare the same estimator (5%).
+  %op_m = call i1 @rel_close(float %pmg, float 0x3FD2D948E0000000, float 0x3FA99999A0000000)
+  %op_s = call i1 @rel_close(float %psg, float %ppg, float 0x3FB99999A0000000)
+  call void @p7_chk(i1 %op_l)
+  call void @p7_chk(i1 %op_b)
+  call void @p7_chk(i1 %op_m)
+  call void @p7_chk(i1 %op_s)
+  %pl_lv = load %struct.Vec3f, ptr %ml, align 4
+  %pl_rv = load %struct.Vec3f, ptr %mr, align 4
+  %pl_lr = extractvalue %struct.Vec3f %pl_lv, 0
+  %pl_lg = extractvalue %struct.Vec3f %pl_lv, 1
+  %pl_rr = extractvalue %struct.Vec3f %pl_rv, 0
+  %pl_rg = extractvalue %struct.Vec3f %pl_rv, 1
+  %pl_lg4 = fmul float %pl_lg, 4.0
+  %pl_rr4 = fmul float %pl_rr, 4.0
+  %ori_l = fcmp ogt float %pl_lr, %pl_lg4
+  %ori_r = fcmp ogt float %pl_rg, %pl_rr4
+  call void @p7_chk(i1 %ori_l)
+  call void @p7_chk(i1 %ori_r)
+
+  ; 2. Asymmetric Goniometric light: LP/BDPT/MLT/SPPM match Path + right > 3*left
+  %gp = call %struct.Vec3f @run_scene_int(ptr @p_gonio, i32 0, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %gl = call %struct.Vec3f @run_scene_int(ptr @p_gonio, i32 4, i32 256, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr %ml, ptr %mr)
+  %gb = call %struct.Vec3f @run_scene_int(ptr @p_gonio, i32 5, i32 64, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %gm = call %struct.Vec3f @run_scene_int(ptr @p_gonio, i32 6, i32 128, i32 0, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %gs = call %struct.Vec3f @run_scene_int(ptr @p_gonio, i32 7, i32 16, i32 4096, float 0.0, i32 16, i32 16, ptr %fin, ptr null, ptr null)
+  %gpg = extractvalue %struct.Vec3f %gp, 1
+  %glg = extractvalue %struct.Vec3f %gl, 1
+  %gbg = extractvalue %struct.Vec3f %gb, 1
+  %gmg = extractvalue %struct.Vec3f %gm, 1
+  %gsg = extractvalue %struct.Vec3f %gs, 1
+  %og_l = call i1 @rel_close(float %glg, float %gpg, float 0x3FBEB851E0000000)
+  %og_b = call i1 @rel_close(float %gbg, float %gpg, float 0x3FB99999A0000000)
+  %og_m = call i1 @rel_close(float %gmg, float %gpg, float 0x3FC3333340000000)
+  %og_s = call i1 @rel_close(float %gsg, float %gpg, float 0x3FB99999A0000000)
+  call void @p7_chk(i1 %og_l)
+  call void @p7_chk(i1 %og_b)
+  call void @p7_chk(i1 %og_m)
+  call void @p7_chk(i1 %og_s)
+  %gl_lv = load %struct.Vec3f, ptr %ml, align 4
+  %gl_rv = load %struct.Vec3f, ptr %mr, align 4
+  %gl_lg = extractvalue %struct.Vec3f %gl_lv, 1
+  %gl_rg = extractvalue %struct.Vec3f %gl_rv, 1
+  %gl_l3 = fmul float %gl_lg, 3.0
+  %g_ori = fcmp ogt float %gl_rg, %gl_l3
+  call void @p7_chk(i1 %g_ori)
+
+  ; 3. Compare the green channel with each corresponding v4 estimator.
+  ; At this 2x2 seam and sample budget v4 BDPT and MLT themselves exceed
+  ; Path by ~20%. A cross-estimator check incorrectly rewards a uniform sky.
+  ; Reference: v4 5345b61, seed 0, same scene and spp, FP32 EXR.
+  %tp = call %struct.Vec3f @run_scene_int(ptr @p_portal, i32 0, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %tb = call %struct.Vec3f @run_scene_int(ptr @p_portal, i32 5, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %tm = call %struct.Vec3f @run_scene_int(ptr @p_portal, i32 6, i32 128, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %ts = call %struct.Vec3f @run_scene_int(ptr @p_portal, i32 7, i32 16, i32 4096, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %tpg = extractvalue %struct.Vec3f %tp, 1
+  %tbg = extractvalue %struct.Vec3f %tb, 1
+  %tmg = extractvalue %struct.Vec3f %tm, 1
+  %tsg = extractvalue %struct.Vec3f %ts, 1
+  %tpr = extractvalue %struct.Vec3f %tp, 0
+  %seam = fcmp ogt float %tpg, %tpr
+  call void @p7_chk(i1 %seam)
+  %ot_p = call i1 @rel_close(float %tpg, float 1.220703125, float 0.0625)
+  call void @p7_chk(i1 %ot_p)
+  %ot_b = call i1 @rel_close(float %tbg, float 1.46875, float 0x3FB99999A0000000)
+  %ot_m = call i1 @rel_close(float %tmg, float 1.4931640625, float 0x3FC3333340000000)
+  %ot_s = call i1 @rel_close(float %tsg, float 1.279296875, float 0x3FBEB851E0000000)
+  call void @p7_chk(i1 %ot_b)
+  call void @p7_chk(i1 %ot_m)
+  call void @p7_chk(i1 %ot_s)
+
+  ; 4. Thin-lens DOF (lensradius=0.12): LP/BDPT/MLT/SPPM match Path within 10%
+  %dp = call %struct.Vec3f @run_scene_int(ptr @p_dof, i32 0, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %dl = call %struct.Vec3f @run_scene_int(ptr @p_dof, i32 4, i32 128, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %db = call %struct.Vec3f @run_scene_int(ptr @p_dof, i32 5, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %dm = call %struct.Vec3f @run_scene_int(ptr @p_dof, i32 6, i32 128, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %ds = call %struct.Vec3f @run_scene_int(ptr @p_dof, i32 7, i32 16, i32 4096, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %dpg = extractvalue %struct.Vec3f %dp, 1
+  %dlg = extractvalue %struct.Vec3f %dl, 1
+  %dbg = extractvalue %struct.Vec3f %db, 1
+  %dmg = extractvalue %struct.Vec3f %dm, 1
+  %dsg = extractvalue %struct.Vec3f %ds, 1
+  %od_l = call i1 @rel_close(float %dlg, float %dpg, float 0x3FB99999A0000000)
+  %od_b = call i1 @rel_close(float %dbg, float %dpg, float 0x3FB99999A0000000)
+  %od_m = call i1 @rel_close(float %dmg, float %dpg, float 0x3FC3333340000000)
+  %od_s = call i1 @rel_close(float %dsg, float %dpg, float 0x3FB99999A0000000)
+  call void @p7_chk(i1 %od_l)
+  call void @p7_chk(i1 %od_b)
+  call void @p7_chk(i1 %od_m)
+  call void @p7_chk(i1 %od_s)
+
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Regression 7 (D3-H3): Only Wavefront uses transmittance across this interface
+; ============================================================================
+
+define internal void @test_p7_reg_path_wf_iface() nounwind {
+entry:
+  %fin = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_10)
+  %w = call i32 @pbrt_write_entire_file(ptr @p_iface, ptr @s_iface, i64 646)
+  %w_ok = icmp ne i32 %w, 0
+  call void @p7_chk(i1 %w_ok)
+
+  %vp = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 0, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %fp = load i32, ptr %fin, align 4
+  %fp_ok = icmp ne i32 %fp, 0
+  call void @p7_chk(i1 %fp_ok)
+
+  %vw = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 8, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %fw = load i32, ptr %fin, align 4
+  %fw_ok = icmp ne i32 %fw, 0
+  call void @p7_chk(i1 %fw_ok)
+
+  %vs = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 2, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %vpg = extractvalue %struct.Vec3f %vp, 1
+  %vwg = extractvalue %struct.Vec3f %vw, 1
+  %vsg = extractvalue %struct.Vec3f %vs, 1
+  %fs = load i32, ptr %fin, align 4
+  %fs_ok = icmp ne i32 %fs, 0
+  %ok_p = fcmp oeq float %vpg, 0.0
+  %ok_s = fcmp oeq float %vsg, 0.0
+  %ok_w = call i1 @rel_close(float %vwg, float 0x3FCAC74FC0000000, float 0x3F747AE140000000)
+  call void @p7_chk(i1 %fs_ok)
+  call void @p7_chk(i1 %ok_p)
+  call void @p7_chk(i1 %ok_s)
+  call void @p7_chk(i1 %ok_w)
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Regression 8 (D3-H4): SimplePath sees emission after crossing an interface exactly once
+; ============================================================================
+
+define internal void @test_p7_reg_simplepath_iface() nounwind {
+entry:
+  %fin = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_11)
+  %w = call i32 @pbrt_write_entire_file(ptr @p_sp_iface, ptr @s_sp_iface, i64 840)
+  %w_ok = icmp ne i32 %w, 0
+  call void @p7_chk(i1 %w_ok)
+
+  %vp = call %struct.Vec3f @run_scene_int(ptr @p_sp_iface, i32 0, i32 64, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %fp = load i32, ptr %fin, align 4
+  %fp_ok = icmp ne i32 %fp, 0
+  call void @p7_chk(i1 %fp_ok)
+
+  %vs = call %struct.Vec3f @run_scene_int(ptr @p_sp_iface, i32 2, i32 64, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
+  %fs = load i32, ptr %fin, align 4
+  %fs_ok = icmp ne i32 %fs, 0
+  call void @p7_chk(i1 %fs_ok)
+
+  %vpg = extractvalue %struct.Vec3f %vp, 1
+  %vsg = extractvalue %struct.Vec3f %vs, 1
+  %ok_p = fcmp ogt float %vpg, 0.25
+  %ok_m = call i1 @rel_close(float %vsg, float %vpg, float 0x3FBEB851E0000000) ; within 12% (double-count was ~2x!)
+  call void @p7_chk(i1 %ok_p)
+  call void @p7_chk(i1 %ok_m)
+  call void @p7_end()
+  ret void
+}
+
+; ============================================================================
+; Regression 9 (D3-H6): Orthographic camera We/PDF_We/SampleWi + BDPT parity
+; ============================================================================
+
+define internal void @test_p7_reg_ortho_bdpt() nounwind {
+entry:
+  %xf = alloca %struct.Transform, align 16
+  %xf_w = alloca %struct.Transform, align 16
+  %cam = alloca %struct.PbrtCamera, align 16
+  %film = alloca %struct.PbrtFilm, align 8
+  %pr_out = alloca %struct.Vec2f, align 4
+  %pdf_pos = alloca float, align 4
+  %pdf_dir = alloca float, align 4
+  %cws = alloca %struct.BDPTCameraWiSample, align 8
+  %fin = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_12)
+
+  ; Part A: Unit test pinhole Orthographic camera with screenwindow [-2, 2] x [-2, 2] (A = 16 -> 1/A = 0.0625)
+  %pos = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 3.0)
+  %look = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
+  %up = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
+  call void @pbrt_xform_look_at(%struct.Vec3f %pos, %struct.Vec3f %look, %struct.Vec3f %up, ptr %xf)
+  %m_src = getelementptr %struct.Transform, ptr %xf, i64 0, i32 0
+  %mi_src = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
+  %m_dst = getelementptr %struct.Transform, ptr %xf_w, i64 0, i32 0
+  %mi_dst = getelementptr %struct.Transform, ptr %xf_w, i64 0, i32 1
+  %m_val = load %struct.SquareMatrix4, ptr %m_src, align 16
+  %mi_val = load %struct.SquareMatrix4, ptr %mi_src, align 16
+  store %struct.SquareMatrix4 %mi_val, ptr %m_dst, align 16
+  store %struct.SquareMatrix4 %m_val, ptr %mi_dst, align 16
+
+  %film_init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 0, i32 100, i32 100, float 0x7FF0000000000000, ptr null)
+  %film_ok = icmp ne i32 %film_init, 0
+  call void @p7_chk(i1 %film_ok)
+  call void @pbrt_camera_init(ptr %cam, i32 1, ptr %xf_w, float 0.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 1, float -2.0, float 2.0, float -2.0, float 2.0)
+
+  %pf0 = insertvalue %struct.Vec2f undef, float 25.0, 0
+  %pf = insertvalue %struct.Vec2f %pf0, float 75.0, 1
+  %ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f zeroinitializer, float 0.0)
+  %ro = extractvalue %struct.Ray %ray, 0
+  %rd = extractvalue %struct.Ray %ray, 1
+
+  %we = call float @pbrt_bdpt_camera_we(ptr %cam, ptr %film, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %pr_out)
+  %pr = load %struct.Vec2f, ptr %pr_out, align 4
+  %rx = extractvalue %struct.Vec2f %pr, 0
+  %ry = extractvalue %struct.Vec2f %pr, 1
+  %dwe = fsub float %we, 0.0625
+  %adwe = call float @llvm.fabs.f32(float %dwe)
+  %drx = fsub float %rx, 25.0
+  %adrx = call float @llvm.fabs.f32(float %drx)
+  %dry = fsub float %ry, 75.0
+  %adry = call float @llvm.fabs.f32(float %dry)
+  %ok_we = fcmp olt float %adwe, 0x3F50624DE0000000
+  %ok_rx = fcmp olt float %adrx, 0x3F50624DE0000000
+  %ok_ry = fcmp olt float %adry, 0x3F50624DE0000000
+  call void @p7_chk(i1 %ok_we)
+  call void @p7_chk(i1 %ok_rx)
+  call void @p7_chk(i1 %ok_ry)
+
+  call void @pbrt_bdpt_camera_pdf_we(ptr %cam, ptr %film, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %pdf_pos, ptr %pdf_dir)
+  %pp = load float, ptr %pdf_pos, align 4
+  %pd = load float, ptr %pdf_dir, align 4
+  %dpp = fsub float %pp, 0.0625
+  %adpp = call float @llvm.fabs.f32(float %dpp)
+  %ok_pp = fcmp olt float %adpp, 0x3F50624DE0000000
+  %ok_pd = fcmp oeq float %pd, 0.0
+  call void @p7_chk(i1 %ok_pp)
+  call void @p7_chk(i1 %ok_pd)
+
+  %step = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %rd, float 2.0)
+  %pt_in = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ro, %struct.Vec3f %step)
+  %ok_sw = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %pt_in, %struct.Vec2f zeroinitializer, ptr %cws)
+  %ok_sw1 = icmp eq i32 %ok_sw, 1
+  call void @p7_chk(i1 %ok_sw1)
+  %sw_wi_p = getelementptr %struct.BDPTCameraWiSample, ptr %cws, i64 0, i32 0
+  %sw_pd_p = getelementptr %struct.BDPTCameraWiSample, ptr %cws, i64 0, i32 2
+  %sw_pr_p = getelementptr %struct.BDPTCameraWiSample, ptr %cws, i64 0, i32 3
+  %sw_wi = load float, ptr %sw_wi_p, align 4
+  %sw_pd = load float, ptr %sw_pd_p, align 4
+  %sw_pr = load %struct.Vec2f, ptr %sw_pr_p, align 4
+  %sx = extractvalue %struct.Vec2f %sw_pr, 0
+  %sy = extractvalue %struct.Vec2f %sw_pr, 1
+  %dswi = fsub float %sw_wi, 0.0625
+  %adswi = call float @llvm.fabs.f32(float %dswi)
+  %dspd = fsub float %sw_pd, 1.0
+  %adspd = call float @llvm.fabs.f32(float %dspd)
+  %dsx = fsub float %sx, 25.0
+  %adsx = call float @llvm.fabs.f32(float %dsx)
+  %dsy = fsub float %sy, 75.0
+  %adsy = call float @llvm.fabs.f32(float %dsy)
+  %ok_swi = fcmp olt float %adswi, 0x3F50624DE0000000
+  %ok_spd = fcmp olt float %adspd, 0x3F50624DE0000000
+  %ok_sx = fcmp olt float %adsx, 0x3F50624DE0000000
+  %ok_sy = fcmp olt float %adsy, 0x3F50624DE0000000
+  call void @p7_chk(i1 %ok_swi)
+  call void @p7_chk(i1 %ok_spd)
+  call void @p7_chk(i1 %ok_sx)
+  call void @p7_chk(i1 %ok_sy)
+
+  ; Point behind camera -> must fail
+  %pt_beh = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 5.0)
+  %ok_beh = call i32 @pbrt_bdpt_camera_sample_wi(ptr %cam, ptr %film, %struct.Vec3f %pt_beh, %struct.Vec2f zeroinitializer, ptr %cws)
+  call void @pbrt_film_free(ptr %film)
+  %beh0 = icmp eq i32 %ok_beh, 0
+  call void @p7_chk(i1 %beh0)
+
+  ; Part B: E2E Orthographic Path vs BDPT parity (within 10%)
+  %w = call i32 @pbrt_write_entire_file(ptr @p_ortho, ptr @s_ortho, i64 520)
+  %w_ok = icmp ne i32 %w, 0
+  call void @p7_chk(i1 %w_ok)
+  %vp = call %struct.Vec3f @run_scene_int(ptr @p_ortho, i32 0, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %vb = call %struct.Vec3f @run_scene_int(ptr @p_ortho, i32 5, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
+  %fb = load i32, ptr %fin, align 4
+  %fb_ok = icmp ne i32 %fb, 0
+  call void @p7_chk(i1 %fb_ok)
+  %vpg = extractvalue %struct.Vec3f %vp, 1
+  %vbg = extractvalue %struct.Vec3f %vb, 1
+  %ok_op = fcmp ogt float %vpg, 0x3FB99999A0000000 ; > 0.1
+  %ok_ob = call i1 @rel_close(float %vbg, float %vpg, float 0x3FB99999A0000000) ; within 10%
+  call void @p7_chk(i1 %ok_op)
+  call void @p7_chk(i1 %ok_ob)
+  call void @p7_end()
+  ret void
+}
+
+@n_lp_mesh = private unnamed_addr constant [29 x i8] c"phase7/lightpath_mesh_stream\00"
+@p_lp_mesh = private unnamed_addr constant [31 x i8] c"tests/data/lightpath-mesh.pbrt\00"
+
+; v4 CPU, Sobol 8 spp, seed 0. An extra face dimension changes which
+; paths reach each strip, even if the overall mean eventually converges.
+define internal void @test_p7_lightpath_mesh() nounwind {
+entry:
+  %finite = alloca i32, align 4
+  %left = alloca %struct.Vec3f, align 4
+  %right = alloca %struct.Vec3f, align 4
+  call void @p7_begin(ptr @n_lp_mesh)
+  %img = call %struct.Vec3f @run_scene_seeded(ptr @p_lp_mesh, i32 4, i32 8, i32 0, float 0.0, i32 24, i32 16, ptr %finite, ptr %left, ptr %right, i32 0)
+  %fin = load i32, ptr %finite, align 4
+  %ok = icmp ne i32 %fin, 0
+  call void @p7_chk(i1 %ok)
+  %l = load %struct.Vec3f, ptr %left, align 4
+  %r = load %struct.Vec3f, ptr %right, align 4
+  %g = extractvalue %struct.Vec3f %img, 1
+  %gl = extractvalue %struct.Vec3f %l, 1
+  %gr = extractvalue %struct.Vec3f %r, 1
+  %overall = call i1 @rel_close(float %g, float 0x3FD4BEA000000000, float 0x3F50624DE0000000)
+  %lok = call i1 @rel_close(float %gl, float 0x3FCEA62660000000, float 0x3F50624DE0000000)
+  %rok = call i1 @rel_close(float %gr, float 0x3FD1FB1AA0000000, float 0x3F50624DE0000000)
+  call void @p7_chk(i1 %overall)
+  call void @p7_chk(i1 %lok)
+  call void @p7_chk(i1 %rok)
+  call void @p7_end()
+  ret void
+}
+
+define internal void @test_p7_sppm_iso_scaling() nounwind {
+entry:
+  %fin1 = alloca i32, align 4
+  %fin5 = alloca i32, align 4
+  call void @p7_begin(ptr @n_p7_sppm_iso)
+  %w1 = call i32 @pbrt_write_entire_file(ptr @p_sppm_iso100, ptr @s_sppm_iso100, i64 493)
+  %w5 = call i32 @pbrt_write_entire_file(ptr @p_sppm_iso500, ptr @s_sppm_iso500, i64 493)
+  %w15 = and i32 %w1, %w5
+  %w_ok = icmp ne i32 %w15, 0
+  call void @p7_chk(i1 %w_ok)
+  %c1 = call %struct.Vec3f @run_scene_int(ptr @p_sppm_iso100, i32 7, i32 4, i32 2048, float 1.0, i32 8, i32 8, ptr %fin1, ptr null, ptr null)
+  %c5 = call %struct.Vec3f @run_scene_int(ptr @p_sppm_iso500, i32 7, i32 4, i32 2048, float 1.0, i32 8, i32 8, ptr %fin5, ptr null, ptr null)
+  %f1 = load i32, ptr %fin1, align 4
+  %f5 = load i32, ptr %fin5, align 4
+  %f1_ok = icmp ne i32 %f1, 0
+  %f5_ok = icmp ne i32 %f5, 0
+  call void @p7_chk(i1 %f1_ok)
+  call void @p7_chk(i1 %f5_ok)
+  %r1 = extractvalue %struct.Vec3f %c1, 0
+  %g1 = extractvalue %struct.Vec3f %c1, 1
+  %b1 = extractvalue %struct.Vec3f %c1, 2
+  %r5 = extractvalue %struct.Vec3f %c5, 0
+  %g5 = extractvalue %struct.Vec3f %c5, 1
+  %b5 = extractvalue %struct.Vec3f %c5, 2
+  %pos = fcmp ogt float %g1, 0.0625
+  call void @p7_chk(i1 %pos)
+  %er = fmul float %r1, 5.0
+  %eg = fmul float %g1, 5.0
+  %eb = fmul float %b1, 5.0
+  %ok_r = call i1 @rel_close(float %r5, float %er, float 0x3F50624DE0000000)
+  %ok_g = call i1 @rel_close(float %g5, float %eg, float 0x3F50624DE0000000)
+  %ok_b = call i1 @rel_close(float %b5, float %eb, float 0x3F50624DE0000000)
+  call void @p7_chk(i1 %ok_r)
+  call void @p7_chk(i1 %ok_g)
+  call void @p7_chk(i1 %ok_b)
+  call void @p7_end()
+  ret void
+}
+
+define dso_local void @test_phase7_all() nounwind {
+entry:
+  call void @test_p7_unit()
+  call void @test_p7_camera_bounds()
+  call void @test_p7_mlt_streams()
+  call void @test_p7_ao()
+  call void @test_p7_cornell_basic()
+  call void @test_p7_cornell_advanced()
+  call void @test_p7_caustic()
+  call void @test_p7_edges()
+  call void @test_p7_crop_spot_dist()
+  call void @test_p7_lightpath_mesh()
+  call void @test_p7_mix_iface_mitchell()
+  call void @test_p7_phase6_lights_dof()
+  call void @test_p7_reg_path_wf_iface()
+  call void @test_p7_reg_simplepath_iface()
+  call void @test_p7_reg_ortho_bdpt()
+  call void @test_p7_sppm_iso_scaling()
+  %rm0 = call i32 @lml_fs_remove(ptr @p_ao_plane)
+  %rm1 = call i32 @lml_fs_remove(ptr @p_cornell)
+  %rm2 = call i32 @lml_fs_remove(ptr @p_caustic)
+  %rm3 = call i32 @lml_fs_remove(ptr @p_infsky)
+  %rm4 = call i32 @lml_fs_remove(ptr @p_empty)
+  %rm5 = call i32 @lml_fs_remove(ptr @p_crop)
+  %rm6 = call i32 @lml_fs_remove(ptr @p_spot)
+  %rm7 = call i32 @lml_fs_remove(ptr @p_dist)
+  %rm8 = call i32 @lml_fs_remove(ptr @p_mixd)
+  %rm9 = call i32 @lml_fs_remove(ptr @p_iface)
+  %rm10 = call i32 @lml_fs_remove(ptr @p_mitch)
+  %rm11 = call i32 @lml_fs_remove(ptr @p_proj)
+  %rm12 = call i32 @lml_fs_remove(ptr @p_gonio)
+  %rm13 = call i32 @lml_fs_remove(ptr @p_portal)
+  %rm14 = call i32 @lml_fs_remove(ptr @p_dof)
+  %rm15 = call i32 @lml_fs_remove(ptr @p_map_rg)
+  %rm16 = call i32 @lml_fs_remove(ptr @p_map_as)
+  %rm17 = call i32 @lml_fs_remove(ptr @p_out_pfm)
+  %rm18 = call i32 @lml_fs_remove(ptr @p_sp_iface)
+  %rm19 = call i32 @lml_fs_remove(ptr @p_ortho)
+  %rm20 = call i32 @lml_fs_remove(ptr @p_sppm_iso100)
+  %rm21 = call i32 @lml_fs_remove(ptr @p_sppm_iso500)
+  ret void
+}

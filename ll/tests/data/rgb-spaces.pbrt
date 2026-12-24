@@ -1,0 +1,18 @@
+ColorSpace "rec2020"
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+Camera "perspective"
+WorldBegin
+Texture "red" "spectrum" "constant" "rgb value" [0.85 0.1 0.2]
+MakeNamedMedium "mist" "string type" "homogeneous" "rgb sigma_a" [0.1 0.2 0.3] "spectrum sigma_s" [400 1 700 1] "rgb Le" [1 0 0]
+Material "conductor" "rgb eta" [1 2 3] "spectrum k" "metal-Cu-k"
+AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [0.85 0.1 0.2]
+    ColorSpace "srgb"
+    Shape "trianglemesh" "point3 P" [-1 -1 2 0 1 2 1 -1 2] "integer indices" [0 1 2]
+    LightSource "point" "rgb I" [1 0 0]
+AttributeEnd
+LightSource "infinite" "rgb L" [0.85 0.1 0.2]
+ColorSpace "srgb"
+Material "diffuse" "texture reflectance" "red"
+Material "conductor"
+Material "coatedconductor" "spectrum conductor.eta" "metal-Ag-eta" "float interface.eta" 2

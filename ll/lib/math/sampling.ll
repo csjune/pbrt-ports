@@ -1,0 +1,602 @@
+; Stable PBRT sampler ABI. The scene-specific direction/point tables and
+; lazy per-dimension Sobol cache remain renderer-owned.
+
+%struct.Vec2f = type { float, float }
+%struct.Vec3f = type { float, float, float }
+
+declare i64 @lml_murmur_hash64a(ptr captures(none), i64, i64) nounwind memory(read)
+declare i64 @lml_hash_f32(float, i64) nounwind memory(none)
+declare void @lml_rng_set_sequence(ptr captures(none), i64, i64) nounwind memory(argmem: write)
+
+; VolPath seeds the segment PCG with two distinct four-byte keys. Both
+; inputs are [0,1) samples (including +0), not widened integers or seeds.
+define dso_local void @pbrt_seed_medium_rng(ptr captures(none) %rng, float %u0, float %u1) nounwind memory(argmem: write) alwaysinline {
+entry:
+  %seq = call i64 @lml_hash_f32(float %u0, i64 0)
+  %offset = call i64 @lml_hash_f32(float %u1, i64 0)
+  call void @lml_rng_set_sequence(ptr %rng, i64 %seq, i64 %offset)
+  ret void
+}
+
+; Each shadow key is exactly three FP32 components, including signed zero.
+; Store as Vec3f, not a padded SIMD vector or a chain of seeded hashes.
+define dso_local void @pbrt_seed_shadow_rng(ptr captures(none) %rng, %struct.Vec3f %o, %struct.Vec3f %d) nounwind memory(argmem: write) alwaysinline {
+entry:
+  %key = alloca %struct.Vec3f, align 8
+  store %struct.Vec3f %o, ptr %key, align 8
+  %seq = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
+  store %struct.Vec3f %d, ptr %key, align 8
+  %offset = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
+  call void @lml_rng_set_sequence(ptr %rng, i64 %seq, i64 %offset)
+  ret void
+}
+
+declare void @lml_thread_yield()
+declare void @lml_sobol_prepare8(ptr, ptr, ptr) nounwind
+
+; Lazily-initialized transposed & bit-reversed 8-wide SIMD Sobol table (128 blocks x 52 bits x <8 x i32> = 208 KiB, 32B aligned)
+@g_sobol_rev_state = internal global i32 0, align 4
+@g_sobol_matrices32_rev = internal global [128 x [52 x <8 x i32>]] zeroinitializer, align 32
+@g_sobol_dim_seed0 = internal global [128 x <8 x i32>] zeroinitializer, align 32
+
+@g_sobol_matrices32 = external constant [212992 x i8]
+@g_pmj02_samples = external constant [2621440 x i8]
+@g_bluenoise_textures = external constant [1572864 x i8]
+
+declare float @lml_balance_heuristic(i32, float, i32, float) nounwind
+
+define dso_local float @pbrt_balance_heuristic(i32 %nf, float %fpdf, i32 %ng, float %gpdf) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_balance_heuristic(i32 %nf, float %fpdf, i32 %ng, float %gpdf)
+  ret float %result
+}
+
+; PBRT uses Float here (including the square) and tests the numerator
+; before dividing. Keep the empty-distribution guard used by all callers.
+define dso_local float @pbrt_power_heuristic(i32 %nf, float %fpdf, i32 %ng, float %gpdf) nounwind memory(none) alwaysinline {
+entry:
+  %a = sitofp i32 %nf to float
+  %b = sitofp i32 %ng to float
+  %f = fmul float %a, %fpdf
+  %g = fmul float %b, %gpdf
+  %f2 = fmul float %f, %f
+  %inf = fcmp oeq float %f2, 0x7FF0000000000000
+  br i1 %inf, label %full, label %ratio
+full:
+  ret float 1.0
+ratio:
+  %g2 = fmul float %g, %g
+  %sum = fadd float %f2, %g2
+  %empty = fcmp oeq float %sum, 0.0
+  %den = select i1 %empty, float 1.0, float %sum
+  %result = fdiv float %f2, %den
+  ret float %result
+}
+
+declare %struct.Vec2f @lml_sample_uniform_disk_polar(%struct.Vec2f) nounwind
+
+define dso_local %struct.Vec2f @pbrt_sample_uniform_disk_polar(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
+entry:
+  %result = call %struct.Vec2f @lml_sample_uniform_disk_polar(%struct.Vec2f %u)
+  ret %struct.Vec2f %result
+}
+
+declare %struct.Vec2f @lml_sample_uniform_disk_concentric(%struct.Vec2f) nounwind
+
+define dso_local %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
+entry:
+  %result = call %struct.Vec2f @lml_sample_uniform_disk_concentric(%struct.Vec2f %u)
+  ret %struct.Vec2f %result
+}
+
+declare %struct.Vec3f @lml_sample_cosine_hemisphere(%struct.Vec2f) nounwind
+
+define dso_local %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
+entry:
+  %result = call %struct.Vec3f @lml_sample_cosine_hemisphere(%struct.Vec2f %u)
+  ret %struct.Vec3f %result
+}
+
+declare float @lml_cosine_hemisphere_pdf(float) nounwind
+
+define dso_local float @pbrt_cosine_hemisphere_pdf(float %cos_theta) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_cosine_hemisphere_pdf(float %cos_theta)
+  ret float %result
+}
+
+declare %struct.Vec3f @lml_sample_uniform_hemisphere(%struct.Vec2f) nounwind
+
+define dso_local %struct.Vec3f @pbrt_sample_uniform_hemisphere(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
+entry:
+  %result = call %struct.Vec3f @lml_sample_uniform_hemisphere(%struct.Vec2f %u)
+  ret %struct.Vec3f %result
+}
+
+declare %struct.Vec3f @lml_sample_uniform_sphere(%struct.Vec2f) nounwind
+
+define dso_local %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
+entry:
+  %result = call %struct.Vec3f @lml_sample_uniform_sphere(%struct.Vec2f %u)
+  ret %struct.Vec3f %result
+}
+
+declare %struct.Vec3f @lml_sample_uniform_cone(%struct.Vec2f, float) nounwind
+
+define dso_local %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f %u, float %cos_theta_max) nounwind memory(none) alwaysinline {
+entry:
+  %result = call %struct.Vec3f @lml_sample_uniform_cone(%struct.Vec2f %u, float %cos_theta_max)
+  ret %struct.Vec3f %result
+}
+
+declare float @lml_uniform_cone_pdf(float) nounwind
+
+define dso_local float @pbrt_uniform_cone_pdf(float %cos_theta_max) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_uniform_cone_pdf(float %cos_theta_max)
+  ret float %result
+}
+
+declare %struct.Vec3f @lml_sample_uniform_triangle_barycentric(%struct.Vec2f) nounwind
+
+define dso_local %struct.Vec3f @pbrt_sample_uniform_triangle_barycentric(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
+entry:
+  %result = call %struct.Vec3f @lml_sample_uniform_triangle_barycentric(%struct.Vec2f %u)
+  ; SampleUniformTriangle subtracts in sequence, not 1 - (b0+b1).
+  %b0 = extractvalue %struct.Vec3f %result, 0
+  %b1 = extractvalue %struct.Vec3f %result, 1
+  %rem = fsub float 1.0, %b0
+  %b2 = fsub float %rem, %b1
+  %b = insertvalue %struct.Vec3f %result, float %b2, 2
+  ret %struct.Vec3f %b
+}
+
+declare float @lml_sample_exponential_with_inv_rate(float, float) nounwind
+
+define dso_local float @pbrt_sample_exponential_with_inv_rate(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_sample_exponential_with_inv_rate(float %u_in, float %inv_sigma)
+  ret float %result
+}
+
+declare float @lml_sample_exponential(float, float) nounwind
+
+define dso_local float @pbrt_sample_exponential(float %u, float %a) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_sample_exponential(float %u, float %a)
+  ret float %result
+}
+
+declare float @lml_linear_pdf(float, float, float) nounwind
+
+define dso_local float @pbrt_linear_pdf(float %x, float %a, float %b) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_linear_pdf(float %x, float %a, float %b)
+  ret float %result
+}
+
+declare float @lml_sample_linear(float, float, float) nounwind
+
+define dso_local float @pbrt_sample_linear(float %u, float %a, float %b) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_sample_linear(float %u, float %a, float %b)
+  ret float %result
+}
+
+declare float @lml_invert_linear_sample(float, float, float) nounwind
+
+define dso_local float @pbrt_invert_linear_sample(float %x, float %a, float %b) nounwind memory(none) alwaysinline {
+entry:
+  %result = call float @lml_invert_linear_sample(float %x, float %a, float %b)
+  ret float %result
+}
+
+declare float @lml_bilinear_pdf(%struct.Vec2f, ptr) nounwind
+
+define dso_local float @pbrt_bilinear_pdf(%struct.Vec2f %p, ptr captures(none) %w) nounwind memory(read) alwaysinline {
+entry:
+  %result = call float @lml_bilinear_pdf(%struct.Vec2f %p, ptr %w)
+  ret float %result
+}
+
+declare %struct.Vec2f @lml_sample_bilinear(%struct.Vec2f, ptr) nounwind
+
+define dso_local %struct.Vec2f @pbrt_sample_bilinear(%struct.Vec2f %u, ptr captures(none) %w) nounwind memory(read) alwaysinline {
+entry:
+  %result = call %struct.Vec2f @lml_sample_bilinear(%struct.Vec2f %u, ptr %w)
+  ret %struct.Vec2f %result
+}
+
+declare %struct.Vec2f @lml_invert_bilinear_sample(%struct.Vec2f, ptr) nounwind
+
+define dso_local %struct.Vec2f @pbrt_invert_bilinear_sample(%struct.Vec2f %p, ptr captures(none) %w) nounwind memory(read) alwaysinline {
+entry:
+  %result = call %struct.Vec2f @lml_invert_bilinear_sample(%struct.Vec2f %p, ptr %w)
+  ret %struct.Vec2f %result
+}
+
+declare i32 @lml_pc1d_init_f32_sequential(ptr, ptr, i32, float, float) nounwind
+
+define dso_local i32 @pbrt_pc1d_init(ptr noalias captures(address_is_null) %pc, ptr noalias captures(address_is_null) %values, i32 %n, float %min_v, float %max_v) nounwind alwaysinline {
+entry:
+  %result = call i32 @lml_pc1d_init_f32_sequential(ptr %pc, ptr %values, i32 %n, float %min_v, float %max_v)
+  ret i32 %result
+}
+
+declare void @lml_pc1d_free(ptr) nounwind
+
+define dso_local void @pbrt_pc1d_free(ptr captures(none) %pc) nounwind alwaysinline {
+entry:
+  call void @lml_pc1d_free(ptr %pc)
+  ret void
+}
+
+declare float @lml_pc1d_sample(ptr, float, ptr, ptr) nounwind
+
+define dso_local float @pbrt_pc1d_sample(ptr noalias captures(none) %pc, float %u, ptr noalias captures(address_is_null) %out_pdf, ptr noalias captures(address_is_null) %out_off) nounwind memory(read, argmem: readwrite) alwaysinline {
+entry:
+  %result = call float @lml_pc1d_sample(ptr %pc, float %u, ptr %out_pdf, ptr %out_off)
+  ret float %result
+}
+
+declare float @lml_radical_inverse_indexed_f32(i32, i64) nounwind
+
+define dso_local float @pbrt_radical_inverse_indexed(i32 %base_idx, i64 %a_in) nounwind memory(read) alwaysinline {
+entry:
+  %result = call float @lml_radical_inverse_indexed_f32(i32 %base_idx, i64 %a_in)
+  ret float %result
+}
+
+declare float @lml_owen_scrambled_radical_inverse_indexed_f32(i32, i64, i32) nounwind
+
+define dso_local float @pbrt_owen_scrambled_radical_inverse_indexed(i32 %base_idx, i64 %a_in, i32 %hash) nounwind memory(read) alwaysinline {
+entry:
+  %result = call float @lml_owen_scrambled_radical_inverse_indexed_f32(i32 %base_idx, i64 %a_in, i32 %hash)
+  ret float %result
+}
+
+declare void @lml_halton_lut_init() nounwind
+
+define dso_local void @pbrt_halton_lut_init() nounwind alwaysinline {
+entry:
+  call void @lml_halton_lut_init()
+  ret void
+}
+
+declare float @lml_halton_scrambled_radical_inverse_preinitialized(i32, i64, i32) nounwind
+
+define dso_local float @pbrt_halton_scrambled_radical_inverse_preinitialized(i32 %base_idx, i64 %a_in, i32 %seed) nounwind alwaysinline {
+entry:
+  %result = call float @lml_halton_scrambled_radical_inverse_preinitialized(i32 %base_idx, i64 %a_in, i32 %seed)
+  ret float %result
+}
+
+declare float @lml_halton_scrambled_radical_inverse(i32, i64, i32) nounwind
+
+define dso_local float @pbrt_halton_scrambled_radical_inverse(i32 %base_idx, i64 %a_in, i32 %seed) nounwind alwaysinline {
+entry:
+  %result = call float @lml_halton_scrambled_radical_inverse(i32 %base_idx, i64 %a_in, i32 %seed)
+  ret float %result
+}
+
+declare i32 @lml_fast_owen_scramble(i32, i32) nounwind
+
+define dso_local i32 @pbrt_fast_owen_scramble(i32 %v_in, i32 %seed) nounwind memory(none) alwaysinline {
+entry:
+  %result = call i32 @lml_fast_owen_scramble(i32 %v_in, i32 %seed)
+  ret i32 %result
+}
+
+@g_vdc_sobol_matrices = external constant [10400 x i8]
+@g_vdc_sobol_matrices_inv = external constant [10816 x i8]
+declare i64 @llvm.cttz.i64(i64, i1)
+
+; XOR the columns selected by the low 52 bits of a frame or pixel code.
+define internal i64 @sobol_columns(ptr captures(none) %row, i64 %bits) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %masked = and i64 %bits, 4503599627370495
+  br label %loop
+loop:
+  %b = phi i64 [ %masked, %entry ], [ %rest, %step ]
+  %sum = phi i64 [ 0, %entry ], [ %next, %step ]
+  %empty = icmp eq i64 %b, 0
+  br i1 %empty, label %done, label %step
+step:
+  %col = call i64 @llvm.cttz.i64(i64 %b, i1 true)
+  %p = getelementptr i64, ptr %row, i64 %col
+  %v = load i64, ptr %p, align 8
+  %next = xor i64 %sum, %v
+  %dec = sub i64 %b, 1
+  %rest = and i64 %b, %dec
+  br label %loop
+done:
+  ret i64 %sum
+}
+
+; SobolIntervalToIndex: the pixel selects a dyadic interval in dimensions
+; 0 and 1, not a per-pixel randomization of the sample number. The 26th
+; inverse row consumes all 52 bits, so there is no corresponding frame row.
+define dso_local i64 @pbrt_sobol_interval_to_index(i32 %m, i64 %frame, i32 %x, i32 %y) nounwind memory(read) {
+entry:
+  %row = sub i32 %m, 1
+  %outside = icmp uge i32 %row, 26
+  br i1 %outside, label %unit, label %setup
+unit:
+  ret i64 %frame
+setup:
+  %r = zext i32 %row to i64
+  %offset = mul i64 %r, 52
+  %last = icmp eq i32 %m, 26
+  br i1 %last, label %pixel, label %shift
+shift:
+  %vdc = getelementptr i64, ptr @g_vdc_sobol_matrices, i64 %offset
+  %delta = call i64 @sobol_columns(ptr %vdc, i64 %frame)
+  br label %pixel
+pixel:
+  %flip = phi i64 [ 0, %setup ], [ %delta, %shift ]
+  %m64 = zext i32 %m to i64
+  %x64 = zext i32 %x to i64
+  %y64 = zext i32 %y to i64
+  %hi = shl i64 %x64, %m64
+  %xy = or i64 %hi, %y64
+  %code = xor i64 %xy, %flip
+  %inv = getelementptr i64, ptr @g_vdc_sobol_matrices_inv, i64 %offset
+  %low = call i64 @sobol_columns(ptr %inv, i64 %code)
+  %m2 = shl i64 %m64, 1
+  %base = shl i64 %frame, %m2
+  %index = xor i64 %base, %low
+  ret i64 %index
+}
+
+declare float @lml_sobol_sample(ptr, i64, i32, i32, i32) nounwind
+
+define dso_local float @pbrt_sobol_sample_mode(i64 %index, i32 %dim, i32 %seed, i32 %mode) nounwind memory(read) alwaysinline {
+entry:
+  %result = call float @lml_sobol_sample(ptr @g_sobol_matrices32, i64 %index, i32 %dim, i32 %seed, i32 %mode)
+  ret float %result
+}
+
+define dso_local float @pbrt_sobol_sample(i64 %a_in, i32 %dim, i32 %seed, i32 %do_scramble) nounwind memory(read) alwaysinline {
+entry:
+  %scramble = icmp ne i32 %do_scramble, 0
+  %mode = select i1 %scramble, i32 2, i32 0
+  %result = call float @lml_sobol_sample(ptr @g_sobol_matrices32, i64 %a_in, i32 %dim, i32 %seed, i32 %mode)
+  ret float %result
+}
+
+define internal void @sobol_rev_ensure_init() nounwind noinline cold {
+entry:
+  br label %check
+check:
+  %r = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %done = icmp eq i32 %r, 2
+  br i1 %done, label %ret_ok, label %chk_busy
+chk_busy:
+  %busy = icmp eq i32 %r, 1
+  br i1 %busy, label %wait_yield, label %try_claim
+wait_yield:
+  call void @lml_thread_yield()
+  br label %check
+try_claim:
+  %cx = cmpxchg ptr @g_sobol_rev_state, i32 0, i32 1 acq_rel acquire, align 4
+  %won = extractvalue { i32, i1 } %cx, 1
+  br i1 %won, label %build, label %check
+build:
+  call void @lml_sobol_prepare8(ptr @g_sobol_matrices32, ptr @g_sobol_matrices32_rev, ptr @g_sobol_dim_seed0)
+  store atomic i32 2, ptr @g_sobol_rev_state release, align 4
+  br label %ret_ok
+ret_ok:
+  ret void
+}
+
+define dso_local void @pbrt_sobol_simd_init() nounwind {
+entry:
+  %r = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %ok = icmp eq i32 %r, 2
+  br i1 %ok, label %done, label %init
+init:
+  call void @sobol_rev_ensure_init()
+  br label %done
+done:
+  ret void
+}
+
+declare <8 x float> @lml_sobol_sample_prepared_block8(ptr, i64, i32, <8 x i32>, i32) nounwind
+
+define dso_local <8 x float> @pbrt_sobol_sample_prepared_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble) nounwind memory(read) alwaysinline {
+entry:
+  %result = call <8 x float> @lml_sobol_sample_prepared_block8(ptr @g_sobol_matrices32_rev, i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble)
+  ret <8 x float> %result
+}
+
+define dso_local <8 x float> @pbrt_sobol_sample_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble) nounwind {
+entry:
+  %ready = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %ok = icmp eq i32 %ready, 2
+  br i1 %ok, label %go, label %init
+init:
+  call void @sobol_rev_ensure_init()
+  br label %go
+go:
+  %r = tail call <8 x float> @pbrt_sobol_sample_prepared_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 %do_scramble)
+  ret <8 x float> %r
+}
+
+define dso_local <8 x float> @pbrt_sobol_sample_block8_seed0(i64 %a_in, i32 %dim_block) nounwind {
+entry:
+  %ready = load atomic i32, ptr @g_sobol_rev_state acquire, align 4
+  %ok = icmp eq i32 %ready, 2
+  br i1 %ok, label %go, label %init
+init:
+  call void @sobol_rev_ensure_init()
+  br label %go
+go:
+  %blk = and i32 %dim_block, 127
+  %blk64 = zext nneg i32 %blk to i64
+  %sp = getelementptr inbounds [128 x <8 x i32>], ptr @g_sobol_dim_seed0, i64 0, i64 %blk64
+  %seeds = load <8 x i32>, ptr %sp, align 32
+  %r = tail call <8 x float> @pbrt_sobol_sample_prepared_block8(i64 %a_in, i32 %dim_block, <8 x i32> %seeds, i32 1)
+  ret <8 x float> %r
+}
+
+declare %struct.Vec2f @lml_get_pmj02bn_sample(ptr, i32, i32) nounwind
+
+define dso_local %struct.Vec2f @pbrt_get_pmj02bn_sample(i32 %set_idx, i32 %sample_idx) nounwind memory(read) alwaysinline {
+entry:
+  %result = call %struct.Vec2f @lml_get_pmj02bn_sample(ptr @g_pmj02_samples, i32 %set_idx, i32 %sample_idx)
+  ret %struct.Vec2f %result
+}
+
+declare float @lml_bluenoise_unorm_f32(ptr, i32, i32, i32) nounwind
+
+define dso_local float @pbrt_bluenoise_unorm_f32(i32 %tex_idx, i32 %px, i32 %py) nounwind memory(read) alwaysinline {
+entry:
+  %result = call float @lml_bluenoise_unorm_f32(ptr @g_bluenoise_textures, i32 %tex_idx, i32 %px, i32 %py)
+  ret float %result
+}
+
+declare i64 @lml_encode_morton2(i32, i32) nounwind
+
+define dso_local i64 @pbrt_encode_morton2(i32 %x, i32 %y) nounwind memory(none) alwaysinline {
+entry:
+  %result = call i64 @lml_encode_morton2(i32 %x, i32 %y)
+  ret i64 %result
+}
+
+; v4 AliasTable. Reuse the input weights as thresholds; the two LIFO
+; stacks share a scratch allocation. A null PMF or residual saves that
+; output for the MLT bootstrap. Power light selection needs both.
+declare ptr @lml_alloc_zero(i64)
+declare void @lml_free(ptr)
+declare float @llvm.minnum.f32(float, float)
+
+; Preconditions: 0 < n <= INT_MAX, finite nonnegative weights and positive sum.
+define dso_local i1 @pbrt_alias_build(ptr noalias captures(none) %weights, ptr noalias captures(none) %aliases, i32 %n, double %sum, ptr noalias captures(address_is_null) %pmf) nounwind {
+entry:
+  %keep = icmp ne ptr %pmf, null
+  %count = zext i32 %n to i64
+  %bytes = shl i64 %count, 2
+  %stack = call ptr @lml_alloc_zero(i64 %bytes)
+  %oom = icmp eq ptr %stack, null
+  %nf = uitofp i32 %n to float
+  %sf = fptrunc double %sum to float
+  br i1 %oom, label %failed, label %normalize
+failed:
+  ret i1 false
+
+normalize:
+  %i = phi i64 [ 0, %entry ], [ %inc, %scale ]
+  %lo = phi i64 [ 0, %entry ], [ %nextLo, %scale ]
+  %hi = phi i64 [ %count, %entry ], [ %nextHi, %scale ]
+  %wp = getelementptr float, ptr %weights, i64 %i
+  %w = load float, ptr %wp, align 4
+  ; v4 divides by the Float sum even if the conversion overflowed.
+  %p = fdiv float %w, %sf
+  br i1 %keep, label %save_p, label %scale
+save_p:
+  %pp = getelementptr float, ptr %pmf, i64 %i
+  store float %p, ptr %pp, align 4
+  br label %scale
+scale:
+  %q = fmul float %p, %nf
+  store float %q, ptr %wp, align 4
+  %small = fcmp olt float %q, 1.0
+  %decHi = sub nuw i64 %hi, 1
+  %incLo = add nuw i64 %lo, 1
+  %slot = select i1 %small, i64 %lo, i64 %decHi
+  %dst = getelementptr i32, ptr %stack, i64 %slot
+  %ix = trunc i64 %i to i32
+  store i32 %ix, ptr %dst, align 4
+  %nextLo = select i1 %small, i64 %incLo, i64 %lo
+  %nextHi = select i1 %small, i64 %hi, i64 %decHi
+  %inc = add nuw i64 %i, 1
+  %more = icmp ult i64 %inc, %count
+  br i1 %more, label %normalize, label %balance
+
+balance:
+  %under = phi i64 [ %nextLo, %scale ], [ %lower, %pair ]
+  %over = phi i64 [ %nextHi, %scale ], [ %upper, %pair ]
+  %nonemptyU = icmp ne i64 %under, 0
+  %nonemptyO = icmp ne i64 %over, %count
+  %both = and i1 %nonemptyU, %nonemptyO
+  br i1 %both, label %pair, label %finish
+pair:
+  %un = sub nuw i64 %under, 1
+  %ov = add nuw i64 %over, 1
+  %pu = getelementptr i32, ptr %stack, i64 %un
+  %po = getelementptr i32, ptr %stack, i64 %over
+  %u = load i32, ptr %pu, align 4
+  %o = load i32, ptr %po, align 4
+  %a = getelementptr i32, ptr %aliases, i32 %u
+  store i32 %o, ptr %a, align 4
+  %up = getelementptr float, ptr %weights, i32 %u
+  %op = getelementptr float, ptr %weights, i32 %o
+  %uq = load float, ptr %up, align 4
+  %oq = load float, ptr %op, align 4
+  %total = fadd float %uq, %oq
+  %excess = fsub float %total, 1.0
+  store float %excess, ptr %op, align 4
+  %below = fcmp olt float %excess, 1.0
+  %dest = select i1 %below, ptr %pu, ptr %po
+  store i32 %o, ptr %dest, align 4
+  %lower = select i1 %below, i64 %under, i64 %un
+  %upper = select i1 %below, i64 %ov, i64 %over
+  br label %balance
+
+finish:
+  ; Whichever stack is still nonempty is contiguous. Leftovers choose self.
+  %first = select i1 %nonemptyU, i64 0, i64 %over
+  %last = select i1 %nonemptyU, i64 %under, i64 %count
+  br label %rest
+rest:
+  %k = phi i64 [ %first, %finish ], [ %k1, %self ]
+  %done = icmp eq i64 %k, %last
+  br i1 %done, label %free, label %self
+self:
+  %kp = getelementptr i32, ptr %stack, i64 %k
+  %index = load i32, ptr %kp, align 4
+  %lastQ = getelementptr float, ptr %weights, i32 %index
+  %lastA = getelementptr i32, ptr %aliases, i32 %index
+  store float 1.0, ptr %lastQ, align 4
+  store i32 %index, ptr %lastA, align 4
+  %k1 = add nuw i64 %k, 1
+  br label %rest
+free:
+  call void @lml_free(ptr %stack)
+  ret i1 true
+}
+
+; As in AliasTable::Sample, clamp the rounded offset and the residual.
+define dso_local i32 @pbrt_alias_sample(ptr captures(none) %q, ptr captures(none) %aliases, i32 %n, float %u, ptr noalias captures(address_is_null) %rem) nounwind memory(argmem: readwrite) {
+entry:
+  %nf = uitofp i32 %n to float
+  %scaled = fmul float %u, %nf
+  %trunc = fptoui float %scaled to i32
+  %inside = icmp ult i32 %trunc, %n
+  %last = sub nuw i32 %n, 1
+  %i = select i1 %inside, i32 %trunc, i32 %last
+  %fi = uitofp i32 %i to float
+  %raw = fsub float %scaled, %fi
+  %up = call float @llvm.minnum.f32(float %raw, float 0x3FEFFFFFE0000000)
+  %qp = getelementptr float, ptr %q, i32 %i
+  %ap = getelementptr i32, ptr %aliases, i32 %i
+  %threshold = load float, ptr %qp, align 4
+  %other = load i32, ptr %ap, align 4
+  %own = fcmp olt float %up, %threshold
+  %out = select i1 %own, i32 %i, i32 %other
+  %need = icmp ne ptr %rem, null
+  br i1 %need, label %fraction, label %done
+fraction:
+  ; Conditional on either subinterval, rescaling its local coordinate
+  ; gives a uniform draw. No division by zero at q=0 or q=1.
+  %tail = fsub float 1.0, %threshold
+  %width = select i1 %own, float %threshold, float %tail
+  %delta = fsub float %up, %threshold
+  %offset = select i1 %own, float %up, float %delta
+  %t = fdiv float %offset, %width
+  %v = call float @llvm.minnum.f32(float %t, float 0x3FEFFFFFE0000000)
+  store float %v, ptr %rem, align 4
+  br label %done
+done:
+  ret i32 %out
+}

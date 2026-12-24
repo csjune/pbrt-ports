@@ -1,0 +1,48 @@
+{
+  "name": "pbrt/os",
+  "version": "0.1.0",
+  "description": "Minimal Zero-CRT OS entry and mmap/munmap shim for pbrt-ll across Linux, Windows, and macOS",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "macos-aarch64"
+  ],
+  "dependencies": {
+    "lml/core": "github:lml-pkg/lml-std@main#core"
+  },
+  "targets": {
+    "linux": {
+      "sources": [
+        "os_linux.ll"
+      ]
+    },
+    "linux-x86_64": {
+      "sources": [
+        "os_linux_x64.ll"
+      ]
+    },
+    "linux-aarch64": {
+      "sources": [
+        "os_linux_arm64.ll"
+      ]
+    },
+    "windows": {
+      "sources": [
+        "os_win.ll"
+      ],
+      "winLibs": [
+        "kernel32.lib"
+      ],
+      "dependencies": {
+        "lml/cli": "github:lml-pkg/lml-std@main#cli"
+      }
+    },
+    "macos": {
+      "sources": [
+        "os_macos.ll"
+      ]
+    }
+  }
+}

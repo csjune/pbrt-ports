@@ -1,0 +1,13 @@
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8
+Camera "perspective"
+WorldBegin
+AttributeBegin
+    AreaLightSource "diffuse" "blackbody L" 2500 "float scale" 100
+    AttributeBegin
+        AreaLightSource "diffuse" "rgb L" [1 0 0]
+        Shape "disk" "float height" 3
+    AttributeEnd
+    Shape "trianglemesh" "point3 P" [-2 -1 1 -2 1 1 2 1 1 2 -1 1] "integer indices" [0 2 1 0 3 2]
+AttributeEnd
+LightSource "point" "blackbody I" 2500 "float scale" 50
+LightSource "infinite" "blackbody L" 6500

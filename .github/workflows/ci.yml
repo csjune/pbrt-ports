@@ -1,0 +1,1186 @@
+# Builds and tests all 4 ports (c/, cs/, ll/, v4o/) across 5 targets:
+# linux-x64, linux-arm64, windows-x64, windows-arm64, macos-arm64.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      v4_parity:
+        description: "Build upstream v4 and run 48-case synthetic path parity"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VER: "23.1.7"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed ports
+    runs-on: ubuntu-latest
+    outputs:
+      c: ${{ steps.filter.outputs.c }}
+      cs: ${{ steps.filter.outputs.cs }}
+      ll: ${{ steps.filter.outputs.ll }}
+      v4o: ${{ steps.filter.outputs.v4o }}
+    steps:
+      - name: Check changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          run_all() {
+            echo "c=true" >> "$GITHUB_OUTPUT"
+            echo "cs=true" >> "$GITHUB_OUTPUT"
+            echo "ll=true" >> "$GITHUB_OUTPUT"
+            echo "v4o=true" >> "$GITHUB_OUTPUT"
+            echo "Selected jobs: c=true cs=true ll=true v4o=true (full run)"
+            exit 0
+          }
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            run_all
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            FILES=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename') || run_all
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              run_all
+            fi
+            JSON=$(gh api "repos/${{ github.repository }}/compare/${BEFORE}...${{ github.sha }}") || run_all
+            COUNT=$(printf '%s' "$JSON" | jq '.files | length')
+            if [ "$COUNT" -ge 300 ]; then
+              run_all
+            fi
+            FILES=$(printf '%s' "$JSON" | jq -r '.files[].filename')
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$FILES"
+
+          if printf '%s\n' "$FILES" | grep -qE '^(\.github/workflows/ci\.yml|data/rgbspectrum/.*|tools/(check_cli_flags|check_mesh_cli|check_film_cli|check_portal_bdpt|check_transport_cli|check_surface_cli|check_parity_cli|check_path_parity|check_rgb_tables|bin_to_rgbspectrum_cpp|test_parity|parity_cases|check_sppm|check_release_pgo|train_pgo|profile)\.py|tools/(profile_writer\.c|pgo\.mk|pgo/.*)|ll/tests/data/compact-meshes\.pbrt)$'; then
+            run_all
+          fi
+
+          c=false; cs=false; ll=false; v4o=false
+          printf '%s\n' "$FILES" | grep -qE '^c/' && c=true || true
+          printf '%s\n' "$FILES" | grep -qE '^cs/' && cs=true || true
+          printf '%s\n' "$FILES" | grep -qE '^ll/' && ll=true || true
+          printf '%s\n' "$FILES" | grep -qE '^v4o/' && v4o=true || true
+          if printf '%s\n' "$FILES" | grep -qE '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/)'; then
+            c=true
+            ll=true
+          fi
+
+          echo "c=$c" >> "$GITHUB_OUTPUT"
+          echo "cs=$cs" >> "$GITHUB_OUTPUT"
+          echo "ll=$ll" >> "$GITHUB_OUTPUT"
+          echo "v4o=$v4o" >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o"
+
+  test-tools:
+    name: Benchmark and profile tool tests (no render or training)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tools -v
+
+  build-and-test-cs:
+    name: cs (ubuntu-latest, ${{ matrix.float }})
+    needs: changes
+    if: needs.changes.outputs.cs == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Float = float (the default) and Float = double (PBRT_FLOAT_AS_DOUBLE)
+        float: [float, double]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cs
+    env:
+      FLOAT_ARGS: ${{ matrix.float == 'double' && '-p:PbrtFloatAsDouble=true' || '' }}
+      OBJ_DIR: ${{ matrix.float == 'double' && 'obj-double' || 'obj' }}
+      BIN_DIR: ${{ matrix.float == 'double' && 'bin-double' || 'bin' }}
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: cs-nuget-linux-${{ hashFiles('cs/**/*.csproj') }}
+          restore-keys: cs-nuget-linux-
+
+      - name: Restore
+        run: dotnet restore Pbrt.sln ${{ env.FLOAT_ARGS }}
+
+      # Embeds the canonical shared data/rgbspectrum/*.bin tables directly.
+      - name: Build (Release)
+        run: dotnet build Pbrt.sln -c Release --no-restore ${{ env.FLOAT_ARGS }}
+
+      - name: Test (Release)
+        run: dotnet test Pbrt.sln -c Release --no-build ${{ env.FLOAT_ARGS }} --logger trx --results-directory TestResults
+
+      - name: Check mesh compaction CLI and pixel parity
+        run: python3 ../tools/check_mesh_cli.py dotnet "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd.dll"
+
+      - name: Check FP32 surface transport against v4
+        if: matrix.float == 'float'
+        run: |
+          python3 ../tools/check_film_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_portal_bdpt.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_sppm.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_transport_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_surface_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_parity_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+
+      - name: Upload test results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-ubuntu-latest-${{ matrix.float }}
+          path: cs/TestResults
+
+  build-and-test-ll:
+    name: ll (ubuntu-latest, LLVM 23, Zero-CRT)
+    needs: changes
+    if: needs.changes.outputs.ll == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang" --version
+          "$HOME/.local/llvm-23/bin/ld.lld" --version
+          "$HOME/.local/llvm-23/bin/llvm-readobj" --version
+
+      - name: Fetch pinned lml CLI
+        uses: actions/checkout@v4
+        with:
+          repository: lml-pkg/lml
+          ref: cdcd4e6e83625ae24ea5ff6be344857692a24022
+          path: _lml
+          persist-credentials: false
+
+      - name: Bootstrap lml CLI
+        run: |
+          set -euo pipefail
+          (cd _lml && sh ./bootstrap.sh)
+          echo "$PWD/_lml/build" >> "$GITHUB_PATH"
+
+      - name: Cache data tables
+        id: cache-ll-data
+        uses: actions/cache@v4
+        with:
+          path: ll/lib/data/bin
+          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
+
+      - name: Generate data tables
+        if: steps.cache-ll-data.outputs.cache-hit != 'true'
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          python3 tools/gen_tables.py
+
+      - name: Lint, test, and build main pbrt renderer
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          lml lint
+          python3 tests/check_packages.py
+          git diff --exit-code -- lml.lock apps/*/lml.lock
+          lml test --cpu x86-64-v3
+          make BUILD_NATIVE=0
+          python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/unprofiled/pbrt
+          python3 ../tools/check_mesh_cli.py build/pbrt
+          python3 ../tools/check_film_cli.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_transport_cli.py build/pbrt
+          python3 ../tools/check_surface_cli.py build/pbrt
+          python3 ../tools/check_cli_flags.py --port ll build/pbrt
+          python3 ../tools/check_parity_cli.py build/pbrt
+          python3 tests/check_film.py build/pbrt
+
+      - name: Build, test, and verify FP64 (FLOAT_AS_DOUBLE=1)
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1
+          make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
+          python3 ../tools/check_mesh_cli.py build-double/pbrt
+          python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_cli_flags.py --port ll build-double/pbrt
+          python3 ../tools/check_parity_cli.py build-double/pbrt
+          python3 tests/check_film.py build-double/pbrt
+
+      - name: Lint, build, and test companion CLIs
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
+            (cd "apps/$app" && lml lint && lml build --cpu x86-64-v3)
+          done
+          (cd apps/imgtool && lml test --cpu x86-64-v3)
+          python3 apps/plytool/test_displace.py
+
+      - name: Verify Zero-CRT across all 8 binaries
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          for bin in \
+            build/pbrt \
+            build-double/pbrt \
+            apps/imgtool/build/imgtool \
+            apps/plytool/build/plytool \
+            apps/pspec/build/pspec \
+            apps/nanovdb2pbrt/build/nanovdb2pbrt \
+            apps/rgb2spec_opt/build/rgb2spec_opt \
+            apps/cyhair2pbrt/build/cyhair2pbrt; do
+            test -x "$bin"
+            out=$(llvm-readobj --needed-libs "$bin")
+            echo "=== $bin ==="
+            echo "$out"
+            echo "$out" | awk '
+              /NeededLibraries[[:space:]]*\[/ {
+                if ($0 ~ /\[[[:space:]]*\][[:space:]]*$/) { ok=1; next }
+                in_nl=1; next
+              }
+              in_nl && /^[[:space:]]*\][[:space:]]*$/ { ok=1; in_nl=0; next }
+              in_nl && /[^[:space:]]/ { bad=1 }
+              END { exit !(ok && !bad) }
+            '
+          done
+
+      - name: Upload ll rgb2spec_opt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rgb2spec-opt-ll
+          path: ll/apps/rgb2spec_opt/build/rgb2spec_opt
+          if-no-files-found: error
+          retention-days: 1
+
+  build-and-test-c:
+    name: c (ubuntu-latest, Clang 23, Zero-CRT C23)
+    needs: changes
+    if: needs.changes.outputs.c == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang" --version
+          "$HOME/.local/llvm-23/bin/ld.lld" --version
+          "$HOME/.local/llvm-23/bin/llvm-readobj" --version
+
+      - name: Check incremental switch from ThinLTO to default Full LTO
+        working-directory: c
+        run: |
+          set -euo pipefail
+          obj=build/lto-check/obj/sys/math.o
+          make BUILD=build/lto-check BUILD_NATIVE=0 LTO=thin "$obj"
+          make BUILD=build/lto-check BUILD_NATIVE=0 "$obj"
+          clang -S -emit-llvm -x ir "$obj" -o - | grep -F '!"ThinLTO", i32 0'
+
+      - name: "Cache #embed binary LUTs"
+        id: cache-c-data
+        uses: actions/cache@v4
+        with:
+          path: c/data
+          key: c-data-bin-v2-${{ hashFiles('c/tools/gen_tables.py') }}
+
+      - name: "Generate #embed binary LUTs"
+        if: steps.cache-c-data.outputs.cache-hit != 'true'
+        working-directory: c
+        run: |
+          set -euo pipefail
+          python3 tools/gen_tables.py ../v4o/src/pbrt/util
+
+      - name: Build all 7 CLIs, run all 15 unit tests, and verify Zero-CRT
+        working-directory: c
+        run: |
+          set -euo pipefail
+          make BUILD_NATIVE=0 -j apps test check-zero-crt
+          make BUILD_NATIVE=0 PGO=0 build/pbrt
+          cmp build/pbrt build/pbrt-base
+          make BUILD_NATIVE=0 build/pbrt
+          cmp build/pbrt build/pgo/pbrt
+          python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
+          python3 ../tools/check_mesh_cli.py build/pbrt
+          python3 ../tools/check_film_cli.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_transport_cli.py build/pbrt
+          python3 ../tools/check_surface_cli.py build/pbrt
+          python3 ../tools/check_cli_flags.py --port c build/pbrt
+          python3 ../tools/check_parity_cli.py build/pbrt
+
+      - name: Build, test, and verify FP64 (FLOAT_AS_DOUBLE=1)
+        working-directory: c
+        run: |
+          set -euo pipefail
+          make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 -j apps test check-zero-crt
+          python3 ../tools/check_mesh_cli.py build-double/pbrt
+          python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_cli_flags.py --port c build-double/pbrt
+          python3 ../tools/check_parity_cli.py build-double/pbrt
+
+      - name: Upload c rgb2spec_opt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rgb2spec-opt-c
+          path: c/build/rgb2spec_opt
+          if-no-files-found: error
+          retention-days: 1
+
+  check-rgb2spec-parity:
+    name: rgb2spec_opt parity (c vs ll)
+    needs: [changes, build-and-test-c, build-and-test-ll]
+    if: needs.changes.outputs.c == 'true' && needs.changes.outputs.ll == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download c rgb2spec_opt
+        uses: actions/download-artifact@v4
+        with:
+          name: rgb2spec-opt-c
+          path: _artifacts/c
+
+      - name: Download ll rgb2spec_opt
+        uses: actions/download-artifact@v4
+        with:
+          name: rgb2spec-opt-ll
+          path: _artifacts/ll
+
+      - name: Check c vs ll rgb2spec_opt parity
+        run: |
+          set -euo pipefail
+          chmod +x _artifacts/c/rgb2spec_opt _artifacts/ll/rgb2spec_opt
+          PBRT_REQUIRE_RGB2SPEC_PARITY=1 \
+          PBRT_C_RGB2SPEC_OPT="$PWD/_artifacts/c/rgb2spec_opt" \
+          PBRT_LL_RGB2SPEC_OPT="$PWD/_artifacts/ll/rgb2spec_opt" \
+          python3 -m unittest discover -s tools -p test_parity.py -v
+
+  build-and-test-v4o:
+    name: v4o (ubuntu-latest, Clang 23 Release, ${{ matrix.float }})
+    needs: changes
+    if: needs.changes.outputs.v4o == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        float: [float, double]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 1G
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang++" --version
+          "$HOME/.local/llvm-23/bin/ld.lld" --version
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build ccache libopenexr-dev \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols pkg-config
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: v4o-ccache-llvm23-v1-${{ matrix.float }}-${{ github.sha }}
+          restore-keys: v4o-ccache-llvm23-v1-${{ matrix.float }}-
+
+      - name: Configure v4o (Release, portable x86-64, ${{ matrix.float }})
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${{ matrix.float }}" = "double" ]; then
+            EXTRA_ARGS+=(-DPBRT_FLOAT_AS_DOUBLE=ON -DPBRT_PGO_MODE=OFF)
+          fi
+          cmake -S v4o -B v4o/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF \
+            -DPBRT_USE_PREGENERATED_RGB_TO_SPECTRUM_TABLES=OFF \
+            "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+
+      - name: Build v4o targets (${{ matrix.float }})
+        run: |
+          set -euo pipefail
+          ccache -z
+          if [ "${{ matrix.float }}" = "float" ]; then
+            ninja -C v4o/build pbrt imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
+            obj=v4o/build/CMakeFiles/pbrt_exe.dir/src/pbrt/cmd/pbrt.cpp.o
+            clang -S -emit-llvm -x ir "$obj" -o - | grep -F '!"ThinLTO", i32 0'
+          else
+            ninja -C v4o/build pbrt imgtool plytool pspec nanovdb2pbrt cyhair2pbrt pbrt_test
+          fi
+          ccache -s
+
+      - name: Run unit tests and CLI checks (${{ matrix.float }})
+        run: |
+          set -euo pipefail
+          ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
+          python3 tools/check_mesh_cli.py v4o/build/pbrt
+          if [ "${{ matrix.float }}" = "float" ]; then
+            python3 tools/check_release_pgo.py v4o/build v4o/build/pbrt_train
+            python3 tools/check_film_cli.py v4o/build/pbrt
+            python3 tools/check_portal_bdpt.py v4o/build/pbrt
+            python3 tools/check_sppm.py v4o/build/pbrt
+            python3 tools/check_transport_cli.py v4o/build/pbrt
+            python3 tools/check_surface_cli.py v4o/build/pbrt
+            python3 tools/check_parity_cli.py v4o/build/pbrt
+            v4o/build/imgtool help >/dev/null
+            v4o/build/plytool help >/dev/null
+            v4o/build/pspec --help >/dev/null
+            v4o/build/nanovdb2pbrt --help >/dev/null
+            (v4o/build/cyhair2pbrt 2>&1 || true) | grep -q 'usage: cyhair2pbrt'
+            v4o/build/rgb2spec_opt 16 /tmp/v4o_ci_r2s.cpp sRGB
+            test -s /tmp/v4o_ci_r2s.cpp
+            rm -f /tmp/v4o_ci_r2s.cpp
+          fi
+
+  cross-platform-cs:
+    name: cs (${{ matrix.os }}, float)
+    needs: changes
+    if: needs.changes.outputs.cs == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: cs
+        shell: bash
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: cs-nuget-${{ matrix.os }}-${{ hashFiles('cs/**/*.csproj') }}
+          restore-keys: cs-nuget-${{ matrix.os }}-
+      - name: Restore, build, test, and verify CLI (Release, float)
+        run: |
+          set -euo pipefail
+          dotnet restore Pbrt.sln
+          dotnet build Pbrt.sln -c Release --no-restore
+          dotnet test Pbrt.sln -c Release --no-build --logger trx --results-directory TestResults
+          python ../tools/check_mesh_cli.py dotnet src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll
+
+  cross-platform-ll:
+    name: ll (${{ matrix.os }}, LLVM 23, Zero-CRT)
+    needs: changes
+    if: needs.changes.outputs.ll == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }} (Linux ARM64)
+        id: cache-llvm-arm64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-arm64-v1
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }} (Linux ARM64)
+        if: matrix.os == 'ubuntu-24.04-arm' && steps.cache-llvm-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-ARM64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH (Linux ARM64)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang" --version
+
+      - name: Cache LLVM ${{ env.LLVM_VER }} (Windows)
+        id: cache-llvm-win
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-${{ matrix.os }}-v1
+
+      - name: Install LLVM ${{ env.LLVM_VER }} (Windows)
+        if: runner.os == 'Windows' && steps.cache-llvm-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VER)/clang+llvm-$($env:LLVM_VER)-$arch.tar.xz"
+          $tarball = Join-Path $env:RUNNER_TEMP "llvm-win.tar.xz"
+          curl.exe -fsSL -o $tarball $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
+          New-Item -ItemType Directory -Force -Path "C:\llvm-23" | Out-Null
+          tar.exe -xf $tarball --strip-components=1 -C "C:\llvm-23"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM" }
+          Remove-Item -Force $tarball
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
+            "C:\llvm-23\include", "C:\llvm-23\share", "C:\llvm-23\libexec", `
+            "C:\llvm-23\lib\*.lib", `
+            "C:\llvm-23\bin\clangd.exe", "C:\llvm-23\bin\clang-tidy.exe", `
+            "C:\llvm-23\bin\clang-repl.exe", "C:\llvm-23\bin\clang-check.exe", `
+            "C:\llvm-23\bin\clang-query.exe", "C:\llvm-23\bin\lldb*.exe", `
+            "C:\llvm-23\bin\flang*.exe", "C:\llvm-23\bin\mlir*.exe"
+
+      - name: Configure LLVM 23 PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "C:\llvm-23\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\llvm-23\bin\clang.exe" --version
+          & "C:\llvm-23\bin\lld-link.exe" --version
+
+      - name: Fetch pinned lml CLI
+        uses: actions/checkout@v4
+        with:
+          repository: lml-pkg/lml
+          ref: cdcd4e6e83625ae24ea5ff6be344857692a24022
+          path: _lml
+          persist-credentials: false
+
+      - name: Bootstrap lml CLI (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          (cd _lml && sh ./bootstrap.sh)
+          echo "$PWD/_lml/build" >> "$GITHUB_PATH"
+
+      - name: Bootstrap lml CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$PWD\_lml\bootstrap.ps1"
+          "$PWD\_lml\build" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache data tables
+        id: cache-ll-data
+        uses: actions/cache@v4
+        with:
+          path: ll/lib/data/bin
+          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
+
+      - name: Generate data tables
+        if: steps.cache-ll-data.outputs.cache-hit != 'true'
+        working-directory: ll
+        run: python tools/gen_tables.py
+
+      - name: Lint, test, build 7 CLIs, and verify Zero-CRT
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          EXE=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
+          lml lint
+          lml test
+          lml build
+          for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
+            (cd "apps/$app" && lml lint && lml build)
+          done
+          (cd apps/imgtool && lml test)
+          python apps/plytool/test_displace.py
+          for bin in \
+            "build/pbrt$EXE" \
+            "apps/imgtool/build/imgtool$EXE" \
+            "apps/plytool/build/plytool$EXE" \
+            "apps/pspec/build/pspec$EXE" \
+            "apps/nanovdb2pbrt/build/nanovdb2pbrt$EXE" \
+            "apps/rgb2spec_opt/build/rgb2spec_opt$EXE" \
+            "apps/cyhair2pbrt/build/cyhair2pbrt$EXE"; do
+            test -f "$bin"
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              out=$(llvm-readobj --needed-libs "$bin")
+              echo "$out" | awk '/NeededLibraries[[:space:]]*\[/{if($0~/\[[[:space:]]*\][[:space:]]*$/){ok=1;next} in_nl=1;next} in_nl&&/^[[:space:]]*\][[:space:]]*$/{ok=1;in_nl=0;next} in_nl&&/[^[:space:]]/{bad=1} END{exit !(ok&&!bad)}'
+            else
+              out=$(llvm-readobj --coff-imports "$bin")
+              python - "$bin" "$out" <<'PY'
+          import re, sys
+          bin_name, out = sys.argv[1], sys.argv[2]
+          blocks = re.findall(r'^\s*(?:Delay)?Import\s*\{\s*$', out, re.M)
+          dlls = [d.strip().lower() for d in re.findall(r'^\s*Name:\s*(.+)$', out, re.M)]
+          assert len(blocks) == len(dlls) and 'kernel32.dll' in dlls, (bin_name, dlls)
+          allowed = {'kernel32.dll', 'ws2_32.dll'} if bin_name.endswith('pbrt.exe') else {'kernel32.dll'}
+          for d in dlls:
+              assert d in allowed, (bin_name, d)
+          print(f'Zero-CRT OK: {bin_name} ({dlls})')
+          PY
+            fi
+          done
+          python ../tools/check_mesh_cli.py "build/pbrt$EXE"
+          python tests/check_film.py "build/pbrt$EXE"
+
+  cross-platform-c:
+    name: c (${{ matrix.os }}, Clang 23, Zero-CRT C23)
+    needs: changes
+    if: needs.changes.outputs.c == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }} (Linux ARM64)
+        id: cache-llvm-arm64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-arm64-v1
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }} (Linux ARM64)
+        if: matrix.os == 'ubuntu-24.04-arm' && steps.cache-llvm-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-ARM64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH (Linux ARM64)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang" --version
+
+      - name: Cache LLVM ${{ env.LLVM_VER }} (Windows)
+        id: cache-llvm-win
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-${{ matrix.os }}-v1
+
+      - name: Install LLVM ${{ env.LLVM_VER }} (Windows)
+        if: runner.os == 'Windows' && steps.cache-llvm-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VER)/clang+llvm-$($env:LLVM_VER)-$arch.tar.xz"
+          $tarball = Join-Path $env:RUNNER_TEMP "llvm-win.tar.xz"
+          curl.exe -fsSL -o $tarball $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
+          New-Item -ItemType Directory -Force -Path "C:\llvm-23" | Out-Null
+          tar.exe -xf $tarball --strip-components=1 -C "C:\llvm-23"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM" }
+          Remove-Item -Force $tarball
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
+            "C:\llvm-23\include", "C:\llvm-23\share", "C:\llvm-23\libexec", `
+            "C:\llvm-23\lib\*.lib", `
+            "C:\llvm-23\bin\clangd.exe", "C:\llvm-23\bin\clang-tidy.exe", `
+            "C:\llvm-23\bin\clang-repl.exe", "C:\llvm-23\bin\clang-check.exe", `
+            "C:\llvm-23\bin\clang-query.exe", "C:\llvm-23\bin\lldb*.exe", `
+            "C:\llvm-23\bin\flang*.exe", "C:\llvm-23\bin\mlir*.exe"
+
+      - name: Configure LLVM 23 PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "C:\llvm-23\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\llvm-23\bin\clang.exe" --version
+          & "C:\llvm-23\bin\lld-link.exe" --version
+
+      - name: "Cache #embed binary LUTs"
+        id: cache-c-data
+        uses: actions/cache@v4
+        with:
+          path: c/data
+          key: c-data-bin-v2-${{ hashFiles('c/tools/gen_tables.py') }}
+
+      - name: "Generate #embed binary LUTs"
+        if: steps.cache-c-data.outputs.cache-hit != 'true'
+        working-directory: c
+        run: python tools/gen_tables.py ../v4o/src/pbrt/util
+
+      - name: Build all 7 CLIs, run 15 unit tests, and verify Zero-CRT
+        working-directory: c
+        run: |
+          set -euo pipefail
+          EXE=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
+          python tools/build.py --mode all --test --check-zero-crt
+          python ../tools/check_mesh_cli.py "build/pbrt$EXE"
+          python ../tools/check_parity_cli.py "build/pbrt$EXE"
+
+  cross-platform-v4o:
+    name: v4o (${{ matrix.os }}, float)
+    needs: changes
+    if: needs.changes.outputs.v4o == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install dependencies (Linux ARM64)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libopenexr-dev \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols pkg-config
+
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+
+      - name: Configure, build all CLIs, test, and verify CLI
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          EXE=""
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            if ! command -v ninja >/dev/null 2>&1; then
+              python -m pip install --quiet ninja
+            fi
+            EXTRA_ARGS+=(-DPBRT_ENABLE_LTO=OFF)
+            EXE=".exe"
+          fi
+          cmake -S v4o -B v4o/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPBRT_PGO_MODE=OFF \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF \
+            "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
+          ninja -C v4o/build pbrt_exe imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
+          ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
+          python tools/check_mesh_cli.py "v4o/build/pbrt$EXE"
+
+  cross-platform-macos:
+    name: macOS ARM64 (c, cs, ll, v4o)
+    needs: changes
+    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true'
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: ${{ needs.changes.outputs.ll == 'true' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      # Port 1: cs (.NET 11)
+      - name: "cs: Set up .NET 11"
+        id: mac-cs-setup
+        if: needs.changes.outputs.cs == 'true'
+        continue-on-error: true
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: "cs: Cache NuGet packages"
+        if: needs.changes.outputs.cs == 'true' && steps.mac-cs-setup.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: cs-nuget-macos-latest-${{ hashFiles('cs/**/*.csproj') }}
+          restore-keys: cs-nuget-macos-latest-
+
+      - name: "cs: Restore, build, test, and verify CLI (Release, float)"
+        id: mac-cs
+        if: needs.changes.outputs.cs == 'true' && steps.mac-cs-setup.outcome == 'success'
+        continue-on-error: true
+        working-directory: cs
+        run: |
+          set -euo pipefail
+          dotnet restore Pbrt.sln
+          dotnet build Pbrt.sln -c Release --no-restore
+          dotnet test Pbrt.sln -c Release --no-build --logger trx --results-directory TestResults
+          python ../tools/check_mesh_cli.py dotnet src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll
+
+      # Shared Homebrew LLVM 23+ for c and ll (kept out of GITHUB_PATH so v4o stays on Apple Clang)
+      - name: Install Homebrew LLVM 23+ (shared by c and ll)
+        id: mac-llvm
+        if: needs.changes.outputs.c == 'true' || needs.changes.outputs.ll == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          brew install llvm
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          echo "bin=$LLVM_BIN" >> "$GITHUB_OUTPUT"
+          "$LLVM_BIN/clang" --version
+          version=$("$LLVM_BIN/opt" --version)
+          if [[ ! "$version" =~ LLVM[[:space:]]version[[:space:]]([0-9]+) ]] || (( BASH_REMATCH[1] < 23 )); then
+            echo "Homebrew LLVM 23 or later is required" >&2
+            exit 1
+          fi
+
+      # Port 2: c (Zero-CRT C23)
+      - name: "Cache #embed binary LUTs"
+        id: cache-c-data
+        if: needs.changes.outputs.c == 'true' && steps.mac-llvm.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: c/data
+          key: c-data-bin-v2-${{ hashFiles('c/tools/gen_tables.py') }}
+
+      - name: "c: Build 7 CLIs, run 15 unit tests, and verify Zero-CRT"
+        id: mac-c
+        if: needs.changes.outputs.c == 'true' && steps.mac-llvm.outcome == 'success'
+        continue-on-error: true
+        working-directory: c
+        run: |
+          set -euo pipefail
+          export PATH="${{ steps.mac-llvm.outputs.bin }}:$PATH"
+          if [ "${{ steps.cache-c-data.outputs.cache-hit }}" != "true" ]; then
+            python tools/gen_tables.py ../v4o/src/pbrt/util
+          fi
+          python tools/build.py --mode all --test --check-zero-crt
+          python ../tools/check_mesh_cli.py build/pbrt
+          python ../tools/check_parity_cli.py build/pbrt
+
+      # Port 3: ll (Zero-CRT LLVM 23)
+      - name: Fetch pinned lml CLI
+        id: mac-lml-checkout
+        if: needs.changes.outputs.ll == 'true' && steps.mac-llvm.outcome == 'success'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: lml-pkg/lml
+          ref: cdcd4e6e83625ae24ea5ff6be344857692a24022
+          path: _lml
+          persist-credentials: false
+
+      - name: Cache ll data tables
+        id: cache-ll-data
+        if: needs.changes.outputs.ll == 'true' && steps.mac-llvm.outcome == 'success' && steps.mac-lml-checkout.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ll/lib/data/bin
+          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
+
+      - name: "ll: Bootstrap lml, lint, test, build 7 CLIs, and verify Zero-CRT"
+        id: mac-ll
+        if: needs.changes.outputs.ll == 'true' && steps.mac-llvm.outcome == 'success' && steps.mac-lml-checkout.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          export PATH="${{ steps.mac-llvm.outputs.bin }}:$PATH"
+          (cd _lml && sh ./bootstrap.sh)
+          export PATH="$PWD/_lml/build:$PATH"
+          cd ll
+          if [ "${{ steps.cache-ll-data.outputs.cache-hit }}" != "true" ]; then
+            python tools/gen_tables.py
+          fi
+          lml lint
+          lml test
+          lml build
+          for app in rgb2spec_opt imgtool plytool cyhair2pbrt nanovdb2pbrt pspec; do
+            (cd "apps/$app" && lml lint && lml build)
+          done
+          (cd apps/imgtool && lml test)
+          python apps/plytool/test_displace.py
+          for bin in \
+            build/pbrt \
+            apps/imgtool/build/imgtool \
+            apps/plytool/build/plytool \
+            apps/pspec/build/pspec \
+            apps/nanovdb2pbrt/build/nanovdb2pbrt \
+            apps/rgb2spec_opt/build/rgb2spec_opt \
+            apps/cyhair2pbrt/build/cyhair2pbrt; do
+            test -f "$bin"
+            libs=$(otool -L "$bin" | awk 'NR > 1 {sub(/^[[:space:]]+/, ""); sub(/ \(compatibility version .*/, ""); print}')
+            if [[ "$libs" != "/usr/lib/libSystem.B.dylib" ]]; then
+              echo "ERROR: unexpected macOS libs for $bin: $libs" >&2
+              exit 1
+            fi
+          done
+          python ../tools/check_mesh_cli.py build/pbrt
+          python tests/check_film.py build/pbrt
+
+      # Port 4: v4o (C++20, uses default Apple Clang)
+      - name: "v4o: Install dependencies, build all CLIs, test, and verify CLI"
+        id: mac-v4o
+        if: needs.changes.outputs.v4o == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          brew install cmake ninja openexr
+          cmake -S v4o -B v4o/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPBRT_PGO_MODE=OFF \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
+          ninja -C v4o/build pbrt_exe imgtool plytool pspec nanovdb2pbrt cyhair2pbrt rgb2spec_opt pbrt_test
+          ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
+          python tools/check_mesh_cli.py v4o/build/pbrt
+
+      - name: Check macOS port outcomes
+        env:
+          NEED_CS: ${{ needs.changes.outputs.cs }}
+          NEED_C: ${{ needs.changes.outputs.c }}
+          NEED_LL: ${{ needs.changes.outputs.ll }}
+          NEED_V4O: ${{ needs.changes.outputs.v4o }}
+          OUT_CS: ${{ steps.mac-cs.outcome }}
+          OUT_C: ${{ steps.mac-c.outcome }}
+          OUT_LL: ${{ steps.mac-ll.outcome }}
+          OUT_V4O: ${{ steps.mac-v4o.outcome }}
+        run: |
+          set -euo pipefail
+          failed=0
+          {
+            echo "### macOS ARM64 port results"
+            echo "| Port | Selected | Outcome |"
+            echo "|---|:---:|:---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          check_port() {
+            local port="$1" needed="$2" outcome="$3"
+            if [ "$needed" != "true" ]; then
+              echo "$port: skipped (unchanged)"
+              echo "| \`$port\` | no | skipped (unchanged) |" >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$outcome" = "success" ]; then
+              echo "$port: PASS"
+              echo "| \`$port\` | yes | PASS |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::macOS $port failed (outcome=$outcome)"
+              echo "| \`$port\` | yes | FAIL (\`$outcome\`) |" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          }
+
+          check_port cs "$NEED_CS" "$OUT_CS"
+          check_port c "$NEED_C" "$OUT_C"
+          check_port ll "$NEED_LL" "$OUT_LL"
+          check_port v4o "$NEED_V4O" "$OUT_V4O"
+          exit "$failed"
+
+  v4-synthetic-parity:
+    name: Upstream v4 synthetic path parity (48 cases)
+    if: github.event_name == 'workflow_dispatch' && inputs.v4_parity == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Cache upstream v4 build
+        id: cache-v4
+        uses: actions/cache@v4
+        with:
+          path: _build-v4
+          key: v4-ref-gcc-${{ hashFiles('v4/CMakeLists.txt', 'v4/src/pbrt/pbrt.h') }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libopenexr-dev \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols pkg-config
+      - name: Build upstream v4 reference
+        if: steps.cache-v4.outputs.cache-hit != 'true'
+        run: |
+          cmake -S v4 -B _build-v4 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
+          ninja -C _build-v4 pbrt
+      - uses: actions/cache@v4
+        id: cache-llvm
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - name: Build c, v4o, cs and run 48-case synthetic path parity against v4
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/llvm-23/bin:$PATH"
+          python3 c/tools/gen_tables.py v4o/src/pbrt/util
+          make -C c BUILD_NATIVE=0 PGO=0 -j apps
+          cmake -S v4o -B v4o/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF \
+            -DPBRT_ENABLE_LTO=OFF \
+            -DPBRT_PGO_MODE=OFF
+          ninja -C v4o/build pbrt_exe
+          dotnet build cs/Pbrt.sln -c Release
+          for bin in c/build/pbrt v4o/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
+            python3 tools/check_path_parity.py "$bin" _build-v4/pbrt
+            python3 tools/check_parity_cli.py --reference _build-v4/pbrt "$bin"
+          done

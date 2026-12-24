@@ -1,0 +1,328 @@
+/*
+ * core/transform.h — 4x4 Affine/Projective Transform matching pbrt-v4
+ * Zero-CRT freestanding C23.
+ */
+#ifndef PBRT_CORE_TRANSFORM_H
+#define PBRT_CORE_TRANSFORM_H
+
+#include "core/vecmath.h"
+
+typedef struct Transform {
+    Mat4 m;
+    Mat4 m_inv;
+    bool swaps_handedness;
+} Transform;
+
+PBRT_INLINE Transform xf_identity(void) {
+    return (Transform){ mat4_identity(), mat4_identity(), false };
+}
+
+PBRT_INLINE Transform xf_from_pair(Mat4 m, Mat4 m_inv) {
+    return (Transform){ m, m_inv, mat4_det3x3(m) < PBRT_F(0.0) };
+}
+
+PBRT_INLINE Transform xf_from_mat4(Mat4 m) {
+    Mat4 inv;
+    if (!mat4_inverse(m, &inv)) inv = mat4_identity();
+    return xf_from_pair(m, inv);
+}
+
+PBRT_INLINE Transform xf_invert(Transform t) {
+    return (Transform){ t.m_inv, t.m, t.swaps_handedness };
+}
+
+PBRT_INLINE Transform xf_compose(Transform a, Transform b) {
+    Mat4 m = mat4_mul(a.m, b.m);
+    Mat4 inv = mat4_mul(b.m_inv, a.m_inv);
+    return (Transform){ m, inv, a.swaps_handedness != b.swaps_handedness };
+}
+
+PBRT_INLINE Transform xf_translate(Vec3f d) {
+    Mat4 m = {{
+        { 1, 0, 0, d.x },
+        { 0, 1, 0, d.y },
+        { 0, 0, 1, d.z },
+        { 0, 0, 0, 1 }
+    }};
+    Mat4 inv = {{
+        { 1, 0, 0, -d.x },
+        { 0, 1, 0, -d.y },
+        { 0, 0, 1, -d.z },
+        { 0, 0, 0,  1 }
+    }};
+    return (Transform){ m, inv, false };
+}
+
+PBRT_INLINE Transform xf_scale(Float x, Float y, Float z) {
+    Mat4 m = {{
+        { x, 0, 0, 0 },
+        { 0, y, 0, 0 },
+        { 0, 0, z, 0 },
+        { 0, 0, 0, 1 }
+    }};
+    Mat4 inv = {{
+        { x != PBRT_F(0.0) ? PBRT_F(1.0) / x : PBRT_F(0.0), 0, 0, 0 },
+        { 0, y != PBRT_F(0.0) ? PBRT_F(1.0) / y : PBRT_F(0.0), 0, 0 },
+        { 0, 0, z != PBRT_F(0.0) ? PBRT_F(1.0) / z : PBRT_F(0.0), 0 },
+        { 0, 0, 0, 1 }
+    }};
+    return (Transform){ m, inv, (x * y * z) < PBRT_F(0.0) };
+}
+
+PBRT_INLINE Transform xf_rotate_x(Float deg) {
+    Float s, c;
+    cf_sincos(pbrt_radians(deg), &s, &c);
+    Mat4 m = {{
+        { 1, 0,  0, 0 },
+        { 0, c, -s, 0 },
+        { 0, s,  c, 0 },
+        { 0, 0,  0, 1 }
+    }};
+    return (Transform){ m, mat4_transpose(m), false };
+}
+
+PBRT_INLINE Transform xf_rotate_y(Float deg) {
+    Float s, c;
+    cf_sincos(pbrt_radians(deg), &s, &c);
+    Mat4 m = {{
+        {  c, 0, s, 0 },
+        {  0, 1, 0, 0 },
+        { -s, 0, c, 0 },
+        {  0, 0, 0, 1 }
+    }};
+    return (Transform){ m, mat4_transpose(m), false };
+}
+
+PBRT_INLINE Transform xf_rotate_z(Float deg) {
+    Float s, c;
+    cf_sincos(pbrt_radians(deg), &s, &c);
+    Mat4 m = {{
+        { c, -s, 0, 0 },
+        { s,  c, 0, 0 },
+        { 0,  0, 1, 0 },
+        { 0,  0, 0, 1 }
+    }};
+    return (Transform){ m, mat4_transpose(m), false };
+}
+
+PBRT_INLINE Transform xf_rotate(Float deg, Vec3f axis) {
+    Vec3f a = v3_norm(axis);
+    Float s, c;
+    cf_sincos(pbrt_radians(deg), &s, &c);
+    Float omc = PBRT_F(1.0) - c;
+    Mat4 m = mat4_identity();
+    m.m[0][0] = a.x * a.x + (PBRT_F(1.0) - a.x * a.x) * c;
+    m.m[0][1] = a.x * a.y * omc - a.z * s;
+    m.m[0][2] = a.x * a.z * omc + a.y * s;
+    m.m[1][0] = a.x * a.y * omc + a.z * s;
+    m.m[1][1] = a.y * a.y + (PBRT_F(1.0) - a.y * a.y) * c;
+    m.m[1][2] = a.y * a.z * omc - a.x * s;
+    m.m[2][0] = a.x * a.z * omc - a.y * s;
+    m.m[2][1] = a.y * a.z * omc + a.x * s;
+    m.m[2][2] = a.z * a.z + (PBRT_F(1.0) - a.z * a.z) * c;
+    return (Transform){ m, mat4_transpose(m), false };
+}
+
+/* Exact pbrt-v4 left-handed LookAt: returns cameraFromWorld (m_inv = worldFromCamera) */
+PBRT_INLINE Transform xf_look_at(Vec3f pos, Vec3f look, Vec3f up) {
+    Mat4 world_from_cam = mat4_identity();
+    world_from_cam.m[0][3] = pos.x;
+    world_from_cam.m[1][3] = pos.y;
+    world_from_cam.m[2][3] = pos.z;
+
+    Vec3f dir = v3_norm(v3_sub(look, pos));
+    Vec3f right = v3_norm(v3_cross(v3_norm(up), dir));
+    Vec3f new_up = v3_cross(dir, right);
+
+    world_from_cam.m[0][0] = right.x;  world_from_cam.m[0][1] = new_up.x; world_from_cam.m[0][2] = dir.x;
+    world_from_cam.m[1][0] = right.y;  world_from_cam.m[1][1] = new_up.y; world_from_cam.m[1][2] = dir.y;
+    world_from_cam.m[2][0] = right.z;  world_from_cam.m[2][1] = new_up.z; world_from_cam.m[2][2] = dir.z;
+
+    Mat4 cam_from_world;
+    if (!mat4_inverse(world_from_cam, &cam_from_world)) cam_from_world = mat4_identity();
+    return xf_from_pair(cam_from_world, world_from_cam);
+}
+
+PBRT_INLINE Transform xf_orthographic(Float znear, Float zfar) {
+    return xf_compose(xf_scale(PBRT_F(1.0), PBRT_F(1.0), PBRT_F(1.0) / (zfar - znear)),
+                      xf_translate((Vec3f){ PBRT_F(0.0), PBRT_F(0.0), -znear }));
+}
+
+PBRT_INLINE Transform xf_perspective(Float fov_deg, Float n, Float f) {
+    Mat4 persp = {{
+        { PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0) },
+        { PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0) },
+        { PBRT_F(0.0), PBRT_F(0.0), f / (f - n), -f * n / (f - n) },
+        { PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0) }
+    }};
+    Float inv_tan = PBRT_F(1.0) / cf_tan(pbrt_radians(fov_deg) * PBRT_F(0.5));
+    return xf_compose(xf_scale(inv_tan, inv_tan, PBRT_F(1.0)), xf_from_mat4(persp));
+}
+
+/* Matrix-level point/vec/normal application */
+PBRT_INLINE Vec3f mat4_apply_point(const Mat4 *m, Vec3f p) {
+    Float xp = m->m[0][0] * p.x + m->m[0][1] * p.y + m->m[0][2] * p.z + m->m[0][3];
+    Float yp = m->m[1][0] * p.x + m->m[1][1] * p.y + m->m[1][2] * p.z + m->m[1][3];
+    Float zp = m->m[2][0] * p.x + m->m[2][1] * p.y + m->m[2][2] * p.z + m->m[2][3];
+    Float wp = m->m[3][0] * p.x + m->m[3][1] * p.y + m->m[3][2] * p.z + m->m[3][3];
+    if (wp == PBRT_F(1.0)) return (Vec3f){ xp, yp, zp };
+    return (Vec3f){ xp / wp, yp / wp, zp / wp };
+}
+
+PBRT_INLINE Vec3f mat4_apply_vec(const Mat4 *m, Vec3f v) {
+    return (Vec3f){
+        cf_fma(m->m[0][2], v.z, cf_fma(m->m[0][0], v.x, m->m[0][1] * v.y)),
+        cf_fma(m->m[1][2], v.z, cf_fma(m->m[1][0], v.x, m->m[1][1] * v.y)),
+        cf_fma(m->m[2][2], v.z, cf_fma(m->m[2][0], v.x, m->m[2][1] * v.y))
+    };
+}
+
+PBRT_INLINE Vec3f mat4_apply_normal(const Mat4 *m_inv, Vec3f n) {
+    return (Vec3f){
+        m_inv->m[0][0] * n.x + m_inv->m[1][0] * n.y + m_inv->m[2][0] * n.z,
+        m_inv->m[0][1] * n.x + m_inv->m[1][1] * n.y + m_inv->m[2][1] * n.z,
+        m_inv->m[0][2] * n.x + m_inv->m[1][2] * n.y + m_inv->m[2][2] * n.z
+    };
+}
+
+/* Transform application helpers */
+PBRT_INLINE Vec3f xf_point(const Transform *t, Vec3f p) { return mat4_apply_point(&t->m, p); }
+PBRT_INLINE Vec3f xf_vec(const Transform *t, Vec3f v) { return mat4_apply_vec(&t->m, v); }
+PBRT_INLINE Vec3f xf_normal(const Transform *t, Vec3f n) { return mat4_apply_normal(&t->m_inv, n); }
+
+PBRT_INLINE Vec3f xf_inv_point(const Transform *t, Vec3f p) { return mat4_apply_point(&t->m_inv, p); }
+PBRT_INLINE Vec3f xf_inv_vec(const Transform *t, Vec3f v) { return mat4_apply_vec(&t->m_inv, v); }
+PBRT_INLINE Vec3f xf_inv_normal(const Transform *t, Vec3f n) { return mat4_apply_normal(&t->m, n); }
+
+PBRT_INLINE Vec3f xf_point_err(const Transform *t, Vec3f p, Vec3f p_err, Vec3f *out_err) {
+    const Mat4 *m = &t->m;
+    Float xp = m->m[0][0] * p.x + m->m[0][1] * p.y + m->m[0][2] * p.z + m->m[0][3];
+    Float yp = m->m[1][0] * p.x + m->m[1][1] * p.y + m->m[1][2] * p.z + m->m[1][3];
+    Float zp = m->m[2][0] * p.x + m->m[2][1] * p.y + m->m[2][2] * p.z + m->m[2][3];
+    Float wp = m->m[3][0] * p.x + m->m[3][1] * p.y + m->m[3][2] * p.z + m->m[3][3];
+    Float g3 = pbrt_gamma(3);
+    Float g3p1 = g3 + PBRT_F(1.0);
+    out_err->x = g3p1 * (cf_fabs(m->m[0][0]) * p_err.x + cf_fabs(m->m[0][1]) * p_err.y + cf_fabs(m->m[0][2]) * p_err.z)
+               + g3   * (cf_fabs(m->m[0][0] * p.x) + cf_fabs(m->m[0][1] * p.y) + cf_fabs(m->m[0][2] * p.z) + cf_fabs(m->m[0][3]));
+    out_err->y = g3p1 * (cf_fabs(m->m[1][0]) * p_err.x + cf_fabs(m->m[1][1]) * p_err.y + cf_fabs(m->m[1][2]) * p_err.z)
+               + g3   * (cf_fabs(m->m[1][0] * p.x) + cf_fabs(m->m[1][1] * p.y) + cf_fabs(m->m[1][2] * p.z) + cf_fabs(m->m[1][3]));
+    out_err->z = g3p1 * (cf_fabs(m->m[2][0]) * p_err.x + cf_fabs(m->m[2][1]) * p_err.y + cf_fabs(m->m[2][2]) * p_err.z)
+               + g3   * (cf_fabs(m->m[2][0] * p.x) + cf_fabs(m->m[2][1] * p.y) + cf_fabs(m->m[2][2] * p.z) + cf_fabs(m->m[2][3]));
+    if (wp == PBRT_F(1.0)) return (Vec3f){ xp, yp, zp };
+    Float inv = PBRT_F(1.0) / wp;
+    *out_err = v3_scale(*out_err, cf_fabs(inv));
+    return (Vec3f){ xp * inv, yp * inv, zp * inv };
+}
+
+PBRT_INLINE Ray xf_ray(const Transform *t, Ray r) {
+    return (Ray){ xf_point(t, r.o), xf_vec(t, r.d), r.time, r.medium_id };
+}
+
+PBRT_INLINE Ray xf_inv_ray(const Transform *t, Ray r) {
+    return (Ray){ xf_inv_point(t, r.o), xf_inv_vec(t, r.d), r.time, r.medium_id };
+}
+
+/* Exact pbrt-v4 Transform::ApplyInverse(const Ray &, Float *tMax) with Point3fi origin error. */
+PBRT_INLINE Ray xf_inv_ray_tmax(const Transform *t, Ray r, Float *t_max) {
+    const Mat4 *m = &t->m_inv;
+    Float x = r.o.x, y = r.o.y, z = r.o.z;
+    Float xp, yp, zp, wp, ex, ey, ez;
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        Float p00 = m->m[0][0] * x, p01 = m->m[0][1] * y, p02 = m->m[0][2] * z;
+        Float p10 = m->m[1][0] * x, p11 = m->m[1][1] * y, p12 = m->m[1][2] * z;
+        Float p20 = m->m[2][0] * x, p21 = m->m[2][1] * y, p22 = m->m[2][2] * z;
+        xp = (p00 + p01) + (p02 + m->m[0][3]);
+        yp = (p10 + p11) + (p12 + m->m[1][3]);
+        zp = (p20 + p21) + (p22 + m->m[2][3]);
+        wp = (m->m[3][0] * x + m->m[3][1] * y) + (m->m[3][2] * z + m->m[3][3]);
+        Float g3 = pbrt_gamma(3);
+        ex = g3 * (cf_fabs(p00) + cf_fabs(p01) + cf_fabs(p02) + cf_fabs(m->m[0][3]));
+        ey = g3 * (cf_fabs(p10) + cf_fabs(p11) + cf_fabs(p12) + cf_fabs(m->m[1][3]));
+        ez = g3 * (cf_fabs(p20) + cf_fabs(p21) + cf_fabs(p22) + cf_fabs(m->m[2][3]));
+    }
+    Float lx = ex == PBRT_F(0.0) ? xp : pbrt_next_float_down(xp - ex);
+    Float hx = ex == PBRT_F(0.0) ? xp : pbrt_next_float_up(xp + ex);
+    Float ly = ey == PBRT_F(0.0) ? yp : pbrt_next_float_down(yp - ey);
+    Float hy = ey == PBRT_F(0.0) ? yp : pbrt_next_float_up(yp + ey);
+    Float lz = ez == PBRT_F(0.0) ? zp : pbrt_next_float_down(zp - ez);
+    Float hz = ez == PBRT_F(0.0) ? zp : pbrt_next_float_up(zp + ez);
+    if (wp != PBRT_F(1.0)) {
+        Float a0 = lx / wp, a1 = hx / wp;
+        lx = pbrt_next_float_down(a0 < a1 ? a0 : a1);
+        hx = pbrt_next_float_up(a0 > a1 ? a0 : a1);
+        Float b0 = ly / wp, b1 = hy / wp;
+        ly = pbrt_next_float_down(b0 < b1 ? b0 : b1);
+        hy = pbrt_next_float_up(b0 > b1 ? b0 : b1);
+        Float c0 = lz / wp, c1 = hz / wp;
+        lz = pbrt_next_float_down(c0 < c1 ? c0 : c1);
+        hz = pbrt_next_float_up(c0 > c1 ? c0 : c1);
+    }
+    /* Match CPU v4 y-first FMA order for ApplyInverse(Vector3f), LengthSquared, and Dot */
+    Vec3f d = {
+        cf_fma(m->m[0][2], r.d.z, cf_fma(m->m[0][0], r.d.x, m->m[0][1] * r.d.y)),
+        cf_fma(m->m[1][2], r.d.z, cf_fma(m->m[1][0], r.d.x, m->m[1][1] * r.d.y)),
+        cf_fma(m->m[2][2], r.d.z, cf_fma(m->m[2][0], r.d.x, m->m[2][1] * r.d.y))
+    };
+    Float l2 = cf_fma(d.z, d.z, cf_fma(d.x, d.x, d.y * d.y));
+    if (l2 > PBRT_F(0.0)) {
+        Float ox_e = (hx - lx) * PBRT_F(0.5);
+        Float oy_e = (hy - ly) * PBRT_F(0.5);
+        Float oz_e = (hz - lz) * PBRT_F(0.5);
+        Float dt = cf_fma(cf_fabs(d.z), oz_e, cf_fma(cf_fabs(d.x), ox_e, cf_fabs(d.y) * oy_e)) / l2;
+        Float ddx = d.x * dt, ddy = d.y * dt, ddz = d.z * dt;
+        lx = pbrt_next_float_down(lx + ddx);
+        hx = pbrt_next_float_up(hx + ddx);
+        ly = pbrt_next_float_down(ly + ddy);
+        hy = pbrt_next_float_up(hy + ddy);
+        lz = pbrt_next_float_down(lz + ddz);
+        hz = pbrt_next_float_up(hz + ddz);
+        if (t_max) *t_max -= dt;
+    }
+    Vec3f o = { (lx + hx) * PBRT_F(0.5), (ly + hy) * PBRT_F(0.5), (lz + hz) * PBRT_F(0.5) };
+    return (Ray){ o, d, r.time, r.medium_id };
+}
+
+PBRT_INLINE RayDiff xf_ray_diff(const Transform *t, RayDiff rd) {
+    RayDiff out;
+    out.ray = xf_ray(t, rd.ray);
+    out.has_diffs = rd.has_diffs;
+    if (rd.has_diffs) {
+        out.rx_o = xf_point(t, rd.rx_o);
+        out.rx_d = xf_vec(t, rd.rx_d);
+        out.ry_o = xf_point(t, rd.ry_o);
+        out.ry_d = xf_vec(t, rd.ry_d);
+    }
+    return out;
+}
+
+PBRT_INLINE Bounds3f xf_bounds(const Transform *t, Bounds3f b) {
+    Bounds3f bt = bounds3f_empty();
+    for (i32 i = 0; i < 8; ++i)
+        bt = bounds3f_union_pt(bt, xf_point(t, bounds3f_corner(b, i)));
+    return bt;
+}
+
+PBRT_INLINE SurfaceInteraction xf_surface_interaction(const Transform *t, const SurfaceInteraction *si) {
+    SurfaceInteraction r = *si;
+    r.p = xf_point_err(t, si->p, si->p_err, &r.p_err);
+    r.n = v3_norm_y_first(xf_normal(t, si->n));
+    r.wo = v3_norm_y_first(xf_vec(t, si->wo));
+    r.dpdu = xf_vec(t, si->dpdu);
+    r.dpdv = xf_vec(t, si->dpdv);
+    r.dndu = xf_normal(t, si->dndu);
+    r.dndv = xf_normal(t, si->dndv);
+    r.shading.n = v3_norm_y_first(xf_normal(t, si->shading.n));
+    r.shading.dpdu = xf_vec(t, si->shading.dpdu);
+    r.shading.dpdv = xf_vec(t, si->shading.dpdv);
+    r.shading.dndu = xf_normal(t, si->shading.dndu);
+    r.shading.dndv = xf_normal(t, si->shading.dndv);
+    r.shading.n = v3_face_forward(r.shading.n, r.n);
+    r.dpdx = xf_vec(t, si->dpdx);
+    r.dpdy = xf_vec(t, si->dpdy);
+    return r;
+}
+
+#endif /* PBRT_CORE_TRANSFORM_H */

@@ -1839,10 +1839,11 @@ public sealed class NanoVDBMedium : Medium
                     {
                         Float dNorm = (Float)d * invMajD;
 #endif
+                        Float sn = majD - (Float)d;
                         Float pAbsorb = pAbsFac * dNorm;
                         Float pScat = albedo * dNorm;
                         Float pAS = pAbsorb + pScat;
-                        Float pNull = FMath.Max(0, 1 - pAS);
+                        Float pNull = sn > 0 ? FMath.Max(0, 1 - pAS) : 0;
                         Float sumW = pAS + pNull;
                         Float up = um * sumW;
                         if (up == sumW)
@@ -1856,6 +1857,11 @@ public sealed class NanoVDBMedium : Medium
 
                         if (up < pAS)
                         {
+                            if (!(pScat > 0))
+                            {
+                                GC.KeepAlive(densityFloatGrid);
+                                return MediumTrackingResult.Absorbed;
+                            }
                             tScatter = t;
                             pScatter = MajorantPoint(rayO, rd, t);
                             rlScale = rl;
@@ -1864,13 +1870,17 @@ public sealed class NanoVDBMedium : Medium
                         }
 
                         // Null scattering: beta and r_u are unchanged; r_l *= majD / (majD - d).
-                        Float sn = majD - (Float)d;
                         if (sn <= 0)
                         {
                             GC.KeepAlive(densityFloatGrid);
                             return MediumTrackingResult.Absorbed;
                         }
                         rl *= majD / sn;
+                        if (!Float.IsFinite(rl))
+                        {
+                            GC.KeepAlive(densityFloatGrid);
+                            return MediumTrackingResult.Absorbed;
+                        }
                     }
                     else if (d < 0f)
                     {

@@ -122,6 +122,23 @@ TEST(RNG, Double) {
     }
 }
 
+TEST(RNG, OneMinusEpsilonBounds) {
+    RNG rf(0, 0x2b16c678cd61d75aULL);
+    float f = rf.Uniform<float>();
+    EXPECT_LT(f, 1.0f);
+    EXPECT_EQ(f, FloatOneMinusEpsilon);
+
+    RNG rd_tail(0, 0x2b16c678cd61d75aULL);
+    double d_tail = rd_tail.Uniform<double>();
+    EXPECT_GT(d_tail, double(FloatOneMinusEpsilon));
+    EXPECT_LT(d_tail, 1.0);
+
+    RNG rd_max(0, 0xadf2bdec1e6a2b31ULL);
+    double d_max = rd_max.Uniform<double>();
+    EXPECT_LT(d_max, 1.0);
+    EXPECT_EQ(d_max, DoubleOneMinusEpsilon);
+}
+
 #if 0
 TEST(RNG, ImageVis) {
     constexpr int nseeds = 256, ndims = 512;

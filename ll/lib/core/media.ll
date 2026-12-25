@@ -4458,26 +4458,30 @@ sample_d:
   br i1 %d_pos, label %eval_ev, label %step_cont
 
 eval_ev:
-  ; Algebraic simplification (exact): multiply comparisons by maj_d > 0 -> null-first hot path in 2 FP ops!
-  %scale_d = call float @llvm.maxnum.f32(float %maj_d, float %d)
+  ; Algebraic simplification (exact): multiply comparisons by maj_d > 0.
+  ; Never enter null-scatter when d >= maj_d (sn_d <= 0), preventing subnormal u_ev*d == d phantom absorption.
+  %sn_d = fsub float %maj_d, %d
+  %can_null = fcmp ogt float %sn_d, 0.0
+  %scale_d = select i1 %can_null, float %maj_d, float %d
   %u_sc_d = fmul float %u_ev, %scale_d
-  %is_null = fcmp oge float %u_sc_d, %d
-  br i1 %is_null, label %null_nz, label %chk_abs
+  %ge_d = fcmp oge float %u_sc_d, %d
+  %is_null = and i1 %can_null, %ge_d
+  br i1 %is_null, label %upd_null, label %chk_abs
 
 chk_abs:
   %abs_thr = fmul float %p_abs_fac, %d
   %is_abs = fcmp olt float %u_sc_d, %abs_thr
-  br i1 %is_abs, label %ret_abs, label %ret_sca
-
-null_nz:
-  %sn_d = fsub float %maj_d, %d
-  %sn_ok = fcmp ogt float %sn_d, 0.0
-  br i1 %sn_ok, label %upd_null, label %ret_abs
+  %not_abs = xor i1 %is_abs, true
+  %has_sca = fcmp olt float %p_abs_fac, 1.0
+  %do_sca = and i1 %not_abs, %has_sca
+  br i1 %do_sca, label %ret_sca, label %ret_abs
 
 upd_null:
   %rl_fac = fdiv float %maj_d, %sn_d
   %rl_nz = fmul float %rl_in, %rl_fac
-  br label %step_cont
+  %rl_abs = call float @llvm.fabs.f32(float %rl_nz)
+  %rl_fin = fcmp olt float %rl_abs, 0x7FF0000000000000
+  br i1 %rl_fin, label %step_cont, label %ret_abs
 
 step_cont:
   %rl_next = phi float [ %rl_in, %sample_d ], [ %rl_nz, %upd_null ]

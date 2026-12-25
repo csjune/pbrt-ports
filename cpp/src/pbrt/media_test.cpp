@@ -512,4 +512,36 @@ TEST(NanoVDBMedium, AchromaticRatioAndDeltaMatchSampleTMaj) {
     EXPECT_NEAR(sumFast / N, expectedTr, 0.03);
     EXPECT_NEAR(double(scatFast) / N, double(scatRef) / N, 0.03);
 }
+
+TEST(NanoVDBMedium, Iss75NoPhantomNullScatterAtMajorant) {
+    // 49.0f * (1.0f / 49.0f) == 0.99999994f < 1.0f in IEEE-754 float32.
+    // Pure scattering (sigma_a == 0) with d == majD == 49.0f and u_ev == FloatOneMinusEpsilon
+    // must scatter rather than falling into null-scatter and zeroing beta.
+    nanovdb::GridBuilder<float> builder(0.f);
+    builder.setGridClass(nanovdb::GridClass::FogVolume);
+    auto acc = builder.getAccessor();
+    for (int z = 0; z < 8; ++z)
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x)
+                acc.setValue(nanovdb::Coord(x, y, z), 49.f);
+    auto handle = builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+        1.0, nanovdb::Vec3d(0, 0, 0), "density");
+    ConstantSpectrum sa(0.f), ss(1.f);
+    NanoVDBMedium nvdb(Transform(), &sa, &ss, 1.f, 0.f, std::move(handle), {}, 0.f, 0.f,
+                       1.f, Allocator());
+    ASSERT_TRUE(nvdb.IsAchromatic());
+
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
+    Ray ray(Point3f(1.5f, 3.5f, 3.5f), Vector3f(1.f, 0.f, 0.f), 0.f, &nvdb);
+    RNG rng(0, 0xadf2bdec1e6a2b31ULL);
+    SampledSpectrum L(0.f), beta(1.f), ru(1.f), rl(1.f);
+    Point3f sp;
+    PhaseFunction pf;
+    int depth = 0;
+    int64_t inter = 0;
+    int rc = nvdb.DeltaTrackAchromatic(ray, 5.f, 0.5f, rng, lambda, depth, 5, L, beta, ru,
+                                       rl, &sp, &pf, &inter);
+    EXPECT_EQ(rc, 1);
+    EXPECT_TRUE(bool(beta));
+}
 #endif

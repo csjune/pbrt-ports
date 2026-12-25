@@ -3128,8 +3128,9 @@ inline fn nvdbDeltaImpl(
                         }
                     }
 
+                    const sn_d = maj_d - d_val;
                     const p_as = p_abs + p_sca;
-                    if (p_as <= 1.0) {
+                    if (sn_d > 0.0 and p_as <= 1.0) {
                         @branchHint(.likely);
                         if (u_ev < p_abs) return .absorbed;
                         if (u_ev < p_as) {
@@ -3138,22 +3139,18 @@ inline fn nvdbDeltaImpl(
                             hit.rl_scale = rl_scale;
                             return .scattered;
                         }
+                        // Null scatter (sn_d > 0 guaranteed)
+                        rl_scale *= maj_d / sn_d;
+                        if (!m.cfIsfinite(rl_scale)) return .absorbed;
+                        t_cur = t_next;
                     } else {
-                        // Rare trilinear overshoot above majorant: p_null == 0, normalize over p_as
+                        // d >= maj_d (sn_d <= 0) or FP overshoot p_as > 1: p_null == 0, normalize over {abs, sca}
                         const up = u_ev * p_as;
-                        if (up < p_abs) return .absorbed;
-                        if (!(p_sca > 0.0)) return .absorbed;
+                        if (up < p_abs or !(p_sca > 0.0)) return .absorbed;
                         hit.t = t_next * ray.inv_length;
                         hit.rl_scale = rl_scale;
                         return .scattered;
                     }
-
-                    // Null scatter
-                    const sn_d = maj_d - d_val;
-                    if (!(sn_d > 0.0)) return .absorbed;
-                    rl_scale *= maj_d / sn_d;
-                    if (!m.cfIsfinite(rl_scale)) return .absorbed;
-                    t_cur = t_next;
                 }
             }
         }
@@ -3659,6 +3656,34 @@ test "NanoVdbMedium: majorant, generic sampleTMaj, fused achromatic ratio & delt
     const unscat_frac = @as(f64, @floatFromInt(n_unscattered)) / @as(f64, @floatFromInt(n_trials));
     try t.expectApproxEqAbs(exact_tr, unscat_frac, 0.025);
     try t.expect(n_scattered > n_absorbed); // albedo = 0.9 -> ~9x more scattering than absorption!
+
+    // ISS-75: d == maj_d == 49.0 (49 * (1/49) == 1 - 1 ULP in f32) with pure scattering (sigma_a == 0)
+    // and u_ev == OneMinusEpsilon must NEVER phantom-absorb via null-scatter!
+    const dg49 = try buildSyntheticNvdb(alloc, "density", 49.0, false);
+    const id49 = try store.add(alloc, try Medium.initNanoVdbOwned(alloc, dg49, null, .{
+        .sigma_a = SpecParam.constant(0.0),
+        .sigma_s = SpecParam.constant(1.0),
+        .sigma_scale = 1.0,
+        .g = 0.0,
+    }));
+    const nv49 = &store.getConst(id49).?.nanovdb;
+    var acc49 = nv49.nvdb_density.?.initAccessor();
+    var rng49 = PbrtRNG.init(0, 0xadf2bdec1e6a2b31);
+    const res49 = nv49.deltaTrackAchromaticAcc(
+        Ray.init(Vec3.init(1.5, 3.5, 3.5), Vec3.init(1.0, 0.0, 0.0), 0.0, 0.0),
+        5.0,
+        0.5,
+        &rng49,
+        &acc49,
+        null,
+        null,
+        null,
+        false,
+        spec.specSplat(1.0),
+        1.0,
+        null,
+    );
+    try t.expectEqual(DeltaTrackStatus.scattered, res49.status);
 
     // 2) Emissive NanoVDB (density + temperature blackbody) + sampleTMajShadow + sampleTMajVolpath
     const dg2 = try buildSyntheticNvdb(alloc, "density", 0.5, false);

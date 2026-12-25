@@ -2456,6 +2456,28 @@ static void test_nvdb_dda_positive_and_negative_rays(void) {
         EXPECT_TRUE(n_events > 0);
     }
 
+    /* ISS-75: pure scattering (sigma_a == 0) must NEVER phantom-absorb at d == maj_d even
+     * when u_ev == FloatOneMinusEpsilon (0xadf2bdec1e6a2b31 produces u_ev = 1 - 2^-24). */
+    PbrtMedium m_pure;
+    EXPECT_TRUE(pbrt_medium_init_nanovdb(
+        &m_pure, xf_identity(), g, false, nullptr, false,
+        pbrt_spec_param_const(PBRT_F(0.0)), pbrt_spec_param_const(PBRT_F(1.0)),
+        PBRT_F(49.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
+    for (i32 i = 0; i < 64; ++i) {
+        PbrtRNG r_p = (i == 0) ? pbrt_rng_make(0ull, 0xadf2bdec1e6a2b31ull)
+                               : pbrt_rng_make(0x750000ull + (u64)i, 13ull);
+        SampledSpectrum L = spec_splat(PBRT_F(0.0));
+        Float out_t = PBRT_F(0.0), out_rl = PBRT_F(1.0), out_g = PBRT_F(0.0);
+        Ray r0 = ray_make(vec3(PBRT_F(-2.0), PBRT_F(2.375), PBRT_F(2.625)),
+                          vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.0), -1);
+        i32 ev = pbrt_medium_nvdb_delta_track_achrom(
+            &m_pure, r0, PBRT_F(16.0), PBRT_F(0.5), &r_p, &swl, false,
+            spec_splat(PBRT_F(1.0)), PBRT_F(1.0), &L, &out_t, &out_rl, &out_g);
+        EXPECT_TRUE(ev != 2);
+        EXPECT_TRUE(cf_isfinite(out_rl));
+    }
+    pbrt_medium_destroy(&m_pure);
+
     pbrt_medium_destroy(&m);
 }
 

@@ -126,12 +126,12 @@ PBRT_CPU_GPU inline void RNG::SetSequence(uint64_t sequenceIndex, uint64_t seed)
 
 template <>
 PBRT_CPU_GPU inline float RNG::Uniform<float>() {
-    return std::min<float>(OneMinusEpsilon, Uniform<uint32_t>() * 0x1p-32f);
+    return std::min<float>(FloatOneMinusEpsilon, Uniform<uint32_t>() * 0x1p-32f);
 }
 
 template <>
 PBRT_CPU_GPU inline double RNG::Uniform<double>() {
-    return std::min<double>(OneMinusEpsilon, Uniform<uint64_t>() * 0x1p-64);
+    return std::min<double>(DoubleOneMinusEpsilon, Uniform<uint64_t>() * 0x1p-64);
 }
 
 PBRT_CPU_GPU inline void RNG::Advance(int64_t idelta) {

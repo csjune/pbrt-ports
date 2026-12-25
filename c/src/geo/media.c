@@ -1956,8 +1956,9 @@ PBRT_INLINE i32 nvdb_delta_impl(const PbrtNvdbTracking *tr, const PbrtTrackingRa
                         }
                     }
 
+                    Float sn_d = maj_d - d;
                     Float p_as = p_abs + p_sca;
-                    if (PBRT_LIKELY(p_as <= PBRT_F(1.0))) {
+                    if (PBRT_LIKELY(sn_d > PBRT_F(0.0) && p_as <= PBRT_F(1.0))) {
                         if (u_ev < p_abs)
                             return 2;
                         if (u_ev < p_as) {
@@ -1967,26 +1968,20 @@ PBRT_INLINE i32 nvdb_delta_impl(const PbrtNvdbTracking *tr, const PbrtTrackingRa
                             hit->rl_scale = rl_scale;
                             return 1;
                         }
-                    } else {
-                        /* Rare trilinear overshoot above majorant: p_null == 0, normalize over p_as */
-                        Float up = u_ev * p_as;
-                        if (up < p_abs)
+                        /* Null scatter (sn_d > 0 guaranteed) */
+                        rl_scale *= maj_d / sn_d;
+                        if (!cf_isfinite(rl_scale))
                             return 2;
-                        if (!(p_sca > PBRT_F(0.0)))
+                        t_cur = t_next;
+                    } else {
+                        /* d >= maj_d (sn_d <= 0) or FP overshoot p_as > 1: p_null == 0, normalize over {abs, sca} */
+                        Float up = u_ev * p_as;
+                        if (up < p_abs || !(p_sca > PBRT_F(0.0)))
                             return 2;
                         hit->t = t_next * ray->inv_length;
                         hit->rl_scale = rl_scale;
                         return 1;
                     }
-
-                    /* Null scatter */
-                    Float sn_d = maj_d - d;
-                    if (!(sn_d > PBRT_F(0.0)))
-                        return 2;
-                    rl_scale *= maj_d / sn_d;
-                    if (!cf_isfinite(rl_scale))
-                        return 2;
-                    t_cur = t_next;
                 }
             }
         }

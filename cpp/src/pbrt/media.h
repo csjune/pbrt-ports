@@ -1336,9 +1336,10 @@ class NanoVDBMedium {
                         Float pAbs = achromPAbs * dNorm;
                         Float pSca = achromPSca * dNorm;
                         Float pAS = pAbs + pSca;
+                        Float snD = majD - d;
                         Float um = rng.Uniform<Float>();
                         int mode;
-                        if (pAS <= Float(1)) {
+                        if (snD > Float(0) && pAS <= Float(1)) {
                             mode = (um < pAbs) ? 0 : ((um < pAS) ? 1 : 2);
                         } else {
                             Float up = um * pAS;

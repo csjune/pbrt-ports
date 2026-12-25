@@ -160,10 +160,16 @@ def suite(args):
                     return
                 ref = average([frame(args.reference, i) for i in range(args.seeds)])
                 out = average([frame(args.renderer, i) for i in range(args.seeds)])
+                self.assertTrue(all(map(math.isfinite, out)), f'{name}: non-finite output')
                 mae = math.fsum(abs(x - y) for x, y in zip(out, ref)) / len(ref)
                 delta = 100 * (math.fsum(out) / math.fsum(ref) - 1)
                 print(f'{name}: MAE {mae:.9g} mean RGB {delta:+.6f}%', flush=True)
-                self.assertLessEqual(mae, 1e-5, f'{name}: path parity, not an energy-bias test')
+                max_rel_mean = getattr(args, 'max_rel_mean', None)
+                if max_rel_mean is not None:
+                    self.assertLessEqual(abs(delta), max_rel_mean,
+                                         f'{name}: mean RGB energy delta {delta:+.4f}% exceeds ±{max_rel_mean}%')
+                else:
+                    self.assertLessEqual(mae, 1e-5, f'{name}: path parity, not an energy-bias test')
 
     def add(name, text, w=24, h=16, source=None, repeat=False):
         if args.case and name not in args.case:
@@ -198,10 +204,14 @@ if __name__ == '__main__':
     parser.add_argument('--spp', type=int, default=32, help='small surfaces only; not SPPM, MLT or external scenes')
     parser.add_argument('--seeds', type=int, default=1)
     parser.add_argument('--threads', type=int, default=1)
+    parser.add_argument('--max-rel-mean', type=float, default=None,
+                        help='Check mean RGB energy bias within +/-PCT%% instead of strict 1e-5 per-pixel MAE')
     parser.add_argument('--scenes', type=Path)
     args = parser.parse_args()
     args.renderer = args.renderer.resolve(strict=True)
     args.reference = args.reference.resolve(strict=True)
     if args.renderer.samefile(args.reference) or min(args.seeds, args.spp, args.threads) < 1:
         parser.error('supply distinct executables and positive sample, seed and thread counts')
+    if args.max_rel_mean is not None and args.max_rel_mean <= 0:
+        parser.error('--max-rel-mean must be positive')
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(suite(args)).wasSuccessful())

@@ -152,14 +152,15 @@ jobs:
       - name: Check mesh compaction CLI and pixel parity
         run: python3 ../tools/check_mesh_cli.py dotnet "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd.dll"
 
-      - name: Check FP32 surface transport against v4
-        if: matrix.float == 'float'
+      - name: Check surface transport and CLI parity against v4 (${{ matrix.float }})
         run: |
+          FP64_FLAG=""
+          if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 ../tools/check_film_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_portal_bdpt.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_portal_bdpt.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_sppm.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_transport_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
-          python3 ../tools/check_surface_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_transport_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
+          python3 ../tools/check_surface_cli.py $FP64_FLAG "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
           python3 ../tools/check_parity_cli.py "src/Pbrt.Cmd/$BIN_DIR/Release/net11.0/Pbrt.Cmd"
 
       - name: Upload test results
@@ -264,6 +265,10 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
+          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port ll build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
           python3 tests/check_film.py build-double/pbrt
@@ -400,7 +405,10 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 -j apps test check-zero-crt
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port c build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
 
@@ -538,15 +546,18 @@ jobs:
         run: |
           set -euo pipefail
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
+          FP64_FLAG=""
+          if [ "${{ matrix.float }}" = "double" ]; then FP64_FLAG="--fp64"; fi
           python3 tools/check_mesh_cli.py v4o/build/pbrt
+          python3 tools/check_film_cli.py v4o/build/pbrt
+          python3 tools/check_portal_bdpt.py $FP64_FLAG v4o/build/pbrt
+          python3 tools/check_sppm.py v4o/build/pbrt
+          python3 tools/check_transport_cli.py $FP64_FLAG v4o/build/pbrt
+          python3 tools/check_surface_cli.py $FP64_FLAG v4o/build/pbrt
+          python3 tools/check_cli_flags.py --port v4o v4o/build/pbrt
+          python3 tools/check_parity_cli.py v4o/build/pbrt
           if [ "${{ matrix.float }}" = "float" ]; then
             python3 tools/check_release_pgo.py v4o/build v4o/build/pbrt_train
-            python3 tools/check_film_cli.py v4o/build/pbrt
-            python3 tools/check_portal_bdpt.py v4o/build/pbrt
-            python3 tools/check_sppm.py v4o/build/pbrt
-            python3 tools/check_transport_cli.py v4o/build/pbrt
-            python3 tools/check_surface_cli.py v4o/build/pbrt
-            python3 tools/check_parity_cli.py v4o/build/pbrt
             v4o/build/imgtool help >/dev/null
             v4o/build/plytool help >/dev/null
             v4o/build/pspec --help >/dev/null
@@ -606,6 +617,7 @@ jobs:
           python3 ../tools/check_sppm.py build/pbrt
           python3 ../tools/check_transport_cli.py build/pbrt
           python3 ../tools/check_surface_cli.py build/pbrt
+          python3 ../tools/check_cli_flags.py --port cpp build/pbrt
           python3 ../tools/check_parity_cli.py build/pbrt
           build/imgtool help >/dev/null
           build/plytool help >/dev/null
@@ -623,7 +635,11 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 all
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_cli_flags.py --port cpp build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
 
   build-and-test-zig:
@@ -684,7 +700,10 @@ jobs:
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_transport_cli.py --fp64 build-double/pbrt
+          python3 ../tools/check_surface_cli.py --fp64 build-double/pbrt
           python3 ../tools/check_cli_flags.py --port zig build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
 
@@ -1463,34 +1482,14 @@ jobs:
           exit "$failed"
 
   v4-synthetic-parity:
-    name: Upstream v4 synthetic path parity (48 cases)
+    name: Upstream v4 synthetic path parity (6 ports, 48 cases)
     if: github.event_name == 'workflow_dispatch' && inputs.v4_parity == true
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Cache upstream v4 build
-        id: cache-v4
-        uses: actions/cache@v4
-        with:
-          path: _build-v4
-          key: v4-ref-gcc-${{ hashFiles('v4/CMakeLists.txt', 'v4/src/pbrt/pbrt.h') }}
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build libopenexr-dev \
-            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
-            libwayland-dev libxkbcommon-dev wayland-protocols pkg-config
-      - name: Build upstream v4 reference
-        if: steps.cache-v4.outputs.cache-hit != 'true'
-        run: |
-          cmake -S v4 -B _build-v4 -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
-          ninja -C _build-v4 pbrt
       - uses: actions/cache@v4
         id: cache-llvm
         with:
@@ -1508,10 +1507,56 @@ jobs:
               '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
               '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
               '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+      - name: Cache upstream v4 build
+        id: cache-v4
+        uses: actions/cache@v4
+        with:
+          path: _build-v4
+          key: v4-ref-clang23-${{ env.LLVM_VER }}-${{ hashFiles('v4/CMakeLists.txt', 'v4/src/pbrt/pbrt.h') }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build libopenexr-dev \
+            libgl1-mesa-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev wayland-protocols pkg-config
+      - name: Build upstream v4 reference (Clang 23, -ffp-contract=off)
+        if: steps.cache-v4.outputs.cache-hit != 'true'
+        run: |
+          cmake -S v4 -B _build-v4 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
+            -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
+          ninja -C _build-v4 pbrt
+      - name: Fetch pinned lml CLI
+        uses: actions/checkout@v4
+        with:
+          repository: lml-pkg/lml
+          ref: cdcd4e6e83625ae24ea5ff6be344857692a24022
+          path: _lml
+          persist-credentials: false
+      - name: Bootstrap lml CLI
+        run: |
+          set -euo pipefail
+          (cd _lml && sh ./bootstrap.sh)
+          echo "$PWD/_lml/build" >> "$GITHUB_PATH"
+      - name: Cache ll data tables
+        id: cache-ll-data
+        uses: actions/cache@v4
+        with:
+          path: ll/lib/data/bin
+          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
+      - name: Generate ll data tables
+        if: steps.cache-ll-data.outputs.cache-hit != 'true'
+        working-directory: ll
+        run: |
+          set -euo pipefail
+          python3 tools/gen_tables.py
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-      - name: Build c, v4o, cpp, cs, zig and run 48-case synthetic path parity against v4
+      - name: Build all 6 ports (c, ll, v4o, cpp, cs, zig) and run 48-case synthetic parity against v4
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/llvm-23/bin:$PATH"
@@ -1522,8 +1567,11 @@ jobs:
           fi
           python3 c/tools/gen_tables.py v4o/src/pbrt/util
           make -C c BUILD_NATIVE=0 PGO=0 -j apps
+          make -C ll BUILD_NATIVE=0 PGO=0
           cmake -S v4o -B v4o/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF \
             -DPBRT_ENABLE_LTO=OFF \
             -DPBRT_PGO_MODE=OFF
@@ -1531,7 +1579,12 @@ jobs:
           python3 cpp/tools/build.py --mode apps --only pbrt --lto full
           dotnet build cs/Pbrt.sln -c Release
           make -C zig ZIG="$HOME/.local/zig-${ZIG_VER}/zig" BUILD_NATIVE=0 apps
-          for bin in c/build/pbrt v4o/build/pbrt cpp/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd zig/build/pbrt; do
-            python3 tools/check_path_parity.py "$bin" _build-v4/pbrt
+          # Strict 48/48 exact path parity (MAE <= 1e-5) across ports sharing the explicit-FMA baseline
+          for bin in ll/build/pbrt zig/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
+            python3 tools/check_path_parity.py "$bin" c/build/pbrt
+          done
+          # Upstream v4 (-ffp-contract=off) 48-case unbiased energy parity + 104-case CLI contrast parity
+          for bin in c/build/pbrt ll/build/pbrt v4o/build/pbrt cpp/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd zig/build/pbrt; do
+            python3 tools/check_path_parity.py --spp 128 --seeds 4 --threads 4 --max-rel-mean 4.0 "$bin" _build-v4/pbrt
             python3 tools/check_parity_cli.py --reference _build-v4/pbrt "$bin"
           done

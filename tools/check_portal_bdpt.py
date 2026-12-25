@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """BDPT and MLT regressions: portal density, endpoints and per-state splats."""
 
+import argparse
 import math
 from pathlib import Path
 import struct
@@ -47,7 +48,7 @@ def render(exe, root, scene, seed=0):
     return rgb
 
 
-def check_mlt(exe, root):
+def check_mlt(exe, root, fp64=False):
     # Both integrators use the BDPT subpath generators. Compare the first
     # four PFM rows, not just the total: an extra selector changes the light
     # stream even when the mean of the whole framebuffer barely moves.
@@ -56,24 +57,30 @@ def check_mlt(exe, root):
     scene = scene.replace('"pixelsamples" 512', '"pixelsamples" 128')
     # v4 CPU, the same seeds, 128 mutations per pixel. Repeated current
     # states must be clamped individually, not combined into one splat.
-    for setting, total, band in [('', 0.0788041747, 0.0417509327),
-                                 ('"float maxcomponentvalue" 0.2', 0.00016634386, 0.00009418474)]:
+    cases = ([('', 0.0738090607, 0.0340558106),
+              ('"float maxcomponentvalue" 0.2', 0.0001566150, 0.0000787067)]
+             if fp64 else
+             [('', 0.0788041747, 0.0417509327),
+              ('"float maxcomponentvalue" 0.2', 0.00016634386, 0.00009418474)])
+    for setting, total, band in cases:
         test = scene.replace('Film "rgb"', f'Film "rgb" {setting}')
         samples = [render(exe, root, test, seed) for seed in range(4)]
         for count, expected in [(960, total), (4 * 20 * 3, band)]:
             actual = math.fsum(math.fsum(row[:count]) for row in samples) / (4 * count)
             if not math.isclose(actual, expected, rel_tol=0.04):
                 raise AssertionError(f'Portal MLT {setting} ({count} values): {actual} vs {expected}')
-    print(f'PASS: portal MLT streams and clamped per-state splats: {exe}')
+    mode = 'FP64' if fp64 else 'FP32'
+    print(f'PASS: portal MLT ({mode}) streams and clamped per-state splats: {exe}')
 
 
-def check(exe, root):
+def check(exe, root, fp64=False):
     (root / 'white.pfm').write_bytes(b'PF\n32 32\n-1.0\n' + struct.pack('<f', 1) * (32 * 32 * 3))
     # For this small window the original clipping bug loses over 10% of
     # mean RGB. Compare four seeds, not noisy individual light-path splats.
     means = [math.fsum(render(exe, root, FLOOR, seed)) / 960 for seed in range(4)]
     mean = math.fsum(means) / len(means)
-    reference = 0.06543997  # v4, same four seeds, independent 512 spp
+    # v4, same four seeds, independent 512 spp
+    reference = 0.0650959192 if fp64 else 0.06543997
     if not math.isclose(mean, reference, rel_tol=0.04):
         raise AssertionError(f'Portal MIS: mean {mean} vs {reference}, seeds {means}')
     # Vertex::Le uses ray(1). Every escaped endpoint is beyond the near
@@ -82,13 +89,16 @@ def check(exe, root):
         raise AssertionError('The escaped endpoint is behind the portal')
     if math.fsum(render(exe, root, camera_only(-2))) <= 0:
         raise AssertionError('The far portal should be visible')
-    print(f'PASS: portal BDPT mean RGB {mean:.8f} and escaped endpoints: {exe}')
-    check_mlt(exe, root)
+    mode = 'FP64' if fp64 else 'FP32'
+    print(f'PASS: portal BDPT ({mode}) mean RGB {mean:.8f} and escaped endpoints: {exe}')
+    check_mlt(exe, root, fp64=fp64)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        sys.exit('usage: check_portal_bdpt.py RENDERER [...]')
-    for name in sys.argv[1:]:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--fp64', action='store_true', help='Use v4 FP64 (PBRT_FLOAT_AS_DOUBLE) reference baselines')
+    ap.add_argument('renderers', nargs='+', metavar='RENDERER')
+    args = ap.parse_args()
+    for name in args.renderers:
         with tempfile.TemporaryDirectory() as tmp:
-            check(Path(name).resolve(), Path(tmp))
+            check(Path(name).resolve(), Path(tmp), fp64=args.fp64)

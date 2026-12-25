@@ -330,9 +330,13 @@ ret_c:
   %cr = extractvalue %struct.Vec3f %cv, 0
   %cg = extractvalue %struct.Vec3f %cv, 1
   %cb = extractvalue %struct.Vec3f %cv, 2
+  %ceq0 = fcmp oeq float %cr, %cg
+  %ceq1 = fcmp oeq float %cg, %cb
+  %ceq = and i1 %ceq0, %ceq1
   %cs0 = fadd float %cr, %cg
   %cs1 = fadd float %cs0, %cb
-  %cavg = fdiv float %cs1, 3.0
+  %cavg0 = fdiv float %cs1, 3.0
+  %cavg = select i1 %ceq, float %cr, float %cavg0
   store float %cavg, ptr %out_f, align 4
   ret i1 true
 ret_dyn:
@@ -925,9 +929,13 @@ do_const:
   %cr = extractvalue %struct.Vec3f %cv, 0
   %cg = extractvalue %struct.Vec3f %cv, 1
   %cb = extractvalue %struct.Vec3f %cv, 2
+  %ceq0 = fcmp oeq float %cr, %cg
+  %ceq1 = fcmp oeq float %cg, %cb
+  %ceq = and i1 %ceq0, %ceq1
   %cs0 = fadd float %cr, %cg
   %cs1 = fadd float %cs0, %cb
-  %cavg = fdiv float %cs1, 3.0
+  %cavg0 = fdiv float %cs1, 3.0
+  %cavg = select i1 %ceq, float %cr, float %cavg0
   ret float %cavg
 do_img:
   %usp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 3

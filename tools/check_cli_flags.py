@@ -218,7 +218,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         p_unk = run(['--nonexistent-flag-xyz', str(small)], check=False)
         assert p_unk.returncode != 0, 'unknown flag should exit non-zero'
 
-        # --display-server loopback tev test (both c and ll)
+        # --display-server loopback tev test
         result = {'ready': threading.Event()}
         th = threading.Thread(target=run_tev_server, args=(16, 12, result), daemon=True)
         th.start()
@@ -229,13 +229,14 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert 'error' not in result, f'tev server error: {result.get("error")}'
         check_tev_packets(result.get('packets', []), 16, 12)
 
-        if port in ('c', 'zig'):
+        if port in ('c', 'zig', 'cpp', 'v4o'):
             # --render-coord-sys valid and invalid
             for rcs in ('camera', 'cameraworld', 'world'):
                 run(['--quiet', '--render-coord-sys', rcs, '--outfile', str(out), str(small)])
             p_bad_rcs = run(['--quiet', '--render-coord-sys', 'bogus', '--outfile', str(out), str(small)], check=False)
-            assert p_bad_rcs.returncode == 1, f'invalid --render-coord-sys rc={p_bad_rcs.returncode}'
+            assert p_bad_rcs.returncode != 0, f'invalid --render-coord-sys rc={p_bad_rcs.returncode}'
 
+        if port in ('c', 'zig'):
             # Unsupported compatibility flags emit explicit stderr warnings (0 silent no-ops)
             for args in (
                 ['--log-level', 'verbose'],
@@ -253,7 +254,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--port', choices=('c', 'll', 'zig'), required=True)
+    ap.add_argument('--port', choices=('c', 'll', 'zig', 'cpp', 'v4o'), required=True)
     ap.add_argument('renderer', type=Path)
     args = ap.parse_args()
     run_cli_checks(args.renderer.resolve(strict=True), args.port)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check v4 scene-option contrasts on decoded CPU images, not EXR metadata."""
 
+import argparse
 from pathlib import Path
 import struct
 import subprocess
@@ -30,7 +31,7 @@ Shape "sphere" "float radius" 0.8
 '''
 
 
-def check_texture_coordinates(exe, root):
+def check_texture_coordinates(exe, root, fp64=False):
     # Independent of the camera translation: moving the 3D texture by one
     # cell swaps its colors. The transform belongs to Texture, not Shape.
     def image(x, z=.5, integrator="path", offset=0):
@@ -55,20 +56,34 @@ Shape "trianglemesh" "point3 P" [-5 -5 6 5 -5 6 5 5 6 -5 5 6] "integer indices" 
         (root / 'scene.pbrt').write_text(scene, encoding='ascii')
         return struct.unpack('<1152f', render(exe, root, 1))
 
-    a, b = image(.375), image(.875)
-    # CameraWorld must cancel this common translation *before* triangle
-    # interpolation. The wall is exactly on a checker boundary in Z.
-    assert image(.375, offset=65536) == a, 'CameraWorld checker translation'
-    delta = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
-    assert abs(delta - .06556829) < 1e-4, ('3D checker shift', delta)
-    # A mean shift alone can hide different cells or RGB-before-spectrum
-    # mixing. Check decoded v4 FP32 colors at the Z seam and in a cell.
-    for rgb, pixel, expected in [
-        (a, 32, (.27076468, .05784482, .23717089)),
-        (b, 32, (.13283218, .08629030, .62779123)),
-        (image(.375, .375), 334, (.16438316, .09446035, .52578419)),
-        (image(.375, .375, 'bdpt'), 278, (.40046731, .10665636, .42273390)),
-    ]:
+    if fp64:
+        # At z=0.5 the wall sits on an exact integer checker seam where
+        # 1-ULP FP64 intersection rounding flips floor(p.z); check inside-cell
+        # z=0.375 for cross-port FP64 CameraWorld invariance and RGB parity.
+        a, b = image(.375, .375), image(.875, .375)
+        assert image(.375, .375, offset=65536) == a, 'CameraWorld checker translation'
+        delta = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+        assert abs(delta - .09239037) < 1e-4, ('3D checker shift (FP64)', delta)
+        checks = [
+            (a, 334, (.1643827, .0944600, .5257832)),
+            (image(.375, .375, 'bdpt'), 278, (.4004650, .1066553, .4227328)),
+        ]
+    else:
+        a, b = image(.375), image(.875)
+        # CameraWorld must cancel this common translation *before* triangle
+        # interpolation. The wall is exactly on a checker boundary in Z.
+        assert image(.375, offset=65536) == a, 'CameraWorld checker translation'
+        delta = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+        assert abs(delta - .06556829) < 1e-4, ('3D checker shift', delta)
+        # A mean shift alone can hide different cells or RGB-before-spectrum
+        # mixing. Check decoded v4 FP32 colors at the Z seam and in a cell.
+        checks = [
+            (a, 32, (.27076468, .05784482, .23717089)),
+            (b, 32, (.13283218, .08629030, .62779123)),
+            (image(.375, .375), 334, (.16438316, .09446035, .52578419)),
+            (image(.375, .375, 'bdpt'), 278, (.40046731, .10665636, .42273390)),
+        ]
+    for rgb, pixel, expected in checks:
         actual = rgb[3 * pixel:3 * pixel + 3]
         assert max(abs(x - y) for x, y in zip(actual, expected)) < 1e-4, (
             '3D checker RGB', pixel, actual, expected)
@@ -94,7 +109,7 @@ def check_medium_space(exe, root):
         assert abs(value - reference) < .015, ('grid before ' + where, value, reference)
 
 
-def check_deep_paths(exe, root):
+def check_deep_paths(exe, root, fp64=False):
     # Only the camera strategy survives 66 index-matched delta interfaces.
     # It needs 68 vertices including the camera and the escaped endpoint.
     def layers(count, r):
@@ -120,12 +135,14 @@ Material {material}
         return sum(struct.unpack('<48f', raw)) / 48
 
     # v4 CPU, one fixed stream (not a statistical estimate of the mean).
+    bdpt_ref = 0.9633848 if fp64 else 0.96338457
+    mlt_ref = 2.2690299 if fp64 else 1.7837563
     assert mean('bdpt', 65) == 0
     for depth in (66, 128):
         value = mean('bdpt', depth)
-        assert abs(value - 0.96338457) < 1e-4, ('BDPT depth', depth, value)
+        assert abs(value - bdpt_ref) < 1e-4, ('BDPT depth', depth, value, bdpt_ref)
     value = mean('mlt', 66)
-    assert abs(value - 1.7837563) < 1e-4, ('MLT depth', value)
+    assert abs(value - mlt_ref) < 1e-4, ('MLT depth', value, mlt_ref)
 
     # An unrepresentable table is an error, not permission to silently
     # render with fewer bootstrap trials. Neither port may allocate it.
@@ -237,13 +254,13 @@ Shape "trianglemesh" "point3 P" [-2 -2 2  -2 2 2  2 2 2  2 -2 2] "integer indice
             assert abs(value - ref) < 5e-4 * abs(ref), (integrator, light, means, expected)
 
 
-def check(exe, root):
+def check(exe, root, fp64=False):
     check_blackbody_lights(exe, root)
     check_camera_dimensions(exe, root)
     check_subpath_filtering(exe, root)
-    check_texture_coordinates(exe, root)
+    check_texture_coordinates(exe, root, fp64=fp64)
     check_medium_space(exe, root)
-    check_deep_paths(exe, root)
+    check_deep_paths(exe, root, fp64=fp64)
 
     def image(integrator='path', material='Material "diffuse"', *, options='',
               sampler='"sobol" "integer pixelsamples" 8', seed=0, prefix=''):
@@ -359,9 +376,12 @@ def check(exe, root):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        sys.exit('Usage: check_transport_cli.py RENDERER [RENDERER ...]')
-    for renderer in sys.argv[1:]:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--fp64', action='store_true', help='Use v4 FP64 (PBRT_FLOAT_AS_DOUBLE) reference baselines')
+    ap.add_argument('renderers', nargs='+', metavar='RENDERER')
+    args = ap.parse_args()
+    mode = 'FP64' if args.fp64 else 'FP32'
+    for renderer in args.renderers:
         with tempfile.TemporaryDirectory() as directory:
-            check(Path(renderer).resolve(), Path(directory))
-        print(f'{renderer}: transport contrasts OK')
+            check(Path(renderer).resolve(), Path(directory), fp64=args.fp64)
+        print(f'{renderer}: transport contrasts ({mode}) OK')

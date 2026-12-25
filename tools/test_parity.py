@@ -111,6 +111,24 @@ class ParityTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in render.call_args_list],
                              [args.reference, args.renderer, args.renderer, args.renderer])
 
+    def test_energy_mode_checks_mean_bias_and_repeatability(self):
+        args = Namespace(renderer=Path('port'), reference=Path('v4'), threads=1, seeds=1,
+                         spp=32, scenes=None, case=['glasspath', 'bdpt_repeat'], max_rel_mean=2.0)
+        ref = struct.pack('<1152f', *([1.0] * 1152))
+        ok_noisy = struct.pack('<1152f', *([1.01 if i % 2 == 0 else 0.99 for i in range(1152)]))
+        biased = struct.pack('<1152f', *([1.05] * 1152))
+        for frames, expected in [
+            ([ref, ok_noisy, ref, ref], []),
+            ([ref, biased, ref, ref], ['test_glasspath']),
+            ([ref, ok_noisy, ref, biased], ['test_bdpt_repeat']),
+        ]:
+            result = unittest.TestResult()
+            with patch('check_path_parity.render', side_effect=frames):
+                with patch('builtins.print'):
+                    suite(args).run(result)
+            self.assertEqual(result.errors, [])
+            self.assertEqual([t.id().split('.')[-1] for t, _ in result.failures], expected)
+
     def test_asset_layout(self):
         with tempfile.TemporaryDirectory() as base:
             scenes = Path(base) / 'scenes'

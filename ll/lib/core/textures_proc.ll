@@ -42,6 +42,13 @@ entry:
   %r = extractvalue %struct.Vec3f %v, 0
   %g = extractvalue %struct.Vec3f %v, 1
   %b = extractvalue %struct.Vec3f %v, 2
+  %eq0 = fcmp oeq float %r, %g
+  %eq1 = fcmp oeq float %g, %b
+  %eq_all = and i1 %eq0, %eq1
+  br i1 %eq_all, label %same, label %calc
+same:
+  ret float %r
+calc:
   %s0 = fadd float %r, %g
   %s1 = fadd float %s0, %b
   %avg = fdiv float %s1, 3.0

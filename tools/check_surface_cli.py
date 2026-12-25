@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check CPU surface path sampling and null-boundary semantics against v4."""
 
+import argparse
 from pathlib import Path
 import struct
 import sys
@@ -53,12 +54,17 @@ Shape "trianglemesh" "integer indices" [0 1 2 0 2 3]
 '''
 
 
-def check_point(exe, root):
+def check_point(exe, root, fp64=False):
     # These are CPU v4 results, not an assumption of equal visibility for
     # all integrators. Removing the blocker must make the light visible.
-    for kind, green in [('path', 0), ('simplepath', 0), ('lightpath', 0), ('sppm', 0),
-                        ('ambientocclusion', 0.1583657), ('volpath', 0.2092075),
-                        ('bdpt', 0.2094829)]:
+    refs = ([('path', 0), ('simplepath', 0), ('lightpath', 0), ('sppm', 0),
+             ('ambientocclusion', 0.1542101), ('volpath', 0.2092495),
+             ('bdpt', 0.2094435)]
+            if fp64 else
+            [('path', 0), ('simplepath', 0), ('lightpath', 0), ('sppm', 0),
+             ('ambientocclusion', 0.1583657), ('volpath', 0.2092075),
+             ('bdpt', 0.2094829)])
+    for kind, green in refs:
         options = '' if kind == 'ambientocclusion' else '"integer maxdepth" 4'
         if kind == 'sppm':
             options += ' "integer photonsperiteration" 4096'
@@ -75,11 +81,15 @@ def check_point(exe, root):
             assert abs(mean - green) < 0.001, (kind, mean, green)
 
 
-def check_boundary(exe, root):
+def check_boundary(exe, root, fp64=False):
     # v4's surface shadow rays stop at an interface. A continuation that
     # crosses it can see Le without MIS. Only SimplePath charges a depth.
-    for kind, depth, expected in [('path', 1, 1.2791367), ('simplepath', 1, 0),
-                                  ('simplepath', 2, 1.2791367), ('volpath', 1, 1.2653282)]:
+    refs = ([('path', 1, 1.2791226), ('simplepath', 1, 0),
+             ('simplepath', 2, 1.2791226), ('volpath', 1, 1.2653924)]
+            if fp64 else
+            [('path', 1, 1.2791367), ('simplepath', 1, 0),
+             ('simplepath', 2, 1.2791367), ('volpath', 1, 1.2653282)])
+    for kind, depth, expected in refs:
         (root / 'scene.pbrt').write_text(BOUNDARY.format(kind=kind, depth=depth), encoding='ascii')
         raw = render(exe, root, 1, 8, 8, allow_black=expected == 0)
         values = struct.unpack('<192f', raw)
@@ -90,7 +100,7 @@ def check_boundary(exe, root):
             assert abs(green - expected) < 0.001, (kind, depth, green, expected)
 
 
-def check_refracted_texture(exe, root):
+def check_refracted_texture(exe, root, fp64=False):
     # Normal derivatives on both faces of the ellipsoid change the EWA
     # footprint. A constant backing plane cannot detect missing derivatives.
     scene = '''Film "rgb" "bool savefp16" false "integer xresolution" 32 "integer yresolution" 24
@@ -113,8 +123,10 @@ Shape "sphere" "float radius" 0.84
     (root / 'board.pfm').write_bytes(b'PF\n128 128\n-1.0\n' + pixels)
     # Compare the central 10x8 patch to CPU v4. VolPath, unlike Path,
     # draws a roulette dimension unconditionally even near unit throughput.
-    for kind, expected_mean, expected_std in [('bdpt', 0.4035640, 0.1508490),
-                                               ('volpath', 0.4033571, 0.1563394)]:
+    refs = ([('bdpt', 0.4035639, 0.1508494), ('volpath', 0.4033568, 0.1563393)]
+            if fp64 else
+            [('bdpt', 0.4035640, 0.1508490), ('volpath', 0.4033571, 0.1563394)])
+    for kind, expected_mean, expected_std in refs:
         (root / 'scene.pbrt').write_text(scene.format(kind=kind), encoding='ascii')
         values = struct.unpack('<2304f', render(exe, root, 1, 32, 24))
         center = [sum(values[i:i + 3]) / 3 for y in range(8, 16)
@@ -125,17 +137,22 @@ Shape "sphere" "float radius" 0.84
         assert abs(std - expected_std) < 0.0005, (kind, std, expected_std)
 
 
-def check_simplepath(exe, root):
+def check_simplepath(exe, root, fp64=False):
     # Fixed Sobol stream. The non-axis-aligned sphere tests folding about
     # the geometric normal, not rotating a local sample into a shading frame.
     diffuse = '"diffuse" "rgb reflectance" [.42 .42 .42]'
     both = '"diffusetransmission" "rgb reflectance" [.4 .4 .4] "rgb transmittance" [.5 .5 .5]'
     transmit = '"diffusetransmission" "rgb reflectance" [0 0 0] "rgb transmittance" [.8 .8 .8]'
-    for bsdf, lights, material, expected in [
+    refs = ([
+        (True, True, diffuse, 0.38839687), (False, True, diffuse, 0.39433941),
+        (False, False, diffuse, 0.38145295), (False, False, both, 0.43011906),
+        (False, False, transmit, 0.41150051),
+    ] if fp64 else [
         (True, True, diffuse, 0.38839708), (False, True, diffuse, 0.39433974),
         (False, False, diffuse, 0.38145310), (False, False, both, 0.43011935),
         (False, False, transmit, 0.41150062),
-    ]:
+    ])
+    for bsdf, lights, material, expected in refs:
         options = f'"bool samplebsdf" {str(bsdf).lower()} "bool samplelights" {str(lights).lower()}'
         scene = SCENE.format(sampler='"sobol" "integer pixelsamples" 8', integrator='simplepath',
                              options=options, material='Material ' + material)
@@ -145,13 +162,16 @@ def check_simplepath(exe, root):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2:
-        sys.exit('Usage: check_surface_cli.py RENDERER [RENDERER ...]')
-    for renderer in sys.argv[1:]:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--fp64', action='store_true', help='Use v4 FP64 (PBRT_FLOAT_AS_DOUBLE) reference baselines')
+    ap.add_argument('renderers', nargs='+', metavar='RENDERER')
+    args = ap.parse_args()
+    mode = 'FP64' if args.fp64 else 'FP32'
+    for renderer in args.renderers:
         with tempfile.TemporaryDirectory() as directory:
             exe, root = Path(renderer).resolve(), Path(directory)
-            check_refracted_texture(exe, root)
-            check_point(exe, root)
-            check_boundary(exe, root)
-            check_simplepath(exe, root)
-        print(f'{renderer}: surface transport OK')
+            check_refracted_texture(exe, root, fp64=args.fp64)
+            check_point(exe, root, fp64=args.fp64)
+            check_boundary(exe, root, fp64=args.fp64)
+            check_simplepath(exe, root, fp64=args.fp64)
+        print(f'{renderer}: surface transport ({mode}) OK')

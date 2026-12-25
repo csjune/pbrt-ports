@@ -31,6 +31,7 @@ public static partial class Util
 
     // C# has no hex float literals: 0x1p-32f and 0x1p-64 (exact powers of two).
     public const float OneOver2Pow32 = 1f / 4294967296f;
+    public const Float OneOver2Pow32Float = (Float)(1.0 / 4294967296.0);
     public const double OneOver2Pow64 = 1.0 / 18446744073709551616.0;
 
     // std::numeric_limits<float>::min(): the smallest positive normal value.

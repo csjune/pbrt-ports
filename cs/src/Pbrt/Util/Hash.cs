@@ -200,17 +200,17 @@ public static partial class Util
     }
 
     public static Float HashFloat<T1>(T1 a) where T1 : unmanaged =>
-        (uint)Hash(a) * OneOver2Pow32;
+        (uint)Hash(a) * OneOver2Pow32Float;
 
     public static Float HashFloat<T1, T2>(T1 a, T2 b)
         where T1 : unmanaged where T2 : unmanaged =>
-        (uint)Hash(a, b) * OneOver2Pow32;
+        (uint)Hash(a, b) * OneOver2Pow32Float;
 
     public static Float HashFloat<T1, T2, T3>(T1 a, T2 b, T3 c)
         where T1 : unmanaged where T2 : unmanaged where T3 : unmanaged =>
-        (uint)Hash(a, b, c) * OneOver2Pow32;
+        (uint)Hash(a, b, c) * OneOver2Pow32Float;
 
     public static Float HashFloat<T1, T2, T3, T4>(T1 a, T2 b, T3 c, T4 d)
         where T1 : unmanaged where T2 : unmanaged where T3 : unmanaged where T4 : unmanaged =>
-        (uint)Hash(a, b, c, d) * OneOver2Pow32;
+        (uint)Hash(a, b, c, d) * OneOver2Pow32Float;
 }

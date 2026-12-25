@@ -380,7 +380,7 @@ PBRT_CPU_GPU inline Float SobolSample(int64_t a, int dimension, R randomizer) {
 
     // Randomize Sobol\+$'$ sample and return floating-point value
     v = randomizer(v);
-    return std::min(v * 0x1p-32f, FloatOneMinusEpsilon);
+    return std::min<Float>(v * Float(0x1p-32), OneMinusEpsilon);
 }
 
 PBRT_CPU_GPU inline Float BlueNoiseSample(Point2i p, int instance) {
@@ -409,7 +409,7 @@ PBRT_CPU_GPU inline Float BlueNoiseSample(Point2i p, int instance) {
         sampleIndex |= digit << digitShift;
     }
 
-    return ReverseBits32(sampleIndex) * 0x1p-32f;
+    return ReverseBits32(sampleIndex) * Float(0x1p-32);
 }
 
 // BinaryPermuteScrambler Definition

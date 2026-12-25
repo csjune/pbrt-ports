@@ -440,7 +440,7 @@ public static partial class Util
             }
             v = randomizer.Randomize(v);
         }
-        return Min(v * OneOver2Pow32, FloatOneMinusEpsilon);
+        return Min(v * OneOver2Pow32Float, OneMinusEpsilon);
     }
 
     // Transpose once, lazily. Bit reversal is linear over XOR, so store
@@ -524,7 +524,7 @@ public static partial class Util
             sampleIndex |= (uint)(digit << digitShift);
         }
 
-        return ReverseBits32(sampleIndex) * OneOver2Pow32;
+        return ReverseBits32(sampleIndex) * OneOver2Pow32Float;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

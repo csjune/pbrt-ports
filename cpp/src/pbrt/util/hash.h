@@ -108,7 +108,7 @@ PBRT_CPU_GPU inline uint64_t Hash(Args... args) {
 
 template <typename... Args>
 PBRT_CPU_GPU inline Float HashFloat(Args... args) {
-    return uint32_t(Hash(args...)) * 0x1p-32f;
+    return uint32_t(Hash(args...)) * Float(0x1p-32);
 }
 
 }  // namespace pbrt

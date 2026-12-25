@@ -213,14 +213,27 @@ static void test_v4_arithmetic(void) {
 #else
     EXPECT_NEAR_F32(pbrt_blackbody(550.0, 2700.0), 1.4668572e11, 1e8);
     EXPECT_NEAR_F32(pbrt_blackbody(550.0, 6500.0), 4.3061634e13, 1e10);
-    EXPECT_NEAR_F32(pbrt_fresnel_moment1(0.8), 0.026454465, 1e-6);
-    EXPECT_NEAR_F32(pbrt_fresnel_moment2(1.5), 0.15419276, 1e-4);
+    /* ISS-79: FP64 preserves full 32-bit Sobol/PMJ02BN and full double Fresnel/BSSRDF */
+    EXPECT_NEAR_F32(pbrt_fresnel_moment1(0.8), 0.026454483200000045, 1e-12);
+    EXPECT_NEAR_F32(pbrt_fresnel_moment2(1.5), 0.15420347222221498, 1e-11);
+    {
+        u32 odd = 0xFFFFFF01u;
+        Float s = pbrt_sobol_sample((i64)pbrt_reverse_bits32(odd), 0, PBRT_RAND_NONE, 0);
+        EXPECT_TRUE(s == (double)odd * 0x1p-32);
+        EXPECT_TRUE(s != (double)(float)((double)odd * 0x1p-32));
+        Float hi = pbrt_sobol_sample((i64)pbrt_reverse_bits32(0xFFFFFFFFu), 0, PBRT_RAND_NONE, 0);
+        EXPECT_TRUE(hi == (double)0xFFFFFFFFu * 0x1p-32);
+        EXPECT_TRUE(hi < 1.0);
+        const BSSRDFTable *bt = pbrt_bssrdf_table_get(0.0, 1.5);
+        EXPECT_TRUE(bt->radius_samples[1] == 2.5e-3);
+        EXPECT_TRUE(bt->radius_samples[2] == 2.5e-3 * 1.2);
+    }
 #endif
 #ifndef PBRT_FLOAT_AS_DOUBLE
     EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(PBRT_F(0.75), PBRT_F(0.25), PBRT_F(0.0), PBRT_F(1.5), PBRT_F(0.5)),
                     PBRT_F(0.0132638300), PBRT_F(3e-7));
 #else
-    EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(0.75, 0.25, 0.0, 1.5, 0.5), 0.0132634351, 1e-6);
+    EXPECT_NEAR_F32(pbrt_beam_diffusion_ms(0.75, 0.25, 0.0, 1.5, 0.5), 0.013263005404461084, 1e-11);
 #endif
     EXPECT_NEAR_F32(pbrt_beam_diffusion_ss(PBRT_F(0.75), PBRT_F(0.25), PBRT_F(0.0), PBRT_F(1.5), PBRT_F(0.5)),
                     PBRT_F(0.005918721668), PBRT_F(1e-7));

@@ -29,7 +29,7 @@ inline Point2f GetPMJ02BNSample(int setIndex, int sampleIndex) {
     sampleIndex %= nPMJ02bnSamples;
 
     // Convert from fixed-point.
-#ifdef PBRT_IS_GPU_CODE
+#if defined(PBRT_IS_GPU_CODE) && !defined(PBRT_FLOAT_AS_DOUBLE)
     return Point2f(pmj02bnSamples[setIndex][sampleIndex][0] * 0x1p-32f,
                    pmj02bnSamples[setIndex][sampleIndex][1] * 0x1p-32f);
 #else

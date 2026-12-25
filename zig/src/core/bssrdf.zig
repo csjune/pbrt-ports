@@ -726,3 +726,25 @@ test "TabulatedBSSRDF evalSr radial monotonicity, pdfSr, and sampleSp callback" 
     try t.expect(sample_vp != null and sample_vp.?.valid);
     try t.expectEqual(@as(u32, 2), ctx.calls);
 }
+
+test "ISS-79 FP64 Sobol, FresnelMoment and BSSRDFTable precision" {
+    const t = std.testing;
+    if (types.float_as_double) {
+        const odd: u32 = 0xFFFF_FF01;
+        const s = sampling.sobolSample(@as(i64, @intCast(vm.reverseBits32(odd))), 0, .none, 0);
+        try t.expectEqual(@as(f64, @floatFromInt(odd)) * 0x1p-32, s);
+        try t.expect(s != @as(f64, @as(f32, @floatCast(s))));
+        const hi = sampling.sobolSample(@as(i64, @intCast(vm.reverseBits32(0xFFFF_FFFF))), 0, .none, 0);
+        try t.expectEqual(@as(f64, @floatFromInt(@as(u32, 0xFFFF_FFFF))) * 0x1p-32, hi);
+        try t.expect(hi < 1.0);
+        try t.expectApproxEqAbs(@as(f64, 0.026454483200000045), bxdf.fresnelMoment1(0.8), 1e-12);
+        try t.expectApproxEqAbs(@as(f64, 0.15420347222221498), bxdf.fresnelMoment2(1.5), 1e-11);
+        try t.expectApproxEqAbs(@as(f64, 0.013263005404461084), beamDiffusionMs(0.75, 0.25, 0.0, 1.5, 0.5), 1e-11);
+        const bt = BSSRDFTable.get(0.0, 1.5);
+        try t.expectEqual(@as(f64, 2.5e-3), bt.radius_samples[1]);
+        try t.expectEqual(@as(f64, 2.5e-3 * 1.2), bt.radius_samples[2]);
+    } else {
+        const hi = sampling.sobolSample(@as(i64, @intCast(vm.reverseBits32(0xFFFF_FFFF))), 0, .none, 0);
+        try t.expectEqual(types.one_minus_eps, hi);
+    }
+}

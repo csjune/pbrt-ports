@@ -228,7 +228,7 @@ public sealed class PaddedSobolSampler : Sampler
         if (randomize == RandomizeStrategy.FastOwen)
         {
             uint v = new FastOwenScrambler(sampleHash).ApplyToReversed((uint)index);
-            return Min(v * OneOver2Pow32, FloatOneMinusEpsilon);
+            return Min(v * OneOver2Pow32Float, OneMinusEpsilon);
         }
         // Return randomized 1D van der Corput sample for dimension _dim_
         return SampleDimension(0, (uint)index, sampleHash);
@@ -246,8 +246,8 @@ public sealed class PaddedSobolSampler : Sampler
         {
             uint v0 = new FastOwenScrambler(h0).ApplyToReversed((uint)index);
             uint v1 = new FastOwenScrambler(h1).ApplyToReversed(SobolDim1Reversed((uint)index));
-            return new Point2f(Min(v0 * OneOver2Pow32, FloatOneMinusEpsilon),
-                               Min(v1 * OneOver2Pow32, FloatOneMinusEpsilon));
+            return new Point2f(Min(v0 * OneOver2Pow32Float, OneMinusEpsilon),
+                               Min(v1 * OneOver2Pow32Float, OneMinusEpsilon));
         }
         // Return randomized 2D Sobol\+$'$ sample
         return new Point2f(SampleDimension(0, (uint)index, h0), SampleDimension(1, (uint)index, h1));
@@ -367,7 +367,7 @@ public sealed class ZSobolSampler : Sampler
         if (randomize == RandomizeStrategy.FastOwen)
         {
             uint v = new FastOwenScrambler(sampleHash).ApplyToReversed((uint)sampleIndex);
-            return Min(v * OneOver2Pow32, FloatOneMinusEpsilon);
+            return Min(v * OneOver2Pow32Float, OneMinusEpsilon);
         }
         else if (randomize == RandomizeStrategy.None)
             return SobolSample((long)sampleIndex, 0, new NoRandomizer());
@@ -388,8 +388,8 @@ public sealed class ZSobolSampler : Sampler
         {
             uint v0 = new FastOwenScrambler(sampleHash0).ApplyToReversed((uint)sampleIndex);
             uint v1 = new FastOwenScrambler(sampleHash1).ApplyToReversed(SobolDim1Reversed(sampleIndex));
-            return new Point2f(Min(v0 * OneOver2Pow32, FloatOneMinusEpsilon),
-                               Min(v1 * OneOver2Pow32, FloatOneMinusEpsilon));
+            return new Point2f(Min(v0 * OneOver2Pow32Float, OneMinusEpsilon),
+                               Min(v1 * OneOver2Pow32Float, OneMinusEpsilon));
         }
         else if (randomize == RandomizeStrategy.None)
             return new Point2f(SobolSample((long)sampleIndex, 0, new NoRandomizer()),
@@ -789,7 +789,7 @@ public sealed class SobolSampler : Sampler
                 cachedValues = SobolFastOwen8((ulong)sobolIndex, block, blockSeeds[block]);
                 cachedBlock = block;
             }
-            return Min(cachedValues.GetElement(dimension & 7) * OneOver2Pow32, FloatOneMinusEpsilon);
+            return Min(cachedValues.GetElement(dimension & 7) * OneOver2Pow32Float, OneMinusEpsilon);
         }
 
         // Return un-randomized Sobol\+$'$ sample if appropriate

@@ -4631,7 +4631,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
         if (a < 1f)
         {
-            float u = (a <= 0f) ? 1f : HashFloat(ray.o, ray.d, t);
+            Float u = (a <= 0f) ? (Float)1 : HashFloat(ray.o, ray.d, t);
             if (u > a)
                 return false;
         }
@@ -6337,7 +6337,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     float a = b.Alpha.Evaluate(in ctx);
                     if (a < 1f)
                     {
-                        float u = (a <= 0f) ? 1f : HashFloat(ray.o, ray.d, ti.Value.t);
+                        Float u = (a <= 0f) ? (Float)1 : HashFloat(ray.o, ray.d, ti.Value.t);
                         if (u > a) return false;
                     }
                 }
@@ -7230,7 +7230,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     float a = b.Alpha.Evaluate(in ctx);
                     if (a < 1f)
                     {
-                        float u = (a <= 0f) ? 1f : HashFloat(ray.o, ray.d, ti.Value.t);
+                        Float u = (a <= 0f) ? (Float)1 : HashFloat(ray.o, ray.d, ti.Value.t);
                         if (u > a) return false;
                     }
                 }

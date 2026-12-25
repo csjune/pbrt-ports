@@ -214,7 +214,7 @@ class PaddedSobolSampler {
             DCHECK(dimension == 0 || dimension == 1);
             uint32_t rev = (dimension == 0) ? a : SobolDim1Reversed(a);
             uint32_t v = FastOwenScrambler(hash).ApplyToReversed(rev);
-            return std::min(v * 0x1p-32f, FloatOneMinusEpsilon);
+            return std::min<Float>(v * Float(0x1p-32), OneMinusEpsilon);
         } else if (randomize == RandomizeStrategy::None)
             return SobolSample(a, dimension, NoRandomizer());
         else if (randomize == RandomizeStrategy::PermuteDigits)
@@ -276,7 +276,7 @@ class ZSobolSampler {
         uint32_t sampleHash = Hash(dimension, seed);
         if (randomize == RandomizeStrategy::FastOwen) {
             uint32_t v = FastOwenScrambler(sampleHash).ApplyToReversed(uint32_t(sampleIndex));
-            return std::min(v * 0x1p-32f, FloatOneMinusEpsilon);
+            return std::min<Float>(v * Float(0x1p-32), OneMinusEpsilon);
         } else if (randomize == RandomizeStrategy::None)
             return SobolSample(sampleIndex, 0, NoRandomizer());
         else if (randomize == RandomizeStrategy::PermuteDigits)
@@ -297,8 +297,8 @@ class ZSobolSampler {
                 FastOwenScrambler(sampleHash[0]).ApplyToReversed(uint32_t(sampleIndex));
             uint32_t v1 =
                 FastOwenScrambler(sampleHash[1]).ApplyToReversed(SobolDim1Reversed(sampleIndex));
-            return {std::min(v0 * 0x1p-32f, FloatOneMinusEpsilon),
-                    std::min(v1 * 0x1p-32f, FloatOneMinusEpsilon)};
+            return {std::min<Float>(v0 * Float(0x1p-32), OneMinusEpsilon),
+                    std::min<Float>(v1 * Float(0x1p-32), OneMinusEpsilon)};
         } else if (randomize == RandomizeStrategy::None)
             return {SobolSample(sampleIndex, 0, NoRandomizer()),
                     SobolSample(sampleIndex, 1, NoRandomizer())};
@@ -604,7 +604,7 @@ class SobolSampler {
                 cachedBlock = dimension / 8;
                 SobolSample8(sobolIndex, cachedBlock, seed, cachedSamples);
             }
-            return std::min(cachedSamples[dimension & 7] * 0x1p-32f, FloatOneMinusEpsilon);
+            return std::min<Float>(cachedSamples[dimension & 7] * Float(0x1p-32), OneMinusEpsilon);
         }
 #endif
         // Return un-randomized Sobol\+$'$ sample if appropriate

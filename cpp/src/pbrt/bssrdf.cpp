@@ -99,9 +99,9 @@ Float BeamDiffusionSS(Float sigma_s, Float sigma_a, Float g, Float eta, Float r)
 void ComputeBeamDiffusionBSSRDF(Float g, Float eta, BSSRDFTable *t) {
     // Choose radius values of the diffusion profile discretization
     t->radiusSamples[0] = 0;
-    t->radiusSamples[1] = 2.5e-3f;
+    t->radiusSamples[1] = Float(2.5e-3);
     for (int i = 2; i < t->radiusSamples.size(); ++i)
-        t->radiusSamples[i] = t->radiusSamples[i - 1] * 1.2f;
+        t->radiusSamples[i] = t->radiusSamples[i - 1] * Float(1.2);
 
     // Choose albedo values of the diffusion profile discretization
     for (int i = 0; i < t->rhoSamples.size(); ++i)

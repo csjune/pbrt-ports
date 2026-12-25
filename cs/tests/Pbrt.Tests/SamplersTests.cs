@@ -357,4 +357,42 @@ public class SamplersTests
             sampler.Accept();
         }
     }
+
+    [Fact]
+    public void FP64_SobolHashAndBssrdfPrecision()
+    {
+        // ISS-79: FP64 preserves full 32-bit Sobol/HashFloat samples and double BSSRDF constants.
+        long a = (1L << 31) | 1L; // bit-reversed dim 0 = 0x80000001u
+        Float s = SobolSample(a, 0, new NoRandomizer());
+        Float sMax = SobolSample(0xFFFFFFFFL, 0, new NoRandomizer());
+        Float eta = (Float)1 / (Float)1.5;
+        Float fm1 = FresnelMoment1(eta);
+        Float fm2 = FresnelMoment2((Float)1.5);
+        BSSRDFTable tbl = new(100, 64);
+        ComputeBeamDiffusionBSSRDF(0, (Float)1.5, tbl);
+#if PBRT_FLOAT_AS_DOUBLE
+        Assert.Equal(0x80000001u * (1.0 / 4294967296.0), s);
+        Assert.NotEqual(0.5, s);
+        Assert.Equal(0xFFFFFFFFu * (1.0 / 4294967296.0), sMax);
+        Assert.True(sMax > FloatOneMinusEpsilon && sMax <= DoubleOneMinusEpsilon);
+        double e = 1.0 / 1.5, e2 = e * e, e3 = e2 * e, e4 = e3 * e, e5 = e4 * e;
+        double fm1Ref = 0.45966 - 1.73965 * e + 3.37668 * e2 - 3.904945 * e3 +
+                        2.49277 * e4 - 0.68441 * e5;
+        Assert.True(System.Math.Abs(fm1 - fm1Ref) < 1e-14);
+        double g = 1.5, g2 = g * g, g3 = g2 * g, g4 = g3 * g, g5 = g4 * g;
+        double rg = 1.0 / g, rg2 = rg * rg, rg3 = rg2 * rg;
+        double fm2Ref = -547.033 + 45.3087 * rg3 - 218.725 * rg2 + 458.843 * rg +
+                        404.557 * g - 189.519 * g2 + 54.9327 * g3 - 9.00603 * g4 +
+                        0.63942 * g5;
+        Assert.True(System.Math.Abs(fm2 - fm2Ref) < 1e-11);
+        Assert.Equal(2.5e-3, tbl.radiusSamples[1]);
+        Assert.Equal(2.5e-3 * 1.2, tbl.radiusSamples[2]);
+#else
+        Assert.Equal(0.5f, s);
+        Assert.Equal(FloatOneMinusEpsilon, sMax);
+        Assert.Equal(2.5e-3f, tbl.radiusSamples[1]);
+        Assert.Equal(2.5e-3f * 1.2f, tbl.radiusSamples[2]);
+        Assert.True(fm1 > 0f && fm2 > 0f);
+#endif
+    }
 }

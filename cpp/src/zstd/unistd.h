@@ -6,7 +6,11 @@ typedef intptr_t ssize_t;
 #define R_OK 4
 #define W_OK 2
 #define X_OK 1
+#if defined(__APPLE__)
+#define _SC_NPROCESSORS_ONLN 58
+#else
 #define _SC_NPROCESSORS_ONLN 84
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

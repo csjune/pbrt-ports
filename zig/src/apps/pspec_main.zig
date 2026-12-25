@@ -710,7 +710,7 @@ fn generateSamples(
                     const bufs = [_][]u8{raw[got..]};
                     const r = stdin_file.readStreaming(io, &bufs) catch 0;
                     if (r == 0) {
-                        if (idx > 1) {
+                        if (idx > 0) {
                             writeStderrFmt(
                                 allocator,
                                 "pspec: Partial point set provided in standard input: have {d} points at EOF.\n",
@@ -743,7 +743,7 @@ fn generateSamples(
                 var px: f32 = 0.0;
                 var py: f32 = 0.0;
                 if (!reader.scanF32(&px) or !reader.scanF32(&py)) {
-                    if (idx > 1) {
+                    if (idx > 0) {
                         writeStderrFmt(
                             allocator,
                             "pspec: Partial point set provided in standard input: have {d} points at EOF.\n",
@@ -858,7 +858,7 @@ fn dftWorker(c: *const DftCtx, y_start: usize, y_end: usize) void {
 
 const NormCtx = struct {
     pspec: []f32,
-    denom: f32,
+    denom: Float,
     res: i32,
 };
 
@@ -868,7 +868,7 @@ fn normWorker(c: *const NormCtx, y_start: usize, y_end: usize) void {
     for (y_start..y_end) |y| {
         const row = c.pspec[y * res_u .. (y + 1) * res_u];
         for (0..res_u) |x| {
-            row[x] /= denom;
+            row[x] = @floatCast(@as(Float, @floatCast(row[x])) / denom);
         }
     }
 }
@@ -1285,7 +1285,7 @@ pub fn main(init: std.process.Init) !u8 {
     const half: i32 = @divTrunc(res, 2);
     const hcnt: usize = if (half > 0) @intCast(half) else 1;
 
-    const sum_p = allocator.alloc(f32, hcnt) catch {
+    const sum_p = allocator.alloc(Float, hcnt) catch {
         fs.writeStderr("pspec: out of memory\n");
         return 1;
     };
@@ -1313,7 +1313,7 @@ pub fn main(init: std.process.Init) !u8 {
             if (bkt >= half)
                 continue;
             const bkt_u: usize = @intCast(bkt);
-            sum_p[bkt_u] += pspec[row + x];
+            sum_p[bkt_u] += @floatCast(pspec[row + x]);
             cnt_p[bkt_u] += 1;
         }
     }
@@ -1323,7 +1323,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (half > 1) {
         const half_u: usize = @intCast(half);
         for (1..half_u) |idx| {
-            const avg: f32 = sum_p[idx] / @as(f32, @floatFromInt(cnt_p[idx]));
+            const avg: Float = sum_p[idx] / @as(Float, @floatFromInt(cnt_p[idx]));
             txt.pushI64(allocator, @intCast(idx));
             txt.pushChar(allocator, ' ');
             txt.pushF64Fixed6(allocator, @floatCast(avg));

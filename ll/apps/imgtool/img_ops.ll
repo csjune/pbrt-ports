@@ -416,17 +416,13 @@ done:
   ret void
 }
 
-; Normalize colorspace id for pbrt-v4 compatibility comparison (0/5 -> 1 sRGB).
+; Normalize colorspace id for pbrt-v4 compatibility comparison (0 unspecified -> 1 sRGB; keep 5 custom distinct).
 define dso_local i32 @imgtool_cs_compat(i32 %cs1, i32 %cs2) nounwind memory(none) {
 entry:
   %z1 = icmp eq i32 %cs1, 0
-  %u1 = icmp eq i32 %cs1, 5
-  %f1 = or i1 %z1, %u1
-  %n1 = select i1 %f1, i32 1, i32 %cs1
+  %n1 = select i1 %z1, i32 1, i32 %cs1
   %z2 = icmp eq i32 %cs2, 0
-  %u2 = icmp eq i32 %cs2, 5
-  %f2 = or i1 %z2, %u2
-  %n2 = select i1 %f2, i32 1, i32 %cs2
+  %n2 = select i1 %z2, i32 1, i32 %cs2
   %eq = icmp eq i32 %n1, %n2
   %res = zext i1 %eq to i32
   ret i32 %res
@@ -763,9 +759,7 @@ entry:
 define dso_local float @imgtool_image_diff_metric(ptr %img, ptr %ref, i32 %metric, ptr %out_err_img, ptr %out_max) nounwind {
 entry:
   %sums = alloca [64 x double], align 8
-  %val_tmp = alloca float, align 4
   %want_eimg = icmp ne ptr %out_err_img, null
-  %no_max = icmp eq ptr %out_max, null
   %p0 = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 0
   %p1 = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 1
   %p2 = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 2
@@ -777,18 +771,7 @@ entry:
   %bc0 = icmp sle i32 %ch, 0
   %bwh = or i1 %bw0, %bh0
   %bemp = or i1 %bwh, %bc0
-  br i1 %bemp, label %ret_empty, label %chk_fast
-
-chk_fast:
-  br i1 %no_max, label %fast_lml, label %prep_max
-
-fast_lml:
-  %fok = call i32 @lml_img_diff_metric(ptr %img, ptr %ref, i32 %metric, ptr %out_err_img, ptr %val_tmp)
-  %fgood = icmp ne i32 %fok, 0
-  br i1 %fgood, label %fast_ok, label %ret_nan_fail
-fast_ok:
-  %fv = load float, ptr %val_tmp, align 4
-  ret float %fv
+  br i1 %bemp, label %ret_empty, label %prep_max
 
 prep_max:
   call void @llvm.memset.p0.i8.i64(ptr %sums, i8 0, i64 512, i1 false)
@@ -1043,7 +1026,9 @@ join_dir:
   %last_i = sub i64 %dir_l, 1
   %last_p = getelementptr i8, ptr %dir_p, i64 %last_i
   %last_c = load i8, ptr %last_p, align 1
-  %ends_sl = icmp eq i8 %last_c, 47
+  %ends_sl0 = icmp eq i8 %last_c, 47
+  %ends_sl1 = icmp eq i8 %last_c, 92
+  %ends_sl = or i1 %ends_sl0, %ends_sl1
   %add_sl = select i1 %ends_sl, i64 0, i64 1
   %j0 = add i64 %dir_l, %add_sl
   %j1 = add i64 %j0, %dn_l
@@ -1099,7 +1084,9 @@ fs_step:
   %si1 = sub i64 %si, 1
   %sp = getelementptr i8, ptr %base, i64 %si1
   %sc = load i8, ptr %sp, align 1
-  %is_sl = icmp eq i8 %sc, 47 ; '/'
+  %is_sl0 = icmp eq i8 %sc, 47 ; '/'
+  %is_sl1 = icmp eq i8 %sc, 92 ; '\'
+  %is_sl = or i1 %is_sl0, %is_sl1
   br i1 %is_sl, label %has_slash, label %find_slash
 
 no_slash:

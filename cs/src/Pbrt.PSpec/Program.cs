@@ -243,7 +243,7 @@ public static class Program
                 }
                 if (n / 4 != 2)
                 {
-                    if (i > 1)
+                    if (i > 0)
                         ErrorExit($"Partial point set provided in standard input: have {i} points at EOF.");
                     return null;
                 }
@@ -259,7 +259,7 @@ public static class Program
                 int n = stdinReader.ScanTwoFloats(s);
                 if (n != 2)
                 {
-                    if (i > 1)
+                    if (i > 0)
                         ErrorExit($"Partial point set provided in standard input: have {i} points at EOF.");
                     return null;
                 }
@@ -301,8 +301,7 @@ public static class Program
                     int n = reader.ScanTwoFloats(s);
                     if (n < 2)
                     {
-                        // (pbrt reports files[iter] here.)
-                        Warning($"{(iter < cwdFiles.Count ? cwdFiles[iter] : "")}: premature EOF. " +
+                        Warning($"{cwdFiles[cwdOffset]}: premature EOF. " +
                                 $"Read {i} / {nPoints} points. Ignoring file.");
                         ++cwdOffset;
                         reader.Close();
@@ -462,6 +461,7 @@ public static class Program
         string samplerName = "";
         int nPoints = 1024;
         int nSets = 0;
+        bool nSetsSpecified = false;
         int res = 1500;
         string baseOutFilename = "";
 
@@ -474,9 +474,10 @@ public static class Program
         {
             if (ParseArg(args, ref iter, "npoints", ref nPoints, onError) ||
                 ParseArg(args, ref iter, "resolution", ref res, onError) ||
-                ParseArg(args, ref iter, "outbase", ref baseOutFilename, onError) ||
-                ParseArg(args, ref iter, "nsets", ref nSets, onError))
+                ParseArg(args, ref iter, "outbase", ref baseOutFilename, onError))
                 { }
+            else if (ParseArg(args, ref iter, "nsets", ref nSets, onError))
+                nSetsSpecified = true;
             else if (samplerName.Length == 0)
             {
                 if (args[iter].Length > 0 && args[iter][0] == '-')
@@ -497,6 +498,29 @@ public static class Program
         {
             usage("Must specify name of sampler.\n");
             return 1;
+        }
+        if (res <= 0 || res > int.MaxValue - 1)
+        {
+            usage("resolution must be positive");
+            return 1;
+        }
+        if (nPoints <= 0)
+        {
+            usage("npoints must be positive");
+            return 1;
+        }
+        bool isIoSampler = samplerName is "stdin.binary" or "stdin.dat" or "cwd.pts";
+        if (nSetsSpecified)
+        {
+            if (nSets < 0 || (!isIoSampler && nSets <= 0))
+            {
+                usage(isIoSampler ? "nsets must be non-negative" : "nsets must be positive");
+                return 1;
+            }
+        }
+        else
+        {
+            nSets = isIoSampler ? 0 : 4;
         }
 
         if ((res & 1) == 0)

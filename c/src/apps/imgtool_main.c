@@ -287,7 +287,7 @@ typedef struct {
 } ImgMatchCtx;
 
 static bool img_match_cb(const char *dname, bool is_dir, void *raw) {
-    (void)is_dir;
+    if (is_dir) return true;
     ImgMatchCtx *c = (ImgMatchCtx *)raw;
     if (strncmp(dname, c->file_prefix, c->pfx_len) != 0)
         return true;
@@ -414,9 +414,9 @@ static void img_cs_init_named(RGBColorSpace *cs, PbrtColorSpaceId id, const char
         wy += iv * (f64)g_spec_CIE_Y[k];
         wz += iv * (f64)g_spec_CIE_Z[k];
     }
-    Vec3f W = { (f32)(wx / PBRT_CIE_Y_INTEGRAL),
-                (f32)(wy / PBRT_CIE_Y_INTEGRAL),
-                (f32)(wz / PBRT_CIE_Y_INTEGRAL) };
+    Vec3f W = { (Float)(wx / PBRT_CIE_Y_INTEGRAL),
+                (Float)(wy / PBRT_CIE_Y_INTEGRAL),
+                (Float)(wz / PBRT_CIE_Y_INTEGRAL) };
     img_cs_build_from_primaries(cs, id, name, r, g, b, pbrt_xyz_to_xy(W));
     cs->illuminant_id = iid;
 }
@@ -424,13 +424,13 @@ static void img_cs_init_named(RGBColorSpace *cs, PbrtColorSpaceId id, const char
 static void img_ensure_colorspaces(void) {
     if (g_img_cs_ready) return;
     img_cs_init_named(&g_img_cs[PBRT_CS_SRGB], PBRT_CS_SRGB, "sRGB",
-                      vec2(0.64f, 0.33f), vec2(0.30f, 0.60f), vec2(0.15f, 0.06f), "stdillum-D65");
+                      vec2(PBRT_F(0.64), PBRT_F(0.33)), vec2(PBRT_F(0.30), PBRT_F(0.60)), vec2(PBRT_F(0.15), PBRT_F(0.06)), "stdillum-D65");
     img_cs_init_named(&g_img_cs[PBRT_CS_DCI_P3], PBRT_CS_DCI_P3, "DCI-P3",
-                      vec2(0.68f, 0.32f), vec2(0.265f, 0.690f), vec2(0.15f, 0.06f), "stdillum-D65");
+                      vec2(PBRT_F(0.68), PBRT_F(0.32)), vec2(PBRT_F(0.265), PBRT_F(0.690)), vec2(PBRT_F(0.15), PBRT_F(0.06)), "stdillum-D65");
     img_cs_init_named(&g_img_cs[PBRT_CS_REC2020], PBRT_CS_REC2020, "rec2020",
-                      vec2(0.708f, 0.292f), vec2(0.170f, 0.797f), vec2(0.131f, 0.046f), "stdillum-D65");
+                      vec2(PBRT_F(0.708), PBRT_F(0.292)), vec2(PBRT_F(0.170), PBRT_F(0.797)), vec2(PBRT_F(0.131), PBRT_F(0.046)), "stdillum-D65");
     img_cs_init_named(&g_img_cs[PBRT_CS_ACES2065_1], PBRT_CS_ACES2065_1, "ACES",
-                      vec2(0.7347f, 0.2653f), vec2(0.0f, 1.0f), vec2(0.0001f, -0.077f), "illum-acesD60");
+                      vec2(PBRT_F(0.7347), PBRT_F(0.2653)), vec2(PBRT_F(0.0), PBRT_F(1.0)), vec2(PBRT_F(0.0001), PBRT_F(-0.077)), "illum-acesD60");
     g_img_cs_ready = true;
 }
 
@@ -523,9 +523,9 @@ static Vec3f img_named_spectrum_to_xyz(i32 spec_id) {
         sy += v * (f64)g_spec_CIE_Y[k];
         sz += v * (f64)g_spec_CIE_Z[k];
     }
-    return vec3((f32)(sx / PBRT_CIE_Y_INTEGRAL),
-                (f32)(sy / PBRT_CIE_Y_INTEGRAL),
-                (f32)(sz / PBRT_CIE_Y_INTEGRAL));
+    return vec3((Float)(sx / PBRT_CIE_Y_INTEGRAL),
+                (Float)(sy / PBRT_CIE_Y_INTEGRAL),
+                (Float)(sz / PBRT_CIE_Y_INTEGRAL));
 }
 
 static Vec3f img_daylight_d_to_xyz(f32 temperature) {
@@ -537,9 +537,9 @@ static Vec3f img_daylight_d_to_xyz(f32 temperature) {
         sy += v * (f64)g_spec_CIE_Y[k];
         sz += v * (f64)g_spec_CIE_Z[k];
     }
-    return vec3((f32)(sx / PBRT_CIE_Y_INTEGRAL),
-                (f32)(sy / PBRT_CIE_Y_INTEGRAL),
-                (f32)(sz / PBRT_CIE_Y_INTEGRAL));
+    return vec3((Float)(sx / PBRT_CIE_Y_INTEGRAL),
+                (Float)(sy / PBRT_CIE_Y_INTEGRAL),
+                (Float)(sz / PBRT_CIE_Y_INTEGRAL));
 }
 
 // Exact pbrt-v4 PiecewiseLinearSpectrum::operator()(lambda) (returns 0 outside [lam[0], lam[n-1]]!)
@@ -556,9 +556,9 @@ static Vec3f img_pwl_to_xyz_zero_outside(const f32 *lam, const f32 *val, i32 n) 
         sy += v * (f64)g_spec_CIE_Y[k];
         sz += v * (f64)g_spec_CIE_Z[k];
     }
-    return vec3((f32)(sx / PBRT_CIE_Y_INTEGRAL),
-                (f32)(sy / PBRT_CIE_Y_INTEGRAL),
-                (f32)(sz / PBRT_CIE_Y_INTEGRAL));
+    return vec3((Float)(sx / PBRT_CIE_Y_INTEGRAL),
+                (Float)(sy / PBRT_CIE_Y_INTEGRAL),
+                (Float)(sz / PBRT_CIE_Y_INTEGRAL));
 }
 
 // ============================================================================
@@ -793,17 +793,17 @@ static void img_peek_exr_meta(const u8 *data, usize sz, i32 img_nc, ImgMeta *m) 
         pos += asz;
     }
 
-    // Reconstruct exact channel name ordering matching c_exr_read_mem() in img_exr.c
+    // Reconstruct exact channel name ordering matching c_exr_read_mem() in img_exr.c (case-sensitive!)
     i32 idx_r = -1, idx_g = -1, idx_b = -1, idx_a = -1;
     i32 idx_y = -1, idx_ry = -1, idx_by = -1;
     for (i32 i = 0; i < n_raw; ++i) {
-        if (img_streq_ci(raw_names[i], "R")) idx_r = i;
-        else if (img_streq_ci(raw_names[i], "G")) idx_g = i;
-        else if (img_streq_ci(raw_names[i], "B")) idx_b = i;
-        else if (img_streq_ci(raw_names[i], "A")) idx_a = i;
-        else if (img_streq_ci(raw_names[i], "Y")) idx_y = i;
-        else if (img_streq_ci(raw_names[i], "RY")) idx_ry = i;
-        else if (img_streq_ci(raw_names[i], "BY")) idx_by = i;
+        if (c_streq(raw_names[i], "R")) idx_r = i;
+        else if (c_streq(raw_names[i], "G")) idx_g = i;
+        else if (c_streq(raw_names[i], "B")) idx_b = i;
+        else if (c_streq(raw_names[i], "A")) idx_a = i;
+        else if (c_streq(raw_names[i], "Y")) idx_y = i;
+        else if (c_streq(raw_names[i], "RY")) idx_ry = i;
+        else if (c_streq(raw_names[i], "BY")) idx_by = i;
     }
 
     if (idx_r >= 0 && idx_g >= 0 && idx_b >= 0) {
@@ -865,14 +865,21 @@ typedef struct {
     u8   *data;
     usize len;
     usize cap;
+    bool  oom;
 } ImgBuf;
 
 static bool ib_reserve(ImgBuf *b, usize extra) {
+    if (b->oom) return false;
     if (extra <= b->cap - b->len) return true;
-    usize ncap = b->cap ? b->cap * 2 : 4096;
-    while (ncap < b->len + extra) ncap *= 2;
+    if (extra > SIZE_MAX - b->len) { b->oom = true; return false; }
+    usize need = b->len + extra;
+    usize ncap = b->cap ? b->cap : 4096;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) { ncap = need; break; }
+        ncap *= 2;
+    }
     u8 *np = (u8 *)sys_realloc(b->data, ncap);
-    if (!np) return false;
+    if (!np) { b->oom = true; return false; }
     b->data = np;
     b->cap = ncap;
     return true;
@@ -1101,7 +1108,7 @@ static bool img_exr_write_full(const char *path, const CImage *img, const ImgMet
 
     sys_free(raw_blk);
     sys_free(tmp_blk);
-    bool ok = sys_write_entire_file(path, ob.data, ob.len);
+    bool ok = !ob.oom && sys_write_entire_file(path, ob.data, ob.len);
     sys_free(ob.data);
     return ok;
 }
@@ -1153,7 +1160,7 @@ static bool img_hdr_write(const char *path, const CImage *img) {
         if (!use_rle) {
             for (i32 x = 0; x < w; ++x) {
                 const f32 *p = row + (usize)x * (usize)nc;
-                f32 r = p[0], g = nc >= 2 ? p[1] : p[0], b = nc >= 3 ? p[2] : p[0];
+                f32 r = p[0], g = nc >= 3 ? p[1] : p[0], b = nc >= 3 ? p[2] : p[0];
                 u8 rgbe[4];
                 f32_rgb_to_rgbe(r, g, b, rgbe);
                 ib_push(&ob, rgbe, 4);
@@ -1161,7 +1168,7 @@ static bool img_hdr_write(const char *path, const CImage *img) {
         } else {
             for (i32 x = 0; x < w; ++x) {
                 const f32 *p = row + (usize)x * (usize)nc;
-                f32 r = p[0], g = nc >= 2 ? p[1] : p[0], b = nc >= 3 ? p[2] : p[0];
+                f32 r = p[0], g = nc >= 3 ? p[1] : p[0], b = nc >= 3 ? p[2] : p[0];
                 u8 rgbe[4];
                 f32_rgb_to_rgbe(r, g, b, rgbe);
                 planes[x]         = rgbe[0];
@@ -1201,7 +1208,7 @@ static bool img_hdr_write(const char *path, const CImage *img) {
     }
 
     sys_free(planes);
-    bool ok = sys_write_entire_file(path, ob.data, ob.len);
+    bool ok = !ob.oom && sys_write_entire_file(path, ob.data, ob.len);
     sys_free(ob.data);
     return ok;
 }
@@ -1214,6 +1221,9 @@ static bool imgmeta_has_std_names(const ImgMeta *m, i32 nc) {
     if (nc == 4) return c_streq(m->ch_names[0], "R") && c_streq(m->ch_names[1], "G") && c_streq(m->ch_names[2], "B") && c_streq(m->ch_names[3], "A");
     return false;
 }
+
+static bool imgdoc_find_rgb(const ImgDoc *doc, i32 out_idx[3]);
+static bool img_alloc_f32(CImage *img, i32 w, i32 h, i32 nc, CImgPixelFmt fmt);
 
 static bool imgdoc_write(const char *path, const ImgDoc *doc, bool force_half) {
     if (!path || !doc || doc->img.width <= 0 || doc->img.height <= 0 || !doc->img.pixels_f32)
@@ -1237,19 +1247,49 @@ static bool imgdoc_write(const char *path, const ImgDoc *doc, bool force_half) {
                 tmp.full_w = doc->meta.full_w; tmp.full_h = doc->meta.full_h;
             }
             if (doc->meta.has_render_time) tmp.render_time_sec = doc->meta.render_time_sec;
+            else tmp.render_time_sec = 0.0f;
             if (doc->meta.has_spp) tmp.spp = doc->meta.spp;
+            else tmp.spp = 0;
             return c_exr_write(path, &tmp, write_half);
         }
         return img_exr_write_full(path, &doc->img, &doc->meta, write_half);
     }
 
-    // Non-EXR output: if RGB image is not in sRGB, convert to sRGB before writing (matches v4)
+    // Non-EXR output: extract R,G,B if >4 channels, and convert actual R,G,B channels to sRGB (matches v4)
     const CImage *out_img = &doc->img;
     CImage converted = {};
-    bool need_cs_conv = doc->meta.has_colorspace &&
-                        (doc->meta.custom_colorspace || doc->meta.cs_id != CIMG_CS_SRGB) &&
-                        doc->img.n_channels >= 3;
-    if (need_cs_conv) {
+    bool owns_converted = false;
+    i32 rgb_idx[3];
+    bool has_rgb = imgdoc_find_rgb(doc, rgb_idx);
+    bool need_cs_conv = has_rgb && doc->meta.has_colorspace &&
+                        (doc->meta.custom_colorspace || doc->meta.cs_id != CIMG_CS_SRGB);
+    if (doc->img.n_channels > 4) {
+        if (!has_rgb) {
+            c_eprintf("imgtool: cannot write %d-channel non-RGB image to \"%s\".\n",
+                      doc->img.n_channels, path);
+            return false;
+        }
+        usize npix = (usize)doc->img.width * (usize)doc->img.height;
+        i32 nc = doc->img.n_channels;
+        if (!img_alloc_f32(&converted, doc->img.width, doc->img.height, 3, doc->img.fmt))
+            return false;
+        owns_converted = true;
+        Mat3 m = mat3_identity();
+        if (need_cs_conv) {
+            RGBColorSpace src_cs;
+            imgmeta_resolve_cs(&doc->meta, &src_cs);
+            m = img_convert_cs_mat(&src_cs, img_cs_get(CIMG_CS_SRGB));
+        }
+        for (usize i = 0; i < npix; ++i) {
+            const f32 *sp = doc->img.pixels_f32 + i * (usize)nc;
+            f32 *dp = converted.pixels_f32 + i * 3;
+            Vec3f rgb = vec3(sp[rgb_idx[0]], sp[rgb_idx[1]], sp[rgb_idx[2]]);
+            if (need_cs_conv) rgb = mat3_mul_vec(m, rgb);
+            dp[0] = (f32)rgb.x; dp[1] = (f32)rgb.y; dp[2] = (f32)rgb.z;
+        }
+        converted.colorspace = CIMG_CS_SRGB;
+        out_img = &converted;
+    } else if (need_cs_conv) {
         RGBColorSpace src_cs;
         imgmeta_resolve_cs(&doc->meta, &src_cs);
         Mat3 m = img_convert_cs_mat(&src_cs, img_cs_get(CIMG_CS_SRGB));
@@ -1259,11 +1299,12 @@ static bool imgdoc_write(const char *path, const ImgDoc *doc, bool force_half) {
         converted.pixels_u8 = nullptr;
         converted.pixels_f32 = (f32 *)sys_alloc(npix * (usize)nc * sizeof(f32));
         if (!converted.pixels_f32) return false;
+        owns_converted = true;
         memcpy(converted.pixels_f32, doc->img.pixels_f32, npix * (usize)nc * sizeof(f32));
         for (usize i = 0; i < npix; ++i) {
             f32 *p = converted.pixels_f32 + i * (usize)nc;
-            Vec3f rgb = mat3_mul_vec(m, vec3(p[0], p[1], p[2]));
-            p[0] = rgb.x; p[1] = rgb.y; p[2] = rgb.z;
+            Vec3f rgb = mat3_mul_vec(m, vec3(p[rgb_idx[0]], p[rgb_idx[1]], p[rgb_idx[2]]));
+            p[rgb_idx[0]] = (f32)rgb.x; p[rgb_idx[1]] = (f32)rgb.y; p[rgb_idx[2]] = (f32)rgb.z;
         }
         converted.colorspace = CIMG_CS_SRGB;
         out_img = &converted;
@@ -1281,7 +1322,7 @@ static bool imgdoc_write(const char *path, const ImgDoc *doc, bool force_half) {
     else
         c_eprintf("imgtool: unsupported output image format for \"%s\"\n", path);
 
-    if (need_cs_conv) c_image_free(&converted);
+    if (owns_converted) c_image_free(&converted);
     return ok;
 }
 
@@ -1292,8 +1333,12 @@ static bool imgdoc_write(const char *path, const ImgDoc *doc, bool force_half) {
 static bool img_alloc_f32(CImage *img, i32 w, i32 h, i32 nc, CImgPixelFmt fmt) {
     memset(img, 0, sizeof(*img));
     if (w <= 0 || h <= 0 || nc <= 0 || nc > IMG_MAX_CH) return false;
-    usize n = (usize)w * (usize)h * (usize)nc;
-    img->pixels_f32 = (f32 *)sys_alloc_zero(n * sizeof(f32));
+    usize npix = 0, n = 0, nbytes = 0;
+    if (__builtin_mul_overflow((usize)w, (usize)h, &npix) ||
+        __builtin_mul_overflow(npix, (usize)nc, &n) ||
+        __builtin_mul_overflow(n, sizeof(f32), &nbytes))
+        return false;
+    img->pixels_f32 = (f32 *)sys_alloc_zero(nbytes);
     if (!img->pixels_f32) return false;
     img->width = w;
     img->height = h;
@@ -7444,7 +7489,8 @@ static const f64 g_hosek_limb_darkening[11][6] = {
 
 // Perceptually uniform Inferno & Plasma colormaps (6th-degree Chebyshev/polynomial fits)
 static Vec3f img_colormap_eval(i32 cmap_id, f32 t) {
-    t = f32_clamp(t, 0.0f, 1.0f);
+    if (!(t >= 0.0f)) t = 0.0f;
+    else if (t > 1.0f) t = 1.0f;
     if (cmap_id == 0) { // Viridis (exact 256-entry v4 table)
         i32 idx = (i32)(t * 256.0f);
         if (idx >= 256) idx = 255;
@@ -7751,6 +7797,8 @@ static bool img_compute_flip(const f32 *test_rgb, const f32 *ref_rgb, f32 *out_e
     f32 ppd = opt.ppd > 0.0f
                   ? opt.ppd
                   : opt.monitor_distance * (opt.monitor_res_x / opt.monitor_width) * (PBRT_PI / 180.0f);
+    if (!(ppd > 0.0f) || !c_isfinitef(ppd) || ppd > 1e5f)
+        return false;
     usize npix = (usize)w * (usize)h;
     usize pbytes = npix * sizeof(f32);
 
@@ -8031,7 +8079,11 @@ static f64 hosek_radiance(const HosekSkyState *s, f64 theta, f64 gamma, f64 wave
 static f64 hosek_sr_internal(const HosekSkyState *s, i32 turbidity, i32 wl, f64 elevation) {
     constexpr i32 pieces = 45;
     constexpr i32 order = 4;
-    i32 pos = (i32)(c_pow(2.0 * elevation / PBRT_PI_D, 1.0 / 3.0) * (f64)pieces);
+    i32 pos = 0;
+    if (elevation > 0.0) {
+        f64 p = c_pow(2.0 * elevation / PBRT_PI_D, 1.0 / 3.0) * (f64)pieces;
+        pos = c_isnan(p) ? 0 : (i32)p;
+    }
     if (pos < 0) pos = 0;
     if (pos > 44) pos = 44;
     f64 frac = (f64)pos / (f64)pieces;
@@ -8211,11 +8263,27 @@ static void print_image_stats(const char *name, const ImgDoc *doc) {
         c_printf("\tpixel bounds (%d, %d) - (%d, %d)\n", m->pb_x0, m->pb_y0, m->pb_x1, m->pb_y1);
     if (m->has_render_time) {
         f32 s = m->render_time_sec;
-        i32 hr = (i32)s / 3600;
-        s -= (f32)(hr * 3600);
-        i32 mn = (i32)s / 60;
-        s -= (f32)(mn * 60);
-        c_printf("\trender time: %dh %dm %.02fs (total %.02fs)\n", hr, mn, (f64)s, (f64)m->render_time_sec);
+        if (c_isfinitef(s) && s >= 0.0f && s < 2.14e9f) {
+            i32 hr = (i32)s / 3600;
+            s -= (f32)(hr * 3600);
+            i32 mn = (i32)s / 60;
+            s -= (f32)(mn * 60);
+            c_printf("\trender time: %dh %dm %.02fs (total %.02fs)\n", hr, mn, (f64)s, (f64)m->render_time_sec);
+        } else {
+            c_printf("\trender time: %.02fs\n", (f64)s);
+        }
+    }
+    if (m->has_cam_from_world) {
+        c_printf("\tcamera from world: [ ");
+        for (i32 r = 0; r < 4; ++r)
+            c_printf("[ %g, %g, %g, %g ]%s", (f64)m->cam_from_world[r * 4 + 0], (f64)m->cam_from_world[r * 4 + 1],
+                     (f64)m->cam_from_world[r * 4 + 2], (f64)m->cam_from_world[r * 4 + 3], r < 3 ? " " : " ]\n");
+    }
+    if (m->has_ndc_from_world) {
+        c_printf("\tNDC from world: [ ");
+        for (i32 r = 0; r < 4; ++r)
+            c_printf("[ %g, %g, %g, %g ]%s", (f64)m->ndc_from_world[r * 4 + 0], (f64)m->ndc_from_world[r * 4 + 1],
+                     (f64)m->ndc_from_world[r * 4 + 2], (f64)m->ndc_from_world[r * 4 + 3], r < 3 ? " " : " ]\n");
     }
     if (m->has_spp)
         c_printf("\tsamples per pixel: %d\n", m->spp);
@@ -8325,6 +8393,15 @@ static bool check_image_compat(const char *fn1, const ImgDoc *d1, const char *fn
         c_eprintf("imgtool: %s (%d ch) and %s (%d ch) have different channel counts.\n",
                   fn1, d1->img.n_channels, fn2, d2->img.n_channels);
         return false;
+    }
+    if (d1->meta.n_ch_names == d1->img.n_channels && d2->meta.n_ch_names == d2->img.n_channels) {
+        for (i32 c = 0; c < d1->img.n_channels; ++c) {
+            if (!c_streq(d1->meta.ch_names[c], d2->meta.ch_names[c])) {
+                c_eprintf("imgtool: %s and %s have different channel names (\"%s\" vs \"%s\").\n",
+                          fn1, fn2, d1->meta.ch_names[c], d2->meta.ch_names[c]);
+                return false;
+            }
+        }
     }
     RGBColorSpace cs1, cs2;
     imgmeta_resolve_cs(&d1->meta, &cs1);
@@ -8555,7 +8632,7 @@ static int cmd_diff(i32 argc, char **argv) {
     }
 
     f64 delta = (ref_avg != 0.0) ? (100.0 * (img_avg - ref_avg) / ref_avg) : 0.0;
-    bool same = (err_val <= (f64)difftol && max_err <= (f64)difftol && !c_isnan(err_val));
+    bool same = (err_val <= (f64)difftol && !c_isnan(err_val) && !c_isnan(max_err));
 
     if (print_mode) {
         if (img_streq_ci(print_mode, "avg")) {
@@ -8592,7 +8669,8 @@ static int cmd_diff(i32 argc, char **argv) {
 // ============================================================================
 
 PBRT_INLINE f32 aces_filmic_curve(f32 x) {
-    if (x <= 0.0f) return 0.0f;
+    if (!(x > 0.0f)) return 0.0f;
+    if (!c_isfinitef(x) || x >= 1e9f) return 1.0f;
     f32 num = x * (2.51f * x + 0.03f);
     f32 den = x * (2.43f * x + 0.59f) + 0.14f;
     return f32_clamp(num / den, 0.0f, 1.0f);
@@ -8719,7 +8797,8 @@ static int cmd_convert(i32 argc, char **argv, bool force_aces) {
         for (usize i = 0; i < npix; ++i) {
             f32 *p = doc.img.pixels_f32 + i * (usize)nc;
             f32 mx = 0.0f;
-            for (i32 c = 0; c < nc; ++c) mx = f32_max(mx, p[c]);
+            for (i32 c = 0; c < nc; ++c)
+                if (c_isfinitef(p[c]) && p[c] > mx) mx = p[c];
             if (mx > clamp_val) {
                 f32 s = clamp_val / mx;
                 for (i32 c = 0; c < nc; ++c) p[c] *= s;
@@ -8845,8 +8924,9 @@ static int cmd_convert(i32 argc, char **argv, bool force_aces) {
     if (preserve_colors) {
         for (usize i = 0; i < npix; ++i) {
             f32 *p = doc.img.pixels_f32 + i * (usize)nc;
-            f32 mx = p[0];
-            for (i32 c = 1; c < nc; ++c) mx = f32_max(mx, p[c]);
+            f32 mx = 0.0f;
+            for (i32 c = 0; c < nc; ++c)
+                if (c_isfinitef(p[c]) && p[c] > mx) mx = p[c];
             if (mx > 1.0f) {
                 f32 inv = 1.0f / mx;
                 for (i32 c = 0; c < nc; ++c) p[c] *= inv;
@@ -8861,7 +8941,13 @@ static int cmd_convert(i32 argc, char **argv, bool force_aces) {
     }
 
     if (repeat > 1) {
-        i32 nw = w * repeat, nh = h * repeat;
+        i64 nw64 = (i64)w * (i64)repeat, nh64 = (i64)h * (i64)repeat;
+        if (nw64 > INT32_MAX || nh64 > INT32_MAX) {
+            c_eprintf("imgtool convert: --repeatpix %d overflows image dimensions.\n", repeat);
+            imgdoc_free(&doc);
+            return 1;
+        }
+        i32 nw = (i32)nw64, nh = (i32)nh64;
         CImage scaled;
         if (!img_alloc_f32(&scaled, nw, nh, nc, doc.img.fmt)) { imgdoc_free(&doc); return 1; }
         scaled.colorspace = doc.img.colorspace;
@@ -8876,10 +8962,18 @@ static int cmd_convert(i32 argc, char **argv, bool force_aces) {
         }
         c_image_free(&doc.img);
         doc.img = scaled;
-        if (doc.meta.has_full_res) { doc.meta.full_w *= repeat; doc.meta.full_h *= repeat; }
+        if (doc.meta.has_full_res) {
+            i64 fw64 = (i64)doc.meta.full_w * (i64)repeat, fh64 = (i64)doc.meta.full_h * (i64)repeat;
+            if (fw64 <= INT32_MAX && fh64 <= INT32_MAX) { doc.meta.full_w = (i32)fw64; doc.meta.full_h = (i32)fh64; }
+            else doc.meta.has_full_res = false;
+        }
         if (doc.meta.has_pixel_bounds) {
-            doc.meta.pb_x0 *= repeat; doc.meta.pb_y0 *= repeat;
-            doc.meta.pb_x1 *= repeat; doc.meta.pb_y1 *= repeat;
+            i64 bx0 = (i64)doc.meta.pb_x0 * (i64)repeat, by0 = (i64)doc.meta.pb_y0 * (i64)repeat;
+            i64 bx1 = (i64)doc.meta.pb_x1 * (i64)repeat, by1 = (i64)doc.meta.pb_y1 * (i64)repeat;
+            if (bx0 >= INT32_MIN && bx1 <= INT32_MAX && by0 >= INT32_MIN && by1 <= INT32_MAX) {
+                doc.meta.pb_x0 = (i32)bx0; doc.meta.pb_y0 = (i32)by0;
+                doc.meta.pb_x1 = (i32)bx1; doc.meta.pb_y1 = (i32)by1;
+            } else doc.meta.has_pixel_bounds = false;
         }
     }
 
@@ -8931,10 +9025,10 @@ static void makesky_rows(i64 y0, i64 y1, i32 tid, void *vctx) {
         for (i32 ix = 0; ix < res; ++ix) {
             f32 x = ((f32)ix + 0.5f) * inv_res;
             Vec3f v = pbrt_equal_area_square_to_sphere(vec2(x, y));
-            if (v.z <= 0.0f) continue;
+            if (v.z <= PBRT_F(0.0)) continue;
 
-            f32 theta = pbrt_spherical_theta(v);
-            f32 gamma = c_safe_acosf(v3_dot(v, ctx->sun_dir));
+            Float theta = pbrt_spherical_theta(v);
+            Float gamma = cf_safe_acos(v3_dot(v, ctx->sun_dir));
             for (i32 k = 0; k < 13; ++k)
                 skyv[k] = (f32)hosek_solar_radiance(ctx->state, (f64)theta, (f64)gamma, (f64)ctx->lambda[k]);
 
@@ -8967,13 +9061,13 @@ static int cmd_makesky(i32 argc, char **argv) {
     }
 
     if (!outfile) { c_eprintf("imgtool makesky: --outfile must be specified.\n"); return 1; }
-    if (albedo < 0.0f || albedo > 1.0f) { c_eprintf("imgtool makesky: --albedo must be in [0, 1].\n"); return 1; }
-    if (turbidity < 1.7f || turbidity > 10.0f) { c_eprintf("imgtool makesky: --turbidity must be in [1.7, 10].\n"); return 1; }
-    if (elevation_deg < 0.0f || elevation_deg > 90.0f) { c_eprintf("imgtool makesky: --elevation must be in [0, 90].\n"); return 1; }
+    if (!(albedo >= 0.0f && albedo <= 1.0f)) { c_eprintf("imgtool makesky: --albedo must be in [0, 1].\n"); return 1; }
+    if (!(turbidity >= 1.7f && turbidity <= 10.0f)) { c_eprintf("imgtool makesky: --turbidity must be in [1.7, 10].\n"); return 1; }
+    if (!(elevation_deg >= 0.0f && elevation_deg <= 90.0f)) { c_eprintf("imgtool makesky: --elevation must be in [0, 90].\n"); return 1; }
     if (resolution < 1) { c_eprintf("imgtool makesky: --resolution must be >= 1.\n"); return 1; }
 
-    f32 elevation = pbrt_radians(elevation_deg);
-    Vec3f sun_dir = vec3(0.0f, c_cosf(elevation), c_sinf(elevation));
+    Float elevation = pbrt_radians((Float)elevation_deg);
+    Vec3f sun_dir = vec3(PBRT_F(0.0), cf_cos(elevation), cf_sin(elevation));
 
     ImgDoc doc;
     memset(&doc, 0, sizeof(doc));
@@ -9163,6 +9257,16 @@ static int cmd_assemble(i32 argc, char **argv) {
             continue;
         }
         if (full_doc.img.width == 0) {
+            if (tile.meta.pb_x0 < 0 || tile.meta.pb_y0 < 0 ||
+                tile.meta.pb_x1 > tile.meta.full_w || tile.meta.pb_y1 > tile.meta.full_h ||
+                tile.meta.pb_x0 + tile.img.width > tile.meta.full_w ||
+                tile.meta.pb_y0 + tile.img.height > tile.meta.full_h) {
+                c_eprintf("Warning: %s pixel bounds (%d,%d)-(%d,%d) outside full image (%d,%d); ignoring.\n",
+                          fn, tile.meta.pb_x0, tile.meta.pb_y0, tile.meta.pb_x1, tile.meta.pb_y1,
+                          tile.meta.full_w, tile.meta.full_h);
+                imgdoc_free(&tile);
+                continue;
+            }
             if (!img_alloc_f32(&full_doc.img, tile.meta.full_w, tile.meta.full_h,
                                tile.img.n_channels, tile.img.fmt)) {
                 imgdoc_free(&tile); strlist_free(&infiles);
@@ -9187,7 +9291,9 @@ static int cmd_assemble(i32 argc, char **argv) {
                 continue;
             }
             if (tile.meta.pb_x0 < 0 || tile.meta.pb_y0 < 0 ||
-                tile.meta.pb_x1 > full_doc.img.width || tile.meta.pb_y1 > full_doc.img.height) {
+                tile.meta.pb_x1 > full_doc.img.width || tile.meta.pb_y1 > full_doc.img.height ||
+                tile.meta.pb_x0 + tile.img.width > full_doc.img.width ||
+                tile.meta.pb_y0 + tile.img.height > full_doc.img.height) {
                 c_eprintf("Warning: %s pixel bounds (%d,%d)-(%d,%d) outside full image; ignoring.\n",
                           fn, tile.meta.pb_x0, tile.meta.pb_y0, tile.meta.pb_x1, tile.meta.pb_y1);
                 imgdoc_free(&tile);
@@ -9196,6 +9302,18 @@ static int cmd_assemble(i32 argc, char **argv) {
             if (tile.img.n_channels != full_doc.img.n_channels) {
                 c_eprintf("Warning: %s has %d channels, expected %d; ignoring.\n",
                           fn, tile.img.n_channels, full_doc.img.n_channels);
+                imgdoc_free(&tile);
+                continue;
+            }
+            RGBColorSpace cs0, cs1;
+            imgmeta_resolve_cs(&full_doc.meta, &cs0);
+            imgmeta_resolve_cs(&tile.meta, &cs1);
+            f32 c0[8], c1[8];
+            img_cs_to_chroma8(&cs0, c0);
+            img_cs_to_chroma8(&cs1, c1);
+            if (!img_chroma8_match(c0, c1)) {
+                c_eprintf("Warning: %s color space (%s) doesn't match first tile (%s); ignoring.\n",
+                          fn, cs1.name, cs0.name);
                 imgdoc_free(&tile);
                 continue;
             }
@@ -9347,10 +9465,11 @@ static int cmd_falsecolor(i32 argc, char **argv) {
             f32 avg = 0.0f;
             for (i32 c = 0; c < nc; ++c) avg += p[c];
             avg /= (f32)nc;
-            max_val = f32_max(max_val, c_fabsf(avg));
+            f32 a = c_fabsf(avg);
+            if (c_isfinitef(a) && a > max_val) max_val = a;
         }
     }
-    if (max_val <= 0.0f) max_val = 1.0f;
+    if (!(max_val > 0.0f) || !c_isfinitef(max_val)) max_val = 1.0f;
 
     ImgDoc out_doc;
     memset(&out_doc, 0, sizeof(out_doc));
@@ -9379,8 +9498,9 @@ static int cmd_falsecolor(i32 argc, char **argv) {
 
         Vec3f rgb;
         if (plus_minus) {
-            if (rel > 0.0f) rgb = vec3(0.0f, rel, 0.0f);
-            else            rgb = vec3(c_fabsf(rel), 0.0f, 0.0f);
+            if (!c_isfinitef(rel)) rgb = vec3(0.0f, 0.0f, 0.0f);
+            else if (rel > 0.0f) rgb = vec3(0.0f, rel, 0.0f);
+            else                 rgb = vec3(c_fabsf(rel), 0.0f, 0.0f);
         } else {
             rgb = img_colormap_eval(cmap_id, rel);
         }
@@ -9402,21 +9522,22 @@ static int cmd_falsecolor(i32 argc, char **argv) {
 // ============================================================================
 
 static int cmd_whitebalance(i32 argc, char **argv) {
-    const char *in_file = nullptr, *out_file = nullptr, *illum = nullptr, *prim_str = nullptr;
+    const char *in_file = nullptr, *out_file = nullptr, *illum = nullptr;
     f32 temperature = 0.0f;
     f32 xy[2] = { 0.0f, 0.0f };
     bool has_prim = false;
     bool err = false;
 
     for (i32 i = 0; i < argc; ++i) {
+        const char *cur_prim = nullptr;
         if (parse_str_flag(&i, argc, argv, "outfile", &out_file, &err) ||
-            parse_str_flag(&i, argc, argv, "primaries", &prim_str, &err) ||
+            parse_str_flag(&i, argc, argv, "primaries", &cur_prim, &err) ||
             parse_str_flag(&i, argc, argv, "illuminant", &illum, &err) ||
             parse_f32_flag(&i, argc, argv, "temperature", &temperature, &err)) {
             if (err) return 1;
-            if (prim_str && !has_prim) {
-                if (!img_parse_csv_f32(prim_str, xy, 2)) {
-                    c_eprintf("imgtool whitebalance: invalid --primaries \"%s\" (expected x,y).\n", prim_str);
+            if (cur_prim) {
+                if (!img_parse_csv_f32(cur_prim, xy, 2)) {
+                    c_eprintf("imgtool whitebalance: invalid --primaries \"%s\" (expected x,y).\n", cur_prim);
                     return 1;
                 }
                 has_prim = true;
@@ -9431,14 +9552,22 @@ static int cmd_whitebalance(i32 argc, char **argv) {
 
     if (!out_file) { c_eprintf("imgtool whitebalance: --outfile must be specified.\n"); return 1; }
     if (!in_file)  { c_eprintf("imgtool whitebalance: input filename must be specified.\n"); return 1; }
+    if (temperature < 0.0f || !c_isfinitef(temperature)) {
+        c_eprintf("imgtool whitebalance: --temperature must be positive.\n");
+        return 1;
+    }
 
-    i32 n_spec = (illum != nullptr) + (temperature > 0.0f) + (has_prim && xy[0] != 0.0f);
+    i32 n_spec = (illum != nullptr) + (temperature > 0.0f) + (has_prim ? 1 : 0);
     if (n_spec > 1) {
         c_eprintf("imgtool whitebalance: provide only one of --illuminant, --primaries, --temperature.\n");
         return 1;
     }
     if (n_spec == 0) {
         c_eprintf("imgtool whitebalance: must provide --illuminant, --primaries, or --temperature.\n");
+        return 1;
+    }
+    if (has_prim && (!(xy[1] > 0.0f) || !c_isfinitef(xy[0]) || !c_isfinitef(xy[1]))) {
+        c_eprintf("imgtool whitebalance: --primaries y must be positive and finite.\n");
         return 1;
     }
 
@@ -9702,8 +9831,7 @@ static int cmd_error(i32 argc, char **argv) {
                 return 1;
             }
         }
-        if (cur.img.width != w || cur.img.height != h || cur.img.n_channels != nc) {
-            c_eprintf("imgtool error: \"%s\" dimensions/channels mismatch reference.\n", files.items[fi]);
+        if (!check_image_compat(ref_file, &ref_doc, files.items[fi], &cur)) {
             imgdoc_free(&cur); sys_free(pvars); imgdoc_free(&ref_doc); strlist_free(&files);
             return 1;
         }
@@ -9809,6 +9937,7 @@ static int cmd_splitn(i32 argc, char **argv) {
 
     if (infiles.count == 0) { c_eprintf("imgtool splitn: no input filenames provided.\n"); return 1; }
     if (!outfile) { c_eprintf("imgtool splitn: --outfile not provided.\n"); strlist_free(&infiles); return 1; }
+    if (crop_size <= 0) { c_eprintf("imgtool splitn: --cropsize must be positive.\n"); strlist_free(&infiles); return 1; }
 
     ImgDoc *docs = (ImgDoc *)sys_alloc_zero(infiles.count * sizeof(ImgDoc));
     if (!docs) { strlist_free(&infiles); return 1; }
@@ -9872,10 +10001,15 @@ static int cmd_splitn(i32 argc, char **argv) {
             { 0.8f, 0.15f, 0.15f }, { 0.15f, 0.8f, 0.15f }, { 0.15f, 0.15f, 0.8f }
         };
         const i32 bw = 5;
-        i32 xc_res = (crop_size + 2 * bw) * (i32)infiles.count + pad * ((i32)infiles.count - 1);
-        i32 yc_res = (crop_size + 2 * bw) * n_crops + pad * (n_crops - 1);
-        if (xc_res < 1) xc_res = 1;
-        if (yc_res < 1) yc_res = 1;
+        i64 xc_res64 = ((i64)crop_size + 2ll * bw) * (i64)infiles.count + (i64)pad * ((i64)infiles.count - 1ll);
+        i64 yc_res64 = ((i64)crop_size + 2ll * bw) * (i64)n_crops + (i64)pad * ((i64)n_crops - 1ll);
+        if (xc_res64 <= 0 || xc_res64 > INT32_MAX || yc_res64 <= 0 || yc_res64 > INT32_MAX) {
+            c_eprintf("imgtool splitn: crop output dimensions overflow 32-bit integer.\n");
+            rc = 1;
+            goto splitn_done;
+        }
+        i32 xc_res = (i32)xc_res64;
+        i32 yc_res = (i32)yc_res64;
 
         ImgDoc cdoc;
         memset(&cdoc, 0, sizeof(cdoc));
@@ -9923,6 +10057,8 @@ static int cmd_splitn(i32 argc, char **argv) {
             char *cout = (char *)sys_alloc(olen + 16);
             if (cout) {
                 const char *slash = c_strrchr(outfile, '/');
+                const char *bslash = c_strrchr(outfile, '\\');
+                if (bslash && (!slash || bslash > slash)) slash = bslash;
                 if (slash) {
                     usize dl = (usize)(slash - outfile) + 1;
                     memcpy(cout, outfile, dl);
@@ -9939,6 +10075,7 @@ static int cmd_splitn(i32 argc, char **argv) {
 
     if (!imgdoc_write(outfile, &res, false)) rc = 1;
 
+splitn_done:
     imgdoc_free(&res);
     for (usize j = 0; j < infiles.count; ++j) imgdoc_free(&docs[j]);
     sys_free(docs);
@@ -10035,6 +10172,7 @@ static int cmd_pad(i32 argc, char **argv) {
 
     if (!in_file)  { c_eprintf("imgtool pad: input filename must be specified.\n"); return 1; }
     if (!out_file) { c_eprintf("imgtool pad: --outfile must be specified.\n"); return 1; }
+    if (pad_all < 0) { c_eprintf("imgtool pad: --pad must be non-negative.\n"); return 1; }
     if (size_str) {
         i32 sz[2];
         if (!img_parse_csv_i32(size_str, sz, 2) || sz[0] <= 0 || sz[1] <= 0) {
@@ -10066,13 +10204,14 @@ static int cmd_pad(i32 argc, char **argv) {
     i32 pt = (pad_t >= 0) ? pad_t : pad_all;
     i32 pb = (pad_b >= 0) ? pad_b : pad_all;
 
-    i32 dw = (target_w > 0) ? target_w : (sw + pl + pr);
-    i32 dh = (target_h > 0) ? target_h : (sh + pt + pb);
-    if (dw <= 0 || dh <= 0) {
-        c_eprintf("imgtool pad: resulting dimensions (%d, %d) invalid.\n", dw, dh);
+    i64 dw64 = (target_w > 0) ? (i64)target_w : ((i64)sw + (i64)pl + (i64)pr);
+    i64 dh64 = (target_h > 0) ? (i64)target_h : ((i64)sh + (i64)pt + (i64)pb);
+    if (dw64 <= 0 || dh64 <= 0 || dw64 > INT32_MAX || dh64 > INT32_MAX) {
+        c_eprintf("imgtool pad: resulting dimensions (%lld, %lld) invalid.\n", (long long)dw64, (long long)dh64);
         imgdoc_free(&doc);
         return 1;
     }
+    i32 dw = (i32)dw64, dh = (i32)dh64;
     if (center && target_w > 0) pl = (dw - sw) / 2;
     if (center && target_h > 0) pt = (dh - sh) / 2;
 
@@ -10391,8 +10530,8 @@ static int cmd_noisybit(i32 argc, char **argv) {
         return 1;
     }
     i32 w = doc.img.width, h = doc.img.height, nc = doc.img.n_channels;
-    if (width < 0 || pixel[0] - width < 0 || pixel[0] + width >= w ||
-        pixel[1] - width < 0 || pixel[1] + width >= h) {
+    if (width < 0 || (i64)pixel[0] - width < 0 || (i64)pixel[0] + width >= w ||
+        (i64)pixel[1] - width < 0 || (i64)pixel[1] + width >= h) {
         c_eprintf("imgtool noisybit: pixel (%d,%d) with width %d out of bounds (%d,%d).\n",
                   pixel[0], pixel[1], width, w, h);
         imgdoc_free(&doc);
@@ -10424,8 +10563,8 @@ static int cmd_noisybit(i32 argc, char **argv) {
         }
     }
 
-    bool ok1 = sys_write_entire_file("m.csv", mbuf.data, mbuf.len);
-    bool ok2 = sys_write_entire_file("b.csv", bbuf.data, bbuf.len);
+    bool ok1 = !mbuf.oom && sys_write_entire_file("m.csv", mbuf.data, mbuf.len);
+    bool ok2 = !bbuf.oom && sys_write_entire_file("b.csv", bbuf.data, bbuf.len);
     sys_free(mbuf.data);
     sys_free(bbuf.data);
     imgdoc_free(&doc);

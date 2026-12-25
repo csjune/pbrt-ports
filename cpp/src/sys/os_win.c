@@ -22,9 +22,8 @@ __declspec(allocate(".CRT$XDZ")) CppInitFn __xd_z[] = { nullptr };
 
 __attribute__((used)) u32 _tls_index = 0;
 #pragma section(".tls", read, write)
-#pragma section(".tls$AAA", read, write)
 #pragma section(".tls$ZZZ", read, write)
-__declspec(allocate(".tls$AAA")) char _tls_start = 0;
+__declspec(allocate(".tls")) char _tls_start = 0;
 __declspec(allocate(".tls$ZZZ")) char _tls_end = 0;
 
 __attribute__((used)) __declspec(thread) u8 __tls_guard = 0;
@@ -723,7 +722,8 @@ i32 sys_futex_wait(void *addr, i32 expected) {
 
 bool sys_futex_wait_timeout_ns(void *addr, i32 expected, u64 timeout_ns) {
     WinFutexBucket *b = win_futex_bucket(addr);
-    u64 deadline = sys_clock_monotonic_ns() + timeout_ns;
+    u64 start_ns = sys_clock_monotonic_ns();
+    u64 deadline = (timeout_ns > UINT64_MAX - start_ns) ? UINT64_MAX : (start_ns + timeout_ns);
     bool not_timed_out = true;
     AcquireSRWLockExclusive(&b->lock);
     while (atomic_load_explicit((_Atomic i32 *)addr, memory_order_acquire) == expected) {

@@ -43,15 +43,36 @@ public:
     bool is_absolute() const { return m_absolute; }
 
     path make_absolute() const {
-        if (m_absolute)
-            return *this;
-        path cwd = getcwd();
-        path res = cwd;
+        path res;
+        size_t min_keep = 0;
+        if (m_absolute) {
+            res.m_type = m_type;
+            res.m_absolute = true;
+            res.m_smb = m_smb;
+            if (m_type == windows_path && !m_smb && !m_path.empty()) {
+                res.m_path.push_back(m_path[0]);
+                min_keep = 1;
+            }
+            for (size_t i = min_keep; i < m_path.size(); ++i) {
+                const auto &seg = m_path[i];
+                if (seg == ".") continue;
+                if (seg == "..") {
+                    if (res.m_path.size() > min_keep)
+                        res.m_path.pop_back();
+                } else {
+                    res.m_path.push_back(seg);
+                }
+            }
+            return res;
+        }
+        res = getcwd();
+        if (res.m_type == windows_path && !res.m_smb && !res.m_path.empty())
+            min_keep = 1;
         for (const auto &seg : m_path) {
             if (seg == ".")
                 continue;
             if (seg == "..") {
-                if (!res.m_path.empty())
+                if (res.m_path.size() > min_keep)
                     res.m_path.pop_back();
             } else {
                 res.m_path.push_back(seg);
@@ -143,6 +164,8 @@ public:
             if (i + 1 < m_path.size())
                 oss << (type == posix_path ? '/' : '\\');
         }
+        if (m_absolute && m_type == windows_path && !m_smb && m_path.size() == 1)
+            oss << (type == posix_path ? '/' : '\\');
         return oss.str();
     }
 

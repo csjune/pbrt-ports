@@ -1299,7 +1299,7 @@ sb_rstep:
   %rn1 = add i64 %rn, %rgot
   br i1 %reof, label %sb_eof, label %sb_rloop
 sb_eof:
-  %partial_b = icmp sgt i32 %sbi, 1
+  %partial_b = icmp sgt i32 %sbi, 0
   br i1 %partial_b, label %sb_err, label %ret0
 sb_err:
   call void @pbrt_error_exit(ptr @s_err_partial)
@@ -1343,7 +1343,7 @@ sd_scan1:
   %g_d1 = icmp ne i32 %ok_d1, 0
   br i1 %g_d1, label %sd_store, label %sd_eof
 sd_eof:
-  %partial_d = icmp sgt i32 %sdi, 1
+  %partial_d = icmp sgt i32 %sdi, 0
   br i1 %partial_d, label %sd_err, label %ret0
 sd_err:
   call void @pbrt_error_exit(ptr @s_err_partial)

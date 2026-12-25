@@ -1351,7 +1351,9 @@ se_step:
   br i1 %is_dot, label %se_cut, label %se_chk_sl
 se_chk_sl:
   %is_sl = icmp eq i8 %sc, 47
-  br i1 %is_sl, label %se_copy_all, label %se_loop
+  %is_bsl = icmp eq i8 %sc, 92
+  %is_sep = or i1 %is_sl, %is_bsl
+  br i1 %is_sep, label %se_copy_all, label %se_loop
 se_cut:
   %bc = call i32 @lml_buf_push_bytes(ptr %base_buf, ptr %in_ply, i32 %si1)
   br label %do_read
@@ -1441,6 +1443,7 @@ do_split:
   call void @lml_buf_free(ptr %ebuf)
 
   %nfpm = sdiv i32 %nfaces, %nmeshes
+  %rem = srem i32 %nfaces, %nmeshes
   %nv64 = sext i32 %nv to i64
   %rm_bytes0 = shl i64 %nv64, 2
   %rm_z = icmp sle i64 %rm_bytes0, 0
@@ -1467,11 +1470,13 @@ mesh_loop:
 mesh_body:
   ; Fill remap with -1 (0xFF bytes)
   call void @llvm.memset.p0.i8.i64(ptr %remap, i8 -1, i64 %rm_bytes, i1 false)
-  %first_f = mul i32 %mi, %nfpm
-  %mi_p1 = add i32 %mi, 1
-  %last_f0 = mul i32 %mi_p1, %nfpm
-  %is_last = icmp eq i32 %mi_p1, %nmeshes
-  %last_f = select i1 %is_last, i32 %nfaces, i32 %last_f0
+  %mi_lt_rem = icmp slt i32 %mi, %rem
+  %extra_before = select i1 %mi_lt_rem, i32 %mi, i32 %rem
+  %extra_here = select i1 %mi_lt_rem, i32 1, i32 0
+  %first_f0 = mul i32 %mi, %nfpm
+  %first_f = add i32 %first_f0, %extra_before
+  %last_f0 = add i32 %first_f, %nfpm
+  %last_f = add i32 %last_f0, %extra_here
   %sub_nf = sub i32 %last_f, %first_f
   %sub_ni = mul i32 %sub_nf, 3
   %sub_ni64 = sext i32 %sub_ni to i64

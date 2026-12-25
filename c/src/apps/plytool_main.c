@@ -345,16 +345,34 @@ static bool parse_i32_strict(const char *s, i32 *out) {
     return true;
 }
 
-static bool parse_f32_strict(const char *s, f32 *out) {
+static bool parse_float_strict(const char *s, Float *out) {
     const char *ep = nullptr;
     f64 d = c_strtod(s, &ep);
     if (!ep || ep == s || *ep != '\0' || !c_isfinite(d))
         return false;
-    f32 f = (f32)d;
-    if (!c_isfinitef(f))
+    Float f = (Float)d;
+    if (!cf_isfinite(f))
         return false;
     *out = f;
     return true;
+}
+
+static void ob_push_float_compact(OutBuf *ob, Float v) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    if (c_isnan(v)) {
+        ob_push_cstr(ob, "NaN");
+        return;
+    }
+    if (c_isinf(v)) {
+        ob_push_cstr(ob, v < 0.0 ? "-Inf" : "Inf");
+        return;
+    }
+    char tmp[64];
+    c_snprintf(tmp, sizeof(tmp), "%.17g", (f64)v);
+    ob_push_cstr(ob, tmp);
+#else
+    ob_push_f32_compact(ob, v);
+#endif
 }
 
 // ============================================================================
@@ -493,11 +511,11 @@ static int cmd_cat(int argc, char **argv) {
         ob_push_cstr(&ob, "Vertex position ");
         ob_push_i64(&ob, i);
         ob_push_cstr(&ob, ": [ ");
-        ob_push_f32_compact(&ob, mesh.p[3 * i + 0]);
+        ob_push_float_compact(&ob, mesh.p[3 * i + 0]);
         ob_push_cstr(&ob, ", ");
-        ob_push_f32_compact(&ob, mesh.p[3 * i + 1]);
+        ob_push_float_compact(&ob, mesh.p[3 * i + 1]);
         ob_push_cstr(&ob, ", ");
-        ob_push_f32_compact(&ob, mesh.p[3 * i + 2]);
+        ob_push_float_compact(&ob, mesh.p[3 * i + 2]);
         ob_push_cstr(&ob, " ]\n");
     }
     if (mesh.n) {
@@ -505,11 +523,11 @@ static int cmd_cat(int argc, char **argv) {
             ob_push_cstr(&ob, "Vertex normal ");
             ob_push_i64(&ob, i);
             ob_push_cstr(&ob, ": [ ");
-            ob_push_f32_compact(&ob, mesh.n[3 * i + 0]);
+            ob_push_float_compact(&ob, mesh.n[3 * i + 0]);
             ob_push_cstr(&ob, ", ");
-            ob_push_f32_compact(&ob, mesh.n[3 * i + 1]);
+            ob_push_float_compact(&ob, mesh.n[3 * i + 1]);
             ob_push_cstr(&ob, ", ");
-            ob_push_f32_compact(&ob, mesh.n[3 * i + 2]);
+            ob_push_float_compact(&ob, mesh.n[3 * i + 2]);
             ob_push_cstr(&ob, " ]\n");
         }
     }
@@ -518,9 +536,9 @@ static int cmd_cat(int argc, char **argv) {
             ob_push_cstr(&ob, "Vertex uv ");
             ob_push_i64(&ob, i);
             ob_push_cstr(&ob, ": [ ");
-            ob_push_f32_compact(&ob, mesh.uv[2 * i + 0]);
+            ob_push_float_compact(&ob, mesh.uv[2 * i + 0]);
             ob_push_cstr(&ob, ", ");
-            ob_push_f32_compact(&ob, mesh.uv[2 * i + 1]);
+            ob_push_float_compact(&ob, mesh.uv[2 * i + 1]);
             ob_push_cstr(&ob, " ]\n");
         }
     }
@@ -599,12 +617,12 @@ static int cmd_info(int argc, char **argv) {
         }
         sys_free(used);
 
-        f32 bmin[3] = { PBRT_INF, PBRT_INF, PBRT_INF };
-        f32 bmax[3] = { -PBRT_INF, -PBRT_INF, -PBRT_INF };
+        Float bmin[3] = { PBRT_INF, PBRT_INF, PBRT_INF };
+        Float bmax[3] = { -PBRT_INF, -PBRT_INF, -PBRT_INF };
         for (i32 i = 0; i < mesh.n_verts; ++i) {
-            f32 px = mesh.p[3 * i + 0];
-            f32 py = mesh.p[3 * i + 1];
-            f32 pz = mesh.p[3 * i + 2];
+            Float px = mesh.p[3 * i + 0];
+            Float py = mesh.p[3 * i + 1];
+            Float pz = mesh.p[3 * i + 2];
             if (px < bmin[0]) bmin[0] = px;
             if (py < bmin[1]) bmin[1] = py;
             if (pz < bmin[2]) bmin[2] = pz;
@@ -614,17 +632,17 @@ static int cmd_info(int argc, char **argv) {
         }
 
         ob_push_cstr(&ob, "\tBounding box: [ [ ");
-        ob_push_f32_compact(&ob, bmin[0]);
+        ob_push_float_compact(&ob, bmin[0]);
         ob_push_cstr(&ob, ", ");
-        ob_push_f32_compact(&ob, bmin[1]);
+        ob_push_float_compact(&ob, bmin[1]);
         ob_push_cstr(&ob, ", ");
-        ob_push_f32_compact(&ob, bmin[2]);
+        ob_push_float_compact(&ob, bmin[2]);
         ob_push_cstr(&ob, " ] - [ ");
-        ob_push_f32_compact(&ob, bmax[0]);
+        ob_push_float_compact(&ob, bmax[0]);
         ob_push_cstr(&ob, ", ");
-        ob_push_f32_compact(&ob, bmax[1]);
+        ob_push_float_compact(&ob, bmax[1]);
         ob_push_cstr(&ob, ", ");
-        ob_push_f32_compact(&ob, bmax[2]);
+        ob_push_float_compact(&ob, bmax[2]);
         ob_push_cstr(&ob, " ] ]\n");
 
         ob_flush(&ob);
@@ -642,8 +660,8 @@ static int cmd_info(int argc, char **argv) {
 
 typedef struct {
     const CImage *img;
-    f32           scale;
-    f32           uv_scale;
+    Float         scale;
+    Float         uv_scale;
 } DispImgCtx;
 
 typedef struct {
@@ -651,8 +669,8 @@ typedef struct {
     const Float  *n;
     const Float  *uv;
     const CImage *img;
-    f32           scale;
-    f32           uv_scale;
+    Float         scale;
+    Float         uv_scale;
 } DispParCtx;
 
 static void disp_eval_worker(i64 s, i64 e, i32 tid, void *raw) {
@@ -662,44 +680,47 @@ static void disp_eval_worker(i64 s, i64 e, i32 tid, void *raw) {
     i32 w   = img->width;
     i32 h   = img->height;
     i32 nch = img->n_channels;
-    f32 inv_nch = 1.0f / (f32)nch;
+    Float inv_nch = PBRT_F(1.0) / (Float)nch;
     const f32 *pix = img->pixels_f32;
-    f32 scale    = c->scale;
-    f32 uv_scale = c->uv_scale;
+    Float scale    = c->scale;
+    Float uv_scale = c->uv_scale;
 
     for (i64 i = s; i < e; ++i) {
-        f32 su = uv_scale * (f32)c->uv[2 * i + 0];
-        f32 sv = 1.0f - uv_scale * (f32)c->uv[2 * i + 1];
+        Float su = uv_scale * c->uv[2 * i + 0];
+        Float sv = PBRT_F(1.0) - uv_scale * c->uv[2 * i + 1];
 
-        f32 x  = su * (f32)w - 0.5f;
-        f32 y  = sv * (f32)h - 0.5f;
-        f32 fx = c_floorf(x);
-        f32 fy = c_floorf(y);
-        i32 x0 = (i32)fx;
-        i32 y0 = (i32)fy;
-        f32 dx = x - fx;
-        f32 dy = y - fy;
+        Float x  = su * (Float)w - PBRT_F(0.5);
+        Float y  = sv * (Float)h - PBRT_F(0.5);
+        Float fx = cf_floor(x);
+        Float fy = cf_floor(y);
+        if (!cf_isfinite(fx) || !cf_isfinite(fy))
+            continue;
+        Float dx = x - fx;
+        Float dy = y - fy;
+        i32 x0 = (cf_fabs(fx) < PBRT_F(1e9)) ? (i32)fx : (i32)c_fmod((f64)fx, (f64)w);
+        i32 y0 = (cf_fabs(fy) < PBRT_F(1e9)) ? (i32)fy : (i32)c_fmod((f64)fy, (f64)h);
 
         i32 rx0 = pbrt_mod(x0, w);
         i32 rx1 = pbrt_mod(x0 + 1, w);
         i32 ry0 = pbrt_mod(y0, h);
         i32 ry1 = pbrt_mod(y0 + 1, h);
 
-        f32 w00 = (1.0f - dx) * (1.0f - dy);
-        f32 w10 = dx * (1.0f - dy);
-        f32 w01 = (1.0f - dx) * dy;
-        f32 w11 = dx * dy;
+        Float w00 = (PBRT_F(1.0) - dx) * (PBRT_F(1.0) - dy);
+        Float w10 = dx * (PBRT_F(1.0) - dy);
+        Float w01 = (PBRT_F(1.0) - dx) * dy;
+        Float w11 = dx * dy;
 
         const f32 *p00 = pix + ((usize)ry0 * (usize)w + (usize)rx0) * (usize)nch;
         const f32 *p10 = pix + ((usize)ry0 * (usize)w + (usize)rx1) * (usize)nch;
         const f32 *p01 = pix + ((usize)ry1 * (usize)w + (usize)rx0) * (usize)nch;
         const f32 *p11 = pix + ((usize)ry1 * (usize)w + (usize)rx1) * (usize)nch;
 
-        f32 acc = 0.0f;
+        Float acc = PBRT_F(0.0);
         for (i32 ch = 0; ch < nch; ++ch) {
-            acc += w00 * p00[ch] + w10 * p10[ch] + w01 * p01[ch] + w11 * p11[ch];
+            acc += w00 * (Float)p00[ch] + w10 * (Float)p10[ch] +
+                   w01 * (Float)p01[ch] + w11 * (Float)p11[ch];
         }
-        Float ds = (Float)(acc * inv_nch * scale);
+        Float ds = acc * inv_nch * scale;
         c->p[3 * i + 0] += ds * c->n[3 * i + 0];
         c->p[3 * i + 1] += ds * c->n[3 * i + 1];
         c->p[3 * i + 2] += ds * c->n[3 * i + 2];
@@ -715,20 +736,20 @@ static void disp_eval_cb(Float *p, const Float *n, const Float *uv, i32 n_verts,
         disp_eval_worker(0, n_verts, 0, &pctx);
 }
 
-static f32 edge_dist_3(const Float *p, i32 a, i32 b) {
+static Float edge_dist_3(const Float *p, i32 a, i32 b) {
     Float dx = p[3 * a + 0] - p[3 * b + 0];
     Float dy = p[3 * a + 1] - p[3 * b + 1];
     Float dz = p[3 * a + 2] - p[3 * b + 2];
-    return (f32)cf_sqrt(dx * dx + dy * dy + dz * dz);
+    return cf_sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 static int cmd_displace(int argc, char **argv) {
     const char *fname   = nullptr;
     const char *img_fn  = nullptr;
     const char *out_fn  = nullptr;
-    f32 scale           = 1.0f;
-    f32 uv_scale        = 1.0f;
-    f32 edge_len        = 1.0f;
+    Float scale         = PBRT_F(1.0);
+    Float uv_scale      = PBRT_F(1.0);
+    Float edge_len      = PBRT_F(1.0);
     i32 max_levels      = -1;
 
     for (int i = 2; i < argc; ++i) {
@@ -739,7 +760,7 @@ static int cmd_displace(int argc, char **argv) {
         if (m == -2) usage_err("invalid value for option", nullptr);
         if (m < 0)   usage_err("missing value for option", nullptr);
         if (m > 0) {
-            if (!parse_f32_strict(val, &scale))
+            if (!parse_float_strict(val, &scale))
                 usage_err("invalid numeric parameter", nullptr);
             continue;
         }
@@ -748,7 +769,7 @@ static int cmd_displace(int argc, char **argv) {
         if (m == -2) usage_err("invalid value for option", nullptr);
         if (m < 0)   usage_err("missing value for option", nullptr);
         if (m > 0) {
-            if (!parse_f32_strict(val, &uv_scale))
+            if (!parse_float_strict(val, &uv_scale))
                 usage_err("invalid numeric parameter", nullptr);
             continue;
         }
@@ -757,9 +778,9 @@ static int cmd_displace(int argc, char **argv) {
         if (m == -2) usage_err("invalid value for option", nullptr);
         if (m < 0)   usage_err("missing value for option", nullptr);
         if (m > 0) {
-            if (!parse_f32_strict(val, &edge_len))
+            if (!parse_float_strict(val, &edge_len))
                 usage_err("invalid numeric parameter", nullptr);
-            if (!(edge_len > 0.0f && c_isfinitef(edge_len)))
+            if (!(edge_len > PBRT_F(0.0) && cf_isfinite(edge_len)))
                 usage_err("--edge-length must be positive", nullptr);
             continue;
         }
@@ -810,31 +831,31 @@ static int cmd_displace(int argc, char **argv) {
         return 1;
     }
 
-    f32 eff_edge_len = edge_len;
+    Float eff_edge_len = edge_len;
     if (max_levels == 0) {
         eff_edge_len = PBRT_INF;
     } else if (max_levels > 0 && max_levels < 32) {
-        f32 max_e = 0.0f;
+        Float max_e = PBRT_F(0.0);
         for (i32 t = 0; t < mesh.n_tris; ++t) {
             i32 v0 = mesh.tri_indices[3 * t + 0];
             i32 v1 = mesh.tri_indices[3 * t + 1];
             i32 v2 = mesh.tri_indices[3 * t + 2];
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, v0, v1));
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, v1, v2));
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, v2, v0));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, v0, v1));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, v1, v2));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, v2, v0));
         }
         for (i32 q = 0; q < mesh.n_quads; ++q) {
             i32 q0 = mesh.quad_indices[4 * q + 0];
             i32 q1 = mesh.quad_indices[4 * q + 1];
             i32 q2 = mesh.quad_indices[4 * q + 2];
             i32 q3 = mesh.quad_indices[4 * q + 3];
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, q0, q1));
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, q1, q3));
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, q3, q2));
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, q2, q0));
-            max_e = f32_max(max_e, edge_dist_3(mesh.p, q0, q3));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, q0, q1));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, q1, q3));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, q3, q2));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, q2, q0));
+            max_e = cf_max(max_e, edge_dist_3(mesh.p, q0, q3));
         }
-        f32 floor_len = max_e * c_powf(0.5f, 0.5f * (f32)max_levels);
+        Float floor_len = max_e * cf_pow(PBRT_F(0.5), PBRT_F(0.5) * (Float)max_levels);
         if (floor_len > eff_edge_len)
             eff_edge_len = floor_len;
     }
@@ -902,7 +923,7 @@ static char *strip_extension(const char *path) {
     usize cut = len;
     for (usize i = len; i-- > 0;) {
         if (path[i] == '.') { cut = i; break; }
-        if (path[i] == '/') break;
+        if (path[i] == '/' || path[i] == '\\') break;
     }
     return c_strndup(path, cut);
 }
@@ -1194,7 +1215,8 @@ static int cmd_split(int argc, char **argv) {
     c_eprintf("%s: mesh has %d faces and will be split into %d meshes.\n",
               in_ply, n_faces, n_meshes);
 
-    i32 nfpm = n_faces / n_meshes;
+    i32 base_f = n_faces / n_meshes;
+    i32 rem_f  = n_faces % n_meshes;
     i32 *tri_ids  = mesh.n_tris > 0  ? (i32 *)sys_alloc((usize)mesh.n_tris * sizeof(i32))  : nullptr;
     i32 *quad_ids = mesh.n_quads > 0 ? (i32 *)sys_alloc((usize)mesh.n_quads * sizeof(i32)) : nullptr;
     if ((mesh.n_tris > 0 && !tri_ids) || (mesh.n_quads > 0 && !quad_ids)) {
@@ -1210,8 +1232,8 @@ static int cmd_split(int argc, char **argv) {
 
     bool ok = true;
     for (i32 mi = 0; mi < n_meshes; ++mi) {
-        i32 first_f = mi * nfpm;
-        i32 last_f  = (mi + 1 == n_meshes) ? n_faces : (mi + 1) * nfpm;
+        i32 first_f = mi * base_f + i32_min(mi, rem_f);
+        i32 last_f  = first_f + base_f + (mi < rem_f ? 1 : 0);
         i32 nt = 0, nq = 0;
         for (i32 f = first_f; f < last_f; ++f) {
             if (f < mesh.n_tris)

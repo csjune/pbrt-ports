@@ -207,7 +207,7 @@ enum : i64 {
     SYS_UNLINKAT          = 35,
     SYS_FACCESSAT         = 48,
     SYS_CHDIR             = 49,
-    SYS_FCHMOD            = 53,
+    SYS_FCHMOD            = 52,
     SYS_OPENAT            = 56,
     SYS_CLOSE             = 57,
     SYS_GETDENTS64        = 61,

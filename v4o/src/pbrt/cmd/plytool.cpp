@@ -188,6 +188,8 @@ int displace(std::vector<std::string> args) {
         usage("must specify output PLY filename.");
     if (imageFilename.empty())
         usage("must specify image displacement map.");
+    if (!(edgeLength > 0 && std::isfinite(edgeLength)))
+        usage("--edge-length must be positive");
 
     TriQuadMesh mesh = TriQuadMesh::ReadPLY(filename);
     ImageAndMetadata immeta = Image::Read(imageFilename);
@@ -203,7 +205,7 @@ int displace(std::vector<std::string> args) {
         });
 
     if (!WritePLY(outFilename, outputMesh.triIndices, {}, outputMesh.p, outputMesh.n,
-                  outputMesh.uv, {}))
+                  outputMesh.uv, outputMesh.triFaceIndices))
         return 1;
 
     return 0;
@@ -228,6 +230,8 @@ int split(std::vector<std::string> args) {
 
     if (inPLY.empty())
         usage("must specify source PLY filename.");
+    if (maxFaces <= 0)
+        usage("--maxfaces must be positive");
 
     if (outPLYBase.empty())
         outPLYBase = RemoveExtension(inPLY);
@@ -256,24 +260,23 @@ int split(std::vector<std::string> args) {
         return 0;
     }
 
-    int nMeshes = (nFaces + maxFaces - 1) / maxFaces;
+    int nMeshes = int((int64_t(nFaces) + maxFaces - 1) / maxFaces);
     fprintf(stderr, "%s: mesh has %d faces and will be split into %d meshes.\n",
             inPLY.c_str(), nFaces, nMeshes);
 
-    int nFacesPerMesh = nFaces / nMeshes;  // more or less...
+    int baseFaces = nFaces / nMeshes;
+    int remFaces = nFaces % nMeshes;
     for (int i = 0; i < nMeshes; ++i) {
-        int firstFaceIndex = i * nFacesPerMesh;
-        int lastFaceIndex = (i + 1) * nFacesPerMesh;
-        if (i == nMeshes - 1)
-            lastFaceIndex = nFaces;
+        int firstFaceIndex = i * baseFaces + std::min(i, remFaces);
+        int lastFaceIndex = firstFaceIndex + baseFaces + (i < remFaces ? 1 : 0);
 
         std::map<int, int> vertexIndexRemap;
         std::vector<int> indices;
         std::vector<Point3f> p;
         std::vector<Normal3f> n;
         std::vector<Point2f> uv;
-        for (int vertexIndex = 3 * firstFaceIndex; vertexIndex < 3 * lastFaceIndex;
-             ++vertexIndex) {
+        for (size_t vertexIndex = size_t(firstFaceIndex) * 3;
+             vertexIndex < size_t(lastFaceIndex) * 3; ++vertexIndex) {
             int index = mesh.triIndices[vertexIndex];
             if (auto iter = vertexIndexRemap.find(index); iter != vertexIndexRemap.end())
                 indices.push_back(iter->second);

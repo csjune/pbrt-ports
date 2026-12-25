@@ -1755,6 +1755,10 @@ static void exr_upsample_chroma_plane(const f32 *sub, i32 sw, i32 sh,
         memcpy(full_out, sub, (usize)full_w * (usize)full_h * sizeof(f32));
         return;
     }
+    if (sw <= 0 || sh <= 0 || !sub) {
+        memset(full_out, 0, (usize)full_w * (usize)full_h * sizeof(f32));
+        return;
+    }
     // Horizontal reconstruction per sampled row into temp [sh * full_w]
     f32 *h_buf = (f32 *)sys_alloc((usize)sh * (usize)full_w * sizeof(f32));
     if (!h_buf) return;

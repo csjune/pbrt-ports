@@ -59,10 +59,10 @@ bool Atof(std::string_view str, float *ptr) {
         return false;
     errno = 0;
     char *end = nullptr;
-    double v = strtod(p, &end);
+    float v = strtof(p, &end);
     if (end == p || errno == ERANGE)
         return false;
-    *ptr = static_cast<float>(v);
+    *ptr = v;
     return true;
 }
 

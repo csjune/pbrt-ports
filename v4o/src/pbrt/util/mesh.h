@@ -414,24 +414,35 @@ struct TriQuadMesh {
                                 continue;
                             }
                             int e0, e1, e2;
+                            Float dMax;
                             if (d01 > d12) {
                                 if (d01 > d20) {
-                                    e0 = v0; e1 = v1; e2 = v2;
+                                    e0 = v0; e1 = v1; e2 = v2; dMax = d01;
                                 } else {
-                                    e0 = v2; e1 = v0; e2 = v1;
+                                    e0 = v2; e1 = v0; e2 = v1; dMax = d20;
                                 }
                             } else {
                                 if (d12 > d20) {
-                                    e0 = v1; e1 = v2; e2 = v0;
+                                    e0 = v1; e1 = v2; e2 = v0; dMax = d12;
                                 } else {
-                                    e0 = v2; e1 = v0; e2 = v1;
+                                    e0 = v2; e1 = v0; e2 = v1; dMax = d20;
                                 }
+                            }
+                            Point3f pMid = (outputMesh.p[e0] + outputMesh.p[e1]) * Float(0.5);
+                            Float da = metric(outputMesh.p[e0], pMid),
+                                  db = metric(pMid, outputMesh.p[e1]);
+                            if (!(da < dMax && db < dMax)) {
+                                outputMesh.triIndices.push_back(v0);
+                                outputMesh.triIndices.push_back(v1);
+                                outputMesh.triIndices.push_back(v2);
+                                if (hasFaceIndices)
+                                    outputMesh.triFaceIndices.push_back(curFaceIndices[i]);
+                                continue;
                             }
                             auto [vmid, inserted] =
                                 edgeSplit.FindOrInsert(e0, e1, int(outputMesh.p.size()));
                             if (inserted) {
-                                outputMesh.p.push_back(
-                                    (outputMesh.p[e0] + outputMesh.p[e1]) * 0.5f);
+                                outputMesh.p.push_back(pMid);
                                 if (!outputMesh.n.empty()) {
                                     Normal3f nn = outputMesh.n[e0] + outputMesh.n[e1];
                                     Float l2 = LengthSquared(nn);
@@ -496,21 +507,30 @@ struct TriQuadMesh {
                                 ++nDone;
                             } else {
                                 int e0, e1, e2;
+                                Float dMax;
                                 if (d01 > d12) {
                                     if (d01 > d20) {
-                                        e0 = v0; e1 = v1; e2 = v2;
+                                        e0 = v0; e1 = v1; e2 = v2; dMax = d01;
                                     } else {
-                                        e0 = v2; e1 = v0; e2 = v1;
+                                        e0 = v2; e1 = v0; e2 = v1; dMax = d20;
                                     }
                                 } else {
                                     if (d12 > d20) {
-                                        e0 = v1; e1 = v2; e2 = v0;
+                                        e0 = v1; e1 = v2; e2 = v0; dMax = d12;
                                     } else {
-                                        e0 = v2; e1 = v0; e2 = v1;
+                                        e0 = v2; e1 = v0; e2 = v1; dMax = d20;
                                     }
                                 }
-                                splits[i] = {e0, e1, e2};
-                                ++nSpl;
+                                Point3f pMid = (pts[e0] + pts[e1]) * Float(0.5);
+                                Float da = metric(pts[e0], pMid),
+                                      db = metric(pMid, pts[e1]);
+                                if (!(da < dMax && db < dMax)) {
+                                    splits[i] = {-1, 0, 0};
+                                    ++nDone;
+                                } else {
+                                    splits[i] = {e0, e1, e2};
+                                    ++nSpl;
+                                }
                             }
                         }
                         chunkDone[c] = nDone;

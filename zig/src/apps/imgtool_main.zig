@@ -648,6 +648,7 @@ fn imgMatchingFilenames(allocator: std.mem.Allocator, base_prefix: []const u8, o
             return false;
         };
         const entry = maybe_entry orelse break;
+        if (entry.kind == .directory) continue;
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
         if (!std.mem.startsWith(u8, entry.name, file_prefix)) continue;
 
@@ -1188,7 +1189,7 @@ fn imgPeekExrMeta(data: []const u8, img_nc: i32, m: *ImgMeta) void {
         pos += asz;
     }
 
-    // Reconstruct exact channel name ordering matching codec.img_exr.readMem()
+    // Reconstruct exact channel name ordering matching codec.img_exr.readMem() (case-sensitive!)
     var idx_r: ?usize = null;
     var idx_g: ?usize = null;
     var idx_b: ?usize = null;
@@ -1198,7 +1199,7 @@ fn imgPeekExrMeta(data: []const u8, img_nc: i32, m: *ImgMeta) void {
     var idx_by: ?usize = null;
     for (0..n_raw) |idx| {
         const rn = raw_names[idx].slice();
-        if (imgStreqCi(rn, "R")) idx_r = idx else if (imgStreqCi(rn, "G")) idx_g = idx else if (imgStreqCi(rn, "B")) idx_b = idx else if (imgStreqCi(rn, "A")) idx_a = idx else if (imgStreqCi(rn, "Y")) idx_y = idx else if (imgStreqCi(rn, "RY")) idx_ry = idx else if (imgStreqCi(rn, "BY")) idx_by = idx;
+        if (std.mem.eql(u8, rn, "R")) idx_r = idx else if (std.mem.eql(u8, rn, "G")) idx_g = idx else if (std.mem.eql(u8, rn, "B")) idx_b = idx else if (std.mem.eql(u8, rn, "A")) idx_a = idx else if (std.mem.eql(u8, rn, "Y")) idx_y = idx else if (std.mem.eql(u8, rn, "RY")) idx_ry = idx else if (std.mem.eql(u8, rn, "BY")) idx_by = idx;
     }
 
     if (idx_r != null and idx_g != null and idx_b != null) {
@@ -1570,7 +1571,7 @@ fn imgHdrWrite(allocator: std.mem.Allocator, path: []const u8, img: *const Image
             for (0..w) |x| {
                 const p = row[x * nc ..];
                 const r = p[0];
-                const g = if (nc >= 2) p[1] else p[0];
+                const g = if (nc >= 3) p[1] else p[0];
                 const b = if (nc >= 3) p[2] else p[0];
                 const rgbe = f32RgbToRgbe(r, g, b);
                 ob.appendSlice(allocator, &rgbe) catch return false;
@@ -1579,7 +1580,7 @@ fn imgHdrWrite(allocator: std.mem.Allocator, path: []const u8, img: *const Image
             for (0..w) |x| {
                 const p = row[x * nc ..];
                 const r = p[0];
-                const g = if (nc >= 2) p[1] else p[0];
+                const g = if (nc >= 3) p[1] else p[0];
                 const b = if (nc >= 3) p[2] else p[0];
                 const rgbe = f32RgbToRgbe(r, g, b);
                 planes[x] = rgbe[0];
@@ -1646,23 +1647,53 @@ fn imgdocWrite(allocator: std.mem.Allocator, path: []const u8, doc: *const ImgDo
                 tmp.full_w = doc.meta.full_w;
                 tmp.full_h = doc.meta.full_h;
             }
-            if (doc.meta.has_render_time) tmp.render_time_sec = doc.meta.render_time_sec;
-            if (doc.meta.has_spp) tmp.spp = doc.meta.spp;
+            tmp.render_time_sec = if (doc.meta.has_render_time) doc.meta.render_time_sec else 0.0;
+            tmp.spp = if (doc.meta.has_spp) doc.meta.spp else 0;
             codec.img_exr.writeFile(allocator, path, &tmp, write_half) catch return false;
             return true;
         }
         return imgExrWriteFull(allocator, path, &doc.img, &doc.meta, write_half);
     }
 
-    // Non-EXR output: convert non-sRGB RGB images to sRGB before writing (matches v4)
+    // Non-EXR output: extract R,G,B if >4 channels, and convert actual R,G,B channels to sRGB (matches v4)
     var out_img: *const Image = &doc.img;
     var converted = Image{};
-    const need_cs_conv = doc.meta.has_colorspace and
-        (doc.meta.custom_colorspace or doc.meta.cs_id != .srgb) and
-        doc.img.n_channels >= 3;
-    defer if (need_cs_conv) converted.deinit(allocator);
+    var owns_converted = false;
+    defer if (owns_converted) converted.deinit(allocator);
 
-    if (need_cs_conv) {
+    var rgb_idx: [3]usize = .{ 0, 0, 0 };
+    const has_rgb = imgdocFindRgb(doc, &rgb_idx);
+    const need_cs_conv = has_rgb and doc.meta.has_colorspace and
+        (doc.meta.custom_colorspace or doc.meta.cs_id != .srgb);
+
+    if (doc.img.n_channels > 4) {
+        if (!has_rgb) {
+            eprint("imgtool: cannot write {d}-channel non-RGB image to \"{s}\".\n", .{ doc.img.n_channels, path });
+            return false;
+        }
+        if (!imgAllocF32(allocator, &converted, doc.img.width, doc.img.height, 3, doc.img.fmt)) return false;
+        owns_converted = true;
+        var m = Mat3.identity();
+        if (need_cs_conv) {
+            var src_cs: ImgCS = undefined;
+            doc.meta.resolveCs(&src_cs);
+            m = imgConvertCsMat(&src_cs, imgCsGet(.srgb));
+        }
+        const npix: usize = @intCast(@as(i64, doc.img.width) * @as(i64, doc.img.height));
+        const nc: usize = @intCast(doc.img.n_channels);
+        const sp_all = doc.img.pixels_f32.?;
+        const dp_all = converted.pixels_f32.?;
+        for (0..npix) |idx| {
+            const sp = sp_all[idx * nc ..];
+            var rgb = Vec3.init(toFloat(sp[rgb_idx[0]]), toFloat(sp[rgb_idx[1]]), toFloat(sp[rgb_idx[2]]));
+            if (need_cs_conv) rgb = m.mulVec(rgb);
+            dp_all[idx * 3 + 0] = toF32(rgb.x);
+            dp_all[idx * 3 + 1] = toF32(rgb.y);
+            dp_all[idx * 3 + 2] = toF32(rgb.z);
+        }
+        converted.colorspace = .srgb;
+        out_img = &converted;
+    } else if (need_cs_conv) {
         var src_cs: ImgCS = undefined;
         doc.meta.resolveCs(&src_cs);
         const m = imgConvertCsMat(&src_cs, imgCsGet(.srgb));
@@ -1674,13 +1705,14 @@ fn imgdocWrite(allocator: std.mem.Allocator, path: []const u8, doc: *const ImgDo
         @memcpy(cpix, doc.img.pixels_f32.?[0 .. npix * nc]);
         for (0..npix) |idx| {
             const p = cpix[idx * nc ..];
-            const rgb = m.mulVec(Vec3.init(toFloat(p[0]), toFloat(p[1]), toFloat(p[2])));
-            p[0] = toF32(rgb.x);
-            p[1] = toF32(rgb.y);
-            p[2] = toF32(rgb.z);
+            const rgb = m.mulVec(Vec3.init(toFloat(p[rgb_idx[0]]), toFloat(p[rgb_idx[1]]), toFloat(p[rgb_idx[2]])));
+            p[rgb_idx[0]] = toF32(rgb.x);
+            p[rgb_idx[1]] = toF32(rgb.y);
+            p[rgb_idx[2]] = toF32(rgb.z);
         }
         converted.pixels_f32 = cpix;
         converted.colorspace = .srgb;
+        owns_converted = true;
         out_img = &converted;
     }
 
@@ -1710,7 +1742,9 @@ fn imgdocWrite(allocator: std.mem.Allocator, path: []const u8, doc: *const ImgDo
 fn imgAllocF32(allocator: std.mem.Allocator, img: *Image, w: i32, h: i32, nc: i32, fmt: PixelFmt) bool {
     img.* = .{};
     if (w <= 0 or h <= 0 or nc <= 0 or nc > @as(i32, @intCast(IMG_MAX_CH))) return false;
-    const n: usize = @intCast(@as(i64, w) * @as(i64, h) * @as(i64, nc));
+    const npix = std.math.mul(usize, @intCast(w), @intCast(h)) catch return false;
+    const n = std.math.mul(usize, npix, @intCast(nc)) catch return false;
+    _ = std.math.mul(usize, n, @sizeOf(f32)) catch return false;
     const buf = allocator.alloc(f32, n) catch return false;
     @memset(buf, 0.0);
     img.pixels_f32 = buf;
@@ -2030,7 +2064,7 @@ fn imgApplyBloom(allocator: std.mem.Allocator, image: *Image, level: f32, scale:
 // ============================================================================
 
 fn imgColormapEval(cmap_id: i32, t_in: f32) F32Vec3 {
-    const t = f32Clamp(t_in, 0.0, 1.0);
+    const t: f32 = if (!(t_in >= 0.0)) 0.0 else if (t_in > 1.0) 1.0 else t_in;
     if (cmap_id == 0) { // Viridis (exact 256-entry v4 table)
         const idx: usize = @intCast(i32Clamp(@intFromFloat(t * 256.0), 0, 255));
         const e = hosek_data.viridis_lut[idx];
@@ -2431,6 +2465,7 @@ fn imgComputeFlip(
         opt.ppd
     else
         opt.monitor_distance * (opt.monitor_res_x / opt.monitor_width) * (pi_f / 180.0);
+    if (!(ppd > 0.0) or !math.isfinitef(ppd) or ppd > 1e5) return false;
 
     const w_u: usize = @intCast(w);
     const h_u: usize = @intCast(h);
@@ -2760,7 +2795,11 @@ fn hosekRadiance(s: *const HosekSkyState, theta: f64, gamma_a: f64, wavelength: 
 fn hosekSrInternal(s: *const HosekSkyState, turbidity: usize, wl: usize, elevation: f64) f64 {
     const pieces: usize = 45;
     const order: usize = 4;
-    var pos_i: i32 = @intFromFloat(math.pow(2.0 * elevation / types.pi_d, 1.0 / 3.0) * @as(f64, @floatFromInt(pieces)));
+    var pos_i: i32 = 0;
+    if (elevation > 0.0) {
+        const p = math.pow(2.0 * elevation / types.pi_d, 1.0 / 3.0) * @as(f64, @floatFromInt(pieces));
+        pos_i = if (math.isnan(p)) 0 else @intFromFloat(p);
+    }
     if (pos_i < 0) pos_i = 0;
     if (pos_i > 44) pos_i = 44;
     const pos: usize = @intCast(pos_i);
@@ -2967,13 +3006,38 @@ fn printImageStats(out: *StdoutBuf, name: []const u8, doc: *const ImgDoc) void {
     }
     if (m.has_render_time) {
         var s = m.render_time_sec;
-        const hr: i32 = @divTrunc(@as(i32, @intFromFloat(s)), 3600);
-        s -= @as(f32, @floatFromInt(hr * 3600));
-        const mn: i32 = @divTrunc(@as(i32, @intFromFloat(s)), 60);
-        s -= @as(f32, @floatFromInt(mn * 60));
-        const s0 = fmtFloatBuf(&fb0, @floatCast(s), 'f', 0, 2);
-        const s1 = fmtFloatBuf(&fb1, @floatCast(m.render_time_sec), 'f', 0, 2);
-        out.print("\trender time: {d}h {d}m {s}s (total {s}s)\n", .{ hr, mn, s0, s1 });
+        if (math.isfinitef(s) and s >= 0.0 and s < 2.14e9) {
+            const hr: i32 = @divTrunc(@as(i32, @intFromFloat(s)), 3600);
+            s -= @as(f32, @floatFromInt(hr * 3600));
+            const mn: i32 = @divTrunc(@as(i32, @intFromFloat(s)), 60);
+            s -= @as(f32, @floatFromInt(mn * 60));
+            const s0 = fmtFloatBuf(&fb0, @floatCast(s), 'f', 0, 2);
+            const s1 = fmtFloatBuf(&fb1, @floatCast(m.render_time_sec), 'f', 0, 2);
+            out.print("\trender time: {d}h {d}m {s}s (total {s}s)\n", .{ hr, mn, s0, s1 });
+        } else {
+            const s1 = fmtFloatBuf(&fb1, @floatCast(s), 'f', 0, 2);
+            out.print("\trender time: {s}s\n", .{s1});
+        }
+    }
+    if (m.has_cam_from_world) {
+        out.writeBytes("\tcamera from world: [ ");
+        for (0..4) |r| {
+            const m0 = fmtFloatBuf(&fb0, @floatCast(m.cam_from_world[r * 4 + 0]), 'g', 0, 6);
+            const m1 = fmtFloatBuf(&fb1, @floatCast(m.cam_from_world[r * 4 + 1]), 'g', 0, 6);
+            const m2 = fmtFloatBuf(&fb2, @floatCast(m.cam_from_world[r * 4 + 2]), 'g', 0, 6);
+            const m3 = fmtFloatBuf(&fb3, @floatCast(m.cam_from_world[r * 4 + 3]), 'g', 0, 6);
+            out.print("[ {s}, {s}, {s}, {s} ]{s}", .{ m0, m1, m2, m3, if (r < 3) " " else " ]\n" });
+        }
+    }
+    if (m.has_ndc_from_world) {
+        out.writeBytes("\tNDC from world: [ ");
+        for (0..4) |r| {
+            const m0 = fmtFloatBuf(&fb0, @floatCast(m.ndc_from_world[r * 4 + 0]), 'g', 0, 6);
+            const m1 = fmtFloatBuf(&fb1, @floatCast(m.ndc_from_world[r * 4 + 1]), 'g', 0, 6);
+            const m2 = fmtFloatBuf(&fb2, @floatCast(m.ndc_from_world[r * 4 + 2]), 'g', 0, 6);
+            const m3 = fmtFloatBuf(&fb3, @floatCast(m.ndc_from_world[r * 4 + 3]), 'g', 0, 6);
+            out.print("[ {s}, {s}, {s}, {s} ]{s}", .{ m0, m1, m2, m3, if (r < 3) " " else " ]\n" });
+        }
     }
     if (m.has_spp) {
         out.print("\tsamples per pixel: {d}\n", .{m.spp});
@@ -3103,6 +3167,17 @@ fn checkImageCompat(fn1: []const u8, d1: *const ImgDoc, fn2: []const u8, d2: *co
             fn1, d1.img.n_channels, fn2, d2.img.n_channels,
         });
         return false;
+    }
+    const nc: usize = @intCast(d1.img.n_channels);
+    if (d1.meta.n_ch_names == nc and d2.meta.n_ch_names == nc) {
+        for (0..nc) |c| {
+            if (!std.mem.eql(u8, d1.meta.ch_names[c].slice(), d2.meta.ch_names[c].slice())) {
+                eprint("imgtool: {s} and {s} have different channel names (\"{s}\" vs \"{s}\").\n", .{
+                    fn1, fn2, d1.meta.ch_names[c].slice(), d2.meta.ch_names[c].slice(),
+                });
+                return false;
+            }
+        }
     }
     var cs1: ImgCS = undefined;
     var cs2: ImgCS = undefined;
@@ -3370,7 +3445,7 @@ fn cmdDiff(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
     }
 
     const delta: f64 = if (ref_avg != 0.0) (100.0 * (img_avg - ref_avg) / ref_avg) else 0.0;
-    const same = (err_val <= @as(f64, @floatCast(difftol)) and max_err <= @as(f64, @floatCast(difftol)) and !math.isnan(err_val));
+    const same = (err_val <= @as(f64, @floatCast(difftol)) and !math.isnan(err_val) and !math.isnan(max_err));
 
     var out = StdoutBuf{};
     defer out.flush();
@@ -3426,7 +3501,8 @@ fn cmdDiff(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
 // ============================================================================
 
 inline fn acesFilmicCurve(x: f32) f32 {
-    if (x <= 0.0) return 0.0;
+    if (!(x > 0.0)) return 0.0;
+    if (!math.isfinitef(x) or x >= 1e9) return 1.0;
     const num = x * (2.51 * x + 0.03);
     const den = x * (2.43 * x + 0.59) + 0.14;
     return f32Clamp(num / den, 0.0, 1.0);
@@ -3589,7 +3665,9 @@ fn cmdConvert(allocator: std.mem.Allocator, argv: []const []const u8, force_aces
         for (0..npix) |pidx| {
             const p = pix[pidx * nc ..][0..nc];
             var mx: f32 = 0.0;
-            for (0..nc) |c| mx = f32Max(mx, p[c]);
+            for (0..nc) |c| if (math.isfinitef(p[c]) and p[c] > mx) {
+                mx = p[c];
+            };
             if (mx > clamp_val) {
                 const s = clamp_val / mx;
                 for (0..nc) |c| p[c] *= s;
@@ -3738,8 +3816,10 @@ fn cmdConvert(allocator: std.mem.Allocator, argv: []const []const u8, force_aces
         const pix = doc.img.pixels_f32.?;
         for (0..npix) |pidx| {
             const p = pix[pidx * nc ..][0..nc];
-            var mx = p[0];
-            for (1..nc) |c| mx = f32Max(mx, p[c]);
+            var mx: f32 = 0.0;
+            for (0..nc) |c| if (math.isfinitef(p[c]) and p[c] > mx) {
+                mx = p[c];
+            };
             if (mx > 1.0) {
                 const inv = 1.0 / mx;
                 for (0..nc) |c| p[c] *= inv;
@@ -3754,8 +3834,14 @@ fn cmdConvert(allocator: std.mem.Allocator, argv: []const []const u8, force_aces
     }
 
     if (repeat > 1) {
-        const nw = w * repeat;
-        const nh = h * repeat;
+        const nw64 = @as(i64, w) * @as(i64, repeat);
+        const nh64 = @as(i64, h) * @as(i64, repeat);
+        if (nw64 > std.math.maxInt(i32) or nh64 > std.math.maxInt(i32)) {
+            eprint("imgtool convert: --repeatpix {d} overflows image dimensions.\n", .{repeat});
+            return 1;
+        }
+        const nw: i32 = @intCast(nw64);
+        const nh: i32 = @intCast(nh64);
         var scaled = Image{};
         if (!imgAllocF32(allocator, &scaled, nw, nh, doc.img.n_channels, doc.img.fmt)) return 1;
         scaled.colorspace = doc.img.colorspace;
@@ -3777,14 +3863,30 @@ fn cmdConvert(allocator: std.mem.Allocator, argv: []const []const u8, force_aces
         doc.img.deinit(allocator);
         doc.img = scaled;
         if (doc.meta.has_full_res) {
-            doc.meta.full_w *= repeat;
-            doc.meta.full_h *= repeat;
+            const fw64 = @as(i64, doc.meta.full_w) * @as(i64, repeat);
+            const fh64 = @as(i64, doc.meta.full_h) * @as(i64, repeat);
+            if (fw64 <= std.math.maxInt(i32) and fh64 <= std.math.maxInt(i32)) {
+                doc.meta.full_w = @intCast(fw64);
+                doc.meta.full_h = @intCast(fh64);
+            } else {
+                doc.meta.has_full_res = false;
+            }
         }
         if (doc.meta.has_pixel_bounds) {
-            doc.meta.pb_x0 *= repeat;
-            doc.meta.pb_y0 *= repeat;
-            doc.meta.pb_x1 *= repeat;
-            doc.meta.pb_y1 *= repeat;
+            const bx0 = @as(i64, doc.meta.pb_x0) * @as(i64, repeat);
+            const by0 = @as(i64, doc.meta.pb_y0) * @as(i64, repeat);
+            const bx1 = @as(i64, doc.meta.pb_x1) * @as(i64, repeat);
+            const by1 = @as(i64, doc.meta.pb_y1) * @as(i64, repeat);
+            if (bx0 >= std.math.minInt(i32) and bx1 <= std.math.maxInt(i32) and
+                by0 >= std.math.minInt(i32) and by1 <= std.math.maxInt(i32))
+            {
+                doc.meta.pb_x0 = @intCast(bx0);
+                doc.meta.pb_y0 = @intCast(by0);
+                doc.meta.pb_x1 = @intCast(bx1);
+                doc.meta.pb_y1 = @intCast(by1);
+            } else {
+                doc.meta.has_pixel_bounds = false;
+            }
         }
     }
 
@@ -3835,7 +3937,7 @@ fn makeskyRows(ctx: *const MakeSkyCtx, y0: usize, y1: usize) void {
             if (v.z <= 0.0) continue;
 
             const theta: f64 = @floatCast(vecmath.sphericalTheta(v));
-            const gamma_a: f64 = @floatCast(safeAcosf(toF32(v.dot(ctx.sun_dir))));
+            const gamma_a: f64 = @floatCast(math.cfSafeAcos(v.dot(ctx.sun_dir)));
             for (0..13) |k| {
                 skyv[k] = @floatCast(hosekSolarRadiance(ctx.state, theta, gamma_a, @floatCast(ctx.lambda[k])));
             }
@@ -3876,15 +3978,15 @@ fn cmdMakesky(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
         fs.writeStderr("imgtool makesky: --outfile must be specified.\n");
         return 1;
     }
-    if (albedo < 0.0 or albedo > 1.0) {
+    if (!(albedo >= 0.0 and albedo <= 1.0)) {
         fs.writeStderr("imgtool makesky: --albedo must be in [0, 1].\n");
         return 1;
     }
-    if (turbidity < 1.7 or turbidity > 10.0) {
+    if (!(turbidity >= 1.7 and turbidity <= 10.0)) {
         fs.writeStderr("imgtool makesky: --turbidity must be in [1.7, 10].\n");
         return 1;
     }
-    if (elevation_deg < 0.0 or elevation_deg > 90.0) {
+    if (!(elevation_deg >= 0.0 and elevation_deg <= 90.0)) {
         fs.writeStderr("imgtool makesky: --elevation must be in [0, 90].\n");
         return 1;
     }
@@ -3893,8 +3995,8 @@ fn cmdMakesky(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
         return 1;
     }
 
-    const elevation = toF32(vecmath.radians(toFloat(elevation_deg)));
-    const sun_dir = Vec3.init(0.0, toFloat(math.cosf(elevation)), toFloat(math.sinf(elevation)));
+    const elevation: Float = vecmath.radians(toFloat(elevation_deg));
+    const sun_dir = Vec3.init(0.0, math.cfCos(elevation), math.cfSin(elevation));
 
     var doc = ImgDoc{};
     if (!imgAllocF32(allocator, &doc.img, resolution, resolution, 3, .float)) return 1;
@@ -4081,6 +4183,16 @@ fn cmdAssemble(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
             continue;
         }
         if (full_doc.img.width == 0) {
+            if (tile.meta.pb_x0 < 0 or tile.meta.pb_y0 < 0 or
+                tile.meta.pb_x1 > tile.meta.full_w or tile.meta.pb_y1 > tile.meta.full_h or
+                @as(i64, tile.meta.pb_x0) + @as(i64, tile.img.width) > @as(i64, tile.meta.full_w) or
+                @as(i64, tile.meta.pb_y0) + @as(i64, tile.img.height) > @as(i64, tile.meta.full_h))
+            {
+                eprint("Warning: {s} pixel bounds ({d},{d})-({d},{d}) outside full image ({d},{d}); ignoring.\n", .{
+                    fn_arg, tile.meta.pb_x0, tile.meta.pb_y0, tile.meta.pb_x1, tile.meta.pb_y1, tile.meta.full_w, tile.meta.full_h,
+                });
+                continue;
+            }
             if (!imgAllocF32(allocator, &full_doc.img, tile.meta.full_w, tile.meta.full_h, tile.img.n_channels, tile.img.fmt)) {
                 return 1;
             }
@@ -4101,7 +4213,9 @@ fn cmdAssemble(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
                 continue;
             }
             if (tile.meta.pb_x0 < 0 or tile.meta.pb_y0 < 0 or
-                tile.meta.pb_x1 > full_doc.img.width or tile.meta.pb_y1 > full_doc.img.height)
+                tile.meta.pb_x1 > full_doc.img.width or tile.meta.pb_y1 > full_doc.img.height or
+                @as(i64, tile.meta.pb_x0) + @as(i64, tile.img.width) > @as(i64, full_doc.img.width) or
+                @as(i64, tile.meta.pb_y0) + @as(i64, tile.img.height) > @as(i64, full_doc.img.height))
             {
                 eprint("Warning: {s} pixel bounds ({d},{d})-({d},{d}) outside full image; ignoring.\n", .{
                     fn_arg, tile.meta.pb_x0, tile.meta.pb_y0, tile.meta.pb_x1, tile.meta.pb_y1,
@@ -4111,6 +4225,18 @@ fn cmdAssemble(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
             if (tile.img.n_channels != full_doc.img.n_channels) {
                 eprint("Warning: {s} has {d} channels, expected {d}; ignoring.\n", .{
                     fn_arg, tile.img.n_channels, full_doc.img.n_channels,
+                });
+                continue;
+            }
+            var cs0: ImgCS = undefined;
+            var cs1: ImgCS = undefined;
+            full_doc.meta.resolveCs(&cs0);
+            tile.meta.resolveCs(&cs1);
+            const c0 = imgCsToChroma8(&cs0);
+            const c1 = imgCsToChroma8(&cs1);
+            if (!imgChroma8Match(&c0, &c1)) {
+                eprint("Warning: {s} color space ({s}) doesn't match first tile ({s}); ignoring.\n", .{
+                    fn_arg, cs1.name, cs0.name,
                 });
                 continue;
             }
@@ -4296,10 +4422,11 @@ fn cmdFalsecolor(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
             var avg: f32 = 0.0;
             for (0..nc) |c| avg += p[c];
             avg *= inv_nc;
-            max_val = f32Max(max_val, math.fabsf(avg));
+            const a = math.fabsf(avg);
+            if (math.isfinitef(a) and a > max_val) max_val = a;
         }
     }
-    if (max_val <= 0.0) max_val = 1.0;
+    if (!(max_val > 0.0) or !math.isfinitef(max_val)) max_val = 1.0;
 
     var out_doc = ImgDoc{};
     if (!imgAllocF32(allocator, &out_doc.img, w, h, 3, .half)) return 1;
@@ -4325,7 +4452,7 @@ fn cmdFalsecolor(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
         }
 
         const rgb: F32Vec3 = if (plus_minus)
-            (if (rel > 0.0) .{ .x = 0.0, .y = rel, .z = 0.0 } else .{ .x = math.fabsf(rel), .y = 0.0, .z = 0.0 })
+            (if (!math.isfinitef(rel)) .{ .x = 0.0, .y = 0.0, .z = 0.0 } else if (rel > 0.0) .{ .x = 0.0, .y = rel, .z = 0.0 } else .{ .x = math.fabsf(rel), .y = 0.0, .z = 0.0 })
         else
             imgColormapEval(cmap_id, rel);
 
@@ -4354,17 +4481,19 @@ fn cmdWhitebalance(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
 
     var idx: usize = 0;
     while (idx < argv.len) : (idx += 1) {
+        var cur_prim: ?[]const u8 = null;
         if (parseStrFlag(&idx, argv, "outfile", &out_file, &err) or
-            parseStrFlag(&idx, argv, "primaries", &prim_str, &err) or
+            parseStrFlag(&idx, argv, "primaries", &cur_prim, &err) or
             parseStrFlag(&idx, argv, "illuminant", &illum, &err) or
             parseF32Flag(&idx, argv, "temperature", &temperature, &err))
         {
             if (err) return 1;
-            if (prim_str != null and !has_prim) {
-                if (!imgParseCsvF32(prim_str.?, &xy)) {
-                    eprint("imgtool whitebalance: invalid --primaries \"{s}\" (expected x,y).\n", .{prim_str.?});
+            if (cur_prim) |ps| {
+                if (!imgParseCsvF32(ps, &xy)) {
+                    eprint("imgtool whitebalance: invalid --primaries \"{s}\" (expected x,y).\n", .{ps});
                     return 1;
                 }
+                prim_str = ps;
                 has_prim = true;
             }
         } else if (in_file == null and argv[idx].len > 0 and argv[idx][0] != '-') {
@@ -4383,16 +4512,24 @@ fn cmdWhitebalance(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
         fs.writeStderr("imgtool whitebalance: input filename must be specified.\n");
         return 1;
     }
+    if (temperature < 0.0 or !math.isfinitef(temperature)) {
+        fs.writeStderr("imgtool whitebalance: --temperature must be positive.\n");
+        return 1;
+    }
 
     const n_spec: i32 = @as(i32, if (illum != null) 1 else 0) +
         @as(i32, if (temperature > 0.0) 1 else 0) +
-        @as(i32, if (has_prim and xy[0] != 0.0) 1 else 0);
+        @as(i32, if (has_prim) 1 else 0);
     if (n_spec > 1) {
         fs.writeStderr("imgtool whitebalance: provide only one of --illuminant, --primaries, --temperature.\n");
         return 1;
     }
     if (n_spec == 0) {
         fs.writeStderr("imgtool whitebalance: must provide --illuminant, --primaries, or --temperature.\n");
+        return 1;
+    }
+    if (has_prim and (!(xy[1] > 0.0) or !math.isfinitef(xy[0]) or !math.isfinitef(xy[1]))) {
+        fs.writeStderr("imgtool whitebalance: --primaries y must be positive and finite.\n");
         return 1;
     }
 
@@ -4718,8 +4855,7 @@ fn cmdError(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
                 return 1;
             }
         }
-        if (cur.img.width != w or cur.img.height != h or cur.img.n_channels != ref_doc.img.n_channels) {
-            eprint("imgtool error: \"{s}\" dimensions/channels mismatch reference.\n", .{fname});
+        if (!checkImageCompat(ref_file.?, &ref_doc, fname, &cur)) {
             return 1;
         }
         if (cur.meta.has_spp) {
@@ -4842,6 +4978,10 @@ fn cmdSplitn(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
         fs.writeStderr("imgtool splitn: --outfile not provided.\n");
         return 1;
     }
+    if (crop_size <= 0) {
+        fs.writeStderr("imgtool splitn: --cropsize must be positive.\n");
+        return 1;
+    }
 
     const docs = allocator.alloc(ImgDoc, n_in) catch return 1;
     var loaded: usize = 0;
@@ -4915,10 +5055,14 @@ fn cmdSplitn(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
             .{ .x = 0.15, .y = 0.15, .z = 0.8 },
         };
         const bw: i32 = 5;
-        const n_in_i: i32 = @intCast(n_in);
-        const n_cr_i: i32 = @intCast(n_crops);
-        const xc_res = @max(@as(i32, 1), (crop_size + 2 * bw) * n_in_i + pad * (n_in_i - 1));
-        const yc_res = @max(@as(i32, 1), (crop_size + 2 * bw) * n_cr_i + pad * (n_cr_i - 1));
+        const xc_res64 = (@as(i64, crop_size) + 2 * @as(i64, bw)) * @as(i64, @intCast(n_in)) + @as(i64, pad) * (@as(i64, @intCast(n_in)) - 1);
+        const yc_res64 = (@as(i64, crop_size) + 2 * @as(i64, bw)) * @as(i64, @intCast(n_crops)) + @as(i64, pad) * (@as(i64, @intCast(n_crops)) - 1);
+        if (xc_res64 <= 0 or xc_res64 > std.math.maxInt(i32) or yc_res64 <= 0 or yc_res64 > std.math.maxInt(i32)) {
+            fs.writeStderr("imgtool splitn: crop output dimensions overflow 32-bit integer.\n");
+            return 1;
+        }
+        const xc_res: i32 = @intCast(xc_res64);
+        const yc_res: i32 = @intCast(yc_res64);
 
         var cdoc = ImgDoc{};
         defer cdoc.deinit(allocator);
@@ -4971,7 +5115,7 @@ fn cmdSplitn(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
 
             const of = outfile.?;
             const cout = blk: {
-                if (std.mem.lastIndexOfScalar(u8, of, '/')) |sl| {
+                if (std.mem.lastIndexOfAny(u8, of, "/\\")) |sl| {
                     break :blk std.fmt.allocPrint(allocator, "{s}crops-{s}", .{ of[0 .. sl + 1], of[sl + 1 ..] }) catch null;
                 } else {
                     break :blk std.fmt.allocPrint(allocator, "crops-{s}", .{of}) catch null;
@@ -5102,6 +5246,10 @@ fn cmdPad(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
         fs.writeStderr("imgtool pad: --outfile must be specified.\n");
         return 1;
     }
+    if (pad_all < 0) {
+        fs.writeStderr("imgtool pad: --pad must be non-negative.\n");
+        return 1;
+    }
     if (size_str) |ss| {
         var sz: [2]i32 = undefined;
         if (!imgParseCsvI32(ss, &sz) or sz[0] <= 0 or sz[1] <= 0) {
@@ -5141,12 +5289,14 @@ fn cmdPad(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
     var pt = if (pad_t >= 0) pad_t else pad_all;
     const pb = if (pad_b >= 0) pad_b else pad_all;
 
-    const dw = if (target_w > 0) target_w else (sw + pl + pr);
-    const dh = if (target_h > 0) target_h else (sh + pt + pb);
-    if (dw <= 0 or dh <= 0) {
-        eprint("imgtool pad: resulting dimensions ({d}, {d}) invalid.\n", .{ dw, dh });
+    const dw64: i64 = if (target_w > 0) @as(i64, target_w) else (@as(i64, sw) + @as(i64, pl) + @as(i64, pr));
+    const dh64: i64 = if (target_h > 0) @as(i64, target_h) else (@as(i64, sh) + @as(i64, pt) + @as(i64, pb));
+    if (dw64 <= 0 or dh64 <= 0 or dw64 > std.math.maxInt(i32) or dh64 > std.math.maxInt(i32)) {
+        eprint("imgtool pad: resulting dimensions ({d}, {d}) invalid.\n", .{ dw64, dh64 });
         return 1;
     }
+    const dw: i32 = @intCast(dw64);
+    const dh: i32 = @intCast(dh64);
     if (center and target_w > 0) pl = @divTrunc(dw - sw, 2);
     if (center and target_h > 0) pt = @divTrunc(dh - sh, 2);
 
@@ -5535,8 +5685,8 @@ fn cmdNoisybit(allocator: std.mem.Allocator, argv: []const []const u8) u8 {
     const h = doc.img.height;
     const wu: usize = @intCast(w);
     const nc: usize = @intCast(doc.img.n_channels);
-    if (width < 0 or pixel[0] - width < 0 or pixel[0] + width >= w or
-        pixel[1] - width < 0 or pixel[1] + width >= h)
+    if (width < 0 or @as(i64, pixel[0]) - width < 0 or @as(i64, pixel[0]) + width >= w or
+        @as(i64, pixel[1]) - width < 0 or @as(i64, pixel[1]) + width >= h)
     {
         eprint("imgtool noisybit: pixel ({d},{d}) with width {d} out of bounds ({d},{d}).\n", .{
             pixel[0], pixel[1], width, w, h,

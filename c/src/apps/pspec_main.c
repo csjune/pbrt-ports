@@ -654,7 +654,7 @@ static bool generate_samples(SamplerId sid, i32 npoints, i32 iter, i32 seed,
                     r = 0;
                 }
                 if (r == 0) {
-                    if (i > 1) {
+                    if (i > 0) {
                         c_eprintf("pspec: Partial point set provided in standard input: have %d points at EOF.\n", i);
                         sys_exit_group(1);
                     }
@@ -683,7 +683,7 @@ static bool generate_samples(SamplerId sid, i32 npoints, i32 iter, i32 seed,
         for (i32 i = 0; i < npoints; ++i) {
             f32 s0 = 0.0f, s1 = 0.0f;
             if (!cr_scan_f32(&g_stdin_reader, &s0) || !cr_scan_f32(&g_stdin_reader, &s1)) {
-                if (i > 1) {
+                if (i > 0) {
                     c_eprintf("pspec: Partial point set provided in standard input: have %d points at EOF.\n", i);
                     sys_exit_group(1);
                 }
@@ -791,20 +791,20 @@ static void dft_worker(i64 y_start, i64 y_end, i32 tid, void *raw) {
 }
 
 typedef struct {
-    f32 *pspec;
-    f32  denom;
-    i32  res;
+    f32  *pspec;
+    Float denom;
+    i32   res;
 } NormCtx;
 
 static void norm_worker(i64 y_start, i64 y_end, i32 tid, void *raw) {
     (void)tid;
     const NormCtx *c = (const NormCtx *)raw;
-    f32 denom = c->denom;
+    Float denom = c->denom;
     i32 res   = c->res;
     for (i64 y = y_start; y < y_end; ++y) {
         f32 *row = c->pspec + (usize)y * (usize)res;
         for (i32 x = 0; x < res; ++x)
-            row[x] /= denom;
+            row[x] = (f32)((Float)row[x] / denom);
     }
 }
 
@@ -1046,7 +1046,7 @@ int c_main(int argc, char **argv) {
     }
 
     if (total_pts > 0) {
-        NormCtx nctx = { pspec, (f32)total_pts, res };
+        NormCtx nctx = { pspec, (Float)total_pts, res };
         sys_parallel_for(0, res, 16, norm_worker, &nctx);
     }
 
@@ -1127,7 +1127,7 @@ int c_main(int argc, char **argv) {
     // Compute radial average power spectrum
     i32 half = res / 2;
     usize hcnt = half > 0 ? (usize)half : 1u;
-    f32 *sum_p = (f32 *)sys_alloc_zero(hcnt * sizeof(f32));
+    Float *sum_p = (Float *)sys_alloc_zero(hcnt * sizeof(Float));
     i32 *cnt_p = (i32 *)sys_alloc_zero(hcnt * sizeof(i32));
     if (!sum_p || !cnt_p) {
         sys_free(sum_p);
@@ -1152,14 +1152,14 @@ int c_main(int argc, char **argv) {
             i32 bkt = (i32)c_sqrt((f64)((i64)dx * (i64)dx + (i64)dy * (i64)dy));
             if (bkt >= half)
                 continue;
-            sum_p[bkt] += pspec[row + (usize)x];
+            sum_p[bkt] += (Float)pspec[row + (usize)x];
             ++cnt_p[bkt];
         }
     }
 
     StrBuf txt = {};
     for (i32 i = 1; i < half; ++i) {
-        f32 avg = sum_p[i] / (f32)cnt_p[i];
+        Float avg = sum_p[i] / (Float)cnt_p[i];
         sb_push_i64(&txt, i);
         sb_push_char(&txt, ' ');
         sb_push_f64_fixed6(&txt, (f64)avg);

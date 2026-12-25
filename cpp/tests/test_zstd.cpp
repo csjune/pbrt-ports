@@ -6,6 +6,7 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -13,7 +14,9 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <list>
+#include <unistd.h>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -671,6 +674,117 @@ TEST(ZstdContainers, Iss90UnorderedMapZeroWaste) {
     mm[5].lock();
     mm[5].unlock();
     EXPECT_EQ(mm.size(), size_t(1));
+}
+
+TEST(ZstdRuntime, Iss92CrossTargetAndStreamGuards) {
+    // 1. ostream::operator<<(double) > 64 chars (no stack over-read)
+    {
+        std::ostringstream oss;
+        oss << std::fixed << 1e100;
+        EXPECT_GT(oss.str().size(), size_t(100));
+    }
+
+    // 2. istream::getline preserves last line without trailing newline
+    {
+        const char *tmp = "/tmp/cpp_iss92_getline.txt";
+        FILE *wf = fopen(tmp, "wb");
+        ASSERT_NE(wf, nullptr);
+        const char *payload = "first\nsecond_no_nl";
+        EXPECT_EQ(fwrite(payload, 1, strlen(payload), wf), strlen(payload));
+        fclose(wf);
+
+        std::ifstream ifs(tmp);
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(ifs, line)) lines.push_back(line);
+        ASSERT_EQ(lines.size(), size_t(2));
+        EXPECT_EQ(lines[0], "first");
+        EXPECT_EQ(lines[1], "second_no_nl");
+        unlink(tmp);
+    }
+
+    // 3. Stream-based vfscanf handles multi-point lines, 1-float lines, and inline '#'
+    {
+        const char *tmp = "/tmp/cpp_iss92_fscanf.txt";
+        FILE *wf = fopen(tmp, "wb");
+        ASSERT_NE(wf, nullptr);
+        fputs("0.1 0.2 0.3 0.4#comment\n0.5\n0.6\n", wf);
+        fclose(wf);
+
+        FILE *rf = fopen(tmp, "rb");
+        ASSERT_NE(rf, nullptr);
+        float a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+        EXPECT_EQ(fscanf(rf, "%f %f", &a, &b), 2);
+        EXPECT_EQ(fscanf(rf, "%f %f", &c, &d), 2);
+        EXPECT_EQ(fgetc(rf), '#');
+        int ch;
+        while ((ch = fgetc(rf)) != EOF && ch != '\n') {}
+        EXPECT_EQ(fscanf(rf, "%f %f", &e, &f), 2);
+        EXPECT_NEAR(a, 0.1f, 1e-6f);
+        EXPECT_NEAR(d, 0.4f, 1e-6f);
+        EXPECT_NEAR(e, 0.5f, 1e-6f);
+        EXPECT_NEAR(f, 0.6f, 1e-6f);
+        fclose(rf);
+        unlink(tmp);
+    }
+
+    // 4. CppFile "r+" read->tell->seek->write does not corrupt or write back read buffer
+    {
+        const char *tmp = "/tmp/cpp_iss92_rw.bin";
+        FILE *wf = fopen(tmp, "wb");
+        ASSERT_NE(wf, nullptr);
+        fputs("ABCDEFGH", wf);
+        fclose(wf);
+
+        FILE *rw = fopen(tmp, "r+b");
+        ASSERT_NE(rw, nullptr);
+        char b2[3] = {};
+        EXPECT_EQ(fread(b2, 1, 2, rw), size_t(2));
+        EXPECT_EQ(ftello(rw), int64_t(2));
+        EXPECT_EQ(fseeko(rw, 4, SEEK_SET), 0);
+        EXPECT_EQ(fwrite("ZZ", 1, 2, rw), size_t(2));
+        fclose(rw);
+
+        FILE *rf = fopen(tmp, "rb");
+        ASSERT_NE(rf, nullptr);
+        char got[9] = {};
+        EXPECT_EQ(fread(got, 1, 8, rf), size_t(8));
+        fclose(rf);
+        EXPECT_STREQ(got, "ABCDZZGH");
+        unlink(tmp);
+    }
+
+    // 5. from_chars float/double overflow returns result_out_of_range
+    {
+        double dv = 0.0;
+        const char *big = "1e500";
+        auto rd = std::from_chars(big, big + 5, dv);
+        EXPECT_EQ(rd.ec, std::errc::result_out_of_range);
+
+        float fv = 0.0f;
+        const char *bigf = "1e100";
+        auto rf = std::from_chars(bigf, bigf + 5, fv);
+        EXPECT_EQ(rf.ec, std::errc::result_out_of_range);
+    }
+
+    // 6. asinh(-1e9) and acosh(1e200) do not cancel or overflow
+    EXPECT_TRUE(std::isfinite(std::asinh(-1e9)));
+    EXPECT_NEAR(std::asinh(-1e9), -std::asinh(1e9), 1e-12);
+    EXPECT_TRUE(std::isfinite(std::acosh(1e200)));
+
+    // 7. condition_variable::wait_for(lk, dur, pred) compiles & honors time_point >=
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::unique_lock<std::mutex> lk(mu);
+        bool ready = false;
+        EXPECT_FALSE(cv.wait_for(lk, std::chrono::milliseconds(1), [&] { return ready; }));
+        ready = true;
+        EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(1), [&] { return ready; }));
+    }
+
+    // 8. numeric_limits<char>::digits matches CHAR_MIN signedness
+    EXPECT_EQ(std::numeric_limits<char>::digits, (CHAR_MIN < 0 ? 7 : 8));
 }
 
 int main(int argc, char **argv) {

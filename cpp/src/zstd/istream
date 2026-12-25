@@ -37,13 +37,19 @@ public:
     istream &getline(char *s, streamsize n, char delim = '\n') {
         if (n <= 0) return *this;
         streamsize i = 0;
+        bool any = false;
         while (i + 1 < n) {
             int ch = get_char();
             if (ch == EOF) break;
+            any = true;
             if (ch == delim) break;
             s[i++] = static_cast<char>(ch);
         }
         s[i] = '\0';
+        if (any && eof()) {
+            // Reading characters up to EOF without a delimiter sets eofbit only, not failbit.
+            clear(rdstate() & ~failbit);
+        }
         return *this;
     }
     FILE *native_file() const { return _fp; }
@@ -59,7 +65,11 @@ inline istream &getline(istream &is, string &str, char delim = '\n') {
         if (ch == delim) break;
         str.push_back(static_cast<char>(ch));
     }
-    if (!any) is.setstate(ios_base::eofbit | ios_base::failbit);
+    if (any) {
+        if (is.eof()) is.clear(is.rdstate() & ~ios_base::failbit);
+    } else {
+        is.setstate(ios_base::eofbit | ios_base::failbit);
+    }
     return is;
 }
 

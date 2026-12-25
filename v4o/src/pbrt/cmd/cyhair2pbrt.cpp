@@ -238,11 +238,19 @@ bool CyHair::Load(const char *filename) {
 
   if (!has_points) {
     std::cout << "No point data in CyHair." << std::endl;
+    fclose(fp);
     return false;
   }
 
   if ((default_segments_ < 1) && (!has_segments)) {
     std::cout << "No valid segment information in CyHair." << std::endl;
+    fclose(fp);
+    return false;
+  }
+
+  if (num_strands_ == 0 || total_points_ == 0) {
+    std::cout << "Empty CyHair file." << std::endl;
+    fclose(fp);
     return false;
   }
 
@@ -250,7 +258,7 @@ bool CyHair::Load(const char *filename) {
   if (has_segments) {
     segments_.resize(num_strands_);
     if (1 !=
-        fread(&segments_[0], sizeof(unsigned short) * num_strands_, 1, fp)) {
+        fread(segments_.data(), sizeof(unsigned short) * static_cast<size_t>(num_strands_), 1, fp)) {
       std::cout << "Failed to read CyHair segments data." << std::endl;
       fclose(fp);
       return false;
@@ -259,8 +267,8 @@ bool CyHair::Load(const char *filename) {
 
   if (has_points) {
     std::cout << "[CyHair] Has points." << std::endl;
-    points_.resize(3 * total_points_);
-    size_t n = fread(&points_[0], total_points_ * sizeof(float) * 3, 1, fp);
+    points_.resize(3 * static_cast<size_t>(total_points_));
+    size_t n = fread(points_.data(), static_cast<size_t>(total_points_) * sizeof(float) * 3, 1, fp);
     if (1 != n) {
       std::cout << "Failed to read CyHair points data." << std::endl;
       fclose(fp);
@@ -270,7 +278,7 @@ bool CyHair::Load(const char *filename) {
   if (has_thickness) {
     std::cout << "[CyHair] Has thickness." << std::endl;
     thicknesses_.resize(total_points_);
-    if (1 != fread(&thicknesses_[0], total_points_ * sizeof(float), 1, fp)) {
+    if (1 != fread(thicknesses_.data(), static_cast<size_t>(total_points_) * sizeof(float), 1, fp)) {
       std::cout << "Failed to read CyHair thickness data." << std::endl;
       fclose(fp);
       return false;
@@ -280,7 +288,7 @@ bool CyHair::Load(const char *filename) {
   if (has_transparency) {
     std::cout << "[CyHair] Has transparency." << std::endl;
     transparencies_.resize(total_points_);
-    if (1 != fread(&transparencies_[0], total_points_ * sizeof(float), 1, fp)) {
+    if (1 != fread(transparencies_.data(), static_cast<size_t>(total_points_) * sizeof(float), 1, fp)) {
       std::cout << "Failed to read CyHair transparencies data." << std::endl;
       fclose(fp);
       return false;
@@ -289,13 +297,15 @@ bool CyHair::Load(const char *filename) {
 
   if (has_color) {
     std::cout << "[CyHair] Has color." << std::endl;
-    colors_.resize(3 * total_points_);
-    if (1 != fread(&colors_[0], total_points_ * sizeof(float) * 3, 1, fp)) {
+    colors_.resize(3 * static_cast<size_t>(total_points_));
+    if (1 != fread(colors_.data(), static_cast<size_t>(total_points_) * sizeof(float) * 3, 1, fp)) {
       std::cout << "Failed to read CyHair colors data." << std::endl;
       fclose(fp);
       return false;
     }
   }
+
+  fclose(fp);
 
   // Build strand offset table.
   strand_offsets_.resize(num_strands_);
@@ -416,12 +426,6 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    FILE *f = (strcmp(argv[2], "-") == 0) ? stdout : fopen(argv[2], "w");
-    if (!f) {
-        perror(argv[2]);
-        return EXIT_FAILURE;
-    }
-
     int max_strands = -1;         // -1 = Convert all strands
     float user_thickness = 1.0f;  // -1 = Use thickness in CyHair file.
     if (argc > 3) {
@@ -447,6 +451,12 @@ int main(int argc, char *argv[]) {
                                    max_strands, user_thickness);
     if (!ret) {
         fprintf(stderr, "Failed to convert CyHair data\n");
+        return EXIT_FAILURE;
+    }
+
+    FILE *f = (strcmp(argv[2], "-") == 0) ? stdout : fopen(argv[2], "w");
+    if (!f) {
+        perror(argv[2]);
         return EXIT_FAILURE;
     }
 

@@ -323,7 +323,7 @@ void Internal::read(std::istream& is, GridHandle<BufferT>& handle, Codec codec)
         uLongf numBytes = residual;
         int    status = uncompress(reinterpret_cast<Bytef*>(data), &numBytes, tmp.get(), static_cast<uLongf>(size));
         if (status != Z_OK)
-            std::runtime_error("Internal read error in ZIP");
+            throw std::runtime_error("Internal read error in ZIP");
         if (fileSize_t(numBytes) != residual)
             throw std::runtime_error("UNZIP failed on byte size");
 #else
@@ -341,7 +341,7 @@ void Internal::read(std::istream& is, GridHandle<BufferT>& handle, Codec codec)
             const fileSize_t chunk = residual < MAX_SIZE ? residual : MAX_SIZE;
             const int        count = blosc_decompress_ctx(tmp.get(), data, size_t(chunk), 1); //fails with more threads :(
             if (count < 1)
-                std::runtime_error("Internal read error in BLOSC");
+                throw std::runtime_error("Internal read error in BLOSC");
             if (count != int(chunk))
                 throw std::runtime_error("BLOSC failed on byte size");
             data += size_t(chunk);

@@ -182,7 +182,11 @@ public struct ImageChannelValues
     {
         Float m = this[0];
         for (int i = 1; i < Size; ++i)
+        {
+            if (Float.IsNaN(this[i]))
+                return this[i];
             m = Max(m, this[i]);
+        }
         return m;
     }
 
@@ -2478,7 +2482,7 @@ public sealed partial class Image
             descChannelNames[i] = channelNames[desc.offset[i]];
 
         Image image = new(format, resolution, descChannelNames, encoding);
-        int nPixels = resolution.x * resolution.y;
+        long nPixels = (long)resolution.x * resolution.y;
         ReadOnlySpan<int> offset = desc.offset;
         switch (format)
         {
@@ -2488,9 +2492,10 @@ public sealed partial class Image
                 ref byte dstRef = ref MemoryMarshal.GetArrayDataReference(image.p8);
                 if (nd == 3)
                 {
-                    int o0 = offset[0], o1 = offset[1], o2 = offset[2];
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += 3)
+                    nint o0 = offset[0], o1 = offset[1], o2 = offset[2];
+                    for (long p = 0; p < nPixels; ++p)
                     {
+                        nint src = (nint)(p * nc), dst = (nint)(p * 3);
                         Unsafe.Add(ref dstRef, dst) = Unsafe.Add(ref srcRef, src + o0);
                         Unsafe.Add(ref dstRef, dst + 1) = Unsafe.Add(ref srcRef, src + o1);
                         Unsafe.Add(ref dstRef, dst + 2) = Unsafe.Add(ref srcRef, src + o2);
@@ -2498,9 +2503,10 @@ public sealed partial class Image
                 }
                 else if (nd == 4)
                 {
-                    int o0 = offset[0], o1 = offset[1], o2 = offset[2], o3 = offset[3];
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += 4)
+                    nint o0 = offset[0], o1 = offset[1], o2 = offset[2], o3 = offset[3];
+                    for (long p = 0; p < nPixels; ++p)
                     {
+                        nint src = (nint)(p * nc), dst = (nint)(p * 4);
                         Unsafe.Add(ref dstRef, dst) = Unsafe.Add(ref srcRef, src + o0);
                         Unsafe.Add(ref dstRef, dst + 1) = Unsafe.Add(ref srcRef, src + o1);
                         Unsafe.Add(ref dstRef, dst + 2) = Unsafe.Add(ref srcRef, src + o2);
@@ -2509,9 +2515,12 @@ public sealed partial class Image
                 }
                 else
                 {
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += nd)
+                    for (long p = 0; p < nPixels; ++p)
+                    {
+                        nint src = (nint)(p * nc), dst = (nint)(p * nd);
                         for (int i = 0; i < nd; ++i)
                             Unsafe.Add(ref dstRef, dst + i) = Unsafe.Add(ref srcRef, src + offset[i]);
+                    }
                 }
                 break;
             }
@@ -2521,9 +2530,10 @@ public sealed partial class Image
                 ref Half dstRef = ref MemoryMarshal.GetArrayDataReference(image.p16);
                 if (nd == 3)
                 {
-                    int o0 = offset[0], o1 = offset[1], o2 = offset[2];
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += 3)
+                    nint o0 = offset[0], o1 = offset[1], o2 = offset[2];
+                    for (long p = 0; p < nPixels; ++p)
                     {
+                        nint src = (nint)(p * nc), dst = (nint)(p * 3);
                         Unsafe.Add(ref dstRef, dst) = Unsafe.Add(ref srcRef, src + o0);
                         Unsafe.Add(ref dstRef, dst + 1) = Unsafe.Add(ref srcRef, src + o1);
                         Unsafe.Add(ref dstRef, dst + 2) = Unsafe.Add(ref srcRef, src + o2);
@@ -2531,9 +2541,10 @@ public sealed partial class Image
                 }
                 else if (nd == 4)
                 {
-                    int o0 = offset[0], o1 = offset[1], o2 = offset[2], o3 = offset[3];
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += 4)
+                    nint o0 = offset[0], o1 = offset[1], o2 = offset[2], o3 = offset[3];
+                    for (long p = 0; p < nPixels; ++p)
                     {
+                        nint src = (nint)(p * nc), dst = (nint)(p * 4);
                         Unsafe.Add(ref dstRef, dst) = Unsafe.Add(ref srcRef, src + o0);
                         Unsafe.Add(ref dstRef, dst + 1) = Unsafe.Add(ref srcRef, src + o1);
                         Unsafe.Add(ref dstRef, dst + 2) = Unsafe.Add(ref srcRef, src + o2);
@@ -2542,9 +2553,12 @@ public sealed partial class Image
                 }
                 else
                 {
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += nd)
+                    for (long p = 0; p < nPixels; ++p)
+                    {
+                        nint src = (nint)(p * nc), dst = (nint)(p * nd);
                         for (int i = 0; i < nd; ++i)
                             Unsafe.Add(ref dstRef, dst + i) = Unsafe.Add(ref srcRef, src + offset[i]);
+                    }
                 }
                 break;
             }
@@ -2554,9 +2568,10 @@ public sealed partial class Image
                 ref float dstRef = ref MemoryMarshal.GetArrayDataReference(image.p32);
                 if (nd == 3)
                 {
-                    int o0 = offset[0], o1 = offset[1], o2 = offset[2];
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += 3)
+                    nint o0 = offset[0], o1 = offset[1], o2 = offset[2];
+                    for (long p = 0; p < nPixels; ++p)
                     {
+                        nint src = (nint)(p * nc), dst = (nint)(p * 3);
                         Unsafe.Add(ref dstRef, dst) = Unsafe.Add(ref srcRef, src + o0);
                         Unsafe.Add(ref dstRef, dst + 1) = Unsafe.Add(ref srcRef, src + o1);
                         Unsafe.Add(ref dstRef, dst + 2) = Unsafe.Add(ref srcRef, src + o2);
@@ -2564,9 +2579,10 @@ public sealed partial class Image
                 }
                 else if (nd == 4)
                 {
-                    int o0 = offset[0], o1 = offset[1], o2 = offset[2], o3 = offset[3];
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += 4)
+                    nint o0 = offset[0], o1 = offset[1], o2 = offset[2], o3 = offset[3];
+                    for (long p = 0; p < nPixels; ++p)
                     {
+                        nint src = (nint)(p * nc), dst = (nint)(p * 4);
                         Unsafe.Add(ref dstRef, dst) = Unsafe.Add(ref srcRef, src + o0);
                         Unsafe.Add(ref dstRef, dst + 1) = Unsafe.Add(ref srcRef, src + o1);
                         Unsafe.Add(ref dstRef, dst + 2) = Unsafe.Add(ref srcRef, src + o2);
@@ -2575,9 +2591,12 @@ public sealed partial class Image
                 }
                 else
                 {
-                    for (int p = 0, src = 0, dst = 0; p < nPixels; ++p, src += nc, dst += nd)
+                    for (long p = 0; p < nPixels; ++p)
+                    {
+                        nint src = (nint)(p * nc), dst = (nint)(p * nd);
                         for (int i = 0; i < nd; ++i)
                             Unsafe.Add(ref dstRef, dst + i) = Unsafe.Add(ref srcRef, src + offset[i]);
+                    }
                 }
                 break;
             }

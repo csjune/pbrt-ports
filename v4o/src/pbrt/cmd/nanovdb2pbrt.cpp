@@ -96,6 +96,8 @@ int main(int argc, char *argv[]) {
     if (!nanoGrid)
         ErrorExit("%s: didn't find \"%s\" grid.", filename, grid);
     const nanovdb::FloatGrid *floatGrid = nanoGrid.grid<float>();
+    if (!floatGrid)
+        ErrorExit("%s: \"%s\" grid does not contain float values.", filename, grid);
 
     nanovdb::BBox<nanovdb::Vec3R> bbox = floatGrid->worldBBox();
     Bounds3f bounds(Point3f(bbox.min()[0], bbox.min()[1], bbox.min()[2]),
@@ -150,7 +152,7 @@ int main(int argc, char *argv[]) {
            bounds.pMin.x, bounds.pMin.y, bounds.pMin.z,
            bounds.pMax.x, bounds.pMax.y, bounds.pMax.z);
     printf("\t\"float %s\" [\n", grid.c_str());
-    for (int i = 0; i < values.size(); ++i) {
+    for (size_t i = 0; i < values.size(); ++i) {
         Float d = values[i];
         if (d == 0) printf("0 ");
         else printf("%f ", d);

@@ -30,9 +30,15 @@ static inline uLong adler32(uLong adler, const Bytef *buf, uInt len) {
     return (uLong)c_adler32((u32)adler, (const u8 *)buf, (usize)len);
 }
 static inline int uncompress(Bytef *dest, uLongf *destLen, const Bytef *source, uLong sourceLen) {
-    if (!dest || !destLen || !source) return Z_DATA_ERROR;
+    if (!dest || !destLen || !source) {
+        if (destLen) *destLen = 0;
+        return Z_DATA_ERROR;
+    }
     isize got = c_zlib_decompress_into((const u8 *)source, (usize)sourceLen, (u8 *)dest, (usize)*destLen);
-    if (got < 0) return Z_DATA_ERROR;
+    if (got < 0) {
+        *destLen = 0;
+        return Z_DATA_ERROR;
+    }
     *destLen = (uLongf)got;
     return Z_OK;
 }

@@ -1835,15 +1835,30 @@ static void bfs_classify_worker(i64 cs, i64 ce, i32 tid, void *raw) {
                 ++nd;
             } else {
                 i32 e0, e1, e2;
+                Float dmax;
                 if (d01 > d12) {
-                    if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; }
-                    else           { e0 = v2; e1 = v0; e2 = v1; }
+                    if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; dmax = d01; }
+                    else           { e0 = v2; e1 = v0; e2 = v1; dmax = d20; }
                 } else {
-                    if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; }
-                    else           { e0 = v2; e1 = v0; e2 = v1; }
+                    if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; dmax = d12; }
+                    else           { e0 = v2; e1 = v0; e2 = v1; dmax = d20; }
                 }
-                c->splits[i] = (BfsSplitTri){e0, e1, e2};
-                ++ns;
+                const Float *pe0 = c->pts + (usize)e0 * 3;
+                const Float *pe1 = c->pts + (usize)e1 * 3;
+                Float pmid[3] = {
+                    PBRT_F(0.5) * (pe0[0] + pe1[0]),
+                    PBRT_F(0.5) * (pe0[1] + pe1[1]),
+                    PBRT_F(0.5) * (pe0[2] + pe1[2]),
+                };
+                Float da = c->dist_fn(pe0, pmid, c->user_ctx);
+                Float db = c->dist_fn(pmid, pe1, c->user_ctx);
+                if (!(da < dmax && db < dmax)) {
+                    c->splits[i] = (BfsSplitTri){-1, 0, 0};
+                    ++nd;
+                } else {
+                    c->splits[i] = (BfsSplitTri){e0, e1, e2};
+                    ++ns;
+                }
             }
         }
         c->chunk_done[ch]  = nd;
@@ -2140,12 +2155,30 @@ bool c_triquad_displace(const CTriQuadMesh *in, CDisplaceDistFn dist_fn, Float m
                             continue;
                         }
                         i32 e0, e1, e2;
+                        Float dmax;
                         if (d01 > d12) {
-                            if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; }
-                            else           { e0 = v2; e1 = v0; e2 = v1; }
+                            if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; dmax = d01; }
+                            else           { e0 = v2; e1 = v0; e2 = v1; dmax = d20; }
                         } else {
-                            if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; }
-                            else           { e0 = v2; e1 = v0; e2 = v1; }
+                            if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; dmax = d12; }
+                            else           { e0 = v2; e1 = v0; e2 = v1; dmax = d20; }
+                        }
+                        const Float *pe0 = bm.p + (usize)e0 * 3;
+                        const Float *pe1 = bm.p + (usize)e1 * 3;
+                        Float pmid[3] = {
+                            PBRT_F(0.5) * (pe0[0] + pe1[0]),
+                            PBRT_F(0.5) * (pe0[1] + pe1[1]),
+                            PBRT_F(0.5) * (pe0[2] + pe1[2]),
+                        };
+                        Float da = dist_fn(pe0, pmid, ctx);
+                        Float db = dist_fn(pmid, pe1, ctx);
+                        if (!(da < dmax && db < dmax)) {
+                            if (!i32vec_push3(&bm.tris, v0, v1, v2) ||
+                                (has_fi && !i32vec_push(&bm.tfi, cur_fi.data[i]))) {
+                                bm.oom = true;
+                                break;
+                            }
+                            continue;
                         }
                         i32 vmid = -1;
                         bool inserted = false;

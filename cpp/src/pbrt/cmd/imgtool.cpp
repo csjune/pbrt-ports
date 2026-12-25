@@ -356,11 +356,11 @@ int makesky(std::vector<std::string> args) {
 
     if (outfile.empty())
         usage("makesky", "--outfile must be specified");
-    if (albedo < 0. || albedo > 1.)
+    if (!(albedo >= 0. && albedo <= 1.))
         usage("makesky", "--albedo must be between 0 and 1");
-    if (turbidity < 1.7 || turbidity > 10.)
+    if (!(turbidity >= 1.7 && turbidity <= 10.))
         usage("makesky", "--turbidity must be between 1.7 and 10.");
-    if (elevation < 0. || elevation > 90.)
+    if (!(elevation >= 0. && elevation <= 90.))
         usage("makesky", "--elevation must be between 0. and 90.");
     elevation = Radians(elevation);
     if (resolution < 1)
@@ -492,15 +492,6 @@ int assemble(std::vector<std::string> args) {
                         fullImage.Resolution().x, fullImage.Resolution().y);
                 continue;
             }
-            if (Union(*metadata.pixelBounds, fullBounds) != fullBounds) {
-                Warning("%s: pixel bounds (%d, %d) - (%d, %d) in EXR file isn't inside "
-                        "the full image (0, 0) - (%d, %d). "
-                        "Ignoring this file.",
-                        file, metadata.pixelBounds->pMin.x, metadata.pixelBounds->pMin.y,
-                        metadata.pixelBounds->pMax.x, metadata.pixelBounds->pMax.y,
-                        fullBounds.pMax.x, fullBounds.pMax.y);
-                continue;
-            }
             if (fullImage.NChannels() != image.NChannels()) {
                 Warning("%s: %d channel image; expecting %d channels.", file,
                         image.NChannels(), fullImage.NChannels());
@@ -514,6 +505,15 @@ int assemble(std::vector<std::string> args) {
                 continue;
             }
         }
+        if (Union(*metadata.pixelBounds, fullBounds) != fullBounds) {
+            Warning("%s: pixel bounds (%d, %d) - (%d, %d) in EXR file isn't inside "
+                    "the full image (0, 0) - (%d, %d). "
+                    "Ignoring this file.",
+                    file, metadata.pixelBounds->pMin.x, metadata.pixelBounds->pMin.y,
+                    metadata.pixelBounds->pMax.x, metadata.pixelBounds->pMax.y,
+                    fullBounds.pMax.x, fullBounds.pMax.y);
+            continue;
+        }
 
         // Copy pixels.
         for (int y = 0; y < image.Resolution().y; ++y)
@@ -521,7 +521,7 @@ int assemble(std::vector<std::string> args) {
                 Point2i fullp{x + metadata.pixelBounds->pMin.x,
                               y + metadata.pixelBounds->pMin.y};
                 CHECK(InsideExclusive(fullp, fullBounds));
-                size_t fullOffset = fullp.x + fullp.y * fullImage.Resolution().x;
+                size_t fullOffset = size_t(fullp.x) + size_t(fullp.y) * size_t(fullImage.Resolution().x);
                 if (seenPixel[fullOffset])
                     ++seenMultiple;
                 seenPixel[fullOffset] = true;
@@ -533,7 +533,7 @@ int assemble(std::vector<std::string> args) {
     int unseenPixels = 0;
     for (int y = 0; y < fullImage.Resolution().y; ++y)
         for (int x = 0; x < fullImage.Resolution().x; ++x)
-            if (!seenPixel[y * fullImage.Resolution().x + x])
+            if (!seenPixel[size_t(y) * size_t(fullImage.Resolution().x) + size_t(x)])
                 ++unseenPixels;
 
     if (seenMultiple > 0)
@@ -577,6 +577,10 @@ int splitn(std::vector<std::string> args) {
 
     if (outfile.empty())
         usage("splitn", "--outfile not provided for \"splitn\"");
+    if (infiles.empty())
+        usage("splitn", "no filenames provided to \"splitn\"?");
+    if (cropSize <= 0)
+        usage("splitn", "--cropsize must be positive");
 
     std::vector<Image> images;
     const RGBColorSpace *colorSpace = nullptr;
@@ -588,7 +592,7 @@ int splitn(std::vector<std::string> args) {
             colorSpace = im.metadata.GetColorSpace();
         else if (!checkImageCompatibility(infiles[0], images.front(), colorSpace, file,
                                           image, im.metadata.GetColorSpace()))
-            return false;
+            return 1;
 
         images.push_back(image);
     }
@@ -608,11 +612,13 @@ int splitn(std::vector<std::string> args) {
                 int x1 = (float(im + 1) / float(images.size()) * result.Resolution().x +
                           (2 * (float(y) / float(result.Resolution().y)) - 1) *
                               result.Resolution().x / -m);
+                int xEnd0 = std::min(result.Resolution().x, x1 - pad / 2);
+                int xEnd1 = std::min(result.Resolution().x, x1 + pad / 2);
 
-                for (; x < x1 - pad / 2; ++x)
+                for (; x < xEnd0; ++x)
                     for (int c = 0; c < result.NChannels(); ++c)
                         result.SetChannel({x, y}, c, images[im].GetChannel({x, y}, c));
-                for (; x < x1 + pad / 2; ++x)
+                for (; x < xEnd1; ++x)
                     for (int c = 0; c < result.NChannels(); ++c)
                         result.SetChannel({x, y}, c, 0);
             }
@@ -622,13 +628,17 @@ int splitn(std::vector<std::string> args) {
     // Crops
     RGB edges[] = {RGB(0.8, .15, .15), RGB(.15, 0.8, .15), RGB(.15, .15, 0.8)};
     int borderWidth = 5;
-    int xCropRes =
-        (cropSize + 2 * borderWidth) * images.size() + pad * (images.size() - 1);
-    int yCropRes = (cropSize + 2 * borderWidth) * crops.size() + pad * (crops.size() - 1);
-    if (xCropRes < 1)
-        xCropRes = 1;
-    if (yCropRes < 1)
-        yCropRes = 1;
+    int64_t xCropRes64 =
+        int64_t(cropSize + 2 * borderWidth) * int64_t(images.size()) +
+        int64_t(pad) * int64_t(images.size() - 1);
+    int64_t yCropRes64 =
+        crops.empty() ? 1
+                      : int64_t(cropSize + 2 * borderWidth) * int64_t(crops.size()) +
+                            int64_t(pad) * int64_t(crops.size() - 1);
+    if (xCropRes64 > INT_MAX || yCropRes64 > INT_MAX)
+        usage("splitn", "crop output dimensions overflow 32-bit integer");
+    int xCropRes = std::max<int>(1, int(xCropRes64));
+    int yCropRes = std::max<int>(1, int(yCropRes64));
     Image cropsImage(PixelFormat::Float, {xCropRes, yCropRes}, {"R", "G", "B"});
     for (int y = 0; y < yCropRes; ++y)
         for (int x = 0; x < xCropRes; ++x)
@@ -638,23 +648,24 @@ int splitn(std::vector<std::string> args) {
     auto drawBox = [](Bounds2i b, int borderWidth, RGB rgb, Image &result) {
         ImageChannelDesc desc = result.GetChannelDesc({"R", "G", "B"});
         CHECK(bool(desc));
+        Point2i r = result.Resolution();
+        auto setSafe = [&](int x, int y) {
+            if (x >= 0 && x < r.x && y >= 0 && y < r.y)
+                result.SetChannels({x, y}, desc, {rgb.r, rgb.g, rgb.b});
+        };
 
         for (int y = b.pMin.y - borderWidth; y < b.pMin.y; ++y)
             for (int x = b.pMin.x - borderWidth; x < b.pMax.x + borderWidth; ++x)
-                for (int ch = 0; ch < 3; ++ch)
-                    result.SetChannels({x, y}, desc, {rgb.r, rgb.g, rgb.b});
+                setSafe(x, y);
         for (int y = b.pMax.y; y < b.pMax.y + borderWidth; ++y)
             for (int x = b.pMin.x - borderWidth; x < b.pMax.x + borderWidth; ++x)
-                for (int ch = 0; ch < 3; ++ch)
-                    result.SetChannels({x, y}, desc, {rgb.r, rgb.g, rgb.b});
+                setSafe(x, y);
         for (int x = b.pMin.x - borderWidth; x < b.pMin.x; ++x)
             for (int y = b.pMin.y; y < b.pMax.y; ++y)
-                for (int ch = 0; ch < 3; ++ch)
-                    result.SetChannels({x, y}, desc, {rgb.r, rgb.g, rgb.b});
+                setSafe(x, y);
         for (int x = b.pMax.x; x < b.pMax.x + borderWidth; ++x)
             for (int y = b.pMin.y; y < b.pMax.y; ++y)
-                for (int ch = 0; ch < 3; ++ch)
-                    result.SetChannels({x, y}, desc, {rgb.r, rgb.g, rgb.b});
+                setSafe(x, y);
     };
 
     CHECK_LE(crops.size(), sizeof(edges) / sizeof(edges[0]));
@@ -703,7 +714,7 @@ int scalenormalmap(std::vector<std::string> args) {
 
     for (auto iter = args.begin(); iter != args.end(); ++iter) {
         auto onError = [](const std::string &err) {
-            usage("error", "%s", err.c_str());
+            usage("scalenormalmap", "%s", err.c_str());
             exit(1);
         };
 
@@ -713,11 +724,13 @@ int scalenormalmap(std::vector<std::string> args) {
         } else if (filename.empty() && (*iter)[0] != '-') {
             filename = *iter;
         } else
-            usage("error", "%s: unknown argument", iter->c_str());
+            usage("scalenormalmap", "%s: unknown argument", iter->c_str());
     }
 
     if (filename.empty())
-        usage("error", "Must provide base filename.");
+        usage("scalenormalmap", "Must provide base filename.");
+    if (outfile.empty())
+        usage("scalenormalmap", "Must provide --outfile.");
 
     ImageAndMetadata im = Image::Read(filename);
     const Image &image = im.image;
@@ -897,12 +910,30 @@ int average(std::vector<std::string> args) {
 
     // Average per-thread average images
     Image avgImage;
+    const RGBColorSpace *firstColorSpace = nullptr;
+    colorSpaces.ForAll([&](const RGBColorSpace *cs) {
+        if (!cs) return;
+        if (!firstColorSpace)
+            firstColorSpace = cs;
+        else if (*cs != *firstColorSpace) {
+            Error("%s: color space mismatch across input images.", filenameBase);
+            failed = true;
+        }
+    });
+    if (failed)
+        return 1;
     avgImages.ForAll([&](const Image &im) {
+        if (failed) return;
         CHECK_NE(im.Resolution(), Point2i(0, 0));
         if (avgImage.Resolution() == Point2i(0, 0)) {
             // First valid one
             avgImage = im;
         } else {
+            if (!checkImageCompatibility(filenames[0], avgImage, firstColorSpace,
+                                         filenameBase, im, firstColorSpace)) {
+                failed = true;
+                return;
+            }
             for (int y = 0; y < avgImage.Resolution().y; ++y)
                 for (int x = 0; x < avgImage.Resolution().x; ++x)
                     for (int c = 0; c < avgImage.NChannels(); ++c) {
@@ -913,6 +944,8 @@ int average(std::vector<std::string> args) {
                     }
         }
     });
+    if (failed)
+        return 1;
 
     ImageMetadata avgMetadata;
     colorSpaces.ForAll([&](const RGBColorSpace *cs) {
@@ -1135,9 +1168,12 @@ int diff(std::vector<std::string> args) {
     image = image.SelectChannels(imgDesc);
 
     // Crop before comparing resolutions.
-    if (cropWindow[0] >= 0 && cropWindow[2] >= 0)
+    if (cropWindow[0] >= 0 && cropWindow[2] >= 0) {
         image = image.Crop(
             Bounds2i({cropWindow[0], cropWindow[2]}, {cropWindow[1], cropWindow[3]}));
+        im.metadata.pixelBounds.reset();
+        im.metadata.fullResolution.reset();
+    }
 
     if (!checkImageCompatibility(imageFile, image, im.metadata.GetColorSpace(),
                                  referenceFile, refImage, refMetadata.GetColorSpace()))
@@ -1499,26 +1535,36 @@ int falsecolor(std::vector<std::string> args) {
     } else
         image = Image::Read(inFile).image;
 
-    if (maxValue == -Infinity)
+    if (maxValue == -Infinity) {
         for (int y = 0; y < image.Resolution().y; ++y)
-            for (int x = 0; x < image.Resolution().x; ++x)
-                maxValue =
-                    std::max(maxValue, std::abs(image.GetChannels({x, y}).Average()));
+            for (int x = 0; x < image.Resolution().x; ++x) {
+                Float a = std::abs(image.GetChannels({x, y}).Average());
+                if (std::isfinite(a) && a > maxValue)
+                    maxValue = a;
+            }
+    }
 
     Image outImage(PixelFormat::Half, image.Resolution(), {"R", "G", "B"});
     for (int y = 0; y < image.Resolution().y; ++y)
         for (int x = 0; x < image.Resolution().x; ++x) {
-            Float relativeValue = image.GetChannels({x, y}).Average() / maxValue;
+            Float avg = image.GetChannels({x, y}).Average();
+            Float relativeValue =
+                (maxValue > 0 && std::isfinite(maxValue)) ? (avg / maxValue) : Float(0);
             RGB rgb;
             if (plusMinus) {
-                if (relativeValue > 0)
+                if (!std::isfinite(relativeValue))
+                    rgb = RGB(0, 0, 0);
+                else if (relativeValue > 0)
                     rgb = RGB(0, relativeValue, 0);
                 else
                     rgb = RGB(std::abs(relativeValue), 0, 0);
             } else {
-                relativeValue = Clamp(relativeValue, 0, 1);
-                int index = relativeValue * falseColorValues.size();
-                index = std::min<int>(index, falseColorValues.size() - 1);
+                if (!(relativeValue >= 0))
+                    relativeValue = 0;
+                else if (relativeValue > 1)
+                    relativeValue = 1;
+                int index = int(relativeValue * falseColorValues.size());
+                index = std::clamp<int>(index, 0, int(falseColorValues.size()) - 1);
                 rgb = falseColorValues[index];
             }
 
@@ -1571,6 +1617,10 @@ int bloom(std::vector<std::string> args) {
         usage("bloom", "--outfile must be specified");
     if (inFile.empty())
         usage("bloom", "input filename must be specified");
+    if (iterations <= 0)
+        usage("bloom", "--iterations must be positive");
+    if (width <= 0)
+        usage("bloom", "--width must be positive");
 
     ImageAndMetadata imRead = Image::Read(inFile);
     Image &image = imRead.image;
@@ -1924,8 +1974,10 @@ int convert(std::vector<std::string> args) {
         // Approximation via
         // https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/
         auto ACESFilm = [](Float x) -> Float {
-            if (x <= 0)
+            if (!(x > 0))
                 return 0;
+            if (!std::isfinite(x) || x >= Float(1e9))
+                return 1;
             Float a = 2.51f;
             Float b = 0.03f;
             Float c = 2.43f;
@@ -2016,10 +2068,12 @@ int whitebalance(std::vector<std::string> args) {
     if (inFile.empty())
         usage("whitebalance", "input filename must be specified");
 
-    if ((!illuminant.empty() + (temperature > 0) + (xy[0] != 0)) > 1)
+    if (temperature < 0 || !std::isfinite(temperature))
+        usage("whitebalance", "--temperature must be positive");
+    if ((!illuminant.empty() + (temperature > 0) + (xy[0] != 0 || xy[1] != 0)) > 1)
         usage("whitebalance",
               "can only provide one of --illuminant, --primaries, --temperature");
-    if (illuminant.empty() && temperature == 0 && xy[0] == 0)
+    if (illuminant.empty() && temperature == 0 && xy[0] == 0 && xy[1] == 0)
         usage("whitebalance",
               "must provide one of --illuminant, --primaries, or --temperature");
 
@@ -2047,8 +2101,11 @@ int whitebalance(std::vector<std::string> args) {
         // here---make consistent?
         DenselySampledSpectrum illum = Spectra::D(temperature, Allocator());
         srcWhite = SpectrumToXYZ(&illum).xy();
-    } else
+    } else {
+        if (!(xy[1] > 0) || !std::isfinite(xy[0]) || !std::isfinite(xy[1]))
+            usage("whitebalance", "--primaries y must be positive and finite");
         srcWhite = Point2f(xy[0], xy[1]);
+    }
 
     SquareMatrix<3> ccMatrix = colorSpace->RGBFromXYZ *
                                WhiteBalance(srcWhite, targetWhite) *
@@ -2503,7 +2560,7 @@ int main(int argc, char *argv[]) {
     else if (cmd == "falsecolor")
         return falsecolor(args);
     else if (cmd == "help" || cmd == "-help" || cmd == "--help" || cmd == "-h")
-        help(args);
+        return help(args);
     else if (cmd == "info")
         return info(args);
     else if (cmd == "makeequiarea")

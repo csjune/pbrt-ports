@@ -673,22 +673,28 @@ public sealed class TriQuadMesh
             if (ply.SetReadCb("vertex", "nx", VertexCallback(nBuf, 3, 0)) == 0 ||
                 ply.SetReadCb("vertex", "ny", VertexCallback(nBuf, 3, 1)) == 0 ||
                 ply.SetReadCb("vertex", "nz", VertexCallback(nBuf, 3, 2)) == 0)
+            {
+                ply.SetReadCb("vertex", "nx", null);
+                ply.SetReadCb("vertex", "ny", null);
+                ply.SetReadCb("vertex", "nz", null);
                 nBuf = null;
+            }
 
             // There seem to be lots of different conventions regarding UV
             // coordinate names
             Float[]? uvBuf = new Float[2 * vertexCount];
-            if ((ply.SetReadCb("vertex", "u", VertexCallback(uvBuf, 2, 0)) != 0 &&
-                 ply.SetReadCb("vertex", "v", VertexCallback(uvBuf, 2, 1)) != 0) ||
-                (ply.SetReadCb("vertex", "s", VertexCallback(uvBuf, 2, 0)) != 0 &&
-                 ply.SetReadCb("vertex", "t", VertexCallback(uvBuf, 2, 1)) != 0) ||
-                (ply.SetReadCb("vertex", "texture_u", VertexCallback(uvBuf, 2, 0)) != 0 &&
-                 ply.SetReadCb("vertex", "texture_v", VertexCallback(uvBuf, 2, 1)) != 0) ||
-                (ply.SetReadCb("vertex", "texture_s", VertexCallback(uvBuf, 2, 0)) != 0 &&
-                 ply.SetReadCb("vertex", "texture_t", VertexCallback(uvBuf, 2, 1)) != 0))
+            bool TryBindUV(string uName, string vName)
             {
+                if (ply.SetReadCb("vertex", uName, VertexCallback(uvBuf, 2, 0)) != 0)
+                {
+                    if (ply.SetReadCb("vertex", vName, VertexCallback(uvBuf, 2, 1)) != 0)
+                        return true;
+                    ply.SetReadCb("vertex", uName, null);
+                }
+                return false;
             }
-            else
+            if (!TryBindUV("u", "v") && !TryBindUV("s", "t") &&
+                !TryBindUV("texture_u", "texture_v") && !TryBindUV("texture_s", "texture_t"))
                 uvBuf = null;
 
             FaceCallbackContext context = new()
@@ -870,7 +876,7 @@ public sealed class TriQuadMesh
 
     private struct TriStackEntry
     {
-        public int V0, V1, V2;
+        public int V0, V1, V2, Depth;
     }
 
     private interface IEdgeDistSq
@@ -1202,8 +1208,8 @@ public sealed class TriQuadMesh
             {
                 ht = (EdgeSlot*)NativeMemory.AllocZeroed((nuint)htCap, (nuint)sizeof(EdgeSlot));
 
-                const int MaxStackDepth = 512;
-                TriStackEntry* stack = stackalloc TriStackEntry[MaxStackDepth];
+                const int MaxSubdivDepth = 32;
+                TriStackEntry* stack = stackalloc TriStackEntry[MaxSubdivDepth + 1];
 
                 for (nint t = 0; t < nOldTris; ++t)
                 {
@@ -1212,6 +1218,7 @@ public sealed class TriQuadMesh
                     int v0 = oldTris[triBase];
                     int v1 = oldTris[triBase + 1];
                     int v2 = oldTris[triBase + 2];
+                    int depth = 0;
                     int sp = 0;
 
                     while (true)
@@ -1221,7 +1228,36 @@ public sealed class TriQuadMesh
                         Float d12 = distEval.DistSq(p1, p2);
                         Float d20 = distEval.DistSq(p2, p0);
 
-                        if ((d01 < maxDistSq && d12 < maxDistSq && d20 < maxDistSq) || sp >= MaxStackDepth)
+                        bool doneTri = depth >= MaxSubdivDepth || !(maxDistSq > 0) || IsInf(maxDistSq) ||
+                                       IsNaN(d01) || IsInf(d01) || IsNaN(d12) || IsInf(d12) ||
+                                       IsNaN(d20) || IsInf(d20) ||
+                                       (d01 < maxDistSq && d12 < maxDistSq && d20 < maxDistSq);
+                        int e0 = 0, e1 = 0, e2 = 0;
+                        Point3f pMid = default;
+                        if (!doneTri)
+                        {
+                            Float dMax;
+                            if (d01 > d12)
+                            {
+                                if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; dMax = d01; }
+                                else           { e0 = v2; e1 = v0; e2 = v1; dMax = d20; }
+                            }
+                            else
+                            {
+                                if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; dMax = d12; }
+                                else           { e0 = v2; e1 = v0; e2 = v1; dMax = d20; }
+                            }
+                            Point3f ep0 = pBuf[(nint)e0], ep1 = pBuf[(nint)e1];
+                            pMid = new Point3f((ep0.x + ep1.x) * (Float)0.5,
+                                               (ep0.y + ep1.y) * (Float)0.5,
+                                               (ep0.z + ep1.z) * (Float)0.5);
+                            Float da = distEval.DistSq(ep0, pMid);
+                            Float db = distEval.DistSq(pMid, ep1);
+                            if (!(da < dMax && db < dMax))
+                                doneTri = true;
+                        }
+
+                        if (doneTri)
                         {
                             if (nt >= triCap)
                             {
@@ -1248,19 +1284,8 @@ public sealed class TriQuadMesh
                             v0 = stack[sp].V0;
                             v1 = stack[sp].V1;
                             v2 = stack[sp].V2;
+                            depth = stack[sp].Depth;
                             continue;
-                        }
-
-                        int e0, e1, e2;
-                        if (d01 > d12)
-                        {
-                            if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; }
-                            else           { e0 = v2; e1 = v0; e2 = v1; }
-                        }
-                        else
-                        {
-                            if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; }
-                            else           { e0 = v2; e1 = v0; e2 = v1; }
                         }
 
                         int vMin = e0 < e1 ? e0 : e1;
@@ -1309,10 +1334,7 @@ public sealed class TriQuadMesh
                                 ++htCount;
 
                                 nint idx0 = (nint)e0, idx1 = (nint)e1, idxM = (nint)vmid;
-                                Point3f ep0 = pBuf[idx0], ep1 = pBuf[idx1];
-                                pBuf[idxM] = new Point3f((ep0.x + ep1.x) * (Float)0.5,
-                                                         (ep0.y + ep1.y) * (Float)0.5,
-                                                         (ep0.z + ep1.z) * (Float)0.5);
+                                pBuf[idxM] = pMid;
                                 Normal3f en0 = nBuf[idx0], en1 = nBuf[idx1];
                                 Float nx = en0.x + en1.x, ny = en0.y + en1.y, nz = en0.z + en1.z;
                                 Float l2 = nx * nx + ny * ny + nz * nz;
@@ -1330,14 +1352,17 @@ public sealed class TriQuadMesh
                             slot = (slot + 1) & htMask;
                         }
 
+                        int nextDepth = depth + 1;
                         stack[sp].V0 = vmid;
                         stack[sp].V1 = e1;
                         stack[sp].V2 = e2;
+                        stack[sp].Depth = nextDepth;
                         ++sp;
 
                         v0 = e0;
                         v1 = vmid;
                         v2 = e2;
+                        depth = nextDepth;
                     }
 
                     if (faceIdxBuf != null)
@@ -1711,8 +1736,8 @@ public sealed class TriQuadMesh
             {
                 ht = (EdgeSlot*)NativeMemory.AllocZeroed((nuint)htCap, (nuint)sizeof(EdgeSlot));
 
-                const int MaxStackDepth = 512;
-                TriStackEntry* stack = stackalloc TriStackEntry[MaxStackDepth];
+                const int MaxSubdivDepth = 32;
+                TriStackEntry* stack = stackalloc TriStackEntry[MaxSubdivDepth + 1];
 
                 for (nint t = 0; t < nOldTris; ++t)
                 {
@@ -1721,6 +1746,7 @@ public sealed class TriQuadMesh
                     int v0 = oldTris[triBase];
                     int v1 = oldTris[triBase + 1];
                     int v2 = oldTris[triBase + 2];
+                    int depth = 0;
                     int sp = 0;
 
                     while (true)
@@ -1728,7 +1754,34 @@ public sealed class TriQuadMesh
                         Point3f p0 = pBuf[(nint)v0], p1 = pBuf[(nint)v1], p2 = pBuf[(nint)v2];
                         Float d01 = dist(p0, p1), d12 = dist(p1, p2), d20 = dist(p2, p0);
 
-                        if ((d01 < maxDist && d12 < maxDist && d20 < maxDist) || sp >= MaxStackDepth)
+                        bool doneTri = depth >= MaxSubdivDepth || !(maxDist > 0) || IsInf(maxDist) ||
+                                       IsNaN(d01) || IsInf(d01) || IsNaN(d12) || IsInf(d12) ||
+                                       IsNaN(d20) || IsInf(d20) ||
+                                       (d01 < maxDist && d12 < maxDist && d20 < maxDist);
+                        int e0 = 0, e1 = 0, e2 = 0;
+                        Point3f pMid = default;
+                        if (!doneTri)
+                        {
+                            // Order so that (e0, e1) is the longest edge (matches pbrt-v4 tie-breaking)
+                            Float dMax;
+                            if (d01 > d12)
+                            {
+                                if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; dMax = d01; }
+                                else           { e0 = v2; e1 = v0; e2 = v1; dMax = d20; }
+                            }
+                            else
+                            {
+                                if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; dMax = d12; }
+                                else           { e0 = v2; e1 = v0; e2 = v1; dMax = d20; }
+                            }
+                            Point3f ep0 = pBuf[(nint)e0], ep1 = pBuf[(nint)e1];
+                            pMid = (ep0 + ep1) / 2;
+                            Float da = dist(ep0, pMid), db = dist(pMid, ep1);
+                            if (!(da < dMax && db < dMax))
+                                doneTri = true;
+                        }
+
+                        if (doneTri)
                         {
                             if (nt >= triCap)
                             {
@@ -1755,20 +1808,8 @@ public sealed class TriQuadMesh
                             v0 = stack[sp].V0;
                             v1 = stack[sp].V1;
                             v2 = stack[sp].V2;
+                            depth = stack[sp].Depth;
                             continue;
-                        }
-
-                        // Order so that (e0, e1) is the longest edge (matches pbrt-v4 tie-breaking)
-                        int e0, e1, e2;
-                        if (d01 > d12)
-                        {
-                            if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; }
-                            else           { e0 = v2; e1 = v0; e2 = v1; }
-                        }
-                        else
-                        {
-                            if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; }
-                            else           { e0 = v2; e1 = v0; e2 = v1; }
                         }
 
                         int vMin = e0 < e1 ? e0 : e1;
@@ -1817,7 +1858,7 @@ public sealed class TriQuadMesh
                                 ++htCount;
 
                                 nint idx0 = (nint)e0, idx1 = (nint)e1, idxM = (nint)vmid;
-                                pBuf[idxM] = (pBuf[idx0] + pBuf[idx1]) / 2;
+                                pBuf[idxM] = pMid;
                                 Normal3f nn = nBuf[idx0] + nBuf[idx1];
                                 Float l2 = LengthSquared(nn);
                                 if (l2 > 0)
@@ -1830,14 +1871,17 @@ public sealed class TriQuadMesh
                         }
 
                         // Push second child (vmid, e1, e2), iterate directly on first child (e0, vmid, e2)
+                        int nextDepth = depth + 1;
                         stack[sp].V0 = vmid;
                         stack[sp].V1 = e1;
                         stack[sp].V2 = e2;
+                        stack[sp].Depth = nextDepth;
                         ++sp;
 
                         v0 = e0;
                         v1 = vmid;
                         v2 = e2;
+                        depth = nextDepth;
                     }
 
                     if (faceIdxBuf != null)

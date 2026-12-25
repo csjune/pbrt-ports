@@ -45,7 +45,7 @@
 #endif
 
 #if defined(__cpp_exceptions)
-#define NANOVDB_THROW_RUNTIME(msg) NANOVDB_THROW_RUNTIME(msg)
+#define NANOVDB_THROW_RUNTIME(msg) throw std::runtime_error(msg)
 #else
 #include <cstdio>
 #include <cstdlib>
@@ -332,7 +332,7 @@ void Internal::read(std::istream& is, GridHandle<BufferT>& handle, Codec codec)
         uLongf numBytes = residual;
         int    status = uncompress(reinterpret_cast<Bytef*>(data), &numBytes, tmp.get(), static_cast<uLongf>(size));
         if (status != Z_OK)
-            std::runtime_error("Internal read error in ZIP");
+            NANOVDB_THROW_RUNTIME("Internal read error in ZIP");
         if (fileSize_t(numBytes) != residual)
             NANOVDB_THROW_RUNTIME("UNZIP failed on byte size");
 #else
@@ -350,7 +350,7 @@ void Internal::read(std::istream& is, GridHandle<BufferT>& handle, Codec codec)
             const fileSize_t chunk = residual < MAX_SIZE ? residual : MAX_SIZE;
             const int        count = blosc_decompress_ctx(tmp.get(), data, size_t(chunk), 1); //fails with more threads :(
             if (count < 1)
-                std::runtime_error("Internal read error in BLOSC");
+                NANOVDB_THROW_RUNTIME("Internal read error in BLOSC");
             if (count != int(chunk))
                 NANOVDB_THROW_RUNTIME("BLOSC failed on byte size");
             data += size_t(chunk);

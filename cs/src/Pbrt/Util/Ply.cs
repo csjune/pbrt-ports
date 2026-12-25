@@ -341,7 +341,7 @@ internal sealed class PlyFile
 
     // Returns the element's number of instances, or 0 if the element or
     // property isn't there.
-    public long SetReadCb(string elementName, string propertyName, Func<PlyArgument, bool> readCb)
+    public long SetReadCb(string elementName, string propertyName, Func<PlyArgument, bool>? readCb)
     {
         PlyElement? element = elements.Find(e => e.name == elementName);
         PlyProperty? property = element?.properties.Find(p => p.name == propertyName);

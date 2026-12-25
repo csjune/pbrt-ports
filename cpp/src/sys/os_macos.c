@@ -392,6 +392,10 @@ bool sys_futex_wait_timeout_ns(void *addr, i32 expected, u64 timeout_ns) {
     (void)clock_gettime(DARWIN_CLOCK_REALTIME, &ts);
     u64 add_sec = timeout_ns / 1000000000ull;
     u64 add_ns  = timeout_ns % 1000000000ull;
+    if (add_sec > 1000000000ull) {
+        add_sec = 1000000000ull;
+        add_ns = 0;
+    }
     ts.sec += (i64)add_sec;
     ts.nsec += (i64)add_ns;
     if (ts.nsec >= 1000000000ll) {
@@ -404,7 +408,7 @@ bool sys_futex_wait_timeout_ns(void *addr, i32 expected, u64 timeout_ns) {
         ++b->waiters;
         int rc = pthread_cond_timedwait(b->cond, b->mutex, &ts);
         --b->waiters;
-        if (rc == DARWIN_ETIMEDOUT) {
+        if (rc == DARWIN_ETIMEDOUT || rc == 22 /* EINVAL */) {
             not_timed_out = atomic_load_explicit((_Atomic i32 *)addr, memory_order_acquire) != expected;
             break;
         }

@@ -437,7 +437,10 @@ static void *alloc_mmap_aligned(usize size, usize align) {
         align = sizeof(AllocHdr);
     // Total bytes needed: align + sizeof(AllocHdr) + size, rounded up to SYS_PAGE_SIZE
     usize overhead = align + sizeof(AllocHdr);
-    usize total = (size + overhead + (SYS_PAGE_SIZE - 1u)) & ~(usize)(SYS_PAGE_SIZE - 1u);
+    usize page_sz = SYS_PAGE_SIZE;
+    if (overhead < align || size > SIZE_MAX - overhead || size + overhead > SIZE_MAX - (page_sz - 1u))
+        return nullptr;
+    usize total = (size + overhead + (page_sz - 1u)) & ~(page_sz - 1u);
     void *base = sys_mmap(nullptr, total, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!base)
@@ -745,7 +748,10 @@ void *sys_realloc(void *ptr, usize new_size) {
         if (new_size <= old_cap)
             return ptr;
         // Fast zero-copy page remapping via Linux mremap!
-        usize new_map = (new_size + offset + (SYS_PAGE_SIZE - 1u)) & ~(usize)(SYS_PAGE_SIZE - 1u);
+        usize page_sz = SYS_PAGE_SIZE;
+        if (new_size > SIZE_MAX - offset || new_size + offset > SIZE_MAX - (page_sz - 1u))
+            return nullptr;
+        usize new_map = (new_size + offset + (page_sz - 1u)) & ~(page_sz - 1u);
         void *old_base = (u8 *)ptr - offset;
         void *new_base = sys_mremap(old_base, old_map, new_map, MREMAP_MAYMOVE);
         if (new_base) {

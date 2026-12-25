@@ -900,30 +900,28 @@ TriQuadMesh TriQuadMesh::ReadPLY(const std::string &filename) {
             ply_set_read_cb(ply, "vertex", "ny", rply_vertex_callback, mesh.n.data(),
                             0x31) == 0 ||
             ply_set_read_cb(ply, "vertex", "nz", rply_vertex_callback, mesh.n.data(),
-                            0x32) == 0)
+                            0x32) == 0) {
+            ply_set_read_cb(ply, "vertex", "nx", nullptr, nullptr, 0);
+            ply_set_read_cb(ply, "vertex", "ny", nullptr, nullptr, 0);
+            ply_set_read_cb(ply, "vertex", "nz", nullptr, nullptr, 0);
             mesh.n.resize(0);
+        }
 
         /* There seem to be lots of different conventions regarding UV coordinate
          * names */
         mesh.uv.resize(vertexCount);
-        if (((ply_set_read_cb(ply, "vertex", "u", rply_vertex_callback, mesh.uv.data(),
-                              0x20) != 0) &&
-             (ply_set_read_cb(ply, "vertex", "v", rply_vertex_callback, mesh.uv.data(),
-                              0x21) != 0)) ||
-            ((ply_set_read_cb(ply, "vertex", "s", rply_vertex_callback, mesh.uv.data(),
-                              0x20) != 0) &&
-             (ply_set_read_cb(ply, "vertex", "t", rply_vertex_callback, mesh.uv.data(),
-                              0x21) != 0)) ||
-            ((ply_set_read_cb(ply, "vertex", "texture_u", rply_vertex_callback,
-                              mesh.uv.data(), 0x20) != 0) &&
-             (ply_set_read_cb(ply, "vertex", "texture_v", rply_vertex_callback,
-                              mesh.uv.data(), 0x21) != 0)) ||
-            ((ply_set_read_cb(ply, "vertex", "texture_s", rply_vertex_callback,
-                              mesh.uv.data(), 0x20) != 0) &&
-             (ply_set_read_cb(ply, "vertex", "texture_t", rply_vertex_callback,
-                              mesh.uv.data(), 0x21) != 0)))
-            ;
-        else
+        auto tryBindUV = [&](const char *uName, const char *vName) {
+            if (ply_set_read_cb(ply, "vertex", uName, rply_vertex_callback,
+                                mesh.uv.data(), 0x20) != 0) {
+                if (ply_set_read_cb(ply, "vertex", vName, rply_vertex_callback,
+                                    mesh.uv.data(), 0x21) != 0)
+                    return true;
+                ply_set_read_cb(ply, "vertex", uName, nullptr, nullptr, 0);
+            }
+            return false;
+        };
+        if (!tryBindUV("u", "v") && !tryBindUV("s", "t") &&
+            !tryBindUV("texture_u", "texture_v") && !tryBindUV("texture_s", "texture_t"))
             mesh.uv.resize(0);
 
         FaceCallbackContext context;

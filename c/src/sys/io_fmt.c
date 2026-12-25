@@ -524,12 +524,12 @@ usize c_vsnprintf(char *buf, usize cap, const char *fmt, va_list ap) {
                 while (*p >= '0' && *p <= '9') { prec = prec * 10 + (*p - '0'); ++p; }
             }
         }
-        int lmod = 0; // 0=int, 1=long/size, 2=ll
+        int lmod = 0; // 0=int, 1=long, 2=ll, 3=size_t/ssize_t
         if (*p == 'l') {
             lmod = 1; ++p;
             if (*p == 'l') { lmod = 2; ++p; }
-        } else if (*p == 'z') {
-            lmod = 1; ++p;
+        } else if (*p == 'z' || *p == 't') {
+            lmod = 3; ++p;
         }
 
         char sp = *p;
@@ -539,6 +539,7 @@ usize c_vsnprintf(char *buf, usize cap, const char *fmt, va_list ap) {
             case 'i': {
                 i64 v = (lmod == 0) ? (i64)va_arg(ap, int)
                       : (lmod == 1) ? (i64)va_arg(ap, long)
+                      : (lmod == 3) ? (i64)va_arg(ap, isize)
                                     : (i64)va_arg(ap, long long);
                 bool neg = v < 0;
                 u64 uv = neg ? (u64)(-(v + 1)) + 1ull : (u64)v;
@@ -550,6 +551,7 @@ usize c_vsnprintf(char *buf, usize cap, const char *fmt, va_list ap) {
             case 'X': {
                 u64 v = (lmod == 0) ? (u64)va_arg(ap, unsigned int)
                       : (lmod == 1) ? (u64)va_arg(ap, unsigned long)
+                      : (lmod == 3) ? (u64)va_arg(ap, usize)
                                     : (u64)va_arg(ap, unsigned long long);
                 fmt_uint(&o, v, sp == 'u' ? 10 : 16, sp == 'X', false, false,
                          width, left_align, zero_pad);

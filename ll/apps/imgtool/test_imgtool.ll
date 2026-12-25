@@ -591,7 +591,7 @@ entry:
   %cc14 = call i32 @imgtool_cs_compat(i32 1, i32 4)
   %cc04 = call i32 @imgtool_cs_compat(i32 0, i32 4)
   %bc01 = icmp eq i32 %cc01, 1
-  %bc51 = icmp eq i32 %cc51, 1
+  %bc51 = icmp eq i32 %cc51, 0
   %bc44 = icmp eq i32 %cc44, 1
   %bc14 = icmp eq i32 %cc14, 0
   %bc04 = icmp eq i32 %cc04, 0

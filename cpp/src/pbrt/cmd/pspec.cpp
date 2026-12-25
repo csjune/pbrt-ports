@@ -108,7 +108,7 @@ static pstd::optional<std::vector<Point2f>> GenerateSamples(std::string samplerN
             float s[2];
             size_t n = fread(s, 4, 2, stdin);
             if (n != 2) {
-                if (i > 1)
+                if (i > 0)
                     ErrorExit("Partial point set provided in standard input: "
                               "have %d points at EOF.",
                               i);
@@ -121,7 +121,7 @@ static pstd::optional<std::vector<Point2f>> GenerateSamples(std::string samplerN
             float s[2];
             int n = scanf("%f %f", &s[0], &s[1]);
             if (n != 2) {
-                if (i > 1)
+                if (i > 0)
                     ErrorExit("Partial point set provided in standard input: "
                               "have %d points at EOF.",
                               i);
@@ -153,7 +153,7 @@ static pstd::optional<std::vector<Point2f>> GenerateSamples(std::string samplerN
             int n = fscanf(f, "%f %f", &s[0], &s[1]);
             if (n < 2) {
                 Warning("%s: premature EOF. Read %d / %d points. Ignoring file.",
-                        files[iter], i, nPoints);
+                        files[offset], i, nPoints);
                 ++offset;
                 fclose(f);
                 points.clear();
@@ -269,6 +269,7 @@ int main(int argc, char *argv[]) {
     std::string samplerName;
     int nPoints = 1024;
     int nSets = 0;
+    bool nSetsSpecified = false;
     int res = 1500;
     std::string baseOutFilename;
 
@@ -280,9 +281,10 @@ int main(int argc, char *argv[]) {
 
         if (ParseArg(&iter, args.end(), "npoints", &nPoints, onError) ||
             ParseArg(&iter, args.end(), "resolution", &res, onError) ||
-            ParseArg(&iter, args.end(), "outbase", &baseOutFilename, onError) ||
-            ParseArg(&iter, args.end(), "nsets", &nSets, onError))
+            ParseArg(&iter, args.end(), "outbase", &baseOutFilename, onError))
             ;
+        else if (ParseArg(&iter, args.end(), "nsets", &nSets, onError))
+            nSetsSpecified = true;
         else if (samplerName.empty()) {
             if ((*iter)[0] == '-') {
                 usage();
@@ -298,6 +300,24 @@ int main(int argc, char *argv[]) {
     if (samplerName.empty()) {
         usage("Must specify name of sampler.\n");
         return 1;
+    }
+    if (res <= 0 || res > std::numeric_limits<int>::max() - 1) {
+        usage("resolution must be positive");
+        return 1;
+    }
+    if (nPoints <= 0) {
+        usage("npoints must be positive");
+        return 1;
+    }
+    bool isIoSampler = (samplerName == "stdin.binary" || samplerName == "stdin.dat" ||
+                        samplerName == "cwd.pts");
+    if (nSetsSpecified) {
+        if (nSets < 0 || (!isIoSampler && nSets <= 0)) {
+            usage(isIoSampler ? "nsets must be non-negative" : "nsets must be positive");
+            return 1;
+        }
+    } else {
+        nSets = isIoSampler ? 0 : 4;
     }
 
     if (!(res & 1))

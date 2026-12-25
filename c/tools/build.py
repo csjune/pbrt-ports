@@ -301,18 +301,26 @@ def main() -> int:
             ]
             run_cmd(ld)
         elif cfg['os'] == 'macos':
-            assert llvm_link is not None and sdkroot is not None
-            bc = out_dir / f'.{name}.bc'
-            merged_o = out_dir / f'.{name}.merged.o'
-            run_cmd([llvm_link, *[str(o) for o in objs], '-o', str(bc)])
-            run_cmd([clang, '-target', cfg['triple'], *cfg['arch_flags'], '-O3', '-fno-stack-protector', '-c', str(bc), '-o', str(merged_o)])
-            run_cmd([
-                clang, '-target', cfg['triple'], '-isysroot', sdkroot,
-                '-nostdlib', '-Wl,-dead_strip', '-Wl,-e,_main',
-                str(merged_o), str(mem_obj), '-lSystem', '-o', str(exe),
-            ])
-            bc.unlink(missing_ok=True)
-            merged_o.unlink(missing_ok=True)
+            assert sdkroot is not None
+            if not args.no_lto:
+                assert llvm_link is not None
+                bc = out_dir / f'.{name}.bc'
+                merged_o = out_dir / f'.{name}.merged.o'
+                run_cmd([llvm_link, *[str(o) for o in objs], '-o', str(bc)])
+                run_cmd([clang, '-target', cfg['triple'], *cfg['arch_flags'], '-O3', '-fno-stack-protector', '-c', str(bc), '-o', str(merged_o)])
+                run_cmd([
+                    clang, '-target', cfg['triple'], '-isysroot', sdkroot,
+                    '-nostdlib', '-Wl,-dead_strip', '-Wl,-e,_main',
+                    str(merged_o), str(mem_obj), '-lSystem', '-o', str(exe),
+                ])
+                bc.unlink(missing_ok=True)
+                merged_o.unlink(missing_ok=True)
+            else:
+                run_cmd([
+                    clang, '-target', cfg['triple'], '-isysroot', sdkroot,
+                    '-nostdlib', '-Wl,-dead_strip', '-Wl,-e,_main',
+                    *[str(o) for o in objs], str(mem_obj), '-lSystem', '-o', str(exe),
+                ])
 
         if args.check_zero_crt:
             check_zero_crt(cfg, exe, name, readobj)

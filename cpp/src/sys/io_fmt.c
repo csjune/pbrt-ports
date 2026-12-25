@@ -3,6 +3,7 @@
 #include "math.h"
 #include "mem.h"
 #include "syscall.h"
+#include "tls.h"
 
 bool sys_write_all(i32 fd, const void *buf, usize len) {
     const u8 *p = (const u8 *)buf;
@@ -498,13 +499,16 @@ usize c_vsnprintf(char *buf, usize cap, const char *fmt, va_list ap) {
             fmt_putc(&o, '%');
             continue;
         }
-        bool left_align = false, zero_pad = false, plus_sign = false;
+        bool left_align = false, zero_pad = false, plus_sign = false, space_sign = false, alt_form = false;
         for (;;) {
             if (*p == '-') { left_align = true; ++p; }
             else if (*p == '0') { zero_pad = true; ++p; }
             else if (*p == '+') { plus_sign = true; ++p; }
+            else if (*p == ' ') { space_sign = true; ++p; }
+            else if (*p == '#') { alt_form = true; ++p; }
             else break;
         }
+        (void)space_sign;
         i32 width = 0;
         if (*p == '*') {
             width = va_arg(ap, int);
@@ -524,12 +528,19 @@ usize c_vsnprintf(char *buf, usize cap, const char *fmt, va_list ap) {
                 while (*p >= '0' && *p <= '9') { prec = prec * 10 + (*p - '0'); ++p; }
             }
         }
-        int lmod = 0; // 0=int, 1=long/size, 2=ll
+        int lmod = 0; // -2=hh, -1=h, 0=int, 1=long, 2=ll/j, 3=z/t
         if (*p == 'l') {
             lmod = 1; ++p;
             if (*p == 'l') { lmod = 2; ++p; }
-        } else if (*p == 'z') {
-            lmod = 1; ++p;
+        } else if (*p == 'h') {
+            lmod = -1; ++p;
+            if (*p == 'h') { lmod = -2; ++p; }
+        } else if (*p == 'z' || *p == 't') {
+            lmod = 3; ++p;
+        } else if (*p == 'j') {
+            lmod = 2; ++p;
+        } else if (*p == 'L') {
+            ++p;
         }
 
         char sp = *p;
@@ -537,21 +548,34 @@ usize c_vsnprintf(char *buf, usize cap, const char *fmt, va_list ap) {
         switch (sp) {
             case 'd':
             case 'i': {
-                i64 v = (lmod == 0) ? (i64)va_arg(ap, int)
-                      : (lmod == 1) ? (i64)va_arg(ap, long)
-                                    : (i64)va_arg(ap, long long);
+                i64 v = (lmod == -2) ? (i64)(signed char)va_arg(ap, int)
+                      : (lmod == -1) ? (i64)(short)va_arg(ap, int)
+                      : (lmod == 0)  ? (i64)va_arg(ap, int)
+                      : (lmod == 1)  ? (i64)va_arg(ap, long)
+                      : (lmod == 3)  ? (i64)va_arg(ap, isize)
+                                     : (i64)va_arg(ap, long long);
                 bool neg = v < 0;
                 u64 uv = neg ? (u64)(-(v + 1)) + 1ull : (u64)v;
                 fmt_uint(&o, uv, 10, false, neg, plus_sign, width, left_align, zero_pad);
                 break;
             }
             case 'u':
+            case 'o':
             case 'x':
             case 'X': {
-                u64 v = (lmod == 0) ? (u64)va_arg(ap, unsigned int)
-                      : (lmod == 1) ? (u64)va_arg(ap, unsigned long)
-                                    : (u64)va_arg(ap, unsigned long long);
-                fmt_uint(&o, v, sp == 'u' ? 10 : 16, sp == 'X', false, false,
+                u64 v = (lmod == -2) ? (u64)(unsigned char)va_arg(ap, unsigned int)
+                      : (lmod == -1) ? (u64)(unsigned short)va_arg(ap, unsigned int)
+                      : (lmod == 0)  ? (u64)va_arg(ap, unsigned int)
+                      : (lmod == 1)  ? (u64)va_arg(ap, unsigned long)
+                      : (lmod == 3)  ? (u64)va_arg(ap, usize)
+                                     : (u64)va_arg(ap, unsigned long long);
+                if (alt_form && v != 0) {
+                    if (sp == 'x') fmt_puts_n(&o, "0x", 2);
+                    else if (sp == 'X') fmt_puts_n(&o, "0X", 2);
+                    else if (sp == 'o') fmt_putc(&o, '0');
+                }
+                u32 base = (sp == 'u') ? 10u : ((sp == 'o') ? 8u : 16u);
+                fmt_uint(&o, v, base, sp == 'X', false, false,
                          width, left_align, zero_pad);
                 break;
             }
@@ -691,7 +715,11 @@ u64 c_strtoull(const char *s, const char **endptr, int base) {
         return 0;
     }
     if (endptr) *endptr = p;
-    return neg ? (overflow ? UINT64_MAX : (u64)(-(i64)val)) : val;
+    if (overflow) {
+        *cpp_errno_ptr() = 34; // ERANGE
+        return UINT64_MAX;
+    }
+    return neg ? (u64)(-(i64)val) : val;
 }
 
 i64 c_strtoll(const char *s, const char **endptr, int base) {
@@ -733,7 +761,10 @@ i64 c_strtoll(const char *s, const char **endptr, int base) {
         return 0;
     }
     if (endptr) *endptr = p;
-    if (overflow) return neg ? INT64_MIN : INT64_MAX;
+    if (overflow) {
+        *cpp_errno_ptr() = 34; // ERANGE
+        return neg ? INT64_MIN : INT64_MAX;
+    }
     if (neg) {
         if (val == (u64)INT64_MAX + 1ull) return INT64_MIN;
         return -(i64)val;
@@ -844,10 +875,14 @@ f64 c_strtod(const char *s, const char **endptr) {
 
     // Effective base-10 exponent of the leading digit guarantees overflow/underflow bounds
     i32 eff_exp = exp10 + sig_digits - 1;
-    if (eff_exp > 309)
+    if (eff_exp > 309) {
+        *cpp_errno_ptr() = 34; // ERANGE
         return neg ? -PBRT_INF_D : PBRT_INF_D;
-    if (eff_exp < -325)
+    }
+    if (eff_exp < -325) {
+        *cpp_errno_ptr() = 34; // ERANGE
         return neg ? -0.0 : 0.0;
+    }
 
     static const f64 pow10_pos_dd[9][2] = {
         { 0x1.4000000000000p+3,    0x0.0p+0 },                  // 10^1
@@ -913,6 +948,8 @@ f64 c_strtod(const char *s, const char **endptr) {
         }
         val = c_ldexp(vh + vl, -256);
     }
+    if (c_isinf(val) || val == 0.0)
+        *cpp_errno_ptr() = 34; // ERANGE
     return neg ? -val : val;
 }
 
@@ -1007,7 +1044,10 @@ f32 c_strtof(const char *s, const char **endptr) {
             mag = __builtin_bit_cast(f64, bits);
         }
     }
-    return neg ? -(f32)mag : (f32)mag;
+    f32 res = neg ? -(f32)mag : (f32)mag;
+    if (c_isinf((f64)res) || res == 0.0f)
+        *cpp_errno_ptr() = 34; // ERANGE
+    return res;
 }
 
 // ============================================================================

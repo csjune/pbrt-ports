@@ -665,10 +665,8 @@ double arhosekskymodel_sr_internal(
         double                  elevation
         )
 {
-    int pos =
-        (int) (pow(2.0*elevation / MATH_PI, 1.0/3.0) * pieces); // floor
-    
-    if ( pos > 44 ) pos = 44;
+    double pos_d = (elevation > 0.0) ? (pow(2.0*elevation / MATH_PI, 1.0/3.0) * pieces) : 0.0;
+    int pos = (pos_d >= 44.0) ? 44 : (pos_d > 0.0 ? (int)pos_d : 0);
     
     const double break_x =
         pow(((double) pos / (double) pieces), 3.0) * (MATH_PI * 0.5);

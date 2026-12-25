@@ -201,8 +201,11 @@ struct ImageChannelValues : public InlinedVector<Float, 4> {
 
     Float MaxValue() const {
         Float m = (*this)[0];
-        for (int i = 1; i < size(); ++i)
+        for (int i = 1; i < size(); ++i) {
+            if (std::isnan((*this)[i]))
+                return (*this)[i];
             m = std::max(m, (*this)[i]);
+        }
         return m;
     }
     Float Average() const {

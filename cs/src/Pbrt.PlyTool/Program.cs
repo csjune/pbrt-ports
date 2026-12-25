@@ -188,6 +188,8 @@ public static class Program
             usage("must specify output PLY filename.");
         if (imageFilename.Length == 0)
             usage("must specify image displacement map.");
+        if (!(edgeLength > 0 && !IsNaN(edgeLength) && !IsInf(edgeLength)))
+            usage("--edge-length must be positive");
 
         TriQuadMesh mesh = TriQuadMesh.ReadPLY(filename);
         ImageAndMetadata immeta = Image.Read(imageFilename);
@@ -203,7 +205,7 @@ public static class Program
         });
 
         if (!WritePLY(outFilename, outputMesh.triIndices.ToArray(), [], outputMesh.p.ToArray(),
-                      outputMesh.n.ToArray(), outputMesh.uv.ToArray(), []))
+                      outputMesh.n.ToArray(), outputMesh.uv.ToArray(), outputMesh.triFaceIndices.ToArray()))
             return 1;
 
         return 0;
@@ -231,6 +233,8 @@ public static class Program
 
         if (inPLY.Length == 0)
             usage("must specify source PLY filename.");
+        if (maxFaces <= 0)
+            usage("--maxfaces must be positive");
 
         if (outPLYBase.Length == 0)
             outPLYBase = RemoveExtension(inPLY);
@@ -257,25 +261,24 @@ public static class Program
             return 0;
         }
 
-        int nMeshes = (nFaces + maxFaces - 1) / maxFaces;
+        int nMeshes = (int)(((long)nFaces + maxFaces - 1) / maxFaces);
         Console.Error.Write($"{inPLY}: mesh has {nFaces} faces and will be split into {nMeshes} meshes.\n");
 
-        int nFacesPerMesh = nFaces / nMeshes; // more or less...
+        int baseFaces = nFaces / nMeshes;
+        int remFaces = nFaces % nMeshes;
         for (int i = 0; i < nMeshes; ++i)
         {
-            int firstFaceIndex = i * nFacesPerMesh;
-            int lastFaceIndex = (i + 1) * nFacesPerMesh;
-            if (i == nMeshes - 1)
-                lastFaceIndex = nFaces;
+            int firstFaceIndex = i * baseFaces + Math.Min(i, remFaces);
+            int lastFaceIndex = firstFaceIndex + baseFaces + (i < remFaces ? 1 : 0);
 
             Dictionary<int, int> vertexIndexRemap = [];
             List<int> indices = [];
             List<Point3f> p = [];
             List<Normal3f> n = [];
             List<Point2f> uv = [];
-            for (int vertexIndex = 3 * firstFaceIndex; vertexIndex < 3 * lastFaceIndex; ++vertexIndex)
+            for (long vertexIndex = (long)firstFaceIndex * 3; vertexIndex < (long)lastFaceIndex * 3; ++vertexIndex)
             {
-                int index = mesh.triIndices[vertexIndex];
+                int index = mesh.triIndices[(int)vertexIndex];
                 if (vertexIndexRemap.TryGetValue(index, out int remapped))
                     indices.Add(remapped);
                 else

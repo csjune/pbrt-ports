@@ -225,7 +225,7 @@ enum : i64 {
     SYS_UNLINKAT          = 35,
     SYS_FACCESSAT         = 48,
     SYS_CHDIR             = 49,
-    SYS_FCHMOD            = 53,
+    SYS_FCHMOD            = 52,
     SYS_OPENAT            = 56,
     SYS_CLOSE             = 57,
     SYS_GETDENTS64        = 61,
@@ -536,6 +536,13 @@ PBRT_INLINE u64 sys_clock_monotonic_ns(void) {
         sys_write(2, msg, sizeof(msg) - 1);
         sys_exit_group(1);
     }
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+PBRT_INLINE u64 sys_clock_realtime_ns(void) {
+    SysTimespec ts = {0, 0};
+    if (sys_call2(SYS_CLOCK_GETTIME, 0 /* CLOCK_REALTIME */, (i64)(uintptr_t)&ts) < 0)
+        return sys_clock_monotonic_ns();
     return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
 }
 

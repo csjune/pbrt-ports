@@ -1661,29 +1661,48 @@ fn bfsClassifyWorker(c: *BfsLevelCtx, cs: usize, ce: usize) void {
                 var e0: i32 = undefined;
                 var e1: i32 = undefined;
                 var e2: i32 = undefined;
+                var dmax: Float = undefined;
                 if (d01 > d12) {
                     if (d01 > d20) {
                         e0 = v0;
                         e1 = v1;
                         e2 = v2;
+                        dmax = d01;
                     } else {
                         e0 = v2;
                         e1 = v0;
                         e2 = v1;
+                        dmax = d20;
                     }
                 } else {
                     if (d12 > d20) {
                         e0 = v1;
                         e1 = v2;
                         e2 = v0;
+                        dmax = d12;
                     } else {
                         e0 = v2;
                         e1 = v0;
                         e2 = v1;
+                        dmax = d20;
                     }
                 }
-                c.splits[idx] = .{ .e0 = e0, .e1 = e1, .e2 = e2 };
-                ns += 1;
+                const pe0 = c.pts[@as(usize, @intCast(e0)) * 3 ..][0..3];
+                const pe1 = c.pts[@as(usize, @intCast(e1)) * 3 ..][0..3];
+                const pmid = [3]Float{
+                    0.5 * (pe0[0] + pe1[0]),
+                    0.5 * (pe0[1] + pe1[1]),
+                    0.5 * (pe0[2] + pe1[2]),
+                };
+                const da = c.dist_fn(pe0, &pmid, c.user_ctx);
+                const db = c.dist_fn(&pmid, pe1, c.user_ctx);
+                if (!(da < dmax and db < dmax)) {
+                    c.splits[idx] = .{ .e0 = -1, .e1 = 0, .e2 = 0 };
+                    nd += 1;
+                } else {
+                    c.splits[idx] = .{ .e0 = e0, .e1 = e1, .e2 = e2 };
+                    ns += 1;
+                }
             }
         }
         c.chunk_done[ch] = nd;
@@ -1988,26 +2007,45 @@ pub fn displace(
                     var e0: i32 = undefined;
                     var e1: i32 = undefined;
                     var e2: i32 = undefined;
+                    var dmax: Float = undefined;
                     if (d01 > d12) {
                         if (d01 > d20) {
                             e0 = v0;
                             e1 = v1;
                             e2 = v2;
+                            dmax = d01;
                         } else {
                             e0 = v2;
                             e1 = v0;
                             e2 = v1;
+                            dmax = d20;
                         }
                     } else {
                         if (d12 > d20) {
                             e0 = v1;
                             e1 = v2;
                             e2 = v0;
+                            dmax = d12;
                         } else {
                             e0 = v2;
                             e1 = v0;
                             e2 = v1;
+                            dmax = d20;
                         }
+                    }
+                    const pe0 = bm.p.items[@as(usize, @intCast(e0)) * 3 ..][0..3];
+                    const pe1 = bm.p.items[@as(usize, @intCast(e1)) * 3 ..][0..3];
+                    const pmid = [3]Float{
+                        0.5 * (pe0[0] + pe1[0]),
+                        0.5 * (pe0[1] + pe1[1]),
+                        0.5 * (pe0[2] + pe1[2]),
+                    };
+                    const da = dist_fn(pe0, &pmid, ctx);
+                    const db = dist_fn(&pmid, pe1, ctx);
+                    if (!(da < dmax and db < dmax)) {
+                        try bm.tris.appendSlice(allocator, &[_]i32{ v0, v1, v2 });
+                        if (has_fi) try bm.tfi.append(allocator, cur_fi.items[idx]);
+                        continue;
                     }
                     const res = try emap.findOrInsert(allocator, e0, e1, @intCast(bm.v_len));
                     const vmid = if (res.inserted) try bm.addMidpoint(e0, e1) else res.val;

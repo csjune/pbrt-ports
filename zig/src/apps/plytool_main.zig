@@ -255,6 +255,24 @@ const OutBuf = struct {
             self.pushI64(@intCast(ep));
         }
     }
+
+    fn pushFloatCompact(self: *OutBuf, v: Float) void {
+        if (Float == f64) {
+            if (std.math.isNan(v)) {
+                self.pushBytes("NaN");
+                return;
+            }
+            if (std.math.isInf(v)) {
+                self.pushBytes(if (v < 0.0) "-Inf" else "Inf");
+                return;
+            }
+            var tmp: [64]u8 = undefined;
+            const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch return;
+            self.pushBytes(s);
+        } else {
+            self.pushF32Compact(v);
+        }
+    }
 };
 
 const g_pow10_d: [23]f64 = .{
@@ -393,15 +411,15 @@ fn parseI32Strict(s: []const u8) ?i32 {
     return @intCast(v);
 }
 
-fn parseF32Strict(s: []const u8) ?f32 {
+fn parseFloatStrict(s: []const u8) ?Float {
     const trimmed = trimLeadingSpace(s);
     if (trimmed.len == 0) return null;
     if (std.mem.indexOfScalar(u8, trimmed, '_') != null) return null;
     const d = std.fmt.parseFloat(f64, trimmed) catch return null;
     if (!math.isfinite(d))
         return null;
-    const f: f32 = @floatCast(d);
-    if (!math.isfinitef(f))
+    const f: Float = @floatCast(d);
+    if (!math.cfIsfinite(f))
         return null;
     return f;
 }
@@ -554,11 +572,11 @@ fn cmdCat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) 
         ob.pushBytes("Vertex position ");
         ob.pushI64(@intCast(idx));
         ob.pushBytes(": [ ");
-        ob.pushF32Compact(@floatCast(mesh.p[3 * idx + 0]));
+        ob.pushFloatCompact(mesh.p[3 * idx + 0]);
         ob.pushBytes(", ");
-        ob.pushF32Compact(@floatCast(mesh.p[3 * idx + 1]));
+        ob.pushFloatCompact(mesh.p[3 * idx + 1]);
         ob.pushBytes(", ");
-        ob.pushF32Compact(@floatCast(mesh.p[3 * idx + 2]));
+        ob.pushFloatCompact(mesh.p[3 * idx + 2]);
         ob.pushBytes(" ]\n");
     }
     if (mesh.n) |narr| {
@@ -566,11 +584,11 @@ fn cmdCat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) 
             ob.pushBytes("Vertex normal ");
             ob.pushI64(@intCast(idx));
             ob.pushBytes(": [ ");
-            ob.pushF32Compact(@floatCast(narr[3 * idx + 0]));
+            ob.pushFloatCompact(narr[3 * idx + 0]);
             ob.pushBytes(", ");
-            ob.pushF32Compact(@floatCast(narr[3 * idx + 1]));
+            ob.pushFloatCompact(narr[3 * idx + 1]);
             ob.pushBytes(", ");
-            ob.pushF32Compact(@floatCast(narr[3 * idx + 2]));
+            ob.pushFloatCompact(narr[3 * idx + 2]);
             ob.pushBytes(" ]\n");
         }
     }
@@ -579,9 +597,9 @@ fn cmdCat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) 
             ob.pushBytes("Vertex uv ");
             ob.pushI64(@intCast(idx));
             ob.pushBytes(": [ ");
-            ob.pushF32Compact(@floatCast(uvarr[2 * idx + 0]));
+            ob.pushFloatCompact(uvarr[2 * idx + 0]);
             ob.pushBytes(", ");
-            ob.pushF32Compact(@floatCast(uvarr[2 * idx + 1]));
+            ob.pushFloatCompact(uvarr[2 * idx + 1]);
             ob.pushBytes(" ]\n");
         }
     }
@@ -661,12 +679,12 @@ fn cmdInfo(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
             }
         }
 
-        var bmin = [3]f32{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32) };
-        var bmax = [3]f32{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+        var bmin = [3]Float{ std.math.inf(Float), std.math.inf(Float), std.math.inf(Float) };
+        var bmax = [3]Float{ -std.math.inf(Float), -std.math.inf(Float), -std.math.inf(Float) };
         for (0..n_verts) |idx| {
-            const px: f32 = @floatCast(mesh.p[3 * idx + 0]);
-            const py: f32 = @floatCast(mesh.p[3 * idx + 1]);
-            const pz: f32 = @floatCast(mesh.p[3 * idx + 2]);
+            const px = mesh.p[3 * idx + 0];
+            const py = mesh.p[3 * idx + 1];
+            const pz = mesh.p[3 * idx + 2];
             if (px < bmin[0]) bmin[0] = px;
             if (py < bmin[1]) bmin[1] = py;
             if (pz < bmin[2]) bmin[2] = pz;
@@ -676,17 +694,17 @@ fn cmdInfo(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
         }
 
         ob.pushBytes("\tBounding box: [ [ ");
-        ob.pushF32Compact(bmin[0]);
+        ob.pushFloatCompact(bmin[0]);
         ob.pushBytes(", ");
-        ob.pushF32Compact(bmin[1]);
+        ob.pushFloatCompact(bmin[1]);
         ob.pushBytes(", ");
-        ob.pushF32Compact(bmin[2]);
+        ob.pushFloatCompact(bmin[2]);
         ob.pushBytes(" ] - [ ");
-        ob.pushF32Compact(bmax[0]);
+        ob.pushFloatCompact(bmax[0]);
         ob.pushBytes(", ");
-        ob.pushF32Compact(bmax[1]);
+        ob.pushFloatCompact(bmax[1]);
         ob.pushBytes(", ");
-        ob.pushF32Compact(bmax[2]);
+        ob.pushFloatCompact(bmax[2]);
         ob.pushBytes(" ] ]\n");
 
         _ = ob.flush();
@@ -701,8 +719,8 @@ fn cmdInfo(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
 
 const DispImgCtx = struct {
     img: *const codec.Image,
-    scale: f32,
-    uv_scale: f32,
+    scale: Float,
+    uv_scale: Float,
 };
 
 const DispParCtx = struct {
@@ -710,8 +728,8 @@ const DispParCtx = struct {
     n: []const Float,
     uv: []const Float,
     img: *const codec.Image,
-    scale: f32,
-    uv_scale: f32,
+    scale: Float,
+    uv_scale: Float,
 };
 
 fn dispEvalWorker(c: *const DispParCtx, start: usize, end: usize) void {
@@ -719,24 +737,32 @@ fn dispEvalWorker(c: *const DispParCtx, start: usize, end: usize) void {
     const w: i32 = img.width;
     const h: i32 = img.height;
     const nch: usize = @intCast(img.n_channels);
-    const inv_nch: f32 = 1.0 / @as(f32, @floatFromInt(img.n_channels));
+    const inv_nch: Float = 1.0 / @as(Float, @floatFromInt(img.n_channels));
     const pix = img.pixels_f32.?;
     const scale = c.scale;
     const uv_scale = c.uv_scale;
     const w_u: usize = @intCast(w);
 
     for (start..end) |idx| {
-        const su: f32 = uv_scale * @as(f32, @floatCast(c.uv[2 * idx + 0]));
-        const sv: f32 = 1.0 - uv_scale * @as(f32, @floatCast(c.uv[2 * idx + 1]));
+        const su: Float = uv_scale * c.uv[2 * idx + 0];
+        const sv: Float = 1.0 - uv_scale * c.uv[2 * idx + 1];
 
-        const x: f32 = su * @as(f32, @floatFromInt(w)) - 0.5;
-        const y: f32 = sv * @as(f32, @floatFromInt(h)) - 0.5;
-        const fx = math.floorf(x);
-        const fy = math.floorf(y);
-        const x0_i: i32 = @intFromFloat(fx);
-        const y0_i: i32 = @intFromFloat(fy);
+        const x: Float = su * @as(Float, @floatFromInt(w)) - 0.5;
+        const y: Float = sv * @as(Float, @floatFromInt(h)) - 0.5;
+        const fx = math.cfFloor(x);
+        const fy = math.cfFloor(y);
+        if (!math.cfIsfinite(fx) or !math.cfIsfinite(fy))
+            continue;
         const dx = x - fx;
         const dy = y - fy;
+        const x0_i: i32 = if (math.cfFabs(fx) < 1e9)
+            @intFromFloat(fx)
+        else
+            @intFromFloat(@rem(@as(f64, @floatCast(fx)), @as(f64, @floatFromInt(w))));
+        const y0_i: i32 = if (math.cfFabs(fy) < 1e9)
+            @intFromFloat(fy)
+        else
+            @intFromFloat(@rem(@as(f64, @floatCast(fy)), @as(f64, @floatFromInt(h))));
 
         const rx0: usize = @intCast(vecmath.modI32(x0_i, w));
         const rx1: usize = @intCast(vecmath.modI32(x0_i + 1, w));
@@ -753,11 +779,14 @@ fn dispEvalWorker(c: *const DispParCtx, start: usize, end: usize) void {
         const off01 = (ry1 * w_u + rx0) * nch;
         const off11 = (ry1 * w_u + rx1) * nch;
 
-        var acc: f32 = 0.0;
+        var acc: Float = 0.0;
         for (0..nch) |ch| {
-            acc += w00 * pix[off00 + ch] + w10 * pix[off10 + ch] + w01 * pix[off01 + ch] + w11 * pix[off11 + ch];
+            acc += w00 * @as(Float, @floatCast(pix[off00 + ch])) +
+                w10 * @as(Float, @floatCast(pix[off10 + ch])) +
+                w01 * @as(Float, @floatCast(pix[off01 + ch])) +
+                w11 * @as(Float, @floatCast(pix[off11 + ch]));
         }
-        const ds: Float = @floatCast(acc * inv_nch * scale);
+        const ds: Float = acc * inv_nch * scale;
         c.p[3 * idx + 0] += ds * c.n[3 * idx + 0];
         c.p[3 * idx + 1] += ds * c.n[3 * idx + 1];
         c.p[3 * idx + 2] += ds * c.n[3 * idx + 2];
@@ -785,22 +814,22 @@ fn dispEvalCb(p: []Float, n_opt: ?[]const Float, uv_opt: ?[]const Float, n_verts
     }
 }
 
-fn edgeDist3(p: []const Float, a: i32, b: i32) f32 {
+fn edgeDist3(p: []const Float, a: i32, b: i32) Float {
     const ia: usize = @intCast(a);
     const ib: usize = @intCast(b);
     const dx = p[3 * ia + 0] - p[3 * ib + 0];
     const dy = p[3 * ia + 1] - p[3 * ib + 1];
     const dz = p[3 * ia + 2] - p[3 * ib + 2];
-    return @floatCast(math.cfSqrt(dx * dx + dy * dy + dz * dz));
+    return math.cfSqrt(dx * dx + dy * dy + dz * dz);
 }
 
 fn cmdDisplace(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
     var fname: ?[]const u8 = null;
     var img_fn: ?[]const u8 = null;
     var out_fn: ?[]const u8 = null;
-    var scale: f32 = 1.0;
-    var uv_scale: f32 = 1.0;
-    var edge_len: f32 = 1.0;
+    var scale: Float = 1.0;
+    var uv_scale: Float = 1.0;
+    var edge_len: Float = 1.0;
     var max_levels: i32 = -1;
 
     var arg_idx: usize = 2;
@@ -811,7 +840,7 @@ fn cmdDisplace(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
             .empty_value => return usageErr("invalid value for option", null),
             .missing_value => return usageErr("missing value for option", null),
             .matched => {
-                scale = parseF32Strict(val) orelse return usageErr("invalid numeric parameter", null);
+                scale = parseFloatStrict(val) orelse return usageErr("invalid numeric parameter", null);
                 continue;
             },
             .no_match => {},
@@ -821,7 +850,7 @@ fn cmdDisplace(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
             .empty_value => return usageErr("invalid value for option", null),
             .missing_value => return usageErr("missing value for option", null),
             .matched => {
-                uv_scale = parseF32Strict(val) orelse return usageErr("invalid numeric parameter", null);
+                uv_scale = parseFloatStrict(val) orelse return usageErr("invalid numeric parameter", null);
                 continue;
             },
             .no_match => {},
@@ -831,8 +860,8 @@ fn cmdDisplace(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
             .empty_value => return usageErr("invalid value for option", null),
             .missing_value => return usageErr("missing value for option", null),
             .matched => {
-                edge_len = parseF32Strict(val) orelse return usageErr("invalid numeric parameter", null);
-                if (!(edge_len > 0.0 and math.isfinitef(edge_len)))
+                edge_len = parseFloatStrict(val) orelse return usageErr("invalid numeric parameter", null);
+                if (!(edge_len > 0.0 and math.cfIsfinite(edge_len)))
                     return usageErr("--edge-length must be positive", null);
                 continue;
             },
@@ -902,19 +931,22 @@ fn cmdDisplace(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
         return 1;
     }
 
-    var eff_edge_len: f32 = edge_len;
+    var eff_edge_len: Float = edge_len;
     if (max_levels == 0) {
-        eff_edge_len = std.math.inf(f32);
+        eff_edge_len = std.math.inf(Float);
     } else if (max_levels > 0 and max_levels < 32) {
-        var max_e: f32 = 0.0;
+        var max_e: Float = 0.0;
         const n_tris: usize = @intCast(mesh.n_tris);
         for (0..n_tris) |t| {
             const v0 = mesh.tri_indices[3 * t + 0];
             const v1 = mesh.tri_indices[3 * t + 1];
             const v2 = mesh.tri_indices[3 * t + 2];
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, v0, v1));
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, v1, v2));
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, v2, v0));
+            const d01 = edgeDist3(mesh.p, v0, v1);
+            const d12 = edgeDist3(mesh.p, v1, v2);
+            const d20 = edgeDist3(mesh.p, v2, v0);
+            if (d01 > max_e) max_e = d01;
+            if (d12 > max_e) max_e = d12;
+            if (d20 > max_e) max_e = d20;
         }
         const n_quads: usize = @intCast(mesh.n_quads);
         for (0..n_quads) |q| {
@@ -922,19 +954,24 @@ fn cmdDisplace(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
             const q1 = mesh.quad_indices[4 * q + 1];
             const q2 = mesh.quad_indices[4 * q + 2];
             const q3 = mesh.quad_indices[4 * q + 3];
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, q0, q1));
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, q1, q3));
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, q3, q2));
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, q2, q0));
-            max_e = types.f32Max(max_e, edgeDist3(mesh.p, q0, q3));
+            const e01 = edgeDist3(mesh.p, q0, q1);
+            const e13 = edgeDist3(mesh.p, q1, q3);
+            const e32 = edgeDist3(mesh.p, q3, q2);
+            const e20 = edgeDist3(mesh.p, q2, q0);
+            const e03 = edgeDist3(mesh.p, q0, q3);
+            if (e01 > max_e) max_e = e01;
+            if (e13 > max_e) max_e = e13;
+            if (e32 > max_e) max_e = e32;
+            if (e20 > max_e) max_e = e20;
+            if (e03 > max_e) max_e = e03;
         }
-        const floor_len = max_e * math.powf(0.5, 0.5 * @as(f32, @floatFromInt(max_levels)));
+        const floor_len = max_e * math.cfPow(0.5, 0.5 * @as(Float, @floatFromInt(max_levels)));
         if (floor_len > eff_edge_len)
             eff_edge_len = floor_len;
     }
 
     var dctx = DispImgCtx{ .img = &img, .scale = scale, .uv_scale = uv_scale };
-    var out_mesh = ply.displace(allocator, &mesh, null, @floatCast(eff_edge_len), dispEvalCb, @ptrCast(&dctx)) catch {
+    var out_mesh = ply.displace(allocator, &mesh, null, eff_edge_len, dispEvalCb, @ptrCast(&dctx)) catch {
         return 1;
     };
     defer out_mesh.deinit(allocator);
@@ -959,7 +996,7 @@ fn stripExtension(path: []const u8) []const u8 {
             cut = idx;
             break;
         }
-        if (path[idx] == '/')
+        if (path[idx] == '/' or path[idx] == '\\')
             break;
     }
     return path[0..cut];
@@ -1266,7 +1303,8 @@ fn cmdSplit(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
     const n_meshes: i32 = @intCast(@divTrunc(@as(i64, n_faces) + @as(i64, max_faces) - 1, @as(i64, max_faces)));
     writeStderrFmt(allocator, "{s}: mesh has {d} faces and will be split into {d} meshes.\n", .{ in_path, n_faces, n_meshes });
 
-    const nfpm: i32 = @divTrunc(n_faces, n_meshes);
+    const base_f: i32 = @divTrunc(n_faces, n_meshes);
+    const rem_f: i32 = @rem(n_faces, n_meshes);
     const tri_ids: []i32 = if (n_tris > 0) (allocator.alloc(i32, n_tris) catch {
         fs.writeStderr("plytool: out of memory\n");
         return 1;
@@ -1282,8 +1320,8 @@ fn cmdSplit(allocator: std.mem.Allocator, args: []const [:0]const u8) u8 {
     const n_meshes_u: usize = @intCast(n_meshes);
     for (0..n_meshes_u) |mi_u| {
         const mi: i32 = @intCast(mi_u);
-        const first_f = mi * nfpm;
-        const last_f = if (mi + 1 == n_meshes) n_faces else (mi + 1) * nfpm;
+        const first_f = mi * base_f + @min(mi, rem_f);
+        const last_f = first_f + base_f + @as(i32, if (mi < rem_f) 1 else 0);
         var nt: usize = 0;
         var nq: usize = 0;
         var f = first_f;

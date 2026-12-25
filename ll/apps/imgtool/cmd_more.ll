@@ -839,7 +839,9 @@ find_sl:
 chk_sl:
   %cp = getelementptr i8, ptr %outfile, i64 %i
   %ch = load i8, ptr %cp, align 1
-  %issl = icmp eq i8 %ch, 47 ; '/'
+  %issl0 = icmp eq i8 %ch, 47 ; '/'
+  %issl1 = icmp eq i8 %ch, 92 ; '\'
+  %issl = or i1 %issl0, %issl1
   %last_sl1 = select i1 %issl, i64 %i, i64 %last_sl
   %i1 = add i64 %i, 1
   br label %find_sl

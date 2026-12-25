@@ -823,7 +823,8 @@ int main(int argc, char **argv) {
     for (int k = 0; k < res; ++k)
         scale[k] = (float)smoothstep(smoothstep(k / double(res - 1)));
 
-    size_t bufsize = 3 * 3 * res * res * res;
+    size_t res_s = static_cast<size_t>(res);
+    size_t bufsize = size_t(9) * res_s * res_s * res_s;
     float *out = new float[bufsize];
 
     for (int l = 0; l < 3; ++l) {
@@ -849,7 +850,7 @@ int main(int argc, char **argv) {
                     double c0 = 360.0, c1 = 1.0 / (830.0 - 360.0);
                     double A = coeffs[0], B = coeffs[1], C = coeffs[2];
 
-                    int idx = ((l * res + k) * res + j) * res + i;
+                    size_t idx = ((size_t(l) * res_s + size_t(k)) * res_s + j) * res_s + size_t(i);
 
                     out[3 * idx + 0] = float(A * (sqr(c1)));
                     out[3 * idx + 1] = float(std::fma(B, c1, -((2 * A) * c0) * sqr(c1)));
@@ -871,7 +872,7 @@ int main(int argc, char **argv) {
                     double c0 = 360.0, c1 = 1.0 / (830.0 - 360.0);
                     double A = coeffs[0], B = coeffs[1], C = coeffs[2];
 
-                    int idx = ((l * res + k) * res + j) * res + i;
+                    size_t idx = ((size_t(l) * res_s + size_t(k)) * res_s + j) * res_s + size_t(i);
 
                     out[3 * idx + 0] = float(A * (sqr(c1)));
                     out[3 * idx + 1] = float(std::fma(B, c1, -((2 * A) * c0) * sqr(c1)));

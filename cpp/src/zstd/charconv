@@ -208,10 +208,15 @@ inline from_chars_result from_chars(const char *first, const char *last, double 
     memcpy(buf, first, len);
     buf[len] = '\0';
     const char *ep = nullptr;
+    int saved_errno = errno;
+    errno = 0;
     double v = c_strtod(buf, &ep);
+    int err = errno;
+    errno = saved_errno;
     ptrdiff_t used = ep - buf;
     if (buf != stack_buf) ::free(buf);
     if (used == 0) return {first, errc::invalid_argument};
+    if (err == ERANGE) return {first + used, errc::result_out_of_range};
     value = v;
     return {first + used, errc{}};
 }
@@ -251,10 +256,15 @@ inline from_chars_result from_chars(const char *first, const char *last, float &
     memcpy(buf, first, len);
     buf[len] = '\0';
     const char *ep = nullptr;
+    int saved_errno = errno;
+    errno = 0;
     float v = c_strtof(buf, &ep);
+    int err = errno;
+    errno = saved_errno;
     ptrdiff_t used = ep - buf;
     if (buf != stack_buf) ::free(buf);
     if (used == 0) return {first, errc::invalid_argument};
+    if (err == ERANGE) return {first + used, errc::result_out_of_range};
     value = v;
     return {first + used, errc{}};
 }

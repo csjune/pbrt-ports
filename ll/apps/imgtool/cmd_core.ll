@@ -123,6 +123,7 @@ declare i32 @lml_flip_compute(ptr, ptr, i32, i32, float, ptr, ptr)
 @s_m_sp = private unnamed_addr constant [3 x i8] c"m \00", align 1
 @s_s_tot = private unnamed_addr constant [10 x i8] c"s (total \00", align 1
 @s_s_end = private unnamed_addr constant [4 x i8] c"s)\0A\00", align 1
+@s_s_raw_end = private unnamed_addr constant [3 x i8] c"s\0A\00", align 1
 
 @s_f_outfile = private unnamed_addr constant [8 x i8] c"outfile\00", align 1
 @s_f_ref = private unnamed_addr constant [10 x i8] c"reference\00", align 1
@@ -530,7 +531,7 @@ emit_rt_hms:
 emit_rt_raw:
   %rr0 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_rt_pfx)
   call void @imgtool_fmt_f64_general(ptr %buf, double %rttd, i32 6)
-  %rr1 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_s_end)
+  %rr1 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_s_raw_end)
   br label %chk_spp
 
 chk_spp:
@@ -1240,10 +1241,15 @@ cl_loop:
   %pb = getelementptr float, ptr %rpix, i64 %ci
   %fa = load float, ptr %pa, align 4
   %fb = load float, ptr %pb, align 4
-  %fca0 = call float @llvm.maxnum.f32(float %fa, float 0.0)
-  %fca = call float @llvm.minnum.f32(float %fca0, float 1.0)
-  %fcb0 = call float @llvm.maxnum.f32(float %fb, float 0.0)
-  %fcb = call float @llvm.minnum.f32(float %fcb0, float 1.0)
+  ; Preserve NaN (do not use llvm.maxnum/minnum which silently turn NaN into 0.0)
+  %fa_lt0 = fcmp olt float %fa, 0.0
+  %fca0 = select i1 %fa_lt0, float 0.0, float %fa
+  %fa_gt1 = fcmp ogt float %fca0, 1.0
+  %fca = select i1 %fa_gt1, float 1.0, float %fca0
+  %fb_lt0 = fcmp olt float %fb, 0.0
+  %fcb0 = select i1 %fb_lt0, float 0.0, float %fb
+  %fb_gt1 = fcmp ogt float %fcb0, 1.0
+  %fcb = select i1 %fb_gt1, float 1.0, float %fcb0
   store float %fca, ptr %pa, align 4
   store float %fcb, ptr %pb, align 4
   %ci1 = add i64 %ci, 1
@@ -1304,7 +1310,7 @@ print_diff:
   %adelta = call float @llvm.fabs.f32(float %delta)
   %tol = load float, ptr %difftol, align 4
   %has_tol = fcmp ogt float %tol, 0.0
-  %within = fcmp ole float %adelta, %tol
+  %within = fcmp ole float %err_val, %tol
   %pass_tol = and i1 %has_tol, %within
 
   call void @lml_buf_init(ptr %buf)
@@ -1886,7 +1892,7 @@ ds_avg:
   br i1 %dam, label %ds_avg, label %ds_chk
 ds_chk:
   %da_m = fdiv float %das1, %chf_ds
-  %is_sp = fcmp oge float %da_m, %dl
+  %is_sp = fcmp uge float %da_m, %dl
   br i1 %is_sp, label %ds_collect, label %ds_xn
 ds_collect:
   %dsc_inc = add i32 %dsc_x, 1
@@ -2346,6 +2352,12 @@ ap_h16_ok:
 
 write_out:
   store i32 %out_cs, ptr %pcs, align 4
+  %p_hrt = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 9
+  store i32 0, ptr %p_hrt, align 4
+  %p_hspp = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 11
+  store i32 0, ptr %p_hspp, align 4
+  %p_hmse = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 13
+  store i32 0, ptr %p_hmse, align 4
   %wok = call i32 @imgtool_write_image_exr_meta(ptr %outf, ptr %img, ptr %meta)
   call void @lml_img_free(ptr %img)
   %wgood = icmp ne i32 %wok, 0

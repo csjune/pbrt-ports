@@ -370,7 +370,10 @@ def main() -> int:
 
     need_pbrt_lib = any(spec['use_pbrt_lib'] for spec in selected.values())
 
-    arch_flags = ['-march=native'] if args.native else list(cfg['arch_flags'])
+    if args.native:
+        arch_flags = ['-mcpu=native', '-mno-outline-atomics'] if 'arm64' in args.target else ['-march=native']
+    else:
+        arch_flags = list(cfg['arch_flags'])
     lto_flags = [] if args.lto == 'none' else [f'-flto={args.lto}']
     defs = [
         '-DCPP_ZERO_CRT',

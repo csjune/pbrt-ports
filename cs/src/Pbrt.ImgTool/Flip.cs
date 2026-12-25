@@ -1200,7 +1200,11 @@ public static class Flip
     private static unsafe void ComputeFLIPErrorFast(ReadOnlySpan<float> testRGB, ReadOnlySpan<float> referenceRGB,
                                                     Span<float> flipError, int w, int h, float ppd)
     {
-        int nPix = w * h;
+        long nPixL = (long)w * h;
+        if (w <= 0 || h <= 0 || nPixL > int.MaxValue ||
+            testRGB.Length < nPixL * 3 || referenceRGB.Length < nPixL * 3 || flipError.Length < nPixL)
+            throw new ArgumentException("Invalid image dimensions or undersized FLIP buffers.");
+        int nPix = (int)nPixL;
 
         // Planar buffers (10 planes total, reused across stages)
         float[] refY = GC.AllocateUninitializedArray<float>(nPix);
@@ -1393,12 +1397,14 @@ public static class Flip
                             Avx.Store(hyabBuf, Avx.Add(dL, dAB));
                             for (int k = 0; k < 8; ++k)
                             {
-                                float err = hyabBuf[k] > 0.0f ? MathF.Pow(hyabBuf[k], gqc) : 0.0f;
-                                if (err < pccmax)
-                                    err *= scaleLow;
+                                float hy = hyabBuf[k];
+                                float err = float.IsNaN(hy) ? float.NaN : (hy > 0.0f ? MathF.Pow(hy, gqc) : 0.0f);
+                                if (float.IsNaN(err))
+                                    pCD[idx + k] = err;
+                                else if (err < pccmax)
+                                    pCD[idx + k] = err * scaleLow;
                                 else
-                                    err = gpt + (err - pccmax) * scaleHigh;
-                                pCD[idx + k] = err;
+                                    pCD[idx + k] = gpt + (err - pccmax) * scaleHigh;
                             }
                         }
                     }
@@ -1409,12 +1415,13 @@ public static class Flip
                         YCxCzToHuntLabScalar(pTY[idx], pTCx[idx], pTCz[idx], out float tL, out float ta, out float tb);
                         float da = ra - ta, db = rb - tb;
                         float hyab = MathF.Abs(rL - tL) + MathF.Sqrt(da * da + db * db);
-                        float err = hyab > 0.0f ? MathF.Pow(hyab, gqc) : 0.0f;
-                        if (err < pccmax)
-                            err *= scaleLow;
+                        float err = float.IsNaN(hyab) ? float.NaN : (hyab > 0.0f ? MathF.Pow(hyab, gqc) : 0.0f);
+                        if (float.IsNaN(err))
+                            pCD[idx] = err;
+                        else if (err < pccmax)
+                            pCD[idx] = err * scaleLow;
                         else
-                            err = gpt + (err - pccmax) * scaleHigh;
-                        pCD[idx] = err;
+                            pCD[idx] = gpt + (err - pccmax) * scaleHigh;
                     }
                 }
             }
@@ -1504,7 +1511,9 @@ public static class Flip
                             // gqf == 0.5f -> pow(x, 0.5f) == sqrt(x)
                             float fdiff = MathF.Sqrt(invSqrt2 * (edgeDiff < pointDiff ? pointDiff : edgeDiff));
                             float cdiff = pCD[idx];
-                            dst[idx] = cdiff <= 0.0f ? 0.0f : (fdiff == 0.0f ? cdiff : MathF.Pow(cdiff, 1.0f - fdiff));
+                            dst[idx] = (float.IsNaN(cdiff) || float.IsNaN(fdiff))
+                                ? float.NaN
+                                : (cdiff <= 0.0f ? (fdiff == 1.0f ? 1.0f : 0.0f) : (fdiff == 0.0f ? cdiff : MathF.Pow(cdiff, 1.0f - fdiff)));
                         }
                     }
                 }

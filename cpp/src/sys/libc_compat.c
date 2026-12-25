@@ -114,17 +114,41 @@ char *setlocale(int category, const char *locale) {
 
 struct CppFile {
     i32      fd;
-    u8       flags; // 1=read, 2=write, 4=eof, 8=err, 16=owned, 32=linebuf, 64=unbuf, 128=static
+    u8       flags;    // 1=read, 2=write, 4=eof, 8=err, 16=owned, 32=linebuf, 64=unbuf, 128=static
     bool     has_unget;
     u8       unget_ch;
-    u8       _pad;
+    u8       buf_mode; // 0=idle, 1=read, 2=write
     u8      *buf;
     usize    buf_cap;
     usize    buf_pos;
     usize    buf_len;
     i64      pos; // tracked logical position for seekable files
     SysMutex lock;
+    CppFile *next_open;
+    CppFile *prev_open;
 };
+
+static SysMutex g_open_files_lock = {0};
+static CppFile *g_open_files_head = nullptr;
+
+static void open_files_add(CppFile *f) {
+    sys_mutex_lock(&g_open_files_lock);
+    f->prev_open = nullptr;
+    f->next_open = g_open_files_head;
+    if (g_open_files_head) g_open_files_head->prev_open = f;
+    g_open_files_head = f;
+    sys_mutex_unlock(&g_open_files_lock);
+}
+
+static void open_files_remove(CppFile *f) {
+    sys_mutex_lock(&g_open_files_lock);
+    if (f->prev_open) f->prev_open->next_open = f->next_open;
+    else if (g_open_files_head == f) g_open_files_head = f->next_open;
+    if (f->next_open) f->next_open->prev_open = f->prev_open;
+    f->prev_open = nullptr;
+    f->next_open = nullptr;
+    sys_mutex_unlock(&g_open_files_lock);
+}
 
 static CppFile g_stdin  = { .fd = 0, .flags = 1 | 64 | 128 };
 static CppFile g_stdout = { .fd = 1, .flags = 2 | 32 | 128 };
@@ -156,13 +180,25 @@ static i32 cpp_open_flags_mode(const char *mode, u8 *out_flags) {
 #endif
 
 static bool file_flush_unlocked(CppFile *f) {
-    if (!f || !(f->flags & 2) || !f->buf || f->buf_pos == 0)
+    if (!f || f->buf_mode != 2 || !(f->flags & 2) || !f->buf || f->buf_pos == 0)
         return true;
     bool ok = sys_write_all(f->fd, f->buf, f->buf_pos);
     if (!ok) f->flags |= 8;
     f->pos += (i64)f->buf_pos;
     f->buf_pos = 0;
+    f->buf_mode = 0;
     return ok;
+}
+
+static void file_drop_read_buf_unlocked(CppFile *f) {
+    if (!f || f->buf_mode != 1) return;
+    i64 unread = (f->buf_len > f->buf_pos) ? (i64)(f->buf_len - f->buf_pos) : 0;
+    if (f->has_unget) ++unread;
+    if (unread > 0) (void)sys_lseek(f->fd, -unread, CPP_SEEK_CUR);
+    f->buf_pos = 0;
+    f->buf_len = 0;
+    f->has_unget = false;
+    f->buf_mode = 0;
 }
 
 CppFile *fopen(const char *path, const char *mode) {
@@ -192,11 +228,13 @@ CppFile *fopen(const char *path, const char *mode) {
     f->buf = (u8 *)sys_alloc(f->buf_cap);
     if (!f->buf) f->buf_cap = 0;
     sys_mutex_init(&f->lock);
+    if (mf & 2) open_files_add(f);
     return f;
 }
 
 int fclose(CppFile *f) {
     if (!f) return CPP_EOF;
+    if ((f->flags & 2) && !(f->flags & 128)) open_files_remove(f);
     sys_mutex_lock(&f->lock);
     bool ok = file_flush_unlocked(f);
     i32 rc = 0;
@@ -212,7 +250,15 @@ int fflush(CppFile *f) {
     if (!f) {
         int r1 = fflush(stdout);
         int r2 = fflush(stderr);
-        return (r1 == 0 && r2 == 0) ? 0 : CPP_EOF;
+        bool all_ok = (r1 == 0 && r2 == 0);
+        sys_mutex_lock(&g_open_files_lock);
+        for (CppFile *cur = g_open_files_head; cur; cur = cur->next_open) {
+            sys_mutex_lock(&cur->lock);
+            if (!file_flush_unlocked(cur)) all_ok = false;
+            sys_mutex_unlock(&cur->lock);
+        }
+        sys_mutex_unlock(&g_open_files_lock);
+        return all_ok ? 0 : CPP_EOF;
     }
     sys_mutex_lock(&f->lock);
     bool ok = file_flush_unlocked(f);
@@ -227,13 +273,14 @@ usize fread(void *ptr, usize size, usize nmemb, CppFile *f) {
     u8 *dst = (u8 *)ptr;
     usize got = 0;
     sys_mutex_lock(&f->lock);
+    if (f->buf_mode == 2) (void)file_flush_unlocked(f);
     if (f->has_unget && want > 0) {
         dst[got++] = f->unget_ch;
         f->has_unget = false;
         f->pos += 1;
     }
     while (got < want) {
-        if (f->buf && f->buf_pos < f->buf_len) {
+        if (f->buf && f->buf_mode == 1 && f->buf_pos < f->buf_len) {
             usize avail = f->buf_len - f->buf_pos;
             usize take = (want - got < avail) ? (want - got) : avail;
             memcpy(dst + got, f->buf + f->buf_pos, take);
@@ -243,6 +290,9 @@ usize fread(void *ptr, usize size, usize nmemb, CppFile *f) {
             continue;
         }
         if ((want - got) >= 4096u || !f->buf || f->buf_cap == 0 || (f->flags & 64)) {
+            f->buf_pos = 0;
+            f->buf_len = 0;
+            f->buf_mode = 0;
             isize r = sys_read(f->fd, dst + got, want - got);
             if (r == -EINTR) continue;
             if (r < 0) { f->flags |= 8; break; }
@@ -252,10 +302,11 @@ usize fread(void *ptr, usize size, usize nmemb, CppFile *f) {
         } else {
             f->buf_pos = 0;
             f->buf_len = 0;
+            f->buf_mode = 1;
             isize r = sys_read(f->fd, f->buf, f->buf_cap);
             if (r == -EINTR) continue;
-            if (r < 0) { f->flags |= 8; break; }
-            if (r == 0) { f->flags |= 4; break; }
+            if (r < 0) { f->flags |= 8; f->buf_mode = 0; break; }
+            if (r == 0) { f->flags |= 4; f->buf_mode = 0; break; }
             f->buf_len = (usize)r;
         }
     }
@@ -269,6 +320,7 @@ usize fwrite(const void *ptr, usize size, usize nmemb, CppFile *f) {
     if (__builtin_mul_overflow(size, nmemb, &want)) return 0;
     const u8 *src = (const u8 *)ptr;
     sys_mutex_lock(&f->lock);
+    if (f->buf_mode == 1) file_drop_read_buf_unlocked(f);
     bool ok = true;
     if (!f->buf || f->buf_cap == 0 || (f->flags & 64)) {
         ok = sys_write_all(f->fd, src, want);
@@ -284,6 +336,7 @@ usize fwrite(const void *ptr, usize size, usize nmemb, CppFile *f) {
             if (f->buf_pos + want > f->buf_cap)
                 ok = file_flush_unlocked(f);
             if (ok) {
+                f->buf_mode = 2;
                 memcpy(f->buf + f->buf_pos, src, want);
                 f->buf_pos += want;
                 if (memchr(src, '\n', want) != nullptr)
@@ -299,6 +352,7 @@ usize fwrite(const void *ptr, usize size, usize nmemb, CppFile *f) {
             if (f->buf_pos + want > f->buf_cap)
                 ok = file_flush_unlocked(f);
             if (ok) {
+                f->buf_mode = 2;
                 memcpy(f->buf + f->buf_pos, src, want);
                 f->buf_pos += want;
             }
@@ -372,7 +426,7 @@ int fseeko(CppFile *f, i64 offset, int whence) {
     if (!file_flush_unlocked(f)) { sys_mutex_unlock(&f->lock); return -1; }
     i64 target = offset;
     if (whence == CPP_SEEK_CUR) {
-        i64 buffered = (f->buf_len > f->buf_pos) ? (i64)(f->buf_len - f->buf_pos) : 0;
+        i64 buffered = (f->buf_mode == 1 && f->buf_len > f->buf_pos) ? (i64)(f->buf_len - f->buf_pos) : 0;
         target = offset - buffered - (f->has_unget ? 1 : 0);
     }
     i64 np = sys_lseek(f->fd, target, whence);
@@ -385,6 +439,7 @@ int fseeko(CppFile *f, i64 offset, int whence) {
     }
     f->buf_pos = 0;
     f->buf_len = 0;
+    f->buf_mode = 0;
     f->has_unget = false;
     f->flags &= (u8)~4u;
     f->pos = np;
@@ -396,7 +451,7 @@ int fseek(CppFile *f, long offset, int whence) { return fseeko(f, (i64)offset, w
 i64 ftello(CppFile *f) {
     if (!f) return -1;
     sys_mutex_lock(&f->lock);
-    i64 p = f->pos + (i64)((f->flags & 2) ? f->buf_pos : 0);
+    i64 p = f->pos + (i64)(f->buf_mode == 2 ? f->buf_pos : 0);
     sys_mutex_unlock(&f->lock);
     return p;
 }
@@ -698,10 +753,160 @@ int sscanf(const char *str, const char *fmt, ...) {
     return r;
 }
 
-int vfscanf(CppFile *f, const char *fmt, va_list ap) {
-    char line[4096];
-    if (!fgets(line, sizeof(line), f)) return CPP_EOF;
-    return vsscanf(line, fmt, ap);
+int vfscanf(CppFile *file, const char *fmt, va_list ap) {
+    if (!file || !fmt) return CPP_EOF;
+    const char *f = fmt;
+    int assigned = 0;
+    int consumed = 0;
+    bool hit_eof = false;
+    while (*f) {
+        if (isspace((unsigned char)*f)) {
+            int c;
+            while ((c = fgetc(file)) != CPP_EOF && isspace(c)) ++consumed;
+            if (c != CPP_EOF) (void)ungetc(c, file);
+            else hit_eof = true;
+            while (isspace((unsigned char)*f)) ++f;
+            continue;
+        }
+        if (*f != '%') {
+            int c = fgetc(file);
+            if (c == CPP_EOF) { hit_eof = true; break; }
+            if (c != (unsigned char)*f) { (void)ungetc(c, file); break; }
+            ++consumed;
+            ++f;
+            continue;
+        }
+        ++f;
+        if (*f == '%') {
+            int c = fgetc(file);
+            if (c == CPP_EOF) { hit_eof = true; break; }
+            if (c != '%') { (void)ungetc(c, file); break; }
+            ++consumed;
+            ++f;
+            continue;
+        }
+        bool suppress = false;
+        if (*f == '*') { suppress = true; ++f; }
+        int width = 0;
+        while (isdigit((unsigned char)*f)) { width = width * 10 + (*f - '0'); ++f; }
+        int lmod = 0;
+        while (*f == 'l') { ++lmod; ++f; }
+        if (*f == 'h') { while (*f == 'h') ++f; }
+        char conv = *f++;
+        if (conv == 'n') {
+            if (!suppress) *va_arg(ap, int *) = consumed;
+            continue;
+        }
+        if (conv != 'c') {
+            int c;
+            while ((c = fgetc(file)) != CPP_EOF && isspace(c)) ++consumed;
+            if (c == CPP_EOF) { hit_eof = true; break; }
+            (void)ungetc(c, file);
+        }
+        if (conv == 'c') {
+            int cnt = width > 0 ? width : 1;
+            char *dst = suppress ? nullptr : va_arg(ap, char *);
+            int i = 0;
+            for (; i < cnt; ++i) {
+                int c = fgetc(file);
+                if (c == CPP_EOF) { hit_eof = true; break; }
+                if (dst) dst[i] = (char)c;
+                ++consumed;
+            }
+            if (i < cnt) break;
+            if (!suppress) ++assigned;
+        } else if (conv == 's') {
+            char *dst = suppress ? nullptr : va_arg(ap, char *);
+            int i = 0;
+            for (;;) {
+                if (width > 0 && i >= width) break;
+                int c = fgetc(file);
+                if (c == CPP_EOF) { hit_eof = true; break; }
+                if (isspace(c)) { (void)ungetc(c, file); break; }
+                if (dst) dst[i] = (char)c;
+                ++i; ++consumed;
+            }
+            if (i == 0) break;
+            if (dst) dst[i] = '\0';
+            if (!suppress) ++assigned;
+        } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X') {
+            char tmp[128];
+            int i = 0;
+            int lim = (width > 0 && width < 127) ? width : 127;
+            while (i < lim) {
+                int c = fgetc(file);
+                if (c == CPP_EOF) { hit_eof = true; break; }
+                bool ok = false;
+                if (i == 0 && (c == '+' || c == '-')) ok = true;
+                else if (c >= '0' && c <= '9') ok = true;
+                else if ((conv == 'x' || conv == 'X' || conv == 'i') &&
+                         ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+                          ((c == 'x' || c == 'X') && i <= 2))) ok = true;
+                if (!ok) { (void)ungetc(c, file); break; }
+                tmp[i++] = (char)c;
+            }
+            tmp[i] = '\0';
+            const char *ep = nullptr;
+            int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'i' ? 0 : 10);
+            if (conv == 'u' || conv == 'x' || conv == 'X') {
+                u64 v = c_strtoull(tmp, &ep, base);
+                if (ep == tmp) break;
+                consumed += (int)(ep - tmp);
+                if (!suppress) {
+                    if (lmod >= 2) *va_arg(ap, unsigned long long *) = v;
+                    else if (lmod == 1) *va_arg(ap, unsigned long *) = (unsigned long)v;
+                    else *va_arg(ap, unsigned int *) = (unsigned int)v;
+                    ++assigned;
+                }
+            } else {
+                i64 v = c_strtoll(tmp, &ep, base);
+                if (ep == tmp) break;
+                consumed += (int)(ep - tmp);
+                if (!suppress) {
+                    if (lmod >= 2) *va_arg(ap, long long *) = v;
+                    else if (lmod == 1) *va_arg(ap, long *) = (long)v;
+                    else *va_arg(ap, int *) = (int)v;
+                    ++assigned;
+                }
+            }
+        } else if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' || conv == 'G') {
+            char tmp[128];
+            int i = 0;
+            int lim = (width > 0 && width < 127) ? width : 127;
+            bool seen_dot = false, seen_exp = false;
+            while (i < lim) {
+                int c = fgetc(file);
+                if (c == CPP_EOF) { hit_eof = true; break; }
+                bool ok = false;
+                if (c >= '0' && c <= '9') ok = true;
+                else if (i == 0 && (c == '+' || c == '-')) ok = true;
+                else if (c == '.' && !seen_dot && !seen_exp) { seen_dot = true; ok = true; }
+                else if ((c == 'e' || c == 'E') && !seen_exp && i > 0) { seen_exp = true; ok = true; }
+                else if ((c == '+' || c == '-') && i > 0 && (tmp[i - 1] == 'e' || tmp[i - 1] == 'E')) ok = true;
+                else if (i < 8 && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+                    // allow inf/infinity/nan prefixes only when no digit seen yet
+                    bool any_dig = false;
+                    for (int k = 0; k < i; ++k) if (tmp[k] >= '0' && tmp[k] <= '9') any_dig = true;
+                    if (!any_dig) ok = true;
+                }
+                if (!ok) { (void)ungetc(c, file); break; }
+                tmp[i++] = (char)c;
+            }
+            tmp[i] = '\0';
+            const char *ep = nullptr;
+            f64 v = c_strtod(tmp, &ep);
+            if (ep == tmp) break;
+            consumed += (int)(ep - tmp);
+            if (!suppress) {
+                if (lmod >= 1) *va_arg(ap, double *) = v;
+                else *va_arg(ap, float *) = (float)v;
+                ++assigned;
+            }
+        } else {
+            break;
+        }
+    }
+    return (assigned == 0 && hit_eof) ? CPP_EOF : assigned;
 }
 
 int fscanf(CppFile *f, const char *fmt, ...) {
@@ -800,10 +1005,11 @@ int remove(const char *path) {
     return sys_rmdir(path) == 0 ? 0 : -1;
 }
 
+#if !defined(__APPLE__)
 int rename(const char *oldpath, const char *newpath) {
 #if defined(__linux__)
-    i64 r = sys_call4(SYS_RENAMEAT2, AT_FDCWD, (i64)(uintptr_t)oldpath,
-                      AT_FDCWD, (i64)(uintptr_t)newpath);
+    i64 r = sys_call5(SYS_RENAMEAT2, AT_FDCWD, (i64)(uintptr_t)oldpath,
+                      AT_FDCWD, (i64)(uintptr_t)newpath, 0);
     return r == 0 ? 0 : -1;
 #else
     return sys_rename(oldpath, newpath) == 0 ? 0 : -1;
@@ -848,11 +1054,19 @@ char *getcwd(char *buf, usize size) {
     if (!buf || size == 0) return nullptr;
     return sys_getcwd(buf, size) > 0 ? buf : nullptr;
 }
+#endif
+
 char *realpath(const char *path, char *resolved) {
     if (!path) return nullptr;
     char *out = resolved ? resolved : (char *)sys_alloc(4096);
     if (!out) return nullptr;
-    if (path[0] == '/') {
+    bool is_abs = (path[0] == '/');
+#if defined(_WIN32)
+    if ((path[0] == '\\' && path[1] == '\\') ||
+        (isalpha((unsigned char)path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')))
+        is_abs = true;
+#endif
+    if (is_abs) {
         strncpy(out, path, 4095);
         out[4095] = '\0';
         return out;
@@ -866,19 +1080,25 @@ char *realpath(const char *path, char *resolved) {
     return out;
 }
 
+#if !defined(__APPLE__)
 long sysconf(int name) {
     (void)name;
     return (long)sys_num_cpus();
 }
+#endif
 
 int nanosleep_cpp(const void *req, void *rem) {
 #if defined(__linux__)
     return (int)sys_call2(SYS_NANOSLEEP, (i64)(uintptr_t)req, (i64)(uintptr_t)rem);
 #else
-    const i64 *ts = (const i64 *)req;
+    typedef struct { i64 tv_sec; long tv_nsec; } CppTimespec;
+    const CppTimespec *ts = (const CppTimespec *)req;
     (void)rem;
-    if (ts && (ts[0] > 0 || ts[1] > 0))
-        sys_sleep_ns((u64)ts[0] * 1000000000ull + (u64)ts[1]);
+    if (ts && (ts->tv_sec > 0 || ts->tv_nsec > 0)) {
+        u64 sec = ts->tv_sec > 0 ? (u64)ts->tv_sec : 0ull;
+        u64 nsec = ts->tv_nsec > 0 ? (u64)ts->tv_nsec : 0ull;
+        sys_sleep_ns(sec * 1000000000ull + nsec);
+    }
     return 0;
 #endif
 }
@@ -973,9 +1193,23 @@ f64 cosh(f64 x)           { return c_cosh(x); }
 f32 coshf(f32 x)          { return c_coshf(x); }
 f64 tanh(f64 x)           { return c_tanh(x); }
 f32 tanhf(f32 x)          { return c_tanhf(x); }
-f64 asinh(f64 x)          { return c_log(x + __builtin_sqrt(x * x + 1.0)); }
+f64 asinh(f64 x) {
+    if (c_isnan(x) || x == 0.0) return x;
+    f64 ax = x < 0.0 ? -x : x;
+    f64 r;
+    if (ax > 0x1p28) r = c_log(ax) + 0.693147180559945309417232121458176568;
+    else if (ax < 0x1p-28) r = ax;
+    else r = c_log1p(ax + (ax * ax) / (1.0 + __builtin_sqrt(ax * ax + 1.0)));
+    return x < 0.0 ? -r : r;
+}
 f32 asinhf(f32 x)         { return (f32)asinh((f64)x); }
-f64 acosh(f64 x)          { return c_log(x + __builtin_sqrt(x * x - 1.0)); }
+f64 acosh(f64 x) {
+    if (c_isnan(x)) return x;
+    if (x < 1.0) return __builtin_nan("");
+    if (x > 0x1p28) return c_log(x) + 0.693147180559945309417232121458176568;
+    f64 t = x - 1.0;
+    return c_log1p(t + __builtin_sqrt(2.0 * t + t * t));
+}
 f32 acoshf(f32 x)         { return (f32)acosh((f64)x); }
 f64 atanh(f64 x)          { return c_atanh(x); }
 f32 atanhf(f32 x)         { return c_atanhf(x); }

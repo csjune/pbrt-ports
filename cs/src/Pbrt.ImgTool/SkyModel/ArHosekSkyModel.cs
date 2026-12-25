@@ -207,9 +207,14 @@ public static class ArHosekSkyModel
     private static double arhosekskymodel_sr_internal(ArHosekSkyModelState state, int turbidity, int wl,
                                                       double elevation)
     {
-        int pos = (int)(Math.Pow(2.0 * elevation / MATH_PI, 1.0 / 3.0) * pieces); // floor
-
-        if (pos > 44) pos = 44;
+        int pos = 0;
+        if (elevation > 0.0)
+        {
+            double p = Math.Pow(2.0 * elevation / MATH_PI, 1.0 / 3.0) * pieces;
+            pos = double.IsNaN(p) ? 0 : (int)p;
+        }
+        if (pos < 0) pos = 0;
+        else if (pos > 44) pos = 44;
 
         double break_x = Math.Pow(((double)pos / (double)pieces), 3.0) * (MATH_PI * 0.5);
 

@@ -69,7 +69,11 @@ public:
     constexpr Duration operator-(const time_point &o) const { return _d - o._d; }
     constexpr time_point operator+(const Duration &d) const { return time_point(_d + d); }
     constexpr bool operator<(const time_point &o) const { return _d < o._d; }
+    constexpr bool operator<=(const time_point &o) const { return _d <= o._d; }
+    constexpr bool operator>(const time_point &o) const { return _d > o._d; }
+    constexpr bool operator>=(const time_point &o) const { return _d >= o._d; }
     constexpr bool operator==(const time_point &o) const { return _d == o._d; }
+    constexpr bool operator!=(const time_point &o) const { return _d != o._d; }
 };
 
 struct steady_clock {
@@ -90,7 +94,7 @@ struct system_clock {
     using time_point = chrono::time_point<system_clock>;
     static constexpr bool is_steady = false;
     static time_point now() noexcept {
-        return time_point(nanoseconds(static_cast<int64_t>(sys_clock_monotonic_ns())));
+        return time_point(nanoseconds(static_cast<int64_t>(sys_clock_realtime_ns())));
     }
 };
 

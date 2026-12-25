@@ -190,6 +190,7 @@ $(BUILD)/obj/tests/%.o: tests/%.c $(LTO_STAMP) $(FP64_STAMP) $(TARGET_STAMP)
 	$(CC) $(CFLAGS_COMMON) -c $< -o $@
 
 ifeq ($(IS_MACOS),1)
+ifneq ($(strip $(LTO)),)
 define LINK_BIN
 	@mkdir -p $(dir $@)
 	$(LLVM_LINK) $(filter-out $(BUILD)/obj/sys/mem.o,$^) -o $@.bc
@@ -197,6 +198,12 @@ define LINK_BIN
 	$(CC) $(LDFLAGS) $@.o $(BUILD)/obj/sys/mem.o -o $@
 	@rm -f $@.bc $@.o
 endef
+else
+define LINK_BIN
+	@mkdir -p $(dir $@)
+	$(CC) $(LDFLAGS) $^ -o $@
+endef
+endif
 else
 define LINK_BIN
 	@mkdir -p $(dir $@)

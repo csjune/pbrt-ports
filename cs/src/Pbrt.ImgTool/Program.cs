@@ -138,11 +138,11 @@ public static partial class Program
 
         if (outfile.Length == 0)
             usage("makesky", "--outfile must be specified");
-        if (albedo < 0.0 || albedo > 1.0)
+        if (!(albedo >= 0.0 && albedo <= 1.0))
             usage("makesky", "--albedo must be between 0 and 1");
-        if (turbidity < 1.7 || turbidity > 10.0)
+        if (!(turbidity >= 1.7 && turbidity <= 10.0))
             usage("makesky", "--turbidity must be between 1.7 and 10.");
-        if (elevation < 0.0 || elevation > 90.0)
+        if (!(elevation >= 0.0 && elevation <= 90.0))
             usage("makesky", "--elevation must be between 0. and 90.");
         elevation = Radians(elevation);
         if (resolution < 1)
@@ -287,7 +287,7 @@ public static partial class Program
                 fullImage = new Image(image.Format(), metadataFullResolution, image.ChannelNames().ToArray(),
                                       image.Encoding());
                 colorSpace = metadata.GetColorSpace();
-                seenPixel = new bool[fullImage.Resolution().x * fullImage.Resolution().y];
+                seenPixel = new bool[checked((long)fullImage.Resolution().x * fullImage.Resolution().y)];
                 fullBounds = new Bounds2i(new Point2i(0, 0), fullImage.Resolution());
             }
             else
@@ -299,13 +299,6 @@ public static partial class Program
                     Warning($"{file}: full resolution ({metadataFullResolution.x}, {metadataFullResolution.y}) in " +
                             "EXR file doesn't match the full resolution of first EXR file " +
                             $"({fullImage.Resolution().x}, {fullImage.Resolution().y}). Ignoring this file.");
-                    continue;
-                }
-                if (Union(metadataPixelBounds, fullBounds) != fullBounds)
-                {
-                    Warning($"{file}: pixel bounds ({metadataPixelBounds.pMin.x}, {metadataPixelBounds.pMin.y}) - " +
-                            $"({metadataPixelBounds.pMax.x}, {metadataPixelBounds.pMax.y}) in EXR file isn't inside " +
-                            $"the full image (0, 0) - ({fullBounds.pMax.x}, {fullBounds.pMax.y}). Ignoring this file.");
                     continue;
                 }
                 if (fullImage.NChannels() != image.NChannels())
@@ -320,6 +313,13 @@ public static partial class Program
                     continue;
                 }
             }
+            if (Union(metadataPixelBounds, fullBounds) != fullBounds)
+            {
+                Warning($"{file}: pixel bounds ({metadataPixelBounds.pMin.x}, {metadataPixelBounds.pMin.y}) - " +
+                        $"({metadataPixelBounds.pMax.x}, {metadataPixelBounds.pMax.y}) in EXR file isn't inside " +
+                        $"the full image (0, 0) - ({fullBounds.pMax.x}, {fullBounds.pMax.y}). Ignoring this file.");
+                continue;
+            }
 
             // Copy pixels.
             for (int y = 0; y < image.Resolution().y; ++y)
@@ -327,7 +327,7 @@ public static partial class Program
                 {
                     Point2i fullp = new(x + metadataPixelBounds.pMin.x, y + metadataPixelBounds.pMin.y);
                     CHECK(InsideExclusive(fullp, fullBounds));
-                    int fullOffset = fullp.x + fullp.y * fullImage.Resolution().x;
+                    long fullOffset = fullp.x + (long)fullp.y * fullImage.Resolution().x;
                     if (seenPixel[fullOffset])
                         ++seenMultiple;
                     seenPixel[fullOffset] = true;
@@ -339,7 +339,7 @@ public static partial class Program
         int unseenPixels = 0;
         for (int y = 0; y < fullImage.Resolution().y; ++y)
             for (int x = 0; x < fullImage.Resolution().x; ++x)
-                if (!seenPixel[y * fullImage.Resolution().x + x])
+                if (!seenPixel[(long)y * fullImage.Resolution().x + x])
                     ++unseenPixels;
 
         if (seenMultiple > 0)
@@ -388,6 +388,10 @@ public static partial class Program
 
         if (outfile.Length == 0)
             usage("splitn", "--outfile not provided for \"splitn\"");
+        if (infiles.Count == 0)
+            usage("splitn", "no filenames provided to \"splitn\"?");
+        if (cropSize <= 0)
+            usage("splitn", "--cropsize must be positive");
 
         List<Image> images = [];
         RGBColorSpace? colorSpace = null;
@@ -400,7 +404,7 @@ public static partial class Program
                 colorSpace = im.metadata.GetColorSpace();
             else if (!checkImageCompatibility(infiles[0], images[0], colorSpace, file, image,
                                               im.metadata.GetColorSpace()))
-                return 0;  // (pbrt returns false here.)
+                return 1;
 
             images.Add(image);
         }
@@ -426,11 +430,13 @@ public static partial class Program
                     {
                         int x1 = (int)((float)(im + 1) / (float)images.Count * res.x +
                                        (2 * ((float)y / (float)res.y) - 1) * res.x / -m);
+                        int xEnd0 = Math.Min(res.x, x1 - pad / 2);
+                        int xEnd1 = Math.Min(res.x, x1 + pad / 2);
 
-                        for (; x < x1 - pad / 2; ++x)
+                        for (; x < xEnd0; ++x)
                             for (int c = 0; c < nCh; ++c)
                                 result.SetChannel(new Point2i(x, y), c, images[im].GetChannel(new Point2i(x, y), c));
-                        for (; x < x1 + pad / 2; ++x)
+                        for (; x < xEnd1; ++x)
                             for (int c = 0; c < nCh; ++c)
                                 result.SetChannel(new Point2i(x, y), c, 0);
                     }
@@ -442,12 +448,14 @@ public static partial class Program
         RGB[] edges = [new RGB((Float)0.8, (Float).15, (Float).15), new RGB((Float).15, (Float)0.8, (Float).15),
                         new RGB((Float).15, (Float).15, (Float)0.8)];
         int borderWidth = 5;
-        int xCropRes = (cropSize + 2 * borderWidth) * images.Count + pad * (images.Count - 1);
-        int yCropRes = (cropSize + 2 * borderWidth) * crops.Count + pad * (crops.Count - 1);
-        if (xCropRes < 1)
-            xCropRes = 1;
-        if (yCropRes < 1)
-            yCropRes = 1;
+        long xCropResL = (long)(cropSize + 2 * borderWidth) * images.Count + (long)pad * (images.Count - 1);
+        long yCropResL = crops.Count == 0
+            ? 1L
+            : (long)(cropSize + 2 * borderWidth) * crops.Count + (long)pad * (crops.Count - 1);
+        if (xCropResL > int.MaxValue || yCropResL > int.MaxValue)
+            usage("splitn", "crop output dimensions overflow 32-bit integer");
+        int xCropRes = Math.Max(1, (int)xCropResL);
+        int yCropRes = Math.Max(1, (int)yCropResL);
         Image cropsImage = new(PixelFormat.Float, new Point2i(xCropRes, yCropRes), ["R", "G", "B"]);
         for (int y = 0; y < yCropRes; ++y)
             for (int x = 0; x < xCropRes; ++x)
@@ -458,6 +466,7 @@ public static partial class Program
         {
             ImageChannelDesc desc = result.GetChannelDesc(["R", "G", "B"]);
             CHECK((bool)desc);
+            Point2i r = result.Resolution();
             Span<Float> v = stackalloc Float[3];
             v[0] = rgb.r;
             v[1] = rgb.g;
@@ -465,16 +474,20 @@ public static partial class Program
 
             for (int y = b.pMin.y - borderWidth; y < b.pMin.y; ++y)
                 for (int x = b.pMin.x - borderWidth; x < b.pMax.x + borderWidth; ++x)
-                    result.SetChannels(new Point2i(x, y), desc, v);
+                    if (x >= 0 && x < r.x && y >= 0 && y < r.y)
+                        result.SetChannels(new Point2i(x, y), desc, v);
             for (int y = b.pMax.y; y < b.pMax.y + borderWidth; ++y)
                 for (int x = b.pMin.x - borderWidth; x < b.pMax.x + borderWidth; ++x)
-                    result.SetChannels(new Point2i(x, y), desc, v);
+                    if (x >= 0 && x < r.x && y >= 0 && y < r.y)
+                        result.SetChannels(new Point2i(x, y), desc, v);
             for (int x = b.pMin.x - borderWidth; x < b.pMin.x; ++x)
                 for (int y = b.pMin.y; y < b.pMax.y; ++y)
-                    result.SetChannels(new Point2i(x, y), desc, v);
+                    if (x >= 0 && x < r.x && y >= 0 && y < r.y)
+                        result.SetChannels(new Point2i(x, y), desc, v);
             for (int x = b.pMax.x; x < b.pMax.x + borderWidth; ++x)
                 for (int y = b.pMin.y; y < b.pMax.y; ++y)
-                    result.SetChannels(new Point2i(x, y), desc, v);
+                    if (x >= 0 && x < r.x && y >= 0 && y < r.y)
+                        result.SetChannels(new Point2i(x, y), desc, v);
         }
 
         CHECK_LE(crops.Count, edges.Length);
@@ -528,10 +541,9 @@ public static partial class Program
         string filename = "", outfile = "";
         Float scale = 1;
 
-        // (pbrt reports errors here as coming from the "error" command.)
         static void onError(string err)
         {
-            usage("error", err);
+            usage("scalenormalmap", err);
             exit(1);
         }
         for (int iter = 0; iter < args.Count; ++iter)
@@ -544,11 +556,13 @@ public static partial class Program
             else if (filename.Length == 0 && !IsFlag(args[iter]))
                 filename = args[iter];
             else
-                usage("error", $"{args[iter]}: unknown argument");
+                usage("scalenormalmap", $"{args[iter]}: unknown argument");
         }
 
         if (filename.Length == 0)
-            usage("error", "Must provide base filename.");
+            usage("scalenormalmap", "Must provide base filename.");
+        if (outfile.Length == 0)
+            usage("scalenormalmap", "Must provide --outfile.");
 
         ImageAndMetadata im = Image.Read(filename);
         Image image = im.image;
@@ -638,8 +652,8 @@ public static partial class Program
                     sorted.Add((p, v));
                 }
 
-                Sort(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(sorted),
-                     (a, b) => a.v.Average() < b.v.Average());
+                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(sorted).Sort(
+                    static (a, b) => a.v.Average().CompareTo(b.v.Average()));
                 foreach (var (p, values) in sorted)
                 {
                     if (!csv)
@@ -752,6 +766,18 @@ public static partial class Program
 
         // Average per-thread average images
         Image avgImage = new();
+        RGBColorSpace? firstColorSpace = null;
+        foreach (RGBColorSpace? cs in colorSpaces.Values)
+        {
+            if (cs == null) continue;
+            if (firstColorSpace == null)
+                firstColorSpace = cs;
+            else if (cs != firstColorSpace)
+            {
+                Error($"{filenameBase}: color space mismatch across input images.");
+                return 1;
+            }
+        }
         foreach (Image im in avgImages.Values)
         {
             CHECK(im.Resolution() != new Point2i(0, 0));
@@ -762,6 +788,8 @@ public static partial class Program
             }
             else
             {
+                if (!checkImageCompatibility(filenames[0], avgImage, firstColorSpace!, filenameBase, im, firstColorSpace!))
+                    return 1;
                 for (int y = 0; y < avgImage.Resolution().y; ++y)
                     for (int x = 0; x < avgImage.Resolution().x; ++x)
                         for (int c = 0; c < avgImage.NChannels(); ++c)
@@ -774,11 +802,7 @@ public static partial class Program
         }
 
         ImageMetadata avgMetadata = new();
-        foreach (RGBColorSpace? cs in colorSpaces.Values)
-        {
-            // Will redundantly set it, but whatever.
-            avgMetadata.colorSpace = cs;
-        }
+        avgMetadata.colorSpace = firstColorSpace;
 
         if (!avgImage.Write(avgFile, avgMetadata))
             return 1;
@@ -850,8 +874,9 @@ public static partial class Program
         // Compute error and error image
         int refXRes = referenceImage.Resolution().x, refYRes = referenceImage.Resolution().y;
         int refNc = referenceImage.NChannels();
+        long totalElems = checked((long)refXRes * refYRes * refNc);
         using ThreadLocal<VarianceEstimator<double>[]> pixelVariances =
-            new(() => new VarianceEstimator<double>[refXRes * refYRes * refNc], trackAllValues: true);
+            new(() => new VarianceEstimator<double>[totalElems], trackAllValues: true);
 
         using ThreadLocal<double> sumErrors = new(() => 0, trackAllValues: true);
         int[] spp = new int[filenames.Count];
@@ -876,7 +901,7 @@ public static partial class Program
             for (int y = 0; y < im.Resolution().y; ++y)
                 for (int x = 0; x < im.Resolution().x; ++x)
                 {
-                    int offset = (y * refXRes + x) * refNc;
+                    long offset = ((long)y * refXRes + x) * refNc;
                     for (int c = 0; c < im.NChannels(); ++c)
                         if (metric == "MRSE")
                             pixelVariance[offset + c].Add(im.GetChannel(new Point2i(x, y), c) /
@@ -899,7 +924,7 @@ public static partial class Program
         foreach (double err in sumErrors.Values)
             sumError += err;
 
-        VarianceEstimator<double>[] pixelVarianceSum = new VarianceEstimator<double>[refXRes * refYRes * refNc];
+        VarianceEstimator<double>[] pixelVarianceSum = new VarianceEstimator<double>[totalElems];
         foreach (VarianceEstimator<double>[] pixVar in pixelVariances.Values)
             for (int i = 0; i < pixelVarianceSum.Length; ++i)
                 pixelVarianceSum[i].Merge(pixVar[i]);
@@ -911,7 +936,7 @@ public static partial class Program
                 Float varSum = 0;
                 for (int c = 0; c < refNc; ++c)
                     // (Float += double is computed in double precision.)
-                    varSum = (Float)(varSum + pixelVarianceSum[(y * refXRes + x) * refNc + c].Variance());
+                    varSum = (Float)(varSum + pixelVarianceSum[((long)y * refXRes + x) * refNc + c].Variance());
                 errorImage.SetChannel(new Point2i(x, y), 0, varSum / refNc);
             }
 
@@ -994,7 +1019,11 @@ public static partial class Program
 
         // Crop before comparing resolutions.
         if (cropBounds is Bounds2i cb1)
+        {
             image = image.Crop(cb1);
+            im.metadata.pixelBounds = null;
+            im.metadata.fullResolution = null;
+        }
 
         if (!checkImageCompatibility(imageFile, image, im.metadata.GetColorSpace(), referenceFile, refImage,
                                      refMetadata.GetColorSpace()))
@@ -1068,7 +1097,7 @@ public static partial class Program
                     for (int c = 0; c < image.NChannels(); ++c)
                         error[c] += errorImage.GetChannel(new Point2i(x, y), 0);
             for (int c = 0; c < image.NChannels(); ++c)
-                error[c] /= image.Resolution().x * image.Resolution().y;
+                error[c] /= (Float)((long)image.Resolution().x * image.Resolution().y);
         }
 
         if (error.MaxValue() == 0)
@@ -1235,7 +1264,8 @@ public static partial class Program
                 for (int x = 0; x < image.Resolution().x; ++x)
                 {
                     Float a = FMath.Abs(image.GetChannels(new Point2i(x, y)).Average());
-                    maxValue = (maxValue < a) ? a : maxValue;
+                    if (Float.IsFinite(a) && maxValue < a)
+                        maxValue = a;
                 }
 
         Point2i res = image.Resolution();
@@ -1246,20 +1276,26 @@ public static partial class Program
             for (int y = (int)y0; y < y1; ++y)
                 for (int x = 0; x < res.x; ++x)
                 {
-                    Float relativeValue = image.GetChannels(new Point2i(x, y)).Average() / maxValue;
+                    Float avg = image.GetChannels(new Point2i(x, y)).Average();
+                    Float relativeValue = (maxValue > 0 && Float.IsFinite(maxValue)) ? (avg / maxValue) : (Float)0;
                     RGB rgb;
                     if (plusMinus)
                     {
-                        if (relativeValue > 0)
+                        if (!Float.IsFinite(relativeValue))
+                            rgb = new RGB(0, 0, 0);
+                        else if (relativeValue > 0)
                             rgb = new RGB(0, relativeValue, 0);
                         else
                             rgb = new RGB(FMath.Abs(relativeValue), 0, 0);
                     }
                     else
                     {
-                        relativeValue = Clamp(relativeValue, 0, 1);
+                        if (!(relativeValue >= 0))
+                            relativeValue = 0;
+                        else if (relativeValue > 1)
+                            relativeValue = 1;
                         int index = (int)(relativeValue * falseColorValues.Length);
-                        index = Math.Min(index, falseColorValues.Length - 1);
+                        index = Math.Clamp(index, 0, falseColorValues.Length - 1);
                         rgb = falseColorValues[index];
                     }
 
@@ -1320,6 +1356,10 @@ public static partial class Program
             usage("bloom", "--outfile must be specified");
         if (inFile.Length == 0)
             usage("bloom", "input filename must be specified");
+        if (iterations <= 0)
+            usage("bloom", "--iterations must be positive");
+        if (width <= 0)
+            usage("bloom", "--width must be positive");
 
         ImageAndMetadata imRead = Image.Read(inFile);
         Image image = imRead.image;
@@ -1749,8 +1789,10 @@ public static partial class Program
             // https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/
             static Float ACESFilm(Float x)
             {
-                if (x <= 0)
+                if (!(x > 0))
                     return 0;
+                if (!Float.IsFinite(x) || x >= (Float)1e9)
+                    return 1;
                 Float a = 2.51f;
                 Float b = 0.03f;
                 Float c = 2.43f;
@@ -1776,10 +1818,11 @@ public static partial class Program
 
         if (repeat > 1)
         {
-            Image scaledImage = new(image.Format(), new Point2i(res.x * repeat, res.y * repeat),
+            int outResX = checked(res.x * repeat);
+            int outResY = checked(res.y * repeat);
+            Image scaledImage = new(image.Format(), new Point2i(outResX, outResY),
                                     image.ChannelNames().ToArray(), image.Encoding());
-            int outResX = repeat * res.x;
-            ParallelFor(0, repeat * res.y, (long y0, long y1) =>
+            ParallelFor(0, outResY, (long y0, long y1) =>
             {
                 for (int y = (int)y0; y < y1; ++y)
                 {
@@ -1796,9 +1839,11 @@ public static partial class Program
             res = image.Resolution();
 
             if (outMetadata.fullResolution is Point2i fr)
-                outMetadata.fullResolution = fr * repeat;
+                outMetadata.fullResolution = new Point2i(checked(fr.x * repeat), checked(fr.y * repeat));
             if (outMetadata.pixelBounds is Bounds2i pb)
-                outMetadata.pixelBounds = new Bounds2i(pb.pMin * repeat, pb.pMax * repeat);
+                outMetadata.pixelBounds = new Bounds2i(
+                    new Point2i(checked(pb.pMin.x * repeat), checked(pb.pMin.y * repeat)),
+                    new Point2i(checked(pb.pMax.x * repeat), checked(pb.pMax.y * repeat)));
         }
 
         if (flipy)
@@ -1856,9 +1901,11 @@ public static partial class Program
             usage("whitebalance", "input filename must be specified");
 
         static int I(bool b) => b ? 1 : 0;
-        if ((I(illuminant.Length > 0) + I(temperature > 0) + I(xy[0] != 0)) > 1)
+        if (temperature < 0 || !Float.IsFinite(temperature))
+            usage("whitebalance", "--temperature must be positive");
+        if ((I(illuminant.Length > 0) + I(temperature > 0) + I(xy[0] != 0 || xy[1] != 0)) > 1)
             usage("whitebalance", "can only provide one of --illuminant, --primaries, --temperature");
-        if (illuminant.Length == 0 && temperature == 0 && xy[0] == 0)
+        if (illuminant.Length == 0 && temperature == 0 && xy[0] == 0 && xy[1] == 0)
             usage("whitebalance", "must provide one of --illuminant, --primaries, or --temperature");
 
         ImageAndMetadata imRead = Image.Read(inFile);
@@ -1892,7 +1939,11 @@ public static partial class Program
             srcWhite = SpectrumToXYZ(illum).xy();
         }
         else
+        {
+            if (!(xy[1] > 0) || !Float.IsFinite(xy[0]) || !Float.IsFinite(xy[1]))
+                usage("whitebalance", "--primaries y must be positive and finite");
             srcWhite = new Point2f(xy[0], xy[1]);
+        }
 
         SquareMatrix3 ccMatrix = colorSpace.RGBFromXYZ * WhiteBalance(srcWhite, targetWhite) * colorSpace.XYZFromRGB;
 
@@ -2236,7 +2287,7 @@ public static partial class Program
         else if (cmd == "falsecolor")
             return falsecolor(args);
         else if (cmd == "help" || cmd == "-help" || cmd == "--help" || cmd == "-h")
-            help(args);
+            return help(args);
         else if (cmd == "info")
             return info(args);
         else if (cmd == "makeequiarea")

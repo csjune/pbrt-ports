@@ -1697,6 +1697,25 @@ static bool exr_parse_one_header(const u8 *data, usize len, usize *pos_p, ExrHea
                        (asize == 8  && memcmp(aval, "deeptile", 8) == 0)) {
                 return false;
             }
+            if (hdr->collect_extra) {
+                usize nlen = strlen(aname);
+                char *k = (char *)sys_alloc(nlen + 1);
+                char *v = (char *)sys_alloc((usize)asize + 1);
+                CppExrStrAttr *arr = (CppExrStrAttr *)sys_realloc(
+                    hdr->strings, (usize)(hdr->n_strings + 1) * sizeof(CppExrStrAttr));
+                if (!k || !v || !arr) {
+                    sys_free(k); sys_free(v);
+                    if (arr) hdr->strings = arr;
+                    return false;
+                }
+                memcpy(k, aname, nlen + 1);
+                if (asize > 0) memcpy(v, aval, asize);
+                v[asize] = '\0';
+                hdr->strings = arr;
+                hdr->strings[hdr->n_strings].name = k;
+                hdr->strings[hdr->n_strings].value = v;
+                hdr->n_strings++;
+            }
         } else if (c_streq(aname, "chunkCount") && c_streq(atype, "int") && asize == 4) {
             hdr->chunk_count = rd_i32(aval);
             hdr->has_chunk_count = true;
@@ -1845,6 +1864,10 @@ static void exr_upsample_chroma_plane(const f32 *sub, i32 sw, i32 sh,
     // Place known samples and reconstruct missing odd samples (nearest/linear/OpenEXR 14-tap for 2x2)
     if (sx == 1 && sy == 1) {
         memcpy(full_out, sub, (usize)full_w * (usize)full_h * sizeof(f32));
+        return;
+    }
+    if (sw <= 0 || sh <= 0 || !sub) {
+        memset(full_out, 0, (usize)full_w * (usize)full_h * sizeof(f32));
         return;
     }
     // Horizontal reconstruction per sampled row into temp [sh * full_w]
@@ -2432,16 +2455,22 @@ typedef struct {
     u8   *data;
     usize len;
     usize cap;
+    bool  oom;
 } ExrOutBuf;
 
 static bool eb_reserve(ExrOutBuf *b, usize extra) {
+    if (b->oom) return false;
     if (extra <= b->cap - b->len)
         return true;
-    usize ncap = b->cap ? b->cap * 2 : 4096;
-    while (ncap < b->len + extra)
+    if (extra > SIZE_MAX - b->len) { b->oom = true; return false; }
+    usize need = b->len + extra;
+    usize ncap = b->cap ? b->cap : 4096;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2) { ncap = need; break; }
         ncap *= 2;
+    }
     u8 *np = (u8 *)sys_realloc(b->data, ncap);
-    if (!np) return false;
+    if (!np) { b->oom = true; return false; }
     b->data = np;
     b->cap = ncap;
     return true;
@@ -2632,7 +2661,8 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
         eb_push_i32(&chlist, 1); // ySampling
     }
     eb_push_u8(&chlist, 0);
-    eb_push_attr(&ob, "channels", "chlist", chlist.data, (u32)chlist.len);
+    if (chlist.oom) ob.oom = true;
+    else eb_push_attr(&ob, "channels", "chlist", chlist.data, (u32)chlist.len);
     sys_free(chlist.data);
 
     // compression = ZIP (3)
@@ -2738,8 +2768,10 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
     sys_free(chunk_bufs);
     sys_free(chunk_lens);
 
-    if (ok)
+    if (ok && !ob.oom)
         ok = sys_write_entire_file(path, ob.data, ob.len);
+    else
+        ok = false;
     sys_free(ob.data);
     return ok;
 }
@@ -3012,16 +3044,30 @@ bool cpp_exr_read_full(const char *path, CppExrImage *out, char *err_buf, usize 
             }
         } else {
             f32 **full_ch = (f32 **)sys_alloc_zero((usize)nc * sizeof(f32 *));
-            for (i32 c = 0; c < nc; ++c) {
+            bool alloc_ok = (full_ch != nullptr);
+            for (i32 c = 0; alloc_ok && c < nc; ++c) {
                 if (hdr->channels[c].x_sampling == 1 && hdr->channels[c].y_sampling == 1)
                     full_ch[c] = ctx->ch_planes[c];
                 else {
                     full_ch[c] = (f32 *)sys_alloc(npix * sizeof(f32));
+                    if (!full_ch[c]) { alloc_ok = false; break; }
                     exr_upsample_chroma_plane(ctx->ch_planes[c], ctx->ch_sw[c], ctx->ch_sh[c],
                                               width, height, hdr->channels[c].x_sampling,
                                               hdr->channels[c].y_sampling,
                                               hdr->dw_min_x, hdr->dw_min_y, full_ch[c]);
                 }
+            }
+            if (!alloc_ok) {
+                if (full_ch) {
+                    for (i32 c = 0; c < nc; ++c)
+                        if (full_ch[c] && full_ch[c] != ctx->ch_planes[c]) sys_free(full_ch[c]);
+                    sys_free(full_ch);
+                }
+                sys_free(pixels);
+                for (i32 c = 0; c < nc; ++c) { sys_free(names[c]); sys_free(ctx->ch_planes[c]); sys_free(ctx->ch_planes_half[c]); }
+                sys_free(names); exr_free_header_extras(hdr); sys_free(hdr); sys_free(ctx);
+                exr_set_err(err_buf, err_cap, "out of memory");
+                return false;
             }
             for (usize i = 0; i < npix; ++i) {
                 u16 *dp = pixels + i * (usize)nc;
@@ -3042,16 +3088,30 @@ bool cpp_exr_read_full(const char *path, CppExrImage *out, char *err_buf, usize 
             return false;
         }
         f32 **full_ch = (f32 **)sys_alloc_zero((usize)nc * sizeof(f32 *));
-        for (i32 c = 0; c < nc; ++c) {
+        bool alloc_ok = (full_ch != nullptr);
+        for (i32 c = 0; alloc_ok && c < nc; ++c) {
             if (hdr->channels[c].x_sampling == 1 && hdr->channels[c].y_sampling == 1)
                 full_ch[c] = ctx->ch_planes[c];
             else {
                 full_ch[c] = (f32 *)sys_alloc(npix * sizeof(f32));
+                if (!full_ch[c]) { alloc_ok = false; break; }
                 exr_upsample_chroma_plane(ctx->ch_planes[c], ctx->ch_sw[c], ctx->ch_sh[c],
                                           width, height, hdr->channels[c].x_sampling,
                                           hdr->channels[c].y_sampling,
                                           hdr->dw_min_x, hdr->dw_min_y, full_ch[c]);
             }
+        }
+        if (!alloc_ok) {
+            if (full_ch) {
+                for (i32 c = 0; c < nc; ++c)
+                    if (full_ch[c] && full_ch[c] != ctx->ch_planes[c]) sys_free(full_ch[c]);
+                sys_free(full_ch);
+            }
+            sys_free(pixels);
+            for (i32 c = 0; c < nc; ++c) { sys_free(names[c]); sys_free(ctx->ch_planes[c]); }
+            sys_free(names); exr_free_header_extras(hdr); sys_free(hdr); sys_free(ctx);
+            exr_set_err(err_buf, err_cap, "out of memory");
+            return false;
         }
         for (usize i = 0; i < npix; ++i) {
             f32 *dp = pixels + i * (usize)nc;
@@ -3242,7 +3302,8 @@ bool cpp_exr_write_full(const char *path, const CppExrWriteSpec *spec, char *err
         eb_push_i32(&chlist, 1);
     }
     eb_push_u8(&chlist, 0);
-    eb_push_attr(&ob, "channels", "chlist", chlist.data, (u32)chlist.len);
+    if (chlist.oom) ob.oom = true;
+    else eb_push_attr(&ob, "channels", "chlist", chlist.data, (u32)chlist.len);
     sys_free(chlist.data);
 
     u8 comp_val = EXR_COMP_ZIP;
@@ -3284,7 +3345,8 @@ bool cpp_exr_write_full(const char *path, const CppExrWriteSpec *spec, char *err
             eb_push_u32(&sv, slen);
             if (slen > 0) eb_push(&sv, s, slen);
         }
-        eb_push_attr(&ob, spec->string_vectors[i].name, "stringvector", sv.data, (u32)sv.len);
+        if (sv.oom) ob.oom = true;
+        else eb_push_attr(&ob, spec->string_vectors[i].name, "stringvector", sv.data, (u32)sv.len);
         sys_free(sv.data);
     }
 
@@ -3351,7 +3413,7 @@ bool cpp_exr_write_full(const char *path, const CppExrWriteSpec *spec, char *err
     sys_free(chunk_lens);
     sys_free(order);
 
-    if (!ok) {
+    if (!ok || ob.oom) {
         sys_free(ob.data);
         exr_set_err(err_buf, err_cap, "out of memory");
         return false;

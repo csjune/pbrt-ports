@@ -2139,7 +2139,7 @@ oyn:
   br label %oy
 
 wr_fc:
-  %wok = call i32 @imgtool_write_image_cs(ptr %outf, ptr %out_im, i32 1)
+  %wok = call i32 @imgtool_write_image_cs(ptr %outf, ptr %out_im, i32 0)
   call void @lml_img_free(ptr %img)
   call void @lml_img_free(ptr %out_im)
   %wg = icmp ne i32 %wok, 0

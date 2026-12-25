@@ -1,0 +1,31 @@
+#pragma once
+#include <ostream>
+#include <istream>
+#include <string>
+namespace std {
+
+class ostringstream : public ostream {
+    string _buf;
+protected:
+    void write_bytes(const char *s, size_t n) override { _buf.append(s, n); }
+    void flush_impl() override {}
+public:
+    ostringstream() = default;
+    explicit ostringstream(openmode) {}
+    string str() const { return _buf; }
+    void str(const string &s) { _buf = s; }
+};
+
+class stringstream : public ostream {
+    string _buf;
+protected:
+    void write_bytes(const char *s, size_t n) override { _buf.append(s, n); }
+    void flush_impl() override {}
+public:
+    stringstream() = default;
+    explicit stringstream(const string &s) : _buf(s) {}
+    string str() const { return _buf; }
+    void str(const string &s) { _buf = s; }
+};
+
+} // namespace std

@@ -1,0 +1,52 @@
+#pragma once
+namespace std {
+struct partial_ordering {
+    signed char _v;
+    static const partial_ordering less, equivalent, greater, unordered;
+    friend constexpr bool operator==(partial_ordering a, int) noexcept { return a._v == 0; }
+    friend constexpr bool operator!=(partial_ordering a, int) noexcept { return a._v != 0; }
+    friend constexpr bool operator<(partial_ordering a, int) noexcept { return a._v == -1; }
+    friend constexpr bool operator>(partial_ordering a, int) noexcept { return a._v == 1; }
+    friend constexpr bool operator<=(partial_ordering a, int) noexcept { return a._v <= 0 && a._v != -2; }
+    friend constexpr bool operator>=(partial_ordering a, int) noexcept { return a._v >= 0; }
+    friend constexpr bool operator==(partial_ordering a, partial_ordering b) noexcept = default;
+};
+inline constexpr partial_ordering partial_ordering::less{-1};
+inline constexpr partial_ordering partial_ordering::equivalent{0};
+inline constexpr partial_ordering partial_ordering::greater{1};
+inline constexpr partial_ordering partial_ordering::unordered{-2};
+
+struct weak_ordering {
+    signed char _v;
+    static const weak_ordering less, equivalent, greater;
+    constexpr operator partial_ordering() const noexcept { return partial_ordering{_v}; }
+    friend constexpr bool operator==(weak_ordering a, int) noexcept { return a._v == 0; }
+    friend constexpr bool operator!=(weak_ordering a, int) noexcept { return a._v != 0; }
+    friend constexpr bool operator<(weak_ordering a, int) noexcept { return a._v < 0; }
+    friend constexpr bool operator>(weak_ordering a, int) noexcept { return a._v > 0; }
+    friend constexpr bool operator<=(weak_ordering a, int) noexcept { return a._v <= 0; }
+    friend constexpr bool operator>=(weak_ordering a, int) noexcept { return a._v >= 0; }
+    friend constexpr bool operator==(weak_ordering a, weak_ordering b) noexcept = default;
+};
+inline constexpr weak_ordering weak_ordering::less{-1};
+inline constexpr weak_ordering weak_ordering::equivalent{0};
+inline constexpr weak_ordering weak_ordering::greater{1};
+
+struct strong_ordering {
+    signed char _v;
+    static const strong_ordering less, equal, equivalent, greater;
+    constexpr operator partial_ordering() const noexcept { return partial_ordering{_v}; }
+    constexpr operator weak_ordering() const noexcept { return weak_ordering{_v}; }
+    friend constexpr bool operator==(strong_ordering a, int) noexcept { return a._v == 0; }
+    friend constexpr bool operator!=(strong_ordering a, int) noexcept { return a._v != 0; }
+    friend constexpr bool operator<(strong_ordering a, int) noexcept { return a._v < 0; }
+    friend constexpr bool operator>(strong_ordering a, int) noexcept { return a._v > 0; }
+    friend constexpr bool operator<=(strong_ordering a, int) noexcept { return a._v <= 0; }
+    friend constexpr bool operator>=(strong_ordering a, int) noexcept { return a._v >= 0; }
+    friend constexpr bool operator==(strong_ordering a, strong_ordering b) noexcept = default;
+};
+inline constexpr strong_ordering strong_ordering::less{-1};
+inline constexpr strong_ordering strong_ordering::equal{0};
+inline constexpr strong_ordering strong_ordering::equivalent{0};
+inline constexpr strong_ordering strong_ordering::greater{1};
+} // namespace std

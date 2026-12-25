@@ -1,0 +1,1179 @@
+// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+// The pbrt source code is licensed under the Apache License, Version 2.0.
+// SPDX: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <pbrt/pbrt.h>
+
+#include <pbrt/bsdf.h>
+#include <pbrt/interaction.h>
+#include <pbrt/materials.h>
+#include <pbrt/options.h>
+#include <pbrt/paramdict.h>
+#include <pbrt/shapes.h>
+#include <pbrt/util/colorspace.h>
+#include <pbrt/util/image.h>
+#include <pbrt/util/log.h>
+#include <pbrt/util/memory.h>
+#include <pbrt/util/parallel.h>
+#include <pbrt/util/print.h>
+#include <pbrt/util/rng.h>
+#include <pbrt/util/sampling.h>
+#include <pbrt/util/spectrum.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <iostream>
+
+using namespace pbrt;
+
+#ifndef PBRT_FLOAT_AS_DOUBLE
+TEST(BSDF, GlassTransmissionProbability) {
+    // v4 CPU Path, both interfaces. One ULP in T can move beta across 1.
+    EXPECT_EQ(0.951940417f, 1 - FrDielectric(0.546302021f, 1.33f));
+    EXPECT_EQ(0.886278868f, 1 - FrDielectric(-0.715714335f, 1.33f));
+    EXPECT_EQ(0.903437674f, 1 - FrDielectric(0.401260883f, 1.33f));
+    EXPECT_EQ(0.820248902f, 1 - FrDielectric(-0.693808079f, 1.33f));
+}
+
+TEST(BSDF, TransmittedDirection) {
+    // Second interface of a glass sphere, from the CPU Path trace.
+    Normal3f n(0.0299567487f, -0.487955332f, 0.872354448f);
+    Vector3f du(2.45273113f, 0.15057905f, 0);
+    BSDF bsdf(n, du, BxDF());
+    Vector3f wi = bsdf.LocalToRender(Vector3f(0.233173952f, 0.967709959f, 0.0957479477f));
+    EXPECT_EQ(Vector3f(0.183874846f, 0.810167134f, 0.556614399f), wi);
+    EXPECT_EQ(0.09574797f, AbsDot(wi, n));
+}
+
+TEST(BSDF, LayeredSeedDirection) {
+    // FP32 direction recorded at the v4 CPU LayeredBxDF::Sample_f seed.
+    Normal3f n(.743116915f, -.394654036f, -.540393829f);
+    Vector3f du(1.98374748f, 3.73531294f, 0), wo(-.214084089f, .21823664f, -.952124357f);
+    BSDF bsdf(n, du, BxDF());
+    EXPECT_EQ(Vector3f(.0923283398f, -.958619177f, .269304633f), bsdf.RenderToLocal(wo));
+}
+#endif
+
+TEST(GGX, VisibleNormalsAndTransmission) {
+    // Back-facing anisotropic interface. Check the actual mapping of u,
+    // not just the histogram of the sampled visible normals.
+    Vector3f wo(.36f, .48f, -.8f);
+    Point2f u(4629.f / 65536, 26775.f / 65536);
+    TrowbridgeReitzDistribution d(.27f, .54f);
+    Vector3f m = d.Sample_wm(wo, u);
+    EXPECT_NEAR(m.x, -.07372541f, 1e-6f);
+    EXPECT_NEAR(m.y, -.03786539f, 1e-6f);
+    EXPECT_NEAR(m.z, .9965595f, 1e-6f);
+    EXPECT_NEAR(d.PDF(wo, m), 1.9407133f, 2e-5f);
+
+    DielectricBxDF glass(1.33f, d);
+    auto mode = TransportMode::Radiance;
+    auto bs = glass.Sample_f(wo, .85f, u, mode);
+    ASSERT_TRUE(bool(bs));
+    EXPECT_NEAR(bs->wi.z, .6421208f, 1e-6f);
+    EXPECT_NEAR(bs->f[0], 18.866604f, 2e-4f);
+    EXPECT_NEAR(bs->pdf, 7.328756f, 1e-4f);
+    Float pdf;
+    auto f = glass.f_and_PDF(wo, bs->wi, &pdf, mode);
+    EXPECT_EQ(f[0], glass.f(wo, bs->wi, mode)[0]);
+    EXPECT_EQ(pdf, glass.PDF(wo, bs->wi, mode));
+    auto t = glass.SampleTransmission(wo, u, mode);
+    auto only = glass.Sample_f(wo, .85f, u, mode, BxDFReflTransFlags::Transmission);
+    ASSERT_TRUE(bool(only));
+    EXPECT_EQ(t.wi, only->wi);
+    EXPECT_EQ(t.pdf, only->pdf);
+}
+
+TEST(Fresnel, ComplexSpectrumUsesScalarArithmetic) {
+    // Very weak absorption: the equivalent real formula can round the
+    // reflectance up to one or lose the entire near-index-matched result.
+    SampledSpectrum eta(1), k(0x1p-12f);
+    eta[1] = .25f;
+    k[1] = 0x1p-14f;
+    eta[2] = .125f;
+    k[2] = 4;
+    eta[3] = 1.5f;
+    k[3] = 0;
+    for (Float c : {Float(15097.f / 16384), Float(.5), Float(1)}) {
+        SampledSpectrum r = FrComplex(c, eta, k);
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            EXPECT_NEAR(r[i], FrComplex(c, pstd::complex<Float>(eta[i], k[i])),
+                        2e-6f * r[i]);
+    }
+}
+
+TEST(MixMaterial, StableNamedPairSampling) {
+    pstd::pmr::monotonic_buffer_resource arena;
+    Allocator alloc(&arena);
+    auto makeMix = [&](const char *first, const char *second) {
+        ParsedParameter names(FileLoc{});
+        names.type = "string";
+        names.name = "materials";
+        names.AddString(first);
+        names.AddString(second);
+        ParsedParameterVector params;
+        params.push_back(&names);
+        ParameterDictionary dict(params, RGBColorSpace::sRGB);
+        NamedTextures textures;
+        TextureParameterDictionary tpd(&dict, &textures);
+        std::map<std::string, Material> materials;
+        for (auto name : {first, second})
+            materials[name] = alloc.new_object<DiffuseMaterial>(nullptr, nullptr, nullptr);
+        return Material::Create("mix", tpd, nullptr, materials, nullptr, alloc)
+            .Cast<MixMaterial>();
+    };
+
+    auto a = makeMix("ab", "c"), b = makeMix("ab", "c"), c = makeMix("a", "bc");
+    ASSERT_NE(a->GetMaterial(0), b->GetMaterial(0));
+    MaterialEvalContext ctx;
+    ctx.wo = Vector3f(0, 0, 1);
+    auto first = [&](const MixMaterial *mix) {
+        return mix->ChooseMaterial(UniversalTextureEvaluator(), ctx) == mix->GetMaterial(0);
+    };
+    const uint64_t ab = HashBuffer("ab", 2), cKey = HashBuffer("c", 1);
+    int selected = 0, different = 0;
+    for (int i = 0; i < 4096; ++i) {
+        ctx.p = Point3f(i, 0, 0);
+        ASSERT_EQ(first(a), first(b));
+        ASSERT_EQ(first(a), 0.5f < HashFloat(ctx.p, ctx.wo, ab, cKey));
+        selected += first(a);
+        different += first(a) != first(c);
+    }
+    // The default 50:50 mix retains both outcomes and distinct pairs do not
+    // reuse the same random dimension (even if concatenated names coincide).
+    EXPECT_NEAR(selected, 2048, 192);
+    EXPECT_NEAR(different, 2048, 192);
+}
+
+/* The null hypothesis will be rejected when the associated
+   p-value is below the significance level specified here. */
+#define CHI2_SLEVEL 0.01
+
+/* Resolution of the frequency table discretization. The azimuthal
+   resolution is twice this value. */
+#define CHI2_THETA_RES 80
+#define CHI2_PHI_RES (2 * CHI2_THETA_RES)
+
+/* Number of MC samples to compute the observed frequency table */
+#define CHI2_SAMPLECOUNT 1000000
+
+/* Minimum expected bin frequency. The chi^2 test does not
+   work reliably when the expected frequency in a cell is
+   low (e.g. less than 5), because normality assumptions
+   break down in this case. Therefore, the implementation
+   will merge such low-frequency cells when they fall below
+   the threshold specified here. */
+#define CHI2_MINFREQ 5
+
+/* Each provided BSDF will be tested for a few different
+   incident directions. The value specified here determines
+   how many tests will be executed per BSDF */
+#define CHI2_RUNS 5
+
+/// Regularized lower incomplete gamma function (based on code from Cephes)
+double RLGamma(double a, double x) {
+    const double epsilon = 0.000000000000001;
+    const double big = 4503599627370496.0;
+    const double bigInv = 2.22044604925031308085e-16;
+    if (a < 0 || x < 0) {
+        fprintf(stderr, "LLGamma: invalid arguments range!\n");
+        abort();
+    }
+
+    if (x == 0)
+        return 0.0f;
+
+    double ax = (a * std::log(x)) - x - [](double z) {
+        static constexpr double c[9] = {
+            0.99999999999980993, 676.5203681218851, -1259.1392167224028,
+            771.32342877765313, -176.61502916214059, 12.507343278686905,
+            -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7
+        };
+        if (z < 0.5)
+            return std::log(3.14159265358979323846 / std::sin(3.14159265358979323846 * z)) -
+                   [&](double w) {
+                       double x = c[0];
+                       for (int i = 1; i < 9; ++i) x += c[i] / (w + i - 1);
+                       double t = w + 6.5;
+                       return 0.5 * std::log(2.0 * 3.14159265358979323846) + (w - 0.5) * std::log(t) - t + std::log(x);
+                   }(1.0 - z);
+        double zm = z - 1.0;
+        double acc = c[0];
+        for (int i = 1; i < 9; ++i) acc += c[i] / (zm + i);
+        double t = zm + 7.5;
+        return 0.5 * std::log(2.0 * 3.14159265358979323846) + (zm + 0.5) * std::log(t) - t + std::log(acc);
+    }(a);
+    if (ax < -709.78271289338399)
+        return a < x ? 1.0 : 0.0;
+
+    if (x <= 1 || x <= a) {
+        double r2 = a;
+        double c2 = 1;
+        double ans2 = 1;
+
+        do {
+            r2 = r2 + 1;
+            c2 = c2 * x / r2;
+            ans2 += c2;
+        } while ((c2 / ans2) > epsilon);
+
+        return std::exp(ax) * ans2 / a;
+    }
+
+    int c = 0;
+    double y = 1 - a;
+    double z = x + y + 1;
+    double p3 = 1;
+    double q3 = x;
+    double p2 = x + 1;
+    double q2 = z * x;
+    double ans = p2 / q2;
+    double error;
+
+    do {
+        c++;
+        y += 1;
+        z += 2;
+        double yc = y * c;
+        double p = (p2 * z) - (p3 * yc);
+        double q = (q2 * z) - (q3 * yc);
+
+        if (q != 0) {
+            double nextans = p / q;
+            error = std::abs((ans - nextans) / nextans);
+            ans = nextans;
+        } else {
+            // zero div, skip
+            error = 1;
+        }
+
+        // shift
+        p3 = p2;
+        p2 = p;
+        q3 = q2;
+        q2 = q;
+
+        // normalize fraction when the numerator becomes large
+        if (std::abs(p) > big) {
+            p3 *= bigInv;
+            p2 *= bigInv;
+            q3 *= bigInv;
+            q2 *= bigInv;
+        }
+    } while (error > epsilon);
+
+    return 1.0 - (std::exp(ax) * ans);
+}
+
+/// Chi^2 distribution cumulative distribution function
+double Chi2CDF(double x, int dof) {
+    if (dof < 1 || x < 0) {
+        return 0.0;
+    } else if (dof == 2) {
+        return 1.0 - std::exp(-0.5 * x);
+    } else {
+        return (Float)RLGamma(0.5 * dof, 0.5 * x);
+    }
+}
+
+/// Adaptive Simpson integration over an 1D interval
+Float AdaptiveSimpson(const std::function<Float(Float)>& f, Float x0, Float x1,
+                      Float eps = 1e-6f, int depth = 6) {
+    int count = 0;
+    /* Define an recursive lambda function for integration over subintervals */
+    std::function<Float(Float, Float, Float, Float, Float, Float, Float, Float, int)>
+        integrate = [&](Float a, Float b, Float c, Float fa, Float fb, Float fc, Float I,
+                        Float eps, int depth) {
+            /* Evaluate the function at two intermediate points */
+            Float d = 0.5f * (a + b), e = 0.5f * (b + c), fd = f(d), fe = f(e);
+
+            /* Simpson integration over each subinterval */
+            Float h = c - a, I0 = (Float)(1.0 / 12.0) * h * (fa + 4 * fd + fb),
+                  I1 = (Float)(1.0 / 12.0) * h * (fb + 4 * fe + fc), Ip = I0 + I1;
+            ++count;
+
+            /* Stopping criterion from J.N. Lyness (1969)
+              "Notes on the adaptive Simpson quadrature routine" */
+            if (depth <= 0 || std::abs(Ip - I) < 15 * eps) {
+                // Richardson extrapolation
+                return Ip + (Float)(1.0 / 15.0) * (Ip - I);
+            }
+
+            return integrate(a, d, b, fa, fd, fb, I0, .5f * eps, depth - 1) +
+                   integrate(b, e, c, fb, fe, fc, I1, .5f * eps, depth - 1);
+        };
+    Float a = x0, b = 0.5f * (x0 + x1), c = x1;
+    Float fa = f(a), fb = f(b), fc = f(c);
+    Float I = (c - a) * (Float)(1.0 / 6.0) * (fa + 4 * fb + fc);
+    return integrate(a, b, c, fa, fb, fc, I, eps, depth);
+}
+
+/// Nested adaptive Simpson integration over a 2D rectangle
+Float AdaptiveSimpson2D(const std::function<Float(Float, Float)>& f, Float x0, Float y0,
+                        Float x1, Float y1, Float eps = 1e-6f, int depth = 6) {
+    /* Lambda function that integrates over the X axis */
+    auto integrate = [&](Float y) {
+        return AdaptiveSimpson([&](Float x) { return f(x, y); }, x0, x1, eps, depth);
+    };
+    Float value = AdaptiveSimpson(integrate, y0, y1, eps, depth);
+    return value;
+}
+
+/// Generate a histogram of the BSDF density function via MC sampling
+void FrequencyTable(const BSDF* bsdf, const Vector3f& wo, RNG& rng, int sampleCount,
+                    int thetaRes, int phiRes, Float* target) {
+    memset(target, 0, thetaRes * phiRes * sizeof(Float));
+
+    Float factorTheta = thetaRes / Pi, factorPhi = phiRes / (2 * Pi);
+
+    Vector3f wi;
+    for (int i = 0; i < sampleCount; ++i) {
+        Float u = rng.Uniform<Float>();
+        Point2f sample{rng.Uniform<Float>(), rng.Uniform<Float>()};
+        pstd::optional<BSDFSample> bs = bsdf->Sample_f(wo, u, sample);
+
+        if (!bs || bs->IsSpecular())
+            continue;
+
+        Vector3f wiL = bsdf->RenderToLocal(bs->wi);
+
+        Point2f coords(SafeACos(wiL.z) * factorTheta,
+                       std::atan2(wiL.y, wiL.x) * factorPhi);
+
+        if (coords.y < 0)
+            coords.y += 2 * Pi * factorPhi;
+
+        int thetaBin = std::min(std::max(0, (int)std::floor(coords.x)), thetaRes - 1);
+        int phiBin = std::min(std::max(0, (int)std::floor(coords.y)), phiRes - 1);
+
+        target[thetaBin * phiRes + phiBin] += 1;
+    }
+}
+
+// Numerically integrate the probability density function over rectangles in
+// spherical coordinates.
+void IntegrateFrequencyTable(const BSDF* bsdf, const Vector3f& wo, int sampleCount,
+                             int thetaRes, int phiRes, Float* target) {
+    memset(target, 0, thetaRes * phiRes * sizeof(Float));
+
+    Float factorTheta = Pi / thetaRes, factorPhi = (2 * Pi) / phiRes;
+
+    for (int i = 0; i < thetaRes; ++i) {
+        for (int j = 0; j < phiRes; ++j) {
+            *target++ =
+                sampleCount *
+                AdaptiveSimpson2D(
+                    [&](Float theta, Float phi) -> Float {
+                        Float cosTheta = std::cos(theta), sinTheta = std::sin(theta);
+                        Float cosPhi = std::cos(phi), sinPhi = std::sin(phi);
+                        Vector3f wiL(sinTheta * cosPhi, sinTheta * sinPhi, cosTheta);
+                        return bsdf->PDF(wo, bsdf->LocalToRender(wiL)) * sinTheta;
+                    },
+                    i* factorTheta, j* factorPhi, (i + 1) * factorTheta,
+                    (j + 1) * factorPhi);
+        }
+    }
+}
+
+/// Write the frequency tables to disk in a format that is nicely plottable by
+/// Octave and MATLAB
+void DumpTables(const Float* frequencies, const Float* expFrequencies, int thetaRes,
+                int phiRes, const char* filename) {
+    std::ofstream f(filename);
+
+    f << "frequencies = [ ";
+    for (int i = 0; i < thetaRes; ++i) {
+        for (int j = 0; j < phiRes; ++j) {
+            f << frequencies[i * phiRes + j];
+            if (j + 1 < phiRes)
+                f << ", ";
+        }
+        if (i + 1 < thetaRes)
+            f << "; ";
+    }
+    f << " ];" << std::endl << "expFrequencies = [ ";
+    for (int i = 0; i < thetaRes; ++i) {
+        for (int j = 0; j < phiRes; ++j) {
+            f << expFrequencies[i * phiRes + j];
+            if (j + 1 < phiRes)
+                f << ", ";
+        }
+        if (i + 1 < thetaRes)
+            f << "; ";
+    }
+    f << " ];" << std::endl
+      << "colormap(jet);" << std::endl
+      << "clf; subplot(2,1,1);" << std::endl
+      << "imagesc(frequencies);" << std::endl
+      << "title('Observed frequencies');" << std::endl
+      << "axis equal;" << std::endl
+      << "subplot(2,1,2);" << std::endl
+      << "imagesc(expFrequencies);" << std::endl
+      << "axis equal;" << std::endl
+      << "title('Expected frequencies');" << std::endl;
+    f.close();
+}
+
+/// Run A Chi^2 test based on the given frequency tables
+std::pair<bool, std::string> Chi2Test(const Float* frequencies,
+                                      const Float* expFrequencies, int thetaRes,
+                                      int phiRes, int sampleCount, Float minExpFrequency,
+                                      Float significanceLevel, int numTests) {
+    struct Cell {
+        Float expFrequency;
+        size_t index;
+    };
+
+    /* Sort all cells by their expected frequencies */
+    std::vector<Cell> cells(thetaRes * phiRes);
+    for (size_t i = 0; i < cells.size(); ++i) {
+        cells[i].expFrequency = expFrequencies[i];
+        cells[i].index = i;
+    }
+    std::sort(cells.begin(), cells.end(), [](const Cell& a, const Cell& b) {
+        return a.expFrequency < b.expFrequency;
+    });
+
+    /* Compute the Chi^2 statistic and pool cells as necessary */
+    Float pooledFrequencies = 0, pooledExpFrequencies = 0, chsq = 0;
+    int pooledCells = 0, dof = 0;
+
+    for (const Cell& c : cells) {
+        if (expFrequencies[c.index] == 0) {
+            if (frequencies[c.index] > sampleCount * 1e-5f) {
+                /* Uh oh: samples in a c that should be completely empty
+                   according to the probability density function. Ordinarily,
+                   even a single sample requires immediate rejection of the null
+                   hypothesis. But due to finite-precision computations and
+                   rounding
+                   errors, this can occasionally happen without there being an
+                   actual bug. Therefore, the criterion here is a bit more
+                   lenient. */
+
+                std::string result =
+                    StringPrintf("Encountered %f samples in a c with expected "
+                                 "frequency 0. Rejecting the null hypothesis!",
+                                 frequencies[c.index]);
+                return std::make_pair(false, result);
+            }
+        } else if (expFrequencies[c.index] < minExpFrequency) {
+            /* Pool cells with low expected frequencies */
+            pooledFrequencies += frequencies[c.index];
+            pooledExpFrequencies += expFrequencies[c.index];
+            pooledCells++;
+        } else if (pooledExpFrequencies > 0 && pooledExpFrequencies < minExpFrequency) {
+            /* Keep on pooling cells until a sufficiently high
+               expected frequency is achieved. */
+            pooledFrequencies += frequencies[c.index];
+            pooledExpFrequencies += expFrequencies[c.index];
+            pooledCells++;
+        } else {
+            Float diff = frequencies[c.index] - expFrequencies[c.index];
+            chsq += (diff * diff) / expFrequencies[c.index];
+            ++dof;
+        }
+    }
+
+    if (pooledExpFrequencies > 0 || pooledFrequencies > 0) {
+        Float diff = pooledFrequencies - pooledExpFrequencies;
+        chsq += (diff * diff) / pooledExpFrequencies;
+        ++dof;
+    }
+
+    /* All parameters are assumed to be known, so there is no
+       additional DF reduction due to model parameters */
+    dof -= 1;
+
+    if (dof <= 0) {
+        std::string result =
+            StringPrintf("The number of degrees of freedom %d is too low!", dof);
+        return std::make_pair(false, result);
+    }
+
+    /* Probability of obtaining a test statistic at least
+       as extreme as the one observed under the assumption
+       that the distributions match */
+    Float pval = 1 - (Float)Chi2CDF(chsq, dof);
+
+    /* Apply the Sidak correction term, since we'll be conducting multiple
+       independent
+       hypothesis tests. This accounts for the fact that the probability of a
+       failure
+       increases quickly when several hypothesis tests are run in sequence. */
+    Float alpha = 1.0f - std::pow(1.0f - significanceLevel, 1.0f / numTests);
+
+    if (pval < alpha || !std::isfinite(pval)) {
+        std::string result = StringPrintf("Rejected the null hypothesis (p-value = %f, "
+                                          "significance level = %f",
+                                          pval, alpha);
+        return std::make_pair(false, result);
+    } else {
+        return std::make_pair(true, std::string(""));
+    }
+}
+
+void TestBSDF(std::function<BSDF*(const SurfaceInteraction&, Allocator)> createBSDF,
+              const char* description) {
+    const int thetaRes = CHI2_THETA_RES;
+    const int phiRes = CHI2_PHI_RES;
+    const int sampleCount = CHI2_SAMPLECOUNT;
+    Float* frequencies = new Float[thetaRes * phiRes];
+    Float* expFrequencies = new Float[thetaRes * phiRes];
+    RNG rng;
+
+    int index = 0;
+    std::cout.precision(3);
+
+    // Create BSDF, which requires creating a Shape, casting a Ray that
+    // hits the shape to get a SurfaceInteraction object.
+    BSDF* bsdf = nullptr;
+    auto t = std::make_shared<const Transform>(RotateX(-90));
+    auto tInv = std::make_shared<const Transform>(Inverse(*t));
+    {
+        bool reverseOrientation = false;
+
+        std::shared_ptr<Disk> disk = std::make_shared<Disk>(
+            t.get(), tInv.get(), reverseOrientation, 0., 1., 0, 360.);
+        Point3f origin(0.1, 1,
+                       0);  // offset slightly so we don't hit center of disk
+        Vector3f direction(0, -1, 0);
+        Ray r(origin, direction);
+        auto si = disk->Intersect(r);
+        ASSERT_TRUE(si.has_value());
+        bsdf = createBSDF(si->intr, Allocator());
+    }
+
+    for (int k = 0; k < CHI2_RUNS; ++k) {
+        /* Randomly pick an outgoing direction on the hemisphere */
+        Point2f sample{rng.Uniform<Float>(), rng.Uniform<Float>()};
+        Vector3f woL = SampleCosineHemisphere(sample);
+        Vector3f wo = bsdf->LocalToRender(woL);
+
+        FrequencyTable(bsdf, wo, rng, sampleCount, thetaRes, phiRes, frequencies);
+
+        IntegrateFrequencyTable(bsdf, wo, sampleCount, thetaRes, phiRes, expFrequencies);
+
+        std::string filename =
+            StringPrintf("/tmp/chi2test_%s_%03i.m", description, ++index);
+        DumpTables(frequencies, expFrequencies, thetaRes, phiRes, filename.c_str());
+
+        auto result = Chi2Test(frequencies, expFrequencies, thetaRes, phiRes, sampleCount,
+                               CHI2_MINFREQ, CHI2_SLEVEL, CHI2_RUNS);
+        EXPECT_TRUE(result.first) << result.second << ", iteration " << k;
+    }
+
+    delete[] frequencies;
+    delete[] expFrequencies;
+}
+
+BSDF* createLambertian(const SurfaceInteraction& si, Allocator alloc) {
+    SampledSpectrum Kd(1.);
+    return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                                  alloc.new_object<DiffuseBxDF>(Kd));
+}
+
+TEST(BSDFSampling, Lambertian) {
+    TestBSDF(createLambertian, "Lambertian");
+}
+
+#if 1
+BSDF* createConductorMicrofacet(const SurfaceInteraction& si, Allocator alloc, float eta,
+                                float k, float roughx, float roughy) {
+    Float alphax = TrowbridgeReitzDistribution::RoughnessToAlpha(roughx);
+    Float alphay = TrowbridgeReitzDistribution::RoughnessToAlpha(roughy);
+    TrowbridgeReitzDistribution distrib(alphax, alphay);
+    return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                                  alloc.new_object<ConductorBxDF>(
+                                      distrib, SampledSpectrum(eta), SampledSpectrum(k)));
+}
+
+BSDF* createDielectricMicrofacet(const SurfaceInteraction& si, Allocator alloc, float ior,
+                                 float roughx, float roughy) {
+    Float alphax = TrowbridgeReitzDistribution::RoughnessToAlpha(roughx);
+    Float alphay = TrowbridgeReitzDistribution::RoughnessToAlpha(roughy);
+    TrowbridgeReitzDistribution distrib(alphax, alphay);
+    return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                                  alloc.new_object<DielectricBxDF>(ior, distrib));
+}
+
+TEST(BSDFSampling, TRCondIso) {
+    TestBSDF(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            return createConductorMicrofacet(si, alloc, 2.f, 4.f, 0.5, 0.5);
+        },
+        "TRCondIso");
+}
+
+TEST(BSDFSampling, TRCondAniso) {
+    TestBSDF(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            return createConductorMicrofacet(si, alloc, 2.f, 4.f, 0.3, 0.15);
+        },
+        "TRCondAniso");
+}
+
+TEST(BSDFSampling, TRDielIso) {
+    TestBSDF(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            return createDielectricMicrofacet(si, alloc, 1.5f, 0.5, 0.5);
+        },
+        "TRDielIso");
+}
+
+TEST(BSDFSampling, TRDielAniso) {
+    TestBSDF(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            return createDielectricMicrofacet(si, alloc, 1.5f, 0.3, 0.15);
+        },
+        "TRDielAniso");
+}
+
+TEST(BSDFSampling, TRDielIsoInv) {
+    TestBSDF(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            return createDielectricMicrofacet(si, alloc, 1 / 1.5f, 0.5, 0.5);
+        },
+        "TRDielIsoInv");
+}
+
+TEST(BSDFSampling, TRDielAnisoInv) {
+    TestBSDF(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            return createDielectricMicrofacet(si, alloc, 1 / 1.5f, 0.3, 0.15);
+        },
+        "TRDielAnisoInv");
+}
+#endif
+
+///////////////////////////////////////////////////////////////////////////
+// Energy Conservation Tests
+
+static void TestEnergyConservation(
+    std::function<BSDF*(const SurfaceInteraction&, Allocator)> createBSDF,
+    const char* description) {
+    RNG rng;
+
+    // Create BSDF, which requires creating a Shape, casting a Ray that
+    // hits the shape to get a SurfaceInteraction object.
+    auto t = std::make_shared<const Transform>(RotateX(-90));
+    auto tInv = std::make_shared<const Transform>(Inverse(*t));
+
+    bool reverseOrientation = false;
+    std::shared_ptr<Disk> disk =
+        std::make_shared<Disk>(t.get(), tInv.get(), reverseOrientation, 0., 1., 0, 360.);
+    Point3f origin(0.1, 1,
+                   0);  // offset slightly so we don't hit center of disk
+    Vector3f direction(0, -1, 0);
+    Ray r(origin, direction);
+    auto si = disk->Intersect(r);
+    ASSERT_TRUE(si.has_value());
+    BSDF* bsdf = createBSDF(si->intr, Allocator());
+
+    for (int i = 0; i < 10; ++i) {
+        Point2f uo{rng.Uniform<Float>(), rng.Uniform<Float>()};
+        Vector3f woL = SampleUniformHemisphere(uo);
+        Vector3f wo = bsdf->LocalToRender(woL);
+
+        const int nSamples = 16384;
+        SampledSpectrum Lo(0.f);
+        for (int j = 0; j < nSamples; ++j) {
+            Float u = rng.Uniform<Float>();
+            Point2f ui{rng.Uniform<Float>(), rng.Uniform<Float>()};
+            pstd::optional<BSDFSample> bs = bsdf->Sample_f(wo, u, ui);
+            if (bs)
+                Lo += bs->f * AbsDot(bs->wi, si->intr.n) / bs->pdf;
+        }
+        Lo /= nSamples;
+
+        EXPECT_LT(Lo.MaxComponentValue(), 1.01)
+            << description << ": Lo = " << Lo << ", wo = " << wo;
+    }
+}
+
+TEST(BSDFEnergyConservation, LambertianReflection) {
+    TestEnergyConservation(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            return alloc.new_object<BSDF>(
+                si.shading.n, si.shading.dpdu,
+                alloc.new_object<DiffuseBxDF>(SampledSpectrum(1.f)));
+        },
+        "LambertianReflection");
+}
+
+#if 0
+TEST(BSDFEnergyConservation,
+     MicrofacetReflectionBxDFTrowbridgeReitz_alpha0_1_dielectric1_5) {
+    TestEnergyConservation(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            FresnelHandle fresnel = alloc.new_object<FresnelDielectric>(1.f, 1.5f);
+            TrowbridgeReitzDistribution distrib(0.1, 0.1);
+            return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                alloc.new_object<MicrofacetReflectionBxDF>(distrib, fresnel));
+        },
+        "MicrofacetReflectionBxDF, Fresnel dielectric, TrowbridgeReitz alpha "
+        "0.1");
+}
+
+TEST(BSDFEnergyConservation,
+     MicrofacetReflectionBxDFTrowbridgeReitz_alpha1_5_dielectric1_5) {
+    TestEnergyConservation(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            FresnelHandle fresnel = alloc.new_object<FresnelDielectric>(1.f, 1.5f);
+            TrowbridgeReitzDistribution distrib(1.5, 1.5);
+            return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                alloc.new_object<MicrofacetReflectionBxDF>(distrib, fresnel));
+        },
+        "MicrofacetReflectionBxDF, Fresnel dielectric, TrowbridgeReitz alpha "
+        "1.5");
+}
+
+TEST(BSDFEnergyConservation,
+     MicrofacetReflectionBxDFTrowbridgeReitz_alpha0_01_dielectric1_5) {
+    TestEnergyConservation(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            FresnelHandle fresnel = alloc.new_object<FresnelDielectric>(1.f, 1.5f);
+            TrowbridgeReitzDistribution distrib(0.01, 0.01);
+            return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                alloc.new_object<MicrofacetReflectionBxDF>(distrib, fresnel));
+        },
+        "MicrofacetReflectionBxDF, Fresnel dielectric, TrowbridgeReitz alpha "
+        "0.01");
+}
+
+TEST(BSDFEnergyConservation, MicrofacetReflectionBxDFTrowbridgeReitz_alpha0_1_conductor) {
+    TestEnergyConservation(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+            SampledSpectrum etaT = GetNamedSpectrum("metal-Al-eta").Sample(lambda);
+            SampledSpectrum K = GetNamedSpectrum("metal-Al-k").Sample(lambda);
+            FresnelHandle fresnel = alloc.new_object<FresnelConductor>(etaT, K);
+            TrowbridgeReitzDistribution distrib(0.1, 0.1);
+            return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                alloc.new_object<MicrofacetReflectionBxDF>(distrib, fresnel));
+        },
+        "MicrofacetReflectionBxDF, Fresnel conductor, TrowbridgeReitz alpha "
+        "0.1");
+}
+
+TEST(BSDFEnergyConservation, MicrofacetReflectionBxDFTrowbridgeReitz_alpha1_5_conductor) {
+    TestEnergyConservation(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+            SampledSpectrum etaT = GetNamedSpectrum("metal-Al-eta").Sample(lambda);
+            SampledSpectrum K = GetNamedSpectrum("metal-Al-k").Sample(lambda);
+            FresnelHandle fresnel = alloc.new_object<FresnelConductor>(etaT, K);
+            TrowbridgeReitzDistribution distrib(1.5, 1.5);
+            return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                alloc.new_object<MicrofacetReflectionBxDF>(distrib, fresnel));
+        },
+        "MicrofacetReflectionBxDF, Fresnel conductor, TrowbridgeReitz alpha "
+        "1.5");
+}
+
+TEST(BSDFEnergyConservation,
+     MicrofacetReflectionBxDFTrowbridgeReitz_alpha0_01_conductor) {
+    TestEnergyConservation(
+        [](const SurfaceInteraction& si, Allocator alloc) -> BSDF* {
+            SampledWavelengths lambda = SampledWavelengths::SampleUniform(0.5);
+            SampledSpectrum etaT = GetNamedSpectrum("metal-Al-eta").Sample(lambda);
+            SampledSpectrum K = GetNamedSpectrum("metal-Al-k").Sample(lambda);
+            FresnelHandle fresnel = alloc.new_object<FresnelConductor>(etaT, K);
+
+            TrowbridgeReitzDistribution distrib(0.01, 0.01);
+            return alloc.new_object<BSDF>(si.shading.n, si.shading.dpdu,
+                alloc.new_object<MicrofacetReflectionBxDF>(distrib, fresnel));
+        },
+        "MicrofacetReflectionBxDF, Fresnel conductor, TrowbridgeReitz alpha "
+        "0.01");
+}
+#endif
+
+// Hair Tests
+#if 0
+TEST(Hair, Reciprocity) {
+  RNG rng;
+  for (int i = 0; i < 10; ++i) {
+    Hair h(-1 + 2 * rng.Uniform<Float>(), 1.55,
+           HairBSDF::SigmaAFromConcentration(.3 + 7.7 * rng.Uniform<Float>()),
+           .1 + .9 * rng.Uniform<Float>(),
+           .1 + .9 * rng.Uniform<Float>());
+    Vector3f wi = SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
+    Vector3f wo = SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
+    Spectrum a = h.f(wi, wo) * AbsCosTheta(wo);
+    Spectrum b = h.f(wo, wi) * AbsCosTheta(wi);
+    EXPECT_EQ(a.y(), b.y()) << h << ", a = " << a << ", b = " << b << ", wi = " << wi
+                    << ", wo = " << wo;
+  }
+}
+
+#endif
+
+TEST(Hair, WhiteFurnace) {
+    RNG rng;
+    Vector3f wo = SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
+    for (Float beta_m = .1; beta_m < 1; beta_m += .2) {
+        for (Float beta_n = .1; beta_n < 1; beta_n += .2) {
+            // Estimate reflected uniform incident radiance from hair
+            Float ySum = 0;
+
+            // More samples for the smooth case, since we're sampling blindly.
+            int count = (beta_m < .5 || beta_n < .5) ? 100000 : 20000;
+
+            if (NSpectrumSamples < 4) count *= 4;
+
+            for (int i = 0; i < count; ++i) {
+                SampledWavelengths lambda =
+                    SampledWavelengths::SampleVisible(RadicalInverse(0, i));
+
+                Float h = Clamp(-1 + 2. * RadicalInverse(1, i), -.999999, .999999);
+                SampledSpectrum sigma_a(0.f);
+                HairBxDF hair(h, 1.55, sigma_a, beta_m, beta_n, 0.f);
+                Vector3f wi =
+                    SampleUniformSphere({RadicalInverse(2, i), RadicalInverse(3, i)});
+
+                SampledSpectrum f =
+                    hair.f(wo, wi, TransportMode::Radiance) * AbsCosTheta(wi);
+                ySum += f.y(lambda);
+            }
+
+            Float avg = ySum / (count * UniformSpherePDF());
+            EXPECT_TRUE(avg >= .95 && avg <= 1.05) << avg;
+        }
+    }
+}
+
+TEST(Hair, HOnTheEdge) {
+    Vector3f wo(0.54986966, 0.03359017, 0.83457476),
+        wi(-0.37383357, -0.91920084, 0.12376696);
+    Float h = -1, beta_m = .1, beta_n = .1;
+    SampledSpectrum sigma_a(0.f);
+    HairBxDF hair(h, 1.55, sigma_a, beta_m, beta_n, 0.f);
+
+    SampledSpectrum f = hair.f(wo, wi, TransportMode::Radiance);
+}
+
+TEST(Hair, WhiteFurnaceSampled) {
+    RNG rng;
+    Vector3f wo = SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
+    for (Float beta_m = .1; beta_m < 1; beta_m += .2) {
+        for (Float beta_n = .1; beta_n < 1; beta_n += .2) {
+            Float ySum = 0;
+
+            int count = 10000;
+            for (int i = 0; i < count; ++i) {
+                SampledWavelengths lambda =
+                    SampledWavelengths::SampleVisible(RadicalInverse(0, i));
+                Float h = Clamp(-1 + 2. * RadicalInverse(1, i), -.999999, .999999);
+
+                SampledSpectrum sigma_a(0.f);
+                HairBxDF hair(h, 1.55, sigma_a, beta_m, beta_n, 0.f);
+
+                Float uc = RadicalInverse(2, i);
+                Point2f u(RadicalInverse(3, i), RadicalInverse(4, i));
+
+                pstd::optional<BSDFSample> bs = hair.Sample_f(
+                    wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+                if (bs) {
+                    SampledSpectrum f = bs->f * AbsCosTheta(bs->wi) / bs->pdf;
+                    ySum += f.y(lambda);
+                }
+            }
+
+            Float avg = ySum / count;
+            EXPECT_TRUE(avg >= .99 && avg <= 1.01) << avg;
+        }
+    }
+}
+
+TEST(Hair, SamplingWeights) {
+    RNG rng;
+    for (Float beta_m = .1; beta_m < 1; beta_m += .2)
+        for (Float beta_n = .4; beta_n < 1; beta_n += .2) {
+            int count = 10000;
+            for (int i = 0; i < count; ++i) {
+                Float h = Clamp(-1 + 2. * RadicalInverse(0, i), -.999999, .999999);
+
+                // Check _HairBxDF::Sample\_f()_ sample weight
+                SampledSpectrum sigma_a(0.);
+                HairBxDF hair(h, 1.55, sigma_a, beta_m, beta_n, 0.f);
+
+                Vector3f wo =
+                    SampleUniformSphere({RadicalInverse(1, i), RadicalInverse(2, i)});
+                Float uc = RadicalInverse(3, i);
+                Point2f u = {RadicalInverse(4, i), RadicalInverse(5, i)};
+                pstd::optional<BSDFSample> bs = hair.Sample_f(
+                    wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+                if (bs) {
+                    Float sum = 0;
+                    int ny = 20;
+                    for (Float u : Stratified1D(ny)) {
+                        SampledWavelengths lambda = SampledWavelengths::SampleVisible(u);
+                        sum += bs->f.y(lambda) * AbsCosTheta(bs->wi) / bs->pdf;
+                    }
+
+                    // Verify that hair BSDF sample weight is close to 1 for
+                    // _wi_
+                    Float avg = sum / ny;
+                    EXPECT_GT(avg, 0.99);
+                    EXPECT_LT(avg, 1.01);
+                }
+            }
+        }
+}
+
+TEST(Hair, SamplingConsistency) {
+    RNG rng;
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5);
+    for (Float beta_m = .2; beta_m < 1; beta_m += .2)
+        for (Float beta_n = .4; beta_n < 1; beta_n += .2) {
+            // Declare variables for hair sampling test
+            const int count = 64 * 1024;
+            SampledSpectrum sigma_a(.25);
+            Vector3f wo =
+                SampleUniformSphere({rng.Uniform<Float>(), rng.Uniform<Float>()});
+            auto Li = [](const Vector3f& w) { return SampledSpectrum(w.z * w.z); };
+            SampledSpectrum fImportance(0.), fUniform(0.);
+            for (int i = 0; i < count; ++i) {
+                // Compute estimates of scattered radiance for hair sampling
+                // test
+                Float h = -1 + 2 * rng.Uniform<Float>();
+                HairBxDF hair(h, 1.55, sigma_a, beta_m, beta_n, 0.f);
+                Vector3f wi;
+                Float uc = rng.Uniform<Float>();
+                Point2f u = {rng.Uniform<Float>(), rng.Uniform<Float>()};
+                pstd::optional<BSDFSample> bs = hair.Sample_f(
+                    wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+                if (bs)
+                    fImportance +=
+                        bs->f * Li(bs->wi) * AbsCosTheta(bs->wi) / (count * bs->pdf);
+                wi = SampleUniformSphere(u);
+                fUniform += hair.f(wo, wi, TransportMode::Radiance) * Li(wi) *
+                            AbsCosTheta(wi) / (count * UniformSpherePDF());
+            }
+            // Verify consistency of estimated hair reflected radiance values
+            Float err =
+                std::abs(fImportance.y(lambda) - fUniform.y(lambda)) / fUniform.y(lambda);
+            EXPECT_LT(err, 0.05);
+        }
+}
+
+#ifndef PBRT_FLOAT_AS_DOUBLE
+TEST(LayeredBxDF, ReferenceRandomWalk) {
+    // v4 CPU reference (seed 0, explicit left-to-right RNG draw order).
+    CoatedDiffuseBxDF coat(DielectricBxDF(1.5f, TrowbridgeReitzDistribution(.27f, .54f)),
+                           DiffuseBxDF(SampledSpectrum(.7f)), .3f,
+                           SampledSpectrum(.65f), .25f, 10, 3);
+    Vector3f wo(.36f, .48f, .8f), wi(-.48f, .36f, .8f);
+    auto mode = TransportMode::Radiance;
+    EXPECT_NEAR(coat.f(wo, wi, mode)[0], .09083315f, 2e-6f);
+    EXPECT_NEAR(coat.PDF(wo, wi, mode), .47917953f, 2e-6f);
+    Point2f u(.0625f, .875f);
+    auto bs = coat.Sample_f(wo, .825f, u, mode);
+    ASSERT_TRUE(bool(bs));
+    EXPECT_NEAR(bs->wi.x, -.73519409f, 2e-5f);
+    EXPECT_NEAR(bs->wi.y, -.14317164f, 2e-5f);
+    EXPECT_NEAR(bs->wi.z, .66256452f, 2e-5f);
+}
+#endif  // !PBRT_FLOAT_AS_DOUBLE
+
+TEST(LayeredBxDF, CoatedConductorWalk) {
+    if (sizeof(Float) != sizeof(float)) return;
+    // Explicit left-to-right CPU stream. This sample needs more than one internal bounce.
+    Vector3f wo(.36f, .48f, .8f), wi(-.48f, .36f, .8f);
+    auto mode = TransportMode::Radiance;
+    for (int depth : {1, 10}) {
+        CoatedConductorBxDF coat(
+            DielectricBxDF(1.5f, TrowbridgeReitzDistribution(.27f, .54f)),
+            ConductorBxDF(TrowbridgeReitzDistribution(.32f, .48f),
+                          SampledSpectrum(.2f), SampledSpectrum(3.f)),
+            .3f, SampledSpectrum(.65f), .25f, depth, 3);
+        EXPECT_NEAR(coat.f(wo, wi, mode)[0], depth == 1 ? .069969110f : .080240548f, 2e-6f);
+        EXPECT_NEAR(coat.PDF(wo, wi, mode), .314245194f, 2e-6f);
+        auto bs = coat.Sample_f(wo, .825f, Point2f(.25f, .5f), mode);
+        ASSERT_EQ(depth == 10, bool(bs));
+        if (!bs) continue;
+        EXPECT_TRUE(bs->pdfIsProportional);
+        EXPECT_NEAR(bs->wi.x, .713370562f, 2e-5f);
+        EXPECT_NEAR(bs->wi.y, -.222642660f, 2e-5f);
+        EXPECT_NEAR(bs->wi.z, .664478719f, 2e-5f);
+        EXPECT_NEAR(bs->f[0], 3.40434813f, 2e-5f);
+        EXPECT_NEAR(bs->pdf, 2.57429481f, 2e-5f);
+    }
+}
+
+TEST(LayeredBxDF, CoatedDiffuseMISConsistency) {
+    RNG rng(1337);
+    TrowbridgeReitzDistribution distrib(0.25f, 0.25f);
+    CoatedDiffuseBxDF bxdf(DielectricBxDF(2.0f, distrib),
+                           DiffuseBxDF(SampledSpectrum(0.8f)), 0.01f,
+                           SampledSpectrum(0.f), 0.f, 10, 1);
+
+    Vector3f wo = Normalize(Vector3f(0.3f, 0.2f, 0.9f));
+    const int nSamples = 100000;
+    double estSample = 0.0;
+    double estEval = 0.0;
+    for (int i = 0; i < nSamples; ++i) {
+        Float uc = rng.Uniform<Float>();
+        Point2f u(rng.Uniform<Float>(), rng.Uniform<Float>());
+        pstd::optional<BSDFSample> bs = bxdf.Sample_f(
+            wo, uc, u, TransportMode::Radiance, BxDFReflTransFlags::All);
+        if (bs && bs->pdf > 0)
+            estSample += bs->f[0] * AbsCosTheta(bs->wi) / bs->pdf;
+
+        Vector3f wi = SampleCosineHemisphere(
+            Point2f(rng.Uniform<Float>(), rng.Uniform<Float>()));
+        Float pdf = CosineHemispherePDF(AbsCosTheta(wi));
+        estEval += bxdf.f(wo, wi, TransportMode::Radiance)[0] * AbsCosTheta(wi) / pdf;
+    }
+    estSample /= nSamples;
+    estEval /= nSamples;
+    EXPECT_NEAR(estEval, estSample, 0.02 * estSample);
+}
+
+#ifndef PBRT_FLOAT_AS_DOUBLE
+// First rough-conductor sphere hits from fog_surface and smooth sphere wo
+// normalization from homogeneous. A one-ULP change in the outgoing ray
+// direction reseeds downstream medium transmittance.
+TEST(TrowbridgeReitz, RoughConductorBounce) {
+    const Float alpha = TrowbridgeReitzDistribution::RoughnessToAlpha(0.004f);
+    const TrowbridgeReitzDistribution tr(alpha, alpha);
+    const struct {
+        Vector3f wo;
+        Point2f u;
+        Vector3f wm;
+        Vector3f wi;
+    } cases[] = {
+        {{0.0748259351f, -0.539746225f, 0.838495791f},
+         {0.536929667f, 0.768321812f},
+         {0.0181211028f, -0.0713120326f, 0.997289479f},
+         {-0.0430752486f, 0.414797664f, 0.908893704f}},
+        {{0.154942557f, -0.385954171f, 0.909413159f},
+         {0.703384399f, 0.435094833f},
+         {-0.094617486f, 0.000814467552f, 0.99551332f},
+         {-0.323429465f, 0.387404501f, 0.863313854f}},
+        {{-0.169227242f, -0.979860902f, 0.105994344f},
+         {0.220560879f, 0.349122852f},
+         {-0.018683264f, -0.00199295301f, 0.999823511f},
+         {0.165076181f, 0.979418099f, 0.116146781f}},
+        {{-0.0236604866f, -0.710722804f, 0.703074217f},
+         {0.306129426f, 0.700215697f},
+         {-0.0149773126f, -0.0451674126f, 0.998867095f},
+         {0.00165181747f, 0.644350767f, 0.764728189f}},
+    };
+    for (const auto &c : cases) {
+        Vector3f wm = tr.Sample_wm(c.wo, c.u);
+        EXPECT_EQ(wm.x, c.wm.x);
+        EXPECT_EQ(wm.y, c.wm.y);
+        EXPECT_EQ(wm.z, c.wm.z);
+        Vector3f wi = Reflect(c.wo, wm);
+        EXPECT_EQ(wi.x, c.wi.x);
+        EXPECT_EQ(wi.y, c.wi.y);
+        EXPECT_EQ(wi.z, c.wi.z);
+    }
+
+    Transform xf = Translate(Vector3f(0.5f, 0.8f, 0.3f));
+    const struct {
+        Vector3f in, out;
+    } woCases[] = {
+        {{-0.155754045f, 0.189785764f, -0.969392538f},
+         {-0.15575406f, 0.189785793f, -0.969392657f}},
+        {{-0.928766847f, 0.235937655f, 0.285876602f},
+         {-0.928766906f, 0.23593767f, 0.285876632f}},
+    };
+    for (const auto &c : woCases) {
+        SurfaceInteraction si(Point3fi(Point3f(0, 0, 1)), Point2f(0, 0), c.in,
+                              Vector3f(1, 0, 0), Vector3f(0, 1, 0), Normal3f(0, 0, 0),
+                              Normal3f(0, 0, 0), 0.f, false);
+        SurfaceInteraction world = xf(si);
+        EXPECT_EQ(world.wo.x, c.out.x);
+        EXPECT_EQ(world.wo.y, c.out.y);
+        EXPECT_EQ(world.wo.z, c.out.z);
+    }
+}
+
+TEST(BSDFParity, CoatingDielectricConductorExactBits) {
+    auto bf = [](uint32_t h) {
+        float f;
+        std::memcpy(&f, &h, sizeof(f));
+        return f;
+    };
+    auto fb = [](float f) {
+        uint32_t h;
+        std::memcpy(&h, &f, sizeof(h));
+        return h;
+    };
+
+    // 1. CoatedDiffuseBxDF BSDF::f / BSDF::PDF / BSDF::f_and_PDF T/N order
+    Vector3f ns(bf(0x3f3e3ce9u), bf(0xbeca1018u), bf(0xbf0a5740u));
+    Vector3f dpdu(bf(0x3ffdeb70u), bf(0x406f0f5eu), 0.f);
+    Vector3f wo(bf(0x3f206ad1u), bf(0xbe5de59du), bf(0xbf3fa330u));
+    Vector3f wi(bf(0x3f2e692bu), bf(0x3d06cba9u), bf(0xbf3b349au));
+    float cdAlpha = TrowbridgeReitzDistribution::RoughnessToAlpha(0.16f);
+    TrowbridgeReitzDistribution cdTr(cdAlpha, cdAlpha);
+    CoatedDiffuseBxDF cd(DielectricBxDF(1.5f, cdTr), DiffuseBxDF(SampledSpectrum(0.5f)),
+                         0.6f, SampledSpectrum(0.8f), 0.f, 10, 1);
+    BSDF bsdf(Normal3f(ns), dpdu, &cd);
+    EXPECT_EQ(fb(bsdf.f(wo, wi)[0]), 0x3cdfa628u);
+    EXPECT_EQ(fb(bsdf.PDF(wo, wi)), 0x3ee16388u);
+    Float fpPdf = 0.f;
+    SampledSpectrum fp = bsdf.f_and_PDF(wo, wi, &fpPdf);
+    EXPECT_EQ(fb(fp[0]), 0x3cdfa628u);
+    EXPECT_EQ(fb(fpPdf), 0x3ee16388u);
+
+    // 2. Rough DielectricBxDF::Sample_f separate-Z dotWoWm (transmission & reflection)
+    TrowbridgeReitzDistribution dTr(0.1f, 0.1f);
+    DielectricBxDF diel(1.5f, dTr);
+    Vector3f dwo(bf(0xbf3c6bbeu), bf(0xbe206654u), bf(0x3f28994eu));
+    Point2f du(bf(0x3dd5a1a4u), bf(0x3f525fedu));
+    auto bsT = diel.Sample_f(dwo, bf(0x3e6ade90u), du, TransportMode::Radiance,
+                             BxDFReflTransFlags::All);
+    ASSERT_TRUE(bsT.has_value());
+    EXPECT_EQ(fb(bsT->f[0]), 0x4263c1eeu);
+    EXPECT_EQ(fb(bsT->pdf), 0x42db1ea8u);
+    EXPECT_EQ(fb(bsT->wi.x), 0x3f01c24bu);
+    EXPECT_EQ(fb(bsT->wi.y), 0x3dea6407u);
+    EXPECT_EQ(fb(bsT->wi.z), 0xbf5ab959u);
+
+    auto bsR = diel.Sample_f(dwo, 0.01f, du, TransportMode::Radiance,
+                             BxDFReflTransFlags::All);
+    ASSERT_TRUE(bsR.has_value());
+    EXPECT_EQ(fb(bsR->f[0]), 0x3f17df7au);
+    EXPECT_EQ(fb(bsR->pdf), 0x3edb64e0u);
+    EXPECT_EQ(fb(bsR->wi.x), 0x3f2ea7f6u);
+    EXPECT_EQ(fb(bsR->wi.y), 0x3dfca467u);
+    EXPECT_EQ(fb(bsR->wi.z), 0x3f387b9eu);
+
+    // 3. ConductorBxDF::PDF exact order
+    TrowbridgeReitzDistribution cTr(0.004f, 0.004f);
+    ConductorBxDF cond(cTr, SampledSpectrum(1.f), SampledSpectrum(1.f));
+    Vector3f cwo(-0.119135745f, -0.950510204f, 0.28694433f);
+    Vector3f cwi(0.296195149f, -0.338735878f, 0.893043399f);
+    EXPECT_EQ(fb(cond.PDF(cwo, cwi, TransportMode::Radiance, BxDFReflTransFlags::All)),
+              0x377729fdu);
+    Float cfpPdf = 0.f;
+    (void)cond.f_and_PDF(cwo, cwi, &cfpPdf, TransportMode::Radiance);
+    EXPECT_EQ(fb(cfpPdf), 0x377729fdu);
+}
+#endif
+
+TEST(DielectricBxDF, UnitEtaFlagsAndEtapPrecision) {
+    TrowbridgeReitzDistribution rough(0.2f, 0.2f);
+    DielectricBxDF unitEta(Float(1.0), rough);
+    EXPECT_EQ(unitEta.Flags(), BxDFFlags::SpecularTransmission);
+
+    Float eta = Float(1.5000001234567);
+    DielectricBxDF bxdf(eta, rough);
+    Vector3f wo = Normalize(Vector3f(0.2f, 0.3f, 0.9f));
+    Vector3f wi = Normalize(Vector3f(-0.1f, -0.2f, -0.95f));
+    SampledSpectrum f = bxdf.f(wo, wi, TransportMode::Radiance);
+    Float pdf = bxdf.PDF(wo, wi, TransportMode::Radiance);
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        EXPECT_TRUE(std::isfinite(f[i]));
+    EXPECT_TRUE(std::isfinite(pdf));
+    EXPECT_GT(pdf, Float(0));
+}

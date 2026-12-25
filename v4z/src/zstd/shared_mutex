@@ -1,0 +1,35 @@
+#pragma once
+#include "sys/thread.h"
+#include <mutex>
+namespace std {
+
+class shared_mutex {
+    SysRwLock _rw{};
+public:
+    constexpr shared_mutex() noexcept { _rw.state = 0; _rw.waiters = 0; }
+    shared_mutex(const shared_mutex &) = delete;
+    shared_mutex &operator=(const shared_mutex &) = delete;
+    void lock() { sys_rwlock_wrlock(&_rw); }
+    bool try_lock() { return sys_rwlock_try_wrlock(&_rw); }
+    void unlock() { sys_rwlock_wrunlock(&_rw); }
+    void lock_shared() { sys_rwlock_rdlock(&_rw); }
+    bool try_lock_shared() { return sys_rwlock_try_rdlock(&_rw); }
+    void unlock_shared() { sys_rwlock_rdunlock(&_rw); }
+};
+
+template <class M>
+class shared_lock {
+    M *_m = nullptr;
+    bool _owns = false;
+public:
+    shared_lock() noexcept = default;
+    explicit shared_lock(M &m) : _m(&m), _owns(true) { _m->lock_shared(); }
+    shared_lock(M &m, defer_lock_t) noexcept : _m(&m), _owns(false) {}
+    shared_lock(shared_lock &&o) noexcept : _m(o._m), _owns(o._owns) { o._m = nullptr; o._owns = false; }
+    ~shared_lock() { if (_owns) _m->unlock_shared(); }
+    void lock() { _m->lock_shared(); _owns = true; }
+    void unlock() { _m->unlock_shared(); _owns = false; }
+    bool owns_lock() const noexcept { return _owns; }
+};
+
+} // namespace std

@@ -1,0 +1,18 @@
+#pragma once
+#include <ctype.h>
+namespace std {
+struct locale {
+    locale() = default;
+    static locale classic() { return locale(); }
+};
+template <class CharT> struct ctype;
+template <> struct ctype<char> {
+    char tolower(char c) const { return static_cast<char>(::tolower(static_cast<unsigned char>(c))); }
+    char toupper(char c) const { return static_cast<char>(::toupper(static_cast<unsigned char>(c))); }
+};
+template <class Facet>
+const Facet &use_facet(const locale &) {
+    static const Facet f{};
+    return f;
+}
+} // namespace std

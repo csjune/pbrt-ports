@@ -1,0 +1,16 @@
+#pragma once
+#include <stdio.h>
+namespace std {
+using ::FILE; using ::size_t; using ::fpos_t;
+using ::stdin; using ::stdout; using ::stderr;
+using ::fopen; using ::fclose; using ::fflush;
+using ::fread; using ::fwrite;
+using ::fgetc; using ::getc; using ::getchar; using ::ungetc; using ::fgets;
+using ::fputc; using ::putc; using ::putchar; using ::fputs; using ::puts;
+using ::feof; using ::ferror; using ::clearerr; using ::setvbuf;
+using ::fseek; using ::ftell; using ::rewind;
+using ::remove; using ::rename;
+using ::printf; using ::vprintf; using ::fprintf; using ::vfprintf;
+using ::sprintf; using ::vsprintf; using ::snprintf; using ::vsnprintf;
+using ::sscanf; using ::vsscanf; using ::fscanf;
+}

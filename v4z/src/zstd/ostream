@@ -1,0 +1,71 @@
+#pragma once
+#include <ios>
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <string_view>
+namespace std {
+
+class ostream : public ios_base {
+protected:
+    virtual void write_bytes(const char *s, size_t n) {
+        if (n > 0 && _fp) { if (fwrite(s, 1, n, _fp) != n) setstate(badbit); }
+    }
+    virtual void flush_impl() { if (_fp) fflush(_fp); }
+    FILE *_fp = nullptr;
+public:
+    ostream() = default;
+    explicit ostream(FILE *fp) : _fp(fp) {}
+    virtual ~ostream() = default;
+
+    ostream &put(char c) { write_bytes(&c, 1); return *this; }
+    ostream &write(const char *s, streamsize n) { if (n > 0) write_bytes(s, static_cast<size_t>(n)); return *this; }
+    ostream &flush() { flush_impl(); return *this; }
+    ostream &seekp(streamoff off, seekdir way = beg) {
+        if (_fp) {
+            int w = (way == cur) ? SEEK_CUR : (way == end ? SEEK_END : SEEK_SET);
+            if (fseek(_fp, static_cast<long>(off), w) != 0) setstate(failbit);
+        }
+        return *this;
+    }
+    streamoff tellp() { return _fp ? static_cast<streamoff>(ftell(_fp)) : static_cast<streamoff>(-1); }
+
+    ostream &operator<<(ostream &(*manip)(ostream &)) { return manip(*this); }
+    ostream &operator<<(ios_base &(*manip)(ios_base &)) { manip(*this); return *this; }
+    ostream &operator<<(const char *s) { if (s) write_bytes(s, strlen(s)); return *this; }
+    ostream &operator<<(char c) { write_bytes(&c, 1); return *this; }
+    ostream &operator<<(unsigned char c) { return *this << static_cast<char>(c); }
+    ostream &operator<<(signed char c) { return *this << static_cast<char>(c); }
+    ostream &operator<<(bool v) {
+        if (_flags & boolalpha) return *this << (v ? "true" : "false");
+        return *this << (v ? '1' : '0');
+    }
+    ostream &operator<<(int v) { char b[32]; int n = snprintf(b, sizeof(b), (_flags & hex) ? "%x" : "%d", v); if (n > 0) write_bytes(b, n); return *this; }
+    ostream &operator<<(unsigned int v) { char b[32]; int n = snprintf(b, sizeof(b), (_flags & hex) ? "%x" : "%u", v); if (n > 0) write_bytes(b, n); return *this; }
+    ostream &operator<<(long v) { char b[32]; int n = snprintf(b, sizeof(b), (_flags & hex) ? "%lx" : "%ld", v); if (n > 0) write_bytes(b, n); return *this; }
+    ostream &operator<<(unsigned long v) { char b[32]; int n = snprintf(b, sizeof(b), (_flags & hex) ? "%lx" : "%lu", v); if (n > 0) write_bytes(b, n); return *this; }
+    ostream &operator<<(long long v) { char b[32]; int n = snprintf(b, sizeof(b), (_flags & hex) ? "%llx" : "%lld", v); if (n > 0) write_bytes(b, n); return *this; }
+    ostream &operator<<(unsigned long long v) { char b[32]; int n = snprintf(b, sizeof(b), (_flags & hex) ? "%llx" : "%llu", v); if (n > 0) write_bytes(b, n); return *this; }
+    ostream &operator<<(short v) { return *this << static_cast<int>(v); }
+    ostream &operator<<(unsigned short v) { return *this << static_cast<unsigned int>(v); }
+    ostream &operator<<(double v) {
+        char fmt[32], b[64];
+        if (_flags & fixed) snprintf(fmt, sizeof(fmt), "%%.%df", int(_prec));
+        else if (_flags & scientific) snprintf(fmt, sizeof(fmt), "%%.%de", int(_prec));
+        else snprintf(fmt, sizeof(fmt), "%%.%dg", int(_prec));
+        int n = snprintf(b, sizeof(b), fmt, v);
+        if (n > 0) write_bytes(b, n);
+        return *this;
+    }
+    ostream &operator<<(float v) { return *this << static_cast<double>(v); }
+    ostream &operator<<(long double v) { return *this << static_cast<double>(v); }
+    ostream &operator<<(const void *p) { char b[32]; int n = snprintf(b, sizeof(b), "%p", p); if (n > 0) write_bytes(b, n); return *this; }
+    ostream &operator<<(nullptr_t) { return *this << "nullptr"; }
+};
+
+inline ostream &endl(ostream &os) { os.put('\n'); os.flush(); return os; }
+inline ostream &flush(ostream &os) { os.flush(); return os; }
+inline ostream &operator<<(ostream &os, const string &s) { os.write(s.data(), static_cast<streamsize>(s.size())); return os; }
+inline ostream &operator<<(ostream &os, string_view sv) { os.write(sv.data(), static_cast<streamsize>(sv.size())); return os; }
+
+} // namespace std

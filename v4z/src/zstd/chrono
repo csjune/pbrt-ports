@@ -1,0 +1,100 @@
+#pragma once
+#include <stdint.h>
+#include "sys/syscall.h"
+namespace std {
+
+template <intmax_t Num, intmax_t Den = 1>
+struct ratio {
+    static constexpr intmax_t num = Num;
+    static constexpr intmax_t den = Den;
+};
+using nano  = ratio<1, 1000000000LL>;
+using micro = ratio<1, 1000000LL>;
+using milli = ratio<1, 1000LL>;
+
+namespace chrono {
+
+template <class Rep, class Period = ratio<1>>
+class duration {
+    Rep _r{};
+public:
+    using rep = Rep;
+    using period = Period;
+    constexpr duration() = default;
+    template <class Rep2>
+    constexpr explicit duration(const Rep2 &r) : _r(static_cast<Rep>(r)) {}
+    template <class Rep2, class Period2>
+    constexpr duration(const duration<Rep2, Period2> &d) {
+        double scale = (double(Period2::num) * double(Period::den)) /
+                       (double(Period2::den) * double(Period::num));
+        _r = static_cast<Rep>(double(d.count()) * scale);
+    }
+    constexpr Rep count() const { return _r; }
+    constexpr duration operator+(const duration &o) const { return duration(_r + o._r); }
+    constexpr duration operator-(const duration &o) const { return duration(_r - o._r); }
+    constexpr duration &operator+=(const duration &o) { _r += o._r; return *this; }
+    constexpr duration &operator-=(const duration &o) { _r -= o._r; return *this; }
+    constexpr duration &operator*=(const rep &s) { _r *= s; return *this; }
+    constexpr duration &operator/=(const rep &s) { _r /= s; return *this; }
+    constexpr bool operator==(const duration &o) const { return _r == o._r; }
+    constexpr bool operator!=(const duration &o) const { return _r != o._r; }
+    constexpr bool operator<(const duration &o) const { return _r < o._r; }
+    constexpr bool operator<=(const duration &o) const { return _r <= o._r; }
+    constexpr bool operator>(const duration &o) const { return _r > o._r; }
+    constexpr bool operator>=(const duration &o) const { return _r >= o._r; }
+};
+
+using nanoseconds  = duration<int64_t, nano>;
+using microseconds = duration<int64_t, micro>;
+using milliseconds = duration<int64_t, milli>;
+using seconds      = duration<int64_t, ratio<1>>;
+using minutes      = duration<int64_t, ratio<60>>;
+using hours        = duration<int64_t, ratio<3600>>;
+
+template <class ToDur, class Rep, class Period>
+constexpr ToDur duration_cast(const duration<Rep, Period> &d) {
+    return ToDur(d);
+}
+
+template <class Clock, class Duration = typename Clock::duration>
+class time_point {
+    Duration _d{};
+public:
+    using clock = Clock;
+    using duration = Duration;
+    using rep = typename Duration::rep;
+    constexpr time_point() = default;
+    constexpr explicit time_point(const Duration &d) : _d(d) {}
+    constexpr Duration time_since_epoch() const { return _d; }
+    constexpr Duration operator-(const time_point &o) const { return _d - o._d; }
+    constexpr time_point operator+(const Duration &d) const { return time_point(_d + d); }
+    constexpr bool operator<(const time_point &o) const { return _d < o._d; }
+    constexpr bool operator==(const time_point &o) const { return _d == o._d; }
+};
+
+struct steady_clock {
+    using rep = int64_t;
+    using period = nano;
+    using duration = nanoseconds;
+    using time_point = chrono::time_point<steady_clock>;
+    static constexpr bool is_steady = true;
+    static time_point now() noexcept {
+        return time_point(nanoseconds(static_cast<int64_t>(sys_clock_monotonic_ns())));
+    }
+};
+
+struct system_clock {
+    using rep = int64_t;
+    using period = nano;
+    using duration = nanoseconds;
+    using time_point = chrono::time_point<system_clock>;
+    static constexpr bool is_steady = false;
+    static time_point now() noexcept {
+        return time_point(nanoseconds(static_cast<int64_t>(sys_clock_monotonic_ns())));
+    }
+};
+
+using high_resolution_clock = steady_clock;
+
+} // namespace chrono
+} // namespace std

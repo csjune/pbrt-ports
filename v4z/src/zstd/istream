@@ -1,0 +1,90 @@
+#pragma once
+#include <ios>
+#include <stdio.h>
+#include <string>
+#include <iterator>
+namespace std {
+
+class istream : public ios_base {
+protected:
+    FILE *_fp = nullptr;
+public:
+    istream() = default;
+    explicit istream(FILE *fp) : _fp(fp) {}
+    virtual ~istream() = default;
+    virtual int get_char() {
+        if (!_fp) return EOF;
+        int c = fgetc(_fp);
+        if (c == EOF) setstate(eofbit | failbit);
+        return c;
+    }
+    virtual streamsize read_bytes(char *s, streamsize n) {
+        if (!_fp || n <= 0) return 0;
+        size_t got = fread(s, 1, static_cast<size_t>(n), _fp);
+        if (got < static_cast<size_t>(n)) setstate(eofbit | failbit);
+        return static_cast<streamsize>(got);
+    }
+    virtual istream &seekg(streamoff off, seekdir dir = beg) {
+        if (_fp && fseeko(_fp, off, dir) == 0) clear();
+        else setstate(failbit);
+        return *this;
+    }
+    virtual streamoff tellg() { return _fp ? ftello(_fp) : -1; }
+
+    istream &read(char *s, streamsize n) { (void)read_bytes(s, n); return *this; }
+    int get() { return get_char(); }
+    istream &get(char &c) { int ch = get_char(); if (ch != EOF) c = static_cast<char>(ch); return *this; }
+    istream &getline(char *s, streamsize n, char delim = '\n') {
+        if (n <= 0) return *this;
+        streamsize i = 0;
+        while (i + 1 < n) {
+            int ch = get_char();
+            if (ch == EOF) break;
+            if (ch == delim) break;
+            s[i++] = static_cast<char>(ch);
+        }
+        s[i] = '\0';
+        return *this;
+    }
+    FILE *native_file() const { return _fp; }
+};
+
+inline istream &getline(istream &is, string &str, char delim = '\n') {
+    str.clear();
+    bool any = false;
+    for (;;) {
+        int ch = is.get_char();
+        if (ch == EOF) break;
+        any = true;
+        if (ch == delim) break;
+        str.push_back(static_cast<char>(ch));
+    }
+    if (!any) is.setstate(ios_base::eofbit | ios_base::failbit);
+    return is;
+}
+
+template <>
+class istreambuf_iterator<char> {
+    istream *_is = nullptr;
+    int _cur = EOF;
+    void fetch() {
+        if (!_is) { _cur = EOF; return; }
+        _cur = _is->get_char();
+        if (_cur == EOF) _is = nullptr;
+    }
+public:
+    using iterator_category = input_iterator_tag;
+    using value_type = char;
+    using difference_type = ptrdiff_t;
+    using pointer = const char *;
+    using reference = char;
+    istreambuf_iterator() noexcept = default;
+    explicit istreambuf_iterator(istream &is) : _is(&is) { fetch(); }
+    char operator*() const { return static_cast<char>(_cur); }
+    istreambuf_iterator &operator++() { fetch(); return *this; }
+    istreambuf_iterator operator++(int) { auto t = *this; fetch(); return t; }
+    bool operator==(const istreambuf_iterator &o) const { return _is == o._is; }
+    bool operator!=(const istreambuf_iterator &o) const { return _is != o._is; }
+};
+
+} // namespace std

@@ -1,0 +1,114 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+namespace std {
+
+enum memory_order {
+    memory_order_relaxed = __ATOMIC_RELAXED,
+    memory_order_consume = __ATOMIC_CONSUME,
+    memory_order_acquire = __ATOMIC_ACQUIRE,
+    memory_order_release = __ATOMIC_RELEASE,
+    memory_order_acq_rel = __ATOMIC_ACQ_REL,
+    memory_order_seq_cst = __ATOMIC_SEQ_CST,
+};
+
+inline void atomic_thread_fence(memory_order o) noexcept { __atomic_thread_fence(o); }
+inline void atomic_signal_fence(memory_order o) noexcept { __atomic_signal_fence(o); }
+
+template <class T>
+struct atomic {
+    using value_type = T;
+    T _v{};
+
+    constexpr atomic() noexcept = default;
+    constexpr atomic(T desired) noexcept : _v(desired) {}
+    atomic(const atomic &) = delete;
+    atomic &operator=(const atomic &) = delete;
+
+    bool is_lock_free() const noexcept { return __atomic_is_lock_free(sizeof(T), &_v); }
+
+    void store(T desired, memory_order o = memory_order_seq_cst) noexcept {
+        __atomic_store(&_v, &desired, o);
+    }
+    T load(memory_order o = memory_order_seq_cst) const noexcept {
+        T r;
+        __atomic_load(&_v, &r, o);
+        return r;
+    }
+    T exchange(T desired, memory_order o = memory_order_seq_cst) noexcept {
+        T r;
+        __atomic_exchange(&_v, &desired, &r, o);
+        return r;
+    }
+    bool compare_exchange_weak(T &expected, T desired, memory_order succ, memory_order fail) noexcept {
+        return __atomic_compare_exchange(&_v, &expected, &desired, true, succ, fail);
+    }
+    bool compare_exchange_weak(T &expected, T desired, memory_order o = memory_order_seq_cst) noexcept {
+        return __atomic_compare_exchange(&_v, &expected, &desired, true, o,
+                                         o == memory_order_acq_rel ? memory_order_acquire :
+                                         o == memory_order_release ? memory_order_relaxed : o);
+    }
+    bool compare_exchange_strong(T &expected, T desired, memory_order succ, memory_order fail) noexcept {
+        return __atomic_compare_exchange(&_v, &expected, &desired, false, succ, fail);
+    }
+    bool compare_exchange_strong(T &expected, T desired, memory_order o = memory_order_seq_cst) noexcept {
+        return __atomic_compare_exchange(&_v, &expected, &desired, false, o,
+                                         o == memory_order_acq_rel ? memory_order_acquire :
+                                         o == memory_order_release ? memory_order_relaxed : o);
+    }
+
+    operator T() const noexcept { return load(); }
+    T operator=(T desired) noexcept { store(desired); return desired; }
+
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U fetch_add(U arg, memory_order o = memory_order_seq_cst) noexcept { return __atomic_fetch_add(&_v, arg, o); }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U fetch_sub(U arg, memory_order o = memory_order_seq_cst) noexcept { return __atomic_fetch_sub(&_v, arg, o); }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U fetch_and(U arg, memory_order o = memory_order_seq_cst) noexcept { return __atomic_fetch_and(&_v, arg, o); }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U fetch_or(U arg, memory_order o = memory_order_seq_cst) noexcept { return __atomic_fetch_or(&_v, arg, o); }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U fetch_xor(U arg, memory_order o = memory_order_seq_cst) noexcept { return __atomic_fetch_xor(&_v, arg, o); }
+
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator++() noexcept { return fetch_add(1) + 1; }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator++(int) noexcept { return fetch_add(1); }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator--() noexcept { return fetch_sub(1) - 1; }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator--(int) noexcept { return fetch_sub(1); }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator+=(U a) noexcept { return fetch_add(a) + a; }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator-=(U a) noexcept { return fetch_sub(a) - a; }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator|=(U a) noexcept { return fetch_or(a) | a; }
+    template <class U = T, enable_if_t<is_integral_v<U>, int> = 0>
+    U operator&=(U a) noexcept { return fetch_and(a) & a; }
+};
+
+using atomic_bool = atomic<bool>;
+using atomic_int = atomic<int>;
+using atomic_uint = atomic<unsigned int>;
+using atomic_long = atomic<long>;
+using atomic_size_t = atomic<size_t>;
+using atomic_int32_t = atomic<int32_t>;
+using atomic_uint32_t = atomic<uint32_t>;
+using atomic_int64_t = atomic<int64_t>;
+using atomic_uint64_t = atomic<uint64_t>;
+
+struct atomic_flag {
+    unsigned char _v = 0;
+    constexpr atomic_flag() noexcept = default;
+    atomic_flag(const atomic_flag &) = delete;
+    atomic_flag &operator=(const atomic_flag &) = delete;
+    bool test_and_set(memory_order o = memory_order_seq_cst) noexcept { return __atomic_test_and_set(&_v, o); }
+    void clear(memory_order o = memory_order_seq_cst) noexcept { __atomic_clear(&_v, o); }
+    bool test(memory_order o = memory_order_seq_cst) const noexcept { return __atomic_load_n(&_v, o) != 0; }
+};
+#define ATOMIC_FLAG_INIT {}
+
+} // namespace std

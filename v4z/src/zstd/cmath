@@ -1,0 +1,139 @@
+#pragma once
+#include <math.h>
+#include <cstdlib>
+#include <type_traits>
+namespace std {
+using ::float_t; using ::double_t;
+inline float abs(float x) { return ::fabsf(x); }
+inline double abs(double x) { return ::fabs(x); }
+inline long double abs(long double x) { return static_cast<long double>(::fabs(static_cast<double>(x))); }
+
+#define V4Z_MATH_FN1(name, fnf, fnd) \
+    inline float name(float x) { return ::fnf(x); } \
+    inline double name(double x) { return ::fnd(x); } \
+    inline long double name(long double x) { return static_cast<long double>(::fnd(static_cast<double>(x))); } \
+    template <typename T, typename = enable_if_t<is_integral_v<T>>> \
+    inline double name(T x) { return ::fnd(static_cast<double>(x)); }
+
+inline float fabs(float x) { return ::fabsf(x); }
+inline double fabs(double x) { return ::fabs(x); }
+V4Z_MATH_FN1(sqrt, sqrtf, sqrt)
+V4Z_MATH_FN1(floor, floorf, floor)
+V4Z_MATH_FN1(ceil, ceilf, ceil)
+V4Z_MATH_FN1(trunc, truncf, trunc)
+V4Z_MATH_FN1(rint, rintf, rint)
+V4Z_MATH_FN1(nearbyint, nearbyintf, nearbyint)
+V4Z_MATH_FN1(round, roundf, round)
+inline long lround(float x) { return ::lroundf(x); }
+inline long lround(double x) { return ::lround(x); }
+inline long long llround(float x) { return ::llroundf(x); }
+inline long long llround(double x) { return ::llround(x); }
+V4Z_MATH_FN1(sin, sinf, sin)
+V4Z_MATH_FN1(cos, cosf, cos)
+V4Z_MATH_FN1(tan, tanf, tan)
+V4Z_MATH_FN1(asin, asinf, asin)
+V4Z_MATH_FN1(acos, acosf, acos)
+V4Z_MATH_FN1(atan, atanf, atan)
+inline float atan2(float y, float x) { return ::atan2f(y, x); }
+inline double atan2(double y, double x) { return ::atan2(y, x); }
+template <typename A, typename B, typename = enable_if_t<is_arithmetic_v<A> && is_arithmetic_v<B>>>
+inline double atan2(A y, B x) { return ::atan2(static_cast<double>(y), static_cast<double>(x)); }
+V4Z_MATH_FN1(exp, expf, exp)
+V4Z_MATH_FN1(exp2, exp2f, exp2)
+V4Z_MATH_FN1(expm1, expm1f, expm1)
+V4Z_MATH_FN1(log, logf, log)
+V4Z_MATH_FN1(log2, log2f, log2)
+V4Z_MATH_FN1(log10, log10f, log10)
+V4Z_MATH_FN1(log1p, log1pf, log1p)
+inline float pow(float x, float y) { return ::powf(x, y); }
+inline double pow(double x, double y) { return ::pow(x, y); }
+inline double pow(float x, double y) { return ::pow(static_cast<double>(x), y); }
+inline double pow(double x, float y) { return ::pow(x, static_cast<double>(y)); }
+inline double pow(double x, int y) { return ::pow(x, static_cast<double>(y)); }
+inline double pow(float x, int y) { return ::pow(static_cast<double>(x), static_cast<double>(y)); }
+inline double pow(int x, float y) { return ::pow(static_cast<double>(x), static_cast<double>(y)); }
+inline double pow(int x, double y) { return ::pow(static_cast<double>(x), y); }
+V4Z_MATH_FN1(cbrt, cbrtf, cbrt)
+V4Z_MATH_FN1(erf, erff, erf)
+V4Z_MATH_FN1(erfc, erfcf, erfc)
+V4Z_MATH_FN1(sinh, sinhf, sinh)
+V4Z_MATH_FN1(cosh, coshf, cosh)
+V4Z_MATH_FN1(tanh, tanhf, tanh)
+V4Z_MATH_FN1(asinh, asinhf, asinh)
+V4Z_MATH_FN1(acosh, acoshf, acosh)
+V4Z_MATH_FN1(atanh, atanhf, atanh)
+#undef V4Z_MATH_FN1
+inline float hypot(float x, float y) { return ::hypotf(x, y); }
+inline double hypot(double x, double y) { return ::hypot(x, y); }
+inline float fmod(float x, float y) { return ::fmodf(x, y); }
+inline double fmod(double x, double y) { return ::fmod(x, y); }
+inline float remainder(float x, float y) { return ::remainderf(x, y); }
+inline double remainder(double x, double y) { return ::remainder(x, y); }
+inline float fma(float a, float b, float c) { return ::fmaf(a, b, c); }
+inline double fma(double a, double b, double c) { return ::fma(a, b, c); }
+inline long double fma(long double a, long double b, long double c) {
+    return static_cast<long double>(::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)));
+}
+inline double fma(double a, double b, float c) { return ::fma(a, b, static_cast<double>(c)); }
+inline double fma(double a, float b, double c) { return ::fma(a, static_cast<double>(b), c); }
+inline double fma(float a, double b, double c) { return ::fma(static_cast<double>(a), b, c); }
+inline double fma(float a, float b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline double fma(float a, double b, float c) { return ::fma(static_cast<double>(a), b, static_cast<double>(c)); }
+inline double fma(double a, float b, float c) { return ::fma(a, static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(double a, int b, double c) { return ::fma(a, static_cast<double>(b), c); }
+inline double fma(int a, double b, double c) { return ::fma(static_cast<double>(a), b, c); }
+inline double fma(double a, double b, int c) { return ::fma(a, b, static_cast<double>(c)); }
+inline double fma(float a, int b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline double fma(int a, float b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline double fma(float a, float b, int c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(float a, int b, float c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(int a, float b, float c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(int a, int b, float c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(int a, int b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline float copysign(float x, float y) { return ::copysignf(x, y); }
+inline double copysign(double x, double y) { return ::copysign(x, y); }
+inline float fmin(float x, float y) { return ::fminf(x, y); }
+inline double fmin(double x, double y) { return ::fmin(x, y); }
+inline float fmax(float x, float y) { return ::fmaxf(x, y); }
+inline double fmax(double x, double y) { return ::fmax(x, y); }
+inline float fdim(float x, float y) { return ::fdimf(x, y); }
+inline double fdim(double x, double y) { return ::fdim(x, y); }
+inline float ldexp(float x, int e) { return ::ldexpf(x, e); }
+inline double ldexp(double x, int e) { return ::ldexp(x, e); }
+inline float scalbn(float x, int e) { return ::scalbnf(x, e); }
+inline double scalbn(double x, int e) { return ::scalbn(x, e); }
+inline float frexp(float x, int *e) { return ::frexpf(x, e); }
+inline double frexp(double x, int *e) { return ::frexp(x, e); }
+inline float modf(float x, float *i) { return ::modff(x, i); }
+inline double modf(double x, double *i) { return ::modf(x, i); }
+inline float nextafter(float x, float y) { return ::nextafterf(x, y); }
+inline double nextafter(double x, double y) { return ::nextafter(x, y); }
+
+using ::fabsf; using ::sqrtf; using ::floorf; using ::ceilf; using ::truncf;
+using ::rintf; using ::roundf; using ::lroundf; using ::llroundf;
+using ::sinf; using ::cosf; using ::tanf; using ::asinf; using ::acosf; using ::atanf; using ::atan2f;
+using ::expf; using ::exp2f; using ::expm1f; using ::logf; using ::log2f; using ::log10f; using ::log1pf;
+using ::powf; using ::cbrtf; using ::erff; using ::erfcf;
+using ::sinhf; using ::coshf; using ::tanhf; using ::asinhf; using ::acoshf; using ::atanhf;
+using ::hypotf; using ::fmodf; using ::remainderf; using ::fmaf; using ::copysignf;
+using ::fminf; using ::fmaxf; using ::ldexpf; using ::frexpf; using ::modff; using ::nextafterf;
+
+#undef isnan
+#undef isinf
+#undef isfinite
+#undef signbit
+#undef fpclassify
+inline bool isnan(float x) { return __builtin_isnan(x); }
+inline bool isnan(double x) { return __builtin_isnan(x); }
+inline bool isnan(long double x) { return __builtin_isnan(x); }
+inline bool isinf(float x) { return __builtin_isinf(x); }
+inline bool isinf(double x) { return __builtin_isinf(x); }
+inline bool isinf(long double x) { return __builtin_isinf(x); }
+inline bool isfinite(float x) { return __builtin_isfinite(x); }
+inline bool isfinite(double x) { return __builtin_isfinite(x); }
+inline bool isfinite(long double x) { return __builtin_isfinite(x); }
+inline bool signbit(float x) { return __builtin_signbit(x); }
+inline bool signbit(double x) { return __builtin_signbit(x); }
+inline int fpclassify(float x) { return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x); }
+inline int fpclassify(double x) { return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x); }
+}

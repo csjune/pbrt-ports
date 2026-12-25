@@ -1,4 +1,4 @@
-# Builds and tests all 4 ports (c/, cs/, ll/, v4o/) across 5 targets:
+# Builds and tests all 5 ports (c/, cs/, ll/, v4o/, v4z/) across 5 targets:
 # linux-x64, linux-arm64, windows-x64, windows-arm64, macos-arm64.
 name: CI
 
@@ -32,6 +32,7 @@ jobs:
       cs: ${{ steps.filter.outputs.cs }}
       ll: ${{ steps.filter.outputs.ll }}
       v4o: ${{ steps.filter.outputs.v4o }}
+      v4z: ${{ steps.filter.outputs.v4z }}
     steps:
       - name: Check changed paths
         id: filter
@@ -44,7 +45,8 @@ jobs:
             echo "cs=true" >> "$GITHUB_OUTPUT"
             echo "ll=true" >> "$GITHUB_OUTPUT"
             echo "v4o=true" >> "$GITHUB_OUTPUT"
-            echo "Selected jobs: c=true cs=true ll=true v4o=true (full run)"
+            echo "v4z=true" >> "$GITHUB_OUTPUT"
+            echo "Selected jobs: c=true cs=true ll=true v4o=true v4z=true (full run)"
             exit 0
           }
 
@@ -72,11 +74,12 @@ jobs:
             run_all
           fi
 
-          c=false; cs=false; ll=false; v4o=false
+          c=false; cs=false; ll=false; v4o=false; v4z=false
           printf '%s\n' "$FILES" | grep -qE '^c/' && c=true || true
           printf '%s\n' "$FILES" | grep -qE '^cs/' && cs=true || true
           printf '%s\n' "$FILES" | grep -qE '^ll/' && ll=true || true
           printf '%s\n' "$FILES" | grep -qE '^v4o/' && v4o=true || true
+          printf '%s\n' "$FILES" | grep -qE '^v4z/' && v4z=true || true
           if printf '%s\n' "$FILES" | grep -qE '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/)'; then
             c=true
             ll=true
@@ -86,7 +89,8 @@ jobs:
           echo "cs=$cs" >> "$GITHUB_OUTPUT"
           echo "ll=$ll" >> "$GITHUB_OUTPUT"
           echo "v4o=$v4o" >> "$GITHUB_OUTPUT"
-          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o"
+          echo "v4z=$v4z" >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o v4z=$v4z"
 
   test-tools:
     name: Benchmark and profile tool tests (no render or training)
@@ -547,6 +551,74 @@ jobs:
             rm -f /tmp/v4o_ci_r2s.cpp
           fi
 
+  build-and-test-v4z:
+    name: v4z (ubuntu-latest, Clang 23, Zero-CRT C++20)
+    needs: changes
+    if: needs.changes.outputs.v4z == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }}
+        id: cache-llvm
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }}
+        if: steps.cache-llvm.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-X64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang++" --version
+          "$HOME/.local/llvm-23/bin/ld.lld" --version
+          "$HOME/.local/llvm-23/bin/llvm-readobj" --version
+
+      - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity (FP32)
+        working-directory: v4z
+        run: |
+          set -euo pipefail
+          python3 tools/build.py --mode all --lto thin --check-zero-crt --test
+          python3 ../tools/check_mesh_cli.py build/pbrt
+          python3 ../tools/check_film_cli.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_transport_cli.py build/pbrt
+          python3 ../tools/check_surface_cli.py build/pbrt
+          python3 ../tools/check_parity_cli.py build/pbrt
+          build/imgtool help >/dev/null
+          build/plytool help >/dev/null
+          build/pspec --help >/dev/null
+          build/nanovdb2pbrt --help >/dev/null
+          (build/cyhair2pbrt 2>&1 || true) | grep -q 'usage: cyhair2pbrt'
+          build/rgb2spec_opt 16 /tmp/v4z_ci_r2s.cpp sRGB
+          test -s /tmp/v4z_ci_r2s.cpp
+          rm -f /tmp/v4z_ci_r2s.cpp
+
+      - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity (FP64)
+        working-directory: v4z
+        run: |
+          set -euo pipefail
+          python3 tools/build.py --float-as-double --mode all --lto thin --check-zero-crt --test
+          python3 ../tools/check_mesh_cli.py build-double/pbrt
+          python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_parity_cli.py build-double/pbrt
+
   cross-platform-cs:
     name: cs (${{ matrix.os }}, float)
     needs: changes
@@ -913,10 +985,106 @@ jobs:
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
           python tools/check_mesh_cli.py "v4o/build/pbrt$EXE"
 
-  cross-platform-macos:
-    name: macOS ARM64 (c, cs, ll, v4o)
+  cross-platform-v4z:
+    name: v4z (${{ matrix.os }}, Clang 23, Zero-CRT C++20)
     needs: changes
-    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true'
+    if: needs.changes.outputs.v4z == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Cache slim LLVM ${{ env.LLVM_VER }} (Linux ARM64)
+        id: cache-llvm-arm64
+        if: matrix.os == 'ubuntu-24.04-arm'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-arm64-v1
+
+      - name: Install slim LLVM ${{ env.LLVM_VER }} (Linux ARM64)
+        if: matrix.os == 'ubuntu-24.04-arm' && steps.cache-llvm-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          curl -fSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/LLVM-${LLVM_VER}-Linux-ARM64.tar.xz" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Configure LLVM 23 PATH (Linux ARM64)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang++" --version
+
+      - name: Cache LLVM ${{ env.LLVM_VER }} (Windows)
+        id: cache-llvm-win
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-${{ matrix.os }}-v1
+
+      - name: Install LLVM ${{ env.LLVM_VER }} (Windows)
+        if: runner.os == 'Windows' && steps.cache-llvm-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VER)/clang+llvm-$($env:LLVM_VER)-$arch.tar.xz"
+          $tarball = Join-Path $env:RUNNER_TEMP "llvm-win.tar.xz"
+          curl.exe -fsSL -o $tarball $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
+          New-Item -ItemType Directory -Force -Path "C:\llvm-23" | Out-Null
+          tar.exe -xf $tarball --strip-components=1 -C "C:\llvm-23"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM" }
+          Remove-Item -Force $tarball
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
+            "C:\llvm-23\include", "C:\llvm-23\share", "C:\llvm-23\libexec", `
+            "C:\llvm-23\lib\*.lib", `
+            "C:\llvm-23\bin\clangd.exe", "C:\llvm-23\bin\clang-tidy.exe", `
+            "C:\llvm-23\bin\clang-repl.exe", "C:\llvm-23\bin\clang-check.exe", `
+            "C:\llvm-23\bin\clang-query.exe", "C:\llvm-23\bin\lldb*.exe", `
+            "C:\llvm-23\bin\flang*.exe", "C:\llvm-23\bin\mlir*.exe"
+
+      - name: Configure LLVM 23 PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          "C:\llvm-23\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\llvm-23\bin\clang++.exe" --version
+          & "C:\llvm-23\bin\lld-link.exe" --version
+
+      - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity
+        working-directory: v4z
+        run: |
+          set -euo pipefail
+          EXE=""
+          if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
+          python tools/build.py --mode all --lto thin --test --check-zero-crt
+          python ../tools/check_mesh_cli.py "build/pbrt$EXE"
+          python ../tools/check_parity_cli.py "build/pbrt$EXE"
+
+  cross-platform-macos:
+    name: macOS ARM64 (c, cs, ll, v4o, v4z)
+    needs: changes
+    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true' || needs.changes.outputs.v4z == 'true'
     runs-on: macos-latest
     defaults:
       run:
@@ -960,10 +1128,10 @@ jobs:
           dotnet test Pbrt.sln -c Release --no-build --logger trx --results-directory TestResults
           python ../tools/check_mesh_cli.py dotnet src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll
 
-      # Shared Homebrew LLVM 23+ for c and ll (kept out of GITHUB_PATH so v4o stays on Apple Clang)
-      - name: Install Homebrew LLVM 23+ (shared by c and ll)
+      # Shared Homebrew LLVM 23+ for c, ll, and v4z (kept out of GITHUB_PATH so v4o stays on Apple Clang)
+      - name: Install Homebrew LLVM 23+ (shared by c, ll, and v4z)
         id: mac-llvm
-        if: needs.changes.outputs.c == 'true' || needs.changes.outputs.ll == 'true'
+        if: needs.changes.outputs.c == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4z == 'true'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -1078,16 +1246,31 @@ jobs:
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
           python tools/check_mesh_cli.py v4o/build/pbrt
 
+      # Port 5: v4z (Zero-CRT C++20, uses Homebrew LLVM 23+)
+      - name: "v4z: Build 7 CLIs + tests, verify Zero-CRT, and run CLI parity"
+        id: mac-v4z
+        if: needs.changes.outputs.v4z == 'true' && steps.mac-llvm.outcome == 'success'
+        continue-on-error: true
+        working-directory: v4z
+        run: |
+          set -euo pipefail
+          export PATH="${{ steps.mac-llvm.outputs.bin }}:$PATH"
+          python tools/build.py --mode all --lto none --test --check-zero-crt
+          python ../tools/check_mesh_cli.py build/pbrt
+          python ../tools/check_parity_cli.py build/pbrt
+
       - name: Check macOS port outcomes
         env:
           NEED_CS: ${{ needs.changes.outputs.cs }}
           NEED_C: ${{ needs.changes.outputs.c }}
           NEED_LL: ${{ needs.changes.outputs.ll }}
           NEED_V4O: ${{ needs.changes.outputs.v4o }}
+          NEED_V4Z: ${{ needs.changes.outputs.v4z }}
           OUT_CS: ${{ steps.mac-cs.outcome }}
           OUT_C: ${{ steps.mac-c.outcome }}
           OUT_LL: ${{ steps.mac-ll.outcome }}
           OUT_V4O: ${{ steps.mac-v4o.outcome }}
+          OUT_V4Z: ${{ steps.mac-v4z.outcome }}
         run: |
           set -euo pipefail
           failed=0
@@ -1116,6 +1299,7 @@ jobs:
           check_port c "$NEED_C" "$OUT_C"
           check_port ll "$NEED_LL" "$OUT_LL"
           check_port v4o "$NEED_V4O" "$OUT_V4O"
+          check_port v4z "$NEED_V4Z" "$OUT_V4Z"
           exit "$failed"
 
   v4-synthetic-parity:
@@ -1167,7 +1351,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-      - name: Build c, v4o, cs and run 48-case synthetic path parity against v4
+      - name: Build c, v4o, v4z, cs and run 48-case synthetic path parity against v4
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/llvm-23/bin:$PATH"
@@ -1179,8 +1363,9 @@ jobs:
             -DPBRT_ENABLE_LTO=OFF \
             -DPBRT_PGO_MODE=OFF
           ninja -C v4o/build pbrt_exe
+          python3 v4z/tools/build.py --mode apps --only pbrt --lto thin
           dotnet build cs/Pbrt.sln -c Release
-          for bin in c/build/pbrt v4o/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
+          for bin in c/build/pbrt v4o/build/pbrt v4z/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
             python3 tools/check_path_parity.py "$bin" _build-v4/pbrt
             python3 tools/check_parity_cli.py --reference _build-v4/pbrt "$bin"
           done

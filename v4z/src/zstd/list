@@ -1,0 +1,111 @@
+#pragma once
+#include <stddef.h>
+#include <utility>
+#include <iterator>
+namespace std {
+
+template <class T>
+class list {
+    struct Node {
+        Node *prev = nullptr;
+        Node *next = nullptr;
+        T val;
+        template <class... Args>
+        explicit Node(Args &&...a) : val(forward<Args>(a)...) {}
+    };
+    Node *_head = nullptr;
+    Node *_tail = nullptr;
+    size_t _n = 0;
+public:
+    using value_type = T;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T &;
+    using const_reference = const T &;
+
+    struct iterator {
+        using iterator_category = bidirectional_iterator_tag;
+        using value_type = T;
+        using difference_type = ptrdiff_t;
+        using pointer = T *;
+        using reference = T &;
+        Node *n = nullptr;
+        T &operator*() const { return n->val; }
+        T *operator->() const { return &n->val; }
+        iterator &operator++() { n = n->next; return *this; }
+        iterator operator++(int) { auto t = *this; n = n->next; return t; }
+        iterator &operator--() { n = n->prev; return *this; }
+        bool operator==(const iterator &o) const { return n == o.n; }
+        bool operator!=(const iterator &o) const { return n != o.n; }
+    };
+    struct const_iterator {
+        using iterator_category = bidirectional_iterator_tag;
+        using value_type = T;
+        using difference_type = ptrdiff_t;
+        using pointer = const T *;
+        using reference = const T &;
+        const Node *n = nullptr;
+        const_iterator() = default;
+        const_iterator(iterator it) : n(it.n) {}
+        explicit const_iterator(const Node *p) : n(p) {}
+        const T &operator*() const { return n->val; }
+        const T *operator->() const { return &n->val; }
+        const_iterator &operator++() { n = n->next; return *this; }
+        const_iterator operator++(int) { auto t = *this; n = n->next; return t; }
+        bool operator==(const const_iterator &o) const { return n == o.n; }
+        bool operator!=(const const_iterator &o) const { return n != o.n; }
+    };
+
+    list() = default;
+    list(const list &o) { for (const auto &x : o) push_back(x); }
+    list(list &&o) noexcept : _head(o._head), _tail(o._tail), _n(o._n) { o._head = o._tail = nullptr; o._n = 0; }
+    ~list() { clear(); }
+    list &operator=(const list &o) { if (this != &o) { clear(); for (const auto &x : o) push_back(x); } return *this; }
+    list &operator=(list &&o) noexcept {
+        if (this != &o) { clear(); _head = o._head; _tail = o._tail; _n = o._n; o._head = o._tail = nullptr; o._n = 0; }
+        return *this;
+    }
+    void clear() {
+        Node *cur = _head;
+        while (cur) { Node *nx = cur->next; delete cur; cur = nx; }
+        _head = _tail = nullptr; _n = 0;
+    }
+    template <class... Args>
+    T &emplace_back(Args &&...a) {
+        Node *nd = new Node(forward<Args>(a)...);
+        nd->prev = _tail;
+        if (_tail) _tail->next = nd; else _head = nd;
+        _tail = nd; ++_n;
+        return nd->val;
+    }
+    void push_back(const T &x) { emplace_back(x); }
+    void push_back(T &&x) { emplace_back(move(x)); }
+    void push_front(const T &x) {
+        Node *nd = new Node(x);
+        nd->next = _head;
+        if (_head) _head->prev = nd; else _tail = nd;
+        _head = nd; ++_n;
+    }
+    void pop_front() { if (_head) erase(iterator{_head}); }
+    void pop_back() { if (_tail) erase(iterator{_tail}); }
+    iterator erase(iterator it) {
+        Node *nd = it.n;
+        Node *nx = nd->next;
+        if (nd->prev) nd->prev->next = nd->next; else _head = nd->next;
+        if (nd->next) nd->next->prev = nd->prev; else _tail = nd->prev;
+        delete nd; --_n;
+        return iterator{nx};
+    }
+    T &front() { return _head->val; }
+    const T &front() const { return _head->val; }
+    T &back() { return _tail->val; }
+    const T &back() const { return _tail->val; }
+    iterator begin() { return iterator{_head}; }
+    iterator end() { return iterator{nullptr}; }
+    const_iterator begin() const { return const_iterator{_head}; }
+    const_iterator end() const { return const_iterator{nullptr}; }
+    size_t size() const noexcept { return _n; }
+    bool empty() const noexcept { return _n == 0; }
+};
+
+} // namespace std

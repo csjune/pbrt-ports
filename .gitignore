@@ -10,6 +10,9 @@ TestResults/
 # C++ optimized port (v4o/)
 v4o/build*/
 
+# C++20 Zero-CRT port (v4z/)
+v4z/build*/
+
 # LLVM IR (ll/)
 ll/build/
 ll/build-double/

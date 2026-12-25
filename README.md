@@ -9,23 +9,24 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 | [`v4/`](v4/) | **C++ (`mmp/pbrt-v4`)** | Upstream reference submodule (`csjune/pbrt-v4`) | [pbrt-v4](https://github.com/mmp/pbrt-v4) |
 | [`cs/`](cs/) | **C# (.NET 11 / C# 15)** | C# CPU & Wavefront port | [cs/README.md](cs/README.md) |
 | [`v4o/`](v4o/) | **C++17 (Clang Full LTO)** | Optimized standalone C++17 fork | [v4o/README.md](v4o/README.md) |
+| [`v4z/`](v4z/) | **Zero-CRT C++20 (Clang 23 ThinLTO)** | Zero-dependency (`NeededLibraries: []`) standalone C++20 port based on `v4o/` | [v4z/README.md](v4z/README.md) |
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 
-- **Dual precision:** All five implementations support both default FP32 and FP64 (`PBRT_FLOAT_AS_DOUBLE` / `FLOAT_AS_DOUBLE=1`).
-- **Mesh compaction:** The four ports enable [Vertex Drop](docs/OPTIMIZATIONS.md#render-time-mesh-compaction) (`--compact-meshes`) by default for eligible CPU meshes; pass `--no-compact-meshes` to retain indexed positions (not applicable to `v4/`).
+- **Dual precision:** All six implementations support both default FP32 and FP64 (`PBRT_FLOAT_AS_DOUBLE` / `FLOAT_AS_DOUBLE=1`).
+- **Mesh compaction:** The five ports enable [Vertex Drop](docs/OPTIMIZATIONS.md#render-time-mesh-compaction) (`--compact-meshes`) by default for eligible CPU meshes; pass `--no-compact-meshes` to retain indexed positions (not applicable to `v4/`).
 
 ## Supported Targets
 
-All four ports (`cs`, `v4o`, `c`, `ll`) build and run across **5 targets**:
+All five ports (`cs`, `v4o`, `v4z`, `c`, `ll`) build and run across **5 targets**:
 
-| Target | `c` (Zero-CRT C23) | `ll` (Zero-CRT LLVM 23) | `v4o` (C++17) | `cs` (.NET 11) |
-|---|---|---|---|---|
-| `linux-x64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Clang 23 Full LTO + PGO | .NET 11 |
-| `linux-arm64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | CMake + Ninja | .NET 11 |
-| `windows-x64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
-| `windows-arm64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
-| `macos-arm64` | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | AppleClang + Ninja | .NET 11 |
+| Target | `c` (Zero-CRT C23) | `ll` (Zero-CRT LLVM 23) | `v4z` (Zero-CRT C++20) | `v4o` (C++17) | `cs` (.NET 11) |
+|---|---|---|---|---|---|
+| `linux-x64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Clang 23 Full LTO + PGO | .NET 11 |
+| `linux-arm64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | CMake + Ninja | .NET 11 |
+| `windows-x64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
+| `windows-arm64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
+| `macos-arm64` | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | AppleClang + Ninja | .NET 11 |
 
 ## Quick Build & Test
 
@@ -44,6 +45,12 @@ cmake -S v4o -B v4o/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
 ninja -C v4o/build pbrt imgtool pbrt_test
 ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
+```
+
+### Zero-CRT C++20 (`v4z/`, Clang 23+)
+```sh
+make -C v4z all                                           # FP32 (7 CLIs + tests + Zero-CRT)
+make -C v4z FLOAT_AS_DOUBLE=1 all                         # FP64
 ```
 
 ### Zero-CRT C23 (`c/`, Clang 23+)

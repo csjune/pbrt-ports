@@ -1,0 +1,207 @@
+#pragma once
+#include <stddef.h>
+#include <new>
+#include <utility>
+#include <iterator>
+#include <vector>
+namespace std {
+
+// Pointer/reference-stable chunked deque (matches std::deque guarantees on push/emplace).
+template <class T>
+class deque {
+    static constexpr size_t CHUNK_SIZE = 64;
+    vector<T *> _chunks;
+    size_t _head = 0; // element index relative to _chunks[0][0]
+    size_t _size = 0;
+
+    static T *alloc_chunk() {
+        return static_cast<T *>(::operator new(CHUNK_SIZE * sizeof(T), align_val_t{alignof(T)}));
+    }
+    static void free_chunk(T *p) noexcept {
+        ::operator delete(p, align_val_t{alignof(T)});
+    }
+    T *slot(size_t i) noexcept {
+        size_t pos = _head + i;
+        return _chunks[pos / CHUNK_SIZE] + (pos % CHUNK_SIZE);
+    }
+    const T *slot(size_t i) const noexcept {
+        size_t pos = _head + i;
+        return _chunks[pos / CHUNK_SIZE] + (pos % CHUNK_SIZE);
+    }
+    void ensure_back() {
+        if (_chunks.empty() || _head + _size == _chunks.size() * CHUNK_SIZE)
+            _chunks.push_back(alloc_chunk());
+    }
+    void ensure_front() {
+        if (_chunks.empty()) {
+            _chunks.push_back(alloc_chunk());
+            _head = CHUNK_SIZE;
+        } else if (_head == 0) {
+            _chunks.insert(_chunks.begin(), alloc_chunk());
+            _head = CHUNK_SIZE;
+        }
+    }
+    void destroy_elements() noexcept {
+        for (size_t i = 0; i < _size; ++i)
+            slot(i)->~T();
+        _size = 0;
+        _head = 0;
+    }
+
+public:
+    using value_type = T;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = T &;
+    using const_reference = const T &;
+
+    struct iterator {
+        using iterator_category = random_access_iterator_tag;
+        using value_type = T;
+        using difference_type = ptrdiff_t;
+        using pointer = T *;
+        using reference = T &;
+        deque *d = nullptr;
+        size_t idx = 0;
+        T &operator*() const { return (*d)[idx]; }
+        T *operator->() const { return &(*d)[idx]; }
+        iterator &operator++() { ++idx; return *this; }
+        iterator operator++(int) { auto t = *this; ++idx; return t; }
+        iterator &operator--() { --idx; return *this; }
+        iterator operator--(int) { auto t = *this; --idx; return t; }
+        iterator &operator+=(ptrdiff_t n) { idx = static_cast<size_t>(static_cast<ptrdiff_t>(idx) + n); return *this; }
+        iterator &operator-=(ptrdiff_t n) { idx = static_cast<size_t>(static_cast<ptrdiff_t>(idx) - n); return *this; }
+        iterator operator+(ptrdiff_t n) const { auto t = *this; t += n; return t; }
+        iterator operator-(ptrdiff_t n) const { auto t = *this; t -= n; return t; }
+        ptrdiff_t operator-(const iterator &o) const { return static_cast<ptrdiff_t>(idx) - static_cast<ptrdiff_t>(o.idx); }
+        bool operator==(const iterator &o) const { return d == o.d && idx == o.idx; }
+        bool operator!=(const iterator &o) const { return !(*this == o); }
+        bool operator<(const iterator &o) const { return idx < o.idx; }
+    };
+
+    struct const_iterator {
+        using iterator_category = random_access_iterator_tag;
+        using value_type = T;
+        using difference_type = ptrdiff_t;
+        using pointer = const T *;
+        using reference = const T &;
+        const deque *d = nullptr;
+        size_t idx = 0;
+        const_iterator() = default;
+        const_iterator(const deque *dq, size_t i) : d(dq), idx(i) {}
+        const_iterator(const iterator &it) : d(it.d), idx(it.idx) {}
+        const T &operator*() const { return (*d)[idx]; }
+        const T *operator->() const { return &(*d)[idx]; }
+        const_iterator &operator++() { ++idx; return *this; }
+        const_iterator operator++(int) { auto t = *this; ++idx; return t; }
+        const_iterator &operator--() { --idx; return *this; }
+        const_iterator operator--(int) { auto t = *this; --idx; return t; }
+        const_iterator &operator+=(ptrdiff_t n) { idx = static_cast<size_t>(static_cast<ptrdiff_t>(idx) + n); return *this; }
+        const_iterator &operator-=(ptrdiff_t n) { idx = static_cast<size_t>(static_cast<ptrdiff_t>(idx) - n); return *this; }
+        const_iterator operator+(ptrdiff_t n) const { auto t = *this; t += n; return t; }
+        const_iterator operator-(ptrdiff_t n) const { auto t = *this; t -= n; return t; }
+        ptrdiff_t operator-(const const_iterator &o) const { return static_cast<ptrdiff_t>(idx) - static_cast<ptrdiff_t>(o.idx); }
+        bool operator==(const const_iterator &o) const { return d == o.d && idx == o.idx; }
+        bool operator!=(const const_iterator &o) const { return !(*this == o); }
+        bool operator<(const const_iterator &o) const { return idx < o.idx; }
+    };
+
+    deque() = default;
+    deque(const deque &o) {
+        for (size_t i = 0; i < o._size; ++i) push_back(o[i]);
+    }
+    deque(deque &&o) noexcept : _chunks(move(o._chunks)), _head(o._head), _size(o._size) {
+        o._head = 0;
+        o._size = 0;
+    }
+    deque &operator=(const deque &o) {
+        if (this != &o) {
+            clear();
+            for (size_t i = 0; i < o._size; ++i) push_back(o[i]);
+        }
+        return *this;
+    }
+    deque &operator=(deque &&o) noexcept {
+        if (this != &o) {
+            destroy_elements();
+            for (T *c : _chunks) free_chunk(c);
+            _chunks = move(o._chunks);
+            _head = o._head;
+            _size = o._size;
+            o._head = 0;
+            o._size = 0;
+        }
+        return *this;
+    }
+    ~deque() {
+        destroy_elements();
+        for (T *c : _chunks) free_chunk(c);
+    }
+
+    void push_back(const T &x) {
+        ensure_back();
+        ::new (static_cast<void *>(slot(_size))) T(x);
+        ++_size;
+    }
+    void push_back(T &&x) {
+        ensure_back();
+        ::new (static_cast<void *>(slot(_size))) T(move(x));
+        ++_size;
+    }
+    template <class... Args>
+    T &emplace_back(Args &&...a) {
+        ensure_back();
+        T *p = ::new (static_cast<void *>(slot(_size))) T(forward<Args>(a)...);
+        ++_size;
+        return *p;
+    }
+    void push_front(const T &x) {
+        ensure_front();
+        --_head;
+        ::new (static_cast<void *>(_chunks[_head / CHUNK_SIZE] + (_head % CHUNK_SIZE))) T(x);
+        ++_size;
+    }
+    void push_front(T &&x) {
+        ensure_front();
+        --_head;
+        ::new (static_cast<void *>(_chunks[_head / CHUNK_SIZE] + (_head % CHUNK_SIZE))) T(move(x));
+        ++_size;
+    }
+    template <class... Args>
+    T &emplace_front(Args &&...a) {
+        ensure_front();
+        --_head;
+        T *p = ::new (static_cast<void *>(_chunks[_head / CHUNK_SIZE] + (_head % CHUNK_SIZE))) T(forward<Args>(a)...);
+        ++_size;
+        return *p;
+    }
+    void pop_front() {
+        if (_size == 0) return;
+        slot(0)->~T();
+        ++_head;
+        --_size;
+        if (_size == 0) _head = 0;
+    }
+    void pop_back() {
+        if (_size == 0) return;
+        slot(_size - 1)->~T();
+        --_size;
+        if (_size == 0) _head = 0;
+    }
+
+    T &front() { return *slot(0); }
+    const T &front() const { return *slot(0); }
+    T &back() { return *slot(_size - 1); }
+    const T &back() const { return *slot(_size - 1); }
+    T &operator[](size_t i) { return *slot(i); }
+    const T &operator[](size_t i) const { return *slot(i); }
+    iterator begin() { return iterator{this, 0}; }
+    const_iterator begin() const { return const_iterator{this, 0}; }
+    iterator end() { return iterator{this, _size}; }
+    const_iterator end() const { return const_iterator{this, _size}; }
+    size_t size() const noexcept { return _size; }
+    bool empty() const noexcept { return _size == 0; }
+    void clear() { destroy_elements(); }
+};
+
+} // namespace std

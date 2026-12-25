@@ -1,0 +1,9 @@
+#pragma once
+#include <ostream>
+#include <istream>
+namespace std {
+extern ostream cout;
+extern ostream cerr;
+extern ostream clog;
+extern istream cin;
+} // namespace std

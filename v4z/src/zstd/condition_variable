@@ -1,0 +1,42 @@
+#pragma once
+#include <mutex>
+#include <chrono>
+namespace std {
+
+enum class cv_status { no_timeout, timeout };
+
+class condition_variable {
+    SysCond _c{};
+public:
+    constexpr condition_variable() noexcept { _c.seq = 0; }
+    condition_variable(const condition_variable &) = delete;
+    condition_variable &operator=(const condition_variable &) = delete;
+    void notify_one() noexcept { sys_cond_signal(&_c); }
+    void notify_all() noexcept { sys_cond_broadcast(&_c); }
+    void wait(unique_lock<mutex> &lk) { sys_cond_wait(&_c, lk.mutex()->native_handle()); }
+    template <class Pred>
+    void wait(unique_lock<mutex> &lk, Pred pred) {
+        while (!pred()) wait(lk);
+    }
+    template <class Rep, class Period>
+    cv_status wait_for(unique_lock<mutex> &lk, const chrono::duration<Rep, Period> &rel) {
+        auto ns = chrono::duration_cast<chrono::nanoseconds>(rel).count();
+        if (ns < 0) ns = 0;
+        return sys_cond_wait_timeout_ns(&_c, lk.mutex()->native_handle(), static_cast<uint64_t>(ns))
+                   ? cv_status::no_timeout : cv_status::timeout;
+    }
+    template <class Rep, class Period, class Pred>
+    bool wait_for(unique_lock<mutex> &lk, const chrono::duration<Rep, Period> &rel, Pred pred) {
+        auto end = chrono::steady_clock::now() + chrono::duration_cast<chrono::nanoseconds>(rel);
+        while (!pred()) {
+            auto now = chrono::steady_clock::now();
+            if (now >= end) return pred();
+            auto rem = (end - now).count();
+            if (rem < 0) rem = 0;
+            sys_cond_wait_timeout_ns(&_c, lk.mutex()->native_handle(), static_cast<uint64_t>(rem));
+        }
+        return true;
+    }
+};
+
+} // namespace std

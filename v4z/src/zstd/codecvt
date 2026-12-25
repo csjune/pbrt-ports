@@ -1,0 +1,3 @@
+#pragma once
+// Minimal stub; v4z/src/pbrt/util/string.cpp handles UTF-8 <-> UTF-16 directly without std::codecvt.
+#include <locale>

@@ -1,0 +1,13 @@
+#pragma once
+#include <ostream>
+namespace std {
+struct _SetPrec { int n; };
+struct _SetWidth { int n; };
+struct _SetFill { char c; };
+inline _SetPrec setprecision(int n) { return {n}; }
+inline _SetWidth setw(int n) { return {n}; }
+inline _SetFill setfill(char c) { return {c}; }
+inline ostream &operator<<(ostream &os, _SetPrec p) { os.precision(p.n); return os; }
+inline ostream &operator<<(ostream &os, _SetWidth w) { os.width(w.n); return os; }
+inline ostream &operator<<(ostream &os, _SetFill f) { os.fill(f.c); return os; }
+} // namespace std

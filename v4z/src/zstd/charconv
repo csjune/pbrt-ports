@@ -1,0 +1,95 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <errno.h>
+#include <type_traits>
+#include "sys/io_fmt.h"
+namespace std {
+enum class errc {
+    invalid_argument = EINVAL,
+    result_out_of_range = ERANGE,
+};
+enum class chars_format {
+    scientific = 1,
+    fixed = 2,
+    hex = 4,
+    general = fixed | scientific,
+};
+struct from_chars_result {
+    const char *ptr;
+    errc ec;
+    explicit operator bool() const noexcept { return ec == errc{}; }
+};
+struct to_chars_result {
+    char *ptr;
+    errc ec;
+    explicit operator bool() const noexcept { return ec == errc{}; }
+};
+
+template <class T>
+enable_if_t<is_integral_v<T> && !is_same_v<T, bool>, from_chars_result>
+from_chars(const char *first, const char *last, T &value, int base = 10) noexcept {
+    if (first >= last || base < 2 || base > 36) return {first, errc::invalid_argument};
+    size_t len = static_cast<size_t>(last - first);
+    char buf[128];
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    for (size_t i = 0; i < len; ++i) buf[i] = first[i];
+    buf[len] = '\0';
+    if (buf[0] == ' ' || buf[0] == '\t' || buf[0] == '\n' || buf[0] == '\r' || buf[0] == '+')
+        return {first, errc::invalid_argument};
+    const char *ep = nullptr;
+    if constexpr (is_signed_v<T>) {
+        int64_t v = c_strtoll(buf, &ep, base);
+        if (ep == buf) return {first, errc::invalid_argument};
+        value = static_cast<T>(v);
+    } else {
+        uint64_t v = c_strtoull(buf, &ep, base);
+        if (ep == buf) return {first, errc::invalid_argument};
+        value = static_cast<T>(v);
+    }
+    return {first + (ep - buf), errc{}};
+}
+
+inline from_chars_result from_chars(const char *first, const char *last, double &value,
+                                    chars_format = chars_format::general) noexcept {
+    if (first >= last) return {first, errc::invalid_argument};
+    if (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' || *first == '+')
+        return {first, errc::invalid_argument};
+    size_t len = static_cast<size_t>(last - first);
+    char stack_buf[256];
+    char *buf = (len < sizeof(stack_buf)) ? stack_buf : static_cast<char *>(::malloc(len + 1));
+    if (!buf) return {first, errc::result_out_of_range};
+    for (size_t i = 0; i < len; ++i) buf[i] = first[i];
+    buf[len] = '\0';
+    const char *ep = nullptr;
+    double v = c_strtod(buf, &ep);
+    ptrdiff_t used = ep - buf;
+    if (buf != stack_buf) ::free(buf);
+    if (used == 0) return {first, errc::invalid_argument};
+    value = v;
+    return {first + used, errc{}};
+}
+
+inline from_chars_result from_chars(const char *first, const char *last, float &value,
+                                    chars_format fmt = chars_format::general) noexcept {
+    if (first >= last) return {first, errc::invalid_argument};
+    if (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' || *first == '+')
+        return {first, errc::invalid_argument};
+    size_t len = static_cast<size_t>(last - first);
+    char stack_buf[256];
+    char *buf = (len < sizeof(stack_buf)) ? stack_buf : static_cast<char *>(::malloc(len + 1));
+    if (!buf) return {first, errc::result_out_of_range};
+    for (size_t i = 0; i < len; ++i) buf[i] = first[i];
+    buf[len] = '\0';
+    const char *ep = nullptr;
+    float v = c_strtof(buf, &ep);
+    ptrdiff_t used = ep - buf;
+    if (buf != stack_buf) ::free(buf);
+    if (used == 0) return {first, errc::invalid_argument};
+    value = v;
+    (void)fmt;
+    return {first + used, errc{}};
+}
+
+} // namespace std

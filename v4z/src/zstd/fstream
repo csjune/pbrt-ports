@@ -1,0 +1,40 @@
+#pragma once
+#include <istream>
+#include <ostream>
+#include <string>
+namespace std {
+
+class ifstream : public istream {
+public:
+    ifstream() = default;
+    explicit ifstream(const char *path, openmode m = in) { open(path, m); }
+    explicit ifstream(const string &path, openmode m = in) { open(path.c_str(), m); }
+    ~ifstream() override { close(); }
+    void open(const char *path, openmode m = in) {
+        close();
+        _fp = fopen(path, (m & binary) ? "rb" : "r");
+        if (!_fp) setstate(failbit); else clear();
+    }
+    void open(const string &path, openmode m = in) { open(path.c_str(), m); }
+    bool is_open() const { return _fp != nullptr; }
+    void close() { if (_fp) { fclose(_fp); _fp = nullptr; } }
+};
+
+class ofstream : public ostream {
+public:
+    ofstream() = default;
+    explicit ofstream(const char *path, openmode m = out) { open(path, m); }
+    explicit ofstream(const string &path, openmode m = out) { open(path.c_str(), m); }
+    ~ofstream() override { close(); }
+    void open(const char *path, openmode m = out) {
+        close();
+        const char *mode = (m & app) ? ((m & binary) ? "ab" : "a") : ((m & binary) ? "wb" : "w");
+        _fp = fopen(path, mode);
+        if (!_fp) setstate(failbit); else clear();
+    }
+    void open(const string &path, openmode m = out) { open(path.c_str(), m); }
+    bool is_open() const { return _fp != nullptr; }
+    void close() { if (_fp) { fclose(_fp); _fp = nullptr; } }
+};
+
+} // namespace std

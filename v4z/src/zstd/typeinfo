@@ -1,0 +1,13 @@
+#pragma once
+#include <stddef.h>
+namespace std {
+class type_info {
+    const char *_name = "";
+public:
+    const char *name() const noexcept { return _name; }
+    bool operator==(const type_info &o) const noexcept { return this == &o; }
+    bool operator!=(const type_info &o) const noexcept { return this != &o; }
+    bool before(const type_info &o) const noexcept { return this < &o; }
+    size_t hash_code() const noexcept { return reinterpret_cast<size_t>(this); }
+};
+} // namespace std

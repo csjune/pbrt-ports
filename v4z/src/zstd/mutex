@@ -1,0 +1,85 @@
+#pragma once
+#include "sys/thread.h"
+#include <utility>
+#include <tuple>
+namespace std {
+
+struct defer_lock_t { explicit defer_lock_t() = default; };
+struct try_to_lock_t { explicit try_to_lock_t() = default; };
+struct adopt_lock_t { explicit adopt_lock_t() = default; };
+inline constexpr defer_lock_t defer_lock{};
+inline constexpr try_to_lock_t try_to_lock{};
+inline constexpr adopt_lock_t adopt_lock{};
+
+class mutex {
+    SysMutex _m{};
+public:
+    constexpr mutex() noexcept { _m.state = 0; }
+    mutex(const mutex &) = delete;
+    mutex &operator=(const mutex &) = delete;
+    void lock() { sys_mutex_lock(&_m); }
+    bool try_lock() { return sys_mutex_trylock(&_m); }
+    void unlock() { sys_mutex_unlock(&_m); }
+    SysMutex *native_handle() noexcept { return &_m; }
+};
+
+template <class M>
+class lock_guard {
+    M &_m;
+public:
+    using mutex_type = M;
+    explicit lock_guard(M &m) : _m(m) { _m.lock(); }
+    lock_guard(M &m, adopt_lock_t) : _m(m) {}
+    ~lock_guard() { _m.unlock(); }
+    lock_guard(const lock_guard &) = delete;
+    lock_guard &operator=(const lock_guard &) = delete;
+};
+
+template <class M>
+class unique_lock {
+    M *_m = nullptr;
+    bool _owns = false;
+public:
+    using mutex_type = M;
+    unique_lock() noexcept = default;
+    explicit unique_lock(M &m) : _m(&m), _owns(true) { _m->lock(); }
+    unique_lock(M &m, defer_lock_t) noexcept : _m(&m), _owns(false) {}
+    unique_lock(M &m, try_to_lock_t) : _m(&m), _owns(_m->try_lock()) {}
+    unique_lock(M &m, adopt_lock_t) noexcept : _m(&m), _owns(true) {}
+    unique_lock(unique_lock &&o) noexcept : _m(o._m), _owns(o._owns) { o._m = nullptr; o._owns = false; }
+    unique_lock &operator=(unique_lock &&o) noexcept {
+        if (this != &o) {
+            if (_owns) _m->unlock();
+            _m = o._m; _owns = o._owns; o._m = nullptr; o._owns = false;
+        }
+        return *this;
+    }
+    ~unique_lock() { if (_owns) _m->unlock(); }
+    void lock() { _m->lock(); _owns = true; }
+    bool try_lock() { _owns = _m->try_lock(); return _owns; }
+    void unlock() { _m->unlock(); _owns = false; }
+    bool owns_lock() const noexcept { return _owns; }
+    explicit operator bool() const noexcept { return _owns; }
+    M *mutex() const noexcept { return _m; }
+    M *release() noexcept { M *m = _m; _m = nullptr; _owns = false; return m; }
+};
+
+struct once_flag {
+    int _s = 0;
+    constexpr once_flag() noexcept = default;
+    once_flag(const once_flag &) = delete;
+    once_flag &operator=(const once_flag &) = delete;
+};
+template <class Fn, class... Args>
+void call_once(once_flag &flag, Fn &&fn, Args &&...args) {
+    static SysMutex m{};
+    if (__atomic_load_n(&flag._s, __ATOMIC_ACQUIRE) == 2) return;
+    sys_mutex_lock(&m);
+    if (__atomic_load_n(&flag._s, __ATOMIC_RELAXED) == 0) {
+        fn(forward<Args>(args)...);
+        __atomic_store_n(&flag._s, 2, __ATOMIC_RELEASE);
+    }
+    sys_mutex_unlock(&m);
+}
+
+} // namespace std

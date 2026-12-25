@@ -1,0 +1,40 @@
+#pragma once
+#include <unordered_map>
+namespace std {
+
+template <class K, class Hash = hash<K>, class Eq = equal_to<K>>
+class unordered_set {
+    struct KeyOf { const K &operator()(const K &v) const { return v; } };
+    _V4zHashTable<K, KeyOf, Hash, Eq> _t;
+public:
+    using key_type = K;
+    using value_type = K;
+    using size_type = size_t;
+    using iterator = typename decltype(_t)::const_iterator;
+    using const_iterator = typename decltype(_t)::const_iterator;
+
+    unordered_set() = default;
+    unordered_set(initializer_list<K> il) { for (const auto &v : il) _t.emplace_unique(v); }
+    const_iterator begin() const { return _t.begin(); }
+    const_iterator end() const { return _t.end(); }
+    size_t size() const noexcept { return _t.size(); }
+    bool empty() const noexcept { return _t.empty(); }
+    void clear() { _t.clear(); }
+    void reserve(size_t n) { _t.reserve(n); }
+    const_iterator find(const K &k) const { return const_iterator{_t.find(k)}; }
+    size_t count(const K &k) const { return find(k) != end() ? 1 : 0; }
+    bool contains(const K &k) const { return find(k) != end(); }
+    pair<const_iterator, bool> insert(const K &v) {
+        auto r = _t.emplace_unique(v); return {const_iterator{r.first}, r.second};
+    }
+    pair<const_iterator, bool> insert(K &&v) {
+        auto r = _t.emplace_unique(move(v)); return {const_iterator{r.first}, r.second};
+    }
+    template <class... Args> pair<const_iterator, bool> emplace(Args &&...a) {
+        auto r = _t.emplace_unique(forward<Args>(a)...); return {const_iterator{r.first}, r.second};
+    }
+    size_t erase(const K &k) { return _t.erase_key(k); }
+    const_iterator erase(const_iterator it) { return const_iterator{_t.erase_node(it.b, it.n)}; }
+};
+
+} // namespace std

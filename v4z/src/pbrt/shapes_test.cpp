@@ -1,0 +1,838 @@
+// pbrt is Copyright(c) 1998-2020 Matt Pharr, Wenzel Jakob, and Greg Humphreys.
+// The pbrt source code is licensed under the Apache License, Version 2.0.
+// SPDX: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <pbrt/pbrt.h>
+
+#include <pbrt/bssrdf.h>
+#include <pbrt/interaction.h>
+#include <pbrt/lights.h>
+#include <pbrt/shapes.h>
+#include <pbrt/util/loopsubdiv.h>
+#include <pbrt/util/lowdiscrepancy.h>
+#include <pbrt/util/memory.h>
+#include <pbrt/util/mesh.h>
+#include <pbrt/util/parallel.h>
+#include <pbrt/util/rng.h>
+#include <pbrt/util/sampling.h>
+#include <pbrt/util/spectrum.h>
+
+#include <cmath>
+#include <functional>
+
+using namespace pbrt;
+
+static Float pExp(RNG &rng, Float exp = 8.) {
+    Float logu = Lerp(rng.Uniform<Float>(), -exp, exp);
+    return std::pow(10, logu);
+}
+
+static Float pUnif(RNG &rng, Float range = 10.) {
+    return Lerp(rng.Uniform<Float>(), -range, range);
+}
+
+// Above the old 16K parallel threshold, every face contributes to v0.
+// Compare the ordered sum, not just the length of the resulting normal.
+TEST(TriQuadMesh, OrderedNormalsAtSharedVertex) {
+    TriQuadMesh mesh;
+    mesh.p.emplace_back(0, 0, 0);
+    mesh.p.emplace_back(1, 0, 0);
+    Normal3f sum(0, 0, 0);
+    for (int i = 0; i < 20003; ++i) {
+        int v = int(mesh.p.size());
+        mesh.p.emplace_back(0, 1 + i % 13, (i * 37) % 97 - 48);
+        mesh.triIndices.insert(mesh.triIndices.end(), {0, 1, v});
+        Vector3f a = mesh.p[1] - mesh.p[0], b = mesh.p[v] - mesh.p[1];
+        sum += Normalize(Normal3f(Cross(a, b)));
+    }
+    Normal3f expected = Normalize(sum);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        mesh.ComputeNormals();
+        EXPECT_EQ(expected, mesh.n[0]);
+        EXPECT_EQ(expected, mesh.n[1]);
+    }
+}
+
+TEST(TriQuadMesh, DisplaceExtremeEdgeLengthGuards) {
+    // Tiny edgeLength where maxDist^2 underflows to 0 in FP32.
+    {
+        TriQuadMesh mesh;
+        Float s = Float(1e-26);
+        mesh.p = {Point3f(0, 0, 0), Point3f(s, 0, 0), Point3f(0, s, 0)};
+        mesh.uv = {Point2f(0, 0), Point2f(1, 0), Point2f(0, 1)};
+        mesh.triIndices = {0, 1, 2};
+        auto noop = [](Point3f *, const Normal3f *, const Point2f *, int) {};
+        TriQuadMesh out = mesh.DisplaceSq(
+            [](Point3f a, Point3f b) { return DistanceSquared(a, b); }, Float(1e-25), noop);
+        EXPECT_EQ(out.triIndices.size(), size_t(3));
+        for (const Point3f &pt : out.p)
+            EXPECT_TRUE(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z));
+    }
+
+    // Huge edgeLength where maxDist^2 overflows to +Inf in FP32.
+    {
+        TriQuadMesh mesh;
+        Float s = Float(3e25);
+        mesh.p = {Point3f(0, 0, 0), Point3f(s, 0, 0), Point3f(0, s, 0)};
+        mesh.uv = {Point2f(0, 0), Point2f(1, 0), Point2f(0, 1)};
+        mesh.triIndices = {0, 1, 2};
+        auto safeLen = [](Point3f a, Point3f b) -> Float {
+            Vector3f d = b - a;
+            Float m = std::max(std::abs(d.x), std::max(std::abs(d.y), std::abs(d.z)));
+            if (m == 0 || !std::isfinite(m))
+                return m;
+            Float sx = d.x / m, sy = d.y / m, sz = d.z / m;
+            return m * std::sqrt(sx * sx + sy * sy + sz * sz);
+        };
+        auto noop = [](Point3f *, const Normal3f *, const Point2f *, int) {};
+        TriQuadMesh out = mesh.Displace(safeLen, Float(1e25), noop);
+        EXPECT_GT(out.triIndices.size(), size_t(3));
+        for (const Point3f &pt : out.p)
+            EXPECT_TRUE(std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z));
+        for (size_t i = 0; i < out.triIndices.size(); i += 3) {
+            Point3f a = out.p[out.triIndices[i]];
+            Point3f b = out.p[out.triIndices[i + 1]];
+            Point3f c = out.p[out.triIndices[i + 2]];
+            EXPECT_LT(safeLen(a, b), Float(1e25));
+            EXPECT_LT(safeLen(b, c), Float(1e25));
+            EXPECT_LT(safeLen(c, a), Float(1e25));
+        }
+    }
+}
+
+TEST(TriQuadMesh, DisplaceDeterministicNormals) {
+    TriQuadMesh mesh;
+    mesh.p = {Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(1, 1, 0), Point3f(0, 1, 0)};
+    mesh.uv = {Point2f(0, 0), Point2f(1, 0), Point2f(1, 1), Point2f(0, 1)};
+    mesh.triIndices = {0, 1, 2, 0, 2, 3};
+    auto dispFn = [](Point3f *p, const Normal3f *n, const Point2f *uv, int nv) {
+        for (int i = 0; i < nv; ++i) {
+            Float d = Float(0.05) * std::sin(Float(17) * uv[i].x) *
+                      std::cos(Float(13) * uv[i].y);
+            p[i] += Vector3f(d * n[i]);
+        }
+    };
+    auto distFn = [](Point3f a, Point3f b) { return Distance(a, b); };
+    TriQuadMesh out0 = mesh.Displace(distFn, Float(0.01), dispFn);
+    ASSERT_GE(out0.triIndices.size() / 3, size_t(16384));
+    TriQuadMesh out1 = mesh.Displace(distFn, Float(0.01), dispFn);
+    ASSERT_EQ(out0.n.size(), out1.n.size());
+    for (size_t i = 0; i < out0.n.size(); ++i) {
+        EXPECT_EQ(out0.n[i], out1.n[i]);
+    }
+}
+
+#ifndef PBRT_FLOAT_AS_DOUBLE
+TEST(Triangle, CosineWarpShadowEndpoint) {
+    Transform identity;
+    std::vector<int> indices = {0, 1, 2};
+    std::vector<Point3f> vertices = {{-2, 2.4f, 4}, {1, 2.4f, 4}, {1, 2.4f, 6}};
+    TriangleMesh mesh(identity, false, indices, vertices, {}, {}, {}, {}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    Point3f p(.621968746f, -1.59999919f, 3.87044764f);
+    Normal3f n(0, 1, 0);
+    auto ss = tris[0].Sample(ShapeSampleContext(p, n, n, 0), {.684673131f, .934282303f});
+    ASSERT_TRUE(ss.has_value());
+    EXPECT_EQ(ss->intr.p(), Point3f(.0994436741f, 2.4000001f, 5.31996679f));
+    EXPECT_EQ(ss->pdf, 5.8341589f);
+}
+#endif
+
+#if 0
+// This fails on github's ubuntu-latest servers for reasons unknown :-(
+TEST(Triangle, Watertight) {
+    RNG rng(12111);
+    int nTheta = 16, nPhi = 16;
+    ASSERT_GE(nTheta, 3);
+    ASSERT_GE(nPhi, 4);
+
+    // Make a triangle mesh representing a triangulated sphere (with
+    // vertices randomly offset along their normal), centered at the
+    // origin.
+    int nVertices = nTheta * nPhi;
+    std::vector<Point3f> vertices;
+    for (int t = 0; t < nTheta; ++t) {
+        Float theta = Pi * (Float)t / (Float)(nTheta - 1);
+        Float cosTheta = std::cos(theta);
+        Float sinTheta = std::sin(theta);
+        for (int p = 0; p < nPhi; ++p) {
+            Float phi = 2 * Pi * (Float)p / (Float)(nPhi - 1);
+            Float radius = 1;
+            // Make sure all of the top and bottom vertices are coincident.
+            if (t == 0)
+                vertices.push_back(Point3f(0, 0, radius));
+            else if (t == nTheta - 1)
+                vertices.push_back(Point3f(0, 0, -radius));
+            else if (p == nPhi - 1)
+                // Close it up exactly at the end
+                vertices.push_back(vertices[vertices.size() - (nPhi - 1)]);
+            else {
+                radius += 5 * rng.Uniform<Float>();
+                vertices.push_back(Point3f(0, 0, 0) +
+                                   radius * SphericalDirection(sinTheta, cosTheta, phi));
+            }
+        }
+    }
+    EXPECT_EQ(nVertices, vertices.size());
+
+    std::vector<int> indices;
+    // fan at top
+    auto offset = [nPhi](int t, int p) { return t * nPhi + p; };
+    for (int p = 0; p < nPhi - 1; ++p) {
+        indices.push_back(offset(0, 0));
+        indices.push_back(offset(1, p));
+        indices.push_back(offset(1, p + 1));
+    }
+
+    // quads in the middle rows
+    for (int t = 1; t < nTheta - 2; ++t) {
+        for (int p = 0; p < nPhi - 1; ++p) {
+            indices.push_back(offset(t, p));
+            indices.push_back(offset(t + 1, p));
+            indices.push_back(offset(t + 1, p + 1));
+
+            indices.push_back(offset(t, p));
+            indices.push_back(offset(t + 1, p + 1));
+            indices.push_back(offset(t, p + 1));
+        }
+    }
+
+    // fan at bottom
+    for (int p = 0; p < nPhi - 1; ++p) {
+        indices.push_back(offset(nTheta - 1, 0));
+        indices.push_back(offset(nTheta - 2, p));
+        indices.push_back(offset(nTheta - 2, p + 1));
+    }
+
+    Transform identity;
+    TriangleMesh mesh(identity, false, indices, vertices, {}, {}, {}, {});
+    pstd::vector<Shape> tris = Triangle::CreateTriangles(&mesh, Allocator());
+
+    for (int i = 0; i < 100000; ++i) {
+        RNG rng(i);
+        // Choose a random point in sphere of radius 0.5 around the origin.
+        Point2f u;
+        u[0] = rng.Uniform<Float>();
+        u[1] = rng.Uniform<Float>();
+        Point3f p = Point3f(0, 0, 0) + Float(0.5) * SampleUniformSphere(u);
+
+        // Choose a random direction.
+        u[0] = rng.Uniform<Float>();
+        u[1] = rng.Uniform<Float>();
+        Ray r(p, SampleUniformSphere(u));
+        int nHits = 0;
+        for (const auto &tri : tris) {
+            if (tri.Intersect(r))
+                ++nHits;
+        }
+        EXPECT_GE(nHits, 1);
+
+        // Now tougher: shoot directly at a vertex.
+        Point3f pVertex = vertices[rng.Uniform<uint32_t>(vertices.size())];
+        r.d = pVertex - r.o;
+        nHits = 0;
+        for (const auto &tri : tris) {
+            if (tri.Intersect(r).has_value())
+                ++nHits;
+        }
+        EXPECT_GE(nHits, 1) << pVertex;
+    }
+}
+#endif
+
+Triangle *GetRandomTriangle(std::function<Float()> value) {
+    // Triangle vertices
+    Point3f v[3];
+    for (int j = 0; j < 3; ++j)
+        for (int k = 0; k < 3; ++k)
+            v[j][k] = value();
+
+    if (LengthSquared(Cross(v[1] - v[0], v[2] - v[0])) < 1e-20)
+        // Don't into trouble with ~degenerate triangles.
+        return nullptr;
+
+    // Create the corresponding Triangle.
+    static Transform identity;
+    int indices[3] = {0, 1, 2};
+    // Leaks...
+    TriangleMesh *mesh = new TriangleMesh(identity, false, {indices, indices + 3},
+                                          {v, v + 3}, {}, {}, {}, {},
+                                          Allocator());
+    pstd::vector<Shape> triVec = Triangle::CreateTriangles(mesh, Allocator());
+    EXPECT_EQ(1, triVec.size());
+    return triVec[0].CastOrNullptr<Triangle>();
+}
+
+TEST(Triangle, Reintersect) {
+    for (int i = 0; i < 1000; ++i) {
+        RNG rng(i);
+        Shape tri = GetRandomTriangle([&]() { return pExp(rng); });
+        if (!tri)
+            continue;
+
+        // Sample a point on the triangle surface to shoot the ray toward.
+        Point2f u;
+        u[0] = rng.Uniform<Float>();
+        u[1] = rng.Uniform<Float>();
+        auto ts = tri.Sample(u);
+        ASSERT_TRUE(ts.has_value());
+
+        // Choose a ray origin.
+        Point3f o;
+        for (int j = 0; j < 3; ++j)
+            o[j] = pExp(rng);
+
+        // Intersect the ray with the triangle.
+        Ray r(o, ts->intr.p() - o);
+        auto si = tri.Intersect(r);
+        if (!si)
+            // We should almost always find an intersection, but rarely
+            // miss, due to round-off error. Just do another go-around in
+            // this case.
+            continue;
+        SurfaceInteraction &isect = si->intr;
+
+        // Now trace a bunch of rays leaving the intersection point.
+        for (int j = 0; j < 1000; ++j) {
+            // Random direction leaving the intersection point.
+            Point2f u;
+            u[0] = rng.Uniform<Float>();
+            u[1] = rng.Uniform<Float>();
+            Vector3f w = SampleUniformSphere(u);
+            Ray rOut = isect.SpawnRay(w);
+            EXPECT_FALSE(tri.IntersectP(rOut));
+            EXPECT_FALSE(tri.Intersect(rOut).has_value());
+
+            // Choose a random point to trace rays to.
+            Point3f p2;
+            for (int k = 0; k < 3; ++k)
+                p2[k] = pExp(rng);
+            rOut = isect.SpawnRayTo(p2);
+
+            EXPECT_FALSE(tri.IntersectP(rOut, 1));
+            EXPECT_FALSE(tri.Intersect(rOut, 1).has_value());
+        }
+    }
+}
+
+// Checks the closed-form solid angle computation for triangles against a
+// Monte Carlo estimate of it.
+TEST(Triangle, SolidAngle) {
+    for (int i = 0; i < 50; ++i) {
+        const Float range = 10;
+        RNG rng(100 + i);  // Use different triangles than the Triangle/Sample test.
+        Triangle *tri = GetRandomTriangle([&]() { return pUnif(rng, range); });
+        if (!tri)
+            continue;
+
+        // Ensure that the reference point isn't too close to the
+        // triangle's surface (which makes the Monte Carlo stuff have more
+        // variance, thus requiring more samples).
+        Point3f pc{pUnif(rng, range), pUnif(rng, range), pUnif(rng, range)};
+        pc[rng.Uniform<uint32_t>() % 3] =
+            rng.Uniform<Float>() > .5 ? (-range - 3) : (range + 3);
+
+        // Compute a reference value using Triangle::Sample()
+        const int count = 64 * 1024;
+        ShapeSampleContext ctx(pc, Normal3f(), Normal3f(), 0);
+        double triSampleEstimate = 0;
+        for (int j = 0; j < count; ++j) {
+            Point2f u{RadicalInverse(0, j), RadicalInverse(1, j)};
+            auto ss = tri->Sample(ctx, u);
+            ASSERT_TRUE(ss.has_value());
+            EXPECT_GT(ss->pdf, 0);
+            triSampleEstimate += 1. / (count * ss->pdf);
+        }
+
+        auto error = [](Float a, Float b) {
+            if (std::abs(a) < 1e-4 || std::abs(b) < 1e-4)
+                return std::abs(a - b);
+            return std::abs((a - b) / b);
+        };
+
+        // Now compute the subtended solid angle of the triangle in closed
+        // form.
+        Float sphericalArea = tri->SolidAngle(pc);
+
+        EXPECT_LT(error(sphericalArea, triSampleEstimate), .015)
+            << "spherical area: " << sphericalArea
+            << ", tri sampling: " << triSampleEstimate << ", pc = " << pc
+            << ", tri index " << i;
+    }
+}
+
+// Check for incorrect self-intersection: assumes that the shape is convex,
+// such that if the dot product of an outgoing ray and the surface normal
+// at a point is positive, then a ray leaving that point in that direction
+// should never intersect the shape.
+static int TestReintersectConvex(Shape shape, RNG &rng) {
+    // Ray origin
+    Point3f o;
+    for (int c = 0; c < 3; ++c)
+        o[c] = pExp(rng);
+
+    // Destination: a random point in the shape's bounding box.
+    Bounds3f bbox = shape.Bounds();
+    Point3f t;
+    for (int c = 0; c < 3; ++c)
+        t[c] = rng.Uniform<Float>();
+    Point3f p2 = bbox.Lerp(t);
+
+    // Ray to intersect with the shape.
+    Ray r(o, p2 - o);
+    if (rng.Uniform<Float>() < .5)
+        r.d = Normalize(r.d);
+
+    // We should usually (but not always) find an intersection.
+    auto si = shape.Intersect(r);
+    if (!si)
+        return 0;
+    SurfaceInteraction &isect = si->intr;
+
+    // Now trace a bunch of rays leaving the intersection point.
+    int n = 0;
+    for (int j = 0; j < 1000; ++j) {
+        // Random direction leaving the intersection point.
+        Point2f u;
+        u[0] = rng.Uniform<Float>();
+        u[1] = rng.Uniform<Float>();
+        Vector3f w = SampleUniformSphere(u);
+        // Make sure it's in the same hemisphere as the surface normal.
+        w = FaceForward(w, isect.n);
+        Ray rOut = isect.SpawnRay(w);
+
+        if (shape.IntersectP(rOut))
+            ++n;
+        if (shape.Intersect(rOut).has_value())
+            ++n;
+
+        // Choose a random point to trace rays to.
+        Point3f p2;
+        for (int c = 0; c < 3; ++c)
+            p2[c] = pExp(rng);
+        // Make sure that the point we're tracing rays toward is in the
+        // hemisphere about the intersection point's surface normal.
+        w = p2 - isect.p();
+        w = FaceForward(w, isect.n);
+        p2 = isect.p() + w;
+        rOut = isect.SpawnRayTo(p2);
+
+        if (shape.IntersectP(rOut, 1))
+            ++n;
+        if (shape.Intersect(rOut, 1).has_value())
+            ++n;
+    }
+
+    return n;
+}
+
+static Transform randomTransform(RNG &rng) {
+    Transform t;
+    auto rr = [&rng]() { return -10. + 20. * rng.Uniform<Float>(); };
+    auto rt = [&rng]() {
+        Float f = pExp(rng);
+        return rng.Uniform<Float>() > .5 ? f : -f;
+    };
+
+    for (int i = 0; i < 1; ++i) {
+        const Float s[3] = {pExp(rng, 4), pExp(rng, 4), pExp(rng, 4)};
+        t = t * Scale(s[0], s[1], s[2]);
+        t = t * Translate(Vector3f{rt(), rt(), rt()});
+        Point2f u{rng.Uniform<Float>(), rng.Uniform<Float>()};
+        t = t * Rotate(rr() * 20., SampleUniformSphere(u));
+    }
+    return t;
+}
+
+const int nReintersect = 1000;
+
+TEST(FullSphere, Reintersect) {
+    ParallelFor(0, nReintersect, [](int64_t i) {
+        RNG rng(i);
+        Transform identity;
+        Float radius = pExp(rng, 4);
+        Float zMin = -radius;
+        Float zMax = radius;
+        Float phiMax = 360;
+        Sphere sphere(&identity, &identity, false, radius, zMin, zMax, phiMax);
+        EXPECT_EQ(0, TestReintersectConvex(&sphere, rng)) << i;
+
+        Transform tr = randomTransform(rng);
+        Transform ti = Inverse(tr);
+        Sphere tsphere(&tr, &ti, false, radius, zMin, zMax, phiMax);
+        EXPECT_EQ(0, TestReintersectConvex(&tsphere, rng)) << i << ", tr " << tr;
+    });
+}
+
+TEST(ParialSphere, Normal) {
+    for (int i = 0; i < 100; ++i) {
+        RNG rng(i);
+        Transform identity;
+        Float radius = pExp(rng, 4);
+        Float zMin = rng.Uniform<Float>() < 0.5
+                         ? -radius
+                         : Lerp(rng.Uniform<Float>(), -radius, radius);
+        Float zMax = rng.Uniform<Float>() < 0.5
+                         ? radius
+                         : Lerp(rng.Uniform<Float>(), -radius, radius);
+        Float phiMax = rng.Uniform<Float>() < 0.5 ? 360. : rng.Uniform<Float>() * 360.;
+        Sphere sphere(&identity, &identity, false, radius, zMin, zMax, phiMax);
+
+        // Ray origin
+        Point3f o;
+        for (int c = 0; c < 3; ++c)
+            o[c] = pExp(rng);
+
+        // Destination: a random point in the shape's bounding box.
+        Bounds3f bbox = sphere.Bounds();
+        Point3f t;
+        for (int c = 0; c < 3; ++c)
+            t[c] = rng.Uniform<Float>();
+        Point3f p2 = bbox.Lerp(t);
+
+        // Ray to intersect with the shape.
+        Ray r(o, p2 - o);
+        if (rng.Uniform<Float>() < .5)
+            r.d = Normalize(r.d);
+
+        // We should usually (but not always) find an intersection.
+        auto si = sphere.Intersect(r, Infinity);
+        if (!si)
+            continue;
+
+        Float dot = Dot(Normalize(si->intr.n), Normalize(Vector3f(si->intr.p())));
+        EXPECT_FLOAT_EQ(1., dot);
+    }
+}
+
+TEST(PartialSphere, Reintersect) {
+    ParallelFor(0, nReintersect, [](int64_t i) {
+        RNG rng(i);
+        Transform identity;
+        Float radius = pExp(rng, 4);
+        Float zMin = rng.Uniform<Float>() < 0.5
+                         ? -radius
+                         : Lerp(rng.Uniform<Float>(), -radius, radius);
+        Float zMax = rng.Uniform<Float>() < 0.5
+                         ? radius
+                         : Lerp(rng.Uniform<Float>(), -radius, radius);
+        Float phiMax = rng.Uniform<Float>() < 0.5 ? 360. : rng.Uniform<Float>() * 360.;
+        Sphere sphere(&identity, &identity, false, radius, zMin, zMax, phiMax);
+
+        EXPECT_EQ(0, TestReintersectConvex(&sphere, rng)) << i;
+    });
+}
+
+TEST(Cylinder, Reintersect) {
+    ParallelFor(0, nReintersect, [](int64_t i) {
+        RNG rng(i);
+        Transform identity;
+        Float radius = pExp(rng, 4);
+        Float zMin = pExp(rng, 4) * (rng.Uniform<Float>() < 0.5 ? -1 : 1);
+        Float zMax = pExp(rng, 4) * (rng.Uniform<Float>() < 0.5 ? -1 : 1);
+        Float phiMax = rng.Uniform<Float>() < 0.5 ? 360. : rng.Uniform<Float>() * 360.;
+        Cylinder cyl(&identity, &identity, false, radius, zMin, zMax, phiMax);
+
+        EXPECT_EQ(0, TestReintersectConvex(&cyl, rng)) << i;
+
+        Transform tr = randomTransform(rng);
+        Transform ti = Inverse(tr);
+        Cylinder tcyl(&tr, &ti, false, radius, zMin, zMax, phiMax);
+        EXPECT_EQ(0, TestReintersectConvex(&tcyl, rng)) << i;
+    });
+}
+
+TEST(Triangle, BadCases) {
+    Transform identity;
+    std::vector<int> indices{0, 1, 2};
+    std::vector<Point3f> p{Point3f(-1113.45459, -79.049614, -56.2431908),
+                           Point3f(-1113.45459, -87.0922699, -56.2431908),
+                           Point3f(-1113.45459, -79.2090149, -56.2431908)};
+    TriangleMesh mesh(identity, false, indices, p, {}, {}, {}, {}, Allocator());
+    auto tris = Triangle::CreateTriangles(&mesh, Allocator());
+    ASSERT_EQ(1, tris.size());
+
+    Ray ray(Point3f(-1081.47925, 99.9999542, 87.7701111),
+            Vector3f(-32.1072998, -183.355865, -144.607635), 0.9999);
+
+    EXPECT_FALSE(tris[0].Intersect(ray).has_value());
+}
+
+TEST(BilinearPatch, Offset) {
+    RNG rng;
+    for (int i = 0; i < 100; ++i) {
+        Float height = -400 + 800 * rng.Uniform<Float>();
+        Float x0 = -400 + 800 * rng.Uniform<Float>();
+        Float x1 = x0 + 400  * rng.Uniform<Float>();
+        Float z0 = -400 + 800 * rng.Uniform<Float>();
+        Float z1 = x0 + 400  * rng.Uniform<Float>();
+        std::vector<Point3f> p{ Point3f(x0, height, z0), Point3f(x1, height, z0),
+                                Point3f(x0, height, x1), Point3f(x1, height, z1) };
+        std::vector<int> indices{ 0, 1, 2, 3 };
+
+        BilinearPatchMesh mesh(Transform(), false, indices, p,
+                               std::vector<Normal3f>(), std::vector<Point2f>(),
+                               std::vector<int>(), nullptr, Allocator());
+        for (int j = 0; j < 100; ++j) {
+            Point3f o(-20 + 40 * rng.Uniform<Float>(),
+                      -20 + 40 * rng.Uniform<Float>(),
+                      -20 + 40 * rng.Uniform<Float>());
+
+            Point2f uv(rng.Uniform<Float>(), rng.Uniform<Float>());
+            Point3f pPatch = ((1-uv[0]) * (1-uv[1]) * p[0] +
+                              uv[0] * (1-uv[1]) * p[1] +
+                              (1-uv[0]) * uv[1] * p[2] +
+                              uv[0] * uv[1] * p[3]);
+            Ray r(o, pPatch - o);
+            auto isect = IntersectBilinearPatch(r, Infinity, p[0], p[1], p[2], p[3]);
+            if (!isect)
+                // Hmm...
+                continue;
+
+            SurfaceInteraction intr =
+                BilinearPatch::InteractionFromIntersection(&mesh, 0, isect->uv,
+                                                           0.f, -r.d);
+
+            Ray spawned = intr.SpawnRay(r.d);
+            auto spawnedIsect = IntersectBilinearPatch(spawned, Infinity,
+                                                       p[0], p[1], p[2], p[3]);
+            EXPECT_FALSE(spawnedIsect.has_value());
+        }
+    }
+}
+
+TEST(Curve, CylinderNormalOrientation) {
+    Transform identity;
+    Point3f cp[4] = {Point3f(-10, 0, 0), Point3f(-3, 0, 0), Point3f(3, 0, 0),
+                     Point3f(10, 0, 0)};
+    CurveCommon common({cp, 4}, 2.f, 2.f, CurveType::Cylinder, {}, &identity, &identity,
+                       false);
+    Curve curve(&common, 0.f, 1.f);
+
+    // Hit upper half (y = +0.5) from +z: normal facing camera must tilt toward +y.
+    Ray rTop(Point3f(0, 0.5f, 10), Vector3f(0, 0, -1));
+    auto siTop = curve.Intersect(rTop, Infinity);
+    ASSERT_TRUE(siTop.has_value());
+    Normal3f nTop = FaceForward(siTop->intr.shading.n, -rTop.d);
+    EXPECT_GT(nTop.y, 0.25f);
+    EXPECT_GT(nTop.z, 0.f);
+
+    // Hit lower half (y = -0.5) from +z: normal facing camera must tilt toward -y.
+    Ray rBot(Point3f(0, -0.5f, 10), Vector3f(0, 0, -1));
+    auto siBot = curve.Intersect(rBot, Infinity);
+    ASSERT_TRUE(siBot.has_value());
+    Normal3f nBot = FaceForward(siBot->intr.shading.n, -rBot.d);
+    EXPECT_LT(nBot.y, -0.25f);
+    EXPECT_GT(nBot.z, 0.f);
+}
+
+TEST(LoopSubdivide, OutwardUnitLimitNormalsAndBoundaryValences) {
+    Transform identity;
+    Allocator alloc;
+
+    // Closed outward-wound tetrahedron (levels 0..3)
+    {
+        std::vector<Point3f> p = {Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(0, 1, 0),
+                                  Point3f(0, 0, 1)};
+        std::vector<int> idx = {0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3};
+        Point3f c(0.25, 0.25, 0.25);
+        for (int level = 0; level < 4; ++level) {
+            TriangleMesh *mesh = LoopSubdivide(&identity, false, level, idx, p, alloc);
+            ASSERT_NE(mesh, nullptr);
+            ASSERT_NE(mesh->n, nullptr);
+            for (int i = 0; i < mesh->nVertices; ++i) {
+                EXPECT_NEAR(Length(mesh->n[i]), 1.f, 1e-4f);
+                EXPECT_GT(Dot(mesh->n[i], mesh->p[i] - c), 0);
+            }
+            auto tris = Triangle::CreateTriangles(mesh, alloc);
+            for (const Shape &s : tris) {
+                auto ss = s.Sample(Point2f(0.3, 0.3));
+                ASSERT_TRUE(ss.has_value());
+                Vector3f dir = ss->intr.p() - c;
+                Ray r(ss->intr.p() + dir * 2, -dir);
+                auto si = s.Intersect(r, Infinity);
+                if (si)
+                    EXPECT_GT(Dot(si->intr.shading.n, dir), 0);
+            }
+        }
+    }
+
+    // Open planar fan with boundary vertex 0 of valence 5 (plus valences 2 and 3)
+    {
+        std::vector<Point3f> p = {Point3f(0, 0, 0),    Point3f(1, 0, 0),
+                                  Point3f(0.7, 0.7, 0), Point3f(0, 1, 0),
+                                  Point3f(-0.7, 0.7, 0), Point3f(-1, 0, 0)};
+        std::vector<int> idx = {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5};
+        TriangleMesh *mesh = LoopSubdivide(&identity, false, 0, idx, p, alloc);
+        ASSERT_NE(mesh, nullptr);
+        ASSERT_NE(mesh->n, nullptr);
+        for (int i = 0; i < mesh->nVertices; ++i) {
+            EXPECT_NEAR(mesh->n[i].x, 0, 1e-5);
+            EXPECT_NEAR(mesh->n[i].y, 0, 1e-5);
+            EXPECT_NEAR(mesh->n[i].z, 1, 1e-5);
+        }
+    }
+
+    // Open 3x3 planar grid (boundary valences 2, 3, 4 and interior valence 6)
+    {
+        std::vector<Point3f> p = {Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(2, 0, 0),
+                                  Point3f(0, 1, 0), Point3f(1, 1, 0), Point3f(2, 1, 0),
+                                  Point3f(0, 2, 0), Point3f(1, 2, 0), Point3f(2, 2, 0)};
+        std::vector<int> idx = {0, 1, 4, 0, 4, 3, 1, 2, 4, 2, 5, 4,
+                                3, 4, 6, 4, 7, 6, 4, 5, 8, 4, 8, 7};
+        TriangleMesh *mesh = LoopSubdivide(&identity, false, 2, idx, p, alloc);
+        ASSERT_NE(mesh, nullptr);
+        for (int i = 0; i < mesh->nVertices; ++i) {
+            EXPECT_NEAR(mesh->n[i].x, 0, 1e-5);
+            EXPECT_NEAR(mesh->n[i].y, 0, 1e-5);
+            EXPECT_NEAR(mesh->n[i].z, 1, 1e-5);
+        }
+    }
+
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    // Verify FP64 precision of boundary weight (1/5) and valence-5 gamma (1/10)
+    {
+        std::vector<Point3f> tp = {Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(0, 1, 0)};
+        std::vector<int> ti = {0, 1, 2};
+        TriangleMesh *tri = LoopSubdivide(&identity, false, 0, ti, tp, alloc);
+        EXPECT_LT(std::abs(tri->p[0].x - 0.2), 1e-14);
+        EXPECT_LT(std::abs(tri->p[0].y - 0.2), 1e-14);
+
+        std::vector<Point3f> bp = {Point3f(0, 0, 1), Point3f(0, 0, -1)};
+        for (int k = 0; k < 5; ++k) {
+            double ang = 2.0 * Pi * k / 5.0;
+            bp.push_back(Point3f(std::cos(ang), std::sin(ang), 0));
+        }
+        std::vector<int> bi;
+        for (int k = 0; k < 5; ++k) {
+            int a = 2 + k, b = 2 + ((k + 1) % 5);
+            bi.insert(bi.end(), {0, a, b, 1, b, a});
+        }
+        TriangleMesh *bsub = LoopSubdivide(&identity, false, 0, bi, bp, alloc);
+        EXPECT_LT(std::abs(bsub->p[0].z - 0.5), 1e-14);
+        EXPECT_GT(bsub->n[0].z, 0.99);
+    }
+#endif
+
+    // Single-sided DiffuseAreaLight on outward-wound LoopSubdivide quad emits toward +z
+    {
+        std::vector<Point3f> qp = {Point3f(-1, -1, 0), Point3f(1, -1, 0),
+                                   Point3f(1, 1, 0), Point3f(-1, 1, 0)};
+        std::vector<int> qi = {0, 1, 2, 0, 2, 3};
+        TriangleMesh *qmesh = LoopSubdivide(&identity, false, 2, qi, qp, alloc);
+        auto tris = Triangle::CreateTriangles(qmesh, alloc);
+        ASSERT_FALSE(tris.empty());
+        static ConstantSpectrum Le(1.f);
+        SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
+        for (const Shape &s : tris) {
+            DiffuseAreaLight areaLight(identity, MediumInterface(), &Le, 5.f, s, nullptr,
+                                       Image(), nullptr, false);
+            auto ss = s.Sample(Point2f(0.3, 0.3));
+            ASSERT_TRUE(ss.has_value());
+            SampledSpectrum L =
+                areaLight.L(ss->intr.p(), ss->intr.n, ss->intr.uv, Vector3f(0, 0, 1),
+                            lambda);
+            EXPECT_GT(L[0], 0);
+        }
+    }
+}
+
+
+TEST(Sphere, IntervalRootsAndClipping) {
+    Transform t;
+    Sphere unit(&t, &t, false, 1, -1, 1, 360);
+    Ray ray(Point3f(.28125f, -.390625f, -3), Vector3f(0, 0, 1));
+    auto hit = unit.BasicIntersect(ray, 10);
+    ASSERT_TRUE(bool(hit));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ(hit->tHit, 2.12346649169921875f);
+#endif
+    Ray edge(Point3f(0, 0, -3), Vector3f(0, 0, 1));
+    EXPECT_FALSE(unit.IntersectP(edge, 2));
+    EXPECT_FALSE(unit.IntersectBoundary(edge, 2));
+    Sphere cut(&t, &t, false, 1, -1, 1, 359.9997f);
+    EXPECT_FALSE(cut.IntersectP(Ray(Point3f(3, -2e-6f, 0), Vector3f(-1, 0, 0)), 3));
+    EXPECT_FALSE(cut.IntersectBoundary(Ray(Point3f(3, -2e-6f, 0), Vector3f(-1, 0, 0)), 3));
+
+    // Full sphere, pole hit, oblique hit, and non-uniformly scaled sphere parity.
+    auto checkBoundaryParity = [](const Sphere &s, const Ray &r, Float tMax) {
+        auto full = s.Intersect(r, tMax);
+        auto bnd = s.IntersectBoundary(r, tMax);
+        ASSERT_EQ(bool(full), bool(bnd));
+        EXPECT_EQ(bool(full), s.IntersectP(r, tMax));
+        if (full) {
+            EXPECT_EQ(full->tHit, bnd->tHit);
+            EXPECT_EQ(full->intr.p(), bnd->intr.p());
+            EXPECT_EQ(full->intr.pi.Error(), bnd->intr.pi.Error());
+            EXPECT_LT(Length(Vector3f(full->intr.n - bnd->intr.n)), 2e-5f);
+            EXPECT_GT(Dot(full->intr.n, bnd->intr.n), 0.999999f);
+            EXPECT_LE(Distance(full->intr.OffsetRayOrigin(r.d),
+                               bnd->intr.OffsetRayOrigin(r.d)), 1e-5f);
+        }
+    };
+    Sphere r2(&t, &t, false, 2, -2, 2, 360);
+    checkBoundaryParity(r2, Ray(Point3f(0, 0, 5), Vector3f(0, 0, -1)), 10);
+    checkBoundaryParity(r2, Ray(Point3f(0.5f, 0, 5), Vector3f(0, 0, -1)), 10);
+    Transform st = Translate(Vector3f(-9.984f, 73.008f, -42.64f)) *
+                   Scale(206.544f, 140.4f, 254.592f);
+    Transform stInv = Inverse(st);
+    Sphere cloud(&st, &stInv, false, 1.44224957031f, -1.44224957031f, 1.44224957031f, 360);
+    checkBoundaryParity(cloud, Ray(Point3f(648.064f, -82.473f, -63.856f),
+                                   Normalize(Vector3f(-642.043f, 182.516f, 20.177f))),
+                        Infinity);
+    // Clipped z-range sphere (phiMax == 360) and clipped phiMax sphere.
+    Sphere zcut(&t, &t, false, 1, -0.5f, 0.5f, 360);
+    checkBoundaryParity(zcut, Ray(Point3f(0, 0, 3), Vector3f(0, 0, -1)), 10);
+    checkBoundaryParity(zcut, Ray(Point3f(0.2f, 0.1f, 3), Vector3f(0, 0, -1)), 10);
+    checkBoundaryParity(zcut, Ray(Point3f(2.f, 0.f, 0.f), Vector3f(-1, 0, 0)), 10);
+    checkBoundaryParity(cut, Ray(Point3f(3, -2e-6f, 0), Vector3f(-1, 0, 0)), 5);
+}
+
+#ifndef PBRT_FLOAT_AS_DOUBLE
+TEST(Sphere, RefinesObliqueHitAtReferencePrecision) {
+    Transform t = Translate(Vector3f(.5f, -.8f, 5.3f)), inv = Inverse(t);
+    Sphere sphere(&t, &inv, false, .8f, -.8f, .8f, 360);
+    Ray ray(Point3f(0, 0, 0), Vector3f(.023327226f, -.019546723f, .99953675f));
+    auto hit = sphere.BasicIntersect(ray, 100);
+    ASSERT_TRUE(bool(hit));
+    EXPECT_EQ(hit->tHit, 5.206593f);
+    EXPECT_EQ(hit->pObj, Point3f(-.37854463f, .6982282f, -.09581909f));
+    auto si = sphere.InteractionFromIntersection(*hit, -ray.d, 0);
+    EXPECT_EQ(si.shading.n, Normal3f(-.4731808f, .87278533f, -.119773865f));
+}
+#endif
+
+TEST(TabulatedBSSRDF, DirectRadiusAndReflectance) {
+    BSSRDFTable table(100, 64, Allocator());
+    ComputeBeamDiffusionBSSRDF(0, 1.33f, &table);
+    Float rho = 4870.f / 65536;
+    TabulatedBSSRDF b(Point3f(0, 0, 0), Normal3f(0, 0, 1), Vector3f(0, 0, 1), 1.33f,
+                      SampledSpectrum(1 - rho), SampledSpectrum(rho), &table);
+    auto probe = b.SampleSp(.75f, Point2f(.25f, 0));
+    ASSERT_TRUE(bool(probe));
+    Float r = *b.SampleSr(.25f), rMax = *b.SampleSr(.999f);
+    EXPECT_NEAR(probe->p1.z - probe->p0.z, 2 * std::sqrt(Sqr(rMax) - Sqr(r)), 1e-5f);
+    for (int i = 1; i < 256; ++i) {
+        Float u = Float(i) / 256;
+        SampledSpectrum a, s;
+        SubsurfaceFromDiffuse(table, SampledSpectrum(u), SampledSpectrum(1), &a, &s);
+        EXPECT_EQ(s[0], InvertCatmullRom(table.rhoSamples, table.rhoEff, u));
+    }
+}
+
+TEST(Disk, NaNRayRejected) {
+    Transform id;
+    Disk disk(&id, &id, false, 0.f, 1.f, 0.f, 360.f);
+    Float qnan = std::numeric_limits<Float>::quiet_NaN();
+    Ray r1(Point3f(qnan, 0.f, 1.f), Vector3f(0.f, 0.f, -1.f));
+    EXPECT_FALSE(disk.Intersect(r1).has_value());
+    EXPECT_FALSE(disk.IntersectP(r1));
+    Ray r2(Point3f(0.f, 0.f, 1.f), Vector3f(0.f, 0.f, qnan));
+    EXPECT_FALSE(disk.Intersect(r2).has_value());
+    EXPECT_FALSE(disk.IntersectP(r2));
+    Ray r3(Point3f(0.f, 0.f, 1.f), Vector3f(0.f, 0.f, -1.f));
+    EXPECT_TRUE(disk.Intersect(r3).has_value());
+    EXPECT_TRUE(disk.IntersectP(r3));
+}

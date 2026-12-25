@@ -1,0 +1,105 @@
+#pragma once
+#include <mutex>
+#include <condition_variable>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <type_traits>
+namespace std {
+
+enum class launch { async = 1, deferred = 2 };
+
+template <class T>
+struct _FutureState {
+    mutex m;
+    condition_variable cv;
+    bool ready = false;
+    alignas(T) unsigned char storage[sizeof(T)]{};
+    ~_FutureState() { if (ready) reinterpret_cast<T *>(storage)->~T(); }
+    void set(T &&v) {
+        {
+            lock_guard<mutex> lk(m);
+            ::new (storage) T(move(v));
+            ready = true;
+        }
+        cv.notify_all();
+    }
+    T get() {
+        unique_lock<mutex> lk(m);
+        cv.wait(lk, [&] { return ready; });
+        return move(*reinterpret_cast<T *>(storage));
+    }
+};
+template <>
+struct _FutureState<void> {
+    mutex m;
+    condition_variable cv;
+    bool ready = false;
+    void set() {
+        { lock_guard<mutex> lk(m); ready = true; }
+        cv.notify_all();
+    }
+    void get() {
+        unique_lock<mutex> lk(m);
+        cv.wait(lk, [&] { return ready; });
+    }
+};
+
+template <class T>
+class future {
+    shared_ptr<_FutureState<T>> _st;
+    thread _th;
+public:
+    future() = default;
+    explicit future(shared_ptr<_FutureState<T>> s, thread th = thread()) : _st(move(s)), _th(move(th)) {}
+    future(future &&) noexcept = default;
+    future &operator=(future &&) noexcept = default;
+    future(const future &) = delete;
+    future &operator=(const future &) = delete;
+    ~future() { if (_th.joinable()) _th.join(); }
+    bool valid() const noexcept { return bool(_st); }
+    void wait() const {
+        if (_st) { unique_lock<mutex> lk(_st->m); _st->cv.wait(lk, [&] { return _st->ready; }); }
+    }
+    T get() {
+        auto r = _st->get();
+        if (_th.joinable()) _th.join();
+        _st.reset();
+        return r;
+    }
+};
+template <>
+class future<void> {
+    shared_ptr<_FutureState<void>> _st;
+    thread _th;
+public:
+    future() = default;
+    explicit future(shared_ptr<_FutureState<void>> s, thread th = thread()) : _st(move(s)), _th(move(th)) {}
+    future(future &&) noexcept = default;
+    future &operator=(future &&) noexcept = default;
+    ~future() { if (_th.joinable()) _th.join(); }
+    bool valid() const noexcept { return bool(_st); }
+    void wait() const {
+        if (_st) { unique_lock<mutex> lk(_st->m); _st->cv.wait(lk, [&] { return _st->ready; }); }
+    }
+    void get() {
+        _st->get();
+        if (_th.joinable()) _th.join();
+        _st.reset();
+    }
+};
+
+template <class Fn, class... Args>
+future<invoke_result_t<decay_t<Fn>, decay_t<Args>...>>
+async(launch, Fn &&fn, Args &&...args) {
+    using R = invoke_result_t<decay_t<Fn>, decay_t<Args>...>;
+    auto st = make_shared<_FutureState<R>>();
+    auto f = [st, fn = decay_t<Fn>(forward<Fn>(fn)), ...a = decay_t<Args>(forward<Args>(args))]() mutable {
+        if constexpr (is_void_v<R>) { fn(move(a)...); st->set(); }
+        else { st->set(fn(move(a)...)); }
+    };
+    thread th(move(f));
+    return future<R>(move(st), move(th));
+}
+
+} // namespace std

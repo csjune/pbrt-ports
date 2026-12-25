@@ -1,0 +1,68 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+namespace std {
+using streamoff = int64_t;
+using streamsize = ptrdiff_t;
+
+class ios_base {
+public:
+    using openmode = unsigned int;
+    using fmtflags = unsigned int;
+    using iostate = unsigned int;
+    using seekdir = int;
+    static constexpr openmode app    = 1u << 0;
+    static constexpr openmode binary = 1u << 1;
+    static constexpr openmode in     = 1u << 2;
+    static constexpr openmode out    = 1u << 3;
+    static constexpr openmode trunc  = 1u << 4;
+    static constexpr openmode ate    = 1u << 5;
+    static constexpr fmtflags dec    = 1u << 0;
+    static constexpr fmtflags hex    = 1u << 1;
+    static constexpr fmtflags oct    = 1u << 2;
+    static constexpr fmtflags fixed  = 1u << 3;
+    static constexpr fmtflags scientific = 1u << 4;
+    static constexpr fmtflags boolalpha  = 1u << 5;
+    static constexpr iostate goodbit = 0;
+    static constexpr iostate badbit  = 1u << 0;
+    static constexpr iostate eofbit  = 1u << 1;
+    static constexpr iostate failbit = 1u << 2;
+    static constexpr seekdir beg = 0;
+    static constexpr seekdir cur = 1;
+    static constexpr seekdir end = 2;
+
+    iostate _state = goodbit;
+    fmtflags _flags = dec;
+    streamsize _prec = 6;
+    streamsize _width = 0;
+    char _fill = ' ';
+
+    bool good() const { return _state == 0; }
+    bool eof() const { return (_state & eofbit) != 0; }
+    bool fail() const { return (_state & (failbit | badbit)) != 0; }
+    bool bad() const { return (_state & badbit) != 0; }
+    bool operator!() const { return fail(); }
+    explicit operator bool() const { return !fail(); }
+    void clear(iostate s = goodbit) { _state = s; }
+    void setstate(iostate s) { _state |= s; }
+    iostate rdstate() const { return _state; }
+    fmtflags flags() const { return _flags; }
+    fmtflags flags(fmtflags f) { auto o = _flags; _flags = f; return o; }
+    fmtflags setf(fmtflags f) { auto o = _flags; _flags |= f; return o; }
+    fmtflags setf(fmtflags f, fmtflags m) { auto o = _flags; _flags = (_flags & ~m) | (f & m); return o; }
+    streamsize precision() const { return _prec; }
+    streamsize precision(streamsize p) { auto o = _prec; _prec = p; return o; }
+    streamsize width() const { return _width; }
+    streamsize width(streamsize w) { auto o = _width; _width = w; return o; }
+    char fill() const { return _fill; }
+    char fill(char c) { auto o = _fill; _fill = c; return o; }
+};
+
+using ios = ios_base;
+inline ios_base &dec(ios_base &s) { s.setf(ios_base::dec, ios_base::dec | ios_base::hex | ios_base::oct); return s; }
+inline ios_base &hex(ios_base &s) { s.setf(ios_base::hex, ios_base::dec | ios_base::hex | ios_base::oct); return s; }
+inline ios_base &fixed(ios_base &s) { s.setf(ios_base::fixed, ios_base::fixed | ios_base::scientific); return s; }
+inline ios_base &scientific(ios_base &s) { s.setf(ios_base::scientific, ios_base::fixed | ios_base::scientific); return s; }
+inline ios_base &boolalpha(ios_base &s) { s.setf(ios_base::boolalpha); return s; }
+
+} // namespace std

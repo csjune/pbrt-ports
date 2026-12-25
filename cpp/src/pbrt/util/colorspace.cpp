@@ -42,6 +42,7 @@ SquareMatrix<3> ConvertRGBColorSpace(const RGBColorSpace &from, const RGBColorSp
 
 RGBSigmoidPolynomial RGBColorSpace::ToRGBCoeffs(RGB rgb) const {
     DCHECK(rgb.r >= 0 && rgb.g >= 0 && rgb.b >= 0);
+    CHECK(rgbToSpectrumTable != nullptr);
     return (*rgbToSpectrumTable)(ClampZero(rgb));
 }
 

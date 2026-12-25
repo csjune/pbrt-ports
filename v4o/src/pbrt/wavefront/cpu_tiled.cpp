@@ -361,75 +361,105 @@ class CPUTiledRunner {
 
             bool scattered = false;
             Float uDist = rng.Uniform<Float>();
-            Float uMode = rng.Uniform<Float>();
 
-            SampledSpectrum T_maj = SampleT_maj(
-                ray, tMax, uDist, rng, lambda,
-                [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
-                    SampledSpectrum T_maj) {
-                    if (w.depth < wf.maxDepth && mp.Le) {
-                        Float pr = sigma_maj[0] * T_maj[0];
-                        if (pr > 0) {
-                            SampledSpectrum r_e = r_u * sigma_maj * T_maj / pr;
-                            if (r_e)
-                                L += beta * mp.sigma_a * T_maj * mp.Le /
-                                     (pr * r_e.Average());
-                        }
-                    }
-
-                    Float pAbsorb = mp.sigma_a[0] / sigma_maj[0];
-                    Float pScatter = mp.sigma_s[0] / sigma_maj[0];
-                    Float pNull = std::max<Float>(0, 1 - pAbsorb - pScatter);
-
-                    int mode = SampleMediumMode(pAbsorb, pScatter, pNull, uMode);
-                    if (mode == 0) {
-                        beta = SampledSpectrum(0.f);
-                        return false;
-                    } else if (mode == 1) {
-                        Float pr = T_maj[0] * mp.sigma_s[0];
-                        if (pr == 0) {
-                            beta = SampledSpectrum(0.f);
-                            return false;
-                        }
-                        beta *= T_maj * mp.sigma_s / pr;
-                        r_u *= T_maj * mp.sigma_s / pr;
-
-                        auto enqueue = [&](auto ptr) {
-                            using PhaseFunction = typename std::remove_const_t<
-                                std::remove_reference_t<decltype(*ptr)>>;
-                            st.mediumScatterQueue.Push(
-                                MediumScatterWorkItem<PhaseFunction>{
-                                    p, w.depth, lambda, beta, r_u, ptr, -ray.d,
-                                    ray.time, w.etaScale, ray.medium, w.pixelIndex});
-                        };
-                        if (w.depth < wf.maxDepth && beta && r_u)
-                            mp.phase.Dispatch(enqueue);
-
-                        scattered = true;
-                        return false;
-                    } else {
-                        SampledSpectrum sigma_n =
-                            ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-                        Float pr = T_maj[0] * sigma_n[0];
-                        if (pr == 0) {
-                            beta = SampledSpectrum(0.f);
-                            return false;
-                        }
-                        beta *= T_maj * sigma_n / pr;
-                        r_u *= T_maj * sigma_n / pr;
-                        r_l *= T_maj * sigma_maj / pr;
-                        uMode = rng.Uniform<Float>();
-                        return beta && r_u;
-                    }
-                });
-
-            if (!scattered && beta) {
-                if (T_maj[0] == 0)
+#ifndef PBRT_IS_GPU_CODE
+            if (const NanoVDBMedium *nvdb = ray.medium.CastOrNullptr<NanoVDBMedium>();
+                nvdb && nvdb->IsAchromatic()) {
+                int depthCopy = w.depth;
+                int64_t interactions = 0;
+                Point3f scatterP;
+                PhaseFunction scatterPhase;
+                int rc = nvdb->DeltaTrackAchromatic(ray, tMax, uDist, rng, lambda,
+                                                    depthCopy, wf.maxDepth, L, beta, r_u,
+                                                    r_l, &scatterP, &scatterPhase,
+                                                    &interactions);
+                if (rc == 2) {
                     beta = SampledSpectrum(0.f);
-                else {
-                    beta *= T_maj / T_maj[0];
-                    r_u *= T_maj / T_maj[0];
-                    r_l *= T_maj / T_maj[0];
+                } else if (rc == 1) {
+                    auto enqueue = [&](auto ptr) {
+                        using PF = typename std::remove_const_t<
+                            std::remove_reference_t<decltype(*ptr)>>;
+                        st.mediumScatterQueue.Push(
+                            MediumScatterWorkItem<PF>{
+                                scatterP, w.depth, lambda, beta, r_u, ptr, -ray.d,
+                                ray.time, w.etaScale, ray.medium, w.pixelIndex});
+                    };
+                    if (w.depth < wf.maxDepth && beta && r_u)
+                        scatterPhase.Dispatch(enqueue);
+                    scattered = true;
+                }
+            } else
+#endif
+            {
+                Float uMode = rng.Uniform<Float>();
+                SampledSpectrum T_maj = SampleT_maj(
+                    ray, tMax, uDist, rng, lambda,
+                    [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+                        SampledSpectrum T_maj) {
+                        if (w.depth < wf.maxDepth && mp.Le) {
+                            Float pr = sigma_maj[0] * T_maj[0];
+                            if (pr > 0) {
+                                SampledSpectrum r_e = r_u * sigma_maj * T_maj / pr;
+                                if (r_e)
+                                    L += beta * mp.sigma_a * T_maj * mp.Le /
+                                         (pr * r_e.Average());
+                            }
+                        }
+
+                        Float pAbsorb = mp.sigma_a[0] / sigma_maj[0];
+                        Float pScatter = mp.sigma_s[0] / sigma_maj[0];
+                        Float pNull = std::max<Float>(0, 1 - pAbsorb - pScatter);
+
+                        int mode = SampleMediumMode(pAbsorb, pScatter, pNull, uMode);
+                        if (mode == 0) {
+                            beta = SampledSpectrum(0.f);
+                            return false;
+                        } else if (mode == 1) {
+                            Float pr = T_maj[0] * mp.sigma_s[0];
+                            if (pr == 0) {
+                                beta = SampledSpectrum(0.f);
+                                return false;
+                            }
+                            beta *= T_maj * mp.sigma_s / pr;
+                            r_u *= T_maj * mp.sigma_s / pr;
+
+                            auto enqueue = [&](auto ptr) {
+                                using PhaseFunction = typename std::remove_const_t<
+                                    std::remove_reference_t<decltype(*ptr)>>;
+                                st.mediumScatterQueue.Push(
+                                    MediumScatterWorkItem<PhaseFunction>{
+                                        p, w.depth, lambda, beta, r_u, ptr, -ray.d,
+                                        ray.time, w.etaScale, ray.medium, w.pixelIndex});
+                            };
+                            if (w.depth < wf.maxDepth && beta && r_u)
+                                mp.phase.Dispatch(enqueue);
+
+                            scattered = true;
+                            return false;
+                        } else {
+                            SampledSpectrum sigma_n =
+                                ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
+                            Float pr = T_maj[0] * sigma_n[0];
+                            if (pr == 0) {
+                                beta = SampledSpectrum(0.f);
+                                return false;
+                            }
+                            beta *= T_maj * sigma_n / pr;
+                            r_u *= T_maj * sigma_n / pr;
+                            r_l *= T_maj * sigma_maj / pr;
+                            uMode = rng.Uniform<Float>();
+                            return beta && r_u;
+                        }
+                    });
+
+                if (!scattered && beta) {
+                    if (T_maj[0] == 0)
+                        beta = SampledSpectrum(0.f);
+                    else {
+                        beta *= T_maj / T_maj[0];
+                        r_u *= T_maj / T_maj[0];
+                        r_l *= T_maj / T_maj[0];
+                    }
                 }
             }
 
@@ -806,37 +836,46 @@ class CPUTiledRunner {
                         Float tEnd =
                             !si ? tMax
                                 : (Distance(ray.o, si->intr.p()) / Length(ray.d));
-                        SampledSpectrum T_maj = SampleT_maj<false>(
-                            ray, tEnd, rng.Uniform<Float>(), rng, lambda,
-                            [&](Point3f p, MediumProperties mp,
-                                SampledSpectrum sigma_maj, SampledSpectrum T_maj) {
-                                SampledSpectrum sigma_n =
-                                    ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-                                Float pr = T_maj[0] * sigma_maj[0];
-                                if (pr == 0) {
-                                    T_ray = SampledSpectrum(0.f);
-                                    return false;
-                                }
-                                T_ray *= T_maj * sigma_n / pr;
-                                r_l *= T_maj * sigma_maj / pr;
-                                r_u *= T_maj * sigma_n / pr;
-
-                                SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
-                                if (Tr.MaxComponentValue() < 0.05f) {
-                                    Float q = 0.75f;
-                                    if (rng.Uniform<Float>() < q)
+#ifndef PBRT_IS_GPU_CODE
+                        if (const NanoVDBMedium *nvdb =
+                                ray.medium.CastOrNullptr<NanoVDBMedium>();
+                            nvdb && nvdb->IsAchromatic()) {
+                            nvdb->RatioTrackAchromatic(ray, tEnd, rng, T_ray, r_l, r_u);
+                        } else
+#endif
+                        {
+                            SampledSpectrum T_maj = SampleT_maj<false>(
+                                ray, tEnd, rng.Uniform<Float>(), rng, lambda,
+                                [&](Point3f p, MediumProperties mp,
+                                    SampledSpectrum sigma_maj, SampledSpectrum T_maj) {
+                                    SampledSpectrum sigma_n =
+                                        ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
+                                    Float pr = T_maj[0] * sigma_maj[0];
+                                    if (pr == 0) {
                                         T_ray = SampledSpectrum(0.f);
-                                    else
-                                        T_ray /= 1 - q;
-                                }
-                                return bool(T_ray);
-                            });
-                        if (T_maj[0] == 0)
-                            T_ray = SampledSpectrum(0.f);
-                        else {
-                            T_ray *= T_maj / T_maj[0];
-                            r_l *= T_maj / T_maj[0];
-                            r_u *= T_maj / T_maj[0];
+                                        return false;
+                                    }
+                                    T_ray *= T_maj * sigma_n / pr;
+                                    r_l *= T_maj * sigma_maj / pr;
+                                    r_u *= T_maj * sigma_n / pr;
+
+                                    SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
+                                    if (Tr.MaxComponentValue() < 0.05f) {
+                                        Float q = 0.75f;
+                                        if (rng.Uniform<Float>() < q)
+                                            T_ray = SampledSpectrum(0.f);
+                                        else
+                                            T_ray /= 1 - q;
+                                    }
+                                    return bool(T_ray);
+                                });
+                            if (T_maj[0] == 0)
+                                T_ray = SampledSpectrum(0.f);
+                            else {
+                                T_ray *= T_maj / T_maj[0];
+                                r_l *= T_maj / T_maj[0];
+                                r_u *= T_maj / T_maj[0];
+                            }
                         }
                     }
 

@@ -191,6 +191,29 @@ Float pbrt_blackbody_norm(Float lambda_nm, Float T) {
 SampledSpectrum pbrt_blackbody_cached(Float T, bool normalize, const SampledWavelengths *swl,
                                       PbrtBlackbodyCache *cache) {
     if (!(T > PBRT_F(0.0))) return spec_zero();
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    if (normalize) {
+        // Direct normalized Planck formula in nanometers (4-wide SIMD pbrt_fast_exp4, zero peak exp):
+        // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (FastExp(4.9651145935f) - 1) / (FastExp(hc/(kb*T*lam*1e-9)) - 1)
+        const f32 lam_max_nm = 2.8977721e6f / T;
+        const f32 hc_over_kb_t_nm = 1.43877695998e7f / T;
+        const f32x4 lv = swl->lambda;
+        const f32x4 vzero = spec_zero();
+        const f32x4 vone = spec_splat(1.0f);
+        const i32x4 valid = (lv > vzero);
+        const f32x4 safe_lv = valid ? lv : vone;
+        const f32x4 ratio = spec_splat(lam_max_nm) / safe_lv;
+        const f32x4 r2 = ratio * ratio;
+        const f32x4 r5 = (r2 * r2) * ratio;
+        const f32x4 exp_arg = spec_splat(hc_over_kb_t_nm) / safe_lv;
+        const f32x4 denom = pbrt_fast_exp4(exp_arg) - vone;
+        const i32x4 good = valid & (denom > vzero) & (denom < spec_splat(__builtin_inff()));
+        const f32x4 safe_denom = good ? denom : vone;
+        // pbrt_fast_exp(1.43877695998e7f / 2.8977721e6f) - 1.0f so peak matches pbrt_blackbody(lamMax, T) == 1.0f
+        const f32x4 le = (r5 * spec_splat(142.33909606933594f)) / safe_denom;
+        return good ? le : vzero;
+    }
+#endif
     if (!cache->ready ||
         cache->cached_lambda[0] != swl->lambda[0] ||
         cache->cached_lambda[1] != swl->lambda[1] ||
@@ -209,9 +232,15 @@ SampledSpectrum pbrt_blackbody_cached(Float T, bool normalize, const SampledWave
         if (!(peak > PBRT_F(0.0))) return spec_zero();
         scale = PBRT_F(1.0) / peak;
     }
-    SampledSpectrum le;
-    for (i32 i = 0; i < 4; ++i)
-        le[i] = cache->lambda_k[i] > PBRT_F(0.0) ? planck_radiance(cache->lambda5[i], cache->lambda_k[i], T) : PBRT_F(0.0);
+    const Float4 vzero = spec_zero();
+    const Float4 vone = spec_splat(PBRT_F(1.0));
+    const FloatMask4 lk_pos = (cache->lambda_k > vzero);
+    const Float4 safe_lk = lk_pos ? cache->lambda_k : vone;
+    const Float4 arg = spec_splat(planck_h * c_light) / (safe_lk * T);
+    const Float4 denom = cache->lambda5 * (pbrt_fast_exp4(arg) - vone);
+    const FloatMask4 good = lk_pos & (denom > vzero);
+    const Float4 safe_denom = good ? denom : vone;
+    const Float4 le = good ? (spec_splat(PBRT_F(2.0) * planck_h * c_light * c_light) / safe_denom) : vzero;
     return le * scale;
 }
 

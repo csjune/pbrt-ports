@@ -166,19 +166,22 @@ PBRT_TEST_SRCS = [
     'src/pbrt/util/vecmath_test.cpp',
 ]
 
+RGB2SPEC_FULL = 'src/pbrt/util/rgb2spec_tables.cpp'
+RGB2SPEC_STUB = 'src/pbrt/util/rgb2spec_tables_stub.cpp'
+
 APPS = {
-    'pbrt':         {'extra': ['src/pbrt/cmd/pbrt.cpp'], 'use_pbrt_lib': True},
-    'imgtool':      {'extra': ['src/pbrt/cmd/imgtool.cpp', FLIP_CXX_SRC, SKY_C_SRC], 'use_pbrt_lib': True},
-    'plytool':      {'extra': ['src/pbrt/cmd/plytool.cpp'], 'use_pbrt_lib': True},
-    'pspec':        {'extra': ['src/pbrt/cmd/pspec.cpp'], 'use_pbrt_lib': True},
-    'nanovdb2pbrt': {'extra': ['src/pbrt/cmd/nanovdb2pbrt.cpp'], 'use_pbrt_lib': True},
-    'cyhair2pbrt':  {'extra': ['src/pbrt/cmd/cyhair2pbrt.cpp'], 'use_pbrt_lib': True},
+    'pbrt':         {'extra': ['src/pbrt/cmd/pbrt.cpp', RGB2SPEC_FULL], 'use_pbrt_lib': True},
+    'imgtool':      {'extra': ['src/pbrt/cmd/imgtool.cpp', FLIP_CXX_SRC, SKY_C_SRC, RGB2SPEC_STUB], 'use_pbrt_lib': True},
+    'plytool':      {'extra': ['src/pbrt/cmd/plytool.cpp', RGB2SPEC_STUB], 'use_pbrt_lib': True},
+    'pspec':        {'extra': ['src/pbrt/cmd/pspec.cpp', RGB2SPEC_STUB], 'use_pbrt_lib': True},
+    'nanovdb2pbrt': {'extra': ['src/pbrt/cmd/nanovdb2pbrt.cpp', RGB2SPEC_STUB], 'use_pbrt_lib': True},
+    'cyhair2pbrt':  {'extra': ['src/pbrt/cmd/cyhair2pbrt.cpp', RGB2SPEC_STUB], 'use_pbrt_lib': True},
     'rgb2spec_opt': {'extra': ['src/pbrt/cmd/rgb2spec_opt.cpp'], 'use_pbrt_lib': False},
 }
 
 TESTS = {
     'test_zstd': {'extra': ['tests/test_zstd.cpp'], 'use_pbrt_lib': False},
-    'pbrt_test': {'extra': PBRT_TEST_SRCS, 'use_pbrt_lib': True},
+    'pbrt_test': {'extra': PBRT_TEST_SRCS + [RGB2SPEC_FULL], 'use_pbrt_lib': True},
 }
 
 TARGETS = {

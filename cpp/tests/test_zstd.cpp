@@ -613,6 +613,66 @@ TEST(ZstdRuntime, Iss73CallOnceThreadIdDetachFutureWaitFor) {
     }
 }
 
+struct Iss90Counted {
+    static inline int default_ctors = 0;
+    static inline int value_ctors = 0;
+    static inline int copies = 0;
+    static inline int moves = 0;
+    int v = 0;
+    Iss90Counted() { ++default_ctors; }
+    explicit Iss90Counted(int x) : v(x) { ++value_ctors; }
+    Iss90Counted(const Iss90Counted &o) : v(o.v) { ++copies; }
+    Iss90Counted(Iss90Counted &&o) noexcept : v(o.v) { ++moves; }
+    Iss90Counted &operator=(const Iss90Counted &o) { v = o.v; return *this; }
+    Iss90Counted &operator=(Iss90Counted &&o) noexcept { v = o.v; return *this; }
+};
+
+TEST(ZstdContainers, Iss90UnorderedMapZeroWaste) {
+    using Counted = Iss90Counted;
+    Counted::default_ctors = Counted::value_ctors = Counted::copies = Counted::moves = 0;
+
+    std::unordered_map<int, Counted> m;
+    // Miss via operator[] default-constructs V in place with 0 moves/copies.
+    m[1].v = 42;
+    EXPECT_EQ(Counted::default_ctors, 1);
+    EXPECT_EQ(Counted::copies, 0);
+    EXPECT_EQ(Counted::moves, 0);
+    EXPECT_EQ(m[1].v, 42);
+    // Hit via operator[] must not construct any temporary V().
+    EXPECT_EQ(Counted::default_ctors, 1);
+    EXPECT_EQ(Counted::copies, 0);
+    EXPECT_EQ(Counted::moves, 0);
+
+    // Duplicate emplace(k, arg) must not construct V or copy/move on hit.
+    auto [it1, ins1] = m.emplace(1, 99);
+    EXPECT_FALSE(ins1);
+    EXPECT_EQ(it1->second.v, 42);
+    EXPECT_EQ(Counted::value_ctors, 0);
+
+    // Fresh emplace(k, arg) constructs V once in place.
+    auto [it2, ins2] = m.emplace(2, 77);
+    EXPECT_TRUE(ins2);
+    EXPECT_EQ(it2->second.v, 77);
+    EXPECT_EQ(Counted::value_ctors, 1);
+    EXPECT_EQ(Counted::copies, 0);
+
+    // Duplicate insert(pair) must not copy V into a temporary Node.
+    std::pair<const int, Counted> existing(2, Counted(10));
+    int copies_before = Counted::copies;
+    int moves_before = Counted::moves;
+    auto [it3, ins3] = m.insert(existing);
+    EXPECT_FALSE(ins3);
+    EXPECT_EQ(it3->second.v, 77);
+    EXPECT_EQ(Counted::copies, copies_before);
+    EXPECT_EQ(Counted::moves, moves_before);
+
+    // Non-movable mapped type works with operator[] in-place default construction.
+    std::unordered_map<int, std::mutex> mm;
+    mm[5].lock();
+    mm[5].unlock();
+    EXPECT_EQ(mm.size(), size_t(1));
+}
+
 int main(int argc, char **argv) {
     testing::InitGoogleTest(&argc, argv);
     const char *filter = testing::_cpp_get_filter(argc, argv);

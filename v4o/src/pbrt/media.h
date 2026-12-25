@@ -1081,6 +1081,7 @@ class NanoVDBMedium {
 
     // NanoVDBMedium Private Members
     Bounds3f bounds;
+    Vector3f boundsInvDiag{0, 0, 0};
     Transform renderFromMedium;
     DenselySampledSpectrum sigma_a_spec, sigma_s_spec;
     HGPhaseFunction phase;
@@ -1090,6 +1091,322 @@ class NanoVDBMedium {
     const nanovdb::FloatGrid *densityFloatGrid = nullptr;
     const nanovdb::FloatGrid *temperatureFloatGrid = nullptr;
     Float LeScale, temperatureOffset, temperatureScale;
+    bool isAchromatic = false;
+    Float achromSigmaA = 0, achromSigmaS = 0, achromSigmaT = 0;
+    Float achromPAbs = 0, achromPSca = 0;
+
+  public:
+#ifndef PBRT_IS_GPU_CODE
+    PBRT_CPU_GPU bool IsAchromatic() const { return isAchromatic; }
+
+    struct AchromDDA {
+        Float t0, t1;
+        int32_t vox[3], step[3], lim[3];
+        Float nextT[3], deltaT[3];
+        intptr_t stride[3], index;
+        nanovdb::Vec3<float> origin, direction;
+    };
+
+    inline bool InitAchromaticDDA(Ray &ray, Float &tMax, AchromDDA &dda,
+                                  Ray *outRayMed = nullptr) const {
+        NormalizeMajorantRay(ray, tMax);
+        if (!(tMax > 0))
+            return false;
+        Float raytMax = tMax;
+        Ray rayMed = renderFromMedium.ApplyInverse(ray, &raytMax);
+        if (!bounds.IntersectP(rayMed.o, rayMed.d, raytMax, &dda.t0, &dda.t1))
+            return false;
+        if (outRayMed)
+            *outRayMed = rayMed;
+        const Point3f lo = bounds.pMin;
+        const Vector3f inv = boundsInvDiag;
+        const Float go[3] = {(rayMed.o.x - lo.x) * inv.x, (rayMed.o.y - lo.y) * inv.y,
+                             (rayMed.o.z - lo.z) * inv.z};
+        const Float gd[3] = {rayMed.d.x * inv.x, rayMed.d.y * inv.y, rayMed.d.z * inv.z};
+        const Float inv64 = Float(1) / Float(64);
+        int32_t vox[3];
+        for (int a = 0; a < 3; ++a) {
+            Float gi = FMA(dda.t0, gd[a], go[a]);
+            int32_t vi = Clamp(int32_t(pstd::floor(gi * Float(64))), 0, 63);
+            vox[a] = vi;
+            bool positive = gd[a] > Float(0);
+            bool zero = gd[a] == Float(0);
+            Float recip = Float(1) / (zero ? Float(1) : gd[a]);
+            Float edge = Float(vi + (positive ? 1 : 0)) * inv64;
+            dda.vox[a] = vi;
+            dda.step[a] = zero ? 0 : (positive ? 1 : -1);
+            dda.lim[a] = positive ? 64 : -1;
+            dda.nextT[a] = zero ? Infinity : FMA(edge - gi, recip, dda.t0);
+            dda.deltaT[a] = zero ? Infinity : (std::abs(recip) * inv64);
+            dda.stride[a] = intptr_t(dda.step[a]) * (intptr_t(1) << (6 * a));
+        }
+        dda.index = intptr_t(vox[0]) + 64 * intptr_t(vox[1]) + 4096 * intptr_t(vox[2]);
+        dda.origin = densityFloatGrid->worldToIndexF(
+            nanovdb::Vec3<float>(rayMed.o.x, rayMed.o.y, rayMed.o.z));
+        dda.direction = densityFloatGrid->worldToIndexDirF(
+            nanovdb::Vec3<float>(rayMed.d.x, rayMed.d.y, rayMed.d.z));
+        return true;
+    }
+
+    inline bool AdvanceAchromaticDDA(AchromDDA &it, Float *exitT) const {
+        const Float *t = it.nextT;
+        int axis = t[0] < t[1] ? (t[0] < t[2] ? 0 : 2) : (t[1] < t[2] ? 1 : 2);
+        Float nt = t[axis];
+        *exitT = std::min(it.t1, nt);
+        it.vox[axis] += it.step[axis];
+        it.index += it.stride[axis];
+        it.nextT[axis] += it.deltaT[axis];
+        return nt >= it.t1 || it.vox[axis] == it.lim[axis];
+    }
+
+    PBRT_NOINLINE void RatioTrackAchromatic(Ray ray, Float tMax, RNG &rng,
+                                            SampledSpectrum &T_ray,
+                                            const SampledSpectrum &r_l,
+                                            SampledSpectrum &r_u) const {
+        if (!(achromSigmaT > 0) || !IsFinite(achromSigmaT) || !(tMax > 0))
+            return;
+        Float tr0Max = T_ray.MaxComponentValue();
+        if (!(tr0Max > 0) || T_ray.HasNaNs()) {
+            T_ray = SampledSpectrum(0.f);
+            return;
+        }
+        if (r_l.HasNaNs() || r_u.HasNaNs()) {
+            T_ray = SampledSpectrum(0.f);
+            return;
+        }
+        Float rl0Avg = r_l.Average();
+        Float ru0Avg = r_u.Average();
+        AchromDDA dda;
+        if (!InitAchromaticDDA(ray, tMax, dda))
+            return;
+
+        FastNanoVDBAccessor &acc = GetDensityAccessor(densityFloatGrid);
+        const Float *voxels = majorantGrid.voxels.data();
+        Float curTMin = dda.t0;
+        Float trScale = Float(1);
+        Float ruScale = Float(1);
+        bool rrSafe =
+            (rl0Avg + ru0Avg > 0) && (tr0Max >= Float(0.05) * (rl0Avg + ru0Avg));
+        Float u = rng.Uniform<Float>();
+
+        while (curTMin < dda.t1) {
+            Float majD = voxels[dda.index];
+            Float tExit;
+            bool stop = AdvanceAchromaticDDA(dda, &tExit);
+            if (majD > 0 && curTMin < tExit) {
+                Float maj = majD * achromSigmaT;
+                if (maj > 0 && IsFinite(maj)) {
+                    Float invMajD = Float(1) / majD;
+                    Float tCur = curTMin;
+                    for (;;) {
+                        Float tNext = tCur + SampleExponential(u, maj);
+                        u = rng.Uniform<Float>();
+                        if (!(tNext < tExit))
+                            break;
+                        nanovdb::Vec3<float> pIdx(
+                            FMA(float(tNext), dda.direction[0], dda.origin[0]),
+                            FMA(float(tNext), dda.direction[1], dda.origin[1]),
+                            FMA(float(tNext), dda.direction[2], dda.origin[2]));
+                        Float d = SampleNanoVDBTrilinear(acc, pIdx);
+                        if (d <= 0 && rrSafe) {
+                            tCur = tNext;
+                            continue;
+                        }
+                        if (d > 0) {
+                            Float snD = majD - d;
+                            if (!(snD > 0)) {
+                                T_ray = SampledSpectrum(0.f);
+                                r_u = SampledSpectrum(0.f);
+                                return;
+                            }
+                            Float ratio = snD * invMajD;
+                            trScale *= ratio;
+                            ruScale *= ratio;
+                        }
+                        Float avgW = rl0Avg + ru0Avg * ruScale;
+                        if (!(avgW > 0) || !(trScale > 0) || !IsFinite(trScale)) {
+                            T_ray = SampledSpectrum(0.f);
+                            r_u = SampledSpectrum(0.f);
+                            return;
+                        }
+                        if (tr0Max * trScale < Float(0.05) * avgW) {
+                            if (rng.Uniform<Float>() < Float(0.75)) {
+                                T_ray = SampledSpectrum(0.f);
+                                r_u = SampledSpectrum(0.f);
+                                return;
+                            }
+                            trScale *= Float(4);
+                            rrSafe = (tr0Max * trScale >= Float(0.05) * avgW);
+                        } else {
+                            rrSafe = true;
+                        }
+                        tCur = tNext;
+                    }
+                }
+            }
+            if (stop)
+                break;
+            curTMin = tExit;
+        }
+        T_ray *= trScale;
+        r_u *= ruScale;
+    }
+
+    template <bool EvalEmission>
+    PBRT_NOINLINE int DeltaTrackAchromaticImpl(Ray ray, Float tMax, Float uDist, RNG &rng,
+                                               const SampledWavelengths &lambda,
+                                               int &depth, int maxDepth,
+                                               SampledSpectrum &L, SampledSpectrum &beta,
+                                               const SampledSpectrum &r_u,
+                                               SampledSpectrum &r_l, Point3f *outScatterP,
+                                               PhaseFunction *outPhase,
+                                               int64_t *outInteractions) const {
+        if (!(achromSigmaT > 0) || !IsFinite(achromSigmaT))
+            return 0;
+        Ray rayMed;
+        AchromDDA dda;
+        if (!InitAchromaticDDA(ray, tMax, dda, &rayMed))
+            return 0;
+        FastNanoVDBAccessor &densityAcc = GetDensityAccessor(densityFloatGrid);
+        FastNanoVDBAccessor *tempAcc = nullptr;
+        nanovdb::Vec3<float> tOrig(0.f), tDir(0.f);
+        if constexpr (EvalEmission) {
+            tempAcc = &GetTempAccessor(temperatureFloatGrid);
+            tOrig = temperatureFloatGrid->worldToIndexF(
+                nanovdb::Vec3<float>(rayMed.o.x, rayMed.o.y, rayMed.o.z));
+            tDir = temperatureFloatGrid->worldToIndexDirF(
+                nanovdb::Vec3<float>(rayMed.d.x, rayMed.d.y, rayMed.d.z));
+        }
+        const Float *voxels = majorantGrid.voxels.data();
+        Float curTMin = dda.t0;
+        Float rlScale = Float(1);
+        Float u = uDist;
+        int64_t interactions = 0;
+
+        while (curTMin < dda.t1) {
+            Float majD = voxels[dda.index];
+            Float tExit;
+            bool stop = AdvanceAchromaticDDA(dda, &tExit);
+            if (majD > 0 && curTMin < tExit) {
+                Float maj = majD * achromSigmaT;
+                if (maj > 0 && IsFinite(maj)) {
+                    Float invMajD = Float(1) / majD;
+                    Float tCur = curTMin;
+                    for (;;) {
+                        Float tNext = tCur + SampleExponential(u, maj);
+                        u = rng.Uniform<Float>();
+                        if (!(tNext < tExit))
+                            break;
+                        if (!beta) {
+                            *outInteractions = interactions;
+                            return 2;
+                        }
+                        ++interactions;
+                        nanovdb::Vec3<float> pIdx(
+                            FMA(float(tNext), dda.direction[0], dda.origin[0]),
+                            FMA(float(tNext), dda.direction[1], dda.origin[1]),
+                            FMA(float(tNext), dda.direction[2], dda.origin[2]));
+                        Float d = SampleNanoVDBTrilinear(densityAcc, pIdx);
+                        if constexpr (EvalEmission) {
+                            if (d > 0 && achromPAbs > 0 && depth < maxDepth) {
+                                nanovdb::Vec3<float> tpIdx(
+                                    FMA(float(tNext), tDir[0], tOrig[0]),
+                                    FMA(float(tNext), tDir[1], tOrig[1]),
+                                    FMA(float(tNext), tDir[2], tOrig[2]));
+                                Float temp = SampleNanoVDBTrilinear(*tempAcc, tpIdx);
+                                temp = (temp - temperatureOffset) * temperatureScale;
+                                if (temp > 100.f) {
+                                    Float pAbs = achromPAbs * (d * invMajD);
+                                    Float ruAvg = r_u.Average();
+                                    if (ruAvg > 0 && IsFinite(ruAvg)) {
+                                        SampledSpectrum le =
+                                            LeScale * BlackbodySpectrum::Sample(temp, lambda);
+                                        L += beta * (pAbs / ruAvg) * le;
+                                    }
+                                }
+                            }
+                        }
+                        if (d <= 0) {
+                            // Consume the event variate to keep RNG sequence consistent.
+                            (void)rng.Uniform<Float>();
+                            tCur = tNext;
+                            continue;
+                        }
+                        Float dNorm = d * invMajD;
+                        Float pAbs = achromPAbs * dNorm;
+                        Float pSca = achromPSca * dNorm;
+                        Float pAS = pAbs + pSca;
+                        Float snD = majD - d;
+                        Float um = rng.Uniform<Float>();
+                        int mode;
+                        if (snD > Float(0) && pAS <= Float(1)) {
+                            mode = (um < pAbs) ? 0 : ((um < pAS) ? 1 : 2);
+                        } else {
+                            Float up = um * pAS;
+                            mode = (up < pAbs) ? 0 : (pSca > 0 ? 1 : 0);
+                        }
+                        if (mode == 0) {
+                            *outInteractions = interactions;
+                            return 2;
+                        } else if (mode == 1) {
+                            if (depth++ >= maxDepth) {
+                                *outInteractions = interactions;
+                                return 2;
+                            }
+                            if (!(pSca > 0)) {
+                                *outInteractions = interactions;
+                                return 2;
+                            }
+                            if (beta && r_u) {
+                                *outScatterP = ray(tNext);
+                                *outPhase = &phase;
+                                r_l *= rlScale;
+                                *outInteractions = interactions;
+                                return 1;
+                            }
+                            *outInteractions = interactions;
+                            return 2;
+                        } else {
+                            if (!(snD > 0)) {
+                                beta = SampledSpectrum(0.f);
+                                *outInteractions = interactions;
+                                return 0;
+                            }
+                            rlScale *= majD / snD;
+                            if (!IsFinite(rlScale)) {
+                                beta = SampledSpectrum(0.f);
+                                *outInteractions = interactions;
+                                return 0;
+                            }
+                            tCur = tNext;
+                        }
+                    }
+                }
+            }
+            if (stop)
+                break;
+            curTMin = tExit;
+        }
+        r_l *= rlScale;
+        *outInteractions = interactions;
+        return 0;
+    }
+
+    int DeltaTrackAchromatic(Ray ray, Float tMax, Float uDist, RNG &rng,
+                             const SampledWavelengths &lambda, int &depth, int maxDepth,
+                             SampledSpectrum &L, SampledSpectrum &beta,
+                             const SampledSpectrum &r_u, SampledSpectrum &r_l,
+                             Point3f *outScatterP, PhaseFunction *outPhase,
+                             int64_t *outInteractions) const {
+        if (temperatureFloatGrid && LeScale != 0)
+            return DeltaTrackAchromaticImpl<true>(ray, tMax, uDist, rng, lambda, depth,
+                                                  maxDepth, L, beta, r_u, r_l,
+                                                  outScatterP, outPhase, outInteractions);
+        return DeltaTrackAchromaticImpl<false>(ray, tMax, uDist, rng, lambda, depth,
+                                               maxDepth, L, beta, r_u, r_l,
+                                               outScatterP, outPhase, outInteractions);
+    }
+#endif
 };
 
 PBRT_CPU_GPU inline Float PhaseFunction::p(Vector3f wo, Vector3f wi) const {

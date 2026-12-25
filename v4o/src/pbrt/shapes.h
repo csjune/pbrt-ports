@@ -21,6 +21,9 @@
 #include <map>
 #include <memory>
 #include <vector>
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__FMA__)
+#include <immintrin.h>
+#endif
 
 namespace pbrt {
 
@@ -1362,9 +1365,42 @@ struct BilinearIntersection {
 PBRT_CPU_GPU inline pstd::optional<BilinearIntersection> IntersectBilinearPatch(
     const Ray &ray, Float tMax, Point3f p00, Point3f p10, Point3f p01, Point3f p11) {
     // Find quadratic coefficients for distance from ray to $u$ iso-lines
-    Float a = Dot(Cross(p10 - p00, p01 - p11), ray.d);
-    Float c = Dot(Cross(p00 - ray.o, ray.d), p01 - p00);
-    Float b = Dot(Cross(p10 - ray.o, ray.d), p11 - p10) - (a + c);
+    Float a, b, c;
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__FMA__)
+    // Three scalar triple products in parallel; matches compensated Cross/Dot order.
+    Vector3f e = p10 - p00, f = p01 - p11;
+    Vector3f o0 = p00 - ray.o, o1 = p10 - ray.o;
+    Vector3f e0 = p01 - p00, e1 = p11 - p10;
+    auto dop4 = [](__m128 x, __m128 y, __m128 z, __m128 w) -> __m128 {
+        __m128 cd = _mm_mul_ps(z, w);
+        __m128 p1 = _mm_fmsub_ps(x, y, cd);
+        __m128 err = _mm_fnmadd_ps(z, w, cd);
+        return _mm_add_ps(p1, err);
+    };
+    __m128 ux = _mm_setr_ps(e.x, o0.x, o1.x, 0.f);
+    __m128 uy = _mm_setr_ps(e.y, o0.y, o1.y, 0.f);
+    __m128 uz = _mm_setr_ps(e.z, o0.z, o1.z, 0.f);
+    __m128 vx = _mm_setr_ps(f.x, ray.d.x, ray.d.x, 0.f);
+    __m128 vy = _mm_setr_ps(f.y, ray.d.y, ray.d.y, 0.f);
+    __m128 vz = _mm_setr_ps(f.z, ray.d.z, ray.d.z, 0.f);
+    __m128 cx = dop4(uy, vz, uz, vy);
+    __m128 cy = dop4(uz, vx, ux, vz);
+    __m128 cz = dop4(ux, vy, uy, vx);
+    __m128 dx = _mm_setr_ps(ray.d.x, e0.x, e1.x, 0.f);
+    __m128 dy = _mm_setr_ps(ray.d.y, e0.y, e1.y, 0.f);
+    __m128 dz = _mm_setr_ps(ray.d.z, e0.z, e1.z, 0.f);
+    __m128 dots = _mm_add_ps(_mm_add_ps(_mm_mul_ps(cx, dx), _mm_mul_ps(cy, dy)),
+                             _mm_mul_ps(cz, dz));
+    alignas(16) float darr[4];
+    _mm_store_ps(darr, dots);
+    a = darr[0];
+    c = darr[1];
+    b = darr[2] - (a + c);
+#else
+    a = Dot(Cross(p10 - p00, p01 - p11), ray.d);
+    c = Dot(Cross(p00 - ray.o, ray.d), p01 - p00);
+    b = Dot(Cross(p10 - ray.o, ray.d), p11 - p10) - (a + c);
+#endif
 
     // Solve quadratic for bilinear patch $u$ intersection
     Float u1, u2;
@@ -1376,11 +1412,19 @@ PBRT_CPU_GPU inline pstd::optional<BilinearIntersection> IntersectBilinearPatch(
     if (!u1Valid && !u2Valid)
         return {};
 
-    // Find epsilon _eps_ to ensure that candidate $t$ is greater than zero
-    Float eps =
-        gamma(30) * (MaxComponentValue(Abs(ray.o)) + MaxComponentValue(Abs(ray.d)) +
-                     MaxComponentValue(Abs(p00)) + MaxComponentValue(Abs(p10)) +
-                     MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11)));
+    // Lazily compute ray/patch error bound only when a candidate root survives v bounds.
+    Float eps = 0;
+    bool haveEps = false;
+    auto getEps = [&]() -> Float {
+        if (!haveEps) {
+            eps = gamma(30) *
+                  (MaxComponentValue(Abs(ray.o)) + MaxComponentValue(Abs(ray.d)) +
+                   MaxComponentValue(Abs(p00)) + MaxComponentValue(Abs(p10)) +
+                   MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11)));
+            haveEps = true;
+        }
+        return eps;
+    };
 
     // Compute $v$ and $t$ for the first $u$ intersection
     Float t = tMax, u, v;
@@ -1391,24 +1435,29 @@ PBRT_CPU_GPU inline pstd::optional<BilinearIntersection> IntersectBilinearPatch(
         Vector3f deltao = uo - ray.o;
         Vector3f perp = Cross(ray.d, ud);
         Float p2 = LengthSquared(perp);
-
-        // Compute matrix determinants for $v$ and $t$ numerators
+        if (p2 > 0) {
+            // Compute matrix determinants for $v$ numerator first; defer t and eps.
 #ifndef PBRT_CONSERVATIVE_FP
-        Float v1 = Dot(Cross(deltao, ray.d), perp);
-        Float t1 = Dot(Cross(deltao, ud), perp);
+            Float v1 = Dot(Cross(deltao, ray.d), perp);
 #else
-        Float v1 =
-            Determinant(SquareMatrix<3>(deltao.x, ray.d.x, perp.x, deltao.y, ray.d.y,
-                                        perp.y, deltao.z, ray.d.z, perp.z));
-        Float t1 = Determinant(SquareMatrix<3>(deltao.x, ud.x, perp.x, deltao.y, ud.y,
-                                               perp.y, deltao.z, ud.z, perp.z));
+            Float v1 =
+                Determinant(SquareMatrix<3>(deltao.x, ray.d.x, perp.x, deltao.y, ray.d.y,
+                                            perp.y, deltao.z, ray.d.z, perp.z));
 #endif
-
-        // Set _u_, _v_, and _t_ if intersection is valid
-        if (t1 > p2 * eps && 0 <= v1 && v1 <= p2) {
-            u = u1;
-            v = v1 / p2;
-            t = t1 / p2;
+            if (0 <= v1 && v1 <= p2) {
+#ifndef PBRT_CONSERVATIVE_FP
+                Float t1 = Dot(Cross(deltao, ud), perp);
+#else
+                Float t1 = Determinant(SquareMatrix<3>(deltao.x, ud.x, perp.x, deltao.y,
+                                                       ud.y, perp.y, deltao.z, ud.z,
+                                                       perp.z));
+#endif
+                if (t1 > p2 * getEps()) {
+                    u = u1;
+                    v = v1 / p2;
+                    t = t1 / p2;
+                }
+            }
         }
     }
 
@@ -1419,21 +1468,29 @@ PBRT_CPU_GPU inline pstd::optional<BilinearIntersection> IntersectBilinearPatch(
         Vector3f deltao = uo - ray.o;
         Vector3f perp = Cross(ray.d, ud);
         Float p2 = LengthSquared(perp);
+        if (p2 > 0) {
 #ifndef PBRT_CONSERVATIVE_FP
-        Float v2 = Dot(Cross(deltao, ray.d), perp);
-        Float t2 = Dot(Cross(deltao, ud), perp);
+            Float v2 = Dot(Cross(deltao, ray.d), perp);
 #else
-        Float v2 =
-            Determinant(SquareMatrix<3>(deltao.x, ray.d.x, perp.x, deltao.y, ray.d.y,
-                                        perp.y, deltao.z, ray.d.z, perp.z));
-        Float t2 = Determinant(SquareMatrix<3>(deltao.x, ud.x, perp.x, deltao.y, ud.y,
-                                               perp.y, deltao.z, ud.z, perp.z));
+            Float v2 =
+                Determinant(SquareMatrix<3>(deltao.x, ray.d.x, perp.x, deltao.y, ray.d.y,
+                                            perp.y, deltao.z, ray.d.z, perp.z));
 #endif
-        t2 /= p2;
-        if (0 <= v2 && v2 <= p2 && t > t2 && t2 > eps) {
-            t = t2;
-            u = u2;
-            v = v2 / p2;
+            if (0 <= v2 && v2 <= p2) {
+#ifndef PBRT_CONSERVATIVE_FP
+                Float t2 = Dot(Cross(deltao, ud), perp);
+#else
+                Float t2 = Determinant(SquareMatrix<3>(deltao.x, ud.x, perp.x, deltao.y,
+                                                       ud.y, perp.y, deltao.z, ud.z,
+                                                       perp.z));
+#endif
+                t2 /= p2;
+                if (t > t2 && t2 > getEps()) {
+                    t = t2;
+                    u = u2;
+                    v = v2 / p2;
+                }
+            }
         }
     }
 

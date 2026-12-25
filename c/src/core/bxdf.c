@@ -49,11 +49,43 @@ Float pbrt_fr_complex_scalar(Float cos_theta_i, Float eta, Float k) {
     return (rp + rs) * PBRT_F(0.5);
 }
 
+PBRT_INLINE Float4 complex_ratio_norm4(Float4 nr, Float4 ni, Float4 dr, Float4 di) {
+    Float4 scale = spec_splat(PBRT_F(1.0)) / (dr * dr + di * di);
+    Float4 re = scale * (nr * dr + ni * di);
+    Float4 im = scale * (ni * dr - nr * di);
+    return re * re + im * im;
+}
+
 SampledSpectrum pbrt_fr_complex(Float cos_theta_i, SampledSpectrum eta, SampledSpectrum k) {
-    SampledSpectrum result;
-    for (i32 i = 0; i < 4; ++i)
-        result[i] = pbrt_fr_complex_scalar(cos_theta_i, eta[i], k[i]);
-    return result;
+    Float c = cf_clamp(cos_theta_i, PBRT_F(0.0), PBRT_F(1.0));
+    Float sin2_i = PBRT_F(1.0) - c * c;
+    const Float4 vc    = spec_splat(c);
+    const Float4 vsin2 = spec_splat(sin2_i);
+    const Float4 vzero = spec_zero();
+    const Float4 vhalf = spec_splat(PBRT_F(0.5));
+    const Float4 vone  = spec_splat(PBRT_F(1.0));
+
+    Float4 e2_r = eta * eta - k * k;
+    Float4 e2_i = eta * k + k * eta;
+    Float4 scale = vone / (e2_r * e2_r + e2_i * e2_i);
+    Float4 zr = vone - scale * (vsin2 * e2_r + vzero * e2_i);
+    Float4 zi = vzero - scale * (vzero * e2_r - vsin2 * e2_i);
+
+    Float4 mag = __builtin_elementwise_sqrt(zr * zr + zi * zi);
+    Float4 t1  = __builtin_elementwise_sqrt(vhalf * (mag + __builtin_elementwise_abs(zr)));
+    FloatMask4 nz = (mag != vzero);
+    Float4 safe_t1 = nz ? t1 : vone;
+    Float4 t2 = vhalf * zi / safe_t1;
+    FloatMask4 pos = (zr >= vzero);
+    Float4 ct_r = nz ? (pos ? t1 : __builtin_elementwise_abs(t2)) : vzero;
+    Float4 ct_i = nz ? (pos ? t2 : __builtin_elementwise_copysign(t1, zi)) : vzero;
+
+    Float4 ec_r = eta * vc, ec_i = k * vc;
+    Float4 ect_r = eta * ct_r - k * ct_i;
+    Float4 ect_i = eta * ct_i + k * ct_r;
+    Float4 rp = complex_ratio_norm4(ec_r - ct_r, ec_i - ct_i, ec_r + ct_r, ec_i + ct_i);
+    Float4 rs = complex_ratio_norm4(vc - ect_r, -ect_i, vc + ect_r, ect_i);
+    return (rp + rs) * vhalf;
 }
 
 Float pbrt_fresnel_moment1(Float eta) {
@@ -737,8 +769,7 @@ PBRT_INLINE Float4 hair_mp4(const HairBxDFData *hd, Float cos_ti, Float sin_ti, 
     Float4 arg_s  = log_i0 - b4 - hd->inv_v + PBRT_F(0.6931) + hd->mp_c;
     Float4 arg_l  = -b4;
     Float4 arg    = hd->mp_small ? arg_s : arg_l;
-    Float4 e4     = { pbrt_fast_exp(arg[0]), pbrt_fast_exp(arg[1]),
-                     pbrt_fast_exp(arg[2]), pbrt_fast_exp(arg[3]) };
+    Float4 e4     = pbrt_fast_exp4(arg);
     Float4 denom  = hd->mp_small ? v1 : hd->mp_c;
     Float4 res_l  = (e4 * i0_4) / denom;
     return hd->mp_small ? e4 : res_l;

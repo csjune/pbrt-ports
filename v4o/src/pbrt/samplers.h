@@ -244,7 +244,8 @@ class ZSobolSampler {
         log2SamplesPerPixel = Log2Int(samplesPerPixel);
         int res = RoundUpPow2(std::max(fullResolution.x, fullResolution.y));
         int log4SamplesPerPixel = (log2SamplesPerPixel + 1) / 2;
-        nBase4Digits = Log2Int(res) + log4SamplesPerPixel;
+        pixelBase4Digits = Log2Int(res);
+        nBase4Digits = pixelBase4Digits + log4SamplesPerPixel;
     }
 
     PBRT_CPU_GPU
@@ -265,45 +266,6 @@ class ZSobolSampler {
             cachedMortonBase = EncodeMorton2(p.x, p.y) << log2SamplesPerPixel;
         }
         mortonIndex = cachedMortonBase | index;
-
-        int pow2 = log2SamplesPerPixel & 1;
-        int nFullDigits = nBase4Digits - pow2;
-        if (nFullDigits <= 0) {
-            nActiveDigits = 0;
-            firstZeroShift = 0;
-            hasZeroTopDigit = false;
-            zeroFillMask = 0;
-            return;
-        }
-        int minShift = pow2;
-        int maxShift = minShift + 2 * (nFullDigits - 1);
-        uint64_t shifted = mortonIndex >> (minShift + 2);
-        if (shifted == cachedShifted)
-            return;
-        cachedShifted = shifted;
-        if (shifted == 0) {
-            nActiveDigits = 0;
-            hasZeroTopDigit = true;
-            firstZeroShift = minShift;
-        } else {
-            int active = (Log2Int(shifted) >> 1) + 1;
-            if (active >= nFullDigits) {
-                nActiveDigits = nFullDigits;
-                hasZeroTopDigit = false;
-                firstZeroShift = maxShift + 2;
-            } else {
-                nActiveDigits = active;
-                hasZeroTopDigit = true;
-                firstZeroShift = minShift + 2 * active;
-            }
-        }
-        if (hasZeroTopDigit && firstZeroShift + 2 <= maxShift) {
-            int nZeroAbove = (maxShift - firstZeroShift) >> 1;
-            uint64_t pattern = ((uint64_t(1) << (2 * nZeroAbove)) - 1) / 3;
-            zeroFillMask = pattern << (firstZeroShift + 2);
-        } else {
-            zeroFillMask = 0;
-        }
     }
 
     PBRT_CPU_GPU
@@ -355,7 +317,7 @@ class ZSobolSampler {
     std::string ToString() const;
 
     PBRT_CPU_GPU
-    uint64_t GetSampleIndex() const {
+    static uint64_t PermuteBase4Digits(uint64_t value, int count, uint64_t dimSalt) {
         // Compact 24-byte packed 4-way permutations (2 bits per entry, exact v4 order)
         constexpr auto pack = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) constexpr {
             return uint8_t(a | (b << 2) | (c << 4) | (d << 6));
@@ -368,95 +330,89 @@ class ZSobolSampler {
             pack(2, 3, 0, 1), pack(2, 3, 1, 0), pack(3, 1, 2, 0), pack(3, 1, 0, 2),
             pack(3, 2, 1, 0), pack(3, 2, 0, 1), pack(3, 0, 2, 1), pack(3, 0, 1, 2),
         };
+        uint64_t result = 0;
+        int i = 0;
+        for (; i + 3 < count; i += 4) {
+            int s = 2 * i;
+            uint64_t v0 = (value >> (s + 2)) ^ dimSalt;
+            uint64_t v1 = (value >> (s + 4)) ^ dimSalt;
+            uint64_t v2 = (value >> (s + 6)) ^ dimSalt;
+            uint64_t v3 = (value >> (s + 8)) ^ dimSalt;
 
-        uint64_t sampleIndex = 0;
-        // Apply random permutations to full base-4 digits
-        int pow2 = log2SamplesPerPixel & 1;
-        uint64_t dimSalt = uint64_t(0x55555555u * uint32_t(dimension));
-
-        // Handle all leading digits where higherDigits == 0 using a single MixBits(dimSalt)
-        if (hasZeroTopDigit) {
-            int p0 = (MixBits(dimSalt) >> 24) % 24;
-            uint8_t pack0 = permPacked[p0];
-            int topDigit = (mortonIndex >> firstZeroShift) & 3;
-            sampleIndex |= uint64_t((pack0 >> (2 * topDigit)) & 3) << firstZeroShift;
-            if (zeroFillMask)
-                sampleIndex |= uint64_t(pack0 & 3) * zeroFillMask;
-        }
-
-        // Process active base-4 digits 4 at a time (interleaved scalar 64-bit MixBits
-        // maximizes ILP on x86-64 without AVX-512 vpmullq).
-        int s = pow2;
-        int endShift = pow2 + 2 * nActiveDigits;
-        for (; s + 6 < endShift; s += 8) {
-            uint64_t v0 = (mortonIndex >> (s + 2)) ^ dimSalt;
-            uint64_t v1 = (mortonIndex >> (s + 4)) ^ dimSalt;
-            uint64_t v2 = (mortonIndex >> (s + 6)) ^ dimSalt;
-            uint64_t v3 = (mortonIndex >> (s + 8)) ^ dimSalt;
-
-            v0 ^= (v0 >> 31);
-            v1 ^= (v1 >> 31);
-            v2 ^= (v2 >> 31);
-            v3 ^= (v3 >> 31);
-            v0 *= 0x7fb5d329728ea185ull;
-            v1 *= 0x7fb5d329728ea185ull;
-            v2 *= 0x7fb5d329728ea185ull;
-            v3 *= 0x7fb5d329728ea185ull;
-            v0 ^= (v0 >> 27);
-            v1 ^= (v1 >> 27);
-            v2 ^= (v2 >> 27);
-            v3 ^= (v3 >> 27);
-            v0 *= 0x81dadef4bc2dd44dull;
-            v1 *= 0x81dadef4bc2dd44dull;
-            v2 *= 0x81dadef4bc2dd44dull;
-            v3 *= 0x81dadef4bc2dd44dull;
-            v0 ^= (v0 >> 33);
-            v1 ^= (v1 >> 33);
-            v2 ^= (v2 >> 33);
-            v3 ^= (v3 >> 33);
+            v0 ^= (v0 >> 31); v1 ^= (v1 >> 31); v2 ^= (v2 >> 31); v3 ^= (v3 >> 31);
+            v0 *= 0x7fb5d329728ea185ull; v1 *= 0x7fb5d329728ea185ull;
+            v2 *= 0x7fb5d329728ea185ull; v3 *= 0x7fb5d329728ea185ull;
+            v0 ^= (v0 >> 27); v1 ^= (v1 >> 27); v2 ^= (v2 >> 27); v3 ^= (v3 >> 27);
+            v0 *= 0x81dadef4bc2dd44dull; v1 *= 0x81dadef4bc2dd44dull;
+            v2 *= 0x81dadef4bc2dd44dull; v3 *= 0x81dadef4bc2dd44dull;
+            v0 ^= (v0 >> 33); v1 ^= (v1 >> 33); v2 ^= (v2 >> 33); v3 ^= (v3 >> 33);
 
             int p0 = (v0 >> 24) % 24;
             int p1 = (v1 >> 24) % 24;
             int p2 = (v2 >> 24) % 24;
             int p3 = (v3 >> 24) % 24;
 
-            uint64_t d0 = (permPacked[p0] >> (2 * ((mortonIndex >> s) & 3))) & 3;
-            uint64_t d1 = (permPacked[p1] >> (2 * ((mortonIndex >> (s + 2)) & 3))) & 3;
-            uint64_t d2 = (permPacked[p2] >> (2 * ((mortonIndex >> (s + 4)) & 3))) & 3;
-            uint64_t d3 = (permPacked[p3] >> (2 * ((mortonIndex >> (s + 6)) & 3))) & 3;
-            sampleIndex |= (d0 | (d1 << 2) | (d2 << 4) | (d3 << 6)) << s;
+            uint64_t d0 = (permPacked[p0] >> (2 * ((value >> s) & 3))) & 3;
+            uint64_t d1 = (permPacked[p1] >> (2 * ((value >> (s + 2)) & 3))) & 3;
+            uint64_t d2 = (permPacked[p2] >> (2 * ((value >> (s + 4)) & 3))) & 3;
+            uint64_t d3 = (permPacked[p3] >> (2 * ((value >> (s + 6)) & 3))) & 3;
+            result |= (d0 | (d1 << 2) | (d2 << 4) | (d3 << 6)) << s;
         }
-        for (; s < endShift; s += 2) {
-            int digit = (mortonIndex >> s) & 3;
-            uint64_t higherDigits = mortonIndex >> (s + 2);
-            int p = (MixBits(higherDigits ^ dimSalt) >> 24) % 24;
-            digit = (permPacked[p] >> (2 * digit)) & 3;
-            sampleIndex |= uint64_t(digit) << s;
+        for (; i < count; ++i) {
+            int s = 2 * i;
+            uint32_t digit = uint32_t((value >> s) & 3);
+            uint64_t higher = value >> (s + 2);
+            int p = (MixBits(higher ^ dimSalt) >> 24) % 24;
+            result |= uint64_t((permPacked[p] >> (2 * digit)) & 3) << s;
         }
+        return result;
+    }
 
-        // Handle power-of-2 (but not 4) sample count
-        if (pow2) {
-            int digit = mortonIndex & 1;
-            sampleIndex |= digit ^ (MixBits((mortonIndex >> 1) ^ dimSalt) & 1);
+    PBRT_CPU_GPU
+    uint64_t GetSampleIndex() const {
+        uint64_t dimSalt = uint64_t(0x55555555u * uint32_t(dimension));
+        int bits = log2SamplesPerPixel;
+        uint64_t morton = mortonIndex;
+        // Key on the actual Morton prefix: wavefront can restore the index directly,
+        // and non-power-of-two sample counts can spill into the pixel digits.
+        uint64_t key = morton >> bits;
+        uint64_t prefix;
+        if (dimension >= 0 && dimension < 64 && bits > 0) {
+            if (key != cachedPrefixKey) {
+                cachedPrefixKey = key;
+                prefixValid = 0;
+            }
+            uint64_t bit = uint64_t(1) << dimension;
+            if (!(prefixValid & bit)) {
+                prefixCache[dimension] =
+                    PermuteBase4Digits(key, pixelBase4Digits, dimSalt);
+                prefixValid |= bit;
+            }
+            prefix = prefixCache[dimension];
+        } else {
+            prefix = PermuteBase4Digits(key, pixelBase4Digits, dimSalt);
         }
-
-        return sampleIndex;
+        int odd = bits & 1;
+        uint64_t idx =
+            (prefix << bits) | (PermuteBase4Digits(morton >> odd, bits >> 1, dimSalt) << odd);
+        if (odd)
+            idx |= (morton ^ MixBits((morton >> 1) ^ dimSalt)) & 1ull;
+        return idx;
     }
 
   private:
     // ZSobolSampler Private Members
     RandomizeStrategy randomize;
     int seed, log2SamplesPerPixel, nBase4Digits;
+    int pixelBase4Digits = 0;
     uint64_t mortonIndex = 0;
     int dimension = 0;
     // Cached per-pixel-sample metadata from StartPixelSample
     Point2i lastPixel = {std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
     uint64_t cachedMortonBase = 0;
-    uint64_t cachedShifted = ~uint64_t(0);
-    int nActiveDigits = 0;
-    int firstZeroShift = 0;
-    bool hasZeroTopDigit = false;
-    uint64_t zeroFillMask = 0;
+    mutable uint64_t cachedPrefixKey = ~uint64_t(0);
+    mutable uint64_t prefixValid = 0;
+    mutable uint64_t prefixCache[64] = {};
 };
 
 // PMJ02BNSampler Definition

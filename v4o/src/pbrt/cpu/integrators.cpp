@@ -106,46 +106,55 @@ bool TraceDirectTransmittance(const Integrator &integrator, bool hasNullMaterial
             // Update transmittance for current ray segment
             if (lightRay.medium) {
                 Float tMax = si ? si->tHit : (1 - ShadowEpsilon);
-                Float u = rng.Uniform<Float>();
-                SampledSpectrum T_maj = SampleT_maj<false>(
-                    lightRay, tMax, u, rng, lambda,
-                    [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
-                        SampledSpectrum T_maj) {
-                        // Update ray transmittance estimate at sampled point
-                        // Update _T_ray_ and PDFs using ratio-tracking estimator
-                        SampledSpectrum sigma_n =
-                            ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-                        Float pdf = T_maj[0] * sigma_maj[0];
-                        if (pdf == 0) {
-                            T_ray = SampledSpectrum(0.f);
-                            return false;
-                        }
-                        T_ray *= T_maj * sigma_n / pdf;
-                        r_l *= T_maj * sigma_maj / pdf;
-                        r_u *= T_maj * sigma_n / pdf;
+#ifndef PBRT_IS_GPU_CODE
+                if (const NanoVDBMedium *nvdb =
+                        lightRay.medium.CastOrNullptr<NanoVDBMedium>();
+                    nvdb && nvdb->IsAchromatic()) {
+                    nvdb->RatioTrackAchromatic(lightRay, tMax, rng, T_ray, r_l, r_u);
+                } else
+#endif
+                {
+                    Float u = rng.Uniform<Float>();
+                    SampledSpectrum T_maj = SampleT_maj<false>(
+                        lightRay, tMax, u, rng, lambda,
+                        [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+                            SampledSpectrum T_maj) {
+                            // Update ray transmittance estimate at sampled point
+                            // Update _T_ray_ and PDFs using ratio-tracking estimator
+                            SampledSpectrum sigma_n =
+                                ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
+                            Float pdf = T_maj[0] * sigma_maj[0];
+                            if (pdf == 0) {
+                                T_ray = SampledSpectrum(0.f);
+                                return false;
+                            }
+                            T_ray *= T_maj * sigma_n / pdf;
+                            r_l *= T_maj * sigma_maj / pdf;
+                            r_u *= T_maj * sigma_n / pdf;
 
-                        // Possibly terminate transmittance computation using
-                        // Russian roulette
-                        SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
-                        if (Tr.MaxComponentValue() < 0.05f) {
-                            Float q = 0.75f;
-                            if (rng.Uniform<Float>() < q)
-                                T_ray = SampledSpectrum(0.);
-                            else
-                                T_ray /= 1 - q;
-                        }
+                            // Possibly terminate transmittance computation using
+                            // Russian roulette
+                            SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
+                            if (Tr.MaxComponentValue() < 0.05f) {
+                                Float q = 0.75f;
+                                if (rng.Uniform<Float>() < q)
+                                    T_ray = SampledSpectrum(0.);
+                                else
+                                    T_ray /= 1 - q;
+                            }
 
-                        if (!T_ray)
-                            return false;
-                        return true;
-                    });
-                // Update transmittance estimate for final segment
-                if (T_maj[0] == 0)
-                    T_ray = SampledSpectrum(0.f);
-                else {
-                    T_ray *= T_maj / T_maj[0];
-                    r_l *= T_maj / T_maj[0];
-                    r_u *= T_maj / T_maj[0];
+                            if (!T_ray)
+                                return false;
+                            return true;
+                        });
+                    // Update transmittance estimate for final segment
+                    if (T_maj[0] == 0)
+                        T_ray = SampledSpectrum(0.f);
+                    else {
+                        T_ray *= T_maj / T_maj[0];
+                        r_l *= T_maj / T_maj[0];
+                        r_u *= T_maj / T_maj[0];
+                    }
                 }
             }
 
@@ -1331,6 +1340,22 @@ VolPathMediumResult SampleVolPathMedium(const Ray &ray, Float tMax, Float uDist,
                                         SampledSpectrum &beta, SampledSpectrum &r_u,
                                         SampledSpectrum &r_l) {
     VolPathMediumResult res;
+#ifndef PBRT_IS_GPU_CODE
+    if (const NanoVDBMedium *nvdb = ray.medium.CastOrNullptr<NanoVDBMedium>();
+        nvdb && nvdb->IsAchromatic()) {
+        int64_t interactions = 0;
+        int rc = nvdb->DeltaTrackAchromatic(ray, tMax, uDist, rng, lambda, depth,
+                                            maxDepth, L, beta, r_u, r_l, &res.scatterP,
+                                            &res.scatterPhase, &interactions);
+        volumeInteractions += interactions;
+        if (rc == 2)
+            res.terminated = true;
+        else if (rc == 1)
+            res.scattered = true;
+        res.T_maj = SampledSpectrum(1.f);
+        return res;
+    }
+#endif
     res.T_maj = SampleT_maj(
         ray, tMax, uDist, rng, lambda,
         [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,

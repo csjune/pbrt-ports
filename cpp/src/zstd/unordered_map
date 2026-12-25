@@ -165,6 +165,57 @@ public:
         }
         return iterator{this, _nbuckets, nullptr};
     }
+    pair<iterator, bool> emplace_unique(const Value &v) {
+        const auto &k = _key(v);
+        size_t h = _hash(k);
+        if (_nbuckets > 0) {
+            size_t idx = h & (_nbuckets - 1);
+            for (Node *p = _buckets[idx]; p; p = p->next) {
+                if (_eq(_key(p->val), k)) return {iterator{this, idx, p}, false};
+            }
+        }
+        maybe_grow();
+        size_t idx = h & (_nbuckets - 1);
+        Node *nd = new Node(v);
+        nd->next = _buckets[idx];
+        _buckets[idx] = nd;
+        ++_n;
+        return {iterator{this, idx, nd}, true};
+    }
+    pair<iterator, bool> emplace_unique(Value &&v) {
+        const auto &k = _key(v);
+        size_t h = _hash(k);
+        if (_nbuckets > 0) {
+            size_t idx = h & (_nbuckets - 1);
+            for (Node *p = _buckets[idx]; p; p = p->next) {
+                if (_eq(_key(p->val), k)) return {iterator{this, idx, p}, false};
+            }
+        }
+        maybe_grow();
+        size_t idx = h & (_nbuckets - 1);
+        Node *nd = new Node(move(v));
+        nd->next = _buckets[idx];
+        _buckets[idx] = nd;
+        ++_n;
+        return {iterator{this, idx, nd}, true};
+    }
+    template <class K, class... Args>
+    pair<iterator, bool> emplace_unique_by_key(K &&k, Args &&...args) {
+        size_t h = _hash(k);
+        if (_nbuckets > 0) {
+            size_t idx = h & (_nbuckets - 1);
+            for (Node *p = _buckets[idx]; p; p = p->next) {
+                if (_eq(_key(p->val), k)) return {iterator{this, idx, p}, false};
+            }
+        }
+        maybe_grow();
+        size_t idx = h & (_nbuckets - 1);
+        Node *nd = new Node(forward<K>(k), forward<Args>(args)...);
+        nd->next = _buckets[idx];
+        _buckets[idx] = nd;
+        ++_n;
+        return {iterator{this, idx, nd}, true};
+    }
     template <class... Args>
     pair<iterator, bool> emplace_unique(Args &&...args) {
         maybe_grow();
@@ -177,6 +228,23 @@ public:
         _buckets[idx] = nd;
         ++_n;
         return {iterator{this, idx, nd}, true};
+    }
+    template <class K>
+    Value &find_or_default_emplace(K &&k) {
+        size_t h = _hash(k);
+        if (_nbuckets > 0) {
+            size_t idx = h & (_nbuckets - 1);
+            for (Node *p = _buckets[idx]; p; p = p->next) {
+                if (_eq(_key(p->val), k)) return p->val;
+            }
+        }
+        maybe_grow();
+        size_t idx = h & (_nbuckets - 1);
+        Node *nd = new Node(_default_second_t{}, forward<K>(k));
+        nd->next = _buckets[idx];
+        _buckets[idx] = nd;
+        ++_n;
+        return nd->val;
     }
     template <class K, class... Args>
     Value &find_or_emplace(K &&k, Args &&...args) {
@@ -260,15 +328,32 @@ public:
     bool contains(const K &k) const { return _t.find(k) != _t.end(); }
     pair<iterator, bool> insert(const Value &v) { return _t.emplace_unique(v); }
     pair<iterator, bool> insert(Value &&v) { return _t.emplace_unique(move(v)); }
-    template <class... Args> pair<iterator, bool> emplace(Args &&...a) { return _t.emplace_unique(forward<Args>(a)...); }
+    template <class K2, class V2>
+    pair<iterator, bool> emplace(K2 &&k, V2 &&v) {
+        if constexpr (is_same_v<decay_t<K2>, K>)
+            return _t.emplace_unique_by_key(forward<K2>(k), forward<V2>(v));
+        else
+            return _t.emplace_unique(forward<K2>(k), forward<V2>(v));
+    }
+    template <class P>
+    pair<iterator, bool> emplace(P &&p) {
+        if constexpr (is_same_v<decay_t<P>, pair<K, V>>)
+            return _t.emplace_unique_by_key(get<0>(forward<P>(p)), get<1>(forward<P>(p)));
+        else
+            return _t.emplace_unique(forward<P>(p));
+    }
+    template <class... Args>
+    pair<iterator, bool> emplace(Args &&...a) {
+        return _t.emplace_unique(forward<Args>(a)...);
+    }
     size_t erase(const K &k) { return _t.erase_key(k); }
     iterator erase(iterator it) { return _t.erase_node(it.b, it.n); }
     iterator erase(const_iterator it) { return _t.erase_node(it.b, it.n); }
     V &operator[](const K &k) {
-        return _t.find_or_emplace(k, V()).second;
+        return _t.find_or_default_emplace(k).second;
     }
     V &operator[](K &&k) {
-        return _t.find_or_emplace(move(k), V()).second;
+        return _t.find_or_default_emplace(move(k)).second;
     }
 };
 

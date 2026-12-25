@@ -52,6 +52,8 @@ inline constexpr in_place_t in_place{};
 template <class T> struct in_place_type_t { explicit in_place_type_t() = default; };
 template <class T> inline constexpr in_place_type_t<T> in_place_type{};
 
+struct _default_second_t { explicit _default_second_t() = default; };
+
 template <class T1, class T2>
 struct pair {
     using first_type = T1;
@@ -61,6 +63,8 @@ struct pair {
 
     constexpr pair() = default;
     constexpr pair(const T1 &a, const T2 &b) : first(a), second(b) {}
+    template <class U1>
+    constexpr pair(_default_second_t, U1 &&a) : first(forward<U1>(a)), second() {}
     template <class U1, class U2>
     constexpr pair(U1 &&a, U2 &&b) : first(forward<U1>(a)), second(forward<U2>(b)) {}
     template <class U1, class U2>

@@ -64,26 +64,19 @@ PBRT_INLINE Float spec_avg(SampledSpectrum s) {
 }
 
 PBRT_INLINE SampledSpectrum spec_clamp_zero(SampledSpectrum s) {
-    return (SampledSpectrum){
-        cf_max(PBRT_F(0.0), s[0]), cf_max(PBRT_F(0.0), s[1]),
-        cf_max(PBRT_F(0.0), s[2]), cf_max(PBRT_F(0.0), s[3])
-    };
+    const SampledSpectrum z = spec_zero();
+    return (s > z) ? s : z;
 }
 
 PBRT_INLINE SampledSpectrum spec_clamp(SampledSpectrum s, Float lo, Float hi) {
-    return (SampledSpectrum){
-        cf_clamp(s[0], lo, hi), cf_clamp(s[1], lo, hi),
-        cf_clamp(s[2], lo, hi), cf_clamp(s[3], lo, hi)
-    };
+    const SampledSpectrum vlo = spec_splat(lo);
+    const SampledSpectrum vhi = spec_splat(hi);
+    return (s < vlo) ? vlo : ((s > vhi) ? vhi : s);
 }
 
 PBRT_INLINE SampledSpectrum spec_safe_div(SampledSpectrum a, SampledSpectrum b) {
-    return (SampledSpectrum){
-        b[0] != PBRT_F(0.0) ? a[0] / b[0] : PBRT_F(0.0),
-        b[1] != PBRT_F(0.0) ? a[1] / b[1] : PBRT_F(0.0),
-        b[2] != PBRT_F(0.0) ? a[2] / b[2] : PBRT_F(0.0),
-        b[3] != PBRT_F(0.0) ? a[3] / b[3] : PBRT_F(0.0)
-    };
+    const SampledSpectrum z = spec_zero();
+    return (b != z) ? (a / b) : z;
 }
 
 PBRT_INLINE SampledSpectrum spec_exp(SampledSpectrum s) {
@@ -91,9 +84,8 @@ PBRT_INLINE SampledSpectrum spec_exp(SampledSpectrum s) {
 }
 
 PBRT_INLINE SampledSpectrum spec_sqrt(SampledSpectrum s) {
-    return (SampledSpectrum){
-        cf_safe_sqrt(s[0]), cf_safe_sqrt(s[1]), cf_safe_sqrt(s[2]), cf_safe_sqrt(s[3])
-    };
+    const SampledSpectrum z = spec_zero();
+    return (s <= z) ? z : __builtin_elementwise_sqrt(s);
 }
 
 PBRT_INLINE SampledSpectrum spec_lerp(Float t, SampledSpectrum a, SampledSpectrum b) {

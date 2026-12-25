@@ -1140,7 +1140,11 @@ static void test_blackbody_cache(void) {
         for (i32 j = 0; j < 4; ++j) {
             Float scalar = pbrt_blackbody(swl.lambda[j], T);
             EXPECT_NEAR_F32(raw[j], scalar, 0);
+#ifdef PBRT_FLOAT_AS_DOUBLE
             EXPECT_NEAR_F32(norm[j], scalar * (PBRT_F(1.0) / peak), 0);
+#else
+            EXPECT_NEAR_F32(norm[j], scalar * (PBRT_F(1.0) / peak), 2e-6f);
+#endif
         }
     }
     /* ISS-69: Reusing cache with different wavelengths must auto-invalidate. */
@@ -1676,6 +1680,67 @@ static void test_iss64_fast_exp4(void) {
     }
 }
 
+static void test_iss90_simd_optics(void) {
+    // 1. 4-wide SIMD pbrt_fr_complex matches scalar pbrt_fr_complex_scalar (incl. TIR, weak k, mag==0)
+    const Float cos_vals[] = { PBRT_F(0.0), PBRT_F(0.1), PBRT_F(0.5), PBRT_F(0.85), PBRT_F(1.0) };
+    const SampledSpectrum etas[] = {
+        spec_make(PBRT_F(0.2), PBRT_F(0.667), PBRT_F(1.5), PBRT_F(2.7)),
+        spec_make(PBRT_F(0.5), PBRT_F(0.70710678), PBRT_F(0.8), PBRT_F(1.33)),
+    };
+    const SampledSpectrum ks[] = {
+        spec_make(PBRT_F(3.0), PBRT_F(0.0), PBRT_F(1e-6), PBRT_F(0.5)),
+        spec_make(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1e-7), PBRT_F(2.0)),
+    };
+    for (usize ci = 0; ci < ARRAY_LEN(cos_vals); ++ci) {
+        for (usize m = 0; m < ARRAY_LEN(etas); ++m) {
+            SampledSpectrum got = pbrt_fr_complex(cos_vals[ci], etas[m], ks[m]);
+            for (i32 l = 0; l < 4; ++l) {
+                Float ref = pbrt_fr_complex_scalar(cos_vals[ci], etas[m][l], ks[m][l]);
+                EXPECT_NEAR_F32(got[l], ref, PBRT_F(1e-6));
+            }
+        }
+    }
+
+    // 2. 4-wide SIMD pbrt_blackbody_cached (normalized & unnormalized) vs scalar reference
+    const Float temps[] = { PBRT_F(1500.0), PBRT_F(3200.0), PBRT_F(6500.0), PBRT_F(12000.0) };
+    for (usize ti = 0; ti < ARRAY_LEN(temps); ++ti) {
+        Float T = temps[ti];
+        Float lam_peak = PBRT_F(2.8977721e6) / T;
+        SampledWavelengths swl = {
+            .lambda = { lam_peak, PBRT_F(420.0), PBRT_F(555.0), PBRT_F(720.0) },
+            .pdf = { PBRT_F(1.0), PBRT_F(1.0), PBRT_F(1.0), PBRT_F(1.0) },
+            .secondary_terminated = false,
+        };
+        PbrtBlackbodyCache cache = {};
+        SampledSpectrum norm = pbrt_blackbody_cached(T, true, &swl, &cache);
+        EXPECT_NEAR_F32(norm[0], PBRT_F(1.0), PBRT_F(2e-6));
+        for (i32 l = 0; l < 4; ++l) {
+            Float ref = pbrt_blackbody_norm(swl.lambda[l], T);
+            EXPECT_NEAR_F32(norm[l], ref, PBRT_F(2e-5) * (ref + PBRT_F(1.0)));
+        }
+        SampledSpectrum raw = pbrt_blackbody_cached(T, false, &swl, &cache);
+        for (i32 l = 0; l < 4; ++l) {
+            Float ref = pbrt_blackbody(swl.lambda[l], T);
+            EXPECT_NEAR_F32(raw[l], ref, PBRT_F(1e-5) * (ref + PBRT_F(1.0)));
+        }
+    }
+
+    // 3. SIMD spectrum helpers (clamp_zero, clamp, safe_div, sqrt)
+    SampledSpectrum s = spec_make(PBRT_F(-2.0), PBRT_F(0.0), PBRT_F(0.25), PBRT_F(9.0));
+    SampledSpectrum cz = spec_clamp_zero(s);
+    EXPECT_TRUE(cz[0] == PBRT_F(0.0) && cz[1] == PBRT_F(0.0) &&
+                cz[2] == PBRT_F(0.25) && cz[3] == PBRT_F(9.0));
+    SampledSpectrum cl = spec_clamp(s, PBRT_F(0.0), PBRT_F(1.0));
+    EXPECT_TRUE(cl[0] == PBRT_F(0.0) && cl[1] == PBRT_F(0.0) &&
+                cl[2] == PBRT_F(0.25) && cl[3] == PBRT_F(1.0));
+    SampledSpectrum sd = spec_safe_div(spec_splat(PBRT_F(2.0)), s);
+    EXPECT_TRUE(sd[0] == PBRT_F(-1.0) && sd[1] == PBRT_F(0.0) &&
+                sd[2] == PBRT_F(8.0) && cf_fabs(sd[3] - PBRT_F(2.0) / PBRT_F(9.0)) < PBRT_F(1e-6));
+    SampledSpectrum sq = spec_sqrt(s);
+    EXPECT_TRUE(sq[0] == PBRT_F(0.0) && sq[1] == PBRT_F(0.0) &&
+                sq[2] == PBRT_F(0.5) && sq[3] == PBRT_F(3.0));
+}
+
 int c_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -1717,6 +1782,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(bssrdf_skin1_and_sample_sp);
     TEST_RUN(iss49_optics);
     TEST_RUN(iss64_fast_exp4);
+    TEST_RUN(iss90_simd_optics);
     c_printf("=== Summary: %d passed, %d failed ===\n", g_test_passed, g_test_failed);
     return g_test_failed == 0 ? 0 : 1;
 }

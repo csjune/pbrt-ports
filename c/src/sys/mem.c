@@ -275,6 +275,16 @@ __attribute__((used))
 int memcmp(const void *a, const void *b, usize n) {
     const u8 *p = (const u8 *)a;
     const u8 *q = (const u8 *)b;
+    while (n >= 8) {
+        u64 wa, wb;
+        __builtin_memcpy(&wa, p, 8);
+        __builtin_memcpy(&wb, q, 8);
+        if (wa != wb)
+            break;
+        p += 8;
+        q += 8;
+        n -= 8;
+    }
     while (n--) {
         if (*p != *q)
             return (int)*p - (int)*q;
@@ -292,9 +302,24 @@ int bcmp(const void *a, const void *b, usize n) {
 __attribute__((used))
 usize strlen(const char *s) {
     const char *p = s;
-    while (*p)
+    while (((uintptr_t)p & 7u) != 0) {
+        if (*p == '\0')
+            return (usize)(p - s);
         ++p;
-    return (usize)(p - s);
+    }
+    constexpr u64 LO = 0x0101010101010101ull;
+    constexpr u64 HI = 0x8080808080808080ull;
+    for (;;) {
+        u64 w;
+        __builtin_memcpy(&w, p, 8);
+        if (((w - LO) & ~w & HI) != 0) {
+            for (usize i = 0; i < 8; ++i) {
+                if (p[i] == '\0')
+                    return (usize)(p + i - s);
+            }
+        }
+        p += 8;
+    }
 }
 
 __attribute__((used))
@@ -322,6 +347,18 @@ __attribute__((used))
 void *memchr(const void *s, int c, usize n) {
     const u8 *p = (const u8 *)s;
     u8 ch = (u8)c;
+    constexpr u64 LO = 0x0101010101010101ull;
+    constexpr u64 HI = 0x8080808080808080ull;
+    u64 mask = (u64)ch * LO;
+    while (n >= 8) {
+        u64 w;
+        __builtin_memcpy(&w, p, 8);
+        u64 x = w ^ mask;
+        if (((x - LO) & ~x & HI) != 0)
+            break;
+        p += 8;
+        n -= 8;
+    }
     while (n--) {
         if (*p == ch)
             return (void *)p;
@@ -374,9 +411,25 @@ typedef struct FreeNode {
 typedef struct {
     alignas(64) atomic_flag lock;
     FreeNode               *free_list;
+    u32                     count;
 } SlabBin;
 
-static SlabBin g_slab_bins[NUM_SLAB_CLASSES];
+// TLS-free sharded slab caches (works on all Zero-CRT targets without ELF TLS).
+// Threads hash via their stack address (1 MiB granularity) into 16 cache-line-isolated
+// shard bins, spilling/refilling batches through g_slab_global to stay bounded under
+// producer-consumer patterns.
+constexpr usize NUM_SLAB_SHARDS = 16;
+static SlabBin g_slab_shards[NUM_SLAB_SHARDS][NUM_SLAB_CLASSES];
+static SlabBin g_slab_global[NUM_SLAB_CLASSES];
+
+PBRT_INLINE u32 slab_shard_index(const void *stack_anchor) {
+    u64 x = (u64)(uintptr_t)stack_anchor >> 20;
+    return (u32)((x * 0x9e3779b97f4a7c15ull) >> 60) & (NUM_SLAB_SHARDS - 1u);
+}
+
+PBRT_INLINE u32 shard_max_for(usize bsz) {
+    return (bsz <= 256u) ? 128u : ((bsz <= 2048u) ? 64u : 16u);
+}
 
 PBRT_INLINE void bin_lock(SlabBin *b) {
     while (atomic_flag_test_and_set_explicit(&b->lock, memory_order_acquire))
@@ -419,42 +472,126 @@ static void *alloc_mmap_aligned(usize size, usize align) {
     return (void *)aligned;
 }
 
-static void *alloc_slab(i32 cls) {
-    SlabBin *bin = &g_slab_bins[cls];
+static FreeNode *alloc_slab_raw(i32 cls) {
+    u32 shard = slab_shard_index(&cls);
+    SlabBin *sbin = &g_slab_shards[shard][cls];
     usize bsz = g_slab_sizes[cls];
-    bin_lock(bin);
-    FreeNode *node = bin->free_list;
-    if (PBRT_UNLIKELY(!node)) {
-        bin_unlock(bin);
-        usize map_sz = bsz >= SLAB_PAGE_SIZE ? bsz : SLAB_PAGE_SIZE;
-        u8 *mem = (u8 *)sys_mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
-                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (!mem)
-            return nullptr;
-        usize count = map_sz / bsz;
-        // Link blocks 1..count-1 into a local chain, keep block 0 for caller
+    bin_lock(sbin);
+    FreeNode *node = sbin->free_list;
+    if (PBRT_LIKELY(node != nullptr)) {
+        sbin->free_list = node->next;
+        --sbin->count;
+        bin_unlock(sbin);
+        return node;
+    }
+    bin_unlock(sbin);
+
+    u32 batch = shard_max_for(bsz) / 2u;
+    SlabBin *gbin = &g_slab_global[cls];
+    bin_lock(gbin);
+    node = gbin->free_list;
+    if (PBRT_LIKELY(node != nullptr)) {
+        FreeNode *cur = node->next;
+        u32 taken = 0;
+        FreeNode *fill_head = nullptr;
+        FreeNode *fill_tail = nullptr;
+        while (cur && taken + 1u < batch) {
+            FreeNode *nxt = cur->next;
+            if (!fill_tail)
+                fill_tail = cur;
+            cur->next = fill_head;
+            fill_head = cur;
+            cur = nxt;
+            ++taken;
+        }
+        gbin->free_list = cur;
+        bin_unlock(gbin);
+        if (fill_head) {
+            bin_lock(sbin);
+            fill_tail->next = sbin->free_list;
+            sbin->free_list = fill_head;
+            sbin->count += taken;
+            bin_unlock(sbin);
+        }
+        return node;
+    }
+    bin_unlock(gbin);
+
+    usize map_sz = bsz >= SLAB_PAGE_SIZE ? bsz : SLAB_PAGE_SIZE;
+    u8 *mem = (u8 *)sys_mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!mem)
+        return nullptr;
+    usize count = map_sz / bsz;
+    node = (FreeNode *)mem;
+    usize local_end = count < (usize)batch ? count : (usize)batch;
+    if (local_end > 1) {
+        FreeNode *fill_head = nullptr;
+        for (usize i = local_end; i-- > 1;) {
+            FreeNode *fn = (FreeNode *)(mem + i * bsz);
+            fn->next = fill_head;
+            fill_head = fn;
+        }
+        FreeNode *fill_tail = (FreeNode *)(mem + (local_end - 1) * bsz);
+        bin_lock(sbin);
+        fill_tail->next = sbin->free_list;
+        sbin->free_list = fill_head;
+        sbin->count += (u32)(local_end - 1);
+        bin_unlock(sbin);
+    }
+    if (count > local_end) {
         FreeNode *chain_head = nullptr;
-        for (usize i = count; i-- > 1;) {
+        for (usize i = count; i-- > local_end;) {
             FreeNode *fn = (FreeNode *)(mem + i * bsz);
             fn->next = chain_head;
             chain_head = fn;
         }
-        if (chain_head) {
-            bin_lock(bin);
-            FreeNode *tail = (FreeNode *)(mem + (count - 1) * bsz);
-            tail->next = bin->free_list;
-            bin->free_list = chain_head;
-            bin_unlock(bin);
-        }
-        node = (FreeNode *)mem;
-    } else {
-        bin->free_list = node->next;
-        bin_unlock(bin);
+        FreeNode *tail = (FreeNode *)(mem + (count - 1) * bsz);
+        bin_lock(gbin);
+        tail->next = gbin->free_list;
+        gbin->free_list = chain_head;
+        bin_unlock(gbin);
     }
+    return node;
+}
 
+static void free_slab_raw(i32 cls, FreeNode *node) {
+    u32 shard = slab_shard_index(&cls);
+    SlabBin *sbin = &g_slab_shards[shard][cls];
+    u32 mx = shard_max_for(g_slab_sizes[cls]);
+    FreeNode *spill_head = nullptr;
+    FreeNode *spill_tail = nullptr;
+    bin_lock(sbin);
+    node->next = sbin->free_list;
+    sbin->free_list = node;
+    ++sbin->count;
+    if (PBRT_UNLIKELY(sbin->count >= mx)) {
+        u32 batch = mx / 2u;
+        spill_head = sbin->free_list;
+        spill_tail = spill_head;
+        for (u32 i = 1; i < batch; ++i)
+            spill_tail = spill_tail->next;
+        sbin->free_list = spill_tail->next;
+        sbin->count -= batch;
+    }
+    bin_unlock(sbin);
+    if (PBRT_UNLIKELY(spill_head != nullptr)) {
+        SlabBin *gbin = &g_slab_global[cls];
+        bin_lock(gbin);
+        spill_tail->next = gbin->free_list;
+        gbin->free_list = spill_head;
+        bin_unlock(gbin);
+    }
+}
+
+static void *alloc_slab(i32 cls) {
+    FreeNode *node = alloc_slab_raw(cls);
+    if (!node)
+        return nullptr;
+    usize bsz = g_slab_sizes[cls];
     AllocHdr *hdr = (AllocHdr *)node;
     hdr->magic = ALLOC_MAGIC;
-    hdr->flags = (u32)(cls << 1);
+    hdr->flags = (u32)(cls << 1) | ((u32)sizeof(AllocHdr) << 8);
     hdr->size  = bsz - sizeof(AllocHdr);
     return (void *)(hdr + 1);
 }
@@ -493,6 +630,25 @@ void *sys_alloc_aligned(usize size, usize align) {
         size = 1;
     if (align <= sizeof(AllocHdr))
         return sys_alloc(size);
+    if (align <= 4096u && (align & (align - 1u)) == 0) {
+        usize offset = align;
+        usize need;
+        if (ckd_add(&need, size, offset))
+            return nullptr;
+        usize min_need = need > align ? need : align;
+        i32 cls = slab_class_for(min_need);
+        if (cls >= 0) {
+            u8 *blk = (u8 *)alloc_slab_raw(cls);
+            if (!blk)
+                return nullptr;
+            u8 *ptr = blk + offset;
+            AllocHdr *hdr = ((AllocHdr *)ptr) - 1;
+            hdr->magic = ALLOC_MAGIC;
+            hdr->flags = (u32)(cls << 1) | ((u32)offset << 8);
+            hdr->size  = g_slab_sizes[cls] - offset;
+            return (void *)ptr;
+        }
+    }
     return alloc_mmap_aligned(size, align);
 }
 
@@ -504,16 +660,12 @@ void sys_free(void *ptr) {
         return;
     u32 flags = hdr->flags;
     hdr->magic = 0;
+    u32 offset = flags >> 8;
     if ((flags & 1u) == 0) {
         u32 cls = (flags >> 1) & 0x7Fu;
-        SlabBin *bin = &g_slab_bins[cls];
-        FreeNode *node = (FreeNode *)hdr;
-        bin_lock(bin);
-        node->next = bin->free_list;
-        bin->free_list = node;
-        bin_unlock(bin);
+        FreeNode *node = (FreeNode *)((u8 *)ptr - offset);
+        free_slab_raw((i32)cls, node);
     } else {
-        u32 offset = flags >> 8;
         void *base = (u8 *)ptr - offset;
         (void)sys_munmap(base, (usize)hdr->size);
     }

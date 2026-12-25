@@ -340,7 +340,8 @@ Tokenizer::Tokenizer(void *ptr, size_t len, std::string filename,
     loc = FileLoc(*new std::string(filename));
     pos = (const char *)ptr;
     end = pos + len;
-    CheckUTF(ptr, len);
+    tokenizerMemory += len;
+    CheckUTF(ptr, int(std::min<size_t>(len, 4)));
 }
 #endif
 

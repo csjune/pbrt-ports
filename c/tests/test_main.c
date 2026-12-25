@@ -587,6 +587,89 @@ static void test_iss41_math_special_and_ulp(void) {
     EXPECT_TRUE(max_ulp <= 1);
 }
 
+static void par_slab_alloc_fn(i64 s, i64 e, i32 tid, void *raw) {
+    (void)tid;
+    _Atomic i64 *ok = (_Atomic i64 *)raw;
+    for (i64 i = s; i < e; ++i) {
+        usize sz = (usize)(16 + ((i * 53) & 4095));
+        usize al = (i & 3) == 0 ? 64 : ((i & 3) == 1 ? 256 : 16);
+        u8 *p = (u8 *)sys_alloc_aligned(sz, al);
+        if (!p || (((uintptr_t)p & (al - 1u)) != 0))
+            return;
+        p[0] = (u8)i;
+        p[sz - 1] = (u8)(i ^ 0x5A);
+        if (p[0] != (u8)i || p[sz - 1] != (u8)(i ^ 0x5A))
+            return;
+        sys_free(p);
+    }
+    atomic_fetch_add_explicit(ok, e - s, memory_order_relaxed);
+}
+
+static void test_iss90_mem_and_libm(void) {
+    // 1. SWAR memcmp / strlen / memchr across all alignment offsets and lengths
+    alignas(16) char buf1[96], buf2[96];
+    for (int i = 0; i < 95; ++i) {
+        buf1[i] = (char)('a' + (i % 26));
+        buf2[i] = buf1[i];
+    }
+    buf1[95] = '\0';
+    buf2[95] = '\0';
+    for (int off = 0; off < 8; ++off) {
+        EXPECT_EQ_I64((i64)strlen(buf1 + off), 95 - off);
+        for (int len = 0; len <= 40; ++len) {
+            EXPECT_EQ_I64(memcmp(buf1 + off, buf2 + off, (usize)len), 0);
+            if (len > 0) {
+                char saved = buf2[off + len - 1];
+                buf2[off + len - 1] = (char)(saved + 1);
+                EXPECT_TRUE(memcmp(buf1 + off, buf2 + off, (usize)len) < 0);
+                EXPECT_TRUE(memcmp(buf2 + off, buf1 + off, (usize)len) > 0);
+                buf2[off + len - 1] = saved;
+            }
+            const void *f = memchr(buf1 + off, 'z', (usize)len);
+            int first_z = (25 - off + 26) % 26;
+            if (first_z < len)
+                EXPECT_TRUE(f == (const void *)(buf1 + off + first_z));
+            else
+                EXPECT_TRUE(f == nullptr);
+        }
+    }
+
+    // 2. Slab-aligned sys_alloc_aligned & multithreaded sharded slab stress
+    const usize aligns[] = { 16, 32, 64, 128, 256, 512, 1024, 4096 };
+    for (usize ai = 0; ai < ARRAY_LEN(aligns); ++ai) {
+        void *p = sys_alloc_aligned(100, aligns[ai]);
+        EXPECT_TRUE(p != nullptr && (((uintptr_t)p & (aligns[ai] - 1u)) == 0));
+        sys_free(p);
+    }
+    sys_parallel_init(4);
+    _Atomic i64 done = 0;
+    sys_parallel_for(0, 4000, 64, par_slab_alloc_fn, &done);
+    EXPECT_EQ_I64(atomic_load(&done), 4000);
+    sys_parallel_cleanup();
+
+    // 3. Fast libm accuracy vs f64 reference
+    const f32 xs[] = { -6.0f, -1.7f, -0.5f, -1e-4f, 0.0f, 1e-4f, 0.5f, 1.7f, 6.0f, 50.0f };
+    for (usize i = 0; i < ARRAY_LEN(xs); ++i) {
+        f32 x = xs[i];
+        EXPECT_TRUE(f32_ulp_diff(c_sinf(x), (f32)c_sin((f64)x)) <= 1);
+        EXPECT_TRUE(f32_ulp_diff(c_cosf(x), (f32)c_cos((f64)x)) <= 1);
+        EXPECT_TRUE(f32_ulp_diff(c_atanf(x), (f32)c_atan((f64)x)) <= 1);
+        if (x < 40.0f) {
+            EXPECT_TRUE(f32_ulp_diff(c_expf(x), (f32)c_exp((f64)x)) <= 1);
+            EXPECT_TRUE(f32_ulp_diff(c_exp2f(x), (f32)c_exp2((f64)x)) <= 1);
+        }
+        if (x > 0.0f) {
+            EXPECT_TRUE(f32_ulp_diff(c_logf(x), (f32)c_log((f64)x)) <= 1);
+            EXPECT_TRUE(f32_ulp_diff(c_log2f(x), (f32)c_log2((f64)x)) <= 1);
+            EXPECT_TRUE(f32_ulp_diff(c_powf(x, 2.35f), (f32)c_pow((f64)x, (f64)2.35f)) <= 1);
+        }
+    }
+    EXPECT_NEAR_F64(c_expm1(1e-8), 1e-8 + 0.5e-16, 1e-22);
+    EXPECT_NEAR_F64(c_log1p(1e-8), 1e-8 - 0.5e-16, 1e-22);
+    EXPECT_NEAR_F64(c_erfc(0.0), 1.0, 1e-14);
+    EXPECT_NEAR_F64(c_erfc(2.0), 0.004677734981047266, 1e-14);
+}
+
 int c_main(int argc, char **argv) {
     (void)argc; (void)argv;
     f64 t0 = sys_time_sec();
@@ -598,6 +681,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(sys_fmt_and_parse);
     TEST_RUN(fp64_math_and_strtod);
     TEST_RUN(iss41_math_special_and_ulp);
+    TEST_RUN(iss90_mem_and_libm);
     TEST_RUN(sys_thread_pool);
     TEST_RUN(sys_getenv);
     TEST_RUN(sys_file_io);

@@ -118,7 +118,10 @@ PBRT_INLINE f32x4 c_exp4f(f32x4 x) {
     f64x4 xd = __builtin_convertvector(x, f64x4);
     f64x4 k = __builtin_elementwise_rint(xd * 1.44269504088896340736);
     f64x4 r = __builtin_elementwise_fma(-k, (f64x4)0.693147180559945309417232121458176568, xd);
-    f64x4 p = (f64x4)(1.0 / 5040.0);
+    f64x4 p = (f64x4)(1.0 / 3628800.0);
+    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 362880.0));
+    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 40320.0));
+    p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 5040.0));
     p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 720.0));
     p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 120.0));
     p = __builtin_elementwise_fma(p, r, (f64x4)(1.0 / 24.0));

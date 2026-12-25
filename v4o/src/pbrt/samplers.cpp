@@ -133,7 +133,10 @@ PaddedSobolSampler *PaddedSobolSampler::Create(const ParameterDictionary &parame
 
 // ZSobolSampler Method Definitions
 Sampler ZSobolSampler::Clone(Allocator alloc) {
-    return alloc.new_object<ZSobolSampler>(*this);
+    ZSobolSampler *cloned = alloc.new_object<ZSobolSampler>(*this);
+    cloned->cachedPrefixKey = ~uint64_t(0);
+    cloned->prefixValid = 0;
+    return cloned;
 }
 
 std::string ZSobolSampler::ToString() const {

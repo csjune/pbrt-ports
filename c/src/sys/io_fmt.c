@@ -276,14 +276,98 @@ static void fmt_round_digits(char *raw, i32 *n_raw, i32 keep, i32 *exp10) {
     }
 }
 
-static void fmt_float(FmtOut *o, f64 val, char spec, i32 width, i32 prec,
-                      bool left_align, bool zero_pad, bool plus_sign) {
+static void f64_to_exact_decimal(f64 val, char raw[864], i32 *out_n_raw, i32 *out_exp10) {
     static constexpr u32 BASE = 1000000000u;
     static const u64 pow5[14] = {
         1ull, 5ull, 25ull, 125ull, 625ull, 3125ull, 15625ull, 78125ull,
         390625ull, 1953125ull, 9765625ull, 48828125ull, 244140625ull, 1220703125ull
     };
 
+    u64 bits = f64_to_u64(val);
+    i32 raw_exp = (i32)((bits >> 52) & 0x7FFu);
+    u64 mant = bits & 0x000FFFFFFFFFFFFFull;
+    if (raw_exp == 0 && mant == 0) {
+        raw[0] = '0';
+        *out_n_raw = 1;
+        *out_exp10 = 0;
+        return;
+    }
+
+    i32 e2;
+    if (raw_exp == 0) {
+        e2 = -1074;
+    } else {
+        mant |= (1ull << 52);
+        e2 = raw_exp - 1075;
+    }
+    u32 d[96];
+    i32 nlimbs = 0;
+    d[nlimbs++] = (u32)(mant % BASE);
+    mant /= BASE;
+    if (mant != 0) d[nlimbs++] = (u32)mant;
+
+    if (e2 > 0) {
+        i32 rem = e2;
+        while (rem > 0) {
+            i32 chunk = rem > 29 ? 29 : rem;
+            u64 mul = 1ull << chunk;
+            u64 carry = 0;
+            for (i32 i = 0; i < nlimbs; ++i) {
+                u64 prod = (u64)d[i] * mul + carry;
+                d[i] = (u32)(prod % BASE);
+                carry = prod / BASE;
+            }
+            while (carry != 0) {
+                d[nlimbs++] = (u32)(carry % BASE);
+                carry /= BASE;
+            }
+            rem -= chunk;
+        }
+    } else if (e2 < 0) {
+        i32 rem = -e2;
+        while (rem > 0) {
+            i32 chunk = rem > 13 ? 13 : rem;
+            u64 mul = pow5[chunk];
+            u64 carry = 0;
+            for (i32 i = 0; i < nlimbs; ++i) {
+                u64 prod = (u64)d[i] * mul + carry;
+                d[i] = (u32)(prod % BASE);
+                carry = prod / BASE;
+            }
+            while (carry != 0) {
+                d[nlimbs++] = (u32)(carry % BASE);
+                carry /= BASE;
+            }
+            rem -= chunk;
+        }
+    }
+
+    // Unpack limbs MSB-first without leading zeros.
+    i32 n_raw = 0;
+    u32 top = d[nlimbs - 1];
+    char tbuf[12];
+    i32 tn = 0;
+    do {
+        tbuf[tn++] = (char)('0' + (top % 10u));
+        top /= 10u;
+    } while (top != 0);
+    for (i32 i = tn - 1; i >= 0; --i)
+        raw[n_raw++] = tbuf[i];
+    for (i32 k = nlimbs - 2; k >= 0; --k) {
+        u32 v = d[k];
+        for (i32 i = 8; i >= 0; --i) {
+            tbuf[i] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+        for (i32 i = 0; i < 9; ++i)
+            raw[n_raw++] = tbuf[i];
+    }
+    *out_n_raw = n_raw;
+    *out_exp10 = (e2 < 0) ? (n_raw - 1 + e2) : (n_raw - 1);
+}
+
+static void fmt_float(FmtOut *o, f64 val, char spec, i32 width, i32 prec,
+                      bool left_align, bool zero_pad, bool plus_sign) {
     u64 bits = f64_to_u64(val);
     bool neg = (bits >> 63) != 0;
     if (c_isnan(val) || c_isinf(val)) {
@@ -306,84 +390,7 @@ static void fmt_float(FmtOut *o, f64 val, char spec, i32 width, i32 prec,
     char raw[864];
     i32 n_raw = 0;
     i32 exp10 = 0;
-
-    i32 raw_exp = (i32)((bits >> 52) & 0x7FFu);
-    u64 mant = bits & 0x000FFFFFFFFFFFFFull;
-    if (raw_exp == 0 && mant == 0) {
-        raw[0] = '0';
-        n_raw = 1;
-        exp10 = 0;
-    } else {
-        i32 e2;
-        if (raw_exp == 0) {
-            e2 = -1074;
-        } else {
-            mant |= (1ull << 52);
-            e2 = raw_exp - 1075;
-        }
-        u32 d[96];
-        i32 nlimbs = 0;
-        d[nlimbs++] = (u32)(mant % BASE);
-        mant /= BASE;
-        if (mant != 0) d[nlimbs++] = (u32)mant;
-
-        if (e2 > 0) {
-            i32 rem = e2;
-            while (rem > 0) {
-                i32 chunk = rem > 29 ? 29 : rem;
-                u64 mul = 1ull << chunk;
-                u64 carry = 0;
-                for (i32 i = 0; i < nlimbs; ++i) {
-                    u64 prod = (u64)d[i] * mul + carry;
-                    d[i] = (u32)(prod % BASE);
-                    carry = prod / BASE;
-                }
-                while (carry != 0) {
-                    d[nlimbs++] = (u32)(carry % BASE);
-                    carry /= BASE;
-                }
-                rem -= chunk;
-            }
-        } else if (e2 < 0) {
-            i32 rem = -e2;
-            while (rem > 0) {
-                i32 chunk = rem > 13 ? 13 : rem;
-                u64 mul = pow5[chunk];
-                u64 carry = 0;
-                for (i32 i = 0; i < nlimbs; ++i) {
-                    u64 prod = (u64)d[i] * mul + carry;
-                    d[i] = (u32)(prod % BASE);
-                    carry = prod / BASE;
-                }
-                while (carry != 0) {
-                    d[nlimbs++] = (u32)(carry % BASE);
-                    carry /= BASE;
-                }
-                rem -= chunk;
-            }
-        }
-
-        // Unpack limbs MSB-first without leading zeros.
-        u32 top = d[nlimbs - 1];
-        char tbuf[12];
-        i32 tn = 0;
-        do {
-            tbuf[tn++] = (char)('0' + (top % 10u));
-            top /= 10u;
-        } while (top != 0);
-        for (i32 i = tn - 1; i >= 0; --i)
-            raw[n_raw++] = tbuf[i];
-        for (i32 k = nlimbs - 2; k >= 0; --k) {
-            u32 v = d[k];
-            for (i32 i = 8; i >= 0; --i) {
-                tbuf[i] = (char)('0' + (v % 10u));
-                v /= 10u;
-            }
-            for (i32 i = 0; i < 9; ++i)
-                raw[n_raw++] = tbuf[i];
-        }
-        exp10 = (e2 < 0) ? (n_raw - 1 + e2) : (n_raw - 1);
-    }
+    f64_to_exact_decimal(val, raw, &n_raw, &exp10);
 
     bool use_sci = (spec == 'e' || spec == 'E');
     bool strip_zeros = (spec == 'g' || spec == 'G');
@@ -747,10 +754,13 @@ f64 c_strtod(const char *s, const char **endptr) {
     if (*p == '-') { neg = true; ++p; }
     else if (*p == '+') { ++p; }
 
-    // inf / nan
+    // inf / infinity / nan (case-insensitive)
     if ((p[0] == 'i' || p[0] == 'I') && (p[1] == 'n' || p[1] == 'N') && (p[2] == 'f' || p[2] == 'F')) {
         p += 3;
-        if ((p[0] == 'i' || p[0] == 'I') && strncmp(p, "inity", 5) == 0) p += 5;
+        if ((p[0] == 'i' || p[0] == 'I') && (p[1] == 'n' || p[1] == 'N') &&
+            (p[2] == 'i' || p[2] == 'I') && (p[3] == 't' || p[3] == 'T') &&
+            (p[4] == 'y' || p[4] == 'Y'))
+            p += 5;
         if (endptr) *endptr = p;
         return neg ? -PBRT_INF_D : PBRT_INF_D;
     }
@@ -906,8 +916,98 @@ f64 c_strtod(const char *s, const char **endptr) {
     return neg ? -val : val;
 }
 
+static int compare_decimal_to_exact_f64(const char *s, f64 mag) {
+    char mid_raw[864];
+    i32 mid_len = 0, mid_exp10 = 0;
+    f64_to_exact_decimal(mag, mid_raw, &mid_len, &mid_exp10);
+    while (mid_len > 1 && mid_raw[mid_len - 1] == '0')
+        --mid_len;
+
+    const char *p = s;
+    while (is_space(*p)) ++p;
+    if (*p == '-' || *p == '+') ++p;
+
+    const char *first_nz = nullptr;
+    i32 src_exp10 = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (!first_nz) {
+            if (*p != '0') first_nz = p;
+        } else {
+            ++src_exp10;
+        }
+        ++p;
+    }
+    if (*p == '.') {
+        ++p;
+        while (*p >= '0' && *p <= '9') {
+            if (!first_nz) {
+                --src_exp10;
+                if (*p != '0') first_nz = p;
+            }
+            ++p;
+        }
+    }
+    const char *sig_end = p;
+    if (!first_nz) return -1;
+    if (*p == 'e' || *p == 'E') {
+        const char *ep = p + 1;
+        bool eneg = false;
+        if (*ep == '-') { eneg = true; ++ep; }
+        else if (*ep == '+') { ++ep; }
+        if (*ep >= '0' && *ep <= '9') {
+            i32 ev = 0;
+            while (*ep >= '0' && *ep <= '9') {
+                if (ev < 100000) ev = ev * 10 + (*ep - '0');
+                ++ep;
+            }
+            src_exp10 += eneg ? -ev : ev;
+        }
+    }
+    if (src_exp10 != mid_exp10)
+        return (src_exp10 > mid_exp10) ? 1 : -1;
+
+    const char *sp = first_nz;
+    i32 mi = 0;
+    for (;;) {
+        while (sp < sig_end && *sp == '.') ++sp;
+        bool has_s = (sp < sig_end);
+        if (!has_s && mi >= mid_len)
+            return 0;
+        char sd = has_s ? *sp++ : '0';
+        char md = (mi < mid_len) ? mid_raw[mi++] : '0';
+        if (sd != md)
+            return (sd > md) ? 1 : -1;
+    }
+}
+
 f32 c_strtof(const char *s, const char **endptr) {
-    return (f32)c_strtod(s, endptr);
+    f64 val = c_strtod(s, endptr);
+    if (!c_isfinite(val) || val == 0.0)
+        return (f32)val;
+    bool neg = val < 0.0;
+    f64 mag = neg ? -val : val;
+    // Avoid f64 -> f32 double-rounding whenever mag lands exactly on an f32 midpoint.
+    bool is_mid = false;
+    if (mag >= 0x1.0p-126 && mag < 0x1.0p+128) {
+        u64 bits = __builtin_bit_cast(u64, mag);
+        is_mid = (bits & 0x1FFFFFFFULL) == 0x10000000ULL;
+    } else if (mag >= 0x1.0p-150 && mag < 0x1.0p-126) {
+        f64 sc = mag * 0x1.0p+150;
+        f64 fl = c_floor(sc);
+        if (sc == fl) {
+            u64 iv = (u64)fl;
+            is_mid = (iv & 1ULL) != 0ULL;
+        }
+    }
+    if (is_mid) {
+        int dir = compare_decimal_to_exact_f64(s, mag);
+        if (dir != 0) {
+            u64 bits = __builtin_bit_cast(u64, mag);
+            bits = (dir > 0) ? (bits + 1ULL) : (bits - 1ULL);
+            mag = __builtin_bit_cast(f64, bits);
+        }
+    }
+    return neg ? -(f32)mag : (f32)mag;
 }
 
 // ============================================================================
@@ -915,6 +1015,36 @@ f32 c_strtof(const char *s, const char **endptr) {
 // ============================================================================
 
 char **g_sys_envp = nullptr;
+
+#if defined(__linux__)
+static usize g_sys_page_size = 0;
+
+usize sys_page_size(void) {
+    usize ps = __atomic_load_n(&g_sys_page_size, __ATOMIC_RELAXED);
+    if (PBRT_LIKELY(ps != 0))
+        return ps;
+    ps = 4096u;
+    char **p = g_sys_envp;
+    if (p) {
+        while (*p) ++p;
+        const u64 *aux = (const u64 *)(p + 1);
+        for (usize i = 0; aux[i] != 0 && i < 256; i += 2) {
+            if (aux[i] == 6u) { // AT_PAGESZ
+                u64 v = aux[i + 1];
+                if (v >= 4096u && v <= (1u << 20) && (v & (v - 1u)) == 0)
+                    ps = (usize)v;
+                break;
+            }
+        }
+    }
+    __atomic_store_n(&g_sys_page_size, ps, __ATOMIC_RELAXED);
+    return ps;
+}
+#elif defined(__APPLE__)
+usize sys_page_size(void) { return 16384u; }
+#else
+usize sys_page_size(void) { return 4096u; }
+#endif
 
 const char *sys_getenv(const char *name) {
     if (!name || !name[0] || !g_sys_envp)

@@ -1551,7 +1551,9 @@ pub fn integrateBdpt(
                     if (weight_films[@intCast(bi)]) |*wf| {
                         var fname_buf: [64]u8 = undefined;
                         if (std.fmt.bufPrint(&fname_buf, "bdpt_d{d:0>2}_s{d:0>2}_t{d:0>2}.exr", .{ depth, s, t })) |fname| {
-                            wf.writeImage(alloc, fname, inv_spp) catch {};
+                            wf.writeImage(alloc, fname, inv_spp) catch |err| {
+                                std.debug.print("Warning: failed to write BDPT debug image '{s}': {s}\n", .{ fname, @errorName(err) });
+                            };
                         } else |_| {}
                     }
                 }

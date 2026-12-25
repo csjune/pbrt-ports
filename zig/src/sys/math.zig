@@ -901,6 +901,7 @@ pub fn hypot(x: f64, y: f64) f64 {
 // ============================================================================
 
 pub inline fn fastSincosf(x: f32) SinCosF32 {
+    if (x == 0.0) return .{ .s = x, .c = 1.0 };
     const ax = fabsf(x);
     if (!(ax <= 100000.0)) {
         const sc = sincos(@floatCast(x));
@@ -1336,4 +1337,10 @@ pub inline fn cfFastLog(x: Float) Float {
 }
 pub inline fn cfFastLog2(x: Float) Float {
     return cfLog2(x);
+}
+
+test "ISS-76: fastSincosf preserves -0.0f sign bit" {
+    const sc = fastSincosf(-0.0);
+    try std.testing.expectEqual(@as(u32, 0x80000000), @as(u32, @bitCast(sc.s)));
+    try std.testing.expectEqual(@as(u32, 0x3f800000), @as(u32, @bitCast(sc.c)));
 }

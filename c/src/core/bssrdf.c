@@ -116,52 +116,49 @@ void pbrt_compute_beam_diffusion_bssrdf(Float g, Float eta, BSSRDFTable *tbl) {
 }
 
 /* ============================================================================
- * Thread-Safe Global (g, eta) Table Cache Pool (64 entries)
+ * Thread-Safe Unbounded Global (g, eta) Table Cache
  * ============================================================================ */
 
-#define BSSRDF_CACHE_MAX 64
+typedef struct BSSRDFCacheNode {
+    Float                   g;
+    Float                   eta;
+    BSSRDFTable             tbl;
+    struct BSSRDFCacheNode *next;
+} BSSRDFCacheNode;
 
-typedef struct BSSRDFCacheEntry {
-    Float          g;
-    Float          eta;
-    BSSRDFTable *tbl;
-} BSSRDFCacheEntry;
-
-static SysSpinlock      g_bssrdf_cache_lock = {0};
-static atomic_int       g_bssrdf_cache_count = 0;
-static BSSRDFCacheEntry g_bssrdf_cache[BSSRDF_CACHE_MAX];
+static SysSpinlock       g_bssrdf_cache_lock = {0};
+static _Atomic(BSSRDFCacheNode *) g_bssrdf_cache_head = nullptr;
 
 const BSSRDFTable *pbrt_bssrdf_table_get(Float g, Float eta) {
-    /* Lock-free fast read check over published entries */
-    i32 count = atomic_load_explicit(&g_bssrdf_cache_count, memory_order_acquire);
-    for (i32 i = 0; i < count; ++i) {
-        if (cf_fabs(g_bssrdf_cache[i].g - g) < PBRT_F(1e-5) &&
-            cf_fabs(g_bssrdf_cache[i].eta - eta) < PBRT_F(1e-5)) {
-            return g_bssrdf_cache[i].tbl;
-        }
+    /* Lock-free fast read over published singly-linked list (exact key match). */
+    for (BSSRDFCacheNode *n = atomic_load_explicit(&g_bssrdf_cache_head, memory_order_acquire);
+         n != nullptr; n = n->next) {
+        if (n->g == g && n->eta == eta)
+            return &n->tbl;
     }
+
+    /* Compute table outside the spinlock to avoid cross-thread contention. */
+    BSSRDFCacheNode *node = (BSSRDFCacheNode *)sys_alloc(sizeof(BSSRDFCacheNode));
+    if (!node)
+        return nullptr;
+    node->g = g;
+    node->eta = eta;
+    node->next = nullptr;
+    pbrt_compute_beam_diffusion_bssrdf(g, eta, &node->tbl);
 
     sys_spin_lock(&g_bssrdf_cache_lock);
-    count = atomic_load_explicit(&g_bssrdf_cache_count, memory_order_relaxed);
-    for (i32 i = 0; i < count; ++i) {
-        if (cf_fabs(g_bssrdf_cache[i].g - g) < PBRT_F(1e-5) &&
-            cf_fabs(g_bssrdf_cache[i].eta - eta) < PBRT_F(1e-5)) {
-            const BSSRDFTable *found = g_bssrdf_cache[i].tbl;
+    BSSRDFCacheNode *head = atomic_load_explicit(&g_bssrdf_cache_head, memory_order_relaxed);
+    for (BSSRDFCacheNode *n = head; n != nullptr; n = n->next) {
+        if (n->g == g && n->eta == eta) {
             sys_spin_unlock(&g_bssrdf_cache_lock);
-            return found;
+            sys_free(node);
+            return &n->tbl;
         }
     }
-
-    BSSRDFTable *tbl = (BSSRDFTable *)sys_alloc(sizeof(BSSRDFTable));
-    pbrt_compute_beam_diffusion_bssrdf(g, eta, tbl);
-    if (count < BSSRDF_CACHE_MAX) {
-        g_bssrdf_cache[count].g = g;
-        g_bssrdf_cache[count].eta = eta;
-        g_bssrdf_cache[count].tbl = tbl;
-        atomic_store_explicit(&g_bssrdf_cache_count, count + 1, memory_order_release);
-    }
+    node->next = head;
+    atomic_store_explicit(&g_bssrdf_cache_head, node, memory_order_release);
     sys_spin_unlock(&g_bssrdf_cache_lock);
-    return tbl;
+    return &node->tbl;
 }
 
 Float pbrt_bssrdf_eval_rho_eff(const BSSRDFTable *tbl, Float rho) {

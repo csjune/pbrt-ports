@@ -4143,11 +4143,20 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
         using ElemT = typename std::decay_t<decltype(vec)>::value_type;
         size_t bytes = vec.size() * sizeof(ElemT);
         if (bytes >= (2u << 20)) {
-            uintptr_t start = reinterpret_cast<uintptr_t>(vec.data()) & ~uintptr_t(4095);
-            uintptr_t end = reinterpret_cast<uintptr_t>(vec.data()) + bytes;
 #if defined(CPP_ZERO_CRT)
+            const uintptr_t pageMask = static_cast<uintptr_t>(sys_page_size()) - 1;
+            uintptr_t start = reinterpret_cast<uintptr_t>(vec.data()) & ~pageMask;
+            uintptr_t end = reinterpret_cast<uintptr_t>(vec.data()) + bytes;
             (void)sys_madvise(reinterpret_cast<void *>(start), end - start, MADV_HUGEPAGE);
 #else
+            static const uintptr_t pageMask = []() {
+                long ps = ::sysconf(_SC_PAGESIZE);
+                return (ps > 0 && (ps & (ps - 1)) == 0)
+                           ? static_cast<uintptr_t>(ps) - 1
+                           : uintptr_t(4095);
+            }();
+            uintptr_t start = reinterpret_cast<uintptr_t>(vec.data()) & ~pageMask;
+            uintptr_t end = reinterpret_cast<uintptr_t>(vec.data()) + bytes;
             (void)::madvise(reinterpret_cast<void *>(start), end - start, MADV_HUGEPAGE);
 #endif
         }

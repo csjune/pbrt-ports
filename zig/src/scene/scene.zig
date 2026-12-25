@@ -2135,7 +2135,10 @@ fn cbAccelerator(user: ?*anyopaque, name: []const u8, params: *const ParamList, 
 fn cbCamera(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
     const b = getBuilder(user);
     const wfc = [2]Transform{ b.gs.ctm[0].invert(), b.gs.ctm[1].invert() };
-    b.saveCoordSys("camera", wfc) catch {};
+    b.saveCoordSys("camera", wfc) catch |err| {
+        b.setError(loc, "out of memory saving camera coordinate system ({s})", .{@errorName(err)});
+        return;
+    };
 
     b.camera_name = b.arenaDup(if (name.len > 0) name else "perspective") catch return;
     b.camera_cs = b.gs.color_space;
@@ -2150,12 +2153,13 @@ fn cbCamera(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: 
 }
 
 fn cbWorldBegin(user: ?*anyopaque, loc: FileLoc) void {
-    _ = loc;
     const b = getBuilder(user);
     b.computeRenderXform();
     b.gs.ctm = .{ Transform.identity(), Transform.identity() };
     b.gs.active_xform_bits = 3;
-    b.saveCoordSys("world", b.gs.ctm) catch {};
+    b.saveCoordSys("world", b.gs.ctm) catch |err| {
+        b.setError(loc, "out of memory saving world coordinate system ({s})", .{@errorName(err)});
+    };
 }
 
 fn cbIdentity(user: ?*anyopaque, loc: FileLoc) void {
@@ -2207,9 +2211,10 @@ fn cbConcatTransform(user: ?*anyopaque, m16: *const [16]Float, loc: FileLoc) voi
 }
 
 fn cbCoordinateSystem(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
-    _ = loc;
     const b = getBuilder(user);
-    b.saveCoordSys(name, b.gs.ctm) catch {};
+    b.saveCoordSys(name, b.gs.ctm) catch |err| {
+        b.setError(loc, "out of memory saving coordinate system \"{s}\" ({s})", .{ name, @errorName(err) });
+    };
 }
 
 fn cbCoordSysTransform(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
@@ -2240,8 +2245,10 @@ fn cbActiveTransform(user: ?*anyopaque, mode: ActiveTransform, loc: FileLoc) voi
 }
 
 fn cbAttributeBegin(user: ?*anyopaque, loc: FileLoc) void {
-    _ = loc;
-    getBuilder(user).pushState('a') catch {};
+    const b = getBuilder(user);
+    b.pushState('a') catch |err| {
+        b.setError(loc, "out of memory in AttributeBegin ({s})", .{@errorName(err)});
+    };
 }
 
 fn cbAttributeEnd(user: ?*anyopaque, loc: FileLoc) void {
@@ -2249,8 +2256,10 @@ fn cbAttributeEnd(user: ?*anyopaque, loc: FileLoc) void {
 }
 
 fn cbTransformBegin(user: ?*anyopaque, loc: FileLoc) void {
-    _ = loc;
-    getBuilder(user).pushState('t') catch {};
+    const b = getBuilder(user);
+    b.pushState('t') catch |err| {
+        b.setError(loc, "out of memory in TransformBegin ({s})", .{@errorName(err)});
+    };
 }
 
 fn cbTransformEnd(user: ?*anyopaque, loc: FileLoc) void {
@@ -2280,7 +2289,9 @@ fn cbAttribute(user: ?*anyopaque, target_name: []const u8, params: *const ParamL
         b.warn(loc, "unknown Attribute target \"{s}\"", .{target_name});
         return;
     };
-    appendAttrParams(b.arenaAlloc(), dst, params) catch {};
+    appendAttrParams(b.arenaAlloc(), dst, params) catch |err| {
+        b.setError(loc, "out of memory appending Attribute parameters ({s})", .{@errorName(err)});
+    };
 }
 
 fn cbTexture(
@@ -2334,7 +2345,9 @@ fn cbTexture(
         .loc = b.internLoc(loc),
         .mm_cache_id = mm_id,
         .ptex_cache_id = ptex_id,
-    }) catch {};
+    }) catch |err| {
+        b.setError(loc, "out of memory registering texture \"{s}\" ({s})", .{ name, @errorName(err) });
+    };
 }
 
 fn cbMaterial(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
@@ -2347,7 +2360,9 @@ fn cbMaterial(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc
 fn cbMakeNamedMaterial(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
     const b = getBuilder(user);
     if (name.len == 0) return;
-    _ = b.addPendingMaterial(name, "", params, loc) catch {};
+    _ = b.addPendingMaterial(name, "", params, loc) catch |err| {
+        b.setError(loc, "out of memory registering material \"{s}\" ({s})", .{ name, @errorName(err) });
+    };
 }
 
 fn cbNamedMaterial(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
@@ -2391,7 +2406,9 @@ fn cbMakeNamedMedium(user: ?*anyopaque, name: []const u8, params: *const ParamLi
         .loc = b.internLoc(loc),
         .nvdb_dens_id = dens_id,
         .nvdb_temp_id = temp_id,
-    }) catch {};
+    }) catch |err| {
+        b.setError(loc, "out of memory registering medium \"{s}\" ({s})", .{ name, @errorName(err) });
+    };
 }
 
 fn cbMediumInterface(user: ?*anyopaque, inside: []const u8, outside: []const u8, loc: FileLoc) void {
@@ -2424,7 +2441,9 @@ fn cbLightSource(user: ?*anyopaque, name: []const u8, params: *const ParamList, 
         .outside_med = b.gs.current_outside_med,
         .loc = b.internLoc(loc),
         .raw_img_id = raw_img_id,
-    }) catch {};
+    }) catch |err| {
+        b.setError(loc, "out of memory registering light \"{s}\" ({s})", .{ name, @errorName(err) });
+    };
 }
 
 fn cbAreaLightSource(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
@@ -2596,16 +2615,23 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
                 AnimatedTransform.make(b.renderFromObj(0), b.gs.xform_start_time, b.renderFromObj(1), b.gs.xform_end_time)
             else
                 AnimatedTransform{};
-            b.pushAnonProtoInstance(sh, is_anim_world, world_xf, axf) catch {};
+            b.pushAnonProtoInstance(sh, is_anim_world, world_xf, axf) catch |err| {
+                b.setError(loc, "out of memory pushing shape instance ({s})", .{@errorName(err)});
+            };
         } else {
-            b.pushPendingShape(sh) catch {};
+            b.pushPendingShape(sh) catch |err| {
+                b.setError(loc, "out of memory pushing shape ({s})", .{@errorName(err)});
+            };
         }
     }
 }
 
 fn cbObjectBegin(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
     const b = getBuilder(user);
-    b.pushState('o') catch {};
+    b.pushState('o') catch |err| {
+        b.setError(loc, "out of memory in ObjectBegin ({s})", .{@errorName(err)});
+        return;
+    };
     if (b.active_proto >= 0) {
         b.warn(loc, "nested ObjectBegin \"{s}\" ignored", .{name});
         return;
@@ -2614,7 +2640,10 @@ fn cbObjectBegin(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
     const dup_name = b.arenaDup(name) catch return;
     const pid: i32 = @intCast(b.protos.items.len);
     b.protos.append(b.allocator, .{ .name = dup_name }) catch return;
-    b.proto_map.put(b.allocator, dup_name, pid) catch {};
+    b.proto_map.put(b.allocator, dup_name, pid) catch |err| {
+        b.setError(loc, "out of memory registering object \"{s}\" ({s})", .{ name, @errorName(err) });
+        return;
+    };
     b.active_proto = pid;
 }
 
@@ -2645,7 +2674,9 @@ fn cbObjectInstance(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
         .render_from_obj = b.renderFromObj(0),
         .anim_render_from_obj = axf,
         .is_animated = is_anim,
-    }) catch {};
+    }) catch |err| {
+        b.setError(loc, "out of memory appending ObjectInstance \"{s}\" ({s})", .{ name, @errorName(err) });
+    };
 }
 
 fn cbImport(user: ?*anyopaque, raw_filename: []const u8, resolved_path: []const u8, loc: FileLoc) void {

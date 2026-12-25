@@ -163,18 +163,18 @@ PBRT_INLINE f32x4 c_fast_log4f(f32x4 x) {
     f32x4 ln2_hi = { 0.693145751953125f, 0.693145751953125f, 0.693145751953125f, 0.693145751953125f };
     f32x4 ln2_lo = { 1.428606765330187e-6f, 1.428606765330187e-6f, 1.428606765330187e-6f, 1.428606765330187e-6f };
     f32x4 res    = __builtin_elementwise_fma(ef, ln2_hi, __builtin_elementwise_fma(ef, ln2_lo, (2.0f * t) * p));
-    res = (x == 0.0f)     ? (f32x4){ -PBRT_INF, -PBRT_INF, -PBRT_INF, -PBRT_INF } : res;
-    res = (x == PBRT_INF) ? (f32x4){  PBRT_INF,  PBRT_INF,  PBRT_INF,  PBRT_INF } : res;
+    res = (x == 0.0f)              ? (f32x4){ -__builtin_inff(), -__builtin_inff(), -__builtin_inff(), -__builtin_inff() } : res;
+    res = (x == __builtin_inff())  ? (f32x4){  __builtin_inff(),  __builtin_inff(),  __builtin_inff(),  __builtin_inff() } : res;
     i32x4 bad = (x < 0.0f) | (x != x);
-    res = bad             ? (f32x4){  PBRT_NAN,  PBRT_NAN,  PBRT_NAN,  PBRT_NAN } : res;
+    res = bad                      ? (f32x4){  __builtin_nanf(""),  __builtin_nanf(""),  __builtin_nanf(""),  __builtin_nanf("") } : res;
     return res;
 }
 
 PBRT_INLINE f32 c_fast_logf(f32 x) {
     if (PBRT_UNLIKELY(!(x > 0.0f) || c_isinff(x))) {
-        if (x == 0.0f) return -PBRT_INF;
-        if (x > 0.0f)  return PBRT_INF;
-        return PBRT_NAN;
+        if (x == 0.0f) return -__builtin_inff();
+        if (x > 0.0f)  return __builtin_inff();
+        return __builtin_nanf("");
     }
     u32 u = f32_to_u32(x);
     i32 e = (i32)((u >> 23) & 0xFFu) - 127;
@@ -200,6 +200,11 @@ PBRT_INLINE f32 c_fast_log2f(f32 x) {
 // Correctly-rounded (~0.5 ULP) inline sincos. For |x| <= 2*pi, use the
 // Arm optimized-routines (MIT) polynomial matching glibc sincosf bit-for-bit.
 PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) {
+    if (PBRT_UNLIKELY(x == 0.0f)) {
+        *s = x;
+        *c = 1.0f;
+        return;
+    }
     f32 ax = c_fabsf(x);
     if (PBRT_UNLIKELY(!(ax <= 100000.0f))) {
         c_sincosf(x, s, c);
@@ -255,6 +260,7 @@ PBRT_INLINE f32 c_fast_sinf(f32 x) { f32 s, c; c_fast_sincosf(x, &s, &c); return
 PBRT_INLINE f32 c_fast_cosf(f32 x) { f32 s, c; c_fast_sincosf(x, &s, &c); return c; }
 
 // Precision-generic inline math wrappers (dispatch to c_* in FP64, c_*f in FP32)
+#ifndef __cplusplus
 #ifdef PBRT_FLOAT_AS_DOUBLE
 PBRT_INLINE Float cf_fabs(Float x)             { return c_fabs(x); }
 PBRT_INLINE Float cf_sqrt(Float x)             { return c_sqrt(x); }
@@ -348,5 +354,6 @@ PBRT_INLINE void  cf_fast_sincos(Float x, Float *s, Float *c) { c_fast_sincosf(x
 PBRT_INLINE Float cf_fast_sin(Float x)         { return c_fast_sinf(x); }
 PBRT_INLINE Float cf_fast_cos(Float x)         { return c_fast_cosf(x); }
 #endif
+#endif // !__cplusplus
 
 CPP_EXTERN_C_END

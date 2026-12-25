@@ -236,6 +236,42 @@ static void test_sys_fmt_and_parse(void) {
     EXPECT_TRUE(c_streq(buf, "-1.23e+01 "));
     c_snprintf(buf, sizeof(buf), "%g %g %g %g", PBRT_NAN_D, PBRT_INF_D, -PBRT_INF_D, -0.0);
     EXPECT_TRUE(c_streq(buf, "nan inf -inf -0"));
+
+    // ISS-76: fast_sincosf(-0.0f) preserves -0.0f sign bit
+    {
+        f32 sn = 1.0f, cs = 0.0f;
+        c_fast_sincosf(-0.0f, &sn, &cs);
+        EXPECT_EQ_I64((i64)f32_to_u32(sn), (i64)0x80000000u);
+        EXPECT_EQ_I64((i64)f32_to_u32(cs), (i64)0x3f800000u);
+    }
+
+    // ISS-77: dynamic page size is a valid power of two >= 4096
+    {
+        usize ps = sys_page_size();
+        EXPECT_TRUE(ps >= 4096u && (ps & (ps - 1u)) == 0);
+    }
+
+    // ISS-78: case-insensitive INFINITY and single-rounded c_strtof (no f64->f32 double rounding)
+    {
+        const char *e1 = nullptr;
+        f64 inf_u = c_strtod("INFINITY", &e1);
+        EXPECT_TRUE(c_isinf(inf_u) && inf_u > 0.0 && e1 && *e1 == '\0');
+        f64 inf_m = c_strtod("-Infinity", &e1);
+        EXPECT_TRUE(c_isinf(inf_m) && inf_m < 0.0 && e1 && *e1 == '\0');
+        // Exact midpoint between 0x3f800001 and 0x3f800002 is 1.000000178813934326171875;
+        // 1.000000178813934326171874 is strictly below midpoint so nearest f32 is 0x3f800001,
+        // whereas naive (f32)strtod double-rounds up to 0x3f800002.
+        f32 f_below = c_strtof("1.000000178813934326171874", &e1);
+        EXPECT_EQ_I64((i64)f32_to_u32(f_below), (i64)0x3f800001u);
+        f32 f_tie = c_strtof("1.000000178813934326171875", &e1);
+        EXPECT_EQ_I64((i64)f32_to_u32(f_tie), (i64)0x3f800002u);
+        f32 f_above = c_strtof("1.000000178813934326171876", &e1);
+        EXPECT_EQ_I64((i64)f32_to_u32(f_above), (i64)0x3f800002u);
+        f32 f_even_tie = c_strtof("1.000000059604644775390625", &e1);
+        EXPECT_EQ_I64((i64)f32_to_u32(f_even_tie), (i64)0x3f800000u);
+        f32 f_even_up = c_strtof("1.000000059604644775390625000000000001", &e1);
+        EXPECT_EQ_I64((i64)f32_to_u32(f_even_up), (i64)0x3f800001u);
+    }
 }
 
 typedef struct {

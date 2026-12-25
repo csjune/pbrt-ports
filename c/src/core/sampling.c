@@ -115,7 +115,7 @@ PBRT_INLINE i32 last_le_window(const f32 *v, i32 n, f32 x, usize lo, usize hi) {
     /* Clang vector comparisons produce -1 for each true lane. */
     i32 count = -__builtin_reduce_add((a <= x) + (b <= x));
 #endif
-    return i32_max((i32)lo, (i32)start + count - 1);
+    return i32_clamp((i32)start + count - 1, (i32)lo, (i32)hi);
 }
 #endif
 

@@ -1125,7 +1125,8 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         // Linux MADV_HUGEPAGE = 14 on x86-64/ARM64; reduces dTLB misses on multi-GB MBVH8 arrays.
         if (ptr == null || bytes < (2u << 20) || !OperatingSystem.IsLinux())
             return;
-        nuint start = (nuint)ptr & ~(nuint)4095;
+        nuint pageSize = (nuint)Math.Max(Environment.SystemPageSize, 4096);
+        nuint start = (nuint)ptr & ~(pageSize - 1);
         nuint end = (nuint)ptr + bytes;
         try { _ = LinuxMadvise((void*)start, end - start, 14); } catch { }
     }

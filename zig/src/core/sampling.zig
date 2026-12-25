@@ -347,7 +347,7 @@ inline fn lastLeWindow(v: []const Float, x: Float, lo_in: usize, hi: usize) usiz
     const m1: u8 = @bitCast(b <= vx);
     const count: usize = @popCount(@as(u16, m0) | (@as(u16, m1) << 8));
     if (count == 0) return lo;
-    return @max(lo, start + count - 1);
+    return @min(hi, @max(lo, start + count - 1));
 }
 
 pub inline fn sortedInterval(nodes: []const Float, x: Float) usize {

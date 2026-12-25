@@ -3,11 +3,8 @@
 
 #include "types.h"
 
-#if defined(__APPLE__)
-#define SYS_PAGE_SIZE 16384u
-#else
-#define SYS_PAGE_SIZE 4096u
-#endif
+usize sys_page_size(void);
+#define SYS_PAGE_SIZE (sys_page_size())
 
 typedef bool (*SysDirEntryFn)(const char *name, bool is_dir, void *ctx);
 

@@ -180,50 +180,48 @@ pub fn computeBeamDiffusionBssrdf(g: Float, eta: Float, tbl: *BSSRDFTable) void 
     }
 }
 
-const bssrdf_cache_max: usize = 64;
-
-const BSSRDFCacheEntry = struct {
-    g: Float = 0.0,
-    eta: Float = 1.0,
-    tbl: ?*BSSRDFTable = null,
+const BSSRDFCacheNode = struct {
+    g: Float,
+    eta: Float,
+    tbl: BSSRDFTable,
+    next: ?*BSSRDFCacheNode,
 };
 
 var g_bssrdf_cache_lock: thread.SpinLock = .{};
-var g_bssrdf_cache_count: std.atomic.Value(usize) = .init(0);
-var g_bssrdf_cache: [bssrdf_cache_max]BSSRDFCacheEntry = @splat(.{});
+var g_bssrdf_cache_head: std.atomic.Value(?*BSSRDFCacheNode) = .init(null);
 
-/// Thread-safe global 100x64 BSSRDFTable cache pool keyed by (g, eta).
+/// Thread-safe unbounded global 100x64 BSSRDFTable cache keyed by exact (g, eta).
+/// Computes outside the spinlock and publishes via release/acquire linked list.
 pub fn getBssrdfTable(g: Float, eta: Float) *const BSSRDFTable {
-    // Lock-free fast read check over published entries
-    var count = g_bssrdf_cache_count.load(.acquire);
-    for (0..count) |idx| {
-        if (m.cfFabs(g_bssrdf_cache[idx].g - g) < 1e-5 and
-            m.cfFabs(g_bssrdf_cache[idx].eta - eta) < 1e-5)
-        {
-            return g_bssrdf_cache[idx].tbl.?;
+    // Lock-free fast read over published nodes
+    var cur = g_bssrdf_cache_head.load(.acquire);
+    while (cur) |node| : (cur = node.next) {
+        if (node.g == g and node.eta == eta) {
+            return &node.tbl;
         }
     }
+
+    // Compute table outside spinlock; page_allocator keeps process-lifetime cache out of test leak reports.
+    const node = std.heap.page_allocator.create(BSSRDFCacheNode) catch @panic("OOM allocating BSSRDFTable");
+    node.g = g;
+    node.eta = eta;
+    node.next = null;
+    computeBeamDiffusionBssrdf(g, eta, &node.tbl);
 
     g_bssrdf_cache_lock.lock();
-    defer g_bssrdf_cache_lock.unlock();
-
-    count = g_bssrdf_cache_count.load(.monotonic);
-    for (0..count) |idx| {
-        if (m.cfFabs(g_bssrdf_cache[idx].g - g) < 1e-5 and
-            m.cfFabs(g_bssrdf_cache[idx].eta - eta) < 1e-5)
-        {
-            return g_bssrdf_cache[idx].tbl.?;
+    const head = g_bssrdf_cache_head.load(.monotonic);
+    var scan = head;
+    while (scan) |existing| : (scan = existing.next) {
+        if (existing.g == g and existing.eta == eta) {
+            g_bssrdf_cache_lock.unlock();
+            std.heap.page_allocator.destroy(node);
+            return &existing.tbl;
         }
     }
-
-    // Use page_allocator for process-lifetime cached tables so std.testing.allocator doesn't report leaks.
-    const tbl = std.heap.page_allocator.create(BSSRDFTable) catch @panic("OOM allocating BSSRDFTable");
-    computeBeamDiffusionBssrdf(g, eta, tbl);
-    if (count < bssrdf_cache_max) {
-        g_bssrdf_cache[count] = .{ .g = g, .eta = eta, .tbl = tbl };
-        g_bssrdf_cache_count.store(count + 1, .release);
-    }
-    return tbl;
+    node.next = head;
+    g_bssrdf_cache_head.store(node, .release);
+    g_bssrdf_cache_lock.unlock();
+    return &node.tbl;
 }
 
 pub fn evalRhoEff(tbl: *const BSSRDFTable, rho: Float) Float {

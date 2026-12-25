@@ -192,6 +192,11 @@ PBRT_INLINE f32 c_fast_log2f(f32 x) {
 // Correctly-rounded (~0.5 ULP) inline sincos. For |x| <= 2*pi, use the
 // Arm optimized-routines (MIT) polynomial matching glibc sincosf bit-for-bit.
 PBRT_INLINE void c_fast_sincosf(f32 x, f32 *s, f32 *c) {
+    if (PBRT_UNLIKELY(x == 0.0f)) {
+        *s = x;
+        *c = 1.0f;
+        return;
+    }
     f32 ax = c_fabsf(x);
     if (PBRT_UNLIKELY(!(ax <= 100000.0f))) {
         c_sincosf(x, s, c);

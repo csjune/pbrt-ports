@@ -52,7 +52,7 @@ i32 sys_num_cpus(void) {
 }
 
 bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_size) {
-    constexpr usize PAGE = SYS_PAGE_SIZE;
+    const usize PAGE = sys_page_size();
     if (stack_size < 256u * 1024u)
         stack_size = 8u * 1024u * 1024u; // 8 MiB default (plenty for deep recursion)
     stack_size = (stack_size + PAGE - 1u) & ~(PAGE - 1u);

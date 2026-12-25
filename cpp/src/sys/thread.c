@@ -260,7 +260,7 @@ bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_s
     t->handle = nullptr;
     t->tid = 0;
     reap_detached_threads();
-    constexpr usize PAGE = SYS_PAGE_SIZE;
+    const usize PAGE = sys_page_size();
     if (stack_size < 256u * 1024u)
         stack_size = 8u * 1024u * 1024u;
     stack_size = (stack_size + PAGE - 1u) & ~(PAGE - 1u);

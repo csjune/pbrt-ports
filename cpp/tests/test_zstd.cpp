@@ -29,6 +29,9 @@
 #include <unordered_set>
 #include <vector>
 #include "sys/mem.h"
+#include "sys/math.h"
+#include "sys/syscall.h"
+#include "sys/io_fmt.h"
 
 struct GlobalCtorProbe {
     int magic;
@@ -575,6 +578,39 @@ TEST(ZstdRuntime, Iss73CallOnceThreadIdDetachFutureWaitFor) {
     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     EXPECT_GE(elapsed_ms, 15);
+
+    // ISS-76: fast_sincosf(-0.0f) sign preservation
+    {
+        float sn = 1.0f, cs = 0.0f;
+        c_fast_sincosf(-0.0f, &sn, &cs);
+        EXPECT_EQ(__builtin_bit_cast(uint32_t, sn), 0x80000000u);
+        EXPECT_EQ(__builtin_bit_cast(uint32_t, cs), 0x3f800000u);
+    }
+
+    // ISS-77: dynamic page size is power of two >= 4096
+    {
+        size_t ps = sys_page_size();
+        EXPECT_TRUE(ps >= 4096u && (ps & (ps - 1u)) == 0);
+    }
+
+    // ISS-78: INFINITY case-insensitivity & single-rounded c_strtof
+    {
+        const char *end = nullptr;
+        double inf_u = c_strtod("INFINITY", &end);
+        EXPECT_TRUE(c_isinf(inf_u) && inf_u > 0.0 && end && *end == '\0');
+        double inf_m = c_strtod("-Infinity", &end);
+        EXPECT_TRUE(c_isinf(inf_m) && inf_m < 0.0 && end && *end == '\0');
+        float f_below = c_strtof("1.000000178813934326171874", &end);
+        EXPECT_EQ(__builtin_bit_cast(uint32_t, f_below), 0x3f800001u);
+        float f_tie = c_strtof("1.000000178813934326171875", &end);
+        EXPECT_EQ(__builtin_bit_cast(uint32_t, f_tie), 0x3f800002u);
+        float f_above = c_strtof("1.000000178813934326171876", &end);
+        EXPECT_EQ(__builtin_bit_cast(uint32_t, f_above), 0x3f800002u);
+        float f_even_tie = c_strtof("1.000000059604644775390625", &end);
+        EXPECT_EQ(__builtin_bit_cast(uint32_t, f_even_tie), 0x3f800000u);
+        float f_even_up = c_strtof("1.000000059604644775390625000000000001", &end);
+        EXPECT_EQ(__builtin_bit_cast(uint32_t, f_even_up), 0x3f800001u);
+    }
 }
 
 int main(int argc, char **argv) {

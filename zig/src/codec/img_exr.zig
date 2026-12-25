@@ -2678,7 +2678,7 @@ pub fn writeMemChromaticities(
     wrF32(&f32_b, 1.0);
     try ebPushAttr(&ob, allocator, "screenWindowWidth", "float", &f32_b);
 
-    if (img.colorspace != .srgb) {
+    if (xy != null or img.colorspace != .srgb) {
         const chr = if (xy) |ptr| ptr.* else exrGetCsChromaticities(img.colorspace);
         var chr_b: [32]u8 = undefined;
         for (0..8) |k| wrF32(chr_b[k * 4 ..][0..4], chr[k]);
@@ -2838,4 +2838,15 @@ test "EXR float and half ZIP round-trip with metadata and chromaticities" {
         const exp_h = stypes.halfToF32(stypes.f32ToHalf(expected));
         try t.expectEqual(exp_h, actual);
     }
+
+    // ISS-76: explicit custom xy chromaticities must be written even when img.colorspace == .srgb
+    var srgb_img = src_img;
+    srgb_img.colorspace = .srgb;
+    const custom_xy = [8]f32{ 0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.3127, 0.329 };
+    const exr_custom = try writeMemChromaticities(alloc, &srgb_img, false, &custom_xy);
+    defer alloc.free(exr_custom);
+    try t.expect(std.mem.indexOf(u8, exr_custom, "chromaticities") != null);
+    var dec_custom = try readMem(alloc, exr_custom);
+    defer dec_custom.deinit(alloc);
+    try t.expectEqual(ctypes.ImgColorSpace.dci_p3, dec_custom.colorspace);
 }

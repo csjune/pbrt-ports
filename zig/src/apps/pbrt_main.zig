@@ -81,7 +81,7 @@ fn printUsage(msg: ?[]const u8) void {
     );
 }
 
-fn parseCsvFloats(s: []const u8, out: []f32) bool {
+fn parseCsvFloats(s: []const u8, out: []Float) bool {
     var it = std.mem.splitScalar(u8, s, ',');
     var idx: usize = 0;
     while (it.next()) |part| {
@@ -169,12 +169,12 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         } else if (matchFlag(arg, "cropwindow", &eq)) {
             const val = consumeValue(args, &arg_i, eq, "cropwindow") orelse return 1;
-            var c: [4]f32 = undefined;
+            var c: [4]Float = undefined;
             if (!parseCsvFloats(val, &c)) {
                 printUsage("invalid --cropwindow (expected x0,x1,y0,y1)");
                 return 1;
             }
-            opts.crop_window = Bounds2.init(Vec2.init(@floatCast(c[0]), @floatCast(c[2])), Vec2.init(@floatCast(c[1]), @floatCast(c[3])));
+            opts.crop_window = Bounds2.init(Vec2.init(c[0], c[2]), Vec2.init(c[1], c[3]));
         } else if (matchFlag(arg, "pixelbounds", &eq)) {
             const val = consumeValue(args, &arg_i, eq, "pixelbounds") orelse return 1;
             var pb: [4]i32 = undefined;

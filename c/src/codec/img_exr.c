@@ -2401,7 +2401,7 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
     f32 sww = 1.0f;
     eb_push_attr(&ob, "screenWindowWidth", "float", &sww, 4);
 
-    if (img->colorspace != CIMG_CS_SRGB) {
+    if (xy || img->colorspace != CIMG_CS_SRGB) {
         f32 chr[8];
         if (!xy) exr_get_cs_chromaticities(img->colorspace, chr);
         eb_push_attr(&ob, "chromaticities", "chromaticities", xy ? xy : chr, 32);

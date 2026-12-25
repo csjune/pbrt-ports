@@ -16,7 +16,7 @@ pub fn adviseHugePages(slice: anytype) void {
     if (comptime builtin.os.tag != .linux) return;
     const bytes = std.mem.sliceAsBytes(slice);
     if (bytes.len < (2 << 20)) return;
-    const page_size: usize = 4096;
+    const page_size: usize = std.heap.pageSize();
     const start = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page_size);
     const end = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page_size);
     if (end <= start) return;

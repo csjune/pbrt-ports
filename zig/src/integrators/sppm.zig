@@ -1302,7 +1302,9 @@ pub fn integrateSppm(
                 (if (o.len > 0) o else scene.outputFilename())
             else
                 scene.outputFilename();
-            scene.film.writeFloatRgb(alloc, out_path, 1.0) catch {};
+            scene.film.writeFloatRgb(alloc, out_path, 1.0) catch |err| {
+                std.debug.print("Warning: failed to write intermediate SPPM image '{s}': {s}\n", .{ out_path, @errorName(err) });
+            };
         }
     }
 

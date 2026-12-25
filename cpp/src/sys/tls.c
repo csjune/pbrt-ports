@@ -32,8 +32,9 @@ enum : u64 {
     AT_NULL  = 0,
     AT_PHDR  = 3,
     AT_PHENT = 4,
-    AT_PHNUM = 5,
-    AT_BASE  = 7,
+    AT_PHNUM  = 5,
+    AT_PAGESZ = 6,
+    AT_BASE   = 7,
     PT_PHDR  = 6,
     PT_TLS   = 7,
     SYS_ARCH_PRCTL = 158,
@@ -57,9 +58,10 @@ static usize align_up(usize v, usize a) {
 static void parse_pt_tls(const Elf64Auxv *auxv) {
     u64 phdr_addr = 0, phent = 0, phnum = 0;
     for (const Elf64Auxv *a = auxv; a && a->a_type != AT_NULL; ++a) {
-        if (a->a_type == AT_PHDR)  phdr_addr = a->a_val;
-        if (a->a_type == AT_PHENT) phent     = a->a_val;
-        if (a->a_type == AT_PHNUM) phnum     = a->a_val;
+        if (a->a_type == AT_PHDR)   phdr_addr = a->a_val;
+        if (a->a_type == AT_PHENT)  phent     = a->a_val;
+        if (a->a_type == AT_PHNUM)  phnum     = a->a_val;
+        if (a->a_type == AT_PAGESZ) sys_set_page_size((usize)a->a_val);
     }
     if (!phdr_addr || !phent || !phnum)
         return;

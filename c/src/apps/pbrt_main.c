@@ -51,13 +51,13 @@ static void pbrt_usage(const char *msg) {
         "  --upgrade                     Upgrade a pbrt-v3 scene to pbrt-v4 format.\n");
 }
 
-static bool parse_csv_floats(const char *s, f32 *out, i32 expected) {
+static bool parse_csv_floats(const char *s, Float *out, i32 expected) {
     const char *p = s;
     for (i32 i = 0; i < expected; ++i) {
         const char *end = nullptr;
         f64 v = c_strtod(p, &end);
         if (!end || end == p) return false;
-        out[i] = (f32)v;
+        out[i] = (Float)v;
         p = end;
         if (i + 1 < expected) {
             if (*p != ',') return false;
@@ -203,7 +203,7 @@ int c_main(int argc, char **argv) {
             return 0;
         } else if (match_flag(arg, "cropwindow", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "cropwindow", &val)) return 1;
-            f32 c[4];
+            Float c[4];
             if (!parse_csv_floats(val, c, 4)) {
                 pbrt_usage("invalid --cropwindow (expected x0,x1,y0,y1)");
                 return 1;
@@ -258,8 +258,8 @@ int c_main(int argc, char **argv) {
         } else if (match_flag(arg, "displacement-edge-scale", &eq)) {
             if (!consume_value(argc, argv, &i, eq, "displacement-edge-scale", &val)) return 1;
             const char *end = nullptr;
-            opts.displacement_edge_scale = (f32)c_strtod(val, &end);
-            if (!end || *end != '\0' || opts.displacement_edge_scale <= 0.0f) {
+            opts.displacement_edge_scale = (Float)c_strtod(val, &end);
+            if (!end || *end != '\0' || opts.displacement_edge_scale <= PBRT_F(0.0)) {
                 pbrt_usage("invalid --displacement-edge-scale value");
                 return 1;
             }

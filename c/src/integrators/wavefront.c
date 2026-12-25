@@ -320,6 +320,10 @@ typedef struct PbrtTileWavefrontState {
 
     i64                      total_rays;
     i64                      samples_completed;
+
+    CNanoVdbAccessor         nvdb_acc_d;
+    CNanoVdbAccessor         nvdb_acc_t;
+    PbrtBlackbodyCache       bb_cache;
 } PbrtTileWavefrontState;
 
 typedef struct WfRenderCtx {
@@ -1214,62 +1218,111 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
             PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(ray.o, t_hit, s_idx, depth),
                                         wf_hash_dir_seed(ray.d, st->pixels.p_pixel[pidx]));
             Float u_dist = pbrt_rng_float(&rng);
-            Float u_mode = pbrt_rng_float(&rng);
 
-            WfMediumSampleCbCtx cb = {
-                .beta      = beta,
-                .r_u       = r_u,
-                .r_l       = r_l,
-                .L         = spec_zero(),
-                .rng       = &rng,
-                .u_mode    = u_mode,
-                .depth     = depth,
-                .max_depth = ctx->max_depth,
-                .scatter_p = z3,
-                .scatter_g = PBRT_F(0.0),
-                .scattered = false,
-            };
-
-            SampledSpectrum T_rem = pbrt_sample_t_maj(med, ray, t_hit, u_dist, &rng, &swl,
-                                                      wf_medium_sample_cb, &cb);
-
-            if (spec_is_finite_and_nonzero(cb.L))
-                st->pixels.L[pidx] = st->pixels.L[pidx] + cb.L;
-
-            if (cb.scattered) {
-                /* Enqueue HG medium scatter if path still below max_depth */
-                if (depth < ctx->max_depth &&
-                    spec_is_finite_and_nonzero(cb.beta) &&
-                    spec_is_finite_and_nonzero(cb.r_u) &&
-                    PBRT_LIKELY(scq->count < st->cap)) {
-                    i32 si_idx = scq->count++;
-                    scq->p[si_idx]         = cb.scatter_p;
-                    scq->wo[si_idx]        = v3_neg(v3_norm(ray.d));
-                    scq->time[si_idx]      = ray.time;
-                    scq->g[si_idx]         = cb.scatter_g;
-                    scq->eta_scale[si_idx] = eta_scale;
-                    scq->depth[si_idx]     = depth;
-                    scq->medium_id[si_idx] = ray.medium_id;
-                    scq->pixel_idx[si_idx] = pidx;
-                    scq->beta[si_idx]      = cb.beta;
-                    scq->r_u[si_idx]       = cb.r_u;
-                    scq->swl[si_idx]       = swl;
+            bool handled_achrom = false;
+            if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
+                Float ru_avg = spec_avg(r_u);
+                Float inv_ru_avg = (ru_avg > PBRT_F(0.0) && cf_isfinite(ru_avg))
+                                   ? (PBRT_F(1.0) / ru_avg) : PBRT_F(0.0);
+                SampledSpectrum L_em = spec_zero();
+                Float dt_t = PBRT_F(0.0), dt_rl_scale = PBRT_F(1.0), dt_g = PBRT_F(0.0);
+                i32 rc = pbrt_medium_nvdb_delta_track_achrom_acc(
+                    med, ray, t_hit, u_dist, &rng,
+                    &st->nvdb_acc_d, &st->nvdb_acc_t, &st->bb_cache,
+                    &swl, depth < ctx->max_depth, beta, inv_ru_avg, &L_em,
+                    &dt_t, &dt_rl_scale, &dt_g);
+                if (rc >= 0) {
+                    handled_achrom = true;
+                    if (spec_is_finite_and_nonzero(L_em))
+                        st->pixels.L[pidx] = st->pixels.L[pidx] + L_em;
+                    if (rc == 2)
+                        continue;
+                    if (rc == 1) {
+                        if (depth < ctx->max_depth &&
+                            spec_is_finite_and_nonzero(beta) &&
+                            spec_is_finite_and_nonzero(r_u) &&
+                            PBRT_LIKELY(scq->count < st->cap)) {
+                            i32 si_idx = scq->count++;
+                            scq->p[si_idx]         = ray_at(ray, dt_t);
+                            scq->wo[si_idx]        = v3_neg(v3_norm(ray.d));
+                            scq->time[si_idx]      = ray.time;
+                            scq->g[si_idx]         = dt_g;
+                            scq->eta_scale[si_idx] = eta_scale;
+                            scq->depth[si_idx]     = depth;
+                            scq->medium_id[si_idx] = ray.medium_id;
+                            scq->pixel_idx[si_idx] = pidx;
+                            scq->beta[si_idx]      = beta;
+                            scq->r_u[si_idx]       = r_u;
+                            scq->swl[si_idx]       = swl;
+                        }
+                        continue;
+                    }
+                    r_l = r_l * spec_splat(dt_rl_scale);
+                    if (!spec_is_finite_and_nonzero(beta) || !spec_is_finite_and_nonzero(r_u) ||
+                        !cf_isfinite(r_l[0]) || !cf_isfinite(r_l[1]) ||
+                        !cf_isfinite(r_l[2]) || !cf_isfinite(r_l[3]))
+                        continue;
                 }
-                continue;
             }
 
-            if (!spec_is_finite_and_nonzero(cb.beta) || !spec_is_finite_and_nonzero(cb.r_u))
-                continue;
+            if (!handled_achrom) {
+                Float u_mode = pbrt_rng_float(&rng);
 
-            /* #535 guard on post-SampleT_maj T_maj[0] */
-            if (!(T_rem[0] > PBRT_F(0.0)) || !cf_isfinite(T_rem[0]))
-                continue;
-            SampledSpectrum vt0 = spec_splat(T_rem[0]);
-            beta = (cb.beta * T_rem) / vt0;
-            r_u  = (cb.r_u  * T_rem) / vt0;
-            r_l  = (cb.r_l  * T_rem) / vt0;
-            if (!spec_is_finite_and_nonzero(beta) || !spec_is_finite_and_nonzero(r_u))
-                continue;
+                WfMediumSampleCbCtx cb = {
+                    .beta      = beta,
+                    .r_u       = r_u,
+                    .r_l       = r_l,
+                    .L         = spec_zero(),
+                    .rng       = &rng,
+                    .u_mode    = u_mode,
+                    .depth     = depth,
+                    .max_depth = ctx->max_depth,
+                    .scatter_p = z3,
+                    .scatter_g = PBRT_F(0.0),
+                    .scattered = false,
+                };
+
+                SampledSpectrum T_rem = pbrt_sample_t_maj(med, ray, t_hit, u_dist, &rng, &swl,
+                                                          wf_medium_sample_cb, &cb);
+
+                if (spec_is_finite_and_nonzero(cb.L))
+                    st->pixels.L[pidx] = st->pixels.L[pidx] + cb.L;
+
+                if (cb.scattered) {
+                    /* Enqueue HG medium scatter if path still below max_depth */
+                    if (depth < ctx->max_depth &&
+                        spec_is_finite_and_nonzero(cb.beta) &&
+                        spec_is_finite_and_nonzero(cb.r_u) &&
+                        PBRT_LIKELY(scq->count < st->cap)) {
+                        i32 si_idx = scq->count++;
+                        scq->p[si_idx]         = cb.scatter_p;
+                        scq->wo[si_idx]        = v3_neg(v3_norm(ray.d));
+                        scq->time[si_idx]      = ray.time;
+                        scq->g[si_idx]         = cb.scatter_g;
+                        scq->eta_scale[si_idx] = eta_scale;
+                        scq->depth[si_idx]     = depth;
+                        scq->medium_id[si_idx] = ray.medium_id;
+                        scq->pixel_idx[si_idx] = pidx;
+                        scq->beta[si_idx]      = cb.beta;
+                        scq->r_u[si_idx]       = cb.r_u;
+                        scq->swl[si_idx]       = swl;
+                    }
+                    continue;
+                }
+
+                if (!spec_is_finite_and_nonzero(cb.beta) || !spec_is_finite_and_nonzero(cb.r_u))
+                    continue;
+
+                /* #535 guard on post-SampleT_maj T_maj[0] */
+                if (!(T_rem[0] > PBRT_F(0.0)) || !cf_isfinite(T_rem[0]))
+                    continue;
+                SampledSpectrum vt0 = spec_splat(T_rem[0]);
+                beta = (cb.beta * T_rem) / vt0;
+                r_u  = (cb.r_u  * T_rem) / vt0;
+                r_l  = (cb.r_l  * T_rem) / vt0;
+                if (!spec_is_finite_and_nonzero(beta) || !spec_is_finite_and_nonzero(r_u))
+                    continue;
+            }
         }
 
         /* Unscattered ray survived to infinity or surface hit (#574: emit even at depth==max_depth!) */
@@ -1904,19 +1957,31 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                 const PbrtMedium *med = pbrt_medium_store_get_const(&scene->media, ray.medium_id);
                 if (med) {
                     Float t_end = hit ? t_hit : t_max;
-                    WfShadowTrCbCtx cb = { T_ray, tr_r_u, tr_r_l, &rng };
-                    Float u0 = pbrt_rng_float(&rng);
-                    SampledSpectrum T_rem = pbrt_sample_t_maj(med, ray, t_end, u0, &rng, &swl,
-                                                              wf_shadow_tr_cb, &cb);
-                    if (!(T_rem[0] > PBRT_F(0.0)) || !cf_isfinite(T_rem[0]) ||
-                        !spec_is_finite_and_nonzero(cb.T_ray)) {
-                        T_ray = spec_zero();
-                        break;
+                    bool handled_achrom = false;
+                    if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
+                        handled_achrom = pbrt_medium_nvdb_ratio_track_achrom_acc(
+                            med, ray, t_end, &rng, &st->nvdb_acc_d,
+                            &T_ray, &tr_r_l, &tr_r_u);
+                        if (handled_achrom && !spec_is_finite_and_nonzero(T_ray)) {
+                            T_ray = spec_zero();
+                            break;
+                        }
                     }
-                    SampledSpectrum vt0 = spec_splat(T_rem[0]);
-                    T_ray  = (cb.T_ray  * T_rem) / vt0;
-                    tr_r_l = (cb.tr_r_l * T_rem) / vt0;
-                    tr_r_u = (cb.tr_r_u * T_rem) / vt0;
+                    if (!handled_achrom) {
+                        WfShadowTrCbCtx cb = { T_ray, tr_r_u, tr_r_l, &rng };
+                        Float u0 = pbrt_rng_float(&rng);
+                        SampledSpectrum T_rem = pbrt_sample_t_maj(med, ray, t_end, u0, &rng, &swl,
+                                                                  wf_shadow_tr_cb, &cb);
+                        if (!(T_rem[0] > PBRT_F(0.0)) || !cf_isfinite(T_rem[0]) ||
+                            !spec_is_finite_and_nonzero(cb.T_ray)) {
+                            T_ray = spec_zero();
+                            break;
+                        }
+                        SampledSpectrum vt0 = spec_splat(T_rem[0]);
+                        T_ray  = (cb.T_ray  * T_rem) / vt0;
+                        tr_r_l = (cb.tr_r_l * T_rem) / vt0;
+                        tr_r_u = (cb.tr_r_u * T_rem) / vt0;
+                    }
                 }
             }
 

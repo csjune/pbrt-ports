@@ -21,6 +21,7 @@ declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare <3 x float> @llvm.fma.v3f32(<3 x float>, <3 x float>, <3 x float>)
+declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @lml_powf(float, float) memory(none)
 declare double @llvm.fma.f64(double, double, double)
@@ -619,22 +620,36 @@ eval:
   ret float %res
 }
 
-; SampleT_maj uses the same polynomial as scalar FastExp for all wavelengths.
+; SampleT_maj & Blackbody use the same cubic polynomial as scalar FastExp in 4-wide SIMD.
 define dso_local <4 x float> @pbrt_fast_exp4(<4 x float> %x) nounwind memory(none) alwaysinline {
 entry:
-  %x0 = extractelement <4 x float> %x, i32 0
-  %r0 = call float @pbrt_fast_exp(float %x0)
-  %v0 = insertelement <4 x float> poison, float %r0, i32 0
-  %x1 = extractelement <4 x float> %x, i32 1
-  %r1 = call float @pbrt_fast_exp(float %x1)
-  %v1 = insertelement <4 x float> %v0, float %r1, i32 1
-  %x2 = extractelement <4 x float> %x, i32 2
-  %r2 = call float @pbrt_fast_exp(float %x2)
-  %v2 = insertelement <4 x float> %v1, float %r2, i32 2
-  %x3 = extractelement <4 x float> %x, i32 3
-  %r3 = call float @pbrt_fast_exp(float %x3)
-  %v3 = insertelement <4 x float> %v2, float %r3, i32 3
-  ret <4 x float> %v3
+  %xp = fmul <4 x float> %x, <float 0x3FF7154760000000, float 0x3FF7154760000000, float 0x3FF7154760000000, float 0x3FF7154760000000>
+  %under = fcmp ult <4 x float> %xp, <float -127.0, float -127.0, float -127.0, float -127.0>
+  %over = fcmp oge <4 x float> %xp, <float 128.0, float 128.0, float 128.0, float 128.0>
+  %xp_c0 = select <4 x i1> %under, <4 x float> zeroinitializer, <4 x float> %xp
+  %xp_safe = select <4 x i1> %over, <4 x float> zeroinitializer, <4 x float> %xp_c0
+  %floor = call <4 x float> @llvm.floor.v4f32(<4 x float> %xp_safe)
+  %i = fptosi <4 x float> %floor to <4 x i32>
+  %f = fsub <4 x float> %xp_safe, %floor
+  %q2 = call <4 x float> @llvm.fma.v4f32(<4 x float> %f, <4 x float> <float 0x3FB4015920000000, float 0x3FB4015920000000, float 0x3FB4015920000000, float 0x3FB4015920000000>, <4 x float> <float 0x3FCCF34160000000, float 0x3FCCF34160000000, float 0x3FCCF34160000000, float 0x3FCCF34160000000>)
+  %q1 = call <4 x float> @llvm.fma.v4f32(<4 x float> %f, <4 x float> %q2, <4 x float> <float 0x3FE6420080000000, float 0x3FE6420080000000, float 0x3FE6420080000000, float 0x3FE6420080000000>)
+  %p = call <4 x float> @llvm.fma.v4f32(<4 x float> %f, <4 x float> %q1, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
+  %bits = bitcast <4 x float> %p to <4 x i32>
+  %bias = lshr <4 x i32> %bits, <i32 23, i32 23, i32 23, i32 23>
+  %e = add <4 x i32> %bias, %i
+  %small = icmp sle <4 x i32> %e, zeroinitializer
+  %big = icmp sge <4 x i32> %e, <i32 255, i32 255, i32 255, i32 255>
+  %exp = shl <4 x i32> %e, <i32 23, i32 23, i32 23, i32 23>
+  %mantissa = and <4 x i32> %bits, <i32 8388607, i32 8388607, i32 8388607, i32 8388607>
+  %raw = or <4 x i32> %mantissa, %exp
+  %v = bitcast <4 x i32> %raw to <4 x float>
+  %hi = select <4 x i1> %big, <4 x float> <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>, <4 x float> %v
+  %eval_r = select <4 x i1> %small, <4 x float> zeroinitializer, <4 x float> %hi
+  %r_over = select <4 x i1> %over, <4 x float> <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>, <4 x float> %eval_r
+  %nan = fcmp uno <4 x float> %x, %x
+  %low_v = select <4 x i1> %nan, <4 x float> %x, <4 x float> zeroinitializer
+  %res = select <4 x i1> %under, <4 x float> %low_v, <4 x float> %r_over
+  ret <4 x float> %res
 }
 
 define dso_local float @pbrt_blackbody(float %lambda_nm, float %T) nounwind memory(none) {
@@ -683,6 +698,53 @@ div_p:
   %val = call float @pbrt_blackbody(float %lambda_nm, float %T)
   %res = fmul float %val, %scale
   ret float %res
+}
+
+; 4-wide normalized Blackbody evaluation: computes peak once + 1x 4-wide FastExp4 (exact match to 4x @pbrt_blackbody_normalized).
+define dso_local <4 x float> @pbrt_blackbody_normalized4(<4 x float> %lams, float %T) nounwind memory(none) {
+entry:
+  %bad = fcmp ule float %T, 0.0
+  br i1 %bad, label %ret0, label %compute
+ret0:
+  ret <4 x float> zeroinitializer
+compute:
+  %lmax_m = fdiv float 0x3F67BD1180000000, %T
+  %lmax_nm = fmul float %lmax_m, 1000000000.0
+  %peak = call float @pbrt_blackbody(float %lmax_nm, float %T)
+  %bad_p = fcmp ule float %peak, 0.0
+  br i1 %bad_p, label %ret0, label %eval4
+eval4:
+  %scale = fdiv float 1.0, %peak
+  %l = fmul <4 x float> %lams, <float 0x3E112E0BE0000000, float 0x3E112E0BE0000000, float 0x3E112E0BE0000000, float 0x3E112E0BE0000000>
+  %l2 = fmul <4 x float> %l, %l
+  %l4 = fmul <4 x float> %l2, %l2
+  %l5 = fmul <4 x float> %l4, %l
+  %hc = fmul float 0x390B860BC0000000, 0x41B1DE7840000000
+  %hc0 = insertelement <4 x float> poison, float %hc, i32 0
+  %vhc = shufflevector <4 x float> %hc0, <4 x float> poison, <4 x i32> zeroinitializer
+  %t0 = insertelement <4 x float> poison, float %T, i32 0
+  %vt = shufflevector <4 x float> %t0, <4 x float> poison, <4 x i32> zeroinitializer
+  %lkb = fmul <4 x float> %l, <float 0x3B30B0E6A0000000, float 0x3B30B0E6A0000000, float 0x3B30B0E6A0000000, float 0x3B30B0E6A0000000>
+  %lkbT = fmul <4 x float> %lkb, %vt
+  %good_l = fcmp ogt <4 x float> %lams, zeroinitializer
+  %safe_lkbT = select <4 x i1> %good_l, <4 x float> %lkbT, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
+  %arg = fdiv <4 x float> %vhc, %safe_lkbT
+  %ex = call <4 x float> @pbrt_fast_exp4(<4 x float> %arg)
+  %exm1 = fsub <4 x float> %ex, <float 1.0, float 1.0, float 1.0, float 1.0>
+  %den = fmul <4 x float> %l5, %exm1
+  %good_d = fcmp ogt <4 x float> %den, zeroinitializer
+  %good = and <4 x i1> %good_l, %good_d
+  %safe_den = select <4 x i1> %good, <4 x float> %den, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
+  %num = fmul float 2.0, %hc
+  %num2 = fmul float %num, 0x41B1DE7840000000
+  %n0 = insertelement <4 x float> poison, float %num2, i32 0
+  %vnum2 = shufflevector <4 x float> %n0, <4 x float> poison, <4 x i32> zeroinitializer
+  %le = fdiv <4 x float> %vnum2, %safe_den
+  %val = select <4 x i1> %good, <4 x float> %le, <4 x float> zeroinitializer
+  %s0 = insertelement <4 x float> poison, float %scale, i32 0
+  %vscale = shufflevector <4 x float> %s0, <4 x float> poison, <4 x i32> zeroinitializer
+  %res = fmul <4 x float> %val, %vscale
+  ret <4 x float> %res
 }
 
 define dso_local float @pbrt_densely_sampled_eval(ptr readonly captures(none) %vals471, float %lambda) nounwind memory(read) {

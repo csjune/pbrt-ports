@@ -134,6 +134,9 @@ declare %struct.Vec3f @pbrt_eval_cubic_bezier(ptr, float, ptr)
 
 declare float @pbrt_blackbody(float, float)
 declare float @pbrt_blackbody_normalized(float, float)
+declare <4 x float> @pbrt_blackbody_normalized4(<4 x float>, float)
+declare float @pbrt_fast_exp(float)
+declare <4 x float> @pbrt_fast_exp4(<4 x float>)
 declare float @pbrt_piecewise_linear_eval(ptr, i32, float)
 declare ptr @pbrt_find_named_spectrum(ptr, ptr, ptr)
 declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
@@ -972,6 +975,59 @@ entry:
   call void @lml_test_assert_true(i32 %weak_ok, ptr @m_ok)
   call void @lml_test_assert_true(i32 %same, ptr @m_ok)
   call void @lml_test_assert_true(i32 %matched_ok, ptr @m_ok)
+
+  ; ISS-84: 4-wide SIMD FrComplex4, FastExp4, and BlackbodyNormalized4 match scalar lanes.
+  %m0 = extractelement <4 x float> %metal, i32 0
+  %m1 = extractelement <4 x float> %metal, i32 1
+  %m3 = extractelement <4 x float> %metal, i32 3
+  %s0 = call float @pbrt_fresnel_complex(float 0.92144775390625, float 1.0, float 0.000244140625)
+  %s1 = call float @pbrt_fresnel_complex(float 0.92144775390625, float 0.125, float 4.0)
+  %s3 = call float @pbrt_fresnel_complex(float 0.92144775390625, float 1.5, float 0.0)
+  %fc_eq0 = fcmp oeq float %m0, %s0
+  %fc_eq1 = fcmp oeq float %m1, %s1
+  %fc_eq2 = fcmp oeq float %weak, %frs
+  %fc_eq3 = fcmp oeq float %m3, %s3
+  %fc_a = and i1 %fc_eq0, %fc_eq1
+  %fc_b = and i1 %fc_eq2, %fc_eq3
+  %fc_all = and i1 %fc_a, %fc_b
+  %fc_all_i = zext i1 %fc_all to i32
+  call void @lml_test_assert_true(i32 %fc_all_i, ptr @m_ok)
+
+  %ev4 = call <4 x float> @pbrt_fast_exp4(<4 x float> <float -100.0, float -1.5, float 0.0, float 4.25>)
+  %ev0 = extractelement <4 x float> %ev4, i32 0
+  %ev1 = extractelement <4 x float> %ev4, i32 1
+  %ev2 = extractelement <4 x float> %ev4, i32 2
+  %ev3 = extractelement <4 x float> %ev4, i32 3
+  %es0 = call float @pbrt_fast_exp(float -100.0)
+  %es1 = call float @pbrt_fast_exp(float -1.5)
+  %es2 = call float @pbrt_fast_exp(float 0.0)
+  %es3 = call float @pbrt_fast_exp(float 4.25)
+  %eok0 = call i32 @near_f32(float %ev0, float %es0, float 0x3EB0C6F7A0000000)
+  %eok1 = call i32 @near_f32(float %ev1, float %es1, float 0x3EB0C6F7A0000000)
+  %eok2 = call i32 @near_f32(float %ev2, float %es2, float 0x3EB0C6F7A0000000)
+  %eok3 = call i32 @near_f32(float %ev3, float %es3, float 0x3EE4F8B580000000)
+  call void @lml_test_assert_true(i32 %eok0, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %eok1, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %eok2, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %eok3, ptr @m_ok)
+
+  %bb4 = call <4 x float> @pbrt_blackbody_normalized4(<4 x float> <float 400.0, float 550.0, float 650.0, float 760.0>, float 2800.0)
+  %bbv0 = extractelement <4 x float> %bb4, i32 0
+  %bbv1 = extractelement <4 x float> %bb4, i32 1
+  %bbv2 = extractelement <4 x float> %bb4, i32 2
+  %bbv3 = extractelement <4 x float> %bb4, i32 3
+  %bbs0 = call float @pbrt_blackbody_normalized(float 400.0, float 2800.0)
+  %bbs1 = call float @pbrt_blackbody_normalized(float 550.0, float 2800.0)
+  %bbs2 = call float @pbrt_blackbody_normalized(float 650.0, float 2800.0)
+  %bbs3 = call float @pbrt_blackbody_normalized(float 760.0, float 2800.0)
+  %bok0 = call i32 @near_f32(float %bbv0, float %bbs0, float 0x3EB0C6F7A0000000)
+  %bok1 = call i32 @near_f32(float %bbv1, float %bbs1, float 0x3EB0C6F7A0000000)
+  %bok2 = call i32 @near_f32(float %bbv2, float %bbs2, float 0x3EB0C6F7A0000000)
+  %bok3 = call i32 @near_f32(float %bbv3, float %bbs3, float 0x3EB0C6F7A0000000)
+  call void @lml_test_assert_true(i32 %bok0, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %bok1, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %bok2, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %bok3, ptr @m_ok)
 
   ; Refract normal incidence -> wt = (0, 0, -1), etap = 1.5
   %wi = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)

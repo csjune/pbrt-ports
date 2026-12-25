@@ -1247,24 +1247,59 @@ public sealed class VolPathIntegrator : RayIntegrator
                 RNG rng = new(hash0, hash1);
                 Float uDist = sampler.Get1D();
 
-                // Sample the participating medium (exact SampleT_maj path)
-                bool scattered = false, terminated = false;
-                SampledWavelengths lam = lambda;
-                VolPathMediumCallback cb = new(this, sampler, ref L, ref beta, ref r_u, ref r_l, ref lam, ref depth,
-                                               ref ray, ref prevIntrContext, ref scattered, ref terminated,
-                                               ref specularBounce, ref anyNonSpecularBounces, ref nvdbAcc);
-                SampledSpectrum T_maj = SampleT_maj(ray, tMax, uDist, ref rng, lam, ref cb, ref nvdbAcc);
-                // Handle terminated, scattered, and unscattered medium rays
-                if (terminated || !beta || !r_u)
-                    return L;
-                if (scattered)
-                    continue;
+                // Sample the participating medium (achromatic NanoVDB fast path or generic SampleT_maj)
+                if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
+                {
+                    Float ruAvg = r_u.Average();
+                    Float invRuAvg = (ruAvg > 0 && IsFinite(ruAvg)) ? (1 / ruAvg) : 0;
+                    MediumTrackingResult tr = nvdb.DeltaTrackAchromatic(
+                        ray, tMax, uDist, ref rng, ref nvdbAcc, lambda,
+                        depth < maxDepth, beta, invRuAvg, ref L,
+                        out _, out Point3f pScat, out Float rlScale, out HGPhaseFunction scatterPhase);
+                    if (tr == MediumTrackingResult.Absorbed || !beta || !r_u)
+                        return L;
+                    if (tr == MediumTrackingResult.Scattered)
+                    {
+                        if (depth++ >= maxDepth)
+                            return L;
+                        MediumInteraction intr = new(pScat, -ray.d, ray.time, ray.medium, scatterPhase);
+                        L += SampleLd(in intr, ref lambda, sampler, beta, r_u, ref nvdbAcc);
 
-                if (T_maj[0] == 0)
-                    return L;
-                beta *= T_maj / T_maj[0];
-                r_u *= T_maj / T_maj[0];
-                r_l *= T_maj / T_maj[0];
+                        Point2f uPh = sampler.Get2D();
+                        PhaseFunctionSample? pso = scatterPhase.Sample_p(-ray.d, uPh);
+                        if (pso is not PhaseFunctionSample ps || ps.pdf == 0)
+                            return L;
+                        beta *= ps.p / ps.pdf;
+                        r_l = r_u / ps.pdf;
+                        prevIntrContext = new LightSampleContext((Interaction)intr);
+                        ray.o = pScat;
+                        ray.d = ps.wi;
+                        specularBounce = false;
+                        anyNonSpecularBounces = true;
+                        continue;
+                    }
+                    r_l *= rlScale;
+                }
+                else
+                {
+                    bool scattered = false, terminated = false;
+                    SampledWavelengths lam = lambda;
+                    VolPathMediumCallback cb = new(this, sampler, ref L, ref beta, ref r_u, ref r_l, ref lam, ref depth,
+                                                   ref ray, ref prevIntrContext, ref scattered, ref terminated,
+                                                   ref specularBounce, ref anyNonSpecularBounces, ref nvdbAcc);
+                    SampledSpectrum T_maj = SampleT_maj(ray, tMax, uDist, ref rng, lam, ref cb, ref nvdbAcc);
+                    // Handle terminated, scattered, and unscattered medium rays
+                    if (terminated || !beta || !r_u)
+                        return L;
+                    if (scattered)
+                        continue;
+
+                    if (T_maj[0] == 0)
+                        return L;
+                    beta *= T_maj / T_maj[0];
+                    r_u *= T_maj / T_maj[0];
+                    r_l *= T_maj / T_maj[0];
+                }
             }
             // Handle surviving unscattered rays
             // Add emitted light at volume path vertex or from the environment
@@ -1610,17 +1645,24 @@ public sealed class VolPathIntegrator : RayIntegrator
                     rngInit = true;
                 }
                 Float tMax = hit ? s.tHit : (1 - ShadowEpsilon);
-                Float u1 = rng.Uniform<Float>();
-                SampleLdTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
-                SampledSpectrum T_maj = SampleT_maj(lightRay, tMax, u1, ref rng, lambda, ref cb, ref nvdbAcc);
-                // Update transmittance estimate for final segment
-                if (T_maj[0] == 0)
-                    T_ray = new SampledSpectrum(0f);
+                if (lightRay.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
+                {
+                    nvdb.RatioTrackAchromaticLd(lightRay, tMax, ref rng, ref nvdbAcc, ref T_ray, ref r_l, ref r_u);
+                }
                 else
                 {
-                    T_ray *= T_maj / T_maj[0];
-                    r_l *= T_maj / T_maj[0];
-                    r_u *= T_maj / T_maj[0];
+                    Float u1 = rng.Uniform<Float>();
+                    SampleLdTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
+                    SampledSpectrum T_maj = SampleT_maj(lightRay, tMax, u1, ref rng, lambda, ref cb, ref nvdbAcc);
+                    // Update transmittance estimate for final segment
+                    if (T_maj[0] == 0)
+                        T_ray = new SampledSpectrum(0f);
+                    else
+                    {
+                        T_ray *= T_maj / T_maj[0];
+                        r_l *= T_maj / T_maj[0];
+                        r_u *= T_maj / T_maj[0];
+                    }
                 }
             }
 

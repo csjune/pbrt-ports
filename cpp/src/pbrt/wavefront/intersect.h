@@ -197,54 +197,62 @@ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
             Float tEnd = !result.hit
                              ? tMax
                              : (Distance(ray.o, Point3f(result.pHit)) / Length(ray.d));
-            SampledSpectrum T_maj = SampleT_maj<false>(
-                ray, tEnd, rng.Uniform<Float>(), rng, lambda,
-                [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
-                    SampledSpectrum T_maj) {
-                    SampledSpectrum sigma_n =
-                        ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
+#ifndef PBRT_IS_GPU_CODE
+            if (const NanoVDBMedium *nvdb = ray.medium.CastOrNullptr<NanoVDBMedium>();
+                nvdb && nvdb->IsAchromatic()) {
+                nvdb->RatioTrackAchromatic(ray, tEnd, rng, T_ray, r_l, r_u);
+            } else
+#endif
+            {
+                SampledSpectrum T_maj = SampleT_maj<false>(
+                    ray, tEnd, rng.Uniform<Float>(), rng, lambda,
+                    [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+                        SampledSpectrum T_maj) {
+                        SampledSpectrum sigma_n =
+                            ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
 
-                    // ratio-tracking: only evaluate null scattering
-                    Float pr = T_maj[0] * sigma_maj[0];
-                    if (pr == 0) {
-                        T_ray = SampledSpectrum(0.f);
-                        return false;
-                    }
-                    T_ray *= T_maj * sigma_n / pr;
-                    r_l *= T_maj * sigma_maj / pr;
-                    r_u *= T_maj * sigma_n / pr;
+                        // ratio-tracking: only evaluate null scattering
+                        Float pr = T_maj[0] * sigma_maj[0];
+                        if (pr == 0) {
+                            T_ray = SampledSpectrum(0.f);
+                            return false;
+                        }
+                        T_ray *= T_maj * sigma_n / pr;
+                        r_l *= T_maj * sigma_maj / pr;
+                        r_u *= T_maj * sigma_n / pr;
 
-                    // Possibly terminate transmittance computation using Russian roulette
-                    SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
-                    if (Tr.MaxComponentValue() < 0.05f) {
-                        Float q = 0.75f;
-                        if (rng.Uniform<Float>() < q)
-                            T_ray = SampledSpectrum(0.);
-                        else
-                            T_ray /= 1 - q;
-                    }
+                        // Possibly terminate transmittance computation using Russian roulette
+                        SampledSpectrum Tr = T_ray / (r_l + r_u).Average();
+                        if (Tr.MaxComponentValue() < 0.05f) {
+                            Float q = 0.75f;
+                            if (rng.Uniform<Float>() < q)
+                                T_ray = SampledSpectrum(0.);
+                            else
+                                T_ray /= 1 - q;
+                        }
 
-                    PBRT_DBG(
-                        "T_maj %f %f %f %f sigma_n %f %f %f %f sigma_maj %f %f %f %f\n",
-                        T_maj[0], T_maj[1], T_maj[2], T_maj[3], sigma_n[0], sigma_n[1],
-                        sigma_n[2], sigma_n[3], sigma_maj[0], sigma_maj[1], sigma_maj[2],
-                        sigma_maj[3]);
-                    PBRT_DBG(
-                        "T_ray %f %f %f %f r_l %f %f %f %f r_u %f %f %f %f\n",
-                        T_ray[0], T_ray[1], T_ray[2], T_ray[3], r_l[0], r_l[1],
-                        r_l[2], r_l[3], r_u[0], r_u[1], r_u[2], r_u[3]);
+                        PBRT_DBG(
+                            "T_maj %f %f %f %f sigma_n %f %f %f %f sigma_maj %f %f %f %f\n",
+                            T_maj[0], T_maj[1], T_maj[2], T_maj[3], sigma_n[0], sigma_n[1],
+                            sigma_n[2], sigma_n[3], sigma_maj[0], sigma_maj[1], sigma_maj[2],
+                            sigma_maj[3]);
+                        PBRT_DBG(
+                            "T_ray %f %f %f %f r_l %f %f %f %f r_u %f %f %f %f\n",
+                            T_ray[0], T_ray[1], T_ray[2], T_ray[3], r_l[0], r_l[1],
+                            r_l[2], r_l[3], r_u[0], r_u[1], r_u[2], r_u[3]);
 
-                    if (!T_ray)
-                        return false;
+                        if (!T_ray)
+                            return false;
 
-                    return true;
-                });
-            if (T_maj[0] == 0)
-                T_ray = SampledSpectrum(0.f);
-            else {
-                T_ray *= T_maj / T_maj[0];
-                r_l *= T_maj / T_maj[0];
-                r_u *= T_maj / T_maj[0];
+                        return true;
+                    });
+                if (T_maj[0] == 0)
+                    T_ray = SampledSpectrum(0.f);
+                else {
+                    T_ray *= T_maj / T_maj[0];
+                    r_l *= T_maj / T_maj[0];
+                    r_u *= T_maj / T_maj[0];
+                }
             }
         }
 

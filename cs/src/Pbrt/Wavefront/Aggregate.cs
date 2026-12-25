@@ -334,16 +334,24 @@ public static partial class Util
             if (ray.medium != null)
             {
                 Float tEnd = !result.hit ? tMax : (Distance(ray.o, result.pHit) / Length(ray.d));
-                Float u = rng.Uniform<Float>();
-                TraceTransmittanceCallback cb = new(ref T_ray, ref r_l, ref r_u);
-                SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb);
-                if (T_maj[0] == 0)
-                    T_ray = new SampledSpectrum(0f);
+                if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
+                {
+                    NanoVDBFastAccessor nvdbAcc = default;
+                    nvdb.RatioTrackAchromaticLd(ray, tEnd, ref rng, ref nvdbAcc, ref T_ray, ref r_l, ref r_u);
+                }
                 else
                 {
-                    T_ray *= T_maj / T_maj[0];
-                    r_l *= T_maj / T_maj[0];
-                    r_u *= T_maj / T_maj[0];
+                    Float u = rng.Uniform<Float>();
+                    TraceTransmittanceCallback cb = new(ref T_ray, ref r_l, ref r_u);
+                    SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb);
+                    if (T_maj[0] == 0)
+                        T_ray = new SampledSpectrum(0f);
+                    else
+                    {
+                        T_ray *= T_maj / T_maj[0];
+                        r_l *= T_maj / T_maj[0];
+                        r_u *= T_maj / T_maj[0];
+                    }
                 }
             }
 

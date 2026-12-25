@@ -56,113 +56,144 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
 
             RaySamples raySamples = pixelSampleState.samples[w.pixelIndex];
             Float uDist = rng.Uniform<Float>();
-            Float uMode = rng.Uniform<Float>();
 
-            SampledSpectrum T_maj = SampleT_maj(
-                ray, tMax, uDist, rng, lambda,
-                [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
-                    SampledSpectrum T_maj) {
-                    PBRT_DBG("Medium event T_maj %f %f %f %f sigma_a %f %f %f %f sigma_s "
-                             "%f %f "
-                             "%f %f\n",
-                             T_maj[0], T_maj[1], T_maj[2], T_maj[3], mp.sigma_a[0],
-                             mp.sigma_a[1], mp.sigma_a[2], mp.sigma_a[3], mp.sigma_s[0],
-                             mp.sigma_s[1], mp.sigma_s[2], mp.sigma_s[3]);
-
-                    // Add emission, if present.  Always do this and scale
-                    // by sigma_a/sigma_maj rather than only doing it
-                    // (without scaling) at absorption events.
-                    if (w.depth < maxDepth && mp.Le) {
-                        Float pr = sigma_maj[0] * T_maj[0];
-                        if (pr > 0) {
-                            SampledSpectrum r_e = r_u * sigma_maj * T_maj / pr;
-
-                            // Update _L_ for medium emission
-                            if (r_e)
-                                L += beta * mp.sigma_a * T_maj * mp.Le /
-                                     (pr * r_e.Average());
-                        }
-                    }
-
-                    // Compute probabilities for each type of scattering.
-                    Float pAbsorb = mp.sigma_a[0] / sigma_maj[0];
-                    Float pScatter = mp.sigma_s[0] / sigma_maj[0];
-                    Float pNull = std::max<Float>(0, 1 - pAbsorb - pScatter);
-                    PBRT_DBG("Medium scattering probabilities: %f %f %f\n", pAbsorb,
-                             pScatter, pNull);
-
-                    // And randomly choose one.
-                    Float pAS = pAbsorb + pScatter;
-                    Float up = uMode * (pAS + pNull);
-                    int mode;
-                    if (up < pAbsorb)
-                        mode = 0;
-                    else if (up < pAS)
-                        mode = 1;
-                    else if (pNull > 0)
-                        mode = 2;
-                    else
-                        mode = pScatter > 0 ? 1 : 0;
-
-                    if (mode == 0) {
-                        // Absorption--done.
-                        PBRT_DBG("absorbed\n");
-                        beta = SampledSpectrum(0.f);
-                        // Tell the medium to stop traversal.
-                        return false;
-                    } else if (mode == 1) {
-                        // Scattering.
-                        PBRT_DBG("scattered\n");
-                        Float pr = T_maj[0] * mp.sigma_s[0];
-                        if (pr == 0) {
-                            beta = SampledSpectrum(0.f);
-                            return false;
-                        }
-                        beta *= T_maj * mp.sigma_s / pr;
-                        r_u *= T_maj * mp.sigma_s / pr;
-
-                        // Enqueue medium scattering work.
-                        auto enqueue = [=](auto ptr) {
-                            using PhaseFunction = typename std::remove_const_t<
-                                std::remove_reference_t<decltype(*ptr)>>;
-                            mediumScatterQueue->Push(MediumScatterWorkItem<PhaseFunction>{
-                                p, w.depth, lambda, beta, r_u, ptr, -ray.d, ray.time,
-                                w.etaScale, ray.medium, w.pixelIndex});
-                        };
-                        DCHECK_RARE(1e-6f, !beta);
-                        if (w.depth < maxDepth && beta && r_u)
-                            mp.phase.Dispatch(enqueue);
-
-                        scattered = true;
-
-                        return false;
-                    } else {
-                        // Null scattering.
-                        PBRT_DBG("null-scattered\n");
-                        SampledSpectrum sigma_n =
-                            ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
-
-                        Float pr = T_maj[0] * sigma_n[0];
-                        if (pr == 0) {
-                            beta = SampledSpectrum(0.f);
-                            return false;
-                        }
-                        beta *= T_maj * sigma_n / pr;
-                        r_u *= T_maj * sigma_n / pr;
-                        r_l *= T_maj * sigma_maj / pr;
-
-                        uMode = rng.Uniform<Float>();
-
-                        return beta && r_u;
-                    }
-                });
-            if (!scattered && beta) {
-                if (T_maj[0] == 0)
+#ifndef PBRT_IS_GPU_CODE
+            if (const NanoVDBMedium *nvdb = ray.medium.CastOrNullptr<NanoVDBMedium>();
+                nvdb && nvdb->IsAchromatic()) {
+                int depthCopy = w.depth;
+                int64_t interactions = 0;
+                Point3f scatterP;
+                PhaseFunction scatterPhase;
+                int rc = nvdb->DeltaTrackAchromatic(ray, tMax, uDist, rng, lambda,
+                                                    depthCopy, maxDepth, L, beta, r_u,
+                                                    r_l, &scatterP, &scatterPhase,
+                                                    &interactions);
+                if (rc == 2) {
                     beta = SampledSpectrum(0.f);
-                else {
-                    beta *= T_maj / T_maj[0];
-                    r_u *= T_maj / T_maj[0];
-                    r_l *= T_maj / T_maj[0];
+                } else if (rc == 1) {
+                    auto enqueue = [=](auto ptr) {
+                        using PF = typename std::remove_const_t<
+                            std::remove_reference_t<decltype(*ptr)>>;
+                        mediumScatterQueue->Push(MediumScatterWorkItem<PF>{
+                            scatterP, w.depth, lambda, beta, r_u, ptr, -ray.d, ray.time,
+                            w.etaScale, ray.medium, w.pixelIndex});
+                    };
+                    DCHECK_RARE(1e-6f, !beta);
+                    if (w.depth < maxDepth && beta && r_u)
+                        scatterPhase.Dispatch(enqueue);
+                    scattered = true;
+                }
+            } else
+#endif
+            {
+                Float uMode = rng.Uniform<Float>();
+
+                SampledSpectrum T_maj = SampleT_maj(
+                    ray, tMax, uDist, rng, lambda,
+                    [&](Point3f p, MediumProperties mp, SampledSpectrum sigma_maj,
+                        SampledSpectrum T_maj) {
+                        PBRT_DBG("Medium event T_maj %f %f %f %f sigma_a %f %f %f %f sigma_s "
+                                 "%f %f "
+                                 "%f %f\n",
+                                 T_maj[0], T_maj[1], T_maj[2], T_maj[3], mp.sigma_a[0],
+                                 mp.sigma_a[1], mp.sigma_a[2], mp.sigma_a[3], mp.sigma_s[0],
+                                 mp.sigma_s[1], mp.sigma_s[2], mp.sigma_s[3]);
+
+                        // Add emission, if present.  Always do this and scale
+                        // by sigma_a/sigma_maj rather than only doing it
+                        // (without scaling) at absorption events.
+                        if (w.depth < maxDepth && mp.Le) {
+                            Float pr = sigma_maj[0] * T_maj[0];
+                            if (pr > 0) {
+                                SampledSpectrum r_e = r_u * sigma_maj * T_maj / pr;
+
+                                // Update _L_ for medium emission
+                                if (r_e)
+                                    L += beta * mp.sigma_a * T_maj * mp.Le /
+                                         (pr * r_e.Average());
+                            }
+                        }
+
+                        // Compute probabilities for each type of scattering.
+                        Float pAbsorb = mp.sigma_a[0] / sigma_maj[0];
+                        Float pScatter = mp.sigma_s[0] / sigma_maj[0];
+                        Float pNull = std::max<Float>(0, 1 - pAbsorb - pScatter);
+                        PBRT_DBG("Medium scattering probabilities: %f %f %f\n", pAbsorb,
+                                 pScatter, pNull);
+
+                        // And randomly choose one.
+                        Float pAS = pAbsorb + pScatter;
+                        Float up = uMode * (pAS + pNull);
+                        int mode;
+                        if (up < pAbsorb)
+                            mode = 0;
+                        else if (up < pAS)
+                            mode = 1;
+                        else if (pNull > 0)
+                            mode = 2;
+                        else
+                            mode = pScatter > 0 ? 1 : 0;
+
+                        if (mode == 0) {
+                            // Absorption--done.
+                            PBRT_DBG("absorbed\n");
+                            beta = SampledSpectrum(0.f);
+                            // Tell the medium to stop traversal.
+                            return false;
+                        } else if (mode == 1) {
+                            // Scattering.
+                            PBRT_DBG("scattered\n");
+                            Float pr = T_maj[0] * mp.sigma_s[0];
+                            if (pr == 0) {
+                                beta = SampledSpectrum(0.f);
+                                return false;
+                            }
+                            beta *= T_maj * mp.sigma_s / pr;
+                            r_u *= T_maj * mp.sigma_s / pr;
+
+                            // Enqueue medium scattering work.
+                            auto enqueue = [=](auto ptr) {
+                                using PhaseFunction = typename std::remove_const_t<
+                                    std::remove_reference_t<decltype(*ptr)>>;
+                                mediumScatterQueue->Push(MediumScatterWorkItem<PhaseFunction>{
+                                    p, w.depth, lambda, beta, r_u, ptr, -ray.d, ray.time,
+                                    w.etaScale, ray.medium, w.pixelIndex});
+                            };
+                            DCHECK_RARE(1e-6f, !beta);
+                            if (w.depth < maxDepth && beta && r_u)
+                                mp.phase.Dispatch(enqueue);
+
+                            scattered = true;
+
+                            return false;
+                        } else {
+                            // Null scattering.
+                            PBRT_DBG("null-scattered\n");
+                            SampledSpectrum sigma_n =
+                                ClampZero(sigma_maj - mp.sigma_a - mp.sigma_s);
+
+                            Float pr = T_maj[0] * sigma_n[0];
+                            if (pr == 0) {
+                                beta = SampledSpectrum(0.f);
+                                return false;
+                            }
+                            beta *= T_maj * sigma_n / pr;
+                            r_u *= T_maj * sigma_n / pr;
+                            r_l *= T_maj * sigma_maj / pr;
+
+                            uMode = rng.Uniform<Float>();
+
+                            return beta && r_u;
+                        }
+                    });
+                if (!scattered && beta) {
+                    if (T_maj[0] == 0)
+                        beta = SampledSpectrum(0.f);
+                    else {
+                        beta *= T_maj / T_maj[0];
+                        r_u *= T_maj / T_maj[0];
+                        r_l *= T_maj / T_maj[0];
+                    }
                 }
             }
 

@@ -206,6 +206,7 @@ declare %struct.MediumProps @pbrt_medium_sample_point_ray(ptr, %struct.Vec3f, %s
 declare %struct.MajorantSeg @pbrt_medium_iter_next(ptr)
 declare i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, float, float, float, ptr, ptr, ptr)
 declare i32 @pbrt_medium_nvdb_delta_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, float, ptr, ptr, ptr, ptr)
 
 declare i32 @pbrt_mat_is_pure_delta_reg(ptr, i32, i32, i32)
 declare i32 @pbrt_dielectric_is_smooth_reg(ptr, i32)
@@ -706,7 +707,35 @@ rt_init_acc:
   store i32 %lmed, ptr %tile_acc_med, align 4
   br label %rt_accs_ready
 rt_accs_ready:
-  br label %rt_gen_init
+  %rt_tmax0 = call float @spec4_max(<4 x float> %T_ray)
+  %rt_tmax_pos = fcmp ogt float %rt_tmax0, 0.0
+  br i1 %rt_tmax_pos, label %rt_try_achrom, label %rt_gen_init
+
+rt_try_achrom:
+  %rt_rl_avg = call float @pbrt_spec_avg(<4 x float> %rl_t)
+  %rt_ru_avg = call float @pbrt_spec_avg(<4 x float> %ru_t)
+  %rt_rl_n = fdiv float %rt_rl_avg, %rt_tmax0
+  %rt_ru_n = fdiv float %rt_ru_avg, %rt_tmax0
+  %rt_ach = call i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_unit, float %seg_tmax_n, ptr %tile_acc_d, ptr %rng, float 1.0, float %rt_rl_n, float %rt_ru_n, ptr %rt_tr_a, ptr %rt_rl_a, ptr %rt_ru_a)
+  %rt_ach_ok = icmp ne i32 %rt_ach, 0
+  br i1 %rt_ach_ok, label %rt_achrom_done, label %rt_gen_init
+
+rt_achrom_done:
+  %rt_sc_tr = load float, ptr %rt_tr_a, align 4
+  %rt_tr_pos = fcmp ogt float %rt_sc_tr, 0.0
+  br i1 %rt_tr_pos, label %rt_achrom_scale, label %ret0
+
+rt_achrom_scale:
+  %rt_vtr = call <4 x float> @splat4(float %rt_sc_tr)
+  %Tr_ach = fmul <4 x float> %T_ray, %rt_vtr
+  %rt_ru_raw = load float, ptr %rt_ru_a, align 4
+  %rt_has_ru = fcmp ogt float %rt_ru_n, 0.0
+  %rt_ru_den = select i1 %rt_has_ru, float %rt_ru_n, float 1.0
+  %rt_sc_ru0 = fdiv float %rt_ru_raw, %rt_ru_den
+  %rt_sc_ru = select i1 %rt_has_ru, float %rt_sc_ru0, float 0.0
+  %rt_vru = call <4 x float> @splat4(float %rt_sc_ru)
+  %ru_ach = fmul <4 x float> %ru_t, %rt_vru
+  br label %tr_after_med
 
 rt_gen_init:
   call void @pbrt_medium_iter_init_cached(ptr %med_ptr, %struct.Vec3f %lro, %struct.Vec3f %lrd_unit, float %seg_tmax_n, <4 x float> %lams, ptr %iter, ptr %mcache, i32 0)
@@ -822,10 +851,10 @@ rt_fin_div:
   br label %tr_after_med
 
 tr_after_med:
-  %T_after_med = phi <4 x float> [ %T_ray, %chk_sh_med ], [ %Tr_fm, %rt_fin_div ]
-  %rl_after_med = phi <4 x float> [ %rl_t, %chk_sh_med ], [ %rl_fm, %rt_fin_div ]
-  %ru_after_med = phi <4 x float> [ %ru_t, %chk_sh_med ], [ %ru_fm, %rt_fin_div ]
-  %rng_after_med = phi i1 [ %rng_ready, %chk_sh_med ], [ true, %rt_fin_div ]
+  %T_after_med = phi <4 x float> [ %T_ray, %chk_sh_med ], [ %Tr_fm, %rt_fin_div ], [ %Tr_ach, %rt_achrom_scale ]
+  %rl_after_med = phi <4 x float> [ %rl_t, %chk_sh_med ], [ %rl_fm, %rt_fin_div ], [ %rl_t, %rt_achrom_scale ]
+  %ru_after_med = phi <4 x float> [ %ru_t, %chk_sh_med ], [ %ru_fm, %rt_fin_div ], [ %ru_ach, %rt_achrom_scale ]
+  %rng_after_med = phi i1 [ %rng_ready, %chk_sh_med ], [ true, %rt_fin_div ], [ true, %rt_achrom_scale ]
   %tb_m = call i32 @pbrt_spec_is_black(<4 x float> %T_after_med)
   %is_tbm = icmp ne i32 %tb_m, 0
   br i1 %is_tbm, label %ret0, label %chk_tr_end
@@ -1043,6 +1072,7 @@ entry:
   %dt_t_a = alloca float, align 4
   %dt_rl_a = alloca float, align 4
   %dt_g_a = alloca float, align 4
+  %dt_L_a = alloca <4 x float>, align 16
 
   %lams_p = getelementptr inbounds %struct.SampledWavelengths, ptr %swl_p, i64 0, i32 0
   %lams = load <4 x float>, ptr %lams_p, align 16
@@ -1156,7 +1186,54 @@ m_init_accs:
   store i32 %med_id, ptr %tile_acc_med, align 4
   br label %m_accs_ready
 m_accs_ready:
-  br label %m_gen_init
+  store <4 x float> %L, ptr %dt_L_a, align 16
+  %dt_allow_b = icmp slt i32 %depth, %max_depth
+  %dt_allow = zext i1 %dt_allow_b to i32
+  %dt_ru_avg = call float @pbrt_spec_avg(<4 x float> %r_u)
+  %dt_ru_pos = fcmp ogt float %dt_ru_avg, 0.0
+  %dt_ru_den = select i1 %dt_ru_pos, float %dt_ru_avg, float 1.0
+  %dt_iru0 = fdiv float 1.0, %dt_ru_den
+  %dt_iru = select i1 %dt_ru_pos, float %dt_iru0, float 0.0
+  %dt_rc = call i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr %med_p, %struct.Vec3f %ro, %struct.Vec3f %rd_n, float %tmax_m, float %u_maj0, ptr %tile_acc_d, ptr %tile_acc_t, ptr %rng, <4 x float> %lams, i32 %dt_allow, <4 x float> %beta, float %dt_iru, ptr %dt_L_a, ptr %dt_t_a, ptr %dt_rl_a, ptr %dt_g_a)
+  %dt_ok = icmp sge i32 %dt_rc, 0
+  br i1 %dt_ok, label %m_dt_handled, label %m_gen_init
+
+m_dt_handled:
+  %L_dt = load <4 x float>, ptr %dt_L_a, align 16
+  %dt_is_abs = icmp eq i32 %dt_rc, 2
+  br i1 %dt_is_abs, label %ret_L_dt, label %m_dt_chk_sca
+
+ret_L_dt:
+  ret <4 x float> %L_dt
+
+m_dt_chk_sca:
+  %dt_is_sca = icmp eq i32 %dt_rc, 1
+  br i1 %dt_is_sca, label %m_dt_sca, label %m_dt_unsc
+
+m_dt_sca:
+  %dt_hit_md = icmp sge i32 %depth, %max_depth
+  %dt_b_blk = call i32 @pbrt_spec_is_black(<4 x float> %beta)
+  %dt_ru_blk = call i32 @pbrt_spec_is_black(<4 x float> %r_u)
+  %dt_dead0 = or i32 %dt_b_blk, %dt_ru_blk
+  %dt_dead1 = icmp ne i32 %dt_dead0, 0
+  %dt_stop_sca = or i1 %dt_hit_md, %dt_dead1
+  br i1 %dt_stop_sca, label %ret_L_dt, label %m_dt_sca_go
+
+m_dt_sca_go:
+  %dt_t_v = load float, ptr %dt_t_a, align 4
+  %dt_g_v = load float, ptr %dt_g_a, align 4
+  %depth_dt = add i32 %depth, 1
+  br label %m_sca_nee
+
+m_dt_unsc:
+  %dt_rl_sc = load float, ptr %dt_rl_a, align 4
+  %dt_vrl = call <4 x float> @splat4(float %dt_rl_sc)
+  %rl_dt = fmul <4 x float> %r_l, %dt_vrl
+  %dt_ub_blk = call i32 @pbrt_spec_is_black(<4 x float> %beta)
+  %dt_uru_blk = call i32 @pbrt_spec_is_black(<4 x float> %r_u)
+  %dt_udead0 = or i32 %dt_ub_blk, %dt_uru_blk
+  %dt_udead = icmp ne i32 %dt_udead0, 0
+  br i1 %dt_udead, label %ret_L_dt, label %post_med
 
 m_gen_init:
   call void @pbrt_medium_iter_init_cached(ptr %med_p, %struct.Vec3f %ro, %struct.Vec3f %rd_n, float %tmax_m, <4 x float> %lams, ptr %iter, ptr %mcache, i32 1)
@@ -1302,12 +1379,12 @@ m_sca_gen_ok:
   br i1 %ms_dead, label %ret_L_em, label %m_sca_nee
 
 m_sca_nee:
-  %mt_sca = phi float [ %mt_next, %m_sca_gen_ok ]
-  %g_sca = phi float [ %g_m, %m_sca_gen_ok ]
-  %L_sca_in = phi <4 x float> [ %L_em, %m_sca_gen_ok ]
-  %beta_med_sc_f = phi <4 x float> [ %beta_med_sc, %m_sca_gen_ok ]
-  %ru_med_sc_f = phi <4 x float> [ %ru_med_sc, %m_sca_gen_ok ]
-  %depth_med_f = phi i32 [ %depth_med, %m_sca_gen_ok ]
+  %mt_sca = phi float [ %mt_next, %m_sca_gen_ok ], [ %dt_t_v, %m_dt_sca_go ]
+  %g_sca = phi float [ %g_m, %m_sca_gen_ok ], [ %dt_g_v, %m_dt_sca_go ]
+  %L_sca_in = phi <4 x float> [ %L_em, %m_sca_gen_ok ], [ %L_dt, %m_dt_sca_go ]
+  %beta_med_sc_f = phi <4 x float> [ %beta_med_sc, %m_sca_gen_ok ], [ %beta, %m_dt_sca_go ]
+  %ru_med_sc_f = phi <4 x float> [ %ru_med_sc, %m_sca_gen_ok ], [ %r_u, %m_dt_sca_go ]
+  %depth_med_f = phi i32 [ %depth_med, %m_sca_gen_ok ], [ %depth_dt, %m_dt_sca_go ]
   %mpt = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %ro, %struct.Vec3f %rd_n, float %mt_sca)
   ; SampleT_maj normalizes a copy for distance, but its callback sees -ray.d.
   %wo_m = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
@@ -1377,10 +1454,10 @@ m_unsc_div:
 
 ; --- Unscattered Ray: Miss (Infinite Lights) or Surface Hit ---
 post_med:
-  %L_post = phi <4 x float> [ %L, %trace_ray ], [ %L_ms, %m_unsc_div ]
-  %beta_post = phi <4 x float> [ %beta, %trace_ray ], [ %b_unsc, %m_unsc_div ]
-  %ru_post = phi <4 x float> [ %r_u, %trace_ray ], [ %ru_unsc, %m_unsc_div ]
-  %rl_post = phi <4 x float> [ %r_l, %trace_ray ], [ %rl_unsc, %m_unsc_div ]
+  %L_post = phi <4 x float> [ %L, %trace_ray ], [ %L_ms, %m_unsc_div ], [ %L_dt, %m_dt_unsc ]
+  %beta_post = phi <4 x float> [ %beta, %trace_ray ], [ %b_unsc, %m_unsc_div ], [ %beta, %m_dt_unsc ]
+  %ru_post = phi <4 x float> [ %r_u, %trace_ray ], [ %ru_unsc, %m_unsc_div ], [ %r_u, %m_dt_unsc ]
+  %rl_post = phi <4 x float> [ %r_l, %trace_ray ], [ %rl_unsc, %m_unsc_div ], [ %rl_dt, %m_dt_unsc ]
   br i1 %is_hit, label %on_hit, label %on_miss
 
 on_miss:

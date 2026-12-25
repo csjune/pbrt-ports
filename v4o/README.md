@@ -56,37 +56,31 @@ stay unprofiled in `AUTO` mode. No external scenes or downloaded profiles are ne
 | `PBRT_USE_THIN_LTO` | `OFF` | Use ThinLTO instead of Full LTO when Clang Release LTO is enabled. |
 | `PBRT_BUILD_NATIVE_EXECUTABLE` | `ON` | Passes `-march=native`; set `OFF` for portable CI/distribution binaries. |
 | `PBRT_FLOAT_AS_DOUBLE` | `OFF` | Builds with 64-bit `double` `Float` across the renderer. |
-| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `AUTO` / empty | Train and use a build-local profile, or choose `OFF`, `GENERATE`, or `USE` with an explicit profile. Active PGO enables `PBRT_CONSERVATIVE_FP`; training uses atomic counters. See [image comparisons](../docs/OPTIMIZATIONS.md#profile-guided-builds). |
+| `PBRT_PGO_MODE` / `PBRT_PGO_PROFILE` | `AUTO` / empty | Train and use a build-local profile, or choose `OFF`, `GENERATE`, or `USE` with an explicit profile. Training uses atomic counters and preserves default SIMD/MBVH8 kernels (`-ffp-contract=off` is always enforced). See [image comparisons](../docs/OPTIMIZATIONS.md#profile-guided-builds). |
 | `PBRT_BOLT_RELOCS` | `OFF` | Linux Clang/GCC: keep relocations only in `pbrt`, for a [separate BOLT step](../tools/README.md#bolt-separate-layout-experiment). Use a dedicated build directory with PGO `OFF` or `USE`, never `GENERATE`. |
 | `PBRT_REGENERATE_RGB_TO_SPECTRUM_TABLES` | `OFF` | By default CMake converts the shared canonical [`data/rgbspectrum/*.bin`](../data/rgbspectrum/README.md) tables via `tools/bin_to_rgbspectrum_cpp.py`. Set `ON` to run `rgb2spec_opt` instead. |
 
 ### Optional PGO Build Example (Clang)
 
-For custom training, use separate directories. `AUTO` (when active),
-`GENERATE` and `USE` enable `PBRT_CONSERVATIVE_FP` even when its cache entry
-is `OFF`. For an unprofiled comparison, set `-DPBRT_PGO_MODE=OFF` and
-`-DPBRT_CONSERVATIVE_FP=ON`. GCC and Clang ≥14 builds unconditionally enforce
-`-ffp-contract=off` in both non-PGO and PGO builds; keeping
-`PBRT_CONSERVATIVE_FP=OFF` for non-PGO preserves the AVX2 separable `FLIP` and
-SIMD spectrum/BVH/light kernels, while PGO keeps `PBRT_CONSERVATIVE_FP=ON` for
-conservative kernel parity until a full PGO repeatability matrix validates
-lifting it. With the former `-ffp-contract=fast` setting, PGO
-changed decoded pixels even in scenes with repeatable non-PGO renders. The
-conservative setting also selects different geometry and lighting kernels;
-it does not guarantee deterministic renders. Clang builds track the contents
-of the merged profile, so replacing it at the same path rebuilds the affected
-objects. See the [comparison](../docs/OPTIMIZATIONS.md#profile-guided-builds).
+For custom training, use separate directories. GCC and Clang ≥14 builds
+unconditionally enforce `-ffp-contract=off` in both non-PGO and PGO builds, so
+PGO keeps `PBRT_CONSERVATIVE_FP=OFF` by default (preserving AVX2 separable
+`FLIP` and SIMD spectrum/BVH/light kernels). For an unprofiled comparison, set
+`-DPBRT_PGO_MODE=OFF`. Pass `-DPBRT_CONSERVATIVE_FP=ON` only if you explicitly
+want the conservative fallback kernels. Clang builds track the contents of the
+merged profile, so replacing it at the same path rebuilds the affected objects.
+See the [comparison](../docs/OPTIMIZATIONS.md#profile-guided-builds).
 
 ```sh
 cmake -S v4o -B v4o/build-pgo-gen -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DPBRT_CONSERVATIVE_FP=ON -DPBRT_PGO_MODE=GENERATE
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DPBRT_PGO_MODE=GENERATE
 ninja -C v4o/build-pgo-gen pbrt imgtool
 LLVM_PROFILE_FILE="v4o/build-pgo-gen/pgo_%p_%m.profraw" v4o/build-pgo-gen/pbrt --spp 16 scene.pbrt
 llvm-profdata merge -output=v4o/build-pgo-gen/train.profdata v4o/build-pgo-gen/pgo_*.profraw
 
 cmake -S v4o -B v4o/build-pgo-use -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-  -DPBRT_CONSERVATIVE_FP=ON -DPBRT_PGO_MODE=USE \
+  -DPBRT_PGO_MODE=USE \
   -DPBRT_PGO_PROFILE="$PWD/v4o/build-pgo-gen/train.profdata"
 ninja -C v4o/build-pgo-use pbrt imgtool pbrt_test
 ctest --test-dir v4o/build-pgo-use -R pbrt_unit_test --output-on-failure

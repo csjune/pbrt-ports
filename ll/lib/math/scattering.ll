@@ -10,6 +10,7 @@
 declare float @llvm.sqrt.f32(float)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare float @llvm.fabs.f32(float)
+declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
 declare float @llvm.copysign.f32(float, float)
 declare <4 x float> @llvm.copysign.v4f32(<4 x float>, <4 x float>)
 declare float @llvm.fma.f32(float, float, float)
@@ -242,25 +243,95 @@ entry:
   ret float %r
 }
 
-define dso_local <4 x float> @pbrt_fresnel_complex4(float %cos_i, <4 x float> %eta, <4 x float> %k) alwaysinline nounwind memory(none) {
+; 4-wide SIMD complex_ratio_norm matching scalar @complex_ratio_norm bit-for-bit.
+define internal <4 x float> @complex_ratio_norm4(<4 x float> %nr, <4 x float> %ni, <4 x float> %dr, <4 x float> %di) alwaysinline nounwind memory(none) {
 entry:
-  %r0 = extractelement <4 x float> %eta, i32 0
-  %r1 = extractelement <4 x float> %eta, i32 1
-  %r2 = extractelement <4 x float> %eta, i32 2
-  %r3 = extractelement <4 x float> %eta, i32 3
-  %k0 = extractelement <4 x float> %k, i32 0
-  %k1 = extractelement <4 x float> %k, i32 1
-  %k2 = extractelement <4 x float> %k, i32 2
-  %k3 = extractelement <4 x float> %k, i32 3
-  %f0 = call float @pbrt_fresnel_complex(float %cos_i, float %r0, float %k0)
-  %f1 = call float @pbrt_fresnel_complex(float %cos_i, float %r1, float %k1)
-  %f2 = call float @pbrt_fresnel_complex(float %cos_i, float %r2, float %k2)
-  %f3 = call float @pbrt_fresnel_complex(float %cos_i, float %r3, float %k3)
-  %v0 = insertelement <4 x float> poison, float %f0, i32 0
-  %v1 = insertelement <4 x float> %v0, float %f1, i32 1
-  %v2 = insertelement <4 x float> %v1, float %f2, i32 2
-  %v = insertelement <4 x float> %v2, float %f3, i32 3
-  ret <4 x float> %v
+  %dr2 = fmul <4 x float> %dr, %dr
+  %di2 = fmul <4 x float> %di, %di
+  %norm = fadd <4 x float> %dr2, %di2
+  %scale = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %norm
+  %rr = fmul <4 x float> %nr, %dr
+  %ii = fmul <4 x float> %ni, %di
+  %ir = fmul <4 x float> %ni, %dr
+  %ri = fmul <4 x float> %nr, %di
+  %real = fadd <4 x float> %rr, %ii
+  %imag = fsub <4 x float> %ir, %ri
+  %x = fmul <4 x float> %scale, %real
+  %y = fmul <4 x float> %scale, %imag
+  %x2 = fmul <4 x float> %x, %x
+  %y2 = fmul <4 x float> %y, %y
+  %r = fadd <4 x float> %x2, %y2
+  ret <4 x float> %r
+}
+
+define dso_local <4 x float> @pbrt_fresnel_complex4(float %cos_i, <4 x float> %er, <4 x float> %ei) alwaysinline nounwind memory(none) {
+entry:
+  %ci_s = call float @pbrt_clampf(float %cos_i, float 0.0, float 1.0)
+  %ci2_s = fmul float %ci_s, %ci_s
+  %s2_s = fsub float 1.0, %ci2_s
+  %ci0 = insertelement <4 x float> poison, float %ci_s, i32 0
+  %ci = shufflevector <4 x float> %ci0, <4 x float> poison, <4 x i32> zeroinitializer
+  %s2_0 = insertelement <4 x float> poison, float %s2_s, i32 0
+  %s2 = shufflevector <4 x float> %s2_0, <4 x float> poison, <4 x i32> zeroinitializer
+  ; z = 1 - sin^2(theta_i) / eta^2
+  %rr = fmul <4 x float> %er, %er
+  %ii = fmul <4 x float> %ei, %ei
+  %ri = fmul <4 x float> %er, %ei
+  %re = fsub <4 x float> %rr, %ii
+  %im = fadd <4 x float> %ri, %ri
+  %rr2 = fmul <4 x float> %re, %re
+  %ii2 = fmul <4 x float> %im, %im
+  %norm = fadd <4 x float> %rr2, %ii2
+  %scale = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %norm
+  %nr = fmul <4 x float> %s2, %re
+  %ni = fmul <4 x float> %s2, %im
+  %add = fmul <4 x float> zeroinitializer, %im
+  %sub = fmul <4 x float> zeroinitializer, %re
+  %numr = fadd <4 x float> %nr, %add
+  %numi = fsub <4 x float> %sub, %ni
+  %qr = fmul <4 x float> %scale, %numr
+  %qi = fmul <4 x float> %scale, %numi
+  %zr = fsub <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %qr
+  %zi = fsub <4 x float> zeroinitializer, %qi
+  ; Principal square root using abs(z.re) (matches scalar @pbrt_fresnel_complex)
+  %zr2 = fmul <4 x float> %zr, %zr
+  %zi2 = fmul <4 x float> %zi, %zi
+  %m2 = fadd <4 x float> %zr2, %zi2
+  %mag = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %m2)
+  %abs = call <4 x float> @llvm.fabs.v4f32(<4 x float> %zr)
+  %sum = fadd <4 x float> %mag, %abs
+  %half = fmul <4 x float> <float 0.5, float 0.5, float 0.5, float 0.5>, %sum
+  %t1 = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %half)
+  %num = fmul <4 x float> <float 0.5, float 0.5, float 0.5, float 0.5>, %zi
+  %t2 = fdiv <4 x float> %num, %t1
+  %a = call <4 x float> @llvm.fabs.v4f32(<4 x float> %t2)
+  %b = call <4 x float> @llvm.copysign.v4f32(<4 x float> %t1, <4 x float> %zi)
+  %pos = fcmp oge <4 x float> %zr, zeroinitializer
+  %x = select <4 x i1> %pos, <4 x float> %t1, <4 x float> %a
+  %y = select <4 x i1> %pos, <4 x float> %t2, <4 x float> %b
+  %zero = fcmp oeq <4 x float> %mag, zeroinitializer
+  %tr = select <4 x i1> %zero, <4 x float> zeroinitializer, <4 x float> %x
+  %ti = select <4 x i1> %zero, <4 x float> zeroinitializer, <4 x float> %y
+  %cr = fmul <4 x float> %er, %ci
+  %cis = fmul <4 x float> %ei, %ci
+  %pnr = fsub <4 x float> %cr, %tr
+  %pni = fsub <4 x float> %cis, %ti
+  %pdr = fadd <4 x float> %cr, %tr
+  %pdi = fadd <4 x float> %cis, %ti
+  %rp = call <4 x float> @complex_ratio_norm4(<4 x float> %pnr, <4 x float> %pni, <4 x float> %pdr, <4 x float> %pdi)
+  %ertr = fmul <4 x float> %er, %tr
+  %eiti = fmul <4 x float> %ei, %ti
+  %erti = fmul <4 x float> %er, %ti
+  %eitr = fmul <4 x float> %ei, %tr
+  %ectr = fsub <4 x float> %ertr, %eiti
+  %ecti = fadd <4 x float> %erti, %eitr
+  %snr = fsub <4 x float> %ci, %ectr
+  %sni = fsub <4 x float> zeroinitializer, %ecti
+  %sdr = fadd <4 x float> %ci, %ectr
+  %rs = call <4 x float> @complex_ratio_norm4(<4 x float> %snr, <4 x float> %sni, <4 x float> %sdr, <4 x float> %ecti)
+  %total = fadd <4 x float> %rp, %rs
+  %r = fmul <4 x float> <float 0.5, float 0.5, float 0.5, float 0.5>, %total
+  ret <4 x float> %r
 }
 
 ; ============================================================================

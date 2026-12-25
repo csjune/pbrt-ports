@@ -324,6 +324,7 @@ typedef SampledSpectrum (*PbrtLiFn)(const PbrtScene *scene,
 typedef struct WorkerNvdbCache {
     alignas(64) CNanoVdbAccessor acc_d;
     CNanoVdbAccessor acc_t;
+    PbrtBlackbodyCache bb_cache;
 } WorkerNvdbCache;
 
 struct RayTileCtx {
@@ -790,28 +791,37 @@ static SampledSpectrum volpath_sample_ld(const PbrtScene *scene,
                                                                     light_ray.medium_id);
                 if (med) {
                     Float seg_t = hit ? t_hit : (PBRT_F(1.0) - PBRT_SHADOW_EPS);
-                    Float u_maj = pbrt_rng_float(&rng);
-                    SampledSpectrum T_maj;
-                    if (med->kind == PBRT_MEDIUM_NANOVDB && med->nvdb_density != nullptr) {
-                        T_maj = pbrt_nvdb_sample_t_maj_shadow(med, light_ray, seg_t, u_maj,
-                                                               &rng, swl, nvdb ? &nvdb->acc_d : nullptr,
-                                                               &T_ray, &r_l, &r_u);
-                    } else {
-                        VolShadowTMajCtx sctx = { T_ray, r_l, r_u, &rng };
-                        T_maj = pbrt_sample_t_maj(med, light_ray, seg_t, u_maj,
-                                                  &rng, swl,
-                                                  volpath_shadow_tmaj_cb, &sctx);
-                        T_ray = sctx.T_ray;
-                        r_l   = sctx.r_l;
-                        r_u   = sctx.r_u;
+                    bool handled_achrom = false;
+                    if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
+                        handled_achrom = pbrt_medium_nvdb_ratio_track_achrom_acc(
+                            med, light_ray, seg_t, &rng,
+                            nvdb ? &nvdb->acc_d : nullptr,
+                            &T_ray, &r_l, &r_u);
                     }
-                    if (!(T_maj[0] > PBRT_F(0.0)) || !cf_isfinite(T_maj[0])) {
-                        T_ray = spec_zero();
-                    } else {
-                        SampledSpectrum tr_rem = T_maj / spec_splat(T_maj[0]);
-                        T_ray = T_ray * tr_rem;
-                        r_l   = r_l * tr_rem;
-                        r_u   = r_u * tr_rem;
+                    if (!handled_achrom) {
+                        Float u_maj = pbrt_rng_float(&rng);
+                        SampledSpectrum T_maj;
+                        if (med->kind == PBRT_MEDIUM_NANOVDB && med->nvdb_density != nullptr) {
+                            T_maj = pbrt_nvdb_sample_t_maj_shadow(med, light_ray, seg_t, u_maj,
+                                                                   &rng, swl, nvdb ? &nvdb->acc_d : nullptr,
+                                                                   &T_ray, &r_l, &r_u);
+                        } else {
+                            VolShadowTMajCtx sctx = { T_ray, r_l, r_u, &rng };
+                            T_maj = pbrt_sample_t_maj(med, light_ray, seg_t, u_maj,
+                                                      &rng, swl,
+                                                      volpath_shadow_tmaj_cb, &sctx);
+                            T_ray = sctx.T_ray;
+                            r_l   = sctx.r_l;
+                            r_u   = sctx.r_u;
+                        }
+                        if (!(T_maj[0] > PBRT_F(0.0)) || !cf_isfinite(T_maj[0])) {
+                            T_ray = spec_zero();
+                        } else {
+                            SampledSpectrum tr_rem = T_maj / spec_splat(T_maj[0]);
+                            T_ray = T_ray * tr_rem;
+                            r_l   = r_l * tr_rem;
+                            r_u   = r_u * tr_rem;
+                        }
                     }
                 }
             }
@@ -1014,44 +1024,39 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                 PbrtRNG rng = pbrt_rng_make(h0, h1);
                 Float u_maj = pbrt_sampler_get_1d(sampler);
 
-                SampledSpectrum T_maj;
-                if (med->kind == PBRT_MEDIUM_NANOVDB && med->nvdb_density != nullptr) {
-                    Vec3f p_scat = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
-                    SampledSpectrum sigma_s_scat = spec_zero();
-                    Float g_scat = PBRT_F(0.0);
-                    PbrtNvdbStepStatus st = pbrt_nvdb_sample_t_maj_volpath(
-                        med, rd.ray, t_max, u_maj, &rng, swl,
+                bool handled_achrom = false;
+                if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
+                    Float ru_avg = spec_avg(r_u);
+                    Float inv_ru_avg = (ru_avg > PBRT_F(0.0) && cf_isfinite(ru_avg))
+                                       ? (PBRT_F(1.0) / ru_avg) : PBRT_F(0.0);
+                    Float dt_t = PBRT_F(0.0), dt_rl_scale = PBRT_F(1.0), dt_g = PBRT_F(0.0);
+                    i32 rc = pbrt_medium_nvdb_delta_track_achrom_acc(
+                        med, rd.ray, t_max, u_maj, &rng,
                         nvdb ? &nvdb->acc_d : nullptr,
                         nvdb ? &nvdb->acc_t : nullptr,
-                        depth, rctx->max_depth,
-                        &L, &beta, &r_u, &r_l,
-                        &T_maj, &p_scat, &sigma_s_scat, &g_scat);
-                    if (st == PBRT_NVDB_STEP_TERMINATED || !spec_any_nonzero(beta) || !spec_any_nonzero(r_u))
-                        return L;
-                    if (st == PBRT_NVDB_STEP_SCATTERED) {
-                        if (depth++ >= rctx->max_depth)
+                        nvdb ? &nvdb->bb_cache : nullptr,
+                        swl, depth < rctx->max_depth, beta, inv_ru_avg, &L,
+                        &dt_t, &dt_rl_scale, &dt_g);
+                    if (rc >= 0) {
+                        handled_achrom = true;
+                        if (rc == 2 || !spec_any_nonzero(beta) || !spec_any_nonzero(r_u))
                             return L;
-                        Float pdf = T_maj[0] * sigma_s_scat[0];
-                        if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf))
-                            return L;
-                        SampledSpectrum weight = (T_maj * sigma_s_scat) / spec_splat(pdf);
-                        beta = beta * weight;
-                        r_u  = r_u * weight;
-                        if (!spec_all_finite(beta) || !spec_all_finite(r_u))
-                            return L;
-                        if (spec_any_nonzero(beta) && spec_any_nonzero(r_u)) {
+                        if (rc == 1) {
+                            if (depth++ >= rctx->max_depth)
+                                return L;
+                            Vec3f p_scat = ray_at(rd.ray, dt_t);
                             Vec3f wo = v3_neg(rd.ray.d);
                             L = L + volpath_sample_ld(scene, rctx,
                                                       nullptr, nullptr,
                                                       p_scat, wo, rd.ray.time,
-                                                      g_scat, rd.ray.medium_id,
+                                                      dt_g, rd.ray.medium_id,
                                                       swl, sampler,
                                                       beta, r_u,
                                                       nvdb,
                                                       ray_count);
                             Vec2f u_ph = pbrt_sampler_get_2d(sampler);
                             Float ph_pdf = PBRT_F(0.0);
-                            Vec3f wi = pbrt_sample_hg(wo, g_scat, u_ph, &ph_pdf);
+                            Vec3f wi = pbrt_sample_hg(wo, dt_g, u_ph, &ph_pdf);
                             if (!(ph_pdf > PBRT_F(0.0)) || !cf_isfinite(ph_pdf))
                                 return L;
                             r_l = r_u / spec_splat(ph_pdf);
@@ -1061,45 +1066,100 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
                             any_non_specular_bounces = true;
                             continue;
                         }
-                        return L;
+                        r_l = r_l * spec_splat(dt_rl_scale);
+                        if (!spec_all_finite(r_l))
+                            return L;
                     }
-                } else {
-                    VolPathTMajCtx mctx = {
-                        .scene = scene,
-                        .rctx = rctx,
-                        .swl = swl,
-                        .sampler = sampler,
-                        .rng = &rng,
-                        .rd = &rd,
-                        .L = &L,
-                        .beta = &beta,
-                        .r_u = &r_u,
-                        .r_l = &r_l,
-                        .prev_intr_ctx = &prev_intr_ctx,
-                        .depth = &depth,
-                        .max_depth = rctx->max_depth,
-                        .specular_bounce = &specular_bounce,
-                        .any_non_specular_bounces = &any_non_specular_bounces,
-                        .scattered = false,
-                        .terminated = false,
-                        .ray_count = ray_count,
-                    };
-                    T_maj = pbrt_sample_t_maj(med, rd.ray, t_max, u_maj,
-                                              &rng, swl, volpath_tmaj_cb, &mctx);
-                    if (mctx.terminated || !spec_any_nonzero(beta) || !spec_any_nonzero(r_u))
-                        return L;
-                    if (mctx.scattered)
-                        continue;
                 }
 
-                if (!(T_maj[0] > PBRT_F(0.0)) || !cf_isfinite(T_maj[0]))
-                    return L;
-                SampledSpectrum tr_ratio = T_maj / spec_splat(T_maj[0]);
-                beta = beta * tr_ratio;
-                r_u  = r_u * tr_ratio;
-                r_l  = r_l * tr_ratio;
-                if (!spec_all_finite(beta) || !spec_all_finite(r_u) || !spec_all_finite(r_l))
-                    return L;
+                if (!handled_achrom) {
+                    SampledSpectrum T_maj;
+                    if (med->kind == PBRT_MEDIUM_NANOVDB && med->nvdb_density != nullptr) {
+                        Vec3f p_scat = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
+                        SampledSpectrum sigma_s_scat = spec_zero();
+                        Float g_scat = PBRT_F(0.0);
+                        PbrtNvdbStepStatus st = pbrt_nvdb_sample_t_maj_volpath(
+                            med, rd.ray, t_max, u_maj, &rng, swl,
+                            nvdb ? &nvdb->acc_d : nullptr,
+                            nvdb ? &nvdb->acc_t : nullptr,
+                            depth, rctx->max_depth,
+                            &L, &beta, &r_u, &r_l,
+                            &T_maj, &p_scat, &sigma_s_scat, &g_scat);
+                        if (st == PBRT_NVDB_STEP_TERMINATED || !spec_any_nonzero(beta) || !spec_any_nonzero(r_u))
+                            return L;
+                        if (st == PBRT_NVDB_STEP_SCATTERED) {
+                            if (depth++ >= rctx->max_depth)
+                                return L;
+                            Float pdf = T_maj[0] * sigma_s_scat[0];
+                            if (!(pdf > PBRT_F(0.0)) || !cf_isfinite(pdf))
+                                return L;
+                            SampledSpectrum weight = (T_maj * sigma_s_scat) / spec_splat(pdf);
+                            beta = beta * weight;
+                            r_u  = r_u * weight;
+                            if (!spec_all_finite(beta) || !spec_all_finite(r_u))
+                                return L;
+                            if (spec_any_nonzero(beta) && spec_any_nonzero(r_u)) {
+                                Vec3f wo = v3_neg(rd.ray.d);
+                                L = L + volpath_sample_ld(scene, rctx,
+                                                          nullptr, nullptr,
+                                                          p_scat, wo, rd.ray.time,
+                                                          g_scat, rd.ray.medium_id,
+                                                          swl, sampler,
+                                                          beta, r_u,
+                                                          nvdb,
+                                                          ray_count);
+                                Vec2f u_ph = pbrt_sampler_get_2d(sampler);
+                                Float ph_pdf = PBRT_F(0.0);
+                                Vec3f wi = pbrt_sample_hg(wo, g_scat, u_ph, &ph_pdf);
+                                if (!(ph_pdf > PBRT_F(0.0)) || !cf_isfinite(ph_pdf))
+                                    return L;
+                                r_l = r_u / spec_splat(ph_pdf);
+                                prev_intr_ctx = pbrt_light_ctx_point(p_scat, rd.ray.time);
+                                rd = ray_diff_from_ray(ray_make(p_scat, wi, rd.ray.time, rd.ray.medium_id));
+                                specular_bounce = false;
+                                any_non_specular_bounces = true;
+                                continue;
+                            }
+                            return L;
+                        }
+                    } else {
+                        VolPathTMajCtx mctx = {
+                            .scene = scene,
+                            .rctx = rctx,
+                            .swl = swl,
+                            .sampler = sampler,
+                            .rng = &rng,
+                            .rd = &rd,
+                            .L = &L,
+                            .beta = &beta,
+                            .r_u = &r_u,
+                            .r_l = &r_l,
+                            .prev_intr_ctx = &prev_intr_ctx,
+                            .depth = &depth,
+                            .max_depth = rctx->max_depth,
+                            .specular_bounce = &specular_bounce,
+                            .any_non_specular_bounces = &any_non_specular_bounces,
+                            .scattered = false,
+                            .terminated = false,
+                            .ray_count = ray_count,
+                        };
+                        T_maj = pbrt_sample_t_maj(med, rd.ray, t_max, u_maj,
+                                                  &rng, swl, volpath_tmaj_cb, &mctx);
+                        if (mctx.terminated || !spec_any_nonzero(beta) || !spec_any_nonzero(r_u))
+                            return L;
+                        if (mctx.scattered)
+                            continue;
+                    }
+
+                    if (!(T_maj[0] > PBRT_F(0.0)) || !cf_isfinite(T_maj[0]))
+                        return L;
+                    SampledSpectrum tr_ratio = T_maj / spec_splat(T_maj[0]);
+                    beta = beta * tr_ratio;
+                    r_u  = r_u * tr_ratio;
+                    r_l  = r_l * tr_ratio;
+                    if (!spec_all_finite(beta) || !spec_all_finite(r_u) || !spec_all_finite(r_l))
+                        return L;
+                }
             }
         }
 

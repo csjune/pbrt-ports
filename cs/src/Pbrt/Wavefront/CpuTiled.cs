@@ -99,6 +99,7 @@ internal sealed class DirectCPUAggregate : WavefrontAggregate
     {
         ParallelFor(0, shadowRayQueue.Size(), (long start, long end) =>
         {
+            NanoVDBFastAccessor nvdbAcc = default;
             for (long index = start; index < end; ++index)
             {
                 ref readonly ShadowRayWorkItem sr = ref shadowRayQueue[(int)index];
@@ -124,16 +125,23 @@ internal sealed class DirectCPUAggregate : WavefrontAggregate
                     if (ray.medium != null)
                     {
                         Float tEnd = !hit ? tMax : (Distance(ray.o, si.intr.p()) / Length(ray.d));
-                        Float u = rng.Uniform<Float>();
-                        DirectShadowTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
-                        SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb);
-                        if (T_maj[0] == 0)
-                            T_ray = new SampledSpectrum(0f);
+                        if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
+                        {
+                            nvdb.RatioTrackAchromaticLd(ray, tEnd, ref rng, ref nvdbAcc, ref T_ray, ref r_l, ref r_u);
+                        }
                         else
                         {
-                            T_ray *= T_maj / T_maj[0];
-                            r_l *= T_maj / T_maj[0];
-                            r_u *= T_maj / T_maj[0];
+                            Float u = rng.Uniform<Float>();
+                            DirectShadowTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
+                            SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb, ref nvdbAcc);
+                            if (T_maj[0] == 0)
+                                T_ray = new SampledSpectrum(0f);
+                            else
+                            {
+                                T_ray *= T_maj / T_maj[0];
+                                r_l *= T_maj / T_maj[0];
+                                r_u *= T_maj / T_maj[0];
+                            }
                         }
                     }
 
@@ -567,20 +575,53 @@ public sealed partial class WavefrontPathIntegrator
 
             SampledSpectrum L = new(0f);
             bool scattered = false;
-            Float uMode = rng.Uniform<Float>();
-            TileMediumCallback cb = new(w.depth, maxDepth, w.etaScale, w.pixelIndex, in ray, in lambda,
-                                        st.mediumScatterQueue, ref beta, ref r_u, ref r_l, ref L, ref scattered,
-                                        ref uMode);
-            SampledSpectrum T_maj = SampleT_maj(ray, tMax, uDist, ref rng, lambda, ref cb);
-            if (!scattered && beta.IsNonZero())
+            if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
             {
-                if (T_maj[0] == 0)
+                Float ruAvg = r_u.Average();
+                Float invRuAvg = (ruAvg > 0 && IsFinite(ruAvg)) ? (1 / ruAvg) : 0;
+                MediumTrackingResult tr = nvdb.DeltaTrackAchromatic(
+                    ray, tMax, uDist, ref rng, ref nvdbAcc, lambda,
+                    w.depth < maxDepth, beta, invRuAvg, ref L,
+                    out _, out Point3f pScat, out Float rlScale, out HGPhaseFunction scatterPhase);
+                if (tr == MediumTrackingResult.Absorbed)
+                {
                     beta = new SampledSpectrum(0f);
+                }
+                else if (tr == MediumTrackingResult.Scattered)
+                {
+                    if (w.depth < maxDepth && beta.IsNonZero() && r_u.IsNonZero())
+                    {
+                        st.mediumScatterQueue.Push(new MediumScatterWorkItem
+                        {
+                            p = pScat, depth = w.depth, lambda = lambda, beta = beta, r_u = r_u,
+                            phase = scatterPhase, wo = -ray.d, time = ray.time, etaScale = w.etaScale,
+                            medium = ray.medium, pixelIndex = w.pixelIndex
+                        });
+                    }
+                    scattered = true;
+                }
                 else
                 {
-                    beta *= T_maj / T_maj[0];
-                    r_u *= T_maj / T_maj[0];
-                    r_l *= T_maj / T_maj[0];
+                    r_l *= rlScale;
+                }
+            }
+            else
+            {
+                Float uMode = rng.Uniform<Float>();
+                TileMediumCallback cb = new(w.depth, maxDepth, w.etaScale, w.pixelIndex, in ray, in lambda,
+                                            st.mediumScatterQueue, ref beta, ref r_u, ref r_l, ref L, ref scattered,
+                                            ref uMode);
+                SampledSpectrum T_maj = SampleT_maj(ray, tMax, uDist, ref rng, lambda, ref cb, ref nvdbAcc);
+                if (!scattered && beta.IsNonZero())
+                {
+                    if (T_maj[0] == 0)
+                        beta = new SampledSpectrum(0f);
+                    else
+                    {
+                        beta *= T_maj / T_maj[0];
+                        r_u *= T_maj / T_maj[0];
+                        r_l *= T_maj / T_maj[0];
+                    }
                 }
             }
             if (L)
@@ -971,16 +1012,23 @@ public sealed partial class WavefrontPathIntegrator
                     if (ray.medium != null)
                     {
                         Float tEnd = !hit ? tMax : (Distance(ray.o, si.intr.p()) / Length(ray.d));
-                        Float u = rng.Uniform<Float>();
-                        TileShadowTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
-                        SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb);
-                        if (T_maj[0] == 0)
-                            T_ray = new SampledSpectrum(0f);
+                        if (ray.medium is NanoVDBMedium nvdb && nvdb.IsAchromatic)
+                        {
+                            nvdb.RatioTrackAchromaticLd(ray, tEnd, ref rng, ref nvdbAcc, ref T_ray, ref r_l, ref r_u);
+                        }
                         else
                         {
-                            T_ray *= T_maj / T_maj[0];
-                            r_l *= T_maj / T_maj[0];
-                            r_u *= T_maj / T_maj[0];
+                            Float u = rng.Uniform<Float>();
+                            TileShadowTrCallback cb = new(ref T_ray, ref r_l, ref r_u);
+                            SampledSpectrum T_maj = SampleT_maj(ray, tEnd, u, ref rng, lambda, ref cb, ref nvdbAcc);
+                            if (T_maj[0] == 0)
+                                T_ray = new SampledSpectrum(0f);
+                            else
+                            {
+                                T_ray *= T_maj / T_maj[0];
+                                r_l *= T_maj / T_maj[0];
+                                r_u *= T_maj / T_maj[0];
+                            }
                         }
                     }
 

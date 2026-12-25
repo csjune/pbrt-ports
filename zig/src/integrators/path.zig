@@ -185,6 +185,7 @@ const TileNvdbCache = struct {
     has_t: bool = false,
     acc_d: nanovdb.NanoVdbAccessor = undefined,
     acc_t: nanovdb.NanoVdbAccessor = undefined,
+    bb_cache: spec.BlackbodyCache = .{},
 
     inline fn getDensity(self: *TileNvdbCache, dg: *const nanovdb.NanoVdbGrid) *nanovdb.NanoVdbAccessor {
         if (!self.has_d or self.acc_d.grid != dg) {
@@ -728,51 +729,67 @@ fn volpathSampleLd(
             if (light_ray.medium_id >= 0) {
                 if (scene.media.getConst(light_ray.medium_id)) |med| {
                     const seg_t: Float = if (maybe_hit) |h| h.t_hit else (1.0 - common.shadow_eps);
-                    const u_maj = rng.nextFloat();
-                    var T_maj: SampledSpectrum = undefined;
-                    if (med.* == .nanovdb and med.nanovdb.nvdb_density != null) {
-                        const dg = med.nanovdb.nvdb_density.?;
+                    var handled_achrom = false;
+                    if (med.* == .nanovdb and med.nanovdb.tracking.density != null) {
+                        const dg = med.nanovdb.tracking.density.?;
                         const acc_d: ?*nanovdb.NanoVdbAccessor = if (nvdb) |nc| nc.getDensity(dg) else null;
-                        T_maj = med.nanovdb.sampleTMajShadow(
+                        handled_achrom = med.ratioTrackAchromaticAcc(
                             light_ray,
                             seg_t,
-                            u_maj,
                             &rng,
-                            swl,
                             acc_d,
                             &T_ray,
                             &r_l,
                             &r_u,
                         );
-                    } else {
-                        var sctx = VolShadowTMajCtx{
-                            .T_ray = T_ray,
-                            .r_l = r_l,
-                            .r_u = r_u,
-                            .rng = &rng,
-                        };
-                        T_maj = media.sampleTMaj(
-                            med,
-                            light_ray,
-                            seg_t,
-                            u_maj,
-                            &rng,
-                            swl,
-                            &sctx,
-                            volpathShadowTMajCb,
-                        );
-                        T_ray = sctx.T_ray;
-                        r_l = sctx.r_l;
-                        r_u = sctx.r_u;
                     }
+                    if (!handled_achrom) {
+                        const u_maj = rng.nextFloat();
+                        var T_maj: SampledSpectrum = undefined;
+                        if (med.* == .nanovdb and med.nanovdb.nvdb_density != null) {
+                            const dg = med.nanovdb.nvdb_density.?;
+                            const acc_d: ?*nanovdb.NanoVdbAccessor = if (nvdb) |nc| nc.getDensity(dg) else null;
+                            T_maj = med.nanovdb.sampleTMajShadow(
+                                light_ray,
+                                seg_t,
+                                u_maj,
+                                &rng,
+                                swl,
+                                acc_d,
+                                &T_ray,
+                                &r_l,
+                                &r_u,
+                            );
+                        } else {
+                            var sctx = VolShadowTMajCtx{
+                                .T_ray = T_ray,
+                                .r_l = r_l,
+                                .r_u = r_u,
+                                .rng = &rng,
+                            };
+                            T_maj = media.sampleTMaj(
+                                med,
+                                light_ray,
+                                seg_t,
+                                u_maj,
+                                &rng,
+                                swl,
+                                &sctx,
+                                volpathShadowTMajCb,
+                            );
+                            T_ray = sctx.T_ray;
+                            r_l = sctx.r_l;
+                            r_u = sctx.r_u;
+                        }
 
-                    if (!(T_maj[0] > 0.0) or !math.cfIsfinite(T_maj[0])) {
-                        T_ray = spec.specZero();
-                    } else {
-                        const tr_rem = T_maj / spec.specSplat(T_maj[0]);
-                        T_ray = T_ray * tr_rem;
-                        r_l = r_l * tr_rem;
-                        r_u = r_u * tr_rem;
+                        if (!(T_maj[0] > 0.0) or !math.cfIsfinite(T_maj[0])) {
+                            T_ray = spec.specZero();
+                        } else {
+                            const tr_rem = T_maj / spec.specSplat(T_maj[0]);
+                            T_ray = T_ray * tr_rem;
+                            r_l = r_l * tr_rem;
+                            r_u = r_u * tr_rem;
+                        }
                     }
                 }
             }
@@ -988,55 +1005,52 @@ fn volpathLi(
                 var rng = PbrtRNG.init(h0, h1);
                 const u_maj = sampler.get1D();
 
-                var T_maj: SampledSpectrum = undefined;
-                if (med.* == .nanovdb and med.nanovdb.nvdb_density != null) {
+                var handled_achrom = false;
+                if (med.* == .nanovdb and med.nanovdb.tracking.density != null) {
                     const nv = &med.nanovdb;
-                    const dg = nv.nvdb_density.?;
+                    const dg = nv.tracking.density.?;
                     const acc_d: ?*nanovdb.NanoVdbAccessor = if (nvdb) |nc| nc.getDensity(dg) else null;
                     const acc_t: ?*nanovdb.NanoVdbAccessor = if (nv.nvdb_temperature) |tg|
                         (if (nvdb) |nc| nc.getTemperature(tg) else null)
                     else
                         null;
-                    const nv_out = nv.sampleTMajVolpath(
+                    const bb_ptr: ?*spec.BlackbodyCache = if (nvdb) |nc| &nc.bb_cache else null;
+                    const ru_avg = spec.specAvg(r_u);
+                    const inv_ru_avg: Float = if (ru_avg > 0.0 and math.cfIsfinite(ru_avg)) (1.0 / ru_avg) else 0.0;
+                    const dt = med.deltaTrackAchromaticAcc(
                         rd.ray,
                         t_max,
                         u_maj,
                         &rng,
-                        swl,
                         acc_d,
                         acc_t,
-                        depth,
-                        rctx.max_depth,
+                        bb_ptr,
+                        swl,
+                        depth < rctx.max_depth,
+                        beta,
+                        inv_ru_avg,
                         &L,
-                        &beta,
-                        &r_u,
-                        &r_l,
                     );
-                    T_maj = nv_out.T_maj;
-                    if (nv_out.status == .terminated or !spec.specAnyNonzero(beta) or !spec.specAnyNonzero(r_u)) {
-                        return L;
-                    }
-                    if (nv_out.status == .scattered) {
-                        const cur_depth = depth;
-                        depth += 1;
-                        if (cur_depth >= rctx.max_depth) return L;
-                        const pdf = T_maj[0] * nv_out.sigma_s[0];
-                        if (!(pdf > 0.0) or !math.cfIsfinite(pdf)) return L;
-                        const weight = (T_maj * nv_out.sigma_s) / spec.specSplat(pdf);
-                        beta = beta * weight;
-                        r_u = r_u * weight;
-                        if (!specAllFinite(beta) or !specAllFinite(r_u)) return L;
-                        if (spec.specAnyNonzero(beta) and spec.specAnyNonzero(r_u)) {
+                    if (dt.status != .not_eligible) {
+                        handled_achrom = true;
+                        if (dt.status == .absorbed or !spec.specAnyNonzero(beta) or !spec.specAnyNonzero(r_u)) {
+                            return L;
+                        }
+                        if (dt.status == .scattered) {
+                            const cur_depth = depth;
+                            depth += 1;
+                            if (cur_depth >= rctx.max_depth) return L;
+                            const p_scat = rd.ray.at(dt.t);
                             const wo = rd.ray.d.neg();
                             L = L + volpathSampleLd(
                                 scene,
                                 rctx,
                                 null,
                                 null,
-                                nv_out.p_scatter,
+                                p_scat,
                                 wo,
                                 rd.ray.time,
-                                nv_out.g,
+                                dt.g,
                                 rd.ray.medium_id,
                                 swl,
                                 sampler,
@@ -1047,61 +1061,136 @@ fn volpathLi(
                             );
                             const u_ph = sampler.get2D();
                             var ph_pdf: Float = 0.0;
-                            const wi = sampling.sampleHg(wo, nv_out.g, u_ph, &ph_pdf);
+                            const wi = sampling.sampleHg(wo, dt.g, u_ph, &ph_pdf);
                             if (!(ph_pdf > 0.0) or !math.cfIsfinite(ph_pdf)) return L;
                             r_l = r_u / spec.specSplat(ph_pdf);
-                            prev_intr_ctx = LightSampleContext.point(nv_out.p_scatter, rd.ray.time);
-                            rd = rayDiffFromRay(Ray.init(nv_out.p_scatter, wi, rd.ray.time, rd.ray.medium_id));
+                            prev_intr_ctx = LightSampleContext.point(p_scat, rd.ray.time);
+                            rd = rayDiffFromRay(Ray.init(p_scat, wi, rd.ray.time, rd.ray.medium_id));
                             specular_bounce = false;
                             any_non_specular_bounces = true;
                             continue;
                         }
-                        return L;
+                        r_l = r_l * spec.specSplat(dt.rl_scale);
+                        if (!specAllFinite(r_l)) return L;
                     }
-                } else {
-                    var mctx = VolPathTMajCtx{
-                        .scene = scene,
-                        .rctx = rctx,
-                        .swl = swl,
-                        .sampler = sampler,
-                        .rng = &rng,
-                        .rd = &rd,
-                        .L = &L,
-                        .beta = &beta,
-                        .r_u = &r_u,
-                        .r_l = &r_l,
-                        .prev_intr_ctx = &prev_intr_ctx,
-                        .depth = &depth,
-                        .max_depth = rctx.max_depth,
-                        .specular_bounce = &specular_bounce,
-                        .any_non_specular_bounces = &any_non_specular_bounces,
-                        .scattered = false,
-                        .terminated = false,
-                        .nvdb = nvdb,
-                        .ray_count = ray_count,
-                    };
-                    T_maj = media.sampleTMaj(
-                        med,
-                        rd.ray,
-                        t_max,
-                        u_maj,
-                        &rng,
-                        swl,
-                        &mctx,
-                        volpathTMajCb,
-                    );
-                    if (mctx.terminated or !spec.specAnyNonzero(beta) or !spec.specAnyNonzero(r_u)) {
-                        return L;
-                    }
-                    if (mctx.scattered) continue;
                 }
 
-                if (!(T_maj[0] > 0.0) or !math.cfIsfinite(T_maj[0])) return L;
-                const tr_ratio = T_maj / spec.specSplat(T_maj[0]);
-                beta = beta * tr_ratio;
-                r_u = r_u * tr_ratio;
-                r_l = r_l * tr_ratio;
-                if (!specAllFinite(beta) or !specAllFinite(r_u) or !specAllFinite(r_l)) return L;
+                if (!handled_achrom) {
+                    var T_maj: SampledSpectrum = undefined;
+                    if (med.* == .nanovdb and med.nanovdb.nvdb_density != null) {
+                        const nv = &med.nanovdb;
+                        const dg = nv.nvdb_density.?;
+                        const acc_d: ?*nanovdb.NanoVdbAccessor = if (nvdb) |nc| nc.getDensity(dg) else null;
+                        const acc_t: ?*nanovdb.NanoVdbAccessor = if (nv.nvdb_temperature) |tg|
+                            (if (nvdb) |nc| nc.getTemperature(tg) else null)
+                        else
+                            null;
+                        const nv_out = nv.sampleTMajVolpath(
+                            rd.ray,
+                            t_max,
+                            u_maj,
+                            &rng,
+                            swl,
+                            acc_d,
+                            acc_t,
+                            depth,
+                            rctx.max_depth,
+                            &L,
+                            &beta,
+                            &r_u,
+                            &r_l,
+                        );
+                        T_maj = nv_out.T_maj;
+                        if (nv_out.status == .terminated or !spec.specAnyNonzero(beta) or !spec.specAnyNonzero(r_u)) {
+                            return L;
+                        }
+                        if (nv_out.status == .scattered) {
+                            const cur_depth = depth;
+                            depth += 1;
+                            if (cur_depth >= rctx.max_depth) return L;
+                            const pdf = T_maj[0] * nv_out.sigma_s[0];
+                            if (!(pdf > 0.0) or !math.cfIsfinite(pdf)) return L;
+                            const weight = (T_maj * nv_out.sigma_s) / spec.specSplat(pdf);
+                            beta = beta * weight;
+                            r_u = r_u * weight;
+                            if (!specAllFinite(beta) or !specAllFinite(r_u)) return L;
+                            if (spec.specAnyNonzero(beta) and spec.specAnyNonzero(r_u)) {
+                                const wo = rd.ray.d.neg();
+                                L = L + volpathSampleLd(
+                                    scene,
+                                    rctx,
+                                    null,
+                                    null,
+                                    nv_out.p_scatter,
+                                    wo,
+                                    rd.ray.time,
+                                    nv_out.g,
+                                    rd.ray.medium_id,
+                                    swl,
+                                    sampler,
+                                    beta,
+                                    r_u,
+                                    nvdb,
+                                    ray_count,
+                                );
+                                const u_ph = sampler.get2D();
+                                var ph_pdf: Float = 0.0;
+                                const wi = sampling.sampleHg(wo, nv_out.g, u_ph, &ph_pdf);
+                                if (!(ph_pdf > 0.0) or !math.cfIsfinite(ph_pdf)) return L;
+                                r_l = r_u / spec.specSplat(ph_pdf);
+                                prev_intr_ctx = LightSampleContext.point(nv_out.p_scatter, rd.ray.time);
+                                rd = rayDiffFromRay(Ray.init(nv_out.p_scatter, wi, rd.ray.time, rd.ray.medium_id));
+                                specular_bounce = false;
+                                any_non_specular_bounces = true;
+                                continue;
+                            }
+                            return L;
+                        }
+                    } else {
+                        var mctx = VolPathTMajCtx{
+                            .scene = scene,
+                            .rctx = rctx,
+                            .swl = swl,
+                            .sampler = sampler,
+                            .rng = &rng,
+                            .rd = &rd,
+                            .L = &L,
+                            .beta = &beta,
+                            .r_u = &r_u,
+                            .r_l = &r_l,
+                            .prev_intr_ctx = &prev_intr_ctx,
+                            .depth = &depth,
+                            .max_depth = rctx.max_depth,
+                            .specular_bounce = &specular_bounce,
+                            .any_non_specular_bounces = &any_non_specular_bounces,
+                            .scattered = false,
+                            .terminated = false,
+                            .nvdb = nvdb,
+                            .ray_count = ray_count,
+                        };
+                        T_maj = media.sampleTMaj(
+                            med,
+                            rd.ray,
+                            t_max,
+                            u_maj,
+                            &rng,
+                            swl,
+                            &mctx,
+                            volpathTMajCb,
+                        );
+                        if (mctx.terminated or !spec.specAnyNonzero(beta) or !spec.specAnyNonzero(r_u)) {
+                            return L;
+                        }
+                        if (mctx.scattered) continue;
+                    }
+
+                    if (!(T_maj[0] > 0.0) or !math.cfIsfinite(T_maj[0])) return L;
+                    const tr_ratio = T_maj / spec.specSplat(T_maj[0]);
+                    beta = beta * tr_ratio;
+                    r_u = r_u * tr_ratio;
+                    r_l = r_l * tr_ratio;
+                    if (!specAllFinite(beta) or !specAllFinite(r_u) or !specAllFinite(r_l)) return L;
+                }
             }
         }
 

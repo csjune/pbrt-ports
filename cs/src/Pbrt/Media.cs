@@ -1713,7 +1713,7 @@ public sealed class NanoVDBMedium : Medium
                                                      ref NanoVDBFastAccessor acc, out Float tScatter,
                                                      out Point3f pScatter, out Float rlScale, out Float g)
     {
-        DCHECK(isAchromaticNonEmissive);
+        DCHECK(isAchromatic);
         g = hgG;
         tScatter = 0;
         pScatter = default;
@@ -1896,6 +1896,238 @@ public sealed class NanoVDBMedium : Medium
         }
 
         GC.KeepAlive(densityFloatGrid);
+        rlScale = rl;
+        return MediumTrackingResult.Escaped;
+    }
+
+    // Fused achromatic NanoVDB delta tracking supporting both non-emissive clouds and
+    // emissive blackbody temperature volumes (matches VolPathMediumCallback & Wavefront).
+    [SkipLocalsInit]
+    public MediumTrackingResult DeltaTrackAchromatic(in Ray ray, Float tMax, Float uInit, ref RNG rng,
+                                                     ref NanoVDBFastAccessor acc, in SampledWavelengths lambda,
+                                                     bool allowEmit, in SampledSpectrum beta, Float invRuAvg,
+                                                     ref SampledSpectrum L, out Float tScatter,
+                                                     out Point3f pScatter, out Float rlScale,
+                                                     out HGPhaseFunction scatterPhase)
+    {
+        DCHECK(isAchromatic);
+        scatterPhase = phase;
+        if (!allowEmit || temperatureFloatGrid == null || LeScale == 0 || achromSigmaA <= 0 ||
+            !(invRuAvg > 0) || !IsFinite(invRuAvg) || !beta.IsNonZero())
+        {
+            return DeltaTrackAchromatic(ray.o, ray.d, tMax, uInit, ref rng, ref acc,
+                                        out tScatter, out pScatter, out rlScale, out _);
+        }
+
+        tScatter = 0;
+        pScatter = default;
+        rlScale = 1f;
+        if (achromSigmaT <= 0 || !validBoundsDiag || tMax <= 0)
+            return MediumTrackingResult.Escaped;
+
+        Point3f rayO = ray.o;
+        Vector3f rayD = ray.d;
+        Float dLen2 = MajorantLengthSquared(rayD);
+        if (dLen2 <= 0)
+            return MediumTrackingResult.Escaped;
+        Vector3f rd;
+        if (dLen2 == (Float)1)
+        {
+            rd = rayD;
+        }
+        else
+        {
+            Float dLen = FMath.Sqrt(dLen2);
+            tMax *= dLen;
+            rd = rayD / dLen;
+        }
+
+        Point3f oMed = isIdentityTransform ? rayO : renderFromMedium.ApplyInverse(rayO);
+        Vector3f dMed = isIdentityTransform ? rd : renderFromMedium.ApplyInverse(rd);
+        if (!DDAMajorantIterator.IntersectBoundsFast(in bounds, oMed, dMed, tMax, out Float t0, out Float t1) || t0 >= t1)
+            return MediumTrackingResult.Escaped;
+
+        SetupDDA64(oMed, dMed, t0,
+                   out int voxelIdx, out int remX, out int remY, out int remZ,
+                   out int strideX, out int strideY, out int strideZ,
+                   out Float nextX, out Float nextY, out Float nextZ,
+                   out Float deltaX, out Float deltaY, out Float deltaZ);
+
+#if PBRT_FLOAT_AS_DOUBLE
+        densityFloatGrid.WorldToIndexPointAndDirDouble(oMed, dMed,
+                                                        out double irox, out double iroy, out double iroz,
+                                                        out double irdx, out double irdy, out double irdz);
+        temperatureFloatGrid.WorldToIndexPointAndDirDouble(oMed, dMed,
+                                                            out double trox, out double troy, out double troz,
+                                                            out double trdx, out double trdy, out double trdz);
+#else
+        densityFloatGrid.WorldToIndexPointAndDirVec(oMed, dMed, out Vector128<float> vIro, out Vector128<float> vIrd);
+        temperatureFloatGrid.WorldToIndexPointAndDirVec(oMed, dMed, out Vector128<float> vTro, out Vector128<float> vTrd);
+#endif
+        acc.EnsureBound(densityFloatGrid);
+        NanoVDBFastAccessor tempAcc = new(temperatureFloatGrid);
+
+        ref Float voxelsRef = ref MemoryMarshal.GetArrayDataReference(majorantVoxels);
+        Float invSigmaT = achromInvSigmaT;
+        Float pAbsFac = achromPAbsorb;
+        Float albedo = achromAlbedo;
+        Float emitBase = LeScale * invRuAvg;
+        Float u = uInit;
+        Float rl = 1f;
+        Float curTMin = t0;
+
+        while (curTMin < t1)
+        {
+            Float majD = Unsafe.Add(ref voxelsRef, voxelIdx);
+            Float tVoxelExit, nextTMin;
+            if (nextX < nextY)
+            {
+                if (nextX < nextZ)
+                {
+                    tVoxelExit = FMath.Min(t1, nextX);
+                    nextTMin = nextX > t1 ? t1 : tVoxelExit;
+                    voxelIdx += strideX;
+                    if (--remX == 0) nextTMin = t1;
+                    nextX += deltaX;
+                }
+                else
+                {
+                    tVoxelExit = FMath.Min(t1, nextZ);
+                    nextTMin = nextZ > t1 ? t1 : tVoxelExit;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
+                    nextZ += deltaZ;
+                }
+            }
+            else
+            {
+                if (nextY < nextZ)
+                {
+                    tVoxelExit = FMath.Min(t1, nextY);
+                    nextTMin = nextY > t1 ? t1 : tVoxelExit;
+                    voxelIdx += strideY;
+                    if (--remY == 0) nextTMin = t1;
+                    nextY += deltaY;
+                }
+                else
+                {
+                    tVoxelExit = FMath.Min(t1, nextZ);
+                    nextTMin = nextZ > t1 ? t1 : tVoxelExit;
+                    voxelIdx += strideZ;
+                    if (--remZ == 0) nextTMin = t1;
+                    nextZ += deltaZ;
+                }
+            }
+
+            if (majD > 0 && curTMin < tVoxelExit)
+            {
+                Float invMajD = 1 / majD;
+                Float invSigmaMaj = invSigmaT * invMajD;
+                Float segT = curTMin;
+                while (true)
+                {
+                    Float t = segT - FMath.Log(1 - u) * invSigmaMaj;
+                    u = rng.Uniform<Float>();
+                    if (t >= tVoxelExit)
+                        break;
+
+#if PBRT_FLOAT_AS_DOUBLE
+                    double d = acc.SampleTrilinearFastNoKeepAlive(
+                        Math.FusedMultiplyAdd(t, irdx, irox),
+                        Math.FusedMultiplyAdd(t, irdy, iroy),
+                        Math.FusedMultiplyAdd(t, irdz, iroz));
+                    Float um = rng.Uniform<Float>();
+
+                    if (d > 0.0)
+                    {
+                        Float dNorm = d * invMajD;
+#else
+                    float d = acc.SampleTrilinearFastNoKeepAlive(
+                        Vector128.FusedMultiplyAdd(Vector128.Create((float)t), vIrd, vIro));
+                    Float um = rng.Uniform<Float>();
+
+                    if (d > 0f)
+                    {
+                        Float dNorm = (Float)d * invMajD;
+#endif
+                        Float pAbsorb = pAbsFac * dNorm;
+                        if (pAbsorb > 0)
+                        {
+#if PBRT_FLOAT_AS_DOUBLE
+                            Float temp = tempAcc.SampleTrilinearFastNoKeepAlive(
+                                Math.FusedMultiplyAdd(t, trdx, trox),
+                                Math.FusedMultiplyAdd(t, trdy, troy),
+                                Math.FusedMultiplyAdd(t, trdz, troz));
+#else
+                            Float temp = tempAcc.SampleTrilinearFastNoKeepAlive(
+                                Vector128.FusedMultiplyAdd(Vector128.Create((float)t), vTrd, vTro));
+#endif
+                            temp = (temp - temperatureOffset) * temperatureScale;
+                            if (temp > 100f)
+                                L += beta * (pAbsorb * emitBase) * BlackbodySpectrum.Sample(temp, lambda);
+                        }
+
+                        Float sn = majD - (Float)d;
+                        Float pScat = albedo * dNorm;
+                        Float pAS = pAbsorb + pScat;
+                        Float pNull = sn > 0 ? FMath.Max(0, 1 - pAS) : 0;
+                        Float sumW = pAS + pNull;
+                        Float up = um * sumW;
+                        if (up == sumW)
+                            up = NextFloatDown(up);
+
+                        if (up < pAbsorb)
+                        {
+                            GC.KeepAlive(densityFloatGrid);
+                            GC.KeepAlive(temperatureFloatGrid);
+                            return MediumTrackingResult.Absorbed;
+                        }
+
+                        if (up < pAS)
+                        {
+                            if (!(pScat > 0))
+                            {
+                                GC.KeepAlive(densityFloatGrid);
+                                GC.KeepAlive(temperatureFloatGrid);
+                                return MediumTrackingResult.Absorbed;
+                            }
+                            tScatter = t;
+                            pScatter = MajorantPoint(rayO, rd, t);
+                            rlScale = rl;
+                            GC.KeepAlive(densityFloatGrid);
+                            GC.KeepAlive(temperatureFloatGrid);
+                            return MediumTrackingResult.Scattered;
+                        }
+
+                        if (sn <= 0)
+                        {
+                            GC.KeepAlive(densityFloatGrid);
+                            GC.KeepAlive(temperatureFloatGrid);
+                            return MediumTrackingResult.Absorbed;
+                        }
+                        rl *= majD / sn;
+                        if (!Float.IsFinite(rl))
+                        {
+                            GC.KeepAlive(densityFloatGrid);
+                            GC.KeepAlive(temperatureFloatGrid);
+                            return MediumTrackingResult.Absorbed;
+                        }
+                    }
+                    else if (d < 0f)
+                    {
+                        Float sn = majD - (Float)d;
+                        rl *= majD / sn;
+                    }
+
+                    segT = t;
+                }
+            }
+
+            curTMin = nextTMin;
+        }
+
+        GC.KeepAlive(densityFloatGrid);
+        GC.KeepAlive(temperatureFloatGrid);
         rlScale = rl;
         return MediumTrackingResult.Escaped;
     }

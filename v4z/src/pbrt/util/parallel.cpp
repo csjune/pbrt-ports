@@ -3,6 +3,7 @@
 // SPDX: Apache-2.0
 
 #include <pbrt/util/parallel.h>
+#include "sys/thread.h"
 
 #include <pbrt/util/check.h>
 #include <pbrt/util/print.h>
@@ -360,14 +361,36 @@ int RunningThreads() {
     return ParallelJob::threadPool ? (1 + ParallelJob::threadPool->size()) : 1;
 }
 
+namespace {
+
+i32 v4z_pbrt_nthreads_hook() {
+    return ParallelJob::threadPool ? RunningThreads() : 1;
+}
+
+void v4z_pbrt_parallel_for_hook(i64 start, i64 end, i64 chunk,
+                                SysParallelRangeFn fn, void *ctx) {
+    if (end <= start)
+        return;
+    i64 minChunk = chunk > 1 ? chunk : 1;
+    if (!ParallelJob::threadPool || RunningThreads() <= 1 || (end - start) <= minChunk) {
+        fn(start, end, 0, ctx);
+        return;
+    }
+    ParallelFor(start, end, [fn, ctx](int64_t a, int64_t b) { fn(a, b, 0, ctx); });
+}
+
+}  // namespace
+
 void ParallelInit(int nThreads) {
     CHECK(!ParallelJob::threadPool);
     if (nThreads <= 0)
         nThreads = AvailableCores();
     ParallelJob::threadPool = new ThreadPool(nThreads);
+    sys_parallel_set_hooks(v4z_pbrt_parallel_for_hook, v4z_pbrt_nthreads_hook);
 }
 
 void ParallelCleanup() {
+    sys_parallel_set_hooks(nullptr, nullptr);
     delete ParallelJob::threadPool;
     ParallelJob::threadPool = nullptr;
 }

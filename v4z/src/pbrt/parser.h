@@ -132,7 +132,7 @@ class Tokenizer {
     // Tokenizer Public Methods
     Tokenizer(std::string str, std::string filename,
               std::function<void(const char *, const FileLoc *)> errorCallback);
-#if defined(PBRT_HAVE_MMAP) || defined(PBRT_IS_WINDOWS)
+#if defined(PBRT_HAVE_MMAP) || defined(PBRT_IS_WINDOWS) || (defined(V4Z_ZERO_CRT) && (defined(PBRT_IS_LINUX) || defined(PBRT_IS_OSX)))
     Tokenizer(void *ptr, size_t len, std::string filename,
               std::function<void(const char *, const FileLoc *)> errorCallback);
 #endif
@@ -184,6 +184,8 @@ class Tokenizer {
     // tokenizing directly from stdin), but makes the implementation
     // simpler.
     std::string contents;
+    void *unmapPtr = nullptr;
+    size_t unmapLength = 0;
 
     // Pointers to the current position in the file and one past the end of
     // the file.

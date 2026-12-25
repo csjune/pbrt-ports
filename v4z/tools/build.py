@@ -297,7 +297,7 @@ def check_zero_crt(target_cfg: dict, exe_path: Path, name: str, readobj: str | N
         dlls = [d.strip().lower() for d in re.findall(r'^\s*Name:\s*(.+)$', out, re.M)]
         if len(blocks) != len(dlls) or 'kernel32.dll' not in dlls:
             raise RuntimeError(f'Zero-CRT FAIL (windows malformed imports) on {exe_path}:\n{out}')
-        allow_ws2 = name in ('pbrt', 'pbrt_test', 'test_zstd')
+        allow_ws2 = name in ('pbrt', 'pbrt-base', 'imgtool', 'plytool', 'pspec', 'pbrt_test', 'test_zstd')
         allowed = {'kernel32.dll', 'ws2_32.dll'} if allow_ws2 else {'kernel32.dll'}
         for dll in dlls:
             if dll not in allowed:
@@ -320,6 +320,7 @@ def main() -> int:
     ap.add_argument('--mode', choices=('apps', 'tests', 'all'), default='all')
     ap.add_argument('--only', action='append', default=[], help='Build only named target(s)')
     ap.add_argument('--lto', choices=('thin', 'full', 'none'), default='full')
+    ap.add_argument('--pbrt-output-name', default='pbrt')
     ap.add_argument('--native', action='store_true')
     ap.add_argument('--conservative-fp', action='store_true')
     ap.add_argument('--test', action='store_true')
@@ -370,6 +371,7 @@ def main() -> int:
     lto_flags = [] if args.lto == 'none' else [f'-flto={args.lto}']
     defs = [
         '-DV4Z_ZERO_CRT',
+        '-DNDEBUG',
         '-DPBRT_NOINLINE=__attribute__((noinline))',
         '-DPBRT_RESTRICT=__restrict__',
         '-DPBRT_HAVE_POSIX_MEMALIGN',
@@ -488,12 +490,22 @@ def main() -> int:
             run_cmd([llvm_ar, 'rcs', str(pbrt_archive), *lib_objs[i:i + 64]])
 
     for name, spec in selected.items():
-        exe = out_dir / f'{name}{cfg["exe_ext"]}'
+        out_name = args.pbrt_output_name if name == 'pbrt' else name
+        exe = out_dir / f'{out_name}{cfg["exe_ext"]}'
         objs = [str(obj_path(s)) for s in spec['extra']]
         if spec['use_pbrt_lib']:
             assert pbrt_archive is not None
             objs.append(str(pbrt_archive))
         objs.extend(str(o) for o in rt_objs)
+
+        if name == 'pbrt':
+            (obj_dir / '.lto').write_text((lto_flags[0] if lto_flags else '') + '\n')
+            (obj_dir / '.arch').write_text(' '.join(arch_flags) + '\n')
+            pbrt_inputs = ([str(asm_obj.resolve())] if asm_obj else [])
+            pbrt_inputs.extend(str(obj_path(s).resolve()) for s in spec['extra'])
+            pbrt_inputs.extend(str(obj_path(s).resolve()) for s in lib_srcs)
+            pbrt_inputs.extend(str(obj_path(s).resolve()) for s in rt_srcs)
+            (out_dir / 'pbrt.objects').write_text('\n'.join(pbrt_inputs) + '\n')
 
         if cfg['os'] == 'linux':
             ld = [

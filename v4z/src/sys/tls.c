@@ -204,6 +204,7 @@ int v4z_linux_start(int argc, char **argv, char **envp, const Elf64Auxv *auxv) {
         sys_exit_group(1);
     }
     v4z_tls_set_current(main_tp);
+    v4z_mem_enable_tcache();
     v4z_run_init_array();
     int rc = main(argc, argv);
     v4z_run_thread_dtors();
@@ -272,4 +273,5 @@ void v4z_run_thread_dtors(void) {
             head = next;
         }
     }
+    v4z_mem_thread_flush();
 }

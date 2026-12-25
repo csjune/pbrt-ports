@@ -9,7 +9,7 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 | [`v4/`](v4/) | **C++ (`mmp/pbrt-v4`)** | Upstream reference submodule (`csjune/pbrt-v4`) | [pbrt-v4](https://github.com/mmp/pbrt-v4) |
 | [`cs/`](cs/) | **C# (.NET 11 / C# 15)** | C# CPU & Wavefront port | [cs/README.md](cs/README.md) |
 | [`v4o/`](v4o/) | **C++17 (Clang Full LTO)** | Optimized standalone C++17 fork | [v4o/README.md](v4o/README.md) |
-| [`v4z/`](v4z/) | **Zero-CRT C++20 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C++20 port based on `v4o/` | [v4z/README.md](v4z/README.md) |
+| [`v4z/`](v4z/) | **Zero-CRT C++20 (Clang 23 Full LTO + PGO)** | Zero-dependency (`NeededLibraries: []`) standalone C++20 port based on `v4o/` | [v4z/README.md](v4z/README.md) |
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 
@@ -30,7 +30,7 @@ All five ports (`cs`, `v4o`, `v4z`, `c`, `ll`) build and run across **5 targets*
 
 ## Quick Build & Test
 
-Native Linux Release builds of `v4o/`, `c/`, and `ll/` use Full LTO + [automatic PGO](tools/README.md#automatic-release-pgo) (LLVM 23 toolchain with `llvm-profdata` and the compiler-rt profile library; BOLT stays off). `cs/` uses .NET Dynamic PGO; `v4/` is the upstream reference.
+Native Linux Release builds of `v4o/`, `v4z/`, `c/`, and `ll/` use Full LTO + [automatic PGO](tools/README.md#automatic-release-pgo) (LLVM 23 toolchain with `llvm-profdata` and the compiler-rt profile library; BOLT stays off). `cs/` uses .NET Dynamic PGO; `v4/` is the upstream reference.
 
 ### C# (.NET 11)
 ```sh

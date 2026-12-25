@@ -123,38 +123,10 @@ class TabulatedBSSRDF {
 
     PBRT_CPU_GPU
     SampledSpectrum Sr(Float r) const {
-        SampledSpectrum Sr(0.f);
-        for (int i = 0; i < NSpectrumSamples; ++i) {
-            // Convert $r$ into unitless optical radius $r_{\roman{optical}}$
-            Float rOptical = r * sigma_t[i];
-
-            // Compute spline weights to interpolate BSSRDF at _i_th wavelength
-            int rhoOffset, radiusOffset;
-            Float rhoWeights[4], radiusWeights[4];
-            if (!CatmullRomWeights(table->rhoSamples, rho[i], &rhoOffset, rhoWeights) ||
-                !CatmullRomWeights(table->radiusSamples, rOptical, &radiusOffset,
-                                   radiusWeights))
-                continue;
-
-            // Set BSSRDF value _Sr[i]_ using tensor spline interpolation
-            Float sr = 0;
-            for (int j = 0; j < 4; ++j)
-                for (int k = 0; k < 4; ++k) {
-                    // Accumulate contribution of $(j,k)$ table sample
-                    if (Float weight = rhoWeights[j] * radiusWeights[k]; weight != 0)
-                        sr +=
-                            weight * table->EvalProfile(rhoOffset + j, radiusOffset + k);
-                }
-            // Cancel marginal PDF factor from tabulated BSSRDF profile
-            if (rOptical != 0)
-                sr /= 2 * Pi * rOptical;
-
-            Sr[i] = sr;
-        }
-        // Transform BSSRDF value into rendering space units
-        Sr *= Sqr(sigma_t);
-
-        return ClampZero(Sr);
+        int rhoOffset[NSpectrumSamples];
+        Float rhoWeights[NSpectrumSamples][4];
+        PrecomputeRho(rhoOffset, rhoWeights, nullptr, false);
+        return SrWithRho(r, rhoOffset, rhoWeights);
     }
 
     PBRT_CPU_GPU
@@ -168,37 +140,11 @@ class TabulatedBSSRDF {
 
     PBRT_CPU_GPU
     SampledSpectrum PDF_Sr(Float r) const {
-        SampledSpectrum pdf(0.f);
-        for (int i = 0; i < NSpectrumSamples; ++i) {
-            // Convert $r$ into unitless optical radius $r_{\roman{optical}}$
-            Float rOptical = r * sigma_t[i];
-
-            // Compute spline weights to interpolate BSSRDF at _i_th wavelength
-            int rhoOffset, radiusOffset;
-            Float rhoWeights[4], radiusWeights[4];
-            if (!CatmullRomWeights(table->rhoSamples, rho[i], &rhoOffset, rhoWeights) ||
-                !CatmullRomWeights(table->radiusSamples, rOptical, &radiusOffset,
-                                   radiusWeights))
-                continue;
-
-            // Set BSSRDF profile probability density for wavelength
-            Float sr = 0, rhoEff = 0;
-            for (int j = 0; j < 4; ++j)
-                if (rhoWeights[j] != 0) {
-                    // Update _rhoEff_ and _sr_ for wavelength
-                    rhoEff += table->rhoEff[rhoOffset + j] * rhoWeights[j];
-                    for (int k = 0; k < 4; ++k)
-                        if (radiusWeights[k] != 0)
-                            sr += table->EvalProfile(rhoOffset + j, radiusOffset + k) *
-                                  rhoWeights[j] * radiusWeights[k];
-                }
-            // Cancel marginal PDF factor from tabulated BSSRDF profile
-            if (rOptical != 0)
-                sr /= 2 * Pi * rOptical;
-
-            pdf[i] = sr * Sqr(sigma_t[i]) / rhoEff;
-        }
-        return ClampZero(pdf);
+        int rhoOffset[NSpectrumSamples];
+        Float rhoWeights[NSpectrumSamples][4];
+        Float rhoEff[NSpectrumSamples];
+        PrecomputeRho(rhoOffset, rhoWeights, rhoEff, true);
+        return PDF_SrWithRho(r, rhoOffset, rhoWeights, rhoEff);
     }
 
     PBRT_CPU_GPU
@@ -233,24 +179,11 @@ class TabulatedBSSRDF {
 
     PBRT_CPU_GPU
     SampledSpectrum PDF_Sp(Point3f pi, Normal3f ni) const {
-        // Express $\pti-\pto$ and $\N{}_\roman{i}$ with respect to local coordinates at
-        // $\pto$
-        Vector3f d = pi - po;
-        Frame f = Frame::FromZ(ns);
-        Vector3f dLocal = f.ToLocal(d);
-        Normal3f nLocal = f.ToLocal(ni);
-
-        // Compute BSSRDF profile radius under projection along each axis
-        Float rProj[3] = {std::sqrt(Sqr(dLocal.y) + Sqr(dLocal.z)),
-                          std::sqrt(Sqr(dLocal.z) + Sqr(dLocal.x)),
-                          std::sqrt(Sqr(dLocal.x) + Sqr(dLocal.y))};
-
-        // Return combined probability from all BSSRDF sampling strategies
-        SampledSpectrum pdf(0.f);
-        Float axisProb[3] = {.25f, .25f, .5f};
-        for (int axis = 0; axis < 3; ++axis)
-            pdf += PDF_Sr(rProj[axis]) * std::abs(nLocal[axis]) * axisProb[axis];
-        return pdf;
+        int rhoOffset[NSpectrumSamples];
+        Float rhoWeights[NSpectrumSamples][4];
+        Float rhoEff[NSpectrumSamples];
+        PrecomputeRho(rhoOffset, rhoWeights, rhoEff, true);
+        return PDF_SpWithRho(pi, ni, rhoOffset, rhoWeights, rhoEff);
     }
 
     PBRT_CPU_GPU
@@ -259,12 +192,137 @@ class TabulatedBSSRDF {
         *bxdf = NormalizedFresnelBxDF(eta);
         Vector3f wo = Vector3f(si.ns);
         BSDF bsdf(si.ns, si.dpdus, bxdf);
-        return BSSRDFSample{Sp(si.p()), PDF_Sp(si.p(), si.n), bsdf, wo};
+        int rhoOffset[NSpectrumSamples];
+        Float rhoWeights[NSpectrumSamples][4];
+        Float rhoEff[NSpectrumSamples];
+        PrecomputeRho(rhoOffset, rhoWeights, rhoEff, true);
+        Point3f pi = si.p();
+        return BSSRDFSample{SrWithRho(Distance(po, pi), rhoOffset, rhoWeights),
+                            PDF_SpWithRho(pi, si.n, rhoOffset, rhoWeights, rhoEff),
+                            bsdf, wo};
     }
 
     std::string ToString() const;
 
   private:
+    PBRT_CPU_GPU
+    void PrecomputeRho(int rhoOffset[NSpectrumSamples],
+                       Float rhoWeights[NSpectrumSamples][4],
+                       Float rhoEff[NSpectrumSamples], bool needRhoEff) const {
+        for (int i = 0; i < NSpectrumSamples; ++i) {
+            if (!CatmullRomWeights(table->rhoSamples, rho[i], &rhoOffset[i],
+                                   rhoWeights[i])) {
+                rhoOffset[i] = -2;
+                if (needRhoEff)
+                    rhoEff[i] = 0;
+                continue;
+            }
+            if (needRhoEff) {
+                Float eff = 0;
+                for (int j = 0; j < 4; ++j)
+                    if (rhoWeights[i][j] != 0)
+                        eff += table->rhoEff[rhoOffset[i] + j] * rhoWeights[i][j];
+                rhoEff[i] = eff;
+            }
+        }
+    }
+
+    // Preserves the two original multiplication orders: profile evaluation groups
+    // the weights first, whereas the PDF weights the table entry by rho first.
+    PBRT_CPU_GPU
+    Float EvalProfileStencil(int rhoOffset, const Float rhoWeights[4],
+                             Float rOptical, bool isPDF) const {
+        if (rhoOffset == -2)
+            return 0;
+        int radiusOffset;
+        Float radiusWeights[4];
+        if (!CatmullRomWeights(table->radiusSamples, rOptical, &radiusOffset,
+                               radiusWeights))
+            return 0;
+        bool allActive =
+            rhoWeights[0] != 0 && rhoWeights[1] != 0 && rhoWeights[2] != 0 &&
+            rhoWeights[3] != 0 && radiusWeights[0] != 0 && radiusWeights[1] != 0 &&
+            radiusWeights[2] != 0 && radiusWeights[3] != 0;
+        Float sr = 0;
+        if (allActive) {
+            const Float *base = table->profile.data();
+            size_t nRadius = table->radiusSamples.size();
+            for (int j = 0; j < 4; ++j) {
+                const Float *row = base + (rhoOffset + j) * nRadius + radiusOffset;
+                for (int k = 0; k < 4; ++k) {
+                    if (isPDF)
+                        sr += row[k] * rhoWeights[j] * radiusWeights[k];
+                    else
+                        sr += (rhoWeights[j] * radiusWeights[k]) * row[k];
+                }
+            }
+        } else {
+            for (int j = 0; j < 4; ++j) {
+                if (rhoWeights[j] == 0)
+                    continue;
+                for (int k = 0; k < 4; ++k) {
+                    if (isPDF) {
+                        if (radiusWeights[k] != 0)
+                            sr += table->EvalProfile(rhoOffset + j, radiusOffset + k) *
+                                  rhoWeights[j] * radiusWeights[k];
+                    } else {
+                        if (Float weight = rhoWeights[j] * radiusWeights[k]; weight != 0)
+                            sr += weight *
+                                  table->EvalProfile(rhoOffset + j, radiusOffset + k);
+                    }
+                }
+            }
+        }
+        if (rOptical != 0)
+            sr /= 2 * Pi * rOptical;
+        return sr;
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum SrWithRho(Float r, const int rhoOffset[NSpectrumSamples],
+                              const Float rhoWeights[NSpectrumSamples][4]) const {
+        SampledSpectrum sr(0.f);
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            sr[i] = EvalProfileStencil(rhoOffset[i], rhoWeights[i], r * sigma_t[i], false);
+        sr *= Sqr(sigma_t);
+        return ClampZero(sr);
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum PDF_SrWithRho(Float r, const int rhoOffset[NSpectrumSamples],
+                                  const Float rhoWeights[NSpectrumSamples][4],
+                                  const Float rhoEff[NSpectrumSamples]) const {
+        SampledSpectrum pdf(0.f);
+        for (int i = 0; i < NSpectrumSamples; ++i) {
+            if (rhoOffset[i] == -2)
+                continue;
+            Float sr =
+                EvalProfileStencil(rhoOffset[i], rhoWeights[i], r * sigma_t[i], true);
+            pdf[i] = sr * Sqr(sigma_t[i]) / rhoEff[i];
+        }
+        return ClampZero(pdf);
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum PDF_SpWithRho(Point3f pi, Normal3f ni,
+                                  const int rhoOffset[NSpectrumSamples],
+                                  const Float rhoWeights[NSpectrumSamples][4],
+                                  const Float rhoEff[NSpectrumSamples]) const {
+        Vector3f d = pi - po;
+        Frame f = Frame::FromZ(ns);
+        Vector3f dLocal = f.ToLocal(d);
+        Normal3f nLocal = f.ToLocal(ni);
+        Float rProj[3] = {std::sqrt(Sqr(dLocal.y) + Sqr(dLocal.z)),
+                          std::sqrt(Sqr(dLocal.z) + Sqr(dLocal.x)),
+                          std::sqrt(Sqr(dLocal.x) + Sqr(dLocal.y))};
+        SampledSpectrum pdf(0.f);
+        Float axisProb[3] = {.25f, .25f, .5f};
+        for (int axis = 0; axis < 3; ++axis)
+            pdf += PDF_SrWithRho(rProj[axis], rhoOffset, rhoWeights, rhoEff) *
+                   std::abs(nLocal[axis]) * axisProb[axis];
+        return pdf;
+    }
+
     friend struct SOA<TabulatedBSSRDF>;
     // TabulatedBSSRDF Private Members
     Point3f po;

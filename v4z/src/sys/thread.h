@@ -62,7 +62,10 @@ void sys_sleep_ns(u64 ns);
 // Parallel-for helper pool (optional, used by codecs/tools)
 typedef void (*SysParallelRangeFn)(i64 start, i64 end, i32 tid, void *ctx);
 typedef void (*SysParallel2DFn)(i32 x0, i32 y0, i32 x1, i32 y1, i32 tid, void *ctx);
+typedef void (*SysParallelForHook)(i64 start, i64 end, i64 chunk, SysParallelRangeFn fn, void *ctx);
+typedef i32  (*SysParallelNThreadsHook)(void);
 
+void sys_parallel_set_hooks(SysParallelForHook for_hook, SysParallelNThreadsHook nthreads_hook);
 void sys_parallel_init(i32 nthreads);
 void sys_parallel_cleanup(void);
 i32  sys_parallel_nthreads(void);

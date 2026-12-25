@@ -731,8 +731,14 @@ class vector {
     vector(size_t count, const Allocator &alloc = {}) : vector(count, T{}, alloc) {}
     vector(const vector &other, const Allocator &alloc = {}) : alloc(alloc) {
         reserve(other.size());
-        for (size_t i = 0; i < other.size(); ++i)
-            this->alloc.template construct<T>(ptr + i, other[i]);
+        if constexpr (std::is_trivially_copyable_v<T> &&
+                      std::is_same_v<Allocator, pmr::polymorphic_allocator<T>>) {
+            if (other.size() > 0)
+                std::memcpy(ptr, other.ptr, other.size() * sizeof(T));
+        } else {
+            for (size_t i = 0; i < other.size(); ++i)
+                this->alloc.template construct<T>(ptr + i, other[i]);
+        }
         nStored = other.size();
     }
     template <class InputIt>
@@ -775,8 +781,14 @@ class vector {
 
         clear();
         reserve(other.size());
-        for (size_t i = 0; i < other.size(); ++i)
-            alloc.template construct<T>(ptr + i, other[i]);
+        if constexpr (std::is_trivially_copyable_v<T> &&
+                      std::is_same_v<Allocator, pmr::polymorphic_allocator<T>>) {
+            if (other.size() > 0)
+                std::memcpy(ptr, other.ptr, other.size() * sizeof(T));
+        } else {
+            for (size_t i = 0; i < other.size(); ++i)
+                alloc.template construct<T>(ptr + i, other[i]);
+        }
         nStored = other.size();
 
         return *this;
@@ -864,9 +876,15 @@ class vector {
             return;
 
         T *ra = alloc.template allocate_object<T>(n);
-        for (int i = 0; i < nStored; ++i) {
-            alloc.template construct<T>(ra + i, std::move(begin()[i]));
-            alloc.destroy(begin() + i);
+        if constexpr (std::is_trivially_copyable_v<T> &&
+                      std::is_same_v<Allocator, pmr::polymorphic_allocator<T>>) {
+            if (nStored > 0)
+                std::memcpy(ra, ptr, nStored * sizeof(T));
+        } else {
+            for (size_t i = 0; i < nStored; ++i) {
+                alloc.template construct<T>(ra + i, std::move(begin()[i]));
+                alloc.destroy(begin() + i);
+            }
         }
 
         alloc.deallocate_object(ptr, nAlloc);
@@ -899,8 +917,11 @@ class vector {
     const_pointer data() const { return ptr; }
 
     void clear() {
-        for (int i = 0; i < nStored; ++i)
-            alloc.destroy(&ptr[i]);
+        if constexpr (!(std::is_trivially_destructible_v<T> &&
+                        std::is_same_v<Allocator, pmr::polymorphic_allocator<T>>)) {
+            for (size_t i = 0; i < nStored; ++i)
+                alloc.destroy(&ptr[i]);
+        }
         nStored = 0;
     }
 

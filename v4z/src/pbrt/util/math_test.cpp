@@ -648,6 +648,52 @@ TEST(FindInterval, Basics) {
     }
 }
 
+TEST(FindInterval, SortedFloatLEAndSampleExponential) {
+    RNG rng(123, 456);
+    for (size_t n : {size_t(17), size_t(18), size_t(64), size_t(257), size_t(513)}) {
+        std::vector<Float> v(n);
+        Float cur = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (i % 7 != 0 && i % 7 != 1)
+                cur += Float(0.25) + rng.Uniform<Float>();
+            v[i] = cur;
+        }
+        v[0] = 0;
+        for (size_t q = 0; q < 64; ++q) {
+            Float x = q == 0 ? Float(-1)
+                      : q == 1 ? v.back() + Float(1)
+                               : v[(q * 13) % n];
+            size_t ref = FindIntervalBranchless(n, [&](size_t i) { return v[i] <= x; });
+            size_t got = FindIntervalSortedFloatLE(v.data(), n, x, 0, n - 2);
+            EXPECT_EQ(got, ref);
+        }
+        // Also test guided subranges
+        size_t lo = n / 4, hi = (3 * n) / 4;
+        for (size_t q = lo; q <= hi && q < n - 1; ++q) {
+            Float x = v[q];
+            size_t ref = FindIntervalBranchlessRange(lo, hi,
+                                                     [&](size_t i) { return v[i] <= x; });
+            size_t got = FindIntervalSortedFloatLE(v.data(), n, x, lo, hi);
+            EXPECT_EQ(got, ref);
+        }
+    }
+
+    // Verify SampleExponential accuracy vs -log(1-u)/rate
+    for (int i = 0; i < 4096; ++i) {
+        Float u = (i == 0) ? Float(0)
+                  : (i == 1) ? OneMinusEpsilon
+                             : rng.Uniform<Float>();
+        Float rate = Float(0.1) + Float(10) * rng.Uniform<Float>();
+        Float got = SampleExponential(u, rate);
+        Float ref = -std::log(Float(1) - u) / rate;
+        EXPECT_TRUE(IsFinite(got));
+        if (ref == 0)
+            EXPECT_EQ(got, Float(0));
+        else
+            EXPECT_LE(std::abs(got - ref) / ref, Float(1e-6));
+    }
+}
+
 ///////////////////////////////////////////////////////////////////////////
 // Interval tests
 

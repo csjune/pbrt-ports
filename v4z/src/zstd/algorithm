@@ -257,28 +257,26 @@ void _v4z_heapsort(RAIt first, ptrdiff_t n, Cmp &cmp) {
     }
 }
 template <class RAIt, class Cmp>
-void _v4z_introsort(RAIt first, RAIt last, int depth, Cmp &cmp) {
-    while (last - first > 16) {
-        if (depth == 0) { _v4z_heapsort(first, last - first, cmp); return; }
-        --depth;
-        RAIt mid = first + (last - first) / 2;
-        RAIt hi = last - 1;
-        if (cmp(*mid, *first)) swap(*mid, *first);
-        if (cmp(*hi, *first)) swap(*hi, *first);
-        if (cmp(*mid, *hi)) swap(*mid, *hi);
-        RAIt i = first;
-        for (RAIt k = first; k < hi; ++k) {
-            if (cmp(*k, *hi)) { swap(*i, *k); ++i; }
-        }
-        swap(*i, *hi);
-        if (i - first < last - (i + 1)) {
-            _v4z_introsort(first, i, depth, cmp);
-            first = i + 1;
-        } else {
-            _v4z_introsort(i + 1, last, depth, cmp);
-            last = i;
-        }
+RAIt _v4z_hoare_partition(RAIt first, RAIt last, Cmp &cmp) {
+    RAIt mid = first + (last - first) / 2;
+    RAIt hi = last - 1;
+    if (cmp(*mid, *first)) swap(*mid, *first);
+    if (cmp(*hi, *first)) swap(*hi, *first);
+    if (cmp(*hi, *mid)) swap(*hi, *mid);
+    auto pivot = *mid;
+    RAIt i = first;
+    RAIt j = hi;
+    for (;;) {
+        while (cmp(*i, pivot)) ++i;
+        while (cmp(pivot, *j)) --j;
+        if (i >= j) return j;
+        swap(*i, *j);
+        ++i;
+        --j;
     }
+}
+template <class RAIt, class Cmp>
+void _v4z_insertion_sort(RAIt first, RAIt last, Cmp &cmp) {
     for (RAIt i = first + 1; i < last; ++i) {
         auto val = std::move(*i);
         RAIt j = i;
@@ -288,6 +286,23 @@ void _v4z_introsort(RAIt first, RAIt last, int depth, Cmp &cmp) {
         }
         *j = std::move(val);
     }
+}
+template <class RAIt, class Cmp>
+void _v4z_introsort(RAIt first, RAIt last, int depth, Cmp &cmp) {
+    while (last - first > 16) {
+        if (depth == 0) { _v4z_heapsort(first, last - first, cmp); return; }
+        --depth;
+        RAIt p = _v4z_hoare_partition(first, last, cmp);
+        RAIt split = p + 1;
+        if (split - first < last - split) {
+            _v4z_introsort(first, split, depth, cmp);
+            first = split;
+        } else {
+            _v4z_introsort(split, last, depth, cmp);
+            last = split;
+        }
+    }
+    _v4z_insertion_sort(first, last, cmp);
 }
 template <class RAIt, class Cmp>
 void sort(RAIt first, RAIt last, Cmp cmp) {
@@ -299,19 +314,50 @@ void sort(RAIt first, RAIt last, Cmp cmp) {
 template <class RAIt>
 void sort(RAIt first, RAIt last) { sort(first, last, less<>{}); }
 
+template <class RAIt, class T, class Cmp>
+void _v4z_merge_sort_impl(RAIt first, ptrdiff_t n, T *buf, Cmp &cmp) {
+    if (n <= 16) {
+        _v4z_insertion_sort(first, first + n, cmp);
+        return;
+    }
+    ptrdiff_t mid = n / 2;
+    _v4z_merge_sort_impl(first, mid, buf, cmp);
+    _v4z_merge_sort_impl(first + mid, n - mid, buf, cmp);
+    if (!cmp(*(first + mid), *(first + mid - 1))) return;
+    ptrdiff_t i = 0, j = mid, k = 0;
+    while (i < mid && j < n) {
+        if (cmp(*(first + j), *(first + i))) {
+            ::new (static_cast<void *>(buf + k)) T(std::move(*(first + j)));
+            ++j;
+        } else {
+            ::new (static_cast<void *>(buf + k)) T(std::move(*(first + i)));
+            ++i;
+        }
+        ++k;
+    }
+    while (i < mid) { ::new (static_cast<void *>(buf + k)) T(std::move(*(first + i))); ++i; ++k; }
+    while (j < n) { ::new (static_cast<void *>(buf + k)) T(std::move(*(first + j))); ++j; ++k; }
+    for (ptrdiff_t t = 0; t < n; ++t) {
+        *(first + t) = std::move(buf[t]);
+        buf[t].~T();
+    }
+}
 template <class RAIt, class Cmp>
 void stable_sort(RAIt first, RAIt last, Cmp cmp) {
     ptrdiff_t n = last - first;
     if (n <= 1) return;
-    for (RAIt i = first + 1; i < last; ++i) {
-        auto val = std::move(*i);
-        RAIt j = i;
-        while (j > first && cmp(val, *(j - 1))) {
-            *j = std::move(*(j - 1));
-            --j;
-        }
-        *j = std::move(val);
+    if (n <= 16) {
+        _v4z_insertion_sort(first, last, cmp);
+        return;
     }
+    using T = typename iterator_traits<RAIt>::value_type;
+    T *buf = static_cast<T *>(::operator new(static_cast<size_t>(n) * sizeof(T)));
+    if (!buf) {
+        _v4z_insertion_sort(first, last, cmp);
+        return;
+    }
+    _v4z_merge_sort_impl(first, n, buf, cmp);
+    ::operator delete(buf);
 }
 template <class RAIt>
 void stable_sort(RAIt first, RAIt last) { stable_sort(first, last, less<>{}); }
@@ -328,21 +374,21 @@ RAIt partition(RAIt first, RAIt last, Cmp pred) {
 
 template <class RAIt, class Cmp>
 void nth_element(RAIt first, RAIt nth, RAIt last, Cmp cmp) {
-    while (last - first > 1) {
-        RAIt mid = first + (last - first) / 2;
-        RAIt hi = last - 1;
-        if (cmp(*mid, *first)) swap(*mid, *first);
-        if (cmp(*hi, *first)) swap(*hi, *first);
-        if (cmp(*mid, *hi)) swap(*mid, *hi);
-        RAIt i = first;
-        for (RAIt k = first; k < hi; ++k) {
-            if (cmp(*k, *hi)) { swap(*i, *k); ++i; }
+    ptrdiff_t n = last - first;
+    if (n <= 1 || nth == last) return;
+    int depth = 2 * (63 - __builtin_clzll(static_cast<unsigned long long>(n)));
+    while (last - first > 16) {
+        if (depth == 0) {
+            _v4z_heapsort(first, last - first, cmp);
+            return;
         }
-        swap(*i, *hi);
-        if (i == nth) return;
-        if (i < nth) first = i + 1;
-        else last = i;
+        --depth;
+        RAIt p = _v4z_hoare_partition(first, last, cmp);
+        RAIt split = p + 1;
+        if (nth < split) last = split;
+        else first = split;
     }
+    _v4z_insertion_sort(first, last, cmp);
 }
 template <class RAIt>
 void nth_element(RAIt first, RAIt nth, RAIt last) { nth_element(first, nth, last, less<>{}); }

@@ -4,9 +4,9 @@
 #include <type_traits>
 namespace std {
 using ::float_t; using ::double_t;
-inline float abs(float x) { return ::fabsf(x); }
-inline double abs(double x) { return ::fabs(x); }
-inline long double abs(long double x) { return static_cast<long double>(::fabs(static_cast<double>(x))); }
+inline float abs(float x) { return __builtin_fabsf(x); }
+inline double abs(double x) { return __builtin_fabs(x); }
+inline long double abs(long double x) { return static_cast<long double>(__builtin_fabs(static_cast<double>(x))); }
 
 #define V4Z_MATH_FN1(name, fnf, fnd) \
     inline float name(float x) { return ::fnf(x); } \
@@ -15,14 +15,20 @@ inline long double abs(long double x) { return static_cast<long double>(::fabs(s
     template <typename T, typename = enable_if_t<is_integral_v<T>>> \
     inline double name(T x) { return ::fnd(static_cast<double>(x)); }
 
-inline float fabs(float x) { return ::fabsf(x); }
-inline double fabs(double x) { return ::fabs(x); }
-V4Z_MATH_FN1(sqrt, sqrtf, sqrt)
-V4Z_MATH_FN1(floor, floorf, floor)
-V4Z_MATH_FN1(ceil, ceilf, ceil)
-V4Z_MATH_FN1(trunc, truncf, trunc)
-V4Z_MATH_FN1(rint, rintf, rint)
-V4Z_MATH_FN1(nearbyint, nearbyintf, nearbyint)
+#define V4Z_MATH_BUILTIN1(name, fnf, fnd) \
+    inline float name(float x) { return fnf(x); } \
+    inline double name(double x) { return fnd(x); } \
+    inline long double name(long double x) { return static_cast<long double>(fnd(static_cast<double>(x))); } \
+    template <typename T, typename = enable_if_t<is_integral_v<T>>> \
+    inline double name(T x) { return fnd(static_cast<double>(x)); }
+
+V4Z_MATH_BUILTIN1(fabs, __builtin_fabsf, __builtin_fabs)
+V4Z_MATH_BUILTIN1(sqrt, __builtin_sqrtf, __builtin_sqrt)
+V4Z_MATH_BUILTIN1(floor, __builtin_floorf, __builtin_floor)
+V4Z_MATH_BUILTIN1(ceil, __builtin_ceilf, __builtin_ceil)
+V4Z_MATH_BUILTIN1(trunc, __builtin_truncf, __builtin_trunc)
+V4Z_MATH_BUILTIN1(rint, __builtin_rintf, __builtin_rint)
+V4Z_MATH_BUILTIN1(nearbyint, __builtin_nearbyintf, __builtin_nearbyint)
 V4Z_MATH_FN1(round, roundf, round)
 inline long lround(float x) { return ::lroundf(x); }
 inline long lround(double x) { return ::lround(x); }
@@ -63,39 +69,40 @@ V4Z_MATH_FN1(asinh, asinhf, asinh)
 V4Z_MATH_FN1(acosh, acoshf, acosh)
 V4Z_MATH_FN1(atanh, atanhf, atanh)
 #undef V4Z_MATH_FN1
+#undef V4Z_MATH_BUILTIN1
 inline float hypot(float x, float y) { return ::hypotf(x, y); }
 inline double hypot(double x, double y) { return ::hypot(x, y); }
 inline float fmod(float x, float y) { return ::fmodf(x, y); }
 inline double fmod(double x, double y) { return ::fmod(x, y); }
 inline float remainder(float x, float y) { return ::remainderf(x, y); }
 inline double remainder(double x, double y) { return ::remainder(x, y); }
-inline float fma(float a, float b, float c) { return ::fmaf(a, b, c); }
-inline double fma(double a, double b, double c) { return ::fma(a, b, c); }
+inline float fma(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+inline double fma(double a, double b, double c) { return __builtin_fma(a, b, c); }
 inline long double fma(long double a, long double b, long double c) {
-    return static_cast<long double>(::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)));
+    return static_cast<long double>(__builtin_fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)));
 }
-inline double fma(double a, double b, float c) { return ::fma(a, b, static_cast<double>(c)); }
-inline double fma(double a, float b, double c) { return ::fma(a, static_cast<double>(b), c); }
-inline double fma(float a, double b, double c) { return ::fma(static_cast<double>(a), b, c); }
-inline double fma(float a, float b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
-inline double fma(float a, double b, float c) { return ::fma(static_cast<double>(a), b, static_cast<double>(c)); }
-inline double fma(double a, float b, float c) { return ::fma(a, static_cast<double>(b), static_cast<double>(c)); }
-inline double fma(double a, int b, double c) { return ::fma(a, static_cast<double>(b), c); }
-inline double fma(int a, double b, double c) { return ::fma(static_cast<double>(a), b, c); }
-inline double fma(double a, double b, int c) { return ::fma(a, b, static_cast<double>(c)); }
-inline double fma(float a, int b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
-inline double fma(int a, float b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
-inline double fma(float a, float b, int c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
-inline double fma(float a, int b, float c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
-inline double fma(int a, float b, float c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
-inline double fma(int a, int b, float c) { return ::fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
-inline double fma(int a, int b, double c) { return ::fma(static_cast<double>(a), static_cast<double>(b), c); }
-inline float copysign(float x, float y) { return ::copysignf(x, y); }
-inline double copysign(double x, double y) { return ::copysign(x, y); }
-inline float fmin(float x, float y) { return ::fminf(x, y); }
-inline double fmin(double x, double y) { return ::fmin(x, y); }
-inline float fmax(float x, float y) { return ::fmaxf(x, y); }
-inline double fmax(double x, double y) { return ::fmax(x, y); }
+inline double fma(double a, double b, float c) { return __builtin_fma(a, b, static_cast<double>(c)); }
+inline double fma(double a, float b, double c) { return __builtin_fma(a, static_cast<double>(b), c); }
+inline double fma(float a, double b, double c) { return __builtin_fma(static_cast<double>(a), b, c); }
+inline double fma(float a, float b, double c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline double fma(float a, double b, float c) { return __builtin_fma(static_cast<double>(a), b, static_cast<double>(c)); }
+inline double fma(double a, float b, float c) { return __builtin_fma(a, static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(double a, int b, double c) { return __builtin_fma(a, static_cast<double>(b), c); }
+inline double fma(int a, double b, double c) { return __builtin_fma(static_cast<double>(a), b, c); }
+inline double fma(double a, double b, int c) { return __builtin_fma(a, b, static_cast<double>(c)); }
+inline double fma(float a, int b, double c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline double fma(int a, float b, double c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline double fma(float a, float b, int c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(float a, int b, float c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(int a, float b, float c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(int a, int b, float c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), static_cast<double>(c)); }
+inline double fma(int a, int b, double c) { return __builtin_fma(static_cast<double>(a), static_cast<double>(b), c); }
+inline float copysign(float x, float y) { return __builtin_copysignf(x, y); }
+inline double copysign(double x, double y) { return __builtin_copysign(x, y); }
+inline float fmin(float x, float y) { return __builtin_fminf(x, y); }
+inline double fmin(double x, double y) { return __builtin_fmin(x, y); }
+inline float fmax(float x, float y) { return __builtin_fmaxf(x, y); }
+inline double fmax(double x, double y) { return __builtin_fmax(x, y); }
 inline float fdim(float x, float y) { return ::fdimf(x, y); }
 inline double fdim(double x, double y) { return ::fdim(x, y); }
 inline float ldexp(float x, int e) { return ::ldexpf(x, e); }

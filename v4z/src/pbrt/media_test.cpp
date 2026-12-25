@@ -411,3 +411,105 @@ TEST(Majorant, NanoVDBRotatedAndNegativeScale) {
     CheckNanoVDBMajorant("fallback-rotated-neg-z", MakeFallbackTestGridWithActiveTile(),
                          rotMat, rotInv, rotVec);
 }
+
+#ifndef PBRT_IS_GPU_CODE
+TEST(NanoVDBMedium, AchromaticRatioAndDeltaMatchSampleTMaj) {
+    nanovdb::GridBuilder<float> builder(0.f);
+    builder.setGridClass(nanovdb::GridClass::FogVolume);
+    auto acc = builder.getAccessor();
+    for (int z = 0; z < 8; ++z)
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x)
+                acc.setValue(nanovdb::Coord(x, y, z), (x < 2) ? 0.f : 0.4f);
+    auto handle = builder.getHandle<nanovdb::AbsDiff, NanoVDBBuffer>(
+        1.0, nanovdb::Vec3d(0, 0, 0), "density");
+    ConstantSpectrum sa(0.2f), ss(0.6f);
+    NanoVDBMedium nvdb(Transform(), &sa, &ss, 1.f, 0.f, std::move(handle), {}, 0.f, 0.f,
+                       1.f, Allocator());
+    ASSERT_TRUE(nvdb.IsAchromatic());
+
+    SampledWavelengths lambda = SampledWavelengths::SampleVisible(0.5f);
+    Ray ray(Point3f(-1.f, 4.5f, 4.5f), Vector3f(1.f, 0.f, 0.f), 0.f, &nvdb);
+    // Exact optical depth: 6 voxels * 0.4 * (0.2 + 0.6) = 1.92 -> exp(-1.92)
+    Float expectedTr = std::exp(-6.f * 0.4f * 0.8f);
+    constexpr int N = 4096;
+    double sumRef = 0, sumFast = 0;
+    int scatRef = 0, scatFast = 0;
+    for (int i = 0; i < N; ++i) {
+        // Ratio tracking reference vs fast
+        RNG r1(100, i), r2(100, i);
+        SampledSpectrum tr1(1.f), rl1(1.f), ru1(1.f);
+        Float u1 = r1.Uniform<Float>();
+        SampledSpectrum tm1 = SampleT_maj<false>(
+            ray, 20.f, u1, r1, lambda,
+            [&](Point3f, MediumProperties mp, SampledSpectrum sm, SampledSpectrum tm) {
+                SampledSpectrum sn = ClampZero(sm - mp.sigma_a - mp.sigma_s);
+                Float pdf = tm[0] * sm[0];
+                tr1 *= tm * sn / pdf;
+                rl1 *= tm * sm / pdf;
+                ru1 *= tm * sn / pdf;
+                SampledSpectrum Tr = tr1 / (rl1 + ru1).Average();
+                if (Tr.MaxComponentValue() < 0.05f) {
+                    if (r1.Uniform<Float>() < 0.75f)
+                        tr1 = SampledSpectrum(0.f);
+                    else
+                        tr1 /= 0.25f;
+                }
+                return bool(tr1);
+            });
+        if (tm1[0] == 0) tr1 = SampledSpectrum(0.f);
+        else tr1 *= tm1 / tm1[0];
+
+        SampledSpectrum tr2(1.f), rl2(1.f), ru2(1.f);
+        nvdb.RatioTrackAchromatic(ray, 20.f, r2, tr2, rl2, ru2);
+        EXPECT_FALSE(tr2.HasNaNs());
+        EXPECT_TRUE(IsFinite(tr2[0]));
+        sumRef += tr1[0];
+        sumFast += tr2[0];
+
+        // Delta tracking fast path validity
+        RNG r3(200, i);
+        Float u3 = r3.Uniform<Float>();
+        SampledSpectrum L3(0.f), beta3(1.f), ru3(1.f), rl3(1.f);
+        Point3f sp;
+        PhaseFunction pf;
+        int depth = 0;
+        int64_t inter = 0;
+        int rc = nvdb.DeltaTrackAchromatic(ray, 20.f, u3, r3, lambda, depth, 5, L3, beta3,
+                                           ru3, rl3, &sp, &pf, &inter);
+        EXPECT_FALSE(beta3.HasNaNs());
+        EXPECT_FALSE(rl3.HasNaNs());
+        if (rc == 1) ++scatFast;
+
+        RNG r4(200, i);
+        Float u4 = r4.Uniform<Float>();
+        SampledSpectrum beta4(1.f), ru4(1.f), rl4(1.f);
+        int d4 = 0;
+        bool s4 = false;
+        SampleT_maj(ray, 20.f, u4, r4, lambda,
+                    [&](Point3f, MediumProperties mp, SampledSpectrum sm,
+                        SampledSpectrum tm) {
+                        Float pA = mp.sigma_a[0] / sm[0];
+                        Float pS = mp.sigma_s[0] / sm[0];
+                        Float pN = std::max<Float>(0, 1 - pA - pS);
+                        Float um = r4.Uniform<Float>() * (pA + pS + pN);
+                        if (um < pA) return false;
+                        if (um < pA + pS) {
+                            if (d4++ < 5) s4 = true;
+                            return false;
+                        }
+                        SampledSpectrum sn = ClampZero(sm - mp.sigma_a - mp.sigma_s);
+                        Float pdf = tm[0] * sn[0];
+                        if (pdf == 0) { beta4 = SampledSpectrum(0.f); return false; }
+                        beta4 *= tm * sn / pdf;
+                        ru4 *= tm * sn / pdf;
+                        rl4 *= tm * sm / pdf;
+                        return bool(beta4 && ru4);
+                    });
+        if (s4) ++scatRef;
+    }
+    EXPECT_NEAR(sumRef / N, expectedTr, 0.03);
+    EXPECT_NEAR(sumFast / N, expectedTr, 0.03);
+    EXPECT_NEAR(double(scatFast) / N, double(scatRef) / N, 0.03);
+}
+#endif

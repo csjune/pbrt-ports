@@ -2,6 +2,8 @@
 """Relink the C/LL renderer for LLVM 23 IR profiling and/or BOLT (Linux x86-64)."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import re
 import subprocess as sp
@@ -50,7 +52,7 @@ def verify(exe, entry, training, relocs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('port', choices=['c', 'll'])
+    parser.add_argument('port', choices=['c', 'll', 'v4z'])
     parser.add_argument('--build', type=Path, help='input directory (default: PORT/build)')
     parser.add_argument('--output', type=Path, help='override output path for isolated release builds')
     mode = parser.add_mutually_exclusive_group()
@@ -68,12 +70,26 @@ def main():
     src = ROOT / args.port
     build = args.build.resolve() if args.build else src / 'build'
     ll = args.port == 'll'
+    v4z = args.port == 'v4z'
     thin = False
     if ll:
         inputs, cpu = ll_inputs(build)
         entry = 'pbrt_entry'
         linker = ['ld.lld', f'-plugin-opt=mcpu={cpu}', '-static', '-z', 'noseparate-code',
                   '--gc-sections', '--icf=safe', '--lto-O3', '--build-id=none', '-e', '_start']
+    elif v4z:
+        inputs = [Path(p) for p in (build / 'pbrt.objects').read_text().splitlines() if p]
+        entry = 'main'
+        lto = (build / 'obj/.lto').read_text().strip()
+        if lto not in ('-flto=full', '-flto=thin'):
+            raise SystemExit('v4z profiling requires Full LTO or ThinLTO objects')
+        thin = lto == '-flto=thin'
+        arch_file = build / 'obj/.arch'
+        arch = arch_file.read_text().split() if arch_file.is_file() else []
+        linker = ['clang++', '-static', '-nostdlib', '-nodefaultlibs', '-fuse-ld=lld', lto, *arch,
+                  '-Wl,-e,_start,--gc-sections,--icf=safe,--lto-O3,--build-id=none']
+        if thin:
+            linker.append('-Wl,-mllvm,-import-instr-limit=800')
     else:
         inputs = [Path(p) for p in (build / 'pbrt.objects').read_text().splitlines()]
         entry = 'c_main'
@@ -106,17 +122,21 @@ def main():
                 opts += ['-passes=pgo-instr-gen,instrprof', '-instrprof-atomic-counter-update-all']
             else:
                 opts += ['-passes=pgo-instr-use', f'-pgo-test-profile-file={args.use.resolve()}']
-            for i, obj in enumerate(inputs):
-                if not ll and obj.name == 'start_x86_64.o':  # assembly
-                    linker.append(obj)
-                    continue
+            def run_opt(item):
+                i, obj = item
+                if not ll and obj.name in ('start_x86_64.o', 'start_aarch64.o'):  # assembly
+                    return obj
                 out = work / f'{i}.o'
                 sp.run([*opts, obj, '-o', out], check=True)
-                linker.append(out)
+                return out
+
+            with ThreadPoolExecutor(max_workers=max(1, os.cpu_count() or 4)) as pool:
+                linker.extend(pool.map(run_opt, enumerate(inputs)))
             if args.generate:
                 writer = work / 'writer.o'
+                wdefs = ['-DPBRT_LL'] if ll else (['-DPBRT_V4Z'] if v4z else [])
                 sp.run(['clang', '-ffreestanding', '-fno-stack-protector', '-O2',
-                        *(['-DPBRT_LL'] if ll else []), '-c', ROOT / 'tools/profile_writer.c',
+                        *wdefs, '-c', ROOT / 'tools/profile_writer.c',
                         '-o', writer], check=True)
                 rt = sp.check_output(['clang', '--print-runtime-dir'], text=True).strip()
                 linker += [ld + f'--wrap={entry}', writer, Path(rt) / 'libclang_rt.profile.a']

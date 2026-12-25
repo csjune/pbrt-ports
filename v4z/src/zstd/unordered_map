@@ -171,6 +171,24 @@ public:
         ++_n;
         return {iterator{this, idx, nd}, true};
     }
+    template <class K, class... Args>
+    Value &find_or_emplace(K &&k, Args &&...args) {
+        size_t h = _hash(k);
+        if (_nbuckets > 0) {
+            size_t idx = h & (_nbuckets - 1);
+            for (Node *p = _buckets[idx]; p; p = p->next) {
+                if (_eq(_key(p->val), k)) return p->val;
+            }
+        }
+        if (_nbuckets == 0) rehash(16);
+        else if ((_n + 1) * 4 >= _nbuckets * 3) rehash(_nbuckets * 2);
+        size_t idx = h & (_nbuckets - 1);
+        Node *nd = new Node(forward<K>(k), forward<Args>(args)...);
+        nd->next = _buckets[idx];
+        _buckets[idx] = nd;
+        ++_n;
+        return nd->val;
+    }
     template <class K>
     size_t erase_key(const K &k) {
         if (_nbuckets == 0) return 0;
@@ -240,14 +258,10 @@ public:
     iterator erase(iterator it) { return _t.erase_node(it.b, it.n); }
     iterator erase(const_iterator it) { return _t.erase_node(it.b, it.n); }
     V &operator[](const K &k) {
-        auto it = _t.find(k);
-        if (it != _t.end()) return it->second;
-        return _t.emplace_unique(k, V()).first->second;
+        return _t.find_or_emplace(k, V()).second;
     }
     V &operator[](K &&k) {
-        auto it = _t.find(k);
-        if (it != _t.end()) return it->second;
-        return _t.emplace_unique(move(k), V()).first->second;
+        return _t.find_or_emplace(move(k), V()).second;
     }
 };
 

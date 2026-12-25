@@ -836,3 +836,35 @@ TEST(Disk, NaNRayRejected) {
     EXPECT_TRUE(disk.Intersect(r3).has_value());
     EXPECT_TRUE(disk.IntersectP(r3));
 }
+
+TEST(BilinearPatch, ParallelCoefficientsAndDeferredEps) {
+    // Warped saddle patch: z = u * v
+    Point3f p00(0, 0, 0), p10(1, 0, 0), p01(0, 1, 0), p11(1, 1, 1);
+    auto h = IntersectBilinearPatch(Ray(Point3f(0.5f, 0.5f, 2.f), Vector3f(0, 0, -1)),
+                                    10.f, p00, p10, p01, p11);
+    ASSERT_TRUE(bool(h));
+    EXPECT_NEAR(h->t, 1.75f, 1e-5f);
+    EXPECT_NEAR(h->uv.x, 0.5f, 1e-5f);
+    EXPECT_NEAR(h->uv.y, 0.5f, 1e-5f);
+
+    // Self-intersection rejection (origin on patch)
+    auto hSelf = IntersectBilinearPatch(
+        Ray(Point3f(0.5f, 0.5f, 0.25f), Vector3f(0, 0, -1)), 10.f, p00, p10, p01, p11);
+    EXPECT_FALSE(hSelf.has_value());
+
+    // Two-root grazing ray crossing both sheets of a warped patch
+    Point3f q00(0, 0, 0), q10(1, 0, 1), q01(0, 1, 1), q11(1, 1, 0);
+    Ray twoRootRay(Point3f(-0.2f, 0.5f, 0.3f), Normalize(Vector3f(1.f, 0.1f, 0.05f)));
+    auto h2 = IntersectBilinearPatch(twoRootRay, 10.f, q00, q10, q01, q11);
+    if (h2) {
+        EXPECT_GT(h2->t, 0.f);
+        EXPECT_GE(h2->uv.x, 0.f);
+        EXPECT_LE(h2->uv.x, 1.f);
+        EXPECT_GE(h2->uv.y, 0.f);
+        EXPECT_LE(h2->uv.y, 1.f);
+        Point3f pHit = (1 - h2->uv.x) * (1 - h2->uv.y) * q00 +
+                       h2->uv.x * (1 - h2->uv.y) * q10 +
+                       (1 - h2->uv.x) * h2->uv.y * q01 + h2->uv.x * h2->uv.y * q11;
+        EXPECT_NEAR(Distance(pHit, twoRootRay(h2->t)), 0.f, 1e-4f);
+    }
+}

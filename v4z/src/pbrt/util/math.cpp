@@ -153,6 +153,10 @@ std::string Interval::ToString() const {
     return StringPrintf("[ Interval [%f, %f] ]", low, high);
 }
 
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__AVX__)
+#include <immintrin.h>
+#endif
+
 // Spline Interpolation Function Definitions
 namespace {
 template <typename Predicate>
@@ -168,6 +172,31 @@ PBRT_CPU_GPU inline int FindIntervalBranchlessLocal(size_t sz, const Predicate &
     }
     return (int)base;
 }
+
+PBRT_CPU_GPU inline int FindIntervalSortedFloatLELocal(const Float *v, size_t sz,
+                                                       Float x) {
+    if (sz < 2)
+        return 0;
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__AVX__)
+    if (sz >= 17) {
+        size_t nCand = sz - 1;
+        size_t lo = 0, hi = nCand - 1;
+        for (size_t span = hi - lo; span >= 16; span >>= 1) {
+            size_t mid = lo + (span + 1) / 2;
+            lo = (v[mid] <= x) ? mid : lo;
+        }
+        size_t start = std::min(lo, nCand - 16);
+        __m256 vx = _mm256_set1_ps(x);
+        __m256 a = _mm256_loadu_ps(v + start);
+        __m256 b = _mm256_loadu_ps(v + start + 8);
+        uint32_t m0 = uint32_t(_mm256_movemask_ps(_mm256_cmp_ps(a, vx, _CMP_LE_OQ)));
+        uint32_t m1 = uint32_t(_mm256_movemask_ps(_mm256_cmp_ps(b, vx, _CMP_LE_OQ)));
+        int count = __builtin_popcount(m0 | (m1 << 8));
+        return std::min(int(hi), std::max(int(lo), int(start) + count - 1));
+    }
+#endif
+    return FindIntervalBranchlessLocal(sz, [&](size_t i) { return v[i] <= x; });
+}
 }  // namespace
 
 PBRT_CPU_GPU bool CatmullRomWeights(pstd::span<const Float> nodes, Float x, int *offset,
@@ -178,8 +207,7 @@ PBRT_CPU_GPU bool CatmullRomWeights(pstd::span<const Float> nodes, Float x, int 
         return false;
 
     // Search for the interval _idx_ containing _x_
-    int idx = FindIntervalBranchlessLocal(nodes.size(),
-                                          [&](size_t i) { return nodes[i] <= x; });
+    int idx = FindIntervalSortedFloatLELocal(nodes.data(), nodes.size(), x);
     *offset = idx - 1;
     Float x0 = nodes[idx], x1 = nodes[idx + 1];
 
@@ -221,8 +249,7 @@ PBRT_CPU_GPU Float CatmullRom(pstd::span<const Float> nodes, pstd::span<const Fl
     CHECK_EQ(nodes.size(), f.size());
     if (!(x >= nodes.front() && x <= nodes.back()))
         return 0;
-    int idx = FindIntervalBranchlessLocal(nodes.size(),
-                                          [&](size_t i) { return nodes[i] <= x; });
+    int idx = FindIntervalSortedFloatLELocal(nodes.data(), nodes.size(), x);
     Float x0 = nodes[idx], x1 = nodes[idx + 1];
     Float f0 = f[idx], f1 = f[idx + 1];
     Float width = x1 - x0;
@@ -251,7 +278,7 @@ PBRT_CPU_GPU Float InvertCatmullRom(pstd::span<const Float> nodes, pstd::span<co
         return nodes.back();
 
     // Map _u_ to a spline interval by inverting _f_
-    int i = FindIntervalBranchlessLocal(f.size(), [&](size_t idx) { return f[idx] <= u; });
+    int i = FindIntervalSortedFloatLELocal(f.data(), f.size(), u);
 
     // Look up $x_i$ and function values of spline segment _i_
     Float x0 = nodes[i], x1 = nodes[i + 1];

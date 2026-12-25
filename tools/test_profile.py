@@ -52,6 +52,7 @@ class ProfileTest(unittest.TestCase):
         (d / 'pbrt.link.stamp').write_bytes(
             bytes(16) + header + b'bcs:\n' + bytes(obj) + b'\0libs:\n' + bytes(16))
         for port, mode, cpu in [('c', 'full', None), ('c', 'thin', None),
+                                ('v4z', 'full', None),
                                 ('ll', 'full', 'native'), ('ll', 'full', 'x86-64-v3')]:
             with self.subTest(port=port, lto=mode, cpu=cpu):
                 if cpu is not None:

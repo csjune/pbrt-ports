@@ -195,6 +195,58 @@ TEST(ZSobolSampler, ValidIndices) {
     }
 }
 
+TEST(ZSobolSampler, PrefixCacheExactMatch) {
+    // Brute-force reference matching original v4 ZSobolSampler::GetSampleIndex().
+    auto refIndex = [](uint64_t morton, int nBase4Digits, int log2Spp, int dim) {
+        static constexpr uint8_t perms[24][4] = {
+            {0, 1, 2, 3}, {0, 1, 3, 2}, {0, 2, 1, 3}, {0, 2, 3, 1}, {0, 3, 2, 1},
+            {0, 3, 1, 2}, {1, 0, 2, 3}, {1, 0, 3, 2}, {1, 2, 0, 3}, {1, 2, 3, 0},
+            {1, 3, 2, 0}, {1, 3, 0, 2}, {2, 1, 0, 3}, {2, 1, 3, 0}, {2, 0, 1, 3},
+            {2, 0, 3, 1}, {2, 3, 0, 1}, {2, 3, 1, 0}, {3, 1, 2, 0}, {3, 1, 0, 2},
+            {3, 2, 1, 0}, {3, 2, 0, 1}, {3, 0, 2, 1}, {3, 0, 1, 2},
+        };
+        uint64_t sampleIndex = 0;
+        bool pow2Samples = (log2Spp & 1) != 0;
+        int lastDigit = pow2Samples ? 1 : 0;
+        uint64_t dimSalt = uint64_t(0x55555555u * uint32_t(dim));
+        for (int i = nBase4Digits - 1; i >= lastDigit; --i) {
+            int digitShift = 2 * i - lastDigit;
+            int digit = int((morton >> digitShift) & 3);
+            uint64_t higherDigits = morton >> (digitShift + 2);
+            int p = int((MixBits(higherDigits ^ dimSalt) >> 24) % 24);
+            digit = perms[p][digit];
+            sampleIndex |= uint64_t(digit) << digitShift;
+        }
+        if (pow2Samples) {
+            int digit = int(morton & 1);
+            sampleIndex |= uint64_t(digit) ^ (MixBits((morton >> 1) ^ dimSalt) & 1);
+        }
+        return sampleIndex;
+    };
+
+    const int spps[] = {1, 2, 3, 4, 8, 12, 16, 32, 64};
+    const int ress[] = {1, 10, 64, 1024};
+    for (int res : ress) {
+        for (int spp : spps) {
+            ZSobolSampler sampler(spp, Point2i(res, res), RandomizeStrategy::FastOwen);
+            int log2Spp = Log2Int(spp);
+            int rpow = RoundUpPow2(res);
+            int nBase4 = Log2Int(rpow) + (log2Spp + 1) / 2;
+            const Point2i pixels[] = {{0, 0}, {0, 1}, {res - 1, res - 1}};
+            for (Point2i p : pixels) {
+                for (int s = 0; s < std::min(spp, 8); ++s) {
+                    uint64_t morton = (EncodeMorton2(p.x, p.y) << log2Spp) | uint64_t(s);
+                    for (int dim = 0; dim <= 100; ++dim) {
+                        sampler.StartPixelSample(p, s, dim);
+                        EXPECT_EQ(sampler.GetSampleIndex(),
+                                  refIndex(morton, nBase4, log2Spp, dim));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #ifdef PBRT_SIMD_SOBOL
 TEST(Sobol, FastOwen8Exact) {
     for (int seed : {0, 12345, -17}) {

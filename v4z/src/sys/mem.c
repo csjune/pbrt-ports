@@ -275,6 +275,16 @@ __attribute__((used))
 int memcmp(const void *a, const void *b, usize n) {
     const u8 *p = (const u8 *)a;
     const u8 *q = (const u8 *)b;
+    while (n >= 8) {
+        u64 wa, wb;
+        __builtin_memcpy(&wa, p, 8);
+        __builtin_memcpy(&wb, q, 8);
+        if (wa != wb)
+            break;
+        p += 8;
+        q += 8;
+        n -= 8;
+    }
     while (n--) {
         if (*p != *q)
             return (int)*p - (int)*q;
@@ -292,9 +302,24 @@ int bcmp(const void *a, const void *b, usize n) {
 __attribute__((used))
 usize strlen(const char *s) {
     const char *p = s;
-    while (*p)
+    while (((uintptr_t)p & 7u) != 0) {
+        if (*p == '\0')
+            return (usize)(p - s);
         ++p;
-    return (usize)(p - s);
+    }
+    constexpr u64 LO = 0x0101010101010101ull;
+    constexpr u64 HI = 0x8080808080808080ull;
+    for (;;) {
+        u64 w;
+        __builtin_memcpy(&w, p, 8);
+        if (((w - LO) & ~w & HI) != 0) {
+            for (usize i = 0; i < 8; ++i) {
+                if (p[i] == '\0')
+                    return (usize)(p + i - s);
+            }
+        }
+        p += 8;
+    }
 }
 
 __attribute__((used))
@@ -322,6 +347,18 @@ __attribute__((used))
 void *memchr(const void *s, int c, usize n) {
     const u8 *p = (const u8 *)s;
     u8 ch = (u8)c;
+    constexpr u64 LO = 0x0101010101010101ull;
+    constexpr u64 HI = 0x8080808080808080ull;
+    u64 mask = (u64)ch * LO;
+    while (n >= 8) {
+        u64 w;
+        __builtin_memcpy(&w, p, 8);
+        u64 x = w ^ mask;
+        if (((x - LO) & ~x & HI) != 0)
+            break;
+        p += 8;
+        n -= 8;
+    }
     while (n--) {
         if (*p == ch)
             return (void *)p;
@@ -419,9 +456,117 @@ static void *alloc_mmap_aligned(usize size, usize align) {
     return (void *)aligned;
 }
 
-static void *alloc_slab(i32 cls) {
+#if defined(__linux__)
+typedef struct {
+    FreeNode *head;
+    u32       count;
+} TCacheBin;
+
+static bool g_mem_tcache_enabled = false;
+static _Thread_local TCacheBin g_tcache[NUM_SLAB_CLASSES];
+static _Thread_local bool g_tcache_exiting = false;
+
+PBRT_INLINE u32 tcache_max_for(usize bsz) {
+    return (bsz <= 256u) ? 64u : ((bsz <= 2048u) ? 32u : 8u);
+}
+
+void v4z_mem_enable_tcache(void) {
+    g_mem_tcache_enabled = true;
+}
+
+void v4z_mem_thread_flush(void) {
+    g_tcache_exiting = true;
+    for (usize cls = 0; cls < NUM_SLAB_CLASSES; ++cls) {
+        TCacheBin *tc = &g_tcache[cls];
+        if (!tc->head)
+            continue;
+        FreeNode *head = tc->head;
+        FreeNode *tail = head;
+        while (tail->next)
+            tail = tail->next;
+        tc->head = nullptr;
+        tc->count = 0;
+        SlabBin *bin = &g_slab_bins[cls];
+        bin_lock(bin);
+        tail->next = bin->free_list;
+        bin->free_list = head;
+        bin_unlock(bin);
+    }
+}
+#else
+void v4z_mem_enable_tcache(void) {}
+void v4z_mem_thread_flush(void) {}
+#endif
+
+static FreeNode *alloc_slab_raw(i32 cls) {
     SlabBin *bin = &g_slab_bins[cls];
     usize bsz = g_slab_sizes[cls];
+#if defined(__linux__)
+    if (PBRT_LIKELY(g_mem_tcache_enabled && !g_tcache_exiting)) {
+        TCacheBin *tc = &g_tcache[cls];
+        if (PBRT_LIKELY(tc->head != nullptr)) {
+            FreeNode *node = tc->head;
+            tc->head = node->next;
+            --tc->count;
+            return node;
+        }
+        u32 batch = tcache_max_for(bsz) / 2u;
+        bin_lock(bin);
+        FreeNode *node = bin->free_list;
+        if (PBRT_LIKELY(node != nullptr)) {
+            FreeNode *cur = node->next;
+            bin->free_list = cur;
+            u32 taken = 0;
+            FreeNode *fill_head = nullptr;
+            while (cur && taken + 1u < batch) {
+                FreeNode *nxt = cur->next;
+                cur->next = fill_head;
+                fill_head = cur;
+                cur = nxt;
+                ++taken;
+            }
+            bin->free_list = cur;
+            bin_unlock(bin);
+            tc->head = fill_head;
+            tc->count = taken;
+            return node;
+        }
+        bin_unlock(bin);
+
+        usize map_sz = bsz >= SLAB_PAGE_SIZE ? bsz : SLAB_PAGE_SIZE;
+        u8 *mem = (u8 *)sys_mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (!mem)
+            return nullptr;
+        usize count = map_sz / bsz;
+        node = (FreeNode *)mem;
+        usize tc_end = count < (usize)batch ? count : (usize)batch;
+        FreeNode *fill_head = nullptr;
+        u32 fill_cnt = 0;
+        for (usize i = tc_end; i-- > 1;) {
+            FreeNode *fn = (FreeNode *)(mem + i * bsz);
+            fn->next = fill_head;
+            fill_head = fn;
+            ++fill_cnt;
+        }
+        tc->head = fill_head;
+        tc->count = fill_cnt;
+        if (count > tc_end) {
+            FreeNode *chain_head = nullptr;
+            for (usize i = count; i-- > tc_end;) {
+                FreeNode *fn = (FreeNode *)(mem + i * bsz);
+                fn->next = chain_head;
+                chain_head = fn;
+            }
+            bin_lock(bin);
+            FreeNode *tail = (FreeNode *)(mem + (count - 1) * bsz);
+            tail->next = bin->free_list;
+            bin->free_list = chain_head;
+            bin_unlock(bin);
+        }
+        return node;
+    }
+#endif
     bin_lock(bin);
     FreeNode *node = bin->free_list;
     if (PBRT_UNLIKELY(!node)) {
@@ -432,7 +577,6 @@ static void *alloc_slab(i32 cls) {
         if (!mem)
             return nullptr;
         usize count = map_sz / bsz;
-        // Link blocks 1..count-1 into a local chain, keep block 0 for caller
         FreeNode *chain_head = nullptr;
         for (usize i = count; i-- > 1;) {
             FreeNode *fn = (FreeNode *)(mem + i * bsz);
@@ -451,10 +595,49 @@ static void *alloc_slab(i32 cls) {
         bin->free_list = node->next;
         bin_unlock(bin);
     }
+    return node;
+}
 
+static void free_slab_raw(i32 cls, FreeNode *node) {
+#if defined(__linux__)
+    if (PBRT_LIKELY(g_mem_tcache_enabled && !g_tcache_exiting)) {
+        TCacheBin *tc = &g_tcache[cls];
+        node->next = tc->head;
+        tc->head = node;
+        ++tc->count;
+        u32 mx = tcache_max_for(g_slab_sizes[cls]);
+        if (PBRT_UNLIKELY(tc->count >= mx)) {
+            u32 batch = mx / 2u;
+            FreeNode *head = tc->head;
+            FreeNode *tail = head;
+            for (u32 i = 1; i < batch; ++i)
+                tail = tail->next;
+            tc->head = tail->next;
+            tc->count -= batch;
+            SlabBin *bin = &g_slab_bins[cls];
+            bin_lock(bin);
+            tail->next = bin->free_list;
+            bin->free_list = head;
+            bin_unlock(bin);
+        }
+        return;
+    }
+#endif
+    SlabBin *bin = &g_slab_bins[cls];
+    bin_lock(bin);
+    node->next = bin->free_list;
+    bin->free_list = node;
+    bin_unlock(bin);
+}
+
+static void *alloc_slab(i32 cls) {
+    FreeNode *node = alloc_slab_raw(cls);
+    if (!node)
+        return nullptr;
+    usize bsz = g_slab_sizes[cls];
     AllocHdr *hdr = (AllocHdr *)node;
     hdr->magic = ALLOC_MAGIC;
-    hdr->flags = (u32)(cls << 1);
+    hdr->flags = (u32)(cls << 1) | ((u32)sizeof(AllocHdr) << 8);
     hdr->size  = bsz - sizeof(AllocHdr);
     return (void *)(hdr + 1);
 }
@@ -493,6 +676,25 @@ void *sys_alloc_aligned(usize size, usize align) {
         size = 1;
     if (align <= sizeof(AllocHdr))
         return sys_alloc(size);
+    if (align <= 4096u && (align & (align - 1u)) == 0) {
+        usize offset = align;
+        usize need;
+        if (__builtin_add_overflow(size, offset, &need))
+            return nullptr;
+        usize min_need = need > align ? need : align;
+        i32 cls = slab_class_for(min_need);
+        if (cls >= 0) {
+            u8 *blk = (u8 *)alloc_slab_raw(cls);
+            if (!blk)
+                return nullptr;
+            u8 *ptr = blk + offset;
+            AllocHdr *hdr = ((AllocHdr *)ptr) - 1;
+            hdr->magic = ALLOC_MAGIC;
+            hdr->flags = (u32)(cls << 1) | ((u32)offset << 8);
+            hdr->size  = g_slab_sizes[cls] - offset;
+            return (void *)ptr;
+        }
+    }
     return alloc_mmap_aligned(size, align);
 }
 
@@ -504,16 +706,12 @@ void sys_free(void *ptr) {
         return;
     u32 flags = hdr->flags;
     hdr->magic = 0;
+    u32 offset = flags >> 8;
     if ((flags & 1u) == 0) {
         u32 cls = (flags >> 1) & 0x7Fu;
-        SlabBin *bin = &g_slab_bins[cls];
-        FreeNode *node = (FreeNode *)hdr;
-        bin_lock(bin);
-        node->next = bin->free_list;
-        bin->free_list = node;
-        bin_unlock(bin);
+        FreeNode *node = (FreeNode *)((u8 *)ptr - offset);
+        free_slab_raw((i32)cls, node);
     } else {
-        u32 offset = flags >> 8;
         void *base = (u8 *)ptr - offset;
         (void)sys_munmap(base, (usize)hdr->size);
     }

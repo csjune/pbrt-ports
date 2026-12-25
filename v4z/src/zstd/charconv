@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <errno.h>
 #include <type_traits>
 #include "sys/io_fmt.h"
@@ -27,28 +28,149 @@ struct to_chars_result {
     explicit operator bool() const noexcept { return ec == errc{}; }
 };
 
+inline int _v4z_digit_val(unsigned char c, int base) noexcept {
+    int d = -1;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+    return (d >= 0 && d < base) ? d : -1;
+}
+
 template <class T>
 enable_if_t<is_integral_v<T> && !is_same_v<T, bool>, from_chars_result>
 from_chars(const char *first, const char *last, T &value, int base = 10) noexcept {
     if (first >= last || base < 2 || base > 36) return {first, errc::invalid_argument};
-    size_t len = static_cast<size_t>(last - first);
-    char buf[128];
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-    for (size_t i = 0; i < len; ++i) buf[i] = first[i];
-    buf[len] = '\0';
-    if (buf[0] == ' ' || buf[0] == '\t' || buf[0] == '\n' || buf[0] == '\r' || buf[0] == '+')
-        return {first, errc::invalid_argument};
-    const char *ep = nullptr;
+    const char *p = first;
+    bool neg = false;
     if constexpr (is_signed_v<T>) {
-        int64_t v = c_strtoll(buf, &ep, base);
-        if (ep == buf) return {first, errc::invalid_argument};
-        value = static_cast<T>(v);
-    } else {
-        uint64_t v = c_strtoull(buf, &ep, base);
-        if (ep == buf) return {first, errc::invalid_argument};
-        value = static_cast<T>(v);
+        if (*p == '-') {
+            neg = true;
+            ++p;
+            if (p >= last) return {first, errc::invalid_argument};
+        }
     }
-    return {first + (ep - buf), errc{}};
+    int d0 = _v4z_digit_val(static_cast<unsigned char>(*p), base);
+    if (d0 < 0) return {first, errc::invalid_argument};
+
+    using U = make_unsigned_t<T>;
+    constexpr U max_u = static_cast<U>(~U(0));
+    constexpr U pos_lim = is_signed_v<T> ? (max_u >> 1) : max_u;
+    constexpr U lim = is_signed_v<T> ? (pos_lim + 1u) : max_u;
+    U limit = neg ? lim : pos_lim;
+    U ub = static_cast<U>(base);
+    U cutoff = limit / ub;
+    U cutlim = limit % ub;
+
+    U acc = 0;
+    bool overflow = false;
+    for (; p < last; ++p) {
+        int d = _v4z_digit_val(static_cast<unsigned char>(*p), base);
+        if (d < 0) break;
+        if (!overflow) {
+            U ud = static_cast<U>(d);
+            if (acc > cutoff || (acc == cutoff && ud > cutlim))
+                overflow = true;
+            else
+                acc = acc * ub + ud;
+        }
+    }
+    if (overflow) return {p, errc::result_out_of_range};
+    if constexpr (is_signed_v<T>) {
+        if (neg) {
+            value = (acc == lim) ? static_cast<T>(acc) : -static_cast<T>(acc);
+        } else {
+            value = static_cast<T>(acc);
+        }
+    } else {
+        value = static_cast<T>(acc);
+    }
+    return {p, errc{}};
+}
+
+// Parse simple decimal float into (neg, mantissa, exp10, sig_digits, end_ptr).
+// Returns false if input uses hex/inf/nan/invalid syntax or exceeds exact Clinger mantissa digits.
+inline bool _v4z_scan_clinger_dec(const char *first, const char *last, int max_sig,
+                                  uint64_t max_mant, bool &neg, uint64_t &mant,
+                                  int &exp10, const char *&out_end) noexcept {
+    if (first >= last) return false;
+    const char *p = first;
+    neg = false;
+    if (*p == '-') {
+        neg = true;
+        ++p;
+        if (p >= last) return false;
+    }
+    if (*p == '0' && p + 1 < last && (p[1] == 'x' || p[1] == 'X')) return false;
+
+    uint64_t m = 0;
+    int sig = 0;
+    int frac_digits = 0;
+    bool saw_digit = false;
+    bool saw_nonzero = false;
+    int extra_int_zeros = 0;
+
+    while (p < last && *p >= '0' && *p <= '9') {
+        saw_digit = true;
+        uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (d != 0 || saw_nonzero) {
+            saw_nonzero = true;
+            if (sig < max_sig) {
+                if (extra_int_zeros > 0) return false;
+                m = m * 10u + d;
+                ++sig;
+            } else {
+                if (d != 0) return false;
+                ++extra_int_zeros;
+            }
+        }
+        ++p;
+    }
+    if (p < last && *p == '.') {
+        ++p;
+        while (p < last && *p >= '0' && *p <= '9') {
+            saw_digit = true;
+            uint64_t d = static_cast<uint64_t>(*p - '0');
+            if (d != 0 || saw_nonzero) {
+                saw_nonzero = true;
+                if (sig < max_sig) {
+                    if (extra_int_zeros > 0) return false;
+                    m = m * 10u + d;
+                    ++sig;
+                    ++frac_digits;
+                } else {
+                    if (d != 0) return false;
+                    // trailing zero after max_sig fractional digits does not change value
+                }
+            } else {
+                ++frac_digits;
+            }
+            ++p;
+        }
+    }
+    if (!saw_digit || m > max_mant) return false;
+
+    int e = extra_int_zeros - frac_digits;
+    if (p < last && (*p == 'e' || *p == 'E')) {
+        const char *ep = p + 1;
+        bool eneg = false;
+        if (ep < last && (*ep == '+' || *ep == '-')) {
+            eneg = (*ep == '-');
+            ++ep;
+        }
+        if (ep < last && *ep >= '0' && *ep <= '9') {
+            int eval = 0;
+            while (ep < last && *ep >= '0' && *ep <= '9') {
+                if (eval < 10000) eval = eval * 10 + (*ep - '0');
+                ++ep;
+            }
+            e += eneg ? -eval : eval;
+            p = ep;
+        }
+    }
+    mant = m;
+    exp10 = e;
+    out_end = p;
+    return true;
 }
 
 inline from_chars_result from_chars(const char *first, const char *last, double &value,
@@ -56,11 +178,34 @@ inline from_chars_result from_chars(const char *first, const char *last, double 
     if (first >= last) return {first, errc::invalid_argument};
     if (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' || *first == '+')
         return {first, errc::invalid_argument};
+
+    static constexpr double POW10_D[23] = {
+        1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+    };
+    bool neg = false;
+    uint64_t mant = 0;
+    int exp10 = 0;
+    const char *endp = nullptr;
+    if (_v4z_scan_clinger_dec(first, last, 15, 9007199254740991ull, neg, mant, exp10, endp)) {
+        if (mant == 0) {
+            value = neg ? -0.0 : 0.0;
+            return {endp, errc{}};
+        }
+        if (exp10 >= -22 && exp10 <= 22) {
+            double v = static_cast<double>(mant);
+            if (exp10 > 0) v *= POW10_D[exp10];
+            else if (exp10 < 0) v /= POW10_D[-exp10];
+            value = neg ? -v : v;
+            return {endp, errc{}};
+        }
+    }
+
     size_t len = static_cast<size_t>(last - first);
     char stack_buf[256];
     char *buf = (len < sizeof(stack_buf)) ? stack_buf : static_cast<char *>(::malloc(len + 1));
     if (!buf) return {first, errc::result_out_of_range};
-    for (size_t i = 0; i < len; ++i) buf[i] = first[i];
+    memcpy(buf, first, len);
     buf[len] = '\0';
     const char *ep = nullptr;
     double v = c_strtod(buf, &ep);
@@ -76,11 +221,34 @@ inline from_chars_result from_chars(const char *first, const char *last, float &
     if (first >= last) return {first, errc::invalid_argument};
     if (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' || *first == '+')
         return {first, errc::invalid_argument};
+    (void)fmt;
+
+    static constexpr float POW10_F[11] = {
+        1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f
+    };
+    bool neg = false;
+    uint64_t mant = 0;
+    int exp10 = 0;
+    const char *endp = nullptr;
+    if (_v4z_scan_clinger_dec(first, last, 7, 16777215ull, neg, mant, exp10, endp)) {
+        if (mant == 0) {
+            value = neg ? -0.0f : 0.0f;
+            return {endp, errc{}};
+        }
+        if (exp10 >= -10 && exp10 <= 10) {
+            float v = static_cast<float>(mant);
+            if (exp10 > 0) v *= POW10_F[exp10];
+            else if (exp10 < 0) v /= POW10_F[-exp10];
+            value = neg ? -v : v;
+            return {endp, errc{}};
+        }
+    }
+
     size_t len = static_cast<size_t>(last - first);
     char stack_buf[256];
     char *buf = (len < sizeof(stack_buf)) ? stack_buf : static_cast<char *>(::malloc(len + 1));
     if (!buf) return {first, errc::result_out_of_range};
-    for (size_t i = 0; i < len; ++i) buf[i] = first[i];
+    memcpy(buf, first, len);
     buf[len] = '\0';
     const char *ep = nullptr;
     float v = c_strtof(buf, &ep);
@@ -88,7 +256,6 @@ inline from_chars_result from_chars(const char *first, const char *last, float &
     if (buf != stack_buf) ::free(buf);
     if (used == 0) return {first, errc::invalid_argument};
     value = v;
-    (void)fmt;
     return {first + used, errc{}};
 }
 

@@ -34,6 +34,8 @@
 #endif
 #if defined(__linux__) && !defined(V4Z_ZERO_CRT)
 #include <sys/mman.h>
+#elif defined(__linux__) && defined(V4Z_ZERO_CRT)
+#include "sys/syscall.h"
 #endif
 
 #if defined(PBRT_BVH_MBVH8) || (!defined(PBRT_FLOAT_AS_DOUBLE) && defined(__SSE2__))
@@ -4137,13 +4139,17 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
 
     // Advise Transparent Huge Pages (MADV_HUGEPAGE) on large (>= 2 MiB) MBVH8 arrays on Linux
     auto adviseHuge = [](const auto &vec) {
-#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(V4Z_ZERO_CRT)
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
         using ElemT = typename std::decay_t<decltype(vec)>::value_type;
         size_t bytes = vec.size() * sizeof(ElemT);
         if (bytes >= (2u << 20)) {
             uintptr_t start = reinterpret_cast<uintptr_t>(vec.data()) & ~uintptr_t(4095);
             uintptr_t end = reinterpret_cast<uintptr_t>(vec.data()) + bytes;
+#if defined(V4Z_ZERO_CRT)
+            (void)sys_madvise(reinterpret_cast<void *>(start), end - start, MADV_HUGEPAGE);
+#else
             (void)::madvise(reinterpret_cast<void *>(start), end - start, MADV_HUGEPAGE);
+#endif
         }
 #else
         (void)vec;

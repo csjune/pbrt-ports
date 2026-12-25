@@ -25,6 +25,9 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__AVX__)
+#include <immintrin.h>
+#endif
 
 namespace pbrt {
 
@@ -298,7 +301,47 @@ PBRT_CPU_GPU inline Float ExponentialPDF(Float x, Float a) {
 
 PBRT_CPU_GPU inline Float SampleExponential(Float u, Float a) {
     DCHECK_GT(a, 0);
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
+    // Arm optimized-routines 16-bin logf range reduction and coefficients (MIT).
+    // Preserves FP32 rounding of logf(1-u) before dividing by rate.
+    static constexpr struct {
+        double inv_c, log_c;
+    } bins[16] = {
+        {0x1.661ec79f8f3bep+0, -0x1.57bf7808caadep-2},
+        {0x1.571ed4aaf883dp+0, -0x1.2bef0a7c06ddbp-2},
+        {0x1.49539f0f010bp+0, -0x1.01eae7f513a67p-2},
+        {0x1.3c995b0b80385p+0, -0x1.b31d8a68224e9p-3},
+        {0x1.30d190c8864a5p+0, -0x1.6574f0ac07758p-3},
+        {0x1.25e227b0b8eap+0, -0x1.1aa2bc79c81p-3},
+        {0x1.1bb4a4a1a343fp+0, -0x1.a4e76ce8c0e5ep-4},
+        {0x1.12358f08ae5bap+0, -0x1.1973c5a611cccp-4},
+        {0x1.0953f419900a7p+0, -0x1.252f438e10c1ep-5},
+        {0x1p+0, 0x0p+0},
+        {0x1.e608cfd9a47acp-1, 0x1.aa5aa5df25984p-5},
+        {0x1.ca4b31f026aap-1, 0x1.c5e53aa362eb4p-4},
+        {0x1.b2036576afce6p-1, 0x1.526e57720db08p-3},
+        {0x1.9c2d163a1aa2dp-1, 0x1.bc2860d22477p-3},
+        {0x1.886e6037841edp-1, 0x1.1058bc8a07ee1p-2},
+        {0x1.767dcf5534862p-1, 0x1.4043057b6ee09p-2},
+    };
+    float x = 1.0f - u;
+    if (!(x > 0.f && x <= 1.f))
+        return -std::log(x) / a;
+    uint32_t bits = FloatToBits(x);
+    uint32_t offset = bits - 0x3f330000u;
+    uint32_t index = (offset >> 19) & 15u;
+    int32_t k = int32_t(offset) >> 23;
+    double z = double(BitsToFloat(bits - (offset & 0xff800000u)));
+    double r = std::fma(z, bins[index].inv_c, -1.0);
+    double base = std::fma(double(k), 0x1.62e42fefa39efp-1, bins[index].log_c);
+    double rr = r * r;
+    double p = std::fma(0x1.5575b0be00b6ap-2, r, -0x1.ffffef20a4123p-2);
+    p = std::fma(-0x1.00ea348b88334p-2, rr, p);
+    float log_x = float(std::fma(p, rr, base + r));
+    return -log_x / a;
+#else
     return -std::log(1 - u) / a;
+#endif
 }
 
 PBRT_CPU_GPU inline Float InvertExponentialSample(Float x, Float a) {
@@ -705,6 +748,37 @@ PBRT_CPU_GPU inline size_t FindIntervalBranchlessRange(size_t lo, size_t hi,
     return base;
 }
 
+// Last entry <= x in sorted array v[0..sz-1], matching FindIntervalBranchlessRange(lo, hi, v[i] <= x).
+template <typename T>
+PBRT_CPU_GPU inline size_t FindIntervalSortedFloatLE(const T *v, size_t sz, Float x,
+                                                     size_t lo, size_t hi) {
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__AVX__)
+    if constexpr (std::is_same_v<T, float>) {
+        if (sz >= 17) {
+            size_t nCand = sz - 1;
+            if (hi >= nCand)
+                hi = nCand - 1;
+            if (lo >= hi)
+                return lo;
+            for (size_t span = hi - lo; span >= 16; span >>= 1) {
+                size_t mid = lo + (span + 1) / 2;
+                lo = (v[mid] <= x) ? mid : lo;
+            }
+            size_t start = std::min(lo, nCand - 16);
+            __m256 vx = _mm256_set1_ps(x);
+            __m256 a = _mm256_loadu_ps(v + start);
+            __m256 b = _mm256_loadu_ps(v + start + 8);
+            uint32_t m0 = uint32_t(_mm256_movemask_ps(_mm256_cmp_ps(a, vx, _CMP_LE_OQ)));
+            uint32_t m1 = uint32_t(_mm256_movemask_ps(_mm256_cmp_ps(b, vx, _CMP_LE_OQ)));
+            int count = __builtin_popcount(m0 | (m1 << 8));
+            int idx = std::max(int(lo), int(start) + count - 1);
+            return std::min(hi, size_t(idx));
+        }
+    }
+#endif
+    return FindIntervalBranchlessRange(lo, hi, [&](size_t i) { return v[i] <= x; });
+}
+
 // PiecewiseConstant1D Definition
 class PiecewiseConstant1D {
   public:
@@ -793,11 +867,11 @@ class PiecewiseConstant1D {
         int o;
         if (!guide.empty()) {
             int b = (u > 0) ? std::min<int>(int(u * GuideSize), GuideSize - 1) : 0;
-            o = (int)FindIntervalBranchlessRange(
-                guide[b], guide[b + 1], [&](size_t index) { return cdf[index] <= u; });
+            o = (int)FindIntervalSortedFloatLE(cdf.data(), cdf.size(), u, guide[b],
+                                               guide[b + 1]);
         } else {
-            o = (int)FindIntervalBranchless(
-                cdf.size(), [&](size_t index) { return cdf[index] <= u; });
+            o = (int)FindIntervalSortedFloatLE(cdf.data(), cdf.size(), u, 0,
+                                               cdf.size() > 1 ? cdf.size() - 2 : 0);
         }
         if (offset)
             *offset = o;
@@ -971,11 +1045,11 @@ class PiecewiseConstant2D {
         if (!condGuide.empty()) {
             const uint16_t *g = condGuide.data() + size_t(uv[1]) * (GuideSize + 1);
             int b = (u[0] > 0) ? std::min<int>(int(u[0] * GuideSize), GuideSize - 1) : 0;
-            o = (int)FindIntervalBranchlessRange(
-                g[b], g[b + 1], [&](size_t idx) { return rowCdf[idx] <= u[0]; });
+            o = (int)FindIntervalSortedFloatLE(rowCdf, size_t(nu + 1), u[0], g[b],
+                                               g[b + 1]);
         } else {
-            o = (int)FindIntervalBranchless(
-                size_t(nu + 1), [&](size_t idx) { return rowCdf[idx] <= u[0]; });
+            o = (int)FindIntervalSortedFloatLE(rowCdf, size_t(nu + 1), u[0], 0,
+                                               nu > 0 ? size_t(nu - 1) : 0);
         }
         uv[0] = o;
 
@@ -1869,8 +1943,9 @@ class PiecewiseLinear2D {
                 param_weight[5] = 0.f;
             } else {
                 Float lam = lambda[i];
-                lam_index = (uint32_t)FindIntervalBranchless(
-                    lamSize, [&](size_t idx) { return lamVals[idx] <= lam; });
+                lam_index = (uint32_t)FindIntervalSortedFloatLE(
+                    lamVals, size_t(lamSize), lam, 0,
+                    lamSize > 1 ? size_t(lamSize - 2) : 0);
                 float p0 = lamVals[lam_index], p1 = lamVals[lam_index + 1];
                 param_weight[5] = Clamp((lam - p0) / (p1 - p0), 0.f, 1.f);
                 param_weight[4] = 1.f - param_weight[5];

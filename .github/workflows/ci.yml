@@ -592,7 +592,8 @@ jobs:
         working-directory: v4z
         run: |
           set -euo pipefail
-          python3 tools/build.py --mode all --lto full --check-zero-crt --test
+          make BUILD_NATIVE=0 all
+          python3 ../tools/check_release_pgo.py build build/pgo/trainer --baseline build/pbrt-base
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py build/pbrt
@@ -613,7 +614,7 @@ jobs:
         working-directory: v4z
         run: |
           set -euo pipefail
-          python3 tools/build.py --float-as-double --mode all --lto full --check-zero-crt --test
+          make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 all
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt

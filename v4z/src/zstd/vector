@@ -22,7 +22,9 @@ class vector {
         size_t ncap = _cap ? _cap * 2 : 4;
         if (ncap < need) ncap = need;
         T *np = _alloc.allocate(ncap);
-        if constexpr (is_move_constructible_v<T>) {
+        if constexpr (is_trivially_copyable_v<T>) {
+            if (_n > 0) memcpy(np, _p, _n * sizeof(T));
+        } else if constexpr (is_move_constructible_v<T>) {
             for (size_t i = 0; i < _n; ++i) {
                 ::new (static_cast<void *>(np + i)) T(move(_p[i]));
                 _p[i].~T();
@@ -58,7 +60,11 @@ public:
     vector(It first, It last) { assign(first, last); }
     vector(const vector &o) : _alloc(o._alloc) {
         reserve(o._n);
-        for (size_t i = 0; i < o._n; ++i) ::new (static_cast<void *>(_p + i)) T(o._p[i]);
+        if constexpr (is_trivially_copyable_v<T>) {
+            if (o._n > 0) memcpy(_p, o._p, o._n * sizeof(T));
+        } else {
+            for (size_t i = 0; i < o._n; ++i) ::new (static_cast<void *>(_p + i)) T(o._p[i]);
+        }
         _n = o._n;
     }
     vector(vector &&o) noexcept : _p(o._p), _n(o._n), _cap(o._cap), _alloc(move(o._alloc)) {
@@ -73,7 +79,11 @@ public:
         if (this != &o) {
             clear();
             reserve(o._n);
-            for (size_t i = 0; i < o._n; ++i) ::new (static_cast<void *>(_p + i)) T(o._p[i]);
+            if constexpr (is_trivially_copyable_v<T>) {
+                if (o._n > 0) memcpy(_p, o._p, o._n * sizeof(T));
+            } else {
+                for (size_t i = 0; i < o._n; ++i) ::new (static_cast<void *>(_p + i)) T(o._p[i]);
+            }
             _n = o._n;
         }
         return *this;
@@ -97,18 +107,33 @@ public:
     template <class It, enable_if_t<!is_integral_v<It>, int> = 0>
     void assign(It first, It last) {
         clear();
+        if constexpr (is_pointer_v<It>) {
+            size_type n = static_cast<size_type>(last - first);
+            if (n == 0) return;
+            reserve(n);
+            if constexpr (is_trivially_copyable_v<T> &&
+                          is_same_v<remove_cv_t<remove_pointer_t<It>>, T>) {
+                memcpy(_p, first, n * sizeof(T));
+                _n = n;
+                return;
+            }
+        }
         for (; first != last; ++first) push_back(*first);
     }
 
     void clear() noexcept {
-        for (size_t i = _n; i > 0; --i) _p[i - 1].~T();
+        if constexpr (!is_trivially_destructible_v<T>) {
+            for (size_t i = _n; i > 0; --i) _p[i - 1].~T();
+        }
         _n = 0;
     }
     void reserve(size_type n) { if (n > _cap) grow(n); }
     void shrink_to_fit() {}
     void resize(size_type n) {
         if (n < _n) {
-            for (size_t i = _n; i > n; --i) _p[i - 1].~T();
+            if constexpr (!is_trivially_destructible_v<T>) {
+                for (size_t i = _n; i > n; --i) _p[i - 1].~T();
+            }
             _n = n;
         } else if (n > _n) {
             grow(n);
@@ -118,7 +143,9 @@ public:
     }
     void resize(size_type n, const T &v) {
         if (n < _n) {
-            for (size_t i = _n; i > n; --i) _p[i - 1].~T();
+            if constexpr (!is_trivially_destructible_v<T>) {
+                for (size_t i = _n; i > n; --i) _p[i - 1].~T();
+            }
             _n = n;
         } else if (n > _n) {
             grow(n);
@@ -161,9 +188,14 @@ public:
         T tmp(v);
         grow(_n + 1);
         if (idx < _n) {
-            ::new (static_cast<void *>(_p + _n)) T(move(_p[_n - 1]));
-            for (size_type i = _n - 1; i > idx; --i) _p[i] = move(_p[i - 1]);
-            _p[idx] = move(tmp);
+            if constexpr (is_trivially_copyable_v<T>) {
+                memmove(_p + idx + 1, _p + idx, (_n - idx) * sizeof(T));
+                _p[idx] = tmp;
+            } else {
+                ::new (static_cast<void *>(_p + _n)) T(move(_p[_n - 1]));
+                for (size_type i = _n - 1; i > idx; --i) _p[i] = move(_p[i - 1]);
+                _p[idx] = move(tmp);
+            }
         } else {
             ::new (static_cast<void *>(_p + _n)) T(move(tmp));
         }
@@ -175,9 +207,14 @@ public:
         T tmp(move(v));
         grow(_n + 1);
         if (idx < _n) {
-            ::new (static_cast<void *>(_p + _n)) T(move(_p[_n - 1]));
-            for (size_type i = _n - 1; i > idx; --i) _p[i] = move(_p[i - 1]);
-            _p[idx] = move(tmp);
+            if constexpr (is_trivially_copyable_v<T>) {
+                memmove(_p + idx + 1, _p + idx, (_n - idx) * sizeof(T));
+                _p[idx] = tmp;
+            } else {
+                ::new (static_cast<void *>(_p + _n)) T(move(_p[_n - 1]));
+                for (size_type i = _n - 1; i > idx; --i) _p[i] = move(_p[i - 1]);
+                _p[idx] = move(tmp);
+            }
         } else {
             ::new (static_cast<void *>(_p + _n)) T(move(tmp));
         }
@@ -197,16 +234,27 @@ public:
     }
     iterator erase(const_iterator pos) {
         size_type idx = static_cast<size_type>(pos - _p);
-        for (size_type i = idx; i + 1 < _n; ++i) _p[i] = move(_p[i + 1]);
-        _p[--_n].~T();
+        if constexpr (is_trivially_copyable_v<T>) {
+            if (idx + 1 < _n) memmove(_p + idx, _p + idx + 1, (_n - idx - 1) * sizeof(T));
+            --_n;
+        } else {
+            for (size_type i = idx; i + 1 < _n; ++i) _p[i] = move(_p[i + 1]);
+            _p[--_n].~T();
+        }
         return _p + idx;
     }
     iterator erase(const_iterator first, const_iterator last) {
         size_type idx = static_cast<size_type>(first - _p);
         size_type cnt = static_cast<size_type>(last - first);
         if (cnt == 0) return _p + idx;
-        for (size_type i = idx; i + cnt < _n; ++i) _p[i] = move(_p[i + cnt]);
-        for (size_type i = 0; i < cnt; ++i) _p[--_n].~T();
+        if constexpr (is_trivially_copyable_v<T>) {
+            size_type tail = _n - (idx + cnt);
+            if (tail > 0) memmove(_p + idx, _p + idx + cnt, tail * sizeof(T));
+            _n -= cnt;
+        } else {
+            for (size_type i = idx; i + cnt < _n; ++i) _p[i] = move(_p[i + cnt]);
+            for (size_type i = 0; i < cnt; ++i) _p[--_n].~T();
+        }
         return _p + idx;
     }
 

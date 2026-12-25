@@ -294,6 +294,13 @@ static u64      g_pool_worker_os_tids[256];
 static i32      g_pool_starting = 0;
 static i32      g_pool_shutdown = 0;
 static SysMutex g_pool_mutex;
+static SysParallelForHook      g_parallel_for_hook = nullptr;
+static SysParallelNThreadsHook g_parallel_nthreads_hook = nullptr;
+
+void sys_parallel_set_hooks(SysParallelForHook for_hook, SysParallelNThreadsHook nthreads_hook) {
+    __atomic_store_n(&g_parallel_for_hook, for_hook, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_parallel_nthreads_hook, nthreads_hook, __ATOMIC_RELEASE);
+}
 
 alignas(64) static i32 g_job_epoch  = 0;
 alignas(64) static i32 g_job_active = 0;
@@ -418,10 +425,18 @@ void sys_parallel_init(i32 nthreads_req) {
     }
 }
 
-i32 sys_parallel_nthreads(void) { return g_pool_nthreads; }
+i32 sys_parallel_nthreads(void) {
+    SysParallelNThreadsHook h = __atomic_load_n(&g_parallel_nthreads_hook, __ATOMIC_ACQUIRE);
+    return h ? h() : g_pool_nthreads;
+}
 
 void sys_parallel_for(i64 start, i64 end, i64 chunk, SysParallelRangeFn fn, void *ctx) {
     if (end <= start) return;
+    SysParallelForHook h = __atomic_load_n(&g_parallel_for_hook, __ATOMIC_ACQUIRE);
+    if (h) {
+        h(start, end, chunk, fn, ctx);
+        return;
+    }
     if (chunk < 1) chunk = 1;
     u64 total = (u64)(end - start);
     if (g_pool_nthreads <= 1 || total <= (u64)chunk) {

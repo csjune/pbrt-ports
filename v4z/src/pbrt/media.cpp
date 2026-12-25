@@ -595,6 +595,34 @@ NanoVDBMedium::NanoVDBMedium(const Transform &renderFromMedium, Spectrum sigma_a
     }
 
     majorantGrid.bounds = bounds;
+    Vector3f diag = bounds.Diagonal();
+    boundsInvDiag = Vector3f(diag.x > 0 ? Float(1) / diag.x : Float(0),
+                             diag.y > 0 ? Float(1) / diag.y : Float(0),
+                             diag.z > 0 ? Float(1) / diag.z : Float(0));
+
+    // Detect constant (wavelength-independent) extinction for scalar tracking fast path
+    {
+        int na = sigma_a_spec.ValuesSize();
+        int ns = sigma_s_spec.ValuesSize();
+        if (na > 0 && ns > 0) {
+            const Float *pa = sigma_a_spec.ValuesData();
+            const Float *ps = sigma_s_spec.ValuesData();
+            Float va = pa[0], vs = ps[0];
+            bool ok = va >= 0 && vs >= 0 && (va + vs) > 0 && IsFinite(va + vs);
+            for (int i = 1; ok && i < na; ++i)
+                if (pa[i] != va) ok = false;
+            for (int i = 1; ok && i < ns; ++i)
+                if (ps[i] != vs) ok = false;
+            if (ok) {
+                isAchromatic = true;
+                achromSigmaA = va;
+                achromSigmaS = vs;
+                achromSigmaT = va + vs;
+                achromPAbs = va / achromSigmaT;
+                achromPSca = vs / achromSigmaT;
+            }
+        }
+    }
 
     // Initialize majorantGrid
 #if 0

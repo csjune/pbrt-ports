@@ -25,6 +25,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(V4Z_ZERO_CRT) && (defined(PBRT_IS_LINUX) || defined(PBRT_IS_OSX))
+#include "sys/syscall.h"
+#endif
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -214,9 +217,37 @@ std::unique_ptr<Tokenizer> Tokenizer::CreateFromFile(
                                            std::move(errorCallback));
     }
 
+#if defined(V4Z_ZERO_CRT) && (defined(PBRT_IS_LINUX) || defined(PBRT_IS_OSX))
+    i32 fd = sys_open_ro(filename.c_str());
+    if (fd < 0) {
+        errorCallback(StringPrintf("%s: %s", filename, ErrorString()).c_str(), nullptr);
+        return nullptr;
+    }
+    i64 sz = sys_lseek(fd, 0, SEEK_END);
+    if (sz < 0) {
+        (void)sys_close(fd);
+        errorCallback(StringPrintf("%s: %s", filename, ErrorString()).c_str(), nullptr);
+        return nullptr;
+    }
+    size_t len = (size_t)sz;
+    if (len < 16u * 1024u * 1024u) {
+        (void)sys_close(fd);
+        std::string str = ReadFileContents(filename);
+        return std::make_unique<Tokenizer>(std::move(str), filename,
+                                           std::move(errorCallback));
+    }
+    void *ptr = sys_mmap(nullptr, len, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd, 0);
+    (void)sys_close(fd);
+    if (!ptr) {
+        errorCallback(StringPrintf("%s: %s", filename, ErrorString()).c_str(), nullptr);
+        return nullptr;
+    }
+    return std::make_unique<Tokenizer>(ptr, len, filename, std::move(errorCallback));
+#else
     std::string str = ReadFileContents(filename);
     return std::make_unique<Tokenizer>(std::move(str), filename,
                                        std::move(errorCallback));
+#endif
 }
 
 std::unique_ptr<Tokenizer> Tokenizer::CreateFromString(
@@ -235,7 +266,24 @@ Tokenizer::Tokenizer(std::string str, std::string filename,
     CheckUTF(contents.data(), contents.size());
 }
 
-Tokenizer::~Tokenizer() {}
+#if defined(V4Z_ZERO_CRT) && (defined(PBRT_IS_LINUX) || defined(PBRT_IS_OSX))
+Tokenizer::Tokenizer(void *ptr, size_t len, std::string filename,
+                     std::function<void(const char *, const FileLoc *)> errorCallback)
+    : errorCallback(std::move(errorCallback)), unmapPtr(ptr), unmapLength(len) {
+    loc = FileLoc(*new std::string(filename));
+    pos = (const char *)ptr;
+    end = pos + len;
+    tokenizerMemory += len;
+    CheckUTF(ptr, int(std::min<size_t>(len, 4)));
+}
+#endif
+
+Tokenizer::~Tokenizer() {
+#if defined(V4Z_ZERO_CRT) && (defined(PBRT_IS_LINUX) || defined(PBRT_IS_OSX))
+    if (unmapPtr && unmapLength > 0)
+        (void)sys_munmap(unmapPtr, unmapLength);
+#endif
+}
 
 void Tokenizer::CheckUTF(const void *ptr, int len) const {
     const unsigned char *c = (const unsigned char *)ptr;

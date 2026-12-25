@@ -16,12 +16,14 @@ int   strcmp(const char *a, const char *b);
 int   strncmp(const char *a, const char *b, usize n);
 void *memchr(const void *s, int c, usize n);
 
-// Thread-safe general allocator (mmap + segregated size-class slab pool)
+// Thread-safe general allocator (mmap + segregated size-class slab pool + Linux tcache)
 [[nodiscard]] void *sys_alloc(usize size);
 [[nodiscard]] void *sys_alloc_zero(usize size);
 [[nodiscard]] void *sys_alloc_aligned(usize size, usize align);
 [[nodiscard]] void *sys_realloc(void *ptr, usize new_size);
 void                sys_free(void *ptr);
+void                v4z_mem_enable_tcache(void);
+void                v4z_mem_thread_flush(void);
 
 // Fast single-threaded / per-thread bump arena backed by mmap chunks
 typedef struct SysArenaChunk {

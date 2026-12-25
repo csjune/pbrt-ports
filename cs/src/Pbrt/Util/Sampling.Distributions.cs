@@ -9,6 +9,8 @@
 
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Pbrt;
 
@@ -294,8 +296,29 @@ public sealed class PiecewiseConstant2D
     public Point2f Sample(Point2f u) => Sample(u, out _, out _);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int FindIntervalRaw(ref Float aRef, int sz, Float x)
+    internal static int FindIntervalRaw(ref Float aRef, int sz, Float x)
     {
+#if !PBRT_FLOAT_AS_DOUBLE
+        if (Avx.IsSupported && sz >= 17)
+        {
+            int nCand = sz - 1;
+            int lo = 0, hi = nCand - 1;
+            for (int span = hi - lo; span >= 16; span >>= 1)
+            {
+                int mid = lo + ((span + 1) >> 1);
+                lo = Unsafe.Add(ref aRef, mid) <= x ? mid : lo;
+            }
+            int start = Math.Min(lo, nCand - 16);
+            Vector256<float> vx = Vector256.Create(x);
+            Vector256<float> va = Vector256.LoadUnsafe(ref aRef, (nuint)start);
+            Vector256<float> vb = Vector256.LoadUnsafe(ref aRef, (nuint)(start + 8));
+            uint m0 = Vector256.ExtractMostSignificantBits(Vector256.LessThanOrEqual(va, vx));
+            uint m1 = Vector256.ExtractMostSignificantBits(Vector256.LessThanOrEqual(vb, vx));
+            int count = BitOperations.PopCount(m0 | (m1 << 8));
+            int idx = Math.Max(lo, start + count - 1);
+            return Math.Min(hi, idx);
+        }
+#endif
         int size = sz - 2, first = 1;
         while (size > 0)
         {

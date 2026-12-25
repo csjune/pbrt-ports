@@ -9,6 +9,8 @@
 // their mesh as well as pbrt's index into the list of all meshes.
 
 using System.Diagnostics;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Pbrt;
 
@@ -2861,6 +2863,18 @@ public sealed class BilinearPatch : Shape
                                                  Point3f p01, Point3f p11, out BilinearIntersection isect) =>
         IntersectPatch<ClosestHit>(in r, tMax, p00, p10, p01, p11, out isect);
 
+#if !PBRT_FLOAT_AS_DOUBLE
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> Dop4(Vector128<float> x, Vector128<float> y,
+                                         Vector128<float> z, Vector128<float> w)
+    {
+        Vector128<float> cd = z * w;
+        Vector128<float> p1 = Fma.MultiplySubtract(x, y, cd);
+        Vector128<float> err = Fma.MultiplyAddNegated(z, w, cd);
+        return p1 + err;
+    }
+#endif
+
     // Specialize the shared solver so opaque visibility rays need neither UVs
     // nor the second root after the first valid hit.
     [SkipLocalsInit]
@@ -2873,9 +2887,37 @@ public sealed class BilinearPatch : Shape
         // Find quadratic coefficients for distance from ray to $u$ iso-lines
         Vector3f e01 = p01 - p00;
         Vector3f e11 = p11 - p10;
-        Float a = Dot(Cross(p10 - p00, p01 - p11), r.d);
-        Float c = Dot(Cross(p00 - r.o, r.d), e01);
-        Float b = Dot(Cross(p10 - r.o, r.d), e11) - (a + c);
+        Float a, b, c;
+#if !PBRT_FLOAT_AS_DOUBLE
+        if (Fma.IsSupported)
+        {
+            // Three scalar triple products in parallel; matches compensated Cross/Dot order.
+            Vector3f e = p10 - p00, f = p01 - p11;
+            Vector3f o0 = p00 - r.o, o1 = p10 - r.o;
+            Vector128<float> ux = Vector128.Create(e.x, o0.x, o1.x, 0f);
+            Vector128<float> uy = Vector128.Create(e.y, o0.y, o1.y, 0f);
+            Vector128<float> uz = Vector128.Create(e.z, o0.z, o1.z, 0f);
+            Vector128<float> vx = Vector128.Create(f.x, r.d.x, r.d.x, 0f);
+            Vector128<float> vy = Vector128.Create(f.y, r.d.y, r.d.y, 0f);
+            Vector128<float> vz = Vector128.Create(f.z, r.d.z, r.d.z, 0f);
+            Vector128<float> cx = Dop4(uy, vz, uz, vy);
+            Vector128<float> cy = Dop4(uz, vx, ux, vz);
+            Vector128<float> cz = Dop4(ux, vy, uy, vx);
+            Vector128<float> dx = Vector128.Create(r.d.x, e01.x, e11.x, 0f);
+            Vector128<float> dy = Vector128.Create(r.d.y, e01.y, e11.y, 0f);
+            Vector128<float> dz = Vector128.Create(r.d.z, e01.z, e11.z, 0f);
+            Vector128<float> dots = ((cx * dx) + (cy * dy)) + (cz * dz);
+            a = dots.GetElement(0);
+            c = dots.GetElement(1);
+            b = dots.GetElement(2) - (a + c);
+        }
+        else
+#endif
+        {
+            a = Dot(Cross(p10 - p00, p01 - p11), r.d);
+            c = Dot(Cross(p00 - r.o, r.d), e01);
+            b = Dot(Cross(p10 - r.o, r.d), e11) - (a + c);
+        }
 
         // Solve quadratic for bilinear patch $u$ intersection (inlined)
         Float u1, u2;
@@ -2912,10 +2954,9 @@ public sealed class BilinearPatch : Shape
             return false;
         }
 
-        // Find epsilon _eps_ to ensure that candidate $t$ is greater than zero
-        Float eps = Gamma(30) * (MaxComponentValue(Abs(r.o)) + MaxComponentValue(Abs(r.d)) +
-                                 MaxComponentValue(Abs(p00)) + MaxComponentValue(Abs(p10)) +
-                                 MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11)));
+        // Lazily compute ray/patch error bound only when a candidate root survives v bounds.
+        Float eps = 0;
+        bool haveEps = false;
 
         // Compute $v$ and $t$ for the first $u$ intersection
         Float t = tMax, u = 0, v = 0;
@@ -2927,24 +2968,34 @@ public sealed class BilinearPatch : Shape
             Vector3f deltao = uo - r.o;
             Vector3f perp = Cross(r.d, ud);
             Float p2 = LengthSquared(perp);
-
-            // det(deltao, r.d, perp) = r.d · (perp × deltao), det(deltao, ud, perp) = ud · (perp × deltao)
-            Vector3f dp = Cross(perp, deltao);
-            Float v1 = FMA(r.d.x, dp.x, SumOfProducts(r.d.y, dp.y, r.d.z, dp.z));
-            Float t1 = FMA(ud.x, dp.x, SumOfProducts(ud.y, dp.y, ud.z, dp.z));
-
-            // Set _u_, _v_, and _t_ if intersection is valid
-            if (t1 > p2 * eps && 0 <= v1 && v1 <= p2)
+            if (p2 > 0)
             {
-                Float invP2 = 1 / p2;
-                Float t1Val = t1 * invP2;
-                if (t1Val < t)
+                // det(deltao, r.d, perp) = r.d · (perp × deltao), det(deltao, ud, perp) = ud · (perp × deltao)
+                Vector3f dp = Cross(perp, deltao);
+                Float v1 = FMA(r.d.x, dp.x, SumOfProducts(r.d.y, dp.y, r.d.z, dp.z));
+                if (0 <= v1 && v1 <= p2)
                 {
-                    if (typeof(TMode) == typeof(AnyHit))
-                        return true;
-                    u = u1;
-                    v = v1 * invP2;
-                    t = t1Val;
+                    Float t1 = FMA(ud.x, dp.x, SumOfProducts(ud.y, dp.y, ud.z, dp.z));
+                    if (!haveEps)
+                    {
+                        eps = Gamma(30) * (MaxComponentValue(Abs(r.o)) + MaxComponentValue(Abs(r.d)) +
+                                           MaxComponentValue(Abs(p00)) + MaxComponentValue(Abs(p10)) +
+                                           MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11)));
+                        haveEps = true;
+                    }
+                    if (t1 > p2 * eps)
+                    {
+                        Float invP2 = 1 / p2;
+                        Float t1Val = t1 * invP2;
+                        if (t1Val < t)
+                        {
+                            if (typeof(TMode) == typeof(AnyHit))
+                                return true;
+                            u = u1;
+                            v = v1 * invP2;
+                            t = t1Val;
+                        }
+                    }
                 }
             }
         }
@@ -2958,22 +3009,33 @@ public sealed class BilinearPatch : Shape
             Vector3f deltao = uo - r.o;
             Vector3f perp = Cross(r.d, ud);
             Float p2 = LengthSquared(perp);
-
-            Vector3f dp = Cross(perp, deltao);
-            Float v2 = FMA(r.d.x, dp.x, SumOfProducts(r.d.y, dp.y, r.d.z, dp.z));
-            Float t2 = FMA(ud.x, dp.x, SumOfProducts(ud.y, dp.y, ud.z, dp.z));
-
-            if (t2 > p2 * eps && 0 <= v2 && v2 <= p2)
+            if (p2 > 0)
             {
-                Float invP2 = 1 / p2;
-                Float t2Val = t2 * invP2;
-                if (t2Val < t)
+                Vector3f dp = Cross(perp, deltao);
+                Float v2 = FMA(r.d.x, dp.x, SumOfProducts(r.d.y, dp.y, r.d.z, dp.z));
+                if (0 <= v2 && v2 <= p2)
                 {
-                    if (typeof(TMode) == typeof(AnyHit))
-                        return true;
-                    t = t2Val;
-                    u = u2;
-                    v = v2 * invP2;
+                    Float t2 = FMA(ud.x, dp.x, SumOfProducts(ud.y, dp.y, ud.z, dp.z));
+                    if (!haveEps)
+                    {
+                        eps = Gamma(30) * (MaxComponentValue(Abs(r.o)) + MaxComponentValue(Abs(r.d)) +
+                                           MaxComponentValue(Abs(p00)) + MaxComponentValue(Abs(p10)) +
+                                           MaxComponentValue(Abs(p01)) + MaxComponentValue(Abs(p11)));
+                        haveEps = true;
+                    }
+                    if (t2 > p2 * eps)
+                    {
+                        Float invP2 = 1 / p2;
+                        Float t2Val = t2 * invP2;
+                        if (t2Val < t)
+                        {
+                            if (typeof(TMode) == typeof(AnyHit))
+                                return true;
+                            t = t2Val;
+                            u = u2;
+                            v = v2 * invP2;
+                        }
+                    }
                 }
             }
         }

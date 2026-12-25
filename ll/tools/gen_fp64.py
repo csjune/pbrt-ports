@@ -1366,8 +1366,8 @@ entry_unused:""",
     )
     s = must_replace(
         s,
-        "  %layout = icmp eq i64 %bytes, 96",
-        "  %layout = icmp uge i64 %bytes, 96",
+        "  %layout = icmp eq i64 %bytes, 624",
+        "  %layout = icmp uge i64 %bytes, 624",
         "test_core.ll PbrtSampler sizeof",
     )
     s = must_replace(

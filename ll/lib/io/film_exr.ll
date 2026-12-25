@@ -16,9 +16,20 @@
 %struct.Bucket = type { double, double, double }
 ; Weight, albedo sums, position/dz/n/ns/uv, sample count, variance mean and S.
 %struct.GPixel = type { double, [3 x double], [13 x float], i64, [3 x float], [3 x float] }
+; Parallel wave context for multi-channel EXR ZIP block compression:
+; 0:aux, 1:rgbw, 2:buf, 3:gb, 4:fp16, 5:channels, 6:y0, 7:nt,
+; 8:nb, 9:w64, 10:h64, 11:full, 12:left, 13:row_bytes, 14:capacity,
+; 15:scale, 16:denom, 17:scratch, 18:out_chunks, 19:out_lens, 20:wave_start
+%struct.ExrAuxCtx = type {
+  ptr, ptr, ptr, i32, i32, i32, i32, i32,
+  i64, i64, i64, i64, i64, i64, i64,
+  double, double, ptr, ptr, ptr, i64
+}
 
 declare ptr @lml_alloc(i64)
 declare void @lml_free(ptr)
+declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
+declare i32 @lml_parallel_num_threads()
 declare i64 @lml_fs_open(ptr, i32, i32)
 declare i64 @lml_fs_write(i64, ptr, i64)
 declare i64 @lml_fs_seek(i64, i64, i32)
@@ -343,9 +354,187 @@ end:
   ret void
 }
 
+; Pack, predict, and zlib-compress a single 16-scanline EXR block into out_chunk.
+; Writes [file_y:i32][payload_len:i32][payload] into out_chunk and total byte count into *out_total.
+define internal void @exr_aux_compress_block(ptr captures(none) %ctx, i64 %blk_idx, ptr %src, ptr %tmp, ptr %out_chunk, ptr %out_total) nounwind {
+entry:
+  %zlen = alloca i64, align 8
+  %c0 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 0
+  %c1 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 1
+  %c2 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 2
+  %c3 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 3
+  %c4 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 4
+  %c5 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 5
+  %c6 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 6
+  %c8 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 8
+  %c9 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 9
+  %c10 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 10
+  %c11 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 11
+  %c12 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 12
+  %c13 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 13
+  %c15 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 15
+  %c16 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 16
+  %aux = load ptr, ptr %c0, align 8
+  %rgbw = load ptr, ptr %c1, align 8
+  %buf = load ptr, ptr %c2, align 8
+  %gb_i = load i32, ptr %c3, align 4
+  %fp16_i = load i32, ptr %c4, align 4
+  %channels = load i32, ptr %c5, align 4
+  %y0 = load i32, ptr %c6, align 4
+  %nb = load i64, ptr %c8, align 8
+  %w64 = load i64, ptr %c9, align 8
+  %h64 = load i64, ptr %c10, align 8
+  %full = load i64, ptr %c11, align 8
+  %left = load i64, ptr %c12, align 8
+  %row_bytes = load i64, ptr %c13, align 8
+  %scale = load double, ptr %c15, align 8
+  %denom = load double, ptr %c16, align 8
+  %gb = icmp ne i32 %gb_i, 0
+  %fp16 = icmp ne i32 %fp16_i, 0
+  %begin = shl i64 %blk_idx, 4
+  %remain = sub i64 %h64, %begin
+  %lines = call i64 @llvm.umin.i64(i64 %remain, i64 16)
+  %limit = add i64 %begin, %lines
+  %bytes = mul i64 %lines, %row_bytes
+  br label %row
+row:
+  %y64 = phi i64 [ %begin, %entry ], [ %yn, %next_row ]
+  %ry = sub i64 %y64, %begin
+  %start_byte = mul i64 %ry, %row_bytes
+  %values = getelementptr i8, ptr %src, i64 %start_byte
+  %y = trunc i64 %y64 to i32
+  %sy = add i32 %y0, %y
+  %sy64 = zext i32 %sy to i64
+  %row_start = mul i64 %sy64, %full
+  %base = add i64 %row_start, %left
+  %rgb_base = mul i64 %y64, %w64
+  br label %channel
+channel:
+  %k = phi i32 [ 0, %row ], [ %kn, %next_ch ]
+  %logical = call i32 @logical(i1 %gb, i32 %k)
+  %is_rgb = icmp ult i32 %logical, 3
+  %k64 = zext i32 %k to i64
+  %out_base = mul i64 %k64, %w64
+  %component = zext i32 %logical to i64
+  br label %column
+column:
+  %x = phi i64 [ 0, %channel ], [ %xn, %next ]
+  %idx = add i64 %base, %x
+  %out_id = add i64 %out_base, %x
+  br i1 %is_rgb, label %rgb, label %auxiliary
+rgb:
+  %ri = add i64 %rgb_base, %x
+  %cp = getelementptr [3 x float], ptr %buf, i64 %ri, i64 %component
+  %color = load float, ptr %cp, align 4
+  br label %encode
+auxiliary:
+  br i1 %gb, label %geometry, label %spectrum
+geometry:
+  %gv = call float @gbuffer_value(ptr %aux, ptr %rgbw, i64 %idx, i32 %logical)
+  br label %encode
+spectrum:
+  %sv = call float @spectral_value(ptr %aux, i64 %idx, i64 %nb, i32 %logical, double %scale, double %denom)
+  br label %encode
+encode:
+  %v = phi float [ %color, %rgb ], [ %gv, %geometry ], [ %sv, %spectrum ]
+  br i1 %fp16, label %half, label %single
+half:
+  %overflow = fcmp ogt float %v, 65504.0
+  %bounded = select i1 %overflow, float 65504.0, float %v
+  %hv = fptrunc float %bounded to half
+  %dst_h = getelementptr half, ptr %values, i64 %out_id
+  store half %hv, ptr %dst_h, align 2
+  br label %next
+single:
+  %dst_f = getelementptr float, ptr %values, i64 %out_id
+  store float %v, ptr %dst_f, align 4
+  br label %next
+next:
+  %xn = add i64 %x, 1
+  %xend = icmp eq i64 %xn, %w64
+  br i1 %xend, label %next_ch, label %column
+next_ch:
+  %kn = add i32 %k, 1
+  %kend = icmp eq i32 %kn, %channels
+  br i1 %kend, label %next_row, label %channel
+next_row:
+  %yn = add i64 %y64, 1
+  %last_row = icmp eq i64 %yn, %limit
+  br i1 %last_row, label %compress, label %row
+compress:
+  ; EXR mandates original bytes (not predictor output) for a block whose
+  ; compressed representation is no smaller. Limit zlib to that budget.
+  call void @zip_predict(ptr %src, ptr %tmp, i64 %bytes)
+  %out_payload = getelementptr i8, ptr %out_chunk, i64 8
+  store i64 0, ptr %zlen, align 8
+  %zr = call i32 @lml_zlib_compress(ptr %tmp, i64 %bytes, ptr %out_payload, i64 %bytes, ptr %zlen)
+  %zsize = load i64, ptr %zlen, align 8
+  %compressed = icmp ne i32 %zr, 0
+  %smaller = icmp ult i64 %zsize, %bytes
+  %zip = and i1 %compressed, %smaller
+  br i1 %zip, label %store_hdr, label %fallback_raw
+fallback_raw:
+  call void @llvm.memcpy.p0.p0.i64(ptr %out_payload, ptr %src, i64 %bytes, i1 false)
+  br label %store_hdr
+store_hdr:
+  %length = phi i64 [ %zsize, %compress ], [ %bytes, %fallback_raw ]
+  %size32 = trunc i64 %length to i32
+  %sizep = getelementptr i8, ptr %out_chunk, i64 4
+  %origin = trunc i64 %begin to i32
+  %file_y = add i32 %y0, %origin
+  store i32 %file_y, ptr %out_chunk, align 1
+  store i32 %size32, ptr %sizep, align 1
+  %total = add i64 %length, 8
+  store i64 %total, ptr %out_total, align 8
+  ret void
+}
+
+define internal void @exr_aux_block_worker(i64 %s, i64 %e, i32 %tid, ptr captures(none) %ctx) nounwind {
+entry:
+  %empty = icmp sge i64 %s, %e
+  br i1 %empty, label %done, label %prep
+prep:
+  %c7 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 7
+  %c14 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 14
+  %c17 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 17
+  %c18 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 18
+  %c19 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 19
+  %c20 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 20
+  %nt = load i32, ptr %c7, align 4
+  %cap = load i64, ptr %c14, align 8
+  %scratch = load ptr, ptr %c17, align 8
+  %out_chunks = load ptr, ptr %c18, align 8
+  %out_lens = load ptr, ptr %c19, align 8
+  %wave_start = load i64, ptr %c20, align 8
+  %tid_ge0 = icmp sge i32 %tid, 0
+  %tid_lt = icmp slt i32 %tid, %nt
+  %tid_ok = and i1 %tid_ge0, %tid_lt
+  %slot32 = select i1 %tid_ok, i32 %tid, i32 0
+  %slot64 = zext nneg i32 %slot32 to i64
+  %cap2 = shl i64 %cap, 1
+  %scr_off = mul i64 %slot64, %cap2
+  %src = getelementptr i8, ptr %scratch, i64 %scr_off
+  %tmp = getelementptr i8, ptr %src, i64 %cap
+  %stride = add i64 %cap, 8
+  br label %loop
+loop:
+  %bi = phi i64 [ %s, %prep ], [ %bi_n, %loop ]
+  %blk_idx = add i64 %wave_start, %bi
+  %out_off = mul i64 %bi, %stride
+  %chunk = getelementptr i8, ptr %out_chunks, i64 %out_off
+  %lenp = getelementptr i64, ptr %out_lens, i64 %bi
+  call void @exr_aux_compress_block(ptr %ctx, i64 %blk_idx, ptr %src, ptr %tmp, ptr %chunk, ptr %lenp)
+  %bi_n = add i64 %bi, 1
+  %more = icmp slt i64 %bi_n, %e
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+
 define dso_local i32 @pbrt_film_write_aux(ptr %path, ptr %film, ptr %img, float %splat_scale, i1 %fp16, i32 %spp) nounwind {
 entry:
   %zlen = alloca i64, align 8
+  %ctx = alloca %struct.ExrAuxCtx, align 8
   %fw = load i32, ptr %film, align 4
   %hp = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 1
   %xp = getelementptr %struct.PbrtFilm, ptr %film, i64 0, i32 2
@@ -469,108 +658,152 @@ rows:
   %packed = getelementptr i8, ptr %src, i64 %capacity
   %zbuf = getelementptr i8, ptr %packed, i64 8
   %tmp = getelementptr i8, ptr %zbuf, i64 %capacity
-  br label %block
-block:
-  %begin = phi i64 [ 0, %rows ], [ %limit, %next_block ]
-  %offset = phi i64 [ %first, %rows ], [ %advanced, %next_block ]
-  %remain = sub i64 %h64, %begin
-  %lines = call i64 @llvm.umin.i64(i64 %remain, i64 16)
-  %limit = add i64 %begin, %lines
-  %bytes = mul i64 %lines, %row_bytes
-  br label %row
-row:
-  %y64 = phi i64 [ %begin, %block ], [ %yn, %next_row ]
-  %ry = sub i64 %y64, %begin
-  %start_byte = mul i64 %ry, %row_bytes
-  %values = getelementptr i8, ptr %src, i64 %start_byte
-  %y = trunc i64 %y64 to i32
-  %sy = add i32 %y0, %y
-  %sy64 = zext i32 %sy to i64
-  %row_start = mul i64 %sy64, %full
-  %base = add i64 %row_start, %left
-  %rgb_base = mul i64 %y64, %w64
-  br label %channel
-channel:
-  %k = phi i32 [ 0, %row ], [ %kn, %next_ch ]
-  %logical = call i32 @logical(i1 %gb, i32 %k)
-  %is_rgb = icmp ult i32 %logical, 3
-  %k64 = zext i32 %k to i64
-  %out_base = mul i64 %k64, %w64
-  %component = zext i32 %logical to i64
-  br label %column
-column:
-  %x = phi i64 [ 0, %channel ], [ %xn, %next ]
-  %idx = add i64 %base, %x
-  %out_id = add i64 %out_base, %x
-  br i1 %is_rgb, label %rgb, label %auxiliary
-rgb:
-  %ri = add i64 %rgb_base, %x
-  %cp = getelementptr [3 x float], ptr %buf, i64 %ri, i64 %component
-  %color = load float, ptr %cp, align 4
-  br label %encode
-auxiliary:
-  br i1 %gb, label %geometry, label %spectrum
-geometry:
-  %gv = call float @gbuffer_value(ptr %aux, ptr %rgbw, i64 %idx, i32 %logical)
-  br label %encode
-spectrum:
-  %sv = call float @spectral_value(ptr %aux, i64 %idx, i64 %nb, i32 %logical, double %scale, double %denom)
-  br label %encode
-encode:
-  %v = phi float [ %color, %rgb ], [ %gv, %geometry ], [ %sv, %spectrum ]
-  br i1 %fp16, label %half, label %single
-half:
-  %overflow = fcmp ogt float %v, 65504.0
-  %bounded = select i1 %overflow, float 65504.0, float %v
-  %hv = fptrunc float %bounded to half
-  %dst_h = getelementptr half, ptr %values, i64 %out_id
-  store half %hv, ptr %dst_h, align 2
-  br label %next
-single:
-  %dst_f = getelementptr float, ptr %values, i64 %out_id
-  store float %v, ptr %dst_f, align 4
-  br label %next
-next:
-  %xn = add i64 %x, 1
-  %xend = icmp eq i64 %xn, %w64
-  br i1 %xend, label %next_ch, label %column
-next_ch:
-  %kn = add i32 %k, 1
-  %kend = icmp eq i32 %kn, %channels
-  br i1 %kend, label %next_row, label %channel
-next_row:
-  %yn = add i64 %y64, 1
-  %last_row = icmp eq i64 %yn, %limit
-  br i1 %last_row, label %compress, label %row
-compress:
-  ; EXR mandates original bytes (not predictor output) for a block whose
-  ; compressed representation is no smaller. Limit zlib to that budget.
-  call void @zip_predict(ptr %src, ptr %tmp, i64 %bytes)
-  store i64 0, ptr %zlen, align 8
-  %zr = call i32 @lml_zlib_compress(ptr %tmp, i64 %bytes, ptr %zbuf, i64 %bytes, ptr %zlen)
-  %zsize = load i64, ptr %zlen, align 8
-  %compressed = icmp ne i32 %zr, 0
-  %smaller = icmp ult i64 %zsize, %bytes
-  %zip = and i1 %compressed, %smaller
-  %chunk = select i1 %zip, ptr %packed, ptr %raw
-  %length = select i1 %zip, i64 %zsize, i64 %bytes
-  %size32 = trunc i64 %length to i32
-  %sizep = getelementptr i8, ptr %chunk, i64 4
-  %origin = trunc i64 %begin to i32
-  %file_y = add i32 %y0, %origin
-  store i32 %file_y, ptr %chunk, align 1
-  store i32 %size32, ptr %sizep, align 1
-  %index = lshr i64 %begin, 4
-  %pos = getelementptr i64, ptr %offsets, i64 %index
+
+  ; Populate shared block-compression context.
+  %c0 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 0
+  %c1 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 1
+  %c2 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 2
+  %c3 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 3
+  %c4 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 4
+  %c5 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 5
+  %c6 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 6
+  %c7 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 7
+  %c8 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 8
+  %c9 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 9
+  %c10 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 10
+  %c11 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 11
+  %c12 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 12
+  %c13 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 13
+  %c14 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 14
+  %c15 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 15
+  %c16 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 16
+  %c17 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 17
+  %c18 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 18
+  %c19 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 19
+  %c20 = getelementptr inbounds %struct.ExrAuxCtx, ptr %ctx, i64 0, i32 20
+  %gb_i = zext i1 %gb to i32
+  %fp16_i = zext i1 %fp16 to i32
+  %nt_raw = call i32 @lml_parallel_num_threads()
+  %nt_gt64 = icmp sgt i32 %nt_raw, 64
+  %nt_cap = select i1 %nt_gt64, i32 64, i32 %nt_raw
+  %nt_lt1 = icmp slt i32 %nt_cap, 1
+  %nt = select i1 %nt_lt1, i32 1, i32 %nt_cap
+  store ptr %aux, ptr %c0, align 8
+  store ptr %rgbw, ptr %c1, align 8
+  store ptr %buf, ptr %c2, align 8
+  store i32 %gb_i, ptr %c3, align 4
+  store i32 %fp16_i, ptr %c4, align 4
+  store i32 %channels, ptr %c5, align 4
+  store i32 %y0, ptr %c6, align 4
+  store i32 %nt, ptr %c7, align 4
+  store i64 %nb, ptr %c8, align 8
+  store i64 %w64, ptr %c9, align 8
+  store i64 %h64, ptr %c10, align 8
+  store i64 %full, ptr %c11, align 8
+  store i64 %left, ptr %c12, align 8
+  store i64 %row_bytes, ptr %c13, align 8
+  store i64 %capacity, ptr %c14, align 8
+  store double %scale, ptr %c15, align 8
+  store double %denom, ptr %c16, align 8
+
+  %has_mt = icmp sgt i32 %nt, 1
+  %multi_blk = icmp ugt i64 %count, 1
+  %try_par = and i1 %has_mt, %multi_blk
+  br i1 %try_par, label %par_alloc, label %serial_block
+
+par_alloc:
+  %nt64 = zext nneg i32 %nt to i64
+  %batch_target = shl i64 %nt64, 1
+  %batch_cap = call i64 @llvm.umin.i64(i64 %count, i64 %batch_target)
+  %cap2 = shl i64 %capacity, 1
+  %scr_bytes = mul i64 %nt64, %cap2
+  %stride = add i64 %capacity, 8
+  %out_bytes = mul i64 %batch_cap, %stride
+  %len_bytes = shl i64 %batch_cap, 3
+  %p_scr = call ptr @lml_alloc(i64 %scr_bytes)
+  %p_out = call ptr @lml_alloc(i64 %out_bytes)
+  %p_len = call ptr @lml_alloc(i64 %len_bytes)
+  %ok_scr = icmp ne ptr %p_scr, null
+  %ok_out = icmp ne ptr %p_out, null
+  %ok_len = icmp ne ptr %p_len, null
+  %ok_p0 = and i1 %ok_scr, %ok_out
+  %ok_par = and i1 %ok_p0, %ok_len
+  br i1 %ok_par, label %par_init, label %par_oom
+
+par_oom:
+  call void @lml_free(ptr %p_scr)
+  call void @lml_free(ptr %p_out)
+  call void @lml_free(ptr %p_len)
+  br label %serial_block
+
+par_init:
+  store ptr %p_scr, ptr %c17, align 8
+  store ptr %p_out, ptr %c18, align 8
+  store ptr %p_len, ptr %c19, align 8
+  br label %par_wave
+
+par_wave:
+  %w0 = phi i64 [ 0, %par_init ], [ %w_next, %par_wave_done ]
+  %p_off = phi i64 [ %first, %par_init ], [ %w_off_end, %par_wave_done ]
+  %w_rem = sub i64 %count, %w0
+  %wn = call i64 @llvm.umin.i64(i64 %w_rem, i64 %batch_cap)
+  store i64 %w0, ptr %c20, align 8
+  call void @lml_parallel_for(i64 0, i64 %wn, i64 1, ptr @exr_aux_block_worker, ptr %ctx)
+  br label %par_write
+
+par_write:
+  %wi = phi i64 [ 0, %par_wave ], [ %wi_n, %par_write_ok ]
+  %cur_off = phi i64 [ %p_off, %par_wave ], [ %cur_off_n, %par_write_ok ]
+  %w_blk = add i64 %w0, %wi
+  %w_pos = getelementptr i64, ptr %offsets, i64 %w_blk
+  store i64 %cur_off, ptr %w_pos, align 1
+  %w_lp = getelementptr i64, ptr %p_len, i64 %wi
+  %w_tot = load i64, ptr %w_lp, align 8
+  %w_coff = mul i64 %wi, %stride
+  %w_chunk = getelementptr i8, ptr %p_out, i64 %w_coff
+  %w_nr = call i64 @lml_fs_write(i64 %fd, ptr %w_chunk, i64 %w_tot)
+  %w_all = icmp eq i64 %w_nr, %w_tot
+  br i1 %w_all, label %par_write_ok, label %par_fail
+
+par_write_ok:
+  %cur_off_n = add i64 %cur_off, %w_tot
+  %wi_n = add i64 %wi, 1
+  %w_done = icmp eq i64 %wi_n, %wn
+  br i1 %w_done, label %par_wave_done, label %par_write
+
+par_wave_done:
+  %w_off_end = phi i64 [ %cur_off_n, %par_write_ok ]
+  %w_next = add i64 %w0, %wn
+  %all_waves = icmp eq i64 %w_next, %count
+  br i1 %all_waves, label %par_done, label %par_wave
+
+par_done:
+  call void @lml_free(ptr %p_scr)
+  call void @lml_free(ptr %p_out)
+  call void @lml_free(ptr %p_len)
+  br label %seek
+
+par_fail:
+  call void @lml_free(ptr %p_scr)
+  call void @lml_free(ptr %p_out)
+  call void @lml_free(ptr %p_len)
+  br label %close
+
+serial_block:
+  %blk = phi i64 [ 0, %rows ], [ 0, %par_oom ], [ %blk_n, %serial_next ]
+  %offset = phi i64 [ %first, %rows ], [ %first, %par_oom ], [ %advanced, %serial_next ]
+  call void @exr_aux_compress_block(ptr %ctx, i64 %blk, ptr %src, ptr %tmp, ptr %packed, ptr %zlen)
+  %total = load i64, ptr %zlen, align 8
+  %pos = getelementptr i64, ptr %offsets, i64 %blk
   store i64 %offset, ptr %pos, align 1
-  %total = add i64 %length, 8
-  %nr = call i64 @lml_fs_write(i64 %fd, ptr %chunk, i64 %total)
+  %nr = call i64 @lml_fs_write(i64 %fd, ptr %packed, i64 %total)
   %all = icmp eq i64 %nr, %total
-  br i1 %all, label %next_block, label %close
-next_block:
+  br i1 %all, label %serial_next, label %close
+serial_next:
   %advanced = add i64 %offset, %total
-  %finished = icmp eq i64 %limit, %h64
-  br i1 %finished, label %seek, label %block
+  %blk_n = add i64 %blk, 1
+  %finished = icmp eq i64 %blk_n, %count
+  br i1 %finished, label %seek, label %serial_block
 seek:
   %at = call i64 @lml_fs_seek(i64 %fd, i64 %header_len, i32 0)
   %positioned = icmp eq i64 %at, %header_len
@@ -580,7 +813,7 @@ patch:
   %patched = icmp eq i64 %updated, %table_bytes
   br label %close
 close:
-  %success = phi i1 [ false, %write_header ], [ false, %compress ], [ false, %seek ], [ %patched, %patch ]
+  %success = phi i1 [ false, %write_header ], [ false, %par_fail ], [ false, %serial_block ], [ false, %seek ], [ %patched, %patch ]
   %rc = call i32 @lml_fs_close(i64 %fd)
   %closed = icmp eq i32 %rc, 0
   %saved = and i1 %success, %closed

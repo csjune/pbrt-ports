@@ -97,7 +97,8 @@
   i32, i32, i32, i32, i32
 }
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
+  i64, i64, [64 x i64]
 }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -3646,7 +3647,7 @@ entry:
   call void @c_begin(ptr @n_sequence)
   %end_ptr = getelementptr %struct.PbrtSampler, ptr null, i64 1
   %bytes = ptrtoint ptr %end_ptr to i64
-  %layout = icmp eq i64 %bytes, 96
+  %layout = icmp eq i64 %bytes, 624
   call void @c_check(i1 %layout)
   br label %loop
 loop:

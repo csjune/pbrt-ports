@@ -311,17 +311,14 @@ public sealed class ZSobolSampler : Sampler
 {
     // ZSobolSampler Private Members
     private readonly RandomizeStrategy randomize;
-    private readonly int seed, log2SamplesPerPixel, nBase4Digits;
+    private readonly int seed, log2SamplesPerPixel, nBase4Digits, pixelBase4Digits;
     private ulong mortonIndex;
     private int dimension;
     private Point2i lastPixel = new(int.MinValue, int.MinValue);
-    private int lastSampleIndex = int.MinValue;
     private ulong lastPixelMorton;
-    // Cached per-pixel-sample metadata from StartPixelSample
-    private int nActiveDigits;
-    private int firstZeroShift;
-    private bool hasZeroTopDigit;
-    private ulong zeroFillMask;
+    private ulong cachedPrefixKey = ulong.MaxValue;
+    private ulong prefixValid;
+    private ulong[] prefixCache = new ulong[64];
 
     // ZSobolSampler Public Methods
     public ZSobolSampler(int samplesPerPixel, Point2i fullResolution, RandomizeStrategy randomize, int seed = 0)
@@ -333,79 +330,30 @@ public sealed class ZSobolSampler : Sampler
         log2SamplesPerPixel = Log2Int(samplesPerPixel);
         int res = RoundUpPow2(Math.Max(fullResolution.x, fullResolution.y));
         int log4SamplesPerPixel = (log2SamplesPerPixel + 1) / 2;
-        nBase4Digits = Log2Int(res) + log4SamplesPerPixel;
-        UpdateMortonCache();
+        pixelBase4Digits = Log2Int(res);
+        nBase4Digits = pixelBase4Digits + log4SamplesPerPixel;
+    }
+
+    public override Sampler Clone()
+    {
+        var cloned = (ZSobolSampler)MemberwiseClone();
+        cloned.cachedPrefixKey = ulong.MaxValue;
+        cloned.prefixValid = 0;
+        cloned.prefixCache = new ulong[64];
+        return cloned;
     }
 
     public override int SamplesPerPixel() => 1 << log2SamplesPerPixel;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void UpdateMortonCache()
-    {
-        int pow2 = log2SamplesPerPixel & 1;
-        int nFullDigits = nBase4Digits - pow2;
-        if (nFullDigits <= 0)
-        {
-            nActiveDigits = 0;
-            firstZeroShift = 0;
-            hasZeroTopDigit = false;
-            zeroFillMask = 0;
-            return;
-        }
-        int minShift = pow2;
-        int maxShift = minShift + 2 * (nFullDigits - 1);
-        ulong shifted = mortonIndex >> (minShift + 2);
-        if (shifted == 0)
-        {
-            nActiveDigits = 0;
-            hasZeroTopDigit = true;
-            firstZeroShift = minShift;
-        }
-        else
-        {
-            int active = (Log2Int(shifted) >> 1) + 1;
-            if (active >= nFullDigits)
-            {
-                nActiveDigits = nFullDigits;
-                hasZeroTopDigit = false;
-                firstZeroShift = maxShift + 2;
-            }
-            else
-            {
-                nActiveDigits = active;
-                hasZeroTopDigit = true;
-                firstZeroShift = minShift + 2 * active;
-            }
-        }
-        if (hasZeroTopDigit && firstZeroShift + 2 <= maxShift)
-        {
-            int nZeroAbove = (maxShift - firstZeroShift) >> 1;
-            ulong pattern = ((1ul << (2 * nZeroAbove)) - 1) / 3;
-            zeroFillMask = pattern << (firstZeroShift + 2);
-        }
-        else
-        {
-            zeroFillMask = 0;
-        }
-    }
-
     public override void StartPixelSample(Point2i p, int index, int dim = 0)
     {
         dimension = dim;
-        if (p.x == lastPixel.x && p.y == lastPixel.y)
+        if (p.x != lastPixel.x || p.y != lastPixel.y)
         {
-            if (index == lastSampleIndex)
-                return;
-            lastSampleIndex = index;
-            mortonIndex = lastPixelMorton | (ulong)(long)index;
-            UpdateMortonCache();
-            return;
+            lastPixel = p;
+            lastPixelMorton = EncodeMorton2((uint)p.x, (uint)p.y) << log2SamplesPerPixel;
         }
-        lastPixel = p;
-        lastSampleIndex = index;
-        lastPixelMorton = EncodeMorton2((uint)p.x, (uint)p.y) << log2SamplesPerPixel;
         mortonIndex = lastPixelMorton | (ulong)(long)index;
-        UpdateMortonCache();
     }
 
     public override void SetDimension(int dim) => dimension = dim;
@@ -457,84 +405,83 @@ public sealed class ZSobolSampler : Sampler
     public override Point2f GetPixel2D() => Get2D();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ulong GetSampleIndex()
+    private static ulong PermuteBase4Digits(ulong value, int count, ulong dimSalt)
     {
         ref byte permPacked = ref MemoryMarshal.GetArrayDataReference(Base4PermPacked);
-        ulong sampleIndex = 0;
-        // Apply random permutations to full base-4 digits
-        int pow2 = log2SamplesPerPixel & 1;
-        ulong dimSalt = (ulong)(0x55555555u * (uint)dimension);
-
-        // Handle all leading digits where higherDigits == 0 using a single MixBits(dimSalt)
-        if (hasZeroTopDigit)
+        ulong result = 0;
+        int i = 0;
+        for (; i + 3 < count; i += 4)
         {
-            int p0 = (int)((MixBits(dimSalt) >> 24) % 24ul);
-            byte pack0 = Unsafe.Add(ref permPacked, p0);
-            int topDigit = (int)((mortonIndex >> firstZeroShift) & 3);
-            sampleIndex |= (ulong)((pack0 >> (2 * topDigit)) & 3) << firstZeroShift;
-            if (zeroFillMask != 0)
-                sampleIndex |= (ulong)(pack0 & 3) * zeroFillMask;
-        }
+            int s = 2 * i;
+            ulong v0 = (value >> (s + 2)) ^ dimSalt;
+            ulong v1 = (value >> (s + 4)) ^ dimSalt;
+            ulong v2 = (value >> (s + 6)) ^ dimSalt;
+            ulong v3 = (value >> (s + 8)) ^ dimSalt;
 
-        // Process active base-4 digits 4 at a time (interleaved scalar 64-bit MixBits)
-        int s = pow2;
-        int endShift = pow2 + 2 * nActiveDigits;
-        for (; s + 6 < endShift; s += 8)
-        {
-            ulong v0 = (mortonIndex >> (s + 2)) ^ dimSalt;
-            ulong v1 = (mortonIndex >> (s + 4)) ^ dimSalt;
-            ulong v2 = (mortonIndex >> (s + 6)) ^ dimSalt;
-            ulong v3 = (mortonIndex >> (s + 8)) ^ dimSalt;
-
-            v0 ^= v0 >> 31;
-            v1 ^= v1 >> 31;
-            v2 ^= v2 >> 31;
-            v3 ^= v3 >> 31;
-            v0 *= 0x7fb5d329728ea185ul;
-            v1 *= 0x7fb5d329728ea185ul;
-            v2 *= 0x7fb5d329728ea185ul;
-            v3 *= 0x7fb5d329728ea185ul;
-            v0 ^= v0 >> 27;
-            v1 ^= v1 >> 27;
-            v2 ^= v2 >> 27;
-            v3 ^= v3 >> 27;
-            v0 *= 0x81dadef4bc2dd44dul;
-            v1 *= 0x81dadef4bc2dd44dul;
-            v2 *= 0x81dadef4bc2dd44dul;
-            v3 *= 0x81dadef4bc2dd44dul;
-            v0 ^= v0 >> 33;
-            v1 ^= v1 >> 33;
-            v2 ^= v2 >> 33;
-            v3 ^= v3 >> 33;
+            v0 ^= v0 >> 31; v1 ^= v1 >> 31; v2 ^= v2 >> 31; v3 ^= v3 >> 31;
+            v0 *= 0x7fb5d329728ea185ul; v1 *= 0x7fb5d329728ea185ul;
+            v2 *= 0x7fb5d329728ea185ul; v3 *= 0x7fb5d329728ea185ul;
+            v0 ^= v0 >> 27; v1 ^= v1 >> 27; v2 ^= v2 >> 27; v3 ^= v3 >> 27;
+            v0 *= 0x81dadef4bc2dd44dul; v1 *= 0x81dadef4bc2dd44dul;
+            v2 *= 0x81dadef4bc2dd44dul; v3 *= 0x81dadef4bc2dd44dul;
+            v0 ^= v0 >> 33; v1 ^= v1 >> 33; v2 ^= v2 >> 33; v3 ^= v3 >> 33;
 
             int p0 = (int)((v0 >> 24) % 24ul);
             int p1 = (int)((v1 >> 24) % 24ul);
             int p2 = (int)((v2 >> 24) % 24ul);
             int p3 = (int)((v3 >> 24) % 24ul);
 
-            ulong d0 = (ulong)((Unsafe.Add(ref permPacked, p0) >> (2 * (int)((mortonIndex >> s) & 3))) & 3);
-            ulong d1 = (ulong)((Unsafe.Add(ref permPacked, p1) >> (2 * (int)((mortonIndex >> (s + 2)) & 3))) & 3);
-            ulong d2 = (ulong)((Unsafe.Add(ref permPacked, p2) >> (2 * (int)((mortonIndex >> (s + 4)) & 3))) & 3);
-            ulong d3 = (ulong)((Unsafe.Add(ref permPacked, p3) >> (2 * (int)((mortonIndex >> (s + 6)) & 3))) & 3);
-            sampleIndex |= (d0 | (d1 << 2) | (d2 << 4) | (d3 << 6)) << s;
+            ulong d0 = (ulong)((Unsafe.Add(ref permPacked, p0) >> (2 * (int)((value >> s) & 3))) & 3);
+            ulong d1 = (ulong)((Unsafe.Add(ref permPacked, p1) >> (2 * (int)((value >> (s + 2)) & 3))) & 3);
+            ulong d2 = (ulong)((Unsafe.Add(ref permPacked, p2) >> (2 * (int)((value >> (s + 4)) & 3))) & 3);
+            ulong d3 = (ulong)((Unsafe.Add(ref permPacked, p3) >> (2 * (int)((value >> (s + 6)) & 3))) & 3);
+            result |= (d0 | (d1 << 2) | (d2 << 4) | (d3 << 6)) << s;
         }
-        for (; s < endShift; s += 2)
+        for (; i < count; ++i)
         {
-            int digit = (int)((mortonIndex >> s) & 3);
-            ulong higherDigits = mortonIndex >> (s + 2);
-            int p = (int)((MixBits(higherDigits ^ dimSalt) >> 24) % 24ul);
-            digit = (Unsafe.Add(ref permPacked, p) >> (2 * digit)) & 3;
-            sampleIndex |= (ulong)digit << s;
+            int s = 2 * i;
+            int digit = (int)((value >> s) & 3);
+            ulong higher = value >> (s + 2);
+            int p = (int)((MixBits(higher ^ dimSalt) >> 24) % 24ul);
+            result |= (ulong)((Unsafe.Add(ref permPacked, p) >> (2 * digit)) & 3) << s;
         }
+        return result;
+    }
 
-        // Handle power-of-2 (but not 4) sample count
-        if (pow2 != 0)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ulong GetSampleIndex()
+    {
+        ulong dimSalt = (ulong)(0x55555555u * (uint)dimension);
+        int bits = log2SamplesPerPixel;
+        ulong morton = mortonIndex;
+        // Key on the actual Morton prefix: non-power-of-two sample counts can spill into pixel digits.
+        ulong key = morton >> bits;
+        ulong prefix;
+        if ((uint)dimension < 64u && bits > 0)
         {
-            int digit = (int)(mortonIndex & 1);
-            sampleIndex |= (ulong)digit ^ (MixBits((mortonIndex >> 1) ^ dimSalt) & 1);
+            if (key != cachedPrefixKey)
+            {
+                cachedPrefixKey = key;
+                prefixValid = 0;
+            }
+            ulong bit = 1ul << dimension;
+            ref ulong cacheSlot = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(prefixCache), dimension);
+            if ((prefixValid & bit) == 0)
+            {
+                cacheSlot = PermuteBase4Digits(key, pixelBase4Digits, dimSalt);
+                prefixValid |= bit;
+            }
+            prefix = cacheSlot;
         }
-
-        return sampleIndex;
+        else
+        {
+            prefix = PermuteBase4Digits(key, pixelBase4Digits, dimSalt);
+        }
+        int odd = bits & 1;
+        ulong idx = (prefix << bits) | (PermuteBase4Digits(morton >> odd, bits >> 1, dimSalt) << odd);
+        if (odd != 0)
+            idx |= (morton ^ MixBits((morton >> 1) ^ dimSalt)) & 1ul;
+        return idx;
     }
 
     // ZSobolSampler Method Definitions

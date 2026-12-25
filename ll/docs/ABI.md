@@ -53,13 +53,14 @@ Core OS, filesystem, math, compression, threading and TCP primitives come direct
 ; 0: state, 1: inc
 ```
 
-### `%struct.PbrtSampler` (96 bytes, align 8)
+### `%struct.PbrtSampler` (624 bytes, align 8)
 ```llvm
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
+  i64, i64, [64 x i64]
 }
 ```
-Call `@pbrt_sampler_init` then `@pbrt_sampler_set_resolution` with **full** film dimensions before `@pbrt_sampler_start_pixel`, including for a crop. Fields 0–3 are kind, spp, seed and packed log₂ sample count (bits 0–5), randomization (bits 6–7) and log₂ resolution (shift 8). Field 4 stores the sequence index, 5–8 the next dimension, pixel x/y and sample index. Field 9 holds PCG state or ZSobol Morton metadata. Halton stores the base-2/3 scales in 10–11. Sobol uses 10 for the cache tag and 12 for its eight FP32 samples. Halton and Sobol reserve dimensions 0/1 for `@pbrt_sampler_get_pixel_2d`; their regular dimensions restart at 2, without splitting 2D requests at the table end. Stratified stores grid width and disable-jitter in 10–11. Scene fields 45–47 carry randomization (`0` none, `1` permute digits, `2` FastOwen, `3` Owen), grid width (`0` factors the CLI spp override) and disable-jitter to `@pbrt_scene_init_sampler`. Independent and Stratified use a 12-byte pixel/seed key and a 2¹⁶-step PCG stride; `@pbrt_rng_uniform_f32` rounds all 32 bits before clamping below one.
+Call `@pbrt_sampler_init` then `@pbrt_sampler_set_resolution` with **full** film dimensions before `@pbrt_sampler_start_pixel`, including for a crop. Fields 0–3 are kind, spp, seed and packed log₂ sample count (bits 0–5), randomization (bits 6–7) and log₂ resolution (shift 8). Field 4 stores the sequence index, 5–8 the next dimension, pixel x/y and sample index. Field 9 holds PCG state. Halton stores the base-2/3 scales in 10–11. Sobol uses 10 for the cache tag and 12 for its eight FP32 samples. ZSobol uses 13–15 for its 64-dimension Morton prefix cache (`cachedPrefixKey`, `prefixValid` bitmask, and 64 permuted pixel prefixes). Halton and Sobol reserve dimensions 0/1 for `@pbrt_sampler_get_pixel_2d`; their regular dimensions restart at 2, without splitting 2D requests at the table end. Stratified stores grid width and disable-jitter in 10–11. Scene fields 45–47 carry randomization (`0` none, `1` permute digits, `2` FastOwen, `3` Owen), grid width (`0` factors the CLI spp override) and disable-jitter to `@pbrt_scene_init_sampler`. Independent and Stratified use a 12-byte pixel/seed key and a 2¹⁶-step PCG stride; `@pbrt_rng_uniform_f32` rounds all 32 bits before clamping below one.
 
 `%struct.PbrtScene` fields 48–49 carry the disabled jitter mask (bit 0 pixel, bit 1 wavelength) and the shared BDPT/MLT walk regularization flag. `%struct.CameraSample = type { %struct.Vec2f, float, float, %struct.Vec2f }` holds the filter offset, weight, time and lens UV. `@pbrt_scene_camera_sample` consumes the pixel, time and lens dimensions even when forcing pixel centers. MLT skips the primary wavelength dimension when fixed, unlike the regular camera paths.
 

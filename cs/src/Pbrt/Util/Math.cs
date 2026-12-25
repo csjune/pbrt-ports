@@ -651,8 +651,12 @@ public static partial class Util
     public static int FindInterval(ReadOnlySpan<Float> a, Float x)
     {
         int sz = a.Length;
-        int size = sz - 2, first = 1;
         ref Float aRef = ref MemoryMarshal.GetReference(a);
+#if !PBRT_FLOAT_AS_DOUBLE
+        if (System.Runtime.Intrinsics.X86.Avx.IsSupported && sz >= 17)
+            return PiecewiseConstant2D.FindIntervalRaw(ref aRef, sz, x);
+#endif
+        int size = sz - 2, first = 1;
         while (size > 0)
         {
             int half = size >> 1, middle = first + half;

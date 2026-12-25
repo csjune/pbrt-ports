@@ -57,10 +57,12 @@
 
 ; 0:kind (0=ZSobol,1=Independent,2=Halton,3=Sobol,4=PaddedSobol,5=PMJ02BN,6=Stratified),
 ; 1:spp, 2:seed, 3:log2_spp | (resolution_bits << 8), 4:sequence_index,
-; 5:dim, 6:px, 7:py, 8:sample_idx, 9:rng or ZSobol metadata,
-; 10/11:Halton scales or Sobol block tag (-1=invalid)/reserved, 12:Sobol block.
+; 5:dim, 6:px, 7:py, 8:sample_idx, 9:rng,
+; 10/11:Halton scales or Sobol block tag (-1=invalid)/reserved, 12:Sobol block,
+; 13:ZSobol cachedPrefixKey, 14:ZSobol prefixValid mask, 15:ZSobol 64-dim prefixCache.
 %struct.PbrtSampler = type {
-  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float]
+  i32, i32, i32, i32, i64, i32, i32, i32, i32, %struct.PbrtRNG, i32, i32, [8 x float],
+  i64, i64, [64 x i64]
 }
 %struct.FilmToImgCtx = type {
   ptr, ptr, ptr, ptr, i64, i64, i32, i32, i32, float, float
@@ -3327,55 +3329,13 @@ emit:
 ; Samplers (ZSobol, Independent, Halton, Sobol, PaddedSobol, PMJ02BN, Stratified)
 ; ============================================================================
 
-; Precompute ZSobol Morton metadata once per pixel sample into PbrtSampler.f9 (unused by ZSobol):
-;   f9.0 = active_digits | (total_digits << 8) | (pow2 << 16)
-;   f9.1 = lz_pattern = (rem_z > 0) ? ((0x5555555555555555 & (-1 >> (64 - 2*rem_z))) << (pow2 + 2*active)) : 0
-define internal void @zsobol_cache_morton_meta(ptr %samp, i64 %morton, i32 %f3_val) nounwind alwaysinline {
+; Reset ZSobol 64-dim Morton prefix cache (f13 = cachedPrefixKey, f14 = prefixValid).
+define internal void @zsobol_reset_prefix_cache(ptr %samp) nounwind alwaysinline {
 entry:
-  %log2_spp = and i32 %f3_val, 63
-  %res_raw = lshr i32 %f3_val, 8
-  %res_d0 = and i32 %res_raw, 255
-  %res_gt = icmp ugt i32 %res_d0, 16
-  %res_digits = select i1 %res_gt, i32 16, i32 %res_d0
-  %pow2 = and i32 %log2_spp, 1
-  %l2p1 = add i32 %log2_spp, 1
-  %l4 = lshr i32 %l2p1, 1
-  %n_digits = add i32 %res_digits, %l4
-  %total = sub i32 %n_digits, %pow2
-  %lz64 = call i64 @llvm.ctlz.i64(i64 %morton, i1 false)
-  %lz32 = trunc i64 %lz64 to i32
-  %bitlen = sub i32 64, %lz32
-  %has_act = icmp sgt i32 %bitlen, %pow2
-  %bl_sub = sub i32 %bitlen, %pow2
-  %bl_p1 = add i32 %bl_sub, 1
-  %act0 = lshr i32 %bl_p1, 1
-  %act1 = select i1 %has_act, i32 %act0, i32 0
-  %act_gt = icmp sgt i32 %act1, %total
-  %active = select i1 %act_gt, i32 %total, i32 %act1
-  %rem_z = sub i32 %total, %active
-  %has_lz = icmp sgt i32 %rem_z, 0
-  %rz2 = shl i32 %rem_z, 1
-  %rz_sh0 = sub i32 64, %rz2
-  %rz_sh_safe = select i1 %has_lz, i32 %rz_sh0, i32 0
-  %rz_sh64 = zext i32 %rz_sh_safe to i64
-  %mask_z = lshr i64 -1, %rz_sh64
-  %pat0 = and i64 %mask_z, 6148914691236517205 ; 0x5555555555555555
-  %act2 = shl i32 %active, 1
-  %sh_lz = add i32 %pow2, %act2
-  %sh_lz64 = zext i32 %sh_lz to i64
-  %pat1 = shl i64 %pat0, %sh_lz64
-  %lz_pat = select i1 %has_lz, i64 %pat1, i64 0
-  %act64 = zext i32 %active to i64
-  %tot64 = zext i32 %total to i64
-  %p264 = zext i32 %pow2 to i64
-  %tot_sh = shl i64 %tot64, 8
-  %p2_sh = shl i64 %p264, 16
-  %m0 = or i64 %act64, %tot_sh
-  %meta = or i64 %m0, %p2_sh
-  %f9_0 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 0
-  %f9_1 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 1
-  store i64 %meta, ptr %f9_0, align 8
-  store i64 %lz_pat, ptr %f9_1, align 8
+  %f13 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 13
+  %f14 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 14
+  store i64 -1, ptr %f13, align 8
+  store i64 0, ptr %f14, align 8
   ret void
 }
 
@@ -3469,7 +3429,7 @@ chk_zs:
 init_zs_meta:
   %f4 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 4
   store i64 0, ptr %f4, align 8
-  call void @zsobol_cache_morton_meta(ptr %samp, i64 0, i32 %base_config)
+  call void @zsobol_reset_prefix_cache(ptr %samp)
   ret void
 done:
   ret void
@@ -3552,9 +3512,7 @@ upd_halton:
   store i32 -1, ptr %old_x, align 4
   br label %done
 upd_zs:
-  %f4 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 4
-  %morton = load i64, ptr %f4, align 8
-  call void @zsobol_cache_morton_meta(ptr %samp, i64 %morton, i32 %packed)
+  call void @zsobol_reset_prefix_cache(ptr %samp)
   br label %done
 done:
   ret void
@@ -3614,12 +3572,6 @@ zsobol_fast_m:
   %base_m = and i64 %old_m, %hi_mask
   %morton_f = or i64 %base_m, %s64
   store i64 %morton_f, ptr %f4, align 8
-  ; When base_m != 0 (every pixel except (0,0)), ctlz(morton) is unchanged -> skip zsobol_cache_morton_meta!
-  %base_nz = icmp ne i64 %base_m, 0
-  br i1 %base_nz, label %done, label %zsobol_remeta
-
-zsobol_remeta:
-  call void @zsobol_cache_morton_meta(ptr %samp, i64 %morton_f, i32 %l2_raw_z)
   br label %done
 
 zsobol_new_px:
@@ -3627,7 +3579,6 @@ zsobol_new_px:
   %m1_z = shl i64 %m0_z, %l2_64_z
   %morton_z = or i64 %m1_z, %s64
   store i64 %morton_z, ptr %f4, align 8
-  call void @zsobol_cache_morton_meta(ptr %samp, i64 %morton_z, i32 %l2_raw_z)
   br label %done
 
 chk_halton:
@@ -3800,29 +3751,22 @@ entry:
   ret i64 %res
 }
 
-; Fast ZSobolSampler::GetSampleIndex() using cached Morton metadata + 4x unrolled scalar imulq + O(1) leading-zero collapse
-define internal i64 @zsobol_get_sample_index(i64 %morton, i64 %meta, i64 %lz_pat, i32 %dim) nounwind memory(read) alwaysinline {
+; Permute `count` base-4 digits of `value` starting at bit 0 (4x unrolled scalar imulq).
+define internal i64 @zsobol_permute_base4(i64 %value, i32 %count, i64 %dmul) nounwind memory(read) alwaysinline {
 entry:
-  %meta32 = trunc i64 %meta to i32
-  %active = and i32 %meta32, 255
-  %p2_sh = lshr i32 %meta32, 16
-  %pow2 = and i32 %p2_sh, 1
-  %is_odd = icmp ne i32 %pow2, 0
-  %dmul32 = mul i32 %dim, 1431655765 ; 0x55555555 * dim
-  %dmul = zext i32 %dmul32 to i64
   br label %chunk_loop
 
 chunk_loop:
   %done = phi i32 [ 0, %entry ], [ %done_next, %chunk_step ]
-  %sh = phi i32 [ %pow2, %entry ], [ %sh_next, %chunk_step ]
-  %sidx = phi i64 [ 0, %entry ], [ %sidx_next, %chunk_step ]
+  %sh = phi i32 [ 0, %entry ], [ %sh_next, %chunk_step ]
+  %res = phi i64 [ 0, %entry ], [ %res_next, %chunk_step ]
   %dp4 = add i32 %done, 4
-  %has4 = icmp sle i32 %dp4, %active
+  %has4 = icmp sle i32 %dp4, %count
   br i1 %has4, label %chunk_step, label %rem_loop
 
 chunk_step:
-  %c4 = call i64 @zsobol_chunk4(i64 %morton, i32 %sh, i64 %dmul)
-  %sidx_next = or i64 %sidx, %c4
+  %c4 = call i64 @zsobol_chunk4(i64 %value, i32 %sh, i64 %dmul)
+  %res_next = or i64 %res, %c4
   %sh_next = add i32 %sh, 8
   %done_next = add i32 %done, 4
   br label %chunk_loop
@@ -3830,13 +3774,13 @@ chunk_step:
 rem_loop:
   %r_done = phi i32 [ %done, %chunk_loop ], [ %r_done1, %rem_step ]
   %r_sh = phi i32 [ %sh, %chunk_loop ], [ %r_sh1, %rem_step ]
-  %r_sidx = phi i64 [ %sidx, %chunk_loop ], [ %r_sidx1, %rem_step ]
-  %has_rem = icmp slt i32 %r_done, %active
-  br i1 %has_rem, label %rem_step, label %chk_lz
+  %r_res = phi i64 [ %res, %chunk_loop ], [ %r_res1, %rem_step ]
+  %has_rem = icmp slt i32 %r_done, %count
+  br i1 %has_rem, label %rem_step, label %exit
 
 rem_step:
   %r_sh64 = zext i32 %r_sh to i64
-  %r_digs = lshr i64 %morton, %r_sh64
+  %r_digs = lshr i64 %value, %r_sh64
   %r_higher = lshr i64 %r_digs, 2
   %r_digs32 = trunc i64 %r_digs to i32
   %r_ds0 = shl i32 %r_digs32, 1
@@ -3844,39 +3788,100 @@ rem_step:
   %r_n = call i32 @zsobol_perm_digit(i64 %r_higher, i32 %r_ds, i64 %dmul)
   %r_n64 = zext i32 %r_n to i64
   %r_shv = shl i64 %r_n64, %r_sh64
-  %r_sidx1 = or i64 %r_sidx, %r_shv
+  %r_res1 = or i64 %r_res, %r_shv
   %r_sh1 = add i32 %r_sh, 2
   %r_done1 = add i32 %r_done, 1
   br label %rem_loop
 
-chk_lz:
-  %has_lz = icmp ne i64 %lz_pat, 0
-  br i1 %has_lz, label %do_lz, label %after_loop
+exit:
+  ret i64 %r_res
+}
 
-do_lz:
-  ; All leading-zero base-4 digits have higher == 0 and dig == 0 -> nd0 * lz_pat in 1 imulq!
-  %zero_digit = call i32 @zsobol_perm_digit(i64 0, i32 0, i64 %dmul)
-  %nd0 = zext i32 %zero_digit to i64
-  %fill_sh = mul i64 %nd0, %lz_pat
-  %sidx_lz = or i64 %r_sidx, %fill_sh
-  br label %after_loop
+; Fast ZSobolSampler::GetSampleIndex() with 64-dim per-pixel Morton prefix cache.
+define internal i64 @zsobol_get_sample_index(ptr %samp, i32 %dim) nounwind alwaysinline {
+entry:
+  %f3 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 3
+  %f4 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 4
+  %f3_val = load i32, ptr %f3, align 4
+  %morton = load i64, ptr %f4, align 8
+  %bits = and i32 %f3_val, 63
+  %res_raw = lshr i32 %f3_val, 8
+  %res_d0 = and i32 %res_raw, 255
+  %res_gt = icmp ugt i32 %res_d0, 16
+  %pix_digits = select i1 %res_gt, i32 16, i32 %res_d0
+  %dmul32 = mul i32 %dim, 1431655765 ; 0x55555555 * dim
+  %dmul = zext i32 %dmul32 to i64
+  %bits64 = zext i32 %bits to i64
+  %key = lshr i64 %morton, %bits64
+  %dim_ok = icmp ult i32 %dim, 64
+  %has_bits = icmp ugt i32 %bits, 0
+  %use_cache = and i1 %dim_ok, %has_bits
+  br i1 %use_cache, label %cache_check, label %cache_bypass
 
-after_loop:
-  %sidx_b = phi i64 [ %r_sidx, %chk_lz ], [ %sidx_lz, %do_lz ]
+cache_check:
+  %f13 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 13
+  %f14 = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 14
+  %ckey = load i64, ptr %f13, align 8
+  %same_key = icmp eq i64 %key, %ckey
+  br i1 %same_key, label %cache_load_mask, label %cache_reset
+
+cache_reset:
+  store i64 %key, ptr %f13, align 8
+  store i64 0, ptr %f14, align 8
+  br label %cache_probe
+
+cache_load_mask:
+  %vmask_ld = load i64, ptr %f14, align 8
+  br label %cache_probe
+
+cache_probe:
+  %vmask = phi i64 [ 0, %cache_reset ], [ %vmask_ld, %cache_load_mask ]
+  %dim64 = zext nneg i32 %dim to i64
+  %bit = shl i64 1, %dim64
+  %hit_m = and i64 %vmask, %bit
+  %is_hit = icmp ne i64 %hit_m, 0
+  %slot = getelementptr inbounds %struct.PbrtSampler, ptr %samp, i64 0, i32 15, i64 %dim64
+  br i1 %is_hit, label %cache_hit, label %cache_miss
+
+cache_hit:
+  %pfx_hit = load i64, ptr %slot, align 8
+  br label %have_prefix
+
+cache_miss:
+  %pfx_new = call i64 @zsobol_permute_base4(i64 %key, i32 %pix_digits, i64 %dmul)
+  store i64 %pfx_new, ptr %slot, align 8
+  %vmask_new = or i64 %vmask, %bit
+  store i64 %vmask_new, ptr %f14, align 8
+  br label %have_prefix
+
+cache_bypass:
+  %pfx_raw = call i64 @zsobol_permute_base4(i64 %key, i32 %pix_digits, i64 %dmul)
+  br label %have_prefix
+
+have_prefix:
+  %prefix = phi i64 [ %pfx_hit, %cache_hit ], [ %pfx_new, %cache_miss ], [ %pfx_raw, %cache_bypass ]
+  %odd = and i32 %bits, 1
+  %odd64 = zext i32 %odd to i64
+  %half_bits = lshr i32 %bits, 1
+  %m_lo = lshr i64 %morton, %odd64
+  %lo_p0 = call i64 @zsobol_permute_base4(i64 %m_lo, i32 %half_bits, i64 %dmul)
+  %lo_p = shl i64 %lo_p0, %odd64
+  %hi_p = shl i64 %prefix, %bits64
+  %idx0 = or i64 %hi_p, %lo_p
+  %is_odd = icmp ne i32 %odd, 0
   br i1 %is_odd, label %do_odd, label %ret_idx
 
 do_odd:
-  %d0 = and i64 %morton, 1
   %m1_o = lshr i64 %morton, 1
   %h0 = xor i64 %m1_o, %dmul
   %mx_o = call i64 @mix_bits_inline(i64 %h0)
-  %b0 = and i64 %mx_o, 1
-  %d0_p = xor i64 %d0, %b0
-  %sidx_odd = or i64 %sidx_b, %d0_p
-  ret i64 %sidx_odd
+  %d0_x = xor i64 %morton, %mx_o
+  %d0_p = and i64 %d0_x, 1
+  %idx_odd = or i64 %idx0, %d0_p
+  ret i64 %idx_odd
 
 ret_idx:
-  ret i64 %sidx_b
+  ret i64 %idx0
 }
 
 ; Exact pbrt-v4 Kensler PermutationElement(i, l, p): bijection on [0, l)
@@ -4039,13 +4044,8 @@ entry:
 
 k_zsobol:
   %zmode = call i32 @sampler_randomization(ptr %samp)
-  %f9_0_zs = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 0
-  %f9_1_zs = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 1
-  %meta_zs = load i64, ptr %f9_0_zs, align 8
-  %lz_zs = load i64, ptr %f9_1_zs, align 8
-  %morton = load i64, ptr %f4, align 8
   %seed = load i32, ptr %f2, align 4
-  %sidx_zs = call i64 @zsobol_get_sample_index(i64 %morton, i64 %meta_zs, i64 %lz_zs, i32 %dim)
+  %sidx_zs = call i64 @zsobol_get_sample_index(ptr %samp, i32 %dim)
   %hash_z = call i64 @sobol_dim_hash(i32 %dim1, i32 %seed)
   %hs = trunc i64 %hash_z to i32
   %u_zs = call float @pbrt_sobol_sample_mode(i64 %sidx_zs, i32 0, i32 %hs, i32 %zmode)
@@ -4162,16 +4162,11 @@ entry:
   br i1 %is_zs, label %zsobol_2d, label %chk_sobol_2d
 zsobol_2d:
   %zmode = call i32 @sampler_randomization(ptr %samp)
-  %f9_0_z2 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 0
-  %f9_1_z2 = getelementptr %struct.PbrtSampler, ptr %samp, i64 0, i32 9, i32 1
-  %meta_z2 = load i64, ptr %f9_0_z2, align 8
-  %lz_z2 = load i64, ptr %f9_1_z2, align 8
   %dim = load i32, ptr %f5, align 4
   %dim2 = add i32 %dim, 2
   store i32 %dim2, ptr %f5, align 4
-  %morton = load i64, ptr %f4, align 8
   %seed = load i32, ptr %f2, align 4
-  %sidx_z2 = call i64 @zsobol_get_sample_index(i64 %morton, i64 %meta_z2, i64 %lz_z2, i32 %dim)
+  %sidx_z2 = call i64 @zsobol_get_sample_index(ptr %samp, i32 %dim)
   ; Single 64-bit hash split into 2x 32-bit FastOwen seeds (matching pbrt-v4 ZSobolSampler::Get2D)
   %hb = call i64 @sobol_dim_hash(i32 %dim2, i32 %seed)
   %hs0 = trunc i64 %hb to i32

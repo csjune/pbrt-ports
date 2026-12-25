@@ -2,7 +2,7 @@
 
 ## Accuracy-preserving optimizations only
 
-Apply this rule to every port (`cs/`, `v4o/`, `cpp/`, `c/`, `ll/`), including build flags and dependency updates. **Never trade rendering accuracy for speed or lower memory use.** Use `v4/` (the `csjune/pbrt-v4` fork) as the reference for rendering semantics. When fixing upstream-origin (`v4`) precision or algorithm defects, apply the equivalent fix across all affected ports (`v4/`, `v4o/`, `cpp/`, `cs/`, `c/`, `ll/`) so all six stay consistent (confirm policy first if a change affects existing `.pbrt` scene or CLI compatibility). If accuracy preservation cannot be demonstrated, do not apply the optimization.
+Apply this rule to every port (`cs/`, `v4o/`, `cpp/`, `c/`, `ll/`, `zig/`), including build flags and dependency updates. **Never trade rendering accuracy for speed or lower memory use.** Use `v4/` (the `csjune/pbrt-v4` fork) as the reference for rendering semantics. When fixing upstream-origin (`v4`) precision or algorithm defects, apply the equivalent fix across all affected ports (`v4/`, `v4o/`, `cpp/`, `cs/`, `c/`, `ll/`, `zig/`) so all seven stay consistent (confirm policy first if a change affects existing `.pbrt` scene or CLI compatibility). If accuracy preservation cannot be demonstrated, do not apply the optimization.
 
 - Preserve scene geometry, intersections, shading, texture filtering and numerical precision. Do not replace curved surfaces with triangles, discard valid roots, or introduce lossy storage or lower-precision math for speed.
 - Preserve the estimator and its sampling support. Keep sampling probabilities consistent with PDF/PMF evaluation and MIS weights. Do not truncate distribution tails or reduce sample count, path depth or resolution to claim a speedup.
@@ -20,3 +20,4 @@ Test both FP32 and FP64 for affected ports (see `.github/workflows/ci.yml` for p
 - **`cs/`**: Run `dotnet test cs/Pbrt.sln -c Release` for FP32. For FP64, always pass `-p:PbrtFloatAsDouble=true` (never `-p:DefineConstants=...`, so separate `obj-double`/`bin-double` directories and defines are used).
 - **`c/`**: Run `make -C c apps test check-zero-crt` (FP32) and `make -C c FLOAT_AS_DOUBLE=1 apps test check-zero-crt` (FP64).
 - **`ll/`**: Follow [ll/AGENTS.md](ll/AGENTS.md) (`lml lint`, `lml test`, `make`, `python3 tests/check_packages.py`, plus `make FLOAT_AS_DOUBLE=1` and `make FLOAT_AS_DOUBLE=1 test`).
+- **`zig/`**: Run `make -C zig test` (FP32) and `make -C zig FLOAT_AS_DOUBLE=1 test` (FP64) with Zig 0.17.1 (builds all 7 CLIs, verifies Zero-CRT, and runs unit tests; `make -C zig check-all-targets` cross-builds & verifies Zero-CRT across all 5 targets).

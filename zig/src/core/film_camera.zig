@@ -1,0 +1,4327 @@
+// zig/src/core/film_camera.zig — Pure Zig 0.17.1 Zero-CRT Film, Filter, and Camera subsystem.
+// Exact port of c/src/core/film_camera.{h,c} matching pbrt-v4 & pbrt-c parity (FP32 and FP64):
+//   1. Exact AnimatedTransform motionBoundsExact (ISS-51 interval-arithmetic derivative zero-finder)
+//      + CameraTransform (Camera / CameraWorld / World rendering spaces).
+//   2. All 5 Pixel Filters (Box, Triangle, Gaussian w/ FastExp edge subtraction, Mitchell, LanczosSinc)
+//      + FilterSampler (32/unit 2D CDF table, 64x64 MC Lanczos integral, signed negative-lobe weights).
+//   3. All 3 Films (RGBFilm, GBufferFilm w/ 25 channels & Welford variance, SpectralFilm w/ arbitrary
+//      wavelength bins), atomic FP64 accumulators, filter-convolved AddSplat, FilmTile + mergeTile,
+//      multi-channel ZIP OpenEXR writer, EXR/PNG/PFM/QOI export, and toImage() for tev live updates.
+//   4. All 4 Cameras (Perspective, Orthographic, Spherical [equirectangular/equal-area], Realistic w/
+//      .dat lens parser, sequential thick-lens ray tracing, parallel exit-pupil bounding, focus adjust)
+//      + GenerateRay, GenerateRayDifferential, We, PDF_We, SampleWi, ApproximateDpDxy, ComputeDifferentials.
+const std = @import("std");
+const types = @import("../sys/types.zig");
+const m = @import("../sys/math.zig");
+const mem = @import("../sys/mem.zig");
+const thread = @import("../sys/thread.zig");
+const fs = @import("../sys/fs.zig");
+const vm = @import("vecmath.zig");
+const xf = @import("transform.zig");
+const spec = @import("spectrum.zig");
+const sampling = @import("sampling.zig");
+const bxdf = @import("bxdf.zig");
+const codec = @import("../codec/codec.zig");
+
+const Float = types.Float;
+const Vec2 = vm.Vec2;
+const Vec3 = vm.Vec3;
+const Point2i = vm.Point2i;
+const Bounds2i = vm.Bounds2i;
+const Bounds2 = vm.Bounds2;
+const Bounds3 = vm.Bounds3;
+const Mat3 = vm.Mat3;
+const Mat4 = vm.Mat4;
+const Frame = vm.Frame;
+const Ray = vm.Ray;
+const RayDiff = vm.RayDiff;
+const SurfaceInteraction = vm.SurfaceInteraction;
+const PbrtRNG = vm.PbrtRNG;
+
+const Transform = xf.Transform;
+pub const Quaternion = xf.Quaternion;
+pub const AnimatedTransform = xf.AnimatedTransform;
+
+const SampledSpectrum = spec.SampledSpectrum;
+const SampledWavelengths = spec.SampledWavelengths;
+const RGBColorSpace = spec.RGBColorSpace;
+const ColorSpaceId = spec.ColorSpaceId;
+const PixelSensor = spec.PixelSensor;
+const PiecewiseConstant1D = sampling.PiecewiseConstant1D;
+const PiecewiseConstant2D = sampling.PiecewiseConstant2D;
+
+pub const FilmError = error{
+    InvalidFilmConfig,
+    InvalidSensor,
+    DuplicateSpectralChannel,
+    InvalidCameraConfig,
+    InvalidLensData,
+    FocusFailed,
+    EmptyImage,
+    UnsupportedImageFormat,
+    OutOfMemory,
+};
+
+// ============================================================================
+// 1. Exact AnimatedTransform Motion Bounds (ISS-51) & CameraTransform
+// ============================================================================
+
+const AnimInterval = struct {
+    lo: Float,
+    hi: Float,
+
+    inline fn exact(v: Float) AnimInterval {
+        return .{ .lo = v, .hi = v };
+    }
+
+    inline fn pair(lo: Float, hi: Float) AnimInterval {
+        return if (lo < hi) .{ .lo = lo, .hi = hi } else .{ .lo = hi, .hi = lo };
+    }
+
+    inline fn add(a: AnimInterval, b: AnimInterval) AnimInterval {
+        return .{ .lo = vm.nextFloatDown(a.lo + b.lo), .hi = vm.nextFloatUp(a.hi + b.hi) };
+    }
+
+    inline fn mul(a: AnimInterval, b: AnimInterval) AnimInterval {
+        const p0 = a.lo * b.lo;
+        const p1 = a.hi * b.lo;
+        const p2 = a.lo * b.hi;
+        const p3 = a.hi * b.hi;
+        var mn = p0;
+        if (p1 < mn) mn = p1;
+        if (p2 < mn) mn = p2;
+        if (p3 < mn) mn = p3;
+        var mx = p0;
+        if (p1 > mx) mx = p1;
+        if (p2 > mx) mx = p2;
+        if (p3 > mx) mx = p3;
+        return .{ .lo = vm.nextFloatDown(mn), .hi = vm.nextFloatUp(mx) };
+    }
+
+    inline fn inRange(v: Float, iv: AnimInterval) bool {
+        return v >= iv.lo and v <= iv.hi;
+    }
+
+    inline fn sinIv(iv: AnimInterval) AnimInterval {
+        var low = m.cfSin(types.fmax(0.0, iv.lo));
+        var high = m.cfSin(iv.hi);
+        if (low > high) {
+            const tmp = low;
+            low = high;
+            high = tmp;
+        }
+        low = types.fmax(-1.0, vm.nextFloatDown(low));
+        high = types.fmin(1.0, vm.nextFloatUp(high));
+        if (inRange(types.pi * 0.5, iv)) high = 1.0;
+        if (inRange(types.pi * 1.5, iv)) low = -1.0;
+        return .{ .lo = low, .hi = high };
+    }
+
+    inline fn cosIv(iv: AnimInterval) AnimInterval {
+        var low = m.cfCos(types.fmax(0.0, iv.lo));
+        var high = m.cfCos(iv.hi);
+        if (low > high) {
+            const tmp = low;
+            low = high;
+            high = tmp;
+        }
+        low = types.fmax(-1.0, vm.nextFloatDown(low));
+        high = types.fmin(1.0, vm.nextFloatUp(high));
+        if (inRange(types.pi, iv)) low = -1.0;
+        return .{ .lo = low, .hi = high };
+    }
+};
+
+const AnimDerivTerm = struct {
+    kc: Float,
+    kx: Float,
+    ky: Float,
+    kz: Float,
+
+    inline fn eval(d: AnimDerivTerm, p: Vec3) Float {
+        return d.kc + d.kx * p.x + d.ky * p.y + d.kz * p.z;
+    }
+};
+
+fn animFindZeros(
+    c1: Float,
+    c2: Float,
+    c3: Float,
+    c4: Float,
+    c5: Float,
+    theta: Float,
+    t_iv: AnimInterval,
+    zeros: *[8]Float,
+    n_zeros: *usize,
+    depth: i32,
+) void {
+    const two_t = AnimInterval.mul(AnimInterval.exact(2.0 * theta), t_iv);
+    const dadt = AnimInterval.add(
+        AnimInterval.add(
+            AnimInterval.exact(c1),
+            AnimInterval.mul(
+                AnimInterval.add(AnimInterval.exact(c2), AnimInterval.mul(AnimInterval.exact(c3), t_iv)),
+                AnimInterval.cosIv(two_t),
+            ),
+        ),
+        AnimInterval.mul(
+            AnimInterval.add(AnimInterval.exact(c4), AnimInterval.mul(AnimInterval.exact(c5), t_iv)),
+            AnimInterval.sinIv(two_t),
+        ),
+    );
+    if (dadt.lo > 0.0 or dadt.hi < 0.0 or dadt.lo == dadt.hi) return;
+
+    if (depth > 0 and (dadt.hi - dadt.lo) > 1e-3) {
+        const mid = (t_iv.lo + t_iv.hi) * 0.5;
+        animFindZeros(c1, c2, c3, c4, c5, theta, AnimInterval.pair(t_iv.lo, mid), zeros, n_zeros, depth - 1);
+        animFindZeros(c1, c2, c3, c4, c5, theta, AnimInterval.pair(mid, t_iv.hi), zeros, n_zeros, depth - 1);
+    } else {
+        var tn = (t_iv.lo + t_iv.hi) * 0.5;
+        for (0..4) |_| {
+            const ct = m.cfCos(2.0 * theta * tn);
+            const st = m.cfSin(2.0 * theta * tn);
+            const fn_val = c1 + (c2 + c3 * tn) * ct + (c4 + c5 * tn) * st;
+            const fpn = (c3 + 2.0 * (c4 + c5 * tn) * theta) * ct +
+                (c5 - 2.0 * (c2 + c3 * tn) * theta) * st;
+            if (fn_val == 0.0 or fpn == 0.0) break;
+            tn -= fn_val / fpn;
+        }
+        if (tn >= t_iv.lo - 1e-3 and tn < t_iv.hi + 1e-3 and n_zeros.* < 8) {
+            zeros[n_zeros.*] = tn;
+            n_zeros.* += 1;
+        }
+    }
+}
+
+/// Exact analytical motion bounds (pbrt-v4 BoundPointMotion / ISS-51) using interval arithmetic
+/// subdivision + Newton refinement on the derivative of the interpolated point trajectory.
+pub fn motionBoundsExact(at: *const AnimatedTransform, b: Bounds3) Bounds3 {
+    if (!at.is_animated) return at.start_xf.applyBounds(b);
+    if (!at.has_rotation) {
+        return at.start_xf.applyBounds(b).unionBox(at.end_xf.applyBounds(b));
+    }
+
+    const q0 = at.R[0].norm();
+    var q1 = at.R[1].norm();
+    var cos_theta = Quaternion.dot(q0, q1);
+    if (cos_theta < 0.0) {
+        q1 = .{ .v = q1.v.neg(), .w = -q1.w };
+        cos_theta = -cos_theta;
+    }
+    const theta = m.cfAcos(types.fclamp(cos_theta, -1.0, 1.0));
+    const qperp = Quaternion.norm(.{
+        .v = q1.v.sub(q0.v.scale(cos_theta)),
+        .w = q1.w - q0.w * cos_theta,
+    });
+
+    const t0x = at.T[0].x;
+    const t0y = at.T[0].y;
+    const t0z = at.T[0].z;
+    const t1x = at.T[1].x;
+    const t1y = at.T[1].y;
+    const t1z = at.T[1].z;
+    const q0x = q0.v.x;
+    const q0y = q0.v.y;
+    const q0z = q0.v.z;
+    const q0w = q0.w;
+    const qperpx = qperp.v.x;
+    const qperpy = qperp.v.y;
+    const qperpz = qperp.v.z;
+    const qperpw = qperp.w;
+    const s000 = at.S[0].m[0][0];
+    const s001 = at.S[0].m[0][1];
+    const s002 = at.S[0].m[0][2];
+    const s010 = at.S[0].m[1][0];
+    const s011 = at.S[0].m[1][1];
+    const s012 = at.S[0].m[1][2];
+    const s020 = at.S[0].m[2][0];
+    const s021 = at.S[0].m[2][1];
+    const s022 = at.S[0].m[2][2];
+    const s100 = at.S[1].m[0][0];
+    const s101 = at.S[1].m[0][1];
+    const s102 = at.S[1].m[0][2];
+    const s110 = at.S[1].m[1][0];
+    const s111 = at.S[1].m[1][1];
+    const s112 = at.S[1].m[1][2];
+    const s120 = at.S[1].m[2][0];
+    const s121 = at.S[1].m[2][1];
+    const s122 = at.S[1].m[2][2];
+
+    var c1: [3]AnimDerivTerm = undefined;
+    var c2: [3]AnimDerivTerm = undefined;
+    var c3: [3]AnimDerivTerm = undefined;
+    var c4: [3]AnimDerivTerm = undefined;
+    var c5: [3]AnimDerivTerm = undefined;
+
+    c1[0] = .{
+        .kc = -t0x + t1x,
+        .kx = (-1.0 + q0y * q0y + q0z * q0z + qperpy * qperpy + qperpz * qperpz) * s000 +
+            q0w * q0z * s010 - qperpx * qperpy * s010 + qperpw * qperpz * s010 -
+            q0w * q0y * s020 - qperpw * qperpy * s020 - qperpx * qperpz * s020 +
+            s100 - q0y * q0y * s100 - q0z * q0z * s100 - qperpy * qperpy * s100 -
+            qperpz * qperpz * s100 - q0w * q0z * s110 + qperpx * qperpy * s110 -
+            qperpw * qperpz * s110 + q0w * q0y * s120 + qperpw * qperpy * s120 +
+            qperpx * qperpz * s120 +
+            q0x * (-(q0y * s010) - q0z * s020 + q0y * s110 + q0z * s120),
+        .ky = (-1.0 + q0y * q0y + q0z * q0z + qperpy * qperpy + qperpz * qperpz) * s001 +
+            q0w * q0z * s011 - qperpx * qperpy * s011 + qperpw * qperpz * s011 -
+            q0w * q0y * s021 - qperpw * qperpy * s021 - qperpx * qperpz * s021 +
+            s101 - q0y * q0y * s101 - q0z * q0z * s101 - qperpy * qperpy * s101 -
+            qperpz * qperpz * s101 - q0w * q0z * s111 + qperpx * qperpy * s111 -
+            qperpw * qperpz * s111 + q0w * q0y * s121 + qperpw * qperpy * s121 +
+            qperpx * qperpz * s121 +
+            q0x * (-(q0y * s011) - q0z * s021 + q0y * s111 + q0z * s121),
+        .kz = (-1.0 + q0y * q0y + q0z * q0z + qperpy * qperpy + qperpz * qperpz) * s002 +
+            q0w * q0z * s012 - qperpx * qperpy * s012 + qperpw * qperpz * s012 -
+            q0w * q0y * s022 - qperpw * qperpy * s022 - qperpx * qperpz * s022 +
+            s102 - q0y * q0y * s102 - q0z * q0z * s102 - qperpy * qperpy * s102 -
+            qperpz * qperpz * s102 - q0w * q0z * s112 + qperpx * qperpy * s112 -
+            qperpw * qperpz * s112 + q0w * q0y * s122 + qperpw * qperpy * s122 +
+            qperpx * qperpz * s122 +
+            q0x * (-(q0y * s012) - q0z * s022 + q0y * s112 + q0z * s122),
+    };
+
+    c2[0] = .{
+        .kc = 0.0,
+        .kx = -(qperpy * qperpy * s000) - qperpz * qperpz * s000 + qperpx * qperpy * s010 -
+            qperpw * qperpz * s010 + qperpw * qperpy * s020 + qperpx * qperpz * s020 +
+            q0y * q0y * (s000 - s100) + q0z * q0z * (s000 - s100) +
+            qperpy * qperpy * s100 + qperpz * qperpz * s100 - qperpx * qperpy * s110 +
+            qperpw * qperpz * s110 - qperpw * qperpy * s120 - qperpx * qperpz * s120 +
+            2.0 * q0x * qperpy * s010 * theta - 2.0 * q0w * qperpz * s010 * theta +
+            2.0 * q0w * qperpy * s020 * theta + 2.0 * q0x * qperpz * s020 * theta +
+            q0y * (q0x * (-s010 + s110) + q0w * (-s020 + s120) +
+                2.0 * (-2.0 * qperpy * s000 + qperpx * s010 + qperpw * s020) * theta) +
+            q0z * (q0w * (s010 - s110) + q0x * (-s020 + s120) -
+                2.0 * (2.0 * qperpz * s000 + qperpw * s010 - qperpx * s020) * theta),
+        .ky = -(qperpy * qperpy * s001) - qperpz * qperpz * s001 + qperpx * qperpy * s011 -
+            qperpw * qperpz * s011 + qperpw * qperpy * s021 + qperpx * qperpz * s021 +
+            q0y * q0y * (s001 - s101) + q0z * q0z * (s001 - s101) +
+            qperpy * qperpy * s101 + qperpz * qperpz * s101 - qperpx * qperpy * s111 +
+            qperpw * qperpz * s111 - qperpw * qperpy * s121 - qperpx * qperpz * s121 +
+            2.0 * q0x * qperpy * s011 * theta - 2.0 * q0w * qperpz * s011 * theta +
+            2.0 * q0w * qperpy * s021 * theta + 2.0 * q0x * qperpz * s021 * theta +
+            q0y * (q0x * (-s011 + s111) + q0w * (-s021 + s121) +
+                2.0 * (-2.0 * qperpy * s001 + qperpx * s011 + qperpw * s021) * theta) +
+            q0z * (q0w * (s011 - s111) + q0x * (-s021 + s121) -
+                2.0 * (2.0 * qperpz * s001 + qperpw * s011 - qperpx * s021) * theta),
+        .kz = -(qperpy * qperpy * s002) - qperpz * qperpz * s002 + qperpx * qperpy * s012 -
+            qperpw * qperpz * s012 + qperpw * qperpy * s022 + qperpx * qperpz * s022 +
+            q0y * q0y * (s002 - s102) + q0z * q0z * (s002 - s102) +
+            qperpy * qperpy * s102 + qperpz * qperpz * s102 - qperpx * qperpy * s112 +
+            qperpw * qperpz * s112 - qperpw * qperpy * s122 - qperpx * qperpz * s122 +
+            2.0 * q0x * qperpy * s012 * theta - 2.0 * q0w * qperpz * s012 * theta +
+            2.0 * q0w * qperpy * s022 * theta + 2.0 * q0x * qperpz * s022 * theta +
+            q0y * (q0x * (-s012 + s112) + q0w * (-s022 + s122) +
+                2.0 * (-2.0 * qperpy * s002 + qperpx * s012 + qperpw * s022) * theta) +
+            q0z * (q0w * (s012 - s112) + q0x * (-s022 + s122) -
+                2.0 * (2.0 * qperpz * s002 + qperpw * s012 - qperpx * s022) * theta),
+    };
+
+    c3[0] = .{
+        .kc = 0.0,
+        .kx = -2.0 *
+            (q0x * qperpy * s010 - q0w * qperpz * s010 + q0w * qperpy * s020 +
+                q0x * qperpz * s020 - q0x * qperpy * s110 + q0w * qperpz * s110 -
+                q0w * qperpy * s120 - q0x * qperpz * s120 +
+                q0y * (-2.0 * qperpy * s000 + qperpx * s010 + qperpw * s020 +
+                    2.0 * qperpy * s100 - qperpx * s110 - qperpw * s120) +
+                q0z * (-2.0 * qperpz * s000 - qperpw * s010 + qperpx * s020 +
+                    2.0 * qperpz * s100 + qperpw * s110 - qperpx * s120)) *
+            theta,
+        .ky = -2.0 *
+            (q0x * qperpy * s011 - q0w * qperpz * s011 + q0w * qperpy * s021 +
+                q0x * qperpz * s021 - q0x * qperpy * s111 + q0w * qperpz * s111 -
+                q0w * qperpy * s121 - q0x * qperpz * s121 +
+                q0y * (-2.0 * qperpy * s001 + qperpx * s011 + qperpw * s021 +
+                    2.0 * qperpy * s101 - qperpx * s111 - qperpw * s121) +
+                q0z * (-2.0 * qperpz * s001 - qperpw * s011 + qperpx * s021 +
+                    2.0 * qperpz * s101 + qperpw * s111 - qperpx * s121)) *
+            theta,
+        .kz = -2.0 *
+            (q0x * qperpy * s012 - q0w * qperpz * s012 + q0w * qperpy * s022 +
+                q0x * qperpz * s022 - q0x * qperpy * s112 + q0w * qperpz * s112 -
+                q0w * qperpy * s122 - q0x * qperpz * s122 +
+                q0y * (-2.0 * qperpy * s002 + qperpx * s012 + qperpw * s022 +
+                    2.0 * qperpy * s102 - qperpx * s112 - qperpw * s122) +
+                q0z * (-2.0 * qperpz * s002 - qperpw * s012 + qperpx * s022 +
+                    2.0 * qperpz * s102 + qperpw * s112 - qperpx * s122)) *
+            theta,
+    };
+
+    c4[0] = .{
+        .kc = 0.0,
+        .kx = -(q0x * qperpy * s010) + q0w * qperpz * s010 - q0w * qperpy * s020 -
+            q0x * qperpz * s020 + q0x * qperpy * s110 - q0w * qperpz * s110 +
+            q0w * qperpy * s120 + q0x * qperpz * s120 + 2.0 * q0y * q0y * s000 * theta +
+            2.0 * q0z * q0z * s000 * theta - 2.0 * qperpy * qperpy * s000 * theta -
+            2.0 * qperpz * qperpz * s000 * theta + 2.0 * qperpx * qperpy * s010 * theta -
+            2.0 * qperpw * qperpz * s010 * theta + 2.0 * qperpw * qperpy * s020 * theta +
+            2.0 * qperpx * qperpz * s020 * theta +
+            q0y * (-(qperpx * s010) - qperpw * s020 + 2.0 * qperpy * (s000 - s100) +
+                qperpx * s110 + qperpw * s120 - 2.0 * q0x * s010 * theta -
+                2.0 * q0w * s020 * theta) +
+            q0z * (2.0 * qperpz * s000 + qperpw * s010 - qperpx * s020 -
+                2.0 * qperpz * s100 - qperpw * s110 + qperpx * s120 +
+                2.0 * q0w * s010 * theta - 2.0 * q0x * s020 * theta),
+        .ky = -(q0x * qperpy * s011) + q0w * qperpz * s011 - q0w * qperpy * s021 -
+            q0x * qperpz * s021 + q0x * qperpy * s111 - q0w * qperpz * s111 +
+            q0w * qperpy * s121 + q0x * qperpz * s121 + 2.0 * q0y * q0y * s001 * theta +
+            2.0 * q0z * q0z * s001 * theta - 2.0 * qperpy * qperpy * s001 * theta -
+            2.0 * qperpz * qperpz * s001 * theta + 2.0 * qperpx * qperpy * s011 * theta -
+            2.0 * qperpw * qperpz * s011 * theta + 2.0 * qperpw * qperpy * s021 * theta +
+            2.0 * qperpx * qperpz * s021 * theta +
+            q0y * (-(qperpx * s011) - qperpw * s021 + 2.0 * qperpy * (s001 - s101) +
+                qperpx * s111 + qperpw * s121 - 2.0 * q0x * s011 * theta -
+                2.0 * q0w * s021 * theta) +
+            q0z * (2.0 * qperpz * s001 + qperpw * s011 - qperpx * s021 -
+                2.0 * qperpz * s101 - qperpw * s111 + qperpx * s121 +
+                2.0 * q0w * s011 * theta - 2.0 * q0x * s021 * theta),
+        .kz = -(q0x * qperpy * s012) + q0w * qperpz * s012 - q0w * qperpy * s022 -
+            q0x * qperpz * s022 + q0x * qperpy * s112 - q0w * qperpz * s112 +
+            q0w * qperpy * s122 + q0x * qperpz * s122 + 2.0 * q0y * q0y * s002 * theta +
+            2.0 * q0z * q0z * s002 * theta - 2.0 * qperpy * qperpy * s002 * theta -
+            2.0 * qperpz * qperpz * s002 * theta + 2.0 * qperpx * qperpy * s012 * theta -
+            2.0 * qperpw * qperpz * s012 * theta + 2.0 * qperpw * qperpy * s022 * theta +
+            2.0 * qperpx * qperpz * s022 * theta +
+            q0y * (-(qperpx * s012) - qperpw * s022 + 2.0 * qperpy * (s002 - s102) +
+                qperpx * s112 + qperpw * s122 - 2.0 * q0x * s012 * theta -
+                2.0 * q0w * s022 * theta) +
+            q0z * (2.0 * qperpz * s002 + qperpw * s012 - qperpx * s022 -
+                2.0 * qperpz * s102 - qperpw * s112 + qperpx * s122 +
+                2.0 * q0w * s012 * theta - 2.0 * q0x * s022 * theta),
+    };
+
+    c5[0] = .{
+        .kc = 0.0,
+        .kx = 2.0 *
+            (qperpy * qperpy * s000 + qperpz * qperpz * s000 -
+                qperpx * qperpy * s010 + qperpw * qperpz * s010 -
+                qperpw * qperpy * s020 - qperpx * qperpz * s020 -
+                qperpy * qperpy * s100 - qperpz * qperpz * s100 +
+                q0y * q0y * (-s000 + s100) + q0z * q0z * (-s000 + s100) +
+                qperpx * qperpy * s110 - qperpw * qperpz * s110 +
+                q0y * (q0x * (s010 - s110) + q0w * (s020 - s120)) +
+                qperpw * qperpy * s120 + qperpx * qperpz * s120 +
+                q0z * (-(q0w * s010) + q0x * s020 + q0w * s110 - q0x * s120)) *
+            theta,
+        .ky = 2.0 *
+            (qperpy * qperpy * s001 + qperpz * qperpz * s001 -
+                qperpx * qperpy * s011 + qperpw * qperpz * s011 -
+                qperpw * qperpy * s021 - qperpx * qperpz * s021 -
+                qperpy * qperpy * s101 - qperpz * qperpz * s101 +
+                q0y * q0y * (-s001 + s101) + q0z * q0z * (-s001 + s101) +
+                qperpx * qperpy * s111 - qperpw * qperpz * s111 +
+                q0y * (q0x * (s011 - s111) + q0w * (s021 - s121)) +
+                qperpw * qperpy * s121 + qperpx * qperpz * s121 +
+                q0z * (-(q0w * s011) + q0x * s021 + q0w * s111 - q0x * s121)) *
+            theta,
+        .kz = 2.0 *
+            (qperpy * qperpy * s002 + qperpz * qperpz * s002 -
+                qperpx * qperpy * s012 + qperpw * qperpz * s012 -
+                qperpw * qperpy * s022 - qperpx * qperpz * s022 -
+                qperpy * qperpy * s102 - qperpz * qperpz * s102 +
+                q0y * q0y * (-s002 + s102) + q0z * q0z * (-s002 + s102) +
+                qperpx * qperpy * s112 - qperpw * qperpz * s112 +
+                q0y * (q0x * (s012 - s112) + q0w * (s022 - s122)) +
+                qperpw * qperpy * s122 + qperpx * qperpz * s122 +
+                q0z * (-(q0w * s012) + q0x * s022 + q0w * s112 - q0x * s122)) *
+            theta,
+    };
+
+    c1[1] = .{
+        .kc = -t0y + t1y,
+        .kx = -(qperpx * qperpy * s000) - qperpw * qperpz * s000 - s010 + q0z * q0z * s010 +
+            qperpx * qperpx * s010 + qperpz * qperpz * s010 - q0y * q0z * s020 +
+            qperpw * qperpx * s020 - qperpy * qperpz * s020 + qperpx * qperpy * s100 +
+            qperpw * qperpz * s100 + q0w * q0z * (-s000 + s100) +
+            q0x * q0x * (s010 - s110) + s110 - q0z * q0z * s110 -
+            qperpx * qperpx * s110 - qperpz * qperpz * s110 +
+            q0x * (q0y * (-s000 + s100) + q0w * (s020 - s120)) + q0y * q0z * s120 -
+            qperpw * qperpx * s120 + qperpy * qperpz * s120,
+        .ky = -(qperpx * qperpy * s001) - qperpw * qperpz * s001 - s011 + q0z * q0z * s011 +
+            qperpx * qperpx * s011 + qperpz * qperpz * s011 - q0y * q0z * s021 +
+            qperpw * qperpx * s021 - qperpy * qperpz * s021 + qperpx * qperpy * s101 +
+            qperpw * qperpz * s101 + q0w * q0z * (-s001 + s101) +
+            q0x * q0x * (s011 - s111) + s111 - q0z * q0z * s111 -
+            qperpx * qperpx * s111 - qperpz * qperpz * s111 +
+            q0x * (q0y * (-s001 + s101) + q0w * (s021 - s121)) + q0y * q0z * s121 -
+            qperpw * qperpx * s121 + qperpy * qperpz * s121,
+        .kz = -(qperpx * qperpy * s002) - qperpw * qperpz * s002 - s012 + q0z * q0z * s012 +
+            qperpx * qperpx * s012 + qperpz * qperpz * s012 - q0y * q0z * s022 +
+            qperpw * qperpx * s022 - qperpy * qperpz * s022 + qperpx * qperpy * s102 +
+            qperpw * qperpz * s102 + q0w * q0z * (-s002 + s102) +
+            q0x * q0x * (s012 - s112) + s112 - q0z * q0z * s112 -
+            qperpx * qperpx * s112 - qperpz * qperpz * s112 +
+            q0x * (q0y * (-s002 + s102) + q0w * (s022 - s122)) + q0y * q0z * s122 -
+            qperpw * qperpx * s122 + qperpy * qperpz * s122,
+    };
+
+    c2[1] = .{
+        .kc = 0.0,
+        .kx = qperpx * qperpy * s000 + qperpw * qperpz * s000 + q0z * q0z * s010 -
+            qperpx * qperpx * s010 - qperpz * qperpz * s010 - q0y * q0z * s020 -
+            qperpw * qperpx * s020 + qperpy * qperpz * s020 - qperpx * qperpy * s100 -
+            qperpw * qperpz * s100 + q0x * q0x * (s010 - s110) - q0z * q0z * s110 +
+            qperpx * qperpx * s110 + qperpz * qperpz * s110 + q0y * q0z * s120 +
+            qperpw * qperpx * s120 - qperpy * qperpz * s120 +
+            2.0 * q0z * qperpw * s000 * theta + 2.0 * q0y * qperpx * s000 * theta -
+            4.0 * q0z * qperpz * s010 * theta + 2.0 * q0z * qperpy * s020 * theta +
+            2.0 * q0y * qperpz * s020 * theta +
+            q0x * (q0w * s020 + q0y * (-s000 + s100) - q0w * s120 +
+                2.0 * qperpy * s000 * theta - 4.0 * qperpx * s010 * theta -
+                2.0 * qperpw * s020 * theta) +
+            q0w * (-(q0z * s000) + q0z * s100 + 2.0 * qperpz * s000 * theta -
+                2.0 * qperpx * s020 * theta),
+        .ky = qperpx * qperpy * s001 + qperpw * qperpz * s001 + q0z * q0z * s011 -
+            qperpx * qperpx * s011 - qperpz * qperpz * s011 - q0y * q0z * s021 -
+            qperpw * qperpx * s021 + qperpy * qperpz * s021 - qperpx * qperpy * s101 -
+            qperpw * qperpz * s101 + q0x * q0x * (s011 - s111) - q0z * q0z * s111 +
+            qperpx * qperpx * s111 + qperpz * qperpz * s111 + q0y * q0z * s121 +
+            qperpw * qperpx * s121 - qperpy * qperpz * s121 +
+            2.0 * q0z * qperpw * s001 * theta + 2.0 * q0y * qperpx * s001 * theta -
+            4.0 * q0z * qperpz * s011 * theta + 2.0 * q0z * qperpy * s021 * theta +
+            2.0 * q0y * qperpz * s021 * theta +
+            q0x * (q0w * s021 + q0y * (-s001 + s101) - q0w * s121 +
+                2.0 * qperpy * s001 * theta - 4.0 * qperpx * s011 * theta -
+                2.0 * qperpw * s021 * theta) +
+            q0w * (-(q0z * s001) + q0z * s101 + 2.0 * qperpz * s001 * theta -
+                2.0 * qperpx * s021 * theta),
+        .kz = qperpx * qperpy * s002 + qperpw * qperpz * s002 + q0z * q0z * s012 -
+            qperpx * qperpx * s012 - qperpz * qperpz * s012 - q0y * q0z * s022 -
+            qperpw * qperpx * s022 + qperpy * qperpz * s022 - qperpx * qperpy * s102 -
+            qperpw * qperpz * s102 + q0x * q0x * (s012 - s112) - q0z * q0z * s112 +
+            qperpx * qperpx * s112 + qperpz * qperpz * s112 + q0y * q0z * s122 +
+            qperpw * qperpx * s122 - qperpy * qperpz * s122 +
+            2.0 * q0z * qperpw * s002 * theta + 2.0 * q0y * qperpx * s002 * theta -
+            4.0 * q0z * qperpz * s012 * theta + 2.0 * q0z * qperpy * s022 * theta +
+            2.0 * q0y * qperpz * s022 * theta +
+            q0x * (q0w * s022 + q0y * (-s002 + s102) - q0w * s122 +
+                2.0 * qperpy * s002 * theta - 4.0 * qperpx * s012 * theta -
+                2.0 * qperpw * s022 * theta) +
+            q0w * (-(q0z * s002) + q0z * s102 + 2.0 * qperpz * s002 * theta -
+                2.0 * qperpx * s022 * theta),
+    };
+
+    c3[1] = .{
+        .kc = 0.0,
+        .kx = 2.0 *
+            (-(q0x * qperpy * s000) - q0w * qperpz * s000 + 2.0 * q0x * qperpx * s010 +
+                q0x * qperpw * s020 + q0w * qperpx * s020 + q0x * qperpy * s100 +
+                q0w * qperpz * s100 - 2.0 * q0x * qperpx * s110 - q0x * qperpw * s120 -
+                q0w * qperpx * s120 +
+                q0z * (2.0 * qperpz * s010 - qperpy * s020 + qperpw * (-s000 + s100) -
+                    2.0 * qperpz * s110 + qperpy * s120) +
+                q0y *
+                    (-(qperpx * s000) - qperpz * s020 + qperpx * s100 + qperpz * s120)) *
+            theta,
+        .ky = 2.0 *
+            (-(q0x * qperpy * s001) - q0w * qperpz * s001 + 2.0 * q0x * qperpx * s011 +
+                q0x * qperpw * s021 + q0w * qperpx * s021 + q0x * qperpy * s101 +
+                q0w * qperpz * s101 - 2.0 * q0x * qperpx * s111 - q0x * qperpw * s121 -
+                q0w * qperpx * s121 +
+                q0z * (2.0 * qperpz * s011 - qperpy * s021 + qperpw * (-s001 + s101) -
+                    2.0 * qperpz * s111 + qperpy * s121) +
+                q0y *
+                    (-(qperpx * s001) - qperpz * s021 + qperpx * s101 + qperpz * s121)) *
+            theta,
+        .kz = 2.0 *
+            (-(q0x * qperpy * s002) - q0w * qperpz * s002 + 2.0 * q0x * qperpx * s012 +
+                q0x * qperpw * s022 + q0w * qperpx * s022 + q0x * qperpy * s102 +
+                q0w * qperpz * s102 - 2.0 * q0x * qperpx * s112 - q0x * qperpw * s122 -
+                q0w * qperpx * s122 +
+                q0z * (2.0 * qperpz * s012 - qperpy * s022 + qperpw * (-s002 + s102) -
+                    2.0 * qperpz * s112 + qperpy * s122) +
+                q0y *
+                    (-(qperpx * s002) - qperpz * s022 + qperpx * s102 + qperpz * s122)) *
+            theta,
+    };
+
+    c4[1] = .{
+        .kc = 0.0,
+        .kx = -(q0x * qperpy * s000) - q0w * qperpz * s000 + 2.0 * q0x * qperpx * s010 +
+            q0x * qperpw * s020 + q0w * qperpx * s020 + q0x * qperpy * s100 +
+            q0w * qperpz * s100 - 2.0 * q0x * qperpx * s110 - q0x * qperpw * s120 -
+            q0w * qperpx * s120 + 2.0 * qperpx * qperpy * s000 * theta +
+            2.0 * qperpw * qperpz * s000 * theta + 2.0 * q0x * q0x * s010 * theta +
+            2.0 * q0z * q0z * s010 * theta - 2.0 * qperpx * qperpx * s010 * theta -
+            2.0 * qperpz * qperpz * s010 * theta + 2.0 * q0w * q0x * s020 * theta -
+            2.0 * qperpw * qperpx * s020 * theta + 2.0 * qperpy * qperpz * s020 * theta +
+            q0y * (-(qperpx * s000) - qperpz * s020 + qperpx * s100 + qperpz * s120 -
+                2.0 * q0x * s000 * theta) +
+            q0z * (2.0 * qperpz * s010 - qperpy * s020 + qperpw * (-s000 + s100) -
+                2.0 * qperpz * s110 + qperpy * s120 - 2.0 * q0w * s000 * theta -
+                2.0 * q0y * s020 * theta),
+        .ky = -(q0x * qperpy * s001) - q0w * qperpz * s001 + 2.0 * q0x * qperpx * s011 +
+            q0x * qperpw * s021 + q0w * qperpx * s021 + q0x * qperpy * s101 +
+            q0w * qperpz * s101 - 2.0 * q0x * qperpx * s111 - q0x * qperpw * s121 -
+            q0w * qperpx * s121 + 2.0 * qperpx * qperpy * s001 * theta +
+            2.0 * qperpw * qperpz * s001 * theta + 2.0 * q0x * q0x * s011 * theta +
+            2.0 * q0z * q0z * s011 * theta - 2.0 * qperpx * qperpx * s011 * theta -
+            2.0 * qperpz * qperpz * s011 * theta + 2.0 * q0w * q0x * s021 * theta -
+            2.0 * qperpw * qperpx * s021 * theta + 2.0 * qperpy * qperpz * s021 * theta +
+            q0y * (-(qperpx * s001) - qperpz * s021 + qperpx * s101 + qperpz * s121 -
+                2.0 * q0x * s001 * theta) +
+            q0z * (2.0 * qperpz * s011 - qperpy * s021 + qperpw * (-s001 + s101) -
+                2.0 * qperpz * s111 + qperpy * s121 - 2.0 * q0w * s001 * theta -
+                2.0 * q0y * s021 * theta),
+        .kz = -(q0x * qperpy * s002) - q0w * qperpz * s002 + 2.0 * q0x * qperpx * s012 +
+            q0x * qperpw * s022 + q0w * qperpx * s022 + q0x * qperpy * s102 +
+            q0w * qperpz * s102 - 2.0 * q0x * qperpx * s112 - q0x * qperpw * s122 -
+            q0w * qperpx * s122 + 2.0 * qperpx * qperpy * s002 * theta +
+            2.0 * qperpw * qperpz * s002 * theta + 2.0 * q0x * q0x * s012 * theta +
+            2.0 * q0z * q0z * s012 * theta - 2.0 * qperpx * qperpx * s012 * theta -
+            2.0 * qperpz * qperpz * s012 * theta + 2.0 * q0w * q0x * s022 * theta -
+            2.0 * qperpw * qperpx * s022 * theta + 2.0 * qperpy * qperpz * s022 * theta +
+            q0y * (-(qperpx * s002) - qperpz * s022 + qperpx * s102 + qperpz * s122 -
+                2.0 * q0x * s002 * theta) +
+            q0z * (2.0 * qperpz * s012 - qperpy * s022 + qperpw * (-s002 + s102) -
+                2.0 * qperpz * s112 + qperpy * s122 - 2.0 * q0w * s002 * theta -
+                2.0 * q0y * s022 * theta),
+    };
+
+    c5[1] = .{
+        .kc = 0.0,
+        .kx = -2.0 *
+            (qperpx * qperpy * s000 + qperpw * qperpz * s000 + q0z * q0z * s010 -
+                qperpx * qperpx * s010 - qperpz * qperpz * s010 - q0y * q0z * s020 -
+                qperpw * qperpx * s020 + qperpy * qperpz * s020 -
+                qperpx * qperpy * s100 - qperpw * qperpz * s100 +
+                q0w * q0z * (-s000 + s100) + q0x * q0x * (s010 - s110) -
+                q0z * q0z * s110 + qperpx * qperpx * s110 + qperpz * qperpz * s110 +
+                q0x * (q0y * (-s000 + s100) + q0w * (s020 - s120)) + q0y * q0z * s120 +
+                qperpw * qperpx * s120 - qperpy * qperpz * s120) *
+            theta,
+        .ky = -2.0 *
+            (qperpx * qperpy * s001 + qperpw * qperpz * s001 + q0z * q0z * s011 -
+                qperpx * qperpx * s011 - qperpz * qperpz * s011 - q0y * q0z * s021 -
+                qperpw * qperpx * s021 + qperpy * qperpz * s021 -
+                qperpx * qperpy * s101 - qperpw * qperpz * s101 +
+                q0w * q0z * (-s001 + s101) + q0x * q0x * (s011 - s111) -
+                q0z * q0z * s111 + qperpx * qperpx * s111 + qperpz * qperpz * s111 +
+                q0x * (q0y * (-s001 + s101) + q0w * (s021 - s121)) + q0y * q0z * s121 +
+                qperpw * qperpx * s121 - qperpy * qperpz * s121) *
+            theta,
+        .kz = -2.0 *
+            (qperpx * qperpy * s002 + qperpw * qperpz * s002 + q0z * q0z * s012 -
+                qperpx * qperpx * s012 - qperpz * qperpz * s012 - q0y * q0z * s022 -
+                qperpw * qperpx * s022 + qperpy * qperpz * s022 -
+                qperpx * qperpy * s102 - qperpw * qperpz * s102 +
+                q0w * q0z * (-s002 + s102) + q0x * q0x * (s012 - s112) -
+                q0z * q0z * s112 + qperpx * qperpx * s112 + qperpz * qperpz * s112 +
+                q0x * (q0y * (-s002 + s102) + q0w * (s022 - s122)) + q0y * q0z * s122 +
+                qperpw * qperpx * s122 - qperpy * qperpz * s122) *
+            theta,
+    };
+
+    c1[2] = .{
+        .kc = -t0z + t1z,
+        .kx = (qperpw * qperpy * s000 - qperpx * qperpz * s000 - q0y * q0z * s010 -
+            qperpw * qperpx * s010 - qperpy * qperpz * s010 - s020 + q0y * q0y * s020 +
+            qperpx * qperpx * s020 + qperpy * qperpy * s020 - qperpw * qperpy * s100 +
+            qperpx * qperpz * s100 + q0x * q0z * (-s000 + s100) + q0y * q0z * s110 +
+            qperpw * qperpx * s110 + qperpy * qperpz * s110 +
+            q0w * (q0y * (s000 - s100) + q0x * (-s010 + s110)) +
+            q0x * q0x * (s020 - s120) + s120 - q0y * q0y * s120 -
+            qperpx * qperpx * s120 - qperpy * qperpy * s120),
+        .ky = (qperpw * qperpy * s001 - qperpx * qperpz * s001 - q0y * q0z * s011 -
+            qperpw * qperpx * s011 - qperpy * qperpz * s011 - s021 + q0y * q0y * s021 +
+            qperpx * qperpx * s021 + qperpy * qperpy * s021 - qperpw * qperpy * s101 +
+            qperpx * qperpz * s101 + q0x * q0z * (-s001 + s101) + q0y * q0z * s111 +
+            qperpw * qperpx * s111 + qperpy * qperpz * s111 +
+            q0w * (q0y * (s001 - s101) + q0x * (-s011 + s111)) +
+            q0x * q0x * (s021 - s121) + s121 - q0y * q0y * s121 -
+            qperpx * qperpx * s121 - qperpy * qperpy * s121),
+        .kz = (qperpw * qperpy * s002 - qperpx * qperpz * s002 - q0y * q0z * s012 -
+            qperpw * qperpx * s012 - qperpy * qperpz * s012 - s022 + q0y * q0y * s022 +
+            qperpx * qperpx * s022 + qperpy * qperpy * s022 - qperpw * qperpy * s102 +
+            qperpx * qperpz * s102 + q0x * q0z * (-s002 + s102) + q0y * q0z * s112 +
+            qperpw * qperpx * s112 + qperpy * qperpz * s112 +
+            q0w * (q0y * (s002 - s102) + q0x * (-s012 + s112)) +
+            q0x * q0x * (s022 - s122) + s122 - q0y * q0y * s122 -
+            qperpx * qperpx * s122 - qperpy * qperpy * s122),
+    };
+
+    c2[2] = .{
+        .kc = 0.0,
+        .kx = (q0w * q0y * s000 - q0x * q0z * s000 - qperpw * qperpy * s000 +
+            qperpx * qperpz * s000 - q0w * q0x * s010 - q0y * q0z * s010 +
+            qperpw * qperpx * s010 + qperpy * qperpz * s010 + q0x * q0x * s020 +
+            q0y * q0y * s020 - qperpx * qperpx * s020 - qperpy * qperpy * s020 -
+            q0w * q0y * s100 + q0x * q0z * s100 + qperpw * qperpy * s100 -
+            qperpx * qperpz * s100 + q0w * q0x * s110 + q0y * q0z * s110 -
+            qperpw * qperpx * s110 - qperpy * qperpz * s110 - q0x * q0x * s120 -
+            q0y * q0y * s120 + qperpx * qperpx * s120 + qperpy * qperpy * s120 -
+            2.0 * q0y * qperpw * s000 * theta + 2.0 * q0z * qperpx * s000 * theta -
+            2.0 * q0w * qperpy * s000 * theta + 2.0 * q0x * qperpz * s000 * theta +
+            2.0 * q0x * qperpw * s010 * theta + 2.0 * q0w * qperpx * s010 * theta +
+            2.0 * q0z * qperpy * s010 * theta + 2.0 * q0y * qperpz * s010 * theta -
+            4.0 * q0x * qperpx * s020 * theta - 4.0 * q0y * qperpy * s020 * theta),
+        .ky = (q0w * q0y * s001 - q0x * q0z * s001 - qperpw * qperpy * s001 +
+            qperpx * qperpz * s001 - q0w * q0x * s011 - q0y * q0z * s011 +
+            qperpw * qperpx * s011 + qperpy * qperpz * s011 + q0x * q0x * s021 +
+            q0y * q0y * s021 - qperpx * qperpx * s021 - qperpy * qperpy * s021 -
+            q0w * q0y * s101 + q0x * q0z * s101 + qperpw * qperpy * s101 -
+            qperpx * qperpz * s101 + q0w * q0x * s111 + q0y * q0z * s111 -
+            qperpw * qperpx * s111 - qperpy * qperpz * s111 - q0x * q0x * s121 -
+            q0y * q0y * s121 + qperpx * qperpx * s121 + qperpy * qperpy * s121 -
+            2.0 * q0y * qperpw * s001 * theta + 2.0 * q0z * qperpx * s001 * theta -
+            2.0 * q0w * qperpy * s001 * theta + 2.0 * q0x * qperpz * s001 * theta +
+            2.0 * q0x * qperpw * s011 * theta + 2.0 * q0w * qperpx * s011 * theta +
+            2.0 * q0z * qperpy * s011 * theta + 2.0 * q0y * qperpz * s011 * theta -
+            4.0 * q0x * qperpx * s021 * theta - 4.0 * q0y * qperpy * s021 * theta),
+        .kz = (q0w * q0y * s002 - q0x * q0z * s002 - qperpw * qperpy * s002 +
+            qperpx * qperpz * s002 - q0w * q0x * s012 - q0y * q0z * s012 +
+            qperpw * qperpx * s012 + qperpy * qperpz * s012 + q0x * q0x * s022 +
+            q0y * q0y * s022 - qperpx * qperpx * s022 - qperpy * qperpy * s022 -
+            q0w * q0y * s102 + q0x * q0z * s102 + qperpw * qperpy * s102 -
+            qperpx * qperpz * s102 + q0w * q0x * s112 + q0y * q0z * s112 -
+            qperpw * qperpx * s112 - qperpy * qperpz * s112 - q0x * q0x * s122 -
+            q0y * q0y * s122 + qperpx * qperpx * s122 + qperpy * qperpy * s122 -
+            2.0 * q0y * qperpw * s002 * theta + 2.0 * q0z * qperpx * s002 * theta -
+            2.0 * q0w * qperpy * s002 * theta + 2.0 * q0x * qperpz * s002 * theta +
+            2.0 * q0x * qperpw * s012 * theta + 2.0 * q0w * qperpx * s012 * theta +
+            2.0 * q0z * qperpy * s012 * theta + 2.0 * q0y * qperpz * s012 * theta -
+            4.0 * q0x * qperpx * s022 * theta - 4.0 * q0y * qperpy * s022 * theta),
+    };
+
+    c3[2] = .{
+        .kc = 0.0,
+        .kx = -2.0 *
+            (-(q0w * qperpy * s000) + q0x * qperpz * s000 + q0x * qperpw * s010 +
+                q0w * qperpx * s010 - 2.0 * q0x * qperpx * s020 + q0w * qperpy * s100 -
+                q0x * qperpz * s100 - q0x * qperpw * s110 - q0w * qperpx * s110 +
+                q0z * (qperpx * s000 + qperpy * s010 - qperpx * s100 - qperpy * s110) +
+                2.0 * q0x * qperpx * s120 +
+                q0y * (qperpz * s010 - 2.0 * qperpy * s020 + qperpw * (-s000 + s100) -
+                    qperpz * s110 + 2.0 * qperpy * s120)) *
+            theta,
+        .ky = -2.0 *
+            (-(q0w * qperpy * s001) + q0x * qperpz * s001 + q0x * qperpw * s011 +
+                q0w * qperpx * s011 - 2.0 * q0x * qperpx * s021 + q0w * qperpy * s101 -
+                q0x * qperpz * s101 - q0x * qperpw * s111 - q0w * qperpx * s111 +
+                q0z * (qperpx * s001 + qperpy * s011 - qperpx * s101 - qperpy * s111) +
+                2.0 * q0x * qperpx * s121 +
+                q0y * (qperpz * s011 - 2.0 * qperpy * s021 + qperpw * (-s001 + s101) -
+                    qperpz * s111 + 2.0 * qperpy * s121)) *
+            theta,
+        .kz = -2.0 *
+            (-(q0w * qperpy * s002) + q0x * qperpz * s002 + q0x * qperpw * s012 +
+                q0w * qperpx * s012 - 2.0 * q0x * qperpx * s022 + q0w * qperpy * s102 -
+                q0x * qperpz * s102 - q0x * qperpw * s112 - q0w * qperpx * s112 +
+                q0z * (qperpx * s002 + qperpy * s012 - qperpx * s102 - qperpy * s112) +
+                2.0 * q0x * qperpx * s122 +
+                q0y * (qperpz * s012 - 2.0 * qperpy * s022 + qperpw * (-s002 + s102) -
+                    qperpz * s112 + 2.0 * qperpy * s122)) *
+            theta,
+    };
+
+    c4[2] = .{
+        .kc = 0.0,
+        .kx = q0w * qperpy * s000 - q0x * qperpz * s000 - q0x * qperpw * s010 -
+            q0w * qperpx * s010 + 2.0 * q0x * qperpx * s020 - q0w * qperpy * s100 +
+            q0x * qperpz * s100 + q0x * qperpw * s110 + q0w * qperpx * s110 -
+            2.0 * q0x * qperpx * s120 - 2.0 * qperpw * qperpy * s000 * theta +
+            2.0 * qperpx * qperpz * s000 * theta - 2.0 * q0w * q0x * s010 * theta +
+            2.0 * qperpw * qperpx * s010 * theta + 2.0 * qperpy * qperpz * s010 * theta +
+            2.0 * q0x * q0x * s020 * theta + 2.0 * q0y * q0y * s020 * theta -
+            2.0 * qperpx * qperpx * s020 * theta - 2.0 * qperpy * qperpy * s020 * theta +
+            q0z * (-(qperpx * s000) - qperpy * s010 + qperpx * s100 + qperpy * s110 -
+                2.0 * q0x * s000 * theta) +
+            q0y * (-(qperpz * s010) + 2.0 * qperpy * s020 + qperpw * (s000 - s100) +
+                qperpz * s110 - 2.0 * qperpy * s120 + 2.0 * q0w * s000 * theta -
+                2.0 * q0z * s010 * theta),
+        .ky = q0w * qperpy * s001 - q0x * qperpz * s001 - q0x * qperpw * s011 -
+            q0w * qperpx * s011 + 2.0 * q0x * qperpx * s021 - q0w * qperpy * s101 +
+            q0x * qperpz * s101 + q0x * qperpw * s111 + q0w * qperpx * s111 -
+            2.0 * q0x * qperpx * s121 - 2.0 * qperpw * qperpy * s001 * theta +
+            2.0 * qperpx * qperpz * s001 * theta - 2.0 * q0w * q0x * s011 * theta +
+            2.0 * qperpw * qperpx * s011 * theta + 2.0 * qperpy * qperpz * s011 * theta +
+            2.0 * q0x * q0x * s021 * theta + 2.0 * q0y * q0y * s021 * theta -
+            2.0 * qperpx * qperpx * s021 * theta - 2.0 * qperpy * qperpy * s021 * theta +
+            q0z * (-(qperpx * s001) - qperpy * s011 + qperpx * s101 + qperpy * s111 -
+                2.0 * q0x * s001 * theta) +
+            q0y * (-(qperpz * s011) + 2.0 * qperpy * s021 + qperpw * (s001 - s101) +
+                qperpz * s111 - 2.0 * qperpy * s121 + 2.0 * q0w * s001 * theta -
+                2.0 * q0z * s011 * theta),
+        .kz = q0w * qperpy * s002 - q0x * qperpz * s002 - q0x * qperpw * s012 -
+            q0w * qperpx * s012 + 2.0 * q0x * qperpx * s022 - q0w * qperpy * s102 +
+            q0x * qperpz * s102 + q0x * qperpw * s112 + q0w * qperpx * s112 -
+            2.0 * q0x * qperpx * s122 - 2.0 * qperpw * qperpy * s002 * theta +
+            2.0 * qperpx * qperpz * s002 * theta - 2.0 * q0w * q0x * s012 * theta +
+            2.0 * qperpw * qperpx * s012 * theta + 2.0 * qperpy * qperpz * s012 * theta +
+            2.0 * q0x * q0x * s022 * theta + 2.0 * q0y * q0y * s022 * theta -
+            2.0 * qperpx * qperpx * s022 * theta - 2.0 * qperpy * qperpy * s022 * theta +
+            q0z * (-(qperpx * s002) - qperpy * s012 + qperpx * s102 + qperpy * s112 -
+                2.0 * q0x * s002 * theta) +
+            q0y * (-(qperpz * s012) + 2.0 * qperpy * s022 + qperpw * (s002 - s102) +
+                qperpz * s112 - 2.0 * qperpy * s122 + 2.0 * q0w * s002 * theta -
+                2.0 * q0z * s012 * theta),
+    };
+
+    c5[2] = .{
+        .kc = 0.0,
+        .kx = 2.0 *
+            (qperpw * qperpy * s000 - qperpx * qperpz * s000 + q0y * q0z * s010 -
+                qperpw * qperpx * s010 - qperpy * qperpz * s010 - q0y * q0y * s020 +
+                qperpx * qperpx * s020 + qperpy * qperpy * s020 +
+                q0x * q0z * (s000 - s100) - qperpw * qperpy * s100 +
+                qperpx * qperpz * s100 +
+                q0w * (q0y * (-s000 + s100) + q0x * (s010 - s110)) - q0y * q0z * s110 +
+                qperpw * qperpx * s110 + qperpy * qperpz * s110 + q0y * q0y * s120 -
+                qperpx * qperpx * s120 - qperpy * qperpy * s120 +
+                q0x * q0x * (-s020 + s120)) *
+            theta,
+        .ky = 2.0 *
+            (qperpw * qperpy * s001 - qperpx * qperpz * s001 + q0y * q0z * s011 -
+                qperpw * qperpx * s011 - qperpy * qperpz * s011 - q0y * q0y * s021 +
+                qperpx * qperpx * s021 + qperpy * qperpy * s021 +
+                q0x * q0z * (s001 - s101) - qperpw * qperpy * s101 +
+                qperpx * qperpz * s101 +
+                q0w * (q0y * (-s001 + s101) + q0x * (s011 - s111)) - q0y * q0z * s111 +
+                qperpw * qperpx * s111 + qperpy * qperpz * s111 + q0y * q0y * s121 -
+                qperpx * qperpx * s121 - qperpy * qperpy * s121 +
+                q0x * q0x * (-s021 + s121)) *
+            theta,
+        .kz = 2.0 *
+            (qperpw * qperpy * s002 - qperpx * qperpz * s002 + q0y * q0z * s012 -
+                qperpw * qperpx * s012 - qperpy * qperpz * s012 - q0y * q0y * s022 +
+                qperpx * qperpx * s022 + qperpy * qperpy * s022 +
+                q0x * q0z * (s002 - s102) - qperpw * qperpy * s102 +
+                qperpx * qperpz * s102 +
+                q0w * (q0y * (-s002 + s102) + q0x * (s012 - s112)) - q0y * q0z * s112 +
+                qperpw * qperpx * s112 + qperpy * qperpz * s112 + q0y * q0y * s122 -
+                qperpx * qperpx * s122 - qperpy * qperpy * s122 +
+                q0x * q0x * (-s022 + s122)) *
+            theta,
+    };
+
+    var out = Bounds3.empty();
+    for (0..8) |corner| {
+        const p = b.corner(corner);
+        out = out.unionPt(at.start_xf.applyPoint(p));
+        out = out.unionPt(at.end_xf.applyPoint(p));
+        for (0..3) |axis| {
+            var zeros: [8]Float = @splat(0.0);
+            var n_zeros: usize = 0;
+            animFindZeros(
+                c1[axis].eval(p),
+                c2[axis].eval(p),
+                c3[axis].eval(p),
+                c4[axis].eval(p),
+                c5[axis].eval(p),
+                theta,
+                AnimInterval.pair(0.0, 1.0),
+                &zeros,
+                &n_zeros,
+                8,
+            );
+            for (0..n_zeros) |idx| {
+                const t = types.flerp(zeros[idx], at.start_time, at.end_time);
+                out = out.unionPt(at.applyPoint(p, t));
+            }
+        }
+    }
+    return out;
+}
+
+/// Rendering coordinate space convention matching pbrt-v4 Options::renderingSpace.
+pub const RenderingCoordinateSystem = enum(u8) {
+    camera = 0,
+    camera_world = 1,
+    world = 2,
+};
+
+/// World <-> Render <-> Camera transform hub matching pbrt-v4 CameraTransform.
+pub const CameraTransform = struct {
+    render_from_camera: AnimatedTransform = .{},
+    world_from_render: Transform = Transform.identity(),
+    render_from_world: Transform = Transform.identity(),
+
+    pub fn init(world_from_camera: AnimatedTransform, rendering_space: RenderingCoordinateSystem) CameraTransform {
+        const t_mid = (world_from_camera.start_time + world_from_camera.end_time) * 0.5;
+        const world_from_render: Transform = switch (rendering_space) {
+            .camera => world_from_camera.interpolate(t_mid),
+            .camera_world => Transform.translate(world_from_camera.applyPoint(Vec3.zero(), t_mid)),
+            .world => Transform.identity(),
+        };
+        const render_from_world = world_from_render.invert();
+        const rfc0 = Transform.compose(render_from_world, world_from_camera.start_xf);
+        const rfc1 = Transform.compose(render_from_world, world_from_camera.end_xf);
+        return .{
+            .render_from_camera = AnimatedTransform.make(rfc0, world_from_camera.start_time, rfc1, world_from_camera.end_time),
+            .world_from_render = world_from_render,
+            .render_from_world = render_from_world,
+        };
+    }
+
+    pub inline fn renderFromWorldPoint(self: *const CameraTransform, p: Vec3) Vec3 {
+        return self.render_from_world.applyPoint(p);
+    }
+
+    pub inline fn worldFromRenderPoint(self: *const CameraTransform, p: Vec3) Vec3 {
+        return self.world_from_render.applyPoint(p);
+    }
+
+    pub inline fn cameraFromRender(self: *const CameraTransform, time: Float) Transform {
+        return self.render_from_camera.interpolate(time).invert();
+    }
+
+    pub inline fn cameraFromWorld(self: *const CameraTransform, time: Float) Transform {
+        return Transform.compose(self.world_from_render, self.render_from_camera.interpolate(time)).invert();
+    }
+
+    pub inline fn renderFromCameraRay(self: *const CameraTransform, r: Ray) Ray {
+        return self.render_from_camera.applyRay(r);
+    }
+
+    pub inline fn renderFromCameraRayDiff(self: *const CameraTransform, rd: RayDiff) RayDiff {
+        return self.render_from_camera.applyRayDiff(rd);
+    }
+};
+
+// ============================================================================
+// 2. Pixel Filters & FilterSampler (Box, Triangle, Gaussian, Mitchell, Lanczos)
+// ============================================================================
+
+pub const FilterKind = enum(u8) {
+    box = 0,
+    triangle = 1,
+    gaussian = 2,
+    mitchell = 3,
+    lanczos_sinc = 4,
+};
+
+pub const FilterSample = struct {
+    p: Vec2 = .{},
+    weight: Float = 1.0,
+};
+
+pub const FilterSampler = struct {
+    domain: Bounds2 = Bounds2.empty(),
+    nx: i32 = 0,
+    ny: i32 = 0,
+    f: []Float = &.{}, // row-major [y * nx + x] (signed filter values)
+    dist: PiecewiseConstant2D = .{},
+
+    pub fn deinit(self: *FilterSampler, allocator: std.mem.Allocator) void {
+        self.dist.deinit(allocator);
+        if (self.f.len > 0) allocator.free(self.f);
+        self.* = .{};
+    }
+};
+
+inline fn gaussian1d(x: Float, sigma: Float, edge: Float) Float {
+    const arg: f32 = @floatCast(-(x * x) / (2.0 * sigma * sigma));
+    const fe: Float = @floatCast(vm.fastExp(arg));
+    return m.cfFma(1.0 / m.cfSqrt(2.0 * types.pi * sigma * sigma), fe, -edge);
+}
+
+inline fn gaussianIntegral1d(x0: Float, x1: Float, sigma: Float) Float {
+    const denom = types.sqrt2 * sigma;
+    return 0.5 * (m.cfErf(x1 / denom) - m.cfErf(x0 / denom));
+}
+
+inline fn mitchell1d(x_in: Float, B: Float, C: Float) Float {
+    const x = m.cfFabs(x_in);
+    if (x <= 1.0) {
+        return ((12.0 - 9.0 * B - 6.0 * C) * x * x * x +
+            (-18.0 + 12.0 * B + 6.0 * C) * x * x +
+            (6.0 - 2.0 * B)) * (1.0 / 6.0);
+    }
+    if (x <= 2.0) {
+        return ((-B - 6.0 * C) * x * x * x +
+            (6.0 * B + 30.0 * C) * x * x +
+            (-12.0 * B - 48.0 * C) * x +
+            (8.0 * B + 24.0 * C)) * (1.0 / 6.0);
+    }
+    return 0.0;
+}
+
+inline fn sinc(x: Float) Float {
+    const px = types.pi * x;
+    return if (1.0 - px * px == 1.0) 1.0 else m.cfSin(px) / px;
+}
+
+inline fn lanczosSinc1d(x: Float, radius: Float, tau: Float) Float {
+    return if (m.cfFabs(x) > radius) 0.0 else sinc(x) * sinc(x / tau);
+}
+
+inline fn sampleTent1d(u: Float, r: Float) Float {
+    if (u < 0.5) {
+        const uu = 2.0 * u;
+        return -r + r * sampling.sampleLinear(uu, 0.0, 1.0);
+    }
+    const uu = 2.0 * (u - 0.5);
+    return r * sampling.sampleLinear(uu, 1.0, 0.0);
+}
+
+pub const Filter = struct {
+    kind: FilterKind = .box,
+    radius: Vec2 = Vec2.init(0.5, 0.5),
+    sigma: Float = 0.5,
+    exp_x: Float = 0.0,
+    exp_y: Float = 0.0,
+    b: Float = 1.0 / 3.0,
+    c: Float = 1.0 / 3.0,
+    tau: Float = 3.0,
+    integral: Float = 1.0,
+    sampler: FilterSampler = .{},
+    has_sampler: bool = false,
+
+    fn buildSampler(self: *Filter, allocator: std.mem.Allocator) !void {
+        self.has_sampler = false;
+        // Match v4's int(32 * radius). Reject unrepresentable dimensions rather
+        // than downsampling a valid kernel. The 2D CDF stores two floats per
+        // cell plus row headers and an optional 129-entry u16 guide per row.
+        const width = 32.0 * self.radius.x;
+        const height = 32.0 * self.radius.y;
+        if (!(width < 0x1p31 and height < 0x1p31)) return;
+        const nx_i32: i32 = @intFromFloat(types.fmax(1.0, width));
+        const ny_i32: i32 = @intFromFloat(types.fmax(1.0, height));
+        const nx: usize = @intCast(nx_i32);
+        const ny: usize = @intCast(ny_i32);
+        const pitch: usize = @sizeOf(PiecewiseConstant1D) + (2 * nx + 1) * @sizeOf(Float) + 129 * @sizeOf(u16);
+        if (ny > 0x7fffffffffffffff / pitch) return;
+
+        const dom = Bounds2{
+            .pmin = Vec2.init(-self.radius.x, -self.radius.y),
+            .pmax = Vec2.init(self.radius.x, self.radius.y),
+        };
+        const vals = try allocator.alloc(Float, nx * ny);
+        errdefer allocator.free(vals);
+
+        const nxf: Float = @floatFromInt(nx);
+        const nyf: Float = @floatFromInt(ny);
+        for (0..ny) |y| {
+            const ty = (@as(Float, @floatFromInt(y)) + 0.5) / nyf;
+            // The reference CPU loop rounds t*max first on y, (1-t)*min
+            // first on x. One rounded grid entry can move a whole CDF row.
+            const py = m.cfFma(1.0 - ty, dom.pmin.y, ty * dom.pmax.y);
+            for (0..nx) |x| {
+                const tx = (@as(Float, @floatFromInt(x)) + 0.5) / nxf;
+                const p = Vec2.init(m.cfFma(tx, dom.pmax.x, (1.0 - tx) * dom.pmin.x), py);
+                vals[y * nx + x] = self.eval(p);
+            }
+        }
+
+        const dist = try PiecewiseConstant2D.init(allocator, vals, nx, ny, dom);
+        self.sampler = .{
+            .domain = dom,
+            .nx = nx_i32,
+            .ny = ny_i32,
+            .f = vals,
+            .dist = dist,
+        };
+        self.has_sampler = true;
+    }
+
+    pub fn initBox(radius: Vec2) Filter {
+        return .{
+            .kind = .box,
+            .radius = radius,
+            .integral = 4.0 * radius.x * radius.y,
+            .has_sampler = false,
+        };
+    }
+
+    pub fn initTriangle(radius: Vec2) Filter {
+        return .{
+            .kind = .triangle,
+            .radius = radius,
+            .integral = radius.x * radius.x * radius.y * radius.y,
+            .has_sampler = false,
+        };
+    }
+
+    pub fn initGaussian(allocator: std.mem.Allocator, radius: Vec2, sigma_in: Float) !Filter {
+        const sigma: Float = if (sigma_in > 0.0) sigma_in else 0.5;
+        const exp_x = gaussian1d(radius.x, sigma, 0.0);
+        const exp_y = gaussian1d(radius.y, sigma, 0.0);
+        const ix = gaussianIntegral1d(-radius.x, radius.x, sigma) - 2.0 * radius.x * exp_x;
+        const iy = gaussianIntegral1d(-radius.y, radius.y, sigma) - 2.0 * radius.y * exp_y;
+        var f = Filter{
+            .kind = .gaussian,
+            .radius = radius,
+            .sigma = sigma,
+            .exp_x = exp_x,
+            .exp_y = exp_y,
+            .integral = ix * iy,
+        };
+        try f.buildSampler(allocator);
+        return f;
+    }
+
+    pub fn initMitchell(allocator: std.mem.Allocator, radius: Vec2, b_param: Float, c_param: Float) !Filter {
+        var f = Filter{
+            .kind = .mitchell,
+            .radius = radius,
+            .b = b_param,
+            .c = c_param,
+            .integral = 0.25 * radius.x * radius.y,
+        };
+        try f.buildSampler(allocator);
+        return f;
+    }
+
+    pub fn initLanczos(allocator: std.mem.Allocator, radius: Vec2, tau_in: Float) !Filter {
+        const tau: Float = if (tau_in > 0.0) tau_in else 3.0;
+        var f = Filter{
+            .kind = .lanczos_sinc,
+            .radius = radius,
+            .tau = tau,
+        };
+        // LanczosSincFilter::Integral: sequence draws explicitly left-to-right (x then y).
+        var rng = PbrtRNG.default();
+        var sum: Float = 0.0;
+        for (0..64) |y| {
+            for (0..64) |x| {
+                const ux = (@as(Float, @floatFromInt(x)) + rng.nextFloat()) / 64.0;
+                const uy = (@as(Float, @floatFromInt(y)) + rng.nextFloat()) / 64.0;
+                const p = Vec2.init(
+                    types.flerp(ux, -radius.x, radius.x),
+                    types.flerp(uy, -radius.y, radius.y),
+                );
+                sum += f.eval(p);
+            }
+        }
+        f.integral = sum / 4096.0 * (2.0 * radius.x * 2.0 * radius.y);
+        try f.buildSampler(allocator);
+        return f;
+    }
+
+    pub fn clone(self: *const Filter, allocator: std.mem.Allocator) !Filter {
+        return switch (self.kind) {
+            .box => initBox(self.radius),
+            .triangle => initTriangle(self.radius),
+            .gaussian => initGaussian(allocator, self.radius, self.sigma),
+            .mitchell => initMitchell(allocator, self.radius, self.b, self.c),
+            .lanczos_sinc => initLanczos(allocator, self.radius, self.tau),
+        };
+    }
+
+    pub fn deinit(self: *Filter, allocator: std.mem.Allocator) void {
+        if (self.has_sampler) {
+            self.sampler.deinit(allocator);
+        }
+        self.* = .{};
+    }
+
+    pub fn eval(self: *const Filter, p: Vec2) Float {
+        return switch (self.kind) {
+            .box => if (m.cfFabs(p.x) <= self.radius.x and m.cfFabs(p.y) <= self.radius.y) 1.0 else 0.0,
+            .triangle => types.fmax(0.0, self.radius.x - m.cfFabs(p.x)) *
+                types.fmax(0.0, self.radius.y - m.cfFabs(p.y)),
+            .gaussian => types.fmax(0.0, gaussian1d(p.x, self.sigma, self.exp_x)) *
+                types.fmax(0.0, gaussian1d(p.y, self.sigma, self.exp_y)),
+            .mitchell => mitchell1d(2.0 * p.x / self.radius.x, self.b, self.c) *
+                mitchell1d(2.0 * p.y / self.radius.y, self.b, self.c),
+            .lanczos_sinc => lanczosSinc1d(p.x, self.radius.x, self.tau) *
+                lanczosSinc1d(p.y, self.radius.y, self.tau),
+        };
+    }
+
+    pub inline fn getIntegral(self: *const Filter) Float {
+        return self.integral;
+    }
+
+    pub fn sample(self: *const Filter, u: Vec2) FilterSample {
+        if (self.kind == .box) {
+            return .{
+                .p = Vec2.init(
+                    types.flerp(u.x, -self.radius.x, self.radius.x),
+                    types.flerp(u.y, -self.radius.y, self.radius.y),
+                ),
+                .weight = 1.0,
+            };
+        }
+        if (self.kind == .triangle) {
+            return .{
+                .p = Vec2.init(sampleTent1d(u.x, self.radius.x), sampleTent1d(u.y, self.radius.y)),
+                .weight = 1.0,
+            };
+        }
+        if (self.has_sampler) {
+            var pdf: Float = 0.0;
+            var pi = Point2i{};
+            const p = self.sampler.dist.sample(u, &pdf, &pi);
+            const fval = self.sampler.f[@as(usize, @intCast(pi.y)) * @as(usize, @intCast(self.sampler.nx)) + @as(usize, @intCast(pi.x))];
+            const w: Float = if (pdf > 0.0) (fval / pdf) else 0.0;
+            return .{ .p = p, .weight = w };
+        }
+        return .{ .p = Vec2.init(0.0, 0.0), .weight = 1.0 };
+    }
+};
+
+// ============================================================================
+// 3. Film (RGBFilm, GBufferFilm, SpectralFilm + FilmTile + Multi-Channel EXR)
+// ============================================================================
+
+pub inline fn atomicAddF64(addr: *std.atomic.Value(u64), delta: f64) void {
+    if (delta == 0.0) return;
+    var old_u = addr.load(.monotonic);
+    while (true) {
+        const nv = types.u64ToF64(old_u) + delta;
+        const new_u = types.f64ToU64(nv);
+        if (addr.cmpxchgWeak(old_u, new_u, .monotonic, .monotonic)) |actual| {
+            old_u = actual;
+        } else {
+            return;
+        }
+    }
+}
+
+pub const FilmKind = enum(u8) {
+    rgb = 0,
+    gbuffer = 1,
+    spectral = 2,
+};
+
+pub const VisibleSurface = struct {
+    set: bool = false,
+    p: Vec3 = .{},
+    n: Vec3 = .{},
+    ns: Vec3 = .{},
+    dpdx: Vec3 = .{},
+    dpdy: Vec3 = .{},
+    uv: Vec2 = .{},
+    time: Float = 0.0,
+    albedo: SampledSpectrum = spec.specZero(),
+
+    pub fn fromSurfaceInteraction(si_opt: ?*const SurfaceInteraction, albedo: SampledSpectrum) VisibleSurface {
+        const si = si_opt orelse return .{};
+        return .{
+            .set = true,
+            .p = si.p,
+            .n = si.n.faceForward(si.wo),
+            .ns = si.shading.n.faceForward(si.wo),
+            .dpdx = si.dpdx,
+            .dpdy = si.dpdy,
+            .uv = si.uv,
+            .time = si.time,
+            .albedo = albedo,
+        };
+    }
+};
+
+pub const VarianceEst = struct {
+    count: i64 = 0,
+    mean: Float = 0.0,
+    s: Float = 0.0,
+
+    pub inline fn add(self: *VarianceEst, x: Float) void {
+        self.count += 1;
+        const delta = x - self.mean;
+        self.mean += delta / @as(Float, @floatFromInt(self.count));
+        self.s += delta * (x - self.mean);
+    }
+
+    pub inline fn variance(self: *const VarianceEst) Float {
+        return if (self.count > 1) self.s / @as(Float, @floatFromInt(self.count - 1)) else 0.0;
+    }
+
+    pub inline fn relativeVariance(self: *const VarianceEst) Float {
+        return if (self.mean != 0.0) self.variance() / self.mean else 0.0;
+    }
+};
+
+/// RGB, weight, and splat accumulators hold IEEE-754 double values atomically.
+pub const RGBPixel = struct {
+    rgb_sum: [3]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0) },
+    weight_sum: std.atomic.Value(u64) = .init(0),
+    splat_rgb: [3]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0) },
+};
+
+pub const GBufferPixel = struct {
+    lock: thread.SpinLock = .{},
+    rgb_sum: [3]f64 = .{ 0.0, 0.0, 0.0 },
+    weight_sum: f64 = 0.0,
+    gbuffer_weight_sum: f64 = 0.0,
+    splat_rgb: [3]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0) },
+    p_sum: Vec3 = .{},
+    dzdx_sum: Float = 0.0,
+    dzdy_sum: Float = 0.0,
+    n_sum: Vec3 = .{},
+    ns_sum: Vec3 = .{},
+    uv_sum: Vec2 = .{},
+    albedo_sum: [3]f64 = .{ 0.0, 0.0, 0.0 },
+    variance: [3]VarianceEst = .{ .{}, .{}, .{} },
+};
+
+pub const SpectralPixel = struct {
+    rgb_sum: [3]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0) },
+    rgb_weight_sum: std.atomic.Value(u64) = .init(0),
+    splat_rgb: [3]std.atomic.Value(u64) = .{ .init(0), .init(0), .init(0) },
+};
+
+/// Thread-local tile buffer for lock-free RGB accumulation followed by atomic merge into Film.
+pub const FilmTilePixel = struct {
+    rgb_sum: [3]f64 = .{ 0.0, 0.0, 0.0 },
+    weight_sum: f64 = 0.0,
+};
+
+pub const FilmTile = struct {
+    bounds: Bounds2i = Bounds2i.empty(),
+    width: i32 = 0,
+    height: i32 = 0,
+    pixels: []FilmTilePixel = &.{},
+
+    pub fn init(allocator: std.mem.Allocator, bounds: Bounds2i) !FilmTile {
+        if (bounds.pmax.x <= bounds.pmin.x or bounds.pmax.y <= bounds.pmin.y) {
+            return .{ .bounds = bounds };
+        }
+        const w = bounds.pmax.x - bounds.pmin.x;
+        const h = bounds.pmax.y - bounds.pmin.y;
+        const npix: usize = @intCast(@as(i64, w) * @as(i64, h));
+        const pix = try allocator.alloc(FilmTilePixel, npix);
+        @memset(pix, .{});
+        return .{
+            .bounds = bounds,
+            .width = w,
+            .height = h,
+            .pixels = pix,
+        };
+    }
+
+    pub fn deinit(self: *FilmTile, allocator: std.mem.Allocator) void {
+        if (self.pixels.len > 0) allocator.free(self.pixels);
+        self.* = .{};
+    }
+
+    pub fn reset(self: *FilmTile) void {
+        @memset(self.pixels, .{});
+    }
+
+    pub inline fn addSampleRgb(self: *FilmTile, p_film: Point2i, sensor_rgb: Vec3, weight: Float) void {
+        if (p_film.x < self.bounds.pmin.x or p_film.x >= self.bounds.pmax.x or
+            p_film.y < self.bounds.pmin.y or p_film.y >= self.bounds.pmax.y)
+            return;
+        if (!m.cfIsfinite(sensor_rgb.x) or !m.cfIsfinite(sensor_rgb.y) or !m.cfIsfinite(sensor_rgb.z)) return;
+        const idx: usize = @as(usize, @intCast(p_film.y - self.bounds.pmin.y)) * @as(usize, @intCast(self.width)) +
+            @as(usize, @intCast(p_film.x - self.bounds.pmin.x));
+        self.pixels[idx].rgb_sum[0] += @as(f64, @floatCast(weight * sensor_rgb.x));
+        self.pixels[idx].rgb_sum[1] += @as(f64, @floatCast(weight * sensor_rgb.y));
+        self.pixels[idx].rgb_sum[2] += @as(f64, @floatCast(weight * sensor_rgb.z));
+        self.pixels[idx].weight_sum += @as(f64, @floatCast(weight));
+    }
+};
+
+pub fn pixelBoundsFromCropWindow(full_res: Point2i, crop: Bounds2) Bounds2i {
+    const x0 = types.fclamp(types.fmin(crop.pmin.x, crop.pmax.x), 0.0, 1.0);
+    const x1 = types.fclamp(types.fmax(crop.pmin.x, crop.pmax.x), 0.0, 1.0);
+    const y0 = types.fclamp(types.fmin(crop.pmin.y, crop.pmax.y), 0.0, 1.0);
+    const y1 = types.fclamp(types.fmax(crop.pmin.y, crop.pmax.y), 0.0, 1.0);
+    const full_b = Bounds2i{ .pmin = Point2i.init(0, 0), .pmax = full_res };
+    const pb = Bounds2i{
+        .pmin = Point2i.init(
+            @intFromFloat(m.cfCeil(@as(Float, @floatFromInt(full_res.x)) * x0)),
+            @intFromFloat(m.cfCeil(@as(Float, @floatFromInt(full_res.y)) * y0)),
+        ),
+        .pmax = Point2i.init(
+            @intFromFloat(m.cfCeil(@as(Float, @floatFromInt(full_res.x)) * x1)),
+            @intFromFloat(m.cfCeil(@as(Float, @floatFromInt(full_res.y)) * y1)),
+        ),
+    };
+    return Bounds2i.intersect(pb, full_b);
+}
+
+pub const FilmConfig = struct {
+    kind: FilmKind = .rgb,
+    full_resolution: Point2i = Point2i.init(1280, 720),
+    pixel_bounds: Bounds2i = Bounds2i.empty(), // empty -> crop_window or [0..full_resolution)
+    crop_window: ?Bounds2 = null,
+    diagonal_mm: Float = 35.0,
+    sensor_name: ?[]const u8 = "cie1931",
+    colorspace_id: ColorSpaceId = .srgb,
+    whitebalance: Float = 0.0,
+    iso: Float = 100.0,
+    exposure_time: Float = 1.0,
+    scale: Float = 1.0,
+    max_component_value: Float = types.inf,
+    write_fp16: bool = true,
+    // GBufferFilm options
+    output_from_render: AnimatedTransform = AnimatedTransform.static(Transform.identity()),
+    apply_inverse: bool = false,
+    // SpectralFilm options
+    lambda_min: Float = spec.lambda_min,
+    lambda_max: Float = spec.lambda_max,
+    n_buckets: i32 = 16,
+
+    pub fn default(width: i32, height: i32) FilmConfig {
+        return .{
+            .kind = .rgb,
+            .full_resolution = Point2i.init(width, height),
+            .pixel_bounds = .{ .pmin = Point2i.init(0, 0), .pmax = Point2i.init(width, height) },
+            .crop_window = null,
+            .diagonal_mm = 35.0,
+            .sensor_name = "cie1931",
+            .colorspace_id = .srgb,
+            .whitebalance = 0.0,
+            .iso = 100.0,
+            .exposure_time = 1.0,
+            .scale = 1.0,
+            .max_component_value = types.inf,
+            .write_fp16 = true,
+            .output_from_render = AnimatedTransform.static(Transform.identity()),
+            .apply_inverse = false,
+            .lambda_min = spec.lambda_min,
+            .lambda_max = spec.lambda_max,
+            .n_buckets = 16,
+        };
+    }
+};
+
+pub const Film = struct {
+    kind: FilmKind = .rgb,
+    full_resolution: Point2i = .{},
+    pixel_bounds: Bounds2i = Bounds2i.empty(),
+    diagonal_m: Float = 0.035, // stored in meters = diagonal_mm * 0.001
+    filter: Filter = .{},
+    filter_integral: Float = 1.0,
+    sensor: PixelSensor = .{},
+    colorspace: *const RGBColorSpace = undefined,
+    output_rgb_from_sensor_rgb: Mat3 = Mat3.identity(),
+    max_component_value: Float = types.inf,
+    write_fp16: bool = true,
+    render_time_sec: Float = 0.0,
+    spp: i32 = 0,
+    // Storage for RGB / GBuffer / Spectral
+    width: i32 = 0,
+    height: i32 = 0,
+    rgb_pixels: []RGBPixel = &.{},
+    gbuf_pixels: []GBufferPixel = &.{},
+    spec_pixels: []SpectralPixel = &.{},
+    // GBuffer transform
+    output_from_render: AnimatedTransform = .{},
+    apply_inverse: bool = false,
+    // Spectral bucket flat buffers
+    lambda_min: Float = spec.lambda_min,
+    lambda_max: Float = spec.lambda_max,
+    n_buckets: i32 = 16,
+    bucket_sums: []std.atomic.Value(u64) = &.{},
+    bucket_weights: []std.atomic.Value(u64) = &.{},
+    bucket_splats: []std.atomic.Value(u64) = &.{},
+
+    pub fn init(allocator: std.mem.Allocator, cfg: *const FilmConfig, filter_opt: ?*const Filter) !Film {
+        if (cfg.full_resolution.x <= 0 or cfg.full_resolution.y <= 0) {
+            return FilmError.InvalidFilmConfig;
+        }
+
+        const full_b = Bounds2i{ .pmin = Point2i.init(0, 0), .pmax = cfg.full_resolution };
+        var pb = cfg.pixel_bounds;
+        if (pb.pmax.x <= pb.pmin.x or pb.pmax.y <= pb.pmin.y) {
+            if (cfg.crop_window) |cw| {
+                pb = pixelBoundsFromCropWindow(cfg.full_resolution, cw);
+            } else {
+                pb = full_b;
+            }
+        }
+        pb = Bounds2i.intersect(pb, full_b);
+        if (pb.pmax.x <= pb.pmin.x or pb.pmax.y <= pb.pmin.y) {
+            return FilmError.InvalidFilmConfig;
+        }
+
+        const width = pb.pmax.x - pb.pmin.x;
+        const height = pb.pmax.y - pb.pmin.y;
+        const diag_mm: Float = if (cfg.diagonal_mm > 0.0) cfg.diagonal_mm else 35.0;
+
+        var filt = if (filter_opt) |flt|
+            try flt.clone(allocator)
+        else
+            try Filter.initGaussian(allocator, Vec2.init(1.5, 1.5), 0.5);
+        errdefer filt.deinit(allocator);
+
+        var fi = filt.getIntegral();
+        if (fi == 0.0) fi = 1.0;
+
+        const cs = spec.getColorSpace(cfg.colorspace_id);
+        const iso: Float = if (cfg.iso > 0.0) cfg.iso else 100.0;
+        const exp_t: Float = if (cfg.exposure_time > 0.0) cfg.exposure_time else 1.0;
+        const sc: Float = if (cfg.scale > 0.0) cfg.scale else 1.0;
+        const imaging_ratio = exp_t * (iso / 100.0) * sc;
+        const sname: []const u8 = if (cfg.sensor_name) |sn| (if (sn.len > 0) sn else "cie1931") else "cie1931";
+
+        const sensor = PixelSensor.init(sname, cs, cfg.whitebalance, imaging_ratio) orelse
+            return FilmError.InvalidSensor;
+
+        var film = Film{
+            .kind = cfg.kind,
+            .full_resolution = cfg.full_resolution,
+            .pixel_bounds = pb,
+            .diagonal_m = diag_mm * 0.001,
+            .filter = filt,
+            .filter_integral = fi,
+            .sensor = sensor,
+            .colorspace = cs,
+            .output_rgb_from_sensor_rgb = Mat3.mul(cs.rgb_from_xyz, sensor.xyz_from_sensor_rgb),
+            .max_component_value = if (cfg.max_component_value > 0.0) cfg.max_component_value else types.inf,
+            .write_fp16 = cfg.write_fp16,
+            .render_time_sec = 0.0,
+            .spp = 0,
+            .width = width,
+            .height = height,
+        };
+
+        const npix: usize = @intCast(@as(i64, width) * @as(i64, height));
+        switch (cfg.kind) {
+            .rgb => {
+                const buf = try allocator.alloc(RGBPixel, npix);
+                @memset(buf, .{});
+                mem.adviseHugePages(buf);
+                film.rgb_pixels = buf;
+            },
+            .gbuffer => {
+                film.output_from_render = cfg.output_from_render;
+                film.apply_inverse = cfg.apply_inverse;
+                const buf = try allocator.alloc(GBufferPixel, npix);
+                @memset(buf, .{});
+                mem.adviseHugePages(buf);
+                film.gbuf_pixels = buf;
+            },
+            .spectral => {
+                film.lambda_min = cfg.lambda_min;
+                film.lambda_max = cfg.lambda_max;
+                film.n_buckets = cfg.n_buckets;
+                if (!(film.lambda_min >= spec.lambda_min and film.lambda_max <= spec.lambda_max and
+                    film.lambda_min < film.lambda_max) or film.n_buckets <= 0 or
+                    @as(Float, @floatFromInt(film.n_buckets)) > (film.lambda_max - film.lambda_min) * 1000.0 or
+                    npix > std.math.maxInt(usize) / @sizeOf(std.atomic.Value(u64)) / @as(usize, @intCast(film.n_buckets)))
+                {
+                    return FilmError.InvalidFilmConfig;
+                }
+                const nb = npix * @as(usize, @intCast(film.n_buckets));
+                const sp = try allocator.alloc(SpectralPixel, npix);
+                errdefer allocator.free(sp);
+                const bs = try allocator.alloc(std.atomic.Value(u64), nb);
+                errdefer allocator.free(bs);
+                const bw = try allocator.alloc(std.atomic.Value(u64), nb);
+                errdefer allocator.free(bw);
+                const bsp = try allocator.alloc(std.atomic.Value(u64), nb);
+                errdefer allocator.free(bsp);
+
+                @memset(sp, .{});
+                for (bs) |*a| a.* = .init(0);
+                for (bw) |*a| a.* = .init(0);
+                for (bsp) |*a| a.* = .init(0);
+                mem.adviseHugePages(sp);
+                mem.adviseHugePages(bs);
+                mem.adviseHugePages(bw);
+                mem.adviseHugePages(bsp);
+
+                film.spec_pixels = sp;
+                film.bucket_sums = bs;
+                film.bucket_weights = bw;
+                film.bucket_splats = bsp;
+            },
+        }
+        return film;
+    }
+
+    pub fn deinit(self: *Film, allocator: std.mem.Allocator) void {
+        self.filter.deinit(allocator);
+        if (self.rgb_pixels.len > 0) allocator.free(self.rgb_pixels);
+        if (self.gbuf_pixels.len > 0) allocator.free(self.gbuf_pixels);
+        if (self.spec_pixels.len > 0) allocator.free(self.spec_pixels);
+        if (self.bucket_sums.len > 0) allocator.free(self.bucket_sums);
+        if (self.bucket_weights.len > 0) allocator.free(self.bucket_weights);
+        if (self.bucket_splats.len > 0) allocator.free(self.bucket_splats);
+        self.rgb_pixels = &.{};
+        self.gbuf_pixels = &.{};
+        self.spec_pixels = &.{};
+        self.bucket_sums = &.{};
+        self.bucket_weights = &.{};
+        self.bucket_splats = &.{};
+        self.width = 0;
+        self.height = 0;
+    }
+
+    pub fn reset(self: *Film) void {
+        if (self.rgb_pixels.len > 0) @memset(self.rgb_pixels, .{});
+        if (self.gbuf_pixels.len > 0) @memset(self.gbuf_pixels, .{});
+        if (self.spec_pixels.len > 0) {
+            @memset(self.spec_pixels, .{});
+            for (self.bucket_sums) |*a| a.* = .init(0);
+            for (self.bucket_weights) |*a| a.* = .init(0);
+            for (self.bucket_splats) |*a| a.* = .init(0);
+        }
+    }
+
+    pub inline fn sampleBounds(self: *const Film) Bounds2 {
+        const r = self.filter.radius;
+        return .{
+            .pmin = Vec2.init(
+                @as(Float, @floatFromInt(self.pixel_bounds.pmin.x)) - r.x + 0.5,
+                @as(Float, @floatFromInt(self.pixel_bounds.pmin.y)) - r.y + 0.5,
+            ),
+            .pmax = Vec2.init(
+                @as(Float, @floatFromInt(self.pixel_bounds.pmax.x)) + r.x - 0.5,
+                @as(Float, @floatFromInt(self.pixel_bounds.pmax.y)) + r.y - 0.5,
+            ),
+        };
+    }
+
+    pub inline fn sampleWavelengths(self: *const Film, u: Float) SampledWavelengths {
+        if (self.kind == .spectral) {
+            return spec.sampleUniformWavelengths(u, self.lambda_min, self.lambda_max);
+        }
+        return spec.sampleVisibleWavelengths(u);
+    }
+
+    pub inline fn spectralLambdaToBucket(self: *const Film, lambda: Float) i32 {
+        const b = @as(Float, @floatFromInt(self.n_buckets)) * (lambda - self.lambda_min) /
+            (self.lambda_max - self.lambda_min);
+        if (!(b > 0.0)) return 0;
+        const max_b: Float = @floatFromInt(self.n_buckets - 1);
+        if (b >= max_b) return self.n_buckets - 1;
+        return @intFromFloat(b);
+    }
+
+    /// Thread-safe direct sensor-RGB sample accumulation.
+    pub fn addSampleRgb(self: *Film, p_film: Point2i, sensor_rgb_in: Vec3, weight: Float) void {
+        if (p_film.x < self.pixel_bounds.pmin.x or p_film.x >= self.pixel_bounds.pmax.x or
+            p_film.y < self.pixel_bounds.pmin.y or p_film.y >= self.pixel_bounds.pmax.y)
+            return;
+
+        var rgb = sensor_rgb_in;
+        if (!m.cfIsfinite(rgb.x) or !m.cfIsfinite(rgb.y) or !m.cfIsfinite(rgb.z)) return;
+
+        const max_c = types.fmax(rgb.x, types.fmax(rgb.y, rgb.z));
+        if (max_c > self.max_component_value and max_c > 0.0) {
+            rgb = rgb.scale(self.max_component_value / max_c);
+        }
+
+        const idx: usize = @as(usize, @intCast(p_film.y - self.pixel_bounds.pmin.y)) * @as(usize, @intCast(self.width)) +
+            @as(usize, @intCast(p_film.x - self.pixel_bounds.pmin.x));
+
+        switch (self.kind) {
+            .rgb => {
+                const px = &self.rgb_pixels[idx];
+                atomicAddF64(&px.rgb_sum[0], @floatCast(weight * rgb.x));
+                atomicAddF64(&px.rgb_sum[1], @floatCast(weight * rgb.y));
+                atomicAddF64(&px.rgb_sum[2], @floatCast(weight * rgb.z));
+                atomicAddF64(&px.weight_sum, @floatCast(weight));
+            },
+            .gbuffer => {
+                const px = &self.gbuf_pixels[idx];
+                px.lock.lock();
+                defer px.lock.unlock();
+                px.rgb_sum[0] += @as(f64, @floatCast(weight * rgb.x));
+                px.rgb_sum[1] += @as(f64, @floatCast(weight * rgb.y));
+                px.rgb_sum[2] += @as(f64, @floatCast(weight * rgb.z));
+                px.weight_sum += @as(f64, @floatCast(weight));
+            },
+            .spectral => {
+                const px = &self.spec_pixels[idx];
+                atomicAddF64(&px.rgb_sum[0], @floatCast(weight * rgb.x));
+                atomicAddF64(&px.rgb_sum[1], @floatCast(weight * rgb.y));
+                atomicAddF64(&px.rgb_sum[2], @floatCast(weight * rgb.z));
+                atomicAddF64(&px.rgb_weight_sum, @floatCast(weight));
+            },
+        }
+    }
+
+    /// Atomically flush a FilmTile's accumulated RGB sums and weights into the Film.
+    pub fn mergeTile(self: *Film, tile: *const FilmTile) void {
+        if (tile.pixels.len == 0) return;
+        const overlap = Bounds2i.intersect(tile.bounds, self.pixel_bounds);
+        if (overlap.pmax.x <= overlap.pmin.x or overlap.pmax.y <= overlap.pmin.y) return;
+
+        var py = overlap.pmin.y;
+        while (py < overlap.pmax.y) : (py += 1) {
+            var px_coord = overlap.pmin.x;
+            while (px_coord < overlap.pmax.x) : (px_coord += 1) {
+                const tidx: usize = @as(usize, @intCast(py - tile.bounds.pmin.y)) * @as(usize, @intCast(tile.width)) +
+                    @as(usize, @intCast(px_coord - tile.bounds.pmin.x));
+                const tp = tile.pixels[tidx];
+                if (tp.weight_sum == 0.0 and tp.rgb_sum[0] == 0.0 and tp.rgb_sum[1] == 0.0 and tp.rgb_sum[2] == 0.0) {
+                    continue;
+                }
+                const fidx: usize = @as(usize, @intCast(py - self.pixel_bounds.pmin.y)) * @as(usize, @intCast(self.width)) +
+                    @as(usize, @intCast(px_coord - self.pixel_bounds.pmin.x));
+                switch (self.kind) {
+                    .rgb => {
+                        const dst = &self.rgb_pixels[fidx];
+                        atomicAddF64(&dst.rgb_sum[0], tp.rgb_sum[0]);
+                        atomicAddF64(&dst.rgb_sum[1], tp.rgb_sum[1]);
+                        atomicAddF64(&dst.rgb_sum[2], tp.rgb_sum[2]);
+                        atomicAddF64(&dst.weight_sum, tp.weight_sum);
+                    },
+                    .gbuffer => {
+                        const dst = &self.gbuf_pixels[fidx];
+                        dst.lock.lock();
+                        defer dst.lock.unlock();
+                        dst.rgb_sum[0] += tp.rgb_sum[0];
+                        dst.rgb_sum[1] += tp.rgb_sum[1];
+                        dst.rgb_sum[2] += tp.rgb_sum[2];
+                        dst.weight_sum += tp.weight_sum;
+                    },
+                    .spectral => {
+                        const dst = &self.spec_pixels[fidx];
+                        atomicAddF64(&dst.rgb_sum[0], tp.rgb_sum[0]);
+                        atomicAddF64(&dst.rgb_sum[1], tp.rgb_sum[1]);
+                        atomicAddF64(&dst.rgb_sum[2], tp.rgb_sum[2]);
+                        atomicAddF64(&dst.rgb_weight_sum, tp.weight_sum);
+                    },
+                }
+            }
+        }
+    }
+
+    /// Thread-safe spectral sample accumulation (RGB / GBuffer / Spectral).
+    pub fn addSample(
+        self: *Film,
+        p_film: Point2i,
+        L_in: SampledSpectrum,
+        swl: *const SampledWavelengths,
+        vs_opt: ?*const VisibleSurface,
+        weight: Float,
+    ) void {
+        if (p_film.x < self.pixel_bounds.pmin.x or p_film.x >= self.pixel_bounds.pmax.x or
+            p_film.y < self.pixel_bounds.pmin.y or p_film.y >= self.pixel_bounds.pmax.y)
+            return;
+
+        var rgb = self.sensor.toSensorRgb(L_in, swl);
+        if (!m.cfIsfinite(rgb.x) or !m.cfIsfinite(rgb.y) or !m.cfIsfinite(rgb.z)) return;
+
+        const max_c = types.fmax(rgb.x, types.fmax(rgb.y, rgb.z));
+        if (max_c > self.max_component_value and max_c > 0.0) {
+            rgb = rgb.scale(self.max_component_value / max_c);
+        }
+
+        const idx: usize = @as(usize, @intCast(p_film.y - self.pixel_bounds.pmin.y)) * @as(usize, @intCast(self.width)) +
+            @as(usize, @intCast(p_film.x - self.pixel_bounds.pmin.x));
+
+        switch (self.kind) {
+            .rgb => {
+                const px = &self.rgb_pixels[idx];
+                atomicAddF64(&px.rgb_sum[0], @floatCast(weight * rgb.x));
+                atomicAddF64(&px.rgb_sum[1], @floatCast(weight * rgb.y));
+                atomicAddF64(&px.rgb_sum[2], @floatCast(weight * rgb.z));
+                atomicAddF64(&px.weight_sum, @floatCast(weight));
+            },
+            .gbuffer => {
+                const px = &self.gbuf_pixels[idx];
+                px.lock.lock();
+                defer px.lock.unlock();
+                if (vs_opt) |vs| {
+                    if (vs.set) {
+                        px.gbuffer_weight_sum += @as(f64, @floatCast(weight));
+                        px.variance[0].add(rgb.x);
+                        px.variance[1].add(rgb.y);
+                        px.variance[2].add(rgb.z);
+
+                        const gp = if (self.apply_inverse)
+                            self.output_from_render.applyInvPoint(vs.p, vs.time)
+                        else
+                            self.output_from_render.applyPoint(vs.p, vs.time);
+                        const gn = if (self.apply_inverse)
+                            self.output_from_render.applyInvNormal(vs.n, vs.time)
+                        else
+                            self.output_from_render.applyNormal(vs.n, vs.time);
+                        const gns = if (self.apply_inverse)
+                            self.output_from_render.applyInvNormal(vs.ns, vs.time)
+                        else
+                            self.output_from_render.applyNormal(vs.ns, vs.time);
+                        const gdpdx = if (self.apply_inverse)
+                            self.output_from_render.applyInvVec(vs.dpdx, vs.time)
+                        else
+                            self.output_from_render.applyVec(vs.dpdx, vs.time);
+                        const gdpdy = if (self.apply_inverse)
+                            self.output_from_render.applyInvVec(vs.dpdy, vs.time)
+                        else
+                            self.output_from_render.applyVec(vs.dpdy, vs.time);
+
+                        px.p_sum = px.p_sum.add(gp.scale(weight));
+                        px.n_sum = px.n_sum.add(gn.scale(weight));
+                        px.ns_sum = px.ns_sum.add(gns.scale(weight));
+                        px.dzdx_sum += weight * gdpdx.z;
+                        px.dzdy_sum += weight * gdpdy.z;
+                        px.uv_sum = px.uv_sum.add(vs.uv.scale(weight));
+
+                        const ill = spec.illuminantSample(self.colorspace, swl);
+                        const alb_xyz = spec.swlToXyz(vs.albedo * ill, swl);
+                        const alb_rgb = self.colorspace.rgb_from_xyz.mulVec(alb_xyz);
+                        px.albedo_sum[0] += @as(f64, @floatCast(weight * alb_rgb.x));
+                        px.albedo_sum[1] += @as(f64, @floatCast(weight * alb_rgb.y));
+                        px.albedo_sum[2] += @as(f64, @floatCast(weight * alb_rgb.z));
+                    }
+                }
+                px.rgb_sum[0] += @as(f64, @floatCast(weight * rgb.x));
+                px.rgb_sum[1] += @as(f64, @floatCast(weight * rgb.y));
+                px.rgb_sum[2] += @as(f64, @floatCast(weight * rgb.z));
+                px.weight_sum += @as(f64, @floatCast(weight));
+            },
+            .spectral => {
+                const px = &self.spec_pixels[idx];
+                atomicAddF64(&px.rgb_sum[0], @floatCast(weight * rgb.x));
+                atomicAddF64(&px.rgb_sum[1], @floatCast(weight * rgb.y));
+                atomicAddF64(&px.rgb_sum[2], @floatCast(weight * rgb.z));
+                atomicAddF64(&px.rgb_weight_sum, @floatCast(weight));
+
+                var L = L_in;
+                const terminated = swl.secondary_terminated;
+                const lm = if (terminated) L[0] else spec.specMaxComp(L);
+                if (lm > self.max_component_value and lm > 0.0) {
+                    L *= spec.specSplat(self.max_component_value / lm);
+                }
+                L *= spec.specSplat(weight * spec.cie_y_integral);
+
+                const base = idx * @as(usize, @intCast(self.n_buckets));
+                if (terminated) {
+                    const b: usize = @intCast(self.spectralLambdaToBucket(swl.lambda[0]));
+                    atomicAddF64(&self.bucket_sums[base + b], 4.0 * @as(f64, @floatCast(L[0])));
+                    atomicAddF64(&self.bucket_weights[base + b], 4.0 * @as(f64, @floatCast(weight)));
+                } else {
+                    inline for (0..4) |lane| {
+                        const b: usize = @intCast(self.spectralLambdaToBucket(swl.lambda[lane]));
+                        atomicAddF64(&self.bucket_sums[base + b], @floatCast(L[lane]));
+                        atomicAddF64(&self.bucket_weights[base + b], @floatCast(weight));
+                    }
+                }
+            },
+        }
+    }
+
+    /// Filter-convolved thread-safe splat accumulation over ceil(p - 0.5 - r) .. floor(p - 0.5 + r).
+    pub fn addSplat(
+        self: *Film,
+        p_film: Vec2,
+        L_in: SampledSpectrum,
+        swl: *const SampledWavelengths,
+    ) void {
+        if (spec.specHasNan(L_in)) return;
+
+        var rgb = self.sensor.toSensorRgb(L_in, swl);
+        if (!m.cfIsfinite(rgb.x) or !m.cfIsfinite(rgb.y) or !m.cfIsfinite(rgb.z)) return;
+
+        const max_c = types.fmax(rgb.x, types.fmax(rgb.y, rgb.z));
+        if (max_c > self.max_component_value and max_c > 0.0) {
+            rgb = rgb.scale(self.max_component_value / max_c);
+        }
+
+        const r = self.filter.radius;
+        const x0_f = m.cfCeil(p_film.x - 0.5 - r.x);
+        const y0_f = m.cfCeil(p_film.y - 0.5 - r.y);
+        const x1_f = m.cfFloor(p_film.x - 0.5 + r.x);
+        const y1_f = m.cfFloor(p_film.y - 0.5 + r.y);
+        if (!m.cfIsfinite(x0_f) or !m.cfIsfinite(y0_f) or !m.cfIsfinite(x1_f) or !m.cfIsfinite(y1_f)) return;
+
+        const min_x_f: Float = @floatFromInt(self.pixel_bounds.pmin.x);
+        const min_y_f: Float = @floatFromInt(self.pixel_bounds.pmin.y);
+        const max_x_f: Float = @floatFromInt(self.pixel_bounds.pmax.x - 1);
+        const max_y_f: Float = @floatFromInt(self.pixel_bounds.pmax.y - 1);
+        if (x1_f < min_x_f or y1_f < min_y_f or x0_f > max_x_f or y0_f > max_y_f) return;
+
+        const x0: i32 = @intFromFloat(types.fmax(x0_f, min_x_f));
+        const y0: i32 = @intFromFloat(types.fmax(y0_f, min_y_f));
+        const x1: i32 = @intFromFloat(types.fmin(x1_f, max_x_f));
+        const y1: i32 = @intFromFloat(types.fmin(y1_f, max_y_f));
+        if (x0 > x1 or y0 > y1) return;
+
+        var L_spec = spec.specZero();
+        if (self.kind == .spectral) {
+            var L = L_in;
+            const lm = spec.specMaxComp(L);
+            if (lm > self.max_component_value and lm > 0.0) {
+                L *= spec.specSplat(self.max_component_value / lm);
+            }
+            L_spec = spec.specSafeDiv(L, swl.pdf) * spec.specSplat(0.25);
+        }
+
+        var py = y0;
+        while (py <= y1) : (py += 1) {
+            var px = x0;
+            while (px <= x1) : (px += 1) {
+                const offset = Vec2.init(
+                    p_film.x - (@as(Float, @floatFromInt(px)) + 0.5),
+                    p_film.y - (@as(Float, @floatFromInt(py)) + 0.5),
+                );
+                const wt = self.filter.eval(offset);
+                if (wt == 0.0) continue;
+
+                const idx: usize = @as(usize, @intCast(py - self.pixel_bounds.pmin.y)) * @as(usize, @intCast(self.width)) +
+                    @as(usize, @intCast(px - self.pixel_bounds.pmin.x));
+
+                const splat: *[3]std.atomic.Value(u64) = switch (self.kind) {
+                    .rgb => &self.rgb_pixels[idx].splat_rgb,
+                    .gbuffer => &self.gbuf_pixels[idx].splat_rgb,
+                    .spectral => &self.spec_pixels[idx].splat_rgb,
+                };
+                // Like RGBFilm::AddSplat, widen the filtered contribution before summing.
+                atomicAddF64(&splat[0], @floatCast(wt * rgb.x));
+                atomicAddF64(&splat[1], @floatCast(wt * rgb.y));
+                atomicAddF64(&splat[2], @floatCast(wt * rgb.z));
+
+                if (self.kind == .spectral) {
+                    const base = idx * @as(usize, @intCast(self.n_buckets));
+                    inline for (0..4) |lane| {
+                        if (L_spec[lane] != 0.0) {
+                            const b: usize = @intCast(self.spectralLambdaToBucket(swl.lambda[lane]));
+                            atomicAddF64(&self.bucket_splats[base + b], @floatCast(wt * L_spec[lane]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn getPixelRgb(self: *const Film, p: Point2i, splat_scale: Float) Vec3 {
+        if (p.x < self.pixel_bounds.pmin.x or p.x >= self.pixel_bounds.pmax.x or
+            p.y < self.pixel_bounds.pmin.y or p.y >= self.pixel_bounds.pmax.y)
+            return Vec3.zero();
+
+        const idx: usize = @as(usize, @intCast(p.y - self.pixel_bounds.pmin.y)) * @as(usize, @intCast(self.width)) +
+            @as(usize, @intCast(p.x - self.pixel_bounds.pmin.x));
+
+        var r: f64 = 0.0;
+        var g: f64 = 0.0;
+        var b: f64 = 0.0;
+        var wsum: f64 = 0.0;
+        var splat: *const [3]std.atomic.Value(u64) = undefined;
+
+        switch (self.kind) {
+            .rgb => {
+                const px = &self.rgb_pixels[idx];
+                r = types.u64ToF64(px.rgb_sum[0].load(.monotonic));
+                g = types.u64ToF64(px.rgb_sum[1].load(.monotonic));
+                b = types.u64ToF64(px.rgb_sum[2].load(.monotonic));
+                wsum = types.u64ToF64(px.weight_sum.load(.monotonic));
+                splat = &px.splat_rgb;
+            },
+            .gbuffer => {
+                const px = &self.gbuf_pixels[idx];
+                r = px.rgb_sum[0];
+                g = px.rgb_sum[1];
+                b = px.rgb_sum[2];
+                wsum = px.weight_sum;
+                splat = &px.splat_rgb;
+            },
+            .spectral => {
+                const px = &self.spec_pixels[idx];
+                r = types.u64ToF64(px.rgb_sum[0].load(.monotonic));
+                g = types.u64ToF64(px.rgb_sum[1].load(.monotonic));
+                b = types.u64ToF64(px.rgb_sum[2].load(.monotonic));
+                wsum = types.u64ToF64(px.rgb_weight_sum.load(.monotonic));
+                splat = &px.splat_rgb;
+            },
+        }
+
+        var rgb = Vec3.init(@floatCast(r), @floatCast(g), @floatCast(b));
+        // v4 normalizes the camera RGB as Float, then adds the scaled double splat in f64.
+        const weight: Float = @floatCast(wsum);
+        if (weight != 0.0) {
+            rgb.x /= weight;
+            rgb.y /= weight;
+            rgb.z /= weight;
+        }
+
+        const sr = types.u64ToF64(splat[0].load(.monotonic));
+        const sg = types.u64ToF64(splat[1].load(.monotonic));
+        const sb = types.u64ToF64(splat[2].load(.monotonic));
+        const ss: f64 = @floatCast(splat_scale);
+        const fi: f64 = @floatCast(self.filter_integral);
+        rgb.x = @floatCast(@as(f64, @floatCast(rgb.x)) + ss * sr / fi);
+        rgb.y = @floatCast(@as(f64, @floatCast(rgb.y)) + ss * sg / fi);
+        rgb.z = @floatCast(@as(f64, @floatCast(rgb.z)) + ss * sb / fi);
+
+        return self.output_rgb_from_sensor_rgb.mulVec(rgb);
+    }
+
+    pub inline fn toOutputRgb(self: *const Film, L: SampledSpectrum, swl: *const SampledWavelengths) Vec3 {
+        const srgb = self.sensor.toSensorRgb(L, swl);
+        return self.output_rgb_from_sensor_rgb.mulVec(srgb);
+    }
+
+    /// Reconstruct an interleaved f32 RGB `codec.Image` (usable for `--display-server` / `tev` live updates).
+    pub fn toImage(self: *const Film, allocator: std.mem.Allocator, splat_scale: Float, clamp_half: bool) !codec.Image {
+        if (self.width <= 0 or self.height <= 0) return FilmError.EmptyImage;
+        const w: usize = @intCast(self.width);
+        const h: usize = @intCast(self.height);
+        const npix = w * h;
+        const pixels = try allocator.alloc(f32, npix * 3);
+        errdefer allocator.free(pixels);
+
+        for (0..h) |y| {
+            for (0..w) |x| {
+                const p = Point2i.init(
+                    self.pixel_bounds.pmin.x + @as(i32, @intCast(x)),
+                    self.pixel_bounds.pmin.y + @as(i32, @intCast(y)),
+                );
+                const rgb = self.getPixelRgb(p, splat_scale);
+                const off = (y * w + x) * 3;
+                pixels[off + 0] = @floatCast(clampFp16IfNeeded(rgb.x, clamp_half));
+                pixels[off + 1] = @floatCast(clampFp16IfNeeded(rgb.y, clamp_half));
+                pixels[off + 2] = @floatCast(clampFp16IfNeeded(rgb.z, clamp_half));
+            }
+        }
+
+        return .{
+            .width = self.width,
+            .height = self.height,
+            .n_channels = 3,
+            .fmt = if (clamp_half) .half else .float,
+            .colorspace = @fromBackingInt(@intCast(@backingInt(self.colorspace.id))),
+            .has_alpha = false,
+            .alpha_linear = false,
+            .pixels_f32 = pixels,
+            .pixels_u8 = null,
+            .data_x0 = self.pixel_bounds.pmin.x,
+            .data_y0 = self.pixel_bounds.pmin.y,
+            .data_x1 = self.pixel_bounds.pmax.x,
+            .data_y1 = self.pixel_bounds.pmax.y,
+            .full_w = self.full_resolution.x,
+            .full_h = self.full_resolution.y,
+            .render_time_sec = @floatCast(self.render_time_sec),
+            .spp = self.spp,
+        };
+    }
+
+    /// Encode GBuffer (25 channels) or Spectral (3 + n_buckets channels) OpenEXR into an owned byte slice.
+    pub fn writeMultichannelExrMem(self: *const Film, allocator: std.mem.Allocator, splat_scale: Float) ![]u8 {
+        if (self.width <= 0 or self.height <= 0) return FilmError.EmptyImage;
+        const w: usize = @intCast(self.width);
+        const h: usize = @intCast(self.height);
+        const npix = w * h;
+
+        if (self.kind == .gbuffer) {
+            const gbuf_names = [25][]const u8{
+                "R",                  "G",                  "B",
+                "Albedo.R",           "Albedo.G",           "Albedo.B",
+                "P.X",                "P.Y",                "P.Z",
+                "dzdx",               "dzdy",               "N.X",
+                "N.Y",                "N.Z",                "Ns.X",
+                "Ns.Y",               "Ns.Z",               "u",
+                "v",                  "Variance.R",         "Variance.G",
+                "Variance.B",         "RelativeVariance.R", "RelativeVariance.G",
+                "RelativeVariance.B",
+            };
+            const slab = try allocator.alloc(Float, 25 * npix);
+            defer allocator.free(slab);
+            var planes: [25][]const Float = undefined;
+            for (0..25) |c| planes[c] = slab[c * npix .. (c + 1) * npix];
+
+            for (0..h) |y| {
+                for (0..w) |x| {
+                    const idx = y * w + x;
+                    const p = Point2i.init(
+                        self.pixel_bounds.pmin.x + @as(i32, @intCast(x)),
+                        self.pixel_bounds.pmin.y + @as(i32, @intCast(y)),
+                    );
+                    const rgb = self.getPixelRgb(p, splat_scale);
+                    const px = &self.gbuf_pixels[idx];
+
+                    // v4 casts sums to Float before division. Albedo includes the
+                    // background weight; position and derivatives do not.
+                    var wsum: Float = @floatCast(px.weight_sum);
+                    var gwsum: Float = @floatCast(px.gbuffer_weight_sum);
+                    if (wsum == 0.0) wsum = 1.0;
+                    if (gwsum == 0.0) gwsum = 1.0;
+                    const pt = Vec3.init(px.p_sum.x / gwsum, px.p_sum.y / gwsum, px.p_sum.z / gwsum);
+                    const uv = Vec2.init(px.uv_sum.x / gwsum, px.uv_sum.y / gwsum);
+                    const n = if (px.n_sum.lenSq() > 0.0) px.n_sum.norm() else Vec3.zero();
+                    const ns = if (px.ns_sum.lenSq() > 0.0) px.ns_sum.norm() else Vec3.zero();
+
+                    const vals = [25]Float{
+                        clampFp16IfNeeded(rgb.x, self.write_fp16),
+                        clampFp16IfNeeded(rgb.y, self.write_fp16),
+                        clampFp16IfNeeded(rgb.z, self.write_fp16),
+                        @as(Float, @floatCast(px.albedo_sum[0])) / wsum,
+                        @as(Float, @floatCast(px.albedo_sum[1])) / wsum,
+                        @as(Float, @floatCast(px.albedo_sum[2])) / wsum,
+                        pt.x,
+                        pt.y,
+                        pt.z,
+                        m.cfFabs(px.dzdx_sum / gwsum),
+                        m.cfFabs(px.dzdy_sum / gwsum),
+                        n.x,
+                        n.y,
+                        n.z,
+                        ns.x,
+                        ns.y,
+                        ns.z,
+                        uv.x,
+                        uv.y,
+                        px.variance[0].variance(),
+                        px.variance[1].variance(),
+                        px.variance[2].variance(),
+                        px.variance[0].relativeVariance(),
+                        px.variance[1].relativeVariance(),
+                        px.variance[2].relativeVariance(),
+                    };
+                    for (0..25) |c| slab[c * npix + idx] = vals[c];
+                }
+            }
+            return encodeMultichannelExr(
+                allocator,
+                self.width,
+                self.height,
+                self.pixel_bounds,
+                self.full_resolution,
+                self.colorspace.id,
+                self.write_fp16,
+                self.render_time_sec,
+                self.spp,
+                false,
+                &gbuf_names,
+                &planes,
+            );
+        }
+
+        if (self.kind == .spectral) {
+            const nb: usize = @intCast(self.n_buckets);
+            const n_ch = 3 + nb;
+            const slab = try allocator.alloc(Float, n_ch * npix);
+            defer allocator.free(slab);
+            const names = try allocator.alloc([]const u8, n_ch);
+            defer allocator.free(names);
+            const name_buf = try allocator.alloc(u8, n_ch * 32);
+            defer allocator.free(name_buf);
+            const planes = try allocator.alloc([]const Float, n_ch);
+            defer allocator.free(planes);
+
+            names[0] = "R";
+            names[1] = "G";
+            names[2] = "B";
+            for (0..nb) |b| {
+                const dst = name_buf[(3 + b) * 32 .. (4 + b) * 32];
+                const lam = types.flerp(
+                    (@as(Float, @floatFromInt(b)) + 0.5) / @as(Float, @floatFromInt(nb)),
+                    self.lambda_min,
+                    self.lambda_max,
+                );
+                // Match v4 StringPrintf("%.3fnm", lam) and IEEE round-half-to-even,
+                // with OpenEXR spectral convention '.' -> ','.
+                const milli: u64 = if (lam > 0.0) @intFromFloat(m.rint(@as(f64, @floatCast(lam)) * 1000.0)) else 0;
+                const formatted = std.fmt.bufPrint(dst, "S0.{d},{d:0>3}nm", .{ milli / 1000, milli % 1000 }) catch
+                    return FilmError.InvalidFilmConfig;
+                if (b > 0 and std.mem.eql(u8, formatted, names[2 + b])) {
+                    return FilmError.DuplicateSpectralChannel;
+                }
+                names[3 + b] = formatted;
+            }
+            for (0..n_ch) |c| planes[c] = slab[c * npix .. (c + 1) * npix];
+
+            const denominator = (self.lambda_max - self.lambda_min) * self.filter_integral;
+            for (0..h) |y| {
+                for (0..w) |x| {
+                    const idx = y * w + x;
+                    const p = Point2i.init(
+                        self.pixel_bounds.pmin.x + @as(i32, @intCast(x)),
+                        self.pixel_bounds.pmin.y + @as(i32, @intCast(y)),
+                    );
+                    const rgb = self.getPixelRgb(p, splat_scale);
+                    slab[0 * npix + idx] = clampFp16IfNeeded(rgb.x, self.write_fp16);
+                    slab[1 * npix + idx] = clampFp16IfNeeded(rgb.y, self.write_fp16);
+                    slab[2 * npix + idx] = clampFp16IfNeeded(rgb.z, self.write_fp16);
+
+                    const base = idx * nb;
+                    for (0..nb) |b| {
+                        const bsum = types.u64ToF64(self.bucket_sums[base + b].load(.monotonic));
+                        const bw = types.u64ToF64(self.bucket_weights[base + b].load(.monotonic));
+                        const bs = types.u64ToF64(self.bucket_splats[base + b].load(.monotonic));
+                        var val: Float = @floatCast(
+                            @as(f64, @floatCast(splat_scale)) * bs * @as(f64, @floatCast(spec.cie_y_integral)) *
+                                @as(f64, @floatFromInt(nb)) / @as(f64, @floatCast(denominator)),
+                        );
+                        if (bw > 0.0) {
+                            val = @floatCast(@as(f64, @floatCast(val)) + bsum / bw);
+                        }
+                        slab[(3 + b) * npix + idx] = clampFp16IfNeeded(val, self.write_fp16);
+                    }
+                }
+            }
+            return encodeMultichannelExr(
+                allocator,
+                self.width,
+                self.height,
+                self.pixel_bounds,
+                self.full_resolution,
+                self.colorspace.id,
+                self.write_fp16,
+                self.render_time_sec,
+                self.spp,
+                true,
+                names,
+                planes,
+            );
+        }
+
+        // Standard RGB EXR
+        var img = try self.toImage(allocator, splat_scale, self.write_fp16);
+        defer img.deinit(allocator);
+        const cs = self.colorspace;
+        const xy = [8]f32{
+            @floatCast(cs.r.x), @floatCast(cs.r.y),
+            @floatCast(cs.g.x), @floatCast(cs.g.y),
+            @floatCast(cs.b.x), @floatCast(cs.b.y),
+            @floatCast(cs.w.x), @floatCast(cs.w.y),
+        };
+        return codec.img_exr.writeMemChromaticities(allocator, &img, self.write_fp16, &xy);
+    }
+
+    /// SPPM outputs the reconstructed FP32 RGB image, not the film's named channels.
+    pub fn writeFloatRgb(self: *const Film, allocator: std.mem.Allocator, path: []const u8, splat_scale: Float) !void {
+        if (self.width <= 0 or self.height <= 0 or path.len == 0) return FilmError.EmptyImage;
+        return self.writeRgbImage(allocator, path, splat_scale, false);
+    }
+
+    /// Write full film image (GBuffer 25-ch EXR, Spectral multi-ch EXR, or RGB EXR/PNG/PFM/QOI).
+    pub fn writeImage(self: *const Film, allocator: std.mem.Allocator, path: []const u8, splat_scale: Float) !void {
+        if (self.width <= 0 or self.height <= 0 or path.len == 0) return FilmError.EmptyImage;
+        if ((self.kind == .gbuffer or self.kind == .spectral) and fs.endsWithIgnoreCase(path, ".exr")) {
+            const bytes = try self.writeMultichannelExrMem(allocator, splat_scale);
+            defer allocator.free(bytes);
+            try fs.writeFile(path, bytes);
+            return;
+        }
+        return self.writeRgbImage(allocator, path, splat_scale, self.write_fp16);
+    }
+
+    fn writeRgbImage(self: *const Film, allocator: std.mem.Allocator, path: []const u8, splat_scale: Float, half: bool) !void {
+        const is_exr = fs.endsWithIgnoreCase(path, ".exr");
+        const clamp_half = is_exr and half;
+        var img = try self.toImage(allocator, splat_scale, clamp_half);
+        defer img.deinit(allocator);
+        img.fmt = if (half) .half else .float;
+
+        if (is_exr) {
+            const cs = self.colorspace;
+            const xy = [8]f32{
+                @floatCast(cs.r.x), @floatCast(cs.r.y),
+                @floatCast(cs.g.x), @floatCast(cs.g.y),
+                @floatCast(cs.b.x), @floatCast(cs.b.y),
+                @floatCast(cs.w.x), @floatCast(cs.w.y),
+            };
+            try codec.img_exr.writeFileChromaticities(allocator, path, &img, half, &xy);
+        } else if (fs.endsWithIgnoreCase(path, ".png")) {
+            try codec.img_png.writeFile(allocator, path, &img);
+        } else if (fs.endsWithIgnoreCase(path, ".pfm")) {
+            try codec.img_pfm.writePfm(allocator, path, &img);
+        } else if (fs.endsWithIgnoreCase(path, ".qoi")) {
+            try codec.img_pfm.writeQoi(allocator, path, &img);
+        } else {
+            try codec.writeImage(allocator, path, &img);
+        }
+    }
+};
+
+inline fn clampFp16IfNeeded(v: Float, fp16: bool) Float {
+    if (!fp16) return v;
+    return if (v > 65504.0) 65504.0 else v;
+}
+
+// ---------------- Lightweight OpenEXR 2.0 Multi-Channel ZIP Scanline Writer ----------------
+
+fn mcPushI32(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, v: i32) !void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(i32, &b, v, .little);
+    try buf.appendSlice(allocator, &b);
+}
+
+fn mcPushU32(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, v: u32) !void {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .little);
+    try buf.appendSlice(allocator, &b);
+}
+
+fn mcPushAttr(
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    attr_type: []const u8,
+    val: []const u8,
+) !void {
+    try buf.appendSlice(allocator, name);
+    try buf.append(allocator, 0);
+    try buf.appendSlice(allocator, attr_type);
+    try buf.append(allocator, 0);
+    try mcPushU32(buf, allocator, @intCast(val.len));
+    if (val.len > 0) try buf.appendSlice(allocator, val);
+}
+
+fn mcDeinterleavePredict(src: []const u8, dst: []u8) void {
+    const n = src.len;
+    const half = (n + 1) >> 1;
+    var even_idx: usize = 0;
+    var odd_idx: usize = half;
+    for (0..n) |idx| {
+        if ((idx & 1) == 0) {
+            dst[even_idx] = src[idx];
+            even_idx += 1;
+        } else {
+            dst[odd_idx] = src[idx];
+            odd_idx += 1;
+        }
+    }
+    var k: usize = n;
+    while (k > 1) : (k -= 1) {
+        const d: u32 = (@as(u32, dst[k - 1]) -% @as(u32, dst[k - 2])) +% 128;
+        dst[k - 1] = @truncate(d);
+    }
+}
+
+fn encodeMultichannelExr(
+    allocator: std.mem.Allocator,
+    w_i32: i32,
+    h_i32: i32,
+    pixel_bounds: Bounds2i,
+    full_res: Point2i,
+    cs_id: ColorSpaceId,
+    write_half: bool,
+    render_time_sec: Float,
+    spp: i32,
+    spectral: bool,
+    ch_names: []const []const u8,
+    planes: []const []const Float,
+) ![]u8 {
+    const n_ch = ch_names.len;
+    const w: usize = @intCast(w_i32);
+    const h: usize = @intCast(h_i32);
+
+    // OpenEXR requires channels sorted lexicographically by name.
+    const order = try allocator.alloc(usize, n_ch);
+    defer allocator.free(order);
+    for (0..n_ch) |idx| order[idx] = idx;
+    for (1..n_ch) |idx| {
+        const key = order[idx];
+        var j: usize = idx;
+        while (j > 0 and std.mem.order(u8, ch_names[order[j - 1]], ch_names[key]) == .gt) {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key;
+    }
+
+    const pt: i32 = if (write_half) 1 else 2; // HALF=1, FLOAT=2
+    const bps: usize = if (write_half) 2 else 4;
+
+    var ob: std.ArrayList(u8) = .empty;
+    errdefer ob.deinit(allocator);
+    try ob.ensureTotalCapacity(allocator, 4096);
+
+    try mcPushU32(&ob, allocator, 0x01312F76);
+    try mcPushU32(&ob, allocator, 2);
+
+    {
+        var chlist: std.ArrayList(u8) = .empty;
+        defer chlist.deinit(allocator);
+        for (0..n_ch) |c| {
+            try chlist.appendSlice(allocator, ch_names[order[c]]);
+            try chlist.append(allocator, 0);
+            try mcPushI32(&chlist, allocator, pt);
+            try chlist.appendSlice(allocator, &[_]u8{ 0, 0, 0, 0 });
+            try mcPushI32(&chlist, allocator, 1);
+            try mcPushI32(&chlist, allocator, 1);
+        }
+        try chlist.append(allocator, 0);
+        try mcPushAttr(&ob, allocator, "channels", "chlist", chlist.items);
+    }
+
+    const comp = [1]u8{3}; // ZIP
+    try mcPushAttr(&ob, allocator, "compression", "compression", &comp);
+
+    const dw = [4]i32{
+        pixel_bounds.pmin.x,
+        pixel_bounds.pmin.y,
+        pixel_bounds.pmax.x - 1,
+        pixel_bounds.pmax.y - 1,
+    };
+    const disp = [4]i32{ 0, 0, full_res.x - 1, full_res.y - 1 };
+    var dw_bytes: [16]u8 = undefined;
+    var disp_bytes: [16]u8 = undefined;
+    for (0..4) |k| {
+        std.mem.writeInt(i32, dw_bytes[k * 4 ..][0..4], dw[k], .little);
+        std.mem.writeInt(i32, disp_bytes[k * 4 ..][0..4], disp[k], .little);
+    }
+    try mcPushAttr(&ob, allocator, "dataWindow", "box2i", &dw_bytes);
+    try mcPushAttr(&ob, allocator, "displayWindow", "box2i", &disp_bytes);
+
+    const line_order = [1]u8{0};
+    try mcPushAttr(&ob, allocator, "lineOrder", "lineOrder", &line_order);
+
+    var f32_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &f32_b, types.f32ToU32(1.0), .little);
+    try mcPushAttr(&ob, allocator, "pixelAspectRatio", "float", &f32_b);
+
+    const swc_b = [8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    try mcPushAttr(&ob, allocator, "screenWindowCenter", "v2f", &swc_b);
+    try mcPushAttr(&ob, allocator, "screenWindowWidth", "float", &f32_b);
+
+    if (cs_id != .srgb) {
+        const cs = spec.getColorSpace(cs_id);
+        const chr = [8]f32{
+            @floatCast(cs.r.x), @floatCast(cs.r.y),
+            @floatCast(cs.g.x), @floatCast(cs.g.y),
+            @floatCast(cs.b.x), @floatCast(cs.b.y),
+            @floatCast(cs.w.x), @floatCast(cs.w.y),
+        };
+        var chr_b: [32]u8 = undefined;
+        for (0..8) |k| {
+            std.mem.writeInt(u32, chr_b[k * 4 ..][0..4], types.f32ToU32(chr[k]), .little);
+        }
+        try mcPushAttr(&ob, allocator, "chromaticities", "chromaticities", &chr_b);
+    }
+    if (render_time_sec > 0.0) {
+        std.mem.writeInt(u32, &f32_b, types.f32ToU32(@floatCast(render_time_sec)), .little);
+        try mcPushAttr(&ob, allocator, "renderTimeSeconds", "float", &f32_b);
+    }
+    if (spp > 0) {
+        var spp_b: [4]u8 = undefined;
+        std.mem.writeInt(i32, &spp_b, spp, .little);
+        try mcPushAttr(&ob, allocator, "samplesPerPixel", "int", &spp_b);
+    }
+    if (spectral) {
+        try mcPushAttr(&ob, allocator, "spectralLayoutVersion", "string", "1.0");
+        try mcPushAttr(&ob, allocator, "emissiveUnits", "string", "W.m^-2.sr^-1");
+    }
+    try ob.append(allocator, 0); // End header
+
+    const lpb: usize = 16;
+    const n_chunks = (h + lpb - 1) / lpb;
+    const tbl_off = ob.items.len;
+    try ob.appendNTimes(allocator, 0, n_chunks * 8);
+
+    const max_raw = lpb * w * n_ch * bps;
+    const raw_blk = try allocator.alloc(u8, max_raw);
+    defer allocator.free(raw_blk);
+    const tmp_blk = try allocator.alloc(u8, max_raw);
+    defer allocator.free(tmp_blk);
+
+    for (0..n_chunks) |ci| {
+        const y0 = ci * lpb;
+        const bh = @min(lpb, h - y0);
+        const raw_sz = bh * w * n_ch * bps;
+        var rpos: usize = 0;
+        for (0..bh) |ly| {
+            const y = y0 + ly;
+            for (0..n_ch) |c| {
+                const src = planes[order[c]][y * w .. (y + 1) * w];
+                if (write_half) {
+                    for (0..w) |x| {
+                        const hv = types.f32ToHalf(@floatCast(src[x]));
+                        std.mem.writeInt(u16, raw_blk[rpos..][0..2], hv, .little);
+                        rpos += 2;
+                    }
+                } else {
+                    for (0..w) |x| {
+                        const fv: f32 = @floatCast(src[x]);
+                        std.mem.writeInt(u32, raw_blk[rpos..][0..4], types.f32ToU32(fv), .little);
+                        rpos += 4;
+                    }
+                }
+            }
+        }
+
+        mcDeinterleavePredict(raw_blk[0..raw_sz], tmp_blk[0..raw_sz]);
+        const zbuf_opt: ?[]u8 = codec.deflate.zlibCompress(allocator, tmp_blk[0..raw_sz], 6) catch null;
+        defer if (zbuf_opt) |zb| allocator.free(zb);
+
+        const chunk_off: u64 = @intCast(ob.items.len);
+        std.mem.writeInt(u64, ob.items[tbl_off + ci * 8 ..][0..8], chunk_off, .little);
+        try mcPushI32(&ob, allocator, dw[1] + @as(i32, @intCast(y0)));
+        if (zbuf_opt) |zbuf| {
+            if (zbuf.len < raw_sz) {
+                try mcPushI32(&ob, allocator, @intCast(zbuf.len));
+                try ob.appendSlice(allocator, zbuf);
+                continue;
+            }
+        }
+        try mcPushI32(&ob, allocator, @intCast(raw_sz));
+        try ob.appendSlice(allocator, raw_blk[0..raw_sz]);
+    }
+
+    return ob.toOwnedSlice(allocator);
+}
+
+// ============================================================================
+// 4. Cameras (Perspective, Orthographic, Spherical, Realistic)
+// ============================================================================
+
+pub const CameraKind = enum(u8) {
+    perspective = 0,
+    orthographic = 1,
+    spherical = 2,
+    realistic = 3,
+};
+
+pub const SphericalMapping = enum(u8) {
+    equirectangular = 0,
+    equal_area = 1,
+};
+
+pub const CameraSample = struct {
+    p_film: Vec2 = .{},
+    p_lens: Vec2 = .{},
+    time: Float = 0.0,
+    filter_weight: Float = 1.0,
+};
+
+pub const CameraWiSample = struct {
+    Wi: SampledSpectrum = spec.specZero(),
+    wi: Vec3 = .{},
+    pdf: Float = 0.0,
+    p_raster: Vec2 = .{},
+    p_lens: Vec3 = .{},
+    n_lens: Vec3 = .{},
+    time: Float = 0.0,
+    medium_id: i32 = -1,
+};
+
+pub const CameraPdfWe = struct {
+    pdf_pos: Float = 0.0,
+    pdf_dir: Float = 0.0,
+};
+
+pub const DpDxy = struct {
+    dpdx: Vec3 = .{},
+    dpdy: Vec3 = .{},
+};
+
+pub const LensElement = struct {
+    curvature_radius: Float = 0.0, // meters (0 = aperture stop)
+    thickness: Float = 0.0, // meters
+    eta: Float = 0.0, // IOR on film-side of element (0 or 1 = air)
+    aperture_radius: Float = 0.0, // meters
+};
+
+const RealisticExitPupilSample = struct {
+    p_pupil: Vec3 = .{},
+    pdf: Float = 0.0,
+    valid: bool = false,
+};
+
+pub fn defaultScreenWindow(full_res: Point2i, frame_aspect_ratio: Float) Bounds2 {
+    const frame: Float = if (frame_aspect_ratio > 0.0)
+        frame_aspect_ratio
+    else
+        @as(Float, @floatFromInt(full_res.x)) / @as(Float, @floatFromInt(full_res.y));
+    if (frame > 1.0) {
+        return .{ .pmin = Vec2.init(-frame, -1.0), .pmax = Vec2.init(frame, 1.0) };
+    }
+    return .{ .pmin = Vec2.init(-1.0, -1.0 / frame), .pmax = Vec2.init(1.0, 1.0 / frame) };
+}
+
+/// Parse a RealisticCamera `.dat` lens file (ignoring `#` comments and whitespace).
+/// Returns an owned slice of `4 * n_elements` floats: (curvature_radius_mm, thickness_mm, eta, aperture_diam_mm).
+pub fn parseLensDat(allocator: std.mem.Allocator, data: []const u8) ![]Float {
+    var vals: std.ArrayList(Float) = .empty;
+    errdefer vals.deinit(allocator);
+
+    var pos: usize = 0;
+    while (pos < data.len) {
+        while (pos < data.len and isAsciiWs(data[pos])) pos += 1;
+        if (pos >= data.len) break;
+        if (data[pos] == '#') {
+            while (pos < data.len and data[pos] != '\n') pos += 1;
+            continue;
+        }
+        const tok_start = pos;
+        while (pos < data.len and !isAsciiWs(data[pos]) and data[pos] != '#') pos += 1;
+        const token = data[tok_start..pos];
+        if (std.fmt.parseFloat(Float, token)) |v| {
+            if (m.cfIsfinite(v)) {
+                try vals.append(allocator, v);
+            }
+        } else |_| {
+            // Skip unrecognized token (matching C parser tolerance)
+        }
+    }
+
+    if (vals.items.len == 0 or (vals.items.len % 4) != 0) {
+        return FilmError.InvalidLensData;
+    }
+    return vals.toOwnedSlice(allocator);
+}
+
+inline fn isAsciiWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+pub const Camera = struct {
+    kind: CameraKind = .perspective,
+    render_from_camera: AnimatedTransform = .{},
+    shutter_open: Float = 0.0,
+    shutter_close: Float = 1.0,
+    film: ?*const Film = null,
+    medium_id: i32 = -1,
+    min_pos_diff_x: Vec3 = .{},
+    min_pos_diff_y: Vec3 = .{},
+    min_dir_diff_x: Vec3 = .{},
+    min_dir_diff_y: Vec3 = .{},
+
+    // Projective (Perspective & Orthographic)
+    screen_from_camera: Transform = Transform.identity(),
+    camera_from_raster: Transform = Transform.identity(),
+    raster_from_screen: Transform = Transform.identity(),
+    screen_from_raster: Transform = Transform.identity(),
+    lens_radius: Float = 0.0,
+    focal_distance: Float = 0.0,
+    dx_camera: Vec3 = .{},
+    dy_camera: Vec3 = .{},
+    cos_total_width: Float = 0.0,
+    area_z1: Float = 0.0,
+
+    // Spherical
+    spherical_mapping: SphericalMapping = .equirectangular,
+
+    // Realistic
+    physical_extent: Bounds2 = Bounds2.empty(),
+    elements: []LensElement = &.{},
+    exit_pupil_bounds: []Bounds2 = &.{},
+    focal_length_approx: Float = 0.0,
+
+    fn initBase(
+        kind: CameraKind,
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open_in: Float,
+        shutter_close_in: Float,
+        medium_id: i32,
+    ) Camera {
+        var sopen = shutter_open_in;
+        var sclose = shutter_close_in;
+        if (sclose < sopen) {
+            const tmp = sopen;
+            sopen = sclose;
+            sclose = tmp;
+        }
+        return .{
+            .kind = kind,
+            .render_from_camera = if (render_from_camera) |rfc| rfc.* else AnimatedTransform.static(Transform.identity()),
+            .shutter_open = sopen,
+            .shutter_close = sclose,
+            .film = film,
+            .medium_id = medium_id,
+        };
+    }
+
+    fn initProjective(
+        self: *Camera,
+        screen_from_camera: Transform,
+        screen_window: Bounds2,
+        lens_radius: Float,
+        focal_distance: Float,
+    ) void {
+        const film = self.film.?;
+        self.screen_from_camera = screen_from_camera;
+        self.lens_radius = lens_radius;
+        self.focal_distance = focal_distance;
+
+        const ndc_from_screen = Transform.compose(
+            Transform.scale(
+                1.0 / (screen_window.pmax.x - screen_window.pmin.x),
+                1.0 / (screen_window.pmax.y - screen_window.pmin.y),
+                1.0,
+            ),
+            Transform.translate(Vec3.init(-screen_window.pmin.x, -screen_window.pmax.y, 0.0)),
+        );
+        const raster_from_ndc = Transform.scale(
+            @floatFromInt(film.full_resolution.x),
+            -@as(Float, @floatFromInt(film.full_resolution.y)),
+            1.0,
+        );
+        self.raster_from_screen = Transform.compose(raster_from_ndc, ndc_from_screen);
+        self.screen_from_raster = self.raster_from_screen.invert();
+        self.camera_from_raster = Transform.compose(screen_from_camera.invert(), self.screen_from_raster);
+    }
+
+    fn findMinDifferentials(self: *Camera) void {
+        const film = self.film orelse return;
+        self.min_pos_diff_x = Vec3.splat(types.inf);
+        self.min_pos_diff_y = Vec3.splat(types.inf);
+        self.min_dir_diff_x = Vec3.splat(types.inf);
+        self.min_dir_diff_y = Vec3.splat(types.inf);
+
+        var sample = CameraSample{
+            .p_film = Vec2.init(0.0, 0.0),
+            .p_lens = Vec2.init(0.5, 0.5),
+            .time = 0.5,
+            .filter_weight = 1.0,
+        };
+        var swl = spec.sampleVisibleWavelengths(0.5);
+
+        const n_samples: usize = 512;
+        const res_x: Float = @floatFromInt(film.full_resolution.x);
+        const res_y: Float = @floatFromInt(film.full_resolution.y);
+        for (0..n_samples) |idx| {
+            const t = @as(Float, @floatFromInt(idx)) / @as(Float, @floatFromInt(n_samples - 1));
+            sample.p_film.x = t * res_x;
+            sample.p_film.y = t * res_y;
+
+            var rd: RayDiff = .{};
+            if (self.generateRayDifferential(sample, &swl, &rd) <= 0.0 or !rd.has_diffs) continue;
+
+            const dox = self.render_from_camera.applyInvVec(rd.rx_o.sub(rd.ray.o), rd.ray.time);
+            if (dox.len() < self.min_pos_diff_x.len()) self.min_pos_diff_x = dox;
+
+            const doy = self.render_from_camera.applyInvVec(rd.ry_o.sub(rd.ray.o), rd.ray.time);
+            if (doy.len() < self.min_pos_diff_y.len()) self.min_pos_diff_y = doy;
+
+            const d = rd.ray.d.norm();
+            const dx = rd.rx_d.norm();
+            const dy = rd.ry_d.norm();
+            const f = Frame.fromZ(d);
+            const df = f.toLocal(d);
+            const dxf = f.toLocal(dx).norm();
+            const dyf = f.toLocal(dy).norm();
+            const diff_x = dxf.sub(df);
+            const diff_y = dyf.sub(df);
+            if (diff_x.len() < self.min_dir_diff_x.len()) self.min_dir_diff_x = diff_x;
+            if (diff_y.len() < self.min_dir_diff_y.len()) self.min_dir_diff_y = diff_y;
+        }
+
+        if (!m.cfIsfinite(self.min_pos_diff_x.x)) self.min_pos_diff_x = Vec3.zero();
+        if (!m.cfIsfinite(self.min_pos_diff_y.x)) self.min_pos_diff_y = Vec3.zero();
+        if (!m.cfIsfinite(self.min_dir_diff_x.x)) self.min_dir_diff_x = Vec3.zero();
+        if (!m.cfIsfinite(self.min_dir_diff_y.x)) self.min_dir_diff_y = Vec3.zero();
+    }
+
+    pub fn initPerspective(
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open: Float,
+        shutter_close: Float,
+        medium_id: i32,
+        fov_deg: Float,
+        screen_window: Bounds2,
+        lens_radius: Float,
+        focal_distance: Float,
+    ) Camera {
+        var cam = initBase(.perspective, render_from_camera, film, shutter_open, shutter_close, medium_id);
+        cam.initProjective(Transform.perspective(fov_deg, 1e-2, 1000.0), screen_window, lens_radius, focal_distance);
+
+        const p0 = cam.camera_from_raster.applyPoint(Vec3.zero());
+        cam.dx_camera = cam.camera_from_raster.applyPoint(Vec3.init(1.0, 0.0, 0.0)).sub(p0);
+        cam.dy_camera = cam.camera_from_raster.applyPoint(Vec3.init(0.0, 1.0, 0.0)).sub(p0);
+
+        const r = film.filter.radius;
+        const p_corner = cam.camera_from_raster.applyPoint(Vec3.init(-r.x, -r.y, 0.0));
+        cam.cos_total_width = p_corner.norm().z;
+
+        const res = film.full_resolution;
+        var pmin = cam.camera_from_raster.applyPoint(Vec3.zero());
+        var pmax = cam.camera_from_raster.applyPoint(Vec3.init(@floatFromInt(res.x), @floatFromInt(res.y), 0.0));
+        pmin = pmin.div(pmin.z);
+        pmax = pmax.div(pmax.z);
+        cam.area_z1 = m.cfFabs((pmax.x - pmin.x) * (pmax.y - pmin.y));
+
+        cam.findMinDifferentials();
+        return cam;
+    }
+
+    pub fn initOrthographic(
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open: Float,
+        shutter_close: Float,
+        medium_id: i32,
+        screen_window: Bounds2,
+        lens_radius: Float,
+        focal_distance: Float,
+    ) Camera {
+        var cam = initBase(.orthographic, render_from_camera, film, shutter_open, shutter_close, medium_id);
+        cam.initProjective(Transform.orthographic(0.0, 1.0), screen_window, lens_radius, focal_distance);
+
+        cam.dx_camera = cam.camera_from_raster.applyVec(Vec3.init(1.0, 0.0, 0.0));
+        cam.dy_camera = cam.camera_from_raster.applyVec(Vec3.init(0.0, 1.0, 0.0));
+        cam.min_dir_diff_x = Vec3.zero();
+        cam.min_dir_diff_y = Vec3.zero();
+        cam.min_pos_diff_x = cam.dx_camera;
+        cam.min_pos_diff_y = cam.dy_camera;
+        return cam;
+    }
+
+    pub fn initSpherical(
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open: Float,
+        shutter_close: Float,
+        medium_id: i32,
+        mapping: SphericalMapping,
+    ) Camera {
+        var cam = initBase(.spherical, render_from_camera, film, shutter_open, shutter_close, medium_id);
+        cam.spherical_mapping = mapping;
+        cam.findMinDifferentials();
+        return cam;
+    }
+
+    pub fn initRealisticFromParams(
+        allocator: std.mem.Allocator,
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open: Float,
+        shutter_close: Float,
+        medium_id: i32,
+        lens_params: []const Float,
+        focus_distance: Float,
+        aperture_diameter_mm: Float,
+    ) !Camera {
+        if (lens_params.len < 4 or (lens_params.len % 4) != 0) {
+            return FilmError.InvalidLensData;
+        }
+        var cam = initBase(.realistic, render_from_camera, film, shutter_open, shutter_close, medium_id);
+
+        const aspect = @as(Float, @floatFromInt(film.full_resolution.y)) / @as(Float, @floatFromInt(film.full_resolution.x));
+        const diag = film.diagonal_m;
+        const x = m.cfSqrt((diag * diag) / (1.0 + aspect * aspect));
+        const y = aspect * x;
+        cam.physical_extent = .{
+            .pmin = Vec2.init(-0.5 * x, -0.5 * y),
+            .pmax = Vec2.init(0.5 * x, 0.5 * y),
+        };
+
+        const n_elem = lens_params.len / 4;
+        const elements = try allocator.alloc(LensElement, n_elem);
+        errdefer allocator.free(elements);
+
+        const req_stop_d: Float = if (aperture_diameter_mm > 0.0) (aperture_diameter_mm * 0.001) else types.inf;
+        for (0..n_elem) |idx| {
+            const curv_r = lens_params[4 * idx + 0] * 0.001;
+            const thick = lens_params[4 * idx + 1] * 0.001;
+            const eta = lens_params[4 * idx + 2];
+            var ap_d = lens_params[4 * idx + 3] * 0.001;
+            if (curv_r == 0.0 and req_stop_d < ap_d) ap_d = req_stop_d;
+            elements[idx] = .{
+                .curvature_radius = curv_r,
+                .thickness = thick,
+                .eta = eta,
+                .aperture_radius = 0.5 * ap_d,
+            };
+        }
+        cam.elements = elements;
+
+        if (focus_distance > 0.0) {
+            if (!cam.realisticFocusThickLens(focus_distance)) {
+                return FilmError.FocusFailed;
+            }
+        }
+
+        const n_bins: usize = 64;
+        const pupil_bounds = try allocator.alloc(Bounds2, n_bins);
+        errdefer allocator.free(pupil_bounds);
+
+        const ExitPupilCtx = struct {
+            cam: *const Camera,
+            diag: Float,
+            n_bins: usize,
+            bounds: []Bounds2,
+        };
+        thread.parallelFor(n_bins, 1, ExitPupilCtx{
+            .cam = &cam,
+            .diag = diag,
+            .n_bins = n_bins,
+            .bounds = pupil_bounds,
+        }, struct {
+            fn work(ctx: ExitPupilCtx, start: usize, end: usize) void {
+                const nbf: Float = @floatFromInt(ctx.n_bins);
+                for (start..end) |bin| {
+                    const r0 = @as(Float, @floatFromInt(bin)) / nbf * (0.5 * ctx.diag);
+                    const r1 = @as(Float, @floatFromInt(bin + 1)) / nbf * (0.5 * ctx.diag);
+                    ctx.bounds[bin] = ctx.cam.realisticBoundExitPupil(r0, r1);
+                }
+            }
+        }.work);
+
+        cam.exit_pupil_bounds = pupil_bounds;
+        cam.findMinDifferentials();
+        return cam;
+    }
+
+    pub fn initRealisticFromFile(
+        allocator: std.mem.Allocator,
+        render_from_camera: ?*const AnimatedTransform,
+        film: *const Film,
+        shutter_open: Float,
+        shutter_close: Float,
+        medium_id: i32,
+        lens_dat_path: []const u8,
+        focus_distance: Float,
+        aperture_diameter_mm: Float,
+    ) !Camera {
+        const data = try fs.readFileAlloc(allocator, lens_dat_path);
+        defer allocator.free(data);
+        const params = try parseLensDat(allocator, data);
+        defer allocator.free(params);
+        return initRealisticFromParams(
+            allocator,
+            render_from_camera,
+            film,
+            shutter_open,
+            shutter_close,
+            medium_id,
+            params,
+            focus_distance,
+            aperture_diameter_mm,
+        );
+    }
+
+    pub fn deinit(self: *Camera, allocator: std.mem.Allocator) void {
+        if (self.elements.len > 0) allocator.free(self.elements);
+        if (self.exit_pupil_bounds.len > 0) allocator.free(self.exit_pupil_bounds);
+        self.* = .{};
+    }
+
+    pub inline fn sampleTime(self: *const Camera, u: Float) Float {
+        return types.flerp(u, self.shutter_open, self.shutter_close);
+    }
+
+    // ---------------- RealisticCamera Helpers ----------------
+
+    inline fn realisticLensRearZ(self: *const Camera) Float {
+        return self.elements[self.elements.len - 1].thickness;
+    }
+
+    fn realisticLensFrontZ(self: *const Camera) Float {
+        var z: Float = 0.0;
+        for (self.elements) |el| z += el.thickness;
+        return z;
+    }
+
+    inline fn realisticRearRadius(self: *const Camera) Float {
+        return self.elements[self.elements.len - 1].aperture_radius;
+    }
+
+    fn realisticIntersectSphere(radius: Float, z_center: Float, ray: Ray, t_out: *Float, n_out: *Vec3) bool {
+        const o = Vec3.init(ray.o.x, ray.o.y, ray.o.z - z_center);
+        const A = ray.d.lenSq();
+        const B = 2.0 * Vec3.dot(ray.d, o);
+        const C = o.lenSq() - radius * radius;
+        const roots = vm.quadratic(A, B, C) orelse return false;
+
+        const use_closer = (ray.d.z > 0.0) != (radius < 0.0);
+        const t = if (use_closer) types.fmin(roots.t0, roots.t1) else types.fmax(roots.t0, roots.t1);
+        if (t < 0.0) return false;
+
+        var n = o.add(ray.d.scale(t)).norm();
+        n = n.faceForward(ray.d.neg());
+        t_out.* = t;
+        n_out.* = n;
+        return true;
+    }
+
+    /// Trace a ray in camera space from the film through the lens elements toward the scene.
+    /// Returns 1.0 on transmission, 0.0 if vignetted or totally internally reflected.
+    pub fn realisticTraceFromFilm(self: *const Camera, r_cam: Ray, r_out: ?*Ray) Float {
+        var element_z: Float = 0.0;
+        var r_lens = Ray.init(
+            Vec3.init(r_cam.o.x, r_cam.o.y, -r_cam.o.z),
+            Vec3.init(r_cam.d.x, r_cam.d.y, -r_cam.d.z),
+            r_cam.time,
+            r_cam.medium_id,
+        );
+
+        var idx: usize = self.elements.len;
+        while (idx > 0) {
+            idx -= 1;
+            const el = self.elements[idx];
+            element_z -= el.thickness;
+
+            var t: Float = 0.0;
+            var n = Vec3.init(0.0, 0.0, 1.0);
+            const is_stop = (el.curvature_radius == 0.0);
+            if (is_stop) {
+                if (r_lens.d.z == 0.0) return 0.0;
+                t = (element_z - r_lens.o.z) / r_lens.d.z;
+                if (t < 0.0) return 0.0;
+            } else {
+                const z_center = element_z + el.curvature_radius;
+                if (!realisticIntersectSphere(el.curvature_radius, z_center, r_lens, &t, &n)) return 0.0;
+            }
+
+            const p_hit = r_lens.at(t);
+            if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > el.aperture_radius * el.aperture_radius) return 0.0;
+            r_lens.o = p_hit;
+
+            if (!is_stop) {
+                const eta_i: Float = if (el.eta != 0.0) el.eta else 1.0;
+                const eta_t: Float = if (idx > 0 and self.elements[idx - 1].eta != 0.0)
+                    self.elements[idx - 1].eta
+                else
+                    1.0;
+                var wt: Vec3 = undefined;
+                if (!bxdf.refract(r_lens.d.neg().norm(), n, eta_t / eta_i, null, &wt)) return 0.0;
+                r_lens.d = wt;
+            }
+        }
+
+        if (r_out) |out| {
+            out.* = Ray.init(
+                Vec3.init(r_lens.o.x, r_lens.o.y, -r_lens.o.z),
+                Vec3.init(r_lens.d.x, r_lens.d.y, -r_lens.d.z),
+                r_lens.time,
+                r_lens.medium_id,
+            );
+        }
+        return 1.0;
+    }
+
+    /// Trace a ray in camera space from the scene through the lens elements toward the film.
+    /// Returns 1.0 on transmission, 0.0 if vignetted or totally internally reflected.
+    pub fn realisticTraceFromScene(self: *const Camera, r_cam: Ray, r_out: ?*Ray) Float {
+        var element_z = -self.realisticLensFrontZ();
+        var r_lens = Ray.init(
+            Vec3.init(r_cam.o.x, r_cam.o.y, -r_cam.o.z),
+            Vec3.init(r_cam.d.x, r_cam.d.y, -r_cam.d.z),
+            r_cam.time,
+            r_cam.medium_id,
+        );
+
+        for (self.elements, 0..) |el, idx| {
+            var t: Float = 0.0;
+            var n = Vec3.init(0.0, 0.0, 1.0);
+            const is_stop = (el.curvature_radius == 0.0);
+            if (is_stop) {
+                if (r_lens.d.z == 0.0) return 0.0;
+                t = (element_z - r_lens.o.z) / r_lens.d.z;
+                if (t < 0.0) return 0.0;
+            } else {
+                const z_center = element_z + el.curvature_radius;
+                if (!realisticIntersectSphere(el.curvature_radius, z_center, r_lens, &t, &n)) return 0.0;
+            }
+
+            const p_hit = r_lens.at(t);
+            if (p_hit.x * p_hit.x + p_hit.y * p_hit.y > el.aperture_radius * el.aperture_radius) return 0.0;
+            r_lens.o = p_hit;
+
+            if (!is_stop) {
+                const eta_i: Float = if (idx == 0 or self.elements[idx - 1].eta == 0.0)
+                    1.0
+                else
+                    self.elements[idx - 1].eta;
+                const eta_t: Float = if (el.eta != 0.0) el.eta else 1.0;
+                var wt: Vec3 = undefined;
+                if (!bxdf.refract(r_lens.d.neg().norm(), n, eta_t / eta_i, null, &wt)) return 0.0;
+                r_lens.d = wt;
+            }
+            element_z += el.thickness;
+        }
+
+        if (r_out) |out| {
+            out.* = Ray.init(
+                Vec3.init(r_lens.o.x, r_lens.o.y, -r_lens.o.z),
+                Vec3.init(r_lens.d.x, r_lens.d.y, -r_lens.d.z),
+                r_lens.time,
+                r_lens.medium_id,
+            );
+        }
+        return 1.0;
+    }
+
+    fn realisticCardinalPoints(r_in: Ray, r_out: Ray) struct { pz: Float, fz: Float } {
+        const tf = -r_out.o.x / r_out.d.x;
+        const fz = -r_out.at(tf).z;
+        const tp = (r_in.o.x - r_out.o.x) / r_out.d.x;
+        const pz = -r_out.at(tp).z;
+        return .{ .pz = pz, .fz = fz };
+    }
+
+    fn realisticFocusThickLens(self: *Camera, focus_distance: Float) bool {
+        const film = self.film.?;
+        const x = 0.001 * film.diagonal_m;
+        var r_scene = Ray.init(
+            Vec3.init(x, 0.0, self.realisticLensFrontZ() + 1.0),
+            Vec3.init(0.0, 0.0, -1.0),
+            0.0,
+            -1,
+        );
+        var r_film: Ray = .{};
+        if (self.realisticTraceFromScene(r_scene, &r_film) == 0.0) return false;
+        const c0 = realisticCardinalPoints(r_scene, r_film);
+
+        r_film = Ray.init(
+            Vec3.init(x, 0.0, self.realisticLensRearZ() - 1.0),
+            Vec3.init(0.0, 0.0, 1.0),
+            0.0,
+            -1,
+        );
+        if (self.realisticTraceFromFilm(r_film, &r_scene) == 0.0) return false;
+        const c1 = realisticCardinalPoints(r_film, r_scene);
+
+        const f = c0.fz - c0.pz;
+        self.focal_length_approx = f;
+        const z = -focus_distance;
+        const c = (c1.pz - z - c0.pz) * (c1.pz - z - 4.0 * f - c0.pz);
+        if (!(c > 0.0)) return false;
+        const delta = 0.5 * (c1.pz - z + c0.pz - m.cfSqrt(c));
+        self.elements[self.elements.len - 1].thickness += delta;
+        return true;
+    }
+
+    fn realisticBoundExitPupil(self: *const Camera, film_x0: Float, film_x1: Float) Bounds2 {
+        var pupil = Bounds2.empty();
+        const n_samples: usize = 65536;
+        const rear_r = self.realisticRearRadius();
+        const rear_z = self.realisticLensRearZ();
+        const proj_rear = Bounds2{
+            .pmin = Vec2.init(-1.5 * rear_r, -1.5 * rear_r),
+            .pmax = Vec2.init(1.5 * rear_r, 1.5 * rear_r),
+        };
+
+        const nsf: Float = @floatFromInt(n_samples);
+        for (0..n_samples) |idx| {
+            const p_film = Vec3.init(
+                types.flerp((@as(Float, @floatFromInt(idx)) + 0.5) / nsf, film_x0, film_x1),
+                0.0,
+                0.0,
+            );
+            const s0 = sampling.radicalInverse(0, @intCast(idx));
+            const s1 = sampling.radicalInverse(1, @intCast(idx));
+            const p_rear2 = proj_rear.lerp(Vec2.init(s0, s1));
+            if (p_rear2.x >= pupil.pmin.x and p_rear2.x <= pupil.pmax.x and
+                p_rear2.y >= pupil.pmin.y and p_rear2.y <= pupil.pmax.y)
+                continue;
+
+            const p_rear = Vec3.init(p_rear2.x, p_rear2.y, rear_z);
+            const r = Ray.init(p_film, p_rear.sub(p_film), 0.0, -1);
+            if (self.realisticTraceFromFilm(r, null) > 0.0) {
+                pupil.pmin = Vec2.min(pupil.pmin, p_rear2);
+                pupil.pmax = Vec2.max(pupil.pmax, p_rear2);
+            }
+        }
+
+        if (pupil.pmin.x > pupil.pmax.x or pupil.pmin.y > pupil.pmax.y) return pupil;
+
+        const expand = 2.0 * proj_rear.diagonal().len() / m.cfSqrt(nsf);
+        pupil.pmin.x -= expand;
+        pupil.pmin.y -= expand;
+        pupil.pmax.x += expand;
+        pupil.pmax.y += expand;
+        return pupil;
+    }
+
+    fn realisticSampleExitPupil(self: *const Camera, p_film: Vec2, u_lens: Vec2) RealisticExitPupilSample {
+        const film = self.film orelse return .{};
+        if (self.exit_pupil_bounds.len == 0) return .{};
+        const r_film = p_film.len();
+        const half_diag = 0.5 * film.diagonal_m;
+        const n_bins = self.exit_pupil_bounds.len;
+        const r_idx: usize = if (half_diag > 0.0) blk: {
+            const fidx = r_film / half_diag * @as(Float, @floatFromInt(n_bins));
+            if (!(fidx > 0.0)) break :blk 0;
+            const max_idx: Float = @floatFromInt(n_bins - 1);
+            if (fidx >= max_idx) break :blk n_bins - 1;
+            break :blk @intFromFloat(fidx);
+        } else 0;
+
+        const pb = self.exit_pupil_bounds[r_idx];
+        const area = pb.area();
+        if (!(area > 0.0)) return .{};
+
+        const p_lens = pb.lerp(u_lens);
+        const sin_t: Float = if (r_film != 0.0) (p_film.y / r_film) else 0.0;
+        const cos_t: Float = if (r_film != 0.0) (p_film.x / r_film) else 1.0;
+        return .{
+            .p_pupil = Vec3.init(
+                cos_t * p_lens.x - sin_t * p_lens.y,
+                sin_t * p_lens.x + cos_t * p_lens.y,
+                self.realisticLensRearZ(),
+            ),
+            .pdf = 1.0 / area,
+            .valid = true,
+        };
+    }
+
+    // ---------------- Ray Generation & Differentials ----------------
+
+    /// Generate a camera ray in render space. Returns ray weight (> 0 on success, 0 if vignetted/invalid).
+    pub fn generateRay(self: *const Camera, sample: CameraSample, swl: ?*SampledWavelengths, out_ray: *Ray) Float {
+        _ = swl;
+        const film = self.film orelse return 0.0;
+        const time = self.sampleTime(sample.time);
+
+        switch (self.kind) {
+            .perspective => {
+                const p_cam = self.camera_from_raster.applyPoint(Vec3.init(sample.p_film.x, sample.p_film.y, 0.0));
+                var r = Ray.init(Vec3.zero(), p_cam.normYFirst(), time, self.medium_id);
+                if (self.lens_radius > 0.0) {
+                    const p_lens = sampling.sampleUniformDiskConcentric(sample.p_lens).scale(self.lens_radius);
+                    const ft = self.focal_distance / r.d.z;
+                    const p_focus = r.at(ft);
+                    r.o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                    r.d = p_focus.sub(r.o).norm();
+                }
+                out_ray.* = self.render_from_camera.applyRay(r);
+                return 1.0;
+            },
+            .orthographic => {
+                const p_cam = self.camera_from_raster.applyPoint(Vec3.init(sample.p_film.x, sample.p_film.y, 0.0));
+                var r = Ray.init(p_cam, Vec3.init(0.0, 0.0, 1.0), time, self.medium_id);
+                if (self.lens_radius > 0.0) {
+                    const p_lens = sampling.sampleUniformDiskConcentric(sample.p_lens).scale(self.lens_radius);
+                    const ft = self.focal_distance / r.d.z;
+                    const p_focus = r.at(ft);
+                    r.o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                    r.d = p_focus.sub(r.o).norm();
+                }
+                out_ray.* = self.render_from_camera.applyRay(r);
+                return 1.0;
+            },
+            .spherical => {
+                var uv = Vec2.init(
+                    sample.p_film.x / @as(Float, @floatFromInt(film.full_resolution.x)),
+                    sample.p_film.y / @as(Float, @floatFromInt(film.full_resolution.y)),
+                );
+                var dir: Vec3 = undefined;
+                if (self.spherical_mapping == .equirectangular) {
+                    const theta = types.pi * uv.y;
+                    const phi = 2.0 * types.pi * uv.x;
+                    const sc = m.cfSincos(theta);
+                    dir = vm.sphericalDirection(sc.s, sc.c, phi);
+                } else {
+                    uv = vm.wrapEqualAreaSquare(uv);
+                    dir = vm.equalAreaSquareToSphere(uv);
+                }
+                // Match pbrt-v4 SphericalCamera: swap y and z
+                const tmp = dir.y;
+                dir.y = dir.z;
+                dir.z = tmp;
+                const r = Ray.init(Vec3.zero(), dir, time, self.medium_id);
+                out_ray.* = self.render_from_camera.applyRay(r);
+                return 1.0;
+            },
+            .realistic => {
+                const s = Vec2.init(
+                    sample.p_film.x / @as(Float, @floatFromInt(film.full_resolution.x)),
+                    sample.p_film.y / @as(Float, @floatFromInt(film.full_resolution.y)),
+                );
+                const p_film2 = self.physical_extent.lerp(s);
+                const p_film = Vec3.init(-p_film2.x, p_film2.y, 0.0);
+
+                const eps = self.realisticSampleExitPupil(Vec2.init(p_film.x, p_film.y), sample.p_lens);
+                if (!eps.valid) return 0.0;
+
+                const r_film = Ray.init(p_film, eps.p_pupil.sub(p_film), time, self.medium_id);
+                var r_cam: Ray = .{};
+                const tr_w = self.realisticTraceFromFilm(r_film, &r_cam);
+                if (tr_w == 0.0) return 0.0;
+
+                r_cam.time = time;
+                r_cam.medium_id = self.medium_id;
+                var r_ren = self.render_from_camera.applyRay(r_cam);
+                r_ren.d = r_ren.d.norm();
+                out_ray.* = r_ren;
+
+                const cos_theta = r_film.d.norm().z;
+                const c2 = cos_theta * cos_theta;
+                const rear_z = self.realisticLensRearZ();
+                return tr_w * (c2 * c2) / (eps.pdf * rear_z * rear_z);
+            },
+        }
+    }
+
+    /// Generate a camera ray with differentials in render space. Returns ray weight (> 0 on success).
+    pub fn generateRayDifferential(
+        self: *const Camera,
+        sample: CameraSample,
+        swl: ?*SampledWavelengths,
+        out_rd: *RayDiff,
+    ) Float {
+        if (self.film == null) return 0.0;
+        const time = self.sampleTime(sample.time);
+
+        if (self.kind == .perspective) {
+            const p_cam = self.camera_from_raster.applyPoint(Vec3.init(sample.p_film.x, sample.p_film.y, 0.0));
+            var rd = RayDiff{
+                .ray = Ray.init(Vec3.zero(), p_cam.normYFirst(), time, self.medium_id),
+                .has_diffs = true,
+            };
+            if (self.lens_radius > 0.0) {
+                const p_lens = sampling.sampleUniformDiskConcentric(sample.p_lens).scale(self.lens_radius);
+                const ft = self.focal_distance / rd.ray.d.z;
+                const p_focus = rd.ray.at(ft);
+                rd.ray.o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                rd.ray.d = p_focus.sub(rd.ray.o).norm();
+
+                const dx = p_cam.add(self.dx_camera).normYFirst();
+                const pf_x = dx.scale(self.focal_distance / dx.z);
+                rd.rx_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                rd.rx_d = pf_x.sub(rd.rx_o).norm();
+
+                const dy = p_cam.add(self.dy_camera).normYFirst();
+                const pf_y = dy.scale(self.focal_distance / dy.z);
+                rd.ry_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                rd.ry_d = pf_y.sub(rd.ry_o).norm();
+            } else {
+                rd.rx_o = rd.ray.o;
+                rd.ry_o = rd.ray.o;
+                rd.rx_d = p_cam.add(self.dx_camera).normYFirst();
+                rd.ry_d = p_cam.add(self.dy_camera).normYFirst();
+            }
+            out_rd.* = self.render_from_camera.applyRayDiff(rd);
+            return 1.0;
+        }
+
+        if (self.kind == .orthographic) {
+            const p_cam = self.camera_from_raster.applyPoint(Vec3.init(sample.p_film.x, sample.p_film.y, 0.0));
+            var rd = RayDiff{
+                .ray = Ray.init(p_cam, Vec3.init(0.0, 0.0, 1.0), time, self.medium_id),
+                .has_diffs = true,
+            };
+            if (self.lens_radius > 0.0) {
+                const p_lens = sampling.sampleUniformDiskConcentric(sample.p_lens).scale(self.lens_radius);
+                const ft = self.focal_distance / rd.ray.d.z;
+                const p_focus = rd.ray.at(ft);
+                rd.ray.o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                rd.ray.d = p_focus.sub(rd.ray.o).norm();
+
+                const pf_x = p_cam.add(self.dx_camera).add(Vec3.init(0.0, 0.0, self.focal_distance));
+                rd.rx_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                rd.rx_d = pf_x.sub(rd.rx_o).norm();
+
+                const pf_y = p_cam.add(self.dy_camera).add(Vec3.init(0.0, 0.0, self.focal_distance));
+                rd.ry_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
+                rd.ry_d = pf_y.sub(rd.ry_o).norm();
+            } else {
+                rd.rx_o = rd.ray.o.add(self.dx_camera);
+                rd.ry_o = rd.ray.o.add(self.dy_camera);
+                rd.rx_d = rd.ray.d;
+                rd.ry_d = rd.ray.d;
+            }
+            out_rd.* = self.render_from_camera.applyRayDiff(rd);
+            return 1.0;
+        }
+
+        // Generic finite-difference ray differential (Spherical & Realistic, exact pbrt-v4)
+        var base_ray: Ray = .{};
+        const w = self.generateRay(sample, swl, &base_ray);
+        if (w <= 0.0) return 0.0;
+
+        var rd = RayDiff{ .ray = base_ray, .has_diffs = false };
+        var got_x = false;
+        var got_y = false;
+        const eps_list = [2]Float{ 0.05, -0.05 };
+
+        for (eps_list) |eps| {
+            var sh = sample;
+            sh.p_film.x += eps;
+            var rx: Ray = .{};
+            if (self.generateRay(sh, swl, &rx) > 0.0) {
+                rd.rx_o = base_ray.o.add(rx.o.sub(base_ray.o).scale(1.0 / eps));
+                rd.rx_d = base_ray.d.add(rx.d.sub(base_ray.d).scale(1.0 / eps));
+                got_x = true;
+                break;
+            }
+        }
+        for (eps_list) |eps| {
+            var sh = sample;
+            sh.p_film.y += eps;
+            var ry: Ray = .{};
+            if (self.generateRay(sh, swl, &ry) > 0.0) {
+                rd.ry_o = base_ray.o.add(ry.o.sub(base_ray.o).scale(1.0 / eps));
+                rd.ry_d = base_ray.d.add(ry.d.sub(base_ray.d).scale(1.0 / eps));
+                got_y = true;
+                break;
+            }
+        }
+        rd.has_diffs = got_x and got_y;
+        out_rd.* = rd;
+        return w;
+    }
+
+    // ---------------- We / PDF_We / SampleWi (for BDPT / LightPath / MLT) ----------------
+
+    pub fn we(self: *const Camera, ray: Ray, out_p_raster: ?*Vec2) SampledSpectrum {
+        if (self.kind != .perspective) return spec.specZero();
+        const film = self.film orelse return spec.specZero();
+
+        const cam_fwd = self.render_from_camera.applyVec(Vec3.init(0.0, 0.0, 1.0), ray.time);
+        const cos_theta = Vec3.dot(ray.d, cam_fwd);
+        if (cos_theta <= self.cos_total_width) return spec.specZero();
+
+        const t_focus = (if (self.lens_radius > 0.0) self.focal_distance else 1.0) / cos_theta;
+        const p_focus = ray.at(t_focus);
+        const p_cam = self.render_from_camera.applyInvPoint(p_focus, ray.time);
+        const p_raster = self.camera_from_raster.applyInvPoint(p_cam);
+
+        if (out_p_raster) |pr| pr.* = Vec2.init(p_raster.x, p_raster.y);
+
+        const sb = film.sampleBounds();
+        if (p_raster.x < sb.pmin.x or p_raster.x > sb.pmax.x or
+            p_raster.y < sb.pmin.y or p_raster.y > sb.pmax.y)
+            return spec.specZero();
+
+        const lens_area: Float = if (self.lens_radius != 0.0)
+            (types.pi * self.lens_radius * self.lens_radius)
+        else
+            1.0;
+        const c2 = cos_theta * cos_theta;
+        return spec.specSplat(1.0 / (self.area_z1 * lens_area * c2 * c2));
+    }
+
+    pub fn pdfWe(self: *const Camera, ray: Ray) CameraPdfWe {
+        if (self.kind != .perspective) return .{};
+        const film = self.film orelse return .{};
+
+        const cam_fwd = self.render_from_camera.applyVec(Vec3.init(0.0, 0.0, 1.0), ray.time);
+        const cos_theta = Vec3.dot(ray.d, cam_fwd);
+        if (cos_theta <= self.cos_total_width) return .{};
+
+        const t_focus = (if (self.lens_radius > 0.0) self.focal_distance else 1.0) / cos_theta;
+        const p_focus = ray.at(t_focus);
+        const p_cam = self.render_from_camera.applyInvPoint(p_focus, ray.time);
+        const p_raster = self.camera_from_raster.applyInvPoint(p_cam);
+
+        const sb = film.sampleBounds();
+        if (p_raster.x < sb.pmin.x or p_raster.x > sb.pmax.x or
+            p_raster.y < sb.pmin.y or p_raster.y > sb.pmax.y)
+            return .{};
+
+        const lens_area: Float = if (self.lens_radius != 0.0)
+            (types.pi * self.lens_radius * self.lens_radius)
+        else
+            1.0;
+        return .{
+            .pdf_pos = 1.0 / lens_area,
+            .pdf_dir = 1.0 / (self.area_z1 * cos_theta * cos_theta * cos_theta),
+        };
+    }
+
+    pub fn sampleWi(self: *const Camera, p_ref: Vec3, n_ref: Vec3, time: Float, u: Vec2) ?CameraWiSample {
+        _ = n_ref;
+        if (self.kind != .perspective) return null;
+
+        const p_lens = sampling.sampleUniformDiskConcentric(u).scale(self.lens_radius);
+        const p_lens_ren = self.render_from_camera.applyPoint(Vec3.init(p_lens.x, p_lens.y, 0.0), time);
+        const n_lens = self.render_from_camera.applyVec(Vec3.init(0.0, 0.0, 1.0), time).norm();
+
+        var wi = p_lens_ren.sub(p_ref);
+        const dist = wi.len();
+        if (!(dist > 0.0)) return null;
+        wi = wi.div(dist);
+
+        const lens_area: Float = if (self.lens_radius != 0.0)
+            (types.pi * self.lens_radius * self.lens_radius)
+        else
+            1.0;
+        const abs_cos = Vec3.absDot(n_lens, wi);
+        if (!(abs_cos > 0.0)) return null;
+        const pdf = (dist * dist) / (abs_cos * lens_area);
+
+        var p_raster = Vec2.init(0.0, 0.0);
+        const cam_ray = Ray.init(p_lens_ren, wi.neg(), time, self.medium_id);
+        const Wi = self.we(cam_ray, &p_raster);
+        if (spec.specIsZero(Wi)) return null;
+
+        return .{
+            .Wi = Wi,
+            .wi = wi,
+            .pdf = pdf,
+            .p_raster = p_raster,
+            .p_lens = p_lens_ren,
+            .n_lens = n_lens,
+            .time = time,
+            .medium_id = self.medium_id,
+        };
+    }
+
+    // ---------------- ApproximateDpDxy & ComputeDifferentials ----------------
+
+    pub fn approximateDpDxy(self: *const Camera, p: Vec3, n: Vec3, time: Float, spp: i32) DpDxy {
+        const p_cam = self.render_from_camera.applyInvPoint(p, time);
+        const down_z = Transform.rotateFromTo(p_cam.norm(), Vec3.init(0.0, 0.0, 1.0));
+        const p_dz = down_z.applyPoint(p_cam);
+        const n_cam = self.render_from_camera.applyInvNormal(n, time);
+        const n_dz = down_z.applyNormal(n_cam);
+        const d = n_dz.z * p_dz.z;
+
+        const x_o = self.min_pos_diff_x;
+        const x_d = Vec3.init(0.0, 0.0, 1.0).add(self.min_dir_diff_x);
+        const denom_x = Vec3.dot(n_dz, x_d);
+        const tx: Float = if (denom_x != 0.0) (-(Vec3.dot(n_dz, x_o) - d) / denom_x) else 0.0;
+
+        const y_o = self.min_pos_diff_y;
+        const y_d = Vec3.init(0.0, 0.0, 1.0).add(self.min_dir_diff_y);
+        const denom_y = Vec3.dot(n_dz, y_d);
+        const ty: Float = if (denom_y != 0.0) (-(Vec3.dot(n_dz, y_o) - d) / denom_y) else 0.0;
+
+        const px = x_o.add(x_d.scale(tx));
+        const py = y_o.add(y_d.scale(ty));
+
+        const spp_scale: Float = if (spp > 1)
+            types.fmax(0.125, 1.0 / m.cfSqrt(@floatFromInt(spp)))
+        else
+            1.0;
+
+        return .{
+            .dpdx = self.render_from_camera.applyVec(down_z.applyInvVec(px.sub(p_dz)), time).scale(spp_scale),
+            .dpdy = self.render_from_camera.applyVec(down_z.applyInvVec(py.sub(p_dz)), time).scale(spp_scale),
+        };
+    }
+};
+
+pub fn computeDifferentials(
+    si: *SurfaceInteraction,
+    rd_opt: ?*const RayDiff,
+    cam_opt: ?*const Camera,
+    spp: i32,
+) void {
+    if (rd_opt) |rd| {
+        if (rd.has_diffs and Vec3.dot(si.n, rd.rx_d) != 0.0 and Vec3.dot(si.n, rd.ry_d) != 0.0) {
+            const d = -Vec3.dot(si.n, si.p);
+            const tx = (-Vec3.dot(si.n, rd.rx_o) - d) / Vec3.dot(si.n, rd.rx_d);
+            const px = rd.rx_o.add(rd.rx_d.scale(tx));
+            const ty = (-Vec3.dot(si.n, rd.ry_o) - d) / Vec3.dot(si.n, rd.ry_d);
+            const py = rd.ry_o.add(rd.ry_d.scale(ty));
+            si.dpdx = px.sub(si.p);
+            si.dpdy = py.sub(si.p);
+        } else if (cam_opt) |cam| {
+            const dp = cam.approximateDpDxy(si.p, si.n, si.time, spp);
+            si.dpdx = dp.dpdx;
+            si.dpdy = dp.dpdy;
+        } else {
+            si.dpdx = Vec3.zero();
+            si.dpdy = Vec3.zero();
+        }
+    } else if (cam_opt) |cam| {
+        const dp = cam.approximateDpDxy(si.p, si.n, si.time, spp);
+        si.dpdx = dp.dpdx;
+        si.dpdy = dp.dpdy;
+    } else {
+        si.dpdx = Vec3.zero();
+        si.dpdy = Vec3.zero();
+    }
+
+    const ata00 = Vec3.dot(si.dpdu, si.dpdu);
+    const ata01 = Vec3.dot(si.dpdu, si.dpdv);
+    const ata11 = Vec3.dot(si.dpdv, si.dpdv);
+    const det = vm.diffOfProducts(ata00, ata11, ata01, ata01);
+    var inv_det: Float = if (det != 0.0) (1.0 / det) else 0.0;
+    if (!m.cfIsfinite(inv_det)) inv_det = 0.0;
+
+    const atb0x = Vec3.dot(si.dpdu, si.dpdx);
+    const atb1x = Vec3.dot(si.dpdv, si.dpdx);
+    const atb0y = Vec3.dot(si.dpdu, si.dpdy);
+    const atb1y = Vec3.dot(si.dpdv, si.dpdy);
+
+    const dudx = vm.diffOfProducts(ata11, atb0x, ata01, atb1x) * inv_det;
+    const dvdx = vm.diffOfProducts(ata00, atb1x, ata01, atb0x) * inv_det;
+    const dudy = vm.diffOfProducts(ata11, atb0y, ata01, atb1y) * inv_det;
+    const dvdy = vm.diffOfProducts(ata00, atb1y, ata01, atb0y) * inv_det;
+
+    si.dudx = if (m.cfIsfinite(dudx)) types.fclamp(dudx, -1e8, 1e8) else 0.0;
+    si.dvdx = if (m.cfIsfinite(dvdx)) types.fclamp(dvdx, -1e8, 1e8) else 0.0;
+    si.dudy = if (m.cfIsfinite(dudy)) types.fclamp(dudy, -1e8, 1e8) else 0.0;
+    si.dvdy = if (m.cfIsfinite(dvdy)) types.fclamp(dvdy, -1e8, 1e8) else 0.0;
+}
+
+// ============================================================================
+// Unit Tests (FP32 & FP64, Zero-Leak Verified under std.testing.allocator)
+// ============================================================================
+
+test "AnimatedTransform exact motion bounds (ISS-51) and CameraTransform" {
+    const t = std.testing;
+
+    const a0 = Transform.identity();
+    const a1 = Transform.compose(
+        Transform.translate(Vec3.init(2.0, 4.0, 6.0)),
+        Transform.compose(Transform.rotateZ(90.0), Transform.scale(3.0, 1.0, 1.0)),
+    );
+    const at = AnimatedTransform.make(a0, 0.0, a1, 1.0);
+    try t.expect(at.is_animated);
+    try t.expect(at.has_rotation);
+
+    const pm = at.applyPoint(Vec3.init(1.0, 0.0, 0.0), 0.5);
+    try t.expectApproxEqAbs(@as(Float, 1.0) + types.sqrt2, pm.x, 1e-3);
+    try t.expectApproxEqAbs(@as(Float, 2.0) + types.sqrt2, pm.y, 1e-3);
+    try t.expectApproxEqAbs(@as(Float, 3.0), pm.z, 1e-4);
+
+    const mb = motionBoundsExact(&at, Bounds3.init(Vec3.zero(), Vec3.splat(1.0)));
+    try t.expect(Bounds3.inside(pm, mb));
+
+    // ISS-51: odd angle sweep where analytical +X/+Y extremum lies strictly between 64-step grid points
+    const ra = Transform.rotateZ(-23.17);
+    const rb = Transform.rotateZ(113.83);
+    const at2 = AnimatedTransform.make(ra, 0.0, rb, 1.0);
+    const box = Bounds3{ .pmin = Vec3.init(10.0, 0.0, 0.0), .pmax = Vec3.init(10.0, 0.0, 0.0) };
+    const mb2 = motionBoundsExact(&at2, box);
+    var max_step_x: Float = -1e30;
+    for (0..65) |step| {
+        const tf = @as(Float, @floatFromInt(step)) / 64.0;
+        const pt = at2.applyPoint(Vec3.init(10.0, 0.0, 0.0), tf);
+        if (pt.x > max_step_x) max_step_x = pt.x;
+    }
+    try t.expect(mb2.pmax.x >= max_step_x);
+    try t.expectApproxEqAbs(@as(Float, 10.0), mb2.pmax.x, 1e-4);
+    try t.expectApproxEqAbs(@as(Float, 10.0), mb2.pmax.y, 1e-4);
+
+    // CameraTransform rendering spaces
+    const wfc = AnimatedTransform.static(Transform.translate(Vec3.init(5.0, 10.0, -3.0)));
+    const ct_cw = CameraTransform.init(wfc, .camera_world);
+    const origin_render = ct_cw.renderFromWorldPoint(Vec3.init(5.0, 10.0, -3.0));
+    try t.expectApproxEqAbs(@as(Float, 0.0), origin_render.len(), 1e-5);
+}
+
+test "All 5 pixel filters and FilterSampler exact parity & Monte Carlo integral" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var filters = [5]Filter{
+        Filter.initBox(Vec2.init(0.5, 0.5)),
+        Filter.initTriangle(Vec2.init(2.0, 2.0)),
+        try Filter.initGaussian(alloc, Vec2.init(1.5, 1.5), 0.5),
+        try Filter.initMitchell(alloc, Vec2.init(2.0, 2.0), 1.0 / 3.0, 1.0 / 3.0),
+        try Filter.initLanczos(alloc, Vec2.init(4.0, 4.0), 3.0),
+    };
+    defer for (&filters) |*f| f.deinit(alloc);
+
+    if (!types.float_as_double) {
+        try t.expectApproxEqAbs(@as(Float, 0x1.02e242p+0), filters[4].getIntegral(), 1e-5);
+    } else {
+        try t.expectApproxEqAbs(@as(Float, 1.02383), filters[4].getIntegral(), 0.02);
+    }
+
+    // Gaussian FastExp & CDF sample parity
+    const u_gauss = Vec2.init(32.5 / 256.0, 217.5 / 256.0);
+    const gs1 = filters[2].sample(u_gauss);
+    try t.expectApproxEqAbs(@as(Float, 0.137082994), filters[2].eval(u_gauss), 1e-7);
+    try t.expectApproxEqAbs(@as(Float, -0.556322396), gs1.p.x, 4e-7);
+    try t.expectApproxEqAbs(@as(Float, 0.505185127), gs1.p.y, 4e-7);
+    try t.expectApproxEqAbs(@as(Float, 0.942312539), gs1.weight, 4e-7);
+
+    // Bit-exact CPU v4 FP32 grid + inverse CDF check
+    const gs2 = filters[2].sample(Vec2.init(75.5 / 256.0, 218.5 / 256.0));
+    if (!types.float_as_double) {
+        try t.expectEqual(@as(Float, -0.2644465566), gs2.p.x);
+        try t.expectEqual(@as(Float, 0.5137081146), gs2.p.y);
+        try t.expectEqual(@as(Float, 0.942312479), gs2.weight);
+    } else {
+        try t.expectApproxEqAbs(@as(Float, -0.2644465566), gs2.p.x, 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 0.5137081146), gs2.p.y, 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 0.942312479), gs2.weight, 1e-6);
+    }
+
+    // Wide Lanczos negative lobe sign and magnitude
+    {
+        var wide = try Filter.initLanczos(alloc, Vec2.init(9.0, 2.0), 3.0);
+        defer wide.deinit(alloc);
+        try t.expectEqual(@as(i32, 288), wide.sampler.nx);
+        const lobe = wide.sample(Vec2.init(0.392578125, 0.001953125));
+        try t.expectApproxEqAbs(@as(Float, -0.15372026), lobe.p.x, 2e-6);
+        try t.expectApproxEqAbs(@as(Float, -1.8553288), lobe.p.y, 2e-6);
+        try t.expectApproxEqAbs(@as(Float, -1.8625923), lobe.weight, 2e-6);
+    }
+
+    // Narrow Gaussian subpixel resolution check
+    {
+        var narrow = try Filter.initGaussian(alloc, Vec2.init(0.5, 0.75), 0.25);
+        defer narrow.deinit(alloc);
+        try t.expectEqual(@as(i32, 16), narrow.sampler.nx);
+        try t.expectEqual(@as(i32, 24), narrow.sampler.ny);
+    }
+
+    // Box & Triangle exact values
+    try t.expectApproxEqAbs(@as(Float, 1.0), filters[0].eval(Vec2.init(0.0, 0.0)), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 0.0), filters[0].eval(Vec2.init(0.6, 0.0)), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 1.0), filters[0].getIntegral(), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 4.0), filters[1].eval(Vec2.init(0.0, 0.0)), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 16.0), filters[1].getIntegral(), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 1.0), filters[3].getIntegral(), 1e-6);
+
+    // Symmetry, support, and Monte Carlo E[weight] == Integral()
+    var rng = PbrtRNG.init(1234, 5678);
+    const n_mc: usize = 20000;
+    for (0..5) |k| {
+        const f = &filters[k];
+        try t.expectApproxEqAbs(f.eval(Vec2.init(0.3, 0.2)), f.eval(Vec2.init(-0.3, -0.2)), 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 0.0), f.eval(Vec2.init(f.radius.x + 0.1, 0.0)), 1e-6);
+
+        var sum_w: f64 = 0.0;
+        var sum_x: f64 = 0.0;
+        var sum_y: f64 = 0.0;
+        for (0..n_mc) |_| {
+            const u = Vec2.init(@floatCast(rng.nextF32()), @floatCast(rng.nextF32()));
+            const fs_sample = f.sample(u);
+            try t.expect(m.cfFabs(fs_sample.p.x) <= f.radius.x + 1e-5);
+            try t.expect(m.cfFabs(fs_sample.p.y) <= f.radius.y + 1e-5);
+            sum_w += @floatCast(fs_sample.weight);
+            sum_x += @floatCast(fs_sample.p.x);
+            sum_y += @floatCast(fs_sample.p.y);
+        }
+        const mean_w = sum_w / @as(f64, @floatFromInt(n_mc));
+        try t.expectApproxEqAbs(@as(f64, 0.0), sum_x / @as(f64, @floatFromInt(n_mc)), 0.08);
+        try t.expectApproxEqAbs(@as(f64, 0.0), sum_y / @as(f64, @floatFromInt(n_mc)), 0.08);
+        if (k >= 2) {
+            const exp_int: f64 = @floatCast(f.getIntegral());
+            try t.expectApproxEqAbs(exp_int, mean_w, 0.03 * m.fabs(exp_int) + 0.02);
+        } else {
+            try t.expectApproxEqAbs(@as(f64, 1.0), mean_w, 1e-6);
+        }
+    }
+}
+
+test "Film double-precision atomic accumulators, splat cancellation, and FilmTile merge" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const kinds = [3]FilmKind{ .rgb, .gbuffer, .spectral };
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    const tiny: Float = 0x1p-28;
+
+    for (kinds) |kind| {
+        var cfg = FilmConfig.default(1, 1);
+        cfg.kind = kind;
+        var film = try Film.init(alloc, &cfg, &box);
+        defer film.deinit(alloc);
+
+        const swl = film.sampleWavelengths(0.42);
+        const p = Point2i.init(0, 0);
+        const center = Vec2.init(0.5, 0.5);
+
+        film.addSample(p, spec.specSplat(1.0), &swl, null, 1.0);
+        film.addSample(p, spec.specSplat(1.0), &swl, null, tiny);
+        const w: f64 = switch (kind) {
+            .rgb => types.u64ToF64(film.rgb_pixels[0].weight_sum.load(.monotonic)),
+            .gbuffer => film.gbuf_pixels[0].weight_sum,
+            .spectral => types.u64ToF64(film.spec_pixels[0].rgb_weight_sum.load(.monotonic)),
+        };
+        try t.expectEqual(@as(f64, 1.0) + @as(f64, @floatCast(tiny)), w);
+
+        const splat: *[3]std.atomic.Value(u64) = switch (kind) {
+            .rgb => &film.rgb_pixels[0].splat_rgb,
+            .gbuffer => &film.gbuf_pixels[0].splat_rgb,
+            .spectral => &film.spec_pixels[0].splat_rgb,
+        };
+        film.addSplat(center, spec.specSplat(1.0), &swl);
+        const first = types.u64ToF64(splat[1].load(.monotonic));
+        try t.expect(first > 0.0);
+
+        var bucket_before: f64 = 0.0;
+        if (film.bucket_splats.len > 0) {
+            for (film.bucket_splats) |*a| bucket_before += types.u64ToF64(a.load(.monotonic));
+        }
+
+        film.addSplat(center, spec.specSplat(tiny), &swl);
+        try t.expectEqual(first + @as(f64, @floatCast(tiny)) * first, types.u64ToF64(splat[1].load(.monotonic)));
+        if (film.bucket_splats.len > 0) {
+            var sum_b: f64 = 0.0;
+            for (film.bucket_splats) |*a| sum_b += types.u64ToF64(a.load(.monotonic));
+            try t.expect(bucket_before > 0.0);
+            try t.expectEqual(bucket_before + @as(f64, @floatCast(tiny)) * bucket_before, sum_b);
+        }
+
+        film.reset();
+        try t.expectEqual(@as(f64, 0.0), types.u64ToF64(splat[1].load(.monotonic)));
+
+        if (kind == .rgb) {
+            const L = spec.specSplat(0.7);
+            const rgb = film.sensor.toSensorRgb(L, &swl);
+            film.addSample(p, L, &swl, null, 0.3);
+            try t.expectEqual(@as(f64, @floatCast(rgb.x * 0.3)), types.u64ToF64(film.rgb_pixels[0].rgb_sum[0].load(.monotonic)));
+
+            // Double splat + Float RGB cancellation test
+            film.reset();
+            film.rgb_pixels[0].rgb_sum[0].store(types.f64ToU64(-1.0), .monotonic);
+            film.rgb_pixels[0].weight_sum.store(types.f64ToU64(1.0), .monotonic);
+            splat[0].store(types.f64ToU64(1.0 + @as(f64, @floatCast(tiny))), .monotonic);
+            const expected = film.output_rgb_from_sensor_rgb.mulVec(Vec3.init(tiny, 0.0, 0.0));
+            const actual = film.getPixelRgb(p, 1.0);
+            try t.expect(actual.x != 0.0 and actual.x == expected.x);
+
+            // FilmTile lock-free accumulate + mergeTile check
+            film.reset();
+            var tile = try FilmTile.init(alloc, film.pixel_bounds);
+            defer tile.deinit(alloc);
+            tile.addSampleRgb(p, Vec3.init(0.25, 0.5, 0.75), 2.0);
+            film.mergeTile(&tile);
+            const merged = film.getPixelRgb(p, 1.0);
+            const ref_out = film.output_rgb_from_sensor_rgb.mulVec(Vec3.init(0.25, 0.5, 0.75));
+            try t.expectApproxEqAbs(ref_out.x, merged.x, 1e-5);
+            try t.expectApproxEqAbs(ref_out.y, merged.y, 1e-5);
+            try t.expectApproxEqAbs(ref_out.z, merged.z, 1e-5);
+        }
+    }
+}
+
+test "RGBFilm, GBufferFilm (25-ch EXR), SpectralFilm (multi-ch EXR), white balance & splat energy" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var gauss = try Filter.initGaussian(alloc, Vec2.init(1.5, 1.5), 0.5);
+    defer gauss.deinit(alloc);
+
+    const srgb = spec.getColorSpace(.srgb);
+    const swl = spec.sampleVisibleWavelengths(0.42);
+    const L_white = spec.rgbIlluminantSample(srgb, Vec3.splat(1.0), &swl);
+
+    // 1. RGBFilm filter-convolved splat + EXR round-trip via toImage / writeMultichannelExrMem
+    {
+        var cfg = FilmConfig.default(16, 16);
+        cfg.write_fp16 = false;
+        var film = try Film.init(alloc, &cfg, &gauss);
+        defer film.deinit(alloc);
+
+        film.addSplat(Vec2.init(8.5, 8.5), L_white, &swl);
+        const c_center = film.getPixelRgb(Point2i.init(8, 8), 1.0);
+        const c_adj = film.getPixelRgb(Point2i.init(9, 8), 1.0);
+        const c_diag = film.getPixelRgb(Point2i.init(9, 9), 1.0);
+        const c_far = film.getPixelRgb(Point2i.init(11, 8), 1.0);
+        try t.expect(c_center.y > c_adj.y and c_adj.y > c_diag.y and c_diag.y > 0.0);
+        try t.expectApproxEqAbs(@as(Float, 0.0), c_far.y, 1e-6);
+
+        const ref_rgb = film.toOutputRgb(L_white, &swl);
+        var sum_rgb = Vec3.zero();
+        for (0..16) |y| {
+            for (0..16) |x| {
+                sum_rgb = sum_rgb.add(film.getPixelRgb(Point2i.init(@intCast(x), @intCast(y)), 1.0));
+            }
+        }
+        try t.expectApproxEqAbs(ref_rgb.x, sum_rgb.x, 0.05 * m.cfFabs(ref_rgb.x) + 1e-3);
+        try t.expectApproxEqAbs(ref_rgb.y, sum_rgb.y, 0.05 * m.cfFabs(ref_rgb.y) + 1e-3);
+        try t.expectApproxEqAbs(ref_rgb.z, sum_rgb.z, 0.05 * m.cfFabs(ref_rgb.z) + 1e-3);
+
+        // Full RGB EXR round-trip in memory
+        film.reset();
+        for (0..16) |y| {
+            for (0..16) |x| {
+                const rgb_in = Vec3.init(@as(Float, @floatFromInt(x)) / 15.0, @as(Float, @floatFromInt(y)) / 15.0, 0.5);
+                for (0..16) |s| {
+                    const w = film.sampleWavelengths((@as(Float, @floatFromInt(s)) + 0.5) / 16.0);
+                    film.addSample(Point2i.init(@intCast(x), @intCast(y)), spec.rgbIlluminantSample(srgb, rgb_in, &w), &w, null, 1.0);
+                }
+            }
+        }
+        const exr_bytes = try film.writeMultichannelExrMem(alloc, 1.0);
+        defer alloc.free(exr_bytes);
+        var decoded = try codec.img_exr.readMem(alloc, exr_bytes);
+        defer decoded.deinit(alloc);
+        try t.expectEqual(@as(i32, 16), decoded.width);
+        try t.expectEqual(@as(i32, 16), decoded.height);
+        const px77 = film.getPixelRgb(Point2i.init(7, 7), 1.0);
+        const off77: usize = (7 * 16 + 7) * @as(usize, @intCast(decoded.n_channels));
+        const pf = decoded.pixels_f32.?;
+        try t.expectApproxEqAbs(@as(f32, @floatCast(px77.x)), pf[off77 + 0], 1e-4);
+        try t.expectApproxEqAbs(@as(f32, @floatCast(px77.y)), pf[off77 + 1], 1e-4);
+        try t.expectApproxEqAbs(@as(f32, @floatCast(px77.z)), pf[off77 + 2], 1e-4);
+    }
+
+    // 2. nikon_d850 sensor + white balance check (6500K vs 3200K)
+    {
+        var cfg65 = FilmConfig.default(4, 4);
+        cfg65.sensor_name = "nikon_d850";
+        cfg65.whitebalance = 6500.0;
+        var cfg32 = cfg65;
+        cfg32.whitebalance = 3200.0;
+
+        var f65 = try Film.init(alloc, &cfg65, &gauss);
+        defer f65.deinit(alloc);
+        var f32k = try Film.init(alloc, &cfg32, &gauss);
+        defer f32k.deinit(alloc);
+
+        for (0..64) |s| {
+            const w = spec.sampleVisibleWavelengths((@as(Float, @floatFromInt(s)) + 0.5) / 64.0);
+            const L = spec.rgbIlluminantSample(srgb, Vec3.splat(1.0), &w);
+            f65.addSample(Point2i.init(0, 0), L, &w, null, 1.0);
+            f32k.addSample(Point2i.init(0, 0), L, &w, null, 1.0);
+        }
+        const wb65 = f65.getPixelRgb(Point2i.init(0, 0), 1.0);
+        const wb32 = f32k.getPixelRgb(Point2i.init(0, 0), 1.0);
+        try t.expectApproxEqAbs(@as(Float, 1.0), wb65.x / wb65.y, 0.08);
+        try t.expectApproxEqAbs(@as(Float, 1.0), wb65.z / wb65.y, 0.08);
+        try t.expect(wb32.z > wb32.x * 1.4);
+    }
+
+    // 3. GBufferFilm Welford variance & 25-channel EXR round-trip
+    {
+        var ve = VarianceEst{ .count = 2, .mean = 2.0, .s = 2.0 };
+        try t.expectEqual(@as(Float, 2.0), ve.variance());
+        try t.expectEqual(@as(Float, 1.0), ve.relativeVariance());
+        ve.mean = 0.0;
+        try t.expectEqual(@as(Float, 0.0), ve.relativeVariance());
+
+        var gcfg = FilmConfig.default(8, 8);
+        gcfg.kind = .gbuffer;
+        gcfg.write_fp16 = false;
+        var gfilm = try Film.init(alloc, &gcfg, &gauss);
+        defer gfilm.deinit(alloc);
+        gfilm.render_time_sec = 1.25;
+
+        var si = SurfaceInteraction{};
+        si.p = Vec3.init(1.0, 2.0, 3.0);
+        si.n = Vec3.init(0.0, 0.0, 1.0);
+        si.shading.n = Vec3.init(0.0, 0.0, 1.0);
+        si.wo = Vec3.init(0.0, 0.0, 1.0);
+        si.uv = Vec2.init(0.5, 0.5);
+        const vs = VisibleSurface.fromSurfaceInteraction(&si, spec.specSplat(0.5));
+        gfilm.addSample(Point2i.init(2, 3), L_white, &swl, &vs, 1.0);
+
+        const exr_bytes = try gfilm.writeMultichannelExrMem(alloc, 1.0);
+        defer alloc.free(exr_bytes);
+        // Verify exact pbrt-v4 GBuffer channel names appear in EXR header
+        try t.expect(std.mem.indexOf(u8, exr_bytes, "Albedo.R\x00") != null);
+        try t.expect(std.mem.indexOf(u8, exr_bytes, "P.X\x00") != null);
+        try t.expect(std.mem.indexOf(u8, exr_bytes, "Ns.Z\x00") != null);
+        try t.expect(std.mem.indexOf(u8, exr_bytes, "RelativeVariance.B\x00") != null);
+
+        var decoded = try codec.img_exr.readMem(alloc, exr_bytes);
+        defer decoded.deinit(alloc);
+        try t.expectEqual(@as(i32, 8), decoded.width);
+        try t.expectEqual(@as(i32, 8), decoded.height);
+        const gpx = gfilm.getPixelRgb(Point2i.init(2, 3), 1.0);
+        const goff: usize = (3 * 8 + 2) * @as(usize, @intCast(decoded.n_channels));
+        const pf = decoded.pixels_f32.?;
+        try t.expectApproxEqAbs(@as(f32, @floatCast(gpx.x)), pf[goff + 0], 1e-4);
+        try t.expectApproxEqAbs(@as(f32, @floatCast(gpx.y)), pf[goff + 1], 1e-4);
+        try t.expectApproxEqAbs(@as(f32, @floatCast(gpx.z)), pf[goff + 2], 1e-4);
+    }
+
+    // 4. SpectralFilm multi-channel EXR & IEEE round-half-to-even channel names
+    {
+        var scfg = FilmConfig.default(8, 8);
+        scfg.kind = .spectral;
+        scfg.n_buckets = 16;
+        scfg.write_fp16 = false;
+        var sfilm = try Film.init(alloc, &scfg, &gauss);
+        defer sfilm.deinit(alloc);
+
+        const sw_u = sfilm.sampleWavelengths(0.3);
+        try t.expectApproxEqAbs(@as(Float, 1.0 / (830.0 - 360.0)), sw_u.pdf[0], 1e-6);
+        sfilm.addSample(Point2i.init(1, 1), spec.specSplat(0.5), &sw_u, null, 1.0);
+
+        const exr_bytes = try sfilm.writeMultichannelExrMem(alloc, 1.0);
+        defer alloc.free(exr_bytes);
+        // Bucket 1 center = 404.0625 nm -> S0.404,062nm (IEEE round-half-to-even, not 063)
+        try t.expect(std.mem.indexOf(u8, exr_bytes, "S0.404,062nm") != null);
+        try t.expect(std.mem.indexOf(u8, exr_bytes, "S0.404,063nm") == null);
+        try t.expect(std.mem.indexOf(u8, exr_bytes, "spectralLayoutVersion") != null);
+
+        var decoded = try codec.img_exr.readMem(alloc, exr_bytes);
+        defer decoded.deinit(alloc);
+        try t.expectEqual(@as(i32, 8), decoded.width);
+        const spx = sfilm.getPixelRgb(Point2i.init(1, 1), 1.0);
+        const soff: usize = (1 * 8 + 1) * @as(usize, @intCast(decoded.n_channels));
+        const pf = decoded.pixels_f32.?;
+        try t.expectApproxEqAbs(@as(f32, @floatCast(spx.x)), pf[soff + 0], 1e-4);
+        try t.expectApproxEqAbs(@as(f32, @floatCast(spx.y)), pf[soff + 1], 1e-4);
+        try t.expectApproxEqAbs(@as(f32, @floatCast(spx.z)), pf[soff + 2], 1e-4);
+    }
+
+    // 5. Spectral bucket boundary rounding precision (multiply before divide) + invalid config rejection
+    {
+        var scfg = FilmConfig.default(2, 2);
+        scfg.kind = .spectral;
+        scfg.n_buckets = 9;
+        var sfilm = try Film.init(alloc, &scfg, &gauss);
+        defer sfilm.deinit(alloc);
+
+        var sw_u = sfilm.sampleWavelengths(0.3);
+        sw_u.lambda = spec.specSplat(725.5555419921875);
+        sfilm.addSample(Point2i.init(0, 0), spec.specSplat(1.0), &sw_u, null, 1.0);
+        if (!types.float_as_double) {
+            try t.expectEqual(@as(f64, 4.0), types.u64ToF64(sfilm.bucket_weights[7].load(.monotonic)));
+            try t.expectEqual(@as(f64, 0.0), types.u64ToF64(sfilm.bucket_weights[6].load(.monotonic)));
+        } else {
+            try t.expectEqual(@as(f64, 4.0), types.u64ToF64(sfilm.bucket_weights[6].load(.monotonic)));
+            try t.expectEqual(@as(f64, 0.0), types.u64ToF64(sfilm.bucket_weights[7].load(.monotonic)));
+            sw_u.lambda = spec.specSplat(360.0 + 7.0 * 470.0 / 9.0);
+            sfilm.addSample(Point2i.init(0, 0), spec.specSplat(1.0), &sw_u, null, 1.0);
+            try t.expectEqual(@as(f64, 4.0), types.u64ToF64(sfilm.bucket_weights[7].load(.monotonic)));
+        }
+
+        scfg.n_buckets = 0;
+        try t.expectError(FilmError.InvalidFilmConfig, Film.init(alloc, &scfg, &gauss));
+    }
+}
+
+test "Perspective, Orthographic, and Spherical cameras: rays, differentials, We/PDF_We/SampleWi" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+
+    // Bit-exact oblique raster check for PerspectiveCamera
+    {
+        const fcfg = FilmConfig.default(24, 16);
+        var film = try Film.init(alloc, &fcfg, &box);
+        defer film.deinit(alloc);
+
+        const id = AnimatedTransform.static(Transform.identity());
+        const sw = defaultScreenWindow(film.full_resolution, 0.0);
+        var cam = Camera.initPerspective(&id, &film, 0.0, 1.0, -1, 36.0, sw, 0.0, 10.0);
+        defer cam.deinit(alloc);
+
+        const s = CameraSample{
+            .p_film = Vec2.init(3.65653467, 9.34346581),
+            .p_lens = Vec2.init(0.5, 0.5),
+            .time = 0.5,
+            .filter_weight = 1.0,
+        };
+        var w = spec.sampleVisibleWavelengths(0.5);
+        var r: Ray = .{};
+        var d: RayDiff = .{};
+        try t.expectEqual(@as(Float, 1.0), cam.generateRay(s, &w, &r));
+        try t.expectEqual(@as(Float, 1.0), cam.generateRayDifferential(s, &w, &d));
+        try t.expect(d.has_diffs);
+        try t.expectEqual(r.d.x, d.ray.d.x);
+        try t.expectEqual(r.d.y, d.ray.d.y);
+        try t.expectEqual(r.d.z, d.ray.d.z);
+        if (!types.float_as_double) {
+            try t.expectEqual(@as(Float, -0.320515156), r.d.x);
+            try t.expectEqual(@as(Float, -0.0516093858), r.d.y);
+            try t.expectEqual(@as(Float, 0.945836425), r.d.z);
+            try t.expectEqual(@as(Float, -0.28542307), d.rx_d.x);
+            try t.expectEqual(@as(Float, -0.0897805989), d.ry_d.y);
+        } else {
+            try t.expectApproxEqAbs(@as(Float, -0.320515156), r.d.x, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, -0.0516093858), r.d.y, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, 0.945836425), r.d.z, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, -0.28542307), d.rx_d.x, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, -0.0897805989), d.ry_d.y, 1e-6);
+        }
+    }
+
+    // Perspective (pinhole & DOF), Orthographic, Spherical (equirect & equal-area)
+    {
+        const fcfg = FilmConfig.default(640, 480);
+        var film = try Film.init(alloc, &fcfg, &box);
+        defer film.deinit(alloc);
+
+        const sw = defaultScreenWindow(film.full_resolution, 0.0);
+        const cam_xf = AnimatedTransform.static(Transform.translate(Vec3.init(1.0, 2.0, -5.0)));
+        var w = spec.sampleVisibleWavelengths(0.5);
+        const cs = CameraSample{
+            .p_film = Vec2.init(320.0, 240.0),
+            .p_lens = Vec2.init(0.5, 0.5),
+            .time = 0.5,
+            .filter_weight = 1.0,
+        };
+
+        var pcam = Camera.initPerspective(&cam_xf, &film, 0.0, 1.0, -1, 90.0, sw, 0.0, 10.0);
+        defer pcam.deinit(alloc);
+
+        var r: Ray = .{};
+        try t.expectApproxEqAbs(@as(Float, 1.0), pcam.generateRay(cs, &w, &r), 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 1.0), r.o.x, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 2.0), r.o.y, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, -5.0), r.o.z, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 0.0), r.d.x, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 0.0), r.d.y, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 1.0), r.d.z, 1e-5);
+
+        var rd: RayDiff = .{};
+        try t.expectApproxEqAbs(@as(Float, 1.0), pcam.generateRayDifferential(cs, &w, &rd), 1e-6);
+        try t.expect(rd.has_diffs);
+        var cs_x = cs;
+        cs_x.p_film.x += 1.0;
+        var rx: Ray = .{};
+        _ = pcam.generateRay(cs_x, &w, &rx);
+        try t.expectApproxEqAbs(rx.d.x, rd.rx_d.x, 1e-5);
+        try t.expectApproxEqAbs(rx.d.y, rd.rx_d.y, 1e-5);
+        try t.expectApproxEqAbs(rx.d.z, rd.rx_d.z, 1e-5);
+
+        // We / PDF_We / SampleWi consistency for both pinhole & DOF
+        for ([2]Float{ 0.0, 0.08 }) |lr| {
+            var cam_t = Camera.initPerspective(&cam_xf, &film, 0.0, 1.0, -1, 60.0, sw, lr, 6.0);
+            defer cam_t.deinit(alloc);
+
+            const s_off = CameraSample{
+                .p_film = Vec2.init(420.0, 180.0),
+                .p_lens = Vec2.init(0.3, 0.7),
+                .time = 0.2,
+                .filter_weight = 1.0,
+            };
+            var r_off: Ray = .{};
+            try t.expect(cam_t.generateRay(s_off, &w, &r_off) > 0.0);
+
+            var p_ras = Vec2{};
+            const We = cam_t.we(r_off, &p_ras);
+            const pdfs = cam_t.pdfWe(r_off);
+            try t.expect(We[0] > 0.0 and pdfs.pdf_pos > 0.0 and pdfs.pdf_dir > 0.0);
+            try t.expectApproxEqAbs(@as(Float, 420.0), p_ras.x, 1e-2);
+            try t.expectApproxEqAbs(@as(Float, 180.0), p_ras.y, 1e-2);
+
+            const cos_t = Vec3.dot(r_off.d, Vec3.init(0.0, 0.0, 1.0));
+            try t.expectApproxEqAbs(1.0 / cos_t, We[0] / (pdfs.pdf_pos * pdfs.pdf_dir), 1e-4);
+
+            const p_ref = r_off.at(6.0);
+            const wi_s = cam_t.sampleWi(p_ref, Vec3.init(0.0, 0.0, -1.0), 0.2, Vec2.init(0.3, 0.7)) orelse
+                return error.TestUnexpectedResult;
+            try t.expectApproxEqAbs(@as(Float, 420.0), wi_s.p_raster.x, 1e-2);
+            try t.expectApproxEqAbs(@as(Float, 180.0), wi_s.p_raster.y, 1e-2);
+            try t.expectApproxEqAbs(We[0], wi_s.Wi[0], 1e-3 * We[0] + 1e-4);
+            try t.expect(wi_s.pdf > 0.0);
+        }
+
+        // Orthographic
+        const id_xf = AnimatedTransform.static(Transform.identity());
+        var ocam = Camera.initOrthographic(&id_xf, &film, 0.0, 1.0, -1, sw, 0.0, 10.0);
+        defer ocam.deinit(alloc);
+        var r0: Ray = .{};
+        var r1: Ray = .{};
+        _ = ocam.generateRay(.{ .p_film = Vec2.init(100.0, 100.0), .p_lens = Vec2.init(0.5, 0.5) }, &w, &r0);
+        _ = ocam.generateRay(.{ .p_film = Vec2.init(500.0, 300.0), .p_lens = Vec2.init(0.5, 0.5) }, &w, &r1);
+        try t.expectApproxEqAbs(@as(Float, 1.0), r0.d.z, 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 1.0), r1.d.z, 1e-6);
+        try t.expect(r1.o.x > r0.o.x and r1.o.y < r0.o.y);
+
+        // Spherical (Equirectangular & Equal-Area)
+        var scam_eq = Camera.initSpherical(&id_xf, &film, 0.0, 1.0, -1, .equirectangular);
+        defer scam_eq.deinit(alloc);
+        var scam_ea = Camera.initSpherical(&id_xf, &film, 0.0, 1.0, -1, .equal_area);
+        defer scam_ea.deinit(alloc);
+
+        var req: Ray = .{};
+        var rea: Ray = .{};
+        var rdeq: RayDiff = .{};
+        var rdea: RayDiff = .{};
+        try t.expectApproxEqAbs(@as(Float, 1.0), scam_eq.generateRay(cs, &w, &req), 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 1.0), scam_ea.generateRay(cs, &w, &rea), 1e-6);
+        try t.expectApproxEqAbs(@as(Float, 1.0), req.d.len(), 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 1.0), rea.d.len(), 1e-5);
+        try t.expect(scam_eq.generateRayDifferential(cs, &w, &rdeq) > 0.0 and rdeq.has_diffs);
+        try t.expect(scam_ea.generateRayDifferential(cs, &w, &rdea) > 0.0 and rdea.has_diffs);
+
+        // SurfaceInteraction differential computation
+        var si = SurfaceInteraction{};
+        si.p = r.at(5.0);
+        si.n = Vec3.init(0.0, 0.0, -1.0);
+        si.dpdu = Vec3.init(1.0, 0.0, 0.0);
+        si.dpdv = Vec3.init(0.0, 1.0, 0.0);
+        computeDifferentials(&si, &rd, &pcam, 16);
+        try t.expect(si.dpdx.len() > 0.0 and si.dpdy.len() > 0.0);
+        try t.expect(m.cfFabs(si.dudx) > 0.0 and m.cfFabs(si.dvdy) > 0.0);
+    }
+}
+
+test "RealisticCamera: .dat parser, synthetic biconvex lens, and Double-Gauss 50mm" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const box = Filter.initBox(Vec2.init(0.5, 0.5));
+    var fcfg = FilmConfig.default(320, 240);
+    fcfg.diagonal_mm = 35.0;
+    var film = try Film.init(alloc, &fcfg, &box);
+    defer film.deinit(alloc);
+
+    const id_xf = AnimatedTransform.static(Transform.identity());
+    var w = spec.sampleVisibleWavelengths(0.5);
+    const cs = CameraSample{
+        .p_film = Vec2.init(160.0, 120.0),
+        .p_lens = Vec2.init(0.5, 0.5),
+        .time = 0.5,
+        .filter_weight = 1.0,
+    };
+
+    // 1. Synthetic 2-element biconvex lens
+    {
+        const synth_lens = [_]Float{
+            100.0,  10.0,  1.5, 40.0,
+            -100.0, 100.0, 1.0, 40.0,
+        };
+        var scam = try Camera.initRealisticFromParams(alloc, &id_xf, &film, 0.0, 1.0, -1, &synth_lens, 5.0, 0.0);
+        defer scam.deinit(alloc);
+
+        try t.expectApproxEqAbs(@as(Float, 0.1017), scam.focal_length_approx, 0.01);
+        var r: Ray = .{};
+        const wt = scam.generateRay(cs, &w, &r);
+        try t.expect(wt > 0.0);
+        try t.expectApproxEqAbs(@as(Float, 1.0), r.d.len(), 1e-5);
+        try t.expect(r.d.z > 0.99);
+
+        var rd: RayDiff = .{};
+        try t.expect(scam.generateRayDifferential(cs, &w, &rd) > 0.0 and rd.has_diffs);
+    }
+
+    // 2. Full 11-element Double-Gauss 50mm lens parsed from inline .dat specification
+    {
+        const dgauss_dat =
+            "# D-GAUSS F/2 22deg HFOV\r\n" ++
+            "#    radius\taxpos\tN\taperture\r\n" ++
+            "29.475\t3.76\t1.67\t25.2\r\n" ++
+            "84.83\t0.12\t1\t25.2\r\n" ++
+            "19.275\t4.025\t1.67\t23\r\n" ++
+            "40.77\t3.275\t1.699\t23\r\n" ++
+            "12.75\t5.705\t1\t18\r\n" ++
+            "0\t4.5\t0\t17.1\r\n" ++
+            "-14.495\t1.18\t1.603\t17\r\n" ++
+            "40.77\t6.065\t1.658\t20\r\n" ++
+            "-20.385\t0.19\t1\t20\r\n" ++
+            "437.065\t3.22\t1.717\t20\r\n" ++
+            "-39.73\t0\t1\t20\r\n";
+        const params = try parseLensDat(alloc, dgauss_dat);
+        defer alloc.free(params);
+        try t.expectEqual(@as(usize, 44), params.len);
+
+        var dcam = try Camera.initRealisticFromParams(alloc, &id_xf, &film, 0.0, 1.0, -1, params, 5.0, 20.0);
+        defer dcam.deinit(alloc);
+        try t.expectEqual(@as(usize, 11), dcam.elements.len);
+        try t.expectApproxEqAbs(@as(Float, 0.050), dcam.focal_length_approx, 0.005);
+
+        var passed: usize = 0;
+        var rng = PbrtRNG.init(99, 101);
+        for (0..64) |_| {
+            const s = CameraSample{
+                .p_film = Vec2.init(160.0, 120.0),
+                .p_lens = Vec2.init(@floatCast(rng.nextF32()), @floatCast(rng.nextF32())),
+                .time = 0.5,
+                .filter_weight = 1.0,
+            };
+            var dr: Ray = .{};
+            if (dcam.generateRay(s, &w, &dr) > 0.0) {
+                passed += 1;
+                try t.expectApproxEqAbs(@as(Float, 1.0), dr.d.len(), 1e-5);
+                try t.expect(dr.d.z > 0.8);
+            }
+        }
+        try t.expect(passed >= 32);
+
+        var drd: RayDiff = .{};
+        try t.expect(dcam.generateRayDifferential(cs, &w, &drd) > 0.0 and drd.has_diffs);
+    }
+}
+
+test "Camera minimum differentials, crop window EXR dataWindow, wide Mitchell, and GBuffer/Spectral edge cases" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // 1. 517x363 EqualArea SphericalCamera minimum differentials oracle check
+    {
+        const box = Filter.initBox(Vec2.init(0.5, 0.5));
+        const cfg = FilmConfig.default(517, 363);
+        var film = try Film.init(alloc, &cfg, &box);
+        defer film.deinit(alloc);
+
+        const id = AnimatedTransform.static(Transform.identity());
+        var cam = Camera.initSpherical(&id, &film, 0.0, 1.0, -1, .equal_area);
+        defer cam.deinit(alloc);
+
+        var w = spec.sampleVisibleWavelengths(0.5);
+        var best_x = Vec3.splat(types.inf);
+        var best_y = Vec3.splat(types.inf);
+        for (0..512) |step| {
+            const tf = @as(Float, @floatFromInt(step)) / 511.0;
+            const probe = CameraSample{
+                .p_film = Vec2.init(tf * 517.0, tf * 363.0),
+                .p_lens = Vec2.init(0.5, 0.5),
+                .time = 0.5,
+                .filter_weight = 1.0,
+            };
+            var aux: RayDiff = .{};
+            try t.expect(cam.generateRayDifferential(probe, &w, &aux) > 0.0 and aux.has_diffs);
+            const d = aux.ray.d.norm();
+            const f = Frame.fromZ(d);
+            const base = f.toLocal(d);
+            const dx = f.toLocal(aux.rx_d.norm()).norm().sub(base);
+            const dy = f.toLocal(aux.ry_d.norm()).norm().sub(base);
+            if (dx.len() < best_x.len()) best_x = dx;
+            if (dy.len() < best_y.len()) best_y = dy;
+        }
+        try t.expectApproxEqAbs(@as(Float, 0.0), cam.min_dir_diff_x.sub(best_x).len(), 1e-8);
+        try t.expectApproxEqAbs(@as(Float, 0.0), cam.min_dir_diff_y.sub(best_y).len(), 1e-8);
+    }
+
+    // 2. Wide Mitchell filter negative-lobe parity (129x2 -> 4128x64)
+    {
+        var wide = try Filter.initMitchell(alloc, Vec2.init(129.0, 2.0), 1.0 / 3.0, 1.0 / 3.0);
+        defer wide.deinit(alloc);
+        try t.expectEqual(@as(i32, 4128), wide.sampler.nx);
+        try t.expectEqual(@as(i32, 64), wide.sampler.ny);
+        const lobe = wide.sample(Vec2.init(0.01, 0.5));
+        if (!types.float_as_double) {
+            try t.expectApproxEqAbs(@as(Float, -91.549408), lobe.p.x, 2e-5);
+        } else {
+            try t.expectApproxEqAbs(@as(Float, -91.5495987), lobe.p.x, 1e-3);
+        }
+        try t.expectApproxEqAbs(@as(Float, -5.96046448e-08), lobe.p.y, 2e-5);
+        try t.expectApproxEqAbs(@as(Float, -73.8430481), lobe.weight, 1e-4);
+    }
+
+    // 3. Crop window + non-zero pixel_bounds + EXR dataWindow/displayWindow + toImage
+    {
+        const box = Filter.initBox(Vec2.init(0.5, 0.5));
+        var cfg = FilmConfig.default(32, 32);
+        cfg.pixel_bounds = Bounds2i.empty();
+        cfg.crop_window = Bounds2.init(Vec2.init(0.25, 0.25), Vec2.init(0.75, 0.75));
+        cfg.colorspace_id = .rec2020;
+        cfg.write_fp16 = true;
+        var film = try Film.init(alloc, &cfg, &box);
+        defer film.deinit(alloc);
+
+        try t.expectEqual(@as(i32, 8), film.pixel_bounds.pmin.x);
+        try t.expectEqual(@as(i32, 8), film.pixel_bounds.pmin.y);
+        try t.expectEqual(@as(i32, 24), film.pixel_bounds.pmax.x);
+        try t.expectEqual(@as(i32, 24), film.pixel_bounds.pmax.y);
+        try t.expectEqual(@as(i32, 16), film.width);
+        try t.expectEqual(@as(i32, 16), film.height);
+
+        const swl = film.sampleWavelengths(0.5);
+        // Out-of-bounds pixel ignored; in-bounds pixel clamped to FP16 max (65504)
+        film.addSample(Point2i.init(2, 2), spec.specSplat(1.0), &swl, null, 1.0);
+        film.addSample(Point2i.init(10, 12), spec.specSplat(1e6), &swl, null, 1.0);
+        try t.expectEqual(@as(Float, 0.0), film.getPixelRgb(Point2i.init(2, 2), 1.0).y);
+
+        var img = try film.toImage(alloc, 1.0, true);
+        defer img.deinit(alloc);
+        try t.expectEqual(@as(i32, 16), img.width);
+        try t.expectEqual(@as(i32, 16), img.height);
+        try t.expectEqual(@as(i32, 8), img.data_x0);
+        try t.expectEqual(@as(i32, 32), img.full_w);
+        const pf = img.pixels_f32.?;
+        const off: usize = ((12 - 8) * 16 + (10 - 8)) * 3;
+        try t.expect(pf[off + 1] <= 65504.0 and pf[off + 1] > 0.0);
+
+        const exr_bytes = try film.writeMultichannelExrMem(alloc, 1.0);
+        defer alloc.free(exr_bytes);
+        var dec = try codec.img_exr.readMem(alloc, exr_bytes);
+        defer dec.deinit(alloc);
+        try t.expectEqual(@as(i32, 16), dec.width);
+        try t.expectEqual(@as(i32, 16), dec.height);
+        try t.expectEqual(codec.ImgColorSpace.rec2020, dec.colorspace);
+    }
+
+    // 4. GBufferFilm camera-space apply_inverse + SpectralFilm secondary_terminated + Orthographic DOF
+    {
+        const box = Filter.initBox(Vec2.init(0.5, 0.5));
+        var gcfg = FilmConfig.default(4, 4);
+        gcfg.kind = .gbuffer;
+        gcfg.output_from_render = AnimatedTransform.static(Transform.translate(Vec3.init(1.0, 2.0, 3.0)));
+        gcfg.apply_inverse = true;
+        var gfilm = try Film.init(alloc, &gcfg, &box);
+        defer gfilm.deinit(alloc);
+
+        var si = SurfaceInteraction{};
+        si.p = Vec3.init(4.0, 6.0, 8.0);
+        si.n = Vec3.init(0.0, 0.0, 1.0);
+        si.shading.n = Vec3.init(0.0, 0.0, 1.0);
+        si.wo = Vec3.init(0.0, 0.0, 1.0);
+        si.dpdx = Vec3.init(0.1, 0.0, 0.25);
+        si.dpdy = Vec3.init(0.0, 0.1, -0.5);
+        const vs = VisibleSurface.fromSurfaceInteraction(&si, spec.specSplat(0.5));
+        const swl = gfilm.sampleWavelengths(0.5);
+        gfilm.addSample(Point2i.init(1, 1), spec.specSplat(1.0), &swl, &vs, 1.0);
+        const px = &gfilm.gbuf_pixels[1 * 4 + 1];
+        // Inverse translate (1,2,3) applied to (4,6,8) -> (3,4,5)
+        try t.expectApproxEqAbs(@as(Float, 3.0), px.p_sum.x, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 4.0), px.p_sum.y, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 5.0), px.p_sum.z, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 0.25), px.dzdx_sum, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, -0.5), px.dzdy_sum, 1e-5);
+
+        // SpectralFilm terminated secondary wavelengths -> 4x weight in hero bucket
+        var scfg = FilmConfig.default(2, 2);
+        scfg.kind = .spectral;
+        scfg.n_buckets = 16;
+        var sfilm = try Film.init(alloc, &scfg, &box);
+        defer sfilm.deinit(alloc);
+        var sw_term = sfilm.sampleWavelengths(0.25);
+        sw_term.terminateSecondary();
+        sfilm.addSample(Point2i.init(0, 0), spec.specSplat(2.0), &sw_term, null, 1.5);
+        const hero_b: usize = @intCast(sfilm.spectralLambdaToBucket(sw_term.lambda[0]));
+        try t.expectApproxEqAbs(@as(f64, 6.0), types.u64ToF64(sfilm.bucket_weights[hero_b].load(.monotonic)), 1e-6);
+
+        // OrthographicCamera with DOF & differentials
+        const id_xf = AnimatedTransform.static(Transform.identity());
+        const sw = defaultScreenWindow(gfilm.full_resolution, 0.0);
+        var ocam = Camera.initOrthographic(&id_xf, &gfilm, 0.0, 1.0, -1, sw, 0.1, 5.0);
+        defer ocam.deinit(alloc);
+        var rd: RayDiff = .{};
+        var sw_m = swl;
+        const ow = ocam.generateRayDifferential(.{
+            .p_film = Vec2.init(2.0, 2.0),
+            .p_lens = Vec2.init(0.7, 0.3),
+            .time = 0.5,
+        }, &sw_m, &rd);
+        try t.expectEqual(@as(Float, 1.0), ow);
+        try t.expect(rd.has_diffs);
+        try t.expectApproxEqAbs(@as(Float, 1.0), rd.ray.d.len(), 1e-5);
+    }
+}

@@ -1,0 +1,5124 @@
+// zig/src/geo/lights.zig — Self-Contained Light Shapes, All 9 pbrt-v4 Light Types
+// (Point, Distant, Spot, Projection, Goniometric, UniformInfinite, ImageInfinite with
+// Compensated Distribution, PortalImageInfinite with FP64 SummedAreaTable WindowedPC2D,
+// DiffuseArea with Spherical-Triangle/Rectangle/Cone & Textured Image sampling),
+// LightBounds, CompactLightBounds, and All 4 Light Samplers (Uniform, Power AliasTable,
+// 2-wide SIMD SoA LightBVH with Bit-Trail PMF, and Exhaustive).
+//
+// Zero-CRT pure Zig 0.17.1 matching c/src/geo/lights.{h,c} & pbrt-v4 parity (FP32 & FP64).
+const std = @import("std");
+const types = @import("../sys/types.zig");
+const m = @import("../sys/math.zig");
+const mem = @import("../sys/mem.zig");
+const thread = @import("../sys/thread.zig");
+const codec = @import("../codec/codec.zig");
+const vm = @import("../core/vecmath.zig");
+const xform = @import("../core/transform.zig");
+const spec = @import("../core/spectrum.zig");
+const samp = @import("../core/sampling.zig");
+const media = @import("media.zig");
+const shapes = @import("shapes.zig");
+
+pub const Float = types.Float;
+pub const Float4 = types.Float4;
+pub const Vec2 = vm.Vec2;
+pub const Vec3 = vm.Vec3;
+pub const Point2i = vm.Point2i;
+pub const Bounds2 = vm.Bounds2;
+pub const Bounds3 = vm.Bounds3;
+pub const Frame = vm.Frame;
+pub const Ray = vm.Ray;
+pub const PbrtRNG = vm.PbrtRNG;
+pub const SurfaceInteraction = vm.SurfaceInteraction;
+pub const Transform = xform.Transform;
+pub const SampledSpectrum = spec.SampledSpectrum;
+pub const SampledWavelengths = spec.SampledWavelengths;
+pub const RGBColorSpace = spec.RGBColorSpace;
+pub const PiecewiseConstant2D = samp.PiecewiseConstant2D;
+pub const AliasTable = samp.AliasTable;
+pub const SpecParam = media.SpecParam;
+pub const Image = codec.Image;
+pub const DirectionCone = shapes.DirectionCone;
+pub const AlphaEvalFn = shapes.AlphaEvalFn;
+
+pub const Error = error{
+    InvalidImage,
+    OutOfMemory,
+};
+
+// ============================================================================
+// 1. Spherical Geometry, OctahedralVector, SmoothStep & WindowedPiecewiseConstant2D
+// ============================================================================
+
+pub const BoundingSphere = struct {
+    center: Vec3 = Vec3.zero(),
+    radius: Float = 0.0,
+};
+
+pub inline fn bounds3BoundingSphere(b: Bounds3) BoundingSphere {
+    if (b.pmin.x > b.pmax.x or b.pmin.y > b.pmax.y or b.pmin.z > b.pmax.z or
+        !m.cfIsfinite(b.pmin.x) or !m.cfIsfinite(b.pmax.x))
+    {
+        return .{ .center = Vec3.zero(), .radius = 0.0 };
+    }
+    const c = b.pmin.add(b.pmax).scale(0.5);
+    const r = if (Bounds3.inside(c, b)) Vec3.dist(c, b.pmax) else 0.0;
+    return .{ .center = c, .radius = r };
+}
+
+pub fn boundSubtendedDirections(b: Bounds3, p: Vec3) DirectionCone {
+    const bs = bounds3BoundingSphere(b);
+    const d2 = Vec3.distSq(p, bs.center);
+    if (d2 < bs.radius * bs.radius) return DirectionCone.entireSphere();
+    if (d2 == 0.0) return .{ .w = Vec3.init(0.0, 0.0, 1.0), .cos_theta = 1.0 };
+    const w = bs.center.sub(p).norm();
+    const sin2_theta_max = (bs.radius * bs.radius) / d2;
+    const cos_theta_max = m.cfSafeSqrt(1.0 - sin2_theta_max);
+    return .{ .w = w, .cos_theta = cos_theta_max };
+}
+
+inline fn octEncodeComp(f: Float) u16 {
+    const v = types.fclamp((f + 1.0) * 0.5, 0.0, 1.0) * 65535.0;
+    // v4 uses std::round (half away from zero), not ties-to-even.
+    return @intFromFloat(m.cfFloor(v + 0.5));
+}
+
+pub const OctahedralVector = extern struct {
+    x: u16 = 32768,
+    y: u16 = 32768,
+
+    pub fn encode(v_in: Vec3) OctahedralVector {
+        const l1 = m.cfFabs(v_in.x) + m.cfFabs(v_in.y) + m.cfFabs(v_in.z);
+        if (l1 == 0.0) return .{ .x = 32768, .y = 32768 };
+        const v = Vec3.init(v_in.x / l1, v_in.y / l1, v_in.z / l1);
+        if (v.z >= 0.0) {
+            return .{ .x = octEncodeComp(v.x), .y = octEncodeComp(v.y) };
+        }
+        const ox = (1.0 - m.cfFabs(v.y)) * m.cfCopysign(1.0, v.x);
+        const oy = (1.0 - m.cfFabs(v.x)) * m.cfCopysign(1.0, v.y);
+        return .{ .x = octEncodeComp(ox), .y = octEncodeComp(oy) };
+    }
+
+    pub fn decode(ov: OctahedralVector) Vec3 {
+        var v = Vec3{
+            .x = -1.0 + 2.0 * (@as(Float, @floatFromInt(ov.x)) / 65535.0),
+            .y = -1.0 + 2.0 * (@as(Float, @floatFromInt(ov.y)) / 65535.0),
+            .z = 0.0,
+        };
+        v.z = 1.0 - (m.cfFabs(v.x) + m.cfFabs(v.y));
+        if (v.z < 0.0) {
+            const xo = v.x;
+            v.x = (1.0 - m.cfFabs(v.y)) * m.cfCopysign(1.0, xo);
+            v.y = (1.0 - m.cfFabs(xo)) * m.cfCopysign(1.0, v.y);
+        }
+        return v.norm();
+    }
+};
+
+pub fn smoothStep(x: Float, a: Float, b: Float) Float {
+    if (a == b) return if (x < a) 0.0 else 1.0;
+    const t = types.fclamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+pub fn smoothStepPdf(x: Float, a: Float, b: Float) Float {
+    if (x < a or x > b or a >= b) return 0.0;
+    return (2.0 / (b - a)) * smoothStep(x, a, b);
+}
+
+pub fn sampleSmoothStep(u: Float, a: Float, b: Float) Float {
+    if (!(a < b)) return a;
+    var x0 = a;
+    var x1 = b;
+    const fx0 = -u;
+    const fx1 = 1.0 - u;
+    if (m.cfFabs(fx0) < 1e-6) return x0;
+    if (m.cfFabs(fx1) < 1e-6) return x1;
+    const start_neg = fx0 < 0.0;
+    var x_mid = x0 + (x1 - x0) * (-fx0 / (fx1 - fx0));
+    for (0..64) |_| {
+        if (!(x0 < x_mid and x_mid < x1)) {
+            x_mid = 0.5 * (x0 + x1);
+        }
+        const t = (x_mid - a) / (b - a);
+        const t2 = t * t;
+        const t3 = t2 * t;
+        const fx = (2.0 * t3 - t2 * t2) - u;
+        const dfx = smoothStepPdf(x_mid, a, b);
+        if (start_neg == (fx < 0.0)) {
+            x0 = x_mid;
+        } else {
+            x1 = x_mid;
+        }
+        if ((x1 - x0) < 1e-6 or m.cfFabs(fx) < 1e-6) {
+            return x_mid;
+        }
+        x_mid = if (dfx != 0.0) (x_mid - fx / dfx) else (0.5 * (x0 + x1));
+    }
+    return 0.5 * (x0 + x1);
+}
+
+/// Exact pbrt-v4 FP64 SummedAreaTable (for PortalImageInfiniteLight).
+pub const SummedAreaTable = struct {
+    sum: []f64 = &.{},
+    nx: i32 = 0,
+    ny: i32 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, values: []const Float, nx: i32, ny: i32) !SummedAreaTable {
+        if (nx <= 0 or ny <= 0 or values.len == 0) {
+            return .{ .sum = &.{}, .nx = nx, .ny = ny };
+        }
+        const unx: usize = @intCast(nx);
+        const uny: usize = @intCast(ny);
+        const sum = try allocator.alloc(f64, unx * uny);
+        sum[0] = @floatCast(values[0]);
+        for (1..unx) |x| {
+            sum[x] = @as(f64, @floatCast(values[x])) + sum[x - 1];
+        }
+        for (1..uny) |y| {
+            sum[y * unx] = @as(f64, @floatCast(values[y * unx])) + sum[(y - 1) * unx];
+        }
+        for (1..uny) |y| {
+            const row = y * unx;
+            const prev = (y - 1) * unx;
+            for (1..unx) |x| {
+                sum[row + x] = @as(f64, @floatCast(values[row + x])) +
+                    sum[row + (x - 1)] +
+                    sum[prev + x] -
+                    sum[prev + (x - 1)];
+            }
+        }
+        return .{ .sum = sum, .nx = nx, .ny = ny };
+    }
+
+    pub fn deinit(self: *SummedAreaTable, allocator: std.mem.Allocator) void {
+        if (self.sum.len > 0) allocator.free(self.sum);
+        self.* = .{};
+    }
+
+    inline fn lookupInt(self: *const SummedAreaTable, x_in: i32, y_in: i32) f64 {
+        if (x_in <= 0 or y_in <= 0) return 0.0;
+        const x: usize = @intCast(@min(x_in - 1, self.nx - 1));
+        const y: usize = @intCast(@min(y_in - 1, self.ny - 1));
+        return self.sum[y * @as(usize, @intCast(self.nx)) + x];
+    }
+
+    fn lookup(self: *const SummedAreaTable, x: Float, y: Float) f64 {
+        const sx: f64 = @as(f64, @floatCast(types.fclamp(x, 0.0, 1.0))) * @as(f64, @floatFromInt(self.nx));
+        const sy: f64 = @as(f64, @floatCast(types.fclamp(y, 0.0, 1.0))) * @as(f64, @floatFromInt(self.ny));
+        const x0: i32 = @intFromFloat(sx);
+        const y0: i32 = @intFromFloat(sy);
+        const v00 = self.lookupInt(x0, y0);
+        const v10 = self.lookupInt(x0 + 1, y0);
+        const v01 = self.lookupInt(x0, y0 + 1);
+        const v11 = self.lookupInt(x0 + 1, y0 + 1);
+        const dx = sx - @as(f64, @floatFromInt(x0));
+        const dy = sy - @as(f64, @floatFromInt(y0));
+        return (1.0 - dx) * (1.0 - dy) * v00 + (1.0 - dx) * dy * v01 +
+            dx * (1.0 - dy) * v10 + dx * dy * v11;
+    }
+
+    pub fn integral(self: *const SummedAreaTable, extent: Bounds2) Float {
+        if (self.sum.len == 0 or self.nx <= 0 or self.ny <= 0) return 0.0;
+        const s = (self.lookup(extent.pmax.x, extent.pmax.y) -
+            self.lookup(extent.pmin.x, extent.pmax.y)) +
+            (self.lookup(extent.pmin.x, extent.pmin.y) -
+                self.lookup(extent.pmax.x, extent.pmin.y));
+        const area_n: f64 = @floatFromInt(@as(i64, self.nx) * @as(i64, self.ny));
+        return @floatCast(types.f64Max(s / area_n, 0.0));
+    }
+};
+
+pub const WindowedPC2DSample = struct {
+    p: Vec2,
+    pdf: Float,
+};
+
+/// Exact pbrt-v4 WindowedPiecewiseConstant2D backed by an FP64 SummedAreaTable.
+pub const WindowedPiecewiseConstant2D = struct {
+    sat: SummedAreaTable = .{},
+    func: []Float = &.{},
+    nx: i32 = 0,
+    ny: i32 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, func_in: []const Float, nx: i32, ny: i32) !WindowedPiecewiseConstant2D {
+        if (nx <= 0 or ny <= 0 or func_in.len == 0) {
+            return .{ .sat = .{}, .func = &.{}, .nx = nx, .ny = ny };
+        }
+        const n: usize = @as(usize, @intCast(nx)) * @as(usize, @intCast(ny));
+        const func = try allocator.alloc(Float, n);
+        errdefer allocator.free(func);
+        @memcpy(func, func_in[0..n]);
+        const sat = try SummedAreaTable.init(allocator, func, nx, ny);
+        return .{ .sat = sat, .func = func, .nx = nx, .ny = ny };
+    }
+
+    pub fn deinit(self: *WindowedPiecewiseConstant2D, allocator: std.mem.Allocator) void {
+        self.sat.deinit(allocator);
+        if (self.func.len > 0) allocator.free(self.func);
+        self.* = .{};
+    }
+
+    pub inline fn eval(self: *const WindowedPiecewiseConstant2D, p: Vec2) Float {
+        const ix: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(p.x * @as(Float, @floatFromInt(self.nx)))), 0, self.nx - 1));
+        const iy: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(p.y * @as(Float, @floatFromInt(self.ny)))), 0, self.ny - 1));
+        return self.func[iy * @as(usize, @intCast(self.nx)) + ix];
+    }
+
+    fn sampleBisectX(sat: *const SummedAreaTable, b: Bounds2, b_int: Float, u: Float, nx: i32) Float {
+        var lo = b.pmin.x;
+        var hi = b.pmax.x;
+        const nxf: Float = @floatFromInt(nx);
+        var iter: i32 = 0;
+        while (iter < 64 and (m.cfCeil(nxf * hi) - m.cfFloor(nxf * lo) > 1.0)) : (iter += 1) {
+            const mid = 0.5 * (lo + hi);
+            var bx = b;
+            bx.pmax.x = mid;
+            const pm = sat.integral(bx) / b_int;
+            if (pm > u) hi = mid else lo = mid;
+        }
+        var b_lo = b;
+        b_lo.pmax.x = lo;
+        var b_hi = b;
+        b_hi.pmax.x = hi;
+        const plo = sat.integral(b_lo) / b_int;
+        const phi = sat.integral(b_hi) / b_int;
+        const den = phi - plo;
+        const t = if (den > 0.0) ((u - plo) / den) else 0.5;
+        return types.fclamp(types.flerp(t, lo, hi), lo, hi);
+    }
+
+    fn sampleBisectY(sat: *const SummedAreaTable, b_cond: Bounds2, cond_int: Float, u: Float, ny: i32) Float {
+        var lo = b_cond.pmin.y;
+        var hi = b_cond.pmax.y;
+        const nyf: Float = @floatFromInt(ny);
+        var iter: i32 = 0;
+        while (iter < 64 and (m.cfCeil(nyf * hi) - m.cfFloor(nyf * lo) > 1.0)) : (iter += 1) {
+            const mid = 0.5 * (lo + hi);
+            var by = b_cond;
+            by.pmax.y = mid;
+            const pm = sat.integral(by) / cond_int;
+            if (pm > u) hi = mid else lo = mid;
+        }
+        var b_lo = b_cond;
+        b_lo.pmax.y = lo;
+        var b_hi = b_cond;
+        b_hi.pmax.y = hi;
+        const plo = sat.integral(b_lo) / cond_int;
+        const phi = sat.integral(b_hi) / cond_int;
+        const den = phi - plo;
+        const t = if (den > 0.0) ((u - plo) / den) else 0.5;
+        return types.fclamp(types.flerp(t, lo, hi), lo, hi);
+    }
+
+    pub fn sample(self: *const WindowedPiecewiseConstant2D, u: Vec2, b: Bounds2) ?WindowedPC2DSample {
+        if (self.func.len == 0) return null;
+        const b_int = self.sat.integral(b);
+        if (!(b_int > 0.0)) return null;
+
+        var p: Vec2 = .{};
+        p.x = sampleBisectX(&self.sat, b, b_int, u.x, self.nx);
+
+        const nxf: Float = @floatFromInt(self.nx);
+        const inv_nx = 1.0 / nxf;
+        var cx0 = m.cfFloor(p.x * nxf) * inv_nx;
+        var cx1 = m.cfCeil(p.x * nxf) * inv_nx;
+        if (cx0 == cx1) {
+            if (cx1 < 1.0) cx1 = types.fmin(1.0, cx1 + inv_nx) else cx0 = types.fmax(0.0, cx0 - inv_nx);
+        }
+        const b_cond = Bounds2{
+            .pmin = Vec2.init(cx0, b.pmin.y),
+            .pmax = Vec2.init(cx1, b.pmax.y),
+        };
+        const cond_int = self.sat.integral(b_cond);
+        if (!(cond_int > 0.0)) return null;
+
+        p.y = sampleBisectY(&self.sat, b_cond, cond_int, u.y, self.ny);
+        return .{ .p = p, .pdf = self.eval(p) / b_int };
+    }
+
+    /// v4 WindowedPiecewiseConstant2D::PDF evaluates the numerator at p;
+    /// b controls the normalization, not the lookup (used by BDPT InfiniteLightDensity).
+    pub fn windowDensity(self: *const WindowedPiecewiseConstant2D, p: Vec2, b: Bounds2) Float {
+        if (self.func.len == 0) return 0.0;
+        const func_int = self.sat.integral(b);
+        if (!(func_int > 0.0)) return 0.0;
+        return self.eval(p) / func_int;
+    }
+
+    pub fn pdf(self: *const WindowedPiecewiseConstant2D, p: Vec2, b: Bounds2) Float {
+        if (p.x < b.pmin.x or p.x > b.pmax.x or p.y < b.pmin.y or p.y > b.pmax.y) return 0.0;
+        return self.windowDensity(p, b);
+    }
+};
+
+// ============================================================================
+// 2. Image Lookup & Wrapping Helpers (Clamp, Repeat, OctahedralSphere)
+// ============================================================================
+
+const ImgWrapMode = enum(u8) {
+    clamp = 0,
+    repeat,
+    octahedral,
+};
+
+inline fn imgRemapCoords(px: *i32, py: *i32, w: i32, h: i32, wrap: ImgWrapMode) void {
+    var x = px.*;
+    var y = py.*;
+    switch (wrap) {
+        .octahedral => {
+            if (x < 0) {
+                x = -x;
+                y = h - 1 - y;
+            } else if (x >= w) {
+                x = 2 * w - 1 - x;
+                y = h - 1 - y;
+            }
+            if (y < 0) {
+                x = w - 1 - x;
+                y = -y;
+            } else if (y >= h) {
+                x = w - 1 - x;
+                y = 2 * h - 1 - y;
+            }
+            if (w == 1) x = 0;
+            if (h == 1) y = 0;
+            px.* = std.math.clamp(x, 0, w - 1);
+            py.* = std.math.clamp(y, 0, h - 1);
+        },
+        .repeat => {
+            px.* = vm.modI32(x, w);
+            py.* = vm.modI32(y, h);
+        },
+        .clamp => {
+            px.* = std.math.clamp(x, 0, w - 1);
+            py.* = std.math.clamp(y, 0, h - 1);
+        },
+    }
+}
+
+inline fn imgGetChannel(img: *const Image, x_in: i32, y_in: i32, c_in: i32, wrap: ImgWrapMode) Float {
+    if (img.width <= 0 or img.height <= 0 or img.n_channels <= 0) return 0.0;
+    var c = c_in;
+    if (c < 0) c = 0;
+    if (c >= img.n_channels) c = img.n_channels - 1;
+    var x = x_in;
+    var y = y_in;
+    imgRemapCoords(&x, &y, img.width, img.height, wrap);
+    const idx: usize = (@as(usize, @intCast(y)) * @as(usize, @intCast(img.width)) + @as(usize, @intCast(x))) *
+        @as(usize, @intCast(img.n_channels)) + @as(usize, @intCast(c));
+    if (img.pixels_f32) |pf| {
+        return @floatCast(pf[idx]);
+    }
+    if (img.pixels_u8) |pu| {
+        return spec.srgbToLinear(@as(Float, @floatFromInt(pu[idx])) * (1.0 / 255.0));
+    }
+    return 0.0;
+}
+
+fn imgLookupNearestRgb(img: *const Image, uv: Vec2, wrap: ImgWrapMode) Vec3 {
+    if (img.width <= 0 or img.height <= 0) return Vec3.zero();
+    const xi: i32 = @intFromFloat(m.cfFloor(uv.x * @as(Float, @floatFromInt(img.width))));
+    const yi: i32 = @intFromFloat(m.cfFloor(uv.y * @as(Float, @floatFromInt(img.height))));
+    if (img.n_channels == 1) {
+        const v = imgGetChannel(img, xi, yi, 0, wrap);
+        return Vec3.init(v, v, v);
+    }
+    return Vec3.init(
+        imgGetChannel(img, xi, yi, 0, wrap),
+        imgGetChannel(img, xi, yi, 1, wrap),
+        imgGetChannel(img, xi, yi, 2, wrap),
+    );
+}
+
+fn imgLookupNearestCh0(img: *const Image, uv: Vec2, wrap: ImgWrapMode) Float {
+    if (img.width <= 0 or img.height <= 0) return 0.0;
+    const xi: i32 = @intFromFloat(m.cfFloor(uv.x * @as(Float, @floatFromInt(img.width))));
+    const yi: i32 = @intFromFloat(m.cfFloor(uv.y * @as(Float, @floatFromInt(img.height))));
+    return imgGetChannel(img, xi, yi, 0, wrap);
+}
+
+fn imgBilerpRgb(img: *const Image, uv: Vec2, wrap: ImgWrapMode) Vec3 {
+    if (img.width <= 0 or img.height <= 0) return Vec3.zero();
+    const x = uv.x * @as(Float, @floatFromInt(img.width)) - 0.5;
+    const y = uv.y * @as(Float, @floatFromInt(img.height)) - 0.5;
+    const xi: i32 = @intFromFloat(m.cfFloor(x));
+    const yi: i32 = @intFromFloat(m.cfFloor(y));
+    const dx = x - @as(Float, @floatFromInt(xi));
+    const dy = y - @as(Float, @floatFromInt(yi));
+    const omx = 1.0 - dx;
+    const omy = 1.0 - dy;
+    const w00 = omx * omy;
+    const w10 = dx * omy;
+    const w01 = omx * dy;
+    const w11 = dx * dy;
+    var out: [3]Float = undefined;
+    for (0..3) |c| {
+        const ch: i32 = if (img.n_channels == 1) 0 else @intCast(c);
+        const v0 = imgGetChannel(img, xi, yi, ch, wrap);
+        const v1 = imgGetChannel(img, xi + 1, yi, ch, wrap);
+        const v2 = imgGetChannel(img, xi, yi + 1, ch, wrap);
+        const v3 = imgGetChannel(img, xi + 1, yi + 1, ch, wrap);
+        out[c] = m.cfFma(w11, v3, m.cfFma(w01, v2, m.cfFma(w00, v0, w10 * v1)));
+    }
+    return Vec3.init(out[0], out[1], out[2]);
+}
+
+inline fn imgPixelAvg(img: *const Image, x: i32, y: i32) Float {
+    if (img.n_channels == 1) {
+        return types.fmax(0.0, imgGetChannel(img, x, y, 0, .clamp));
+    }
+    const r = types.fmax(0.0, imgGetChannel(img, x, y, 0, .clamp));
+    const g = types.fmax(0.0, imgGetChannel(img, x, y, 1, .clamp));
+    const b = types.fmax(0.0, imgGetChannel(img, x, y, 2, .clamp));
+    return (r + g + b) / 3.0;
+}
+
+// ============================================================================
+// 3. Self-Contained LightShape (Triangle, BilinearPatch, Sphere, Disk, Cylinder)
+// ============================================================================
+
+const tri_min_sph_area: Float = 3e-4;
+const tri_max_sph_area: Float = 6.22;
+const blp_min_sph_area: Float = 1e-4;
+
+pub const LightShapeKind = enum(u8) {
+    none = 0,
+    triangle,
+    blp,
+    sphere,
+    disk,
+    cylinder,
+};
+
+pub const LightShapeSample = struct {
+    p: Vec3 = .{},
+    p_err: Vec3 = .{},
+    n: Vec3 = .{},
+    uv: Vec2 = .{},
+    pdf: Float = 0.0,
+    valid: bool = false,
+};
+
+const LightShapeHit = struct {
+    p: Vec3 = .{},
+    n: Vec3 = .{},
+    uv: Vec2 = .{},
+    t: Float = 0.0,
+    hit: bool = false,
+};
+
+pub const LightShapeTriangle = struct {
+    p0: Vec3 = .{},
+    p1: Vec3 = .{},
+    p2: Vec3 = .{},
+    uv0: Vec2 = .{},
+    uv1: Vec2 = .{},
+    uv2: Vec2 = .{},
+    n0: Vec3 = .{},
+    n1: Vec3 = .{},
+    n2: Vec3 = .{},
+    has_n: bool = false,
+    has_uv: bool = false,
+};
+
+pub const LightShapeBlp = struct {
+    p00: Vec3 = .{},
+    p10: Vec3 = .{},
+    p01: Vec3 = .{},
+    p11: Vec3 = .{},
+    uv: [4]Vec2 = .{ .{}, .{}, .{}, .{} }, // uv00, uv10, uv01, uv11
+    n: [4]Vec3 = .{ .{}, .{}, .{}, .{} }, // n00,  n10,  n01,  n11
+    has_n: bool = false,
+    has_uv: bool = false,
+    is_rectangle: bool = false,
+    emission_distrib: ?*const PiecewiseConstant2D = null,
+    owned_distrib: ?*PiecewiseConstant2D = null,
+};
+
+pub const LightShapeSphere = struct {
+    render_from_obj: Transform = Transform.identity(),
+    radius: Float = 1.0,
+    zmin: Float = -1.0,
+    zmax: Float = 1.0,
+    phimax: Float = 2.0 * types.pi, // radians
+    theta_zmin: Float = types.pi,
+    theta_zmax: Float = 0.0,
+};
+
+pub const LightShapeDisk = struct {
+    render_from_obj: Transform = Transform.identity(),
+    height: Float = 0.0,
+    radius: Float = 1.0,
+    inner_radius: Float = 0.0,
+    phimax: Float = 2.0 * types.pi, // radians
+};
+
+pub const LightShapeCylinder = struct {
+    render_from_obj: Transform = Transform.identity(),
+    radius: Float = 1.0,
+    zmin: Float = -1.0,
+    zmax: Float = 1.0,
+    phimax: Float = 2.0 * types.pi, // radians
+};
+
+fn blpIsRectangle(p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3) bool {
+    if (Vec3.distSq(p00, p01) == 0.0 or Vec3.distSq(p01, p11) == 0.0 or
+        Vec3.distSq(p11, p10) == 0.0 or Vec3.distSq(p10, p00) == 0.0)
+    {
+        return false;
+    }
+    const cr = Vec3.cross(p10.sub(p00), p01.sub(p00));
+    if (cr.lenSq() == 0.0) return false;
+    const n = cr.norm();
+    if (Vec3.absDot(p11.sub(p00).norm(), n) > 1e-5) return false;
+    const pc = p00.add(p01).add(p10.add(p11)).scale(0.25);
+    const d2 = [4]Float{
+        Vec3.distSq(p00, pc),
+        Vec3.distSq(p01, pc),
+        Vec3.distSq(p10, pc),
+        Vec3.distSq(p11, pc),
+    };
+    if (d2[0] <= 0.0) return false;
+    for (1..4) |idx| {
+        if (m.cfFabs(d2[idx] - d2[0]) / d2[0] > 1e-4) return false;
+    }
+    return true;
+}
+
+fn invertBilinear2d(p: Vec2, vert: [4]Vec2) Vec2 {
+    // vert in parametric layout: 0=uv00, 1=uv10, 2=uv01, 3=uv11
+    const a = vert[0];
+    const b = vert[1];
+    const c = vert[3];
+    const d = vert[2];
+    const e = b.sub(a);
+    const f = d.sub(a);
+    const g = a.sub(b).add(c.sub(d));
+    const h = p.sub(a);
+
+    const k2 = vm.diffOfProducts(g.x, f.y, g.y, f.x);
+    const k1 = vm.diffOfProducts(e.x, f.y, e.y, f.x) + vm.diffOfProducts(h.x, g.y, h.y, g.x);
+    const k0 = vm.diffOfProducts(h.x, e.y, h.y, e.x);
+
+    if (m.cfFabs(k2) < 0.001) {
+        if (k1 == 0.0) return Vec2.init(0.0, 0.0);
+        if (m.cfFabs(e.x * k1 - g.x * k0) < 1e-5) {
+            const den = e.y * k1 - g.y * k0;
+            return Vec2.init(if (den != 0.0) ((h.y * k1 + f.y * k0) / den) else 0.0, -k0 / k1);
+        }
+        return Vec2.init((h.x * k1 + f.x * k0) / (e.x * k1 - g.x * k0), -k0 / k1);
+    }
+
+    const roots = vm.quadratic(k2, k1, k0) orelse return Vec2.init(0.0, 0.0);
+    const v0 = roots.t0;
+    const v1 = roots.t1;
+    const den0 = e.x + g.x * v0;
+    const param_u: Float = if (den0 != 0.0) ((h.x - f.x * v0) / den0) else -1.0;
+    if (param_u < 0.0 or param_u > 1.0 or v0 < 0.0 or v0 > 1.0) {
+        const den1 = e.x + g.x * v1;
+        return Vec2.init(if (den1 != 0.0) ((h.x - f.x * v1) / den1) else 0.0, v1);
+    }
+    return Vec2.init(param_u, v0);
+}
+
+pub const LightShape = struct {
+    reverse_orientation: bool = false,
+    face_index: i32 = 0,
+    area: Float = 0.0,
+    data: Data = .none,
+
+    pub const Data = union(LightShapeKind) {
+        none: void,
+        triangle: LightShapeTriangle,
+        blp: LightShapeBlp,
+        sphere: LightShapeSphere,
+        disk: LightShapeDisk,
+        cylinder: LightShapeCylinder,
+    };
+
+    pub inline fn kind(self: *const LightShape) LightShapeKind {
+        return std.meta.activeTag(self.data);
+    }
+
+    pub fn triangle(
+        p0: Vec3,
+        p1: Vec3,
+        p2: Vec3,
+        uv3: ?[3]Vec2,
+        n3: ?[3]Vec3,
+        face_index: i32,
+        reverse_orientation: bool,
+    ) LightShape {
+        var tri = LightShapeTriangle{
+            .p0 = p0,
+            .p1 = p1,
+            .p2 = p2,
+        };
+        if (uv3) |uvs| {
+            tri.uv0 = uvs[0];
+            tri.uv1 = uvs[1];
+            tri.uv2 = uvs[2];
+            tri.has_uv = true;
+        } else {
+            tri.uv0 = Vec2.init(0.0, 0.0);
+            tri.uv1 = Vec2.init(1.0, 0.0);
+            tri.uv2 = Vec2.init(1.0, 1.0);
+            tri.has_uv = false;
+        }
+        if (n3) |ns| {
+            tri.n0 = ns[0];
+            tri.n1 = ns[1];
+            tri.n2 = ns[2];
+            tri.has_n = true;
+        }
+        return .{
+            .reverse_orientation = reverse_orientation,
+            .face_index = face_index,
+            .area = 0.5 * Vec3.cross(p1.sub(p0), p2.sub(p0)).len(),
+            .data = .{ .triangle = tri },
+        };
+    }
+
+    pub fn blp(
+        p00: Vec3,
+        p10: Vec3,
+        p01: Vec3,
+        p11: Vec3,
+        uv4: ?[4]Vec2,
+        n4: ?[4]Vec3,
+        face_index: i32,
+        reverse_orientation: bool,
+    ) LightShape {
+        const is_rect = blpIsRectangle(p00, p10, p01, p11);
+        var area_val: Float = 0.0;
+        if (is_rect) {
+            area_val = Vec3.dist(p00, p01) * Vec3.dist(p00, p10);
+        } else {
+            var pts: [4][4]Vec3 = undefined;
+            for (0..4) |row_i| {
+                const uu = @as(Float, @floatFromInt(row_i)) / 3.0;
+                for (0..4) |col_j| {
+                    const vv = @as(Float, @floatFromInt(col_j)) / 3.0;
+                    pts[row_i][col_j] = Vec3.lerp(uu, Vec3.lerp(vv, p00, p01), Vec3.lerp(vv, p10, p11));
+                }
+            }
+            for (0..3) |row_i| {
+                for (0..3) |col_j| {
+                    area_val += 0.5 * Vec3.cross(
+                        pts[row_i + 1][col_j + 1].sub(pts[row_i][col_j]),
+                        pts[row_i + 1][col_j].sub(pts[row_i][col_j + 1]),
+                    ).len();
+                }
+            }
+        }
+        var b = LightShapeBlp{
+            .p00 = p00,
+            .p10 = p10,
+            .p01 = p01,
+            .p11 = p11,
+            .is_rectangle = is_rect,
+        };
+        if (uv4) |uvs| {
+            b.uv = uvs;
+            b.has_uv = true;
+        } else {
+            b.uv = .{
+                Vec2.init(0.0, 0.0),
+                Vec2.init(1.0, 0.0),
+                Vec2.init(0.0, 1.0),
+                Vec2.init(1.0, 1.0),
+            };
+            b.has_uv = false;
+        }
+        if (n4) |ns| {
+            b.n = ns;
+            b.has_n = true;
+        }
+        return .{
+            .reverse_orientation = reverse_orientation,
+            .face_index = face_index,
+            .area = area_val,
+            .data = .{ .blp = b },
+        };
+    }
+
+    pub fn blpSetImageDistrib(self: *LightShape, allocator: std.mem.Allocator, img: *const Image) !void {
+        if (self.data != .blp or img.width <= 0 or img.height <= 0) return;
+        const b = &self.data.blp;
+        if (b.owned_distrib) |old| {
+            old.deinit(allocator);
+            allocator.destroy(old);
+            b.owned_distrib = null;
+            b.emission_distrib = null;
+        }
+        const w: usize = @intCast(img.width);
+        const h: usize = @intCast(img.height);
+        const vals = try allocator.alloc(Float, w * h);
+        defer allocator.free(vals);
+        // DiffuseAreaLight::L flips uv.y -> 1 - uv.y, so row y in parametric space maps to h-1-y in image.
+        for (0..h) |y| {
+            const iy: i32 = img.height - 1 - @as(i32, @intCast(y));
+            for (0..w) |x| {
+                vals[y * w + x] = imgPixelAvg(img, @intCast(x), iy);
+            }
+        }
+        const pc = try allocator.create(PiecewiseConstant2D);
+        errdefer allocator.destroy(pc);
+        pc.* = try PiecewiseConstant2D.init(
+            allocator,
+            vals,
+            w,
+            h,
+            Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) },
+        );
+        b.owned_distrib = pc;
+        b.emission_distrib = pc;
+    }
+
+    pub fn sphere(
+        render_from_obj: Transform,
+        radius: Float,
+        zmin: Float,
+        zmax: Float,
+        phimax_deg: Float,
+        reverse_orientation: bool,
+    ) LightShape {
+        const zlo = types.fclamp(types.fmin(zmin, zmax), -radius, radius);
+        const zhi = types.fclamp(types.fmax(zmin, zmax), -radius, radius);
+        const phimax = vm.radians(types.fclamp(phimax_deg, 0.0, 360.0));
+        return .{
+            .reverse_orientation = reverse_orientation,
+            .face_index = 0,
+            .area = phimax * radius * (zhi - zlo),
+            .data = .{ .sphere = .{
+                .render_from_obj = render_from_obj,
+                .radius = radius,
+                .zmin = zlo,
+                .zmax = zhi,
+                .phimax = phimax,
+                .theta_zmin = m.cfSafeAcos(types.fclamp(zlo / radius, -1.0, 1.0)),
+                .theta_zmax = m.cfSafeAcos(types.fclamp(zhi / radius, -1.0, 1.0)),
+            } },
+        };
+    }
+
+    pub fn disk(
+        render_from_obj: Transform,
+        height: Float,
+        radius: Float,
+        inner_radius: Float,
+        phimax_deg: Float,
+        reverse_orientation: bool,
+    ) LightShape {
+        const ir = types.fclamp(inner_radius, 0.0, radius);
+        const phimax = vm.radians(types.fclamp(phimax_deg, 0.0, 360.0));
+        return .{
+            .reverse_orientation = reverse_orientation,
+            .face_index = 0,
+            .area = phimax * 0.5 * (radius * radius - ir * ir),
+            .data = .{ .disk = .{
+                .render_from_obj = render_from_obj,
+                .height = height,
+                .radius = radius,
+                .inner_radius = ir,
+                .phimax = phimax,
+            } },
+        };
+    }
+
+    pub fn cylinder(
+        render_from_obj: Transform,
+        radius: Float,
+        zmin: Float,
+        zmax: Float,
+        phimax_deg: Float,
+        reverse_orientation: bool,
+    ) LightShape {
+        const zlo = types.fmin(zmin, zmax);
+        const zhi = types.fmax(zmin, zmax);
+        const phimax = vm.radians(types.fclamp(phimax_deg, 0.0, 360.0));
+        return .{
+            .reverse_orientation = reverse_orientation,
+            .face_index = 0,
+            .area = (zhi - zlo) * radius * phimax,
+            .data = .{ .cylinder = .{
+                .render_from_obj = render_from_obj,
+                .radius = radius,
+                .zmin = zlo,
+                .zmax = zhi,
+                .phimax = phimax,
+            } },
+        };
+    }
+
+    pub fn deinit(self: *LightShape, allocator: std.mem.Allocator) void {
+        if (self.data == .blp) {
+            if (self.data.blp.owned_distrib) |pc| {
+                pc.deinit(allocator);
+                allocator.destroy(pc);
+                self.data.blp.owned_distrib = null;
+                self.data.blp.emission_distrib = null;
+            }
+        }
+        self.* = .{};
+    }
+
+    pub fn bounds(self: *const LightShape) Bounds3 {
+        return switch (self.data) {
+            .triangle => |t| Bounds3.init(t.p0, t.p1).unionPt(t.p2),
+            .blp => |b| Bounds3.init(b.p00, b.p01).unionBox(Bounds3.init(b.p10, b.p11)),
+            .sphere => |s| s.render_from_obj.applyBounds(Bounds3{
+                .pmin = Vec3.init(-s.radius, -s.radius, s.zmin),
+                .pmax = Vec3.init(s.radius, s.radius, s.zmax),
+            }),
+            .disk => |d| d.render_from_obj.applyBounds(Bounds3{
+                .pmin = Vec3.init(-d.radius, -d.radius, d.height),
+                .pmax = Vec3.init(d.radius, d.radius, d.height),
+            }),
+            .cylinder => |c| c.render_from_obj.applyBounds(Bounds3{
+                .pmin = Vec3.init(-c.radius, -c.radius, c.zmin),
+                .pmax = Vec3.init(c.radius, c.radius, c.zmax),
+            }),
+            .none => Bounds3.empty(),
+        };
+    }
+
+    pub fn normalBounds(self: *const LightShape) DirectionCone {
+        return switch (self.data) {
+            .triangle => |t| blk: {
+                var n = Vec3.cross(t.p1.sub(t.p0), t.p2.sub(t.p0)).norm();
+                if (t.has_n) {
+                    const ns = t.n0.add(t.n1).add(t.n2);
+                    n = n.faceForward(ns);
+                } else if (self.reverse_orientation) {
+                    n = n.neg();
+                }
+                break :blk DirectionCone.init(n, 1.0);
+            },
+            .blp => |b| blk: {
+                const p00 = b.p00;
+                const p10 = b.p10;
+                const p01 = b.p01;
+                const p11 = b.p11;
+                if (Vec3.distSq(p00, p10) == 0.0 or Vec3.distSq(p10, p11) == 0.0 or
+                    Vec3.distSq(p11, p01) == 0.0 or Vec3.distSq(p01, p00) == 0.0)
+                {
+                    const dpdu = Vec3.lerp(0.5, p10, p11).sub(Vec3.lerp(0.5, p00, p01));
+                    const dpdv = Vec3.lerp(0.5, p01, p11).sub(Vec3.lerp(0.5, p00, p10));
+                    var n = Vec3.cross(dpdu, dpdv).norm();
+                    if (b.has_n) {
+                        const ns = b.n[0].add(b.n[1]).add(b.n[2].add(b.n[3]));
+                        n = n.faceForward(ns);
+                    } else if (self.reverse_orientation) {
+                        n = n.neg();
+                    }
+                    break :blk DirectionCone.init(n, 1.0);
+                }
+                var n00 = Vec3.cross(p10.sub(p00), p01.sub(p00)).norm();
+                var n10 = Vec3.cross(p11.sub(p10), p00.sub(p10)).norm();
+                var n01 = Vec3.cross(p00.sub(p01), p11.sub(p01)).norm();
+                var n11 = Vec3.cross(p01.sub(p11), p10.sub(p11)).norm();
+                if (b.has_n) {
+                    n00 = n00.faceForward(b.n[0]);
+                    n10 = n10.faceForward(b.n[1]);
+                    n01 = n01.faceForward(b.n[2]);
+                    n11 = n11.faceForward(b.n[3]);
+                } else if (self.reverse_orientation) {
+                    n00 = n00.neg();
+                    n10 = n10.neg();
+                    n01 = n01.neg();
+                    n11 = n11.neg();
+                }
+                const n = n00.add(n10).add(n01.add(n11)).norm();
+                const ct = types.fmin(
+                    types.fmin(Vec3.dot(n, n00), Vec3.dot(n, n01)),
+                    types.fmin(Vec3.dot(n, n10), Vec3.dot(n, n11)),
+                );
+                break :blk DirectionCone.init(n, types.fclamp(ct, -1.0, 1.0));
+            },
+            .disk => |d| blk: {
+                var n = d.render_from_obj.applyNormal(Vec3.init(0.0, 0.0, 1.0)).norm();
+                if (self.reverse_orientation) n = n.neg();
+                break :blk DirectionCone.init(n, 1.0);
+            },
+            .sphere, .cylinder, .none => DirectionCone.entireSphere(),
+        };
+    }
+
+    fn intersectTri(self: *const LightShape, t: *const LightShapeTriangle, ray: Ray) LightShapeHit {
+        var out = LightShapeHit{};
+        const p0 = t.p0;
+        const p1 = t.p1;
+        const p2 = t.p2;
+        if (Vec3.cross(p2.sub(p0), p1.sub(p0)).lenSq() == 0.0) return out;
+
+        const p0t = p0.sub(ray.o);
+        const p1t = p1.sub(ray.o);
+        const p2t = p2.sub(ray.o);
+
+        const kz = ray.d.abs().maxDim();
+        var kx: i32 = if (kz + 1 == 3) 0 else (kz + 1);
+        var ky: i32 = if (kx + 1 == 3) 0 else (kx + 1);
+        const dz = ray.d.comp(kz);
+        if (dz == 0.0) return out;
+        if (dz < 0.0) {
+            const tmp = kx;
+            kx = ky;
+            ky = tmp;
+        }
+
+        const sx = -ray.d.comp(kx) / dz;
+        const sy = -ray.d.comp(ky) / dz;
+        const sz = 1.0 / dz;
+
+        const p0x = m.cfFma(sx, p0t.comp(kz), p0t.comp(kx));
+        const p0y = m.cfFma(sy, p0t.comp(kz), p0t.comp(ky));
+        const p1x = m.cfFma(sx, p1t.comp(kz), p1t.comp(kx));
+        const p1y = m.cfFma(sy, p1t.comp(kz), p1t.comp(ky));
+        const p2x = m.cfFma(sx, p2t.comp(kz), p2t.comp(kx));
+        const p2y = m.cfFma(sy, p2t.comp(kz), p2t.comp(ky));
+
+        var e0 = vm.diffOfProducts(p1x, p2y, p1y, p2x);
+        var e1 = vm.diffOfProducts(p2x, p0y, p2y, p0x);
+        var e2 = vm.diffOfProducts(p0x, p1y, p0y, p1x);
+        if (e0 == 0.0 or e1 == 0.0 or e2 == 0.0) {
+            e0 = @floatCast(@as(f64, @floatCast(p1x)) * @as(f64, @floatCast(p2y)) -
+                @as(f64, @floatCast(p1y)) * @as(f64, @floatCast(p2x)));
+            e1 = @floatCast(@as(f64, @floatCast(p2x)) * @as(f64, @floatCast(p0y)) -
+                @as(f64, @floatCast(p2y)) * @as(f64, @floatCast(p0x)));
+            e2 = @floatCast(@as(f64, @floatCast(p0x)) * @as(f64, @floatCast(p1y)) -
+                @as(f64, @floatCast(p0y)) * @as(f64, @floatCast(p1x)));
+        }
+        if ((e0 < 0.0 or e1 < 0.0 or e2 < 0.0) and (e0 > 0.0 or e1 > 0.0 or e2 > 0.0)) return out;
+        const det = e0 + e1 + e2;
+        if (det == 0.0) return out;
+
+        const p0z = sz * p0t.comp(kz);
+        const p1z = sz * p1t.comp(kz);
+        const p2z = sz * p2t.comp(kz);
+        const t_scaled = m.cfFma(e2, p2z, m.cfFma(e1, p1z, e0 * p0z));
+        if ((det < 0.0 and t_scaled >= 0.0) or (det > 0.0 and t_scaled <= 0.0)) return out;
+
+        const inv_det = 1.0 / det;
+        const b0 = e0 * inv_det;
+        const b1 = e1 * inv_det;
+        const b2 = e2 * inv_det;
+        const t_hit = t_scaled * inv_det;
+        if (!(t_hit > 0.0) or !m.cfIsfinite(t_hit)) return out;
+
+        var n = Vec3.cross(p1.sub(p0), p2.sub(p0)).norm();
+        if (t.has_n) {
+            const ns = t.n0.scale(b0).add(t.n1.scale(b1)).add(t.n2.scale(b2));
+            n = n.faceForward(ns);
+        } else if (self.reverse_orientation) {
+            n = n.neg();
+        }
+        out.p = p0.scale(b0).add(p1.scale(b1)).add(p2.scale(b2));
+        out.n = n;
+        out.uv = t.uv0.scale(b0).add(t.uv1.scale(b1)).add(t.uv2.scale(b2));
+        out.t = t_hit;
+        out.hit = true;
+        return out;
+    }
+
+    fn intersectBlp(self: *const LightShape, b: *const LightShapeBlp, ray: Ray) LightShapeHit {
+        var out = LightShapeHit{};
+        const hit = shapes.intersectBlpRaw(ray, types.inf, b.p00, b.p10, b.p01, b.p11) orelse return out;
+        const best_t = hit.t;
+        const best_u = hit.uv.x;
+        const best_v = hit.uv.y;
+
+        const pu0 = Vec3.lerp(best_v, b.p00, b.p01);
+        const pu1 = Vec3.lerp(best_v, b.p10, b.p11);
+        const p = Vec3.lerp(best_u, pu0, pu1);
+        const dpdu = pu1.sub(pu0);
+        const dpdv = Vec3.lerp(best_u, b.p01, b.p11).sub(Vec3.lerp(best_u, b.p00, b.p10));
+        var n = Vec3.cross(dpdu, dpdv).norm();
+        if (b.has_n) {
+            const ns = Vec3.lerp(best_u, Vec3.lerp(best_v, b.n[0], b.n[2]), Vec3.lerp(best_v, b.n[1], b.n[3]));
+            n = n.faceForward(ns);
+        } else if (self.reverse_orientation) {
+            n = n.neg();
+        }
+        var st = Vec2.init(best_u, best_v);
+        if (b.has_uv) {
+            st = Vec2.lerp(best_u, Vec2.lerp(best_v, b.uv[0], b.uv[2]), Vec2.lerp(best_v, b.uv[1], b.uv[3]));
+        }
+        out.p = p;
+        out.n = n;
+        out.uv = st;
+        out.t = best_t;
+        out.hit = true;
+        return out;
+    }
+
+    fn intersectSphere(self: *const LightShape, s: *const LightShapeSphere, ray: Ray) LightShapeHit {
+        var out = LightShapeHit{};
+        const ro = s.render_from_obj.applyInvRay(ray);
+        const ox: f64 = @floatCast(ro.o.x);
+        const oy: f64 = @floatCast(ro.o.y);
+        const oz: f64 = @floatCast(ro.o.z);
+        const dx: f64 = @floatCast(ro.d.x);
+        const dy: f64 = @floatCast(ro.d.y);
+        const dz: f64 = @floatCast(ro.d.z);
+        const r: f64 = @floatCast(s.radius);
+
+        const a = dx * dx + dy * dy + dz * dz;
+        const b = 2.0 * (dx * ox + dy * oy + dz * oz);
+        const c = ox * ox + oy * oy + oz * oz - r * r;
+        const disc = b * b - 4.0 * a * c;
+        if (disc < 0.0 or a == 0.0) return out;
+        const root = m.sqrt(disc);
+        const q = if (b < 0.0) (-0.5 * (b - root)) else (-0.5 * (b + root));
+        var t0 = q / a;
+        var t1 = if (q != 0.0) (c / q) else t0;
+        if (t0 > t1) {
+            const tmp = t0;
+            t0 = t1;
+            t1 = tmp;
+        }
+        if (t1 <= 0.0) return out;
+
+        const cands = [2]f64{ t0, t1 };
+        for (cands) |tc| {
+            if (tc <= 0.0) continue;
+            var ph = Vec3.init(
+                @floatCast(ox + tc * dx),
+                @floatCast(oy + tc * dy),
+                @floatCast(oz + tc * dz),
+            );
+            const plen = ph.len();
+            if (plen > 0.0) ph = ph.scale(s.radius / plen);
+            if (ph.x == 0.0 and ph.y == 0.0) ph.x = 1e-5 * s.radius;
+            var phi = m.cfAtan2(ph.y, ph.x);
+            if (phi < 0.0) phi += 2.0 * types.pi;
+            if ((s.zmin > -s.radius and ph.z < s.zmin) or
+                (s.zmax < s.radius and ph.z > s.zmax) or
+                phi > s.phimax)
+            {
+                continue;
+            }
+            var n = s.render_from_obj.applyNormal(ph).norm();
+            if (self.reverse_orientation) n = n.neg();
+            const theta = m.cfSafeAcos(ph.z / s.radius);
+            const v_span = s.theta_zmax - s.theta_zmin;
+            out.p = s.render_from_obj.applyPoint(ph);
+            out.n = n;
+            out.uv = Vec2.init(
+                if (s.phimax > 0.0) (phi / s.phimax) else 0.0,
+                if (v_span != 0.0) ((theta - s.theta_zmin) / v_span) else 0.0,
+            );
+            out.t = @floatCast(tc);
+            out.hit = true;
+            return out;
+        }
+        return out;
+    }
+
+    fn intersectDisk(self: *const LightShape, d: *const LightShapeDisk, ray: Ray) LightShapeHit {
+        var out = LightShapeHit{};
+        const ro = d.render_from_obj.applyInvRay(ray);
+        if (ro.d.z == 0.0) return out;
+        const t_hit = (d.height - ro.o.z) / ro.d.z;
+        if (!(t_hit > 0.0) or !m.cfIsfinite(t_hit)) return out;
+        var ph = ro.at(t_hit);
+        ph.z = d.height;
+        const dist2 = ph.x * ph.x + ph.y * ph.y;
+        if (dist2 > d.radius * d.radius or dist2 < d.inner_radius * d.inner_radius) return out;
+        var phi = m.cfAtan2(ph.y, ph.x);
+        if (phi < 0.0) phi += 2.0 * types.pi;
+        if (phi > d.phimax) return out;
+
+        var n = d.render_from_obj.applyNormal(Vec3.init(0.0, 0.0, 1.0)).norm();
+        if (self.reverse_orientation) n = n.neg();
+        const r_hit = m.cfSqrt(dist2);
+        const r_span = d.radius - d.inner_radius;
+        out.p = d.render_from_obj.applyPoint(ph);
+        out.n = n;
+        out.uv = Vec2.init(
+            if (d.phimax > 0.0) (phi / d.phimax) else 0.0,
+            if (r_span > 0.0) ((d.radius - r_hit) / r_span) else 0.0,
+        );
+        out.t = t_hit;
+        out.hit = true;
+        return out;
+    }
+
+    fn intersectCylinder(self: *const LightShape, cyl: *const LightShapeCylinder, ray: Ray) LightShapeHit {
+        var out = LightShapeHit{};
+        const ro = cyl.render_from_obj.applyInvRay(ray);
+        const ox: f64 = @floatCast(ro.o.x);
+        const oy: f64 = @floatCast(ro.o.y);
+        const oz: f64 = @floatCast(ro.o.z);
+        const dx: f64 = @floatCast(ro.d.x);
+        const dy: f64 = @floatCast(ro.d.y);
+        const dz: f64 = @floatCast(ro.d.z);
+        const r: f64 = @floatCast(cyl.radius);
+
+        const a = dx * dx + dy * dy;
+        const b = 2.0 * (dx * ox + dy * oy);
+        const c = ox * ox + oy * oy - r * r;
+        const disc = b * b - 4.0 * a * c;
+        if (disc < 0.0 or a == 0.0) return out;
+        const root = m.sqrt(disc);
+        const q = if (b < 0.0) (-0.5 * (b - root)) else (-0.5 * (b + root));
+        var t0 = q / a;
+        var t1 = if (q != 0.0) (c / q) else t0;
+        if (t0 > t1) {
+            const tmp = t0;
+            t0 = t1;
+            t1 = tmp;
+        }
+        if (t1 <= 0.0) return out;
+
+        const cands = [2]f64{ t0, t1 };
+        for (cands) |tc| {
+            if (tc <= 0.0) continue;
+            var ph = Vec3.init(
+                @floatCast(ox + tc * dx),
+                @floatCast(oy + tc * dy),
+                @floatCast(oz + tc * dz),
+            );
+            const hr = m.cfSqrt(ph.x * ph.x + ph.y * ph.y);
+            if (hr > 0.0) {
+                ph.x *= cyl.radius / hr;
+                ph.y *= cyl.radius / hr;
+            }
+            var phi = m.cfAtan2(ph.y, ph.x);
+            if (phi < 0.0) phi += 2.0 * types.pi;
+            if (ph.z < cyl.zmin or ph.z > cyl.zmax or phi > cyl.phimax) continue;
+            var n = cyl.render_from_obj.applyNormal(Vec3.init(ph.x, ph.y, 0.0)).norm();
+            if (self.reverse_orientation) n = n.neg();
+            const z_span = cyl.zmax - cyl.zmin;
+            out.p = cyl.render_from_obj.applyPoint(ph);
+            out.n = n;
+            out.uv = Vec2.init(
+                if (cyl.phimax > 0.0) (phi / cyl.phimax) else 0.0,
+                if (z_span > 0.0) ((ph.z - cyl.zmin) / z_span) else 0.0,
+            );
+            out.t = @floatCast(tc);
+            out.hit = true;
+            return out;
+        }
+        return out;
+    }
+
+    fn intersect(self: *const LightShape, ray: Ray) LightShapeHit {
+        return switch (self.data) {
+            .triangle => |*t| self.intersectTri(t, ray),
+            .blp => |*b| self.intersectBlp(b, ray),
+            .sphere => |*s| self.intersectSphere(s, ray),
+            .disk => |*d| self.intersectDisk(d, ray),
+            .cylinder => |*c| self.intersectCylinder(c, ray),
+            .none => .{},
+        };
+    }
+
+    pub fn sampleArea(self: *const LightShape, u: Vec2) LightShapeSample {
+        var ss = LightShapeSample{};
+        if (self.area <= 0.0) return ss;
+
+        switch (self.data) {
+            .triangle => |*t| {
+                const bary = samp.sampleUniformTriangle(u);
+                shapes.triangleSamplePoint(t.p0, t.p1, t.p2, bary, &ss.p, &ss.p_err);
+                var n = Vec3.cross(t.p1.sub(t.p0), t.p2.sub(t.p0)).norm();
+                if (t.has_n) {
+                    const ns = t.n0.scale(bary.x).add(t.n1.scale(bary.y)).add(t.n2.scale(bary.z));
+                    n = n.faceForward(ns);
+                } else if (self.reverse_orientation) {
+                    n = n.neg();
+                }
+                ss.n = n;
+                ss.uv = t.uv0.scale(bary.x).add(t.uv1.scale(bary.y)).add(t.uv2.scale(bary.z));
+                ss.pdf = 1.0 / self.area;
+                ss.valid = true;
+                return ss;
+            },
+            .blp => |*b| {
+                const p00 = b.p00;
+                const p10 = b.p10;
+                const p01 = b.p01;
+                const p11 = b.p11;
+                var pdf_uv: Float = 1.0;
+                var uv: Vec2 = undefined;
+                if (b.emission_distrib) |dist| {
+                    uv = dist.sample(u, &pdf_uv, null);
+                } else if (!b.is_rectangle) {
+                    const w = [4]Float{
+                        Vec3.cross(p10.sub(p00), p01.sub(p00)).len(),
+                        Vec3.cross(p10.sub(p00), p11.sub(p10)).len(),
+                        Vec3.cross(p01.sub(p00), p11.sub(p01)).len(),
+                        Vec3.cross(p11.sub(p10), p11.sub(p01)).len(),
+                    };
+                    uv = samp.sampleBilinear(u, w);
+                    pdf_uv = samp.bilinearPdf(uv, w);
+                } else {
+                    uv = u;
+                }
+                const pu0 = Vec3.lerp(uv.y, p00, p01);
+                const pu1 = Vec3.lerp(uv.y, p10, p11);
+                const p = Vec3.lerp(uv.x, pu0, pu1);
+                const dpdu = pu1.sub(pu0);
+                const dpdv = Vec3.lerp(uv.x, p01, p11).sub(Vec3.lerp(uv.x, p00, p10));
+                const cr = Vec3.cross(dpdu, dpdv);
+                const cr_len = cr.len();
+                if (cr_len <= 0.0) return ss;
+
+                var n = cr.scale(1.0 / cr_len);
+                if (b.has_n) {
+                    const ns = Vec3.lerp(uv.x, Vec3.lerp(uv.y, b.n[0], b.n[2]), Vec3.lerp(uv.y, b.n[1], b.n[3]));
+                    n = n.faceForward(ns);
+                } else if (self.reverse_orientation) {
+                    n = n.neg();
+                }
+                var st = uv;
+                if (b.has_uv) {
+                    st = Vec2.lerp(uv.x, Vec2.lerp(uv.y, b.uv[0], b.uv[2]), Vec2.lerp(uv.y, b.uv[1], b.uv[3]));
+                }
+                const p_abs = p00.abs().add(p01.abs()).add(p10.abs().add(p11.abs()));
+                ss.p = p;
+                ss.p_err = p_abs.scale(vm.gamma(6));
+                ss.n = n;
+                ss.uv = st;
+                ss.pdf = pdf_uv / cr_len;
+                ss.valid = true;
+                return ss;
+            },
+            .sphere => |*s| {
+                // Use Shape::Sample, including v4's full-surface mapping on cuts.
+                // The clipping parameters still enter the UVs and shape area.
+                const sph = shapes.Sphere{
+                    .render_from_obj = s.render_from_obj,
+                    .radius = s.radius,
+                    .inv_radius = if (s.radius != 0.0) (1.0 / s.radius) else 0.0,
+                    .z_min = s.zmin,
+                    .z_max = s.zmax,
+                    .theta_z_min = s.theta_zmin,
+                    .theta_z_max = s.theta_zmax,
+                    .phi_max = s.phimax,
+                    .reverse_orientation = self.reverse_orientation,
+                };
+                const shs = sph.sample(u);
+                return .{
+                    .p = shs.p,
+                    .p_err = shs.p_err,
+                    .n = shs.n,
+                    .uv = shs.uv,
+                    .pdf = shs.pdf,
+                    .valid = shs.valid,
+                };
+            },
+            .disk => |*d| {
+                const dsk = shapes.Disk{
+                    .render_from_obj = d.render_from_obj,
+                    .height = d.height,
+                    .radius = d.radius,
+                    .inner_radius = d.inner_radius,
+                    .phi_max = d.phimax,
+                    .reverse_orientation = self.reverse_orientation,
+                };
+                const shs = dsk.sample(u);
+                return .{
+                    .p = shs.p,
+                    .p_err = shs.p_err,
+                    .n = shs.n,
+                    .uv = shs.uv,
+                    .pdf = shs.pdf,
+                    .valid = shs.valid,
+                };
+            },
+            .cylinder => |*c| {
+                const z = types.flerp(u.x, c.zmin, c.zmax);
+                const phi = u.y * c.phimax;
+                const sc = m.cfSincos(phi);
+                var p_obj = Vec3.init(c.radius * sc.c, c.radius * sc.s, z);
+                const hr = m.cfSqrt(p_obj.x * p_obj.x + p_obj.y * p_obj.y);
+                if (hr > 0.0) {
+                    p_obj.x *= c.radius / hr;
+                    p_obj.y *= c.radius / hr;
+                }
+                const p_err_obj = Vec3.init(m.cfFabs(p_obj.x), m.cfFabs(p_obj.y), 0.0).scale(vm.gamma(3));
+                const pe = c.render_from_obj.applyPointErr(p_obj, p_err_obj);
+                var n = c.render_from_obj.applyNormal(Vec3.init(p_obj.x, p_obj.y, 0.0)).norm();
+                if (self.reverse_orientation) n = n.neg();
+                const z_span = c.zmax - c.zmin;
+                ss.p = pe.p;
+                ss.p_err = pe.err;
+                ss.n = n;
+                ss.uv = Vec2.init(
+                    if (c.phimax > 0.0) (phi / c.phimax) else 0.0,
+                    if (z_span > 0.0) ((p_obj.z - c.zmin) / z_span) else 0.0,
+                );
+                ss.pdf = 1.0 / self.area;
+                ss.valid = true;
+                return ss;
+            },
+            .none => return ss,
+        }
+    }
+
+    pub fn pdfArea(self: *const LightShape, uv_in: Vec2) Float {
+        if (self.area <= 0.0) return 0.0;
+        if (self.data == .blp) {
+            const b = &self.data.blp;
+            const p00 = b.p00;
+            const p10 = b.p10;
+            const p01 = b.p01;
+            const p11 = b.p11;
+            const uv = if (b.has_uv) invertBilinear2d(uv_in, b.uv) else uv_in;
+            const pdf_uv: Float = if (b.emission_distrib) |dist|
+                dist.pdf(uv)
+            else if (!b.is_rectangle) blk: {
+                const w = [4]Float{
+                    Vec3.cross(p10.sub(p00), p01.sub(p00)).len(),
+                    Vec3.cross(p10.sub(p00), p11.sub(p10)).len(),
+                    Vec3.cross(p01.sub(p00), p11.sub(p01)).len(),
+                    Vec3.cross(p11.sub(p10), p11.sub(p01)).len(),
+                };
+                break :blk samp.bilinearPdf(uv, w);
+            } else 1.0;
+            const pu0 = Vec3.lerp(uv.y, p00, p01);
+            const pu1 = Vec3.lerp(uv.y, p10, p11);
+            const dpdu = pu1.sub(pu0);
+            const dpdv = Vec3.lerp(uv.x, p01, p11).sub(Vec3.lerp(uv.x, p00, p10));
+            const cr_len = Vec3.cross(dpdu, dpdv).len();
+            return if (cr_len > 0.0) (pdf_uv / cr_len) else 0.0;
+        }
+        return 1.0 / self.area;
+    }
+
+    fn sampleAreaToSolidAngle(self: *const LightShape, ctx: LightSampleContext, u: Vec2) LightShapeSample {
+        var ss = self.sampleArea(u);
+        if (!ss.valid) return ss;
+        var wi = ss.p.sub(ctx.p);
+        const d2 = wi.lenSq();
+        if (d2 == 0.0) {
+            ss.valid = false;
+            return ss;
+        }
+        wi = wi.div(m.cfSqrt(d2));
+        const cos_l = Vec3.absDot(ss.n, wi.neg());
+        if (cos_l == 0.0) {
+            ss.valid = false;
+            return ss;
+        }
+        ss.pdf *= d2 / cos_l;
+        if (!m.cfIsfinite(ss.pdf) or ss.pdf <= 0.0) ss.valid = false;
+        return ss;
+    }
+
+    pub fn sampleFromCtx(self: *const LightShape, ctx: LightSampleContext, u_in: Vec2) LightShapeSample {
+        var ss = LightShapeSample{};
+        if (self.area <= 0.0) return ss;
+
+        switch (self.data) {
+            .triangle => |*t| {
+                const p0 = t.p0;
+                const p1 = t.p1;
+                const p2 = t.p2;
+                const d0 = p0.sub(ctx.p);
+                const d1 = p1.sub(ctx.p);
+                const d2 = p2.sub(ctx.p);
+                if (d0.lenSq() == 0.0 or d1.lenSq() == 0.0 or d2.lenSq() == 0.0) {
+                    return self.sampleAreaToSolidAngle(ctx, u_in);
+                }
+                const wi0 = d0.norm();
+                const wi1 = d1.norm();
+                const wi2 = d2.norm();
+                const sa = shapes.sphericalTriangleArea(wi0, wi1, wi2);
+                if (sa < tri_min_sph_area or sa > tri_max_sph_area) {
+                    return self.sampleAreaToSolidAngle(ctx, u_in);
+                }
+
+                const verts = [3]Vec3{ p0, p1, p2 };
+                var u = u_in;
+                var pdf_val: Float = 1.0;
+                if (ctx.ns.lenSq() > 0.0) {
+                    pdf_val = shapes.triangleCosineWarp(verts, ctx.p, ctx.ns, &u, true);
+                }
+                var tri_pdf: Float = 0.0;
+                const bary = shapes.sampleSphericalTriangle(verts, ctx.p, u, &tri_pdf);
+                if (!(tri_pdf > 0.0)) return ss;
+                pdf_val *= tri_pdf;
+
+                shapes.triangleSamplePoint(p0, p1, p2, bary, &ss.p, &ss.p_err);
+                var n = Vec3.cross(p1.sub(p0), p2.sub(p0)).norm();
+                if (t.has_n) {
+                    const ns = t.n0.scale(bary.x).add(t.n1.scale(bary.y)).add(t.n2.scale(bary.z));
+                    n = n.faceForward(ns);
+                } else if (self.reverse_orientation) {
+                    n = n.neg();
+                }
+                ss.n = n;
+                ss.uv = t.uv0.scale(bary.x).add(t.uv1.scale(bary.y)).add(t.uv2.scale(bary.z));
+                ss.pdf = pdf_val;
+                ss.valid = true;
+                return ss;
+            },
+            .blp => |*b| {
+                const p00 = b.p00;
+                const p10 = b.p10;
+                const p01 = b.p01;
+                const p11 = b.p11;
+                const v00 = p00.sub(ctx.p).norm();
+                const v10 = p10.sub(ctx.p).norm();
+                const v01 = p01.sub(ctx.p).norm();
+                const v11 = p11.sub(ctx.p).norm();
+                if (!b.is_rectangle or b.emission_distrib != null or
+                    shapes.sphericalQuadArea(v00, v10, v11, v01) <= blp_min_sph_area)
+                {
+                    return self.sampleAreaToSolidAngle(ctx, u_in);
+                }
+                var u = u_in;
+                var pdf_val: Float = 1.0;
+                if (ctx.ns.lenSq() > 0.0) {
+                    const w = [4]Float{
+                        types.fmax(0.01, Vec3.absDot(v00, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDot(v10, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDot(v01, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDot(v11, ctx.ns)),
+                    };
+                    u = samp.sampleBilinear(u, w);
+                    pdf_val *= samp.bilinearPdf(u, w);
+                }
+                const eu = p10.sub(p00);
+                const ev = p01.sub(p00);
+                var quad_pdf: Float = 0.0;
+                const p = shapes.sampleSphericalRectangle(ctx.p, p00, eu, ev, u, &quad_pdf);
+                pdf_val *= quad_pdf;
+                if (!(pdf_val > 0.0) or !m.cfIsfinite(pdf_val)) return ss;
+
+                const uv = Vec2.init(
+                    Vec3.dot(p.sub(p00), eu) / eu.lenSq(),
+                    Vec3.dot(p.sub(p00), ev) / ev.lenSq(),
+                );
+                var n = Vec3.cross(eu, ev).norm();
+                if (b.has_n) {
+                    const ns = Vec3.lerp(uv.x, Vec3.lerp(uv.y, b.n[0], b.n[2]), Vec3.lerp(uv.y, b.n[1], b.n[3]));
+                    n = n.faceForward(ns);
+                } else if (self.reverse_orientation) {
+                    n = n.neg();
+                }
+                var st = uv;
+                if (b.has_uv) {
+                    st = Vec2.lerp(uv.x, Vec2.lerp(uv.y, b.uv[0], b.uv[2]), Vec2.lerp(uv.y, b.uv[1], b.uv[3]));
+                }
+                const p_abs = p00.abs().add(p01.abs()).add(p10.abs().add(p11.abs()));
+                ss.p = p;
+                ss.p_err = p_abs.scale(vm.gamma(6));
+                ss.n = n;
+                ss.uv = st;
+                ss.pdf = pdf_val;
+                ss.valid = true;
+                return ss;
+            },
+            .sphere => |*s| {
+                const r = s.radius;
+                const pc = s.render_from_obj.applyPoint(Vec3.zero());
+                const p_org = if (ctx.n.lenSq() > 0.0)
+                    vm.offsetRayOrigin(ctx.p, ctx.p_err, ctx.n, pc.sub(ctx.p))
+                else
+                    ctx.p;
+                if (Vec3.distSq(p_org, pc) <= r * r) {
+                    return self.sampleAreaToSolidAngle(ctx, u_in);
+                }
+
+                const dist = Vec3.dist(ctx.p, pc);
+                const sin_theta_max = r / dist;
+                const sin2_theta_max = sin_theta_max * sin_theta_max;
+                const cos_theta_max = m.cfSafeSqrt(1.0 - sin2_theta_max);
+                var one_minus_cos = 1.0 - cos_theta_max;
+
+                var cos_theta = (cos_theta_max - 1.0) * u_in.x + 1.0;
+                var sin2_theta = 1.0 - cos_theta * cos_theta;
+                if (sin2_theta_max < 0.00068523) {
+                    sin2_theta = sin2_theta_max * u_in.x;
+                    cos_theta = m.cfSafeSqrt(1.0 - sin2_theta);
+                    one_minus_cos = sin2_theta_max * 0.5;
+                }
+                if (!(one_minus_cos > 0.0)) return ss;
+
+                const cos_alpha = sin2_theta / sin_theta_max +
+                    cos_theta * m.cfSafeSqrt(1.0 - sin2_theta / sin2_theta_max);
+                const sin_alpha = m.cfSafeSqrt(1.0 - cos_alpha * cos_alpha);
+                const phi = u_in.y * 2.0 * types.pi;
+                const w = vm.sphericalDirection(sin_alpha, cos_alpha, phi);
+                const sframe = Frame.fromZ(pc.sub(ctx.p).norm());
+                var n = sframe.fromLocal(w.neg());
+                const p = pc.add(n.scale(r));
+                if (self.reverse_orientation) n = n.neg();
+
+                const p_obj = s.render_from_obj.applyInvPoint(p);
+                const theta = m.cfSafeAcos(p_obj.z / r);
+                var sphi = m.cfAtan2(p_obj.y, p_obj.x);
+                if (sphi < 0.0) sphi += 2.0 * types.pi;
+                const v_span = s.theta_zmax - s.theta_zmin;
+
+                ss.p = p;
+                ss.p_err = p.abs().scale(vm.gamma(5));
+                ss.n = n;
+                ss.uv = Vec2.init(
+                    if (s.phimax > 0.0) (sphi / s.phimax) else 0.0,
+                    if (v_span != 0.0) ((theta - s.theta_zmin) / v_span) else 0.0,
+                );
+                ss.pdf = 1.0 / (2.0 * types.pi * one_minus_cos);
+                ss.valid = true;
+                return ss;
+            },
+            .disk, .cylinder => return self.sampleAreaToSolidAngle(ctx, u_in),
+            .none => return ss,
+        }
+    }
+
+    pub fn pdfFromCtx(self: *const LightShape, ctx: LightSampleContext, wi: Vec3) Float {
+        if (self.area <= 0.0) return 0.0;
+
+        switch (self.data) {
+            .triangle => |*t| {
+                const p0 = t.p0;
+                const p1 = t.p1;
+                const p2 = t.p2;
+                const wi0 = p0.sub(ctx.p).norm();
+                const wi1 = p1.sub(ctx.p).norm();
+                const wi2 = p2.sub(ctx.p).norm();
+                const sa = shapes.sphericalTriangleArea(wi0, wi1, wi2);
+                if (sa < tri_min_sph_area or sa > tri_max_sph_area) {
+                    const hit = self.intersectTri(t, ctx.spawnRay(wi));
+                    if (!hit.hit) return 0.0;
+                    const cos_l = Vec3.absDot(hit.n, wi.neg());
+                    if (cos_l == 0.0) return 0.0;
+                    const pdf_val = (1.0 / self.area) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
+                    return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+                }
+                var pdf_val = 1.0 / sa;
+                if (ctx.ns.lenSq() > 0.0) {
+                    const verts = [3]Vec3{ p0, p1, p2 };
+                    var u = shapes.invertSphericalTriangleSample(verts, ctx.p, wi);
+                    pdf_val *= shapes.triangleCosineWarp(verts, ctx.p, ctx.ns, &u, false);
+                }
+                return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+            },
+            .blp => |*b| {
+                const hit = self.intersectBlp(b, ctx.spawnRay(wi));
+                if (!hit.hit) return 0.0;
+                const p00 = b.p00;
+                const p10 = b.p10;
+                const p01 = b.p01;
+                const p11 = b.p11;
+                const v00 = p00.sub(ctx.p).norm();
+                const v10 = p10.sub(ctx.p).norm();
+                const v01 = p01.sub(ctx.p).norm();
+                const v11 = p11.sub(ctx.p).norm();
+                const sa = shapes.sphericalQuadArea(v00, v10, v11, v01);
+                if (!b.is_rectangle or b.emission_distrib != null or sa <= blp_min_sph_area) {
+                    const cos_l = Vec3.absDot(hit.n, wi.neg());
+                    if (cos_l == 0.0) return 0.0;
+                    const pdf_val = self.pdfArea(hit.uv) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
+                    return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+                }
+                var pdf_val = 1.0 / sa;
+                if (ctx.ns.lenSq() > 0.0) {
+                    const w = [4]Float{
+                        types.fmax(0.01, Vec3.absDot(v00, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDot(v10, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDot(v01, ctx.ns)),
+                        types.fmax(0.01, Vec3.absDot(v11, ctx.ns)),
+                    };
+                    const u = shapes.invertSphericalRectangleSample(ctx.p, p00, p10.sub(p00), p01.sub(p00), hit.p);
+                    pdf_val *= samp.bilinearPdf(u, w);
+                }
+                return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+            },
+            .sphere => |*s| {
+                const r = s.radius;
+                const pc = s.render_from_obj.applyPoint(Vec3.zero());
+                const p_org = if (ctx.n.lenSq() > 0.0)
+                    vm.offsetRayOrigin(ctx.p, ctx.p_err, ctx.n, pc.sub(ctx.p))
+                else
+                    ctx.p;
+                if (Vec3.distSq(p_org, pc) <= r * r) {
+                    const hit = self.intersectSphere(s, ctx.spawnRay(wi));
+                    if (!hit.hit) return 0.0;
+                    const cos_l = Vec3.absDot(hit.n, wi.neg());
+                    if (cos_l == 0.0) return 0.0;
+                    const pdf_val = (1.0 / self.area) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
+                    return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+                }
+                // Outside sphere: general cone solid-angle PDF (matches v4 Sphere::PDF).
+                const sin2_theta_max = (r * r) / Vec3.distSq(ctx.p, pc);
+                const cos_theta_max = m.cfSafeSqrt(1.0 - sin2_theta_max);
+                var one_minus_cos = 1.0 - cos_theta_max;
+                if (sin2_theta_max < 0.00068523) one_minus_cos = sin2_theta_max * 0.5;
+                return if (one_minus_cos > 0.0) (1.0 / (2.0 * types.pi * one_minus_cos)) else 0.0;
+            },
+            .disk, .cylinder => {
+                const hit = self.intersect(ctx.spawnRay(wi));
+                if (!hit.hit) return 0.0;
+                const cos_l = Vec3.absDot(hit.n, wi.neg());
+                if (cos_l == 0.0) return 0.0;
+                const pdf_val = (1.0 / self.area) * (Vec3.distSq(ctx.p, hit.p) / cos_l);
+                return if (m.cfIsfinite(pdf_val)) pdf_val else 0.0;
+            },
+            .none => return 0.0,
+        }
+    }
+};
+
+// ============================================================================
+// 4. Unified Light Context, Samples, Bounds & CompactLightBounds
+// ============================================================================
+
+pub const LightType = enum(u8) {
+    delta_position = 0,
+    delta_direction,
+    area,
+    infinite,
+
+    pub inline fn isDelta(self: LightType) bool {
+        return self == .delta_position or self == .delta_direction;
+    }
+};
+
+pub const LightKind = enum(u8) {
+    point = 0,
+    distant,
+    spot,
+    projection,
+    goniometric,
+    uniform_infinite,
+    image_infinite,
+    portal_image_infinite,
+    diffuse_area,
+};
+
+pub const LightSampleContext = struct {
+    p: Vec3 = .{},
+    p_err: Vec3 = .{},
+    n: Vec3 = .{},
+    ns: Vec3 = .{},
+    time: Float = 0.0,
+
+    pub inline fn fromSi(si: *const SurfaceInteraction) LightSampleContext {
+        return .{ .p = si.p, .p_err = si.p_err, .n = si.n, .ns = si.shading.n, .time = si.time };
+    }
+
+    pub inline fn point(p: Vec3, time: Float) LightSampleContext {
+        return .{ .p = p, .time = time };
+    }
+
+    pub inline fn surface(p: Vec3, p_err: Vec3, n: Vec3, ns: Vec3, time: Float) LightSampleContext {
+        return .{ .p = p, .p_err = p_err, .n = n, .ns = ns, .time = time };
+    }
+
+    pub inline fn spawnRay(self: LightSampleContext, wi: Vec3) Ray {
+        const o = if (self.n.lenSq() > 0.0)
+            vm.offsetRayOrigin(self.p, self.p_err, self.n, wi)
+        else
+            self.p;
+        return Ray.init(o, wi, self.time, -1);
+    }
+};
+
+pub const LightLiSample = struct {
+    L: SampledSpectrum = spec.specZero(),
+    wi: Vec3 = .{},
+    pdf: Float = 0.0,
+    p_light: Vec3 = .{},
+    p_light_err: Vec3 = .{},
+    n_light: Vec3 = .{},
+    uv_light: Vec2 = .{},
+    medium_id: i32 = -1,
+    is_delta: bool = false,
+    valid: bool = false,
+};
+
+pub const LightLeSample = struct {
+    L: SampledSpectrum = spec.specZero(),
+    ray: Ray = .{},
+    p_light: Vec3 = .{},
+    p_light_err: Vec3 = .{},
+    n_light: Vec3 = .{},
+    uv_light: Vec2 = .{},
+    has_surface_normal: bool = false,
+    pdf_pos: Float = 0.0,
+    pdf_dir: Float = 0.0,
+    valid: bool = false,
+};
+
+pub const LightPdfLe = struct {
+    pdf_pos: Float = 0.0,
+    pdf_dir: Float = 0.0,
+};
+
+pub const SampledLight = struct {
+    light_idx: i32 = -1,
+    pmf: Float = 0.0,
+};
+
+inline fn cosSubClamped(sin_a: Float, cos_a: Float, sin_b: Float, cos_b: Float) Float {
+    if (cos_a > cos_b) return 1.0;
+    return cos_a * cos_b + sin_a * sin_b;
+}
+
+inline fn sinSubClamped(sin_a: Float, cos_a: Float, sin_b: Float, cos_b: Float) Float {
+    if (cos_a > cos_b) return 0.0;
+    return sin_a * cos_b - cos_a * sin_b;
+}
+
+fn evalLightBoundsImportance(
+    b: Bounds3,
+    w: Vec3,
+    phi: Float,
+    cos_theta_o: Float,
+    cos_theta_e: Float,
+    two_sided: bool,
+    p: Vec3,
+    n: Vec3,
+) Float {
+    if (!(phi > 0.0)) return 0.0;
+    const pc = b.pmin.add(b.pmax).scale(0.5);
+    const diff = p.sub(pc);
+    const raw_d2 = diff.lenSq();
+    var d2 = types.fmax(raw_d2, b.diagonal().len() * 0.5);
+    if (d2 == 0.0) d2 = 1e-12;
+
+    const wi = if (raw_d2 > 0.0) diff.scale(1.0 / m.cfSqrt(raw_d2)) else Vec3.zero();
+    var cos_theta_w = Vec3.dot(w, wi);
+    if (two_sided) cos_theta_w = m.cfFabs(cos_theta_w);
+    const sin_theta_w = m.cfSafeSqrt(1.0 - cos_theta_w * cos_theta_w);
+
+    const cos_theta_b = boundSubtendedDirections(b, p).cos_theta;
+    const sin_theta_b = m.cfSafeSqrt(1.0 - cos_theta_b * cos_theta_b);
+
+    const sin_theta_o = m.cfSafeSqrt(1.0 - cos_theta_o * cos_theta_o);
+    const cos_theta_x = cosSubClamped(sin_theta_w, cos_theta_w, sin_theta_o, cos_theta_o);
+    const sin_theta_x = sinSubClamped(sin_theta_w, cos_theta_w, sin_theta_o, cos_theta_o);
+    const cos_thetap = cosSubClamped(sin_theta_x, cos_theta_x, sin_theta_b, cos_theta_b);
+    if (cos_thetap <= cos_theta_e) return 0.0;
+
+    var imp = types.fmin(phi * cos_thetap / d2, types.float_max);
+    if (n.lenSq() > 0.0) {
+        const cos_theta_i = Vec3.absDot(wi, n);
+        const sin_theta_i = m.cfSafeSqrt(1.0 - cos_theta_i * cos_theta_i);
+        const cos_thetap_i = cosSubClamped(sin_theta_i, cos_theta_i, sin_theta_b, cos_theta_b);
+        imp *= cos_thetap_i;
+    }
+    return types.fmax(imp, 0.0);
+}
+
+pub const LightBounds = struct {
+    bounds: Bounds3 = Bounds3.empty(),
+    w: Vec3 = .{ .x = 0.0, .y = 0.0, .z = 1.0 },
+    phi: Float = 0.0,
+    cos_theta_o: Float = 1.0,
+    cos_theta_e: Float = 0.0,
+    two_sided: bool = false,
+
+    pub inline fn empty() LightBounds {
+        return .{};
+    }
+
+    pub inline fn init(
+        b: Bounds3,
+        w: Vec3,
+        phi: Float,
+        cos_theta_o: Float,
+        cos_theta_e: Float,
+        two_sided: bool,
+    ) LightBounds {
+        return .{
+            .bounds = b,
+            .w = w.norm(),
+            .phi = phi,
+            .cos_theta_o = cos_theta_o,
+            .cos_theta_e = cos_theta_e,
+            .two_sided = two_sided,
+        };
+    }
+
+    pub fn unionBounds(a: LightBounds, b: LightBounds) LightBounds {
+        if (a.phi == 0.0) return b;
+        if (b.phi == 0.0) return a;
+        const cone = DirectionCone.unionCone(
+            DirectionCone.init(a.w, a.cos_theta_o),
+            DirectionCone.init(b.w, b.cos_theta_o),
+        );
+        return LightBounds.init(
+            Bounds3.unionBox(a.bounds, b.bounds),
+            cone.w,
+            a.phi + b.phi,
+            cone.cos_theta,
+            types.fmin(a.cos_theta_e, b.cos_theta_e),
+            a.two_sided or b.two_sided,
+        );
+    }
+
+    pub inline fn centroid(self: *const LightBounds) Vec3 {
+        return self.bounds.pmin.add(self.bounds.pmax).scale(0.5);
+    }
+
+    pub fn importance(self: *const LightBounds, p: Vec3, n: Vec3) Float {
+        return evalLightBoundsImportance(
+            self.bounds,
+            self.w,
+            self.phi,
+            self.cos_theta_o,
+            self.cos_theta_e,
+            self.two_sided,
+            p,
+            n,
+        );
+    }
+};
+
+pub const CompactLightBoundsFlags = packed struct(u32) {
+    q_cos_theta_o: u15 = 0,
+    q_cos_theta_e: u15 = 0,
+    two_sided: u1 = 0,
+    _pad: u1 = 0,
+};
+
+inline fn clbQuantizeCos(c_in: Float) u15 {
+    const c = types.fclamp(c_in, -1.0, 1.0);
+    const q = m.cfFloor(32767.0 * ((c + 1.0) * 0.5));
+    return @intCast(std.math.clamp(@as(i32, @intFromFloat(q)), 0, 32767));
+}
+
+inline fn clbQuantizeBound(c: Float, mn: Float, mx: Float) Float {
+    if (mn == mx) return 0.0;
+    return 65535.0 * types.fclamp((c - mn) / (mx - mn), 0.0, 1.0);
+}
+
+/// Exact pbrt-v4 24-byte (in FP32) CompactLightBounds (quantized box, direction, cosines).
+pub const CompactLightBounds = extern struct {
+    w: OctahedralVector = .{},
+    phi: Float = 0.0,
+    flags: CompactLightBoundsFlags = .{},
+    qb: [2][3]u16 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 } },
+
+    pub fn init(lb: *const LightBounds, allb: Bounds3) CompactLightBounds {
+        var cb = CompactLightBounds{
+            .w = OctahedralVector.encode(lb.w.norm()),
+            .phi = lb.phi,
+            .flags = .{
+                .q_cos_theta_o = clbQuantizeCos(lb.cos_theta_o),
+                .q_cos_theta_e = clbQuantizeCos(lb.cos_theta_e),
+                .two_sided = if (lb.two_sided) 1 else 0,
+            },
+        };
+        const lo = [3]Float{ lb.bounds.pmin.x, lb.bounds.pmin.y, lb.bounds.pmin.z };
+        const hi = [3]Float{ lb.bounds.pmax.x, lb.bounds.pmax.y, lb.bounds.pmax.z };
+        const alo = [3]Float{ allb.pmin.x, allb.pmin.y, allb.pmin.z };
+        const ahi = [3]Float{ allb.pmax.x, allb.pmax.y, allb.pmax.z };
+        for (0..3) |c| {
+            cb.qb[0][c] = @intCast(std.math.clamp(@as(i32, @intFromFloat(m.cfFloor(clbQuantizeBound(lo[c], alo[c], ahi[c])))), 0, 65535));
+            cb.qb[1][c] = @intCast(std.math.clamp(@as(i32, @intFromFloat(m.cfCeil(clbQuantizeBound(hi[c], alo[c], ahi[c])))), 0, 65535));
+        }
+        return cb;
+    }
+
+    /// v4 decodes both endpoints in world space, then averages. A center in
+    /// half-grid units is not equivalent after Float rounding at large offsets.
+    pub inline fn bounds(cb: *const CompactLightBounds, allb: Bounds3) Bounds3 {
+        return .{
+            .pmin = Vec3.init(
+                types.flerp(@as(Float, @floatFromInt(cb.qb[0][0])) / 65535.0, allb.pmin.x, allb.pmax.x),
+                types.flerp(@as(Float, @floatFromInt(cb.qb[0][1])) / 65535.0, allb.pmin.y, allb.pmax.y),
+                types.flerp(@as(Float, @floatFromInt(cb.qb[0][2])) / 65535.0, allb.pmin.z, allb.pmax.z),
+            ),
+            .pmax = Vec3.init(
+                types.flerp(@as(Float, @floatFromInt(cb.qb[1][0])) / 65535.0, allb.pmin.x, allb.pmax.x),
+                types.flerp(@as(Float, @floatFromInt(cb.qb[1][1])) / 65535.0, allb.pmin.y, allb.pmax.y),
+                types.flerp(@as(Float, @floatFromInt(cb.qb[1][2])) / 65535.0, allb.pmin.z, allb.pmax.z),
+            ),
+        };
+    }
+
+    pub inline fn importance(cb: *const CompactLightBounds, p: Vec3, n: Vec3, allb: Bounds3) Float {
+        const b = cb.bounds(allb);
+        const cos_o = 2.0 * (@as(Float, @floatFromInt(cb.flags.q_cos_theta_o)) / 32767.0) - 1.0;
+        const cos_e = 2.0 * (@as(Float, @floatFromInt(cb.flags.q_cos_theta_e)) / 32767.0) - 1.0;
+        const w = cb.w.decode();
+        return evalLightBoundsImportance(b, w, cb.phi, cos_o, cos_e, cb.flags.two_sided != 0, p, n);
+    }
+};
+
+pub const LightBVHNodeFlags = packed struct(u32) {
+    child_or_light_index: u31 = 0,
+    is_leaf: u1 = 0,
+};
+
+pub const LightBVHNode = extern struct {
+    light_bounds: CompactLightBounds align(32) = .{},
+    node_flags: LightBVHNodeFlags = .{},
+    sibling_index: u32 = 0,
+};
+
+comptime {
+    if (!types.float_as_double) {
+        if (@sizeOf(CompactLightBounds) != 24) @compileError("CompactLightBounds must be 24 bytes in FP32");
+        if (@sizeOf(LightBVHNode) != 32) @compileError("LightBVHNode must be 32 bytes in FP32");
+    }
+}
+
+pub const LightPair = @Vector(2, Float);
+
+pub const LightSiblingPair = struct {
+    cx: LightPair = @splat(0.0),
+    cy: LightPair = @splat(0.0),
+    cz: LightPair = @splat(0.0),
+    rad2: LightPair = @splat(0.0),
+    radius: LightPair = @splat(0.0),
+    wx: LightPair = @splat(0.0),
+    wy: LightPair = @splat(0.0),
+    wz: LightPair = @splat(0.0),
+    cos_o: LightPair = @splat(0.0),
+    sin_o: LightPair = @splat(0.0),
+    cos_e: LightPair = @splat(0.0),
+    phi: LightPair = @splat(0.0),
+    two_sided: LightPair = @splat(0.0),
+};
+
+/// 2-wide SIMD sibling importance evaluation shared by LightBVH Sample and PMF,
+/// including emission cone, subtended angle, two-sided emission, inside-sphere,
+/// and receiving-normal tests.
+inline fn clbImportance2(s: *const LightSiblingPair, p: Vec3, n: Vec3, has_normal: bool) LightPair {
+    const zero: LightPair = @splat(0.0);
+    const one: LightPair = @splat(1.0);
+    var x = @as(LightPair, @splat(p.x)) - s.cx;
+    var y = @as(LightPair, @splat(p.y)) - s.cy;
+    var z = @as(LightPair, @splat(p.z)) - s.cz;
+    const d2 = x * x + y * y + z * z;
+    const safe = @select(Float, d2 > zero, d2, one);
+    const dist = @sqrt(safe);
+    x /= dist;
+    y /= dist;
+    z /= dist;
+    var cw = s.wx * x + s.wy * y + s.wz * z;
+    cw = @select(Float, s.two_sided > zero, @abs(cw), cw);
+    const sin2 = s.rad2 / safe;
+    const sw2 = one - cw * cw;
+    const sq = Float4{ sw2[0], sw2[1], 1.0 - sin2[0], 1.0 - sin2[1] };
+    const rt = @sqrt(@max(sq, @as(Float4, @splat(0.0))));
+    const sw = LightPair{ rt[0], rt[1] };
+    const rt_zw = LightPair{ rt[2], rt[3] };
+    const cb = @select(Float, d2 < s.rad2, -one, rt_zw);
+    const sb = @sqrt(@max(one - cb * cb, zero));
+    const cx = @select(Float, cw > s.cos_o, one, cw * s.cos_o + sw * s.sin_o);
+    const sx = @select(Float, cw > s.cos_o, zero, sw * s.cos_o - cw * s.sin_o);
+    const cp = @select(Float, cx > cb, one, cx * cb + sx * sb);
+    var cpi = one;
+    if (has_normal) {
+        const ci = @abs(x * @as(LightPair, @splat(n.x)) + y * @as(LightPair, @splat(n.y)) + z * @as(LightPair, @splat(n.z)));
+        const si = @sqrt(@max(one - ci * ci, zero));
+        cpi = @select(Float, ci > cb, one, ci * cb + si * sb);
+    }
+    const emit_mask = (s.phi > zero) & (cp > s.cos_e) & (cp > zero);
+    const num = @select(Float, emit_mask, s.phi * cp, zero);
+    var denom = @max(d2, s.radius);
+    // Only the singular zero-extent, coincident case lacks a direction.
+    denom = @select(Float, denom > zero, denom, @as(LightPair, @splat(1e-12)));
+    const quotient = @min(num / denom, @as(LightPair, @splat(types.float_max)));
+    const imp = quotient * cpi;
+    return @select(Float, imp > zero, imp, zero);
+}
+
+// ============================================================================
+// 5. Common Light Helpers
+// ============================================================================
+
+/// Match CPU v4 infinite/distant light endpoint FMA(wi, 2 * sceneRadius, ref).
+inline fn infiniteLightPoint(ref: Vec3, wi: Vec3, scene_radius: Float) Vec3 {
+    const r2 = 2.0 * scene_radius;
+    return Vec3.init(m.cfFma(wi.x, r2, ref.x), m.cfFma(wi.y, r2, ref.y), m.cfFma(wi.z, r2, ref.z));
+}
+
+/// LightBase::LookupSpectrum samples fixed emitters at every integer nm.
+/// MaxValue on the source spectrum can overestimate that maximum (e.g. a
+/// blackbody peaking outside the visible range, or separated RGB/D65 peaks).
+fn lightEmissionPeak(sp: *const SpecParam) Float {
+    if (sp.kind == .constant or sp.kind == .dense) return sp.maxValue();
+    var peak: Float = 0.0;
+    for (0..spec.n_cie_samples) |k| {
+        peak = types.fmax(peak, sp.eval(spec.lambda_min + @as(Float, @floatFromInt(k))));
+    }
+    return peak;
+}
+
+inline fn computeSceneSphere(scene_bounds: Bounds3) BoundingSphere {
+    const bs = bounds3BoundingSphere(scene_bounds);
+    if (!(bs.radius > 0.0) or !m.cfIsfinite(bs.radius)) {
+        return .{ .center = Vec3.zero(), .radius = 1.0 };
+    }
+    return bs;
+}
+
+// ============================================================================
+// 6. All 9 pbrt-v4 Light Types
+// ============================================================================
+
+pub const PointLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    I: SpecParam = SpecParam.constant(1.0),
+    scale: Float = 1.0,
+    medium_id: i32 = -1,
+
+    pub fn init(render_from_light: Transform, I_in: SpecParam, scale: Float, medium_id: i32) PointLight {
+        var I = I_in;
+        I.bake();
+        return .{
+            .render_from_light = render_from_light,
+            .I = I,
+            .scale = scale,
+            .medium_id = medium_id,
+        };
+    }
+
+    pub fn deinit(self: *PointLight, allocator: std.mem.Allocator) void {
+        self.I.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const PointLight) LightType {
+        return .delta_position;
+    }
+
+    pub fn sampleLi(self: *const PointLight, ctx: LightSampleContext, swl: *const SampledWavelengths) LightLiSample {
+        var out = LightLiSample{ .medium_id = self.medium_id, .is_delta = true };
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const d = p.sub(ctx.p);
+        const d2 = Vec3.dotYFirst(d, d);
+        if (d2 == 0.0) return out;
+        out.wi = d.div(m.cfSqrt(d2));
+        out.L = spec.specSplat(self.scale / d2) * self.I.sampleTabulated(swl);
+        out.pdf = 1.0;
+        out.p_light = p;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn sampleLe(self: *const PointLight, u_pos: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const w = samp.sampleUniformSphere(u_pos);
+        return .{
+            .L = spec.specSplat(self.scale) * self.I.sampleTabulated(swl),
+            .ray = Ray.init(p, w, time, self.medium_id),
+            .p_light = p,
+            .pdf_pos = 1.0,
+            .pdf_dir = samp.uniformSpherePdf(),
+            .valid = true,
+        };
+    }
+
+    pub inline fn pdfLeInf(_: *const PointLight) LightPdfLe {
+        return .{ .pdf_pos = 0.0, .pdf_dir = samp.uniformSpherePdf() };
+    }
+
+    pub fn phi(self: *const PointLight, swl: *const SampledWavelengths) SampledSpectrum {
+        return spec.specSplat(4.0 * types.pi * self.scale) * self.I.sampleTabulated(swl);
+    }
+
+    pub fn bounds(self: *const PointLight) LightBounds {
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const p_phi = 4.0 * types.pi * self.scale * lightEmissionPeak(&self.I);
+        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, Vec3.init(0.0, 0.0, 1.0), p_phi, -1.0, 0.0, false);
+    }
+};
+
+pub const DistantLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    L_emit: SpecParam = SpecParam.constant(1.0),
+    scale: Float = 1.0,
+    scene_center: Vec3 = Vec3.zero(),
+    scene_radius: Float = 1.0,
+
+    pub fn init(render_from_light: Transform, L_in: SpecParam, scale: Float) DistantLight {
+        var L_emit = L_in;
+        L_emit.bake();
+        return .{
+            .render_from_light = render_from_light,
+            .L_emit = L_emit,
+            .scale = scale,
+            .scene_center = Vec3.zero(),
+            .scene_radius = 1.0,
+        };
+    }
+
+    pub fn deinit(self: *DistantLight, allocator: std.mem.Allocator) void {
+        self.L_emit.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const DistantLight) LightType {
+        return .delta_direction;
+    }
+
+    pub fn preprocess(self: *DistantLight, scene_bounds: Bounds3) void {
+        const bs = computeSceneSphere(scene_bounds);
+        self.scene_center = bs.center;
+        self.scene_radius = bs.radius;
+    }
+
+    pub fn sampleLi(self: *const DistantLight, ctx: LightSampleContext, swl: *const SampledWavelengths) LightLiSample {
+        const wi = self.render_from_light.applyVec(Vec3.init(0.0, 0.0, 1.0)).norm();
+        return .{
+            .L = spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl),
+            .wi = wi,
+            .pdf = 1.0,
+            .p_light = infiniteLightPoint(ctx.p, wi, self.scene_radius),
+            .medium_id = -1,
+            .is_delta = true,
+            .valid = true,
+        };
+    }
+
+    pub fn sampleLe(self: *const DistantLight, u_pos: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        const w = self.render_from_light.applyVec(Vec3.init(0.0, 0.0, 1.0)).norm();
+        const wf = Frame.fromZ(w);
+        const cd = samp.sampleUniformDiskConcentric(u_pos);
+        const p_disk = self.scene_center.add(wf.fromLocal(Vec3.init(cd.x, cd.y, 0.0)).scale(self.scene_radius));
+        const ro = p_disk.add(w.scale(self.scene_radius));
+        return .{
+            .L = spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl),
+            .ray = Ray.init(ro, w.neg(), time, -1),
+            .p_light = ro,
+            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_dir = 1.0,
+            .valid = true,
+        };
+    }
+
+    pub inline fn pdfLeInf(self: *const DistantLight) LightPdfLe {
+        return .{
+            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_dir = 0.0,
+        };
+    }
+
+    pub fn phi(self: *const DistantLight, swl: *const SampledWavelengths) SampledSpectrum {
+        return self.L_emit.sampleTabulated(swl) * spec.specSplat(self.scale) *
+            spec.specSplat(types.pi) * spec.specSplat(self.scene_radius * self.scene_radius);
+    }
+};
+
+pub const SpotLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    I: SpecParam = SpecParam.constant(1.0),
+    scale: Float = 1.0,
+    cos_total_width: Float = 0.8660254,
+    cos_falloff_start: Float = 0.9063078,
+    medium_id: i32 = -1,
+
+    pub fn init(
+        render_from_light: Transform,
+        I_in: SpecParam,
+        scale: Float,
+        total_width_deg: Float,
+        falloff_start_deg_in: Float,
+        medium_id: i32,
+    ) SpotLight {
+        var I = I_in;
+        I.bake();
+        const falloff_start_deg = if (falloff_start_deg_in > total_width_deg) total_width_deg else falloff_start_deg_in;
+        return .{
+            .render_from_light = render_from_light,
+            .I = I,
+            .scale = scale,
+            .cos_total_width = m.cfCos(vm.radians(total_width_deg)),
+            .cos_falloff_start = m.cfCos(vm.radians(falloff_start_deg)),
+            .medium_id = medium_id,
+        };
+    }
+
+    pub fn deinit(self: *SpotLight, allocator: std.mem.Allocator) void {
+        self.I.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const SpotLight) LightType {
+        return .delta_position;
+    }
+
+    pub fn evalI(self: *const SpotLight, w: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
+        const falloff = smoothStep(w.z, self.cos_total_width, self.cos_falloff_start);
+        if (falloff <= 0.0) return spec.specZero();
+        return spec.specSplat(falloff * self.scale) * self.I.sampleTabulated(swl);
+    }
+
+    pub fn sampleLi(self: *const SpotLight, ctx: LightSampleContext, swl: *const SampledWavelengths) LightLiSample {
+        var out = LightLiSample{ .medium_id = self.medium_id, .is_delta = true };
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const d = p.sub(ctx.p);
+        const d2 = d.lenSq();
+        if (d2 == 0.0) return out;
+        const wi = d.div(m.cfSqrt(d2));
+        const wl = self.render_from_light.applyInvVec(wi.neg()).norm();
+        const Li = self.evalI(wl, swl) / spec.specSplat(d2);
+        if (spec.specIsZero(Li)) return out;
+        out.L = Li;
+        out.wi = wi;
+        out.pdf = 1.0;
+        out.p_light = p;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn sampleLe(self: *const SpotLight, u_pos: Vec2, u_dir: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        var out = LightLeSample{};
+        const p_sec = [2]Float{
+            1.0 - self.cos_falloff_start,
+            (self.cos_falloff_start - self.cos_total_width) * 0.5,
+        };
+        var sec_pdf: Float = 0.0;
+        const sec = samp.sampleDiscrete(&p_sec, u_dir.x, &sec_pdf, null) orelse return out;
+        if (sec_pdf <= 0.0) return out;
+
+        var wl: Vec3 = undefined;
+        var pdf_dir: Float = 0.0;
+        if (sec == 0) {
+            wl = samp.sampleUniformCone(u_pos, self.cos_falloff_start);
+            pdf_dir = samp.uniformConePdf(self.cos_falloff_start) * sec_pdf;
+        } else {
+            const ct = sampleSmoothStep(u_pos.x, self.cos_total_width, self.cos_falloff_start);
+            const st = m.cfSafeSqrt(1.0 - ct * ct);
+            const phi_a = u_pos.y * 2.0 * types.pi;
+            wl = vm.sphericalDirection(st, ct, phi_a);
+            pdf_dir = smoothStepPdf(ct, self.cos_total_width, self.cos_falloff_start) *
+                sec_pdf * types.inv_2pi;
+        }
+        if (!(pdf_dir > 0.0)) return out;
+        const r_local = Ray.init(Vec3.zero(), wl, time, self.medium_id);
+        var r_world = self.render_from_light.applyRay(r_local);
+        r_world.d = r_world.d.norm();
+        out.L = self.evalI(wl, swl);
+        out.ray = r_world;
+        out.p_light = r_world.o;
+        out.pdf_pos = 1.0;
+        out.pdf_dir = pdf_dir;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLeInf(self: *const SpotLight, ray: Ray) LightPdfLe {
+        const p = [2]Float{
+            1.0 - self.cos_falloff_start,
+            (self.cos_falloff_start - self.cos_total_width) * 0.5,
+        };
+        const psum = p[0] + p[1];
+        const ct = self.render_from_light.applyInvVec(ray.d).norm().z;
+        var pdir: Float = 0.0;
+        if (psum > 0.0) {
+            if (ct >= self.cos_falloff_start) {
+                pdir = samp.uniformConePdf(self.cos_falloff_start) * (p[0] / psum);
+            } else {
+                pdir = smoothStepPdf(ct, self.cos_total_width, self.cos_falloff_start) *
+                    (p[1] / psum) * types.inv_2pi;
+            }
+        }
+        return .{ .pdf_pos = 0.0, .pdf_dir = pdir };
+    }
+
+    pub fn phi(self: *const SpotLight, swl: *const SampledWavelengths) SampledSpectrum {
+        const k = (1.0 - self.cos_falloff_start) + (self.cos_falloff_start - self.cos_total_width) * 0.5;
+        return self.I.sampleTabulated(swl) * spec.specSplat(self.scale) *
+            spec.specSplat(2.0) * spec.specSplat(types.pi) * spec.specSplat(k);
+    }
+
+    pub fn bounds(self: *const SpotLight) LightBounds {
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const w = self.render_from_light.applyVec(Vec3.init(0.0, 0.0, 1.0)).norm();
+        const p_phi = self.scale * lightEmissionPeak(&self.I) * 4.0 * types.pi;
+        var cos_e = m.cfCos(m.cfSafeAcos(self.cos_total_width) - m.cfSafeAcos(self.cos_falloff_start));
+        if (cos_e == 1.0 and self.cos_total_width != self.cos_falloff_start) {
+            cos_e = 0.999;
+        }
+        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, w, p_phi, self.cos_falloff_start, cos_e, false);
+    }
+};
+
+pub const ProjectionLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    image: Image = .{},
+    owns_image: bool = false,
+    image_cs: *const RGBColorSpace = undefined,
+    scale: Float = 1.0,
+    medium_id: i32 = -1,
+    fov: Float = 90.0,
+    hither: Float = 1e-3,
+    area: Float = 0.0,
+    screen_bounds: Bounds2 = Bounds2.empty(),
+    screen_from_light: Transform = Transform.identity(),
+    light_from_screen: Transform = Transform.identity(),
+    distrib: PiecewiseConstant2D = .{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        image: Image,
+        owns_image: bool,
+        cs: ?*const RGBColorSpace,
+        scale: Float,
+        fov_deg: Float,
+        medium_id: i32,
+    ) Error!ProjectionLight {
+        if (image.width <= 0 or image.height <= 0 or (image.pixels_f32 == null and image.pixels_u8 == null)) {
+            return error.InvalidImage;
+        }
+        const image_cs = cs orelse spec.getColorSpace(.srgb);
+        const hither: Float = 1e-3;
+        const aspect: Float = @as(Float, @floatFromInt(image.width)) / @as(Float, @floatFromInt(image.height));
+        const screen_bounds: Bounds2 = if (aspect > 1.0)
+            .{ .pmin = Vec2.init(-aspect, -1.0), .pmax = Vec2.init(aspect, 1.0) }
+        else
+            .{ .pmin = Vec2.init(-1.0, -1.0 / aspect), .pmax = Vec2.init(1.0, 1.0 / aspect) };
+        const screen_from_light = Transform.perspective(fov_deg, hither, 1e30);
+        const light_from_screen = screen_from_light.invert();
+        const opposite = m.cfTan(vm.radians(fov_deg) * 0.5);
+        const proj_area = 4.0 * opposite * opposite * (if (aspect > 1.0) aspect else (1.0 / aspect));
+
+        const w: usize = @intCast(image.width);
+        const h: usize = @intCast(image.height);
+        const d = try allocator.alloc(Float, w * h);
+        defer allocator.free(d);
+        const wf: Float = @floatFromInt(image.width);
+        const hf: Float = @floatFromInt(image.height);
+        for (0..h) |y| {
+            for (0..w) |x| {
+                const ps = screen_bounds.lerp(Vec2.init(
+                    (@as(Float, @floatFromInt(x)) + 0.5) / wf,
+                    (@as(Float, @floatFromInt(y)) + 0.5) / hf,
+                ));
+                const wl = light_from_screen.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
+                const ct = types.fmax(0.0, wl.z);
+                const dwdA = ct * ct * ct;
+                d[y * w + x] = imgPixelAvg(&image, @intCast(x), @intCast(y)) * dwdA;
+            }
+        }
+        const distrib = try PiecewiseConstant2D.init(allocator, d, w, h, screen_bounds);
+        return .{
+            .render_from_light = render_from_light,
+            .image = image,
+            .owns_image = owns_image,
+            .image_cs = image_cs,
+            .scale = scale,
+            .medium_id = medium_id,
+            .fov = fov_deg,
+            .hither = hither,
+            .area = proj_area,
+            .screen_bounds = screen_bounds,
+            .screen_from_light = screen_from_light,
+            .light_from_screen = light_from_screen,
+            .distrib = distrib,
+        };
+    }
+
+    pub fn deinit(self: *ProjectionLight, allocator: std.mem.Allocator) void {
+        if (self.owns_image) self.image.deinit(allocator);
+        self.distrib.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const ProjectionLight) LightType {
+        return .delta_position;
+    }
+
+    pub fn evalI(self: *const ProjectionLight, w: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
+        if (w.z < self.hither) return spec.specZero();
+        const ps = self.screen_from_light.applyPoint(w);
+        if (ps.x < self.screen_bounds.pmin.x or ps.x > self.screen_bounds.pmax.x or
+            ps.y < self.screen_bounds.pmin.y or ps.y > self.screen_bounds.pmax.y)
+        {
+            return spec.specZero();
+        }
+        const uv = self.screen_bounds.offset(Vec2.init(ps.x, ps.y));
+        const rgb = Vec3.max(imgLookupNearestRgb(&self.image, uv, .clamp), Vec3.splat(0.0));
+        return spec.specSplat(self.scale) * spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+    }
+
+    pub fn sampleLi(self: *const ProjectionLight, ctx: LightSampleContext, swl: *const SampledWavelengths) LightLiSample {
+        var out = LightLiSample{ .medium_id = self.medium_id, .is_delta = true };
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const d = p.sub(ctx.p);
+        const d2 = d.lenSq();
+        if (d2 == 0.0) return out;
+        const wi = d.div(m.cfSqrt(d2));
+        const wl = self.render_from_light.applyInvVec(wi.neg()).norm();
+        const Li = self.evalI(wl, swl) / spec.specSplat(d2);
+        if (spec.specIsZero(Li)) return out;
+        out.L = Li;
+        out.wi = wi;
+        out.pdf = 1.0;
+        out.p_light = p;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn sampleLe(self: *const ProjectionLight, u_pos: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        var out = LightLeSample{};
+        var pdf_val: Float = 0.0;
+        const ps = self.distrib.sample(u_pos, &pdf_val, null);
+        if (!(pdf_val > 0.0)) return out;
+        const w = self.light_from_screen.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
+        const ct = w.z;
+        if (!(ct > 0.0)) return out;
+        const pdf_dir = pdf_val * self.screen_bounds.area() / (self.area * ct * ct * ct);
+        const uv = self.screen_bounds.offset(ps);
+        const rgb = Vec3.max(imgLookupNearestRgb(&self.image, uv, .clamp), Vec3.splat(0.0));
+        var r_world = self.render_from_light.applyRay(Ray.init(Vec3.zero(), w, time, self.medium_id));
+        r_world.d = r_world.d.norm();
+        out.L = spec.specSplat(self.scale) * spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+        out.ray = r_world;
+        out.p_light = r_world.o;
+        out.pdf_pos = 1.0;
+        out.pdf_dir = pdf_dir;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLeInf(self: *const ProjectionLight, ray: Ray) LightPdfLe {
+        const wl = self.render_from_light.applyInvVec(ray.d).norm();
+        var pdir: Float = 0.0;
+        if (wl.z >= self.hither) {
+            const ps = self.screen_from_light.applyPoint(wl);
+            if (ps.x >= self.screen_bounds.pmin.x and ps.x <= self.screen_bounds.pmax.x and
+                ps.y >= self.screen_bounds.pmin.y and ps.y <= self.screen_bounds.pmax.y)
+            {
+                const ct = wl.z;
+                pdir = self.distrib.pdf(Vec2.init(ps.x, ps.y)) *
+                    self.screen_bounds.area() / (self.area * ct * ct * ct);
+            }
+        }
+        return .{ .pdf_pos = 0.0, .pdf_dir = pdir };
+    }
+
+    pub fn phi(self: *const ProjectionLight, swl: *const SampledWavelengths) SampledSpectrum {
+        const w = self.image.width;
+        const h = self.image.height;
+        const wf: Float = @floatFromInt(w);
+        const hf: Float = @floatFromInt(h);
+        var sum = spec.specZero();
+        var y: i32 = 0;
+        while (y < h) : (y += 1) {
+            var x: i32 = 0;
+            while (x < w) : (x += 1) {
+                const ps = self.screen_bounds.lerp(Vec2.init(
+                    (@as(Float, @floatFromInt(x)) + 0.5) / wf,
+                    (@as(Float, @floatFromInt(y)) + 0.5) / hf,
+                ));
+                const wl = self.light_from_screen.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
+                const ct = types.fmax(0.0, wl.z);
+                const dwdA = ct * ct * ct;
+                const rgb = Vec3.init(
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 0, .clamp)),
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 1, .clamp)),
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 2, .clamp)),
+                );
+                sum += spec.rgbIlluminantSample(self.image_cs, rgb, swl) * spec.specSplat(dwdA);
+            }
+        }
+        return sum * spec.specSplat(self.scale * self.area) /
+            spec.specSplat(@as(Float, @floatFromInt(@as(i64, w) * @as(i64, h))));
+    }
+
+    pub fn bounds(self: *const ProjectionLight) LightBounds {
+        const w = self.image.width;
+        const h = self.image.height;
+        var sum: Float = 0.0;
+        var y: i32 = 0;
+        while (y < h) : (y += 1) {
+            var x: i32 = 0;
+            while (x < w) : (x += 1) {
+                const r = imgGetChannel(&self.image, x, y, 0, .clamp);
+                const g = imgGetChannel(&self.image, x, y, 1, .clamp);
+                const b = imgGetChannel(&self.image, x, y, 2, .clamp);
+                sum += types.fmax(r, types.fmax(g, b));
+            }
+        }
+        const p_phi = self.scale * sum / @as(Float, @floatFromInt(@as(i64, w) * @as(i64, h)));
+        const p_corner = Vec3.init(self.screen_bounds.pmax.x, self.screen_bounds.pmax.y, 0.0);
+        const w_corner = self.light_from_screen.applyPoint(p_corner).norm();
+        const cos_tw = w_corner.z;
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const wd = self.render_from_light.applyVec(Vec3.init(0.0, 0.0, 1.0)).norm();
+        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, wd, p_phi, 1.0, cos_tw, false);
+    }
+};
+
+pub const GoniometricLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    I: SpecParam = SpecParam.constant(1.0),
+    scale: Float = 1.0,
+    medium_id: i32 = -1,
+    image: Image = .{},
+    owns_image: bool = false,
+    distrib: PiecewiseConstant2D = .{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        I_in: SpecParam,
+        scale: Float,
+        image: Image,
+        owns_image: bool,
+        medium_id: i32,
+    ) Error!GoniometricLight {
+        if (image.width <= 0 or image.height <= 0 or (image.pixels_f32 == null and image.pixels_u8 == null)) {
+            return error.InvalidImage;
+        }
+        var I = I_in;
+        I.bake();
+        const w: usize = @intCast(image.width);
+        const h: usize = @intCast(image.height);
+        const d = try allocator.alloc(Float, w * h);
+        defer allocator.free(d);
+        for (0..h) |y| {
+            for (0..w) |x| {
+                d[y * w + x] = types.fmax(0.0, imgGetChannel(&image, @intCast(x), @intCast(y), 0, .clamp));
+            }
+        }
+        const distrib = try PiecewiseConstant2D.init(
+            allocator,
+            d,
+            w,
+            h,
+            Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) },
+        );
+        return .{
+            .render_from_light = render_from_light,
+            .I = I,
+            .scale = scale,
+            .medium_id = medium_id,
+            .image = image,
+            .owns_image = owns_image,
+            .distrib = distrib,
+        };
+    }
+
+    pub fn deinit(self: *GoniometricLight, allocator: std.mem.Allocator) void {
+        self.I.deinit(allocator);
+        if (self.owns_image) self.image.deinit(allocator);
+        self.distrib.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const GoniometricLight) LightType {
+        return .delta_position;
+    }
+
+    pub fn evalI(self: *const GoniometricLight, w: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
+        const uv = vm.equalAreaSphereToSquare(w);
+        const v = types.fmax(0.0, imgLookupNearestCh0(&self.image, uv, .octahedral));
+        return spec.specSplat(self.scale * v) * self.I.sampleTabulated(swl);
+    }
+
+    pub fn sampleLi(self: *const GoniometricLight, ctx: LightSampleContext, swl: *const SampledWavelengths) LightLiSample {
+        var out = LightLiSample{ .medium_id = self.medium_id, .is_delta = true };
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        const d = p.sub(ctx.p);
+        const d2 = d.lenSq();
+        if (d2 == 0.0) return out;
+        const wi = d.div(m.cfSqrt(d2));
+        const wl = self.render_from_light.applyInvVec(wi.neg()).norm();
+        out.L = self.evalI(wl, swl) / spec.specSplat(d2);
+        out.wi = wi;
+        out.pdf = 1.0;
+        out.p_light = p;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn sampleLe(self: *const GoniometricLight, u_pos: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        var out = LightLeSample{};
+        var pdf_val: Float = 0.0;
+        const uv = self.distrib.sample(u_pos, &pdf_val, null);
+        if (!(pdf_val > 0.0)) return out;
+        const wl = vm.equalAreaSquareToSphere(uv);
+        const pdf_dir = pdf_val * types.inv_4pi;
+        var r_world = self.render_from_light.applyRay(Ray.init(Vec3.zero(), wl, time, self.medium_id));
+        r_world.d = r_world.d.norm();
+        out.L = self.evalI(wl, swl);
+        out.ray = r_world;
+        out.p_light = r_world.o;
+        out.pdf_pos = 1.0;
+        out.pdf_dir = pdf_dir;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLeInf(self: *const GoniometricLight, ray: Ray) LightPdfLe {
+        const wl = self.render_from_light.applyInvVec(ray.d).norm();
+        return .{
+            .pdf_pos = 0.0,
+            .pdf_dir = self.distrib.pdf(vm.equalAreaSphereToSquare(wl)) * types.inv_4pi,
+        };
+    }
+
+    pub fn phi(self: *const GoniometricLight, swl: *const SampledWavelengths) SampledSpectrum {
+        const w = self.image.width;
+        const h = self.image.height;
+        var sum_y: Float = 0.0;
+        var y: i32 = 0;
+        while (y < h) : (y += 1) {
+            var x: i32 = 0;
+            while (x < w) : (x += 1) {
+                sum_y += imgGetChannel(&self.image, x, y, 0, .clamp);
+            }
+        }
+        return self.I.sampleTabulated(swl) * spec.specSplat(self.scale) *
+            spec.specSplat(4.0) * spec.specSplat(types.pi) * spec.specSplat(sum_y) /
+            spec.specSplat(@as(Float, @floatFromInt(@as(i64, w) * @as(i64, h))));
+    }
+
+    pub fn bounds(self: *const GoniometricLight) LightBounds {
+        const w = self.image.width;
+        const h = self.image.height;
+        var sum_y: Float = 0.0;
+        var y: i32 = 0;
+        while (y < h) : (y += 1) {
+            var x: i32 = 0;
+            while (x < w) : (x += 1) {
+                sum_y += imgGetChannel(&self.image, x, y, 0, .clamp);
+            }
+        }
+        const p_phi = self.scale * lightEmissionPeak(&self.I) * 4.0 * types.pi * sum_y /
+            @as(Float, @floatFromInt(@as(i64, w) * @as(i64, h)));
+        const p = self.render_from_light.applyPoint(Vec3.zero());
+        return LightBounds.init(Bounds3{ .pmin = p, .pmax = p }, Vec3.init(0.0, 0.0, 1.0), p_phi, -1.0, 0.0, false);
+    }
+};
+
+pub const UniformInfiniteLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    L_emit: SpecParam = SpecParam.constant(1.0),
+    scale: Float = 1.0,
+    scene_center: Vec3 = Vec3.zero(),
+    scene_radius: Float = 1.0,
+
+    pub fn init(render_from_light: Transform, L_in: SpecParam, scale: Float) UniformInfiniteLight {
+        var L_emit = L_in;
+        L_emit.bake();
+        return .{
+            .render_from_light = render_from_light,
+            .L_emit = L_emit,
+            .scale = scale,
+            .scene_center = Vec3.zero(),
+            .scene_radius = 1.0,
+        };
+    }
+
+    pub fn deinit(self: *UniformInfiniteLight, allocator: std.mem.Allocator) void {
+        self.L_emit.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const UniformInfiniteLight) LightType {
+        return .infinite;
+    }
+
+    pub fn preprocess(self: *UniformInfiniteLight, scene_bounds: Bounds3) void {
+        const bs = computeSceneSphere(scene_bounds);
+        self.scene_center = bs.center;
+        self.scene_radius = bs.radius;
+    }
+
+    pub fn le(self: *const UniformInfiniteLight, swl: *const SampledWavelengths) SampledSpectrum {
+        return spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl);
+    }
+
+    pub fn sampleLi(
+        self: *const UniformInfiniteLight,
+        ctx: LightSampleContext,
+        u: Vec2,
+        swl: *const SampledWavelengths,
+        allow_incomplete_pdf: bool,
+    ) LightLiSample {
+        var out = LightLiSample{};
+        if (allow_incomplete_pdf) return out;
+        const wi = samp.sampleUniformSphere(u);
+        out.L = spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl);
+        out.wi = wi;
+        out.pdf = samp.uniformSpherePdf();
+        out.p_light = infiniteLightPoint(ctx.p, wi, self.scene_radius);
+        out.valid = true;
+        return out;
+    }
+
+    pub inline fn pdfLi(_: *const UniformInfiniteLight, allow_incomplete_pdf: bool) Float {
+        return if (allow_incomplete_pdf) 0.0 else samp.uniformSpherePdf();
+    }
+
+    pub fn sampleLe(self: *const UniformInfiniteLight, u_pos: Vec2, u_dir: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        const w = samp.sampleUniformSphere(u_pos);
+        const wf = Frame.fromZ(w.neg());
+        const cd = samp.sampleUniformDiskConcentric(u_dir);
+        const p_disk = self.scene_center.add(wf.fromLocal(Vec3.init(cd.x, cd.y, 0.0)).scale(self.scene_radius));
+        const ro = p_disk.add(w.neg().scale(self.scene_radius));
+        return .{
+            .L = spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl),
+            .ray = Ray.init(ro, w, time, -1),
+            .p_light = ro,
+            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_dir = samp.uniformSpherePdf(),
+            .valid = true,
+        };
+    }
+
+    pub inline fn pdfLeInf(self: *const UniformInfiniteLight) LightPdfLe {
+        return .{
+            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_dir = samp.uniformSpherePdf(),
+        };
+    }
+
+    pub fn phi(self: *const UniformInfiniteLight, swl: *const SampledWavelengths) SampledSpectrum {
+        // Exact pbrt-v4/ll power: 4 * pi^2 * R^2 * L
+        return spec.specSplat(4.0 * types.pi * types.pi * (self.scene_radius * self.scene_radius) * self.scale) *
+            self.L_emit.sampleTabulated(swl);
+    }
+};
+
+pub const ImageInfiniteLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    image: Image = .{},
+    owns_image: bool = false,
+    image_cs: *const RGBColorSpace = undefined,
+    scale: Float = 1.0,
+    scene_center: Vec3 = Vec3.zero(),
+    scene_radius: Float = 1.0,
+    distrib: PiecewiseConstant2D = .{},
+    compensated_distrib: PiecewiseConstant2D = .{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        image: Image,
+        owns_image: bool,
+        cs: ?*const RGBColorSpace,
+        scale: Float,
+    ) Error!ImageInfiniteLight {
+        if (image.width <= 0 or image.height <= 0 or (image.pixels_f32 == null and image.pixels_u8 == null)) {
+            return error.InvalidImage;
+        }
+        const image_cs = cs orelse spec.getColorSpace(.srgb);
+        const w: usize = @intCast(image.width);
+        const h: usize = @intCast(image.height);
+        const npix = w * h;
+        const d = try allocator.alloc(Float, npix);
+        defer allocator.free(d);
+        var sum: f64 = 0.0;
+        for (0..h) |y| {
+            for (0..w) |x| {
+                const v = imgPixelAvg(&image, @intCast(x), @intCast(y));
+                d[y * w + x] = v;
+                sum += @floatCast(v);
+            }
+        }
+        const dom = Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) };
+        var distrib = try PiecewiseConstant2D.init(allocator, d, w, h, dom);
+        errdefer distrib.deinit(allocator);
+
+        // Compensated distribution max(0, L(u, v) - avg_L) matching pbrt-v4.
+        const avg: Float = @floatCast(sum / @as(f64, @floatFromInt(npix)));
+        var any_pos = false;
+        for (0..npix) |idx| {
+            const cv = d[idx] - avg;
+            if (cv > 0.0) {
+                d[idx] = cv;
+                any_pos = true;
+            } else {
+                d[idx] = 0.0;
+            }
+        }
+        if (!any_pos) {
+            @memset(d, 1.0);
+        }
+        const comp_distrib = try PiecewiseConstant2D.init(allocator, d, w, h, dom);
+        return .{
+            .render_from_light = render_from_light,
+            .image = image,
+            .owns_image = owns_image,
+            .image_cs = image_cs,
+            .scale = scale,
+            .scene_center = Vec3.zero(),
+            .scene_radius = 1.0,
+            .distrib = distrib,
+            .compensated_distrib = comp_distrib,
+        };
+    }
+
+    pub fn deinit(self: *ImageInfiniteLight, allocator: std.mem.Allocator) void {
+        if (self.owns_image) self.image.deinit(allocator);
+        self.distrib.deinit(allocator);
+        self.compensated_distrib.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const ImageInfiniteLight) LightType {
+        return .infinite;
+    }
+
+    pub fn preprocess(self: *ImageInfiniteLight, scene_bounds: Bounds3) void {
+        const bs = computeSceneSphere(scene_bounds);
+        self.scene_center = bs.center;
+        self.scene_radius = bs.radius;
+    }
+
+    fn evalUv(self: *const ImageInfiniteLight, uv: Vec2, swl: *const SampledWavelengths) SampledSpectrum {
+        const rgb = Vec3.max(imgLookupNearestRgb(&self.image, uv, .octahedral), Vec3.splat(0.0));
+        return spec.specSplat(self.scale) * spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+    }
+
+    fn evalSampledUv(self: *const ImageInfiniteLight, uv: Vec2, cell: Point2i, swl: *const SampledWavelengths) SampledSpectrum {
+        const im = &self.image;
+        // Inversion can round onto the next texel or an octahedral seam.
+        const pf = im.pixels_f32 orelse return self.evalUv(uv, swl);
+        if (im.n_channels < 3 or
+            @as(i32, @intFromFloat(m.cfFloor(uv.x * @as(Float, @floatFromInt(im.width))))) != cell.x or
+            @as(i32, @intFromFloat(m.cfFloor(uv.y * @as(Float, @floatFromInt(im.height))))) != cell.y)
+        {
+            return self.evalUv(uv, swl);
+        }
+        const off: usize = (@as(usize, @intCast(cell.y)) * @as(usize, @intCast(im.width)) + @as(usize, @intCast(cell.x))) *
+            @as(usize, @intCast(im.n_channels));
+        const rgb = Vec3.max(
+            Vec3.init(@floatCast(pf[off]), @floatCast(pf[off + 1]), @floatCast(pf[off + 2])),
+            Vec3.splat(0.0),
+        );
+        return spec.specSplat(self.scale) * spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+    }
+
+    pub fn le(self: *const ImageInfiniteLight, ray: Ray, swl: *const SampledWavelengths) SampledSpectrum {
+        const wl = self.render_from_light.applyInvVec(ray.d).norm();
+        const uv = vm.equalAreaSphereToSquare(wl);
+        return self.evalUv(uv, swl);
+    }
+
+    pub fn sampleLi(
+        self: *const ImageInfiniteLight,
+        ctx: LightSampleContext,
+        u: Vec2,
+        swl: *const SampledWavelengths,
+        allow_incomplete_pdf: bool,
+    ) LightLiSample {
+        var out = LightLiSample{};
+        const dist = if (allow_incomplete_pdf) &self.compensated_distrib else &self.distrib;
+        var map_pdf: Float = 0.0;
+        var cell = Point2i{};
+        const uv = dist.sample(u, &map_pdf, &cell);
+        if (!(map_pdf > 0.0)) return out;
+        const wl = vm.equalAreaSquareToSphere(uv);
+        const wi = self.render_from_light.applyVec(wl);
+        out.L = self.evalSampledUv(uv, cell, swl);
+        out.wi = wi;
+        out.pdf = map_pdf / (4.0 * types.pi);
+        out.p_light = infiniteLightPoint(ctx.p, wi, self.scene_radius);
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLi(self: *const ImageInfiniteLight, wi: Vec3, allow_incomplete_pdf: bool) Float {
+        const wl = self.render_from_light.applyInvVec(wi).norm();
+        const uv = vm.equalAreaSphereToSquare(wl);
+        const dist = if (allow_incomplete_pdf) &self.compensated_distrib else &self.distrib;
+        return dist.pdf(uv) / (4.0 * types.pi);
+    }
+
+    pub fn sampleLe(self: *const ImageInfiniteLight, u_pos: Vec2, u_dir: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        var out = LightLeSample{};
+        var map_pdf: Float = 0.0;
+        var cell = Point2i{};
+        const uv = self.distrib.sample(u_pos, &map_pdf, &cell);
+        if (!(map_pdf > 0.0)) return out;
+        const wl = vm.equalAreaSquareToSphere(uv);
+        const w = self.render_from_light.applyVec(wl).neg();
+        const wf = Frame.fromZ(w.neg());
+        const cd = samp.sampleUniformDiskConcentric(u_dir);
+        const p_disk = self.scene_center.add(wf.fromLocal(Vec3.init(cd.x, cd.y, 0.0)).scale(self.scene_radius));
+        const ro = p_disk.add(w.neg().scale(self.scene_radius));
+        out.L = self.evalSampledUv(uv, cell, swl);
+        out.ray = Ray.init(ro, w, time, -1);
+        out.p_light = ro;
+        out.pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius);
+        out.pdf_dir = map_pdf / (4.0 * types.pi);
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLeInf(self: *const ImageInfiniteLight, ray: Ray) LightPdfLe {
+        const wl = self.render_from_light.applyInvVec(ray.d).norm().neg();
+        return .{
+            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_dir = self.distrib.pdf(vm.equalAreaSphereToSquare(wl)) / (4.0 * types.pi),
+        };
+    }
+
+    pub fn phi(self: *const ImageInfiniteLight, swl: *const SampledWavelengths) SampledSpectrum {
+        // Exact pbrt-v4/ll power: 4 * pi^2 * R^2 * scale * mean(L)
+        const w = self.image.width;
+        const h = self.image.height;
+        var sum = spec.specZero();
+        var y: i32 = 0;
+        while (y < h) : (y += 1) {
+            var x: i32 = 0;
+            while (x < w) : (x += 1) {
+                const rgb = Vec3.init(
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 0, .octahedral)),
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 1, .octahedral)),
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 2, .octahedral)),
+                );
+                sum += spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+            }
+        }
+        return sum * spec.specSplat(4.0 * types.pi * types.pi * (self.scene_radius * self.scene_radius) * self.scale) /
+            spec.specSplat(@as(Float, @floatFromInt(@as(i64, w) * @as(i64, h))));
+    }
+};
+
+pub const PortalImageInfiniteLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    image: Image = .{},
+    image_cs: *const RGBColorSpace = undefined,
+    scale: Float = 1.0,
+    scene_center: Vec3 = Vec3.zero(),
+    scene_radius: Float = 1.0,
+    portal: [4]Vec3 = .{ .{}, .{}, .{}, .{} },
+    portal_frame: Frame = Frame.identity(),
+    portal_distrib: WindowedPiecewiseConstant2D = .{},
+
+    pub const PortalImageMap = struct {
+        uv: Vec2,
+        duv_dw: Float,
+    };
+
+    pub const PortalRenderDir = struct {
+        w: Vec3,
+        duv_dw: Float,
+    };
+
+    const ResampleCtx = struct {
+        light: *PortalImageInfiniteLight,
+        eq_img: *const Image,
+        dist_vals: []Float,
+        w: i32,
+        h: i32,
+    };
+
+    fn resampleRows(c: *const ResampleCtx, y0: usize, y1: usize) void {
+        const l = c.light;
+        const eq = c.eq_img;
+        const w: usize = @intCast(c.w);
+        const inv_w = 1.0 / @as(Float, @floatFromInt(c.w));
+        const inv_h = 1.0 / @as(Float, @floatFromInt(c.h));
+        const dst = l.image.pixels_f32.?;
+
+        for (y0..y1) |y| {
+            const v = (@as(Float, @floatFromInt(y)) + 0.5) * inv_h;
+            for (0..w) |x| {
+                const u = (@as(Float, @floatFromInt(x)) + 0.5) * inv_w;
+                const rd = l.renderFromImage(Vec2.init(u, v));
+                const wl = l.render_from_light.applyInvVec(rd.w).norm();
+                const uv_eq = vm.equalAreaSphereToSquare(wl);
+                const rgb = imgBilerpRgb(eq, uv_eq, .octahedral);
+                const r = types.fmax(0.0, rgb.x);
+                const g = types.fmax(0.0, rgb.y);
+                const b = types.fmax(0.0, rgb.z);
+                const p_idx = y * w + x;
+                dst[p_idx * 3 + 0] = @floatCast(r);
+                dst[p_idx * 3 + 1] = @floatCast(g);
+                dst[p_idx * 3 + 2] = @floatCast(b);
+                c.dist_vals[p_idx] = (r + g + b) * (1.0 / 3.0) * rd.duv_dw;
+            }
+        }
+    }
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        equal_area_image: *const Image,
+        cs: ?*const RGBColorSpace,
+        scale: Float,
+        portal: [4]Vec3,
+    ) Error!PortalImageInfiniteLight {
+        if (equal_area_image.width <= 0 or equal_area_image.height <= 0 or
+            (equal_area_image.pixels_f32 == null and equal_area_image.pixels_u8 == null))
+        {
+            return error.InvalidImage;
+        }
+        const image_cs = cs orelse spec.getColorSpace(.srgb);
+        const p01 = portal[1].sub(portal[0]).norm();
+        const p03 = portal[3].sub(portal[0]).norm();
+        const portal_frame = Frame.fromXY(p03, p01);
+
+        const w = equal_area_image.width;
+        const h = equal_area_image.height;
+        const npix: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
+        const pixels = try allocator.alloc(f32, npix * 3);
+        errdefer allocator.free(pixels);
+
+        var light = PortalImageInfiniteLight{
+            .render_from_light = render_from_light,
+            .image = .{
+                .width = w,
+                .height = h,
+                .n_channels = 3,
+                .fmt = .float,
+                .colorspace = @fromBackingInt(@intCast(@backingInt(image_cs.id))),
+                .pixels_f32 = pixels,
+            },
+            .image_cs = image_cs,
+            .scale = scale,
+            .scene_center = Vec3.zero(),
+            .scene_radius = 1.0,
+            .portal = portal,
+            .portal_frame = portal_frame,
+        };
+
+        const d = try allocator.alloc(Float, npix);
+        defer allocator.free(d);
+        const rctx = ResampleCtx{
+            .light = &light,
+            .eq_img = equal_area_image,
+            .dist_vals = d,
+            .w = w,
+            .h = h,
+        };
+        if (h > 16 and thread.getNumThreads() > 1) {
+            thread.parallelFor(@intCast(h), 4, &rctx, resampleRows);
+        } else {
+            resampleRows(&rctx, 0, @intCast(h));
+        }
+
+        light.portal_distrib = try WindowedPiecewiseConstant2D.init(allocator, d, w, h);
+        return light;
+    }
+
+    pub fn deinit(self: *PortalImageInfiniteLight, allocator: std.mem.Allocator) void {
+        self.image.deinit(allocator);
+        self.portal_distrib.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub inline fn lightType(_: *const PortalImageInfiniteLight) LightType {
+        return .infinite;
+    }
+
+    pub fn preprocess(self: *PortalImageInfiniteLight, scene_bounds: Bounds3) void {
+        const bs = computeSceneSphere(scene_bounds);
+        self.scene_center = bs.center;
+        self.scene_radius = bs.radius;
+    }
+
+    pub fn imageFromRender(self: *const PortalImageInfiniteLight, w_render: Vec3) ?PortalImageMap {
+        const w = self.portal_frame.toLocal(w_render);
+        if (w.z <= 0.0) return null;
+        const duv_dw = (types.pi * types.pi) * (1.0 - w.x * w.x) * (1.0 - w.y * w.y) / w.z;
+        const alpha = m.cfAtan2(w.x, w.z);
+        const beta = m.cfAtan2(w.y, w.z);
+        return .{
+            .uv = Vec2.init(
+                types.fclamp((alpha + types.pi_over_2) * types.inv_pi, 0.0, 1.0),
+                types.fclamp((beta + types.pi_over_2) * types.inv_pi, 0.0, 1.0),
+            ),
+            .duv_dw = duv_dw,
+        };
+    }
+
+    pub fn renderFromImage(self: *const PortalImageInfiniteLight, uv: Vec2) PortalRenderDir {
+        const u = types.fclamp(uv.x, 1e-6, 1.0 - 1e-6);
+        const v = types.fclamp(uv.y, 1e-6, 1.0 - 1e-6);
+        const alpha = -types.pi_over_2 + u * types.pi;
+        const beta = -types.pi_over_2 + v * types.pi;
+        const x = m.cfTan(alpha);
+        const y = m.cfTan(beta);
+        const w = Vec3.init(x, y, 1.0).norm();
+        const duv_dw = if (w.z > 0.0)
+            ((types.pi * types.pi) * (1.0 - w.x * w.x) * (1.0 - w.y * w.y) / w.z)
+        else
+            0.0;
+        return .{
+            .w = self.portal_frame.fromLocal(w),
+            .duv_dw = duv_dw,
+        };
+    }
+
+    pub fn imageBounds(self: *const PortalImageInfiniteLight, p: Vec3) ?Bounds2 {
+        const m0 = self.imageFromRender(self.portal[0].sub(p).norm()) orelse return null;
+        const m1 = self.imageFromRender(self.portal[2].sub(p).norm()) orelse return null;
+        return Bounds2.init(m0.uv, m1.uv);
+    }
+
+    pub fn portalArea(self: *const PortalImageInfiniteLight) Float {
+        return self.portal[1].sub(self.portal[0]).len() * self.portal[3].sub(self.portal[0]).len();
+    }
+
+    fn imageLookup(self: *const PortalImageInfiniteLight, uv: Vec2, swl: *const SampledWavelengths) SampledSpectrum {
+        const rgb = Vec3.max(imgLookupNearestRgb(&self.image, uv, .clamp), Vec3.splat(0.0));
+        return spec.specSplat(self.scale) * spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+    }
+
+    pub fn le(self: *const PortalImageInfiniteLight, ray: Ray, swl: *const SampledWavelengths) SampledSpectrum {
+        const mapped = self.imageFromRender(ray.d.norm()) orelse return spec.specZero();
+        const b = self.imageBounds(ray.o) orelse return spec.specZero();
+        if (mapped.uv.x < b.pmin.x or mapped.uv.x > b.pmax.x or
+            mapped.uv.y < b.pmin.y or mapped.uv.y > b.pmax.y)
+        {
+            return spec.specZero();
+        }
+        return self.imageLookup(mapped.uv, swl);
+    }
+
+    pub fn sampleLi(
+        self: *const PortalImageInfiniteLight,
+        ctx: LightSampleContext,
+        u: Vec2,
+        swl: *const SampledWavelengths,
+    ) LightLiSample {
+        var out = LightLiSample{};
+        const b = self.imageBounds(ctx.p) orelse return out;
+        const sampled = self.portal_distrib.sample(u, b) orelse return out;
+        const rd = self.renderFromImage(sampled.p);
+        if (!(rd.duv_dw > 0.0)) return out;
+        const pdf_val = sampled.pdf / rd.duv_dw;
+        if (!(pdf_val > 0.0) or !m.cfIsfinite(pdf_val)) return out;
+        out.L = self.imageLookup(sampled.p, swl);
+        out.wi = rd.w;
+        out.pdf = pdf_val;
+        out.p_light = infiniteLightPoint(ctx.p, rd.w, self.scene_radius);
+        out.valid = true;
+        return out;
+    }
+
+    fn directionPdf(self: *const PortalImageInfiniteLight, ref: Vec3, wi: Vec3, bdpt_origin: bool) Float {
+        const mapped = self.imageFromRender(wi.norm()) orelse return 0.0;
+        if (!(mapped.duv_dw > 0.0)) return 0.0;
+        const b = self.imageBounds(ref) orelse return 0.0;
+        const dens = if (bdpt_origin)
+            self.portal_distrib.windowDensity(mapped.uv, b)
+        else
+            self.portal_distrib.pdf(mapped.uv, b);
+        return dens / mapped.duv_dw;
+    }
+
+    pub fn pdfLi(self: *const PortalImageInfiniteLight, ctx: LightSampleContext, wi: Vec3) Float {
+        return self.directionPdf(ctx.p, wi, false);
+    }
+
+    /// BDPT MIS only: InfiniteLightDensity can query a direction emitted from the full map
+    /// but outside the origin's window. Do not clip it like a direct SampleLi proposal.
+    pub fn infiniteOriginPdf(self: *const PortalImageInfiniteLight, origin: Vec3, wi: Vec3) Float {
+        return self.directionPdf(origin, wi, true);
+    }
+
+    pub fn sampleLe(self: *const PortalImageInfiniteLight, u_pos: Vec2, u_dir: Vec2, swl: *const SampledWavelengths, time: Float) LightLeSample {
+        var out = LightLeSample{};
+        const full = Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) };
+        const sampled = self.portal_distrib.sample(u_pos, full) orelse return out;
+        const rd = self.renderFromImage(sampled.p);
+        if (!(rd.duv_dw > 0.0)) return out;
+        const w = rd.w.neg();
+        const wf = Frame.fromZ(w.neg());
+        const cd = samp.sampleUniformDiskConcentric(u_dir);
+        const p_disk = self.scene_center.add(wf.fromLocal(Vec3.init(cd.x, cd.y, 0.0)).scale(self.scene_radius));
+        const ro = p_disk.add(w.neg().scale(self.scene_radius));
+        out.L = self.imageLookup(sampled.p, swl);
+        out.ray = Ray.init(ro, w, time, -1);
+        out.p_light = ro;
+        out.pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius);
+        out.pdf_dir = sampled.pdf / rd.duv_dw;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLeInf(self: *const PortalImageInfiniteLight, ray: Ray) LightPdfLe {
+        const w = ray.d.norm().neg();
+        const mapped = self.imageFromRender(w) orelse return .{};
+        if (!(mapped.duv_dw > 0.0)) return .{};
+        const full = Bounds2{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) };
+        return .{
+            .pdf_pos = 1.0 / (types.pi * self.scene_radius * self.scene_radius),
+            .pdf_dir = self.portal_distrib.pdf(mapped.uv, full) / mapped.duv_dw,
+        };
+    }
+
+    pub fn phi(self: *const PortalImageInfiniteLight, swl: *const SampledWavelengths) SampledSpectrum {
+        const w = self.image.width;
+        const h = self.image.height;
+        const wf: Float = @floatFromInt(w);
+        const hf: Float = @floatFromInt(h);
+        var sum = spec.specZero();
+        var y: i32 = 0;
+        while (y < h) : (y += 1) {
+            var x: i32 = 0;
+            while (x < w) : (x += 1) {
+                const st = Vec2.init(
+                    (@as(Float, @floatFromInt(x)) + 0.5) / wf,
+                    (@as(Float, @floatFromInt(y)) + 0.5) / hf,
+                );
+                const rd = self.renderFromImage(st);
+                if (!(rd.duv_dw > 0.0)) continue;
+                const rgb = Vec3.init(
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 0, .clamp)),
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 1, .clamp)),
+                    types.fmax(0.0, imgGetChannel(&self.image, x, y, 2, .clamp)),
+                );
+                sum += spec.rgbIlluminantSample(self.image_cs, rgb, swl) / spec.specSplat(rd.duv_dw);
+            }
+        }
+        return sum * spec.specSplat(self.scale * self.portalArea()) /
+            spec.specSplat(@as(Float, @floatFromInt(@as(i64, w) * @as(i64, h))));
+    }
+};
+
+pub const DiffuseAreaLight = struct {
+    render_from_light: Transform = Transform.identity(),
+    shape: LightShape = .{},
+    L_emit: SpecParam = SpecParam.constant(1.0),
+    image: ?Image = null,
+    owns_image: bool = false,
+    image_cs: *const RGBColorSpace = undefined,
+    scale: Float = 1.0,
+    two_sided: bool = false,
+    alpha_tex_id: i32 = -1,
+    alpha_const_zero: bool = false,
+    medium_id: i32 = -1,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        shape_in: LightShape,
+        L_in: SpecParam,
+        opt_image: ?*const Image,
+        take_image_ownership: bool,
+        image_cs: ?*const RGBColorSpace,
+        scale: Float,
+        two_sided: bool,
+        alpha_tex_id: i32,
+        alpha_const_zero: bool,
+        medium_id: i32,
+    ) !DiffuseAreaLight {
+        var L_emit = L_in;
+        L_emit.bake();
+        var shape = shape_in;
+        var img_opt: ?Image = null;
+        var owns_img = false;
+        const resolved_cs = image_cs orelse spec.getColorSpace(.srgb);
+
+        if (opt_image) |img| {
+            if (img.width > 0 and img.height > 0) {
+                img_opt = img.*;
+                owns_img = take_image_ownership;
+                if (shape.data == .blp and shape.data.blp.emission_distrib == null) {
+                    try shape.blpSetImageDistrib(allocator, img);
+                }
+            }
+        }
+        return .{
+            .render_from_light = render_from_light,
+            .shape = shape,
+            .L_emit = L_emit,
+            .image = img_opt,
+            .owns_image = owns_img,
+            .image_cs = resolved_cs,
+            .scale = scale,
+            .two_sided = two_sided,
+            .alpha_tex_id = if (alpha_const_zero) -1 else alpha_tex_id,
+            .alpha_const_zero = alpha_const_zero,
+            .medium_id = medium_id,
+        };
+    }
+
+    pub fn deinit(self: *DiffuseAreaLight, allocator: std.mem.Allocator) void {
+        self.L_emit.deinit(allocator);
+        if (self.owns_image) {
+            if (self.image) |*im| im.deinit(allocator);
+        }
+        self.shape.deinit(allocator);
+        self.* = .{};
+    }
+
+    /// Match pbrt-v4: constant zero-alpha invisible area light -> delta_position so MIS is disabled.
+    pub inline fn lightType(self: *const DiffuseAreaLight) LightType {
+        return if (self.alpha_const_zero) .delta_position else .area;
+    }
+
+    fn alphaMasked(self: *const DiffuseAreaLight, p: Vec3, uv: Vec2, alpha_fn: ?AlphaEvalFn, alpha_ctx: ?*anyopaque) bool {
+        if (self.alpha_tex_id < 0) return false;
+        const eval = alpha_fn orelse return false;
+        const a = eval(alpha_ctx, self.alpha_tex_id, uv, self.shape.face_index);
+        if (a >= 1.0) return false;
+        if (a <= 0.0) return true;
+        // Canonicalize -0.0 before hashing.
+        const pc = Vec3.init(p.x + 0.0, p.y + 0.0, p.z + 0.0);
+        const h = vm.murmurHash64A(std.mem.asBytes(&pc), 0);
+        const u = types.fmin(@as(Float, @floatFromInt(h >> 40)) * 0x1p-24, types.one_minus_eps);
+        return u > a;
+    }
+
+    pub fn lArea(
+        self: *const DiffuseAreaLight,
+        p: Vec3,
+        n: Vec3,
+        uv: Vec2,
+        w: Vec3,
+        swl: *const SampledWavelengths,
+        alpha_fn: ?AlphaEvalFn,
+        alpha_ctx: ?*anyopaque,
+    ) SampledSpectrum {
+        if (!self.two_sided and Vec3.dot(n, w) < 0.0) return spec.specZero();
+        if (self.alphaMasked(p, uv, alpha_fn, alpha_ctx)) return spec.specZero();
+        if (self.image) |*im| {
+            const uv_flip = Vec2.init(uv.x, 1.0 - uv.y);
+            const rgb = Vec3.max(imgBilerpRgb(im, uv_flip, .clamp), Vec3.splat(0.0));
+            return spec.specSplat(self.scale) * spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+        }
+        return spec.specSplat(self.scale) * self.L_emit.sampleTabulated(swl);
+    }
+
+    pub fn sampleLi(
+        self: *const DiffuseAreaLight,
+        ctx: LightSampleContext,
+        u: Vec2,
+        swl: *const SampledWavelengths,
+        alpha_fn: ?AlphaEvalFn,
+        alpha_ctx: ?*anyopaque,
+    ) LightLiSample {
+        var out = LightLiSample{
+            .medium_id = self.medium_id,
+            .is_delta = self.lightType().isDelta(),
+        };
+        const ss = self.shape.sampleFromCtx(ctx, u);
+        if (!ss.valid or !(ss.pdf > 0.0)) return out;
+        const d = ss.p.sub(ctx.p);
+        const d2 = Vec3.dotYFirst(d, d);
+        if (d2 == 0.0) return out;
+        if (self.alphaMasked(ss.p, ss.uv, alpha_fn, alpha_ctx)) return out;
+        const wi = d.div(m.cfSqrt(d2));
+        const Le = self.lArea(ss.p, ss.n, ss.uv, wi.neg(), swl, null, null);
+        if (spec.specIsZero(Le)) return out;
+        out.L = Le;
+        out.wi = wi;
+        out.pdf = ss.pdf;
+        out.p_light = ss.p;
+        out.p_light_err = ss.p_err;
+        out.n_light = ss.n;
+        out.uv_light = ss.uv;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLi(self: *const DiffuseAreaLight, ctx: LightSampleContext, wi: Vec3) Float {
+        return self.shape.pdfFromCtx(ctx, wi);
+    }
+
+    pub fn sampleLe(
+        self: *const DiffuseAreaLight,
+        u_pos: Vec2,
+        u_dir_in: Vec2,
+        swl: *const SampledWavelengths,
+        time: Float,
+        alpha_fn: ?AlphaEvalFn,
+        alpha_ctx: ?*anyopaque,
+    ) LightLeSample {
+        var out = LightLeSample{};
+        const ss = self.shape.sampleArea(u_pos);
+        if (!ss.valid) return out;
+        if (self.alphaMasked(ss.p, ss.uv, alpha_fn, alpha_ctx)) return out;
+
+        var u_dir = u_dir_in;
+        var w_loc: Vec3 = undefined;
+        var pdf_dir: Float = 0.0;
+        if (self.two_sided) {
+            if (u_dir.x < 0.5) {
+                u_dir.x = types.fmin(u_dir.x * 2.0, types.one_minus_eps);
+                w_loc = samp.sampleCosineHemisphere(u_dir);
+            } else {
+                u_dir.x = types.fmin((u_dir.x - 0.5) * 2.0, types.one_minus_eps);
+                w_loc = samp.sampleCosineHemisphere(u_dir);
+                w_loc.z = -w_loc.z;
+            }
+            pdf_dir = samp.cosineHemispherePdf(m.cfFabs(w_loc.z)) * 0.5;
+        } else {
+            w_loc = samp.sampleCosineHemisphere(u_dir);
+            pdf_dir = samp.cosineHemispherePdf(w_loc.z);
+        }
+        if (!(pdf_dir > 0.0)) return out;
+
+        const nf = Frame.fromZ(ss.n);
+        const w = nf.fromLocal(w_loc);
+        const Le = self.lArea(ss.p, ss.n, ss.uv, w, swl, null, null);
+        out.L = Le;
+        out.ray = vm.spawnRay(ss.p, ss.p_err, ss.n, time, w, self.medium_id);
+        out.p_light = ss.p;
+        out.p_light_err = ss.p_err;
+        out.n_light = ss.n;
+        out.uv_light = ss.uv;
+        out.has_surface_normal = true;
+        out.pdf_pos = ss.pdf;
+        out.pdf_dir = pdf_dir;
+        out.valid = true;
+        return out;
+    }
+
+    pub fn pdfLePos(self: *const DiffuseAreaLight, n: Vec3, uv: Vec2, w: Vec3) LightPdfLe {
+        const ppos = self.shape.pdfArea(uv);
+        const pdir = if (self.two_sided)
+            (samp.cosineHemispherePdf(Vec3.absDot(n, w)) * 0.5)
+        else
+            samp.cosineHemispherePdf(types.fmax(0.0, Vec3.dot(n, w)));
+        return .{ .pdf_pos = ppos, .pdf_dir = pdir };
+    }
+
+    pub fn phi(self: *const DiffuseAreaLight, swl: *const SampledWavelengths) SampledSpectrum {
+        const L_avg: SampledSpectrum = if (self.image) |*im| blk: {
+            const w = im.width;
+            const h = im.height;
+            var sum = spec.specZero();
+            var y: i32 = 0;
+            while (y < h) : (y += 1) {
+                var x: i32 = 0;
+                while (x < w) : (x += 1) {
+                    const rgb = Vec3.init(
+                        types.fmax(0.0, imgGetChannel(im, x, y, 0, .clamp)),
+                        types.fmax(0.0, imgGetChannel(im, x, y, 1, .clamp)),
+                        types.fmax(0.0, imgGetChannel(im, x, y, 2, .clamp)),
+                    );
+                    sum += spec.rgbIlluminantSample(self.image_cs, rgb, swl);
+                }
+            }
+            break :blk sum * spec.specSplat(self.scale / @as(Float, @floatFromInt(@as(i64, w) * @as(i64, h))));
+        } else self.L_emit.sampleTabulated(swl) * spec.specSplat(self.scale);
+
+        const mult = types.pi * (if (self.two_sided) @as(Float, 2.0) else @as(Float, 1.0)) * self.shape.area;
+        return L_avg * spec.specSplat(mult);
+    }
+
+    pub fn bounds(self: *const DiffuseAreaLight) LightBounds {
+        var p_phi: Float = 0.0;
+        if (self.image) |*im| {
+            const w = im.width;
+            const h = im.height;
+            // DiffuseAreaLight::Bounds adds channels individually, not per-texel averages.
+            // Single-channel inputs replicate gray.
+            var y: i32 = 0;
+            while (y < h) : (y += 1) {
+                var x: i32 = 0;
+                while (x < w) : (x += 1) {
+                    var c: i32 = 0;
+                    while (c < 3) : (c += 1) {
+                        p_phi += imgGetChannel(im, x, y, if (im.n_channels == 1) 0 else c, .clamp);
+                    }
+                }
+            }
+            p_phi /= @as(Float, @floatFromInt(3 * @as(i64, w) * @as(i64, h)));
+        } else {
+            p_phi = lightEmissionPeak(&self.L_emit);
+        }
+        p_phi *= self.scale * self.shape.area * types.pi;
+        const nb = self.shape.normalBounds();
+        return LightBounds.init(self.shape.bounds(), nb.w, p_phi, nb.cos_theta, 0.0, self.two_sided);
+    }
+};
+
+// ============================================================================
+// 7. Unified Light Tagged Union & LightStore
+// ============================================================================
+
+pub const Light = union(LightKind) {
+    point: PointLight,
+    distant: DistantLight,
+    spot: SpotLight,
+    projection: ProjectionLight,
+    goniometric: GoniometricLight,
+    uniform_infinite: UniformInfiniteLight,
+    image_infinite: ImageInfiniteLight,
+    portal_image_infinite: PortalImageInfiniteLight,
+    diffuse_area: DiffuseAreaLight,
+
+    pub fn initPoint(render_from_light: Transform, I: SpecParam, scale: Float, medium_id: i32) Light {
+        return .{ .point = PointLight.init(render_from_light, I, scale, medium_id) };
+    }
+
+    pub fn initDistant(render_from_light: Transform, L_emit: SpecParam, scale: Float) Light {
+        return .{ .distant = DistantLight.init(render_from_light, L_emit, scale) };
+    }
+
+    pub fn initSpot(
+        render_from_light: Transform,
+        I: SpecParam,
+        scale: Float,
+        total_width_deg: Float,
+        falloff_start_deg: Float,
+        medium_id: i32,
+    ) Light {
+        return .{ .spot = SpotLight.init(render_from_light, I, scale, total_width_deg, falloff_start_deg, medium_id) };
+    }
+
+    pub fn initProjection(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        image: Image,
+        owns_image: bool,
+        cs: ?*const RGBColorSpace,
+        scale: Float,
+        fov_deg: Float,
+        medium_id: i32,
+    ) Error!Light {
+        return .{ .projection = try ProjectionLight.init(allocator, render_from_light, image, owns_image, cs, scale, fov_deg, medium_id) };
+    }
+
+    pub fn initGoniometric(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        I: SpecParam,
+        scale: Float,
+        image: Image,
+        owns_image: bool,
+        medium_id: i32,
+    ) Error!Light {
+        return .{ .goniometric = try GoniometricLight.init(allocator, render_from_light, I, scale, image, owns_image, medium_id) };
+    }
+
+    pub fn initUniformInfinite(render_from_light: Transform, L_emit: SpecParam, scale: Float) Light {
+        return .{ .uniform_infinite = UniformInfiniteLight.init(render_from_light, L_emit, scale) };
+    }
+
+    pub fn initImageInfinite(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        image: Image,
+        owns_image: bool,
+        cs: ?*const RGBColorSpace,
+        scale: Float,
+    ) Error!Light {
+        return .{ .image_infinite = try ImageInfiniteLight.init(allocator, render_from_light, image, owns_image, cs, scale) };
+    }
+
+    pub fn initPortalImageInfinite(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        equal_area_image: *const Image,
+        cs: ?*const RGBColorSpace,
+        scale: Float,
+        portal: [4]Vec3,
+    ) Error!Light {
+        return .{ .portal_image_infinite = try PortalImageInfiniteLight.init(allocator, render_from_light, equal_area_image, cs, scale, portal) };
+    }
+
+    pub fn initDiffuseArea(
+        allocator: std.mem.Allocator,
+        render_from_light: Transform,
+        shape: LightShape,
+        L_emit: SpecParam,
+        opt_image: ?*const Image,
+        take_image_ownership: bool,
+        image_cs: ?*const RGBColorSpace,
+        scale: Float,
+        two_sided: bool,
+        alpha_tex_id: i32,
+        alpha_const_zero: bool,
+        medium_id: i32,
+    ) !Light {
+        return .{ .diffuse_area = try DiffuseAreaLight.init(
+            allocator,
+            render_from_light,
+            shape,
+            L_emit,
+            opt_image,
+            take_image_ownership,
+            image_cs,
+            scale,
+            two_sided,
+            alpha_tex_id,
+            alpha_const_zero,
+            medium_id,
+        ) };
+    }
+
+    pub fn deinit(self: *Light, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .point => |*l| l.deinit(allocator),
+            .distant => |*l| l.deinit(allocator),
+            .spot => |*l| l.deinit(allocator),
+            .projection => |*l| l.deinit(allocator),
+            .goniometric => |*l| l.deinit(allocator),
+            .uniform_infinite => |*l| l.deinit(allocator),
+            .image_infinite => |*l| l.deinit(allocator),
+            .portal_image_infinite => |*l| l.deinit(allocator),
+            .diffuse_area => |*l| l.deinit(allocator),
+        }
+    }
+
+    pub inline fn kind(self: *const Light) LightKind {
+        return std.meta.activeTag(self.*);
+    }
+
+    pub inline fn lightType(self: *const Light) LightType {
+        return switch (self.*) {
+            .point => |*l| l.lightType(),
+            .distant => |*l| l.lightType(),
+            .spot => |*l| l.lightType(),
+            .projection => |*l| l.lightType(),
+            .goniometric => |*l| l.lightType(),
+            .uniform_infinite => |*l| l.lightType(),
+            .image_infinite => |*l| l.lightType(),
+            .portal_image_infinite => |*l| l.lightType(),
+            .diffuse_area => |*l| l.lightType(),
+        };
+    }
+
+    pub inline fn isDelta(self: *const Light) bool {
+        return self.lightType().isDelta();
+    }
+
+    pub inline fn mediumId(self: *const Light) i32 {
+        return switch (self.*) {
+            .point => |*l| l.medium_id,
+            .spot => |*l| l.medium_id,
+            .projection => |*l| l.medium_id,
+            .goniometric => |*l| l.medium_id,
+            .diffuse_area => |*l| l.medium_id,
+            .distant, .uniform_infinite, .image_infinite, .portal_image_infinite => -1,
+        };
+    }
+
+    pub fn preprocess(self: *Light, scene_bounds: Bounds3) void {
+        switch (self.*) {
+            .distant => |*l| l.preprocess(scene_bounds),
+            .uniform_infinite => |*l| l.preprocess(scene_bounds),
+            .image_infinite => |*l| l.preprocess(scene_bounds),
+            .portal_image_infinite => |*l| l.preprocess(scene_bounds),
+            else => {},
+        }
+    }
+
+    pub fn le(self: *const Light, ray: Ray, swl: *const SampledWavelengths) SampledSpectrum {
+        return switch (self.*) {
+            .uniform_infinite => |*l| l.le(swl),
+            .image_infinite => |*l| l.le(ray, swl),
+            .portal_image_infinite => |*l| l.le(ray, swl),
+            else => spec.specZero(),
+        };
+    }
+
+    pub fn lArea(
+        self: *const Light,
+        p: Vec3,
+        n: Vec3,
+        uv: Vec2,
+        w: Vec3,
+        swl: *const SampledWavelengths,
+        alpha_fn: ?AlphaEvalFn,
+        alpha_ctx: ?*anyopaque,
+    ) SampledSpectrum {
+        return switch (self.*) {
+            .diffuse_area => |*l| l.lArea(p, n, uv, w, swl, alpha_fn, alpha_ctx),
+            else => spec.specZero(),
+        };
+    }
+
+    pub fn sampleLi(
+        self: *const Light,
+        ctx: LightSampleContext,
+        u: Vec2,
+        swl: *const SampledWavelengths,
+        allow_incomplete_pdf: bool,
+        alpha_fn: ?AlphaEvalFn,
+        alpha_ctx: ?*anyopaque,
+    ) LightLiSample {
+        return switch (self.*) {
+            .point => |*l| l.sampleLi(ctx, swl),
+            .distant => |*l| l.sampleLi(ctx, swl),
+            .spot => |*l| l.sampleLi(ctx, swl),
+            .projection => |*l| l.sampleLi(ctx, swl),
+            .goniometric => |*l| l.sampleLi(ctx, swl),
+            .uniform_infinite => |*l| l.sampleLi(ctx, u, swl, allow_incomplete_pdf),
+            .image_infinite => |*l| l.sampleLi(ctx, u, swl, allow_incomplete_pdf),
+            .portal_image_infinite => |*l| l.sampleLi(ctx, u, swl),
+            .diffuse_area => |*l| l.sampleLi(ctx, u, swl, alpha_fn, alpha_ctx),
+        };
+    }
+
+    pub fn pdfLi(self: *const Light, ctx: LightSampleContext, wi: Vec3, allow_incomplete_pdf: bool) Float {
+        return switch (self.*) {
+            .point, .distant, .spot, .projection, .goniometric => 0.0,
+            .uniform_infinite => |*l| l.pdfLi(allow_incomplete_pdf),
+            .image_infinite => |*l| l.pdfLi(wi, allow_incomplete_pdf),
+            .portal_image_infinite => |*l| l.pdfLi(ctx, wi),
+            .diffuse_area => |*l| l.pdfLi(ctx, wi),
+        };
+    }
+
+    /// BDPT MIS only: not the PDF of the window-limited SampleLi proposal.
+    pub fn infiniteOriginPdf(self: *const Light, origin: Vec3, wi: Vec3) Float {
+        return switch (self.*) {
+            .portal_image_infinite => |*l| l.infiniteOriginPdf(origin, wi),
+            else => self.pdfLi(LightSampleContext.point(origin, 0.0), wi, false),
+        };
+    }
+
+    pub fn sampleLe(
+        self: *const Light,
+        u_pos: Vec2,
+        u_dir: Vec2,
+        swl: *const SampledWavelengths,
+        time: Float,
+        alpha_fn: ?AlphaEvalFn,
+        alpha_ctx: ?*anyopaque,
+    ) LightLeSample {
+        return switch (self.*) {
+            .point => |*l| l.sampleLe(u_pos, swl, time),
+            .distant => |*l| l.sampleLe(u_pos, swl, time),
+            .spot => |*l| l.sampleLe(u_pos, u_dir, swl, time),
+            .projection => |*l| l.sampleLe(u_pos, swl, time),
+            .goniometric => |*l| l.sampleLe(u_pos, swl, time),
+            .uniform_infinite => |*l| l.sampleLe(u_pos, u_dir, swl, time),
+            .image_infinite => |*l| l.sampleLe(u_pos, u_dir, swl, time),
+            .portal_image_infinite => |*l| l.sampleLe(u_pos, u_dir, swl, time),
+            .diffuse_area => |*l| l.sampleLe(u_pos, u_dir, swl, time, alpha_fn, alpha_ctx),
+        };
+    }
+
+    pub fn pdfLePos(self: *const Light, p: Vec3, n: Vec3, uv: Vec2, w: Vec3) LightPdfLe {
+        return switch (self.*) {
+            .diffuse_area => |*l| l.pdfLePos(n, uv, w),
+            else => self.pdfLeInf(Ray.init(p, w, 0.0, self.mediumId())),
+        };
+    }
+
+    pub fn pdfLeInf(self: *const Light, ray: Ray) LightPdfLe {
+        return switch (self.*) {
+            .point => |*l| l.pdfLeInf(),
+            .distant => |*l| l.pdfLeInf(),
+            .spot => |*l| l.pdfLeInf(ray),
+            .projection => |*l| l.pdfLeInf(ray),
+            .goniometric => |*l| l.pdfLeInf(ray),
+            .uniform_infinite => |*l| l.pdfLeInf(),
+            .image_infinite => |*l| l.pdfLeInf(ray),
+            .portal_image_infinite => |*l| l.pdfLeInf(ray),
+            .diffuse_area => .{},
+        };
+    }
+
+    pub fn phi(self: *const Light, swl: *const SampledWavelengths) SampledSpectrum {
+        return switch (self.*) {
+            .point => |*l| l.phi(swl),
+            .distant => |*l| l.phi(swl),
+            .spot => |*l| l.phi(swl),
+            .projection => |*l| l.phi(swl),
+            .goniometric => |*l| l.phi(swl),
+            .uniform_infinite => |*l| l.phi(swl),
+            .image_infinite => |*l| l.phi(swl),
+            .portal_image_infinite => |*l| l.phi(swl),
+            .diffuse_area => |*l| l.phi(swl),
+        };
+    }
+
+    /// Returns LightBounds for finite lights, or null for infinite/distant lights.
+    pub fn bounds(self: *const Light) ?LightBounds {
+        return switch (self.*) {
+            .distant, .uniform_infinite, .image_infinite, .portal_image_infinite => null,
+            .point => |*l| l.bounds(),
+            .spot => |*l| l.bounds(),
+            .projection => |*l| l.bounds(),
+            .goniometric => |*l| l.bounds(),
+            .diffuse_area => |*l| l.bounds(),
+        };
+    }
+};
+
+pub const LightStore = struct {
+    lights: std.ArrayList(Light) = .empty,
+    infinite_light_indices: std.ArrayList(i32) = .empty,
+
+    pub fn init() LightStore {
+        return .{};
+    }
+
+    pub fn deinit(self: *LightStore, allocator: std.mem.Allocator) void {
+        for (self.lights.items) |*l| l.deinit(allocator);
+        self.lights.deinit(allocator);
+        self.infinite_light_indices.deinit(allocator);
+    }
+
+    pub fn add(self: *LightStore, allocator: std.mem.Allocator, light: Light) !i32 {
+        const idx: i32 = @intCast(self.lights.items.len);
+        try self.lights.append(allocator, light);
+        if (light.lightType() == .infinite) {
+            try self.infinite_light_indices.append(allocator, idx);
+        }
+        return idx;
+    }
+
+    pub fn preprocessAll(self: *LightStore, scene_bounds: Bounds3) void {
+        for (self.lights.items) |*l| l.preprocess(scene_bounds);
+    }
+
+    pub inline fn slice(self: *const LightStore) []const Light {
+        return self.lights.items;
+    }
+
+    pub inline fn count(self: *const LightStore) usize {
+        return self.lights.items.len;
+    }
+
+    pub inline fn get(self: *const LightStore, idx: i32) *const Light {
+        return &self.lights.items[@intCast(idx)];
+    }
+};
+
+// ============================================================================
+// 8. All 4 Light Samplers (Uniform, Power AliasTable, 2-wide SIMD LightBVH, Exhaustive)
+// ============================================================================
+
+pub const LightSamplerKind = enum(u8) {
+    uniform = 0,
+    power,
+    bvh,
+    exhaustive,
+};
+
+pub const BVHBuildLight = struct {
+    light_idx: i32 = -1,
+    lb: LightBounds = LightBounds.empty(),
+};
+
+pub const UniformLightSampler = struct {
+    n_lights: i32 = 0,
+
+    pub fn init(n_lights: i32) UniformLightSampler {
+        return .{ .n_lights = n_lights };
+    }
+
+    pub fn deinit(self: *UniformLightSampler, _: std.mem.Allocator) void {
+        self.* = .{};
+    }
+
+    pub fn sampleNoCtx(self: *const UniformLightSampler, u_in: Float) ?SampledLight {
+        if (self.n_lights <= 0) return null;
+        const u = types.fclamp(u_in, 0.0, types.one_minus_eps);
+        const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
+        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+    }
+
+    pub fn pmfNoCtx(self: *const UniformLightSampler, light_idx: i32) Float {
+        if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
+        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+    }
+
+    pub inline fn sample(self: *const UniformLightSampler, _: LightSampleContext, u: Float) ?SampledLight {
+        return self.sampleNoCtx(u);
+    }
+
+    pub inline fn pmf(self: *const UniformLightSampler, _: LightSampleContext, light_idx: i32) Float {
+        return self.pmfNoCtx(light_idx);
+    }
+};
+
+pub const PowerLightSampler = struct {
+    n_lights: i32 = 0,
+    alias: AliasTable = .{},
+
+    pub fn init(allocator: std.mem.Allocator, lights: []const Light) !PowerLightSampler {
+        const n = lights.len;
+        if (n == 0) return .{ .n_lights = 0, .alias = .{} };
+
+        const weights = try allocator.alloc(Float, n);
+        defer allocator.free(weights);
+        const swl = spec.sampleVisibleWavelengths(0.5);
+        var sum: Float = 0.0;
+        for (0..n) |idx| {
+            const p_phi = spec.specSafeDiv(lights[idx].phi(&swl), swl.pdf);
+            const w = types.fmax(0.0, spec.specAvg(p_phi));
+            weights[idx] = w;
+            sum += w;
+        }
+        if (sum == 0.0) {
+            @memset(weights, 1.0);
+        }
+        const alias = try AliasTable.init(allocator, weights);
+        return .{ .n_lights = @intCast(n), .alias = alias };
+    }
+
+    pub fn deinit(self: *PowerLightSampler, allocator: std.mem.Allocator) void {
+        self.alias.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn sampleNoCtx(self: *const PowerLightSampler, u_in: Float) ?SampledLight {
+        if (self.n_lights <= 0) return null;
+        const u = types.fclamp(u_in, 0.0, types.one_minus_eps);
+        if (self.alias.bins.len > 0) {
+            var pmf_val: Float = 0.0;
+            const idx = self.alias.sample(u, &pmf_val, null);
+            return .{ .light_idx = @intCast(idx), .pmf = pmf_val };
+        }
+        const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
+        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+    }
+
+    pub fn pmfNoCtx(self: *const PowerLightSampler, light_idx: i32) Float {
+        if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
+        if (self.alias.bins.len > 0) return self.alias.pmf(@intCast(light_idx));
+        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+    }
+
+    pub inline fn sample(self: *const PowerLightSampler, _: LightSampleContext, u: Float) ?SampledLight {
+        return self.sampleNoCtx(u);
+    }
+
+    pub inline fn pmf(self: *const PowerLightSampler, _: LightSampleContext, light_idx: i32) Float {
+        return self.pmfNoCtx(light_idx);
+    }
+};
+
+const light_buckets: usize = 12;
+
+fn bvhEvaluateCost(b: LightBounds, bounds: Bounds3, dim: i32) Float {
+    if (b.phi <= 0.0) return 0.0;
+    const theta_o = m.cfSafeAcos(b.cos_theta_o);
+    const theta_e = m.cfSafeAcos(b.cos_theta_e);
+    const theta_w = types.fmin(theta_o + theta_e, types.pi);
+    const sin_theta_o = m.cfSafeSqrt(1.0 - b.cos_theta_o * b.cos_theta_o);
+    const M_omega = 2.0 * types.pi * (1.0 - b.cos_theta_o) +
+        types.pi_over_2 * (2.0 * theta_w * sin_theta_o -
+            m.cfCos(theta_o - 2.0 * theta_w) -
+            2.0 * theta_o * sin_theta_o + b.cos_theta_o);
+    const diag = bounds.diagonal();
+    const dd = diag.comp(dim);
+    const Kr = if (dd > 0.0) (diag.maxComp() / dd) else 1.0;
+    return b.phi * M_omega * Kr * b.bounds.surfaceArea();
+}
+
+/// Use the same Float offset for both the histogram and partition.
+inline fn lightBucket(centroids: Bounds3, item: *const BVHBuildLight, dim: i32) usize {
+    const offset = centroids.offset(item.lb.centroid());
+    const idx = @as(i32, @intFromFloat(@as(Float, @floatFromInt(light_buckets)) * offset.comp(dim)));
+    return @intCast(std.math.clamp(idx, 0, @as(i32, light_buckets) - 1));
+}
+
+pub const BVHLightSampler = struct {
+    n_lights: i32 = 0,
+    all_light_bounds: Bounds3 = Bounds3.empty(),
+    nodes: []LightBVHNode = &.{},
+    siblings: []align(64) LightSiblingPair = &.{},
+    infinite_lights: []i32 = &.{},
+    light_bit_trails: []u64 = &.{},
+    light_bvh_state: []u8 = &.{}, // 0 = zero-power/absent, 1 = in BVH, 2 = infinite
+
+    const BuildRes = struct {
+        node_idx: usize,
+        lb: LightBounds,
+    };
+
+    const BuildCtx = struct {
+        all_light_bounds: Bounds3,
+        nodes: []LightBVHNode,
+        next_node: usize,
+        light_bit_trails: []u64,
+        light_bvh_state: []u8,
+    };
+
+    fn buildRec(ctx: *BuildCtx, items: []BVHBuildLight, start: usize, end: usize, bit_trail: u64, depth: u32) BuildRes {
+        if (end - start == 1) {
+            const cb = CompactLightBounds.init(&items[start].lb, ctx.all_light_bounds);
+            const lidx: usize = @intCast(items[start].light_idx);
+            const nidx = ctx.next_node;
+            ctx.next_node += 1;
+            ctx.nodes[nidx] = .{
+                .light_bounds = cb,
+                .node_flags = .{ .child_or_light_index = @intCast(lidx), .is_leaf = 1 },
+                .sibling_index = 0,
+            };
+            ctx.light_bit_trails[lidx] = bit_trail;
+            ctx.light_bvh_state[lidx] = 1;
+            return .{ .node_idx = nidx, .lb = items[start].lb };
+        }
+
+        var bounds = Bounds3.empty();
+        var centroid_bounds = Bounds3.empty();
+        for (start..end) |idx| {
+            bounds = bounds.unionBox(items[idx].lb.bounds);
+            centroid_bounds = centroid_bounds.unionPt(items[idx].lb.centroid());
+        }
+
+        var min_cost = types.inf;
+        var min_split_bucket: usize = 0;
+        var min_split_dim: i32 = -1;
+
+        // At depth 30, balancing i32 light counts needs at most 31 more bits.
+        if (depth < 30) {
+            var dim: i32 = 0;
+            while (dim < 3) : (dim += 1) {
+                if (centroid_bounds.pmax.comp(dim) == centroid_bounds.pmin.comp(dim)) continue;
+                var bucket_lb: [light_buckets]LightBounds = @splat(LightBounds.empty());
+                for (start..end) |idx| {
+                    const b = lightBucket(centroid_bounds, &items[idx], dim);
+                    bucket_lb[b] = LightBounds.unionBounds(bucket_lb[b], items[idx].lb);
+                }
+
+                // v4 accumulates bucket 0, but compares splits only at 1..10.
+                for (1..light_buckets - 1) |split_i| {
+                    var b0 = LightBounds.empty();
+                    var b1 = LightBounds.empty();
+                    for (0..split_i + 1) |j| {
+                        b0 = LightBounds.unionBounds(b0, bucket_lb[j]);
+                    }
+                    for (split_i + 1..light_buckets) |j| {
+                        b1 = LightBounds.unionBounds(b1, bucket_lb[j]);
+                    }
+                    const cost = bvhEvaluateCost(b0, bounds, dim) + bvhEvaluateCost(b1, bounds, dim);
+                    if (cost > 0.0 and cost < min_cost) {
+                        min_cost = cost;
+                        min_split_bucket = split_i;
+                        min_split_dim = dim;
+                    }
+                }
+            }
+        }
+
+        var mid: usize = undefined;
+        if (min_split_dim == -1) {
+            mid = start + (end - start) / 2;
+        } else {
+            // Match the two-ended std::partition used for v4. Moving an item
+            // already on its correct side changes subsequent equal splits.
+            var lo = start;
+            var hi = end;
+            while (lo < hi) {
+                while (lo < hi and lightBucket(centroid_bounds, &items[lo], min_split_dim) <= min_split_bucket) {
+                    lo += 1;
+                }
+                while (lo < hi and lightBucket(centroid_bounds, &items[hi - 1], min_split_dim) > min_split_bucket) {
+                    hi -= 1;
+                }
+                if (lo == hi) break;
+                hi -= 1;
+                const tmp = items[lo];
+                items[lo] = items[hi];
+                items[hi] = tmp;
+                lo += 1;
+            }
+            mid = lo;
+            if (mid == start or mid == end) {
+                mid = start + (end - start) / 2;
+            }
+        }
+
+        const node_idx = ctx.next_node;
+        ctx.next_node += 1;
+        const c0 = buildRec(ctx, items, start, mid, bit_trail, depth + 1);
+        const bit_shift: u6 = @intCast(depth);
+        const c1 = buildRec(ctx, items, mid, end, bit_trail | (@as(u64, 1) << bit_shift), depth + 1);
+
+        const lb = LightBounds.unionBounds(c0.lb, c1.lb);
+        const cb = CompactLightBounds.init(&lb, ctx.all_light_bounds);
+        ctx.nodes[node_idx] = .{
+            .light_bounds = cb,
+            .node_flags = .{ .child_or_light_index = @intCast(c1.node_idx), .is_leaf = 0 },
+            .sibling_index = 0,
+        };
+        return .{ .node_idx = node_idx, .lb = lb };
+    }
+
+    fn prepareSiblings(self: *BVHLightSampler, allocator: std.mem.Allocator, n_pairs: usize) !void {
+        if (n_pairs == 0) return;
+        const sibs = try mem.allocAligned64(LightSiblingPair, allocator, n_pairs);
+        var idx: u32 = 0;
+        for (self.nodes, 0..) |*node, ni| {
+            if (node.node_flags.is_leaf != 0) continue;
+            node.sibling_index = idx;
+            const s = &sibs[idx];
+            idx += 1;
+            inline for (0..2) |k| {
+                const child_idx: usize = if (k == 1)
+                    @intCast(node.node_flags.child_or_light_index)
+                else
+                    (ni + 1);
+                const b = &self.nodes[child_idx].light_bounds;
+                const b_world = b.bounds(self.all_light_bounds);
+                const bs = bounds3BoundingSphere(b_world);
+                s.cx[k] = bs.center.x;
+                s.cy[k] = bs.center.y;
+                s.cz[k] = bs.center.z;
+                // BoundSubtendedDirections and the distance clamp use different
+                // radii once the center has been rounded to Float.
+                s.rad2[k] = bs.radius * bs.radius;
+                s.radius[k] = b_world.diagonal().len() * 0.5;
+                const w = b.w.decode();
+                s.wx[k] = w.x;
+                s.wy[k] = w.y;
+                s.wz[k] = w.z;
+                s.cos_o[k] = 2.0 * (@as(Float, @floatFromInt(b.flags.q_cos_theta_o)) / 32767.0) - 1.0;
+                s.cos_e[k] = 2.0 * (@as(Float, @floatFromInt(b.flags.q_cos_theta_e)) / 32767.0) - 1.0;
+                s.phi[k] = b.phi;
+                s.two_sided[k] = @floatFromInt(b.flags.two_sided);
+            }
+            const sin2 = @as(LightPair, @splat(1.0)) - s.cos_o * s.cos_o;
+            s.sin_o = @sqrt(@max(sin2, @as(LightPair, @splat(0.0))));
+        }
+        self.siblings = sibs;
+    }
+
+    pub fn init(allocator: std.mem.Allocator, lights: []const Light) !BVHLightSampler {
+        var ls = BVHLightSampler{ .n_lights = @intCast(lights.len) };
+        if (lights.len == 0) return ls;
+        errdefer ls.deinit(allocator);
+
+        ls.light_bit_trails = try allocator.alloc(u64, lights.len);
+        @memset(ls.light_bit_trails, 0);
+        ls.light_bvh_state = try allocator.alloc(u8, lights.len);
+        @memset(ls.light_bvh_state, 0);
+
+        const inf_tmp = try allocator.alloc(i32, lights.len);
+        defer allocator.free(inf_tmp);
+        const bvh_lights = try allocator.alloc(BVHBuildLight, lights.len);
+        defer allocator.free(bvh_lights);
+
+        var n_inf: usize = 0;
+        var n_bvh: usize = 0;
+        for (lights, 0..) |*l, idx| {
+            if (l.bounds()) |lb| {
+                if (lb.phi > 0.0) {
+                    bvh_lights[n_bvh] = .{ .light_idx = @intCast(idx), .lb = lb };
+                    n_bvh += 1;
+                    ls.all_light_bounds = ls.all_light_bounds.unionBox(lb.bounds);
+                }
+            } else {
+                inf_tmp[n_inf] = @intCast(idx);
+                n_inf += 1;
+                ls.light_bvh_state[idx] = 2;
+            }
+        }
+
+        if (n_inf > 0) {
+            ls.infinite_lights = try allocator.dupe(i32, inf_tmp[0..n_inf]);
+        }
+
+        if (n_bvh > 0) {
+            const total_nodes = 2 * n_bvh - 1;
+            ls.nodes = try allocator.alloc(LightBVHNode, total_nodes);
+            var bctx = BuildCtx{
+                .all_light_bounds = ls.all_light_bounds,
+                .nodes = ls.nodes,
+                .next_node = 0,
+                .light_bit_trails = ls.light_bit_trails,
+                .light_bvh_state = ls.light_bvh_state,
+            };
+            _ = buildRec(&bctx, bvh_lights, 0, n_bvh, 0, 0);
+            std.debug.assert(bctx.next_node == total_nodes);
+            try ls.prepareSiblings(allocator, n_bvh - 1);
+        }
+
+        return ls;
+    }
+
+    pub fn deinit(self: *BVHLightSampler, allocator: std.mem.Allocator) void {
+        if (self.nodes.len > 0) allocator.free(self.nodes);
+        if (self.siblings.len > 0) mem.freeAligned64(allocator, self.siblings);
+        if (self.infinite_lights.len > 0) allocator.free(self.infinite_lights);
+        if (self.light_bit_trails.len > 0) allocator.free(self.light_bit_trails);
+        if (self.light_bvh_state.len > 0) allocator.free(self.light_bvh_state);
+        self.* = .{};
+    }
+
+    pub fn sampleNoCtx(self: *const BVHLightSampler, u_in: Float) ?SampledLight {
+        if (self.n_lights <= 0) return null;
+        const u = types.fclamp(u_in, 0.0, types.one_minus_eps);
+        const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
+        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+    }
+
+    pub fn pmfNoCtx(self: *const BVHLightSampler, light_idx: i32) Float {
+        if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
+        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+    }
+
+    pub fn sample(self: *const BVHLightSampler, ctx: LightSampleContext, u_in: Float) ?SampledLight {
+        if (self.n_lights <= 0) return null;
+        var u = types.fclamp(u_in, 0.0, types.one_minus_eps);
+        const n_inf = self.infinite_lights.len;
+        const has_bvh = self.nodes.len > 0;
+        const denom: Float = @floatFromInt(n_inf + @as(usize, if (has_bvh) 1 else 0));
+        if (denom <= 0.0) return null;
+        const p_inf: Float = @as(Float, @floatFromInt(n_inf)) / denom;
+
+        if (u < p_inf) {
+            const u_inf = types.fmin(u / p_inf, types.one_minus_eps);
+            const idx: usize = @min(@as(usize, @intFromFloat(u_inf * @as(Float, @floatFromInt(n_inf)))), n_inf - 1);
+            return .{
+                .light_idx = self.infinite_lights[idx],
+                .pmf = p_inf / @as(Float, @floatFromInt(n_inf)),
+            };
+        }
+
+        if (!has_bvh) return null;
+        u = types.fmin((u - p_inf) / (1.0 - p_inf), types.one_minus_eps);
+        var node_idx: usize = 0;
+        var pmf_val: Float = 1.0 - p_inf;
+        const has_normal = ctx.ns.lenSq() > 0.0;
+
+        while (true) {
+            const node = &self.nodes[node_idx];
+            if (node.node_flags.is_leaf == 0) {
+                const ci = clbImportance2(&self.siblings[node.sibling_index], ctx.p, ctx.ns, has_normal);
+                var ci0 = ci[0];
+                var ci1 = ci[1];
+                var sum_w = ci0 + ci1;
+                if (m.cfIsinf(sum_w)) {
+                    ci0 *= 0.5;
+                    ci1 *= 0.5;
+                    sum_w = ci0 + ci1;
+                }
+                if (!(sum_w > 0.0)) return null;
+                // Bit-identical inline 2-element sampleDiscrete
+                var up = u * sum_w;
+                if (up == sum_w) up = vm.nextFloatDown(up);
+                if (ci0 > up) {
+                    const node_pmf = ci0 / sum_w;
+                    if (!(node_pmf > 0.0)) return null;
+                    pmf_val *= node_pmf;
+                    u = types.fmin(up / ci0, types.one_minus_eps);
+                    node_idx = node_idx + 1;
+                } else {
+                    const node_pmf = ci1 / sum_w;
+                    if (!(node_pmf > 0.0)) return null;
+                    pmf_val *= node_pmf;
+                    u = types.fmin((up - ci0) / ci1, types.one_minus_eps);
+                    node_idx = @intCast(node.node_flags.child_or_light_index);
+                }
+            } else {
+                if (node_idx == 0 and
+                    !(node.light_bounds.importance(ctx.p, ctx.ns, self.all_light_bounds) > 0.0))
+                {
+                    return null;
+                }
+                return .{
+                    .light_idx = @intCast(node.node_flags.child_or_light_index),
+                    .pmf = pmf_val,
+                };
+            }
+        }
+    }
+
+    pub fn pmf(self: *const BVHLightSampler, ctx: LightSampleContext, light_idx: i32) Float {
+        if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
+        const uidx: usize = @intCast(light_idx);
+        const state = self.light_bvh_state[uidx];
+        if (state == 0) return 0.0;
+        const n_inf = self.infinite_lights.len;
+        const has_bvh = self.nodes.len > 0;
+        const denom: Float = @floatFromInt(n_inf + @as(usize, if (has_bvh) 1 else 0));
+        if (denom <= 0.0) return 0.0;
+        if (state == 2) return 1.0 / denom;
+
+        var bit_trail = self.light_bit_trails[uidx];
+        const p_inf: Float = @as(Float, @floatFromInt(n_inf)) / denom;
+        var pmf_val: Float = 1.0 - p_inf;
+        var node_idx: usize = 0;
+        const has_normal = ctx.ns.lenSq() > 0.0;
+
+        while (true) {
+            const node = &self.nodes[node_idx];
+            if (node.node_flags.is_leaf != 0) {
+                if (node_idx == 0 and
+                    !(node.light_bounds.importance(ctx.p, ctx.ns, self.all_light_bounds) > 0.0))
+                {
+                    return 0.0;
+                }
+                return pmf_val;
+            }
+            const ci = clbImportance2(&self.siblings[node.sibling_index], ctx.p, ctx.ns, has_normal);
+            const bit = bit_trail & 1;
+            var ci0 = ci[0];
+            var ci1 = ci[1];
+            var sum = ci0 + ci1;
+            if (m.cfIsinf(sum)) {
+                ci0 *= 0.5;
+                ci1 *= 0.5;
+                sum = ci0 + ci1;
+            }
+            const cib = if (bit != 0) ci1 else ci0;
+            if (!(sum > 0.0) or !(cib > 0.0)) return 0.0;
+            pmf_val *= cib / sum;
+            node_idx = if (bit != 0) @intCast(node.node_flags.child_or_light_index) else (node_idx + 1);
+            bit_trail >>= 1;
+        }
+    }
+};
+
+pub const ExhaustiveLightSampler = struct {
+    n_lights: i32 = 0,
+    bounded: []BVHBuildLight = &.{},
+    infinite_lights: []i32 = &.{},
+    light_state: []u8 = &.{}, // 0 = bounded, 2 = infinite
+
+    pub fn init(allocator: std.mem.Allocator, lights: []const Light) !ExhaustiveLightSampler {
+        var ls = ExhaustiveLightSampler{ .n_lights = @intCast(lights.len) };
+        if (lights.len == 0) return ls;
+        errdefer ls.deinit(allocator);
+
+        ls.light_state = try allocator.alloc(u8, lights.len);
+        @memset(ls.light_state, 0);
+
+        const inf_tmp = try allocator.alloc(i32, lights.len);
+        defer allocator.free(inf_tmp);
+        const bnd_tmp = try allocator.alloc(BVHBuildLight, lights.len);
+        defer allocator.free(bnd_tmp);
+
+        var n_inf: usize = 0;
+        var n_bnd: usize = 0;
+        for (lights, 0..) |*l, idx| {
+            if (l.bounds()) |lb| {
+                // Exhaustive retains uncompressed bounds in scene order, even for black lights.
+                bnd_tmp[n_bnd] = .{ .light_idx = @intCast(idx), .lb = lb };
+                n_bnd += 1;
+            } else {
+                inf_tmp[n_inf] = @intCast(idx);
+                n_inf += 1;
+                ls.light_state[idx] = 2;
+            }
+        }
+
+        if (n_inf > 0) {
+            ls.infinite_lights = try allocator.dupe(i32, inf_tmp[0..n_inf]);
+        }
+        if (n_bnd > 0) {
+            ls.bounded = try allocator.dupe(BVHBuildLight, bnd_tmp[0..n_bnd]);
+        }
+        return ls;
+    }
+
+    pub fn deinit(self: *ExhaustiveLightSampler, allocator: std.mem.Allocator) void {
+        if (self.bounded.len > 0) allocator.free(self.bounded);
+        if (self.infinite_lights.len > 0) allocator.free(self.infinite_lights);
+        if (self.light_state.len > 0) allocator.free(self.light_state);
+        self.* = .{};
+    }
+
+    pub fn sampleNoCtx(self: *const ExhaustiveLightSampler, u_in: Float) ?SampledLight {
+        if (self.n_lights <= 0) return null;
+        const u = types.fclamp(u_in, 0.0, types.one_minus_eps);
+        const idx = @min(@as(i32, @intFromFloat(u * @as(Float, @floatFromInt(self.n_lights)))), self.n_lights - 1);
+        return .{ .light_idx = idx, .pmf = 1.0 / @as(Float, @floatFromInt(self.n_lights)) };
+    }
+
+    pub fn pmfNoCtx(self: *const ExhaustiveLightSampler, light_idx: i32) Float {
+        if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
+        return 1.0 / @as(Float, @floatFromInt(self.n_lights));
+    }
+
+    /// WeightedReservoirSampler in v4. A black light still consumes a draw.
+    /// For a PMF lookup, sum exactly the same weights without advancing any RNG.
+    fn exhaustiveProbability(
+        self: *const ExhaustiveLightSampler,
+        ctx: LightSampleContext,
+        index: *i32,
+        rng: ?*PbrtRNG,
+    ) Float {
+        var sum: Float = 0.0;
+        var selected: Float = 0.0;
+        for (self.bounded) |*item| {
+            const w = item.lb.importance(ctx.p, ctx.n);
+            sum += w;
+            if (rng) |r| {
+                const u = r.nextFloat();
+                if (sum > 0.0 and u < w / sum) {
+                    index.* = item.light_idx;
+                    selected = w;
+                }
+            } else if (item.light_idx == index.*) {
+                selected = w;
+            }
+        }
+        return if (sum > 0.0) (selected / sum) else 0.0;
+    }
+
+    pub fn sample(self: *const ExhaustiveLightSampler, ctx: LightSampleContext, u_in: Float) ?SampledLight {
+        if (self.n_lights <= 0) return null;
+        var u = types.fclamp(u_in, 0.0, types.one_minus_eps);
+        const n_inf = self.infinite_lights.len;
+        const has_bounded = self.bounded.len > 0;
+        const denom: Float = @floatFromInt(n_inf + @as(usize, if (has_bounded) 1 else 0));
+        if (denom <= 0.0) return null;
+        const p_inf: Float = @as(Float, @floatFromInt(n_inf)) / denom;
+
+        if (u < p_inf) {
+            const u_inf = types.fmin(u / p_inf, types.one_minus_eps);
+            const idx: usize = @min(@as(usize, @intFromFloat(u_inf * @as(Float, @floatFromInt(n_inf)))), n_inf - 1);
+            return .{
+                .light_idx = self.infinite_lights[idx],
+                .pmf = p_inf / @as(Float, @floatFromInt(n_inf)),
+            };
+        }
+
+        if (!has_bounded) return null;
+        u = types.fmin((u - p_inf) / (1.0 - p_inf), types.one_minus_eps);
+        const seed = vm.mixBits(@as(u64, types.floatToBits(u)));
+        var rng = PbrtRNG.init(seed, vm.mixBits(seed));
+        var id: i32 = -1;
+        const q = self.exhaustiveProbability(ctx, &id, &rng);
+        if (id < 0) return null;
+        return .{ .light_idx = id, .pmf = (1.0 - p_inf) * q };
+    }
+
+    pub fn pmf(self: *const ExhaustiveLightSampler, ctx: LightSampleContext, light_idx: i32) Float {
+        if (self.n_lights <= 0 or light_idx < 0 or light_idx >= self.n_lights) return 0.0;
+        const ni = self.infinite_lights.len;
+        const denom: Float = @floatFromInt(ni + @as(usize, if (self.bounded.len > 0) 1 else 0));
+        if (denom <= 0.0) return 0.0;
+        if (self.light_state[@intCast(light_idx)] == 2) return 1.0 / denom;
+        var idx_mut = light_idx;
+        const q = self.exhaustiveProbability(ctx, &idx_mut, null);
+        // v4 uses a double literal in the PMF (but not in Sample).
+        const ni_over_denom: Float = @as(Float, @floatFromInt(ni)) / denom;
+        return @floatCast(@as(f64, @floatCast(q)) * (1.0 - @as(f64, @floatCast(ni_over_denom))));
+    }
+};
+
+pub const LightSampler = union(LightSamplerKind) {
+    uniform: UniformLightSampler,
+    power: PowerLightSampler,
+    bvh: BVHLightSampler,
+    exhaustive: ExhaustiveLightSampler,
+
+    pub fn init(allocator: std.mem.Allocator, kind: LightSamplerKind, lights: []const Light) !LightSampler {
+        return switch (kind) {
+            .uniform => .{ .uniform = UniformLightSampler.init(@intCast(lights.len)) },
+            .power => .{ .power = try PowerLightSampler.init(allocator, lights) },
+            .bvh => .{ .bvh = try BVHLightSampler.init(allocator, lights) },
+            .exhaustive => .{ .exhaustive = try ExhaustiveLightSampler.init(allocator, lights) },
+        };
+    }
+
+    pub fn deinit(self: *LightSampler, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .uniform => |*ls| ls.deinit(allocator),
+            .power => |*ls| ls.deinit(allocator),
+            .bvh => |*ls| ls.deinit(allocator),
+            .exhaustive => |*ls| ls.deinit(allocator),
+        }
+    }
+
+    pub inline fn sample(self: *const LightSampler, ctx: LightSampleContext, u: Float) ?SampledLight {
+        return switch (self.*) {
+            .uniform => |*ls| ls.sample(ctx, u),
+            .power => |*ls| ls.sample(ctx, u),
+            .bvh => |*ls| ls.sample(ctx, u),
+            .exhaustive => |*ls| ls.sample(ctx, u),
+        };
+    }
+
+    pub inline fn pmf(self: *const LightSampler, ctx: LightSampleContext, light_idx: i32) Float {
+        return switch (self.*) {
+            .uniform => |*ls| ls.pmf(ctx, light_idx),
+            .power => |*ls| ls.pmf(ctx, light_idx),
+            .bvh => |*ls| ls.pmf(ctx, light_idx),
+            .exhaustive => |*ls| ls.pmf(ctx, light_idx),
+        };
+    }
+
+    pub inline fn sampleNoCtx(self: *const LightSampler, u: Float) ?SampledLight {
+        return switch (self.*) {
+            .uniform => |*ls| ls.sampleNoCtx(u),
+            .power => |*ls| ls.sampleNoCtx(u),
+            .bvh => |*ls| ls.sampleNoCtx(u),
+            .exhaustive => |*ls| ls.sampleNoCtx(u),
+        };
+    }
+
+    pub inline fn pmfNoCtx(self: *const LightSampler, light_idx: i32) Float {
+        return switch (self.*) {
+            .uniform => |*ls| ls.pmfNoCtx(light_idx),
+            .power => |*ls| ls.pmfNoCtx(light_idx),
+            .bvh => |*ls| ls.pmfNoCtx(light_idx),
+            .exhaustive => |*ls| ls.pmfNoCtx(light_idx),
+        };
+    }
+};
+
+// ============================================================================
+// Unit Tests (FP32 & FP64)
+// ============================================================================
+
+test "OctahedralVector, SmoothStep, SummedAreaTable & WindowedPC2D" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // OctahedralVector round-trip across all 8 octants
+    const dirs = [_]Vec3{
+        Vec3.init(1, 0, 0),
+        Vec3.init(-1, 0, 0),
+        Vec3.init(0, 1, 0),
+        Vec3.init(0, -1, 0),
+        Vec3.init(0, 0, 1),
+        Vec3.init(0, 0, -1),
+        Vec3.init(1, 2, 3).norm(),
+        Vec3.init(-3, 2, -1).norm(),
+        Vec3.init(-1, -4, -2).norm(),
+    };
+    for (dirs) |d| {
+        const dec = OctahedralVector.encode(d).decode();
+        try t.expectApproxEqAbs(d.x, dec.x, 1e-4);
+        try t.expectApproxEqAbs(d.y, dec.y, 1e-4);
+        try t.expectApproxEqAbs(d.z, dec.z, 1e-4);
+    }
+
+    // SmoothStep & sampleSmoothStep / smoothStepPdf
+    try t.expectEqual(@as(Float, 0.0), smoothStep(0.1, 0.2, 0.8));
+    try t.expectEqual(@as(Float, 1.0), smoothStep(0.9, 0.2, 0.8));
+    try t.expectApproxEqAbs(@as(Float, 0.5), smoothStep(0.5, 0.2, 0.8), 1e-6);
+    var sum_pdf: Float = 0.0;
+    const n_bins: usize = 200;
+    for (0..n_bins) |k| {
+        const uu = (@as(Float, @floatFromInt(k)) + 0.5) / @as(Float, @floatFromInt(n_bins));
+        const x = sampleSmoothStep(uu, 0.2, 0.8);
+        try t.expect(x >= 0.2 and x <= 0.8);
+        const px = smoothStepPdf(x, 0.2, 0.8);
+        try t.expect(px > 0.0);
+        // Also check PDF integrates to 1 via midpoint rule on [0.2, 0.8]
+        const xm = types.flerp(uu, 0.2, 0.8);
+        sum_pdf += smoothStepPdf(xm, 0.2, 0.8) * (0.6 / @as(Float, @floatFromInt(n_bins)));
+    }
+    try t.expectApproxEqAbs(@as(Float, 1.0), sum_pdf, 1e-3);
+
+    // SummedAreaTable & WindowedPiecewiseConstant2D
+    const vals = [_]Float{
+        1.0, 2.0, 3.0, 4.0,
+        2.0, 4.0, 6.0, 8.0,
+        0.5, 1.0, 1.5, 2.0,
+        3.0, 6.0, 9.0, 12.0,
+    };
+    var wpc = try WindowedPiecewiseConstant2D.init(alloc, &vals, 4, 4);
+    defer wpc.deinit(alloc);
+
+    const full = Bounds2{ .pmin = Vec2.init(0, 0), .pmax = Vec2.init(1, 1) };
+    // Mean of vals = (10 + 20 + 5 + 30) / 16 = 65 / 16 = 4.0625
+    try t.expectApproxEqAbs(@as(Float, 4.0625), wpc.sat.integral(full), 1e-5);
+
+    const win = Bounds2{ .pmin = Vec2.init(0.25, 0.25), .pmax = Vec2.init(0.75, 0.75) };
+    // Inner 2x2: (4 + 6 + 1 + 1.5) / 16 = 12.5 / 16 = 0.78125
+    try t.expectApproxEqAbs(@as(Float, 0.78125), wpc.sat.integral(win), 1e-5);
+
+    var rng = PbrtRNG.init(42, 7);
+    for (0..64) |_| {
+        const s = wpc.sample(Vec2.init(rng.nextFloat(), rng.nextFloat()), win) orelse unreachable;
+        try t.expect(s.p.x >= win.pmin.x - 1e-6 and s.p.x <= win.pmax.x + 1e-6);
+        try t.expect(s.p.y >= win.pmin.y - 1e-6 and s.p.y <= win.pmax.y + 1e-6);
+        try t.expectApproxEqRel(s.pdf, wpc.pdf(s.p, win), 1e-5);
+    }
+    try t.expectEqual(@as(Float, 0.0), wpc.pdf(Vec2.init(0.05, 0.05), win));
+    try t.expect(wpc.windowDensity(Vec2.init(0.05, 0.05), win) > 0.0);
+}
+
+test "Point, Distant, Spot, Projection, Goniometric lights" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const swl = spec.sampleVisibleWavelengths(0.42);
+    const white = SpecParam.constant(1.0);
+    const ctx = LightSampleContext.point(Vec3.init(0, 0, 0), 0.0);
+
+    // 1. PointLight
+    var pt = Light.initPoint(Transform.translate(Vec3.init(0, 0, 2)), white, 3.0, -1);
+    defer pt.deinit(alloc);
+    try t.expectEqual(LightType.delta_position, pt.lightType());
+    const pt_li = pt.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, null, null);
+    try t.expect(pt_li.valid and pt_li.is_delta);
+    try t.expectApproxEqAbs(@as(Float, 0.75), pt_li.L[0], 1e-5);
+    try t.expectEqual(@as(Float, 0.0), pt.pdfLi(ctx, pt_li.wi, false));
+    const pt_le = pt.sampleLe(Vec2.init(0.3, 0.7), Vec2.init(0.1, 0.2), &swl, 0.0, null, null);
+    try t.expect(pt_le.valid);
+    const pt_pdf_le = pt.pdfLeInf(pt_le.ray);
+    try t.expectEqual(@as(Float, 0.0), pt_pdf_le.pdf_pos);
+    try t.expectApproxEqAbs(pt_le.pdf_dir, pt_pdf_le.pdf_dir, 1e-6);
+    try t.expectApproxEqRel(@as(Float, 4.0 * types.pi * 3.0), pt.phi(&swl)[0], 1e-5);
+    try t.expect(pt.bounds() != null);
+
+    // 2. DistantLight
+    var dist = Light.initDistant(Transform.identity(), white, 2.0);
+    defer dist.deinit(alloc);
+    dist.preprocess(Bounds3.init(Vec3.init(-3, -4, 0), Vec3.init(3, 4, 0)));
+    try t.expect(dist.bounds() == null);
+    const dist_li = dist.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, null, null);
+    try t.expect(dist_li.valid and dist_li.is_delta);
+    try t.expectApproxEqAbs(@as(Float, 2.0), dist_li.L[0], 1e-5);
+    try t.expectApproxEqAbs(@as(Float, 10.0), dist_li.p_light.z, 1e-4); // 2 * R where R=5
+    const dist_le = dist.sampleLe(Vec2.init(0.25, 0.75), Vec2.init(0.5, 0.5), &swl, 0.0, null, null);
+    try t.expect(dist_le.valid);
+    const dist_pdf_le = dist.pdfLeInf(dist_le.ray);
+    try t.expectApproxEqAbs(dist_le.pdf_pos, dist_pdf_le.pdf_pos, 1e-6);
+    try t.expectApproxEqRel(@as(Float, 2.0 * types.pi * 25.0), dist.phi(&swl)[0], 1e-5);
+
+    // 3. SpotLight
+    var spot = Light.initSpot(Transform.translate(Vec3.init(0, 0, -2)), white, 4.0, 45.0, 30.0, -1);
+    defer spot.deinit(alloc);
+    const spot_li_on = spot.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, null, null);
+    try t.expect(spot_li_on.valid);
+    try t.expectApproxEqAbs(@as(Float, 1.0), spot_li_on.L[0], 1e-5); // 4 / 2^2
+    // Outside cone (behind spotlight)
+    const spot_li_off = spot.sampleLi(LightSampleContext.point(Vec3.init(0, 0, -4), 0.0), Vec2.init(0.5, 0.5), &swl, false, null, null);
+    try t.expect(!spot_li_off.valid);
+    for ([_]Vec2{ Vec2.init(0.2, 0.3), Vec2.init(0.7, 0.8) }) |u_dir| {
+        const spot_le = spot.sampleLe(Vec2.init(0.4, 0.6), u_dir, &swl, 0.0, null, null);
+        try t.expect(spot_le.valid);
+        const spot_pdf = spot.pdfLeInf(spot_le.ray);
+        try t.expectApproxEqRel(spot_le.pdf_dir, spot_pdf.pdf_dir, 1e-4);
+    }
+
+    // 4. ProjectionLight
+    var proj_pix = [_]f32{
+        1,   0.5, 0.25, 0.2, 0.8, 0.4,
+        0.5, 0.5, 1.0,  0.9, 0.9, 0.9,
+    };
+    const proj_img = Image{
+        .width = 2,
+        .height = 2,
+        .n_channels = 3,
+        .fmt = .float,
+        .colorspace = .srgb,
+        .pixels_f32 = &proj_pix,
+    };
+    var proj = try Light.initProjection(alloc, Transform.translate(Vec3.init(0, 0, -2)), proj_img, false, null, 1.0, 90.0, -1);
+    defer proj.deinit(alloc);
+    const proj_li = proj.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, null, null);
+    try t.expect(proj_li.valid and spec.specAnyNonzero(proj_li.L));
+    const proj_le = proj.sampleLe(Vec2.init(0.35, 0.65), Vec2.init(0.5, 0.5), &swl, 0.0, null, null);
+    try t.expect(proj_le.valid);
+    const proj_pdf = proj.pdfLeInf(proj_le.ray);
+    try t.expectApproxEqRel(proj_le.pdf_dir, proj_pdf.pdf_dir, 1e-4);
+    try t.expect(proj.phi(&swl)[0] > 0.0);
+    try t.expect(proj.bounds() != null);
+
+    // 5. GoniometricLight
+    var gonio_pix = [_]f32{ 0.5, 1.5, 2.0, 1.0 };
+    const gonio_img = Image{
+        .width = 2,
+        .height = 2,
+        .n_channels = 1,
+        .fmt = .float,
+        .colorspace = .srgb,
+        .pixels_f32 = &gonio_pix,
+    };
+    var gonio = try Light.initGoniometric(alloc, Transform.translate(Vec3.init(0, 2, 0)), white, 2.0, gonio_img, false, -1);
+    defer gonio.deinit(alloc);
+    const gonio_li = gonio.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, null, null);
+    try t.expect(gonio_li.valid and spec.specAnyNonzero(gonio_li.L));
+    const gonio_le = gonio.sampleLe(Vec2.init(0.25, 0.75), Vec2.init(0.5, 0.5), &swl, 0.0, null, null);
+    try t.expect(gonio_le.valid);
+    const gonio_pdf = gonio.pdfLeInf(gonio_le.ray);
+    try t.expectApproxEqRel(gonio_le.pdf_dir, gonio_pdf.pdf_dir, 1e-4);
+    try t.expectApproxEqRel(@as(Float, 2.0 * 4.0 * types.pi * 1.25), gonio.phi(&swl)[0], 1e-5);
+    try t.expect(gonio.bounds() != null);
+}
+
+test "UniformInfinite, ImageInfinite (rounded UV + compensated) & PortalImageInfinite lights" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const swl = spec.sampleVisibleWavelengths(0.42);
+    const ctx = LightSampleContext.point(Vec3.init(0, 0, 0), 0.0);
+    const scene_b = Bounds3.init(Vec3.init(-2, -2, -2), Vec3.init(2, 2, 2));
+
+    // 6. UniformInfiniteLight
+    var uinf = Light.initUniformInfinite(Transform.identity(), SpecParam.constant(1.5), 2.0);
+    defer uinf.deinit(alloc);
+    uinf.preprocess(scene_b);
+    try t.expect(!uinf.sampleLi(ctx, Vec2.init(0.3, 0.7), &swl, true, null, null).valid);
+    try t.expectEqual(@as(Float, 0.0), uinf.pdfLi(ctx, Vec3.init(0, 0, 1), true));
+    const uinf_li = uinf.sampleLi(ctx, Vec2.init(0.3, 0.7), &swl, false, null, null);
+    try t.expect(uinf_li.valid);
+    try t.expectApproxEqAbs(@as(Float, 3.0), uinf_li.L[0], 1e-5);
+    try t.expectApproxEqAbs(samp.uniformSpherePdf(), uinf.pdfLi(ctx, uinf_li.wi, false), 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 3.0), uinf.le(Ray.init(Vec3.zero(), Vec3.init(0, 1, 0), 0.0, -1), &swl)[0], 1e-5);
+    // 4 * pi^2 * R^2 * 3, where R^2 = 12
+    try t.expectApproxEqRel(@as(Float, 4.0 * types.pi * types.pi * 12.0 * 3.0), uinf.phi(&swl)[0], 1e-4);
+
+    // 7. ImageInfiniteLight — rounded UV octahedral seam parity test (matches c/tests/test_media_lights.c)
+    for ([_]usize{ 1, 3 }) |x_idx| {
+        var pix: [4 * 4 * 3]f32 = @splat(0.0);
+        pix[3 * x_idx + 0] = 1.0;
+        pix[3 * x_idx + 1] = 1.0;
+        pix[3 * x_idx + 2] = 1.0;
+        const img = Image{
+            .width = 4,
+            .height = 4,
+            .n_channels = 3,
+            .fmt = .float,
+            .colorspace = .srgb,
+            .pixels_f32 = &pix,
+        };
+        var iinf = try Light.initImageInfinite(alloc, Transform.identity(), img, false, null, 1.0);
+        defer iinf.deinit(alloc);
+        const u_edge = Vec2.init(types.one_minus_eps, 0.5);
+        for ([_]bool{ false, true }) |comp| {
+            const mid = iinf.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, comp, null, null);
+            const li = iinf.sampleLi(ctx, u_edge, &swl, comp, null, null);
+            try t.expect(mid.valid and mid.L[0] > 0.0);
+            try t.expect(li.valid and li.L[0] == 0.0);
+            try t.expectApproxEqAbs(@as(Float, 16.0 * types.inv_4pi), li.pdf, 1e-5);
+            try t.expectApproxEqRel(mid.pdf, iinf.pdfLi(ctx, mid.wi, comp), 1e-4);
+        }
+        const le_s = iinf.sampleLe(u_edge, Vec2.init(0.5, 0.5), &swl, 0.0, null, null);
+        try t.expect(le_s.valid and le_s.L[0] == 0.0);
+        try t.expectApproxEqAbs(@as(Float, 16.0 * types.inv_4pi), le_s.pdf_dir, 1e-5);
+    }
+
+    // 8. PortalImageInfiniteLight (FP64 SAT + BDPT infiniteOriginPdf separation)
+    var eq_pix: [8 * 8 * 3]f32 = undefined;
+    for (0..8) |y| {
+        for (0..8) |x| {
+            const val: f32 = @floatFromInt(1 + x + 2 * y);
+            const idx = (y * 8 + x) * 3;
+            eq_pix[idx + 0] = val;
+            eq_pix[idx + 1] = val * 0.8;
+            eq_pix[idx + 2] = val * 0.5;
+        }
+    }
+    const eq_img = Image{
+        .width = 8,
+        .height = 8,
+        .n_channels = 3,
+        .fmt = .float,
+        .colorspace = .srgb,
+        .pixels_f32 = &eq_pix,
+    };
+    const portal = [4]Vec3{
+        Vec3.init(-1, -1, 2),
+        Vec3.init(1, -1, 2),
+        Vec3.init(1, 1, 2),
+        Vec3.init(-1, 1, 2),
+    };
+    var pinf = try Light.initPortalImageInfinite(alloc, Transform.identity(), &eq_img, null, 1.0, portal);
+    defer pinf.deinit(alloc);
+    pinf.preprocess(scene_b);
+
+    // Portal frame z = Cross(p03, p01) = -z, so front side (room interior) is at z = +4 looking in -z.
+    const ctx_front = LightSampleContext.point(Vec3.init(0, 0, 4), 0.0);
+    // Back side (z = 0) cannot see through the portal
+    try t.expect(!pinf.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, null, null).valid);
+
+    var rng = PbrtRNG.init(99, 1);
+    for (0..32) |_| {
+        const li = pinf.sampleLi(ctx_front, Vec2.init(rng.nextFloat(), rng.nextFloat()), &swl, false, null, null);
+        try t.expect(li.valid and spec.specAnyNonzero(li.L));
+        const pdf_li = pinf.pdfLi(ctx_front, li.wi, false);
+        try t.expectApproxEqRel(li.pdf, pdf_li, 1e-4);
+        const le_ray = pinf.le(Ray.init(ctx_front.p, li.wi, 0.0, -1), &swl);
+        try t.expectApproxEqRel(li.L[0], le_ray[0], 1e-4);
+    }
+    // Direction outside portal window (but still in forward hemisphere -z):
+    // pdfLi == 0, le == 0, while BDPT infiniteOriginPdf > 0 with exact ratio to pdfLeInf!
+    const center_dir = Vec3.init(0.0, 0.0, -1.0);
+    const outside_dir = Vec3.init(0.95, 0.0, -0.3122499).norm();
+    const inside_pdf = pinf.pdfLi(ctx_front, center_dir, false);
+    const outside_orig = pinf.infiniteOriginPdf(ctx_front.p, outside_dir);
+    try t.expect(inside_pdf > 0.0 and outside_orig > 0.0);
+    try t.expectEqual(inside_pdf, pinf.infiniteOriginPdf(ctx_front.p, center_dir));
+    try t.expectEqual(@as(Float, 0.0), pinf.pdfLi(ctx_front, outside_dir, false));
+    try t.expect(spec.specIsZero(pinf.le(Ray.init(ctx_front.p, outside_dir, 0.0, -1), &swl)));
+    try t.expectEqual(@as(Float, 0.0), pinf.infiniteOriginPdf(ctx_front.p, Vec3.init(0, 0, 1)));
+    const full_in = pinf.pdfLeInf(Ray.init(ctx_front.p, center_dir.neg(), 0.0, -1)).pdf_dir;
+    const full_out = pinf.pdfLeInf(Ray.init(ctx_front.p, outside_dir.neg(), 0.0, -1)).pdf_dir;
+    try t.expect(full_in > 0.0 and full_in < inside_pdf and full_out > 0.0);
+    try t.expectApproxEqRel(outside_orig * full_in, inside_pdf * full_out, 1e-5);
+
+    const p_le = pinf.sampleLe(Vec2.init(0.3, 0.7), Vec2.init(0.4, 0.6), &swl, 0.0, null, null);
+    try t.expect(p_le.valid);
+    const p_pdf_le = pinf.pdfLeInf(p_le.ray);
+    try t.expectApproxEqRel(p_le.pdf_pos, p_pdf_le.pdf_pos, 1e-4);
+    try t.expectApproxEqRel(p_le.pdf_dir, p_pdf_le.pdf_dir, 1e-4);
+    try t.expect(pinf.phi(&swl)[0] > 0.0);
+}
+
+test "DiffuseAreaLight: Triangle, Textured BLP, Sphere, Disk, Cylinder, alpha & two_sided" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const swl = spec.sampleVisibleWavelengths(0.37);
+    const white = SpecParam.constant(2.0);
+    const ctx = LightSampleContext.surface(Vec3.init(0, 0, 0), Vec3.zero(), Vec3.init(0, 0, 1), Vec3.init(0, 0, 1), 0.0);
+
+    // 1. Triangle area light (spherical triangle + cosine warp + alpha mask + two_sided)
+    const tri_sh = LightShape.triangle(
+        Vec3.init(-1, -1, 2),
+        Vec3.init(1, -1, 2),
+        Vec3.init(0, 1, 2),
+        null,
+        null,
+        0,
+        true, // normal points toward -z (toward origin)
+    );
+    var tri_light = try Light.initDiffuseArea(alloc, Transform.identity(), tri_sh, white, null, false, null, 1.0, false, 0, false, -1);
+    defer tri_light.deinit(alloc);
+
+    const half_alpha = struct {
+        fn eval(_: ?*anyopaque, _: i32, _: Vec2, _: i32) Float {
+            return 0.5;
+        }
+    }.eval;
+    const zero_alpha = struct {
+        fn eval(_: ?*anyopaque, _: i32, _: Vec2, _: i32) Float {
+            return 0.0;
+        }
+    }.eval;
+
+    // With alpha=0 callback, sampleLi is rejected
+    try t.expect(!tri_light.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, zero_alpha, null).valid);
+
+    var rng = PbrtRNG.init(7, 13);
+    var accepted: usize = 0;
+    for (0..64) |_| {
+        const u = Vec2.init(rng.nextFloat(), rng.nextFloat());
+        const li = tri_light.sampleLi(ctx, u, &swl, false, null, null);
+        try t.expect(li.valid and li.pdf > 0.0);
+        const pdf_check = tri_light.pdfLi(ctx, li.wi, false);
+        try t.expectApproxEqRel(li.pdf, pdf_check, 1e-3);
+        const le_s = tri_light.sampleLe(u, Vec2.init(rng.nextFloat(), rng.nextFloat()), &swl, 0.0, null, null);
+        try t.expect(le_s.valid and le_s.has_surface_normal);
+        const pdf_le = tri_light.pdfLePos(le_s.p_light, le_s.n_light, le_s.uv_light, le_s.ray.d);
+        try t.expectApproxEqRel(le_s.pdf_pos, pdf_le.pdf_pos, 1e-5);
+        try t.expectApproxEqRel(le_s.pdf_dir, pdf_le.pdf_dir, 1e-5);
+        if (tri_light.sampleLi(ctx, u, &swl, false, half_alpha, null).valid) accepted += 1;
+    }
+    try t.expect(accepted > 10 and accepted < 54);
+
+    // Constant zero-alpha area light becomes delta_position
+    const tri_sh2 = LightShape.triangle(Vec3.init(-1, -1, 2), Vec3.init(1, -1, 2), Vec3.init(0, 1, 2), null, null, 0, true);
+    var invis_light = try Light.initDiffuseArea(alloc, Transform.identity(), tri_sh2, white, null, false, null, 1.0, false, 0, true, -1);
+    defer invis_light.deinit(alloc);
+    try t.expectEqual(LightType.delta_position, invis_light.lightType());
+    try t.expect(invis_light.sampleLi(ctx, Vec2.init(0.5, 0.5), &swl, false, zero_alpha, null).valid);
+
+    // 2. Textured BilinearPatch area light (PiecewiseConstant2D emission_distrib + bilerp)
+    var blp_pix = [_]f32{
+        0.1, 0.2, 0.3, 4.0, 2.0, 1.0,
+        0.5, 3.0, 0.5, 0.2, 0.2, 0.8,
+    };
+    const blp_img = Image{
+        .width = 2,
+        .height = 2,
+        .n_channels = 3,
+        .fmt = .float,
+        .colorspace = .srgb,
+        .pixels_f32 = &blp_pix,
+    };
+    const blp_sh = LightShape.blp(
+        Vec3.init(-1, -1, 3),
+        Vec3.init(1, -1, 3),
+        Vec3.init(-1, 1, 3),
+        Vec3.init(1, 1, 3),
+        null,
+        null,
+        0,
+        true,
+    );
+    var blp_light = try Light.initDiffuseArea(alloc, Transform.identity(), blp_sh, SpecParam.constant(1.0), &blp_img, false, null, 1.0, true, -1, false, -1);
+    defer blp_light.deinit(alloc);
+    for (0..32) |_| {
+        const u = Vec2.init(rng.nextFloat(), rng.nextFloat());
+        const li = blp_light.sampleLi(ctx, u, &swl, false, null, null);
+        try t.expect(li.valid and spec.specAnyNonzero(li.L));
+        const pdf_check = blp_light.pdfLi(ctx, li.wi, false);
+        try t.expectApproxEqRel(li.pdf, pdf_check, 1e-4);
+    }
+    try t.expect(blp_light.phi(&swl)[0] > 0.0);
+    try t.expect(blp_light.bounds() != null);
+
+    // 3. Untextured rectangular BLP (spherical rectangle path)
+    const rect_sh = LightShape.blp(
+        Vec3.init(-1, -1, 2),
+        Vec3.init(1, -1, 2),
+        Vec3.init(-1, 1, 2),
+        Vec3.init(1, 1, 2),
+        null,
+        null,
+        0,
+        true,
+    );
+    var rect_light = try Light.initDiffuseArea(alloc, Transform.identity(), rect_sh, white, null, false, null, 1.0, false, -1, false, -1);
+    defer rect_light.deinit(alloc);
+    for (0..32) |_| {
+        const u = Vec2.init(rng.nextFloat(), rng.nextFloat());
+        const li = rect_light.sampleLi(ctx, u, &swl, false, null, null);
+        try t.expect(li.valid);
+        try t.expectApproxEqRel(li.pdf, rect_light.pdfLi(ctx, li.wi, false), 1e-3);
+    }
+
+    // 4. Sphere, Disk, Cylinder area lights
+    const sph_sh = LightShape.sphere(Transform.translate(Vec3.init(0, 0, 4)), 1.0, -1.0, 1.0, 360.0, false);
+    var sph_light = try Light.initDiffuseArea(alloc, Transform.identity(), sph_sh, white, null, false, null, 1.0, false, -1, false, -1);
+    defer sph_light.deinit(alloc);
+    const sph_li = sph_light.sampleLi(ctx, Vec2.init(0.4, 0.6), &swl, false, null, null);
+    try t.expect(sph_li.valid);
+    try t.expectApproxEqRel(sph_li.pdf, sph_light.pdfLi(ctx, sph_li.wi, false), 1e-5);
+
+    const disk_sh = LightShape.disk(Transform.translate(Vec3.init(0, 0, 3)), 0.0, 1.0, 0.0, 360.0, true);
+    var disk_light = try Light.initDiffuseArea(alloc, Transform.identity(), disk_sh, white, null, false, null, 1.0, false, -1, false, -1);
+    defer disk_light.deinit(alloc);
+    const disk_li = disk_light.sampleLi(ctx, Vec2.init(0.3, 0.7), &swl, false, null, null);
+    try t.expect(disk_li.valid);
+    try t.expectApproxEqRel(disk_li.pdf, disk_light.pdfLi(ctx, disk_li.wi, false), 1e-4);
+
+    const cyl_sh = LightShape.cylinder(Transform.translate(Vec3.init(0, 0, 4)), 0.5, -1.0, 1.0, 360.0, false);
+    var cyl_light = try Light.initDiffuseArea(alloc, Transform.identity(), cyl_sh, white, null, false, null, 1.0, true, -1, false, -1);
+    defer cyl_light.deinit(alloc);
+    const cyl_li = cyl_light.sampleLi(ctx, Vec2.init(0.5, 0.75), &swl, false, null, null);
+    try t.expect(cyl_li.valid);
+    try t.expectApproxEqRel(cyl_li.pdf, cyl_light.pdfLi(ctx, cyl_li.wi, false), 1e-4);
+}
+
+test "All 4 Light Samplers: PMF sums to 1.0, BVH tree parity, deep trails & ISS-45/49" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // Build mixed scene with finite + infinite + zero-power lights via LightStore
+    var store = LightStore.init();
+    defer store.deinit(alloc);
+    _ = try store.add(alloc, Light.initPoint(Transform.translate(Vec3.init(-2, 1, 2)), SpecParam.constant(1.0), 1.0, -1));
+    _ = try store.add(alloc, Light.initPoint(Transform.translate(Vec3.init(2, -1, 3)), SpecParam.constant(5.0), 2.0, -1));
+    _ = try store.add(alloc, Light.initSpot(Transform.translate(Vec3.init(0, 0, -2)), SpecParam.constant(3.0), 1.0, 60.0, 30.0, -1));
+    _ = try store.add(alloc, Light.initPoint(Transform.translate(Vec3.init(1, 1, 1)), SpecParam.constant(0.0), 0.0, -1)); // black light
+    _ = try store.add(alloc, Light.initUniformInfinite(Transform.identity(), SpecParam.constant(1.0), 0.5));
+    _ = try store.add(alloc, Light.initDistant(Transform.identity(), SpecParam.constant(2.0), 1.0));
+    store.preprocessAll(Bounds3.init(Vec3.init(-5, -5, -5), Vec3.init(5, 5, 5)));
+    try t.expectEqual(@as(usize, 1), store.infinite_light_indices.items.len);
+
+    const ctx = LightSampleContext.surface(Vec3.init(0, 0, 0), Vec3.zero(), Vec3.init(0, 0, 1), Vec3.init(0, 0, 1), 0.0);
+
+    for ([_]LightSamplerKind{ .uniform, .power, .bvh, .exhaustive }) |skind| {
+        var sampler = try LightSampler.init(alloc, skind, store.slice());
+        defer sampler.deinit(alloc);
+
+        // Sum of PMFs across all lights must equal 1.0
+        var sum_pmf: Float = 0.0;
+        var sum_pmf_no_ctx: Float = 0.0;
+        for (0..store.count()) |idx| {
+            const p_ctx = sampler.pmf(ctx, @intCast(idx));
+            const p_nc = sampler.pmfNoCtx(@intCast(idx));
+            try t.expect(p_ctx >= 0.0 and m.cfIsfinite(p_ctx));
+            try t.expect(p_nc >= 0.0 and m.cfIsfinite(p_nc));
+            sum_pmf += p_ctx;
+            sum_pmf_no_ctx += p_nc;
+        }
+        try t.expectApproxEqAbs(@as(Float, 1.0), sum_pmf, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 1.0), sum_pmf_no_ctx, 1e-5);
+
+        // Every sampled light's reported PMF must match sampler.pmf()
+        for (0..64) |k| {
+            const uu = (@as(Float, @floatFromInt(k)) + 0.5) / 64.0;
+            const s = sampler.sample(ctx, uu) orelse unreachable;
+            try t.expect(s.light_idx >= 0 and s.light_idx < @as(i32, @intCast(store.count())));
+            try t.expect(s.pmf > 0.0);
+            try t.expectApproxEqRel(s.pmf, sampler.pmf(ctx, s.light_idx), 1e-5);
+
+            const snc = sampler.sampleNoCtx(uu) orelse unreachable;
+            try t.expectApproxEqRel(snc.pmf, sampler.pmfNoCtx(snc.light_idx), 1e-5);
+        }
+    }
+
+    // BVHLightSampler exact tree split/partition/translated-endpoint parity (from c/tests/test_media_lights.c)
+    const TreeLightProbe = struct { x: Float, y: Float, scale: Float, u: Float, pmf: Float };
+    const checkTree = struct {
+        fn run(a: std.mem.Allocator, probes: []const TreeLightProbe, p_ref: Vec3) !void {
+            const lights = try a.alloc(Light, probes.len);
+            defer {
+                for (lights) |*l| l.deinit(a);
+                a.free(lights);
+            }
+            for (probes, 0..) |pr, i| {
+                lights[i] = Light.initPoint(Transform.translate(Vec3.init(pr.x, pr.y, 0.0)), SpecParam.constant(1.0), pr.scale, -1);
+            }
+            var ls = try BVHLightSampler.init(a, lights);
+            defer ls.deinit(a);
+            const c = LightSampleContext.point(p_ref, 0.0);
+            const tol: Float = if (types.float_as_double) 1e-4 else 1e-6;
+            for (probes, 0..) |pr, i| {
+                const got_pmf = ls.pmf(c, @intCast(i));
+                try t.expectApproxEqAbs(pr.pmf, got_pmf, tol);
+                const s = ls.sample(c, pr.u) orelse unreachable;
+                try t.expectEqual(@as(i32, @intCast(i)), s.light_idx);
+                try t.expectApproxEqAbs(pr.pmf, s.pmf, tol);
+                try t.expectApproxEqRel(s.pmf, ls.pmf(c, s.light_idx), 1e-5);
+            }
+        }
+    }.run;
+
+    try checkTree(alloc, &.{
+        .{ .x = -3, .y = -5, .scale = 1, .u = 0.005, .pmf = 0.012178779 },
+        .{ .x = -4, .y = -4, .scale = 100, .u = 0.50, .pmf = 0.979556978 },
+        .{ .x = 4, .y = -6, .scale = 1, .u = 0.016, .pmf = 0.008264231 },
+    }, Vec3.init(0, 0, 2));
+
+    try checkTree(alloc, &.{
+        .{ .x = 1, .y = -6, .scale = 1, .u = 0.00005, .pmf = 0.000137047 },
+        .{ .x = -3, .y = 4, .scale = 1000, .u = 0.75, .pmf = 0.463705391 },
+        .{ .x = -2, .y = 2, .scale = 5, .u = 0.534, .pmf = 0.005603064 },
+        .{ .x = -3, .y = -2, .scale = 1000, .u = 0.25, .pmf = 0.528775692 },
+        .{ .x = 0, .y = -4, .scale = 2, .u = 0.0004, .pmf = 0.000561893 },
+        .{ .x = 6, .y = -4, .scale = 10, .u = 0.0012, .pmf = 0.001216906 },
+    }, Vec3.init(0, 0, 2));
+
+    try checkTree(alloc, &.{
+        .{ .x = 999997, .y = 0, .scale = 1, .u = 0.50, .pmf = 0.661213398 },
+        .{ .x = 999997.125, .y = 0, .scale = 1, .u = 0.9, .pmf = 0.330606699 },
+        .{ .x = 999998.5, .y = 0, .scale = 1, .u = 0.995, .pmf = 0.007166203 },
+        .{ .x = 1000001, .y = 0, .scale = 1, .u = 0.9999, .pmf = 0.001013756 },
+    }, Vec3.init(999997, 0, 0.125));
+
+    // Deep 64-bit trails (depth > 32)
+    {
+        const N = 64;
+        var deep_lights: [N]Light = undefined;
+        var x: Float = 0x1p48;
+        for (0..N) |i| {
+            deep_lights[i] = Light.initPoint(
+                Transform.translate(Vec3.init(x, x, 0.0)),
+                SpecParam.constant(1.0 + @as(Float, @floatFromInt(i))),
+                1.0,
+                -1,
+            );
+            x *= 0.125;
+        }
+        defer for (&deep_lights) |*l| l.deinit(alloc);
+
+        var dls = try BVHLightSampler.init(alloc, &deep_lights);
+        defer dls.deinit(alloc);
+        const dctx = LightSampleContext.point(Vec3.init(0, 0, 1), 0.0);
+        var deep_count: usize = 0;
+        for (0..512) |k| {
+            const s = dls.sample(dctx, (@as(Float, @floatFromInt(k)) + 0.5) / 512.0) orelse unreachable;
+            if ((dls.light_bit_trails[@intCast(s.light_idx)] >> 32) != 0) deep_count += 1;
+            try t.expect(s.pmf > 0.0);
+            try t.expectApproxEqAbs(s.pmf, dls.pmf(dctx, s.light_idx), 1e-6);
+        }
+        try t.expect(deep_count > 0);
+    }
+
+    // ISS-45/49: zero-extent coincident point + huge overflow lights
+    {
+        const zero_b = Bounds3{ .pmin = Vec3.zero(), .pmax = Vec3.zero() };
+        const cone = boundSubtendedDirections(zero_b, Vec3.zero());
+        try t.expect(m.cfIsfinite(cone.cos_theta) and cone.cos_theta == 1.0);
+
+        const huge = types.float_max / 1e4;
+        var huge_lights = [3]Light{
+            Light.initPoint(Transform.translate(Vec3.zero()), SpecParam.constant(1.0), huge, -1),
+            Light.initPoint(Transform.translate(Vec3.zero()), SpecParam.constant(1.0), huge, -1),
+            Light.initPoint(Transform.translate(Vec3.init(0, 0, 1e-3)), SpecParam.constant(1.0), huge, -1),
+        };
+        defer for (&huge_lights) |*l| l.deinit(alloc);
+
+        var hls = try BVHLightSampler.init(alloc, &huge_lights);
+        defer hls.deinit(alloc);
+        var rng = PbrtRNG.init(1337, 1);
+        for ([_]Vec3{ Vec3.zero(), Vec3.init(0, 0, 1) }) |nrm| {
+            const hctx = LightSampleContext.surface(Vec3.zero(), Vec3.zero(), nrm, nrm, 0.0);
+            for (0..64) |_| {
+                const s = hls.sample(hctx, rng.nextFloat()) orelse unreachable;
+                try t.expect(m.cfIsfinite(s.pmf) and s.pmf > 0.0);
+                const p2 = hls.pmf(hctx, s.light_idx);
+                try t.expect(m.cfIsfinite(p2));
+                try t.expectApproxEqRel(s.pmf, p2, 1e-5);
+            }
+        }
+    }
+}

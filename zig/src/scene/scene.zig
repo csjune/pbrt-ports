@@ -1,0 +1,6401 @@
+// zig/src/scene/scene.zig — Zero-CRT Zig 0.17.1 2-Phase PBRT-v4 Scene Builder & Runtime Query Engine.
+// Ported faithfully from c/src/scene/scene.h and c/src/scene/scene.c (dual FP32 & FP64).
+//
+// Implements:
+//   - Complete CLI / Build Overrides (`SceneOverrides` / `BuildOptions`) & `Option` directives
+//   - Phase 1 Parser Target: Options (Camera, Film, Filter, Sampler, Integrator, Accelerator,
+//     ColorSpace, CoordinateSystems, NamedMedia) + World entities (Textures, Materials, Media,
+//     Lights, AreaLights, Shapes, ObjectBegin/End/Instance, isolated Import, Attribute scopes,
+//     AnimatedTransform StartTime/EndTime/All, ReverseOrientation) with strict pbrt-v4 validation
+//   - Phase 2 Parallel Materializer: CameraTransform (camera_world/world/camera), deduplicated
+//     parallel loading of streaming MIPMaps, Ptex, NanoVDB, measured .bsdf, and PLY meshes,
+//     parallel BFS displacement (`ply.displace`), all 13 float + 13 spectrum textures,
+//     all 13 materials, all 4 media, all 9 lights + 4 light samplers, all 4 cameras, 3 films,
+//     5 filters, 7 samplers, 10 integrators, CWBVH8 & KdTree accelerators, Vertex Drop
+//     (`compact_meshes`), pure-interface flagging, and ray-differential skip pre-analysis
+//   - Runtime Scene Query API for all CPU/Wavefront integrators:
+//     `intersect`, `intersectAlpha`, `intersectP`, `intersectPAlpha`, `intersectTr`,
+//     `trVisibility`, `trVisibilityOffset`, `evalBsdf`, `getBssrdf`, `sampleBssrdfSp`, `evalAlbedo`
+const std = @import("std");
+const types = @import("../sys/types.zig");
+const m = @import("../sys/math.zig");
+const mem = @import("../sys/mem.zig");
+const thread = @import("../sys/thread.zig");
+const fs = @import("../sys/fs.zig");
+const codec = @import("../codec/codec.zig");
+const ply = @import("../codec/ply.zig");
+const nanovdb = @import("../codec/nanovdb.zig");
+const spec_data = @import("../data/spectrum_data.zig");
+const vm = @import("../core/vecmath.zig");
+const xform = @import("../core/transform.zig");
+const spec = @import("../core/spectrum.zig");
+const sampling = @import("../core/sampling.zig");
+const bxdf_mod = @import("../core/bxdf.zig");
+const bssrdf_mod = @import("../core/bssrdf.zig");
+const tex = @import("../core/texture.zig");
+const fc = @import("../core/film_camera.zig");
+const shapes = @import("../geo/shapes.zig");
+const media = @import("../geo/media.zig");
+const lights = @import("../geo/lights.zig");
+const bvh = @import("../geo/bvh.zig");
+const lexer = @import("lexer.zig");
+const parser = @import("parser.zig");
+const material = @import("material.zig");
+
+pub const Float = types.Float;
+pub const Vec2 = vm.Vec2;
+pub const Vec3 = vm.Vec3;
+pub const Point2i = vm.Point2i;
+pub const Bounds2 = vm.Bounds2;
+pub const Bounds2i = vm.Bounds2i;
+pub const Bounds3 = vm.Bounds3;
+pub const Mat3 = vm.Mat3;
+pub const Mat4 = vm.Mat4;
+pub const Frame = vm.Frame;
+pub const Ray = vm.Ray;
+pub const SurfaceInteraction = vm.SurfaceInteraction;
+pub const PbrtRNG = vm.PbrtRNG;
+pub const Transform = xform.Transform;
+pub const AnimatedTransform = xform.AnimatedTransform;
+pub const SampledSpectrum = spec.SampledSpectrum;
+pub const SampledWavelengths = spec.SampledWavelengths;
+pub const RGBColorSpace = spec.RGBColorSpace;
+pub const ColorSpaceId = spec.ColorSpaceId;
+pub const Sampler = sampling.Sampler;
+pub const BSDF = material.BSDF;
+pub const TabulatedBSSRDF = bssrdf_mod.TabulatedBSSRDF;
+pub const BSSRDFSample = bssrdf_mod.BSSRDFSample;
+pub const TransportMode = bxdf_mod.TransportMode;
+pub const FileLoc = lexer.FileLoc;
+pub const ParseError = lexer.ParseError;
+pub const ParamList = parser.ParamList;
+pub const ParsedParam = parser.ParsedParam;
+pub const ActiveTransform = parser.ActiveTransform;
+pub const ParserTarget = parser.ParserTarget;
+
+// ============================================================================
+// 1. Public Errors, Configuration, CLI Overrides & Runtime Scene Types
+// ============================================================================
+
+pub const LoadError = error{
+    ParseFailed,
+    InvalidScene,
+    OutOfMemory,
+};
+
+pub const IntegratorKind = enum(u8) {
+    volpath = 0, // DEFAULT (matches pbrt-v4)
+    path = 1,
+    bdpt = 2,
+    lightpath = 3,
+    mlt = 4,
+    sppm = 5,
+    ao = 6,
+    simplepath = 7,
+    simplevolpath = 8,
+    randomwalk = 9,
+
+    pub fn fromName(name: []const u8) ?IntegratorKind {
+        if (std.mem.eql(u8, name, "volpath")) return .volpath;
+        if (std.mem.eql(u8, name, "path")) return .path;
+        if (std.mem.eql(u8, name, "bdpt")) return .bdpt;
+        if (std.mem.eql(u8, name, "lightpath")) return .lightpath;
+        if (std.mem.eql(u8, name, "mlt")) return .mlt;
+        if (std.mem.eql(u8, name, "sppm")) return .sppm;
+        if (std.mem.eql(u8, name, "ambientocclusion") or std.mem.eql(u8, name, "ao")) return .ao;
+        if (std.mem.eql(u8, name, "simplepath")) return .simplepath;
+        if (std.mem.eql(u8, name, "simplevolpath")) return .simplevolpath;
+        if (std.mem.eql(u8, name, "randomwalk")) return .randomwalk;
+        return null;
+    }
+
+    pub fn toName(self: IntegratorKind) []const u8 {
+        return switch (self) {
+            .volpath => "volpath",
+            .path => "path",
+            .bdpt => "bdpt",
+            .lightpath => "lightpath",
+            .mlt => "mlt",
+            .sppm => "sppm",
+            .ao => "ambientocclusion",
+            .simplepath => "simplepath",
+            .simplevolpath => "simplevolpath",
+            .randomwalk => "randomwalk",
+        };
+    }
+};
+
+pub const IntegratorConfig = struct {
+    kind: IntegratorKind = .volpath,
+    max_depth: i32 = 5,
+    regularize: bool = false,
+    light_sampler_kind: lights.LightSamplerKind = .bvh,
+    light_sampler_name: []const u8 = "bvh",
+    ao_cos_sample: bool = true,
+    ao_max_dist: Float = types.inf,
+    mlt_chains: i32 = 1000,
+    mlt_mutations_per_pixel: i32 = 100,
+    mlt_bootstrap: i32 = 100000,
+    mlt_sigma: Float = 0.01,
+    mlt_large_step_prob: Float = 0.3,
+    sppm_photons_per_iter: i32 = -1,
+    sppm_radius: Float = 1.0,
+    sppm_write_freq: i32 = 1 << 30,
+    bdpt_visualizestrategies: bool = false,
+    bdpt_visualizeweights: bool = false,
+    bdpt_regularize: bool = false,
+    seed: i32 = 0,
+    sample_lights: bool = true,
+    sample_bsdf: bool = true,
+};
+
+pub const RenderCoordSys = enum(u8) {
+    camera_world = 0,
+    world = 1,
+    camera = 2,
+
+    pub inline fn toFilmSpace(self: RenderCoordSys) fc.RenderingCoordinateSystem {
+        return switch (self) {
+            .camera_world => .camera_world,
+            .world => .world,
+            .camera => .camera,
+        };
+    }
+};
+
+/// Complete CLI & Scene Build Overrides (superset of c/src/scene/scene.h PbrtSceneOptions
+/// and all pbrt-v4 CLI options).
+pub const SceneOverrides = struct {
+    spp_override: i32 = 0, // <= 0 means use scene setting
+    integrator_override: ?[]const u8 = null,
+    pixel_material_override: ?Point2i = null,
+    outfile_override: ?[]const u8 = null,
+    crop_window: ?Bounds2 = null,
+    pixel_bounds: ?Bounds2i = null,
+    pixel_stats: bool = false,
+    quick: bool = false,
+    disable_pixel_jitter: bool = false,
+    disable_wavelength_jitter: bool = false,
+    disable_texture_filtering: bool = false,
+    disable_image_textures: bool = false,
+    force_diffuse: bool = false,
+    use_wavefront: bool = false,
+    compact_meshes: bool = false, // Vertex Drop: drop eligible TriangleMesh.p after BVH Tri8 pack
+    seed: i32 = 0,
+    max_depth_override: i32 = -1, // >= 0 overrides Integrator maxdepth
+    n_threads: i32 = 0, // <= 0 means auto
+    render_coord_sys: RenderCoordSys = .camera_world,
+    fullscreen: bool = false,
+    mse_reference_image: ?[]const u8 = null,
+    mse_reference_out: ?[]const u8 = null,
+    record_pixel_statistics: bool = false,
+    display_server: ?[]const u8 = null,
+    accelerator_override: ?[]const u8 = null, // "bvh" or "kdtree"
+    quiet: bool = false,
+    displacement_edge_scale: Float = 1.0, // <= 0 means 1.0
+
+    pub fn default() SceneOverrides {
+        return .{};
+    }
+};
+
+pub const BuildOptions = SceneOverrides;
+pub const SceneOptions = SceneOverrides;
+
+pub const SceneHit = struct {
+    si: SurfaceInteraction = .{},
+    t_hit: Float = 0.0,
+    material_id: i32 = -1,
+    area_light_id: i32 = -1,
+    medium_interface: media.MediumInterface = .{},
+    is_interface: bool = false,
+};
+
+pub const IntersectTrResult = struct {
+    hit: ?SceneHit = null,
+    tr: SampledSpectrum = spec.specSplat(1.0),
+    ray_medium_id: i32 = -1,
+};
+
+/// Material ray-differential analysis flags (matching c/src/integrators/path.c).
+pub const mat_diff_flag_needs_diffs: u8 = 1 << 0;
+pub const mat_diff_flag_specular_prop: u8 = 1 << 1;
+
+/// Runtime PBRT-v4 Scene Container consumed by all Wave E integrators.
+/// `film` is heap-allocated so `camera.film` stays pointer-stable across moves of `Scene`.
+pub const Scene = struct {
+    allocator: std.mem.Allocator = mem.gpa,
+    film: *fc.Film = undefined,
+    has_film: bool = false,
+    camera: fc.Camera = .{},
+    sampler: Sampler = .{},
+    textures: tex.TextureStore = tex.TextureStore.init(),
+    materials: material.MaterialStore = material.MaterialStore.init(),
+    media: media.MediumStore = media.MediumStore.init(),
+
+    accel: bvh.Accelerator = .{ .bvh = .{} },
+    blas_list: []*bvh.BVH = &.{},
+    tri_meshes: []*shapes.TriangleMesh = &.{},
+    blp_meshes: []*shapes.BilinearPatchMesh = &.{},
+
+    lights: []lights.Light = &.{},
+    infinite_lights: []i32 = &.{},
+    light_sampler: ?lights.LightSampler = null,
+
+    bounds: Bounds3 = Bounds3.empty(),
+    color_space: *const RGBColorSpace = undefined,
+    integrator: IntegratorConfig = .{},
+    render_from_world: Transform = Transform.identity(),
+    world_from_render: Transform = Transform.identity(),
+
+    // Output path & resolved runtime flags
+    out_filename: []u8 = &.{},
+    mse_reference_image: []u8 = &.{},
+    mse_reference_out: []u8 = &.{},
+    display_server: []u8 = &.{},
+    pixel_material_override: ?Point2i = null,
+    disable_pixel_jitter: bool = false,
+    disable_wavelength_jitter: bool = false,
+    disable_texture_filtering: bool = false,
+    disable_image_textures: bool = false,
+    force_diffuse: bool = false,
+    use_wavefront: bool = false,
+    compact_meshes: bool = false,
+    quick: bool = false,
+    pixel_stats: bool = false,
+    record_pixel_statistics: bool = false,
+    fullscreen: bool = false,
+
+    // Pre-computed scene properties for fast integrator dispatch
+    has_interface_surfaces: bool = false,
+    has_textures_or_bump: bool = false,
+    needs_ray_diffs: bool = false,
+    mat_diff_flags: []u8 = &.{},
+
+    // Shared asset storage owned by Scene & freed in deinit()
+    owned_light_images: []codec.Image = &.{},
+    owned_nvdb_grids: []*nanovdb.NanoVdbGrid = &.{},
+
+    // Timing & geometry counts
+    parse_time_sec: f64 = 0.0,
+    build_time_sec: f64 = 0.0,
+    bvh_time_sec: f64 = 0.0,
+    n_shapes: i64 = 0,
+    n_instances: i64 = 0,
+
+    pub fn deinit(self: *Scene) void {
+        const alloc = self.allocator;
+
+        if (self.light_sampler) |*ls| {
+            ls.deinit(alloc);
+            self.light_sampler = null;
+        }
+        if (self.lights.len > 0) {
+            for (self.lights) |*l| l.deinit(alloc);
+            alloc.free(self.lights);
+            self.lights = &.{};
+        }
+        if (self.infinite_lights.len > 0) {
+            alloc.free(self.infinite_lights);
+            self.infinite_lights = &.{};
+        }
+
+        self.accel.deinit(alloc);
+
+        if (self.blas_list.len > 0) {
+            for (self.blas_list) |blas| {
+                blas.deinit(alloc);
+                alloc.destroy(blas);
+            }
+            alloc.free(self.blas_list);
+            self.blas_list = &.{};
+        }
+        if (self.tri_meshes.len > 0) {
+            for (self.tri_meshes) |tm| {
+                tm.deinit(alloc);
+                alloc.destroy(tm);
+            }
+            alloc.free(self.tri_meshes);
+            self.tri_meshes = &.{};
+        }
+        if (self.blp_meshes.len > 0) {
+            for (self.blp_meshes) |bm| {
+                if (bm.image_dist) |dist_const| {
+                    const dist = @constCast(dist_const);
+                    dist.deinit(alloc);
+                    alloc.destroy(dist);
+                    bm.image_dist = null;
+                }
+                bm.deinit(alloc);
+                alloc.destroy(bm);
+            }
+            alloc.free(self.blp_meshes);
+            self.blp_meshes = &.{};
+        }
+
+        self.media.deinit(alloc);
+        self.materials.deinit(alloc);
+        self.textures.deinit(alloc);
+
+        if (self.owned_light_images.len > 0) {
+            for (self.owned_light_images) |*img| img.deinit(alloc);
+            alloc.free(self.owned_light_images);
+            self.owned_light_images = &.{};
+        }
+        if (self.owned_nvdb_grids.len > 0) {
+            for (self.owned_nvdb_grids) |grid| {
+                grid.deinit(alloc);
+                alloc.destroy(grid);
+            }
+            alloc.free(self.owned_nvdb_grids);
+            self.owned_nvdb_grids = &.{};
+        }
+
+        if (self.mat_diff_flags.len > 0) {
+            alloc.free(self.mat_diff_flags);
+            self.mat_diff_flags = &.{};
+        }
+
+        self.camera.deinit(alloc);
+        self.sampler.deinit(alloc);
+        if (self.has_film) {
+            self.film.deinit(alloc);
+            alloc.destroy(self.film);
+            self.has_film = false;
+        }
+
+        if (self.out_filename.len > 0) {
+            alloc.free(self.out_filename);
+            self.out_filename = &.{};
+        }
+        if (self.mse_reference_image.len > 0) {
+            alloc.free(self.mse_reference_image);
+            self.mse_reference_image = &.{};
+        }
+        if (self.mse_reference_out.len > 0) {
+            alloc.free(self.mse_reference_out);
+            self.mse_reference_out = &.{};
+        }
+        if (self.display_server.len > 0) {
+            alloc.free(self.display_server);
+            self.display_server = &.{};
+        }
+    }
+
+    pub inline fn outputFilename(self: *const Scene) []const u8 {
+        return if (self.out_filename.len > 0) self.out_filename else "pbrt.exr";
+    }
+
+    pub inline fn effectiveSpp(self: *const Scene) i32 {
+        return self.sampler.spp;
+    }
+
+    pub inline fn bvhPtr(self: *const Scene) ?*const bvh.BVH {
+        return switch (self.accel) {
+            .bvh => |*b| b,
+            .kdtree => null,
+        };
+    }
+
+    pub inline fn materialDiffFlags(self: *const Scene, mat_id: i32) u8 {
+        if (mat_id < 0) return 0;
+        const idx: usize = @intCast(mat_id);
+        if (idx >= self.mat_diff_flags.len) return 0;
+        return self.mat_diff_flags[idx];
+    }
+
+    // ---- Runtime Integrator Query API ----
+
+    fn hitInfoToSceneHit(self: *const Scene, info: bvh.HitInfo) SceneHit {
+        const si = info.si;
+        return .{
+            .si = si,
+            .t_hit = info.t_hit,
+            .material_id = si.material_id,
+            .area_light_id = si.area_light_id,
+            .medium_interface = media.MediumInterface.init(si.medium_inside, si.medium_outside),
+            .is_interface = self.materials.isTransparent(si.material_id),
+        };
+    }
+
+    /// Closest-hit ray intersection using deterministic hash alpha masks (`shapes.alpha_u_hash`).
+    pub fn intersect(self: *const Scene, ray: Ray, t_max: Float) ?SceneHit {
+        return self.intersectAlpha(ray, t_max, shapes.alpha_u_hash);
+    }
+
+    /// Closest-hit ray intersection with explicit stochastic alpha sample `alpha_u`.
+    pub fn intersectAlpha(self: *const Scene, ray: Ray, t_max: Float, alpha_u: Float) ?SceneHit {
+        const info = self.accel.intersect(
+            ray,
+            t_max,
+            tex.evalAlphaCallback,
+            @ptrCast(@constCast(&self.textures)),
+            alpha_u,
+        ) orelse return null;
+        return self.hitInfoToSceneHit(info);
+    }
+
+    /// Any-hit shadow ray intersection (handles pure-interface pass-through & alpha masks!).
+    pub fn intersectP(self: *const Scene, ray: Ray, t_max: Float) bool {
+        return self.intersectPAlpha(ray, t_max, shapes.alpha_u_hash);
+    }
+
+    /// Any-hit shadow ray intersection with explicit stochastic alpha sample `alpha_u`.
+    /// Matches upstream pbrt-v4 Integrator::Unoccluded and c/src/scene/scene.c:
+    /// shadow rays stop at any geometry (including transparent "interface" boundaries);
+    /// volumetric/interface-aware transmittance uses `intersectTr` / `trVisibility`.
+    pub fn intersectPAlpha(self: *const Scene, ray_in: Ray, t_max: Float, alpha_u: Float) bool {
+        return self.accel.intersectP(
+            ray_in,
+            t_max,
+            tex.evalAlphaCallback,
+            @ptrCast(@constCast(&self.textures)),
+            alpha_u,
+        );
+    }
+
+    /// Accumulates ratio-tracking transmittance across a single medium segment,
+    /// taking the fused achromatic NanoVDB fast path when eligible.
+    fn accumulateMediumTr(
+        self: *const Scene,
+        med_id: i32,
+        ray: Ray,
+        seg_t: Float,
+        rng: *PbrtRNG,
+        swl: *const SampledWavelengths,
+        tr: *SampledSpectrum,
+    ) void {
+        if (med_id < 0 or !(seg_t > 0.0) or !m.cfIsfinite(seg_t) or spec.specIsZero(tr.*)) return;
+        const med = self.media.getConst(med_id) orelse return;
+        if (med.ratioTrackAchromatic(ray, seg_t, rng, tr, null, null)) return;
+        tr.* = tr.* * med.trRatio(ray, seg_t, rng, swl);
+    }
+
+    /// Ray intersection through transparent "interface" boundaries and participating media:
+    /// skips transparent `.none` surfaces, tracks inside/outside medium transitions,
+    /// and accumulates ratio-tracking transmittance in `result.tr`.
+    pub fn intersectTr(
+        self: *const Scene,
+        ray_in: Ray,
+        t_max: Float,
+        alpha_u: Float,
+        rng: *PbrtRNG,
+        swl: *const SampledWavelengths,
+    ) IntersectTrResult {
+        var tr = spec.specSplat(1.0);
+        var ray = ray_in;
+        var total_t: Float = 0.0;
+        var rem_t = t_max;
+
+        var step: u32 = 0;
+        while (step < (1 << 20)) : (step += 1) {
+            const maybe_hit = self.accel.intersect(
+                ray,
+                rem_t,
+                tex.evalAlphaCallback,
+                @ptrCast(@constCast(&self.textures)),
+                alpha_u,
+            );
+
+            if (ray.medium_id >= 0 and !spec.specIsZero(tr)) {
+                const seg_t = if (maybe_hit) |h| h.t_hit else rem_t;
+                self.accumulateMediumTr(ray.medium_id, ray, seg_t, rng, swl, &tr);
+            }
+
+            const info = maybe_hit orelse {
+                return .{ .hit = null, .tr = tr, .ray_medium_id = ray.medium_id };
+            };
+
+            total_t += info.t_hit;
+
+            if (!self.materials.isTransparent(info.si.material_id)) {
+                var sh = self.hitInfoToSceneHit(info);
+                sh.t_hit = total_t;
+                return .{ .hit = sh, .tr = tr, .ray_medium_id = ray.medium_id };
+            }
+
+            if (m.cfIsfinite(rem_t)) {
+                rem_t -= info.t_hit;
+                if (!(rem_t > 0.0)) {
+                    return .{ .hit = null, .tr = tr, .ray_medium_id = ray.medium_id };
+                }
+            }
+
+            const next_med = if (Vec3.dotNormal(ray.d, info.si.n) > 0.0)
+                info.si.medium_outside
+            else
+                info.si.medium_inside;
+            const next_o = vm.offsetRayOrigin(info.si.p, info.si.p_err, info.si.n, ray.d);
+            ray = Ray.init(next_o, ray.d, ray.time, next_med);
+        }
+
+        return .{ .hit = null, .tr = tr, .ray_medium_id = ray.medium_id };
+    }
+
+    /// Shadow-ray visibility & transmittance between `p0` and `p1` (without surface offset errors).
+    pub fn trVisibility(
+        self: *const Scene,
+        p0: Vec3,
+        p1: Vec3,
+        time: Float,
+        medium_id: i32,
+        alpha_u: Float,
+        rng: *PbrtRNG,
+        swl: *const SampledWavelengths,
+    ) SampledSpectrum {
+        return self.trVisibilityOffset(
+            p0,
+            Vec3.zero(),
+            Vec3.zero(),
+            medium_id,
+            p1,
+            Vec3.zero(),
+            Vec3.zero(),
+            time,
+            swl,
+            rng,
+            alpha_u,
+        );
+    }
+
+    /// Shadow-ray visibility & transmittance between `(p0, err0, n0, med0)` and `(p1, err1, n1)`:
+    /// returns 0 if an opaque surface occludes the segment, otherwise ratio-tracking transmittance
+    /// across all transparent interfaces and participating media along the segment.
+    pub fn trVisibilityOffset(
+        self: *const Scene,
+        p0: Vec3,
+        err0: Vec3,
+        n0: Vec3,
+        med0: i32,
+        p1: Vec3,
+        err1: Vec3,
+        n1: Vec3,
+        time: Float,
+        swl: *const SampledWavelengths,
+        rng: *PbrtRNG,
+        alpha_u: Float,
+    ) SampledSpectrum {
+        var cur_o = vm.offsetRayOrigin(p0, err0, n0, p1.sub(p0));
+        const target = vm.offsetRayOrigin(p1, err1, n1, cur_o.sub(p1));
+        var cur_med = med0;
+        var tr = spec.specSplat(1.0);
+
+        var step: u32 = 0;
+        while (step < (1 << 20)) : (step += 1) {
+            const seg = target.sub(cur_o);
+            const dist2 = seg.lenSq();
+            if (!(dist2 > 0.0) or !m.cfIsfinite(dist2)) break;
+
+            const dist = m.cfSqrt(dist2);
+            const dir = seg.scale(1.0 / dist);
+            const t_max = dist * (1.0 - 1e-4);
+            if (!(t_max > 0.0)) break;
+
+            const ray = Ray.init(cur_o, dir, time, cur_med);
+            const maybe_hit = self.accel.intersect(
+                ray,
+                t_max,
+                tex.evalAlphaCallback,
+                @ptrCast(@constCast(&self.textures)),
+                alpha_u,
+            );
+
+            if (maybe_hit) |h| {
+                if (!self.materials.isTransparent(h.si.material_id)) return spec.specZero();
+            }
+
+            if (cur_med >= 0) {
+                const seg_t = if (maybe_hit) |h| h.t_hit else dist;
+                self.accumulateMediumTr(cur_med, ray, seg_t, rng, swl, &tr);
+                if (spec.specIsZero(tr)) return spec.specZero();
+            }
+
+            const info = maybe_hit orelse break;
+
+            cur_med = if (Vec3.dotNormal(dir, info.si.n) > 0.0)
+                info.si.medium_outside
+            else
+                info.si.medium_inside;
+            cur_o = vm.offsetRayOrigin(info.si.p, info.si.p_err, info.si.n, dir);
+            if (Vec3.dot(target.sub(cur_o), dir) <= 0.0) break;
+        }
+
+        return tr;
+    }
+
+    /// Evaluates surface BSDF (and optional TabulatedBSSRDF for SubsurfaceMaterial),
+    /// resolving nested MixMaterial, applying NormalMap/BumpMap/Displacement, and respecting
+    /// `self.force_diffuse`.
+    pub fn evalBsdf(
+        self: *const Scene,
+        si: *SurfaceInteraction,
+        swl: *SampledWavelengths,
+        u_mix: Float,
+        allow_multiple_lobes: bool,
+        mode: TransportMode,
+        out_bssrdf: ?*?TabulatedBSSRDF,
+    ) ?BSDF {
+        if (out_bssrdf) |ob| ob.* = null;
+        if (self.force_diffuse) {
+            const resolved_id = self.materials.resolveMix(&self.textures, si.material_id, si, u_mix);
+            si.material_id = resolved_id;
+            if (self.materials.isTransparent(resolved_id)) return null;
+            const rho = self.materials.evalAlbedo(&self.textures, resolved_id, si, swl);
+            return BSDF.fromSi(si, bxdf_mod.BxDF.initDiffuse(spec.specClamp(rho, 0.0, 1.0)));
+        }
+        return self.materials.evalBsdf(
+            &self.textures,
+            si.material_id,
+            si,
+            swl,
+            u_mix,
+            allow_multiple_lobes,
+            mode,
+            out_bssrdf,
+        );
+    }
+
+    /// Evaluates TabulatedBSSRDF for a resolved SubsurfaceMaterial (returns `null` otherwise).
+    pub fn getBssrdf(
+        self: *const Scene,
+        si: *const SurfaceInteraction,
+        swl: *const SampledWavelengths,
+    ) ?TabulatedBSSRDF {
+        if (self.force_diffuse) return null;
+        return self.materials.getBssrdf(&self.textures, si.material_id, si, swl);
+    }
+
+    /// Subsurface BSSRDF spatial probe sampling via the scene's active accelerator (BVH or KdTree).
+    pub fn sampleBssrdfSp(
+        self: *const Scene,
+        material_id: i32,
+        bssrdf: *const TabulatedBSSRDF,
+        time: Float,
+        u_axis: Float,
+        u_disk: Vec2,
+        sampler: ?*Sampler,
+    ) ?BSSRDFSample {
+        switch (self.accel) {
+            .bvh => |*b| {
+                var probe_ctx = bvh.BVHBSSRDFProbeCtx{
+                    .bvh = b,
+                    .target_material_id = material_id,
+                    .time = time,
+                    .alpha_fn = tex.evalAlphaCallback,
+                    .alpha_ctx = @ptrCast(@constCast(&self.textures)),
+                    .alpha_u = shapes.alpha_u_hash,
+                };
+                return bssrdf.sampleSp(u_axis, u_disk, sampler, bvh.BVH.probeBssrdf, &probe_ctx);
+            },
+            .kdtree => |*k| {
+                var probe_ctx = bvh.KdTreeBSSRDFProbeCtx{
+                    .kdtree = k,
+                    .target_material_id = material_id,
+                    .time = time,
+                    .alpha_fn = tex.evalAlphaCallback,
+                    .alpha_ctx = @ptrCast(@constCast(&self.textures)),
+                    .alpha_u = shapes.alpha_u_hash,
+                };
+                return bssrdf.sampleSp(u_axis, u_disk, sampler, bvh.KdTree.probeBssrdf, &probe_ctx);
+            },
+        }
+    }
+
+    /// Evaluates GBufferFilm AOV albedo (does NOT mutate `si` or `swl`).
+    pub fn evalAlbedo(
+        self: *const Scene,
+        si: *const SurfaceInteraction,
+        swl: *const SampledWavelengths,
+    ) SampledSpectrum {
+        return self.materials.evalAlbedo(&self.textures, si.material_id, si, swl);
+    }
+};
+
+// ============================================================================
+// 2. Internal Utility Helpers (Paths, Curves, Params, Encodings, SPD, Diffs)
+// ============================================================================
+
+inline fn elevateQuadToCubic(q: [3]Vec3) [4]Vec3 {
+    const two_thirds: Float = 2.0 / 3.0;
+    const one_third: Float = 1.0 / 3.0;
+    return .{
+        q[0],
+        Vec3.lerp(two_thirds, q[0], q[1]),
+        Vec3.lerp(one_third, q[1], q[2]),
+        q[2],
+    };
+}
+
+inline fn bsplineToBezier(bs: [4]Vec3) [4]Vec3 {
+    const two_thirds: Float = 2.0 / 3.0;
+    const one_third: Float = 1.0 / 3.0;
+    const p01 = Vec3.lerp(two_thirds, bs[0], bs[1]);
+    const p12 = Vec3.lerp(one_third, bs[1], bs[2]);
+    const p21 = Vec3.lerp(two_thirds, bs[1], bs[2]);
+    const p23 = Vec3.lerp(one_third, bs[2], bs[3]);
+    return .{
+        Vec3.lerp(0.5, p01, p12),
+        p12,
+        p21,
+        Vec3.lerp(0.5, p21, p23),
+    };
+}
+
+fn findColorSpaceStrict(name: []const u8) ?*const RGBColorSpace {
+    if (fs.asciiEqlIgnoreCase(name, "srgb")) return spec.getColorSpace(.srgb);
+    if (fs.asciiEqlIgnoreCase(name, "dci-p3") or fs.asciiEqlIgnoreCase(name, "dcip3"))
+        return spec.getColorSpace(.dci_p3);
+    if (fs.asciiEqlIgnoreCase(name, "rec2020")) return spec.getColorSpace(.rec2020);
+    if (fs.asciiEqlIgnoreCase(name, "aces2065-1")) return spec.getColorSpace(.aces2065_1);
+    return null;
+}
+
+inline fn imgColorSpaceToSpecId(ics: codec.ImgColorSpace) ColorSpaceId {
+    return switch (ics) {
+        .srgb => .srgb,
+        .dci_p3 => .dci_p3,
+        .rec2020 => .rec2020,
+        .aces2065_1 => .aces2065_1,
+    };
+}
+
+fn stripQuotes(s: []const u8) []const u8 {
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
+        return s[1 .. s.len - 1];
+    }
+    return s;
+}
+
+fn pathDirnameAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (path.len == 0 or std.mem.eql(u8, path, "-") or path[0] == '<') {
+        return allocator.dupe(u8, ".");
+    }
+    const dir = std.fs.path.dirname(path) orelse return allocator.dupe(u8, ".");
+    if (dir.len == 0) return allocator.dupe(u8, ".");
+    return fs.normalizePath(allocator, dir);
+}
+
+/// Resolve relative asset path against root scene dir (pbrt-v4 convention) with fallback to loc dir.
+fn resolveAssetPath(allocator: std.mem.Allocator, root_dir: []const u8, loc: FileLoc, raw: []const u8) ![]u8 {
+    if (raw.len == 0) return allocator.dupe(u8, "");
+    if (std.fs.path.isAbsolute(raw)) {
+        return fs.normalizePath(allocator, raw);
+    }
+
+    const base = if (root_dir.len > 0) root_dir else ".";
+    const joined1 = try std.fs.path.join(allocator, &.{ base, raw });
+    defer allocator.free(joined1);
+    const norm1 = try fs.normalizePath(allocator, joined1);
+
+    if (loc.filename.len > 0 and loc.filename[0] != '<') {
+        const fdir = pathDirnameAlloc(allocator, loc.filename) catch return norm1;
+        defer allocator.free(fdir);
+        if (!std.mem.eql(u8, fdir, base)) {
+            if (!fs.fileExists(norm1)) {
+                const joined2 = std.fs.path.join(allocator, &.{ fdir, raw }) catch return norm1;
+                defer allocator.free(joined2);
+                const norm2 = fs.normalizePath(allocator, joined2) catch return norm1;
+                if (fs.fileExists(norm2)) {
+                    allocator.free(norm1);
+                    return norm2;
+                }
+                allocator.free(norm2);
+            }
+        }
+    }
+    return norm1;
+}
+
+const EncodingSpec = struct {
+    enc: codec.ImgEncoding = .auto,
+    gamma: Float = 1.0,
+};
+
+fn parseEncodingStr(s: []const u8) EncodingSpec {
+    if (s.len == 0) return .{};
+    if (fs.asciiEqlIgnoreCase(s, "srgb")) return .{ .enc = .srgb, .gamma = 1.0 };
+    if (fs.asciiEqlIgnoreCase(s, "linear")) return .{ .enc = .linear, .gamma = 1.0 };
+    if (s.len > 6 and fs.asciiEqlIgnoreCase(s[0..6], "gamma ")) {
+        const g_str = std.mem.trim(u8, s[6..], " \t");
+        if (lexer.parseFloat(g_str)) |g| {
+            if (m.cfIsfinite(g) and g > 0.0) {
+                return .{ .enc = .gamma, .gamma = g };
+            }
+        }
+    }
+    return .{};
+}
+
+fn parseTexFilterMode(s: []const u8, disable_filtering: bool) tex.FilterMode {
+    if (s.len > 0 and (fs.asciiEqlIgnoreCase(s, "point") or fs.asciiEqlIgnoreCase(s, "nearest"))) {
+        return .point;
+    }
+    if (disable_filtering) return .bilinear;
+    if (s.len == 0 or fs.asciiEqlIgnoreCase(s, "bilinear")) return .bilinear;
+    if (fs.asciiEqlIgnoreCase(s, "trilinear")) return .trilinear;
+    if (fs.asciiEqlIgnoreCase(s, "ewa")) return .ewa;
+    return .bilinear;
+}
+
+fn parseTexWrapMode(s: []const u8) tex.WrapMode {
+    if (s.len == 0 or fs.asciiEqlIgnoreCase(s, "repeat")) return .repeat;
+    if (fs.asciiEqlIgnoreCase(s, "black")) return .black;
+    if (fs.asciiEqlIgnoreCase(s, "clamp")) return .clamp;
+    if (fs.asciiEqlIgnoreCase(s, "octahedral")) return .octahedral;
+    return .repeat;
+}
+
+fn parseTexChannel(s: []const u8) tex.TexChannel {
+    if (s.len == 0) return .auto;
+    if (fs.asciiEqlIgnoreCase(s, "r")) return .r;
+    if (fs.asciiEqlIgnoreCase(s, "g")) return .g;
+    if (fs.asciiEqlIgnoreCase(s, "b")) return .b;
+    if (fs.asciiEqlIgnoreCase(s, "a")) return .a;
+    if (fs.asciiEqlIgnoreCase(s, "y")) return .y;
+    return .auto;
+}
+
+fn parseSpdFile(allocator: std.mem.Allocator, resolved_path: []const u8) !?[]Float {
+    if (resolved_path.len == 0) return null;
+    const buf = fs.readFileAlloc(allocator, resolved_path) catch return null;
+    defer allocator.free(buf);
+    if (buf.len == 0) return null;
+
+    var vals: std.ArrayList(Float) = .empty;
+    errdefer vals.deinit(allocator);
+
+    var pos: usize = 0;
+    while (pos < buf.len) {
+        while (pos < buf.len and (buf[pos] == ' ' or buf[pos] == '\t' or buf[pos] == '\r' or buf[pos] == '\n')) {
+            pos += 1;
+        }
+        if (pos >= buf.len) break;
+        if (buf[pos] == '#') {
+            while (pos < buf.len and buf[pos] != '\n') pos += 1;
+            continue;
+        }
+        const start = pos;
+        while (pos < buf.len and buf[pos] != ' ' and buf[pos] != '\t' and buf[pos] != '\r' and buf[pos] != '\n' and buf[pos] != '#') {
+            pos += 1;
+        }
+        if (lexer.parseFloat(buf[start..pos])) |fv| {
+            try vals.append(allocator, fv);
+        }
+    }
+    if (vals.items.len < 2 or (vals.items.len & 1) != 0) {
+        vals.deinit(allocator);
+        return null;
+    }
+    return try vals.toOwnedSlice(allocator);
+}
+
+/// Parse PBRT column-major 16-float array into row-major Transform (exact Transpose matching v4).
+fn xfFromPbrtM16(tr: *const [16]Float) Transform {
+    var mat: Mat4 = undefined;
+    for (0..4) |col| {
+        for (0..4) |row| {
+            mat.m[row][col] = tr[col * 4 + row];
+        }
+    }
+    return Transform.fromMat4(mat);
+}
+
+fn xfEqual(a: *const Transform, b: *const Transform) bool {
+    return std.mem.eql(u8, std.mem.asBytes(&a.m), std.mem.asBytes(&b.m));
+}
+
+fn xformUniformScale(xf: *const Transform) ?Float {
+    const c0 = Vec3.init(xf.m.m[0][0], xf.m.m[1][0], xf.m.m[2][0]);
+    const c1 = Vec3.init(xf.m.m[0][1], xf.m.m[1][1], xf.m.m[2][1]);
+    const c2 = Vec3.init(xf.m.m[0][2], xf.m.m[1][2], xf.m.m[2][2]);
+    const l0 = c0.len();
+    const l1 = c1.len();
+    const l2 = c2.len();
+    if (!(l0 > 0.0 and l1 > 0.0 and l2 > 0.0)) return null;
+    const tol = 1e-5 * l0;
+    if (m.cfFabs(l1 - l0) > tol or m.cfFabs(l2 - l0) > tol) return null;
+    if (m.cfFabs(Vec3.dot(c0, c1)) > 1e-5 * l0 * l1 or
+        m.cfFabs(Vec3.dot(c0, c2)) > 1e-5 * l0 * l2 or
+        m.cfFabs(Vec3.dot(c1, c2)) > 1e-5 * l1 * l2)
+    {
+        return null;
+    }
+    return l0;
+}
+
+fn imageHasBadPixels(img: *const codec.Image) bool {
+    if (img.width <= 0 or img.height <= 0) return true;
+    const pix = img.pixels_f32 orelse return false;
+    const n: usize = @as(usize, @intCast(img.width)) * @as(usize, @intCast(img.height)) * @as(usize, @intCast(img.n_channels));
+    for (pix[0..@min(n, pix.len)]) |v| {
+        if (!std.math.isFinite(v)) return true;
+    }
+    return false;
+}
+
+fn csLuminanceVec(cs_opt: ?*const RGBColorSpace) Vec3 {
+    const cs = cs_opt orelse spec.getColorSpace(.srgb);
+    return Vec3.init(cs.xyz_from_rgb.m[1][0], cs.xyz_from_rgb.m[1][1], cs.xyz_from_rgb.m[1][2]);
+}
+
+fn cloneParsedParamInto(arena_alloc: std.mem.Allocator, src: *const ParsedParam, may_be_unused: bool) !ParsedParam {
+    var dst = src.*;
+    dst.used = false;
+    dst.may_be_unused = may_be_unused or src.may_be_unused;
+    dst.name = try arena_alloc.dupe(u8, src.name);
+    dst.raw_type = try arena_alloc.dupe(u8, src.raw_type);
+    if (src.loc.filename.len > 0) {
+        dst.loc.filename = try arena_alloc.dupe(u8, src.loc.filename);
+    }
+    dst.values = switch (src.values) {
+        .none => .none,
+        .float => |fs_arr| .{ .float = try arena_alloc.dupe(Float, fs_arr) },
+        .int => |is_arr| .{ .int = try arena_alloc.dupe(i32, is_arr) },
+        .bool => |bs_arr| .{ .bool = try arena_alloc.dupe(u8, bs_arr) },
+        .string => |ss_arr| blk: {
+            const sc = try arena_alloc.alloc([]const u8, ss_arr.len);
+            for (ss_arr, 0..) |s, sidx| {
+                sc[sidx] = try arena_alloc.dupe(u8, s);
+            }
+            break :blk .{ .string = sc };
+        },
+    };
+    return dst;
+}
+
+fn cloneMergedParamList(arena_alloc: std.mem.Allocator, attr_pl: ?*const ParamList, pl: ?*const ParamList) !ParamList {
+    const n_attr = if (attr_pl) |ap| ap.params.len else 0;
+    const n_pl = if (pl) |p| p.params.len else 0;
+    const total = n_attr + n_pl;
+    if (total == 0) return .{};
+
+    const arr = try arena_alloc.alloc(ParsedParam, total);
+    if (attr_pl) |ap| {
+        for (ap.params, 0..) |*p, idx| {
+            arr[idx] = try cloneParsedParamInto(arena_alloc, p, true);
+        }
+    }
+    if (pl) |p_list| {
+        for (p_list.params, 0..) |*p, idx| {
+            arr[n_attr + idx] = try cloneParsedParamInto(arena_alloc, p, false);
+        }
+    }
+    return .{ .params = arr, .cap = total };
+}
+
+fn appendAttrParams(arena_alloc: std.mem.Allocator, dst: *ParamList, src: *const ParamList) !void {
+    if (src.params.len == 0) return;
+    const total = dst.params.len + src.params.len;
+    const arr = try arena_alloc.alloc(ParsedParam, total);
+    if (dst.params.len > 0) {
+        @memcpy(arr[0..dst.params.len], dst.params);
+    }
+    for (src.params, 0..) |*p, idx| {
+        arr[dst.params.len + idx] = try cloneParsedParamInto(arena_alloc, p, true);
+    }
+    dst.params = arr;
+    dst.cap = total;
+}
+
+// ============================================================================
+// 3. Deferred Asset Caches & 2-Phase Scene Builder Structures
+// ============================================================================
+
+const RawImgEntry = struct {
+    path: []u8,
+    enc: codec.ImgEncoding = .auto,
+    gamma: Float = 1.0,
+    is_exr: bool = false,
+    keep_for_light: bool = false,
+    img: codec.Image = .{},
+    loaded: bool = false,
+    scene_img_idx: i32 = -1,
+};
+
+const MipmapCacheEntry = struct {
+    raw_img_id: i32 = -1,
+    filter: tex.FilterMode = .bilinear,
+    wrap: tex.WrapMode = .repeat,
+    max_aniso: Float = 8.0,
+    mm: tex.MIPMap = .{},
+    ok: bool = false,
+    store_mm_id: i32 = -1,
+};
+
+const PtexCacheEntry = struct {
+    path: []u8,
+    ptx: ?*codec.PtexTexture = null,
+    store_ptex_id: i32 = -1,
+};
+
+const PlyCacheEntry = struct {
+    path: []u8,
+    mesh: codec.TriQuadMesh = .{},
+    loaded: bool = false,
+    refcount: i32 = 1,
+};
+
+const NvdbCacheEntry = struct {
+    path: []u8,
+    grid_name: []u8,
+    grid: ?*nanovdb.NanoVdbGrid = null,
+    transferred: bool = false,
+};
+
+const BsdfCacheEntry = struct {
+    path: []u8,
+    data: ?bxdf_mod.MeasuredBxDFData = null,
+    store_ptr: ?*const bxdf_mod.MeasuredBxDFData = null,
+};
+
+const NamedSpecTexIds = struct {
+    id: [3]i32 = .{ -1, -1, -1 }, // indexed by RgbSpecType: albedo, unbounded, illuminant
+};
+
+const PendingTex = struct {
+    name: []const u8,
+    is_spectrum: bool = false,
+    texname: []const u8,
+    params: ParamList = .{},
+    render_from_tex: Transform = Transform.identity(),
+    cs: *const RGBColorSpace,
+    loc: FileLoc = .{},
+    mm_cache_id: i32 = -1,
+    ptex_cache_id: i32 = -1,
+};
+
+const PendingMat = struct {
+    named_key: ?[]const u8 = null,
+    type_name: []const u8 = "",
+    params: ParamList = .{},
+    cs: *const RGBColorSpace,
+    loc: FileLoc = .{},
+    normal_mm_cache_id: i32 = -1,
+    bsdf_cache_id: i32 = -1,
+};
+
+const PendingMed = struct {
+    name: []const u8 = "",
+    type_name: []const u8 = "",
+    params: ParamList = .{},
+    render_from_med: Transform = Transform.identity(),
+    cs: *const RGBColorSpace,
+    loc: FileLoc = .{},
+    nvdb_dens_id: i32 = -1,
+    nvdb_temp_id: i32 = -1,
+};
+
+const PendingLight = struct {
+    name: []const u8 = "",
+    params: ParamList = .{},
+    render_from_light: Transform = Transform.identity(),
+    cs: *const RGBColorSpace,
+    outside_med: ?[]const u8 = null,
+    loc: FileLoc = .{},
+    raw_img_id: i32 = -1,
+};
+
+const PendingAreaLight = struct {
+    name: []const u8 = "",
+    params: ParamList = .{},
+    cs: *const RGBColorSpace,
+    loc: FileLoc = .{},
+    raw_img_id: i32 = -1,
+};
+
+const PendingShapePayload = union(enum) {
+    plymesh: struct {
+        ply_cache_id: i32 = -1,
+        disp_tex_name: ?[]const u8 = null,
+        edge_length: Float = 1.0,
+    },
+    trimesh: ?*shapes.TriangleMesh,
+    blpmesh: struct {
+        mesh: ?*shapes.BilinearPatchMesh = null,
+        emiss_raw_img_id: i32 = -1,
+    },
+    sphere: shapes.Sphere,
+    cylinder: shapes.Cylinder,
+    disk: shapes.Disk,
+    curve: struct {
+        offset: u32 = 0,
+        count: u32 = 0,
+    },
+};
+
+const PendingShape = struct {
+    payload: PendingShapePayload,
+    reverse_orientation: bool = false,
+    has_const_alpha: bool = false,
+    mat_pending_idx: i32 = 0,
+    named_mat: ?[]const u8 = null,
+    area_light_idx: i32 = -1,
+    inside_med: ?[]const u8 = null,
+    outside_med: ?[]const u8 = null,
+    alpha_tex_name: ?[]const u8 = null,
+    const_alpha: Float = 1.0,
+    loc: FileLoc = .{},
+    render_from_obj: Transform = Transform.identity(),
+};
+
+const PendingProto = struct {
+    name: ?[]const u8 = null,
+    shapes: std.ArrayList(PendingShape) = .empty,
+    blas: ?*bvh.BVH = null,
+};
+
+const PendingInstance = struct {
+    proto_idx: i32 = -1,
+    render_from_obj: Transform = Transform.identity(),
+    anim_render_from_obj: AnimatedTransform = .{},
+    is_animated: bool = false,
+};
+
+const CoordSysEntry = struct {
+    ctm: [2]Transform = .{ Transform.identity(), Transform.identity() },
+};
+
+const GraphicsState = struct {
+    ctm: [2]Transform = .{ Transform.identity(), Transform.identity() },
+    active_xform_bits: u8 = 3,
+    xform_start_time: Float = 0.0,
+    xform_end_time: Float = 1.0,
+    reverse_orientation: bool = false,
+    color_space: *const RGBColorSpace,
+    current_mat_idx: i32 = 0,
+    current_mat_name: ?[]const u8 = null,
+    current_inside_med: ?[]const u8 = null,
+    current_outside_med: ?[]const u8 = null,
+    area_light_name: ?[]const u8 = null,
+    area_light_params: ParamList = .{},
+    area_light_cs: *const RGBColorSpace,
+    area_light_loc: FileLoc = .{},
+    attr_shape: ParamList = .{},
+    attr_light: ParamList = .{},
+    attr_material: ParamList = .{},
+    attr_medium: ParamList = .{},
+    attr_texture: ParamList = .{},
+};
+
+const StateStackEntry = struct {
+    state: GraphicsState,
+    kind: u8, // 'a' = AttributeBegin, 't' = TransformBegin, 'o' = ObjectBegin
+};
+
+const SceneBuilder = struct {
+    allocator: std.mem.Allocator,
+    arena: mem.Arena,
+    root_dir: []u8,
+    opts: SceneOverrides,
+    had_error: bool = false,
+    err: ParseError = .{},
+    active_target: ?*ParserTarget = null,
+
+    // Runtime options (combined from opts & Option directives)
+    render_cs: RenderCoordSys = .camera_world,
+    displacement_edge_scale: Float = 1.0,
+    disable_pixel_jitter: bool = false,
+    disable_wavelength_jitter: bool = false,
+    disable_texture_filtering: bool = false,
+    disable_image_textures: bool = false,
+    force_diffuse: bool = false,
+    use_wavefront: bool = false,
+    seed: i32 = 0,
+
+    // Coordinate system & GraphicsState stack
+    gs: GraphicsState,
+    stack: std.ArrayList(StateStackEntry) = .empty,
+
+    render_from_world: Transform = Transform.identity(),
+    world_from_render: Transform = Transform.identity(),
+
+    coord_sys_map: std.StringHashMapUnmanaged(i32) = .empty,
+    coord_sys_list: std.ArrayList(CoordSysEntry) = .empty,
+
+    // Options-block entities
+    filter_name: []const u8 = "gaussian",
+    filter_params: ParamList = .{},
+    film_name: []const u8 = "rgb",
+    film_params: ParamList = .{},
+    film_cs: *const RGBColorSpace,
+    camera_name: []const u8 = "perspective",
+    camera_params: ParamList = .{},
+    camera_cs: *const RGBColorSpace,
+    cam_world_from_cam: [2]Transform = .{ Transform.identity(), Transform.identity() },
+    cam_t0: Float = 0.0,
+    cam_t1: Float = 1.0,
+    cam_medium_name: ?[]const u8 = null,
+    cam_loc: FileLoc = .{},
+    has_camera: bool = false,
+    sampler_name: []const u8 = "zsobol",
+    sampler_params: ParamList = .{},
+    integrator_name: []const u8 = "volpath",
+    integrator_params: ParamList = .{},
+    accel_name: []const u8 = "bvh",
+    accel_params: ParamList = .{},
+
+    // Deduplicated asset caches
+    raw_img_map: std.StringHashMapUnmanaged(i32) = .empty,
+    raw_imgs: std.ArrayList(RawImgEntry) = .empty,
+
+    mm_cache_map: std.StringHashMapUnmanaged(i32) = .empty,
+    mm_cache: std.ArrayList(MipmapCacheEntry) = .empty,
+
+    ptex_cache_map: std.StringHashMapUnmanaged(i32) = .empty,
+    ptex_cache: std.ArrayList(PtexCacheEntry) = .empty,
+
+    ply_cache_map: std.StringHashMapUnmanaged(i32) = .empty,
+    ply_cache: std.ArrayList(PlyCacheEntry) = .empty,
+
+    nvdb_cache_map: std.StringHashMapUnmanaged(i32) = .empty,
+    nvdb_cache: std.ArrayList(NvdbCacheEntry) = .empty,
+
+    bsdf_cache_map: std.StringHashMapUnmanaged(i32) = .empty,
+    bsdf_cache: std.ArrayList(BsdfCacheEntry) = .empty,
+
+    // Pending world entities
+    texs: std.ArrayList(PendingTex) = .empty,
+    mats: std.ArrayList(PendingMat) = .empty,
+    meds: std.ArrayList(PendingMed) = .empty,
+    lights: std.ArrayList(PendingLight) = .empty,
+    area_lights: std.ArrayList(PendingAreaLight) = .empty,
+    world_shapes: std.ArrayList(PendingShape) = .empty,
+    pending_curves: std.ArrayList(shapes.Curve) = .empty,
+
+    proto_map: std.StringHashMapUnmanaged(i32) = .empty,
+    protos: std.ArrayList(PendingProto) = .empty,
+    active_proto: i32 = -1, // -1 when outside ObjectBegin
+
+    instances: std.ArrayList(PendingInstance) = .empty,
+
+    // Phase 2 lookup maps
+    float_tex_map: std.StringHashMapUnmanaged(i32) = .empty,
+    spec_tex_map: std.StringHashMapUnmanaged(i32) = .empty,
+    spec_tex_ids: std.ArrayList(NamedSpecTexIds) = .empty,
+    named_mat_map: std.StringHashMapUnmanaged(i32) = .empty,
+    pending_mat_to_id: []i32 = &.{},
+    named_med_map: std.StringHashMapUnmanaged(i32) = .empty,
+
+    // Intern cache for FileLoc.filename
+    last_loc_interned: []const u8 = "",
+
+    fn init(allocator: std.mem.Allocator, root_dir: []const u8, opts_in: SceneOverrides) !SceneBuilder {
+        var opts = opts_in;
+        if (!(opts.displacement_edge_scale > 0.0)) opts.displacement_edge_scale = 1.0;
+
+        const rdir = if (root_dir.len > 0)
+            try fs.normalizePath(allocator, root_dir)
+        else
+            try allocator.dupe(u8, ".");
+        errdefer allocator.free(rdir);
+
+        const srgb = spec.getColorSpace(.srgb);
+        var b = SceneBuilder{
+            .allocator = allocator,
+            .arena = mem.Arena.init(allocator),
+            .root_dir = rdir,
+            .opts = opts,
+            .render_cs = opts.render_coord_sys,
+            .displacement_edge_scale = opts.displacement_edge_scale,
+            .disable_pixel_jitter = opts.disable_pixel_jitter,
+            .disable_wavelength_jitter = opts.disable_wavelength_jitter,
+            .disable_texture_filtering = opts.disable_texture_filtering,
+            .disable_image_textures = opts.disable_image_textures,
+            .force_diffuse = opts.force_diffuse,
+            .use_wavefront = opts.use_wavefront,
+            .seed = opts.seed,
+            .gs = .{ .color_space = srgb, .area_light_cs = srgb },
+            .film_cs = srgb,
+            .camera_cs = srgb,
+        };
+        errdefer b.deinit();
+
+        // Material 0: default diffuse (0.5, 0.5, 0.5), matching pbrt-v4
+        const empty_pl = ParamList{};
+        _ = try b.addPendingMaterial(null, "diffuse", &empty_pl, .{});
+        return b;
+    }
+
+    fn freeUnclaimedShapes(allocator: std.mem.Allocator, list: *std.ArrayList(PendingShape)) void {
+        for (list.items) |*sh| {
+            switch (sh.payload) {
+                .trimesh => |*tm_opt| {
+                    if (tm_opt.*) |tm| {
+                        tm.deinit(allocator);
+                        allocator.destroy(tm);
+                        tm_opt.* = null;
+                    }
+                },
+                .blpmesh => |*bp| {
+                    if (bp.mesh) |bm| {
+                        if (bm.image_dist) |dist_const| {
+                            const dist = @constCast(dist_const);
+                            dist.deinit(allocator);
+                            allocator.destroy(dist);
+                            bm.image_dist = null;
+                        }
+                        bm.deinit(allocator);
+                        allocator.destroy(bm);
+                        bp.mesh = null;
+                    }
+                },
+                else => {},
+            }
+        }
+        list.deinit(allocator);
+        list.* = .empty;
+    }
+
+    fn deinit(self: *SceneBuilder) void {
+        const alloc = self.allocator;
+        if (self.root_dir.len > 0) alloc.free(self.root_dir);
+        self.stack.deinit(alloc);
+        self.coord_sys_list.deinit(alloc);
+
+        for (self.raw_imgs.items) |*ent| {
+            if (ent.loaded) ent.img.deinit(alloc);
+            alloc.free(ent.path);
+        }
+        self.raw_imgs.deinit(alloc);
+
+        for (self.mm_cache.items) |*me| {
+            if (me.mm.levels.len > 0) me.mm.deinit(alloc);
+        }
+        self.mm_cache.deinit(alloc);
+
+        for (self.ptex_cache.items) |*pe| {
+            if (pe.ptx) |ptx| ptx.deinit();
+            alloc.free(pe.path);
+        }
+        self.ptex_cache.deinit(alloc);
+
+        for (self.ply_cache.items) |*pe| {
+            if (pe.loaded) pe.mesh.deinit(alloc);
+            alloc.free(pe.path);
+        }
+        self.ply_cache.deinit(alloc);
+
+        for (self.nvdb_cache.items) |*ne| {
+            if (ne.grid) |g| {
+                if (!ne.transferred) {
+                    g.deinit(alloc);
+                    alloc.destroy(g);
+                }
+            }
+            alloc.free(ne.path);
+            alloc.free(ne.grid_name);
+        }
+        self.nvdb_cache.deinit(alloc);
+
+        for (self.bsdf_cache.items) |*be| {
+            if (be.data) |*d| d.deinit(alloc);
+            alloc.free(be.path);
+        }
+        self.bsdf_cache.deinit(alloc);
+
+        self.texs.deinit(alloc);
+        self.mats.deinit(alloc);
+        self.meds.deinit(alloc);
+        self.lights.deinit(alloc);
+        self.area_lights.deinit(alloc);
+        freeUnclaimedShapes(alloc, &self.world_shapes);
+        self.pending_curves.deinit(alloc);
+        for (self.protos.items) |*pr| {
+            freeUnclaimedShapes(alloc, &pr.shapes);
+        }
+        self.protos.deinit(alloc);
+        self.instances.deinit(alloc);
+
+        self.spec_tex_ids.deinit(alloc);
+        if (self.pending_mat_to_id.len > 0) alloc.free(self.pending_mat_to_id);
+
+        self.coord_sys_map.deinit(alloc);
+        self.raw_img_map.deinit(alloc);
+        self.mm_cache_map.deinit(alloc);
+        self.ptex_cache_map.deinit(alloc);
+        self.ply_cache_map.deinit(alloc);
+        self.nvdb_cache_map.deinit(alloc);
+        self.bsdf_cache_map.deinit(alloc);
+        self.proto_map.deinit(alloc);
+        self.float_tex_map.deinit(alloc);
+        self.spec_tex_map.deinit(alloc);
+        self.named_mat_map.deinit(alloc);
+        self.named_med_map.deinit(alloc);
+
+        self.arena.deinit();
+    }
+
+    inline fn arenaAlloc(self: *SceneBuilder) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
+    fn arenaDup(self: *SceneBuilder, s: []const u8) ![]const u8 {
+        if (s.len == 0) return "";
+        return self.arenaAlloc().dupe(u8, s);
+    }
+
+    fn internLoc(self: *SceneBuilder, loc_in: FileLoc) FileLoc {
+        var loc = loc_in;
+        if (loc.filename.len == 0) return loc;
+        if (self.last_loc_interned.len > 0 and
+            (loc.filename.ptr == self.last_loc_interned.ptr or std.mem.eql(u8, loc.filename, self.last_loc_interned)))
+        {
+            loc.filename = self.last_loc_interned;
+            return loc;
+        }
+        const dup = self.arenaDup(loc.filename) catch {
+            loc.filename = "";
+            return loc;
+        };
+        self.last_loc_interned = dup;
+        loc.filename = dup;
+        return loc;
+    }
+
+    fn setError(self: *SceneBuilder, loc: FileLoc, comptime fmt: []const u8, args: anytype) void {
+        self.had_error = true;
+        if (!self.err.has_error) {
+            self.err.setError(loc, fmt, args);
+        }
+        if (self.active_target) |t| {
+            t.setAbort(fmt, args);
+        }
+    }
+
+    fn warn(self: *const SceneBuilder, loc: FileLoc, comptime fmt: []const u8, args: anytype) void {
+        if (self.opts.quiet) return;
+        var buf: [640]u8 = undefined;
+        var msg_buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, fmt, args) catch return;
+        const line = if (loc.filename.len > 0)
+            std.fmt.bufPrint(&buf, "warning: {s}:{d}:{d}: {s}\n", .{ loc.filename, loc.line, loc.column, msg }) catch return
+        else
+            std.fmt.bufPrint(&buf, "warning: {s}\n", .{msg}) catch return;
+        fs.writeStderr(line);
+    }
+
+    // ---- Phase 1 Deduplicated Asset Registration ----
+
+    fn cacheRegRawImg(
+        self: *SceneBuilder,
+        raw_path: []const u8,
+        loc: FileLoc,
+        enc: codec.ImgEncoding,
+        gamma: Float,
+        keep_for_light: bool,
+    ) !i32 {
+        if (raw_path.len == 0) return -1;
+        const resolved = try resolveAssetPath(self.allocator, self.root_dir, loc, raw_path);
+        errdefer self.allocator.free(resolved);
+
+        const g_milli: i32 = if (enc == .gamma) @intFromFloat(m.cfRint(gamma * 1000.0)) else 0;
+        var key_buf: [4352]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{s}|{d}|{d}", .{ resolved, @backingInt(enc), g_milli }) catch
+            return error.OutOfMemory;
+
+        if (self.raw_img_map.get(key)) |existing| {
+            self.allocator.free(resolved);
+            if (keep_for_light) self.raw_imgs.items[@intCast(existing)].keep_for_light = true;
+            return existing;
+        }
+
+        const id: i32 = @intCast(self.raw_imgs.items.len);
+        try self.raw_imgs.append(self.allocator, .{
+            .path = resolved,
+            .enc = enc,
+            .gamma = gamma,
+            .is_exr = fs.endsWithIgnoreCase(resolved, ".exr"),
+            .keep_for_light = keep_for_light,
+        });
+        const arena_key = try self.arenaDup(key);
+        try self.raw_img_map.put(self.allocator, arena_key, id);
+        return id;
+    }
+
+    fn cacheRegMipmap(
+        self: *SceneBuilder,
+        raw_path: []const u8,
+        loc: FileLoc,
+        enc: codec.ImgEncoding,
+        gamma: Float,
+        filter: tex.FilterMode,
+        wrap: tex.WrapMode,
+        max_aniso: Float,
+    ) !i32 {
+        const raw_id = try self.cacheRegRawImg(raw_path, loc, enc, gamma, false);
+        if (raw_id < 0) return -1;
+
+        var key_buf: [128]u8 = undefined;
+        const aniso_i: i32 = @intFromFloat(m.cfRint(max_aniso * 100.0));
+        const key = std.fmt.bufPrint(&key_buf, "{d}|{d}|{d}|{d}", .{
+            raw_id,
+            @backingInt(filter),
+            @backingInt(wrap),
+            aniso_i,
+        }) catch return error.OutOfMemory;
+
+        if (self.mm_cache_map.get(key)) |existing| return existing;
+
+        const id: i32 = @intCast(self.mm_cache.items.len);
+        try self.mm_cache.append(self.allocator, .{
+            .raw_img_id = raw_id,
+            .filter = filter,
+            .wrap = wrap,
+            .max_aniso = max_aniso,
+        });
+        const arena_key = try self.arenaDup(key);
+        try self.mm_cache_map.put(self.allocator, arena_key, id);
+        return id;
+    }
+
+    fn cacheRegPtex(self: *SceneBuilder, raw_path: []const u8, loc: FileLoc) !i32 {
+        if (raw_path.len == 0) return -1;
+        const resolved = try resolveAssetPath(self.allocator, self.root_dir, loc, raw_path);
+        errdefer self.allocator.free(resolved);
+
+        if (self.ptex_cache_map.get(resolved)) |existing| {
+            self.allocator.free(resolved);
+            return existing;
+        }
+
+        const id: i32 = @intCast(self.ptex_cache.items.len);
+        try self.ptex_cache.append(self.allocator, .{ .path = resolved });
+        try self.ptex_cache_map.put(self.allocator, resolved, id);
+        return id;
+    }
+
+    fn cacheRegPly(self: *SceneBuilder, raw_path: []const u8, loc: FileLoc) !i32 {
+        if (raw_path.len == 0) return -1;
+        const resolved = try resolveAssetPath(self.allocator, self.root_dir, loc, raw_path);
+        errdefer self.allocator.free(resolved);
+
+        if (self.ply_cache_map.get(resolved)) |existing| {
+            self.allocator.free(resolved);
+            self.ply_cache.items[@intCast(existing)].refcount += 1;
+            return existing;
+        }
+
+        const id: i32 = @intCast(self.ply_cache.items.len);
+        try self.ply_cache.append(self.allocator, .{ .path = resolved, .refcount = 1 });
+        try self.ply_cache_map.put(self.allocator, resolved, id);
+        return id;
+    }
+
+    fn cacheRegNvdb(self: *SceneBuilder, raw_path: []const u8, grid_name_in: []const u8, loc: FileLoc) !i32 {
+        if (raw_path.len == 0) return -1;
+        const resolved = try resolveAssetPath(self.allocator, self.root_dir, loc, raw_path);
+        errdefer self.allocator.free(resolved);
+        const gn = if (grid_name_in.len > 0) grid_name_in else "density";
+
+        var key_buf: [4352]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{s}|{s}", .{ resolved, gn }) catch return error.OutOfMemory;
+        if (self.nvdb_cache_map.get(key)) |existing| {
+            self.allocator.free(resolved);
+            return existing;
+        }
+
+        const gn_dup = try self.allocator.dupe(u8, gn);
+        errdefer self.allocator.free(gn_dup);
+
+        const id: i32 = @intCast(self.nvdb_cache.items.len);
+        try self.nvdb_cache.append(self.allocator, .{ .path = resolved, .grid_name = gn_dup });
+        const arena_key = try self.arenaDup(key);
+        try self.nvdb_cache_map.put(self.allocator, arena_key, id);
+        return id;
+    }
+
+    fn cacheRegBsdf(self: *SceneBuilder, raw_path: []const u8, loc: FileLoc) !i32 {
+        if (raw_path.len == 0) return -1;
+        const resolved = try resolveAssetPath(self.allocator, self.root_dir, loc, raw_path);
+        errdefer self.allocator.free(resolved);
+
+        if (self.bsdf_cache_map.get(resolved)) |existing| {
+            self.allocator.free(resolved);
+            return existing;
+        }
+
+        const id: i32 = @intCast(self.bsdf_cache.items.len);
+        try self.bsdf_cache.append(self.allocator, .{ .path = resolved });
+        try self.bsdf_cache_map.put(self.allocator, resolved, id);
+        return id;
+    }
+
+    // ---- GraphicsState & Transform Helpers ----
+
+    fn gsApplyXform(self: *SceneBuilder, t: Transform, replace: bool) void {
+        if ((self.gs.active_xform_bits & 1) != 0) {
+            self.gs.ctm[0] = if (replace) t else Transform.compose(self.gs.ctm[0], t);
+        }
+        if ((self.gs.active_xform_bits & 2) != 0) {
+            self.gs.ctm[1] = if (replace) t else Transform.compose(self.gs.ctm[1], t);
+        }
+    }
+
+    fn renderFromObj(self: *const SceneBuilder, idx: usize) Transform {
+        return Transform.fromMat4(Mat4.mul(self.render_from_world.m, self.gs.ctm[idx].m));
+    }
+
+    fn gsIsAnimated(self: *const SceneBuilder) bool {
+        if (self.gs.xform_start_time == self.gs.xform_end_time) return false;
+        return !xfEqual(&self.gs.ctm[0], &self.gs.ctm[1]);
+    }
+
+    fn saveCoordSys(self: *SceneBuilder, name: []const u8, ctm: [2]Transform) !void {
+        if (name.len == 0) return;
+        if (self.coord_sys_map.get(name)) |idx| {
+            self.coord_sys_list.items[@intCast(idx)].ctm = ctm;
+            return;
+        }
+        const idx: i32 = @intCast(self.coord_sys_list.items.len);
+        try self.coord_sys_list.append(self.allocator, .{ .ctm = ctm });
+        const key = try self.arenaDup(name);
+        try self.coord_sys_map.put(self.allocator, key, idx);
+    }
+
+    fn pushState(self: *SceneBuilder, kind: u8) !void {
+        try self.stack.append(self.allocator, .{ .state = self.gs, .kind = kind });
+    }
+
+    fn popState(self: *SceneBuilder, expected_kind: u8, loc: FileLoc) void {
+        if (self.stack.items.len == 0) {
+            self.warn(loc, "unmatched End directive", .{});
+            return;
+        }
+        const top = self.stack.pop().?;
+        if (expected_kind == 't' and top.kind == 't') {
+            self.gs.ctm = top.state.ctm;
+            self.gs.active_xform_bits = top.state.active_xform_bits;
+        } else {
+            self.gs = top.state;
+        }
+    }
+
+    fn computeRenderXform(self: *SceneBuilder) void {
+        if (!self.has_camera) {
+            self.cam_world_from_cam = .{ Transform.identity(), Transform.identity() };
+            self.cam_t0 = 0.0;
+            self.cam_t1 = 1.0;
+        }
+        const wfc = AnimatedTransform.make(
+            self.cam_world_from_cam[0],
+            self.cam_t0,
+            self.cam_world_from_cam[1],
+            self.cam_t1,
+        );
+        const cam_xf = fc.CameraTransform.init(wfc, self.render_cs.toFilmSpace());
+        self.world_from_render = cam_xf.world_from_render;
+        self.render_from_world = cam_xf.render_from_world;
+    }
+
+    fn addPendingMaterial(
+        self: *SceneBuilder,
+        named_key: ?[]const u8,
+        type_name: []const u8,
+        params: *const ParamList,
+        loc: FileLoc,
+    ) !i32 {
+        const merged = try cloneMergedParamList(self.arenaAlloc(), &self.gs.attr_material, params);
+        const eff_type = if (type_name.len > 0) type_name else merged.getOneString("type", "");
+
+        var normal_mm_id: i32 = -1;
+        const nmap_fn = merged.getOneString("normalmap", "");
+        if (nmap_fn.len > 0) {
+            normal_mm_id = try self.cacheRegMipmap(nmap_fn, loc, .linear, 1.0, .bilinear, .repeat, 1.0);
+        }
+
+        var bsdf_id: i32 = -1;
+        if (std.mem.eql(u8, eff_type, "measured")) {
+            const bfn = merged.getOneString("filename", "");
+            if (bfn.len > 0) bsdf_id = try self.cacheRegBsdf(bfn, loc);
+        }
+
+        const idx: i32 = @intCast(self.mats.items.len);
+        try self.mats.append(self.allocator, .{
+            .named_key = if (named_key) |nk| try self.arenaDup(nk) else null,
+            .type_name = try self.arenaDup(eff_type),
+            .params = merged,
+            .cs = self.gs.color_space,
+            .loc = self.internLoc(loc),
+            .normal_mm_cache_id = normal_mm_id,
+            .bsdf_cache_id = bsdf_id,
+        });
+        return idx;
+    }
+
+    fn buildInlineTrimesh(self: *SceneBuilder, pl: *const ParamList, xf: *const Transform, rev: bool) !?*shapes.TriangleMesh {
+        const pts = pl.getPoint3s("P") orelse return null;
+        if (pts.len == 0) return null;
+
+        const default_idx = [3]i32{ 0, 1, 2 };
+        const idx_in: []const i32 = if (pl.getInts("indices")) |arr|
+            arr
+        else if (pts.len == 3)
+            &default_idx
+        else
+            return null;
+
+        const n_tris = idx_in.len / 3;
+        if (n_tris == 0) return null;
+        for (idx_in[0 .. n_tris * 3]) |vi| {
+            if (vi < 0 or @as(usize, @intCast(vi)) >= pts.len) return null;
+        }
+
+        const alloc = self.allocator;
+        const mesh = try alloc.create(shapes.TriangleMesh);
+        mesh.* = .{
+            .n_verts = @intCast(pts.len),
+            .n_tris = @intCast(n_tris),
+            .reverse_orientation = rev,
+            .transform_swaps_handedness = xf.swaps_handedness,
+        };
+        errdefer {
+            mesh.deinit(alloc);
+            alloc.destroy(mesh);
+        }
+
+        mesh.p = try alloc.alloc(Vec3, pts.len);
+        for (pts, 0..) |pt, idx| mesh.p[idx] = xf.applyPoint(pt);
+
+        mesh.indices = try alloc.alloc(i32, n_tris * 3);
+        @memcpy(mesh.indices, idx_in[0 .. n_tris * 3]);
+
+        if (pl.getNormal3s("N")) |normals_in| {
+            if (normals_in.len == pts.len) {
+                const normals = try alloc.alloc(Vec3, pts.len);
+                for (normals_in, 0..) |no, idx| {
+                    // Lengths affect interpolation and dN/du,v; normalize only at hit.
+                    var nw = xf.applyNormal(no);
+                    if (rev) nw = nw.neg();
+                    normals[idx] = nw;
+                }
+                mesh.n = normals;
+            }
+        }
+
+        if (pl.getVector3s("S")) |tangents_in| {
+            if (tangents_in.len == pts.len) {
+                const tangents = try alloc.alloc(Vec3, pts.len);
+                for (tangents_in, 0..) |tv, idx| tangents[idx] = xf.applyVec(tv);
+                mesh.s = tangents;
+            }
+        }
+
+        if (pl.getPoint2s("uv") orelse pl.getPoint2s("st")) |uvs_in| {
+            if (uvs_in.len == pts.len) {
+                mesh.uv = try alloc.dupe(Vec2, uvs_in);
+            }
+        } else if (pl.getFloats("uv") orelse pl.getFloats("st")) |fuv| {
+            if (fuv.len == 2 * pts.len) {
+                const uvs = try alloc.alloc(Vec2, pts.len);
+                for (0..pts.len) |idx| uvs[idx] = Vec2.init(fuv[2 * idx], fuv[2 * idx + 1]);
+                mesh.uv = uvs;
+            }
+        }
+
+        if (pl.getInts("faceIndices")) |fi| {
+            if (fi.len == n_tris) {
+                mesh.face_indices = try alloc.dupe(i32, fi);
+            }
+        }
+
+        return mesh;
+    }
+
+    fn buildInlineBlpmesh(self: *SceneBuilder, pl: *const ParamList, xf: *const Transform, rev: bool) !?*shapes.BilinearPatchMesh {
+        const pts = pl.getPoint3s("P") orelse return null;
+        if (pts.len == 0) return null;
+
+        const default_idx = [4]i32{ 0, 1, 2, 3 };
+        const idx_in: []const i32 = if (pl.getInts("indices")) |arr|
+            arr
+        else if (pts.len == 4)
+            &default_idx
+        else
+            return null;
+
+        const n_patches = idx_in.len / 4;
+        if (n_patches == 0) return null;
+        for (idx_in[0 .. n_patches * 4]) |vi| {
+            if (vi < 0 or @as(usize, @intCast(vi)) >= pts.len) return null;
+        }
+
+        const alloc = self.allocator;
+        const mesh = try alloc.create(shapes.BilinearPatchMesh);
+        mesh.* = .{
+            .n_verts = @intCast(pts.len),
+            .n_patches = @intCast(n_patches),
+            .reverse_orientation = rev,
+            .transform_swaps_handedness = xf.swaps_handedness,
+        };
+        errdefer {
+            mesh.deinit(alloc);
+            alloc.destroy(mesh);
+        }
+
+        mesh.p = try alloc.alloc(Vec3, pts.len);
+        for (pts, 0..) |pt, idx| mesh.p[idx] = xf.applyPoint(pt);
+
+        mesh.indices = try alloc.alloc(i32, n_patches * 4);
+        @memcpy(mesh.indices, idx_in[0 .. n_patches * 4]);
+
+        if (pl.getNormal3s("N")) |normals_in| {
+            if (normals_in.len == pts.len) {
+                const normals = try alloc.alloc(Vec3, pts.len);
+                for (normals_in, 0..) |no, idx| {
+                    var nw = xf.applyNormal(no);
+                    if (rev) nw = nw.neg();
+                    normals[idx] = nw;
+                }
+                mesh.n = normals;
+            }
+        }
+
+        if (pl.getPoint2s("uv")) |uvs_in| {
+            if (uvs_in.len == pts.len) {
+                mesh.uv = try alloc.dupe(Vec2, uvs_in);
+            }
+        }
+
+        if (pl.getInts("faceIndices")) |fi| {
+            if (fi.len == n_patches) {
+                mesh.face_indices = try alloc.dupe(i32, fi);
+            }
+        }
+
+        return mesh;
+    }
+
+    const CurveBatch = struct {
+        offset: u32,
+        count: u32,
+    };
+
+    fn buildInlineCurvesInto(self: *SceneBuilder, pl: *const ParamList, xf: *const Transform, rev: bool) !?CurveBatch {
+        const cp_in = pl.getPoint3s("P") orelse return null;
+        if (cp_in.len < 3) return null;
+
+        const width = pl.getOneFloat("width", 1.0);
+        var width0 = pl.getOneFloat("width0", width);
+        var width1 = pl.getOneFloat("width1", width);
+        const degree = pl.getOneInt("degree", 3);
+        if (degree != 2 and degree != 3) return null;
+        const deg_u: usize = @intCast(degree);
+
+        const basis = pl.getOneString("basis", "bezier");
+        const is_bspline = std.mem.eql(u8, basis, "bspline");
+        if (!is_bspline and !std.mem.eql(u8, basis, "bezier")) return null;
+
+        var n_segs: usize = 0;
+        if (!is_bspline) {
+            if (cp_in.len < deg_u + 1 or ((cp_in.len - 1) % deg_u) != 0) return null;
+            n_segs = (cp_in.len - 1) / deg_u;
+        } else {
+            if (cp_in.len < deg_u + 1) return null;
+            n_segs = cp_in.len - deg_u;
+        }
+        if (n_segs == 0) return null;
+
+        const type_str = pl.getOneString("type", "flat");
+        var ctype: shapes.CurveType = .flat;
+        if (std.mem.eql(u8, type_str, "cylinder")) {
+            ctype = .cylinder;
+        } else if (std.mem.eql(u8, type_str, "ribbon")) {
+            ctype = .ribbon;
+        }
+
+        const normals = pl.getNormal3s("N");
+        if (ctype == .ribbon and (normals == null or normals.?.len < n_segs + 1)) {
+            ctype = .flat;
+        }
+
+        const sd: u8 = @intCast(std.math.clamp(pl.getOneInt("splitdepth", 3), 0, 6));
+
+        const w_scale: Float = xformUniformScale(xf) orelse blk: {
+            const det = m.cfFabs(xf.m.det3x3());
+            break :blk if (m.cfFabs(det - 1.0) < 1e-5)
+                1.0
+            else
+                m.cfPow(types.fmax(det, 1e-12), 1.0 / 3.0);
+        };
+        width0 *= w_scale;
+        width1 *= w_scale;
+
+        const base: u32 = @intCast(self.pending_curves.items.len);
+        try self.pending_curves.ensureUnusedCapacity(self.allocator, n_segs);
+        const n_segs_f: Float = @floatFromInt(n_segs);
+
+        for (0..n_segs) |seg| {
+            var seg_cp: [4]Vec3 = undefined;
+            if (!is_bspline) {
+                if (degree == 2) {
+                    const q = [3]Vec3{
+                        xf.applyPoint(cp_in[seg * 2 + 0]),
+                        xf.applyPoint(cp_in[seg * 2 + 1]),
+                        xf.applyPoint(cp_in[seg * 2 + 2]),
+                    };
+                    seg_cp = elevateQuadToCubic(q);
+                } else {
+                    for (0..4) |k| seg_cp[k] = xf.applyPoint(cp_in[seg * 3 + k]);
+                }
+            } else {
+                if (degree == 2) {
+                    const p0 = xf.applyPoint(cp_in[seg + 0]);
+                    const p1 = xf.applyPoint(cp_in[seg + 1]);
+                    const p2 = xf.applyPoint(cp_in[seg + 2]);
+                    const q = [3]Vec3{
+                        p0.add(p1).scale(0.5),
+                        p1,
+                        p1.add(p2).scale(0.5),
+                    };
+                    seg_cp = elevateQuadToCubic(q);
+                } else {
+                    const bs = [4]Vec3{
+                        xf.applyPoint(cp_in[seg + 0]),
+                        xf.applyPoint(cp_in[seg + 1]),
+                        xf.applyPoint(cp_in[seg + 2]),
+                        xf.applyPoint(cp_in[seg + 3]),
+                    };
+                    seg_cp = bsplineToBezier(bs);
+                }
+            }
+
+            const t0 = @as(Float, @floatFromInt(seg)) / n_segs_f;
+            const t1 = @as(Float, @floatFromInt(seg + 1)) / n_segs_f;
+            const sw0 = types.flerp(t0, width0, width1);
+            const sw1 = types.flerp(t1, width0, width1);
+
+            var rib_opt: ?[2]Vec3 = null;
+            if (ctype == .ribbon) {
+                if (normals) |ns| {
+                    rib_opt = .{
+                        xf.applyNormal(ns[seg]).norm(),
+                        xf.applyNormal(ns[seg + 1]).norm(),
+                    };
+                }
+            }
+
+            self.pending_curves.appendAssumeCapacity(shapes.Curve.init(
+                seg_cp,
+                sw0,
+                sw1,
+                ctype,
+                rib_opt,
+                0.0,
+                1.0,
+                sd,
+                rev,
+                xf.swaps_handedness,
+            ));
+        }
+
+        return .{ .offset = base, .count = @intCast(n_segs) };
+    }
+
+    fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
+        if (a == null and b == null) return true;
+        if (a == null or b == null) return false;
+        return std.mem.eql(u8, a.?, b.?);
+    }
+
+    fn pushPendingShape(self: *SceneBuilder, sh: PendingShape) !void {
+        const list: *std.ArrayList(PendingShape) = if (self.active_proto >= 0)
+            &self.protos.items[@intCast(self.active_proto)].shapes
+        else
+            &self.world_shapes;
+
+        // Coalesce consecutive curve batches with identical state (matches c/ hair/fur fast path)
+        if (sh.payload == .curve and list.items.len > 0) {
+            const prev = &list.items[list.items.len - 1];
+            if (prev.payload == .curve and
+                prev.payload.curve.offset + prev.payload.curve.count == sh.payload.curve.offset and
+                prev.mat_pending_idx == sh.mat_pending_idx and
+                prev.area_light_idx == sh.area_light_idx and
+                prev.has_const_alpha == sh.has_const_alpha and
+                (!sh.has_const_alpha or prev.const_alpha == sh.const_alpha) and
+                optStrEql(prev.named_mat, sh.named_mat) and
+                optStrEql(prev.inside_med, sh.inside_med) and
+                optStrEql(prev.outside_med, sh.outside_med) and
+                optStrEql(prev.alpha_tex_name, sh.alpha_tex_name))
+            {
+                prev.payload.curve.count += sh.payload.curve.count;
+                return;
+            }
+        }
+        try list.append(self.allocator, sh);
+    }
+
+    fn pushAnonProtoInstance(
+        self: *SceneBuilder,
+        sh: PendingShape,
+        is_animated: bool,
+        xf_static: Transform,
+        anim_xf: AnimatedTransform,
+    ) !void {
+        const pid: i32 = @intCast(self.protos.items.len);
+        try self.protos.append(self.allocator, .{ .name = null });
+        try self.protos.items[@intCast(pid)].shapes.append(self.allocator, sh);
+        try self.instances.append(self.allocator, .{
+            .proto_idx = pid,
+            .render_from_obj = xf_static,
+            .anim_render_from_obj = anim_xf,
+            .is_animated = is_animated,
+        });
+    }
+};
+
+// ============================================================================
+// 4. Phase 1 Parser Callbacks (Directives -> SceneBuilder)
+// ============================================================================
+
+fn getBuilder(user: ?*anyopaque) *SceneBuilder {
+    return @ptrCast(@alignCast(user.?));
+}
+
+fn cbOption(user: ?*anyopaque, name: []const u8, value: []const u8, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0 or value.len == 0) return;
+    const unq = stripQuotes(value);
+
+    if (fs.asciiEqlIgnoreCase(name, "disablepixeljitter")) {
+        b.disable_pixel_jitter = fs.asciiEqlIgnoreCase(unq, "true");
+    } else if (fs.asciiEqlIgnoreCase(name, "disabletexturefiltering")) {
+        b.disable_texture_filtering = fs.asciiEqlIgnoreCase(unq, "true");
+    } else if (fs.asciiEqlIgnoreCase(name, "disableimagetextures")) {
+        b.disable_image_textures = fs.asciiEqlIgnoreCase(unq, "true");
+    } else if (fs.asciiEqlIgnoreCase(name, "disablewavelengthjitter")) {
+        b.disable_wavelength_jitter = fs.asciiEqlIgnoreCase(unq, "true");
+    } else if (fs.asciiEqlIgnoreCase(name, "displacementedgescale")) {
+        if (lexer.parseFloat(unq)) |v| {
+            if (v > 0.0) b.displacement_edge_scale = v;
+        }
+    } else if (fs.asciiEqlIgnoreCase(name, "rendercoordsys")) {
+        if (fs.asciiEqlIgnoreCase(unq, "camera")) {
+            b.render_cs = .camera;
+        } else if (fs.asciiEqlIgnoreCase(unq, "cameraworld")) {
+            b.render_cs = .camera_world;
+        } else if (fs.asciiEqlIgnoreCase(unq, "world")) {
+            b.render_cs = .world;
+        } else {
+            b.warn(loc, "unknown rendercoordsys \"{s}\"", .{unq});
+        }
+    } else if (fs.asciiEqlIgnoreCase(name, "seed")) {
+        if (lexer.parseI32(unq)) |sv| b.seed = sv;
+    } else if (fs.asciiEqlIgnoreCase(name, "forcediffuse")) {
+        b.force_diffuse = fs.asciiEqlIgnoreCase(unq, "true");
+    } else if (fs.asciiEqlIgnoreCase(name, "wavefront")) {
+        b.use_wavefront = fs.asciiEqlIgnoreCase(unq, "true");
+    }
+}
+
+fn cbColorSpace(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (findColorSpaceStrict(name)) |cs| {
+        b.gs.color_space = cs;
+    } else {
+        b.warn(loc, "unknown ColorSpace \"{s}\", keeping current", .{name});
+    }
+}
+
+fn cbFilm(user: ?*anyopaque, film_type: []const u8, params: *const ParamList, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.film_name = b.arenaDup(if (film_type.len > 0) film_type else "rgb") catch return;
+    b.film_cs = b.gs.color_space;
+    b.film_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
+}
+
+fn cbPixelFilter(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.filter_name = b.arenaDup(if (name.len > 0) name else "gaussian") catch return;
+    b.filter_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
+}
+
+fn cbSampler(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.sampler_name = b.arenaDup(if (name.len > 0) name else "zsobol") catch return;
+    b.sampler_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
+}
+
+fn cbIntegrator(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.integrator_name = b.arenaDup(if (name.len > 0) name else "volpath") catch return;
+    b.integrator_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
+}
+
+fn cbAccelerator(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.accel_name = b.arenaDup(if (name.len > 0) name else "bvh") catch return;
+    b.accel_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
+}
+
+fn cbCamera(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    const wfc = [2]Transform{ b.gs.ctm[0].invert(), b.gs.ctm[1].invert() };
+    b.saveCoordSys("camera", wfc) catch {};
+
+    b.camera_name = b.arenaDup(if (name.len > 0) name else "perspective") catch return;
+    b.camera_cs = b.gs.color_space;
+    b.cam_world_from_cam = wfc;
+    b.cam_t0 = b.gs.xform_start_time;
+    b.cam_t1 = b.gs.xform_end_time;
+    b.cam_medium_name = b.gs.current_outside_med;
+    b.cam_loc = b.internLoc(loc);
+    b.has_camera = true;
+    b.camera_params = cloneMergedParamList(b.arenaAlloc(), null, params) catch return;
+    b.computeRenderXform();
+}
+
+fn cbWorldBegin(user: ?*anyopaque, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.computeRenderXform();
+    b.gs.ctm = .{ Transform.identity(), Transform.identity() };
+    b.gs.active_xform_bits = 3;
+    b.saveCoordSys("world", b.gs.ctm) catch {};
+}
+
+fn cbIdentity(user: ?*anyopaque, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).gsApplyXform(Transform.identity(), true);
+}
+
+fn cbTranslate(user: ?*anyopaque, dx: Float, dy: Float, dz: Float, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).gsApplyXform(Transform.translate(Vec3.init(dx, dy, dz)), false);
+}
+
+fn cbScale(user: ?*anyopaque, sx: Float, sy: Float, sz: Float, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).gsApplyXform(Transform.scale(sx, sy, sz), false);
+}
+
+fn cbRotate(user: ?*anyopaque, angle: Float, ax: Float, ay: Float, az: Float, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).gsApplyXform(Transform.rotate(angle, Vec3.init(ax, ay, az)), false);
+}
+
+fn cbLookAt(
+    user: ?*anyopaque,
+    ex: Float,
+    ey: Float,
+    ez: Float,
+    lx: Float,
+    ly: Float,
+    lz: Float,
+    ux: Float,
+    uy: Float,
+    uz: Float,
+    loc: FileLoc,
+) void {
+    _ = loc;
+    const t = Transform.lookAt(Vec3.init(ex, ey, ez), Vec3.init(lx, ly, lz), Vec3.init(ux, uy, uz));
+    getBuilder(user).gsApplyXform(t, false);
+}
+
+fn cbTransform(user: ?*anyopaque, m16: *const [16]Float, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).gsApplyXform(xfFromPbrtM16(m16), true);
+}
+
+fn cbConcatTransform(user: ?*anyopaque, m16: *const [16]Float, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).gsApplyXform(xfFromPbrtM16(m16), false);
+}
+
+fn cbCoordinateSystem(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.saveCoordSys(name, b.gs.ctm) catch {};
+}
+
+fn cbCoordSysTransform(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0) return;
+    if (b.coord_sys_map.get(name)) |idx| {
+        b.gs.ctm = b.coord_sys_list.items[@intCast(idx)].ctm;
+    } else {
+        b.warn(loc, "couldn't find named coordinate system \"{s}\"", .{name});
+    }
+}
+
+fn cbTransformTimes(user: ?*anyopaque, start: Float, end: Float, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.gs.xform_start_time = start;
+    b.gs.xform_end_time = end;
+}
+
+fn cbActiveTransform(user: ?*anyopaque, mode: ActiveTransform, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.gs.active_xform_bits = switch (mode) {
+        .start_time => 1,
+        .end_time => 2,
+        .all => 3,
+    };
+}
+
+fn cbAttributeBegin(user: ?*anyopaque, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).pushState('a') catch {};
+}
+
+fn cbAttributeEnd(user: ?*anyopaque, loc: FileLoc) void {
+    getBuilder(user).popState('a', loc);
+}
+
+fn cbTransformBegin(user: ?*anyopaque, loc: FileLoc) void {
+    _ = loc;
+    getBuilder(user).pushState('t') catch {};
+}
+
+fn cbTransformEnd(user: ?*anyopaque, loc: FileLoc) void {
+    getBuilder(user).popState('t', loc);
+}
+
+fn cbReverseOrientation(user: ?*anyopaque, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.gs.reverse_orientation = !b.gs.reverse_orientation;
+}
+
+fn cbAttribute(user: ?*anyopaque, target_name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (target_name.len == 0) return;
+    const dst: *ParamList = if (std.mem.eql(u8, target_name, "shape"))
+        &b.gs.attr_shape
+    else if (std.mem.eql(u8, target_name, "light"))
+        &b.gs.attr_light
+    else if (std.mem.eql(u8, target_name, "material"))
+        &b.gs.attr_material
+    else if (std.mem.eql(u8, target_name, "medium"))
+        &b.gs.attr_medium
+    else if (std.mem.eql(u8, target_name, "texture"))
+        &b.gs.attr_texture
+    else {
+        b.warn(loc, "unknown Attribute target \"{s}\"", .{target_name});
+        return;
+    };
+    appendAttrParams(b.arenaAlloc(), dst, params) catch {};
+}
+
+fn cbTexture(
+    user: ?*anyopaque,
+    name: []const u8,
+    tex_type: []const u8,
+    texname: []const u8,
+    params: *const ParamList,
+    loc: FileLoc,
+) void {
+    const b = getBuilder(user);
+    if (name.len == 0 or tex_type.len == 0 or texname.len == 0) return;
+    if (b.gsIsAnimated()) {
+        b.warn(loc, "animated transformation for texture \"{s}\" is ignored", .{name});
+    }
+    var is_spec = false;
+    if (std.mem.eql(u8, tex_type, "spectrum") or std.mem.eql(u8, tex_type, "color")) {
+        is_spec = true;
+    } else if (!std.mem.eql(u8, tex_type, "float")) {
+        b.warn(loc, "unknown texture type \"{s}\"", .{tex_type});
+        return;
+    }
+
+    const merged = cloneMergedParamList(b.arenaAlloc(), &b.gs.attr_texture, params) catch return;
+
+    var mm_id: i32 = -1;
+    var ptex_id: i32 = -1;
+    if (std.mem.eql(u8, texname, "imagemap")) {
+        const fn_str = merged.getOneString("filename", "");
+        if (fn_str.len > 0) {
+            const enc_spec = parseEncodingStr(merged.getOneString("encoding", ""));
+            const fm = parseTexFilterMode(merged.getOneString("filter", "bilinear"), b.disable_texture_filtering);
+            const wm = parseTexWrapMode(merged.getOneString("wrap", "repeat"));
+            const max_aniso = merged.getOneFloat("maxanisotropy", 8.0);
+            mm_id = b.cacheRegMipmap(fn_str, loc, enc_spec.enc, enc_spec.gamma, fm, wm, max_aniso) catch -1;
+        }
+    } else if (std.mem.eql(u8, texname, "ptex")) {
+        const fn_str = merged.getOneString("filename", "");
+        if (fn_str.len > 0) ptex_id = b.cacheRegPtex(fn_str, loc) catch -1;
+    }
+
+    const name_dup = b.arenaDup(name) catch return;
+    const tn_dup = b.arenaDup(texname) catch return;
+    b.texs.append(b.allocator, .{
+        .name = name_dup,
+        .is_spectrum = is_spec,
+        .texname = tn_dup,
+        .params = merged,
+        .render_from_tex = b.renderFromObj(0),
+        .cs = b.gs.color_space,
+        .loc = b.internLoc(loc),
+        .mm_cache_id = mm_id,
+        .ptex_cache_id = ptex_id,
+    }) catch {};
+}
+
+fn cbMaterial(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    const idx = b.addPendingMaterial(null, name, params, loc) catch return;
+    b.gs.current_mat_idx = idx;
+    b.gs.current_mat_name = null;
+}
+
+fn cbMakeNamedMaterial(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0) return;
+    _ = b.addPendingMaterial(name, "", params, loc) catch {};
+}
+
+fn cbNamedMaterial(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.gs.current_mat_name = if (name.len > 0) (b.arenaDup(name) catch null) else null;
+    b.gs.current_mat_idx = -1;
+}
+
+fn cbMakeNamedMedium(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0) return;
+    if (b.gsIsAnimated()) {
+        b.warn(loc, "animated transformation for medium \"{s}\" is ignored", .{name});
+    }
+
+    const merged = cloneMergedParamList(b.arenaAlloc(), &b.gs.attr_medium, params) catch return;
+    const med_type = merged.getOneString("type", "");
+    var dens_id: i32 = -1;
+    var temp_id: i32 = -1;
+    if (std.mem.eql(u8, med_type, "nanovdb")) {
+        const fn_str = merged.getOneString("filename", "");
+        const gname = merged.getOneString("gridname", "density");
+        const tname = merged.getOneString("temperaturename", "temperature");
+        if (fn_str.len > 0) {
+            dens_id = b.cacheRegNvdb(fn_str, gname, loc) catch -1;
+            temp_id = b.cacheRegNvdb(fn_str, tname, loc) catch -1;
+        }
+    }
+
+    // Freeze current render_from_medium at MakeNamedMedium (matching pbrt-v4)
+    const rfm = b.renderFromObj(0);
+    const name_dup = b.arenaDup(name) catch return;
+    const type_dup = b.arenaDup(med_type) catch return;
+    b.meds.append(b.allocator, .{
+        .name = name_dup,
+        .type_name = type_dup,
+        .params = merged,
+        .render_from_med = rfm,
+        .cs = b.gs.color_space,
+        .loc = b.internLoc(loc),
+        .nvdb_dens_id = dens_id,
+        .nvdb_temp_id = temp_id,
+    }) catch {};
+}
+
+fn cbMediumInterface(user: ?*anyopaque, inside: []const u8, outside: []const u8, loc: FileLoc) void {
+    _ = loc;
+    const b = getBuilder(user);
+    b.gs.current_inside_med = if (inside.len > 0) (b.arenaDup(inside) catch null) else null;
+    b.gs.current_outside_med = if (outside.len > 0) (b.arenaDup(outside) catch null) else null;
+}
+
+fn cbLightSource(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0) return;
+    if (b.gsIsAnimated()) {
+        b.warn(loc, "animated transformation for light \"{s}\" is ignored", .{name});
+    }
+    const merged = cloneMergedParamList(b.arenaAlloc(), &b.gs.attr_light, params) catch return;
+
+    var raw_img_id: i32 = -1;
+    const fn_str = merged.getOneString("filename", "");
+    if (fn_str.len > 0) {
+        raw_img_id = b.cacheRegRawImg(fn_str, loc, .auto, 1.0, true) catch -1;
+    }
+
+    const name_dup = b.arenaDup(name) catch return;
+    b.lights.append(b.allocator, .{
+        .name = name_dup,
+        .params = merged,
+        .render_from_light = b.renderFromObj(0),
+        .cs = b.gs.color_space,
+        .outside_med = b.gs.current_outside_med,
+        .loc = b.internLoc(loc),
+        .raw_img_id = raw_img_id,
+    }) catch {};
+}
+
+fn cbAreaLightSource(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0 or std.mem.eql(u8, name, "none")) {
+        b.gs.area_light_name = null;
+        b.gs.area_light_params = .{};
+        return;
+    }
+    b.gs.area_light_name = b.arenaDup(name) catch return;
+    b.gs.area_light_cs = b.gs.color_space;
+    b.gs.area_light_loc = b.internLoc(loc);
+    b.gs.area_light_params = cloneMergedParamList(b.arenaAlloc(), &b.gs.attr_light, params) catch return;
+}
+
+fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0) return;
+
+    var merged_storage: ParamList = .{};
+    const pl: *const ParamList = if (b.gs.attr_shape.params.len > 0) blk: {
+        merged_storage = cloneMergedParamList(b.arenaAlloc(), &b.gs.attr_shape, params) catch return;
+        break :blk &merged_storage;
+    } else params;
+
+    const is_anim_world = (b.active_proto < 0) and b.gsIsAnimated();
+    const world_xf = if (b.active_proto >= 0) Transform.fromMat4(b.gs.ctm[0].m) else b.renderFromObj(0);
+    const is_nonunif_curve = std.mem.eql(u8, name, "curve") and !is_anim_world and (xformUniformScale(&world_xf) == null);
+    if (is_nonunif_curve and b.active_proto >= 0) {
+        b.warn(loc, "non-uniformly scaled curve inside ObjectBegin uses approximate width scaling", .{});
+    }
+    const wrap_in_proto = is_anim_world or (is_nonunif_curve and b.active_proto < 0);
+    const xf = if (wrap_in_proto) Transform.identity() else world_xf;
+    const rev = b.gs.reverse_orientation;
+
+    var area_idx: i32 = -1;
+    if (b.gs.area_light_name) |al_name| {
+        if (al_name.len > 0) {
+            if (b.active_proto >= 0) {
+                b.warn(loc, "area lights inside ObjectBegin are ignored (matching pbrt-v4)", .{});
+            } else if (is_anim_world) {
+                b.warn(loc, "area lights on animated shapes are ignored", .{});
+            } else if (wrap_in_proto) {
+                b.warn(loc, "area lights on non-uniformly scaled curves are ignored", .{});
+            } else {
+                const afn = b.gs.area_light_params.getOneString("filename", "");
+                const raw_id: i32 = if (afn.len > 0)
+                    (b.cacheRegRawImg(afn, b.gs.area_light_loc, .auto, 1.0, true) catch -1)
+                else
+                    -1;
+                area_idx = @intCast(b.area_lights.items.len);
+                b.area_lights.append(b.allocator, .{
+                    .name = al_name,
+                    .params = b.gs.area_light_params,
+                    .cs = b.gs.area_light_cs,
+                    .loc = b.gs.area_light_loc,
+                    .raw_img_id = raw_id,
+                }) catch {
+                    area_idx = -1;
+                };
+            }
+        }
+    }
+
+    var alpha_tex_name: ?[]const u8 = null;
+    var has_const_alpha = false;
+    var const_alpha: Float = 1.0;
+    if (pl.getTexture("alpha")) |atex| {
+        if (atex.len > 0) alpha_tex_name = b.arenaDup(atex) catch null;
+    } else if (pl.findTyped("alpha", .float)) |ap| {
+        const flts = ap.floats();
+        if (flts.len >= 1) {
+            ap.used = true;
+            if (flts[0] < 1.0) {
+                has_const_alpha = true;
+                const_alpha = flts[0];
+            }
+        }
+    }
+
+    var payload: ?PendingShapePayload = null;
+    if (std.mem.eql(u8, name, "plymesh")) {
+        const fn_str = pl.getOneString("filename", "");
+        if (fn_str.len == 0) {
+            b.warn(loc, "plymesh missing \"filename\"", .{});
+            return;
+        }
+        const pid = b.cacheRegPly(fn_str, loc) catch return;
+        if (pid < 0) return;
+        var disp_name: ?[]const u8 = null;
+        var edge_len: Float = 1.0;
+        if (pl.getTexture("displacement")) |dtex| {
+            if (dtex.len > 0) {
+                disp_name = b.arenaDup(dtex) catch null;
+                edge_len = pl.getOneFloat("edgelength", 1.0) * b.displacement_edge_scale;
+            }
+        }
+        payload = .{ .plymesh = .{
+            .ply_cache_id = pid,
+            .disp_tex_name = disp_name,
+            .edge_length = edge_len,
+        } };
+    } else if (std.mem.eql(u8, name, "trianglemesh")) {
+        const mesh = (b.buildInlineTrimesh(pl, &xf, rev) catch return) orelse return;
+        payload = .{ .trimesh = mesh };
+    } else if (std.mem.eql(u8, name, "bilinearmesh") or std.mem.eql(u8, name, "bilinearpatch")) {
+        const mesh = (b.buildInlineBlpmesh(pl, &xf, rev) catch return) orelse return;
+        var emiss_id: i32 = -1;
+        const efn = pl.getOneString("emissionfilename", "");
+        if (efn.len > 0 and mesh.uv == null) {
+            emiss_id = b.cacheRegRawImg(efn, loc, .auto, 1.0, true) catch -1;
+        }
+        payload = .{ .blpmesh = .{ .mesh = mesh, .emiss_raw_img_id = emiss_id } };
+    } else if (std.mem.eql(u8, name, "loopsubdiv")) {
+        const levels = pl.getOneInt("levels", pl.getOneInt("nlevels", 3));
+        const indices = pl.getInts("indices") orelse return;
+        const pts = pl.getPoint3s("P") orelse return;
+        if (indices.len == 0 or pts.len == 0) return;
+        const mesh = b.allocator.create(shapes.TriangleMesh) catch return;
+        mesh.* = shapes.loopSubdivide(b.allocator, &xf, rev, levels, indices, pts) catch {
+            b.allocator.destroy(mesh);
+            return;
+        };
+        payload = .{ .trimesh = mesh };
+    } else if (std.mem.eql(u8, name, "sphere")) {
+        const radius = pl.getOneFloat("radius", 1.0);
+        const zmin = pl.getOneFloat("zmin", -radius);
+        const zmax = pl.getOneFloat("zmax", radius);
+        const phimax = pl.getOneFloat("phimax", 360.0);
+        payload = .{ .sphere = shapes.Sphere.init(xf, rev, radius, zmin, zmax, phimax) };
+    } else if (std.mem.eql(u8, name, "cylinder")) {
+        const radius = pl.getOneFloat("radius", 1.0);
+        const zmin = pl.getOneFloat("zmin", -1.0);
+        const zmax = pl.getOneFloat("zmax", 1.0);
+        const phimax = pl.getOneFloat("phimax", 360.0);
+        payload = .{ .cylinder = shapes.Cylinder.init(xf, rev, radius, zmin, zmax, phimax) };
+    } else if (std.mem.eql(u8, name, "disk")) {
+        const height = pl.getOneFloat("height", 0.0);
+        const radius = pl.getOneFloat("radius", 1.0);
+        const inner = pl.getOneFloat("innerradius", 0.0);
+        const phimax = pl.getOneFloat("phimax", 360.0);
+        payload = .{ .disk = shapes.Disk.init(xf, rev, height, radius, inner, phimax) };
+    } else if (std.mem.eql(u8, name, "curve")) {
+        const batch = (b.buildInlineCurvesInto(pl, &xf, rev) catch return) orelse return;
+        if (batch.count == 0) return;
+        payload = .{ .curve = .{ .offset = batch.offset, .count = batch.count } };
+    } else {
+        b.warn(loc, "unknown Shape type \"{s}\"", .{name});
+        return;
+    }
+
+    if (payload) |pay| {
+        const sh = PendingShape{
+            .payload = pay,
+            .reverse_orientation = rev,
+            .has_const_alpha = has_const_alpha,
+            .mat_pending_idx = b.gs.current_mat_idx,
+            .named_mat = b.gs.current_mat_name,
+            .area_light_idx = area_idx,
+            .inside_med = b.gs.current_inside_med,
+            .outside_med = b.gs.current_outside_med,
+            .alpha_tex_name = alpha_tex_name,
+            .const_alpha = const_alpha,
+            .loc = b.internLoc(loc),
+            .render_from_obj = xf,
+        };
+        if (wrap_in_proto) {
+            const axf = if (is_anim_world)
+                AnimatedTransform.make(b.renderFromObj(0), b.gs.xform_start_time, b.renderFromObj(1), b.gs.xform_end_time)
+            else
+                AnimatedTransform{};
+            b.pushAnonProtoInstance(sh, is_anim_world, world_xf, axf) catch {};
+        } else {
+            b.pushPendingShape(sh) catch {};
+        }
+    }
+}
+
+fn cbObjectBegin(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
+    const b = getBuilder(user);
+    b.pushState('o') catch {};
+    if (b.active_proto >= 0) {
+        b.warn(loc, "nested ObjectBegin \"{s}\" ignored", .{name});
+        return;
+    }
+    if (name.len == 0) return;
+    const dup_name = b.arenaDup(name) catch return;
+    const pid: i32 = @intCast(b.protos.items.len);
+    b.protos.append(b.allocator, .{ .name = dup_name }) catch return;
+    b.proto_map.put(b.allocator, dup_name, pid) catch {};
+    b.active_proto = pid;
+}
+
+fn cbObjectEnd(user: ?*anyopaque, loc: FileLoc) void {
+    const b = getBuilder(user);
+    b.active_proto = -1;
+    b.popState('o', loc);
+}
+
+fn cbObjectInstance(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
+    const b = getBuilder(user);
+    if (name.len == 0) return;
+    if (b.active_proto >= 0) {
+        b.setError(loc, "ObjectInstance can't be called inside instance definition", .{});
+        return;
+    }
+    const pid = b.proto_map.get(name) orelse {
+        b.warn(loc, "ObjectInstance \"{s}\" not defined", .{name});
+        return;
+    };
+    const is_anim = b.gsIsAnimated();
+    const axf = if (is_anim)
+        AnimatedTransform.make(b.renderFromObj(0), b.gs.xform_start_time, b.renderFromObj(1), b.gs.xform_end_time)
+    else
+        AnimatedTransform{};
+    b.instances.append(b.allocator, .{
+        .proto_idx = pid,
+        .render_from_obj = b.renderFromObj(0),
+        .anim_render_from_obj = axf,
+        .is_animated = is_anim,
+    }) catch {};
+}
+
+fn cbImport(user: ?*anyopaque, raw_filename: []const u8, resolved_path: []const u8, loc: FileLoc) void {
+    _ = raw_filename;
+    const b = getBuilder(user);
+    if (resolved_path.len == 0) return;
+
+    // Isolated Import: snapshot GraphicsState, stack depth, and active_target, parse sub-file, restore.
+    const saved_depth = b.stack.items.len;
+    const saved_gs = b.gs;
+    const saved_target = b.active_target;
+
+    var sub_target = setupParserTarget(b);
+    b.active_target = &sub_target;
+    var sub_err: ParseError = .{};
+    const ok = parser.parseFile(b.allocator, resolved_path, &sub_target, &sub_err);
+    b.active_target = saved_target;
+
+    if (!ok) {
+        if (sub_err.has_error) {
+            var err_loc = sub_err.loc();
+            if (err_loc.filename.len == 0) err_loc.filename = resolved_path;
+            b.setError(err_loc, "{s}", .{sub_err.message()});
+        } else if (!b.had_error) {
+            b.setError(loc, "failed to Import \"{s}\"", .{resolved_path});
+        }
+    }
+
+    b.stack.items.len = @min(saved_depth, b.stack.items.len);
+    b.gs = saved_gs;
+}
+
+fn setupParserTarget(b: *SceneBuilder) ParserTarget {
+    return .{
+        .user = b,
+        .on_option = cbOption,
+        .on_color_space = cbColorSpace,
+        .on_film = cbFilm,
+        .on_camera = cbCamera,
+        .on_sampler = cbSampler,
+        .on_integrator = cbIntegrator,
+        .on_pixel_filter = cbPixelFilter,
+        .on_accelerator = cbAccelerator,
+        .on_world_begin = cbWorldBegin,
+        .on_identity = cbIdentity,
+        .on_translate = cbTranslate,
+        .on_scale = cbScale,
+        .on_rotate = cbRotate,
+        .on_look_at = cbLookAt,
+        .on_coordinate_system = cbCoordinateSystem,
+        .on_coord_sys_transform = cbCoordSysTransform,
+        .on_transform = cbTransform,
+        .on_concat_transform = cbConcatTransform,
+        .on_transform_times = cbTransformTimes,
+        .on_active_transform = cbActiveTransform,
+        .on_attribute_begin = cbAttributeBegin,
+        .on_attribute_end = cbAttributeEnd,
+        .on_transform_begin = cbTransformBegin,
+        .on_transform_end = cbTransformEnd,
+        .on_attribute = cbAttribute,
+        .on_reverse_orientation = cbReverseOrientation,
+        .on_texture = cbTexture,
+        .on_material = cbMaterial,
+        .on_make_named_material = cbMakeNamedMaterial,
+        .on_named_material = cbNamedMaterial,
+        .on_make_named_medium = cbMakeNamedMedium,
+        .on_medium_interface = cbMediumInterface,
+        .on_light_source = cbLightSource,
+        .on_area_light_source = cbAreaLightSource,
+        .on_shape = cbShape,
+        .on_object_begin = cbObjectBegin,
+        .on_object_end = cbObjectEnd,
+        .on_object_instance = cbObjectInstance,
+        .on_import = cbImport,
+    };
+}
+
+// ============================================================================
+// 5. Phase 2: Parallel Deduplicated Asset Loading
+// ============================================================================
+
+const StreamImgMipCtx = struct {
+    allocator: std.mem.Allocator,
+    raw_imgs: []RawImgEntry,
+    mm_cache: []MipmapCacheEntry,
+    mm_head: []const i32,
+    mm_list: []const i32,
+    order: ?[]const i32,
+    quiet: bool,
+    disable_image_textures: bool,
+};
+
+fn streamImgMipOne(idx: usize, c: *const StreamImgMipCtx) void {
+    const ent = &c.raw_imgs[idx];
+    const img_res = if (ent.keep_for_light)
+        codec.readImage(c.allocator, ent.path, ent.enc, @floatCast(ent.gamma))
+    else
+        codec.readImageCompact(c.allocator, ent.path, ent.enc, @floatCast(ent.gamma));
+
+    ent.img = img_res catch {
+        ent.loaded = false;
+        if (!c.quiet) {
+            var buf: [512]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "warning: failed to load image \"{s}\"\n", .{ent.path}) catch return;
+            fs.writeStderr(msg);
+        }
+        return;
+    };
+    ent.loaded = true;
+
+    const m0: usize = @intCast(c.mm_head[idx]);
+    const m1: usize = @intCast(c.mm_head[idx + 1]);
+    for (m0..m1) |k| {
+        const me = &c.mm_cache[@intCast(c.mm_list[k])];
+        var opt = tex.MIPMapOptions.default();
+        opt.filter_mode = me.filter;
+        opt.wrap_x = me.wrap;
+        opt.wrap_y = me.wrap;
+        opt.max_anisotropy = me.max_aniso;
+        opt.encoding = ent.enc;
+        opt.gamma = ent.gamma;
+        // CRITICAL: keep scale=1, invert=false on shared MIPMap; per-tex scale/invert runs in eval!
+        opt.scale = 1.0;
+        opt.invert = false;
+        opt.disable_image_textures = c.disable_image_textures;
+
+        const mm_res = if (!ent.keep_for_light and k + 1 == m1)
+            tex.MIPMap.initFromImageConsume(c.allocator, &ent.img, opt)
+        else
+            tex.MIPMap.initFromImage(c.allocator, &ent.img, opt);
+
+        if (mm_res) |mm| {
+            me.mm = mm;
+            me.ok = true;
+        } else |_| {
+            me.ok = false;
+        }
+    }
+
+    // Immediately free decoded Image once all dependent MIPMaps are built (slashes peak RSS!)
+    if (!ent.keep_for_light) {
+        ent.img.deinit(c.allocator);
+        ent.loaded = false;
+    }
+}
+
+fn streamImgMipWorker(c: *const StreamImgMipCtx, start: usize, end: usize) void {
+    for (start..end) |pos| {
+        const rid: usize = if (c.order) |ord| @intCast(ord[pos]) else pos;
+        streamImgMipOne(rid, c);
+    }
+}
+
+fn loadAllAssetsParallel(b: *SceneBuilder, s: *Scene) !void {
+    const alloc = b.allocator;
+
+    // 1 & 2. Stream-load raw images and build compact MIPMaps immediately
+    if (b.raw_imgs.items.len > 0) {
+        const n_raw = b.raw_imgs.items.len;
+        const n_mm = b.mm_cache.items.len;
+        const mm_head = try alloc.alloc(i32, n_raw + 1);
+        defer alloc.free(mm_head);
+        @memset(mm_head, 0);
+
+        const mm_list: []i32 = if (n_mm > 0) try alloc.alloc(i32, n_mm) else &.{};
+        defer if (mm_list.len > 0) alloc.free(mm_list);
+
+        for (b.mm_cache.items) |*me| {
+            if (me.raw_img_id >= 0 and @as(usize, @intCast(me.raw_img_id)) < n_raw) {
+                mm_head[@as(usize, @intCast(me.raw_img_id)) + 1] += 1;
+            }
+        }
+        for (0..n_raw) |idx| mm_head[idx + 1] += mm_head[idx];
+
+        if (n_mm > 0) {
+            const cursor = try alloc.dupe(i32, mm_head[0..n_raw]);
+            defer alloc.free(cursor);
+            for (b.mm_cache.items, 0..) |*me, idx| {
+                if (me.raw_img_id >= 0 and @as(usize, @intCast(me.raw_img_id)) < n_raw) {
+                    const rid: usize = @intCast(me.raw_img_id);
+                    mm_list[@intCast(cursor[rid])] = @intCast(idx);
+                    cursor[rid] += 1;
+                }
+            }
+        }
+
+        var sctx = StreamImgMipCtx{
+            .allocator = alloc,
+            .raw_imgs = b.raw_imgs.items,
+            .mm_cache = b.mm_cache.items,
+            .mm_head = mm_head,
+            .mm_list = mm_list,
+            .order = null,
+            .quiet = b.opts.quiet,
+            .disable_image_textures = b.disable_image_textures,
+        };
+        const nthreads = thread.getNumThreads();
+        if (n_raw == 1 or nthreads <= 1) {
+            for (0..n_raw) |idx| streamImgMipOne(idx, &sctx);
+        } else if (n_raw < nthreads) {
+            // Few images: decode EXRs directly first (full inner parallelism), then rest in parallel
+            var rem = try alloc.alloc(i32, n_raw);
+            defer alloc.free(rem);
+            var n_rem: usize = 0;
+            for (0..n_raw) |idx| {
+                if (b.raw_imgs.items[idx].is_exr) {
+                    streamImgMipOne(idx, &sctx);
+                } else {
+                    rem[n_rem] = @intCast(idx);
+                    n_rem += 1;
+                }
+            }
+            if (n_rem > 0) {
+                sctx.order = rem[0..n_rem];
+                thread.parallelFor(n_rem, 1, &sctx, streamImgMipWorker);
+            }
+        } else {
+            // Many images: schedule EXRs first on bounded pool to prevent tail stragglers
+            const order = try alloc.alloc(i32, n_raw);
+            defer alloc.free(order);
+            var k: usize = 0;
+            for (0..n_raw) |idx| {
+                if (b.raw_imgs.items[idx].is_exr) {
+                    order[k] = @intCast(idx);
+                    k += 1;
+                }
+            }
+            for (0..n_raw) |idx| {
+                if (!b.raw_imgs.items[idx].is_exr) {
+                    order[k] = @intCast(idx);
+                    k += 1;
+                }
+            }
+            sctx.order = order;
+            thread.parallelFor(n_raw, 1, &sctx, streamImgMipWorker);
+        }
+
+        for (b.mm_cache.items) |*me| {
+            if (me.ok) {
+                me.store_mm_id = try s.textures.addMipmap(alloc, me.mm);
+                me.mm = .{};
+            }
+        }
+    }
+
+    // 3. Ptex textures
+    if (b.ptex_cache.items.len > 0) {
+        const PtexCtx = struct {
+            alloc: std.mem.Allocator,
+            entries: []PtexCacheEntry,
+            quiet: bool,
+        };
+        const pctx = PtexCtx{ .alloc = alloc, .entries = b.ptex_cache.items, .quiet = b.opts.quiet };
+        thread.parallelFor(b.ptex_cache.items.len, 1, pctx, struct {
+            fn work(c: PtexCtx, start: usize, end: usize) void {
+                for (start..end) |idx| {
+                    c.entries[idx].ptx = codec.PtexTexture.open(c.alloc, c.entries[idx].path) catch blk: {
+                        if (!c.quiet) {
+                            var buf: [512]u8 = undefined;
+                            const msg = std.fmt.bufPrint(&buf, "warning: failed to open Ptex \"{s}\"\n", .{c.entries[idx].path}) catch break :blk null;
+                            fs.writeStderr(msg);
+                        }
+                        break :blk null;
+                    };
+                }
+            }
+        }.work);
+
+        for (b.ptex_cache.items) |*pe| {
+            if (pe.ptx) |ptx| {
+                pe.store_ptex_id = try s.textures.addPtex(alloc, ptx);
+                pe.ptx = null;
+            }
+        }
+    }
+
+    // 4. NanoVDB grids
+    if (b.nvdb_cache.items.len > 0) {
+        const NvdbCtx = struct {
+            alloc: std.mem.Allocator,
+            entries: []NvdbCacheEntry,
+        };
+        const nctx = NvdbCtx{ .alloc = alloc, .entries = b.nvdb_cache.items };
+        thread.parallelFor(b.nvdb_cache.items.len, 1, nctx, struct {
+            fn work(c: NvdbCtx, start: usize, end: usize) void {
+                for (start..end) |idx| {
+                    const loaded = nanovdb.NanoVdbGrid.load(c.alloc, c.entries[idx].path, c.entries[idx].grid_name) catch continue;
+                    const boxed = c.alloc.create(nanovdb.NanoVdbGrid) catch {
+                        var mut_g = loaded;
+                        mut_g.deinit(c.alloc);
+                        continue;
+                    };
+                    boxed.* = loaded;
+                    c.entries[idx].grid = boxed;
+                }
+            }
+        }.work);
+
+        var n_ok: usize = 0;
+        for (b.nvdb_cache.items) |*ne| {
+            if (ne.grid != null) n_ok += 1;
+        }
+        if (n_ok > 0) {
+            const grids = try alloc.alloc(*nanovdb.NanoVdbGrid, n_ok);
+            var pos: usize = 0;
+            for (b.nvdb_cache.items) |*ne| {
+                if (ne.grid) |g| {
+                    grids[pos] = g;
+                    pos += 1;
+                    ne.transferred = true;
+                }
+            }
+            s.owned_nvdb_grids = grids;
+        }
+    }
+
+    // 5. Measured .bsdf files
+    if (b.bsdf_cache.items.len > 0) {
+        const BsdfCtx = struct {
+            alloc: std.mem.Allocator,
+            entries: []BsdfCacheEntry,
+            quiet: bool,
+        };
+        const bctx = BsdfCtx{ .alloc = alloc, .entries = b.bsdf_cache.items, .quiet = b.opts.quiet };
+        thread.parallelFor(b.bsdf_cache.items.len, 1, bctx, struct {
+            fn work(c: BsdfCtx, start: usize, end: usize) void {
+                for (start..end) |idx| {
+                    c.entries[idx].data = bxdf_mod.MeasuredBxDFData.loadFile(c.alloc, c.entries[idx].path) catch blk: {
+                        if (!c.quiet) {
+                            var buf: [512]u8 = undefined;
+                            const msg = std.fmt.bufPrint(&buf, "warning: failed to load measured BRDF \"{s}\"\n", .{c.entries[idx].path}) catch break :blk null;
+                            fs.writeStderr(msg);
+                        }
+                        break :blk null;
+                    };
+                }
+            }
+        }.work);
+    }
+
+    // 6. PLY meshes
+    if (b.ply_cache.items.len > 0) {
+        const PlyCtx = struct {
+            alloc: std.mem.Allocator,
+            entries: []PlyCacheEntry,
+            quiet: bool,
+        };
+        const plctx = PlyCtx{ .alloc = alloc, .entries = b.ply_cache.items, .quiet = b.opts.quiet };
+        thread.parallelFor(b.ply_cache.items.len, 1, plctx, struct {
+            fn work(c: PlyCtx, start: usize, end: usize) void {
+                for (start..end) |idx| {
+                    if (ply.readFile(c.alloc, c.entries[idx].path)) |tq| {
+                        c.entries[idx].mesh = tq;
+                        c.entries[idx].loaded = true;
+                    } else |_| {
+                        c.entries[idx].loaded = false;
+                        if (!c.quiet) {
+                            var buf: [512]u8 = undefined;
+                            const msg = std.fmt.bufPrint(&buf, "warning: failed to load PLY \"{s}\"\n", .{c.entries[idx].path}) catch continue;
+                            fs.writeStderr(msg);
+                        }
+                    }
+                }
+            }
+        }.work);
+    }
+}
+
+// ============================================================================
+// 6. Phase 2: Spectrum & Texture Extraction Helpers + All 13 Float & 13 Spec Textures
+// ============================================================================
+
+fn extractSpectrum(
+    b: *const SceneBuilder,
+    pl: *const ParamList,
+    name: []const u8,
+    stype: tex.RgbSpecType,
+    cs_in: ?*const RGBColorSpace,
+    loc: FileLoc,
+) !?tex.PbrtSpectrum {
+    const cs = cs_in orelse spec.getColorSpace(.srgb);
+    const lookup = pl.findSpectrum(name);
+    if (lookup == null or lookup.?.kind == .texture) {
+        if (pl.findTyped(name, .float)) |fp| {
+            const flts = fp.floats();
+            if (flts.len >= 1) {
+                fp.used = true;
+                return tex.PbrtSpectrum.constant(flts[0]);
+            }
+        }
+        return null;
+    }
+
+    const lk = lookup.?;
+    const p = lk.param;
+    switch (lk.kind) {
+        .rgb => {
+            const flts = p.floats();
+            const rgb = Vec3.init(flts[0], flts[1], flts[2]);
+            return switch (stype) {
+                .albedo => tex.PbrtSpectrum.rgbAlbedo(rgb, cs.id),
+                .illuminant => tex.PbrtSpectrum.rgbIlluminant(rgb, cs.id),
+                .unbounded => tex.PbrtSpectrum.rgbUnbounded(rgb, cs.id),
+            };
+        },
+        .blackbody => {
+            const flts = p.floats();
+            var sp = tex.PbrtSpectrum.blackbody(flts[0], true);
+            if (flts.len >= 2) sp.scale = flts[1];
+            return sp;
+        },
+        .inline_pairs => {
+            return try tex.PbrtSpectrum.pwl(b.allocator, p.floats(), 1.0, true);
+        },
+        .named => {
+            const sname = p.strings()[0];
+            if (spec_data.findNamedSpectrumId(sname)) |nid| {
+                return tex.PbrtSpectrum.named(nid);
+            }
+            b.warn(loc, "named spectrum \"{s}\" not found", .{sname});
+            return tex.PbrtSpectrum.constant(0.0);
+        },
+        .filename => {
+            const raw = p.strings()[0];
+            const resolved = try resolveAssetPath(b.allocator, b.root_dir, loc, raw);
+            defer b.allocator.free(resolved);
+            if (try parseSpdFile(b.allocator, resolved)) |pairs| {
+                defer b.allocator.free(pairs);
+                return try tex.PbrtSpectrum.pwl(b.allocator, pairs, 1.0, true);
+            }
+            b.warn(loc, "failed to load spectrum file \"{s}\"", .{raw});
+            return tex.PbrtSpectrum.constant(0.0);
+        },
+        else => return null,
+    }
+}
+
+const ExtractedSpecParam = struct {
+    param: media.SpecParam,
+    extra_scale: Float = 1.0,
+};
+
+fn extractSpecParam(
+    b: *const SceneBuilder,
+    pl: *const ParamList,
+    name: []const u8,
+    stype: tex.RgbSpecType,
+    cs_in: ?*const RGBColorSpace,
+    loc: FileLoc,
+) !?ExtractedSpecParam {
+    const cs = cs_in orelse spec.getColorSpace(.srgb);
+    const lookup = pl.findSpectrum(name);
+    if (lookup == null or lookup.?.kind == .texture) {
+        if (pl.findTyped(name, .float)) |fp| {
+            const flts = fp.floats();
+            if (flts.len >= 1) {
+                fp.used = true;
+                return .{ .param = media.SpecParam.constant(flts[0]), .extra_scale = 1.0 };
+            }
+        }
+        return null;
+    }
+
+    const lk = lookup.?;
+    const p = lk.param;
+    switch (lk.kind) {
+        .rgb => {
+            const flts = p.floats();
+            const rgb = Vec3.init(flts[0], flts[1], flts[2]);
+            const sp = switch (stype) {
+                .albedo => media.SpecParam.rgbAlbedo(cs, rgb),
+                .illuminant => media.SpecParam.rgbIlluminant(cs, rgb),
+                .unbounded => media.SpecParam.rgbUnbounded(cs, rgb),
+            };
+            return .{ .param = sp, .extra_scale = 1.0 };
+        },
+        .blackbody => {
+            const flts = p.floats();
+            return .{
+                .param = media.SpecParam.blackbody(flts[0]),
+                .extra_scale = if (flts.len >= 2) flts[1] else 1.0,
+            };
+        },
+        .inline_pairs => {
+            return .{ .param = try media.SpecParam.piecewiseOwned(b.allocator, p.floats()), .extra_scale = 1.0 };
+        },
+        .named => {
+            const sname = p.strings()[0];
+            if (spec_data.findNamedSpectrumId(sname)) |nid| {
+                return .{ .param = media.SpecParam.named(nid), .extra_scale = 1.0 };
+            }
+            b.warn(loc, "named spectrum \"{s}\" not found", .{sname});
+            return .{ .param = media.SpecParam.constant(0.0), .extra_scale = 1.0 };
+        },
+        .filename => {
+            const raw = p.strings()[0];
+            const resolved = try resolveAssetPath(b.allocator, b.root_dir, loc, raw);
+            defer b.allocator.free(resolved);
+            if (try parseSpdFile(b.allocator, resolved)) |pairs| {
+                defer b.allocator.free(pairs);
+                return .{ .param = try media.SpecParam.piecewiseOwned(b.allocator, pairs), .extra_scale = 1.0 };
+            }
+            b.warn(loc, "failed to load spectrum file \"{s}\"", .{raw});
+            return .{ .param = media.SpecParam.constant(0.0), .extra_scale = 1.0 };
+        },
+        else => return null,
+    }
+}
+
+fn getFloatTexParam(
+    b: *const SceneBuilder,
+    ts: *tex.TextureStore,
+    pl: *const ParamList,
+    name: []const u8,
+    def_val: Float,
+    create_default: bool,
+    loc: FileLoc,
+) !i32 {
+    if (pl.getTexture(name)) |tname| {
+        if (tname.len > 0) {
+            if (b.float_tex_map.get(tname)) |tid| return tid;
+            b.warn(loc, "float texture \"{s}\" not found for param \"{s}\"", .{ tname, name });
+            return if (create_default) try ts.addFloatConstant(b.allocator, def_val) else -1;
+        }
+    }
+    if (pl.findTyped(name, .float)) |fp| {
+        const flts = fp.floats();
+        if (flts.len >= 1) {
+            fp.used = true;
+            return try ts.addFloatConstant(b.allocator, flts[0]);
+        }
+    }
+    return if (create_default) try ts.addFloatConstant(b.allocator, def_val) else -1;
+}
+
+fn getSpecTexParam(
+    b: *const SceneBuilder,
+    ts: *tex.TextureStore,
+    pl: *const ParamList,
+    name: []const u8,
+    stype: tex.RgbSpecType,
+    cs: *const RGBColorSpace,
+    def_val: Float,
+    create_default: bool,
+    loc: FileLoc,
+) !i32 {
+    if (pl.getTexture(name)) |tname| {
+        if (tname.len > 0) {
+            if (b.spec_tex_map.get(tname)) |slot| {
+                return b.spec_tex_ids.items[@intCast(slot)].id[@backingInt(stype)];
+            }
+            b.warn(loc, "spectrum texture \"{s}\" not found for param \"{s}\"", .{ tname, name });
+            return if (create_default)
+                try ts.addSpecConstant(b.allocator, tex.PbrtSpectrum.constant(def_val))
+            else
+                -1;
+        }
+    }
+    if (try extractSpectrum(b, pl, name, stype, cs, loc)) |sp_val| {
+        var sp = sp_val;
+        errdefer sp.deinit(b.allocator);
+        return try ts.addSpecConstant(b.allocator, sp);
+    }
+    return if (create_default)
+        try ts.addSpecConstant(b.allocator, tex.PbrtSpectrum.constant(def_val))
+    else
+        -1;
+}
+
+fn buildMap2D(pl: *const ParamList, render_from_tex: *const Transform) tex.TexMapping2D {
+    const mapping = pl.getOneString("mapping", "uv");
+    if (std.mem.eql(u8, mapping, "spherical")) {
+        return tex.TexMapping2D.spherical(render_from_tex.invert());
+    }
+    if (std.mem.eql(u8, mapping, "cylindrical")) {
+        return tex.TexMapping2D.cylindrical(render_from_tex.invert());
+    }
+    if (std.mem.eql(u8, mapping, "planar")) {
+        const tfr = render_from_tex.invert();
+        const v1 = pl.getOneVector3("v1", Vec3.init(1.0, 0.0, 0.0));
+        const v2 = pl.getOneVector3("v2", Vec3.init(0.0, 1.0, 0.0));
+        const du = pl.getOneFloat("udelta", 0.0);
+        const dv = pl.getOneFloat("vdelta", 0.0);
+        const trans = Vec3.init(tfr.m.m[0][3], tfr.m.m[1][3], tfr.m.m[2][3]);
+        const vs = Transform.matApplyNormal(&tfr.m, v1);
+        const vt = Transform.matApplyNormal(&tfr.m, v2);
+        return tex.TexMapping2D.planar(vs, vt, du + Vec3.dot(trans, v1), dv + Vec3.dot(trans, v2));
+    }
+    const su = pl.getOneFloat("uscale", 1.0);
+    const sv = pl.getOneFloat("vscale", 1.0);
+    const du = pl.getOneFloat("udelta", 0.0);
+    const dv = pl.getOneFloat("vdelta", 0.0);
+    return tex.TexMapping2D.uv(su, sv, du, dv);
+}
+
+fn buildMap3D(render_from_tex: *const Transform) tex.TexMapping3D {
+    const id = Transform.identity();
+    if (xfEqual(render_from_tex, &id)) return tex.TexMapping3D.identity();
+    return tex.TexMapping3D.fromTransform(render_from_tex.invert());
+}
+
+fn buildOneFloatTex(b: *const SceneBuilder, ts: *tex.TextureStore, pt: *const PendingTex) !i32 {
+    const alloc = b.allocator;
+    const pl = &pt.params;
+    const tn = pt.texname;
+
+    if (std.mem.eql(u8, tn, "constant")) {
+        return ts.addFloatConstant(alloc, pl.getOneFloat("value", 1.0));
+    }
+    if (std.mem.eql(u8, tn, "scale")) {
+        const has_tex = pl.find("tex") != null;
+        const has_scale = pl.find("scale") != null;
+        const ta = try getFloatTexParam(b, ts, pl, if (has_tex) "tex" else "tex1", 1.0, true, pt.loc);
+        const tb = try getFloatTexParam(b, ts, pl, if (has_scale) "scale" else "tex2", 1.0, true, pt.loc);
+        return ts.addFloatScale(alloc, ta, tb);
+    }
+    if (std.mem.eql(u8, tn, "mix")) {
+        const t1 = try getFloatTexParam(b, ts, pl, "tex1", 0.0, true, pt.loc);
+        const t2 = try getFloatTexParam(b, ts, pl, "tex2", 1.0, true, pt.loc);
+        const amt = try getFloatTexParam(b, ts, pl, "amount", 0.5, true, pt.loc);
+        return ts.addFloatMix(alloc, t1, t2, amt);
+    }
+    if (std.mem.eql(u8, tn, "directionmix")) {
+        const t1 = try getFloatTexParam(b, ts, pl, "tex1", 0.0, true, pt.loc);
+        const t2 = try getFloatTexParam(b, ts, pl, "tex2", 1.0, true, pt.loc);
+        var dir = pl.getOneVector3("dir", Vec3.init(0.0, 1.0, 0.0));
+        dir = pt.render_from_tex.applyVec(dir).norm();
+        return ts.addFloatDirectionMix(alloc, t1, t2, dir);
+    }
+    if (std.mem.eql(u8, tn, "bilerp")) {
+        const m2 = buildMap2D(pl, &pt.render_from_tex);
+        const v00 = pl.getOneFloat("v00", 0.0);
+        const v01 = pl.getOneFloat("v01", 1.0);
+        const v10 = pl.getOneFloat("v10", 0.0);
+        const v11 = pl.getOneFloat("v11", 1.0);
+        return ts.addFloatBilerp(alloc, m2, v00, v01, v10, v11);
+    }
+    if (std.mem.eql(u8, tn, "checkerboard")) {
+        const dim = pl.getOneInt("dimension", 2);
+        const t1 = try getFloatTexParam(b, ts, pl, "tex1", 1.0, true, pt.loc);
+        const t2 = try getFloatTexParam(b, ts, pl, "tex2", 0.0, true, pt.loc);
+        if (dim == 3) {
+            return ts.addFloatCheckerboard3D(alloc, buildMap3D(&pt.render_from_tex), t1, t2);
+        }
+        const aa_s = pl.getOneString("aamode", "closedform");
+        const aa: tex.CheckerAA = if (std.mem.eql(u8, aa_s, "none")) .none else .closed_form;
+        return ts.addFloatCheckerboard2D(alloc, buildMap2D(pl, &pt.render_from_tex), t1, t2, aa);
+    }
+    if (std.mem.eql(u8, tn, "dots")) {
+        const in_t = try getFloatTexParam(b, ts, pl, "inside", 1.0, true, pt.loc);
+        const out_t = try getFloatTexParam(b, ts, pl, "outside", 0.0, true, pt.loc);
+        return ts.addFloatDots(alloc, buildMap2D(pl, &pt.render_from_tex), in_t, out_t);
+    }
+    if (std.mem.eql(u8, tn, "fbm")) {
+        const oct = pl.getOneInt("octaves", 8);
+        const omega = pl.getOneFloat("roughness", 0.5);
+        return ts.addFloatFbm(alloc, buildMap3D(&pt.render_from_tex), oct, omega);
+    }
+    if (std.mem.eql(u8, tn, "wrinkled")) {
+        const oct = pl.getOneInt("octaves", 8);
+        const omega = pl.getOneFloat("roughness", 0.5);
+        return ts.addFloatWrinkled(alloc, buildMap3D(&pt.render_from_tex), oct, omega);
+    }
+    if (std.mem.eql(u8, tn, "windy")) {
+        return ts.addFloatWindy(alloc, buildMap3D(&pt.render_from_tex));
+    }
+    if (std.mem.eql(u8, tn, "marble")) {
+        const oct = pl.getOneInt("octaves", 8);
+        const omega = pl.getOneFloat("roughness", 0.5);
+        const sc = pl.getOneFloat("scale", 1.0);
+        const variation = pl.getOneFloat("variation", 0.2);
+        return ts.addFloatMarble(alloc, buildMap3D(&pt.render_from_tex), oct, omega, sc, variation);
+    }
+    if (std.mem.eql(u8, tn, "imagemap")) {
+        const m2 = buildMap2D(pl, &pt.render_from_tex);
+        const sc = pl.getOneFloat("scale", 1.0);
+        const inv = pl.getOneBool("invert", false);
+        const ch = parseTexChannel(pl.getOneString("channel", ""));
+        const mm_id: i32 = if (pt.mm_cache_id >= 0) b.mm_cache.items[@intCast(pt.mm_cache_id)].store_mm_id else -1;
+        if (mm_id < 0) return ts.addFloatConstant(alloc, 0.0);
+        return ts.addFloatImageMap(alloc, m2, mm_id, ch, sc, inv);
+    }
+    if (std.mem.eql(u8, tn, "ptex")) {
+        const sc = pl.getOneFloat("scale", 1.0);
+        const pid: i32 = if (pt.ptex_cache_id >= 0) b.ptex_cache.items[@intCast(pt.ptex_cache_id)].store_ptex_id else -1;
+        if (pid < 0) return ts.addFloatConstant(alloc, 0.0);
+        return ts.addFloatPtex(alloc, pid, sc);
+    }
+    b.warn(pt.loc, "unknown float texture \"{s}\"", .{tn});
+    return ts.addFloatConstant(alloc, 0.0);
+}
+
+fn buildOneSpecTex(b: *const SceneBuilder, ts: *tex.TextureStore, pt: *const PendingTex, stype: tex.RgbSpecType) !i32 {
+    const alloc = b.allocator;
+    const pl = &pt.params;
+    const tn = pt.texname;
+    const cs = pt.cs;
+
+    if (std.mem.eql(u8, tn, "constant")) {
+        var sp = (try extractSpectrum(b, pl, "value", stype, cs, pt.loc)) orelse tex.PbrtSpectrum.constant(1.0);
+        errdefer sp.deinit(alloc);
+        return ts.addSpecConstant(alloc, sp);
+    }
+    if (std.mem.eql(u8, tn, "scale")) {
+        const has_tex = pl.find("tex") != null;
+        const has_scale = pl.find("scale") != null;
+        const st = try getSpecTexParam(b, ts, pl, if (has_tex) "tex" else "tex1", stype, cs, 1.0, true, pt.loc);
+        const ft = try getFloatTexParam(b, ts, pl, if (has_scale) "scale" else "tex2", 1.0, true, pt.loc);
+        return ts.addSpecScale(alloc, ft, st);
+    }
+    if (std.mem.eql(u8, tn, "mix")) {
+        const t1 = try getSpecTexParam(b, ts, pl, "tex1", stype, cs, 0.0, true, pt.loc);
+        const t2 = try getSpecTexParam(b, ts, pl, "tex2", stype, cs, 1.0, true, pt.loc);
+        const amt = try getFloatTexParam(b, ts, pl, "amount", 0.5, true, pt.loc);
+        return ts.addSpecMix(alloc, t1, t2, amt);
+    }
+    if (std.mem.eql(u8, tn, "directionmix")) {
+        const t1 = try getSpecTexParam(b, ts, pl, "tex1", stype, cs, 0.0, true, pt.loc);
+        const t2 = try getSpecTexParam(b, ts, pl, "tex2", stype, cs, 1.0, true, pt.loc);
+        var dir = pl.getOneVector3("dir", Vec3.init(0.0, 1.0, 0.0));
+        dir = pt.render_from_tex.applyVec(dir).norm();
+        return ts.addSpecDirectionMix(alloc, t1, t2, dir);
+    }
+    if (std.mem.eql(u8, tn, "bilerp")) {
+        const m2 = buildMap2D(pl, &pt.render_from_tex);
+        const t00 = try getSpecTexParam(b, ts, pl, "v00", stype, cs, 0.0, true, pt.loc);
+        const t01 = try getSpecTexParam(b, ts, pl, "v01", stype, cs, 1.0, true, pt.loc);
+        const t10 = try getSpecTexParam(b, ts, pl, "v10", stype, cs, 0.0, true, pt.loc);
+        const t11 = try getSpecTexParam(b, ts, pl, "v11", stype, cs, 1.0, true, pt.loc);
+        return ts.addSpecBilerp(alloc, m2, t00, t01, t10, t11);
+    }
+    if (std.mem.eql(u8, tn, "checkerboard")) {
+        const dim = pl.getOneInt("dimension", 2);
+        const t1 = try getSpecTexParam(b, ts, pl, "tex1", stype, cs, 1.0, true, pt.loc);
+        const t2 = try getSpecTexParam(b, ts, pl, "tex2", stype, cs, 0.0, true, pt.loc);
+        if (dim == 3) {
+            return ts.addSpecCheckerboard3D(alloc, buildMap3D(&pt.render_from_tex), t1, t2);
+        }
+        const aa_s = pl.getOneString("aamode", "closedform");
+        const aa: tex.CheckerAA = if (std.mem.eql(u8, aa_s, "none")) .none else .closed_form;
+        return ts.addSpecCheckerboard2D(alloc, buildMap2D(pl, &pt.render_from_tex), t1, t2, aa);
+    }
+    if (std.mem.eql(u8, tn, "dots")) {
+        const in_t = try getSpecTexParam(b, ts, pl, "inside", stype, cs, 1.0, true, pt.loc);
+        const out_t = try getSpecTexParam(b, ts, pl, "outside", stype, cs, 0.0, true, pt.loc);
+        return ts.addSpecDots(alloc, buildMap2D(pl, &pt.render_from_tex), in_t, out_t);
+    }
+    if (std.mem.eql(u8, tn, "fbm")) {
+        const oct = pl.getOneInt("octaves", 8);
+        const omega = pl.getOneFloat("roughness", 0.5);
+        return ts.addSpecFbm(alloc, buildMap3D(&pt.render_from_tex), oct, omega);
+    }
+    if (std.mem.eql(u8, tn, "wrinkled")) {
+        const oct = pl.getOneInt("octaves", 8);
+        const omega = pl.getOneFloat("roughness", 0.5);
+        return ts.addSpecWrinkled(alloc, buildMap3D(&pt.render_from_tex), oct, omega);
+    }
+    if (std.mem.eql(u8, tn, "windy")) {
+        return ts.addSpecWindy(alloc, buildMap3D(&pt.render_from_tex));
+    }
+    if (std.mem.eql(u8, tn, "marble")) {
+        const oct = pl.getOneInt("octaves", 8);
+        const omega = pl.getOneFloat("roughness", 0.5);
+        const sc = pl.getOneFloat("scale", 1.0);
+        const variation = pl.getOneFloat("variation", 0.2);
+        return ts.addSpecMarble(alloc, buildMap3D(&pt.render_from_tex), oct, omega, sc, variation);
+    }
+    if (std.mem.eql(u8, tn, "imagemap")) {
+        const m2 = buildMap2D(pl, &pt.render_from_tex);
+        const sc = pl.getOneFloat("scale", 1.0);
+        const inv = pl.getOneBool("invert", false);
+        const mm_id: i32 = if (pt.mm_cache_id >= 0) b.mm_cache.items[@intCast(pt.mm_cache_id)].store_mm_id else -1;
+        if (mm_id < 0) return ts.addSpecConstant(alloc, tex.PbrtSpectrum.constant(0.0));
+        return ts.addSpecImageMap(alloc, m2, mm_id, stype, sc, inv);
+    }
+    if (std.mem.eql(u8, tn, "ptex")) {
+        const sc = pl.getOneFloat("scale", 1.0);
+        const pid: i32 = if (pt.ptex_cache_id >= 0) b.ptex_cache.items[@intCast(pt.ptex_cache_id)].store_ptex_id else -1;
+        if (pid < 0) return ts.addSpecConstant(alloc, tex.PbrtSpectrum.constant(0.0));
+        return ts.addSpecPtex(alloc, pid, stype, cs.id, sc);
+    }
+    b.warn(pt.loc, "unknown spectrum texture \"{s}\"", .{tn});
+    return ts.addSpecConstant(alloc, tex.PbrtSpectrum.constant(0.0));
+}
+
+fn buildAllTextures(b: *SceneBuilder, s: *Scene) !void {
+    for (b.texs.items) |*pt| {
+        if (!pt.is_spectrum) {
+            const tid = try buildOneFloatTex(b, &s.textures, pt);
+            try b.float_tex_map.put(b.allocator, pt.name, tid);
+        } else {
+            var ids = NamedSpecTexIds{};
+            ids.id[@backingInt(tex.RgbSpecType.albedo)] = try buildOneSpecTex(b, &s.textures, pt, .albedo);
+            ids.id[@backingInt(tex.RgbSpecType.unbounded)] = try buildOneSpecTex(b, &s.textures, pt, .unbounded);
+            ids.id[@backingInt(tex.RgbSpecType.illuminant)] = try buildOneSpecTex(b, &s.textures, pt, .illuminant);
+            const slot: i32 = @intCast(b.spec_tex_ids.items.len);
+            try b.spec_tex_ids.append(b.allocator, ids);
+            try b.spec_tex_map.put(b.allocator, pt.name, slot);
+        }
+    }
+}
+
+// ============================================================================
+// 7. Phase 2: Build All 13 Materials
+// ============================================================================
+
+fn getEtaSpec(
+    b: *const SceneBuilder,
+    pl: *const ParamList,
+    name: []const u8,
+    cs: *const RGBColorSpace,
+    loc: FileLoc,
+    def_val: Float,
+) !tex.PbrtSpectrum {
+    if (pl.findTyped(name, .float)) |fp| {
+        const flts = fp.floats();
+        if (flts.len >= 1) {
+            fp.used = true;
+            return tex.PbrtSpectrum.constant(flts[0]);
+        }
+    }
+    if (try extractSpectrum(b, pl, name, .unbounded, cs, loc)) |sp| return sp;
+    return tex.PbrtSpectrum.constant(def_val);
+}
+
+const UvRoughTex = struct { u: i32, v: i32 };
+
+fn getUvRoughness(
+    b: *const SceneBuilder,
+    ts: *tex.TextureStore,
+    pl: *const ParamList,
+    uname: []const u8,
+    vname: []const u8,
+    rname: []const u8,
+    loc: FileLoc,
+) !UvRoughTex {
+    var ur = try getFloatTexParam(b, ts, pl, uname, 0.0, false, loc);
+    var vr = try getFloatTexParam(b, ts, pl, vname, 0.0, false, loc);
+    if (ur < 0 or vr < 0) {
+        const r = try getFloatTexParam(b, ts, pl, rname, 0.0, false, loc);
+        if (ur < 0) ur = r;
+        if (vr < 0) vr = r;
+    }
+    return .{ .u = ur, .v = vr };
+}
+
+fn buildAllMaterials(b: *SceneBuilder, s: *Scene) !void {
+    const alloc = b.allocator;
+    b.pending_mat_to_id = try alloc.alloc(i32, b.mats.items.len);
+    @memset(b.pending_mat_to_id, 0);
+
+    const ts = &s.textures;
+    const ms = &s.materials;
+
+    for (b.mats.items, 0..) |*pm, idx| {
+        const pl = &pm.params;
+        const cs = pm.cs;
+
+        const kind = material.materialKindFromName(pm.type_name) orelse blk: {
+            b.warn(pm.loc, "unknown material \"{s}\", defaulting to diffuse", .{pm.type_name});
+            break :blk material.MaterialKind.diffuse;
+        };
+
+        var mat_id: i32 = -1;
+        switch (kind) {
+            .none => {
+                mat_id = try ms.addInterface(alloc);
+            },
+            .diffuse => {
+                const refl = try getSpecTexParam(b, ts, pl, "reflectance", .albedo, cs, 0.5, false, pm.loc);
+                mat_id = try ms.addDiffuse(alloc, refl);
+            },
+            .diffuse_transmission => {
+                const refl = try getSpecTexParam(b, ts, pl, "reflectance", .albedo, cs, 0.25, false, pm.loc);
+                const trans = try getSpecTexParam(b, ts, pl, "transmittance", .albedo, cs, 0.25, false, pm.loc);
+                const scale = pl.getOneFloat("scale", 1.0);
+                mat_id = try ms.addDiffuseTransmission(alloc, refl, trans, scale);
+            },
+            .conductor => {
+                var eta_t = try getSpecTexParam(b, ts, pl, "eta", .unbounded, cs, 0.0, false, pm.loc);
+                var k_t = try getSpecTexParam(b, ts, pl, "k", .unbounded, cs, 0.0, false, pm.loc);
+                const refl_t = try getSpecTexParam(b, ts, pl, "reflectance", .albedo, cs, 0.5, false, pm.loc);
+                if (refl_t >= 0) {
+                    eta_t = -1;
+                    k_t = -1;
+                }
+                const uv_r = try getUvRoughness(b, ts, pl, "uroughness", "vroughness", "roughness", pm.loc);
+                const remap = pl.getOneBool("remaproughness", true);
+                mat_id = try ms.addConductor(alloc, eta_t, k_t, refl_t, uv_r.u, uv_r.v, remap);
+            },
+            .dielectric => {
+                var eta = try getEtaSpec(b, pl, "eta", cs, pm.loc, 1.5);
+                errdefer eta.deinit(alloc);
+                const uv_r = try getUvRoughness(b, ts, pl, "uroughness", "vroughness", "roughness", pm.loc);
+                const remap = pl.getOneBool("remaproughness", true);
+                mat_id = try ms.addDielectric(alloc, eta, uv_r.u, uv_r.v, remap);
+            },
+            .thin_dielectric => {
+                var eta = try getEtaSpec(b, pl, "eta", cs, pm.loc, 1.5);
+                errdefer eta.deinit(alloc);
+                mat_id = try ms.addThinDielectric(alloc, eta);
+            },
+            .coated_diffuse => {
+                const refl = try getSpecTexParam(b, ts, pl, "reflectance", .albedo, cs, 0.5, false, pm.loc);
+                const uv_r = try getUvRoughness(b, ts, pl, "uroughness", "vroughness", "roughness", pm.loc);
+                const remap = pl.getOneBool("remaproughness", true);
+                var eta = try getEtaSpec(b, pl, "eta", cs, pm.loc, 1.5);
+                errdefer eta.deinit(alloc);
+                const thick = try getFloatTexParam(b, ts, pl, "thickness", 0.01, false, pm.loc);
+                const albedo = try getSpecTexParam(b, ts, pl, "albedo", .albedo, cs, 0.0, false, pm.loc);
+                const g = try getFloatTexParam(b, ts, pl, "g", 0.0, false, pm.loc);
+                const mdepth = pl.getOneInt("maxdepth", 10);
+                const nsamp = pl.getOneInt("nsamples", 1);
+                const two = pl.getOneBool("twosided", true);
+                mat_id = try ms.addCoatedDiffuse(alloc, refl, uv_r.u, uv_r.v, remap, eta, thick, albedo, g, mdepth, nsamp, two);
+            },
+            .coated_conductor => {
+                const i_uv = try getUvRoughness(b, ts, pl, "interface.uroughness", "interface.vroughness", "interface.roughness", pm.loc);
+                const c_uv = try getUvRoughness(b, ts, pl, "conductor.uroughness", "conductor.vroughness", "conductor.roughness", pm.loc);
+                var ieta = try getEtaSpec(b, pl, "interface.eta", cs, pm.loc, 1.5);
+                errdefer ieta.deinit(alloc);
+                var ceta = try getSpecTexParam(b, ts, pl, "conductor.eta", .unbounded, cs, 0.0, false, pm.loc);
+                var ck = try getSpecTexParam(b, ts, pl, "conductor.k", .unbounded, cs, 0.0, false, pm.loc);
+                const refl = try getSpecTexParam(b, ts, pl, "reflectance", .albedo, cs, 0.5, false, pm.loc);
+                if (refl >= 0) {
+                    ceta = -1;
+                    ck = -1;
+                }
+                const remap = pl.getOneBool("remaproughness", true);
+                const thick = try getFloatTexParam(b, ts, pl, "thickness", 0.01, false, pm.loc);
+                const albedo = try getSpecTexParam(b, ts, pl, "albedo", .albedo, cs, 0.0, false, pm.loc);
+                const g = try getFloatTexParam(b, ts, pl, "g", 0.0, false, pm.loc);
+                const mdepth = pl.getOneInt("maxdepth", 10);
+                const nsamp = pl.getOneInt("nsamples", 1);
+                const two = pl.getOneBool("twosided", true);
+                mat_id = try ms.addCoatedConductor(
+                    alloc,
+                    i_uv.u,
+                    i_uv.v,
+                    ieta,
+                    c_uv.u,
+                    c_uv.v,
+                    ceta,
+                    ck,
+                    refl,
+                    remap,
+                    thick,
+                    albedo,
+                    g,
+                    mdepth,
+                    nsamp,
+                    two,
+                );
+            },
+            .hair => {
+                const sa = try getSpecTexParam(b, ts, pl, "sigma_a", .unbounded, cs, 0.0, false, pm.loc);
+                var co = try getSpecTexParam(b, ts, pl, "reflectance", .albedo, cs, 0.0, false, pm.loc);
+                if (co < 0) co = try getSpecTexParam(b, ts, pl, "color", .albedo, cs, 0.0, false, pm.loc);
+                var eu = try getFloatTexParam(b, ts, pl, "eumelanin", 0.0, false, pm.loc);
+                var ph = try getFloatTexParam(b, ts, pl, "pheomelanin", 0.0, false, pm.loc);
+                if (sa >= 0) {
+                    co = -1;
+                    eu = -1;
+                    ph = -1;
+                } else if (co >= 0) {
+                    eu = -1;
+                    ph = -1;
+                }
+                const eta = try getFloatTexParam(b, ts, pl, "eta", 1.55, false, pm.loc);
+                const bm = try getFloatTexParam(b, ts, pl, "beta_m", 0.3, false, pm.loc);
+                const bn = try getFloatTexParam(b, ts, pl, "beta_n", 0.3, false, pm.loc);
+                const al = try getFloatTexParam(b, ts, pl, "alpha", 2.0, false, pm.loc);
+                mat_id = try ms.addHair(alloc, sa, co, eu, ph, eta, bm, bn, al);
+            },
+            .measured => {
+                var ptr: ?*const bxdf_mod.MeasuredBxDFData = null;
+                if (pm.bsdf_cache_id >= 0) {
+                    const be = &b.bsdf_cache.items[@intCast(pm.bsdf_cache_id)];
+                    if (be.store_ptr) |p| {
+                        ptr = p;
+                    } else if (be.data) |d| {
+                        const taken = try ms.takeMeasuredData(alloc, d);
+                        be.data = null;
+                        be.store_ptr = taken;
+                        ptr = taken;
+                    }
+                }
+                if (ptr != null) {
+                    mat_id = try ms.addMeasured(alloc, ptr);
+                } else {
+                    mat_id = try ms.addDiffuse(alloc, -1);
+                }
+            },
+            .subsurface => {
+                const scale = pl.getOneFloat("scale", 1.0);
+                const eta = pl.getOneFloat("eta", 1.33);
+                const g = pl.getOneFloat("g", 0.0);
+                const uv_r = try getUvRoughness(b, ts, pl, "uroughness", "vroughness", "roughness", pm.loc);
+                const remap = pl.getOneBool("remaproughness", true);
+
+                const preset = pl.getOneString("name", "");
+                if (preset.len > 0) {
+                    mat_id = try ms.addSubsurfacePreset(alloc, preset, scale, eta, uv_r.u, uv_r.v, remap);
+                } else {
+                    const sa = try getSpecTexParam(b, ts, pl, "sigma_a", .unbounded, cs, 0.0, false, pm.loc);
+                    const ss = try getSpecTexParam(b, ts, pl, "sigma_s", .unbounded, cs, 0.0, false, pm.loc);
+                    if (sa >= 0 and ss >= 0) {
+                        mat_id = try ms.addSubsurfaceSigma(alloc, sa, ss, scale, g, eta, uv_r.u, uv_r.v, remap);
+                    } else {
+                        const refl = try getSpecTexParam(b, ts, pl, "reflectance", .albedo, cs, 0.5, false, pm.loc);
+                        if (refl >= 0) {
+                            const mfp = try getSpecTexParam(b, ts, pl, "mfp", .unbounded, cs, 1.0, false, pm.loc);
+                            mat_id = try ms.addSubsurfaceDiffuse(alloc, refl, mfp, scale, g, eta, uv_r.u, uv_r.v, remap);
+                        } else {
+                            mat_id = try ms.addSubsurfaceSigma(alloc, -1, -1, scale, g, eta, uv_r.u, uv_r.v, remap);
+                        }
+                    }
+                }
+            },
+            .mix => {
+                var id0: i32 = 0;
+                var id1: i32 = 0;
+                if (pl.getStrings("materials")) |mnames| {
+                    if (mnames.len >= 2) {
+                        id0 = b.named_mat_map.get(mnames[0]) orelse blk: {
+                            b.warn(pm.loc, "mix material \"{s}\" not found", .{mnames[0]});
+                            break :blk 0;
+                        };
+                        id1 = b.named_mat_map.get(mnames[1]) orelse blk: {
+                            b.warn(pm.loc, "mix material \"{s}\" not found", .{mnames[1]});
+                            break :blk 0;
+                        };
+                    }
+                }
+                const amt = try getFloatTexParam(b, ts, pl, "amount", 0.5, false, pm.loc);
+                mat_id = try ms.addMix(alloc, id0, id1, amt);
+            },
+        }
+
+        if (mat_id >= 0 and kind != .none and kind != .mix) {
+            const norm_mm: i32 = if (pm.normal_mm_cache_id >= 0)
+                b.mm_cache.items[@intCast(pm.normal_mm_cache_id)].store_mm_id
+            else
+                -1;
+            const bump_id = try getFloatTexParam(b, ts, pl, "bumpmap", 0.0, false, pm.loc);
+            const disp_id = try getFloatTexParam(b, ts, pl, "displacement", 0.0, false, pm.loc);
+            ms.setMaps(mat_id, norm_mm, bump_id, disp_id);
+        }
+
+        b.pending_mat_to_id[idx] = mat_id;
+        if (pm.named_key) |nk| {
+            if (nk.len > 0) {
+                try b.named_mat_map.put(alloc, nk, mat_id);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Phase 2: Build All 4 Participating Media
+// ============================================================================
+
+fn buildAllMedia(b: *SceneBuilder, s: *Scene) !void {
+    const alloc = b.allocator;
+
+    for (b.meds.items) |*pm| {
+        const pl = &pm.params;
+        const cs = pm.cs;
+        const rfm = pm.render_from_med;
+
+        var med_opt: ?media.Medium = null;
+
+        if (std.mem.eql(u8, pm.type_name, "homogeneous")) {
+            var sa = media.SpecParam.constant(1.0);
+            var ss = media.SpecParam.constant(1.0);
+            var has_preset = false;
+            const preset = pl.getOneString("preset", "");
+            if (preset.len > 0) {
+                if (media.getScatteringPreset(preset)) |ps| {
+                    sa = ps.sigma_a;
+                    ss = ps.sigma_s;
+                    has_preset = true;
+                } else {
+                    b.warn(pm.loc, "medium preset \"{s}\" not found", .{preset});
+                }
+            }
+            if (!has_preset) {
+                if (try extractSpecParam(b, pl, "sigma_a", .unbounded, cs, pm.loc)) |ex| sa = ex.param;
+                if (try extractSpecParam(b, pl, "sigma_s", .unbounded, cs, pm.loc)) |ex| ss = ex.param;
+            }
+            var le = media.SpecParam.constant(0.0);
+            var le_scale: Float = 0.0;
+            if (try extractSpecParam(b, pl, "Le", .illuminant, cs, pm.loc)) |ex| {
+                le = ex.param;
+                le_scale = pl.getOneFloat("Lescale", 1.0) * ex.extra_scale;
+                if (le.maxValue() <= 0.0) {
+                    le.deinit(alloc);
+                    le = media.SpecParam.constant(0.0);
+                    le_scale = 0.0;
+                } else {
+                    const phot = le.toPhotometric();
+                    if (phot > 0.0) le_scale /= phot;
+                }
+            }
+            const scale = pl.getOneFloat("scale", 1.0);
+            const g = pl.getOneFloat("g", 0.0);
+            med_opt = media.Medium.initHomogeneous(sa, ss, scale, le, le_scale, g);
+        } else if (std.mem.eql(u8, pm.type_name, "uniformgrid")) {
+            var nx = pl.getOneInt("nx", 1);
+            var ny = pl.getOneInt("ny", 1);
+            var nz = pl.getOneInt("nz", 1);
+            const one = [1]Float{1.0};
+            var dens: []const Float = &one;
+            if (pl.getFloats("density")) |d_arr| {
+                if (@as(i64, @intCast(d_arr.len)) == @as(i64, nx) * ny * nz) {
+                    dens = d_arr;
+                } else {
+                    nx = 1;
+                    ny = 1;
+                    nz = 1;
+                }
+            } else {
+                nx = 1;
+                ny = 1;
+                nz = 1;
+            }
+            const nvox_i64: i64 = @as(i64, nx) * ny * nz;
+            var temp: ?[]const Float = pl.getFloats("temperature");
+            if (temp) |t_arr| {
+                if (@as(i64, @intCast(t_arr.len)) != nvox_i64) temp = null;
+            }
+            const les = pl.getFloats("Lescale");
+
+            var sa = if (try extractSpecParam(b, pl, "sigma_a", .unbounded, cs, pm.loc)) |ex|
+                ex.param
+            else
+                media.SpecParam.constant(1.0);
+            errdefer sa.deinit(alloc);
+            var ss = if (try extractSpecParam(b, pl, "sigma_s", .unbounded, cs, pm.loc)) |ex|
+                ex.param
+            else
+                media.SpecParam.constant(1.0);
+            errdefer ss.deinit(alloc);
+
+            var le = media.SpecParam.constant(0.0);
+            var le_norm: Float = 0.0;
+            if (try extractSpecParam(b, pl, "Le", .illuminant, cs, pm.loc)) |ex| {
+                le = ex.param;
+                le_norm = ex.extra_scale;
+                if (le.maxValue() <= 0.0) {
+                    le.deinit(alloc);
+                    le = media.SpecParam.constant(0.0);
+                    le_norm = 0.0;
+                } else {
+                    const phot = le.toPhotometric();
+                    if (phot > 0.0) le_norm /= phot;
+                }
+            }
+            errdefer le.deinit(alloc);
+
+            const le_scalar: Float = if (les) |l_arr| (if (l_arr.len == 1) l_arr[0] * le_norm else le_norm) else le_norm;
+            const le_grid: ?[]const Float = if (les) |l_arr|
+                (if (@as(i64, @intCast(l_arr.len)) == nvox_i64 and l_arr.len > 1) l_arr else null)
+            else
+                null;
+            const t_off = pl.getOneFloat("temperatureoffset", pl.getOneFloat("temperaturecutoff", 0.0));
+            const t_scale = pl.getOneFloat("temperaturescale", 1.0);
+            const p0 = pl.getOnePoint3("p0", Vec3.zero());
+            const p1 = pl.getOnePoint3("p1", Vec3.init(1.0, 1.0, 1.0));
+            const scale = pl.getOneFloat("scale", 1.0);
+            const g = pl.getOneFloat("g", 0.0);
+
+            med_opt = try media.Medium.initUniformGrid(alloc, .{
+                .render_from_medium = rfm,
+                .bounds = Bounds3.init(p0, p1),
+                .sigma_a = sa,
+                .sigma_s = ss,
+                .sigma_scale = scale,
+                .g = g,
+                .nx = nx,
+                .ny = ny,
+                .nz = nz,
+                .density = dens,
+                .temperature = temp,
+                .temperature_offset = t_off,
+                .temperature_scale = t_scale,
+                .Le = le,
+                .le_scale_grid = le_grid,
+                .le_nx = if (le_grid != null) nx else 0,
+                .le_ny = if (le_grid != null) ny else 0,
+                .le_nz = if (le_grid != null) nz else 0,
+                .le_scale = le_scalar,
+                .maj_res = 0,
+            });
+        } else if (std.mem.eql(u8, pm.type_name, "nanovdb")) {
+            const dg: ?*const nanovdb.NanoVdbGrid = if (pm.nvdb_dens_id >= 0)
+                b.nvdb_cache.items[@intCast(pm.nvdb_dens_id)].grid
+            else
+                null;
+            const tg: ?*const nanovdb.NanoVdbGrid = if (pm.nvdb_temp_id >= 0)
+                b.nvdb_cache.items[@intCast(pm.nvdb_temp_id)].grid
+            else
+                null;
+            var sa = if (try extractSpecParam(b, pl, "sigma_a", .unbounded, cs, pm.loc)) |ex|
+                ex.param
+            else
+                media.SpecParam.constant(1.0);
+            var ss = if (try extractSpecParam(b, pl, "sigma_s", .unbounded, cs, pm.loc)) |ex|
+                ex.param
+            else
+                media.SpecParam.constant(1.0);
+            const scale = pl.getOneFloat("scale", 1.0);
+            const g = pl.getOneFloat("g", 0.0);
+            const le_sc = pl.getOneFloat("Lescale", 1.0);
+            const t_off = pl.getOneFloat("temperatureoffset", pl.getOneFloat("temperaturecutoff", 0.0));
+            const t_scale = pl.getOneFloat("temperaturescale", 1.0);
+
+            if (dg) |dens_grid| {
+                // Scene owns NanoVdbGrid* handles in s.owned_nvdb_grids -> borrow pointer
+                errdefer {
+                    sa.deinit(alloc);
+                    ss.deinit(alloc);
+                }
+                med_opt = try media.Medium.initNanoVdb(alloc, dens_grid, tg, .{
+                    .render_from_medium = rfm,
+                    .sigma_a = sa,
+                    .sigma_s = ss,
+                    .sigma_scale = scale,
+                    .g = g,
+                    .le_scale = le_sc,
+                    .temperature_offset = t_off,
+                    .temperature_scale = t_scale,
+                });
+            } else {
+                sa.deinit(alloc);
+                ss.deinit(alloc);
+                b.warn(pm.loc, "nanovdb medium \"{s}\": failed to load density grid", .{pm.name});
+            }
+        } else if (std.mem.eql(u8, pm.type_name, "rgbgrid")) {
+            const nx = pl.getOneInt("nx", 1);
+            const ny = pl.getOneInt("ny", 1);
+            const nz = pl.getOneInt("nz", 1);
+            const nv: i64 = @as(i64, nx) * ny * nz;
+
+            const pa = pl.findTyped("sigma_a", .rgb);
+            const ps = pl.findTyped("sigma_s", .rgb);
+            const ple = pl.findTyped("Le", .rgb);
+
+            const sa_rgb: ?[]const Vec3 = if (pa) |p| blk: {
+                const flts = p.floats();
+                if (@as(i64, @intCast(flts.len / 3)) == nv and flts.len >= 3) {
+                    p.used = true;
+                    const ptr: [*]const Vec3 = @ptrCast(flts.ptr);
+                    break :blk ptr[0..@intCast(nv)];
+                }
+                break :blk null;
+            } else null;
+            const ss_rgb: ?[]const Vec3 = if (ps) |p| blk: {
+                const flts = p.floats();
+                if (@as(i64, @intCast(flts.len / 3)) == nv and flts.len >= 3) {
+                    p.used = true;
+                    const ptr: [*]const Vec3 = @ptrCast(flts.ptr);
+                    break :blk ptr[0..@intCast(nv)];
+                }
+                break :blk null;
+            } else null;
+            const le_rgb: ?[]const Vec3 = if (ple) |p| blk: {
+                const flts = p.floats();
+                if (@as(i64, @intCast(flts.len / 3)) == nv and flts.len >= 3) {
+                    p.used = true;
+                    const ptr: [*]const Vec3 = @ptrCast(flts.ptr);
+                    break :blk ptr[0..@intCast(nv)];
+                }
+                break :blk null;
+            } else null;
+
+            if (sa_rgb != null or ss_rgb != null) {
+                const p0 = pl.getOnePoint3("p0", Vec3.zero());
+                const p1 = pl.getOnePoint3("p1", Vec3.init(1.0, 1.0, 1.0));
+                const scale = pl.getOneFloat("scale", 1.0);
+                const le_sc = pl.getOneFloat("Lescale", 1.0);
+                const g = pl.getOneFloat("g", 0.0);
+                med_opt = try media.Medium.initRgbGrid(alloc, .{
+                    .render_from_medium = rfm,
+                    .bounds = Bounds3.init(p0, p1),
+                    .cs = cs,
+                    .nx = nx,
+                    .ny = ny,
+                    .nz = nz,
+                    .sigma_a_rgb = sa_rgb,
+                    .sigma_s_rgb = ss_rgb,
+                    .sigma_scale = scale,
+                    .le_rgb = le_rgb,
+                    .le_scale = le_sc,
+                    .g = g,
+                    .maj_res = 0,
+                });
+            }
+        } else {
+            b.warn(pm.loc, "unknown medium type \"{s}\"", .{pm.type_name});
+        }
+
+        if (med_opt) |med_val| {
+            var med = med_val;
+            const mid = s.media.add(alloc, med) catch |err| {
+                med.deinit(alloc);
+                return err;
+            };
+            try b.named_med_map.put(alloc, pm.name, mid);
+        }
+    }
+}
+
+// ============================================================================
+// 9. Phase 2: Filter, Film, Sampler, Integrator Config & Camera
+// ============================================================================
+
+fn buildFilter(b: *const SceneBuilder) !fc.Filter {
+    const alloc = b.allocator;
+    const name = if (b.filter_name.len > 0) b.filter_name else "gaussian";
+    const pl = &b.filter_params;
+
+    if (std.mem.eql(u8, name, "box")) {
+        const xr = pl.getOneFloat("xradius", 0.5);
+        const yr = pl.getOneFloat("yradius", 0.5);
+        return fc.Filter.initBox(Vec2.init(xr, yr));
+    }
+    if (std.mem.eql(u8, name, "triangle")) {
+        const xr = pl.getOneFloat("xradius", 2.0);
+        const yr = pl.getOneFloat("yradius", 2.0);
+        return fc.Filter.initTriangle(Vec2.init(xr, yr));
+    }
+    if (std.mem.eql(u8, name, "mitchell")) {
+        const xr = pl.getOneFloat("xradius", 2.0);
+        const yr = pl.getOneFloat("yradius", 2.0);
+        const b_val = pl.getOneFloat("B", 1.0 / 3.0);
+        const c_val = pl.getOneFloat("C", 1.0 / 3.0);
+        return fc.Filter.initMitchell(alloc, Vec2.init(xr, yr), b_val, c_val);
+    }
+    if (std.mem.eql(u8, name, "sinc") or std.mem.eql(u8, name, "lanczos")) {
+        const xr = pl.getOneFloat("xradius", 4.0);
+        const yr = pl.getOneFloat("yradius", 4.0);
+        const tau = pl.getOneFloat("tau", 3.0);
+        return fc.Filter.initLanczos(alloc, Vec2.init(xr, yr), tau);
+    }
+    const xr = pl.getOneFloat("xradius", 1.5);
+    const yr = pl.getOneFloat("yradius", 1.5);
+    const sigma = pl.getOneFloat("sigma", 0.5);
+    return fc.Filter.initGaussian(alloc, Vec2.init(xr, yr), sigma);
+}
+
+fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
+    const alloc = b.allocator;
+    var filt = try buildFilter(b);
+    defer filt.deinit(alloc);
+
+    const fname = if (b.film_name.len > 0) b.film_name else "rgb";
+    const fpl = &b.film_params;
+    const fcs = b.film_cs;
+
+    var xres = fpl.getOneInt("xresolution", 1280);
+    var yres = fpl.getOneInt("yresolution", 720);
+    if (xres < 1) xres = 1;
+    if (yres < 1) yres = 1;
+    if (b.opts.quick) {
+        xres = @max(1, @divTrunc(xres, 4));
+        yres = @max(1, @divTrunc(yres, 4));
+    }
+
+    var fcfg = fc.FilmConfig.default(xres, yres);
+    if (std.mem.eql(u8, fname, "gbuffer")) {
+        fcfg.kind = .gbuffer;
+    } else if (std.mem.eql(u8, fname, "spectral")) {
+        fcfg.kind = .spectral;
+    } else {
+        fcfg.kind = .rgb;
+    }
+
+    // Pixel bounds / crop window precedence matching pbrt-v4
+    const full_b = Bounds2i{ .pmin = Point2i.init(0, 0), .pmax = Point2i.init(xres, yres) };
+    var pb = full_b;
+
+    const pb_arr = fpl.getInts("pixelbounds");
+    if (b.opts.pixel_bounds) |opt_pb| {
+        pb = Bounds2i.intersect(opt_pb, full_b);
+    } else if (pb_arr) |arr| {
+        if (arr.len == 4) {
+            pb = Bounds2i.intersect(
+                Bounds2i.init(Point2i.init(arr[0], arr[2]), Point2i.init(arr[1], arr[3])),
+                full_b,
+            );
+        }
+    }
+
+    const cr_arr = fpl.getFloats("cropwindow");
+    if (b.opts.crop_window) |cr| {
+        const x0 = types.fclamp(types.fmin(cr.pmin.x, cr.pmax.x), 0.0, 1.0);
+        const x1 = types.fclamp(types.fmax(cr.pmin.x, cr.pmax.x), 0.0, 1.0);
+        const y0 = types.fclamp(types.fmin(cr.pmin.y, cr.pmax.y), 0.0, 1.0);
+        const y1 = types.fclamp(types.fmax(cr.pmin.y, cr.pmax.y), 0.0, 1.0);
+        const xf: Float = @floatFromInt(xres);
+        const yf: Float = @floatFromInt(yres);
+        pb = .{
+            .pmin = Point2i.init(@intFromFloat(m.cfCeil(xf * x0)), @intFromFloat(m.cfCeil(yf * y0))),
+            .pmax = Point2i.init(@intFromFloat(m.cfCeil(xf * x1)), @intFromFloat(m.cfCeil(yf * y1))),
+        };
+    } else if (b.opts.pixel_bounds == null and cr_arr != null and cr_arr.?.len == 4) {
+        const arr = cr_arr.?;
+        const x0 = types.fclamp(types.fmin(arr[0], arr[1]), 0.0, 1.0);
+        const x1 = types.fclamp(types.fmax(arr[0], arr[1]), 0.0, 1.0);
+        const y0 = types.fclamp(types.fmin(arr[2], arr[3]), 0.0, 1.0);
+        const y1 = types.fclamp(types.fmax(arr[2], arr[3]), 0.0, 1.0);
+        const xf: Float = @floatFromInt(xres);
+        const yf: Float = @floatFromInt(yres);
+        pb = .{
+            .pmin = Point2i.init(@intFromFloat(m.cfCeil(xf * x0)), @intFromFloat(m.cfCeil(yf * y0))),
+            .pmax = Point2i.init(@intFromFloat(m.cfCeil(xf * x1)), @intFromFloat(m.cfCeil(yf * y1))),
+        };
+    }
+    pb = Bounds2i.intersect(pb, full_b);
+    if (pb.area() <= 0) pb = full_b;
+    fcfg.pixel_bounds = pb;
+
+    const shutter_open = b.camera_params.getOneFloat("shutteropen", 0.0);
+    const shutter_close = b.camera_params.getOneFloat("shutterclose", 1.0);
+    var exp_time = shutter_close - shutter_open;
+    if (!(exp_time > 0.0)) exp_time = 1.0;
+
+    fcfg.diagonal_mm = fpl.getOneFloat("diagonal", 35.0);
+    fcfg.sensor_name = fpl.getOneString("sensor", "cie1931");
+    fcfg.colorspace_id = fcs.id;
+    fcfg.whitebalance = fpl.getOneFloat("whitebalance", 0.0);
+    fcfg.iso = fpl.getOneFloat("iso", 100.0);
+    fcfg.exposure_time = exp_time;
+    fcfg.scale = fpl.getOneFloat("scale", 1.0);
+    fcfg.max_component_value = fpl.getOneFloat("maxcomponentvalue", types.inf);
+    fcfg.write_fp16 = fpl.getOneBool("savefp16", true);
+
+    if (fcfg.kind == .gbuffer) {
+        const csys = fpl.getOneString("coordinatesystem", "camera");
+        if (std.mem.eql(u8, csys, "world")) {
+            fcfg.output_from_render = AnimatedTransform.static(b.world_from_render);
+            fcfg.apply_inverse = false;
+        } else {
+            const rfc0 = Transform.compose(b.render_from_world, b.cam_world_from_cam[0]);
+            const rfc1 = Transform.compose(b.render_from_world, b.cam_world_from_cam[1]);
+            fcfg.output_from_render = AnimatedTransform.make(rfc0, b.cam_t0, rfc1, b.cam_t1);
+            fcfg.apply_inverse = true;
+        }
+    } else if (fcfg.kind == .spectral) {
+        fcfg.lambda_min = fpl.getOneFloat("lambdamin", spec.lambda_min);
+        fcfg.lambda_max = fpl.getOneFloat("lambdamax", spec.lambda_max);
+        fcfg.n_buckets = fpl.getOneInt("nbuckets", 16);
+    }
+
+    const scene_out = fpl.getOneString("filename", "pbrt.exr");
+    const eff_out: []const u8 = if (b.opts.outfile_override) |ovr|
+        (if (ovr.len > 0) ovr else if (scene_out.len > 0) scene_out else "pbrt.exr")
+    else if (scene_out.len > 0)
+        scene_out
+    else
+        "pbrt.exr";
+    s.out_filename = try alloc.dupe(u8, eff_out);
+    s.color_space = fcs;
+
+    const film_ptr = try alloc.create(fc.Film);
+    errdefer alloc.destroy(film_ptr);
+    film_ptr.* = try fc.Film.init(alloc, &fcfg, &filt);
+    s.film = film_ptr;
+    s.has_film = true;
+
+    // Sampler
+    const sname = if (b.sampler_name.len > 0) b.sampler_name else "zsobol";
+    const spl = &b.sampler_params;
+    const independent = std.mem.eql(u8, sname, "independent") or std.mem.eql(u8, sname, "random");
+    var spp = spl.getOneInt("pixelsamples", if (independent) 4 else 16);
+    if (b.opts.spp_override > 0) spp = b.opts.spp_override;
+    if (b.opts.quick) spp = 1;
+    if (spp < 1) spp = 1;
+
+    const rand_s = spl.getOneString(
+        "randomization",
+        if (std.mem.eql(u8, sname, "halton")) "permutedigits" else "fastowen",
+    );
+    const rstrat: sampling.RandomizeStrategy = if (std.mem.eql(u8, rand_s, "none"))
+        .none
+    else if (std.mem.eql(u8, rand_s, "permutedigits"))
+        .permute_digits
+    else if (std.mem.eql(u8, rand_s, "owen"))
+        .owen
+    else
+        .fast_owen;
+
+    s.materials.render_seed = @bitCast(b.seed);
+    const samp_seed = spl.getOneInt("seed", b.seed);
+    if (std.mem.eql(u8, sname, "stratified")) {
+        var xs = spl.getOneInt("xsamples", 4);
+        var ys = spl.getOneInt("ysamples", 4);
+        const jit = spl.getOneBool("jitter", true);
+        if (b.opts.spp_override > 0) {
+            const n = b.opts.spp_override;
+            var d: i32 = @intFromFloat(m.cfSqrt(@as(Float, @floatFromInt(n))));
+            while (d > 1 and @rem(n, d) != 0) d -= 1;
+            xs = @divTrunc(n, d);
+            ys = d;
+        }
+        if (b.opts.quick) {
+            xs = 1;
+            ys = 1;
+        }
+        s.sampler = Sampler.initStratified(xs, ys, jit, samp_seed);
+    } else {
+        const sk: sampling.SamplerKind = if (std.mem.eql(u8, sname, "halton"))
+            .halton
+        else if (std.mem.eql(u8, sname, "sobol"))
+            .sobol
+        else if (std.mem.eql(u8, sname, "paddedsobol"))
+            .padded_sobol
+        else if (std.mem.eql(u8, sname, "pmj02bn"))
+            .pmj02bn
+        else if (independent)
+            .independent
+        else
+            .zsobol;
+        s.sampler = try Sampler.init(alloc, sk, spp, Point2i.init(xres, yres), rstrat, samp_seed);
+    }
+
+    // Integrator configuration (with CLI overrides!)
+    const iname: []const u8 = if (b.opts.integrator_override) |ovr|
+        (if (ovr.len > 0) ovr else if (b.integrator_name.len > 0) b.integrator_name else "volpath")
+    else if (b.integrator_name.len > 0)
+        b.integrator_name
+    else
+        "volpath";
+    const ipl = &b.integrator_params;
+
+    const reg = ipl.getOneBool("regularize", false);
+    var ic = IntegratorConfig{
+        .kind = IntegratorKind.fromName(iname) orelse .volpath,
+        .max_depth = ipl.getOneInt("maxdepth", 5),
+        .regularize = reg,
+        .light_sampler_kind = .bvh,
+        .light_sampler_name = "bvh",
+        .ao_cos_sample = ipl.getOneBool("cossample", true),
+        .ao_max_dist = ipl.getOneFloat("maxdistance", types.inf),
+        .mlt_chains = ipl.getOneInt("chains", 1000),
+        .mlt_mutations_per_pixel = ipl.getOneInt("mutationsperpixel", 100),
+        .mlt_bootstrap = ipl.getOneInt("bootstrapsamples", 100000),
+        .mlt_sigma = ipl.getOneFloat("sigma", 0.01),
+        .mlt_large_step_prob = ipl.getOneFloat("largestepprobability", 0.3),
+        .sppm_photons_per_iter = ipl.getOneInt("photonsperiteration", -1),
+        .sppm_radius = ipl.getOneFloat("radius", 1.0),
+        .sppm_write_freq = ipl.getOneInt("writefrequency", 1 << 30),
+        .bdpt_visualizestrategies = ipl.getOneBool("visualizestrategies", false),
+        .bdpt_visualizeweights = ipl.getOneBool("visualizeweights", false),
+        .bdpt_regularize = reg,
+        .seed = ipl.getOneInt("seed", b.seed),
+        .sample_lights = ipl.getOneBool("samplelights", true),
+        .sample_bsdf = ipl.getOneBool("samplebsdf", true),
+    };
+
+    const ls_s = ipl.getOneString("lightsampler", "bvh");
+    if (std.mem.eql(u8, ls_s, "uniform")) {
+        ic.light_sampler_kind = .uniform;
+        ic.light_sampler_name = "uniform";
+    } else if (std.mem.eql(u8, ls_s, "power")) {
+        ic.light_sampler_kind = .power;
+        ic.light_sampler_name = "power";
+    } else if (std.mem.eql(u8, ls_s, "exhaustive")) {
+        ic.light_sampler_kind = .exhaustive;
+        ic.light_sampler_name = "exhaustive";
+    } else {
+        ic.light_sampler_kind = .bvh;
+        ic.light_sampler_name = "bvh";
+    }
+
+    if (b.opts.max_depth_override >= 0) ic.max_depth = b.opts.max_depth_override;
+    if (b.opts.spp_override > 0) ic.mlt_mutations_per_pixel = b.opts.spp_override;
+    if (b.opts.quick) {
+        ic.mlt_mutations_per_pixel = @max(1, @divTrunc(ic.mlt_mutations_per_pixel, 16));
+        ic.mlt_bootstrap = @max(1, @divTrunc(ic.mlt_bootstrap, 16));
+    }
+    if ((ic.bdpt_visualizestrategies or ic.bdpt_visualizeweights) and ic.max_depth > 5) {
+        ic.max_depth = 5;
+    }
+
+    s.integrator = ic;
+}
+
+fn buildCamera(b: *const SceneBuilder, s: *Scene) !void {
+    const cname = if (b.camera_name.len > 0) b.camera_name else "perspective";
+    const cpl = &b.camera_params;
+
+    const rfc0 = Transform.compose(b.render_from_world, b.cam_world_from_cam[0]);
+    const rfc1 = Transform.compose(b.render_from_world, b.cam_world_from_cam[1]);
+    const rfc = AnimatedTransform.make(rfc0, b.cam_t0, rfc1, b.cam_t1);
+
+    var sopen = cpl.getOneFloat("shutteropen", 0.0);
+    var sclose = cpl.getOneFloat("shutterclose", 1.0);
+    if (sclose < sopen) {
+        const tmp = sopen;
+        sopen = sclose;
+        sclose = tmp;
+    }
+
+    const cam_med: i32 = if (b.cam_medium_name) |mname|
+        (if (mname.len > 0) (b.named_med_map.get(mname) orelse -1) else -1)
+    else
+        -1;
+
+    const full_res = s.film.full_resolution;
+    const default_aspect: Float = @as(Float, @floatFromInt(full_res.x)) / @as(Float, @floatFromInt(full_res.y));
+    const aspect = cpl.getOneFloat("frameaspectratio", default_aspect);
+    var screen = fc.defaultScreenWindow(full_res, aspect);
+    if (cpl.getFloats("screenwindow")) |sw| {
+        if (sw.len == 4) {
+            screen = .{ .pmin = Vec2.init(sw[0], sw[2]), .pmax = Vec2.init(sw[1], sw[3]) };
+        }
+    }
+
+    const lens_r = cpl.getOneFloat("lensradius", 0.0);
+    const focal = cpl.getOneFloat("focaldistance", 1e6);
+
+    if (std.mem.eql(u8, cname, "orthographic")) {
+        s.camera = fc.Camera.initOrthographic(&rfc, s.film, sopen, sclose, cam_med, screen, lens_r, focal);
+        return;
+    }
+    if (std.mem.eql(u8, cname, "spherical")) {
+        const ms = cpl.getOneString("mapping", "equalarea");
+        const sm: fc.SphericalMapping = if (std.mem.eql(u8, ms, "equirectangular")) .equirectangular else .equal_area;
+        s.camera = fc.Camera.initSpherical(&rfc, s.film, sopen, sclose, cam_med, sm);
+        return;
+    }
+    if (std.mem.eql(u8, cname, "realistic")) {
+        const lfile = cpl.getOneString("lensfile", "");
+        const ap_diam = cpl.getOneFloat("aperturediameter", 1.0);
+        const foc_dist = cpl.getOneFloat("focusdistance", 10.0);
+        if (lfile.len > 0) {
+            const resolved = try resolveAssetPath(b.allocator, b.root_dir, b.cam_loc, lfile);
+            defer b.allocator.free(resolved);
+            if (fc.Camera.initRealisticFromFile(b.allocator, &rfc, s.film, sopen, sclose, cam_med, resolved, foc_dist, ap_diam)) |cam| {
+                s.camera = cam;
+                return;
+            } else |_| {}
+        }
+        b.warn(b.cam_loc, "failed to init realistic camera \"{s}\", falling back to perspective", .{lfile});
+    }
+
+    const fov = cpl.getOneFloat("fov", 90.0);
+    s.camera = fc.Camera.initPerspective(&rfc, s.film, sopen, sclose, cam_med, fov, screen, lens_r, focal);
+}
+
+// ============================================================================
+// 10. Phase 2: Light Images, Area Lights & Non-Area Lights (All 9 Light Types)
+// ============================================================================
+
+fn transferLightImagesToScene(b: *SceneBuilder, s: *Scene) !void {
+    var n_keep: usize = 0;
+    for (b.raw_imgs.items) |*ent| {
+        if (ent.keep_for_light and ent.loaded) n_keep += 1;
+    }
+    if (n_keep == 0) return;
+
+    const arr = try b.allocator.alloc(codec.Image, n_keep);
+    var pos: usize = 0;
+    for (b.raw_imgs.items) |*ent| {
+        if (ent.keep_for_light and ent.loaded) {
+            arr[pos] = ent.img;
+            ent.scene_img_idx = @intCast(pos);
+            ent.img = .{};
+            ent.loaded = false;
+            pos += 1;
+        }
+    }
+    s.owned_light_images = arr;
+}
+
+fn getSceneLightImage(b: *const SceneBuilder, s: *const Scene, raw_id: i32) ?*const codec.Image {
+    if (raw_id < 0 or @as(usize, @intCast(raw_id)) >= b.raw_imgs.items.len) return null;
+    const sid = b.raw_imgs.items[@intCast(raw_id)].scene_img_idx;
+    if (sid < 0 or @as(usize, @intCast(sid)) >= s.owned_light_images.len) return null;
+    return &s.owned_light_images[@intCast(sid)];
+}
+
+fn computeAreaLightScale(
+    pal: *const PendingAreaLight,
+    img_opt: ?*const codec.Image,
+    img_cs: *const RGBColorSpace,
+    L_spec: *const media.SpecParam,
+    extra_scale: Float,
+    two_sided: bool,
+    area: Float,
+) Float {
+    const pl = &pal.params;
+    var scale = pl.getOneFloat("scale", 1.0) * extra_scale;
+
+    const phot_spec = if (img_opt != null) media.SpecParam.named(img_cs.illuminant_id) else L_spec.*;
+    const phot = phot_spec.toPhotometric();
+    if (phot > 0.0) scale /= phot;
+
+    const phi_v = pl.getOneFloat("power", -1.0);
+    if (phi_v > 0.0 and area > 0.0) {
+        var k_e: Float = 1.0;
+        if (img_opt) |img| {
+            if (img.width > 0 and img.height > 0) {
+                if (img.pixels_f32) |pix| {
+                    const lum = csLuminanceVec(img_cs);
+                    var sum: f64 = 0.0;
+                    const nc: usize = @intCast(img.n_channels);
+                    const npix: usize = @as(usize, @intCast(img.width)) * @as(usize, @intCast(img.height));
+                    for (0..npix) |p_idx| {
+                        const px = pix[p_idx * nc ..];
+                        if (nc >= 3) {
+                            sum += @as(f64, px[0]) * @as(f64, @floatCast(lum.x)) +
+                                @as(f64, px[1]) * @as(f64, @floatCast(lum.y)) +
+                                @as(f64, px[2]) * @as(f64, @floatCast(lum.z));
+                        } else {
+                            sum += @as(f64, px[0]);
+                        }
+                    }
+                    k_e = @floatCast(sum / @as(f64, @floatFromInt(npix)));
+                }
+            }
+        }
+        k_e *= (if (two_sided) @as(Float, 2.0) else @as(Float, 1.0)) * area * types.pi;
+        if (k_e > 0.0) scale *= phi_v / k_e;
+    }
+    return scale;
+}
+
+fn emitDiffuseAreaLight(
+    b: *const SceneBuilder,
+    s: *const Scene,
+    lv: *std.ArrayList(lights.Light),
+    pal: *const PendingAreaLight,
+    render_from_light: Transform,
+    lshape_in: lights.LightShape,
+    alpha_tex_id: i32,
+    alpha_const_zero: bool,
+    outside_med: i32,
+) !i32 {
+    const alloc = b.allocator;
+    var lshape = lshape_in;
+    if (!(lshape.area > 0.0)) {
+        lshape.deinit(alloc);
+        return -1;
+    }
+    errdefer lshape.deinit(alloc);
+
+    const pl = &pal.params;
+    const cs = pal.cs;
+    const two_sided = pl.getOneBool("twosided", false);
+
+    const img = getSceneLightImage(b, s, pal.raw_img_id);
+    const img_cs = if (img) |im| spec.getColorSpace(imgColorSpaceToSpecId(im.colorspace)) else cs;
+
+    var L_spec = media.SpecParam.constant(1.0);
+    var extra_scale: Float = 1.0;
+    if (img == null) {
+        if (try extractSpecParam(b, pl, "L", .illuminant, cs, pal.loc)) |ex| {
+            L_spec = ex.param;
+            extra_scale = ex.extra_scale;
+        } else {
+            L_spec = media.SpecParam.named(cs.illuminant_id);
+        }
+    }
+    errdefer L_spec.deinit(alloc);
+
+    const scale = computeAreaLightScale(pal, img, img_cs, &L_spec, extra_scale, two_sided, lshape.area);
+
+    var light = try lights.Light.initDiffuseArea(
+        alloc,
+        render_from_light,
+        lshape,
+        L_spec,
+        img,
+        false,
+        img_cs,
+        scale,
+        two_sided,
+        alpha_tex_id,
+        alpha_const_zero,
+        outside_med,
+    );
+    // Ownership of lshape and L_spec has moved into `light`
+    const lid: i32 = @intCast(lv.items.len);
+    lv.append(alloc, light) catch |err| {
+        light.deinit(alloc);
+        return err;
+    };
+    return lid;
+}
+
+fn buildNonAreaLights(b: *const SceneBuilder, s: *const Scene, lv: *std.ArrayList(lights.Light)) !void {
+    const alloc = b.allocator;
+    for (b.lights.items) |*pl_ent| {
+        const pl = &pl_ent.params;
+        const cs = pl_ent.cs;
+        const med_id: i32 = if (pl_ent.outside_med) |mname|
+            (if (mname.len > 0) (b.named_med_map.get(mname) orelse -1) else -1)
+        else
+            -1;
+
+        if (std.mem.eql(u8, pl_ent.name, "point")) {
+            var I_spec = media.SpecParam.named(cs.illuminant_id);
+            var extra: Float = 1.0;
+            if (try extractSpecParam(b, pl, "I", .illuminant, cs, pl_ent.loc)) |ex| {
+                I_spec = ex.param;
+                extra = ex.extra_scale;
+            }
+            var sc = pl.getOneFloat("scale", 1.0) * extra;
+            const phot = I_spec.toPhotometric();
+            if (phot > 0.0) sc /= phot;
+            const phi_v = pl.getOneFloat("power", -1.0);
+            if (phi_v > 0.0) sc *= phi_v / (4.0 * types.pi);
+            const from = pl.getOnePoint3("from", Vec3.zero());
+            const rfl = Transform.compose(pl_ent.render_from_light, Transform.translate(from));
+            var l = lights.Light.initPoint(rfl, I_spec, sc, med_id);
+            lv.append(alloc, l) catch |err| {
+                l.deinit(alloc);
+                return err;
+            };
+        } else if (std.mem.eql(u8, pl_ent.name, "distant")) {
+            var L_spec = media.SpecParam.named(cs.illuminant_id);
+            var extra: Float = 1.0;
+            if (try extractSpecParam(b, pl, "L", .illuminant, cs, pl_ent.loc)) |ex| {
+                L_spec = ex.param;
+                extra = ex.extra_scale;
+            }
+            var sc = pl.getOneFloat("scale", 1.0) * extra;
+            const phot = L_spec.toPhotometric();
+            if (phot > 0.0) sc /= phot;
+            const E_v = pl.getOneFloat("illuminance", -1.0);
+            if (E_v > 0.0) sc *= E_v;
+
+            const from = pl.getOnePoint3("from", Vec3.zero());
+            const to = pl.getOnePoint3("to", Vec3.init(0.0, 0.0, 1.0));
+            var w = from.sub(to).norm();
+            if (w.lenSq() == 0.0) w = Vec3.init(0.0, 0.0, -1.0);
+            const basis = vm.coordinateSystem(w);
+            const mat = Mat4{ .m = .{
+                .{ basis.v2.x, basis.v3.x, w.x, 0.0 },
+                .{ basis.v2.y, basis.v3.y, w.y, 0.0 },
+                .{ basis.v2.z, basis.v3.z, w.z, 0.0 },
+                .{ 0.0, 0.0, 0.0, 1.0 },
+            } };
+            const rfl = Transform.compose(pl_ent.render_from_light, Transform.fromMat4(mat));
+            var l = lights.Light.initDistant(rfl, L_spec, sc);
+            lv.append(alloc, l) catch |err| {
+                l.deinit(alloc);
+                return err;
+            };
+        } else if (std.mem.eql(u8, pl_ent.name, "spot")) {
+            var I_spec = media.SpecParam.named(cs.illuminant_id);
+            var extra: Float = 1.0;
+            if (try extractSpecParam(b, pl, "I", .illuminant, cs, pl_ent.loc)) |ex| {
+                I_spec = ex.param;
+                extra = ex.extra_scale;
+            }
+            var sc = pl.getOneFloat("scale", 1.0) * extra;
+            const cone = pl.getOneFloat("coneangle", 30.0);
+            const delta = pl.getOneFloat("conedeltaangle", 5.0);
+            const falloff_start = types.fmax(0.0, cone - delta);
+            const from = pl.getOnePoint3("from", Vec3.zero());
+            const to = pl.getOnePoint3("to", Vec3.init(0.0, 0.0, 1.0));
+            var dir = to.sub(from).norm();
+            if (dir.lenSq() == 0.0) dir = Vec3.init(0.0, 0.0, 1.0);
+            const fr = Frame.fromZ(dir);
+            const mat = Mat4{ .m = .{
+                .{ fr.x.x, fr.y.x, fr.z.x, from.x },
+                .{ fr.x.y, fr.y.y, fr.z.y, from.y },
+                .{ fr.x.z, fr.y.z, fr.z.z, from.z },
+                .{ 0.0, 0.0, 0.0, 1.0 },
+            } };
+            const rfl = Transform.compose(pl_ent.render_from_light, Transform.fromMat4(mat));
+            const phot = I_spec.toPhotometric();
+            if (phot > 0.0) sc /= phot;
+            const phi_v = pl.getOneFloat("power", -1.0);
+            if (phi_v > 0.0) {
+                const ce = m.cfCos(vm.radians(cone));
+                const cs_a = m.cfCos(vm.radians(falloff_start));
+                const k_e = 2.0 * types.pi * ((1.0 - cs_a) + 0.5 * (cs_a - ce));
+                if (k_e > 0.0) sc *= phi_v / k_e;
+            }
+            var l = lights.Light.initSpot(rfl, I_spec, sc, cone, falloff_start, med_id);
+            lv.append(alloc, l) catch |err| {
+                l.deinit(alloc);
+                return err;
+            };
+        } else if (std.mem.eql(u8, pl_ent.name, "projection")) {
+            const img = getSceneLightImage(b, s, pl_ent.raw_img_id) orelse {
+                b.warn(pl_ent.loc, "projection light missing or invalid image", .{});
+                continue;
+            };
+            if (imageHasBadPixels(img)) {
+                b.warn(pl_ent.loc, "projection light missing or invalid image", .{});
+                continue;
+            }
+            const ics = spec.getColorSpace(imgColorSpaceToSpecId(img.colorspace));
+            var sc = pl.getOneFloat("scale", 1.0);
+            const power = pl.getOneFloat("power", -1.0);
+            const fov = pl.getOneFloat("fov", 90.0);
+            const ill = media.SpecParam.named(ics.illuminant_id);
+            const phot = ill.toPhotometric();
+            if (phot > 0.0) sc /= phot;
+
+            if (power > 0.0) {
+                if (img.pixels_f32) |pix| {
+                    const wf: Float = @floatFromInt(img.width);
+                    const hf: Float = @floatFromInt(img.height);
+                    const aspect = wf / hf;
+                    const sb: Bounds2 = if (aspect > 1.0)
+                        .{ .pmin = Vec2.init(-aspect, -1.0), .pmax = Vec2.init(aspect, 1.0) }
+                    else
+                        .{ .pmin = Vec2.init(-1.0, -1.0 / aspect), .pmax = Vec2.init(1.0, 1.0 / aspect) };
+                    const lfs = Transform.perspective(fov, 1e-3, 1e30).invert();
+                    const opp = m.cfTan(vm.radians(fov) * 0.5);
+                    const area_p = 4.0 * opp * opp * (if (aspect > 1.0) aspect else (1.0 / aspect));
+                    const lum = csLuminanceVec(ics);
+                    var sum: f64 = 0.0;
+                    const nc: usize = @intCast(img.n_channels);
+                    const w_u: usize = @intCast(img.width);
+                    const h_u: usize = @intCast(img.height);
+                    for (0..h_u) |y| {
+                        for (0..w_u) |x| {
+                            const ps = sb.lerp(Vec2.init((@as(Float, @floatFromInt(x)) + 0.5) / wf, (@as(Float, @floatFromInt(y)) + 0.5) / hf));
+                            const wl = lfs.applyPoint(Vec3.init(ps.x, ps.y, 0.0)).norm();
+                            const dwdA = wl.z * wl.z * wl.z;
+                            const px = pix[(y * w_u + x) * nc ..];
+                            const val: Float = if (nc >= 3)
+                                (@as(Float, px[0]) * lum.x + @as(Float, px[1]) * lum.y + @as(Float, px[2]) * lum.z)
+                            else
+                                @as(Float, px[0]);
+                            sum += @as(f64, @floatCast(val)) * @as(f64, @floatCast(dwdA));
+                        }
+                    }
+                    const denom = @as(f64, @floatCast(area_p)) * sum / (@as(f64, @floatFromInt(w_u)) * @as(f64, @floatFromInt(h_u)));
+                    if (denom > 0.0) sc *= @floatCast(@as(f64, @floatCast(power)) / denom);
+                }
+            }
+            const rfl = Transform.compose(pl_ent.render_from_light, Transform.scale(1.0, -1.0, 1.0));
+            if (lights.Light.initProjection(alloc, rfl, img.*, false, ics, sc, fov, med_id)) |light_val| {
+                var l = light_val;
+                lv.append(alloc, l) catch |err| {
+                    l.deinit(alloc);
+                    return err;
+                };
+            } else |_| {}
+        } else if (std.mem.eql(u8, pl_ent.name, "goniometric")) {
+            var I_spec = media.SpecParam.named(cs.illuminant_id);
+            var extra: Float = 1.0;
+            if (try extractSpecParam(b, pl, "I", .illuminant, cs, pl_ent.loc)) |ex| {
+                I_spec = ex.param;
+                extra = ex.extra_scale;
+            }
+            var sc = pl.getOneFloat("scale", 1.0) * extra;
+            const phot = I_spec.toPhotometric();
+            if (phot > 0.0) sc /= phot;
+
+            const src_opt = getSceneLightImage(b, s, pl_ent.raw_img_id);
+            if (src_opt == null or src_opt.?.pixels_f32 == null) {
+                const phi_v = pl.getOneFloat("power", -1.0);
+                if (phi_v > 0.0) sc *= phi_v / (4.0 * types.pi);
+                var l = lights.Light.initPoint(pl_ent.render_from_light, I_spec, sc, med_id);
+                lv.append(alloc, l) catch |err| {
+                    l.deinit(alloc);
+                    return err;
+                };
+                continue;
+            }
+            const src_img = src_opt.?;
+            const src_pix = src_img.pixels_f32.?;
+            const npix: usize = @as(usize, @intCast(src_img.width)) * @as(usize, @intCast(src_img.height));
+            const y_pix = try alloc.alloc(f32, npix);
+            var yimg = codec.Image{
+                .width = src_img.width,
+                .height = src_img.height,
+                .n_channels = 1,
+                .fmt = .float,
+                .colorspace = src_img.colorspace,
+                .pixels_f32 = y_pix,
+            };
+            var sumY: f64 = 0.0;
+            const nc: usize = @intCast(src_img.n_channels);
+            for (0..npix) |p_idx| {
+                const px = src_pix[p_idx * nc ..];
+                const v: f32 = if (nc >= 3) ((px[0] + px[1] + px[2]) * (1.0 / 3.0)) else px[0];
+                y_pix[p_idx] = v;
+                sumY += @as(f64, v);
+            }
+            const phi_v = pl.getOneFloat("power", -1.0);
+            if (phi_v > 0.0 and sumY > 0.0) {
+                const k_e = 4.0 * types.pi_d * sumY / @as(f64, @floatFromInt(npix));
+                sc *= @floatCast(@as(f64, @floatCast(phi_v)) / k_e);
+            }
+            if (lights.Light.initGoniometric(alloc, pl_ent.render_from_light, I_spec, sc, yimg, true, med_id)) |light_val| {
+                var l = light_val;
+                lv.append(alloc, l) catch |err| {
+                    l.deinit(alloc);
+                    return err;
+                };
+            } else |_| {
+                yimg.deinit(alloc);
+                I_spec.deinit(alloc);
+            }
+        } else if (std.mem.eql(u8, pl_ent.name, "infinite")) {
+            var sc = pl.getOneFloat("scale", 1.0);
+            const E_v = pl.getOneFloat("illuminance", -1.0);
+            const portal_pts = pl.getPoint3s("portal");
+            const has_portal = portal_pts != null and portal_pts.?.len == 4;
+            const img = getSceneLightImage(b, s, pl_ent.raw_img_id);
+
+            var has_L = false;
+            var L_spec = media.SpecParam.constant(1.0);
+            if (try extractSpecParam(b, pl, "L", .illuminant, cs, pl_ent.loc)) |ex| {
+                L_spec = ex.param;
+                sc *= ex.extra_scale;
+                has_L = true;
+            }
+
+            if (img == null and !has_portal) {
+                if (!has_L) L_spec = media.SpecParam.named(cs.illuminant_id);
+                const phot = L_spec.toPhotometric();
+                if (phot > 0.0) sc /= phot;
+                if (E_v > 0.0) sc *= E_v / types.pi;
+                var l = lights.Light.initUniformInfinite(pl_ent.render_from_light, L_spec, sc);
+                lv.append(alloc, l) catch |err| {
+                    l.deinit(alloc);
+                    return err;
+                };
+            } else {
+                var synth_img = codec.Image{};
+                var used_synth = false;
+                var use_img_ptr: ?*const codec.Image = img;
+                var ics: *const RGBColorSpace = spec.getColorSpace(.srgb);
+
+                if (use_img_ptr == null) {
+                    if (!has_L) L_spec = media.SpecParam.named(cs.illuminant_id);
+                    const srgb = spec.getColorSpace(.srgb);
+                    const xyz = L_spec.toXyz();
+                    const rgb = srgb.rgb_from_xyz.mulVec(xyz);
+                    L_spec.deinit(alloc);
+                    const pix = try alloc.alloc(f32, 3);
+                    pix[0] = @floatCast(rgb.x);
+                    pix[1] = @floatCast(rgb.y);
+                    pix[2] = @floatCast(rgb.z);
+                    synth_img = .{
+                        .width = 1,
+                        .height = 1,
+                        .n_channels = 3,
+                        .fmt = .float,
+                        .colorspace = .srgb,
+                        .pixels_f32 = pix,
+                    };
+                    use_img_ptr = &synth_img;
+                    ics = srgb;
+                    used_synth = true;
+                } else {
+                    if (has_L) L_spec.deinit(alloc);
+                    ics = spec.getColorSpace(imgColorSpaceToSpecId(use_img_ptr.?.colorspace));
+                }
+
+                const use_img = use_img_ptr.?;
+                if (use_img.pixels_f32 == null or imageHasBadPixels(use_img)) {
+                    if (used_synth) synth_img.deinit(alloc);
+                    b.warn(pl_ent.loc, "infinite light has invalid image", .{});
+                    continue;
+                }
+
+                const ill = media.SpecParam.named(ics.illuminant_id);
+                const phot = ill.toPhotometric();
+                if (phot > 0.0) sc /= phot;
+
+                if (E_v > 0.0) {
+                    const lum = csLuminanceVec(ics);
+                    var illum: f64 = 0.0;
+                    const w_u: usize = @intCast(use_img.width);
+                    const h_u: usize = @intCast(use_img.height);
+                    const nc: usize = @intCast(use_img.n_channels);
+                    const wf: Float = @floatFromInt(use_img.width);
+                    const hf: Float = @floatFromInt(use_img.height);
+                    const pix = use_img.pixels_f32.?;
+                    for (0..h_u) |y| {
+                        const vv = (@as(Float, @floatFromInt(y)) + 0.5) / hf;
+                        for (0..w_u) |x| {
+                            const uu = (@as(Float, @floatFromInt(x)) + 0.5) / wf;
+                            const dir = vm.equalAreaSquareToSphere(Vec2.init(uu, vv));
+                            if (dir.z <= 0.0) continue;
+                            const px = pix[(y * w_u + x) * nc ..];
+                            const lv_px: Float = if (nc >= 3)
+                                (@as(Float, px[0]) * lum.x + @as(Float, px[1]) * lum.y + @as(Float, px[2]) * lum.z)
+                            else
+                                @as(Float, px[0]);
+                            illum += @as(f64, @floatCast(lv_px)) * @as(f64, @floatCast(dir.z));
+                        }
+                    }
+                    illum *= 4.0 * types.pi_d / (@as(f64, @floatFromInt(w_u)) * @as(f64, @floatFromInt(h_u)));
+                    if (illum > 0.0) sc *= @floatCast(@as(f64, @floatCast(E_v)) / illum);
+                }
+
+                if (has_portal) {
+                    var portal_render: [4]Vec3 = undefined;
+                    for (0..4) |k| portal_render[k] = b.render_from_world.applyPoint(portal_pts.?[k]);
+                    if (lights.Light.initPortalImageInfinite(alloc, pl_ent.render_from_light, use_img, ics, sc, portal_render)) |light_val| {
+                        var l = light_val;
+                        lv.append(alloc, l) catch |err| {
+                            l.deinit(alloc);
+                            if (used_synth) synth_img.deinit(alloc);
+                            return err;
+                        };
+                    } else |_| {}
+                    if (used_synth) synth_img.deinit(alloc);
+                } else {
+                    if (lights.Light.initImageInfinite(alloc, pl_ent.render_from_light, use_img.*, used_synth, ics, sc)) |light_val| {
+                        var l = light_val;
+                        lv.append(alloc, l) catch |err| {
+                            l.deinit(alloc);
+                            return err;
+                        };
+                    } else |_| {
+                        if (used_synth) synth_img.deinit(alloc);
+                    }
+                }
+            }
+        } else {
+            b.warn(pl_ent.loc, "unknown LightSource \"{s}\"", .{pl_ent.name});
+        }
+    }
+}
+
+// ============================================================================
+// 11. Phase 2: Geometry Materialization, Parallel Displace, BLAS/TLAS & Vertex Drop
+// ============================================================================
+
+const MeshStoreVec = struct {
+    tris: std.ArrayList(*shapes.TriangleMesh) = .empty,
+    blps: std.ArrayList(*shapes.BilinearPatchMesh) = .empty,
+
+    fn deinitAll(self: *MeshStoreVec, alloc: std.mem.Allocator) void {
+        for (self.tris.items) |tm| {
+            tm.deinit(alloc);
+            alloc.destroy(tm);
+        }
+        self.tris.deinit(alloc);
+        for (self.blps.items) |bm| {
+            if (bm.image_dist) |dc| {
+                const dist = @constCast(dc);
+                dist.deinit(alloc);
+                alloc.destroy(dist);
+                bm.image_dist = null;
+            }
+            bm.deinit(alloc);
+            alloc.destroy(bm);
+        }
+        self.blps.deinit(alloc);
+    }
+};
+
+const DispCbCtx = struct {
+    render_from_obj: Transform,
+    tex_store: *const tex.TextureStore,
+    disp_tex_id: i32,
+};
+
+fn sceneDispDistFn(p0: *const [3]Float, p1: *const [3]Float, raw: ?*anyopaque) Float {
+    const c: *const DispCbCtx = @ptrCast(@alignCast(raw.?));
+    const v0 = c.render_from_obj.applyPoint(Vec3.init(p0[0], p0[1], p0[2]));
+    const v1 = c.render_from_obj.applyPoint(Vec3.init(p1[0], p1[1], p1[2]));
+    return Vec3.dist(v0, v1);
+}
+
+const DispVertParCtx = struct {
+    p: []Float,
+    n: []const Float,
+    uv: []const Float,
+    tex_store: *const tex.TextureStore,
+    disp_tex_id: i32,
+};
+
+fn dispVertWorker(c: *const DispVertParCtx, start: usize, end: usize) void {
+    for (start..end) |idx| {
+        const tctx = tex.TexEvalContext{
+            .p = Vec3.init(c.p[3 * idx + 0], c.p[3 * idx + 1], c.p[3 * idx + 2]),
+            .uv = Vec2.init(c.uv[2 * idx + 0], c.uv[2 * idx + 1]),
+        };
+        const d = c.tex_store.evalFloat(c.disp_tex_id, &tctx);
+        c.p[3 * idx + 0] += d * c.n[3 * idx + 0];
+        c.p[3 * idx + 1] += d * c.n[3 * idx + 1];
+        c.p[3 * idx + 2] += d * c.n[3 * idx + 2];
+    }
+}
+
+fn sceneDispEvalFn(p: []Float, n_opt: ?[]const Float, uv_opt: ?[]const Float, n_verts: i32, raw: ?*anyopaque) void {
+    const c: *const DispCbCtx = @ptrCast(@alignCast(raw orelse return));
+    const n = n_opt orelse return;
+    const uv = uv_opt orelse return;
+    if (n_verts <= 0 or c.disp_tex_id < 0) return;
+    const nv: usize = @intCast(n_verts);
+    const pctx = DispVertParCtx{
+        .p = p,
+        .n = n,
+        .uv = uv,
+        .tex_store = c.tex_store,
+        .disp_tex_id = c.disp_tex_id,
+    };
+    if (nv >= 1024 and thread.getNumThreads() > 1) {
+        thread.parallelFor(nv, 256, &pctx, dispVertWorker);
+    } else {
+        dispVertWorker(&pctx, 0, nv);
+    }
+}
+
+fn resolveShapeMaterial(b: *const SceneBuilder, sh: *const PendingShape) i32 {
+    if (sh.named_mat) |nm| {
+        if (nm.len > 0) {
+            if (b.named_mat_map.get(nm)) |mid| return mid;
+            b.warn(sh.loc, "named material \"{s}\" not found, using default", .{nm});
+            return 0;
+        }
+    }
+    if (sh.mat_pending_idx >= 0 and @as(usize, @intCast(sh.mat_pending_idx)) < b.pending_mat_to_id.len) {
+        return b.pending_mat_to_id[@intCast(sh.mat_pending_idx)];
+    }
+    return 0;
+}
+
+fn resolveShapeMedium(b: *const SceneBuilder, name_opt: ?[]const u8) i32 {
+    const name = name_opt orelse return -1;
+    if (name.len == 0) return -1;
+    return b.named_med_map.get(name) orelse -1;
+}
+
+const AlphaResolveResult = struct {
+    tex_id: i32 = -1,
+    const_zero: bool = false,
+};
+
+fn resolveShapeAlpha(b: *const SceneBuilder, ts: *tex.TextureStore, sh: *const PendingShape) !AlphaResolveResult {
+    if (sh.alpha_tex_name) |tname| {
+        if (tname.len > 0) {
+            if (b.float_tex_map.get(tname)) |tid| return .{ .tex_id = tid, .const_zero = false };
+            b.warn(sh.loc, "alpha texture \"{s}\" not found", .{tname});
+            return .{};
+        }
+    }
+    if (sh.has_const_alpha) {
+        const tid = try ts.addFloatConstant(b.allocator, sh.const_alpha);
+        return .{ .tex_id = tid, .const_zero = sh.const_alpha <= 0.0 };
+    }
+    return .{};
+}
+
+fn buildBlpEmissionDistrib(allocator: std.mem.Allocator, img: *const codec.Image) !?*const sampling.PiecewiseConstant2D {
+    if (img.width <= 0 or img.height <= 0) return null;
+    const pix = img.pixels_f32 orelse return null;
+    const w: usize = @intCast(img.width);
+    const h: usize = @intCast(img.height);
+    const nc: usize = @intCast(img.n_channels);
+    const vals = try allocator.alloc(Float, w * h);
+    defer allocator.free(vals);
+    for (0..h) |y| {
+        // Flip Y to match DiffuseAreaLight lookup
+        const sy = h - 1 - y;
+        for (0..w) |x| {
+            const px = pix[(sy * w + x) * nc ..];
+            const v: Float = if (nc >= 3)
+                ((@as(Float, px[0]) + @as(Float, px[1]) + @as(Float, px[2])) * (1.0 / 3.0))
+            else
+                @as(Float, px[0]);
+            vals[y * w + x] = types.fmax(0.0, v);
+        }
+    }
+    const dist = try allocator.create(sampling.PiecewiseConstant2D);
+    errdefer allocator.destroy(dist);
+    dist.* = try sampling.PiecewiseConstant2D.init(
+        allocator,
+        vals,
+        w,
+        h,
+        .{ .pmin = Vec2.init(0.0, 0.0), .pmax = Vec2.init(1.0, 1.0) },
+    );
+    return dist;
+}
+
+const TriXformParCtx = struct {
+    src_p: []const Float,
+    src_n: ?[]const Float,
+    dst_p: []Vec3,
+    dst_n: ?[]Vec3,
+    xf: Transform,
+    reverse_orientation: bool,
+};
+
+fn triXformWorker(c: *const TriXformParCtx, start: usize, end: usize) void {
+    const xf = &c.xf;
+    for (start..end) |idx| {
+        const po = Vec3.init(c.src_p[3 * idx + 0], c.src_p[3 * idx + 1], c.src_p[3 * idx + 2]);
+        c.dst_p[idx] = xf.applyPoint(po);
+    }
+    if (c.dst_n) |dn| {
+        if (c.src_n) |sn| {
+            for (start..end) |idx| {
+                const no = Vec3.init(sn[3 * idx + 0], sn[3 * idx + 1], sn[3 * idx + 2]);
+                var nw = xf.applyNormal(no);
+                if (c.reverse_orientation) nw = nw.neg();
+                dn[idx] = nw;
+            }
+        }
+    }
+}
+
+/// Fast TriQuadMesh -> TriangleMesh conversion with parallel vertex/normal transform
+/// (for large meshes >= 16k verts) and safe i32 index slice stealing when `steal && n_quads == 0`.
+/// Always allocates properly typed `[]Vec3`/`[]Vec2` slices for allocator safety in Zig.
+fn trimeshFromTriQuadFast(
+    allocator: std.mem.Allocator,
+    tq: *codec.TriQuadMesh,
+    steal_indices: bool,
+    xf: *const Transform,
+    rev: bool,
+) !?*shapes.TriangleMesh {
+    if (tq.n_verts <= 0 or tq.n_tris <= 0 or tq.p.len == 0 or tq.tri_indices.len == 0) return null;
+    const nv: usize = @intCast(tq.n_verts);
+    const nt: usize = @intCast(tq.n_tris);
+
+    const mesh = try allocator.create(shapes.TriangleMesh);
+    mesh.* = .{
+        .n_verts = tq.n_verts,
+        .n_tris = tq.n_tris,
+        .reverse_orientation = rev,
+        .transform_swaps_handedness = xf.swaps_handedness,
+    };
+    errdefer {
+        mesh.deinit(allocator);
+        allocator.destroy(mesh);
+    }
+
+    mesh.p = try allocator.alloc(Vec3, nv);
+    if (steal_indices and tq.n_quads == 0) {
+        mesh.indices = tq.tri_indices;
+        tq.tri_indices = &.{};
+        if (tq.tri_face_indices) |tfi| {
+            mesh.face_indices = tfi;
+            tq.tri_face_indices = null;
+        }
+        tq.n_tris = 0;
+    } else {
+        mesh.indices = try allocator.dupe(i32, tq.tri_indices[0 .. nt * 3]);
+        if (tq.tri_face_indices) |tfi| {
+            mesh.face_indices = try allocator.dupe(i32, tfi[0..nt]);
+        }
+    }
+
+    if (tq.n != null) {
+        mesh.n = try allocator.alloc(Vec3, nv);
+    }
+    if (tq.uv) |src_uv| {
+        const uvs = try allocator.alloc(Vec2, nv);
+        for (0..nv) |idx| uvs[idx] = Vec2.init(src_uv[2 * idx + 0], src_uv[2 * idx + 1]);
+        mesh.uv = uvs;
+    }
+
+    const pctx = TriXformParCtx{
+        .src_p = tq.p,
+        .src_n = tq.n,
+        .dst_p = mesh.p,
+        .dst_n = mesh.n,
+        .xf = xf.*,
+        .reverse_orientation = rev,
+    };
+    if (nv >= 16384 and thread.getNumThreads() > 1) {
+        thread.parallelFor(nv, 4096, &pctx, triXformWorker);
+    } else {
+        triXformWorker(&pctx, 0, nv);
+    }
+
+    return mesh;
+}
+
+fn materializeTrimeshIntoBvh(
+    b: *const SceneBuilder,
+    s: *Scene,
+    bvh_b: *bvh.BVHBuilder,
+    ms: *MeshStoreVec,
+    lv_opt: ?*std.ArrayList(lights.Light),
+    mesh: *shapes.TriangleMesh,
+    mat_id: i32,
+    area_light_idx: i32,
+    med_in: i32,
+    med_out: i32,
+    alpha_id: i32,
+    alpha_const_zero: bool,
+    xf: Transform,
+    is_in_proto: bool,
+) !void {
+    const alloc = b.allocator;
+    if (mesh.n_tris <= 0) {
+        mesh.deinit(alloc);
+        alloc.destroy(mesh);
+        return;
+    }
+    try ms.tris.append(alloc, mesh);
+    const first_prim: u32 = @intCast(bvh_b.prim_refs.items.len);
+    _ = try bvh_b.addTrimesh(alloc, mesh, mat_id, -1, med_in, med_out, alpha_id);
+
+    if (!is_in_proto and area_light_idx >= 0 and lv_opt != null and !s.materials.isTransparent(mat_id)) {
+        const lv = lv_opt.?;
+        const pal = &b.area_lights.items[@intCast(area_light_idx)];
+        const flip = mesh.reverse_orientation != mesh.transform_swaps_handedness;
+        const nt: usize = @intCast(mesh.n_tris);
+        for (0..nt) |t_idx| {
+            const v0: usize = @intCast(mesh.indices[3 * t_idx + 0]);
+            const v1: usize = @intCast(mesh.indices[3 * t_idx + 1]);
+            const v2: usize = @intCast(mesh.indices[3 * t_idx + 2]);
+            const uv3: ?[3]Vec2 = if (mesh.uv) |uvs| .{ uvs[v0], uvs[v1], uvs[v2] } else null;
+            const n3: ?[3]Vec3 = if (mesh.n) |ns| .{ ns[v0], ns[v1], ns[v2] } else null;
+            const fi: i32 = if (mesh.face_indices) |fis| fis[t_idx] else 0;
+            const ls = lights.LightShape.triangle(mesh.p[v0], mesh.p[v1], mesh.p[v2], uv3, n3, fi, flip);
+            const lid = try emitDiffuseAreaLight(b, s, lv, pal, xf, ls, alpha_id, alpha_const_zero, med_out);
+            if (lid >= 0) try bvh_b.setPrimAreaLight(alloc, first_prim + @as(u32, @intCast(t_idx)), lid);
+        }
+    }
+}
+
+fn materializeBlpmeshIntoBvh(
+    b: *const SceneBuilder,
+    s: *Scene,
+    bvh_b: *bvh.BVHBuilder,
+    ms: *MeshStoreVec,
+    lv_opt: ?*std.ArrayList(lights.Light),
+    mesh: *shapes.BilinearPatchMesh,
+    mat_id: i32,
+    area_light_idx: i32,
+    med_in: i32,
+    med_out: i32,
+    alpha_id: i32,
+    alpha_const_zero: bool,
+    xf: Transform,
+    is_in_proto: bool,
+) !void {
+    const alloc = b.allocator;
+    if (mesh.n_patches <= 0) {
+        if (mesh.image_dist) |dc| {
+            const dist = @constCast(dc);
+            dist.deinit(alloc);
+            alloc.destroy(dist);
+            mesh.image_dist = null;
+        }
+        mesh.deinit(alloc);
+        alloc.destroy(mesh);
+        return;
+    }
+    try ms.blps.append(alloc, mesh);
+    const first_prim: u32 = @intCast(bvh_b.prim_refs.items.len);
+    _ = try bvh_b.addBlpmesh(alloc, mesh, mat_id, -1, med_in, med_out, alpha_id);
+
+    if (!is_in_proto and area_light_idx >= 0 and lv_opt != null and !s.materials.isTransparent(mat_id)) {
+        const lv = lv_opt.?;
+        const pal = &b.area_lights.items[@intCast(area_light_idx)];
+        const flip = mesh.reverse_orientation != mesh.transform_swaps_handedness;
+        const np: usize = @intCast(mesh.n_patches);
+        for (0..np) |p_idx| {
+            const idx00: usize = @intCast(mesh.indices[4 * p_idx + 0]);
+            const idx10: usize = @intCast(mesh.indices[4 * p_idx + 1]);
+            const idx01: usize = @intCast(mesh.indices[4 * p_idx + 2]);
+            const idx11: usize = @intCast(mesh.indices[4 * p_idx + 3]);
+            const uv4: ?[4]Vec2 = if (mesh.uv) |uvs| .{ uvs[idx00], uvs[idx10], uvs[idx01], uvs[idx11] } else null;
+            const n4: ?[4]Vec3 = if (mesh.n) |ns| .{ ns[idx00], ns[idx10], ns[idx01], ns[idx11] } else null;
+            const fi: i32 = if (mesh.face_indices) |fis| fis[p_idx] else 0;
+            const ls = lights.LightShape.blp(mesh.p[idx00], mesh.p[idx10], mesh.p[idx01], mesh.p[idx11], uv4, n4, fi, flip);
+            const lid = try emitDiffuseAreaLight(b, s, lv, pal, xf, ls, alpha_id, alpha_const_zero, med_out);
+            if (lid >= 0) try bvh_b.setPrimAreaLight(alloc, first_prim + @as(u32, @intCast(p_idx)), lid);
+        }
+    }
+}
+
+fn materializeShape(
+    b: *SceneBuilder,
+    s: *Scene,
+    sh: *PendingShape,
+    bvh_b: *bvh.BVHBuilder,
+    ms: *MeshStoreVec,
+    lv_opt: ?*std.ArrayList(lights.Light),
+    is_in_proto: bool,
+) !void {
+    const alloc = b.allocator;
+    const mat_id = resolveShapeMaterial(b, sh);
+    const med_in = resolveShapeMedium(b, sh.inside_med);
+    const med_out = resolveShapeMedium(b, sh.outside_med);
+    const alpha_res = try resolveShapeAlpha(b, &s.textures, sh);
+    const alpha_id = alpha_res.tex_id;
+    const alpha_zero = alpha_res.const_zero;
+    const want_area = !is_in_proto and sh.area_light_idx >= 0 and lv_opt != null and !s.materials.isTransparent(mat_id);
+
+    switch (sh.payload) {
+        .plymesh => |*pl_pay| {
+            if (pl_pay.ply_cache_id < 0 or @as(usize, @intCast(pl_pay.ply_cache_id)) >= b.ply_cache.items.len) return;
+            const pe = &b.ply_cache.items[@intCast(pl_pay.ply_cache_id)];
+            if (!pe.loaded) return;
+            pe.refcount -= 1;
+            const last_ply_use = pe.refcount <= 0;
+
+            var disp_mesh = codec.TriQuadMesh{};
+            var use_tq: *codec.TriQuadMesh = &pe.mesh;
+            var is_disp = false;
+            defer if (is_disp) disp_mesh.deinit(alloc);
+
+            if (pl_pay.disp_tex_name) |dname| {
+                if (dname.len > 0) {
+                    if (b.float_tex_map.get(dname)) |disp_tid| {
+                        var dctx = DispCbCtx{
+                            .render_from_obj = sh.render_from_obj,
+                            .tex_store = &s.textures,
+                            .disp_tex_id = disp_tid,
+                        };
+                        if (ply.displace(alloc, &pe.mesh, sceneDispDistFn, pl_pay.edge_length, sceneDispEvalFn, &dctx)) |dm| {
+                            disp_mesh = dm;
+                            use_tq = &disp_mesh;
+                            is_disp = true;
+                            if (last_ply_use) {
+                                pe.mesh.deinit(alloc);
+                                pe.loaded = false;
+                            }
+                        } else |_| {
+                            b.warn(sh.loc, "displacement failed on PLY \"{s}\", using base mesh", .{pe.path});
+                        }
+                    } else {
+                        b.warn(sh.loc, "displacement texture \"{s}\" not found", .{dname});
+                    }
+                }
+            }
+
+            const can_steal_idx = (use_tq.n_quads == 0) and (is_disp or last_ply_use);
+            if (use_tq.n_tris > 0 and use_tq.tri_indices.len > 0) {
+                if (try trimeshFromTriQuadFast(alloc, use_tq, can_steal_idx, &sh.render_from_obj, sh.reverse_orientation)) |tm| {
+                    try materializeTrimeshIntoBvh(
+                        b,
+                        s,
+                        bvh_b,
+                        ms,
+                        lv_opt,
+                        tm,
+                        mat_id,
+                        sh.area_light_idx,
+                        med_in,
+                        med_out,
+                        alpha_id,
+                        alpha_zero,
+                        sh.render_from_obj,
+                        is_in_proto,
+                    );
+                }
+            }
+            if (use_tq.n_quads > 0 and use_tq.quad_indices.len > 0) {
+                const bm = try alloc.create(shapes.BilinearPatchMesh);
+                if (shapes.BilinearPatchMesh.fromTriQuad(alloc, use_tq, &sh.render_from_obj, sh.reverse_orientation)) |built| {
+                    bm.* = built;
+                    try materializeBlpmeshIntoBvh(
+                        b,
+                        s,
+                        bvh_b,
+                        ms,
+                        lv_opt,
+                        bm,
+                        mat_id,
+                        sh.area_light_idx,
+                        med_in,
+                        med_out,
+                        alpha_id,
+                        alpha_zero,
+                        sh.render_from_obj,
+                        is_in_proto,
+                    );
+                } else |_| {
+                    alloc.destroy(bm);
+                }
+            }
+
+            if (last_ply_use and pe.loaded) {
+                pe.mesh.deinit(alloc);
+                pe.loaded = false;
+            }
+        },
+        .trimesh => |*tm_opt| {
+            const tm = tm_opt.* orelse return;
+            tm_opt.* = null; // transfer ownership to MeshStoreVec/Scene
+            try materializeTrimeshIntoBvh(
+                b,
+                s,
+                bvh_b,
+                ms,
+                lv_opt,
+                tm,
+                mat_id,
+                sh.area_light_idx,
+                med_in,
+                med_out,
+                alpha_id,
+                alpha_zero,
+                sh.render_from_obj,
+                is_in_proto,
+            );
+        },
+        .blpmesh => |*bp| {
+            const bm = bp.mesh orelse return;
+            bp.mesh = null; // transfer ownership
+            if (bp.emiss_raw_img_id >= 0) {
+                if (getSceneLightImage(b, s, bp.emiss_raw_img_id)) |eimg| {
+                    bm.image_dist = try buildBlpEmissionDistrib(alloc, eimg);
+                }
+            }
+            try materializeBlpmeshIntoBvh(
+                b,
+                s,
+                bvh_b,
+                ms,
+                lv_opt,
+                bm,
+                mat_id,
+                sh.area_light_idx,
+                med_in,
+                med_out,
+                alpha_id,
+                alpha_zero,
+                sh.render_from_obj,
+                is_in_proto,
+            );
+        },
+        .sphere => |*sph| {
+            var lid: i32 = -1;
+            if (want_area) {
+                const pal = &b.area_lights.items[@intCast(sh.area_light_idx)];
+                const ls = lights.LightShape.sphere(
+                    sph.render_from_obj,
+                    sph.radius,
+                    sph.z_min,
+                    sph.z_max,
+                    vm.degrees(sph.phi_max),
+                    sph.reverse_orientation != sph.render_from_obj.swaps_handedness,
+                );
+                lid = try emitDiffuseAreaLight(b, s, lv_opt.?, pal, sph.render_from_obj, ls, alpha_id, alpha_zero, med_out);
+            }
+            _ = try bvh_b.addSphere(alloc, sph, mat_id, lid, med_in, med_out, alpha_id);
+        },
+        .cylinder => |*cyl| {
+            var lid: i32 = -1;
+            if (want_area) {
+                const pal = &b.area_lights.items[@intCast(sh.area_light_idx)];
+                const ls = lights.LightShape.cylinder(
+                    cyl.render_from_obj,
+                    cyl.radius,
+                    cyl.z_min,
+                    cyl.z_max,
+                    vm.degrees(cyl.phi_max),
+                    cyl.reverse_orientation != cyl.render_from_obj.swaps_handedness,
+                );
+                lid = try emitDiffuseAreaLight(b, s, lv_opt.?, pal, cyl.render_from_obj, ls, alpha_id, alpha_zero, med_out);
+            }
+            _ = try bvh_b.addCylinder(alloc, cyl, mat_id, lid, med_in, med_out, alpha_id);
+        },
+        .disk => |*dsk| {
+            var lid: i32 = -1;
+            if (want_area) {
+                const pal = &b.area_lights.items[@intCast(sh.area_light_idx)];
+                const ls = lights.LightShape.disk(
+                    dsk.render_from_obj,
+                    dsk.height,
+                    dsk.radius,
+                    dsk.inner_radius,
+                    vm.degrees(dsk.phi_max),
+                    dsk.reverse_orientation != dsk.render_from_obj.swaps_handedness,
+                );
+                lid = try emitDiffuseAreaLight(b, s, lv_opt.?, pal, dsk.render_from_obj, ls, alpha_id, alpha_zero, med_out);
+            }
+            _ = try bvh_b.addDisk(alloc, dsk, mat_id, lid, med_in, med_out, alpha_id);
+        },
+        .curve => |*cv| {
+            if (cv.count > 0) {
+                const start_u: usize = @intCast(cv.offset);
+                const end_u: usize = start_u + @as(usize, @intCast(cv.count));
+                _ = try bvh_b.addCurves(alloc, b.pending_curves.items[start_u..end_u], mat_id, -1, med_in, med_out, alpha_id);
+                cv.count = 0;
+            }
+        },
+    }
+}
+
+/// Drops render-space `TriangleMesh.p` on meshes whose triangles are fully packed in BVH Tri8
+/// blocks and not referenced by area lights or generic leaves (`compact_meshes` / Vertex Drop).
+fn releasePackedPositions(allocator: std.mem.Allocator, bvh_tree: *const bvh.BVH) void {
+    for (0..bvh_tree.trimeshes.len) |idx| {
+        if (bvh_tree.canDropMeshPositions(idx)) {
+            @constCast(bvh_tree.trimeshes[idx]).dropPositions(allocator);
+        }
+    }
+}
+
+const BlasBuildJob = struct {
+    builder: bvh.BVHBuilder = bvh.BVHBuilder.init(),
+    blas: ?*bvh.BVH = null,
+    proto_idx: usize = 0,
+};
+
+fn parseBvhBuildOptions(pl: *const ParamList) bvh.BuildOptions {
+    var opts = bvh.BuildOptions{};
+    const sm = pl.getOneString("splitmethod", "sah");
+    if (std.mem.eql(u8, sm, "middle")) {
+        opts.split_method = .middle;
+    } else if (std.mem.eql(u8, sm, "equal")) {
+        opts.split_method = .equal;
+    } else if (std.mem.eql(u8, sm, "hlbvh")) {
+        opts.split_method = .hlbvh;
+    } else {
+        opts.split_method = .sah;
+    }
+    const mp = pl.getOneInt("maxnodeprims", 0);
+    if (mp > 0) opts.max_prims_in_node = @intCast(mp);
+    return opts;
+}
+
+fn parseKdTreeOptions(pl: *const ParamList) bvh.KdTreeOptions {
+    return .{
+        .isect_cost = pl.getOneInt("intersectcost", 5),
+        .traversal_cost = pl.getOneInt("traversalcost", 1),
+        .empty_bonus = pl.getOneFloat("emptybonus", 0.5),
+        .max_prims = @intCast(@max(1, pl.getOneInt("maxprims", 1))),
+        .max_depth = pl.getOneInt("maxdepth", -1),
+    };
+}
+
+fn buildGeometryAndLights(b: *SceneBuilder, s: *Scene) !void {
+    const alloc = b.allocator;
+
+    var ms = MeshStoreVec{};
+    errdefer ms.deinitAll(alloc);
+
+    var lv: std.ArrayList(lights.Light) = .empty;
+    errdefer {
+        for (lv.items) |*l| l.deinit(alloc);
+        lv.deinit(alloc);
+    }
+
+    var blas_vec: std.ArrayList(*bvh.BVH) = .empty;
+    errdefer {
+        for (blas_vec.items) |blas| {
+            blas.deinit(alloc);
+            alloc.destroy(blas);
+        }
+        blas_vec.deinit(alloc);
+    }
+
+    const eff_accel: []const u8 = if (b.opts.accelerator_override) |ovr|
+        (if (ovr.len > 0) ovr else if (b.accel_name.len > 0) b.accel_name else "bvh")
+    else if (b.accel_name.len > 0)
+        b.accel_name
+    else
+        "bvh";
+    const use_kdtree = std.mem.eql(u8, eff_accel, "kdtree");
+    const bvh_opts = if (!use_kdtree) parseBvhBuildOptions(&b.accel_params) else bvh.BuildOptions{};
+
+    // 1. Prototype BLAS builds (giant serially with full inner parallelism; small in parallel)
+    var blas_bvh_sec: f64 = 0.0;
+    if (b.protos.items.len > 0) {
+        var small_jobs: std.ArrayList(BlasBuildJob) = .empty;
+        defer {
+            for (small_jobs.items) |*j| {
+                j.builder.deinit(alloc);
+                if (j.blas) |bl| {
+                    bl.deinit(alloc);
+                    alloc.destroy(bl);
+                }
+            }
+            small_jobs.deinit(alloc);
+        }
+
+        for (b.protos.items, 0..) |*pr, p_idx| {
+            if (pr.shapes.items.len == 0) continue;
+
+            var is_giant = false;
+            var est_prims: u64 = 0;
+            for (pr.shapes.items) |*sh| {
+                switch (sh.payload) {
+                    .plymesh => |pl_pay| {
+                        if (pl_pay.disp_tex_name != null and pl_pay.disp_tex_name.?.len > 0) {
+                            is_giant = true;
+                            break;
+                        }
+                        if (pl_pay.ply_cache_id >= 0 and @as(usize, @intCast(pl_pay.ply_cache_id)) < b.ply_cache.items.len) {
+                            const pe = &b.ply_cache.items[@intCast(pl_pay.ply_cache_id)];
+                            if (pe.loaded) {
+                                est_prims += @as(u64, @intCast(@max(0, pe.mesh.n_tris))) +
+                                    @as(u64, @intCast(@max(0, pe.mesh.n_quads)));
+                            }
+                        }
+                    },
+                    .trimesh => |tm_opt| {
+                        if (tm_opt) |tm| est_prims += @intCast(@max(0, tm.n_tris));
+                    },
+                    .blpmesh => |bp| {
+                        if (bp.mesh) |bm| est_prims += @intCast(@max(0, bm.n_patches));
+                    },
+                    .curve => |cv| {
+                        est_prims += @as(u64, cv.count) * 8;
+                    },
+                    else => est_prims += 1,
+                }
+                if (est_prims >= 32768) {
+                    is_giant = true;
+                    break;
+                }
+            }
+
+            if (is_giant) {
+                var gb = bvh.BVHBuilder.init();
+                defer gb.deinit(alloc);
+                for (pr.shapes.items) |*sh| {
+                    try materializeShape(b, s, sh, &gb, &ms, null, true);
+                }
+                SceneBuilder.freeUnclaimedShapes(alloc, &pr.shapes);
+
+                if (gb.prim_refs.items.len > 0) {
+                    const tg0 = thread.monotonicSeconds();
+                    const blas = try alloc.create(bvh.BVH);
+                    errdefer alloc.destroy(blas);
+                    blas.* = try gb.buildConsumeWithOptions(alloc, bvh_opts);
+                    blas_bvh_sec += thread.monotonicSeconds() - tg0;
+                    if (!blas.isEmpty()) {
+                        if (b.opts.compact_meshes) releasePackedPositions(alloc, blas);
+                        pr.blas = blas;
+                        try blas_vec.append(alloc, blas);
+                    } else {
+                        blas.deinit(alloc);
+                        alloc.destroy(blas);
+                    }
+                }
+            } else {
+                var job = BlasBuildJob{ .proto_idx = p_idx };
+                errdefer job.builder.deinit(alloc);
+                for (pr.shapes.items) |*sh| {
+                    try materializeShape(b, s, sh, &job.builder, &ms, null, true);
+                }
+                SceneBuilder.freeUnclaimedShapes(alloc, &pr.shapes);
+                try small_jobs.append(alloc, job);
+            }
+        }
+
+        if (small_jobs.items.len > 0) {
+            const ts0 = thread.monotonicSeconds();
+            const BlasParCtx = struct {
+                alloc: std.mem.Allocator,
+                jobs: []BlasBuildJob,
+                opts: bvh.BuildOptions,
+            };
+            const pctx = BlasParCtx{ .alloc = alloc, .jobs = small_jobs.items, .opts = bvh_opts };
+            thread.parallelFor(small_jobs.items.len, 1, pctx, struct {
+                fn work(c: BlasParCtx, start: usize, end: usize) void {
+                    for (start..end) |idx| {
+                        const j = &c.jobs[idx];
+                        if (j.builder.prim_refs.items.len > 0) {
+                            const blas = c.alloc.create(bvh.BVH) catch continue;
+                            if (j.builder.buildConsumeWithOptions(c.alloc, c.opts)) |built| {
+                                blas.* = built;
+                                j.blas = blas;
+                            } else |_| {
+                                c.alloc.destroy(blas);
+                            }
+                        }
+                        j.builder.deinit(c.alloc);
+                    }
+                }
+            }.work);
+            blas_bvh_sec += thread.monotonicSeconds() - ts0;
+
+            for (small_jobs.items) |*j| {
+                if (j.blas) |blas| {
+                    j.blas = null; // transfer ownership
+                    if (!blas.isEmpty()) {
+                        if (b.opts.compact_meshes) releasePackedPositions(alloc, blas);
+                        b.protos.items[j.proto_idx].blas = blas;
+                        try blas_vec.append(alloc, blas);
+                    } else {
+                        blas.deinit(alloc);
+                        alloc.destroy(blas);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Materialize all world shapes + area lights into TLAS builder
+    var tlas_b = bvh.BVHBuilder.init();
+    defer tlas_b.deinit(alloc);
+
+    const n_world_shapes_saved: i64 = @intCast(b.world_shapes.items.len);
+    for (b.world_shapes.items) |*sh| {
+        try materializeShape(b, s, sh, &tlas_b, &ms, &lv, false);
+    }
+
+    // 3. Add all ObjectInstances referencing non-empty BLASes to TLAS
+    var valid_instances: i64 = 0;
+    for (b.instances.items) |*pi| {
+        if (pi.proto_idx < 0 or @as(usize, @intCast(pi.proto_idx)) >= b.protos.items.len) continue;
+        const blas = b.protos.items[@intCast(pi.proto_idx)].blas orelse continue;
+        if (blas.isEmpty()) continue;
+        const inst = bvh.BVHInstance{
+            .blas = blas,
+            .render_from_obj = pi.render_from_obj,
+            .anim_render_from_obj = pi.anim_render_from_obj,
+            .material_override = -1,
+            .area_light_override = -1,
+            .medium_inside = -1,
+            .medium_outside = -1,
+            .has_medium_override = false,
+            .is_animated = pi.is_animated,
+        };
+        _ = try tlas_b.addInstance(alloc, &inst);
+        valid_instances += 1;
+    }
+
+    // Free temporary parse buffers immediately BEFORE TLAS build to minimize peak RSS
+    SceneBuilder.freeUnclaimedShapes(alloc, &b.world_shapes);
+    b.pending_curves.deinit(alloc);
+    b.pending_curves = .empty;
+    for (b.ply_cache.items) |*pe| {
+        if (pe.loaded) {
+            pe.mesh.deinit(alloc);
+            pe.loaded = false;
+        }
+    }
+
+    // 4. Build top-level Accelerator (CWBVH8 BVH or SAH KdTree)
+    const t_tlas0 = thread.monotonicSeconds();
+    if (use_kdtree) {
+        const kd_opts = parseKdTreeOptions(&b.accel_params);
+        s.accel = .{ .kdtree = try tlas_b.buildKdTreeConsume(alloc, kd_opts) };
+    } else {
+        var root_bvh = try tlas_b.buildConsumeWithOptions(alloc, bvh_opts);
+        if (b.opts.compact_meshes) releasePackedPositions(alloc, &root_bvh);
+        s.accel = .{ .bvh = root_bvh };
+    }
+    const t_tlas1 = thread.monotonicSeconds();
+
+    s.bvh_time_sec = blas_bvh_sec + (t_tlas1 - t_tlas0);
+    s.bounds = s.accel.bounds();
+    s.blas_list = try blas_vec.toOwnedSlice(alloc);
+    s.tri_meshes = try ms.tris.toOwnedSlice(alloc);
+    s.blp_meshes = try ms.blps.toOwnedSlice(alloc);
+    s.n_shapes = n_world_shapes_saved;
+    s.n_instances = valid_instances;
+
+    // 5. Build non-area lights, preprocess with final scene bounds & build LightSampler
+    try buildNonAreaLights(b, s, &lv);
+    s.lights = try lv.toOwnedSlice(alloc);
+
+    if (s.lights.len > 0) {
+        var inf_list: std.ArrayList(i32) = .empty;
+        errdefer inf_list.deinit(alloc);
+        for (s.lights, 0..) |*l, idx| {
+            l.preprocess(s.bounds);
+            if (l.lightType() == .infinite) {
+                try inf_list.append(alloc, @intCast(idx));
+            }
+        }
+        s.infinite_lights = try inf_list.toOwnedSlice(alloc);
+        s.light_sampler = try lights.LightSampler.init(alloc, s.integrator.light_sampler_kind, s.lights);
+    }
+}
+
+// ============================================================================
+// 12. Phase 2: Pure-Interface Flagging & Ray-Differential Pre-Analysis
+// ============================================================================
+
+fn floatTexNeedsDiffs(ts: *const tex.TextureStore, id: i32, depth: u32) bool {
+    if (id < 0) return false;
+    const idx: usize = @intCast(id);
+    if (idx >= ts.float_texs.items.len) return false;
+    if (depth > 16) return true;
+    return switch (ts.float_texs.items[idx]) {
+        .constant => false,
+        .scale => |sc| floatTexNeedsDiffs(ts, sc.tex_a, depth + 1) or floatTexNeedsDiffs(ts, sc.tex_b, depth + 1),
+        .mix => |mx| floatTexNeedsDiffs(ts, mx.tex1, depth + 1) or floatTexNeedsDiffs(ts, mx.tex2, depth + 1) or floatTexNeedsDiffs(ts, mx.amount, depth + 1),
+        .direction_mix => |dm| floatTexNeedsDiffs(ts, dm.tex1, depth + 1) or floatTexNeedsDiffs(ts, dm.tex2, depth + 1),
+        else => true,
+    };
+}
+
+fn specTexNeedsDiffs(ts: *const tex.TextureStore, id: i32, depth: u32) bool {
+    if (id < 0) return false;
+    const idx: usize = @intCast(id);
+    if (idx >= ts.spec_texs.items.len) return false;
+    if (depth > 16) return true;
+    return switch (ts.spec_texs.items[idx]) {
+        .constant => false,
+        .scale => |sc| floatTexNeedsDiffs(ts, sc.scale_float_id, depth + 1) or specTexNeedsDiffs(ts, sc.spec_tex_id, depth + 1),
+        .mix => |mx| specTexNeedsDiffs(ts, mx.tex1, depth + 1) or specTexNeedsDiffs(ts, mx.tex2, depth + 1) or floatTexNeedsDiffs(ts, mx.amount, depth + 1),
+        .direction_mix => |dm| specTexNeedsDiffs(ts, dm.tex1, depth + 1) or specTexNeedsDiffs(ts, dm.tex2, depth + 1),
+        else => true,
+    };
+}
+
+fn computeMaterialDiffFlags(ms: *const material.MaterialStore, ts: *const tex.TextureStore, mat_id: i32, depth: u32) u8 {
+    const mat = ms.get(mat_id) orelse return 0;
+    if (depth > 16) return mat_diff_flag_needs_diffs | mat_diff_flag_specular_prop;
+
+    if (mat.data == .none) return 0;
+    if (mat.data == .mix) {
+        const mx = mat.data.mix;
+        var f: u8 = if (floatTexNeedsDiffs(ts, mx.amount_tex, 0)) mat_diff_flag_needs_diffs else 0;
+        f |= computeMaterialDiffFlags(ms, ts, mx.mat_id[0], depth + 1);
+        f |= computeMaterialDiffFlags(ms, ts, mx.mat_id[1], depth + 1);
+        return f;
+    }
+
+    var flags: u8 = 0;
+    if (mat.normal_map_id >= 0 or mat.bump_tex_id >= 0 or mat.displacement_tex_id >= 0) {
+        flags |= mat_diff_flag_needs_diffs;
+    }
+
+    switch (mat.data) {
+        .diffuse => |d| {
+            if (specTexNeedsDiffs(ts, d.reflectance_tex, 0)) flags |= mat_diff_flag_needs_diffs;
+        },
+        .diffuse_transmission => |dt| {
+            if (specTexNeedsDiffs(ts, dt.reflectance_tex, 0) or specTexNeedsDiffs(ts, dt.transmittance_tex, 0))
+                flags |= mat_diff_flag_needs_diffs;
+        },
+        .conductor => |c| {
+            if (specTexNeedsDiffs(ts, c.eta_tex, 0) or
+                specTexNeedsDiffs(ts, c.k_tex, 0) or
+                specTexNeedsDiffs(ts, c.reflectance_tex, 0) or
+                floatTexNeedsDiffs(ts, c.uroughness_tex, 0) or
+                floatTexNeedsDiffs(ts, c.vroughness_tex, 0))
+            {
+                flags |= mat_diff_flag_needs_diffs;
+            }
+            if (!c.baked_tr_valid or c.baked_tr.isSmooth()) flags |= mat_diff_flag_specular_prop;
+        },
+        .dielectric => |d| {
+            if (floatTexNeedsDiffs(ts, d.uroughness_tex, 0) or floatTexNeedsDiffs(ts, d.vroughness_tex, 0))
+                flags |= mat_diff_flag_needs_diffs;
+            if (!d.baked_tr_valid or d.baked_tr.isSmooth()) flags |= mat_diff_flag_specular_prop;
+        },
+        .thin_dielectric => {
+            flags |= mat_diff_flag_specular_prop;
+        },
+        .coated_diffuse => |cd| {
+            if (specTexNeedsDiffs(ts, cd.reflectance_tex, 0) or
+                floatTexNeedsDiffs(ts, cd.uroughness_tex, 0) or
+                floatTexNeedsDiffs(ts, cd.vroughness_tex, 0) or
+                floatTexNeedsDiffs(ts, cd.thickness_tex, 0) or
+                specTexNeedsDiffs(ts, cd.albedo_tex, 0) or
+                floatTexNeedsDiffs(ts, cd.g_tex, 0))
+            {
+                flags |= mat_diff_flag_needs_diffs;
+            }
+            if (!cd.baked_tr_valid or cd.baked_tr.isSmooth()) flags |= mat_diff_flag_specular_prop;
+        },
+        .coated_conductor => |cc| {
+            if (floatTexNeedsDiffs(ts, cc.interface_uroughness_tex, 0) or
+                floatTexNeedsDiffs(ts, cc.interface_vroughness_tex, 0) or
+                floatTexNeedsDiffs(ts, cc.conductor_uroughness_tex, 0) or
+                floatTexNeedsDiffs(ts, cc.conductor_vroughness_tex, 0) or
+                specTexNeedsDiffs(ts, cc.conductor_eta_tex, 0) or
+                specTexNeedsDiffs(ts, cc.conductor_k_tex, 0) or
+                specTexNeedsDiffs(ts, cc.reflectance_tex, 0) or
+                floatTexNeedsDiffs(ts, cc.thickness_tex, 0) or
+                specTexNeedsDiffs(ts, cc.albedo_tex, 0) or
+                floatTexNeedsDiffs(ts, cc.g_tex, 0))
+            {
+                flags |= mat_diff_flag_needs_diffs;
+            }
+            if (!cc.baked_if_tr_valid or cc.baked_if_tr.isSmooth()) flags |= mat_diff_flag_specular_prop;
+        },
+        .hair => |h| {
+            if (specTexNeedsDiffs(ts, h.sigma_a_tex, 0) or
+                specTexNeedsDiffs(ts, h.color_tex, 0) or
+                floatTexNeedsDiffs(ts, h.eumelanin_tex, 0) or
+                floatTexNeedsDiffs(ts, h.pheomelanin_tex, 0) or
+                floatTexNeedsDiffs(ts, h.eta_tex, 0) or
+                floatTexNeedsDiffs(ts, h.beta_m_tex, 0) or
+                floatTexNeedsDiffs(ts, h.beta_n_tex, 0) or
+                floatTexNeedsDiffs(ts, h.alpha_tex, 0))
+            {
+                flags |= mat_diff_flag_needs_diffs;
+            }
+        },
+        .subsurface => |sub| {
+            if (floatTexNeedsDiffs(ts, sub.uroughness_tex, 0) or
+                floatTexNeedsDiffs(ts, sub.vroughness_tex, 0) or
+                specTexNeedsDiffs(ts, sub.reflectance_tex, 0) or
+                specTexNeedsDiffs(ts, sub.mfp_tex, 0) or
+                specTexNeedsDiffs(ts, sub.sigma_a_tex, 0) or
+                specTexNeedsDiffs(ts, sub.sigma_s_tex, 0))
+            {
+                flags |= mat_diff_flag_needs_diffs;
+            }
+            if (!sub.baked_tr_valid or sub.baked_tr.isSmooth()) flags |= mat_diff_flag_specular_prop;
+        },
+        else => {},
+    }
+    return flags;
+}
+
+fn markPureInterfaceGroups(groups: []bvh.ShapeGroup, ms: *const material.MaterialStore) bool {
+    var has_any_interface = false;
+    for (groups) |*g| {
+        if (g.shape_kind == .instance) continue;
+        const is_trans = (g.material_id < 0 or ms.isTransparent(g.material_id));
+        if (is_trans) has_any_interface = true;
+        if (g.area_light_id < 0 and g.alpha_tex_id < 0 and is_trans) {
+            g.flags |= bvh.shape_group_flag_pure_interface;
+        }
+    }
+    return has_any_interface;
+}
+
+fn finalizeSceneAnalysis(s: *Scene) !void {
+    s.materials.bake(&s.textures);
+
+    // 1. Mark pure-interface ShapeGroups on TLAS & all BLASes
+    var has_iface = switch (s.accel) {
+        .bvh => |*b| markPureInterfaceGroups(b.groups, &s.materials),
+        .kdtree => |*k| markPureInterfaceGroups(k.groups, &s.materials),
+    };
+    for (s.blas_list) |blas| {
+        if (markPureInterfaceGroups(blas.groups, &s.materials)) has_iface = true;
+    }
+    s.has_interface_surfaces = has_iface;
+
+    // 2. Ray-differential skip pre-analysis across all materials
+    const n_mats = s.materials.materials.items.len;
+    if (n_mats > 0) {
+        s.mat_diff_flags = try s.allocator.alloc(u8, n_mats);
+        var any_needs = false;
+        for (0..n_mats) |idx| {
+            const fl = computeMaterialDiffFlags(&s.materials, &s.textures, @intCast(idx), 0);
+            s.mat_diff_flags[idx] = fl;
+            if ((fl & mat_diff_flag_needs_diffs) != 0) any_needs = true;
+        }
+        s.has_textures_or_bump = any_needs;
+        // GBufferFilm computes dpdx/dpdy differentials even when no material is textured
+        s.needs_ray_diffs = any_needs or (s.film.kind == .gbuffer);
+    } else {
+        s.has_textures_or_bump = false;
+        s.needs_ray_diffs = (s.film.kind == .gbuffer);
+    }
+}
+
+// ============================================================================
+// 13. Public Scene Loading Entrypoints
+// ============================================================================
+
+fn ensureThreadPool(opts: SceneOverrides) void {
+    if (opts.n_threads > 0) {
+        thread.setNumThreads(@intCast(opts.n_threads));
+    } else if (thread.getNumThreads() <= 1 and thread.getCpuCount() > 1) {
+        thread.setNumThreads(0);
+    }
+}
+
+fn finalizeBuilderIntoScene(
+    b: *SceneBuilder,
+    parse_sec: f64,
+    out_err: ?*ParseError,
+) LoadError!Scene {
+    const t_build0 = thread.monotonicSeconds();
+    const alloc = b.allocator;
+
+    var s = Scene{
+        .allocator = alloc,
+        .color_space = spec.getColorSpace(.srgb),
+    };
+    errdefer s.deinit();
+
+    b.computeRenderXform();
+    s.render_from_world = b.render_from_world;
+    s.world_from_render = b.world_from_render;
+    s.disable_pixel_jitter = b.disable_pixel_jitter;
+    s.disable_wavelength_jitter = b.disable_wavelength_jitter;
+    s.disable_texture_filtering = b.disable_texture_filtering;
+    s.disable_image_textures = b.disable_image_textures;
+    s.force_diffuse = b.force_diffuse;
+    s.use_wavefront = b.use_wavefront;
+    s.compact_meshes = b.opts.compact_meshes;
+    s.quick = b.opts.quick;
+    s.pixel_stats = b.opts.pixel_stats;
+    s.record_pixel_statistics = b.opts.record_pixel_statistics;
+    s.fullscreen = b.opts.fullscreen;
+    s.pixel_material_override = b.opts.pixel_material_override;
+    s.parse_time_sec = parse_sec;
+
+    if (b.opts.mse_reference_image) |p| {
+        if (p.len > 0) s.mse_reference_image = try alloc.dupe(u8, p);
+    }
+    if (b.opts.mse_reference_out) |p| {
+        if (p.len > 0) s.mse_reference_out = try alloc.dupe(u8, p);
+    }
+    if (b.opts.display_server) |p| {
+        if (p.len > 0) s.display_server = try alloc.dupe(u8, p);
+    }
+
+    buildFilmSamplerIntegrator(b, &s) catch |err| {
+        if (out_err) |oe| oe.setError(.{}, "failed to initialize film/sampler/integrator ({s})", .{@errorName(err)});
+        return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
+    };
+
+    loadAllAssetsParallel(b, &s) catch |err| {
+        if (out_err) |oe| oe.setError(.{}, "failed to load scene assets ({s})", .{@errorName(err)});
+        return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
+    };
+    transferLightImagesToScene(b, &s) catch return LoadError.OutOfMemory;
+    buildAllTextures(b, &s) catch return LoadError.OutOfMemory;
+    buildAllMaterials(b, &s) catch return LoadError.OutOfMemory;
+    buildAllMedia(b, &s) catch |err| {
+        if (out_err) |oe| oe.setError(.{}, "failed to build participating media ({s})", .{@errorName(err)});
+        return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
+    };
+    buildCamera(b, &s) catch |err| {
+        if (out_err) |oe| oe.setError(b.cam_loc, "failed to initialize camera ({s})", .{@errorName(err)});
+        return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
+    };
+    buildGeometryAndLights(b, &s) catch |err| {
+        if (out_err) |oe| oe.setError(.{}, "failed to build scene geometry / accelerator ({s})", .{@errorName(err)});
+        return if (err == error.OutOfMemory) LoadError.OutOfMemory else LoadError.InvalidScene;
+    };
+    finalizeSceneAnalysis(&s) catch return LoadError.OutOfMemory;
+
+    s.build_time_sec = thread.monotonicSeconds() - t_build0;
+    return s;
+}
+
+/// Load and build a complete `Scene` from one or more `.pbrt` files (empty slice reads stdin `"-"`).
+pub fn loadScene(
+    allocator: std.mem.Allocator,
+    filenames: []const []const u8,
+    opts: SceneOverrides,
+    out_err: ?*ParseError,
+) LoadError!Scene {
+    if (out_err) |oe| oe.reset();
+    ensureThreadPool(opts);
+
+    const first_path: []const u8 = if (filenames.len > 0) filenames[0] else "-";
+    const root_dir = pathDirnameAlloc(allocator, first_path) catch return LoadError.OutOfMemory;
+    defer allocator.free(root_dir);
+
+    var b = SceneBuilder.init(allocator, root_dir, opts) catch return LoadError.OutOfMemory;
+    defer b.deinit();
+
+    var target = setupParserTarget(&b);
+    b.active_target = &target;
+
+    const t0 = thread.monotonicSeconds();
+    var perr: ParseError = .{};
+    const parsed = parser.parseFiles(allocator, filenames, &target, &perr);
+    const parse_sec = thread.monotonicSeconds() - t0;
+
+    if (!parsed or b.had_error) {
+        if (out_err) |oe| {
+            if (b.err.has_error) {
+                oe.copyFrom(&b.err);
+            } else if (perr.has_error) {
+                oe.copyFrom(&perr);
+            } else {
+                oe.setError(.{ .filename = first_path }, "scene parse failed", .{});
+            }
+        }
+        return LoadError.ParseFailed;
+    }
+
+    return finalizeBuilderIntoScene(&b, parse_sec, out_err);
+}
+
+/// Convenience wrapper to load and build a `Scene` from a single `.pbrt` file path.
+pub fn loadSceneFile(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    opts: SceneOverrides,
+    out_err: ?*ParseError,
+) LoadError!Scene {
+    const single = [_][]const u8{path};
+    return loadScene(allocator, &single, opts, out_err);
+}
+
+/// Load and build a complete `Scene` directly from an in-memory `.pbrt` source string.
+pub fn loadSceneString(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    filename: []const u8,
+    opts: SceneOverrides,
+    out_err: ?*ParseError,
+) LoadError!Scene {
+    if (out_err) |oe| oe.reset();
+    ensureThreadPool(opts);
+
+    const eff_name = if (filename.len > 0) filename else "<string>";
+    const root_dir = pathDirnameAlloc(allocator, eff_name) catch return LoadError.OutOfMemory;
+    defer allocator.free(root_dir);
+
+    var b = SceneBuilder.init(allocator, root_dir, opts) catch return LoadError.OutOfMemory;
+    defer b.deinit();
+
+    var target = setupParserTarget(&b);
+    b.active_target = &target;
+
+    const t0 = thread.monotonicSeconds();
+    var perr: ParseError = .{};
+    const parsed = parser.parseString(allocator, src, eff_name, &target, &perr);
+    const parse_sec = thread.monotonicSeconds() - t0;
+
+    if (!parsed or b.had_error) {
+        if (out_err) |oe| {
+            if (b.err.has_error) {
+                oe.copyFrom(&b.err);
+            } else if (perr.has_error) {
+                oe.copyFrom(&perr);
+            } else {
+                oe.setError(.{ .filename = eff_name }, "scene parse failed", .{});
+            }
+        }
+        return LoadError.ParseFailed;
+    }
+
+    return finalizeBuilderIntoScene(&b, parse_sec, out_err);
+}
+
+// ============================================================================
+// 14. Comprehensive Unit Tests (FP32 & FP64, Zero-Leak via std.testing.allocator)
+// ============================================================================
+
+const test_scene_full =
+    \\Option "rendercoordsys" "world"
+    \\LookAt 0 0 -6  0 0 0  0 1 0
+    \\Camera "perspective" "float fov" [ 45 ]
+    \\PixelFilter "mitchell" "float xradius" [ 2 ] "float yradius" [ 2 ]
+    \\Film "rgb"
+    \\    "integer xresolution" [ 64 ]
+    \\    "integer yresolution" [ 48 ]
+    \\    "string filename" "test_out.exr"
+    \\Sampler "zsobol" "integer pixelsamples" [ 8 ]
+    \\Integrator "volpath" "integer maxdepth" [ 7 ] "string lightsampler" "bvh" "bool regularize" true
+    \\Accelerator "bvh" "string splitmethod" "sah"
+    \\
+    \\WorldBegin
+    \\
+    \\# Participating medium
+    \\MakeNamedMedium "fog" "string type" "homogeneous"
+    \\    "rgb sigma_a" [ 0.05 0.05 0.05 ]
+    \\    "rgb sigma_s" [ 0.15 0.15 0.15 ]
+    \\    "float scale" [ 1.0 ]
+    \\    "float g" [ 0.2 ]
+    \\
+    \\# Procedural textures
+    \\Texture "checker_tex" "spectrum" "checkerboard"
+    \\    "rgb tex1" [ 0.8 0.2 0.2 ]
+    \\    "rgb tex2" [ 0.2 0.2 0.8 ]
+    \\    "float uscale" [ 4 ] "float vscale" [ 4 ]
+    \\Texture "mix_amt" "float" "constant" "float value" [ 0.5 ]
+    \\
+    \\# Materials: diffuse, dielectric, subsurface, mix, interface
+    \\MakeNamedMaterial "matte_red" "string type" "diffuse" "rgb reflectance" [ 0.7 0.2 0.2 ]
+    \\MakeNamedMaterial "glass" "string type" "dielectric" "float eta" [ 1.5 ] "float roughness" [ 0.0 ]
+    \\MakeNamedMaterial "skin" "string type" "subsurface"
+    \\    "string name" "Wholemilk" "float scale" [ 1.0 ] "float eta" [ 1.33 ]
+    \\MakeNamedMaterial "blended" "string type" "mix"
+    \\    "string materials" [ "matte_red" "glass" ]
+    \\    "texture amount" "mix_amt"
+    \\MakeNamedMaterial "med_bound" "string type" "interface"
+    \\
+    \\# Non-area lights
+    \\LightSource "infinite" "rgb L" [ 0.3 0.3 0.4 ]
+    \\LightSource "point" "point3 from" [ 0 4 -2 ] "rgb I" [ 20 20 20 ]
+    \\LightSource "distant" "point3 from" [ 1 2 -1 ] "point3 to" [ 0 0 0 ] "rgb L" [ 1 1 1 ]
+    \\
+    \\# Area light on triangle mesh at z = 3
+    \\AttributeBegin
+    \\    AreaLightSource "diffuse" "rgb L" [ 5 5 5 ] "bool twosided" true
+    \\    NamedMaterial "matte_red"
+    \\    Shape "trianglemesh"
+    \\        "integer indices" [ 0 1 2  0 2 3 ]
+    \\        "point3 P" [ -1 -1 3   1 -1 3   1 1 3   -1 1 3 ]
+    \\        "point2 uv" [ 0 0  1 0  1 1  0 1 ]
+    \\AttributeEnd
+    \\
+    \\# Pure interface plane at z = -2 transitioning vacuum -> fog
+    \\AttributeBegin
+    \\    NamedMaterial "med_bound"
+    \\    MediumInterface "fog" ""
+    \\    Shape "trianglemesh"
+    \\        "integer indices" [ 0 1 2  0 2 3 ]
+    \\        "point3 P" [ -2 -2 -2   2 -2 -2   2 2 -2   -2 2 -2 ]
+    \\AttributeEnd
+    \\
+    \\# Diffuse textured sphere at (0, 0, 0)
+    \\AttributeBegin
+    \\    Material "diffuse" "texture reflectance" "checker_tex"
+    \\    Shape "sphere" "float radius" [ 0.8 ]
+    \\AttributeEnd
+    \\
+    \\# Subsurface sphere at (3, 0, 0)
+    \\AttributeBegin
+    \\    Translate 3 0 0
+    \\    NamedMaterial "skin"
+    \\    Shape "sphere" "float radius" [ 0.7 ]
+    \\AttributeEnd
+    \\
+    \\# Mix material sphere at (-3, 0, 0)
+    \\AttributeBegin
+    \\    Translate -3 0 0
+    \\    NamedMaterial "blended"
+    \\    Shape "sphere" "float radius" [ 0.6 ]
+    \\AttributeEnd
+    \\
+    \\# Bilinear patch at (0, 2.5, 0)
+    \\AttributeBegin
+    \\    NamedMaterial "matte_red"
+    \\    Shape "bilinearmesh"
+    \\        "point3 P" [ -0.5 2.5 -0.5   0.5 2.5 -0.5   -0.5 2.5 0.5   0.5 2.5 0.5 ]
+    \\        "integer indices" [ 0 1 2 3 ]
+    \\AttributeEnd
+    \\
+    \\# Cubic Bezier curve at (0, -2.5, 0)
+    \\AttributeBegin
+    \\    NamedMaterial "matte_red"
+    \\    Shape "curve" "string type" "cylinder" "string basis" "bezier" "integer degree" [ 3 ]
+    \\        "float width0" [ 0.1 ] "float width1" [ 0.05 ]
+    \\        "point3 P" [ -0.5 -2.5 0   -0.2 -2.3 0   0.2 -2.7 0   0.5 -2.5 0 ]
+    \\AttributeEnd
+    \\
+    \\# ObjectBegin / ObjectInstance at (0, 0, 1.8)
+    \\ObjectBegin "inst_box"
+    \\    NamedMaterial "glass"
+    \\    Shape "trianglemesh"
+    \\        "integer indices" [ 0 1 2 ]
+    \\        "point3 P" [ -0.4 -0.4 0   0.4 -0.4 0   0 0.4 0 ]
+    \\ObjectEnd
+    \\
+    \\AttributeBegin
+    \\    Translate 0 0 1.8
+    \\    ObjectInstance "inst_box"
+    \\AttributeEnd
+    \\
+;
+
+test "Scene full inline load, queries, interface pass-through, BSDF/BSSRDF, Vertex Drop & zero leaks" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    var perr: ParseError = .{};
+    var opts = SceneOverrides.default();
+    opts.compact_meshes = true;
+    opts.quiet = true;
+
+    var scene = try loadSceneString(alloc, test_scene_full, "inline_full.pbrt", opts, &perr);
+    defer scene.deinit();
+
+    // Verify parsed options & scene entities
+    try t.expectEqual(@as(i32, 64), scene.film.full_resolution.x);
+    try t.expectEqual(@as(i32, 48), scene.film.full_resolution.y);
+    try t.expectEqualStrings("test_out.exr", scene.outputFilename());
+    try t.expectEqual(@as(i32, 8), scene.effectiveSpp());
+    try t.expectEqual(IntegratorKind.volpath, scene.integrator.kind);
+    try t.expectEqual(@as(i32, 7), scene.integrator.max_depth);
+    try t.expect(scene.integrator.regularize);
+    try t.expectEqual(lights.LightSamplerKind.bvh, scene.integrator.light_sampler_kind);
+    try t.expect(scene.camera.film == scene.film);
+    try t.expect(scene.has_interface_surfaces);
+    try t.expect(scene.has_textures_or_bump);
+    try t.expect(scene.needs_ray_diffs);
+    try t.expectEqual(@as(usize, 1), scene.blas_list.len);
+    try t.expectEqual(@as(i64, 1), scene.n_instances);
+    // Lights: 2 area triangles + infinite + point + distant = 5 lights
+    try t.expectEqual(@as(usize, 5), scene.lights.len);
+    try t.expectEqual(@as(usize, 1), scene.infinite_lights.len);
+    try t.expect(scene.light_sampler != null);
+
+    // Vertex Drop check: non-area-light tri meshes should have dropped positions!
+    var dropped_count: usize = 0;
+    var kept_count: usize = 0;
+    for (scene.tri_meshes) |tm| {
+        if (tm.positions_dropped) dropped_count += 1 else kept_count += 1;
+    }
+    try t.expect(dropped_count >= 1); // interface plane + inst_box tri
+    try t.expect(kept_count >= 1); // area-light tri mesh kept positions
+
+    // 1. intersect() hits pure interface plane first at z = -2 (t = 3 from z = -5)
+    const r_center = Ray.init(Vec3.init(0.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);
+    const h_iface = scene.intersect(r_center, 100.0) orelse return error.TestUnexpectedResult;
+    try t.expect(h_iface.is_interface);
+    try t.expectApproxEqAbs(@as(Float, 3.0), h_iface.t_hit, 1e-3);
+    try t.expect(h_iface.medium_interface.isTransition());
+
+    // 2. intersectP() matches pbrt-v4 Unoccluded: stops at interface plane at z = -2 (t = 3)
+    try t.expect(!scene.intersectP(r_center, 2.5)); // stops before z=-2 interface
+    try t.expect(scene.intersectP(r_center, 3.5)); // hits z=-2 interface at t=3
+    try t.expect(scene.intersectP(r_center, 5.0)); // hits before/at sphere
+
+    // 3. intersectTr() skips pure interface, enters fog medium, accumulates Tr < 1, hits textured diffuse sphere!
+    var swl = spec.sampleVisibleWavelengths(0.42);
+    var rng = PbrtRNG.init(77, 13);
+    const tr_res = scene.intersectTr(r_center, 100.0, shapes.alpha_u_hash, &rng, &swl);
+    const h_sph = tr_res.hit orelse return error.TestUnexpectedResult;
+    try t.expect(!h_sph.is_interface);
+    try t.expectApproxEqAbs(@as(Float, 4.2), h_sph.t_hit, 1e-2);
+    try t.expect(tr_res.tr[0] >= 0.0 and tr_res.tr[0] <= 1.0 + 1e-3);
+
+    // 4. evalBsdf & evalAlbedo on textured diffuse sphere
+    var si_sph = h_sph.si;
+    const albedo = scene.evalAlbedo(&si_sph, &swl);
+    try t.expect(spec.specAnyNonzero(albedo));
+    var opt_bssrdf: ?TabulatedBSSRDF = null;
+    const bsdf = scene.evalBsdf(&si_sph, &swl, -1.0, true, .radiance, &opt_bssrdf) orelse return error.TestUnexpectedResult;
+    try t.expect(bsdf.isDiffuse());
+    try t.expect(opt_bssrdf == null);
+
+    // 5. Subsurface sphere at (3, 0, 0): evalBsdf returns BSDF + TabulatedBSSRDF, sampleBssrdfSp probes geometry!
+    const r_sub = Ray.init(Vec3.init(3.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);
+    const h_sub = scene.intersect(r_sub, 100.0) orelse return error.TestUnexpectedResult;
+    var si_sub = h_sub.si;
+    var bssrdf_out: ?TabulatedBSSRDF = null;
+    const bsdf_sub = scene.evalBsdf(&si_sub, &swl, -1.0, true, .radiance, &bssrdf_out) orelse return error.TestUnexpectedResult;
+    try t.expect(bsdf_sub.isValid());
+    const tab_bssrdf = bssrdf_out orelse return error.TestUnexpectedResult;
+    const direct_bssrdf = scene.getBssrdf(&si_sub, &swl);
+    try t.expect(direct_bssrdf != null);
+    // Try probing until a hit inside the sphere succeeds
+    var got_sp = false;
+    var probe_rng = PbrtRNG.init(99, 101);
+    for (0..32) |_| {
+        if (scene.sampleBssrdfSp(si_sub.material_id, &tab_bssrdf, 0.0, probe_rng.nextFloat(), Vec2.init(probe_rng.nextFloat(), probe_rng.nextFloat()), null)) |sp| {
+            try t.expect(sp.valid and spec.specAnyNonzero(sp.pdf));
+            got_sp = true;
+            break;
+        }
+    }
+    try t.expect(got_sp);
+
+    // 6. Mix material sphere at (-3, 0, 0)
+    const r_mix = Ray.init(Vec3.init(-3.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);
+    const h_mix = scene.intersect(r_mix, 100.0) orelse return error.TestUnexpectedResult;
+    var si_mix0 = h_mix.si;
+    var si_mix1 = h_mix.si;
+    const b0 = scene.evalBsdf(&si_mix0, &swl, 0.1, true, .radiance, null) orelse return error.TestUnexpectedResult;
+    const b1 = scene.evalBsdf(&si_mix1, &swl, 0.9, true, .radiance, null) orelse return error.TestUnexpectedResult;
+    try t.expect(b0.isDiffuse() != b1.isDiffuse());
+
+    // 7. trVisibility across interface & occluded by sphere
+    const vis_clear = scene.trVisibility(Vec3.init(0.0, 0.0, -5.0), Vec3.init(0.0, 0.0, -1.5), 0.0, -1, shapes.alpha_u_hash, &rng, &swl);
+    try t.expect(spec.specAnyNonzero(vis_clear)); // passes z=-2 interface without occlusion!
+    const vis_blocked = scene.trVisibility(Vec3.init(0.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 5.0), 0.0, -1, shapes.alpha_u_hash, &rng, &swl);
+    try t.expect(spec.specIsZero(vis_blocked)); // blocked by opaque sphere at origin
+
+    // 8. Hit ObjectInstance at (0, 0, 1.8) from behind the origin sphere
+    const r_inst = Ray.init(Vec3.init(0.0, 0.0, 1.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);
+    const h_inst = scene.intersect(r_inst, 10.0) orelse return error.TestUnexpectedResult;
+    try t.expectApproxEqAbs(@as(Float, 0.8), h_inst.t_hit, 1e-3);
+}
+
+test "Scene KdTree accelerator, CLI overrides (force_diffuse, quick, crop_window, integrator_override) & strict ObjectInstance rejection" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // 1. CLI overrides + KdTree accelerator override
+    var opts = SceneOverrides.default();
+    opts.quiet = true;
+    opts.spp_override = 4;
+    opts.integrator_override = "ao";
+    opts.max_depth_override = 3;
+    opts.outfile_override = "override.exr";
+    opts.accelerator_override = "kdtree";
+    opts.force_diffuse = true;
+    opts.quick = true;
+    opts.crop_window = .{ .pmin = Vec2.init(0.25, 0.25), .pmax = Vec2.init(0.75, 0.75) };
+
+    var scene = try loadSceneString(alloc, test_scene_full, "override.pbrt", opts, null);
+    defer scene.deinit();
+
+    try t.expectEqual(bvh.AcceleratorKind.kdtree, std.meta.activeTag(scene.accel));
+    try t.expectEqual(IntegratorKind.ao, scene.integrator.kind);
+    try t.expectEqual(@as(i32, 3), scene.integrator.max_depth);
+    try t.expectEqual(@as(i32, 1), scene.effectiveSpp()); // quick forces 1 spp
+    try t.expectEqual(@as(i32, 16), scene.film.full_resolution.x); // 64 / 4
+    try t.expectEqual(@as(i32, 12), scene.film.full_resolution.y); // 48 / 4
+    try t.expectEqual(@as(i32, 4), scene.film.pixel_bounds.pmin.x);
+    try t.expectEqual(@as(i32, 12), scene.film.pixel_bounds.pmax.x);
+    try t.expectEqualStrings("override.exr", scene.outputFilename());
+
+    // force_diffuse converts glass ObjectInstance to diffuse BSDF
+    var swl = spec.sampleVisibleWavelengths(0.5);
+    const r_inst = Ray.init(Vec3.init(0.0, 0.0, 1.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);
+    const h_inst = scene.intersect(r_inst, 10.0) orelse return error.TestUnexpectedResult;
+    var si_glass = h_inst.si;
+    const bsdf = scene.evalBsdf(&si_glass, &swl, -1.0, true, .radiance, null) orelse return error.TestUnexpectedResult;
+    try t.expect(bsdf.isDiffuse());
+
+    // 2. Strict pbrt-v4 validation: ObjectInstance inside ObjectBegin MUST fail!
+    const bad_scene =
+        \\WorldBegin
+        \\ObjectBegin "inner"
+        \\    Shape "sphere" "float radius" [ 1 ]
+        \\ObjectEnd
+        \\ObjectBegin "outer"
+        \\    ObjectInstance "inner"
+        \\ObjectEnd
+    ;
+    var perr: ParseError = .{};
+    const res = loadSceneString(alloc, bad_scene, "bad.pbrt", .{ .quiet = true }, &perr);
+    try t.expectError(LoadError.ParseFailed, res);
+    try t.expect(perr.has_error);
+    try t.expect(std.mem.indexOf(u8, perr.message(), "ObjectInstance") != null);
+}
+
+test "Scene all materials, procedural textures, shapes, media, animated transform & GBufferFilm" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    const rich_scene =
+        \\Option "rendercoordsys" "world"
+        \\Camera "orthographic" "float shutteropen" [ 0 ] "float shutterclose" [ 1 ]
+        \\PixelFilter "lanczos" "float xradius" [ 3 ] "float yradius" [ 3 ] "float tau" [ 3 ]
+        \\Film "gbuffer" "integer xresolution" [ 32 ] "integer yresolution" [ 24 ]
+        \\Sampler "stratified" "integer xsamples" [ 2 ] "integer ysamples" [ 2 ]
+        \\Integrator "bdpt" "integer maxdepth" [ 6 ] "string lightsampler" "power"
+        \\
+        \\WorldBegin
+        \\
+        \\MakeNamedMedium "milk" "string type" "homogeneous" "string preset" "Wholemilk"
+        \\MakeNamedMedium "ugrid" "string type" "uniformgrid"
+        \\    "integer nx" [ 2 ] "integer ny" [ 2 ] "integer nz" [ 2 ]
+        \\    "float density" [ 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 ]
+        \\    "rgb sigma_a" [ 0.1 0.1 0.1 ] "rgb sigma_s" [ 0.4 0.4 0.4 ]
+        \\MakeNamedMedium "rgrid" "string type" "rgbgrid"
+        \\    "integer nx" [ 1 ] "integer ny" [ 1 ] "integer nz" [ 1 ]
+        \\    "rgb sigma_a" [ 0.2 0.1 0.05 ] "rgb sigma_s" [ 0.3 0.3 0.3 ]
+        \\
+        \\Texture "f_const" "float" "constant" "float value" [ 0.25 ]
+        \\Texture "f_scale" "float" "scale" "texture tex" "f_const" "float scale" [ 2.0 ]
+        \\Texture "f_mix" "float" "mix" "float tex1" [ 0.1 ] "float tex2" [ 0.9 ] "texture amount" "f_const"
+        \\Texture "f_dmix" "float" "directionmix" "float tex1" [ 0.2 ] "float tex2" [ 0.8 ] "vector3 dir" [ 0 1 0 ]
+        \\Texture "f_bilerp" "float" "bilerp" "float v00" [ 0 ] "float v01" [ 0.5 ] "float v10" [ 0.5 ] "float v11" [ 1 ]
+        \\Texture "f_chk3" "float" "checkerboard" "integer dimension" [ 3 ]
+        \\Texture "f_dots" "float" "dots" "float inside" [ 1 ] "float outside" [ 0 ]
+        \\Texture "f_fbm" "float" "fbm" "integer octaves" [ 4 ] "float roughness" [ 0.5 ]
+        \\Texture "f_wrink" "float" "wrinkled" "integer octaves" [ 4 ]
+        \\Texture "f_wind" "float" "windy"
+        \\Texture "f_marb" "float" "marble" "integer octaves" [ 4 ]
+        \\Texture "s_marb" "spectrum" "marble" "integer octaves" [ 4 ]
+        \\Texture "s_dots" "spectrum" "dots" "rgb inside" [ 0.9 0.1 0.1 ] "rgb outside" [ 0.1 0.9 0.1 ]
+        \\Texture "s_bilerp" "spectrum" "bilerp" "rgb v00" [ 1 0 0 ] "rgb v01" [ 0 1 0 ] "rgb v10" [ 0 0 1 ] "rgb v11" [ 1 1 1 ]
+        \\
+        \\LightSource "spot" "point3 from" [ 0 5 0 ] "point3 to" [ 0 0 0 ] "rgb I" [ 10 10 10 ] "float coneangle" [ 40 ]
+        \\
+        \\# Conductor cylinder at (0, 0, 0)
+        \\AttributeBegin
+        \\    Material "conductor" "float roughness" [ 0.1 ] "texture bumpmap" "f_fbm"
+        \\    Shape "cylinder" "float radius" [ 0.5 ] "float zmin" [ -1 ] "float zmax" [ 1 ]
+        \\AttributeEnd
+        \\
+        \\# CoatedDiffuse disk at (2, 0, 0)
+        \\AttributeBegin
+        \\    Translate 2 0 0
+        \\    Material "coateddiffuse" "texture reflectance" "s_marb" "float roughness" [ 0.05 ]
+        \\    Shape "disk" "float height" [ 0 ] "float radius" [ 0.8 ]
+        \\AttributeEnd
+        \\
+        \\# CoatedConductor + ThinDielectric + DiffuseTransmission + Hair
+        \\AttributeBegin
+        \\    Translate 4 0 0
+        \\    Material "coatedconductor" "float interface.roughness" [ 0.05 ] "float conductor.roughness" [ 0.1 ]
+        \\    Shape "sphere" "float radius" [ 0.5 ]
+        \\AttributeEnd
+        \\
+        \\AttributeBegin
+        \\    Translate 6 0 0
+        \\    Material "thindielectric" "float eta" [ 1.5 ]
+        \\    Shape "sphere" "float radius" [ 0.5 ]
+        \\AttributeEnd
+        \\
+        \\AttributeBegin
+        \\    Translate 8 0 0
+        \\    Material "diffusetransmission" "texture reflectance" "s_dots" "texture transmittance" "s_bilerp"
+        \\    Shape "sphere" "float radius" [ 0.5 ]
+        \\AttributeEnd
+        \\
+        \\AttributeBegin
+        \\    Translate 10 0 0
+        \\    Material "hair" "float eumelanin" [ 1.3 ] "float beta_m" [ 0.3 ] "float beta_n" [ 0.3 ]
+        \\    Shape "curve" "string type" "ribbon" "string basis" "bspline" "integer degree" [ 3 ]
+        \\        "float width" [ 0.1 ]
+        \\        "point3 P" [ -0.5 0 0  -0.2 0.1 0  0.2 -0.1 0  0.5 0 0 ]
+        \\        "normal N" [ 0 0 -1  0 0 -1 ]
+        \\AttributeEnd
+        \\
+        \\# LoopSubdiv cube tetrahedron at (12, 0, 0)
+        \\AttributeBegin
+        \\    Translate 12 0 0
+        \\    Material "diffuse" "rgb reflectance" [ 0.6 0.6 0.6 ]
+        \\    Shape "loopsubdiv" "integer levels" [ 1 ]
+        \\        "integer indices" [ 0 1 2  0 2 3  0 3 1  1 3 2 ]
+        \\        "point3 P" [ 0 0.5 0  -0.5 -0.5 0.5  0.5 -0.5 0.5  0 -0.5 -0.5 ]
+        \\AttributeEnd
+        \\
+        \\# Animated sphere via TransformTimes + ActiveTransform
+        \\AttributeBegin
+        \\    TransformTimes 0 1
+        \\    ActiveTransform StartTime
+        \\    Translate 14 0 0
+        \\    ActiveTransform EndTime
+        \\    Translate 14 1 0
+        \\    ActiveTransform All
+        \\    Material "diffuse" "rgb reflectance" [ 0.3 0.7 0.3 ]
+        \\    Shape "sphere" "float radius" [ 0.4 ]
+        \\AttributeEnd
+        \\
+    ;
+
+    var perr: ParseError = .{};
+    var scene = try loadSceneString(alloc, rich_scene, "rich.pbrt", .{ .quiet = true }, &perr);
+    defer scene.deinit();
+
+    try t.expectEqual(fc.FilmKind.gbuffer, scene.film.kind);
+    try t.expectEqual(fc.CameraKind.orthographic, scene.camera.kind);
+    try t.expectEqual(sampling.SamplerKind.stratified, scene.sampler.kind);
+    try t.expectEqual(IntegratorKind.bdpt, scene.integrator.kind);
+    try t.expectEqual(lights.LightSamplerKind.power, scene.integrator.light_sampler_kind);
+    try t.expectEqual(@as(usize, 3), scene.media.items.items.len);
+    try t.expectEqual(@as(i64, 1), scene.n_instances); // animated sphere wrapped in anon proto!
+
+    var swl = spec.sampleVisibleWavelengths(0.5);
+    // Test intersections & BSDF evaluation across all 7 shapes/materials
+    const test_rays = [_]Ray{
+        Ray.init(Vec3.init(0.0, -5.0, 0.0), Vec3.init(0.0, 1.0, 0.0), 0.0, -1), // conductor cylinder (Z-axis)
+        Ray.init(Vec3.init(2.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1), // coateddiffuse disk
+        Ray.init(Vec3.init(4.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1), // coatedconductor sphere
+        Ray.init(Vec3.init(6.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1), // thindielectric sphere
+        Ray.init(Vec3.init(8.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1), // diffusetransmission sphere
+        Ray.init(Vec3.init(10.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1), // hair ribbon bspline curve
+        Ray.init(Vec3.init(12.0, -0.1, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1), // loopsubdiv mesh
+    };
+    for (test_rays) |ray| {
+        const h = scene.intersect(ray, 20.0) orelse return error.TestUnexpectedResult;
+        var si = h.si;
+        const bsdf = scene.evalBsdf(&si, &swl, -1.0, true, .radiance, null) orelse return error.TestUnexpectedResult;
+        try t.expect(bsdf.isValid());
+    }
+
+    // Animated sphere at x=14: at time=0 centered at y=0; at time=1 centered at y=1!
+    const r_t0 = Ray.init(Vec3.init(14.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);
+    const r_t1 = Ray.init(Vec3.init(14.0, 1.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 1.0, -1);
+    try t.expect(scene.intersect(r_t0, 20.0) != null);
+    try t.expect(scene.intersect(r_t1, 20.0) != null);
+    const r_miss_t1 = Ray.init(Vec3.init(14.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 1.0), 1.0, -1);
+    try t.expect(scene.intersect(r_miss_t1, 20.0) == null);
+}

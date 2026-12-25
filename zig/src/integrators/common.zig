@@ -1,0 +1,117 @@
+// zig/src/integrators/common.zig — Shared integrator helpers & RenderStats contract.
+const types = @import("../sys/types.zig");
+const math = @import("../sys/math.zig");
+const vm = @import("../core/vecmath.zig");
+const spec = @import("../core/spectrum.zig");
+const bxdf = @import("../core/bxdf.zig");
+const shapes = @import("../geo/shapes.zig");
+const sc = @import("../scene/scene.zig");
+
+const Float = types.Float;
+const Vec3 = vm.Vec3;
+const Ray = vm.Ray;
+const RayDiff = vm.RayDiff;
+const SurfaceInteraction = vm.SurfaceInteraction;
+const SampledSpectrum = spec.SampledSpectrum;
+const BxDFFlags = bxdf.BxDFFlags;
+
+pub const shadow_eps: Float = 1e-4;
+
+pub const RenderStats = struct {
+    render_time_sec: f64 = 0.0,
+    total_rays: i64 = 0,
+    samples_completed: i64 = 0,
+    splat_scale: Float = 1.0,
+};
+
+/// SurfaceInteraction::SpawnRay with specular ray-differential propagation.
+/// `eta` is the sampled relative index (including on exit); incident direction
+/// derivative is multiplied by `eta`, not `1/eta`.
+pub inline fn spawnRayDiff(
+    si: *const SurfaceInteraction,
+    rayi: *const RayDiff,
+    wi: Vec3,
+    flags: BxDFFlags,
+    eta: Float,
+) RayDiff {
+    var medium: i32 = rayi.ray.medium_id;
+    if (si.medium_inside != si.medium_outside) {
+        medium = if (Vec3.dot(wi, si.n) > 0.0) si.medium_outside else si.medium_inside;
+    }
+    var rd = RayDiff{
+        .ray = vm.spawnRay(si.p, si.p_err, si.n, si.time, wi, medium),
+        .has_diffs = false,
+    };
+    const is_spec_refl = flags.eql(BxDFFlags.specular_reflection);
+    const is_spec_trans = flags.eql(BxDFFlags.specular_transmission);
+    if (!rayi.has_diffs or (!is_spec_refl and !is_spec_trans)) return rd;
+
+    var n = si.shading.n;
+    var dndx = Vec3.add(Vec3.scale(si.shading.dndu, si.dudx), Vec3.scale(si.shading.dndv, si.dvdx));
+    var dndy = Vec3.add(Vec3.scale(si.shading.dndu, si.dudy), Vec3.scale(si.shading.dndv, si.dvdy));
+    const dwodx = Vec3.sub(Vec3.neg(rayi.rx_d), si.wo);
+    const dwody = Vec3.sub(Vec3.neg(rayi.ry_d), si.wo);
+    if (is_spec_trans and Vec3.dot(si.wo, n) < 0.0) {
+        n = Vec3.neg(n);
+        dndx = Vec3.neg(dndx);
+        dndy = Vec3.neg(dndy);
+    }
+    const wo_n = Vec3.dot(si.wo, n);
+    const dx = Vec3.dot(dwodx, n) + Vec3.dot(si.wo, dndx);
+    const dy = Vec3.dot(dwody, n) + Vec3.dot(si.wo, dndy);
+    rd.rx_o = Vec3.add(si.p, si.dpdx);
+    rd.ry_o = Vec3.add(si.p, si.dpdy);
+    if (is_spec_refl) {
+        rd.rx_d = Vec3.add(
+            Vec3.sub(wi, dwodx),
+            Vec3.scale(Vec3.add(Vec3.scale(dndx, wo_n), Vec3.scale(n, dx)), 2.0),
+        );
+        rd.ry_d = Vec3.add(
+            Vec3.sub(wi, dwody),
+            Vec3.scale(Vec3.add(Vec3.scale(dndy, wo_n), Vec3.scale(n, dy)), 2.0),
+        );
+    } else {
+        const wi_n = Vec3.dot(wi, n);
+        if (wi_n == 0.0 or eta == 0.0) return rd;
+        const mu = wo_n / eta - math.cfFabs(wi_n);
+        const dmu = (1.0 / eta) + (1.0 / (eta * eta)) * wo_n / wi_n;
+        rd.rx_d = Vec3.add(
+            Vec3.sub(wi, Vec3.scale(dwodx, eta)),
+            Vec3.add(Vec3.scale(dndx, mu), Vec3.scale(n, dx * dmu)),
+        );
+        rd.ry_d = Vec3.add(
+            Vec3.sub(wi, Vec3.scale(dwody, eta)),
+            Vec3.add(Vec3.scale(dndy, mu), Vec3.scale(n, dy * dmu)),
+        );
+    }
+    rd.has_diffs = Vec3.lenSq(rd.rx_d) <= 1e16 and Vec3.lenSq(rd.ry_d) <= 1e16 and
+        Vec3.lenSq(rd.rx_o) <= 1e16 and Vec3.lenSq(rd.ry_o) <= 1e16;
+    return rd;
+}
+
+/// Per-bounce surface weight before multiplying beta or adjoint factor.
+/// Rounding abs_cos / pdf first can flip the roulette test at 1.
+pub inline fn surfaceWeight(f: SampledSpectrum, abs_cos: Float, pdf: Float) SampledSpectrum {
+    return (f * spec.specSplat(abs_cos)) / spec.specSplat(pdf);
+}
+
+/// Whole-segment occlusion check (matches v4 Integrator::Unoccluded).
+pub inline fn surfaceUnoccluded(
+    scene: *const sc.Scene,
+    p0: Vec3,
+    err0: Vec3,
+    n0: Vec3,
+    p1: Vec3,
+    err1: Vec3,
+    n1: Vec3,
+    time: Float,
+    ray_count: *i64,
+) bool {
+    const origin = vm.offsetRayOrigin(p0, err0, n0, Vec3.sub(p1, p0));
+    const target = vm.offsetRayOrigin(p1, err1, n1, Vec3.sub(origin, p1));
+    const segment = Vec3.sub(target, origin);
+    const dist2 = Vec3.lenSq(segment);
+    if (!(dist2 > 0.0) or !math.cfIsfinite(dist2)) return true;
+    ray_count.* += 1;
+    return !scene.intersectPAlpha(Ray.init(origin, segment, time, -1), 1.0 - shadow_eps, shapes.alpha_u_hash);
+}

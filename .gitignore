@@ -13,6 +13,12 @@ v4o/build*/
 # C++20 Zero-CRT port (cpp/)
 cpp/build*/
 
+# Zig Zero-CRT port (zig/)
+zig/build*/
+zig/zig-out/
+zig/.zig-cache/
+zig/data/*.bin
+
 # LLVM IR (ll/)
 ll/build/
 ll/build-double/

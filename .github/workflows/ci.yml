@@ -1,4 +1,4 @@
-# Builds and tests all 5 ports (c/, cs/, ll/, v4o/, cpp/) across 5 targets:
+# Builds and tests all 6 ports (c/, cs/, ll/, v4o/, cpp/, zig/) across 5 targets:
 # linux-x64, linux-arm64, windows-x64, windows-arm64, macos-arm64.
 name: CI
 
@@ -18,6 +18,7 @@ permissions:
 
 env:
   LLVM_VER: "23.1.7"
+  ZIG_VER: "0.17.1"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -33,6 +34,7 @@ jobs:
       ll: ${{ steps.filter.outputs.ll }}
       v4o: ${{ steps.filter.outputs.v4o }}
       cpp: ${{ steps.filter.outputs.cpp }}
+      zig: ${{ steps.filter.outputs.zig }}
     steps:
       - name: Check changed paths
         id: filter
@@ -46,7 +48,8 @@ jobs:
             echo "ll=true" >> "$GITHUB_OUTPUT"
             echo "v4o=true" >> "$GITHUB_OUTPUT"
             echo "cpp=true" >> "$GITHUB_OUTPUT"
-            echo "Selected jobs: c=true cs=true ll=true v4o=true cpp=true (full run)"
+            echo "zig=true" >> "$GITHUB_OUTPUT"
+            echo "Selected jobs: c=true cs=true ll=true v4o=true cpp=true zig=true (full run)"
             exit 0
           }
 
@@ -74,15 +77,17 @@ jobs:
             run_all
           fi
 
-          c=false; cs=false; ll=false; v4o=false; cpp=false
+          c=false; cs=false; ll=false; v4o=false; cpp=false; zig=false
           printf '%s\n' "$FILES" | grep -qE '^c/' && c=true || true
           printf '%s\n' "$FILES" | grep -qE '^cs/' && cs=true || true
           printf '%s\n' "$FILES" | grep -qE '^ll/' && ll=true || true
           printf '%s\n' "$FILES" | grep -qE '^v4o/' && v4o=true || true
           printf '%s\n' "$FILES" | grep -qE '^cpp/' && cpp=true || true
-          if printf '%s\n' "$FILES" | grep -qE '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/)'; then
+          printf '%s\n' "$FILES" | grep -qE '^zig/' && zig=true || true
+          if printf '%s\n' "$FILES" | grep -qE '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/|zig/src/apps/rgb2spec_opt_main\.zig)'; then
             c=true
             ll=true
+            zig=true
           fi
 
           echo "c=$c" >> "$GITHUB_OUTPUT"
@@ -90,7 +95,8 @@ jobs:
           echo "ll=$ll" >> "$GITHUB_OUTPUT"
           echo "v4o=$v4o" >> "$GITHUB_OUTPUT"
           echo "cpp=$cpp" >> "$GITHUB_OUTPUT"
-          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o cpp=$cpp"
+          echo "zig=$zig" >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o cpp=$cpp zig=$zig"
 
   test-tools:
     name: Benchmark and profile tool tests (no render or training)
@@ -620,6 +626,68 @@ jobs:
           python3 ../tools/check_sppm.py build-double/pbrt
           python3 ../tools/check_parity_cli.py build-double/pbrt
 
+  build-and-test-zig:
+    name: zig (ubuntu-latest, Zig 0.17.1, Zero-CRT)
+    needs: changes
+    if: needs.changes.outputs.zig == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Zig ${{ env.ZIG_VER }}
+        id: cache-zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-${{ env.ZIG_VER }}
+          key: zig-${{ env.ZIG_VER }}-linux-x64
+
+      - name: Install Zig ${{ env.ZIG_VER }}
+        if: steps.cache-zig.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/zig-${ZIG_VER}"
+          curl -fSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" \
+            | tar -xJ --strip-components=1 -C "$HOME/.local/zig-${ZIG_VER}"
+
+      - name: Configure Zig PATH
+        run: |
+          echo "$HOME/.local/zig-${ZIG_VER}" >> "$GITHUB_PATH"
+          "$HOME/.local/zig-${ZIG_VER}/zig" version
+
+      - name: Build all 7 CLIs + unit tests, verify Zero-CRT, and run CLI parity (FP32)
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          make BUILD_NATIVE=0 test
+          python3 ../tools/check_mesh_cli.py build/pbrt
+          python3 ../tools/check_film_cli.py build/pbrt
+          python3 ../tools/check_portal_bdpt.py build/pbrt
+          python3 ../tools/check_sppm.py build/pbrt
+          python3 ../tools/check_transport_cli.py build/pbrt
+          python3 ../tools/check_surface_cli.py build/pbrt
+          python3 ../tools/check_cli_flags.py --port zig build/pbrt
+          python3 ../tools/check_parity_cli.py build/pbrt
+          build/imgtool help >/dev/null
+          build/plytool help >/dev/null
+          build/pspec --help >/dev/null
+          build/nanovdb2pbrt --help >/dev/null
+          (build/cyhair2pbrt 2>&1 || true) | grep -q 'usage: cyhair2pbrt'
+          build/rgb2spec_opt 16 /tmp/zig_ci_r2s.bin sRGB
+          test -s /tmp/zig_ci_r2s.bin
+          rm -f /tmp/zig_ci_r2s.bin
+
+      - name: Build all 7 CLIs + unit tests, verify Zero-CRT, and run CLI parity (FP64)
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
+          python3 ../tools/check_mesh_cli.py build-double/pbrt
+          python3 ../tools/check_film_cli.py build-double/pbrt
+          python3 ../tools/check_sppm.py build-double/pbrt
+          python3 ../tools/check_cli_flags.py --port zig build-double/pbrt
+          python3 ../tools/check_parity_cli.py build-double/pbrt
+
   cross-platform-cs:
     name: cs (${{ matrix.os }}, float)
     needs: changes
@@ -1082,10 +1150,71 @@ jobs:
           python ../tools/check_mesh_cli.py "build/pbrt$EXE"
           python ../tools/check_parity_cli.py "build/pbrt$EXE"
 
-  cross-platform-macos:
-    name: macOS ARM64 (c, cs, ll, v4o, cpp)
+  cross-platform-zig:
+    name: zig (${{ matrix.os }}, Zero-CRT, float)
     needs: changes
-    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true' || needs.changes.outputs.cpp == 'true'
+    if: needs.changes.outputs.zig == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Cache Zig ${{ env.ZIG_VER }}
+        id: cache-zig
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-${{ env.ZIG_VER }}
+          key: zig-${{ env.ZIG_VER }}-${{ matrix.os }}
+
+      - name: Install Zig ${{ env.ZIG_VER }}
+        if: steps.cache-zig.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/zig-${ZIG_VER}"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            if [ "${{ matrix.os }}" = "windows-11-arm" ]; then
+              PKG="zig-aarch64-windows-${ZIG_VER}.zip"
+            else
+              PKG="zig-x86_64-windows-${ZIG_VER}.zip"
+            fi
+            curl -fSL "https://ziglang.org/download/${ZIG_VER}/${PKG}" -o /tmp/zig.zip
+            unzip -q /tmp/zig.zip -d /tmp/zig_unpack
+            mv /tmp/zig_unpack/zig-*/* "$HOME/.local/zig-${ZIG_VER}/"
+            rm -rf /tmp/zig.zip /tmp/zig_unpack
+          else
+            curl -fSL "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-linux-${ZIG_VER}.tar.xz" \
+              | tar -xJ --strip-components=1 -C "$HOME/.local/zig-${ZIG_VER}"
+          fi
+
+      - name: Build all 7 CLIs + unit tests, verify Zero-CRT, and run CLI parity
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          EXE=""
+          ZIG_BIN="$HOME/.local/zig-${ZIG_VER}/zig"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            EXE=".exe"
+            ZIG_BIN="$HOME/.local/zig-${ZIG_VER}/zig.exe"
+          fi
+          "$ZIG_BIN" version
+          python tools/build.py --zig "$ZIG_BIN" --test --check-zero-crt
+          python ../tools/check_mesh_cli.py "build/pbrt$EXE"
+          python ../tools/check_parity_cli.py "build/pbrt$EXE"
+
+  cross-platform-macos:
+    name: macOS ARM64 (c, cs, ll, v4o, cpp, zig)
+    needs: changes
+    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true' || needs.changes.outputs.cpp == 'true' || needs.changes.outputs.zig == 'true'
     runs-on: macos-latest
     defaults:
       run:
@@ -1260,6 +1389,33 @@ jobs:
           python ../tools/check_mesh_cli.py build/pbrt
           python ../tools/check_parity_cli.py build/pbrt
 
+      # Port 6: zig (Zero-CRT Zig 0.17.1)
+      - name: "zig: Cache Zig ${{ env.ZIG_VER }}"
+        id: mac-zig-cache
+        if: needs.changes.outputs.zig == 'true'
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zig-${{ env.ZIG_VER }}
+          key: zig-${{ env.ZIG_VER }}-macos-arm64
+
+      - name: "zig: Install Zig, build 7 CLIs + tests, verify Zero-CRT, and run CLI parity"
+        id: mac-zig
+        if: needs.changes.outputs.zig == 'true'
+        continue-on-error: true
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.local/zig-${ZIG_VER}/zig" ]; then
+            mkdir -p "$HOME/.local/zig-${ZIG_VER}"
+            curl -fSL "https://ziglang.org/download/${ZIG_VER}/zig-aarch64-macos-${ZIG_VER}.tar.xz" \
+              | tar -xJ --strip-components=1 -C "$HOME/.local/zig-${ZIG_VER}"
+          fi
+          "$HOME/.local/zig-${ZIG_VER}/zig" version
+          python tools/build.py --zig "$HOME/.local/zig-${ZIG_VER}/zig" --test --check-zero-crt
+          python ../tools/check_mesh_cli.py build/pbrt
+          python ../tools/check_parity_cli.py build/pbrt
+
       - name: Check macOS port outcomes
         env:
           NEED_CS: ${{ needs.changes.outputs.cs }}
@@ -1267,11 +1423,13 @@ jobs:
           NEED_LL: ${{ needs.changes.outputs.ll }}
           NEED_V4O: ${{ needs.changes.outputs.v4o }}
           NEED_CPP: ${{ needs.changes.outputs.cpp }}
+          NEED_ZIG: ${{ needs.changes.outputs.zig }}
           OUT_CS: ${{ steps.mac-cs.outcome }}
           OUT_C: ${{ steps.mac-c.outcome }}
           OUT_LL: ${{ steps.mac-ll.outcome }}
           OUT_V4O: ${{ steps.mac-v4o.outcome }}
           OUT_CPP: ${{ steps.mac-cpp.outcome }}
+          OUT_ZIG: ${{ steps.mac-zig.outcome }}
         run: |
           set -euo pipefail
           failed=0
@@ -1301,6 +1459,7 @@ jobs:
           check_port ll "$NEED_LL" "$OUT_LL"
           check_port v4o "$NEED_V4O" "$OUT_V4O"
           check_port cpp "$NEED_CPP" "$OUT_CPP"
+          check_port zig "$NEED_ZIG" "$OUT_ZIG"
           exit "$failed"
 
   v4-synthetic-parity:
@@ -1352,10 +1511,15 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-      - name: Build c, v4o, cpp, cs and run 48-case synthetic path parity against v4
+      - name: Build c, v4o, cpp, cs, zig and run 48-case synthetic path parity against v4
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/llvm-23/bin:$PATH"
+          if [ ! -x "$HOME/.local/zig-${ZIG_VER}/zig" ]; then
+            mkdir -p "$HOME/.local/zig-${ZIG_VER}"
+            curl -fSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" \
+              | tar -xJ --strip-components=1 -C "$HOME/.local/zig-${ZIG_VER}"
+          fi
           python3 c/tools/gen_tables.py v4o/src/pbrt/util
           make -C c BUILD_NATIVE=0 PGO=0 -j apps
           cmake -S v4o -B v4o/build -G Ninja \
@@ -1366,7 +1530,8 @@ jobs:
           ninja -C v4o/build pbrt_exe
           python3 cpp/tools/build.py --mode apps --only pbrt --lto full
           dotnet build cs/Pbrt.sln -c Release
-          for bin in c/build/pbrt v4o/build/pbrt cpp/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
+          make -C zig ZIG="$HOME/.local/zig-${ZIG_VER}/zig" BUILD_NATIVE=0 apps
+          for bin in c/build/pbrt v4o/build/pbrt cpp/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd zig/build/pbrt; do
             python3 tools/check_path_parity.py "$bin" _build-v4/pbrt
             python3 tools/check_parity_cli.py --reference _build-v4/pbrt "$bin"
           done

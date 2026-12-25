@@ -229,7 +229,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert 'error' not in result, f'tev server error: {result.get("error")}'
         check_tev_packets(result.get('packets', []), 16, 12)
 
-        if port == 'c':
+        if port in ('c', 'zig'):
             # --render-coord-sys valid and invalid
             for rcs in ('camera', 'cameraworld', 'world'):
                 run(['--quiet', '--render-coord-sys', rcs, '--outfile', str(out), str(small)])
@@ -253,7 +253,7 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--port', choices=('c', 'll'), required=True)
+    ap.add_argument('--port', choices=('c', 'll', 'zig'), required=True)
     ap.add_argument('renderer', type=Path)
     args = ap.parse_args()
     run_cli_checks(args.renderer.resolve(strict=True), args.port)

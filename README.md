@@ -12,21 +12,22 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 | [`cpp/`](cpp/) | **Zero-CRT C++20 (Clang 23 Full LTO + PGO)** | Zero-dependency (`NeededLibraries: []`) standalone C++20 port based on `v4o/` | [cpp/README.md](cpp/README.md) |
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
+| [`zig/`](zig/) | **Zero-CRT Zig (`0.17.1`)** | Zero-dependency (`NeededLibraries: []`) pure-Zig port | [zig/README.md](zig/README.md) |
 
-- **Dual precision:** All six implementations support both default FP32 and FP64 (`PBRT_FLOAT_AS_DOUBLE` / `FLOAT_AS_DOUBLE=1`).
-- **Mesh compaction:** The five ports enable [Vertex Drop](docs/OPTIMIZATIONS.md#render-time-mesh-compaction) (`--compact-meshes`) by default for eligible CPU meshes; pass `--no-compact-meshes` to retain indexed positions (not applicable to `v4/`).
+- **Dual precision:** All seven implementations support both default FP32 and FP64 (`PBRT_FLOAT_AS_DOUBLE` / `FLOAT_AS_DOUBLE=1`).
+- **Mesh compaction:** The six ports enable [Vertex Drop](docs/OPTIMIZATIONS.md#render-time-mesh-compaction) (`--compact-meshes`) by default for eligible CPU meshes; pass `--no-compact-meshes` to retain indexed positions (not applicable to `v4/`).
 
 ## Supported Targets
 
-All five ports (`cs`, `v4o`, `cpp`, `c`, `ll`) build and run across **5 targets**:
+All six ports (`cs`, `v4o`, `cpp`, `c`, `ll`, `zig`) build and run across **5 targets**:
 
-| Target | `c` (Zero-CRT C23) | `ll` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `v4o` (C++17) | `cs` (.NET 11) |
-|---|---|---|---|---|---|
-| `linux-x64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Clang 23 Full LTO + PGO | .NET 11 |
-| `linux-arm64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | CMake + Ninja | .NET 11 |
-| `windows-x64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
-| `windows-arm64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
-| `macos-arm64` | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | AppleClang + Ninja | .NET 11 |
+| Target | `c` (Zero-CRT C23) | `ll` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `zig` (Zero-CRT Zig) | `v4o` (C++17) | `cs` (.NET 11) |
+|---|---|---|---|---|---|---|
+| `linux-x64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Clang 23 Full LTO + PGO | .NET 11 |
+| `linux-arm64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | CMake + Ninja | .NET 11 |
+| `windows-x64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | Zero-CRT PE (`kernel32.dll` / `ntdll.dll` / optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
+| `windows-arm64` | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | `/NODEFAULTLIB` PE (`kernel32.dll` + optional `ws2_32.dll`) | Zero-CRT PE (`kernel32.dll` / `ntdll.dll` / optional `ws2_32.dll`) | MSVC + Ninja | .NET 11 |
+| `macos-arm64` | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | `-nostdlib -lSystem` Mach-O (`libSystem.B.dylib` only) | Mach-O (`libSystem.B.dylib` only) | AppleClang + Ninja | .NET 11 |
 
 ## Quick Build & Test
 
@@ -67,6 +68,13 @@ cd ll
 python3 tools/gen_tables.py  # gitignored PMJ02/BlueNoise LUTs from v4/
 lml lint && lml test
 make                         # Linux Full LTO + IR PGO (add FLOAT_AS_DOUBLE=1 for FP64)
+```
+
+### Zero-CRT Zig (`zig/`, Zig 0.17.1)
+```sh
+make -C zig test                   # FP32 (7 CLIs + Zero-CRT + unit tests; auto-generates LUTs)
+make -C zig FLOAT_AS_DOUBLE=1 test # FP64
+make -C zig check-all-targets      # cross-compile & verify Zero-CRT across all 5 targets
 ```
 
 ## Documentation & Tools

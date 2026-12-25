@@ -1,0 +1,983 @@
+// zig/src/core/spectrum.zig — Hero-Wavelength SampledSpectrum (Float4 SIMD),
+// RGB2Spec (@embedFile), RGBColorSpace, Blackbody, CIE D, Named Spectra & 17 Camera PixelSensors.
+// Exact pbrt-v4 & c/ parity (both FP32 and FP64).
+const std = @import("std");
+const types = @import("../sys/types.zig");
+const m = @import("../sys/math.zig");
+const thread = @import("../sys/thread.zig");
+const vm = @import("vecmath.zig");
+const spec_data = @import("../data/spectrum_data.zig");
+const luts = @import("../data/embedded_luts.zig");
+
+const Float = types.Float;
+const Float4 = types.Float4;
+const Vec2 = vm.Vec2;
+const Vec3 = vm.Vec3;
+const Mat3 = vm.Mat3;
+
+pub const lambda_min: Float = 360.0;
+pub const lambda_max: Float = 830.0;
+pub const n_cie_samples: usize = 471;
+pub const cie_y_integral: Float = 106.856895;
+pub const n_spectrum: usize = 4;
+
+// ============================================================================
+// 1. SampledSpectrum (4-wide SIMD) & SampledWavelengths
+// ============================================================================
+
+pub const SampledSpectrum = Float4;
+
+pub const SampledWavelengths = struct {
+    lambda: Float4 = .{ 400.0, 500.0, 600.0, 700.0 },
+    pdf: Float4 = .{ 1.0, 1.0, 1.0, 1.0 },
+    secondary_terminated: bool = false,
+
+    pub inline fn terminateSecondary(swl: *SampledWavelengths) void {
+        if (swl.secondary_terminated) return;
+        if (swl.pdf[1] == 0.0 and swl.pdf[2] == 0.0 and swl.pdf[3] == 0.0) {
+            swl.secondary_terminated = true;
+            return;
+        }
+        swl.pdf[0] *= 0.25;
+        swl.pdf[1] = 0.0;
+        swl.pdf[2] = 0.0;
+        swl.pdf[3] = 0.0;
+        swl.secondary_terminated = true;
+    }
+};
+
+pub inline fn specSplat(v: Float) SampledSpectrum {
+    return @splat(v);
+}
+pub inline fn specZero() SampledSpectrum {
+    return @splat(0.0);
+}
+pub inline fn specMake(a: Float, b: Float, c: Float, d: Float) SampledSpectrum {
+    return .{ a, b, c, d };
+}
+pub inline fn specIsZero(s: SampledSpectrum) bool {
+    return s[0] == 0.0 and s[1] == 0.0 and s[2] == 0.0 and s[3] == 0.0;
+}
+pub inline fn specAnyNonzero(s: SampledSpectrum) bool {
+    return !specIsZero(s);
+}
+pub inline fn specHasNan(s: SampledSpectrum) bool {
+    return m.cfIsnan(s[0]) or m.cfIsnan(s[1]) or m.cfIsnan(s[2]) or m.cfIsnan(s[3]);
+}
+pub inline fn specMaxComp(s: SampledSpectrum) Float {
+    return types.fmax(types.fmax(s[0], s[1]), types.fmax(s[2], s[3]));
+}
+pub inline fn specMinComp(s: SampledSpectrum) Float {
+    return types.fmin(types.fmin(s[0], s[1]), types.fmin(s[2], s[3]));
+}
+pub inline fn specAvg(s: SampledSpectrum) Float {
+    return 0.25 * (s[0] + s[1] + s[2] + s[3]);
+}
+pub inline fn specClampZero(s: SampledSpectrum) SampledSpectrum {
+    return .{
+        types.fmax(0.0, s[0]),
+        types.fmax(0.0, s[1]),
+        types.fmax(0.0, s[2]),
+        types.fmax(0.0, s[3]),
+    };
+}
+pub inline fn specClamp(s: SampledSpectrum, lo: Float, hi: Float) SampledSpectrum {
+    return .{
+        types.fclamp(s[0], lo, hi),
+        types.fclamp(s[1], lo, hi),
+        types.fclamp(s[2], lo, hi),
+        types.fclamp(s[3], lo, hi),
+    };
+}
+pub inline fn specSafeDiv(a: SampledSpectrum, b: SampledSpectrum) SampledSpectrum {
+    return .{
+        if (b[0] != 0.0) a[0] / b[0] else 0.0,
+        if (b[1] != 0.0) a[1] / b[1] else 0.0,
+        if (b[2] != 0.0) a[2] / b[2] else 0.0,
+        if (b[3] != 0.0) a[3] / b[3] else 0.0,
+    };
+}
+pub inline fn specExp(s: SampledSpectrum) SampledSpectrum {
+    return m.cfExp4(s);
+}
+pub inline fn specSqrt(s: SampledSpectrum) SampledSpectrum {
+    return .{ m.cfSafeSqrt(s[0]), m.cfSafeSqrt(s[1]), m.cfSafeSqrt(s[2]), m.cfSafeSqrt(s[3]) };
+}
+pub inline fn specLerp(t: Float, a: SampledSpectrum, b: SampledSpectrum) SampledSpectrum {
+    return a * specSplat(1.0 - t) + b * specSplat(t);
+}
+
+// ============================================================================
+// 2. Visible Wavelength Sampling & CIE XYZ Conversion
+// ============================================================================
+
+fn visibleAtanh(x: Float) Float {
+    if (types.float_as_double) return m.atanh(x);
+    const a = m.fabsf(x);
+    if (!(a < 1.0)) return m.atanhf(x);
+    const twice = 2.0 * a;
+    const arg = if (a < 0.5) (twice + twice * a / (1.0 - a)) else (twice / (1.0 - a));
+    var k: f32 = 0.0;
+    var err: f32 = 0.0;
+    var f: f32 = arg;
+    if (arg >= 0.414213568) {
+        const u = 1.0 + arg;
+        err = (if (u >= 2.0) (1.0 - (u - arg)) else (arg - (u - 1.0))) / u;
+        const bits = types.f32ToU32(u);
+        const fraction = bits & 0x7fffff;
+        const exponent: i32 = if (fraction >= 0x3504f7) 126 else 127;
+        k = @floatFromInt(@as(i32, @intCast(bits >> 23)) - exponent);
+        f = types.u32ToF32(fraction | (@as(u32, @intCast(exponent)) << 23)) - 1.0;
+    }
+    const s = f / (2.0 + f);
+    const q = s * s;
+    const h = 0.5 * f * f;
+    var p: f32 = 0.15313838422 + q * 0.1479819864;
+    p = 0.1818357259 + q * p;
+    p = 0.22222198546 + q * p;
+    p = 0.2857142985 + q * p;
+    p = 0.400000006 + q * p;
+    p = 0.66666668653 + q * p;
+    const tail = s * (h + q * p) + (k * 9.0580006145e-6 + err);
+    const l = k * 0.69313812256 - ((h - tail) - f);
+    return m.copysignf(0.5 * l, x);
+}
+
+fn visibleCosh(x_in: Float) Float {
+    if (types.float_as_double) return m.cosh(x_in);
+    const x = m.fabsf(x_in);
+    if (x < 0.3465735903) {
+        const half = 0.5 * x;
+        const q = x * half;
+        var p: f32 = 4.008217729e-6 - q * 2.010992188e-7;
+        p = -7.936508383e-5 + q * p;
+        p = 0.001587301609 + q * p;
+        p = -0.03333333507 + q * p;
+        const r = 1.0 + q * p;
+        const t = 3.0 - r * half;
+        const e = q * ((r - t) / (6.0 - x * t));
+        const mv = x - (x * e - q);
+        return 1.0 + mv * mv / (2.0 * (1.0 + mv));
+    }
+    const scale_tbl = [32]f64{
+        0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
+        0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
+        0x1.306fe0a31b715p+0, 0x1.371a7373aa9cbp+0, 0x1.3dea64c123422p+0, 0x1.44e086061892dp+0,
+        0x1.4bfdad5362a27p+0, 0x1.5342b569d4f82p+0, 0x1.5ab07dd485429p+0, 0x1.6247eb03a5585p+0,
+        0x1.6a09e667f3bcdp+0, 0x1.71f75e8ec5f74p+0, 0x1.7a11473eb0187p+0, 0x1.82589994cce13p+0,
+        0x1.8ace5422aa0dbp+0, 0x1.93737b0cdc5e5p+0, 0x1.9c49182a3f090p+0, 0x1.a5503b23e255dp+0,
+        0x1.ae89f995ad3adp+0, 0x1.b7f76f2fb5e47p+0, 0x1.c199bdd85529cp+0, 0x1.cb720dcef9069p+0,
+        0x1.d5818dcfba487p+0, 0x1.dfc97337b9b5fp+0, 0x1.ea4afa2a490dap+0, 0x1.f50765b6e4540p+0,
+    };
+    const z: f64 = @as(f64, @floatCast(x)) * 0x1.71547652b82fep+5;
+    const i: u32 = @intFromFloat(z + 0.5);
+    const r = (z - @as(f64, @floatFromInt(i))) * 0x1p-5;
+    const a = m.fma(0x1.c6af84b912394p-5, r, 0x1.ebfce50fac4f3p-3);
+    const b = m.fma(0x1.62e42ff0c52d6p-1, r, 1.0);
+    const shift: u5 = @intCast(i >> 5);
+    const e: f32 = @floatCast((scale_tbl[i & 31] * @as(f64, @floatFromInt(@as(u32, 1) << shift))) * m.fma(a, r * r, b));
+    return 0.5 * e + 0.5 / e;
+}
+
+pub fn sampleVisibleWavelengths(u: Float) SampledWavelengths {
+    var swl = SampledWavelengths{ .secondary_terminated = false };
+    inline for (0..n_spectrum) |i| {
+        var up = u + @as(Float, @floatFromInt(i)) / @as(Float, n_spectrum);
+        if (up > 1.0) up -= 1.0;
+        const t = m.cfFma(-1.82750197, up, 0.85691062);
+        const lambda = m.cfFma(-138.888889, visibleAtanh(t), 538.0);
+        swl.lambda[i] = lambda;
+        if (lambda < lambda_min or lambda > lambda_max) {
+            swl.pdf[i] = 0.0;
+        } else {
+            const ch = visibleCosh(0.0072 * (lambda - 538.0));
+            swl.pdf[i] = 0.0039398042 / (ch * ch);
+        }
+    }
+    return swl;
+}
+
+pub fn sampleUniformWavelengths(u: Float, lmin: Float, lmax: Float) SampledWavelengths {
+    var swl = SampledWavelengths{ .secondary_terminated = false };
+    const span = lmax - lmin;
+    const l0 = types.flerp(u, lmin, lmax);
+    const delta = span * 0.25;
+    const p = 1.0 / span;
+    swl.lambda[0] = l0;
+    swl.pdf[0] = p;
+    inline for (1..4) |i| {
+        var li = swl.lambda[i - 1] + delta;
+        if (li > lmax) li = lmin + (li - lmax);
+        swl.lambda[i] = li;
+        swl.pdf[i] = p;
+    }
+    return swl;
+}
+
+/// DenselySampledSpectrum uses lround (half away from zero).
+pub inline fn spectralIndex(lambda_nm: Float) ?usize {
+    if (!(lambda_nm >= lambda_min - 0.5 and lambda_nm < lambda_max + 0.5)) return null;
+    const idx: i32 = @as(i32, @intFromFloat(lambda_nm + 0.5)) - @as(i32, @intFromFloat(lambda_min));
+    if (idx < 0 or idx >= n_cie_samples) return null;
+    return @intCast(idx);
+}
+
+pub fn cieXyzEval(lambda_nm: Float) Vec3 {
+    const idx = spectralIndex(lambda_nm) orelse return Vec3.zero();
+    return .{
+        .x = spec_data.spec_CIE_X[idx],
+        .y = spec_data.spec_CIE_Y[idx],
+        .z = spec_data.spec_CIE_Z[idx],
+    };
+}
+
+pub fn swlToXyz(L: SampledSpectrum, swl: *const SampledWavelengths) Vec3 {
+    const Lv = specSafeDiv(L, swl.pdf);
+    var sx: Float = 0.0;
+    var sy: Float = 0.0;
+    var sz: Float = 0.0;
+    inline for (0..4) |i| {
+        if (spectralIndex(swl.lambda[i])) |idx| {
+            const lv = Lv[i];
+            sx += spec_data.spec_CIE_X[idx] * lv;
+            sy += spec_data.spec_CIE_Y[idx] * lv;
+            sz += spec_data.spec_CIE_Z[idx] * lv;
+        }
+    }
+    const inv = 0.25 / cie_y_integral;
+    return .{ .x = sx * inv, .y = sy * inv, .z = sz * inv };
+}
+
+pub fn swlToY(L: SampledSpectrum, swl: *const SampledWavelengths) Float {
+    var weighted = specZero();
+    inline for (0..4) |i| {
+        if (spectralIndex(swl.lambda[i])) |idx| {
+            weighted[i] = spec_data.spec_CIE_Y[idx] * L[i];
+        }
+    }
+    const terms = specSafeDiv(weighted, swl.pdf);
+    const sy = terms[0] + terms[1] + terms[2] + terms[3];
+    return (sy * 0.25) / cie_y_integral;
+}
+
+// ============================================================================
+// 3. Blackbody, Piecewise Linear, Named Spectra & CIE D
+// ============================================================================
+
+const c_light: Float = 299792458.0;
+const planck_h: Float = 6.62606957e-34;
+const boltzmann_k: Float = 1.3806488e-23;
+
+pub const BlackbodyCache = struct {
+    lambda5: Float4 = specZero(),
+    lambda_k: Float4 = specZero(),
+    ready: bool = false,
+};
+
+fn planckRadiance(lambda5: Float, lambda_k: Float, T: Float) Float {
+    const arg = (planck_h * c_light) / (lambda_k * T);
+    const e: Float = @floatCast(vm.fastExp(@floatCast(arg)));
+    const denom = lambda5 * (e - 1.0);
+    return if (denom > 0.0) (2.0 * planck_h * c_light * c_light) / denom else 0.0;
+}
+
+pub fn blackbody(lambda_nm: Float, T: Float) Float {
+    if (!(T > 0.0 and lambda_nm > 0.0)) return 0.0;
+    const l = lambda_nm * 1e-9;
+    const l2 = l * l;
+    return planckRadiance(l2 * l2 * l, l * boltzmann_k, T);
+}
+
+pub fn blackbodyNorm(lambda_nm: Float, T: Float) Float {
+    if (!(T > 0.0)) return 0.0;
+    const lmax = 2.8977721e-3 / T;
+    const peak = blackbody(lmax * 1e9, T);
+    return if (peak > 0.0) blackbody(lambda_nm, T) * (1.0 / peak) else 0.0;
+}
+
+pub fn blackbodyCached(T: Float, normalize: bool, swl: *const SampledWavelengths, cache: *BlackbodyCache) SampledSpectrum {
+    if (!(T > 0.0)) return specZero();
+    if (!cache.ready) {
+        const l = swl.lambda * specSplat(1e-9);
+        const l2 = l * l;
+        cache.lambda5 = l2 * l2 * l;
+        cache.lambda_k = l * specSplat(boltzmann_k);
+        cache.ready = true;
+    }
+    var sc: Float = 1.0;
+    if (normalize) {
+        const lmax = 2.8977721e-3 / T;
+        const peak = blackbody(lmax * 1e9, T);
+        if (!(peak > 0.0)) return specZero();
+        sc = 1.0 / peak;
+    }
+    var le: SampledSpectrum = undefined;
+    inline for (0..4) |i| {
+        le[i] = if (cache.lambda_k[i] > 0.0) planckRadiance(cache.lambda5[i], cache.lambda_k[i], T) else 0.0;
+    }
+    return le * specSplat(sc);
+}
+
+pub fn blackbodySample(T: Float, normalize: bool, swl: *const SampledWavelengths) SampledSpectrum {
+    var cache = BlackbodyCache{};
+    return blackbodyCached(T, normalize, swl, &cache);
+}
+
+pub fn evalPairsClamped(pairs: []const Float, lambda_nm: Float) Float {
+    if (pairs.len < 2) return 0.0;
+    const n = pairs.len / 2;
+    if (n == 1 or lambda_nm <= pairs[0]) return pairs[1];
+    if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1];
+    var lo: usize = 0;
+    var hi: usize = n - 1;
+    while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pairs[2 * mid] <= lambda_nm) lo = mid else hi = mid;
+    }
+    const l0 = pairs[2 * lo];
+    const l1 = pairs[2 * (lo + 1)];
+    const t = if (l1 > l0) ((lambda_nm - l0) / (l1 - l0)) else 0.0;
+    return types.flerp(t, pairs[2 * lo + 1], pairs[2 * (lo + 1) + 1]);
+}
+
+var g_named_lock: thread.SpinLock = .{};
+var g_named_ready: std.atomic.Value(u32) = .init(0);
+var g_named_norm_scales: [128]Float = @splat(1.0);
+var g_named_has_dense: [128]bool = @splat(false);
+var g_named_dense_buf: [128][472]Float = undefined;
+var g_named_has_hint: [128]bool = @splat(false);
+var g_named_hint_buf: [128][471]u8 = undefined;
+
+fn ensureNamedNormScales() void {
+    if (g_named_ready.load(.acquire) != 0) return;
+    g_named_lock.lock();
+    defer g_named_lock.unlock();
+    if (g_named_ready.load(.monotonic) != 0) return;
+
+    const cnt = @min(spec_data.named_spectra.len, 128);
+    for (0..cnt) |id| {
+        const entry = spec_data.named_spectra[id];
+        if (entry.normalize) {
+            var ip: Float = 0.0;
+            for (0..n_cie_samples) |k| {
+                const lam = lambda_min + @as(Float, @floatFromInt(k));
+                ip += evalPairsClamped(entry.data, lam) * spec_data.spec_CIE_Y[k];
+            }
+            g_named_norm_scales[id] = if (ip > 0.0) cie_y_integral / ip else 1.0;
+        } else {
+            g_named_norm_scales[id] = 1.0;
+        }
+
+        var int_knots = true;
+        const n = entry.data.len / 2;
+        for (0..n) |j| {
+            const l = entry.data[2 * j];
+            if (l > lambda_min and l < lambda_max and m.cfFabs(l - m.cfRint(l)) > 1e-4) {
+                int_knots = false;
+                break;
+            }
+        }
+        if (int_knots) {
+            const sc = g_named_norm_scales[id];
+            for (0..n_cie_samples) |k| {
+                g_named_dense_buf[id][k] = evalPairsClamped(entry.data, lambda_min + @as(Float, @floatFromInt(k))) * sc;
+            }
+            g_named_dense_buf[id][471] = g_named_dense_buf[id][470];
+            g_named_has_dense[id] = true;
+        } else if (n > 1 and n <= 255) {
+            var lo: usize = 0;
+            for (0..n_cie_samples) |k| {
+                const lam = lambda_min + @as(Float, @floatFromInt(k));
+                while (lo + 1 < n - 1 and entry.data[2 * (lo + 1)] <= lam) lo += 1;
+                g_named_hint_buf[id][k] = @intCast(lo);
+            }
+            g_named_has_hint[id] = true;
+        }
+    }
+    g_named_ready.store(1, .release);
+}
+
+inline fn namedEvalReady(id: usize, lambda_nm: Float) Float {
+    if (id < 128 and lambda_nm >= lambda_min and lambda_nm <= lambda_max) {
+        if (g_named_has_dense[id]) {
+            const off = lambda_nm - lambda_min;
+            const idx: usize = @intFromFloat(off);
+            const frac = off - @as(Float, @floatFromInt(idx));
+            const dense = &g_named_dense_buf[id];
+            return m.cfFma(frac, dense[idx + 1] - dense[idx], dense[idx]);
+        }
+        if (g_named_has_hint[id]) {
+            const pairs = spec_data.named_spectra[id].data;
+            const n = pairs.len / 2;
+            if (lambda_nm <= pairs[0]) return pairs[1] * g_named_norm_scales[id];
+            if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1] * g_named_norm_scales[id];
+            var lo: usize = g_named_hint_buf[id][@intFromFloat(lambda_nm - lambda_min)];
+            while (lo + 1 < n - 1 and pairs[2 * (lo + 1)] <= lambda_nm) lo += 1;
+            const l0 = pairs[2 * lo];
+            const l1 = pairs[2 * (lo + 1)];
+            const t = if (l1 > l0) ((lambda_nm - l0) / (l1 - l0)) else 0.0;
+            return m.cfFma(t, pairs[2 * (lo + 1) + 1] - pairs[2 * lo + 1], pairs[2 * lo + 1]) * g_named_norm_scales[id];
+        }
+    }
+    const raw = evalPairsClamped(spec_data.named_spectra[id].data, lambda_nm);
+    return raw * (if (id < 128) g_named_norm_scales[id] else 1.0);
+}
+
+pub fn namedSpectrumEval(id: i32, lambda_nm: Float) Float {
+    if (id < 0 or @as(usize, @intCast(id)) >= spec_data.named_spectra.len) return 0.0;
+    ensureNamedNormScales();
+    return namedEvalReady(@intCast(id), lambda_nm);
+}
+
+pub fn namedSpectrumSample(id: i32, swl: *const SampledWavelengths) SampledSpectrum {
+    if (id < 0 or @as(usize, @intCast(id)) >= spec_data.named_spectra.len) return specZero();
+    ensureNamedNormScales();
+    const uid: usize = @intCast(id);
+    if (uid < 128 and g_named_has_dense[uid]) {
+        const l0 = swl.lambda[0];
+        const l1 = swl.lambda[1];
+        const l2 = swl.lambda[2];
+        const l3 = swl.lambda[3];
+        if (l0 >= lambda_min and l0 <= lambda_max and
+            l1 >= lambda_min and l1 <= lambda_max and
+            l2 >= lambda_min and l2 <= lambda_max and
+            l3 >= lambda_min and l3 <= lambda_max)
+        {
+            const dense = &g_named_dense_buf[uid];
+            const o0 = l0 - lambda_min;
+            const o1 = l1 - lambda_min;
+            const o2 = l2 - lambda_min;
+            const o3 = l3 - lambda_min;
+            const idx0: usize = @intFromFloat(o0);
+            const idx1: usize = @intFromFloat(o1);
+            const idx2: usize = @intFromFloat(o2);
+            const idx3: usize = @intFromFloat(o3);
+            const d0 = Float4{ dense[idx0], dense[idx1], dense[idx2], dense[idx3] };
+            const d1 = Float4{ dense[idx0 + 1], dense[idx1 + 1], dense[idx2 + 1], dense[idx3 + 1] };
+            const fr = Float4{
+                o0 - @as(Float, @floatFromInt(idx0)),
+                o1 - @as(Float, @floatFromInt(idx1)),
+                o2 - @as(Float, @floatFromInt(idx2)),
+                o3 - @as(Float, @floatFromInt(idx3)),
+            };
+            return @mulAdd(Float4, fr, d1 - d0, d0);
+        }
+    }
+    return .{
+        namedEvalReady(uid, swl.lambda[0]),
+        namedEvalReady(uid, swl.lambda[1]),
+        namedEvalReady(uid, swl.lambda[2]),
+        namedEvalReady(uid, swl.lambda[3]),
+    };
+}
+
+pub fn cieDSpectrum(temperature: Float, lambda_nm: Float) Float {
+    const cct = temperature * 1.4388 / 1.4380;
+    if (cct < 4000.0) return blackbodyNorm(lambda_nm, cct);
+    const x: Float = if (cct <= 7000.0)
+        -4.607e9 / (cct * cct * cct) + 2.9678e6 / (cct * cct) + 0.09911e3 / cct + 0.244063
+    else
+        -2.0064e9 / (cct * cct * cct) + 1.9018e6 / (cct * cct) + 0.24748e3 / cct + 0.23704;
+    const y = -3.0 * x * x + 2.870 * x - 0.275;
+    const M = 0.0241 + 0.2562 * x - 0.7341 * y;
+    const M1 = (-1.3515 - 1.7703 * x + 5.9114 * y) / M;
+    const M2 = (0.0300 - 31.4424 * x + 30.0717 * y) / M;
+
+    const s_lam = &spec_data.spec_CIE_S_lambda;
+    if (lambda_nm < s_lam[0] or lambda_nm > s_lam[s_lam.len - 1]) return 0.0;
+    const idx = vm.findInterval(Float, s_lam, lambda_nm);
+    const l0 = s_lam[idx];
+    const l1 = s_lam[idx + 1];
+    const t = if (l1 > l0) ((lambda_nm - l0) / (l1 - l0)) else 0.0;
+    const a: Float = @floatCast(@as(f64, @floatCast(spec_data.spec_CIE_S0[idx] + M1 * spec_data.spec_CIE_S1[idx] + M2 * spec_data.spec_CIE_S2[idx])) * 0.01);
+    const b: Float = @floatCast(@as(f64, @floatCast(spec_data.spec_CIE_S0[idx + 1] + M1 * spec_data.spec_CIE_S1[idx + 1] + M2 * spec_data.spec_CIE_S2[idx + 1])) * 0.01);
+    return types.flerp(t, a, b);
+}
+
+// ============================================================================
+// 4. RGBSigmoidPolynomial, RGBToSpectrumTable & RGBColorSpace
+// ============================================================================
+
+pub const ColorSpaceId = enum(u8) {
+    srgb = 0,
+    dci_p3 = 1,
+    rec2020 = 2,
+    aces2065_1 = 3,
+};
+
+pub const RGBSigmoidPoly = struct {
+    c0: Float = 0,
+    c1: Float = 0,
+    c2: Float = 0,
+
+    pub inline fn eval(p: RGBSigmoidPoly, lambda_nm: Float) Float {
+        return sigmoidS(m.cfFma(lambda_nm, m.cfFma(lambda_nm, p.c0, p.c1), p.c2));
+    }
+
+    pub inline fn sample(p: RGBSigmoidPoly, swl: *const SampledWavelengths) SampledSpectrum {
+        if (m.cfIsinf(p.c2)) return specSplat(if (p.c2 > 0.0) 1.0 else 0.0);
+        const lam = swl.lambda;
+        const x = @mulAdd(Float4, lam, @mulAdd(Float4, lam, specSplat(p.c0), specSplat(p.c1)), specSplat(p.c2));
+        const d = specSplat(2.0) * @sqrt(@mulAdd(Float4, x, x, specSplat(1.0)));
+        return specSplat(0.5) + x / d;
+    }
+};
+
+pub inline fn sigmoidS(x: Float) Float {
+    if (m.cfIsinf(x)) return if (x > 0.0) 1.0 else 0.0;
+    return 0.5 + x / (2.0 * m.cfSqrt(m.cfFma(x, x, 1.0)));
+}
+
+pub const RGBColorSpace = struct {
+    id: ColorSpaceId,
+    name: []const u8,
+    r: Vec2,
+    g: Vec2,
+    b: Vec2,
+    w: Vec2,
+    xyz_from_rgb: Mat3,
+    rgb_from_xyz: Mat3,
+    illuminant_id: i32,
+    rgb2spec_blob: []const u8,
+};
+
+var g_cs_lock: thread.SpinLock = .{};
+var g_cs_ready: std.atomic.Value(u32) = .init(0);
+var g_colorspaces: [4]RGBColorSpace = undefined;
+
+fn initSingleColorSpace(
+    cs: *RGBColorSpace,
+    id: ColorSpaceId,
+    name: []const u8,
+    r: Vec2,
+    g: Vec2,
+    b: Vec2,
+    illum_name: []const u8,
+    blob: []const u8,
+) void {
+    cs.id = id;
+    cs.name = name;
+    cs.r = r;
+    cs.g = g;
+    cs.b = b;
+    cs.illuminant_id = spec_data.findNamedSpectrumId(illum_name) orelse -1;
+    cs.rgb2spec_blob = blob;
+
+    var wx: Float = 0.0;
+    var wy: Float = 0.0;
+    var wz: Float = 0.0;
+    for (0..n_cie_samples) |k| {
+        const lam = lambda_min + @as(Float, @floatFromInt(k));
+        const iv = namedSpectrumEval(cs.illuminant_id, lam);
+        wx += iv * spec_data.spec_CIE_X[k];
+        wy += iv * spec_data.spec_CIE_Y[k];
+        wz += iv * spec_data.spec_CIE_Z[k];
+    }
+    const W = Vec3.init(wx / cie_y_integral, wy / cie_y_integral, wz / cie_y_integral);
+    cs.w = xyzToXy(W);
+
+    const R = xyToXyz(r, 1.0);
+    const G = xyToXyz(g, 1.0);
+    const B = xyToXyz(b, 1.0);
+    const rgb_mat = Mat3{ .m = .{
+        .{ R.x, G.x, B.x },
+        .{ R.y, G.y, B.y },
+        .{ R.z, G.z, B.z },
+    } };
+    const rgb_inv = rgb_mat.inverse() orelse Mat3.identity();
+    const C = rgb_inv.mulVec(W);
+    const diag = Mat3{ .m = .{
+        .{ C.x, 0, 0 },
+        .{ 0, C.y, 0 },
+        .{ 0, 0, C.z },
+    } };
+    cs.xyz_from_rgb = Mat3.mul(rgb_mat, diag);
+    cs.rgb_from_xyz = cs.xyz_from_rgb.inverse() orelse Mat3.identity();
+}
+
+fn ensureColorSpaces() void {
+    if (g_cs_ready.load(.acquire) != 0) return;
+    g_cs_lock.lock();
+    defer g_cs_lock.unlock();
+    if (g_cs_ready.load(.monotonic) != 0) return;
+    initSingleColorSpace(&g_colorspaces[0], .srgb, "srgb", Vec2.init(0.64, 0.33), Vec2.init(0.30, 0.60), Vec2.init(0.15, 0.06), "stdillum-D65", luts.rgb2spec_srgb);
+    initSingleColorSpace(&g_colorspaces[1], .dci_p3, "dci-p3", Vec2.init(0.68, 0.32), Vec2.init(0.265, 0.690), Vec2.init(0.15, 0.06), "stdillum-D65", luts.rgb2spec_dci_p3);
+    initSingleColorSpace(&g_colorspaces[2], .rec2020, "rec2020", Vec2.init(0.708, 0.292), Vec2.init(0.170, 0.797), Vec2.init(0.131, 0.046), "stdillum-D65", luts.rgb2spec_rec2020);
+    initSingleColorSpace(&g_colorspaces[3], .aces2065_1, "aces2065-1", Vec2.init(0.7347, 0.2653), Vec2.init(0.0, 1.0), Vec2.init(0.0001, -0.077), "illum-acesD60", luts.rgb2spec_aces2065_1);
+    g_cs_ready.store(1, .release);
+}
+
+pub fn getColorSpace(id: ColorSpaceId) *const RGBColorSpace {
+    ensureColorSpaces();
+    return &g_colorspaces[@intFromEnum(id)];
+}
+
+pub fn findColorSpace(name: []const u8) *const RGBColorSpace {
+    ensureColorSpaces();
+    if (std.ascii.eqlIgnoreCase(name, "srgb")) return &g_colorspaces[0];
+    if (std.ascii.eqlIgnoreCase(name, "dci-p3") or std.ascii.eqlIgnoreCase(name, "dcip3")) return &g_colorspaces[1];
+    if (std.ascii.eqlIgnoreCase(name, "rec2020")) return &g_colorspaces[2];
+    if (std.ascii.eqlIgnoreCase(name, "aces2065-1")) return &g_colorspaces[3];
+    return &g_colorspaces[0];
+}
+
+pub fn rgb2specLookup(cs: *const RGBColorSpace, rgb: Vec3) RGBSigmoidPoly {
+    const c = [3]Float{
+        types.fclamp(rgb.x, 0.0, 1.0),
+        types.fclamp(rgb.y, 0.0, 1.0),
+        types.fclamp(rgb.z, 0.0, 1.0),
+    };
+    if (c[0] == c[1] and c[1] == c[2]) {
+        const v = c[0];
+        if (v <= 0.0) return .{ .c0 = 0, .c1 = 0, .c2 = -types.inf };
+        if (v >= 1.0) return .{ .c0 = 0, .c1 = 0, .c2 = types.inf };
+        return .{ .c0 = 0, .c1 = 0, .c2 = (v - 0.5) / m.cfSqrt(v * (1.0 - v)) };
+    }
+
+    const blob = cs.rgb2spec_blob;
+    const res: usize = @intCast(std.mem.readInt(i32, blob[0..4], .little));
+    const z_nodes = std.mem.bytesAsSlice(f32, blob[4 .. 4 + res * 4]);
+    const data = std.mem.bytesAsSlice(f32, blob[4 + res * 4 ..]);
+
+    const maxc: usize = if (c[0] > c[1]) (if (c[0] > c[2]) 0 else 2) else (if (c[1] > c[2]) 1 else 2);
+    const z = c[maxc];
+    const c1_idx: usize = if (maxc == 2) 0 else maxc + 1;
+    const c2_idx: usize = if (maxc == 0) 2 else maxc - 1;
+    const x = c[c1_idx] * @as(Float, @floatFromInt(res - 1)) / z;
+    const y = c[c2_idx] * @as(Float, @floatFromInt(res - 1)) / z;
+
+    const xi: usize = @min(@as(usize, @intFromFloat(x)), res - 2);
+    const yi: usize = @min(@as(usize, @intFromFloat(y)), res - 2);
+
+    var sz: isize = @as(isize, @intCast(res)) - 2;
+    var first: isize = 1;
+    while (sz > 0) {
+        const half = sz >> 1;
+        const mid = first + half;
+        const pred = @as(Float, @floatCast(z_nodes[@intCast(mid)])) < z;
+        first = if (pred) (mid + 1) else first;
+        sz = if (pred) (sz - half - 1) else half;
+    }
+    const zi: usize = @intCast(std.math.clamp(first - 1, 0, @as(isize, @intCast(res)) - 2));
+
+    const dx = x - @as(Float, @floatFromInt(xi));
+    const dy = y - @as(Float, @floatFromInt(yi));
+    const z0: Float = @floatCast(z_nodes[zi]);
+    const z1: Float = @floatCast(z_nodes[zi + 1]);
+    const dz = (z - z0) / (z1 - z0);
+
+    const stride_x: usize = 3;
+    const stride_y: usize = res * stride_x;
+    const stride_z: usize = res * stride_y;
+    const stride_c: usize = res * stride_z;
+    const base = maxc * stride_c + zi * stride_z + yi * stride_y + xi * stride_x;
+
+    const load3 = struct {
+        inline fn f(d: []align(1) const f32, off: usize) Float4 {
+            return .{ @floatCast(d[off]), @floatCast(d[off + 1]), @floatCast(d[off + 2]), 0.0 };
+        }
+    }.f;
+
+    const v000 = load3(data, base);
+    const v100 = load3(data, base + stride_x);
+    const v010 = load3(data, base + stride_y);
+    const v110 = load3(data, base + stride_y + stride_x);
+    const v001 = load3(data, base + stride_z);
+    const v101 = load3(data, base + stride_z + stride_x);
+    const v011 = load3(data, base + stride_z + stride_y);
+    const v111 = load3(data, base + stride_z + stride_y + stride_x);
+
+    const vdx = Float4{ dx, dx, dx, 0.0 };
+    const vdy = Float4{ dy, dy, dy, 0.0 };
+    const vdz = Float4{ dz, dz, dz, 0.0 };
+    const one = Float4{ 1.0, 1.0, 1.0, 1.0 };
+
+    const c00 = @mulAdd(Float4, one - vdx, v000, vdx * v100);
+    const c10 = @mulAdd(Float4, one - vdx, v010, vdx * v110);
+    const c01 = @mulAdd(Float4, one - vdx, v001, vdx * v101);
+    const c11 = @mulAdd(Float4, one - vdx, v011, vdx * v111);
+    const c0 = @mulAdd(Float4, one - vdy, c00, vdy * c10);
+    const c1 = @mulAdd(Float4, one - vdy, c01, vdy * c11);
+    const res4 = @mulAdd(Float4, one - vdz, c0, vdz * c1);
+    return .{ .c0 = res4[0], .c1 = res4[1], .c2 = res4[2] };
+}
+
+pub inline fn rgb2specScaled(cs: *const RGBColorSpace, rgb: Vec3, sc: Float) RGBSigmoidPoly {
+    return rgb2specLookup(cs, rgb.div(sc));
+}
+
+pub fn rgbAlbedoSample(cs: *const RGBColorSpace, rgb: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
+    return rgb2specLookup(cs, rgb).sample(swl);
+}
+
+pub fn rgbUnboundedSample(cs: *const RGBColorSpace, rgb: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
+    const clamped = Vec3.init(types.fmax(0.0, rgb.x), types.fmax(0.0, rgb.y), types.fmax(0.0, rgb.z));
+    const sc = 2.0 * clamped.maxComp();
+    if (sc == 0.0) return specZero();
+    return rgb2specScaled(cs, clamped, sc).sample(swl) * specSplat(sc);
+}
+
+pub fn illuminantEval(cs: *const RGBColorSpace, lambda_nm: Float) Float {
+    const bin = spectralIndex(lambda_nm) orelse return 0.0;
+    return namedSpectrumEval(cs.illuminant_id, lambda_min + @as(Float, @floatFromInt(bin)));
+}
+
+pub fn illuminantSample(cs: *const RGBColorSpace, swl: *const SampledWavelengths) SampledSpectrum {
+    if (cs.illuminant_id < 0 or @as(usize, @intCast(cs.illuminant_id)) >= spec_data.named_spectra.len) return specZero();
+    ensureNamedNormScales();
+    const uid: usize = @intCast(cs.illuminant_id);
+    const has_dense = uid < 128 and g_named_has_dense[uid];
+    var ill = specZero();
+    inline for (0..4) |i| {
+        if (spectralIndex(swl.lambda[i])) |bin| {
+            ill[i] = if (has_dense) g_named_dense_buf[uid][bin] else namedEvalReady(uid, lambda_min + @as(Float, @floatFromInt(bin)));
+        }
+    }
+    return ill;
+}
+
+pub fn rgbIlluminantSample(cs: *const RGBColorSpace, rgb: Vec3, swl: *const SampledWavelengths) SampledSpectrum {
+    return rgbUnboundedSample(cs, rgb, swl) * illuminantSample(cs, swl);
+}
+
+pub inline fn xyzToXy(xyz: Vec3) Vec2 {
+    const sum = xyz.x + xyz.y + xyz.z;
+    if (sum == 0.0) return .{ .x = 0, .y = 0 };
+    return .{ .x = xyz.x / sum, .y = xyz.y / sum };
+}
+
+pub inline fn xyToXyz(xy: Vec2, Y: Float) Vec3 {
+    if (xy.y == 0.0) return Vec3.zero();
+    return .{ .x = xy.x * Y / xy.y, .y = Y, .z = (1.0 - xy.x - xy.y) * Y / xy.y };
+}
+
+pub fn whiteBalanceMat(src_white_xy: Vec2, dst_white_xy: Vec2) Mat3 {
+    const lms_from_xyz = Mat3{ .m = .{
+        .{ 0.8951, 0.2664, -0.1614 },
+        .{ -0.7502, 1.7135, 0.0367 },
+        .{ 0.0389, -0.0685, 1.0296 },
+    } };
+    const xyz_from_lms = Mat3{ .m = .{
+        .{ 0.9869929, -0.1470543, 0.1599627 },
+        .{ 0.4323053, 0.5183603, 0.0492912 },
+        .{ -0.0085287, 0.0400428, 0.9684867 },
+    } };
+    const src_lms = lms_from_xyz.mulVec(xyToXyz(src_white_xy, 1.0));
+    const dst_lms = lms_from_xyz.mulVec(xyToXyz(dst_white_xy, 1.0));
+    const scale_mat = Mat3{ .m = .{
+        .{ dst_lms.x / src_lms.x, 0, 0 },
+        .{ 0, dst_lms.y / src_lms.y, 0 },
+        .{ 0, 0, dst_lms.z / src_lms.z },
+    } };
+    return Mat3.mul(xyz_from_lms, Mat3.mul(scale_mat, lms_from_xyz));
+}
+
+pub inline fn linearToSrgb(v: Float) Float {
+    if (v <= 0.0031308) return 12.92 * v;
+    return 1.055 * m.cfPow(v, 1.0 / 2.4) - 0.055;
+}
+
+pub inline fn srgbToLinear(v: Float) Float {
+    if (v <= 0.04045) return v / 12.92;
+    return m.cfPow((v + 0.055) / 1.055, 2.4);
+}
+
+// ============================================================================
+// 5. PixelSensor (cie1931 + 17 Named Camera Sensors, ColorChecker Least-Squares)
+// ============================================================================
+
+pub const num_named_sensors: usize = 17;
+
+const SensorDesc = struct { name: []const u8, r: []const u8, g: []const u8, b: []const u8 };
+
+const sensor_descs = [num_named_sensors]SensorDesc{
+    .{ .name = "canon_eos_100d", .r = "canon_eos_100d_r", .g = "canon_eos_100d_g", .b = "canon_eos_100d_b" },
+    .{ .name = "canon_eos_1dx_mkii", .r = "canon_eos_1dx_mkii_r", .g = "canon_eos_1dx_mkii_g", .b = "canon_eos_1dx_mkii_b" },
+    .{ .name = "canon_eos_200d", .r = "canon_eos_200d_r", .g = "canon_eos_200d_g", .b = "canon_eos_200d_b" },
+    .{ .name = "canon_eos_200d_mkii", .r = "canon_eos_200d_mkii_r", .g = "canon_eos_200d_mkii_g", .b = "canon_eos_200d_mkii_b" },
+    .{ .name = "canon_eos_5d", .r = "canon_eos_5d_r", .g = "canon_eos_5d_g", .b = "canon_eos_5d_b" },
+    .{ .name = "canon_eos_5d_mkii", .r = "canon_eos_5d_mkii_r", .g = "canon_eos_5d_mkii_g", .b = "canon_eos_5d_mkii_b" },
+    .{ .name = "canon_eos_5d_mkiii", .r = "canon_eos_5d_mkiii_r", .g = "canon_eos_5d_mkiii_g", .b = "canon_eos_5d_mkiii_b" },
+    .{ .name = "canon_eos_5d_mkiv", .r = "canon_eos_5d_mkiv_r", .g = "canon_eos_5d_mkiv_g", .b = "canon_eos_5d_mkiv_b" },
+    .{ .name = "canon_eos_5ds", .r = "canon_eos_5ds_r", .g = "canon_eos_5ds_g", .b = "canon_eos_5ds_b" },
+    .{ .name = "canon_eos_m", .r = "canon_eos_m_r", .g = "canon_eos_m_g", .b = "canon_eos_m_b" },
+    .{ .name = "hasselblad_l1d_20c", .r = "hasselblad_l1d_20c_r", .g = "hasselblad_l1d_20c_g", .b = "hasselblad_l1d_20c_b" },
+    .{ .name = "nikon_d810", .r = "nikon_d810_r", .g = "nikon_d810_g", .b = "nikon_d810_b" },
+    .{ .name = "nikon_d850", .r = "nikon_d850_r", .g = "nikon_d850_g", .b = "nikon_d850_b" },
+    .{ .name = "sony_ilce_6400", .r = "sony_ilce_6400_r", .g = "sony_ilce_6400_g", .b = "sony_ilce_6400_b" },
+    .{ .name = "sony_ilce_7m3", .r = "sony_ilce_7m3_r", .g = "sony_ilce_7m3_g", .b = "sony_ilce_7m3_b" },
+    .{ .name = "sony_ilce_7rm3", .r = "sony_ilce_7rm3_r", .g = "sony_ilce_7rm3_g", .b = "sony_ilce_7rm3_b" },
+    .{ .name = "sony_ilce_9", .r = "sony_ilce_9_r", .g = "sony_ilce_9_g", .b = "sony_ilce_9_b" },
+};
+
+const swatches = [24][36]Float{
+    .{ 0.055, 0.058, 0.061, 0.062, 0.062, 0.062, 0.062, 0.062, 0.062, 0.062, 0.062, 0.063, 0.065, 0.070, 0.076, 0.079, 0.081, 0.084, 0.091, 0.103, 0.119, 0.134, 0.143, 0.147, 0.151, 0.158, 0.168, 0.179, 0.188, 0.190, 0.186, 0.181, 0.182, 0.187, 0.196, 0.209 },
+    .{ 0.117, 0.143, 0.175, 0.191, 0.196, 0.199, 0.204, 0.213, 0.228, 0.251, 0.280, 0.309, 0.329, 0.333, 0.315, 0.286, 0.273, 0.276, 0.277, 0.289, 0.339, 0.420, 0.488, 0.525, 0.546, 0.562, 0.578, 0.595, 0.612, 0.625, 0.638, 0.656, 0.678, 0.700, 0.717, 0.734 },
+    .{ 0.130, 0.177, 0.251, 0.306, 0.324, 0.330, 0.333, 0.331, 0.323, 0.311, 0.298, 0.285, 0.269, 0.250, 0.231, 0.214, 0.199, 0.185, 0.169, 0.157, 0.149, 0.145, 0.142, 0.141, 0.141, 0.141, 0.143, 0.147, 0.152, 0.154, 0.150, 0.144, 0.136, 0.132, 0.135, 0.147 },
+    .{ 0.051, 0.054, 0.056, 0.057, 0.058, 0.059, 0.060, 0.061, 0.062, 0.063, 0.065, 0.067, 0.075, 0.101, 0.145, 0.178, 0.184, 0.170, 0.149, 0.133, 0.122, 0.115, 0.109, 0.105, 0.104, 0.106, 0.109, 0.112, 0.114, 0.114, 0.112, 0.112, 0.115, 0.120, 0.125, 0.130 },
+    .{ 0.144, 0.198, 0.294, 0.375, 0.408, 0.421, 0.426, 0.426, 0.419, 0.403, 0.379, 0.346, 0.311, 0.281, 0.254, 0.229, 0.214, 0.208, 0.202, 0.194, 0.193, 0.200, 0.214, 0.230, 0.241, 0.254, 0.279, 0.313, 0.348, 0.366, 0.366, 0.359, 0.358, 0.365, 0.377, 0.398 },
+    .{ 0.136, 0.179, 0.247, 0.297, 0.320, 0.337, 0.355, 0.381, 0.419, 0.466, 0.510, 0.546, 0.567, 0.574, 0.569, 0.551, 0.524, 0.488, 0.445, 0.400, 0.350, 0.299, 0.252, 0.221, 0.204, 0.196, 0.191, 0.188, 0.191, 0.199, 0.212, 0.223, 0.232, 0.233, 0.229, 0.229 },
+    .{ 0.054, 0.054, 0.053, 0.054, 0.054, 0.055, 0.055, 0.055, 0.056, 0.057, 0.058, 0.061, 0.068, 0.089, 0.125, 0.154, 0.174, 0.199, 0.248, 0.335, 0.444, 0.538, 0.587, 0.595, 0.591, 0.587, 0.584, 0.584, 0.590, 0.603, 0.620, 0.639, 0.655, 0.663, 0.663, 0.667 },
+    .{ 0.122, 0.164, 0.229, 0.286, 0.327, 0.361, 0.388, 0.400, 0.392, 0.362, 0.316, 0.260, 0.209, 0.168, 0.138, 0.117, 0.104, 0.096, 0.090, 0.086, 0.084, 0.084, 0.084, 0.084, 0.084, 0.085, 0.090, 0.098, 0.109, 0.123, 0.143, 0.169, 0.205, 0.244, 0.287, 0.332 },
+    .{ 0.096, 0.115, 0.131, 0.135, 0.133, 0.132, 0.130, 0.128, 0.125, 0.120, 0.115, 0.110, 0.105, 0.100, 0.095, 0.093, 0.092, 0.093, 0.096, 0.108, 0.156, 0.265, 0.399, 0.500, 0.556, 0.579, 0.588, 0.591, 0.593, 0.594, 0.598, 0.602, 0.607, 0.609, 0.609, 0.610 },
+    .{ 0.092, 0.116, 0.146, 0.169, 0.178, 0.173, 0.158, 0.139, 0.119, 0.101, 0.087, 0.075, 0.066, 0.060, 0.056, 0.053, 0.051, 0.051, 0.052, 0.052, 0.051, 0.052, 0.058, 0.073, 0.096, 0.119, 0.141, 0.166, 0.194, 0.227, 0.265, 0.309, 0.355, 0.396, 0.436, 0.478 },
+    .{ 0.061, 0.061, 0.062, 0.063, 0.064, 0.066, 0.069, 0.075, 0.085, 0.105, 0.139, 0.192, 0.271, 0.376, 0.476, 0.531, 0.549, 0.546, 0.528, 0.504, 0.471, 0.428, 0.381, 0.347, 0.327, 0.318, 0.312, 0.310, 0.314, 0.327, 0.345, 0.363, 0.376, 0.381, 0.378, 0.379 },
+    .{ 0.063, 0.063, 0.063, 0.064, 0.064, 0.064, 0.065, 0.066, 0.067, 0.068, 0.071, 0.076, 0.087, 0.125, 0.206, 0.305, 0.383, 0.431, 0.469, 0.518, 0.568, 0.607, 0.628, 0.637, 0.640, 0.642, 0.645, 0.648, 0.651, 0.653, 0.657, 0.664, 0.673, 0.680, 0.684, 0.688 },
+    .{ 0.066, 0.079, 0.102, 0.146, 0.200, 0.244, 0.282, 0.309, 0.308, 0.278, 0.231, 0.178, 0.130, 0.094, 0.070, 0.054, 0.046, 0.042, 0.039, 0.038, 0.038, 0.038, 0.038, 0.039, 0.039, 0.040, 0.041, 0.042, 0.044, 0.045, 0.046, 0.046, 0.048, 0.052, 0.057, 0.065 },
+    .{ 0.052, 0.053, 0.054, 0.055, 0.057, 0.059, 0.061, 0.066, 0.075, 0.093, 0.125, 0.178, 0.246, 0.307, 0.337, 0.334, 0.317, 0.293, 0.262, 0.230, 0.198, 0.165, 0.135, 0.115, 0.104, 0.098, 0.094, 0.092, 0.093, 0.097, 0.102, 0.108, 0.113, 0.115, 0.114, 0.114 },
+    .{ 0.050, 0.049, 0.048, 0.047, 0.047, 0.047, 0.047, 0.047, 0.046, 0.045, 0.044, 0.044, 0.045, 0.046, 0.047, 0.048, 0.049, 0.050, 0.054, 0.060, 0.072, 0.104, 0.178, 0.312, 0.467, 0.581, 0.644, 0.675, 0.690, 0.698, 0.706, 0.715, 0.724, 0.730, 0.734, 0.738 },
+    .{ 0.058, 0.054, 0.052, 0.052, 0.053, 0.054, 0.056, 0.059, 0.067, 0.081, 0.107, 0.152, 0.225, 0.336, 0.462, 0.559, 0.616, 0.650, 0.672, 0.694, 0.710, 0.723, 0.731, 0.739, 0.746, 0.752, 0.758, 0.764, 0.769, 0.771, 0.776, 0.782, 0.790, 0.796, 0.799, 0.804 },
+    .{ 0.145, 0.195, 0.283, 0.346, 0.362, 0.354, 0.334, 0.306, 0.276, 0.248, 0.218, 0.190, 0.168, 0.149, 0.127, 0.107, 0.100, 0.102, 0.104, 0.109, 0.137, 0.200, 0.290, 0.400, 0.516, 0.615, 0.687, 0.732, 0.760, 0.774, 0.783, 0.793, 0.803, 0.812, 0.817, 0.825 },
+    .{ 0.108, 0.141, 0.192, 0.236, 0.261, 0.286, 0.317, 0.353, 0.390, 0.426, 0.446, 0.444, 0.423, 0.385, 0.337, 0.283, 0.231, 0.185, 0.146, 0.118, 0.101, 0.090, 0.082, 0.076, 0.074, 0.073, 0.073, 0.074, 0.076, 0.077, 0.076, 0.075, 0.073, 0.072, 0.074, 0.079 },
+    .{ 0.189, 0.255, 0.423, 0.660, 0.811, 0.862, 0.877, 0.884, 0.891, 0.896, 0.899, 0.904, 0.907, 0.909, 0.911, 0.910, 0.911, 0.914, 0.913, 0.916, 0.915, 0.916, 0.914, 0.915, 0.918, 0.919, 0.921, 0.923, 0.924, 0.922, 0.922, 0.925, 0.927, 0.930, 0.930, 0.933 },
+    .{ 0.171, 0.232, 0.365, 0.507, 0.567, 0.583, 0.588, 0.590, 0.591, 0.590, 0.588, 0.588, 0.589, 0.589, 0.591, 0.590, 0.590, 0.590, 0.589, 0.591, 0.590, 0.590, 0.587, 0.585, 0.583, 0.580, 0.578, 0.576, 0.574, 0.572, 0.571, 0.569, 0.568, 0.568, 0.566, 0.566 },
+    .{ 0.144, 0.192, 0.272, 0.331, 0.350, 0.357, 0.361, 0.363, 0.363, 0.361, 0.359, 0.358, 0.358, 0.359, 0.360, 0.360, 0.361, 0.361, 0.360, 0.362, 0.362, 0.361, 0.359, 0.358, 0.355, 0.352, 0.350, 0.348, 0.345, 0.343, 0.340, 0.338, 0.335, 0.334, 0.332, 0.331 },
+    .{ 0.105, 0.131, 0.163, 0.180, 0.186, 0.190, 0.193, 0.194, 0.194, 0.192, 0.191, 0.191, 0.191, 0.192, 0.192, 0.192, 0.192, 0.192, 0.192, 0.193, 0.192, 0.192, 0.191, 0.189, 0.188, 0.186, 0.184, 0.182, 0.181, 0.179, 0.178, 0.176, 0.174, 0.173, 0.172, 0.171 },
+    .{ 0.068, 0.077, 0.084, 0.087, 0.089, 0.090, 0.092, 0.092, 0.091, 0.090, 0.090, 0.090, 0.090, 0.090, 0.090, 0.090, 0.090, 0.090, 0.090, 0.090, 0.090, 0.089, 0.089, 0.088, 0.087, 0.086, 0.086, 0.085, 0.084, 0.084, 0.083, 0.083, 0.082, 0.081, 0.081, 0.081 },
+    .{ 0.031, 0.032, 0.032, 0.033, 0.033, 0.033, 0.033, 0.033, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.032, 0.033 },
+};
+
+fn evalSwatchClamped(sw: usize, lambda_nm: Float) Float {
+    if (lambda_nm <= 380.0) return swatches[sw][0];
+    if (lambda_nm >= 730.0) return swatches[sw][35];
+    const pos = (lambda_nm - 380.0) * 0.1;
+    const idx0: usize = @intFromFloat(pos);
+    if (idx0 >= 35) return swatches[sw][35];
+    return types.flerp(pos - @as(Float, @floatFromInt(idx0)), swatches[sw][idx0], swatches[sw][idx0 + 1]);
+}
+
+pub fn findSensorId(name: ?[]const u8) ?i32 {
+    const n = name orelse return 0;
+    if (n.len == 0 or std.ascii.eqlIgnoreCase(n, "cie1931")) return 0;
+    for (sensor_descs, 0..) |d, i| {
+        if (std.ascii.eqlIgnoreCase(n, d.name)) return @intCast(i + 1);
+    }
+    return null;
+}
+
+pub const PixelSensor = struct {
+    r_lut: [n_cie_samples]Float = spec_data.spec_CIE_X,
+    g_lut: [n_cie_samples]Float = spec_data.spec_CIE_Y,
+    b_lut: [n_cie_samples]Float = spec_data.spec_CIE_Z,
+    xyz_from_sensor_rgb: Mat3 = Mat3.identity(),
+    imaging_ratio: Float = 1.0,
+    sensor_id: i32 = 0,
+
+    pub fn init(sensor_name: ?[]const u8, out_cs_in: ?*const RGBColorSpace, wb_temp: Float, imaging_ratio: Float) ?PixelSensor {
+        const out_cs = out_cs_in orelse getColorSpace(.srgb);
+        const sid = findSensorId(sensor_name) orelse return null;
+        var s = PixelSensor{ .sensor_id = sid, .imaging_ratio = imaging_ratio };
+        if (sid == 0) {
+            s.r_lut = spec_data.spec_CIE_X;
+            s.g_lut = spec_data.spec_CIE_Y;
+            s.b_lut = spec_data.spec_CIE_Z;
+            if (wb_temp > 0.0) {
+                var wx: Float = 0.0;
+                var wy: Float = 0.0;
+                var wz: Float = 0.0;
+                for (0..n_cie_samples) |k| {
+                    const lam = lambda_min + @as(Float, @floatFromInt(k));
+                    const d = cieDSpectrum(wb_temp, lam);
+                    wx += d * spec_data.spec_CIE_X[k];
+                    wy += d * spec_data.spec_CIE_Y[k];
+                    wz += d * spec_data.spec_CIE_Z[k];
+                }
+                const src_xyz = Vec3.init(wx / cie_y_integral, wy / cie_y_integral, wz / cie_y_integral);
+                s.xyz_from_sensor_rgb = whiteBalanceMat(xyzToXy(src_xyz), out_cs.w);
+            } else {
+                s.xyz_from_sensor_rgb = Mat3.identity();
+            }
+            return s;
+        }
+
+        const desc = sensor_descs[@intCast(sid - 1)];
+        const re = spec_data.findNamedSpectrum(desc.r) orelse return null;
+        const ge = spec_data.findNamedSpectrum(desc.g) orelse return null;
+        const be = spec_data.findNamedSpectrum(desc.b) orelse return null;
+        for (0..n_cie_samples) |k| {
+            const lam = lambda_min + @as(Float, @floatFromInt(k));
+            s.r_lut[k] = evalPairsClamped(re.data, lam);
+            s.g_lut[k] = evalPairsClamped(ge.data, lam);
+            s.b_lut[k] = evalPairsClamped(be.data, lam);
+        }
+
+        const temp = if (wb_temp > 0.0) wb_temp else 6500.0;
+        var sensor_illum: [n_cie_samples]Float = undefined;
+        var out_illum: [n_cie_samples]Float = undefined;
+        var sensor_white_g: Float = 0.0;
+        var sensor_white_y: Float = 0.0;
+        var out_white_y: Float = 0.0;
+        for (0..n_cie_samples) |k| {
+            const lam = lambda_min + @as(Float, @floatFromInt(k));
+            sensor_illum[k] = cieDSpectrum(temp, lam);
+            out_illum[k] = namedSpectrumEval(out_cs.illuminant_id, lam);
+            sensor_white_g += sensor_illum[k] * s.g_lut[k];
+            sensor_white_y += sensor_illum[k] * spec_data.spec_CIE_Y[k];
+            out_white_y += out_illum[k] * spec_data.spec_CIE_Y[k];
+        }
+        if (!(sensor_white_g > 0.0 and out_white_y > 0.0)) return null;
+        const y_scale = sensor_white_y / sensor_white_g;
+
+        var A: [24][3]Float = undefined;
+        var B: [24][3]Float = undefined;
+        for (0..24) |sw| {
+            var cr: Float = 0;
+            var cg: Float = 0;
+            var cb: Float = 0;
+            var ox: Float = 0;
+            var oy: Float = 0;
+            var oz: Float = 0;
+            for (0..n_cie_samples) |k| {
+                const lam = lambda_min + @as(Float, @floatFromInt(k));
+                const refl = evalSwatchClamped(sw, lam);
+                cr += s.r_lut[k] * refl * sensor_illum[k];
+                cg += s.g_lut[k] * refl * sensor_illum[k];
+                cb += s.b_lut[k] * refl * sensor_illum[k];
+                ox += spec_data.spec_CIE_X[k] * refl * out_illum[k];
+                oy += spec_data.spec_CIE_Y[k] * refl * out_illum[k];
+                oz += spec_data.spec_CIE_Z[k] * refl * out_illum[k];
+            }
+            A[sw] = .{ cr / sensor_white_g, cg / sensor_white_g, cb / sensor_white_g };
+            B[sw] = .{ (ox / out_white_y) * y_scale, (oy / out_white_y) * y_scale, (oz / out_white_y) * y_scale };
+        }
+
+        var AtA = Mat3{ .m = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } } };
+        var AtB = Mat3{ .m = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } } };
+        for (0..3) |i| for (0..3) |j| {
+            var sa: Float = 0;
+            var sb: Float = 0;
+            for (0..24) |r| {
+                sa += A[r][i] * A[r][j];
+                sb += A[r][i] * B[r][j];
+            }
+            AtA.m[i][j] = sa;
+            AtB.m[i][j] = sb;
+        };
+        const AtA_inv = AtA.inverse() orelse return null;
+        const Mt = Mat3.mul(AtA_inv, AtB);
+        s.xyz_from_sensor_rgb = Mt.transpose();
+        return s;
+    }
+
+    pub fn toSensorRgb(s: *const PixelSensor, L: SampledSpectrum, swl: *const SampledWavelengths) Vec3 {
+        const Lv = specSafeDiv(L, swl.pdf);
+        var sr: Float = 0;
+        var sg: Float = 0;
+        var sb: Float = 0;
+        inline for (0..4) |i| {
+            if (spectralIndex(swl.lambda[i])) |idx| {
+                const lv = Lv[i];
+                sr += s.r_lut[idx] * lv;
+                sg += s.g_lut[idx] * lv;
+                sb += s.b_lut[idx] * lv;
+            }
+        }
+        const k = 0.25 * s.imaging_ratio;
+        return .{ .x = sr * k, .y = sg * k, .z = sb * k };
+    }
+
+    pub fn toOutputRgb(s: *const PixelSensor, out_cs: *const RGBColorSpace, sensor_rgb: Vec3) Vec3 {
+        const xyz = s.xyz_from_sensor_rgb.mulVec(sensor_rgb);
+        return out_cs.rgb_from_xyz.mulVec(xyz);
+    }
+};

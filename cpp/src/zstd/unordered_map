@@ -1,0 +1,268 @@
+#pragma once
+#include <stddef.h>
+#include <utility>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+namespace std {
+
+// Chained hash table with node pointer stability (guarantees safe references across rehash)
+template <class Value, class KeyOf, class Hash, class Eq>
+class _CppHashTable {
+public:
+    struct Node {
+        Node *next = nullptr;
+        Value val;
+        template <class... Args> explicit Node(Args &&...a) : val(forward<Args>(a)...) {}
+    };
+private:
+    Node **_buckets = nullptr;
+    size_t _nbuckets = 0;
+    size_t _n = 0;
+    Hash _hash{};
+    Eq _eq{};
+    KeyOf _key{};
+
+    void rehash(size_t nb) {
+        if (nb < 16) nb = 16;
+        Node **nbk = static_cast<Node **>(::operator new(nb * sizeof(Node *)));
+        for (size_t i = 0; i < nb; ++i) nbk[i] = nullptr;
+        for (size_t i = 0; i < _nbuckets; ++i) {
+            Node *p = _buckets[i];
+            while (p) {
+                Node *nx = p->next;
+                size_t idx = _hash(_key(p->val)) & (nb - 1);
+                p->next = nbk[idx];
+                nbk[idx] = p;
+                p = nx;
+            }
+        }
+        if (_buckets) ::operator delete(_buckets);
+        _buckets = nbk;
+        _nbuckets = nb;
+    }
+    void maybe_grow() {
+        if (_nbuckets == 0) rehash(16);
+        else if ((_n + 1) * 4 >= _nbuckets * 3) rehash(_nbuckets * 2);
+    }
+
+public:
+    struct iterator {
+        using iterator_category = forward_iterator_tag;
+        using value_type = Value;
+        using difference_type = ptrdiff_t;
+        using pointer = Value *;
+        using reference = Value &;
+        const _CppHashTable *t = nullptr;
+        size_t b = 0;
+        Node *n = nullptr;
+        void advance_next() {
+            if (n && n->next) { n = n->next; return; }
+            n = nullptr;
+            if (!t) return;
+            for (++b; b < t->_nbuckets; ++b) {
+                if (t->_buckets[b]) { n = t->_buckets[b]; return; }
+            }
+        }
+        Value &operator*() const { return n->val; }
+        Value *operator->() const { return &n->val; }
+        iterator &operator++() { advance_next(); return *this; }
+        iterator operator++(int) { auto tmp = *this; advance_next(); return tmp; }
+        bool operator==(const iterator &o) const { return n == o.n; }
+        bool operator!=(const iterator &o) const { return n != o.n; }
+    };
+    struct const_iterator {
+        using iterator_category = forward_iterator_tag;
+        using value_type = const Value;
+        using difference_type = ptrdiff_t;
+        using pointer = const Value *;
+        using reference = const Value &;
+        const _CppHashTable *t = nullptr;
+        size_t b = 0;
+        const Node *n = nullptr;
+        const_iterator() = default;
+        const_iterator(iterator it) : t(it.t), b(it.b), n(it.n) {}
+        const_iterator(const _CppHashTable *ht, size_t bi, const Node *nd) : t(ht), b(bi), n(nd) {}
+        void advance_next() {
+            if (n && n->next) { n = n->next; return; }
+            n = nullptr;
+            if (!t) return;
+            for (++b; b < t->_nbuckets; ++b) {
+                if (t->_buckets[b]) { n = t->_buckets[b]; return; }
+            }
+        }
+        const Value &operator*() const { return n->val; }
+        const Value *operator->() const { return &n->val; }
+        const_iterator &operator++() { advance_next(); return *this; }
+        const_iterator operator++(int) { auto tmp = *this; advance_next(); return tmp; }
+        bool operator==(const const_iterator &o) const { return n == o.n; }
+        bool operator!=(const const_iterator &o) const { return n != o.n; }
+    };
+
+    _CppHashTable() = default;
+    _CppHashTable(const _CppHashTable &o) {
+        if (o._n) {
+            rehash(o._nbuckets);
+            for (const auto &v : o) emplace_unique(v);
+        }
+    }
+    _CppHashTable(_CppHashTable &&o) noexcept : _buckets(o._buckets), _nbuckets(o._nbuckets), _n(o._n) {
+        o._buckets = nullptr; o._nbuckets = 0; o._n = 0;
+    }
+    ~_CppHashTable() { clear(); if (_buckets) ::operator delete(_buckets); }
+    _CppHashTable &operator=(const _CppHashTable &o) {
+        if (this != &o) { clear(); if (o._n) { rehash(o._nbuckets); for (const auto &v : o) emplace_unique(v); } }
+        return *this;
+    }
+    _CppHashTable &operator=(_CppHashTable &&o) noexcept {
+        if (this != &o) {
+            clear(); if (_buckets) ::operator delete(_buckets);
+            _buckets = o._buckets; _nbuckets = o._nbuckets; _n = o._n;
+            o._buckets = nullptr; o._nbuckets = 0; o._n = 0;
+        }
+        return *this;
+    }
+
+    void clear() {
+        for (size_t i = 0; i < _nbuckets; ++i) {
+            Node *p = _buckets[i];
+            while (p) { Node *nx = p->next; delete p; p = nx; }
+            _buckets[i] = nullptr;
+        }
+        _n = 0;
+    }
+    void reserve(size_t count) {
+        size_t nb = 16;
+        while (nb * 3 < count * 4) nb *= 2;
+        if (nb > _nbuckets) rehash(nb);
+    }
+    size_t size() const noexcept { return _n; }
+    bool empty() const noexcept { return _n == 0; }
+    iterator begin() {
+        for (size_t i = 0; i < _nbuckets; ++i) if (_buckets[i]) return iterator{this, i, _buckets[i]};
+        return end();
+    }
+    iterator end() { return iterator{this, _nbuckets, nullptr}; }
+    const_iterator begin() const {
+        for (size_t i = 0; i < _nbuckets; ++i) if (_buckets[i]) return const_iterator{this, i, _buckets[i]};
+        return end();
+    }
+    const_iterator end() const { return const_iterator{this, _nbuckets, nullptr}; }
+
+    template <class K>
+    iterator find(const K &k) const {
+        if (_nbuckets == 0) return iterator{this, 0, nullptr};
+        size_t idx = _hash(k) & (_nbuckets - 1);
+        for (Node *p = _buckets[idx]; p; p = p->next) {
+            if (_eq(_key(p->val), k)) return iterator{this, idx, p};
+        }
+        return iterator{this, _nbuckets, nullptr};
+    }
+    template <class... Args>
+    pair<iterator, bool> emplace_unique(Args &&...args) {
+        maybe_grow();
+        Node *nd = new Node(forward<Args>(args)...);
+        size_t idx = _hash(_key(nd->val)) & (_nbuckets - 1);
+        for (Node *p = _buckets[idx]; p; p = p->next) {
+            if (_eq(_key(p->val), _key(nd->val))) { delete nd; return {iterator{this, idx, p}, false}; }
+        }
+        nd->next = _buckets[idx];
+        _buckets[idx] = nd;
+        ++_n;
+        return {iterator{this, idx, nd}, true};
+    }
+    template <class K, class... Args>
+    Value &find_or_emplace(K &&k, Args &&...args) {
+        size_t h = _hash(k);
+        if (_nbuckets > 0) {
+            size_t idx = h & (_nbuckets - 1);
+            for (Node *p = _buckets[idx]; p; p = p->next) {
+                if (_eq(_key(p->val), k)) return p->val;
+            }
+        }
+        if (_nbuckets == 0) rehash(16);
+        else if ((_n + 1) * 4 >= _nbuckets * 3) rehash(_nbuckets * 2);
+        size_t idx = h & (_nbuckets - 1);
+        Node *nd = new Node(forward<K>(k), forward<Args>(args)...);
+        nd->next = _buckets[idx];
+        _buckets[idx] = nd;
+        ++_n;
+        return nd->val;
+    }
+    template <class K>
+    size_t erase_key(const K &k) {
+        if (_nbuckets == 0) return 0;
+        size_t idx = _hash(k) & (_nbuckets - 1);
+        Node **pp = &_buckets[idx];
+        while (*pp) {
+            if (_eq(_key((*pp)->val), k)) {
+                Node *del = *pp;
+                *pp = del->next;
+                delete del;
+                --_n;
+                return 1;
+            }
+            pp = &(*pp)->next;
+        }
+        return 0;
+    }
+    iterator erase_node(size_t idx, const Node *target) {
+        if (!target || idx >= _nbuckets) return iterator{this, _nbuckets, nullptr};
+        iterator next{this, idx, const_cast<Node *>(target)};
+        ++next;
+        Node **pp = &_buckets[idx];
+        while (*pp) {
+            if (*pp == target) {
+                *pp = target->next;
+                delete target;
+                --_n;
+                return next;
+            }
+            pp = &(*pp)->next;
+        }
+        return next;
+    }
+};
+
+template <class K, class V, class Hash = hash<K>, class Eq = equal_to<K>>
+class unordered_map {
+    using Value = pair<const K, V>;
+    struct KeyOf { const K &operator()(const Value &v) const { return v.first; } };
+    _CppHashTable<Value, KeyOf, Hash, Eq> _t;
+public:
+    using key_type = K;
+    using mapped_type = V;
+    using value_type = Value;
+    using size_type = size_t;
+    using iterator = typename decltype(_t)::iterator;
+    using const_iterator = typename decltype(_t)::const_iterator;
+
+    unordered_map() = default;
+    unordered_map(initializer_list<Value> il) { for (const auto &v : il) _t.emplace_unique(v); }
+    iterator begin() { return _t.begin(); }
+    iterator end() { return _t.end(); }
+    const_iterator begin() const { return _t.begin(); }
+    const_iterator end() const { return _t.end(); }
+    size_t size() const noexcept { return _t.size(); }
+    bool empty() const noexcept { return _t.empty(); }
+    void clear() { _t.clear(); }
+    void reserve(size_t n) { _t.reserve(n); }
+    iterator find(const K &k) { return _t.find(k); }
+    const_iterator find(const K &k) const { return _t.find(k); }
+    size_t count(const K &k) const { return _t.find(k) != _t.end() ? 1 : 0; }
+    bool contains(const K &k) const { return _t.find(k) != _t.end(); }
+    pair<iterator, bool> insert(const Value &v) { return _t.emplace_unique(v); }
+    pair<iterator, bool> insert(Value &&v) { return _t.emplace_unique(move(v)); }
+    template <class... Args> pair<iterator, bool> emplace(Args &&...a) { return _t.emplace_unique(forward<Args>(a)...); }
+    size_t erase(const K &k) { return _t.erase_key(k); }
+    iterator erase(iterator it) { return _t.erase_node(it.b, it.n); }
+    iterator erase(const_iterator it) { return _t.erase_node(it.b, it.n); }
+    V &operator[](const K &k) {
+        return _t.find_or_emplace(k, V()).second;
+    }
+    V &operator[](K &&k) {
+        return _t.find_or_emplace(move(k), V()).second;
+    }
+};
+
+} // namespace std

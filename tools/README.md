@@ -11,6 +11,7 @@ steps in the port READMEs, these builds train `pbrt` **by default**:
 | Renderer | Release build | Unprofiled control |
 |---|---|---|
 | [C](../c/README.md) | `make -C c -j apps` | `make -C c PGO=0 build/pbrt` |
+| [C++ (Zero-CRT)](../cpp/README.md) | `make -C cpp all` | `make -C cpp PGO=0 all` |
 | [LL](../ll/README.md) | `make -C ll` | `make -C ll PGO=0` |
 | [v4o](../v4o/README.md) | Native Linux Clang 18+ single-config Release, `PBRT_PGO_MODE=AUTO` | `-DPBRT_PGO_MODE=OFF -DPBRT_CONSERVATIVE_FP=ON` |
 

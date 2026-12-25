@@ -1,0 +1,446 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <string_view>
+#include <memory>
+#include <utility>
+#include <initializer_list>
+#include <iterator>
+#include <functional>
+#include <algorithm>
+namespace std {
+
+template <class CharT, class Traits = char_traits<CharT>, class Alloc = allocator<CharT>>
+class basic_string {
+    static constexpr size_t SSO_CAP = 15; // chars excluding null (valid when sizeof(CharT)==1)
+    CharT *_ptr = nullptr;
+    size_t _len = 0;
+    size_t _cap = 0;
+    CharT _sso[sizeof(CharT) == 1 ? 16 : 1]{};
+    Alloc _alloc{};
+
+    bool is_sso() const noexcept { return _ptr == _sso; }
+    void init_empty() noexcept {
+        _ptr = _sso;
+        _len = 0;
+        _cap = (sizeof(CharT) == 1) ? SSO_CAP : 0;
+        _sso[0] = CharT(0);
+    }
+    void ensure_cap(size_t need) {
+        if (need <= _cap) return;
+        size_t ncap = _cap ? _cap : 16;
+        while (ncap < need) ncap = ncap * 2;
+        CharT *np = _alloc.allocate(ncap + 1);
+        if (_len > 0) Traits::copy(np, _ptr, _len);
+        np[_len] = CharT(0);
+        if (!is_sso() && _ptr) _alloc.deallocate(_ptr, _cap + 1);
+        _ptr = np;
+        _cap = ncap;
+    }
+
+public:
+    using traits_type = Traits;
+    using value_type = CharT;
+    using allocator_type = Alloc;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = CharT &;
+    using const_reference = const CharT &;
+    using pointer = CharT *;
+    using const_pointer = const CharT *;
+    using iterator = CharT *;
+    using const_iterator = const CharT *;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+    static constexpr size_type npos = static_cast<size_type>(-1);
+
+    basic_string() noexcept { init_empty(); }
+    explicit basic_string(const Alloc &a) noexcept : _alloc(a) { init_empty(); }
+    basic_string(const CharT *s) {
+        init_empty();
+        if (s) assign(s, Traits::length(s));
+    }
+    basic_string(const CharT *s, size_type n) {
+        init_empty();
+        assign(s, n);
+    }
+    basic_string(size_type n, CharT c) {
+        init_empty();
+        assign(n, c);
+    }
+    explicit basic_string(basic_string_view<CharT, Traits> sv) {
+        init_empty();
+        assign(sv.data(), sv.size());
+    }
+    basic_string(const basic_string &o) : _alloc(o._alloc) {
+        init_empty();
+        assign(o._ptr, o._len);
+    }
+    basic_string(const basic_string &o, size_type pos, size_type count = npos) {
+        init_empty();
+        if (pos < o._len) {
+            size_type n = o._len - pos;
+            if (count < n) n = count;
+            assign(o._ptr + pos, n);
+        }
+    }
+    basic_string(basic_string &&o) noexcept : _alloc(move(o._alloc)) {
+        if (o.is_sso()) {
+            init_empty();
+            if (o._len) Traits::copy(_sso, o._sso, o._len);
+            _len = o._len;
+            _sso[_len] = CharT(0);
+        } else {
+            _ptr = o._ptr; _len = o._len; _cap = o._cap;
+        }
+        o.init_empty();
+    }
+    template <class It, enable_if_t<!is_integral_v<It>, int> = 0>
+    basic_string(It first, It last) {
+        init_empty();
+        for (; first != last; ++first) push_back(static_cast<CharT>(*first));
+    }
+    basic_string(initializer_list<CharT> il) {
+        init_empty();
+        assign(il.begin(), il.size());
+    }
+    ~basic_string() {
+        if (!is_sso() && _ptr) _alloc.deallocate(_ptr, _cap + 1);
+    }
+
+    basic_string &operator=(const basic_string &o) {
+        if (this != &o) assign(o._ptr, o._len);
+        return *this;
+    }
+    basic_string &operator=(basic_string &&o) noexcept {
+        if (this != &o) {
+            if (!is_sso() && _ptr) _alloc.deallocate(_ptr, _cap + 1);
+            if (o.is_sso()) {
+                init_empty();
+                if (o._len) Traits::copy(_sso, o._sso, o._len);
+                _len = o._len;
+                _sso[_len] = CharT(0);
+            } else {
+                _ptr = o._ptr; _len = o._len; _cap = o._cap;
+            }
+            o.init_empty();
+        }
+        return *this;
+    }
+    basic_string &operator=(const CharT *s) { return assign(s, s ? Traits::length(s) : 0); }
+    basic_string &operator=(basic_string_view<CharT, Traits> sv) { return assign(sv.data(), sv.size()); }
+    basic_string &operator=(CharT c) { return assign(1, c); }
+
+    operator basic_string_view<CharT, Traits>() const noexcept {
+        return basic_string_view<CharT, Traits>(_ptr, _len);
+    }
+
+    basic_string &assign(const CharT *s, size_type n) {
+        if (n > 0 && s >= _ptr && s < _ptr + _len) {
+            basic_string tmp(s, n);
+            return *this = move(tmp);
+        }
+        ensure_cap(n);
+        if (n > 0) Traits::copy(_ptr, s, n);
+        _len = n;
+        _ptr[_len] = CharT(0);
+        return *this;
+    }
+    basic_string &assign(const CharT *s) { return assign(s, s ? Traits::length(s) : 0); }
+    basic_string &assign(size_type n, CharT c) {
+        ensure_cap(n);
+        if (n > 0) Traits::assign(_ptr, n, c);
+        _len = n;
+        _ptr[_len] = CharT(0);
+        return *this;
+    }
+    basic_string &assign(const basic_string &o) { return assign(o._ptr, o._len); }
+    basic_string &assign(basic_string_view<CharT, Traits> sv) { return assign(sv.data(), sv.size()); }
+    template <class It, enable_if_t<!is_integral_v<It>, int> = 0>
+    basic_string &assign(It first, It last) {
+        clear();
+        for (; first != last; ++first) push_back(static_cast<CharT>(*first));
+        return *this;
+    }
+
+    basic_string &append(const CharT *s, size_type n) {
+        if (n == 0) return *this;
+        if (s >= _ptr && s < _ptr + _len) {
+            basic_string tmp(s, n);
+            return append(tmp._ptr, tmp._len);
+        }
+        ensure_cap(_len + n);
+        Traits::copy(_ptr + _len, s, n);
+        _len += n;
+        _ptr[_len] = CharT(0);
+        return *this;
+    }
+    basic_string &append(const CharT *s) { return append(s, s ? Traits::length(s) : 0); }
+    basic_string &append(const basic_string &o) { return append(o._ptr, o._len); }
+    basic_string &append(basic_string_view<CharT, Traits> sv) { return append(sv.data(), sv.size()); }
+    basic_string &append(size_type n, CharT c) {
+        ensure_cap(_len + n);
+        Traits::assign(_ptr + _len, n, c);
+        _len += n;
+        _ptr[_len] = CharT(0);
+        return *this;
+    }
+    basic_string &append(const_iterator first, const_iterator last) {
+        return append(first, static_cast<size_type>(last - first));
+    }
+
+    void push_back(CharT c) {
+        ensure_cap(_len + 1);
+        _ptr[_len++] = c;
+        _ptr[_len] = CharT(0);
+    }
+    void pop_back() { if (_len > 0) _ptr[--_len] = CharT(0); }
+
+    basic_string &operator+=(const basic_string &o) { return append(o); }
+    basic_string &operator+=(const CharT *s) { return append(s); }
+    basic_string &operator+=(basic_string_view<CharT, Traits> sv) { return append(sv); }
+    basic_string &operator+=(CharT c) { push_back(c); return *this; }
+
+    void clear() noexcept { _len = 0; _ptr[0] = CharT(0); }
+    void reserve(size_type n) { ensure_cap(n); }
+    void resize(size_type n, CharT c = CharT(0)) {
+        if (n > _len) append(n - _len, c);
+        else { _len = n; _ptr[_len] = CharT(0); }
+    }
+    void shrink_to_fit() {}
+
+    basic_string &erase(size_type pos = 0, size_type count = npos) {
+        if (pos >= _len) return *this;
+        size_type r = _len - pos;
+        if (count < r) r = count;
+        Traits::move(_ptr + pos, _ptr + pos + r, _len - (pos + r));
+        _len -= r;
+        _ptr[_len] = CharT(0);
+        return *this;
+    }
+    iterator erase(const_iterator p) {
+        size_type pos = static_cast<size_type>(p - _ptr);
+        erase(pos, 1);
+        return _ptr + pos;
+    }
+    iterator erase(const_iterator f, const_iterator l) {
+        size_type pos = static_cast<size_type>(f - _ptr);
+        erase(pos, static_cast<size_type>(l - f));
+        return _ptr + pos;
+    }
+    basic_string &insert(size_type pos, const CharT *s, size_type n) {
+        if (pos > _len) pos = _len;
+        ensure_cap(_len + n);
+        Traits::move(_ptr + pos + n, _ptr + pos, _len - pos);
+        Traits::copy(_ptr + pos, s, n);
+        _len += n;
+        _ptr[_len] = CharT(0);
+        return *this;
+    }
+    basic_string &insert(size_type pos, const CharT *s) { return insert(pos, s, Traits::length(s)); }
+    basic_string &insert(size_type pos, const basic_string &s) { return insert(pos, s._ptr, s._len); }
+    basic_string &insert(size_type pos, size_type n, CharT c) {
+        if (pos > _len) pos = _len;
+        ensure_cap(_len + n);
+        Traits::move(_ptr + pos + n, _ptr + pos, _len - pos);
+        Traits::assign(_ptr + pos, n, c);
+        _len += n;
+        _ptr[_len] = CharT(0);
+        return *this;
+    }
+    iterator insert(const_iterator p, CharT c) {
+        size_type pos = static_cast<size_type>(p - _ptr);
+        insert(pos, 1, c);
+        return _ptr + pos;
+    }
+    basic_string &replace(size_type pos, size_type count, const CharT *s, size_type n) {
+        if (pos > _len) pos = _len;
+        size_type r = _len - pos;
+        if (count < r) r = count;
+        basic_string tmp;
+        tmp.reserve(_len - r + n);
+        tmp.append(_ptr, pos);
+        tmp.append(s, n);
+        tmp.append(_ptr + pos + r, _len - pos - r);
+        *this = move(tmp);
+        return *this;
+    }
+    basic_string &replace(size_type pos, size_type count, const basic_string &s) {
+        return replace(pos, count, s._ptr, s._len);
+    }
+    basic_string &replace(size_type pos, size_type count, const CharT *s) {
+        return replace(pos, count, s, Traits::length(s));
+    }
+
+    const CharT *c_str() const noexcept { return _ptr; }
+    const CharT *data() const noexcept { return _ptr; }
+    CharT *data() noexcept { return _ptr; }
+    size_type size() const noexcept { return _len; }
+    size_type length() const noexcept { return _len; }
+    size_type capacity() const noexcept { return _cap; }
+    bool empty() const noexcept { return _len == 0; }
+    CharT &operator[](size_type i) noexcept { return _ptr[i]; }
+    const CharT &operator[](size_type i) const noexcept { return _ptr[i]; }
+    CharT &at(size_type i) noexcept { return _ptr[i]; }
+    const CharT &at(size_type i) const noexcept { return _ptr[i]; }
+    CharT &front() noexcept { return _ptr[0]; }
+    const CharT &front() const noexcept { return _ptr[0]; }
+    CharT &back() noexcept { return _ptr[_len - 1]; }
+    const CharT &back() const noexcept { return _ptr[_len - 1]; }
+    iterator begin() noexcept { return _ptr; }
+    const_iterator begin() const noexcept { return _ptr; }
+    const_iterator cbegin() const noexcept { return _ptr; }
+    iterator end() noexcept { return _ptr + _len; }
+    const_iterator end() const noexcept { return _ptr + _len; }
+    const_iterator cend() const noexcept { return _ptr + _len; }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+
+    basic_string substr(size_type pos = 0, size_type count = npos) const {
+        if (pos >= _len) return basic_string();
+        size_type r = _len - pos;
+        if (count < r) r = count;
+        return basic_string(_ptr + pos, r);
+    }
+    int compare(basic_string_view<CharT, Traits> sv) const noexcept {
+        return basic_string_view<CharT, Traits>(_ptr, _len).compare(sv);
+    }
+    int compare(const basic_string &o) const noexcept { return compare(basic_string_view<CharT, Traits>(o._ptr, o._len)); }
+    int compare(const CharT *s) const noexcept { return compare(basic_string_view<CharT, Traits>(s)); }
+    int compare(size_type pos, size_type count, const CharT *s) const noexcept {
+        return basic_string_view<CharT, Traits>(_ptr, _len).substr(pos, count).compare(s);
+    }
+    size_type find(CharT c, size_type pos = 0) const noexcept { return basic_string_view<CharT, Traits>(_ptr, _len).find(c, pos); }
+    size_type find(const CharT *s, size_type pos = 0) const noexcept { return basic_string_view<CharT, Traits>(_ptr, _len).find(s, pos); }
+    size_type find(const basic_string &s, size_type pos = 0) const noexcept { return find(s.c_str(), pos); }
+    size_type rfind(CharT c, size_type pos = npos) const noexcept { return basic_string_view<CharT, Traits>(_ptr, _len).rfind(c, pos); }
+    size_type rfind(const CharT *s, size_type pos = npos) const noexcept {
+        size_type sn = Traits::length(s);
+        if (sn > _len) return npos;
+        size_type i = (pos < _len - sn) ? pos : (_len - sn);
+        for (;;) {
+            if (Traits::compare(_ptr + i, s, sn) == 0) return i;
+            if (i == 0) return npos;
+            --i;
+        }
+    }
+    size_type find_first_of(const CharT *s, size_type pos = 0) const noexcept {
+        return basic_string_view<CharT, Traits>(_ptr, _len).find_first_of(s, pos);
+    }
+    size_type find_first_of(const basic_string &s, size_type pos = 0) const noexcept {
+        return find_first_of(s.c_str(), pos);
+    }
+    size_type find_first_of(CharT c, size_type pos = 0) const noexcept {
+        return find(c, pos);
+    }
+    size_type find_last_of(const CharT *s, size_type pos = npos) const noexcept {
+        if (_len == 0) return npos;
+        size_type sn = Traits::length(s);
+        size_type i = (pos < _len) ? pos : (_len - 1);
+        for (;;) {
+            for (size_type j = 0; j < sn; ++j) if (_ptr[i] == s[j]) return i;
+            if (i == 0) return npos;
+            --i;
+        }
+    }
+    size_type find_last_of(const basic_string &s, size_type pos = npos) const noexcept {
+        return find_last_of(s.c_str(), pos);
+    }
+    size_type find_last_of(CharT c, size_type pos = npos) const noexcept {
+        return rfind(c, pos);
+    }
+    size_type find_first_not_of(const CharT *s, size_type pos = 0) const noexcept {
+        size_type sn = Traits::length(s);
+        for (size_type i = pos; i < _len; ++i) {
+            bool found = false;
+            for (size_type j = 0; j < sn; ++j) if (_ptr[i] == s[j]) { found = true; break; }
+            if (!found) return i;
+        }
+        return npos;
+    }
+    size_type find_first_not_of(const basic_string &s, size_type pos = 0) const noexcept {
+        return find_first_not_of(s.c_str(), pos);
+    }
+    size_type find_first_not_of(CharT c, size_type pos = 0) const noexcept {
+        for (size_type i = pos; i < _len; ++i) if (_ptr[i] != c) return i;
+        return npos;
+    }
+    bool starts_with(basic_string_view<CharT, Traits> sv) const noexcept { return basic_string_view<CharT, Traits>(_ptr, _len).starts_with(sv); }
+    bool ends_with(basic_string_view<CharT, Traits> sv) const noexcept { return basic_string_view<CharT, Traits>(_ptr, _len).ends_with(sv); }
+    void swap(basic_string &o) noexcept { basic_string t(move(*this)); *this = move(o); o = move(t); }
+
+    friend basic_string operator+(const basic_string &a, const basic_string &b) {
+        basic_string r; r.reserve(a._len + b._len); r.append(a); r.append(b); return r;
+    }
+    friend basic_string operator+(const basic_string &a, const CharT *b) {
+        size_t bn = Traits::length(b); basic_string r; r.reserve(a._len + bn); r.append(a); r.append(b, bn); return r;
+    }
+    friend basic_string operator+(const CharT *a, const basic_string &b) {
+        size_t an = Traits::length(a); basic_string r; r.reserve(an + b._len); r.append(a, an); r.append(b); return r;
+    }
+    friend basic_string operator+(const basic_string &a, CharT c) {
+        basic_string r; r.reserve(a._len + 1); r.append(a); r.push_back(c); return r;
+    }
+    friend basic_string operator+(CharT c, const basic_string &b) {
+        basic_string r; r.reserve(b._len + 1); r.push_back(c); r.append(b); return r;
+    }
+    friend basic_string operator+(const basic_string &a, basic_string_view<CharT, Traits> b) {
+        basic_string r; r.reserve(a._len + b.size()); r.append(a); r.append(b); return r;
+    }
+    friend bool operator==(const basic_string &a, const basic_string &b) noexcept { return a.compare(b) == 0; }
+    friend bool operator==(const basic_string &a, const CharT *b) noexcept { return a.compare(b) == 0; }
+    friend bool operator==(const CharT *a, const basic_string &b) noexcept { return b.compare(a) == 0; }
+    friend bool operator!=(const basic_string &a, const basic_string &b) noexcept { return !(a == b); }
+    friend bool operator!=(const basic_string &a, const CharT *b) noexcept { return !(a == b); }
+    friend bool operator!=(const CharT *a, const basic_string &b) noexcept { return !(a == b); }
+    friend bool operator<(const basic_string &a, const basic_string &b) noexcept { return a.compare(b) < 0; }
+    friend bool operator<=(const basic_string &a, const basic_string &b) noexcept { return a.compare(b) <= 0; }
+    friend bool operator>(const basic_string &a, const basic_string &b) noexcept { return a.compare(b) > 0; }
+    friend bool operator>=(const basic_string &a, const basic_string &b) noexcept { return a.compare(b) >= 0; }
+};
+
+using string = basic_string<char>;
+using u16string = basic_string<char16_t>;
+using wstring = basic_string<wchar_t>;
+
+template <class CharT, class Traits, class Alloc>
+struct hash<basic_string<CharT, Traits, Alloc>> {
+    size_t operator()(const basic_string<CharT, Traits, Alloc> &s) const noexcept {
+        return _cpp_fnv1a(s.data(), s.size() * sizeof(CharT));
+    }
+};
+
+inline string to_string(int v) { char b[32]; snprintf(b, sizeof(b), "%d", v); return string(b); }
+inline string to_string(long v) { char b[32]; snprintf(b, sizeof(b), "%ld", v); return string(b); }
+inline string to_string(long long v) { char b[32]; snprintf(b, sizeof(b), "%lld", v); return string(b); }
+inline string to_string(unsigned v) { char b[32]; snprintf(b, sizeof(b), "%u", v); return string(b); }
+inline string to_string(unsigned long v) { char b[32]; snprintf(b, sizeof(b), "%lu", v); return string(b); }
+inline string to_string(unsigned long long v) { char b[32]; snprintf(b, sizeof(b), "%llu", v); return string(b); }
+inline string to_string(float v) { char b[64]; snprintf(b, sizeof(b), "%f", static_cast<double>(v)); return string(b); }
+inline string to_string(double v) { char b[64]; snprintf(b, sizeof(b), "%f", v); return string(b); }
+
+inline int stoi(const string &s, size_t *pos = nullptr, int base = 10) {
+    char *ep = nullptr; long v = strtol(s.c_str(), &ep, base); if (pos) *pos = static_cast<size_t>(ep - s.c_str()); return static_cast<int>(v);
+}
+inline long stol(const string &s, size_t *pos = nullptr, int base = 10) {
+    char *ep = nullptr; long v = strtol(s.c_str(), &ep, base); if (pos) *pos = static_cast<size_t>(ep - s.c_str()); return v;
+}
+inline long long stoll(const string &s, size_t *pos = nullptr, int base = 10) {
+    char *ep = nullptr; long long v = strtoll(s.c_str(), &ep, base); if (pos) *pos = static_cast<size_t>(ep - s.c_str()); return v;
+}
+inline unsigned long long stoull(const string &s, size_t *pos = nullptr, int base = 10) {
+    char *ep = nullptr; unsigned long long v = strtoull(s.c_str(), &ep, base); if (pos) *pos = static_cast<size_t>(ep - s.c_str()); return v;
+}
+inline float stof(const string &s, size_t *pos = nullptr) {
+    char *ep = nullptr; float v = strtof(s.c_str(), &ep); if (pos) *pos = static_cast<size_t>(ep - s.c_str()); return v;
+}
+inline double stod(const string &s, size_t *pos = nullptr) {
+    char *ep = nullptr; double v = strtod(s.c_str(), &ep); if (pos) *pos = static_cast<size_t>(ep - s.c_str()); return v;
+}
+
+} // namespace std

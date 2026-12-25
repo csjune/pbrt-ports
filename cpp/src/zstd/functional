@@ -1,0 +1,129 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <type_traits>
+#include <utility>
+namespace std {
+
+template <class T = void> struct less {
+    constexpr bool operator()(const T &a, const T &b) const { return a < b; }
+};
+template <> struct less<void> {
+    using is_transparent = void;
+    template <class A, class B> constexpr bool operator()(A &&a, B &&b) const { return a < b; }
+};
+template <class T = void> struct greater {
+    constexpr bool operator()(const T &a, const T &b) const { return a > b; }
+};
+template <> struct greater<void> {
+    using is_transparent = void;
+    template <class A, class B> constexpr bool operator()(A &&a, B &&b) const { return a > b; }
+};
+template <class T = void> struct equal_to {
+    constexpr bool operator()(const T &a, const T &b) const { return a == b; }
+};
+template <> struct equal_to<void> {
+    using is_transparent = void;
+    template <class A, class B> constexpr bool operator()(A &&a, B &&b) const { return a == b; }
+};
+template <class T = void> struct plus {
+    constexpr T operator()(const T &a, const T &b) const { return a + b; }
+};
+template <> struct plus<void> {
+    using is_transparent = void;
+    template <class A, class B> constexpr auto operator()(A &&a, B &&b) const -> decltype(a + b) { return a + b; }
+};
+template <class T = void> struct minus {
+    constexpr T operator()(const T &a, const T &b) const { return a - b; }
+};
+template <class T = void> struct multiplies {
+    constexpr T operator()(const T &a, const T &b) const { return a * b; }
+};
+
+template <class T> struct hash;
+inline size_t _cpp_hash_mix(uint64_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdull;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ull;
+    x ^= x >> 33;
+    return static_cast<size_t>(x);
+}
+template <class T> struct hash<T *> {
+    size_t operator()(T *p) const noexcept { return _cpp_hash_mix(reinterpret_cast<uintptr_t>(p)); }
+};
+#define CPP_HASH_INT(T) template <> struct hash<T> { size_t operator()(T x) const noexcept { return _cpp_hash_mix(static_cast<uint64_t>(x)); } }
+CPP_HASH_INT(bool); CPP_HASH_INT(char); CPP_HASH_INT(signed char); CPP_HASH_INT(unsigned char);
+CPP_HASH_INT(short); CPP_HASH_INT(unsigned short); CPP_HASH_INT(int); CPP_HASH_INT(unsigned int);
+CPP_HASH_INT(long); CPP_HASH_INT(unsigned long); CPP_HASH_INT(long long); CPP_HASH_INT(unsigned long long);
+#undef CPP_HASH_INT
+template <> struct hash<float> {
+    size_t operator()(float x) const noexcept {
+        if (x == 0.0f) return 0;
+        uint32_t u = __builtin_bit_cast(uint32_t, x);
+        return _cpp_hash_mix(u);
+    }
+};
+template <> struct hash<double> {
+    size_t operator()(double x) const noexcept {
+        if (x == 0.0) return 0;
+        uint64_t u = __builtin_bit_cast(uint64_t, x);
+        return _cpp_hash_mix(u);
+    }
+};
+template <class T> requires is_enum_v<T> struct hash<T> {
+    size_t operator()(T x) const noexcept { return _cpp_hash_mix(static_cast<uint64_t>(static_cast<underlying_type_t<T>>(x))); }
+};
+
+template <class Sig> class function;
+template <class R, class... Args>
+class function<R(Args...)> {
+    struct Base {
+        virtual ~Base() = default;
+        virtual R invoke(Args &&...args) = 0;
+        virtual Base *clone() const = 0;
+    };
+    template <class F> struct Model : Base {
+        F f;
+        explicit Model(F fn) : f(move(fn)) {}
+        R invoke(Args &&...args) override { return f(forward<Args>(args)...); }
+        Base *clone() const override { return new Model<F>(f); }
+    };
+    Base *_b = nullptr;
+public:
+    function() noexcept = default;
+    function(nullptr_t) noexcept {}
+    function(const function &o) : _b(o._b ? o._b->clone() : nullptr) {}
+    function(function &&o) noexcept : _b(o._b) { o._b = nullptr; }
+    template <class F, enable_if_t<!is_same_v<decay_t<F>, function> && is_invocable_r_v<R, F &, Args...>, int> = 0>
+    function(F &&fn) : _b(new Model<decay_t<F>>(forward<F>(fn))) {}
+    ~function() { delete _b; }
+
+    function &operator=(const function &o) {
+        if (this != &o) { delete _b; _b = o._b ? o._b->clone() : nullptr; }
+        return *this;
+    }
+    function &operator=(function &&o) noexcept {
+        if (this != &o) { delete _b; _b = o._b; o._b = nullptr; }
+        return *this;
+    }
+    function &operator=(nullptr_t) noexcept { delete _b; _b = nullptr; return *this; }
+    explicit operator bool() const noexcept { return _b != nullptr; }
+    R operator()(Args... args) const { return _b->invoke(forward<Args>(args)...); }
+    bool operator==(nullptr_t) const noexcept { return _b == nullptr; }
+    bool operator!=(nullptr_t) const noexcept { return _b != nullptr; }
+};
+
+template <class T>
+class reference_wrapper {
+    T *_p;
+public:
+    using type = T;
+    reference_wrapper(T &r) noexcept : _p(&r) {}
+    operator T &() const noexcept { return *_p; }
+    T &get() const noexcept { return *_p; }
+};
+template <class T> reference_wrapper<T> ref(T &r) noexcept { return reference_wrapper<T>(r); }
+template <class T> reference_wrapper<const T> cref(const T &r) noexcept { return reference_wrapper<const T>(r); }
+
+} // namespace std

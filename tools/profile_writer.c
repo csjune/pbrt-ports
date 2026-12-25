@@ -68,7 +68,7 @@ static int write_profile(void) {
 extern int __real_pbrt_entry(void);
 int __wrap_pbrt_entry(void) {
     int rc = __real_pbrt_entry();
-#elif defined(PBRT_V4Z)
+#elif defined(PBRT_CPP)
 extern int __real_main(int, char **);
 int __wrap_main(int argc, char **argv) {
     int rc = __real_main(argc, argv);

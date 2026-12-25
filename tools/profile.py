@@ -52,7 +52,7 @@ def verify(exe, entry, training, relocs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('port', choices=['c', 'll', 'v4z'])
+    parser.add_argument('port', choices=['c', 'll', 'cpp'])
     parser.add_argument('--build', type=Path, help='input directory (default: PORT/build)')
     parser.add_argument('--output', type=Path, help='override output path for isolated release builds')
     mode = parser.add_mutually_exclusive_group()
@@ -70,19 +70,19 @@ def main():
     src = ROOT / args.port
     build = args.build.resolve() if args.build else src / 'build'
     ll = args.port == 'll'
-    v4z = args.port == 'v4z'
+    cpp = args.port == 'cpp'
     thin = False
     if ll:
         inputs, cpu = ll_inputs(build)
         entry = 'pbrt_entry'
         linker = ['ld.lld', f'-plugin-opt=mcpu={cpu}', '-static', '-z', 'noseparate-code',
                   '--gc-sections', '--icf=safe', '--lto-O3', '--build-id=none', '-e', '_start']
-    elif v4z:
+    elif cpp:
         inputs = [Path(p) for p in (build / 'pbrt.objects').read_text().splitlines() if p]
         entry = 'main'
         lto = (build / 'obj/.lto').read_text().strip()
         if lto not in ('-flto=full', '-flto=thin'):
-            raise SystemExit('v4z profiling requires Full LTO or ThinLTO objects')
+            raise SystemExit('cpp profiling requires Full LTO or ThinLTO objects')
         thin = lto == '-flto=thin'
         arch_file = build / 'obj/.arch'
         arch = arch_file.read_text().split() if arch_file.is_file() else []
@@ -134,7 +134,7 @@ def main():
                 linker.extend(pool.map(run_opt, enumerate(inputs)))
             if args.generate:
                 writer = work / 'writer.o'
-                wdefs = ['-DPBRT_LL'] if ll else (['-DPBRT_V4Z'] if v4z else [])
+                wdefs = ['-DPBRT_LL'] if ll else (['-DPBRT_CPP'] if cpp else [])
                 sp.run(['clang', '-ffreestanding', '-fno-stack-protector', '-O2',
                         *wdefs, '-c', ROOT / 'tools/profile_writer.c',
                         '-o', writer], check=True)

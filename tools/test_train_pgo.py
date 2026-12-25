@@ -33,7 +33,7 @@ Path(sys.argv[-1]).write_bytes(b''.join(Path(p).read_bytes() for p in sys.argv[2
         return path
 
     def test_isolated_counts_and_same_path_profile_refresh(self):
-        for port in ('c', 'll', 'v4o'):
+        for port in ('c', 'll', 'cpp', 'v4o'):
             with self.subTest(port=port):
                 writer = ('Path(os.environ["LLVM_PROFILE_FILE"]).write_bytes(data)'
                           if port == 'v4o' else 'os.write(9, data)')

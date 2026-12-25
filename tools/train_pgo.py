@@ -20,7 +20,7 @@ def train(port, renderer, scenes, profile, profdata, header=None):
             image = work / f'{i}.pfm'
             cmd = [renderer, '--quiet', '--nthreads', '1', '--seed', '0', '--spp', '4',
                    '--compact-meshes', '--outfile', image, scene.resolve()]
-            if port in ('c', 'll', 'v4z'):
+            if port in ('c', 'll', 'cpp'):
                 # The freestanding profile writer needs an inherited descriptor,
                 # not a CRT filename. Pass every argument literally, even spaces.
                 cmd = ['/bin/sh', '-c', 'exec "$@" 9>"$LLVM_PROFILE_FILE"', 'train', *cmd]
@@ -45,7 +45,7 @@ def train(port, renderer, scenes, profile, profdata, header=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('port', choices=('c', 'll', 'v4o', 'v4z'))
+    parser.add_argument('port', choices=('c', 'll', 'v4o', 'cpp'))
     parser.add_argument('renderer', type=Path)
     parser.add_argument('profile', type=Path)
     parser.add_argument('scenes', type=Path, nargs='+')

@@ -9,7 +9,7 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 | [`v4/`](v4/) | **C++ (`mmp/pbrt-v4`)** | Upstream reference submodule (`csjune/pbrt-v4`) | [pbrt-v4](https://github.com/mmp/pbrt-v4) |
 | [`cs/`](cs/) | **C# (.NET 11 / C# 15)** | C# CPU & Wavefront port | [cs/README.md](cs/README.md) |
 | [`v4o/`](v4o/) | **C++17 (Clang Full LTO)** | Optimized standalone C++17 fork | [v4o/README.md](v4o/README.md) |
-| [`v4z/`](v4z/) | **Zero-CRT C++20 (Clang 23 Full LTO + PGO)** | Zero-dependency (`NeededLibraries: []`) standalone C++20 port based on `v4o/` | [v4z/README.md](v4z/README.md) |
+| [`cpp/`](cpp/) | **Zero-CRT C++20 (Clang 23 Full LTO + PGO)** | Zero-dependency (`NeededLibraries: []`) standalone C++20 port based on `v4o/` | [cpp/README.md](cpp/README.md) |
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 
@@ -18,9 +18,9 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 
 ## Supported Targets
 
-All five ports (`cs`, `v4o`, `v4z`, `c`, `ll`) build and run across **5 targets**:
+All five ports (`cs`, `v4o`, `cpp`, `c`, `ll`) build and run across **5 targets**:
 
-| Target | `c` (Zero-CRT C23) | `ll` (Zero-CRT LLVM 23) | `v4z` (Zero-CRT C++20) | `v4o` (C++17) | `cs` (.NET 11) |
+| Target | `c` (Zero-CRT C23) | `ll` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `v4o` (C++17) | `cs` (.NET 11) |
 |---|---|---|---|---|---|
 | `linux-x64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Clang 23 Full LTO + PGO | .NET 11 |
 | `linux-arm64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | CMake + Ninja | .NET 11 |
@@ -30,7 +30,7 @@ All five ports (`cs`, `v4o`, `v4z`, `c`, `ll`) build and run across **5 targets*
 
 ## Quick Build & Test
 
-Native Linux Release builds of `v4o/`, `v4z/`, `c/`, and `ll/` use Full LTO + [automatic PGO](tools/README.md#automatic-release-pgo) (LLVM 23 toolchain with `llvm-profdata` and the compiler-rt profile library; BOLT stays off). `cs/` uses .NET Dynamic PGO; `v4/` is the upstream reference.
+Native Linux Release builds of `v4o/`, `cpp/`, `c/`, and `ll/` use Full LTO + [automatic PGO](tools/README.md#automatic-release-pgo) (LLVM 23 toolchain with `llvm-profdata` and the compiler-rt profile library; BOLT stays off). `cs/` uses .NET Dynamic PGO; `v4/` is the upstream reference.
 
 ### C# (.NET 11)
 ```sh
@@ -47,10 +47,10 @@ ninja -C v4o/build pbrt imgtool pbrt_test
 ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
 ```
 
-### Zero-CRT C++20 (`v4z/`, Clang 23+)
+### Zero-CRT C++20 (`cpp/`, Clang 23+)
 ```sh
-make -C v4z all                                           # FP32 (7 CLIs + tests + Zero-CRT)
-make -C v4z FLOAT_AS_DOUBLE=1 all                         # FP64
+make -C cpp all                                           # FP32 (7 CLIs + tests + Zero-CRT)
+make -C cpp FLOAT_AS_DOUBLE=1 all                         # FP64
 ```
 
 ### Zero-CRT C23 (`c/`, Clang 23+)

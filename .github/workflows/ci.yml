@@ -1,4 +1,4 @@
-# Builds and tests all 5 ports (c/, cs/, ll/, v4o/, v4z/) across 5 targets:
+# Builds and tests all 5 ports (c/, cs/, ll/, v4o/, cpp/) across 5 targets:
 # linux-x64, linux-arm64, windows-x64, windows-arm64, macos-arm64.
 name: CI
 
@@ -32,7 +32,7 @@ jobs:
       cs: ${{ steps.filter.outputs.cs }}
       ll: ${{ steps.filter.outputs.ll }}
       v4o: ${{ steps.filter.outputs.v4o }}
-      v4z: ${{ steps.filter.outputs.v4z }}
+      cpp: ${{ steps.filter.outputs.cpp }}
     steps:
       - name: Check changed paths
         id: filter
@@ -45,8 +45,8 @@ jobs:
             echo "cs=true" >> "$GITHUB_OUTPUT"
             echo "ll=true" >> "$GITHUB_OUTPUT"
             echo "v4o=true" >> "$GITHUB_OUTPUT"
-            echo "v4z=true" >> "$GITHUB_OUTPUT"
-            echo "Selected jobs: c=true cs=true ll=true v4o=true v4z=true (full run)"
+            echo "cpp=true" >> "$GITHUB_OUTPUT"
+            echo "Selected jobs: c=true cs=true ll=true v4o=true cpp=true (full run)"
             exit 0
           }
 
@@ -74,12 +74,12 @@ jobs:
             run_all
           fi
 
-          c=false; cs=false; ll=false; v4o=false; v4z=false
+          c=false; cs=false; ll=false; v4o=false; cpp=false
           printf '%s\n' "$FILES" | grep -qE '^c/' && c=true || true
           printf '%s\n' "$FILES" | grep -qE '^cs/' && cs=true || true
           printf '%s\n' "$FILES" | grep -qE '^ll/' && ll=true || true
           printf '%s\n' "$FILES" | grep -qE '^v4o/' && v4o=true || true
-          printf '%s\n' "$FILES" | grep -qE '^v4z/' && v4z=true || true
+          printf '%s\n' "$FILES" | grep -qE '^cpp/' && cpp=true || true
           if printf '%s\n' "$FILES" | grep -qE '^(c/src/apps/rgb2spec_opt_main\.c|ll/apps/rgb2spec_opt/)'; then
             c=true
             ll=true
@@ -89,8 +89,8 @@ jobs:
           echo "cs=$cs" >> "$GITHUB_OUTPUT"
           echo "ll=$ll" >> "$GITHUB_OUTPUT"
           echo "v4o=$v4o" >> "$GITHUB_OUTPUT"
-          echo "v4z=$v4z" >> "$GITHUB_OUTPUT"
-          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o v4z=$v4z"
+          echo "cpp=$cpp" >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: c=$c cs=$cs ll=$ll v4o=$v4o cpp=$cpp"
 
   test-tools:
     name: Benchmark and profile tool tests (no render or training)
@@ -551,10 +551,10 @@ jobs:
             rm -f /tmp/v4o_ci_r2s.cpp
           fi
 
-  build-and-test-v4z:
-    name: v4z (ubuntu-latest, Clang 23, Zero-CRT C++20)
+  build-and-test-cpp:
+    name: cpp (ubuntu-latest, Clang 23, Zero-CRT C++20)
     needs: changes
-    if: needs.changes.outputs.v4z == 'true'
+    if: needs.changes.outputs.cpp == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -589,7 +589,7 @@ jobs:
           "$HOME/.local/llvm-23/bin/llvm-readobj" --version
 
       - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity (FP32)
-        working-directory: v4z
+        working-directory: cpp
         run: |
           set -euo pipefail
           make BUILD_NATIVE=0 all
@@ -606,12 +606,12 @@ jobs:
           build/pspec --help >/dev/null
           build/nanovdb2pbrt --help >/dev/null
           (build/cyhair2pbrt 2>&1 || true) | grep -q 'usage: cyhair2pbrt'
-          build/rgb2spec_opt 16 /tmp/v4z_ci_r2s.cpp sRGB
-          test -s /tmp/v4z_ci_r2s.cpp
-          rm -f /tmp/v4z_ci_r2s.cpp
+          build/rgb2spec_opt 16 /tmp/cpp_ci_r2s.cpp sRGB
+          test -s /tmp/cpp_ci_r2s.cpp
+          rm -f /tmp/cpp_ci_r2s.cpp
 
       - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity (FP64)
-        working-directory: v4z
+        working-directory: cpp
         run: |
           set -euo pipefail
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 all
@@ -986,10 +986,10 @@ jobs:
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
           python tools/check_mesh_cli.py "v4o/build/pbrt$EXE"
 
-  cross-platform-v4z:
-    name: v4z (${{ matrix.os }}, Clang 23, Zero-CRT C++20)
+  cross-platform-cpp:
+    name: cpp (${{ matrix.os }}, Clang 23, Zero-CRT C++20)
     needs: changes
-    if: needs.changes.outputs.v4z == 'true'
+    if: needs.changes.outputs.cpp == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1073,7 +1073,7 @@ jobs:
           & "C:\llvm-23\bin\lld-link.exe" --version
 
       - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity
-        working-directory: v4z
+        working-directory: cpp
         run: |
           set -euo pipefail
           EXE=""
@@ -1083,9 +1083,9 @@ jobs:
           python ../tools/check_parity_cli.py "build/pbrt$EXE"
 
   cross-platform-macos:
-    name: macOS ARM64 (c, cs, ll, v4o, v4z)
+    name: macOS ARM64 (c, cs, ll, v4o, cpp)
     needs: changes
-    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true' || needs.changes.outputs.v4z == 'true'
+    if: needs.changes.outputs.c == 'true' || needs.changes.outputs.cs == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4o == 'true' || needs.changes.outputs.cpp == 'true'
     runs-on: macos-latest
     defaults:
       run:
@@ -1129,10 +1129,10 @@ jobs:
           dotnet test Pbrt.sln -c Release --no-build --logger trx --results-directory TestResults
           python ../tools/check_mesh_cli.py dotnet src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll
 
-      # Shared Homebrew LLVM 23+ for c, ll, and v4z (kept out of GITHUB_PATH so v4o stays on Apple Clang)
-      - name: Install Homebrew LLVM 23+ (shared by c, ll, and v4z)
+      # Shared Homebrew LLVM 23+ for c, ll, and cpp (kept out of GITHUB_PATH so v4o stays on Apple Clang)
+      - name: Install Homebrew LLVM 23+ (shared by c, ll, and cpp)
         id: mac-llvm
-        if: needs.changes.outputs.c == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.v4z == 'true'
+        if: needs.changes.outputs.c == 'true' || needs.changes.outputs.ll == 'true' || needs.changes.outputs.cpp == 'true'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -1247,12 +1247,12 @@ jobs:
           ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
           python tools/check_mesh_cli.py v4o/build/pbrt
 
-      # Port 5: v4z (Zero-CRT C++20, uses Homebrew LLVM 23+)
-      - name: "v4z: Build 7 CLIs + tests, verify Zero-CRT, and run CLI parity"
-        id: mac-v4z
-        if: needs.changes.outputs.v4z == 'true' && steps.mac-llvm.outcome == 'success'
+      # Port 5: cpp (Zero-CRT C++20, uses Homebrew LLVM 23+)
+      - name: "cpp: Build 7 CLIs + tests, verify Zero-CRT, and run CLI parity"
+        id: mac-cpp
+        if: needs.changes.outputs.cpp == 'true' && steps.mac-llvm.outcome == 'success'
         continue-on-error: true
-        working-directory: v4z
+        working-directory: cpp
         run: |
           set -euo pipefail
           export PATH="${{ steps.mac-llvm.outputs.bin }}:$PATH"
@@ -1266,12 +1266,12 @@ jobs:
           NEED_C: ${{ needs.changes.outputs.c }}
           NEED_LL: ${{ needs.changes.outputs.ll }}
           NEED_V4O: ${{ needs.changes.outputs.v4o }}
-          NEED_V4Z: ${{ needs.changes.outputs.v4z }}
+          NEED_CPP: ${{ needs.changes.outputs.cpp }}
           OUT_CS: ${{ steps.mac-cs.outcome }}
           OUT_C: ${{ steps.mac-c.outcome }}
           OUT_LL: ${{ steps.mac-ll.outcome }}
           OUT_V4O: ${{ steps.mac-v4o.outcome }}
-          OUT_V4Z: ${{ steps.mac-v4z.outcome }}
+          OUT_CPP: ${{ steps.mac-cpp.outcome }}
         run: |
           set -euo pipefail
           failed=0
@@ -1300,7 +1300,7 @@ jobs:
           check_port c "$NEED_C" "$OUT_C"
           check_port ll "$NEED_LL" "$OUT_LL"
           check_port v4o "$NEED_V4O" "$OUT_V4O"
-          check_port v4z "$NEED_V4Z" "$OUT_V4Z"
+          check_port cpp "$NEED_CPP" "$OUT_CPP"
           exit "$failed"
 
   v4-synthetic-parity:
@@ -1352,7 +1352,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-      - name: Build c, v4o, v4z, cs and run 48-case synthetic path parity against v4
+      - name: Build c, v4o, cpp, cs and run 48-case synthetic path parity against v4
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/llvm-23/bin:$PATH"
@@ -1364,9 +1364,9 @@ jobs:
             -DPBRT_ENABLE_LTO=OFF \
             -DPBRT_PGO_MODE=OFF
           ninja -C v4o/build pbrt_exe
-          python3 v4z/tools/build.py --mode apps --only pbrt --lto full
+          python3 cpp/tools/build.py --mode apps --only pbrt --lto full
           dotnet build cs/Pbrt.sln -c Release
-          for bin in c/build/pbrt v4o/build/pbrt v4z/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
+          for bin in c/build/pbrt v4o/build/pbrt cpp/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
             python3 tools/check_path_parity.py "$bin" _build-v4/pbrt
             python3 tools/check_parity_cli.py --reference _build-v4/pbrt "$bin"
           done

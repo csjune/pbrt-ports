@@ -1,0 +1,103 @@
+#pragma once
+#include <utility>
+namespace std {
+
+struct ignore_t {
+    template <class T> constexpr const ignore_t &operator=(const T &) const noexcept { return *this; }
+};
+inline constexpr ignore_t ignore{};
+
+template <class... Ts> class tuple;
+template <> class tuple<> {
+public:
+    constexpr tuple() = default;
+    constexpr bool operator==(const tuple &) const noexcept { return true; }
+    constexpr bool operator<(const tuple &) const noexcept { return false; }
+};
+
+template <class Head, class... Tail>
+class tuple<Head, Tail...> : private tuple<Tail...> {
+public:
+    Head _head;
+    using Base = tuple<Tail...>;
+    constexpr tuple() = default;
+    constexpr explicit tuple(const Head &h, const Tail &...t) : Base(t...), _head(h) {}
+    template <class H, class... Ts, enable_if_t<sizeof...(Ts) == sizeof...(Tail), int> = 0>
+    constexpr tuple(H &&h, Ts &&...t) : Base(forward<Ts>(t)...), _head(forward<H>(h)) {}
+    template <class H, class... Ts>
+    constexpr tuple(const tuple<H, Ts...> &o) : Base(o._tail()), _head(o._head) {}
+    template <class H, class... Ts>
+    constexpr tuple(tuple<H, Ts...> &&o) : Base(move(o._tail())), _head(move(o._head)) {}
+
+    constexpr Base &_tail() noexcept { return *this; }
+    constexpr const Base &_tail() const noexcept { return *this; }
+
+    template <class H, class... Ts>
+    constexpr tuple &operator=(const tuple<H, Ts...> &o) {
+        _head = o._head;
+        _tail() = o._tail();
+        return *this;
+    }
+    template <class H, class... Ts>
+    constexpr tuple &operator=(tuple<H, Ts...> &&o) {
+        _head = forward<H>(o._head);
+        _tail() = move(o._tail());
+        return *this;
+    }
+    constexpr bool operator==(const tuple &o) const {
+        return _head == o._head && _tail() == o._tail();
+    }
+    constexpr bool operator!=(const tuple &o) const { return !(*this == o); }
+    constexpr bool operator<(const tuple &o) const {
+        if (_head < o._head) return true;
+        if (o._head < _head) return false;
+        return _tail() < o._tail();
+    }
+};
+
+template <class... Ts> struct tuple_size<tuple<Ts...>> : integral_constant<size_t, sizeof...(Ts)> {};
+template <size_t I, class Head, class... Tail>
+struct tuple_element<I, tuple<Head, Tail...>> : tuple_element<I - 1, tuple<Tail...>> {};
+template <class Head, class... Tail>
+struct tuple_element<0, tuple<Head, Tail...>> { using type = Head; };
+
+template <size_t I, class Head, class... Tail>
+constexpr auto &get(tuple<Head, Tail...> &t) noexcept {
+    if constexpr (I == 0) return t._head;
+    else return get<I - 1>(t._tail());
+}
+template <size_t I, class Head, class... Tail>
+constexpr const auto &get(const tuple<Head, Tail...> &t) noexcept {
+    if constexpr (I == 0) return t._head;
+    else return get<I - 1>(t._tail());
+}
+template <size_t I, class Head, class... Tail>
+constexpr auto &&get(tuple<Head, Tail...> &&t) noexcept {
+    if constexpr (I == 0) return move(t._head);
+    else return get<I - 1>(move(t._tail()));
+}
+
+template <class... Ts>
+constexpr tuple<decay_t<Ts>...> make_tuple(Ts &&...args) {
+    return tuple<decay_t<Ts>...>(forward<Ts>(args)...);
+}
+template <class... Ts>
+constexpr tuple<Ts &...> tie(Ts &...args) noexcept {
+    return tuple<Ts &...>(args...);
+}
+template <class... Ts>
+constexpr tuple<Ts &&...> forward_as_tuple(Ts &&...args) noexcept {
+    return tuple<Ts &&...>(forward<Ts>(args)...);
+}
+
+template <class F, class Tuple, size_t... I>
+constexpr decltype(auto) _cpp_apply_impl(F &&f, Tuple &&t, index_sequence<I...>) {
+    return forward<F>(f)(get<I>(forward<Tuple>(t))...);
+}
+template <class F, class Tuple>
+constexpr decltype(auto) apply(F &&f, Tuple &&t) {
+    return _cpp_apply_impl(forward<F>(f), forward<Tuple>(t),
+                           make_index_sequence<tuple_size<decay_t<Tuple>>::value>{});
+}
+
+} // namespace std

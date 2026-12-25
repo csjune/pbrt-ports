@@ -1,0 +1,150 @@
+#pragma once
+#include <float.h>
+#include <limits.h>
+#include <stdint.h>
+namespace std {
+enum float_round_style { round_indeterminate = -1, round_toward_zero = 0, round_to_nearest = 1, round_toward_infinity = 2, round_toward_neg_infinity = 3 };
+enum float_denorm_style { denorm_indeterminate = -1, denorm_absent = 0, denorm_present = 1 };
+
+template <class T> struct numeric_limits {
+    static constexpr bool is_specialized = false;
+    static constexpr T min() noexcept { return T(); }
+    static constexpr T max() noexcept { return T(); }
+    static constexpr T lowest() noexcept { return T(); }
+    static constexpr int digits = 0;
+    static constexpr int digits10 = 0;
+    static constexpr int max_digits10 = 0;
+    static constexpr bool is_signed = false;
+    static constexpr bool is_integer = false;
+    static constexpr bool is_exact = false;
+    static constexpr bool has_infinity = false;
+    static constexpr bool has_quiet_NaN = false;
+    static constexpr bool has_signaling_NaN = false;
+    static constexpr float_denorm_style has_denorm = denorm_absent;
+    static constexpr bool is_bounded = false;
+    static constexpr T epsilon() noexcept { return T(); }
+    static constexpr T infinity() noexcept { return T(); }
+    static constexpr T quiet_NaN() noexcept { return T(); }
+    static constexpr T signaling_NaN() noexcept { return T(); }
+    static constexpr T denorm_min() noexcept { return T(); }
+};
+template <class T> struct numeric_limits<const T> : numeric_limits<T> {};
+template <class T> struct numeric_limits<volatile T> : numeric_limits<T> {};
+
+#define CPP_INT_LIM(T, MN, MX, DIG, SGN) \
+template <> struct numeric_limits<T> { \
+    static constexpr bool is_specialized = true; \
+    static constexpr bool is_signed = SGN; \
+    static constexpr bool is_integer = true; \
+    static constexpr bool is_exact = true; \
+    static constexpr bool is_iec559 = false; \
+    static constexpr bool has_infinity = false; \
+    static constexpr bool has_quiet_NaN = false; \
+    static constexpr bool has_signaling_NaN = false; \
+    static constexpr float_denorm_style has_denorm = denorm_absent; \
+    static constexpr bool is_bounded = true; \
+    static constexpr int radix = 2; \
+    static constexpr int digits = DIG; \
+    static constexpr int digits10 = (DIG * 301) / 1000; \
+    static constexpr T min() noexcept { return MN; } \
+    static constexpr T lowest() noexcept { return MN; } \
+    static constexpr T max() noexcept { return MX; } \
+    static constexpr T epsilon() noexcept { return 0; } \
+    static constexpr T infinity() noexcept { return 0; } \
+    static constexpr T quiet_NaN() noexcept { return 0; } \
+    static constexpr T denorm_min() noexcept { return 0; } \
+}
+CPP_INT_LIM(bool, false, true, 1, false);
+CPP_INT_LIM(char, CHAR_MIN, CHAR_MAX, 7, CHAR_MIN < 0);
+CPP_INT_LIM(signed char, SCHAR_MIN, SCHAR_MAX, 7, true);
+CPP_INT_LIM(unsigned char, 0, UCHAR_MAX, 8, false);
+CPP_INT_LIM(short, SHRT_MIN, SHRT_MAX, 15, true);
+CPP_INT_LIM(unsigned short, 0, USHRT_MAX, 16, false);
+CPP_INT_LIM(int, INT_MIN, INT_MAX, 31, true);
+CPP_INT_LIM(unsigned int, 0u, UINT_MAX, 32, false);
+CPP_INT_LIM(long, LONG_MIN, LONG_MAX, sizeof(long)*8 - 1, true);
+CPP_INT_LIM(unsigned long, 0ul, ULONG_MAX, sizeof(long)*8, false);
+CPP_INT_LIM(long long, LLONG_MIN, LLONG_MAX, 63, true);
+CPP_INT_LIM(unsigned long long, 0ull, ULLONG_MAX, 64, false);
+#undef CPP_INT_LIM
+
+template <> struct numeric_limits<float> {
+    static constexpr bool is_specialized = true;
+    static constexpr bool is_signed = true;
+    static constexpr bool is_integer = false;
+    static constexpr bool is_exact = false;
+    static constexpr bool is_iec559 = true;
+    static constexpr bool has_infinity = true;
+    static constexpr bool has_quiet_NaN = true;
+    static constexpr bool has_signaling_NaN = true;
+    static constexpr float_denorm_style has_denorm = denorm_present;
+    static constexpr bool is_bounded = true;
+    static constexpr int radix = 2;
+    static constexpr int digits = FLT_MANT_DIG;
+    static constexpr int digits10 = FLT_DIG;
+    static constexpr int max_digits10 = FLT_DECIMAL_DIG;
+    static constexpr int min_exponent = FLT_MIN_EXP;
+    static constexpr int max_exponent = FLT_MAX_EXP;
+    static constexpr float min() noexcept { return FLT_MIN; }
+    static constexpr float lowest() noexcept { return -FLT_MAX; }
+    static constexpr float max() noexcept { return FLT_MAX; }
+    static constexpr float epsilon() noexcept { return FLT_EPSILON; }
+    static constexpr float round_error() noexcept { return 0.5f; }
+    static constexpr float infinity() noexcept { return __builtin_inff(); }
+    static constexpr float quiet_NaN() noexcept { return __builtin_nanf(""); }
+    static constexpr float signaling_NaN() noexcept { return __builtin_nansf(""); }
+    static constexpr float denorm_min() noexcept { return __FLT_DENORM_MIN__; }
+};
+
+template <> struct numeric_limits<double> {
+    static constexpr bool is_specialized = true;
+    static constexpr bool is_signed = true;
+    static constexpr bool is_integer = false;
+    static constexpr bool is_exact = false;
+    static constexpr bool is_iec559 = true;
+    static constexpr bool has_infinity = true;
+    static constexpr bool has_quiet_NaN = true;
+    static constexpr bool has_signaling_NaN = true;
+    static constexpr float_denorm_style has_denorm = denorm_present;
+    static constexpr bool is_bounded = true;
+    static constexpr int radix = 2;
+    static constexpr int digits = DBL_MANT_DIG;
+    static constexpr int digits10 = DBL_DIG;
+    static constexpr int max_digits10 = DBL_DECIMAL_DIG;
+    static constexpr int min_exponent = DBL_MIN_EXP;
+    static constexpr int max_exponent = DBL_MAX_EXP;
+    static constexpr double min() noexcept { return DBL_MIN; }
+    static constexpr double lowest() noexcept { return -DBL_MAX; }
+    static constexpr double max() noexcept { return DBL_MAX; }
+    static constexpr double epsilon() noexcept { return DBL_EPSILON; }
+    static constexpr double round_error() noexcept { return 0.5; }
+    static constexpr double infinity() noexcept { return __builtin_inf(); }
+    static constexpr double quiet_NaN() noexcept { return __builtin_nan(""); }
+    static constexpr double signaling_NaN() noexcept { return __builtin_nans(""); }
+    static constexpr double denorm_min() noexcept { return __DBL_DENORM_MIN__; }
+};
+
+template <> struct numeric_limits<long double> {
+    static constexpr bool is_specialized = true;
+    static constexpr bool is_signed = true;
+    static constexpr bool is_integer = false;
+    static constexpr bool is_exact = false;
+    static constexpr bool has_infinity = true;
+    static constexpr bool has_quiet_NaN = true;
+    static constexpr bool has_signaling_NaN = true;
+    static constexpr float_denorm_style has_denorm = denorm_present;
+    static constexpr bool is_bounded = true;
+    static constexpr int radix = 2;
+    static constexpr int digits = LDBL_MANT_DIG;
+    static constexpr int digits10 = LDBL_DIG;
+    static constexpr int max_digits10 = LDBL_DECIMAL_DIG;
+    static constexpr long double min() noexcept { return LDBL_MIN; }
+    static constexpr long double lowest() noexcept { return -LDBL_MAX; }
+    static constexpr long double max() noexcept { return LDBL_MAX; }
+    static constexpr long double epsilon() noexcept { return LDBL_EPSILON; }
+    static constexpr long double infinity() noexcept { return __builtin_infl(); }
+    static constexpr long double quiet_NaN() noexcept { return __builtin_nanl(""); }
+    static constexpr long double denorm_min() noexcept { return __LDBL_DENORM_MIN__; }
+};
+
+} // namespace std

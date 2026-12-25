@@ -1,0 +1,101 @@
+#pragma once
+#include "sys/thread.h"
+#include "sys/syscall.h"
+#include <utility>
+#include <tuple>
+#include <chrono>
+#include <functional>
+#include <stdlib.h>
+namespace std {
+
+class thread {
+public:
+    struct id {
+        uint64_t _v = 0;
+        constexpr id() noexcept = default;
+        constexpr explicit id(uint64_t v) noexcept : _v(v) {}
+        bool operator==(const id &o) const noexcept { return _v == o._v; }
+        bool operator!=(const id &o) const noexcept { return _v != o._v; }
+        bool operator<(const id &o) const noexcept { return _v < o._v; }
+    };
+private:
+    SysThread _t{};
+    bool _joinable = false;
+
+    struct StartBase {
+        virtual ~StartBase() = default;
+        virtual void run() = 0;
+    };
+    template <class Fn, class Tuple>
+    struct StartImpl : StartBase {
+        Fn fn;
+        Tuple args;
+        template <class F, class T>
+        StartImpl(F &&f, T &&a) : fn(forward<F>(f)), args(forward<T>(a)) {}
+        template <class F, class... Ts>
+        static void invoke_any(F &&f, Ts &&...ts) {
+            if constexpr (__is_member_function_pointer(decay_t<F>)) {
+                auto call_mem = [](auto pmf, auto *obj, auto &&...rest) {
+                    (obj->*pmf)(forward<decltype(rest)>(rest)...);
+                };
+                call_mem(forward<F>(f), forward<Ts>(ts)...);
+            } else {
+                forward<F>(f)(forward<Ts>(ts)...);
+            }
+        }
+        template <size_t... Is> void call(index_sequence<Is...>) { invoke_any(move(fn), get<Is>(move(args))...); }
+        void run() override { call(make_index_sequence<tuple_size<Tuple>::value>{}); }
+    };
+    static void trampoline(void *raw) {
+        StartBase *sb = static_cast<StartBase *>(raw);
+        sb->run();
+        delete sb;
+    }
+public:
+    thread() noexcept = default;
+    template <class Fn, class... Args, enable_if_t<!is_same_v<decay_t<Fn>, thread>, int> = 0>
+    explicit thread(Fn &&fn, Args &&...args) {
+        auto *sb = new StartImpl<decay_t<Fn>, tuple<decay_t<Args>...>>(
+            forward<Fn>(fn), tuple<decay_t<Args>...>(forward<Args>(args)...));
+        if (!sys_thread_spawn(&_t, trampoline, sb, 8u * 1024u * 1024u)) {
+            delete sb;
+            abort();
+        }
+        _joinable = true;
+    }
+    thread(const thread &) = delete;
+    thread &operator=(const thread &) = delete;
+    thread(thread &&o) noexcept : _t(o._t), _joinable(o._joinable) {
+        o._t = {}; o._joinable = false;
+    }
+    thread &operator=(thread &&o) noexcept {
+        if (this != &o) {
+            if (_joinable) abort();
+            _t = o._t; _joinable = o._joinable;
+            o._t = {}; o._joinable = false;
+        }
+        return *this;
+    }
+    ~thread() { if (_joinable) abort(); }
+    bool joinable() const noexcept { return _joinable; }
+    void join() { if (_joinable) { sys_thread_join(&_t); _joinable = false; } }
+    void detach() { _joinable = false; }
+    static unsigned int hardware_concurrency() noexcept { return static_cast<unsigned int>(sys_num_cpus()); }
+    id get_id() const noexcept { return id(_joinable ? 1 : 0); }
+};
+
+namespace this_thread {
+inline thread::id get_id() noexcept { return thread::id(sys_current_tid()); }
+inline void yield() noexcept { sys_sched_yield(); }
+template <class Rep, class Period>
+inline void sleep_for(const chrono::duration<Rep, Period> &d) {
+    auto ns = chrono::duration_cast<chrono::nanoseconds>(d).count();
+    if (ns > 0) sys_sleep_ns(static_cast<uint64_t>(ns));
+}
+} // namespace this_thread
+
+template <> struct hash<thread::id> {
+    size_t operator()(thread::id i) const noexcept { return _cpp_hash_mix(i._v); }
+};
+
+} // namespace std

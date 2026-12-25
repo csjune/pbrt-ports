@@ -1,0 +1,334 @@
+#pragma once
+#include <stddef.h>
+#include <utility>
+#include <functional>
+#include <iterator>
+#include <initializer_list>
+#include <vector>
+#include <algorithm>
+namespace std {
+
+// Clean sorted-BST-free RB-lite or sorted-vector? Use a real intrusive AVL tree so
+// pointer/iterator stability (important for std::map/set!) is guaranteed!
+template <class Value, class KeyOf, class Cmp>
+class _CppAvlTree {
+public:
+    struct Node {
+        Node *left = nullptr;
+        Node *right = nullptr;
+        Node *parent = nullptr;
+        int height = 1;
+        Value val;
+        template <class... Args>
+        explicit Node(Args &&...a) : val(forward<Args>(a)...) {}
+    };
+
+private:
+    Node *_root = nullptr;
+    size_t _n = 0;
+    Cmp _cmp{};
+    KeyOf _key{};
+
+    static int ht(Node *p) { return p ? p->height : 0; }
+    static void upd(Node *p) {
+        int l = ht(p->left), r = ht(p->right);
+        p->height = 1 + (l > r ? l : r);
+    }
+    static int bf(Node *p) { return ht(p->left) - ht(p->right); }
+    static Node *rot_right(Node *y) {
+        Node *x = y->left;
+        Node *t2 = x->right;
+        x->right = y; y->left = t2;
+        if (t2) t2->parent = y;
+        x->parent = y->parent; y->parent = x;
+        upd(y); upd(x);
+        return x;
+    }
+    static Node *rot_left(Node *x) {
+        Node *y = x->right;
+        Node *t2 = y->left;
+        y->left = x; x->right = t2;
+        if (t2) t2->parent = x;
+        y->parent = x->parent; x->parent = y;
+        upd(x); upd(y);
+        return y;
+    }
+    static Node *rebalance(Node *p) {
+        upd(p);
+        int b = bf(p);
+        if (b > 1) {
+            if (bf(p->left) < 0) {
+                p->left = rot_left(p->left);
+                p->left->parent = p;
+            }
+            return rot_right(p);
+        }
+        if (b < -1) {
+            if (bf(p->right) > 0) {
+                p->right = rot_right(p->right);
+                p->right->parent = p;
+            }
+            return rot_left(p);
+        }
+        return p;
+    }
+    void rebalance_up(Node *p) {
+        while (p) {
+            Node *par = p->parent;
+            bool is_left = par && par->left == p;
+            Node *np = rebalance(p);
+            if (!par) _root = np;
+            else if (is_left) par->left = np;
+            else par->right = np;
+            np->parent = par;
+            p = par;
+        }
+    }
+    static Node *min_node(Node *p) { while (p && p->left) p = p->left; return p; }
+    static Node *max_node(Node *p) { while (p && p->right) p = p->right; return p; }
+    static Node *next_node(Node *p) {
+        if (!p) return nullptr;
+        if (p->right) return min_node(p->right);
+        Node *par = p->parent;
+        while (par && p == par->right) { p = par; par = par->parent; }
+        return par;
+    }
+    static Node *prev_node(Node *p, Node *root) {
+        if (!p) return max_node(root);
+        if (p->left) return max_node(p->left);
+        Node *par = p->parent;
+        while (par && p == par->left) { p = par; par = par->parent; }
+        return par;
+    }
+    static void free_sub(Node *p) {
+        if (!p) return;
+        free_sub(p->left);
+        free_sub(p->right);
+        delete p;
+    }
+    Node *clone_sub(Node *p, Node *par) {
+        if (!p) return nullptr;
+        Node *c = new Node(p->val);
+        c->parent = par;
+        c->height = p->height;
+        c->left = clone_sub(p->left, c);
+        c->right = clone_sub(p->right, c);
+        return c;
+    }
+
+public:
+    struct iterator {
+        using iterator_category = bidirectional_iterator_tag;
+        using value_type = Value;
+        using difference_type = ptrdiff_t;
+        using pointer = Value *;
+        using reference = Value &;
+        Node *n = nullptr;
+        const _CppAvlTree *tree = nullptr;
+        Value &operator*() const { return n->val; }
+        Value *operator->() const { return &n->val; }
+        iterator &operator++() { n = next_node(n); return *this; }
+        iterator operator++(int) { auto t = *this; n = next_node(n); return t; }
+        iterator &operator--() { n = prev_node(n, tree ? tree->_root : nullptr); return *this; }
+        bool operator==(const iterator &o) const { return n == o.n; }
+        bool operator!=(const iterator &o) const { return n != o.n; }
+    };
+    struct const_iterator {
+        using iterator_category = bidirectional_iterator_tag;
+        using value_type = const Value;
+        using difference_type = ptrdiff_t;
+        using pointer = const Value *;
+        using reference = const Value &;
+        const Node *n = nullptr;
+        const _CppAvlTree *tree = nullptr;
+        const_iterator() = default;
+        const_iterator(iterator it) : n(it.n), tree(it.tree) {}
+        const_iterator(const Node *p, const _CppAvlTree *t) : n(p), tree(t) {}
+        const Value &operator*() const { return n->val; }
+        const Value *operator->() const { return &n->val; }
+        const_iterator &operator++() { n = next_node(const_cast<Node *>(n)); return *this; }
+        const_iterator operator++(int) { auto t = *this; n = next_node(const_cast<Node *>(n)); return t; }
+        const_iterator &operator--() { n = prev_node(const_cast<Node *>(n), tree ? tree->_root : nullptr); return *this; }
+        bool operator==(const const_iterator &o) const { return n == o.n; }
+        bool operator!=(const const_iterator &o) const { return n != o.n; }
+    };
+
+    _CppAvlTree() = default;
+    explicit _CppAvlTree(const Cmp &c) : _cmp(c) {}
+    _CppAvlTree(const _CppAvlTree &o) : _n(o._n), _cmp(o._cmp) { _root = clone_sub(o._root, nullptr); }
+    _CppAvlTree(_CppAvlTree &&o) noexcept : _root(o._root), _n(o._n), _cmp(move(o._cmp)) { o._root = nullptr; o._n = 0; }
+    ~_CppAvlTree() { clear(); }
+    _CppAvlTree &operator=(const _CppAvlTree &o) {
+        if (this != &o) { clear(); _cmp = o._cmp; _root = clone_sub(o._root, nullptr); _n = o._n; }
+        return *this;
+    }
+    _CppAvlTree &operator=(_CppAvlTree &&o) noexcept {
+        if (this != &o) { clear(); _root = o._root; _n = o._n; _cmp = move(o._cmp); o._root = nullptr; o._n = 0; }
+        return *this;
+    }
+
+    void clear() { free_sub(_root); _root = nullptr; _n = 0; }
+    size_t size() const noexcept { return _n; }
+    bool empty() const noexcept { return _n == 0; }
+    iterator begin() { return iterator{min_node(_root), this}; }
+    iterator end() { return iterator{nullptr, this}; }
+    const_iterator begin() const { return const_iterator{min_node(_root), this}; }
+    const_iterator end() const { return const_iterator{nullptr, this}; }
+    const_iterator cbegin() const { return begin(); }
+    const_iterator cend() const { return end(); }
+
+    template <class K>
+    Node *find_node(const K &k) const {
+        Node *p = _root;
+        while (p) {
+            if (_cmp(k, _key(p->val))) p = p->left;
+            else if (_cmp(_key(p->val), k)) p = p->right;
+            else return p;
+        }
+        return nullptr;
+    }
+    template <class K>
+    Node *lower_bound_node(const K &k) const {
+        Node *p = _root, *res = nullptr;
+        while (p) {
+            if (!_cmp(_key(p->val), k)) { res = p; p = p->left; }
+            else p = p->right;
+        }
+        return res;
+    }
+    template <class K>
+    Node *upper_bound_node(const K &k) const {
+        Node *p = _root, *res = nullptr;
+        while (p) {
+            if (_cmp(k, _key(p->val))) { res = p; p = p->left; }
+            else p = p->right;
+        }
+        return res;
+    }
+    template <class... Args>
+    pair<iterator, bool> emplace_unique(Args &&...args) {
+        Node *nd = new Node(forward<Args>(args)...);
+        Node *p = _root, *par = nullptr;
+        bool go_left = false;
+        while (p) {
+            par = p;
+            if (_cmp(_key(nd->val), _key(p->val))) { p = p->left; go_left = true; }
+            else if (_cmp(_key(p->val), _key(nd->val))) { p = p->right; go_left = false; }
+            else { delete nd; return {iterator{p, this}, false}; }
+        }
+        nd->parent = par;
+        if (!par) _root = nd;
+        else if (go_left) par->left = nd;
+        else par->right = nd;
+        ++_n;
+        rebalance_up(par);
+        return {iterator{nd, this}, true};
+    }
+    void erase_node(Node *z) {
+        if (!z) return;
+        if (z->left && z->right) {
+            Node *s = min_node(z->right);
+            // Swap positions of z and s structurally to preserve pointer stability of other nodes
+            Node *zp = z->parent, *zl = z->left, *zr = z->right;
+            Node *sp = s->parent, *sr = s->right;
+            int zh = z->height, sh = s->height;
+            if (sp == z) {
+                s->parent = zp; s->left = zl; s->right = z;
+                if (zl) zl->parent = s;
+                z->parent = s; z->left = nullptr; z->right = sr;
+                if (sr) sr->parent = z;
+            } else {
+                s->parent = zp; s->left = zl; s->right = zr;
+                if (zl) zl->parent = s;
+                if (zr) zr->parent = s;
+                sp->left = z; z->parent = sp; z->left = nullptr; z->right = sr;
+                if (sr) sr->parent = z;
+            }
+            if (!zp) _root = s;
+            else if (zp->left == z) zp->left = s;
+            else zp->right = s;
+            s->height = zh; z->height = sh;
+        }
+        Node *child = z->left ? z->left : z->right;
+        Node *par = z->parent;
+        if (child) child->parent = par;
+        if (!par) _root = child;
+        else if (par->left == z) par->left = child;
+        else par->right = child;
+        delete z;
+        --_n;
+        rebalance_up(par);
+    }
+};
+
+template <class K, class V, class Cmp = less<K>>
+class map {
+    using Value = pair<const K, V>;
+    struct KeyOf { const K &operator()(const Value &v) const { return v.first; } };
+    _CppAvlTree<Value, KeyOf, Cmp> _t;
+public:
+    using key_type = K;
+    using mapped_type = V;
+    using value_type = Value;
+    using size_type = size_t;
+    using key_compare = Cmp;
+    using iterator = typename decltype(_t)::iterator;
+    using const_iterator = typename decltype(_t)::const_iterator;
+
+    map() = default;
+    explicit map(const Cmp &c) : _t(c) {}
+    map(initializer_list<Value> il) { for (const auto &v : il) _t.emplace_unique(v); }
+    template <class It> map(It f, It l) { for (; f != l; ++f) _t.emplace_unique(*f); }
+    map(const map &) = default;
+    map(map &&) noexcept = default;
+    map &operator=(const map &) = default;
+    map &operator=(map &&) noexcept = default;
+
+    iterator begin() { return _t.begin(); }
+    iterator end() { return _t.end(); }
+    const_iterator begin() const { return _t.begin(); }
+    const_iterator end() const { return _t.end(); }
+    const_iterator cbegin() const { return _t.cbegin(); }
+    const_iterator cend() const { return _t.cend(); }
+    size_t size() const noexcept { return _t.size(); }
+    bool empty() const noexcept { return _t.empty(); }
+    void clear() { _t.clear(); }
+
+    template <class K2> iterator find(const K2 &k) { return iterator{_t.find_node(k), &_t}; }
+    template <class K2> const_iterator find(const K2 &k) const { return const_iterator{_t.find_node(k), &_t}; }
+    template <class K2> size_t count(const K2 &k) const { return _t.find_node(k) ? 1 : 0; }
+    template <class K2> bool contains(const K2 &k) const { return _t.find_node(k) != nullptr; }
+    template <class K2> iterator lower_bound(const K2 &k) { return iterator{_t.lower_bound_node(k), &_t}; }
+    template <class K2> const_iterator lower_bound(const K2 &k) const { return const_iterator{_t.lower_bound_node(k), &_t}; }
+    template <class K2> iterator upper_bound(const K2 &k) { return iterator{_t.upper_bound_node(k), &_t}; }
+    template <class K2> const_iterator upper_bound(const K2 &k) const { return const_iterator{_t.upper_bound_node(k), &_t}; }
+
+    pair<iterator, bool> insert(const Value &v) { return _t.emplace_unique(v); }
+    pair<iterator, bool> insert(Value &&v) { return _t.emplace_unique(move(v)); }
+    template <class... Args> pair<iterator, bool> emplace(Args &&...a) { return _t.emplace_unique(forward<Args>(a)...); }
+
+    V &operator[](const K &k) {
+        if (auto *n = _t.find_node(k)) return n->val.second;
+        return _t.emplace_unique(k, V()).first->second;
+    }
+    V &operator[](K &&k) {
+        if (auto *n = _t.find_node(k)) return n->val.second;
+        return _t.emplace_unique(move(k), V()).first->second;
+    }
+    V &at(const K &k) { return _t.find_node(k)->val.second; }
+    const V &at(const K &k) const { return _t.find_node(k)->val.second; }
+
+    iterator erase(iterator it) {
+        iterator nx = it; ++nx;
+        _t.erase_node(it.n);
+        return nx;
+    }
+    size_t erase(const K &k) {
+        auto *n = _t.find_node(k);
+        if (!n) return 0;
+        _t.erase_node(n);
+        return 1;
+    }
+};
+
+} // namespace std

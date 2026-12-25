@@ -31,7 +31,7 @@ void __cxa_deleted_virtual(void) {
 }
 
 #ifdef _WIN32
-int _purecall(void) {
+__attribute__((used)) int _purecall(void) {
     v4z_abi_panic("v4z: fatal: _purecall invoked\n");
 }
 #endif
@@ -80,40 +80,46 @@ void __cxa_guard_abort(u64 *guard) {
 }
 
 #ifdef _WIN32
-void _Init_thread_header(i32 *pOnce) {
-    if (__atomic_load_n(pOnce, __ATOMIC_ACQUIRE) == -1)
-        return;
+extern __declspec(thread) i32 _Init_thread_epoch;
+static i32 g_init_thread_epoch = (i32)0x80000000u;
+
+__attribute__((used)) void _Init_thread_header(i32 *pOnce) {
     sys_mutex_lock(&g_guard_mutex);
-    while (*pOnce == 0 || *pOnce > 0) {
-        if (*pOnce == 0) {
-            *pOnce = 1; // in progress
+    for (;;) {
+        i32 v = __atomic_load_n(pOnce, __ATOMIC_ACQUIRE);
+        if (v == 0) {
+            __atomic_store_n(pOnce, -1, __ATOMIC_RELEASE);
             sys_mutex_unlock(&g_guard_mutex);
             return;
         }
-        if (*pOnce == -1) {
-            sys_mutex_unlock(&g_guard_mutex);
-            return;
+        if (v == -1) {
+            sys_cond_wait(&g_guard_cond, &g_guard_mutex);
+            continue;
         }
-        sys_cond_wait(&g_guard_cond, &g_guard_mutex);
+        _Init_thread_epoch = g_init_thread_epoch;
+        sys_mutex_unlock(&g_guard_mutex);
+        return;
     }
-    sys_mutex_unlock(&g_guard_mutex);
 }
 
-void _Init_thread_footer(i32 *pOnce) {
+__attribute__((used)) void _Init_thread_footer(i32 *pOnce) {
     sys_mutex_lock(&g_guard_mutex);
-    __atomic_store_n(pOnce, -1, __ATOMIC_RELEASE);
+    ++g_init_thread_epoch;
+    i32 epoch = g_init_thread_epoch;
+    __atomic_store_n(pOnce, epoch, __ATOMIC_RELEASE);
+    _Init_thread_epoch = epoch;
     sys_cond_broadcast(&g_guard_cond);
     sys_mutex_unlock(&g_guard_mutex);
 }
 
-void _Init_thread_abort(i32 *pOnce) {
+__attribute__((used)) void _Init_thread_abort(i32 *pOnce) {
     sys_mutex_lock(&g_guard_mutex);
     __atomic_store_n(pOnce, 0, __ATOMIC_RELEASE);
     sys_cond_broadcast(&g_guard_cond);
     sys_mutex_unlock(&g_guard_mutex);
 }
 
-int __tlregdtor(void (*fn)(void)) {
+__attribute__((used)) int __tlregdtor(void (*fn)(void)) {
     return v4z_thread_atexit_reg((V4zDtorFn)fn, nullptr, nullptr);
 }
 #endif

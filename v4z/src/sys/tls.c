@@ -181,10 +181,13 @@ i32 *v4z_errno_ptr(void) {
 }
 
 void v4z_run_init_array(void) {
-    usize count = (usize)(__init_array_end - __init_array_start);
-    for (usize i = 0; i < count; ++i) {
-        if (__init_array_start[i])
-            __init_array_start[i]();
+    uintptr_t cur = (uintptr_t)__init_array_start;
+    uintptr_t end = (uintptr_t)__init_array_end;
+    __asm__ volatile("" : "+r"(cur), "+r"(end) :: "memory");
+    for (; cur < end; cur += sizeof(void (*)(void))) {
+        void (*fn)(void) = *(void (*const *)(void))cur;
+        if (fn)
+            fn();
     }
 }
 

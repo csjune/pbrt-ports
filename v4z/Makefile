@@ -1,6 +1,6 @@
 PYTHON ?= python3
 FLOAT_AS_DOUBLE ?= 0
-LTO ?= thin
+LTO ?= full
 JOBS ?=
 LLVM_BIN ?=
 

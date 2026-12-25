@@ -28,16 +28,39 @@ __declspec(allocate(".tls$AAA")) char _tls_start = 0;
 __declspec(allocate(".tls$ZZZ")) char _tls_end = 0;
 
 __attribute__((used)) __declspec(thread) u8 __tls_guard = 0;
-__attribute__((used)) __declspec(thread) i32 _Init_thread_epoch = -1;
+__attribute__((used)) __declspec(thread) i32 _Init_thread_epoch = (i32)0x80000000u;
+static volatile bool g_win_crt_ready = false;
 
-void __dyn_tls_on_demand_init(void) {
+static void win_run_init_section(const V4zInitFn *a, const V4zInitFn *z) {
+    uintptr_t cur = (uintptr_t)a;
+    uintptr_t end = (uintptr_t)z;
+    __asm__ volatile("" : "+r"(cur), "+r"(end) :: "memory");
+    for (; cur < end; cur += sizeof(V4zInitFn)) {
+        V4zInitFn fn = *(const V4zInitFn *)cur;
+        if (fn) fn();
+    }
+}
+
+__attribute__((used)) void __dyn_tls_on_demand_init(void) {
     if (__tls_guard)
         return;
     __tls_guard = 1;
-    for (V4zInitFn *p = __xd_a; p < __xd_z; ++p) {
-        if (*p) (*p)();
+    win_run_init_section(__xd_a, __xd_z);
+}
+
+typedef void (*V4zTlsCallback)(void *dll_handle, unsigned long reason, void *reserved);
+__attribute__((used)) void __dyn_tls_init(void *dll_handle, unsigned long reason, void *reserved) {
+    (void)dll_handle;
+    (void)reserved;
+    if (reason == 2u /* DLL_THREAD_ATTACH */ && g_win_crt_ready) {
+        __dyn_tls_on_demand_init();
     }
 }
+
+static const V4zTlsCallback g_win_tls_callbacks[] = {
+    __dyn_tls_init,
+    nullptr,
+};
 
 typedef struct {
     u64 StartAddressOfRawData;
@@ -54,7 +77,7 @@ const V4zImageTlsDirectory64 _tls_used = {
     (u64)(uintptr_t)&_tls_start,
     (u64)(uintptr_t)&_tls_end,
     (u64)(uintptr_t)&_tls_index,
-    0,
+    (u64)(uintptr_t)g_win_tls_callbacks,
     0,
     0,
 };
@@ -312,7 +335,7 @@ static char **win_capture_envp(void) {
     return envp;
 }
 
-void mainCRTStartup(void) {
+__attribute__((used)) void mainCRTStartup(void) {
     (void)SetConsoleOutputCP(CP_UTF8);
     g_sys_envp = win_capture_envp();
     char *cmd_u8 = win_utf16_to_utf8(GetCommandLineW());
@@ -320,9 +343,9 @@ void mainCRTStartup(void) {
     char **argv = win_split_argv(cmd_u8, &argc);
     if (cmd_u8)
         sys_free(cmd_u8);
-    for (V4zInitFn *p = __xc_a; p < __xc_z; ++p) {
-        if (*p) (*p)();
-    }
+    win_run_init_section(__xc_a, __xc_z);
+    g_win_crt_ready = true;
+    __dyn_tls_on_demand_init();
     int rc = main(argc, argv);
     v4z_run_thread_dtors();
     v4z_cxa_finalize(nullptr);

@@ -319,7 +319,7 @@ def main() -> int:
     ap.add_argument('--float-as-double', action='store_true')
     ap.add_argument('--mode', choices=('apps', 'tests', 'all'), default='all')
     ap.add_argument('--only', action='append', default=[], help='Build only named target(s)')
-    ap.add_argument('--lto', choices=('thin', 'full', 'none'), default='thin')
+    ap.add_argument('--lto', choices=('thin', 'full', 'none'), default='full')
     ap.add_argument('--native', action='store_true')
     ap.add_argument('--conservative-fp', action='store_true')
     ap.add_argument('--test', action='store_true')
@@ -338,6 +338,7 @@ def main() -> int:
     if not args.compile_only and cfg['os'] in ('linux', 'windows'):
         readobj = find_tool('llvm-readobj', args.llvm_bin)
     lld_link = find_tool('lld-link', args.llvm_bin) if (not args.compile_only and cfg['os'] == 'windows') else None
+    llvm_link = find_tool('llvm-link', args.llvm_bin) if (not args.compile_only and cfg['os'] == 'macos' and args.lto != 'none') else None
     sdkroot = None
     if not args.compile_only and cfg['os'] == 'macos':
         sdkroot = run_cmd(['xcrun', '--show-sdk-path']).stdout.strip()
@@ -366,7 +367,7 @@ def main() -> int:
     need_pbrt_lib = any(spec['use_pbrt_lib'] for spec in selected.values())
 
     arch_flags = ['-march=native'] if args.native else list(cfg['arch_flags'])
-    lto_flags = [] if (args.lto == 'none' or cfg['os'] == 'macos') else [f'-flto={args.lto}']
+    lto_flags = [] if args.lto == 'none' else [f'-flto={args.lto}']
     defs = [
         '-DV4Z_ZERO_CRT',
         '-DPBRT_NOINLINE=__attribute__((noinline))',
@@ -442,6 +443,8 @@ def main() -> int:
             cmd = list(c23_flags) + ['-fno-builtin']
             if cfg['os'] == 'linux':
                 cmd.extend(lto_flags)
+        elif cfg['os_src'] and src == cfg['os_src']:
+            cmd = list(c23_flags)
         elif src in EXT_C11_SRCS or src == SKY_C_SRC:
             cmd = list(c11_flags) + lto_flags
         elif src.endswith('.c'):
@@ -508,20 +511,50 @@ def main() -> int:
             ld = [
                 lld_link, '/NOLOGO', f'/MACHINE:{cfg["machine"]}', '/NODEFAULTLIB',
                 '/SUBSYSTEM:CONSOLE', f'/ENTRY:{cfg["entry"]}',
+                '/INCLUDE:_tls_used',
                 '/OPT:REF', '/OPT:ICF', '/STACK:8388608',
+            ]
+            if args.lto != 'none':
+                ld.append('/OPT:LLDLTO=3')
+            ld.extend([
                 f'/OUT:{exe}', f'/LIBPATH:{win_sdk}',
                 *objs,
                 'kernel32.lib', 'ws2_32.lib',
-            ]
+            ])
             run_cmd(ld)
         elif cfg['os'] == 'macos':
             assert sdkroot is not None
-            ld = [
-                clangxx, '-target', cfg['triple'], '-isysroot', sdkroot,
-                '-nostdlib', '-Wl,-dead_strip', f'-Wl,-e,{cfg["entry"]}',
-                *objs, '-lSystem', '-o', str(exe),
-            ]
-            run_cmd(ld)
+            if args.lto != 'none':
+                assert llvm_link is not None
+                bc_objs = [str(obj_path(s)) for s in spec['extra']]
+                if spec['use_pbrt_lib']:
+                    bc_objs.extend(str(obj_path(s)) for s in lib_srcs)
+                bc_objs.extend(str(obj_path(s)) for s in rt_srcs if s not in (MEM_SRC, cfg['os_src']))
+                bc = out_dir / f'.{name}.bc'
+                merged_o = out_dir / f'.{name}.merged.o'
+                native_objs = [str(obj_path(MEM_SRC)), str(obj_path(cfg['os_src']))]
+                run_cmd([llvm_link, *bc_objs, '-o', str(bc)])
+                run_cmd([
+                    clang, '-target', cfg['triple'], *arch_flags, '-O3',
+                    '-ffp-contract=off', '-fno-math-errno', '-fno-trapping-math',
+                    '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
+                    '-ffunction-sections', '-fdata-sections',
+                    '-c', str(bc), '-o', str(merged_o),
+                ])
+                run_cmd([
+                    clangxx, '-target', cfg['triple'], '-isysroot', sdkroot,
+                    '-nostdlib', '-Wl,-dead_strip', f'-Wl,-e,{cfg["entry"]}',
+                    str(merged_o), *native_objs, '-lSystem', '-o', str(exe),
+                ])
+                bc.unlink(missing_ok=True)
+                merged_o.unlink(missing_ok=True)
+            else:
+                ld = [
+                    clangxx, '-target', cfg['triple'], '-isysroot', sdkroot,
+                    '-nostdlib', '-Wl,-dead_strip', f'-Wl,-e,{cfg["entry"]}',
+                    *objs, '-lSystem', '-o', str(exe),
+                ]
+                run_cmd(ld)
 
         if args.check_zero_crt:
             check_zero_crt(cfg, exe, name, readobj)
@@ -532,7 +565,7 @@ def main() -> int:
                 continue
             exe = out_dir / f'{name}{cfg["exe_ext"]}'
             print(f'=== Running {name} ===')
-            proc = subprocess.run([str(exe)], cwd=ROOT)
+            proc = subprocess.run([str(exe)], cwd=out_dir)
             if proc.returncode != 0:
                 sys.stderr.write(f'TEST FAILED: {name} (rc={proc.returncode})\n')
                 return proc.returncode

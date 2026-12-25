@@ -592,7 +592,7 @@ jobs:
         working-directory: v4z
         run: |
           set -euo pipefail
-          python3 tools/build.py --mode all --lto thin --check-zero-crt --test
+          python3 tools/build.py --mode all --lto full --check-zero-crt --test
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py build/pbrt
@@ -613,7 +613,7 @@ jobs:
         working-directory: v4z
         run: |
           set -euo pipefail
-          python3 tools/build.py --float-as-double --mode all --lto thin --check-zero-crt --test
+          python3 tools/build.py --float-as-double --mode all --lto full --check-zero-crt --test
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_sppm.py build-double/pbrt
@@ -1077,7 +1077,7 @@ jobs:
           set -euo pipefail
           EXE=""
           if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
-          python tools/build.py --mode all --lto thin --test --check-zero-crt
+          python tools/build.py --mode all --lto full --test --check-zero-crt
           python ../tools/check_mesh_cli.py "build/pbrt$EXE"
           python ../tools/check_parity_cli.py "build/pbrt$EXE"
 
@@ -1255,7 +1255,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="${{ steps.mac-llvm.outputs.bin }}:$PATH"
-          python tools/build.py --mode all --lto none --test --check-zero-crt
+          python tools/build.py --mode all --lto full --test --check-zero-crt
           python ../tools/check_mesh_cli.py build/pbrt
           python ../tools/check_parity_cli.py build/pbrt
 
@@ -1363,7 +1363,7 @@ jobs:
             -DPBRT_ENABLE_LTO=OFF \
             -DPBRT_PGO_MODE=OFF
           ninja -C v4o/build pbrt_exe
-          python3 v4z/tools/build.py --mode apps --only pbrt --lto thin
+          python3 v4z/tools/build.py --mode apps --only pbrt --lto full
           dotnet build cs/Pbrt.sln -c Release
           for bin in c/build/pbrt v4o/build/pbrt v4z/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
             python3 tools/check_path_parity.py "$bin" _build-v4/pbrt

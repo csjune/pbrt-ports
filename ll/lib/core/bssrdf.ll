@@ -81,12 +81,16 @@
   [6400 x float]         ; 8:profile_cdf (row-major: rho_idx * 64 + radius_idx)
 }
 
-@g_bssrdf_tables = internal global [64 x ptr] zeroinitializer, align 8
-@g_bssrdf_table_cnt = internal global i32 0, align 4
+; Node for lock-free linked list of unlimited (g, eta) BSSRDFTables
+%struct.BSSRDFTableNode = type { ptr, ptr } ; 0:next, 1:tbl
+
+@g_bssrdf_head = internal global ptr null, align 8
 @g_bssrdf_table_lock = internal global i32 0, align 4
 
-@g_meas_tbl = internal global [64 x %struct.MeasuredBSDF] zeroinitializer, align 8
+; Chunked 2-level directory of MeasuredBSDF tables (1024 chunks x 64 = 65,536 entries)
+@g_meas_chunks = internal global [1024 x ptr] zeroinitializer, align 8
 @g_meas_cnt = internal global i32 0, align 4
+@g_meas_lock = internal global i32 0, align 4
 
 declare i32 @lml_str_eq(ptr, ptr)
 declare i32 @lml_str_len(ptr)
@@ -1489,7 +1493,8 @@ done:
   ret void
 }
 
-; Thread-safe lazy/cached pool of up to 64 unique (g, eta) BSSRDFTables
+; Thread-safe unbounded lazy/cached pool of unique (g, eta) BSSRDFTables
+; Computation runs outside the spinlock so distinct tables build in parallel.
 define dso_local ptr @pbrt_bssrdf_table_get_or_create(float %g_raw, float %eta_raw) nounwind {
 entry:
   %g_not_nan = fcmp oeq float %g_raw, %g_raw
@@ -1497,17 +1502,16 @@ entry:
   %g = call float @bss_clamp_nan(float %g0, float 0xBFEFAE1480000000, float 0x3FEFAE1480000000) ; [-0.99, 0.99]
   %eta = call float @bss_safe_eta(float %eta_raw)
 
-  ; Lock-free fast read scan
-  %cnt_fast = load atomic i32, ptr @g_bssrdf_table_cnt acquire, align 4
+  ; Lock-free fast read scan of published linked list
+  %head0 = load atomic ptr, ptr @g_bssrdf_head acquire, align 8
   br label %fast_loop
 fast_loop:
-  %fi = phi i32 [ 0, %entry ], [ %fi1, %fast_next ]
-  %fdone = icmp sge i32 %fi, %cnt_fast
-  br i1 %fdone, label %acquire_lock, label %fast_chk
+  %fnode = phi ptr [ %head0, %entry ], [ %fnext, %fast_next ]
+  %fdone = icmp eq ptr %fnode, null
+  br i1 %fdone, label %build_outside_lock, label %fast_chk
 fast_chk:
-  %fi64 = sext i32 %fi to i64
-  %fslot = getelementptr inbounds [64 x ptr], ptr @g_bssrdf_tables, i64 0, i64 %fi64
-  %ftbl = load ptr, ptr %fslot, align 8
+  %ftbl_p = getelementptr inbounds %struct.BSSRDFTableNode, ptr %fnode, i64 0, i32 1
+  %ftbl = load ptr, ptr %ftbl_p, align 8
   %fg_p = getelementptr inbounds %struct.BSSRDFTable, ptr %ftbl, i64 0, i32 0
   %fe_p = getelementptr inbounds %struct.BSSRDFTable, ptr %ftbl, i64 0, i32 1
   %fg = load float, ptr %fg_p, align 4
@@ -1523,8 +1527,27 @@ fast_chk:
 ret_fast:
   ret ptr %ftbl
 fast_next:
-  %fi1 = add nuw nsw i32 %fi, 1
+  %fnext = load ptr, ptr %fnode, align 8
   br label %fast_loop
+
+build_outside_lock:
+  %tsz_p = getelementptr %struct.BSSRDFTable, ptr null, i64 1
+  %tsz = ptrtoint ptr %tsz_p to i64
+  %ntbl = call ptr @lml_alloc_zero(i64 %tsz)
+  %oom_t = icmp eq ptr %ntbl, null
+  br i1 %oom_t, label %ret_oom, label %alloc_node
+ret_oom:
+  ret ptr null
+alloc_node:
+  %nnode = call ptr @lml_alloc_zero(i64 16)
+  %oom_n = icmp eq ptr %nnode, null
+  br i1 %oom_n, label %free_oom, label %compute_tbl
+free_oom:
+  call void @lml_free(ptr %ntbl)
+  ret ptr null
+compute_tbl:
+  call void @pbrt_compute_beam_diffusion_bssrdf(float %g, float %eta, ptr %ntbl)
+  br label %acquire_lock
 
 acquire_lock:
   %cmpx = cmpxchg ptr @g_bssrdf_table_lock, i32 0, i32 1 acquire monotonic
@@ -1535,16 +1558,15 @@ spin_yield:
   br label %acquire_lock
 
 locked_scan:
-  %cnt_lk = load i32, ptr @g_bssrdf_table_cnt, align 4
+  %head_lk = load ptr, ptr @g_bssrdf_head, align 8
   br label %lk_loop
 lk_loop:
-  %li = phi i32 [ 0, %locked_scan ], [ %li1, %lk_next ]
-  %ldone = icmp sge i32 %li, %cnt_lk
-  br i1 %ldone, label %create_new, label %lk_chk
+  %lnode = phi ptr [ %head_lk, %locked_scan ], [ %lnext, %lk_next ]
+  %ldone = icmp eq ptr %lnode, %head0
+  br i1 %ldone, label %insert_new, label %lk_chk
 lk_chk:
-  %li64 = sext i32 %li to i64
-  %lslot = getelementptr inbounds [64 x ptr], ptr @g_bssrdf_tables, i64 0, i64 %li64
-  %ltbl = load ptr, ptr %lslot, align 8
+  %ltbl_p = getelementptr inbounds %struct.BSSRDFTableNode, ptr %lnode, i64 0, i32 1
+  %ltbl = load ptr, ptr %ltbl_p, align 8
   %lg_p = getelementptr inbounds %struct.BSSRDFTable, ptr %ltbl, i64 0, i32 0
   %le_p = getelementptr inbounds %struct.BSSRDFTable, ptr %ltbl, i64 0, i32 1
   %lg = load float, ptr %lg_p, align 4
@@ -1558,37 +1580,20 @@ lk_chk:
   %lmatch = and i1 %lmg, %lme
   br i1 %lmatch, label %unlock_ret_found, label %lk_next
 lk_next:
-  %li1 = add nuw nsw i32 %li, 1
+  %lnext = load ptr, ptr %lnode, align 8
   br label %lk_loop
 
 unlock_ret_found:
   store atomic i32 0, ptr @g_bssrdf_table_lock release, align 4
+  call void @lml_free(ptr %nnode)
+  call void @lml_free(ptr %ntbl)
   ret ptr %ltbl
 
-create_new:
-  %has_cap = icmp slt i32 %cnt_lk, 64
-  br i1 %has_cap, label %alloc_tbl, label %pool_full
-pool_full:
-  %last_t = load ptr, ptr getelementptr inbounds ([64 x ptr], ptr @g_bssrdf_tables, i64 0, i64 63), align 8
-  store atomic i32 0, ptr @g_bssrdf_table_lock release, align 4
-  ret ptr %last_t
-
-alloc_tbl:
-  %tsz_p = getelementptr %struct.BSSRDFTable, ptr null, i64 1
-  %tsz = ptrtoint ptr %tsz_p to i64
-  %ntbl = call ptr @lml_alloc_zero(i64 %tsz)
-  %oom = icmp eq ptr %ntbl, null
-  br i1 %oom, label %unlock_oom, label %build_tbl
-unlock_oom:
-  store atomic i32 0, ptr @g_bssrdf_table_lock release, align 4
-  ret ptr null
-build_tbl:
-  call void @pbrt_compute_beam_diffusion_bssrdf(float %g, float %eta, ptr %ntbl)
-  %c64 = sext i32 %cnt_lk to i64
-  %nslot = getelementptr inbounds [64 x ptr], ptr @g_bssrdf_tables, i64 0, i64 %c64
-  store ptr %ntbl, ptr %nslot, align 8
-  %cnt_next = add nuw nsw i32 %cnt_lk, 1
-  store atomic i32 %cnt_next, ptr @g_bssrdf_table_cnt release, align 4
+insert_new:
+  store ptr %head_lk, ptr %nnode, align 8
+  %ntbl_slot = getelementptr inbounds %struct.BSSRDFTableNode, ptr %nnode, i64 0, i32 1
+  store ptr %ntbl, ptr %ntbl_slot, align 8
+  store atomic ptr %nnode, ptr @g_bssrdf_head release, align 8
   store atomic i32 0, ptr @g_bssrdf_table_lock release, align 4
   ret ptr %ntbl
 }
@@ -5306,34 +5311,50 @@ ret_null:
   ret ptr null
 }
 
+define internal ptr @meas_slot_ptr(i32 %id) nounwind memory(read) alwaysinline {
+entry:
+  %cnt = load atomic i32, ptr @g_meas_cnt acquire, align 4
+  %ok = icmp ult i32 %id, %cnt
+  br i1 %ok, label %lookup, label %ret_null
+lookup:
+  %cidx32 = lshr i32 %id, 6
+  %cidx = zext i32 %cidx32 to i64
+  %cp = getelementptr inbounds [1024 x ptr], ptr @g_meas_chunks, i64 0, i64 %cidx
+  %chunk = load atomic ptr, ptr %cp acquire, align 8
+  %has_c = icmp ne ptr %chunk, null
+  br i1 %has_c, label %slot, label %ret_null
+slot:
+  %sidx32 = and i32 %id, 63
+  %sidx = zext i32 %sidx32 to i64
+  %e = getelementptr inbounds %struct.MeasuredBSDF, ptr %chunk, i64 %sidx
+  ret ptr %e
+ret_null:
+  ret ptr null
+}
+
 define dso_local i32 @pbrt_measured_bsdf_load(ptr %path) nounwind {
 entry:
   %flen = alloca i64, align 8
   %p_nonnull = icmp ne ptr %path, null
-  br i1 %p_nonnull, label %cache_init, label %claim_init
+  br i1 %p_nonnull, label %cache_init, label %acquire_mlock
 
-; Path deduplication cache lookup for non-null paths
+; Lock-free path deduplication scan over already-reserved slots
 cache_init:
-  %ccnt0 = load atomic i32, ptr @g_meas_cnt acquire, align 4
-  %ccnt_hi = icmp sgt i32 %ccnt0, 64
-  %ccnt = select i1 %ccnt_hi, i32 64, i32 %ccnt0
+  %ccnt = load atomic i32, ptr @g_meas_cnt acquire, align 4
   br label %cache_loop
 
 cache_loop:
   %ci = phi i32 [ 0, %cache_init ], [ %ci1, %cache_next ]
   %c_done = icmp sge i32 %ci, %ccnt
-  br i1 %c_done, label %claim_init, label %cache_chk
+  br i1 %c_done, label %acquire_mlock, label %cache_chk
 
 cache_chk:
-  %ci64 = sext i32 %ci to i64
-  %ce = getelementptr [64 x %struct.MeasuredBSDF], ptr @g_meas_tbl, i64 0, i64 %ci64
-  %cf0 = getelementptr %struct.MeasuredBSDF, ptr %ce, i64 0, i32 0
-  %cvf = load atomic i32, ptr %cf0 acquire, align 4
-  %c_ready = icmp sgt i32 %cvf, 0
-  br i1 %c_ready, label %cache_cmp, label %cache_next
+  %ce = call ptr @meas_slot_ptr(i32 %ci)
+  %ce_ok = icmp ne ptr %ce, null
+  br i1 %ce_ok, label %cache_cmp, label %cache_next
 
 cache_cmp:
-  %cf7 = getelementptr %struct.MeasuredBSDF, ptr %ce, i64 0, i32 7
+  %cf7 = getelementptr inbounds %struct.MeasuredBSDF, ptr %ce, i64 0, i32 7
   %cpath = load ptr, ptr %cf7, align 8
   %chasp = icmp ne ptr %cpath, null
   br i1 %chasp, label %cache_eq, label %cache_next
@@ -5341,47 +5362,129 @@ cache_cmp:
 cache_eq:
   %ceq = call i32 @lml_str_eq(ptr %path, ptr %cpath)
   %cmatch = icmp ne i32 %ceq, 0
-  br i1 %cmatch, label %cache_hit, label %cache_next
+  br i1 %cmatch, label %wait_ready_fast, label %cache_next
+
+wait_ready_fast:
+  %cf0 = getelementptr inbounds %struct.MeasuredBSDF, ptr %ce, i64 0, i32 0
+  br label %wait_fast_loop
+wait_fast_loop:
+  %cvf = load atomic i32, ptr %cf0 acquire, align 4
+  %c_ready = icmp sgt i32 %cvf, 0
+  br i1 %c_ready, label %cache_hit, label %wait_fast_yield
+wait_fast_yield:
+  call void @lml_thread_yield()
+  br label %wait_fast_loop
 
 cache_hit:
   ret i32 %ci
 
 cache_next:
-  %ci1 = add i32 %ci, 1
+  %ci1 = add nuw nsw i32 %ci, 1
   br label %cache_loop
 
-claim_init:
-  %cnt0 = load atomic i32, ptr @g_meas_cnt seq_cst, align 4
-  br label %cas_slot
-cas_slot:
-  %cnt = phi i32 [ %cnt0, %claim_init ], [ %cnt_cur, %try_claim ]
-  %full = icmp sge i32 %cnt, 64
-  br i1 %full, label %ret_neg, label %try_claim
-try_claim:
-  %cnt1 = add i32 %cnt, 1
-  %cas = cmpxchg ptr @g_meas_cnt, i32 %cnt, i32 %cnt1 seq_cst seq_cst, align 4
-  %cnt_cur = extractvalue { i32, i1 } %cas, 0
-  %claimed = extractvalue { i32, i1 } %cas, 1
-  br i1 %claimed, label %init_local, label %cas_slot
-ret_neg:
+acquire_mlock:
+  %mcmpx = cmpxchg ptr @g_meas_lock, i32 0, i32 1 acquire monotonic
+  %mgot = extractvalue { i32, i1 } %mcmpx, 1
+  br i1 %mgot, label %locked_check, label %mlock_yield
+mlock_yield:
+  call void @lml_thread_yield()
+  br label %acquire_mlock
+
+locked_check:
+  %cnt_lk = load i32, ptr @g_meas_cnt, align 4
+  br i1 %p_nonnull, label %lk_scan_loop, label %reserve_slot
+
+lk_scan_loop:
+  %li = phi i32 [ 0, %locked_check ], [ %li1, %lk_scan_next ]
+  %l_done = icmp sge i32 %li, %cnt_lk
+  br i1 %l_done, label %reserve_slot, label %lk_scan_chk
+
+lk_scan_chk:
+  %lcidx32 = lshr i32 %li, 6
+  %lcidx = zext i32 %lcidx32 to i64
+  %lcp = getelementptr inbounds [1024 x ptr], ptr @g_meas_chunks, i64 0, i64 %lcidx
+  %lchunk = load ptr, ptr %lcp, align 8
+  %lsidx32 = and i32 %li, 63
+  %lsidx = zext i32 %lsidx32 to i64
+  %le = getelementptr inbounds %struct.MeasuredBSDF, ptr %lchunk, i64 %lsidx
+  %lf7 = getelementptr inbounds %struct.MeasuredBSDF, ptr %le, i64 0, i32 7
+  %lpath = load ptr, ptr %lf7, align 8
+  %lhasp = icmp ne ptr %lpath, null
+  br i1 %lhasp, label %lk_scan_eq, label %lk_scan_next
+
+lk_scan_eq:
+  %leq = call i32 @lml_str_eq(ptr %path, ptr %lpath)
+  %lmatch = icmp ne i32 %leq, 0
+  br i1 %lmatch, label %unlock_wait_existing, label %lk_scan_next
+
+lk_scan_next:
+  %li1 = add nuw nsw i32 %li, 1
+  br label %lk_scan_loop
+
+unlock_wait_existing:
+  store atomic i32 0, ptr @g_meas_lock release, align 4
+  %lf0 = getelementptr inbounds %struct.MeasuredBSDF, ptr %le, i64 0, i32 0
+  br label %wait_lk_loop
+wait_lk_loop:
+  %lvf = load atomic i32, ptr %lf0 acquire, align 4
+  %l_ready = icmp sgt i32 %lvf, 0
+  br i1 %l_ready, label %ret_existing, label %wait_lk_yield
+wait_lk_yield:
+  call void @lml_thread_yield()
+  br label %wait_lk_loop
+ret_existing:
+  ret i32 %li
+
+reserve_slot:
+  %full = icmp sge i32 %cnt_lk, 65536
+  br i1 %full, label %unlock_neg, label %ensure_chunk
+
+unlock_neg:
+  store atomic i32 0, ptr @g_meas_lock release, align 4
   ret i32 -1
 
-init_local:
-  %id = add i32 %cnt, 0
-  %id64 = sext i32 %id to i64
-  %e = getelementptr [64 x %struct.MeasuredBSDF], ptr @g_meas_tbl, i64 0, i64 %id64
-  %f0 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 0
-  %f1 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 1
-  %f2 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 2
-  %f3 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 3
-  %f4 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 4
-  %f5 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 5
-  %f6 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 6
-  %f7 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 7
-  %f8 = getelementptr %struct.MeasuredBSDF, ptr %e, i64 0, i32 8
+ensure_chunk:
+  %rcidx32 = lshr i32 %cnt_lk, 6
+  %rcidx = zext i32 %rcidx32 to i64
+  %rcp = getelementptr inbounds [1024 x ptr], ptr @g_meas_chunks, i64 0, i64 %rcidx
+  %rchunk0 = load ptr, ptr %rcp, align 8
+  %need_chunk = icmp eq ptr %rchunk0, null
+  br i1 %need_chunk, label %alloc_chunk, label %init_slot
+
+alloc_chunk:
+  %csz_p = getelementptr [64 x %struct.MeasuredBSDF], ptr null, i64 1
+  %csz = ptrtoint ptr %csz_p to i64
+  %rchunk_new = call ptr @lml_alloc_zero(i64 %csz)
+  %chunk_oom = icmp eq ptr %rchunk_new, null
+  br i1 %chunk_oom, label %unlock_neg, label %store_chunk
+
+store_chunk:
+  store atomic ptr %rchunk_new, ptr %rcp release, align 8
+  br label %init_slot
+
+init_slot:
+  %rchunk = phi ptr [ %rchunk0, %ensure_chunk ], [ %rchunk_new, %store_chunk ]
+  %id = add i32 %cnt_lk, 0
+  %rsidx32 = and i32 %id, 63
+  %rsidx = zext i32 %rsidx32 to i64
+  %e = getelementptr inbounds %struct.MeasuredBSDF, ptr %rchunk, i64 %rsidx
+  %f0 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 0
+  %f1 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 1
+  %f2 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 2
+  %f3 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 3
+  %f4 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 4
+  %f5 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 5
+  %f6 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 6
+  %f7 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 7
+  %f8 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 8
+
+  %path_dup = call ptr @meas_dup_cstr(ptr %path)
+  store ptr %path_dup, ptr %f7, align 8
+  %cnt1 = add nuw nsw i32 %cnt_lk, 1
+  store atomic i32 %cnt1, ptr @g_meas_cnt release, align 4
+  store atomic i32 0, ptr @g_meas_lock release, align 4
 
   %def_rgb = call %struct.Vec3f @pbrt_vec3_make(float 0.75, float 0.75, float 0.75)
-  %path_dup = call ptr @meas_dup_cstr(ptr %path)
   %p_null = icmp eq ptr %path, null
   br i1 %p_null, label %commit_def, label %read_f
 
@@ -5678,7 +5781,6 @@ commit:
   store float %fin_au, ptr %f4, align 4
   store float %fin_av, ptr %f5, align 4
   store %struct.Vec3f %fin_rgb, ptr %f6, align 4
-  store ptr %path_dup, ptr %f7, align 8
   store ptr %fin_rgl, ptr %f8, align 8
   store atomic i32 %fin_vf, ptr %f0 release, align 4
   ret i32 %id
@@ -5688,11 +5790,10 @@ define internal ptr @meas_get_rgl(ptr captures(none) %mat) nounwind memory(read)
 entry:
   %t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
   %mid = load i32, ptr %t0p, align 4
-  %valid = icmp ult i32 %mid, 64
+  %e = call ptr @meas_slot_ptr(i32 %mid)
+  %valid = icmp ne ptr %e, null
   br i1 %valid, label %chk_slot, label %ret_null
 chk_slot:
-  %m64 = zext i32 %mid to i64
-  %e = getelementptr inbounds [64 x %struct.MeasuredBSDF], ptr @g_meas_tbl, i64 0, i64 %m64
   %f0 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 0
   %vflag = load atomic i32, ptr %f0 acquire, align 4
   %is_rgl = icmp eq i32 %vflag, 3
@@ -5733,11 +5834,10 @@ ret0_done:
 eval:
   %t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
   %mid = load i32, ptr %t0p, align 4
-  %valid = icmp ult i32 %mid, 64
+  %e = call ptr @meas_slot_ptr(i32 %mid)
+  %valid = icmp ne ptr %e, null
   br i1 %valid, label %chk_slot, label %use_def
 chk_slot:
-  %m64 = zext i32 %mid to i64
-  %e = getelementptr inbounds [64 x %struct.MeasuredBSDF], ptr @g_meas_tbl, i64 0, i64 %m64
   %f0 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 0
   %vflag = load atomic i32, ptr %f0 acquire, align 4
   %is_init = icmp sgt i32 %vflag, 0
@@ -5828,11 +5928,10 @@ entry:
 chk_id:
   %t0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
   %mid = load i32, ptr %t0p, align 4
-  %valid = icmp ult i32 %mid, 64
+  %e = call ptr @meas_slot_ptr(i32 %mid)
+  %valid = icmp ne ptr %e, null
   br i1 %valid, label %chk_slot, label %def
 chk_slot:
-  %m64 = zext i32 %mid to i64
-  %e = getelementptr inbounds [64 x %struct.MeasuredBSDF], ptr @g_meas_tbl, i64 0, i64 %m64
   %f0 = getelementptr inbounds %struct.MeasuredBSDF, ptr %e, i64 0, i32 0
   %vflag = load atomic i32, ptr %f0 acquire, align 4
   %is_init = icmp sgt i32 %vflag, 0

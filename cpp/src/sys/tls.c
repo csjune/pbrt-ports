@@ -92,12 +92,12 @@ static void parse_pt_tls(const Elf64Auxv *auxv) {
 void *cpp_tls_alloc_block(void **out_map_base, usize *out_map_size) {
     usize al = g_tls_align;
     if (al < 64) al = 64;
-    usize tcb_size = align_up(sizeof(CppTcb), al);
     usize tls_size = align_up(g_tls_memsz, al);
 
 #if defined(__x86_64__)
     // Variant II: static TLS block sits immediately BEFORE TCB (%fs:0 == tcb).
     // Linker computes negative offsets from %fs:0 using align_up(p_memsz, p_align).
+    usize tcb_size = align_up(sizeof(CppTcb), al);
     usize tpoff_size = align_up(g_tls_memsz, g_tls_align);
     usize tcb_off = align_up(tpoff_size, al);
     usize total = align_up(tcb_off + tcb_size + al, SYS_PAGE_SIZE);
@@ -120,18 +120,21 @@ void *cpp_tls_alloc_block(void **out_map_base, usize *out_map_size) {
     if (out_map_size) *out_map_size = total;
     return tcb;
 #elif defined(__aarch64__)
-    // Variant I: TCB is at TPIDR_EL0, static TLS sits at positive offset aligned to max(16, p_align).
-    // On Linux aarch64 ABI, thread pointer points to a 16-byte TCB slot followed by TLS data.
-    // We place our CppTcb metadata immediately BEFORE the 16-byte ABI TCB slot.
-    usize hdr_off  = align_up(sizeof(CppTcb), 16);
-    usize data_off = align_up(hdr_off + 16, al);
+    // Variant I: TCB is at TPIDR_EL0, static TLS sits at tp + align_up(16, p_align).
+    // Align tp itself to max(16, p_align) so tp + align_up(16, p_align) meets p_align.
+    // Place CppTcb immediately before tp at tp - align_up(sizeof(CppTcb), 16).
+    usize p_align  = g_tls_align > 0 ? g_tls_align : 1;
+    usize tp_align = p_align > 16 ? p_align : 16;
+    usize tcb_slot = align_up(sizeof(CppTcb), 16);
+    usize hdr_off  = align_up(tcb_slot, tp_align);
+    usize data_off = hdr_off + align_up(16, p_align);
     usize total    = align_up(data_off + tls_size, SYS_PAGE_SIZE);
     u8 *base = (u8 *)sys_mmap(nullptr, total, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!base)
         return nullptr;
     u8 *tp = base + hdr_off;
-    CppTcb *tcb = (CppTcb *)(tp - hdr_off);
+    CppTcb *tcb = (CppTcb *)(tp - tcb_slot);
     if (g_tls_filesz > 0 && g_tls_init_data) {
         memcpy(base + data_off, g_tls_init_data, g_tls_filesz);
     }

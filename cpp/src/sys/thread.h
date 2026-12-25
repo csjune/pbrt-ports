@@ -7,6 +7,7 @@ CPP_EXTERN_C_BEGIN
 
 typedef struct SysThread {
     void  *handle;
+    u64    tid;
 } SysThread;
 
 typedef struct SysMutex {
@@ -57,7 +58,11 @@ void sys_rwlock_wrunlock(SysRwLock *rw);
 i32  sys_num_cpus(void);
 bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_size);
 void sys_thread_join(SysThread *t);
+void sys_thread_detach(SysThread *t);
 void sys_sleep_ns(u64 ns);
+bool sys_once_enter(i32 *state);
+void sys_once_finish(i32 *state);
+void sys_once_abort(i32 *state);
 
 // Parallel-for helper pool (optional, used by codecs/tools)
 typedef void (*SysParallelRangeFn)(i64 start, i64 end, i32 tid, void *ctx);

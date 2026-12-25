@@ -2987,6 +2987,7 @@ entry:
   call void @test_iss58_interface_area_light()
   call void @test_iss49_parity()
   call void @test_iss64_sphere_iface_and_atan2()
+  call void @test_iss70_bssrdf_and_meas_unbounded()
   call void @test_parser_lexer_iss47()
   ret void
 }
@@ -5992,6 +5993,78 @@ entry:
   %all = and i1 %n0, %n1
   %rec = zext i1 %all to i32
   call void @lml_test_record(ptr @n_iss64, i32 %rec)
+  ret void
+}
+
+; ============================================================================
+; ISS-70: Unbounded BSSRDFTable (>64 unique (g, eta)) & MeasuredBSDF (>64 + dedup)
+; ============================================================================
+@n_iss70 = private unnamed_addr constant [32 x i8] c"parity/iss70_bssrdf_meas_pool64\00"
+@s_iss70_path = private unnamed_addr constant [25 x i8] c"iss70_nonexistent_1.bsdf\00"
+declare i32 @pbrt_measured_bsdf_load(ptr)
+
+define internal void @test_iss70_bssrdf_and_meas_unbounded() nounwind {
+entry:
+  br label %bss_loop
+bss_loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %bss_next ]
+  %ok_b = phi i1 [ true, %entry ], [ %ok_b1, %bss_next ]
+  %b_done = icmp sge i32 %i, 66
+  br i1 %b_done, label %bss_recheck, label %bss_body
+bss_body:
+  %fi = sitofp i32 %i to float
+  %step = fmul float %fi, 0x3F847AE140000000 ; 0.01
+  %eta = fadd float 1.25, %step
+  %tbl = call ptr @pbrt_bssrdf_table_get_or_create(float 0.0, float %eta)
+  %nn = icmp ne ptr %tbl, null
+  br i1 %nn, label %bss_chk, label %bss_fail
+bss_chk:
+  %ep = getelementptr inbounds float, ptr %tbl, i64 1
+  %got_eta = load float, ptr %ep, align 4
+  %diff = fsub float %got_eta, %eta
+  %adiff = call float @llvm.fabs.f32(float %diff)
+  %e_ok = fcmp ole float %adiff, 0x3EE4F8B580000000 ; 1e-5
+  br label %bss_next
+bss_fail:
+  br label %bss_next
+bss_next:
+  %iter_ok = phi i1 [ %e_ok, %bss_chk ], [ false, %bss_fail ]
+  %ok_b1 = and i1 %ok_b, %iter_ok
+  %i1 = add nuw nsw i32 %i, 1
+  br label %bss_loop
+
+bss_recheck:
+  ; Verify 65th and 66th tables are distinct and cached
+  %t64 = call ptr @pbrt_bssrdf_table_get_or_create(float 0.0, float 0x3FFE3D70A0000000) ; 1.89
+  %t65 = call ptr @pbrt_bssrdf_table_get_or_create(float 0.0, float 0x3FFE666660000000) ; 1.90
+  %t65b = call ptr @pbrt_bssrdf_table_get_or_create(float 0.0, float 0x3FFE666660000000)
+  %t_diff = icmp ne ptr %t64, %t65
+  %t_same = icmp eq ptr %t65, %t65b
+  %t_ok0 = and i1 %ok_b, %t_diff
+  %t_ok = and i1 %t_ok0, %t_same
+
+  ; Verify >64 MeasuredBSDF slots & path deduplication
+  br label %meas_loop
+meas_loop:
+  %mi = phi i32 [ 0, %bss_recheck ], [ %mi1, %meas_loop ]
+  %ok_m = phi i1 [ true, %bss_recheck ], [ %ok_m1, %meas_loop ]
+  %id_m = call i32 @pbrt_measured_bsdf_load(ptr null)
+  %m_pos = icmp sge i32 %id_m, 0
+  %ok_m1 = and i1 %ok_m, %m_pos
+  %mi1 = add nuw nsw i32 %mi, 1
+  %m_more = icmp slt i32 %mi1, 70
+  br i1 %m_more, label %meas_loop, label %meas_dedup
+
+meas_dedup:
+  %id_a = call i32 @pbrt_measured_bsdf_load(ptr @s_iss70_path)
+  %id_b = call i32 @pbrt_measured_bsdf_load(ptr @s_iss70_path)
+  %d_pos = icmp sge i32 %id_a, 64
+  %d_eq = icmp eq i32 %id_a, %id_b
+  %m_all0 = and i1 %ok_m1, %d_pos
+  %m_all = and i1 %m_all0, %d_eq
+  %all_ok = and i1 %t_ok, %m_all
+  %rec = zext i1 %all_ok to i32
+  call void @lml_test_record(ptr @n_iss70, i32 %rec)
   ret void
 }
 

@@ -100,8 +100,9 @@ public:
     vector &operator=(initializer_list<T> il) { assign(il.begin(), il.end()); return *this; }
 
     void assign(size_type n, const T &v) {
+        T tmp(v);
         clear(); reserve(n);
-        for (size_t i = 0; i < n; ++i) ::new (static_cast<void *>(_p + i)) T(v);
+        for (size_t i = 0; i < n; ++i) ::new (static_cast<void *>(_p + i)) T(tmp);
         _n = n;
     }
     template <class It, enable_if_t<!is_integral_v<It>, int> = 0>
@@ -148,8 +149,9 @@ public:
             }
             _n = n;
         } else if (n > _n) {
+            T tmp(v);
             grow(n);
-            for (size_t i = _n; i < n; ++i) ::new (static_cast<void *>(_p + i)) T(v);
+            for (size_t i = _n; i < n; ++i) ::new (static_cast<void *>(_p + i)) T(tmp);
             _n = n;
         }
     }
@@ -176,7 +178,29 @@ public:
     }
     template <class... Args>
     T &emplace_back(Args &&...args) {
-        if (_n == _cap) grow(_n + 1);
+        if (_n == _cap) {
+            size_t ncap = _cap ? _cap * 2 : 4;
+            if (ncap < _n + 1) ncap = _n + 1;
+            T *np = _alloc.allocate(ncap);
+            // Construct new element before moving/destroying old storage so self-references
+            // like v.emplace_back(v[0]) remain valid.
+            T *obj = ::new (static_cast<void *>(np + _n)) T(forward<Args>(args)...);
+            if constexpr (is_trivially_copyable_v<T>) {
+                if (_n > 0) memcpy(np, _p, _n * sizeof(T));
+            } else if constexpr (is_move_constructible_v<T>) {
+                for (size_t i = 0; i < _n; ++i) {
+                    ::new (static_cast<void *>(np + i)) T(move(_p[i]));
+                    _p[i].~T();
+                }
+            } else {
+                if (_n > 0) abort();
+            }
+            if (_p) _alloc.deallocate(_p, _cap);
+            _p = np;
+            _cap = ncap;
+            ++_n;
+            return *obj;
+        }
         T *obj = ::new (static_cast<void *>(_p + _n)) T(forward<Args>(args)...);
         ++_n;
         return *obj;
@@ -224,9 +248,32 @@ public:
     template <class It, enable_if_t<!is_integral_v<It>, int> = 0>
     iterator insert(const_iterator pos, It first, It last) {
         size_type idx = static_cast<size_type>(pos - _p);
-        size_type off = 0;
-        for (; first != last; ++first, ++off)
-            insert(_p + idx + off, *first);
+        vector<T> tmp;
+        if constexpr (is_pointer_v<It>) {
+            if (last > first) tmp.reserve(static_cast<size_type>(last - first));
+        }
+        for (; first != last; ++first) tmp.push_back(*first);
+        size_type cnt = tmp._n;
+        if (cnt == 0) return _p + idx;
+        grow(_n + cnt);
+        size_type tail = _n - idx;
+        if constexpr (is_trivially_copyable_v<T>) {
+            if (tail > 0) memmove(_p + idx + cnt, _p + idx, tail * sizeof(T));
+            memcpy(_p + idx, tmp._p, cnt * sizeof(T));
+        } else {
+            for (size_type k = tail; k > 0; --k) {
+                size_type src = idx + k - 1;
+                size_type dst = src + cnt;
+                if (dst >= _n) ::new (static_cast<void *>(_p + dst)) T(move(_p[src]));
+                else _p[dst] = move(_p[src]);
+            }
+            for (size_type i = 0; i < cnt; ++i) {
+                size_type dst = idx + i;
+                if (dst >= _n) ::new (static_cast<void *>(_p + dst)) T(move(tmp._p[i]));
+                else _p[dst] = move(tmp._p[i]);
+            }
+        }
+        _n += cnt;
         return _p + idx;
     }
     iterator insert(const_iterator pos, initializer_list<T> il) {

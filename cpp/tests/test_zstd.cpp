@@ -360,6 +360,223 @@ TEST(ZstdRuntime, FastFromCharsContainersAndSort) {
     }
 }
 
+// ============================================================================
+// ISS-71 / ISS-72 / ISS-73 Regression Tests
+// ============================================================================
+
+alignas(64) thread_local int tl_overaligned[16] = {7, 11, 13, 17};
+
+TEST(ZstdRuntime, Iss71RwLockStressAndOveralignedTls) {
+    // Over-aligned TLS must be 64-byte aligned on main and spawned threads
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(tl_overaligned) % 64, size_t(0));
+    EXPECT_EQ(tl_overaligned[0], 7);
+    EXPECT_EQ(tl_overaligned[3], 17);
+
+    std::shared_mutex rw;
+    int shared_state = 0;
+    std::atomic<int> reads_ok{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 8; ++t) {
+        ts.emplace_back([t, &rw, &shared_state, &reads_ok]() {
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(tl_overaligned) % 64, size_t(0));
+            EXPECT_EQ(tl_overaligned[0], 7);
+            tl_overaligned[0] = 100 + t;
+            for (int i = 0; i < 400; ++i) {
+                if ((i + t) % 5 == 0) {
+                    rw.lock();
+                    ++shared_state;
+                    rw.unlock();
+                } else {
+                    std::shared_lock<std::shared_mutex> sl(rw);
+                    if (shared_state >= 0) reads_ok.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            EXPECT_EQ(tl_overaligned[0], 100 + t);
+        });
+    }
+    for (auto &th : ts) th.join();
+    EXPECT_EQ(shared_state, 8 * 80);
+    EXPECT_GT(reads_ok.load(), 0);
+}
+
+TEST(ZstdContainers, Iss72SelfAliasOverAlignDequeReentrancy) {
+    // 1. vector::emplace_back self-reference across reallocation
+    std::vector<std::string> vs;
+    vs.emplace_back("long_heap_string_for_uaf_check_0123456789");
+    for (int i = 0; i < 32; ++i)
+        vs.emplace_back(vs[0]);
+    for (const auto &s : vs)
+        EXPECT_EQ(s, std::string("long_heap_string_for_uaf_check_0123456789"));
+
+    // 2. vector range insert self-reference (both trivial and non-trivial)
+    std::vector<int> vi = {1, 2, 3, 4};
+    vi.insert(vi.begin() + 2, vi.begin(), vi.end());
+    std::vector<int> vi_exp = {1, 2, 1, 2, 3, 4, 3, 4};
+    EXPECT_EQ(vi, vi_exp);
+
+    std::vector<std::string> vs2 = {"aa_long_string_12345", "bb_long_string_67890"};
+    vs2.insert(vs2.begin() + 1, vs2.begin(), vs2.end());
+    ASSERT_EQ(vs2.size(), size_t(4));
+    EXPECT_EQ(vs2[0], std::string("aa_long_string_12345"));
+    EXPECT_EQ(vs2[1], std::string("aa_long_string_12345"));
+    EXPECT_EQ(vs2[2], std::string("bb_long_string_67890"));
+    EXPECT_EQ(vs2[3], std::string("bb_long_string_67890"));
+
+    // 3. stable_sort on over-aligned (alignas(64)) elements
+    struct alignas(64) AlignedItem {
+        int key;
+        int order;
+        AlignedItem() : key(0), order(0) {}
+        AlignedItem(int k, int o) : key(k), order(o) {
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(this) % 64, size_t(0));
+        }
+        AlignedItem(AlignedItem &&o) noexcept : key(o.key), order(o.order) {
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(this) % 64, size_t(0));
+        }
+        AlignedItem &operator=(AlignedItem &&o) noexcept {
+            key = o.key; order = o.order; return *this;
+        }
+    };
+    std::vector<AlignedItem> oa;
+    oa.reserve(64);
+    for (int i = 0; i < 64; ++i) oa.emplace_back((i * 17) % 5, i);
+    std::stable_sort(oa.begin(), oa.end(),
+                     [](const AlignedItem &a, const AlignedItem &b) { return a.key < b.key; });
+    for (size_t i = 1; i < oa.size(); ++i) {
+        EXPECT_LE(oa[i - 1].key, oa[i].key);
+        if (oa[i - 1].key == oa[i].key)
+            EXPECT_LT(oa[i - 1].order, oa[i].order);
+    }
+
+    // 4. deque FIFO churn must not leak chunks
+    std::deque<int> dq;
+    for (int i = 0; i < 5000; ++i) {
+        dq.push_back(i);
+        if (dq.size() > 32) {
+            EXPECT_EQ(dq.front(), i - 32);
+            dq.pop_front();
+        }
+    }
+    EXPECT_EQ(dq.size(), size_t(32));
+
+    // 5. string self-insert and self-iterator assign
+    std::string s = "abcdef0123456789_heap_backed";
+    s.insert(3, s);
+    EXPECT_EQ(s.substr(0, 6), std::string("abcabc"));
+    std::string s2 = "hello_world_long_string_check";
+    s2.assign(s2.begin() + 6, s2.begin() + 11);
+    EXPECT_EQ(s2, std::string("world"));
+
+    // 6. functional::operator= and shared_ptr::reset reentrancy
+    struct SelfReset {
+        std::shared_ptr<SelfReset> *owner = nullptr;
+        int *dtor_count = nullptr;
+        ~SelfReset() {
+            ++(*dtor_count);
+            if (owner) owner->reset();
+        }
+    };
+    int sp_dtors = 0;
+    std::shared_ptr<SelfReset> sp(new SelfReset());
+    sp->owner = &sp;
+    sp->dtor_count = &sp_dtors;
+    sp.reset();
+    EXPECT_EQ(sp_dtors, 1);
+
+    int fn_dtors = 0;
+    std::function<void()> f;
+    struct FnGuard {
+        std::function<void()> *owner;
+        int *cnt;
+        ~FnGuard() { ++(*cnt); if (owner) *owner = nullptr; }
+    };
+    auto fg = std::make_shared<FnGuard>();
+    fg->owner = &f;
+    fg->cnt = &fn_dtors;
+    f = [fg]() {};
+    fg.reset();
+    f = nullptr;
+    EXPECT_EQ(fn_dtors, 1);
+}
+
+TEST(ZstdRuntime, Iss73CallOnceThreadIdDetachFutureWaitFor) {
+    // 1. Nested call_once on distinct flags + multi-threaded contention with distinct callables
+    std::once_flag outer_flag, inner_flag;
+    std::atomic<int> outer_runs{0}, inner_runs{0};
+    std::vector<std::thread> ts;
+    for (int i = 0; i < 8; ++i) {
+        if (i % 2 == 0) {
+            ts.emplace_back([&]() {
+                std::call_once(outer_flag, [&]() {
+                    outer_runs.fetch_add(1);
+                    std::call_once(inner_flag, [&]() { inner_runs.fetch_add(1); });
+                });
+            });
+        } else {
+            ts.emplace_back([&]() {
+                std::call_once(outer_flag, [&]() { outer_runs.fetch_add(10); });
+            });
+        }
+    }
+    for (auto &th : ts) th.join();
+    EXPECT_TRUE(outer_runs.load() == 1 || outer_runs.load() == 10);
+    if (outer_runs.load() == 1) EXPECT_EQ(inner_runs.load(), 1);
+
+    // 2. thread::get_id() matches this_thread::get_id() and differs across threads
+    std::thread::id child_seen_id;
+    std::thread t1([&]() {
+        child_seen_id = std::this_thread::get_id();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    });
+    std::thread::id parent_seen_id = t1.get_id();
+    EXPECT_NE(parent_seen_id, std::thread::id());
+    EXPECT_NE(parent_seen_id, std::this_thread::get_id());
+    t1.join();
+    EXPECT_EQ(parent_seen_id, child_seen_id);
+    EXPECT_EQ(t1.get_id(), std::thread::id());
+
+    // 3. thread::detach reaps cleanly across repeated spawns
+    std::atomic<int> detached_done{0};
+    for (int i = 0; i < 8; ++i) {
+        std::thread dt([&detached_done]() {
+            detached_done.fetch_add(1, std::memory_order_release);
+        });
+        dt.detach();
+    }
+    for (int spin = 0; spin < 2000 && detached_done.load(std::memory_order_acquire) < 8; ++spin)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(detached_done.load(), 8);
+
+    // 4. future::operator=(future&&) over live joinable async future must not abort
+    auto f1 = std::async(std::launch::async, []() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return 111;
+    });
+    auto f2 = std::async(std::launch::async, []() { return 222; });
+    f1 = std::move(f2);
+    EXPECT_EQ(f1.get(), 222);
+
+    auto fv1 = std::async(std::launch::async, []() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    });
+    auto fv2 = std::async(std::launch::async, []() {});
+    fv1 = std::move(fv2);
+    fv1.get();
+
+    // 5. condition_variable::wait_for waits the requested duration before timing out
+    std::mutex cm;
+    std::condition_variable cv;
+    auto t0 = std::chrono::steady_clock::now();
+    {
+        std::unique_lock<std::mutex> lk(cm);
+        auto st = cv.wait_for(lk, std::chrono::milliseconds(20));
+        EXPECT_EQ(st, std::cv_status::timeout);
+    }
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_GE(elapsed_ms, 15);
+}
+
 int main(int argc, char **argv) {
     testing::InitGoogleTest(&argc, argv);
     const char *filter = testing::_cpp_get_filter(argc, argv);

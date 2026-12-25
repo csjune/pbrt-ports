@@ -1703,6 +1703,7 @@ fn stageSampleMedium(
                         acc_t_ptr = &st.nvdb_acc_t.?;
                     }
                     var L_em = spec.specZero();
+                    st.bb_cache.ready = false;
                     const dt = med.deltaTrackAchromaticAcc(
                         ray,
                         t_hit,

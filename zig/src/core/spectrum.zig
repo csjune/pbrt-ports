@@ -269,6 +269,7 @@ const planck_h: Float = 6.62606957e-34;
 const boltzmann_k: Float = 1.3806488e-23;
 
 pub const BlackbodyCache = struct {
+    cached_lambda: Float4 = specZero(),
     lambda5: Float4 = specZero(),
     lambda_k: Float4 = specZero(),
     ready: bool = false,
@@ -297,9 +298,10 @@ pub fn blackbodyNorm(lambda_nm: Float, T: Float) Float {
 
 pub fn blackbodyCached(T: Float, normalize: bool, swl: *const SampledWavelengths, cache: *BlackbodyCache) SampledSpectrum {
     if (!(T > 0.0)) return specZero();
-    if (!cache.ready) {
+    if (!cache.ready or @reduce(.Or, cache.cached_lambda != swl.lambda)) {
         const l = swl.lambda * specSplat(1e-9);
         const l2 = l * l;
+        cache.cached_lambda = swl.lambda;
         cache.lambda5 = l2 * l2 * l;
         cache.lambda_k = l * specSplat(boltzmann_k);
         cache.ready = true;

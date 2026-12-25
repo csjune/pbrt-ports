@@ -161,9 +161,9 @@ public:
     basic_string &assign(basic_string_view<CharT, Traits> sv) { return assign(sv.data(), sv.size()); }
     template <class It, enable_if_t<!is_integral_v<It>, int> = 0>
     basic_string &assign(It first, It last) {
-        clear();
-        for (; first != last; ++first) push_back(static_cast<CharT>(*first));
-        return *this;
+        basic_string tmp;
+        for (; first != last; ++first) tmp.push_back(static_cast<CharT>(*first));
+        return *this = move(tmp);
     }
 
     basic_string &append(const CharT *s, size_type n) {
@@ -233,6 +233,11 @@ public:
     }
     basic_string &insert(size_type pos, const CharT *s, size_type n) {
         if (pos > _len) pos = _len;
+        if (n == 0) return *this;
+        if (s >= _ptr && s < _ptr + _len) {
+            basic_string tmp(s, n);
+            return insert(pos, tmp._ptr, tmp._len);
+        }
         ensure_cap(_len + n);
         Traits::move(_ptr + pos + n, _ptr + pos, _len - pos);
         Traits::copy(_ptr + pos, s, n);

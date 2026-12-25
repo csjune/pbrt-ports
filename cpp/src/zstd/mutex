@@ -65,21 +65,22 @@ public:
 };
 
 struct once_flag {
-    int _s = 0;
+    i32 _s = 0;
     constexpr once_flag() noexcept = default;
     once_flag(const once_flag &) = delete;
     once_flag &operator=(const once_flag &) = delete;
 };
 template <class Fn, class... Args>
 void call_once(once_flag &flag, Fn &&fn, Args &&...args) {
-    static SysMutex m{};
-    if (__atomic_load_n(&flag._s, __ATOMIC_ACQUIRE) == 2) return;
-    sys_mutex_lock(&m);
-    if (__atomic_load_n(&flag._s, __ATOMIC_RELAXED) == 0) {
-        fn(forward<Args>(args)...);
-        __atomic_store_n(&flag._s, 2, __ATOMIC_RELEASE);
-    }
-    sys_mutex_unlock(&m);
+    if (!sys_once_enter(&flag._s)) return;
+    struct _OnceGuard {
+        i32 *s;
+        bool committed = false;
+        ~_OnceGuard() { if (!committed) sys_once_abort(s); }
+    } guard{&flag._s};
+    forward<Fn>(fn)(forward<Args>(args)...);
+    guard.committed = true;
+    sys_once_finish(&flag._s);
 }
 
 } // namespace std

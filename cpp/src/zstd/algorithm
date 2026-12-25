@@ -1,5 +1,6 @@
 #pragma once
 #include <stddef.h>
+#include <new>
 #include <initializer_list>
 #include <iterator>
 #include <utility>
@@ -351,13 +352,13 @@ void stable_sort(RAIt first, RAIt last, Cmp cmp) {
         return;
     }
     using T = typename iterator_traits<RAIt>::value_type;
-    T *buf = static_cast<T *>(::operator new(static_cast<size_t>(n) * sizeof(T)));
+    T *buf = static_cast<T *>(::operator new(static_cast<size_t>(n) * sizeof(T), align_val_t{alignof(T)}));
     if (!buf) {
         _cpp_insertion_sort(first, last, cmp);
         return;
     }
     _cpp_merge_sort_impl(first, n, buf, cmp);
-    ::operator delete(buf);
+    ::operator delete(buf, align_val_t{alignof(T)});
 }
 template <class RAIt>
 void stable_sort(RAIt first, RAIt last) { stable_sort(first, last, less<>{}); }

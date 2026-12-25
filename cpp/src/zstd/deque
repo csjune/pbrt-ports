@@ -44,6 +44,10 @@ class deque {
     void destroy_elements() noexcept {
         for (size_t i = 0; i < _size; ++i)
             slot(i)->~T();
+        while (_chunks.size() > 1) {
+            free_chunk(_chunks.back());
+            _chunks.pop_back();
+        }
         _size = 0;
         _head = 0;
     }
@@ -180,13 +184,32 @@ public:
         slot(0)->~T();
         ++_head;
         --_size;
-        if (_size == 0) _head = 0;
+        if (_size == 0) {
+            while (_chunks.size() > 1) {
+                free_chunk(_chunks.back());
+                _chunks.pop_back();
+            }
+            _head = 0;
+        } else if (_head >= CHUNK_SIZE) {
+            free_chunk(_chunks[0]);
+            _chunks.erase(_chunks.begin());
+            _head -= CHUNK_SIZE;
+        }
     }
     void pop_back() {
         if (_size == 0) return;
         slot(_size - 1)->~T();
         --_size;
-        if (_size == 0) _head = 0;
+        if (_size == 0) {
+            while (_chunks.size() > 1) {
+                free_chunk(_chunks.back());
+                _chunks.pop_back();
+            }
+            _head = 0;
+        } else if (_chunks.size() > 1 && _head + _size <= (_chunks.size() - 1) * CHUNK_SIZE) {
+            free_chunk(_chunks.back());
+            _chunks.pop_back();
+        }
     }
 
     T &front() { return *slot(0); }

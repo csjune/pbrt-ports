@@ -100,24 +100,31 @@ public:
     };
 
     _CppHashTable() = default;
-    _CppHashTable(const _CppHashTable &o) {
+    _CppHashTable(const _CppHashTable &o) : _hash(o._hash), _eq(o._eq), _key(o._key) {
         if (o._n) {
             rehash(o._nbuckets);
             for (const auto &v : o) emplace_unique(v);
         }
     }
-    _CppHashTable(_CppHashTable &&o) noexcept : _buckets(o._buckets), _nbuckets(o._nbuckets), _n(o._n) {
+    _CppHashTable(_CppHashTable &&o) noexcept
+        : _buckets(o._buckets), _nbuckets(o._nbuckets), _n(o._n),
+          _hash(move(o._hash)), _eq(move(o._eq)), _key(move(o._key)) {
         o._buckets = nullptr; o._nbuckets = 0; o._n = 0;
     }
     ~_CppHashTable() { clear(); if (_buckets) ::operator delete(_buckets); }
     _CppHashTable &operator=(const _CppHashTable &o) {
-        if (this != &o) { clear(); if (o._n) { rehash(o._nbuckets); for (const auto &v : o) emplace_unique(v); } }
+        if (this != &o) {
+            clear();
+            _hash = o._hash; _eq = o._eq; _key = o._key;
+            if (o._n) { rehash(o._nbuckets); for (const auto &v : o) emplace_unique(v); }
+        }
         return *this;
     }
     _CppHashTable &operator=(_CppHashTable &&o) noexcept {
         if (this != &o) {
             clear(); if (_buckets) ::operator delete(_buckets);
             _buckets = o._buckets; _nbuckets = o._nbuckets; _n = o._n;
+            _hash = move(o._hash); _eq = move(o._eq); _key = move(o._key);
             o._buckets = nullptr; o._nbuckets = 0; o._n = 0;
         }
         return *this;

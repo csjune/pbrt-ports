@@ -106,6 +106,18 @@ test "spectrum visible wavelengths, RGB2Spec LUT, and PixelSensor" {
 
     const sensor = spectrum.PixelSensor.init("nikon_d850", srgb, 6500.0, 1.0);
     try t.expect(sensor != null);
+
+    // ISS-69: BlackbodyCache must auto-invalidate when reused across different wavelengths
+    var bb_cache = spectrum.BlackbodyCache{};
+    const swl_a = spectrum.SampledWavelengths{ .lambda = .{ 380.0, 460.0, 560.0, 700.0 } };
+    const swl_b = spectrum.SampledWavelengths{ .lambda = .{ 410.0, 520.0, 630.0, 780.0 } };
+    const bb_a = spectrum.blackbodyCached(4500.0, true, &swl_a, &bb_cache);
+    const bb_b_reused = spectrum.blackbodyCached(4500.0, true, &swl_b, &bb_cache);
+    const bb_b_fresh = spectrum.blackbodySample(4500.0, true, &swl_b);
+    inline for (0..4) |i| {
+        try t.expectEqual(bb_b_fresh[i], bb_b_reused[i]);
+        try t.expect(bb_a[i] != bb_b_reused[i]);
+    }
 }
 
 test "sampling distributions and all 7 samplers" {

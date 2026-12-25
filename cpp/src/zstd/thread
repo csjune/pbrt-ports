@@ -79,9 +79,9 @@ public:
     ~thread() { if (_joinable) abort(); }
     bool joinable() const noexcept { return _joinable; }
     void join() { if (_joinable) { sys_thread_join(&_t); _joinable = false; } }
-    void detach() { _joinable = false; }
+    void detach() { if (_joinable) { sys_thread_detach(&_t); _joinable = false; } }
     static unsigned int hardware_concurrency() noexcept { return static_cast<unsigned int>(sys_num_cpus()); }
-    id get_id() const noexcept { return id(_joinable ? 1 : 0); }
+    id get_id() const noexcept { return id(_joinable ? _t.tid : 0); }
 };
 
 namespace this_thread {

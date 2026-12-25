@@ -700,6 +700,7 @@ i32   sys_madvise(void *addr, usize len, i32 advice);
 u64   sys_current_tid(void);
 void  sys_sched_yield(void);
 i32   sys_futex_wait(void *addr, i32 expected);
+bool  sys_futex_wait_timeout_ns(void *addr, i32 expected, u64 timeout_ns);
 i32   sys_futex_wake(void *addr, i32 count);
 u64   sys_clock_monotonic_ns(void);
 u64   sys_clock_realtime_ns(void);

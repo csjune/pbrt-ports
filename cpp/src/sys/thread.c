@@ -65,12 +65,45 @@ bool sys_cond_wait_timeout_ns(SysCond *c, SysMutex *m, u64 timeout_ns) {
     sys_mutex_lock(m);
     return r != -110; // -ETIMEDOUT
 #else
-    // Fallback for non-Linux: brief yield/sleep check
-    if (timeout_ns > 0)
-        sys_sleep_ns(timeout_ns < 1000000ull ? timeout_ns : 1000000ull);
+    bool ok = sys_futex_wait_timeout_ns((void *)&c->seq, (i32)seq, timeout_ns);
     sys_mutex_lock(m);
-    return __atomic_load_n(&c->seq, __ATOMIC_RELAXED) != seq;
+    return ok;
 #endif
+}
+
+bool sys_once_enter(i32 *state) {
+    if (__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2)
+        return false;
+    for (;;) {
+        i32 expected = 0;
+        if (__atomic_compare_exchange_n(state, &expected, 1, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+            return true;
+        if (expected == 2)
+            return false;
+        if (expected == 1) {
+            i32 e1 = 1;
+            __atomic_compare_exchange_n(state, &e1, 3, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            expected = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+            if (expected == 2)
+                return false;
+        }
+        if (expected == 3)
+            (void)sys_futex_wait((void *)state, 3);
+    }
+}
+
+void sys_once_finish(i32 *state) {
+    i32 prev = __atomic_exchange_n(state, 2, __ATOMIC_RELEASE);
+    if (prev == 3)
+        (void)sys_futex_wake((void *)state, INT_MAX);
+}
+
+void sys_once_abort(i32 *state) {
+    i32 prev = __atomic_exchange_n(state, 0, __ATOMIC_RELEASE);
+    if (prev == 3)
+        (void)sys_futex_wake((void *)state, INT_MAX);
 }
 
 void sys_cond_signal(SysCond *c) {
@@ -100,22 +133,23 @@ bool sys_rwlock_try_rdlock(SysRwLock *rw) {
 
 void sys_rwlock_rdlock(SysRwLock *rw) {
     for (;;) {
-        i32 s = __atomic_load_n(&rw->state, __ATOMIC_RELAXED);
+        i32 s = __atomic_load_n(&rw->state, __ATOMIC_ACQUIRE);
         if (s >= 0) {
             if (__atomic_compare_exchange_n(&rw->state, &s, s + 1, true,
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
                 return;
             continue;
         }
-        __atomic_fetch_add(&rw->waiters, 1, __ATOMIC_RELAXED);
-        (void)sys_futex_wait((void *)&rw->state, s);
+        __atomic_fetch_add(&rw->waiters, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&rw->state, __ATOMIC_SEQ_CST) == s)
+            (void)sys_futex_wait((void *)&rw->state, s);
         __atomic_fetch_sub(&rw->waiters, 1, __ATOMIC_RELAXED);
     }
 }
 
 void sys_rwlock_rdunlock(SysRwLock *rw) {
-    i32 prev = __atomic_fetch_sub(&rw->state, 1, __ATOMIC_RELEASE);
-    if (prev == 1 && __atomic_load_n(&rw->waiters, __ATOMIC_ACQUIRE) > 0)
+    i32 prev = __atomic_fetch_sub(&rw->state, 1, __ATOMIC_SEQ_CST);
+    if (prev == 1 && __atomic_load_n(&rw->waiters, __ATOMIC_SEQ_CST) > 0)
         (void)sys_futex_wake((void *)&rw->state, INT_MAX);
 }
 
@@ -131,15 +165,16 @@ void sys_rwlock_wrlock(SysRwLock *rw) {
         if (__atomic_compare_exchange_n(&rw->state, &expected, -1, false,
                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
             return;
-        __atomic_fetch_add(&rw->waiters, 1, __ATOMIC_RELAXED);
-        (void)sys_futex_wait((void *)&rw->state, expected);
+        __atomic_fetch_add(&rw->waiters, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&rw->state, __ATOMIC_SEQ_CST) == expected)
+            (void)sys_futex_wait((void *)&rw->state, expected);
         __atomic_fetch_sub(&rw->waiters, 1, __ATOMIC_RELAXED);
     }
 }
 
 void sys_rwlock_wrunlock(SysRwLock *rw) {
-    __atomic_store_n(&rw->state, 0, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&rw->waiters, __ATOMIC_ACQUIRE) > 0)
+    __atomic_store_n(&rw->state, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&rw->waiters, __ATOMIC_SEQ_CST) > 0)
         (void)sys_futex_wake((void *)&rw->state, INT_MAX);
 }
 
@@ -184,15 +219,47 @@ static void cpp_thread_trampoline(void *raw) {
 }
 
 typedef struct ThreadCtrl {
-    void  *stack_base;
-    usize  stack_size;
-    void  *tls_map_base;
-    usize  tls_map_size;
-    i32    tid_futex;
+    void              *stack_base;
+    usize              stack_size;
+    void              *tls_map_base;
+    usize              tls_map_size;
+    i32                tid_futex;
+    struct ThreadCtrl *next_detached;
 } ThreadCtrl;
+
+static SysSpinlock g_detached_lock = {0};
+static ThreadCtrl *g_detached_head = nullptr;
+
+static void reap_detached_threads(void) {
+    if (!__atomic_load_n(&g_detached_head, __ATOMIC_ACQUIRE))
+        return;
+    ThreadCtrl *reaped = nullptr;
+    sys_spin_lock(&g_detached_lock);
+    ThreadCtrl **pp = &g_detached_head;
+    while (*pp) {
+        ThreadCtrl *c = *pp;
+        if (__atomic_load_n(&c->tid_futex, __ATOMIC_ACQUIRE) == 0) {
+            *pp = c->next_detached;
+            c->next_detached = reaped;
+            reaped = c;
+        } else {
+            pp = &c->next_detached;
+        }
+    }
+    sys_spin_unlock(&g_detached_lock);
+    while (reaped) {
+        ThreadCtrl *nx = reaped->next_detached;
+        cpp_tls_free_block(reaped->tls_map_base, reaped->tls_map_size);
+        (void)sys_munmap(reaped->stack_base, reaped->stack_size);
+        sys_free(reaped);
+        reaped = nx;
+    }
+}
 
 bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_size) {
     t->handle = nullptr;
+    t->tid = 0;
+    reap_detached_threads();
     constexpr usize PAGE = SYS_PAGE_SIZE;
     if (stack_size < 256u * 1024u)
         stack_size = 8u * 1024u * 1024u;
@@ -225,10 +292,11 @@ bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_s
     pack->fn = fn;
     pack->arg = arg;
 
-    ctrl->stack_base   = base;
-    ctrl->stack_size   = map_size;
-    ctrl->tls_map_base = tls_map;
-    ctrl->tls_map_size = tls_sz;
+    ctrl->stack_base    = base;
+    ctrl->stack_size    = map_size;
+    ctrl->tls_map_base  = tls_map;
+    ctrl->tls_map_size  = tls_sz;
+    ctrl->next_detached = nullptr;
     __atomic_store_n(&ctrl->tid_futex, 1, __ATOMIC_RELEASE);
 
     void *stack_top = base + map_size;
@@ -246,6 +314,7 @@ bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_s
         return false;
     }
     t->handle = ctrl;
+    t->tid = (u64)r;
     return true;
 }
 
@@ -254,6 +323,7 @@ void sys_thread_join(SysThread *t) {
         return;
     ThreadCtrl *ctrl = (ThreadCtrl *)t->handle;
     t->handle = nullptr;
+    t->tid = 0;
     for (;;) {
         i32 v = __atomic_load_n(&ctrl->tid_futex, __ATOMIC_ACQUIRE);
         if (v == 0)
@@ -263,15 +333,26 @@ void sys_thread_join(SysThread *t) {
     cpp_tls_free_block(ctrl->tls_map_base, ctrl->tls_map_size);
     (void)sys_munmap(ctrl->stack_base, ctrl->stack_size);
     sys_free(ctrl);
+    reap_detached_threads();
 }
 
-#else // Windows / macOS: sys_sleep_ns helper
-
-void sys_sleep_ns(u64 ns) {
-    // Cooperative fallback; platform backends can sleep directly if desired.
-    u64 start = sys_clock_monotonic_ns();
-    while (sys_clock_monotonic_ns() - start < ns)
-        sys_sched_yield();
+void sys_thread_detach(SysThread *t) {
+    if (!t || !t->handle)
+        return;
+    ThreadCtrl *ctrl = (ThreadCtrl *)t->handle;
+    t->handle = nullptr;
+    t->tid = 0;
+    if (__atomic_load_n(&ctrl->tid_futex, __ATOMIC_ACQUIRE) == 0) {
+        cpp_tls_free_block(ctrl->tls_map_base, ctrl->tls_map_size);
+        (void)sys_munmap(ctrl->stack_base, ctrl->stack_size);
+        sys_free(ctrl);
+    } else {
+        sys_spin_lock(&g_detached_lock);
+        ctrl->next_detached = g_detached_head;
+        __atomic_store_n(&g_detached_head, ctrl, __ATOMIC_RELEASE);
+        sys_spin_unlock(&g_detached_lock);
+    }
+    reap_detached_threads();
 }
 
 #endif // __linux__

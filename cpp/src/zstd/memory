@@ -214,7 +214,12 @@ public:
         return *this;
     }
     shared_ptr &operator=(nullptr_t) noexcept { reset(); return *this; }
-    void reset() noexcept { if (_c) _c->release(); _p = nullptr; _c = nullptr; }
+    void reset() noexcept {
+        _SpCtrlBase *old = _c;
+        _p = nullptr;
+        _c = nullptr;
+        if (old) old->release();
+    }
     template <class U> void reset(U *p) { shared_ptr(p).swap(*this); }
     void swap(shared_ptr &o) noexcept { std::swap(_p, o._p); std::swap(_c, o._c); }
     T *get() const noexcept { return _p; }

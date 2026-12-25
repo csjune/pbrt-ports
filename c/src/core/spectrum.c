@@ -191,8 +191,13 @@ Float pbrt_blackbody_norm(Float lambda_nm, Float T) {
 SampledSpectrum pbrt_blackbody_cached(Float T, bool normalize, const SampledWavelengths *swl,
                                       PbrtBlackbodyCache *cache) {
     if (!(T > PBRT_F(0.0))) return spec_zero();
-    if (!cache->ready) {
+    if (!cache->ready ||
+        cache->cached_lambda[0] != swl->lambda[0] ||
+        cache->cached_lambda[1] != swl->lambda[1] ||
+        cache->cached_lambda[2] != swl->lambda[2] ||
+        cache->cached_lambda[3] != swl->lambda[3]) {
         Float4 l = swl->lambda * PBRT_F(1e-9), l2 = l * l;
+        cache->cached_lambda = swl->lambda;
         cache->lambda5 = l2 * l2 * l;
         cache->lambda_k = l * boltzmann_k;
         cache->ready = true;

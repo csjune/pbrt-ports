@@ -916,11 +916,24 @@ f32 c_strtof(const char *s, const char **endptr) {
 
 char **g_sys_envp = nullptr;
 
+#ifdef __APPLE__
+extern char **sys_macos_environ(void);
+#endif
+
 const char *sys_getenv(const char *name) {
-    if (!name || !name[0] || !g_sys_envp)
+    if (!name || !name[0])
+        return nullptr;
+    char **envp = g_sys_envp;
+#ifdef __APPLE__
+    if (!envp) {
+        envp = sys_macos_environ();
+        if (envp) g_sys_envp = envp;
+    }
+#endif
+    if (!envp)
         return nullptr;
     usize nlen = strlen(name);
-    for (char **e = g_sys_envp; *e; ++e) {
+    for (char **e = envp; *e; ++e) {
         const char *entry = *e;
         if (strncmp(entry, name, nlen) == 0 && entry[nlen] == '=')
             return entry + nlen + 1;

@@ -42,12 +42,16 @@ extern int pthread_attr_setstacksize(void *attr, usize stacksize);
 extern int pthread_attr_destroy(void *attr);
 extern int pthread_create(void **thread, const void *attr, void *(*start)(void *), void *arg);
 extern int pthread_join(void *thread, void **retval);
+extern int pthread_detach(void *thread);
 extern int pthread_mutex_init(void *mutex, const void *attr);
 extern int pthread_mutex_lock(void *mutex);
 extern int pthread_mutex_unlock(void *mutex);
 extern int pthread_cond_init(void *cond, const void *attr);
 extern int pthread_cond_wait(void *cond, void *mutex);
+extern int pthread_cond_timedwait(void *cond, void *mutex, const void *abstime);
 extern int pthread_cond_broadcast(void *cond);
+extern int nanosleep(const void *req, void *rem);
+extern char ***_NSGetEnviron(void);
 extern int socket(int domain, int type, int protocol);
 extern int setsockopt(int fd, int level, int optname, const void *optval, u32 optlen);
 extern int connect(int fd, const void *addr, u32 addrlen);
@@ -75,6 +79,7 @@ enum : int {
     DARWIN_SO_RCVTIMEO    = 0x1006,
     DARWIN_SO_NOSIGPIPE   = 0x1022,
     DARWIN_EINTR          = 4,
+    DARWIN_ETIMEDOUT      = 60,
 };
 
 // Darwin arm64 __DARWIN_STRUCT_STAT64 (144 bytes)
@@ -114,6 +119,11 @@ typedef struct {
     i32 tv_usec;
     i32 _pad;
 } DarwinTimeVal;
+
+char **sys_macos_environ(void) {
+    char ***ep = _NSGetEnviron();
+    return ep ? *ep : nullptr;
+}
 
 void cpp_mac_entry(int argc, char **argv, char **envp) {
     g_sys_envp = envp;
@@ -356,6 +366,14 @@ static MacFutexBucket *mac_futex_bucket(void *addr) {
     return b;
 }
 
+void sys_sleep_ns(u64 ns) {
+    typedef struct { i64 sec; i64 nsec; } DarwinTimespec;
+    DarwinTimespec req = { (i64)(ns / 1000000000ull), (i64)(ns % 1000000000ull) };
+    DarwinTimespec rem = { 0, 0 };
+    while (nanosleep(&req, &rem) < 0 && *__error() == DARWIN_EINTR)
+        req = rem;
+}
+
 i32 sys_futex_wait(void *addr, i32 expected) {
     MacFutexBucket *b = mac_futex_bucket(addr);
     (void)pthread_mutex_lock(b->mutex);
@@ -366,6 +384,33 @@ i32 sys_futex_wait(void *addr, i32 expected) {
     }
     (void)pthread_mutex_unlock(b->mutex);
     return 0;
+}
+
+bool sys_futex_wait_timeout_ns(void *addr, i32 expected, u64 timeout_ns) {
+    MacFutexBucket *b = mac_futex_bucket(addr);
+    struct { i64 sec; i64 nsec; } ts = {0, 0};
+    (void)clock_gettime(DARWIN_CLOCK_REALTIME, &ts);
+    u64 add_sec = timeout_ns / 1000000000ull;
+    u64 add_ns  = timeout_ns % 1000000000ull;
+    ts.sec += (i64)add_sec;
+    ts.nsec += (i64)add_ns;
+    if (ts.nsec >= 1000000000ll) {
+        ts.sec += 1;
+        ts.nsec -= 1000000000ll;
+    }
+    bool not_timed_out = true;
+    (void)pthread_mutex_lock(b->mutex);
+    while (atomic_load_explicit((_Atomic i32 *)addr, memory_order_acquire) == expected) {
+        ++b->waiters;
+        int rc = pthread_cond_timedwait(b->cond, b->mutex, &ts);
+        --b->waiters;
+        if (rc == DARWIN_ETIMEDOUT) {
+            not_timed_out = atomic_load_explicit((_Atomic i32 *)addr, memory_order_acquire) != expected;
+            break;
+        }
+    }
+    (void)pthread_mutex_unlock(b->mutex);
+    return not_timed_out;
 }
 
 i32 sys_futex_wake(void *addr, i32 count) {
@@ -398,6 +443,7 @@ bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_s
     if (!t || !fn)
         return false;
     t->handle = nullptr;
+    t->tid = 0;
     if (stack_size < 256u * 1024u)
         stack_size = 8u * 1024u * 1024u;
     stack_size = (stack_size + SYS_PAGE_SIZE - 1u) & ~(usize)(SYS_PAGE_SIZE - 1u);
@@ -421,7 +467,10 @@ bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_s
         sys_free(ta);
         return false;
     }
+    u64 tid = 0;
+    (void)pthread_threadid_np(th, &tid);
     t->handle = th;
+    t->tid = tid;
     return true;
 }
 
@@ -430,7 +479,17 @@ void sys_thread_join(SysThread *t) {
         return;
     void *th = t->handle;
     t->handle = nullptr;
+    t->tid = 0;
     (void)pthread_join(th, nullptr);
+}
+
+void sys_thread_detach(SysThread *t) {
+    if (!t || !t->handle)
+        return;
+    void *th = t->handle;
+    t->handle = nullptr;
+    t->tid = 0;
+    (void)pthread_detach(th);
 }
 
 i64 sys_tcp_connect(u32 ip_be, u16 port_h, i32 timeout_sec) {

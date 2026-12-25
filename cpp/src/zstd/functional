@@ -100,14 +100,29 @@ public:
     ~function() { delete _b; }
 
     function &operator=(const function &o) {
-        if (this != &o) { delete _b; _b = o._b ? o._b->clone() : nullptr; }
+        if (this != &o) {
+            Base *nb = o._b ? o._b->clone() : nullptr;
+            Base *old = _b;
+            _b = nb;
+            delete old;
+        }
         return *this;
     }
     function &operator=(function &&o) noexcept {
-        if (this != &o) { delete _b; _b = o._b; o._b = nullptr; }
+        if (this != &o) {
+            Base *old = _b;
+            _b = o._b;
+            o._b = nullptr;
+            delete old;
+        }
         return *this;
     }
-    function &operator=(nullptr_t) noexcept { delete _b; _b = nullptr; return *this; }
+    function &operator=(nullptr_t) noexcept {
+        Base *old = _b;
+        _b = nullptr;
+        delete old;
+        return *this;
+    }
     explicit operator bool() const noexcept { return _b != nullptr; }
     R operator()(Args... args) const { return _b->invoke(forward<Args>(args)...); }
     bool operator==(nullptr_t) const noexcept { return _b == nullptr; }

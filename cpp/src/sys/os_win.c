@@ -130,6 +130,7 @@ __declspec(dllimport) DWORD  GetActiveProcessorCount(u16 group);
 __declspec(dllimport) void   GetSystemInfo(void *si);
 __declspec(dllimport) DWORD  GetCurrentThreadId(void);
 __declspec(dllimport) BOOL   SwitchToThread(void);
+__declspec(dllimport) void   Sleep(DWORD ms);
 __declspec(dllimport) HANDLE CreateThread(void *sa, usize stack, DWORD (*fn)(void *), void *arg, DWORD flags, DWORD *tid);
 __declspec(dllimport) DWORD  WaitForSingleObject(HANDLE h, DWORD ms);
 __declspec(dllimport) void   AcquireSRWLockExclusive(void *lock);
@@ -693,6 +694,21 @@ static WinFutexBucket *win_futex_bucket(void *addr) {
     return &g_win_futex[((uintptr_t)addr >> 2) & 63u];
 }
 
+void sys_sleep_ns(u64 ns) {
+    if (ns >= 1000000ull) {
+        u64 ms = (ns + 999999ull) / 1000000ull;
+        while (ms > 0) {
+            DWORD chunk = ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (DWORD)ms;
+            Sleep(chunk);
+            ms -= chunk;
+        }
+        return;
+    }
+    u64 start = sys_clock_monotonic_ns();
+    while (sys_clock_monotonic_ns() - start < ns)
+        sys_sched_yield();
+}
+
 i32 sys_futex_wait(void *addr, i32 expected) {
     WinFutexBucket *b = win_futex_bucket(addr);
     AcquireSRWLockExclusive(&b->lock);
@@ -703,6 +719,34 @@ i32 sys_futex_wait(void *addr, i32 expected) {
     }
     ReleaseSRWLockExclusive(&b->lock);
     return 0;
+}
+
+bool sys_futex_wait_timeout_ns(void *addr, i32 expected, u64 timeout_ns) {
+    WinFutexBucket *b = win_futex_bucket(addr);
+    u64 deadline = sys_clock_monotonic_ns() + timeout_ns;
+    bool not_timed_out = true;
+    AcquireSRWLockExclusive(&b->lock);
+    while (atomic_load_explicit((_Atomic i32 *)addr, memory_order_acquire) == expected) {
+        u64 now = sys_clock_monotonic_ns();
+        if (now >= deadline) {
+            not_timed_out = false;
+            break;
+        }
+        u64 rem_ns = deadline - now;
+        u64 rem_ms = (rem_ns + 999999ull) / 1000000ull;
+        DWORD wait_ms = rem_ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (DWORD)rem_ms;
+        ++b->waiters;
+        BOOL ok = SleepConditionVariableSRW(&b->cv, &b->lock, wait_ms, 0);
+        --b->waiters;
+        if (!ok && GetLastError() == 1460u /* ERROR_TIMEOUT */) {
+            if (sys_clock_monotonic_ns() >= deadline) {
+                not_timed_out = atomic_load_explicit((_Atomic i32 *)addr, memory_order_acquire) != expected;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&b->lock);
+    return not_timed_out;
 }
 
 i32 sys_futex_wake(void *addr, i32 count) {
@@ -735,6 +779,7 @@ bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_s
     if (!t || !fn)
         return false;
     t->handle = nullptr;
+    t->tid = 0;
     if (stack_size < 256u * 1024u)
         stack_size = 8u * 1024u * 1024u;
     WinThreadArgs *ta = (WinThreadArgs *)sys_alloc(sizeof(WinThreadArgs));
@@ -749,6 +794,7 @@ bool sys_thread_spawn(SysThread *t, void (*fn)(void *), void *arg, usize stack_s
         return false;
     }
     t->handle = h;
+    t->tid = (u64)tid;
     return true;
 }
 
@@ -757,7 +803,17 @@ void sys_thread_join(SysThread *t) {
         return;
     HANDLE h = (HANDLE)t->handle;
     t->handle = nullptr;
+    t->tid = 0;
     (void)WaitForSingleObject(h, INFINITE_MS);
+    (void)CloseHandle(h);
+}
+
+void sys_thread_detach(SysThread *t) {
+    if (!t || !t->handle)
+        return;
+    HANDLE h = (HANDLE)t->handle;
+    t->handle = nullptr;
+    t->tid = 0;
     (void)CloseHandle(h);
 }
 

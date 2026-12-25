@@ -1143,6 +1143,13 @@ static void test_blackbody_cache(void) {
             EXPECT_NEAR_F32(norm[j], scalar * (PBRT_F(1.0) / peak), 0);
         }
     }
+    /* ISS-69: Reusing cache with different wavelengths must auto-invalidate. */
+    SampledWavelengths swl2 = { .lambda = {405, PBRT_F(518.5), PBRT_F(612.25), 765} };
+    SampledSpectrum reused = pbrt_blackbody_cached(PBRT_F(4500.0), true, &swl2, &cache);
+    SampledSpectrum fresh = pbrt_blackbody_sample(PBRT_F(4500.0), true, &swl2);
+    for (i32 j = 0; j < 4; ++j) {
+        EXPECT_NEAR_F32(reused[j], fresh[j], 0);
+    }
 }
 
 static void test_measured_brdf_rgl(void) {

@@ -53,7 +53,14 @@ public:
     future() = default;
     explicit future(shared_ptr<_FutureState<T>> s, thread th = thread()) : _st(move(s)), _th(move(th)) {}
     future(future &&) noexcept = default;
-    future &operator=(future &&) noexcept = default;
+    future &operator=(future &&o) noexcept {
+        if (this != &o) {
+            if (_th.joinable()) _th.join();
+            _st = move(o._st);
+            _th = move(o._th);
+        }
+        return *this;
+    }
     future(const future &) = delete;
     future &operator=(const future &) = delete;
     ~future() { if (_th.joinable()) _th.join(); }
@@ -76,7 +83,16 @@ public:
     future() = default;
     explicit future(shared_ptr<_FutureState<void>> s, thread th = thread()) : _st(move(s)), _th(move(th)) {}
     future(future &&) noexcept = default;
-    future &operator=(future &&) noexcept = default;
+    future &operator=(future &&o) noexcept {
+        if (this != &o) {
+            if (_th.joinable()) _th.join();
+            _st = move(o._st);
+            _th = move(o._th);
+        }
+        return *this;
+    }
+    future(const future &) = delete;
+    future &operator=(const future &) = delete;
     ~future() { if (_th.joinable()) _th.join(); }
     bool valid() const noexcept { return bool(_st); }
     void wait() const {

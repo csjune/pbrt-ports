@@ -2378,56 +2378,163 @@ fn encodeMultichannelExr(
 
     const lpb: usize = 16;
     const n_chunks = (h + lpb - 1) / lpb;
+    const max_raw = lpb * w * n_ch * bps;
+
+    const McChunk = struct {
+        y_coord: i32 = 0,
+        payload: []u8 = &.{},
+    };
+    const McScratch = struct {
+        raw_blk: []u8 = &.{},
+        tmp_blk: []u8 = &.{},
+    };
+    const McEncodeCtx = struct {
+        allocator: std.mem.Allocator,
+        w: usize,
+        h: usize,
+        n_ch: usize,
+        bps: usize,
+        max_raw: usize,
+        write_half: bool,
+        dw_y0: i32,
+        order: []const usize,
+        planes: []const []const Float,
+        chunks: []McChunk,
+        scratches: []McScratch,
+        had_error: std.atomic.Value(u32) = .init(0),
+    };
+
+    const chunks = try allocator.alloc(McChunk, n_chunks);
+    @memset(chunks, McChunk{});
+    defer {
+        for (chunks) |ch| {
+            if (ch.payload.len > 0) allocator.free(ch.payload);
+        }
+        allocator.free(chunks);
+    }
+
+    const use_par = thread.getNumThreads() > 1 and n_chunks >= 4;
+    const n_slots: usize = if (use_par) thread.maxWorkerSlots() else 1;
+    const scratches = try allocator.alloc(McScratch, n_slots);
+    @memset(scratches, McScratch{});
+    defer {
+        for (scratches) |sc| {
+            if (sc.raw_blk.len > 0) allocator.free(sc.raw_blk);
+            if (sc.tmp_blk.len > 0) allocator.free(sc.tmp_blk);
+        }
+        allocator.free(scratches);
+    }
+
+    var mctx = McEncodeCtx{
+        .allocator = allocator,
+        .w = w,
+        .h = h,
+        .n_ch = n_ch,
+        .bps = bps,
+        .max_raw = max_raw,
+        .write_half = write_half,
+        .dw_y0 = dw[1],
+        .order = order,
+        .planes = planes,
+        .chunks = chunks,
+        .scratches = scratches,
+    };
+
+    const mcWorker = struct {
+        fn run(ctx: *McEncodeCtx, start: usize, end: usize) void {
+            const slot = @min(thread.currentWorkerIndex(), ctx.scratches.len - 1);
+            const sc = &ctx.scratches[slot];
+            if (sc.raw_blk.len < ctx.max_raw) {
+                if (sc.raw_blk.len > 0) ctx.allocator.free(sc.raw_blk);
+                sc.raw_blk = ctx.allocator.alloc(u8, ctx.max_raw) catch {
+                    sc.raw_blk = &.{};
+                    ctx.had_error.store(1, .release);
+                    return;
+                };
+            }
+            if (sc.tmp_blk.len < ctx.max_raw) {
+                if (sc.tmp_blk.len > 0) ctx.allocator.free(sc.tmp_blk);
+                sc.tmp_blk = ctx.allocator.alloc(u8, ctx.max_raw) catch {
+                    sc.tmp_blk = &.{};
+                    ctx.had_error.store(1, .release);
+                    return;
+                };
+            }
+            const raw_blk = sc.raw_blk;
+            const tmp_blk = sc.tmp_blk;
+
+            for (start..end) |ci| {
+                if (ctx.had_error.load(.monotonic) != 0) break;
+                const y0 = ci * 16;
+                const bh = @min(@as(usize, 16), ctx.h - y0);
+                const raw_sz = bh * ctx.w * ctx.n_ch * ctx.bps;
+                var rpos: usize = 0;
+                for (0..bh) |ly| {
+                    const y = y0 + ly;
+                    for (0..ctx.n_ch) |c| {
+                        const src = ctx.planes[ctx.order[c]][y * ctx.w .. (y + 1) * ctx.w];
+                        if (ctx.write_half) {
+                            for (0..ctx.w) |x| {
+                                const hv = types.f32ToHalf(@floatCast(src[x]));
+                                std.mem.writeInt(u16, raw_blk[rpos..][0..2], hv, .little);
+                                rpos += 2;
+                            }
+                        } else {
+                            for (0..ctx.w) |x| {
+                                const fv: f32 = @floatCast(src[x]);
+                                std.mem.writeInt(u32, raw_blk[rpos..][0..4], types.f32ToU32(fv), .little);
+                                rpos += 4;
+                            }
+                        }
+                    }
+                }
+                mcDeinterleavePredict(raw_blk[0..raw_sz], tmp_blk[0..raw_sz]);
+                const zbuf_opt: ?[]u8 = codec.deflate.zlibCompress(ctx.allocator, tmp_blk[0..raw_sz], 6) catch null;
+                var payload: []u8 = undefined;
+                if (zbuf_opt) |zbuf| {
+                    if (zbuf.len < raw_sz) {
+                        payload = zbuf;
+                    } else {
+                        ctx.allocator.free(zbuf);
+                        payload = ctx.allocator.dupe(u8, raw_blk[0..raw_sz]) catch {
+                            ctx.had_error.store(1, .release);
+                            return;
+                        };
+                    }
+                } else {
+                    payload = ctx.allocator.dupe(u8, raw_blk[0..raw_sz]) catch {
+                        ctx.had_error.store(1, .release);
+                        return;
+                    };
+                }
+                ctx.chunks[ci] = .{
+                    .y_coord = ctx.dw_y0 + @as(i32, @intCast(y0)),
+                    .payload = payload,
+                };
+            }
+        }
+    }.run;
+
+    if (use_par) {
+        thread.parallelFor(n_chunks, 1, &mctx, mcWorker);
+    } else {
+        mcWorker(&mctx, 0, n_chunks);
+    }
+    if (mctx.had_error.load(.acquire) != 0) return error.OutOfMemory;
+
+    var tot_body: usize = 0;
+    for (chunks) |ch| tot_body += 8 + ch.payload.len;
+    try ob.ensureTotalCapacity(allocator, ob.items.len + n_chunks * 8 + tot_body);
+
     const tbl_off = ob.items.len;
     try ob.appendNTimes(allocator, 0, n_chunks * 8);
 
-    const max_raw = lpb * w * n_ch * bps;
-    const raw_blk = try allocator.alloc(u8, max_raw);
-    defer allocator.free(raw_blk);
-    const tmp_blk = try allocator.alloc(u8, max_raw);
-    defer allocator.free(tmp_blk);
-
-    for (0..n_chunks) |ci| {
-        const y0 = ci * lpb;
-        const bh = @min(lpb, h - y0);
-        const raw_sz = bh * w * n_ch * bps;
-        var rpos: usize = 0;
-        for (0..bh) |ly| {
-            const y = y0 + ly;
-            for (0..n_ch) |c| {
-                const src = planes[order[c]][y * w .. (y + 1) * w];
-                if (write_half) {
-                    for (0..w) |x| {
-                        const hv = types.f32ToHalf(@floatCast(src[x]));
-                        std.mem.writeInt(u16, raw_blk[rpos..][0..2], hv, .little);
-                        rpos += 2;
-                    }
-                } else {
-                    for (0..w) |x| {
-                        const fv: f32 = @floatCast(src[x]);
-                        std.mem.writeInt(u32, raw_blk[rpos..][0..4], types.f32ToU32(fv), .little);
-                        rpos += 4;
-                    }
-                }
-            }
-        }
-
-        mcDeinterleavePredict(raw_blk[0..raw_sz], tmp_blk[0..raw_sz]);
-        const zbuf_opt: ?[]u8 = codec.deflate.zlibCompress(allocator, tmp_blk[0..raw_sz], 6) catch null;
-        defer if (zbuf_opt) |zb| allocator.free(zb);
-
+    for (chunks, 0..) |ch, ci| {
         const chunk_off: u64 = @intCast(ob.items.len);
         std.mem.writeInt(u64, ob.items[tbl_off + ci * 8 ..][0..8], chunk_off, .little);
-        try mcPushI32(&ob, allocator, dw[1] + @as(i32, @intCast(y0)));
-        if (zbuf_opt) |zbuf| {
-            if (zbuf.len < raw_sz) {
-                try mcPushI32(&ob, allocator, @intCast(zbuf.len));
-                try ob.appendSlice(allocator, zbuf);
-                continue;
-            }
-        }
-        try mcPushI32(&ob, allocator, @intCast(raw_sz));
-        try ob.appendSlice(allocator, raw_blk[0..raw_sz]);
+        try mcPushI32(&ob, allocator, ch.y_coord);
+        try mcPushI32(&ob, allocator, @intCast(ch.payload.len));
+        try ob.appendSlice(allocator, ch.payload);
     }
 
     return ob.toOwnedSlice(allocator);

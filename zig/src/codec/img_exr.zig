@@ -1970,6 +1970,10 @@ fn exrUpsampleChromaPlane(
 // Parallel Chunk Decode Context
 // ============================================================================
 
+const ExrDecodeScratch = struct {
+    block_buf: []u8 = &.{},
+};
+
 const ExrDecodeCtx = struct {
     allocator: std.mem.Allocator,
     data: []const u8,
@@ -1981,6 +1985,7 @@ const ExrDecodeCtx = struct {
     ch_planes: [EXR_MAX_CHANNELS][]f32 = @splat(&.{}),
     ch_sw: [EXR_MAX_CHANNELS]i32 = @splat(0),
     ch_sh: [EXR_MAX_CHANNELS]i32 = @splat(0),
+    scratches: []ExrDecodeScratch = &.{},
     had_error: std.atomic.Value(u32) = .init(0),
 };
 
@@ -2030,8 +2035,8 @@ fn exrDecodeChunkRange(ctx: *ExrDecodeCtx, start: usize, end: usize) void {
     const data = ctx.data;
     const chs = hdr.channels[0..hdr.n_channels];
 
-    var block_buf: []u8 = &.{};
-    defer if (block_buf.len > 0) ctx.allocator.free(block_buf);
+    const slot = @min(thread.currentWorkerIndex(), ctx.scratches.len - 1);
+    const scratch = &ctx.scratches[slot];
 
     for (start..end) |ci| {
         if (ctx.had_error.load(.monotonic) != 0) break;
@@ -2119,10 +2124,10 @@ fn exrDecodeChunkRange(ctx: *ExrDecodeCtx, start: usize, end: usize) void {
                 raw_sz += @as(usize, @intCast(nx)) * exrPtBytes(ch.pixel_type);
             }
         }
-        if (raw_sz > block_buf.len) {
-            if (block_buf.len > 0) ctx.allocator.free(block_buf);
-            block_buf = ctx.allocator.alloc(u8, raw_sz) catch {
-                block_buf = &.{};
+        if (raw_sz > scratch.block_buf.len) {
+            if (scratch.block_buf.len > 0) ctx.allocator.free(scratch.block_buf);
+            scratch.block_buf = ctx.allocator.alloc(u8, raw_sz) catch {
+                scratch.block_buf = &.{};
                 ctx.had_error.store(1, .monotonic);
                 break;
             };
@@ -2131,7 +2136,7 @@ fn exrDecodeChunkRange(ctx: *ExrDecodeCtx, start: usize, end: usize) void {
             ctx.allocator,
             hdr.compression,
             data[pos .. pos + packed_sz_u],
-            block_buf[0..raw_sz],
+            scratch.block_buf[0..raw_sz],
             chs,
             x0,
             bw,
@@ -2141,7 +2146,7 @@ fn exrDecodeChunkRange(ctx: *ExrDecodeCtx, start: usize, end: usize) void {
             ctx.had_error.store(1, .monotonic);
             break;
         }
-        exrStoreBlockPixels(ctx, block_buf[0..raw_sz], x0, bw, y0, bh);
+        exrStoreBlockPixels(ctx, scratch.block_buf[0..raw_sz], x0, bw, y0, bh);
     }
 }
 
@@ -2235,7 +2240,19 @@ pub fn readMem(allocator: std.mem.Allocator, data: []const u8) !ctypes.Image {
         ctx.ch_planes[c] = plane;
     }
 
-    if (thread.getNumThreads() > 1 and n_chunks >= 8) {
+    const use_par = thread.getNumThreads() > 1 and n_chunks >= 8;
+    const n_slots: usize = if (use_par) thread.maxWorkerSlots() else 1;
+    const scratches = try allocator.alloc(ExrDecodeScratch, n_slots);
+    @memset(scratches, ExrDecodeScratch{});
+    defer {
+        for (scratches) |sc| {
+            if (sc.block_buf.len > 0) allocator.free(sc.block_buf);
+        }
+        allocator.free(scratches);
+    }
+    ctx.scratches = scratches;
+
+    if (use_par) {
         thread.parallelFor(n_chunks, 1, &ctx, exrDecodeChunkRange);
     } else {
         exrDecodeChunkRange(&ctx, 0, n_chunks);
@@ -2446,6 +2463,11 @@ const ExrEncodedChunk = struct {
     payload: []u8 = &.{},
 };
 
+const ExrEncodeScratch = struct {
+    raw_blk: []u8 = &.{},
+    tmp_blk: []u8 = &.{},
+};
+
 const ExrEncodeCtx = struct {
     allocator: std.mem.Allocator,
     img: *const ctypes.Image,
@@ -2457,6 +2479,7 @@ const ExrEncodeCtx = struct {
     bps: usize,
     dw_y0: i32,
     chunks: []ExrEncodedChunk,
+    scratches: []ExrEncodeScratch = &.{},
     had_error: std.atomic.Value(u32) = .init(0),
 };
 
@@ -2470,17 +2493,26 @@ fn exrEncodeChunkRange(ctx: *ExrEncodeCtx, start: usize, end: usize) void {
     const bps = ctx.bps;
     const max_raw = EXR_WRITE_LPB * w * nc * bps;
 
-    const raw_blk = ctx.allocator.alloc(u8, max_raw) catch {
-        ctx.had_error.store(1, .monotonic);
-        return;
-    };
-    defer ctx.allocator.free(raw_blk);
-
-    const tmp_blk = ctx.allocator.alloc(u8, max_raw) catch {
-        ctx.had_error.store(1, .monotonic);
-        return;
-    };
-    defer ctx.allocator.free(tmp_blk);
+    const slot = @min(thread.currentWorkerIndex(), ctx.scratches.len - 1);
+    const scratch = &ctx.scratches[slot];
+    if (scratch.raw_blk.len < max_raw) {
+        if (scratch.raw_blk.len > 0) ctx.allocator.free(scratch.raw_blk);
+        scratch.raw_blk = ctx.allocator.alloc(u8, max_raw) catch {
+            scratch.raw_blk = &.{};
+            ctx.had_error.store(1, .monotonic);
+            return;
+        };
+    }
+    if (scratch.tmp_blk.len < max_raw) {
+        if (scratch.tmp_blk.len > 0) ctx.allocator.free(scratch.tmp_blk);
+        scratch.tmp_blk = ctx.allocator.alloc(u8, max_raw) catch {
+            scratch.tmp_blk = &.{};
+            ctx.had_error.store(1, .monotonic);
+            return;
+        };
+    }
+    const raw_blk = scratch.raw_blk;
+    const tmp_blk = scratch.tmp_blk;
 
     for (start..end) |ci| {
         if (ctx.had_error.load(.monotonic) != 0) break;
@@ -2708,6 +2740,18 @@ pub fn writeMemChromaticities(
         allocator.free(chunks);
     }
 
+    const use_par = thread.getNumThreads() > 1 and n_chunks >= 4;
+    const n_slots: usize = if (use_par) thread.maxWorkerSlots() else 1;
+    const scratches = try allocator.alloc(ExrEncodeScratch, n_slots);
+    @memset(scratches, ExrEncodeScratch{});
+    defer {
+        for (scratches) |sc| {
+            if (sc.raw_blk.len > 0) allocator.free(sc.raw_blk);
+            if (sc.tmp_blk.len > 0) allocator.free(sc.tmp_blk);
+        }
+        allocator.free(scratches);
+    }
+
     var ectx = ExrEncodeCtx{
         .allocator = allocator,
         .img = img,
@@ -2719,9 +2763,10 @@ pub fn writeMemChromaticities(
         .bps = bps,
         .dw_y0 = dw[1],
         .chunks = chunks,
+        .scratches = scratches,
     };
 
-    if (thread.getNumThreads() > 1 and n_chunks >= 4) {
+    if (use_par) {
         thread.parallelFor(n_chunks, 1, &ectx, exrEncodeChunkRange);
     } else {
         exrEncodeChunkRange(&ectx, 0, n_chunks);

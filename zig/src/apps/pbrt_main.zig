@@ -339,6 +339,7 @@ pub fn main(init: std.process.Init) !u8 {
     } else {
         thread.setNumThreads(0);
     }
+    defer thread.deinitPool();
 
     if (!opts.quiet) {
         writeOutFmt("pbrt-zig (Zig Zero-CRT, {d} threads)\n", .{thread.getNumThreads()});

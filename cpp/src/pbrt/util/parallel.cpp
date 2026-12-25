@@ -44,10 +44,15 @@ bool Barrier::Block() {
 
 ThreadPool *ParallelJob::threadPool;
 
+thread_local int g_pbrt_worker_tid = 0;
+
 // ThreadPool Method Definitions
 ThreadPool::ThreadPool(int nThreads) {
     for (int i = 0; i < nThreads - 1; ++i)
-        threads.push_back(std::thread(&ThreadPool::Worker, this));
+        threads.push_back(std::thread([this, tid = i + 1]() {
+            g_pbrt_worker_tid = tid;
+            Worker();
+        }));
 }
 
 void ThreadPool::Worker() {
@@ -376,7 +381,13 @@ void cpp_pbrt_parallel_for_hook(i64 start, i64 end, i64 chunk,
         fn(start, end, 0, ctx);
         return;
     }
-    ParallelFor(start, end, [fn, ctx](int64_t a, int64_t b) { fn(a, b, 0, ctx); });
+    i32 nthreads = cpp_pbrt_nthreads_hook();
+    ParallelFor(start, end, [fn, ctx, nthreads](int64_t a, int64_t b) {
+        i32 tid = g_pbrt_worker_tid;
+        if (tid < 0 || tid >= nthreads)
+            tid = 0;
+        fn(a, b, tid, ctx);
+    });
 }
 
 }  // namespace

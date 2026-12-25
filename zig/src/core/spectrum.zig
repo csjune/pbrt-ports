@@ -298,6 +298,25 @@ pub fn blackbodyNorm(lambda_nm: Float, T: Float) Float {
 
 pub fn blackbodyCached(T: Float, normalize: bool, swl: *const SampledWavelengths, cache: *BlackbodyCache) SampledSpectrum {
     if (!(T > 0.0)) return specZero();
+    if (!types.float_as_double and normalize) {
+        // Direct normalized Planck formula in nanometers (4-wide SIMD cfExp4, zero peak exp):
+        // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (exp(4.96511423) - 1) / (exp(hc/(kb*T*lam*1e-9)) - 1)
+        const lam_max_nm: Float = 2.8977721e6 / T;
+        const hc_over_kb_t_nm: Float = 1.43877695998e7 / T;
+        const lv = swl.lambda;
+        const valid = lv > specZero();
+        const safe_lv = @select(Float, valid, lv, specSplat(1.0));
+        const ratio = specSplat(lam_max_nm) / safe_lv;
+        const r2 = ratio * ratio;
+        const r5 = (r2 * r2) * ratio;
+        const exp_arg = specSplat(hc_over_kb_t_nm) / safe_lv;
+        const denom = vm.fastExp4(exp_arg) - specSplat(1.0);
+        const good = valid & (denom > specZero()) & (denom < specSplat(std.math.inf(Float)));
+        const safe_denom = @select(Float, good, denom, specSplat(1.0));
+        // fastExp(1.43877695998e7f / 2.8977721e6f) - 1.0f so peak matches blackbody(lamMax, T) == 1.0f
+        const le = (r5 * specSplat(142.33909606933594)) / safe_denom;
+        return @select(Float, good, le, specZero());
+    }
     if (!cache.ready or @reduce(.Or, cache.cached_lambda != swl.lambda)) {
         const l = swl.lambda * specSplat(1e-9);
         const l2 = l * l;
@@ -313,10 +332,14 @@ pub fn blackbodyCached(T: Float, normalize: bool, swl: *const SampledWavelengths
         if (!(peak > 0.0)) return specZero();
         sc = 1.0 / peak;
     }
-    var le: SampledSpectrum = undefined;
-    inline for (0..4) |i| {
-        le[i] = if (cache.lambda_k[i] > 0.0) planckRadiance(cache.lambda5[i], cache.lambda_k[i], T) else 0.0;
-    }
+    const valid = cache.lambda_k > specZero();
+    const safe_lk = @select(Float, valid, cache.lambda_k, specSplat(1.0));
+    const arg = specSplat(planck_h * c_light) / (safe_lk * specSplat(T));
+    const e4 = vm.fastExp4(arg);
+    const denom = cache.lambda5 * (e4 - specSplat(1.0));
+    const good = valid & (denom > specZero()) & (denom < specSplat(std.math.inf(Float)));
+    const safe_denom = @select(Float, good, denom, specSplat(1.0));
+    const le = @select(Float, good, specSplat(2.0 * planck_h * c_light * c_light) / safe_denom, specZero());
     return le * specSplat(sc);
 }
 
@@ -983,3 +1006,24 @@ pub const PixelSensor = struct {
         return out_cs.rgb_from_xyz.mulVec(xyz);
     }
 };
+
+test "ISS-87: blackbodyCached SIMD matches scalar blackbodyNorm" {
+    const temps = [_]Float{ 800.0, 2500.0, 5000.0, 12000.0 };
+    var cache = BlackbodyCache{};
+    const swl = SampledWavelengths{
+        .lambda = .{ 410.0, 520.0, 615.0, 740.0 },
+        .pdf = specSplat(1.0 / 470.0),
+    };
+    for (temps) |T| {
+        const v_norm = blackbodyCached(T, true, &swl, &cache);
+        const v_raw = blackbodyCached(T, false, &swl, &cache);
+        inline for (0..4) |k| {
+            const ref_norm = blackbodyNorm(swl.lambda[k], T);
+            const ref_raw = blackbody(swl.lambda[k], T);
+            try std.testing.expect(@abs(v_norm[k] - ref_norm) <= @max(@as(Float, 2e-6), @abs(ref_norm) * 2e-6));
+            try std.testing.expect(@abs(v_raw[k] - ref_raw) <= @max(@as(Float, 1e-4), @abs(ref_raw) * 2e-6));
+        }
+    }
+    const zero_v = blackbodyCached(0.0, true, &swl, &cache);
+    inline for (0..4) |k| try std.testing.expectEqual(@as(Float, 0.0), zero_v[k]);
+}

@@ -1827,17 +1827,24 @@ static void exr_upsample_chroma_plane(const f32 *sub, i32 sw, i32 sh,
 // ============================================================================
 
 typedef struct {
-    const u8        *data;
-    usize            len;
-    const ExrHeader *hdr;
-    const u64       *offsets;
-    i32              width;
-    i32              height;
-    i32              lines_per_block;
-    f32             *ch_planes[EXR_MAX_CHANNELS];
-    i32              ch_sw[EXR_MAX_CHANNELS];
-    i32              ch_sh[EXR_MAX_CHANNELS];
-    _Atomic i32      had_error;
+    u8   *block_buf;
+    usize block_cap;
+} ExrDecodeScratch;
+
+typedef struct {
+    const u8         *data;
+    usize             len;
+    const ExrHeader  *hdr;
+    const u64        *offsets;
+    i32               width;
+    i32               height;
+    i32               lines_per_block;
+    f32              *ch_planes[EXR_MAX_CHANNELS];
+    i32               ch_sw[EXR_MAX_CHANNELS];
+    i32               ch_sh[EXR_MAX_CHANNELS];
+    ExrDecodeScratch *scratches;
+    i32               n_scratches;
+    _Atomic i32       had_error;
 } ExrDecodeCtx;
 
 static void exr_store_block_pixels(const ExrDecodeCtx *ctx, const u8 *raw,
@@ -1880,14 +1887,15 @@ static void exr_store_block_pixels(const ExrDecodeCtx *ctx, const u8 *raw,
 }
 
 static void exr_decode_chunk_range(i64 start, i64 end, i32 tid, void *vctx) {
-    (void)tid;
     ExrDecodeCtx *ctx = (ExrDecodeCtx *)vctx;
     const ExrHeader *hdr = ctx->hdr;
     const u8 *data = ctx->data;
     usize len = ctx->len;
 
-    u8 *block_buf = nullptr;
-    usize block_cap = 0;
+    i32 slot = (tid >= 0 && tid < ctx->n_scratches) ? tid : 0;
+    ExrDecodeScratch *sc = &ctx->scratches[slot];
+    u8 *block_buf = sc->block_buf;
+    usize block_cap = sc->block_cap;
 
     for (i64 ci = start; ci < end; ++ci) {
         if (atomic_load_explicit(&ctx->had_error, memory_order_relaxed) != 0)
@@ -1998,7 +2006,8 @@ static void exr_decode_chunk_range(i64 start, i64 end, i32 tid, void *vctx) {
         }
     }
 
-    sys_free(block_buf);
+    sc->block_buf = block_buf;
+    sc->block_cap = block_cap;
 }
 
 // ============================================================================
@@ -2105,11 +2114,26 @@ bool c_exr_read_mem(const u8 *data, usize len, CImage *out) {
         return false;
     }
 
-    if (sys_parallel_nthreads() > 1 && n_chunks >= 8) {
+    bool use_par = (sys_parallel_nthreads() > 1 && n_chunks >= 8);
+    i32 n_slots = use_par ? sys_parallel_nthreads() : 1;
+    if (n_slots < 1) n_slots = 1;
+    ExrDecodeScratch *scratches = (ExrDecodeScratch *)sys_alloc_zero((usize)n_slots * sizeof(ExrDecodeScratch));
+    if (!scratches) {
+        for (i32 c = 0; c < hdr.n_channels; ++c) sys_free(ctx.ch_planes[c]);
+        sys_free(offsets);
+        return false;
+    }
+    ctx.scratches = scratches;
+    ctx.n_scratches = n_slots;
+
+    if (use_par) {
         sys_parallel_for(0, n_chunks, 1, exr_decode_chunk_range, &ctx);
     } else {
         exr_decode_chunk_range(0, n_chunks, 0, &ctx);
     }
+    for (i32 i = 0; i < n_slots; ++i)
+        sys_free(scratches[i].block_buf);
+    sys_free(scratches);
     sys_free(offsets);
 
     if (atomic_load_explicit(&ctx.had_error, memory_order_acquire) != 0) {
@@ -2311,6 +2335,118 @@ static bool eb_push_attr(ExrOutBuf *b, const char *name, const char *type, const
     return true;
 }
 
+typedef struct {
+    u8 *raw_blk;
+    u8 *tmp_blk;
+} ExrWriteScratch;
+
+typedef struct {
+    const CImage    *img;
+    i32              w, h, nc, lpb;
+    usize            bps;
+    bool             write_half;
+    i32              ch_src[4];
+    u8             **chunk_bufs;
+    usize           *chunk_lens;
+    ExrWriteScratch *scratches;
+    i32              n_scratches;
+    _Atomic i32      failed;
+} ExrSimpleWriteCtx;
+
+static void exr_simple_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw) {
+    ExrSimpleWriteCtx *ctx = (ExrSimpleWriteCtx *)raw;
+    usize max_raw = (usize)ctx->lpb * (usize)ctx->w * (usize)ctx->nc * ctx->bps;
+    i32 slot = (tid >= 0 && tid < ctx->n_scratches) ? tid : 0;
+    ExrWriteScratch *sc = &ctx->scratches[slot];
+    if (!sc->raw_blk) sc->raw_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->tmp_blk) sc->tmp_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->raw_blk || !sc->tmp_blk) {
+        atomic_store_explicit(&ctx->failed, 1, memory_order_release);
+        return;
+    }
+    u8 *raw_blk = sc->raw_blk;
+    u8 *tmp_blk = sc->tmp_blk;
+    const CImage *im = ctx->img;
+    i32 iw = ctx->w, ih = ctx->h, inc = ctx->nc;
+
+    for (i32 ci = (i32)begin; ci < (i32)end; ++ci) {
+        if (atomic_load_explicit(&ctx->failed, memory_order_relaxed) != 0)
+            break;
+        i32 y0 = ci * ctx->lpb;
+        i32 bh = (y0 + ctx->lpb <= ih) ? ctx->lpb : (ih - y0);
+        usize raw_sz = (usize)bh * (usize)iw * (usize)inc * ctx->bps;
+
+        // Pack scanline-major channel-planar raw block
+        usize rpos = 0;
+        for (i32 ly = 0; ly < bh; ++ly) {
+            i32 y = y0 + ly;
+            for (i32 c = 0; c < inc; ++c) {
+                i32 ch_i = ctx->ch_src[c];
+                if (im->pixels_f32) {
+                    const f32 *srow = im->pixels_f32 + (usize)y * (usize)iw * (usize)inc;
+                    if (ctx->write_half) {
+                        for (i32 x = 0; x < iw; ++x) {
+                            u16 hv = f32_to_half(srow[(usize)x * (usize)inc + (usize)ch_i]);
+                            __builtin_memcpy(raw_blk + rpos, &hv, 2);
+                            rpos += 2;
+                        }
+                    } else {
+                        for (i32 x = 0; x < iw; ++x) {
+                            f32 fv = srow[(usize)x * (usize)inc + (usize)ch_i];
+                            wr_f32(raw_blk + rpos, fv);
+                            rpos += 4;
+                        }
+                    }
+                } else {
+                    const u8 *srow = im->pixels_u8 + (usize)y * (usize)iw * (usize)inc;
+                    const bool is_alpha_ch = (im->alpha_linear && im->has_alpha && ch_i == inc - 1);
+                    const CImgEncoding u8_enc = is_alpha_ch
+                        ? CIMG_ENC_LINEAR
+                        : ((im->u8_encoding == CIMG_ENC_AUTO) ? CIMG_ENC_SRGB : im->u8_encoding);
+                    const f32 u8_gam = (im->u8_gamma > 0.0f) ? im->u8_gamma : 2.2f;
+                    for (i32 x = 0; x < iw; ++x) {
+                        f32 fv = (f32)srow[(usize)x * (usize)inc + (usize)ch_i] * (1.0f / 255.0f);
+                        if (u8_enc == CIMG_ENC_SRGB) {
+                            fv = (fv <= 0.04045f)
+                                ? (fv * (1.0f / 12.92f))
+                                : c_powf((fv + 0.055f) * (1.0f / 1.055f), 2.4f);
+                        } else if (u8_enc == CIMG_ENC_GAMMA) {
+                            fv = (fv > 0.0f) ? c_powf(fv, u8_gam) : 0.0f;
+                        }
+                        if (ctx->write_half) {
+                            u16 hv = f32_to_half(fv);
+                            __builtin_memcpy(raw_blk + rpos, &hv, 2);
+                            rpos += 2;
+                        } else {
+                            wr_f32(raw_blk + rpos, fv);
+                            rpos += 4;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compress with EXR ZIP (deinterleave + predictor + zlib), fallback to raw if not smaller
+        exr_deinterleave_and_predict(raw_blk, tmp_blk, raw_sz);
+        usize zlen = 0;
+        u8 *zbuf = c_zlib_compress(tmp_blk, raw_sz, &zlen, 6);
+        if (zbuf && zlen < raw_sz) {
+            ctx->chunk_bufs[ci] = zbuf;
+            ctx->chunk_lens[ci] = zlen;
+        } else {
+            sys_free(zbuf);
+            u8 *copy = (u8 *)sys_alloc(raw_sz);
+            if (!copy) {
+                atomic_store_explicit(&ctx->failed, 1, memory_order_release);
+                break;
+            }
+            memcpy(copy, raw_blk, raw_sz);
+            ctx->chunk_bufs[ci] = copy;
+            ctx->chunk_lens[ci] = raw_sz;
+        }
+    }
+}
+
 bool c_exr_write(const char *path, const CImage *img, bool write_half) {
     return c_exr_write_chromaticities(path, img, write_half, nullptr);
 }
@@ -2425,92 +2561,57 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
     memset(ob.data + tbl_off, 0, (usize)n_chunks * 8);
     ob.len += (usize)n_chunks * 8;
 
-    usize max_raw = (usize)LPB * (usize)w * (usize)nc * bps;
-    u8 *raw_blk = (u8 *)sys_alloc(max_raw);
-    u8 *tmp_blk = (u8 *)sys_alloc(max_raw);
-    if (!raw_blk || !tmp_blk) {
-        sys_free(raw_blk); sys_free(tmp_blk); sys_free(ob.data);
+    u8 **chunk_bufs = (u8 **)sys_alloc_zero((usize)n_chunks * sizeof(u8 *));
+    usize *chunk_lens = (usize *)sys_alloc_zero((usize)n_chunks * sizeof(usize));
+    bool use_par = (sys_parallel_nthreads() > 1 && n_chunks >= 4);
+    i32 n_slots = use_par ? sys_parallel_nthreads() : 1;
+    if (n_slots < 1) n_slots = 1;
+    ExrWriteScratch *scratches = (ExrWriteScratch *)sys_alloc_zero((usize)n_slots * sizeof(ExrWriteScratch));
+    if (!chunk_bufs || !chunk_lens || !scratches) {
+        sys_free(chunk_bufs); sys_free(chunk_lens); sys_free(scratches); sys_free(ob.data);
         return false;
     }
 
-    for (i32 ci = 0; ci < n_chunks; ++ci) {
-        i32 y0 = ci * LPB;
-        i32 bh = (y0 + LPB <= h) ? LPB : (h - y0);
-        usize raw_sz = (usize)bh * (usize)w * (usize)nc * bps;
+    ExrSimpleWriteCtx wctx = {};
+    wctx.img = img;
+    wctx.w = w; wctx.h = h; wctx.nc = nc; wctx.lpb = LPB;
+    wctx.bps = bps; wctx.write_half = write_half;
+    for (i32 i = 0; i < 4; ++i) wctx.ch_src[i] = ch_src[i];
+    wctx.chunk_bufs = chunk_bufs;
+    wctx.chunk_lens = chunk_lens;
+    wctx.scratches = scratches;
+    wctx.n_scratches = n_slots;
+    atomic_init(&wctx.failed, 0);
 
-        // Pack scanline-major channel-planar raw block
-        usize rpos = 0;
-        for (i32 ly = 0; ly < bh; ++ly) {
-            i32 y = y0 + ly;
-            for (i32 c = 0; c < nc; ++c) {
-                i32 sc = ch_src[c];
-                if (img->pixels_f32) {
-                    const f32 *srow = img->pixels_f32 + (usize)y * (usize)w * (usize)nc;
-                    if (write_half) {
-                        for (i32 x = 0; x < w; ++x) {
-                            u16 hv = f32_to_half(srow[(usize)x * (usize)nc + (usize)sc]);
-                            __builtin_memcpy(raw_blk + rpos, &hv, 2);
-                            rpos += 2;
-                        }
-                    } else {
-                        for (i32 x = 0; x < w; ++x) {
-                            f32 fv = srow[(usize)x * (usize)nc + (usize)sc];
-                            wr_f32(raw_blk + rpos, fv);
-                            rpos += 4;
-                        }
-                    }
-                } else {
-                    const u8 *srow = img->pixels_u8 + (usize)y * (usize)w * (usize)nc;
-                    const bool is_alpha_ch = (img->alpha_linear && img->has_alpha && sc == nc - 1);
-                    const CImgEncoding u8_enc = is_alpha_ch
-                        ? CIMG_ENC_LINEAR
-                        : ((img->u8_encoding == CIMG_ENC_AUTO) ? CIMG_ENC_SRGB : img->u8_encoding);
-                    const f32 u8_gam = (img->u8_gamma > 0.0f) ? img->u8_gamma : 2.2f;
-                    for (i32 x = 0; x < w; ++x) {
-                        f32 fv = (f32)srow[(usize)x * (usize)nc + (usize)sc] * (1.0f / 255.0f);
-                        if (u8_enc == CIMG_ENC_SRGB) {
-                            fv = (fv <= 0.04045f)
-                                ? (fv * (1.0f / 12.92f))
-                                : c_powf((fv + 0.055f) * (1.0f / 1.055f), 2.4f);
-                        } else if (u8_enc == CIMG_ENC_GAMMA) {
-                            fv = (fv > 0.0f) ? c_powf(fv, u8_gam) : 0.0f;
-                        }
-                        if (write_half) {
-                            u16 hv = f32_to_half(fv);
-                            __builtin_memcpy(raw_blk + rpos, &hv, 2);
-                            rpos += 2;
-                        } else {
-                            wr_f32(raw_blk + rpos, fv);
-                            rpos += 4;
-                        }
-                    }
-                }
-            }
-        }
+    if (use_par)
+        sys_parallel_for(0, n_chunks, 1, exr_simple_write_chunk_range, &wctx);
+    else
+        exr_simple_write_chunk_range(0, n_chunks, 0, &wctx);
 
-        // Compress with EXR ZIP (deinterleave + predictor + zlib), fallback to raw if not smaller
-        exr_deinterleave_and_predict(raw_blk, tmp_blk, raw_sz);
-        usize zlen = 0;
-        u8 *zbuf = c_zlib_compress(tmp_blk, raw_sz, &zlen, 6);
-
-        u64 chunk_off = (u64)ob.len;
-        wr_u64(ob.data + tbl_off + (usize)ci * 8, chunk_off);
-        eb_push_i32(&ob, dw[1] + y0);
-
-        if (zbuf && zlen < raw_sz) {
-            eb_push_i32(&ob, (i32)zlen);
-            eb_push(&ob, zbuf, zlen);
-        } else {
-            eb_push_i32(&ob, (i32)raw_sz);
-            eb_push(&ob, raw_blk, raw_sz);
-        }
-        sys_free(zbuf);
+    for (i32 i = 0; i < n_slots; ++i) {
+        sys_free(scratches[i].raw_blk);
+        sys_free(scratches[i].tmp_blk);
     }
+    sys_free(scratches);
 
-    sys_free(raw_blk);
-    sys_free(tmp_blk);
+    bool ok = (atomic_load_explicit(&wctx.failed, memory_order_acquire) == 0);
+    if (ok) {
+        for (i32 ci = 0; ci < n_chunks; ++ci) {
+            i32 y0 = ci * LPB;
+            u64 chunk_off = (u64)ob.len;
+            wr_u64(ob.data + tbl_off + (usize)ci * 8, chunk_off);
+            eb_push_i32(&ob, dw[1] + y0);
+            eb_push_i32(&ob, (i32)chunk_lens[ci]);
+            eb_push(&ob, chunk_bufs[ci], chunk_lens[ci]);
+        }
+    }
+    for (i32 ci = 0; ci < n_chunks; ++ci)
+        sys_free(chunk_bufs[ci]);
+    sys_free(chunk_bufs);
+    sys_free(chunk_lens);
 
-    bool ok = sys_write_entire_file(path, ob.data, ob.len);
+    if (ok)
+        ok = sys_write_entire_file(path, ob.data, ob.len);
     sys_free(ob.data);
     return ok;
 }

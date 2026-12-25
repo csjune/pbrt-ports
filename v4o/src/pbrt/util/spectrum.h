@@ -844,10 +844,10 @@ class BlackbodySpectrum {
     }
 
     PBRT_CPU_GPU
-    SampledSpectrum Sample(const SampledWavelengths &lambda) const {
-#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
+    static SampledSpectrum Sample(Float T, const SampledWavelengths &lambda) {
         if (T <= 0)
             return SampledSpectrum(0.f);
+#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
         // Normalized Planck formula in nanometers:
         // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (exp(4.96511423) - 1) / (exp(hc/(kb*T*lam*1e-9)) - 1)
         const float lamMaxNm = 2.8977721e6f / T;
@@ -858,14 +858,23 @@ class BlackbodySpectrum {
         __m128 r5 = _mm_mul_ps(_mm_mul_ps(r2, r2), ratio);
         __m128 expArg = _mm_div_ps(_mm_set1_ps(hcOverKbTNm), lv);
         __m128 denom = _mm_sub_ps(detail::SpectrumFastExp4(expArg), _mm_set1_ps(1.f));
-        // Match Blackbody(lamMax, T) normalization using FastExp so peak equals 1.0f
-        const float peakFactor = FastExp(hcOverKbTNm / lamMaxNm) - 1.f;
+        // FastExp(1.43877695998e7f / 2.8977721e6f) - 1.f so peak matches Blackbody(lamMax, T) == 1.0f
+        constexpr float peakFactor = 142.33909606933594f;
         __m128 le = _mm_div_ps(_mm_mul_ps(r5, _mm_set1_ps(peakFactor)), denom);
         __m128 infDenom = _mm_cmpeq_ps(denom, _mm_set1_ps(Infinity));
         le = _mm_andnot_ps(infDenom, le);
         SampledSpectrum s;
         _mm_store_ps(s.values.data(), le);
         return s;
+#else
+        return BlackbodySpectrum(T).Sample(lambda);
+#endif
+    }
+
+    PBRT_CPU_GPU
+    SampledSpectrum Sample(const SampledWavelengths &lambda) const {
+#if defined(PBRT_SPECTRUM_SIMD) && !defined(PBRT_CONSERVATIVE_FP)
+        return Sample(T, lambda);
 #else
         SampledSpectrum s;
         for (int i = 0; i < NSpectrumSamples; ++i)

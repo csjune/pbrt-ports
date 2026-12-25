@@ -1656,6 +1656,91 @@ static void mc_deinterleave_predict(const u8 *src, u8 *dst, usize n) {
         dst[i - 1] = (u8)((u32)dst[i - 1] - (u32)dst[i - 2] + 128u);
 }
 
+typedef struct {
+    u8 *raw_blk;
+    u8 *tmp_blk;
+} McExrScratch;
+
+typedef struct {
+    i32                w, h, n_ch, lpb;
+    usize              bps;
+    bool               write_half;
+    const i32         *order;
+    const Float *const *planes;
+    u8               **chunk_bufs;
+    usize             *chunk_lens;
+    McExrScratch      *scratches;
+    i32                n_scratches;
+    _Atomic i32        failed;
+} McExrWriteCtx;
+
+static void mc_exr_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw) {
+    McExrWriteCtx *ctx = (McExrWriteCtx *)raw;
+    usize max_raw = (usize)ctx->lpb * (usize)ctx->w * (usize)ctx->n_ch * ctx->bps;
+    i32 slot = (tid >= 0 && tid < ctx->n_scratches) ? tid : 0;
+    McExrScratch *sc = &ctx->scratches[slot];
+    if (!sc->raw_blk) sc->raw_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->tmp_blk) sc->tmp_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->raw_blk || !sc->tmp_blk) {
+        atomic_store_explicit(&ctx->failed, 1, memory_order_release);
+        return;
+    }
+    u8 *raw_blk = sc->raw_blk;
+    u8 *tmp_blk = sc->tmp_blk;
+    i32 w = ctx->w, h = ctx->h, n_ch = ctx->n_ch;
+
+    for (i32 ci = (i32)begin; ci < (i32)end; ++ci) {
+        if (atomic_load_explicit(&ctx->failed, memory_order_relaxed) != 0)
+            break;
+        i32 y0 = ci * ctx->lpb;
+        i32 bh = (y0 + ctx->lpb <= h) ? ctx->lpb : (h - y0);
+        usize raw_sz = (usize)bh * (usize)w * (usize)n_ch * ctx->bps;
+        usize rpos = 0;
+        for (i32 ly = 0; ly < bh; ++ly) {
+            i32 y = y0 + ly;
+            for (i32 c = 0; c < n_ch; ++c) {
+                const Float *src = ctx->planes[ctx->order[c]] + (usize)y * (usize)w;
+                if (ctx->write_half) {
+                    for (i32 x = 0; x < w; ++x) {
+                        u16 hv = f32_to_half((f32)src[x]);
+                        memcpy(raw_blk + rpos, &hv, 2);
+                        rpos += 2;
+                    }
+                } else {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+                    for (i32 x = 0; x < w; ++x) {
+                        f32 fv = (f32)src[x];
+                        memcpy(raw_blk + rpos, &fv, 4);
+                        rpos += 4;
+                    }
+#else
+                    memcpy(raw_blk + rpos, src, (usize)w * 4);
+                    rpos += (usize)w * 4;
+#endif
+                }
+            }
+        }
+
+        mc_deinterleave_predict(raw_blk, tmp_blk, raw_sz);
+        usize zlen = 0;
+        u8 *zbuf = c_zlib_compress(tmp_blk, raw_sz, &zlen, 6);
+        if (zbuf && zlen < raw_sz) {
+            ctx->chunk_bufs[ci] = zbuf;
+            ctx->chunk_lens[ci] = zlen;
+        } else {
+            sys_free(zbuf);
+            u8 *copy = (u8 *)sys_alloc(raw_sz);
+            if (!copy) {
+                atomic_store_explicit(&ctx->failed, 1, memory_order_release);
+                break;
+            }
+            memcpy(copy, raw_blk, raw_sz);
+            ctx->chunk_bufs[ci] = copy;
+            ctx->chunk_lens[ci] = raw_sz;
+        }
+    }
+}
+
 static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixel_bounds,
                                    Point2i full_res, PbrtColorSpaceId cs_id, bool write_half,
                                    Float render_time_sec, i32 spp,
@@ -1748,69 +1833,59 @@ static bool write_multichannel_exr(const char *path, i32 w, i32 h, Bounds2i pixe
     memset(ob.data + tbl_off, 0, (usize)n_chunks * 8);
     ob.len += (usize)n_chunks * 8;
 
-    usize max_raw = (usize)LPB * (usize)w * (usize)n_ch * bps;
-    u8 *raw_blk = (u8 *)sys_alloc(max_raw);
-    u8 *tmp_blk = (u8 *)sys_alloc(max_raw);
-    if (!raw_blk || !tmp_blk) {
-        sys_free(raw_blk);
-        sys_free(tmp_blk);
+    u8 **chunk_bufs = (u8 **)sys_alloc_zero((usize)n_chunks * sizeof(u8 *));
+    usize *chunk_lens = (usize *)sys_alloc_zero((usize)n_chunks * sizeof(usize));
+    bool use_par = (sys_parallel_nthreads() > 1 && n_chunks >= 4);
+    i32 n_slots = use_par ? sys_parallel_nthreads() : 1;
+    if (n_slots < 1) n_slots = 1;
+    McExrScratch *scratches = (McExrScratch *)sys_alloc_zero((usize)n_slots * sizeof(McExrScratch));
+    if (!chunk_bufs || !chunk_lens || !scratches) {
+        sys_free(chunk_bufs);
+        sys_free(chunk_lens);
+        sys_free(scratches);
         sys_free(order);
         sys_free(ob.data);
         return false;
     }
 
-    for (i32 ci = 0; ci < n_chunks; ++ci) {
-        i32 y0 = ci * LPB;
-        i32 bh = (y0 + LPB <= h) ? LPB : (h - y0);
-        usize raw_sz = (usize)bh * (usize)w * (usize)n_ch * bps;
-        usize rpos = 0;
-        for (i32 ly = 0; ly < bh; ++ly) {
-            i32 y = y0 + ly;
-            for (i32 c = 0; c < n_ch; ++c) {
-                const Float *src = planes[order[c]] + (usize)y * (usize)w;
-                if (write_half) {
-                    for (i32 x = 0; x < w; ++x) {
-                        u16 hv = f32_to_half(src[x]);
-                        memcpy(raw_blk + rpos, &hv, 2);
-                        rpos += 2;
-                    }
-                } else {
-#ifdef PBRT_FLOAT_AS_DOUBLE
-                    for (i32 x = 0; x < w; ++x) {
-                        f32 fv = (f32)src[x];
-                        memcpy(raw_blk + rpos, &fv, 4);
-                        rpos += 4;
-                    }
-#else
-                    memcpy(raw_blk + rpos, src, (usize)w * 4);
-                    rpos += (usize)w * 4;
-#endif
-                }
-            }
-        }
+    McExrWriteCtx wctx = {};
+    wctx.w = w; wctx.h = h; wctx.n_ch = n_ch; wctx.lpb = LPB;
+    wctx.bps = bps; wctx.write_half = write_half;
+    wctx.order = order; wctx.planes = planes;
+    wctx.chunk_bufs = chunk_bufs; wctx.chunk_lens = chunk_lens;
+    wctx.scratches = scratches; wctx.n_scratches = n_slots;
+    atomic_init(&wctx.failed, 0);
 
-        mc_deinterleave_predict(raw_blk, tmp_blk, raw_sz);
-        usize zlen = 0;
-        u8 *zbuf = c_zlib_compress(tmp_blk, raw_sz, &zlen, 6);
+    if (use_par)
+        sys_parallel_for(0, n_chunks, 1, mc_exr_write_chunk_range, &wctx);
+    else
+        mc_exr_write_chunk_range(0, n_chunks, 0, &wctx);
 
-        u64 chunk_off = (u64)ob.len;
-        memcpy(ob.data + tbl_off + (usize)ci * 8, &chunk_off, 8);
-        mc_push_i32(&ob, dw[1] + y0);
-        if (zbuf && zlen < raw_sz) {
-            mc_push_i32(&ob, (i32)zlen);
-            mc_push(&ob, zbuf, zlen);
-        } else {
-            mc_push_i32(&ob, (i32)raw_sz);
-            mc_push(&ob, raw_blk, raw_sz);
-        }
-        sys_free(zbuf);
+    for (i32 i = 0; i < n_slots; ++i) {
+        sys_free(scratches[i].raw_blk);
+        sys_free(scratches[i].tmp_blk);
     }
+    sys_free(scratches);
 
-    sys_free(raw_blk);
-    sys_free(tmp_blk);
+    bool ok = (atomic_load_explicit(&wctx.failed, memory_order_acquire) == 0);
+    if (ok) {
+        for (i32 ci = 0; ci < n_chunks; ++ci) {
+            i32 y0 = ci * LPB;
+            u64 chunk_off = (u64)ob.len;
+            memcpy(ob.data + tbl_off + (usize)ci * 8, &chunk_off, 8);
+            mc_push_i32(&ob, dw[1] + y0);
+            mc_push_i32(&ob, (i32)chunk_lens[ci]);
+            mc_push(&ob, chunk_bufs[ci], chunk_lens[ci]);
+        }
+    }
+    for (i32 ci = 0; ci < n_chunks; ++ci)
+        sys_free(chunk_bufs[ci]);
+    sys_free(chunk_bufs);
+    sys_free(chunk_lens);
     sys_free(order);
 
-    bool ok = sys_write_entire_file(path, ob.data, ob.len);
+    if (ok)
+        ok = sys_write_entire_file(path, ob.data, ob.len);
     sys_free(ob.data);
     return ok;
 }

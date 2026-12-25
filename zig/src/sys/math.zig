@@ -953,13 +953,142 @@ pub inline fn fastSincosf(x: f32) SinCosF32 {
     };
 }
 
+const logf_invc = [128]f64{
+    0x1.6d1a62681c861p+0, 0x1.6b1490aa31a3dp+0, 0x1.691473a88d0c0p+0, 0x1.6719f3601671ap+0,
+    0x1.6524f853b4aa3p+0, 0x1.63356b88ac0dep+0, 0x1.614b36831ae94p+0, 0x1.5f66434292dfcp+0,
+    0x1.5d867c3ece2a5p+0, 0x1.5babcc647fa91p+0, 0x1.59d61f123ccaap+0, 0x1.5805601580560p+0,
+    0x1.56397ba7c52e2p+0, 0x1.54725e6bb82fep+0, 0x1.52aff56a8054bp+0, 0x1.50f22e111c4c5p+0,
+    0x1.4f38f62dd4c9bp+0, 0x1.4d843bedc2c4cp+0, 0x1.4bd3edda68fe1p+0, 0x1.4a27fad76014ap+0,
+    0x1.4880522014880p+0, 0x1.46dce34596066p+0, 0x1.453d9e2c776cap+0, 0x1.43a2730abee4dp+0,
+    0x1.420b5265e5951p+0, 0x1.40782d10e6566p+0, 0x1.3ee8f42a5af07p+0, 0x1.3d5d991aa75c6p+0,
+    0x1.3bd60d9232955p+0, 0x1.3a524387ac822p+0, 0x1.38d22d366088ep+0, 0x1.3755bd1c945eep+0,
+    0x1.35dce5f9f2af8p+0, 0x1.34679ace01346p+0, 0x1.32f5ced6a1dfap+0, 0x1.3187758e9ebb6p+0,
+    0x1.301c82ac40260p+0, 0x1.2eb4ea1fed14bp+0, 0x1.2d50a012d50a0p+0, 0x1.2bef98e5a3711p+0,
+    0x1.2a91c92f3c105p+0, 0x1.293725bb804a5p+0, 0x1.27dfa38a1ce4dp+0, 0x1.268b37cd60127p+0,
+    0x1.2539d7e9177b2p+0, 0x1.23eb79717605bp+0, 0x1.22a0122a0122ap+0, 0x1.21579804855e6p+0,
+    0x1.2012012012012p+0, 0x1.1ecf43c7fb84cp+0, 0x1.1d8f5672e4abdp+0, 0x1.1c522fc1ce059p+0,
+    0x1.1b17c67f2bae3p+0, 0x1.19e0119e0119ep+0, 0x1.18ab083902bdbp+0, 0x1.1778a191bd684p+0,
+    0x1.1648d50fc3201p+0, 0x1.151b9a3fdd5c9p+0, 0x1.13f0e8d344724p+0, 0x1.12c8b89edc0acp+0,
+    0x1.11a3019a74826p+0, 0x1.107fbbe011080p+0, 0x1.0f5edfab325a2p+0, 0x1.0e40655826011p+0,
+    0x1.0d24456359e3ap+0, 0x1.0c0a7868b4171p+0, 0x1.0af2f722eecb5p+0, 0x1.09ddba6af8360p+0,
+    0x1.08cabb37565e2p+0, 0x1.07b9f29b8eae2p+0, 0x1.06ab59c7912fbp+0, 0x1.059eea0727586p+0,
+    0x1.04949cc1664c5p+0, 0x1.038c6b78247fcp+0, 0x1.02864fc7729e9p+0, 0x1.0182436517a37p+0,
+    0x1.0080402010080p+0, 0x1.0000000000000p+0, 0x1.fa11caa01fa12p-1, 0x1.f6310aca0dbb5p-1,
+    0x1.f25f644230ab5p-1, 0x1.ee9c7f8458e02p-1, 0x1.eae807aba01ebp-1, 0x1.e741aa59750e4p-1,
+    0x1.e3a9179dc1a73p-1, 0x1.e01e01e01e01ep-1, 0x1.dca01dca01dcap-1, 0x1.d92f2231e7f8ap-1,
+    0x1.d5cac807572b2p-1, 0x1.d272ca3fc5b1ap-1, 0x1.cf26e5c44bfc6p-1, 0x1.cbe6d9601cbe7p-1,
+    0x1.c8b265afb8a42p-1, 0x1.c5894d10d4986p-1, 0x1.c26b5392ea01cp-1, 0x1.bf583ee868d8bp-1,
+    0x1.bc4fd65883e7bp-1, 0x1.b951e2b18ff23p-1, 0x1.b65e2e3beee05p-1, 0x1.b37484ad806cep-1,
+    0x1.b094b31d922a4p-1, 0x1.adbe87f94905ep-1, 0x1.aaf1d2f87ebfdp-1, 0x1.a82e65130e159p-1,
+    0x1.a574107688a4ap-1, 0x1.a2c2a87c51ca0p-1, 0x1.a01a01a01a01ap-1, 0x1.9d79f176b682dp-1,
+    0x1.9ae24ea5510dap-1, 0x1.9852f0d8ec0ffp-1, 0x1.95cbb0be377aep-1, 0x1.934c67f9b2ce6p-1,
+    0x1.90d4f120190d5p-1, 0x1.8e6527af1373fp-1, 0x1.8bfce8062ff3ap-1, 0x1.899c0f601899cp-1,
+    0x1.87427bcc092b9p-1, 0x1.84f00c2780614p-1, 0x1.82a4a0182a4a0p-1, 0x1.8060180601806p-1,
+    0x1.7e225515a4f1dp-1, 0x1.7beb3922e017cp-1, 0x1.79baa6bb6398bp-1, 0x1.77908119ac60dp-1,
+    0x1.756cac201756dp-1, 0x1.734f0c541fe8dp-1, 0x1.713786d9c7c09p-1, 0x1.6f26016f26017p-1,
+};
+
+const logf_logc = [128]f64{
+    -0x1.6b85b4cffa3fdp-2, -0x1.65d558d4ce00bp-2, -0x1.602d08af091ecp-2, -0x1.5a8cadbbedfa1p-2,
+    -0x1.54f431b7be1a8p-2, -0x1.4f637ebba9810p-2, -0x1.49da7f3bcc420p-2, -0x1.44591e0539f49p-2,
+    -0x1.3edf463c1683ep-2, -0x1.396ce359bbf53p-2, -0x1.3401e12aecba0p-2, -0x1.2e9e2bce12286p-2,
+    -0x1.2941afb186b7cp-2, -0x1.23ec5991eba49p-2, -0x1.1e9e1678899f5p-2, -0x1.1956d3b9bc2f9p-2,
+    -0x1.14167ef367784p-2, -0x1.0edd060b78082p-2, -0x1.09aa572e6c6d4p-2, -0x1.047e60cde83b7p-2,
+    -0x1.feb2233ea07cbp-3, -0x1.f474b134df228p-3, -0x1.ea4449f04aaf5p-3, -0x1.e020cc6235ab5p-3,
+    -0x1.d60a17f903514p-3, -0x1.cc000c9db3c52p-3, -0x1.c2028ab17f9b5p-3, -0x1.b811730b823d4p-3,
+    -0x1.ae2ca6f672bd8p-3, -0x1.a454082e6ab03p-3, -0x1.9a8778debaa3ap-3, -0x1.90c6db9fcbcdbp-3,
+    -0x1.871213750e994p-3, -0x1.7d6903caf5acdp-3, -0x1.73cb9074fd14dp-3, -0x1.6a399dabbd383p-3,
+    -0x1.60b3100b09474p-3, -0x1.5737cc9018cddp-3, -0x1.4dc7b897bc1c7p-3, -0x1.4462b9dc9b3dcp-3,
+    -0x1.3b08b6757f2a7p-3, -0x1.31b994d3a4f86p-3, -0x1.28753bc11aba2p-3, -0x1.1f3b925f25d44p-3,
+    -0x1.160c8024b27b0p-3, -0x1.0ce7ecdccc28bp-3, -0x1.03cdc0a51ec0dp-3, -0x1.f57bc7d9005dbp-4,
+    -0x1.e3707ee30487bp-4, -0x1.d179788219362p-4, -0x1.bf968769fca18p-4, -0x1.adc77ee5aea8ep-4,
+    -0x1.9c0c32d4d254dp-4, -0x1.8a6477a91dc29p-4, -0x1.78d02263d82d7p-4, -0x1.674f089365a78p-4,
+    -0x1.55e10050e0382p-4, -0x1.4485e03dbdfb0p-4, -0x1.333d7f8183f4ap-4, -0x1.2207b5c7854a1p-4,
+    -0x1.10e45b3cae829p-4, -0x1.ffa6911ab9309p-5, -0x1.dda8adc67ee59p-5, -0x1.bbcebfc68f424p-5,
+    -0x1.9a187b573de81p-5, -0x1.788595a3577c8p-5, -0x1.5715c4c03cee1p-5, -0x1.35c8bfaa13069p-5,
+    -0x1.149e3e4005a8dp-5, -0x1.e72bf2813ce6ap-6, -0x1.a55f548c5c427p-6, -0x1.63d6178690bbep-6,
+    -0x1.228fb1fea2e0ap-6, -0x1.c317384c75f0dp-7, -0x1.41929f968330cp-7, -0x1.8121214586b02p-8,
+    -0x1.0040155d5881ep-9,  0x0.0p+0,               0x1.7dc475f810a69p-7,  0x1.3cea44346a584p-6,
+    0x1.b9fc027af919ap-6,   0x1.1b0d98923d97fp-5,   0x1.58a5bafc8e4d3p-5,  0x1.95c830ec8e3f2p-5,
+    0x1.d276b8adb0b56p-5,   0x1.075983598e471p-4,   0x1.253f62f0a1417p-4,  0x1.42edcbea646eep-4,
+    0x1.60658a93750c4p-4,   0x1.7da766d7b12d0p-4,   0x1.9ab42462033aep-4,  0x1.b78c82bb0eda0p-4,
+    0x1.d4313d66cb35dp-4,   0x1.f0a30c01162a4p-4,   0x1.0671512ca596fp-3,  0x1.14785846742acp-3,
+    0x1.2266f190a5acdp-3,   0x1.303d718e47fd5p-3,   0x1.3dfc2b0ecc62ap-3,  0x1.4ba36f39a55e5p-3,
+    0x1.59338d9982085p-3,   0x1.66acd4272ad51p-3,   0x1.740f8f54037a3p-3,  0x1.815c0a14357e9p-3,
+    0x1.8e928de886d41p-3,   0x1.9bb362e7dfb85p-3,   0x1.a8becfc882f19p-3,  0x1.b5b519e8fb5a6p-3,
+    0x1.c2968558c18c2p-3,   0x1.cf6354e09c5ddp-3,   0x1.dc1bca0abec7bp-3,  0x1.e8c0252aa5a60p-3,
+    0x1.f550a564b7b37p-3,   0x1.00e6c45ad501dp-2,   0x1.071b85fcd590dp-2,  0x1.0d46b579ab74bp-2,
+    0x1.136870293a8b0p-2,   0x1.1980d2dd4236fp-2,   0x1.1f8ff9e48a2f3p-2,  0x1.2596010df763ap-2,
+    0x1.2b9303ab89d25p-2,   0x1.31871c9544185p-2,   0x1.3772662bfd85cp-2,  0x1.3d54fa5c1f710p-2,
+    0x1.432ef2a04e813p-2,   0x1.49006804009d0p-2,   0x1.4ec9732600269p-2,  0x1.548a2c3add263p-2,
+};
+
+const exp2f_tab = [64]f64{
+    0x1.0000000000000p+0, 0x1.02c9a3e778061p+0, 0x1.059b0d3158574p+0, 0x1.0874518759bc8p+0,
+    0x1.0b5586cf9890fp+0, 0x1.0e3ec32d3d1a2p+0, 0x1.11301d0125b51p+0, 0x1.1429aaea92de0p+0,
+    0x1.172b83c7d517bp+0, 0x1.1a35beb6fcb75p+0, 0x1.1d4873168b9aap+0, 0x1.2063b88628cd6p+0,
+    0x1.2387a6e756238p+0, 0x1.26b4565e27cddp+0, 0x1.29e9df51fdee1p+0, 0x1.2d285a6e4030bp+0,
+    0x1.306fe0a31b715p+0, 0x1.33c08b26416ffp+0, 0x1.371a7373aa9cbp+0, 0x1.3a7db34e59ff7p+0,
+    0x1.3dea64c123422p+0, 0x1.4160a21f72e2ap+0, 0x1.44e086061892dp+0, 0x1.486a2b5c13cd0p+0,
+    0x1.4bfdad5362a27p+0, 0x1.4f9b2769d2ca7p+0, 0x1.5342b569d4f82p+0, 0x1.56f4736b527dap+0,
+    0x1.5ab07dd485429p+0, 0x1.5e76f15ad2148p+0, 0x1.6247eb03a5585p+0, 0x1.6623882552225p+0,
+    0x1.6a09e667f3bcdp+0, 0x1.6dfb23c651a2fp+0, 0x1.71f75e8ec5f74p+0, 0x1.75feb564267c9p+0,
+    0x1.7a11473eb0187p+0, 0x1.7e2f336cf4e62p+0, 0x1.82589994cce13p+0, 0x1.868d99b4492edp+0,
+    0x1.8ace5422aa0dbp+0, 0x1.8f1ae99157736p+0, 0x1.93737b0cdc5e5p+0, 0x1.97d829fde4e50p+0,
+    0x1.9c49182a3f090p+0, 0x1.a0c667b5de565p+0, 0x1.a5503b23e255dp+0, 0x1.a9e6b5579fdbfp+0,
+    0x1.ae89f995ad3adp+0, 0x1.b33a2b84f15fbp+0, 0x1.b7f76f2fb5e47p+0, 0x1.bcc1e904bc1d2p+0,
+    0x1.c199bdd85529cp+0, 0x1.c67f12e57d14bp+0, 0x1.cb720dcef9069p+0, 0x1.d072d4a07897cp+0,
+    0x1.d5818dcfba487p+0, 0x1.da9e603db3285p+0, 0x1.dfc97337b9b5fp+0, 0x1.e502ee78b3ff6p+0,
+    0x1.ea4afa2a490dap+0, 0x1.efa1bee615a27p+0, 0x1.f50765b6e4540p+0, 0x1.fa7c1819e90d8p+0,
+};
+
+inline fn fastSinReducedF32(t: f64, t2: f64) f32 {
+    const t3 = t2 * t;
+    const t5 = t3 * t2;
+    const s0 = fma(t3, -0x1.555545995a603p-3, t);
+    const s1 = fma(t2, -0x1.994eb3774cf24p-13, 0x1.1107605230bc4p-7);
+    return @floatCast(fma(t5, s1, s0));
+}
+
+inline fn fastCosReducedF32(t2: f64) f32 {
+    const t4 = t2 * t2;
+    const t6 = t4 * t2;
+    const c0 = fma(t2, -0x1.ffffffd0c621cp-2, 1.0);
+    const c1 = fma(t4, 0x1.55553e1068f19p-5, c0);
+    const c2 = fma(t2, 0x1.99343027bf8c3p-16, -0x1.6c087e89a359dp-10);
+    return @floatCast(fma(t6, c2, c1));
+}
+
 pub fn sincosf(x: f32) SinCosF32 {
     return fastSincosf(x);
 }
 pub fn sinf(x: f32) f32 {
+    if (x == 0.0) return x;
+    const ax = fabsf(x);
+    if (ax <= 0x1.921fb6p+2) {
+        const a: f64 = @floatCast(x);
+        const q = rint(a * 0x1.45f306dc9c883p-1);
+        const t = fma(q, -0x1.921fb54442d18p+0, a);
+        const t2 = t * t;
+        const qi: i32 = @intFromFloat(q);
+        const v = if ((qi & 1) != 0) fastCosReducedF32(t2) else fastSinReducedF32(t, t2);
+        return if ((qi & 2) != 0) -v else v;
+    }
+    if (!(ax <= 100000.0)) return @floatCast(sincos(@floatCast(x)).s);
     return fastSincosf(x).s;
 }
 pub fn cosf(x: f32) f32 {
+    const ax = fabsf(x);
+    if (ax <= 0x1.921fb6p+2) {
+        const a: f64 = @floatCast(x);
+        const q = rint(a * 0x1.45f306dc9c883p-1);
+        const t = fma(q, -0x1.921fb54442d18p+0, a);
+        const t2 = t * t;
+        const qi: i32 = @as(i32, @intFromFloat(q)) + 1;
+        const v = if ((qi & 1) != 0) fastCosReducedF32(t2) else fastSinReducedF32(t, t2);
+        return if ((qi & 2) != 0) -v else v;
+    }
+    if (!(ax <= 100000.0)) return @floatCast(sincos(@floatCast(x)).c);
     return fastSincosf(x).c;
 }
 pub fn tanf(x: f32) f32 {
@@ -982,14 +1111,18 @@ inline fn fastAtanDForF32(x: f64) f64 {
         base = 0.0;
     }
     const t2 = t * t;
-    var p: f64 = 1.0 / 17.0;
-    p = fma(p, t2, -1.0 / 15.0);
-    p = fma(p, t2, 1.0 / 13.0);
-    p = fma(p, t2, -1.0 / 11.0);
-    p = fma(p, t2, 1.0 / 9.0);
-    p = fma(p, t2, -1.0 / 7.0);
-    p = fma(p, t2, 1.0 / 5.0);
-    p = fma(p, t2, -1.0 / 3.0);
+    const t4 = t2 * t2;
+    const t8 = t4 * t4;
+    // Degree-23 odd polynomial via Estrin's scheme on |t| <= tan(pi/8) (~0 ULP in f32)
+    const p01 = fma(1.0 / 5.0, t2, -1.0 / 3.0);
+    const p23 = fma(1.0 / 9.0, t2, -1.0 / 7.0);
+    const p45 = fma(1.0 / 13.0, t2, -1.0 / 11.0);
+    const p67 = fma(1.0 / 17.0, t2, -1.0 / 15.0);
+    const p89 = fma(1.0 / 21.0, t2, -1.0 / 19.0);
+    const p03 = fma(p23, t4, p01);
+    const p47 = fma(p67, t4, p45);
+    const p8a = fma(-1.0 / 23.0, t4, p89);
+    const p = fma(t8, fma(t8, p8a, p47), p03);
     const r = base + fma(t * t2, p, t);
     return copysign(r, x);
 }
@@ -1039,56 +1172,58 @@ pub fn acosf(x: f32) f32 {
     return 1.57079632679489661923;
 }
 
+inline fn fastExp2FromF64(xd: f64) f32 {
+    const kf = rint(xd * 64.0);
+    const k: i64 = @intFromFloat(kf);
+    const r = (xd - kf * 0.015625) * 0x1.62e42fefa39efp-1;
+    const j: usize = @intCast(k & 63);
+    const m: u64 = @bitCast(k >> 6);
+    const scale = types.u64ToF64(types.f64ToU64(exp2f_tab[j]) +% (m << 52));
+    const r2 = r * r;
+    const p = fma(r2, fma(r2, 1.0 / 24.0, fma(r, 1.0 / 6.0, 0.5)), 1.0 + r);
+    return @floatCast(scale * p);
+}
+
 pub fn expf(x: f32) f32 {
     if (isnanf(x)) return x;
     if (x > 88.72283905) return std.math.inf(f32);
     if (x < -103.972077) return 0.0;
     const xd: f64 = @floatCast(x);
-    const k = rint(xd * 1.44269504088896340736);
-    const r = fma(-k, 0.693147180559945309417232121458176568, xd);
-    var p: f64 = 1.0 / 5040.0;
-    p = fma(p, r, 1.0 / 720.0);
-    p = fma(p, r, 1.0 / 120.0);
-    p = fma(p, r, 1.0 / 24.0);
-    p = fma(p, r, 1.0 / 6.0);
-    p = fma(p, r, 0.5);
-    p = fma(p, r, 1.0);
-    p = fma(p, r, 1.0);
-    const scale = types.u64ToF64(@as(u64, @intCast(@as(i32, @intFromFloat(k)) + 1023)) << 52);
-    return @floatCast(p * scale);
+    const kf = rint(xd * 0x1.71547652b82fep+6);
+    const k: i64 = @intFromFloat(kf);
+    const r = fma(-kf, 0x1.62e42fefa39efp-7, xd);
+    const j: usize = @intCast(k & 63);
+    const m: u64 = @bitCast(k >> 6);
+    const scale = types.u64ToF64(types.f64ToU64(exp2f_tab[j]) +% (m << 52));
+    const r2 = r * r;
+    const p = fma(r2, fma(r2, 1.0 / 24.0, fma(r, 1.0 / 6.0, 0.5)), 1.0 + r);
+    return @floatCast(scale * p);
 }
 
 pub fn exp2f(x: f32) f32 {
     if (isnanf(x)) return x;
     if (x > 128.0) return std.math.inf(f32);
     if (x < -150.0) return 0.0;
-    const xd: f64 = @floatCast(x);
-    const k = rint(xd);
-    const r = (xd - k) * 0.693147180559945309417232121458176568;
-    var p: f64 = 1.0 / 5040.0;
-    p = fma(p, r, 1.0 / 720.0);
-    p = fma(p, r, 1.0 / 120.0);
-    p = fma(p, r, 1.0 / 24.0);
-    p = fma(p, r, 1.0 / 6.0);
-    p = fma(p, r, 0.5);
-    p = fma(p, r, 1.0);
-    p = fma(p, r, 1.0);
-    const scale = types.u64ToF64(@as(u64, @intCast(@as(i32, @intFromFloat(k)) + 1023)) << 52);
-    return @floatCast(p * scale);
+    return fastExp2FromF64(@floatCast(x));
 }
 
-inline fn fastLogDForF32(x: f32) f64 {
-    const u = types.f64ToU64(@floatCast(x));
-    var e: i32 = @as(i32, @intCast((u >> 52) & 0x7FF)) - 1023;
-    var m = types.u64ToF64((u & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
-    if (m > 1.4142135623730950488) {
-        m *= 0.5;
-        e += 1;
+inline fn fastLogDForF32(x_in: f32) f64 {
+    var x = x_in;
+    var e_bias: i32 = 0;
+    if (x < 0x1p-126) {
+        x *= 0x1p24;
+        e_bias = -24;
     }
-    const s = (m - 1.0) / (m + 1.0);
-    const s2 = s * s;
-    const p = fma(fma(fma(fma(1.0 / 9.0, s2, 1.0 / 7.0), s2, 0.2), s2, 1.0 / 3.0), s2, 1.0);
-    return fma(@floatFromInt(e), 0.693147180559945309417232121458176568, 2.0 * s * p);
+    const u = types.f32ToU32(x);
+    const tmp = u -% 0x3f330000;
+    const e: i32 = (@as(i32, @bitCast(tmp)) >> 23) + e_bias;
+    const idx: usize = @intCast((tmp >> 16) & 0x7F);
+    const m: f64 = @floatCast(types.u32ToF32((tmp & 0x007FFFFF) +% 0x3f330000));
+    const r = fma(m, logf_invc[idx], -1.0);
+    const r2 = r * r;
+    const p = fma(r2, fma(r, 0.2, -0.25), fma(r, 1.0 / 3.0, -0.5));
+    const log1pr = fma(r2, p, r);
+    return fma(@floatFromInt(e), 0x1.62e42fefa39efp-1, logf_logc[idx] + log1pr);
 }
 
 pub fn logf(x: f32) f32 {
@@ -1102,7 +1237,7 @@ pub fn log2f(x: f32) f32 {
     if (isnanf(x) or x < 0.0) return std.math.nan(f32);
     if (x == 0.0) return -std.math.inf(f32);
     if (isinff(x)) return std.math.inf(f32);
-    return @floatCast(fastLogDForF32(x) * 1.44269504088896340736);
+    return @floatCast(fastLogDForF32(x) * 0x1.71547652b82fep+0);
 }
 
 pub fn log10f(x: f32) f32 {
@@ -1113,6 +1248,16 @@ pub fn log10f(x: f32) f32 {
 }
 
 pub fn powf(x: f32, y: f32) f32 {
+    if (x > 0.0 and isfinitef(x) and isfinitef(y)) {
+        if (y == 0.0 or x == 1.0) return 1.0;
+        if (y == 1.0) return x;
+        if (y == 2.0) return x * x;
+        if (y == 0.5) return sqrtf(x);
+        const p = @as(f64, @floatCast(y)) * (fastLogDForF32(x) * 0x1.71547652b82fep+0);
+        if (p > 128.0) return std.math.inf(f32);
+        if (p < -150.0) return 0.0;
+        return fastExp2FromF64(p);
+    }
     return @floatCast(pow(@floatCast(x), @floatCast(y)));
 }
 pub fn cbrtf(x: f32) f32 {
@@ -1161,12 +1306,7 @@ pub inline fn exp4f(x: f32x4) f32x4 {
         return .{ expf(x[0]), expf(x[1]), expf(x[2]), expf(x[3]) };
     }
     const xd: f64x4 = @floatCast(x);
-    const k: f64x4 = .{
-        rint(xd[0] * 1.44269504088896340736),
-        rint(xd[1] * 1.44269504088896340736),
-        rint(xd[2] * 1.44269504088896340736),
-        rint(xd[3] * 1.44269504088896340736),
-    };
+    const k = @round(xd * @as(f64x4, @splat(1.44269504088896340736)));
     const ln2: f64x4 = @splat(0.693147180559945309417232121458176568);
     const r = @mulAdd(f64x4, -k, ln2, xd);
     var p: f64x4 = @splat(1.0 / 5040.0);
@@ -1187,8 +1327,41 @@ pub inline fn fastLogf(x: f32) f32 {
     return logf(x);
 }
 
+/// True 4-wide branchless SIMD logf (subnormal-safe and IEEE-754 special-value compliant).
 pub inline fn fastLog4f(x: f32x4) f32x4 {
-    return .{ logf(x[0]), logf(x[1]), logf(x[2]), logf(x[3]) };
+    const zero: f32x4 = @splat(0.0);
+    const min_norm: f32x4 = @splat(0x1p-126);
+    const is_sub = (x > zero) & (x < min_norm);
+    const xn = @select(f32, is_sub, x * @as(f32x4, @splat(0x1p24)), x);
+    const bits: u32x4 = @bitCast(xn);
+    const e_bias = @select(i32, is_sub, @as(i32x4, @splat(-151)), @as(i32x4, @splat(-127)));
+    const e0: i32x4 = @as(i32x4, @bitCast(bits >> @as(@Vector(4, u5), @splat(23)))) + e_bias;
+    const mb0: u32x4 = (bits & @as(u32x4, @splat(0x007FFFFF))) | @as(u32x4, @splat(0x3F800000));
+    const ge_sq2 = mb0 >= @as(u32x4, @splat(0x3FB504F3));
+    const e = @select(i32, ge_sq2, e0 + @as(i32x4, @splat(1)), e0);
+    const mb = @select(u32, ge_sq2, mb0 - @as(u32x4, @splat(0x00800000)), mb0);
+    const m: f32x4 = @bitCast(mb);
+    const one: f32x4 = @splat(1.0);
+    const t = (m - one) / (m + one);
+    const t2 = t * t;
+    var p: f32x4 = @splat(1.0 / 11.0);
+    p = @mulAdd(f32x4, p, t2, @splat(1.0 / 9.0));
+    p = @mulAdd(f32x4, p, t2, @splat(1.0 / 7.0));
+    p = @mulAdd(f32x4, p, t2, @splat(0.2));
+    p = @mulAdd(f32x4, p, t2, @splat(1.0 / 3.0));
+    p = @mulAdd(f32x4, p, t2, one);
+    const ef: f32x4 = @floatFromInt(e);
+    const ln2_hi: f32x4 = @splat(0.693145751953125);
+    const ln2_lo: f32x4 = @splat(1.428606765330187e-6);
+    var res = @mulAdd(f32x4, ef, ln2_hi, @mulAdd(f32x4, ef, ln2_lo, (t * @as(f32x4, @splat(2.0))) * p));
+    const inf_v: f32x4 = @splat(std.math.inf(f32));
+    const ninf_v: f32x4 = @splat(-std.math.inf(f32));
+    const nan_v: f32x4 = @splat(std.math.nan(f32));
+    res = @select(f32, x == zero, ninf_v, res);
+    res = @select(f32, x == inf_v, inf_v, res);
+    const bad = (x < zero) | (x != x);
+    res = @select(f32, bad, nan_v, res);
+    return res;
 }
 
 // ============================================================================
@@ -1343,4 +1516,40 @@ test "ISS-76: fastSincosf preserves -0.0f sign bit" {
     const sc = fastSincosf(-0.0);
     try std.testing.expectEqual(@as(u32, 0x80000000), @as(u32, @bitCast(sc.s)));
     try std.testing.expectEqual(@as(u32, 0x3f800000), @as(u32, @bitCast(sc.c)));
+}
+
+test "ISS-87: fast f32 libm and SIMD exp4f/fastLog4f accuracy vs f64" {
+    const xs = [_]f32{ -6.0, -2.5, -0.7, -0.0, 0.0, 0.3, 1.25, 3.14, 12.7, 50.0 };
+    for (xs) |x| {
+        const xd: f64 = @floatCast(x);
+        const s_ref: f32 = @floatCast(sin(xd));
+        const c_ref: f32 = @floatCast(cos(xd));
+        const a_ref: f32 = @floatCast(atan(xd));
+        try std.testing.expect(@abs(sinf(x) - s_ref) <= 2e-6);
+        try std.testing.expect(@abs(cosf(x) - c_ref) <= 2e-6);
+        try std.testing.expect(@abs(atanf(x) - a_ref) <= 2e-6);
+        if (x > -80.0 and x < 80.0) {
+            const e_ref: f32 = @floatCast(exp(xd));
+            try std.testing.expect(@abs(expf(x) - e_ref) <= @max(@as(f32, 1e-6), @abs(e_ref) * 2e-6));
+        }
+    }
+    const pos = [_]f32{ 1e-38, 1e-20, 0.01, 0.5, 1.0, 1.4142135, 2.7182818, 100.0, 1e20 };
+    for (pos) |x| {
+        const l_ref: f32 = @floatCast(log(@floatCast(x)));
+        try std.testing.expect(@abs(logf(x) - l_ref) <= @max(@as(f32, 1e-6), @abs(l_ref) * 2e-6));
+        const p_ref: f32 = @floatCast(pow(@floatCast(x), 0.37));
+        try std.testing.expect(@abs(powf(x, 0.37) - p_ref) <= @max(@as(f32, 1e-6), @abs(p_ref) * 4e-6));
+    }
+    const v4 = f32x4{ -12.3, -0.5, 0.75, 14.2 };
+    const e4 = exp4f(v4);
+    inline for (0..4) |k| {
+        const ref = expf(v4[k]);
+        try std.testing.expect(@abs(e4[k] - ref) <= @max(@as(f32, 1e-6), @abs(ref) * 2e-6));
+    }
+    const lv4 = f32x4{ 1e-40, 0.25, 1.5, 12345.6 };
+    const l4 = fastLog4f(lv4);
+    inline for (0..4) |k| {
+        const ref = logf(lv4[k]);
+        try std.testing.expect(@abs(l4[k] - ref) <= @max(@as(f32, 1e-5), @abs(ref) * 2e-5));
+    }
 }

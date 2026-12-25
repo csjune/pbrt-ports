@@ -330,7 +330,7 @@ class GridMedium {
                         // NanoVDBMedium functionality.)
                         temp = (temp - temperatureOffset) * temperatureScale;
                         if (temp > 100.f)
-                            Le = scale * BlackbodySpectrum(temp).Sample(lambda);
+                            Le = scale * BlackbodySpectrum::Sample(temp, lambda);
                     } else
                         Le = scale * Le_spec.Sample(lambda);
                 }
@@ -415,7 +415,7 @@ class GridMedium {
                                     temp = (temp - temperatureOffset) * temperatureScale;
                                     if (temp > 100.f)
                                         le = scale *
-                                             BlackbodySpectrum(temp).Sample(lambda);
+                                             BlackbodySpectrum::Sample(temp, lambda);
                                 } else {
                                     le = scale * Le_base;
                                 }
@@ -1016,7 +1016,7 @@ class NanoVDBMedium {
 #endif
                             temp = (temp - temperatureOffset) * temperatureScale;
                             if (temp > 100.f)
-                                le = LeScale * BlackbodySpectrum(temp).Sample(lambda);
+                                le = LeScale * BlackbodySpectrum::Sample(temp, lambda);
                         }
                     }
 
@@ -1076,7 +1076,7 @@ class NanoVDBMedium {
         temp = (temp - temperatureOffset) * temperatureScale;
         if (temp <= 100.f)
             return SampledSpectrum(0.f);
-        return LeScale * BlackbodySpectrum(temp).Sample(lambda);
+        return LeScale * BlackbodySpectrum::Sample(temp, lambda);
     }
 
     // NanoVDBMedium Private Members
@@ -1320,7 +1320,7 @@ class NanoVDBMedium {
                                     Float ruAvg = r_u.Average();
                                     if (ruAvg > 0 && IsFinite(ruAvg)) {
                                         SampledSpectrum le =
-                                            LeScale * BlackbodySpectrum(temp).Sample(lambda);
+                                            LeScale * BlackbodySpectrum::Sample(temp, lambda);
                                         L += beta * (pAbs / ruAvg) * le;
                                     }
                                 }

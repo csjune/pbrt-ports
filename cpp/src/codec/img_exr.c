@@ -1919,19 +1919,26 @@ static void exr_upsample_chroma_plane(const f32 *sub, i32 sw, i32 sh,
 // ============================================================================
 
 typedef struct {
-    const u8        *data;
-    usize            len;
-    const ExrHeader *hdr;
-    const u64       *offsets;
-    i32              width;
-    i32              height;
-    i32              lines_per_block;
-    f32             *ch_planes[EXR_MAX_CHANNELS];
-    u16             *ch_planes_half[EXR_MAX_CHANNELS];
-    bool             keep_half_raw;
-    i32              ch_sw[EXR_MAX_CHANNELS];
-    i32              ch_sh[EXR_MAX_CHANNELS];
-    _Atomic i32      had_error;
+    u8   *block_buf;
+    usize block_cap;
+} ExrDecodeScratch;
+
+typedef struct {
+    const u8         *data;
+    usize             len;
+    const ExrHeader  *hdr;
+    const u64        *offsets;
+    i32               width;
+    i32               height;
+    i32               lines_per_block;
+    f32              *ch_planes[EXR_MAX_CHANNELS];
+    u16              *ch_planes_half[EXR_MAX_CHANNELS];
+    bool              keep_half_raw;
+    i32               ch_sw[EXR_MAX_CHANNELS];
+    i32               ch_sh[EXR_MAX_CHANNELS];
+    ExrDecodeScratch *scratches;
+    i32               n_scratches;
+    _Atomic i32       had_error;
 } ExrDecodeCtx;
 
 static void exr_store_block_pixels(const ExrDecodeCtx *ctx, const u8 *raw,
@@ -1981,14 +1988,15 @@ static void exr_store_block_pixels(const ExrDecodeCtx *ctx, const u8 *raw,
 }
 
 static void exr_decode_chunk_range(i64 start, i64 end, i32 tid, void *vctx) {
-    (void)tid;
     ExrDecodeCtx *ctx = (ExrDecodeCtx *)vctx;
     const ExrHeader *hdr = ctx->hdr;
     const u8 *data = ctx->data;
     usize len = ctx->len;
 
-    u8 *block_buf = nullptr;
-    usize block_cap = 0;
+    i32 slot = (tid >= 0 && tid < ctx->n_scratches) ? tid : 0;
+    ExrDecodeScratch *sc = &ctx->scratches[slot];
+    u8 *block_buf = sc->block_buf;
+    usize block_cap = sc->block_cap;
 
     for (i64 ci = start; ci < end; ++ci) {
         if (atomic_load_explicit(&ctx->had_error, memory_order_relaxed) != 0)
@@ -2099,7 +2107,8 @@ static void exr_decode_chunk_range(i64 start, i64 end, i32 tid, void *vctx) {
         }
     }
 
-    sys_free(block_buf);
+    sc->block_buf = block_buf;
+    sc->block_cap = block_cap;
 }
 
 // ============================================================================
@@ -2228,11 +2237,27 @@ bool c_exr_read_mem(const u8 *data, usize len, CImage *out) {
         return false;
     }
 
-    if (sys_parallel_nthreads() > 1 && n_chunks >= 8) {
+    bool use_par = (sys_parallel_nthreads() > 1 && n_chunks >= 8);
+    i32 n_slots = use_par ? sys_parallel_nthreads() : 1;
+    if (n_slots < 1) n_slots = 1;
+    ExrDecodeScratch *scratches = (ExrDecodeScratch *)sys_alloc_zero((usize)n_slots * sizeof(ExrDecodeScratch));
+    if (!scratches) {
+        for (i32 c = 0; c < hdr_p->n_channels; ++c) sys_free(ctx_p->ch_planes[c]);
+        sys_free(offsets);
+        sys_free(hdr_p); sys_free(ctx_p);
+        return false;
+    }
+    ctx_p->scratches = scratches;
+    ctx_p->n_scratches = n_slots;
+
+    if (use_par) {
         sys_parallel_for(0, n_chunks, 1, exr_decode_chunk_range, ctx_p);
     } else {
         exr_decode_chunk_range(0, n_chunks, 0, ctx_p);
     }
+    for (i32 i = 0; i < n_slots; ++i)
+        sys_free(scratches[i].block_buf);
+    sys_free(scratches);
     sys_free(offsets);
 
     if (atomic_load_explicit(&ctx_p->had_error, memory_order_acquire) != 0) {
@@ -2443,27 +2468,36 @@ static bool eb_push_attr(ExrOutBuf *b, const char *name, const char *type, const
 }
 
 typedef struct {
-    const CImage *img;
-    i32 w, h, nc, lpb;
-    usize bps;
-    bool write_half;
-    i32 ch_src[4];
-    u8 **chunk_bufs;
-    usize *chunk_lens;
-    bool failed;
+    u8 *raw_blk;
+    u8 *tmp_blk;
+} ExrWriteScratch;
+
+typedef struct {
+    const CImage    *img;
+    i32              w, h, nc, lpb;
+    usize            bps;
+    bool             write_half;
+    i32              ch_src[4];
+    u8             **chunk_bufs;
+    usize           *chunk_lens;
+    ExrWriteScratch *scratches;
+    i32              n_scratches;
+    bool             failed;
 } ExrSimpleWriteCtx;
 
 static void exr_simple_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw) {
-    (void)tid;
     ExrSimpleWriteCtx *ctx = (ExrSimpleWriteCtx *)raw;
     usize max_raw = (usize)ctx->lpb * (usize)ctx->w * (usize)ctx->nc * ctx->bps;
-    u8 *raw_blk = (u8 *)sys_alloc(max_raw);
-    u8 *tmp_blk = (u8 *)sys_alloc(max_raw);
-    if (!raw_blk || !tmp_blk) {
-        sys_free(raw_blk); sys_free(tmp_blk);
+    i32 slot = (tid >= 0 && tid < ctx->n_scratches) ? tid : 0;
+    ExrWriteScratch *sc = &ctx->scratches[slot];
+    if (!sc->raw_blk) sc->raw_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->tmp_blk) sc->tmp_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->raw_blk || !sc->tmp_blk) {
         __atomic_store_n(&ctx->failed, true, __ATOMIC_RELEASE);
         return;
     }
+    u8 *raw_blk = sc->raw_blk;
+    u8 *tmp_blk = sc->tmp_blk;
     const CImage *im = ctx->img;
     i32 iw = ctx->w, ih = ctx->h, inc = ctx->nc;
     for (i32 ci = (i32)begin; ci < (i32)end; ++ci) {
@@ -2540,8 +2574,6 @@ static void exr_simple_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw)
             ctx->chunk_lens[ci] = raw_sz;
         }
     }
-    sys_free(raw_blk);
-    sys_free(tmp_blk);
 }
 
 bool c_exr_write(const char *path, const CImage *img, bool write_half) {
@@ -2660,8 +2692,12 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
 
     u8 **chunk_bufs = (u8 **)sys_alloc_zero((usize)n_chunks * sizeof(u8 *));
     usize *chunk_lens = (usize *)sys_alloc_zero((usize)n_chunks * sizeof(usize));
-    if (!chunk_bufs || !chunk_lens) {
-        sys_free(chunk_bufs); sys_free(chunk_lens); sys_free(ob.data);
+    bool use_par = (sys_parallel_nthreads() > 1 && n_chunks > 1);
+    i32 n_slots = use_par ? sys_parallel_nthreads() : 1;
+    if (n_slots < 1) n_slots = 1;
+    ExrWriteScratch *scratches = (ExrWriteScratch *)sys_alloc_zero((usize)n_slots * sizeof(ExrWriteScratch));
+    if (!chunk_bufs || !chunk_lens || !scratches) {
+        sys_free(chunk_bufs); sys_free(chunk_lens); sys_free(scratches); sys_free(ob.data);
         return false;
     }
 
@@ -2672,11 +2708,19 @@ bool c_exr_write_chromaticities(const char *path, const CImage *img, bool write_
     for (i32 i = 0; i < 4; ++i) wctx.ch_src[i] = ch_src[i];
     wctx.chunk_bufs = chunk_bufs;
     wctx.chunk_lens = chunk_lens;
+    wctx.scratches = scratches;
+    wctx.n_scratches = n_slots;
 
-    if (n_chunks > 1)
+    if (use_par)
         sys_parallel_for(0, n_chunks, 1, exr_simple_write_chunk_range, &wctx);
     else
         exr_simple_write_chunk_range(0, n_chunks, 0, &wctx);
+
+    for (i32 i = 0; i < n_slots; ++i) {
+        sys_free(scratches[i].raw_blk);
+        sys_free(scratches[i].tmp_blk);
+    }
+    sys_free(scratches);
 
     bool ok = !wctx.failed;
     if (ok) {
@@ -2892,11 +2936,30 @@ bool cpp_exr_read_full(const char *path, CppExrImage *out, char *err_buf, usize 
         return false;
     }
 
-    if (sys_parallel_nthreads() > 1 && n_chunks >= 8)
+    bool use_par = (sys_parallel_nthreads() > 1 && n_chunks >= 8);
+    i32 n_slots = use_par ? sys_parallel_nthreads() : 1;
+    if (n_slots < 1) n_slots = 1;
+    ExrDecodeScratch *scratches = (ExrDecodeScratch *)sys_alloc_zero((usize)n_slots * sizeof(ExrDecodeScratch));
+    if (!scratches) {
+        for (i32 c = 0; c < hdr->n_channels; ++c) {
+            sys_free(ctx->ch_planes[c]);
+            sys_free(ctx->ch_planes_half[c]);
+        }
+        sys_free(offsets); exr_free_header_extras(hdr); sys_free(hdr); sys_free(ctx); sys_free(data);
+        exr_set_err(err_buf, err_cap, "out of memory");
+        return false;
+    }
+    ctx->scratches = scratches;
+    ctx->n_scratches = n_slots;
+
+    if (use_par)
         sys_parallel_for(0, n_chunks, 1, exr_decode_chunk_range, ctx);
     else
         exr_decode_chunk_range(0, n_chunks, 0, ctx);
 
+    for (i32 i = 0; i < n_slots; ++i)
+        sys_free(scratches[i].block_buf);
+    sys_free(scratches);
     sys_free(offsets);
     sys_free(data);
 
@@ -3059,20 +3122,24 @@ typedef struct {
     usize bps;
     u8 **chunk_bufs;
     usize *chunk_lens;
+    ExrWriteScratch *scratches;
+    i32 n_scratches;
     bool failed;
 } ExrFullWriteCtx;
 
 static void exr_full_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw) {
-    (void)tid;
     ExrFullWriteCtx *ctx = (ExrFullWriteCtx *)raw;
     usize max_raw = (usize)ctx->lpb * (usize)ctx->w * (usize)ctx->nc * ctx->bps;
-    u8 *raw_blk = (u8 *)sys_alloc(max_raw);
-    u8 *tmp_blk = (u8 *)sys_alloc(max_raw);
-    if (!raw_blk || !tmp_blk) {
-        sys_free(raw_blk); sys_free(tmp_blk);
+    i32 slot = (tid >= 0 && tid < ctx->n_scratches) ? tid : 0;
+    ExrWriteScratch *sc = &ctx->scratches[slot];
+    if (!sc->raw_blk) sc->raw_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->tmp_blk) sc->tmp_blk = (u8 *)sys_alloc(max_raw);
+    if (!sc->raw_blk || !sc->tmp_blk) {
         __atomic_store_n(&ctx->failed, true, __ATOMIC_RELEASE);
         return;
     }
+    u8 *raw_blk = sc->raw_blk;
+    u8 *tmp_blk = sc->tmp_blk;
     const CppExrWriteSpec *sp = ctx->spec;
     i32 iw = ctx->w, ih = ctx->h, inc = ctx->nc;
     for (i32 ci = (i32)begin; ci < (i32)end; ++ci) {
@@ -3123,8 +3190,6 @@ static void exr_full_write_chunk_range(i64 begin, i64 end, i32 tid, void *raw) {
             ctx->chunk_lens[ci] = raw_sz;
         }
     }
-    sys_free(raw_blk);
-    sys_free(tmp_blk);
 }
 
 bool cpp_exr_write_full(const char *path, const CppExrWriteSpec *spec, char *err_buf, usize err_cap) {
@@ -3238,8 +3303,12 @@ bool cpp_exr_write_full(const char *path, const CppExrWriteSpec *spec, char *err
 
     u8 **chunk_bufs = (u8 **)sys_alloc_zero((usize)n_chunks * sizeof(u8 *));
     usize *chunk_lens = (usize *)sys_alloc_zero((usize)n_chunks * sizeof(usize));
-    if (!chunk_bufs || !chunk_lens) {
-        sys_free(chunk_bufs); sys_free(chunk_lens); sys_free(order); sys_free(ob.data);
+    bool use_par = (sys_parallel_nthreads() > 1 && n_chunks > 1);
+    i32 n_slots = use_par ? sys_parallel_nthreads() : 1;
+    if (n_slots < 1) n_slots = 1;
+    ExrWriteScratch *scratches = (ExrWriteScratch *)sys_alloc_zero((usize)n_slots * sizeof(ExrWriteScratch));
+    if (!chunk_bufs || !chunk_lens || !scratches) {
+        sys_free(chunk_bufs); sys_free(chunk_lens); sys_free(scratches); sys_free(order); sys_free(ob.data);
         exr_set_err(err_buf, err_cap, "out of memory");
         return false;
     }
@@ -3251,11 +3320,19 @@ bool cpp_exr_write_full(const char *path, const CppExrWriteSpec *spec, char *err
     wctx.bps = bps;
     wctx.chunk_bufs = chunk_bufs;
     wctx.chunk_lens = chunk_lens;
+    wctx.scratches = scratches;
+    wctx.n_scratches = n_slots;
 
-    if (n_chunks > 1)
+    if (use_par)
         sys_parallel_for(0, n_chunks, 1, exr_full_write_chunk_range, &wctx);
     else
         exr_full_write_chunk_range(0, n_chunks, 0, &wctx);
+
+    for (i32 i = 0; i < n_slots; ++i) {
+        sys_free(scratches[i].raw_blk);
+        sys_free(scratches[i].tmp_blk);
+    }
+    sys_free(scratches);
 
     bool ok = !wctx.failed;
     if (ok) {

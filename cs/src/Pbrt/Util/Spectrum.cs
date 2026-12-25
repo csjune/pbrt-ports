@@ -1133,26 +1133,44 @@ public sealed class BlackbodySpectrum : Spectrum
 
     public override Float Evaluate(Float lambda) => Blackbody(lambda, T) * normalizationFactor;
 
-    public override SampledSpectrum Sample(in SampledWavelengths lambda) => Sample(T, normalizationFactor, lambda);
+    public override SampledSpectrum Sample(in SampledWavelengths lambda)
+    {
+#if PBRT_FLOAT_AS_DOUBLE
+        return SampleWithNorm(T, normalizationFactor, lambda);
+#else
+        return SampleFastFp32(T, lambda);
+#endif
+    }
 
     public static SampledSpectrum Sample(Float T, in SampledWavelengths lambda)
     {
-        Float lambdaMax = 2.8977721e-3f / T;
-        Float norm = 1 / Blackbody(lambdaMax * 1e9f, T);
-        return Sample(T, norm, lambda);
+#if PBRT_FLOAT_AS_DOUBLE
+        if (T <= 0)
+            return new SampledSpectrum(0f);
+        Float lambdaMax = 2.8977721e-3 / T;
+        Float norm = 1.0 / Blackbody(lambdaMax * 1e9, T);
+        return SampleWithNorm(T, norm, lambda);
+#else
+        return SampleFastFp32(T, lambda);
+#endif
     }
 
-    private static SampledSpectrum Sample(Float T, Float normalizationFactor, in SampledWavelengths lambda)
+#if PBRT_FLOAT_AS_DOUBLE
+    private static SampledSpectrum SampleWithNorm(Float T, Float normalizationFactor, in SampledWavelengths lambda)
     {
         if (T <= 0)
             return new SampledSpectrum(0f);
-#if PBRT_FLOAT_AS_DOUBLE
         return new SampledSpectrum(Vector256.Create(
             Blackbody(lambda[0], T) * normalizationFactor,
             Blackbody(lambda[1], T) * normalizationFactor,
             Blackbody(lambda[2], T) * normalizationFactor,
             Blackbody(lambda[3], T) * normalizationFactor));
+    }
 #else
+    private static SampledSpectrum SampleFastFp32(Float T, in SampledWavelengths lambda)
+    {
+        if (T <= 0)
+            return new SampledSpectrum(0f);
         // Normalized Planck formula in nanometers:
         // Le(lam)/Le(lamMax) = (lamMax_nm / lam)^5 * (exp(4.96511423) - 1) / (exp(hc/(kb*T*lam*1e-9)) - 1)
         float lamMaxNm = 2.8977721e6f / T;
@@ -1163,12 +1181,13 @@ public sealed class BlackbodySpectrum : Spectrum
         Vector128<float> r5 = (r2 * r2) * ratio;
         Vector128<float> expArg = Vector128.Create(hcOverKbTNm) / lv;
         Vector128<float> denom = SimdFastExp4(expArg) - Vector128.Create(1f);
-        Vector128<float> le = (r5 * Vector128.Create(142.324864405f)) / denom;
+        // SimdFastExp4(1.43877695998e7f / 2.8977721e6f) - 1f so peak matches Blackbody(lamMax, T) == 1f
+        Vector128<float> le = (r5 * Vector128.Create(142.33909606933594f)) / denom;
         Vector128<float> infDenom = Vector128.Equals(denom, Vector128.Create(float.PositiveInfinity));
         le = Vector128.ConditionalSelect(infDenom, Vector128<float>.Zero, le);
         return new SampledSpectrum(le);
-#endif
     }
+#endif
 
     public override Float MaxValue() => 1f;
 

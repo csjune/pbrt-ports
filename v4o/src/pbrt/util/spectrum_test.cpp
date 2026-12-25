@@ -116,9 +116,13 @@ TEST(Spectrum, MaxValue) {
     for (int j = 0; j < 20; ++j) {
         SampledWavelengths wl = SampledWavelengths::SampleUniform((j + 0.5f) / 20.f);
         SampledSpectrum s = bb.Sample(wl);
-        for (int k = 0; k < NSpectrumSamples; ++k)
+        SampledSpectrum sStatic = BlackbodySpectrum::Sample(Float(5000), wl);
+        for (int k = 0; k < NSpectrumSamples; ++k) {
             EXPECT_NEAR(s[k], bb(wl[k]), 2e-6f);
+            EXPECT_EQ(sStatic[k], s[k]);
+        }
     }
+    EXPECT_EQ(BlackbodySpectrum::Sample(Float(0), peakWl)[0], 0.f);
 #endif
 
     RNG rng;

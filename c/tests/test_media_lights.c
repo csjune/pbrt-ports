@@ -85,8 +85,8 @@ static void test_fog_spectra(void) {
     const RGBColorSpace *cs = pbrt_colorspace_get(PBRT_CS_SRGB);
     const Vec3f rgb[] = {{PBRT_F(.15), PBRT_F(.10), PBRT_F(.05)}, {PBRT_F(.10), PBRT_F(.15), PBRT_F(.20)}};
     const Float expected[][4] = {
-        {PBRT_F(0.0278721489), PBRT_F(0.03983360529), PBRT_F(0.1331357062), PBRT_F(0.1658869684)},
-        {PBRT_F(0.2294083089), PBRT_F(0.2127260417), PBRT_F(0.1170311347), PBRT_F(0.0735007301)},
+        {PBRT_F(0.0278721489), PBRT_F(0.03983360529), PBRT_F(0.1331357062), PBRT_F(0.1658870727)},
+        {PBRT_F(0.2294083089), PBRT_F(0.2127260417), PBRT_F(0.1170311496), PBRT_F(0.073500745)},
     };
     SampledWavelengths sw = {.lambda = {365, 410, 608, 710}};
     for (int j = 0; j < 2; ++j) {

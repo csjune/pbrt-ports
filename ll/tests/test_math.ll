@@ -846,9 +846,9 @@ entry:
   call void @pbrt_colorspace_init_builtins()
   %cs = call ptr @pbrt_colorspace_srgb()
   call void @check_fog_spec(ptr %cs, %struct.Vec3f { float 0x3FC3333340000000, float 0x3FB99999A0000000, float 0x3FA99999A0000000 },
-                            <4 x float> <float 0x3F9C8A8440000000, float 0x3FA4651200000000, float 0x3FC10A9740000000, float 0x3FC53BC8C0000000>)
+                            <4 x float> <float 0x3F9C8A8440000000, float 0x3FA4651200000000, float 0x3FC10A9740000000, float 0x3FC53BC9A0000000>)
   call void @check_fog_spec(ptr %cs, %struct.Vec3f { float 0x3FB99999A0000000, float 0x3FC3333340000000, float 0x3FC99999A0000000 },
-                            <4 x float> <float 0x3FCD5D4060000000, float 0x3FCB3A9B60000000, float 0x3FBDF5C0A0000000, float 0x3FB2D0F1A0000000>)
+                            <4 x float> <float 0x3FCD5D4060000000, float 0x3FCB3A9B60000000, float 0x3FBDF5C0E0000000, float 0x3FB2D0F1E0000000>)
   call void @lml_test_end()
   ret void
 }
@@ -880,16 +880,16 @@ entry:
   %table = load ptr, ptr %bin, align 8
   ; RGB [0.6, 0.65, 0.7]
   call void @check_rgb_coeffs(ptr %table, %struct.Vec3f { float 0x3FE3333340000000, float 0x3FE4CCCCC0000000, float 0x3FE6666660000000 },
-                              float 0x3E9B4BC660000000, float 0xBF5A275F40000000, float 0x3FF0FD0600000000)
+                              float 0x3E9B4BC600000000, float 0xBF5A275F20000000, float 0x3FF0FD0600000000)
   ; RGB [0.8, 0.2, 0.1]
   call void @check_rgb_coeffs(ptr %table, %struct.Vec3f { float 0x3FE99999A0000000, float 0x3FC99999A0000000, float 0x3FB99999A0000000 },
                               float 0x3F12599080000000, float 0xBFB09E5300000000, float 0x402BB74CA0000000)
   ; RGB [0.2, 0.65, 0.65]
   call void @check_rgb_coeffs(ptr %table, %struct.Vec3f { float 0x3FC99999A0000000, float 0x3FE4CCCCC0000000, float 0x3FE4CCCCC0000000 },
-                              float 0xBF103F6980000000, float 0x3FAF7D9CA0000000, float 0xC02DA47040000000)
+                              float 0xBF103F6980000000, float 0x3FAF7D9CC0000000, float 0xC02DA47040000000)
   ; RGB [0.93, 0.51, 0.47]
   call void @check_rgb_coeffs(ptr %table, %struct.Vec3f { float 0x3FEDC28F60000000, float 0x3FE051EB80000000, float 0x3FDE147AE0000000 },
-                              float 0x3F112AC440000000, float 0xBFB07190E0000000, float 0x402F338720000000)
+                              float 0x3F112AC440000000, float 0xBFB07190E0000000, float 0x402F338700000000)
   call void @lml_test_end()
   ret void
 }

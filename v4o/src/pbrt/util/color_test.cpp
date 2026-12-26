@@ -19,8 +19,8 @@ TEST(RGBColorSpace, FogSpectra) {
     const RGB colors[] = {{.15f, .10f, .05f}, {.10f, .15f, .20f}};
     const int wavelength[] = {365, 410, 608, 710};
     const float expected[][4] = {
-        {0.0278721489f, 0.03983360529f, 0.1331357062f, 0.1658869684f},
-        {0.2294083089f, 0.2127260417f, 0.1170311347f, 0.0735007301f},
+        {0.0278721489f, 0.03983360529f, 0.1331357062f, 0.1658870727f},
+        {0.2294083089f, 0.2127260417f, 0.1170311496f, 0.073500745f},
     };
     for (int j = 0; j < 2; ++j) {
         RGBUnboundedSpectrum spec(*RGBColorSpace::sRGB, colors[j]);
@@ -32,6 +32,22 @@ TEST(RGBColorSpace, FogSpectra) {
     }
 }
 
+// Three recorded glass paths cross the roulette threshold at these wavelengths.
+TEST(RGBColorSpace, FloorReflectance) {
+    SampledWavelengths w = SampledWavelengths::SampleUniform(.5f);
+    w[0] = 443.08682f;
+    w[1] = 469.13367f;
+    w[2] = 464.40857f;
+    w[3] = 500.f;
+    RGBAlbedoSpectrum floor(*RGBColorSpace::sRGB, RGB(.6f, .65f, .7f));
+    SampledSpectrum sampled = floor.Sample(w);
+    for (int i = 0; i < 4; ++i)
+        EXPECT_EQ(sampled[i], floor(w[i]));
+    EXPECT_EQ(sampled[0], .69918745756f);
+    EXPECT_EQ(sampled[1], .68665987253f);
+    EXPECT_EQ(sampled[2], .68894785643f);
+}
+
 TEST(RGBColorSpace, RGBTableInterpolation) {
     // CPU reference: three unequal components, equal G/B maxima, and offsets
     // where multiplying by a precomputed reciprocal changes the lookup.
@@ -41,10 +57,10 @@ TEST(RGBColorSpace, RGBTableInterpolation) {
         EXPECT_EQ(p.C1(), c1);
         EXPECT_EQ(p.C2(), c2);
     };
-    check({.6f, .65f, .7f}, 4.067420321e-7f, -.001596301096f, 1.0617733f);
+    check({.6f, .65f, .7f}, 4.067419468e-7f, -.001596300979f, 1.0617733f);
     check({.8f, .2f, .1f}, 6.999916513e-5f, -.06491583586f, 13.85800648f);
-    check({.2f, .65f, .65f}, -6.198007031e-5f, .06150521711f, -14.8211689f);
-    check({.93f, .51f, .47f}, 6.548712554e-5f, -.06423287839f, 15.6006403f);
+    check({.2f, .65f, .65f}, -6.198007031e-5f, .06150522083f, -14.8211689f);
+    check({.93f, .51f, .47f}, 6.548712554e-5f, -.06423287839f, 15.60063934f);
 }
 #endif
 

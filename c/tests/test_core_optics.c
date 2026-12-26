@@ -640,10 +640,10 @@ static void test_visible_wavelength_pdf(void) {
 static void test_rgb_table_interpolation(void) {
     const RGBColorSpace *space = pbrt_colorspace_get(PBRT_CS_SRGB);
     static const struct { Vec3f rgb; RGBSigmoidPoly expected; } cases[] = {
-        {{PBRT_F(.6), PBRT_F(.65), PBRT_F(.7)}, {PBRT_F(4.067420321e-7), -PBRT_F(.001596301096), PBRT_F(1.0617733)}},
+        {{PBRT_F(.6), PBRT_F(.65), PBRT_F(.7)}, {PBRT_F(4.067419468e-7), -PBRT_F(.001596300979), PBRT_F(1.0617733)}},
         {{PBRT_F(.8), PBRT_F(.2), PBRT_F(.1)}, {PBRT_F(6.999916513e-5), -PBRT_F(.06491583586), PBRT_F(13.85800648)}},
-        {{PBRT_F(.2), PBRT_F(.65), PBRT_F(.65)}, {-PBRT_F(6.198007031e-5), PBRT_F(.06150521711), -PBRT_F(14.8211689)}},
-        {{PBRT_F(.93), PBRT_F(.51), PBRT_F(.47)}, {PBRT_F(6.548712554e-5), -PBRT_F(.06423287839), PBRT_F(15.6006403)}},
+        {{PBRT_F(.2), PBRT_F(.65), PBRT_F(.65)}, {-PBRT_F(6.198007031e-5), PBRT_F(.06150522083), -PBRT_F(14.8211689)}},
+        {{PBRT_F(.93), PBRT_F(.51), PBRT_F(.47)}, {PBRT_F(6.548712554e-5), -PBRT_F(.06423287839), PBRT_F(15.60063934)}},
     };
     for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         RGBSigmoidPoly p = pbrt_rgb2spec_lookup(space, cases[i].rgb);

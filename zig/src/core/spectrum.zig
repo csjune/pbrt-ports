@@ -1027,3 +1027,17 @@ test "ISS-87: blackbodyCached SIMD matches scalar blackbodyNorm" {
     const zero_v = blackbodyCached(0.0, true, &swl, &cache);
     inline for (0..4) |k| try std.testing.expectEqual(@as(Float, 0.0), zero_v[k]);
 }
+
+test "CPU sRGB floor interpolation and sigmoid before roulette" {
+    const rgb = Vec3.init(@as(f32, 0.6), @as(f32, 0.65), @as(f32, 0.7));
+    const poly = rgb2specLookup(getColorSpace(.srgb), rgb);
+    if (Float == f32) {
+        try std.testing.expectEqual(@as(Float, 4.067419468e-7), poly.c0);
+        try std.testing.expectEqual(@as(Float, -0.001596300979), poly.c1);
+    }
+    var swl = sampleVisibleWavelengths(0.5);
+    swl.lambda = .{ 443.08682, 469.13367, 464.40857, 500.0 };
+    const samples = poly.sample(&swl);
+    inline for (0..4) |i| try std.testing.expectEqual(poly.eval(swl.lambda[i]), samples[i]);
+    if (Float == f32) try std.testing.expectEqual(@as(Float, 0.69918745756), samples[0]);
+}

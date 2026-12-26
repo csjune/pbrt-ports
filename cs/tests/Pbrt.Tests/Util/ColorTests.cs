@@ -12,8 +12,8 @@ public class RGBColorSpaceTests
     // CPU fog_point: compare the dense table created at medium construction
     // to the scalar spectrum, including the sensitive sigmoid bins 365 and 608.
     [Theory]
-    [InlineData(.15f, .10f, .05f, 0.0278721489f, 0.03983360529f, 0.1331357062f, 0.1658869684f)]
-    [InlineData(.10f, .15f, .20f, 0.2294083089f, 0.2127260417f, 0.1170311347f, 0.0735007301f)]
+    [InlineData(.15f, .10f, .05f, 0.0278721489f, 0.03983360529f, 0.1331357062f, 0.1658870727f)]
+    [InlineData(.10f, .15f, .20f, 0.2294083089f, 0.2127260417f, 0.1170311496f, 0.073500745f)]
     public void FogSpectra(float r, float g, float b, float at365, float at410, float at608, float at710)
     {
         var spec = new RGBUnboundedSpectrum(RGBColorSpace.sRGB, new RGB(r, g, b));
@@ -27,10 +27,10 @@ public class RGBColorSpaceTests
 
     // Same sRGB cells and CPU FP32 coefficients as the native tests.
     [Theory]
-    [InlineData(.6f, .65f, .7f, 4.067420321e-7f, -.001596301096f, 1.0617733f)]
+    [InlineData(.6f, .65f, .7f, 4.067419468e-7f, -.001596300979f, 1.0617733f)]
     [InlineData(.8f, .2f, .1f, 6.999916513e-5f, -.06491583586f, 13.85800648f)]
-    [InlineData(.2f, .65f, .65f, -6.198007031e-5f, .06150521711f, -14.8211689f)]
-    [InlineData(.93f, .51f, .47f, 6.548712554e-5f, -.06423287839f, 15.6006403f)]
+    [InlineData(.2f, .65f, .65f, -6.198007031e-5f, .06150522083f, -14.8211689f)]
+    [InlineData(.93f, .51f, .47f, 6.548712554e-5f, -.06423287839f, 15.60063934f)]
     public void RGBTableInterpolation(float r, float g, float b, float c0, float c1, float c2)
     {
         var p = RGBColorSpace.sRGB.ToRGBCoeffs(new RGB(r, g, b));

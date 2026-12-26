@@ -3756,6 +3756,14 @@ def patch_lights_ll(text: str) -> str:
 
 def patch_film_camera_ll(text: str) -> str:
     s = generic_transform(text)
+    # Perspective uses 1e-2f in both CPU builds. Keep generic double 0.01
+    # for the other paths; only these two operations use the near plane.
+    for op in ("%far_near = fsub", "%fn = fmul"):
+        s = must_replace(
+            s, f"  {op} double 1000.0, 0x3F847AE147AE147B",
+            f"  {op} double 1000.0, 0x3F847AE140000000",
+            f"perspective near plane {op}",
+        )
     # v4 FilterSampler computes (i + 0.5f) / resolution in float,
     # promoting the ratio only for the bounds interpolation.
     for axis, size, dim in (("x", "w", "nx"), ("y", "h", "ny")):

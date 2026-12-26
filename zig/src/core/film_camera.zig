@@ -2794,7 +2794,7 @@ pub const Camera = struct {
         focal_distance: Float,
     ) Camera {
         var cam = initBase(.perspective, render_from_camera, film, shutter_open, shutter_close, medium_id);
-        cam.initProjective(Transform.perspective(fov_deg, 1e-2, 1000.0), screen_window, lens_radius, focal_distance);
+        cam.initProjective(Transform.perspective(fov_deg, @as(f32, 1e-2), 1000.0), screen_window, lens_radius, focal_distance);
 
         const p0 = cam.camera_from_raster.applyPoint(Vec3.zero());
         cam.dx_camera = cam.camera_from_raster.applyPoint(Vec3.init(1.0, 0.0, 0.0)).sub(p0);

@@ -2197,7 +2197,7 @@ bool pbrt_camera_init_perspective(PbrtCamera *cam,
     if (!cam || !film) return false;
     camera_init_base(cam, PBRT_CAM_PERSPECTIVE, render_from_camera, film,
                      shutter_open, shutter_close, medium_id);
-    camera_init_projective(cam, xf_perspective(fov_deg, PBRT_F(1e-2), PBRT_F(1000.0)),
+    camera_init_projective(cam, xf_perspective(fov_deg, (Float)1e-2f, PBRT_F(1000.0)),
                            screen_window, lens_radius, focal_distance);
 
     Vec3f p0 = xf_point(&cam->camera_from_raster, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));

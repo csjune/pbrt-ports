@@ -590,7 +590,7 @@ static void test_samplers(void) {
 static void test_visible_reference_pairs(void) {
     static const struct { i32 index; Float wavelength, pdf; } cases[] = {
         {8, PBRT_F(360.029144287), PBRT_F(0.00104719877709)},
-        {143, PBRT_F(360.519439697), PBRT_F(0.00105354981497)},
+        {143, PBRT_F(360.5194091796875), PBRT_F(0.0010535494657233357)},
         {508, PBRT_F(361.830383301), PBRT_F(0.00107068533543)},
         {75119, PBRT_F(489.881164551), PBRT_F(0.00350232399069)},
         {145733, PBRT_F(560.279052734), PBRT_F(0.00384014262818)},
@@ -615,8 +615,8 @@ static void test_visible_wavelength_pdf(void) {
         SampledWavelengths swl = pbrt_swl_sample_visible(values[i]);
         for (i32 j = 0; j < 4; ++j) {
             Float lambda = swl.lambda[j];
-            Float ch = cf_cosh(PBRT_F(0.0072) * (lambda - PBRT_F(538.0)));
-            Float pdf = (lambda < PBRT_F(360.0) || lambda > PBRT_F(830.0)) ? PBRT_F(0.0) : PBRT_F(0.0039398042) / (ch * ch);
+            Float ch = cf_cosh(0.0072f * (lambda - PBRT_F(538.0)));
+            Float pdf = (lambda < PBRT_F(360.0) || lambda > PBRT_F(830.0)) ? PBRT_F(0.0) : 0.0039398042f / (ch * ch);
 #ifdef PBRT_FLOAT_AS_DOUBLE
             EXPECT_TRUE(swl.pdf[j] == pdf);
 #else
@@ -628,11 +628,13 @@ static void test_visible_wavelength_pdf(void) {
     /* The PowerLightSampler endpoint is up == 1 and is not wrapped to 0. */
     SampledWavelengths power = pbrt_swl_sample_visible(PBRT_F(0.5));
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(power.lambda[2] == PBRT_F(830.00006103515625));
+    EXPECT_TRUE(power.lambda[2] == 830.0f);
+    EXPECT_TRUE(power.pdf[2] == 0x1.ded308p-13f);
 #else
-    EXPECT_TRUE(power.lambda[2] > 830.0);
+    EXPECT_TRUE(cf_fabs(power.lambda[2] - 830.00003924720409) < 1e-12);
+    EXPECT_TRUE(power.pdf[2] == 0.0);
+    EXPECT_TRUE(pbrt_swl_sample_visible(0.0).lambda[0] < 360.0);
 #endif
-    EXPECT_TRUE(power.pdf[2] == PBRT_F(0.0));
 }
 
 /* The CPU reference and all four generators agree on the neighboring cells.

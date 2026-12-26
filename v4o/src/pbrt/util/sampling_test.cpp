@@ -1504,10 +1504,18 @@ TEST(Sampling, HGExtremes) {
 }
 
 TEST(Sampling, SampleVisibleWavelengthsUpperBound) {
-    Float lam = SampleVisibleWavelengths(Float(1));
-    EXPECT_GT(lam, Lambda_max);
-    EXPECT_EQ(VisibleWavelengthsPDF(lam), Float(0));
+    // PowerLightSampler samples u + 2/4 == 1. The CPU inverse retains
+    // the f-suffixed constants even in double mode; don't clamp either end.
     SampledWavelengths swl = SampledWavelengths::SampleVisible(Float(0.5));
-    EXPECT_GT(swl[2], Lambda_max);
+    EXPECT_EQ(swl[2], SampleVisibleWavelengths(Float(1)));
+    EXPECT_EQ(swl.PDF()[2], VisibleWavelengthsPDF(swl[2]));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_NEAR(swl[2], 830.00003924720409, 1e-12);
     EXPECT_EQ(swl.PDF()[2], Float(0));
+    EXPECT_LT(SampleVisibleWavelengths(Float(0)), Lambda_min);
+#else
+    EXPECT_EQ(swl[2], Float(830));
+    EXPECT_GT(swl.PDF()[2], Float(0));
+    EXPECT_EQ(SampleVisibleWavelengths(143.f / 262144), 360.5194091796875f);
+#endif
 }

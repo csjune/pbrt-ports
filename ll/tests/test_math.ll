@@ -1856,7 +1856,7 @@ define internal void @t_visible_pairs() nounwind {
 entry:
   call void @lml_test_begin(ptr @n_vis_pairs)
   call void @check_visible_pair(i32 8, float 0x4076807760000000, float 0x3F51284520000000)
-  call void @check_visible_pair(i32 143, float 0x4076884FA0000000, float 0x3F5142E880000000)
+  call void @check_visible_pair(i32 143, float 0x4076884F80000000, float 0x3F5142E820000000)
   call void @check_visible_pair(i32 508, float 0x40769D4940000000, float 0x3F518AC7A0000000)
   call void @check_visible_pair(i32 75119, float 0x407E9E1940000000, float 0x3F6CB0E7E0000000)
   call void @check_visible_pair(i32 145733, float 0x4081823B80000000, float 0x3F6F755CE0000000)
@@ -1878,8 +1878,8 @@ entry:
   %start = call float @pbrt_sample_visible_wavelength(float 0.0)
   %end = call float @pbrt_sample_visible_wavelength(float 1.0)
   %first = fcmp oeq float %start, 360.0
-  ; Native v4's FP32 atanh + FMA gives nextafter(830, +inf) and a zero PDF.
-  %last = fcmp oeq float %end, 830.00006103515625
+  ; Pinned CPU separates both multiply/subtract pairs. FP32 includes 830.
+  %last = fcmp oeq float %end, 830.0
   %ends = and i1 %first, %last
   %valid = zext i1 %ends to i32
   call void @lml_test_assert_true(i32 %valid, ptr @m_ok)
@@ -1911,9 +1911,7 @@ lane:
   %density = call float @pbrt_visible_wavelength_pdf(float %lam)
   %eq = fcmp oeq float %lam, %ref
   %eqp = fcmp oeq float %pdf, %density
-  %zero = fcmp oeq float %pdf, 0.0
-  %tag = icmp eq i32 %k, 4
-  %support = icmp eq i1 %tag, %zero
+  %support = fcmp ogt float %pdf, 0.0
   %pair = and i1 %eq, %eqp
   %ok = and i1 %pair, %support
   %success = zext i1 %ok to i32

@@ -89,11 +89,16 @@ test "vecmath, transform, and compensated ops" {
 
 test "spectrum visible wavelengths, RGB2Spec LUT, and PixelSensor" {
     const t = std.testing;
-    // ISS-08 boundary: SampleVisibleWavelengths(1.0f) in FP32 must land > 830nm with PDF = 0
-    const swl1 = spectrum.sampleVisibleWavelengths(1.0);
+    // In PowerLightSampler the third lane is exactly at u == 1.
+    const power = spectrum.sampleVisibleWavelengths(0.5);
     if (!types.float_as_double) {
-        try t.expect(swl1.lambda[0] > 830.0);
-        try t.expectEqual(@as(types.Float, 0.0), swl1.pdf[0]);
+        try t.expectEqual(@as(types.Float, 830.0), power.lambda[2]);
+        try t.expectEqual(@as(types.Float, 0x1.ded308p-13), power.pdf[2]);
+        try t.expectEqual(@as(types.Float, 360.5194091796875), spectrum.sampleVisibleWavelengths(143.0 / 262144.0).lambda[0]);
+    } else {
+        try t.expect(@abs(power.lambda[2] - 830.00003924720409) < 1e-12);
+        try t.expectEqual(@as(types.Float, 0), power.pdf[2]);
+        try t.expect(spectrum.sampleVisibleWavelengths(0).lambda[0] < 360.0);
     }
 
     const srgb = spectrum.getColorSpace(.srgb);

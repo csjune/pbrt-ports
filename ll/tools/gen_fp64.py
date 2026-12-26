@@ -740,22 +740,24 @@ def patch_test_math_ll(text: str) -> str:
         "  %ordered = fcmp oeq double %mean, 4194304.75",
         "test_math.ll spec_avg FP64",
     )
+    # The pinned CPU inverse in double mode keeps the binary32 coefficients.
+    # Both endpoints now lie outside the PDF support, unlike the FP32 build.
     s = must_replace(
         s,
         "  %first = fcmp oeq double %start, 360.0",
-        "  %first_d_ = fsub double %start, 360.0\n  %first_a_ = call double @llvm.fabs.f64(double %first_d_)\n  %first = fcmp ole double %first_a_, 1.0e-3",
+        "  %first = fcmp olt double %start, 360.0",
         "test_math.ll visible start",
     )
     s = must_replace(
         s,
-        "  %last = fcmp oeq double %end, 830.00006103515625",
-        "  %last_d = fsub double %end, 830.0\n  %last_a = call double @llvm.fabs.f64(double %last_d)\n  %last = fcmp ole double %last_a, 1.0e-3",
+        "  %last = fcmp oeq double %end, 830.0",
+        "  %last_d = fsub double %end, 0x4089F0001493ABAA\n  %last_a = call double @llvm.fabs.f64(double %last_d)\n  %last = fcmp ole double %last_a, 1.0e-12",
         "test_math.ll visible endpoint FP64",
     )
     s = must_replace(
         s,
-        "  %support = icmp eq i1 %tag, %zero",
-        "  %pos_p = fcmp ogt double %pdf, 0.0\n  %nonneg_p = fcmp oge double %pdf, 0.0\n  %support = select i1 %tag, i1 %nonneg_p, i1 %pos_p",
+        "  %support = fcmp ogt double %pdf, 0.0",
+        "  %endpoint = icmp eq i32 %k, 4\n  %origin = icmp eq i32 %k, 0\n  %outside = or i1 %origin, %endpoint\n  %zero = fcmp oeq double %pdf, 0.0\n  %support = icmp eq i1 %outside, %zero",
         "test_math.ll visible endpoint support strict",
     )
     s = must_replace(

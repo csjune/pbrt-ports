@@ -141,18 +141,22 @@ public class SpectrumTests
         }
     }
 
-#if !PBRT_FLOAT_AS_DOUBLE
     [Fact]
     public void PowerWavelengthEndpoint()
     {
-        // The third PowerLightSampler lane samples up == 1, not 0. In the
-        // fused Float reference it rounds one ulp beyond the visible interval.
+        // The third PowerLightSampler lane samples up == 1, not 0.
         var swl = SampledWavelengths.SampleVisible(0.5f);
-        Assert.Equal(MathF.BitIncrement(830f), swl[2]);
-        Assert.Equal(0f, swl.PDF()[2]);
-        Assert.True(VisibleWavelengthsPDF(830f) > 0);
-    }
+#if PBRT_FLOAT_AS_DOUBLE
+        Assert.InRange(FMath.Abs(swl[2] - 830.00003924720409), 0, 1e-12);
+        Assert.Equal(0d, swl.PDF()[2]);
+        Assert.True(SampleVisibleWavelengths(0) < 360);
+#else
+        Assert.Equal(830f, swl[2]);
+        Assert.True(swl.PDF()[2] > 0);
+        Assert.Equal(360.5194091796875f, SampleVisibleWavelengths(143f / 262144));
 #endif
+        Assert.Equal(VisibleWavelengthsPDF(swl[2]), swl.PDF()[2]);
+    }
 
     [Fact]
     public void AverageAccumulatesInWavelengthOrder()

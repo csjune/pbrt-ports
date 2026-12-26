@@ -458,6 +458,29 @@ static void test_nanovdb_explosion_fire(void) {
     EXPECT_TRUE(pbrt_medium_is_emissive(&m));
 
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
+    /* Check the union-domain majorant against a direct voxel search, not a
+     * resampled density-domain maximum. fire.nvdb has axis-aligned maps. */
+    i32 wrong = 0;
+    for (i32 y = 0; y < 64; ++y) {
+        Float step = PBRT_F(1.0) / 64;
+        Vec3f p0 = bounds3f_lerp(m.bounds, vec3(32 * step, y * step, 32 * step));
+        Vec3f p1 = bounds3f_lerp(m.bounds, vec3(33 * step, (y+1) * step, 33 * step));
+        f32 w0[3] = {(f32)p0.x, (f32)p0.y, (f32)p0.z};
+        f32 w1[3] = {(f32)p1.x, (f32)p1.y, (f32)p1.z};
+        f32 lo[3], hi[3];
+        c_nanovdb_world_to_index(m.nvdb_density, w0, lo);
+        c_nanovdb_world_to_index(m.nvdb_density, w1, hi);
+        f32 ref = 0;
+        for (i32 k = (i32)c_floor(lo[2])-1; k <= (i32)c_ceil(hi[2])+1; ++k)
+            for (i32 j = (i32)c_floor(lo[1])-1; j <= (i32)c_ceil(hi[1])+1; ++j)
+                for (i32 i = (i32)c_floor(lo[0])-1; i <= (i32)c_ceil(hi[0])+1; ++i) {
+                    f32 d = c_nanovdb_get_voxel(m.nvdb_density, i, j, k);
+                    if (d > ref) ref = d;
+                }
+        if (pbrt_majorant_grid_lookup(&m.majorant_grid, 32, y, 32) != ref) ++wrong;
+    }
+    EXPECT_EQ_I64(wrong, 0);
+
     /* Probe volume to find both hot emissive points and cold non-emissive points */
     i32 n_hot = 0, n_cold = 0;
     Float max_le = PBRT_F(0.0);

@@ -3867,6 +3867,9 @@ test "NanoVdbMedium transformed, chromatic fallback & expanded union bounds + Un
     defer med_u.deinit(alloc);
     try t.expectApproxEqAbs(@as(Float, -2.0), med_u.nanovdb.bounds.pmin.x, 1e-5);
     try t.expectApproxEqAbs(@as(Float, 9.0), med_u.nanovdb.bounds.pmax.x, 1e-5);
+    // Cell 8 spans [-0.625, -0.453125]. Its trilinear footprint still
+    // reaches voxel 0. Remapping a precomputed density grid loses this cell.
+    try t.expectEqual(@as(Float, 0.5), med_u.nanovdb.majorant_grid.lookup(8, 32, 32));
     // Center macro-cell must conservatively bound density = 0.5
     try t.expect(med_u.nanovdb.majorant_grid.lookup(32, 32, 32) >= 0.5 - 1e-5);
 

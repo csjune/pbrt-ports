@@ -4054,6 +4054,14 @@ test "Perspective, Orthographic, and Spherical cameras: rays, differentials, We/
         try t.expectEqual(r.d.x, d.ray.d.x);
         try t.expectEqual(r.d.y, d.ray.d.y);
         try t.expectEqual(r.d.z, d.ray.d.z);
+        if (types.float_as_double) {
+            // The CPU reference promotes the near-plane literal 1e-2f.
+            var corner = s;
+            corner.p_film = Vec2.init(0, 0);
+            var ray: Ray = .{};
+            try t.expectEqual(@as(Float, 1), cam.generateRay(corner, &w, &ray));
+            try t.expectEqual(@as(Float, 0x1.b9c9b9c4ff281p-1), ray.d.z);
+        }
         if (!types.float_as_double) {
             try t.expectEqual(@as(Float, -0.32051512599), r.d.x);
             try t.expectEqual(@as(Float, -0.0516093820333), r.d.y);

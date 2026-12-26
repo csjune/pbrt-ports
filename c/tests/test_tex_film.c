@@ -930,6 +930,12 @@ static void test_perspective_oblique_raster(void) {
     EXPECT_TRUE(d.ray.d.x == r.d.x && d.ray.d.y == r.d.y && d.ray.d.z == r.d.z);
     EXPECT_TRUE(d.rx_d.x == -PBRT_F(0.28542304039) && d.ry_d.y == -PBRT_F(0.0897805989));
 #else
+    /* v4 uses the promoted near-plane literal 1e-2f even in double mode. */
+    PbrtCameraSample corner = s;
+    corner.p_film = vec2(0, 0);
+    Ray corner_ray;
+    EXPECT_TRUE(pbrt_camera_generate_ray(&cam, corner, &w, &corner_ray) == 1);
+    EXPECT_TRUE(corner_ray.d.z == 0x1.b9c9b9c4ff281p-1);
     EXPECT_NEAR_F32(r.d.x, -0.32051512599, 1e-6);
     EXPECT_NEAR_F32(r.d.y, -0.0516093820333, 1e-6);
     EXPECT_NEAR_F32(r.d.z, 0.945836365223, 1e-6);

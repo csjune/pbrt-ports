@@ -1360,6 +1360,18 @@ entry_unused:""",
   %ry_ok = call i1 @__c_near(double %ry_z, double 0x3FEFD05AC0000000, double 1.0e-6)""",
         "test_core.ll perspective_raster rx/ry",
     )
+    # At 36 degrees, promoting v4's 1e-2f rather than rounding 0.01 to double
+    # changes the last bit of the normalized (0, 0) corner ray.
+    anchor = "  %rd = extractvalue %struct.Ray %oblique, 1"
+    s = must_replace(
+        s, anchor,
+        anchor + """
+  %corner = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f zeroinitializer, %struct.Vec2f zeroinitializer, double 0.5)
+  %corner_z = extractvalue %struct.Ray %corner, 1, 2
+  %corner_ok = fcmp oeq double %corner_z, 0x3FEB9C9B9C4FF281
+  call void @c_check(i1 %corner_ok)""",
+        "test_core.ll perspective_raster promoted near plane",
+    )
     s = must_replace(
         s,
         "  %layout = icmp eq i64 %bytes, 624",

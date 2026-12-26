@@ -3229,10 +3229,10 @@ def patch_spherical_triangle_ll(text: str) -> str:
     skip = False
     for ln in lines:
         if ln.startswith("define internal float @chord_asin("):
-            out.append("declare double @lml_asin(double) nounwind memory(none)")
+            out.append("declare double @lml_sampling_asin_f64(double) nounwind memory(none)")
             out.append("define internal double @chord_asin(double %x) nounwind memory(none) {")
             out.append("entry:")
-            out.append("  %r = call double @lml_asin(double %x)")
+            out.append("  %r = call double @lml_sampling_asin_f64(double %x)")
             out.append("  ret double %r")
             out.append("}")
             skip = True

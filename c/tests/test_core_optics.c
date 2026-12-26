@@ -816,15 +816,15 @@ static void test_ggx_rounded_pole(void) {
 static void test_glass_transmission_probability(void) {
 #ifndef PBRT_FLOAT_AS_DOUBLE
     /* v4 CPU Path, both interfaces. One ULP in T can move beta across 1. */
-    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(PBRT_F(0.546302021), PBRT_F(1.33)) == PBRT_F(0.951940417));
-    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(-PBRT_F(0.715714335), PBRT_F(1.33)) == PBRT_F(0.886278868));
-    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(PBRT_F(0.401260883), PBRT_F(1.33)) == PBRT_F(0.903437674));
-    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(-PBRT_F(0.693808079), PBRT_F(1.33)) == PBRT_F(0.820248902));
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(PBRT_F(0.546302021), PBRT_F(1.33)) == PBRT_F(0.9519403577));
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(-PBRT_F(0.715714335), PBRT_F(1.33)) == PBRT_F(0.8862789273));
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(PBRT_F(0.401260883), PBRT_F(1.33)) == PBRT_F(0.9034377337));
+    EXPECT_TRUE(PBRT_F(1.0) - pbrt_fr_dielectric(-PBRT_F(0.693808079), PBRT_F(1.33)) == PBRT_F(0.8202488422));
 #else
-    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(0.546302021, 1.33), 0.951940417, 1e-6);
-    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(-0.715714335, 1.33), 0.886278868, 1e-6);
-    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(0.401260883, 1.33), 0.903437674, 1e-6);
-    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(-0.693808079, 1.33), 0.820248902, 1e-6);
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(0.546302021, 1.33), 0.9519403577, 1e-6);
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(-0.715714335, 1.33), 0.8862789273, 1e-6);
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(0.401260883, 1.33), 0.9034377337, 1e-6);
+    EXPECT_NEAR_F32(1.0 - pbrt_fr_dielectric(-0.693808079, 1.33), 0.8202488422, 1e-6);
 #endif
 }
 
@@ -1452,20 +1452,20 @@ static void test_rough_conductor_bounce(void) {
     static const struct { Vec3f wo; Vec2f u; Vec3f wm; Vec3f wi; } cases[] = {
         { { PBRT_F(0.0748259351), -PBRT_F(0.539746225), PBRT_F(0.838495791) },
           { PBRT_F(0.536929667), PBRT_F(0.768321812) },
-          { PBRT_F(0.0181211028), -PBRT_F(0.0713120326), PBRT_F(0.997289479) },
-          { -PBRT_F(0.0430752486), PBRT_F(0.414797664), PBRT_F(0.908893704) } },
+          { PBRT_F(0.0181211028), -PBRT_F(0.07131203264), PBRT_F(0.997289479) },
+          { -PBRT_F(0.04307525232), PBRT_F(0.414797664), PBRT_F(0.9088936448) } },
         { { PBRT_F(0.154942557), -PBRT_F(0.385954171), PBRT_F(0.909413159) },
           { PBRT_F(0.703384399), PBRT_F(0.435094833) },
-          { -PBRT_F(0.094617486), PBRT_F(0.000814467552), PBRT_F(0.99551332) },
-          { -PBRT_F(0.323429465), PBRT_F(0.387404501), PBRT_F(0.863313854) } },
+          { -PBRT_F(0.094617486), PBRT_F(0.0008144681924), PBRT_F(0.99551332) },
+          { -PBRT_F(0.3234294951), PBRT_F(0.387404501), PBRT_F(0.8633139729) } },
         { { -PBRT_F(0.169227242), -PBRT_F(0.979860902), PBRT_F(0.105994344) },
           { PBRT_F(0.220560879), PBRT_F(0.349122852) },
-          { -PBRT_F(0.018683264), -PBRT_F(0.00199295301), PBRT_F(0.999823511) },
-          { PBRT_F(0.165076181), PBRT_F(0.979418099), PBRT_F(0.116146781) } },
+          { -PBRT_F(0.01868326217), -PBRT_F(0.001992953941), PBRT_F(0.999823511) },
+          { PBRT_F(0.1650761962), PBRT_F(0.979418099), PBRT_F(0.1161467731) } },
         { { -PBRT_F(0.0236604866), -PBRT_F(0.710722804), PBRT_F(0.703074217) },
           { PBRT_F(0.306129426), PBRT_F(0.700215697) },
-          { -PBRT_F(0.0149773126), -PBRT_F(0.0451674126), PBRT_F(0.998867095) },
-          { PBRT_F(0.00165181747), PBRT_F(0.644350767), PBRT_F(0.764728189) } },
+          { -PBRT_F(0.01497731265), -PBRT_F(0.04516741633), PBRT_F(0.998867095) },
+          { PBRT_F(0.001651817933), PBRT_F(0.644350767), PBRT_F(0.764728189) } },
     };
     for (int i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); ++i) {
         Vec3f wm = tr_sample_wm(tr, cases[i].wo, cases[i].u);
@@ -1533,27 +1533,27 @@ static void test_frame_dielectric_conductor_parity(void) {
     EXPECT_EQ_I64((i64)f32_to_bits(fw.y), (i64)0x3f945826u);
     EXPECT_EQ_I64((i64)f32_to_bits(fw.z), (i64)0x3db06b56u);
 
-    /* 2. Rough Dielectric Sample_f separate-Z dotWoWm (transmission & reflection) */
+    /* 2. Rough Dielectric Sample_f CPU dotWoWm (transmission & reflection) */
     PbrtBxDF diel = pbrt_bxdf_dielectric(PBRT_F(1.5), tr_make(PBRT_F(0.1), PBRT_F(0.1)));
     Vec3f dwo = vec3(bits_to_f32(0xbf3c6bbeu), bits_to_f32(0xbe206654u), bits_to_f32(0x3f28994eu));
     Vec2f du = vec2(bits_to_f32(0x3dd5a1a4u), bits_to_f32(0x3f525fedu));
     BSDFSample bs_t = pbrt_bxdf_sample_f(&diel, dwo, bits_to_f32(0x3e6ade90u), du,
                                          PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
     EXPECT_TRUE(bs_t.valid);
-    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.f[0]), (i64)0x4263c1eeu);
-    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.pdf), (i64)0x42db1ea8u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.f[0]), (i64)0x4263c1ebu);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.pdf), (i64)0x42db1ea5u);
     EXPECT_EQ_I64((i64)f32_to_bits(bs_t.wi.x), (i64)0x3f01c24bu);
-    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.wi.y), (i64)0x3dea6407u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_t.wi.y), (i64)0x3dea6406u);
     EXPECT_EQ_I64((i64)f32_to_bits(bs_t.wi.z), (i64)0xbf5ab959u);
 
     BSDFSample bs_r = pbrt_bxdf_sample_f(&diel, dwo, PBRT_F(0.01), du,
                                          PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
     EXPECT_TRUE(bs_r.valid);
-    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.f[0]), (i64)0x3f17df7au);
-    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.pdf), (i64)0x3edb64e0u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.f[0]), (i64)0x3f17df7fu);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.pdf), (i64)0x3edb64e6u);
     EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.x), (i64)0x3f2ea7f6u);
-    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.y), (i64)0x3dfca467u);
-    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.z), (i64)0x3f387b9eu);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.y), (i64)0x3dfca468u);
+    EXPECT_EQ_I64((i64)f32_to_bits(bs_r.wi.z), (i64)0x3f387b9cu);
 
     /* 3. Conductor PDF and f_and_pdf exact order */
     PbrtBxDF cond = pbrt_bxdf_conductor(tr_make(PBRT_F(0.004), PBRT_F(0.004)), spec_splat(PBRT_F(1.0)), spec_splat(PBRT_F(1.0)));
@@ -1585,12 +1585,12 @@ static void test_frame_dielectric_conductor_parity(void) {
     Vec2f du = vec2(bits_to_f32(0x3dd5a1a4u), bits_to_f32(0x3f525fedu));
     BSDFSample bs_t = pbrt_bxdf_sample_f(&diel, dwo, bits_to_f32(0x3e6ade90u), du, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
     EXPECT_TRUE(bs_t.valid);
-    EXPECT_NEAR_F32(bs_t.f[0], bits_to_f32(0x4263c1eeu), 1e-3);
-    EXPECT_NEAR_F32(bs_t.pdf, bits_to_f32(0x42db1ea8u), 1e-3);
+    EXPECT_NEAR_F32(bs_t.f[0], bits_to_f32(0x4263c1ebu), 1e-3);
+    EXPECT_NEAR_F32(bs_t.pdf, bits_to_f32(0x42db1ea5u), 1e-3);
     BSDFSample bs_r = pbrt_bxdf_sample_f(&diel, dwo, 0.01, du, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
     EXPECT_TRUE(bs_r.valid);
-    EXPECT_NEAR_F32(bs_r.f[0], bits_to_f32(0x3f17df7au), 1e-5);
-    EXPECT_NEAR_F32(bs_r.pdf, bits_to_f32(0x3edb64e0u), 1e-5);
+    EXPECT_NEAR_F32(bs_r.f[0], bits_to_f32(0x3f17df7fu), 1e-5);
+    EXPECT_NEAR_F32(bs_r.pdf, bits_to_f32(0x3edb64e6u), 1e-5);
     PbrtBxDF cond = pbrt_bxdf_conductor(tr_make(0.004, 0.004), spec_splat(1.0), spec_splat(1.0));
     Vec3f cwo = vec3(-0.119135745, -0.950510204, 0.28694433);
     Vec3f cwi = vec3(0.296195149, -0.338735878, 0.893043399);

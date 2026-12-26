@@ -160,11 +160,11 @@ static void test_bsdf_shading_axes(void) {
     PbrtBSDF bsdf = pbrt_bsdf_from_si(&si, pbrt_bxdf_diffuse(spec_splat(1)));
     Vec3f wo = pbrt_bsdf_to_local(&bsdf, vec3(-PBRT_F(.214084089), PBRT_F(.21823664), -PBRT_F(.952124357)));
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(wo.x == PBRT_F(.0923283398) && wo.y == -PBRT_F(.958619177) && wo.z == PBRT_F(.269304633));
+    EXPECT_TRUE(wo.x == PBRT_F(0.09232832491) && wo.y == -PBRT_F(0.9586190581) && wo.z == PBRT_F(0.2693046629));
 #else
-    EXPECT_NEAR_F32(wo.x, .0923283398, 1e-6);
-    EXPECT_NEAR_F32(wo.y, -.958619177, 1e-6);
-    EXPECT_NEAR_F32(wo.z, .269304633, 1e-6);
+    EXPECT_NEAR_F32(wo.x, 0.09232832491, 1e-6);
+    EXPECT_NEAR_F32(wo.y, -0.9586190581, 1e-6);
+    EXPECT_NEAR_F32(wo.z, 0.2693046629, 1e-6);
 #endif
 
     /* Second interface of a glass sphere, from the CPU Path trace. */
@@ -173,11 +173,11 @@ static void test_bsdf_shading_axes(void) {
     bsdf = pbrt_bsdf_from_si(&si, pbrt_bxdf_diffuse(spec_splat(1)));
     Vec3f wi = pbrt_bsdf_from_local(&bsdf, vec3(PBRT_F(0.233173952), PBRT_F(0.967709959), PBRT_F(0.0957479477)));
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(wi.x == PBRT_F(0.183874846) && wi.y == PBRT_F(0.810167134) && wi.z == PBRT_F(0.556614399));
+    EXPECT_TRUE(wi.x == PBRT_F(0.183874846) && wi.y == PBRT_F(0.8101670742) && wi.z == PBRT_F(0.556614399));
     EXPECT_TRUE(v3_abs_dot_normal(vec3(PBRT_F(0.183874846), PBRT_F(0.810167134), PBRT_F(0.556614399)), si.shading.n) == PBRT_F(0.09574797));
 #else
     EXPECT_NEAR_F32(wi.x, 0.183874846, 1e-6);
-    EXPECT_NEAR_F32(wi.y, 0.810167134, 1e-6);
+    EXPECT_NEAR_F32(wi.y, 0.8101670742, 1e-6);
     EXPECT_NEAR_F32(wi.z, 0.556614399, 1e-6);
     EXPECT_NEAR_F32(v3_abs_dot_normal(wi, si.shading.n), 0.0957479477, 1e-6);
 #endif

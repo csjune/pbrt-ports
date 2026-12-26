@@ -937,22 +937,22 @@ entry:
   ; v4 CPU Path, both interfaces. One ULP in T can move beta across 1.
   %glass_r0 = call float @pbrt_fresnel_dielectric(float 0x3FE17B4E60000000, float 0x3FF547AE20000000)
   %glass_t0 = fsub float 1.0, %glass_r0
-  %glass_ok0 = fcmp oeq float %glass_t0, 0x3FEE764BC0000000
+  %glass_ok0 = fcmp oeq float %glass_t0, 0x3FEE764BA0000000
   %glass_i0 = zext i1 %glass_ok0 to i32
   call void @lml_test_assert_true(i32 %glass_i0, ptr @m_ok)
   %glass_r1 = call float @pbrt_fresnel_dielectric(float 0xBFE6E721C0000000, float 0x3FF547AE20000000)
   %glass_t1 = fsub float 1.0, %glass_r1
-  %glass_ok1 = fcmp oeq float %glass_t1, 0x3FEC5C6580000000
+  %glass_ok1 = fcmp oeq float %glass_t1, 0x3FEC5C65A0000000
   %glass_i1 = zext i1 %glass_ok1 to i32
   call void @lml_test_assert_true(i32 %glass_i1, ptr @m_ok)
   %glass_r2 = call float @pbrt_fresnel_dielectric(float 0x3FD9AE4220000000, float 0x3FF547AE20000000)
   %glass_t2 = fsub float 1.0, %glass_r2
-  %glass_ok2 = fcmp oeq float %glass_t2, 0x3FECE8F620000000
+  %glass_ok2 = fcmp oeq float %glass_t2, 0x3FECE8F640000000
   %glass_i2 = zext i1 %glass_ok2 to i32
   call void @lml_test_assert_true(i32 %glass_i2, ptr @m_ok)
   %glass_r3 = call float @pbrt_fresnel_dielectric(float 0xBFE633AD00000000, float 0x3FF547AE20000000)
   %glass_t3 = fsub float 1.0, %glass_r3
-  %glass_ok3 = fcmp oeq float %glass_t3, 0x3FEA3F7AA0000000
+  %glass_ok3 = fcmp oeq float %glass_t3, 0x3FEA3F7A80000000
   %glass_i3 = zext i1 %glass_ok3 to i32
   call void @lml_test_assert_true(i32 %glass_i3, ptr @m_ok)
 
@@ -1980,30 +1980,30 @@ entry:
     %struct.Vec3f { float 0x3FB327CAE0000000, float 0xBFE14599E0000000, float 0x3FEAD4F520000000 },
     %struct.Vec2f { float 0x3FE12E8720000000, float 0x3FE89617A0000000 },
     %struct.Vec3f { float 0x3F928E56A0000000, float 0xBFB2418160000000, float 0x3FEFE9CBA0000000 },
-    %struct.Vec3f { float 0xBFA60DF580000000, float 0x3FDA8C0B80000000, float 0x3FED15A840000000 })
+    %struct.Vec3f { float 0xBFA60DF5A0000000, float 0x3FDA8C0B80000000, float 0x3FED15A820000000 })
   call void @check_tr_bounce(
     %struct.TrowbridgeReitz %tr,
     %struct.Vec3f { float 0x3FC3D52860000000, float 0xBFD8B37920000000, float 0x3FED19E9A0000000 },
     %struct.Vec2f { float 0x3FE6822000000000, float 0x3FDBD89800000000 },
-    %struct.Vec3f { float 0xBFB838DA00000000, float 0x3F4AB03FC0000000, float 0x3FEFDB3EC0000000 },
-    %struct.Vec3f { float 0xBFD4B31180000000, float 0x3FD8CB3C40000000, float 0x3FEBA04460000000 })
+    %struct.Vec3f { float 0xBFB838DA00000000, float 0x3F4AB04120000000, float 0x3FEFDB3EC0000000 },
+    %struct.Vec3f { float 0xBFD4B311A0000000, float 0x3FD8CB3C40000000, float 0x3FEBA044A0000000 })
   call void @check_tr_bounce(
     %struct.TrowbridgeReitz %tr,
     %struct.Vec3f { float 0xBFC5A93D00000000, float 0xBFEF5B0540000000, float 0x3FBB227200000000 },
     %struct.Vec2f { float 0x3FCC3B56C0000000, float 0x3FD6580760000000 },
-    %struct.Vec3f { float 0xBF9321B4A0000000, float 0xBF60538680000000, float 0x3FEFFE8DE0000000 },
-    %struct.Vec3f { float 0x3FC5213760000000, float 0x3FEF5764A0000000, float 0x3FBDBBCBA0000000 })
+    %struct.Vec3f { float 0xBF9321B480000000, float 0xBF60538700000000, float 0x3FEFFE8DE0000000 },
+    %struct.Vec3f { float 0x3FC5213780000000, float 0x3FEF5764A0000000, float 0x3FBDBBCB80000000 })
   call void @check_tr_bounce(
     %struct.TrowbridgeReitz %tr,
     %struct.Vec3f { float 0xBF983A7460000000, float 0xBFE6BE3DC0000000, float 0x3FE67F9580000000 },
     %struct.Vec2f { float 0x3FD3979FE0000000, float 0x3FE6682AC0000000 },
-    %struct.Vec3f { float 0xBF8EAC6CE0000000, float 0xBFA7202EE0000000, float 0x3FEFF6B820000000 },
-    %struct.Vec3f { float 0x3F5B103980000000, float 0x3FE49E8580000000, float 0x3FE878A740000000 })
+    %struct.Vec3f { float 0xBF8EAC6CE0000000, float 0xBFA7202F00000000, float 0x3FEFF6B820000000 },
+    %struct.Vec3f { float 0x3F5B103A00000000, float 0x3FE49E8580000000, float 0x3FE878A740000000 })
   call void @lml_test_end()
   ret void
 }
 
-@n_flp = internal constant [22 x i8] c"frame_from_local_fma\00\00"
+@n_flp = internal constant [22 x i8] c"frame_from_local_cpu\00\00"
 
 define internal void @t_frame_from_local_parity() nounwind {
 entry:
@@ -2022,9 +2022,9 @@ entry:
   %bx = bitcast float %wx to i32
   %by = bitcast float %wy to i32
   %bz = bitcast float %wz to i32
-  %ex = bitcast float 0xBFC7EA72A0000000 to i32
+  %ex = bitcast float 0xBFC7EA7300000000 to i32
   %ey = bitcast float 0x3FF28B04C0000000 to i32
-  %ez = bitcast float 0x3FB60D6AC0000000 to i32
+  %ez = bitcast float 0x3FB60D6A80000000 to i32
   %ox = icmp eq i32 %bx, %ex
   %oy = icmp eq i32 %by, %ey
   %oz = icmp eq i32 %bz, %ez

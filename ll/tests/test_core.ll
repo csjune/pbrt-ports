@@ -4707,20 +4707,20 @@ entry:
   %f_cd = call <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams, i32 0, i32 0, ptr %p_fp)
   %f_cd0 = extractelement <4 x float> %f_cd, i32 0
   %p_cd0 = load float, ptr %p_fp, align 4
-  call void @chk_f32_bits(float %f_cd0, float 0x3F9BF4C500000000)
-  call void @chk_f32_bits(float %p_cd0, float 0x3FDC2C7100000000)
+  call void @chk_f32_bits(float %f_cd0, float 0x3FA9790A40000000)
+  call void @chk_f32_bits(float %p_cd0, float 0x3FDBF61320000000)
   %p_cd_only = call float @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x float> %lams, i32 0)
-  call void @chk_f32_bits(float %p_cd_only, float 0x3FDC2C7100000000)
+  call void @chk_f32_bits(float %p_cd_only, float 0x3FDBF61320000000)
   %pok = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i32 0, ptr %prep)
   %pok_b = icmp eq i32 %pok, 1
   call void @c_check(i1 %pok_b)
   %fp_pr = call <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> %lams, i32 0, ptr %p_fp)
   %fp_pr0 = extractelement <4 x float> %fp_pr, i32 0
   %pp_pr0 = load float, ptr %p_fp, align 4
-  call void @chk_f32_bits(float %fp_pr0, float 0x3F9BF4C500000000)
-  call void @chk_f32_bits(float %pp_pr0, float 0x3FDC2C7100000000)
+  call void @chk_f32_bits(float %fp_pr0, float 0x3FA9790A40000000)
+  call void @chk_f32_bits(float %pp_pr0, float 0x3FDBF61320000000)
   %po_pr = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x float> %lams)
-  call void @chk_f32_bits(float %po_pr, float 0x3FDC2C7100000000)
+  call void @chk_f32_bits(float %po_pr, float 0x3FDBF61320000000)
 
   ; 2. Rough Dielectric Sample_f separate-Z dotWoWm (transmission & reflection)
   %id_n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
@@ -4736,10 +4736,10 @@ entry:
   %bst_wx = extractvalue %struct.Vec3f %bst_w, 0
   %bst_wy = extractvalue %struct.Vec3f %bst_w, 1
   %bst_wz = extractvalue %struct.Vec3f %bst_w, 2
-  call void @chk_f32_bits(float %bst_f0, float 0x404C783DC0000000)
-  call void @chk_f32_bits(float %bst_p, float 0x405B63D500000000)
+  call void @chk_f32_bits(float %bst_f0, float 0x404C783D60000000)
+  call void @chk_f32_bits(float %bst_p, float 0x405B63D4A0000000)
   call void @chk_f32_bits(float %bst_wx, float 0x3FE0384960000000)
-  call void @chk_f32_bits(float %bst_wy, float 0x3FBD4C80E0000000)
+  call void @chk_f32_bits(float %bst_wy, float 0x3FBD4C80C0000000)
   call void @chk_f32_bits(float %bst_wz, float 0xBFEB572B20000000)
 
   %bsr = call %struct.BSDFSample @pbrt_dielectric_sample_world(ptr %m1, %struct.Vec3f %id_n, %struct.Vec3f %id_t, %struct.Vec3f %dwo, float 0x3F847AE140000000, %struct.Vec2f %du, i32 0)
@@ -4750,11 +4750,11 @@ entry:
   %bsr_wx = extractvalue %struct.Vec3f %bsr_w, 0
   %bsr_wy = extractvalue %struct.Vec3f %bsr_w, 1
   %bsr_wz = extractvalue %struct.Vec3f %bsr_w, 2
-  call void @chk_f32_bits(float %bsr_f0, float 0x3FE2FBEF40000000)
-  call void @chk_f32_bits(float %bsr_p, float 0x3FDB6C9C00000000)
+  call void @chk_f32_bits(float %bsr_f0, float 0x3FE2FBEFE0000000)
+  call void @chk_f32_bits(float %bsr_p, float 0x3FDB6C9CC0000000)
   call void @chk_f32_bits(float %bsr_wx, float 0x3FE5D4FEC0000000)
-  call void @chk_f32_bits(float %bsr_wy, float 0x3FBF948CE0000000)
-  call void @chk_f32_bits(float %bsr_wz, float 0x3FE70F73C0000000)
+  call void @chk_f32_bits(float %bsr_wy, float 0x3FBF948D00000000)
+  call void @chk_f32_bits(float %bsr_wz, float 0x3FE70F7380000000)
 
   ; 3. Conductor PDF and f_and_pdf exact order
   %cwo = call %struct.Vec3f @pbrt_vec3_make(float 0xBFBE7FAE20000000, float 0xBFEE6A9460000000, float 0x3FD25D4BC0000000)
@@ -4769,15 +4769,15 @@ entry:
   ret void
 }
 
-@n_area_yfirst = private unnamed_addr constant [25 x i8] c"core/area_light_yfirst_n\00"
+@n_area_cpu = private unnamed_addr constant [25 x i8] c"core/area_light_cpu_norm\00"
 
-define internal void @test_area_light_y_first_norm() nounwind {
+define internal void @test_area_light_cpu_norm() nounwind {
 entry:
   %verts = alloca [3 x %struct.Vec3f], align 4
   %idx = alloca [3 x i32], align 4
   %mesh = alloca %struct.PbrtTriMesh, align 8
   %light = alloca %struct.PbrtLight, align 16
-  call void @c_begin(ptr @n_area_yfirst)
+  call void @c_begin(ptr @n_area_cpu)
   ; v0 = d + (0.001, 0, 0), v1 = d + (0, 0, 0.001), v2 = d -> normal (0, -1, 0)
   ; At u = (0, 0), uniform triangle barycentrics are (0, 0, 1), so pLight == d.
   %v0p = getelementptr [3 x %struct.Vec3f], ptr %verts, i64 0, i64 0
@@ -4819,9 +4819,9 @@ entry:
   %wx = extractvalue %struct.Vec3f %wi, 0
   %wy = extractvalue %struct.Vec3f %wi, 1
   %wz = extractvalue %struct.Vec3f %wi, 2
-  call void @chk_f32_bits(float %wx, float 0x3FD7DAC040000000)
-  call void @chk_f32_bits(float %wy, float 0x3FE7ED93C0000000)
-  call void @chk_f32_bits(float %wz, float 0x3FE19573C0000000)
+  call void @chk_f32_bits(float %wx, float 0x3FD7DAC020000000)
+  call void @chk_f32_bits(float %wy, float 0x3FE7ED93A0000000)
+  call void @chk_f32_bits(float %wz, float 0x3FE19573A0000000)
   call void @c_end()
   ret void
 }
@@ -5025,7 +5025,7 @@ entry:
   call void @test_glass_transport()
   call void @test_prepared_bsdf_parity()
   call void @test_coating_dielectric_conductor_parity()
-  call void @test_area_light_y_first_norm()
+  call void @test_area_light_cpu_norm()
   call void @test_lightbvh_full_importance()
   call void @test_mbvh8_slab_cancellation()
   ret void

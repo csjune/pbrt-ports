@@ -18,10 +18,10 @@ public class BsdfsTests
     public void GlassTransmissionProbability()
     {
         // v4 CPU Path, both interfaces. One ULP in T can move beta across 1.
-        Assert.Equal(0.951940417f, 1 - FrDielectric(0.546302021f, 1.33f));
-        Assert.Equal(0.886278868f, 1 - FrDielectric(-0.715714335f, 1.33f));
-        Assert.Equal(0.903437674f, 1 - FrDielectric(0.401260883f, 1.33f));
-        Assert.Equal(0.820248902f, 1 - FrDielectric(-0.693808079f, 1.33f));
+        Assert.Equal(0.9519403577f, 1 - FrDielectric(0.546302021f, 1.33f));
+        Assert.Equal(0.8862789273f, 1 - FrDielectric(-0.715714335f, 1.33f));
+        Assert.Equal(0.9034377337f, 1 - FrDielectric(0.401260883f, 1.33f));
+        Assert.Equal(0.8202488422f, 1 - FrDielectric(-0.693808079f, 1.33f));
     }
 
     [Fact]
@@ -32,8 +32,8 @@ public class BsdfsTests
         Vector3f du = new(2.45273113f, 0.15057905f, 0);
         BSDF bsdf = new(n, du, new DiffuseBxDF(new SampledSpectrum(1f)));
         var wi = bsdf.LocalToRender(new Vector3f(0.233173952f, 0.967709959f, 0.0957479477f));
-        Assert.Equal(new Vector3f(0.183874846f, 0.810167134f, 0.556614399f), wi);
-        Assert.Equal(0.09574797f, AbsDot(wi, n));
+        Assert.Equal(new Vector3f(0.183874846f, 0.8101670742f, 0.556614399f), wi);
+        Assert.Equal(0.095748f, AbsDot(wi, n));
     }
 
     // The reference RNG hashes FP32 direction bytes. Check both the
@@ -72,7 +72,7 @@ public class BsdfsTests
         Vector3f du = new(1.98374748f, 3.73531294f, 0);
         Vector3f wo = new(-.214084089f, .21823664f, -.952124357f);
         BSDF bsdf = new(n, du, new DiffuseBxDF(new SampledSpectrum(1f)));
-        Assert.Equal(new Vector3f(.0923283398f, -.958619177f, .269304633f), bsdf.RenderToLocal(wo));
+        Assert.Equal(new Vector3f(0.09232832491f, -0.9586190581f, 0.2693046629f), bsdf.RenderToLocal(wo));
     }
 #endif
 
@@ -826,20 +826,20 @@ public class BsdfsTests
         [
             (new(0.0748259351f, -0.539746225f, 0.838495791f),
              new(0.536929667f, 0.768321812f),
-             new(0.0181211028f, -0.0713120326f, 0.997289479f),
-             new(-0.0430752486f, 0.414797664f, 0.908893704f)),
+             new(0.0181211028f, -0.07131203264f, 0.997289479f),
+             new(-0.04307525232f, 0.414797664f, 0.9088936448f)),
             (new(0.154942557f, -0.385954171f, 0.909413159f),
              new(0.703384399f, 0.435094833f),
-             new(-0.094617486f, 0.000814467552f, 0.99551332f),
-             new(-0.323429465f, 0.387404501f, 0.863313854f)),
+             new(-0.094617486f, 0.0008144681924f, 0.99551332f),
+             new(-0.3234294951f, 0.387404501f, 0.8633139729f)),
             (new(-0.169227242f, -0.979860902f, 0.105994344f),
              new(0.220560879f, 0.349122852f),
-             new(-0.018683264f, -0.00199295301f, 0.999823511f),
-             new(0.165076181f, 0.979418099f, 0.116146781f)),
+             new(-0.01868326217f, -0.001992953941f, 0.999823511f),
+             new(0.1650761962f, 0.979418099f, 0.1161467731f)),
             (new(-0.0236604866f, -0.710722804f, 0.703074217f),
              new(0.306129426f, 0.700215697f),
-             new(-0.0149773126f, -0.0451674126f, 0.998867095f),
-             new(0.00165181747f, 0.644350767f, 0.764728189f)),
+             new(-0.01497731265f, -0.04516741633f, 0.998867095f),
+             new(0.001651817933f, 0.644350767f, 0.764728189f)),
         ];
         foreach (var c in cases)
         {
@@ -896,26 +896,26 @@ public class BsdfsTests
         Assert.Equal(0x3d4bc852u, Fb(fp[0]));
         Assert.Equal(0x3edfb099u, Fb(fpPdf));
 
-        // 2. Rough DielectricBxDF.Sample_f separate-Z dotWoWm (transmission & reflection)
+        // 2. Rough DielectricBxDF.Sample_f CPU dotWoWm (transmission & reflection)
         TrowbridgeReitzDistribution dTr = new(0.1f, 0.1f);
         DielectricBxDF diel = new(1.5f, dTr);
         Vector3f dwo = new(Bf(0xbf3c6bbeu), Bf(0xbe206654u), Bf(0x3f28994eu));
         Point2f du = new(Bf(0x3dd5a1a4u), Bf(0x3f525fedu));
         BSDFSample bsT = diel.Sample_f(dwo, Bf(0x3e6ade90u), du, TransportMode.Radiance,
                                        BxDFReflTransFlags.All)!.Value;
-        Assert.Equal(0x4263c1eeu, Fb(bsT.f[0]));
-        Assert.Equal(0x42db1ea8u, Fb(bsT.pdf));
+        Assert.Equal(0x4263c1ebu, Fb(bsT.f[0]));
+        Assert.Equal(0x42db1ea5u, Fb(bsT.pdf));
         Assert.Equal(0x3f01c24bu, Fb(bsT.wi.x));
-        Assert.Equal(0x3dea6407u, Fb(bsT.wi.y));
+        Assert.Equal(0x3dea6406u, Fb(bsT.wi.y));
         Assert.Equal(0xbf5ab959u, Fb(bsT.wi.z));
 
         BSDFSample bsR = diel.Sample_f(dwo, 0.01f, du, TransportMode.Radiance,
                                        BxDFReflTransFlags.All)!.Value;
-        Assert.Equal(0x3f17df7au, Fb(bsR.f[0]));
-        Assert.Equal(0x3edb64e0u, Fb(bsR.pdf));
+        Assert.Equal(0x3f17df7fu, Fb(bsR.f[0]));
+        Assert.Equal(0x3edb64e6u, Fb(bsR.pdf));
         Assert.Equal(0x3f2ea7f6u, Fb(bsR.wi.x));
-        Assert.Equal(0x3dfca467u, Fb(bsR.wi.y));
-        Assert.Equal(0x3f387b9eu, Fb(bsR.wi.z));
+        Assert.Equal(0x3dfca468u, Fb(bsR.wi.y));
+        Assert.Equal(0x3f387b9cu, Fb(bsR.wi.z));
 
         // 3. ConductorBxDF.PDF exact order
         TrowbridgeReitzDistribution cTr = new(0.004f, 0.004f);

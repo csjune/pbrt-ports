@@ -2440,6 +2440,16 @@ pub const BxDF = union(enum) {
 // 10. Unit Tests (FP32 & FP64)
 // ============================================================================
 
+test "glass transmission uses separate FP32 products at both interfaces" {
+    if (Float != f32) return;
+    const cosines = [_]Float{ 0.546302021, -0.715714335, 0.401260883, -0.693808079 };
+    const expected = [_]u32{ 0x3f73b25d, 0x3f62e32d, 0x3f6747b2, 0x3f51fbd4 };
+    for (cosines, expected) |ci, bits| {
+        const transmission: f32 = 1 - frDielectric(ci, 1.33);
+        try std.testing.expectEqual(bits, @as(u32, @bitCast(transmission)));
+    }
+}
+
 test "fresnel dielectric reciprocity, TIR, complex SIMD bit-exactness, and moments" {
     const t = std.testing;
     const tol: Float = if (types.float_as_double) 1e-12 else 1e-5;

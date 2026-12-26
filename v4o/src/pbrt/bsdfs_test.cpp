@@ -32,10 +32,10 @@ using namespace pbrt;
 #ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(BSDF, GlassTransmissionProbability) {
     // v4 CPU Path, both interfaces. One ULP in T can move beta across 1.
-    EXPECT_EQ(0.951940417f, 1 - FrDielectric(0.546302021f, 1.33f));
-    EXPECT_EQ(0.886278868f, 1 - FrDielectric(-0.715714335f, 1.33f));
-    EXPECT_EQ(0.903437674f, 1 - FrDielectric(0.401260883f, 1.33f));
-    EXPECT_EQ(0.820248902f, 1 - FrDielectric(-0.693808079f, 1.33f));
+    EXPECT_EQ(0.9519403577f, 1 - FrDielectric(0.546302021f, 1.33f));
+    EXPECT_EQ(0.8862789273f, 1 - FrDielectric(-0.715714335f, 1.33f));
+    EXPECT_EQ(0.9034377337f, 1 - FrDielectric(0.401260883f, 1.33f));
+    EXPECT_EQ(0.8202488422f, 1 - FrDielectric(-0.693808079f, 1.33f));
 }
 
 TEST(BSDF, TransmittedDirection) {
@@ -44,8 +44,8 @@ TEST(BSDF, TransmittedDirection) {
     Vector3f du(2.45273113f, 0.15057905f, 0);
     BSDF bsdf(n, du, BxDF());
     Vector3f wi = bsdf.LocalToRender(Vector3f(0.233173952f, 0.967709959f, 0.0957479477f));
-    EXPECT_EQ(Vector3f(0.183874846f, 0.810167134f, 0.556614399f), wi);
-    EXPECT_EQ(0.09574797f, AbsDot(wi, n));
+    EXPECT_EQ(Vector3f(0.183874846f, 0.8101670742f, 0.556614399f), wi);
+    EXPECT_EQ(0.095748f, AbsDot(wi, n));
 }
 
 TEST(BSDF, LayeredSeedDirection) {
@@ -53,7 +53,7 @@ TEST(BSDF, LayeredSeedDirection) {
     Normal3f n(.743116915f, -.394654036f, -.540393829f);
     Vector3f du(1.98374748f, 3.73531294f, 0), wo(-.214084089f, .21823664f, -.952124357f);
     BSDF bsdf(n, du, BxDF());
-    EXPECT_EQ(Vector3f(.0923283398f, -.958619177f, .269304633f), bsdf.RenderToLocal(wo));
+    EXPECT_EQ(Vector3f(0.09232832491f, -0.9586190581f, 0.2693046629f), bsdf.RenderToLocal(wo));
 }
 #endif
 
@@ -1028,20 +1028,20 @@ TEST(TrowbridgeReitz, RoughConductorBounce) {
     } cases[] = {
         {{0.0748259351f, -0.539746225f, 0.838495791f},
          {0.536929667f, 0.768321812f},
-         {0.0181211028f, -0.0713120326f, 0.997289479f},
-         {-0.0430752486f, 0.414797664f, 0.908893704f}},
+         {0.0181211028f, -0.07131203264f, 0.997289479f},
+         {-0.04307525232f, 0.414797664f, 0.9088936448f}},
         {{0.154942557f, -0.385954171f, 0.909413159f},
          {0.703384399f, 0.435094833f},
-         {-0.094617486f, 0.000814467552f, 0.99551332f},
-         {-0.323429465f, 0.387404501f, 0.863313854f}},
+         {-0.094617486f, 0.0008144681924f, 0.99551332f},
+         {-0.3234294951f, 0.387404501f, 0.8633139729f}},
         {{-0.169227242f, -0.979860902f, 0.105994344f},
          {0.220560879f, 0.349122852f},
-         {-0.018683264f, -0.00199295301f, 0.999823511f},
-         {0.165076181f, 0.979418099f, 0.116146781f}},
+         {-0.01868326217f, -0.001992953941f, 0.999823511f},
+         {0.1650761962f, 0.979418099f, 0.1161467731f}},
         {{-0.0236604866f, -0.710722804f, 0.703074217f},
          {0.306129426f, 0.700215697f},
-         {-0.0149773126f, -0.0451674126f, 0.998867095f},
-         {0.00165181747f, 0.644350767f, 0.764728189f}},
+         {-0.01497731265f, -0.04516741633f, 0.998867095f},
+         {0.001651817933f, 0.644350767f, 0.764728189f}},
     };
     for (const auto &c : cases) {
         Vector3f wm = tr.Sample_wm(c.wo, c.u);
@@ -1103,7 +1103,7 @@ TEST(BSDFParity, CoatingDielectricConductorExactBits) {
     EXPECT_EQ(fb(fp[0]), 0x3d4bc852u);
     EXPECT_EQ(fb(fpPdf), 0x3edfb099u);
 
-    // 2. Rough DielectricBxDF::Sample_f separate-Z dotWoWm (transmission & reflection)
+    // 2. Rough DielectricBxDF::Sample_f CPU dotWoWm (transmission & reflection)
     TrowbridgeReitzDistribution dTr(0.1f, 0.1f);
     DielectricBxDF diel(1.5f, dTr);
     Vector3f dwo(bf(0xbf3c6bbeu), bf(0xbe206654u), bf(0x3f28994eu));
@@ -1111,20 +1111,20 @@ TEST(BSDFParity, CoatingDielectricConductorExactBits) {
     auto bsT = diel.Sample_f(dwo, bf(0x3e6ade90u), du, TransportMode::Radiance,
                              BxDFReflTransFlags::All);
     ASSERT_TRUE(bsT.has_value());
-    EXPECT_EQ(fb(bsT->f[0]), 0x4263c1eeu);
-    EXPECT_EQ(fb(bsT->pdf), 0x42db1ea8u);
+    EXPECT_EQ(fb(bsT->f[0]), 0x4263c1ebu);
+    EXPECT_EQ(fb(bsT->pdf), 0x42db1ea5u);
     EXPECT_EQ(fb(bsT->wi.x), 0x3f01c24bu);
-    EXPECT_EQ(fb(bsT->wi.y), 0x3dea6407u);
+    EXPECT_EQ(fb(bsT->wi.y), 0x3dea6406u);
     EXPECT_EQ(fb(bsT->wi.z), 0xbf5ab959u);
 
     auto bsR = diel.Sample_f(dwo, 0.01f, du, TransportMode::Radiance,
                              BxDFReflTransFlags::All);
     ASSERT_TRUE(bsR.has_value());
-    EXPECT_EQ(fb(bsR->f[0]), 0x3f17df7au);
-    EXPECT_EQ(fb(bsR->pdf), 0x3edb64e0u);
+    EXPECT_EQ(fb(bsR->f[0]), 0x3f17df7fu);
+    EXPECT_EQ(fb(bsR->pdf), 0x3edb64e6u);
     EXPECT_EQ(fb(bsR->wi.x), 0x3f2ea7f6u);
-    EXPECT_EQ(fb(bsR->wi.y), 0x3dfca467u);
-    EXPECT_EQ(fb(bsR->wi.z), 0x3f387b9eu);
+    EXPECT_EQ(fb(bsR->wi.y), 0x3dfca468u);
+    EXPECT_EQ(fb(bsR->wi.z), 0x3f387b9cu);
 
     // 3. ConductorBxDF::PDF exact order
     TrowbridgeReitzDistribution cTr(0.004f, 0.004f);

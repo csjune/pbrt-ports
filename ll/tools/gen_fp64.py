@@ -780,7 +780,7 @@ def patch_test_math_ll(text: str) -> str:
   %bf = icmp eq i4 %b4, -1""",
         "test_math.ll check_fog_spec",
     )
-    for i, ref in enumerate(["0x3FEE764BC0000000", "0x3FEC5C6580000000", "0x3FECE8F620000000", "0x3FEA3F7AA0000000"]):
+    for i, ref in enumerate(["0x3FEE764BA0000000", "0x3FEC5C65A0000000", "0x3FECE8F640000000", "0x3FEA3F7A80000000"]):
         s = must_replace(
             s,
             f"  %glass_ok{i} = fcmp oeq double %glass_t{i}, {ref}",
@@ -837,9 +837,9 @@ def patch_test_math_ll(text: str) -> str:
         """  %ox = icmp eq i32 %bx, %ex
   %oy = icmp eq i32 %by, %ey
   %oz = icmp eq i32 %bz, %ez""",
-        """  %ox_i = call i32 @near_f32(double %wx, double 0xBFC7EA72A0000000, double 1.0e-6)
+        """  %ox_i = call i32 @near_f32(double %wx, double 0xBFC7EA7300000000, double 1.0e-6)
   %oy_i = call i32 @near_f32(double %wy, double 0x3FF28B04C0000000, double 1.0e-6)
-  %oz_i = call i32 @near_f32(double %wz, double 0x3FB60D6AC0000000, double 1.0e-6)
+  %oz_i = call i32 @near_f32(double %wz, double 0x3FB60D6A80000000, double 1.0e-6)
   %ox = icmp ne i32 %ox_i, 0
   %oy = icmp ne i32 %oy_i, 0
   %oz = icmp ne i32 %oz_i, 0""",
@@ -1248,25 +1248,25 @@ entry_unused:""",
   call void @c_check(i1 %density_ok)""",
         "test_core.ll coated_conductor_walk accept",
     )
-    # coating_diel_cond_parity: CoatedDiffuse uses FP64 layer_rng stream (self-consistent!)
+    # coating_diel_cond_parity: CPU FP64 layer RNG, using the exact promoted fixture parameters.
     s = must_replace(
         s,
-        """  call void @chk_f32_bits(double %f_cd0, double 0x3F9BF4C500000000)
-  call void @chk_f32_bits(double %p_cd0, double 0x3FDC2C7100000000)
+        """  call void @chk_f32_bits(double %f_cd0, double 0x3FA9790A40000000)
+  call void @chk_f32_bits(double %p_cd0, double 0x3FDBF61320000000)
   %p_cd_only = call double @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x double> %lams, i32 0)
-  call void @chk_f32_bits(double %p_cd_only, double 0x3FDC2C7100000000)
+  call void @chk_f32_bits(double %p_cd_only, double 0x3FDBF61320000000)
   %pok = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x double> %lams, i32 0, ptr %prep)
   %pok_b = icmp eq i32 %pok, 1
   call void @c_check(i1 %pok_b)
   %fp_pr = call <4 x double> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x double> %lams, i32 0, ptr %p_fp)
   %fp_pr0 = extractelement <4 x double> %fp_pr, i32 0
   %pp_pr0 = load double, ptr %p_fp, align 8
-  call void @chk_f32_bits(double %fp_pr0, double 0x3F9BF4C500000000)
-  call void @chk_f32_bits(double %pp_pr0, double 0x3FDC2C7100000000)
+  call void @chk_f32_bits(double %fp_pr0, double 0x3FA9790A40000000)
+  call void @chk_f32_bits(double %pp_pr0, double 0x3FDBF61320000000)
   %po_pr = call double @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x double> %lams)
-  call void @chk_f32_bits(double %po_pr, double 0x3FDC2C7100000000)""",
-        """  call void @chk_f32_bits(double %f_cd0, double 0.072813207898)
-  call void @chk_f32_bits(double %p_cd0, double 0.449087415345)
+  call void @chk_f32_bits(double %po_pr, double 0x3FDBF61320000000)""",
+        """  call void @chk_f32_bits(double %f_cd0, double 0.040497380338251912)
+  call void @chk_f32_bits(double %p_cd0, double 0.37213817470286775)
   %p_cd_only = call double @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x double> %lams, i32 0)
   call void @chk_f32_bits(double %p_cd_only, double %p_cd0)
   %pok = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x double> %lams, i32 0, ptr %prep)

@@ -282,7 +282,7 @@ public class LightsTests
     }
 
     [Fact]
-    public void DiffuseAreaLight_TrySampleLi_UsesYFirstFmaNormalize()
+    public void DiffuseAreaLight_TrySampleLi_UsesCpuNormalize()
     {
         Point3f pLight = new(BitConverter.UInt32BitsToSingle(0x3f99a027u),
                              BitConverter.UInt32BitsToSingle(0x401a1965u),
@@ -294,9 +294,9 @@ public class LightsTests
         SampledWavelengths lambda = SampledWavelengths.SampleUniform(0.5f);
         Assert.True(((DiffuseAreaLight)light).TrySampleLi(ctx, new Point2f(0.5f, 0.5f), lambda, false,
                                                           out LightLiSample sample));
-        Assert.Equal(0x3ebed602u, BitConverter.SingleToUInt32Bits(sample.wi.x));
-        Assert.Equal(0x3f3f6c9eu, BitConverter.SingleToUInt32Bits(sample.wi.y));
-        Assert.Equal(0x3f0cab9eu, BitConverter.SingleToUInt32Bits(sample.wi.z));
+        Assert.Equal(0x3ebed601u, BitConverter.SingleToUInt32Bits(sample.wi.x));
+        Assert.Equal(0x3f3f6c9du, BitConverter.SingleToUInt32Bits(sample.wi.y));
+        Assert.Equal(0x3f0cab9du, BitConverter.SingleToUInt32Bits(sample.wi.z));
     }
 #endif
 

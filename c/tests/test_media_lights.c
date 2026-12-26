@@ -1453,53 +1453,53 @@ static void test_triangle_medium_vertex(void) {
     Float pdf;
     Vec3f b = pbrt_sample_spherical_triangle(v, p, vec2(PBRT_F(.360257745), PBRT_F(.658791959)), &pdf);
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(b.x == PBRT_F(.579848766));
-    EXPECT_TRUE(b.y == PBRT_F(.205030769));
-    EXPECT_TRUE(b.z == PBRT_F(.215120405));
-    EXPECT_TRUE(pdf == PBRT_F(10.0406818));
+    EXPECT_TRUE(b.x == PBRT_F(0.579846144));
+    EXPECT_TRUE(b.y == PBRT_F(0.20503065));
+    EXPECT_TRUE(b.z == PBRT_F(0.215123191));
+    EXPECT_TRUE(pdf == PBRT_F(10.0406332));
 
     /* Verify the rounded Point3fi endpoint before the shadow offset. */
     i32 indices[] = {0, 1, 2};
     PbrtTriangleMesh mesh = {.indices = indices, .p = v, .n_tris = 1};
     PbrtShapeSampleContext ctx = {.p = vec3(-PBRT_F(1.13824642), PBRT_F(.340398312), PBRT_F(2.84526849))};
     PbrtShapeSample ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(PBRT_F(.620486677), PBRT_F(.542191386)));
-    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(.224253386) && ss.p.y == PBRT_F(2.4000001) && ss.p.z == PBRT_F(4.66419363));
+    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(0.224251211) && ss.p.y == PBRT_F(2.4000001) && ss.p.z == PBRT_F(4.66419458));
     EXPECT_TRUE(ss.p_err.y == PBRT_F(1.1920929e-6));
 
     /* A floor vertex in fog_area also warps u with the shading normal. */
     ctx.p = vec3(PBRT_F(.621968746), -PBRT_F(1.59999919), PBRT_F(3.87044764));
     ctx.ns = vec3(0, 1, 0);
     ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(PBRT_F(.684673131), PBRT_F(.934282303)));
-    EXPECT_TRUE(ss.valid && ss.p.x == PBRT_F(.0994436741) && ss.p.y == PBRT_F(2.4000001) && ss.p.z == PBRT_F(5.31996679));
-    EXPECT_TRUE(ss.pdf == PBRT_F(5.8341589));
+    EXPECT_TRUE(ss.valid && ss.p.x == PBRT_F(0.0994434953) && ss.p.y == PBRT_F(2.4000001) && ss.p.z == PBRT_F(5.31996727));
+    EXPECT_TRUE(ss.pdf == PBRT_F(5.83415937));
 
     /* Non-axis-aligned normal: exercise v4's compensated normal dot. */
     ctx.p = vec3(-PBRT_F(.219585404), -PBRT_F(.485771805), PBRT_F(5.14683676));
     ctx.ns = vec3(-PBRT_F(.89948076), PBRT_F(.392784745), -PBRT_F(.191453934));
     ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(PBRT_F(.561192632), PBRT_F(.788225651)));
-    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(.736964941) && ss.p.z == PBRT_F(4.70803022));
-    EXPECT_TRUE(ss.pdf == PBRT_F(6.17741585));
+    EXPECT_TRUE(ss.valid && ss.p.x == -PBRT_F(0.73696363) && ss.p.z == PBRT_F(4.70803118));
+    EXPECT_TRUE(ss.pdf == PBRT_F(6.1774168));
 #else
-    EXPECT_NEAR_F32(b.x, .579848766, 1e-5);
-    EXPECT_NEAR_F32(b.y, .205030769, 1e-5);
-    EXPECT_NEAR_F32(b.z, .215120405, 1e-5);
-    EXPECT_NEAR_F32(pdf, 10.0406818, 1e-4);
+    EXPECT_NEAR_F32(b.x, 0.579846144, 1e-5);
+    EXPECT_NEAR_F32(b.y, 0.20503065, 1e-5);
+    EXPECT_NEAR_F32(b.z, 0.215123191, 1e-5);
+    EXPECT_NEAR_F32(pdf, 10.0406332, 1e-4);
     i32 indices[] = {0, 1, 2};
     PbrtTriangleMesh mesh = {.indices = indices, .p = v, .n_tris = 1};
     PbrtShapeSampleContext ctx = {.p = vec3(-1.13824642, .340398312, 2.84526849)};
     PbrtShapeSample ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(.620486677, .542191386));
-    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x + .224253386) < 1e-5 && c_fabs(ss.p.y - 2.4) < 1e-6 && c_fabs(ss.p.z - 4.66419363) < 1e-5);
+    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x + 0.224251211) < 1e-5 && c_fabs(ss.p.y - 2.4) < 1e-6 && c_fabs(ss.p.z - 4.66419458) < 1e-5);
     EXPECT_TRUE(ss.p_err.y > 0.0 && ss.p_err.y < 1e-12);
     ctx.p = vec3(.621968746, -1.59999919, 3.87044764);
     ctx.ns = vec3(0, 1, 0);
     ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(.684673131, .934282303));
-    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x - .0994436741) < 1e-5 && c_fabs(ss.p.z - 5.31996679) < 1e-5);
-    EXPECT_NEAR_F32(ss.pdf, 5.8341589, 1e-4);
+    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x - 0.0994434953) < 1e-5 && c_fabs(ss.p.z - 5.31996727) < 1e-5);
+    EXPECT_NEAR_F32(ss.pdf, 5.83415937, 1e-4);
     ctx.p = vec3(-.219585404, -.485771805, 5.14683676);
     ctx.ns = vec3(-.89948076, .392784745, -.191453934);
     ss = pbrt_triangle_sample_from_ctx(&mesh, 0, &ctx, vec2(.561192632, .788225651));
-    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x + .736964941) < 1e-5 && c_fabs(ss.p.z - 4.70803022) < 1e-5);
-    EXPECT_NEAR_F32(ss.pdf, 6.17741585, 1e-4);
+    EXPECT_TRUE(ss.valid && c_fabs(ss.p.x + 0.73696363) < 1e-5 && c_fabs(ss.p.z - 4.70803118) < 1e-5);
+    EXPECT_NEAR_F32(ss.pdf, 6.1774168, 1e-4);
 #endif
 }
 

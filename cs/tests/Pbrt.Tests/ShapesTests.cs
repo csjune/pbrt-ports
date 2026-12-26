@@ -21,8 +21,8 @@ public class ShapesTests
         ShapeSampleContext ctx = new(p, default, default, 0);
         ShapeSample? ss = tri.Sample(ctx, new(.620486677f, .542191386f));
         Assert.True(ss.HasValue);
-        // The last weighted vertex rounds together with the partial sum.
-        Assert.Equal(new Point3f(-.224253386f, 2.4000001f, 4.66419363f), ss.Value.intr.p());
+        // Each weighted vertex rounds before addition to the partial sum.
+        Assert.Equal(new Point3f(-0.224251211f, 2.4000001f, 4.66419458f), ss.Value.intr.p());
         Assert.Equal(1.1920929e-6f, ss.Value.intr.pi.Error().y);
     }
 
@@ -36,8 +36,8 @@ public class ShapesTests
         Normal3f n = new(0, 1, 0);
         var ss = tri.Sample(new ShapeSampleContext(p, n, n, 0), new(.684673131f, .934282303f));
         Assert.True(ss.HasValue);
-        Assert.Equal(new Point3f(.0994436741f, 2.4000001f, 5.31996679f), ss.Value.intr.p());
-        Assert.Equal(5.8341589f, ss.Value.pdf);
+        Assert.Equal(new Point3f(0.0994434953f, 2.4000001f, 5.31996727f), ss.Value.intr.p());
+        Assert.Equal(5.83415937f, ss.Value.pdf);
     }
 #endif
 

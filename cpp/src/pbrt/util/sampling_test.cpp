@@ -564,10 +564,10 @@ TEST(Sampling, TriangleMediumVertex) {
     Float pdf;
     auto b = SampleSphericalTriangle(v, {-.533063114f, .232054368f, 1.30021596f},
                                      {.360257745f, .658791959f}, &pdf);
-    EXPECT_EQ(.579848766f, b[0]);
-    EXPECT_EQ(.205030769f, b[1]);
-    EXPECT_EQ(.215120405f, b[2]);
-    EXPECT_EQ(10.0406818f, pdf);
+    EXPECT_EQ(0.579846144f, b[0]);
+    EXPECT_EQ(0.20503065f, b[1]);
+    EXPECT_EQ(0.215123191f, b[2]);
+    EXPECT_EQ(10.0406332f, pdf);
 }
 
 // Two measured FP32 half-chords. The first changes only the PDF; the

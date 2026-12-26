@@ -3255,22 +3255,22 @@ entry:
   %y = extractvalue { %struct.Vec3f, float } %r, 0, 1
   %z = extractvalue { %struct.Vec3f, float } %r, 0, 2
   %pdf = extractvalue { %struct.Vec3f, float } %r, 1
-  call void @check_abs_error(float %x, float 0x3FE28E1F00000000, float 0.0)
-  call void @check_abs_error(float %y, float 0x3FCA3E72C0000000, float 0.0)
-  call void @check_abs_error(float %z, float 0x3FCB8910C0000000, float 0.0)
-  call void @check_abs_error(float %pdf, float 0x402414D440000000, float 0.0)
+  call void @check_abs_error(float %x, float 0x3FE28E1980000000, float 0.0)
+  call void @check_abs_error(float %y, float 0x3FCA3E71C0000000, float 0.0)
+  call void @check_abs_error(float %z, float 0x3FCB892820000000, float 0.0)
+  call void @check_abs_error(float %pdf, float 0x402414CDE0000000, float 0.0)
   ; Another medium vertex, isolating interpolation from the spherical map.
   %area = call float @pbrt_tri_point_uv(ptr @tri_mesh, i32 0,
-      %struct.Vec3f { float 0x3FDA1E0E60000000, float 0x3FD0A0DEA0000000, float 0x3FD5411320000000 },
+      %struct.Vec3f { float 0x3FDA1E0B40000000, float 0x3FD0A0DF60000000, float 0x3FD5411540000000 },
       ptr %pos, ptr %normal, ptr null, ptr %error)
   %pt = load %struct.Vec3f, ptr %pos, align 4
   %rad = load %struct.Vec3f, ptr %error, align 4
   %px = extractvalue %struct.Vec3f %pt, 0
-  call void @check_abs_error(float %px, float 0xBFCCB455C0000000, float 0.0)
+  call void @check_abs_error(float %px, float 0xBFCCB44380000000, float 0.0)
   %py = extractvalue %struct.Vec3f %pt, 1
   call void @check_abs_error(float %py, float 0x4003333340000000, float 0.0)
   %pz = extractvalue %struct.Vec3f %pt, 2
-  call void @check_abs_error(float %pz, float 0x4012A82260000000, float 0.0)
+  call void @check_abs_error(float %pz, float 0x4012A822A0000000, float 0.0)
   %ey = extractvalue %struct.Vec3f %rad, 1
   call void @check_abs_error(float %ey, float 0x3EB4000000000000, float 0.0)
   ; Actual floor vertex in fog_area: the shading normal warps u before
@@ -3279,26 +3279,26 @@ entry:
       %struct.Vec3f { float 0x3FE3E72B00000000, float 0xBFF99998C0000000, float 0x400EF6AD40000000 }, %struct.Vec3f { float 0.0, float 1.0, float 0.0 },
       %struct.Vec2f { float 0x3FE5E8D7A0000000, float 0x3FEDE5A400000000 }, %struct.Vec3f zeroinitializer, i1 true)
   %wx = extractvalue { %struct.Vec3f, float } %warp, 0, 0
-  call void @check_abs_error(float %wx, float 0x3FD3363D00000000, float 0.0)
+  call void @check_abs_error(float %wx, float 0x3FD3363D40000000, float 0.0)
   %wy = extractvalue { %struct.Vec3f, float } %warp, 0, 1
-  call void @check_abs_error(float %wy, float 0x3FA464BDC0000000, float 0.0)
+  call void @check_abs_error(float %wy, float 0x3FA464B8C0000000, float 0.0)
   %wz = extractvalue { %struct.Vec3f, float } %warp, 0, 2
-  call void @check_abs_error(float %wz, float 0x3FE51E95A0000000, float 0.0)
+  call void @check_abs_error(float %wz, float 0x3FE51E95E0000000, float 0.0)
   %wpdf = extractvalue { %struct.Vec3f, float } %warp, 1
-  call void @check_abs_error(float %wpdf, float 0x4017562DC0000000, float 0.0)
+  call void @check_abs_error(float %wpdf, float 0x4017562DE0000000, float 0.0)
   ; A tilted normal also exercises the compensated normal dot product.
   %tilt = call { %struct.Vec3f, float } @pbrt_tri_spherical(ptr @tri_mesh, i32 0,
       %struct.Vec3f { float 0xBFCC1B5FE0000000, float 0xBFDF16E2A0000000, float 0x4014965C60000000 },
       %struct.Vec3f { float 0xBFECC88BE0000000, float 0x3FD92362A0000000, float 0xBFC8819000000000 },
       %struct.Vec2f { float 0x3FE1F54A40000000, float 0x3FE9392500000000 }, %struct.Vec3f zeroinitializer, i1 true)
   %tx = extractvalue { %struct.Vec3f, float } %tilt, 0, 0
-  call void @check_abs_error(float %tx, float 0x3FE2871280000000, float 0.0)
+  call void @check_abs_error(float %tx, float 0x3FE2871180000000, float 0.0)
   %ty = extractvalue { %struct.Vec3f, float } %tilt, 0, 1
-  call void @check_abs_error(float %ty, float 0x3FB126B0E0000000, float 0.0)
+  call void @check_abs_error(float %ty, float 0x3FB126AEC0000000, float 0.0)
   %tz = extractvalue { %struct.Vec3f, float } %tilt, 0, 2
-  call void @check_abs_error(float %tz, float 0x3FD6A82EE0000000, float 0.0)
+  call void @check_abs_error(float %tz, float 0x3FD6A83120000000, float 0.0)
   %tpdf = extractvalue { %struct.Vec3f, float } %tilt, 1
-  call void @check_abs_error(float %tpdf, float 0x4018B5AC80000000, float 0.0)
+  call void @check_abs_error(float %tpdf, float 0x4018B5ACC0000000, float 0.0)
   call void @c_end()
   ret void
 }

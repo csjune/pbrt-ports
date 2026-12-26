@@ -135,8 +135,8 @@ TEST(Triangle, CosineWarpShadowEndpoint) {
     Normal3f n(0, 1, 0);
     auto ss = tris[0].Sample(ShapeSampleContext(p, n, n, 0), {.684673131f, .934282303f});
     ASSERT_TRUE(ss.has_value());
-    EXPECT_EQ(ss->intr.p(), Point3f(.0994436741f, 2.4000001f, 5.31996679f));
-    EXPECT_EQ(ss->pdf, 5.8341589f);
+    EXPECT_EQ(ss->intr.p(), Point3f(0.0994434953f, 2.4000001f, 5.31996727f));
+    EXPECT_EQ(ss->pdf, 5.83415937f);
 }
 #endif
 

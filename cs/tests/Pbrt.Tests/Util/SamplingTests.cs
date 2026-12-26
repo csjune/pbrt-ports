@@ -666,10 +666,10 @@ public class SamplingTests
         Point3f[] v = [new(-2, 2.4f, 4), new(1, 2.4f, 4), new(1, 2.4f, 6)];
         var b = SampleSphericalTriangle(v, new(-.533063114f, .232054368f, 1.30021596f),
                                        new(.360257745f, .658791959f), out Float pdf);
-        Assert.Equal(.579848766f, b[0]);
-        Assert.Equal(.205030769f, b[1]);
-        Assert.Equal(.215120405f, b[2]);
-        Assert.Equal(10.0406818f, pdf);
+        Assert.Equal(0.579846144f, b[0]);
+        Assert.Equal(0.20503065f, b[1]);
+        Assert.Equal(0.215123191f, b[2]);
+        Assert.Equal(10.0406332f, pdf);
     }
 #endif
 

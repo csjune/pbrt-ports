@@ -4660,6 +4660,21 @@ pub const Shape = union(enum) {
 // 10. Comprehensive Unit Tests (FP32 & FP64)
 // ============================================================================
 
+test "CPU spherical triangle sample at a fog vertex" {
+    const t = std.testing;
+    const v = [3]Vec3{ Vec3.init(-2, 2.4, 4), Vec3.init(1, 2.4, 4), Vec3.init(1, 2.4, 6) };
+    const p = Vec3.init(-0.533063114, 0.232054368, 1.30021596);
+    var pdf: Float = 0;
+    const b = sampleSphericalTriangle(v, p, Vec2.init(0.360257745, 0.658791959), &pdf);
+    if (Float == f32) {
+        try t.expectEqual(Vec3.init(0.579846144, 0.20503065, 0.215123191), b);
+        try t.expectEqual(@as(Float, 10.0406332), pdf);
+    } else {
+        try t.expectApproxEqAbs(@as(Float, 0.57985), b.x, 1e-5);
+        try t.expectApproxEqAbs(@as(Float, 10.040656), pdf, 1e-4);
+    }
+}
+
 test "Triangle watertight intersection, shading normals, dropPositions & spherical sampling" {
     const t = std.testing;
     const alloc = t.allocator;

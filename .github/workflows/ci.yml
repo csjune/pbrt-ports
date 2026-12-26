@@ -1518,6 +1518,11 @@ jobs:
               '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
               '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
               '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+      - name: Configure LLVM before bootstrapping lml (including cache hits)
+        run: |
+          echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/llvm-23/bin/clang" --version
+          "$HOME/.local/llvm-23/bin/llvm-readobj" --version
       - name: Cache upstream v4 build
         id: cache-v4
         uses: actions/cache@v4
@@ -1556,25 +1561,15 @@ jobs:
           set -euo pipefail
           (cd _lml && sh ./bootstrap.sh)
           echo "$PWD/_lml/build" >> "$GITHUB_PATH"
-      - name: Cache ll data tables
-        id: cache-ll-data
-        uses: actions/cache@v4
-        with:
-          path: ll/lib/data/bin
-          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
-      - name: Generate ll data tables
-        if: steps.cache-ll-data.outputs.cache-hit != 'true'
+      - name: Generate ll data tables from the same pinned reference
         working-directory: ll
-        run: |
-          set -euo pipefail
-          python3 tools/gen_tables.py
+        run: python3 tools/gen_tables.py
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
       - name: Build all six CPU ports without training
         run: |
           set -euo pipefail
-          export PATH="$HOME/.local/llvm-23/bin:$PATH"
           if [ ! -x "$HOME/.local/zig-${ZIG_VER}/zig" ]; then
             mkdir -p "$HOME/.local/zig-${ZIG_VER}"
             curl -fSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" \

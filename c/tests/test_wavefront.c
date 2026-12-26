@@ -16,6 +16,7 @@
  *      reporting render speed (s, Mrays/s) and mean RGB vs pbrt-v4.
  */
 #include "integrators/integrator.h"
+#include "integrators/wavefront_rng.h"
 #include "sys/io_fmt.h"
 #include "sys/math.h"
 #include "sys/mem.h"
@@ -598,6 +599,23 @@ static void test_bmw_m6_smoke(void) {
  * Main Entry Point (Zero-CRT c_main)
  * ============================================================================ */
 
+static void test_wavefront_seeds(void) {
+    // v4 Hash(o, tMax), Hash(o) and Hash(d). Signed zero is part of the ray.
+    Vec3f o = {1.25, -0.0, -3.5}, d = {-0.75, 0.5, 0.25};
+    u64 medium = wf_hash_ray_seed(o, 9.125, 3, 2);
+    u64 shadow = wf_hash_ray_seed(o, 1, 3, 991);
+    u64 direction = wf_hash_dir_seed(d, (Point2i){4, 5});
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(medium == 0x31f392ebab40b227ULL);
+    EXPECT_TRUE(shadow == 0x7c26e92feb2ee593ULL);
+    EXPECT_TRUE(direction == 0xae3142605a676da3ULL);
+#else
+    EXPECT_TRUE(medium == 0xda322d0622415610ULL);
+    EXPECT_TRUE(shadow == 0x6111707d18ca8fe3ULL);
+    EXPECT_TRUE(direction == 0xd3ae0236adeafd1fULL);
+#endif
+}
+
 static void test_sobol_medium_wavefront_parity(void) {
     /* 1. Deterministic bit-exact Sobol init/clone/wf_sampler_seek_cached check */
     static const PbrtRandomizeStrategy k_rands[] = {
@@ -853,6 +871,8 @@ int c_main(int argc, char **argv) {
     c_printf("=== P5-D C23 CPU Tiled Wavefront Integrator Test Suite (%d threads) ===\n",
              sys_parallel_nthreads());
 
+    if (!filter || c_streq(filter, "seeds"))
+        TEST_RUN(wavefront_seeds);
     if (!filter || c_streq(filter, "cornell"))
         TEST_RUN(cornell_box);
     if (!filter || c_streq(filter, "emissive"))

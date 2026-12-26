@@ -3321,6 +3321,17 @@ fn verifyFilmFiniteAndPositive(scene: *const sc.Scene, splat_scale: Float) !stru
     };
 }
 
+test "wavefront medium and shadow seeds preserve the raw ray components" {
+    const o = Vec3{ .x = 1.25, .y = -0.0, .z = -3.5 };
+    const d = Vec3{ .x = -0.75, .y = 0.5, .z = 0.25 };
+    const medium = hashRaySeed(o, 9.125, 3, 2);
+    const shadow = hashRaySeed(o, 1, 3, 991);
+    const direction = hashDirSeed(d, .{ .x = 4, .y = 5 });
+    try std.testing.expectEqual(@as(u64, if (Float == f64) 0x31f392ebab40b227 else 0xda322d0622415610), medium);
+    try std.testing.expectEqual(@as(u64, if (Float == f64) 0x7c26e92feb2ee593 else 0x6111707d18ca8fe3), shadow);
+    try std.testing.expectEqual(@as(u64, if (Float == f64) 0xae3142605a676da3 else 0xd3ae0236adeafd1f), direction);
+}
+
 test "samplerSeekCached matches startPixel across all dimension-indexed samplers" {
     const t = std.testing;
     const alloc = t.allocator;

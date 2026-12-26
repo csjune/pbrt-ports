@@ -1,5 +1,7 @@
 # Seven CPU renderers: correctness checks before timing
 
+**Historical baseline.** For the test-only reference update, new regressions and remaining pixel differences see the [CPU correctness follow-up](CPU_PARITY.md). The numbers below refer to the original builds.
+
 **Scope:** Linux x86-64, CPU `v4` at `25a92cf`, port changes through `f9f599f`. This is a correctness report, **not a benchmark or a PGO result**. No previous performance samples count toward this run. See the [build policy](V4_REFERENCE.md), [precision boundaries](PRECISION.md), [feature matrix](OPTIMIZATIONS.md), and [tests and commands](V4_PARITY_TESTS.md#seven-way-checks-against-25a92cf).
 
 The comparisons answer three different questions:

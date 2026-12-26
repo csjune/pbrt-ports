@@ -1,6 +1,6 @@
 # Regression Tests by CPU Port Defect
 
-[Seven-way non-PGO results](CPU_PREFLIGHT.md) · [CPU reference selection](V4_REFERENCE.md) · [Numerical precision & parity policy](PRECISION.md) · [Cross-port optimization matrix](OPTIMIZATIONS.md)
+[Seven-way non-PGO results](CPU_PARITY.md) · [CPU reference selection](V4_REFERENCE.md) · [Numerical precision & parity policy](PRECISION.md) · [Cross-port optimization matrix](OPTIMIZATIONS.md)
 
 Unit tests feed identical inputs directly into individual functions. Defects that cannot be isolated in a single function—parser configuration, RNG consumption order, medium boundaries, repeatability—are covered by passing small scenes to the real executables. This does not automatically imply identical results across different CPU compilers and math libraries.
 
@@ -22,7 +22,7 @@ python3 tools/check_path_parity.py "$PORT" "$REF" --scenes "$SCENES" --case nigh
 ```
 
 - [157-input generator](../tools/parity_cases.py) and [shared CLI check](../tools/check_parity_cli.py): the default 104 checks cover 87 setting-delta pairs, 16 standalone inputs, and a clip-plane black-image check. All decode FP32 PFM outputs and verify dimensions and finite values. Black images are allowed only for the two specified clip-plane renders. `--strict` also compares changed-pixel counts against upstream and separately checks exact RGB numerical agreement on all 157 images; matching whether a pair changes does not guarantee numerical agreement.
-- [Path comparison](../tools/check_path_parity.py): 46 generated candidate/reference pairs and two same-binary repeats, plus 3 external cases when `--scenes` is given. Defaults to seed 0 and 1 thread. In the default and energy modes, `--seeds N` compares images averaged across seeds `0` through `N−1`. Surface cases default to 32 spp; SPPM uses fixed per-grid budgets; MLT uses a separate mutation budget; external night (160×85) and cloud (24×16) cases use 128 spp. `--case` can be repeated.
+- [Path comparison](../tools/check_path_parity.py): 49 generated candidate/reference pairs and two same-binary repeats, plus 3 external cases when `--scenes` is given. Defaults to seed 0 and 1 thread. In the default and energy modes, `--seeds N` compares images averaged across seeds `0` through `N−1`. Surface cases default to 32 spp; SPPM uses fixed per-grid budgets; MLT uses a separate mutation budget; external night (160×85) and cloud (24×16) cases use 128 spp. `--case` can be repeated.
 - For a reference rebuild use `--exact`: compare the FP32 RGB payload **per seed**, including signed zero, rather than the PFM header or an average. `--max-rel-mean PCT` instead checks the mean RGB change in percent. These options are mutually exclusive. With neither option, MAE `1e-5` is a diagnostic threshold for spotting sample-path divergence, not a test for statistical energy bias.
 - `*_repeat` runs the **same port** twice in fresh processes (seed 0 normally; every selected seed with `--exact`). Upstream's mixed-material key includes object addresses, so those scenes are tested for repeatability only.
 - Comparisons report `FAIL` (value mismatch) or `ERROR` (execution, file or format error) without an expected-failure list. The default 104 port CLI checks need no upstream executable. See the [reference policy](V4_REFERENCE.md) for the separate CI comparisons against C and v4.
@@ -39,8 +39,34 @@ The spectral table comparison command takes upstream `rgb2spec_opt` C++ output a
 | Medium tracking | First and second collisions, no-medium surface and absorption-only controls | [v4o](../v4o/src/pbrt/media_test.cpp), [C#](../cs/tests/Pbrt.Tests/MediaTests.cs), [C](../c/tests/test_media_lights.c), [LL](../ll/tests/test_parity_fixes.ll), `fog_point*`, `fog_neutral*`, `fog_clear`, `fog_absorption` |
 | Triangle area lights | Spherical coordinates, cosine weights, normals, position error, shadow seed, area fallback | [v4o sampling](../v4o/src/pbrt/util/sampling_test.cpp) · [shapes](../v4o/src/pbrt/shapes_test.cpp) · [lights](../v4o/src/pbrt/lights_test.cpp), [C# sampling](../cs/tests/Pbrt.Tests/Util/SamplingTests.cs) · [shapes](../cs/tests/Pbrt.Tests/ShapesTests.cs), [C](../c/tests/test_media_lights.c), [LL sampling](../ll/tests/test_core.ll) · [VolPath](../ll/tests/test_phase5.ll), `fog_tri_single`, `fog_tri_pair`, `fog_area`, `fog_point` |
 | Surface, grid & NanoVDB media | Rough conductor reflection & surface `wo`, `ApplyInverse(Ray)` error & boundary DDA, disk/EqualArea/infinite-light `pLight` FMA, NanoVDB trilinear/majorant | [v4o BSDF](../v4o/src/pbrt/bsdfs_test.cpp) · [media](../v4o/src/pbrt/media_test.cpp), [C# BSDF](../cs/tests/Pbrt.Tests/BsdfsTests.cs) · [media](../cs/tests/Pbrt.Tests/MediaTests.cs), [C optics](../c/tests/test_core_optics.c) · [media](../c/tests/test_media_lights.c), [LL math](../ll/tests/test_math.ll) · [VolPath](../ll/tests/test_phase5.ll), and `lml-ext/tests/test_nanovdb.ll`, `fog_surface`, `homogeneous`, `grid_point`, `grid`, `nanovdb` |
-| Coating, dielectric, conductor & AreaLight | `Frame::FromLocal`, rough dielectric `Sample_f` split-Z dot, `TrowbridgeReitz`/`Conductor` PDF, `Refract` compensated dot, `DiffuseAreaLight::SampleLi` `y`-first normalize | [v4o](../v4o/src/pbrt/bsdfs_test.cpp) · [C# BSDF](../cs/tests/Pbrt.Tests/BsdfsTests.cs) · [C# lights](../cs/tests/Pbrt.Tests/LightsTests.cs) · [C optics](../c/tests/test_core_optics.c) · [LL core](../ll/tests/test_core.ll) · [LL math](../ll/tests/test_math.ll), `cc*`, `cd*` |
+| Coating, dielectric, conductor & AreaLight | Local BSDF frames, rough dielectric `Sample_f`, `TrowbridgeReitz`/`Conductor` PDF, `Refract` normal dot, `DiffuseAreaLight::SampleLi` normalization | [v4o](../v4o/src/pbrt/bsdfs_test.cpp) · [C# BSDF](../cs/tests/Pbrt.Tests/BsdfsTests.cs) · [C# lights](../cs/tests/Pbrt.Tests/LightsTests.cs) · [C optics](../c/tests/test_core_optics.c) · [LL core](../ll/tests/test_core.ll) · [LL math](../ll/tests/test_math.ll), `cc*`, `cd*` |
 | Spectral table generation (`rgb2spec_opt`) | Uncontracted fit, host vs Zero-CRT `cbrt`, four complete shipped tables vs matching generated CPU sources | [test_parity.py](../tools/test_parity.py) `test_rgb2spec_opt_res16_parity`, [check_rgb_tables.py](../tools/check_rgb_tables.py) |
+
+### Current seven-way checks
+
+Run the following with **FP32** non-PGO builds, once per port, to reproduce the 15 direct CPU checks in [CI](../.github/workflows/ci.yml). The complete default suite has 49 different-renderer checks and two same-renderer repeats. The second command measures the strict four-seed residuals in either precision, **not** the separate ±4% energy gate. See the [measured failures](CPU_PARITY.md#limits-and-diagnostics).
+
+```sh
+python3 tools/check_path_parity.py --case fog_flat_point --case fog_flat_area \
+    --case grid_two --case grid --case grid_point --case fog_surface --case fog_area \
+    --case homogeneous --case cc --case cd --case ccmd --case cdmd --case cc_front \
+    --case cc_direct --case cc_flat "$PORT" "$REF"
+python3 tools/check_path_parity.py "$PORT" "$REF" --spp 128 --seeds 4
+```
+
+| Regression | Repro → change | Entry point |
+|---|---|---|
+| Mixed temperature/density extents; empty event draw | `df57180` → `4d6d76c`, `49e56b9` → `179567e` | [C](../c/tests/test_media_lights.c), [Zig](../zig/src/geo/media.zig), `explosion` |
+| Subsurface entry footprint | `42e80f6` → `a5751ca` | [LL scene](../ll/tests/test_phase5.ll), `head` |
+| Disk/hemisphere and filter table | `0c78cef` → `dfaab72`, `7976ff2` → `922b61f` | [C camera](../c/tests/test_tex_film.c), [C# filters](../cs/tests/Pbrt.Tests/FiltersTests.cs), [LL math](../ll/tests/test_math.ll), [v4o sampling](../v4o/src/pbrt/util/sampling_test.cpp) |
+| Emitter and phase | `e7c8f3a` → `d6c7c6e`, `b5c913e` → `df39bf6` | `fog_tri_single`, `fog_tri_pair`, `fog_point_two`, `fog_point_six` |
+| Triangle receivers and sphere | `3b87068` → `511378b`, `8fd2a9b` → `0cd6d9a` | `fog_flat_point`, `fog_flat_area`, `fog_area`, [C](../c/tests/test_geo_bvh.c), [C#](../cs/tests/Pbrt.Tests/ShapesTests.cs) |
+| Frames, Fresnel, BSDF and PDF | `5856c11`, `5b3febf` → `40b7a36` | `cc*`, `cd*`, [cpp](../cpp/src/pbrt/bsdfs_test.cpp), [LL](../ll/tests/test_core.ll) |
+| Grid entry, LL light sampling | `10bc25c` → `0f39a0c`, `c394d48` → `672ae5b` | `grid_two`, `grid`, `homogeneous`, [LL](../ll/tests/test_core.ll) |
+| Double near plane and secondary shadow | `04c7628` → `20beb72`, `lml-ext` `e0dabc2` → `db2f7a2`, pin `ff49b6b` | [LL double camera](../ll/tools/gen_fp64.py), [LL shadow](../ll/tests/test_phase5.ll), [Zig](../zig/src/core/film_camera.zig), [C](../c/tests/test_tex_film.c) |
+| Coefficient generation, not just shipped tables | `eab8407` → `fcdfb87` | `test_rgb2spec_opt_res16_parity` with `PBRT_REQUIRE_RGB2SPEC_PARITY=all` |
+
+The original checks below remain useful. `00e1cdb` fixed [15 CPU test oracles](CPU_PARITY.md#reference-tests) without changing the renderer in `25a92cf`.
 
 ### Seven-way checks against `25a92cf`
 

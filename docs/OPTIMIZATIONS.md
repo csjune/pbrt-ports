@@ -15,8 +15,8 @@ The reference is the parent repository’s [pinned `v4` fork](V4_REFERENCE.md), 
 | [Zig](../zig/README.md) | CWBVH8, Tri8 / AlphaTri8 | On | Zero-CRT Zig | ReleaseFast, no offline training |
 
 - **Storage and precision:** Eight-way bounds are conservative; the table does not imply that FP64 uses FP32-packed nodes. For example, [Zig](../zig/src/geo/bvh.zig) uses unquantized FP64 bounds. A retained fallback or area emitter may require the original positions even when compaction is enabled.
-- **Arithmetic:** Sharing an acceleration structure does not imply identical shading math. [cpp](../cpp/src/pbrt/util/sampling.cpp) uses a dedicated FP32 spherical-triangle half-chord reduction. The [six ports](PRECISION.md) use common RGB table bytes and explicit polynomial FMA, not a fused visible-wavelength inverse. The standalone fitters have two cube-root families.
-- **Comparison:** [Seven-way checks](CPU_PREFLIGHT.md) use **no native PGO training**. C# still uses its normal Release runtime. A [seven-way plan](../tools/README.md) needs a new output directory; five-way timings and checkpoints are not inputs. No historical speedup below is extrapolated to `cpp` or `zig`.
+- **Arithmetic:** Sharing an acceleration structure does not imply identical shading math. [cpp](../cpp/src/pbrt/util/sampling.cpp) uses a dedicated FP32 spherical-triangle half-chord reduction. The [six ports](PRECISION.md) use common RGB table bytes and explicit polynomial FMA, not a fused visible-wavelength inverse. The [standalone Lab fitters](CPU_PARITY.md#numerical-contracts-and-tests) now agree across both runtime families.
+- **Comparison:** [Seven-way checks](CPU_PARITY.md) use **no native PGO training**. C# still uses its normal Release runtime. A [seven-way plan](../tools/README.md) needs a new output directory; five-way timings and checkpoints are not inputs. No historical speedup below is extrapolated to `cpp` or `zig`.
 
 ## Historical feature matrix
 

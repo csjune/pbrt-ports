@@ -159,6 +159,7 @@ declare void @pbrt_subsurface_from_diffuse(ptr, <4 x float>, <4 x float>, ptr, p
 @t_fix7 = private unnamed_addr constant [30 x i8] c"parity/fix7_disp_eta_term_sec\00", align 1
 @t_fix8 = private unnamed_addr constant [30 x i8] c"parity/fix8_tabulated_bssrdf\00\00", align 1
 @t_fix9 = private unnamed_addr constant [31 x i8] c"parity/fix9_cond_tex_refl_eval\00", align 1
+@t_tri_ns = private unnamed_addr constant [31 x i8] c"parity/triangle_shading_normal\00", align 1
 @t_fix10 = private unnamed_addr constant [31 x i8] c"parity/fix10_tri_n_bump_sh_tan\00", align 1
 @t_fix11 = private unnamed_addr constant [34 x i8] c"parity/fix11_halton_dp_filtersamp\00", align 1
 
@@ -1127,6 +1128,29 @@ entry:
   %ok_h2 = icmp ne i32 %h2, 0
   %ok_flag0 = icmp eq i32 %f11_1, 7
   %ok_flag1 = icmp eq i32 %f11_2, 1073741831 ; 7 | (1 << 30)
+
+  ; At weights (1/4, 1/4, 1/2), the three identical normals reproduce
+  ; N exactly. v4 rounds each square before the sum: in FP32 the result
+  ; has z=0x1.f06aa8p-1, not 0x1.f06aa6p-1. Check both Float widths.
+  %tilt = call %struct.Vec3f @pbrt_vec3_make(float 0xBFCC5F2240000000, float 0x3F9439AE00000000, float 0x3FEC330000000000)
+  store %struct.Vec3f %tilt, ptr %n0p, align 4
+  store %struct.Vec3f %tilt, ptr %n1p, align 4
+  store %struct.Vec3f %tilt, ptr %n2p, align 4
+  %tilt_hit = call i32 @pbrt_tri_intersect(ptr %mesh, i32 7, i32 0, %struct.Vec3f %ro, %struct.Vec3f %rd, float 10.0, ptr %si_hit2)
+  %tilt_zp = getelementptr %struct.SurfaceInteraction, ptr %si_hit2, i64 0, i32 4, i32 2
+  %tilt_z = load float, ptr %tilt_zp, align 4
+  %xx = fmul float 0xBFCC5F2240000000, 0xBFCC5F2240000000
+  %yy = fmul float 0x3F9439AE00000000, 0x3F9439AE00000000
+  %zz = fmul float 0x3FEC330000000000, 0x3FEC330000000000
+  %xy = fadd float %xx, %yy
+  %xyz = fadd float %xy, %zz
+  %length = call float @llvm.sqrt.f32(float %xyz)
+  %expected_z = fdiv float 0x3FEC330000000000, %length
+  %tilt_eq = fcmp oeq float %tilt_z, %expected_z
+  %tilt_ok = zext i1 %tilt_eq to i32
+  %tilt_result = and i32 %tilt_ok, %tilt_hit
+  call void @lml_test_record(ptr @t_tri_ns, i32 %tilt_result)
+  store %struct.Vec3f %nz, ptr %n0p, align 4
 
   ; Collapsed UVs with non-collinear normals still have a normal frame.
   store [3 x %struct.Vec2f] zeroinitializer, ptr %zero_uvs, align 4

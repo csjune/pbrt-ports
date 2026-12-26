@@ -62,6 +62,14 @@ TEST(RGBColorSpace, RGBTableInterpolation) {
     check({.2f, .65f, .65f}, -6.198007031e-5f, .06150522083f, -14.8211689f);
     check({.93f, .51f, .47f}, 6.548712554e-5f, -.06423287839f, 15.60063934f);
 }
+#else
+TEST(RGBColorSpace, RGBTableCoordinates) {
+    // Float coefficients, but float coordinates and scale differences in v4.
+    auto p = RGBColorSpace::sRGB->ToRGBCoeffs(RGB(.6f, .65f, .7f));
+    EXPECT_EQ(p.C0(), 4.0673048030033817e-07);
+    EXPECT_EQ(p.C1(), -0.0015962886834243685);
+    EXPECT_EQ(p.C2(), 1.061770000109487);
+}
 #endif
 
 TEST(RGBColorSpace, RGBXYZ) {

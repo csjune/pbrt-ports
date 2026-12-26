@@ -877,19 +877,19 @@ def patch_test_math_ll(text: str) -> str:
         "  %pre = call double @pbrt_sample_visible_wavelength(double 0.9999)",
         "test_math.ll visible pre",
     )
-    s = must_replace(
-        s,
-        """  %aok = fcmp oeq double %c0, %a
-  %bok = fcmp oeq double %c1, %b
-  %cok = fcmp oeq double %c2, %c""",
-        """  %aok_i = call i32 @near_f32(double %c0, double %a, double 1.0e-8)
-  %bok_i = call i32 @near_f32(double %c1, double %b, double 1.0e-6)
-  %cok_i = call i32 @near_f32(double %c2, double %c, double 1.0e-4)
-  %aok = icmp ne i32 %aok_i, 0
-  %bok = icmp ne i32 %bok_i, 0
-  %cok = icmp ne i32 %cok_i, 0""",
-        "test_math.ll check_rgb_coeffs FP64",
-    )
+    # v4 RGBToSpectrumTable: FP32 coordinates, then binary64 interpolation.
+    # Match the same four FP32 RGB inputs as test_math.ll without a tolerance.
+    for fp32, fp64 in (
+        ("double 0x3E9B4BC600000000, double 0xBF5A275F20000000, double 0x3FF0FD0600000000)",
+         "double 4.0673048030033817e-07, double -0.0015962886834243685, double 1.061770000109487)"),
+        ("double 0x3F12599080000000, double 0xBFB09E5300000000, double 0x402BB74CA0000000)",
+         "double 6.9999169082376469e-05, double -0.064915833676972234, double 13.858006565459679)"),
+        ("double 0xBF103F6980000000, double 0x3FAF7D9CC0000000, double 0xC02DA47040000000)",
+         "double -6.1980080117895106e-05, double 0.061505233775129273, double -14.821171103240086)"),
+        ("double 0x3F112AC440000000, double 0xBFB07190E0000000, double 0x402F338700000000)",
+         "double 6.5487128557342741e-05, double -0.064232885726141484, double 15.600641522591417)"),
+    ):
+        s = must_replace(s, fp32, fp64, "test_math.ll RGB lookup FP64")
     s = must_replace(
         s,
         """  %eq = fcmp oeq double %lam, %ref

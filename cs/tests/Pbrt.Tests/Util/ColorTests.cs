@@ -38,6 +38,15 @@ public class RGBColorSpaceTests
         Assert.Equal(c1, p.C1);
         Assert.Equal(c2, p.C2);
     }
+#else
+    [Fact]
+    public void RGBTableCoordinates()
+    {
+        var p = RGBColorSpace.sRGB.ToRGBCoeffs(new RGB(.6f, .65f, .7f));
+        Assert.Equal(4.0673048030033817e-07, p.C0);
+        Assert.Equal(-0.0015962886834243685, p.C1);
+        Assert.Equal(1.061770000109487, p.C2);
+    }
 #endif
 
     [Fact]

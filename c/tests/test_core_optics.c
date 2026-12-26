@@ -639,6 +639,12 @@ static void test_visible_wavelength_pdf(void) {
  * Exercise the floor color, red dominance, a G/B tie and non-dyadic offsets. */
 static void test_rgb_table_interpolation(void) {
     const RGBColorSpace *space = pbrt_colorspace_get(PBRT_CS_SRGB);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    RGBSigmoidPoly floor_rgb = pbrt_rgb2spec_lookup(space, vec3(.6f, .65f, .7f));
+    EXPECT_TRUE(floor_rgb.c0 == 4.0673048030033817e-07);
+    EXPECT_TRUE(floor_rgb.c1 == -0.0015962886834243685);
+    EXPECT_TRUE(floor_rgb.c2 == 1.061770000109487);
+#endif
     static const struct { Vec3f rgb; RGBSigmoidPoly expected; } cases[] = {
         {{PBRT_F(.6), PBRT_F(.65), PBRT_F(.7)}, {PBRT_F(4.067419468e-7), -PBRT_F(.001596300979), PBRT_F(1.0617733)}},
         {{PBRT_F(.8), PBRT_F(.2), PBRT_F(.1)}, {PBRT_F(6.999916513e-5), -PBRT_F(.06491583586), PBRT_F(13.85800648)}},

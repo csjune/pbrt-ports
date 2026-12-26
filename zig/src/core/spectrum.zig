@@ -1034,6 +1034,10 @@ test "CPU sRGB floor interpolation and sigmoid before roulette" {
     if (Float == f32) {
         try std.testing.expectEqual(@as(Float, 4.067419468e-7), poly.c0);
         try std.testing.expectEqual(@as(Float, -0.001596300979), poly.c1);
+    } else {
+        try std.testing.expectEqual(@as(Float, 4.0673048030033817e-07), poly.c0);
+        try std.testing.expectEqual(@as(Float, -0.0015962886834243685), poly.c1);
+        try std.testing.expectEqual(@as(Float, 1.061770000109487), poly.c2);
     }
     var swl = sampleVisibleWavelengths(0.5);
     swl.lambda = .{ 443.08682, 469.13367, 464.40857, 500.0 };

@@ -575,15 +575,9 @@ warp:
 
 define internal float @hg_one_minus_square(float %g) alwaysinline nounwind memory(none) {
 entry:
-  ; At the clamp endpoints the CPU reference folds the rounded g square.
-  %ag = call float @llvm.fabs.f32(float %g)
-  %edge = fcmp oeq float %ag, 0x3FEFAE1480000000
   %g2 = fmul float %g, %g
   %rounded = fsub float 1.0, %g2
-  %neg = fneg float %g
-  %fused = call float @llvm.fma.f32(float %neg, float %g, float 1.0)
-  %result = select i1 %edge, float %rounded, float %fused
-  ret float %result
+  ret float %rounded
 }
 
 define dso_local float @pbrt_hg_p(float %cos_theta, float %g_in) nounwind memory(none) {
@@ -593,9 +587,11 @@ entry:
   %g = call float @pbrt_clampf(float %g0, float 0xBFEFAE1480000000, float 0x3FEFAE1480000000)
   %num = call float @hg_one_minus_square(float %g)
   %n = fmul float 0x3FB45F3060000000, %num
-  %one_plus = call float @llvm.fma.f32(float %g, float %g, float 1.0)
+  %one_plus_prod = fmul float %g, %g
+  %one_plus = fadd float 1.0, %one_plus_prod
   %twog = fmul float 2.0, %g
-  %d = call float @llvm.fma.f32(float %twog, float %cos_theta, float %one_plus)
+  %d_prod = fmul float %twog, %cos_theta
+  %d = fadd float %one_plus, %d_prod
   %sq = call float @lml_safe_sqrtf(float %d)
   %d32 = fmul float %d, %sq
   %res = fdiv float %n, %d32
@@ -623,11 +619,14 @@ do_aniso:
   %twog = fmul float 2.0, %g
   %one_plus_g = fadd float 1.0, %g
   %ntwog = fneg float %twog
-  %den = call float @llvm.fma.f32(float %ntwog, float %u0, float %one_plus_g)
+  %den_prod = fmul float %ntwog, %u0
+  %den = fadd float %one_plus_g, %den_prod
   %sqt = fdiv float %omg2, %den
   %nsqt = fneg float %sqt
-  %one_plus_g2 = call float @llvm.fma.f32(float %g, float %g, float 1.0)
-  %num = call float @llvm.fma.f32(float %nsqt, float %sqt, float %one_plus_g2)
+  %one_plus_g2_prod = fmul float %g, %g
+  %one_plus_g2 = fadd float 1.0, %one_plus_g2_prod
+  %num_prod = fmul float %nsqt, %sqt
+  %num = fadd float %one_plus_g2, %num_prod
   %scale = fdiv float -1.0, %twog
   %ct_a = fmul float %scale, %num
   br label %build_dir
@@ -637,7 +636,8 @@ build_dir:
   %pdf = call float @pbrt_hg_p(float %ct_raw, float %g)
   %ct = call float @pbrt_clampf(float %ct_raw, float -1.0, float 1.0)
   %nct = fneg float %ct_raw
-  %s2 = call float @llvm.fma.f32(float %nct, float %ct_raw, float 1.0)
+  %s2_prod = fmul float %nct, %ct_raw
+  %s2 = fadd float 1.0, %s2_prod
   %st = call float @lml_safe_sqrtf(float %s2)
   %phi = fmul float 0x401921FB60000000, %u1
   %sincos = call {float, float} @lml_sampling_sincosf(float %phi)
@@ -658,17 +658,22 @@ build_dir:
   %sx = fmul float %sign, %x
   %sxx = fmul float %sx, %x
   %y2 = fmul float %y, %y
-  %xx = call float @llvm.fma.f32(float %sxx, float %a, float 1.0)
-  %yy = call float @llvm.fma.f32(float %y2, float %a, float %sign)
+  %xx_prod = fmul float %sxx, %a
+  %xx = fadd float 1.0, %xx_prod
+  %yy_prod = fmul float %y2, %a
+  %yy = fadd float %sign, %yy_prod
   %sb = fmul float %sign, %b
   %nsx = fneg float %sx
   %ny = fneg float %y
   %tx = fmul float %lx, %xx
   %ty = fmul float %lx, %sb
   %tz = fmul float %lx, %nsx
-  %bx = call float @llvm.fma.f32(float %ly, float %b, float %tx)
-  %by = call float @llvm.fma.f32(float %ly, float %yy, float %ty)
-  %bz = call float @llvm.fma.f32(float %ly, float %ny, float %tz)
+  %bx_prod = fmul float %ly, %b
+  %bx = fadd float %tx, %bx_prod
+  %by_prod = fmul float %ly, %yy
+  %by = fadd float %ty, %by_prod
+  %bz_prod = fmul float %ly, %ny
+  %bz = fadd float %tz, %bz_prod
   %zx = fmul float %ct, %x
   %zy = fmul float %ct, %y
   %zz = fmul float %ct, %z

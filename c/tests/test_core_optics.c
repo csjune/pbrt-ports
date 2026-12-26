@@ -675,12 +675,19 @@ static void test_phase_samples(void) {
     static const struct { Float g, u, v, x, y, z, pdf; } cases[] = {
         {PBRT_F(0.0), PBRT_F(0.934499979), PBRT_F(0.3199999928), -PBRT_F(0.5513328314), -PBRT_F(0.006483316422), -PBRT_F(0.8342601657), PBRT_F(0.07957746834)},
         {PBRT_F(0.0), PBRT_F(0.125), PBRT_F(0.5625), -PBRT_F(0.2727907598), PBRT_F(0.1979427636), PBRT_F(0.9414902329), PBRT_F(0.07957746834)},
-        {PBRT_F(0.001000000047), PBRT_F(0.0), PBRT_F(0.1000000015), -PBRT_F(0.3600000143), -PBRT_F(0.4799999893), -PBRT_F(0.8000000119), PBRT_F(0.07981660217)},
+        {1e-3f, PBRT_F(0.0), PBRT_F(0.1000000015), -PBRT_F(0.3600000143), -PBRT_F(0.4799999893), -PBRT_F(0.8000000119), PBRT_F(0.07981660217)},
         {PBRT_F(0.6499999762), PBRT_F(0.934499979), PBRT_F(0.3199999928), -PBRT_F(0.371520102), PBRT_F(0.926295042), -PBRT_F(0.06285208464), PBRT_F(0.01966088638)},
         {-PBRT_F(0.6999999881), PBRT_F(0.125), PBRT_F(0.5625), -PBRT_F(0.7097543478), -PBRT_F(0.1221822724), PBRT_F(0.6937723756), PBRT_F(0.03278919309)},
         {PBRT_F(0.9900000095), PBRT_F(1.0), PBRT_F(0.1000000015), PBRT_F(0.3617928326), PBRT_F(0.4811220169), PBRT_F(0.7985158563), PBRT_F(0.0002009482705)},
         {-PBRT_F(0.9900000095), PBRT_F(0.0), PBRT_F(0.1000000015), -PBRT_F(0.3582048118), -PBRT_F(0.478874743), -PBRT_F(0.8014788032), PBRT_F(0.0002009482705)},
     };
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    /* The CPU comparison is against the promoted 1e-3f, not binary64 0.001. */
+    Float edge_pdf;
+    Vec3f edge_wi = pbrt_sample_hg(wo, 0.001, vec2(0, 0.1), &edge_pdf);
+    EXPECT_TRUE(edge_wi.x == wo.x && edge_wi.y == wo.y && edge_wi.z == wo.z);
+    EXPECT_TRUE(cf_fabs(edge_pdf - 0.079339136462340601) < 1e-14);
+#endif
     for (usize i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         Float pdf;
         Vec3f wi = pbrt_sample_hg(wo, cases[i].g, vec2(cases[i].u, cases[i].v), &pdf);

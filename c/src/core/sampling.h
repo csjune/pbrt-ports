@@ -218,39 +218,34 @@ PBRT_INLINE Float pbrt_sample_trimmed_logistic(Float u, Float s, Float a, Float 
     return cf_clamp(x, a, b);
 }
 
-/* At the two clamp endpoints the reference folds a rounded square. */
-PBRT_INLINE Float pbrt_hg_one_minus_square(Float g) {
-    return cf_fabs(g) == PBRT_F(0.99) ? PBRT_F(1.0) - PBRT_F(0.99) * PBRT_F(0.99) : cf_fma(-g, g, PBRT_F(1.0));
-}
-
 PBRT_INLINE Float pbrt_hg_p(Float cos_theta, Float g) {
     g = cf_clamp(g, -PBRT_F(0.99), PBRT_F(0.99));
-    Float denom = cf_fma(PBRT_F(2.0) * g, cos_theta, cf_fma(g, g, PBRT_F(1.0)));
-    return PBRT_INV_4PI * pbrt_hg_one_minus_square(g) / (denom * cf_safe_sqrt(denom));
+    Float denom = 1 + g * g + 2 * g * cos_theta;
+    return PBRT_INV_4PI * (1 - g * g) / (denom * cf_safe_sqrt(denom));
 }
 
 PBRT_INLINE Vec3f pbrt_sample_hg(Vec3f wo, Float g, Vec2f u, Float *pdf) {
     g = cf_clamp(g, -PBRT_F(0.99), PBRT_F(0.99));
     Float cos_theta;
-    if (cf_fabs(g) < PBRT_F(1e-3)) {
+    if (cf_fabs(g) < 1e-3f) {
         cos_theta = PBRT_F(1.0) - PBRT_F(2.0) * u.x;
     } else {
-        Float sq = pbrt_hg_one_minus_square(g) / cf_fma(-PBRT_F(2.0) * g, u.x, PBRT_F(1.0) + g);
-        cos_theta = (-PBRT_F(1.0) / (PBRT_F(2.0) * g)) * cf_fma(-sq, sq, cf_fma(g, g, PBRT_F(1.0)));
+        Float sq = (1 - g * g) / (1 + g - 2 * g * u.x);
+        cos_theta = (-PBRT_F(1.0) / (PBRT_F(2.0) * g)) * (1 + g * g - sq * sq);
     }
     if (pdf) *pdf = pbrt_hg_p(cos_theta, g);
-    Float sin_theta = cf_safe_sqrt(cf_fma(-cos_theta, cos_theta, PBRT_F(1.0)));
+    Float sin_theta = cf_safe_sqrt(1 - cos_theta * cos_theta);
     Vec2f az = pbrt_azimuth_direction(PBRT_F(2.0) * PBRT_PI * u.y);
     Float x = sin_theta * az.x, y = sin_theta * az.y;
     Float z = cf_clamp(cos_theta, -PBRT_F(1.0), PBRT_F(1.0));
     /* The reference HG frame rounds the axial product separately. */
     Float sign = cf_copysign(PBRT_F(1.0), wo.z);
     Float a = -PBRT_F(1.0) / (sign + wo.z), b = wo.x * wo.y * a;
-    Float xx = cf_fma(sign * wo.x * wo.x, a, PBRT_F(1.0)), yy = cf_fma(wo.y * wo.y, a, sign);
+    Float xx = 1 + sign * wo.x * wo.x * a, yy = sign + wo.y * wo.y * a;
     Vec3f axial = v3_scale(wo, z);
-    return (Vec3f){cf_fma(y, b, x * xx) + axial.x,
-                   cf_fma(y, yy, x * (sign * b)) + axial.y,
-                   cf_fma(y, -wo.y, x * (-sign * wo.x)) + axial.z};
+    return (Vec3f){x * xx + y * b + axial.x,
+                   x * (sign * b) + y * yy + axial.y,
+                   x * (-sign * wo.x) + y * (-wo.y) + axial.z};
 }
 
 i32 pbrt_sample_discrete(const Float *weights, i32 n, Float u, Float *pmf, Float *u_remapped);

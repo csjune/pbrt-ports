@@ -927,6 +927,15 @@ def patch_test_math_ll(text: str) -> str:
                       double -0.36, double -0.48, double -0.80, double 0x3F2A56B480000000)""",
         "test_math.ll check_hg g=+-0.99 FP64",
     )
+    # The float threshold promoted to double lies above the double literal.
+    s = must_replace(
+        s,
+        "  call void @check_hg(double 0x3F50624DE0000000, double 0.0, double 0x3FB99999A0000000,",
+        """  call void @check_hg(double 0x3F50624DD2F1A9FC, double 0.0, double 0x3FB99999A0000000,
+                      double 0.36, double 0.48, double 0.80, double 0.079339136462340601)
+  call void @check_hg(double 0x3F50624DE0000000, double 0.0, double 0x3FB99999A0000000,""",
+        "test_math.ll check_hg double below promoted 1e-3f",
+    )
     s = must_replace(
         s,
         """  %cxi = call i32 @near_f32(double %rx, double %x, double 1.0e-6)
@@ -5488,6 +5497,17 @@ def avoid_truncdfhf2(s: str) -> str:
     )
 
 
+def patch_scattering_ll(text: str) -> str:
+    # SampleHenyeyGreenstein compares against the float literal 1e-3f even
+    # for double g. The generic decimal upgrade would move the branch.
+    return must_replace(
+        generic_transform(text),
+        "%iso = fcmp olt double %ag, 0x3F50624DD2F1A9FC",
+        "%iso = fcmp olt double %ag, 0x3F50624DE0000000",
+        "scattering.ll HG isotropic threshold",
+    )
+
+
 def patch_005_ll(text: str) -> str:
     return generic_transform(text).replace("0x3FA99999A0000000", "0x3FA999999999999A")
 
@@ -5602,6 +5622,7 @@ def main() -> None:
     special = {
         "lib/math/float_bits.ll": patch_float_bits_ll,
         "lib/math/spectrum.ll": patch_spectrum_ll,
+        "lib/math/scattering.ll": patch_scattering_ll,
         "lib/core/spherical_triangle.ll": patch_spherical_triangle_ll,
         "lib/core/curves.ll": patch_curves_ll,
         "lib/core/accel_extra.ll": patch_accel_extra_ll,

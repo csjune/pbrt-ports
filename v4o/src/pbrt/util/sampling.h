@@ -69,20 +69,10 @@ PBRT_CPU_GPU
 Point2f InvertSphericalRectangleSample(Point3f pRef, Point3f v00, Vector3f eu,
                                        Vector3f ev, Point3f pRect);
 
-// Keep evaluation and sampling on the same density. The CPU reference folds
-// the clamped endpoints with a rounded square; the interior uses a single FMA.
-PBRT_CPU_GPU inline Float HGOneMinusSquare(Float g) {
-    if (std::abs(g) == Float(.99)) {
-        constexpr Float bound = Float(.99);
-        return 1 - bound * bound;
-    }
-    return FMA(-g, g, Float(1));
-}
-
 PBRT_CPU_GPU inline Float HenyeyGreenstein(Float cosTheta, Float g) {
     g = Clamp(g, -.99, .99);
-    Float denom = FMA(2 * g, cosTheta, FMA(g, g, Float(1)));
-    return Inv4Pi * HGOneMinusSquare(g) / (denom * SafeSqrt(denom));
+    Float denom = 1 + Sqr(g) + 2 * g * cosTheta;
+    return Inv4Pi * (1 - Sqr(g)) / (denom * SafeSqrt(denom));
 }
 
 PBRT_CPU_GPU inline Vector3f SampleHenyeyGreenstein(Vector3f wo, Float g, Point2f u,
@@ -95,26 +85,21 @@ PBRT_CPU_GPU inline Vector3f SampleHenyeyGreenstein(Vector3f wo, Float g, Point2
     if (std::abs(g) < 1e-3f)
         cosTheta = 1 - 2 * u[0];
     else {
-        Float q = HGOneMinusSquare(g) / FMA(-2 * g, u[0], 1 + g);
-        cosTheta = (-1 / (2 * g)) * FMA(-q, q, FMA(g, g, Float(1)));
+        Float q = (1 - Sqr(g)) / (1 + g - 2 * g * u[0]);
+        cosTheta = (-1 / (2 * g)) * (1 + Sqr(g) - Sqr(q));
     }
     if (pdf)
         *pdf = HenyeyGreenstein(cosTheta, g);
 
-    Float sinTheta = SafeSqrt(FMA(-cosTheta, cosTheta, Float(1)));
+    Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
     Vector3f v = SphericalDirection(sinTheta, cosTheta, 2 * Pi * u[1]);
     // Frame::FromZ followed by FromLocal. These rounded directions feed both
     // the medium's next collision point and the layered random walk.
     Float sign = pstd::copysign(Float(1), wo.z);
     Float a = -1 / (sign + wo.z), b = wo.x * wo.y * a;
-    Vector3f x(FMA(sign * Sqr(wo.x), a, Float(1)), sign * b, -sign * wo.x);
-    Vector3f y(b, FMA(Sqr(wo.y), a, sign), -wo.y);
-    Vector3f xy(FMA(v.y, y.x, v.x * x.x), FMA(v.y, y.y, v.x * x.y),
-                FMA(v.y, y.z, v.x * x.z));
-    // -ffp-contract=fast may override the lexical pragma, even across
-    // statements. Round only the axial products before the final sum.
-    volatile Float zx = v.z * wo.x, zy = v.z * wo.y, zz = v.z * wo.z;
-    return Vector3f(xy.x + zx, xy.y + zy, xy.z + zz);
+    Vector3f x(1 + sign * Sqr(wo.x) * a, sign * b, -sign * wo.x);
+    Vector3f y(b, sign + Sqr(wo.y) * a, -wo.y);
+    return v.x * x + v.y * y + v.z * wo;
 }
 
 PBRT_CPU_GPU

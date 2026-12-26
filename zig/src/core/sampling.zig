@@ -258,26 +258,22 @@ pub inline fn sampleTrimmedLogistic(u: Float, s: Float, a: Float, b: Float) Floa
     return types.fclamp(sampleLogistic(uu, s), a, b);
 }
 
-pub inline fn hgOneMinusSquare(g: Float) Float {
-    return if (m.cfFabs(g) == 0.99) (1.0 - @as(Float, 0.99) * @as(Float, 0.99)) else m.cfFma(-g, g, 1.0);
-}
-
 pub inline fn hgP(cos_theta: Float, g_in: Float) Float {
     const g = types.fclamp(g_in, -0.99, 0.99);
-    const denom = m.cfFma(2.0 * g, cos_theta, m.cfFma(g, g, 1.0));
-    return types.inv_4pi * hgOneMinusSquare(g) / (denom * m.cfSafeSqrt(denom));
+    const denom = 1.0 + g * g + 2.0 * g * cos_theta;
+    return types.inv_4pi * (1.0 - g * g) / (denom * m.cfSafeSqrt(denom));
 }
 
 pub inline fn sampleHg(wo: Vec3, g_in: Float, u: Vec2, out_pdf: ?*Float) Vec3 {
     const g = types.fclamp(g_in, -0.99, 0.99);
-    const cos_theta: Float = if (m.cfFabs(g) < 1e-3)
+    const cos_theta: Float = if (m.cfFabs(g) < @as(f32, 1e-3))
         1.0 - 2.0 * u.x
     else blk: {
-        const sq = hgOneMinusSquare(g) / m.cfFma(-2.0 * g, u.x, 1.0 + g);
-        break :blk (-1.0 / (2.0 * g)) * m.cfFma(-sq, sq, m.cfFma(g, g, 1.0));
+        const sq = (1.0 - g * g) / (1.0 + g - 2.0 * g * u.x);
+        break :blk (-1.0 / (2.0 * g)) * (1.0 + g * g - sq * sq);
     };
     if (out_pdf) |p| p.* = hgP(cos_theta, g);
-    const sin_theta = m.cfSafeSqrt(m.cfFma(-cos_theta, cos_theta, 1.0));
+    const sin_theta = m.cfSafeSqrt(1.0 - cos_theta * cos_theta);
     const az = azimuthDirection(2.0 * types.pi * u.y);
     const x = sin_theta * az.x;
     const y = sin_theta * az.y;
@@ -285,13 +281,13 @@ pub inline fn sampleHg(wo: Vec3, g_in: Float, u: Vec2, out_pdf: ?*Float) Vec3 {
     const sign = m.cfCopysign(1.0, wo.z);
     const a = -1.0 / (sign + wo.z);
     const b = wo.x * wo.y * a;
-    const xx = m.cfFma(sign * wo.x * wo.x, a, 1.0);
-    const yy = m.cfFma(wo.y * wo.y, a, sign);
+    const xx = 1.0 + sign * wo.x * wo.x * a;
+    const yy = sign + wo.y * wo.y * a;
     const axial = wo.scale(z);
     return .{
-        .x = m.cfFma(y, b, x * xx) + axial.x,
-        .y = m.cfFma(y, yy, x * (sign * b)) + axial.y,
-        .z = m.cfFma(y, -wo.y, x * (-sign * wo.x)) + axial.z,
+        .x = x * xx + y * b + axial.x,
+        .y = x * (sign * b) + y * yy + axial.y,
+        .z = x * (-sign * wo.x) + y * (-wo.y) + axial.z,
     };
 }
 
@@ -2263,8 +2259,17 @@ test "cosine disk azimuth and independently rounded rim support" {
 }
 
 test "phase samples match CPU directions and the sampled PDF" {
-    if (Float != f32) return;
     const wo = Vec3.init(0.36, 0.48, 0.8);
+    if (Float == f64) {
+        // 0.001 is below the original 1e-3f threshold, its f32 promotion is not.
+        var pdf: Float = 0;
+        const uv = Vec2.init(0, 0.1);
+        try std.testing.expectEqual(wo, sampleHg(wo, 0.001, uv, &pdf));
+        try std.testing.expectApproxEqAbs(@as(Float, 0.079339136462340601), pdf, 1e-14);
+        try std.testing.expectEqual(Vec3.init(-0.36, -0.48, -0.8), sampleHg(wo, @as(f32, 1e-3), uv, &pdf));
+        try std.testing.expectApproxEqAbs(@as(Float, 0.079816602417079677), pdf, 1e-14);
+        return;
+    }
     const cases = [_][7]Float{
         .{ 0.0, 0.934499979, 0.3199999928, -0.5513328314, -0.006483316422, -0.8342601657, 0.07957746834 },
         .{ 0.0, 0.125, 0.5625, -0.2727907598, 0.1979427636, 0.9414902329, 0.07957746834 },

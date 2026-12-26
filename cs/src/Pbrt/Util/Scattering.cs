@@ -58,19 +58,11 @@ public static partial class Util
         return true;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float HGOneMinusSquare(Float g)
-    {
-        // At the clamped endpoints the CPU reference folds the rounded square.
-        const Float bound = (Float).99;
-        return FMath.Abs(g) == bound ? 1 - bound * bound : FMA(-g, g, 1);
-    }
-
     public static Float HenyeyGreenstein(Float cosTheta, Float g)
     {
         g = Clamp(g, -(Float).99, (Float).99);
-        Float denom = FMA(2 * g, cosTheta, FMA(g, g, 1));
-        return Inv4Pi * HGOneMinusSquare(g) / (denom * SafeSqrt(denom));
+        Float denom = 1 + g * g + 2 * g * cosTheta;
+        return Inv4Pi * (1 - g * g) / (denom * SafeSqrt(denom));
     }
 
     // The renderer and public sampler must agree on the actual sample density.

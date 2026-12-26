@@ -950,20 +950,20 @@ public static partial class Util
             cosTheta = 1 - 2 * u.x;
         else
         {
-            Float q = HGOneMinusSquare(g) / FMA(-2 * g, u.x, 1 + g);
-            cosTheta = (-1 / (2 * g)) * FMA(-q, q, FMA(g, g, 1));
+            Float q = (1 - g * g) / (1 + g - 2 * g * u.x);
+            cosTheta = (-1 / (2 * g)) * (1 + g * g - q * q);
         }
         pdf = HenyeyGreenstein(cosTheta, g);
-        Float sinTheta = SafeSqrt(FMA(-cosTheta, cosTheta, 1));
+        Float sinTheta = SafeSqrt(1 - cosTheta * cosTheta);
         Vector3f v = SphericalDirection(sinTheta, cosTheta, 2 * Pi * u.y);
 
         // CPU Frame.FromZ(wo).FromLocal(v) rounds the axial term separately.
         Float sign = FMath.CopySign(1, wo.z);
         Float a = -1 / (sign + wo.z), b = wo.x * wo.y * a;
-        Float xx = FMA(sign * Sqr(wo.x), a, 1), yy = FMA(Sqr(wo.y), a, sign);
-        return new Vector3f(FMA(v.y, b, v.x * xx) + v.z * wo.x,
-                            FMA(v.y, yy, v.x * (sign * b)) + v.z * wo.y,
-                            FMA(v.y, -wo.y, v.x * (-sign * wo.x)) + v.z * wo.z);
+        Float xx = 1 + sign * Sqr(wo.x) * a, yy = sign + Sqr(wo.y) * a;
+        return new Vector3f(v.x * xx + v.y * b + v.z * wo.x,
+                            v.x * (sign * b) + v.y * yy + v.z * wo.y,
+                            v.x * (-sign * wo.x) + v.y * (-wo.y) + v.z * wo.z);
     }
 
     public static Point2f RejectionSampleDisk(ref RNG rng)

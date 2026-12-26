@@ -20,7 +20,6 @@ declare float @llvm.floor.f32(float)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
-declare <3 x float> @llvm.fma.v3f32(<3 x float>, <3 x float>, <3 x float>)
 declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @lml_powf(float, float) memory(none)
@@ -1290,24 +1289,24 @@ entry:
   %c0 = extractvalue %struct.RGBSigmoidPoly %poly, 0
   %c1 = extractvalue %struct.RGBSigmoidPoly %poly, 1
   %c2 = extractvalue %struct.RGBSigmoidPoly %poly, 2
-  %v0a = insertelement <4 x float> undef, float %c0, i32 0
+  %v0a = insertelement <4 x float> poison, float %c0, i32 0
   %vc0 = shufflevector <4 x float> %v0a, <4 x float> poison, <4 x i32> zeroinitializer
-  %v1a = insertelement <4 x float> undef, float %c1, i32 0
+  %v1a = insertelement <4 x float> poison, float %c1, i32 0
   %vc1 = shufflevector <4 x float> %v1a, <4 x float> poison, <4 x i32> zeroinitializer
-  %v2a = insertelement <4 x float> undef, float %c2, i32 0
+  %v2a = insertelement <4 x float> poison, float %c2, i32 0
   %vc2 = shufflevector <4 x float> %v2a, <4 x float> poison, <4 x i32> zeroinitializer
   ; x = (c0 * lam + c1) * lam + c2
-  %t0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vc0, <4 x float> %lams, <4 x float> %vc1)
-  %x = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %t0, <4 x float> %lams, <4 x float> %vc2)
-  ; s(x) = 0.5 + 0.5 * x / sqrt(1 + x*x)
-  %opx2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %x, <4 x float> %x, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
+  %t0 = call <4 x float> @llvm.fma.v4f32(<4 x float> %vc0, <4 x float> %lams, <4 x float> %vc1)
+  %x = call <4 x float> @llvm.fma.v4f32(<4 x float> %t0, <4 x float> %lams, <4 x float> %vc2)
+  ; s(x) = 0.5 + x / (2 * sqrt(1 + x*x))
+  %x2 = fmul <4 x float> %x, %x
+  %opx2 = fadd <4 x float> %x2, <float 1.0, float 1.0, float 1.0, float 1.0>
   %den_sig = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %opx2)
-  %hx = fmul <4 x float> %x, <float 0.5, float 0.5, float 0.5, float 0.5>
-  %ratio = fdiv <4 x float> %hx, %den_sig
+  %twice = fmul <4 x float> %den_sig, <float 2.0, float 2.0, float 2.0, float 2.0>
+  %ratio = fdiv <4 x float> %x, %twice
   %s0 = fadd <4 x float> %ratio, <float 0.5, float 0.5, float 0.5, float 0.5>
-  ; Handle |x| >= 1e18 (incl. +-Inf) before x*x overflows float32: +huge -> 1.0, -huge -> 0.0
-  %phi = fcmp oge <4 x float> %x, <float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000>
-  %plo = fcmp ole <4 x float> %x, <float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000>
+  %phi = fcmp oge <4 x float> %x, <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>
+  %plo = fcmp ole <4 x float> %x, <float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000>
   %s1 = select <4 x i1> %phi, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %s0
   %res = select <4 x i1> %plo, <4 x float> zeroinitializer, <4 x float> %s1
   ret <4 x float> %res
@@ -1413,15 +1412,16 @@ eval:
   %vc1 = shufflevector <4 x float> %poly4, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
   %vc2 = shufflevector <4 x float> %poly4, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
   %vsc = shufflevector <4 x float> %poly4, <4 x float> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
-  %t0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vc0, <4 x float> %lams, <4 x float> %vc1)
-  %x = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %t0, <4 x float> %lams, <4 x float> %vc2)
-  %opx2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %x, <4 x float> %x, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>)
+  %t0 = call <4 x float> @llvm.fma.v4f32(<4 x float> %vc0, <4 x float> %lams, <4 x float> %vc1)
+  %x = call <4 x float> @llvm.fma.v4f32(<4 x float> %t0, <4 x float> %lams, <4 x float> %vc2)
+  %x2 = fmul <4 x float> %x, %x
+  %opx2 = fadd <4 x float> %x2, <float 1.0, float 1.0, float 1.0, float 1.0>
   %den_sig = call <4 x float> @llvm.sqrt.v4f32(<4 x float> %opx2)
-  %hx = fmul <4 x float> %x, <float 0.5, float 0.5, float 0.5, float 0.5>
-  %ratio = fdiv <4 x float> %hx, %den_sig
+  %twice = fmul <4 x float> %den_sig, <float 2.0, float 2.0, float 2.0, float 2.0>
+  %ratio = fdiv <4 x float> %x, %twice
   %s0 = fadd <4 x float> %ratio, <float 0.5, float 0.5, float 0.5, float 0.5>
-  %phi = fcmp oge <4 x float> %x, <float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000, float 0x43ABC16D60000000>
-  %plo = fcmp ole <4 x float> %x, <float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000, float 0xC3ABC16D60000000>
+  %phi = fcmp oge <4 x float> %x, <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>
+  %plo = fcmp ole <4 x float> %x, <float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000>
   %s1 = select <4 x i1> %phi, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %s0
   %s2 = select <4 x i1> %plo, <4 x float> zeroinitializer, <4 x float> %s1
   %res = fmul <4 x float> %s2, %vsc
@@ -1613,21 +1613,28 @@ lookup_interp:
   %vdz = shufflevector <3 x float> %dza, <3 x float> poison, <3 x i32> zeroinitializer
   %omza = insertelement <3 x float> poison, float %omz, i32 0
   %vomz = shufflevector <3 x float> %omza, <3 x float> poison, <3 x i32> zeroinitializer
-  ; Lerp rounds t*b, then fuses (1-t)*a on the CPU reference.
+  ; As in the CPU table, round both Lerp products before adding.
   %c00_hi = fmul <3 x float> %vdx, %v100
-  %c00 = call <3 x float> @llvm.fma.v3f32(<3 x float> %vomx, <3 x float> %v000, <3 x float> %c00_hi)
+  %c00_lo = fmul <3 x float> %vomx, %v000
+  %c00 = fadd <3 x float> %c00_lo, %c00_hi
   %c10_hi = fmul <3 x float> %vdx, %v110
-  %c10 = call <3 x float> @llvm.fma.v3f32(<3 x float> %vomx, <3 x float> %v010, <3 x float> %c10_hi)
+  %c10_lo = fmul <3 x float> %vomx, %v010
+  %c10 = fadd <3 x float> %c10_lo, %c10_hi
   %c01_hi = fmul <3 x float> %vdx, %v101
-  %c01 = call <3 x float> @llvm.fma.v3f32(<3 x float> %vomx, <3 x float> %v001, <3 x float> %c01_hi)
+  %c01_lo = fmul <3 x float> %vomx, %v001
+  %c01 = fadd <3 x float> %c01_lo, %c01_hi
   %c11_hi = fmul <3 x float> %vdx, %v111
-  %c11 = call <3 x float> @llvm.fma.v3f32(<3 x float> %vomx, <3 x float> %v011, <3 x float> %c11_hi)
+  %c11_lo = fmul <3 x float> %vomx, %v011
+  %c11 = fadd <3 x float> %c11_lo, %c11_hi
   %c0y_hi = fmul <3 x float> %vdy, %c10
-  %c0y = call <3 x float> @llvm.fma.v3f32(<3 x float> %vomy, <3 x float> %c00, <3 x float> %c0y_hi)
+  %c0y_lo = fmul <3 x float> %vomy, %c00
+  %c0y = fadd <3 x float> %c0y_lo, %c0y_hi
   %c1y_hi = fmul <3 x float> %vdy, %c11
-  %c1y = call <3 x float> @llvm.fma.v3f32(<3 x float> %vomy, <3 x float> %c01, <3 x float> %c1y_hi)
+  %c1y_lo = fmul <3 x float> %vomy, %c01
+  %c1y = fadd <3 x float> %c1y_lo, %c1y_hi
   %cv_v_hi = fmul <3 x float> %vdz, %c1y
-  %cv_v = call <3 x float> @llvm.fma.v3f32(<3 x float> %vomz, <3 x float> %c0y, <3 x float> %cv_v_hi)
+  %cv_v_lo = fmul <3 x float> %vomz, %c0y
+  %cv_v = fadd <3 x float> %cv_v_lo, %cv_v_hi
   %rc0 = extractelement <3 x float> %cv_v, i32 0
   %rc1 = extractelement <3 x float> %cv_v, i32 1
   %rc2 = extractelement <3 x float> %cv_v, i32 2

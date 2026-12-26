@@ -361,11 +361,7 @@ class RGBSigmoidPolynomial {
     static Float s(Float x) {
         if (IsInf(x))
             return x > 0 ? 1 : 0;
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-        return .5f + x / (2 * std::sqrt(FMA(x, x, 1.f)));
-#else
         return .5f + x / (2 * std::sqrt(1 + Sqr(x)));
-#endif
     };
 
     // RGBSigmoidPolynomial Private Members

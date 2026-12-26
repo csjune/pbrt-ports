@@ -548,11 +548,12 @@ RGBSigmoidPoly pbrt_rgb2spec_lookup(const RGBColorSpace *cs, Vec3f rgb) {
     const f32 *data = (const f32 *)(blob + 4 + (usize)res * sizeof(f32));
 
     i32 maxc = (c[0] > c[1]) ? ((c[0] > c[2]) ? 0 : 2) : ((c[1] > c[2]) ? 1 : 2);
-    Float z = c[maxc];
+    /* v4 keeps table coordinates and node differences in float even in FP64. */
+    f32 z = (f32)c[maxc];
     i32 c1_idx = (maxc == 2) ? 0 : (maxc + 1);
     i32 c2_idx = (maxc == 0) ? 2 : (maxc - 1);
-    Float x = c[c1_idx] * (Float)(res - 1) / z;
-    Float y = c[c2_idx] * (Float)(res - 1) / z;
+    f32 x = (f32)(c[c1_idx] * (Float)(res - 1) / z);
+    f32 y = (f32)(c[c2_idx] * (Float)(res - 1) / z);
 
     i32 xi = i32_min((i32)x, res - 2);
     i32 yi = i32_min((i32)y, res - 2);
@@ -569,7 +570,7 @@ RGBSigmoidPoly pbrt_rgb2spec_lookup(const RGBColorSpace *cs, Vec3f rgb) {
 
     Float dx = x - (Float)xi;
     Float dy = y - (Float)yi;
-    Float dz = (z - (Float)z_nodes[zi]) / ((Float)z_nodes[zi + 1] - (Float)z_nodes[zi]);
+    Float dz = (z - z_nodes[zi]) / (z_nodes[zi + 1] - z_nodes[zi]);
 
     /* Layout: data[maxc][z][y][x][3] — 4-wide SIMD trilinear across (c0, c1, c2) */
     usize stride_x = 3;
@@ -601,14 +602,14 @@ RGBSigmoidPoly pbrt_rgb2spec_lookup(const RGBColorSpace *cs, Vec3f rgb) {
     Float4 vdy = { dy, dy, dy, PBRT_F(0.0) };
     Float4 vdz = { dz, dz, dz, PBRT_F(0.0) };
 
-    /* Match the CPU table's Lerp: round t*b before fusing (1-t)*a. */
-    Float4 c00 = __builtin_elementwise_fma(PBRT_F(1.0) - vdx, v000, vdx * v100);
-    Float4 c10 = __builtin_elementwise_fma(PBRT_F(1.0) - vdx, v010, vdx * v110);
-    Float4 c01 = __builtin_elementwise_fma(PBRT_F(1.0) - vdx, v001, vdx * v101);
-    Float4 c11 = __builtin_elementwise_fma(PBRT_F(1.0) - vdx, v011, vdx * v111);
-    Float4 c0 = __builtin_elementwise_fma(PBRT_F(1.0) - vdy, c00, vdy * c10);
-    Float4 c1 = __builtin_elementwise_fma(PBRT_F(1.0) - vdy, c01, vdy * c11);
-    Float4 res4 = __builtin_elementwise_fma(PBRT_F(1.0) - vdz, c0, vdz * c1);
+    /* Match the CPU table's Lerp: round both products before adding. */
+    Float4 c00 = (PBRT_F(1.0) - vdx) * v000 + vdx * v100;
+    Float4 c10 = (PBRT_F(1.0) - vdx) * v010 + vdx * v110;
+    Float4 c01 = (PBRT_F(1.0) - vdx) * v001 + vdx * v101;
+    Float4 c11 = (PBRT_F(1.0) - vdx) * v011 + vdx * v111;
+    Float4 c0 = (PBRT_F(1.0) - vdy) * c00 + vdy * c10;
+    Float4 c1 = (PBRT_F(1.0) - vdy) * c01 + vdy * c11;
+    Float4 res4 = (PBRT_F(1.0) - vdz) * c0 + vdz * c1;
     return (RGBSigmoidPoly){ res4[0], res4[1], res4[2] };
 }
 

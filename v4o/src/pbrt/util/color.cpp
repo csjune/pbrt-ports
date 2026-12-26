@@ -78,7 +78,8 @@ PBRT_CPU_GPU RGBSigmoidPolynomial RGBToSpectrumTable::operator()(RGB rgb) const 
 #if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && defined(__FMA__)
     auto lerp4 = [](__m128 t, __m128 a, __m128 b) -> __m128 {
         // Changing to a+t*(b-a) alters the fitted polynomial even for ordinary colors.
-        return _mm_fmadd_ps(_mm_sub_ps(_mm_set1_ps(1.f), t), a, _mm_mul_ps(t, b));
+        return _mm_add_ps(_mm_mul_ps(_mm_sub_ps(_mm_set1_ps(1.f), t), a),
+                          _mm_mul_ps(t, b));
     };
     const auto &tbl = (*coeffs)[maxc];
     __m128 vdx = _mm_set1_ps(dx);
@@ -103,13 +104,6 @@ PBRT_CPU_GPU RGBSigmoidPolynomial RGBToSpectrumTable::operator()(RGB rgb) const 
     float c2Out = _mm_cvtss_f32(_mm_movehl_ps(cRes, cRes));
     return RGBSigmoidPolynomial(c0Out, c1Out, c2Out);
 #else
-    auto lerp = [](Float t, Float a, Float b) {
-#if defined(PBRT_FLOAT_AS_DOUBLE) || defined(PBRT_IS_GPU_CODE)
-        return Lerp(t, a, b);
-#else
-        return FMA(1 - t, a, t * b);
-#endif
-    };
     pstd::array<Float, 3> c;
     for (int i = 0; i < 3; ++i) {
         // Define _co_ lambda for looking up sigmoid polynomial coefficients
@@ -117,11 +111,11 @@ PBRT_CPU_GPU RGBSigmoidPolynomial RGBToSpectrumTable::operator()(RGB rgb) const 
             return (*coeffs)[maxc][zi + dz][yi + dy][xi + dx][i];
         };
 
-        c[i] = lerp(dz,
-                    lerp(dy, lerp(dx, co(0, 0, 0), co(1, 0, 0)),
-                         lerp(dx, co(0, 1, 0), co(1, 1, 0))),
-                    lerp(dy, lerp(dx, co(0, 0, 1), co(1, 0, 1)),
-                         lerp(dx, co(0, 1, 1), co(1, 1, 1))));
+        c[i] = Lerp(dz,
+                    Lerp(dy, Lerp(dx, co(0, 0, 0), co(1, 0, 0)),
+                         Lerp(dx, co(0, 1, 0), co(1, 1, 0))),
+                    Lerp(dy, Lerp(dx, co(0, 0, 1), co(1, 0, 1)),
+                         Lerp(dx, co(0, 1, 1), co(1, 1, 1))));
     }
 
     return RGBSigmoidPolynomial(c[0], c[1], c[2]);

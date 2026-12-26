@@ -543,14 +543,14 @@ pub const RGBSigmoidPoly = struct {
         if (m.cfIsinf(p.c2)) return specSplat(if (p.c2 > 0.0) 1.0 else 0.0);
         const lam = swl.lambda;
         const x = @mulAdd(Float4, lam, @mulAdd(Float4, lam, specSplat(p.c0), specSplat(p.c1)), specSplat(p.c2));
-        const d = specSplat(2.0) * @sqrt(@mulAdd(Float4, x, x, specSplat(1.0)));
+        const d = specSplat(2.0) * @sqrt(specSplat(1.0) + x * x);
         return specSplat(0.5) + x / d;
     }
 };
 
 pub inline fn sigmoidS(x: Float) Float {
     if (m.cfIsinf(x)) return if (x > 0.0) 1.0 else 0.0;
-    return 0.5 + x / (2.0 * m.cfSqrt(m.cfFma(x, x, 1.0)));
+    return 0.5 + x / (2.0 * m.cfSqrt(1.0 + x * x));
 }
 
 pub const RGBColorSpace = struct {
@@ -665,11 +665,12 @@ pub fn rgb2specLookup(cs: *const RGBColorSpace, rgb: Vec3) RGBSigmoidPoly {
     const data = std.mem.bytesAsSlice(f32, blob[4 + res * 4 ..]);
 
     const maxc: usize = if (c[0] > c[1]) (if (c[0] > c[2]) 0 else 2) else (if (c[1] > c[2]) 1 else 2);
-    const z = c[maxc];
+    // Float table coordinates and scale differences even in double mode.
+    const z: f32 = @floatCast(c[maxc]);
     const c1_idx: usize = if (maxc == 2) 0 else maxc + 1;
     const c2_idx: usize = if (maxc == 0) 2 else maxc - 1;
-    const x = c[c1_idx] * @as(Float, @floatFromInt(res - 1)) / z;
-    const y = c[c2_idx] * @as(Float, @floatFromInt(res - 1)) / z;
+    const x: f32 = @floatCast(c[c1_idx] * @as(Float, @floatFromInt(res - 1)) / z);
+    const y: f32 = @floatCast(c[c2_idx] * @as(Float, @floatFromInt(res - 1)) / z);
 
     const xi: usize = @min(@as(usize, @intFromFloat(x)), res - 2);
     const yi: usize = @min(@as(usize, @intFromFloat(y)), res - 2);
@@ -687,9 +688,7 @@ pub fn rgb2specLookup(cs: *const RGBColorSpace, rgb: Vec3) RGBSigmoidPoly {
 
     const dx = x - @as(Float, @floatFromInt(xi));
     const dy = y - @as(Float, @floatFromInt(yi));
-    const z0: Float = @floatCast(z_nodes[zi]);
-    const z1: Float = @floatCast(z_nodes[zi + 1]);
-    const dz = (z - z0) / (z1 - z0);
+    const dz: Float = (z - z_nodes[zi]) / (z_nodes[zi + 1] - z_nodes[zi]);
 
     const stride_x: usize = 3;
     const stride_y: usize = res * stride_x;
@@ -717,13 +716,13 @@ pub fn rgb2specLookup(cs: *const RGBColorSpace, rgb: Vec3) RGBSigmoidPoly {
     const vdz = Float4{ dz, dz, dz, 0.0 };
     const one = Float4{ 1.0, 1.0, 1.0, 1.0 };
 
-    const c00 = @mulAdd(Float4, one - vdx, v000, vdx * v100);
-    const c10 = @mulAdd(Float4, one - vdx, v010, vdx * v110);
-    const c01 = @mulAdd(Float4, one - vdx, v001, vdx * v101);
-    const c11 = @mulAdd(Float4, one - vdx, v011, vdx * v111);
-    const c0 = @mulAdd(Float4, one - vdy, c00, vdy * c10);
-    const c1 = @mulAdd(Float4, one - vdy, c01, vdy * c11);
-    const res4 = @mulAdd(Float4, one - vdz, c0, vdz * c1);
+    const c00 = (one - vdx) * v000 + vdx * v100;
+    const c10 = (one - vdx) * v010 + vdx * v110;
+    const c01 = (one - vdx) * v001 + vdx * v101;
+    const c11 = (one - vdx) * v011 + vdx * v111;
+    const c0 = (one - vdy) * c00 + vdy * c10;
+    const c1 = (one - vdy) * c01 + vdy * c11;
+    const res4 = (one - vdz) * c0 + vdz * c1;
     return .{ .c0 = res4[0], .c1 = res4[1], .c2 = res4[2] };
 }
 

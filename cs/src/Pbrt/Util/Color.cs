@@ -239,27 +239,27 @@ public readonly struct RGBSigmoidPolynomial
 #if PBRT_FLOAT_AS_DOUBLE
         Vector256<double> l = lambda.lambda;
         Vector256<double> x = SimdFma(l, SimdFma(l, Vector256.Create(c0), Vector256.Create(c1)), Vector256.Create(c2));
-        Vector256<double> t = SimdFma(x, x, Vector256.Create(1.0));
+        Vector256<double> t = Vector256.Create(1.0) + x * x;
         Vector256<double> res = Vector256.Create(0.5) + x / (Vector256.Create(2.0) * Vector256.Sqrt(t));
-        Vector256<double> hugeMask = Vector256.GreaterThanOrEqual(Vector256.Abs(x), Vector256.Create(1e154));
-        if (Vector256.ExtractMostSignificantBits(hugeMask) != 0)
+        Vector256<double> infMask = Vector256.Equals(Vector256.Abs(x), Vector256.Create(double.PositiveInfinity));
+        if (Vector256.ExtractMostSignificantBits(infMask) != 0)
         {
             Vector256<double> infVal = Vector256.ConditionalSelect(
                 Vector256.GreaterThan(x, Vector256<double>.Zero), Vector256.Create(1.0), Vector256<double>.Zero);
-            res = Vector256.ConditionalSelect(hugeMask, infVal, res);
+            res = Vector256.ConditionalSelect(infMask, infVal, res);
         }
         return new SampledSpectrum(res);
 #else
         Vector128<float> l = lambda.lambda;
         Vector128<float> x = SimdFma(l, SimdFma(l, Vector128.Create(c0), Vector128.Create(c1)), Vector128.Create(c2));
-        Vector128<float> t = SimdFma(x, x, Vector128.Create(1f));
+        Vector128<float> t = Vector128.Create(1f) + x * x;
         Vector128<float> res = Vector128.Create(0.5f) + x / (Vector128.Create(2f) * Vector128.Sqrt(t));
-        Vector128<float> hugeMask = Vector128.GreaterThanOrEqual(Vector128.Abs(x), Vector128.Create(1e19f));
-        if (Vector128.ExtractMostSignificantBits(hugeMask) != 0)
+        Vector128<float> infMask = Vector128.Equals(Vector128.Abs(x), Vector128.Create(float.PositiveInfinity));
+        if (Vector128.ExtractMostSignificantBits(infMask) != 0)
         {
             Vector128<float> infVal = Vector128.ConditionalSelect(
                 Vector128.GreaterThan(x, Vector128<float>.Zero), Vector128.Create(1f), Vector128<float>.Zero);
-            res = Vector128.ConditionalSelect(hugeMask, infVal, res);
+            res = Vector128.ConditionalSelect(infMask, infVal, res);
         }
         return new SampledSpectrum(res);
 #endif
@@ -279,12 +279,7 @@ public readonly struct RGBSigmoidPolynomial
     {
         if (IsInf(x))
             return x > 0 ? 1 : 0;
-        // Dense medium spectra must use the same square-plus-one rounding as Sample.
-#if PBRT_FLOAT_AS_DOUBLE
         return .5f + x / (2 * FMath.Sqrt(1 + Sqr(x)));
-#else
-        return .5f + x / (2 * FMath.Sqrt(FMA(x, x, 1f)));
-#endif
     }
 }
 
@@ -380,36 +375,36 @@ public sealed class RGBToSpectrumTable
         Vector256<double> vdy = Vector256.Create(dy), v1mdy = Vector256.Create(1 - dy);
         Vector256<double> vdz = Vector256.Create(dz), v1mdz = Vector256.Create(1 - dz);
 
-        Vector256<double> c00 = SimdFma(v1mdx, Load3(ref baseRef, idx000), vdx * Load3(ref baseRef, idx000 + strideX));
-        Vector256<double> c10 = SimdFma(v1mdx, Load3(ref baseRef, idx000 + strideY), vdx * Load3(ref baseRef, idx000 + strideY + strideX));
-        Vector256<double> c0 = SimdFma(v1mdy, c00, vdy * c10);
+        Vector256<double> c00 = v1mdx * Load3(ref baseRef, idx000) + vdx * Load3(ref baseRef, idx000 + strideX);
+        Vector256<double> c10 = v1mdx * Load3(ref baseRef, idx000 + strideY) + vdx * Load3(ref baseRef, idx000 + strideY + strideX);
+        Vector256<double> c0 = v1mdy * c00 + vdy * c10;
 
         int idx001 = idx000 + strideZ;
-        Vector256<double> c01 = SimdFma(v1mdx, Load3(ref baseRef, idx001), vdx * Load3(ref baseRef, idx001 + strideX));
-        Vector256<double> c11 = SimdFma(v1mdx, Load3(ref baseRef, idx001 + strideY), vdx * Load3(ref baseRef, idx001 + strideY + strideX));
-        Vector256<double> c1 = SimdFma(v1mdy, c01, vdy * c11);
+        Vector256<double> c01 = v1mdx * Load3(ref baseRef, idx001) + vdx * Load3(ref baseRef, idx001 + strideX);
+        Vector256<double> c11 = v1mdx * Load3(ref baseRef, idx001 + strideY) + vdx * Load3(ref baseRef, idx001 + strideY + strideX);
+        Vector256<double> c1 = v1mdy * c01 + vdy * c11;
 
-        Vector256<double> c = SimdFma(v1mdz, c0, vdz * c1);
+        Vector256<double> c = v1mdz * c0 + vdz * c1;
         return new RGBSigmoidPolynomial(c.GetElement(0), c.GetElement(1), c.GetElement(2));
 #else
         Vector128<float> vdx = Vector128.Create(dx), v1mdx = Vector128.Create(1 - dx);
         Vector128<float> vdy = Vector128.Create(dy), v1mdy = Vector128.Create(1 - dy);
         Vector128<float> vdz = Vector128.Create(dz), v1mdz = Vector128.Create(1 - dz);
 
-        Vector128<float> c00 = SimdFma(v1mdx, Vector128.LoadUnsafe(ref baseRef, (nuint)idx000),
-                                       vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx000 + strideX)));
-        Vector128<float> c10 = SimdFma(v1mdx, Vector128.LoadUnsafe(ref baseRef, (nuint)(idx000 + strideY)),
-                                       vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx000 + strideY + strideX)));
-        Vector128<float> c0 = SimdFma(v1mdy, c00, vdy * c10);
+        Vector128<float> c00 = v1mdx * Vector128.LoadUnsafe(ref baseRef, (nuint)idx000) +
+                               vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx000 + strideX));
+        Vector128<float> c10 = v1mdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx000 + strideY)) +
+                               vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx000 + strideY + strideX));
+        Vector128<float> c0 = v1mdy * c00 + vdy * c10;
 
         int idx001 = idx000 + strideZ;
-        Vector128<float> c01 = SimdFma(v1mdx, Vector128.LoadUnsafe(ref baseRef, (nuint)idx001),
-                                       vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx001 + strideX)));
-        Vector128<float> c11 = SimdFma(v1mdx, Vector128.LoadUnsafe(ref baseRef, (nuint)(idx001 + strideY)),
-                                       vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx001 + strideY + strideX)));
-        Vector128<float> c1 = SimdFma(v1mdy, c01, vdy * c11);
+        Vector128<float> c01 = v1mdx * Vector128.LoadUnsafe(ref baseRef, (nuint)idx001) +
+                               vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx001 + strideX));
+        Vector128<float> c11 = v1mdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx001 + strideY)) +
+                               vdx * Vector128.LoadUnsafe(ref baseRef, (nuint)(idx001 + strideY + strideX));
+        Vector128<float> c1 = v1mdy * c01 + vdy * c11;
 
-        Vector128<float> c = SimdFma(v1mdz, c0, vdz * c1);
+        Vector128<float> c = v1mdz * c0 + vdz * c1;
         return new RGBSigmoidPolynomial(c.GetElement(0), c.GetElement(1), c.GetElement(2));
 #endif
     }

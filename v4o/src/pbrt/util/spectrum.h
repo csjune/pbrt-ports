@@ -798,22 +798,27 @@ class PiecewiseLinearSpectrum {
 #ifdef PBRT_SPECTRUM_SIMD
 inline SampledSpectrum EvaluateRGBSigmoid4(const RGBSigmoidPolynomial &rsp,
                                            const SampledWavelengths &lambda) {
+#if defined(__FMA__)
+    // CPU EvaluatePolynomial uses explicit FMA, but 1 + Sqr(x) does not.
     __m128 lv = _mm_load_ps(lambda.LambdaData());
-    __m128 x = _mm_add_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(rsp.C0()), lv),
-                                                _mm_set1_ps(rsp.C1())),
-                                     lv),
-                          _mm_set1_ps(rsp.C2()));
+    __m128 x = _mm_fmadd_ps(_mm_set1_ps(rsp.C0()), lv, _mm_set1_ps(rsp.C1()));
+    x = _mm_fmadd_ps(x, lv, _mm_set1_ps(rsp.C2()));
     __m128 t = _mm_add_ps(_mm_set1_ps(1.f), _mm_mul_ps(x, x));
     __m128 res = _mm_add_ps(_mm_set1_ps(0.5f),
                             _mm_div_ps(x, _mm_mul_ps(_mm_set1_ps(2.f), _mm_sqrt_ps(t))));
     __m128 absX = _mm_andnot_ps(_mm_set1_ps(-0.0f), x);
-    __m128 hugeMask = _mm_cmpge_ps(absX, _mm_set1_ps(1e19f));
-    if (_mm_movemask_ps(hugeMask)) [[unlikely]] {
+    __m128 infMask = _mm_cmpeq_ps(absX, _mm_set1_ps(Infinity));
+    if (_mm_movemask_ps(infMask)) [[unlikely]] {
         __m128 infVal = _mm_and_ps(_mm_cmpgt_ps(x, _mm_setzero_ps()), _mm_set1_ps(1.f));
-        res = detail::SpectrumBlendVPS(res, infVal, hugeMask);
+        res = detail::SpectrumBlendVPS(res, infVal, infMask);
     }
     SampledSpectrum s;
     _mm_store_ps(s.values.data(), res);
+#else
+    SampledSpectrum s;
+    for (int i = 0; i < NSpectrumSamples; ++i)
+        s[i] = rsp(lambda[i]);
+#endif
     return s;
 }
 

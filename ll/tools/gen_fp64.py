@@ -3049,6 +3049,33 @@ ret:
   %zs1 = fpext float %zs1_f to double""",
         "spectrum.ll rgb2spec scale float loads",
     )
+    # v4 stores z, x, y and both sides of the dz division in float.
+    # The RGB inputs and the interpolation of the coefficients remain double.
+    for value, expr in (
+        ("z", "select i1 %b_ge_m, double %b, double %max0_v"),
+        ("x_sc", "fdiv double %x_num, %z"),
+        ("y_sc", "fdiv double %y_num, %z"),
+    ):
+        joined = must_replace(
+            joined, f"  %{value} = {expr}",
+            f"  %{value}_wide = {expr}\n"
+            f"  %{value}_node = fptrunc double %{value}_wide to float\n"
+            f"  %{value} = fpext float %{value}_node to double",
+            f"spectrum.ll RGB table coordinate {value}",
+        )
+    joined = must_replace(
+        joined,
+        """  %zs0 = fpext float %zs0_f to double
+  %zs1 = fpext float %zs1_f to double
+  %dz_num = fsub double %z, %zs0
+  %dz_den = fsub double %zs1, %zs0
+  %dz = fdiv double %dz_num, %dz_den""",
+        """  %dz_num = fsub float %z_node, %zs0_f
+  %dz_den = fsub float %zs1_f, %zs0_f
+  %dz_node = fdiv float %dz_num, %dz_den
+  %dz = fpext float %dz_node to double""",
+        "spectrum.ll RGB scale differences",
+    )
     joined = must_replace(
         joined,
         """  %p000 = getelementptr double, ptr %data_p, i64 %o000

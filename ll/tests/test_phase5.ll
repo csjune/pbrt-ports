@@ -720,13 +720,15 @@ entry:
 @n_p5_scatter = private unnamed_addr constant [28 x i8] c"phase5/medium_first_scatter\00", align 1
 @s_p5_scatter = private unnamed_addr constant [482 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 24 \22integer yresolution\22 16\0ALookAt 0 1.6 -5  0 0.95 0.5  0 1 0\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_s\22 [0.15 0.15 0.15] \22rgb sigma_a\22 [0.10 0.10 0.10]\0AMediumInterface \22fog\22 \22fog\22\0ACamera \22perspective\22 \22float fov\22 36\0ASampler \22sobol\22 \22integer pixelsamples\22 32\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0AWorldBegin\0AMediumInterface \22fog\22 \22fog\22\0ALightSource \22point\22 \22point3 from\22 [-0.5 4 0] \22rgb I\22 [22 21 20]\0A\00", align 1
 
+@n_p5_tri_cpu = private unnamed_addr constant [27 x i8] c"phase5/triangle_shadow_cpu\00", align 1
 @n_p5_tri_shadow = private unnamed_addr constant [30 x i8] c"phase5/medium_triangle_shadow\00", align 1
 @s_p5_tri_shadow = private unnamed_addr constant [601 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 24 \22integer yresolution\22 16\0ALookAt 0 1.6 -5  0 0.95 0.5  0 1 0\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_s\22 [0.10 0.15 0.2] \22rgb sigma_a\22 [0.15 0.10 0.05]\0AMediumInterface \22fog\22 \22fog\22\0ACamera \22perspective\22 \22float fov\22 36\0ASampler \22sobol\22 \22integer pixelsamples\22 32\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0AWorldBegin\0AMediumInterface \22fog\22 \22fog\22\0AAttributeBegin\0A    AreaLightSource \22diffuse\22 \22rgb L\22 [12 10 8] \22bool twosided\22 true\0A    Shape \22trianglemesh\22 \22point3 P\22 [-2 4 -1  1 4 -1  1 4 1] \22integer indices\22 [0 1 2]\0AAttributeEnd\0A\00", align 1
 
-; Follow the actual VolPath call site through endpoint offsets, direction
-; hashing and transmittance. The triangle alone gives red 0.02253997 at
-; (16,4) if its normal/error are dropped before spawning the shadow ray.
-define internal void @check_p5_scatter(ptr %name, ptr %source, i64 %size, float %expected) nounwind {
+; At one sample the current CPU reference returns 0.22217296 at (9,6).
+; Dropping the light normal/error before the medium shadow ray gives zero.
+; The 32-spp (16,4) fixture separately checks the shared port stream (C,
+; cpp, v4o); its hashed transmittance stream is not v4's uncontracted one.
+define internal void @check_p5_scatter(ptr %name, ptr %source, i64 %size, i32 %spp, i32 %x, i32 %y, float %expected) nounwind {
 entry:
   %scene = alloca %struct.PbrtScene, align 16
   %image = alloca %struct.PbrtImage, align 8
@@ -745,13 +747,15 @@ finish:
   %valid = icmp ne i32 %ready, 0
   br i1 %valid, label %render, label %fail
 render:
+  %sample_count = getelementptr inbounds %struct.PbrtScene, ptr %scene, i64 0, i32 3
+  store i32 %spp, ptr %sample_count, align 4
   call void @pbrt_render_volpath_film(ptr %scene)
   %film = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 1
   %got = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %image)
   %ok = icmp ne i32 %got, 0
   br i1 %ok, label %pixel, label %fail
 pixel:
-  %red = call float @lml_img_get_channel(ptr %image, i32 16, i32 4, i32 0, i32 3)
+  %red = call float @lml_img_get_channel(ptr %image, i32 %x, i32 %y, i32 0, i32 3)
   %err = fsub float %red, %expected
   %abs = call float @llvm.fabs.f32(float %err)
   %close = fcmp olt float %abs, 0x3EE4F8B580000000
@@ -1306,8 +1310,9 @@ entry:
   call void @test_p5_media()
   call void @test_p5_point()
   ; Reference reds at (16,4): point 0.02885720, triangle 0.02718697.
-  call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, float 0x3F9D8CBDE0000000)
-  call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, float 0x3F9BD6E6C0000000)
+  call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, i32 32, i32 16, i32 4, float 0x3F9D8CBDE0000000)
+  call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, i32 32, i32 16, i32 4, float 0x3F93891FA0000000)
+  call void @check_p5_scatter(ptr @n_p5_tri_cpu, ptr @s_p5_tri_shadow, i64 600, i32 1, i32 9, i32 6, float 0x3FCC7029E0000000)
   call void @test_p5_volpath_wf()
   call void @test_p5_reg_media()
   call void @test_p5_reg_hair_inf()

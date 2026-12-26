@@ -177,7 +177,7 @@ const RGBColorSpace *pbrt_colorspace_find(const char *name);
 
 PBRT_INLINE Float pbrt_sigmoid_s(Float x) {
     if (cf_isinf(x)) return x > PBRT_F(0.0) ? PBRT_F(1.0) : PBRT_F(0.0);
-    return PBRT_F(0.5) + x / (PBRT_F(2.0) * cf_sqrt(cf_fma(x, x, PBRT_F(1.0))));
+    return PBRT_F(0.5) + x / (PBRT_F(2.0) * cf_sqrt(PBRT_F(1.0) + x * x));
 }
 
 PBRT_INLINE Float pbrt_sigmoid_poly_eval(RGBSigmoidPoly p, Float lambda_nm) {
@@ -193,7 +193,7 @@ PBRT_INLINE SampledSpectrum pbrt_sigmoid_poly_sample(RGBSigmoidPoly p, const Sam
     Float4 c2  = { p.c2, p.c2, p.c2, p.c2 };
     Float4 x   = __builtin_elementwise_fma(lam, __builtin_elementwise_fma(lam, c0, c1), c2);
     Float4 one = { PBRT_F(1.0), PBRT_F(1.0), PBRT_F(1.0), PBRT_F(1.0) };
-    Float4 d   = PBRT_F(2.0) * __builtin_elementwise_sqrt(__builtin_elementwise_fma(x, x, one));
+    Float4 d   = PBRT_F(2.0) * __builtin_elementwise_sqrt(one + x * x);
     return PBRT_F(0.5) + x / d;
 }
 

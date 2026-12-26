@@ -3685,17 +3685,11 @@ test "All 5 pixel filters and FilterSampler exact parity & Monte Carlo integral"
     try t.expectApproxEqAbs(@as(Float, 0.505185127), gs1.p.y, 4e-7);
     try t.expectApproxEqAbs(@as(Float, 0.942312539), gs1.weight, 4e-7);
 
-    // Bit-exact CPU v4 FP32 grid + inverse CDF check
+    // Bit-exact CPU v4 grid + inverse CDF check
     const gs2 = filters[2].sample(Vec2.init(75.5 / 256.0, 218.5 / 256.0));
-    if (!types.float_as_double) {
-        try t.expectEqual(@as(Float, -0.2644465566), gs2.p.x);
-        try t.expectEqual(@as(Float, 0.5137081146), gs2.p.y);
-        try t.expectEqual(@as(Float, 0.942312479), gs2.weight);
-    } else {
-        try t.expectApproxEqAbs(@as(Float, -0.2644465566), gs2.p.x, 1e-6);
-        try t.expectApproxEqAbs(@as(Float, 0.5137081146), gs2.p.y, 1e-6);
-        try t.expectApproxEqAbs(@as(Float, 0.942312479), gs2.weight, 1e-6);
-    }
+    try t.expectEqual(@as(Float, if (types.float_as_double) -0.26444657688744855 else -0.264446795), gs2.p.x);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0.51370801342818906 else 0.513707876), gs2.p.y);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0.94231244346944065 else 0.942312479), gs2.weight);
 
     // Wide Lanczos negative lobe sign and magnitude
     {

@@ -944,6 +944,15 @@ def patch_test_math_ll(text: str) -> str:
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # Gaussian samples from a native Float=double CPU reference, not promoted FP32.
+    for axis, single, double in (
+        ("x", "0xBFD0ECB240000000", "0xBFD0ECB155D153D2"),
+        ("y", "0x3FE0704B80000000", "0x3FE0704BC9ABC01C"),
+        ("w", "0x3FEE276C80000000", "0x3FEE276C6CEA1545"),
+    ):
+        s = must_replace(s, f"fcmp oeq double %raster_{axis}, {single}",
+                         f"fcmp oeq double %raster_{axis}, {double}",
+                         f"test_core.ll Gaussian {axis}")
     s = """declare double @llvm.fabs.f64(double) nounwind memory(none)
 declare double @llvm.maxnum.f64(double, double) nounwind memory(none)
 define internal i1 @__c_near(double %a, double %b, double %tol) nounwind memory(none) {

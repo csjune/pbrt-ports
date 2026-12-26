@@ -764,6 +764,18 @@ entry:
   %fw_ok = fcmp ogt float %fw, 0.0
   call void @c_check(i1 %fw_ok)
 
+  ; CPU v4 Gaussian: grid, edge subtraction, and inverse-CDF rounding.
+  %sample = call %struct.Vec2f @pbrt_filter_sample(ptr %flt, %struct.Vec2f { float 0.294921875, float 0.853515625 }, ptr %w_a)
+  %raster_x = extractvalue %struct.Vec2f %sample, 0
+  %raster_y = extractvalue %struct.Vec2f %sample, 1
+  %raster_w = load float, ptr %w_a, align 4
+  %raster_x_ok = fcmp oeq float %raster_x, 0xBFD0ECB240000000
+  call void @c_check(i1 %raster_x_ok)
+  %raster_y_ok = fcmp oeq float %raster_y, 0x3FE0704B80000000
+  call void @c_check(i1 %raster_y_ok)
+  %raster_w_ok = fcmp oeq float %raster_w, 0x3FEE276C80000000
+  call void @c_check(i1 %raster_w_ok)
+
   %rc = call i32 @pbrt_film_init(ptr %film, i32 4, i32 4, i32 0, i32 0, i32 4, i32 4, float 0x7FF0000000000000, ptr %flt)
   %rc_ok = icmp ne i32 %rc, 0
   call void @c_check(i1 %rc_ok)

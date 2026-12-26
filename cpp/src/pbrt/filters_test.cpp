@@ -14,16 +14,20 @@
 
 using namespace pbrt;
 
-#ifndef PBRT_FLOAT_AS_DOUBLE
 TEST(Filter, GaussianRasterSample) {
-    // CPU v4 FP32: both the grid and the inverse CDF affect this sample.
+    // CPU v4, contraction disabled: both the grid and the inverse CDF affect this sample.
     GaussianFilter g(Vector2f(1.5f, 1.5f));
     auto s = g.Sample(Point2f(75.5f / 256, 218.5f / 256));
-    EXPECT_EQ(s.p.x, -0.2644465566f);
-    EXPECT_EQ(s.p.y, 0.5137081146f);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ(s.p.x, -0.26444657688744855);
+    EXPECT_EQ(s.p.y, 0.51370801342818906);
+    EXPECT_EQ(s.weight, 0.94231244346944065);
+#else
+    EXPECT_EQ(s.p.x, -0.264446795f);
+    EXPECT_EQ(s.p.y, 0.513707876f);
     EXPECT_EQ(s.weight, 0.942312479f);
-}
 #endif
+}
 
 TEST(Sinc, ZeroHandling) {
     Float x = 0;

@@ -9,18 +9,22 @@ namespace Pbrt.Tests;
 
 public class FiltersTests
 {
-#if !PBRT_FLOAT_AS_DOUBLE
     [Fact]
     public void GaussianRasterSample()
     {
-        // CPU v4 FP32: both the grid and the inverse CDF affect this sample.
+        // CPU v4, contraction disabled: both the grid and the inverse CDF affect this sample.
         var g = new GaussianFilter(new Vector2f(1.5f, 1.5f));
         var s = g.Sample(new Point2f(75.5f / 256, 218.5f / 256));
-        Assert.Equal(-0.2644465566f, s.p.x);
-        Assert.Equal(0.5137081146f, s.p.y);
+#if PBRT_FLOAT_AS_DOUBLE
+        Assert.Equal(-0.26444657688744855, s.p.x);
+        Assert.Equal(0.51370801342818906, s.p.y);
+        Assert.Equal(0.94231244346944065, s.weight);
+#else
+        Assert.Equal(-0.264446795f, s.p.x);
+        Assert.Equal(0.513707876f, s.p.y);
         Assert.Equal(0.942312479f, s.weight);
-    }
 #endif
+    }
 
     [Fact]
     public void Sinc_ZeroHandling()

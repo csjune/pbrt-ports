@@ -509,16 +509,16 @@ static void test_filters_and_sampler(void) {
     EXPECT_NEAR_F32(gs.p.y,  PBRT_F(0.505185127), PBRT_F(4e-7));
     EXPECT_NEAR_F32(gs.weight, PBRT_F(0.942312539), PBRT_F(4e-7));
 
-    /* CPU v4 FP32: both the grid and the inverse CDF affect this sample. */
+    /* CPU v4: the grid and inverse CDF both use separately rounded products. */
     gs = pbrt_filter_sample(&filters[2], vec2(PBRT_F(75.5) / 256, PBRT_F(218.5) / 256));
-#ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_NEAR_F32(gs.p.x, -PBRT_F(0.2644465566), PBRT_F(0.));
-    EXPECT_NEAR_F32(gs.p.y, PBRT_F(0.5137081146), PBRT_F(0.));
-    EXPECT_NEAR_F32(gs.weight, PBRT_F(0.942312479), PBRT_F(0.));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(gs.p.x == -0.26444657688744855);
+    EXPECT_TRUE(gs.p.y == 0.51370801342818906);
+    EXPECT_TRUE(gs.weight == 0.94231244346944065);
 #else
-    EXPECT_NEAR_F32(gs.p.x, -0.2644465566, 1e-6);
-    EXPECT_NEAR_F32(gs.p.y, 0.5137081146, 1e-6);
-    EXPECT_NEAR_F32(gs.weight, 0.942312479, 1e-6);
+    EXPECT_TRUE(gs.p.x == -0.264446795f);
+    EXPECT_TRUE(gs.p.y == 0.513707876f);
+    EXPECT_TRUE(gs.weight == 0.942312479f);
 #endif
 
     /* v4 FilterSampler uses 32 samples per radius unit even for subpixel

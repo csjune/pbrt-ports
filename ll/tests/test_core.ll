@@ -3238,6 +3238,9 @@ done:
 @tri_i = private constant [3 x i32] [i32 0, i32 1, i32 2]
 @tri_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr null, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
 
+@wide_tri_p = private constant [9 x float] [float -2.0, float 0x4003333340000000, float 4.0, float 1.0, float 0x4003333340000000, float 6.0, float -2.0, float 0x4003333340000000, float 6.0]
+@wide_tri = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @wide_tri_p, ptr null, ptr null, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
+
 declare { %struct.Vec3f, float } @pbrt_tri_spherical(ptr captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1) nounwind memory(read)
 
 declare float @pbrt_tri_point_uv(ptr captures(none), i32, %struct.Vec3f, ptr captures(none), ptr captures(none), ptr captures(none), ptr captures(none)) nounwind memory(read, argmem: readwrite)
@@ -3299,6 +3302,23 @@ entry:
   call void @check_abs_error(float %tz, float 0x3FD6A83120000000, float 0.0)
   %tpdf = extractvalue { %struct.Vec3f, float } %tilt, 1
   call void @check_abs_error(float %tpdf, float 0x4018B5ACC0000000, float 0.0)
+  ; The second medium vertex samples a partial angle sum of 6.542006,
+  ; beyond one turn. A one-ULP emitter position change reseeds the shadow ray.
+  %wide = call { %struct.Vec3f, float } @pbrt_tri_spherical(ptr @wide_tri, i32 0,
+      %struct.Vec3f { float 0x3F9F0DB000000000, float 0x400179C5A0000000, float 0x4016497FA0000000 }, %struct.Vec3f zeroinitializer,
+      %struct.Vec2f { float 0x3FEE41E460000000, float 0x3FEE54A820000000 }, %struct.Vec3f zeroinitializer, i1 true)
+  %weights = extractvalue { %struct.Vec3f, float } %wide, 0
+  %wide_x = extractvalue %struct.Vec3f %weights, 0
+  %wide_y = extractvalue %struct.Vec3f %weights, 1
+  %wide_z = extractvalue %struct.Vec3f %weights, 2
+  call void @check_abs_error(float %wide_x, float 0x3FB7F21800000000, float 0.0)
+  call void @check_abs_error(float %wide_y, float 0x3FD3964C60000000, float 0.0)
+  call void @check_abs_error(float %wide_z, float 0x3FE33696C0000000, float 0.0)
+  %wide_area = call float @pbrt_tri_point_uv(ptr @wide_tri, i32 0, %struct.Vec3f %weights,
+      ptr %pos, ptr %normal, ptr null, ptr %error)
+  %wide_p = load %struct.Vec3f, ptr %pos, align 4
+  %wide_end = extractvalue %struct.Vec3f %wide_p, 2
+  call void @check_abs_error(float %wide_end, float 0x4017406F40000000, float 0.0)
   call void @c_end()
   ret void
 }

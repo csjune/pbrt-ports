@@ -201,7 +201,9 @@ class ParityTests(unittest.TestCase):
             'v4': Path(os.environ['PBRT_V4_RGB2SPEC_OPT']) if 'PBRT_V4_RGB2SPEC_OPT' in os.environ
                   else root / 'v4/build/rgb2spec_opt',
             'v4o': Path(os.environ['PBRT_V4O_RGB2SPEC_OPT']) if 'PBRT_V4O_RGB2SPEC_OPT' in os.environ
-                   else root / 'v4o/build-base/rgb2spec_opt',
+                   else root / 'v4o/build/rgb2spec_opt',
+            'cpp': Path(os.environ.get('PBRT_CPP_RGB2SPEC_OPT', root / 'cpp/build/rgb2spec_opt')),
+            'zig': Path(os.environ.get('PBRT_ZIG_RGB2SPEC_OPT', root / 'zig/build/rgb2spec_opt')),
             'cs': Path(os.environ['PBRT_CS_RGB2SPEC_OPT']) if 'PBRT_CS_RGB2SPEC_OPT' in os.environ
                   else root / 'cs/src/Pbrt.Rgb2SpecOpt/bin/Release/net11.0/Pbrt.Rgb2SpecOpt',
             'c': Path(os.environ['PBRT_C_RGB2SPEC_OPT']) if 'PBRT_C_RGB2SPEC_OPT' in os.environ
@@ -209,8 +211,11 @@ class ParityTests(unittest.TestCase):
             'll': Path(os.environ['PBRT_LL_RGB2SPEC_OPT']) if 'PBRT_LL_RGB2SPEC_OPT' in os.environ
                   else root / 'll/apps/rgb2spec_opt/build/rgb2spec_opt',
         }
-        pairs = [(a, b) for a, b in (('v4', 'v4o'), ('v4', 'cs'), ('v4o', 'cs'), ('c', 'll'))
-                 if paths[a].exists() and paths[b].exists()]
+        # Host libm and the Zero-CRT cube root are different implementations.
+        # Compare exact coefficients inside each family, not only C vs LL.
+        pairs = [(a, b) for group in (('v4', 'v4o', 'cs'), ('c', 'll', 'cpp', 'zig'))
+                 for i, a in enumerate(group) for b in group[i+1:]
+                 if paths[a].is_file() and paths[b].is_file()]
         if not pairs:
             if os.environ.get('PBRT_REQUIRE_RGB2SPEC_PARITY') == '1':
                 missing = [f'{k}={v}' for k, v in paths.items() if not v.exists()]
@@ -220,12 +225,31 @@ class ParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as base:
             outs = {}
             for name in needed:
-                ext = 'cpp' if name in ('v4', 'v4o') else 'bin'
+                ext = 'cpp' if name in ('v4', 'v4o', 'cpp') else 'bin'
                 out = Path(base) / f'{name}.{ext}'
                 subprocess.run([str(paths[name]), '16', str(out), 'sRGB'], check=True, capture_output=True)
                 outs[name] = load(out)
             for a, b in pairs:
-                self.assertEqual(compare(outs[a], outs[b]), (0, [0] * 16), f'{a} vs {b}')
+                with self.subTest(reference=a, candidate=b):
+                    self.assertEqual(compare(outs[a], outs[b]), (0, [0] * 16))
+
+    def test_tables_against_cpu_reference(self):
+        # SHA256SUMS alone only checks that payload and manifest were updated
+        # together. Check the pinned reference build itself when available.
+        root = Path(__file__).resolve().parent.parent
+        ref = Path(os.environ.get('PBRT_V4_TABLE_DIR', root / 'v4/build'))
+        if not (ref / 'rgbspectrum_srgb.cpp').exists() and 'PBRT_V4_TABLE_DIR' not in os.environ:
+            self.skipTest('no local v4 RGB tables; set PBRT_V4_TABLE_DIR to require them')
+        for name in ('srgb', 'dci_p3', 'rec2020', 'aces'):
+            with self.subTest(space=name):
+                target = 'aces2065_1' if name == 'aces' else name
+                path = root / 'data/rgbspectrum' / f'rgbspectrum_{target}.bin'
+                n, values = load(ref / f'rgbspectrum_{name}.cpp')
+                self.assertEqual(n, 64)
+                if sys.byteorder != 'little':
+                    values.byteswap()
+                self.assertEqual(hashlib.sha256(struct.pack('<I', n) + values.tobytes()).digest(),
+                                 hashlib.sha256(path.read_bytes()).digest())
 
     def test_committed_rgbspectrum_tables(self):
         root = Path(__file__).resolve().parent.parent

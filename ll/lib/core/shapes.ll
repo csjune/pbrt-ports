@@ -743,11 +743,11 @@ interpolate:
   %pHit = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 0
   %pErr = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 1
 
-  ; Geometric normal n = normalize(cross(v1 - v0, v2 - v0))
-  %e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v0)
-  %e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %v0)
-  %cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %e1, %struct.Vec3f %e2)
-  %gn0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cr)
+  ; Use the same two edges as Triangle::InteractionFromIntersection.
+  %dp02 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v0, %struct.Vec3f %v2)
+  %dp12 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v2)
+  %cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dp02, %struct.Vec3f %dp12)
+  %gn0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %cr)
   %gn_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
   %rev_bit = and i32 %rev, 1
   %is_rev = icmp ne i32 %rev_bit, 0
@@ -823,8 +823,6 @@ done_uv:
   %duv02y = fsub float %c_v0, %c_v2
   %duv12x = fsub float %c_u1, %c_u2
   %duv12y = fsub float %c_v1, %c_v2
-  %dp02 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v0, %struct.Vec3f %v2)
-  %dp12 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v2)
   %det_uv = call float @pbrt_diff_of_products(float %duv02x, float %duv12y, float %duv02y, float %duv12x)
   %det_abs = call float @llvm.fabs.f32(float %det_uv)
   %uv_det_ok = fcmp oge float %det_abs, 0x3E112E0BE0000000 ; 1e-9f
@@ -841,7 +839,10 @@ uv_deriv:
 
 fb_deriv:
   ; v4 uses Cross(p2 - p0, p1 - p0) for the fallback frame.
-  %fb_normal = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
+  %fb_e2 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v2, %struct.Vec3f %v0)
+  %fb_e1 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %v1, %struct.Vec3f %v0)
+  %fb_cr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %fb_e2, %struct.Vec3f %fb_e1)
+  %fb_normal = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %fb_cr)
   call void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f %fb_normal, ptr %dpdu_a, ptr %dpdv_a)
   %dpdu_fb = load %struct.Vec3f, ptr %dpdu_a, align 4
   %dpdv_fb = load %struct.Vec3f, ptr %dpdv_a, align 4

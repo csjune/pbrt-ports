@@ -1,23 +1,37 @@
-# Shared RGB-to-Spectrum Tables (`res=64`)
+# Shared RGB-to-spectrum tables (64³)
 
-These four little-endian binary files are the canonical 64³ Jakob–Hanika RGB-to-spectrum sigmoid polynomial lookup tables shared across `c/`, `ll/`, `cs/`, and `v4o/`:
+All six CPU ports ship the same four Jakob–Hanika sigmoid polynomial tables.
+Both FP32 and FP64 builds read **FP32 table data**, just as the reference does.
+Changing a standalone optimizer must not silently change a measured build.
 
-- `rgbspectrum_srgb.bin` (`sRGB`, 9,437,444 bytes)
-- `rgbspectrum_dci_p3.bin` (`DCI_P3`, 9,437,444 bytes)
-- `rgbspectrum_rec2020.bin` (`REC2020`, 9,437,444 bytes)
-- `rgbspectrum_aces2065_1.bin` (`ACES2065_1`, 9,437,444 bytes)
+## Provenance and format
 
-## Provenance & Format
+Generated with the [pinned v4 CPU build](../../docs/V4_REFERENCE.md)
+(`25a92cfeb3181fa8e5362fa53ef306b48a20375e`, Clang 23.1.7, Linux x86-64,
+`-ffp-contract=off`, host `libm`). Each file is 9,437,444 bytes, little-endian:
+`int32 res`, `float32 scale[res]`, `float32 data[3][res][res][res][3]`.
+The four tables contain 256 scale values and 9,437,184 coefficients in total.
+See [SHA256SUMS](SHA256SUMS). Run from the repository root:
 
-- **Source**: generated once from upstream `pbrt-v4` `5345b61` `rgb2spec_opt` (`res=64`) on Linux x86-64 (glibc `libm` `cbrt`), verified bit-exact (0 scale, 0 coefficient mismatches across all 9,437,440 coefficients) against `v4o` and `cs` `rgb2spec_opt` as well as round-tripped C++ output from `tools/bin_to_rgbspectrum_cpp.py`.
-- **Binary layout**: `int32 res` (64), `float32 scale[res]`, `float32 data[3][res][res][res][3]` (little-endian).
-- **Checksums**: see `SHA256SUMS`.
+```sh
+(cd data/rgbspectrum && sha256sum -c SHA256SUMS)
+PBRT_V4_TABLE_DIR=v4/build python3 -m unittest discover -s tools -p test_parity.py -k tables_against_cpu_reference
+```
+
+The second check requires generated `rgbspectrum_{srgb,dci_p3,rec2020,aces}.cpp`
+files from the matching v4 build. It checks the complete binary, including scale
+and signs of zero, not merely the manifest. The ACES file is named
+`rgbspectrum_aces2065_1.bin` here. Rebuild the consumers after replacing data.
 
 ## Consumers
 
-- `c/`: embedded directly via C23 `#embed` in `c/src/data/embedded_luts.c`.
-- `ll/`: embedded directly via `.incbin` in `ll/lib/data/rgb2spec_tables.ll`.
-- `cs/`: embedded directly as `EmbeddedResource` in `cs/src/Pbrt/Pbrt.csproj` (set `-p:PbrtRegenerateRgbTables=true` to regenerate via `Pbrt.Rgb2SpecOpt`).
-- `v4o/`: converted to `rgbspectrum_*.cpp` at build time by `tools/bin_to_rgbspectrum_cpp.py` (set `-DPBRT_REGENERATE_RGB_TO_SPECTRUM_TABLES=ON` to run `rgb2spec_opt`).
+- [C](../../c/src/data/embedded_luts.c) and [C++20](../../cpp/src/pbrt/util/rgb2spec_tables.cpp): `#embed`.
+- [LL](../../ll/lib/data/rgb2spec_tables.ll): `.incbin`.
+- [Zig](../../zig/src/data/embedded_luts.zig): `@embedFile`.
+- [C#](../../cs/src/Pbrt/Pbrt.csproj): `EmbeddedResource` (opt-out: `-p:PbrtRegenerateRgbTables=true`).
+- [v4o](../../v4o/CMakeLists.txt): converted by [bin_to_rgbspectrum_cpp.py](../../tools/bin_to_rgbspectrum_cpp.py) (opt-out: `-DPBRT_REGENERATE_RGB_TO_SPECTRUM_TABLES=ON`).
 
-All standalone `rgb2spec_opt` binaries remain intact (including Zero-CRT `c` and `ll` builds).
+The standalone `rgb2spec_opt` programs use separate multiply and add operations
+in the fit. The host and Zero-CRT cube roots are **not** bit-equivalent. Compare
+outputs within each family (`v4/v4o/cs` and `c/ll/cpp/zig`) separately. Do not
+substitute a locally regenerated Zero-CRT table for the shared reference data.

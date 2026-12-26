@@ -291,22 +291,22 @@ static f64 cie_interp(const f64 *data, f64 x) {
     if (off < 0) off = 0;
     if (off > CIE_SAMPLES - 2) off = CIE_SAMPLES - 2;
     f64 w = x - (f64)off;
-    return c_fma(1.0 - w, data[off], w * data[off + 1]);
+    return (1.0 - w) * data[off] + w * data[off + 1];
 }
 
 PBRT_INLINE f64 sigmoid_f64(f64 x) {
-    return 0.5 * x / c_sqrt(c_fma(x, x, 1.0)) + 0.5;
+    return 0.5 * x / c_sqrt(x * x + 1.0) + 0.5;
 }
 
 PBRT_INLINE f64 smoothstep_f64(f64 x) {
-    return (x * x) * c_fma(-2.0, x, 3.0);
+    return x * x * (3.0 - 2.0 * x);
 }
 
 PBRT_INLINE f64 cbrt_exact(f64 x) {
     f64 y = c_cbrt(x);
     if (y == 0.0 || !c_isfinite(y))
         return y;
-    // Double-double Newton refinement -> <= 0.51 ULP (matches lml_cbrt / IEEE libm cbrt)
+    // Double-double Newton refinement; not bit-identical to host libm cbrt.
     f64 y2h = y * y;
     f64 y2l = c_fma(y, y, -y2h);
     f64 y3h = y2h * y;
@@ -324,15 +324,15 @@ PBRT_INLINE f64 lab_f(f64 t) {
 
 static void cie_lab(f64 p[3]) {
     const f64 *m = g_rgb_to_xyz;
-    f64 X = c_fma(p[2], m[2], p[0] * m[0] + p[1] * m[1]);
-    f64 Y = c_fma(p[2], m[5], p[0] * m[3] + p[1] * m[4]);
-    f64 Z = c_fma(p[2], m[8], p[0] * m[6] + p[1] * m[7]);
+    f64 X = p[0] * m[0] + p[1] * m[1] + p[2] * m[2];
+    f64 Y = p[0] * m[3] + p[1] * m[4] + p[2] * m[5];
+    f64 Z = p[0] * m[6] + p[1] * m[7] + p[2] * m[8];
 
     f64 fx = lab_f(X / g_xyz_whitepoint[0]);
     f64 fy = lab_f(Y / g_xyz_whitepoint[1]);
     f64 fz = lab_f(Z / g_xyz_whitepoint[2]);
 
-    p[0] = c_fma(116.0, fy, -16.0);
+    p[0] = 116.0 * fy - 16.0;
     p[1] = 500.0 * (fx - fy);
     p[2] = 200.0 * (fy - fz);
 }
@@ -363,7 +363,7 @@ static void init_tables(Gamut gamut) {
 
     f64 h = (CIE_LAMBDA_MAX - CIE_LAMBDA_MIN) / (f64)(CIE_FINE_SAMPLES - 1);
     for (i32 i = 0; i < CIE_FINE_SAMPLES; ++i) {
-        f64 lam = c_fma((f64)i, h, CIE_LAMBDA_MIN);
+        f64 lam = (f64)i * h + CIE_LAMBDA_MIN;
         g_lambda_norm[i] = (lam - CIE_LAMBDA_MIN) / (CIE_LAMBDA_MAX - CIE_LAMBDA_MIN);
 
         f64 xyz[3] = { cie_interp(g_cie_x, lam), cie_interp(g_cie_y, lam), cie_interp(g_cie_z, lam) };
@@ -380,11 +380,11 @@ static void init_tables(Gamut gamut) {
         for (i32 k = 0; k < 3; ++k) {
             f64 v = g_rgb_tbl[k][i];
             for (i32 j = 0; j < 3; ++j)
-                v = c_fma((g_xyz_to_rgb[k * 3 + j] * xyz[j]) * I, w, v);
+                v += (g_xyz_to_rgb[k * 3 + j] * xyz[j]) * I * w;
             g_rgb_tbl[k][i] = v;
         }
         for (i32 k = 0; k < 3; ++k)
-            g_xyz_whitepoint[k] = c_fma(xyz[k] * I, w, g_xyz_whitepoint[k]);
+            g_xyz_whitepoint[k] += xyz[k] * I * w;
     }
 }
 
@@ -393,17 +393,11 @@ static void eval_residual(const f64 coeffs[3], const f64 rgb[3], f64 residual[3]
     f64 c0 = coeffs[0], c1 = coeffs[1], c2 = coeffs[2];
     for (i32 i = 0; i < CIE_FINE_SAMPLES; ++i) {
         f64 lam = g_lambda_norm[i];
-        f64 x   = c_fma(c_fma(c0, lam, c1), lam, c2);
+        f64 x   = (c0 * lam + c1) * lam + c2;
         f64 s   = sigmoid_f64(x);
-        if (i == CIE_FINE_SAMPLES - 1) {
-            o0 = c_fma(g_rgb_tbl[0][i], s, o0);
-            o1 = c_fma(g_rgb_tbl[1][i], s, o1);
-            o2 = c_fma(g_rgb_tbl[2][i], s, o2);
-        } else {
-            o0 += g_rgb_tbl[0][i] * s;
-            o1 += g_rgb_tbl[1][i] * s;
-            o2 += g_rgb_tbl[2][i] * s;
-        }
+        o0 += g_rgb_tbl[0][i] * s;
+        o1 += g_rgb_tbl[1][i] * s;
+        o2 += g_rgb_tbl[2][i] * s;
     }
     f64 out[3] = {o0, o1, o2};
     cie_lab(out);
@@ -452,7 +446,7 @@ static bool lup_decompose_3(f64 *A[3], i32 P[4], f64 tol) {
         for (i32 j = i + 1; j < 3; ++j) {
             A[j][i] /= A[i][i];
             for (i32 k = i + 1; k < 3; ++k)
-                A[j][k] = c_fma(-A[j][i], A[i][k], A[j][k]);
+                A[j][k] -= A[j][i] * A[i][k];
         }
     }
     return true;
@@ -460,12 +454,12 @@ static bool lup_decompose_3(f64 *A[3], i32 P[4], f64 tol) {
 
 static void lup_solve_3(f64 *const A[3], const i32 P[4], const f64 b[3], f64 x[3]) {
     f64 y0 = b[P[0]];
-    f64 y1 = c_fma(-A[1][0], y0, b[P[1]]);
-    f64 y2 = c_fma(-A[2][1], y1, c_fma(-A[2][0], y0, b[P[2]]));
+    f64 y1 = b[P[1]] - A[1][0] * y0;
+    f64 y2 = b[P[2]] - A[2][0] * y0 - A[2][1] * y1;
 
     x[2] = y2 / A[2][2];
-    x[1] = c_fma(-A[1][2], x[2], y1) / A[1][1];
-    x[0] = c_fma(-A[0][2], x[2], c_fma(-A[0][1], x[1], y0)) / A[0][0];
+    x[1] = (y1 - A[1][2] * x[2]) / A[1][1];
+    x[0] = (y0 - A[0][1] * x[1] - A[0][2] * x[2]) / A[0][0];
 }
 
 static bool gauss_newton(const f64 rgb[3], f64 coeffs[3], i32 max_it) {
@@ -484,8 +478,7 @@ static bool gauss_newton(const f64 rgb[3], f64 coeffs[3], i32 max_it) {
         f64 dx[3];
         lup_solve_3(J, P, residual, dx);
 
-        f64 r = c_fma(residual[2], residual[2],
-                      c_fma(residual[1], residual[1], residual[0] * residual[0]));
+        f64 r = residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2];
         for (i32 j = 0; j < 3; ++j)
             coeffs[j] -= dx[j];
         f64 mx = f64_max(f64_max(coeffs[0], coeffs[1]), coeffs[2]);
@@ -510,8 +503,8 @@ PBRT_INLINE void store_poly(f32 *out_buf, i64 l, i64 res, i64 k, i64 j, i64 i, c
 
     f64 A = coeffs[0], B = coeffs[1], C = coeffs[2];
     f32 p0 = (f32)(A * c1_sq);
-    f32 p1 = (f32)c_fma(B, c1, -((2.0 * A) * c0) * c1_sq);
-    f32 p2 = (f32)c_fma(A, c0c1_sq, c_fma(-(B * c0), c1, C));
+    f32 p1 = (f32)(B * c1 - ((2.0 * A) * c0) * c1_sq);
+    f32 p2 = (f32)(C - B * c0 * c1 + A * c0c1_sq);
 
     i64 idx = (((l * res + k) * res + j) * res + i) * 3;
     out_buf[idx + 0] = p0;

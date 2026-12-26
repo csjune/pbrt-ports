@@ -283,22 +283,22 @@ fn cieInterp(data: *const [cie_samples]f64, x_in: f64) f64 {
     if (off > @as(i32, @intCast(cie_samples - 2))) off = @intCast(cie_samples - 2);
     const w: f64 = x - @as(f64, @floatFromInt(off));
     const idx: usize = @intCast(off);
-    return math.fma(@as(f64, 1.0) - w, data[idx], w * data[idx + 1]);
+    return (@as(f64, 1.0) - w) * data[idx] + w * data[idx + 1];
 }
 
 inline fn sigmoidF64(x: f64) f64 {
-    return @as(f64, 0.5) * x / math.sqrt(math.fma(x, x, 1.0)) + @as(f64, 0.5);
+    return @as(f64, 0.5) * x / math.sqrt(x * x + 1.0) + @as(f64, 0.5);
 }
 
 inline fn smoothstepF64(x: f64) f64 {
-    return (x * x) * math.fma(-2.0, x, 3.0);
+    return x * x * (3.0 - 2.0 * x);
 }
 
 inline fn cbrtExact(x: f64) f64 {
     const y = math.cbrt(x);
     if (y == 0.0 or !math.isfinite(y))
         return y;
-    // Double-double Newton refinement -> <= 0.51 ULP (matches c/lml/IEEE libm cbrt)
+    // Double-double Newton refinement; not bit-identical to host libm cbrt.
     const y2h = y * y;
     const y2l = math.fma(y, y, -y2h);
     const y3h = y2h * y;
@@ -316,15 +316,15 @@ inline fn labF(t: f64) f64 {
 
 fn cieLab(tbl: *const Tables, p: *[3]f64) void {
     const m = tbl.rgb_to_xyz;
-    const cx = math.fma(p[2], m[2], p[0] * m[0] + p[1] * m[1]);
-    const cy = math.fma(p[2], m[5], p[0] * m[3] + p[1] * m[4]);
-    const cz = math.fma(p[2], m[8], p[0] * m[6] + p[1] * m[7]);
+    const cx = p[0] * m[0] + p[1] * m[1] + p[2] * m[2];
+    const cy = p[0] * m[3] + p[1] * m[4] + p[2] * m[5];
+    const cz = p[0] * m[6] + p[1] * m[7] + p[2] * m[8];
 
     const fx = labF(cx / tbl.xyz_whitepoint[0]);
     const fy = labF(cy / tbl.xyz_whitepoint[1]);
     const fz = labF(cz / tbl.xyz_whitepoint[2]);
 
-    p[0] = math.fma(116.0, fy, -16.0);
+    p[0] = 116.0 * fy - 16.0;
     p[1] = 500.0 * (fx - fy);
     p[2] = 200.0 * (fy - fz);
 }
@@ -378,7 +378,7 @@ fn initTables(gamut: Gamut) Tables {
 
     const h: f64 = (cie_lambda_max - cie_lambda_min) / @as(f64, @floatFromInt(cie_fine_samples - 1));
     for (0..cie_fine_samples) |idx| {
-        const lam = math.fma(@as(f64, @floatFromInt(idx)), h, cie_lambda_min);
+        const lam = @as(f64, @floatFromInt(idx)) * h + cie_lambda_min;
         tbl.lambda_norm[idx] = (lam - cie_lambda_min) / (cie_lambda_max - cie_lambda_min);
 
         const xyz = [3]f64{
@@ -400,12 +400,12 @@ fn initTables(gamut: Gamut) Tables {
         for (0..3) |k| {
             var v = tbl.rgb_tbl[k][idx];
             for (0..3) |j| {
-                v = math.fma((tbl.xyz_to_rgb[k * 3 + j] * xyz[j]) * illum_val, w, v);
+                v += (tbl.xyz_to_rgb[k * 3 + j] * xyz[j]) * illum_val * w;
             }
             tbl.rgb_tbl[k][idx] = v;
         }
         for (0..3) |k| {
-            tbl.xyz_whitepoint[k] = math.fma(xyz[k] * illum_val, w, tbl.xyz_whitepoint[k]);
+            tbl.xyz_whitepoint[k] += xyz[k] * illum_val * w;
         }
     }
 
@@ -421,17 +421,11 @@ fn evalResidual(tbl: *const Tables, coeffs: *const [3]f64, rgb: *const [3]f64, r
     const c2 = coeffs[2];
     for (0..cie_fine_samples) |idx| {
         const lam = tbl.lambda_norm[idx];
-        const x = math.fma(math.fma(c0, lam, c1), lam, c2);
+        const x = (c0 * lam + c1) * lam + c2;
         const s = sigmoidF64(x);
-        if (idx == cie_fine_samples - 1) {
-            o0 = math.fma(tbl.rgb_tbl[0][idx], s, o0);
-            o1 = math.fma(tbl.rgb_tbl[1][idx], s, o1);
-            o2 = math.fma(tbl.rgb_tbl[2][idx], s, o2);
-        } else {
-            o0 += tbl.rgb_tbl[0][idx] * s;
-            o1 += tbl.rgb_tbl[1][idx] * s;
-            o2 += tbl.rgb_tbl[2][idx] * s;
-        }
+        o0 += tbl.rgb_tbl[0][idx] * s;
+        o1 += tbl.rgb_tbl[1][idx] * s;
+        o2 += tbl.rgb_tbl[2][idx] * s;
     }
     var out = [3]f64{ o0, o1, o2 };
     cieLab(tbl, &out);
@@ -492,7 +486,7 @@ fn lupDecompose3(mat: *[3]*[3]f64, perm: *[4]usize, tol: f64) bool {
         for ((col + 1)..3) |j| {
             mat[j][col] /= mat[col][col];
             for ((col + 1)..3) |k| {
-                mat[j][k] = math.fma(-mat[j][col], mat[col][k], mat[j][k]);
+                mat[j][k] -= mat[j][col] * mat[col][k];
             }
         }
     }
@@ -501,12 +495,12 @@ fn lupDecompose3(mat: *[3]*[3]f64, perm: *[4]usize, tol: f64) bool {
 
 fn lupSolve3(mat: *const [3]*[3]f64, perm: *const [4]usize, b: *const [3]f64, x: *[3]f64) void {
     const y0 = b[perm[0]];
-    const y1 = math.fma(-mat[1][0], y0, b[perm[1]]);
-    const y2 = math.fma(-mat[2][1], y1, math.fma(-mat[2][0], y0, b[perm[2]]));
+    const y1 = b[perm[1]] - mat[1][0] * y0;
+    const y2 = b[perm[2]] - mat[2][0] * y0 - mat[2][1] * y1;
 
     x[2] = y2 / mat[2][2];
-    x[1] = math.fma(-mat[1][2], x[2], y1) / mat[1][1];
-    x[0] = math.fma(-mat[0][2], x[2], math.fma(-mat[0][1], x[1], y0)) / mat[0][0];
+    x[1] = (y1 - mat[1][2] * x[2]) / mat[1][1];
+    x[0] = (y0 - mat[0][1] * x[1] - mat[0][2] * x[2]) / mat[0][0];
 }
 
 fn gaussNewton(tbl: *const Tables, rgb: *const [3]f64, coeffs: *[3]f64, max_it: usize) bool {
@@ -525,11 +519,7 @@ fn gaussNewton(tbl: *const Tables, rgb: *const [3]f64, coeffs: *[3]f64, max_it: 
         var dx: [3]f64 = undefined;
         lupSolve3(&jac, &perm, &residual, &dx);
 
-        const r = math.fma(
-            residual[2],
-            residual[2],
-            math.fma(residual[1], residual[1], residual[0] * residual[0]),
-        );
+        const r = residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2];
         for (0..3) |j| {
             coeffs[j] -= dx[j];
         }
@@ -557,8 +547,8 @@ inline fn storePoly(out_buf: []f32, l: usize, res: usize, k: usize, j: usize, co
     const b_val = coeffs[1];
     const c_val = coeffs[2];
     const p0: f32 = @floatCast(a_val * c1_sq);
-    const p1: f32 = @floatCast(math.fma(b_val, c1, -((@as(f64, 2.0) * a_val) * c0) * c1_sq));
-    const p2: f32 = @floatCast(math.fma(a_val, c0c1_sq, math.fma(-(b_val * c0), c1, c_val)));
+    const p1: f32 = @floatCast(b_val * c1 - ((@as(f64, 2.0) * a_val) * c0) * c1_sq);
+    const p2: f32 = @floatCast(c_val - b_val * c0 * c1 + a_val * c0c1_sq);
 
     const idx = (((l * res + k) * res + j) * res + col) * 3;
     out_buf[idx + 0] = p0;

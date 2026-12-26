@@ -254,7 +254,7 @@ double cie_interp(const double *data, double x) {
     if (offset > CIE_SAMPLES - 2)
         offset = CIE_SAMPLES - 2;
     double weight = x - offset;
-    return std::fma(1.0 - weight, data[offset], weight * data[offset + 1]);
+    return (1.0 - weight) * data[offset] + weight * data[offset + 1];
 }
 
 // LU decomposition & triangular solving code lifted from Wikipedia
@@ -306,7 +306,7 @@ int LUPDecompose(double **A, int N, double Tol, int *P) {
             A[j][i] /= A[i][i];
 
             for (k = i + 1; k < N; k++)
-                A[j][k] = std::fma(-A[j][i], A[i][k], A[j][k]);
+                A[j][k] -= A[j][i] * A[i][k];
         }
     }
 
@@ -321,12 +321,12 @@ void LUPSolve(double **const A, const int *P, const double *b, int N, double *x)
         x[i] = b[P[i]];
 
         for (int k = 0; k < i; k++)
-            x[i] = std::fma(-A[i][k], x[k], x[i]);
+            x[i] -= A[i][k] * x[k];
     }
 
     for (int i = N - 1; i >= 0; i--) {
         for (int k = i + 1; k < N; k++)
-            x[i] = std::fma(-A[i][k], x[k], x[i]);
+            x[i] -= A[i][k] * x[k];
 
         x[i] = x[i] / A[i][i];
     }
@@ -360,11 +360,11 @@ enum Gamut {
 };
 
 double sigmoid(double x) {
-    return 0.5 * x / std::sqrt(std::fma(x, x, 1.0)) + 0.5;
+    return 0.5 * x / std::sqrt(1.0 + x * x) + 0.5;
 }
 
 double smoothstep(double x) {
-    return (x * x) * std::fma(-2.0, x, 3.0);
+    return x * x * (3.0 - 2.0 * x);
 }
 
 double sqr(double x) {
@@ -375,9 +375,11 @@ void cie_lab(double *p) {
     double X = 0.0, Y = 0.0, Z = 0.0, Xw = xyz_whitepoint[0], Yw = xyz_whitepoint[1],
            Zw = xyz_whitepoint[2];
 
-    X = std::fma(p[2], rgb_to_xyz[0][2], p[0] * rgb_to_xyz[0][0] + p[1] * rgb_to_xyz[0][1]);
-    Y = std::fma(p[2], rgb_to_xyz[1][2], p[0] * rgb_to_xyz[1][0] + p[1] * rgb_to_xyz[1][1]);
-    Z = std::fma(p[2], rgb_to_xyz[2][2], p[0] * rgb_to_xyz[2][0] + p[1] * rgb_to_xyz[2][1]);
+    for (int j = 0; j < 3; ++j) {
+        X += p[j] * rgb_to_xyz[0][j];
+        Y += p[j] * rgb_to_xyz[1][j];
+        Z += p[j] * rgb_to_xyz[2][j];
+    }
 
     auto f = [](double t) -> double {
         double delta = 6.0 / 29.0;
@@ -387,7 +389,7 @@ void cie_lab(double *p) {
             return t / (delta * delta * 3.0) + (4.0 / 29.0);
     };
 
-    p[0] = std::fma(116.0, f(Y / Yw), -16.0);
+    p[0] = 116.0 * f(Y / Yw) - 16.0;
     p[1] = 500.0 * (f(X / Xw) - f(Y / Yw));
     p[2] = 200.0 * (f(Y / Yw) - f(Z / Zw));
 }
@@ -459,7 +461,7 @@ void init_tables(Gamut gamut) {
     }
 
     for (int i = 0; i < CIE_FINE_SAMPLES; ++i) {
-        double lambda = std::fma((double)i, h, CIE_LAMBDA_MIN);
+        double lambda = CIE_LAMBDA_MIN + i * h;
 
         double xyz[3] = {cie_interp(cie_x, lambda), cie_interp(cie_y, lambda),
                          cie_interp(cie_z, lambda)},
@@ -476,12 +478,10 @@ void init_tables(Gamut gamut) {
         lambda_tbl[i] = lambda;
         for (int k = 0; k < 3; ++k)
             for (int j = 0; j < 3; ++j)
-                rgb_tbl[k][i] =
-                    std::fma((xyz_to_rgb[k][j] * xyz[j]) * I, weight, rgb_tbl[k][i]);
+                rgb_tbl[k][i] += xyz_to_rgb[k][j] * xyz[j] * I * weight;
 
         for (int i = 0; i < 3; ++i)
-            xyz_whitepoint[i] =
-                std::fma(xyz[i] * I, weight, xyz_whitepoint[i]);
+            xyz_whitepoint[i] += xyz[i] * I * weight;
     }
 }
 
@@ -496,19 +496,14 @@ void eval_residual(const double *coeffs, const double *rgb, double *residual) {
         /* Polynomial */
         double x = 0.0;
         for (int i = 0; i < 3; ++i)
-            x = std::fma(x, lambda, coeffs[i]);
+            x = x * lambda + coeffs[i];
 
         /* Sigmoid */
         double s = sigmoid(x);
 
         /* Integrate against precomputed curves */
-        if (i == CIE_FINE_SAMPLES - 1) {
-            for (int j = 0; j < 3; ++j)
-                out[j] = std::fma(rgb_tbl[j][i], s, out[j]);
-        } else {
-            for (int j = 0; j < 3; ++j)
-                out[j] += rgb_tbl[j][i] * s;
-        }
+        for (int j = 0; j < 3; ++j)
+            out[j] += rgb_tbl[j][i] * s;
     }
     cie_lab(out);
     memcpy(residual, rgb, sizeof(double) * 3);
@@ -560,7 +555,7 @@ void gauss_newton(const double rgb[3], double coeffs[3], int it = 15) {
         r = 0.0;
         for (int j = 0; j < 3; ++j) {
             coeffs[j] -= x[j];
-            r = std::fma(residual[j], residual[j], r);
+            r += residual[j] * residual[j];
         }
         double max = std::max(std::max(coeffs[0], coeffs[1]), coeffs[2]);
 
@@ -853,9 +848,8 @@ int main(int argc, char **argv) {
                     size_t idx = ((size_t(l) * res_s + size_t(k)) * res_s + j) * res_s + size_t(i);
 
                     out[3 * idx + 0] = float(A * (sqr(c1)));
-                    out[3 * idx + 1] = float(std::fma(B, c1, -((2 * A) * c0) * sqr(c1)));
-                    out[3 * idx + 2] =
-                        float(std::fma(A, sqr(c0 * c1), std::fma(-(B * c0), c1, C)));
+                    out[3 * idx + 1] = float(B * c1 - 2 * A * c0 * (sqr(c1)));
+                    out[3 * idx + 2] = float(C - B * c0 * c1 + A * (sqr(c0 * c1)));
                     // out[3*idx + 2] = resid;
                 }
 
@@ -875,9 +869,8 @@ int main(int argc, char **argv) {
                     size_t idx = ((size_t(l) * res_s + size_t(k)) * res_s + j) * res_s + size_t(i);
 
                     out[3 * idx + 0] = float(A * (sqr(c1)));
-                    out[3 * idx + 1] = float(std::fma(B, c1, -((2 * A) * c0) * sqr(c1)));
-                    out[3 * idx + 2] =
-                        float(std::fma(A, sqr(c0 * c1), std::fma(-(B * c0), c1, C)));
+                    out[3 * idx + 1] = float(B * c1 - 2 * A * c0 * (sqr(c1)));
+                    out[3 * idx + 2] = float(C - B * c0 * c1 + A * (sqr(c0 * c1)));
                     // out[3*idx + 2] = resid;
                 }
             }

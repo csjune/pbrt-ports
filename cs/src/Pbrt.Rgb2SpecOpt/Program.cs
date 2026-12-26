@@ -317,7 +317,7 @@ public static class Program
         if (offset > CIE_SAMPLES - 2)
             offset = CIE_SAMPLES - 2;
         double weight = x - offset;
-        return Math.FusedMultiplyAdd(1.0 - weight, data[offset], weight * data[offset + 1]);
+        return (1.0 - weight) * data[offset] + weight * data[offset + 1];
     }
 
     // LU decomposition & triangular solving code lifted from Wikipedia
@@ -375,7 +375,7 @@ public static class Program
                 A[j][i] /= A[i][i];
 
                 for (k = i + 1; k < N; k++)
-                    A[j][k] = Math.FusedMultiplyAdd(-A[j][i], A[i][k], A[j][k]);
+                    A[j][k] -= A[j][i] * A[i][k];
             }
         }
 
@@ -392,13 +392,13 @@ public static class Program
             x[i] = b[P[i]];
 
             for (int k = 0; k < i; k++)
-                x[i] = Math.FusedMultiplyAdd(-A[i][k], x[k], x[i]);
+                x[i] -= A[i][k] * x[k];
         }
 
         for (int i = N - 1; i >= 0; i--)
         {
             for (int k = i + 1; k < N; k++)
-                x[i] = Math.FusedMultiplyAdd(-A[i][k], x[k], x[i]);
+                x[i] -= A[i][k] * x[k];
 
             x[i] = x[i] / A[i][i];
         }
@@ -427,9 +427,9 @@ public static class Program
         NO_GAMUT,
     }
 
-    static double sigmoid(double x) => 0.5 * x / Math.Sqrt(Math.FusedMultiplyAdd(x, x, 1.0)) + 0.5;
+    static double sigmoid(double x) => 0.5 * x / Math.Sqrt(x * x + 1.0) + 0.5;
 
-    static double smoothstep(double x) => (x * x) * Math.FusedMultiplyAdd(-2.0, x, 3.0);
+    static double smoothstep(double x) => x * x * (3.0 - 2.0 * x);
 
     static double sqr(double x) => x * x;
 
@@ -438,9 +438,9 @@ public static class Program
         double X = 0.0, Y = 0.0, Z = 0.0, Xw = xyz_whitepoint[0], Yw = xyz_whitepoint[1],
                Zw = xyz_whitepoint[2];
 
-        X = Math.FusedMultiplyAdd(p[2], rgb_to_xyz[0, 2], p[0] * rgb_to_xyz[0, 0] + p[1] * rgb_to_xyz[0, 1]);
-        Y = Math.FusedMultiplyAdd(p[2], rgb_to_xyz[1, 2], p[0] * rgb_to_xyz[1, 0] + p[1] * rgb_to_xyz[1, 1]);
-        Z = Math.FusedMultiplyAdd(p[2], rgb_to_xyz[2, 2], p[0] * rgb_to_xyz[2, 0] + p[1] * rgb_to_xyz[2, 1]);
+        X = p[0] * rgb_to_xyz[0, 0] + p[1] * rgb_to_xyz[0, 1] + p[2] * rgb_to_xyz[0, 2];
+        Y = p[0] * rgb_to_xyz[1, 0] + p[1] * rgb_to_xyz[1, 1] + p[2] * rgb_to_xyz[1, 2];
+        Z = p[0] * rgb_to_xyz[2, 0] + p[1] * rgb_to_xyz[2, 1] + p[2] * rgb_to_xyz[2, 2];
 
         static double f(double t)
         {
@@ -451,7 +451,7 @@ public static class Program
                 return t / (delta * delta * 3.0) + (4.0 / 29.0);
         }
 
-        p[0] = Math.FusedMultiplyAdd(116.0, f(Y / Yw), -16.0);
+        p[0] = 116.0 * f(Y / Yw) - 16.0;
         p[1] = 500.0 * (f(X / Xw) - f(Y / Yw));
         p[2] = 200.0 * (f(Y / Yw) - f(Z / Zw));
     }
@@ -526,7 +526,7 @@ public static class Program
 
         for (int i = 0; i < CIE_FINE_SAMPLES; ++i)
         {
-            double lambda = Math.FusedMultiplyAdd((double)i, h, CIE_LAMBDA_MIN);
+            double lambda = (double)i * h + CIE_LAMBDA_MIN;
 
             Span<double> xyz = [cie_interp(cie_x, lambda), cie_interp(cie_y, lambda),
                                 cie_interp(cie_z, lambda)];
@@ -544,10 +544,10 @@ public static class Program
             lambda_tbl[i] = lambda;
             for (int k = 0; k < 3; ++k)
                 for (int j = 0; j < 3; ++j)
-                    rgb_tbl[k, i] = Math.FusedMultiplyAdd((xyz_to_rgb[k, j] * xyz[j]) * I, weight, rgb_tbl[k, i]);
+                    rgb_tbl[k, i] += (xyz_to_rgb[k, j] * xyz[j]) * I * weight;
 
             for (int k = 0; k < 3; ++k)
-                xyz_whitepoint[k] = Math.FusedMultiplyAdd(xyz[k] * I, weight, xyz_whitepoint[k]);
+                xyz_whitepoint[k] += xyz[k] * I * weight;
         }
     }
 
@@ -564,22 +564,14 @@ public static class Program
             /* Polynomial */
             double x = 0.0;
             for (int j = 0; j < 3; ++j)
-                x = Math.FusedMultiplyAdd(x, lambda, coeffs[j]);
+                x = x * lambda + coeffs[j];
 
             /* Sigmoid */
             double s = sigmoid(x);
 
             /* Integrate against precomputed curves */
-            if (i == CIE_FINE_SAMPLES - 1)
-            {
-                for (int j = 0; j < 3; ++j)
-                    @out[j] = Math.FusedMultiplyAdd(rgb_tbl[j, i], s, @out[j]);
-            }
-            else
-            {
-                for (int j = 0; j < 3; ++j)
-                    @out[j] += rgb_tbl[j, i] * s;
-            }
+            for (int j = 0; j < 3; ++j)
+                @out[j] += rgb_tbl[j, i] * s;
         }
         cie_lab(@out);
         rgb.CopyTo(residual);
@@ -633,7 +625,7 @@ public static class Program
             for (int j = 0; j < 3; ++j)
             {
                 coeffs[j] -= x[j];
-                r = Math.FusedMultiplyAdd(residual[j], residual[j], r);
+                r += residual[j] * residual[j];
             }
             double max = StdMax(StdMax(coeffs[0], coeffs[1]), coeffs[2]);
 
@@ -731,8 +723,8 @@ public static class Program
                         int idx = ((l * res + k) * res + j) * res + i;
 
                         @out[3 * idx + 0] = (float)(A * (sqr(c1)));
-                        @out[3 * idx + 1] = (float)Math.FusedMultiplyAdd(B, c1, -((2 * A) * c0) * sqr(c1));
-                        @out[3 * idx + 2] = (float)Math.FusedMultiplyAdd(A, sqr(c0 * c1), Math.FusedMultiplyAdd(-(B * c0), c1, C));
+                        @out[3 * idx + 1] = (float)(B * c1 - ((2 * A) * c0) * sqr(c1));
+                        @out[3 * idx + 2] = (float)(C - B * c0 * c1 + A * sqr(c0 * c1));
                     }
 
                     Array.Clear(coeffs);
@@ -752,8 +744,8 @@ public static class Program
                         int idx = ((l * res + k) * res + j) * res + i;
 
                         @out[3 * idx + 0] = (float)(A * (sqr(c1)));
-                        @out[3 * idx + 1] = (float)Math.FusedMultiplyAdd(B, c1, -((2 * A) * c0) * sqr(c1));
-                        @out[3 * idx + 2] = (float)Math.FusedMultiplyAdd(A, sqr(c0 * c1), Math.FusedMultiplyAdd(-(B * c0), c1, C));
+                        @out[3 * idx + 1] = (float)(B * c1 - ((2 * A) * c0) * sqr(c1));
+                        @out[3 * idx + 2] = (float)(C - B * c0 * c1 + A * sqr(c0 * c1));
                     }
                 }
             });

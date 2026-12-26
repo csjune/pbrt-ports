@@ -11,8 +11,6 @@
 
 declare double @llvm.sqrt.f64(double)
 declare double @llvm.fabs.f64(double)
-declare double @llvm.fma.f64(double, double, double)
-declare double @llvm.fmuladd.f64(double, double, double)
 declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 declare double @lml_cbrt(double)
 
@@ -106,13 +104,15 @@ entry:
   %v0 = load double, ptr %p0, align 8
   %v1 = load double, ptr %p1, align 8
   %t1 = fmul double %w, %v1
-  %res = call double @llvm.fma.f64(double %omw, double %v0, double %t1)
+  %res.prod = fmul double %omw, %v0
+  %res = fadd double %t1, %res.prod
   ret double %res
 }
 
 define internal double @sigmoid_f64(double %x) nounwind memory(none) alwaysinline {
 entry:
-  %op = call double @llvm.fma.f64(double %x, double %x, double 1.0)
+  %op.prod = fmul double %x, %x
+  %op = fadd double 1.0, %op.prod
   %sq = call double @llvm.sqrt.f64(double %op)
   %hx = fmul double 0.5, %x
   %q = fdiv double %hx, %sq
@@ -123,7 +123,8 @@ entry:
 define internal double @smoothstep_f64(double %x) nounwind memory(none) {
 entry:
   %x2 = fmul double %x, %x
-  %d = call double @llvm.fma.f64(double -2.0, double %x, double 3.0)
+  %d.prod = fmul double -2.0, %x
+  %d = fadd double 3.0, %d.prod
   %res = fmul double %x2, %d
   ret double %res
 }
@@ -176,17 +177,20 @@ entry:
   %x0 = fmul double %p0, %m00
   %x1t = fmul double %p1, %m01
   %x1 = fadd double %x0, %x1t
-  %X = call double @llvm.fma.f64(double %p2, double %m02, double %x1)
+  %X.prod = fmul double %p2, %m02
+  %X = fadd double %x1, %X.prod
 
   %y0 = fmul double %p0, %m10
   %y1t = fmul double %p1, %m11
   %y1 = fadd double %y0, %y1t
-  %Y = call double @llvm.fma.f64(double %p2, double %m12, double %y1)
+  %Y.prod = fmul double %p2, %m12
+  %Y = fadd double %y1, %Y.prod
 
   %z0 = fmul double %p0, %m20
   %z1t = fmul double %p1, %m21
   %z1 = fadd double %z0, %z1t
-  %Z = call double @llvm.fma.f64(double %p2, double %m22, double %z1)
+  %Z.prod = fmul double %p2, %m22
+  %Z = fadd double %z1, %Z.prod
 
   %Xw = load double, ptr @g_xyz_whitepoint, align 8
   %Ywp = getelementptr [3 x double], ptr @g_xyz_whitepoint, i64 0, i64 1
@@ -201,7 +205,8 @@ entry:
   %fy = call double @lab_f(double %ry)
   %fz = call double @lab_f(double %rz)
 
-  %L = call double @llvm.fma.f64(double 116.0, double %fy, double -16.0)
+  %L.prod = fmul double 116.0, %fy
+  %L = fadd double -16.0, %L.prod
   %da = fsub double %fx, %fy
   %a = fmul double 500.0, %da
   %db = fsub double %fy, %fz
@@ -312,7 +317,8 @@ elim_k:
   %ajk = load double, ptr %ajk_p, align 8
   %aik = load double, ptr %aik_p, align 8
   %naji = fneg double %aji
-  %ajk_n = call double @llvm.fma.f64(double %naji, double %aik, double %ajk)
+  %ajk_n.prod = fmul double %naji, %aik
+  %ajk_n = fadd double %ajk, %ajk_n.prod
   store double %ajk_n, ptr %ajk_p, align 8
   %ek1 = add i64 %ek, 1
   %more_ek = icmp slt i64 %ek1, 3
@@ -360,15 +366,18 @@ entry:
 
   %a10 = load double, ptr %r1, align 8
   %na10 = fneg double %a10
-  %y1 = call double @llvm.fma.f64(double %na10, double %y0, double %b1)
+  %y1.prod = fmul double %na10, %y0
+  %y1 = fadd double %b1, %y1.prod
 
   %a20 = load double, ptr %r2, align 8
   %a21p = getelementptr double, ptr %r2, i64 1
   %a21 = load double, ptr %a21p, align 8
   %na20 = fneg double %a20
   %na21 = fneg double %a21
-  %y2a = call double @llvm.fma.f64(double %na20, double %y0, double %b2)
-  %y2 = call double @llvm.fma.f64(double %na21, double %y1, double %y2a)
+  %y2a.prod = fmul double %na20, %y0
+  %y2a = fadd double %b2, %y2a.prod
+  %y2.prod = fmul double %na21, %y1
+  %y2 = fadd double %y2a, %y2.prod
 
   ; Back substitution (unrolled for N=3)
   %a22p = getelementptr double, ptr %r2, i64 2
@@ -380,7 +389,8 @@ entry:
   %a11 = load double, ptr %a11p, align 8
   %a12 = load double, ptr %a12p, align 8
   %na12 = fneg double %a12
-  %x1n = call double @llvm.fma.f64(double %na12, double %x2, double %y1)
+  %x1n.prod = fmul double %na12, %x2
+  %x1n = fadd double %y1, %x1n.prod
   %x1 = fdiv double %x1n, %a11
 
   %a00 = load double, ptr %r0, align 8
@@ -390,8 +400,10 @@ entry:
   %a02 = load double, ptr %a02p, align 8
   %na01 = fneg double %a01
   %na02 = fneg double %a02
-  %x0a = call double @llvm.fma.f64(double %na01, double %x1, double %y0)
-  %x0n = call double @llvm.fma.f64(double %na02, double %x2, double %x0a)
+  %x0a.prod = fmul double %na01, %x1
+  %x0a = fadd double %y0, %x0a.prod
+  %x0n.prod = fmul double %na02, %x2
+  %x0n = fadd double %x0a, %x0n.prod
   %x0 = fdiv double %x0n, %a00
 
   store double %x0, ptr %x, align 8
@@ -470,7 +482,8 @@ g_done:
 q_loop:
   %i = phi i64 [ 0, %g_done ], [ %i1, %q_next ]
   %id = sitofp i64 %i to double
-  %lam = call double @llvm.fma.f64(double %id, double %h, double 360.0)
+  %lam.prod = fmul double %id, %h
+  %lam = fadd double 360.0, %lam.prod
   %lam_m = fsub double %lam, 360.0
   %lam_n = fdiv double %lam_m, 470.0
   %lnp = getelementptr [283 x double], ptr @g_lambda_norm, i64 0, i64 %i
@@ -506,9 +519,12 @@ q_loop:
   %vxI = fmul double %vx, %I
   %vyI = fmul double %vy, %I
   %vzI = fmul double %vz, %I
-  %w0n = call double @llvm.fma.f64(double %vxI, double %w, double %w0)
-  %w1n = call double @llvm.fma.f64(double %vyI, double %w, double %w1)
-  %w2n = call double @llvm.fma.f64(double %vzI, double %w, double %w2)
+  %w0n.prod = fmul double %vxI, %w
+  %w0n = fadd double %w0, %w0n.prod
+  %w1n.prod = fmul double %vyI, %w
+  %w1n = fadd double %w1, %w1n.prod
+  %w2n.prod = fmul double %vzI, %w
+  %w2n = fadd double %w2, %w2n.prod
   store double %w0n, ptr @g_xyz_whitepoint, align 8
   store double %w1n, ptr %wp1, align 8
   store double %w2n, ptr %wp2, align 8
@@ -531,13 +547,16 @@ k_loop:
   %prev = load double, ptr %tp, align 8
   %t0 = fmul double %m0, %vx
   %t0I = fmul double %t0, %I
-  %nv0 = call double @llvm.fma.f64(double %t0I, double %w, double %prev)
+  %nv0.prod = fmul double %t0I, %w
+  %nv0 = fadd double %prev, %nv0.prod
   %t1 = fmul double %m1, %vy
   %t1I = fmul double %t1, %I
-  %nv1 = call double @llvm.fma.f64(double %t1I, double %w, double %nv0)
+  %nv1.prod = fmul double %t1I, %w
+  %nv1 = fadd double %nv0, %nv1.prod
   %t2 = fmul double %m2, %vz
   %t2I = fmul double %t2, %I
-  %nv = call double @llvm.fma.f64(double %t2I, double %w, double %nv1)
+  %nv.prod = fmul double %t2I, %w
+  %nv = fadd double %nv1, %nv.prod
   store double %nv, ptr %tp, align 8
   %k1 = add i64 %k, 1
   %kmore = icmp slt i64 %k1, 3
@@ -570,8 +589,10 @@ loop:
   %lp = getelementptr [283 x double], ptr @g_lambda_norm, i64 0, i64 %i
   %lam = load double, ptr %lp, align 8
   ; Horner: x = (c0 * lam + c1) * lam + c2
-  %x1 = call double @llvm.fma.f64(double %c0, double %lam, double %c1)
-  %x = call double @llvm.fma.f64(double %x1, double %lam, double %c2)
+  %x1.prod = fmul double %c0, %lam
+  %x1 = fadd double %c1, %x1.prod
+  %x.prod = fmul double %x1, %lam
+  %x = fadd double %c2, %x.prod
   %s = call double @sigmoid_f64(double %x)
   %r0p = getelementptr [3 x [283 x double]], ptr @g_rgb_tbl, i64 0, i64 0, i64 %i
   %r1p = getelementptr [3 x [283 x double]], ptr @g_rgb_tbl, i64 0, i64 1, i64 %i
@@ -582,16 +603,9 @@ loop:
   %p0s = fmul double %r0, %s
   %p1s = fmul double %r1, %s
   %p2s = fmul double %r2, %s
-  %o0_sep = fadd double %o0, %p0s
-  %o1_sep = fadd double %o1, %p1s
-  %o2_sep = fadd double %o2, %p2s
-  %is_last = icmp eq i64 %i, 282
-  %o0_fma = call double @llvm.fma.f64(double %r0, double %s, double %o0)
-  %o1_fma = call double @llvm.fma.f64(double %r1, double %s, double %o1)
-  %o2_fma = call double @llvm.fma.f64(double %r2, double %s, double %o2)
-  %o0n = select i1 %is_last, double %o0_fma, double %o0_sep
-  %o1n = select i1 %is_last, double %o1_fma, double %o1_sep
-  %o2n = select i1 %is_last, double %o2_fma, double %o2_sep
+  %o0n = fadd double %o0, %p0s
+  %o1n = fadd double %o1, %p1s
+  %o2n = fadd double %o2, %p2s
   %i1 = add i64 %i, 1
   %more = icmp slt i64 %i1, 283
   br i1 %more, label %loop, label %finish
@@ -764,8 +778,10 @@ solve:
   %re1 = load double, ptr %res1p, align 8
   %re2 = load double, ptr %res2p, align 8
   %r0s = fmul double %re0, %re0
-  %r1s = call double @llvm.fma.f64(double %re1, double %re1, double %r0s)
-  %r = call double @llvm.fma.f64(double %re2, double %re2, double %r1s)
+  %r1s.prod = fmul double %re1, %re1
+  %r1s = fadd double %r0s, %r1s.prod
+  %r.prod = fmul double %re2, %re2
+  %r = fadd double %r1s, %r.prod
 
   ; StdMax(StdMax(nc0, nc1), nc2)
   %lt01 = fcmp olt double %nc0, %nc1
@@ -820,11 +836,14 @@ entry:
   %twoAc0 = fmul double %twoA, 360.0
   %ntwoAc0 = fneg double %twoAc0
   %t1b = fmul double %ntwoAc0, %c1_sq
-  %p1_d = call double @llvm.fma.f64(double %B, double %c1, double %t1b)
+  %p1_d.prod = fmul double %B, %c1
+  %p1_d = fadd double %t1b, %p1_d.prod
   %t2a = fmul double %B, 360.0
   %nt2a = fneg double %t2a
-  %t2b = call double @llvm.fma.f64(double %nt2a, double %c1, double %C)
-  %p2_d = call double @llvm.fma.f64(double %A, double %c0c1_sq, double %t2b)
+  %t2b.prod = fmul double %nt2a, %c1
+  %t2b = fadd double %C, %t2b.prod
+  %p2_d.prod = fmul double %A, %c0c1_sq
+  %p2_d = fadd double %t2b, %p2_d.prod
 
   %p0 = fptrunc double %p0_d to float
   %p1 = fptrunc double %p1_d to float

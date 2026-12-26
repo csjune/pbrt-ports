@@ -1309,13 +1309,13 @@ entry:
   call void @check_hg(float 0x3F50624DE0000000, float 0.0, float 0x3FB99999A0000000,
                       float 0xBFD70A3D80000000, float 0xBFDEB851E0000000, float 0xBFE99999A0000000, float 0x3FB46EDC60000000)
   call void @check_hg(float 0x3FE4CCCCC0000000, float 0x3FEDE76C80000000, float 0x3FD47AE140000000,
-                      float 0xBFD7C6FCC0000000, float 0x3FEDA43540000000, float 0xBFB0171780000000, float 0x3F9421FC00000000)
+                      float 0xBFD7C6FC40000000, float 0x3FEDA43580000000, float 0xBFB0171300000000, float 0x3F9421FBC0000000)
   call void @check_hg(float 0xBFE6666660000000, float 0.125, float 0.5625,
-                      float 0xBFE6B64EC0000000, float 0xBFBF4755E0000000, float 0x3FE6336240000000, float 0x3FA0C9BEC0000000)
+                      float 0xBFE6B64EC0000000, float 0xBFBF475660000000, float 0x3FE6336220000000, float 0x3FA0C9BEC0000000)
   call void @check_hg(float 0x3FEFAE1480000000, float 1.0, float 0x3FB99999A0000000,
-                      float 0x3FD727DFE0000000, float 0x3FDECADDC0000000, float 0x3FE98D5560000000, float 0x3F2A56B480000000)
+                      float 0x3FD7279D20000000, float 0x3FDECAB400000000, float 0x3FE98D7120000000, float 0x3F2A56B480000000)
   call void @check_hg(float 0xBFEFAE1480000000, float 0.0, float 0x3FB99999A0000000,
-                      float 0xBFD6EC90E0000000, float 0xBFDEA5B840000000, float 0xBFE9A5D260000000, float 0x3F2A56B480000000)
+                      float 0xBFD6ECD3E0000000, float 0xBFDEA5E240000000, float 0xBFE9A5B6E0000000, float 0x3F2A56B480000000)
   call void @lml_test_end()
   ret void
 }

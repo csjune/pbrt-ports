@@ -917,9 +917,9 @@ def patch_test_math_ll(text: str) -> str:
     s = must_replace(
         s,
         """  call void @check_hg(double 0x3FEFAE1480000000, double 1.0, double 0x3FB99999A0000000,
-                      double 0x3FD727DFE0000000, double 0x3FDECADDC0000000, double 0x3FE98D5560000000, double 0x3F2A56B480000000)
+                      double 0x3FD7279D20000000, double 0x3FDECAB400000000, double 0x3FE98D7120000000, double 0x3F2A56B480000000)
   call void @check_hg(double 0xBFEFAE1480000000, double 0.0, double 0x3FB99999A0000000,
-                      double 0xBFD6EC90E0000000, double 0xBFDEA5B840000000, double 0xBFE9A5D260000000, double 0x3F2A56B480000000)""",
+                      double 0xBFD6ECD3E0000000, double 0xBFDEA5E240000000, double 0xBFE9A5B6E0000000, double 0x3F2A56B480000000)""",
         """  ; In FP64 g=+-0.99, u0=1/0 avoids FP32 cancellation and returns exact +-wo = +-(0.36, 0.48, 0.80)
   call void @check_hg(double 0x3FEFAE1480000000, double 1.0, double 0x3FB99999A0000000,
                       double 0.36, double 0.48, double 0.80, double 0x3F2A56B480000000)

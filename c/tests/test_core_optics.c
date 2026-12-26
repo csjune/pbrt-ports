@@ -19,6 +19,19 @@
  * 1. VecMath, Frame, Octahedral Equal-Area, Transform & PCG32 RNG
  * ============================================================================ */
 
+#ifdef PBRT_FLOAT_AS_DOUBLE
+// CPU reference: azimuth, spherical chord, exponential distance and mirrored disk rims.
+static void test_binary64_kernels(void) {
+    EXPECT_TRUE(c_sin(0x1.1b22994847fe3p+1) == 0x1.9a4e85446047bp-1);
+    EXPECT_TRUE(c_cos(0x1.29654fa672456p+1) == -0x1.5df9903f65303p-1);
+    EXPECT_TRUE(c_asin(0x1.f8dfec576e73cp-3) == 0x1.fe22323e08c9fp-3);
+    EXPECT_TRUE(c_asin(0x1.a43d5bbb253cfp-1) == 0x1.ecf101328de24p-1);
+    EXPECT_TRUE(c_log(0x1.43372d4a350ccp-3) == -0x1.d8a7171b3629dp+0);
+    EXPECT_TRUE(pbrt_sample_cosine_hemisphere((Vec2f){433.0 / 512, 0}).z == 0);
+    EXPECT_TRUE(pbrt_sample_cosine_hemisphere((Vec2f){79.0 / 512, 1}).z == 0);
+}
+#endif
+
 static void test_cosine_floor(void) {
     // CPU v4, floor bounces before glass. Cover both branches of the disk map.
     static const struct { Vec2f u; Vec3f w; } cases[] = {
@@ -1774,6 +1787,9 @@ int c_main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     c_printf("=== P2-A Core Optics Unit & Parity Test Suite ===\n");
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    TEST_RUN(binary64_kernels);
+#endif
     TEST_RUN(cosine_floor);
     TEST_RUN(cosine_rim);
     TEST_RUN(component_division);

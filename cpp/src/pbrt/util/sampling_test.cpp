@@ -3,6 +3,7 @@
 // SPDX: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <sys/math.h>
 
 #include <pbrt/pbrt.h>
 
@@ -23,6 +24,19 @@
 #include <numeric>
 
 using namespace pbrt;
+
+#ifdef PBRT_FLOAT_AS_DOUBLE
+// CPU reference: azimuth, spherical chord, exponential distance and mirrored disk rims.
+TEST(Sampling, Binary64Kernels) {
+    EXPECT_TRUE(c_sin(0x1.1b22994847fe3p+1) == 0x1.9a4e85446047bp-1);
+    EXPECT_TRUE(c_cos(0x1.29654fa672456p+1) == -0x1.5df9903f65303p-1);
+    EXPECT_TRUE(c_asin(0x1.f8dfec576e73cp-3) == 0x1.fe22323e08c9fp-3);
+    EXPECT_TRUE(c_asin(0x1.a43d5bbb253cfp-1) == 0x1.ecf101328de24p-1);
+    EXPECT_TRUE(c_log(0x1.43372d4a350ccp-3) == -0x1.d8a7171b3629dp+0);
+    EXPECT_TRUE(SampleCosineHemisphere(Point2f(433.0 / 512, 0)).z == 0);
+    EXPECT_TRUE(SampleCosineHemisphere(Point2f(79.0 / 512, 1)).z == 0);
+}
+#endif
 
 TEST(SampleDiscrete, Basics) {
     Float pdf;

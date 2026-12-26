@@ -685,10 +685,27 @@ def patch_test_math_ll(text: str) -> str:
   %cross_i = zext i1 %cross_eq to i32
   call void @lml_test_record(ptr @fp64_cross, i32 %cross_i)
 
+  ; Mirrored disk edges: a one-bit azimuth error creates a positive PDF.
+  %rim0d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double 0x3FEB100000000000, double 0.0 })
+  %rim0z = extractvalue %struct.Vec3f %rim0d, 2
+  %rim0ok = fcmp oeq double %rim0z, 0.0
+  %rim1d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double 0x3FC3C00000000000, double 1.0 })
+  %rim1z = extractvalue %struct.Vec3f %rim1d, 2
+  %rim1ok = fcmp oeq double %rim1z, 0.0
+  %rim_edges = and i1 %rim0ok, %rim1ok
+  %rim_phase = call { double, double } @pbrt_fast_sincosf(double 0x40076A9E9C21D70B)
+  %rim_cos = extractvalue { double, double } %rim_phase, 1
+  %rim_angle = fcmp oeq double %rim_cos, 0xBFEF443506D9D504
+  %rim_both = and i1 %rim_edges, %rim_angle
+  %rim_i = zext i1 %rim_both to i32
+  call void @lml_test_record(ptr @fp64_rim, i32 %rim_i)
+
   ; DiffOfProducts: 3*7 - 4*5 = 1""",
         "test_math.ll FP64 product rounding",
     )
     s += r"""
+declare { double, double } @pbrt_fast_sincosf(double) nounwind memory(none)
+@fp64_rim = private unnamed_addr constant [14 x i8] c"fp64/disk_rim\00", align 1
 @fp64_dop = private unnamed_addr constant [28 x i8] c"fp64/difference_of_products\00", align 1
 @fp64_cross = private unnamed_addr constant [28 x i8] c"fp64/cross_product_rounding\00", align 1
 """

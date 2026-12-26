@@ -57,7 +57,6 @@ LML_MAP: dict[str, str] = {
     "lml_safe_sqrtf": "lml_safe_sqrt_f64",
     "lml_safe_asinf": "lml_safe_asin_f64",
     "lml_safe_acosf": "lml_safe_acos_f64",
-    "lml_diff_of_products_compensated": "lml_diff_of_products_f64",
     "lml_sum_of_products_compensated": "lml_sum_of_products_f64",
     "lml_quadratic_compensated": "lml_quadratic_f64",
     "lml_find_interval_f32": "lml_find_interval_f64",
@@ -84,7 +83,6 @@ LML_MAP: dict[str, str] = {
     "lml_vec3_neg": "lml_vec3_neg_f64",
     "lml_vec3_dot": "lml_vec3_dot_f64",
     "lml_vec3_abs_dot": "lml_vec3_abs_dot_f64",
-    "lml_vec3_cross_compensated": "lml_vec3_cross_compensated_f64",
     "lml_vec3_len_sq": "lml_vec3_len_sq_f64",
     "lml_vec3_len_f32": "lml_vec3_len_f64",
     "lml_vec3_normalize_f32": "lml_vec3_normalize_f64",
@@ -3259,8 +3257,54 @@ def patch_accel_extra_ll(text: str) -> str:
     return s
 
 
+def patch_linalg_shims_ll(text: str) -> str:
+    # The generic FP64 cross compensates both products. Each component of
+    # the CPU cross instead uses the renderer's DifferenceOfProducts below.
+    s = generic_transform(text)
+    s = must_replace(
+        s,
+        "declare %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f, %struct.Vec3f)",
+        "declare double @pbrt_diff_of_products(double, double, double, double) nounwind memory(none)",
+        "linalg_shims.ll FP64 cross dependency",
+    )
+    return must_replace(
+        s,
+        "  %r = call %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f %a, %struct.Vec3f %b)",
+        """  %ax = extractvalue %struct.Vec3f %a, 0
+  %ay = extractvalue %struct.Vec3f %a, 1
+  %az = extractvalue %struct.Vec3f %a, 2
+  %bx = extractvalue %struct.Vec3f %b, 0
+  %by = extractvalue %struct.Vec3f %b, 1
+  %bz = extractvalue %struct.Vec3f %b, 2
+  %x = call double @pbrt_diff_of_products(double %ay, double %bz, double %az, double %by)
+  %y = call double @pbrt_diff_of_products(double %az, double %bx, double %ax, double %bz)
+  %z = call double @pbrt_diff_of_products(double %ax, double %by, double %ay, double %bx)
+  %r = call %struct.Vec3f @pbrt_vec3_make(double %x, double %y, double %z)""",
+        "linalg_shims.ll FP64 cross",
+    )
+
+
 def patch_float_bits_ll(text: str) -> str:
     s = generic_transform(text)
+    # Preserve the two explicit CPU FMA roundings, not a double-double
+    # difference. A single ULP in a tangent can change the layered BSDF seed.
+    s = must_replace(
+        s,
+        "declare double @lml_diff_of_products_compensated(double, double, double, double) memory(none)",
+        "declare double @llvm.fma.f64(double, double, double)",
+        "float_bits.ll FP64 difference dependency",
+    )
+    s = must_replace(
+        s,
+        "  %r = call double @lml_diff_of_products_compensated(double %a, double %b, double %c, double %d)",
+        """  %cd = fmul double %c, %d
+  %neg_cd = fneg double %cd
+  %value = call double @llvm.fma.f64(double %a, double %b, double %neg_cd)
+  %neg_c = fneg double %c
+  %error = call double @llvm.fma.f64(double %neg_c, double %d, double %cd)
+  %r = fadd double %value, %error""",
+        "float_bits.ll FP64 difference",
+    )
     s = must_replace(
         s,
         "  %ne = fmul double %nf, 0x3E70000000000000",
@@ -5667,6 +5711,7 @@ def main() -> None:
 
     special = {
         "lib/math/float_bits.ll": patch_float_bits_ll,
+        "lib/math/linalg_shims.ll": patch_linalg_shims_ll,
         "lib/math/spectrum.ll": patch_spectrum_ll,
         "lib/math/scattering.ll": patch_scattering_ll,
         "lib/core/spherical_triangle.ll": patch_spherical_triangle_ll,

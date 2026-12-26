@@ -147,10 +147,24 @@ def suite(args):
                     text = asset_scene(root, source, w, h, 128)
                 (root / 'scene.pbrt').write_text(text, encoding='utf-8')
 
-                def frame(binary, seed):
-                    data = render(binary, root, args.threads, w, h, seed=seed, timeout=300 if source else 60)
-                    return struct.unpack(f'<{w*h*3}f', data)
+                def pixels(binary, seed):
+                    # render validates the dimensions, PFM encoding and finite RGB values.
+                    return render(binary, root, args.threads, w, h, seed=seed, timeout=300 if source else 60)
 
+                def frame(binary, seed):
+                    return struct.unpack(f'<{w*h*3}f', pixels(binary, seed))
+
+                if getattr(args, 'exact', False):
+                    # Averages can hide a swapped sample stream. Compare the decoded
+                    # FP32 payload per seed, including the sign of zero, not metadata.
+                    first = args.renderer if repeat else args.reference
+                    for seed in range(args.seeds):
+                        a = pixels(first, seed)
+                        b = pixels(args.renderer, seed)
+                        if a != b:
+                            changed = sum(a[i:i+12] != b[i:i+12] for i in range(0, len(a), 12))
+                            self.fail(f'{name}: seed {seed}: {changed}/{w*h} pixels differ in RGB bits')
+                    return
                 if repeat:
                     # Compare only the port to itself: the v4 mix key contains
                     # a process address and is not a stable reference stream.
@@ -204,8 +218,11 @@ if __name__ == '__main__':
     parser.add_argument('--spp', type=int, default=32, help='small surfaces only; not SPPM, MLT or external scenes')
     parser.add_argument('--seeds', type=int, default=1)
     parser.add_argument('--threads', type=int, default=1)
-    parser.add_argument('--max-rel-mean', type=float, default=None,
-                        help='Check mean RGB energy bias within +/-PCT%% instead of strict 1e-5 per-pixel MAE')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--exact', action='store_true',
+                      help='Require identical FP32 PFM RGB bits for each seed, without averaging')
+    mode.add_argument('--max-rel-mean', type=float, default=None,
+                      help='Check mean RGB energy bias within +/-PCT%% instead of strict 1e-5 per-pixel MAE')
     parser.add_argument('--scenes', type=Path)
     args = parser.parse_args()
     args.renderer = args.renderer.resolve(strict=True)

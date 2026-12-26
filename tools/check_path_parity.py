@@ -58,6 +58,10 @@ def controls():
                '"rgb sigma_a" [0.15 0.10 0.05]' + extra + '\n' + interface)
         text = scenes['volpath'].text.replace('Camera ', fog + 'Camera ')
         texts[name] = text.replace('WorldBegin\n', 'WorldBegin\n' + interface)
+    # A second segment can enter a different majorant cell if the grid ray's
+    # origin + t * direction is rounded as a single operation. Keep the room,
+    # surfaces and all lights identical to the depth-six control.
+    texts['grid_two'] = texts['grid'].replace('"integer maxdepth" 6', '"integer maxdepth" 2')
     # Remove the area light and isolate the first medium vertex. A one-ULP
     # change in its location can completely change the shadow-ray RNG.
     fog = texts['homogeneous'].replace('"integer maxdepth" 6', '"integer maxdepth" 1')

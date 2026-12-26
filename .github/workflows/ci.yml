@@ -1622,7 +1622,10 @@ jobs:
             python3 tools/check_path_parity.py cpp/build/pbrt v4o/build/pbrt
             # The same contraction error across ports evades port-to-port checks.
             for bin in {c,ll,v4o,cpp,zig}/build/pbrt "$cs"; do
-              python3 tools/check_path_parity.py --case fog_flat_point --case fog_flat_area "$bin" _build-v4/pbrt
+              python3 tools/check_path_parity.py --case fog_flat_point --case fog_flat_area \
+                --case grid_two --case grid --case grid_point --case fog_surface --case fog_area \
+                --case homogeneous --case cc --case cd --case ccmd --case cdmd --case cc_front \
+                --case cc_direct --case cc_flat "$bin" _build-v4/pbrt
             done
           fi
           # Mean brightness vs v4 is a separate check, not path equivalence.

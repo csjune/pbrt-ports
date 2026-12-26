@@ -44,6 +44,13 @@ class ParityTests(unittest.TestCase):
         self.assertIn('AreaLightSource', cases['fog_area'])
         self.assertNotIn('LightSource "infinite"', cases['fog_area'])
 
+    def test_grid_reentry(self):
+        cases = controls()
+        self.assertIn('"uniformgrid"', cases['grid_two'])
+        self.assertEqual(cases['grid_two'].count('"integer maxdepth" 2'), 1)
+        self.assertEqual(cases['grid_two'].replace('"integer maxdepth" 2', '"integer maxdepth" 6'),
+                         cases['grid'])
+
     def test_flat_receivers(self):
         cases = flat_receivers(controls())
         for name, lights in [('fog_flat_point', 0), ('fog_flat_area', 1)]:

@@ -1,6 +1,6 @@
 # Numerical Precision & Parity Policy
 
-**[CPU reference and baseline checks](V4_REFERENCE.md):** use the `v4/` submodule pinned by the parent commit, not a floating branch. All seven implementations support FP32 and FP64. The detailed tables below cover the original five implementations unless noted. For resolved LL dependency revisions see [ll/lml.lock](../ll/lml.lock).
+**[CPU reference and baseline checks](V4_REFERENCE.md):** use the `v4/` submodule pinned by the parent commit, not a floating branch. All seven implementations support FP32 and FP64. See the [seven-way non-PGO CPU checks](CPU_PREFLIGHT.md) for measured scope and remaining differences. For resolved LL dependency revisions see [ll/lml.lock](../ll/lml.lock).
 
 [Regression test index](V4_PARITY_TESTS.md) · [Optimization matrix](OPTIMIZATIONS.md) · [Project rules](../AGENTS.md)
 
@@ -9,15 +9,17 @@
 <a id="current"></a>
 ## Floating-Point Policy & Dual-Precision Builds
 
-The reference for rendering semantics and rounding points is upstream `v4/` — not widening every intermediate operation to FP64 or forcing every value to FP32. Every port (`v4o/`, `cs/`, `c/`, `ll/`) follows the accuracy-preserving policy in [AGENTS.md](../AGENTS.md): preserve geometry, intersections, shading, texture filtering, numerical precision, sampling support, PDF/PMF consistency, and MIS weights. Upstream-origin precision or algorithm defects fixed in `v4/` are propagated across all four ports.
+The reference for rendering semantics and rounding points is upstream `v4/` — not widening every intermediate operation to FP64 or forcing every value to FP32. Every port (`v4o/`, `cpp/`, `cs/`, `c/`, `ll/`, `zig/`) follows the accuracy-preserving policy in [AGENTS.md](../AGENTS.md): preserve geometry, intersections, shading, texture filtering, numerical precision, sampling support, PDF/PMF consistency, and MIS weights. Upstream-origin precision or algorithm defects fixed in `v4/` are propagated to all affected ports.
 
 | Implementation | Default FP32 / FP64 switch | Contraction & FMA policy | Fixed-width boundaries |
 |---|---|---|---|
 | `v4/` (`pbrt-v4`) | `Float = float` / `-DPBRT_FLOAT_AS_DOUBLE=ON` | `-ffp-contract=off` on GCC and Clang ≥ 14; explicit `FMA`, compensated dots, and interval math | EXR HALF/FLOAT, textures, NanoVDB `float` grids |
-| [`v4o/`](../v4o/CMakeLists.txt) | `Float = float` / `-DPBRT_FLOAT_AS_DOUBLE=ON` | Always `-ffp-contract=off` on GCC and Clang ≥ 14; PGO builds enable `PBRT_CONSERVATIVE_FP` while retaining explicit AVX2+FMA `Tri8` shear (`_mm256_fmadd_ps` / `std::fma`) | Outward U8 BVH child bounds (vertices stay full precision), EXR, codecs |
+| [`v4o/`](../v4o/CMakeLists.txt) | `Float = float` / `-DPBRT_FLOAT_AS_DOUBLE=ON` | Always `-ffp-contract=off` on GCC and Clang ≥ 14; `PBRT_CONSERVATIVE_FP` defaults to `OFF` even with PGO; explicit AVX2+FMA `Tri8` shear (`_mm256_fmadd_ps` / `std::fma`) | Outward U8 BVH child bounds (vertices stay full precision), EXR, codecs |
+| [`cpp/`](../cpp/tools/build.py) | C++20 `Float` / `FLOAT_AS_DOUBLE=1` | `-ffp-contract=off`; explicit FMA, SIMD and local Zero-CRT math. [Triangle half-chords](../cpp/src/pbrt/util/sampling.cpp) have a separate FP32 `asin` reduction. | EXR, codecs, table nodes & data, FP32 MBVH8 path |
 | [`cs/`](../cs/Directory.Build.props) | `Float = System.Single` / `-p:PbrtFloatAsDouble=true` | Explicit SIMD FMA (`Vector128<float>` / `Vector256<double>`); separate `obj-double`/`bin-double` outputs | Outward U8 MBVH8 child bounds, EXR, codecs, embedded LUTs |
 | [`c/`](../c/Makefile) | `Float = f32` / `FLOAT_AS_DOUBLE=1` (`build-double/`) | Global `-ffp-contract=off` with explicit `cf_fma`, `v3_dot_y_first`, and `v3_norm_y_first` (Zero-CRT; `-fno-math-errno`/`-fno-trapping-math`, not `-ffast-math`) | Codecs, EXR, NanoVDB, CWBVH8 U8 child bounds, embedded LUTs |
 | [`ll/`](../ll/docs/ABI.md) | `float` (`<4 x float>`) / `FLOAT_AS_DOUBLE=1` (`build-double/`) | Explicit `llvm.fma` where single rounding is required; distinct from `llvm.fmuladd` (`contract`) and from FP64 multi-term sums | Codecs, EXR, NanoVDB, MBVH8 U8 child bounds, embedded LUTs |
+| [`zig/`](../zig/Makefile) | `Float = f32` / `FLOAT_AS_DOUBLE=1` (`f64`) | Strict arithmetic with explicit `@mulAdd`; `ReleaseFast` is not permission to reassociate expressions | EXR, codecs, table data, NanoVDB; [CWBVH8](../zig/src/geo/bvh.zig) uses outward U8 bounds in FP32, unquantized bounds in FP64 |
 
 - **External `ll/` packages:** [ll/lml.lock](../ll/lml.lock) pins `lml-std` and `lml-ext`. Opt-in FP32 (`_f32`, `_compensated`, `_f32_sequential`) and FP64 APIs are separate entry points so `ll/` builds cleanly in both FP32 and `FLOAT_AS_DOUBLE=1` modes with Zero-CRT linking. Portable FP32 FMA uses wider temporaries internally to reproduce single rounding without promoting surrounding multi-term sums.
 - **No lossy geometry storage:** Quantized U8 bounds in `MBVH8`/`CWBVH8` widen conservatively so traversal candidates are never missed; vertex coordinates, shading frames, and intersection outputs retain full `Float` precision.
@@ -26,7 +28,7 @@ The reference for rendering semantics and rounding points is upstream `v4/` — 
 
 ### Film Accumulation & Output Formats
 
-Upstream's regular RGB film rounds the weighted sample product in FP32, accumulates sums, weights, and splats in FP64, divides in FP32, adds scaled splats in FP64, and only then applies the sensor-to-output RGB matrix and optional FP16 conversion:
+In the default FP32 build, upstream's regular RGB film rounds the weighted sample product in FP32, accumulates sums, weights, and splats in FP64, divides in FP32, adds scaled splats in FP64, and only then applies the sensor-to-output RGB matrix and optional FP16 conversion:
 
 ```text
 S = D(S + D(F(weight * rgb)))             W = D(W + D(weight))
@@ -38,7 +40,7 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 
 | Film / format | Precision & contract across ports | Key sources |
 |---|---|---|
-| `RGBFilm` | FP32 `weight * rgb` → FP64 RGBW sums and tiles; atomic FP64 splats divided by FP64 `filterIntegral`; default `savefp16=true` writes HALF with positive overflow clamped to `65504`, `savefp16=false` writes FP32 | [v4 film](../v4/src/pbrt/film.cpp) · [C film](../c/src/core/film_camera.c) · [LL film](../ll/lib/core/film_camera.ll) |
+| `RGBFilm` | FP32 `weight * rgb` → FP64 RGBW sums and tiles; atomic FP64 splats divided in FP64 by the promoted `Float` filter integral; default `savefp16=true` writes HALF with positive overflow clamped to `65504`, `savefp16=false` writes FP32 | [v4 film](../v4/src/pbrt/film.cpp) · [cpp](../cpp/src/pbrt/film.h) · [Zig](../zig/src/core/film_camera.zig) · [C film](../c/src/core/film_camera.c) · [LL film](../ll/lib/core/film_camera.ll) |
 | `GBufferFilm` | 25 channels including RGB (position, normal, UV, depth derivatives, albedo, variance); FP32 Welford mean/M2 (`Variance`, `RelativeVariance = 0` when mean is `0`); 64-bit sample count | [LL gbuffer](../ll/lib/core/gbuffer.ll) · [LL EXR](../ll/lib/io/film_exr.ll) |
 | `SpectralFilm` | `3 + nbuckets` channels with uniform wavelength/bucket sums, unit metadata, actual `samplesPerPixel`, and lossless 16-scanline ZIP EXR (raw fallback when incompressible). SPPM rejects `SpectralFilm` pre-render on all ports | [LL film_aux](../ll/lib/core/film_aux.ll) · [LL EXR](../ll/lib/io/film_exr.ll) · [check_film_cli.py](../tools/check_film_cli.py) |
 | Output metadata | Writes film chromaticities, actual whitepoint, crop window, and sample count; PFM outputs remain raw FP32 | [C film](../c/src/core/film_camera.c) · [LL parser](../ll/lib/scene/parser.ll) |
@@ -46,10 +48,11 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 ### Sensor, Spectral Math & Embedded LUTs
 
 - **Wavelengths & LUT indexing:** `SampledSpectrum` tracks 4 wavelengths in FP32 (`<4 x float>` / `Vector128<float>`) or FP64 under `FLOAT_AS_DOUBLE`. `DenselySampledSpectrum` samples integer wavelengths with half-away-from-zero rounding (`lround`, e.g., `500.5 nm → 501`) rather than round-to-nearest-even.
-- **Visible wavelength sampling:** Like [v4 spectrum.h](../v4/src/pbrt/util/spectrum.h), ports subtract `1` only when `u + i/4 > 1`, use explicit FMA (`log1p` + FMA inverse), and evaluate the `cosh`-based PDF at the **returned** wavelength. At `u = 1.0f` in FP32, this yields `830.000061035 nm` with PDF `0.0`, preventing `PowerLightSampler` from over-weighting low-temperature blackbody emitters against the night sky.
+- **Visible wavelength sampling:** The [pinned v4 inverse](../v4/src/pbrt/util/sampling.h) uses two separate multiply/subtract pairs around `atanh`. Both modes use binary32 literals. The `u=1` lane in the fixed power packet is 830 nm (positive PDF) in FP32 but just above 830 (zero PDF) in FP64. Do not clamp it, force a fused inverse, or wrap exactly 1. See the [controlled sweep](CPU_PREFLIGHT.md#rounding-audit). Compare both the returned wavelength and its `cosh`-based PDF, including upper-bound cases. The spectral sample wraps only when `u + i/4 > 1`.
 - **Blackbody & beam diffusion:** Planck evaluation, `Pow<5>`, `FastExp` (matching upstream bit pattern rather than generic `exp`), beam-diffusion tables, and the 100-term scattering sum run in `Float`, preserving the `FresnelMoment1` `eta < 1` promotion of `3.904945`. Sources: [C spectrum](../c/src/core/spectrum.c), [C bssrdf](../c/src/core/bssrdf.c), [LL spectrum](../ll/lib/math/spectrum.ll), [LL bssrdf](../ll/lib/core/bssrdf.ll).
 - **Color spaces & temperatures:** Declaration-time RGB input color spaces are tracked separately from the film output color space so attribute scopes, lights declared before shapes, constant textures, media, named conductor `eta`/`k` curves, and blackbody values are never re-tagged. Color temperatures preserve full FP32 precision.
-- **Shared 64³ RGB2Spec LUTs:** The four colorspace binary tables in `data/rgbspectrum/*.bin` ([SHA256SUMS](../data/rgbspectrum/SHA256SUMS), 9,437,444 B each) are embedded identically across `v4o` (via [bin_to_rgbspectrum_cpp.py](../tools/bin_to_rgbspectrum_cpp.py)), `cs`, `c`, and `ll`. Standalone `c`/`ll` `rgb2spec_opt` matches upstream with explicit `double` FMA contractions, Jacobian division, and Zero-CRT ≤ 0.5-ULP `cbrt` ([check_rgb_tables.py](../tools/check_rgb_tables.py)).
+- **Shared 64³ RGB2Spec LUTs:** All six ports consume the [same four FP32 tables](../data/rgbspectrum/README.md) as the pinned CPU build in both modes. Verify the complete bytes, not just a few lookups. At resolution 16 the standalone [fitters](../tools/test_parity.py) match within two `cbrt` families (`v4/v4o/cs` and `c/ll/cpp/zig`), not between them.
+- **Lookup and evaluation:** [v4](../v4/src/pbrt/util/color.cpp) stores `x`, `y`, `z` and the Z-node differences in `float` even in double mode; `dx`, `dy`, `dz` and the interpolation are `Float`. Evaluate the two polynomial multiply-adds with explicit FMA. Round `x*x` before adding one in the sigmoid. The distinction is observable at a roulette threshold.
 
 ### Transforms, Geometry, Cameras & Textures
 
@@ -63,9 +66,11 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 <a id="ll-path-parity"></a>
 ### Sample Streams, Filters, Camera & Area Lights
 
+The FP32 notes below describe the targeted algorithms, not per-pixel equality. [Differences remain](CPU_PREFLIGHT.md#path-comparisons) in coatings, media, area lights and BDPT.
+
 - **Sampler sequences:** [LL film_camera.ll](../ll/lib/core/film_camera.ll) and the other ports match [v4 samplers](../v4/src/pbrt/util/sampling.h) on Halton full-film base-2/3 strides (not crop bounds), Independent 12-byte pixel/seed keys and PCG jumps, Sobol pixel interval indices and 2D dimension boundaries, and ZSobol Morton permutations and per-dimension hashes. Radical inverses use integer digits with FP32 scaling.
 - **Filter sampling & perspective rays:** Gaussian, Mitchell, and Lanczos sample the `|weight|` 2D table (`y` marginal then `x` conditional) and apply signed weights; raster coordinates evaluate as `(pixel + offset) + 0.5`. Perspective unprojection normalizes direction in camera space.
-- **Area lights:** Mesh emitters use [spherical-triangle solid-angle sampling](../ll/lib/core/spherical_triangle.ll) inside `[0.0003, 6.22] sr` and fall back to uniform-area sampling outside, matching [v4 shapes.h](../v4/src/pbrt/shapes.h). Path, VolPath, and Wavefront reuse the conditional random left over from light selection for face selection (no extra dimension), counting the face-selection PMF once in both direct sampling and reverse PDFs ([LL lights](../ll/lib/core/lights.ll)). `DiffuseAreaLight::SampleLi` uses `y`-first normalization. Textured area lights are supported across all five implementations, including `ll/`.
+- **Area lights:** Mesh emitters use [spherical-triangle solid-angle sampling](../ll/lib/core/spherical_triangle.ll) inside `[0.0003, 6.22] sr` and fall back to uniform-area sampling outside, matching [v4 shapes.h](../v4/src/pbrt/shapes.h). Path, VolPath, and Wavefront reuse the conditional random left over from light selection for face selection (no extra dimension), counting the face-selection PMF once in both direct sampling and reverse PDFs ([LL lights](../ll/lib/core/lights.ll)). `DiffuseAreaLight::SampleLi` uses `y`-first normalization. The textured-emitter implementation in `ll/` includes a matching reverse PDF.
 - **Triangle emission:** Emission paths compute the third barycentric coordinate as `(1 - b0) - b1` and propagate the `γ(6) Σ |bi pi|` position error interval into BDPT, MLT, LightPath, and SPPM.
 
 <a id="p1-materials"></a>
@@ -87,8 +92,8 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 <a id="p1-parity"></a>
 ### AliasTable & Environment-Map CDF Boundaries
 
-- **AliasTable:** Weights accumulate in FP64 from `0.0`, round to an FP32 sum, and divide by that FP32 denominator — matching upstream even when finite weights sum beyond FP32 range. Selection and reverse lookup share the same PMF, and the rounded `u * n` product is reused for both index and residual ([C sampling](../c/src/core/sampling.c), [LL sampling](../ll/lib/math/sampling.ll)).
-- **Environment-map 2D CDFs:** Rows and columns accumulate sequentially in FP32 and divide directly rather than multiplying by pre-rounded reciprocals ([v4o sampling](../v4o/src/pbrt/util/sampling.h), [C# distributions](../cs/src/Pbrt/Util/Sampling.Distributions.cs), [C sampling](../c/src/core/sampling.c), [LL lights](../ll/lib/core/lights.ll)). Sampled coordinates `(i + u) / n` are **not** clamped back into the chosen bin when rounding lands on the next bin edge (e.g., `[0, 1, 0, 0]` at `u = 1 - 2⁻²⁴` returns `0.5` with sample PDF `4` while `PDF(0.5, y)` reads bin `2` and returns `0`), matching upstream return values and octahedral wrapping rules.
+- **AliasTable (FP32):** Weights accumulate in FP64 from `0.0`, round to an FP32 sum, and divide by that FP32 denominator — matching upstream even when finite weights sum beyond FP32 range. Selection and reverse lookup share the same PMF, and the rounded `u * n` product is reused for both index and residual ([C sampling](../c/src/core/sampling.c), [LL sampling](../ll/lib/math/sampling.ll)).
+- **Environment-map 2D CDFs (FP32):** Rows and columns accumulate sequentially in FP32 and divide directly rather than multiplying by pre-rounded reciprocals ([v4o sampling](../v4o/src/pbrt/util/sampling.h), [C# distributions](../cs/src/Pbrt/Util/Sampling.Distributions.cs), [C sampling](../c/src/core/sampling.c), [LL lights](../ll/lib/core/lights.ll)). Sampled coordinates `(i + u) / n` are **not** clamped back into the chosen bin when rounding lands on the next bin edge (e.g., `[0, 1, 0, 0]` at `u = 1 - 2⁻²⁴` returns `0.5` with sample PDF `4` while `PDF(0.5, y)` reads bin `2` and returns `0`), matching upstream return values and octahedral wrapping rules.
 
 <a id="transport-followup"></a>
 ### SPPM Determinism & Thread-Count Invariance
@@ -102,39 +107,44 @@ C = F(D(C) + D(D(splatScale) * P) / D(filterIntegral))
 
 | Milestone | Scope | Summary |
 |---|---|---|
-| `ISS-08` | `v4o` | Restored explicit `FMA` in [sampling.h](../v4o/src/pbrt/util/sampling.h) so `SampleVisibleWavelengths(1.0f)` returns `830.000061035 nm` (PDF `0.0`), removing `PowerLightSampler`'s night-sky bias |
+| `ISS-08` | `v4o` | Historical GCC contracted endpoint (830.000061035 nm, zero PDF). **Superseded** by `febff7e` matching the uncontracted [pinned CPU inverse](../v4/src/pbrt/util/sampling.h). |
 | `ISS-15`·`16` | `v4o`, `cs` | Added deterministic chunked SPPM deposit replay and pre-render `SpectralFilm` rejection (matching `c` and `ll`) |
 | `ISS-19` | `c` | Made nested `ObjectInstance` inside `ObjectBegin` fatal ([scene.c](../c/src/scene/scene.c)), added zlib `FDICT=1` rejection regression, and documented unsupported constraints in [c/README.md](../c/README.md) |
 | `ISS-20` | `v4o`, `cs`, CI | Added 32-bit overflow guard on MLT `bootstrapWeights`; removed `#ifndef PBRT_CONSERVATIVE_FP` guards around `v4o` `Tri8` AVX2+FMA shear sites ([aggregates.cpp](../v4o/src/pbrt/cpu/aggregates.cpp)) |
 | `ISS-22` | `v4o`, `c`, `ll` | Automated Release PGO vs non-PGO parity verification ([check_release_pgo.py](../tools/check_release_pgo.py)): 12 full-frame renders across 4 scenes matched bitwise (16,829,520 pixel pairs, 0 diffs, 0 NaN/Inf) |
 | `ISS-25` | `v4o`, `cs`, `c`, `ll` | Unified all ports on shared embedded 64³ RGB2Spec LUTs (`data/rgbspectrum/*.bin`) with bitwise table parity |
 | `ISS-62` | `v4`, `v4o`, `c` | Unified `-ffp-contract=off` on GCC and Clang ≥ 14 and switched `c/` to global `-ffp-contract=off` with explicit `cf_fma`, `v3_dot_y_first`, and `v3_norm_y_first` |
-| `ISS-34`–`65` | All 5 | Added FP64 (`FLOAT_AS_DOUBLE`) modes across `c/` and `ll/`, propagated upstream precision/algorithm fixes across all ports (including `ll/` textured area lights), and enforced strict CLI parity checks |
+| `ISS-34`–`65` | Original five | Added FP64 (`FLOAT_AS_DOUBLE`) modes across `c/` and `ll/`, propagated upstream precision/algorithm fixes across all ports (including `ll/` textured area lights), and enforced strict CLI parity checks |
 
 ### Known Residual Differences & Reproducibility Limits
 
 - **Cross-compiler & math-library ULPs:** Clang `-ffp-contract=off` and GCC builds can still differ by 1–2 ULP on transcendentals and contractions, affecting a handful of synthetic glass/medium checks and single boundary pixels (e.g., `volpath` vs `volpathreg` at a 1–2 ULP rounding edge, Russian-roulette threshold `max(β × ηScale) < 1`, or an MLT accept/reject flip whose subsequent chain diverges). Pinned `lml-ext` `Image::Bilerp` differs from `v4` by ≤ 3 ULP on ~24% of random `[0, 1)` inputs (`max_abs ≈ 1.79×10⁻⁷`).
 - **Upstream FP32 limits intentionally preserved:** EWA filtering overflows on extreme `~10³⁸` HDR texels during 1×1 mip reduction; low-spp wide Lanczos filters can produce tiny weight sums (`~2⁻²³`) and large spikes (never clamped or dropped); AliasTable weights summing beyond FP32 max can zero individual PMFs; adjacent FP32 CDF entries can round to the same value.
 - **Parallel atomic accumulation:** Film splats and parallel displaced-vertex normal sums use atomic operations (FP64 for film splats) to prevent lost updates and lower rounding sensitivity, but do not guarantee cross-thread summation order on arbitrary scenes.
-- **Pre-existing upstream `v4` FP64 test failures:** `BVHLightSampling.PointVaryPower` and `SphericalTriangleArea.RandomSampling` fail upstream under `-DPBRT_FLOAT_AS_DOUBLE=ON`.
+- **Reference FP64 tests:** `25a92cf` failed [15 of 475 tests](CPU_PREFLIGHT.md#reference-unit-tests) in two Clang 23 builds, including the two historically reported cases. The count is a measurement, not a skip list or a claim of 15 rendering defects.
 - **Image comparison hygiene:** `imgtool diff` accumulates differences and squares in FP64. Always tally NaN/Inf before computing means, and distinguish bitwise equality from numerical equality (e.g., `+0.0` vs `-0.0` or printed decimal rounding) rather than judging parity from a single low-spp mean or MAE.
 
 <a id="validation"></a>
 ## Verification Scope & Commands
 
-See [V4_PARITY_TESTS.md](V4_PARITY_TESTS.md) for the complete defect-to-test index and `check_path_parity.py` reproduction flags. Standard FP32 and FP64 verification commands (matching [AGENTS.md](../AGENTS.md)):
+See [V4_PARITY_TESTS.md](V4_PARITY_TESTS.md) for the complete defect-to-test index and `check_path_parity.py` reproduction flags. Use separate non-PGO directories for both modes (configure v4o with `-DPBRT_PGO_MODE=OFF`). [Release PGO verification](../tools/check_release_pgo.py) is a separate operation. Run both reference suites even if one fails:
 
 ```sh
 # 1. Unit tests — FP32 and FP64
-v4/build/pbrt_test && v4/build-double/pbrt_test
+v4/build/pbrt_test
+v4/build-double/pbrt_test
 ctest --test-dir v4o/build -R '^pbrt_unit_test$' --output-on-failure
 ctest --test-dir v4o/build-double -R '^pbrt_unit_test$' --output-on-failure
 dotnet test cs/Pbrt.sln -c Release
 dotnet test cs/Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
-make -C c apps test check-zero-crt
-make -C c FLOAT_AS_DOUBLE=1 apps test check-zero-crt
-(cd ll && lml lint && lml test && make && python3 tests/check_packages.py)
-(cd ll && make FLOAT_AS_DOUBLE=1 && make FLOAT_AS_DOUBLE=1 test)
+make -C cpp PGO=0 all
+make -C cpp PGO=0 FLOAT_AS_DOUBLE=1 all
+make -C zig test
+make -C zig FLOAT_AS_DOUBLE=1 test
+make -C c PGO=0 apps test check-zero-crt
+make -C c PGO=0 FLOAT_AS_DOUBLE=1 apps test check-zero-crt
+(cd ll && lml lint && lml test && make PGO=0 && python3 tests/check_packages.py)
+(cd ll && make PGO=0 FLOAT_AS_DOUBLE=1 && make PGO=0 FLOAT_AS_DOUBLE=1 test)
 
 # 2. Shared CLI & parity checks (substitute PORT and unmodified v4 REF)
 python3 tools/check_parity_cli.py "$PORT" -v
@@ -148,7 +158,6 @@ python3 tools/check_transport_cli.py "$PORT"
 python3 tools/check_surface_cli.py "$PORT"
 python3 tools/check_mesh_cli.py "$PORT"
 python3 tools/check_rgb_tables.py "$REF_TABLE_CPP" "$PORT_TABLE_CPP_OR_BIN"
-python3 tools/check_release_pgo.py
 ```
 
 These checks verify unit behavior, CLI contracts, finiteness, determinism, and first-divergence regressions. They do not prove bitwise equivalence across arbitrary compilers, CPU instruction sets, math libraries, or full production scenes.

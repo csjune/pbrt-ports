@@ -79,6 +79,7 @@ make -C zig check-all-targets      # cross-compile & verify Zero-CRT across all 
 
 ## Documentation & Tools
 
+- [docs/CPU_PREFLIGHT.md](docs/CPU_PREFLIGHT.md) — Seven-way CPU correctness checks, reference comparisons and open differences (no timing)
 - [docs/PRECISION.md](docs/PRECISION.md) — Numerical precision & parity policy (FP32 & FP64)
 - [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) — Cross-port optimization matrix
 - [docs/V4_PARITY_TESTS.md](docs/V4_PARITY_TESTS.md) — CLI parity harnesses and defect-to-test index

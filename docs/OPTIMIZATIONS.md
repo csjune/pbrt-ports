@@ -1,8 +1,26 @@
 # Cross-Port Optimization Matrix
 
-Feature-by-feature comparison of CPU performance and memory optimizations across the four optimized ports in this repository (`cs/`, `v4o/`, `c/`, `ll/`), compared against upstream [`mmp/pbrt-v4`](https://github.com/mmp/pbrt-v4) (`v4/`).
+## Current CPU implementations
 
-**Scope:** CPU implementations through `1780485`. The [follow-up experiments](#follow-up-experiments) are separate from the `90b7a5d` benchmark. A checkmark means a port implements the technique, not that it uses identical code, sampling distributions, or storage. See [precision-sensitive paths](#precision-sensitive-paths) for the differences that affect comparisons.
+The reference is the parent repository’s [pinned `v4` fork](V4_REFERENCE.md), not a floating upstream branch. These are implementation choices, **not measured rankings**. All seven support FP32 and FP64. This table describes the usual Linux x64 CPU builds; specific paths depend on precision and hardware.
+
+| Renderer | CPU geometry path | Render CLI Vertex Drop | Runtime | Release training / non-PGO control |
+|---|---|---|---|---|
+| [v4](../v4/src/pbrt/cpu/aggregates.cpp) | Reference CPU BVH | Not passed | C++17 + platform libraries | Reference Release, no training |
+| [v4o](../v4o/README.md) | MBVH8, Tri8 | On | C++17 + platform libraries | LLVM static PGO / `-DPBRT_PGO_MODE=OFF` |
+| [cpp](../cpp/README.md) | MBVH8, Tri8, independent allocator and math | On | Zero-CRT C++20 | LLVM static PGO / `PGO=0` |
+| [C#](../cs/README.md) | MBVH8, SIMD | On | .NET 11 | Runtime tiering and Dynamic PGO, no offline training |
+| [C](../c/README.md) | CWBVH8, Tri8 | On | Zero-CRT C23 | LLVM static PGO / `PGO=0` |
+| [LL](../ll/README.md) | MBVH8, Tri8 | On | Zero-CRT LLVM IR | LLVM static PGO / `PGO=0` |
+| [Zig](../zig/README.md) | CWBVH8, Tri8 / AlphaTri8 | On | Zero-CRT Zig | ReleaseFast, no offline training |
+
+- **Storage and precision:** Eight-way bounds are conservative; the table does not imply that FP64 uses FP32-packed nodes. For example, [Zig](../zig/src/geo/bvh.zig) uses unquantized FP64 bounds. A retained fallback or area emitter may require the original positions even when compaction is enabled.
+- **Arithmetic:** Sharing an acceleration structure does not imply identical shading math. [cpp](../cpp/src/pbrt/util/sampling.cpp) uses a dedicated FP32 spherical-triangle half-chord reduction. The [six ports](PRECISION.md) use common RGB table bytes and explicit polynomial FMA, not a fused visible-wavelength inverse. The standalone fitters have two cube-root families.
+- **Comparison:** [Seven-way checks](CPU_PREFLIGHT.md) use **no native PGO training**. C# still uses its normal Release runtime. A [seven-way plan](../tools/README.md) needs a new output directory; five-way timings and checkpoints are not inputs. No historical speedup below is extrapolated to `cpp` or `zig`.
+
+## Historical feature matrix
+
+**Scope:** `1780485` and the four optimized CPU ports then available (`cs/`, `v4o/`, `c/`, `ll/`). The [follow-up experiments](#follow-up-experiments) are separate from the `90b7a5d` benchmark. The matrix records presence of each technique, not identical sampling or storage.
 
 **Legend:** `✅` Implemented · `⚠️` Partial / alternative implementation · `❌` Not implemented · `➖` Not applicable
 
@@ -284,7 +302,7 @@ See [Numerical Precision & Parity Policy](PRECISION.md) for the current floating
 ### Geometry and light sampling
 
 - **PLY quads.** The [LLVM scene loader](../ll/lib/scene/parser.ll) uses the mixed triangle/quad reader for ordinary and emissive PLYs. Geometric displacement still operates on triangles, as in upstream PBRT. For a warped patch with `z = u × v`, a center ray hits `z = 0.25`; either diagonal split would give `0` or `0.5`.
-- **Area emitters.** In `ll/`, spheres, disks, cylinders and bilinear patches use their intersection geometry for light sampling. A quadric samples object area and accounts for the transform. A patch samples uniform `(u,v)`, so its area PDF is `1 / |∂P/∂u × ∂P/∂v|`. The 3×3 patch area estimate is for light selection, **not** the PDF at a hit. [Direct lighting](../ll/lib/core/lights.ll) and [bidirectional transport](../ll/lib/integrators/bdpt.ll) share this [local area calculation](../ll/lib/core/shapes.ll).
+- **Area emitters.** LL uses the intersection geometry for quadric and patch emission. For [bilinear patches](../ll/lib/core/spherical_rectangle.ll), distinguish the area Jacobian, nonuniform parameter sampling and the rectangular solid-angle branch. The area estimate for light selection does not replace the conditional PDF.
 - **Environment maps.** Compact source images do not justify rounding a computed PDF to Half. The [C++ regression](../v4o/src/pbrt/lights_test.cpp) compares `SampleLi` and `PDF_Li` for a Half environment. The [LLVM regressions](../ll/tests/test_parity_fixes.ll) also check direct visibility against a nonuniform map, area PDFs away from the patch center, and sampled light probabilities against the PMF.
 
 ### Sampling, shading and filtering
@@ -354,7 +372,7 @@ The combined SIMD + Full LTO build also matched on all five scenes. The isolated
 
 ### Render-time mesh compaction
 
-Vertex Drop (`--compact-meshes`) is **on by default** in all four renderer CLIs. Use `--no-compact-meshes` to retain original positions. The last flag wins. `--stats` reports the selected option, not how many meshes qualified. Library defaults are unchanged.
+Vertex Drop (`--compact-meshes`) is **on by default** in all six port CLIs. Use `--no-compact-meshes` to retain original positions. The last flag wins. `--stats` reports the selected option, not how many meshes qualified. Library defaults are unchanged.
 
 After the CPU BVH is built, eligible meshes can release their indexed positions. Shading uses the exact FP32 vertices from the winning opaque or alpha-tested lane, not reconstructed edges or quantized bounds. Keep the same flag setting across ports when comparing them. The upstream `v4` reference is unchanged.
 
@@ -362,6 +380,8 @@ After the CPU BVH is built, eligible meshes can release their indexed positions.
 |---|---|
 | [C#](../cs/README.md#render-time-mesh-compaction) | An FP32 MBVH8 batch with no area lights or generic triangle references gets a position-free view. The GC can reclaim the array once no other owner or cache refers to it. |
 | [v4o](../v4o/README.md#render-time-mesh-compaction) | A complete non-emissive triangle slab in a CPU MBVH8 without fallback triangle references releases its share of the position buffer. The last owner frees it. |
+| [cpp](../cpp/src/pbrt/scene.cpp) | Only complete non-emissive CPU mesh slabs when an MBVH8 no longer retains simple or fallback triangles. |
+| [Zig](../zig/src/geo/bvh.zig) | `canDropMeshPositions` checks area-light and generic references after Tri8/AlphaTri8 packing. [Scene construction](../zig/src/scene/scene.zig) applies this to root and instance BVHs. |
 | [C](../c/README.md#render-time-mesh-compaction) | A scene-owned mesh with no area light or generic triangle references can release its positions. |
 | [LL](../ll/README.md#render-time-mesh-compaction) | A finalized MBVH8 must have packed every triangle in that tree. Non-emissive meshes in the top level and each shared object prototype are considered separately. |
 
@@ -386,7 +406,7 @@ The first three scenes matched in every run. Independent `kroken` runs differed 
 
 ## Profile-guided builds
 
-**Current default (`553ebb6`).** [Release builds](../tools/README.md#automatic-release-pgo) use static LLVM PGO in C, LL and v4o (native, single-config Linux Clang Release). They train on two self-contained surface and volume scenes and ship a renderer without counters. BOLT is a separate, disabled post-link experiment. On LLVM 23.1.7, the new defaults matched each port's non-PGO Full LTO baseline in all 12 full-frame RGB comparisons: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), seed 0, four P-cores, Vertex Drop on. No NaN or infinity was found. The v4o control used conservative FP. This is an accuracy check, **not** a timing result for the bundled training scenes.
+**Original three-port default (`553ebb6`).** [Release builds](../tools/README.md#automatic-release-pgo) use static LLVM PGO in C, LL and v4o (native, single-config Linux Clang Release). They train on two self-contained surface and volume scenes and ship a renderer without counters. BOLT is a separate, disabled post-link experiment. On LLVM 23.1.7, the new defaults matched each port's non-PGO Full LTO baseline in all 12 full-frame RGB comparisons: `bmw-m6` (8 spp), `bunny-cloud` (4), `head` (16) and `villa` (4), seed 0, four P-cores, Vertex Drop on. No NaN or infinity was found. The v4o control used conservative FP. This is an accuracy check, **not** a timing result for the bundled training scenes.
 
 **Re-verification (`ISS-22`).** After the P1–P3 parity, CLI and `v4o` `Tri8` shear FMA fixes, all three native Release PGO builds again passed [check_release_pgo.py](../tools/check_release_pgo.py) and matched their same-FP unprofiled baselines bit for bit in all 12 full-frame RGB comparisons (same four scenes and spp, seed 0, six physical P-cores `0,1,2,3,6,7`, `--nthreads 6`, `--compact-meshes`, 0 NaN/Inf; `v4o` control built with `PBRT_PGO_MODE=OFF` and `PBRT_CONSERVATIVE_FP=ON`).
 

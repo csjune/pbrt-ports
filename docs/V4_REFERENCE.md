@@ -43,7 +43,7 @@ Inspect the actual renderer commands in `compile_commands.json`. The focused tes
 | Did sample paths change materially in a small scene? | Default [path comparison](../tools/check_path_parity.py) | Linear RGB MAE ≤ `1e-5` on the mean images. This can pass even when individual samples or pixels differ. |
 | Is a large mean brightness shift visible? | `--max-rel-mean 4.0` | Same mean images, compare absolute relative mean RGB change in percent **instead of** MAE. Passing is not proof of identical paths or an unbiased estimator. |
 
-In [CI](../.github/workflows/ci.yml), the FP32 C baseline is an additional sample-stream control for LL, Zig and C#. It does not replace `v4` as the rendering reference for any of the six ports. Compare deterministic paths with `--exact` only where identity is expected. For `*_repeat`, both processes run the candidate, not the reference.
+In [CI](../.github/workflows/ci.yml), the FP32 C baseline is an additional sample-stream control for LL, Zig and C#. The FP32 C++ pair (`cpp` vs `v4o`) also has an MAE gate. The C/Zig pair has an exact per-seed check in both modes. See the [seven-way results](CPU_PREFLIGHT.md). No port-to-port control replaces `v4` as the rendering reference for any of the six ports. Compare deterministic paths with `--exact` only where identity is expected. For `*_repeat`, both processes run the candidate, not the reference.
 
 ```sh
 # REF and CANDIDATE are distinct executables of the same precision.

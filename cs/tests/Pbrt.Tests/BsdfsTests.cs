@@ -890,11 +890,11 @@ public class BsdfsTests
                                    new DiffuseBxDF(new SampledSpectrum(0.5f)),
                                    0.6f, new SampledSpectrum(0.8f), 0f, 10, 1);
         BSDF bsdf = new(new Normal3f(ns), dpdu, cd);
-        Assert.Equal(0x3cdfa628u, Fb(bsdf.f(wo, wi)[0]));
-        Assert.Equal(0x3ee16388u, Fb(bsdf.PDF(wo, wi)));
+        Assert.Equal(0x3d4bc852u, Fb(bsdf.f(wo, wi)[0]));
+        Assert.Equal(0x3edfb099u, Fb(bsdf.PDF(wo, wi)));
         SampledSpectrum fp = bsdf.f_and_pdf(wo, wi, out float fpPdf);
-        Assert.Equal(0x3cdfa628u, Fb(fp[0]));
-        Assert.Equal(0x3ee16388u, Fb(fpPdf));
+        Assert.Equal(0x3d4bc852u, Fb(fp[0]));
+        Assert.Equal(0x3edfb099u, Fb(fpPdf));
 
         // 2. Rough DielectricBxDF.Sample_f separate-Z dotWoWm (transmission & reflection)
         TrowbridgeReitzDistribution dTr = new(0.1f, 0.1f);

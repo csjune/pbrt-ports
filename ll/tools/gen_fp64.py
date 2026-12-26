@@ -670,12 +670,12 @@ def patch_test_math_ll(text: str) -> str:
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     s = must_replace(
         s,
-        """  %xok = fcmp oeq double %lx, 0x3FB7A2D480000000
-  %yok = fcmp oeq double %ly, 0xBFEEAD0220000000
-  %zok = fcmp oeq double %lz, 0x3FD13C4980000000""",
-        """  %xok_i = call i32 @near_f32(double %lx, double 0x3FB7A2D480000000, double 1.0e-6)
-  %yok_i = call i32 @near_f32(double %ly, double 0xBFEEAD0220000000, double 1.0e-6)
-  %zok_i = call i32 @near_f32(double %lz, double 0x3FD13C4980000000, double 1.0e-6)
+        """  %xok = fcmp oeq double %lx, 0x3FB7A2D440000000
+  %yok = fcmp oeq double %ly, 0xBFEEAD01E0000000
+  %zok = fcmp oeq double %lz, 0x3FD13C49A0000000""",
+        """  %xok_i = call i32 @near_f32(double %lx, double 0x3FB7A2D440000000, double 1.0e-6)
+  %yok_i = call i32 @near_f32(double %ly, double 0xBFEEAD01E0000000, double 1.0e-6)
+  %zok_i = call i32 @near_f32(double %lz, double 0x3FD13C49A0000000, double 1.0e-6)
   %xok = icmp ne i32 %xok_i, 0
   %yok = icmp ne i32 %yok_i, 0
   %zok = icmp ne i32 %zok_i, 0""",
@@ -683,7 +683,7 @@ def patch_test_math_ll(text: str) -> str:
     )
     for v, ref, out_cmp in [
         ("%gw0", "0x3FC7893600000000", "%ge0"),
-        ("%gw1", "0x3FE9ECE3A0000000", "%ge1"),
+        ("%gw1", "0x3FE9ECE380000000", "%ge1"),
         ("%gw2", "0x3FE1CFC900000000", "%ge2"),
         ("%gc", "0x3FB882F060000000", "%gc_ok"),
     ]:

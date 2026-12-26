@@ -1941,6 +1941,24 @@ test "BSDF world<->local round-trip, diffuse world-space fast path, flags, rho, 
     try t.expect(!bsdf.isTransmissive());
     try t.expect(!bsdf.isPureDelta());
 
+    // The stochastic coating walk hashes the local inputs. A round trip
+    // alone cannot distinguish different rounding in the two projections.
+    if (!types.float_as_double) {
+        const ns = Vec3.init(@bitCast(@as(u32, 0x3f3e3ce9)), @bitCast(@as(u32, 0xbeca1018)), @bitCast(@as(u32, 0xbf0a5740)));
+        const du = Vec3.init(@bitCast(@as(u32, 0x3ffdeb70)), @bitCast(@as(u32, 0x406f0f5e)), 0);
+        const wi = Vec3.init(@bitCast(@as(u32, 0x3f2e692b)), @bitCast(@as(u32, 0x3d06cba9)), @bitCast(@as(u32, 0xbf3b349a)));
+        const b = BSDF.init(vm.frameFromShading(du, ns), BxDF.initDiffuse(refl));
+        for ([_]Vec3{ b.toLocal(wi), b.toLocalFWi(wi), b.toLocalPdfWi(wi), b.toLocalPdfWo(wi) }) |v| {
+            try t.expectEqual(@as(u32, 0x3eb27dd5), @as(u32, @bitCast(v.x)));
+            try t.expectEqual(@as(u32, 0xbe98d31e), @as(u32, @bitCast(v.y)));
+            try t.expectEqual(@as(u32, 0x3f63728c), @as(u32, @bitCast(v.z)));
+        }
+        const w = b.fromLocal(wi);
+        try t.expectEqual(@as(u32, 0xbe552874), @as(u32, @bitCast(w.x)));
+        try t.expectEqual(@as(u32, 0x3f61c826), @as(u32, @bitCast(w.y)));
+        try t.expectEqual(@as(u32, 0x3ed881b6), @as(u32, @bitCast(w.z)));
+    }
+
     // World <-> local round-trip on tilted frame
     const v_world = Vec3.init(0.5, -0.6, 0.6244998).norm();
     const v_local = bsdf.toLocal(v_world);

@@ -284,9 +284,9 @@ entry:
   %lx = extractvalue %struct.Vec3f %local, 0
   %ly = extractvalue %struct.Vec3f %local, 1
   %lz = extractvalue %struct.Vec3f %local, 2
-  %xok = fcmp oeq float %lx, 0x3FB7A2D480000000
-  %yok = fcmp oeq float %ly, 0xBFEEAD0220000000
-  %zok = fcmp oeq float %lz, 0x3FD13C4980000000
+  %xok = fcmp oeq float %lx, 0x3FB7A2D440000000
+  %yok = fcmp oeq float %ly, 0xBFEEAD01E0000000
+  %zok = fcmp oeq float %lz, 0x3FD13C49A0000000
   %xyok = and i1 %xok, %yok
   %xyzok = and i1 %xyok, %zok
   %allok = zext i1 %xyzok to i32
@@ -303,13 +303,14 @@ entry:
   %gi0 = zext i1 %ge0 to i32
   call void @lml_test_assert_true(i32 %gi0, ptr @m_ok)
   %gw1 = extractvalue %struct.Vec3f %glass_world, 1
-  %ge1 = fcmp oeq float %gw1, 0x3FE9ECE3A0000000
+  %ge1 = fcmp oeq float %gw1, 0x3FE9ECE380000000
   %gi1 = zext i1 %ge1 to i32
   call void @lml_test_assert_true(i32 %gi1, ptr @m_ok)
   %gw2 = extractvalue %struct.Vec3f %glass_world, 2
   %ge2 = fcmp oeq float %gw2, 0x3FE1CFC900000000
   %gi2 = zext i1 %ge2 to i32
   call void @lml_test_assert_true(i32 %gi2, ptr @m_ok)
+  ; Independent input for the compensated normal dot product.
   %gw_ref = call %struct.Vec3f @pbrt_vec3_make(float 0x3FC7893600000000, float 0x3FE9ECE3A0000000, float 0x3FE1CFC900000000)
   %gc = call float @pbrt_abs_dot_normal(%struct.Vec3f %gw_ref, %struct.Vec3f %glass_n)
   %gc_ok = fcmp oeq float %gc, 0x3FB882F060000000

@@ -1077,12 +1077,12 @@ static void test_coated_bsdf_exact_bits(void) {
     SampledSpectrum f = pbrt_bsdf_f(&bsdf, wo, wi, PBRT_TRANSPORT_RADIANCE);
     Float p = pbrt_bsdf_pdf(&bsdf, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_EQ_I64((i64)mat_f32_to_bits(f[0]), (i64)0x3cdfa628u);
-    EXPECT_EQ_I64((i64)mat_f32_to_bits(p), (i64)0x3ee16388u);
+    EXPECT_EQ_I64((i64)mat_f32_to_bits(f[0]), (i64)0x3d4bc852u);
+    EXPECT_EQ_I64((i64)mat_f32_to_bits(p), (i64)0x3edfb099u);
     Float fp_pdf = PBRT_F(0.0);
     SampledSpectrum fp = pbrt_bsdf_f_and_pdf(&bsdf, wo, wi, PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL, &fp_pdf);
-    EXPECT_EQ_I64((i64)mat_f32_to_bits(fp[0]), (i64)0x3cdfa628u);
-    EXPECT_EQ_I64((i64)mat_f32_to_bits(fp_pdf), (i64)0x3ee16388u);
+    EXPECT_EQ_I64((i64)mat_f32_to_bits(fp[0]), (i64)0x3d4bc852u);
+    EXPECT_EQ_I64((i64)mat_f32_to_bits(fp_pdf), (i64)0x3edfb099u);
 #else
     (void)mat_f32_to_bits;
     Float fp_pdf = 0.0;

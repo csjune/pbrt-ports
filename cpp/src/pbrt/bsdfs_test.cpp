@@ -1108,7 +1108,7 @@ TEST(BSDFParity, CoatingDielectricConductorExactBits) {
         return h;
     };
 
-    // 1. CoatedDiffuseBxDF BSDF::f / BSDF::PDF / BSDF::f_and_PDF T/N order
+    // 1. CoatedDiffuseBxDF BSDF::f / BSDF::PDF / BSDF::f_and_PDF with identical local directions
     Vector3f ns(bf(0x3f3e3ce9u), bf(0xbeca1018u), bf(0xbf0a5740u));
     Vector3f dpdu(bf(0x3ffdeb70u), bf(0x406f0f5eu), 0.f);
     Vector3f wo(bf(0x3f206ad1u), bf(0xbe5de59du), bf(0xbf3fa330u));
@@ -1118,12 +1118,12 @@ TEST(BSDFParity, CoatingDielectricConductorExactBits) {
     CoatedDiffuseBxDF cd(DielectricBxDF(1.5f, cdTr), DiffuseBxDF(SampledSpectrum(0.5f)),
                          0.6f, SampledSpectrum(0.8f), 0.f, 10, 1);
     BSDF bsdf(Normal3f(ns), dpdu, &cd);
-    EXPECT_EQ(fb(bsdf.f(wo, wi)[0]), 0x3cdfa628u);
-    EXPECT_EQ(fb(bsdf.PDF(wo, wi)), 0x3ee16388u);
+    EXPECT_EQ(fb(bsdf.f(wo, wi)[0]), 0x3d4bc852u);
+    EXPECT_EQ(fb(bsdf.PDF(wo, wi)), 0x3edfb099u);
     Float fpPdf = 0.f;
     SampledSpectrum fp = bsdf.f_and_PDF(wo, wi, &fpPdf);
-    EXPECT_EQ(fb(fp[0]), 0x3cdfa628u);
-    EXPECT_EQ(fb(fpPdf), 0x3ee16388u);
+    EXPECT_EQ(fb(fp[0]), 0x3d4bc852u);
+    EXPECT_EQ(fb(fpPdf), 0x3edfb099u);
 
     // 2. Rough DielectricBxDF::Sample_f separate-Z dotWoWm (transmission & reflection)
     TrowbridgeReitzDistribution dTr(0.1f, 0.1f);

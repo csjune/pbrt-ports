@@ -1,6 +1,6 @@
-# Numerical Precision & Parity Policy — v4, v4o, C#, C, LL
+# Numerical Precision & Parity Policy
 
-**Upstream reference:** `v4/` submodule ([csjune/pbrt-v4](https://github.com/csjune/pbrt-v4) `8180aec`) · **Pinned LL dependencies ([ll/lml.lock](../ll/lml.lock)):** `lml-std` `857d944`, `lml-ext` `2852306` · **Modes:** FP32 default and FP64 (`FLOAT_AS_DOUBLE`) across all five implementations.
+**[CPU reference and baseline checks](V4_REFERENCE.md):** use the `v4/` submodule pinned by the parent commit, not a floating branch. All seven implementations support FP32 and FP64. The detailed tables below cover the original five implementations unless noted. For resolved LL dependency revisions see [ll/lml.lock](../ll/lml.lock).
 
 [Regression test index](V4_PARITY_TESTS.md) · [Optimization matrix](OPTIMIZATIONS.md) · [Project rules](../AGENTS.md)
 
@@ -19,7 +19,7 @@ The reference for rendering semantics and rounding points is upstream `v4/` — 
 | [`c/`](../c/Makefile) | `Float = f32` / `FLOAT_AS_DOUBLE=1` (`build-double/`) | Global `-ffp-contract=off` with explicit `cf_fma`, `v3_dot_y_first`, and `v3_norm_y_first` (Zero-CRT; `-fno-math-errno`/`-fno-trapping-math`, not `-ffast-math`) | Codecs, EXR, NanoVDB, CWBVH8 U8 child bounds, embedded LUTs |
 | [`ll/`](../ll/docs/ABI.md) | `float` (`<4 x float>`) / `FLOAT_AS_DOUBLE=1` (`build-double/`) | Explicit `llvm.fma` where single rounding is required; distinct from `llvm.fmuladd` (`contract`) and from FP64 multi-term sums | Codecs, EXR, NanoVDB, MBVH8 U8 child bounds, embedded LUTs |
 
-- **External `ll/` packages:** [ll/lml.lock](../ll/lml.lock) pins `lml-std` `857d944` and `lml-ext` `2852306`. Opt-in FP32 (`_f32`, `_compensated`, `_f32_sequential`) and FP64 APIs are separate entry points so `ll/` builds cleanly in both FP32 and `FLOAT_AS_DOUBLE=1` modes with Zero-CRT linking. Portable FP32 FMA uses wider temporaries internally to reproduce single rounding without promoting surrounding multi-term sums.
+- **External `ll/` packages:** [ll/lml.lock](../ll/lml.lock) pins `lml-std` and `lml-ext`. Opt-in FP32 (`_f32`, `_compensated`, `_f32_sequential`) and FP64 APIs are separate entry points so `ll/` builds cleanly in both FP32 and `FLOAT_AS_DOUBLE=1` modes with Zero-CRT linking. Portable FP32 FMA uses wider temporaries internally to reproduce single rounding without promoting surrounding multi-term sums.
 - **No lossy geometry storage:** Quantized U8 bounds in `MBVH8`/`CWBVH8` widen conservatively so traversal candidates are never missed; vertex coordinates, shading frames, and intersection outputs retain full `Float` precision.
 
 ## Core Rendering Pipeline Precision

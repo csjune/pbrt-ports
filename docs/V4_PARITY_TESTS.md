@@ -1,12 +1,12 @@
 # Regression Tests by CPU Port Defect
 
-[Numerical precision & parity policy](PRECISION.md) · [Cross-port optimization matrix](OPTIMIZATIONS.md)
+[CPU reference selection](V4_REFERENCE.md) · [Numerical precision & parity policy](PRECISION.md) · [Cross-port optimization matrix](OPTIMIZATIONS.md)
 
 Unit tests feed identical inputs directly into individual functions. Defects that cannot be isolated in a single function—parser configuration, RNG consumption order, medium boundaries, repeatability—are covered by passing small scenes to the real executables. This does not automatically imply identical results across different CPU compilers and math libraries.
 
 ## How to Reproduce
 
-Run from the repository root with Python 3.10+ and non-PGO CPU executables. `PORT` and `REF` must be distinct executables, with `REF` being unmodified v4. Shared checks require no personal measurement data or network access beyond the explicitly specified external scenes.
+Run from the repository root with Python 3.10+ and non-PGO CPU executables. `PORT` and `REF` must be distinct executables, with `REF` built from the unmodified, pinned `v4/` submodule in the same precision. Shared checks require no personal measurement data or network access beyond the explicitly specified external scenes.
 
 ```sh
 python3 tools/check_parity_cli.py "$PORT" -v
@@ -22,9 +22,10 @@ python3 tools/check_path_parity.py "$PORT" "$REF" --scenes "$SCENES" --case nigh
 ```
 
 - [157-input generator](../tools/parity_cases.py) and [shared CLI check](../tools/check_parity_cli.py): the default 104 checks cover 87 setting-delta pairs, 16 standalone inputs, and a clip-plane black-image check. All decode FP32 PFM outputs and verify dimensions and finite values. Black images are allowed only for the two specified clip-plane renders. `--strict` also compares changed-pixel counts against upstream and separately checks exact RGB numerical agreement on all 157 images; matching whether a pair changes does not guarantee numerical agreement.
-- [Path comparison](../tools/check_path_parity.py): 48 self-generated cases, plus 3 external cases when `--scenes` is given. Defaults to seed 0 and 1 thread. `--seeds N` compares images averaged across seeds `0` through `N−1`. Surface cases default to 32 spp; SPPM uses fixed per-grid budgets; MLT uses a separate mutation budget; external night (160×85) and cloud (24×16) cases use 128 spp. `--case` can be repeated.
-- Path comparison MAE `1e-5` is a diagnostic threshold for spotting sample-path divergence, not a test for statistical energy bias. `repeat` compares RGB bytes of the **same port** across fresh processes. Upstream's mixed-material key includes object addresses, so those scenes are tested for repeatability only.
-- Strict and path comparisons **report unresolved differences directly as failures**; failures are never hidden with `skip` or `xfail`. Standard port CI runs only the 104 checks that do not require an external upstream executable. Failures distinguish `FAIL` (value mismatch) from `ERROR` (execution, file, or format error).
+- [Path comparison](../tools/check_path_parity.py): 48 self-generated cases, plus 3 external cases when `--scenes` is given. Defaults to seed 0 and 1 thread. In the default and energy modes, `--seeds N` compares images averaged across seeds `0` through `N−1`. Surface cases default to 32 spp; SPPM uses fixed per-grid budgets; MLT uses a separate mutation budget; external night (160×85) and cloud (24×16) cases use 128 spp. `--case` can be repeated.
+- For a reference rebuild use `--exact`: compare the FP32 RGB payload **per seed**, including signed zero, rather than the PFM header or an average. `--max-rel-mean PCT` instead checks the mean RGB change in percent. These options are mutually exclusive. With neither option, MAE `1e-5` is a diagnostic threshold for spotting sample-path divergence, not a test for statistical energy bias.
+- `*_repeat` runs the **same port** twice in fresh processes (seed 0 normally; every selected seed with `--exact`). Upstream's mixed-material key includes object addresses, so those scenes are tested for repeatability only.
+- Comparisons report `FAIL` (value mismatch) or `ERROR` (execution, file or format error) without an expected-failure list. The default 104 port CLI checks need no upstream executable. See the [reference policy](V4_REFERENCE.md) for the separate CI comparisons against C and v4.
 
 The spectral table comparison command takes upstream `rgb2spec_opt` C++ output and a port's C++ or little-endian binary output for the **same colorspace**. Differences in table generation are separate from lookup formulas; any single mismatch exits with code 1.
 

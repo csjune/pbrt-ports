@@ -115,6 +115,7 @@ declare void @pbrt_sampler_start_pixel(ptr, i32, i32, i32, i32)
 declare float @pbrt_sampler_get_1d(ptr)
 declare %struct.Vec2f @pbrt_sampler_get_pixel_2d(ptr)
 declare float @pbrt_halton_scrambled_radical_inverse(i32, i64, i32)
+declare void @pbrt_tri_fill_si(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr)
 declare i32 @pbrt_tri_intersect(ptr, i32, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_film_init(ptr, i32, i32, i32, i32, i32, i32, float, ptr)
 declare void @pbrt_film_alloc_splats(ptr)
@@ -1064,6 +1065,59 @@ fail_f9:
 ; ============================================================================
 ; Fix 10: Triangle vertex-normal shading tangents in BumpMap (bit 30 in si.f11)
 ; ============================================================================
+
+@t_tri_emitter_normal = private unnamed_addr constant [26 x i8] c"parity/tri_emitter_normal\00", align 1
+@t_tri_normal_edges = private unnamed_addr constant [24 x i8] c"parity/tri_normal_edges\00", align 1
+@gn_indices = private constant [3 x i32] [i32 0, i32 1, i32 2], align 4
+
+; Exercise the same post-intersection path as a compact triangle hit. No
+; vertex normals: the geometric normal also defines the shading frame.
+define internal void @test_triangle_geometric_normal() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 8
+  %points = alloca [3 x %struct.Vec3f], align 8
+  %si = alloca %struct.SurfaceInteraction, align 8
+  %m = insertvalue %struct.PbrtTriMesh { i32 3, i32 1, ptr null, ptr null, ptr null, ptr @gn_indices, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %points, 2
+  store %struct.PbrtTriMesh %m, ptr %mesh, align 8
+
+  ; Tilted emitter in camera-relative coordinates. v4 z = 0x1.f838bep-1
+  ; in FP32, one ULP above the contracted length reduction's result.
+  store [3 x %struct.Vec3f] [
+    %struct.Vec3f { float -108.0, float 0x403515D640000000, float 0xC0826506C0000000 },
+    %struct.Vec3f { float 72.0, float 0x403515D640000000, float 0xC0826506C0000000 },
+    %struct.Vec3f { float 72.0, float 0x4068CB38E0000000, float 0xC0816AF940000000 }], ptr %points, align 8
+  call void @pbrt_tri_fill_si(ptr %mesh, i32 0, i32 0, %struct.Vec3f { float 0.0, float 0.0, float -1.0 }, float 1.0, float 0.25, float 0.25, float 0.5, ptr %si)
+  %ns_z = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4, i32 2
+  %z = load float, ptr %ns_z, align 4
+  %dy = fsub float 0x4068CB38E0000000, 0x403515D640000000
+  %dz = fsub float 0xC0816AF940000000, 0xC0826506C0000000
+  %ny = fmul float -180.0, %dz
+  %nz = fmul float 180.0, %dy
+  %yy = fmul float %ny, %ny
+  %zz = fmul float %nz, %nz
+  %l2 = fadd float %yy, %zz
+  %l = call float @llvm.sqrt.f32(float %l2)
+  %ref = fdiv float %nz, %l
+  %match = fcmp oeq float %z, %ref
+  %ok = zext i1 %match to i32
+  call void @lml_test_record(ptr @t_tri_emitter_normal, i32 %ok)
+
+  ; Cross(p0-p2, p1-p2) = (1,-1,-2^-60). Subtracting p0 first
+  ; loses the small component in both FP32 and FP64.
+  store [3 x %struct.Vec3f] [
+    %struct.Vec3f { float 1.0, float 1.0, float 0.0 },
+    %struct.Vec3f { float 0x3C30000000000000, float 0.0, float 1.0 },
+    %struct.Vec3f zeroinitializer], ptr %points, align 8
+  call void @pbrt_tri_fill_si(ptr %mesh, i32 0, i32 0, %struct.Vec3f { float -1.0, float 0.0, float 0.0 }, float 1.0, float 0.25, float 0.25, float 0.5, ptr %si)
+  %gn_z = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3, i32 2
+  %edge_z = load float, ptr %gn_z, align 4
+  %sqrt2 = call float @llvm.sqrt.f32(float 2.0)
+  %edge_ref = fdiv float 0xBC30000000000000, %sqrt2
+  %edge_match = fcmp oeq float %edge_z, %edge_ref
+  %edge_ok = zext i1 %edge_match to i32
+  call void @lml_test_record(ptr @t_tri_normal_edges, i32 %edge_ok)
+  ret void
+}
 
 define internal void @test_fix10_tri_n_bump_tan() nounwind {
 entry:
@@ -2971,6 +3025,7 @@ entry:
   call void @test_fix7()
   call void @test_fix8_tabulated_bssrdf()
   call void @test_fix9_cond_tex_reflectance()
+  call void @test_triangle_geometric_normal()
   call void @test_fix10_tri_n_bump_tan()
   call void @test_fix11_halton_dp_and_filtersamp()
   call void @test_exp_rounding()

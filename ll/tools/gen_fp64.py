@@ -668,6 +668,32 @@ def patch_test_math_ll(text: str) -> str:
     s = patch_test_generic(text)
     s = "declare double @llvm.fabs.f64(double) nounwind memory(none)\n" + s
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
+    # At (1/3)^2 - (1/3)(2/3), v4 rounds the FMA residual separately.
+    # Rounding the exact product difference once would end in ...71c.
+    s = must_replace(
+        s,
+        "  ; DiffOfProducts: 3*7 - 4*5 = 1",
+        """  %third = fdiv double 1.0, 3.0
+  %twothirds = fdiv double 2.0, 3.0
+  %prod = call double @pbrt_diff_of_products(double %third, double %third, double %third, double %twothirds)
+  %prod_eq = fcmp oeq double %prod, 0xBFBC71C71C71C71B
+  %prod_i = zext i1 %prod_eq to i32
+  call void @lml_test_record(ptr @fp64_dop, i32 %prod_i)
+  %left = call %struct.Vec3f @pbrt_vec3_make(double %third, double %third, double 0.0)
+  %right = call %struct.Vec3f @pbrt_vec3_make(double %twothirds, double %third, double 0.0)
+  %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %left, %struct.Vec3f %right)
+  %cross_z = extractvalue %struct.Vec3f %cross, 2
+  %cross_eq = fcmp oeq double %cross_z, 0xBFBC71C71C71C71B
+  %cross_i = zext i1 %cross_eq to i32
+  call void @lml_test_record(ptr @fp64_cross, i32 %cross_i)
+
+  ; DiffOfProducts: 3*7 - 4*5 = 1""",
+        "test_math.ll FP64 product rounding",
+    )
+    s += r"""
+@fp64_dop = private unnamed_addr constant [28 x i8] c"fp64/difference_of_products\00", align 1
+@fp64_cross = private unnamed_addr constant [28 x i8] c"fp64/cross_product_rounding\00", align 1
+"""
     s = must_replace(
         s,
         """  %xok = fcmp oeq double %lx, 0x3FB7A2D440000000

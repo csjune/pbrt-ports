@@ -52,10 +52,33 @@ PBRT_CPU_GPU Float TriangleCosineWarp(const pstd::array<Point3f, 3> &v, Point3f 
     return 4 * FMA(x * y, c, value) / (b + b + a + c);
 }
 
+// Half-chord of unit vectors, after folding obtuse angles. Preserve the CPU
+// FP32 asin rounding used by c/src/geo/shapes.c; one ulp can change the
+// transmittance seed. fdlibm reduction, see LICENSES/fdlibm.txt.
+PBRT_CPU_GPU static Float TriangleHalfChordAsin(Float x) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    return SafeASin(x);
+#else
+    Float t = x < .5f ? x * x : (1 - x) * .5f;
+    Float r = 0x1.596d28p-5f;
+    r = 0x1.8c283cp-6f + t * r;
+    r = 0x1.747e4ap-5f + t * r;
+    r = 0x1.3301e4p-4f + t * r;
+    r = t * (0x1.5555c8p-3f + t * r);
+    if (x < .5f)
+        return x + x * r;
+    Float root = std::sqrt(t);
+    Float high = BitsToFloat(FloatToBits(root) & 0xfffff000u);
+    Float low = (t - high * high) / (root + high);
+    Float corr = 2 * root * r - (-0x1.777a5cp-25f - 2 * low);
+    return PiOver4 - (corr - (PiOver4 - 2 * high));
+#endif
+}
+
 PBRT_CPU_GPU static Float TriangleAngle(Vector3f a, Vector3f b) {
     bool obtuse = TriangleDot(a, b) < 0;
     Vector3f d = obtuse ? a + b : b - a;
-    Float angle = 2 * SafeASin(std::sqrt(TriangleDot(d, d)) / 2);
+    Float angle = 2 * TriangleHalfChordAsin(std::sqrt(TriangleDot(d, d)) / 2);
     return obtuse ? Pi - angle : angle;
 }
 

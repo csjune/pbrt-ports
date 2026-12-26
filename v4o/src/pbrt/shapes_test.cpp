@@ -798,9 +798,9 @@ TEST(Sphere, RefinesObliqueHitAtReferencePrecision) {
     auto hit = sphere.BasicIntersect(ray, 100);
     ASSERT_TRUE(bool(hit));
     EXPECT_EQ(hit->tHit, 5.206593f);
-    EXPECT_EQ(hit->pObj, Point3f(-.37854463f, .6982282f, -.09581909f));
+    EXPECT_EQ(hit->pObj, Point3f(-.378544688f, .69822824f, -.0958190113f));
     auto si = sphere.InteractionFromIntersection(*hit, -ray.d, 0);
-    EXPECT_EQ(si.shading.n, Normal3f(-.4731808f, .87278533f, -.119773865f));
+    EXPECT_EQ(si.shading.n, Normal3f(-.47318089f, .87278527f, -.119773768f));
 }
 #endif
 

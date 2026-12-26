@@ -2582,12 +2582,12 @@ check:
   %p = load %struct.Vec3f, ptr %si, align 4
   %x = extractvalue %struct.Vec3f %p, 0
   %y = extractvalue %struct.Vec3f %p, 1
-  %a = fcmp oeq float %x, 0x3FBF17B300000000
-  %b = fcmp oeq float %y, 0xBFBA0DB800000000
+  %a = fcmp oeq float %x, 0x3FBF17B200000000
+  %b = fcmp oeq float %y, 0xBFBA0DB700000000
   %ns = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 4
   %n = load %struct.Vec3f, ptr %ns, align 4
   %nz = extractvalue %struct.Vec3f %n, 2
-  %c = fcmp oeq float %nz, 0xBFBEA98000000000
+  %c = fcmp oeq float %nz, 0xBFBEA97E60000000
   %both = and i1 %a, %b
   %all = and i1 %both, %c
   %pass = zext i1 %all to i32

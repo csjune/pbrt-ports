@@ -1752,13 +1752,13 @@ def patch_test_parity_fixes_ll(text: str) -> str:
     s = must_replace(s, "  %dir_ok = fcmp oeq double %dir, 0x3FF45F3060000000", "  %dir_ok = call i1 @approx_f(double %dir, double 0x3FF45F306DC9C883, double 1.0e-6)", "test_parity_fixes.ll v4_env_boundary dir")
     s = must_replace(
         s,
-        """  %a = fcmp oeq double %x, 0x3FBF17B300000000
-  %b = fcmp oeq double %y, 0xBFBA0DB800000000""",
-        """  %a = call i1 @approx_f(double %x, double 0x3FBF17B300000000, double 1.0e-6)
-  %b = call i1 @approx_f(double %y, double 0xBFBA0DB800000000, double 1.0e-6)""",
+        """  %a = fcmp oeq double %x, 0x3FBF17B200000000
+  %b = fcmp oeq double %y, 0xBFBA0DB700000000""",
+        """  %a = call i1 @approx_f(double %x, double 0x3FBF17B200000000, double 1.0e-6)
+  %b = call i1 @approx_f(double %y, double 0xBFBA0DB700000000, double 1.0e-6)""",
         "test_parity_fixes.ll sphere_refine xy",
     )
-    s = must_replace(s, "  %c = fcmp oeq double %nz, 0xBFBEA98000000000", "  %c = call i1 @approx_f(double %nz, double 0xBFBEA98000000000, double 1.0e-6)", "test_parity_fixes.ll sphere_refine nz")
+    s = must_replace(s, "  %c = fcmp oeq double %nz, 0xBFBEA97E60000000", "  %c = call i1 @approx_f(double %nz, double 0xBFBEA97E60000000, double 1.0e-6)", "test_parity_fixes.ll sphere_refine nz")
     s = must_replace(s, "  %ez0ok = fcmp oeq double %ez0, 0x3EB4000000000000", "  %ez0ok = fcmp ole double %ez0, 1.0e-12", "test_parity_fixes.ll quadric ez0")
     s = must_replace(s, "  %ez1ok = fcmp oeq double %ez1, 0x3EB4000000000000", "  %ez1ok = fcmp ole double %ez1, 1.0e-12", "test_parity_fixes.ll quadric ez1")
     s = must_replace(s, "  %ez2ok = fcmp oeq double %ez2, 0x3EB8000000000000", "  %ez2ok = fcmp ole double %ez2, 1.0e-12", "test_parity_fixes.ll quadric ez2")

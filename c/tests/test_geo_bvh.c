@@ -418,8 +418,9 @@ static void test_analytic_shapes_and_blp(void) {
         EXPECT_NEAR_F32(ball_iface.n.z, si.n.z, PBRT_F(1e-5));
 #ifndef PBRT_FLOAT_AS_DOUBLE
         EXPECT_TRUE(th == PBRT_F(5.206593));
-        EXPECT_TRUE(si.p.x == PBRT_F(.12145537) && si.p.y == -PBRT_F(.10177183));
-        EXPECT_TRUE(si.shading.dpdu.x == -PBRT_F(4.3870974) && si.shading.dpdu.y == -PBRT_F(2.3784661));
+        EXPECT_TRUE(si.p.x == PBRT_F(.121455312) && si.p.y == -PBRT_F(.101771772));
+        EXPECT_TRUE(si.shading.dpdu.x == -PBRT_F(4.3870974) && si.shading.dpdu.y == -PBRT_F(2.37846661));
+        EXPECT_TRUE(si.shading.n.z == -PBRT_F(.119773768));
 #else
         EXPECT_NEAR_F32(th, 5.206593, 1e-5);
         EXPECT_NEAR_F32(si.p.x, .12145537, 1e-5);

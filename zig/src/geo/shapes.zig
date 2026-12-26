@@ -4819,6 +4819,18 @@ test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampli
     const hit_iface = sphere.intersectInterface(ray_s, 100.0).?;
     try t.expectApproxEqAbs(hit_s.t_hit, hit_iface.t_hit, tol);
 
+    // An oblique hit can have the same interval midpoint but change the
+    // BSDF seed after the object-space reprojection and normal transform.
+    if (!types.float_as_double) {
+        const ball = Sphere.init(Transform.translate(Vec3.init(0.5, -0.8, 5.3)), false, 0.8, -0.8, 0.8, 360.0);
+        const ray = Ray.init(Vec3.zero(), Vec3.init(0.023327226, -0.019546723, 0.99953675), 0.0, -1);
+        const oblique = ball.intersect(ray, 100.0, null, null, -1, 0.0).?;
+        try t.expectEqual(@as(Float, 5.206593), oblique.t_hit);
+        try t.expectEqual(@as(Float, 0.121455312), oblique.intr.p.x);
+        try t.expectEqual(@as(Float, -0.101771772), oblique.intr.p.y);
+        try t.expectEqual(@as(Float, -0.119773768), oblique.intr.shading.n.z);
+    }
+
     // Sphere cone sampling from outside
     const ctx_s = ShapeSampleContext{
         .p = Vec3.zero(),

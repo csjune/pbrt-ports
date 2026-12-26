@@ -102,9 +102,9 @@ public class ShapesTests
         var hit = sphere.BasicIntersect(ray, 100);
         Assert.True(hit.HasValue);
         Assert.Equal(5.206593f, hit.Value.tHit);
-        Assert.Equal(new Point3f(-.37854463f, .6982282f, -.09581909f), hit.Value.pObj);
+        Assert.Equal(new Point3f(-.378544688f, .69822824f, -.0958190113f), hit.Value.pObj);
         var si = sphere.InteractionFromIntersection(hit.Value, -ray.d, 0);
-        Assert.Equal(new Normal3f(-.4731808f, .87278533f, -.119773865f), si.shading.n);
+        Assert.Equal(new Normal3f(-.47318089f, .87278527f, -.119773768f), si.shading.n);
     }
 #endif
 

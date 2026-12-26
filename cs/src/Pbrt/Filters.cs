@@ -36,11 +36,7 @@ public sealed class FilterSampler
         for (int y = 0; y < f.YSize(); ++y)
             for (int x = 0; x < f.XSize(); ++x)
             {
-                // CPU v4 rounds the lower product first on the inner x loop,
-                // but the upper product first on y and for both inverse CDFs.
-                Float tx = (x + 0.5f) / f.XSize(), ty = (y + 0.5f) / f.YSize();
-                Point2f p = new(FMA(tx, domain.pMax.x, (1 - tx) * domain.pMin.x),
-                                FMA(1 - ty, domain.pMin.y, ty * domain.pMax.y));
+                Point2f p = domain.Lerp(new Point2f((x + 0.5f) / f.XSize(), (y + 0.5f) / f.YSize()));
                 f[x, y] = filter.Evaluate(p);
             }
 
@@ -52,8 +48,7 @@ public sealed class FilterSampler
     public FilterSample Sample(Point2f u)
     {
         Point2f t = distrib.SampleUnit(u, out Float pdf, out Point2i pi);
-        Point2f p = new(FMA(1 - t.x, domain.pMin.x, t.x * domain.pMax.x),
-                        FMA(1 - t.y, domain.pMin.y, t.y * domain.pMax.y));
+        Point2f p = domain.Lerp(t);
         return new FilterSample(p, f[pi] / pdf);
     }
 
@@ -116,11 +111,8 @@ public sealed class GaussianFilter : Filter
 
     public override Float Evaluate(Point2f p)
     {
-        // Same as Gaussian(), with the reference's fused edge subtraction.
-        Float scale = 1 / FMath.Sqrt(2 * Pi * sigma * sigma);
-        Float d = 2 * sigma * sigma;
-        return FMath.Max(0, FMA(scale, (Float)FastExp((float)(-Sqr(p.x) / d)), -expX)) *
-               FMath.Max(0, FMA(scale, (Float)FastExp((float)(-Sqr(p.y) / d)), -expY));
+        return FMath.Max(0, Gaussian(p.x, 0, sigma) - expX) *
+               FMath.Max(0, Gaussian(p.y, 0, sigma) - expY);
     }
 
     public override Float Integral() =>

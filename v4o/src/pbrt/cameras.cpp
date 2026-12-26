@@ -401,19 +401,13 @@ OrthographicCamera *OrthographicCamera::Create(const ParameterDictionary &parame
 }
 
 // PerspectiveCamera Method Definitions
-// Match the CPU reference's length reduction for raster directions. A one-bit
-// change here can reseed a layered BSDF after the first surface intersection.
-PBRT_CPU_GPU static inline Vector3f PerspectiveDirection(Vector3f v) {
-    return v / std::sqrt(FMA(v.z, v.z, FMA(v.x, v.x, v.y * v.y)));
-}
-
 PBRT_CPU_GPU pstd::optional<CameraRay> PerspectiveCamera::GenerateRay(
     CameraSample sample, SampledWavelengths &lambda) const {
     // Compute raster and camera sample positions
     Point3f pFilm = Point3f(sample.pFilm.x, sample.pFilm.y, 0);
     Point3f pCamera = cameraFromRaster(pFilm);
 
-    Ray ray(Point3f(0, 0, 0), PerspectiveDirection(Vector3f(pCamera)), SampleTime(sample.time),
+    Ray ray(Point3f(0, 0, 0), Normalize(Vector3f(pCamera)), SampleTime(sample.time),
             medium);
     // Modify ray for depth of field
     if (lensRadius > 0) {
@@ -437,7 +431,7 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> PerspectiveCamera::GenerateRa
     // Compute raster and camera sample positions
     Point3f pFilm = Point3f(sample.pFilm.x, sample.pFilm.y, 0);
     Point3f pCamera = cameraFromRaster(pFilm);
-    Vector3f dir = PerspectiveDirection(Vector3f(pCamera));
+    Vector3f dir = Normalize(Vector3f(pCamera));
     RayDifferential ray(Point3f(0, 0, 0), dir, SampleTime(sample.time), medium);
     // Modify ray for depth of field
     if (lensRadius > 0) {
@@ -460,14 +454,14 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> PerspectiveCamera::GenerateRa
         Point2f pLens = lensRadius * SampleUniformDiskConcentric(sample.pLens);
 
         // Compute $x$ ray differential for _PerspectiveCamera_ with lens
-        Vector3f dx = PerspectiveDirection(Vector3f(pCamera + dxCamera));
+        Vector3f dx = Normalize(Vector3f(pCamera + dxCamera));
         Float ft = focalDistance / dx.z;
         Point3f pFocus = Point3f(0, 0, 0) + (ft * dx);
         ray.rxOrigin = Point3f(pLens.x, pLens.y, 0);
         ray.rxDirection = Normalize(pFocus - ray.rxOrigin);
 
         // Compute $y$ ray differential for _PerspectiveCamera_ with lens
-        Vector3f dy = PerspectiveDirection(Vector3f(pCamera + dyCamera));
+        Vector3f dy = Normalize(Vector3f(pCamera + dyCamera));
         ft = focalDistance / dy.z;
         pFocus = Point3f(0, 0, 0) + (ft * dy);
         ray.ryOrigin = Point3f(pLens.x, pLens.y, 0);
@@ -475,8 +469,8 @@ PBRT_CPU_GPU pstd::optional<CameraRayDifferential> PerspectiveCamera::GenerateRa
 
     } else {
         ray.rxOrigin = ray.ryOrigin = ray.o;
-        ray.rxDirection = PerspectiveDirection(Vector3f(pCamera) + dxCamera);
-        ray.ryDirection = PerspectiveDirection(Vector3f(pCamera) + dyCamera);
+        ray.rxDirection = Normalize(Vector3f(pCamera) + dxCamera);
+        ray.ryDirection = Normalize(Vector3f(pCamera) + dyCamera);
     }
 
     ray.hasDifferentials = true;

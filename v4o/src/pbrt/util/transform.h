@@ -342,15 +342,6 @@ PBRT_CPU_GPU inline Bounds3f Transform::operator()(const Bounds3f &b) const {
 
 template <typename T>
 PBRT_CPU_GPU inline Vector3<T> Transform::operator()(Vector3<T> v) const {
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-    if constexpr (std::is_same_v<T, float>) {
-        // Match CPU v4 y-first FMA order: FMA(m[i][2], z, FMA(m[i][0], x, m[i][1] * y)).
-        float x = v.x, y = v.y, z = v.z;
-        return Vector3<T>(FMA(m[0][2], z, FMA(m[0][0], x, m[0][1] * y)),
-                          FMA(m[1][2], z, FMA(m[1][0], x, m[1][1] * y)),
-                          FMA(m[2][2], z, FMA(m[2][0], x, m[2][1] * y)));
-    }
-#endif
     return Vector3<T>(m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
                       m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
                       m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z);
@@ -368,25 +359,12 @@ PBRT_CPU_GPU inline Ray Transform::operator()(const Ray &r, Float *tMax) const {
     Point3fi o = (*this)(Point3fi(r.o));
     Vector3f d = (*this)(r.d);
     // Offset ray origin to edge of error bounds and compute _tMax_
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-    Float lengthSquared = FMA(d.z, d.z, FMA(d.x, d.x, d.y * d.y));
-    if (lengthSquared > 0) {
-        Vector3f oError = o.Error();
-        Float dt = FMA(std::abs(d.z), oError.z,
-                       FMA(std::abs(d.x), oError.x, std::abs(d.y) * oError.y)) /
-                   lengthSquared;
-        o += d * dt;
-        if (tMax)
-            *tMax -= dt;
-    }
-#else
     if (Float lengthSquared = LengthSquared(d); lengthSquared > 0) {
         Float dt = Dot(Abs(d), o.Error()) / lengthSquared;
         o += d * dt;
         if (tMax)
             *tMax -= dt;
     }
-#endif
 
     return Ray(Point3f(o), d, r.time, r.medium);
 }
@@ -444,14 +422,6 @@ PBRT_CPU_GPU inline Point3<T> Transform::ApplyInverse(Point3<T> p) const {
 template <typename T>
 PBRT_CPU_GPU inline Vector3<T> Transform::ApplyInverse(Vector3<T> v) const {
     T x = v.x, y = v.y, z = v.z;
-#if !defined(PBRT_IS_GPU_CODE)
-    if constexpr (std::is_same_v<T, float>) {
-        // Match CPU v4 y-first FMA order: FMA(mInv[i][2], z, FMA(mInv[i][0], x, mInv[i][1] * y)).
-        return Vector3<T>(FMA(mInv[0][2], z, FMA(mInv[0][0], x, mInv[0][1] * y)),
-                          FMA(mInv[1][2], z, FMA(mInv[1][0], x, mInv[1][1] * y)),
-                          FMA(mInv[2][2], z, FMA(mInv[2][0], x, mInv[2][1] * y)));
-    }
-#endif
     return Vector3<T>(mInv[0][0] * x + mInv[0][1] * y + mInv[0][2] * z,
                       mInv[1][0] * x + mInv[1][1] * y + mInv[1][2] * z,
                       mInv[2][0] * x + mInv[2][1] * y + mInv[2][2] * z);
@@ -469,18 +439,6 @@ PBRT_CPU_GPU inline Ray Transform::ApplyInverse(const Ray &r, Float *tMax) const
     Point3fi o = ApplyInverse(Point3fi(r.o));
     Vector3f d = ApplyInverse(r.d);
     // Offset ray origin to edge of error bounds and compute _tMax_
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-    Float lengthSquared = FMA(d.z, d.z, FMA(d.x, d.x, d.y * d.y));
-    if (lengthSquared > 0) {
-        Vector3f oError(o.x.Width() / 2, o.y.Width() / 2, o.z.Width() / 2);
-        Float dt = FMA(std::abs(d.z), oError.z,
-                       FMA(std::abs(d.x), oError.x, std::abs(d.y) * oError.y)) /
-                   lengthSquared;
-        o += d * dt;
-        if (tMax)
-            *tMax -= dt;
-    }
-#else
     Float lengthSquared = LengthSquared(d);
     if (lengthSquared > 0) {
         Vector3f oError(o.x.Width() / 2, o.y.Width() / 2, o.z.Width() / 2);
@@ -489,7 +447,6 @@ PBRT_CPU_GPU inline Ray Transform::ApplyInverse(const Ray &r, Float *tMax) const
         if (tMax)
             *tMax -= dt;
     }
-#endif
     return Ray(Point3f(o), d, r.time, r.medium);
 }
 

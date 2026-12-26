@@ -538,7 +538,11 @@ static void test_filters_and_sampler(void) {
     lobe = pbrt_filter_sample(&wide, vec2(PBRT_F(.125), PBRT_F(.75)));
     EXPECT_NEAR_F32(lobe.p.x, -PBRT_F(8.95789242), PBRT_F(2e-5));
     EXPECT_NEAR_F32(lobe.p.y, PBRT_F(5.16073608), PBRT_F(2e-5));
-    EXPECT_NEAR_F32(lobe.weight, PBRT_F(302.236938), PBRT_F(1e-4));
+#ifndef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_NEAR_F32(lobe.weight, PBRT_F(302.236816406), PBRT_F(1e-4));
+#else
+    EXPECT_NEAR_F32(lobe.weight, 302.236902925, 1e-4);
+#endif
     pbrt_filter_destroy(&wide);
     pbrt_filter_init_mitchell(&wide, vec2(129, 2), PBRT_F(1.) / 3, PBRT_F(1.) / 3);
     EXPECT_EQ_I64(wide.sampler.nx, 4128);
@@ -922,15 +926,15 @@ static void test_perspective_oblique_raster(void) {
     EXPECT_TRUE(pbrt_camera_generate_ray(&cam, s, &w, &r) == PBRT_F(1.0));
     EXPECT_TRUE(pbrt_camera_generate_ray_diff(&cam, s, &w, &d) == PBRT_F(1.0) && d.has_diffs);
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(r.d.x == -PBRT_F(0.320515156) && r.d.y == -PBRT_F(0.0516093858) && r.d.z == PBRT_F(0.945836425));
+    EXPECT_TRUE(r.d.x == -PBRT_F(0.32051512599) && r.d.y == -PBRT_F(0.0516093820333) && r.d.z == PBRT_F(0.945836365223));
     EXPECT_TRUE(d.ray.d.x == r.d.x && d.ray.d.y == r.d.y && d.ray.d.z == r.d.z);
-    EXPECT_TRUE(d.rx_d.x == -PBRT_F(0.28542307) && d.ry_d.y == -PBRT_F(0.0897805989));
+    EXPECT_TRUE(d.rx_d.x == -PBRT_F(0.28542304039) && d.ry_d.y == -PBRT_F(0.0897805989));
 #else
-    EXPECT_NEAR_F32(r.d.x, -0.320515156, 1e-6);
-    EXPECT_NEAR_F32(r.d.y, -0.0516093858, 1e-6);
-    EXPECT_NEAR_F32(r.d.z, 0.945836425, 1e-6);
+    EXPECT_NEAR_F32(r.d.x, -0.32051512599, 1e-6);
+    EXPECT_NEAR_F32(r.d.y, -0.0516093820333, 1e-6);
+    EXPECT_NEAR_F32(r.d.z, 0.945836365223, 1e-6);
     EXPECT_TRUE(d.ray.d.x == r.d.x && d.ray.d.y == r.d.y && d.ray.d.z == r.d.z);
-    EXPECT_NEAR_F32(d.rx_d.x, -0.28542307, 1e-6);
+    EXPECT_NEAR_F32(d.rx_d.x, -0.28542304039, 1e-6);
     EXPECT_NEAR_F32(d.ry_d.y, -0.0897805989, 1e-6);
 #endif
     pbrt_film_destroy(&film);

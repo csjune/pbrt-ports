@@ -703,7 +703,7 @@ public sealed class PerspectiveCamera : ProjectiveCamera
     // Use the CPU reference's length reduction for raster directions. Their
     // final bits can determine the random stream inside a layered BSDF.
     private static Vector3f PerspectiveDirection(Vector3f v) =>
-        v / FMath.Sqrt(FMA(v.z, v.z, FMA(v.x, v.x, v.y * v.y)));
+        Normalize(v);
 
     // PerspectiveCamera Method Definitions
     public override bool TryGenerateRay(in CameraSample sample, ref SampledWavelengths lambda, out CameraRay result)

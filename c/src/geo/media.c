@@ -1204,7 +1204,7 @@ SampledSpectrum pbrt_nvdb_sample_t_maj_shadow(const PbrtMedium *m, Ray ray, Floa
     if (!m || !m->nvdb_density) return spec_splat(PBRT_F(1.0));
 
     Vec3f d = ray.d;
-    Float dir_len = cf_sqrt(cf_fma(d.z, d.z, cf_fma(d.x, d.x, d.y * d.y)));
+    Float dir_len = v3_len(d);
     if (!(dir_len > PBRT_F(0.0)) || !cf_isfinite(dir_len) || !(t_max > PBRT_F(0.0)))
         return spec_splat(PBRT_F(1.0));
 
@@ -1340,7 +1340,7 @@ PbrtNvdbStepStatus pbrt_nvdb_sample_t_maj_volpath(const PbrtMedium *m, Ray ray, 
     }
 
     Vec3f d = ray.d;
-    Float dir_len = cf_sqrt(cf_fma(d.z, d.z, cf_fma(d.x, d.x, d.y * d.y)));
+    Float dir_len = v3_len(d);
     if (!(dir_len > PBRT_F(0.0)) || !cf_isfinite(dir_len) || !(t_max > PBRT_F(0.0))) {
         *out_T_maj = spec_splat(PBRT_F(1.0));
         return PBRT_NVDB_STEP_ESCAPED;
@@ -1528,7 +1528,7 @@ SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, Float t_max,
 
     // SampleT_maj's rounded collision position seeds the direct-light RNG.
     Vec3f d = ray.d;
-    Float dir_len = cf_sqrt(cf_fma(d.z, d.z, cf_fma(d.x, d.x, d.y * d.y)));
+    Float dir_len = v3_len(d);
     if (!(dir_len > PBRT_F(0.0)) || !cf_isfinite(dir_len) || !(t_max > PBRT_F(0.0)))
         return spec_splat(PBRT_F(1.0));
 

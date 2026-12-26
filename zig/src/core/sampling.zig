@@ -665,7 +665,7 @@ pub const PiecewiseConstant1D = struct {
         if (span > 0.0) du /= span;
         if (out_pdf) |p| p.* = if (d.func_int > 0.0) (d.func[o] / d.func_int) else 0.0;
         const t = (@as(Float, @floatFromInt(o)) + du) / @as(Float, @floatFromInt(n));
-        return m.cfFma(1.0 - t, d.min_val, t * d.max_val);
+        return (1.0 - t) * d.min_val + t * d.max_val;
     }
 
     pub fn pdf(d: *const PiecewiseConstant1D, x: Float) Float {

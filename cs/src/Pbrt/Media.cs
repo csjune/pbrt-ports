@@ -2192,12 +2192,7 @@ public static partial class Util
 {
     // A one-bit change in the collision point can reseed the shadow ray.
     // Use the same reduction in the generic and NanoVDB tracking paths.
-    internal static Float MajorantLengthSquared(Vector3f d) =>
-#if PBRT_FLOAT_AS_DOUBLE
-        LengthSquared(d);
-#else
-        FMA(d.z, d.z, FMA(d.x, d.x, d.y * d.y));
-#endif
+    internal static Float MajorantLengthSquared(Vector3f d) => LengthSquared(d);
 
     // A nonzero origin first exposes this rounding at the second collision.
     // Use exactly the same point to evaluate the medium and to seed shadow rays.

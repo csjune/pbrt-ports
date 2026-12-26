@@ -983,8 +983,8 @@ Bounds3f pbrt_anim_xf_motion_bounds(const PbrtAnimatedTransform *at, Bounds3f b)
  * ============================================================================ */
 
 static Float gaussian_1d(Float x, Float sigma, Float edge) {
-    return cf_fma(PBRT_F(1.0) / cf_sqrt(PBRT_F(2.0) * PBRT_PI * sigma * sigma),
-                   pbrt_fast_exp(-(x * x) / (PBRT_F(2.0) * sigma * sigma)), -edge);
+    return PBRT_F(1.0) / cf_sqrt(PBRT_F(2.0) * PBRT_PI * sigma * sigma) *
+           pbrt_fast_exp(-(x * x) / (PBRT_F(2.0) * sigma * sigma)) - edge;
 }
 
 static Float gaussian_integral_1d(Float x0, Float x1, Float sigma) {
@@ -1042,13 +1042,12 @@ static void filter_build_sampler(PbrtFilter *f) {
     if (!vals) return;
 
     for (i32 y = 0; y < ny; ++y) {
-        Float ty = ((Float)y + PBRT_F(0.5)) / (Float)ny;
-        /* The reference CPU loop rounds t*max first on y, (1-t)*min
-         * first on x. One rounded grid entry can move a whole CDF row. */
-        Float py = cf_fma(PBRT_F(1.) - ty, dom.pmin.y, ty * dom.pmax.y);
+        /* v4 computes the midpoint ratios in float, then lerps in Float. */
+        Float ty = (y + 0.5f) / ny;
+        Float py = (1 - ty) * dom.pmin.y + ty * dom.pmax.y;
         for (i32 x = 0; x < nx; ++x) {
-            Float tx = ((Float)x + PBRT_F(0.5)) / (Float)nx;
-            Vec2f p = vec2(cf_fma(tx, dom.pmax.x, (PBRT_F(1.) - tx) * dom.pmin.x), py);
+            Float tx = (x + 0.5f) / nx;
+            Vec2f p = vec2((1 - tx) * dom.pmin.x + tx * dom.pmax.x, py);
             vals[(usize)y * (usize)nx + (usize)x] = pbrt_filter_eval(f, p);
         }
     }
@@ -2639,7 +2638,7 @@ Float pbrt_camera_generate_ray(const PbrtCamera *cam, PbrtCameraSample sample,
     switch (cam->kind) {
     case PBRT_CAM_PERSPECTIVE: {
         Vec3f p_cam = xf_point(&cam->camera_from_raster, vec3(sample.p_film.x, sample.p_film.y, PBRT_F(0.0)));
-        Ray r = ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), v3_norm_y_first(p_cam), time, cam->medium_id);
+        Ray r = ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), v3_norm(p_cam), time, cam->medium_id);
         if (cam->lens_radius > PBRT_F(0.0)) {
             Vec2f p_lens = v2_scale(pbrt_sample_uniform_disk_concentric(sample.p_lens),
                                     cam->lens_radius);
@@ -2725,7 +2724,7 @@ Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample samp
     if (cam->kind == PBRT_CAM_PERSPECTIVE) {
         Vec3f p_cam = xf_point(&cam->camera_from_raster, vec3(sample.p_film.x, sample.p_film.y, PBRT_F(0.0)));
         RayDiff rd = { 0 };
-        rd.ray = ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), v3_norm_y_first(p_cam), time, cam->medium_id);
+        rd.ray = ray_make(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), v3_norm(p_cam), time, cam->medium_id);
         if (cam->lens_radius > PBRT_F(0.0)) {
             Vec2f p_lens = v2_scale(pbrt_sample_uniform_disk_concentric(sample.p_lens),
                                     cam->lens_radius);
@@ -2734,19 +2733,19 @@ Float pbrt_camera_generate_ray_diff(const PbrtCamera *cam, PbrtCameraSample samp
             rd.ray.o = vec3(p_lens.x, p_lens.y, PBRT_F(0.0));
             rd.ray.d = v3_norm(v3_sub(p_focus, rd.ray.o));
 
-            Vec3f dx = v3_norm_y_first(v3_add(p_cam, cam->dx_camera));
+            Vec3f dx = v3_norm(v3_add(p_cam, cam->dx_camera));
             Vec3f pf_x = v3_scale(dx, cam->focal_distance / dx.z);
             rd.rx_o = vec3(p_lens.x, p_lens.y, PBRT_F(0.0));
             rd.rx_d = v3_norm(v3_sub(pf_x, rd.rx_o));
 
-            Vec3f dy = v3_norm_y_first(v3_add(p_cam, cam->dy_camera));
+            Vec3f dy = v3_norm(v3_add(p_cam, cam->dy_camera));
             Vec3f pf_y = v3_scale(dy, cam->focal_distance / dy.z);
             rd.ry_o = vec3(p_lens.x, p_lens.y, PBRT_F(0.0));
             rd.ry_d = v3_norm(v3_sub(pf_y, rd.ry_o));
         } else {
             rd.rx_o = rd.ry_o = rd.ray.o;
-            rd.rx_d = v3_norm_y_first(v3_add(p_cam, cam->dx_camera));
-            rd.ry_d = v3_norm_y_first(v3_add(p_cam, cam->dy_camera));
+            rd.rx_d = v3_norm(v3_add(p_cam, cam->dx_camera));
+            rd.ry_d = v3_norm(v3_add(p_cam, cam->dy_camera));
         }
         rd.has_diffs = true;
         *out_rd = pbrt_anim_xf_ray_diff(&cam->render_from_camera, rd);

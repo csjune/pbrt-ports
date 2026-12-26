@@ -214,9 +214,9 @@ pub const Transform = struct {
 
     pub inline fn matApplyVec(mat: *const Mat4, v: Vec3) Vec3 {
         return .{
-            .x = m.cfFma(mat.m[0][2], v.z, m.cfFma(mat.m[0][0], v.x, mat.m[0][1] * v.y)),
-            .y = m.cfFma(mat.m[1][2], v.z, m.cfFma(mat.m[1][0], v.x, mat.m[1][1] * v.y)),
-            .z = m.cfFma(mat.m[2][2], v.z, m.cfFma(mat.m[2][0], v.x, mat.m[2][1] * v.y)),
+            .x = mat.m[0][0] * v.x + mat.m[0][1] * v.y + mat.m[0][2] * v.z,
+            .y = mat.m[1][0] * v.x + mat.m[1][1] * v.y + mat.m[1][2] * v.z,
+            .z = mat.m[2][0] * v.x + mat.m[2][1] * v.y + mat.m[2][2] * v.z,
         };
     }
 
@@ -321,17 +321,13 @@ pub const Transform = struct {
             lz = vm.nextFloatDown(if (c0 < c1) c0 else c1);
             hz = vm.nextFloatUp(if (c0 > c1) c0 else c1);
         }
-        const d = Vec3{
-            .x = m.cfFma(mat.m[0][2], r.d.z, m.cfFma(mat.m[0][0], r.d.x, mat.m[0][1] * r.d.y)),
-            .y = m.cfFma(mat.m[1][2], r.d.z, m.cfFma(mat.m[1][0], r.d.x, mat.m[1][1] * r.d.y)),
-            .z = m.cfFma(mat.m[2][2], r.d.z, m.cfFma(mat.m[2][0], r.d.x, mat.m[2][1] * r.d.y)),
-        };
-        const l2 = m.cfFma(d.z, d.z, m.cfFma(d.x, d.x, d.y * d.y));
+        const d = matApplyVec(mat, r.d);
+        const l2 = d.lenSq();
         if (l2 > 0.0) {
             const ox_e = (hx - lx) * 0.5;
             const oy_e = (hy - ly) * 0.5;
             const oz_e = (hz - lz) * 0.5;
-            const dt = m.cfFma(m.cfFabs(d.z), oz_e, m.cfFma(m.cfFabs(d.x), ox_e, m.cfFabs(d.y) * oy_e)) / l2;
+            const dt = (m.cfFabs(d.x) * ox_e + m.cfFabs(d.y) * oy_e + m.cfFabs(d.z) * oz_e) / l2;
             const ddx = d.x * dt;
             const ddy = d.y * dt;
             const ddz = d.z * dt;

@@ -44,18 +44,17 @@ public class CamerasTests
     [Fact]
     public void PerspectiveRotatedGlassRay()
     {
-        // A real camera sample that moves the first glass hit if rotation
-        // rounds both multiplies before adding them.
+        // The CPU reference rounds both rotation products before adding them.
         Transform pose = Inverse(LookAt(new Point3f(0, 1.6f, -5), new Point3f(0, .95f, .5f), new Vector3f(0, 1, 0)));
         var camera = MakeCamera("perspective", Params(("float", "fov", 36f)), new Point2i(24, 16), pose);
         var lambda = SampledWavelengths.SampleVisible(0.5f);
         var sample = Sample(9.343466f, 3.6565347f);
         var primary = camera.GenerateRay(sample, ref lambda)!.Value;
         var ray = camera.GenerateRayDifferential(sample, ref lambda)!.Value;
-        Assert.Equal(new Vector3f(-.10565958f, .056627367f, .99278867f), primary.ray.d);
+        Assert.Equal(new Vector3f(-0.105659581721f, 0.0566273704171f, 0.992788612843f), primary.ray.d);
         Assert.Equal(primary.ray.d, ray.ray.d);
-        Assert.Equal(new Vector3f(-.06611202f, .05682155f, .996193f), ray.ray.rxDirection);
-        Assert.Equal(new Vector3f(-.106307924f, .017233865f, .99418384f), ray.ray.ryDirection);
+        Assert.Equal(new Vector3f(-0.0661120191216f, 0.0568215548992f, 0.996192991734f), ray.ray.rxDirection);
+        Assert.Equal(new Vector3f(-0.106307923794f, 0.0172338634729f, 0.994183897972f), ray.ray.ryDirection);
     }
 
     [Fact]
@@ -67,10 +66,10 @@ public class CamerasTests
         var sample = Sample(9f, 5f);
         var primary = camera.GenerateRay(sample, ref lambda)!.Value;
         var ray = camera.GenerateRayDifferential(sample, ref lambda)!.Value;
-        Assert.Equal(new Vector3f(-0.120075256f, 0.120075278f, 0.985476494f), ray.ray.d);
+        Assert.Equal(new Vector3f(-0.120075240731f, 0.120075263083f, 0.985476434231f), ray.ray.d);
         Assert.Equal(primary.ray.d, ray.ray.d);
-        Assert.Equal(new Vector3f(-0.0803726837f, 0.120559089f, 0.989447236f), ray.ray.rxDirection);
-        Assert.Equal(new Vector3f(-0.120559067f, 0.0803727061f, 0.989447236f), ray.ray.ryDirection);
+        Assert.Equal(new Vector3f(-0.0803726762533f, 0.120559073985f, 0.989447116852f), ray.ray.rxDirection);
+        Assert.Equal(new Vector3f(-0.120559051633f, 0.0803726986051f, 0.989447116852f), ray.ray.ryDirection);
     }
 #endif
 

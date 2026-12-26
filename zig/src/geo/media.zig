@@ -1742,7 +1742,7 @@ pub const NanoVdbMedium = struct {
         const dg = self.nvdb_density orelse return spec.specSplat(1.0);
 
         const d = ray_in.d;
-        const dir_len = m.cfSqrt(m.cfFma(d.z, d.z, m.cfFma(d.x, d.x, d.y * d.y)));
+        const dir_len = d.len();
         if (!(dir_len > 0.0) or !m.cfIsfinite(dir_len) or !(t_max_in > 0.0))
             return spec.specSplat(1.0);
 
@@ -1877,7 +1877,7 @@ pub const NanoVdbMedium = struct {
             return .{ .status = .escaped, .T_maj = spec.specSplat(1.0) };
 
         const d = ray_in.d;
-        const dir_len = m.cfSqrt(m.cfFma(d.z, d.z, m.cfFma(d.x, d.x, d.y * d.y)));
+        const dir_len = d.len();
         if (!(dir_len > 0.0) or !m.cfIsfinite(dir_len) or !(t_max_in > 0.0))
             return .{ .status = .escaped, .T_maj = spec.specSplat(1.0) };
 
@@ -2579,7 +2579,7 @@ fn sampleTMajGeneric(
 ) SampledSpectrum {
     // SampleT_maj's rounded collision position seeds the direct-light RNG.
     const d = ray_in.d;
-    const dir_len = m.cfSqrt(m.cfFma(d.z, d.z, m.cfFma(d.x, d.x, d.y * d.y)));
+    const dir_len = d.len();
     if (!(dir_len > 0.0) or !m.cfIsfinite(dir_len) or !(t_max_in > 0.0))
         return spec.specSplat(1.0);
 

@@ -34,8 +34,7 @@ class FilterSampler {
         Float pdf;
         Point2i pi;
         Point2f t = distrib.SampleUnit(u, &pdf, &pi);
-        Point2f p(FMA(1 - t.x, domain.pMin.x, t.x * domain.pMax.x),
-                  FMA(1 - t.y, domain.pMin.y, t.y * domain.pMax.y));
+        Point2f p = domain.Lerp(t);
         return FilterSample{p, f[pi] / pdf};
     }
 
@@ -99,11 +98,8 @@ class GaussianFilter {
 
     PBRT_CPU_GPU
     Float Evaluate(Point2f p) const {
-        // Keep v4's FastExp and contract only the final edge subtraction.
-        Float scale = 1 / std::sqrt(2 * Pi * sigma * sigma);
-        Float d = 2 * sigma * sigma;
-        return std::max<Float>(0, FMA(scale, Float(FastExp(-Sqr(p.x) / d)), -expX)) *
-               std::max<Float>(0, FMA(scale, Float(FastExp(-Sqr(p.y) / d)), -expY));
+        return std::max<Float>(0, Gaussian(p.x, 0, sigma) - expX) *
+               std::max<Float>(0, Gaussian(p.y, 0, sigma) - expY);
     }
 
     PBRT_CPU_GPU

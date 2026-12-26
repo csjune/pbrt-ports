@@ -1075,24 +1075,6 @@ entry:
     )
     s = must_replace(
         s,
-        """  %tr = call <4 x double> @pbrt_fast_exp4(<4 x double> <double 0.0, double -0.25, double -1.0, double -100.0>)""",
-        """  %tr = call <4 x double> @pbrt_fast_exp4(<4 x double> <double 0.0, double -0.25, double -1.0, double -100.0>)
-  %t0_ = extractelement <4 x double> %tr, i32 0
-  %t1_ = extractelement <4 x double> %tr, i32 1
-  %t2_ = extractelement <4 x double> %tr, i32 2
-  %t3_ = extractelement <4 x double> %tr, i32 3
-  %ok0_ = call i1 @__c_near(double %t0_, double 1.0, double 1.0e-12)
-  %ok1_ = call i1 @__c_near(double %t1_, double 0.7788007830714049, double 1.0e-12)
-  %ok2_ = call i1 @__c_near(double %t2_, double 0.36787944117144233, double 1.0e-12)
-  %ok3_ = fcmp olt double %t3_, 1.0e-42
-  %ok01_ = and i1 %ok0_, %ok1_
-  %ok23_ = and i1 %ok2_, %ok3_
-  %all_exp_ = and i1 %ok01_, %ok23_""",
-        "test_core.ll volpath_rng_streams exp4",
-    )
-    s = must_replace(s, "  %all = icmp eq i4 %mask, -1\n  call void @c_check(i1 %all)", "  %all = and i1 %all_exp_, true\n  call void @c_check(i1 %all)", "test_core.ll volpath_rng_streams exp4 chk")
-    s = must_replace(
-        s,
         """  call void @check_sample_bits(double %a, ptr @v4_segment, i64 %i)
   call void @check_sample_bits(double %b, ptr @v4_shadow, i64 %i)""",
         """  %a0_ = fcmp oge double %a, 0.0
@@ -1151,10 +1133,10 @@ entry:
         ("%v20", "0xBFC15FE5A0000000", "%eq20"),
         ("%v21", "0xBFC5F60CA0000000", "%eq21"),
         ("%v22", "0x3FEF398DE0000000", "%eq22"),
-        ("%ax", "0xBFB4934DE0000000", "%ax_ok"),
-        ("%ay", "0x3FB4934E40000000", "%ay_ok"),
-        ("%dy", "0x3FACFE4320000000", "%dy_ok"),
-        ("%dz", "0x3FEFC4ECC0000000", "%dz_ok"),
+        ("%ax", "0xBFB4934DC0000000", "%ax_ok"),
+        ("%ay", "0x3FB4934E20000000", "%ay_ok"),
+        ("%dy", "0x3FACFE4340000000", "%dy_ok"),
+        ("%dz", "0x3FEFC4ECA0000000", "%dz_ok"),
     ]:
         s = must_replace(
             s,
@@ -1363,10 +1345,10 @@ entry_unused:""",
     )
     s = must_replace(
         s,
-        """  %rx_ok = fcmp oeq double %rx_y, 0x3FAD17B6E0000000
-  %ry_ok = fcmp oeq double %ry_z, 0x3FEFD05AA0000000""",
-        """  %rx_ok = call i1 @__c_near(double %rx_y, double 0x3FAD17B6E0000000, double 1.0e-6)
-  %ry_ok = call i1 @__c_near(double %ry_z, double 0x3FEFD05AA0000000, double 1.0e-6)""",
+        """  %rx_ok = fcmp oeq double %rx_y, 0x3FAD17B700000000
+  %ry_ok = fcmp oeq double %ry_z, 0x3FEFD05AC0000000""",
+        """  %rx_ok = call i1 @__c_near(double %rx_y, double 0x3FAD17B700000000, double 1.0e-6)
+  %ry_ok = call i1 @__c_near(double %ry_z, double 0x3FEFD05AC0000000, double 1.0e-6)""",
         "test_core.ll perspective_raster rx/ry",
     )
     s = must_replace(
@@ -1520,8 +1502,8 @@ check_red:
         ("%ea0y", "0x3F8BE25240000000", "%ok_ea0y", "1.0e-5"),
         ("%ea0z", "0xBFCC587A40000000", "%ok_ea0z", "1.0e-5"),
         ("%ea1z", "0x3FEF82B0A0000000", "%ok_ea1z", "1.0e-5"),
-        ("%rvy", "0x3FB82168A0000000", "%ok_rvy", "1.0e-5"),
-        ("%rvz", "0x3FECF6BBC0000000", "%ok_rvz", "1.0e-5"),
+        ("%rvy", "0x3FB8216880000000", "%ok_rvy", "1.0e-5"),
+        ("%rvz", "0x3FECF6BBA0000000", "%ok_rvz", "1.0e-5"),
         ("%ls2_pdf", "0x3FC1B6F260000000", "%ok_l2p", "1.0e-5"),
         ("%ls16_wiz", "0x3FCE000000000000", "%ok_l16w", "1.0e-5"),
         ("%ls16_plx", "0xC09E3421A0000000", "%ok_l16p", "1.0e-2"),
@@ -1666,7 +1648,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
         "test_parity_fixes.ll check_aces_env f32 pixels",
     )
     s = must_replace(s, "  %is_ok = call i1 @approx_f(double %is, double 0x3FEFA59980000000, double 0x3EE4F8B580000000)", "  %is_ok = call i1 @approx_f(double %is, double 1.003892383218, double 5.0e-3)", "test_parity_fixes.ll fix3b is")
-    s = must_replace(s, "  %ig_ok = call i1 @approx_f(double %ig, double 0x3FEF4A8140000000, double 0x3E9421F600000000)", "  %ig_ok = call i1 @approx_f(double %ig, double 0.977844137885, double 1.0e-9)", "test_parity_fixes.ll fix3b ig")
+    s = must_replace(s, "  %ig_ok = call i1 @approx_f(double %ig, double 0x3FEF4A8140000000, double 0x3E9421F600000000)", "  %ig_ok = call i1 @approx_f(double %ig, double 0.97784483787519227, double 1.0e-9)", "test_parity_fixes.ll fix3b ig")
     for v, ref, out in [
         ("%v0", "0x3FAC52C700000000", "%ok_v0"),
         ("%v2", "0x3FB09A48A0000000", "%ok_v2"),
@@ -1722,7 +1704,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
   %b0_ed_ = fpext float %b0_ef_ to double
   %b1_ef_ = bitcast i32 1444718355 to float
   %b1_ed_ = fpext float %b1_ef_ to double
-  %x = call i1 @approx_f(double %exp, double 2.718281828459045, double 1.0e-12)
+  %x = call i1 @approx_f(double %exp, double 2.7180492877960205, double 1.0e-12)
   %b0_r_ = fdiv double %bb0, %b0_ed_
   %b1_r_ = fdiv double %bb1, %b1_ed_
   %y = call i1 @approx_f(double %b0_r_, double 1.0, double 1.0e-4)
@@ -1732,7 +1714,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
     s = must_replace(
         s,
         "  %m = call i1 @approx_f(double %ms, double 0x3F8B29DC20000000, double 0x3E9421F600000000)",
-        "  %m = call i1 @approx_f(double %ms, double 0.013263091673491515, double 1.0e-11)",
+        "  %m = call i1 @approx_f(double %ms, double 0.013263005438435211, double 1.0e-11)",
         "test_parity_fixes.ll v4_planck_and_diffusion ms",
     )
     s = must_replace(
@@ -2890,20 +2872,22 @@ def patch_spectrum_ll(text: str) -> str:
     out_lines = []
     skip_until_brace = False
     for ln in lines:
-        if ln.startswith("define dso_local float @pbrt_fast_exp("):
-            out_lines.append("define dso_local double @pbrt_fast_exp(double %x) nounwind memory(none) alwaysinline {")
-            out_lines.append("entry:")
-            out_lines.append("  %r = call double @lml_exp(double %x)")
-            out_lines.append("  ret double %r")
-            out_lines.append("}")
-            skip_until_brace = True
-            continue
-        if ln.startswith("define dso_local <4 x float> @pbrt_fast_exp4("):
-            out_lines.append("define dso_local <4 x double> @pbrt_fast_exp4(<4 x double> %x) nounwind memory(none) alwaysinline {")
-            out_lines.append("entry:")
-            out_lines.append("  %r = call <4 x double> @lml_exp4(<4 x double> %x)")
-            out_lines.append("  ret <4 x double> %r")
-            out_lines.append("}")
+        # The CPU FastExp polynomial and its exponent manipulation operate
+        # on float in both modes. Keep the existing IR as a local helper.
+        if ln.startswith(("define dso_local float @pbrt_fast_exp(",
+                          "define dso_local <4 x float> @pbrt_fast_exp4(")):
+            name = "pbrt_fast_exp4" if "<4 x float>" in ln else "pbrt_fast_exp"
+            scalar = name == "pbrt_fast_exp"
+            f, d = ("float", "double") if scalar else ("<4 x float>", "<4 x double>")
+            body = text[text.index(ln):].split("\n}", 1)[0] + "\n}"
+            out_lines.append(body.replace("dso_local", "internal", 1).replace(f"@{name}(", f"@{name}_f32("))
+            out_lines.append(f"""define dso_local {d} @{name}({d} %x) nounwind memory(none) alwaysinline {{
+entry:
+  %xf = fptrunc {d} %x to {f}
+  %rf = call {f} @{name}_f32({f} %xf)
+  %r = fpext {f} %rf to {d}
+  ret {d} %r
+}}""")
             skip_until_brace = True
             continue
         if ln.startswith("define internal float @visible_log1p("):
@@ -2928,6 +2912,15 @@ def patch_spectrum_ll(text: str) -> str:
             continue
         out_lines.append(rewrite_line(ln, upgrade_bare_hex=True))
     joined = "\n".join(out_lines)
+
+    for ln in lines:
+        if ln.startswith("declare ") and re.search(r"@llvm\.(floor|fma)\.(v4)?f32\(", ln):
+            joined = ln + "\n" + joined
+    # Keep the existing FP64 Planck evaluation separate (ISS-46).
+    joined = must_replace(joined, "  %ex = call double @pbrt_fast_exp(double %arg)",
+                          "  %ex = call double @lml_exp(double %arg)", "spectrum.ll Planck")
+    joined = must_replace(joined, "  %ex = call <4 x double> @pbrt_fast_exp4(<4 x double> %arg)",
+                          "  %ex = call <4 x double> @lml_exp4(<4 x double> %arg)", "spectrum.ll Planck4")
 
     # 1. Upgrade @g_spec_CIE_XYZ to true FP64 values from v4/src/pbrt/util/spectrum.cpp
     cie_m = re.search(r"@g_spec_CIE_XYZ = private unnamed_addr constant \[472 x <4 x double>\] \[.*?\n\], align \d+", joined, re.S)
@@ -3250,6 +3243,32 @@ def patch_bssrdf_ll(text: str) -> str:
         "  %wide = bitcast double %u to i64",
         "bssrdf.ll intersect_one seed",
     )
+    # CPU BeamDiffusionMS/SS pass (i + 0.5f) / nSamples to
+    # SampleExponential(Float, Float), also for the table precomputation.
+    for prefix, count in (("", 2), ("e", 1)):
+        midpoint = f"  %{prefix}u = fdiv double %{prefix}kh, 100.0"
+        if s.count(midpoint) != count:
+            raise RuntimeError("unexpected number of beam-diffusion quadrature loops")
+        s = s.replace(midpoint, f"""  %{prefix}kh32 = fptrunc double %{prefix}kh to float
+  %{prefix}u32 = fdiv float %{prefix}kh32, 100.0
+  %{prefix}u = fpext float %{prefix}u32 to double""")
+    # In 1 - FastExp(...) both operands participate in float arithmetic;
+    # the rho ratio also promotes only after the division (v4 bssrdf.cpp).
+    s = must_replace(s, "  %kappa = fsub double 1.0, %ek",
+                     """  %ek32 = fptrunc double %ek to float
+  %kappa32 = fsub float 1.0, %ek32
+  %kappa = fpext float %kappa32 to double""", "bssrdf.ll kappa")
+    s = must_replace(s, """  %om_ev = fsub double 1.0, %ev
+  %exp8 = call double @pbrt_fast_exp(double -8.0)
+  %den8 = fsub double 1.0, %exp8
+  %rho_f = fdiv double %om_ev, %den8""",
+                     """  %ev32 = fptrunc double %ev to float
+  %om_ev = fsub float 1.0, %ev32
+  %exp8 = call double @pbrt_fast_exp(double -8.0)
+  %exp8_32 = fptrunc double %exp8 to float
+  %den8 = fsub float 1.0, %exp8_32
+  %rho32 = fdiv float %om_ev, %den8
+  %rho_f = fpext float %rho32 to double""", "bssrdf.ll rho")
     # Raw binary measured-BSDF/BSSRDF files store IEEE-754 float32 (loaded with align 1).
     n = [0]
     def repl_bin_load(m: re.Match[str]) -> str:
@@ -3716,6 +3735,22 @@ def patch_lights_ll(text: str) -> str:
 
 def patch_film_camera_ll(text: str) -> str:
     s = generic_transform(text)
+    # v4 FilterSampler computes (i + 0.5f) / resolution in float,
+    # promoting the ratio only for the bounds interpolation.
+    for axis, size, dim in (("x", "w", "nx"), ("y", "h", "ny")):
+        s = must_replace(s, f"  %{size}f = uitofp i32 %{dim} to double",
+                         f"  %{size}f = uitofp i32 %{dim} to float", f"filter grid {size}")
+        s = must_replace(
+            s,
+            f"""  %{axis}f = uitofp i64 %{axis} to double
+  %{axis}c = fadd double %{axis}f, 0.5
+  %t{axis} = fdiv double %{axis}c, %{size}f""",
+            f"""  %{axis}f = uitofp i64 %{axis} to float
+  %{axis}c = fadd float %{axis}f, 0.5
+  %t{axis}_f = fdiv float %{axis}c, %{size}f
+  %t{axis} = fpext float %t{axis}_f to double""",
+            f"filter midpoint {axis}",
+        )
     # 1. Widen FilterSamplerSlot keys k1..k4 from i32 -> i64
     s = must_replace(
         s,
@@ -5481,10 +5516,19 @@ def verify_generated_ir(out_proj: Path) -> None:
         rel = p.relative_to(out_proj).as_posix()
         txt = p.read_text()
         lines = txt.splitlines()
+        fast_exp_body = False
         for i, ln in enumerate(lines, 1):
             code = ln.split(";", 1)[0]
+            if code.startswith("define "):
+                fast_exp_body = bool(re.search(r"@pbrt_fast_exp4?_f32\(", code))
+            elif code.strip() == "}":
+                fast_exp_body = False
             if rel not in ("lib/io/display.ll", "tests/test_runtime.ll"):
-                if bad_intrin_re.search(code):
+                intrinsic = bad_intrin_re.search(code)
+                fast_exp_op = (rel == "lib/math/spectrum.ll" and intrinsic and
+                               (fast_exp_body or code.startswith("declare ")) and
+                               re.fullmatch(r"@llvm\.(floor|fma)\.(v4)?f32", intrinsic[0]))
+                if intrinsic and not fast_exp_op:
                     issues.append(f"{rel}:{i}: leftover .f32 intrinsic: {code.strip()}")
             if re.search(r"\b(?:load|store)\s+%struct\.", code):
                 is_bxdf_packed = rel == "lib/core/bxdf.ll" and "store %struct.Vec3f %first, ptr %v, align 4" in code

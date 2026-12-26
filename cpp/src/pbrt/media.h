@@ -43,11 +43,7 @@ bool GetMediumScatteringProperties(const std::string &name, Spectrum *sigma_a,
 // Match the CPU SampleT_maj reduction for the direction and the interval.
 PBRT_CPU_GPU inline void NormalizeMajorantRay(Ray &ray, Float &tMax) {
     Vector3f d = ray.d;
-#if defined(PBRT_FLOAT_AS_DOUBLE) || defined(__CUDA_ARCH__)
     Float length = Length(d);
-#else
-    Float length = std::sqrt(FMA(d.z, d.z, FMA(d.x, d.x, d.y * d.y)));
-#endif
     tMax *= length;
     ray.d = d / length;
 }

@@ -171,9 +171,9 @@ PBRT_INLINE Vec3f mat4_apply_point(const Mat4 *m, Vec3f p) {
 
 PBRT_INLINE Vec3f mat4_apply_vec(const Mat4 *m, Vec3f v) {
     return (Vec3f){
-        cf_fma(m->m[0][2], v.z, cf_fma(m->m[0][0], v.x, m->m[0][1] * v.y)),
-        cf_fma(m->m[1][2], v.z, cf_fma(m->m[1][0], v.x, m->m[1][1] * v.y)),
-        cf_fma(m->m[2][2], v.z, cf_fma(m->m[2][0], v.x, m->m[2][1] * v.y))
+        m->m[0][0] * v.x + m->m[0][1] * v.y + m->m[0][2] * v.z,
+        m->m[1][0] * v.x + m->m[1][1] * v.y + m->m[1][2] * v.z,
+        m->m[2][0] * v.x + m->m[2][1] * v.y + m->m[2][2] * v.z
     };
 }
 
@@ -260,18 +260,13 @@ PBRT_INLINE Ray xf_inv_ray_tmax(const Transform *t, Ray r, Float *t_max) {
         lz = pbrt_next_float_down(c0 < c1 ? c0 : c1);
         hz = pbrt_next_float_up(c0 > c1 ? c0 : c1);
     }
-    /* Match CPU v4 y-first FMA order for ApplyInverse(Vector3f), LengthSquared, and Dot */
-    Vec3f d = {
-        cf_fma(m->m[0][2], r.d.z, cf_fma(m->m[0][0], r.d.x, m->m[0][1] * r.d.y)),
-        cf_fma(m->m[1][2], r.d.z, cf_fma(m->m[1][0], r.d.x, m->m[1][1] * r.d.y)),
-        cf_fma(m->m[2][2], r.d.z, cf_fma(m->m[2][0], r.d.x, m->m[2][1] * r.d.y))
-    };
-    Float l2 = cf_fma(d.z, d.z, cf_fma(d.x, d.x, d.y * d.y));
+    Vec3f d = mat4_apply_vec(m, r.d);
+    Float l2 = v3_len_sq(d);
     if (l2 > PBRT_F(0.0)) {
         Float ox_e = (hx - lx) * PBRT_F(0.5);
         Float oy_e = (hy - ly) * PBRT_F(0.5);
         Float oz_e = (hz - lz) * PBRT_F(0.5);
-        Float dt = cf_fma(cf_fabs(d.z), oz_e, cf_fma(cf_fabs(d.x), ox_e, cf_fabs(d.y) * oy_e)) / l2;
+        Float dt = (cf_fabs(d.x) * ox_e + cf_fabs(d.y) * oy_e + cf_fabs(d.z) * oz_e) / l2;
         Float ddx = d.x * dt, ddy = d.y * dt, ddz = d.z * dt;
         lx = pbrt_next_float_down(lx + ddx);
         hx = pbrt_next_float_up(hx + ddx);

@@ -138,11 +138,8 @@ FilterSampler::FilterSampler(Filter filter, Allocator alloc)
     // Tabularize unnormalized filter function in _f_
     for (int y = 0; y < f.YSize(); ++y)
         for (int x = 0; x < f.XSize(); ++x) {
-            // Match CPU v4: the inner x loop rounds the lower product first;
-            // y and the inverse CDF instead round the upper product first.
-            Float tx = (x + 0.5f) / f.XSize(), ty = (y + 0.5f) / f.YSize();
-            Point2f p(FMA(tx, domain.pMax.x, (1 - tx) * domain.pMin.x),
-                      FMA(1 - ty, domain.pMin.y, ty * domain.pMax.y));
+            Point2f p =
+                domain.Lerp(Point2f((x + 0.5f) / f.XSize(), (y + 0.5f) / f.YSize()));
             f(x, y) = filter.Evaluate(p);
         }
 

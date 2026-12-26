@@ -150,11 +150,9 @@ public sealed partial class Transform : IEquatable<Transform>
         if (isIdentity)
             return new Vector3f(v.x + 0, v.y + 0, v.z + 0);
 #if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> r = Vector256.FusedMultiplyAdd(mT.Row(2), Vector256.Create(v.z),
-            Vector256.FusedMultiplyAdd(mT.Row(0), Vector256.Create(v.x), mT.Row(1) * v.y));
+        Vector256<double> r = mT.Row(0) * v.x + mT.Row(1) * v.y + mT.Row(2) * v.z;
 #else
-        Vector128<float> r = Vector128.FusedMultiplyAdd(mT.Row(2), Vector128.Create(v.z),
-            Vector128.FusedMultiplyAdd(mT.Row(0), Vector128.Create(v.x), mT.Row(1) * v.y));
+        Vector128<float> r = mT.Row(0) * v.x + mT.Row(1) * v.y + mT.Row(2) * v.z;
 #endif
         return new Vector3f(r.GetElement(0), r.GetElement(1), r.GetElement(2));
     }
@@ -338,11 +336,11 @@ public sealed partial class Transform : IEquatable<Transform>
     {
         // CPU camera rays round the Y product before the two fused additions.
 #if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> xy = Vector256.FusedMultiplyAdd(mT.Row(0), Vector256.Create(v.x), mT.Row(1) * v.y);
-        Vector256<double> d = Vector256.FusedMultiplyAdd(mT.Row(2), Vector256.Create(v.z), xy);
+        Vector256<double> xy = mT.Row(0) * v.x + mT.Row(1) * v.y;
+        Vector256<double> d = xy + mT.Row(2) * v.z;
 #else
-        Vector128<float> xy = Vector128.FusedMultiplyAdd(mT.Row(0), Vector128.Create(v.x), mT.Row(1) * v.y);
-        Vector128<float> d = Vector128.FusedMultiplyAdd(mT.Row(2), Vector128.Create(v.z), xy);
+        Vector128<float> xy = mT.Row(0) * v.x + mT.Row(1) * v.y;
+        Vector128<float> d = xy + mT.Row(2) * v.z;
 #endif
         return new Vector3f(d.GetElement(0), d.GetElement(1), d.GetElement(2));
     }
@@ -455,11 +453,9 @@ public sealed partial class Transform : IEquatable<Transform>
         if (isIdentity)
             return new Vector3f(v.x + 0, v.y + 0, v.z + 0);
 #if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> r = Vector256.FusedMultiplyAdd(mInvT.Row(2), Vector256.Create(v.z),
-            Vector256.FusedMultiplyAdd(mInvT.Row(0), Vector256.Create(v.x), mInvT.Row(1) * v.y));
+        Vector256<double> r = mInvT.Row(0) * v.x + mInvT.Row(1) * v.y + mInvT.Row(2) * v.z;
 #else
-        Vector128<float> r = Vector128.FusedMultiplyAdd(mInvT.Row(2), Vector128.Create(v.z),
-            Vector128.FusedMultiplyAdd(mInvT.Row(0), Vector128.Create(v.x), mInvT.Row(1) * v.y));
+        Vector128<float> r = mInvT.Row(0) * v.x + mInvT.Row(1) * v.y + mInvT.Row(2) * v.z;
 #endif
         return new Vector3f(r.GetElement(0), r.GetElement(1), r.GetElement(2));
     }
@@ -538,22 +534,20 @@ public sealed partial class Transform : IEquatable<Transform>
     internal static Ray ApplyInverseRayCols(in SquareMatrix4 invCols, in Ray r, ref Float tMax)
     {
         Point3fi o = ApplyInversePoint3fiCols(in invCols, new Point3fi(r.o));
-        // Match CPU v4 y-first FMA order for direction, lengthSquared, and origin-error dot.
 #if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> xy = Vector256.FusedMultiplyAdd(invCols.Row(0), Vector256.Create(r.d.x), invCols.Row(1) * r.d.y);
-        Vector256<double> rd = Vector256.FusedMultiplyAdd(invCols.Row(2), Vector256.Create(r.d.z), xy);
+        Vector256<double> xy = invCols.Row(0) * r.d.x + invCols.Row(1) * r.d.y;
+        Vector256<double> rd = xy + invCols.Row(2) * r.d.z;
 #else
-        Vector128<float> xy = Vector128.FusedMultiplyAdd(invCols.Row(0), Vector128.Create(r.d.x), invCols.Row(1) * r.d.y);
-        Vector128<float> rd = Vector128.FusedMultiplyAdd(invCols.Row(2), Vector128.Create(r.d.z), xy);
+        Vector128<float> xy = invCols.Row(0) * r.d.x + invCols.Row(1) * r.d.y;
+        Vector128<float> rd = xy + invCols.Row(2) * r.d.z;
 #endif
         Vector3f d = new(rd.GetElement(0), rd.GetElement(1), rd.GetElement(2));
         // Offset ray origin to edge of error bounds and compute _tMax_
-        Float lengthSquared = FMA(d.z, d.z, FMA(d.x, d.x, d.y * d.y));
+        Float lengthSquared = LengthSquared(d);
         if (lengthSquared > 0)
         {
             Vector3f oError = new(o.x.Width / 2, o.y.Width / 2, o.z.Width / 2);
-            Float dt = FMA(FMath.Abs(d.z), oError.z,
-                           FMA(FMath.Abs(d.x), oError.x, FMath.Abs(d.y) * oError.y)) / lengthSquared;
+            Float dt = Dot(Abs(d), oError) / lengthSquared;
             o += d * dt;
             tMax -= dt;
         }

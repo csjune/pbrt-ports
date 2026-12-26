@@ -1171,13 +1171,13 @@ entry:
   %ok_ea1z = fcmp oeq float %ea1z, 0x3FEF82B0A0000000
   call void @p5_chk(i1 %ok_ea1z)
 
-  ; 2. mat4_apply_vec y-first FMA matching v4 Transform::Apply(Vector3f)
+  ; 2. mat4_apply_vec with uncontracted v4 Transform::Apply(Vector3f)
   call void @pbrt_xform_rotate_deg(float 10.0, %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, ptr %rot)
   %rv = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %rot, %struct.Vec3f { float 0.125, float 0.25, float 0.875 })
   %rvy = extractvalue %struct.Vec3f %rv, 1
   %rvz = extractvalue %struct.Vec3f %rv, 2
-  %ok_rvy = fcmp oeq float %rvy, 0x3FB82168A0000000
-  %ok_rvz = fcmp oeq float %rvz, 0x3FECF6BBC0000000
+  %ok_rvy = fcmp oeq float %rvy, 0x3FB8216880000000
+  %ok_rvz = fcmp oeq float %rvz, 0x3FECF6BBA0000000
   call void @p5_chk(i1 %ok_rvy)
   call void @p5_chk(i1 %ok_rvz)
 
@@ -1311,9 +1311,9 @@ entry:
   call void @test_p5_hair()
   call void @test_p5_media()
   call void @test_p5_point()
-  ; Reference reds at (16,4): point 0.02885720, triangle 0.02718697.
-  call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, i32 32, i32 16, i32 4, float 0x3F9D8CBDE0000000)
-  call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, i32 32, i32 16, i32 4, float 0x3F93891FA0000000)
+  ; Reference reds at (16,4): point 0.01726634, triangle 0.01475924.
+  call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, i32 32, i32 16, i32 4, float 0x3F91AE4460000000)
+  call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, i32 32, i32 16, i32 4, float 0x3F8E3A1780000000)
   ; The 128x128 checkerboard spans the entry footprint. At (5,6), v4
   ; returns 0.85064948 (double: 0.85064954), versus 2.97388 unfiltered.
   call void @check_p5_scatter(ptr @n_p5_sss_filter, ptr @s_p5_sss_filter, i64 521, i32 1, i32 5, i32 6, float 0x3FEB388540000000)

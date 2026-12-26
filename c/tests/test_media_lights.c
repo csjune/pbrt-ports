@@ -568,9 +568,9 @@ static void test_majorant_scatter_position(void) {
         {{-PBRT_F(0.17148483), -PBRT_F(0.4331907), PBRT_F(0.8848382)}, PBRT_F(0.89239603),
          {-PBRT_F(1.5291632), -PBRT_F(3.8628447), PBRT_F(7.8902726)}},
         {{-PBRT_F(0.4130139), -PBRT_F(0.38155666), PBRT_F(0.82694256)}, PBRT_F(0.90060216),
-         {-PBRT_F(3.8139772), -PBRT_F(3.5234852), PBRT_F(7.6364017)}},
+         {-PBRT_F(3.81397676468), -PBRT_F(3.5234849453), PBRT_F(7.63640117645)}},
         {{-PBRT_F(0.35857248), -PBRT_F(0.36075738), PBRT_F(0.8609761)}, PBRT_F(0.8189316),
-         {-PBRT_F(2.4510298), -PBRT_F(2.4659648), PBRT_F(5.8852205)}},
+         {-PBRT_F(2.45103001595), -PBRT_F(2.46596503258), PBRT_F(5.88522100449)}},
     };
     SampledWavelengths swl = make_fixed_swl(PBRT_F(0.25));
     PbrtRNG rng;
@@ -2273,16 +2273,16 @@ static void test_nanovdb_disk_equal_area_and_light_parity(void) {
 #endif
     }
 
-    /* 3. mat4_apply_vec y-first FMA matching v4 Transform::Apply(Vector3f) */
+    /* 3. mat4_apply_vec separately rounded products matching v4 Transform::Apply(Vector3f) */
     {
         Transform rot = xf_rotate(PBRT_F(10.0), vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)));
         Vec3f rv = xf_vec(&rot, vec3(PBRT_F(0.125), PBRT_F(0.25), PBRT_F(0.875)));
 #ifndef PBRT_FLOAT_AS_DOUBLE
-        EXPECT_EQ_I64(test_f32_bits(rv.y), 0x3dc10b45u);
-        EXPECT_EQ_I64(test_f32_bits(rv.z), 0x3f67b5deu);
+        EXPECT_EQ_I64(test_f32_bits(rv.y), 0x3dc10b44u);
+        EXPECT_EQ_I64(test_f32_bits(rv.z), 0x3f67b5ddu);
 #else
-        EXPECT_NEAR_F32(rv.y, test_u32_f32(0x3dc10b45u), 1e-6);
-        EXPECT_NEAR_F32(rv.z, test_u32_f32(0x3f67b5deu), 1e-6);
+        EXPECT_NEAR_F32(rv.y, test_u32_f32(0x3dc10b44u), 1e-6);
+        EXPECT_NEAR_F32(rv.z, test_u32_f32(0x3f67b5ddu), 1e-6);
 #endif
     }
 

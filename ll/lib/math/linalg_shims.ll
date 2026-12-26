@@ -507,8 +507,7 @@ define dso_local %struct.Vec3f @pbrt_mat4_apply_point(ptr %m, %struct.Vec3f %p) 
   ret %struct.Vec3f %r
 }
 
-; Match pbrt-v4 CPU Transform::Apply(Vector3f): y-first FMA order
-; fma(m[i][2], z, fma(m[i][0], x, m[i][1] * y)).
+; Transform::Apply(Vector3f) uses separate products and left-to-right sums.
 define dso_local %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m, %struct.Vec3f %v) nounwind memory(read) alwaysinline {
 entry:
   %vx = extractvalue %struct.Vec3f %v, 0
@@ -530,14 +529,20 @@ entry:
   %m21 = extractelement <4 x float> %r2, i32 1
   %m22 = extractelement <4 x float> %r2, i32 2
   %x_y = fmul float %m01, %vy
-  %x_xy = call float @llvm.fma.f32(float %m00, float %vx, float %x_y)
-  %rx = call float @llvm.fma.f32(float %m02, float %vz, float %x_xy)
+  %x_xy_product = fmul float %m00, %vx
+  %x_xy = fadd float %x_xy_product, %x_y
+  %rx_product = fmul float %m02, %vz
+  %rx = fadd float %rx_product, %x_xy
   %y_y = fmul float %m11, %vy
-  %y_xy = call float @llvm.fma.f32(float %m10, float %vx, float %y_y)
-  %ry = call float @llvm.fma.f32(float %m12, float %vz, float %y_xy)
+  %y_xy_product = fmul float %m10, %vx
+  %y_xy = fadd float %y_xy_product, %y_y
+  %ry_product = fmul float %m12, %vz
+  %ry = fadd float %ry_product, %y_xy
   %z_y = fmul float %m21, %vy
-  %z_xy = call float @llvm.fma.f32(float %m20, float %vx, float %z_y)
-  %rz = call float @llvm.fma.f32(float %m22, float %vz, float %z_xy)
+  %z_xy_product = fmul float %m20, %vx
+  %z_xy = fadd float %z_xy_product, %z_y
+  %rz_product = fmul float %m22, %vz
+  %rz = fadd float %rz_product, %z_xy
   %o0 = insertvalue %struct.Vec3f poison, float %rx, 0
   %o1 = insertvalue %struct.Vec3f %o0, float %ry, 1
   %o2 = insertvalue %struct.Vec3f %o1, float %rz, 2

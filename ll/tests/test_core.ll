@@ -3524,13 +3524,13 @@ entry:
   call void @check_abs_error(float %area, float 0x3FEE2729C0000000, float 0x3E9421F600000000)
   call void @check_filter_record(%struct.PbrtFilter { i32 2, float 0x3FF8000000000000, float 0x3FF8000000000000, float 0x3FE0000000000000, float 0x0000000000000000 },
                                  %struct.Vec2f { float 0x3FEC000000000000, float 0x3FD4000000000000 },
-                                 float 0x3FE1F04D80000000, float 0xBFCEAFB280000000, float 0x3FEE276CC0000000)
+                                 float 0x3FE1F04E00000000, float 0xBFCEAFB280000000, float 0x3FEE276C80000000)
   call void @check_filter_record(%struct.PbrtFilter { i32 2, float 0x3FF4000000000000, float 0x4002000000000000, float 0x3FE6666660000000, float 0x0000000000000000 },
                                  %struct.Vec2f { float 0x3FC8000000000000, float 0x3FE8000000000000 },
-                                 float 0xBFDEEB71A0000000, float 0x3FDDE3CFC0000000, float 0x3FE40C7D00000000)
+                                 float 0xBFDEEB71C0000000, float 0x3FDDE3CE40000000, float 0x3FE40C7CC0000000)
   call void @check_filter_record(%struct.PbrtFilter { i32 3, float 0x4000000000000000, float 0x4000000000000000, float 0x3FD5555560000000, float 0x3FD5555560000000 },
                                  %struct.Vec2f { float 0x3F847AE140000000, float 0x3FE0000000000000 },
-                                 float 0xBFF6B54D40000000, float 0x0000000000000000, float 0xBFF2516260000000)
+                                 float 0xBFF6B548C0000000, float 0xBE70000000000000, float 0xBFF2516140000000)
   call void @check_filter_record(%struct.PbrtFilter { i32 4, float 0x4010000000000000, float 0x4010000000000000, float 0x4008000000000000, float 0x0000000000000000 },
                                  %struct.Vec2f { float 0x3F847AE140000000, float 0x3FE0000000000000 },
                                  float 0xC00376C380000000, float 0x0000000000000000, float 0x3FFE069E60000000)
@@ -3541,14 +3541,14 @@ entry:
   ; This fixed quantile is in a negative lobe.
   call void @check_filter_record(%struct.PbrtFilter { i32 4, float 9.0, float 2.0, float 3.0, float 0.0 },
                                  %struct.Vec2f { float 0.392578125, float 0.001953125 },
-                                 float 0xBFC3AD1B00000000, float 0xBFFDAF6D40000000, float 0xBFFDCD2DA0000000)
+                                 float 0xBFC3AD1C00000000, float 0xBFFDAF6D40000000, float 0xBFFDCD2DA0000000)
   ; Reference Mitchell samples above the former area and axis limits.
   call void @check_filter_record(%struct.PbrtFilter { i32 3, float 0x4040800000000000, float 0x4040000000000000, float 0x3FD5555560000000, float 0x3FD5555560000000 },
                                  %struct.Vec2f { float 0x3FC0000000000000, float 0x3FE8000000000000 },
-                                 float 0xC021EA70E0000000, float 0x4014A49800000000, float 0x4072E3CA80000000)
+                                 float 0xC021EA7080000000, float 0x4014A49900000000, float 0x4072E3CA00000000)
   call void @check_filter_record(%struct.PbrtFilter { i32 3, float 0x4060200000000000, float 0x4000000000000000, float 0x3FD5555560000000, float 0x3FD5555560000000 },
                                  %struct.Vec2f { float 0x3F847AE140000000, float 0x3FE0000000000000 },
-                                 float 0xC056E32CA0000000, float 0xBE70000000000000, float 0xC05275F480000000)
+                                 float 0xC056E32980000000, float 0xBE70000000000000, float 0xC05275F3E0000000)
   call void @c_end()
   ret void
 }
@@ -3606,10 +3606,10 @@ entry:
   call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f { float 9.0, float 5.0 }, %struct.Vec2f zeroinitializer, float 0.5, float 1.0, %struct.Vec3f zeroinitializer, %struct.Vec3f %rd, ptr %aux)
   %rays = load %struct.PbrtRayDiff, ptr %aux, align 4
   %ax = extractvalue %struct.PbrtRayDiff %rays, 2, 0
-  %ax_ok = fcmp oeq float %ax, 0xBFB4934DE0000000
+  %ax_ok = fcmp oeq float %ax, 0xBFB4934DC0000000
   call void @c_check(i1 %ax_ok)
   %ay = extractvalue %struct.PbrtRayDiff %rays, 3, 1
-  %ay_ok = fcmp oeq float %ay, 0x3FB4934E40000000
+  %ay_ok = fcmp oeq float %ay, 0x3FB4934E20000000
   call void @c_check(i1 %ay_ok)
 
   ; Same film and lens, now with the glass scene's tilted LookAt.
@@ -3629,16 +3629,16 @@ entry:
   %dir = extractvalue %struct.Ray %tilted, 1
   %dy = extractvalue %struct.Vec3f %dir, 1
   %dz = extractvalue %struct.Vec3f %dir, 2
-  %dy_ok = fcmp oeq float %dy, 0x3FACFE4320000000
-  %dz_ok = fcmp oeq float %dz, 0x3FEFC4ECC0000000
+  %dy_ok = fcmp oeq float %dy, 0x3FACFE4340000000
+  %dz_ok = fcmp oeq float %dz, 0x3FEFC4ECA0000000
   call void @c_check(i1 %dy_ok)
   call void @c_check(i1 %dz_ok)
   call void @pbrt_camera_ray_diffs(ptr %cam, %struct.Vec2f %film, %struct.Vec2f zeroinitializer, float 0.5, float 1.0, %struct.Vec3f %origin, %struct.Vec3f %dir, ptr %aux)
   %tilt_aux = load %struct.PbrtRayDiff, ptr %aux, align 4
   %rx_y = extractvalue %struct.PbrtRayDiff %tilt_aux, 2, 1
   %ry_z = extractvalue %struct.PbrtRayDiff %tilt_aux, 3, 2
-  %rx_ok = fcmp oeq float %rx_y, 0x3FAD17B6E0000000
-  %ry_ok = fcmp oeq float %ry_z, 0x3FEFD05AA0000000
+  %rx_ok = fcmp oeq float %rx_y, 0x3FAD17B700000000
+  %ry_ok = fcmp oeq float %ry_z, 0x3FEFD05AC0000000
   call void @c_check(i1 %rx_ok)
   call void @c_check(i1 %ry_ok)
 

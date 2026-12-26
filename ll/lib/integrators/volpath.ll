@@ -151,8 +151,10 @@ entry:
   %y = extractvalue %struct.Vec3f %v, 1
   %z = extractvalue %struct.Vec3f %v, 2
   %yy = fmul float %y, %y
-  %xy = call float @llvm.fma.f32(float %x, float %x, float %yy)
-  %len2 = call float @llvm.fma.f32(float %z, float %z, float %xy)
+  %xy_product = fmul float %x, %x
+  %xy = fadd float %xy_product, %yy
+  %len2_product = fmul float %z, %z
+  %len2 = fadd float %len2_product, %xy
   ret float %len2
 }
 

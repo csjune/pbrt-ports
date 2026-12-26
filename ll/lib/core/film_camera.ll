@@ -556,24 +556,33 @@ entry:
   %in1 = fcmp ole float %x, 1.0
   br i1 %in1, label %inner, label %chk2
 inner:
-  %k3a = call float @llvm.fma.f32(float -9.0, float %B, float 12.0)
-  %k3 = call float @llvm.fma.f32(float -6.0, float %C, float %k3a)
-  %k2a = call float @llvm.fma.f32(float 12.0, float %B, float -18.0)
-  %k2 = call float @llvm.fma.f32(float 6.0, float %C, float %k2a)
-  %k0 = call float @llvm.fma.f32(float -2.0, float %B, float 6.0)
+  %k3a_mul = fmul float -9.0, %B
+  %k3a = fadd float %k3a_mul, 12.0
+  %k3_mul = fmul float -6.0, %C
+  %k3 = fadd float %k3_mul, %k3a
+  %k2a_mul = fmul float 12.0, %B
+  %k2a = fadd float %k2a_mul, -18.0
+  %k2_mul = fmul float 6.0, %C
+  %k2 = fadd float %k2_mul, %k2a
+  %k0_mul = fmul float -2.0, %B
+  %k0 = fadd float %k0_mul, 6.0
   br label %combine
 chk2:
   %in2 = fcmp ole float %x, 2.0
   br i1 %in2, label %outer, label %ret0
 outer:
   %nb = fneg float %B
-  %j3 = call float @llvm.fma.f32(float -6.0, float %C, float %nb)
+  %j3_mul = fmul float -6.0, %C
+  %j3 = fadd float %j3_mul, %nb
   %c30 = fmul float 30.0, %C
-  %j2 = call float @llvm.fma.f32(float 6.0, float %B, float %c30)
+  %j2_mul = fmul float 6.0, %B
+  %j2 = fadd float %j2_mul, %c30
   %nc48 = fmul float -48.0, %C
-  %j1 = call float @llvm.fma.f32(float -12.0, float %B, float %nc48)
+  %j1_mul = fmul float -12.0, %B
+  %j1 = fadd float %j1_mul, %nc48
   %c24 = fmul float 24.0, %C
-  %j0 = call float @llvm.fma.f32(float 8.0, float %B, float %c24)
+  %j0_mul = fmul float 8.0, %B
+  %j0 = fadd float %j0_mul, %c24
   br label %combine
 combine:
   %c3 = phi float [ %k3, %inner ], [ %j3, %outer ]
@@ -584,8 +593,10 @@ combine:
   %b = fmul float %a, %x
   %c = fmul float %c2, %x
   %d = fmul float %c, %x
-  %e = call float @llvm.fma.f32(float %b, float %x, float %d)
-  %f = call float @llvm.fma.f32(float %c1, float %x, float %e)
+  %e_mul = fmul float %b, %x
+  %e = fadd float %e_mul, %d
+  %f_mul = fmul float %c1, %x
+  %f = fadd float %f_mul, %e
   %g = fadd float %f, %c0
   %res = fmul float %g, 0x3FC5555560000000 ; 1/6
   ret float %res
@@ -640,7 +651,8 @@ entry:
   %nxx = fneg float %xx
   %a = fdiv float %nxx, %den
   %e = call float @pbrt_fast_exp(float %a)
-  %v = call float @llvm.fma.f32(float %scale, float %e, float %offset)
+  %v_product = fmul float %scale, %e
+  %v = fadd float %v_product, %offset
   ret float %v
 }
 
@@ -973,11 +985,7 @@ col:
   %xf = uitofp i64 %x to float
   %xc = fadd float %xf, 0.5
   %tx = fdiv float %xc, %wf
-  ; v4's CPU table builder rounds (1-t)*min first in the inner x loop,
-  ; and t*max first for y and both inverse-CDF lookups.
-  %omx = fsub float 1.0, %tx
-  %xmin = fmul float %omx, %nrx
-  %px = call float @llvm.fma.f32(float %tx, float %rx, float %xmin)
+  %px = call float @filter_lerp(float %tx, float %nrx, float %rx)
   %vx = call float @filter_eval_1d(i32 %kind, float %px, float %rx, float %pa, float %pb)
   %v = fmul float %vx, %vy
   %vp = getelementptr float, ptr %values, i64 %x
@@ -1036,7 +1044,8 @@ define internal float @filter_lerp(float %t, float %a, float %b) nounwind memory
 entry:
   %omt = fsub float 1.0, %t
   %p = fmul float %t, %b
-  %v = call float @llvm.fma.f32(float %omt, float %a, float %p)
+  %v_product = fmul float %omt, %a
+  %v = fadd float %v_product, %p
   ret float %v
 }
 
@@ -3088,8 +3097,10 @@ normalize:
   %xx = phi float [ %x0, %entry ], [ %xshift, %offset_x ], [ %x0, %offset_y ]
   %yy = phi float [ %y0, %entry ], [ %y0, %offset_x ], [ %yshift, %offset_y ]
   %yy2 = fmul float %yy, %yy
-  %xy2 = call float @llvm.fma.f32(float %xx, float %xx, float %yy2)
-  %l2 = call float @llvm.fma.f32(float %zz, float %zz, float %xy2)
+  %xy2_product = fmul float %xx, %xx
+  %xy2 = fadd float %xy2_product, %yy2
+  %l2_product = fmul float %zz, %zz
+  %l2 = fadd float %l2_product, %xy2
   %len0 = call float @llvm.sqrt.f32(float %l2)
   %finite = fcmp olt float %len0, 0x7FF0000000000000
   %len = select i1 %finite, float %len0, float 1.0
@@ -3113,7 +3124,7 @@ entry:
   ret %struct.Ray %r
 }
 
-; The CPU ray transform rounds the Y product first. A change in the low
+; Keep the CPU ray transform uncontracted. A change in the low
 ; bits can select a different layered BSDF seed or glass roulette branch.
 define internal float @camera_direction_component(<4 x float> %row, %struct.Vec3f %d) nounwind alwaysinline memory(none) {
 entry:
@@ -3124,8 +3135,10 @@ entry:
   %y = extractvalue %struct.Vec3f %d, 1
   %z = extractvalue %struct.Vec3f %d, 2
   %by = fmul float %b, %y
-  %xy = call float @llvm.fma.f32(float %a, float %x, float %by)
-  %r = call float @llvm.fma.f32(float %c, float %z, float %xy)
+  %xy_product = fmul float %a, %x
+  %xy = fadd float %xy_product, %by
+  %r_product = fmul float %c, %z
+  %r = fadd float %r_product, %xy
   ret float %r
 }
 

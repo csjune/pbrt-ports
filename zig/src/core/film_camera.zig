@@ -914,7 +914,7 @@ pub const FilterSampler = struct {
 inline fn gaussian1d(x: Float, sigma: Float, edge: Float) Float {
     const arg: f32 = @floatCast(-(x * x) / (2.0 * sigma * sigma));
     const fe: Float = @floatCast(vm.fastExp(arg));
-    return m.cfFma(1.0 / m.cfSqrt(2.0 * types.pi * sigma * sigma), fe, -edge);
+    return 1.0 / m.cfSqrt(2.0 * types.pi * sigma * sigma) * fe - edge;
 }
 
 inline fn gaussianIntegral1d(x0: Float, x1: Float, sigma: Float) Float {
@@ -991,16 +991,15 @@ pub const Filter = struct {
         const vals = try allocator.alloc(Float, nx * ny);
         errdefer allocator.free(vals);
 
-        const nxf: Float = @floatFromInt(nx);
-        const nyf: Float = @floatFromInt(ny);
+        // CPU v4 forms the grid ratios in f32 even when Point2f holds doubles.
+        const nxf: f32 = @floatFromInt(nx);
+        const nyf: f32 = @floatFromInt(ny);
         for (0..ny) |y| {
-            const ty = (@as(Float, @floatFromInt(y)) + 0.5) / nyf;
-            // The reference CPU loop rounds t*max first on y, (1-t)*min
-            // first on x. One rounded grid entry can move a whole CDF row.
-            const py = m.cfFma(1.0 - ty, dom.pmin.y, ty * dom.pmax.y);
+            const ty: Float = (@as(f32, @floatFromInt(y)) + 0.5) / nyf;
+            const py = (1.0 - ty) * dom.pmin.y + ty * dom.pmax.y;
             for (0..nx) |x| {
-                const tx = (@as(Float, @floatFromInt(x)) + 0.5) / nxf;
-                const p = Vec2.init(m.cfFma(tx, dom.pmax.x, (1.0 - tx) * dom.pmin.x), py);
+                const tx: Float = (@as(f32, @floatFromInt(x)) + 0.5) / nxf;
+                const p = Vec2.init((1.0 - tx) * dom.pmin.x + tx * dom.pmax.x, py);
                 vals[y * nx + x] = self.eval(p);
             }
         }
@@ -3239,7 +3238,7 @@ pub const Camera = struct {
         switch (self.kind) {
             .perspective => {
                 const p_cam = self.camera_from_raster.applyPoint(Vec3.init(sample.p_film.x, sample.p_film.y, 0.0));
-                var r = Ray.init(Vec3.zero(), p_cam.normYFirst(), time, self.medium_id);
+                var r = Ray.init(Vec3.zero(), p_cam.norm(), time, self.medium_id);
                 if (self.lens_radius > 0.0) {
                     const p_lens = sampling.sampleUniformDiskConcentric(sample.p_lens).scale(self.lens_radius);
                     const ft = self.focal_distance / r.d.z;
@@ -3329,7 +3328,7 @@ pub const Camera = struct {
         if (self.kind == .perspective) {
             const p_cam = self.camera_from_raster.applyPoint(Vec3.init(sample.p_film.x, sample.p_film.y, 0.0));
             var rd = RayDiff{
-                .ray = Ray.init(Vec3.zero(), p_cam.normYFirst(), time, self.medium_id),
+                .ray = Ray.init(Vec3.zero(), p_cam.norm(), time, self.medium_id),
                 .has_diffs = true,
             };
             if (self.lens_radius > 0.0) {
@@ -3339,20 +3338,20 @@ pub const Camera = struct {
                 rd.ray.o = Vec3.init(p_lens.x, p_lens.y, 0.0);
                 rd.ray.d = p_focus.sub(rd.ray.o).norm();
 
-                const dx = p_cam.add(self.dx_camera).normYFirst();
+                const dx = p_cam.add(self.dx_camera).norm();
                 const pf_x = dx.scale(self.focal_distance / dx.z);
                 rd.rx_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
                 rd.rx_d = pf_x.sub(rd.rx_o).norm();
 
-                const dy = p_cam.add(self.dy_camera).normYFirst();
+                const dy = p_cam.add(self.dy_camera).norm();
                 const pf_y = dy.scale(self.focal_distance / dy.z);
                 rd.ry_o = Vec3.init(p_lens.x, p_lens.y, 0.0);
                 rd.ry_d = pf_y.sub(rd.ry_o).norm();
             } else {
                 rd.rx_o = rd.ray.o;
                 rd.ry_o = rd.ray.o;
-                rd.rx_d = p_cam.add(self.dx_camera).normYFirst();
-                rd.ry_d = p_cam.add(self.dy_camera).normYFirst();
+                rd.rx_d = p_cam.add(self.dx_camera).norm();
+                rd.ry_d = p_cam.add(self.dy_camera).norm();
             }
             out_rd.* = self.render_from_camera.applyRayDiff(rd);
             return 1.0;
@@ -4056,16 +4055,16 @@ test "Perspective, Orthographic, and Spherical cameras: rays, differentials, We/
         try t.expectEqual(r.d.y, d.ray.d.y);
         try t.expectEqual(r.d.z, d.ray.d.z);
         if (!types.float_as_double) {
-            try t.expectEqual(@as(Float, -0.320515156), r.d.x);
-            try t.expectEqual(@as(Float, -0.0516093858), r.d.y);
-            try t.expectEqual(@as(Float, 0.945836425), r.d.z);
-            try t.expectEqual(@as(Float, -0.28542307), d.rx_d.x);
+            try t.expectEqual(@as(Float, -0.32051512599), r.d.x);
+            try t.expectEqual(@as(Float, -0.0516093820333), r.d.y);
+            try t.expectEqual(@as(Float, 0.945836365223), r.d.z);
+            try t.expectEqual(@as(Float, -0.28542304039), d.rx_d.x);
             try t.expectEqual(@as(Float, -0.0897805989), d.ry_d.y);
         } else {
-            try t.expectApproxEqAbs(@as(Float, -0.320515156), r.d.x, 1e-6);
-            try t.expectApproxEqAbs(@as(Float, -0.0516093858), r.d.y, 1e-6);
-            try t.expectApproxEqAbs(@as(Float, 0.945836425), r.d.z, 1e-6);
-            try t.expectApproxEqAbs(@as(Float, -0.28542307), d.rx_d.x, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, -0.32051512599), r.d.x, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, -0.0516093820333), r.d.y, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, 0.945836365223), r.d.z, 1e-6);
+            try t.expectApproxEqAbs(@as(Float, -0.28542304039), d.rx_d.x, 1e-6);
             try t.expectApproxEqAbs(@as(Float, -0.0897805989), d.ry_d.y, 1e-6);
         }
     }

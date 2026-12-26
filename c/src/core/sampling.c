@@ -417,7 +417,7 @@ Float pbrt_pc1d_sample(const PiecewiseConstant1D *d, Float u, Float *pdf, i32 *o
     if (span > PBRT_F(0.0)) du /= span;
     if (pdf) *pdf = d->func_int > PBRT_F(0.0) ? d->func[o] / d->func_int : PBRT_F(0.0);
     Float t = ((Float)o + du) / (Float)d->n;
-    return cf_fma(PBRT_F(1.0) - t, d->min_val, t * d->max_val);
+    return (1 - t) * d->min_val + t * d->max_val;
 }
 
 Float pbrt_pc1d_pdf(const PiecewiseConstant1D *d, Float x) {

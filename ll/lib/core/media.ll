@@ -3003,23 +3003,31 @@ after_w:
   %lz1 = phi float [ %lz0, %entry ], [ %lz_w, %div_w ]
   %hz1 = phi float [ %hz0, %entry ], [ %hz_w, %div_w ]
 
-  ; Match CPU v4 y-first FMA order for ApplyInverse(Vector3f), LengthSquared, and Dot
+  ; Match the separate products in ApplyInverse(Vector3f), LengthSquared and Dot.
   %rx_d = extractvalue %struct.Vec3f %rd, 0
   %ry_d = extractvalue %struct.Vec3f %rd, 1
   %rz_d = extractvalue %struct.Vec3f %rd, 2
   %dx_y = fmul float %m01, %ry_d
-  %dx_xy = call float @llvm.fmuladd.f32(float %m00, float %rx_d, float %dx_y)
-  %dx = call float @llvm.fmuladd.f32(float %m02, float %rz_d, float %dx_xy)
+  %dx_xy_product = fmul float %m00, %rx_d
+  %dx_xy = fadd float %dx_xy_product, %dx_y
+  %dx_product = fmul float %m02, %rz_d
+  %dx = fadd float %dx_product, %dx_xy
   %dy_y = fmul float %m11, %ry_d
-  %dy_xy = call float @llvm.fmuladd.f32(float %m10, float %rx_d, float %dy_y)
-  %dy = call float @llvm.fmuladd.f32(float %m12, float %rz_d, float %dy_xy)
+  %dy_xy_product = fmul float %m10, %rx_d
+  %dy_xy = fadd float %dy_xy_product, %dy_y
+  %dy_product = fmul float %m12, %rz_d
+  %dy = fadd float %dy_product, %dy_xy
   %dz_y = fmul float %m21, %ry_d
-  %dz_xy = call float @llvm.fmuladd.f32(float %m20, float %rx_d, float %dz_y)
-  %dz = call float @llvm.fmuladd.f32(float %m22, float %rz_d, float %dz_xy)
+  %dz_xy_product = fmul float %m20, %rx_d
+  %dz_xy = fadd float %dz_xy_product, %dz_y
+  %dz_product = fmul float %m22, %rz_d
+  %dz = fadd float %dz_product, %dz_xy
   %rd_m = call %struct.Vec3f @pbrt_vec3_make(float %dx, float %dy, float %dz)
   %dy2 = fmul float %dy, %dy
-  %l01 = call float @llvm.fmuladd.f32(float %dx, float %dx, float %dy2)
-  %l2 = call float @llvm.fmuladd.f32(float %dz, float %dz, float %l01)
+  %l01_product = fmul float %dx, %dx
+  %l01 = fadd float %l01_product, %dy2
+  %l2_product = fmul float %dz, %dz
+  %l2 = fadd float %l2_product, %l01
   %l2_pos = fcmp ogt float %l2, 0.0
   br i1 %l2_pos, label %offset_o, label %done
 
@@ -3034,8 +3042,10 @@ offset_o:
   %ady = call float @llvm.fabs.f32(float %dy)
   %adz = call float @llvm.fabs.f32(float %dz)
   %t1 = fmul float %ady, %oye
-  %t01 = call float @llvm.fmuladd.f32(float %adx, float %oxe, float %t1)
-  %num = call float @llvm.fmuladd.f32(float %adz, float %oze, float %t01)
+  %t01_product = fmul float %adx, %oxe
+  %t01 = fadd float %t01_product, %t1
+  %num_product = fmul float %adz, %oze
+  %num = fadd float %num_product, %t01
   %dt = fdiv float %num, %l2
 
   %ddx = fmul float %dx, %dt

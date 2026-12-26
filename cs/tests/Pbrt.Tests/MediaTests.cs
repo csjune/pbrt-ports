@@ -74,8 +74,8 @@ public class MediaTests
 #if !PBRT_FLOAT_AS_DOUBLE
     [Theory]
     [InlineData(-.17148483f, -.4331907f, .8848382f, .89239603f, -1.5291632f, -3.8628447f, 7.8902726f)]
-    [InlineData(-.4130139f, -.38155666f, .82694256f, .90060216f, -3.8139772f, -3.5234852f, 7.6364017f)]
-    [InlineData(-.35857248f, -.36075738f, .8609761f, .8189316f, -2.4510298f, -2.4659648f, 5.8852205f)]
+    [InlineData(-.4130139f, -.38155666f, .82694256f, .90060216f, -3.81397676468f, -3.5234849453f, 7.63640117645f)]
+    [InlineData(-.35857248f, -.36075738f, .8609761f, .8189316f, -2.45103001595f, -2.46596503258f, 5.88522100449f)]
     public void MajorantScatterPosition(float x, float y, float z, float u, float px, float py, float pz)
     {
         CheckFogPoint(new Point3f(), new Vector3f(x, y, z), u, new Point3f(px, py, pz));
@@ -197,15 +197,15 @@ public class MediaTests
                                                            BitConverter.UInt32BitsToSingle(0x3f0faf57u)));
         Assert.Equal(0x3f7c1585u, BitConverter.SingleToUInt32Bits(ea1.z));
 
-        // 3. Transform.Apply(Vector3f) and ApplyInverse(Vector3f) must match v4 y-first FMA.
+        // 3. Transform.Apply(Vector3f) and ApplyInverse(Vector3f) must match v4 separately rounded products.
         Transform rot = RotateX(10f);
         Vector3f rv = rot.Apply(new Vector3f(0.125f, 0.25f, 0.875f));
-        Assert.Equal(0x3dc10b45u, BitConverter.SingleToUInt32Bits(rv.y));
-        Assert.Equal(0x3f67b5deu, BitConverter.SingleToUInt32Bits(rv.z));
+        Assert.Equal(0x3dc10b44u, BitConverter.SingleToUInt32Bits(rv.y));
+        Assert.Equal(0x3f67b5ddu, BitConverter.SingleToUInt32Bits(rv.z));
         Transform rotNeg = RotateX(-10f);
         Vector3f rvi = rotNeg.ApplyInverse(new Vector3f(0.125f, 0.25f, 0.875f));
-        Assert.Equal(0x3dc10b45u, BitConverter.SingleToUInt32Bits(rvi.y));
-        Assert.Equal(0x3f67b5deu, BitConverter.SingleToUInt32Bits(rvi.z));
+        Assert.Equal(0x3dc10b44u, BitConverter.SingleToUInt32Bits(rvi.y));
+        Assert.Equal(0x3f67b5ddu, BitConverter.SingleToUInt32Bits(rvi.z));
 
         // 4. Triangle.InteractionFromVertices must normalize wo with y-first FMA.
         TriangleMesh mesh = new(id, false, [0, 1, 2],

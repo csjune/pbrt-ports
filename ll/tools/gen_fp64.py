@@ -677,6 +677,12 @@ def patch_test_math_ll(text: str) -> str:
   %prod_eq = fcmp oeq double %prod, 0xBFBC71C71C71C71B
   %prod_i = zext i1 %prod_eq to i32
   call void @lml_test_record(ptr @fp64_dop, i32 %prod_i)
+  ; The spherical-triangle denominator uses the sum, with the same residual ordering.
+  %negative_third = fneg double %third
+  %sumprod = call double @pbrt_sum_of_products(double %third, double %third, double %negative_third, double %twothirds)
+  %sumprod_eq = fcmp oeq double %sumprod, 0xBFBC71C71C71C71B
+  %sumprod_i = zext i1 %sumprod_eq to i32
+  call void @lml_test_record(ptr @fp64_sop, i32 %sumprod_i)
   %left = call %struct.Vec3f @pbrt_vec3_make(double %third, double %third, double 0.0)
   %right = call %struct.Vec3f @pbrt_vec3_make(double %twothirds, double %third, double 0.0)
   %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %left, %struct.Vec3f %right)
@@ -706,6 +712,8 @@ def patch_test_math_ll(text: str) -> str:
     s += r"""
 declare { double, double } @pbrt_fast_sincosf(double) nounwind memory(none)
 @fp64_rim = private unnamed_addr constant [14 x i8] c"fp64/disk_rim\00", align 1
+declare double @pbrt_sum_of_products(double, double, double, double) nounwind memory(none)
+@fp64_sop = private unnamed_addr constant [21 x i8] c"fp64/sum_of_products\00", align 1
 @fp64_dop = private unnamed_addr constant [28 x i8] c"fp64/difference_of_products\00", align 1
 @fp64_cross = private unnamed_addr constant [28 x i8] c"fp64/cross_product_rounding\00", align 1
 """

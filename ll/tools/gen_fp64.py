@@ -5116,6 +5116,17 @@ def patch_bvh_ll(text: str) -> str:
         "%keys = alloca [8 x i128], align 16",
         "bvh.ll keys alloca",
     )
+    # A lone child bypasses sorting but the visit loop still decodes a full
+    # key. Zero-extend the lane so all 64 bits of the implicit tNear are zero.
+    s = must_replace(
+        s,
+        """  %k0_p = getelementptr inbounds [8 x i64], ptr %keys, i64 0, i64 0
+  store i64 %l0_64, ptr %k0_p, align 8""",
+        """  %k0_p = getelementptr inbounds [8 x i128], ptr %keys, i64 0, i64 0
+  %l0_key = zext i64 %l0_64 to i128
+  store i128 %l0_key, ptr %k0_p, align 16""",
+        "bvh.ll single-hit leaf root key",
+    )
     s = must_replace(
         s,
         """  %eb = bitcast double %etv to i32

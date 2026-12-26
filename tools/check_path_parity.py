@@ -100,6 +100,14 @@ def controls():
     return texts
 
 
+def flat_receivers(inputs):
+    # Isolate triangle shear before the shadow-ray hash. Neither the curved
+    # receiver nor a second bounce should participate in this comparison.
+    point = inputs['fog_surface'].replace('"integer maxdepth" 2', '"integer maxdepth" 1')
+    return {'fog_flat_point': point.rsplit('AttributeBegin', 1)[0],
+            'fog_flat_area': inputs['fog_area'].rsplit('AttributeBegin', 1)[0]}
+
+
 def grid_room(w, h, passes, count, radius):
     scene = PHOTON_ROOM.format(iterations=passes, photons=count, radius=radius)
     return scene.replace('xresolution" 24', f'xresolution" {w}').replace('yresolution" 16', f'yresolution" {h}')
@@ -136,6 +144,7 @@ def asset_scene(root, source, w, h, spp):
 def suite(args):
     tests = unittest.TestSuite()
     inputs = controls()
+    inputs.update(flat_receivers(inputs))
 
     class Paths(unittest.TestCase):
         def compare(self, name, text, w, h, source=None, repeat=False):

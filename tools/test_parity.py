@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from check_parity_cli import changed
-from check_path_parity import asset_scene, controls, suite
+from check_path_parity import asset_scene, controls, flat_receivers, suite
 from check_rgb_tables import compare, load
 from parity_cases import audit_cases
 
@@ -43,6 +43,18 @@ class ParityTests(unittest.TestCase):
         self.assertNotIn('AreaLightSource', cases['fog_surface'])
         self.assertIn('AreaLightSource', cases['fog_area'])
         self.assertNotIn('LightSource "infinite"', cases['fog_area'])
+
+    def test_flat_receivers(self):
+        cases = flat_receivers(controls())
+        for name, lights in [('fog_flat_point', 0), ('fog_flat_area', 1)]:
+            text = cases[name]
+            self.assertIn('"integer maxdepth" 1', text)
+            self.assertIn('Material "diffuse"', text)
+            self.assertNotIn('"sphere"', text)
+            self.assertEqual(text.count('Shape "trianglemesh"'), 1 + lights)
+            self.assertEqual(text.count('AreaLightSource'), lights)
+            self.assertEqual(text.count('LightSource "point"'), 1 - lights)
+            self.assertEqual(text.count('AttributeBegin'), text.count('AttributeEnd'))
 
     def test_fog_triangle_controls(self):
         cases = controls()

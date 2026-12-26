@@ -1602,7 +1602,7 @@ jobs:
         env:
           PBRT_V4_TABLE_DIR: _build-v4
         run: python3 -m unittest discover -s tools -p test_parity.py -k tables_against_cpu_reference -v
-      - name: Compare all seven standalone fitters within their math families
+      - name: Compare all seven standalone fitters against the CPU reference
         if: matrix.bits == 32
         env:
           PBRT_V4_RGB2SPEC_OPT: _build-v4/rgb2spec_opt
@@ -1620,6 +1620,10 @@ jobs:
               python3 tools/check_path_parity.py "$bin" c/build/pbrt
             done
             python3 tools/check_path_parity.py cpp/build/pbrt v4o/build/pbrt
+            # The same contraction error across ports evades port-to-port checks.
+            for bin in {c,ll,v4o,cpp,zig}/build/pbrt "$cs"; do
+              python3 tools/check_path_parity.py --case fog_flat_point --case fog_flat_area "$bin" _build-v4/pbrt
+            done
           fi
           # Mean brightness vs v4 is a separate check, not path equivalence.
           for bin in {c,ll,v4o,cpp,zig}/"$BUILD_DIR"/pbrt "$cs"; do

@@ -368,6 +368,29 @@ double sqr(double x) {
     return x * x;
 }
 
+// CIE Lab only: x > (6/29)^3 is a positive normal (or +infinity).
+// Match the Linux CPU libm cbrt rounding used to generate the reference tables:
+// degree-six seed on [1/2,1), one Halley step, then signed exponent remainder.
+// Keep the operations uncontracted; even one ulp can change the optimizer path.
+static inline double lab_cbrt(double x) {
+    static const double scale[] = {0.6299605249474365, 0.7937005259840997, 1.0,
+                                   1.2599210498948732, 1.5874010519681996};
+    const unsigned long long bits = __builtin_bit_cast(unsigned long long, x);
+    const int e = (int)(bits >> 52) - 1022;
+    if (e == 1025) return x;
+    const double m = __builtin_bit_cast(double, (bits & 0xfffffffffffffULL) | 0x3fe0000000000000ULL);
+    double y = -0.14526389938548637 * m + 0.7849323449766392;
+    y = y * m - 1.8346927748361308;
+    y = y * m + 2.4469312256353444;
+    y = y * m - 2.114994941673713;
+    y = y * m + 1.508191937815849;
+    y = y * m + 0.35489576504391984;
+    const double cube = (y * y) * y;
+    const double root = (y * (2 * m + cube)) / (m + 2 * cube);
+    const unsigned long long exponent = (unsigned long long)(1023 + e / 3) << 52;
+    return (root * scale[2 + e % 3]) * __builtin_bit_cast(double, exponent);
+}
+
 void cie_lab(double *p) {
     double X = 0.0, Y = 0.0, Z = 0.0, Xw = xyz_whitepoint[0], Yw = xyz_whitepoint[1],
            Zw = xyz_whitepoint[2];
@@ -381,7 +404,7 @@ void cie_lab(double *p) {
     auto f = [](double t) -> double {
         double delta = 6.0 / 29.0;
         if (t > delta * delta * delta)
-            return cbrt(t);
+            return lab_cbrt(t);
         else
             return t / (delta * delta * 3.0) + (4.0 / 29.0);
     };

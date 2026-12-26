@@ -294,23 +294,33 @@ inline fn smoothstepF64(x: f64) f64 {
     return x * x * (3.0 - 2.0 * x);
 }
 
-inline fn cbrtExact(x: f64) f64 {
-    const y = math.cbrt(x);
-    if (y == 0.0 or !math.isfinite(y))
-        return y;
-    // Double-double Newton refinement; not bit-identical to host libm cbrt.
-    const y2h = y * y;
-    const y2l = math.fma(y, y, -y2h);
-    const y3h = y2h * y;
-    const y3l = math.fma(y2h, y, -y3h) + y2l * y;
-    return y + ((x - y3h) - y3l) / (3.0 * y2h);
+// CIE Lab only: x > (6/29)^3 is a positive normal (or +infinity).
+// Match the Linux CPU libm cbrt rounding used to generate the reference tables:
+// degree-six seed on [1/2,1), one Halley step, then signed exponent remainder.
+// Keep the operations uncontracted; even one ulp can change the optimizer path.
+inline fn labCbrt(x: f64) f64 {
+    const scale = [_]f64{ 0.6299605249474365, 0.7937005259840997, 1.0, 1.2599210498948732, 1.5874010519681996 };
+    const bits: u64 = @bitCast(x);
+    const e = @as(i32, @intCast(bits >> 52)) - 1022;
+    if (e == 1025) return x;
+    const m: f64 = @bitCast((bits & 0xfffffffffffff) | 0x3fe0000000000000);
+    var y: f64 = -0.14526389938548637 * m + 0.7849323449766392;
+    y = y * m - 1.8346927748361308;
+    y = y * m + 2.4469312256353444;
+    y = y * m - 2.114994941673713;
+    y = y * m + 1.508191937815849;
+    y = y * m + 0.35489576504391984;
+    const cube = (y * y) * y;
+    const root = (y * (2 * m + cube)) / (m + 2 * cube);
+    const exponent: u64 = @as(u64, @intCast(1023 + @divTrunc(e, 3))) << 52;
+    return (root * scale[@intCast(2 + @rem(e, 3))]) * @as(f64, @bitCast(exponent));
 }
 
 inline fn labF(t: f64) f64 {
     const delta: f64 = @as(f64, 6.0) / @as(f64, 29.0);
     const d3: f64 = (delta * delta) * delta;
     if (t > d3)
-        return cbrtExact(t);
+        return labCbrt(t);
     return t / ((@as(f64, 3.0) * delta) * delta) + (@as(f64, 4.0) / @as(f64, 29.0));
 }
 

@@ -12,7 +12,6 @@
 declare double @llvm.sqrt.f64(double)
 declare double @llvm.fabs.f64(double)
 declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
-declare double @lml_cbrt(double)
 
 declare i32 @lml_os_argc()
 declare ptr @lml_os_argv()
@@ -129,6 +128,60 @@ entry:
   ret double %res
 }
 
+; CIE Lab only: x > (6/29)^3 is a positive normal (or +infinity).
+; Match the Linux CPU libm cbrt rounding used to generate the reference tables:
+; degree-six seed on [1/2,1), one Halley step, then signed exponent remainder.
+; Keep the operations uncontracted; even one ulp can change the optimizer path.
+@lab_scale = private unnamed_addr constant [5 x double] [
+  double 0x3FE428A2F98D728A, double 0x3FE965FEA53D6E3C, double 0x3FF0000000000000, double 0x3FF428A2F98D728B, double 0x3FF965FEA53D6E3D
+]
+
+define internal double @lab_cbrt(double %x) nounwind memory(none) {
+entry:
+  %bits = bitcast double %x to i64
+  %biased = lshr i64 %bits, 52
+  %infinite = icmp eq i64 %biased, 2047
+  br i1 %infinite, label %inf, label %normal
+inf:
+  ret double %x
+normal:
+  %e = sub i64 %biased, 1022
+  %fraction = and i64 %bits, 4503599627370495
+  %unit = or i64 %fraction, 4602678819172646912
+  %m = bitcast i64 %unit to double
+  %p0 = fmul double 0xBFC29801E893366D, %m
+  %y0 = fadd double %p0, 0x3FE91E2A6FE7E984
+  %p1 = fmul double %y0, %m
+  %y1 = fadd double %p1, 0xBFFD5AE6CFA20F0C
+  %p2 = fmul double %y1, %m
+  %y2 = fadd double %p2, 0x40039350ADAD51EC
+  %p3 = fmul double %y2, %m
+  %y3 = fadd double %p3, 0xC000EB8277CD8D5D
+  %p4 = fmul double %y3, %m
+  %y4 = fadd double %p4, 0x3FF8218DDE9028B4
+  %p5 = fmul double %y4, %m
+  %y5 = fadd double %p5, 0x3FD6B69CBA168FF2
+  %square = fmul double %y5, %y5
+  %cube = fmul double %square, %y5
+  %twom = fadd double %m, %m
+  %twoc = fadd double %cube, %cube
+  %sum = fadd double %twom, %cube
+  %num = fmul double %y5, %sum
+  %den = fadd double %m, %twoc
+  %root = fdiv double %num, %den
+  %q = sdiv i64 %e, 3
+  %r = srem i64 %e, 3
+  %idx = add i64 %r, 2
+  %ptr = getelementptr inbounds [5 x double], ptr @lab_scale, i64 0, i64 %idx
+  %scale = load double, ptr %ptr, align 8
+  %exp = add i64 %q, 1023
+  %powbits = shl i64 %exp, 52
+  %power = bitcast i64 %powbits to double
+  %scaled = fmul double %root, %scale
+  %result = fmul double %scaled, %power
+  ret double %result
+}
+
 define internal double @lab_f(double %t) nounwind memory(none) {
 entry:
   %delta = fdiv double 6.0, 29.0
@@ -137,7 +190,7 @@ entry:
   %gt = fcmp ogt double %t, %d3
   br i1 %gt, label %do_cbrt, label %do_lin
 do_cbrt:
-  %c = call double @lml_cbrt(double %t)
+  %c = call double @lab_cbrt(double %t)
   ret double %c
 do_lin:
   %den = fmul double %d2, 3.0

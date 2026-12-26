@@ -560,6 +560,22 @@ TEST(Sampling, TriangleMediumVertex) {
     EXPECT_EQ(.215120405f, b[2]);
     EXPECT_EQ(10.0406818f, pdf);
 }
+
+// Two measured FP32 half-chords. The first changes only the PDF; the
+// second also changes the position used to seed medium transmittance.
+TEST(Sampling, TriangleHalfChordRounding) {
+    pstd::array<Point3f, 3> v = {{-2, 2.4f, 4}, {1, 2.4f, 4}, {1, 2.4f, 6}};
+    Float pdf;
+    SampleSphericalTriangle(v, {-.996663392f, -.305417091f, 6.63747692f},
+                            {.512646735f, .173174515f}, &pdf);
+    EXPECT_EQ(5.55468512f, pdf);
+    auto b = SampleSphericalTriangle(v, {-.782828867f, -.317724258f, 2.02891541f},
+                                     {.791018128f, .267517418f}, &pdf);
+    EXPECT_EQ(.142928898f, b[0]);
+    EXPECT_EQ(.522920251f, b[1]);
+    EXPECT_EQ(.334150851f, b[2]);
+    EXPECT_EQ(7.11401796f, pdf);
+}
 #endif
 
 TEST(Sampling, SphericalTriangle) {

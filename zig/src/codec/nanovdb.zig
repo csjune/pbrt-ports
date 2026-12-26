@@ -11,6 +11,7 @@ const thread = @import("../sys/thread.zig");
 const fs = @import("../sys/fs.zig");
 const deflate = @import("deflate.zig");
 
+const Float = stypes.Float;
 const f32x4 = stypes.f32x4;
 
 pub const NanoVdbError = error{
@@ -54,8 +55,8 @@ pub const NanoVdbGrid = struct {
     max_val: f32 = 0.0,
     inv_mat_f: [9]f32 = @splat(0.0), // row-major 3x3 world -> index
     vec_f: [3]f32 = @splat(0.0), // world -> index translation
-    wmin: [3]f32 = @splat(0.0),
-    wmax: [3]f32 = @splat(0.0),
+    wmin: [3]Float = @splat(0.0),
+    wmax: [3]Float = @splat(0.0),
     imin: [3]i32 = @splat(0),
     imax: [3]i32 = @splat(0),
     active_voxel_count: u64 = 0,
@@ -85,8 +86,10 @@ pub const NanoVdbGrid = struct {
     }
 
     pub fn worldBounds(self: *const NanoVdbGrid, bmin: *[3]f32, bmax: *[3]f32) void {
-        bmin.* = self.wmin;
-        bmax.* = self.wmax;
+        for (0..3) |i| {
+            bmin[i] = @floatCast(self.wmin[i]);
+            bmax[i] = @floatCast(self.wmax[i]);
+        }
     }
 
     pub fn indexBounds(self: *const NanoVdbGrid, imin_out: *[3]i32, imax_out: *[3]i32) void {
@@ -146,10 +149,16 @@ pub const NanoVdbGrid = struct {
     }
 
     pub fn buildMajorant(self: *const NanoVdbGrid, rx: i32, ry: i32, rz: i32, out_max: []f32) void {
+        self.buildMajorantInBounds(rx, ry, rz, self.wmin, self.wmax, out_max);
+    }
+
+    pub fn buildMajorantInBounds(self: *const NanoVdbGrid, rx: i32, ry: i32, rz: i32, lo: [3]Float, hi: [3]Float, out_max: []f32) void {
         if (self.data.len == 0 or rx <= 0 or ry <= 0 or rz <= 0) return;
         const need = @as(usize, @intCast(rx)) * @as(usize, @intCast(ry)) * @as(usize, @intCast(rz));
         if (out_max.len < need) return;
         const ctx = NvdbMajorantCtx{
+            .lo = lo,
+            .hi = hi,
             .g = self,
             .rx = rx,
             .ry = ry,
@@ -1264,6 +1273,8 @@ fn nvdbSampleIndexAcc(acc: *NanoVdbAccessor, ix: f32, iy: f32, iz: f32) f32 {
 // ============================================================================
 
 const NvdbMajorantCtx = struct {
+    lo: [3]Float,
+    hi: [3]Float,
     g: *const NanoVdbGrid,
     rx: i32,
     ry: i32,
@@ -1279,7 +1290,7 @@ inline fn safeTruncF64ToI32(v: f64) i32 {
 
 /// Match NanoVDB Map::applyInverseMapF(Vec3R): double subtraction & z-product
 /// narrowed to float for fmaf(), returned as double.
-inline fn nvdbWorldToIndexVec3r(g: *const NanoVdbGrid, px: f32, py: f32, pz: f32) [3]f64 {
+inline fn nvdbWorldToIndexVec3r(g: *const NanoVdbGrid, px: Float, py: Float, pz: Float) [3]f64 {
     const dx: f64 = @as(f64, px) - @as(f64, g.vec_f[0]);
     const dy: f64 = @as(f64, py) - @as(f64, g.vec_f[1]);
     const dz: f64 = @as(f64, pz) - @as(f64, g.vec_f[2]);
@@ -1291,8 +1302,8 @@ inline fn nvdbWorldToIndexVec3r(g: *const NanoVdbGrid, px: f32, py: f32, pz: f32
     };
 }
 
-inline fn nvdbBoundsLerpF32(t: f32, a: f32, b: f32) f32 {
-    return math.fmaf(1.0 - t, a, t * b);
+inline fn nvdbBoundsLerp(t: Float, a: Float, b: Float) Float {
+    return (1.0 - t) * a + t * b;
 }
 
 fn nvdbMajorantZWorker(c: *const NvdbMajorantCtx, z_start: usize, z_end: usize) void {
@@ -1307,21 +1318,21 @@ fn nvdbMajorantZWorker(c: *const NvdbMajorantCtx, z_start: usize, z_end: usize) 
 
     for (z_start..z_end) |zu| {
         const z: i32 = @intCast(zu);
-        const wz0 = nvdbBoundsLerpF32(@as(f32, @floatFromInt(z)) / @as(f32, @floatFromInt(rz)), g.wmin[2], g.wmax[2]);
-        const wz1 = nvdbBoundsLerpF32(@as(f32, @floatFromInt(z + 1)) / @as(f32, @floatFromInt(rz)), g.wmin[2], g.wmax[2]);
+        const wz0 = nvdbBoundsLerp(@as(Float, @floatFromInt(z)) / @as(Float, @floatFromInt(rz)), c.lo[2], c.hi[2]);
+        const wz1 = nvdbBoundsLerp(@as(Float, @floatFromInt(z + 1)) / @as(Float, @floatFromInt(rz)), c.lo[2], c.hi[2]);
         for (0..ryu) |yu| {
             const y: i32 = @intCast(yu);
-            const wy0 = nvdbBoundsLerpF32(@as(f32, @floatFromInt(y)) / @as(f32, @floatFromInt(ry)), g.wmin[1], g.wmax[1]);
-            const wy1 = nvdbBoundsLerpF32(@as(f32, @floatFromInt(y + 1)) / @as(f32, @floatFromInt(ry)), g.wmin[1], g.wmax[1]);
+            const wy0 = nvdbBoundsLerp(@as(Float, @floatFromInt(y)) / @as(Float, @floatFromInt(ry)), c.lo[1], c.hi[1]);
+            const wy1 = nvdbBoundsLerp(@as(Float, @floatFromInt(y + 1)) / @as(Float, @floatFromInt(ry)), c.lo[1], c.hi[1]);
             const zy_base = rxu * (yu + ryu * zu);
             for (0..rxu) |xu| {
                 const x: i32 = @intCast(xu);
-                const wx0 = nvdbBoundsLerpF32(@as(f32, @floatFromInt(x)) / @as(f32, @floatFromInt(rx)), g.wmin[0], g.wmax[0]);
-                const wx1 = nvdbBoundsLerpF32(@as(f32, @floatFromInt(x + 1)) / @as(f32, @floatFromInt(rx)), g.wmin[0], g.wmax[0]);
+                const wx0 = nvdbBoundsLerp(@as(Float, @floatFromInt(x)) / @as(Float, @floatFromInt(rx)), c.lo[0], c.hi[0]);
+                const wx1 = nvdbBoundsLerp(@as(Float, @floatFromInt(x + 1)) / @as(Float, @floatFromInt(rx)), c.lo[0], c.hi[0]);
 
-                const bx = [2]f32{ stypes.f32Min(wx0, wx1), stypes.f32Max(wx0, wx1) };
-                const by = [2]f32{ stypes.f32Min(wy0, wy1), stypes.f32Max(wy0, wy1) };
-                const bz = [2]f32{ stypes.f32Min(wz0, wz1), stypes.f32Max(wz0, wz1) };
+                const bx = [2]Float{ wx0, wx1 };
+                const by = [2]Float{ wy0, wy1 };
+                const bz = [2]Float{ wz0, wz1 };
 
                 var imin = [3]f64{ 1e300, 1e300, 1e300 };
                 var imax = [3]f64{ -1e300, -1e300, -1e300 };

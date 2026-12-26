@@ -1602,100 +1602,28 @@ pub const NanoVdbMedium = struct {
         ss.bake();
         const ach = detectAchromatic(&sa, &ss);
 
-        var dmin: [3]f32 = undefined;
-        var dmax: [3]f32 = undefined;
-        density_grid.worldBounds(&dmin, &dmax);
-        const d_bounds = Bounds3{
-            .pmin = Vec3.init(@floatCast(dmin[0]), @floatCast(dmin[1]), @floatCast(dmin[2])),
-            .pmax = Vec3.init(@floatCast(dmax[0]), @floatCast(dmax[1]), @floatCast(dmax[2])),
-        };
-        var u_bounds = d_bounds;
-
-        var expanded = false;
+        var lo = density_grid.wmin;
+        var hi = density_grid.wmax;
         if (temperature_grid) |tg| {
-            var tmin: [3]f32 = undefined;
-            var tmax: [3]f32 = undefined;
-            tg.worldBounds(&tmin, &tmax);
-            const t_bounds = Bounds3{
-                .pmin = Vec3.init(@floatCast(tmin[0]), @floatCast(tmin[1]), @floatCast(tmin[2])),
-                .pmax = Vec3.init(@floatCast(tmax[0]), @floatCast(tmax[1]), @floatCast(tmax[2])),
-            };
-            u_bounds = d_bounds.unionBox(t_bounds);
-            expanded = (u_bounds.pmin.x != d_bounds.pmin.x or u_bounds.pmin.y != d_bounds.pmin.y or
-                u_bounds.pmin.z != d_bounds.pmin.z or u_bounds.pmax.x != d_bounds.pmax.x or
-                u_bounds.pmax.y != d_bounds.pmax.y or u_bounds.pmax.z != d_bounds.pmax.z);
+            for (0..3) |i| {
+                lo[i] = @min(lo[i], tg.wmin[i]);
+                hi[i] = @max(hi[i], tg.wmax[i]);
+            }
         }
-
-        const RES: i32 = 64;
-        const RES_U: usize = 64;
-        const RES_F: Float = 64.0;
+        const u_bounds = Bounds3.init(Vec3.init(lo[0], lo[1], lo[2]), Vec3.init(hi[0], hi[1], hi[2]));
+        const RES = 64;
         var majorant_grid = try MajorantGrid.init(allocator, u_bounds, RES, RES, RES);
         errdefer majorant_grid.deinit(allocator);
 
-        if (!expanded) {
-            if (comptime types.float_as_double) {
-                const n_vox: usize = RES_U * RES_U * RES_U;
-                const tmp32 = try allocator.alloc(f32, n_vox);
-                defer allocator.free(tmp32);
-                @memset(tmp32, 0.0);
-                density_grid.buildMajorant(RES, RES, RES, tmp32);
-                for (0..n_vox) |k| majorant_grid.voxels[k] = @floatCast(tmp32[k]);
-            } else {
-                density_grid.buildMajorant(RES, RES, RES, majorant_grid.voxels);
-            }
+        // Bound the actual DDA cells, including the trilinear footprint
+        // extending into temperature-only cells near the density boundary.
+        if (comptime types.float_as_double) {
+            const maxima = try allocator.alloc(f32, majorant_grid.voxels.len);
+            defer allocator.free(maxima);
+            density_grid.buildMajorantInBounds(RES, RES, RES, lo, hi, maxima);
+            for (majorant_grid.voxels, maxima) |*v, mx| v.* = mx;
         } else {
-            // Build 64^3 majorant over density bounds via nanovdb.buildMajorant, then conservatively
-            // remap onto union bounds so every cell intersecting density_bounds bounds all overlapping cells.
-            const n_vox: usize = RES_U * RES_U * RES_U;
-            const tmp = try allocator.alloc(f32, n_vox);
-            defer allocator.free(tmp);
-            @memset(tmp, 0.0);
-            density_grid.buildMajorant(RES, RES, RES, tmp);
-
-            const d_diag = d_bounds.diagonal();
-            const valid_d = (d_diag.x > 0.0 and d_diag.y > 0.0 and d_diag.z > 0.0);
-            var z: i32 = 0;
-            while (z < RES) : (z += 1) {
-                const wz0 = types.flerp(@as(Float, @floatFromInt(z)) / RES_F, u_bounds.pmin.z, u_bounds.pmax.z);
-                const wz1 = types.flerp(@as(Float, @floatFromInt(z + 1)) / RES_F, u_bounds.pmin.z, u_bounds.pmax.z);
-                var y: i32 = 0;
-                while (y < RES) : (y += 1) {
-                    const wy0 = types.flerp(@as(Float, @floatFromInt(y)) / RES_F, u_bounds.pmin.y, u_bounds.pmax.y);
-                    const wy1 = types.flerp(@as(Float, @floatFromInt(y + 1)) / RES_F, u_bounds.pmin.y, u_bounds.pmax.y);
-                    var x: i32 = 0;
-                    while (x < RES) : (x += 1) {
-                        const wx0 = types.flerp(@as(Float, @floatFromInt(x)) / RES_F, u_bounds.pmin.x, u_bounds.pmax.x);
-                        const wx1 = types.flerp(@as(Float, @floatFromInt(x + 1)) / RES_F, u_bounds.pmin.x, u_bounds.pmax.x);
-                        if (!valid_d or wx1 < d_bounds.pmin.x or wx0 > d_bounds.pmax.x or
-                            wy1 < d_bounds.pmin.y or wy0 > d_bounds.pmax.y or
-                            wz1 < d_bounds.pmin.z or wz0 > d_bounds.pmax.z)
-                        {
-                            continue;
-                        }
-                        const tx0 = floorToI32Clamped((wx0 - d_bounds.pmin.x) / d_diag.x * RES_F, 0, RES - 1);
-                        const tx1 = floorToI32Clamped((wx1 - d_bounds.pmin.x) / d_diag.x * RES_F, 0, RES - 1);
-                        const ty0 = floorToI32Clamped((wy0 - d_bounds.pmin.y) / d_diag.y * RES_F, 0, RES - 1);
-                        const ty1 = floorToI32Clamped((wy1 - d_bounds.pmin.y) / d_diag.y * RES_F, 0, RES - 1);
-                        const tz0 = floorToI32Clamped((wz0 - d_bounds.pmin.z) / d_diag.z * RES_F, 0, RES - 1);
-                        const tz1 = floorToI32Clamped((wz1 - d_bounds.pmin.z) / d_diag.z * RES_F, 0, RES - 1);
-                        var mx: Float = 0.0;
-                        var tz = tz0;
-                        while (tz <= tz1) : (tz += 1) {
-                            var ty = ty0;
-                            while (ty <= ty1) : (ty += 1) {
-                                var tx = tx0;
-                                while (tx <= tx1) : (tx += 1) {
-                                    const tidx = @as(usize, @intCast(tx)) +
-                                        RES_U * (@as(usize, @intCast(ty)) + RES_U * @as(usize, @intCast(tz)));
-                                    const v: Float = @floatCast(tmp[tidx]);
-                                    if (v > mx) mx = v;
-                                }
-                            }
-                        }
-                        majorant_grid.set(x, y, z, mx);
-                    }
-                }
-            }
+            density_grid.buildMajorantInBounds(RES, RES, RES, lo, hi, majorant_grid.voxels);
         }
 
         var tracking = NanoVdbTracking{};

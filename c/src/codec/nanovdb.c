@@ -42,8 +42,8 @@ struct CNanoVdbGrid {
     f32           max_val;
     f32           inv_mat_f[9]; // row-major 3x3 world -> index
     f32           vec_f[3];     // world -> index translation
-    f32           wmin[3];
-    f32           wmax[3];
+    Float         wmin[3];
+    Float         wmax[3];
     i32           imin[3];
     i32           imax[3];
     u64           active_voxel_count;
@@ -659,8 +659,8 @@ static CNanoVdbGrid *nvdb_init_from_buffer(u8 *data, usize data_size) {
 
     // World bounds (GridData::mWorldBBox at +560: 6 doubles)
     for (i32 c = 0; c < 3; ++c) {
-        g->wmin[c] = (f32)rd_f64(data + 560 + (usize)c * 8u);
-        g->wmax[c] = (f32)rd_f64(data + 584 + (usize)c * 8u);
+        g->wmin[c] = (Float)rd_f64(data + 560 + (usize)c * 8u);
+        g->wmax[c] = (Float)rd_f64(data + 584 + (usize)c * 8u);
     }
     // Index bounds (RootData::mBBox at root_off + 0: 6 i32)
     for (i32 c = 0; c < 3; ++c) {
@@ -847,14 +847,21 @@ void c_nanovdb_free(CNanoVdbGrid *g) {
 // Public Bounds, Transform, Lookup & Trilinear Sampling APIs
 // ============================================================================
 
+void c_nanovdb_render_bounds(const CNanoVdbGrid *g, Float lo[3], Float hi[3]) {
+    for (int i = 0; i < 3; ++i) {
+        lo[i] = g->wmin[i];
+        hi[i] = g->wmax[i];
+    }
+}
+
 void c_nanovdb_world_bounds(const CNanoVdbGrid *g, f32 bmin[3], f32 bmax[3]) {
     if (!g) {
         if (bmin) { bmin[0] = bmin[1] = bmin[2] = 0.0f; }
         if (bmax) { bmax[0] = bmax[1] = bmax[2] = 0.0f; }
         return;
     }
-    if (bmin) { bmin[0] = g->wmin[0]; bmin[1] = g->wmin[1]; bmin[2] = g->wmin[2]; }
-    if (bmax) { bmax[0] = g->wmax[0]; bmax[1] = g->wmax[1]; bmax[2] = g->wmax[2]; }
+    if (bmin) { bmin[0] = (f32)g->wmin[0]; bmin[1] = (f32)g->wmin[1]; bmin[2] = (f32)g->wmin[2]; }
+    if (bmax) { bmax[0] = (f32)g->wmax[0]; bmax[1] = (f32)g->wmax[1]; bmax[2] = (f32)g->wmax[2]; }
 }
 
 void c_nanovdb_index_bounds(const CNanoVdbGrid *g, i32 imin[3], i32 imax[3]) {
@@ -1090,6 +1097,7 @@ typedef struct {
     const CNanoVdbGrid *g;
     i32                 rx, ry, rz;
     f32                *out_max;
+    const Float        *lo, *hi;
 } NvdbMajorantCtx;
 
 PBRT_INLINE i32 safe_floor_to_i32(f32 x) {
@@ -1109,7 +1117,7 @@ PBRT_INLINE i32 safe_trunc_f64_to_i32(f64 v) {
 /* Match NanoVDB Map::applyInverseMapF(Vec3R): double subtraction & z-product
  * narrowed to float for fmaf(), returned as double. */
 PBRT_INLINE void nvdb_world_to_index_vec3r(const CNanoVdbGrid *g,
-                                           f32 px, f32 py, f32 pz,
+                                           Float px, Float py, Float pz,
                                            f64 out[3]) {
     f64 dx = (f64)px - (f64)g->vec_f[0];
     f64 dy = (f64)py - (f64)g->vec_f[1];
@@ -1120,8 +1128,8 @@ PBRT_INLINE void nvdb_world_to_index_vec3r(const CNanoVdbGrid *g,
     out[2] = (f64)c_fmaf((f32)dx, m[6], c_fmaf((f32)dy, m[7], (f32)(dz * (f64)m[8])));
 }
 
-PBRT_INLINE f32 nvdb_bounds_lerp_f32(f32 t, f32 a, f32 b) {
-    return c_fmaf(1.0f - t, a, t * b);
+PBRT_INLINE Float nvdb_bounds_lerp(Float t, Float a, Float b) {
+    return (1 - t) * a + t * b;
 }
 
 static void nvdb_majorant_z_worker(i64 z_start, i64 z_end, i32 tid, void *raw) {
@@ -1134,25 +1142,21 @@ static void nvdb_majorant_z_worker(i64 z_start, i64 z_end, i32 tid, void *raw) {
     nvdb_acc_init(&acc, g);
 
     for (i32 z = (i32)z_start; z < (i32)z_end; ++z) {
-        f32 wz0 = nvdb_bounds_lerp_f32((f32)z / (f32)rz, g->wmin[2], g->wmax[2]);
-        f32 wz1 = nvdb_bounds_lerp_f32((f32)(z + 1) / (f32)rz, g->wmin[2], g->wmax[2]);
+        Float wz0 = nvdb_bounds_lerp((Float)z / (Float)rz, c->lo[2], c->hi[2]);
+        Float wz1 = nvdb_bounds_lerp((Float)(z + 1) / (Float)rz, c->lo[2], c->hi[2]);
         for (i32 y = 0; y < ry; ++y) {
-            f32 wy0 = nvdb_bounds_lerp_f32((f32)y / (f32)ry, g->wmin[1], g->wmax[1]);
-            f32 wy1 = nvdb_bounds_lerp_f32((f32)(y + 1) / (f32)ry, g->wmin[1], g->wmax[1]);
+            Float wy0 = nvdb_bounds_lerp((Float)y / (Float)ry, c->lo[1], c->hi[1]);
+            Float wy1 = nvdb_bounds_lerp((Float)(y + 1) / (Float)ry, c->lo[1], c->hi[1]);
             usize zy_base = (usize)rx * ((usize)y + (usize)ry * (usize)z);
             for (i32 x = 0; x < rx; ++x) {
-                f32 wx0 = nvdb_bounds_lerp_f32((f32)x / (f32)rx, g->wmin[0], g->wmax[0]);
-                f32 wx1 = nvdb_bounds_lerp_f32((f32)(x + 1) / (f32)rx, g->wmin[0], g->wmax[0]);
-
-                f32 bmin_x = f32_min(wx0, wx1), bmax_x = f32_max(wx0, wx1);
-                f32 bmin_y = f32_min(wy0, wy1), bmax_y = f32_max(wy0, wy1);
-                f32 bmin_z = f32_min(wz0, wz1), bmax_z = f32_max(wz0, wz1);
+                Float wx0 = nvdb_bounds_lerp((Float)x / (Float)rx, c->lo[0], c->hi[0]);
+                Float wx1 = nvdb_bounds_lerp((Float)(x + 1) / (Float)rx, c->lo[0], c->hi[0]);
 
                 f64 imin[3] = { 1e300,  1e300,  1e300};
                 f64 imax[3] = {-1e300, -1e300, -1e300};
-                f32 bx[2] = {bmin_x, bmax_x};
-                f32 by[2] = {bmin_y, bmax_y};
-                f32 bz[2] = {bmin_z, bmax_z};
+                Float bx[2] = {wx0, wx1};
+                Float by[2] = {wy0, wy1};
+                Float bz[2] = {wz0, wz1};
                 for (int corner = 0; corner < 8; ++corner) {
                     f64 ic[3];
                     nvdb_world_to_index_vec3r(g, bx[corner & 1], by[(corner >> 1) & 1],
@@ -1183,9 +1187,14 @@ static void nvdb_majorant_z_worker(i64 z_start, i64 z_end, i32 tid, void *raw) {
 }
 
 void c_nanovdb_build_majorant(const CNanoVdbGrid *g, i32 rx, i32 ry, i32 rz, f32 *out_max) {
+    if (g) c_nanovdb_build_majorant_in_bounds(g, rx, ry, rz, g->wmin, g->wmax, out_max);
+}
+
+void c_nanovdb_build_majorant_in_bounds(const CNanoVdbGrid *g, i32 rx, i32 ry, i32 rz,
+                                        const Float lo[3], const Float hi[3], f32 *out_max) {
     if (!g || !out_max || rx <= 0 || ry <= 0 || rz <= 0)
         return;
-    NvdbMajorantCtx ctx = {g, rx, ry, rz, out_max};
+    NvdbMajorantCtx ctx = {g, rx, ry, rz, out_max, lo, hi};
     if (rz > 1 && sys_parallel_nthreads() > 1)
         sys_parallel_for(0, rz, 1, nvdb_majorant_z_worker, &ctx);
     else

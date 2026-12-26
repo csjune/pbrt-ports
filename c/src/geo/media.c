@@ -918,79 +918,33 @@ bool pbrt_medium_init_nanovdb(PbrtMedium *m, Transform render_from_medium,
     m->owns_nvdb_temperature = owns_temperature;
     m->is_emissive = (temperature_grid != nullptr) && (le_scale > PBRT_F(0.0));
 
-    f32 dmin[3], dmax[3];
-    c_nanovdb_world_bounds(density_grid, dmin, dmax);
-    Bounds3f d_bounds = { { (Float)dmin[0], (Float)dmin[1], (Float)dmin[2] },
-                          { (Float)dmax[0], (Float)dmax[1], (Float)dmax[2] } };
-    Bounds3f u_bounds = d_bounds;
-
-    bool expanded = false;
+    Float lo[3], hi[3];
+    c_nanovdb_render_bounds(density_grid, lo, hi);
     if (temperature_grid) {
-        f32 tmin[3], tmax[3];
-        c_nanovdb_world_bounds(temperature_grid, tmin, tmax);
-        Bounds3f t_bounds = { { (Float)tmin[0], (Float)tmin[1], (Float)tmin[2] },
-                              { (Float)tmax[0], (Float)tmax[1], (Float)tmax[2] } };
-        u_bounds = bounds3f_union(d_bounds, t_bounds);
-        expanded = (u_bounds.pmin.x != d_bounds.pmin.x || u_bounds.pmin.y != d_bounds.pmin.y ||
-                    u_bounds.pmin.z != d_bounds.pmin.z || u_bounds.pmax.x != d_bounds.pmax.x ||
-                    u_bounds.pmax.y != d_bounds.pmax.y || u_bounds.pmax.z != d_bounds.pmax.z);
+        Float tmin[3], tmax[3];
+        c_nanovdb_render_bounds(temperature_grid, tmin, tmax);
+        for (int i = 0; i < 3; ++i) {
+            if (tmin[i] < lo[i]) lo[i] = tmin[i];
+            if (tmax[i] > hi[i]) hi[i] = tmax[i];
+        }
     }
-
+    Bounds3f u_bounds = {vec3(lo[0], lo[1], lo[2]), vec3(hi[0], hi[1], hi[2])};
     m->bounds = u_bounds;
     constexpr i32 RES = 64;
     pbrt_majorant_grid_init(&m->majorant_grid, u_bounds, RES, RES, RES);
-
-    if (!expanded) {
+    // Query voxel footprints on the DDA lattice itself. Remapping maxima
+    // from a density-only lattice can miss the filter halo at the edge.
 #ifdef PBRT_FLOAT_AS_DOUBLE
-        usize n_vox = (usize)RES * (usize)RES * (usize)RES;
-        f32 *tmp32 = (f32 *)sys_alloc_zero(n_vox * sizeof(f32));
-        c_nanovdb_build_majorant(density_grid, RES, RES, RES, tmp32);
-        for (usize i = 0; i < n_vox; ++i) m->majorant_grid.voxels[i] = (Float)tmp32[i];
-        sys_free(tmp32);
+    usize n_vox = (usize)RES * RES * RES;
+    f32 *maxima = (f32 *)sys_alloc_zero(n_vox * sizeof(f32));
 #else
-        c_nanovdb_build_majorant(density_grid, RES, RES, RES, m->majorant_grid.voxels);
+    f32 *maxima = m->majorant_grid.voxels;
 #endif
-    } else {
-        /* Build 64^3 majorant over density bounds via c_nanovdb_build_majorant, then conservatively
-         * remap onto union bounds so every cell intersecting density_bounds bounds all overlapping cells. */
-        usize n_vox = (usize)RES * (usize)RES * (usize)RES;
-        f32 *tmp = (f32 *)sys_alloc_zero(n_vox * sizeof(f32));
-        c_nanovdb_build_majorant(density_grid, RES, RES, RES, tmp);
-        Vec3f d_diag = bounds3f_diagonal(d_bounds);
-        bool valid_d = (d_diag.x > PBRT_F(0.0) && d_diag.y > PBRT_F(0.0) && d_diag.z > PBRT_F(0.0));
-        for (i32 z = 0; z < RES; ++z) {
-            Float wz0 = cf_lerp((Float)z / (Float)RES, u_bounds.pmin.z, u_bounds.pmax.z);
-            Float wz1 = cf_lerp((Float)(z + 1) / (Float)RES, u_bounds.pmin.z, u_bounds.pmax.z);
-            for (i32 y = 0; y < RES; ++y) {
-                Float wy0 = cf_lerp((Float)y / (Float)RES, u_bounds.pmin.y, u_bounds.pmax.y);
-                Float wy1 = cf_lerp((Float)(y + 1) / (Float)RES, u_bounds.pmin.y, u_bounds.pmax.y);
-                for (i32 x = 0; x < RES; ++x) {
-                    Float wx0 = cf_lerp((Float)x / (Float)RES, u_bounds.pmin.x, u_bounds.pmax.x);
-                    Float wx1 = cf_lerp((Float)(x + 1) / (Float)RES, u_bounds.pmin.x, u_bounds.pmax.x);
-                    if (!valid_d || wx1 < d_bounds.pmin.x || wx0 > d_bounds.pmax.x ||
-                        wy1 < d_bounds.pmin.y || wy0 > d_bounds.pmax.y ||
-                        wz1 < d_bounds.pmin.z || wz0 > d_bounds.pmax.z) {
-                        continue;
-                    }
-                    i32 tx0 = i32_clamp((i32)cf_floor((wx0 - d_bounds.pmin.x) / d_diag.x * (Float)RES), 0, RES - 1);
-                    i32 tx1 = i32_clamp((i32)cf_floor((wx1 - d_bounds.pmin.x) / d_diag.x * (Float)RES), 0, RES - 1);
-                    i32 ty0 = i32_clamp((i32)cf_floor((wy0 - d_bounds.pmin.y) / d_diag.y * (Float)RES), 0, RES - 1);
-                    i32 ty1 = i32_clamp((i32)cf_floor((wy1 - d_bounds.pmin.y) / d_diag.y * (Float)RES), 0, RES - 1);
-                    i32 tz0 = i32_clamp((i32)cf_floor((wz0 - d_bounds.pmin.z) / d_diag.z * (Float)RES), 0, RES - 1);
-                    i32 tz1 = i32_clamp((i32)cf_floor((wz1 - d_bounds.pmin.z) / d_diag.z * (Float)RES), 0, RES - 1);
-                    Float mx = PBRT_F(0.0);
-                    for (i32 tz = tz0; tz <= tz1; ++tz)
-                        for (i32 ty = ty0; ty <= ty1; ++ty)
-                            for (i32 tx = tx0; tx <= tx1; ++tx) {
-                                Float v = tmp[(usize)tx + (usize)RES * ((usize)ty + (usize)RES * (usize)tz)];
-                                if (v > mx) mx = v;
-                            }
-                    pbrt_majorant_grid_set(&m->majorant_grid, x, y, z, mx);
-                }
-            }
-        }
-        sys_free(tmp);
-    }
+    c_nanovdb_build_majorant_in_bounds(density_grid, RES, RES, RES, lo, hi, maxima);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    for (usize i = 0; i < n_vox; ++i) m->majorant_grid.voxels[i] = maxima[i];
+    sys_free(maxima);
+#endif
     Vec3f diag = bounds3f_diagonal(u_bounds);
     if (m->is_achromatic && m->majorant_grid.voxels &&
         diag.x > 0 && diag.y > 0 && diag.z > 0 &&

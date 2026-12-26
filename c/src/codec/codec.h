@@ -195,4 +195,8 @@ f32           c_nanovdb_get_voxel(const CNanoVdbGrid *g, i32 ix, i32 iy, i32 iz)
 f32           c_nanovdb_max_value(const CNanoVdbGrid *g);
 
 // Build a res[3] MajorantGrid (max density per macro-cell over world bounds)
+// Build directly on the traversal domain (which may include temperature).
+void          c_nanovdb_render_bounds(const CNanoVdbGrid *g, Float lo[3], Float hi[3]);
+void          c_nanovdb_build_majorant_in_bounds(const CNanoVdbGrid *g, i32 rx, i32 ry, i32 rz,
+                                                 const Float lo[3], const Float hi[3], f32 *out_max);
 void          c_nanovdb_build_majorant(const CNanoVdbGrid *g, i32 rx, i32 ry, i32 rz, f32 *out_max);

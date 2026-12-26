@@ -129,7 +129,7 @@ pub inline fn sampleUniformDiskConcentric(u: Vec2) Vec2 {
         theta = types.pi_over_4 * (uo.y / uo.x);
     } else {
         r = uo.y;
-        theta = m.cfFma(-types.pi_over_4, uo.x / uo.y, types.pi_over_2);
+        theta = types.pi_over_2 - types.pi_over_4 * (uo.x / uo.y);
     }
     return azimuthDirection(theta).scale(r);
 }
@@ -148,7 +148,7 @@ pub inline fn uniformHemispherePdf() Float {
 
 pub inline fn sampleCosineHemisphere(u: Vec2) Vec3 {
     const d = sampleUniformDiskConcentric(u);
-    const z = m.cfSafeSqrt(m.cfFma(-d.y, d.y, m.cfFma(-d.x, d.x, 1.0)));
+    const z = m.cfSafeSqrt((1.0 - d.x * d.x) - d.y * d.y);
     return .{ .x = d.x, .y = d.y, .z = z };
 }
 

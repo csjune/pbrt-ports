@@ -518,7 +518,7 @@ static void test_media_interface_infinite_dispersive(void) {
     /* A single short chain ensemble can miss or overrepresent the BK7
      * caustic. Compare the mean over the same fixed seeds in both estimators;
      * keep the per-run sample budget and check every film independently. */
-    constexpr i32 n_seeds = 8;
+    constexpr i32 n_seeds = 32;
     f64 bdpt_sum = 0, mlt_sum = 0;
     scene.integrator.bootstrap_samples   = 20000;
     scene.integrator.chains              = 128;

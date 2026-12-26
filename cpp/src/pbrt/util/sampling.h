@@ -453,7 +453,7 @@ PBRT_CPU_GPU inline Point2f SampleUniformDiskConcentric(Point2f u) {
         theta = PiOver4 * (uOffset.y / uOffset.x);
     } else {
         r = uOffset.y;
-        theta = FMA(-PiOver4, uOffset.x / uOffset.y, PiOver2);
+        theta = PiOver2 - PiOver4 * (uOffset.x / uOffset.y);
     }
     return r * Point2f(std::cos(theta), std::sin(theta));
 }
@@ -526,8 +526,8 @@ PBRT_CPU_GPU inline Point2f InvertUniformSphereSample(Vector3f w) {
 
 PBRT_CPU_GPU inline Vector3f SampleCosineHemisphere(Point2f u) {
     Point2f d = SampleUniformDiskConcentric(u);
-    // At the rim, contracting neither (or just one) square can flip PDF == 0.
-    Float z = SafeSqrt(FMA(-d.y, d.y, FMA(-d.x, d.x, Float(1))));
+    // Round both squares separately; contraction can flip PDF == 0 at the rim.
+    Float z = SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y);
     return Vector3f(d.x, d.y, z);
 }
 

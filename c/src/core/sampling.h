@@ -123,7 +123,7 @@ PBRT_INLINE Vec2f pbrt_sample_uniform_disk_concentric(Vec2f u) {
         theta = PBRT_PI_OVER_4 * (uo.y / uo.x);
     } else {
         r = uo.y;
-        theta = cf_fma(-PBRT_PI_OVER_4, uo.x / uo.y, PBRT_PI_OVER_2);
+        theta = PBRT_PI_OVER_2 - PBRT_PI_OVER_4 * (uo.x / uo.y);
     }
     return v2_scale(pbrt_azimuth_direction(theta), r);
 }
@@ -141,7 +141,7 @@ PBRT_INLINE Float pbrt_uniform_hemisphere_pdf(void) { return PBRT_INV_2PI; }
 
 PBRT_INLINE Vec3f pbrt_sample_cosine_hemisphere(Vec2f u) {
     Vec2f d = pbrt_sample_uniform_disk_concentric(u);
-    Float z = cf_safe_sqrt(cf_fma(-d.y, d.y, cf_fma(-d.x, d.x, PBRT_F(1.0))));
+    Float z = cf_safe_sqrt((PBRT_F(1.0) - d.x * d.x) - d.y * d.y);
     return (Vec3f){ d.x, d.y, z };
 }
 

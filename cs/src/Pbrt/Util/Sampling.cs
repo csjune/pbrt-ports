@@ -378,7 +378,7 @@ public static partial class Util
         else
         {
             r = uOffset.y;
-            theta = FMA(-PiOver4, uOffset.x / uOffset.y, PiOver2);
+            theta = PiOver2 - PiOver4 * (uOffset.x / uOffset.y);
         }
         (Float sinTheta, Float cosTheta) = SinCos(theta);
         return r * new Point2f(cosTheta, sinTheta);
@@ -461,7 +461,7 @@ public static partial class Util
     {
         Point2f d = SampleUniformDiskConcentric(u);
         // Keep the CPU reference rounding even when z is almost zero.
-        Float z = SafeSqrt(FMA(-d.y, d.y, FMA(-d.x, d.x, 1)));
+        Float z = SafeSqrt((1 - d.x * d.x) - d.y * d.y);
         return new Vector3f(d.x, d.y, z);
     }
 

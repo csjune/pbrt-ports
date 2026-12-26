@@ -91,16 +91,18 @@ SampledWavelengths pbrt_swl_sample_visible(Float u) {
     for (i32 i = 0; i < PBRT_N_SPECTRUM; ++i) {
         Float up = u + (Float)i / PBRT_N_SPECTRUM;
         if (up > PBRT_F(1.0)) up -= PBRT_F(1.0);
-        Float t = cf_fma(-PBRT_F(1.82750197), up, PBRT_F(0.85691062));
-        Float lambda = cf_fma(-PBRT_F(138.888889), visible_atanh(t), PBRT_F(538.0));
+        /* The CPU inverse and PDF use binary32 constants in both modes.
+         * Contracting either product can change the rounded wavelength. */
+        Float t = 0.85691062f - 1.82750197f * up;
+        Float lambda = 538 - 138.888889f * visible_atanh(t);
         swl.lambda[i] = lambda;
         /* The PDF and support test use the rounded wavelength, including
          * the up == 1 lane of PowerLightSampler's fixed packet. */
         if (lambda < PBRT_LAMBDA_MIN || lambda > PBRT_LAMBDA_MAX) {
             swl.pdf[i] = PBRT_F(0.0);
         } else {
-            Float ch = visible_cosh(PBRT_F(0.0072) * (lambda - PBRT_F(538.0)));
-            swl.pdf[i] = PBRT_F(0.0039398042) / (ch * ch);
+            Float ch = visible_cosh(0.0072f * (lambda - 538));
+            swl.pdf[i] = 0.0039398042f / (ch * ch);
         }
     }
     return swl;

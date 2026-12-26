@@ -4266,8 +4266,15 @@ part_a:
   store float 1.0, ptr %la0_f3, align 4
   store float 3.0, ptr %la1_f3, align 4
   call void @pbrt_light_sampler_init(ptr %ls_a, i32 1, ptr %la, i32 2, ptr null)
-  call void @check_remap(ptr %ls_a, float 0.125, float 0.5, float 0.25)
-  call void @check_remap(ptr %ls_a, float 0.25, float 0.0, float 0.75)
+  ; For two white RGB point lights with scales 1:3 the CPU's FP32
+  ; power packet includes 830 nm. PMF(0) rounds one ulp ABOVE .25.
+  ; Test both sides of the measured boundary, not an idealized ratio.
+  %edge = call float @pbrt_light_sampler_pmf(ptr %ls_a, %struct.Vec3f %origin, %struct.Vec3f zeroinitializer, i32 0)
+  %edge_ok = fcmp oeq float %edge, 0x3FD0000020000000
+  call void @c_check(i1 %edge_ok)
+  call void @check_remap(ptr %ls_a, float 0.125, float 0x3FDFFFFFC0000000, float %edge)
+  call void @check_remap(ptr %ls_a, float 0.25, float 0x3FEFFFFFC0000000, float %edge)
+  call void @check_remap(ptr %ls_a, float %edge, float 0.0, float 0.75)
   ; v4 AliasTable: u=.375 takes the alias in bin 0. The same outcome
   ; can also be drawn directly from bin 1, with a different local fraction.
   call void @check_remap(ptr %ls_a, float 0.375, float 0.5, float 0.75)

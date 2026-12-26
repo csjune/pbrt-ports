@@ -142,10 +142,10 @@ public static partial class Util
         return 0.0039398042f / Sqr(FMath.Cosh(0.0072f * (lambda - 538)));
     }
 
-    // Match the fused reference expressions. At u == 1 the final rounding
-    // determines whether PowerLightSampler's third wavelength has support.
+    // The uncontracted CPU inverse includes 830 nm for the third FP32
+    // PowerLightSampler lane. Keep the float literals in both modes.
     public static Float SampleVisibleWavelengths(Float u) =>
-        FMA(-138.888889f, FMath.Atanh(FMA(-1.82750197f, u, 0.85691062f)), 538);
+        538 - 138.888889f * FMath.Atanh(0.85691062f - 1.82750197f * u);
 
     public static Array3<Float> SampleUniformTriangle(Point2f u)
     {

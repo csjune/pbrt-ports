@@ -1070,7 +1070,9 @@ exp:
 ; correction 2a*a/(1-a) separately so 1+a cannot round away a small x.
 define dso_local float @pbrt_sample_visible_wavelength(float %u) nounwind memory(none) {
 entry:
-  %x = call float @llvm.fma.f32(float 0xBFFD3D72C0000000, float %u, float 0x3FEB6BCFE0000000)
+  ; Round both products separately. The FP32 endpoint then has a positive PDF.
+  %scaled = fmul float 0x3FFD3D72C0000000, %u
+  %x = fsub float 0x3FEB6BCFE0000000, %scaled
   %a = call float @llvm.fabs.f32(float %x)
   %twice = fadd float %a, %a
   %den = fsub float 1.0, %a
@@ -1083,7 +1085,8 @@ entry:
   %l = call float @visible_log1p(float %arg)
   %half = fmul float %l, 0.5
   %ath = call float @llvm.copysign.f32(float %half, float %x)
-  %lambda = call float @llvm.fma.f32(float 0xC0615C71C0000000, float %ath, float 538.0)
+  %offset = fmul float 0x40615C71C0000000, %ath
+  %lambda = fsub float 538.0, %offset
   ret float %lambda
 }
 

@@ -243,11 +243,9 @@ PBRT_CPU_GPU inline Float VisibleWavelengthsPDF(Float lambda) {
 }
 
 PBRT_CPU_GPU inline Float SampleVisibleWavelengths(Float u) {
-    // Preserve the exact (> Lambda_max at u = 1) and FMA-contracted upstream v4
-    // evaluation even under -ffp-contract=off (Clang Release LTO / PGO).
-    return FMA(Float(-138.888889f),
-               std::atanh(FMA(Float(-1.82750197f), u, Float(0.85691062f))),
-               Float(538));
+    // Separate both products as in the CPU reference. At u == 1 the
+    // FP32 result is exactly 830 nm and has nonzero density.
+    return 538 - 138.888889f * std::atanh(0.85691062f - 1.82750197f * u);
 }
 
 PBRT_CPU_GPU inline pstd::array<Float, 3> SampleUniformTriangle(Point2f u) {

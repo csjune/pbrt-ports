@@ -916,12 +916,6 @@ def patch_test_math_ll(text: str) -> str:
     )
     s = must_replace(
         s,
-        "  %pos_p = fcmp ogt double %pdf, 0.0\n  %nonneg_p = fcmp oge double %pdf, 0.0\n  %support = select i1 %tag, i1 %nonneg_p, i1 %pos_p",
-        "  %pos_p = fcmp oge double %pdf, 0.0\n  %nonneg_p = fcmp oge double %pdf, 0.0\n  %support = select i1 %tag, i1 %nonneg_p, i1 %pos_p",
-        "test_math.ll visible lane pdf",
-    )
-    s = must_replace(
-        s,
         """  call void @check_hg(double 0x3FEFAE1480000000, double 1.0, double 0x3FB99999A0000000,
                       double 0x3FD727DFE0000000, double 0x3FDECADDC0000000, double 0x3FE98D5560000000, double 0x3F2A56B480000000)
   call void @check_hg(double 0xBFEFAE1480000000, double 0.0, double 0x3FB99999A0000000,
@@ -1381,6 +1375,20 @@ entry_unused:""",
   %hu_rd_ = fpext float %hu_rf_ to double
   %hok = call i1 @__c_near(double %hu, double %hu_rd_, double 1.0e-6)""",
         "test_core.ll sampler hu32",
+    )
+    # The CPU double packet excludes 830.000039 nm. Its white point
+    # lights have PMF(0) exactly .25, so u == .25 takes the alias.
+    s = must_replace(
+        s,
+        """  %edge_ok = fcmp oeq double %edge, 0x3FD0000020000000
+  call void @c_check(i1 %edge_ok)
+  call void @check_remap(ptr %ls_a, double 0.125, double 0x3FDFFFFFC0000000, double %edge)
+  call void @check_remap(ptr %ls_a, double 0.25, double 0x3FEFFFFFC0000000, double %edge)""",
+        """  %edge_ok = fcmp oeq double %edge, 0.25
+  call void @c_check(i1 %edge_ok)
+  call void @check_remap(ptr %ls_a, double 0.125, double 0.5, double %edge)
+  call void @check_remap(ptr %ls_a, double 0x3FCFFFFFFFFFFFFF, double 0x3FEFFFFFFFFFFFFF, double %edge)""",
+        "test_core.ll CPU power alias boundary",
     )
     s = must_replace(
         s,
@@ -2335,11 +2343,11 @@ rng_done:
   %ok_cie = fcmp olt double %cie_abs, 1.0e-15
 
   %pdf550 = call double @pbrt_visible_wavelength_pdf(double 550.0)
-  %pdf550_d = fsub double %pdf550, 0.003910539467866707
+  %pdf550_d = fsub double %pdf550, 0.0039105394245780977
   %pdf550_a = call double @llvm.fabs.f64(double %pdf550_d)
   %ok_pdf1 = fcmp olt double %pdf550_a, 1.0e-14
   %pdf820 = call double @pbrt_visible_wavelength_pdf(double 820.0)
-  %pdf820_d = fsub double %pdf820, 0.00026248761480968005
+  %pdf820_d = fsub double %pdf820, 0.00026248762952631199
   %pdf820_a = call double @llvm.fabs.f64(double %pdf820_d)
   %ok_pdf2 = fcmp olt double %pdf820_a, 1.0e-14
 
@@ -2897,17 +2905,13 @@ def patch_spectrum_ll(text: str) -> str:
         raise RuntimeError("gen_fp64: could not locate @g_spec_CIE_XYZ in spectrum.ll")
     joined = joined[: cie_m.start()] + _build_v4_cie_xyz_ir() + joined[cie_m.end() :]
 
-    # 1b. Upgrade Planck / Wien / SampleVisibleWavelengths / VisibleWavelengthsPDF constants
+    # 1b. Upgrade Planck / Wien. CPU visible sampling and PDF explicitly
+    # use float literals even for a double-precision Float.
     for old_hex, new_hex in (
         ("0x41B1DE7840000000", "0x41B1DE784A000000"),  # c = 299792458.0
         ("0x390B860BC0000000", "0x390B860BB596A559"),  # h = 6.62606957e-34
         ("0x3B30B0E6A0000000", "0x3B30B0E6ACCDCC7E"),  # kb = 1.3806488e-23
         ("0x3F67BD1180000000", "0x3F67BD118CD3093D"),  # Wien = 2.8977721e-3
-        ("0xBFFD3D72C0000000", "0xBFFD3D72B4A868BF"),  # -1.82750197
-        ("0x3FEB6BCFE0000000", "0x3FEB6BCFD20FD7B9"),  # 0.85691062
-        ("0xC0615C71C0000000", "0xC0615C71C75818C6"),  # -138.888889
-        ("0x3F7D7DBF40000000", "0x3F7D7DBF487FCB92"),  # 0.0072
-        ("0x3F70232F20000000", "0x3F70232F2310F8B7"),  # 0.0039398042
     ):
         joined = joined.replace(old_hex, new_hex)
 

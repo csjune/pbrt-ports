@@ -184,14 +184,16 @@ pub fn sampleVisibleWavelengths(u: Float) SampledWavelengths {
     inline for (0..n_spectrum) |i| {
         var up = u + @as(Float, @floatFromInt(i)) / @as(Float, n_spectrum);
         if (up > 1.0) up -= 1.0;
-        const t = m.cfFma(-1.82750197, up, 0.85691062);
-        const lambda = m.cfFma(-138.888889, visibleAtanh(t), 538.0);
+        // The CPU inverse and PDF use binary32 constants in both modes.
+        // Keep both products separate: the FP32 u == 1 lane is in range.
+        const t = @as(f32, 0.85691062) - @as(f32, 1.82750197) * up;
+        const lambda = 538.0 - @as(f32, 138.888889) * visibleAtanh(t);
         swl.lambda[i] = lambda;
         if (lambda < lambda_min or lambda > lambda_max) {
             swl.pdf[i] = 0.0;
         } else {
-            const ch = visibleCosh(0.0072 * (lambda - 538.0));
-            swl.pdf[i] = 0.0039398042 / (ch * ch);
+            const ch = visibleCosh(@as(f32, 0.0072) * (lambda - 538.0));
+            swl.pdf[i] = @as(f32, 0.0039398042) / (ch * ch);
         }
     }
     return swl;

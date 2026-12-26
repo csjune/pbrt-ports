@@ -1884,13 +1884,14 @@ PBRT_INLINE i32 nvdb_delta_impl(const PbrtNvdbTracking *tr, const PbrtTrackingRa
                     Float iy = cf_fma(t_next, dda.direction[1], dda.origin[1]);
                     Float iz = cf_fma(t_next, dda.direction[2], dda.origin[2]);
                     Float d  = c_nanovdb_sample_index_acc_fast(acc_d, ix, iy, iz);
+                    /* VolPath draws the mode even when only a null event is possible. */
+                    Float u_ev   = pbrt_rng_float(rng);
                     if (d <= PBRT_F(0.0)) {
                         /* Pure null-scatter in empty sub-region: sigma_n == sigma_maj -> rl unchanged */
                         t_cur = t_next;
                         continue;
                     }
 
-                    Float u_ev   = pbrt_rng_float(rng);
                     Float d_norm = d * inv_maj_d;
                     Float p_abs  = p_abs_fac * d_norm;
                     Float p_sca  = p_sca_fac * d_norm;

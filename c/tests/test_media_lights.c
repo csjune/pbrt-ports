@@ -2374,8 +2374,7 @@ static bool nvdb_delta_ref_cb(Vec3f p, PbrtMediumProps mp,
     if (!(sm > PBRT_F(0.0))) return true;
     Float p_abs = mp.sigma_a[0] / sm;
     Float p_sct = mp.sigma_s[0] / sm;
-    if (!(p_abs > PBRT_F(0.0) || p_sct > PBRT_F(0.0)))
-        return true;
+    /* VolPath samples even the degenerate distribution {0, 0, 1}. */
     Float u_mode = pbrt_rng_float(ctx->rng);
     if (u_mode < p_abs) {
         ctx->absorbed = true;

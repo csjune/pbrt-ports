@@ -3019,13 +3019,14 @@ inline fn nvdbDeltaImpl(
                     const iy = m.cfFma(t_next, dda.direction[1], dda.origin[1]);
                     const iz = m.cfFma(t_next, dda.direction[2], dda.origin[2]);
                     const d_val: Float = @floatCast(acc_d.sampleIndexFast(@floatCast(ix), @floatCast(iy), @floatCast(iz)));
+                    // VolPath draws the mode even when only a null event is possible.
+                    const u_ev = rng.nextFloat();
                     if (d_val <= 0.0) {
                         // Pure null-scatter in empty sub-region: sigma_n == sigma_maj -> rl unchanged
                         t_cur = t_next;
                         continue;
                     }
 
-                    const u_ev = rng.nextFloat();
                     const d_norm = d_val * inv_maj_d;
                     const p_abs = p_abs_fac * d_norm;
                     const p_sca = p_sca_fac * d_norm;

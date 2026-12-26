@@ -2019,7 +2019,8 @@ pub const Sampler = struct {
 
     fn zsobolGetSampleIndex(s: *Sampler) u64 {
         const dim: u32 = @bitCast(s.dimension);
-        const salt: u64 = @as(u64, 0x55555555) *% @as(u64, dim);
+        // The CPU expression multiplies unsigned 32-bit values before the 64-bit XOR.
+        const salt: u64 = @as(u32, 0x55555555) *% dim;
         const bits = s.zsobol_log2_spp;
         const morton = s.zsobol_morton;
         const sh_bits: u6 = @intCast(bits);

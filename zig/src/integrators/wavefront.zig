@@ -3471,17 +3471,24 @@ test "wavefront homogeneous participating medium + interface boundary" {
     var opts = sc.SceneOverrides.default();
     opts.quiet = true;
 
-    var scene = try sc.loadSceneString(alloc, med_src, "wf_medium.pbrt", opts, &perr);
-    defer scene.deinit();
+    for ([_]i32{ 4, 8 }) |spp| {
+        opts.spp_override = spp;
+        var scene = try sc.loadSceneString(alloc, med_src, "wf_medium.pbrt", opts, &perr);
+        defer scene.deinit();
 
-    var stats = common.RenderStats{};
-    integrateWavefront(&scene, &opts, &stats);
-    try t.expect(stats.total_rays > 16 * 16 * 4);
-    try t.expectEqual(@as(i64, 16 * 16 * 4), stats.samples_completed);
+        var stats = common.RenderStats{};
+        integrateWavefront(&scene, &opts, &stats);
+        const samples: i64 = 16 * 16 * spp;
+        try t.expect(stats.total_rays > samples);
+        try t.expectEqual(samples, stats.samples_completed);
 
-    const check = try verifyFilmFiniteAndPositive(&scene, stats.splat_scale);
-    try t.expect(check.mean_luma > 0.05);
-    try t.expectEqual(@as(usize, 16 * 16), check.nonzero_pixels);
+        const check = try verifyFilmFiniteAndPositive(&scene, stats.splat_scale);
+        try t.expect(check.mean_luma > 0.05);
+        // At 4 spp the reference also has one zero pixel in FP32. At 8 spp
+        // the same scene has positive contributions everywhere in both modes.
+        const expected: usize = if (Float == f32 and spp == 4) 255 else 256;
+        try t.expectEqual(expected, check.nonzero_pixels);
+    }
 }
 
 test "wavefront subsurface material (TabulatedBSSRDF probe + exit NEE & Sw)" {

@@ -1193,6 +1193,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         SampledSpectrum r_l  = mq->r_l[i];
 
         if (med) {
+            /* Keep -ray.d as in v4. Renormalizing shifts the next medium RNG key. */
             PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(ray.o, t_hit), wf_hash_vec_seed(ray.d));
             Float u_dist = pbrt_rng_float(&rng);
 
@@ -1221,7 +1222,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                             PBRT_LIKELY(scq->count < st->cap)) {
                             i32 si_idx = scq->count++;
                             scq->p[si_idx]         = ray_at(ray, dt_t);
-                            scq->wo[si_idx]        = v3_neg(v3_norm(ray.d));
+                            scq->wo[si_idx]        = v3_neg(ray.d);
                             scq->time[si_idx]      = ray.time;
                             scq->g[si_idx]         = dt_g;
                             scq->eta_scale[si_idx] = eta_scale;
@@ -1273,7 +1274,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                         PBRT_LIKELY(scq->count < st->cap)) {
                         i32 si_idx = scq->count++;
                         scq->p[si_idx]         = cb.scatter_p;
-                        scq->wo[si_idx]        = v3_neg(v3_norm(ray.d));
+                        scq->wo[si_idx]        = v3_neg(ray.d);
                         scq->time[si_idx]      = ray.time;
                         scq->g[si_idx]         = cb.scatter_g;
                         scq->eta_scale[si_idx] = eta_scale;

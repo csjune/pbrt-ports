@@ -1653,6 +1653,7 @@ fn stageSampleMedium(
         var r_l = mq.r_l[idx];
 
         if (med_opt) |med| {
+            // Keep -ray.d as in v4. Renormalizing shifts the next medium RNG key.
             var rng = PbrtRNG.init(hashRaySeed(ray.o, t_hit), hashVecSeed(ray.d));
             const u_dist = rng.nextFloat();
 
@@ -1701,7 +1702,7 @@ fn stageSampleMedium(
                                 const si_idx: usize = @intCast(scq.count);
                                 scq.count += 1;
                                 scq.p[si_idx] = ray.at(dt.t);
-                                scq.wo[si_idx] = ray.d.norm().neg();
+                                scq.wo[si_idx] = ray.d.neg();
                                 scq.time[si_idx] = ray.time;
                                 scq.g[si_idx] = dt.g;
                                 scq.eta_scale[si_idx] = eta_scale;
@@ -1755,7 +1756,7 @@ fn stageSampleMedium(
                         const si_idx: usize = @intCast(scq.count);
                         scq.count += 1;
                         scq.p[si_idx] = cb.scatter_p;
-                        scq.wo[si_idx] = ray.d.norm().neg();
+                        scq.wo[si_idx] = ray.d.neg();
                         scq.time[si_idx] = ray.time;
                         scq.g[si_idx] = cb.scatter_g;
                         scq.eta_scale[si_idx] = eta_scale;

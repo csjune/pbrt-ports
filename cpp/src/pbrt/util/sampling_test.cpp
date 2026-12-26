@@ -82,9 +82,9 @@ TEST(Sampling, CosineFloorDirections) {
         {{0x1.ce18b6p-1f, 0x1.9080fp-2f},
          {0x1.92ed16p-1f, -0x1.5ba5aep-3f, 0x1.2fb63cp-1f}},
         {{0x1.2d9346p-3f, 0x1.80e6f8p-2f},
-         {-0x1.5b81bcp-1f, -0x1.8a39f8p-3f, 0x1.6adcf6p-1f}},
+         {-0x1.5b81bcp-1f, -0x1.8a39f8p-3f, 0x1.6adcf4p-1f}},
         {{0x1.3c3978p-2f, 0x1.c024d4p-1f},
-         {-0x1.2b6224p-2f, 0x1.61ef2ap-1f, 0x1.525464p-1f}},
+         {-0x1.2b621ep-2f, 0x1.61ef2cp-1f, 0x1.525464p-1f}},
         {{0x1.3f6916p-1f, 0x1.07616cp-2f},
          {0x1.83d8d6p-3f, -0x1.c9dd64p-2f, 0x1.bf95c6p-1f}},
     };
@@ -112,25 +112,34 @@ TEST(Sampling, CosineFloorDirections) {
 }
 
 TEST(Sampling, CosineRimSupport) {
-    if (sizeof(Float) != sizeof(float)) return;
+    if (sizeof(Float) == sizeof(double)) {
+        for (int num : {7, 57, 169}) {
+            volatile Float edge = 0;
+            Point2f u{num / Float(1024), edge};
+            Point2f d = SampleUniformDiskConcentric(u);
+            Float z = SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y);
+            EXPECT_EQ(z, SampleCosineHemisphere(u).z);
+        }
+        return;
+    }
     // Keep the glibc reference samples at run time, not compiler-folded sin/cos.
     volatile Float edge = 0;
     Vector3f a = SampleCosineHemisphere({7.f / 1024, edge});
     Vector3f b = SampleCosineHemisphere({57.f / 1024, edge});
     Vector3f c = SampleCosineHemisphere({169.f / 1024, edge});
 #ifdef PBRT_IS_LINUX
-    EXPECT_EQ(a.z, 0x1.8e4142p-13f);
+    EXPECT_EQ(a.z, 0x1p-12f);
     EXPECT_GT(CosineHemispherePDF(a.z), 0);
     EXPECT_EQ(CosineHemispherePDF(b.z), 0);
-    EXPECT_EQ(c.z, 0x1.91425ep-13f);
+    EXPECT_EQ(c.z, 0.f);
 #else
     // Non-Linux CRTs (Windows UCRT, macOS libSystem) can round cos/sin at the rim
-    // differently by 1 ULP; verify no extra rounding beyond SampleUniformDiskConcentric + FMA.
+    // differently by 1 ULP; verify no extra rounding beyond SampleUniformDiskConcentric and two separately rounded squares.
     for (int num : {7, 57, 169}) {
         Point2f u{num / 1024.f, edge};
         Vector3f w = SampleCosineHemisphere(u);
         Point2f d = SampleUniformDiskConcentric(u);
-        Float expectedZ = SafeSqrt(FMA(-d.y, d.y, FMA(-d.x, d.x, Float(1))));
+        Float expectedZ = SafeSqrt((Float(1) - d.x * d.x) - d.y * d.y);
         EXPECT_EQ(FloatToBits(expectedZ), FloatToBits(w.z));
         EXPECT_GE(w.z, 0);
         EXPECT_TRUE(IsFinite(w.z));

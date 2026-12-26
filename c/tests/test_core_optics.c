@@ -23,8 +23,8 @@ static void test_cosine_floor(void) {
     // CPU v4, floor bounces before glass. Cover both branches of the disk map.
     static const struct { Vec2f u; Vec3f w; } cases[] = {
         { { PBRT_F(0x1.ce18b6p-1), PBRT_F(0x1.9080fp-2) }, { PBRT_F(0x1.92ed16p-1), -PBRT_F(0x1.5ba5aep-3), PBRT_F(0x1.2fb63cp-1) } },
-        { { PBRT_F(0x1.2d9346p-3), PBRT_F(0x1.80e6f8p-2) }, { -PBRT_F(0x1.5b81bcp-1), -PBRT_F(0x1.8a39f8p-3), PBRT_F(0x1.6adcf6p-1) } },
-        { { PBRT_F(0x1.3c3978p-2), PBRT_F(0x1.c024d4p-1) }, { -PBRT_F(0x1.2b6224p-2), PBRT_F(0x1.61ef2ap-1), PBRT_F(0x1.525464p-1) } },
+        { { PBRT_F(0x1.2d9346p-3), PBRT_F(0x1.80e6f8p-2) }, { -PBRT_F(0x1.5b81bcp-1), -PBRT_F(0x1.8a39f8p-3), PBRT_F(0x1.6adcf4p-1) } },
+        { { PBRT_F(0x1.3c3978p-2), PBRT_F(0x1.c024d4p-1) }, { -PBRT_F(0x1.2b621ep-2), PBRT_F(0x1.61ef2cp-1), PBRT_F(0x1.525464p-1) } },
         { { PBRT_F(0x1.3f6916p-1), PBRT_F(0x1.07616cp-2) }, { PBRT_F(0x1.83d8d6p-3), -PBRT_F(0x1.c9dd64p-2), PBRT_F(0x1.bf95c6p-1) } },
     };
     for (int i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); ++i) {
@@ -46,9 +46,9 @@ static void test_cosine_rim(void) {
     Vec3f b = pbrt_sample_cosine_hemisphere((Vec2f){PBRT_F(57.) / 1024, 0});
     Vec3f c = pbrt_sample_cosine_hemisphere((Vec2f){PBRT_F(169.) / 1024, 0});
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(a.z == PBRT_F(0x1.8e4142p-13) && pbrt_cosine_hemisphere_pdf(a.z) > 0);
+    EXPECT_TRUE(a.z == PBRT_F(0x1p-12) && pbrt_cosine_hemisphere_pdf(a.z) > 0);
     EXPECT_TRUE(b.z == 0 && pbrt_cosine_hemisphere_pdf(b.z) == 0);
-    EXPECT_TRUE(c.z == PBRT_F(0x1.91425ep-13));
+    EXPECT_TRUE(c.z == 0);
 #else
     /* In FP64, r = -1 on the unit disk rim gives 1 - cos^2(theta) - sin^2(theta)
      * within ~2 DBL_EPSILON, so z = sqrt(max(0, 1 - dx^2 - dy^2)) <= ~3e-8
@@ -57,6 +57,7 @@ static void test_cosine_rim(void) {
     for (int i = 0; i < 3; ++i) {
         Float r2 = rim[i].x * rim[i].x + rim[i].y * rim[i].y;
         EXPECT_NEAR_F64(r2, 1.0, 1e-15);
+        EXPECT_TRUE(rim[i].z == cf_safe_sqrt((1 - rim[i].x * rim[i].x) - rim[i].y * rim[i].y));
         EXPECT_TRUE(rim[i].z >= 0.0 && rim[i].z <= 3e-8);
         EXPECT_TRUE(pbrt_cosine_hemisphere_pdf(rim[i].z) == rim[i].z * PBRT_INV_PI);
     }

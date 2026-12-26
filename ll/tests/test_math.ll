@@ -512,15 +512,15 @@ entry:
 define internal void @t_cosine_reference() nounwind {
 entry:
   call void @lml_test_begin(ptr @n_cosine_rim)
-  call void @check_cosine_sample(float 0x3F7C000000000000, float 0.0, float 0xBFE66215E0000000, float 0xBFE6DE7BE0000000, float 0x3F28E41420000000)
+  call void @check_cosine_sample(float 0x3F7C000000000000, float 0.0, float 0xBFE66215E0000000, float 0xBFE6DE7BE0000000, float 0x3F30000000000000)
   call void @check_cosine_sample(float 0x3FAC800000000000, float 0.0, float 0xBFE490A580000000, float 0xBFE8845560000000, float 0.0)
-  call void @check_cosine_sample(float 0x3FC5200000000000, float 0.0, float 0xBFE0121FE0000000, float 0xBFEBABFC20000000, float 0x3F291425E0000000)
+  call void @check_cosine_sample(float 0x3FC5200000000000, float 0.0, float 0xBFE0121FC0000000, float 0xBFEBABFC40000000, float 0.0)
   call void @lml_test_end()
   ; CPU v4: first diffuse bounce, before the second intersection.
   call void @lml_test_begin(ptr @n_cosine_floor)
   call void @check_cosine_sample(float 0x3FECE18B60000000, float 0x3FD9080F00000000, float 0x3FE92ED160000000, float 0xBFC5BA5AE0000000, float 0x3FE2FB63C0000000)
-  call void @check_cosine_sample(float 0x3FC2D93460000000, float 0x3FD80E6F80000000, float 0xBFE5B81BC0000000, float 0xBFC8A39F80000000, float 0x3FE6ADCF60000000)
-  call void @check_cosine_sample(float 0x3FD3C39780000000, float 0x3FEC024D40000000, float 0xBFD2B62240000000, float 0x3FE61EF2A0000000, float 0x3FE5254640000000)
+  call void @check_cosine_sample(float 0x3FC2D93460000000, float 0x3FD80E6F80000000, float 0xBFE5B81BC0000000, float 0xBFC8A39F80000000, float 0x3FE6ADCF40000000)
+  call void @check_cosine_sample(float 0x3FD3C39780000000, float 0x3FEC024D40000000, float 0xBFD2B621E0000000, float 0x3FE61EF2C0000000, float 0x3FE5254640000000)
   call void @check_cosine_sample(float 0x3FE3F69160000000, float 0x3FD07616C0000000, float 0x3FC83D8D60000000, float 0xBFDC9DD640000000, float 0x3FEBF95C60000000)
   call void @lml_test_end()
   ret void

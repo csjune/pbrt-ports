@@ -2246,3 +2246,18 @@ test "ZSobol wraps the dimension salt before extending to Morton width" {
         }
     }
 }
+
+test "cosine disk azimuth and independently rounded rim support" {
+    for ([_]Float{ 7, 57, 169 }, 0..) |n, i| {
+        const w = sampleCosineHemisphere(Vec2.init(n / 1024, 0));
+        const expected = m.cfSafeSqrt((1 - w.x * w.x) - w.y * w.y);
+        try std.testing.expectEqual(expected, w.z);
+        try std.testing.expectEqual(expected > 0, cosineHemispherePdf(w.z) > 0);
+        if (Float == f32) try std.testing.expectEqual(@as(Float, if (i == 0) 0x1p-12 else 0), w.z);
+    }
+    if (Float == f32) {
+        const w = sampleCosineHemisphere(Vec2.init(0x1.3c3978p-2, 0x1.c024d4p-1));
+        try std.testing.expectEqual(@as(Float, -0x1.2b621ep-2), w.x);
+        try std.testing.expectEqual(@as(Float, 0x1.61ef2cp-1), w.y);
+    }
+}

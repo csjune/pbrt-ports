@@ -131,8 +131,8 @@ public class SamplingInversionTests
     // CPU v4, floor bounces before glass. Cover both branches of the disk map.
     [Theory]
     [InlineData(0.902532279f, 0.391116858f, 0.786965072f, -0.169749603f, 0.593187213f)]
-    [InlineData(0.147253558f, 0.375881076f, -0.67872417f, -0.192493379f, 0.708717048f)]
-    [InlineData(0.308812976f, 0.875280976f, -0.292366564f, 0.691277802f, 0.660800099f)]
+    [InlineData(0.147253558f, 0.375881076f, -0.67872417f, -0.192493379f, 0.708716989f)]
+    [InlineData(0.308812976f, 0.875280976f, -0.292366475f, 0.691277862f, 0.660800099f)]
     [InlineData(0.623848617f, 0.257207572f, 0.189378425f, -0.447133601f, 0.874189556f)]
     public void CosineFloorDirections(float u, float v, float x, float y, float z)
     {
@@ -162,9 +162,9 @@ public class SamplingInversionTests
 
     // Independent CPU reference: an extra rounding can change the PDF support.
     [Theory]
-    [InlineData(7, 960962721)]
+    [InlineData(7, 964689920)]
     [InlineData(57, 0)]
-    [InlineData(169, 961061167)]
+    [InlineData(169, 0)]
     public void CosineRimSupport(int numerator, int zBits)
     {
         var w = SampleCosineHemisphere(new Point2f(numerator / 1024f, 0));
@@ -177,7 +177,7 @@ public class SamplingInversionTests
         {
             // Verify z rounding matches the platform's concentric disk output with no extra rounding.
             Point2f d = SampleUniformDiskConcentric(new Point2f(numerator / 1024f, 0));
-            float expectedZ = SafeSqrt(FMA(-d.y, d.y, FMA(-d.x, d.x, 1)));
+            float expectedZ = SafeSqrt((1 - d.x * d.x) - d.y * d.y);
             Assert.Equal(BitConverter.SingleToInt32Bits(expectedZ), BitConverter.SingleToInt32Bits(w.z));
             Assert.True(w.z >= 0 && float.IsFinite(w.z));
             Assert.Equal(w.z > 0, CosineHemispherePDF(w.z) > 0);

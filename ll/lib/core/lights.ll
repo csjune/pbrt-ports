@@ -145,7 +145,6 @@ declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len(%struct.Vec3f)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
-declare %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_bounds3_empty()
@@ -2714,7 +2713,7 @@ sa_dist:
   %z_a = fcmp ole float %d2_a, 0.0
   br i1 %z_a, label %fail, label %sa_eval
 sa_eval:
-  %wi_a = call %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %dv_a)
+  %wi_a = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv_a)
   %nwi_a = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_a)
   %cos_l = call float @pbrt_vec3_dot(%struct.Vec3f %nl_a, %struct.Vec3f %nwi_a)
   %ts_b0 = and i32 %ts, 1

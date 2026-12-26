@@ -1114,7 +1114,7 @@ typedef struct SurfaceInteraction {
  * map has already constructed dpdu; reprojecting it changes the bits of
  * RenderToLocal(wo) used to seed the layered material walk. */
 PBRT_INLINE Frame frame_from_shading(Vec3f dpdu, Vec3f ns) {
-    Float len = cf_sqrt(cf_fma(dpdu.z, dpdu.z, cf_fma(dpdu.x, dpdu.x, dpdu.y * dpdu.y)));
+    Float len = v3_len(dpdu);
     if (!(len > PBRT_F(0.0)) || !cf_isfinite(len))
         return frame_from_z(ns);
     Vec3f x = v3_div(dpdu, len);

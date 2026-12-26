@@ -22,7 +22,7 @@ class BSDF {
     BSDF() = default;
     PBRT_CPU_GPU
     BSDF(Normal3f ns, Vector3f dpdus, BxDF bxdf)
-        : bxdf(bxdf), shadingFrame(Frame::FromXZ(NormalizeTangent(dpdus), Vector3f(ns))) {}
+        : bxdf(bxdf), shadingFrame(Frame::FromXZ(Normalize(dpdus), Vector3f(ns))) {}
 
     PBRT_CPU_GPU
     operator bool() const { return (bool)bxdf; }
@@ -36,41 +36,25 @@ class BSDF {
     }
 
     PBRT_CPU_GPU
-    Vector3f RenderToLocal(Vector3f v) const {
-        return Vector3f(TangentDot(v, shadingFrame.x), TangentDot(v, shadingFrame.y),
-                        NormalDot(v, shadingFrame.z));
-    }
+    Vector3f RenderToLocal(Vector3f v) const { return shadingFrame.ToLocal(v); }
+    // PDF and f must hash the same local inputs, including the low bits.
     PBRT_CPU_GPU
-    Vector3f RenderToLocalF_Wi(Vector3f v) const {
-        return Vector3f(TangentDot(v, shadingFrame.x), TangentDot(v, shadingFrame.y),
-                        TangentDot(v, shadingFrame.z));
-    }
+    Vector3f RenderToLocalF_Wi(Vector3f v) const { return RenderToLocal(v); }
     PBRT_CPU_GPU
-    Vector3f RenderToLocalPDF_Wo(Vector3f v) const {
-        return Vector3f(NormalDot(v, shadingFrame.x), NormalDot(v, shadingFrame.y),
-                        NormalDot(v, shadingFrame.z));
-    }
+    Vector3f RenderToLocalPDF_Wo(Vector3f v) const { return RenderToLocal(v); }
     PBRT_CPU_GPU
-    Vector3f RenderToLocalPDF_Wi(Vector3f v) const {
-        return Vector3f(NormalDot(v, shadingFrame.x), NormalDot(v, shadingFrame.y),
-                        TangentDot(v, shadingFrame.z));
-    }
+    Vector3f RenderToLocalPDF_Wi(Vector3f v) const { return RenderToLocal(v); }
     PBRT_CPU_GPU
     Vector3f LocalToRender(Vector3f v) const {
-        // CPU FromLocal rounds the first product before the two FMAs. A
-        // single bit in a transmitted direction can change the next hit.
-        const Frame &f = shadingFrame;
-        return Vector3f(FMA(v.z, f.z.x, FMA(v.y, f.y.x, v.x * f.x.x)),
-                        FMA(v.z, f.z.y, FMA(v.y, f.y.y, v.x * f.x.y)),
-                        FMA(v.z, f.z.z, FMA(v.y, f.y.z, v.x * f.x.z)));
+        return v.x * shadingFrame.x + v.y * shadingFrame.y + v.z * shadingFrame.z;
     }
 
     PBRT_CPU_GPU
     SampledSpectrum f(Vector3f woRender, Vector3f wiRender,
                       TransportMode mode = TransportMode::Radiance) const {
         if (const DiffuseBxDF *diff = bxdf.CastOrNullptr<DiffuseBxDF>()) {
-            Float cosO = NormalDot(woRender, shadingFrame.z);
-            Float cosI = NormalDot(wiRender, shadingFrame.z);
+            Float cosO = Dot(woRender, shadingFrame.z);
+            Float cosI = Dot(wiRender, shadingFrame.z);
             if (cosO * cosI <= 0)
                 return {};
             return diff->Reflectance() * InvPi;
@@ -85,8 +69,8 @@ class BSDF {
     SampledSpectrum f_and_PDF(Vector3f woRender, Vector3f wiRender, Float *pdf,
                               TransportMode mode = TransportMode::Radiance) const {
         if (const DiffuseBxDF *diff = bxdf.CastOrNullptr<DiffuseBxDF>()) {
-            Float cosO = NormalDot(woRender, shadingFrame.z);
-            Float cosI = NormalDot(wiRender, shadingFrame.z);
+            Float cosO = Dot(woRender, shadingFrame.z);
+            Float cosI = Dot(wiRender, shadingFrame.z);
             if (cosO * cosI <= 0) {
                 *pdf = 0;
                 return {};
@@ -127,7 +111,7 @@ class BSDF {
         TransportMode mode = TransportMode::Radiance,
         BxDFReflTransFlags sampleFlags = BxDFReflTransFlags::All) const {
         if (const DiffuseBxDF *diff = bxdf.CastOrNullptr<DiffuseBxDF>()) {
-            Float cosO = NormalDot(woRender, shadingFrame.z);
+            Float cosO = Dot(woRender, shadingFrame.z);
             if (cosO == 0 || !(sampleFlags & BxDFReflTransFlags::Reflection))
                 return {};
             const SampledSpectrum &R = diff->Reflectance();
@@ -168,8 +152,8 @@ class BSDF {
         if (bxdf.Is<DiffuseBxDF>()) {
             if (!(sampleFlags & BxDFReflTransFlags::Reflection))
                 return 0;
-            Float cosO = NormalDot(woRender, shadingFrame.z);
-            Float cosI = NormalDot(wiRender, shadingFrame.z);
+            Float cosO = Dot(woRender, shadingFrame.z);
+            Float cosI = Dot(wiRender, shadingFrame.z);
             if (cosO * cosI <= 0)
                 return 0;
             return std::abs(cosI) * InvPi;
@@ -240,21 +224,6 @@ class BSDF {
     void Regularize() { bxdf.Regularize(); }
 
   private:
-    // Local direction bits seed layered walks. Match the reference CPU's
-    // first rounded product (X on the tangents, Y on the normal and length).
-    PBRT_CPU_GPU
-    static Float TangentDot(Vector3f v, Vector3f t) {
-        return FMA(v.z, t.z, FMA(v.y, t.y, v.x * t.x));
-    }
-    PBRT_CPU_GPU
-    static Float NormalDot(Vector3f v, Vector3f n) {
-        return FMA(v.z, n.z, FMA(v.x, n.x, v.y * n.y));
-    }
-    PBRT_CPU_GPU
-    static Vector3f NormalizeTangent(Vector3f t) {
-        return t / std::sqrt(NormalDot(t, t));
-    }
-
     // BSDF Private Members
     BxDF bxdf;
     Frame shadingFrame;

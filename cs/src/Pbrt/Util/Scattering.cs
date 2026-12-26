@@ -14,13 +14,7 @@ public static partial class Util
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector3f Reflect(Vector3f wo, Vector3f n)
     {
-#if !PBRT_FLOAT_AS_DOUBLE
-        Float d = FMA(wo.z, n.z, FMA(wo.x, n.x, wo.y * n.y));
-        Float d2 = d + d;
-        return new Vector3f(FMA(d2, n.x, -wo.x), FMA(d2, n.y, -wo.y), FMA(d2, n.z, -wo.z));
-#else
         return -wo + 2 * Dot(wo, n) * n;
-#endif
     }
 
     public static bool Refract(Vector3f wi, Normal3f n, Float eta, out Vector3f wt) =>
@@ -38,7 +32,7 @@ public static partial class Util
         }
 
         // Compute $\cos\,\theta_\roman{t}$ using Snell's law
-        Float sin2Theta_i = Max<Float>(0, FMA(-cosTheta_i, cosTheta_i, 1));
+        Float sin2Theta_i = Max<Float>(0, 1 - Sqr(cosTheta_i));
         Float sin2Theta_t = sin2Theta_i / Sqr(eta);
         // Handle total internal reflection case
         if (sin2Theta_t >= 1)
@@ -51,7 +45,7 @@ public static partial class Util
         Float cosTheta_t = FMath.Sqrt(1 - sin2Theta_t);
 
         Float k = cosTheta_i / eta - cosTheta_t;
-        wt = new Vector3f(FMA(k, n.x, -wi.x / eta), FMA(k, n.y, -wi.y / eta), FMA(k, n.z, -wi.z / eta));
+        wt = -wi / eta + k * new Vector3f(n.x, n.y, n.z);
         // Provide relative IOR along ray to caller
         etap = eta;
 
@@ -83,18 +77,17 @@ public static partial class Util
         }
 
         // Compute $\cos\,\theta_\roman{t}$ for Fresnel equations using Snell's law
-        Float sin2Theta_i = FMA(-cosTheta_i, cosTheta_i, 1);
+        Float sin2Theta_i = 1 - Sqr(cosTheta_i);
         Float sin2Theta_t = sin2Theta_i / Sqr(eta);
         if (sin2Theta_t >= 1)
             return 1f;
         Float cosTheta_t = SafeSqrt(1 - sin2Theta_t);
 
-        // CPU reference reuses the rounded incident product but contracts the
-        // transmitted one. A one-bit change in T affects the discrete BSDF PDF.
         Float etaCosI = eta * cosTheta_i;
         Float r_parl = (etaCosI - cosTheta_t) / (etaCosI + cosTheta_t);
-        Float r_perp = FMA(-eta, cosTheta_t, cosTheta_i) / FMA(eta, cosTheta_t, cosTheta_i);
-        return FMA(r_parl, r_parl, Sqr(r_perp)) / 2;
+        Float etaCosT = eta * cosTheta_t;
+        Float r_perp = (cosTheta_i - etaCosT) / (cosTheta_i + etaCosT);
+        return (Sqr(r_parl) + Sqr(r_perp)) / 2;
     }
 
     public static Float FrComplex(Float cosTheta_i, Complex eta)
@@ -207,7 +200,7 @@ public struct TrowbridgeReitzDistribution
         if (cos4Theta < 1e-16f)
             return 0;
         Float cx = CosPhi(wm) / alpha_x, sy = SinPhi(wm) / alpha_y;
-        Float onePlusE = FMA(tan2Theta, FMA(sy, sy, cx * cx), 1);
+        Float onePlusE = 1 + tan2Theta * (cx * cx + sy * sy);
         return 1 / (Pi * alpha_x * alpha_y * cos4Theta * Sqr(onePlusE));
     }
 
@@ -224,8 +217,8 @@ public struct TrowbridgeReitzDistribution
         if (IsInf(tan2Theta))
             return 0;
         Float cx = CosPhi(w) * alpha_x, sy = SinPhi(w) * alpha_y;
-        Float alpha2 = FMA(sy, sy, cx * cx);
-        return (FMath.Sqrt(FMA(alpha2, tan2Theta, 1)) - 1) / 2;
+        Float alpha2 = cx * cx + sy * sy;
+        return (FMath.Sqrt(1 + alpha2 * tan2Theta) - 1) / 2;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -233,57 +226,14 @@ public struct TrowbridgeReitzDistribution
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly Float D(Vector3f w, Vector3f wm) =>
-        G1(w) / AbsCosTheta(w) * D(wm) * FMath.Abs(FMA(w.z, wm.z, FMA(w.x, wm.x, w.y * wm.y)));
+        G1(w) / AbsCosTheta(w) * D(wm) * AbsDot(w, wm);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly Float PDF(Vector3f w, Vector3f wm) => D(w, wm);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector3f NormalizeYFirst(Float x, Float y, Float z)
-    {
-        Float len = FMath.Sqrt(FMA(z, z, FMA(x, x, y * y)));
-        return new Vector3f(x / len, y / len, z / len);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly Vector3f Sample_wm(Vector3f w, Point2f u)
     {
-#if !PBRT_FLOAT_AS_DOUBLE
-        // Transform _w_ to hemispherical configuration
-        Vector3f wh = NormalizeYFirst(alpha_x * w.x, alpha_y * w.y, w.z);
-        if (wh.z < 0)
-            wh = -wh;
-
-        // Project a uniform disk onto the visible hemisphere in the stretched frame.
-        Vector3f t1;
-        if (wh.z < .99999f)
-        {
-            Vector3f c = Cross(new Vector3f(0, 0, 1), wh);
-            t1 = NormalizeYFirst(c.x, c.y, c.z);
-        }
-        else
-        {
-            t1 = new Vector3f(1, 0, 0);
-        }
-        Vector3f t2 = Cross(wh, t1);
-        Point2f p = SampleUniformDiskPolar(u);
-        Float px2 = p.x * p.x;
-        Float h = FMath.Sqrt(Max<Float>(0, 1 - px2));
-        Float t = (1 + wh.z) * 0.5f;
-        Float py = FMA(1 - t, h, t * p.y);
-        Float p2 = FMA(py, py, px2);
-        Float pz2 = 1 - p2;
-        Float pz = pz2 > 0 ? FMath.Sqrt(pz2) : 0;
-        Vector3f nh = new(
-            FMA(pz, wh.x, FMA(py, t2.x, p.x * t1.x)),
-            FMA(pz, wh.y, FMA(py, t2.y, p.x * t1.y)),
-            FMA(pz, wh.z, FMA(py, t2.z, p.x * t1.z)));
-        Float rx = alpha_x * nh.x;
-        Float ry = alpha_y * nh.y;
-        Float rz = Max<Float>(1e-6f, nh.z);
-        Float len = FMath.Sqrt(FMA(rx, rx, ry * ry) + rz * rz);
-        return new Vector3f(rx / len, ry / len, rz / len);
-#else
         // Transform _w_ to hemispherical configuration
         Vector3f wh = Normalize(new Vector3f(alpha_x * w.x, alpha_y * w.y, w.z));
         if (wh.z < 0)
@@ -298,7 +248,6 @@ public struct TrowbridgeReitzDistribution
         Float pz = FMath.Sqrt(Max<Float>(0, 1 - LengthSquared(new Vector2f(p))));
         Vector3f nh = p.x * t1 + p.y * t2 + pz * wh;
         return Normalize(new Vector3f(alpha_x * nh.x, alpha_y * nh.y, Max<Float>(1e-6f, nh.z)));
-#endif
     }
 
     public override readonly string ToString() =>

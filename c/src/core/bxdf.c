@@ -221,12 +221,12 @@ PBRT_INLINE SampledSpectrum dielectric_f_and_pdf(Float eta, TrowbridgeReitz tr, 
     if (eta == PBRT_F(1.0) || tr_is_smooth(tr) || wo.z == PBRT_F(0.0) || wi.z == PBRT_F(0.0)) return spec_zero();
     bool reflect = pbrt_same_hemisphere(wo, wi);
     Float etap = reflect ? PBRT_F(1.0) : (wo.z > PBRT_F(0.0) ? eta : PBRT_F(1.0) / eta);
-    Vec3f wm = { cf_fma(wi.x, etap, wo.x), cf_fma(wi.y, etap, wo.y), cf_fma(wi.z, etap, wo.z) };
-    Float wm_l2 = v3_dot_y_first(wm, wm);
+    Vec3f wm = v3_add(wo, v3_scale(wi, etap));
+    Float wm_l2 = v3_dot(wm, wm);
     if (wm_l2 == PBRT_F(0.0)) return spec_zero();
     wm = v3_div(wm, cf_sqrt(wm_l2));
     if (wm.z < PBRT_F(0.0)) wm = v3_neg(wm);
-    Float wi_dot = v3_dot_y_first(wi, wm), wo_dot = v3_dot_y_first(wo, wm);
+    Float wi_dot = v3_dot(wi, wm), wo_dot = v3_dot(wo, wm);
     if (wi_dot * wi.z < PBRT_F(0.0) || wo_dot * wo.z < PBRT_F(0.0)) return spec_zero();
 
     Float R = pbrt_fr_dielectric(wo_dot, eta), T = PBRT_F(1.0) - R;
@@ -264,11 +264,7 @@ PBRT_NOINLINE static BSDFSample dielectric_sample_f(Float eta, TrowbridgeReitz t
                                                     PbrtTransportMode mode, u32 sample_flags) {
     bool smooth = eta == PBRT_F(1.0) || tr_is_smooth(tr);
     Vec3f wm = smooth ? vec3(0, 0, 1) : tr_sample_wm(tr, wo, u);
-    Float wo_dot = wo.z;
-    if (!smooth) {
-        volatile Float zz = wo.z * wm.z;
-        wo_dot = cf_fma(wo.x, wm.x, wo.y * wm.y) + zz;
-    }
+    Float wo_dot = smooth ? wo.z : v3_dot(wo, wm);
     Float R = pbrt_fr_dielectric(wo_dot, eta), T = PBRT_F(1.0) - R;
     Float pr = (sample_flags & PBRT_RT_REFLECTION) ? R : PBRT_F(0.0);
     Float pt = (sample_flags & PBRT_RT_TRANSMISSION) ? T : PBRT_F(0.0);
@@ -281,10 +277,7 @@ PBRT_NOINLINE static BSDFSample dielectric_sample_f(Float eta, TrowbridgeReitz t
             return bsdf_make(spec_splat(R / pbrt_abs_cos_theta(wi)), wi, pr / (pr + pt),
                              PBRT_BXDF_SPECULAR_REFL, PBRT_F(1.0), false);
         }
-        Float d2 = wo_dot + wo_dot;
-        Vec3f wi = vec3(cf_fma(d2, wm.x, -wo.x),
-                        cf_fma(d2, wm.y, -wo.y),
-                        cf_fma(d2, wm.z, -wo.z));
+        Vec3f wi = pbrt_reflect(wo, wm);
         if (!pbrt_same_hemisphere(wo, wi) || wo_dot == PBRT_F(0.0)) return bsdf_invalid();
         Float pdf = tr_pdf(tr, wo, wm) / (PBRT_F(4.0) * cf_fabs(wo_dot)) * pr / (pr + pt);
         Float f = tr_D(tr, wm) * tr_G(tr, wo, wi) * R / (PBRT_F(4.0) * wi.z * wo.z);

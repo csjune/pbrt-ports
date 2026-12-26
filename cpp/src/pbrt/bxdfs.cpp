@@ -117,8 +117,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
     } else {
         // Sample rough dielectric BSDF
         Vector3f wm = mfDistrib.Sample_wm(wo, u);
-        volatile Float zz = wo.z * wm.z;
-        Float dotWoWm = FMA(wo.x, wm.x, wo.y * wm.y) + zz;
+        Float dotWoWm = Dot(wo, wm);
         Float R = FrDielectric(dotWoWm, eta);
         Float T = 1 - R;
         // Compute probabilities _pr_ and _pt_ for sampling reflection and transmission
@@ -133,9 +132,7 @@ PBRT_CPU_GPU pstd::optional<BSDFSample> DielectricBxDF::Sample_f(
         Float pdf;
         if (uc < pr / (pr + pt)) {
             // Sample reflection at rough dielectric interface
-            Float d2 = dotWoWm + dotWoWm;
-            Vector3f wi(FMA(d2, wm.x, -wo.x), FMA(d2, wm.y, -wo.y),
-                        FMA(d2, wm.z, -wo.z));
+            Vector3f wi = Reflect(wo, wm);
             if (!SameHemisphere(wo, wi))
                 return {};
             // Compute PDF of rough dielectric reflection
@@ -192,40 +189,6 @@ PBRT_CPU_GPU SampledSpectrum DielectricBxDF::f(Vector3f wo, Vector3f wi, Transpo
     Float etap = 1;
     if (!reflect)
         etap = cosTheta_o > 0 ? eta : (1 / eta);
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-    auto fmaDot = [](Vector3f a, Vector3f b) {
-        return FMA(a.z, b.z, FMA(a.x, b.x, a.y * b.y));
-    };
-    Vector3f wm(FMA(wi.x, etap, wo.x), FMA(wi.y, etap, wo.y), FMA(wi.z, etap, wo.z));
-    Float wmLen2 = fmaDot(wm, wm);
-    CHECK_RARE(1e-5f, wmLen2 == 0);
-    if (cosTheta_i == 0 || cosTheta_o == 0 || wmLen2 == 0)
-        return {};
-    wm = wm / std::sqrt(wmLen2);
-    if (wm.z < 0)
-        wm = -wm;
-    Float dotWmWi = fmaDot(wm, wi), dotWoWm = fmaDot(wo, wm);
-    if (dotWmWi * cosTheta_i < 0 || dotWoWm * cosTheta_o < 0)
-        return {};
-
-    Float F = FrDielectric(dotWoWm, eta);
-    if (reflect) {
-        // Compute reflection at rough dielectric interface
-        return SampledSpectrum(mfDistrib.D(wm) * mfDistrib.G(wo, wi) * F /
-                               std::abs(4 * cosTheta_i * cosTheta_o));
-
-    } else {
-        // Compute transmission at rough dielectric interface
-        Float denom = Sqr(dotWmWi + dotWoWm / etap) * cosTheta_i * cosTheta_o;
-        Float ft = mfDistrib.D(wm) * (1 - F) * mfDistrib.G(wo, wi) *
-                   std::abs(dotWmWi * dotWoWm / denom);
-        // Account for non-symmetry with transmission to different medium
-        if (mode == TransportMode::Radiance)
-            ft /= Sqr(etap);
-
-        return SampledSpectrum(ft);
-    }
-#else
     Vector3f wm = wi * etap + wo;
     CHECK_RARE(1e-5f, LengthSquared(wm) == 0);
     if (cosTheta_i == 0 || cosTheta_o == 0 || LengthSquared(wm) == 0)
@@ -253,7 +216,6 @@ PBRT_CPU_GPU SampledSpectrum DielectricBxDF::f(Vector3f wo, Vector3f wi, Transpo
 
         return SampledSpectrum(ft);
     }
-#endif
 }
 
 PBRT_CPU_GPU Float DielectricBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode,
@@ -267,49 +229,6 @@ PBRT_CPU_GPU Float DielectricBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode m
     Float etap = 1;
     if (!reflect)
         etap = cosTheta_o > 0 ? eta : (1 / eta);
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-    auto fmaDot = [](Vector3f a, Vector3f b) {
-        return FMA(a.z, b.z, FMA(a.x, b.x, a.y * b.y));
-    };
-    Vector3f wm(FMA(wi.x, etap, wo.x), FMA(wi.y, etap, wo.y), FMA(wi.z, etap, wo.z));
-    Float wmLen2 = fmaDot(wm, wm);
-    CHECK_RARE(1e-5f, wmLen2 == 0);
-    if (cosTheta_i == 0 || cosTheta_o == 0 || wmLen2 == 0)
-        return {};
-    wm = wm / std::sqrt(wmLen2);
-    if (wm.z < 0)
-        wm = -wm;
-    Float dotWmWi = fmaDot(wm, wi), dotWoWm = fmaDot(wo, wm);
-    if (dotWmWi * cosTheta_i < 0 || dotWoWm * cosTheta_o < 0)
-        return {};
-
-    // Determine Fresnel reflectance of rough dielectric boundary
-    Float R = FrDielectric(dotWoWm, eta);
-    Float T = 1 - R;
-
-    // Compute probabilities _pr_ and _pt_ for sampling reflection and transmission
-    Float pr = R, pt = T;
-    if (!(sampleFlags & BxDFReflTransFlags::Reflection))
-        pr = 0;
-    if (!(sampleFlags & BxDFReflTransFlags::Transmission))
-        pt = 0;
-    if (pr == 0 && pt == 0)
-        return {};
-
-    // Return PDF for rough dielectric
-    Float pdf;
-    if (reflect) {
-        // Compute PDF of rough dielectric reflection
-        pdf = mfDistrib.PDF(wo, wm) / (4 * std::abs(dotWoWm)) * pr / (pr + pt);
-
-    } else {
-        // Compute PDF of rough dielectric transmission
-        Float denom = Sqr(dotWmWi + dotWoWm / etap);
-        Float dwm_dwi = std::abs(dotWmWi) / denom;
-        pdf = mfDistrib.PDF(wo, wm) * dwm_dwi * pt / (pr + pt);
-    }
-    return pdf;
-#else
     Vector3f wm = wi * etap + wo;
     CHECK_RARE(1e-5f, LengthSquared(wm) == 0);
     if (cosTheta_i == 0 || cosTheta_o == 0 || LengthSquared(wm) == 0)
@@ -346,7 +265,6 @@ PBRT_CPU_GPU Float DielectricBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode m
         pdf = mfDistrib.PDF(wo, wm) * dwm_dwi * pt / (pr + pt);
     }
     return pdf;
-#endif
 }
 
 std::string DielectricBxDF::ToString() const {

@@ -1236,11 +1236,7 @@ public sealed class DiffuseAreaLight : LightBase
         }
         Point3f pLight = ss.intr.p();
         Vector3f d = pLight - ctx.p();
-#if !PBRT_FLOAT_AS_DOUBLE
-        Float d2 = FMA(d.z, d.z, FMA(d.x, d.x, d.y * d.y));
-#else
         Float d2 = LengthSquared(d);
-#endif
         if (d2 == 0)
         {
             sample = default;

@@ -30,13 +30,7 @@ inline fn fastExpFloat(x: Float) Float {
 // ============================================================================
 
 pub inline fn reflect(wo: Vec3, n: Vec3) Vec3 {
-    const d = m.cfFma(wo.z, n.z, m.cfFma(wo.x, n.x, wo.y * n.y));
-    const d2 = d + d;
-    return .{
-        .x = m.cfFma(d2, n.x, -wo.x),
-        .y = m.cfFma(d2, n.y, -wo.y),
-        .z = m.cfFma(d2, n.z, -wo.z),
-    };
+    return n.scale(2.0 * Vec3.dot(wo, n)).sub(wo);
 }
 
 pub inline fn refract(wi: Vec3, n_in: Vec3, eta_in: Float, etap_out: ?*Float, wt_out: ?*Vec3) bool {
@@ -48,17 +42,13 @@ pub inline fn refract(wi: Vec3, n_in: Vec3, eta_in: Float, etap_out: ?*Float, wt
         cos_theta_i = -cos_theta_i;
         n = n.neg();
     }
-    const sin2_theta_i = types.fmax(0.0, m.cfFma(-cos_theta_i, cos_theta_i, 1.0));
+    const sin2_theta_i = types.fmax(0.0, (1.0 - types.fsqr(cos_theta_i)));
     const sin2_theta_t = sin2_theta_i / (eta * eta);
     if (sin2_theta_t >= 1.0) return false;
     const cos_theta_t = m.cfSqrt(1.0 - sin2_theta_t);
     if (wt_out) |wt| {
         const k = cos_theta_i / eta - cos_theta_t;
-        wt.* = Vec3.init(
-            m.cfFma(k, n.x, -wi.x / eta),
-            m.cfFma(k, n.y, -wi.y / eta),
-            m.cfFma(k, n.z, -wi.z / eta),
-        );
+        wt.* = wi.neg().div(eta).add(n.scale(k));
     }
     if (etap_out) |ep| ep.* = eta;
     return true;
@@ -73,15 +63,14 @@ pub inline fn frDielectric(cos_theta_i_in: Float, eta_in: Float) Float {
     }
     // Match Refract at the critical angle. Multiplying by the squared
     // reciprocal can change total internal reflection in either direction.
-    const sin2_t = m.cfFma(-cos_theta_i, cos_theta_i, 1.0) / types.fsqr(eta);
+    const sin2_t = (1.0 - types.fsqr(cos_theta_i)) / types.fsqr(eta);
     if (sin2_t >= 1.0) return 1.0;
     const cos_t = m.cfSafeSqrt(1.0 - sin2_t);
-    // CPU reference reuses the rounded incident product but contracts the
-    // transmitted product. Changing either changes the discrete BSDF PDF.
     const eci = eta * cos_theta_i;
     const r_parl = (eci - cos_t) / (eci + cos_t);
-    const r_perp = m.cfFma(-eta, cos_t, cos_theta_i) / m.cfFma(eta, cos_t, cos_theta_i);
-    return m.cfFma(r_parl, r_parl, types.fsqr(r_perp)) / 2.0;
+    const ect = eta * cos_t;
+    const r_perp = (cos_theta_i - ect) / (cos_theta_i + ect);
+    return (types.fsqr(r_parl) + types.fsqr(r_perp)) / 2.0;
 }
 
 // v4 pstd::complex divides first and takes the norm of the quotient.
@@ -253,7 +242,7 @@ pub const TrowbridgeReitz = struct {
         if (m.cfIsinf(tan2) or cos4 < 1e-16) return 0.0;
         const cx = vm.cosPhi(wm) / self.alpha_x;
         const sy = vm.sinPhi(wm) / self.alpha_y;
-        const one_plus_e = m.cfFma(tan2, m.cfFma(sy, sy, cx * cx), 1.0);
+        const one_plus_e = 1.0 + tan2 * (cx * cx + sy * sy);
         return 1.0 / (types.pi * self.alpha_x * self.alpha_y * cos4 * types.fsqr(one_plus_e));
     }
 
@@ -262,8 +251,8 @@ pub const TrowbridgeReitz = struct {
         if (m.cfIsinf(tan2)) return 0.0;
         const cx = vm.cosPhi(w) * self.alpha_x;
         const sy = vm.sinPhi(w) * self.alpha_y;
-        const alpha2 = m.cfFma(sy, sy, cx * cx);
-        return (m.cfSqrt(m.cfFma(alpha2, tan2, 1.0)) - 1.0) * 0.5;
+        const alpha2 = cx * cx + sy * sy;
+        return (m.cfSqrt(1.0 + alpha2 * tan2) - 1.0) * 0.5;
     }
 
     pub inline fn g1(self: TrowbridgeReitz, w: Vec3) Float {
@@ -275,7 +264,7 @@ pub const TrowbridgeReitz = struct {
     }
 
     pub inline fn dWm(self: TrowbridgeReitz, w: Vec3, wm: Vec3) Float {
-        return self.g1(w) / vm.absCosTheta(w) * self.d(wm) * m.cfFabs(Vec3.dotYFirst(w, wm));
+        return self.g1(w) / vm.absCosTheta(w) * self.d(wm) * m.cfFabs(Vec3.dot(w, wm));
     }
 
     pub inline fn pdf(self: TrowbridgeReitz, w: Vec3, wm: Vec3) Float {
@@ -283,11 +272,11 @@ pub const TrowbridgeReitz = struct {
     }
 
     pub inline fn sampleWm(self: TrowbridgeReitz, w: Vec3, u: Vec2) Vec3 {
-        var wh = Vec3.init(self.alpha_x * w.x, self.alpha_y * w.y, w.z).normYFirst();
+        var wh = Vec3.init(self.alpha_x * w.x, self.alpha_y * w.y, w.z).norm();
         if (wh.z < 0.0) wh = wh.neg();
 
         const t1 = if (wh.z < 0.99999)
-            Vec3.cross(Vec3.init(0.0, 0.0, 1.0), wh).normYFirst()
+            Vec3.cross(Vec3.init(0.0, 0.0, 1.0), wh).norm()
         else
             Vec3.init(1.0, 0.0, 0.0);
         const t2 = Vec3.cross(wh, t1);
@@ -296,23 +285,13 @@ pub const TrowbridgeReitz = struct {
         const px2 = p.x * p.x;
         const h = m.cfSqrt(types.fmax(0.0, 1.0 - px2));
         const t = (1.0 + wh.z) * 0.5;
-        const py = m.cfFma(1.0 - t, h, t * p.y);
+        const py = (1.0 - t) * h + t * p.y;
 
-        const p2 = m.cfFma(py, py, px2);
+        const p2 = px2 + py * py;
         const pz2 = 1.0 - p2;
         const pz: Float = if (pz2 > 0.0) m.cfSqrt(pz2) else 0.0;
-        const nh = Vec3.init(
-            m.cfFma(pz, wh.x, m.cfFma(py, t2.x, p.x * t1.x)),
-            m.cfFma(pz, wh.y, m.cfFma(py, t2.y, p.x * t1.y)),
-            m.cfFma(pz, wh.z, m.cfFma(py, t2.z, p.x * t1.z)),
-        );
-        const rx = self.alpha_x * nh.x;
-        const ry = self.alpha_y * nh.y;
-        const rz = types.fmax(1e-6, nh.z);
-        const xy2 = m.cfFma(rx, rx, ry * ry);
-        const rz2 = rz * rz;
-        const len = m.cfSqrt(xy2 + rz2);
-        return Vec3.init(rx / len, ry / len, rz / len);
+        const nh = t1.scale(p.x).add(t2.scale(py)).add(wh.scale(pz));
+        return Vec3.init(self.alpha_x * nh.x, self.alpha_y * nh.y, types.fmax(1e-6, nh.z)).norm();
     }
 };
 
@@ -823,17 +802,13 @@ inline fn dielectricFAndPdf(
     if (eta == 1.0 or tr.effectivelySmooth() or wo.z == 0.0 or wi.z == 0.0) return spec.specZero();
     const is_refl = vm.sameHemisphere(wo, wi);
     const etap: Float = if (is_refl) 1.0 else if (wo.z > 0.0) eta else (1.0 / eta);
-    var wm = Vec3.init(
-        m.cfFma(wi.x, etap, wo.x),
-        m.cfFma(wi.y, etap, wo.y),
-        m.cfFma(wi.z, etap, wo.z),
-    );
-    const wm_l2 = Vec3.dotYFirst(wm, wm);
+    var wm = wo.add(wi.scale(etap));
+    const wm_l2 = Vec3.dot(wm, wm);
     if (wm_l2 == 0.0) return spec.specZero();
     wm = wm.div(m.cfSqrt(wm_l2));
     if (wm.z < 0.0) wm = wm.neg();
-    const wi_dot = Vec3.dotYFirst(wi, wm);
-    const wo_dot = Vec3.dotYFirst(wo, wm);
+    const wi_dot = Vec3.dot(wi, wm);
+    const wo_dot = Vec3.dot(wo, wm);
     if (wi_dot * wi.z < 0.0 or wo_dot * wo.z < 0.0) return spec.specZero();
 
     const R = frDielectric(wo_dot, eta);
@@ -881,11 +856,7 @@ fn dielectricSampleF(
 ) BSDFSample {
     const smooth = (eta == 1.0) or tr.effectivelySmooth();
     const wm = if (smooth) Vec3.init(0.0, 0.0, 1.0) else tr.sampleWm(wo, u);
-    var wo_dot = wo.z;
-    if (!smooth) {
-        const zz = wo.z * wm.z;
-        wo_dot = m.cfFma(wo.x, wm.x, wo.y * wm.y) + zz;
-    }
+    const wo_dot = if (smooth) wo.z else Vec3.dot(wo, wm);
     const R = frDielectric(wo_dot, eta);
     const T = 1.0 - R;
     const pr: Float = if (sample_flags.hasReflection()) R else 0.0;
@@ -905,12 +876,7 @@ fn dielectricSampleF(
                 false,
             );
         }
-        const d2 = wo_dot + wo_dot;
-        const wi = Vec3.init(
-            m.cfFma(d2, wm.x, -wo.x),
-            m.cfFma(d2, wm.y, -wo.y),
-            m.cfFma(d2, wm.z, -wo.z),
-        );
+        const wi = reflect(wo, wm);
         if (!vm.sameHemisphere(wo, wi) or wo_dot == 0.0) return BSDFSample.invalid();
         const pdf_val = tr.pdf(wo, wm) / (4.0 * m.cfFabs(wo_dot)) * pr / (pr + pt);
         const f_val = tr.d(wm) * tr.g(wo, wi) * R / (4.0 * wi.z * wo.z);

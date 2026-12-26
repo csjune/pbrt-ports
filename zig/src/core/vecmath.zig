@@ -1283,7 +1283,7 @@ pub const SurfaceInteraction = struct {
 };
 
 pub inline fn frameFromShading(dpdu: Vec3, ns: Vec3) Frame {
-    const length = m.cfSqrt(m.cfFma(dpdu.z, dpdu.z, m.cfFma(dpdu.x, dpdu.x, dpdu.y * dpdu.y)));
+    const length = dpdu.len();
     if (!(length > 0.0) or !m.cfIsfinite(length)) return Frame.fromZ(ns);
     const x = dpdu.div(length);
     const f = Frame.fromXZ(x, ns);

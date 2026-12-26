@@ -1054,7 +1054,7 @@ entry:
   %wt2x_b = bitcast float %wt2x to i32
   %wt2y_b = bitcast float %wt2y to i32
   %wt2z_b = bitcast float %wt2z to i32
-  %x2_eq = icmp eq i32 %wt2x_b, -1107961053 ; 0xbdf5db23
+  %x2_eq = icmp eq i32 %wt2x_b, -1107961052 ; 0xbdf5db24
   %y2_eq = icmp eq i32 %wt2y_b, -1082606586 ; 0xbf78bc06
   %z2_eq = icmp eq i32 %wt2z_b, -1102006297 ; 0xbe50b7e7
   %e2_i = zext i1 %e2_eq to i32

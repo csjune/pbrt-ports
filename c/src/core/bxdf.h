@@ -15,13 +15,7 @@
  * ============================================================================ */
 
 PBRT_INLINE Vec3f pbrt_reflect(Vec3f wo, Vec3f n) {
-    Float d = cf_fma(wo.z, n.z, cf_fma(wo.x, n.x, wo.y * n.y));
-    Float d2 = d + d;
-    return (Vec3f){
-        cf_fma(d2, n.x, -wo.x),
-        cf_fma(d2, n.y, -wo.y),
-        cf_fma(d2, n.z, -wo.z)
-    };
+    return v3_sub(v3_scale(n, PBRT_F(2.0) * v3_dot(wo, n)), wo);
 }
 
 PBRT_INLINE bool pbrt_refract(Vec3f wi, Vec3f n, Float eta, Float *etap_out, Vec3f *wt_out) {
@@ -31,15 +25,13 @@ PBRT_INLINE bool pbrt_refract(Vec3f wi, Vec3f n, Float eta, Float *etap_out, Vec
         cos_theta_i = -cos_theta_i;
         n = v3_neg(n);
     }
-    Float sin2_theta_i = cf_max(PBRT_F(0.0), cf_fma(-cos_theta_i, cos_theta_i, PBRT_F(1.0)));
+    Float sin2_theta_i = cf_max(PBRT_F(0.0), (PBRT_F(1.0) - cf_sqr(cos_theta_i)));
     Float sin2_theta_t = sin2_theta_i / (eta * eta);
     if (sin2_theta_t >= PBRT_F(1.0)) return false;
     Float cos_theta_t = cf_sqrt(PBRT_F(1.0) - sin2_theta_t);
     if (wt_out) {
         Float k = cos_theta_i / eta - cos_theta_t;
-        *wt_out = vec3(cf_fma(k, n.x, -wi.x / eta),
-                       cf_fma(k, n.y, -wi.y / eta),
-                       cf_fma(k, n.z, -wi.z / eta));
+        *wt_out = v3_add(v3_div(v3_neg(wi), eta), v3_scale(n, k));
     }
     if (etap_out) *etap_out = eta;
     return true;
@@ -56,15 +48,15 @@ PBRT_INLINE Float pbrt_fr_dielectric(Float cos_theta_i, Float eta) {
     }
     /* Match Refract at the critical angle. Multiplying by the squared
        reciprocal can change total internal reflection in either direction. */
-    Float sin2_t = cf_fma(-cos_theta_i, cos_theta_i, PBRT_F(1.0)) / cf_sqr(eta);
+    Float sin2_t = (PBRT_F(1.0) - cf_sqr(cos_theta_i)) / cf_sqr(eta);
     if (sin2_t >= PBRT_F(1.0)) return PBRT_F(1.0);
     Float cos_t = cf_safe_sqrt(PBRT_F(1.0) - sin2_t);
-    /* CPU reference reuses the rounded incident product but contracts the
-       transmitted product. Changing either changes the discrete BSDF PDF. */
+    /* Both Fresnel products round before the sums used by the discrete PDF. */
     Float eci = eta * cos_theta_i;
     Float r_parl = (eci - cos_t) / (eci + cos_t);
-    Float r_perp = cf_fma(-eta, cos_t, cos_theta_i) / cf_fma(eta, cos_t, cos_theta_i);
-    return cf_fma(r_parl, r_parl, cf_sqr(r_perp)) / PBRT_F(2.0);
+    Float ect = eta * cos_t;
+    Float r_perp = (cos_theta_i - ect) / (cos_theta_i + ect);
+    return (cf_sqr(r_parl) + cf_sqr(r_perp)) / PBRT_F(2.0);
 }
 
 Float             pbrt_fr_complex_scalar(Float cos_theta_i, Float eta, Float k);
@@ -107,7 +99,7 @@ PBRT_INLINE Float tr_D(TrowbridgeReitz tr, Vec3f wm) {
     if (cf_isinf(tan2) || cos4 < PBRT_F(1e-16)) return PBRT_F(0.0);
     Float cx = pbrt_cos_phi(wm) / tr.alpha_x;
     Float sy = pbrt_sin_phi(wm) / tr.alpha_y;
-    Float one_plus_e = cf_fma(tan2, cf_fma(sy, sy, cx * cx), PBRT_F(1.0));
+    Float one_plus_e = PBRT_F(1.0) + tan2 * (cx * cx + sy * sy);
     return PBRT_F(1.0) / (PBRT_PI * tr.alpha_x * tr.alpha_y * cos4 * cf_sqr(one_plus_e));
 }
 
@@ -116,8 +108,8 @@ PBRT_INLINE Float tr_lambda(TrowbridgeReitz tr, Vec3f w) {
     if (cf_isinf(tan2)) return PBRT_F(0.0);
     Float cx = pbrt_cos_phi(w) * tr.alpha_x;
     Float sy = pbrt_sin_phi(w) * tr.alpha_y;
-    Float alpha2 = cf_fma(sy, sy, cx * cx);
-    return (cf_sqrt(cf_fma(alpha2, tan2, PBRT_F(1.0))) - PBRT_F(1.0)) * PBRT_F(0.5);
+    Float alpha2 = cx * cx + sy * sy;
+    return (cf_sqrt(PBRT_F(1.0) + alpha2 * tan2) - PBRT_F(1.0)) * PBRT_F(0.5);
 }
 
 PBRT_INLINE Float tr_G1(TrowbridgeReitz tr, Vec3f w) {
@@ -129,7 +121,7 @@ PBRT_INLINE Float tr_G(TrowbridgeReitz tr, Vec3f wo, Vec3f wi) {
 }
 
 PBRT_INLINE Float tr_D_wm(TrowbridgeReitz tr, Vec3f w, Vec3f wm) {
-    return tr_G1(tr, w) / pbrt_abs_cos_theta(w) * tr_D(tr, wm) * cf_fabs(v3_dot_y_first(w, wm));
+    return tr_G1(tr, w) / pbrt_abs_cos_theta(w) * tr_D(tr, wm) * cf_fabs(v3_dot(w, wm));
 }
 
 PBRT_INLINE Float tr_pdf(TrowbridgeReitz tr, Vec3f w, Vec3f wm) {
@@ -140,10 +132,10 @@ PBRT_INLINE Vec3f tr_sample_wm(TrowbridgeReitz tr, Vec3f w, Vec2f u) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-    Vec3f wh = v3_norm_y_first((Vec3f){ tr.alpha_x * w.x, tr.alpha_y * w.y, w.z });
+    Vec3f wh = v3_norm((Vec3f){ tr.alpha_x * w.x, tr.alpha_y * w.y, w.z });
     if (wh.z < PBRT_F(0.0)) wh = v3_neg(wh);
 
-    Vec3f t1 = (wh.z < PBRT_F(0.99999)) ? v3_norm_y_first(v3_cross(vec3(0, 0, 1), wh))
+    Vec3f t1 = (wh.z < PBRT_F(0.99999)) ? v3_norm(v3_cross(vec3(0, 0, 1), wh))
                                  : vec3(1, 0, 0);
     Vec3f t2 = v3_cross(wh, t1);
 
@@ -151,23 +143,13 @@ PBRT_INLINE Vec3f tr_sample_wm(TrowbridgeReitz tr, Vec3f w, Vec2f u) {
     Float px2 = p.x * p.x;
     Float h = cf_sqrt(cf_max(PBRT_F(0.0), PBRT_F(1.0) - px2));
     Float t = (PBRT_F(1.0) + wh.z) * PBRT_F(0.5);
-    Float py = cf_fma(PBRT_F(1.0) - t, h, t * p.y);
+    Float py = (PBRT_F(1.0) - t) * h + t * p.y;
 
-    Float p2 = cf_fma(py, py, px2);
+    Float p2 = px2 + py * py;
     Float pz2 = PBRT_F(1.0) - p2;
     Float pz = (pz2 > PBRT_F(0.0)) ? cf_sqrt(pz2) : PBRT_F(0.0);
-    Vec3f nh = {
-        cf_fma(pz, wh.x, cf_fma(py, t2.x, p.x * t1.x)),
-        cf_fma(pz, wh.y, cf_fma(py, t2.y, p.x * t1.y)),
-        cf_fma(pz, wh.z, cf_fma(py, t2.z, p.x * t1.z))
-    };
-    Float rx = tr.alpha_x * nh.x;
-    Float ry = tr.alpha_y * nh.y;
-    Float rz = cf_max(PBRT_F(1e-6), nh.z);
-    Float xy2 = cf_fma(rx, rx, ry * ry);
-    Float rz2 = rz * rz;
-    Float len = cf_sqrt(xy2 + rz2);
-    return (Vec3f){ rx / len, ry / len, rz / len };
+    Vec3f nh = v3_add(v3_add(v3_scale(t1, p.x), v3_scale(t2, py)), v3_scale(wh, pz));
+    return v3_norm(vec3(tr.alpha_x * nh.x, tr.alpha_y * nh.y, cf_max(PBRT_F(1e-6), nh.z)));
 }
 
 /* ============================================================================

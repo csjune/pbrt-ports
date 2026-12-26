@@ -117,8 +117,7 @@ define dso_local %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %a) nounwind m
   ret %struct.Vec3f %r
 }
 
-; Match the CPU reference's y*y-first length reduction for surface normals,
-; interaction outgoing directions, and microfacet hemisphere stretches.
+; Legacy reduction for traversal sites that still require y*y-first order.
 define dso_local %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
   %x = extractvalue %struct.Vec3f %v, 0
@@ -165,10 +164,8 @@ define dso_local %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %z) nounwin
 declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.sqrt.f32(float)
 
-; Local direction bits seed layered walks. The reference CPU rounds X
-; first for tangent projections, Y first for the normal and tangent length.
-; Keep camera, portal and other non-shading frames independent of this order.
-define internal float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %a, i1 %y_first) nounwind memory(none) alwaysinline {
+; The local frame uses ordinary vector dots, not the compensated normal dot.
+define dso_local float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %a) nounwind memory(none) alwaysinline {
 entry:
   %x = extractvalue %struct.Vec3f %v, 0
   %y = extractvalue %struct.Vec3f %v, 1
@@ -176,14 +173,34 @@ entry:
   %ax = extractvalue %struct.Vec3f %a, 0
   %ay = extractvalue %struct.Vec3f %a, 1
   %az = extractvalue %struct.Vec3f %a, 2
-  %v0 = select i1 %y_first, float %y, float %x
-  %a0 = select i1 %y_first, float %ay, float %ax
-  %v1 = select i1 %y_first, float %x, float %y
-  %a1 = select i1 %y_first, float %ax, float %ay
-  %first = fmul float %v0, %a0
-  %xy = call float @llvm.fma.f32(float %v1, float %a1, float %first)
-  %r = call float @llvm.fma.f32(float %z, float %az, float %xy)
+  %px = fmul float %x, %ax
+  %py = fmul float %y, %ay
+  %pz = fmul float %z, %az
+  %xy = fadd float %px, %py
+  %r = fadd float %xy, %pz
   ret float %r
+}
+
+; Stable visible-normal sampling requires separate rounding even on FMA targets.
+define dso_local %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %v, 0
+  %y = extractvalue %struct.Vec3f %v, 1
+  %z = extractvalue %struct.Vec3f %v, 2
+  %l2 = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %v)
+  %l = call float @llvm.sqrt.f32(float %l2)
+  %positive = fcmp ogt float %l, 0.0
+  %finite = fcmp olt float %l, 0x7FF0000000000000
+  %ok = and i1 %positive, %finite
+  br i1 %ok, label %normal, label %degenerate
+normal:
+  %nx = fdiv float %x, %l
+  %ny = fdiv float %y, %l
+  %nz = fdiv float %z, %l
+  %r = call %struct.Vec3f @pbrt_vec3_make(float %nx, float %ny, float %nz)
+  ret %struct.Vec3f %r
+degenerate:
+  ret %struct.Vec3f zeroinitializer
 }
 
 ; v4's Vector3f/Normal3f overload compensates the Y/Z sum. Do not use
@@ -223,20 +240,26 @@ entry:
   %tx = extractvalue %struct.Frame %fr, 1, 0
   %nx = extractvalue %struct.Frame %fr, 2, 0
   %px = fmul float %x, %sx
-  %qx = call float @llvm.fma.f32(float %y, float %tx, float %px)
-  %rx = call float @llvm.fma.f32(float %z, float %nx, float %qx)
+  %qx.mul = fmul float %y, %tx
+  %qx = fadd float %px, %qx.mul
+  %rx.mul = fmul float %z, %nx
+  %rx = fadd float %qx, %rx.mul
   %sy = extractvalue %struct.Frame %fr, 0, 1
   %ty = extractvalue %struct.Frame %fr, 1, 1
   %ny = extractvalue %struct.Frame %fr, 2, 1
   %py = fmul float %x, %sy
-  %qy = call float @llvm.fma.f32(float %y, float %ty, float %py)
-  %ry = call float @llvm.fma.f32(float %z, float %ny, float %qy)
+  %qy.mul = fmul float %y, %ty
+  %qy = fadd float %py, %qy.mul
+  %ry.mul = fmul float %z, %ny
+  %ry = fadd float %qy, %ry.mul
   %sz = extractvalue %struct.Frame %fr, 0, 2
   %tz = extractvalue %struct.Frame %fr, 1, 2
   %nz = extractvalue %struct.Frame %fr, 2, 2
   %pz = fmul float %x, %sz
-  %qz = call float @llvm.fma.f32(float %y, float %tz, float %pz)
-  %rz = call float @llvm.fma.f32(float %z, float %nz, float %qz)
+  %qz.mul = fmul float %y, %tz
+  %qz = fadd float %pz, %qz.mul
+  %rz.mul = fmul float %z, %nz
+  %rz = fadd float %qz, %rz.mul
   %r = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rz)
   ret %struct.Vec3f %r
 }
@@ -246,46 +269,28 @@ entry:
   %s = extractvalue %struct.Frame %fr, 0
   %t = extractvalue %struct.Frame %fr, 1
   %n = extractvalue %struct.Frame %fr, 2
-  %x = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %s, i1 false)
-  %y = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %t, i1 false)
-  %z = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %n, i1 true)
+  %x = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %s)
+  %y = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %t)
+  %z = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %n)
   %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
   ret %struct.Vec3f %r
 }
 
 define dso_local %struct.Vec3f @pbrt_bsdf_to_local_f_wi(%struct.Frame %fr, %struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
-  %s = extractvalue %struct.Frame %fr, 0
-  %t = extractvalue %struct.Frame %fr, 1
-  %n = extractvalue %struct.Frame %fr, 2
-  %x = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %s, i1 false)
-  %y = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %t, i1 false)
-  %z = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %n, i1 false)
-  %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
+  %r = call %struct.Vec3f @pbrt_bsdf_to_local(%struct.Frame %fr, %struct.Vec3f %v)
   ret %struct.Vec3f %r
 }
 
 define dso_local %struct.Vec3f @pbrt_bsdf_to_local_pdf_wo(%struct.Frame %fr, %struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
-  %s = extractvalue %struct.Frame %fr, 0
-  %t = extractvalue %struct.Frame %fr, 1
-  %n = extractvalue %struct.Frame %fr, 2
-  %x = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %s, i1 true)
-  %y = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %t, i1 true)
-  %z = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %n, i1 true)
-  %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
+  %r = call %struct.Vec3f @pbrt_bsdf_to_local(%struct.Frame %fr, %struct.Vec3f %v)
   ret %struct.Vec3f %r
 }
 
 define dso_local %struct.Vec3f @pbrt_bsdf_to_local_pdf_wi(%struct.Frame %fr, %struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
-  %s = extractvalue %struct.Frame %fr, 0
-  %t = extractvalue %struct.Frame %fr, 1
-  %n = extractvalue %struct.Frame %fr, 2
-  %x = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %s, i1 true)
-  %y = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %t, i1 true)
-  %z = call float @shading_dot(%struct.Vec3f %v, %struct.Vec3f %n, i1 false)
-  %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
+  %r = call %struct.Vec3f @pbrt_bsdf_to_local(%struct.Frame %fr, %struct.Vec3f %v)
   ret %struct.Vec3f %r
 }
 
@@ -293,7 +298,7 @@ entry:
 ; the tangent from y changes the local direction hashed by layered walks.
 define dso_local %struct.Frame @pbrt_shading_frame(%struct.Vec3f %dpdu, %struct.Vec3f %ns) nounwind memory(none) {
 entry:
-  %length2 = call float @shading_dot(%struct.Vec3f %dpdu, %struct.Vec3f %dpdu, i1 true)
+  %length2 = call float @pbrt_shading_dot(%struct.Vec3f %dpdu, %struct.Vec3f %dpdu)
   %valid = fcmp ogt float %length2, 0.0
   br i1 %valid, label %normalize, label %degenerate
 normalize:

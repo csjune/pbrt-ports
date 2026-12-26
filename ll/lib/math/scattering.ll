@@ -13,7 +13,6 @@ declare float @llvm.fabs.f32(float)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
 declare float @llvm.copysign.f32(float, float)
 declare <4 x float> @llvm.copysign.v4f32(<4 x float>, <4 x float>)
-declare float @llvm.fma.f32(float, float, float)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @llvm.floor.f32(float)
 declare float @llvm.roundeven.f32(float)
@@ -25,10 +24,9 @@ declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
-declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare float @pbrt_shading_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 
 ; ============================================================================
 ; Fast Zero-CRT Transcendentals (Branchless Cephes SinCos, Estrin Log)
@@ -56,16 +54,17 @@ entry:
   %nx = extractvalue %struct.Vec3f %n, 0
   %ny = extractvalue %struct.Vec3f %n, 1
   %nz = extractvalue %struct.Vec3f %n, 2
-  %yy = fmul float %wy, %ny
-  %xy = call float @llvm.fma.f32(float %wx, float %nx, float %yy)
-  %d = call float @llvm.fma.f32(float %wz, float %nz, float %xy)
+  %d = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %n)
   %d2 = fadd float %d, %d
   %nwx = fneg float %wx
   %nwy = fneg float %wy
   %nwz = fneg float %wz
-  %rx = call float @llvm.fma.f32(float %d2, float %nx, float %nwx)
-  %ry = call float @llvm.fma.f32(float %d2, float %ny, float %nwy)
-  %rz = call float @llvm.fma.f32(float %d2, float %nz, float %nwz)
+  %rx.prod = fmul float %d2, %nx
+  %rx = fadd float %rx.prod, %nwx
+  %ry.prod = fmul float %d2, %ny
+  %ry = fadd float %ry.prod, %nwy
+  %rz.prod = fmul float %d2, %nz
+  %rz = fadd float %rz.prod, %nwz
   %res = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rz)
   ret %struct.Vec3f %res
 }
@@ -81,8 +80,8 @@ entry:
   %ci = select i1 %lt0, float %nci, float %ci0
   %n = select i1 %lt0, %struct.Vec3f %nn, %struct.Vec3f %n_in
   ; Use the same critical-angle rounding for Fresnel and Refract.
-  %neg_ci = fneg float %ci
-  %s2i = call float @llvm.fma.f32(float %neg_ci, float %ci, float 1.0)
+  %ci2 = fmul float %ci, %ci
+  %s2i = fsub float 1.0, %ci2
   %s2i_c = call float @pbrt_clampf(float %s2i, float 0.0, float 1.0)
   %eta2 = fmul float %eta, %eta
   %s2t = fdiv float %s2i_c, %eta2
@@ -100,15 +99,17 @@ ok:
   %tx = fdiv float %wx, %neg_eta
   %ty = fdiv float %wy, %neg_eta
   %tz = fdiv float %wz, %neg_eta
-  %t1 = call %struct.Vec3f @pbrt_vec3_make(float %tx, float %ty, float %tz)
   %ci_over_e = fdiv float %ci, %eta
   %nf = fsub float %ci_over_e, %ct
   %nx = extractvalue %struct.Vec3f %n, 0
   %ny = extractvalue %struct.Vec3f %n, 1
   %nz = extractvalue %struct.Vec3f %n, 2
-  %wtx = call float @llvm.fma.f32(float %nf, float %nx, float %tx)
-  %wty = call float @llvm.fma.f32(float %nf, float %ny, float %ty)
-  %wtz = call float @llvm.fma.f32(float %nf, float %nz, float %tz)
+  %wtx.prod = fmul float %nf, %nx
+  %wtx = fadd float %wtx.prod, %tx
+  %wty.prod = fmul float %nf, %ny
+  %wty = fadd float %wty.prod, %ty
+  %wtz.prod = fmul float %nf, %nz
+  %wtz = fadd float %wtz.prod, %tz
   %wt = call %struct.Vec3f @pbrt_vec3_make(float %wtx, float %wty, float %wtz)
   store %struct.Vec3f %wt, ptr %out_wt, align 4
   %has_ep = icmp ne ptr %out_etap, null
@@ -129,8 +130,8 @@ entry:
   %eta = select i1 %lt0, float %inv_e, float %eta_in
   %ci = select i1 %lt0, float %nci, float %ci0
   ; Use the same critical-angle rounding for Fresnel and Refract.
-  %neg_ci = fneg float %ci
-  %s2i = call float @llvm.fma.f32(float %neg_ci, float %ci, float 1.0)
+  %ci2 = fmul float %ci, %ci
+  %s2i = fsub float 1.0, %ci2
   %eta2 = fmul float %eta, %eta
   %s2t = fdiv float %s2i, %eta2
   %tir = fcmp oge float %s2t, 1.0
@@ -140,17 +141,18 @@ ret1:
 compute:
   %c2t = fsub float 1.0, %s2t
   %ct = call float @lml_safe_sqrtf(float %c2t)
-  ; v4 CPU reuses the rounded incident product but fuses the transmitted one.
+  ; The two rounded products feed both Fresnel ratios.
   %eci = fmul float %eta, %ci
-  %neg_eta = fneg float %eta
+  %ect = fmul float %eta, %ct
   %rp_n = fsub float %eci, %ct
   %rp_d = fadd float %eci, %ct
-  %rs_n = call float @llvm.fma.f32(float %neg_eta, float %ct, float %ci)
-  %rs_d = call float @llvm.fma.f32(float %eta, float %ct, float %ci)
+  %rs_n = fsub float %ci, %ect
+  %rs_d = fadd float %ci, %ect
   %parallel = fdiv float %rp_n, %rp_d
   %perpendicular = fdiv float %rs_n, %rs_d
   %rs2 = fmul float %perpendicular, %perpendicular
-  %sum = call float @llvm.fma.f32(float %parallel, float %parallel, float %rs2)
+  %sum.prod = fmul float %parallel, %parallel
+  %sum = fadd float %sum.prod, %rs2
   %res = fmul float %sum, 0.5
   ret float %res
 }
@@ -409,8 +411,10 @@ eval:
   %x = fdiv float %cp, %ax
   %y = fdiv float %sp, %ay
   %x2 = fmul float %x, %x
-  %xy = call float @llvm.fma.f32(float %y, float %y, float %x2)
-  %t = call float @llvm.fma.f32(float %tan2, float %xy, float 1.0)
+  %xy.prod = fmul float %y, %y
+  %xy = fadd float %xy.prod, %x2
+  %t.prod = fmul float %tan2, %xy
+  %t = fadd float %t.prod, 1.0
   %t2 = fmul float %t, %t
   %u = fmul float 0x400921FB60000000, %ax
   %v = fmul float %u, %ay
@@ -438,8 +442,10 @@ eval:
   %x = fmul float %cp, %ax
   %y = fmul float %sp, %ay
   %x2 = fmul float %x, %x
-  %alpha2 = call float @llvm.fma.f32(float %y, float %y, float %x2)
-  %s = call float @llvm.fma.f32(float %alpha2, float %tan2, float 1.0)
+  %alpha2.prod = fmul float %y, %y
+  %alpha2 = fadd float %alpha2.prod, %x2
+  %s.prod = fmul float %alpha2, %tan2
+  %s = fadd float %s.prod, 1.0
   %sq = call float @llvm.sqrt.f32(float %s)
   %diff = fsub float %sq, 1.0
   %res = fmul float %diff, 0.5
@@ -475,14 +481,7 @@ ret0:
 compute:
   %g1 = call float @pbrt_tr_g1(%struct.TrowbridgeReitz %tr, %struct.Vec3f %w)
   %d = call float @pbrt_tr_d(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wm)
-  %wx = extractvalue %struct.Vec3f %w, 0
-  %wy = extractvalue %struct.Vec3f %w, 1
-  %wmx = extractvalue %struct.Vec3f %wm, 0
-  %wmy = extractvalue %struct.Vec3f %wm, 1
-  %wmz = extractvalue %struct.Vec3f %wm, 2
-  %yy = fmul float %wy, %wmy
-  %xy = call float @llvm.fma.f32(float %wx, float %wmx, float %yy)
-  %dot = call float @llvm.fma.f32(float %wz, float %wmz, float %xy)
+  %dot = call float @pbrt_shading_dot(%struct.Vec3f %w, %struct.Vec3f %wm)
   %adot = call float @llvm.fabs.f32(float %dot)
   %visible = fdiv float %g1, %awz
   %weighted = fmul float %visible, %d
@@ -506,7 +505,7 @@ entry:
   %hx = fmul float %ax, %wx
   %hy = fmul float %ay, %wy
   %wh_raw = call %struct.Vec3f @pbrt_vec3_make(float %hx, float %hy, float %wz)
-  %wh0 = call %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %wh_raw)
+  %wh0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %wh_raw)
   %wh0z = extractvalue %struct.Vec3f %wh0, 2
   %negz = fcmp olt float %wh0z, 0.0
   %nwh0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wh0)
@@ -517,7 +516,7 @@ entry:
   br i1 %tilted, label %basis, label %warp
 basis:
   %t = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f %wh)
-  %unit = call %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %t)
+  %unit = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %t)
   br label %warp
 warp:
   %t1 = phi %struct.Vec3f [ %unit, %basis ], [ { float 1.0, float 0.0, float 0.0 }, %entry ]
@@ -532,8 +531,10 @@ warp:
   %a = fmul float %opwz, 0.5
   %b = fsub float 1.0, %a
   %apy0 = fmul float %a, %py0
-  %py = call float @llvm.fma.f32(float %b, float %h, float %apy0)
-  %p2 = call float @llvm.fma.f32(float %py, float %py, float %px2)
+  %py.prod = fmul float %b, %h
+  %py = fadd float %py.prod, %apy0
+  %p2.prod = fmul float %py, %py
+  %p2 = fadd float %p2.prod, %px2
   %pz2 = fsub float 1.0, %p2
   %pz = call float @lml_safe_sqrtf(float %pz2)
   %t1x = extractvalue %struct.Vec3f %t1, 0
@@ -547,18 +548,25 @@ warp:
   %pt1x = fmul float %px, %t1x
   %pt1y = fmul float %px, %t1y
   %pt1z = fmul float %px, %t1z
-  %nhx0 = call float @llvm.fma.f32(float %py, float %t2x, float %pt1x)
-  %nhy0 = call float @llvm.fma.f32(float %py, float %t2y, float %pt1y)
-  %nhz0 = call float @llvm.fma.f32(float %py, float %t2z, float %pt1z)
-  %nhx = call float @llvm.fma.f32(float %pz, float %whx, float %nhx0)
-  %nhy = call float @llvm.fma.f32(float %pz, float %why, float %nhy0)
-  %nhz = call float @llvm.fma.f32(float %pz, float %whz, float %nhz0)
+  %nhx0.prod = fmul float %py, %t2x
+  %nhx0 = fadd float %nhx0.prod, %pt1x
+  %nhy0.prod = fmul float %py, %t2y
+  %nhy0 = fadd float %nhy0.prod, %pt1y
+  %nhz0.prod = fmul float %py, %t2z
+  %nhz0 = fadd float %nhz0.prod, %pt1z
+  %nhx.prod = fmul float %pz, %whx
+  %nhx = fadd float %nhx.prod, %nhx0
+  %nhy.prod = fmul float %pz, %why
+  %nhy = fadd float %nhy.prod, %nhy0
+  %nhz.prod = fmul float %pz, %whz
+  %nhz = fadd float %nhz.prod, %nhz0
   ; Unstretch back to ellipsoid (wm.z > 0 matching pbrt-v4, with rz*rz rounded separately)
   %fx = fmul float %ax, %nhx
   %fy = fmul float %ay, %nhy
   %fz = call float @pbrt_clampf(float %nhz, float 0x3EB0C6F7A0000000, float 0x7FF0000000000000)
   %fy2 = fmul float %fy, %fy
-  %xy2 = call float @llvm.fma.f32(float %fx, float %fx, float %fy2)
+  %xy2.prod = fmul float %fx, %fx
+  %xy2 = fadd float %xy2.prod, %fy2
   %fz2 = fmul float %fz, %fz
   %l2 = fadd float %xy2, %fz2
   %len = call float @llvm.sqrt.f32(float %l2)

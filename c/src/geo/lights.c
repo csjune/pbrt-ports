@@ -2132,7 +2132,7 @@ PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ct
     case PBRT_LIGHT_POINT: {
         Vec3f p = xf_point(&l->render_from_light, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)));
         Vec3f d = v3_sub(p, ctx.p);
-        Float d2 = v3_dot_y_first(d, d);
+        Float d2 = v3_len_sq(d);
         if (d2 == PBRT_F(0.0)) return out;
         out.wi = v3_div(d, cf_sqrt(d2));
         out.L = spec_splat(l->scale / d2) * pbrt_spec_param_sample_tabulated(&l->spec, swl);
@@ -2257,7 +2257,7 @@ PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ct
         if (!ss.valid || !(ss.pdf > PBRT_F(0.0)))
             return out;
         Vec3f d = v3_sub(ss.p, ctx.p);
-        Float d2 = v3_dot_y_first(d, d);
+        Float d2 = v3_len_sq(d);
         if (d2 == PBRT_F(0.0)) return out;
         if (area_alpha_masked(l, ss.p, ss.uv, alpha_fn, alpha_ctx))
             return out;

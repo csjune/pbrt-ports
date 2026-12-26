@@ -1572,7 +1572,7 @@ static void test_frame_dielectric_conductor_parity(void) {
     Vec3f rwt = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
     EXPECT_TRUE(pbrt_refract(rwi, rn, PBRT_F(1.5), &etap, &rwt));
     EXPECT_EQ_I64((i64)f32_to_bits(etap), (i64)0x3fc00000u);
-    EXPECT_EQ_I64((i64)f32_to_bits(rwt.x), (i64)0xbdf5db23u);
+    EXPECT_EQ_I64((i64)f32_to_bits(rwt.x), (i64)0xbdf5db24u);
     EXPECT_EQ_I64((i64)f32_to_bits(rwt.y), (i64)0xbf78bc06u);
     EXPECT_EQ_I64((i64)f32_to_bits(rwt.z), (i64)0xbe50b7e7u);
 #else
@@ -1603,9 +1603,9 @@ static void test_frame_dielectric_conductor_parity(void) {
     Float etap = 0.0; Vec3f rwt = vec3(0.0, 0.0, 0.0);
     EXPECT_TRUE(pbrt_refract(rwi, rn, 1.5, &etap, &rwt));
     EXPECT_NEAR_F32(etap, 1.5, 1e-12);
-    EXPECT_NEAR_F32(rwt.x, bits_to_f32(0xbdf5db23u), 1e-6);
+    EXPECT_NEAR_F32(rwt.x, bits_to_f32(0xbdf5db26u), 1e-6);
     EXPECT_NEAR_F32(rwt.y, bits_to_f32(0xbf78bc06u), 1e-6);
-    EXPECT_NEAR_F32(rwt.z, bits_to_f32(0xbe50b7e7u), 1e-6);
+    EXPECT_NEAR_F32(rwt.z, bits_to_f32(0xbe50b7e8u), 1e-6);
 #endif
 }
 

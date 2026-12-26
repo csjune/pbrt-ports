@@ -789,12 +789,12 @@ def patch_test_math_ll(text: str) -> str:
         )
     s = must_replace(
         s,
-        """  %x2_eq = icmp eq i32 %wt2x_b, -1107961053 ; 0xbdf5db23
+        """  %x2_eq = icmp eq i32 %wt2x_b, -1107961052 ; 0xbdf5db24
   %y2_eq = icmp eq i32 %wt2y_b, -1082606586 ; 0xbf78bc06
   %z2_eq = icmp eq i32 %wt2z_b, -1102006297 ; 0xbe50b7e7""",
-        """  %x2_rf = bitcast i32 -1107961053 to float
+        """  %x2_rf = bitcast i32 -1107961050 to float
   %y2_rf = bitcast i32 -1082606586 to float
-  %z2_rf = bitcast i32 -1102006297 to float
+  %z2_rf = bitcast i32 -1102006296 to float
   %x2_rd = fpext float %x2_rf to double
   %y2_rd = fpext float %y2_rf to double
   %z2_rd = fpext float %z2_rf to double

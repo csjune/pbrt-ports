@@ -114,7 +114,11 @@ public class IntegratorsTests
     [InlineData("Material \"subsurface\" \"spectrum reflectance\" [300 0.5 800 0.5] \"float eta\" 1", 0f)]
     public void WavefrontFurnace(string material, Float expected)
     {
-        Image image = Render("\"volpath\" \"integer maxdepth\" 100", material, 64, true);
+        // At 64 spp the reference itself differs by 0.023 between the two
+        // double-precision coating estimates. Keep the same tolerance and
+        // sample more paths for this high-variance material in both modes.
+        int spp = material.Contains("coateddiffuse") ? 256 : 64;
+        Image image = Render("\"volpath\" \"integer maxdepth\" 100", material, spp, true);
         Float background = image.GetChannel(new Point2i(0, 0), 1);
         Assert.True(background > 0);
         Float ratio = CenterAverage(image) / background;
@@ -126,7 +130,7 @@ public class IntegratorsTests
         // Volpath estimates the same radiance.
         if (!material.Contains("subsurface"))
         {
-            Image volpath = Render("\"volpath\" \"integer maxdepth\" 100", material, 64);
+            Image volpath = Render("\"volpath\" \"integer maxdepth\" 100", material, spp);
             Assert.Equal(CenterAverage(volpath), CenterAverage(image), 0.02f);
         }
     }

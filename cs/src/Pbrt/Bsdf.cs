@@ -16,19 +16,6 @@ public struct BSDF
     private InlineBxDF bxdf;
     private readonly Frame shadingFrame;
 
-    // Local direction bits seed layered walks. Match the reference CPU's
-    // first rounded product (X on the tangents, Y on the normal and length).
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float TangentDot(Vector3f v, Vector3f t) =>
-        FMA(v.z, t.z, FMA(v.y, t.y, v.x * t.x));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float NormalDot(Vector3f v, Vector3f n) =>
-        FMA(v.z, n.z, FMA(v.x, n.x, v.y * n.y));
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector3f NormalizeTangent(Vector3f t) => t / FMath.Sqrt(NormalDot(t, t));
-
     // BSDF Public Methods
     public BSDF() { }
 
@@ -36,14 +23,14 @@ public struct BSDF
     public BSDF(Normal3f ns, Vector3f dpdus, BxDF bxdf)
     {
         this.bxdf = InlineBxDF.CreateFallback(bxdf);
-        shadingFrame = Frame.FromXZ(NormalizeTangent(dpdus), new Vector3f(ns));
+        shadingFrame = Frame.FromXZ(Normalize(dpdus), new Vector3f(ns));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal BSDF(Normal3f ns, Vector3f dpdus, in InlineBxDF bxdf)
     {
         this.bxdf = bxdf;
-        shadingFrame = Frame.FromXZ(NormalizeTangent(dpdus), new Vector3f(ns));
+        shadingFrame = Frame.FromXZ(Normalize(dpdus), new Vector3f(ns));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -59,27 +46,15 @@ public struct BSDF
     public readonly BxDFFlags Flags() => bxdf.Flags();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Vector3f RenderToLocal(Vector3f v) =>
-        new(TangentDot(v, shadingFrame.x), TangentDot(v, shadingFrame.y), NormalDot(v, shadingFrame.z));
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Vector3f RenderToLocalF_Wi(Vector3f v) =>
-        new(TangentDot(v, shadingFrame.x), TangentDot(v, shadingFrame.y), TangentDot(v, shadingFrame.z));
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Vector3f RenderToLocalPDF_Wo(Vector3f v) =>
-        new(NormalDot(v, shadingFrame.x), NormalDot(v, shadingFrame.y), NormalDot(v, shadingFrame.z));
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Vector3f RenderToLocalPDF_Wi(Vector3f v) =>
-        new(NormalDot(v, shadingFrame.x), NormalDot(v, shadingFrame.y), TangentDot(v, shadingFrame.z));
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly Vector3f LocalToRender(Vector3f v)
-    {
-        // CPU FromLocal rounds the tangent product first. The transmitted
-        // direction feeds both the next intersection and the cosine weight.
-        ref readonly Frame f = ref shadingFrame;
-        return new Vector3f(FMA(v.z, f.z.x, FMA(v.y, f.y.x, v.x * f.x.x)),
-                            FMA(v.z, f.z.y, FMA(v.y, f.y.y, v.x * f.x.y)),
-                            FMA(v.z, f.z.z, FMA(v.y, f.y.z, v.x * f.x.z)));
-    }
+    public readonly Vector3f RenderToLocal(Vector3f v) => shadingFrame.ToLocal(v);
+
+    // PDF and f must hash the same local inputs, including the low bits.
+    public readonly Vector3f RenderToLocalF_Wi(Vector3f v) => RenderToLocal(v);
+    public readonly Vector3f RenderToLocalPDF_Wo(Vector3f v) => RenderToLocal(v);
+    public readonly Vector3f RenderToLocalPDF_Wi(Vector3f v) => RenderToLocal(v);
+
+    public readonly Vector3f LocalToRender(Vector3f v) =>
+        v.x * shadingFrame.x + v.y * shadingFrame.y + v.z * shadingFrame.z;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly SampledSpectrum f(Vector3f woRender, Vector3f wiRender,
@@ -87,18 +62,18 @@ public struct BSDF
     {
         if (bxdf.kind == BxDFKind.Diffuse)
         {
-            Float cosThetaO = NormalDot(woRender, shadingFrame.z);
+            Float cosThetaO = Dot(woRender, shadingFrame.z);
             if (cosThetaO == 0)
                 return default;
-            Float cosThetaI = NormalDot(wiRender, shadingFrame.z);
+            Float cosThetaI = Dot(wiRender, shadingFrame.z);
             return cosThetaO * cosThetaI > 0 ? bxdf.DiffuseR * InvPi : default;
         }
         if (bxdf.kind == BxDFKind.DiffuseTransmission)
         {
-            Float cosThetaO = NormalDot(woRender, shadingFrame.z);
+            Float cosThetaO = Dot(woRender, shadingFrame.z);
             if (cosThetaO == 0)
                 return default;
-            Float cosThetaI = NormalDot(wiRender, shadingFrame.z);
+            Float cosThetaI = Dot(wiRender, shadingFrame.z);
             return (cosThetaO * cosThetaI > 0 ? bxdf.DiffuseR : bxdf.DiffuseTransT) * InvPi;
         }
         Vector3f wi = RenderToLocalF_Wi(wiRender), wo = RenderToLocal(woRender);
@@ -116,13 +91,13 @@ public struct BSDF
     {
         if (bxdf.kind == BxDFKind.Diffuse)
         {
-            Float cosThetaO = NormalDot(woRender, shadingFrame.z);
+            Float cosThetaO = Dot(woRender, shadingFrame.z);
             if (cosThetaO == 0)
             {
                 pdf = 0;
                 return default;
             }
-            Float cosThetaI = NormalDot(wiRender, shadingFrame.z);
+            Float cosThetaI = Dot(wiRender, shadingFrame.z);
             if (cosThetaO * cosThetaI <= 0)
             {
                 pdf = 0;
@@ -133,13 +108,13 @@ public struct BSDF
         }
         if (bxdf.kind == BxDFKind.DiffuseTransmission)
         {
-            Float cosThetaO = NormalDot(woRender, shadingFrame.z);
+            Float cosThetaO = Dot(woRender, shadingFrame.z);
             if (cosThetaO == 0)
             {
                 pdf = 0;
                 return default;
             }
-            Float cosThetaI = NormalDot(wiRender, shadingFrame.z);
+            Float cosThetaI = Dot(wiRender, shadingFrame.z);
             bool same = cosThetaO * cosThetaI > 0;
             Float pr = (sampleFlags & BxDFReflTransFlags.Reflection) != 0 ? bxdf.DiffuseR.MaxComponentValue() : 0;
             Float pt = (sampleFlags & BxDFReflTransFlags.Transmission) != 0 ? bxdf.DiffuseTransT.MaxComponentValue() : 0;
@@ -184,7 +159,7 @@ public struct BSDF
                 sample = default;
                 return false;
             }
-            Float cosThetaO = NormalDot(woRender, shadingFrame.z);
+            Float cosThetaO = Dot(woRender, shadingFrame.z);
             if (cosThetaO == 0)
             {
                 sample = default;
@@ -235,10 +210,10 @@ public struct BSDF
         {
             if ((sampleFlags & BxDFReflTransFlags.Reflection) == 0)
                 return 0;
-            Float cosThetaO = NormalDot(woRender, shadingFrame.z);
+            Float cosThetaO = Dot(woRender, shadingFrame.z);
             if (cosThetaO == 0)
                 return 0;
-            Float cosThetaI = NormalDot(wiRender, shadingFrame.z);
+            Float cosThetaI = Dot(wiRender, shadingFrame.z);
             return cosThetaO * cosThetaI > 0 ? (FMath.Abs(cosThetaI) * InvPi) : 0;
         }
         Vector3f wo = RenderToLocalPDF_Wo(woRender), wi = RenderToLocalPDF_Wi(wiRender);

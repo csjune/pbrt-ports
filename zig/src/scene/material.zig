@@ -99,52 +99,26 @@ pub const BSDF = struct {
         return self.bxdf != .none;
     }
 
-    /// Local direction bits seed layered walks. The reference CPU rounds
-    /// X first on both tangents, Y first on the normal and tangent length.
+    /// PDF and f must hash the same local inputs, including the low bits.
     pub inline fn toLocal(self: *const BSDF, v: Vec3) Vec3 {
-        const frame = self.shading_frame;
-        return Vec3.init(
-            m.cfFma(v.z, frame.x.z, m.cfFma(v.y, frame.x.y, v.x * frame.x.x)),
-            m.cfFma(v.z, frame.y.z, m.cfFma(v.y, frame.y.y, v.x * frame.y.x)),
-            m.cfFma(v.z, frame.z.z, m.cfFma(v.x, frame.z.x, v.y * frame.z.y)),
-        );
+        return self.shading_frame.toLocal(v);
     }
 
     pub inline fn toLocalFWi(self: *const BSDF, v: Vec3) Vec3 {
-        const frame = self.shading_frame;
-        return Vec3.init(
-            m.cfFma(v.z, frame.x.z, m.cfFma(v.y, frame.x.y, v.x * frame.x.x)),
-            m.cfFma(v.z, frame.y.z, m.cfFma(v.y, frame.y.y, v.x * frame.y.x)),
-            m.cfFma(v.z, frame.z.z, m.cfFma(v.y, frame.z.y, v.x * frame.z.x)),
-        );
+        return self.toLocal(v);
     }
 
     pub inline fn toLocalPdfWo(self: *const BSDF, v: Vec3) Vec3 {
-        const frame = self.shading_frame;
-        return Vec3.init(
-            m.cfFma(v.z, frame.x.z, m.cfFma(v.x, frame.x.x, v.y * frame.x.y)),
-            m.cfFma(v.z, frame.y.z, m.cfFma(v.x, frame.y.x, v.y * frame.y.y)),
-            m.cfFma(v.z, frame.z.z, m.cfFma(v.x, frame.z.x, v.y * frame.z.y)),
-        );
+        return self.toLocal(v);
     }
 
     pub inline fn toLocalPdfWi(self: *const BSDF, v: Vec3) Vec3 {
-        const frame = self.shading_frame;
-        return Vec3.init(
-            m.cfFma(v.z, frame.x.z, m.cfFma(v.x, frame.x.x, v.y * frame.x.y)),
-            m.cfFma(v.z, frame.y.z, m.cfFma(v.x, frame.y.x, v.y * frame.y.y)),
-            m.cfFma(v.z, frame.z.z, m.cfFma(v.y, frame.z.y, v.x * frame.z.x)),
-        );
+        return self.toLocal(v);
     }
 
-    /// Match the CPU FromLocal reduction without changing non-BSDF frames.
     pub inline fn fromLocal(self: *const BSDF, v: Vec3) Vec3 {
         const frame = self.shading_frame;
-        return Vec3.init(
-            m.cfFma(v.z, frame.z.x, m.cfFma(v.y, frame.y.x, v.x * frame.x.x)),
-            m.cfFma(v.z, frame.z.y, m.cfFma(v.y, frame.y.y, v.x * frame.x.y)),
-            m.cfFma(v.z, frame.z.z, m.cfFma(v.y, frame.y.z, v.x * frame.x.z)),
-        );
+        return frame.x.scale(v.x).add(frame.y.scale(v.y)).add(frame.z.scale(v.z));
     }
 
     pub inline fn flags(self: *const BSDF) BxDFFlags {
@@ -187,9 +161,9 @@ pub const BSDF = struct {
         if (self.bxdf == .none) return spec.specZero();
         // World-space fast path for DiffuseBxDF (1 dot each with shading normal, skips 3-axis toLocal)
         if (self.bxdf == .diffuse) {
-            const cos_o = Vec3.dotYFirst(wo_render, self.shading_frame.z);
+            const cos_o = Vec3.dot(wo_render, self.shading_frame.z);
             if (cos_o == 0.0) return spec.specZero();
-            const cos_i = Vec3.dotYFirst(wi_render, self.shading_frame.z);
+            const cos_i = Vec3.dot(wi_render, self.shading_frame.z);
             return if (cos_o * cos_i > 0.0)
                 (self.bxdf.diffuse.r * spec.specSplat(types.inv_pi))
             else
@@ -211,9 +185,9 @@ pub const BSDF = struct {
         if (self.bxdf == .none) return 0.0;
         if (self.bxdf == .diffuse) {
             if (!refl_trans.hasReflection()) return 0.0;
-            const cos_o = Vec3.dotYFirst(wo_render, self.shading_frame.z);
+            const cos_o = Vec3.dot(wo_render, self.shading_frame.z);
             if (cos_o == 0.0) return 0.0;
-            const cos_i = Vec3.dotYFirst(wi_render, self.shading_frame.z);
+            const cos_i = Vec3.dot(wi_render, self.shading_frame.z);
             return if (cos_o * cos_i > 0.0) (m.cfFabs(cos_i) * types.inv_pi) else 0.0;
         }
         const wo = self.toLocalPdfWo(wo_render);
@@ -235,12 +209,12 @@ pub const BSDF = struct {
             return spec.specZero();
         }
         if (self.bxdf == .diffuse) {
-            const cos_o = Vec3.dotYFirst(wo_render, self.shading_frame.z);
+            const cos_o = Vec3.dot(wo_render, self.shading_frame.z);
             if (cos_o == 0.0) {
                 if (out_pdf) |p| p.* = 0.0;
                 return spec.specZero();
             }
-            const cos_i = Vec3.dotYFirst(wi_render, self.shading_frame.z);
+            const cos_i = Vec3.dot(wi_render, self.shading_frame.z);
             if (cos_o * cos_i > 0.0) {
                 if (out_pdf) |p| {
                     p.* = if (refl_trans.hasReflection()) (m.cfFabs(cos_i) * types.inv_pi) else 0.0;

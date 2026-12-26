@@ -58,7 +58,6 @@ declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare float @llvm.floor.f32(float)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare i1 @llvm.expect.i1(i1, i1)
-declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare <4 x float> @lml_exp4f(<4 x float>)
@@ -92,6 +91,8 @@ declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
+declare float @pbrt_shading_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
@@ -1265,19 +1266,19 @@ eval:
   %den = fmul float %c4, %cos_i
   %den_bad = fcmp ule float %den, 0.0
   %sum_w = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %wo, %struct.Vec3f %wi)
-  %sw2 = call float @pbrt_vec3_dot(%struct.Vec3f %sum_w, %struct.Vec3f %sum_w)
+  %sw2 = call float @pbrt_shading_dot(%struct.Vec3f %sum_w, %struct.Vec3f %sum_w)
   %sw_bad = fcmp ule float %sw2, 0.0
   %bad = or i1 %den_bad, %sw_bad
   br i1 %bad, label %ret0, label %eval_ok
 eval_ok:
-  %wm0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %sum_w)
+  %wm0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %sum_w)
   %wmz = extractvalue %struct.Vec3f %wm0, 2
   %neg_wm = fcmp olt float %wmz, 0.0
   %nwm = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wm0)
   %wm = select i1 %neg_wm, %struct.Vec3f %nwm, %struct.Vec3f %wm0
   %d = call float @pbrt_tr_d(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wm)
   %g = call float @pbrt_tr_g(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec3f %wi)
-  %wo_wm = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
+  %wo_wm = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %awo_wm = call float @llvm.fabs.f32(float %wo_wm)
   %F = call <4 x float> @fresnel_complex_spec4(float %awo_wm, <4 x float> %eta, <4 x float> %k)
   %dg = fmul float %d, %g
@@ -1301,16 +1302,16 @@ ret0:
   ret float 0.0
 eval:
   %sum_w = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %wo, %struct.Vec3f %wi)
-  %sw2 = call float @pbrt_vec3_dot(%struct.Vec3f %sum_w, %struct.Vec3f %sum_w)
+  %sw2 = call float @pbrt_shading_dot(%struct.Vec3f %sum_w, %struct.Vec3f %sum_w)
   %sw_bad = fcmp ule float %sw2, 0.0
   br i1 %sw_bad, label %ret0, label %eval_ok
 eval_ok:
-  %wm0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %sum_w)
+  %wm0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %sum_w)
   %wmz = extractvalue %struct.Vec3f %wm0, 2
   %neg_wm = fcmp olt float %wmz, 0.0
   %nwm = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wm0)
   %wm = select i1 %neg_wm, %struct.Vec3f %nwm, %struct.Vec3f %wm0
-  %dot = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
+  %dot = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %adot = call float @llvm.fabs.f32(float %dot)
   %cos_o = call float @llvm.fabs.f32(float %woz)
   %den_bad0 = fcmp ule float %adot, 0.0
@@ -1352,12 +1353,12 @@ eval:
   %den = fmul float %c4, %cos_i
   %den_bad = fcmp ule float %den, 0.0
   %sum_w = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %wo, %struct.Vec3f %wi)
-  %sw2 = call float @pbrt_vec3_dot(%struct.Vec3f %sum_w, %struct.Vec3f %sum_w)
+  %sw2 = call float @pbrt_shading_dot(%struct.Vec3f %sum_w, %struct.Vec3f %sum_w)
   %sw_bad = fcmp ule float %sw2, 0.0
   %bad = or i1 %den_bad, %sw_bad
   br i1 %bad, label %ret0, label %eval_ok
 eval_ok:
-  %wm0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %sum_w)
+  %wm0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %sum_w)
   %wmz = extractvalue %struct.Vec3f %wm0, 2
   %neg_wm = fcmp olt float %wmz, 0.0
   %nwm = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wm0)
@@ -1367,7 +1368,7 @@ eval_ok:
   %li = call float @pbrt_tr_lambda(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wi)
   %lo1 = fadd float 1.0, %lo
   %loli1 = fadd float %lo1, %li
-  %wo_wm = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
+  %wo_wm = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %awo_wm = call float @llvm.fabs.f32(float %wo_wm)
   %F = call <4 x float> @fresnel_complex_spec4(float %awo_wm, <4 x float> %eta, <4 x float> %k)
   %gden = fmul float %loli1, %den
@@ -1427,7 +1428,7 @@ ok_r:
   %cos_i = call float @llvm.fabs.f32(float %wiz)
   %c4 = fmul float 4.0, %cos_o
   %den = fmul float %c4, %cos_i
-  %wo_wm = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
+  %wo_wm = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %awo_wm = call float @llvm.fabs.f32(float %wo_wm)
   %den_bad = fcmp ule float %den, 0.0
   %dot_bad = fcmp ule float %awo_wm, 0.0
@@ -1468,7 +1469,7 @@ define internal {float, float} @dielectric_lobe(%struct.Vec3f %wo, %struct.Vec3f
 entry:
   %woz = extractvalue %struct.Vec3f %wo, 2
   %wiz = extractvalue %struct.Vec3f %wi, 2
-  %di = call float @pbrt_vec3_dot(%struct.Vec3f %wi, %struct.Vec3f %wm)
+  %di = call float @pbrt_shading_dot(%struct.Vec3f %wi, %struct.Vec3f %wm)
   %side_o = fmul float %do, %woz
   %side_i = fmul float %di, %wiz
   %bad_o = fcmp ult float %side_o, 0.0
@@ -1571,22 +1572,25 @@ half_vector:
   %woy = extractvalue %struct.Vec3f %wo, 1
   %wix = extractvalue %struct.Vec3f %wi, 0
   %wiy = extractvalue %struct.Vec3f %wi, 1
-  %hx = call float @llvm.fma.f32(float %wix, float %ep, float %wox)
-  %hy = call float @llvm.fma.f32(float %wiy, float %ep, float %woy)
-  %hz = call float @llvm.fma.f32(float %wiz, float %ep, float %woz)
+  %hx.prod = fmul float %wix, %ep
+  %hx = fadd float %hx.prod, %wox
+  %hy.prod = fmul float %wiy, %ep
+  %hy = fadd float %hy.prod, %woy
+  %hz.prod = fmul float %wiz, %ep
+  %hz = fadd float %hz.prod, %woz
   %h = call %struct.Vec3f @pbrt_vec3_make(float %hx, float %hy, float %hz)
-  %h2 = call float @pbrt_vec3_dot(%struct.Vec3f %h, %struct.Vec3f %h)
+  %h2 = call float @pbrt_shading_dot(%struct.Vec3f %h, %struct.Vec3f %h)
   %nonzero = fcmp ogt float %h2, 0.0
   %not_grazing = fcmp one float %pz, 0.0
   %valid = and i1 %nonzero, %not_grazing
   br i1 %valid, label %eval, label %ret0
 eval:
-  %w = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %h)
+  %w = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %h)
   %z = extractvalue %struct.Vec3f %w, 2
   %flip = fcmp olt float %z, 0.0
   %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %w)
   %wm = select i1 %flip, %struct.Vec3f %neg, %struct.Vec3f %w
-  %dot = call float @pbrt_vec3_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
+  %dot = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %R = call float @pbrt_fresnel_dielectric(float %dot, float %eta)
   %result = call {float, float} @dielectric_lobe(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.Vec3f %wm, %struct.TrowbridgeReitz %tr, float %ep, float %R, i32 %mode, i32 %rt_flags, i1 %reflect, i1 false, float %dot)
   ret {float, float} %result
@@ -1715,15 +1719,7 @@ spec_t_fin:
 
 do_rough:
   %wm = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz %tr, %struct.Vec3f %wo, %struct.Vec2f %u)
-  %dr_wox = extractvalue %struct.Vec3f %wo, 0
-  %dr_woy = extractvalue %struct.Vec3f %wo, 1
-  %dr_wmx = extractvalue %struct.Vec3f %wm, 0
-  %dr_wmy = extractvalue %struct.Vec3f %wm, 1
-  %dr_wmz = extractvalue %struct.Vec3f %wm, 2
-  %dr_yy = fmul float %dr_woy, %dr_wmy
-  %dr_xy = call float @llvm.fma.f32(float %dr_wox, float %dr_wmx, float %dr_yy)
-  %dr_zz = fmul float %woz, %dr_wmz
-  %dot_o = fadd float %dr_xy, %dr_zz
+  %dot_o = call float @pbrt_shading_dot(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %Rr = call float @pbrt_fresnel_dielectric(float %dot_o, float %eta)
   %Tr = fsub float 1.0, %Rr
   br i1 %both_rt, label %rough_both, label %rough_one
@@ -1742,14 +1738,7 @@ rough_only_t:
   br i1 %rt_pos, label %rough_t, label %fail
 
 rough_r:
-  %rr_d2 = fadd float %dot_o, %dot_o
-  %rr_nwx = fneg float %dr_wox
-  %rr_nwy = fneg float %dr_woy
-  %rr_nwz = fneg float %woz
-  %rr_ix = call float @llvm.fma.f32(float %rr_d2, float %dr_wmx, float %rr_nwx)
-  %rr_iy = call float @llvm.fma.f32(float %rr_d2, float %dr_wmy, float %rr_nwy)
-  %rr_iz = call float @llvm.fma.f32(float %rr_d2, float %dr_wmz, float %rr_nwz)
-  %wir = call %struct.Vec3f @pbrt_vec3_make(float %rr_ix, float %rr_iy, float %rr_iz)
+  %wir = call %struct.Vec3f @pbrt_reflect(%struct.Vec3f %wo, %struct.Vec3f %wm)
   %wirz = extractvalue %struct.Vec3f %wir, 2
   %pzr = fmul float %woz, %wirz
   %same = fcmp ogt float %pzr, 0.0

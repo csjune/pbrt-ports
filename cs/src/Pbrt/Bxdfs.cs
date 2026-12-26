@@ -348,7 +348,7 @@ public struct DielectricBxDFCore : IBxDFCore
     {
         bool smooth = eta == 1 || mfDistrib.EffectivelySmooth();
         Vector3f wm = smooth ? new Vector3f(0, 0, 1) : mfDistrib.Sample_wm(wo, u);
-        Float dotWoWm = smooth ? CosTheta(wo) : (FMA(wo.x, wm.x, wo.y * wm.y) + (wo.z * wm.z));
+        Float dotWoWm = smooth ? CosTheta(wo) : Dot(wo, wm);
         Float r = FrDielectric(dotWoWm, eta);
         SamplingWeights(r, sampleFlags, out Float pr, out Float pt);
         if (pr == 0 && pt == 0)
@@ -362,8 +362,7 @@ public struct DielectricBxDFCore : IBxDFCore
                 return new BSDFSample(new SampledSpectrum(r / AbsCosTheta(wr)), wr, pr / (pr + pt),
                                       BxDFFlags.SpecularReflection);
             }
-            Float d2 = dotWoWm + dotWoWm;
-            Vector3f wi = new(FMA(d2, wm.x, -wo.x), FMA(d2, wm.y, -wo.y), FMA(d2, wm.z, -wo.z));
+            Vector3f wi = Reflect(wo, wm);
             if (!SameHemisphere(wo, wi))
                 return null;
             Float pdf = mfDistrib.PDF(wo, wm) / (4 * FMath.Abs(dotWoWm)) * pr / (pr + pt);
@@ -418,9 +417,6 @@ public struct DielectricBxDFCore : IBxDFCore
     public readonly SampledSpectrum f(Vector3f wo, Vector3f wi, TransportMode mode) =>
         f_and_pdf(wo, wi, mode, out _);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float FmaDot(Vector3f a, Vector3f b) => FMA(a.z, b.z, FMA(a.x, b.x, a.y * b.y));
-
     public readonly SampledSpectrum f_and_pdf(Vector3f wo, Vector3f wi, TransportMode mode, out Float pdf,
                                               BxDFReflTransFlags sampleFlags = BxDFReflTransFlags.All)
     {
@@ -430,15 +426,15 @@ public struct DielectricBxDFCore : IBxDFCore
         Float cosO = CosTheta(wo), cosI = CosTheta(wi);
         bool reflect = cosI * cosO > 0;
         Float etap = reflect ? 1 : (cosO > 0 ? eta : invEta);
-        Vector3f wm = new(FMA(wi.x, etap, wo.x), FMA(wi.y, etap, wo.y), FMA(wi.z, etap, wo.z));
-        Float wmLen2 = FmaDot(wm, wm);
+        Vector3f wm = wo + wi * etap;
+        Float wmLen2 = Dot(wm, wm);
         CHECK_RARE(BxdfRareChecks.DielectricFWmZero, wmLen2 == 0);
         if (cosI == 0 || cosO == 0 || wmLen2 == 0)
             return default;
         wm = wm / FMath.Sqrt(wmLen2);
         if (wm.z < 0)
             wm = -wm;
-        Float dotWmWi = FmaDot(wm, wi), dotWoWm = FmaDot(wo, wm);
+        Float dotWmWi = Dot(wm, wi), dotWoWm = Dot(wo, wm);
         if (dotWmWi * cosI < 0 || dotWoWm * cosO < 0)
             return default;
 

@@ -2089,7 +2089,7 @@ pub const PointLight = struct {
         var out = LightLiSample{ .medium_id = self.medium_id, .is_delta = true };
         const p = self.render_from_light.applyPoint(Vec3.zero());
         const d = p.sub(ctx.p);
-        const d2 = Vec3.dotYFirst(d, d);
+        const d2 = d.lenSq();
         if (d2 == 0.0) return out;
         out.wi = d.div(m.cfSqrt(d2));
         out.L = spec.specSplat(self.scale / d2) * self.I.sampleTabulated(swl);
@@ -3391,7 +3391,7 @@ pub const DiffuseAreaLight = struct {
         const ss = self.shape.sampleFromCtx(ctx, u);
         if (!ss.valid or !(ss.pdf > 0.0)) return out;
         const d = ss.p.sub(ctx.p);
-        const d2 = Vec3.dotYFirst(d, d);
+        const d2 = d.lenSq();
         if (d2 == 0.0) return out;
         if (self.alphaMasked(ss.p, ss.uv, alpha_fn, alpha_ctx)) return out;
         const wi = d.div(m.cfSqrt(d2));

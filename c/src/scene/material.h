@@ -62,41 +62,25 @@ PBRT_INLINE bool pbrt_bsdf_valid(const PbrtBSDF *bsdf) {
 }
 
 PBRT_INLINE Vec3f pbrt_bsdf_to_local(const PbrtBSDF *bsdf, Vec3f v) {
-    /* Local direction bits seed layered walks. The reference CPU rounds
-     * X first on both tangents, Y first on the normal and tangent length. */
-    Frame f = bsdf->shading_frame;
-    return vec3(cf_fma(v.z, f.x.z, cf_fma(v.y, f.x.y, v.x * f.x.x)),
-                cf_fma(v.z, f.y.z, cf_fma(v.y, f.y.y, v.x * f.y.x)),
-                cf_fma(v.z, f.z.z, cf_fma(v.x, f.z.x, v.y * f.z.y)));
+    return frame_to_local(bsdf->shading_frame, v);
 }
 
+/* PDF and f must hash identical local inputs, including the low bits. */
 PBRT_INLINE Vec3f pbrt_bsdf_to_local_f_wi(const PbrtBSDF *bsdf, Vec3f v) {
-    Frame f = bsdf->shading_frame;
-    return vec3(cf_fma(v.z, f.x.z, cf_fma(v.y, f.x.y, v.x * f.x.x)),
-                cf_fma(v.z, f.y.z, cf_fma(v.y, f.y.y, v.x * f.y.x)),
-                cf_fma(v.z, f.z.z, cf_fma(v.y, f.z.y, v.x * f.z.x)));
+    return pbrt_bsdf_to_local(bsdf, v);
 }
 
 PBRT_INLINE Vec3f pbrt_bsdf_to_local_pdf_wo(const PbrtBSDF *bsdf, Vec3f v) {
-    Frame f = bsdf->shading_frame;
-    return vec3(cf_fma(v.z, f.x.z, cf_fma(v.x, f.x.x, v.y * f.x.y)),
-                cf_fma(v.z, f.y.z, cf_fma(v.x, f.y.x, v.y * f.y.y)),
-                cf_fma(v.z, f.z.z, cf_fma(v.x, f.z.x, v.y * f.z.y)));
+    return pbrt_bsdf_to_local(bsdf, v);
 }
 
 PBRT_INLINE Vec3f pbrt_bsdf_to_local_pdf_wi(const PbrtBSDF *bsdf, Vec3f v) {
-    Frame f = bsdf->shading_frame;
-    return vec3(cf_fma(v.z, f.x.z, cf_fma(v.x, f.x.x, v.y * f.x.y)),
-                cf_fma(v.z, f.y.z, cf_fma(v.x, f.y.x, v.y * f.y.y)),
-                cf_fma(v.z, f.z.z, cf_fma(v.y, f.z.y, v.x * f.z.x)));
+    return pbrt_bsdf_to_local(bsdf, v);
 }
 
 PBRT_INLINE Vec3f pbrt_bsdf_from_local(const PbrtBSDF *bsdf, Vec3f v) {
-    /* Match the CPU FromLocal reduction without changing non-BSDF frames. */
     Frame f = bsdf->shading_frame;
-    return vec3(cf_fma(v.z, f.z.x, cf_fma(v.y, f.y.x, v.x * f.x.x)),
-                cf_fma(v.z, f.z.y, cf_fma(v.y, f.y.y, v.x * f.x.y)),
-                cf_fma(v.z, f.z.z, cf_fma(v.y, f.y.z, v.x * f.x.z)));
+    return v3_add(v3_add(v3_scale(f.x, v.x), v3_scale(f.y, v.y)), v3_scale(f.z, v.z));
 }
 
 PBRT_INLINE u32 pbrt_bsdf_flags(const PbrtBSDF *bsdf) {
@@ -119,9 +103,9 @@ PBRT_INLINE SampledSpectrum pbrt_bsdf_f(const PbrtBSDF *bsdf, Vec3f wo_world, Ve
     if (!bsdf || bsdf->bxdf.kind == PBRT_BXDF_KIND_NONE) return spec_zero();
     /* World-space fast path for DiffuseBxDF (1 dot each with shading normal, skips 3-axis to_local) */
     if (bsdf->bxdf.kind == PBRT_BXDF_KIND_DIFFUSE) {
-        Float cos_o = v3_dot_y_first(wo_world, bsdf->shading_frame.z);
+        Float cos_o = v3_dot(wo_world, bsdf->shading_frame.z);
         if (cos_o == PBRT_F(0.0)) return spec_zero();
-        Float cos_i = v3_dot_y_first(wi_world, bsdf->shading_frame.z);
+        Float cos_i = v3_dot(wi_world, bsdf->shading_frame.z);
         return (cos_o * cos_i > PBRT_F(0.0)) ? (bsdf->bxdf.diffuse.R * PBRT_INV_PI) : spec_zero();
     }
     Vec3f wo = pbrt_bsdf_to_local(bsdf, wo_world);
@@ -135,9 +119,9 @@ PBRT_INLINE Float pbrt_bsdf_pdf(const PbrtBSDF *bsdf, Vec3f wo_world, Vec3f wi_w
     if (!bsdf || bsdf->bxdf.kind == PBRT_BXDF_KIND_NONE) return PBRT_F(0.0);
     if (bsdf->bxdf.kind == PBRT_BXDF_KIND_DIFFUSE) {
         if (!(flags & PBRT_RT_REFLECTION)) return PBRT_F(0.0);
-        Float cos_o = v3_dot_y_first(wo_world, bsdf->shading_frame.z);
+        Float cos_o = v3_dot(wo_world, bsdf->shading_frame.z);
         if (cos_o == PBRT_F(0.0)) return PBRT_F(0.0);
-        Float cos_i = v3_dot_y_first(wi_world, bsdf->shading_frame.z);
+        Float cos_i = v3_dot(wi_world, bsdf->shading_frame.z);
         return (cos_o * cos_i > PBRT_F(0.0)) ? (cf_fabs(cos_i) * PBRT_INV_PI) : PBRT_F(0.0);
     }
     Vec3f wo = pbrt_bsdf_to_local_pdf_wo(bsdf, wo_world);
@@ -153,12 +137,12 @@ PBRT_INLINE SampledSpectrum pbrt_bsdf_f_and_pdf(const PbrtBSDF *bsdf, Vec3f wo_w
         return spec_zero();
     }
     if (bsdf->bxdf.kind == PBRT_BXDF_KIND_DIFFUSE) {
-        Float cos_o = v3_dot_y_first(wo_world, bsdf->shading_frame.z);
+        Float cos_o = v3_dot(wo_world, bsdf->shading_frame.z);
         if (cos_o == PBRT_F(0.0)) {
             if (out_pdf) *out_pdf = PBRT_F(0.0);
             return spec_zero();
         }
-        Float cos_i = v3_dot_y_first(wi_world, bsdf->shading_frame.z);
+        Float cos_i = v3_dot(wi_world, bsdf->shading_frame.z);
         if (cos_o * cos_i > PBRT_F(0.0)) {
             if (out_pdf)
                 *out_pdf = (flags & PBRT_RT_REFLECTION) ? (cf_fabs(cos_i) * PBRT_INV_PI) : PBRT_F(0.0);

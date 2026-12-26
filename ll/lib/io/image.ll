@@ -27,7 +27,7 @@ declare void @lml_img_free(ptr)
 declare float @lml_img_get_channel(ptr captures(address_is_null), i32, i32, i32, i32) nounwind memory(read)
 declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
 declare i32 @lml_img_decode(ptr, i64, ptr)
-declare i32 @lml_img_decode_ex(ptr, i64, ptr, i32)
+declare i32 @lml_img_decode_with_flags(ptr, i64, ptr, i32)
 declare i32 @lml_img_encode(ptr, i32, ptr, ptr)
 
 ; lml-ext/exr
@@ -537,7 +537,7 @@ do_img:
   %tag = zext i1 %srgb to i32
   %tagp = getelementptr %struct.LmlExrMetadata, ptr %raw, i64 0, i32 1
   store i32 %tag, ptr %tagp, align 4
-  %r_img = call i32 @lml_img_decode_ex(ptr %buf, i64 %len, ptr %out_img, i32 %force_linear)
+  %r_img = call i32 @lml_img_decode_with_flags(ptr %buf, i64 %len, ptr %out_img, i32 %force_linear)
   call void @lml_free(ptr %buf)
   ret i32 %r_img
 fail_free:
@@ -734,7 +734,7 @@ fail:
 ; Read an image strictly requiring R, G, B channels (matching v4 SelectChannels({"R","G","B"})):
 ; - OpenEXR: requires R/G/B channels (rejects XYZ/Y/etc.), checks non-finite BEFORE channel
 ;   compaction, and extracts exact (R, G, B) for non-standard layouts like (B, G, R, Z).
-; - PNG: rejects color_type 0 (Gray) and 4 (Gray+Alpha) before lml_img_decode_ex expands them.
+; - PNG: rejects color_type 0 (Gray) and 4 (Gray+Alpha) before lml_img_decode_with_flags expands them.
 ; - Other formats: requires decoded ch >= 3; rejects NaN/Inf when reject_nonfinite != 0.
 define dso_local i32 @pbrt_image_read_rgb(ptr %path, ptr %out_img, i32 %reject_nonfinite) nounwind {
 entry:
@@ -931,7 +931,7 @@ png_ct:
   %bad_ct = or i1 %is_gray, %is_ga
   br i1 %bad_ct, label %fail_free, label %do_img
 do_img:
-  %r_img = call i32 @lml_img_decode_ex(ptr %buf, i64 %len, ptr %out_img, i32 0)
+  %r_img = call i32 @lml_img_decode_with_flags(ptr %buf, i64 %len, ptr %out_img, i32 0)
   call void @lml_free(ptr %buf)
   %img_ok = icmp ne i32 %r_img, 0
   br i1 %img_ok, label %img_meta, label %fail

@@ -1454,15 +1454,36 @@ done:
   %pok = fcmp olt double %ap, 5.0e-3""",
         "test_phase5.ll hair_bxdf tol",
     )
+    # Only the two 24x16 multi-sample fog regressions use an image mean.
+    # Single samples have FP64 reference pixels, and may use smaller films.
+    s = must_replace(s, "i32 1, i32 9, i32 6, double 0x3FCC7029E0000000)",
+                     "i32 1, i32 9, i32 6, double 0.0)", "test_phase5.ll FP64 triangle red")
+    s = must_replace(s, "i32 1, i32 5, i32 6, double 0x3FEB388540000000)",
+                     "i32 1, i32 5, i32 6, double 0x3FEB388560000000)", "test_phase5.ll FP64 skin red")
     s = must_replace(
         s,
         """  %err = fsub double %red, %expected
   %abs = call double @llvm.fabs.f64(double %err)
   %close = fcmp olt double %abs, 0x3EE4F8B580000000""",
-        """  %avg_r_ = call double @__p5_avg_red_24x16(ptr %image)
+        """  %fog_point = icmp eq ptr %source, @s_p5_scatter
+  %fog_tri = icmp eq ptr %source, @s_p5_tri_shadow
+  %fog = or i1 %fog_point, %fog_tri
+  %many = icmp eq i32 %spp, 32
+  %mean = and i1 %fog, %many
+  br i1 %mean, label %fog_mean, label %one_pixel
+fog_mean:
+  %avg_r_ = call double @__p5_avg_red_24x16(ptr %image)
   %r_lo_ = fcmp ogt double %avg_r_, 0.012
   %r_hi_ = fcmp olt double %avg_r_, 0.035
-  %close = and i1 %r_lo_, %r_hi_""",
+  %in_range = and i1 %r_lo_, %r_hi_
+  br label %check_red
+one_pixel:
+  %err = fsub double %red, %expected
+  %abs = call double @llvm.fabs.f64(double %err)
+  %matches = fcmp olt double %abs, 0x3EE4F8B580000000
+  br label %check_red
+check_red:
+  %close = phi i1 [ %in_range, %fog_mean ], [ %matches, %one_pixel ]""",
         "test_phase5.ll medium scatter range",
     )
     s = must_replace(

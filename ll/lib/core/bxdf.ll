@@ -885,9 +885,9 @@ do_img_lu:
   ret %struct.Vec3f %c
 }
 
-define dso_local %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr %textures, i32 %tex_id, %struct.Vec3f %fallback, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns) nounwind {
+define dso_local %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr %textures, i32 %tex_id, %struct.Vec3f %fallback, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind {
 entry:
-  %r = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %tex_id, %struct.Vec3f %fallback, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %ns)
+  %r = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %tex_id, %struct.Vec3f %fallback, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   ret %struct.Vec3f %r
 }
 

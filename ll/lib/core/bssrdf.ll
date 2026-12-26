@@ -3,6 +3,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.Frame = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.Ray = type { %struct.Vec3f, %struct.Vec3f, float, i32 }
 %struct.PbrtRNG = type { i64, i64 }
@@ -151,7 +152,7 @@ declare ptr @pbrt_material_rgb_space(ptr, ptr, i32, i32) nounwind memory(argmem:
 declare <4 x float> @pbrt_albedo_in_space(ptr, %struct.Vec3f, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_unbounded_in_space(ptr, %struct.Vec3f, <4 x float>) nounwind memory(read)
 declare <4 x float> @pbrt_rgb_poly4_eval(<4 x float>, <4 x float>)
-declare %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr, i32, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr, i32, %struct.Vec3f, %struct.Vec3f, i32, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f)
 declare float @pbrt_spec_avg(<4 x float>)
 declare i32 @pbrt_spec_is_black(<4 x float>)
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
@@ -1877,7 +1878,7 @@ done:
 ; Evaluate exact TabulatedBSSRDF parameters (table, sigma_t, rho, optional rhoEff) for SubsurfaceMaterial
 ; Mode 0 (f3 == 0): sigma_a/sigma_s directly (or preset * scale)
 ; Mode 1 (f3 == 1): reflectance/mfp via SubsurfaceFromDiffuse (InvertCatmullRom)
-define internal ptr @bss_eval_tabulated_params(ptr readonly captures(none) %mat, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns, <4 x float> %lams, ptr writeonly captures(none) %out_sigma_t, ptr writeonly captures(none) %out_rho, ptr captures(none) %out_rho_eff) nounwind {
+define internal ptr @bss_eval_tabulated_params(ptr readonly captures(none) %mat, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams, ptr writeonly captures(none) %out_sigma_t, ptr writeonly captures(none) %out_rho, ptr captures(none) %out_rho_eff) nounwind {
 entry:
   %sa_tmp = alloca <4 x float>, align 16
   %ss_tmp = alloca <4 x float>, align 16
@@ -1923,7 +1924,7 @@ rmfp_r_dy:
   %rm_f4p = getelementptr inbounds %struct.PbrtMaterial, ptr %mat, i64 0, i32 4
   %tex_r = load i32, ptr %f1p, align 4
   %rm_c0 = load %struct.Vec3f, ptr %rm_f4p, align 4
-  %refl_rgb = call %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr %textures, i32 %tex_r, %struct.Vec3f %rm_c0, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns)
+  %refl_rgb = call %struct.Vec3f @pbrt_eval_texture_rgb_full(ptr %textures, i32 %tex_r, %struct.Vec3f %rm_c0, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %rd_rm_dy_space = call ptr @pbrt_material_rgb_space(ptr %mat, ptr %textures, i32 %tex_r, i32 0)
   %rd_rm_dy = call <4 x float> @pbrt_albedo_in_space(ptr %rd_rm_dy_space, %struct.Vec3f %refl_rgb, <4 x float> %lams)
   br label %rmfp_chk_b1
@@ -2104,7 +2105,7 @@ eval:
   %eta = call float @bss_safe_eta(float %eta_raw)
   %remap = load i32, ptr %rmp, align 4
 
-  %tbl_f = call ptr @bss_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.Vec3f %ns, <4 x float> %lams, ptr %st_a, ptr %rho_a, ptr %rd_a)
+  %tbl_f = call ptr @bss_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %ns, <4 x float> %lams, ptr %st_a, ptr %rho_a, ptr %rd_a)
   %Rd = load <4 x float>, ptr %rd_a, align 16
 
   %cwo = call float @llvm.fabs.f32(float %woz)
@@ -2488,7 +2489,7 @@ done:
 ; Samples hero wavelength 0 via SampleCatmullRom2D, traces 3-axis probe segment with uniform reservoir sampling,
 ; evaluates exact 4-wavelength Sr(d) and PDF_Sp(pi, ni).
 ; Returns 1 on valid exit point (*out_pi, *out_weight = Sp * nFound / pdf[0], *out_ru_scale = pdf / pdf[0]), 0 on failure.
-define dso_local i32 @pbrt_bssrdf_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
+define dso_local i32 @pbrt_bssrdf_probe_sample(ptr captures(none) %bvh, ptr captures(none) %mat, i32 %mat_id, ptr captures(none) %textures, ptr captures(none) %entry_si, %struct.TextureDiffs %footprint, <4 x float> %lams, float %u1, %struct.Vec2f %u2, ptr captures(none) %sampler, ptr noalias captures(none) %out_pi, ptr noalias captures(none) %out_weight, ptr noalias captures(none) %out_ru_scale) nounwind {
 entry:
   %st_a = alloca <4 x float>, align 16
   %rho_a = alloca <4 x float>, align 16
@@ -2513,7 +2514,7 @@ load_entry:
   %euv = load %struct.Vec2f, ptr %euv_p, align 4
   %etri = load i32, ptr %etri_p, align 4
 
-  %tbl = call ptr @bss_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f %po, i32 %etri, %struct.Vec2f %euv, %struct.Vec3f %ns, <4 x float> %lams, ptr %st_a, ptr %rho_a, ptr null)
+  %tbl = call ptr @bss_eval_tabulated_params(ptr %mat, ptr %textures, %struct.Vec3f %po, i32 %etri, %struct.Vec2f %euv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams, ptr %st_a, ptr %rho_a, ptr null)
   %tbl_ok = icmp ne ptr %tbl, null
   br i1 %tbl_ok, label %sample_hero, label %ret0
 

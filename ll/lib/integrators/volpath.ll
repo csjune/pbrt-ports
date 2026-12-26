@@ -213,7 +213,7 @@ declare i32 @pbrt_mat_is_pure_delta_reg(ptr, i32, i32, i32)
 declare i32 @pbrt_dielectric_is_smooth_reg(ptr, i32)
 declare <4 x float> @pbrt_dielectric_f_and_pdf_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, float, i32, ptr)
 declare %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, i32, float, i32)
-declare i32 @pbrt_bssrdf_probe_sample(ptr, ptr, i32, ptr, ptr, <4 x float>, float, %struct.Vec2f, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_bssrdf_probe_sample(ptr, ptr, i32, ptr, ptr, %struct.TextureDiffs, <4 x float>, float, %struct.Vec2f, ptr, ptr, ptr, ptr)
 declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f, float, ptr)
 declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
@@ -945,7 +945,7 @@ entry:
 ; Outlined Cold Subsurface BSSRDF Probe Step (keeps 112B pi_si off hot stack)
 ; ============================================================================
 
-define internal void @volpath_sss_step(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %mp_chk, i32 %mat_id, ptr noalias captures(none) %si, i32 %med_id, <4 x float> %lams, ptr noalias captures(none) %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, ptr noalias writeonly captures(none) %out) nounwind noinline cold {
+define internal void @volpath_sss_step(ptr noalias readonly captures(none) %sc, ptr readonly captures(none) %mp_chk, i32 %mat_id, ptr noalias captures(none) %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr noalias captures(none) %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med, ptr noalias writeonly captures(none) %out) nounwind noinline cold {
 entry:
   %pi_si = alloca %struct.SurfaceInteraction, align 16
   %sss_wt = alloca <4 x float>, align 16
@@ -961,7 +961,7 @@ entry:
 
   %u_p1 = call float @pbrt_sampler_get_1d(ptr %samp)
   %u_p2 = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %samp)
-  %p_ok = call i32 @pbrt_bssrdf_probe_sample(ptr %bvh, ptr %mp_chk, i32 %mat_id, ptr %textures, ptr %si, <4 x float> %lams, float %u_p1, %struct.Vec2f %u_p2, ptr %samp, ptr %pi_si, ptr %sss_wt, ptr %sss_ru_sc)
+  %p_ok = call i32 @pbrt_bssrdf_probe_sample(ptr %bvh, ptr %mp_chk, i32 %mat_id, ptr %textures, ptr %si, %struct.TextureDiffs %uv_diffs, <4 x float> %lams, float %u_p1, %struct.Vec2f %u_p2, ptr %samp, ptr %pi_si, ptr %sss_wt, ptr %sss_ru_sc)
   %got_pi = icmp ne i32 %p_ok, 0
   br i1 %got_pi, label %sss_eval_exit, label %ret_fail_entry
 
@@ -1867,7 +1867,7 @@ after_rl:
 
 ; --- Cold Outlined Subsurface BSSRDF Probe Call ---
 sss_call:
-  call void @volpath_sss_step(ptr %sc, ptr %mp_chk, i32 %mat_id, ptr %si, i32 %med_id, <4 x float> %lams, ptr %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %sss_out)
+  call void @volpath_sss_step(ptr %sc, ptr %mp_chk, i32 %mat_id, ptr %si, %struct.TextureDiffs %uv_diffs, i32 %med_id, <4 x float> %lams, ptr %samp, i32 %has_iface, <4 x float> %L_after_nee, <4 x float> %beta_up, <4 x float> %ru_post, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med, ptr %sss_out)
   %so0 = getelementptr inbounds %struct.VolpathSssOut, ptr %sss_out, i64 0, i32 0
   %so5 = getelementptr inbounds %struct.VolpathSssOut, ptr %sss_out, i64 0, i32 5
   %L_after_sss_nee = load <4 x float>, ptr %so0, align 16

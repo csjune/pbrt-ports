@@ -129,6 +129,48 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(result.errors, [])
             self.assertEqual([t.id().split('.')[-1] for t, _ in result.failures], expected)
 
+    def test_reference_bits_per_seed(self):
+        args = Namespace(renderer=Path('port'), reference=Path('v4'), threads=1, seeds=2,
+                         spp=32, scenes=None, case=['fog_point'])
+        baseline = struct.pack('<1152f', *([1.] * 1152))
+        tiny = struct.pack('<f', 1 + 2**-23) + baseline[4:]
+
+        def check(port, exact):
+            args.exact = exact
+            result = unittest.TestResult()
+
+            def frame(binary, *_, seed, **kw):
+                return ([baseline, tiny] if binary == args.reference else port)[seed]
+
+            with patch('check_path_parity.render', side_effect=frame), patch('builtins.print'):
+                suite(args).run(result)
+            self.assertEqual(result.errors, [])
+            return [message for _, message in result.failures]
+
+        self.assertEqual(check([baseline, tiny], True), [])
+        # A one-ULP change passes the regular MAE check. Swapping the
+        # seeds even makes the two averages identical, but neither is exact.
+        self.assertEqual(check([baseline, baseline], False), [])
+        self.assertEqual(check([tiny, baseline], False), [])
+        for port, first in [([baseline, baseline], 1), ([tiny, baseline], 0)]:
+            failures = check(port, True)
+            self.assertEqual(len(failures), 1)
+            self.assertIn(f'fog_point: seed {first}', failures[0])
+            self.assertIn('1/384', failures[0])
+
+    def test_reference_bits_include_signed_zero_and_repeat(self):
+        args = Namespace(renderer=Path('port'), reference=Path('v4'), threads=1, seeds=1,
+                         spp=32, scenes=None, case=['fog_point', 'bdpt_repeat'], exact=True)
+        tail = struct.pack('<f', 1.) * 1151
+        pair = [struct.pack('<f', zero) + tail for zero in (0., -0.)]
+        result = unittest.TestResult()
+        with patch('check_path_parity.render', side_effect=pair * 2) as render, patch('builtins.print'):
+            suite(args).run(result)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.failures), 2)
+        self.assertEqual([c.args[0] for c in render.call_args_list],
+                         [args.reference, args.renderer, args.renderer, args.renderer])
+
     def test_asset_layout(self):
         with tempfile.TemporaryDirectory() as base:
             scenes = Path(base) / 'scenes'

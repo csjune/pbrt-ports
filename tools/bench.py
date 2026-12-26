@@ -24,7 +24,7 @@ else:
     import bench_guard as guard
 
 
-PORTS = ('v4', 'cs', 'v4o', 'c', 'll')
+PORTS = ('v4', 'cs', 'v4o', 'c', 'll', 'cpp', 'zig')
 SCENES = {
     'pavilion-day': ('barcelona-pavilion/pavilion-day.pbrt', 32),
     'pavilion-night': ('barcelona-pavilion/pavilion-night.pbrt', 16),

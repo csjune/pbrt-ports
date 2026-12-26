@@ -82,7 +82,7 @@ make -C zig check-all-targets      # cross-compile & verify Zero-CRT across all 
 - [docs/PRECISION.md](docs/PRECISION.md) — Numerical precision & parity policy (FP32 & FP64)
 - [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) — Cross-port optimization matrix
 - [docs/V4_PARITY_TESTS.md](docs/V4_PARITY_TESTS.md) — CLI parity harnesses and defect-to-test index
-- [tools/README.md](tools/README.md) — Automatic Release PGO, manual LLVM profiles, and the [guarded 5-way benchmark runner](tools/README.md#guarded-five-way-benchmark)
+- [tools/README.md](tools/README.md) — Automatic Release PGO, manual LLVM profiles, and the [guarded 7-way benchmark runner](tools/README.md#guarded-seven-way-benchmark)
 - [data/rgbspectrum/README.md](data/rgbspectrum/README.md) — Shared embedded 64³ RGB-to-spectrum LUTs
 
 ## License

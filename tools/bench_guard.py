@@ -1,4 +1,4 @@
-"""Linux telemetry and process isolation for the five-way CPU benchmark."""
+"""Linux telemetry and process isolation for the seven-way CPU benchmark."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar

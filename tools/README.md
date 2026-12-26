@@ -1,6 +1,6 @@
 # CPU profiling and benchmark tools
 
-For the timing protocol and dry run, see [Guarded five-way benchmark](#guarded-five-way-benchmark).
+For the timing protocol and dry run, see [Guarded seven-way benchmark](#guarded-seven-way-benchmark).
 
 ## Automatic Release PGO
 
@@ -133,9 +133,9 @@ llvm-readobj --needed-libs "$work/pbrt-bolt"
 The measurements used `--reorder-functions=hfsort+`; LLVM 23 recommends
 `cdsort` instead of that deprecated spelling. Use the **same** `base` for instrumentation and rewriting. Only time the
 uninstrumented binaries. No profile or rewritten binary is part of the
-normal build or the guarded five-way benchmark.
+normal build or the guarded seven-way benchmark.
 
-## Guarded five-way benchmark
+## Guarded seven-way benchmark
 
 [`bench.py`](bench.py) runs the 19-scene `pbrt-v4-scenes` suite with fixed sample counts.
 **Planning is the default.** The following example only prints the plan. Use
@@ -146,15 +146,20 @@ want to compare, including a separately built upstream `v4` with its `imgtool`.
 python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   --v4 /path/to/upstream-build/pbrt --v4o v4o/build/pbrt \
   --cs cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd.dll \
-  --c c/build/pbrt --ll ll/build/pbrt --out /path/to/new-results
+  --c c/build/pbrt --ll ll/build/pbrt --cpp cpp/build/pbrt \
+  --zig zig/build/pbrt --out /path/to/new-results
 ```
 
+- The plan requires all seven binaries. For one mesh mode the default is
+  19 × 7 = 133 warmups in a continuous run, then 665–931 measured renders.
+  Seven rounds cover every starting position; five rounds cover five positions.
+  A five-renderer checkpoint is **not** compatible: use a new output directory.
 - Add `--execute` **only on an otherwise idle machine**. No builds, training
   or BOLT rewriting are performed. The runner uses the supplied binaries as
   built; the native Release instructions above already include PGO. The .NET
   runtime's Dynamic PGO remains a separate mechanism.
 - Vertex Drop is **on by default**. The runner passes `--compact-meshes` to
-  all four ports, never to upstream `v4`. For the other condition, pass
+  all six ports, never to upstream `v4`. For the other condition, pass
   `--no-compact-meshes` and use a new output directory. Both modes are explicit
   in the recorded commands; use matching binaries and flags when resuming.
 - Requires Linux, Python 3.11+, `pidfd_open`, `powerprofilesctl`,
@@ -164,7 +169,7 @@ python3 tools/bench.py --scenes /path/to/pbrt-v4-scenes \
   to enter `performance` stops the run.
 - **Official default: six threads on six physical P-cores** (CPUs
   `0,1,2,3,6,7` on the reference i9-12900K). The same affinity and `--nthreads 6`
-  apply to warmups and timed runs for all five renderers. The runner checks
+  apply to warmups and timed runs for all seven renderers. The runner checks
   Linux's Intel P-core mask (`/sys/bus/event_source/devices/cpu_core/cpus`),
   the allowed affinity and distinct package/core IDs. Missing cores, duplicate
   SMT siblings or unverifiable topology stop the run; it never substitutes
@@ -264,7 +269,7 @@ Use these suffixes with the same paths, CPU list, sample settings and mesh mode:
 
 One round is one timed render per engine for a single scene. A partially saved
 round finishes only its missing engines, in rotation order. Each invocation
-that needs renders repeats the idle check and all five warmups. This adds
+that needs renders repeats the idle check and all seven warmups. This adds
 setup time compared with continuous mode; it does **not** reduce spp, alter
 repetitions or skip CV extensions. At the default five rounds, one mesh mode
 needs 95–133 rounds, not counting retries or interruptions. The plan's

@@ -195,6 +195,18 @@ class ParityTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 asset_scene(root, source, 160, 85, 128)
 
+    def test_require_all_rgb_fitters(self):
+        # A runnable C/LL pair must not mask a missing renderer in the full CI job.
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {f'PBRT_{name}_RGB2SPEC_OPT': str(Path(tmp) / name)
+                     for name in ('V4', 'V4O', 'CS', 'C', 'LL', 'CPP', 'ZIG')}
+            for name in ('C', 'LL'):
+                (Path(tmp) / name).touch()
+            with patch.dict(os.environ, paths, PBRT_REQUIRE_RGB2SPEC_PARITY='all'), \
+                    patch('subprocess.run', side_effect=RuntimeError('partial suite was run')):
+                with self.assertRaisesRegex(AssertionError, 'missing.*zig'):
+                    self.test_rgb2spec_opt_res16_parity()
+
     def test_rgb2spec_opt_res16_parity(self):
         root = Path(__file__).resolve().parent.parent
         paths = {

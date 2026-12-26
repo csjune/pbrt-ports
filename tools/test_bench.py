@@ -216,8 +216,9 @@ class BenchTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             bench.main([*self.argv, '--cpus', '0,2', '--compact-meshes'])
         plan = json.loads(out.getvalue())
-        self.assertEqual(plan['warmups'], 95)
-        self.assertEqual(plan['min_runs'], 475)
+        self.assertEqual(set(plan['commands']), {'v4', 'v4o', 'cpp', 'cs', 'c', 'll', 'zig'})
+        self.assertEqual(plan['warmups'], 133)
+        self.assertEqual(plan['min_runs'], 665)
         for port, cmd in plan['commands'].items():
             self.assertEqual('--compact-meshes' in cmd, port != 'v4')
             self.assertEqual(cmd[cmd.index('--nthreads') + 1], '2')
@@ -237,7 +238,7 @@ class BenchTest(unittest.TestCase):
         start = plan()
         self.assertEqual(start['step_minutes'], 10)
         self.assertEqual(start['next_step'], dict(scene='pavilion-day', round=1, target=5,
-                                                  warmups=5, remaining=list(bench.PORTS)))
+                                                  warmups=7, remaining=list(bench.PORTS)))
         self.assertFalse(self.out.exists())
         (self.out / 'accepted').mkdir(parents=True)
         bench.save_json(self.out / 'results.json', {'scenes': {'pavilion-day': {}}})
@@ -245,7 +246,7 @@ class BenchTest(unittest.TestCase):
         resume = plan('4', '--resume')
         self.assertEqual(resume['step_minutes'], 4)
         self.assertEqual(resume['next_step'], dict(scene='pavilion-night', round=1, target=5,
-                                                   warmups=5, remaining=list(bench.PORTS[1:])))
+                                                   warmups=7, remaining=list(bench.PORTS[1:])))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             plan('1', '--execute')
         execute.assert_not_called()
@@ -307,10 +308,11 @@ class BenchTest(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 bench.execute(args, binaries)
             args.resume = True
-            args.ll.write_bytes(b'changed')
-            with self.assertRaises(ValueError):
-                bench.execute(args, binaries)
-            args.ll.write_bytes(b'')
+            for path in (args.ll, args.cpp, args.zig):
+                path.write_bytes(b'changed')
+                with self.assertRaises(ValueError):
+                    bench.execute(args, binaries)
+                path.write_bytes(b'')
             args.cpus = {0}
             with self.assertRaises(ValueError):
                 bench.execute(args, binaries)
@@ -341,7 +343,7 @@ class BenchTest(unittest.TestCase):
                 measured.append(cmd[0])
                 # A slow valid sample crosses the budget mid-round, then later
                 # between the last render of the scene and its validation.
-                if len(measured) in (2, 35):
+                if len(measured) in (2, 7 * len(bench.PORTS)):
                     clock.return_value += 601
             return dict(wall_s=2 if log.stem == 'first-ll-3-0' else 1, peak_rss_kib=3, reasons=[])
 
@@ -372,9 +374,9 @@ class BenchTest(unittest.TestCase):
             for i in range(5):
                 work = step()
             self.assertIsNone(work)
-            self.assertEqual(measured[35:], [p for i in range(5) for p in bench.order(i)])
-            self.assertEqual(rgb.call_count, 10)
-            self.assertEqual(diff.call_count, 8)
+            self.assertEqual(measured[7 * len(bench.PORTS):], [p for i in range(5) for p in bench.order(i)])
+            self.assertEqual(rgb.call_count, 14)
+            self.assertEqual(diff.call_count, 12)
             self.assertEqual(len(profiles), 2 * 14)
             self.assertIsNone(step())
             self.assertEqual(len(profiles), 2 * 14)  # finished: no further profile change
@@ -394,9 +396,10 @@ class BenchTest(unittest.TestCase):
 
         with patch.object(bench, 'attempt', attempt), contextlib.redirect_stdout(io.StringIO()):
             stats = bench.scene_run(args, None, None, 'hair', {p: p for p in bench.PORTS})
-        self.assertEqual(len(sequence), 5 * (1 + 7))
-        for i in range(5):
-            self.assertEqual(set(sequence[5 + i:30:5]), set(bench.PORTS))
+        n = len(bench.PORTS)
+        self.assertEqual(len(sequence), n * (1 + 7))
+        for i in range(n):
+            self.assertEqual(set(sequence[n + i::n]), set(bench.PORTS))
         for port in bench.PORTS:
             self.assertEqual(len(stats[port]['wall_s']['samples']), 7)
         self.assertGreater(stats['c']['wall_s']['cv'], 0.03)
@@ -415,7 +418,7 @@ class BenchTest(unittest.TestCase):
         def render(probe, record, name, port, scene, spp, out, *, deadline=None, check_cooling=None):
             nonlocal interrupted
             if not name.endswith('-warm'):
-                if len(accepted) == 7 and not interrupted:
+                if len(accepted) == len(bench.PORTS) + 2 and not interrupted:
                     interrupted = True
                     (out / 'pending.exr').write_bytes(b'incomplete')
                     raise KeyboardInterrupt
@@ -429,7 +432,8 @@ class BenchTest(unittest.TestCase):
         with patch.object(bench, 'attempt', render), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(KeyboardInterrupt):
                 run()
-            self.assertEqual(len(json.loads((self.out / 'accepted/hair.json').read_text())), 7)
+            self.assertEqual(len(json.loads((self.out / 'accepted/hair.json').read_text())),
+                             len(bench.PORTS) + 2)
             stats = run()
             self.assertEqual(stats['cs']['wall_s']['samples'], [1] * 5)
             self.assertEqual(stats, run())  # interrupted after rendering but before validation

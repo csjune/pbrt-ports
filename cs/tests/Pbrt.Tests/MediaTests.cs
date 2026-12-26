@@ -84,10 +84,10 @@ public class MediaTests
     [Fact]
     public void SecondMajorantScatterPosition()
     {
-        // A separate multiply and add changes all three coordinates.
+        // A fused multiply-add changes all three v4 CPU coordinates.
         CheckFogPoint(new Point3f(-.4865855f, -.61537629f, 1.5193783f),
                       new Vector3f(-.89092582f, -.24332856f, -.38346118f), .61387312f,
-                      new Point3f(-3.8777673f, -1.5415717f, .059788112f));
+                      new Point3f(-3.87776756f, -1.54157162f, .059788108f));
     }
 
     private void CheckFogPoint(Point3f origin, Vector3f direction, float u, Point3f expected)

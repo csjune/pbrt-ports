@@ -3403,6 +3403,32 @@ test "SpecParam all kinds, scaled, tabulated, photometric, XYZ & scattering pres
     try t.expect(mi_diff.isTransition());
 }
 
+test "SampleT_maj second collision uses the CPU ray rounding before hashing" {
+    var med = Medium.initHomogeneous(SpecParam.constant(0.1), SpecParam.constant(0.15), 1.0, SpecParam.constant(0), 0, 0);
+    defer med.deinit(std.testing.allocator);
+    const swl = spec.sampleVisibleWavelengths(0.5);
+    var rng = PbrtRNG.init(7, 99);
+    const ray = Ray.init(Vec3.init(-0.4865855, -0.61537629, 1.5193783), Vec3.init(-0.89092582, -0.24332856, -0.38346118), 0, 0);
+    const Capture = struct {
+        fn record(out: *?Vec3, p: Vec3, _: MediumProperties, _: SampledSpectrum, _: SampledSpectrum) bool {
+            out.* = p;
+            return false;
+        }
+    };
+    var hit: ?Vec3 = null;
+    _ = sampleTMaj(&med, ray, types.inf, 0.61387312, &rng, &swl, &hit, Capture.record);
+    const p = hit orelse return error.TestUnexpectedResult;
+    // Exact CPU coordinates for the FP32 shadow-ray seed; FP64 has different inputs.
+    const expected = Vec3.init(-3.87776756, -1.54157162, 0.059788108);
+    if (Float == f32) {
+        try std.testing.expectEqual(expected, p);
+    } else {
+        try std.testing.expectApproxEqAbs(expected.x, p.x, 1e-6);
+        try std.testing.expectApproxEqAbs(expected.y, p.y, 1e-6);
+        try std.testing.expectApproxEqAbs(expected.z, p.z, 1e-6);
+    }
+}
+
 test "HomogeneousMedium majorant, transmittance & #535 zero/Inf/NaN guards" {
     const t = std.testing;
     const alloc = t.allocator;

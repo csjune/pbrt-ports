@@ -689,6 +689,34 @@ dda_done:
 ; ============================================================================
 ; A one-bit change in the first scattering point reseeds the shadow ray.
 ; No surfaces or area lights: test the actual VolPath call site in isolation.
+declare %struct.Vec3f @pbrt_ray_at(%struct.Vec3f, %struct.Vec3f, float) memory(none)
+@n_p5_point = private unnamed_addr constant [28 x i8] c"phase5/second_scatter_point\00", align 1
+
+; Second fog_neutral event, with a nonzero origin. Hash the same point
+; as the CPU's o + d * t, rounding the displacement before the sum.
+define internal void @test_p5_point() nounwind {
+entry:
+  call void @p5_begin(ptr @n_p5_point)
+  %p = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f { float 0xBFDF243780000000, float 0xBFE3B129A0000000, float 0x3FF84F5FA0000000 }, %struct.Vec3f { float 0xBFEC8276E0000000, float 0xBFCF2563E0000000, float 0xBFD88AA0C0000000 }, float 0x400E736B60000000)
+  %x = extractvalue %struct.Vec3f %p, 0
+  %dx = fmul float 0xBFEC8276E0000000, 0x400E736B60000000
+  %refx = fadd float 0xBFDF243780000000, %dx
+  %okx = fcmp oeq float %x, %refx
+  call void @p5_chk(i1 %okx)
+  %y = extractvalue %struct.Vec3f %p, 1
+  %dy = fmul float 0xBFCF2563E0000000, 0x400E736B60000000
+  %refy = fadd float 0xBFE3B129A0000000, %dy
+  %oky = fcmp oeq float %y, %refy
+  call void @p5_chk(i1 %oky)
+  %z = extractvalue %struct.Vec3f %p, 2
+  %dz = fmul float 0xBFD88AA0C0000000, 0x400E736B60000000
+  %refz = fadd float 0x3FF84F5FA0000000, %dz
+  %okz = fcmp oeq float %z, %refz
+  call void @p5_chk(i1 %okz)
+  call void @p5_end()
+  ret void
+}
+
 @n_p5_scatter = private unnamed_addr constant [28 x i8] c"phase5/medium_first_scatter\00", align 1
 @s_p5_scatter = private unnamed_addr constant [482 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 24 \22integer yresolution\22 16\0ALookAt 0 1.6 -5  0 0.95 0.5  0 1 0\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_s\22 [0.15 0.15 0.15] \22rgb sigma_a\22 [0.10 0.10 0.10]\0AMediumInterface \22fog\22 \22fog\22\0ACamera \22perspective\22 \22float fov\22 36\0ASampler \22sobol\22 \22integer pixelsamples\22 32\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0AWorldBegin\0AMediumInterface \22fog\22 \22fog\22\0ALightSource \22point\22 \22point3 from\22 [-0.5 4 0] \22rgb I\22 [22 21 20]\0A\00", align 1
 
@@ -1276,6 +1304,7 @@ entry:
   call void @test_p5_curve()
   call void @test_p5_hair()
   call void @test_p5_media()
+  call void @test_p5_point()
   ; Reference reds at (16,4): point 0.02885720, triangle 0.02718697.
   call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, float 0x3F9D8CBDE0000000)
   call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, float 0x3F9BD6E6C0000000)

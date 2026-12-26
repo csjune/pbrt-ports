@@ -567,18 +567,18 @@ static void test_majorant_scatter_position(void) {
         EXPECT_NEAR_F32(p.z, samples[i].point.z, 1e-5);
 #endif
     }
-    // Second collision, nonzero origin. A separate multiply and add changes
-    // all three coordinates in this recorded fog_neutral sample.
+    // Second collision, nonzero origin. Fusing the multiply-add changes all three
+    // coordinates returned by v4 SampleT_maj in this fog_neutral sample.
     Ray next = ray_make(vec3(-PBRT_F(.4865855), -PBRT_F(.61537629), PBRT_F(1.5193783)),
                         vec3(-PBRT_F(.89092582), -PBRT_F(.24332856), -PBRT_F(.38346118)), 0, -1);
     Vec3f p = {};
     pbrt_sample_t_maj(&m, next, PBRT_INF, PBRT_F(.61387312), &rng, &swl, capture_collision_point, &p);
 #ifndef PBRT_FLOAT_AS_DOUBLE
-    EXPECT_TRUE(p.x == -PBRT_F(3.8777673) && p.y == -PBRT_F(1.5415717) && p.z == PBRT_F(.059788112));
+    EXPECT_TRUE(p.x == -PBRT_F(3.87776756) && p.y == -PBRT_F(1.54157162) && p.z == PBRT_F(.059788108));
 #else
-    EXPECT_NEAR_F32(p.x, -3.8777673, 1e-5);
-    EXPECT_NEAR_F32(p.y, -1.5415717, 1e-5);
-    EXPECT_NEAR_F32(p.z, .059788112, 1e-5);
+    EXPECT_NEAR_F32(p.x, -3.87776756, 1e-5);
+    EXPECT_NEAR_F32(p.y, -1.54157162, 1e-5);
+    EXPECT_NEAR_F32(p.z, .059788108, 1e-5);
 #endif
     pbrt_medium_destroy(&m);
 }

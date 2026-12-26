@@ -1628,6 +1628,11 @@ jobs:
                 --case cc_direct --case cc_flat "$bin" _build-v4/pbrt
             done
           fi
+          if [[ $FLOAT_AS_DOUBLE = 1 ]]; then
+            # A partial MBVH8 key can drop valid intersections on one stack layout only.
+            python3 tools/check_path_parity.py --case tabvolpatha --case tabvolpathb \
+              ll/build-double/pbrt _build-v4/pbrt
+          fi
           # Mean brightness vs v4 is a separate check, not path equivalence.
           for bin in {c,ll,v4o,cpp,zig}/"$BUILD_DIR"/pbrt "$cs"; do
             python3 tools/check_path_parity.py --spp 128 --seeds 4 --max-rel-mean 4.0 "$bin" _build-v4/pbrt

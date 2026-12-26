@@ -48,6 +48,7 @@ $(BUILD)/pbrt$(EXE_EXT): $(FP64_PROJ)/.stamp
 	cp -f $(FP64_PROJ)/build/pbrt$(EXE_EXT) $@
 
 test: $(FP64_PROJ)/.stamp
+	python3 tests/check_fp64_keys.py $(FP64_PROJ)/lib/core/bvh.ll
 	cd $(FP64_PROJ) && PATH="$(LLVM_BIN):$$PATH" $(LML) test $(CPU_FLAG)
 else
 BUILD := build

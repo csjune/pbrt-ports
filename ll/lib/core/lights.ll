@@ -139,6 +139,8 @@ declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
+declare float @pbrt_shading_dot(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) nounwind memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
@@ -2709,11 +2711,11 @@ sa_dist:
   %pl_a = load %struct.Vec3f, ptr %pt_a, align 4
   %nl_a = load %struct.Vec3f, ptr %pn_a, align 4
   %dv_a = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pl_a, %struct.Vec3f %ref_p)
-  %d2_a = call float @pbrt_vec3_len_sq(%struct.Vec3f %dv_a)
+  %d2_a = call float @pbrt_shading_dot(%struct.Vec3f %dv_a, %struct.Vec3f %dv_a)
   %z_a = fcmp ole float %d2_a, 0.0
   br i1 %z_a, label %fail, label %sa_eval
 sa_eval:
-  %wi_a = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dv_a)
+  %wi_a = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %dv_a)
   %nwi_a = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_a)
   %cos_l = call float @pbrt_vec3_dot(%struct.Vec3f %nl_a, %struct.Vec3f %nwi_a)
   %ts_b0 = and i32 %ts, 1

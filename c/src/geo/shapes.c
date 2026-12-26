@@ -61,10 +61,9 @@ Float pbrt_spherical_quad_area(Vec3f a, Vec3f b, Vec3f c, Vec3f d) {
     return cf_fabs(alpha + beta + gamma + delta - PBRT_F(2.0) * PBRT_PI);
 }
 
-/* The CPU reference rounds y first, then fuses x and z. Keep this local:
- * a one-bit change to a sampled position can reseed the shadow ray. */
+/* Keep products separate: the rounded point seeds the shadow ray. */
 static Float triangle_dot(Vec3f a, Vec3f b) {
-    return cf_fma(a.z, b.z, cf_fma(a.x, b.x, a.y * b.y));
+    return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
 static Vec3f triangle_unit(Vec3f v) {
@@ -72,10 +71,9 @@ static Vec3f triangle_unit(Vec3f v) {
     return len == PBRT_F(0.0) ? vec3(0, 0, 0) : v3_div(v, len);
 }
 
-/* SampleLinear for strictly positive weights. Match the reference's left
- * contraction under the square root and right contraction between rows. */
+/* SampleLinear for strictly positive weights. */
 static Float triangle_linear(Float u, Float a, Float b) {
-    Float root = cf_sqrt(cf_fma(1 - u, a * a, u * (b * b)));
+    Float root = cf_sqrt((1 - u) * (a * a) + u * (b * b));
     return cf_min(u * (a + b) / (a + root), PBRT_ONE_MINUS_EPS);
 }
 
@@ -88,13 +86,13 @@ Float pbrt_triangle_cosine_warp(const Vec3f v[3], Vec3f p, Vec3f ns, Vec2f *u, b
     if (sample) {
         u->y = triangle_linear(u->y, b + b, a + c);
         Float base = (1 - u->y) * b;
-        u->x = triangle_linear(u->x, cf_fma(u->y, a, base), cf_fma(u->y, c, base));
+        u->x = triangle_linear(u->x, base + u->y * a, base + u->y * c);
     }
     Float x = u->x, y = u->y;
     if (x < 0 || x > 1 || y < 0 || y > 1) return 0;
-    Float val = cf_fma((1 - x) * (1 - y), b, x * (1 - y) * b);
-    val = cf_fma((1 - x) * y, a, val);
-    return 4 * cf_fma(x * y, c, val) / (b + b + a + c);
+    Float val = (1 - x) * (1 - y) * b + x * (1 - y) * b;
+    val += (1 - x) * y * a;
+    return 4 * (val + x * y * c) / (b + b + a + c);
 }
 
 /* FP32 asin for half a chord (at most sqrt(1/2)). Use the fdlibm
@@ -129,8 +127,7 @@ static Float triangle_angle(Vec3f a, Vec3f b) {
 
 static Vec3f triangle_tangent(Vec3f v, Vec3f axis) {
     Float d = triangle_dot(v, axis);
-    return triangle_unit(vec3(cf_fma(-d, axis.x, v.x), cf_fma(-d, axis.y, v.y),
-                              cf_fma(-d, axis.z, v.z)));
+    return triangle_unit(v3_sub(v, v3_scale(axis, d)));
 }
 
 Vec3f pbrt_sample_spherical_triangle(const Vec3f v[3], Vec3f p, Vec2f u, Float *out_pdf) {
@@ -154,7 +151,7 @@ Vec3f pbrt_sample_spherical_triangle(const Vec3f v[3], Vec3f p, Vec2f u, Float *
     Float gamma = triangle_angle(n_ca, v3_neg(n_bc));
 
     Float a_pi  = alpha + beta + gamma;
-    Float ap_pi = cf_fma(PBRT_F(1.0) - u.x, PBRT_PI, u.x * a_pi);
+    Float ap_pi = (PBRT_F(1.0) - u.x) * PBRT_PI + u.x * a_pi;
     if (out_pdf) {
         Float area = a_pi - PBRT_PI;
         *out_pdf = (area <= PBRT_F(0.0)) ? PBRT_F(0.0) : (PBRT_F(1.0) / area);
@@ -162,26 +159,22 @@ Vec3f pbrt_sample_spherical_triangle(const Vec3f v[3], Vec3f p, Vec2f u, Float *
 
     Vec2f alpha_cs = pbrt_azimuth_direction(alpha), ap_cs = pbrt_azimuth_direction(ap_pi);
     Float sin_alpha = alpha_cs.y, cos_alpha = alpha_cs.x;
-    Float sin_phi = cf_fma(ap_cs.y, cos_alpha, -ap_cs.x * sin_alpha);
-    Float cos_phi = cf_fma(ap_cs.x, cos_alpha, ap_cs.y * sin_alpha);
+    Float sin_phi = ap_cs.y * cos_alpha - ap_cs.x * sin_alpha;
+    Float cos_phi = ap_cs.x * cos_alpha + ap_cs.y * sin_alpha;
     Float k1 = cos_phi + cos_alpha;
-    Float k2 = cf_fma(-sin_alpha, triangle_dot(a, b), sin_phi);
-    Float num = cf_fma(pbrt_diff_of_products(k2, cos_phi, k1, sin_phi), cos_alpha, k2);
+    Float k2 = sin_phi - sin_alpha * triangle_dot(a, b);
+    Float num = k2 + pbrt_diff_of_products(k2, cos_phi, k1, sin_phi) * cos_alpha;
     Float den = pbrt_sum_of_products(k2, sin_phi, k1, cos_phi) * sin_alpha;
     Float cos_bp = (den != PBRT_F(0.0)) ? cf_clamp(num / den, -PBRT_F(1.0), PBRT_F(1.0)) : PBRT_F(1.0);
     if (cf_isnan(cos_bp)) cos_bp = PBRT_F(1.0);
 
-    Float sin_bp = cf_safe_sqrt(cf_fma(-cos_bp, cos_bp, PBRT_F(1.0)));
+    Float sin_bp = cf_safe_sqrt(PBRT_F(1.0) - cos_bp * cos_bp);
     Vec3f t = triangle_tangent(c, a);
-    Vec3f cp = vec3(cf_fma(sin_bp, t.x, cos_bp * a.x), cf_fma(sin_bp, t.y, cos_bp * a.y),
-                    cf_fma(sin_bp, t.z, cos_bp * a.z));
-    Float cos_theta = cf_fma(-u.y, PBRT_F(1.0) - triangle_dot(cp, b), PBRT_F(1.0));
-    Float sin_theta = cf_safe_sqrt(cf_fma(-cos_theta, cos_theta, PBRT_F(1.0)));
+    Vec3f cp = v3_add(v3_scale(a, cos_bp), v3_scale(t, sin_bp));
+    Float cos_theta = PBRT_F(1.0) - u.y * (PBRT_F(1.0) - triangle_dot(cp, b));
+    Float sin_theta = cf_safe_sqrt(PBRT_F(1.0) - cos_theta * cos_theta);
     t = triangle_tangent(cp, b);
-    /* The reference contracts x/y with b, and z with the tangent. */
-    Vec3f w = vec3(cf_fma(cos_theta, b.x, sin_theta * t.x),
-                   cf_fma(cos_theta, b.y, sin_theta * t.y),
-                   cf_fma(sin_theta, t.z, cos_theta * b.z));
+    Vec3f w = v3_add(v3_scale(b, cos_theta), v3_scale(t, sin_theta));
 
     Vec3f e1 = v3_sub(v[1], v[0]);
     Vec3f e2 = v3_sub(v[2], v[0]);
@@ -791,7 +784,7 @@ void pbrt_triangle_sample_point(Vec3f p0, Vec3f p1, Vec3f p2, Vec3f b,
                                 Vec3f *point, Vec3f *error) {
     Vec3f s0 = v3_scale(p0, b.x), s1 = v3_scale(p1, b.y);
     Vec3f p01 = v3_add(s0, s1);
-    *point = vec3(cf_fma(b.z, p2.x, p01.x), cf_fma(b.z, p2.y, p01.y), cf_fma(b.z, p2.z, p01.z));
+    *point = v3_add(p01, v3_scale(p2, b.z));
     // The error estimate uses the reconstructed weight, not the sampled b.z.
     Vec3f s2 = v3_scale(p2, PBRT_F(1.0) - b.x - b.y);
     *error = v3_scale(v3_add(v3_add(v3_abs(s0), v3_abs(s1)), v3_abs(s2)), pbrt_gamma(6));

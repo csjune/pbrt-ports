@@ -1846,9 +1846,7 @@ public sealed partial class Triangle : Shape
         Vector3f pError = new(Gamma(6) * pAbsSum);
 
         // Return _ShapeSample_ for solid angle sampled point on triangle
-        // The CPU reference contracts the last vertex with the partial sum.
-        Point3f p01 = b[0] * p0 + b[1] * p1;
-        Point3f p = new(FMA(b[2], p2.x, p01.x), FMA(b[2], p2.y, p01.y), FMA(b[2], p2.z, p01.z));
+        Point3f p = b[0] * p0 + b[1] * p1 + b[2] * p2;
         // Compute surface normal for sampled point on triangle
         Normal3f n = Normalize(new Normal3f(Cross(p1 - p0, p2 - p0)));
         if (mesh.n != null)

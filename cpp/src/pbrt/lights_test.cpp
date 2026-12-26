@@ -40,14 +40,14 @@ TEST(DiffuseAreaLight, TriangleIncidentDirectionAndAreaFallback) {
     auto ls = light.SampleLi(LightSampleContext(p, {}, {}), {.830098391f, .356813461f},
                              lambda, true);
     ASSERT_TRUE(ls.has_value());
-    EXPECT_EQ(ls->wi, Vector3f(.806542516f, .578554451f, .121506691f));
+    EXPECT_EQ(ls->wi, Vector3f(.806542516f, .578554571f, .121506713f));
 
     // Below the spherical-area threshold, the same distance enters the PDF.
     Point3f far(2.11287785f, 2.38192511f, 16.9384594f);
     auto area = light.SampleLi(LightSampleContext(far, {}, {}), {.832102418f, .547049284f},
                                lambda, true);
     ASSERT_TRUE(area.has_value());
-    EXPECT_EQ(area->pdf, 39657.7539f);
+    EXPECT_EQ(area->pdf, 39657.75f);
 }
 #endif
 

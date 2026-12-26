@@ -1177,13 +1177,7 @@ class Triangle {
         Vector3f pError = Vector3f(gamma(6) * pAbsSum);
 
         // Return _ShapeSample_ for solid angle sampled point on triangle
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
-        Point3f p01 = b[0] * p0 + b[1] * p1;
-        Point3f p(FMA(b[2], p2.x, p01.x), FMA(b[2], p2.y, p01.y),
-                  FMA(b[2], p2.z, p01.z));
-#else
         Point3f p = b[0] * p0 + b[1] * p1 + b[2] * p2;
-#endif
         // Compute surface normal for sampled point on triangle
         Normal3f n = Normalize(Normal3f(Cross(p1 - p0, p2 - p0)));
         if (mesh->n) {

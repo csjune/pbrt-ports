@@ -261,10 +261,9 @@ pub fn sphericalQuadArea(a: Vec3, b: Vec3, c: Vec3, d: Vec3) Float {
     return m.cfFabs(alpha + beta + g + delta - 2.0 * types.pi);
 }
 
-/// CPU reference rounds y first, then fuses x and z. Kept local so a 1-bit
-/// change to a sampled position does not reseed shadow rays.
+/// Keep products separate: the rounded point seeds the shadow ray.
 inline fn triangleDot(a: Vec3, b: Vec3) Float {
-    return m.cfFma(a.z, b.z, m.cfFma(a.x, b.x, a.y * b.y));
+    return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
 inline fn triangleUnit(v: Vec3) Vec3 {
@@ -272,9 +271,9 @@ inline fn triangleUnit(v: Vec3) Vec3 {
     return if (length == 0.0) Vec3.zero() else v.div(length);
 }
 
-/// SampleLinear for strictly positive weights, matching reference contraction order.
+/// SampleLinear for strictly positive weights.
 inline fn triangleLinear(u: Float, a: Float, b: Float) Float {
-    const root = m.cfSqrt(m.cfFma(1.0 - u, a * a, u * (b * b)));
+    const root = m.cfSqrt((1.0 - u) * (a * a) + u * (b * b));
     return types.fmin(u * (a + b) / (a + root), types.one_minus_eps);
 }
 
@@ -286,14 +285,14 @@ pub fn triangleCosineWarp(v: [3]Vec3, p: Vec3, ns: Vec3, u: *Vec2, do_sample: bo
     if (do_sample) {
         u.y = triangleLinear(u.y, b + b, a + c);
         const base = (1.0 - u.y) * b;
-        u.x = triangleLinear(u.x, m.cfFma(u.y, a, base), m.cfFma(u.y, c, base));
+        u.x = triangleLinear(u.x, base + u.y * a, base + u.y * c);
     }
     const x = u.x;
     const y = u.y;
     if (x < 0.0 or x > 1.0 or y < 0.0 or y > 1.0) return 0.0;
-    var val = m.cfFma((1.0 - x) * (1.0 - y), b, x * (1.0 - y) * b);
-    val = m.cfFma((1.0 - x) * y, a, val);
-    return 4.0 * m.cfFma(x * y, c, val) / (b + b + a + c);
+    var val = (1.0 - x) * (1.0 - y) * b + x * (1.0 - y) * b;
+    val += (1.0 - x) * y * a;
+    return 4.0 * (val + x * y * c) / (b + b + a + c);
 }
 
 /// FP32 asin for half a chord (at most sqrt(1/2)) using fdlibm half-angle reduction
@@ -323,11 +322,7 @@ fn triangleAngle(a: Vec3, b: Vec3) Float {
 
 fn triangleTangent(v: Vec3, axis: Vec3) Vec3 {
     const d = triangleDot(v, axis);
-    return triangleUnit(Vec3.init(
-        m.cfFma(-d, axis.x, v.x),
-        m.cfFma(-d, axis.y, v.y),
-        m.cfFma(-d, axis.z, v.z),
-    ));
+    return triangleUnit(v.sub(axis.scale(d)));
 }
 
 pub fn sampleSphericalTriangle(v: [3]Vec3, p: Vec3, u: Vec2, out_pdf: ?*Float) Vec3 {
@@ -353,7 +348,7 @@ pub fn sampleSphericalTriangle(v: [3]Vec3, p: Vec3, u: Vec2, out_pdf: ?*Float) V
     const g = triangleAngle(n_ca, n_bc.neg());
 
     const a_pi = alpha + beta + g;
-    const ap_pi = m.cfFma(1.0 - u.x, types.pi, u.x * a_pi);
+    const ap_pi = (1.0 - u.x) * types.pi + u.x * a_pi;
     if (out_pdf) |op| {
         const area = a_pi - types.pi;
         op.* = if (area <= 0.0) 0.0 else (1.0 / area);
@@ -363,31 +358,22 @@ pub fn sampleSphericalTriangle(v: [3]Vec3, p: Vec3, u: Vec2, out_pdf: ?*Float) V
     const ap_cs = samp.azimuthDirection(ap_pi);
     const sin_alpha = alpha_cs.y;
     const cos_alpha = alpha_cs.x;
-    const sin_phi = m.cfFma(ap_cs.y, cos_alpha, -ap_cs.x * sin_alpha);
-    const cos_phi = m.cfFma(ap_cs.x, cos_alpha, ap_cs.y * sin_alpha);
+    const sin_phi = ap_cs.y * cos_alpha - ap_cs.x * sin_alpha;
+    const cos_phi = ap_cs.x * cos_alpha + ap_cs.y * sin_alpha;
     const k1 = cos_phi + cos_alpha;
-    const k2 = m.cfFma(-sin_alpha, triangleDot(a, b), sin_phi);
-    const num = m.cfFma(vm.diffOfProducts(k2, cos_phi, k1, sin_phi), cos_alpha, k2);
+    const k2 = sin_phi - sin_alpha * triangleDot(a, b);
+    const num = k2 + vm.diffOfProducts(k2, cos_phi, k1, sin_phi) * cos_alpha;
     const den = vm.sumOfProducts(k2, sin_phi, k1, cos_phi) * sin_alpha;
     var cos_bp = if (den != 0.0) types.fclamp(num / den, -1.0, 1.0) else 1.0;
     if (m.cfIsnan(cos_bp)) cos_bp = 1.0;
 
-    const sin_bp = m.cfSafeSqrt(m.cfFma(-cos_bp, cos_bp, 1.0));
+    const sin_bp = m.cfSafeSqrt(1.0 - cos_bp * cos_bp);
     var t = triangleTangent(c, a);
-    const cp = Vec3.init(
-        m.cfFma(sin_bp, t.x, cos_bp * a.x),
-        m.cfFma(sin_bp, t.y, cos_bp * a.y),
-        m.cfFma(sin_bp, t.z, cos_bp * a.z),
-    );
-    const cos_theta = m.cfFma(-u.y, 1.0 - triangleDot(cp, b), 1.0);
-    const sin_theta = m.cfSafeSqrt(m.cfFma(-cos_theta, cos_theta, 1.0));
+    const cp = a.scale(cos_bp).add(t.scale(sin_bp));
+    const cos_theta = 1.0 - u.y * (1.0 - triangleDot(cp, b));
+    const sin_theta = m.cfSafeSqrt(1.0 - cos_theta * cos_theta);
     t = triangleTangent(cp, b);
-    // Match reference contraction: x/y with b, z with tangent.
-    const w = Vec3.init(
-        m.cfFma(cos_theta, b.x, sin_theta * t.x),
-        m.cfFma(cos_theta, b.y, sin_theta * t.y),
-        m.cfFma(sin_theta, t.z, cos_theta * b.z),
-    );
+    const w = b.scale(cos_theta).add(t.scale(sin_theta));
 
     const e1 = v[1].sub(v[0]);
     const e2 = v[2].sub(v[0]);
@@ -1149,11 +1135,7 @@ pub fn triangleSamplePoint(p0: Vec3, p1: Vec3, p2: Vec3, b: Vec3, point: *Vec3, 
     const s0 = p0.scale(b.x);
     const s1 = p1.scale(b.y);
     const p01 = s0.add(s1);
-    point.* = Vec3.init(
-        m.cfFma(b.z, p2.x, p01.x),
-        m.cfFma(b.z, p2.y, p01.y),
-        m.cfFma(b.z, p2.z, p01.z),
-    );
+    point.* = p01.add(p2.scale(b.z));
     // Error estimate uses the reconstructed weight (1 - b.x - b.y), not sampled b.z.
     const s2 = p2.scale(1.0 - b.x - b.y);
     err.* = s0.abs().add(s1.abs()).add(s2.abs()).scale(vm.gamma(6));

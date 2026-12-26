@@ -282,9 +282,10 @@ entry:
   %b2 = extractvalue %struct.Vec3f %b, 2
   %s0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v0, float %b0)
   %s1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v1, float %b1)
-  ; Round the first two weighted vertices before contracting the third.
+  ; Round all three products before summing.
   %p01 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %s0, %struct.Vec3f %s1)
-  %pt = call %struct.Vec3f @shape_mul_add(%struct.Vec3f %p01, %struct.Vec3f %v2, float %b2)
+  %weighted2 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v2, float %b2)
+  %pt = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p01, %struct.Vec3f %weighted2)
   %need_err = icmp ne ptr %out_err, null
   br i1 %need_err, label %bounds, label %point
 bounds:

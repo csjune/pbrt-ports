@@ -543,11 +543,11 @@ public static partial class Util
     private static readonly StatRareCheck rareSolidAngleLeZero = new(1e-5, "solidAngle <= 0");
     private static readonly StatRareCheck rareFuZero = new(1e-6, "fu == 0");
 
-    // In the CPU reference the y product rounds first. Keep this local to
+    // Preserve separate product and sum rounding for
     // projected triangle sampling: the endpoint seeds the shadow-ray RNG.
     private static Float TriangleDot(Vector3f a, Vector3f b)
     {
-        return FMA(a.z, b.z, FMA(a.x, b.x, a.y * b.y));
+        return a.x * b.x + a.y * b.y + a.z * b.z;
     }
 
     private static Vector3f TriangleUnit(Vector3f v)
@@ -562,7 +562,7 @@ public static partial class Util
     {
         static Float Linear(Float t, Float l, Float r)
         {
-            Float root = FMath.Sqrt(FMA(1 - t, l * l, t * (r * r)));
+            Float root = FMath.Sqrt((1 - t) * (l * l) + t * (r * r));
             return Min(t * (l + r) / (l + root), OneMinusEpsilon);
         }
 
@@ -571,17 +571,16 @@ public static partial class Util
         Float c = FMath.Max((Float)0.01, AbsDot(ns, TriangleUnit(p2 - p)));
         if (sample)
         {
-            // The CPU reference rounds (1-y)*b before the two FMAs here.
             u.y = Linear(u.y, b + b, a + c);
             Float bottom = (1 - u.y) * b;
-            u.x = Linear(u.x, FMA(u.y, a, bottom), FMA(u.y, c, bottom));
+            u.x = Linear(u.x, bottom + u.y * a, bottom + u.y * c);
         }
         Float x = u.x, y = u.y;
         if (x < 0 || x > 1 || y < 0 || y > 1)
             return 0;
-        Float value = FMA((1 - x) * (1 - y), b, x * (1 - y) * b);
-        value = FMA((1 - x) * y, a, value);
-        return 4 * FMA(x * y, c, value) / (b + b + a + c);
+        Float value = (1 - x) * (1 - y) * b + x * (1 - y) * b;
+        value += (1 - x) * y * a;
+        return 4 * (value + x * y * c) / (b + b + a + c);
     }
 
     private static Float TriangleAngle(Vector3f a, Vector3f b)
@@ -595,8 +594,7 @@ public static partial class Util
     private static Vector3f TriangleTangent(Vector3f v, Vector3f axis)
     {
         Float d = TriangleDot(v, axis);
-        return TriangleUnit(new Vector3f(FMA(-d, axis.x, v.x), FMA(-d, axis.y, v.y),
-                                     FMA(-d, axis.z, v.z)));
+        return TriangleUnit(v - d * axis);
     }
 
     public static Array3<Float> SampleSphericalTriangle(ReadOnlySpan<Point3f> v, Point3f p, Point2f u) =>
@@ -630,7 +628,7 @@ public static partial class Util
 
         // Uniformly sample triangle area $A$ to compute $A'$
         Float A_pi = alpha + beta + gamma;
-        Float Ap_pi = FMA(1 - u[0], Pi, u[0] * A_pi);
+        Float Ap_pi = (1 - u[0]) * Pi + u[0] * A_pi;
         {
             Float A = A_pi - Pi;
             pdf = (A <= 0) ? 0 : 1 / A;
@@ -639,11 +637,11 @@ public static partial class Util
         // Find $\cos\beta'$ for point along _b_ for sampled area
         (Float sinAlpha, Float cosAlpha) = SinCos(alpha);
         (Float sinApPi, Float cosApPi) = SinCos(Ap_pi);
-        Float sinPhi = FMA(sinApPi, cosAlpha, -cosApPi * sinAlpha);
-        Float cosPhi = FMA(cosApPi, cosAlpha, sinApPi * sinAlpha);
+        Float sinPhi = sinApPi * cosAlpha - cosApPi * sinAlpha;
+        Float cosPhi = cosApPi * cosAlpha + sinApPi * sinAlpha;
         Float k1 = cosPhi + cosAlpha;
-        Float k2 = FMA(-sinAlpha, TriangleDot(a, b), sinPhi) /* cos c */;
-        Float cosBp = FMA(DifferenceOfProducts(k2, cosPhi, k1, sinPhi), cosAlpha, k2) /
+        Float k2 = sinPhi - sinAlpha * TriangleDot(a, b) /* cos c */;
+        Float cosBp = (k2 + DifferenceOfProducts(k2, cosPhi, k1, sinPhi) * cosAlpha) /
                       ((SumOfProducts(k2, sinPhi, k1, cosPhi)) * sinAlpha);
         // Happens if the triangle basically covers the entire hemisphere.
         // We currently depend on calling code to detect this case, which
@@ -652,18 +650,13 @@ public static partial class Util
         cosBp = Clamp(cosBp, -1, 1);
 
         // Sample $c'$ along the arc between $a$ and $c$
-        Float sinBp = SafeSqrt(FMA(-cosBp, cosBp, 1));
-        Vector3f cp = TriangleTangent(c, a);
-        cp = new Vector3f(FMA(sinBp, cp.x, cosBp * a.x), FMA(sinBp, cp.y, cosBp * a.y),
-                          FMA(sinBp, cp.z, cosBp * a.z));
+        Float sinBp = SafeSqrt(1 - cosBp * cosBp);
+        Vector3f cp = cosBp * a + sinBp * TriangleTangent(c, a);
 
         // Compute sampled spherical triangle direction and return barycentrics
-        Float cosTheta = FMA(-u[1], 1 - TriangleDot(cp, b), 1);
-        Float sinTheta = SafeSqrt(FMA(-cosTheta, cosTheta, 1));
-        Vector3f w = TriangleTangent(cp, b);
-        // The reference contracts the first pair of lanes with b and z with the tangent.
-        w = new Vector3f(FMA(cosTheta, b.x, sinTheta * w.x), FMA(cosTheta, b.y, sinTheta * w.y),
-                         FMA(sinTheta, w.z, cosTheta * b.z));
+        Float cosTheta = 1 - u[1] * (1 - TriangleDot(cp, b));
+        Float sinTheta = SafeSqrt(1 - cosTheta * cosTheta);
+        Vector3f w = cosTheta * b + sinTheta * TriangleTangent(cp, b);
         // Find barycentric coordinates for sampled direction _w_
         Vector3f e1 = v[1] - v[0], e2 = v[2] - v[0];
         Vector3f s1 = Cross(w, e2);

@@ -38,10 +38,10 @@ PBRT_CPU_GPU inline int SampleDiscrete(pstd::span<const Float> weights, Float u,
 PBRT_CPU_GPU inline Float SampleLinear(Float u, Float a, Float b);
 PBRT_CPU_GPU inline Float InvertLinearSample(Float x, Float a, Float b);
 
-// In the CPU reference the y product rounds first. Keep this local to
+// Preserve separate product and sum rounding for
 // projected triangle sampling: the endpoint seeds the shadow-ray RNG.
 PBRT_CPU_GPU inline Float TriangleDot(Vector3f a, Vector3f b) {
-    return FMA(a.z, b.z, FMA(a.x, b.x, a.y * b.y));
+    return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
 PBRT_CPU_GPU inline Vector3f TriangleUnit(Vector3f v) {

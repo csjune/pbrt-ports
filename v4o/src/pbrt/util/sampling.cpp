@@ -26,10 +26,8 @@ namespace pbrt {
 
 // Sampling Function Definitions
 // Specialization of SampleLinear for strictly positive cosine weights.
-// The reference contracts the left term under the root, but the right
-// term when interpolating the two conditional weights.
 PBRT_CPU_GPU static Float TriangleLinear(Float u, Float a, Float b) {
-    Float root = std::sqrt(FMA(1 - u, a * a, u * (b * b)));
+    Float root = std::sqrt((1 - u) * (a * a) + u * (b * b));
     return std::min(u * (a + b) / (a + root), OneMinusEpsilon);
 }
 
@@ -42,14 +40,14 @@ PBRT_CPU_GPU Float TriangleCosineWarp(const pstd::array<Point3f, 3> &v, Point3f 
     if (sample) {
         u->y = TriangleLinear(u->y, b + b, a + c);
         Float base = (1 - u->y) * b;
-        u->x = TriangleLinear(u->x, FMA(u->y, a, base), FMA(u->y, c, base));
+        u->x = TriangleLinear(u->x, base + u->y * a, base + u->y * c);
     }
     Float x = u->x, y = u->y;
     if (x < 0 || x > 1 || y < 0 || y > 1)
         return 0;
-    Float value = FMA((1 - x) * (1 - y), b, x * (1 - y) * b);
-    value = FMA((1 - x) * y, a, value);
-    return 4 * FMA(x * y, c, value) / (b + b + a + c);
+    Float value = (1 - x) * (1 - y) * b + x * (1 - y) * b;
+    value += (1 - x) * y * a;
+    return 4 * (value + x * y * c) / (b + b + a + c);
 }
 
 PBRT_CPU_GPU static Float TriangleAngle(Vector3f a, Vector3f b) {
@@ -61,8 +59,7 @@ PBRT_CPU_GPU static Float TriangleAngle(Vector3f a, Vector3f b) {
 
 PBRT_CPU_GPU static Vector3f TriangleTangent(Vector3f v, Vector3f axis) {
     Float d = TriangleDot(v, axis);
-    return TriangleUnit(Vector3f(FMA(-d, axis.x, v.x), FMA(-d, axis.y, v.y),
-                             FMA(-d, axis.z, v.z)));
+    return TriangleUnit(v - d * axis);
 }
 
 PBRT_CPU_GPU pstd::array<Float, 3> SampleSphericalTriangle(const pstd::array<Point3f, 3> &v, Point3f p,
@@ -93,7 +90,7 @@ PBRT_CPU_GPU pstd::array<Float, 3> SampleSphericalTriangle(const pstd::array<Poi
 
     // Uniformly sample triangle area $A$ to compute $A'$
     Float A_pi = alpha + beta + gamma;
-    Float Ap_pi = FMA(1 - u[0], Pi, u[0] * A_pi);
+    Float Ap_pi = (1 - u[0]) * Pi + u[0] * A_pi;
     if (pdf) {
         Float A = A_pi - Pi;
         *pdf = (A <= 0) ? 0 : 1 / A;
@@ -102,11 +99,11 @@ PBRT_CPU_GPU pstd::array<Float, 3> SampleSphericalTriangle(const pstd::array<Poi
     // Find $\cos\beta'$ for point along _b_ for sampled area
     Float cosAlpha = std::cos(alpha), sinAlpha = std::sin(alpha);
     Float sinApPi = std::sin(Ap_pi), cosApPi = std::cos(Ap_pi);
-    Float sinPhi = FMA(sinApPi, cosAlpha, -cosApPi * sinAlpha);
-    Float cosPhi = FMA(cosApPi, cosAlpha, sinApPi * sinAlpha);
+    Float sinPhi = sinApPi * cosAlpha - cosApPi * sinAlpha;
+    Float cosPhi = cosApPi * cosAlpha + sinApPi * sinAlpha;
     Float k1 = cosPhi + cosAlpha;
-    Float k2 = FMA(-sinAlpha, TriangleDot(a, b), sinPhi) /* cos c */;
-    Float cosBp = FMA(DifferenceOfProducts(k2, cosPhi, k1, sinPhi), cosAlpha, k2) /
+    Float k2 = sinPhi - sinAlpha * TriangleDot(a, b) /* cos c */;
+    Float cosBp = (k2 + DifferenceOfProducts(k2, cosPhi, k1, sinPhi) * cosAlpha) /
                   ((SumOfProducts(k2, sinPhi, k1, cosPhi)) * sinAlpha);
     // Happens if the triangle basically covers the entire hemisphere.
     // We currently depend on calling code to detect this case, which
@@ -115,18 +112,13 @@ PBRT_CPU_GPU pstd::array<Float, 3> SampleSphericalTriangle(const pstd::array<Poi
     cosBp = Clamp(cosBp, -1, 1);
 
     // Sample $c'$ along the arc between $a$ and $c$
-    Float sinBp = SafeSqrt(FMA(-cosBp, cosBp, Float(1)));
-    Vector3f cp = TriangleTangent(c, a);
-    cp = Vector3f(FMA(sinBp, cp.x, cosBp * a.x), FMA(sinBp, cp.y, cosBp * a.y),
-                  FMA(sinBp, cp.z, cosBp * a.z));
+    Float sinBp = SafeSqrt(1 - cosBp * cosBp);
+    Vector3f cp = cosBp * a + sinBp * TriangleTangent(c, a);
 
     // Compute sampled spherical triangle direction and return barycentrics
-    Float cosTheta = FMA(-u[1], 1 - TriangleDot(cp, b), Float(1));
-    Float sinTheta = SafeSqrt(FMA(-cosTheta, cosTheta, Float(1)));
-    Vector3f w = TriangleTangent(cp, b);
-    // The reference contracts the first pair of lanes with b and z with the tangent.
-    w = Vector3f(FMA(cosTheta, b.x, sinTheta * w.x), FMA(cosTheta, b.y, sinTheta * w.y),
-                 FMA(sinTheta, w.z, cosTheta * b.z));
+    Float cosTheta = 1 - u[1] * (1 - TriangleDot(cp, b));
+    Float sinTheta = SafeSqrt(1 - cosTheta * cosTheta);
+    Vector3f w = cosTheta * b + sinTheta * TriangleTangent(cp, b);
     // Find barycentric coordinates for sampled direction _w_
     Vector3f e1 = v[1] - v[0], e2 = v[2] - v[0];
     Vector3f s1 = Cross(w, e2);

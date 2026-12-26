@@ -23,20 +23,19 @@ declare float @pbrt_clampf(float, float, float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
 declare float @lml_atan2f(float, float) nounwind memory(none)
 declare { float, float } @lml_sampling_sincosf(float) nounwind memory(none)
-declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 
-; SampleLinear with strictly positive weights. The CPU reference contracts
-; the left term in the radicand and the right term between rows.
+; SampleLinear with strictly positive weights.
 define internal float @tri_linear(float %u, float %a, float %b) nounwind memory(none) {
 entry:
   %v = fsub float 1.0, %u
   %aa = fmul float %a, %a
   %bb = fmul float %b, %b
   %right = fmul float %u, %bb
-  %sq = call float @llvm.fma.f32(float %v, float %aa, float %right)
+  %sq.mul = fmul float %v, %aa
+  %sq = fadd float %sq.mul, %right
   %root = call float @llvm.sqrt.f32(float %sq)
   %den = fadd float %a, %root
   %sum = fadd float %a, %b
@@ -66,9 +65,12 @@ entry:
   %p01 = fmul float %ix, %y
   %p11 = fmul float %x, %y
   %lower_right = fmul float %p10, %b
-  %lower = call float @llvm.fma.f32(float %p00, float %b, float %lower_right)
-  %partial = call float @llvm.fma.f32(float %p01, float %a, float %lower)
-  %val = call float @llvm.fma.f32(float %p11, float %c, float %partial)
+  %lower.mul = fmul float %p00, %b
+  %lower = fadd float %lower.mul, %lower_right
+  %partial.mul = fmul float %p01, %a
+  %partial = fadd float %partial.mul, %lower
+  %val.mul = fmul float %p11, %c
+  %val = fadd float %val.mul, %partial
   %num = fmul float 4.0, %val
   %bb = fadd float %b, %b
   %bba = fadd float %bb, %a
@@ -78,8 +80,7 @@ entry:
   ret float %pdf
 }
 
-; The CPU reference rounds y first. Do not change the global dot product:
-; this particular order controls both the excess and the hashed shadow ray.
+; Round each product separately: the sampled point seeds the shadow ray.
 define internal float @tri_dot(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) {
 entry:
   %ax = extractvalue %struct.Vec3f %a, 0
@@ -89,8 +90,10 @@ entry:
   %by = extractvalue %struct.Vec3f %b, 1
   %bz = extractvalue %struct.Vec3f %b, 2
   %y = fmul float %ay, %by
-  %xy = call float @llvm.fma.f32(float %ax, float %bx, float %y)
-  %dot = call float @llvm.fma.f32(float %az, float %bz, float %xy)
+  %xy.mul = fmul float %ax, %bx
+  %xy = fadd float %xy.mul, %y
+  %dot.mul = fmul float %az, %bz
+  %dot = fadd float %dot.mul, %xy
   ret float %dot
 }
 
@@ -174,9 +177,8 @@ entry:
   ret float %angle
 }
 
-; First arc: fuse the tangent product. On the second the reference
-; contracts x/y with the axis and z with the tangent.
-define internal %struct.Vec3f @arc(%struct.Vec3f %a, %struct.Vec3f %c, float %cos, i1 %second) nounwind memory(none) alwaysinline {
+; Use the same uncontracted projection and interpolation for both arcs.
+define internal %struct.Vec3f @arc(%struct.Vec3f %a, %struct.Vec3f %c, float %cos) nounwind memory(none) alwaysinline {
 entry:
   %dot = call float @tri_dot(%struct.Vec3f %c, %struct.Vec3f %a)
   %neg = fneg float %dot
@@ -186,31 +188,32 @@ entry:
   %cx = extractvalue %struct.Vec3f %c, 0
   %cy = extractvalue %struct.Vec3f %c, 1
   %cz = extractvalue %struct.Vec3f %c, 2
-  %ox = call float @llvm.fma.f32(float %neg, float %ax, float %cx)
-  %oy = call float @llvm.fma.f32(float %neg, float %ay, float %cy)
-  %oz = call float @llvm.fma.f32(float %neg, float %az, float %cz)
+  %ox.mul = fmul float %neg, %ax
+  %ox = fadd float %ox.mul, %cx
+  %oy.mul = fmul float %neg, %ay
+  %oy = fadd float %oy.mul, %cy
+  %oz.mul = fmul float %neg, %az
+  %oz = fadd float %oz.mul, %cz
   %ortho0 = insertvalue %struct.Vec3f poison, float %ox, 0
   %ortho1 = insertvalue %struct.Vec3f %ortho0, float %oy, 1
   %ortho2 = insertvalue %struct.Vec3f %ortho1, float %oz, 2
   %unit = call %struct.Vec3f @tri_unit(%struct.Vec3f %ortho2)
   %nc = fneg float %cos
-  %s2 = call float @llvm.fma.f32(float %nc, float %cos, float 1.0)
+  %s2.mul = fmul float %nc, %cos
+  %s2 = fadd float %s2.mul, 1.0
   %sin = call float @lml_safe_sqrtf(float %s2)
   %ux = extractvalue %struct.Vec3f %unit, 0
   %uy = extractvalue %struct.Vec3f %unit, 1
   %uz = extractvalue %struct.Vec3f %unit, 2
-  %first = select i1 %second, float %sin, float %cos
-  %last = select i1 %second, float %cos, float %sin
-  %fx = select i1 %second, float %ux, float %ax
-  %lx = select i1 %second, float %ax, float %ux
-  %px = fmul float %first, %fx
-  %x = call float @llvm.fma.f32(float %last, float %lx, float %px)
-  %fy = select i1 %second, float %uy, float %ay
-  %ly = select i1 %second, float %ay, float %uy
-  %py = fmul float %first, %fy
-  %y = call float @llvm.fma.f32(float %last, float %ly, float %py)
+  %px = fmul float %cos, %ax
+  %qx = fmul float %sin, %ux
+  %x = fadd float %px, %qx
+  %py = fmul float %cos, %ay
+  %qy = fmul float %sin, %uy
+  %y = fadd float %py, %qy
   %pz = fmul float %cos, %az
-  %z = call float @llvm.fma.f32(float %sin, float %uz, float %pz)
+  %qz = fmul float %sin, %uz
+  %z = fadd float %pz, %qz
   %r0 = insertvalue %struct.Vec3f poison, float %x, 0
   %r1 = insertvalue %struct.Vec3f %r0, float %y, 1
   %r2 = insertvalue %struct.Vec3f %r1, float %z, 2
@@ -224,7 +227,8 @@ entry:
   %y = extractvalue %struct.Vec2f %u, 1
   %one_m_x = fsub float 1.0, %x
   %hi = fmul float %x, %sum
-  %ap_pi = call float @llvm.fma.f32(float %one_m_x, float 0x400921FB60000000, float %hi)
+  %ap_pi.mul = fmul float %one_m_x, 0x400921FB60000000
+  %ap_pi = fadd float %ap_pi.mul, %hi
   %sc = call { float, float } @lml_sampling_sincosf(float %alpha)
   %sa = extractvalue { float, float } %sc, 0
   %ca = extractvalue { float, float } %sc, 1
@@ -233,24 +237,29 @@ entry:
   %cap = extractvalue { float, float } %ap, 1
   %nsa = fneg float %sa
   %s1 = fmul float %cap, %nsa
-  %sp = call float @llvm.fma.f32(float %sap, float %ca, float %s1)
+  %sp.mul = fmul float %sap, %ca
+  %sp = fadd float %sp.mul, %s1
   %c1 = fmul float %sap, %sa
-  %cp = call float @llvm.fma.f32(float %cap, float %ca, float %c1)
+  %cp.mul = fmul float %cap, %ca
+  %cp = fadd float %cp.mul, %c1
   %k1 = fadd float %cp, %ca
   %ab = call float @tri_dot(%struct.Vec3f %a, %struct.Vec3f %b)
-  %k2 = call float @llvm.fma.f32(float %nsa, float %ab, float %sp)
+  %k2.mul = fmul float %nsa, %ab
+  %k2 = fadd float %k2.mul, %sp
   %diff = call float @pbrt_diff_of_products(float %k2, float %cp, float %k1, float %sp)
   %prod = call float @pbrt_sum_of_products(float %k2, float %sp, float %k1, float %cp)
-  %num = call float @llvm.fma.f32(float %diff, float %ca, float %k2)
+  %num.mul = fmul float %diff, %ca
+  %num = fadd float %num.mul, %k2
   %den = fmul float %prod, %sa
   %raw = fdiv float %num, %den
   %cbp = call float @pbrt_clampf(float %raw, float -1.0, float 1.0)
-  %prime = call %struct.Vec3f @arc(%struct.Vec3f %a, %struct.Vec3f %c, float %cbp, i1 false)
+  %prime = call %struct.Vec3f @arc(%struct.Vec3f %a, %struct.Vec3f %c, float %cbp)
   %dot = call float @tri_dot(%struct.Vec3f %prime, %struct.Vec3f %b)
   %extent = fsub float 1.0, %dot
   %ny = fneg float %y
-  %ct = call float @llvm.fma.f32(float %ny, float %extent, float 1.0)
-  %w = call %struct.Vec3f @arc(%struct.Vec3f %b, %struct.Vec3f %prime, float %ct, i1 true)
+  %ct.mul = fmul float %ny, %extent
+  %ct = fadd float %ct.mul, 1.0
+  %w = call %struct.Vec3f @arc(%struct.Vec3f %b, %struct.Vec3f %prime, float %ct)
   ret %struct.Vec3f %w
 }
 
@@ -418,8 +427,10 @@ forward:
   %sy = call float @tri_linear(float %uy, float %bottom, float %top)
   %iy = fsub float 1.0, %sy
   %base_w = fmul float %iy, %wb
-  %left = call float @llvm.fma.f32(float %sy, float %wa, float %base_w)
-  %right = call float @llvm.fma.f32(float %sy, float %wc, float %base_w)
+  %left.mul = fmul float %sy, %wa
+  %left = fadd float %left.mul, %base_w
+  %right.mul = fmul float %sy, %wc
+  %right = fadd float %right.mul, %base_w
   %sx = call float @tri_linear(float %ux, float %left, float %right)
   %s0 = insertvalue %struct.Vec2f poison, float %sx, 0
   %s = insertvalue %struct.Vec2f %s0, float %sy, 1

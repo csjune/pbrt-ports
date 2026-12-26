@@ -181,3 +181,117 @@ With the original texture, all 51,666 paired first outgoing rays and 19,398 seco
 ### Regression checks
 
 The two [triangle tests](../ll/tests/test_parity_fixes.ll) failed first in FP32; the edge-origin test also failed in FP64. The two FP64 product tests each failed before their fix. Final counts: LL 212/212 FP32 and 229/229 FP64; lint, static Zero-CRT executables and seven packages on five targets verified. The geometry fix alone preserved all 490 prior decoded path outputs. The product fix preserved the FP32 executable byte-for-byte. At both 32 spp and 128 spp × 4 seeds the FP64 MAE pass count went from 23/49 to 25/49 (`glasspath` and `glasspath_front` newly pass, no lost passes). The remaining 24 cases do not meet the unchanged 1e-5 threshold. Do not extrapolate this scene's improvement to all paths.
+
+## Binary64 sampling and the single-child traversal key
+
+Baseline `ef6419c`, final renderer `181c02c`, pinned v4 `00e1cdb`, Linux x86-64,
+Clang 23, no offline PGO. The following supersedes the earlier **four Zero-CRT
+ports' synthetic path counts**, not the full-resolution or timing results.
+C's old executable was rebuilt from the baseline because the existing local
+binary did not reproduce the controls.
+
+### Results against the matching v4 precision
+
+[Path suite](../tools/check_path_parity.py), 41 small controls plus 8 SPPM grids
+with their own iteration/photon counts. The two columns use seed 0 at 32 spp
+and the mean of seeds 0–3 at 128 spp, respectively. Linear RGB MAE ≤ `1e-5`,
+computed on decoded FP32 output, not an exact test or a mean-brightness test.
+The independent repeat checks are not included in these 49.
+
+| FP64 | 32 spp before → after | 128 spp before → after | Entire RGB identical to v4, per seed (32 / 128) |
+|---|---:|---:|---:|
+| C | 27 → 49 | 26 → 49 | 37 / 29 |
+| cpp | 27 → 49 | 26 → 49 | 47 / 41 |
+| Zig | 27 → 49 | 26 → 49 | 37 / 29 |
+| LL | 25 → 49 | 25 → 49 | 35 / 27 |
+
+209/392 → 392/392. Worst final MAE across the four ports: `7.92945e-6`
+(`fog_area`, 32) and `9.50391e-6` (`grid`, 128). C and Zig matched each other
+exactly for all 245 outputs per precision. All 980 FP32 controls matched each
+port's own previous RGB bytes. At 32 spp all four passed 49/49. At 128 spp
+C and Zig still miss `cc_flat`; LL also misses `mltreg`; cpp also misses
+`glasspath` and `glasspath_front`. The separate Wavefront fixture **did** change.
+No non-finite channels in these path comparisons. No claim of equality on
+other libm versions, CPUs, full-size assets or every floating-point input.
+
+### Sampling arithmetic
+
+- `6848441` → `8477bbd`, `ce6ee03`; lml-ext `0443af3` → `00ce79c`.
+  [C and cpp](../data/math/kernels64.h) share sampling-range double phase,
+  half-chord and log kernels. [Zig](../zig/src/sys/math.zig) implements them
+  locally. [Regenerate the tables](../tools/gen_sampling_f64.py) with
+  `python3 tools/gen_sampling_f64.py`. The logarithm data and implementation
+  use [Arm optimized-routines under MIT](../data/math/Arm-LICENSE.txt).
+  LL uses pinned sampling functions, not a blanket replacement of general math.
+  No renderer links the diagnostic host libm.
+- Independently compiled C runtime vs the host on 1,000,000 deterministic
+  inputs per function (phases in [0,3π), other arguments in [0,1)):
+  sin 31,166 → 7 unequal, cos 31,080 → 3, asin 304,142 → 316, log 779 → 0.
+  The final cpp runtime had the same counts. On the 513×513 hemisphere grid,
+  C's differing directions / PDFs / support decisions fell from 14,272 / 6,532 /
+  112 to 0 / 0 / 0. On 262,144 separate pseudorandom inputs: 13,710 / 6,575 / 0
+  → 3 / 1 / 0. No input-specific patch or PDF threshold was used.
+- `874293e` → `37fbc3b`: LL's spherical triangle denominator needs
+  `cd = c*d; fma(a,b,cd) + fma(c,d,-cd)` in FP64. A double-double sum need
+  not return the same low bit. This change alone took the intermediate LL
+  output from 33 to 47 passing controls at both settings.
+
+### A traversal defect exposed by a different stack layout
+
+`228deeb` → `181c02c`. The two remaining failures, `tabvolpatha` and
+`tabvolpathb`, were **regressions** relative to the prior LL binary. They did
+not establish a defect in the diffusion table. Tracing or initializing unrelated
+stack slots changed the output. On a matching x86-64-v3 build, Memcheck located
+the conditional jump in `mbvh8_intersect_leaf_root_tri`. The FP64 generator
+had widened the MBVH8 sort keys to i128 but not the single-hit store. Only the
+lane number was written as i64. The visit loop shifted the whole i128 key by
+three and interpreted the next 64 bits as a double. Stale bits could synthesize
+a nonzero near distance and reject a valid child. This was a pre-existing
+width mismatch, not a reason to revert the sampling kernels.
+
+Zero-extend the lane to i128 and store it at the full element width. No stack
+clearing workaround, traversal reordering or epsilon. The [generated IR
+check](../ll/tests/check_fp64_keys.py) runs in `make -C ll FLOAT_AS_DOUBLE=1 test`;
+CI additionally checks both images vs v4. At 32 spp the MAEs changed from
+`0.004127812` and `0.000205500` to `2.46251e-9` and `6.85304e-10`. On the
+same `tabvolpatha` repro, x86-64-v3 Memcheck errors went from 17,202 in two
+contexts to zero, without suppressions. The native CPU uses instructions
+unsupported by this Memcheck version. Its 245 final FP64 outputs matched the
+checked x86-64-v3 build byte for byte.
+
+### Wavefront medium regressions
+
+`1fb31db` → `4f67776`, `a715681` → `28e75f5`. The FP64 math change exposed a
+failure of C's existing NanoVDB crop check (5.291% vs its historical 5% limit).
+C and Zig now seed the medium RNG from `Hash(ray.o,tMax), Hash(ray.d)` and the
+shadow RNG from `Hash(ray.o), Hash(ray.d)`, preserving signed zero. Pixel,
+sample and depth are not additional inputs. Pass `-ray.d` to phase sampling
+without re-normalization. C's final 64 spp `explosion` crop worst channel
+deviation from its stored high-spp reference was 2.910% FP32 and 1.343% FP64;
+the original limit was not changed.
+
+In the [16×16 interface test](../zig/src/integrators/wavefront.zig) the old
+FP32 4 spp image had the right count but the wrong dark pixel: `(6,8)` instead
+of `(6,11)`. With just the hash change no pixel was dark. Preserving the raw
+direction fixed the position. MAE against same-spp v4 Wavefront for C and Zig:
+
+| Precision | 4 spp before → after | 8 spp before → after |
+|---|---:|---:|
+| FP32 | 0.177514 → 0.009362 | 0.119031 → 0.005343 |
+| FP64 | 0.177056 → 0.005723 | 0.111847 → 0.006960 |
+
+These low-spp controls are not a claim of full Wavefront pixel identity.
+
+### Reproduction and coverage
+
+```sh
+for port in c cpp ll zig; do
+    python3 tools/check_path_parity.py "$port/build-double/pbrt" v4/build-double/pbrt --spp 32
+    python3 tools/check_path_parity.py "$port/build-double/pbrt" v4/build-double/pbrt --spp 128 --seeds 4
+done
+```
+
+C 213/217 tests (FP32/FP64, assets enabled, no skips); cpp 539/498 plus 13
+Zstd checks each; LL 212/231, lint and seven tools × five targets; Zig both
+native test runs and Zero-CRT checks passed. lml-ext 137 tests at each of
+O0/O2 and 514 cross-compiles passed. No official benchmark or PGO training.

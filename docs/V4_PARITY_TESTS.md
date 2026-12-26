@@ -86,6 +86,9 @@ python3 tools/check_parity_cli.py "$PORT" --reference "$REF"
 
 | Change | Test first → implementation | Evidence and limits |
 |---|---|---|
+| Binary64 phase, chord, distance and disk support | `6848441` → `8477bbd`, `ce6ee03`; lml-ext `0443af3` → `00ce79c` | [Sampling and validation](CPU_PARITY.md#binary64-sampling-and-the-single-child-traversal-key) |
+| LL double sum of products and full-width MBVH8 single-hit key | `874293e` → `37fbc3b`, `228deeb` → `181c02c` | [Width check](../ll/tests/check_fp64_keys.py), `tabvolpatha`, `tabvolpathb` |
+| Wavefront medium and shadow seeds, raw incoming direction | `1fb31db` → `4f67776`, `a715681` → `28e75f5` | [C](../c/tests/test_wavefront.c), [Zig](../zig/src/integrators/wavefront.zig); coverage count alone missed a displaced dark pixel |
 | FP32 spherical triangle | `6c013b8` → `b5bcf28` | [cpp `TriangleHalfChordRounding`](../cpp/src/pbrt/util/sampling_test.cpp) tests PDF and barycentrics. [LL](../ll/tests/test_phase5.ll) has a separate one-sample shadow endpoint check. The 32-spp port control is not upstream bit identity. |
 | Medium position at a second scatter | `57ce897` → `2911fb0` | [C](../c/tests/test_media_lights.c), [C#](../cs/tests/Pbrt.Tests/MediaTests.cs), [LL](../ll/tests/test_math.ll), [Zig](../zig/src/geo/media.zig). Displacement rounds before addition. Test separate from shape-specific arithmetic. |
 | Coefficients and floor reflectance | `c5a2b9c`, `58ddd9a` → `4f2488e` | [cpp](../cpp/src/pbrt/util/color_test.cpp), [v4o](../v4o/src/pbrt/util/color_test.cpp), [C#](../cs/tests/Pbrt.Tests/Util/ColorTests.cs), [C](../c/tests/test_core_optics.c), [LL](../ll/tests/test_math.ll), [Zig](../zig/src/core/spectrum.zig). Include actual wavelengths near the glass-path roulette split. |

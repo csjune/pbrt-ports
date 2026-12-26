@@ -223,6 +223,9 @@ class ParityTests(unittest.TestCase):
             'll': Path(os.environ['PBRT_LL_RGB2SPEC_OPT']) if 'PBRT_LL_RGB2SPEC_OPT' in os.environ
                   else root / 'll/apps/rgb2spec_opt/build/rgb2spec_opt',
         }
+        if os.environ.get('PBRT_REQUIRE_RGB2SPEC_PARITY') == 'all':
+            missing = [name for name, path in paths.items() if not path.is_file()]
+            self.assertFalse(missing, 'missing rgb2spec_opt binaries: ' + ', '.join(missing))
         # Host libm and the Zero-CRT cube root are different implementations.
         # Compare exact coefficients inside each family, not only C vs LL.
         pairs = [(a, b) for group in (('v4', 'v4o', 'cs'), ('c', 'll', 'cpp', 'zig'))

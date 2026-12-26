@@ -1482,14 +1482,25 @@ jobs:
           exit "$failed"
 
   v4-synthetic-parity:
-    name: Upstream v4 synthetic path parity (6 ports, 48 cases)
+    name: Pinned v4 synthetic path parity (6 ports, FP${{ matrix.bits }})
     if: github.event_name == 'workflow_dispatch' && inputs.v4_parity == true
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        bits: [32, 64]
+    env:
+      FLOAT_AS_DOUBLE: ${{ matrix.bits == 64 && '1' || '0' }}
+      BUILD_DIR: ${{ matrix.bits == 64 && 'build-double' || 'build' }}
+      PGO: '0'
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
+          submodules: recursive
+      - name: Identify the pinned reference including its source tree
+        id: reference
+        run: echo "sha=$(git rev-parse HEAD:v4)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         id: cache-llvm
         with:
@@ -1511,8 +1522,11 @@ jobs:
         id: cache-v4
         uses: actions/cache@v4
         with:
-          path: _build-v4
-          key: v4-ref-clang23-${{ env.LLVM_VER }}-${{ hashFiles('v4/CMakeLists.txt', 'v4/src/pbrt/pbrt.h') }}
+          path: |
+            _build-v4/pbrt
+            _build-v4/rgb2spec_opt
+            _build-v4/rgbspectrum_*.cpp
+          key: v4-cpu-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.LLVM_VER }}-${{ matrix.bits }}-${{ steps.reference.outputs.sha }}
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -1527,8 +1541,9 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
             -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
+            -DPBRT_FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" \
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
-          ninja -C _build-v4 pbrt
+          ninja -C _build-v4 pbrt rgb2spec_opt
       - name: Fetch pinned lml CLI
         uses: actions/checkout@v4
         with:
@@ -1556,7 +1571,7 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 11.0.x
-      - name: Build all 6 ports (c, ll, v4o, cpp, cs, zig) and run 48-case synthetic parity against v4
+      - name: Build all six CPU ports without training
         run: |
           set -euo pipefail
           export PATH="$HOME/.local/llvm-23/bin:$PATH"
@@ -1566,25 +1581,53 @@ jobs:
               | tar -xJ --strip-components=1 -C "$HOME/.local/zig-${ZIG_VER}"
           fi
           python3 c/tools/gen_tables.py v4o/src/pbrt/util
-          make -C c BUILD_NATIVE=0 PGO=0 -j apps
-          make -C ll BUILD_NATIVE=0 PGO=0
-          cmake -S v4o -B v4o/build -G Ninja \
+          make -C c BUILD_NATIVE=0 -j"$(nproc)" apps
+          make -C ll BUILD_NATIVE=0
+          cmake -S v4o -B "v4o/$BUILD_DIR" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER="$HOME/.local/llvm-23/bin/clang" \
             -DCMAKE_CXX_COMPILER="$HOME/.local/llvm-23/bin/clang++" \
+            -DPBRT_FLOAT_AS_DOUBLE="$FLOAT_AS_DOUBLE" \
             -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF \
             -DPBRT_ENABLE_LTO=OFF \
             -DPBRT_PGO_MODE=OFF
-          ninja -C v4o/build pbrt_exe
-          python3 cpp/tools/build.py --mode apps --only pbrt --lto full
-          dotnet build cs/Pbrt.sln -c Release
+          ninja -C "v4o/$BUILD_DIR" pbrt_exe rgb2spec_opt
+          cpp_args=()
+          dotnet_args=()
+          if [[ $FLOAT_AS_DOUBLE = 1 ]]; then
+            cpp_args+=(--float-as-double)
+            dotnet_args+=(-p:PbrtFloatAsDouble=true)
+          else
+            (cd ll/apps/rgb2spec_opt && lml build --cpu x86-64-v3)
+          fi
+          python3 cpp/tools/build.py --mode apps --only pbrt --only rgb2spec_opt --lto full "${cpp_args[@]}"
+          dotnet build cs/Pbrt.sln -c Release "${dotnet_args[@]}"
           make -C zig ZIG="$HOME/.local/zig-${ZIG_VER}/zig" BUILD_NATIVE=0 apps
-          # Strict 48/48 exact path parity (MAE <= 1e-5) across ports sharing the explicit-FMA baseline
-          for bin in ll/build/pbrt zig/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd; do
-            python3 tools/check_path_parity.py "$bin" c/build/pbrt
-          done
-          # Upstream v4 (-ffp-contract=off) 48-case unbiased energy parity + 104-case CLI contrast parity
-          for bin in c/build/pbrt ll/build/pbrt v4o/build/pbrt cpp/build/pbrt cs/src/Pbrt.Cmd/bin/Release/net11.0/Pbrt.Cmd zig/build/pbrt; do
-            python3 tools/check_path_parity.py --spp 128 --seeds 4 --threads 4 --max-rel-mean 4.0 "$bin" _build-v4/pbrt
+      - name: Compare all four shipped tables to the matching CPU build
+        env:
+          PBRT_V4_TABLE_DIR: _build-v4
+        run: python3 -m unittest discover -s tools -p test_parity.py -k tables_against_cpu_reference -v
+      - name: Compare all seven standalone fitters within their math families
+        if: matrix.bits == 32
+        env:
+          PBRT_V4_RGB2SPEC_OPT: _build-v4/rgb2spec_opt
+          PBRT_REQUIRE_RGB2SPEC_PARITY: all
+        run: python3 -m unittest discover -s tools -p test_parity.py -k rgb2spec_opt_res16_parity -v
+      - name: Check matched paths, reference brightness and CLI contrasts
+        run: |
+          set -euo pipefail
+          cs=cs/src/Pbrt.Cmd/bin${BUILD_DIR#build}/Release/net11.0/Pbrt.Cmd
+          # Compare decoded RGB bytes per seed, not just the mean image.
+          python3 tools/check_path_parity.py --exact "zig/$BUILD_DIR/pbrt" "c/$BUILD_DIR/pbrt"
+          if [[ $FLOAT_AS_DOUBLE = 0 ]]; then
+            # MAE <= 1e-5, not bit equality. Keep all three C comparisons.
+            for bin in ll/build/pbrt zig/build/pbrt "$cs"; do
+              python3 tools/check_path_parity.py "$bin" c/build/pbrt
+            done
+            python3 tools/check_path_parity.py cpp/build/pbrt v4o/build/pbrt
+          fi
+          # Mean brightness vs v4 is a separate check, not path equivalence.
+          for bin in {c,ll,v4o,cpp,zig}/"$BUILD_DIR"/pbrt "$cs"; do
+            python3 tools/check_path_parity.py --spp 128 --seeds 4 --max-rel-mean 4.0 "$bin" _build-v4/pbrt
             python3 tools/check_parity_cli.py --reference _build-v4/pbrt "$bin"
           done

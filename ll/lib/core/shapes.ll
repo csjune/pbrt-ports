@@ -51,7 +51,24 @@ declare %struct.Vec3f @pbrt_xform_apply_normal(ptr readonly captures(none), %str
 declare i32 @lml_mat4_swaps_handedness(ptr readonly captures(none)) memory(read)
 declare %struct.Bounds3f @lml_xform_apply_bounds(ptr readonly captures(none), %struct.Bounds3f) memory(read)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
-declare %struct.Vec3f @pbrt_ray_at(%struct.Vec3f, %struct.Vec3f, float) memory(none)
+; Shape interpolation and sphere refinement keep their existing contracted
+; arithmetic; they are not the medium's Ray::operator()(t).
+define internal %struct.Vec3f @shape_mul_add(%struct.Vec3f %o, %struct.Vec3f %d, float %t) nounwind memory(none) alwaysinline {
+entry:
+  %ox = extractvalue %struct.Vec3f %o, 0
+  %oy = extractvalue %struct.Vec3f %o, 1
+  %oz = extractvalue %struct.Vec3f %o, 2
+  %dx = extractvalue %struct.Vec3f %d, 0
+  %dy = extractvalue %struct.Vec3f %d, 1
+  %dz = extractvalue %struct.Vec3f %d, 2
+  %x = call float @llvm.fmuladd.f32(float %dx, float %t, float %ox)
+  %y = call float @llvm.fmuladd.f32(float %dy, float %t, float %oy)
+  %z = call float @llvm.fmuladd.f32(float %dz, float %t, float %oz)
+  %a = insertvalue %struct.Vec3f poison, float %x, 0
+  %b = insertvalue %struct.Vec3f %a, float %y, 1
+  %p = insertvalue %struct.Vec3f %b, float %z, 2
+  ret %struct.Vec3f %p
+}
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float) memory(none)
@@ -267,7 +284,7 @@ entry:
   %s1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v1, float %b1)
   ; Round the first two weighted vertices before contracting the third.
   %p01 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %s0, %struct.Vec3f %s1)
-  %pt = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %p01, %struct.Vec3f %v2, float %b2)
+  %pt = call %struct.Vec3f @shape_mul_add(%struct.Vec3f %p01, %struct.Vec3f %v2, float %b2)
   %need_err = icmp ne ptr %out_err, null
   br i1 %need_err, label %bounds, label %point
 bounds:
@@ -1635,7 +1652,7 @@ anyhit_ret:
 test_hit:
   %thf = phi float [ %th0, %pick ], [ %t1, %retry_t1 ]
   %is_second = phi i1 [ %last, %pick ], [ true, %retry_t1 ]
-  %ph0 = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %oi, %struct.Vec3f %di, float %thf)
+  %ph0 = call %struct.Vec3f @shape_mul_add(%struct.Vec3f %oi, %struct.Vec3f %di, float %thf)
   %plen = call float @quadric_length(%struct.Vec3f %ph0)
   %plen_ok = fcmp ogt float %plen, 0.0
   %pscale_raw = fdiv float %rad, %plen

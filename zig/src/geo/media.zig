@@ -1871,11 +1871,7 @@ pub const NanoVdbMedium = struct {
                         return spec.specSplat(1.0);
                     }
 
-                    const p = Vec3.init(
-                        m.cfFma(t, ray.d.x, ray.o.x),
-                        m.cfFma(t, ray.d.y, ray.o.y),
-                        m.cfFma(t, ray.d.z, ray.o.z),
-                    );
+                    const p = ray.at(t);
                     const pm = self.render_from_medium.applyInvPoint(p);
                     const pw = [3]f32{ @floatCast(pm.x), @floatCast(pm.y), @floatCast(pm.z) };
                     const pi = dg.worldToIndex(pw);
@@ -2027,11 +2023,7 @@ pub const NanoVdbMedium = struct {
                         return .{ .status = .terminated, .T_maj = T_maj };
                     }
 
-                    const p = Vec3.init(
-                        m.cfFma(t, ray.d.x, ray.o.x),
-                        m.cfFma(t, ray.d.y, ray.o.y),
-                        m.cfFma(t, ray.d.z, ray.o.z),
-                    );
+                    const p = ray.at(t);
                     const pm = self.render_from_medium.applyInvPoint(p);
                     const pw = [3]f32{ @floatCast(pm.x), @floatCast(pm.y), @floatCast(pm.z) };
                     const pi = dg.worldToIndex(pw);
@@ -2728,11 +2720,7 @@ fn sampleTMajGeneric(
                 T_maj *= safeExpNegTau(t - t_min, seg.sigma_maj);
                 // The next shadow seed hashes this point, including the rounded
                 // addition to the nonzero origin after a scattering event.
-                const p = Vec3.init(
-                    m.cfFma(t, ray.d.x, ray.o.x),
-                    m.cfFma(t, ray.d.y, ray.o.y),
-                    m.cfFma(t, ray.d.z, ray.o.z),
-                );
+                const p = ray.at(t);
                 var mp: MediumProperties = undefined;
                 if (is_nvdb) {
                     const nv = &med.nanovdb;

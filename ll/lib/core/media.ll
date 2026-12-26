@@ -115,6 +115,7 @@ declare double @llvm.ceil.f64(double)
 declare double @llvm.minnum.f64(double, double)
 declare double @llvm.maxnum.f64(double, double)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
+declare %struct.Vec3f @pbrt_ray_at(%struct.Vec3f, %struct.Vec3f, float) memory(none)
 declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare <2 x float> @llvm.fmuladd.v2f32(<2 x float>, <2 x float>, <2 x float>)
@@ -2761,18 +2762,7 @@ nv_mul:
 ret_z:
   ret <4 x float> zeroinitializer
 fallback:
-  %rx = extractvalue %struct.Vec3f %ro, 0
-  %ry = extractvalue %struct.Vec3f %ro, 1
-  %rz = extractvalue %struct.Vec3f %ro, 2
-  %ux = extractvalue %struct.Vec3f %rd_unit, 0
-  %uy = extractvalue %struct.Vec3f %rd_unit, 1
-  %uz = extractvalue %struct.Vec3f %rd_unit, 2
-  %px = call float @llvm.fmuladd.f32(float %t, float %ux, float %rx)
-  %py = call float @llvm.fmuladd.f32(float %t, float %uy, float %ry)
-  %pz = call float @llvm.fmuladd.f32(float %t, float %uz, float %rz)
-  %wp0 = insertvalue %struct.Vec3f poison, float %px, 0
-  %wp1 = insertvalue %struct.Vec3f %wp0, float %py, 1
-  %pt = insertvalue %struct.Vec3f %wp1, float %pz, 2
+  %pt = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %t)
   %fb = call <4 x float> @pbrt_medium_sample_sigma_t_cached(ptr %med, %struct.Vec3f %pt, <4 x float> %lams, ptr %acc_d)
   ret <4 x float> %fb
 }
@@ -2854,18 +2844,7 @@ nv_fin:
   %r3 = insertvalue %struct.MediumProps %r2, float %g, 3
   ret %struct.MediumProps %r3
 fallback:
-  %rx = extractvalue %struct.Vec3f %ro, 0
-  %ry = extractvalue %struct.Vec3f %ro, 1
-  %rz = extractvalue %struct.Vec3f %ro, 2
-  %ux = extractvalue %struct.Vec3f %rd_unit, 0
-  %uy = extractvalue %struct.Vec3f %rd_unit, 1
-  %uz = extractvalue %struct.Vec3f %rd_unit, 2
-  %px = call float @llvm.fmuladd.f32(float %t, float %ux, float %rx)
-  %py = call float @llvm.fmuladd.f32(float %t, float %uy, float %ry)
-  %pz = call float @llvm.fmuladd.f32(float %t, float %uz, float %rz)
-  %wp0 = insertvalue %struct.Vec3f poison, float %px, 0
-  %wp1 = insertvalue %struct.Vec3f %wp0, float %py, 1
-  %pt = insertvalue %struct.Vec3f %wp1, float %pz, 2
+  %pt = call %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %ro, %struct.Vec3f %rd_unit, float %t)
   %fb = call %struct.MediumProps @pbrt_medium_sample_point_cached(ptr %med, %struct.Vec3f %pt, <4 x float> %lams, ptr %acc_d, ptr %acc_t)
   ret %struct.MediumProps %fb
 }

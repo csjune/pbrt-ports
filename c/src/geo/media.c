@@ -1306,8 +1306,7 @@ SampledSpectrum pbrt_nvdb_sample_t_maj_shadow(const PbrtMedium *m, Ray ray, Floa
                     return spec_splat(PBRT_F(1.0));
                 }
 
-                Vec3f p = vec3(cf_fma(t, ray.d.x, ray.o.x), cf_fma(t, ray.d.y, ray.o.y),
-                               cf_fma(t, ray.d.z, ray.o.z));
+                Vec3f p = ray_at(ray, t);
                 Vec3f pm = xf_inv_point(&m->render_from_medium, p);
                 f32 pw[3] = { (f32)pm.x, (f32)pm.y, (f32)pm.z };
                 f32 pi[3];
@@ -1455,8 +1454,7 @@ PbrtNvdbStepStatus pbrt_nvdb_sample_t_maj_volpath(const PbrtMedium *m, Ray ray, 
                     return PBRT_NVDB_STEP_TERMINATED;
                 }
 
-                Vec3f p = vec3(cf_fma(t, ray.d.x, ray.o.x), cf_fma(t, ray.d.y, ray.o.y),
-                               cf_fma(t, ray.d.z, ray.o.z));
+                Vec3f p = ray_at(ray, t);
                 Vec3f pm = xf_inv_point(&m->render_from_medium, p);
                 f32 pw[3] = { (f32)pm.x, (f32)pm.y, (f32)pm.z };
                 f32 pi[3];
@@ -1635,8 +1633,7 @@ SampledSpectrum pbrt_sample_t_maj(const PbrtMedium *m, Ray ray, Float t_max,
                 T_maj *= safe_exp_neg_tau(t - t_min, seg.sigma_maj);
                 // The next shadow seed hashes this point, including the rounded
                 // addition to the nonzero origin after a scattering event.
-                Vec3f p = vec3(cf_fma(t, ray.d.x, ray.o.x), cf_fma(t, ray.d.y, ray.o.y),
-                               cf_fma(t, ray.d.z, ray.o.z));
+                Vec3f p = ray_at(ray, t);
                 PbrtMediumProps mp;
                 if (is_nvdb) {
                     mp.sigma_a = spec_zero();

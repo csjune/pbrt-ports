@@ -2202,11 +2202,7 @@ public static partial class Util
     // A nonzero origin first exposes this rounding at the second collision.
     // Use exactly the same point to evaluate the medium and to seed shadow rays.
     internal static Point3f MajorantPoint(Point3f o, Vector3f d, Float t) =>
-#if PBRT_FLOAT_AS_DOUBLE
         o + d * t;
-#else
-        new(FMA(t, d.x, o.x), FMA(t, d.y, o.y), FMA(t, d.z, o.z));
-#endif
 
     private readonly struct DelegateMajorantCallback(MajorantCallback callback) : IMajorantCallback
     {

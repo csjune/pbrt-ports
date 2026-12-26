@@ -23,8 +23,8 @@ declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 
-; Keep ray(t) in one expression per component, as for the CPU reference.
-; An intermediate rounded displacement changes the hash of a shadow ray.
+; Ray::operator()(t) rounds the displacement before adding the origin.
+; This point feeds both medium lookups and the shadow-ray RNG.
 define dso_local %struct.Vec3f @pbrt_ray_at(%struct.Vec3f %o, %struct.Vec3f %d, float %t) nounwind memory(none) {
 entry:
   %ox = extractvalue %struct.Vec3f %o, 0
@@ -33,9 +33,12 @@ entry:
   %dx = extractvalue %struct.Vec3f %d, 0
   %dy = extractvalue %struct.Vec3f %d, 1
   %dz = extractvalue %struct.Vec3f %d, 2
-  %x = call float @llvm.fmuladd.f32(float %dx, float %t, float %ox)
-  %y = call float @llvm.fmuladd.f32(float %dy, float %t, float %oy)
-  %z = call float @llvm.fmuladd.f32(float %dz, float %t, float %oz)
+  %mx = fmul float %dx, %t
+  %x = fadd float %ox, %mx
+  %my = fmul float %dy, %t
+  %y = fadd float %oy, %my
+  %mz = fmul float %dz, %t
+  %z = fadd float %oz, %mz
   %a = insertvalue %struct.Vec3f poison, float %x, 0
   %b = insertvalue %struct.Vec3f %a, float %y, 1
   %p = insertvalue %struct.Vec3f %b, float %z, 2

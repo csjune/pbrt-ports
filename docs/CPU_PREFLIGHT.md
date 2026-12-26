@@ -1,6 +1,6 @@
 # Seven CPU renderers: correctness checks before timing
 
-**Scope:** Linux x86-64, CPU `v4` at `25a92cf`, port changes through `febff7e`. This is a correctness report, **not a benchmark or a PGO result**. No previous performance samples count toward this run. See the [build policy](V4_REFERENCE.md), [precision boundaries](PRECISION.md), [feature matrix](OPTIMIZATIONS.md), and [tests and commands](V4_PARITY_TESTS.md#seven-way-checks-against-25a92cf).
+**Scope:** Linux x86-64, CPU `v4` at `25a92cf`, port changes through `f9f599f`. This is a correctness report, **not a benchmark or a PGO result**. No previous performance samples count toward this run. See the [build policy](V4_REFERENCE.md), [precision boundaries](PRECISION.md), [feature matrix](OPTIMIZATIONS.md), and [tests and commands](V4_PARITY_TESTS.md#seven-way-checks-against-25a92cf).
 
 The comparisons answer three different questions:
 
@@ -29,6 +29,21 @@ For the same 7,220 recorded FP32 inputs the fields compared were the three baryc
 - **RGB lookup and evaluation.** Three glass paths diverged when the roulette input reached `1` vs `0.99999994`. The glass directions and PDFs were the same. A non-default conservative `v4o` build was not a matched control. Trace the first floor reflectance, not just the final glass hit. `4f2488e` keeps float table coordinates and Z-node differences, `Float` interpolation, two explicit polynomial FMAs and a separately rounded square in the sigmoid. Tests cover the coefficient and real wavelength inputs in both modes.
 - **Shadow endpoint test.** The single-sample red channel at (9,6) was 0.22217296 in `v4`, 0.22217292 in LL and zero in an LL control without the endpoint offset. The [LL test](../ll/tests/test_phase5.ll) checks that case separately from the 32-spp port control. No image tolerance was widened.
 
+### Zig ZSobol dimension width
+
+The [reference sampler](../v4/src/pbrt/samplers.h) multiplies `0x55555555u` and the dimension as unsigned **32-bit** integers, then widens the result for the XOR with the higher Morton digits. [Zig](../zig/src/core/sampling.zig) used a 64-bit product. The first overflow is at dimension 4, where the product should be `0x55555554`, not `0x155555554`. At pixel (137, 517) on a 1920×1080 film, 1 spp, sample 0, dimension 4, the previous index was 3,911,080 instead of 1,589,851 in both precisions. `92c7e95` reproduced the failure before `f9f599f` changed the product width. The test checks the 15 CPU indices for dimensions 3, 4, 5, 63, 64 and `(spp, sample)` pairs `(1, 0)`, `(8, 5)`, `(16, 5)` with and without prefix reuse.
+
+The ordinary synthetic checks missed this difference. For a separate control, set the `Sampler` in `glasspath`, `fog_area`, `cc_direct` and `bdpt` from [controls()](../tools/check_path_parity.py) to `zsobol` instead of `sobol`, using 1, 8, 16 spp, 24×16, seed 0 and one thread, in both precisions. All 192 outputs (four binaries × two samplers × 24 cases) were finite. With ZSobol the Zig MAE against `v4` decreased in **24/24** cases and the decoded outputs matched C in **24/24**, up from 0. With ordinary Sobol all 24 Zig outputs were unchanged. The 16-spp ZSobol results below are **Zig vs v4**, not Zig vs C.
+
+| Scene | FP32 MAE, before → after | FP64 MAE, before → after |
+|---|---:|---:|
+| `glasspath` | 0.083701 → 0.008439 | 0.084766 → 0.0086297 |
+| `fog_area` | 0.042639 → 0.032452 | 0.042241 → 0.031857 |
+| `cc_direct` | 0.028764 → 0.0043336 | 0.030044 → 0.0037253 |
+| `bdpt` | 0.069214 → 3.6051e-07 | 0.081455 → 2.1019e-10 |
+
+In the [16×16 Wavefront fog test](../zig/src/integrators/wavefront.zig), the correct FP32 stream gives 255 positive pixels at 4 spp, not 256. `v4` also has 255 but its black pixel is at (6, 11) rather than (8, 5) in C and Zig. FP64 has 256. At 8 spp all three have 256 positive pixels in either precision. The test checks exact counts at both budgets, completed sample counts and finite channels. The four C/Zig PFM pairs matched byte for byte.
+
 ## Rounding audit
 
 ### Visible inverse and power selection
@@ -51,7 +66,7 @@ The PMF check uses white **RGB** emitters, not a flat constant spectrum. In FP32
 
 ### Remaining precision-sensitive paths
 
-The source index covers tracked rendering source under `src/pbrt` (the three C++ trees), `c/src`, `zig/src`, `ll/lib`, `cs/src/Pbrt`. It scans arithmetic types and casts, FMA and intrinsics, limits/clamps and fast-math markers. Test/data paths and comment-only lines are filtered. **Counts are source lines matched, not instruction counts, performance measurements or confirmed bugs.** The scan is not a proof about all branches, generated code, build flags or dependencies.
+The source index covers tracked rendering source under `src/pbrt` (the three C++ trees), `c/src`, `zig/src`, `ll/lib`, `cs/src/Pbrt`. It scans arithmetic types and casts, FMA and intrinsics, limits/clamps and fast-math markers. Dedicated test/data paths and comment-only lines are filtered. Inline tests in production files (notably Zig) can still match. **Counts are source lines matched, not instruction counts, performance measurements or confirmed bugs.** The scan is not a proof about all branches, generated code, build flags or dependencies.
 
 | Tree | Files | Fused | Narrow type/cast | Wide type/cast | Limit/guard | FP mode |
 |---|---:|---:|---:|---:|---:|---:|
@@ -61,7 +76,7 @@ The source index covers tracked rendering source under `src/pbrt` (the three C++
 | C# | 106 | 543 | 2,686 | 655 | 681 | 4 |
 | C | 64 | 496 | 1,322 | 1,048 | 596 | 14 |
 | LL | 46 | 855 | 24,810 | 767 | 365 | 14 |
-| Zig | 46 | 500 | 1,276 | 735 | 1,078 | 12 |
+| Zig | 46 | 500 | 1,277 | 735 | 1,078 | 12 |
 
 One open difference is the disk azimuth and cosine hemisphere height. Compare [CPU](../v4/src/pbrt/util/sampling.h) to [v4o](../v4o/src/pbrt/util/sampling.h), [cpp](../cpp/src/pbrt/util/sampling.h), [C#](../cs/src/Pbrt/Util/Sampling.cs), [C](../c/src/core/sampling.h), [Zig](../zig/src/core/sampling.zig), and [LL's external calls](../ll/lib/math/sampling.ll). In a CPU formula-only control over `(i/512, j/512)` including both edges, fusing the second azimuth branch and both height subtractions changed 11,114 disk coordinates and 70,634 heights in FP32; **462 / 263,169** inputs changed the zero-height branch. FP64 counts were 10,506, 71,080 and **478**. This grid includes the rim and is not a random hit-rate estimate. These operations were not changed in this series. They warrant separate sampling and downstream checks, including the external implementation, before claiming reference equivalence. Do not globally remove FMA: compensated products, explicit polynomial evaluation and intersection error handling have different contracts.
 
@@ -161,3 +176,81 @@ All seven coating and five medium cases in the original list exceed MAE `1e-5` *
 | Zig | 0.0040125 / +0.7496% | 0.004649 / -0.6209% | 0.017432 / -0.2103% | 0.016451 / -0.0031% |
 
 The night scene and NanoVDB still exceed the pixel MAE threshold for all six ports in both modes. Stable repeats do not establish agreement with the reference. Equally, agreement of synthetic C/Zig payloads is not a general guarantee for production assets.
+
+## Full-resolution scene checks, not timing
+
+The [19-scene suite](../tools/bench.py) used the same `30cf4a0` assets, FP32, six threads pinned to physical P-cores, seed 0, `--compact-meshes` on the six ports, and **one sample per pixel**. This exercises original scene loading, explicit crops, RGB output and reproducibility without running the timing protocol. It does **not** establish convergence, full-spp determinism or PGO equivalence. No timings are reported. For `head` and `sanmiguel`, use the scene crop rather than the entire film.
+
+147 EXRs verified; 19/19 scenes complete across seven binaries. The final checksum audit covered 3,521 payloads (3,332 synthetic RGB + 42 reduced external RGB + 147 EXRs); this excludes the separate ZSobol experiment. The 14 fresh-process repeats of `pavilion-day` and `pavilion-night` matched decoded RGB in all seven implementations. Checks included scene and binary identities, image hashes, dimensions, timing-header readability and finite RGB. Only unchanged CPU reference inputs were reused from the previous stage. The six ports were rerendered. Thermal and swap rejections are excluded; there was no relaxation of the safety limits.
+
+Each cell is **mean absolute error in linear RGB / signed percentage change of mean RGB**, against `v4` for that scene. At 1 spp a single rare path can dominate a comparison. The ±4% check for *synthetic four-seed* means is not applied to this table.
+
+| Scene | Output | v4o | cpp | C# | C | LL | Zig |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `pavilion-day` | 1600×850 | 0.02866 / -0.069% | 0.02866 / -0.070% | 0.02867 / -0.059% | 0.02871 / -0.043% | 0.02871 / -0.151% | 0.02871 / -0.073% |
+| `pavilion-night` | 1600×850 | 0.01402 / -1.681% | 0.01404 / -1.647% | 0.01395 / -2.046% | 0.01374 / -1.557% | 0.01373 / -2.386% | 0.0137 / -1.712% |
+| `bistro` | 1920×1080 | 0.09038 / -0.046% | 0.09038 / -0.046% | 0.09074 / +0.009% | 0.09095 / -0.001% | 0.09093 / -0.053% | 0.09095 / -0.001% |
+| `bmw-m6` | 1400×1000 | 0.06084 / +0.205% | 0.06084 / +0.205% | 0.06037 / -0.225% | 0.06042 / -0.231% | 0.06028 / -0.402% | 0.06042 / -0.231% |
+| `bunny-cloud` | 1920×1080 | 0.09877 / -0.042% | 0.09877 / -0.042% | 0.09937 / -0.015% | 0.1445 / -0.032% | 0.09939 / -0.012% | 0.1445 / -0.032% |
+| `bunny-fur` | 1200×900 | 0.1126 / +0.101% | 0.1129 / +0.278% | 0.1134 / +0.450% | 0.1167 / +0.161% | 0.1139 / +0.718% | 0.1167 / +0.161% |
+| `disney-cloud` | 1280×720 | 0.03502 / -0.288% | 0.03502 / -0.288% | 0.03606 / -0.253% | 0.1064 / +0.109% | 0.03607 / -0.703% | 0.1064 / +0.109% |
+| `explosion` | 1300×1800 | 0.02441 / +0.038% | 0.02669 / +0.054% | 0.0248 / +0.085% | 0.5589 / -1.613% | 0.02686 / +0.067% | 0.5589 / -1.613% |
+| `ganesha` | 1440×1440 | 0.00866 / +0.005% | 0.00866 / +0.005% | 0.008661 / +0.005% | 0.008675 / +0.006% | 0.008664 / +0.005% | 0.008675 / +0.006% |
+| `hair` | 1024×1024 | 0.2633 / -1.064% | 0.2642 / -0.916% | 0.2665 / -0.383% | 0.2653 / -0.714% | 0.2644 / -0.824% | 0.2641 / -1.147% |
+| `head` | 960×594 | 6.992e-05 / +0.003% | 6.998e-05 / +0.003% | 6.996e-05 / +0.003% | 4.379e-05 / +0.001% | 0.005092 / -0.028% | 4.248e-05 / +0.001% |
+| `kroken` | 1500×1500 | 0.123 / +0.043% | 0.1233 / +0.045% | 0.1238 / +0.029% | 0.1392 / +0.221% | 0.1576 / +0.327% | 0.1422 / +0.216% |
+| `landscape` | 3840×2160 | 0.006 / -0.019% | 0.006 / -0.019% | 0.006056 / -0.018% | 0.007403 / -0.058% | 0.006683 / -0.024% | 0.007406 / -0.057% |
+| `sanmiguel` | 1580×986 | 0.003187 / -0.028% | 0.003331 / -0.025% | 0.003216 / -0.023% | 0.003468 / +0.005% | 0.007533 / +0.027% | 0.003319 / -0.006% |
+| `sportscar` | 1920×1080 | 0.0002987 / +0.001% | 0.0002973 / +0.000% | 0.0003002 / +0.001% | 0.0002813 / -0.001% | 0.0004262 / +0.029% | 0.0002813 / -0.001% |
+| `sssdragon` | 1366×1024 | 0.3411 / +0.098% | 0.3411 / +0.099% | 0.3423 / +0.091% | 0.3413 / +0.100% | 0.3432 / +0.110% | 0.3481 / -0.109% |
+| `transparent-machines` | 1920×840 | 0.03066 / -0.009% | 0.03067 / -0.008% | 0.03127 / -0.005% | 0.03104 / -0.018% | 0.03137 / -0.002% | 0.03104 / -0.018% |
+| `villa` | 1800×870 | 0.1183 / -0.080% | 0.1183 / -0.080% | 0.1208 / +0.265% | 0.1208 / +0.127% | 0.1326 / +0.737% | 0.121 / +0.157% |
+| `zero-day` | 1920×840 | 0.1095 / +0.956% | 0.1267 / +1.080% | 0.1101 / +1.082% | 0.1113 / +0.915% | 0.1184 / +1.423% | 0.1197 / +0.451% |
+
+Of 114 port-to-reference comparisons the largest absolute mean change was -2.386% (`pavilion-night`, LL). The largest MAE was 0.55892 (`explosion`, C and Zig). C and Zig had identical decoded image bytes on 7/19 comparable full-resolution scenes. Do not generalize their exact synthetic matches to all scenes.
+
+### Effect of the Zig index correction on real scenes
+
+The 19 main Zig frames and both pavilion repeats were run again with `f9f599f`. The other six binaries and their results were unchanged. Three main Zig frames changed, all with lower MAE against `v4`. The absolute change in mean RGB grew for `explosion`, despite the lower MAE. This is the **same one-sample, one-seed** comparison as above. The ordinary 48 synthetic fixtures and the reduced Halton controls had byte-identical RGB before and after the correction.
+
+| Changed frame | Previous MAE | Final MAE | Previous mean change | Final mean change |
+|---|---:|---:|---:|---:|
+| `bistro` | 0.36948 | 0.0909472 | -0.2694% | -0.0005% |
+| `explosion` | 0.645677 | 0.558915 | -0.0976% | -1.6131% |
+| `kroken` | 0.460336 | 0.142223 | +0.2858% | +0.2157% |
+
+### Is the error concentrated in a few pixels?
+
+Rank each pixel by the arithmetic mean of its three absolute RGB differences against `v4`, without clamping. The share column sums the largest 1% of those errors (round the number of pixels up); the last column is the smallest number of pixels accounting for half of all absolute error. These figures describe **where error accumulates**, not the cause or the sign of a bias.
+
+| Scene | Port | MAE | Share from top 1% | Pixels for 50% of error |
+|---|---|---:|---:|---:|
+| `explosion` | v4o | 0.024414 | 37.84% | 62,998 (2.692%) |
+| `explosion` | C | 0.55892 | 90.91% | 2,985 (0.128%) |
+| `explosion` | Zig | 0.55892 | 90.91% | 2,985 (0.128%) |
+| `bistro` | C | 0.090947 | 28.99% | 69,180 (3.336%) |
+| `bistro` | Zig | 0.090947 | 28.99% | 69,180 (3.336%) |
+| `kroken` | C | 0.13919 | 25.77% | 79,050 (3.513%) |
+| `kroken` | Zig | 0.14222 | 25.50% | 80,472 (3.577%) |
+| `head` | C | 4.3786e-05 | 83.34% | 242 (0.042%) |
+| `head` | LL | 0.0050922 | 47.58% | 6,824 (1.197%) |
+| `pavilion-night` | LL | 0.01373 | 88.95% | 689 (0.051%) |
+
+The corrected Zig and C outputs for `explosion` match each other byte for byte, **not** the reference. Check the shared NanoVDB volume path separately. The LL `head` residual also deserves a separate check. Single-sample differences cannot distinguish a shifted random stream from systematic error.
+
+As a check of the actual [runner's metric reader](../tools/bench.py), the pinned `imgtool` decoded all seven night images. The six reported MAEs agreed with the independent double-precision calculation to within `1e-5`. This read existing EXRs only.
+
+| `pavilion-night` | MAE | FLIP |
+|---|---:|---:|
+| v4o | 0.0140248 | 0.0361861 |
+| cpp | 0.0140357 | 0.0362105 |
+| C# | 0.0139532 | 0.0359420 |
+| C | 0.0137425 | 0.0358526 |
+| LL | 0.0137299 | 0.0360149 |
+| Zig | 0.0137021 | 0.0360125 |
+
+## Timing readiness
+
+The [guarded runner](../tools/README.md#guarded-seven-way-benchmark) requires all seven inputs. A dry run with `execute=false` resolved 19 scenes and 7 binaries at six threads with the expected flags. Its 133 warmups and 665–931 measured renders for one mesh condition are planned counts only. Python 3.12 and 3.15 each passed the 30 runner/cooling tests and the 15 parity-tool tests, with all seven spectral fitters required. These do not time the renderers. There is no timing result and no automatic launch. Do not resume a five-way checkpoint.
+
+Before any official run, decide how to handle the open reference discrepancies above. Build separately authorized release binaries, recheck the resulting images, freeze binaries and the exact reference revision, and use a **new** output directory. Do not treat these non-PGO correctness builds, a single-sample frame, or earlier five-way measurements as timed inputs or results of a new official run.

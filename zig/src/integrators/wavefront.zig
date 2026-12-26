@@ -212,42 +212,16 @@ inline fn specIsFiniteAndNonzero(s: SampledSpectrum) bool {
         math.cfIsfinite(s[2]) and math.cfIsfinite(s[3]);
 }
 
-inline fn hashRaySeed(o: Vec3, t: Float, sample_idx: i32, depth: i32) u64 {
-    const Key = extern struct {
-        ox: Float,
-        oy: Float,
-        oz: Float,
-        t: Float,
-        s: i32,
-        d: i32,
-    };
-    const key = Key{
-        .ox = o.x + 0.0,
-        .oy = o.y + 0.0,
-        .oz = o.z + 0.0,
-        .t = t + 0.0,
-        .s = sample_idx,
-        .d = depth,
-    };
-    return vm.murmurHash64A(std.mem.asBytes(&key), 0x9E3779B97F4A7C15);
+// Match the raw components in v4's Hash(ray.o, tMax) and Hash(ray.d).
+// Shadow transmittance uses Hash(ray.o) rather than a distance or sample ID.
+inline fn hashRaySeed(o: Vec3, t: Float) u64 {
+    const key = [_]Float{ o.x, o.y, o.z, t };
+    return vm.murmurHash64A(std.mem.asBytes(&key), 0);
 }
 
-inline fn hashDirSeed(d: Vec3, p_pixel: Point2i) u64 {
-    const Key = extern struct {
-        dx: Float,
-        dy: Float,
-        dz: Float,
-        px: i32,
-        py: i32,
-    };
-    const key = Key{
-        .dx = d.x + 0.0,
-        .dy = d.y + 0.0,
-        .dz = d.z + 0.0,
-        .px = p_pixel.x,
-        .py = p_pixel.y,
-    };
-    return vm.murmurHash64A(std.mem.asBytes(&key), 0xBF58476D1CE4E5B9);
+inline fn hashVecSeed(v: Vec3) u64 {
+    const key = [_]Float{ v.x, v.y, v.z };
+    return vm.murmurHash64A(std.mem.asBytes(&key), 0);
 }
 
 // ============================================================================
@@ -1679,11 +1653,7 @@ fn stageSampleMedium(
         var r_l = mq.r_l[idx];
 
         if (med_opt) |med| {
-            const s_idx = st.pixels.sample_idx[pidx];
-            var rng = PbrtRNG.init(
-                hashRaySeed(ray.o, t_hit, s_idx, depth),
-                hashDirSeed(ray.d, st.pixels.p_pixel[pidx]),
-            );
+            var rng = PbrtRNG.init(hashRaySeed(ray.o, t_hit), hashVecSeed(ray.d));
             const u_dist = rng.nextFloat();
 
             // Accuracy-preserving NanoVDB achromatic delta-tracking fast path
@@ -2589,11 +2559,7 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
         const p_target = ray.at(1.0);
         const orig_dir = ray.d;
 
-        const s_idx = st.pixels.sample_idx[pidx];
-        var rng = PbrtRNG.init(
-            hashRaySeed(ray.o, t_max, s_idx, 991),
-            hashDirSeed(ray.d, st.pixels.p_pixel[pidx]),
-        );
+        var rng = PbrtRNG.init(hashVecSeed(ray.o), hashVecSeed(ray.d));
 
         var T_ray = spec.specSplat(1.0);
         var tr_r_u = spec.specSplat(1.0);
@@ -3324,9 +3290,9 @@ fn verifyFilmFiniteAndPositive(scene: *const sc.Scene, splat_scale: Float) !stru
 test "wavefront medium and shadow seeds preserve the raw ray components" {
     const o = Vec3{ .x = 1.25, .y = -0.0, .z = -3.5 };
     const d = Vec3{ .x = -0.75, .y = 0.5, .z = 0.25 };
-    const medium = hashRaySeed(o, 9.125, 3, 2);
-    const shadow = hashRaySeed(o, 1, 3, 991);
-    const direction = hashDirSeed(d, .{ .x = 4, .y = 5 });
+    const medium = hashRaySeed(o, 9.125);
+    const shadow = hashVecSeed(o);
+    const direction = hashVecSeed(d);
     try std.testing.expectEqual(@as(u64, if (Float == f64) 0x31f392ebab40b227 else 0xda322d0622415610), medium);
     try std.testing.expectEqual(@as(u64, if (Float == f64) 0x7c26e92feb2ee593 else 0x6111707d18ca8fe3), shadow);
     try std.testing.expectEqual(@as(u64, if (Float == f64) 0xae3142605a676da3 else 0xd3ae0236adeafd1f), direction);

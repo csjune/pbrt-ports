@@ -602,9 +602,9 @@ static void test_bmw_m6_smoke(void) {
 static void test_wavefront_seeds(void) {
     // v4 Hash(o, tMax), Hash(o) and Hash(d). Signed zero is part of the ray.
     Vec3f o = {1.25, -0.0, -3.5}, d = {-0.75, 0.5, 0.25};
-    u64 medium = wf_hash_ray_seed(o, 9.125, 3, 2);
-    u64 shadow = wf_hash_ray_seed(o, 1, 3, 991);
-    u64 direction = wf_hash_dir_seed(d, (Point2i){4, 5});
+    u64 medium = wf_hash_ray_seed(o, 9.125);
+    u64 shadow = wf_hash_vec_seed(o);
+    u64 direction = wf_hash_vec_seed(d);
 #ifdef PBRT_FLOAT_AS_DOUBLE
     EXPECT_TRUE(medium == 0x31f392ebab40b227ULL);
     EXPECT_TRUE(shadow == 0x7c26e92feb2ee593ULL);

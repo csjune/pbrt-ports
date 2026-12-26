@@ -1193,9 +1193,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         SampledSpectrum r_l  = mq->r_l[i];
 
         if (med) {
-            i32 s_idx = st->pixels.sample_idx[pidx];
-            PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(ray.o, t_hit, s_idx, depth),
-                                        wf_hash_dir_seed(ray.d, st->pixels.p_pixel[pidx]));
+            PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(ray.o, t_hit), wf_hash_vec_seed(ray.d));
             Float u_dist = pbrt_rng_float(&rng);
 
             bool handled_achrom = false;
@@ -1908,9 +1906,7 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         Vec3f p_target = ray_at(ray, PBRT_F(1.0));
         Vec3f orig_dir = ray.d;
 
-        i32 s_idx = st->pixels.sample_idx[pidx];
-        PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(ray.o, t_max, s_idx, 991),
-                                    wf_hash_dir_seed(ray.d, st->pixels.p_pixel[pidx]));
+        PbrtRNG rng = pbrt_rng_make(wf_hash_vec_seed(ray.o), wf_hash_vec_seed(ray.d));
 
         SampledSpectrum T_ray  = spec_splat(PBRT_F(1.0));
         SampledSpectrum tr_r_u = spec_splat(PBRT_F(1.0));

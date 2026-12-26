@@ -2787,14 +2787,17 @@ entry:
     %struct.Vec3f { float 0xBFC3EFBFC0000000, float 0x3FC84AE6A0000000, float 0xBFEF0543C0000000 })
   %b = call i1 @check_sphere_wo(
     %struct.Vec3f { float 0x3FEDB87540000000, float 0xBFCE333480000000, float 0xBFD24BCD60000000 },
-    %struct.Vec3f { float 0xBFEDB87560000000, float 0x3FCE3334A0000000, float 0x3FD24BCD80000000 })
-  ; Second normalization in Transform::operator()(SurfaceInteraction) flips 2 ULPs
-  ; when Normalize(-rd) overshoots 1.0f to l2 = 0x3f800002 (l = 0x3f800001).
+    %struct.Vec3f { float 0xBFEDB87580000000, float 0x3FCE3334C0000000, float 0x3FD24BCD80000000 })
   %c = call i1 @check_sphere_wo(
     %struct.Vec3f { float 0xBFE077BDC0000000, float 0x3FEB458EA0000000, float 0x3FB8170140000000 },
-    %struct.Vec3f { float 0x3FE077BDC0000000, float 0xBFEB458E80000000, float 0xBFB8170120000000 })
+    %struct.Vec3f { float 0x3FE077BDC0000000, float 0xBFEB458EA0000000, float 0xBFB8170140000000 })
+  ; wo = (1/13, 1/17, 8/19): the object-space normalization alone is not enough.
+  %d = call i1 @check_sphere_wo(
+    %struct.Vec3f { float 0xBFB3B13B20000000, float 0xBFAE1E1E20000000, float 0xBFDAF286C0000000 },
+    %struct.Vec3f { float 0x3FC6CA2740000000, float 0x3FC16D6960000000, float 0x3FEF2F9400000000 })
   %ab = and i1 %a, %b
-  %ok = and i1 %ab, %c
+  %cd = and i1 %c, %d
+  %ok = and i1 %ab, %cd
   %pass = zext i1 %ok to i32
   call void @lml_test_record(ptr @sphere_wo_test, i32 %pass)
   ret void

@@ -3484,11 +3484,9 @@ test "wavefront homogeneous participating medium + interface boundary" {
 
         const check = try verifyFilmFiniteAndPositive(&scene, stats.splat_scale);
         try t.expect(check.mean_luma > 0.05);
-        // This regression pins the Zig wavefront stream, not CPU/GPU
-        // agreement. One FP64 pixel has no contribution at 4 spp;
-        // increasing to 8 spp must cover the entire image in both modes.
-        const covered: usize = if (Float == f64 and spp == 4) 255 else 256;
-        try t.expectEqual(covered, check.nonzero_pixels);
+        // This pins coverage of the Zig wavefront stream, not pixel identity
+        // with CPU VolPath. Both precisions now cover this entire fixture.
+        try t.expectEqual(@as(usize, 16 * 16), check.nonzero_pixels);
     }
 }
 

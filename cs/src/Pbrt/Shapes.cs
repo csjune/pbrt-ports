@@ -652,12 +652,12 @@ public sealed class Sphere : Shape
             ? new QuadricIntersection(tHit, pHit, phi) : null;
     }
 
-    // Use the reference CPU contraction order on both roots. The rounded
+    // Use the reference CPU separate rounding on both roots. The rounded
     // point determines the shading frame, including layered BSDF RNG keys.
     private Point3f RefineHit(Point3f o, Vector3f d, Float t)
     {
-        Point3f p = new(FMA(t, d.x, o.x), FMA(t, d.y, o.y), FMA(t, d.z, o.z));
-        Float length = FMath.Sqrt(FMA(p.z, p.z, FMA(p.x, p.x, p.y * p.y)));
+        Point3f p = new(o.x + t * d.x, o.y + t * d.y, o.z + t * d.z);
+        Float length = FMath.Sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
         return p * (radius / length);
     }
 
@@ -795,10 +795,10 @@ public sealed class Sphere : Shape
         Float theta = SafeACos(cosTheta);
         Float v = (theta - thetaZMin) / (thetaZMax - thetaZMin);
         // Compute sphere $\dpdu$ and $\dpdv$
-        Float zRadius = FMath.Sqrt(FMA(pHit.x, pHit.x, Sqr(pHit.y)));
+        Float zRadius = FMath.Sqrt(Sqr(pHit.x) + Sqr(pHit.y));
         Float cosPhi = pHit.x / zRadius, sinPhi = pHit.y / zRadius;
         Vector3f dpdu = new(-phiMax * pHit.y, phiMax * pHit.x, 0);
-        Float sinTheta = SafeSqrt(FMA(-cosTheta, cosTheta, 1));
+        Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
         Vector3f dpdv = (thetaZMax - thetaZMin) * new Vector3f(pHit.z * cosPhi, pHit.z * sinPhi, -radius * sinTheta);
 
         // Compute sphere $\dndu$ and $\dndv$

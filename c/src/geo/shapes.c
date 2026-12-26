@@ -439,7 +439,7 @@ void pbrt_si_init_geom(SurfaceInteraction *si, Vec3f p, Vec3f p_err, Vec2f uv, V
     si->p = p;
     si->p_err = p_err;
     si->uv = uv;
-    si->wo = v3_len_sq(wo) > PBRT_F(0.0) ? v3_norm_y_first(wo) : wo;
+    si->wo = v3_len_sq(wo) > PBRT_F(0.0) ? v3_norm(wo) : wo;
     si->dpdu = dpdu;
     si->dpdv = dpdv;
     si->dndu = dndu;
@@ -451,7 +451,7 @@ void pbrt_si_init_geom(SurfaceInteraction *si, Vec3f p, Vec3f p_err, Vec2f uv, V
     si->medium_inside = -1;
     si->medium_outside = -1;
 
-    Vec3f n = v3_norm_y_first(v3_cross(dpdu, dpdv));
+    Vec3f n = v3_norm(v3_cross(dpdu, dpdv));
     if (flip_normal) n = v3_neg(n);
     si->n = n;
     si->shading.n = n;
@@ -861,7 +861,7 @@ void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 t
                       time, flip_normal, face_index);
 
     /* Exact v4 geometric normal override from Cross(dp02, dp12) */
-    Vec3f gn = v3_norm_y_first(v3_cross(dp02, dp12));
+    Vec3f gn = v3_norm(v3_cross(dp02, dp12));
     if (flip_normal) gn = v3_neg(gn);
     out_si->n = out_si->shading.n = gn;
 
@@ -871,7 +871,7 @@ void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 t
             ns = v3_add(v3_add(v3_scale(mesh->n[v[0]], hit.b0),
                                v3_scale(mesh->n[v[1]], hit.b1)),
                         v3_scale(mesh->n[v[2]], hit.b2));
-            ns = (v3_len_sq(ns) > PBRT_F(0.0)) ? v3_norm_y_first(ns) : out_si->n;
+            ns = (v3_len_sq(ns) > PBRT_F(0.0)) ? v3_norm(ns) : out_si->n;
         } else {
             ns = out_si->n;
         }
@@ -1678,11 +1678,10 @@ static i32 sphere_basic_intersect(const PbrtSphere *s, Ray r, Float t_max, bool 
         if (!(cands[k].lo > PBRT_F(0.0)) || !(cands[k].hi <= t_max)) continue;
         Float th = iv_mid(cands[k]);
         if (!cf_isfinite(th)) continue;
-        /* Match the CPU reference's fused point evaluation and squared
-         * radius. A last-bit change here also changes layered BSDF seeds. */
-        Vec3f ph = vec3(cf_fma(th, d_mid.x, o_mid.x), cf_fma(th, d_mid.y, o_mid.y),
-                        cf_fma(th, d_mid.z, o_mid.z));
-        Float dist = cf_sqrt(cf_fma(ph.z, ph.z, cf_fma(ph.x, ph.x, ph.y * ph.y)));
+        /* Round the displacement before adding the origin, as in the CPU
+         * reference. A last-bit change can alter layered BSDF seeds. */
+        Vec3f ph = v3_add(o_mid, v3_scale(d_mid, th));
+        Float dist = v3_len(ph);
         if (dist > PBRT_F(0.0)) ph = v3_scale(ph, s->radius / dist);
         if (s->is_full_sphere) {
             out[n_out++] = (QuadricHit){ th, ph, PBRT_F(0.0) };
@@ -1715,11 +1714,11 @@ static SurfaceInteraction sphere_si_from_hit(const PbrtSphere *s, QuadricHit qh,
     Float dtheta = s->theta_z_max - s->theta_z_min;
     Float v = (dtheta != PBRT_F(0.0)) ? ((theta - s->theta_z_min) / dtheta) : PBRT_F(0.0);
 
-    Float z_rad = cf_sqrt(cf_fma(p_hit.x, p_hit.x, p_hit.y * p_hit.y));
+    Float z_rad = cf_sqrt(p_hit.x * p_hit.x + p_hit.y * p_hit.y);
     Float cos_phi = (z_rad > PBRT_F(0.0)) ? (p_hit.x / z_rad) : PBRT_F(1.0);
     Float sin_phi = (z_rad > PBRT_F(0.0)) ? (p_hit.y / z_rad) : PBRT_F(0.0);
     Vec3f dpdu = vec3(-s->phi_max * p_hit.y, s->phi_max * p_hit.x, PBRT_F(0.0));
-    Float sin_theta = cf_safe_sqrt(cf_fma(-cos_theta, cos_theta, PBRT_F(1.0)));
+    Float sin_theta = cf_safe_sqrt(PBRT_F(1.0) - cos_theta * cos_theta);
     Vec3f dpdv = v3_scale(vec3(p_hit.z * cos_phi, p_hit.z * sin_phi, -s->radius * sin_theta), dtheta);
 
     Vec3f d2pduu = v3_scale(vec3(p_hit.x, p_hit.y, PBRT_F(0.0)), -s->phi_max * s->phi_max);
@@ -1727,7 +1726,7 @@ static SurfaceInteraction sphere_si_from_hit(const PbrtSphere *s, QuadricHit qh,
     Vec3f d2pdvv = v3_scale(p_hit, -dtheta * dtheta);
 
     Float E = v3_dot(dpdu, dpdu), F = v3_dot(dpdu, dpdv), G = v3_dot(dpdv, dpdv);
-    Vec3f n = v3_norm_y_first(v3_cross(dpdu, dpdv));
+    Vec3f n = v3_norm(v3_cross(dpdu, dpdv));
     Float e = v3_dot(n, d2pduu), f_ff = v3_dot(n, d2pduv), g = v3_dot(n, d2pdvv);
     Float egf2 = pbrt_diff_of_products(E, G, F, F);
     Float inv_egf2 = (egf2 == PBRT_F(0.0)) ? PBRT_F(0.0) : (PBRT_F(1.0) / egf2);
@@ -1801,7 +1800,7 @@ bool pbrt_sphere_intersect_interface(const PbrtSphere *s, Ray ray, Float t_max,
         Vec3f pe_w;
         Vec3f p_w = xf_point_err(&s->render_from_obj, p_hit, p_err, &pe_w);
         round_hit_bounds(&p_w, &pe_w);
-        Vec3f n_w = v3_norm_y_first(xf_normal(&s->render_from_obj, n_obj));
+        Vec3f n_w = v3_norm(xf_normal(&s->render_from_obj, n_obj));
         if (flip_normal) n_w = v3_neg(n_w);
         SurfaceInteraction si = {0};
         si.p = p_w;
@@ -2032,7 +2031,7 @@ static SurfaceInteraction cylinder_si_from_hit(const PbrtCylinder *cyl, QuadricH
     Vec3f d2pduu = v3_scale(vec3(p_hit.x, p_hit.y, PBRT_F(0.0)), -cyl->phi_max * cyl->phi_max);
 
     Float E = v3_dot(dpdu, dpdu), F = v3_dot(dpdu, dpdv), G = v3_dot(dpdv, dpdv);
-    Vec3f n = v3_norm_y_first(v3_cross(dpdu, dpdv));
+    Vec3f n = v3_norm(v3_cross(dpdu, dpdv));
     Float e = v3_dot(n, d2pduu);
     Float egf2 = pbrt_diff_of_products(E, G, F, F);
     Float inv_egf2 = (egf2 == PBRT_F(0.0)) ? PBRT_F(0.0) : (PBRT_F(1.0) / egf2);

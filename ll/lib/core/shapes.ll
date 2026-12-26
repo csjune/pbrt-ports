@@ -61,9 +61,12 @@ entry:
   %dx = extractvalue %struct.Vec3f %d, 0
   %dy = extractvalue %struct.Vec3f %d, 1
   %dz = extractvalue %struct.Vec3f %d, 2
-  %x = call float @llvm.fmuladd.f32(float %dx, float %t, float %ox)
-  %y = call float @llvm.fmuladd.f32(float %dy, float %t, float %oy)
-  %z = call float @llvm.fmuladd.f32(float %dz, float %t, float %oz)
+  %tx = fmul float %dx, %t
+  %x = fadd float %ox, %tx
+  %ty = fmul float %dy, %t
+  %y = fadd float %oy, %ty
+  %tz = fmul float %dz, %t
+  %z = fadd float %oz, %tz
   %a = insertvalue %struct.Vec3f poison, float %x, 0
   %b = insertvalue %struct.Vec3f %a, float %y, 1
   %p = insertvalue %struct.Vec3f %b, float %z, 2
@@ -1580,15 +1583,17 @@ hit:
   ret %struct.QuadricRoots %res5
 }
 
-; Match the CPU's y*y first contraction for the point and both normalizations.
+; Match the CPU's separate rounding for the point and both normalizations.
 ; One ulp in a surface frame can change a layered material's RNG seed.
 define internal float @quadric_length(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
   %x = extractvalue %struct.Vec3f %v, 0
   %y = extractvalue %struct.Vec3f %v, 1
   %z = extractvalue %struct.Vec3f %v, 2
   %yy = fmul float %y, %y
-  %xy2 = call float @llvm.fma.f32(float %x, float %x, float %yy)
-  %xyz2 = call float @llvm.fma.f32(float %z, float %z, float %xy2)
+  %xx = fmul float %x, %x
+  %zz = fmul float %z, %z
+  %xy2 = fadd float %xx, %yy
+  %xyz2 = fadd float %xy2, %zz
   %len = call float @llvm.sqrt.f32(float %xyz2)
   ret float %len
 }
@@ -2139,7 +2144,8 @@ fill_sph:
   %v_s_r = fdiv float %v_s0, %dtz
   %v_s = select i1 %dtz_ok, float %v_s_r, float 0.0
   %zr2 = fmul float %py_s, %py_s
-  %zr2b = call float @llvm.fma.f32(float %px_s, float %px_s, float %zr2)
+  %zr2x = fmul float %px_s, %px_s
+  %zr2b = fadd float %zr2x, %zr2
   %zr = call float @llvm.sqrt.f32(float %zr2b)
   %valid_zr = fcmp ogt float %zr, 0.0
   %zr_safe = select i1 %valid_zr, float %zr, float 1.0
@@ -2149,8 +2155,8 @@ fill_sph:
   %dux_s = fmul float %npm, %py_s
   %duy_s = fmul float %pm_s, %px_s
   %dpdu_s = call %struct.Vec3f @pbrt_vec3_make(float %dux_s, float %duy_s, float 0.0)
-  %neg_ct_s = fneg float %ct_s
-  %st2_s = call float @llvm.fma.f32(float %neg_ct_s, float %ct_s, float 1.0)
+  %ct_sq_s = fmul float %ct_s, %ct_s
+  %st2_s = fsub float 1.0, %ct_sq_s
   %st_s = call float @lml_safe_sqrtf(float %st2_s)
   %dvx0 = fmul float %pz_s, %cosP
   %dvy0 = fmul float %pz_s, %sinP

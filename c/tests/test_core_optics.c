@@ -1488,7 +1488,7 @@ static void test_rough_conductor_bounce(void) {
         { { -PBRT_F(0.155754045), PBRT_F(0.189785764), -PBRT_F(0.969392538) },
           { -PBRT_F(0.15575406), PBRT_F(0.189785793), -PBRT_F(0.969392657) } },
         { { -PBRT_F(0.928766847), PBRT_F(0.235937655), PBRT_F(0.285876602) },
-          { -PBRT_F(0.928766906), PBRT_F(0.23593767), PBRT_F(0.285876632) } },
+          { -PBRT_F(0.928766966), PBRT_F(0.235937685), PBRT_F(0.285876632) } },
     };
     for (int i = 0; i < 2; ++i) {
         SurfaceInteraction si = {};

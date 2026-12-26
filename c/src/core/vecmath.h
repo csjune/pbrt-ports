@@ -489,8 +489,8 @@ PBRT_INLINE Vec3f v3_norm(Vec3f a) {
     if (l2 == PBRT_F(0.0)) return (Vec3f){ PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0) };
     return v3_div(a, cf_sqrt(l2));
 }
-/* Match the CPU reference's y*y-first length reduction for surface normals,
- * interaction outgoing directions, and microfacet hemisphere stretches. */
+/* Fused length reduction for callers that explicitly require this order,
+ * not the CPU surface frame or its transformed directions. */
 PBRT_INLINE Vec3f v3_norm_y_first(Vec3f a) {
     Float l2 = cf_fma(a.z, a.z, cf_fma(a.x, a.x, a.y * a.y));
     if (l2 == PBRT_F(0.0)) return (Vec3f){ PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0) };

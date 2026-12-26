@@ -22,15 +22,15 @@
 
 namespace pbrt {
 
-// The CPU reference rounds y*y first both when forming surface vectors/normals
+// The CPU reference rounds products separately both when forming surface vectors/normals
 // and when transforming them. A one-ulp change can reseed layered materials or
 // downstream medium transmittance.
 PBRT_CPU_GPU inline Normal3f NormalizeSurfaceNormal(Normal3f n) {
-    return n / std::sqrt(FMA(n.z, n.z, FMA(n.x, n.x, n.y * n.y)));
+    return n / std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
 }
 
 PBRT_CPU_GPU inline Vector3f NormalizeSurfaceVector(Vector3f v) {
-    return v / std::sqrt(FMA(v.z, v.z, FMA(v.x, v.x, v.y * v.y)));
+    return v / std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
 }
 
 // Interaction Definition

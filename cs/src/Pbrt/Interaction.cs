@@ -217,15 +217,15 @@ public struct SurfaceInteraction
     public Vector3f dpdx, dpdy;
     public Float dudx = 0, dvdx = 0, dudy = 0, dvdy = 0;
 
-    // Match the CPU reference's contraction order before and after the
+    // Match the CPU reference's separate rounding before and after the
     // surface transform. A one-ulp difference can reseed layered materials.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Normal3f NormalizeSurfaceNormal(Normal3f n) =>
-        n / FMath.Sqrt(FMA(n.z, n.z, FMA(n.x, n.x, n.y * n.y)));
+        n / FMath.Sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Vector3f NormalizeSurfaceVector(Vector3f v) =>
-        v / FMath.Sqrt(FMA(v.z, v.z, FMA(v.x, v.x, v.y * v.y)));
+        v / FMath.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
 
     // SurfaceInteraction Public Methods
     public SurfaceInteraction() { }

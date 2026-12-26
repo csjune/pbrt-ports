@@ -672,7 +672,7 @@ pub fn siInitGeom(
     si.p = p;
     si.p_err = p_err;
     si.uv = uv;
-    si.wo = if (wo.lenSq() > 0.0) wo.normYFirst() else wo;
+    si.wo = if (wo.lenSq() > 0.0) wo.norm() else wo;
     si.dpdu = dpdu;
     si.dpdv = dpdv;
     si.dndu = dndu;
@@ -684,7 +684,7 @@ pub fn siInitGeom(
     si.medium_inside = -1;
     si.medium_outside = -1;
 
-    var n = Vec3.cross(dpdu, dpdv).normYFirst();
+    var n = Vec3.cross(dpdu, dpdv).norm();
     if (flip_normal) n = n.neg();
     si.n = n;
     si.shading.n = n;
@@ -1223,7 +1223,7 @@ pub fn triangleInteractionFromVertices(
     siInitGeom(&out_si, p_hit, p_err, uv_hit, wo, dpdu, dpdv, Vec3.zero(), Vec3.zero(), time, flip_normal, face_index);
 
     // Exact v4 geometric normal override from Cross(dp02, dp12)
-    var gn = Vec3.cross(dp02, dp12).normYFirst();
+    var gn = Vec3.cross(dp02, dp12).norm();
     if (flip_normal) gn = gn.neg();
     out_si.n = gn;
     out_si.shading.n = gn;
@@ -1232,7 +1232,7 @@ pub fn triangleInteractionFromVertices(
         var ns: Vec3 = out_si.n;
         if (mesh.n) |normals| {
             const n_interp = normals[v0].scale(hit.b0).add(normals[v1].scale(hit.b1)).add(normals[v2].scale(hit.b2));
-            ns = if (n_interp.lenSq() > 0.0) n_interp.normYFirst() else out_si.n;
+            ns = if (n_interp.lenSq() > 0.0) n_interp.norm() else out_si.n;
         }
 
         var ss: Vec3 = out_si.dpdu;
@@ -2443,12 +2443,8 @@ pub const Sphere = struct {
             if (!(cands[k].lo > 0.0) or !(cands[k].hi <= t_max)) continue;
             const th = cands[k].mid();
             if (!m.cfIsfinite(th)) continue;
-            var ph = Vec3.init(
-                m.cfFma(th, d_mid.x, o_mid.x),
-                m.cfFma(th, d_mid.y, o_mid.y),
-                m.cfFma(th, d_mid.z, o_mid.z),
-            );
-            const dist = m.cfSqrt(m.cfFma(ph.z, ph.z, m.cfFma(ph.x, ph.x, ph.y * ph.y)));
+            var ph = o_mid.add(d_mid.scale(th));
+            const dist = ph.len();
             if (dist > 0.0) ph = ph.scale(self.radius / dist);
             if (self.is_full_sphere) {
                 out[n_out] = .{ .t_hit = th, .p_obj = ph, .phi = 0.0 };
@@ -2484,11 +2480,11 @@ pub const Sphere = struct {
         const dtheta = self.theta_z_max - self.theta_z_min;
         const v: Float = if (dtheta != 0.0) ((theta - self.theta_z_min) / dtheta) else 0.0;
 
-        const z_rad = m.cfSqrt(m.cfFma(p_hit.x, p_hit.x, p_hit.y * p_hit.y));
+        const z_rad = m.cfSqrt(p_hit.x * p_hit.x + p_hit.y * p_hit.y);
         const cos_phi: Float = if (z_rad > 0.0) (p_hit.x / z_rad) else 1.0;
         const sin_phi: Float = if (z_rad > 0.0) (p_hit.y / z_rad) else 0.0;
         const dpdu = Vec3.init(-self.phi_max * p_hit.y, self.phi_max * p_hit.x, 0.0);
-        const sin_theta = m.cfSafeSqrt(m.cfFma(-cos_theta, cos_theta, 1.0));
+        const sin_theta = m.cfSafeSqrt(1.0 - cos_theta * cos_theta);
         const dpdv = Vec3.init(p_hit.z * cos_phi, p_hit.z * sin_phi, -self.radius * sin_theta).scale(dtheta);
 
         const d2pduu = Vec3.init(p_hit.x, p_hit.y, 0.0).scale(-self.phi_max * self.phi_max);
@@ -2498,7 +2494,7 @@ pub const Sphere = struct {
         const E = Vec3.dot(dpdu, dpdu);
         const F = Vec3.dot(dpdu, dpdv);
         const G = Vec3.dot(dpdv, dpdv);
-        const n = Vec3.cross(dpdu, dpdv).normYFirst();
+        const n = Vec3.cross(dpdu, dpdv).norm();
         const e = Vec3.dot(n, d2pduu);
         const f_ff = Vec3.dot(n, d2pduv);
         const g = Vec3.dot(n, d2pdvv);
@@ -2578,7 +2574,7 @@ pub const Sphere = struct {
         var p_w = pe.p;
         var pe_w = pe.err;
         roundHitBounds(&p_w, &pe_w);
-        var n_w = self.render_from_obj.applyNormal(n_obj).normYFirst();
+        var n_w = self.render_from_obj.applyNormal(n_obj).norm();
         if (flip_normal) n_w = n_w.neg();
         var si = SurfaceInteraction{};
         si.p = p_w;
@@ -2846,7 +2842,7 @@ pub const Cylinder = struct {
         const E = Vec3.dot(dpdu, dpdu);
         const F = Vec3.dot(dpdu, dpdv);
         const G = Vec3.dot(dpdv, dpdv);
-        const n = Vec3.cross(dpdu, dpdv).normYFirst();
+        const n = Vec3.cross(dpdu, dpdv).norm();
         const e = Vec3.dot(n, d2pduu);
         const egf2 = vm.diffOfProducts(E, G, F, F);
         const inv_egf2: Float = if (egf2 == 0.0) 0.0 else (1.0 / egf2);

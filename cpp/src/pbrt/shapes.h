@@ -300,10 +300,10 @@ class Sphere {
         Float theta = SafeACos(cosTheta);
         Float v = (theta - thetaZMin) / (thetaZMax - thetaZMin);
         // Compute sphere $\dpdu$ and $\dpdv$
-        Float zRadius = std::sqrt(FMA(pHit.x, pHit.x, Sqr(pHit.y)));
+        Float zRadius = std::sqrt(Sqr(pHit.x) + Sqr(pHit.y));
         Float cosPhi = pHit.x / zRadius, sinPhi = pHit.y / zRadius;
         Vector3f dpdu(-phiMax * pHit.y, phiMax * pHit.x, 0);
-        Float sinTheta = SafeSqrt(FMA(-cosTheta, cosTheta, Float(1)));
+        Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
         Vector3f dpdv = (thetaZMax - thetaZMin) *
                         Vector3f(pHit.z * cosPhi, pHit.z * sinPhi, -radius * sinTheta);
 
@@ -448,12 +448,12 @@ class Sphere {
     }
 
   private:
-    // Match the reference CPU contraction order for both roots. Even one
+    // Match the reference CPU separate rounding for both roots. Even one
     // ulp in the projected point can change a layered BSDF's RNG seed.
     PBRT_CPU_GPU
     Point3f RefineHit(Point3f o, Vector3f d, Float t) const {
-        Point3f p(FMA(t, d.x, o.x), FMA(t, d.y, o.y), FMA(t, d.z, o.z));
-        Float length = std::sqrt(FMA(p.z, p.z, FMA(p.x, p.x, p.y * p.y)));
+        Point3f p(o.x + t * d.x, o.y + t * d.y, o.z + t * d.z);
+        Float length = std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
         return p * (radius / length);
     }
 

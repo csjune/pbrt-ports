@@ -303,13 +303,13 @@ PBRT_INLINE Bounds3f xf_bounds(const Transform *t, Bounds3f b) {
 PBRT_INLINE SurfaceInteraction xf_surface_interaction(const Transform *t, const SurfaceInteraction *si) {
     SurfaceInteraction r = *si;
     r.p = xf_point_err(t, si->p, si->p_err, &r.p_err);
-    r.n = v3_norm_y_first(xf_normal(t, si->n));
-    r.wo = v3_norm_y_first(xf_vec(t, si->wo));
+    r.n = v3_norm(xf_normal(t, si->n));
+    r.wo = v3_norm(xf_vec(t, si->wo));
     r.dpdu = xf_vec(t, si->dpdu);
     r.dpdv = xf_vec(t, si->dpdv);
     r.dndu = xf_normal(t, si->dndu);
     r.dndv = xf_normal(t, si->dndv);
-    r.shading.n = v3_norm_y_first(xf_normal(t, si->shading.n));
+    r.shading.n = v3_norm(xf_normal(t, si->shading.n));
     r.shading.dpdu = xf_vec(t, si->shading.dpdu);
     r.shading.dpdv = xf_vec(t, si->shading.dpdv);
     r.shading.dndu = xf_normal(t, si->shading.dndu);

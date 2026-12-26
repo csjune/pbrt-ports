@@ -207,7 +207,7 @@ public class MediaTests
         Assert.Equal(0x3dc10b44u, BitConverter.SingleToUInt32Bits(rvi.y));
         Assert.Equal(0x3f67b5ddu, BitConverter.SingleToUInt32Bits(rvi.z));
 
-        // 4. Triangle.InteractionFromVertices must normalize wo with y-first FMA.
+        // 4. Triangle.InteractionFromVertices must normalize wo with separate rounding.
         TriangleMesh mesh = new(id, false, [0, 1, 2],
                                 [new Point3f(-2, -2, 0), new Point3f(2, -2, 0), new Point3f(0, 2, 0)],
                                 null, null, null, null);
@@ -216,9 +216,9 @@ public class MediaTests
         Ray triRay = new(new Point3f(woRaw.x, woRaw.y, woRaw.z), -woRaw);
         ShapeIntersection? tsi = tri.Intersect(triRay);
         Assert.True(tsi.HasValue);
-        Assert.Equal(0x3e36513au, BitConverter.SingleToUInt32Bits(tsi.Value.intr.wo.x));
+        Assert.Equal(0x3e365139u, BitConverter.SingleToUInt32Bits(tsi.Value.intr.wo.x));
         Assert.Equal(0x3e0b6b4au, BitConverter.SingleToUInt32Bits(tsi.Value.intr.wo.y));
-        Assert.Equal(0x3f797ca0u, BitConverter.SingleToUInt32Bits(tsi.Value.intr.wo.z));
+        Assert.Equal(0x3f797c9fu, BitConverter.SingleToUInt32Bits(tsi.Value.intr.wo.z));
 
         // 5. NanoVDBMedium.SampleT_maj must match SamplePoint(ray(t)) without affine index-ray drift.
         string fn = NanoVDBTests.WriteFile(0, ("density", NanoVDBTests.MakeGrid("density")));

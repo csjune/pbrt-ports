@@ -1061,7 +1061,7 @@ TEST(TrowbridgeReitz, RoughConductorBounce) {
         {{-0.155754045f, 0.189785764f, -0.969392538f},
          {-0.15575406f, 0.189785793f, -0.969392657f}},
         {{-0.928766847f, 0.235937655f, 0.285876602f},
-         {-0.928766906f, 0.23593767f, 0.285876632f}},
+         {-0.928766966f, 0.235937685f, 0.285876632f}},
     };
     for (const auto &c : woCases) {
         SurfaceInteraction si(Point3fi(Point3f(0, 0, 1)), Point2f(0, 0), c.in,

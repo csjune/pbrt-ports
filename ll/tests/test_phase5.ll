@@ -720,6 +720,8 @@ entry:
 @n_p5_scatter = private unnamed_addr constant [28 x i8] c"phase5/medium_first_scatter\00", align 1
 @s_p5_scatter = private unnamed_addr constant [482 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 24 \22integer yresolution\22 16\0ALookAt 0 1.6 -5  0 0.95 0.5  0 1 0\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_s\22 [0.15 0.15 0.15] \22rgb sigma_a\22 [0.10 0.10 0.10]\0AMediumInterface \22fog\22 \22fog\22\0ACamera \22perspective\22 \22float fov\22 36\0ASampler \22sobol\22 \22integer pixelsamples\22 32\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0AWorldBegin\0AMediumInterface \22fog\22 \22fog\22\0ALightSource \22point\22 \22point3 from\22 [-0.5 4 0] \22rgb I\22 [22 21 20]\0A\00", align 1
 
+@n_p5_sss_filter = private unnamed_addr constant [25 x i8] c"phase5/subsurface_filter\00", align 1
+@s_p5_sss_filter = private unnamed_addr constant [522 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 16 \22integer yresolution\22 16\0ALookAt 0 0 -4 0 0 0 0 1 0\0ACamera \22perspective\22 \22float fov\22 35\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0ASampler \22halton\22 \22integer pixelsamples\22 1\0AWorldBegin\0ALightSource \22infinite\22 \22rgb L\22 [1 1 1]\0ATexture \22skin\22 \22spectrum\22 \22checkerboard\22 \22float uscale\22 128 \22float vscale\22 128 \22rgb tex1\22 [.125 .125 .125] \22rgb tex2\22 [.875 .875 .875]\0AMaterial \22subsurface\22 \22texture reflectance\22 \22skin\22 \22rgb mfp\22 [.04 .04 .04] \22float eta\22 1.33\0AShape \22sphere\22\0A\00", align 1
 @n_p5_tri_cpu = private unnamed_addr constant [27 x i8] c"phase5/triangle_shadow_cpu\00", align 1
 @n_p5_tri_shadow = private unnamed_addr constant [30 x i8] c"phase5/medium_triangle_shadow\00", align 1
 @s_p5_tri_shadow = private unnamed_addr constant [601 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 24 \22integer yresolution\22 16\0ALookAt 0 1.6 -5  0 0.95 0.5  0 1 0\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_s\22 [0.10 0.15 0.2] \22rgb sigma_a\22 [0.15 0.10 0.05]\0AMediumInterface \22fog\22 \22fog\22\0ACamera \22perspective\22 \22float fov\22 36\0ASampler \22sobol\22 \22integer pixelsamples\22 32\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0AWorldBegin\0AMediumInterface \22fog\22 \22fog\22\0AAttributeBegin\0A    AreaLightSource \22diffuse\22 \22rgb L\22 [12 10 8] \22bool twosided\22 true\0A    Shape \22trianglemesh\22 \22point3 P\22 [-2 4 -1  1 4 -1  1 4 1] \22integer indices\22 [0 1 2]\0AAttributeEnd\0A\00", align 1
@@ -1312,6 +1314,9 @@ entry:
   ; Reference reds at (16,4): point 0.02885720, triangle 0.02718697.
   call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, i32 32, i32 16, i32 4, float 0x3F9D8CBDE0000000)
   call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, i32 32, i32 16, i32 4, float 0x3F93891FA0000000)
+  ; The 128x128 checkerboard spans the entry footprint. At (5,6), v4
+  ; returns 0.85064948 (double: 0.85064954), versus 2.97388 unfiltered.
+  call void @check_p5_scatter(ptr @n_p5_sss_filter, ptr @s_p5_sss_filter, i64 521, i32 1, i32 5, i32 6, float 0x3FEB388540000000)
   call void @check_p5_scatter(ptr @n_p5_tri_cpu, ptr @s_p5_tri_shadow, i64 600, i32 1, i32 9, i32 6, float 0x3FCC7029E0000000)
   call void @test_p5_volpath_wf()
   call void @test_p5_reg_media()

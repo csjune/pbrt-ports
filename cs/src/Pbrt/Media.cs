@@ -209,9 +209,9 @@ public struct DDAMajorantIterator
         Float rdY = ray.d.y / diagY;
         Float rdZ = ray.d.z / diagZ;
 
-        Float giX = FMA(tMin, rdX, roX);
-        Float giY = FMA(tMin, rdY, roY);
-        Float giZ = FMA(tMin, rdZ, roZ);
+        Float giX = roX + tMin * rdX;
+        Float giY = roY + tMin * rdY;
+        Float giZ = roZ + tMin * rdZ;
 
         // X axis
         voxX = (int)Clamp(giX * rx, (Float)0, (Float)(rx - 1));
@@ -1322,7 +1322,7 @@ public sealed class NanoVDBMedium : Medium
         Vector128<float> vD = Vector128.Create(dMed.x, dMed.y, dMed.z, 0f);
         Vector128<float> vGo = (vO - vBoundsMin) * vInvDiag;
         Vector128<float> vGd = vD * vInvDiag;
-        Vector128<float> vGi = Vector128.FusedMultiplyAdd(Vector128.Create(t0), vGd, vGo);
+        Vector128<float> vGi = vGo + Vector128.Create(t0) * vGd;
         Vector128<float> vZero = Vector128<float>.Zero;
         Vector128<int> vVox = Vector128.ConvertToInt32(
             Vector128.Floor(Vector128.Clamp(vGi * Vector128.Create(64f), vZero, Vector128.Create(63f))));
@@ -1351,9 +1351,9 @@ public sealed class NanoVDBMedium : Medium
         Float gdX = dMed.x * invDiagX;
         Float gdY = dMed.y * invDiagY;
         Float gdZ = dMed.z * invDiagZ;
-        Float giX = FMA(t0, gdX, goX);
-        Float giY = FMA(t0, gdY, goY);
-        Float giZ = FMA(t0, gdZ, goZ);
+        Float giX = goX + t0 * gdX;
+        Float giY = goY + t0 * gdY;
+        Float giZ = goZ + t0 * gdZ;
 
         int voxX = (int)Clamp(giX * 64, (Float)0, (Float)63);
         int voxY = (int)Clamp(giY * 64, (Float)0, (Float)63);

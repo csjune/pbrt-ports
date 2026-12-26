@@ -457,7 +457,7 @@ void pbrt_dda_maj_iter_init(PbrtRayMajIter *it, Ray ray, Float t_min, Float t_ma
 
     Vec3f go = bounds3f_offset(grid->bounds, ray.o);
     Vec3f gd = { ray.d.x / diag.x, ray.d.y / diag.y, ray.d.z / diag.z };
-    Vec3f gi = { cf_fma(t_min, gd.x, go.x), cf_fma(t_min, gd.y, go.y), cf_fma(t_min, gd.z, go.z) };
+    Vec3f gi = { go.x + t_min * gd.x, go.y + t_min * gd.y, go.z + t_min * gd.z };
 
     const Float gi_a[3] = { gi.x, gi.y, gi.z };
     Float gd_a[3] = { gd.x, gd.y, gd.z };

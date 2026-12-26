@@ -3310,9 +3310,12 @@ setup_dda_ok:
   %gd0 = fdiv float %dx_m, %dgx
   %gd1 = fdiv float %dy_m, %dgy
   %gd2 = fdiv float %dz_m, %dgz
-  %gi0 = call float @llvm.fmuladd.f32(float %t0, float %gd0, float %go0)
-  %gi1 = call float @llvm.fmuladd.f32(float %t0, float %gd1, float %go1)
-  %gi2 = call float @llvm.fmuladd.f32(float %t0, float %gd2, float %go2)
+  %gstep0 = fmul float %t0, %gd0
+  %gi0 = fadd float %go0, %gstep0
+  %gstep1 = fmul float %t0, %gd1
+  %gi1 = fadd float %go1, %gstep1
+  %gstep2 = fmul float %t0, %gd2
+  %gi2 = fadd float %go2, %gstep2
 
   br label %axis_loop
 
@@ -3825,9 +3828,12 @@ setup_regs:
   %gd0_r = fmul float %dx_m, %inv_dgx
   %gd1_r = fmul float %dy_m, %inv_dgy
   %gd2_r = fmul float %dz_m, %inv_dgz
-  %gi0 = call float @llvm.fmuladd.f32(float %t0, float %gd0_r, float %go0)
-  %gi1 = call float @llvm.fmuladd.f32(float %t0, float %gd1_r, float %go1)
-  %gi2 = call float @llvm.fmuladd.f32(float %t0, float %gd2_r, float %go2)
+  %gstep0 = fmul float %t0, %gd0_r
+  %gi0 = fadd float %go0, %gstep0
+  %gstep1 = fmul float %t0, %gd1_r
+  %gi1 = fadd float %go1, %gstep1
+  %gstep2 = fmul float %t0, %gd2_r
+  %gi2 = fadd float %go2, %gstep2
 
   %z0 = fcmp ueq float %gd0_r, 0.0
   %z1 = fcmp ueq float %gd1_r, 0.0
@@ -4216,9 +4222,12 @@ setup_regs:
   %gd0_r = fmul float %dx_m, %inv_dgx
   %gd1_r = fmul float %dy_m, %inv_dgy
   %gd2_r = fmul float %dz_m, %inv_dgz
-  %gi0 = call float @llvm.fmuladd.f32(float %t0, float %gd0_r, float %go0)
-  %gi1 = call float @llvm.fmuladd.f32(float %t0, float %gd1_r, float %go1)
-  %gi2 = call float @llvm.fmuladd.f32(float %t0, float %gd2_r, float %go2)
+  %gstep0 = fmul float %t0, %gd0_r
+  %gi0 = fadd float %go0, %gstep0
+  %gstep1 = fmul float %t0, %gd1_r
+  %gi1 = fadd float %go1, %gstep1
+  %gstep2 = fmul float %t0, %gd2_r
+  %gi2 = fadd float %go2, %gstep2
 
   %z0 = fcmp ueq float %gd0_r, 0.0
   %z1 = fcmp ueq float %gd1_r, 0.0
@@ -4633,9 +4642,12 @@ setup_regs:
   %gd0_r = fmul float %dx_m, %inv_dgx
   %gd1_r = fmul float %dy_m, %inv_dgy
   %gd2_r = fmul float %dz_m, %inv_dgz
-  %gi0 = call float @llvm.fmuladd.f32(float %t0, float %gd0_r, float %go0)
-  %gi1 = call float @llvm.fmuladd.f32(float %t0, float %gd1_r, float %go1)
-  %gi2 = call float @llvm.fmuladd.f32(float %t0, float %gd2_r, float %go2)
+  %gstep0 = fmul float %t0, %gd0_r
+  %gi0 = fadd float %go0, %gstep0
+  %gstep1 = fmul float %t0, %gd1_r
+  %gi1 = fadd float %go1, %gstep1
+  %gstep2 = fmul float %t0, %gd2_r
+  %gi2 = fadd float %go2, %gstep2
 
   %z0 = fcmp ueq float %gd0_r, 0.0
   %z1 = fcmp ueq float %gd1_r, 0.0

@@ -717,9 +717,9 @@ pub const DDAMajorantIterator = struct {
         const go = grid.bounds.offset(ray.o);
         const gd = Vec3.init(ray.d.x / diag.x, ray.d.y / diag.y, ray.d.z / diag.z);
         const gi = Vec3.init(
-            m.cfFma(t_min, gd.x, go.x),
-            m.cfFma(t_min, gd.y, go.y),
-            m.cfFma(t_min, gd.z, go.z),
+            go.x + t_min * gd.x,
+            go.y + t_min * gd.y,
+            go.z + t_min * gd.z,
         );
 
         const gi_a = [3]Float{ gi.x, gi.y, gi.z };

@@ -4339,12 +4339,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
         Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
 
-        p0tx = Fma.MultiplyAdd(rp.VSx, p0tz, p0tx);
-        p0ty = Fma.MultiplyAdd(rp.VSy, p0tz, p0ty);
-        p1tx = Fma.MultiplyAdd(rp.VSx, p1tz, p1tx);
-        p1ty = Fma.MultiplyAdd(rp.VSy, p1tz, p1ty);
-        p2tx = Fma.MultiplyAdd(rp.VSx, p2tz, p2tx);
-        p2ty = Fma.MultiplyAdd(rp.VSy, p2tz, p2ty);
+        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
+        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
+        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
+        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
+        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
+        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
 
         Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
         Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
@@ -4493,12 +4493,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
         Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
 
-        p0tx = Fma.MultiplyAdd(rp.VSx, p0tz, p0tx);
-        p0ty = Fma.MultiplyAdd(rp.VSy, p0tz, p0ty);
-        p1tx = Fma.MultiplyAdd(rp.VSx, p1tz, p1tx);
-        p1ty = Fma.MultiplyAdd(rp.VSy, p1tz, p1ty);
-        p2tx = Fma.MultiplyAdd(rp.VSx, p2tz, p2tx);
-        p2ty = Fma.MultiplyAdd(rp.VSy, p2tz, p2ty);
+        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
+        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
+        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
+        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
+        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
+        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
 
         Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
         Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
@@ -4700,12 +4700,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
         Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
 
-        p0tx = Fma.MultiplyAdd(rp.VSx, p0tz, p0tx);
-        p0ty = Fma.MultiplyAdd(rp.VSy, p0tz, p0ty);
-        p1tx = Fma.MultiplyAdd(rp.VSx, p1tz, p1tx);
-        p1ty = Fma.MultiplyAdd(rp.VSy, p1tz, p1ty);
-        p2tx = Fma.MultiplyAdd(rp.VSx, p2tz, p2tx);
-        p2ty = Fma.MultiplyAdd(rp.VSy, p2tz, p2ty);
+        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
+        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
+        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
+        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
+        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
+        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
 
         Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
         Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
@@ -4832,12 +4832,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Vector256<float> p2ty = Avx.Subtract(Avx.LoadVector256(p2Base + offY), rp.VOy);
         Vector256<float> p2tz = Avx.Subtract(Avx.LoadVector256(p2Base + offZ), rp.VOz);
 
-        p0tx = Fma.MultiplyAdd(rp.VSx, p0tz, p0tx);
-        p0ty = Fma.MultiplyAdd(rp.VSy, p0tz, p0ty);
-        p1tx = Fma.MultiplyAdd(rp.VSx, p1tz, p1tx);
-        p1ty = Fma.MultiplyAdd(rp.VSy, p1tz, p1ty);
-        p2tx = Fma.MultiplyAdd(rp.VSx, p2tz, p2tx);
-        p2ty = Fma.MultiplyAdd(rp.VSy, p2tz, p2ty);
+        p0tx = Avx.Add(p0tx, Avx.Multiply(rp.VSx, p0tz));
+        p0ty = Avx.Add(p0ty, Avx.Multiply(rp.VSy, p0tz));
+        p1tx = Avx.Add(p1tx, Avx.Multiply(rp.VSx, p1tz));
+        p1ty = Avx.Add(p1ty, Avx.Multiply(rp.VSy, p1tz));
+        p2tx = Avx.Add(p2tx, Avx.Multiply(rp.VSx, p2tz));
+        p2ty = Avx.Add(p2ty, Avx.Multiply(rp.VSy, p2tz));
 
         Vector256<float> e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
         Vector256<float> e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);

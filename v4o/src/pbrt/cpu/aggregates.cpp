@@ -2502,15 +2502,15 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline void ComputeTri8Edges(
     __m256 p1tz = _mm256_sub_ps(_mm256_load_ps(blk.p1[rp.kz]), vOz);
     __m256 p1tx = _mm256_sub_ps(_mm256_load_ps(blk.p1[rp.kx]), vOx);
     __m256 p1ty = _mm256_sub_ps(_mm256_load_ps(blk.p1[rp.ky]), vOy);
-    p1tx = _mm256_fmadd_ps(vSx, p1tz, p1tx);
-    p1ty = _mm256_fmadd_ps(vSy, p1tz, p1ty);
+    p1tx = _mm256_add_ps(p1tx, _mm256_mul_ps(vSx, p1tz));
+    p1ty = _mm256_add_ps(p1ty, _mm256_mul_ps(vSy, p1tz));
 
     // v2 -> p2tx, p2ty (p2tz dies immediately)
     __m256 p2tz = _mm256_sub_ps(_mm256_load_ps(blk.p2[rp.kz]), vOz);
     __m256 p2tx = _mm256_sub_ps(_mm256_load_ps(blk.p2[rp.kx]), vOx);
     __m256 p2ty = _mm256_sub_ps(_mm256_load_ps(blk.p2[rp.ky]), vOy);
-    p2tx = _mm256_fmadd_ps(vSx, p2tz, p2tx);
-    p2ty = _mm256_fmadd_ps(vSy, p2tz, p2ty);
+    p2tx = _mm256_add_ps(p2tx, _mm256_mul_ps(vSx, p2tz));
+    p2ty = _mm256_add_ps(p2ty, _mm256_mul_ps(vSy, p2tz));
 
     // Compute e0 before loading v0 so peak live YMMs stay <= 11
     e0 = DiffOfProd8(p1tx, p2ty, p1ty, p2tx);
@@ -2519,8 +2519,8 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline void ComputeTri8Edges(
     __m256 p0tz = _mm256_sub_ps(_mm256_load_ps(blk.p0[rp.kz]), vOz);
     __m256 p0tx = _mm256_sub_ps(_mm256_load_ps(blk.p0[rp.kx]), vOx);
     __m256 p0ty = _mm256_sub_ps(_mm256_load_ps(blk.p0[rp.ky]), vOy);
-    p0tx = _mm256_fmadd_ps(vSx, p0tz, p0tx);
-    p0ty = _mm256_fmadd_ps(vSy, p0tz, p0ty);
+    p0tx = _mm256_add_ps(p0tx, _mm256_mul_ps(vSx, p0tz));
+    p0ty = _mm256_add_ps(p0ty, _mm256_mul_ps(vSy, p0tz));
 
     // Compute e1 (p2tx, p2ty die right after) and e2 (p0tx..p1ty die right after)
     e1 = DiffOfProd8(p2tx, p0ty, p2ty, p0tx);
@@ -2630,12 +2630,12 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8ClosestHitTail(
         float p0zRaw = blk.p0[rp.kz][lane] - rp.oz;
         float p1zRaw = blk.p1[rp.kz][lane] - rp.oz;
         float p2zRaw = blk.p2[rp.kz][lane] - rp.oz;
-        float p0x = std::fma(rp.sx, p0zRaw, blk.p0[rp.kx][lane] - rp.ox);
-        float p0y = std::fma(rp.sy, p0zRaw, blk.p0[rp.ky][lane] - rp.oy);
-        float p1x = std::fma(rp.sx, p1zRaw, blk.p1[rp.kx][lane] - rp.ox);
-        float p1y = std::fma(rp.sy, p1zRaw, blk.p1[rp.ky][lane] - rp.oy);
-        float p2x = std::fma(rp.sx, p2zRaw, blk.p2[rp.kx][lane] - rp.ox);
-        float p2y = std::fma(rp.sy, p2zRaw, blk.p2[rp.ky][lane] - rp.oy);
+        float p0x = (blk.p0[rp.kx][lane] - rp.ox) + rp.sx * p0zRaw;
+        float p0y = (blk.p0[rp.ky][lane] - rp.oy) + rp.sy * p0zRaw;
+        float p1x = (blk.p1[rp.kx][lane] - rp.ox) + rp.sx * p1zRaw;
+        float p1y = (blk.p1[rp.ky][lane] - rp.oy) + rp.sy * p1zRaw;
+        float p2x = (blk.p2[rp.kx][lane] - rp.ox) + rp.sx * p2zRaw;
+        float p2y = (blk.p2[rp.ky][lane] - rp.oy) + rp.sy * p2zRaw;
         float p0z = p0zRaw * rp.sz;
         float p1z = p1zRaw * rp.sz;
         float p2z = p2zRaw * rp.sz;
@@ -2740,9 +2740,9 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AnyHitTail(
     __m256 p0x = _mm256_sub_ps(_mm256_load_ps(blk.p0[rp.kx]), vOx);
     __m256 p1x = _mm256_sub_ps(_mm256_load_ps(blk.p1[rp.kx]), vOx);
     __m256 p2x = _mm256_sub_ps(_mm256_load_ps(blk.p2[rp.kx]), vOx);
-    p0x = _mm256_fmadd_ps(vSx, p0tzRaw, p0x);
-    p1x = _mm256_fmadd_ps(vSx, p1tzRaw, p1x);
-    p2x = _mm256_fmadd_ps(vSx, p2tzRaw, p2x);
+    p0x = _mm256_add_ps(p0x, _mm256_mul_ps(vSx, p0tzRaw));
+    p1x = _mm256_add_ps(p1x, _mm256_mul_ps(vSx, p1tzRaw));
+    p2x = _mm256_add_ps(p2x, _mm256_mul_ps(vSx, p2tzRaw));
     __m256 maxXt = _mm256_max_ps(
         _mm256_andnot_ps(vSignMask, p0x),
         _mm256_max_ps(_mm256_andnot_ps(vSignMask, p1x),
@@ -2753,9 +2753,9 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AnyHitTail(
     __m256 p0y = _mm256_sub_ps(_mm256_load_ps(blk.p0[rp.ky]), vOy);
     __m256 p1y = _mm256_sub_ps(_mm256_load_ps(blk.p1[rp.ky]), vOy);
     __m256 p2y = _mm256_sub_ps(_mm256_load_ps(blk.p2[rp.ky]), vOy);
-    p0y = _mm256_fmadd_ps(vSy, p0tzRaw, p0y);
-    p1y = _mm256_fmadd_ps(vSy, p1tzRaw, p1y);
-    p2y = _mm256_fmadd_ps(vSy, p2tzRaw, p2y);
+    p0y = _mm256_add_ps(p0y, _mm256_mul_ps(vSy, p0tzRaw));
+    p1y = _mm256_add_ps(p1y, _mm256_mul_ps(vSy, p1tzRaw));
+    p2y = _mm256_add_ps(p2y, _mm256_mul_ps(vSy, p2tzRaw));
     __m256 maxYt = _mm256_max_ps(
         _mm256_andnot_ps(vSignMask, p0y),
         _mm256_max_ps(_mm256_andnot_ps(vSignMask, p1y),
@@ -2943,12 +2943,12 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaClosestHitTail
         float p0zRaw = blk.p0[rp.kz][lane] - rp.oz;
         float p1zRaw = blk.p1[rp.kz][lane] - rp.oz;
         float p2zRaw = blk.p2[rp.kz][lane] - rp.oz;
-        float p0x = std::fma(rp.sx, p0zRaw, blk.p0[rp.kx][lane] - rp.ox);
-        float p0y = std::fma(rp.sy, p0zRaw, blk.p0[rp.ky][lane] - rp.oy);
-        float p1x = std::fma(rp.sx, p1zRaw, blk.p1[rp.kx][lane] - rp.ox);
-        float p1y = std::fma(rp.sy, p1zRaw, blk.p1[rp.ky][lane] - rp.oy);
-        float p2x = std::fma(rp.sx, p2zRaw, blk.p2[rp.kx][lane] - rp.ox);
-        float p2y = std::fma(rp.sy, p2zRaw, blk.p2[rp.ky][lane] - rp.oy);
+        float p0x = (blk.p0[rp.kx][lane] - rp.ox) + rp.sx * p0zRaw;
+        float p0y = (blk.p0[rp.ky][lane] - rp.oy) + rp.sy * p0zRaw;
+        float p1x = (blk.p1[rp.kx][lane] - rp.ox) + rp.sx * p1zRaw;
+        float p1y = (blk.p1[rp.ky][lane] - rp.oy) + rp.sy * p1zRaw;
+        float p2x = (blk.p2[rp.kx][lane] - rp.ox) + rp.sx * p2zRaw;
+        float p2y = (blk.p2[rp.ky][lane] - rp.oy) + rp.sy * p2zRaw;
         float p0z = p0zRaw * rp.sz;
         float p1z = p1zRaw * rp.sz;
         float p2z = p2zRaw * rp.sz;
@@ -3056,9 +3056,9 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaAnyHitTail(
     __m256 p0x = _mm256_sub_ps(_mm256_load_ps(blk.p0[rp.kx]), vOx);
     __m256 p1x = _mm256_sub_ps(_mm256_load_ps(blk.p1[rp.kx]), vOx);
     __m256 p2x = _mm256_sub_ps(_mm256_load_ps(blk.p2[rp.kx]), vOx);
-    p0x = _mm256_fmadd_ps(vSx, p0tzRaw, p0x);
-    p1x = _mm256_fmadd_ps(vSx, p1tzRaw, p1x);
-    p2x = _mm256_fmadd_ps(vSx, p2tzRaw, p2x);
+    p0x = _mm256_add_ps(p0x, _mm256_mul_ps(vSx, p0tzRaw));
+    p1x = _mm256_add_ps(p1x, _mm256_mul_ps(vSx, p1tzRaw));
+    p2x = _mm256_add_ps(p2x, _mm256_mul_ps(vSx, p2tzRaw));
     __m256 maxXt = _mm256_max_ps(
         _mm256_andnot_ps(vSignMask, p0x),
         _mm256_max_ps(_mm256_andnot_ps(vSignMask, p1x),
@@ -3069,9 +3069,9 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectTri8AlphaAnyHitTail(
     __m256 p0y = _mm256_sub_ps(_mm256_load_ps(blk.p0[rp.ky]), vOy);
     __m256 p1y = _mm256_sub_ps(_mm256_load_ps(blk.p1[rp.ky]), vOy);
     __m256 p2y = _mm256_sub_ps(_mm256_load_ps(blk.p2[rp.ky]), vOy);
-    p0y = _mm256_fmadd_ps(vSy, p0tzRaw, p0y);
-    p1y = _mm256_fmadd_ps(vSy, p1tzRaw, p1y);
-    p2y = _mm256_fmadd_ps(vSy, p2tzRaw, p2y);
+    p0y = _mm256_add_ps(p0y, _mm256_mul_ps(vSy, p0tzRaw));
+    p1y = _mm256_add_ps(p1y, _mm256_mul_ps(vSy, p1tzRaw));
+    p2y = _mm256_add_ps(p2y, _mm256_mul_ps(vSy, p2tzRaw));
     __m256 maxYt = _mm256_max_ps(
         _mm256_andnot_ps(vSignMask, p0y),
         _mm256_max_ps(_mm256_andnot_ps(vSignMask, p1y),

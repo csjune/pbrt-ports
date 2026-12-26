@@ -6446,12 +6446,18 @@ dbl_loop:
   %dp1y0 = fsub float %dv1y, %soy
   %dp2x0 = fsub float %dv2x, %sox
   %dp2y0 = fsub float %dv2y, %soy
-  %s0x = call float @llvm.fmuladd.f32(float %snsx, float %dp0z0, float %dp0x0)
-  %s0y = call float @llvm.fmuladd.f32(float %snsy, float %dp0z0, float %dp0y0)
-  %s1x = call float @llvm.fmuladd.f32(float %snsx, float %dp1z0, float %dp1x0)
-  %s1y = call float @llvm.fmuladd.f32(float %snsy, float %dp1z0, float %dp1y0)
-  %s2x = call float @llvm.fmuladd.f32(float %snsx, float %dp2z0, float %dp2x0)
-  %s2y = call float @llvm.fmuladd.f32(float %snsy, float %dp2z0, float %dp2y0)
+  %s0x.shear = fmul float %snsx, %dp0z0
+  %s0x = fadd float %dp0x0, %s0x.shear
+  %s0y.shear = fmul float %snsy, %dp0z0
+  %s0y = fadd float %dp0y0, %s0y.shear
+  %s1x.shear = fmul float %snsx, %dp1z0
+  %s1x = fadd float %dp1x0, %s1x.shear
+  %s1y.shear = fmul float %snsy, %dp1z0
+  %s1y = fadd float %dp1y0, %s1y.shear
+  %s2x.shear = fmul float %snsx, %dp2z0
+  %s2x = fadd float %dp2x0, %s2x.shear
+  %s2y.shear = fmul float %snsy, %dp2z0
+  %s2y = fadd float %dp2y0, %s2y.shear
   %d0x = fpext float %s0x to double
   %d0y = fpext float %s0y to double
   %d1x = fpext float %s1x to double
@@ -6572,12 +6578,18 @@ chk_dt:
   %hp1y0 = fsub float %hv1y, %soy
   %hp2x0 = fsub float %hv2x, %sox
   %hp2y0 = fsub float %hv2y, %soy
-  %sp0x = call float @llvm.fmuladd.f32(float %snsx, float %hp0z0, float %hp0x0)
-  %sp0y = call float @llvm.fmuladd.f32(float %snsy, float %hp0z0, float %hp0y0)
-  %sp1x = call float @llvm.fmuladd.f32(float %snsx, float %hp1z0, float %hp1x0)
-  %sp1y = call float @llvm.fmuladd.f32(float %snsy, float %hp1z0, float %hp1y0)
-  %sp2x = call float @llvm.fmuladd.f32(float %snsx, float %hp2z0, float %hp2x0)
-  %sp2y = call float @llvm.fmuladd.f32(float %snsy, float %hp2z0, float %hp2y0)
+  %sp0x.shear = fmul float %snsx, %hp0z0
+  %sp0x = fadd float %hp0x0, %sp0x.shear
+  %sp0y.shear = fmul float %snsy, %hp0z0
+  %sp0y = fadd float %hp0y0, %sp0y.shear
+  %sp1x.shear = fmul float %snsx, %hp1z0
+  %sp1x = fadd float %hp1x0, %sp1x.shear
+  %sp1y.shear = fmul float %snsy, %hp1z0
+  %sp1y = fadd float %hp1y0, %sp1y.shear
+  %sp2x.shear = fmul float %snsx, %hp2z0
+  %sp2x = fadd float %hp2x0, %sp2x.shear
+  %sp2y.shear = fmul float %snsy, %hp2z0
+  %sp2y = fadd float %hp2y0, %sp2y.shear
   %dt_ok = call i1 @tri_check_deltat(float %t_val, float %inv_det, float %sp0x, float %sp0y, float %sp0z, float %sp1x, float %sp1y, float %sp1z, float %sp2x, float %sp2y, float %sp2z, float %h_e0, float %h_e1, float %h_e2)
   br i1 %dt_ok, label %dt_pass, label %hit_next
 
@@ -6753,12 +6765,18 @@ chk_dt:
   %hp1y0 = fsub float %hv1y, %soy
   %hp2x0 = fsub float %hv2x, %sox
   %hp2y0 = fsub float %hv2y, %soy
-  %sp0x = call float @llvm.fmuladd.f32(float %snsx, float %hp0z0, float %hp0x0)
-  %sp0y = call float @llvm.fmuladd.f32(float %snsy, float %hp0z0, float %hp0y0)
-  %sp1x = call float @llvm.fmuladd.f32(float %snsx, float %hp1z0, float %hp1x0)
-  %sp1y = call float @llvm.fmuladd.f32(float %snsy, float %hp1z0, float %hp1y0)
-  %sp2x = call float @llvm.fmuladd.f32(float %snsx, float %hp2z0, float %hp2x0)
-  %sp2y = call float @llvm.fmuladd.f32(float %snsy, float %hp2z0, float %hp2y0)
+  %sp0x.shear = fmul float %snsx, %hp0z0
+  %sp0x = fadd float %hp0x0, %sp0x.shear
+  %sp0y.shear = fmul float %snsy, %hp0z0
+  %sp0y = fadd float %hp0y0, %sp0y.shear
+  %sp1x.shear = fmul float %snsx, %hp1z0
+  %sp1x = fadd float %hp1x0, %sp1x.shear
+  %sp1y.shear = fmul float %snsy, %hp1z0
+  %sp1y = fadd float %hp1y0, %sp1y.shear
+  %sp2x.shear = fmul float %snsx, %hp2z0
+  %sp2x = fadd float %hp2x0, %sp2x.shear
+  %sp2y.shear = fmul float %snsy, %hp2z0
+  %sp2y = fadd float %hp2y0, %sp2y.shear
   %dt_ok = call i1 @tri_check_deltat(float %t_val, float %inv_det, float %sp0x, float %sp0y, float %sp0z, float %sp1x, float %sp1y, float %sp1z, float %sp2x, float %sp2y, float %sp2z, float %h_e0, float %h_e1, float %h_e2)
   br i1 %dt_ok, label %dt_pass, label %hit_next
 
@@ -6819,11 +6837,13 @@ entry:
   %v1xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kx
   %v1x = load <8 x float>, ptr %v1xp, align 32
   %p1x0 = fsub <8 x float> %v1x, %vox
-  %p1x = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsx, <8 x float> %p1z0, <8 x float> %p1x0)
+  %p1x.shear = fmul <8 x float> %vnsx, %p1z0
+  %p1x = fadd <8 x float> %p1x0, %p1x.shear
   %v1yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %ky
   %v1y = load <8 x float>, ptr %v1yp, align 32
   %p1y0 = fsub <8 x float> %v1y, %voy
-  %p1y = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsy, <8 x float> %p1z0, <8 x float> %p1y0)
+  %p1y.shear = fmul <8 x float> %vnsy, %p1z0
+  %p1y = fadd <8 x float> %p1y0, %p1y.shear
 
   ; v2 -> p2x, p2y (p2z0 dies immediately)
   %v2zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kz
@@ -6832,11 +6852,13 @@ entry:
   %v2xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kx
   %v2x = load <8 x float>, ptr %v2xp, align 32
   %p2x0 = fsub <8 x float> %v2x, %vox
-  %p2x = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsx, <8 x float> %p2z0, <8 x float> %p2x0)
+  %p2x.shear = fmul <8 x float> %vnsx, %p2z0
+  %p2x = fadd <8 x float> %p2x0, %p2x.shear
   %v2yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %ky
   %v2y = load <8 x float>, ptr %v2yp, align 32
   %p2y0 = fsub <8 x float> %v2y, %voy
-  %p2y = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsy, <8 x float> %p2z0, <8 x float> %p2y0)
+  %p2y.shear = fmul <8 x float> %vnsy, %p2z0
+  %p2y = fadd <8 x float> %p2y0, %p2y.shear
 
   %e0_f = call <8 x float> @tri8_edge(<8 x float> %p1x, <8 x float> %p2y, <8 x float> %p1y, <8 x float> %p2x)
 
@@ -6847,11 +6869,13 @@ entry:
   %v0xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kx
   %v0x = load <8 x float>, ptr %v0xp, align 32
   %p0x0 = fsub <8 x float> %v0x, %vox
-  %p0x = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsx, <8 x float> %p0z0, <8 x float> %p0x0)
+  %p0x.shear = fmul <8 x float> %vnsx, %p0z0
+  %p0x = fadd <8 x float> %p0x0, %p0x.shear
   %v0yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %ky
   %v0y = load <8 x float>, ptr %v0yp, align 32
   %p0y0 = fsub <8 x float> %v0y, %voy
-  %p0y = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsy, <8 x float> %p0z0, <8 x float> %p0y0)
+  %p0y.shear = fmul <8 x float> %vnsy, %p0z0
+  %p0y = fadd <8 x float> %p0y0, %p0y.shear
 
   %e1_f = call <8 x float> @tri8_edge(<8 x float> %p2x, <8 x float> %p0y, <8 x float> %p2y, <8 x float> %p0x)
   %e2_f = call <8 x float> @tri8_edge(<8 x float> %p0x, <8 x float> %p1y, <8 x float> %p0y, <8 x float> %p1x)
@@ -6945,11 +6969,13 @@ entry:
   %v1xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %kx
   %v1x = load <8 x float>, ptr %v1xp, align 32
   %p1x0 = fsub <8 x float> %v1x, %vox
-  %p1x = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsx, <8 x float> %p1z0, <8 x float> %p1x0)
+  %p1x.shear = fmul <8 x float> %vnsx, %p1z0
+  %p1x = fadd <8 x float> %p1x0, %p1x.shear
   %v1yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 1, i64 %ky
   %v1y = load <8 x float>, ptr %v1yp, align 32
   %p1y0 = fsub <8 x float> %v1y, %voy
-  %p1y = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsy, <8 x float> %p1z0, <8 x float> %p1y0)
+  %p1y.shear = fmul <8 x float> %vnsy, %p1z0
+  %p1y = fadd <8 x float> %p1y0, %p1y.shear
 
   ; v2 -> p2x, p2y
   %v2zp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kz
@@ -6958,11 +6984,13 @@ entry:
   %v2xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %kx
   %v2x = load <8 x float>, ptr %v2xp, align 32
   %p2x0 = fsub <8 x float> %v2x, %vox
-  %p2x = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsx, <8 x float> %p2z0, <8 x float> %p2x0)
+  %p2x.shear = fmul <8 x float> %vnsx, %p2z0
+  %p2x = fadd <8 x float> %p2x0, %p2x.shear
   %v2yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 2, i64 %ky
   %v2y = load <8 x float>, ptr %v2yp, align 32
   %p2y0 = fsub <8 x float> %v2y, %voy
-  %p2y = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsy, <8 x float> %p2z0, <8 x float> %p2y0)
+  %p2y.shear = fmul <8 x float> %vnsy, %p2z0
+  %p2y = fadd <8 x float> %p2y0, %p2y.shear
 
   %e0_f = call <8 x float> @tri8_edge(<8 x float> %p1x, <8 x float> %p2y, <8 x float> %p1y, <8 x float> %p2x)
 
@@ -6973,11 +7001,13 @@ entry:
   %v0xp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %kx
   %v0x = load <8 x float>, ptr %v0xp, align 32
   %p0x0 = fsub <8 x float> %v0x, %vox
-  %p0x = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsx, <8 x float> %p0z0, <8 x float> %p0x0)
+  %p0x.shear = fmul <8 x float> %vnsx, %p0z0
+  %p0x = fadd <8 x float> %p0x0, %p0x.shear
   %v0yp = getelementptr inbounds %struct.Tri8Verts, ptr %blk, i64 0, i32 0, i64 %ky
   %v0y = load <8 x float>, ptr %v0yp, align 32
   %p0y0 = fsub <8 x float> %v0y, %voy
-  %p0y = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %vnsy, <8 x float> %p0z0, <8 x float> %p0y0)
+  %p0y.shear = fmul <8 x float> %vnsy, %p0z0
+  %p0y = fadd <8 x float> %p0y0, %p0y.shear
 
   %e1_f = call <8 x float> @tri8_edge(<8 x float> %p2x, <8 x float> %p0y, <8 x float> %p2y, <8 x float> %p0x)
   %e2_f = call <8 x float> @tri8_edge(<8 x float> %p0x, <8 x float> %p1y, <8 x float> %p0y, <8 x float> %p1x)
@@ -7198,12 +7228,18 @@ shear:
   %p2y0 = fsub float %v2y, %oy
   %p2z0 = fsub float %v2z, %oz
 
-  %p0x = call float @llvm.fmuladd.f32(float %nsx, float %p0z0, float %p0x0)
-  %p0y = call float @llvm.fmuladd.f32(float %nsy, float %p0z0, float %p0y0)
-  %p1x = call float @llvm.fmuladd.f32(float %nsx, float %p1z0, float %p1x0)
-  %p1y = call float @llvm.fmuladd.f32(float %nsy, float %p1z0, float %p1y0)
-  %p2x = call float @llvm.fmuladd.f32(float %nsx, float %p2z0, float %p2x0)
-  %p2y = call float @llvm.fmuladd.f32(float %nsy, float %p2z0, float %p2y0)
+  %p0x.shear = fmul float %nsx, %p0z0
+  %p0x = fadd float %p0x0, %p0x.shear
+  %p0y.shear = fmul float %nsy, %p0z0
+  %p0y = fadd float %p0y0, %p0y.shear
+  %p1x.shear = fmul float %nsx, %p1z0
+  %p1x = fadd float %p1x0, %p1x.shear
+  %p1y.shear = fmul float %nsy, %p1z0
+  %p1y = fadd float %p1y0, %p1y.shear
+  %p2x.shear = fmul float %nsx, %p2z0
+  %p2x = fadd float %p2x0, %p2x.shear
+  %p2y.shear = fmul float %nsy, %p2z0
+  %p2y = fadd float %p2y0, %p2y.shear
 
   %e0_f = call float @pbrt_diff_of_products(float %p1x, float %p2y, float %p1y, float %p2x)
   %e1_f = call float @pbrt_diff_of_products(float %p2x, float %p0y, float %p2y, float %p0x)

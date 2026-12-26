@@ -2420,18 +2420,18 @@ PBRT_INLINE u32 test_tri8_edges(const PbrtTri8 *blk, i32 count, const RayTriPrec
     Float8 vsx = v8_splat(rp->sx), vsy = v8_splat(rp->sy);
 
     Float8 p1tz = blk->p1[rp->kz] - voz;
-    Float8 p1tx = v8_fma(vsx, p1tz, blk->p1[rp->kx] - vox);
-    Float8 p1ty = v8_fma(vsy, p1tz, blk->p1[rp->ky] - voy);
+    Float8 p1tx = (blk->p1[rp->kx] - vox) + vsx * p1tz;
+    Float8 p1ty = (blk->p1[rp->ky] - voy) + vsy * p1tz;
 
     Float8 p2tz = blk->p2[rp->kz] - voz;
-    Float8 p2tx = v8_fma(vsx, p2tz, blk->p2[rp->kx] - vox);
-    Float8 p2ty = v8_fma(vsy, p2tz, blk->p2[rp->ky] - voy);
+    Float8 p2tx = (blk->p2[rp->kx] - vox) + vsx * p2tz;
+    Float8 p2ty = (blk->p2[rp->ky] - voy) + vsy * p2tz;
 
     Float8 e0 = v8_diff_of_prod(p1tx, p2ty, p1ty, p2tx);
 
     Float8 p0tz = blk->p0[rp->kz] - voz;
-    Float8 p0tx = v8_fma(vsx, p0tz, blk->p0[rp->kx] - vox);
-    Float8 p0ty = v8_fma(vsy, p0tz, blk->p0[rp->ky] - voy);
+    Float8 p0tx = (blk->p0[rp->kx] - vox) + vsx * p0tz;
+    Float8 p0ty = (blk->p0[rp->ky] - voy) + vsy * p0tz;
 
     Float8 e1 = v8_diff_of_prod(p2tx, p0ty, p2ty, p0tx);
     Float8 e2 = v8_diff_of_prod(p0tx, p1ty, p0ty, p1tx);
@@ -2452,12 +2452,12 @@ PBRT_INLINE bool tri8_lane_check_dt(const PbrtTri8 *blk, const RayTriPrecomp *rp
     Float p0z_raw = blk->p0[rp->kz][lane] - rp->oz;
     Float p1z_raw = blk->p1[rp->kz][lane] - rp->oz;
     Float p2z_raw = blk->p2[rp->kz][lane] - rp->oz;
-    Float p0x = cf_fma(rp->sx, p0z_raw, blk->p0[rp->kx][lane] - rp->ox);
-    Float p0y = cf_fma(rp->sy, p0z_raw, blk->p0[rp->ky][lane] - rp->oy);
-    Float p1x = cf_fma(rp->sx, p1z_raw, blk->p1[rp->kx][lane] - rp->ox);
-    Float p1y = cf_fma(rp->sy, p1z_raw, blk->p1[rp->ky][lane] - rp->oy);
-    Float p2x = cf_fma(rp->sx, p2z_raw, blk->p2[rp->kx][lane] - rp->ox);
-    Float p2y = cf_fma(rp->sy, p2z_raw, blk->p2[rp->ky][lane] - rp->oy);
+    Float p0x = (blk->p0[rp->kx][lane] - rp->ox) + rp->sx * p0z_raw;
+    Float p0y = (blk->p0[rp->ky][lane] - rp->oy) + rp->sy * p0z_raw;
+    Float p1x = (blk->p1[rp->kx][lane] - rp->ox) + rp->sx * p1z_raw;
+    Float p1y = (blk->p1[rp->ky][lane] - rp->oy) + rp->sy * p1z_raw;
+    Float p2x = (blk->p2[rp->kx][lane] - rp->ox) + rp->sx * p2z_raw;
+    Float p2y = (blk->p2[rp->ky][lane] - rp->oy) + rp->sy * p2z_raw;
     Float p0z = p0z_raw * rp->sz;
     Float p1z = p1z_raw * rp->sz;
     Float p2z = p2z_raw * rp->sz;
@@ -2585,15 +2585,15 @@ PBRT_INLINE u32 tri8_any_dt_mask(
     Float8 max_zt = v8_max(v8_abs(p0tz), v8_max(v8_abs(p1tz), v8_abs(p2tz)));
     Float8 max_e  = v8_max(v8_abs(e0),   v8_max(v8_abs(e1),   v8_abs(e2)));
     Float8 vox = v8_splat(rp->ox), vsx = v8_splat(rp->sx);
-    Float8 p0x = v8_fma(vsx, p0z_raw, blk->p0[rp->kx] - vox);
-    Float8 p1x = v8_fma(vsx, p1z_raw, blk->p1[rp->kx] - vox);
-    Float8 p2x = v8_fma(vsx, p2z_raw, blk->p2[rp->kx] - vox);
+    Float8 p0x = (blk->p0[rp->kx] - vox) + vsx * p0z_raw;
+    Float8 p1x = (blk->p1[rp->kx] - vox) + vsx * p1z_raw;
+    Float8 p2x = (blk->p2[rp->kx] - vox) + vsx * p2z_raw;
     Float8 max_xt = v8_max(v8_abs(p0x), v8_max(v8_abs(p1x), v8_abs(p2x)));
 
     Float8 voy = v8_splat(rp->oy), vsy = v8_splat(rp->sy);
-    Float8 p0y = v8_fma(vsy, p0z_raw, blk->p0[rp->ky] - voy);
-    Float8 p1y = v8_fma(vsy, p1z_raw, blk->p1[rp->ky] - voy);
-    Float8 p2y = v8_fma(vsy, p2z_raw, blk->p2[rp->ky] - voy);
+    Float8 p0y = (blk->p0[rp->ky] - voy) + vsy * p0z_raw;
+    Float8 p1y = (blk->p1[rp->ky] - voy) + vsy * p1z_raw;
+    Float8 p2y = (blk->p2[rp->ky] - voy) + vsy * p2z_raw;
     Float8 max_yt = v8_max(v8_abs(p0y), v8_max(v8_abs(p1y), v8_abs(p2y)));
 
     Float8 vg2 = v8_splat(pbrt_gamma(2));

@@ -1521,12 +1521,12 @@ public sealed partial class Triangle : Shape
         Float Sx = -d.x / d.z;
         Float Sy = -d.y / d.z;
         Float Sz = 1 / d.z;
-        p0t.x = FMA(Sx, p0t.z, p0t.x);
-        p0t.y = FMA(Sy, p0t.z, p0t.y);
-        p1t.x = FMA(Sx, p1t.z, p1t.x);
-        p1t.y = FMA(Sy, p1t.z, p1t.y);
-        p2t.x = FMA(Sx, p2t.z, p2t.x);
-        p2t.y = FMA(Sy, p2t.z, p2t.y);
+        p0t.x += Sx * p0t.z;
+        p0t.y += Sy * p0t.z;
+        p1t.x += Sx * p1t.z;
+        p1t.y += Sy * p1t.z;
+        p2t.x += Sx * p2t.z;
+        p2t.y += Sy * p2t.z;
 
         // Compute edge function coefficients _e0_, _e1_, and _e2_
         Float e0 = DifferenceOfProducts(p1t.x, p2t.y, p1t.y, p2t.x);

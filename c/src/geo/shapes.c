@@ -705,12 +705,12 @@ bool pbrt_intersect_triangle_raw(Ray ray, Float t_max, Vec3f p0, Vec3f p1, Vec3f
     Float sz = PBRT_F(1.0) / dz;
 
     Float p0z0 = v3_comp(p0t, kz), p1z0 = v3_comp(p1t, kz), p2z0 = v3_comp(p2t, kz);
-    Float p0x  = cf_fma(sx, p0z0, v3_comp(p0t, kx));
-    Float p0y  = cf_fma(sy, p0z0, v3_comp(p0t, ky));
-    Float p1x  = cf_fma(sx, p1z0, v3_comp(p1t, kx));
-    Float p1y  = cf_fma(sy, p1z0, v3_comp(p1t, ky));
-    Float p2x  = cf_fma(sx, p2z0, v3_comp(p2t, kx));
-    Float p2y  = cf_fma(sy, p2z0, v3_comp(p2t, ky));
+    Float p0x  = v3_comp(p0t, kx) + sx * p0z0;
+    Float p0y  = v3_comp(p0t, ky) + sy * p0z0;
+    Float p1x  = v3_comp(p1t, kx) + sx * p1z0;
+    Float p1y  = v3_comp(p1t, ky) + sy * p1z0;
+    Float p2x  = v3_comp(p2t, kx) + sx * p2z0;
+    Float p2y  = v3_comp(p2t, ky) + sy * p2z0;
 
     Float e0 = pbrt_diff_of_products(p1x, p2y, p1y, p2x);
     Float e1 = pbrt_diff_of_products(p2x, p0y, p2y, p0x);

@@ -12,7 +12,7 @@ public class AggregatesTests
 {
 #if !PBRT_FLOAT_AS_DOUBLE
     // At z=6 these shear products and sums straddle a 3D checker boundary
-    // if rounded separately. Values from the CPU reference IntersectTriangle.
+    // if fused. IntersectTriangle rounds the multiply before the add.
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -25,8 +25,8 @@ public class AggregatesTests
         {
             var h = Triangle.IntersectTriangle(ray, 100, p[0], p[1], p[2]);
             Assert.True(h.HasValue);
-            Assert.Equal(0.76666665f, h.Value.b0);
-            Assert.Equal(0.16666663f, h.Value.b1);
+            Assert.Equal(0.76666671f, h.Value.b0);
+            Assert.Equal(0.16666666f, h.Value.b1);
             Assert.Equal(0.06666668f, h.Value.b2);
             return;
         }
@@ -38,7 +38,7 @@ public class AggregatesTests
         using var tree = MBVH8Tree.Build(batch, 1, BVHAggregate.SplitMethod.SAH);
         Assert.True(tree.IntersectP(ray, 100));
         Assert.True(tree.TryIntersect(ray, 100, out var hit));
-        Assert.Equal(5.9999995f, hit.intr.p().z);
+        Assert.Equal(6.00000048f, hit.intr.p().z);
     }
 
     [Theory]

@@ -3494,15 +3494,15 @@ inline fn testTri8Edges(
     const p1x_v: Float8 = blk.p1[rp.kx];
     const p1y_v: Float8 = blk.p1[rp.ky];
     const p1tz = p1z_v - voz;
-    const p1tx = v8Fma(vsx, p1tz, p1x_v - vox);
-    const p1ty = v8Fma(vsy, p1tz, p1y_v - voy);
+    const p1tx = (p1x_v - vox) + vsx * p1tz;
+    const p1ty = (p1y_v - voy) + vsy * p1tz;
 
     const p2z_v: Float8 = blk.p2[rp.kz];
     const p2x_v: Float8 = blk.p2[rp.kx];
     const p2y_v: Float8 = blk.p2[rp.ky];
     const p2tz = p2z_v - voz;
-    const p2tx = v8Fma(vsx, p2tz, p2x_v - vox);
-    const p2ty = v8Fma(vsy, p2tz, p2y_v - voy);
+    const p2tx = (p2x_v - vox) + vsx * p2tz;
+    const p2ty = (p2y_v - voy) + vsy * p2tz;
 
     const e0 = v8DiffOfProd(p1tx, p2ty, p1ty, p2tx);
 
@@ -3510,8 +3510,8 @@ inline fn testTri8Edges(
     const p0x_v: Float8 = blk.p0[rp.kx];
     const p0y_v: Float8 = blk.p0[rp.ky];
     const p0tz = p0z_v - voz;
-    const p0tx = v8Fma(vsx, p0tz, p0x_v - vox);
-    const p0ty = v8Fma(vsy, p0tz, p0y_v - voy);
+    const p0tx = (p0x_v - vox) + vsx * p0tz;
+    const p0ty = (p0y_v - voy) + vsy * p0tz;
 
     const e1 = v8DiffOfProd(p2tx, p0ty, p2ty, p0tx);
     const e2 = v8DiffOfProd(p0tx, p1ty, p0ty, p1tx);
@@ -3540,12 +3540,12 @@ inline fn tri8LaneCheckDt(
     const p0z_raw = blk.p0[rp.kz][lane] - rp.oz;
     const p1z_raw = blk.p1[rp.kz][lane] - rp.oz;
     const p2z_raw = blk.p2[rp.kz][lane] - rp.oz;
-    const p0x = m.cfFma(rp.sx, p0z_raw, blk.p0[rp.kx][lane] - rp.ox);
-    const p0y = m.cfFma(rp.sy, p0z_raw, blk.p0[rp.ky][lane] - rp.oy);
-    const p1x = m.cfFma(rp.sx, p1z_raw, blk.p1[rp.kx][lane] - rp.ox);
-    const p1y = m.cfFma(rp.sy, p1z_raw, blk.p1[rp.ky][lane] - rp.oy);
-    const p2x = m.cfFma(rp.sx, p2z_raw, blk.p2[rp.kx][lane] - rp.ox);
-    const p2y = m.cfFma(rp.sy, p2z_raw, blk.p2[rp.ky][lane] - rp.oy);
+    const p0x = (blk.p0[rp.kx][lane] - rp.ox) + rp.sx * p0z_raw;
+    const p0y = (blk.p0[rp.ky][lane] - rp.oy) + rp.sy * p0z_raw;
+    const p1x = (blk.p1[rp.kx][lane] - rp.ox) + rp.sx * p1z_raw;
+    const p1y = (blk.p1[rp.ky][lane] - rp.oy) + rp.sy * p1z_raw;
+    const p2x = (blk.p2[rp.kx][lane] - rp.ox) + rp.sx * p2z_raw;
+    const p2y = (blk.p2[rp.ky][lane] - rp.oy) + rp.sy * p2z_raw;
     const p0z = p0z_raw * rp.sz;
     const p1z = p1z_raw * rp.sz;
     const p2z = p2z_raw * rp.sz;
@@ -3707,16 +3707,16 @@ inline fn tri8AnyDtMask(
     const max_e = v8Max(v8Abs(e0), v8Max(v8Abs(e1), v8Abs(e2)));
     const vox = v8Splat(rp.ox);
     const vsx = v8Splat(rp.sx);
-    const p0x = v8Fma(vsx, p0z_raw, @as(Float8, blk.p0[rp.kx]) - vox);
-    const p1x = v8Fma(vsx, p1z_raw, @as(Float8, blk.p1[rp.kx]) - vox);
-    const p2x = v8Fma(vsx, p2z_raw, @as(Float8, blk.p2[rp.kx]) - vox);
+    const p0x = (@as(Float8, blk.p0[rp.kx]) - vox) + vsx * p0z_raw;
+    const p1x = (@as(Float8, blk.p1[rp.kx]) - vox) + vsx * p1z_raw;
+    const p2x = (@as(Float8, blk.p2[rp.kx]) - vox) + vsx * p2z_raw;
     const max_xt = v8Max(v8Abs(p0x), v8Max(v8Abs(p1x), v8Abs(p2x)));
 
     const voy = v8Splat(rp.oy);
     const vsy = v8Splat(rp.sy);
-    const p0y = v8Fma(vsy, p0z_raw, @as(Float8, blk.p0[rp.ky]) - voy);
-    const p1y = v8Fma(vsy, p1z_raw, @as(Float8, blk.p1[rp.ky]) - voy);
-    const p2y = v8Fma(vsy, p2z_raw, @as(Float8, blk.p2[rp.ky]) - voy);
+    const p0y = (@as(Float8, blk.p0[rp.ky]) - voy) + vsy * p0z_raw;
+    const p1y = (@as(Float8, blk.p1[rp.ky]) - voy) + vsy * p1z_raw;
+    const p2y = (@as(Float8, blk.p2[rp.ky]) - voy) + vsy * p2z_raw;
     const max_yt = v8Max(v8Abs(p0y), v8Max(v8Abs(p1y), v8Abs(p2y)));
 
     const vg2 = v8Splat(vm.gamma(2));

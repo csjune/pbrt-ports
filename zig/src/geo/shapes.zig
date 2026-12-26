@@ -1074,12 +1074,12 @@ pub fn intersectTriangleRaw(ray: Ray, t_max: Float, p0: Vec3, p1: Vec3, p2: Vec3
     const p0z0 = p0t.comp(kz);
     const p1z0 = p1t.comp(kz);
     const p2z0 = p2t.comp(kz);
-    const p0x = m.cfFma(sx, p0z0, p0t.comp(kx));
-    const p0y = m.cfFma(sy, p0z0, p0t.comp(ky));
-    const p1x = m.cfFma(sx, p1z0, p1t.comp(kx));
-    const p1y = m.cfFma(sy, p1z0, p1t.comp(ky));
-    const p2x = m.cfFma(sx, p2z0, p2t.comp(kx));
-    const p2y = m.cfFma(sy, p2z0, p2t.comp(ky));
+    const p0x = p0t.comp(kx) + sx * p0z0;
+    const p0y = p0t.comp(ky) + sy * p0z0;
+    const p1x = p1t.comp(kx) + sx * p1z0;
+    const p1y = p1t.comp(ky) + sy * p1z0;
+    const p2x = p2t.comp(kx) + sx * p2z0;
+    const p2y = p2t.comp(ky) + sy * p2z0;
 
     var e0 = vm.diffOfProducts(p1x, p2y, p1y, p2x);
     var e1 = vm.diffOfProducts(p2x, p0y, p2y, p0x);

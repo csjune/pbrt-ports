@@ -444,12 +444,18 @@ shear:
   %p2y0 = call float @v3_comp(%struct.Vec3f %p2t, i32 %ky)
   %p2z0 = call float @v3_comp(%struct.Vec3f %p2t, i32 %kz)
 
-  %p0x = call float @llvm.fmuladd.f32(float %nsx, float %p0z0, float %p0x0)
-  %p0y = call float @llvm.fmuladd.f32(float %nsy, float %p0z0, float %p0y0)
-  %p1x = call float @llvm.fmuladd.f32(float %nsx, float %p1z0, float %p1x0)
-  %p1y = call float @llvm.fmuladd.f32(float %nsy, float %p1z0, float %p1y0)
-  %p2x = call float @llvm.fmuladd.f32(float %nsx, float %p2z0, float %p2x0)
-  %p2y = call float @llvm.fmuladd.f32(float %nsy, float %p2z0, float %p2y0)
+  %p0x.shear = fmul float %nsx, %p0z0
+  %p0x = fadd float %p0x0, %p0x.shear
+  %p0y.shear = fmul float %nsy, %p0z0
+  %p0y = fadd float %p0y0, %p0y.shear
+  %p1x.shear = fmul float %nsx, %p1z0
+  %p1x = fadd float %p1x0, %p1x.shear
+  %p1y.shear = fmul float %nsy, %p1z0
+  %p1y = fadd float %p1y0, %p1y.shear
+  %p2x.shear = fmul float %nsx, %p2z0
+  %p2x = fadd float %p2x0, %p2x.shear
+  %p2y.shear = fmul float %nsy, %p2z0
+  %p2y = fadd float %p2y0, %p2y.shear
 
   ; Edge function coefficients e0, e1, e2 (with double-precision fallback on tie!)
   %e0_f = call float @pbrt_diff_of_products(float %p1x, float %p2y, float %p1y, float %p2x)

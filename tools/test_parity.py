@@ -226,11 +226,10 @@ class ParityTests(unittest.TestCase):
         if os.environ.get('PBRT_REQUIRE_RGB2SPEC_PARITY') == 'all':
             missing = [name for name, path in paths.items() if not path.is_file()]
             self.assertFalse(missing, 'missing rgb2spec_opt binaries: ' + ', '.join(missing))
-        # Host libm and the Zero-CRT cube root are different implementations.
-        # Compare exact coefficients inside each family, not only C vs LL.
-        pairs = [(a, b) for group in (('v4', 'v4o', 'cs'), ('c', 'll', 'cpp', 'zig'))
-                 for i, a in enumerate(group) for b in group[i+1:]
-                 if paths[a].is_file() and paths[b].is_file()]
+        # Cross the host/Zero-CRT boundary: agreement within a family alone
+        # cannot detect a shared rounding error in the CIE Lab transform.
+        available = [name for name, path in paths.items() if path.is_file()]
+        pairs = [(a, b) for i, a in enumerate(available) for b in available[i+1:]]
         if not pairs:
             if os.environ.get('PBRT_REQUIRE_RGB2SPEC_PARITY') == '1':
                 missing = [f'{k}={v}' for k, v in paths.items() if not v.exists()]

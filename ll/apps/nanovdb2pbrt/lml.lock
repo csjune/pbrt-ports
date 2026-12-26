@@ -33,7 +33,7 @@
     },
     "lml-ext/nanovdb": {
       "spec": "github:lml-pkg/lml-ext@main#nanovdb",
-      "commit": "955b2eb2ef4dcfa63f424617c412b43b95775381"
+      "commit": "db2f7a2c49e72e5a6c30faeb43f24060f967630a"
     },
     "lml-ext/linalg": {
       "spec": "path:../linalg"

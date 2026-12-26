@@ -61,6 +61,7 @@ python3 tools/check_path_parity.py "$PORT" "$REF" --spp 128 --seeds 4
 | Disk/hemisphere and filter table | `0c78cef` → `dfaab72`, `7976ff2` → `922b61f` | [C camera](../c/tests/test_tex_film.c), [C# filters](../cs/tests/Pbrt.Tests/FiltersTests.cs), [LL math](../ll/tests/test_math.ll), [v4o sampling](../v4o/src/pbrt/util/sampling_test.cpp) |
 | Emitter and phase | `e7c8f3a` → `d6c7c6e`, `b5c913e` → `df39bf6` | `fog_tri_single`, `fog_tri_pair`, `fog_point_two`, `fog_point_six` |
 | Triangle receivers and sphere | `3b87068` → `511378b`, `8fd2a9b` → `0cd6d9a` | `fog_flat_point`, `fog_flat_area`, `fog_area`, [C](../c/tests/test_geo_bvh.c), [C#](../cs/tests/Pbrt.Tests/ShapesTests.cs) |
+| LL smooth triangle normal | `ab1d92b` → `6120a87` | [parity/triangle_shading_normal](../ll/tests/test_parity_fixes.ll), [coated panel and real-scene comparisons](CPU_PARITY.md#ll-smooth-triangles) |
 | Frames, Fresnel, BSDF and PDF | `5856c11`, `5b3febf` → `40b7a36` | `cc*`, `cd*`, [cpp](../cpp/src/pbrt/bsdfs_test.cpp), [LL](../ll/tests/test_core.ll) |
 | Grid entry, LL light sampling | `10bc25c` → `0f39a0c`, `c394d48` → `672ae5b` | `grid_two`, `grid`, `homogeneous`, [LL](../ll/tests/test_core.ll) |
 | Double near plane and secondary shadow | `04c7628` → `20beb72`, `lml-ext` `e0dabc2` → `db2f7a2`, pin `ff49b6b` | [LL double camera](../ll/tools/gen_fp64.py), [LL shadow](../ll/tests/test_phase5.ll), [Zig](../zig/src/core/film_camera.zig), [C](../c/tests/test_tex_film.c) |

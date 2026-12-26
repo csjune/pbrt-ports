@@ -99,3 +99,38 @@ Worst MAE among all six ports for each of the original 12 cases, not the average
 - **FP32.** The 32-spp reference checks went from 21/46 on each port to 49/49, including the three new inputs. On the four-seed average, `cc_flat` still fails on all six ports. Large differences are confined to four pixels on a shared diagonal. A 128-spp seed-zero control with either triangle alone or with the plane moved by 0.001 passed. Changing only the accelerator to a k-d tree brought v4o to zero MAE and LL to 2.36e-7, but did not eliminate the C discrepancy. This isolates a traversal-sensitive case, not a proof of which hit is correct. Do not offset the scene or change accelerators to make the test pass. Additional four-seed failures: cpp `glasspath` 1.05e-5 and `glasspath_front` 1.50e-5; LL `mltreg` 3.24e-5. No case was dropped or given a looser threshold.
 - **FP64.** v4o and C# meet the MAE target in all 49 cases including the 12 above. The four Zero-CRT ports do not. In a separate C diagnostic after fixing the near plane, the unmodified math reproduced the normal C images. Substituting host sine, cosine and arcsine in the diagnostic raised the 32-spp score from 1/12 to 8/12. With the full set of host math replacements it reached 12/12. This identifies a library-sensitive path in C; it does not prove every residual on every backend has that cause. The production binaries still have no host libm dependency. Do not infer that a different Monte Carlo path necessarily changes the converged mean.
 - **Reproduction.** Use the [commands and regression index](V4_PARITY_TESTS.md#current-seven-way-checks). Inspect the actual MAE output, not only the exit status of the separate energy check. Real-scene measurements use EXR, not the PFM synthesis pipeline above. They are accuracy checks, not benchmark samples.
+
+## Follow-up: LL smooth triangles and FP64 math
+
+These are non-PGO accuracy checks, not timings. Keep the earlier seven-way results as a snapshot through `ff49b6b`. Only LL changed in this follow-up; the C variants below are **diagnostics**, not production math.
+
+### LL smooth triangles
+
+[Regression](../ll/tests/test_parity_fixes.ll) `ab1d92b` → [fix](../ll/lib/core/shapes.ll) `6120a87`. A coated two-triangle panel reproduces the problem without the large mesh. At 64², 8 spp, depth 1, seed 0, with UVs, the LL MAE against v4 was 0.00003751 without vertex normals but **0.0115741** with normals. After the fix these were 0.00003751 and **0.00003649**. Removing the UVs still reproduced it. On the 128² statue (4 spp, depth 3) changing the coating to a diffuse material yielded 7.81e-7 before the fix. Removing just the reflectance texture did not help (0.00746).
+
+The general LL vector length can contract products and adds. For a triangle's interpolated vertex normal, use the existing shading normalization that rounds the squares and adds separately, as in v4. The test's FP32 normalized z is `0x1.f06aa8p-1`, not `0x1.f06aa6p-1`. A change to this frame changes local directions, which [layered materials hash](../ll/lib/core/bxdf.ll) to seed their sampler. The fix does not change the RNG, geometry, shared math library or general normalization. `parity/triangle_shading_normal` was the only new failing test before the fix. LL passed 210/210 FP32 and 225/225 FP64 afterwards, plus lint and seven packages on five targets. All 490 earlier LL path images (49 × 5 × 2, excluding self-repeats) were byte-identical to their respective pre-fix outputs. Those controls alone would not have caught this issue.
+
+Original `ganesha` scene, same settings and precision as v4, decoded EXR RGB. Δ is signed mean linear RGB change. For the 128² cases we changed only the film dimensions and CLI sample/seed settings and compared **four-seed mean images**. MAE fell on all eight individual seed comparisons.
+
+| Mode | Resolution, spp, seeds | LL MAE before → after | Δ before → after | C MAE |
+|---|---|---:|---:|---:|
+| FP32 | 1440², 64, 0 | 0.000851326 → 0.0000231321 | −0.000309% → −0.0000365% | 0.0000028363 |
+| FP32 | 128², 16, 0–3 | 0.000801762 → 0.0000184283 | −0.003765% → −0.000194% | 0.0000030562 |
+| FP64 | 128², 16, 0–3 | 0.00212446 → 0.00193090 | +0.002628% → +0.002957% | 0.000205230 |
+
+The full-size FP32 check used six physical P cores with compact meshes, as in the earlier image check. FLIP dropped from 0.00459404 to 0.000146842. Both fresh LL renders matched each other bit for bit. The **remaining** error is concentrated: 1,397 pixels account for half of the absolute error. In a separate FP32 96² 8-spp seed-zero diagnostic, LL and C had MAE 2.35e-6 and 2.32e-6 at depth 1, but 6.40e-6 and 8.82e-7 at depth 2. This identifies a follow-up case, not the cause of every residual. The full-resolution sweep of the other 18 scenes was not repeated. FP64 is not resolved; its four-seed mean brightness deviation increased slightly despite lower MAE.
+
+### Controlled C FP64 math experiment
+
+Same 49 reference cases and seed averaging as [above](#path-comparisons), unchanged MAE threshold 1e-5. The standalone copy needs both the shared data and the five `c/data` files embedded by the C compiler. The unmodified diagnostic reproduced all 245 frozen C RGB outputs. The compensated candidate uses the existing range reduction with polynomial residuals for sine and cosine, plus a folded series for nonnegative arcsine arguments below 1. A static rebuild without a dynamic loader or libm reproduced the candidate's 245 outputs.
+
+| C diagnostic | 32 spp passed (exact) | 128 spp × 4 passed (exact) |
+|---|---:|---:|
+| Unmodified | 27 (22) | 26 (19) |
+| Compensated sine/cosine | 29 (24) | 28 (21) |
+| Also compensated arcsine | 34 (24) | 31 (21) |
+| Host sine/cosine, arcsine and log | 49 (39) | 49 (34) |
+
+Isolating the three host replacements on just the original 12 cases gave the same counts at both budgets: none or any single group 1/12; sine/cosine + log 2/12; arcsine + log 1/12; sine/cosine + arcsine 8/12; all three 12/12. The host result is not bit equality or evidence that this is the only cause on other ports.
+
+In a separate FP64 cosine-hemisphere check against the v4 function, the candidate reduced direction mismatches from 14,272 to 638 on a 513² inclusive grid and from 13,710 to 596 on 262,144 pseudorandom points. PDF zero/nonzero mismatches fell from 112 to 2 on the grid and remained zero on random points. The two boundary inputs `(433/512, 0)` and `(79/512, 1)` share the binary64 angle `0x1.0e91d5b72df58p+1`. Independent 85- and 160-digit sine/cosine series at that rounded angle agreed with the candidate, not the host's one-ULP-different cosine. The v4 height is zero; the candidate's separately rounded radicand is 2⁻⁵³. Higher mathematical accuracy at this angle is **not** the same as v4 parity. Neither substituting host libm nor special-casing these inputs is a production fix.

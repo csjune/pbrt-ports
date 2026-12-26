@@ -80,6 +80,7 @@ declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare void @pbrt_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr captures(none), ptr captures(none)) memory(argmem: write)
@@ -766,7 +767,9 @@ interp_n:
   %ns_raw = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %ns01, %struct.Vec3f %ns2)
   %ns_l2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ns_raw)
   %ns_ok = fcmp ogt float %ns_l2, 0.0
-  %ns_norm = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ns_raw)
+  ; v4 normalizes the interpolated normal with separately rounded
+  ; squares and sums. Layered BSDFs hash directions in this frame.
+  %ns_norm = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %ns_raw)
   %ns_c = select i1 %ns_ok, %struct.Vec3f %ns_norm, %struct.Vec3f %gn
   br label %done_n
 use_gn:

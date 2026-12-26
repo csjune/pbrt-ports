@@ -82,9 +82,11 @@ The interval tests store a comparison value in `float` even for a double interva
 | v4o | 533 passed | 491 passed | `pbrt_unit_test` |
 | cpp | 539 passed | 496 passed | 13 Zstd checks per mode, Zero-CRT |
 | C# | 628 passed | 560 passed | 14 FP64 skips not counted |
-| C | 180 passed | 183 passed | 13 suite summaries per mode, Zero-CRT |
+| C | 211 passed | 214 passed | 15 Zero-CRT test executables per mode, real assets enabled |
 | LL | 208 passed | 223 passed | Lint, package checks: seven tools × five targets |
 | Zig | Passed | Passed | ReleaseFast test target and Zero-CRT; no inferred test count |
+
+For C, set `PBRT_SCENES_DIR` to the absolute path of `pbrt-v4-scenes` (`30cf4a0`). Without it the [harness](../c/src/sys/test_harness.h) can print `[SKIP]` inside a test and still report `[PASS]`. The initial run printed 21 such messages per precision, not necessarily 21 separate tests. The counts above are from a rerun with the assets and **no skips**. Each mode used the 14 other executables once and [test_scene](../c/tests/test_scene.c) split into `synth` and the ten real-scene labels (one invocation per label). Counts were checked against individual pass lines and the unsplit suite totals.
 
 ## Path comparisons
 

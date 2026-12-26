@@ -3462,7 +3462,11 @@ test "wavefront homogeneous participating medium + interface boundary" {
         const check = try verifyFilmFiniteAndPositive(&scene, stats.splat_scale);
         try t.expect(check.mean_luma > 0.05);
         // Reference Wavefront leaves one dark pixel at 4 spp in FP32.
-        // Compare coverage at both sample counts, not pixel values across modes.
+        // Counting alone missed a shift from (6,11) to (6,8).
+        if (Float == f32 and spp == 4) {
+            const dark = scene.film.getPixelRgb(Point2i.init(6, 11), stats.splat_scale);
+            try t.expect(dark.x == 0 and dark.y == 0 and dark.z == 0);
+        }
         const expected: usize = if (Float == f32 and spp == 4) 255 else 256;
         try t.expectEqual(expected, check.nonzero_pixels);
     }

@@ -599,6 +599,52 @@ static void test_bmw_m6_smoke(void) {
  * Main Entry Point (Zero-CRT c_main)
  * ============================================================================ */
 
+// v4 Wavefront, 4 spp: the one dark pixel in FP32 is (6,11), not (6,8).
+static void test_wavefront_medium_position(void) {
+    static const char src[] =
+        "LookAt 0 0 -5  0 0 0  0 1 0\n"
+        "Camera \"perspective\" \"float fov\" [ 45 ]\n"
+        "Film \"rgb\" \"integer xresolution\" [ 16 ] \"integer yresolution\" [ 16 ]\n"
+        "Sampler \"zsobol\" \"integer pixelsamples\" [ 4 ]\n"
+        "Integrator \"volpath\" \"integer maxdepth\" [ 5 ]\n"
+        "WorldBegin\n"
+        "    MakeNamedMedium \"fog\" \"string type\" \"homogeneous\"\n"
+        "        \"rgb sigma_a\" [ 0.05 0.08 0.1 ]\n"
+        "        \"rgb sigma_s\" [ 0.4 0.4 0.4 ]\n"
+        "        \"float scale\" [ 1.0 ]\n"
+        "        \"float g\" [ 0.3 ]\n"
+        "    LightSource \"infinite\" \"rgb L\" [ 0.5 0.5 0.6 ]\n"
+        "    LightSource \"point\" \"point3 from\" [ 0 3 -2 ] \"rgb I\" [ 25 25 25 ]\n"
+        "    AttributeBegin\n"
+        "        Material \"interface\"\n"
+        "        MediumInterface \"fog\" \"\"\n"
+        "        Shape \"sphere\" \"float radius\" [ 2.2 ]\n"
+        "    AttributeEnd\n"
+        "    AttributeBegin\n"
+        "        Material \"diffuse\" \"rgb reflectance\" [ 0.7 0.3 0.2 ]\n"
+        "        Shape \"sphere\" \"float radius\" [ 0.8 ]\n"
+        "    AttributeEnd";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    opts.use_wavefront = true;
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    if (!pbrt_scene_build_string(src, sizeof(src) - 1, "wf_medium.pbrt", &opts, &scene, &err)) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    PbrtRenderStats rs = {};
+    pbrt_integrate_wavefront(&scene, &opts, &rs);
+    for (i32 y = 0; y < 16; ++y) {
+        for (i32 x = 0; x < 16; ++x) {
+            Vec3f rgb = pbrt_film_get_pixel_rgb(&scene.film, pt2i(x, y), rs.splat_scale);
+            bool expected_dark = sizeof(Float) == 4 && x == 6 && y == 11;
+            EXPECT_TRUE(expected_dark ? (rgb.x == 0 && rgb.y == 0 && rgb.z == 0)
+                                      : (rgb.x + rgb.y + rgb.z > 0));
+        }
+    }
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_wavefront_seeds(void) {
     // v4 Hash(o, tMax), Hash(o) and Hash(d). Signed zero is part of the ray.
     Vec3f o = {1.25, -0.0, -3.5}, d = {-0.75, 0.5, 0.25};
@@ -873,6 +919,8 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "seeds"))
         TEST_RUN(wavefront_seeds);
+    if (!filter || c_streq(filter, "medium_position"))
+        TEST_RUN(wavefront_medium_position);
     if (!filter || c_streq(filter, "cornell"))
         TEST_RUN(cornell_box);
     if (!filter || c_streq(filter, "emissive"))

@@ -2406,6 +2406,28 @@ static void test_nvdb_dda_positive_and_negative_rays(void) {
         pbrt_spec_param_const(PBRT_F(0.2)), pbrt_spec_param_const(PBRT_F(0.8)),
         PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
 
+    /* Loose majorant above empty space. Force a candidate at distance zero
+     * followed by escape. SampleT_maj consumes next distance, VolPath mode,
+     * then the distance following the overshoot, even with zero density. */
+    {
+        PbrtNvdbTracking tr = m.tracking;
+        tr.bounds.pmin = vec3_splat(PBRT_F(128.0));
+        tr.bounds.pmax = vec3_splat(PBRT_F(129.0));
+        tr.inv_diag = vec3_splat(PBRT_F(1.0));
+        Float voxel = PBRT_F(1.0);
+        tr.voxels = &voxel; /* the segment stays entirely in cell 0 */
+        PbrtTrackingRay ray = { vec3_splat(PBRT_F(128.001)), vec3(1, 0, 0),
+                                PBRT_F(0.00001), PBRT_F(1.0) };
+        CNanoVdbAccessor acc;
+        c_nanovdb_accessor_init(&acc, g);
+        PbrtRNG expected = pbrt_rng_make(101, 202), actual = expected;
+        for (int draw = 0; draw < 3; ++draw) (void)pbrt_rng_float(&expected);
+        PbrtTrackingHit hit;
+        EXPECT_TRUE(pbrt_nvdb_delta(&tr, &ray, 0, &actual, &acc, &hit) == 0);
+        EXPECT_TRUE(hit.rl_scale == 1);
+        EXPECT_TRUE(actual.state == expected.state);
+    }
+
     /* Aim through active voxel cluster around (2.125, 2.375, 2.625) so rays traverse
      * multiple 64^3 majorant cells and hit non-zero density in all 8 octants. */
     Vec3f target = vec3(PBRT_F(2.125), PBRT_F(2.375), PBRT_F(2.625));

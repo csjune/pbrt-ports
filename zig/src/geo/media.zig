@@ -3534,6 +3534,23 @@ test "NanoVdbMedium: majorant, generic sampleTMaj, fused achromatic ratio & delt
     var rng_fast = PbrtRNG.init(303, 404);
     var acc_d = nv.nvdb_density.?.initAccessor();
 
+    // A loose majorant over empty space. Force one candidate at t=0, then escape.
+    // v4 draws the next distance, the event mode and the overshoot's successor.
+    {
+        var tr = nv.tracking;
+        tr.bounds = Bounds3.init(Vec3.splat(128.0), Vec3.splat(129.0));
+        tr.inv_diag = Vec3.splat(1.0);
+        tr.voxels = &.{1.0}; // the segment stays in cell 0
+        const seg = TrackingRay{ .o = Vec3.splat(128.001), .d = Vec3.init(1, 0, 0), .t_max = 0.00001, .inv_length = 1 };
+        var expected = PbrtRNG.init(101, 202);
+        var actual = expected;
+        for (0..3) |_| _ = expected.nextFloat();
+        var hit = TrackingHit{};
+        try t.expectEqual(DeltaTrackStatus.unscattered, nvdbDelta(&tr, &seg, 0, &actual, &acc_d, &hit));
+        try t.expectEqual(@as(Float, 1), hit.rl_scale);
+        try t.expectEqual(expected.state, actual.state);
+    }
+
     var sum_gen: f64 = 0.0;
     var sum_fast: f64 = 0.0;
     const n_trials: usize = 6000;

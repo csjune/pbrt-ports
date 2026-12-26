@@ -22,6 +22,7 @@ The reference for rendering semantics and rounding points is upstream `v4/` — 
 | [`zig/`](../zig/Makefile) | `Float = f32` / `FLOAT_AS_DOUBLE=1` (`f64`) | Strict arithmetic with explicit `@mulAdd`; `ReleaseFast` is not permission to reassociate expressions | EXR, codecs, table data, NanoVDB; [CWBVH8](../zig/src/geo/bvh.zig) uses outward U8 bounds in FP32, unquantized bounds in FP64 |
 
 - **External `ll/` packages:** [ll/lml.lock](../ll/lml.lock) pins `lml-std` and `lml-ext`. Opt-in FP32 (`_f32`, `_compensated`, `_f32_sequential`) and FP64 APIs are separate entry points so `ll/` builds cleanly in both FP32 and `FLOAT_AS_DOUBLE=1` modes with Zero-CRT linking. Portable FP32 FMA uses wider temporaries internally to reproduce single rounding without promoting surrounding multi-term sums.
+- **LL triangle frames:** preserve separate rounding in geometric-normal lengths and v4's distinct edge orders for the normal and degenerate UV frame. In [generated FP64](../ll/tools/gen_fp64.py), PBRT differences of products and crosses use v4's two explicit FMA roundings, not the general-purpose double-double reduction. See [the ganesha comparisons](CPU_PARITY.md#ll-ganesha-secondary-rays-and-fp64-tangents).
 - **No lossy geometry storage:** Quantized U8 bounds in `MBVH8`/`CWBVH8` widen conservatively so traversal candidates are never missed; vertex coordinates, shading frames, and intersection outputs retain full `Float` precision.
 
 ## Core Rendering Pipeline Precision

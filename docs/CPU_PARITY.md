@@ -118,6 +118,8 @@ Original `ganesha` scene, same settings and precision as v4, decoded EXR RGB. Δ
 | FP32 | 128², 16, 0–3 | 0.000801762 → 0.0000184283 | −0.003765% → −0.000194% | 0.0000030562 |
 | FP64 | 128², 16, 0–3 | 0.00212446 → 0.00193090 | +0.002628% → +0.002957% | 0.000205230 |
 
+For the subsequent fix, see [secondary rays and FP64 tangents](#ll-ganesha-secondary-rays-and-fp64-tangents).
+
 The full-size FP32 check used six physical P cores with compact meshes, as in the earlier image check. FLIP dropped from 0.00459404 to 0.000146842. Both fresh LL renders matched each other bit for bit. The **remaining** error is concentrated: 1,397 pixels account for half of the absolute error. In a separate FP32 96² 8-spp seed-zero diagnostic, LL and C had MAE 2.35e-6 and 2.32e-6 at depth 1, but 6.40e-6 and 8.82e-7 at depth 2. This identifies a follow-up case, not the cause of every residual. The full-resolution sweep of the other 18 scenes was not repeated. FP64 is not resolved; its four-seed mean brightness deviation increased slightly despite lower MAE.
 
 ### Controlled C FP64 math experiment
@@ -134,3 +136,48 @@ Same 49 reference cases and seed averaging as [above](#path-comparisons), unchan
 Isolating the three host replacements on just the original 12 cases gave the same counts at both budgets: none or any single group 1/12; sine/cosine + log 2/12; arcsine + log 1/12; sine/cosine + arcsine 8/12; all three 12/12. The host result is not bit equality or evidence that this is the only cause on other ports.
 
 In a separate FP64 cosine-hemisphere check against the v4 function, the candidate reduced direction mismatches from 14,272 to 638 on a 513² inclusive grid and from 13,710 to 596 on 262,144 pseudorandom points. PDF zero/nonzero mismatches fell from 112 to 2 on the grid and remained zero on random points. The two boundary inputs `(433/512, 0)` and `(79/512, 1)` share the binary64 angle `0x1.0e91d5b72df58p+1`. Independent 85- and 160-digit sine/cosine series at that rounded angle agreed with the candidate, not the host's one-ULP-different cosine. The v4 height is zero; the candidate's separately rounded radicand is 2⁻⁵³. Higher mathematical accuracy at this angle is **not** the same as v4 parity. Neither substituting host libm nor special-casing these inputs is a production fix.
+
+## LL ganesha: secondary rays and FP64 tangents
+
+This follow-up starts at `8d5e5d0`, **after** the interpolated-normal fix above. Reference `00e1cdb`, scenes `30cf4a0`, no profile training or timing. The earlier tables are historical. These measurements replace only the LL `ganesha` comparisons, not the entire 19-scene sweep.
+
+### Original scene results
+
+1440×1440, 64 spp, seed 0, six physical P cores, original scene integrator (VolPath), compact meshes on the ports. Compare decoded linear EXR RGB to the same-precision CPU reference. FLIP uses the reference CPU image tool. Δ is the signed mean RGB deviation, **not** pixel MAE. FP32 before is `6120a87`; FP64 before is `a32ce8c` (geometry fix already applied), isolating the FP64 product change. Each final LL render was repeated in a fresh process and matched itself on all 2,073,600 pixels. Images were finite and the reference crop matched. This is output parity, not a claim of identical internal FP64 values.
+
+| Mode | Renderer | MAE | FLIP | Δ | Max abs. channel error |
+|---|---|---:|---:|---:|---:|
+| FP32 | LL before | 2.3132134e-5 | 0.000146842 | −0.00003648% | 0.40625 |
+| FP32 | LL after | 2.9355792e-6 | 0.000084750 | −0.00007618% | 0.0175781 |
+| FP32 | C | 2.8362828e-6 | 0.000082132 | −0.00007158% | 0.0197754 |
+| FP64 | LL before | 0.0019235504 | 0.008108686 | −0.00037318% | 0.7977295 |
+| FP64 | LL after | 6.0747902e-5 | 0.000689220 | −0.000009467% | 0.1699219 |
+| FP64 | C | 0.0002098151 | 0.001589464 | −0.00000017658% | 0.2888184 |
+
+The FP32 pixel MAE dropped 87.31% to within 3.51% of C (Zig: 2.84154e-6), while the small absolute mean brightness difference **increased**. FP64 LL MAE dropped 96.84% and was below C. This does not establish exact equality to v4 or performance equivalence. At 128², 16 spp, seeds 0–3, MAE dropped individually on all eight comparisons. MAE of the seed-averaged images:
+
+| Mode | LL before | LL after | C |
+|---|---:|---:|---:|
+| FP32 | 1.8428274e-5 | 3.0947073e-6 | 3.0561520e-6 |
+| FP64 | 0.0019309005 | 5.7928472e-5 | 0.0002052304 |
+
+### Isolating the divergence
+
+A **separate Path diagnostic** used the same camera and geometry, 96², 8 spp, maximum depth 2, seed 0, one thread. Pair C and LL records by camera direction, bounce and event; use C for intermediate comparisons, not as the final image reference. First-hit positions agreed for all 59,949 paired direct-light events. Do not interpret this trace as an event count for the original VolPath render.
+
+- **FP32** (`247013c` → `a32ce8c`). Every one of the 6,912 different first outgoing directions was at a flat-shaded hit with a different geometric normal. The tilted back emitter is itself a receiver. Its FP32 normal z was `0x1.f838bcp-1` instead of v4's `0x1.f838bep-1`. Using separate square and sum roundings fixed the outgoing directions. Using `Cross(p0-p2,p1-p2)` also removed the remaining geometric-normal differences. Keep the distinct `Cross(p2-p0,p1-p0)` for degenerate UV frames. The [hit code](../ll/lib/core/shapes.ll) does not change triangle selection or light sampling. The original texture and a constant-reflectance control both gave the following counts:
+
+| First-hit change | Geometric normals different | Shading normals different | First outgoing directions different | Next hit positions different |
+|---|---:|---:|---:|---:|
+| Neither | 12,262 | 7,662 | 6,912 | 2,382 |
+| Edge order only | 10,752 | 7,662 | 6,912 | 2,382 |
+| Normalization only | 1,724 | 0 | 0 | 0 |
+| Both | 0 | 0 | 0 | 0 |
+
+With the original texture, all 51,666 paired first outgoing rays and 19,398 second direct-light hit positions agreed after the change. Against v4, this Path diagnostic went from 6.40013e-6 to 8.90017e-7 MAE (C: 8.82221e-7). Agreement in those fields is not equality of every PMF or PDF.
+
+- **FP64** (`bf67713` → `048702d`). First positions and normals matched, but 16,075 first shading tangents differed. The generic double-double product difference compensates both products; v4 rounds `cd = c*d` and returns `fma(a,b,-cd) + fma(-c,d,cd)`. For `a=b=c=1/3`, `d=2/3` evaluated as binary64, the latter yields `-0x1.c71c71c71c71bp-4`, not `-0x1.c71c71c71c71cp-4`. The [FP64 generator](../ll/tools/gen_fp64.py) uses this same scalar contract for each component of a PBRT cross. The generic libraries, pins, FP32 code, and RNG are unchanged by the FP64 fix. In the original-texture diagnostic, changing the scalar call alone left all 16,075 mismatches; changing the cross eliminated them. The four-way test (neither / scalar only / cross only / both) at 128², 16 spp, seed 0 gave LL MAE 0.00279710 / 0.00279257 / 0.000106065 / 0.0000704905. **Residuals:** 2,518 paired FP64 first outgoing directions and 767 next positions still differed from C in the 96² Path diagnostic. C itself differs from v4; this is not proof of bias or a reason to force identical paths.
+
+### Regression checks
+
+The two [triangle tests](../ll/tests/test_parity_fixes.ll) failed first in FP32; the edge-origin test also failed in FP64. The two FP64 product tests each failed before their fix. Final counts: LL 212/212 FP32 and 229/229 FP64; lint, static Zero-CRT executables and seven packages on five targets verified. The geometry fix alone preserved all 490 prior decoded path outputs. The product fix preserved the FP32 executable byte-for-byte. At both 32 spp and 128 spp × 4 seeds the FP64 MAE pass count went from 23/49 to 25/49 (`glasspath` and `glasspath_front` newly pass, no lost passes). The remaining 24 cases do not meet the unchanged 1e-5 threshold. Do not extrapolate this scene's improvement to all paths.

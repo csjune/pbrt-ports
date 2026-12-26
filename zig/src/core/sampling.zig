@@ -2224,3 +2224,24 @@ pub const Sampler = struct {
         };
     }
 };
+
+test "ZSobol wraps the dimension salt before extending to Morton width" {
+    // CPU ZSobolSampler::GetSampleIndex at the last non-wrapping dimension,
+    // the first two wrapping dimensions and the prefix cache boundary.
+    const dimensions = [_]i32{ 3, 4, 5, 63, 64 };
+    const cases = [_]struct { spp: i32, sample: i32, indices: [dimensions.len]u64 }{
+        .{ .spp = 1, .sample = 0, .indices = .{ 729438, 1589851, 1215141, 3226700, 3191080 } },
+        .{ .spp = 8, .sample = 5, .indices = .{ 5835511, 12718810, 9721128, 25813602, 25528644 } },
+        .{ .spp = 16, .sample = 5, .indices = .{ 11671018, 25437631, 19442260, 51627200, 51057293 } },
+    };
+    for (cases) |case| {
+        var s = try Sampler.init(std.testing.allocator, .zsobol, case.spp, .{ .x = 1920, .y = 1080 }, .fast_owen, 0);
+        defer s.deinit(std.testing.allocator);
+        for (dimensions, case.indices) |dim, expected| {
+            s.startPixel(.{ .x = 137, .y = 517 }, case.sample, dim);
+            try std.testing.expectEqual(expected, s.zsobolGetSampleIndex());
+            // Exercise reuse of the prefix when present, including an odd sample bit count.
+            try std.testing.expectEqual(expected, s.zsobolGetSampleIndex());
+        }
+    }
+}

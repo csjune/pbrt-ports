@@ -331,14 +331,117 @@ pub const SinCosF64 = struct { s: f64, c: f64 };
 pub const SinCosF32 = struct { s: f32, c: f32 };
 pub const SinCosFloat = struct { s: Float, c: Float };
 
+const tab = @import("sampling_tables.zig");
+
+// Rotate a high/low phase pair by at most 1/256 radian. Retain the low
+// reduction part separately for sine, especially for near-axial angles.
+fn reducedPhase(a: f64, b: f64) SinCosF64 {
+    const u = fabs(a);
+    const e = if (a < 0) -b else b;
+    const k = rint(u * 128);
+    const row = &tab.phases[@intFromFloat(k)];
+    var h = u - k * 0x1p-7;
+    var z = h * h;
+    const sv = if (u < 0.126) small: {
+        const v = u * u;
+        var p = tab.sin_tail[4];
+        inline for (0..4) |i| p = fma(p, v, tab.sin_tail[3 - i]);
+        break :small u + fma(v, fma(u, p, -0.5 * e), e);
+    } else rotate: {
+        const st = h + fma(h * z, fma(z, fma(z, -1.0 / 5040.0, 1.0 / 120.0), -1.0 / 6.0), e);
+        const ct = fma(z, fma(z, fma(z, 1.0 / 720.0, -1.0 / 24.0), 0.5), h * e);
+        const f = fma(-row[0], ct, fma(st, row[3], row[1]));
+        break :rotate row[0] + fma(st, row[2], f);
+    };
+    h += e;
+    z = h * h;
+    const st = fma(h * z, fma(z, fma(z, -1.0 / 5040.0, 1.0 / 120.0), -1.0 / 6.0), h);
+    const ct = z * fma(z, fma(z, 1.0 / 720.0, -1.0 / 24.0), 0.5);
+    const f = fma(-row[2], ct, fma(-st, row[1], row[3]));
+    return .{ .s = copysign(sv, a), .c = row[2] + fma(-st, row[0], f) };
+}
+
+fn asinCorrection(z: f64) f64 {
+    var p = tab.asin_tail[5];
+    inline for (0..5) |i| p = fma(p, z, tab.asin_tail[4 - i]);
+    return p;
+}
+
+// Chord half-angle: only |x| < 1. Near the branch point carry the
+// square-root residual into the subtraction from pi/2.
+fn chordAsin(x: f64) f64 {
+    const u = fabs(x);
+    if (u < 0.125) {
+        const z = u * u;
+        return copysign(fma(z * u, asinCorrection(z), u), x);
+    }
+    if (u < 0.96875) {
+        const n: usize = @intFromFloat(u * 256);
+        const row = &tab.chords[n - 32];
+        const d = u - (@as(f64, @floatFromInt(n)) + 0.5) * 0x1p-8;
+        var p = row[11];
+        inline for (0..8) |i| p = fma(p, d, row[10 - i]);
+        return copysign(row[0] + fma(d, row[2], fma(d * d, p, row[1])), x);
+    }
+    const z = (1 - u) * 0.5;
+    const h = sqrt(z);
+    const w = fma(-h, h, z) / (h + h);
+    const s = 0x1.921fb54442d18p0 - 2 * h;
+    const t = (0x1.921fb54442d18p0 - s) - 2 * h;
+    const tail = fma(h * z, asinCorrection(z), w);
+    return copysign(s + ((t + 0x1.1a62633145c07p-54) - 2 * tail), x);
+}
+
+// Adapted from Arm optimized-routines v23.01, MIT (data/math/Arm-LICENSE.txt).
+// Copyright (c) 2018-2019, Arm Limited. Positive normal inputs only.
+fn normalLog(x: f64) f64 {
+    if (x >= 0.9375 and x < 0x1.109p0) {
+        const t = x - 1;
+        const r = t * t;
+        const q = r * t;
+        const a = tab.log_near_one;
+        const p = fma(q, a[10], fma(r, a[9], fma(t, a[8], a[7])));
+        const v = fma(q, p, fma(r, a[6], fma(t, a[5], a[4])));
+        const y = fma(q, v, fma(r, a[3], fma(t, a[2], a[1])));
+        const u = 0x1p27 * t;
+        const h = t + u - u;
+        const d = -0.5 * h * h;
+        const big = t + d;
+        return big + fma(q, y, fma(-0.5 * (t - h), h + t, t - big + d));
+    }
+    const bits = types.f64ToU64(x);
+    const diff = bits -% 0x3fe6000000000000;
+    const k: f64 = @floatFromInt(@as(i64, @bitCast(diff)) >> 52);
+    const row = tab.log_centers[(diff >> 45) & 127];
+    const m = types.u64ToF64(bits -% (diff & 0xfff0000000000000));
+    const r = fma(m, row[0], -1);
+    const s = r * r;
+    const v = fma(k, 0x1.62e42fefa3800p-1, row[1]);
+    const y = v + r;
+    const z = fma(k, 0x1.ef35793c76730p-45, v - y + r);
+    const a = tab.log_poly;
+    const q = fma(s, fma(r, a[4], a[3]), fma(r, a[2], a[1]));
+    return y + fma(s, fma(r, q, a[0]), z);
+}
+
 pub fn sincos(x: f64) SinCosF64 {
     if (!isfinite(x)) return .{ .s = types.nan_d, .c = types.nan_d };
     if (x == 0.0) return .{ .s = x, .c = 1.0 };
     var r_hi: f64 = undefined;
     var r_lo: f64 = undefined;
+    const phase = types.float_as_double and fabs(x) <= 3 * types.pi_d;
+    if (phase and fabs(x) < 0x1.b6p-1) return reducedPhase(x, 0);
+    if (phase and fabs(x) < 0x1.368fdp1) {
+        const a = 0x1.921fb54442d18p0 - fabs(x);
+        const b = 0x1.1a62633145c07p-54;
+        const h = a + b;
+        const sc = reducedPhase(h, (a - h) + b);
+        return .{ .s = copysign(sc.c, x), .c = sc.s };
+    }
     const q = reducePi2(x, &r_hi, &r_lo);
-    const sr = kernelSin(r_hi, r_lo);
-    const cr = kernelCos(r_hi, r_lo);
+    const sc = if (phase) reducedPhase(r_hi, r_lo) else SinCosF64{ .s = kernelSin(r_hi, r_lo), .c = kernelCos(r_hi, r_lo) };
+    const sr = sc.s;
+    const cr = sc.c;
     return switch (q) {
         0 => .{ .s = sr, .c = cr },
         1 => .{ .s = cr, .c = -sr },
@@ -432,6 +535,7 @@ pub fn asin(x: f64) f64 {
     if (isnan(x) or x < -1.0 or x > 1.0) return types.nan_d;
     if (x == 1.0) return 0.5 * types.pi_d;
     if (x == -1.0) return -0.5 * types.pi_d;
+    if (types.float_as_double) return chordAsin(x);
     const ax = fabs(x);
     return copysign(atan2(ax, sqrt((1.0 - ax) * (1.0 + ax))), x);
 }
@@ -584,6 +688,7 @@ pub fn log(x: f64) f64 {
     if (isnan(x) or x < 0.0) return types.nan_d;
     if (x == 0.0) return -types.inf_d;
     if (isinf(x)) return types.inf_d;
+    if (types.float_as_double and x >= 0x1p-1022) return normalLog(x);
     var hi: f64 = undefined;
     var lo: f64 = undefined;
     logDdD(x, &hi, &lo);

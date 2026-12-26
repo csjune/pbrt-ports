@@ -245,6 +245,10 @@ PBRT_INLINE i32 reduce_pi2(f64 x, f64 *r_hi_out, f64 *r_lo_out) {
     return (i32)((i64)k & 3ll);
 }
 
+#ifdef PBRT_FLOAT_AS_DOUBLE
+#include "../../../data/math/kernels64.h"
+#endif
+
 void c_sincos(f64 x, f64 *s, f64 *c) {
     if (!c_isfinite(x)) {
         *s = PBRT_NAN_D;
@@ -256,6 +260,13 @@ void c_sincos(f64 x, f64 *s, f64 *c) {
         *c = 1.0;
         return;
     }
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    // A spherical triangle's partial-area phase can reach 3 pi.
+    if (c_fabs(x) <= 3 * PBRT_PI_D) {
+        sample_phase(x, s, c);
+        return;
+    }
+#endif
     f64 r_hi, r_lo;
     i32 q = reduce_pi2(x, &r_hi, &r_lo);
     f64 sr = kernel_sin(r_hi, r_lo);
@@ -356,8 +367,12 @@ f64 c_asin(f64 x) {
     if (c_isnan(x) || x < -1.0 || x > 1.0) return PBRT_NAN_D;
     if (x ==  1.0) return  0.5 * PBRT_PI_D;
     if (x == -1.0) return -0.5 * PBRT_PI_D;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    return chord_asin(x);
+#else
     f64 ax = c_fabs(x);
     return c_copysign(c_atan2(ax, c_sqrt((1.0 - ax) * (1.0 + ax))), x);
+#endif
 }
 
 f64 c_acos(f64 x) {
@@ -518,6 +533,9 @@ f64 c_log(f64 x) {
     if (c_isnan(x) || x < 0.0) return PBRT_NAN_D;
     if (x == 0.0) return -PBRT_INF_D;
     if (c_isinf(x)) return PBRT_INF_D;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    if (x >= 0x1p-1022) return normal_log(x);
+#endif
     f64 hi, lo;
     log_dd_d(x, &hi, &lo);
     return hi;

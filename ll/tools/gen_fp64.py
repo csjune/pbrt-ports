@@ -3312,7 +3312,23 @@ def patch_linalg_shims_ll(text: str) -> str:
 def patch_float_bits_ll(text: str) -> str:
     s = generic_transform(text)
     # Preserve the two explicit CPU FMA roundings, not a double-double
-    # difference. A single ULP in a tangent can change the layered BSDF seed.
+    # sum or difference. A single ULP in a tangent can change the layered BSDF seed.
+    s = must_replace(
+        s,
+        "declare double @lml_sum_of_products_f64(double, double, double, double) memory(none)",
+        "",
+        "float_bits.ll FP64 sum dependency",
+    )
+    s = must_replace(
+        s,
+        "  %r = call double @lml_sum_of_products_f64(double %a, double %b, double %c, double %d)",
+        """  %cd = fmul double %c, %d
+  %neg_cd = fneg double %cd
+  %value = call double @llvm.fma.f64(double %a, double %b, double %cd)
+  %error = call double @llvm.fma.f64(double %c, double %d, double %neg_cd)
+  %r = fadd double %value, %error""",
+        "float_bits.ll FP64 sum",
+    )
     s = must_replace(
         s,
         "declare double @lml_diff_of_products_compensated(double, double, double, double) memory(none)",

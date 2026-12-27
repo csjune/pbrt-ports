@@ -65,3 +65,22 @@ pub fn peakRssMb() f64 {
     }
     return 0.0;
 }
+
+test "memory lowering preserves guard bytes and overlapping moves" {
+    const t = std.testing;
+    var src: [4097]u8 = undefined;
+    for (&src, 0..) |*v, i| v.* = @truncate(37 * i + 13);
+    var dst: [4101]u8 = undefined;
+    for ([_]usize{ 0, 1, 7, 8, 15, 16, 31, 32, 33, 127, 128, 129, 257, 4095, 4096, 4097 }) |size| {
+        // Keep the length dynamic so the backend can choose a runtime call.
+        const n = @as(*const volatile usize, &size).*;
+        @memset(&dst, 0xa5);
+        @memcpy(dst[1..][0..n], src[0..n]);
+        @memmove(dst[3..][0..n], dst[1..][0..n]);
+        try t.expectEqualSlices(u8, src[0..n], dst[3..][0..n]);
+        @memmove(dst[1..][0..n], dst[3..][0..n]);
+        try t.expectEqualSlices(u8, src[0..n], dst[1..][0..n]);
+        try t.expectEqual(@as(u8, 0xa5), dst[0]);
+        try t.expectEqual(@as(u8, 0xa5), dst[n + 3]);
+    }
+}

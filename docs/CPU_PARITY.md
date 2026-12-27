@@ -295,3 +295,30 @@ C 213/217 tests (FP32/FP64, assets enabled, no skips); cpp 539/498 plus 13
 Zstd checks each; LL 212/231, lint and seven tools × five targets; Zig both
 native test runs and Zero-CRT checks passed. lml-ext 137 tests at each of
 O0/O2 and 514 cross-compiles passed. No official benchmark or PGO training.
+
+### C++ glass path first divergence (#202)
+
+For `glasspath` and `glasspath_front` at 128 spp, seeds 0–3, non-PGO,
+record the wavelength packet, ray, hit, direct radiance, BSDF value/PDF,
+and roulette throughput. The v4o control was RGB identical to v4 on all
+eight images. Both instrumented variants reproduced their corresponding
+unmodified images. Of 393,216 camera samples, eight differed by more than
+1e-4 in the logged final spectral components. All eight first differed at
+wavelength sampling, not at the secondary refraction direction.
+
+Example: zero-based sample 47034 of `glasspath`, seed 0, hits the diffuse
+floor before entering the glass. Lane 2 at `u=0x1.64da4p-4f` sampled
+418.167450 instead of 418.167419 nm. Both glass directions and PDFs agreed.
+After exiting, max roulette throughput was 0.999999881 instead of 1, so only
+C++ consumed a roulette draw. This shifts subsequent BSDF samples even if
+roulette survives. Do not change the threshold or clamp throughput.
+
+Isolating only the float atanh reduction used in the inverse distribution
+reproduced the fix. At `u=i/2^24` including both endpoints, the C port's
+binary32 log1p reduction gave 0 vs 176,354 differing wavelengths for the
+old wide-log kernel against the host CPU `atanhf` reference (16,777,217
+inputs). Keep this local to float visible sampling, not generic libm.
+`Sampling.VisibleWavelengthRouletteBoundary` failed both assertions before
+the change. Non-PGO four-seed MAE fell from 1.05027e-5 to 5.95982e-9 and
+1.50432e-5 to 4.52726e-9. Both precision builds passed the two scenes,
+Zero-CRT, and unit tests (540 float, 498 double, plus 16 zstd per mode).

@@ -227,10 +227,49 @@ PBRT_CPU_GPU inline Float VisibleWavelengthsPDF(Float lambda) {
     return 0.0039398042f / Sqr(std::cosh(0.0072f * (lambda - 538)));
 }
 
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
+// The CPU inverse samples an atanhf with a binary32 log1p reduction.
+// Rounding a wide log instead can change the wavelength and, via the
+// sampled reflectance, whether roulette consumes a draw. As in the C
+// renderer, keep this fdlibm reduction local (see LICENSES/fdlibm.txt).
+inline float VisibleAtanh(float x) {
+    float a = std::abs(x);
+    if (!(a < 1.f))
+        return std::atanh(x);
+    float twice = 2.f * a;
+    float arg = a < 0.5f ? twice + twice * a / (1.f - a) : twice / (1.f - a);
+
+    // Reduce 1 + arg to 2^k (1 + f) around sqrt(2), retaining the lost part.
+    float k = 0, err = 0, f = arg;
+    if (arg >= 0.414213568f) {
+        float u = 1.f + arg;
+        err = (u >= 2.f ? 1.f - (u - arg) : arg - (u - 1.f)) / u;
+        uint32_t bits = FloatToBits(u), fraction = bits & 0x7fffffu;
+        int exponent = fraction >= 0x3504f7u ? 126 : 127;
+        k = float(int(bits >> 23) - exponent);
+        f = BitsToFloat(fraction | (uint32_t(exponent) << 23)) - 1.f;
+    }
+    float s = f / (2.f + f), q = s * s, h = 0.5f * f * f;
+    float p = 0.15313838422f + q * 0.1479819864f;
+    p = 0.1818357259f + q * p;
+    p = 0.22222198546f + q * p;
+    p = 0.2857142985f + q * p;
+    p = 0.400000006f + q * p;
+    p = 0.66666668653f + q * p;
+    float tail = s * (h + q * p) + (k * 9.0580006145e-6f + err);
+    return std::copysign(0.5f * (k * 0.69313812256f - ((h - tail) - f)), x);
+}
+#endif
+
 PBRT_CPU_GPU inline Float SampleVisibleWavelengths(Float u) {
     // Separate both products as in the CPU reference. At u == 1 the
     // FP32 result is exactly 830 nm and has nonzero density.
-    return 538 - 138.888889f * std::atanh(0.85691062f - 1.82750197f * u);
+    Float x = 0.85691062f - 1.82750197f * u;
+#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE)
+    return 538 - 138.888889f * VisibleAtanh(x);
+#else
+    return 538 - 138.888889f * std::atanh(x);
+#endif
 }
 
 PBRT_CPU_GPU inline pstd::array<Float, 3> SampleUniformTriangle(Point2f u) {

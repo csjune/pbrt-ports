@@ -1,3 +1,5 @@
+The visible-wavelength log1p reduction in src/pbrt/util/sampling.h uses
+coefficients and range reduction from fdlibm.
 The half-chord asin in src/pbrt/util/sampling.cpp uses the fdlibm
 half-angle reduction.
 

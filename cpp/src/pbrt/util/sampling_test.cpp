@@ -1542,6 +1542,15 @@ TEST(Sampling, HGExtremes) {
     }
 }
 
+#ifndef PBRT_FLOAT_AS_DOUBLE
+TEST(Sampling, VisibleWavelengthRouletteBoundary) {
+    // The third wavelength on the glass path changes the floor throughput
+    // and whether the post-refraction roulette test consumes a draw.
+    EXPECT_EQ(SampleVisibleWavelengths(0x1.64da4p-4f), 0x1.a22adcp+8f);
+    EXPECT_EQ(SampleVisibleWavelengths(0x1.2p-20f), 0x1.680044p+8f);
+}
+#endif
+
 TEST(Sampling, SampleVisibleWavelengthsUpperBound) {
     // PowerLightSampler samples u + 2/4 == 1. The CPU inverse retains
     // the f-suffixed constants even in double mode; don't clamp either end.

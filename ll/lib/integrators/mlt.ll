@@ -580,11 +580,13 @@ have_lambda:
   %upy = extractvalue %struct.Vec2f %u_pix, 1
   %uxc = fsub float 1.0, %upx
   %uyc = fsub float 1.0, %upy
-  ; Match the CPU Bounds2::Lerp contraction: round the min term first.
+  ; Bounds2::Lerp delegates to (1 - t) * a + t * b; round both terms.
   %px1 = fmul float %uxc, %x0f
   %py1 = fmul float %uyc, %y0f
-  %px = call float @llvm.fma.f32(float %upx, float %x1f, float %px1)
-  %py = call float @llvm.fma.f32(float %upy, float %y1f, float %py1)
+  %px2 = fmul float %upx, %x1f
+  %px = fadd float %px1, %px2
+  %py2 = fmul float %upy, %y1f
+  %py = fadd float %py1, %py2
   %pr0 = insertvalue %struct.Vec2f poison, float %px, 0
   %pr = insertvalue %struct.Vec2f %pr0, float %py, 1
   store %struct.Vec2f %pr, ptr %out_praster, align 4

@@ -249,3 +249,73 @@ changes, `100 * (sum(new) - sum(old)) / sum(v4)`, was +0.016 percentage
 points (approximate 95% Student t interval, 7 df: −2.541 to +2.573).
 This is consistent with sampling variation, not proof of zero bias. The
 interval assumes independent seed replicates and is not a bound on MAE.
+
+## Required FMA audit and optional-kernel experiments (#255)
+
+Counts are static direct calls, not machine instructions. Of 111 FP32 / 90
+FP64 required sites at `1e7e56e6`, **82 / 59 remain** in this revision.
+`tests/check_packages.py` checks function and SSA result names for both
+required and optional intrinsics; `make FLOAT_AS_DOUBLE=1 test` also checks
+the generated IR. This does not cover contractions inside dependencies.
+
+| Keep fused | FP32 | FP64 | Basis |
+|---|---:|---:|---|
+| Catmull-Rom and measured lookup | 28 | 28 | `SampleCatmullRom2D`, `PiecewiseLinear2D` |
+| Equal-area inverse, FastExp and RGB sigmoid | 16 | 16 | `EvaluatePolynomial` |
+| Triangle edges, bilinear determinant/edges, normal dot | 8 | 8 | compensated products, `Determinant`, `Dot(Normal3,Vector3)` |
+| Sum/difference helpers in generated code | 0 | 4 | compensated `util/math.h` operations |
+| MLT inverse erf | 18 | 0 | `ErfInv` FP32; generated double delegates to the library |
+| NanoVDB inverse map | 6 | 0 | upstream `fmaf` in the single-precision map |
+| MBVH8 quantizer | 3 | 3 | independent conservative checks for **both** decode orders |
+| `visible_cosh` | 3 | 0 | internal argument-reduction approximation, not a v4 FMA |
+
+The removed 29 / 31 were ordinary arithmetic: Fresnel moments (21 / 23),
+`ctx.p() + wi * (2 * sceneRadius)` (3), MLT `Bounds2::Lerp` (2), NanoVDB
+`Bounds3::Lerp` (1), and the legacy traversal normalization (2). Reuse
+separately rounded normalization and density interpolation, not a generic
+library policy change. Preserve the mixed `3.904945` literal in the first
+moment. Direct CPU v4 archive vs extracted LL, `eta = i / 256`, i=1..1024:
+**4,096/4,096** matching moment results across the two precisions. The old
+FP32 endpoint and moment tests failed with the new oracle. Re-extracting
+`NormalizedFresnelBxDF` and `BeamDiffusionMS` also corrected two stale FP32
+expectations without increasing any tolerance.
+
+### Forced contraction versus split products
+
+Force just the 30 optional sites in #252 to `llvm.fma` or separate products
+and sums in private builds. Both variants passed 219/219 and 238/238 O3
+x86-64-v3 tests and 51/51 image checks per precision (49 controls × two
+seeds plus two repeats). This does **not** establish equal intermediates:
+
+- MBVH8: extract the real `quantize_axis` and decode 100,000 random groups
+  of eight intervals per precision. Fused vs split changed 251,701 / 249,604
+  endpoints but neither excluded an original endpoint. Not a proof for all rays.
+- Burley: 32,768 inputs per routine; max absolute changes in scale, evaluation,
+  sampled radius were 4.77e-7, 9.32e-10, 1.91e-6 (FP32) and 8.89e-16,
+  1.74e-18, 1.78e-15 (FP64). All finite and nonnegative.
+- Hair coefficients 0.5, 2 and 0/1/2, and patch coefficient 4, scale by
+  exact powers of two or zero in the normal finite range. This observation
+  excludes overflow and subnormal rounding and does not test the entire kernel.
+- Measured materials: no classification changes on 32,768 uniform 11-knot
+  grids per mode. Moving knot 7 by the tolerance (0.001) produced 3,037 /
+  2,618 classification changes on those synthetic boundary cases. See #256.
+
+### Non-PGO controls against CPU v4
+
+Default and O3 units passed (219/219 and 238/238), as did imgtool (9),
+literal tests (6), traversal keys, Zero-CRT, repeat controls, and package
+checks (7 × 5). For the 98 paired inputs per precision used above, FP64 RGB
+was unchanged. FP32 mean per-frame MAE rose from 1.596e-6 to 3.222e-4.
+`mlt` seed 1 dominates: 2.90e-7 → 0.03155; changing **only** the raster
+interpolation reproduces this magnitude. Do not tune v4 arithmetic to hide
+a divergent Markov chain. Across 32 seeds the median `mlt` MAE changed
+5.22e-7 → 5.45e-7, with 0 → 1 samples above 0.001. `mltreg` had one such
+sample in each build. The precise later divergence is not resolved (#218).
+For the eight C# controls per precision, mean MAE was 3.510e-7 → 3.510e-7
+and 5.873e-8 → 5.873e-8. No performance inference.
+
+Same reduced assets as #252: pooled MAE for `pavilion-night` was
+0.0034126 → 0.0034428 (FP32), 0.0054280 → 0.0054327 (FP64); for
+`bunny-cloud` 0.014996 → 0.013756 and 0.018214 → 0.019284. All ten
+individual forced-fusion vs forced-split PFM RGB comparisons were byte
+identical. These are different comparisons, not a claim of v4 bit parity.

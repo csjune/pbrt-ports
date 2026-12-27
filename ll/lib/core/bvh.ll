@@ -249,7 +249,7 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
-declare %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
@@ -7969,11 +7969,11 @@ xform_hit:
   %p_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m_p, %struct.Vec3f %p_obj)
   %pe_w = call %struct.Vec3f @inst_xform_point_error(ptr %m_p, %struct.Vec3f %p_obj, %struct.Vec3f %pe_obj)
   %neg_rd = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo_w = call %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %neg_rd)
+  %wo_w = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %neg_rd)
   %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %n_obj)
-  %nw1 = call %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %nw0)
+  %nw1 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nw0)
   %nsw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %ns_obj)
-  %nsw1 = call %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %nsw0)
+  %nsw1 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nsw0)
 
   %sw_p = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 2
   %sw = load i32, ptr %sw_p, align 4

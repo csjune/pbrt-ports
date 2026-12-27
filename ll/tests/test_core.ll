@@ -1086,7 +1086,7 @@ entry:
   %v = extractelement <4 x float> %f, i32 0
   %sv = extractelement <4 x float> %sf, i32 0
   %equal = fcmp oeq float %v, %sv
-  %delta = fsub float %v, f0x44450FDE
+  %delta = fsub float %v, f0x4434D3A6
   %err = call float @llvm.fabs.f32(float %delta)
   %close = fcmp olt float %err, 0.0009765625
   call void @c_check(i1 %equal)

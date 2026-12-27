@@ -106,7 +106,7 @@ declare %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
-declare %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f) memory(none)
+declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr readonly captures(none), %struct.Vec3f) memory(read)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr readonly captures(none), %struct.Vec3f) memory(read)
@@ -829,7 +829,7 @@ store_si:
   %g6 = call float @pbrt_gamma(i32 6)
   %pe = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %sum2, float %g6)
   %wo0 = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo = call %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %wo0)
+  %wo = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %wo0)
 
   %s0 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 0
   %s1 = getelementptr %struct.SurfaceInteraction, ptr %out_si, i64 0, i32 1

@@ -117,30 +117,6 @@ define dso_local %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %a) nounwind m
   ret %struct.Vec3f %r
 }
 
-; Legacy reduction for traversal sites that still require y*y-first order.
-define dso_local %struct.Vec3f @pbrt_vec3_normalize_y_first(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
-entry:
-  %x = extractvalue %struct.Vec3f %v, 0
-  %y = extractvalue %struct.Vec3f %v, 1
-  %z = extractvalue %struct.Vec3f %v, 2
-  %yy = fmul float %y, %y
-  %xy = call float @llvm.fma.f32(float %x, float %x, float %yy)
-  %l2 = call float @llvm.fma.f32(float %z, float %z, float %xy)
-  %l = call float @llvm.sqrt.f32(float %l2)
-  %positive = fcmp ogt float %l, 0.0
-  %finite = fcmp olt float %l, f0x7F800000
-  %ok = and i1 %positive, %finite
-  br i1 %ok, label %normal, label %degenerate
-normal:
-  %nx = fdiv float %x, %l
-  %ny = fdiv float %y, %l
-  %nz = fdiv float %z, %l
-  %r = call %struct.Vec3f @pbrt_vec3_make(float %nx, float %ny, float %nz)
-  ret %struct.Vec3f %r
-degenerate:
-  ret %struct.Vec3f zeroinitializer
-}
-
 define dso_local %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %v, %struct.Vec3f %ref) nounwind memory(none) alwaysinline {
   %r = call %struct.Vec3f @lml_vec3_face_forward(%struct.Vec3f %v, %struct.Vec3f %ref)
   ret %struct.Vec3f %r
@@ -181,7 +157,7 @@ entry:
   ret float %r
 }
 
-; Stable visible-normal sampling requires separate rounding even on FMA targets.
+; v4 LengthSquared rounds x*x + y*y + z*z separately in traversal and shading.
 define dso_local %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
   %x = extractvalue %struct.Vec3f %v, 0

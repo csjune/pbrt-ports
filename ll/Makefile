@@ -49,6 +49,7 @@ $(BUILD)/pbrt$(EXE_EXT): $(FP64_PROJ)/.stamp
 
 test: $(FP64_PROJ)/.stamp
 	python3 tests/test_literals.py
+	python3 tests/check_packages.py --fp64-ir $(FP64_PROJ)
 	python3 tests/check_fp64_keys.py $(FP64_PROJ)/lib/core/bvh.ll
 	cd $(FP64_PROJ) && PATH="$(LLVM_BIN):$$PATH" $(LML) test $(CPU_FLAG)
 else

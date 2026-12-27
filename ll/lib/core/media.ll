@@ -823,15 +823,6 @@ ret_max:
   ret i32 2147483647
 }
 
-; Match v4 Bounds3f::Lerp(t, a, b) = FMA(1 - t, a, t * b).
-define internal float @nvdb_bounds_lerp(float %t, float %a, float %b) nounwind memory(none) alwaysinline {
-entry:
-  %omt = fsub float 1.0, %t
-  %tb = fmul float %t, %b
-  %r = call float @llvm.fma.f32(float %omt, float %a, float %tb)
-  ret float %r
-}
-
 ; Match NanoVDB Map::applyInverseMapF(Vec3R): double subtraction & z-product
 ; narrowed to float for fmaf(), returned as {double, double, double}.
 define internal { double, double, double } @nvdb_world_to_index_vec3r(ptr %nv_d, float %px, float %py, float %pz) nounwind memory(argmem: read) alwaysinline {
@@ -948,8 +939,8 @@ my_init:
   %nmzf1 = sitofp i32 %nmzp1 to float
   %nz0u = fdiv float %nmzf0, 64.0
   %nz1u = fdiv float %nmzf1, 64.0
-  %cw_z0 = call float @nvdb_bounds_lerp(float %nz0u, float %wz0, float %wz1)
-  %cw_z1 = call float @nvdb_bounds_lerp(float %nz1u, float %wz0, float %wz1)
+  %cw_z0 = call float @lerp1(float %nz0u, float %wz0, float %wz1)
+  %cw_z1 = call float @lerp1(float %nz1u, float %wz0, float %wz1)
   %mz_sh = shl i32 %nmz, 12
   br label %my_loop
 
@@ -964,8 +955,8 @@ mx_init:
   %nmyf1 = sitofp i32 %nmyp1 to float
   %ny0u = fdiv float %nmyf0, 64.0
   %ny1u = fdiv float %nmyf1, 64.0
-  %cw_y0 = call float @nvdb_bounds_lerp(float %ny0u, float %wy0, float %wy1)
-  %cw_y1 = call float @nvdb_bounds_lerp(float %ny1u, float %wy0, float %wy1)
+  %cw_y0 = call float @lerp1(float %ny0u, float %wy0, float %wy1)
+  %cw_y1 = call float @lerp1(float %ny1u, float %wy0, float %wy1)
   %my_sh = shl i32 %nmy, 6
   %mzy_base = or i32 %mz_sh, %my_sh
   br label %mx_loop
@@ -981,8 +972,8 @@ scan_init:
   %nmxf1 = sitofp i32 %nmxp1 to float
   %nx0u = fdiv float %nmxf0, 64.0
   %nx1u = fdiv float %nmxf1, 64.0
-  %cw_x0 = call float @nvdb_bounds_lerp(float %nx0u, float %wx0, float %wx1)
-  %cw_x1 = call float @nvdb_bounds_lerp(float %nx1u, float %wx0, float %wx1)
+  %cw_x0 = call float @lerp1(float %nx0u, float %wx0, float %wx1)
+  %cw_x1 = call float @lerp1(float %nx1u, float %wx0, float %wx1)
   %wb_x0 = call float @llvm.minnum.f32(float %cw_x0, float %cw_x1)
   %wb_x1 = call float @llvm.maxnum.f32(float %cw_x0, float %cw_x1)
   %wb_y0 = call float @llvm.minnum.f32(float %cw_y0, float %cw_y1)

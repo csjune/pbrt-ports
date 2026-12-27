@@ -2166,7 +2166,7 @@ entry:
   ret float %pdf
 }
 
-; Match CPU v4 infinite/distant light endpoint FMA(wi, 2 * sceneRadius, ref).
+; CPU v4: ctx.p() + wi * (2 * sceneRadius), with a rounded displacement.
 define internal %struct.Vec3f @infinite_light_point(%struct.Vec3f %ref, %struct.Vec3f %wi, float %radius) nounwind memory(none) alwaysinline {
 entry:
   %dist = fmul float 2.0, %radius
@@ -2176,9 +2176,12 @@ entry:
   %wx = extractvalue %struct.Vec3f %wi, 0
   %wy = extractvalue %struct.Vec3f %wi, 1
   %wz = extractvalue %struct.Vec3f %wi, 2
-  %px = call float @llvm.fma.f32(float %wx, float %dist, float %rx)
-  %py = call float @llvm.fma.f32(float %wy, float %dist, float %ry)
-  %pz = call float @llvm.fma.f32(float %wz, float %dist, float %rz)
+  %dx = fmul float %wx, %dist
+  %px = fadd float %rx, %dx
+  %dy = fmul float %wy, %dist
+  %py = fadd float %ry, %dy
+  %dz = fmul float %wz, %dist
+  %pz = fadd float %rz, %dz
   %r = call %struct.Vec3f @pbrt_vec3_make(float %px, float %py, float %pz)
   ret %struct.Vec3f %r
 }

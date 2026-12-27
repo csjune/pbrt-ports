@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise dependency resolution, shared IR layouts and source contracts."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -19,11 +20,16 @@ SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i3
 # Optional contraction is allowed only in independently reviewed kernels.
 # Test at IR level too: a backend without hardware FMA can mask the bug.
 OPTIONAL = {
-    'bxdf.ll': {'hair_mp4', 'hair_np4'},
-    'bssrdf.ll': {'pbrt_burley_s', 'pbrt_burley_eval_sr', 'pbrt_burley_sample_sr',
-                  'pl2d_check_uniform'},
-    'bvh.ll': {'mbvh8_slab_test', 'mbvh8_slab_test_aa_cold'},
-    'shapes.ll': {'pbrt_shape_emitter_measure'},
+    'bxdf.ll': {'hair_mp4': {'asym'}, 'hair_np4': {'step', 'phip4'}},
+    'bssrdf.ll': {'pbrt_burley_s': {'s'}, 'pbrt_burley_eval_sr': {'es'},
+                  'pbrt_burley_sample_sr': {'r_hi', 's13'}, 'pl2d_check_uniform': {'exp'}},
+    'bvh.ll': {
+        'mbvh8_slab_test': {f'b{axis}_{side}' for axis in 'xyz' for side in 'ab'},
+        'mbvh8_slab_test_aa_cold': {name for axis in 'xyz' for name in
+                                   (f'm_b{axis}', f'b{axis}_mn0', f'b{axis}_mx0',
+                                    f'bn{axis}', f'bf{axis}')},
+    },
+    'shapes.ll': {'pbrt_shape_emitter_measure': {'j2'}},
 }
 
 # Do not turn a v4 FMA into an optional one (or two operations).
@@ -40,18 +46,38 @@ REQUIRED = {
     },
     'bvh.ll': {'quantize_axis': {'s_top_f', 'q0_fma', 'q1_fma'},
                'tri8_edge': {'diff', 'err'}},
+    'shapes_ext.ll': {'blp_det': {'det'}, 'blp_dop4': {'p1', 'err'}},
+    'linalg_shims.ll': {'pbrt_dot_normal': {'err', 'sum', 'd'}},
 }
 
 
-def check_contraction(root):
+def required_sites(fp64):
+    sites = REQUIRED.copy()
+    suffix = '_f32' if fp64 else ''  # FastExp stays in binary32
+    sites['spectrum.ll'] = {
+        'pbrt_rgb_poly4_eval': {'t0', 'x'}, 'pbrt_rgb_sigmoid_poly_sample4': {'t0', 'x'},
+        'pbrt_fast_exp' + suffix: {'q2', 'q1', 'p'}, 'pbrt_fast_exp4' + suffix: {'q2', 'q1', 'p'},
+    }
+    if fp64:
+        sites['float_bits.ll'] = {f'pbrt_{op}_of_products': {'value', 'error'}
+                                  for op in ('sum', 'diff')}
+    else:
+        sites['spectrum.ll']['visible_cosh'] = {'a', 'b', 'fit'}
+        sites['media.ll'] = {'nvdb_world_to_index_vec3r': {'rx0', 'rx', 'ry0', 'ry', 'rz0', 'rz'}}
+        sites['mlt.ll'] = {'mlt_erf_inv': {'r'} | {f'tail{i}' for i in range(8)} |
+                                          {f'middle{i}' for i in range(9)}}
+    return sites
+
+
+def check_contraction(root, *, fp64=False):
     errors = []
     files = [path for folder in ('lib', 'src') for path in (root / folder).rglob('*.ll')]
-    for name in REQUIRED.keys() - {path.name for path in files}:
+    sites = required_sites(fp64)
+    for name in sites.keys() - {path.name for path in files}:
         errors.append(f'missing required module {name}')
     for path in sorted(files):
         name = path.name
-        allowed = OPTIONAL.get(name, set())
-        required = REQUIRED.get(name, {})
+        required = sites.get(name, {})
         missing = {(fn, var) for fn, results in required.items() for var in results}
         fn = None
         for number, line in enumerate(path.read_text().splitlines(), 1):
@@ -60,10 +86,13 @@ def check_contraction(root):
                 fn = code.split('@', 1)[1].split('(', 1)[0]
             if 'call ' not in code:
                 continue
-            if '@llvm.fmuladd.' in code and fn not in allowed:
-                errors.append(f'{name}:{number}: optional contraction in {fn}')
+            result = code.split('=', 1)[0].strip().lstrip('%')
+            if '@llvm.fmuladd.' in code and result not in OPTIONAL.get(name, {}).get(fn, ()):
+                errors.append(f'{name}:{number}: optional contraction in {fn} %{result}')
             if '@llvm.fma.' in code:
-                missing.discard((fn, code.split('=', 1)[0].strip().lstrip('%')))
+                if (fn, result) not in missing:
+                    errors.append(f'{name}:{number}: unreviewed FMA in {fn} %{result}')
+                missing.discard((fn, result))
         errors.extend(f'{name}: missing required FMA {fn} %{var}' for fn, var in sorted(missing))
     if errors:
         raise AssertionError('\n'.join(errors))
@@ -125,6 +154,13 @@ def check(project, pins, tmp):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--fp64-ir', type=Path, help='only check generated FP64 contraction sites')
+    args = parser.parse_args()
+    if args.fp64_ir:
+        check_contraction(args.fp64_ir, fp64=True)
+        print('PASS: generated FP64 contraction sites')
+        raise SystemExit(0)
     check_renderer_fp()
     pins = {}
     with tempfile.TemporaryDirectory() as tmp:

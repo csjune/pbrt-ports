@@ -1490,14 +1490,22 @@ entry:
   %xyz = and i1 %xy, %z
   %ms = call float @pbrt_beam_diffusion_ms(float 0.75, float 0.25, float 0.0, float 1.5, float 0.5)
   %ss = call float @pbrt_beam_diffusion_ss(float 0.75, float 0.25, float 0.0, float 1.5, float 0.5)
-  %m = call i1 @approx_f(float %ms, float f0x3C594EE1, float f0x34A10FB0)
+  %m = call i1 @approx_f(float %ms, float f0x3C595089, float f0x34A10FB0)
   %s = call i1 @approx_f(float %ss, float f0x3BC1F1D6, float f0x33D6BF95)
   %both = and i1 %m, %s
   %fm1 = call float @pbrt_fresnel_moment1(float f0x3F4CCCCD)
   %fm2 = call float @pbrt_fresnel_moment2(float 1.5)
-  %fm1_ok = fcmp oeq float %fm1, f0x3CD8B709
-  %fm2_ok = fcmp oeq float %fm2, f0x3E1DE4B5
-  %moments = and i1 %fm1_ok, %fm2_ok
+  ; CPU v4 scattering.cpp, both eta branches; the first input is 0.8f
+  ; promoted even in double builds. Contraction changes these values.
+  %fm1_hi = call float @pbrt_fresnel_moment1(float 1.5)
+  %fm2_lo = call float @pbrt_fresnel_moment2(float f0x3F4CCCCD)
+  %fm1_ok = fcmp oeq float %fm1, f0x3CD8B749
+  %fm2_ok = fcmp oeq float %fm2, f0x3E1DE240
+  %fm1_hi_ok = fcmp oeq float %fm1_hi, f0x3E98BA62
+  %fm2_lo_ok = fcmp oeq float %fm2_lo, f0x3C1CA33E
+  %fm_lo = and i1 %fm1_ok, %fm2_lo_ok
+  %fm_hi = and i1 %fm1_hi_ok, %fm2_ok
+  %moments = and i1 %fm_lo, %fm_hi
   %beam = and i1 %moments, %both
   %all = and i1 %xyz, %beam
   %ok = zext i1 %all to i32

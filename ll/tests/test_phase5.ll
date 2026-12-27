@@ -1135,7 +1135,7 @@ done:
 }
 
 ; ============================================================================
-; Regression 8: EqualArea FMA, mat4_apply_vec y-first FMA, ImageInfiniteLight
+; Regression 8: EqualArea, mat4_apply_vec, ImageInfiniteLight
 ;               / 3.0 & unnormalized wi, NanoVDB Z-Y-X & majorantGrid bounds
 ; ============================================================================
 
@@ -1246,7 +1246,11 @@ entry:
   %ls16_ok = extractvalue %struct.LightLiSample %ls16, 5
   %ok_l16v = icmp ne i32 %ls16_ok, 0
   %ok_l16w = fcmp oeq float %ls16_wiz, f0x3E700000
-  %ok_l16p = fcmp oeq float %ls16_plx, f0xC4F1A10D
+  ; v4 adds the reference only after rounding wi * (2 * sceneRadius).
+  %ls16_wix = extractvalue %struct.Vec3f %ls16_wi, 0
+  %ls16_dx = fmul float %ls16_wix, 2001.0
+  %ls16_x = fadd float %ls16_dx, f0x39400000
+  %ok_l16p = fcmp oeq float %ls16_plx, %ls16_x
   call void @p5_chk(i1 %ok_l16v)
   call void @p5_chk(i1 %ok_l16w)
   call void @p5_chk(i1 %ok_l16p)

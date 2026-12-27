@@ -111,7 +111,6 @@ declare float @llvm.maxnum.f32(float, float)
 declare <4 x float> @llvm.maxnum.v4f32(<4 x float>, <4 x float>)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.fma.f32(float, float, float)
-declare double @llvm.fma.f64(double, double, double)
 declare float @llvm.fmuladd.f32(float, float, float)
 declare float @lml_expf(float) nounwind memory(none)
 declare float @lml_logf(float) nounwind memory(none)
@@ -487,12 +486,15 @@ entry:
   %lt1 = fcmp olt float %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call float @llvm.fma.f32(float f0xBFDEACDA, float %eta, float f0x3EEB588E)
-  %lo2 = call float @llvm.fma.f32(float f0x40581B86, float %e2, float %lo1)
+  %lo1.mul = fmul float f0xBFDEACDA, %eta
+  %lo1 = fadd float f0x3EEB588E, %lo1.mul
+  %lo2.mul = fmul float f0x40581B86, %e2
+  %lo2 = fadd float %lo1, %lo2.mul
   ; The unsuffixed 3.904945 promotes the sum, not the eta^4, eta^5 products.
   %pre = fpext float %lo2 to double
   %cube = fpext float %e3 to double
-  %third = call double @llvm.fma.f64(double f0xC00F3D53CDDD6E05, double %cube, double %pre)
+  %third.mul = fmul double f0xC00F3D53CDDD6E05, %cube
+  %third = fadd double %pre, %third.mul
   %a = fmul float f0x401F898B, %e4
   %b = fmul float f0x3F2F357E, %e5
   %aw = fpext float %a to double
@@ -502,11 +504,16 @@ lo:
   %result = fptrunc double %fifth to float
   ret float %result
 hi:
-  %hi1 = call float @llvm.fma.f32(float f0x4131D14E, float %eta, float f0xC093BD51)
-  %hi2 = call float @llvm.fma.f32(float f0xC1276F00, float %e2, float %hi1)
-  %hi3 = call float @llvm.fma.f32(float f0x40A3AA65, float %e3, float %hi2)
-  %hi4 = call float @llvm.fma.f32(float f0xBFA2D03E, float %e4, float %hi3)
-  %hi5 = call float @llvm.fma.f32(float f0x3E0284E0, float %e5, float %hi4)
+  %hi1.mul = fmul float f0x4131D14E, %eta
+  %hi1 = fadd float f0xC093BD51, %hi1.mul
+  %hi2.mul = fmul float f0xC1276F00, %e2
+  %hi2 = fadd float %hi1, %hi2.mul
+  %hi3.mul = fmul float f0x40A3AA65, %e3
+  %hi3 = fadd float %hi2, %hi3.mul
+  %hi4.mul = fmul float f0xBFA2D03E, %e4
+  %hi4 = fadd float %hi3, %hi4.mul
+  %hi5.mul = fmul float f0x3E0284E0, %e5
+  %hi5 = fadd float %hi4, %hi5.mul
   ret float %hi5
 }
 
@@ -519,24 +526,37 @@ entry:
   %lt1 = fcmp olt float %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call float @llvm.fma.f32(float f0xBF5F9DB2, float %eta, float f0x3E8D6239)
-  %lo2 = call float @llvm.fma.f32(float f0x3F8F7564, float %e2, float %lo1)
-  %lo3 = call float @llvm.fma.f32(float f0xBF26A4A9, float %e3, float %lo2)
-  %lo4 = call float @llvm.fma.f32(float f0x3DA1719F, float %e4, float %lo3)
-  %lo5 = call float @llvm.fma.f32(float f0x3D4710CB, float %e5, float %lo4)
+  %lo1.mul = fmul float f0xBF5F9DB2, %eta
+  %lo1 = fadd float f0x3E8D6239, %lo1.mul
+  %lo2.mul = fmul float f0x3F8F7564, %e2
+  %lo2 = fadd float %lo1, %lo2.mul
+  %lo3.mul = fmul float f0xBF26A4A9, %e3
+  %lo3 = fadd float %lo2, %lo3.mul
+  %lo4.mul = fmul float f0x3DA1719F, %e4
+  %lo4 = fadd float %lo3, %lo4.mul
+  %lo5.mul = fmul float f0x3D4710CB, %e5
+  %lo5 = fadd float %lo4, %lo5.mul
   ret float %lo5
 hi:
   %r = fdiv float 1.0, %eta
   %r2 = fmul float %r, %r
   %r3 = fmul float %r2, %r
-  %hi1 = call float @llvm.fma.f32(float f0x42353C1C, float %r3, float f0xC408C21D)
-  %hi2 = call float @llvm.fma.f32(float f0xC35AB99A, float %r2, float %hi1)
-  %hi3 = call float @llvm.fma.f32(float f0x43E56BE7, float %r, float %hi2)
-  %hi4 = call float @llvm.fma.f32(float f0x43CA474C, float %eta, float %hi3)
-  %hi5 = call float @llvm.fma.f32(float f0xC33D84DD, float %e2, float %hi4)
-  %hi6 = call float @llvm.fma.f32(float f0x425BBB16, float %e3, float %hi5)
-  %hi7 = call float @llvm.fma.f32(float f0xC11018B3, float %e4, float %hi6)
-  %hi8 = call float @llvm.fma.f32(float f0x3F23B107, float %e5, float %hi7)
+  %hi1.mul = fmul float f0x42353C1C, %r3
+  %hi1 = fadd float f0xC408C21D, %hi1.mul
+  %hi2.mul = fmul float f0xC35AB99A, %r2
+  %hi2 = fadd float %hi1, %hi2.mul
+  %hi3.mul = fmul float f0x43E56BE7, %r
+  %hi3 = fadd float %hi2, %hi3.mul
+  %hi4.mul = fmul float f0x43CA474C, %eta
+  %hi4 = fadd float %hi3, %hi4.mul
+  %hi5.mul = fmul float f0xC33D84DD, %e2
+  %hi5 = fadd float %hi4, %hi5.mul
+  %hi6.mul = fmul float f0x425BBB16, %e3
+  %hi6 = fadd float %hi5, %hi6.mul
+  %hi7.mul = fmul float f0xC11018B3, %e4
+  %hi7 = fadd float %hi6, %hi7.mul
+  %hi8.mul = fmul float f0x3F23B107, %e5
+  %hi8 = fadd float %hi7, %hi8.mul
   ret float %hi8
 }
 

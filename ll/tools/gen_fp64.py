@@ -1072,7 +1072,7 @@ define internal i1 @__c_near(double %a, double %b, double %tol) nounwind memory(
     s = must_replace(s, "  %shearMatch = fcmp oeq double %shearX, f0xBFE3B13B00000000", "  %shearMatch = call i1 @__c_near(double %shearX, double f0xBFE3B13B00000000, double 1.0e-6)", "test_core.ll shearMatch")
     s = must_replace(s, "  %equal = fcmp oeq double %v, %sv", "  %equal = call i1 @__c_near(double %v, double %sv, double 1.0e-6)", "test_core.ll bssrdf_sw_normalization equal")
     # ISS-79: FP64 FresnelMoment1(1/eta) uses full double coefficients across all 7 ports
-    s = must_replace(s, "  %delta = fsub double %v, f0x4088A1FBC0000000", "  %delta = fsub double %v, 595.2191402388063", "test_core.ll bssrdf_sw_normalization delta")
+    s = must_replace(s, "  %delta = fsub double %v, f0x40869A74C0000000", "  %delta = fsub double %v, 595.2191402388063", "test_core.ll bssrdf_sw_normalization delta")
     s = must_replace(s, "  %close = fcmp olt double %err, 0.0009765625", "  %close = fcmp olt double %err, 1.0e-3", "test_core.ll bssrdf_sw_normalization close")
     s = must_replace(
         s,
@@ -1592,7 +1592,6 @@ check_red:
         ("%rvz", "f0x3FECF6BBA0000000", "%ok_rvz", "1.0e-5"),
         ("%ls2_pdf", "f0x3FC1B6F260000000", "%ok_l2p", "1.0e-5"),
         ("%ls16_wiz", "f0x3FCE000000000000", "%ok_l16w", "1.0e-5"),
-        ("%ls16_plx", "f0xC09E3421A0000000", "%ok_l16p", "1.0e-2"),
         ("%s_zyx", "f0x3FE1599980000000", "%ok_zyx", "1.0e-5"),
     ]:
         s = must_replace(
@@ -1799,7 +1798,7 @@ def patch_test_parity_fixes_ll(text: str) -> str:
     )
     s = must_replace(
         s,
-        "  %m = call i1 @approx_f(double %ms, double f0x3F8B29DC20000000, double f0x3E9421F600000000)",
+        "  %m = call i1 @approx_f(double %ms, double f0x3F8B2A1120000000, double f0x3E9421F600000000)",
         "  %m = call i1 @approx_f(double %ms, double 0.013263005438435211, double 1.0e-11)",
         "test_parity_fixes.ll v4_planck_and_diffusion ms",
     )
@@ -1809,14 +1808,15 @@ def patch_test_parity_fixes_ll(text: str) -> str:
         "  %s = call i1 @approx_f(double %ss, double f0x3F783E3AC0000000, double 1.0e-6)",
         "test_parity_fixes.ll v4_planck_and_diffusion ss",
     )
-    s = must_replace(
-        s,
-        """  %fm1_ok = fcmp oeq double %fm1, f0x3F9B16E120000000
-  %fm2_ok = fcmp oeq double %fm2, f0x3FC3BC96A0000000""",
-        """  %fm1_ok = call i1 @approx_f(double %fm1, double 0.026454481639131916, double 1.0e-12)
-  %fm2_ok = call i1 @approx_f(double %fm2, double 0.15420347222221498, double 1.0e-11)""",
-        "test_parity_fixes.ll v4_planck_and_diffusion moments",
-    )
+    # Exact CPU v4 Fresnel moments, with the same dyadic test inputs.
+    for name, promoted, expected in [
+        ("fm1", "3F9B16E920000000", "3F9B16E235E40C50"),
+        ("fm2", "3FC3BC4800000000", "3FC3BCF07B0FE120"),
+        ("fm1_hi", "3FD3174C40000000", "3FD3174BC6A7EF7E"),
+        ("fm2_lo", "3F839467C0000000", "3F8394693423BC0E"),
+    ]:
+        s = must_replace(s, f"%{name}, f0x{promoted}", f"%{name}, f0x{expected}",
+                         f"test_parity_fixes.ll Fresnel moment {name}")
     s = must_replace(
         s,
         """  %a = fcmp oeq double %sample, f0x3FED89D8C0000000
@@ -3489,124 +3489,22 @@ done:
         "declare double @pbrt_rng_uniform_f32(ptr)",
         "bssrdf.ll decl pbrt_rng_uniform_f32",
     )
-    s = must_replace(
-        s,
-        """define dso_local double @pbrt_fresnel_moment1(double %eta) nounwind memory(none) {
-entry:
-  %e2 = fmul double %eta, %eta
-  %e3 = fmul double %e2, %eta
-  %e4 = fmul double %e3, %eta
-  %e5 = fmul double %e4, %eta
-  %lt1 = fcmp olt double %eta, 1.0
-  br i1 %lt1, label %lo, label %hi
-lo:
-  %lo1 = call double @llvm.fma.f64(double f0xBFFBD59B40000000, double %eta, double f0x3FDD6B11C0000000)
-  %lo2 = call double @llvm.fma.f64(double f0x400B0370C0000000, double %e2, double %lo1)
-  ; The unsuffixed 3.904945 promotes the sum, not the eta^4, eta^5 products.
-  %pre = bitcast double %lo2 to double
-  %cube = bitcast double %e3 to double
-  %third = call double @llvm.fma.f64(double f0xC00F3D53CDDD6E05, double %cube, double %pre)
-  %a = fmul double f0x4003F13160000000, %e4
-  %b = fmul double f0x3FE5E6AFC0000000, %e5
-  %aw = bitcast double %a to double
-  %bw = bitcast double %b to double
-  %fourth = fadd double %third, %aw
-  %fifth = fsub double %fourth, %bw
-  %result = bitcast double %fifth to double
-  ret double %result
-hi:
-  %hi1 = call double @llvm.fma.f64(double f0x40263A29C0000000, double %eta, double f0xC01277AA20000000)
-  %hi2 = call double @llvm.fma.f64(double f0xC024EDE000000000, double %e2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double f0x4014754CA0000000, double %e3, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double f0xBFF45A07C0000000, double %e4, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double f0x3FC0509C00000000, double %e5, double %hi4)
-  ret double %hi5
-}
-
-define dso_local double @pbrt_fresnel_moment2(double %eta) nounwind memory(none) {
-entry:
-  %e2 = fmul double %eta, %eta
-  %e3 = fmul double %e2, %eta
-  %e4 = fmul double %e3, %eta
-  %e5 = fmul double %e4, %eta
-  %lt1 = fcmp olt double %eta, 1.0
-  br i1 %lt1, label %lo, label %hi
-lo:
-  %lo1 = call double @llvm.fma.f64(double f0xBFEBF3B640000000, double %eta, double f0x3FD1AC4720000000)
-  %lo2 = call double @llvm.fma.f64(double f0x3FF1EEAC80000000, double %e2, double %lo1)
-  %lo3 = call double @llvm.fma.f64(double f0xBFE4D49520000000, double %e3, double %lo2)
-  %lo4 = call double @llvm.fma.f64(double f0x3FB42E33E0000000, double %e4, double %lo3)
-  %lo5 = call double @llvm.fma.f64(double f0x3FA8E21960000000, double %e5, double %lo4)
-  ret double %lo5
-hi:
-  %r = fdiv double 1.0, %eta
-  %r2 = fmul double %r, %r
-  %r3 = fmul double %r2, %r
-  %hi1 = call double @llvm.fma.f64(double f0x4046A78380000000, double %r3, double f0xC0811843A0000000)
-  %hi2 = call double @llvm.fma.f64(double f0xC06B573340000000, double %r2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double f0x407CAD7CE0000000, double %r, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double f0x407948E980000000, double %eta, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double f0xC067B09BA0000000, double %e2, double %hi4)
-  %hi6 = call double @llvm.fma.f64(double f0x404B7762C0000000, double %e3, double %hi5)
-  %hi7 = call double @llvm.fma.f64(double f0xC022031660000000, double %e4, double %hi6)
-  %hi8 = call double @llvm.fma.f64(double f0x3FE47620E0000000, double %e5, double %hi7)
-  ret double %hi8
-}""",
-        """define dso_local double @pbrt_fresnel_moment1(double %eta) nounwind memory(none) {
-entry:
-  %e2 = fmul double %eta, %eta
-  %e3 = fmul double %e2, %eta
-  %e4 = fmul double %e3, %eta
-  %e5 = fmul double %e4, %eta
-  %lt1 = fcmp olt double %eta, 1.0
-  br i1 %lt1, label %lo, label %hi
-lo:
-  %lo1 = call double @llvm.fma.f64(double f0xBFFBD59B3D07C84B, double %eta, double f0x3FDD6B11C6D1E109)
-  %lo2 = call double @llvm.fma.f64(double f0x400B0370CDC8754F, double %e2, double %lo1)
-  %third = call double @llvm.fma.f64(double f0xC00F3D53CDDD6E05, double %e3, double %lo2)
-  %fourth = call double @llvm.fma.f64(double f0x4003F13165D39970, double %e4, double %third)
-  %fifth = call double @llvm.fma.f64(double f0xBFE5E6AFCCE1C582, double %e5, double %fourth)
-  ret double %fifth
-hi:
-  %hi1 = call double @llvm.fma.f64(double f0x40263A29C779A6B5, double %eta, double f0xC01277AA25D8D79D)
-  %hi2 = call double @llvm.fma.f64(double f0xC024EDE00D1B7176, double %e2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double f0x4014754C985F06F7, double %e3, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double f0xBFF45A07B352A844, double %e4, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double f0x3FC0509BF9C62A1B, double %e5, double %hi4)
-  ret double %hi5
-}
-
-define dso_local double @pbrt_fresnel_moment2(double %eta) nounwind memory(none) {
-entry:
-  %e2 = fmul double %eta, %eta
-  %e3 = fmul double %e2, %eta
-  %e4 = fmul double %e3, %eta
-  %e5 = fmul double %e4, %eta
-  %lt1 = fcmp olt double %eta, 1.0
-  br i1 %lt1, label %lo, label %hi
-lo:
-  %lo1 = call double @llvm.fma.f64(double f0xBFEBF3B645A1CAC1, double %eta, double f0x3FD1AC471B478423)
-  %lo2 = call double @llvm.fma.f64(double f0x3FF1EEAC8605681F, double %e2, double %lo1)
-  %lo3 = call double @llvm.fma.f64(double f0xBFE4D495182A9931, double %e3, double %lo2)
-  %lo4 = call double @llvm.fma.f64(double f0x3FB42E33EFF19503, double %e4, double %lo3)
-  %lo5 = call double @llvm.fma.f64(double f0x3FA8E219652BD3C3, double %e5, double %lo4)
-  ret double %lo5
-hi:
-  %r = fdiv double 1.0, %eta
-  %r2 = fmul double %r, %r
-  %r3 = fmul double %r2, %r
-  %hi1 = call double @llvm.fma.f64(double f0x4046A7837B4A233A, double %r3, double f0xC081184395810625)
-  %hi2 = call double @llvm.fma.f64(double f0xC06B573333333333, double %r2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double f0x407CAD7CED916873, double %r, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double f0x407948E978D4FDF4, double %eta, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double f0xC067B09BA5E353F8, double %e2, double %hi4)
-  %hi6 = call double @llvm.fma.f64(double f0x404B7762B6AE7D56, double %e3, double %hi5)
-  %hi7 = call double @llvm.fma.f64(double f0xC02203165D3996FB, double %e4, double %hi6)
-  %hi8 = call double @llvm.fma.f64(double f0x3FE47620EE8D10F5, double %e5, double %hi7)
-  ret double %hi8
-}""",
-        "bssrdf.ll full FP64 FresnelMoment1/2 coefficients (ISS-79)",
-    )
+    # Keep the same separately rounded products as the source IR. CPU v4
+    # uses double literals throughout these two functions in double mode
+    # (ISS-79). The 3.904945 term is already binary64 in both modes.
+    start = s.index("define dso_local double @pbrt_fresnel_moment1(")
+    end = s.index("\n}", s.index("define dso_local double @pbrt_fresnel_moment2("))
+    moments = s[start:end]
+    for coefficient in (
+        0.45966, -1.73965, 3.37668, 2.49277, 0.68441,
+        -4.61686, 11.1136, -10.4646, 5.11455, -1.27198, 0.12746,
+        0.27614, -0.87350, 1.12077, -0.65095, 0.07883, 0.04860,
+        -547.033, 45.3087, -218.725, 458.843, 404.557, -189.519, 54.9327, -9.00603, 0.63942,
+    ):
+        promoted = widen_f32(int.from_bytes(struct.pack(">f", coefficient), "big"))
+        moments = must_replace(moments, promoted, f64_hex(coefficient),
+                               f"Fresnel moment coefficient {coefficient}")
+    s = s[:start] + moments + s[end:]
     s = must_replace(
         s,
         "  %r = call double @lml_rng_uniform_f64(ptr %rng)",

@@ -401,7 +401,7 @@ static void test_bump_and_normal_map(void) {
     EXPECT_NEAR_F32(si.shading.n.y, exp_n.y, PBRT_F(1e-4));
     EXPECT_NEAR_F32(si.shading.n.z, exp_n.z, PBRT_F(1e-4));
 
-    /* Flat bump MUST preserve tilted smooth shading normal! */
+    /* A flat bump keeps both input derivatives, even on a tilted surface. */
     i32 flat_id = pbrt_tex_add_float_constant(&store, PBRT_F(0.5));
     SurfaceInteraction si_smooth = { 0 };
     si_smooth.n = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0));
@@ -409,6 +409,15 @@ static void test_bump_and_normal_map(void) {
     si_smooth.shading.dpdu = vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0));
     si_smooth.shading.dpdv = vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0));
     Vec3f saved_ns = si_smooth.shading.n;
+    pbrt_bump_map(&store, flat_id, &si_smooth);
+    EXPECT_TRUE(si_smooth.shading.dpdu.x == 1 && si_smooth.shading.dpdu.z == 0);
+    EXPECT_TRUE(si_smooth.shading.dpdv.y == 1 && si_smooth.shading.dpdv.z == 0);
+    EXPECT_TRUE(si_smooth.shading.n.z == 1);
+
+    Frame tilted = frame_from_z(saved_ns);
+    si_smooth.shading.n = saved_ns;
+    si_smooth.shading.dpdu = tilted.x;
+    si_smooth.shading.dpdv = tilted.y;
     pbrt_bump_map(&store, flat_id, &si_smooth);
     EXPECT_NEAR_F32(si_smooth.shading.n.x, saved_ns.x, PBRT_F(1e-5));
     EXPECT_NEAR_F32(si_smooth.shading.n.y, saved_ns.y, PBRT_F(1e-5));
@@ -438,6 +447,15 @@ static void test_bump_and_normal_map(void) {
     EXPECT_NEAR_F32(si_nm.shading.n.z, PBRT_F(0.8), PBRT_F(1e-4));
     EXPECT_NEAR_F32(v3_dot(si_nm.shading.n, si_nm.shading.dpdu), PBRT_F(0.0), PBRT_F(1e-5));
     EXPECT_NEAR_F32(v3_dot(si_nm.shading.n, si_nm.shading.dpdv), PBRT_F(0.0), PBRT_F(1e-5));
+
+    // NormalMap takes the given shading tangent, not a pre-projected one.
+    si_nm.shading.n = si_nm.n;
+    si_nm.shading.dpdu = vec3(3, 0, 4);
+    si_nm.shading.dpdv = vec3(0, 2, 0);
+    pbrt_normal_map(&nmm, &si_nm);
+    Vec3f n_ref = v3_norm(v3_cross(si_nm.shading.dpdu, si_nm.shading.dpdv));
+    EXPECT_TRUE(si_nm.shading.n.x == n_ref.x && si_nm.shading.n.z == n_ref.z);
+    EXPECT_NEAR_F32(si_nm.shading.n.x, PBRT_F(0.981490592025699), PBRT_F(1e-6));
 
     pbrt_mipmap_destroy(&nmm);
     sys_free(nimg.pixels_f32);

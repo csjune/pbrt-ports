@@ -351,10 +351,14 @@ pub fn blackbodySample(T: Float, normalize: bool, swl: *const SampledWavelengths
 }
 
 pub fn evalPairsClamped(pairs: []const Float, lambda_nm: Float) Float {
+    return evalScaledPairs(pairs, lambda_nm, 1.0);
+}
+
+fn evalScaledPairs(pairs: []const Float, lambda_nm: Float, scale: Float) Float {
     if (pairs.len < 2) return 0.0;
     const n = pairs.len / 2;
-    if (n == 1 or lambda_nm <= pairs[0]) return pairs[1];
-    if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1];
+    if (n == 1 or lambda_nm <= pairs[0]) return pairs[1] * scale;
+    if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1] * scale;
     var lo: usize = 0;
     var hi: usize = n - 1;
     while (lo + 1 < hi) {
@@ -364,14 +368,14 @@ pub fn evalPairsClamped(pairs: []const Float, lambda_nm: Float) Float {
     const l0 = pairs[2 * lo];
     const l1 = pairs[2 * (lo + 1)];
     const t = if (l1 > l0) ((lambda_nm - l0) / (l1 - l0)) else 0.0;
-    return types.flerp(t, pairs[2 * lo + 1], pairs[2 * (lo + 1) + 1]);
+    return types.flerp(t, pairs[2 * lo + 1] * scale, pairs[2 * (lo + 1) + 1] * scale);
 }
 
 var g_named_lock: thread.SpinLock = .{};
 var g_named_ready: std.atomic.Value(u32) = .init(0);
 var g_named_norm_scales: [128]Float = @splat(1.0);
 var g_named_has_dense: [128]bool = @splat(false);
-var g_named_dense_buf: [128][472]Float = undefined;
+var g_named_dense_buf: [128][n_cie_samples]Float = undefined;
 var g_named_has_hint: [128]bool = @splat(false);
 var g_named_hint_buf: [128][471]u8 = undefined;
 
@@ -395,23 +399,17 @@ fn ensureNamedNormScales() void {
             g_named_norm_scales[id] = 1.0;
         }
 
-        var int_knots = true;
+        // Only integer-bin illuminants can use a table of rounded values.
+        // For arbitrary wavelengths cache the original interval, not its value.
         const n = entry.data.len / 2;
-        for (0..n) |j| {
-            const l = entry.data[2 * j];
-            if (l > lambda_min and l < lambda_max and m.cfFabs(l - m.cfRint(l)) > 1e-4) {
-                int_knots = false;
-                break;
-            }
-        }
-        if (int_knots) {
+        if (entry.normalize) {
             const sc = g_named_norm_scales[id];
             for (0..n_cie_samples) |k| {
-                g_named_dense_buf[id][k] = evalPairsClamped(entry.data, lambda_min + @as(Float, @floatFromInt(k))) * sc;
+                g_named_dense_buf[id][k] = evalScaledPairs(entry.data, lambda_min + @as(Float, @floatFromInt(k)), sc);
             }
-            g_named_dense_buf[id][471] = g_named_dense_buf[id][470];
             g_named_has_dense[id] = true;
-        } else if (n > 1 and n <= 255) {
+        }
+        if (n > 1 and n <= 255) {
             var lo: usize = 0;
             for (0..n_cie_samples) |k| {
                 const lam = lambda_min + @as(Float, @floatFromInt(k));
@@ -426,13 +424,6 @@ fn ensureNamedNormScales() void {
 
 inline fn namedEvalReady(id: usize, lambda_nm: Float) Float {
     if (id < 128 and lambda_nm >= lambda_min and lambda_nm <= lambda_max) {
-        if (g_named_has_dense[id]) {
-            const off = lambda_nm - lambda_min;
-            const idx: usize = @intFromFloat(off);
-            const frac = off - @as(Float, @floatFromInt(idx));
-            const dense = &g_named_dense_buf[id];
-            return m.cfFma(frac, dense[idx + 1] - dense[idx], dense[idx]);
-        }
         if (g_named_has_hint[id]) {
             const pairs = spec_data.named_spectra[id].data;
             const n = pairs.len / 2;
@@ -443,11 +434,11 @@ inline fn namedEvalReady(id: usize, lambda_nm: Float) Float {
             const l0 = pairs[2 * lo];
             const l1 = pairs[2 * (lo + 1)];
             const t = if (l1 > l0) ((lambda_nm - l0) / (l1 - l0)) else 0.0;
-            return m.cfFma(t, pairs[2 * (lo + 1) + 1] - pairs[2 * lo + 1], pairs[2 * lo + 1]) * g_named_norm_scales[id];
+            const sc = g_named_norm_scales[id];
+            return types.flerp(t, pairs[2 * lo + 1] * sc, pairs[2 * (lo + 1) + 1] * sc);
         }
     }
-    const raw = evalPairsClamped(spec_data.named_spectra[id].data, lambda_nm);
-    return raw * (if (id < 128) g_named_norm_scales[id] else 1.0);
+    return evalScaledPairs(spec_data.named_spectra[id].data, lambda_nm, if (id < 128) g_named_norm_scales[id] else 1.0);
 }
 
 pub fn namedSpectrumEval(id: i32, lambda_nm: Float) Float {
@@ -460,36 +451,6 @@ pub fn namedSpectrumSample(id: i32, swl: *const SampledWavelengths) SampledSpect
     if (id < 0 or @as(usize, @intCast(id)) >= spec_data.named_spectra.len) return specZero();
     ensureNamedNormScales();
     const uid: usize = @intCast(id);
-    if (uid < 128 and g_named_has_dense[uid]) {
-        const l0 = swl.lambda[0];
-        const l1 = swl.lambda[1];
-        const l2 = swl.lambda[2];
-        const l3 = swl.lambda[3];
-        if (l0 >= lambda_min and l0 <= lambda_max and
-            l1 >= lambda_min and l1 <= lambda_max and
-            l2 >= lambda_min and l2 <= lambda_max and
-            l3 >= lambda_min and l3 <= lambda_max)
-        {
-            const dense = &g_named_dense_buf[uid];
-            const o0 = l0 - lambda_min;
-            const o1 = l1 - lambda_min;
-            const o2 = l2 - lambda_min;
-            const o3 = l3 - lambda_min;
-            const idx0: usize = @intFromFloat(o0);
-            const idx1: usize = @intFromFloat(o1);
-            const idx2: usize = @intFromFloat(o2);
-            const idx3: usize = @intFromFloat(o3);
-            const d0 = Float4{ dense[idx0], dense[idx1], dense[idx2], dense[idx3] };
-            const d1 = Float4{ dense[idx0 + 1], dense[idx1 + 1], dense[idx2 + 1], dense[idx3 + 1] };
-            const fr = Float4{
-                o0 - @as(Float, @floatFromInt(idx0)),
-                o1 - @as(Float, @floatFromInt(idx1)),
-                o2 - @as(Float, @floatFromInt(idx2)),
-                o3 - @as(Float, @floatFromInt(idx3)),
-            };
-            return @mulAdd(Float4, fr, d1 - d0, d0);
-        }
-    }
     return .{
         namedEvalReady(uid, swl.lambda[0]),
         namedEvalReady(uid, swl.lambda[1]),
@@ -1045,4 +1006,31 @@ test "CPU sRGB floor interpolation and sigmoid before roulette" {
     const samples = poly.sample(&swl);
     inline for (0..4) |i| try std.testing.expectEqual(poly.eval(swl.lambda[i]), samples[i]);
     if (Float == f32) try std.testing.expectEqual(@as(Float, 0.69918745756), samples[0]);
+}
+
+test "dispersive BK7 uses original knots at fractional wavelengths" {
+    // v4 PiecewiseLinearSpectrum at four transparent-machines wavelengths.
+    const id = spec_data.findNamedSpectrumId("glass-BK7").?;
+    const probe = SampledWavelengths{
+        .lambda = .{ 399.88922119140625, 559.97235107421875, 504.6134033203125, 735.349609375 },
+        .pdf = specSplat(1),
+    };
+    const ref: [4]Float = if (Float == f32)
+        .{ 0x1.87eafp+0, 0x1.849e6cp+0, 0x1.8568d4p+0, 0x1.831e3p+0 }
+    else
+        .{ 0x1.87eaf0a7f7f64p+0, 0x1.849e6c6e1f7a6p+0, 0x1.8568d49ff2cb4p+0, 0x1.831e3161c1b23p+0 };
+    const sampled = namedSpectrumSample(id, &probe);
+    inline for (ref, 0..) |eta, i| {
+        try std.testing.expectEqual(eta, namedSpectrumEval(id, probe.lambda[i]));
+        try std.testing.expectEqual(eta, sampled[i]);
+    }
+}
+
+test "cached D65 bins use the same pre-scaled knots as scalar samples" {
+    const cs = getColorSpace(.srgb);
+    for (0..n_cie_samples) |k| {
+        const lam = lambda_min + @as(Float, @floatFromInt(k));
+        const bins = SampledWavelengths{ .lambda = specSplat(lam), .pdf = specSplat(1) };
+        try std.testing.expectEqual(illuminantEval(cs, lam), illuminantSample(cs, &bins)[0]);
+    }
 }

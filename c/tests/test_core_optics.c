@@ -97,6 +97,22 @@ static void test_component_division(void) {
 }
 
 static void test_vecmath_and_transform(void) {
+    // v4 Transform::operator()(Ray): even an identity transform propagates
+    // the error of an off-axis lens point along the outgoing ray.
+    {
+        Transform id = xf_identity();
+        Ray r = ray_make(vec3(0.125, -0.25, 0), vec3(0.5, 0.25, 1), 0.25, 3);
+        Ray tr = xf_ray(&id, r);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(tr.o.x == 0x1.0000000000002p-3 && tr.o.y == -0x1.0000000000001p-2);
+        EXPECT_TRUE(tr.o.z == 0x1.e79e79e79e79ep-55);
+#else
+        EXPECT_TRUE(tr.o.x == 0x1.000004p-3f && tr.o.y == -0x1.000002p-2f);
+        EXPECT_TRUE(tr.o.z == 0x1.e79e7ap-26f);
+#endif
+        EXPECT_TRUE(tr.time == r.time && tr.medium_id == r.medium_id);
+    }
+
     /* CoordinateSystem & Frame round-trip */
     Vec3f z = v3_norm(vec3(PBRT_F(0.3), -PBRT_F(0.7), PBRT_F(0.65)));
     Frame fr = frame_from_z(z);
@@ -751,6 +767,10 @@ static void test_spectrum_and_nikon_d850(void) {
     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k) {
         Float lam = PBRT_LAMBDA_MIN + (Float)k;
         f64 r = (f64)pbrt_sigmoid_poly_eval(poly, lam);
+        // Cached integer bins must use the same pre-scaled knots as scalar D65.
+        SampledWavelengths bins = {.lambda = {lam, lam, lam, lam}};
+        SampledSpectrum cached = pbrt_illuminant_sample(srgb, &bins);
+        EXPECT_TRUE(cached[0] == pbrt_illuminant_eval(srgb, lam));
         f64 ill = (f64)pbrt_named_spectrum_eval(srgb->illuminant_id, lam);
         X += r * ill * (f64)g_spec_CIE_X[k];
         Y += r * ill * (f64)g_spec_CIE_Y[k];
@@ -879,6 +899,21 @@ static void test_dielectric_critical_angle(void) {
 static void test_dielectric_bk7_and_regularize(void) {
     i32 bk7_id = pbrt_find_named_spectrum_id("glass-BK7");
     EXPECT_TRUE(bk7_id >= 0);
+
+    // Actual transparent-machines wavelengths, evaluated by v4's original BK7 knots.
+    SampledWavelengths probe = {.lambda = {399.88922119140625, 559.97235107421875,
+                                          504.6134033203125, 735.349609375}};
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float ref[] = {0x1.87eaf0a7f7f64p+0, 0x1.849e6c6e1f7a6p+0,
+                         0x1.8568d49ff2cb4p+0, 0x1.831e3161c1b23p+0};
+#else
+    const Float ref[] = {0x1.87eafp+0f, 0x1.849e6cp+0f, 0x1.8568d4p+0f, 0x1.831e3p+0f};
+#endif
+    SampledSpectrum sampled = pbrt_named_spectrum_sample(bk7_id, &probe);
+    for (i32 i = 0; i < 4; ++i) {
+        EXPECT_TRUE(pbrt_named_spectrum_eval(bk7_id, probe.lambda[i]) == ref[i]);
+        EXPECT_TRUE(sampled[i] == ref[i]);
+    }
 
     Float n_blue = pbrt_named_spectrum_eval(bk7_id, PBRT_F(420.0));
     Float n_red  = pbrt_named_spectrum_eval(bk7_id, PBRT_F(680.0));

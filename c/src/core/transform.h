@@ -214,17 +214,8 @@ PBRT_INLINE Vec3f xf_point_err(const Transform *t, Vec3f p, Vec3f p_err, Vec3f *
     return (Vec3f){ xp * inv, yp * inv, zp * inv };
 }
 
-PBRT_INLINE Ray xf_ray(const Transform *t, Ray r) {
-    return (Ray){ xf_point(t, r.o), xf_vec(t, r.d), r.time, r.medium_id };
-}
-
-PBRT_INLINE Ray xf_inv_ray(const Transform *t, Ray r) {
-    return (Ray){ xf_inv_point(t, r.o), xf_inv_vec(t, r.d), r.time, r.medium_id };
-}
-
-/* Exact pbrt-v4 Transform::ApplyInverse(const Ray &, Float *tMax) with Point3fi origin error. */
-PBRT_INLINE Ray xf_inv_ray_tmax(const Transform *t, Ray r, Float *t_max) {
-    const Mat4 *m = &t->m_inv;
+/* Transform::operator() and ApplyInverse both offset a Point3fi origin. */
+PBRT_INLINE Ray mat4_apply_ray_tmax(const Mat4 *m, Ray r, Float *t_max) {
     Float x = r.o.x, y = r.o.y, z = r.o.z;
     Float xp, yp, zp, wp, ex, ey, ez;
     {
@@ -278,6 +269,18 @@ PBRT_INLINE Ray xf_inv_ray_tmax(const Transform *t, Ray r, Float *t_max) {
     }
     Vec3f o = { (lx + hx) * PBRT_F(0.5), (ly + hy) * PBRT_F(0.5), (lz + hz) * PBRT_F(0.5) };
     return (Ray){ o, d, r.time, r.medium_id };
+}
+
+PBRT_INLINE Ray xf_ray(const Transform *t, Ray r) {
+    return mat4_apply_ray_tmax(&t->m, r, nullptr);
+}
+
+PBRT_INLINE Ray xf_inv_ray(const Transform *t, Ray r) {
+    return mat4_apply_ray_tmax(&t->m_inv, r, nullptr);
+}
+
+PBRT_INLINE Ray xf_inv_ray_tmax(const Transform *t, Ray r, Float *t_max) {
+    return mat4_apply_ray_tmax(&t->m_inv, r, t_max);
 }
 
 PBRT_INLINE RayDiff xf_ray_diff(const Transform *t, RayDiff rd) {

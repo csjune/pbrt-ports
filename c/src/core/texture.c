@@ -1706,9 +1706,21 @@ Float pbrt_mipmap_lookup_alpha(const PbrtMIPMap *mm, Vec2f st) {
 /* CRITICAL parity fix: direct level-0 Bilerp lookup (NEVER MIP-blurred) for normal maps! */
 Vec3f pbrt_mipmap_lookup_normal(const PbrtMIPMap *mm, Vec2f st) {
     if (!mm || !mm->levels || mm->n_levels <= 0) return vec3(PBRT_F(0.5), PBRT_F(0.5), PBRT_F(1.0));
-    Float raw[4];
-    mipmap_bilerp_level(mm, -1, 0, st, raw);
-    return vec3(raw[0], raw[1], raw[2]);
+    /* NormalMap uses Image::BilerpChannel, not a fused MIP filter. */
+    const PbrtMIPLevel *lv = &mm->levels[0];
+    Float x = st.x * (Float)lv->width - PBRT_F(0.5);
+    Float y = st.y * (Float)lv->height - PBRT_F(0.5);
+    i32 ix = (i32)cf_floor(x), iy = (i32)cf_floor(y);
+    Float dx = x - (Float)ix, dy = y - (Float)iy;
+    Float sx = PBRT_F(1.0) - dx, sy = PBRT_F(1.0) - dy;
+    Float a[4], b[4], c[4], d[4], rgb[3];
+    mipmap_fetch_texel(mm, 0, ix, iy, a);
+    mipmap_fetch_texel(mm, 0, ix + 1, iy, b);
+    mipmap_fetch_texel(mm, 0, ix, iy + 1, c);
+    mipmap_fetch_texel(mm, 0, ix + 1, iy + 1, d);
+    for (i32 i = 0; i < 3; ++i)
+        rgb[i] = sx * sy * a[i] + dx * sy * b[i] + sx * dy * c[i] + dx * dy * d[i];
+    return vec3(rgb[0], rgb[1], rgb[2]);
 }
 
 /* ============================================================================
@@ -2477,19 +2489,10 @@ void pbrt_bump_map(const PbrtTextureStore *store, i32 bump_tex_id, SurfaceIntera
     Float u_displace = pbrt_tex_eval_float(store, bump_tex_id, &u_ctx);
     Float v_displace = pbrt_tex_eval_float(store, bump_tex_id, &v_ctx);
 
-    Vec3f ns = v3_norm(si->shading.n);
-    if (v3_len_sq(ns) == PBRT_F(0.0)) ns = v3_norm(si->n);
-
-    /* Project shading tangents orthogonal to smooth shading normal so flat bump preserves shading.n */
+    /* BumpMap starts with the supplied derivatives, not their projections. */
+    Vec3f ns = si->shading.n;
     Vec3f base_dpdu = si->shading.dpdu;
     Vec3f base_dpdv = si->shading.dpdv;
-    Vec3f p_du = v3_gram_schmidt(base_dpdu, ns);
-    Vec3f p_dv = v3_gram_schmidt(base_dpdv, ns);
-    if (v3_len_sq(v3_cross(p_du, p_dv)) > PBRT_F(1e-18)) {
-        base_dpdu = p_du;
-        base_dpdv = p_dv;
-    }
-
     Vec3f dpdu = v3_add(v3_add(base_dpdu, v3_scale(ns, (u_displace - displace) / du)),
                         v3_scale(si->shading.dndu, displace));
     Vec3f dpdv = v3_add(v3_add(base_dpdv, v3_scale(ns, (v_displace - displace) / dv)),
@@ -2497,9 +2500,9 @@ void pbrt_bump_map(const PbrtTextureStore *store, i32 bump_tex_id, SurfaceIntera
 
     Vec3f new_n = v3_cross(dpdu, dpdv);
     Float n_len2 = v3_len_sq(new_n);
-    if (n_len2 > PBRT_F(1e-24)) {
+    if (n_len2 > PBRT_F(0.0)) {
         new_n = v3_div(new_n, cf_sqrt(n_len2));
-        new_n = v3_face_forward(new_n, si->n);
+        if (v3_dot_normal(new_n, si->n) < PBRT_F(0.0)) new_n = v3_neg(new_n);
         si->shading.n = new_n;
         si->shading.dpdu = dpdu;
         si->shading.dpdv = dpdv;
@@ -2512,38 +2515,19 @@ void pbrt_normal_map(const PbrtMIPMap *normal_map, SurfaceInteraction *si) {
     /* CRITICAL parity fix: direct level-0 Bilerp at (u, 1 - v), NEVER MIP-blurred! */
     Vec3f c = pbrt_mipmap_lookup_normal(normal_map, vec2(si->uv.x, PBRT_F(1.0) - si->uv.y));
     Vec3f ns_local = vec3(PBRT_F(2.0) * c.x - PBRT_F(1.0), PBRT_F(2.0) * c.y - PBRT_F(1.0), PBRT_F(2.0) * c.z - PBRT_F(1.0));
-    if (v3_len_sq(ns_local) < PBRT_F(1e-12)) return;
     ns_local = v3_norm(ns_local);
 
-    Vec3f ns_in = v3_norm(si->shading.n);
-    if (v3_len_sq(ns_in) == PBRT_F(0.0)) ns_in = v3_norm(si->n);
-
-    Vec3f u_tan = v3_gram_schmidt(si->shading.dpdu, ns_in);
-    Frame f;
-    if (v3_len_sq(u_tan) > PBRT_F(1e-12)) {
-        u_tan = v3_norm(u_tan);
-        f = frame_from_xz(u_tan, ns_in);
-    } else {
-        f = frame_from_z(ns_in);
-    }
-
-    Vec3f ns_world = v3_norm(frame_from_local(f, ns_local));
-    ns_world = v3_face_forward(ns_world, si->n);
-
-    Float dpdu_len = v3_len(si->shading.dpdu);
-    Float dpdv_len = v3_len(si->shading.dpdv);
-    Vec3f new_dpdu = v3_gram_schmidt(si->shading.dpdu, ns_world);
-    if (v3_len_sq(new_dpdu) > PBRT_F(1e-12)) {
-        new_dpdu = v3_scale(v3_norm(new_dpdu), dpdu_len > PBRT_F(0.0) ? dpdu_len : PBRT_F(1.0));
-    } else {
-        Frame nf = frame_from_z(ns_world);
-        new_dpdu = v3_scale(nf.x, dpdu_len > PBRT_F(0.0) ? dpdu_len : PBRT_F(1.0));
-    }
-    Vec3f new_dpdv = v3_cross(ns_world, new_dpdu);
-    if (v3_len_sq(new_dpdv) > PBRT_F(1e-12))
-        new_dpdv = v3_scale(v3_norm(new_dpdv), dpdv_len > PBRT_F(0.0) ? dpdv_len : PBRT_F(1.0));
-
-    si->shading.n = ns_world;
-    si->shading.dpdu = new_dpdu;
-    si->shading.dpdv = new_dpdv;
+    /* v4 NormalMap: use the input tangent as-is, without projecting it
+     * against n or normalizing the transformed normal a second time. */
+    Vec3f u = si->shading.dpdu;
+    Frame f = frame_from_xz(v3_norm(u), si->shading.n);
+    Vec3f ns = v3_add(v3_add(v3_scale(f.x, ns_local.x), v3_scale(f.y, ns_local.y)),
+                      v3_scale(f.z, ns_local.z));
+    Vec3f du = v3_scale(v3_norm(v3_gram_schmidt(u, ns)), v3_len(u));
+    Vec3f dv = v3_scale(v3_norm(v3_cross(ns, du)), v3_len(si->shading.dpdv));
+    Vec3f n = v3_norm(v3_cross(du, dv));
+    if (v3_len_sq(n) == PBRT_F(0.0)) return;
+    si->shading.n = v3_dot_normal(n, si->n) < PBRT_F(0.0) ? v3_neg(n) : n;
+    si->shading.dpdu = du;
+    si->shading.dpdv = dv;
 }

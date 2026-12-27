@@ -273,16 +273,19 @@ pub const Transform = struct {
     }
 
     pub inline fn applyRay(t: *const Transform, r: Ray) Ray {
-        return .{ .o = t.applyPoint(r.o), .d = t.applyVec(r.d), .time = r.time, .medium_id = r.medium_id };
+        return applyRayMatrix(&t.m, r, null);
     }
 
     pub inline fn applyInvRay(t: *const Transform, r: Ray) Ray {
-        return .{ .o = t.applyInvPoint(r.o), .d = t.applyInvVec(r.d), .time = r.time, .medium_id = r.medium_id };
+        return applyRayMatrix(&t.m_inv, r, null);
     }
 
-    /// Exact pbrt-v4 Transform::ApplyInverse(const Ray &, Float *tMax) with Point3fi origin error.
     pub inline fn applyInvRayTMax(t: *const Transform, r: Ray, t_max: ?*Float) Ray {
-        const mat = &t.m_inv;
+        return applyRayMatrix(&t.m_inv, r, t_max);
+    }
+
+    // Both forward and inverse transforms offset the Point3fi origin.
+    fn applyRayMatrix(mat: *const Mat4, r: Ray, t_max: ?*Float) Ray {
         const x = r.o.x;
         const y = r.o.y;
         const z = r.o.z;
@@ -649,3 +652,17 @@ pub const AnimatedTransform = struct {
         return bounds;
     }
 };
+
+test "forward transform propagates lens point error along a non-unit ray" {
+    const id = Transform.identity();
+    const r = Ray.init(Vec3.init(0.125, -0.25, 0), Vec3.init(0.5, 0.25, 1), 0.25, 3);
+    const tr = id.applyRay(r);
+    // v4 Transform::operator()(Ray), not just the transformed origin.
+    const expected = if (Float == f32)
+        Vec3.init(0x1.000004p-3, -0x1.000002p-2, 0x1.e79e7ap-26)
+    else
+        Vec3.init(0x1.0000000000002p-3, -0x1.0000000000001p-2, 0x1.e79e79e79e79ep-55);
+    try std.testing.expectEqual(expected, tr.o);
+    try std.testing.expectEqual(r.time, tr.time);
+    try std.testing.expectEqual(r.medium_id, tr.medium_id);
+}

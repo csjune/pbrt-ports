@@ -252,11 +252,11 @@ SampledSpectrum pbrt_blackbody_sample(Float T, bool normalize, const SampledWave
 }
 
 /* Exact PiecewiseLinearSpectrum::FromInterleaved endpoint clamping */
-Float pbrt_eval_pairs_clamped(const Float *pairs, i32 n_floats, Float lambda_nm) {
+static Float eval_scaled_pairs(const Float *pairs, i32 n_floats, Float lambda_nm, Float scale) {
     if (!pairs || n_floats < 2) return PBRT_F(0.0);
     i32 n = n_floats / 2;
-    if (n == 1 || lambda_nm <= pairs[0]) return pairs[1];
-    if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1];
+    if (n == 1 || lambda_nm <= pairs[0]) return pairs[1] * scale;
+    if (lambda_nm >= pairs[2 * (n - 1)]) return pairs[2 * n - 1] * scale;
 
     /* Binary search interval [lo, lo+1] */
     i32 lo = 0, hi = n - 1;
@@ -267,14 +267,18 @@ Float pbrt_eval_pairs_clamped(const Float *pairs, i32 n_floats, Float lambda_nm)
     }
     Float l0 = pairs[2 * lo], l1 = pairs[2 * (lo + 1)];
     Float t = (l1 > l0) ? ((lambda_nm - l0) / (l1 - l0)) : PBRT_F(0.0);
-    return cf_lerp(t, pairs[2 * lo + 1], pairs[2 * (lo + 1) + 1]);
+    return cf_lerp(t, pairs[2 * lo + 1] * scale, pairs[2 * (lo + 1) + 1] * scale);
+}
+
+Float pbrt_eval_pairs_clamped(const Float *pairs, i32 n_floats, Float lambda_nm) {
+    return eval_scaled_pairs(pairs, n_floats, lambda_nm, PBRT_F(1.0));
 }
 
 static SysSpinlock g_named_norm_lock = {0};
 static atomic_int  g_named_norm_ready = 0;
 static Float         g_named_norm_scales[128];
-static Float        *g_named_dense[128];   // 472 pre-scaled f32s for integer-knot spectra (exact linear interp)
-static u8         *g_named_hint[128];    // 471 knot-index hints for fractional-knot metal spectra
+static Float        *g_named_dense[128];   // Only for integer-bin RGB illuminant sampling
+static u8         *g_named_hint[128];    // Original interval hints, never pre-rounded interpolants
 
 static void ensure_named_norm_scales(void) {
     if (PBRT_LIKELY(atomic_load_explicit(&g_named_norm_ready, memory_order_acquire))) return;
@@ -297,26 +301,19 @@ static void ensure_named_norm_scales(void) {
                 g_named_norm_scales[id] = PBRT_F(1.0);
             }
 
-            // Check if all interior knots in (360, 830) lie on integer wavelengths
-            bool int_knots = true;
+            // Integer-bin illuminants may cache values. Dispersive glass and
+            // other continuous queries must use the source knots exactly once.
             i32 n = nf / 2;
-            for (i32 j = 0; j < n; ++j) {
-                Float l = pairs[2 * j];
-                if (l > PBRT_LAMBDA_MIN && l < PBRT_LAMBDA_MAX && cf_fabs(l - cf_rint(l)) > PBRT_F(1e-4)) {
-                    int_knots = false;
-                    break;
-                }
-            }
-            if (int_knots) {
-                Float *tbl = (Float *)sys_alloc(472u * sizeof(Float));
+            if (g_named_spectra[id].normalize) {
+                Float *tbl = (Float *)sys_alloc(PBRT_N_CIE_SAMPLES * sizeof(Float));
                 if (tbl) {
                     Float sc = g_named_norm_scales[id];
                     for (i32 k = 0; k < PBRT_N_CIE_SAMPLES; ++k)
-                        tbl[k] = pbrt_eval_pairs_clamped(pairs, nf, PBRT_LAMBDA_MIN + (Float)k) * sc;
-                    tbl[471] = tbl[470];
+                        tbl[k] = eval_scaled_pairs(pairs, nf, PBRT_LAMBDA_MIN + (Float)k, sc);
                     g_named_dense[id] = tbl;
                 }
-            } else if (n > 1 && n <= 255) {
+            }
+            if (n > 1 && n <= 255) {
                 u8 *hint = (u8 *)sys_alloc((usize)PBRT_N_CIE_SAMPLES);
                 if (hint) {
                     i32 lo = 0;
@@ -337,13 +334,6 @@ static void ensure_named_norm_scales(void) {
 
 PBRT_INLINE Float named_eval_ready(i32 id, Float lambda_nm) {
     if (PBRT_LIKELY(id < 128 && lambda_nm >= PBRT_LAMBDA_MIN && lambda_nm <= PBRT_LAMBDA_MAX)) {
-        const Float *dense = g_named_dense[id];
-        if (PBRT_LIKELY(dense != nullptr)) {
-            Float off = lambda_nm - PBRT_LAMBDA_MIN;
-            i32 idx = (i32)off;
-            Float frac = off - (Float)idx;
-            return cf_fma(frac, dense[idx + 1] - dense[idx], dense[idx]);
-        }
         const u8 *hint = g_named_hint[id];
         if (hint != nullptr) {
             const Float *pairs = g_named_spectra[id].data;
@@ -354,13 +344,12 @@ PBRT_INLINE Float named_eval_ready(i32 id, Float lambda_nm) {
             while (lo + 1 < n - 1 && pairs[2 * (lo + 1)] <= lambda_nm) ++lo;
             Float l0 = pairs[2 * lo], l1 = pairs[2 * (lo + 1)];
             Float t = (l1 > l0) ? ((lambda_nm - l0) / (l1 - l0)) : PBRT_F(0.0);
-            return cf_fma(t, pairs[2 * (lo + 1) + 1] - pairs[2 * lo + 1], pairs[2 * lo + 1]) *
-                   g_named_norm_scales[id];
+            Float sc = g_named_norm_scales[id];
+            return cf_lerp(t, pairs[2 * lo + 1] * sc, pairs[2 * (lo + 1) + 1] * sc);
         }
     }
-    Float raw = pbrt_eval_pairs_clamped(g_named_spectra[id].data,
-                                      g_named_spectra[id].num_floats, lambda_nm);
-    return raw * (id < 128 ? g_named_norm_scales[id] : PBRT_F(1.0));
+    return eval_scaled_pairs(g_named_spectra[id].data, g_named_spectra[id].num_floats,
+                             lambda_nm, id < 128 ? g_named_norm_scales[id] : PBRT_F(1.0));
 }
 
 Float pbrt_named_spectrum_eval(i32 id, Float lambda_nm) {
@@ -372,25 +361,6 @@ Float pbrt_named_spectrum_eval(i32 id, Float lambda_nm) {
 SampledSpectrum pbrt_named_spectrum_sample(i32 id, const SampledWavelengths *swl) {
     if (PBRT_UNLIKELY(id < 0 || id >= g_named_spectra_count)) return spec_zero();
     ensure_named_norm_scales();
-    if (PBRT_LIKELY(id < 128)) {
-        const Float *dense = g_named_dense[id];
-        if (PBRT_LIKELY(dense != nullptr)) {
-            Float l0 = swl->lambda[0], l1 = swl->lambda[1];
-            Float l2 = swl->lambda[2], l3 = swl->lambda[3];
-            if (PBRT_LIKELY(l0 >= PBRT_LAMBDA_MIN && l0 <= PBRT_LAMBDA_MAX &&
-                            l1 >= PBRT_LAMBDA_MIN && l1 <= PBRT_LAMBDA_MAX &&
-                            l2 >= PBRT_LAMBDA_MIN && l2 <= PBRT_LAMBDA_MAX &&
-                            l3 >= PBRT_LAMBDA_MIN && l3 <= PBRT_LAMBDA_MAX)) {
-                Float o0 = l0 - PBRT_LAMBDA_MIN, o1 = l1 - PBRT_LAMBDA_MIN;
-                Float o2 = l2 - PBRT_LAMBDA_MIN, o3 = l3 - PBRT_LAMBDA_MIN;
-                i32 i0 = (i32)o0, i1 = (i32)o1, i2 = (i32)o2, i3 = (i32)o3;
-                Float4 d0 = { dense[i0], dense[i1], dense[i2], dense[i3] };
-                Float4 d1 = { dense[i0 + 1], dense[i1 + 1], dense[i2 + 1], dense[i3 + 1] };
-                Float4 fr = { o0 - (Float)i0, o1 - (Float)i1, o2 - (Float)i2, o3 - (Float)i3 };
-                return __builtin_elementwise_fma(fr, d1 - d0, d0);
-            }
-        }
-    }
     return (SampledSpectrum){
         named_eval_ready(id, swl->lambda[0]),
         named_eval_ready(id, swl->lambda[1]),

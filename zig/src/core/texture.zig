@@ -2304,8 +2304,25 @@ pub const MIPMap = struct {
     /// CRITICAL parity fix: direct level-0 Bilerp lookup (NEVER MIP-blurred) for normal maps!
     pub fn lookupNormal(self: *const MIPMap, st: Vec2) Vec3 {
         if (self.levels.len == 0) return Vec3.init(0.5, 0.5, 1.0);
-        const raw = self.bilerpLevel(-1, 0, st);
-        return Vec3.init(raw[0], raw[1], raw[2]);
+        // NormalMap uses Image::BilerpChannel, not a fused MIP filter.
+        const lv = &self.levels[0];
+        const x = st.x * @as(Float, @floatFromInt(lv.width)) - 0.5;
+        const y = st.y * @as(Float, @floatFromInt(lv.height)) - 0.5;
+        const ix = safeFloatToI32(m.cfFloor(x));
+        const iy = safeFloatToI32(m.cfFloor(y));
+        const dx = x - m.cfFloor(x);
+        const dy = y - m.cfFloor(y);
+        const sx = 1.0 - dx;
+        const sy = 1.0 - dy;
+        const a = self.fetchTexel(0, ix, iy);
+        const b = self.fetchTexel(0, ix + 1, iy);
+        const c = self.fetchTexel(0, ix, iy + 1);
+        const d = self.fetchTexel(0, ix + 1, iy + 1);
+        var rgb: [3]Float = undefined;
+        inline for (0..3) |i| {
+            rgb[i] = sx * sy * a[i] + dx * sy * b[i] + sx * dy * c[i] + dx * dy * d[i];
+        }
+        return Vec3.init(rgb[0], rgb[1], rgb[2]);
     }
 };
 
@@ -3137,26 +3154,18 @@ pub fn bumpMap(store: *const TextureStore, bump_tex_id: i32, si: *SurfaceInterac
     const u_displace = store.evalFloat(bump_tex_id, &u_ctx);
     const v_displace = store.evalFloat(bump_tex_id, &v_ctx);
 
-    var ns = si.shading.n.norm();
-    if (ns.lenSq() == 0.0) ns = si.n.norm();
-
-    // Project shading tangents orthogonal to smooth shading normal so flat bump preserves shading.n
-    var base_dpdu = si.shading.dpdu;
-    var base_dpdv = si.shading.dpdv;
-    const p_du = base_dpdu.gramSchmidt(ns);
-    const p_dv = base_dpdv.gramSchmidt(ns);
-    if (Vec3.cross(p_du, p_dv).lenSq() > 1e-18) {
-        base_dpdu = p_du;
-        base_dpdv = p_dv;
-    }
-
+    // BumpMap starts with the supplied derivatives, not their projections.
+    const ns = si.shading.n;
+    const base_dpdu = si.shading.dpdu;
+    const base_dpdv = si.shading.dpdv;
     const dpdu = base_dpdu.add(ns.scale((u_displace - displace) / du)).add(si.shading.dndu.scale(displace));
     const dpdv = base_dpdv.add(ns.scale((v_displace - displace) / dv)).add(si.shading.dndv.scale(displace));
 
     var new_n = Vec3.cross(dpdu, dpdv);
     const n_len2 = new_n.lenSq();
-    if (n_len2 > 1e-24) {
-        new_n = new_n.div(m.cfSqrt(n_len2)).faceForward(si.n);
+    if (n_len2 > 0.0) {
+        new_n = new_n.div(m.cfSqrt(n_len2));
+        if (Vec3.dotNormal(new_n, si.n) < 0.0) new_n = new_n.neg();
         si.shading.n = new_n;
         si.shading.dpdu = dpdu;
         si.shading.dpdv = dpdv;
@@ -3167,38 +3176,20 @@ pub fn normalMap(normal_map: *const MIPMap, si: *SurfaceInteraction) void {
     // CRITICAL parity fix: direct level-0 Bilerp at (u, 1 - v), NEVER MIP-blurred!
     const c = normal_map.lookupNormal(Vec2.init(si.uv.x, 1.0 - si.uv.y));
     var ns_local = Vec3.init(2.0 * c.x - 1.0, 2.0 * c.y - 1.0, 2.0 * c.z - 1.0);
-    if (ns_local.lenSq() < 1e-12) return;
     ns_local = ns_local.norm();
 
-    var ns_in = si.shading.n.norm();
-    if (ns_in.lenSq() == 0.0) ns_in = si.n.norm();
-
-    var u_tan = si.shading.dpdu.gramSchmidt(ns_in);
-    const f: Frame = if (u_tan.lenSq() > 1e-12) blk: {
-        u_tan = u_tan.norm();
-        break :blk Frame.fromXZ(u_tan, ns_in);
-    } else Frame.fromZ(ns_in);
-
-    var ns_world = f.fromLocal(ns_local).norm();
-    ns_world = ns_world.faceForward(si.n);
-
-    const dpdu_len = si.shading.dpdu.len();
-    const dpdv_len = si.shading.dpdv.len();
-    var new_dpdu = si.shading.dpdu.gramSchmidt(ns_world);
-    if (new_dpdu.lenSq() > 1e-12) {
-        new_dpdu = new_dpdu.norm().scale(if (dpdu_len > 0.0) dpdu_len else 1.0);
-    } else {
-        const nf = Frame.fromZ(ns_world);
-        new_dpdu = nf.x.scale(if (dpdu_len > 0.0) dpdu_len else 1.0);
-    }
-    var new_dpdv = Vec3.cross(ns_world, new_dpdu);
-    if (new_dpdv.lenSq() > 1e-12) {
-        new_dpdv = new_dpdv.norm().scale(if (dpdv_len > 0.0) dpdv_len else 1.0);
-    }
-
-    si.shading.n = ns_world;
-    si.shading.dpdu = new_dpdu;
-    si.shading.dpdv = new_dpdv;
+    // v4 NormalMap: use the given tangent, then reconstruct the shading
+    // normal from the new derivatives as SurfaceInteraction::GetBSDF does.
+    const u = si.shading.dpdu;
+    const f = Frame.fromXZ(u.norm(), si.shading.n);
+    const ns = f.x.scale(ns_local.x).add(f.y.scale(ns_local.y)).add(f.z.scale(ns_local.z));
+    const du = u.gramSchmidt(ns).norm().scale(u.len());
+    const dv = Vec3.cross(ns, du).norm().scale(si.shading.dpdv.len());
+    const n = Vec3.cross(du, dv).norm();
+    if (n.lenSq() == 0.0) return;
+    si.shading.n = if (Vec3.dotNormal(n, si.n) < 0.0) n.neg() else n;
+    si.shading.dpdu = du;
+    si.shading.dpdv = dv;
 }
 
 // ============================================================================
@@ -3594,7 +3585,16 @@ test "TextureStore all float & spectrum texture nodes, alpha callback, bumpMap &
     try t.expectApproxEqAbs(@as(Float, 0.0), si_nm.shading.n.y, 1e-5);
     try t.expectApproxEqAbs(nz_loc, si_nm.shading.n.z, 1e-5);
 
-    // Flat constant bump map must preserve smooth shading normal
+    // NormalMap takes the given shading tangent, not a pre-projected one.
+    si_nm.shading.n = si_nm.n;
+    si_nm.shading.dpdu = Vec3.init(3, 0, 4);
+    si_nm.shading.dpdv = Vec3.init(0, 2, 0);
+    normalMap(&mm_nm, &si_nm);
+    const n_ref = Vec3.cross(si_nm.shading.dpdu, si_nm.shading.dpdv).norm();
+    try t.expectEqual(n_ref, si_nm.shading.n);
+    try t.expectApproxEqAbs(@as(Float, 0.9464855835437048), si_nm.shading.n.x, 1e-6);
+
+    // A flat bump keeps both input derivatives, even on a tilted surface.
     var si_flat = SurfaceInteraction{
         .p = Vec3.init(0.5, 0.5, 0.0),
         .n = Vec3.init(0.0, 0.0, 1.0),
@@ -3608,6 +3608,15 @@ test "TextureStore all float & spectrum texture nodes, alpha callback, bumpMap &
         .dvdy = 0.01,
     };
     const orig_ns = si_flat.shading.n;
+    bumpMap(&store, fc1, &si_flat);
+    try t.expectEqual(Vec3.init(1, 0, 0), si_flat.shading.dpdu);
+    try t.expectEqual(Vec3.init(0, 1, 0), si_flat.shading.dpdv);
+    try t.expectEqual(si_flat.n, si_flat.shading.n);
+
+    const tilted = Frame.fromZ(orig_ns);
+    si_flat.shading.n = orig_ns;
+    si_flat.shading.dpdu = tilted.x;
+    si_flat.shading.dpdv = tilted.y;
     bumpMap(&store, fc1, &si_flat);
     try t.expectApproxEqAbs(orig_ns.x, si_flat.shading.n.x, 1e-5);
     try t.expectApproxEqAbs(orig_ns.y, si_flat.shading.n.y, 1e-5);

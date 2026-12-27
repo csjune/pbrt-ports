@@ -3283,6 +3283,8 @@ declare float @pbrt_tri_point_uv(ptr captures(none), i32, %struct.Vec3f, ptr cap
 
 ; Triangle::InteractionFromIntersection and Sample use the same three
 ; rounded products. A cutout can distinguish even adjacent UV values.
+declare void @pbrt_tri_fill_si(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr) nounwind memory(read, argmem: readwrite)
+
 @n_uv_order = private unnamed_addr constant [14 x i8] c"core/uv_order\00"
 @uv_order_data = private constant [6 x float] [float -2.0, float 0.0, float 1.125, float 0.0, float 0.75, float 1.0]
 @uv_order_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr @uv_order_data, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
@@ -3302,6 +3304,8 @@ entry:
   %p = alloca %struct.Vec3f, align 8
   %n = alloca %struct.Vec3f, align 8
   %uv = alloca %struct.Vec2f, align 8
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %hit_uv = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
   call void @c_begin(ptr @n_uv_order)
   br label %loop
 loop:
@@ -3318,6 +3322,11 @@ loop:
   %expected = call float @uv_reference(float %a, float %b, float %a)
   %ok = fcmp oeq float %actual, %expected
   call void @c_check(i1 %ok)
+  ; Trace hits as well as sampled points: the two paths interpolate UV independently.
+  call void @pbrt_tri_fill_si(ptr @uv_order_mesh, i32 0, i32 0, %struct.Vec3f { float 0.0, float -1.0, float 0.0 }, float 1.0, float %a, float %b, float %a, ptr %si)
+  %hit_u = load float, ptr %hit_uv, align 4
+  %hit_ok = fcmp oeq float %hit_u, %expected
+  call void @c_check(i1 %hit_ok)
   %next = add nuw i32 %i, 1
   %more = icmp ult i32 %next, 257
   br i1 %more, label %loop, label %done

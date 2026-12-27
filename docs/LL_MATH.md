@@ -213,3 +213,39 @@ Seed 0 of the two reduced external scenes above also matched in each mode.
 Thus 200 paired finite PFM RGB payloads were byte-identical, not a claim
 of internal FP64 equality or of faster rendering. The earlier low-spp
 night variation is tracked separately in [#254](https://github.com/csjune/pbrt-ports/issues/254).
+
+## Night BDPT path divergence (#254)
+
+Using the same non-PGO 80×42 FP64 setup as #252, the four-seed 4 spp
+pooled MAE vs CPU v4 was 0.0052077 before the series, 0.0053761 after
+geometry, 0.0053880 after splines, unchanged after media, and 0.0054280
+at `23b2c7be`. These are successive results, not independent effects.
+
+In seed 0, replacing only `pbrt_tri_fill_si_lane` in the old generated
+renderer changed 4,233/10,080 RGB channels, versus 4,254 for the geometry
+commit. Changing only sampled-point UV, alpha or the tested BVH build
+routines changed none; the triangle distance group changed 27. Groups
+can interact. The surface change is the separate products and left-to-right
+sum in `Triangle::InteractionFromIntersection` (`v4/src/pbrt/shapes.h`).
+`core/uv_order` now checks **both** sampled and intersected triangles over
+256 inputs. Reinstating just the old hit function fails that test on O3
+x86-64-v3; the corrected FP32 suite passes 219/219.
+
+Single-thread traces of the isolated hit change reproduced both six-thread
+PFM payloads exactly. Of 13,440 paired pixel samples, 8,082 first differed
+at recorded surface UV (sometimes also the shading normal). The first
+observed discrete difference was BSDF flags/acceptance in 1,371, material
+or triangle in 289 and hit/miss in 180. These counters cover the recorded
+random walks, not all connection strategies. Example: pixel (0,7), sample
+0, mode 1, vertex 4, triangle 1990, material 14. Identical incident ray,
+position and three sampling variates; U and V each move one binary64 ULP,
+the shading normal changes and the BSDF goes from PDF 7.343607 to rejection.
+Do not restore contraction to fit a particular path.
+
+At **16 spp**, seeds 0–7, the pooled RGB MAE was 0.0039303 → 0.0040127;
+signed mean difference vs v4 was +1.709% → +1.736% (versus −3.167% →
+−3.827% at 4 spp). Separately, the mean of paired per-seed brightness
+changes, `100 * (sum(new) - sum(old)) / sum(v4)`, was +0.016 percentage
+points (approximate 95% Student t interval, 7 df: −2.541 to +2.573).
+This is consistent with sampling variation, not proof of zero bias. The
+interval assumes independent seed replicates and is not a bound on MAE.

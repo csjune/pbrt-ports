@@ -20,6 +20,40 @@ bitcode archive under Full and local ThinLTO. The probes have no OS startup
 code and must not be executed. Run each port's native unit tests separately
 for byte, return-pointer and allocator checks. See the [runtime audit](../docs/LLVM23.md#native-memory-runtime-audit).
 
+## CPU memory checks (no PGO)
+
+From the repository root, with Clang 23, its ASan runtime and `llvm-extract`:
+
+```sh
+python3 tools/check_strlen.py c
+python3 tools/check_strlen.py cpp
+```
+
+On Linux, run each **unprofiled** precision of C, cpp, LL and Zig separately:
+
+```sh
+python3 tools/check_memcheck.py "$CHECKED_PBRT" --regular "$REGULAR_PBRT"
+```
+
+`CHECKED_PBRT` must retain symbols and use instructions supported by your
+Valgrind. `--valgrind` accepts an absolute path to a separate installation.
+Use [diagnostic unwind builds](../docs/UNWIND.md) with a compatible CPU
+baseline. For example, C on x64 can use `PGO=0 UNWIND=1 BUILD_NATIVE=0`.
+With Valgrind 3.22, some LLVM 23 native instructions and even VEX `vmovq`
+forms in optimized FP64 builds were not decoded. Use a separate **diagnostic**
+compile (x86-64-v3, `-O1 -fno-vectorize -fno-slp-vectorize`, no LTO) in
+that case; do not disable explicit FMA, relax FP semantics or change release
+settings. A SIGILL is not a clean Memcheck run.
+
+The tool checks one and multiple triangle candidates, a larger 544-triangle
+BVH, tabulated subsurface scattering, a homogeneous medium, and Wavefront
+separately. Each 8×8 control uses one worker, seed 0, 2 spp and a relative
+input filename. Require normal exit, zero Memcheck errors, finite RGB and
+bit-identical PFM pixels with and without Memcheck. The optional regular
+build is compared separately and any channel differences are reported.
+This is not leak or race detection; custom arenas do not expose per-object
+redzones to Memcheck, and the BVH input does not assert a maximum stack depth.
+
 ## Automatic Release PGO
 
 Profile-guided optimization (PGO) uses execution counts to guide compiler

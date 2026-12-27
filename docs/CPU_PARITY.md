@@ -373,3 +373,31 @@ extract the instrumented function under a private symbol and test lengths
 the LLVM 23 ELF/COFF libcall checks and both non-PGO precision suites.
 Decoded RGB for 49 cases × two precisions × two ports was finite and bit
 identical before and after (ordinary surfaces 32 spp, seed 0).
+
+### Native memory checks (#200, #262)
+
+The same relative scene filename exposed a Zig current-directory buffer
+warning under Memcheck, absent with an absolute path. Zero-initializing the
+scratch buffer before the standard library's terminator search removed the
+warning without changing the resolved path. The relative-path control failed
+before the fix; 49 images per precision matched the previous regular build
+bitwise after the fix. See also #261 above for the separate C/cpp defect.
+
+Linux x64 Valgrind 3.22, non-PGO, symbol-bearing diagnostic builds, no
+suppression files added. Each cell covers the six [memory controls](../tools/README.md#cpu-memory-checks-no-pgo):
+single hit, overlapping candidates, a 544-triangle tree, tabulated BSSRDF,
+homogeneous medium, and a separate CPU Wavefront render.
+
+| Port | FP32 | FP64 | Diagnostic code generation |
+|---|---:|---:|---|
+| C | 6/6 | 6/6 | v2 + FMA Full LTO / v3 O1 scalar, no LTO |
+| cpp | 6/6 | 6/6 | v3 Full LTO / v3 O1 scalar, no LTO |
+| LL | 6/6 | 6/6 | v3 Full LTO, unwind relink |
+| Zig | 6/6 | 6/6 | v3 release with unwind |
+
+All 48 checks completed with zero reported errors, finite RGB and no bit
+differences between the instrumented run, standalone diagnostic and native
+regular build. The diagnostics had no ELF shared library dependencies.
+Earlier unsupported instruction aborts were excluded, not suppressed. This
+is bounded control coverage, not an audit of every allocator lifetime, BVH
+depth, platform or multithreaded interleaving. No PGO or official samples.

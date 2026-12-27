@@ -619,7 +619,9 @@ fn makeCanonicalPath(allocator: std.mem.Allocator, path: []const u8) std.mem.All
     if (std.fs.path.isAbsolute(path)) {
         return fs.normalizePath(allocator, path);
     }
-    var cwd_buf: [4096]u8 = undefined;
+    // On POSIX the current-path implementation searches the full buffer
+    // for a terminator. Keep its final vector load defined after getcwd.
+    var cwd_buf: [4096]u8 = @splat(0);
     const io = fs.defaultIo();
     if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |cwd_len| {
         return std.fs.path.resolve(allocator, &.{ cwd_buf[0..cwd_len], path });
@@ -3943,6 +3945,17 @@ test "ParamList.cloneToArena deep copy survives parser arena reset" {
     try t.expectEqual(@as(usize, 2), ids.len);
     try t.expectEqual(@as(i32, 7), ids[0]);
     try t.expectEqual(@as(i32, 8), ids[1]);
+}
+
+test "relative scene canonicalization uses only the cwd and filename" {
+    const t = std.testing;
+    var dir_buf: [4096]u8 = @splat(0);
+    const n = try std.Io.Dir.cwd().realPath(fs.defaultIo(), &dir_buf);
+    const expected = try std.fs.path.join(t.allocator, &.{ dir_buf[0..n], "in.pbrt" });
+    defer t.allocator.free(expected);
+    const actual = try makeCanonicalPath(t.allocator, "in.pbrt");
+    defer t.allocator.free(actual);
+    try t.expectEqualStrings(expected, actual);
 }
 
 test "include cycle detection, import hook, gzip, and toply roundtrip" {

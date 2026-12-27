@@ -448,12 +448,23 @@ static i32 slab_class_for(usize total_need) {
     return -1;
 }
 
+// Reject impossible lengths before calling mmap/mremap. A wrapped length can
+// otherwise succeed with a mapping smaller than the requested payload.
+static bool mapping_size(usize size, usize overhead, usize *total) {
+    const usize mask = SYS_PAGE_SIZE - 1u;
+    if (ckd_add(total, size, overhead) || ckd_add(total, *total, mask))
+        return false;
+    *total &= ~mask;
+    return true;
+}
+
 static void *alloc_mmap_aligned(usize size, usize align) {
     if (align < sizeof(AllocHdr))
         align = sizeof(AllocHdr);
     // Total bytes needed: align + sizeof(AllocHdr) + size, rounded up to SYS_PAGE_SIZE
-    usize overhead = align + sizeof(AllocHdr);
-    usize total = (size + overhead + (SYS_PAGE_SIZE - 1u)) & ~(usize)(SYS_PAGE_SIZE - 1u);
+    usize overhead, total;
+    if (ckd_add(&overhead, align, sizeof(AllocHdr)) || !mapping_size(size, overhead, &total))
+        return nullptr;
     void *base = sys_mmap(nullptr, total, PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!base)
@@ -699,7 +710,9 @@ void *sys_realloc(void *ptr, usize new_size) {
         if (new_size <= old_cap)
             return ptr;
         // Fast zero-copy page remapping via Linux mremap!
-        usize new_map = (new_size + offset + (SYS_PAGE_SIZE - 1u)) & ~(usize)(SYS_PAGE_SIZE - 1u);
+        usize new_map;
+        if (!mapping_size(new_size, offset, &new_map))
+            return nullptr;
         void *old_base = (u8 *)ptr - offset;
         void *new_base = sys_mremap(old_base, old_map, new_map, MREMAP_MAYMOVE);
         if (new_base) {
@@ -733,19 +746,26 @@ void *sys_arena_alloc(SysArena *a, usize size, usize align) {
         align = 8;
     if (size == 0)
         size = 1;
+    if (align & (align - 1u))
+        return nullptr;
     SysArenaChunk *c = a->head;
     if (c) {
+        // Work in remaining bytes: an overflowing end address can look in range.
         usize cur = (usize)(uintptr_t)(c->data + c->used);
-        usize aligned = (cur + (align - 1u)) & ~(align - 1u);
-        usize end = aligned + size;
-        if (end <= (usize)(uintptr_t)(c->data + c->cap)) {
-            c->used = end - (usize)(uintptr_t)c->data;
-            return (void *)(uintptr_t)aligned;
+        usize padding = (0u - cur) & (align - 1u);
+        usize available = c->cap - c->used;
+        if (padding <= available && size <= available - padding) {
+            c->used += padding + size;
+            return (void *)(uintptr_t)(cur + padding);
         }
     }
-    usize need = size + align + sizeof(SysArenaChunk);
+    usize need;
+    if (ckd_add(&need, size, align) ||
+        ckd_add(&need, need, sizeof(SysArenaChunk)))
+        return nullptr;
     usize map_sz = need > a->default_chunk_size ? need : a->default_chunk_size;
-    map_sz = (map_sz + (SYS_PAGE_SIZE - 1u)) & ~(usize)(SYS_PAGE_SIZE - 1u);
+    if (!mapping_size(map_sz, 0, &map_sz))
+        return nullptr;
     SysArenaChunk *nc = (SysArenaChunk *)sys_mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!nc)

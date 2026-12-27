@@ -35,6 +35,58 @@
 #include "sys/math.h"
 #include "sys/syscall.h"
 #include "sys/io_fmt.h"
+#include <stdlib.h>
+#include "../../tools/memory_cases.h"
+
+TEST(ZstdRuntime, MemoryBoundaries) { test_memory_boundaries(); }
+TEST(ZstdRuntime, ArenaSizeOverflow) { test_arena_size_overflow(); }
+
+TEST(ZstdRuntime, AllocationABI) {
+    // Exercise the wrappers themselves, including project-specific zero-size
+    // behavior, not the compiler's model of a hosted C library.
+    auto *volatile allocate = &::malloc;
+    auto *volatile zero = &::calloc;
+    auto *volatile resize = &::realloc;
+    auto *volatile release = &::free;
+    auto *volatile aligned = &::aligned_alloc;
+    auto *volatile posix = &::posix_memalign;
+    const size_t limit = std::numeric_limits<size_t>::max();
+    release(nullptr);
+    void *empty = allocate(0);
+    ASSERT_NE(empty, nullptr);
+    release(empty);
+    EXPECT_EQ(zero(limit / 2 + 1, 2), nullptr);
+    for (size_t n : {size_t(37), size_t(65537)}) {
+        auto *p = static_cast<unsigned char *>(resize(nullptr, n));
+        ASSERT_NE(p, nullptr);
+        for (size_t i = 0; i < n; ++i) p[i] = static_cast<unsigned char>(i + 1);
+        ASSERT_EQ(resize(p, limit), nullptr);
+        for (size_t i = 0; i < n; ++i) EXPECT_EQ(p[i], static_cast<unsigned char>(i + 1));
+        auto *q = static_cast<unsigned char *>(resize(p, n * 3));
+        ASSERT_NE(q, nullptr);
+        for (size_t i = 0; i < n; ++i) EXPECT_EQ(q[i], static_cast<unsigned char>(i + 1));
+        EXPECT_EQ(resize(q, 0), nullptr);
+        auto *z = static_cast<unsigned char *>(zero(n, 3));
+        ASSERT_NE(z, nullptr);
+        for (size_t i = 0; i < n * 3; ++i) EXPECT_EQ(z[i], 0);
+        release(z);
+    }
+    int sentinel = 0;
+    void *out = &sentinel;
+    EXPECT_EQ(posix(&out, 3, 64), 22);
+    EXPECT_EQ(out, &sentinel);
+    EXPECT_EQ(posix(&out, 64, limit), 12);
+    EXPECT_EQ(out, &sentinel);
+    ASSERT_EQ(posix(&out, 256, 127), 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(out) % 256, size_t(0));
+    release(out);
+    EXPECT_EQ(aligned(3, 96), nullptr);
+    void *page = aligned(4096, 8192);
+    ASSERT_NE(page, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(page) % 4096, size_t(0));
+    release(page);
+}
 
 struct GlobalCtorProbe {
     int magic;

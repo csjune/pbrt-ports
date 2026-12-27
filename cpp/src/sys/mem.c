@@ -785,19 +785,28 @@ void *sys_arena_alloc(SysArena *a, usize size, usize align) {
         align = 8;
     if (size == 0)
         size = 1;
+    if (align & (align - 1u))
+        return nullptr;
     SysArenaChunk *c = a->head;
     if (c) {
+        // Work in remaining bytes: an overflowing end address can look in range.
         usize cur = (usize)(uintptr_t)(c->data + c->used);
-        usize aligned = (cur + (align - 1u)) & ~(align - 1u);
-        usize end = aligned + size;
-        if (end <= (usize)(uintptr_t)(c->data + c->cap)) {
-            c->used = end - (usize)(uintptr_t)c->data;
-            return (void *)(uintptr_t)aligned;
+        usize padding = (0u - cur) & (align - 1u);
+        usize available = c->cap - c->used;
+        if (padding <= available && size <= available - padding) {
+            c->used += padding + size;
+            return (void *)(uintptr_t)(cur + padding);
         }
     }
-    usize need = size + align + sizeof(SysArenaChunk);
+    usize need;
+    if (__builtin_add_overflow(size, align, &need) ||
+        __builtin_add_overflow(need, sizeof(SysArenaChunk), &need))
+        return nullptr;
     usize map_sz = need > a->default_chunk_size ? need : a->default_chunk_size;
-    map_sz = (map_sz + (SYS_PAGE_SIZE - 1u)) & ~(usize)(SYS_PAGE_SIZE - 1u);
+    const usize mask = SYS_PAGE_SIZE - 1u;
+    if (__builtin_add_overflow(map_sz, mask, &map_sz))
+        return nullptr;
+    map_sz &= ~mask;
     SysArenaChunk *nc = (SysArenaChunk *)sys_mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!nc)

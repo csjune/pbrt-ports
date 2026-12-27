@@ -7,6 +7,7 @@
 #include "sys/test_harness.h"
 #include "sys/thread.h"
 #include "sys/types.h"
+#include "../../tools/memory_cases.h"
 
 static void test_sys_types_and_half(void) {
 #if defined(__linux__) && defined(__x86_64__)
@@ -25,6 +26,28 @@ static void test_sys_types_and_half(void) {
         EXPECT_NEAR_F32(back, vals[i], 1e-6f + 1e-3f * c_fabsf(vals[i]));
     }
     EXPECT_TRUE(c_isinff(half_to_f32(f32_to_half(1e10f))));
+}
+
+static void test_mapping_size_overflow(void) {
+    // These requests pass the small-block header check but cannot be mapped.
+    const usize limit = (usize)-1;
+    EXPECT_TRUE(sys_alloc(limit - 32) == nullptr);
+    EXPECT_TRUE(sys_alloc_zero(limit - 32) == nullptr);
+    EXPECT_TRUE(sys_alloc_aligned(limit - 4096, 4096) == nullptr);
+    EXPECT_TRUE(sys_alloc(limit - 128) == nullptr); // page rounding alone
+    u8 *p = sys_alloc(65537);
+    EXPECT_TRUE(p != nullptr);
+    if (!p) return;
+    p[0] = 13;
+    p[65536] = 71;
+    void *resized = sys_realloc(p, limit);
+    EXPECT_TRUE(resized == nullptr);
+    if (!resized) {
+        EXPECT_TRUE(p[0] == 13 && p[65536] == 71);
+        sys_free(p);
+    } else {
+        sys_free(resized);
+    }
 }
 
 static void test_sys_mem_and_arena(void) {
@@ -676,6 +699,9 @@ int c_main(int argc, char **argv) {
     c_printf("=== c23 Zero-CRT pbrt unit tests (Phase 0) ===\n");
     TEST_RUN(sys_types_and_half);
     TEST_RUN(sys_mem_and_arena);
+    TEST_RUN(memory_boundaries);
+    TEST_RUN(mapping_size_overflow);
+    TEST_RUN(arena_size_overflow);
     TEST_RUN(sys_math);
     TEST_RUN(exp4_matches_scalar);
     TEST_RUN(sys_fmt_and_parse);

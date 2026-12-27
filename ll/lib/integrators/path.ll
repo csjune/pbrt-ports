@@ -285,7 +285,7 @@ bounce_loop:
   %ro = phi %struct.Vec3f [ %ro0, %entry ], [ %nro, %diff_next ], [ %iro, %iface_pass ]
   %rd = phi %struct.Vec3f [ %rd0, %entry ], [ %nrd, %diff_next ], [ %rd, %iface_pass ]
 
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   %is_hit_e = call i1 @llvm.expect.i1(i1 %is_hit, i1 true)
   br i1 %is_hit_e, label %on_hit, label %on_miss

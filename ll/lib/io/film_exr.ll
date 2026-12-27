@@ -221,7 +221,7 @@ entry:
   %w = extractvalue %struct.Bucket %v, 1
   %splat = extractvalue %struct.Bucket %v, 2
   %s0 = fmul double %splat, %scale
-  %s1 = fmul double %s0, 0x405AB6D760000000
+  %s1 = fmul double %s0, f0x405AB6D760000000
   %nd = uitofp i64 %buckets to double
   %s2 = fmul double %s1, %nd
   %s3 = fdiv double %s2, %denom

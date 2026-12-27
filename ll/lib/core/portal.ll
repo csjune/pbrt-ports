@@ -40,7 +40,7 @@ entry:
   %yy = fmul float %y, %y
   %a = fsub float 1.0, %xx
   %b = fsub float 1.0, %yy
-  %pi2 = fmul float 0x400921FB60000000, 0x400921FB60000000
+  %pi2 = fmul float f0x40490FDB, f0x40490FDB
   %t = fmul float %a, %pi2
   %s = fmul float %t, %b
   %j = fdiv float %s, %z
@@ -50,7 +50,7 @@ entry:
 define internal float @angle(float %u) nounwind memory(none) {
 entry:
   ; With the last factor exactly one this is a portable FP32 FMA.
-  %b = call float @pbrt_sum_of_products(float %u, float 0x400921FB60000000, float 0xBFF921FB60000000, float 1.0)
+  %b = call float @pbrt_sum_of_products(float %u, float f0x40490FDB, float f0xBFC90FDB, float 1.0)
   %t = call float @lml_tanf(float %b)
   ret float %t
 }
@@ -82,8 +82,8 @@ entry:
 define internal float @axis(float %x, float %z) nounwind memory(none) {
 entry:
   %a = call float @lml_atan2f(float %x, float %z)
-  %b = fadd float %a, 0x3FF921FB60000000
-  %s = fdiv float %b, 0x400921FB60000000
+  %b = fadd float %a, f0x3FC90FDB
+  %s = fdiv float %b, f0x40490FDB
   %lo = call float @llvm.maxnum.f32(float %s, float 0.0)
   %u = call float @llvm.minnum.f32(float %lo, float 1.0)
   ret float %u
@@ -226,7 +226,7 @@ validate:
   %vy = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ab)
   %vz = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %vx, %struct.Vec3f %vy)
   %len = call float @pbrt_vec3_len(%struct.Vec3f %vz)
-  %valid = fcmp ogt float %len, 0x3FEFF7CEE0000000
+  %valid = fcmp ogt float %len, f0x3F7FBE77
   %ok = and i1 %dim, %valid
   br i1 %ok, label %size, label %fail
 size:
@@ -608,7 +608,7 @@ lookup:
   %normal = fptrunc double %integral to float
   %density = fdiv float %wt, %normal
   %pdf = fdiv float %density, %j
-  %finite = fcmp olt float %pdf, 0x7FF0000000000000
+  %finite = fcmp olt float %pdf, f0x7F800000
   %pdfok = select i1 %finite, float %pdf, float 0.0
   %rc = call float @llvm.maxnum.f32(float %r, float 0.0)
   %gc = call float @llvm.maxnum.f32(float %g, float 0.0)

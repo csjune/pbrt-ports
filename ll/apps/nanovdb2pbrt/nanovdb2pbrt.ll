@@ -172,13 +172,13 @@ emit_neg:
   %rm = call i32 @lml_buf_push_u8(ptr %buf, i8 45)
   br label %chk_inf
 chk_inf:
-  %is_inf = fcmp oeq double %av, 0x7FF0000000000000
+  %is_inf = fcmp oeq double %av, f0x7FF0000000000000
   br i1 %is_inf, label %emit_inf, label %chk_frac
 emit_inf:
   %ri = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_inf)
   ret void
 chk_frac:
-  %lt_2p52 = fcmp olt double %av, 0x4330000000000000
+  %lt_2p52 = fcmp olt double %av, f0x4330000000000000
   br i1 %lt_2p52, label %do_frac, label %chk_u64
 do_frac:
   %fl = call double @llvm.floor.f64(double %av)
@@ -211,7 +211,7 @@ fpush:
   %pf = call i32 @lml_buf_push_bytes(ptr %buf, ptr %ftmp, i32 6)
   ret void
 chk_u64:
-  %lt_1e19 = fcmp olt double %av, 0x43E158E460913D00
+  %lt_1e19 = fcmp olt double %av, f0x43E158E460913D00
   br i1 %lt_1e19, label %do_u64, label %scale_huge
 do_u64:
   %iu = fptoui double %av to i64
@@ -223,7 +223,7 @@ scale_huge:
 sh_loop:
   %sv = phi double [ %av, %scale_huge ], [ %sv1, %sh_step ]
   %nz = phi i32 [ 0, %scale_huge ], [ %nz1, %sh_step ]
-  %big = fcmp oge double %sv, 0x43ABC16D674EC800
+  %big = fcmp oge double %sv, f0x43ABC16D674EC800
   br i1 %big, label %sh_step, label %sh_emit
 sh_step:
   %sv1 = fdiv double %sv, 10.0

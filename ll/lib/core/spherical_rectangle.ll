@@ -60,7 +60,7 @@ plane:
   %edge = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p00)
   %diag = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %edge)
   %deviation = call float @pbrt_abs_dot_normal(%struct.Vec3f %diag, %struct.Vec3f %n)
-  %flat = fcmp ole float %deviation, 0x3EE4F8B580000000
+  %flat = fcmp ole float %deviation, f0x3727C5AC
   br i1 %flat, label %circle, label %no
 circle:
   %s0 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p00, %struct.Vec3f %p01)
@@ -72,18 +72,18 @@ circle:
   %delta1 = fsub float %r1, %r0
   %abs1 = call float @llvm.fabs.f32(float %delta1)
   %rel1 = fdiv float %abs1, %r0
-  %same1 = fcmp ole float %rel1, 0x3F1A36E2E0000000
+  %same1 = fcmp ole float %rel1, f0x38D1B717
   %r2 = call float @dist2(%struct.Vec3f %p10, %struct.Vec3f %center)
   %delta2 = fsub float %r2, %r0
   %abs2 = call float @llvm.fabs.f32(float %delta2)
   %rel2 = fdiv float %abs2, %r0
-  %same2 = fcmp ole float %rel2, 0x3F1A36E2E0000000
+  %same2 = fcmp ole float %rel2, f0x38D1B717
   %pair2 = and i1 %same1, %same2
   %r3 = call float @dist2(%struct.Vec3f %p11, %struct.Vec3f %center)
   %delta3 = fsub float %r3, %r0
   %abs3 = call float @llvm.fabs.f32(float %delta3)
   %rel3 = fdiv float %abs3, %r0
-  %same3 = fcmp ole float %rel3, 0x3F1A36E2E0000000
+  %same3 = fcmp ole float %rel3, f0x38D1B717
   %pair3 = and i1 %pair2, %same3
   ret i1 %pair3
 no:
@@ -277,7 +277,7 @@ entry:
   %sum1 = fadd float %g3, %g0
   %sum2 = fadd float %sum1, %g1
   %sum = fadd float %sum2, %g2
-  %excess = fsub float %sum, 0x401921FB60000000
+  %excess = fsub float %sum, f0x40C90FDB
   %area = call float @llvm.fabs.f32(float %excess)
   %invalid = fcmp oeq float %sum, 0.0
   %result = select i1 %invalid, float 0.0, float %area
@@ -316,16 +316,16 @@ entry:
   %g3 = extractvalue %struct.RectAngles %angles, 3
   %d3 = fpext float %g3 to double
   %sum3 = fadd double %sum2, %d3
-  %excess = fsub double %sum3, 0x401921FB60000000
+  %excess = fsub double %sum3, f0x401921FB60000000
   %solid = fptrunc double %excess to float
-  %tiny = fcmp olt float %solid, 0x3F50624DE0000000
+  %tiny = fcmp olt float %solid, f0x3A83126F
   br i1 %tiny, label %planar, label %angular
 planar:
   ret %struct.Vec2f %flat
 angular:
   %x = call float @pbrt_clampf(float %xv, float %x0, float %x1)
   %center = fcmp oeq float %x, 0.0
-  %xu = select i1 %center, float 0x3DDB7CDFE0000000, float %x
+  %xu = select i1 %center, float f0x2EDBE6FF, float %x
   %z2 = fmul float %z0, %z0
   %x2 = fmul float %xu, %xu
   %b0 = extractvalue %struct.RectAngles %angles, 4
@@ -351,10 +351,10 @@ angular:
   %xa = fsub float %bb, %mag
   %theta = call float @lml_atan2f(float %ya, float %xa)
   %positive = fcmp ogt float %theta, 0.0
-  %adjusted = fsub float %theta, 0x401921FB60000000
+  %adjusted = fsub float %theta, f0x40C90FDB
   %theta2 = select i1 %positive, float %adjusted, float %theta
   %iszero = fcmp oeq float %fu, 0.0
-  %au = select i1 %iszero, float 0x400921FB60000000, float %theta2
+  %au = select i1 %iszero, float f0x40490FDB, float %theta2
   %ag2 = fadd float %au, %g2
   %ag23 = fadd float %ag2, %g3
   %raw = fdiv float %ag23, %solid
@@ -404,7 +404,7 @@ entry:
   %b0 = extractvalue %struct.RectAngles %angles, 4
   %b1 = extractvalue %struct.RectAngles %angles, 5
   %gs = fadd float %g0, %g1
-  %g01 = fsub float %gs, 0x401921FB60000000
+  %g01 = fsub float %gs, f0x40C90FDB
   %g23 = fadd float %g2, %g3
   %offset = fsub float %ux, 1.0
   %tail = fmul float %offset, %g23
@@ -419,7 +419,7 @@ entry:
   %len = call float @llvm.sqrt.f32(float %len2)
   %inv = fdiv float 1.0, %len
   %s = call float @llvm.copysign.f32(float %inv, float %fu)
-  %cu = call float @pbrt_clampf(float %s, float 0xBFEFFFFFE0000000, float 0x3FEFFFFFE0000000)
+  %cu = call float @pbrt_clampf(float %s, float f0xBF7FFFFF, float f0x3F7FFFFF)
   %nc = fneg float %cu
   %cx = fmul float %nc, %z0
   %cu2 = fmul float %cu, %cu
@@ -442,7 +442,7 @@ entry:
   %hdelta = fsub float %h1, %h0
   %hv = call float @llvm.fmuladd.f32(float %uy, float %hdelta, float %h0)
   %hv2 = fmul float %hv, %hv
-  %stable = fcmp olt float %hv2, 0x3FEFFFFDE0000000
+  %stable = fcmp olt float %hv2, f0x3F7FFFEF
   br i1 %stable, label %solve, label %result
 solve:
   %yh = fmul float %hv, %dd
@@ -498,7 +498,7 @@ directions:
   %d11 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p11, %struct.Vec3f %p)
   %v11 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %d11)
   %area = call float @quad_area(%struct.Vec3f %v00, %struct.Vec3f %v10, %struct.Vec3f %v11, %struct.Vec3f %v01)
-  %large = fcmp ogt float %area, 0x3F1A36E2E0000000
+  %large = fcmp ogt float %area, f0x38D1B717
   br i1 %large, label %shading, label %fallback
 shading:
   %ns2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ns)
@@ -533,19 +533,19 @@ frame:
   br i1 %weighted, label %weights, label %generate
 weights:
   %cos00 = call float @pbrt_abs_dot_normal(%struct.Vec3f %v00, %struct.Vec3f %ns)
-  %weight00 = call float @llvm.maxnum.f32(float 0x3F847AE140000000, float %cos00)
+  %weight00 = call float @llvm.maxnum.f32(float f0x3C23D70A, float %cos00)
   %w00 = getelementptr float, ptr %w, i64 0
   store float %weight00, ptr %w00, align 4
   %cos10 = call float @pbrt_abs_dot_normal(%struct.Vec3f %v10, %struct.Vec3f %ns)
-  %weight10 = call float @llvm.maxnum.f32(float 0x3F847AE140000000, float %cos10)
+  %weight10 = call float @llvm.maxnum.f32(float f0x3C23D70A, float %cos10)
   %w10 = getelementptr float, ptr %w, i64 1
   store float %weight10, ptr %w10, align 4
   %cos01 = call float @pbrt_abs_dot_normal(%struct.Vec3f %v01, %struct.Vec3f %ns)
-  %weight01 = call float @llvm.maxnum.f32(float 0x3F847AE140000000, float %cos01)
+  %weight01 = call float @llvm.maxnum.f32(float f0x3C23D70A, float %cos01)
   %w01 = getelementptr float, ptr %w, i64 2
   store float %weight01, ptr %w01, align 4
   %cos11 = call float @pbrt_abs_dot_normal(%struct.Vec3f %v11, %struct.Vec3f %ns)
-  %weight11 = call float @llvm.maxnum.f32(float 0x3F847AE140000000, float %cos11)
+  %weight11 = call float @llvm.maxnum.f32(float f0x3C23D70A, float %cos11)
   %w11 = getelementptr float, ptr %w, i64 3
   store float %weight11, ptr %w11, align 4
   br i1 %sample, label %warp, label %inverse
@@ -574,7 +574,7 @@ generate:
   %sum1 = fadd float %g0, %g1
   %sum2 = fadd float %sum1, %g2
   %sum = fadd float %sum2, %g3
-  %solid = fsub float %sum, 0x401921FB60000000
+  %solid = fsub float %sum, f0x40C90FDB
   %positive = fcmp ogt float %solid, 0.0
   br i1 %positive, label %pdf, label %invalid
 invalid:
@@ -582,7 +582,7 @@ invalid:
 pdf:
   %quad_pdf = fdiv float 1.0, %solid
   %density = fmul float %weight, %quad_pdf
-  %small = fcmp olt float %solid, 0x3F50624DE0000000
+  %small = fcmp olt float %solid, f0x3A83126F
   br i1 %small, label %linear, label %spherical
 linear:
   %ux0 = extractvalue %struct.Vec2f %uv, 0

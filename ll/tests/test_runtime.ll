@@ -513,17 +513,17 @@ entry:
   %v2 = extractelement <4 x float> %fex4, i32 2
   %v3 = extractelement <4 x float> %fex4, i32 3
 
-  %f01 = call i1 @near_f(float %fs1, float 0x3FEAED5480000000, float 0x3EB0C6F7A0000000) ; ~0.841471, tol 1e-6
-  %f02 = call i1 @near_f(float %fc1, float 0x3FE14A2800000000, float 0x3EB0C6F7A0000000) ; ~0.540302
-  %f03 = call i1 @near_f(float %fe1, float 0x4005BF0A80000000, float 0x3EC0C6F7A0000000) ; ~2.718282
-  %f04 = call i1 @near_f(float %fl1, float 0x3FE62E4300000000, float 0x3EB0C6F7A0000000) ; ~0.693147
+  %f01 = call i1 @near_f(float %fs1, float f0x3F576AA4, float f0x358637BD) ; ~0.841471, tol 1e-6
+  %f02 = call i1 @near_f(float %fc1, float f0x3F0A5140, float f0x358637BD) ; ~0.540302
+  %f03 = call i1 @near_f(float %fe1, float f0x402DF854, float f0x360637BD) ; ~2.718282
+  %f04 = call i1 @near_f(float %fl1, float f0x3F317218, float f0x358637BD) ; ~0.693147
   %f05 = fcmp oeq float %frx, 0.75
   %f06 = icmp eq i32 %fexv, 3
-  %f07 = call i1 @near_f(float %einv, float 0x3FDE861EA0000000, float 0x3F1A36E2E0000000) ; ~0.476936, tol 1e-4
-  %f08 = call i1 @near_f(float %v0, float 1.0, float 0x3F1A36E2E0000000)
-  %f09 = call i1 @near_f(float %v1, float 0x4005BF0A80000000, float 0x3F50624DE0000000) ; tol ~1e-3
-  %f10 = call i1 @near_f(float %v2, float 0x3FD78B5640000000, float 0x3F50624DE0000000)
-  %f11 = call i1 @near_f(float %v3, float 0x401D8E64C0000000, float 0x3F60624DE0000000)
+  %f07 = call i1 @near_f(float %einv, float f0x3EF430F5, float f0x38D1B717) ; ~0.476936, tol 1e-4
+  %f08 = call i1 @near_f(float %v0, float 1.0, float f0x38D1B717)
+  %f09 = call i1 @near_f(float %v1, float f0x402DF854, float f0x3A83126F) ; tol ~1e-3
+  %f10 = call i1 @near_f(float %v2, float f0x3EBC5AB2, float f0x3A83126F)
+  %f11 = call i1 @near_f(float %v3, float f0x40EC7326, float f0x3B03126F)
   %fa1 = and i1 %f01, %f02
   %fa2 = and i1 %f03, %f04
   %fa3 = and i1 %f05, %f06
@@ -538,22 +538,22 @@ entry:
   call void @lml_sincosf(float -2.5, ptr %sc_s, ptr %sc_c)
   %scs_v = load float, ptr %sc_s, align 4
   %scc_v = load float, ptr %sc_c, align 4
-  %fe_s1 = call i1 @near_f(float %scs_v, float 0xBFE326AF00000000, float 0x3EB0C6F7A0000000)
-  %fe_c1 = call i1 @near_f(float %scc_v, float 0xBFE9A2F7E0000000, float 0x3EB0C6F7A0000000)
+  %fe_s1 = call i1 @near_f(float %scs_v, float f0xBF193578, float f0x358637BD)
+  %fe_c1 = call i1 @near_f(float %scc_v, float f0xBF4D17BF, float f0x358637BD)
   %fs_big = call float @lml_sinf(float 10000.0)
   %fc_big = call float @lml_cosf(float 10000.0)
-  %fe_sb = call i1 @near_f(float %fs_big, float 0xBFD38F2FA0000000, float 0x3EB0C6F7A0000000)
-  %fe_cb = call i1 @near_f(float %fc_big, float 0xBFEE780E80000000, float 0x3EB0C6F7A0000000)
+  %fe_sb = call i1 @near_f(float %fs_big, float f0xBE9C797D, float f0x358637BD)
+  %fe_cb = call i1 @near_f(float %fc_big, float f0xBF73C074, float f0x358637BD)
   %fexp_sub = call float @lml_expf(float -95.0)
-  %fe_sub = call i1 @near_f(float %fexp_sub, float 0x375EC80000000000, float 0x36D0000000000000)
+  %fe_sub = call i1 @near_f(float %fexp_sub, float f0x00000F64, float f0x00000008)
   %fexp_inf = call float @lml_expf(float 90.0)
-  %fe_inf = fcmp oeq float %fexp_inf, 0x7FF0000000000000
+  %fe_inf = fcmp oeq float %fexp_inf, f0x7F800000
   %fexp_z = call float @lml_expf(float -110.0)
   %fe_z = fcmp oeq float %fexp_z, 0.0
-  %flog_sub = call float @lml_logf(float 0x3730000000000000)
-  %fl_sub = call i1 @near_f(float %flog_sub, float 0xC058429940000000, float 0x3F1A36E2E0000000)
+  %flog_sub = call float @lml_logf(float f0x00000200)
+  %fl_sub = call i1 @near_f(float %flog_sub, float f0xC2C214CA, float f0x38D1B717)
   %flog_z = call float @lml_logf(float 0.0)
-  %fl_z = fcmp oeq float %flog_z, 0xFFF0000000000000
+  %fl_z = fcmp oeq float %flog_z, f0xFF800000
   %flog_neg = call float @lml_logf(float -1.0)
   %fl_neg = fcmp uno float %flog_neg, %flog_neg
   %ea1 = and i1 %fe_s1, %fe_c1
@@ -566,20 +566,20 @@ entry:
   %eb3 = and i1 %eb1, %eb2
   %eb4 = and i1 %eb3, %ea5
   ; Regression checks: expf_approx/exp4f_approx NaN/Inf/large-x, sinf(-0.0) sign, expf/logf <= 1 ULP
-  %fxf_big = call float @lml_expf_approx(float 0x4202A05F20000000) ; 1e10
-  %fxf_pinf = call float @lml_expf_approx(float 0x7FF0000000000000)
-  %fxf_ninf = call float @lml_expf_approx(float 0xFFF0000000000000)
-  %fxf_nan = call float @lml_expf_approx(float 0x7FF8000000000000)
-  %r_fxb = fcmp oeq float %fxf_big, 0x7FF0000000000000
-  %r_fxpi = fcmp oeq float %fxf_pinf, 0x7FF0000000000000
+  %fxf_big = call float @lml_expf_approx(float f0x501502F9) ; 1e10
+  %fxf_pinf = call float @lml_expf_approx(float f0x7F800000)
+  %fxf_ninf = call float @lml_expf_approx(float f0xFF800000)
+  %fxf_nan = call float @lml_expf_approx(float f0x7FC00000)
+  %r_fxb = fcmp oeq float %fxf_big, f0x7F800000
+  %r_fxpi = fcmp oeq float %fxf_pinf, f0x7F800000
   %r_fxni = fcmp oeq float %fxf_ninf, 0.0
   %r_fxn = fcmp uno float %fxf_nan, %fxf_nan
-  %fx4_edge = call <4 x float> @lml_exp4f_approx(<4 x float> <float 0x7FF8000000000000, float 0x7FF0000000000000, float 0xFFF0000000000000, float 0.0>)
+  %fx4_edge = call <4 x float> @lml_exp4f_approx(<4 x float> <float f0x7FC00000, float f0x7F800000, float f0xFF800000, float 0.0>)
   %fx4_0 = extractelement <4 x float> %fx4_edge, i32 0
   %fx4_1 = extractelement <4 x float> %fx4_edge, i32 1
   %fx4_2 = extractelement <4 x float> %fx4_edge, i32 2
   %r_fx4n = fcmp uno float %fx4_0, %fx4_0
-  %r_fx4p = fcmp oeq float %fx4_1, 0x7FF0000000000000
+  %r_fx4p = fcmp oeq float %fx4_1, f0x7F800000
   %r_fx4z = fcmp oeq float %fx4_2, 0.0
   %snz = call float @lml_sinf(float -0.0)
   %snz_b = bitcast float %snz to i32
@@ -588,10 +588,10 @@ entry:
   %sc_nz = load float, ptr %sc_s, align 4
   %sc_nz_b = bitcast float %sc_nz to i32
   %r_scnz = icmp eq i32 %sc_nz_b, -2147483648
-  %e_ulp = call float @lml_expf(float 0xC003603060000000) ; -2.42196727
-  %r_eulp = call i1 @near_f(float %e_ulp, float 0x3FB6B81D20000000, float 0x3E45798EE0000000) ; tol 1e-8 (<= 1 ULP)
-  %l_ulp = call float @lml_logf(float 0x3FE8F70220000000) ; 0.78015238
-  %r_lulp = call i1 @near_f(float %l_ulp, float 0xBFCFC72E40000000, float 0x3E45798EE0000000) ; tol 1e-8 (<= 1 ULP)
+  %e_ulp = call float @lml_expf(float f0xC01B0183) ; -2.42196727
+  %r_eulp = call i1 @near_f(float %e_ulp, float f0x3DB5C0E9, float f0x322BCC77) ; tol 1e-8 (<= 1 ULP)
+  %l_ulp = call float @lml_logf(float f0x3F47B811) ; 0.78015238
+  %r_lulp = call i1 @near_f(float %l_ulp, float f0xBE7E3972, float f0x322BCC77) ; tol 1e-8 (<= 1 ULP)
   %ra0 = and i1 %r_fxb, %r_fxpi
   %ra1 = and i1 %r_fxni, %r_fxn
   %ra2 = and i1 %r_fx4n, %r_fx4p

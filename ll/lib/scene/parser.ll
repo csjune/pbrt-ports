@@ -3530,7 +3530,7 @@ inv_done:
 
 define internal float @cond_refl_to_k1(float %r_in) nounwind memory(none) alwaysinline {
 entry:
-  %r = call float @pbrt_clampf(float %r_in, float 0.0, float 0x3FEFFF2E40000000) ; [0, 0.9999]
+  %r = call float @pbrt_clampf(float %r_in, float 0.0, float f0x3F7FF972) ; [0, 0.9999]
   %omr = fsub float 1.0, %r
   %sr = call float @llvm.sqrt.f32(float %r)
   %somr = call float @llvm.sqrt.f32(float %omr)
@@ -3699,8 +3699,8 @@ chk_cond:
 
 m_cond:
   store i32 1, ptr %f0, align 4
-  %fb_ce = call %struct.Vec3f @pbrt_vec3_make(float 0x3FC99999A0000000, float 0x3FECCCCCC0000000, float 1.5)
-  %fb_ck = call %struct.Vec3f @pbrt_vec3_make(float 0x4008CCCCC0000000, float 0x4003333340000000, float 0x3FFE666660000000)
+  %fb_ce = call %struct.Vec3f @pbrt_vec3_make(float f0x3E4CCCCD, float f0x3F666666, float 1.5)
+  %fb_ck = call %struct.Vec3f @pbrt_vec3_make(float f0x40466666, float f0x4019999A, float f0x3FF33333)
   %def_ce = call %struct.Vec3f @parser_named_spec_rgb(ptr @k_cu_eta, %struct.Vec3f %fb_ce)
   %def_ck = call %struct.Vec3f @parser_named_spec_rgb(ptr @k_cu_k, %struct.Vec3f %fb_ck)
   %c_p_eta = call ptr @pbrt_pl_find(ptr %pl, ptr @k_eta)
@@ -3822,7 +3822,7 @@ m_cd:
   %rcdv = call float @pbrt_pl_get_float(ptr %pl, ptr @k_vroughness, float %rcd1)
   %ecd0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float 1.5)
   %ecd1 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_if_eta, float %ecd0)
-  %th_cd = call float @pbrt_pl_get_float(ptr %pl, ptr @k_thickness, float 0x3F847AE140000000) ; 0.01
+  %th_cd = call float @pbrt_pl_get_float(ptr %pl, ptr @k_thickness, float f0x3C23D70A) ; 0.01
   store float %rcdu, ptr %f7, align 4
   store float %rcdv, ptr %f8, align 4
   store float %ecd1, ptr %f9, align 4
@@ -3838,8 +3838,8 @@ chk_cc:
 
 m_cc:
   store i32 5, ptr %f0, align 4
-  %fb_cce = call %struct.Vec3f @pbrt_vec3_make(float 0x3FC99999A0000000, float 0x3FECCCCCC0000000, float 1.5)
-  %fb_cck = call %struct.Vec3f @pbrt_vec3_make(float 0x4008CCCCC0000000, float 0x4003333340000000, float 0x3FFE666660000000)
+  %fb_cce = call %struct.Vec3f @pbrt_vec3_make(float f0x3E4CCCCD, float f0x3F666666, float 1.5)
+  %fb_cck = call %struct.Vec3f @pbrt_vec3_make(float f0x40466666, float f0x4019999A, float f0x3FF33333)
   %def_cce = call %struct.Vec3f @parser_named_spec_rgb(ptr @k_cu_eta, %struct.Vec3f %fb_cce)
   %def_cck = call %struct.Vec3f @parser_named_spec_rgb(ptr @k_cu_k, %struct.Vec3f %fb_cck)
   %cc_pe0 = call ptr @pbrt_pl_find(ptr %pl, ptr @k_eta)
@@ -3896,7 +3896,7 @@ m_cc_st:
   %r_top = call float @pbrt_pl_get_float(ptr %pl, ptr @k_if_rough, float %r_top0)
   %r_bot = call float @pbrt_pl_get_float(ptr %pl, ptr @k_cd_rough, float 0.0)
   %ecc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_if_eta, float 1.5)
-  %th_cc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_thickness, float 0x3F847AE140000000)
+  %th_cc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_thickness, float f0x3C23D70A)
   store float %r_top, ptr %f7, align 4
   store float %r_bot, ptr %f8, align 4
   store float %ecc, ptr %f9, align 4
@@ -3955,10 +3955,10 @@ chk_hair:
 
 m_hair:
   store i32 7, ptr %f0, align 4
-  %bm = call float @pbrt_pl_get_float(ptr %pl, ptr @k_beta_m, float 0x3FD3333340000000) ; 0.3
-  %bn = call float @pbrt_pl_get_float(ptr %pl, ptr @k_beta_n, float 0x3FD3333340000000) ; 0.3
+  %bm = call float @pbrt_pl_get_float(ptr %pl, ptr @k_beta_m, float f0x3E99999A) ; 0.3
+  %bn = call float @pbrt_pl_get_float(ptr %pl, ptr @k_beta_n, float f0x3E99999A) ; 0.3
   %alp = call float @pbrt_pl_get_float(ptr %pl, ptr @k_alpha, float 2.0)
-  %eh = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float 0x3FF8CCCCC0000000) ; 1.55
+  %eh = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float f0x3FC66666) ; 1.55
   store float %bm, ptr %f7, align 4
   store float %bn, ptr %f8, align 4
   store float %eh, ptr %f9, align 4
@@ -4002,7 +4002,7 @@ m_hair_conc:
   %h_no_eum = icmp eq ptr %h_p_eum, null
   %h_has_phe = icmp ne ptr %h_p_phe, null
   %h_phe_only = and i1 %h_no_eum, %h_has_phe
-  %h_eum_def = select i1 %h_phe_only, float 0.0, float 0x3FF4CCCCC0000000 ; 1.3
+  %h_eum_def = select i1 %h_phe_only, float 0.0, float f0x3FA66666 ; 1.3
   %eum = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eumelanin, float %h_eum_def)
   %phe = call float @pbrt_pl_get_float(ptr %pl, ptr @k_pheomelanin, float 0.0)
   %hp = call %struct.Vec3f @pbrt_vec3_make(float %eum, float %phe, float %alp)
@@ -4069,8 +4069,8 @@ m_sss:
   store i32 10, ptr %f0, align 4
   %sss_sc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_scale, float 1.0)
   %g_s0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_g, float 0.0)
-  %sss_def_sa = call %struct.Vec3f @pbrt_vec3_make(float 0x3F5205BC00000000, float 0x3F63A92A40000000, float 0x3F8CAC0840000000) ; (0.0011, 0.0024, 0.014)
-  %sss_def_ss = call %struct.Vec3f @pbrt_vec3_make(float 0x4004666660000000, float 0x4009AE1480000000, float 0x400E28F5C0000000) ; (2.55, 3.21, 3.77)
+  %sss_def_sa = call %struct.Vec3f @pbrt_vec3_make(float f0x3A902DE0, float f0x3B1D4952, float f0x3C656042) ; (0.0011, 0.0024, 0.014)
+  %sss_def_ss = call %struct.Vec3f @pbrt_vec3_make(float f0x40233333, float f0x404D70A4, float f0x407147AE) ; (2.55, 3.21, 3.77)
   ; Case 1: named preset
   %sss_nm = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_name, ptr null)
   %sss_ok = call i32 @pbrt_measured_sss_preset(ptr %sss_nm, ptr %sss_sa, ptr %sss_ss)
@@ -4133,7 +4133,7 @@ sss_apply:
   %rs0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_roughness, float 0.0)
   %rsu = call float @pbrt_pl_get_float(ptr %pl, ptr @k_uroughness, float %rs0)
   %rsv = call float @pbrt_pl_get_float(ptr %pl, ptr @k_vroughness, float %rs0)
-  %eta_s = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float 0x3FF547AE20000000) ; 1.33
+  %eta_s = call float @pbrt_pl_get_float(ptr %pl, ptr @k_eta, float f0x3FAA3D71) ; 1.33
   store float %rsu, ptr %f7, align 4
   store float %rsv, ptr %f8, align 4
   store float %eta_s, ptr %f9, align 4
@@ -4330,10 +4330,10 @@ crop_bounds:
   %acx1 = call float @llvm.fabs.f32(float %cx1_r)
   %acy0 = call float @llvm.fabs.f32(float %cy0_r)
   %acy1 = call float @llvm.fabs.f32(float %cy1_r)
-  %fc0 = fcmp olt float %acx0, 0x7FF0000000000000
-  %fc1 = fcmp olt float %acx1, 0x7FF0000000000000
-  %fc2 = fcmp olt float %acy0, 0x7FF0000000000000
-  %fc3 = fcmp olt float %acy1, 0x7FF0000000000000
+  %fc0 = fcmp olt float %acx0, f0x7F800000
+  %fc1 = fcmp olt float %acx1, f0x7F800000
+  %fc2 = fcmp olt float %acy0, f0x7F800000
+  %fc3 = fcmp olt float %acy1, f0x7F800000
   %fc01 = and i1 %fc0, %fc1
   %fc23 = and i1 %fc2, %fc3
   %fc_ok = and i1 %fc01, %fc23
@@ -4712,7 +4712,7 @@ pwr_calc:
   %ts_m = select i1 %is_ts, float 2.0, float 1.0
   %ke_base = fmul float %ke_img, %ts_m
   %ke0 = fmul float %ke_base, %area_pw
-  %ke = fmul float %ke0, 0x400921FB60000000 ; Pi
+  %ke = fmul float %ke0, f0x40490FDB ; Pi
   %ke_ok = fcmp ogt float %ke, 0.0
   br i1 %ke_ok, label %pwr_scale, label %clr_pwr
 pwr_scale:
@@ -5112,7 +5112,7 @@ v_step:
   %tan_n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %tan)
   %ty = extractvalue %struct.Vec3f %tan_n, 1
   %aty = call float @llvm.fabs.f32(float %ty)
-  %use_x = fcmp ogt float %aty, 0x3FECCCCCC0000000 ; 0.9
+  %use_x = fcmp ogt float %aty, f0x3F666666 ; 0.9
   %up_y = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 1.0, float 0.0)
   %up_x = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
   %up = select i1 %use_x, %struct.Vec3f %up_x, %struct.Vec3f %up_y
@@ -5555,7 +5555,7 @@ entry:
 try_rib:
   %wd0 = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %tan_obj, %struct.Vec3f %n_obj)
   %wdl = call float @pbrt_vec3_len(%struct.Vec3f %wd0)
-  %wd_ok = fcmp ogt float %wdl, 0x3E7AD7F2A0000000 ; 1e-7
+  %wd_ok = fcmp ogt float %wdl, f0x33D6BF95 ; 1e-7
   br i1 %wd_ok, label %rib_sc, label %try_tan
 rib_sc:
   %inv_wdl = fdiv float 1.0, %wdl
@@ -5565,7 +5565,7 @@ rib_sc:
   ret float %mwl
 try_tan:
   %tl = call float @pbrt_vec3_len(%struct.Vec3f %tan_obj)
-  %t_ok = fcmp ogt float %tl, 0x3E7AD7F2A0000000
+  %t_ok = fcmp ogt float %tl, f0x33D6BF95
   br i1 %t_ok, label %use_frame, label %fallback
 use_frame:
   %inv_tl = fdiv float 1.0, %tl
@@ -5592,7 +5592,7 @@ fallback:
   %sx0 = fmul float %lx, %lx
   %sx1 = call float @llvm.fmuladd.f32(float %ly, float %ly, float %sx0)
   %sx2 = call float @llvm.fmuladd.f32(float %lz, float %lz, float %sx1)
-  %savg = fmul float %sx2, 0x3FD5555560000000 ; / 3.0
+  %savg = fmul float %sx2, f0x3EAAAAAB ; / 3.0
   %sfb = call float @llvm.sqrt.f32(float %savg)
   ret float %sfb
 }
@@ -6059,7 +6059,7 @@ do_quad:
   %qrad = call float @pbrt_pl_get_float(ptr %pl, ptr @k_radius, float 1.0)
   %pm_deg = call float @pbrt_pl_get_float(ptr %pl, ptr @k_phimax, float 360.0)
   %pm_cl = call float @pbrt_clampf(float %pm_deg, float 0.0, float 360.0)
-  %pm_rad = fmul float %pm_cl, 0x3F91DF46A0000000
+  %pm_rad = fmul float %pm_cl, f0x3C8EFA35
   store float %qrad, ptr %sf2, align 4
   store float %pm_rad, ptr %sf5, align 4
   br i1 %bsph, label %q_sph, label %q_chk_dsk
@@ -6203,8 +6203,8 @@ cv_seg_body:
 cv_conv_bez:
   br i1 %deg_2, label %cv_bez2, label %cv_bez3
 cv_bez2:
-  %eb_q1 = call %struct.Vec3f @curve_lerp3(float 0x3FE5555560000000, %struct.Vec3f %ip0, %struct.Vec3f %ip1)
-  %eb_q2 = call %struct.Vec3f @curve_lerp3(float 0x3FD5555560000000, %struct.Vec3f %ip1, %struct.Vec3f %ip2)
+  %eb_q1 = call %struct.Vec3f @curve_lerp3(float f0x3F2AAAAB, %struct.Vec3f %ip0, %struct.Vec3f %ip1)
+  %eb_q2 = call %struct.Vec3f @curve_lerp3(float f0x3EAAAAAB, %struct.Vec3f %ip1, %struct.Vec3f %ip2)
   br label %cv_got_q
 cv_bez3:
   %ip3_b = call %struct.Vec3f @curve_load_pt(ptr %cp_f, i32 %off3)
@@ -6215,15 +6215,15 @@ cv_conv_bsp:
 cv_bsp2:
   %bs_p11 = call %struct.Vec3f @curve_lerp3(float 0.5, %struct.Vec3f %ip0, %struct.Vec3f %ip1)
   %bs_p22 = call %struct.Vec3f @curve_lerp3(float 0.5, %struct.Vec3f %ip1, %struct.Vec3f %ip2)
-  %bs2_q1 = call %struct.Vec3f @curve_lerp3(float 0x3FE5555560000000, %struct.Vec3f %bs_p11, %struct.Vec3f %ip1)
-  %bs2_q2 = call %struct.Vec3f @curve_lerp3(float 0x3FD5555560000000, %struct.Vec3f %ip1, %struct.Vec3f %bs_p22)
+  %bs2_q1 = call %struct.Vec3f @curve_lerp3(float f0x3F2AAAAB, %struct.Vec3f %bs_p11, %struct.Vec3f %ip1)
+  %bs2_q2 = call %struct.Vec3f @curve_lerp3(float f0x3EAAAAAB, %struct.Vec3f %ip1, %struct.Vec3f %bs_p22)
   br label %cv_got_q
 cv_bsp3:
   %ip3_s = call %struct.Vec3f @curve_load_pt(ptr %cp_f, i32 %off3)
-  %p122 = call %struct.Vec3f @curve_lerp3(float 0x3FE5555560000000, %struct.Vec3f %ip0, %struct.Vec3f %ip1)
-  %p223 = call %struct.Vec3f @curve_lerp3(float 0x3FD5555560000000, %struct.Vec3f %ip1, %struct.Vec3f %ip2)
-  %p233 = call %struct.Vec3f @curve_lerp3(float 0x3FE5555560000000, %struct.Vec3f %ip1, %struct.Vec3f %ip2)
-  %p334 = call %struct.Vec3f @curve_lerp3(float 0x3FD5555560000000, %struct.Vec3f %ip2, %struct.Vec3f %ip3_s)
+  %p122 = call %struct.Vec3f @curve_lerp3(float f0x3F2AAAAB, %struct.Vec3f %ip0, %struct.Vec3f %ip1)
+  %p223 = call %struct.Vec3f @curve_lerp3(float f0x3EAAAAAB, %struct.Vec3f %ip1, %struct.Vec3f %ip2)
+  %p233 = call %struct.Vec3f @curve_lerp3(float f0x3F2AAAAB, %struct.Vec3f %ip1, %struct.Vec3f %ip2)
+  %p334 = call %struct.Vec3f @curve_lerp3(float f0x3EAAAAAB, %struct.Vec3f %ip2, %struct.Vec3f %ip3_s)
   %p222 = call %struct.Vec3f @curve_lerp3(float 0.5, %struct.Vec3f %p122, %struct.Vec3f %p223)
   %p333 = call %struct.Vec3f @curve_lerp3(float 0.5, %struct.Vec3f %p233, %struct.Vec3f %p334)
   br label %cv_got_q
@@ -6307,11 +6307,11 @@ cv_widths:
   %t_chord = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q3, %struct.Vec3f %q0)
   %t0_raw = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q1, %struct.Vec3f %q0)
   %t0_l = call float @pbrt_vec3_len(%struct.Vec3f %t0_raw)
-  %t0_ok = fcmp ogt float %t0_l, 0x3E7AD7F2A0000000
+  %t0_ok = fcmp ogt float %t0_l, f0x33D6BF95
   %tan0 = select i1 %t0_ok, %struct.Vec3f %t0_raw, %struct.Vec3f %t_chord
   %t1_raw = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q3, %struct.Vec3f %q2)
   %t1_l = call float @pbrt_vec3_len(%struct.Vec3f %t1_raw)
-  %t1_ok = fcmp ogt float %t1_l, 0x3E7AD7F2A0000000
+  %t1_ok = fcmp ogt float %t1_l, f0x33D6BF95
   %tan1 = select i1 %t1_ok, %struct.Vec3f %t1_raw, %struct.Vec3f %t_chord
   %ws0 = call float @curve_width_scale(ptr %ctm_m, %struct.Vec3f %tan0, i1 %bc_rib, %struct.Vec3f %rn0)
   %ws1 = call float @curve_width_scale(ptr %ctm_m, %struct.Vec3f %tan1, i1 %bc_rib, %struct.Vec3f %rn1)
@@ -6655,7 +6655,7 @@ homo_norm_le:
 homo_le_flt:
   ; ConstantSpectrum(c): Y = c * CIE_Y_integral, so normalize Le to (1,1,1) and scale by 1/CIE_Y_integral.
   store %struct.Vec3f %one, ptr %f5, align 4
-  %lsc_cf = fmul float %lsc_v, 0x3F832A7320000000
+  %lsc_cf = fmul float %lsc_v, f0x3C195399
   store float %lsc_cf, ptr %f7, align 4
   br label %reg_med
 homo_le_chk_sp:
@@ -6678,7 +6678,7 @@ homo_le_sp_nm:
 homo_le_sp_y:
   %sp_yv = call float @pbrt_spectrum_pairs_to_y(ptr %sp_pairs, i32 %sp_nfv)
   %sp_yok = fcmp ogt float %sp_yv, 0.0
-  %sp_den = fmul float %sp_yv, 0x405AB6D760000000 ; CIE_Y_integral
+  %sp_den = fmul float %sp_yv, f0x42D5B6BB ; CIE_Y_integral
   %sp_sc = fdiv float %lsc_v, %sp_den
   %sp_sc_f = select i1 %sp_yok, float %sp_sc, float %lsc_v
   store float %sp_sc_f, ptr %f7, align 4
@@ -6690,13 +6690,13 @@ homo_le_sp_pr:
   %pr_f = load ptr, ptr %pr_fp, align 8
   %pr_yv = call float @pbrt_spectrum_pairs_to_y(ptr %pr_f, i32 %pr_c)
   %pr_yok = fcmp ogt float %pr_yv, 0.0
-  %pr_den = fmul float %pr_yv, 0x405AB6D760000000
+  %pr_den = fmul float %pr_yv, f0x42D5B6BB
   %pr_sc = fdiv float %lsc_v, %pr_den
   %pr_sc_f = select i1 %pr_yok, float %pr_sc, float %lsc_v
   store float %pr_sc_f, ptr %f7, align 4
   br label %reg_med
 homo_le_cie:
-  %lsc_h_norm = fmul float %lsc_v, 0x3F832A7320000000 ; / CIE_Y_integral
+  %lsc_h_norm = fmul float %lsc_v, f0x3C195399 ; / CIE_Y_integral
   store float %lsc_h_norm, ptr %f7, align 4
   br label %reg_med
 
@@ -6781,7 +6781,7 @@ ug_chk_le:
   br i1 %has_leu, label %ug_set_le, label %ug_build
 ug_set_le:
   store i32 1, ptr %f21, align 4
-  %lsc_u_norm = fmul float %lsc_v, 0x3F832A7320000000
+  %lsc_u_norm = fmul float %lsc_v, f0x3C195399
   store float %lsc_u_norm, ptr %f7, align 4
   br label %ug_build
 ug_build:
@@ -6875,7 +6875,7 @@ rg_cp_le_ok:
   call void @llvm.memcpy.p0.p0.i64(ptr %dst_ler, ptr %lef_r, i64 %rbytes, i1 false)
   store ptr %dst_ler, ptr %f19, align 8
   store i32 1, ptr %f21, align 4
-  %lsc_r_norm = fmul float %lsc_v, 0x3F832A7320000000 ; / CIE_Y_integral
+  %lsc_r_norm = fmul float %lsc_v, f0x3C195399 ; / CIE_Y_integral
   store float %lsc_r_norm, ptr %f7, align 4
   br label %rg_build
 
@@ -6962,7 +6962,7 @@ nv_chk_le:
   br i1 %has_lenv, label %nv_set_le, label %nv_build
 nv_set_le:
   store i32 1, ptr %f21, align 4
-  %lsc_nv_n = fmul float %lsc_v, 0x3F832A7320000000
+  %lsc_nv_n = fmul float %lsc_v, f0x3C195399
   store float %lsc_nv_n, ptr %f7, align 4
   br label %nv_build
 nv_build:
@@ -7090,7 +7090,7 @@ rgb:
   %one = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 1.0, float 1.0)
   %v = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr %name, %struct.Vec3f %one)
   %space = call ptr @literal_rgb_space(ptr %pl, ptr %name, ptr %cs)
-  %norm = fmul float %scale, 0x3F832A7320000000 ; / CIE_Y_integral
+  %norm = fmul float %scale, f0x3C195399 ; / CIE_Y_integral
   store float %norm, ptr %scalep, align 4
   store %struct.Vec3f %v, ptr %rgbp, align 4
   store ptr %space, ptr %source, align 8
@@ -7141,7 +7141,7 @@ entry:
   %zero = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
   %z1 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %sc_in = call float @pbrt_pl_get_float(ptr %pl, ptr @k_scale, float 1.0)
-  %scale_eff = fmul float %sc_in, 0x3F832A7320000000 ; / CIE_Y_integral
+  %scale_eff = fmul float %sc_in, f0x3C195399 ; / CIE_Y_integral
   store float %scale_eff, ptr %f3, align 4
 
   %is_pt = call i32 @lml_str_eq(ptr %ltype, ptr @k_point)
@@ -7155,7 +7155,7 @@ do_point:
   store %struct.Vec3f %pos_pt, ptr %f4, align 4
   %pt_pwr = call float @pbrt_pl_get_float(ptr %pl, ptr @k_power, float -1.0)
   %pt_hp = fcmp ogt float %pt_pwr, 0.0
-  %pt_pf = fmul float %pt_pwr, 0x3FB45F3060000000 ; / (4*Pi)
+  %pt_pf = fmul float %pt_pwr, f0x3DA2F983 ; / (4*Pi)
   %pt_sc_p = fmul float %sc_in, %pt_pf
   %pt_sc_f = select i1 %pt_hp, float %pt_sc_p, float %sc_in
   br label %add_I
@@ -7176,8 +7176,8 @@ do_spot:
   %ca_deg = call float @pbrt_pl_get_float(ptr %pl, ptr @k_coneangle, float 30.0)
   %cd_deg = call float @pbrt_pl_get_float(ptr %pl, ptr @k_conedelta, float 5.0)
   %cf_deg = fsub float %ca_deg, %cd_deg
-  %ca_rad = fmul float %ca_deg, 0x3F91DF46A0000000
-  %cf_rad = fmul float %cf_deg, 0x3F91DF46A0000000
+  %ca_rad = fmul float %ca_deg, f0x3C8EFA35
+  %cf_rad = fmul float %cf_deg, f0x3C8EFA35
   %cos_tot = call float @lml_cosf(float %ca_rad)
   %cos_fal = call float @lml_cosf(float %cf_rad)
   store %struct.Vec3f %pw_fr, ptr %f4, align 4
@@ -7189,7 +7189,7 @@ do_spot:
   %sp_t0 = fsub float 1.0, %cos_fal
   %sp_t1 = fsub float %cos_fal, %cos_tot
   %sp_t2 = call float @llvm.fmuladd.f32(float 0.5, float %sp_t1, float %sp_t0)
-  %sp_ke = fmul float 0x401921FB60000000, %sp_t2 ; 2*Pi * (...)
+  %sp_ke = fmul float f0x40C90FDB, %sp_t2 ; 2*Pi * (...)
   %sp_ke_ok = fcmp ogt float %sp_ke, 0.0
   %sp_do = and i1 %sp_hp, %sp_ke_ok
   %sp_rat = fdiv float %sp_pwr, %sp_ke
@@ -7254,7 +7254,7 @@ pr_read:
 pr_store:
   %iid_pr = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_pr)
   %fov_pr = call float @pbrt_pl_get_float(ptr %pl, ptr @k_fov, float 90.0)
-  %hfov_r = fmul float %fov_pr, 0x3F81DF46A0000000 ; * pi / 360
+  %hfov_r = fmul float %fov_pr, f0x3C0EFA35 ; * pi / 360
   %thf_pr = call float @lml_tanf(float %hfov_r)
   %pr_wp = getelementptr %struct.PbrtImage, ptr %img_pr, i64 0, i32 0
   %pr_hp = getelementptr %struct.PbrtImage, ptr %img_pr, i64 0, i32 1
@@ -7413,7 +7413,7 @@ gn_calc_pw:
   %gn_him = icmp ne ptr %gn_im, null
   br i1 %gn_him, label %gn_pw_img, label %gn_pw_const
 gn_pw_const:
-  %gn_cp = fmul float %gn_pwr, 0x3FB45F3060000000 ; / (4*Pi)
+  %gn_cp = fmul float %gn_pwr, f0x3DA2F983 ; / (4*Pi)
   %gn_sc_c = fmul float %sc_in, %gn_cp
   br label %gn_pw_fin
 gn_pw_img:
@@ -7445,7 +7445,7 @@ gn_rgb:
   %gn_c2 = call float @pbrt_image_get_channel(ptr %gn_im, i32 %gnx, i32 %gny, i32 2, i32 1)
   %gn_rg = fadd float %gn_c0, %gn_c1
   %gn_rgb_s = fadd float %gn_rg, %gn_c2
-  %gn_lum3 = fmul float %gn_rgb_s, 0x3FD5555560000000
+  %gn_lum3 = fmul float %gn_rgb_s, f0x3EAAAAAB
   br label %gn_px_n
 gn_px_n:
   %gn_yv = phi float [ %gn_c0, %gn_px_b ], [ %gn_lum3, %gn_rgb ]
@@ -7458,7 +7458,7 @@ gn_py_n:
 gn_pw_done:
   %gn_npix = fmul float %gn_wf, %gn_hf
   %gn_avg = fdiv float %gn_sy, %gn_npix
-  %gn_ke = fmul float 0x402921FB60000000, %gn_avg ; 4*Pi * avg
+  %gn_ke = fmul float f0x41490FDB, %gn_avg ; 4*Pi * avg
   %gn_ke_ok = fcmp ogt float %gn_ke, 0.0
   %gn_rat = fdiv float %gn_pwr, %gn_ke
   %gn_sc_i = fmul float %sc_in, %gn_rat
@@ -7567,7 +7567,7 @@ ie_py_n:
 ie_done:
   %ie_npix = fmul float %ie_wf, %ie_hf
   %ie_avg = fdiv float %ie_sy, %ie_npix
-  %ie_ke = fmul float 0x402921FB60000000, %ie_avg ; 4*Pi * avg
+  %ie_ke = fmul float f0x41490FDB, %ie_avg ; 4*Pi * avg
   %ie_ok = fcmp ogt float %ie_ke, 0.0
   br i1 %ie_ok, label %ie_store, label %inf_chk_ptl
 ie_store:
@@ -7619,7 +7619,7 @@ fail_img_inf:
 do_unif_inf:
   %ui_ev = call float @pbrt_pl_get_float(ptr %pl, ptr @k_illuminance, float -1.0)
   %ui_he = fcmp ogt float %ui_ev, 0.0
-  %ui_ev_sc = fmul float %ui_ev, 0x3FD45F3060000000 ; / Pi
+  %ui_ev_sc = fmul float %ui_ev, f0x3EA2F983 ; / Pi
   %ui_sc_p = fmul float %sc_in, %ui_ev_sc
   %ui_sc_f = select i1 %ui_he, float %ui_sc_p, float %sc_in
   ; If "point3 portal" is specified without filename, build a 1x1 Float image matching pbrt-v4 lights.cpp:1571-1592
@@ -7653,7 +7653,7 @@ unif_ptl_ok:
   call void @pbrt_image_set_channel(ptr %img_up, i32 0, i32 0, i32 2, float %ub)
   %iid_up = call i32 @pbrt_scene_add_image(ptr %sc, ptr %img_up)
   store %struct.Vec3f %L_ptl, ptr %f2, align 4
-  %up_sc_e = fmul float %ui_sc_f, 0x3F832A7320000000 ; / CIE_Y_integral
+  %up_sc_e = fmul float %ui_sc_f, f0x3C195399 ; / CIE_Y_integral
   store float %up_sc_e, ptr %f3, align 4
   store ptr %img_up, ptr %f11, align 8
   br label %set_ptl
@@ -7910,7 +7910,7 @@ pt_marble:
   %moct = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_octaves, i32 8)
   %mom = call float @pbrt_pl_get_float(ptr %pl, ptr @k_roughness, float 0.5)
   %msc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_scale, float 1.0)
-  %mvar = call float @pbrt_pl_get_float(ptr %pl, ptr @k_variation, float 0x3FC99999A0000000)
+  %mvar = call float @pbrt_pl_get_float(ptr %pl, ptr @k_variation, float f0x3E4CCCCD)
   store i32 %moct, ptr %pd3, align 4
   store float %mom, ptr %pd8, align 4
   store float %msc, ptr %pd9, align 4
@@ -8624,7 +8624,7 @@ des_parse:
 des_set:
   %des_v = load float, ptr %opt_fv, align 4
   %des_pos = fcmp ogt float %des_v, 0.0
-  %des_fin = fcmp olt float %des_v, 0x7FF0000000000000
+  %des_fin = fcmp olt float %des_v, f0x7F800000
   %des_valid = and i1 %des_pos, %des_fin
   br i1 %des_valid, label %des_store, label %des_skip
 des_store:
@@ -9012,7 +9012,7 @@ cam_sph_eq:
 cam_fov_ok:
   %fov = phi float [ %fov_raw, %cam_params ], [ 0.0, %cam_sph_map ], [ %sph_f, %cam_sph_eq ]
   %lr = call float @pbrt_pl_get_float(ptr %pl, ptr @k_lensradius, float 0.0)
-  %fd = call float @pbrt_pl_get_float(ptr %pl, ptr @k_focaldistance, float 0x412E848000000000)
+  %fd = call float @pbrt_pl_get_float(ptr %pl, ptr @k_focaldistance, float f0x49742400)
   %s0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_shutteropen, float 0.0)
   %s1 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_shutterclose, float 1.0)
   %cfovp = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 18
@@ -9223,9 +9223,9 @@ int_p_ao:
   br label %int_chk_ls
 int_p_mlt:
   %mlt_bs = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_bootstrapsamples, i32 100000)
-  %mlt_sig = call float @pbrt_pl_get_float(ptr %pl, ptr @k_sigma, float 0x3F847AE140000000)
+  %mlt_sig = call float @pbrt_pl_get_float(ptr %pl, ptr @k_sigma, float f0x3C23D70A)
   %mlt_nc = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_chains, i32 1000)
-  %mlt_lp = call float @pbrt_pl_get_float(ptr %pl, ptr @k_largestepprobability, float 0x3FD3333340000000)
+  %mlt_lp = call float @pbrt_pl_get_float(ptr %pl, ptr @k_largestepprobability, float f0x3E99999A)
   %nc_good = icmp sgt i32 %mlt_nc, 0
   %bs_good = icmp sgt i32 %mlt_bs, 0
   %counts_good = and i1 %nc_good, %bs_good
@@ -9329,7 +9329,7 @@ st_ofn:
 film_res:
   %xr = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_xresolution, i32 1280)
   %yr = call i32 @pbrt_pl_get_int(ptr %pl, ptr @k_yresolution, i32 720)
-  %mc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_maxcomponentvalue, float 0x7FF0000000000000)
+  %mc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_maxcomponentvalue, float f0x7F800000)
   %f_iso = call float @pbrt_pl_get_float(ptr %pl, ptr @k_iso, float 100.0)
   %f_diag = call float @pbrt_pl_get_float(ptr %pl, ptr @k_diagonal, float 35.0)
   %f_diag_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 69
@@ -9449,8 +9449,8 @@ do_pf:
   store float %xrad, ptr %fl1, align 4
   store float %yrad, ptr %fl2, align 4
   %sig = call float @pbrt_pl_get_float(ptr %pl, ptr @k_sigma, float 0.5)
-  %mB = call float @pbrt_pl_get_float(ptr %pl, ptr @k_B, float 0x3FD5555560000000)
-  %mC = call float @pbrt_pl_get_float(ptr %pl, ptr @k_C, float 0x3FD5555560000000)
+  %mB = call float @pbrt_pl_get_float(ptr %pl, ptr @k_B, float f0x3EAAAAAB)
+  %mC = call float @pbrt_pl_get_float(ptr %pl, ptr @k_C, float f0x3EAAAAAB)
   %tau = call float @pbrt_pl_get_float(ptr %pl, ptr @k_tau, float 3.0)
   %p0_f0 = select i1 %bfm, float %mB, float %sig
   %p0_f = select i1 %bfs, float %tau, float %p0_f0
@@ -9870,12 +9870,12 @@ after_init_cs:
 
   call void @pbrt_xform_identity(ptr %cwfc)
   store float 90.0, ptr %cfov, align 4
-  store float 0x412E848000000000, ptr %cfd, align 4
+  store float f0x49742400, ptr %cfd, align 4
   store float 1.0, ptr %cs1, align 4
   store i32 -1, ptr %cmed, align 4
   store i32 1280, ptr %fw, align 4
   store i32 720, ptr %fh, align 4
-  store float 0x7FF0000000000000, ptr %fmc, align 4
+  store float f0x7F800000, ptr %fmc, align 4
   store float 100.0, ptr %fiso, align 4
   %fdiag_i = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 69
   store float 35.0, ptr %fdiag_i, align 4

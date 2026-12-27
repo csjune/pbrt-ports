@@ -120,8 +120,8 @@ entry:
   %ac = select i1 %a_le1, double %a_lo, double 1.0
   %e_ge0 = fcmp oge double %solar_elev, 0.0
   %e_lo = select i1 %e_ge0, double %solar_elev, double 0.0
-  %e_lepi2 = fcmp ole double %e_lo, 0x3FF921FB54442D18
-  %ec = select i1 %e_lepi2, double %e_lo, double 0x3FF921FB54442D18
+  %e_lepi2 = fcmp ole double %e_lo, f0x3FF921FB54442D18
+  %ec = select i1 %e_lepi2, double %e_lo, double f0x3FF921FB54442D18
 
   %it = fptosi double %tc to i32
   %it_d = sitofp i32 %it to double
@@ -133,8 +133,8 @@ entry:
   %w01 = fmul double %oma, %trem
   %w11 = fmul double %ac, %trem
 
-  %er = fdiv double %ec, 0x3FF921FB54442D18 ; / (PI/2)
-  %se = call double @lml_pow(double %er, double 0x3FD5555555555555) ; ^(1/3)
+  %er = fdiv double %ec, f0x3FF921FB54442D18 ; / (PI/2)
+  %se = call double @lml_pow(double %er, double f0x3FD5555555555555) ; ^(1/3)
 
   %itm1 = sub i32 %it, 1
   %itm1_64 = sext i32 %itm1 to i64
@@ -188,8 +188,8 @@ entry:
   %ac = select i1 %a_le1, double %a_lo, double 1.0
   %e_ge0 = fcmp oge double %solar_elev, 0.0
   %e_lo = select i1 %e_ge0, double %solar_elev, double 0.0
-  %e_lepi2 = fcmp ole double %e_lo, 0x3FF921FB54442D18
-  %ec = select i1 %e_lepi2, double %e_lo, double 0x3FF921FB54442D18
+  %e_lepi2 = fcmp ole double %e_lo, f0x3FF921FB54442D18
+  %ec = select i1 %e_lepi2, double %e_lo, double f0x3FF921FB54442D18
 
   %it = fptosi double %tc to i32
   %it_d = sitofp i32 %it to double
@@ -201,8 +201,8 @@ entry:
   %w01 = fmul double %oma, %trem
   %w11 = fmul double %ac, %trem
 
-  %er = fdiv double %ec, 0x3FF921FB54442D18
-  %se = call double @lml_pow(double %er, double 0x3FD5555555555555)
+  %er = fdiv double %ec, f0x3FF921FB54442D18
+  %se = call double @lml_pow(double %er, double f0x3FD5555555555555)
 
   %itm1 = sub i32 %it, 1
   %itm1_64 = sext i32 %itm1 to i64
@@ -239,15 +239,15 @@ entry:
   %alb_c = select i1 %a_le1, double %a_lo, double 1.0
   %e_ge0 = fcmp oge double %solar_elev, 0.0
   %e_lo = select i1 %e_ge0, double %solar_elev, double 0.0
-  %e_lepi2 = fcmp ole double %e_lo, 0x3FF921FB54442D18
-  %elev_c = select i1 %e_lepi2, double %e_lo, double 0x3FF921FB54442D18
+  %e_lepi2 = fcmp ole double %e_lo, f0x3FF921FB54442D18
+  %elev_c = select i1 %e_lepi2, double %e_lo, double f0x3FF921FB54442D18
 
   %p_turb = getelementptr %struct.ArHosekSkyModelState, ptr %st, i64 0, i32 2
   %p_srad = getelementptr %struct.ArHosekSkyModelState, ptr %st, i64 0, i32 3
   %p_alb = getelementptr %struct.ArHosekSkyModelState, ptr %st, i64 0, i32 6
   %p_elev = getelementptr %struct.ArHosekSkyModelState, ptr %st, i64 0, i32 7
   store double %turb_c, ptr %p_turb, align 8
-  store double 0x3F723AC80BF81B3F, ptr %p_srad, align 8 ; (0.51 * pi / 180) / 2
+  store double f0x3F723AC80BF81B3F, ptr %p_srad, align 8 ; (0.51 * pi / 180) / 2
   store double %alb_c, ptr %p_alb, align 8
   store double %elev_c, ptr %p_elev, align 8
   br label %loop
@@ -316,7 +316,7 @@ entry:
   %ct_cl = select i1 %ct_pos, double %cos_t, double 0.0
   %zenith = call double @llvm.sqrt.f64(double %ct_cl)
 
-  %ct_eps = fadd double %cos_t, 0x3F847AE147AE147B ; + 0.01
+  %ct_eps = fadd double %cos_t, f0x3F847AE147AE147B ; + 0.01
   %e1_arg = fdiv double %c1, %ct_eps
   %e1 = call double @lml_exp(double %e1_arg)
   %f1 = call double @llvm.fmuladd.f64(double %c0, double %e1, double 1.0)
@@ -342,11 +342,11 @@ entry:
 
   %ev_ge0 = fcmp oge double %elev, 0.0
   %ev_lo = select i1 %ev_ge0, double %elev, double 0.0
-  %ev_le = fcmp ole double %ev_lo, 0x3FF921FB54442D18
-  %ev_c = select i1 %ev_le, double %ev_lo, double 0x3FF921FB54442D18
+  %ev_le = fcmp ole double %ev_lo, f0x3FF921FB54442D18
+  %ev_c = select i1 %ev_le, double %ev_lo, double f0x3FF921FB54442D18
   %e2 = fmul double 2.0, %ev_c
-  %er = fdiv double %e2, 0x400921FB54442D18 ; / PI
-  %ep = call double @lml_pow(double %er, double 0x3FD5555555555555)
+  %er = fdiv double %e2, f0x400921FB54442D18 ; / PI
+  %ep = call double @lml_pow(double %er, double f0x3FD5555555555555)
   %ep45 = fmul double %ep, 45.0
   %ep_ge0 = fcmp oge double %ep45, 0.0
   %ep_lo = select i1 %ep_ge0, double %ep45, double 0.0
@@ -358,7 +358,7 @@ entry:
   %pf = fdiv double %pos_d, 45.0
   %pf2 = fmul double %pf, %pf
   %pf3 = fmul double %pf2, %pf
-  %break_x = fmul double %pf3, 0x3FF921FB54442D18 ; * PI/2
+  %break_x = fmul double %pf3, f0x3FF921FB54442D18 ; * PI/2
   %x = fsub double %elev, %break_x
 
   %wl64 = sext i32 %w_c to i64
@@ -447,7 +447,7 @@ calc_direct:
   %wl_low = select i1 %is_w10, i32 9, i32 %wl0
   %wl_frac = select i1 %is_w10, double 1.0, double %wf0
 
-  %elev = fsub double 0x3FF921FB54442D18, %theta
+  %elev = fsub double f0x3FF921FB54442D18, %theta
   %t_hi = add i32 %turb_low, 1
   %w_hi = add i32 %wl_low, 1
   %s00 = call double @hosek_sr_internal(ptr %st, i32 %turb_low, i32 %wl_low, double %elev)
@@ -523,7 +523,7 @@ eval_sky:
   %v0a = fmul double %g0, %rad0
   %val_low = fmul double %v0a, %esky0
 
-  %small_i = fcmp olt double %interp, 0x3EB0C6F7A0B5ED8D ; 1e-6
+  %small_i = fcmp olt double %interp, f0x3EB0C6F7A0B5ED8D ; 1e-6
   br i1 %small_i, label %ret_low, label %do_interp
 
 ret_low:
@@ -577,7 +577,7 @@ entry:
   %q = fdiv float %vmu, %r
   %qp1 = fadd float %q, 1.0
   %phi0 = select i1 %rz, float 1.0, float %qp1
-  %phi = fmul float %phi0, 0x3FE921FB60000000 ; * PI/4
+  %phi = fmul float %phi0, f0x3F490FDB ; * PI/4
 
   %r2 = fmul float %r, %r
   %omr2 = fsub float 1.0, %r2
@@ -650,7 +650,7 @@ entry:
   %y = extractvalue %struct.Vec3f %v, 1
   %p = call float @lml_atan2f(float %y, float %x)
   %neg = fcmp olt float %p, 0.0
-  %p2 = fadd float %p, 0x401921FB60000000 ; + 2*PI
+  %p2 = fadd float %p, f0x40C90FDB ; + 2*PI
   %res = select i1 %neg, float %p2, float %p
   ret float %res
 }
@@ -685,9 +685,9 @@ loop:
   %more = icmp slt i32 %i1, 471
   br i1 %more, label %loop, label %done
 done:
-  %X = fdiv float %sx1, 0x405AB6D760000000 ; CIE_Y_integral
-  %Y = fdiv float %sy1, 0x405AB6D760000000
-  %Z = fdiv float %sz1, 0x405AB6D760000000
+  %X = fdiv float %sx1, f0x42D5B6BB ; CIE_Y_integral
+  %Y = fdiv float %sy1, f0x42D5B6BB
+  %Z = fdiv float %sz1, f0x42D5B6BB
   %res = call %struct.Vec3f @pbrt_vec3_make(float %X, float %Y, float %Z)
   ret %struct.Vec3f %res
 }
@@ -696,8 +696,8 @@ done:
 define dso_local %struct.Vec2f @imgtool_daylight_xy(float %temperature) nounwind {
 entry:
   %pairs = alloca [214 x float], align 4
-  %t0 = fmul float %temperature, 0x3FF7055320000000 ; 1.4388
-  %cct = fdiv float %t0, 0x3FF7020C40000000         ; 1.4380
+  %t0 = fmul float %temperature, f0x3FB82A99 ; 1.4388
+  %cct = fdiv float %t0, f0x3FB81062         ; 1.4380
   %is_bb = fcmp olt float %cct, 4000.0
   br i1 %is_bb, label %do_bb, label %do_cie_d
 
@@ -752,8 +752,8 @@ bb_done:
   %bry_d = fdiv double %by1, %bs
   %brx0 = fptrunc double %brx_d to float
   %bry0 = fptrunc double %bry_d to float
-  %brx = select i1 %bs_ok, float %brx0, float 0x3FE782A9A0000000 ; 0.7347 fallback
-  %bry = select i1 %bs_ok, float %bry0, float 0x3FD0FAA000000000 ; 0.2653 fallback
+  %brx = select i1 %bs_ok, float %brx0, float f0x3F3C154D ; 0.7347 fallback
+  %bry = select i1 %bs_ok, float %bry0, float f0x3E87D500 ; 0.2653 fallback
   %br0 = insertvalue %struct.Vec2f undef, float %brx, 0
   %br = insertvalue %struct.Vec2f %br0, float %bry, 1
   ret %struct.Vec2f %br
@@ -762,10 +762,10 @@ do_cie_d:
   %cct2 = fmul float %cct, %cct
   %cct3 = fmul float %cct2, %cct
   %le7000 = fcmp ole float %cct, 7000.0
-  %a1 = select i1 %le7000, float 0xC1F12993E0000000, float 0xC1DDE5CF00000000
-  %a2 = select i1 %le7000, float 0x4146A47C00000000, float 0x413D04E800000000
-  %a3 = select i1 %le7000, float 0x4058C70A40000000, float 0x406EEF5C20000000
-  %a4 = select i1 %le7000, float 0x3FCF3D74E0000000, float 0x3FCE5753A0000000
+  %a1 = select i1 %le7000, float f0xCF894C9F, float f0xCEEF2E78
+  %a2 = select i1 %le7000, float f0x4A3523E0, float f0x49E82740
+  %a3 = select i1 %le7000, float f0x42C63852, float f0x43777AE1
+  %a4 = select i1 %le7000, float f0x3E79EBA7, float f0x3E72BA9D
   %t1 = fdiv float %a1, %cct3
   %t2 = fdiv float %a2, %cct2
   %t3 = fdiv float %a3, %cct
@@ -774,19 +774,19 @@ do_cie_d:
   %x = fadd float %x1, %a4
   %x2 = fmul float %x, %x
   %y0 = fmul float -3.0, %x2
-  %y1 = call float @llvm.fmuladd.f32(float 0x4006F5C280000000, float %x, float %y0)
-  %y = fsub float %y1, 0x3FD19999A0000000
+  %y1 = call float @llvm.fmuladd.f32(float f0x4037AE14, float %x, float %y0)
+  %y = fsub float %y1, f0x3E8CCCCD
 
-  %m0 = call float @llvm.fmuladd.f32(float 0x3FD06594A0000000, float %x, float 0x3F98ADABA0000000)
-  %m1 = fmul float 0x3FE77DBF40000000, %y
+  %m0 = call float @llvm.fmuladd.f32(float f0x3E832CA5, float %x, float f0x3CC56D5D)
+  %m1 = fmul float f0x3F3BEDFA, %y
   %M = fsub float %m0, %m1
 
-  %n1a = call float @llvm.fmuladd.f32(float 0xBFFC532620000000, float %x, float 0xBFF59FBE80000000)
-  %n1b = call float @llvm.fmuladd.f32(float 0x4017A54600000000, float %y, float %n1a)
+  %n1a = call float @llvm.fmuladd.f32(float f0xBFE29931, float %x, float f0xBFACFDF4)
+  %n1b = call float @llvm.fmuladd.f32(float f0x40BD2A30, float %y, float %n1a)
   %M1 = fdiv float %n1b, %M
 
-  %n2a = call float @llvm.fmuladd.f32(float 0xC03F714120000000, float %x, float 0x3F9EB851E0000000)
-  %n2b = call float @llvm.fmuladd.f32(float 0x403E125AE0000000, float %y, float %n2a)
+  %n2a = call float @llvm.fmuladd.f32(float f0xC1FB8A09, float %x, float f0x3CF5C28F)
+  %n2b = call float @llvm.fmuladd.f32(float f0x41F092D7, float %y, float %n2a)
   %M2 = fdiv float %n2b, %M
   br label %d_loop
 
@@ -802,7 +802,7 @@ d_loop:
   %v2 = load float, ptr %s2p, align 4
   %va = call float @llvm.fmuladd.f32(float %v1, float %M1, float %v0)
   %vb = call float @llvm.fmuladd.f32(float %v2, float %M2, float %va)
-  %vc = fmul float %vb, 0x3F847AE140000000 ; * 0.01
+  %vc = fmul float %vb, f0x3C23D70A ; * 0.01
   %o0 = shl i64 %di, 1
   %o1 = add i64 %o0, 1
   %pp0 = getelementptr [214 x float], ptr %pairs, i64 0, i64 %o0

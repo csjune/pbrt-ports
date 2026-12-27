@@ -12,9 +12,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from fhex import f64_hex, widen_f32
+
 LL_ROOT = Path(__file__).resolve().parent.parent
 OUT_PROJ = Path(sys.argv[1]) if len(sys.argv) > 1 else (LL_ROOT / "build-double" / "project")
-OUT_PROJ.parent.mkdir(parents=True, exist_ok=True)
 V4_UTIL = Path(os.environ.get("PBRT_V4_UTIL", str(LL_ROOT.parent / "v4" / "src" / "pbrt" / "util")))
 
 # Exact lml-std / lml-ext symbol rewrites (applied only to @symbol references)
@@ -170,113 +171,116 @@ LML_MAP: dict[str, str] = {
 
 # Exact IEEE-754 FP32-rounded hex constants upgraded to full FP64 precision
 HEX_CONST_MAP: dict[str, str] = {
-    "0x3FEFFFFFE0000000": "0x3FEFFFFFFFFFFFFF",  # OneMinusEpsilon
-    "0xBFEFFFFFE0000000": "0xBFEFFFFFFFFFFFFF",  # -OneMinusEpsilon
-    "0x47EFFFFFE0000000": "0x7FEFFFFFFFFFFFFF",  # FLT_MAX -> DBL_MAX
-    "0xC7EFFFFFE0000000": "0xFFEFFFFFFFFFFFFF",  # -FLT_MAX -> -DBL_MAX
-    "0x3810000000000000": "0x0010000000000000",  # FLT_MIN -> DBL_MIN
-    "0x3FF0000060000000": "0x3FF0000000000003",  # 1 + 2*gamma(3)
-    "0x3E88000040000000": "0x3CB8000000000002",  # gamma(3)
-    "0x400921FB60000000": "0x400921FB54442D18",  # Pi
-    "0xC00921FB60000000": "0xC00921FB54442D18",  # -Pi
-    "0x401921FB60000000": "0x401921FB54442D18",  # 2*Pi
-    "0x402921FB60000000": "0x402921FB54442D18",  # 4*Pi
-    "0x3FF921FB60000000": "0x3FF921FB54442D18",  # Pi/2
-    "0xBFF921FB60000000": "0xBFF921FB54442D18",  # -Pi/2
-    "0x3FE921FB60000000": "0x3FE921FB54442D18",  # Pi/4
-    "0xBFE921FB60000000": "0xBFE921FB54442D18",  # -Pi/4
-    "0x3FD45F3060000000": "0x3FD45F306DC9C883",  # 1/Pi
-    "0x3FC45F3060000000": "0x3FC45F306DC9C883",  # 1/(2*Pi)
-    "0x3FB45F3060000000": "0x3FB45F306DC9C883",  # 1/(4*Pi)
-    "0x3FF45F3060000000": "0x3FF45F306DC9C883",  # 4/Pi
-    "0x3F91DF46A0000000": "0x3F91DF46A2529D39",  # Pi/180
-    "0x3F81DF46A0000000": "0x3F81DF46A2529D39",  # Pi/360
-    "0x404CA5DC20000000": "0x404CA5DC1A63C1F8",  # 180/Pi
-    "0x3FF6A09E60000000": "0x3FF6A09E667F3BCD",  # sqrt(2)
-    "0x3FE6A09E60000000": "0x3FE6A09E667F3BCD",  # 1/sqrt(2)
-    "0x3FEC5BF8A0000000": "0x3FEC5BF891B4EF6B",  # sqrt(pi)/2
-    "0x3FE62E4300000000": "0x3FE62E42FEFA39EF",  # ln(2)
-    "0x3FF7154760000000": "0x3FF71547652B82FE",  # 1/ln(2)
-    "0x405AB6D760000000": "0x405AB6D75E2046C7",  # CIE_Y_integral (106.856895)
-    "0x3F832A7320000000": "0x3F832A732B8CE602",  # 1 / CIE_Y_integral
-    "0x3F632A7320000000": "0x3F632A732B8CE602",  # 0.25 / CIE_Y_integral
-    "0x4043BD3CC0000000": "0x4043BD3CC9BE45DE",  # 4 * Pi^2
-    "0x4033BD3CC0000000": "0x4033BD3CC9BE45DE",  # 2 * Pi^2
-    "0x3FD5555560000000": "0x3FD5555555555555",  # 1/3
-    "0x3FE5555560000000": "0x3FE5555555555555",  # 2/3
-    "0x3FC5555560000000": "0x3FC5555555555555",  # 1/6
-    "0x3FFD67F1C0000000": "0x3FFD67F1C864BEB5",  # ln(2*Pi)
+    "f0x3FEFFFFFE0000000": "f0x3FEFFFFFFFFFFFFF",  # OneMinusEpsilon
+    "f0xBFEFFFFFE0000000": "f0xBFEFFFFFFFFFFFFF",  # -OneMinusEpsilon
+    "f0x47EFFFFFE0000000": "f0x7FEFFFFFFFFFFFFF",  # FLT_MAX -> DBL_MAX
+    "f0xC7EFFFFFE0000000": "f0xFFEFFFFFFFFFFFFF",  # -FLT_MAX -> -DBL_MAX
+    "f0x3810000000000000": "f0x0010000000000000",  # FLT_MIN -> DBL_MIN
+    "f0x3FF0000060000000": "f0x3FF0000000000003",  # 1 + 2*gamma(3)
+    "f0x3E88000040000000": "f0x3CB8000000000002",  # gamma(3)
+    "f0x400921FB60000000": "f0x400921FB54442D18",  # Pi
+    "f0xC00921FB60000000": "f0xC00921FB54442D18",  # -Pi
+    "f0x401921FB60000000": "f0x401921FB54442D18",  # 2*Pi
+    "f0x402921FB60000000": "f0x402921FB54442D18",  # 4*Pi
+    "f0x3FF921FB60000000": "f0x3FF921FB54442D18",  # Pi/2
+    "f0xBFF921FB60000000": "f0xBFF921FB54442D18",  # -Pi/2
+    "f0x3FE921FB60000000": "f0x3FE921FB54442D18",  # Pi/4
+    "f0xBFE921FB60000000": "f0xBFE921FB54442D18",  # -Pi/4
+    "f0x3FD45F3060000000": "f0x3FD45F306DC9C883",  # 1/Pi
+    "f0x3FC45F3060000000": "f0x3FC45F306DC9C883",  # 1/(2*Pi)
+    "f0x3FB45F3060000000": "f0x3FB45F306DC9C883",  # 1/(4*Pi)
+    "f0x3FF45F3060000000": "f0x3FF45F306DC9C883",  # 4/Pi
+    "f0x3F91DF46A0000000": "f0x3F91DF46A2529D39",  # Pi/180
+    "f0x3F81DF46A0000000": "f0x3F81DF46A2529D39",  # Pi/360
+    "f0x404CA5DC20000000": "f0x404CA5DC1A63C1F8",  # 180/Pi
+    "f0x3FF6A09E60000000": "f0x3FF6A09E667F3BCD",  # sqrt(2)
+    "f0x3FE6A09E60000000": "f0x3FE6A09E667F3BCD",  # 1/sqrt(2)
+    "f0x3FEC5BF8A0000000": "f0x3FEC5BF891B4EF6B",  # sqrt(pi)/2
+    "f0x3FE62E4300000000": "f0x3FE62E42FEFA39EF",  # ln(2)
+    "f0x3FF7154760000000": "f0x3FF71547652B82FE",  # 1/ln(2)
+    "f0x405AB6D760000000": "f0x405AB6D75E2046C7",  # CIE_Y_integral (106.856895)
+    "f0x3F832A7320000000": "f0x3F832A732B8CE602",  # 1 / CIE_Y_integral
+    "f0x3F632A7320000000": "f0x3F632A732B8CE602",  # 0.25 / CIE_Y_integral
+    "f0x4043BD3CC0000000": "f0x4043BD3CC9BE45DE",  # 4 * Pi^2
+    "f0x4033BD3CC0000000": "f0x4033BD3CC9BE45DE",  # 2 * Pi^2
+    "f0x3FD5555560000000": "f0x3FD5555555555555",  # 1/3
+    "f0x3FE5555560000000": "f0x3FE5555555555555",  # 2/3
+    "f0x3FC5555560000000": "f0x3FC5555555555555",  # 1/6
+    "f0x3FFD67F1C0000000": "f0x3FFD67F1C864BEB5",  # ln(2*Pi)
 }
 
 # Library/source-only FP32-rounded hex constants upgraded to FP64 (kept out of tests/*.ll)
 LIB_HEX_CONST_MAP: dict[str, str] = {
-    "0x3BC79CA100000000": "0x3BC79CA10C924223",  # 1e-20
-    "0x3C9CD2B2A0000000": "0x3C9CD2B297D889BC",  # 1e-16
-    "0x3D71979980000000": "0x3D719799812DEA11",  # 1e-12
-    "0x3DDB7CDFE0000000": "0x3DDB7CDFD9D7BDBB",  # 1e-10
-    "0x3E112E0BE0000000": "0x3E112E0BE826D695",  # 1e-9
-    "0x3E45798EE0000000": "0x3E45798EE2308C3A",  # 1e-8
-    "0x3E7AD7F2A0000000": "0x3E7AD7F29ABCAF48",  # 1e-7
-    "0x3EB0C6F7A0000000": "0x3EB0C6F7A0B5ED8D",  # 1e-6
-    "0xBEB0C6F7A0000000": "0xBEB0C6F7A0B5ED8D",  # -1e-6
-    "0x3EE4F8B580000000": "0x3EE4F8B588E368F1",  # 1e-5
-    "0x3F1A36E2E0000000": "0x3F1A36E2EB1C432D",  # 1e-4
-    "0x3F50624DE0000000": "0x3F50624DD2F1A9FC",  # 1e-3
-    "0x4341C37940000000": "0x4341C37937E08000",  # 1e16
-    "0x43ABC16D60000000": "0x43ABC16D674EC800",  # 1e18
-    "0xC3ABC16D60000000": "0xC3ABC16D674EC800",  # -1e18
-    "0x43BBC16D60000000": "0x43BBC16D674EC800",  # 2e18
-    "0x46293E5940000000": "0x46293E5939A08CEA",  # 1e30
-    "0x3F40624DE0000000": "0x3F40624DD2F1A9FC",  # 0.0005
-    "0x3F647AE140000000": "0x3F647AE147AE147B",  # 0.0025
-    "0x3F747AE140000000": "0x3F747AE147AE147B",  # 0.005
-    "0x3F847AE140000000": "0x3F847AE147AE147B",  # 0.01
-    "0x3F999999A0000000": "0x3F9999999999999A",  # 0.025
-    "0x3F9EB851E0000000": "0x3F9EB851EB851EB8",  # 0.03
-    "0x3FA99999A0000000": "0x3FA999999999999A",  # 0.05
-    "0xBFA99999A0000000": "0xBFA999999999999A",  # -0.05
-    "0x3FB99999A0000000": "0x3FB999999999999A",  # 0.1
-    "0x3FC99999A0000000": "0x3FC999999999999A",  # 0.2
-    "0x3FD3333340000000": "0x3FD3333333333333",  # 0.3
-    "0x3FD99999A0000000": "0x3FD999999999999A",  # 0.4
-    "0x3FE3333340000000": "0x3FE3333333333333",  # 0.6
-    "0x3FE6666660000000": "0x3FE6666666666666",  # 0.7
-    "0x3FE99999A0000000": "0x3FE999999999999A",  # 0.8
-    "0x3FEB333340000000": "0x3FEB333333333333",  # 0.85
-    "0x3FECCCCCC0000000": "0x3FECCCCCCCCCCCCD",  # 0.9
-    "0x3FEF5C2900000000": "0x3FEF5C28F5C28F5C",  # 0.98
-    "0x3FEFAE1480000000": "0x3FEFAE147AE147AE",  # 0.99
-    "0xBFEFAE1480000000": "0xBFEFAE147AE147AE",  # -0.99
-    "0x3FEFF7CEE0000000": "0x3FEFF7CED916872B",  # 0.999
-    "0x3FEFFF2E40000000": "0x3FEFFF2E48E8A71E",  # 0.9999
-    "0x3FEFFFEB00000000": "0x3FEFFFEB074A771D",  # 0.99999
-    "0x3FEFFFFDE0000000": "0x3FEFFFFDE7210BE9",  # 0.999999
-    "0x3FF3333340000000": "0x3FF3333333333333",  # 1.2
-    "0x3FF4CCCCC0000000": "0x3FF4CCCCCCCCCCCD",  # 1.3
-    "0x3FF547AE20000000": "0x3FF547AE147AE148",  # 1.33
-    "0x3FF8CCCCC0000000": "0x3FF8CCCCCCCCCCCD",  # 1.55
-    "0x3FFE666660000000": "0x3FFE666666666666",  # 1.9
-    "0x3FFFD70A40000000": "0x3FFFD70A3D70A3D7",  # 1.99
-    "0x4003333340000000": "0x4003333333333333",  # 2.4
-    "0x4008CCCCC0000000": "0x4008CCCCCCCCCCCD",  # 3.1
-    "0x3FE45F3060000000": "0x3FE45F306DC9C883",  # 2/Pi
-    "0x403921FB60000000": "0x403921FB54442D18",  # 8*Pi
-    "0x3FE40D9320000000": "0x3FE40D931FF62705",  # sqrt(Pi/8)
-    "0x3FF0F876C0000000": "0x3FF0F876CCDF6CDA",  # 3*sqrt(2)/4
-    "0x3FCB367A00000000": "0x3FCB367A0F9096BC",  # 0.2126
-    "0x3FE6E2EB20000000": "0x3FE6E2EB1C432CA5",  # 0.7152
-    "0x3FB27BB300000000": "0x3FB27BB2FEC56D5D",  # 0.0722
+    "f0x3BC79CA100000000": "f0x3BC79CA10C924223",  # 1e-20
+    "f0x3C9CD2B2A0000000": "f0x3C9CD2B297D889BC",  # 1e-16
+    "f0x3D71979980000000": "f0x3D719799812DEA11",  # 1e-12
+    "f0x3DDB7CDFE0000000": "f0x3DDB7CDFD9D7BDBB",  # 1e-10
+    "f0x3E112E0BE0000000": "f0x3E112E0BE826D695",  # 1e-9
+    "f0x3E45798EE0000000": "f0x3E45798EE2308C3A",  # 1e-8
+    "f0x3E7AD7F2A0000000": "f0x3E7AD7F29ABCAF48",  # 1e-7
+    "f0x3EB0C6F7A0000000": "f0x3EB0C6F7A0B5ED8D",  # 1e-6
+    "f0xBEB0C6F7A0000000": "f0xBEB0C6F7A0B5ED8D",  # -1e-6
+    "f0x3EE4F8B580000000": "f0x3EE4F8B588E368F1",  # 1e-5
+    "f0x3F1A36E2E0000000": "f0x3F1A36E2EB1C432D",  # 1e-4
+    "f0x3F50624DE0000000": "f0x3F50624DD2F1A9FC",  # 1e-3
+    "f0x4341C37940000000": "f0x4341C37937E08000",  # 1e16
+    "f0x43ABC16D60000000": "f0x43ABC16D674EC800",  # 1e18
+    "f0xC3ABC16D60000000": "f0xC3ABC16D674EC800",  # -1e18
+    "f0x43BBC16D60000000": "f0x43BBC16D674EC800",  # 2e18
+    "f0x46293E5940000000": "f0x46293E5939A08CEA",  # 1e30
+    "f0x3F40624DE0000000": "f0x3F40624DD2F1A9FC",  # 0.0005
+    "f0x3F647AE140000000": "f0x3F647AE147AE147B",  # 0.0025
+    "f0x3F747AE140000000": "f0x3F747AE147AE147B",  # 0.005
+    "f0x3F847AE140000000": "f0x3F847AE147AE147B",  # 0.01
+    "f0x3F999999A0000000": "f0x3F9999999999999A",  # 0.025
+    "f0x3F9EB851E0000000": "f0x3F9EB851EB851EB8",  # 0.03
+    "f0x3FA99999A0000000": "f0x3FA999999999999A",  # 0.05
+    "f0xBFA99999A0000000": "f0xBFA999999999999A",  # -0.05
+    "f0x3FB99999A0000000": "f0x3FB999999999999A",  # 0.1
+    "f0x3FC99999A0000000": "f0x3FC999999999999A",  # 0.2
+    "f0x3FD3333340000000": "f0x3FD3333333333333",  # 0.3
+    "f0x3FD99999A0000000": "f0x3FD999999999999A",  # 0.4
+    "f0x3FE3333340000000": "f0x3FE3333333333333",  # 0.6
+    "f0x3FE6666660000000": "f0x3FE6666666666666",  # 0.7
+    "f0x3FE99999A0000000": "f0x3FE999999999999A",  # 0.8
+    "f0x3FEB333340000000": "f0x3FEB333333333333",  # 0.85
+    "f0x3FECCCCCC0000000": "f0x3FECCCCCCCCCCCCD",  # 0.9
+    "f0x3FEF5C2900000000": "f0x3FEF5C28F5C28F5C",  # 0.98
+    "f0x3FEFAE1480000000": "f0x3FEFAE147AE147AE",  # 0.99
+    "f0xBFEFAE1480000000": "f0xBFEFAE147AE147AE",  # -0.99
+    "f0x3FEFF7CEE0000000": "f0x3FEFF7CED916872B",  # 0.999
+    "f0x3FEFFF2E40000000": "f0x3FEFFF2E48E8A71E",  # 0.9999
+    "f0x3FEFFFEB00000000": "f0x3FEFFFEB074A771D",  # 0.99999
+    "f0x3FEFFFFDE0000000": "f0x3FEFFFFDE7210BE9",  # 0.999999
+    "f0x3FF3333340000000": "f0x3FF3333333333333",  # 1.2
+    "f0x3FF4CCCCC0000000": "f0x3FF4CCCCCCCCCCCD",  # 1.3
+    "f0x3FF547AE20000000": "f0x3FF547AE147AE148",  # 1.33
+    "f0x3FF8CCCCC0000000": "f0x3FF8CCCCCCCCCCCD",  # 1.55
+    "f0x3FFE666660000000": "f0x3FFE666666666666",  # 1.9
+    "f0x3FFFD70A40000000": "f0x3FFFD70A3D70A3D7",  # 1.99
+    "f0x4003333340000000": "f0x4003333333333333",  # 2.4
+    "f0x4008CCCCC0000000": "f0x4008CCCCCCCCCCCD",  # 3.1
+    "f0x3FE45F3060000000": "f0x3FE45F306DC9C883",  # 2/Pi
+    "f0x403921FB60000000": "f0x403921FB54442D18",  # 8*Pi
+    "f0x3FE40D9320000000": "f0x3FE40D931FF62705",  # sqrt(Pi/8)
+    "f0x3FF0F876C0000000": "f0x3FF0F876CCDF6CDA",  # 3*sqrt(2)/4
+    "f0x3FCB367A00000000": "f0x3FCB367A0F9096BC",  # 0.2126
+    "f0x3FE6E2EB20000000": "f0x3FE6E2EB1C432CA5",  # 0.7152
+    "f0x3FB27BB300000000": "f0x3FB27BB2FEC56D5D",  # 0.0722
 }
 
 LIB_HEX_MAP: dict[str, str] = {**HEX_CONST_MAP, **LIB_HEX_CONST_MAP}
-HEX_BARE_RE = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(k) for k in LIB_HEX_MAP) + r")\b")
+# Widen before precision-specific overrides. Match raw binary32 tokens only,
+# not already-wide constants, SSA names, global symbols or NaN payloads.
+RAW_F32_RE = re.compile(r"(?<![\w.$%@-])f0x([0-9A-Fa-f]{8})(?![\w.$:-])")
+HEX_BARE_RE = re.compile(r"(?<![\w.$%@-])(" + "|".join(re.escape(k) for k in LIB_HEX_MAP) + r")(?![\w.$:-])")
 
 LML_RE = re.compile(r"@(" + "|".join(re.escape(k) for k in sorted(LML_MAP, key=len, reverse=True)) + r")\b")
 INTRIN_RE = re.compile(
     r"(@llvm\.(?:sqrt|fabs|floor|ceil|trunc|rint|roundeven|minnum|maxnum|minimum|maximum|minimumnum|maximumnum|copysign|fma|fmuladd|is\.fpclass|sin|cos|exp|exp2|log|log2|pow|vector\.reduce\.fmin|vector\.reduce\.fmax|fptosi\.sat\.i[0-9]+|fptoui\.sat\.i[0-9]+)\.(?:v[0-9]+)?)f32\b"
 )
-# Tokenize keeping comments and c"..." strings untouched
-SPLIT_RE = re.compile(r'(;[^\n]*|c"(?:[^"\\]|\\.)*")')
+# Keep comments, byte strings and quoted identifiers untouched.
+SPLIT_RE = re.compile(r'(;[^\n]*|c?"(?:[^"\\]|\\.)*")')
 DECL_RE = re.compile(r"^declare\b.*?@([A-Za-z0-9_.$]+)\s*\(")
 
 
@@ -299,6 +303,8 @@ def rewrite_code_chunk(s: str, upgrade_bare_hex: bool = False) -> str:
     s = INTRIN_RE.sub(lambda m: m.group(1) + "f64", s)
     # Replace standalone type token `float` (not preceded/followed by ident chars or %/@)
     s = re.sub(r"(?<![A-Za-z0-9_$.])float(?![A-Za-z0-9_$.])", "double", s)
+    if "f0x" in s:
+        s = RAW_F32_RE.sub(lambda m: widen_f32(int(m[1], 16)), s)
     # Upgrade known FP32-rounded hex constants that appear as double literals
     if upgrade_bare_hex:
         s = HEX_BARE_RE.sub(lambda m: LIB_HEX_MAP[m.group(1)], s)
@@ -466,9 +472,9 @@ entry:
   %r2 = shl i32 %xsh, %r2_sh
   %u = or i32 %r1, %r2
   %f = uitofp i32 %u to double
-  %v = fmul double %f, 0x3DF0000000000000
-  %over = fcmp ogt double %v, 0x3FEFFFFFFFFFFFFF
-  %res = select i1 %over, double 0x3FEFFFFFFFFFFFFF, double %v
+  %v = fmul double %f, f0x3DF0000000000000
+  %over = fcmp ogt double %v, f0x3FEFFFFFFFFFFFFF
+  %res = select i1 %over, double f0x3FEFFFFFFFFFFFFF, double %v
   %p0 = insertvalue { double, i64 } poison, double %res, 0
   %p1 = insertvalue { double, i64 } %p0, i64 %nxt, 1
   ret { double, i64 } %p1
@@ -508,9 +514,9 @@ entry:
   %hish = shl i64 %hi64, 32
   %bits = or i64 %hish, %lo64
   %f = uitofp i64 %bits to double
-  %v = fmul double %f, 0x3BF0000000000000
-  %over = fcmp ogt double %v, 0x3FEFFFFFFFFFFFFF
-  %res = select i1 %over, double 0x3FEFFFFFFFFFFFFF, double %v
+  %v = fmul double %f, f0x3BF0000000000000
+  %over = fcmp ogt double %v, f0x3FEFFFFFFFFFFFFF
+  %res = select i1 %over, double f0x3FEFFFFFFFFFFFFF, double %v
   %p0 = insertvalue { double, i64 } poison, double %res, 0
   %p1 = insertvalue { double, i64 } %p0, i64 %nxt, 1
   ret { double, i64 } %p1
@@ -518,7 +524,7 @@ entry:
         "media.ll pcg32_step_f32 -> v4 Uniform<double>",
     )
     # Upgrade FP32-rounded 0.05 constants to exact FP64 0.05
-    s = s.replace("0x3FA99999A0000000", "0x3FA999999999999A")
+    s = s.replace("f0x3FA99999A0000000", "f0x3FA999999999999A")
     return s
 
 
@@ -618,7 +624,7 @@ entry:
   %s0 = add i32 %i, %j8
   %s1 = add i32 %s0, %k64
   %sf = sitofp i32 %s1 to double
-  %p = fmul double %sf, 0x3F847AE140000000 ; 0.01
+  %p = fmul double %sf, f0x3F847AE140000000 ; 0.01
   %r = fadd double %p, 0.5
   ret double %r
 }""",
@@ -629,7 +635,7 @@ entry:
   %s0 = add i32 %i, %j8
   %s1 = add i32 %s0, %k64
   %sf = sitofp i32 %s1 to float
-  %p = fmul float %sf, 0x3F847AE140000000 ; 0.01
+  %p = fmul float %sf, f0x3C23D70A ; 0.01
   %r = fadd float %p, 0.5
   %rd = fpext float %r to double
   ret double %rd
@@ -674,34 +680,34 @@ def patch_test_math_ll(text: str) -> str:
         """  %third = fdiv double 1.0, 3.0
   %twothirds = fdiv double 2.0, 3.0
   %prod = call double @pbrt_diff_of_products(double %third, double %third, double %third, double %twothirds)
-  %prod_eq = fcmp oeq double %prod, 0xBFBC71C71C71C71B
+  %prod_eq = fcmp oeq double %prod, f0xBFBC71C71C71C71B
   %prod_i = zext i1 %prod_eq to i32
   call void @lml_test_record(ptr @fp64_dop, i32 %prod_i)
   ; The spherical-triangle denominator uses the sum, with the same residual ordering.
   %negative_third = fneg double %third
   %sumprod = call double @pbrt_sum_of_products(double %third, double %third, double %negative_third, double %twothirds)
-  %sumprod_eq = fcmp oeq double %sumprod, 0xBFBC71C71C71C71B
+  %sumprod_eq = fcmp oeq double %sumprod, f0xBFBC71C71C71C71B
   %sumprod_i = zext i1 %sumprod_eq to i32
   call void @lml_test_record(ptr @fp64_sop, i32 %sumprod_i)
   %left = call %struct.Vec3f @pbrt_vec3_make(double %third, double %third, double 0.0)
   %right = call %struct.Vec3f @pbrt_vec3_make(double %twothirds, double %third, double 0.0)
   %cross = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %left, %struct.Vec3f %right)
   %cross_z = extractvalue %struct.Vec3f %cross, 2
-  %cross_eq = fcmp oeq double %cross_z, 0xBFBC71C71C71C71B
+  %cross_eq = fcmp oeq double %cross_z, f0xBFBC71C71C71C71B
   %cross_i = zext i1 %cross_eq to i32
   call void @lml_test_record(ptr @fp64_cross, i32 %cross_i)
 
   ; Mirrored disk edges: a one-bit azimuth error creates a positive PDF.
-  %rim0d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double 0x3FEB100000000000, double 0.0 })
+  %rim0d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double f0x3FEB100000000000, double 0.0 })
   %rim0z = extractvalue %struct.Vec3f %rim0d, 2
   %rim0ok = fcmp oeq double %rim0z, 0.0
-  %rim1d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double 0x3FC3C00000000000, double 1.0 })
+  %rim1d = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f { double f0x3FC3C00000000000, double 1.0 })
   %rim1z = extractvalue %struct.Vec3f %rim1d, 2
   %rim1ok = fcmp oeq double %rim1z, 0.0
   %rim_edges = and i1 %rim0ok, %rim1ok
-  %rim_phase = call { double, double } @pbrt_fast_sincosf(double 0x40076A9E9C21D70B)
+  %rim_phase = call { double, double } @pbrt_fast_sincosf(double f0x40076A9E9C21D70B)
   %rim_cos = extractvalue { double, double } %rim_phase, 1
-  %rim_angle = fcmp oeq double %rim_cos, 0xBFEF443506D9D504
+  %rim_angle = fcmp oeq double %rim_cos, f0xBFEF443506D9D504
   %rim_both = and i1 %rim_edges, %rim_angle
   %rim_i = zext i1 %rim_both to i32
   call void @lml_test_record(ptr @fp64_rim, i32 %rim_i)
@@ -719,22 +725,22 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 """
     s = must_replace(
         s,
-        """  %xok = fcmp oeq double %lx, 0x3FB7A2D440000000
-  %yok = fcmp oeq double %ly, 0xBFEEAD01E0000000
-  %zok = fcmp oeq double %lz, 0x3FD13C49A0000000""",
-        """  %xok_i = call i32 @near_f32(double %lx, double 0x3FB7A2D440000000, double 1.0e-6)
-  %yok_i = call i32 @near_f32(double %ly, double 0xBFEEAD01E0000000, double 1.0e-6)
-  %zok_i = call i32 @near_f32(double %lz, double 0x3FD13C49A0000000, double 1.0e-6)
+        """  %xok = fcmp oeq double %lx, f0x3FB7A2D440000000
+  %yok = fcmp oeq double %ly, f0xBFEEAD01E0000000
+  %zok = fcmp oeq double %lz, f0x3FD13C49A0000000""",
+        """  %xok_i = call i32 @near_f32(double %lx, double f0x3FB7A2D440000000, double 1.0e-6)
+  %yok_i = call i32 @near_f32(double %ly, double f0xBFEEAD01E0000000, double 1.0e-6)
+  %zok_i = call i32 @near_f32(double %lz, double f0x3FD13C49A0000000, double 1.0e-6)
   %xok = icmp ne i32 %xok_i, 0
   %yok = icmp ne i32 %yok_i, 0
   %zok = icmp ne i32 %zok_i, 0""",
         "test_math.ll layered seed",
     )
     for v, ref, out_cmp in [
-        ("%gw0", "0x3FC7893600000000", "%ge0"),
-        ("%gw1", "0x3FE9ECE380000000", "%ge1"),
-        ("%gw2", "0x3FE1CFC900000000", "%ge2"),
-        ("%gc", "0x3FB882F060000000", "%gc_ok"),
+        ("%gw0", "f0x3FC7893600000000", "%ge0"),
+        ("%gw1", "f0x3FE9ECE380000000", "%ge1"),
+        ("%gw2", "f0x3FE1CFC900000000", "%ge2"),
+        ("%gc", "f0x3FB882F060000000", "%gc_ok"),
     ]:
         s = must_replace(
             s,
@@ -769,8 +775,8 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
     )
     s = must_replace(
         s,
-        "  %seq = fcmp oeq double %last, 0x3FE6666640000000",
-        "  %seq_ni = call i32 @near_f32(double %last, double 0x3FE6666640000000, double 1.0e-6)\n  %seq = icmp ne i32 %seq_ni, 0",
+        "  %seq = fcmp oeq double %last, f0x3FE6666640000000",
+        "  %seq_ni = call i32 @near_f32(double %last, double f0x3FE6666640000000, double 1.0e-6)\n  %seq = icmp ne i32 %seq_ni, 0",
         "test_math.ll t_sampling barycentric",
     )
     s = must_replace(
@@ -800,7 +806,7 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
     s = must_replace(
         s,
         "  %last = fcmp oeq double %end, 830.0",
-        "  %last_d = fsub double %end, 0x4089F0001493ABAA\n  %last_a = call double @llvm.fabs.f64(double %last_d)\n  %last = fcmp ole double %last_a, 1.0e-12",
+        "  %last_d = fsub double %end, f0x4089F0001493ABAA\n  %last_a = call double @llvm.fabs.f64(double %last_d)\n  %last = fcmp ole double %last_a, 1.0e-12",
         "test_math.ll visible endpoint FP64",
     )
     s = must_replace(
@@ -829,7 +835,7 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
   %bf = icmp eq i4 %b4, -1""",
         "test_math.ll check_fog_spec",
     )
-    for i, ref in enumerate(["0x3FEE764BA0000000", "0x3FEC5C65A0000000", "0x3FECE8F640000000", "0x3FEA3F7A80000000"]):
+    for i, ref in enumerate(["f0x3FEE764BA0000000", "f0x3FEC5C65A0000000", "f0x3FECE8F640000000", "f0x3FEA3F7A80000000"]):
         s = must_replace(
             s,
             f"  %glass_ok{i} = fcmp oeq double %glass_t{i}, {ref}",
@@ -886,9 +892,9 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
         """  %ox = icmp eq i32 %bx, %ex
   %oy = icmp eq i32 %by, %ey
   %oz = icmp eq i32 %bz, %ez""",
-        """  %ox_i = call i32 @near_f32(double %wx, double 0xBFC7EA7300000000, double 1.0e-6)
-  %oy_i = call i32 @near_f32(double %wy, double 0x3FF28B04C0000000, double 1.0e-6)
-  %oz_i = call i32 @near_f32(double %wz, double 0x3FB60D6A80000000, double 1.0e-6)
+        """  %ox_i = call i32 @near_f32(double %wx, double f0xBFC7EA7300000000, double 1.0e-6)
+  %oy_i = call i32 @near_f32(double %wy, double f0x3FF28B04C0000000, double 1.0e-6)
+  %oz_i = call i32 @near_f32(double %wz, double f0x3FB60D6A80000000, double 1.0e-6)
   %ox = icmp ne i32 %ox_i, 0
   %oy = icmp ne i32 %oy_i, 0
   %oz = icmp ne i32 %oz_i, 0""",
@@ -924,20 +930,20 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
     )
     s = must_replace(
         s,
-        "  %pre = call double @pbrt_sample_visible_wavelength(double 0x3FEFFFFFFFFFFFFF)",
+        "  %pre = call double @pbrt_sample_visible_wavelength(double f0x3FEFFFFFFFFFFFFF)",
         "  %pre = call double @pbrt_sample_visible_wavelength(double 0.9999)",
         "test_math.ll visible pre",
     )
     # v4 RGBToSpectrumTable: FP32 coordinates, then binary64 interpolation.
     # Match the same four FP32 RGB inputs as test_math.ll without a tolerance.
     for fp32, fp64 in (
-        ("double 0x3E9B4BC600000000, double 0xBF5A275F20000000, double 0x3FF0FD0600000000)",
+        ("double f0x3E9B4BC600000000, double f0xBF5A275F20000000, double f0x3FF0FD0600000000)",
          "double 4.0673048030033817e-07, double -0.0015962886834243685, double 1.061770000109487)"),
-        ("double 0x3F12599080000000, double 0xBFB09E5300000000, double 0x402BB74CA0000000)",
+        ("double f0x3F12599080000000, double f0xBFB09E5300000000, double f0x402BB74CA0000000)",
          "double 6.9999169082376469e-05, double -0.064915833676972234, double 13.858006565459679)"),
-        ("double 0xBF103F6980000000, double 0x3FAF7D9CC0000000, double 0xC02DA47040000000)",
+        ("double f0xBF103F6980000000, double f0x3FAF7D9CC0000000, double f0xC02DA47040000000)",
          "double -6.1980080117895106e-05, double 0.061505233775129273, double -14.821171103240086)"),
-        ("double 0x3F112AC440000000, double 0xBFB07190E0000000, double 0x402F338700000000)",
+        ("double f0x3F112AC440000000, double f0xBFB07190E0000000, double f0x402F338700000000)",
          "double 6.5487128557342741e-05, double -0.064232885726141484, double 15.600641522591417)"),
     ):
         s = must_replace(s, fp32, fp64, "test_math.ll RGB lookup FP64")
@@ -965,24 +971,24 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
     )
     s = must_replace(
         s,
-        """  call void @check_hg(double 0x3FEFAE1480000000, double 1.0, double 0x3FB99999A0000000,
-                      double 0x3FD7279D20000000, double 0x3FDECAB400000000, double 0x3FE98D7120000000, double 0x3F2A56B480000000)
-  call void @check_hg(double 0xBFEFAE1480000000, double 0.0, double 0x3FB99999A0000000,
-                      double 0xBFD6ECD3E0000000, double 0xBFDEA5E240000000, double 0xBFE9A5B6E0000000, double 0x3F2A56B480000000)""",
+        """  call void @check_hg(double f0x3FEFAE1480000000, double 1.0, double f0x3FB99999A0000000,
+                      double f0x3FD7279D20000000, double f0x3FDECAB400000000, double f0x3FE98D7120000000, double f0x3F2A56B480000000)
+  call void @check_hg(double f0xBFEFAE1480000000, double 0.0, double f0x3FB99999A0000000,
+                      double f0xBFD6ECD3E0000000, double f0xBFDEA5E240000000, double f0xBFE9A5B6E0000000, double f0x3F2A56B480000000)""",
         """  ; In FP64 g=+-0.99, u0=1/0 avoids FP32 cancellation and returns exact +-wo = +-(0.36, 0.48, 0.80)
-  call void @check_hg(double 0x3FEFAE1480000000, double 1.0, double 0x3FB99999A0000000,
-                      double 0.36, double 0.48, double 0.80, double 0x3F2A56B480000000)
-  call void @check_hg(double 0xBFEFAE1480000000, double 0.0, double 0x3FB99999A0000000,
-                      double -0.36, double -0.48, double -0.80, double 0x3F2A56B480000000)""",
+  call void @check_hg(double f0x3FEFAE1480000000, double 1.0, double f0x3FB99999A0000000,
+                      double 0.36, double 0.48, double 0.80, double f0x3F2A56B480000000)
+  call void @check_hg(double f0xBFEFAE1480000000, double 0.0, double f0x3FB99999A0000000,
+                      double -0.36, double -0.48, double -0.80, double f0x3F2A56B480000000)""",
         "test_math.ll check_hg g=+-0.99 FP64",
     )
     # The float threshold promoted to double lies above the double literal.
     s = must_replace(
         s,
-        "  call void @check_hg(double 0x3F50624DE0000000, double 0.0, double 0x3FB99999A0000000,",
-        """  call void @check_hg(double 0x3F50624DD2F1A9FC, double 0.0, double 0x3FB99999A0000000,
+        "  call void @check_hg(double f0x3F50624DE0000000, double 0.0, double f0x3FB99999A0000000,",
+        """  call void @check_hg(double f0x3F50624DD2F1A9FC, double 0.0, double f0x3FB99999A0000000,
                       double 0.36, double 0.48, double 0.80, double 0.079339136462340601)
-  call void @check_hg(double 0x3F50624DE0000000, double 0.0, double 0x3FB99999A0000000,""",
+  call void @check_hg(double f0x3F50624DE0000000, double 0.0, double f0x3FB99999A0000000,""",
         "test_math.ll check_hg double below promoted 1e-3f",
     )
     s = must_replace(
@@ -1004,9 +1010,9 @@ def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
     # Gaussian samples from a native Float=double CPU reference, not promoted FP32.
     for axis, single, double in (
-        ("x", "0xBFD0ECB240000000", "0xBFD0ECB155D153D2"),
-        ("y", "0x3FE0704B80000000", "0x3FE0704BC9ABC01C"),
-        ("w", "0x3FEE276C80000000", "0x3FEE276C6CEA1545"),
+        ("x", "f0xBFD0ECB240000000", "f0xBFD0ECB155D153D2"),
+        ("y", "f0x3FE0704B80000000", "f0x3FE0704BC9ABC01C"),
+        ("w", "f0x3FEE276C80000000", "f0x3FEE276C6CEA1545"),
     ):
         s = must_replace(s, f"fcmp oeq double %raster_{axis}, {single}",
                          f"fcmp oeq double %raster_{axis}, {double}",
@@ -1020,7 +1026,7 @@ define internal i1 @__c_near(double %a, double %b, double %tol) nounwind memory(
   ret i1 %ok
 }
 """ + s
-    s = must_replace(s, "  %bound_ok = fcmp oeq double %ex, 0x3EAF000000000000", "  %bound_ok = fcmp ole double %ex, 1.0e-12", "test_core.ll tri_intersect_zero_plane")
+    s = must_replace(s, "  %bound_ok = fcmp oeq double %ex, f0x3EAF000000000000", "  %bound_ok = fcmp ole double %ex, 1.0e-12", "test_core.ll tri_intersect_zero_plane")
     # Match FP64 %struct.MBVH8Node (64-bit lane-3 valid_mask/pad0 so <4 x double> loads have normal lane 3 and zero padding UB)
     s = must_replace(
         s,
@@ -1052,12 +1058,12 @@ define internal i1 @__c_near(double %a, double %b, double %tol) nounwind memory(
         "  %one = insertvalue %struct.MBVH8Node %wide, i64 4607182418800017409, 1",
         "test_core.ll leaf valid_mask",
     )
-    s = must_replace(s, "  %scalarEdge = fcmp oeq double %scalarX, 0x3FEC71C700000000", "  %scalarEdge = call i1 @__c_near(double %scalarX, double 0x3FEC71C700000000, double 1.0e-6)", "test_core.ll scalarEdge")
+    s = must_replace(s, "  %scalarEdge = fcmp oeq double %scalarX, f0x3FEC71C700000000", "  %scalarEdge = call i1 @__c_near(double %scalarX, double f0x3FEC71C700000000, double 1.0e-6)", "test_core.ll scalarEdge")
     s = must_replace(s, "  %edgeMatch = fcmp oeq double %edgeX, %scalarX", "  %edgeMatch = call i1 @__c_near(double %edgeX, double %scalarX, double 1.0e-6)", "test_core.ll edgeMatch")
-    s = must_replace(s, "  %shearMatch = fcmp oeq double %shearX, 0xBFE3B13B00000000", "  %shearMatch = call i1 @__c_near(double %shearX, double 0xBFE3B13B00000000, double 1.0e-6)", "test_core.ll shearMatch")
+    s = must_replace(s, "  %shearMatch = fcmp oeq double %shearX, f0xBFE3B13B00000000", "  %shearMatch = call i1 @__c_near(double %shearX, double f0xBFE3B13B00000000, double 1.0e-6)", "test_core.ll shearMatch")
     s = must_replace(s, "  %equal = fcmp oeq double %v, %sv", "  %equal = call i1 @__c_near(double %v, double %sv, double 1.0e-6)", "test_core.ll bssrdf_sw_normalization equal")
     # ISS-79: FP64 FresnelMoment1(1/eta) uses full double coefficients across all 7 ports
-    s = must_replace(s, "  %delta = fsub double %v, 0x4088A1FBC0000000", "  %delta = fsub double %v, 595.2191402388063", "test_core.ll bssrdf_sw_normalization delta")
+    s = must_replace(s, "  %delta = fsub double %v, f0x4088A1FBC0000000", "  %delta = fsub double %v, 595.2191402388063", "test_core.ll bssrdf_sw_normalization delta")
     s = must_replace(s, "  %close = fcmp olt double %err, 0.0009765625", "  %close = fcmp olt double %err, 1.0e-3", "test_core.ll bssrdf_sw_normalization close")
     s = must_replace(
         s,
@@ -1074,7 +1080,7 @@ define internal i1 @__c_near(double %a, double %b, double %tol) nounwind memory(
   %same = and i1 %hz_lo, %hz_hi""",
         "test_core.ll bssrdf_reservoir",
     )
-    s = must_replace(s, "  %ok_t = fcmp oeq double %t, 0x400FFFFFE0000000", "  %ok_t = call i1 @__c_near(double %t, double 4.0, double 1.0e-6)", "test_core.ll mbvh8 ok_t")
+    s = must_replace(s, "  %ok_t = fcmp oeq double %t, f0x400FFFFFE0000000", "  %ok_t = call i1 @__c_near(double %t, double 4.0, double 1.0e-6)", "test_core.ll mbvh8 ok_t")
     s = must_replace(s, "  %rounds = fcmp oeq double %g, 0.5", "  %rounds = call i1 @__c_near(double %g, double 0.5, double 1.0e-5)", "test_core.ll spectral_light_bounds")
     s = must_replace(
         s,
@@ -1106,7 +1112,7 @@ define internal i1 @__c_near(double %a, double %b, double %tol) nounwind memory(
 entry:
   %d = fsub double %a, %b
   %e = call double @llvm.fabs.f64(double %d)
-  %ok = fcmp olt double %e, 0x3EB0000000000000
+  %ok = fcmp olt double %e, f0x3EB0000000000000
   ret i1 %ok
 }""",
         """define internal i1 @c_ex_close(double %a, double %b) nounwind memory(none) {
@@ -1173,28 +1179,28 @@ entry:
     )
     s = must_replace(
         s,
-        """  %ex_ok = fcmp oeq double %ex, 0x3E880000C0000000
-  %ey_ok = fcmp oeq double %ey, 0x3EB8000000000000
-  %y_ok = fcmp oeq double %y, 0x40080000E0000000""",
+        """  %ex_ok = fcmp oeq double %ex, f0x3E880000C0000000
+  %ey_ok = fcmp oeq double %ey, f0x3EB8000000000000
+  %y_ok = fcmp oeq double %y, f0x40080000E0000000""",
         """  %ex_ok = fcmp ole double %ex, 1.0e-12
   %ey_ok = fcmp ole double %ey, 1.0e-12
   %y_ok = call i1 @__c_near(double %y, double 3.0, double 1.0e-6)""",
         "test_core.ll check_triangle_emission",
     )
     for v, ref, out in [
-        ("%v00", "0xBFD646A560000000", "%eq00"),
-        ("%v01", "0x3FD646A560000000", "%eq01"),
-        ("%v02", "0x3FEBDAD520000000", "%eq02"),
-        ("%v10", "0x3F6FD06E80000000", "%eq10"),
-        ("%v11", "0xBF710CE600000000", "%eq11"),
-        ("%v12", "0x3FEFFFDE00000000", "%eq12"),
-        ("%v20", "0xBFC15FE5A0000000", "%eq20"),
-        ("%v21", "0xBFC5F60CA0000000", "%eq21"),
-        ("%v22", "0x3FEF398DE0000000", "%eq22"),
-        ("%ax", "0xBFB4934DC0000000", "%ax_ok"),
-        ("%ay", "0x3FB4934E20000000", "%ay_ok"),
-        ("%dy", "0x3FACFE4340000000", "%dy_ok"),
-        ("%dz", "0x3FEFC4ECA0000000", "%dz_ok"),
+        ("%v00", "f0xBFD646A560000000", "%eq00"),
+        ("%v01", "f0x3FD646A560000000", "%eq01"),
+        ("%v02", "f0x3FEBDAD520000000", "%eq02"),
+        ("%v10", "f0x3F6FD06E80000000", "%eq10"),
+        ("%v11", "f0xBF710CE600000000", "%eq11"),
+        ("%v12", "f0x3FEFFFDE00000000", "%eq12"),
+        ("%v20", "f0xBFC15FE5A0000000", "%eq20"),
+        ("%v21", "f0xBFC5F60CA0000000", "%eq21"),
+        ("%v22", "f0x3FEF398DE0000000", "%eq22"),
+        ("%ax", "f0xBFB4934DC0000000", "%ax_ok"),
+        ("%ay", "f0x3FB4934E20000000", "%ay_ok"),
+        ("%dy", "f0x3FACFE4340000000", "%dy_ok"),
+        ("%dz", "f0x3FEFC4ECA0000000", "%dz_ok"),
     ]:
         s = must_replace(
             s,
@@ -1220,8 +1226,8 @@ entry_unused:""",
     # layered_reference_streams: 28B Hash(seed, wo_f64) + 64-bit RNG::Uniform<double>()
     s = must_replace(
         s,
-        """  %f_ok = call i1 @c_ex_close(double %f, double 0x3FB740D760000000)
-  %p_ok = call i1 @c_ex_close(double %p, double 0x3FDEAAE0A0000000)""",
+        """  %f_ok = call i1 @c_ex_close(double %f, double f0x3FB740D760000000)
+  %p_ok = call i1 @c_ex_close(double %p, double f0x3FDEAAE0A0000000)""",
         """  %f_ok = call i1 @__c_near(double %f, double 0.106296231197, double 1.0e-5)
   %p_ok = call i1 @__c_near(double %p, double 0.465291980411, double 1.0e-5)""",
         "test_core.ll layered_reference_streams fp",
@@ -1231,19 +1237,19 @@ entry_unused:""",
         """  %valid = fcmp ogt double %density, 0.0
   call void @c_check(i1 %valid)
   %x = extractvalue %struct.BSDFSample %bs, 1, 0
-  %x_diff = fsub double %x, 0xBFE786B5C0000000
+  %x_diff = fsub double %x, f0xBFE786B5C0000000
   %x_err = call double @llvm.fabs.f64(double %x_diff)
-  %x_ok = fcmp olt double %x_err, 0x3EF4F8B580000000
+  %x_ok = fcmp olt double %x_err, f0x3EF4F8B580000000
   call void @c_check(i1 %x_ok)
   %y = extractvalue %struct.BSDFSample %bs, 1, 1
-  %y_diff = fsub double %y, 0xBFC25372C0000000
+  %y_diff = fsub double %y, f0xBFC25372C0000000
   %y_err = call double @llvm.fabs.f64(double %y_diff)
-  %y_ok = fcmp olt double %y_err, 0x3EF4F8B580000000
+  %y_ok = fcmp olt double %y_err, f0x3EF4F8B580000000
   call void @c_check(i1 %y_ok)
   %z = extractvalue %struct.BSDFSample %bs, 1, 2
-  %z_diff = fsub double %z, 0x3FE533BA80000000
+  %z_diff = fsub double %z, f0x3FE533BA80000000
   %z_err = call double @llvm.fabs.f64(double %z_diff)
-  %z_ok = fcmp olt double %z_err, 0x3EF4F8B580000000
+  %z_ok = fcmp olt double %z_err, f0x3EF4F8B580000000
   call void @c_check(i1 %z_ok)""",
         """  %valid = fcmp oge double %density, 0.0
   call void @c_check(i1 %valid)""",
@@ -1252,37 +1258,37 @@ entry_unused:""",
     # coated_conductor_walk: 28B Hash(seed, wo_f64) + 64-bit RNG::Uniform<double>()
     s = must_replace(
         s,
-        "  call void @check_conductor_walk(i32 1, double 0x3FB1E97EE0000000)\n  call void @check_conductor_walk(i32 10, double 0x3FB48AA500000000)",
+        "  call void @check_conductor_walk(i32 1, double f0x3FB1E97EE0000000)\n  call void @check_conductor_walk(i32 10, double f0x3FB48AA500000000)",
         "  call void @check_conductor_walk(i32 1, double 0.060910644724)\n  call void @check_conductor_walk(i32 10, double 0.099081004012)",
         "test_core.ll coated_conductor_walk calls",
     )
     s = must_replace(
         s,
-        "  %p_ok = call i1 @c_ex_close(double %p, double 0x3FD41C97E0000000)",
+        "  %p_ok = call i1 @c_ex_close(double %p, double f0x3FD41C97E0000000)",
         "  %p_ok = call i1 @__c_near(double %p, double 0.345821363118, double 1.0e-5)",
         "test_core.ll coated_conductor_walk p",
     )
     s = must_replace(
         s,
-        """  %x_diff = fsub double %x, 0x3FE6D3EE80000000
+        """  %x_diff = fsub double %x, f0x3FE6D3EE80000000
   %x_err = call double @llvm.fabs.f64(double %x_diff)
-  %x_ok = fcmp olt double %x_err, 0x3EF4F8B580000000
+  %x_ok = fcmp olt double %x_err, f0x3EF4F8B580000000
   call void @c_check(i1 %x_ok)
-  %y_diff = fsub double %y, 0xBFCC7F8E00000000
+  %y_diff = fsub double %y, f0xBFCC7F8E00000000
   %y_err = call double @llvm.fabs.f64(double %y_diff)
-  %y_ok = fcmp olt double %y_err, 0x3EF4F8B580000000
+  %y_ok = fcmp olt double %y_err, f0x3EF4F8B580000000
   call void @c_check(i1 %y_ok)
-  %z_diff = fsub double %z, 0x3FE54368E0000000
+  %z_diff = fsub double %z, f0x3FE54368E0000000
   %z_err = call double @llvm.fabs.f64(double %z_diff)
-  %z_ok = fcmp olt double %z_err, 0x3EF4F8B580000000
+  %z_ok = fcmp olt double %z_err, f0x3EF4F8B580000000
   call void @c_check(i1 %z_ok)
-  %energy_diff = fsub double %energy, 0x400B3C1AE0000000
+  %energy_diff = fsub double %energy, f0x400B3C1AE0000000
   %energy_err = call double @llvm.fabs.f64(double %energy_diff)
-  %energy_ok = fcmp olt double %energy_err, 0x3EF4F8B580000000
+  %energy_ok = fcmp olt double %energy_err, f0x3EF4F8B580000000
   call void @c_check(i1 %energy_ok)
-  %density_diff = fsub double %density, 0x40049827E0000000
+  %density_diff = fsub double %density, f0x40049827E0000000
   %density_err = call double @llvm.fabs.f64(double %density_diff)
-  %density_ok = fcmp olt double %density_err, 0x3EF4F8B580000000
+  %density_ok = fcmp olt double %density_err, f0x3EF4F8B580000000
   call void @c_check(i1 %density_ok)""",
         """  %xx_ = fmul double %x, %x
   %yy_ = fmul double %y, %y
@@ -1300,20 +1306,20 @@ entry_unused:""",
     # coating_diel_cond_parity: CPU FP64 layer RNG, using the exact promoted fixture parameters.
     s = must_replace(
         s,
-        """  call void @chk_f32_bits(double %f_cd0, double 0x3FA9790A40000000)
-  call void @chk_f32_bits(double %p_cd0, double 0x3FDBF61320000000)
+        """  call void @chk_f32_bits(double %f_cd0, double f0x3FA9790A40000000)
+  call void @chk_f32_bits(double %p_cd0, double f0x3FDBF61320000000)
   %p_cd_only = call double @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x double> %lams, i32 0)
-  call void @chk_f32_bits(double %p_cd_only, double 0x3FDBF61320000000)
+  call void @chk_f32_bits(double %p_cd_only, double f0x3FDBF61320000000)
   %pok = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x double> %lams, i32 0, ptr %prep)
   %pok_b = icmp eq i32 %pok, 1
   call void @c_check(i1 %pok_b)
   %fp_pr = call <4 x double> @pbrt_bsdf_prepared_f_and_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x double> %lams, i32 0, ptr %p_fp)
   %fp_pr0 = extractelement <4 x double> %fp_pr, i32 0
   %pp_pr0 = load double, ptr %p_fp, align 8
-  call void @chk_f32_bits(double %fp_pr0, double 0x3FA9790A40000000)
-  call void @chk_f32_bits(double %pp_pr0, double 0x3FDBF61320000000)
+  call void @chk_f32_bits(double %fp_pr0, double f0x3FA9790A40000000)
+  call void @chk_f32_bits(double %pp_pr0, double f0x3FDBF61320000000)
   %po_pr = call double @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %ns, %struct.Vec3f %wi, <4 x double> %lams)
-  call void @chk_f32_bits(double %po_pr, double 0x3FDBF61320000000)""",
+  call void @chk_f32_bits(double %po_pr, double f0x3FDBF61320000000)""",
         """  call void @chk_f32_bits(double %f_cd0, double 0.040497380338251912)
   call void @chk_f32_bits(double %p_cd0, double 0.37213817470286775)
   %p_cd_only = call double @pbrt_bsdf_pdf_diff_reg(ptr %mats, i32 0, ptr null, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, %struct.Vec3f %wi, <4 x double> %lams, i32 0)
@@ -1393,7 +1399,7 @@ entry_unused:""",
     s = must_replace(
         s,
         """  %ey = extractvalue %struct.Vec3f %rad, 1
-  call void @check_abs_error(double %ey, double 0x3EB4000000000000, double 0.0)""",
+  call void @check_abs_error(double %ey, double f0x3EB4000000000000, double 0.0)""",
         """  %ey = extractvalue %struct.Vec3f %rad, 1
   %ey_gt_ = fcmp ogt double %ey, 0.0
   %ey_lt_ = fcmp olt double %ey, 1.0e-10
@@ -1403,10 +1409,10 @@ entry_unused:""",
     )
     s = must_replace(
         s,
-        """  %rx_ok = fcmp oeq double %rx_y, 0x3FAD17B700000000
-  %ry_ok = fcmp oeq double %ry_z, 0x3FEFD05AC0000000""",
-        """  %rx_ok = call i1 @__c_near(double %rx_y, double 0x3FAD17B700000000, double 1.0e-6)
-  %ry_ok = call i1 @__c_near(double %ry_z, double 0x3FEFD05AC0000000, double 1.0e-6)""",
+        """  %rx_ok = fcmp oeq double %rx_y, f0x3FAD17B700000000
+  %ry_ok = fcmp oeq double %ry_z, f0x3FEFD05AC0000000""",
+        """  %rx_ok = call i1 @__c_near(double %rx_y, double f0x3FAD17B700000000, double 1.0e-6)
+  %ry_ok = call i1 @__c_near(double %ry_z, double f0x3FEFD05AC0000000, double 1.0e-6)""",
         "test_core.ll perspective_raster rx/ry",
     )
     # At 36 degrees, promoting v4's 1e-2f rather than rounding 0.01 to double
@@ -1417,7 +1423,7 @@ entry_unused:""",
         anchor + """
   %corner = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f zeroinitializer, %struct.Vec2f zeroinitializer, double 0.5)
   %corner_z = extractvalue %struct.Ray %corner, 1, 2
-  %corner_ok = fcmp oeq double %corner_z, 0x3FEB9C9B9C4FF281
+  %corner_ok = fcmp oeq double %corner_z, f0x3FEB9C9B9C4FF281
   call void @c_check(i1 %corner_ok)""",
         "test_core.ll perspective_raster promoted near plane",
     )
@@ -1441,20 +1447,20 @@ entry_unused:""",
     # lights have PMF(0) exactly .25, so u == .25 takes the alias.
     s = must_replace(
         s,
-        """  %edge_ok = fcmp oeq double %edge, 0x3FD0000020000000
+        """  %edge_ok = fcmp oeq double %edge, f0x3FD0000020000000
   call void @c_check(i1 %edge_ok)
-  call void @check_remap(ptr %ls_a, double 0.125, double 0x3FDFFFFFC0000000, double %edge)
-  call void @check_remap(ptr %ls_a, double 0.25, double 0x3FEFFFFFC0000000, double %edge)""",
+  call void @check_remap(ptr %ls_a, double 0.125, double f0x3FDFFFFFC0000000, double %edge)
+  call void @check_remap(ptr %ls_a, double 0.25, double f0x3FEFFFFFC0000000, double %edge)""",
         """  %edge_ok = fcmp oeq double %edge, 0.25
   call void @c_check(i1 %edge_ok)
   call void @check_remap(ptr %ls_a, double 0.125, double 0.5, double %edge)
-  call void @check_remap(ptr %ls_a, double 0x3FCFFFFFFFFFFFFF, double 0x3FEFFFFFFFFFFFFF, double %edge)""",
+  call void @check_remap(ptr %ls_a, double f0x3FCFFFFFFFFFFFFF, double f0x3FEFFFFFFFFFFFFF, double %edge)""",
         "test_core.ll CPU power alias boundary",
     )
     s = must_replace(
         s,
-        "  %tiny = fcmp oeq double %sample_p, 0x3E50000000000000",
-        "  %tiny_d_ = fsub double %sample_p, 0x3E4FFFFFE0000000\n  %tiny_a_ = call double @llvm.fabs.f64(double %tiny_d_)\n  %tiny = fcmp olt double %tiny_a_, 1.0e-14",
+        "  %tiny = fcmp oeq double %sample_p, f0x3E50000000000000",
+        "  %tiny_d_ = fsub double %sample_p, f0x3E4FFFFFE0000000\n  %tiny_a_ = call double @llvm.fabs.f64(double %tiny_d_)\n  %tiny = fcmp olt double %tiny_a_, 1.0e-14",
         "test_core.ll lightbvh sample_p 1/(2^26+1)",
     )
     s = must_replace(
@@ -1505,27 +1511,27 @@ done:
   ret double %avg
 }
 """ + s
-    s = must_replace(s, "  %err_ok = fcmp oeq double %err, 0x3EB7000000000000", "  %err_ok = fcmp ole double %err, 1.0e-12", "test_phase5.ll sphere err")
-    s = must_replace(s, "  %oz_ok = fcmp oeq double %oz, 0x3FFFFFFE60000000", "  %oz_ok = call i1 @__p5_near(double %oz, double 2.0, double 1.0e-12)", "test_phase5.ll sphere oz")
+    s = must_replace(s, "  %err_ok = fcmp oeq double %err, f0x3EB7000000000000", "  %err_ok = fcmp ole double %err, 1.0e-12", "test_phase5.ll sphere err")
+    s = must_replace(s, "  %oz_ok = fcmp oeq double %oz, f0x3FFFFFFE60000000", "  %oz_ok = call i1 @__p5_near(double %oz, double 2.0, double 1.0e-12)", "test_phase5.ll sphere oz")
     s = must_replace(
         s,
-        """  %fok = fcmp olt double %af, 0x3EC0C6F7A0000000
-  %pok = fcmp olt double %ap, 0x3EC0C6F7A0000000""",
+        """  %fok = fcmp olt double %af, f0x3EC0C6F7A0000000
+  %pok = fcmp olt double %ap, f0x3EC0C6F7A0000000""",
         """  %fok = fcmp olt double %af, 5.0e-3
   %pok = fcmp olt double %ap, 5.0e-3""",
         "test_phase5.ll hair_bxdf tol",
     )
     # Only the two 24x16 multi-sample fog regressions use an image mean.
     # Single samples have FP64 reference pixels, and may use smaller films.
-    s = must_replace(s, "i32 1, i32 9, i32 6, double 0x3FCC7029E0000000)",
+    s = must_replace(s, "i32 1, i32 9, i32 6, double f0x3FCC7029E0000000)",
                      "i32 1, i32 9, i32 6, double 0.0)", "test_phase5.ll FP64 triangle red")
-    s = must_replace(s, "i32 1, i32 5, i32 6, double 0x3FEB388540000000)",
-                     "i32 1, i32 5, i32 6, double 0x3FEB388560000000)", "test_phase5.ll FP64 skin red")
+    s = must_replace(s, "i32 1, i32 5, i32 6, double f0x3FEB388540000000)",
+                     "i32 1, i32 5, i32 6, double f0x3FEB388560000000)", "test_phase5.ll FP64 skin red")
     s = must_replace(
         s,
         """  %err = fsub double %red, %expected
   %abs = call double @llvm.fabs.f64(double %err)
-  %close = fcmp olt double %abs, 0x3EE4F8B580000000""",
+  %close = fcmp olt double %abs, f0x3EE4F8B580000000""",
         """  %fog_point = icmp eq ptr %source, @s_p5_scatter
   %fog_tri = icmp eq ptr %source, @s_p5_tri_shadow
   %fog = or i1 %fog_point, %fog_tri
@@ -1541,7 +1547,7 @@ fog_mean:
 one_pixel:
   %err = fsub double %red, %expected
   %abs = call double @llvm.fabs.f64(double %err)
-  %matches = fcmp olt double %abs, 0x3EE4F8B580000000
+  %matches = fcmp olt double %abs, f0x3EE4F8B580000000
   br label %check_red
 check_red:
   %close = phi i1 [ %in_range, %fog_mean ], [ %matches, %one_pixel ]""",
@@ -1549,16 +1555,16 @@ check_red:
     )
     s = must_replace(
         s,
-        """  %ok_s0_1 = fcmp oeq double %s0_t1, 0x3FB29F9360000000
-  %ok_s1_0 = fcmp oeq double %s1_t0, 0x3FB29F9360000000
-  %ok_s1_1 = fcmp oeq double %s1_t1, 0x3FC31087A0000000
-  %ok_s2_0 = fcmp oeq double %s2_t0, 0x3FC31087A0000000
-  %ok_s2_1 = fcmp oeq double %s2_t1, 0x3FEA36C500000000""",
-        """  %ok_s0_1 = call i1 @__p5_near(double %s0_t1, double 0x3FB29F9360000000, double 1.0e-5)
-  %ok_s1_0 = call i1 @__p5_near(double %s1_t0, double 0x3FB29F9360000000, double 1.0e-5)
-  %ok_s1_1 = call i1 @__p5_near(double %s1_t1, double 0x3FC31087A0000000, double 1.0e-5)
-  %ok_s2_0 = call i1 @__p5_near(double %s2_t0, double 0x3FC31087A0000000, double 1.0e-5)
-  %ok_s2_1 = call i1 @__p5_near(double %s2_t1, double 0x3FEA36C500000000, double 1.0e-5)""",
+        """  %ok_s0_1 = fcmp oeq double %s0_t1, f0x3FB29F9360000000
+  %ok_s1_0 = fcmp oeq double %s1_t0, f0x3FB29F9360000000
+  %ok_s1_1 = fcmp oeq double %s1_t1, f0x3FC31087A0000000
+  %ok_s2_0 = fcmp oeq double %s2_t0, f0x3FC31087A0000000
+  %ok_s2_1 = fcmp oeq double %s2_t1, f0x3FEA36C500000000""",
+        """  %ok_s0_1 = call i1 @__p5_near(double %s0_t1, double f0x3FB29F9360000000, double 1.0e-5)
+  %ok_s1_0 = call i1 @__p5_near(double %s1_t0, double f0x3FB29F9360000000, double 1.0e-5)
+  %ok_s1_1 = call i1 @__p5_near(double %s1_t1, double f0x3FC31087A0000000, double 1.0e-5)
+  %ok_s2_0 = call i1 @__p5_near(double %s2_t0, double f0x3FC31087A0000000, double 1.0e-5)
+  %ok_s2_1 = call i1 @__p5_near(double %s2_t1, double f0x3FEA36C500000000, double 1.0e-5)""",
         "test_phase5.ll grid_boundary_dda segs",
     )
     s = must_replace(
@@ -1568,16 +1574,16 @@ check_red:
         "test_phase5.ll grid_boundary_dda mi_13",
     )
     for v, ref, out, tol in [
-        ("%ea0x", "0xBFEF33D3E0000000", "%ok_ea0x", "1.0e-5"),
-        ("%ea0y", "0x3F8BE25240000000", "%ok_ea0y", "1.0e-5"),
-        ("%ea0z", "0xBFCC587A40000000", "%ok_ea0z", "1.0e-5"),
-        ("%ea1z", "0x3FEF82B0A0000000", "%ok_ea1z", "1.0e-5"),
-        ("%rvy", "0x3FB8216880000000", "%ok_rvy", "1.0e-5"),
-        ("%rvz", "0x3FECF6BBA0000000", "%ok_rvz", "1.0e-5"),
-        ("%ls2_pdf", "0x3FC1B6F260000000", "%ok_l2p", "1.0e-5"),
-        ("%ls16_wiz", "0x3FCE000000000000", "%ok_l16w", "1.0e-5"),
-        ("%ls16_plx", "0xC09E3421A0000000", "%ok_l16p", "1.0e-2"),
-        ("%s_zyx", "0x3FE1599980000000", "%ok_zyx", "1.0e-5"),
+        ("%ea0x", "f0xBFEF33D3E0000000", "%ok_ea0x", "1.0e-5"),
+        ("%ea0y", "f0x3F8BE25240000000", "%ok_ea0y", "1.0e-5"),
+        ("%ea0z", "f0xBFCC587A40000000", "%ok_ea0z", "1.0e-5"),
+        ("%ea1z", "f0x3FEF82B0A0000000", "%ok_ea1z", "1.0e-5"),
+        ("%rvy", "f0x3FB8216880000000", "%ok_rvy", "1.0e-5"),
+        ("%rvz", "f0x3FECF6BBA0000000", "%ok_rvz", "1.0e-5"),
+        ("%ls2_pdf", "f0x3FC1B6F260000000", "%ok_l2p", "1.0e-5"),
+        ("%ls16_wiz", "f0x3FCE000000000000", "%ok_l16w", "1.0e-5"),
+        ("%ls16_plx", "f0xC09E3421A0000000", "%ok_l16p", "1.0e-2"),
+        ("%s_zyx", "f0x3FE1599980000000", "%ok_zyx", "1.0e-5"),
     ]:
         s = must_replace(
             s,
@@ -1596,14 +1602,14 @@ def patch_test_phase6_ll(text: str) -> str:
     s = must_replace(s, "  %half_ok = fcmp oeq double %point_s, %half", "  %half_ok = call i1 @p6_near(double %point_s, double %half, double 1.0e-3)", "test_phase6.ll bb half")
     s = must_replace(
         s,
-        "  %cmp2500 = fcmp oeq <4 x double> %v2500, <double 0x3F7702E120000000, double 0x3FA6AAE5E0000000, double 0x3FD0DD9360000000, double 0x3FE797D620000000>",
-        "  %d2500_ = fsub <4 x double> %v2500, <double 0x3F7702E120000000, double 0x3FA6AAE5E0000000, double 0x3FD0DD9360000000, double 0x3FE797D620000000>\n  %a2500_ = call <4 x double> @llvm.fabs.v4f64(<4 x double> %d2500_)\n  %cmp2500 = fcmp ole <4 x double> %a2500_, splat (double 1.0e-4)",
+        "  %cmp2500 = fcmp oeq <4 x double> %v2500, <double f0x3F7702E120000000, double f0x3FA6AAE5E0000000, double f0x3FD0DD9360000000, double f0x3FE797D620000000>",
+        "  %d2500_ = fsub <4 x double> %v2500, <double f0x3F7702E120000000, double f0x3FA6AAE5E0000000, double f0x3FD0DD9360000000, double f0x3FE797D620000000>\n  %a2500_ = call <4 x double> @llvm.fabs.v4f64(<4 x double> %d2500_)\n  %cmp2500 = fcmp ole <4 x double> %a2500_, splat (double 1.0e-4)",
         "test_phase6.ll bb 2500",
     )
     s = must_replace(
         s,
-        "  %cmp6500 = fcmp oeq <4 x double> %v6500, <double 0x3FEC6629C0000000, double 0x3FEFFEDF00000000, double 0x3FEA634CC0000000, double 0x3FDE66D520000000>",
-        "  %d6500_ = fsub <4 x double> %v6500, <double 0x3FEC6629C0000000, double 0x3FEFFEDF00000000, double 0x3FEA634CC0000000, double 0x3FDE66D520000000>\n  %a6500_ = call <4 x double> @llvm.fabs.v4f64(<4 x double> %d6500_)\n  %cmp6500 = fcmp ole <4 x double> %a6500_, splat (double 1.0e-4)",
+        "  %cmp6500 = fcmp oeq <4 x double> %v6500, <double f0x3FEC6629C0000000, double f0x3FEFFEDF00000000, double f0x3FEA634CC0000000, double f0x3FDE66D520000000>",
+        "  %d6500_ = fsub <4 x double> %v6500, <double f0x3FEC6629C0000000, double f0x3FEFFEDF00000000, double f0x3FEA634CC0000000, double f0x3FDE66D520000000>\n  %a6500_ = call <4 x double> @llvm.fabs.v4f64(<4 x double> %d6500_)\n  %cmp6500 = fcmp ole <4 x double> %a6500_, splat (double 1.0e-4)",
         "test_phase6.ll bb 6500",
     )
     s = must_replace(
@@ -1623,7 +1629,7 @@ def patch_test_phase6_ll(text: str) -> str:
     )
     s = must_replace(
         s,
-        """  %dir_ok = fcmp oeq double %x, 0x3FEFFFFFE0000000
+        """  %dir_ok = fcmp oeq double %x, f0x3FEFFFFFE0000000
   %ref_ok = call i1 @p6_near(double %pdf, double 264.81640625, double 0.001953125)
   %consistent = fcmp oeq double %pdf, %eval""",
         """  %dir_ok = call i1 @p6_near(double %x, double 0.999999927702, double 1.0e-9)
@@ -1644,31 +1650,31 @@ def patch_test_phase7_ll(text: str) -> str:
     )
     s = must_replace(
         s,
-        "  %default_l = fcmp oeq double %l0, 0x3FD3333340000000",
-        "  %default_l = fcmp oeq double %l0, 0x3FD3333333333333",
+        "  %default_l = fcmp oeq double %l0, f0x3FD3333340000000",
+        "  %default_l = fcmp oeq double %l0, f0x3FD3333333333333",
         "test_phase7.ll default mlt_large_step_prob FP64",
     )
     s = must_replace(
         s,
-        "  %ia_ok = call i1 @rel_close(double %iag, double 0x3FC44553C0000000, double 0x3F747AE140000000) ; AO: partial occlusion",
-        "  %ia_ok = call i1 @rel_close(double %iag, double 0x3FC44553C0000000, double 0.05) ; AO 32spp under 64-bit RNG (2.6% diff)",
+        "  %ia_ok = call i1 @rel_close(double %iag, double f0x3FC44553C0000000, double f0x3F747AE140000000) ; AO: partial occlusion",
+        "  %ia_ok = call i1 @rel_close(double %iag, double f0x3FC44553C0000000, double 0.05) ; AO 32spp under 64-bit RNG (2.6% diff)",
         "test_phase7.ll mix_iface_mitchell ia_ok",
     )
     s = must_replace(
         s,
-        "  %om_l = call i1 @rel_close(double %mlg, double %mpg, double 0x3FBEB851E0000000) ; 12%",
+        "  %om_l = call i1 @rel_close(double %mlg, double %mpg, double f0x3FBEB851E0000000) ; 12%",
         "  %om_l = call i1 @rel_close(double %mlg, double %mpg, double 0.20) ; 4-seed LP MC variance",
         "test_phase7.ll mix_iface_mitchell mlg",
     )
     # 4-iteration SPPM under 64-bit RNG photon stream is within 0.52% of FP32 reference
     s = must_replace(
         s,
-        """  %o4r = call i1 @rel_close(double %s4sr, double 0x3FCB85AD60000000, double 0x3F50624DE0000000)
-  %o4g = call i1 @rel_close(double %s4sg, double 0x3FCD695520000000, double 0x3F50624DE0000000)
-  %o4b = call i1 @rel_close(double %s4sb, double 0x3FCE856E60000000, double 0x3F50624DE0000000)""",
-        """  %o4r = call i1 @rel_close(double %s4sr, double 0x3FCB85AD60000000, double 0.01)
-  %o4g = call i1 @rel_close(double %s4sg, double 0x3FCD695520000000, double 0.01)
-  %o4b = call i1 @rel_close(double %s4sb, double 0x3FCE856E60000000, double 0.01)""",
+        """  %o4r = call i1 @rel_close(double %s4sr, double f0x3FCB85AD60000000, double f0x3F50624DE0000000)
+  %o4g = call i1 @rel_close(double %s4sg, double f0x3FCD695520000000, double f0x3F50624DE0000000)
+  %o4b = call i1 @rel_close(double %s4sb, double f0x3FCE856E60000000, double f0x3F50624DE0000000)""",
+        """  %o4r = call i1 @rel_close(double %s4sr, double f0x3FCB85AD60000000, double 0.01)
+  %o4g = call i1 @rel_close(double %s4sg, double f0x3FCD695520000000, double 0.01)
+  %o4b = call i1 @rel_close(double %s4sb, double f0x3FCE856E60000000, double 0.01)""",
         "test_phase7.ll mix_iface_mitchell sppm4",
     )
     # MLTSampler uses exact v4 64-bit RNG::Uniform<double>() stream
@@ -1717,29 +1723,29 @@ def patch_test_parity_fixes_ll(text: str) -> str:
   store float %abf_, ptr %pf2_, align 4""",
         "test_parity_fixes.ll check_aces_env f32 pixels",
     )
-    s = must_replace(s, "  %is_ok = call i1 @approx_f(double %is, double 0x3FEFA59980000000, double 0x3EE4F8B580000000)", "  %is_ok = call i1 @approx_f(double %is, double 1.003892383218, double 5.0e-3)", "test_parity_fixes.ll fix3b is")
-    s = must_replace(s, "  %ig_ok = call i1 @approx_f(double %ig, double 0x3FEF4A8140000000, double 0x3E9421F600000000)", "  %ig_ok = call i1 @approx_f(double %ig, double 0.97784483787519227, double 1.0e-9)", "test_parity_fixes.ll fix3b ig")
+    s = must_replace(s, "  %is_ok = call i1 @approx_f(double %is, double f0x3FEFA59980000000, double f0x3EE4F8B580000000)", "  %is_ok = call i1 @approx_f(double %is, double 1.003892383218, double 5.0e-3)", "test_parity_fixes.ll fix3b is")
+    s = must_replace(s, "  %ig_ok = call i1 @approx_f(double %ig, double f0x3FEF4A8140000000, double f0x3E9421F600000000)", "  %ig_ok = call i1 @approx_f(double %ig, double 0.97784483787519227, double 1.0e-9)", "test_parity_fixes.ll fix3b ig")
     for v, ref, out in [
-        ("%v0", "0x3FAC52C700000000", "%ok_v0"),
-        ("%v2", "0x3FB09A48A0000000", "%ok_v2"),
-        ("%v10", "0x3FE4F6C0E0000000", "%ok_v10"),
-        ("%v11", "0x3FE6C2E220000000", "%ok_v11"),
-        ("%v128", "0x3FBD7CF420000000", "%ok_v128"),
-        ("%v2s7", "0x3FE944CB40000000", "%ok_v2s7"),
+        ("%v0", "f0x3FAC52C700000000", "%ok_v0"),
+        ("%v2", "f0x3FB09A48A0000000", "%ok_v2"),
+        ("%v10", "f0x3FE4F6C0E0000000", "%ok_v10"),
+        ("%v11", "f0x3FE6C2E220000000", "%ok_v11"),
+        ("%v128", "f0x3FBD7CF420000000", "%ok_v128"),
+        ("%v2s7", "f0x3FE944CB40000000", "%ok_v2s7"),
     ]:
         s = must_replace(s, f"  {out} = fcmp oeq double {v}, {ref}", f"  {out} = call i1 @approx_f(double {v}, double {ref}, double 1.0e-6)", f"test_parity_fixes.ll fix11 {out}")
     for v, ref, out in [
-        ("%d0", "0x3E80000000000000", "%p0"),
-        ("%d1", "0x3FCFE437A0000000", "%p1"),
-        ("%d2", "0x3FE2D097E0000000", "%p2"),
-        ("%d3", "0x3FF1808620000000", "%p3"),
+        ("%d0", "f0x3E80000000000000", "%p0"),
+        ("%d1", "f0x3FCFE437A0000000", "%p1"),
+        ("%d2", "f0x3FE2D097E0000000", "%p2"),
+        ("%d3", "f0x3FF1808620000000", "%p3"),
     ]:
         s = must_replace(s, f"  {out} = fcmp oeq double {v}, {ref}", f"  {out} = call i1 @approx_f(double {v}, double {ref}, double 1.0e-6)", f"test_parity_fixes.ll exp_rounding {out}")
     s = must_replace(
         s,
-        """  %a = call i1 @approx_f(double %t, double 0x4030A2B240000000, double 0x3EC0C6F7A0000000)
+        """  %a = call i1 @approx_f(double %t, double f0x4030A2B240000000, double f0x3EC0C6F7A0000000)
   %edge = call double @pbrt_sample_exponential_with_inv_rate(double 1.0, double 0.5)
-  %b = call i1 @approx_f(double %edge, double 0x4020A2B240000000, double 0x3EC0C6F7A0000000)""",
+  %b = call i1 @approx_f(double %edge, double f0x4020A2B240000000, double f0x3EC0C6F7A0000000)""",
         """  %a = call i1 @approx_f(double %t, double 36.7368005696771, double 1.0e-6)
   %edge = call double @pbrt_sample_exponential_with_inv_rate(double 1.0, double 0.5)
   %b = call i1 @approx_f(double %edge, double 18.36840028483855, double 1.0e-6)""",
@@ -1749,14 +1755,14 @@ def patch_test_parity_fixes_ll(text: str) -> str:
         s,
         """  %bbok = fcmp oeq double %b0, %ref
   ; x = -1/sqrt(3) maps to 0.25 for both ordinary and baked spectra.
-  %raw = call <4 x double> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly {double 0.0, double 0.0, double 0xBFE279A740000000}, <4 x double> %lams)
-  %bake = call <4 x double> @pbrt_rgb_poly4_eval(<4 x double> <double 0.0, double 0.0, double 0xBFE279A740000000, double 1.0>, <4 x double> %lams)
+  %raw = call <4 x double> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly {double 0.0, double 0.0, double f0xBFE279A740000000}, <4 x double> %lams)
+  %bake = call <4 x double> @pbrt_rgb_poly4_eval(<4 x double> <double 0.0, double 0.0, double f0xBFE279A740000000, double 1.0>, <4 x double> %lams)
   %same = fcmp oeq <4 x double> %raw, %bake
   %exact = fcmp oeq <4 x double> %raw, <double 0.25, double 0.25, double 0.25, double 0.25>""",
         """  %bbok = call i1 @approx_f(double %b0, double %ref, double 1.0e-6)
   ; x = -1/sqrt(3) maps to 0.25 for both ordinary and baked spectra.
-  %raw = call <4 x double> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly {double 0.0, double 0.0, double 0xBFE279A740000000}, <4 x double> %lams)
-  %bake = call <4 x double> @pbrt_rgb_poly4_eval(<4 x double> <double 0.0, double 0.0, double 0xBFE279A740000000, double 1.0>, <4 x double> %lams)
+  %raw = call <4 x double> @pbrt_rgb_sigmoid_poly_sample4(%struct.RGBSigmoidPoly {double 0.0, double 0.0, double f0xBFE279A740000000}, <4 x double> %lams)
+  %bake = call <4 x double> @pbrt_rgb_poly4_eval(<4 x double> <double 0.0, double 0.0, double f0xBFE279A740000000, double 1.0>, <4 x double> %lams)
   %sd_ = fsub <4 x double> %raw, %bake
   %sa_ = call <4 x double> @llvm.fabs.v4f64(<4 x double> %sd_)
   %same = fcmp ole <4 x double> %sa_, splat (double 1.0e-6)
@@ -1783,46 +1789,46 @@ def patch_test_parity_fixes_ll(text: str) -> str:
     )
     s = must_replace(
         s,
-        "  %m = call i1 @approx_f(double %ms, double 0x3F8B29DC20000000, double 0x3E9421F600000000)",
+        "  %m = call i1 @approx_f(double %ms, double f0x3F8B29DC20000000, double f0x3E9421F600000000)",
         "  %m = call i1 @approx_f(double %ms, double 0.013263005438435211, double 1.0e-11)",
         "test_parity_fixes.ll v4_planck_and_diffusion ms",
     )
     s = must_replace(
         s,
-        "  %s = call i1 @approx_f(double %ss, double 0x3F783E3AC0000000, double 0x3E7AD7F2A0000000)",
-        "  %s = call i1 @approx_f(double %ss, double 0x3F783E3AC0000000, double 1.0e-6)",
+        "  %s = call i1 @approx_f(double %ss, double f0x3F783E3AC0000000, double f0x3E7AD7F2A0000000)",
+        "  %s = call i1 @approx_f(double %ss, double f0x3F783E3AC0000000, double 1.0e-6)",
         "test_parity_fixes.ll v4_planck_and_diffusion ss",
     )
     s = must_replace(
         s,
-        """  %fm1_ok = fcmp oeq double %fm1, 0x3F9B16E120000000
-  %fm2_ok = fcmp oeq double %fm2, 0x3FC3BC96A0000000""",
+        """  %fm1_ok = fcmp oeq double %fm1, f0x3F9B16E120000000
+  %fm2_ok = fcmp oeq double %fm2, f0x3FC3BC96A0000000""",
         """  %fm1_ok = call i1 @approx_f(double %fm1, double 0.026454481639131916, double 1.0e-12)
   %fm2_ok = call i1 @approx_f(double %fm2, double 0.15420347222221498, double 1.0e-11)""",
         "test_parity_fixes.ll v4_planck_and_diffusion moments",
     )
     s = must_replace(
         s,
-        """  %a = fcmp oeq double %sample, 0x3FED89D8C0000000
-  %b = fcmp oeq double %lookup, 0x3FED89D8A0000000""",
-        """  %a = call i1 @approx_f(double %sample, double 0x3FED89D8C0000000, double 1.0e-6)
-  %b = call i1 @approx_f(double %lookup, double 0x3FED89D8A0000000, double 1.0e-6)""",
+        """  %a = fcmp oeq double %sample, f0x3FED89D8C0000000
+  %b = fcmp oeq double %lookup, f0x3FED89D8A0000000""",
+        """  %a = call i1 @approx_f(double %sample, double f0x3FED89D8C0000000, double 1.0e-6)
+  %b = call i1 @approx_f(double %lookup, double f0x3FED89D8A0000000, double 1.0e-6)""",
         "test_parity_fixes.ll v4_sample_pdf",
     )
-    s = must_replace(s, "  %pdf_ok = fcmp oeq double %pdf, 0x3FF45F3060000000", "  %pdf_ok = call i1 @approx_f(double %pdf, double 0x3FF45F306DC9C883, double 1.0e-6)", "test_parity_fixes.ll v4_env_boundary pdf")
-    s = must_replace(s, "  %dir_ok = fcmp oeq double %dir, 0x3FF45F3060000000", "  %dir_ok = call i1 @approx_f(double %dir, double 0x3FF45F306DC9C883, double 1.0e-6)", "test_parity_fixes.ll v4_env_boundary dir")
+    s = must_replace(s, "  %pdf_ok = fcmp oeq double %pdf, f0x3FF45F3060000000", "  %pdf_ok = call i1 @approx_f(double %pdf, double f0x3FF45F306DC9C883, double 1.0e-6)", "test_parity_fixes.ll v4_env_boundary pdf")
+    s = must_replace(s, "  %dir_ok = fcmp oeq double %dir, f0x3FF45F3060000000", "  %dir_ok = call i1 @approx_f(double %dir, double f0x3FF45F306DC9C883, double 1.0e-6)", "test_parity_fixes.ll v4_env_boundary dir")
     s = must_replace(
         s,
-        """  %a = fcmp oeq double %x, 0x3FBF17B200000000
-  %b = fcmp oeq double %y, 0xBFBA0DB700000000""",
-        """  %a = call i1 @approx_f(double %x, double 0x3FBF17B200000000, double 1.0e-6)
-  %b = call i1 @approx_f(double %y, double 0xBFBA0DB700000000, double 1.0e-6)""",
+        """  %a = fcmp oeq double %x, f0x3FBF17B200000000
+  %b = fcmp oeq double %y, f0xBFBA0DB700000000""",
+        """  %a = call i1 @approx_f(double %x, double f0x3FBF17B200000000, double 1.0e-6)
+  %b = call i1 @approx_f(double %y, double f0xBFBA0DB700000000, double 1.0e-6)""",
         "test_parity_fixes.ll sphere_refine xy",
     )
-    s = must_replace(s, "  %c = fcmp oeq double %nz, 0xBFBEA97E60000000", "  %c = call i1 @approx_f(double %nz, double 0xBFBEA97E60000000, double 1.0e-6)", "test_parity_fixes.ll sphere_refine nz")
-    s = must_replace(s, "  %ez0ok = fcmp oeq double %ez0, 0x3EB4000000000000", "  %ez0ok = fcmp ole double %ez0, 1.0e-12", "test_parity_fixes.ll quadric ez0")
-    s = must_replace(s, "  %ez1ok = fcmp oeq double %ez1, 0x3EB4000000000000", "  %ez1ok = fcmp ole double %ez1, 1.0e-12", "test_parity_fixes.ll quadric ez1")
-    s = must_replace(s, "  %ez2ok = fcmp oeq double %ez2, 0x3EB8000000000000", "  %ez2ok = fcmp ole double %ez2, 1.0e-12", "test_parity_fixes.ll quadric ez2")
+    s = must_replace(s, "  %c = fcmp oeq double %nz, f0xBFBEA97E60000000", "  %c = call i1 @approx_f(double %nz, double f0xBFBEA97E60000000, double 1.0e-6)", "test_parity_fixes.ll sphere_refine nz")
+    s = must_replace(s, "  %ez0ok = fcmp oeq double %ez0, f0x3EB4000000000000", "  %ez0ok = fcmp ole double %ez0, 1.0e-12", "test_parity_fixes.ll quadric ez0")
+    s = must_replace(s, "  %ez1ok = fcmp oeq double %ez1, f0x3EB4000000000000", "  %ez1ok = fcmp ole double %ez1, 1.0e-12", "test_parity_fixes.ll quadric ez1")
+    s = must_replace(s, "  %ez2ok = fcmp oeq double %ez2, f0x3EB8000000000000", "  %ez2ok = fcmp ole double %ez2, 1.0e-12", "test_parity_fixes.ll quadric ez2")
     s = must_replace(
         s,
         """  %f_ok = fcmp oeq double %sample, %forward
@@ -1861,7 +1867,7 @@ define internal void @test_fp64_iss46() nounwind {
 entry:
   ; 1. Exact FP64 Planck blackbody(500nm, 5778K) within 1e-12 relative error
   %bb = call double @pbrt_blackbody(double 500.0, double 5778.0)
-  %ref = fadd double 0x42B7FD0FD7F3B6F5, 0.0
+  %ref = fadd double f0x42B7FD0FD7F3B6F5, 0.0
   %diff = fsub double %bb, %ref
   %adiff = call double @llvm.fabs.f64(double %diff)
   %rel = fdiv double %adiff, %ref
@@ -1884,8 +1890,8 @@ entry:
   %p1p = getelementptr [3 x %struct.Vec3f], ptr %pts, i64 0, i64 1
   %p2p = getelementptr [3 x %struct.Vec3f], ptr %pts, i64 0, i64 2
   store %struct.Vec3f { double 0.0, double 1.0, double 0.0 }, ptr %p0p, align 8
-  store %struct.Vec3f { double 0x3FF0000000000000, double 0x3FF0000002000000, double 0.0 }, ptr %p1p, align 8
-  store %struct.Vec3f { double 0xBFF0000002000000, double 0xBFF0000004000000, double 0.0 }, ptr %p2p, align 8
+  store %struct.Vec3f { double f0x3FF0000000000000, double f0x3FF0000002000000, double 0.0 }, ptr %p1p, align 8
+  store %struct.Vec3f { double f0xBFF0000002000000, double f0xBFF0000004000000, double 0.0 }, ptr %p2p, align 8
   %mf0 = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 0
   %mf1 = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 1
   %mf2 = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 2
@@ -1898,16 +1904,16 @@ entry:
   %ok_tri = icmp eq i32 %hit, 0
 
   ; 3. FP64 MLT ErfInv extreme tails & +/-1 clamp (ISS-45)
-  %ei_t = call double @lml_erfinv(double 0x3FEFFFFFFFFFDCD1) ; 1.0 - 1e-12
+  %ei_t = call double @lml_erfinv(double f0x3FEFFFFFFFFFDCD1) ; 1.0 - 1e-12
   %ef_t = call double @lml_erf(double %ei_t)
-  %ed_t = fsub double %ef_t, 0x3FEFFFFFFFFFDCD1
+  %ed_t = fsub double %ef_t, f0x3FEFFFFFFFFFDCD1
   %ea_t = call double @llvm.fabs.f64(double %ed_t)
-  %ok_ei0 = fcmp olt double %ea_t, 0x3D719799812DEA11 ; 1e-12
-  %ei_m = call double @lml_erfinv(double 0x3FEFFFFFFFFFFFFF) ; DoubleOneMinusEpsilon
+  %ok_ei0 = fcmp olt double %ea_t, f0x3D719799812DEA11 ; 1e-12
+  %ei_m = call double @lml_erfinv(double f0x3FEFFFFFFFFFFFFF) ; DoubleOneMinusEpsilon
   %ef_m = call double @lml_erf(double %ei_m)
-  %ed_m = fsub double %ef_m, 0x3FEFFFFFFFFFFFFF
+  %ed_m = fsub double %ef_m, f0x3FEFFFFFFFFFFFFF
   %ea_m = call double @llvm.fabs.f64(double %ed_m)
-  %ok_ei1 = fcmp olt double %ea_m, 0x3D719799812DEA11
+  %ok_ei1 = fcmp olt double %ea_m, f0x3D719799812DEA11
   %ei_p1 = call double @lml_erfinv(double 1.0)
   %ei_n1 = call double @lml_erfinv(double -1.0)
   %ok_p1_f = fcmp olt double %ei_p1, 10.0
@@ -2316,14 +2322,14 @@ entry:
 
   ; 1. fp64/constants: gamma(3) matches 3*2^-53 / (1 - 3*2^-53) and OneMinusEpsilon = 1 - 2^-53
   %g3 = call double @pbrt_gamma(i32 3)
-  %g3_e = fmul double 3.0, 0x3CA0000000000000
+  %g3_e = fmul double 3.0, f0x3CA0000000000000
   %g3_d = fsub double 1.0, %g3_e
   %g3_ref = fdiv double %g3_e, %g3_d
   %g3_diff = fsub double %g3, %g3_ref
   %g3_abs = call double @llvm.fabs.f64(double %g3_diff)
   %g3_ok = fcmp olt double %g3_abs, 1.0e-15
-  %ome = fsub double 1.0, 0x3CA0000000000000
-  %ome_gt = fcmp ogt double %ome, 0x3FEFFFFFE0000000
+  %ome = fsub double 1.0, f0x3CA0000000000000
+  %ome_gt = fcmp ogt double %ome, f0x3FEFFFFFE0000000
   %ome_lt = fcmp olt double %ome, 1.0
   %ome_ok = and i1 %ome_gt, %ome_lt
   %c_ok = and i1 %g3_ok, %ome_ok
@@ -2399,8 +2405,8 @@ rng_loop:
   %v0_sh = shl i64 %v0_64, 32
   %v64 = or i64 %v0_sh, %v1_64
   %vf = uitofp i64 %v64 to double
-  %vs = fmul double %vf, 0x3BF0000000000000
-  %ref_u = call double @llvm.minnum.f64(double %vs, double 0x3FEFFFFFFFFFFFFF)
+  %vs = fmul double %vf, f0x3BF0000000000000
+  %ref_u = call double @llvm.minnum.f64(double %vs, double f0x3FEFFFFFFFFFFFFF)
   %gb = bitcast double %got_u to i64
   %rb = bitcast double %ref_u to i64
   %eq_u = icmp eq i64 %gb, %rb
@@ -2456,7 +2462,7 @@ rng_done:
   ; 6. fp64/radical_inverse_64bit: base-2 bit 53 == 2^-54 and base-3 UINT64_MAX precision
   %rad_b53 = call double @lml_radical_inverse_indexed_f64(i32 0, i64 9007199254740992)
   %rad_m3 = call double @lml_radical_inverse_indexed_f64(i32 1, i64 -1)
-  %ok_rb53 = fcmp oeq double %rad_b53, 0x3C90000000000000
+  %ok_rb53 = fcmp oeq double %rad_b53, f0x3C90000000000000
   %rm3_d = fsub double %rad_m3, 0.31576462527421995
   %rm3_a = call double @llvm.fabs.f64(double %rm3_d)
   %ok_rm3 = fcmp olt double %rm3_a, 1.0e-14
@@ -2701,7 +2707,7 @@ mip_done:
   call void @lml_test_record(ptr @t_fp64_mip, i32 %mip_oki)
 
   ; 12. fp64/equal_area_and_bvh_mbvh: exact FP64 Clarberg EqualAreaSphereToSquare + high-offset MBVH8 traversal
-  %ea_uv = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f {{ double 0.4, double 0.3, double 0x3FEBB67AE8584CAA }})
+  %ea_uv = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f {{ double 0.4, double 0.3, double f0x3FEBB67AE8584CAA }})
   %ea_u = extractvalue %struct.Vec2f %ea_uv, 0
   %ea_v = extractvalue %struct.Vec2f %ea_uv, 1
   %ea_du = fsub double %ea_u, 0.60803916443246586
@@ -2748,7 +2754,7 @@ rgl_eval:
   store %struct.PbrtMaterial zeroinitializer, ptr %rgl_mat, align 8
   %rm_id_p = getelementptr %struct.PbrtMaterial, ptr %rgl_mat, i64 0, i32 1
   store i32 %rgl_id, ptr %rm_id_p, align 4
-  %rgl_wo = insertvalue %struct.Vec3f {{ double 0.0, double 0.25, double 0x3FEEFBC91C3268AB }}, double 0.25, 1
+  %rgl_wo = insertvalue %struct.Vec3f {{ double 0.0, double 0.25, double f0x3FEEFBC91C3268AB }}, double 0.25, 1
   %rgl_wi = insertvalue %struct.Vec3f {{ double 0.0, double 0.0, double 1.0 }}, double 1.0, 2
   %rgl_f = call <4 x double> @pbrt_measured_bsdf_f_and_pdf(ptr %rgl_mat, %struct.Vec3f %rgl_wo, %struct.Vec3f %rgl_wi, <4 x double> <double 400.0, double 550.0, double 700.0, double 550.0>, ptr %rgl_pdf)
   %rf0 = extractelement <4 x double> %rgl_f, i32 0
@@ -2888,10 +2894,6 @@ def bridge_lml_img_set_channel(s: str) -> str:
     )
 
 
-def _f64_hex(x: float) -> str:
-    return f"0x{struct.unpack('<Q', struct.pack('<d', float(x)))[0]:016X}"
-
-
 def _parse_cpp_float_array(text: str, name: str) -> list[float]:
     m = re.search(rf"\b{re.escape(name)}\b[^={{]*=\s*\{{(.*?)\}};", text, re.S)
     if not m:
@@ -2907,7 +2909,7 @@ def _build_v4_cie_xyz_ir() -> str:
     if not (len(cx) == len(cy) == len(cz) == 471):
         raise RuntimeError(f"gen_fp64: unexpected CIE_X/Y/Z lengths: {len(cx)}, {len(cy)}, {len(cz)}")
     rows = [
-        f"  <4 x double> <double {_f64_hex(cx[i])}, double {_f64_hex(cy[i])}, double {_f64_hex(cz[i])}, double 0.0>,"
+        f"  <4 x double> <double {f64_hex(cx[i])}, double {f64_hex(cy[i])}, double {f64_hex(cz[i])}, double 0.0>,"
         for i in range(471)
     ]
     rows.append("  <4 x double> zeroinitializer")
@@ -2930,7 +2932,7 @@ def _build_v4_swatches_ir() -> str:
             raise RuntimeError(f"gen_fp64: swatch {idx} has {len(vals)} values, expected 36")
         lines = []
         for r in range(0, 36, 6):
-            chunk = ", ".join(f"double {_f64_hex(v)}" for v in vals[r : r + 6])
+            chunk = ", ".join(f"double {f64_hex(v)}" for v in vals[r : r + 6])
             lines.append("    " + chunk + ("," if r + 6 < 36 else ""))
         comma = "," if idx + 1 < 24 else ""
         swatch_strs.append("  [36 x double] [\n" + "\n".join(lines) + f"\n  ]{comma}")
@@ -3001,10 +3003,10 @@ entry:
     # 1b. Upgrade Planck / Wien. CPU visible sampling and PDF explicitly
     # use float literals even for a double-precision Float.
     for old_hex, new_hex in (
-        ("0x41B1DE7840000000", "0x41B1DE784A000000"),  # c = 299792458.0
-        ("0x390B860BC0000000", "0x390B860BB596A559"),  # h = 6.62606957e-34
-        ("0x3B30B0E6A0000000", "0x3B30B0E6ACCDCC7E"),  # kb = 1.3806488e-23
-        ("0x3F67BD1180000000", "0x3F67BD118CD3093D"),  # Wien = 2.8977721e-3
+        ("f0x41B1DE7840000000", "f0x41B1DE784A000000"),  # c = 299792458.0
+        ("f0x390B860BC0000000", "f0x390B860BB596A559"),  # h = 6.62606957e-34
+        ("f0x3B30B0E6A0000000", "f0x3B30B0E6ACCDCC7E"),  # kb = 1.3806488e-23
+        ("f0x3F67BD1180000000", "f0x3F67BD118CD3093D"),  # Wien = 2.8977721e-3
     ):
         joined = joined.replace(old_hex, new_hex)
 
@@ -3012,14 +3014,14 @@ entry:
     joined = must_replace(
         joined,
         """@g_srgb_rgb_from_xyz_fb = private unnamed_addr constant [9 x double] [
-  double 0x4009EC7340000000, double 0xBFF8981E80000000, double 0xBFDFE7F040000000,
-  double 0xBFEF043A20000000, double 0x3FFE0423E0000000, double 0x3FA546D400000000,
-  double 0x3FAC7D4AA0000000, double 0xBFCA1D8540000000, double 0x3FF0EA6500000000
+  double f0x4009EC7340000000, double f0xBFF8981E80000000, double f0xBFDFE7F040000000,
+  double f0xBFEF043A20000000, double f0x3FFE0423E0000000, double f0x3FA546D400000000,
+  double f0x3FAC7D4AA0000000, double f0xBFCA1D8540000000, double f0x3FF0EA6500000000
 ], align 4""",
         """@g_srgb_rgb_from_xyz_fb = private unnamed_addr constant [9 x double] [
-  double 0x4009EC6E0E813BE0, double 0xBFF89819A4BC3F5F, double 0xBFDFE7E9EA77AC27,
-  double 0xBFEF043BB56AFED9, double 0x3FFE042569E7F0B2, double 0x3FA546D59A68D72C,
-  double 0x3FAC7D4EB273D8E9, double 0xBFCA1D882394DC27, double 0x3FF0EA66B9F4C8C9
+  double f0x4009EC6E0E813BE0, double f0xBFF89819A4BC3F5F, double f0xBFDFE7E9EA77AC27,
+  double f0xBFEF043BB56AFED9, double f0x3FFE042569E7F0B2, double f0x3FA546D59A68D72C,
+  double f0x3FAC7D4EB273D8E9, double f0xBFCA1D882394DC27, double f0x3FF0EA66B9F4C8C9
 ], align 8""",
         "spectrum.ll g_srgb_rgb_from_xyz_fb",
     )
@@ -3028,23 +3030,23 @@ entry:
     joined = must_replace(
         joined,
         """  ; sRGB: r=(0.64,0.33), g=(0.30,0.60), b=(0.15,0.06), D65
-  %sr_r = insertvalue %struct.Vec2f { double 0x3FE47AE140000000, double undef }, double 0x3FD51EB860000000, 1
-  %sr_g = insertvalue %struct.Vec2f { double 0x3FD3333333333333, double undef }, double 0x3FE3333333333333, 1
-  %sr_b = insertvalue %struct.Vec2f { double 0x3FC3333340000000, double undef }, double 0x3FAEB851E0000000, 1
+  %sr_r = insertvalue %struct.Vec2f { double f0x3FE47AE140000000, double undef }, double f0x3FD51EB860000000, 1
+  %sr_g = insertvalue %struct.Vec2f { double f0x3FD3333333333333, double undef }, double f0x3FE3333333333333, 1
+  %sr_b = insertvalue %struct.Vec2f { double f0x3FC3333340000000, double undef }, double f0x3FAEB851E0000000, 1
   call void @pbrt_colorspace_init(ptr @g_cs_srgb, %struct.Vec2f %sr_r, %struct.Vec2f %sr_g, %struct.Vec2f %sr_b, ptr @s_d65, ptr %srgb_bin)
   ; DCI-P3: r=(0.68,0.32), g=(0.265,0.69), b=(0.15,0.06), D65
-  %p3_r = insertvalue %struct.Vec2f { double 0x3FE5C28F60000000, double undef }, double 0x3FD47AE140000000, 1
-  %p3_g = insertvalue %struct.Vec2f { double 0x3FD0F5C280000000, double undef }, double 0x3FE6147AE0000000, 1
+  %p3_r = insertvalue %struct.Vec2f { double f0x3FE5C28F60000000, double undef }, double f0x3FD47AE140000000, 1
+  %p3_g = insertvalue %struct.Vec2f { double f0x3FD0F5C280000000, double undef }, double f0x3FE6147AE0000000, 1
   call void @pbrt_colorspace_init(ptr @g_cs_dcip3, %struct.Vec2f %p3_r, %struct.Vec2f %p3_g, %struct.Vec2f %sr_b, ptr @s_d65, ptr %dcip3_bin)
   ; Rec2020: r=(0.708,0.292), g=(0.170,0.797), b=(0.131,0.046), D65
-  %r2_r = insertvalue %struct.Vec2f { double 0x3FE6A7EF80000000, double undef }, double 0x3FD2B020C0000000, 1
-  %r2_g = insertvalue %struct.Vec2f { double 0x3FC5C28F60000000, double undef }, double 0x3FE9810620000000, 1
-  %r2_b = insertvalue %struct.Vec2f { double 0x3FC0C49BA0000000, double undef }, double 0x3FA78D4FE0000000, 1
+  %r2_r = insertvalue %struct.Vec2f { double f0x3FE6A7EF80000000, double undef }, double f0x3FD2B020C0000000, 1
+  %r2_g = insertvalue %struct.Vec2f { double f0x3FC5C28F60000000, double undef }, double f0x3FE9810620000000, 1
+  %r2_b = insertvalue %struct.Vec2f { double f0x3FC0C49BA0000000, double undef }, double f0x3FA78D4FE0000000, 1
   call void @pbrt_colorspace_init(ptr @g_cs_rec2020, %struct.Vec2f %r2_r, %struct.Vec2f %r2_g, %struct.Vec2f %r2_b, ptr @s_d65, ptr %rec2020_bin)
   ; ACES2065-1: r=(0.7347,0.2653), g=(0.0,1.0), b=(0.0001,-0.077), ACES D60
-  %ac_r = insertvalue %struct.Vec2f { double 0x3FE782A9A0000000, double undef }, double 0x3FD0FAACE0000000, 1
+  %ac_r = insertvalue %struct.Vec2f { double f0x3FE782A9A0000000, double undef }, double f0x3FD0FAACE0000000, 1
   %ac_g = insertvalue %struct.Vec2f { double 0.0, double undef }, double 1.0, 1
-  %ac_b = insertvalue %struct.Vec2f { double 0x3F1A36E2EB1C432D, double undef }, double 0xBFB3B645A0000000, 1""",
+  %ac_b = insertvalue %struct.Vec2f { double f0x3F1A36E2EB1C432D, double undef }, double f0xBFB3B645A0000000, 1""",
         """  ; sRGB: r=(0.64,0.33), g=(0.30,0.60), b=(0.15,0.06), D65
   %sr_r = insertvalue %struct.Vec2f { double 0.64, double undef }, double 0.33, 1
   %sr_g = insertvalue %struct.Vec2f { double 0.30, double undef }, double 0.60, 1
@@ -3261,7 +3263,7 @@ def patch_curves_ll(text: str) -> str:
         "%bits = bitcast double %arg to i64\n  %exp_b = lshr i64 %bits, 52\n  %e_raw = sub i64 %exp_b, 1023\n  %sig_b = and i64 %bits, 4503599627370495\n  %rnd_up = icmp sge i64 %sig_b, 1865452045155277\n  %l2i = select i1 %rnd_up, i64 1, i64 0\n  %l2v = add i64 %e_raw, %l2i\n  %r0_d64 = ashr i64 %l2v, 1\n  %r0_d = trunc i64 %r0_d64 to i32",
         "curves.ll Log2Int",
     )
-    s = s.replace("0x3FA99999A0000000", "0x3FA999999999999A")
+    s = s.replace("f0x3FA99999A0000000", "f0x3FA999999999999A")
     return s
 
 
@@ -3348,8 +3350,8 @@ def patch_float_bits_ll(text: str) -> str:
     )
     s = must_replace(
         s,
-        "  %ne = fmul double %nf, 0x3E70000000000000",
-        "  %ne = fmul double %nf, 0x3CA0000000000000",
+        "  %ne = fmul double %nf, f0x3E70000000000000",
+        "  %ne = fmul double %nf, f0x3CA0000000000000",
         "float_bits.ll pbrt_gamma 2^-53",
     )
     return s
@@ -3359,14 +3361,14 @@ def patch_bssrdf_ll(text: str) -> str:
     s = generic_transform(text)
     s = must_replace(
         s,
-        "  %sx0 = call double @bss_clamp_nan(double %ux0, double 0x3E70000000000000, double 0x3FEFFFFFFFFFFFFF)",
-        "  %sx0 = call double @bss_clamp_nan(double %ux0, double 0x3CA0000000000000, double 0x3FEFFFFFFFFFFFFF)",
+        "  %sx0 = call double @bss_clamp_nan(double %ux0, double f0x3E70000000000000, double f0x3FEFFFFFFFFFFFFF)",
+        "  %sx0 = call double @bss_clamp_nan(double %ux0, double f0x3CA0000000000000, double f0x3FEFFFFFFFFFFFFF)",
         "bssrdf.ll clamp sx0 2^-53",
     )
     s = must_replace(
         s,
-        "  %sy0 = call double @bss_clamp_nan(double %uy0, double 0x3E70000000000000, double 0x3FEFFFFFFFFFFFFF)",
-        "  %sy0 = call double @bss_clamp_nan(double %uy0, double 0x3CA0000000000000, double 0x3FEFFFFFFFFFFFFF)",
+        "  %sy0 = call double @bss_clamp_nan(double %uy0, double f0x3E70000000000000, double f0x3FEFFFFFFFFFFFFF)",
+        "  %sy0 = call double @bss_clamp_nan(double %uy0, double f0x3CA0000000000000, double f0x3FEFFFFFFFFFFFFF)",
         "bssrdf.ll clamp sy0 2^-53",
     )
     s = must_replace(
@@ -3481,14 +3483,14 @@ entry:
   %lt1 = fcmp olt double %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call double @llvm.fma.f64(double 0xBFFBD59B40000000, double %eta, double 0x3FDD6B11C0000000)
-  %lo2 = call double @llvm.fma.f64(double 0x400B0370C0000000, double %e2, double %lo1)
+  %lo1 = call double @llvm.fma.f64(double f0xBFFBD59B40000000, double %eta, double f0x3FDD6B11C0000000)
+  %lo2 = call double @llvm.fma.f64(double f0x400B0370C0000000, double %e2, double %lo1)
   ; The unsuffixed 3.904945 promotes the sum, not the eta^4, eta^5 products.
   %pre = bitcast double %lo2 to double
   %cube = bitcast double %e3 to double
-  %third = call double @llvm.fma.f64(double 0xC00F3D53CDDD6E05, double %cube, double %pre)
-  %a = fmul double 0x4003F13160000000, %e4
-  %b = fmul double 0x3FE5E6AFC0000000, %e5
+  %third = call double @llvm.fma.f64(double f0xC00F3D53CDDD6E05, double %cube, double %pre)
+  %a = fmul double f0x4003F13160000000, %e4
+  %b = fmul double f0x3FE5E6AFC0000000, %e5
   %aw = bitcast double %a to double
   %bw = bitcast double %b to double
   %fourth = fadd double %third, %aw
@@ -3496,11 +3498,11 @@ lo:
   %result = bitcast double %fifth to double
   ret double %result
 hi:
-  %hi1 = call double @llvm.fma.f64(double 0x40263A29C0000000, double %eta, double 0xC01277AA20000000)
-  %hi2 = call double @llvm.fma.f64(double 0xC024EDE000000000, double %e2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double 0x4014754CA0000000, double %e3, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double 0xBFF45A07C0000000, double %e4, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double 0x3FC0509C00000000, double %e5, double %hi4)
+  %hi1 = call double @llvm.fma.f64(double f0x40263A29C0000000, double %eta, double f0xC01277AA20000000)
+  %hi2 = call double @llvm.fma.f64(double f0xC024EDE000000000, double %e2, double %hi1)
+  %hi3 = call double @llvm.fma.f64(double f0x4014754CA0000000, double %e3, double %hi2)
+  %hi4 = call double @llvm.fma.f64(double f0xBFF45A07C0000000, double %e4, double %hi3)
+  %hi5 = call double @llvm.fma.f64(double f0x3FC0509C00000000, double %e5, double %hi4)
   ret double %hi5
 }
 
@@ -3513,24 +3515,24 @@ entry:
   %lt1 = fcmp olt double %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call double @llvm.fma.f64(double 0xBFEBF3B640000000, double %eta, double 0x3FD1AC4720000000)
-  %lo2 = call double @llvm.fma.f64(double 0x3FF1EEAC80000000, double %e2, double %lo1)
-  %lo3 = call double @llvm.fma.f64(double 0xBFE4D49520000000, double %e3, double %lo2)
-  %lo4 = call double @llvm.fma.f64(double 0x3FB42E33E0000000, double %e4, double %lo3)
-  %lo5 = call double @llvm.fma.f64(double 0x3FA8E21960000000, double %e5, double %lo4)
+  %lo1 = call double @llvm.fma.f64(double f0xBFEBF3B640000000, double %eta, double f0x3FD1AC4720000000)
+  %lo2 = call double @llvm.fma.f64(double f0x3FF1EEAC80000000, double %e2, double %lo1)
+  %lo3 = call double @llvm.fma.f64(double f0xBFE4D49520000000, double %e3, double %lo2)
+  %lo4 = call double @llvm.fma.f64(double f0x3FB42E33E0000000, double %e4, double %lo3)
+  %lo5 = call double @llvm.fma.f64(double f0x3FA8E21960000000, double %e5, double %lo4)
   ret double %lo5
 hi:
   %r = fdiv double 1.0, %eta
   %r2 = fmul double %r, %r
   %r3 = fmul double %r2, %r
-  %hi1 = call double @llvm.fma.f64(double 0x4046A78380000000, double %r3, double 0xC0811843A0000000)
-  %hi2 = call double @llvm.fma.f64(double 0xC06B573340000000, double %r2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double 0x407CAD7CE0000000, double %r, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double 0x407948E980000000, double %eta, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double 0xC067B09BA0000000, double %e2, double %hi4)
-  %hi6 = call double @llvm.fma.f64(double 0x404B7762C0000000, double %e3, double %hi5)
-  %hi7 = call double @llvm.fma.f64(double 0xC022031660000000, double %e4, double %hi6)
-  %hi8 = call double @llvm.fma.f64(double 0x3FE47620E0000000, double %e5, double %hi7)
+  %hi1 = call double @llvm.fma.f64(double f0x4046A78380000000, double %r3, double f0xC0811843A0000000)
+  %hi2 = call double @llvm.fma.f64(double f0xC06B573340000000, double %r2, double %hi1)
+  %hi3 = call double @llvm.fma.f64(double f0x407CAD7CE0000000, double %r, double %hi2)
+  %hi4 = call double @llvm.fma.f64(double f0x407948E980000000, double %eta, double %hi3)
+  %hi5 = call double @llvm.fma.f64(double f0xC067B09BA0000000, double %e2, double %hi4)
+  %hi6 = call double @llvm.fma.f64(double f0x404B7762C0000000, double %e3, double %hi5)
+  %hi7 = call double @llvm.fma.f64(double f0xC022031660000000, double %e4, double %hi6)
+  %hi8 = call double @llvm.fma.f64(double f0x3FE47620E0000000, double %e5, double %hi7)
   ret double %hi8
 }""",
         """define dso_local double @pbrt_fresnel_moment1(double %eta) nounwind memory(none) {
@@ -3542,18 +3544,18 @@ entry:
   %lt1 = fcmp olt double %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call double @llvm.fma.f64(double 0xBFFBD59B3D07C84B, double %eta, double 0x3FDD6B11C6D1E109)
-  %lo2 = call double @llvm.fma.f64(double 0x400B0370CDC8754F, double %e2, double %lo1)
-  %third = call double @llvm.fma.f64(double 0xC00F3D53CDDD6E05, double %e3, double %lo2)
-  %fourth = call double @llvm.fma.f64(double 0x4003F13165D39970, double %e4, double %third)
-  %fifth = call double @llvm.fma.f64(double 0xBFE5E6AFCCE1C582, double %e5, double %fourth)
+  %lo1 = call double @llvm.fma.f64(double f0xBFFBD59B3D07C84B, double %eta, double f0x3FDD6B11C6D1E109)
+  %lo2 = call double @llvm.fma.f64(double f0x400B0370CDC8754F, double %e2, double %lo1)
+  %third = call double @llvm.fma.f64(double f0xC00F3D53CDDD6E05, double %e3, double %lo2)
+  %fourth = call double @llvm.fma.f64(double f0x4003F13165D39970, double %e4, double %third)
+  %fifth = call double @llvm.fma.f64(double f0xBFE5E6AFCCE1C582, double %e5, double %fourth)
   ret double %fifth
 hi:
-  %hi1 = call double @llvm.fma.f64(double 0x40263A29C779A6B5, double %eta, double 0xC01277AA25D8D79D)
-  %hi2 = call double @llvm.fma.f64(double 0xC024EDE00D1B7176, double %e2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double 0x4014754C985F06F7, double %e3, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double 0xBFF45A07B352A844, double %e4, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double 0x3FC0509BF9C62A1B, double %e5, double %hi4)
+  %hi1 = call double @llvm.fma.f64(double f0x40263A29C779A6B5, double %eta, double f0xC01277AA25D8D79D)
+  %hi2 = call double @llvm.fma.f64(double f0xC024EDE00D1B7176, double %e2, double %hi1)
+  %hi3 = call double @llvm.fma.f64(double f0x4014754C985F06F7, double %e3, double %hi2)
+  %hi4 = call double @llvm.fma.f64(double f0xBFF45A07B352A844, double %e4, double %hi3)
+  %hi5 = call double @llvm.fma.f64(double f0x3FC0509BF9C62A1B, double %e5, double %hi4)
   ret double %hi5
 }
 
@@ -3566,24 +3568,24 @@ entry:
   %lt1 = fcmp olt double %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call double @llvm.fma.f64(double 0xBFEBF3B645A1CAC1, double %eta, double 0x3FD1AC471B478423)
-  %lo2 = call double @llvm.fma.f64(double 0x3FF1EEAC8605681F, double %e2, double %lo1)
-  %lo3 = call double @llvm.fma.f64(double 0xBFE4D495182A9931, double %e3, double %lo2)
-  %lo4 = call double @llvm.fma.f64(double 0x3FB42E33EFF19503, double %e4, double %lo3)
-  %lo5 = call double @llvm.fma.f64(double 0x3FA8E219652BD3C3, double %e5, double %lo4)
+  %lo1 = call double @llvm.fma.f64(double f0xBFEBF3B645A1CAC1, double %eta, double f0x3FD1AC471B478423)
+  %lo2 = call double @llvm.fma.f64(double f0x3FF1EEAC8605681F, double %e2, double %lo1)
+  %lo3 = call double @llvm.fma.f64(double f0xBFE4D495182A9931, double %e3, double %lo2)
+  %lo4 = call double @llvm.fma.f64(double f0x3FB42E33EFF19503, double %e4, double %lo3)
+  %lo5 = call double @llvm.fma.f64(double f0x3FA8E219652BD3C3, double %e5, double %lo4)
   ret double %lo5
 hi:
   %r = fdiv double 1.0, %eta
   %r2 = fmul double %r, %r
   %r3 = fmul double %r2, %r
-  %hi1 = call double @llvm.fma.f64(double 0x4046A7837B4A233A, double %r3, double 0xC081184395810625)
-  %hi2 = call double @llvm.fma.f64(double 0xC06B573333333333, double %r2, double %hi1)
-  %hi3 = call double @llvm.fma.f64(double 0x407CAD7CED916873, double %r, double %hi2)
-  %hi4 = call double @llvm.fma.f64(double 0x407948E978D4FDF4, double %eta, double %hi3)
-  %hi5 = call double @llvm.fma.f64(double 0xC067B09BA5E353F8, double %e2, double %hi4)
-  %hi6 = call double @llvm.fma.f64(double 0x404B7762B6AE7D56, double %e3, double %hi5)
-  %hi7 = call double @llvm.fma.f64(double 0xC02203165D3996FB, double %e4, double %hi6)
-  %hi8 = call double @llvm.fma.f64(double 0x3FE47620EE8D10F5, double %e5, double %hi7)
+  %hi1 = call double @llvm.fma.f64(double f0x4046A7837B4A233A, double %r3, double f0xC081184395810625)
+  %hi2 = call double @llvm.fma.f64(double f0xC06B573333333333, double %r2, double %hi1)
+  %hi3 = call double @llvm.fma.f64(double f0x407CAD7CED916873, double %r, double %hi2)
+  %hi4 = call double @llvm.fma.f64(double f0x407948E978D4FDF4, double %eta, double %hi3)
+  %hi5 = call double @llvm.fma.f64(double f0xC067B09BA5E353F8, double %e2, double %hi4)
+  %hi6 = call double @llvm.fma.f64(double f0x404B7762B6AE7D56, double %e3, double %hi5)
+  %hi7 = call double @llvm.fma.f64(double f0xC02203165D3996FB, double %e4, double %hi6)
+  %hi8 = call double @llvm.fma.f64(double f0x3FE47620EE8D10F5, double %e5, double %hi7)
   ret double %hi8
 }""",
         "bssrdf.ll full FP64 FresnelMoment1/2 coefficients (ISS-79)",
@@ -3710,9 +3712,9 @@ def patch_gbuffer_ll(text: str) -> str:
         raise RuntimeError(f"gen_fp64: unexpected ucRho/uRho lengths {len(uc_vals)}/{len(u_pairs)}")
     uc_rows = []
     for i in range(0, 16, 4):
-        uc_rows.append("  " + ", ".join(f"double {_f64_hex(v)}" for v in uc_vals[i : i + 4]))
+        uc_rows.append("  " + ", ".join(f"double {f64_hex(v)}" for v in uc_vals[i : i + 4]))
     uc_ir = "@ucRho = private unnamed_addr constant [16 x double] [\n" + ",\n".join(uc_rows) + "\n]"
-    u_rows = [f"  %struct.Vec2f {{ double {_f64_hex(a)}, double {_f64_hex(b)} }}" for a, b in u_pairs]
+    u_rows = [f"  %struct.Vec2f {{ double {f64_hex(a)}, double {f64_hex(b)} }}" for a, b in u_pairs]
     u_ir = "@uRho = private unnamed_addr constant [16 x %struct.Vec2f] [\n" + ",\n".join(u_rows) + "\n]"
     s, n1 = re.subn(r"@ucRho = private unnamed_addr constant \[16 x double\] \[[^\]]+\]", uc_ir, s, count=1, flags=re.S)
     s, n2 = re.subn(r"@uRho = private unnamed_addr constant \[16 x %struct\.Vec2f\] \[\n.*?\n\]", u_ir, s, count=1, flags=re.S)
@@ -3750,18 +3752,18 @@ def patch_lights_ll(text: str) -> str:
     # 0. EqualAreaSphereToSquare Clarberg 6th-degree minimax coefficients (full FP64 from v4/src/pbrt/util/math.cpp:331-337)
     s = must_replace(
         s,
-        """  %p6 = call double @llvm.fmuladd.f64(double %b, double 0xBF99BE1040000000, double 0x3FA5746D00000000)
-  %p5 = call double @llvm.fmuladd.f64(double %b, double %p6, double 0x3FB692C5C0000000)
-  %p4 = call double @llvm.fmuladd.f64(double %b, double %p5, double 0xBFCFA8A1C0000000)
-  %p3 = call double @llvm.fmuladd.f64(double %b, double %p4, double 0x3F79384B40000000)
-  %p2 = call double @llvm.fmuladd.f64(double %b, double %p3, double 0x3FE45BF7C0000000)
-  %phi0 = call double @llvm.fmuladd.f64(double %b, double %p2, double 0x3ED10F8960000000)""",
-        """  %p6 = call double @llvm.fmuladd.f64(double %b, double 0xBF99BE1041E3D47A, double 0x3FA5746CF3D6840C)
-  %p5 = call double @llvm.fmuladd.f64(double %b, double %p6, double 0x3FB692C5B0C7392E)
-  %p4 = call double @llvm.fmuladd.f64(double %b, double %p5, double 0xBFCFA8A1BBD20064)
-  %p3 = call double @llvm.fmuladd.f64(double %b, double %p4, double 0x3F79384B4527AA6E)
-  %p2 = call double @llvm.fmuladd.f64(double %b, double %p3, double 0x3FE45BF7C599911A)
-  %phi0 = call double @llvm.fmuladd.f64(double %b, double %p2, double 0x3ED10F896EE726D9)""",
+        """  %p6 = call double @llvm.fmuladd.f64(double %b, double f0xBF99BE1040000000, double f0x3FA5746D00000000)
+  %p5 = call double @llvm.fmuladd.f64(double %b, double %p6, double f0x3FB692C5C0000000)
+  %p4 = call double @llvm.fmuladd.f64(double %b, double %p5, double f0xBFCFA8A1C0000000)
+  %p3 = call double @llvm.fmuladd.f64(double %b, double %p4, double f0x3F79384B40000000)
+  %p2 = call double @llvm.fmuladd.f64(double %b, double %p3, double f0x3FE45BF7C0000000)
+  %phi0 = call double @llvm.fmuladd.f64(double %b, double %p2, double f0x3ED10F8960000000)""",
+        """  %p6 = call double @llvm.fmuladd.f64(double %b, double f0xBF99BE1041E3D47A, double f0x3FA5746CF3D6840C)
+  %p5 = call double @llvm.fmuladd.f64(double %b, double %p6, double f0x3FB692C5B0C7392E)
+  %p4 = call double @llvm.fmuladd.f64(double %b, double %p5, double f0xBFCFA8A1BBD20064)
+  %p3 = call double @llvm.fmuladd.f64(double %b, double %p4, double f0x3F79384B4527AA6E)
+  %p2 = call double @llvm.fmuladd.f64(double %b, double %p3, double f0x3FE45BF7C599911A)
+  %phi0 = call double @llvm.fmuladd.f64(double %b, double %p2, double f0x3ED10F896EE726D9)""",
         "lights.ll Clarberg EqualAreaSphereToSquare FP64 coeffs",
     )
     # 1. hash_seed_vec3 (lines 184-201): hash 3x 64-bit doubles directly
@@ -3791,10 +3793,10 @@ def patch_lights_ll(text: str) -> str:
         s,
         """  %top24 = lshr i64 %h2, 40
   %u_f = uitofp i64 %top24 to double
-  %u = fmul double %u_f, 0x3E70000000000000""",
+  %u = fmul double %u_f, f0x3E70000000000000""",
         """  %top53 = lshr i64 %h2, 11
   %u_f = uitofp i64 %top53 to double
-  %u = fmul double %u_f, 0x3CA0000000000000""",
+  %u = fmul double %u_f, f0x3CA0000000000000""",
         "lights.ll light_hash_pt 53-bit",
     )
     # 2. ex_sample RNG seed (line 4908)
@@ -3871,8 +3873,8 @@ def patch_film_camera_ll(text: str) -> str:
     # for the other paths; only these two operations use the near plane.
     for op in ("%far_near = fsub", "%fn = fmul"):
         s = must_replace(
-            s, f"  {op} double 1000.0, 0x3F847AE147AE147B",
-            f"  {op} double 1000.0, 0x3F847AE140000000",
+            s, f"  {op} double 1000.0, f0x3F847AE147AE147B",
+            f"  {op} double 1000.0, f0x3F847AE140000000",
             f"perspective near plane {op}",
         )
     # v4 FilterSampler computes (i + 0.5f) / resolution in float,
@@ -4005,8 +4007,8 @@ def patch_film_camera_ll(text: str) -> str:
 entry:
   %bits = call i32 @lml_rng_uniform_u32(ptr %rng)
   %un = uitofp i32 %bits to double
-  %uf = fmul double %un, 0x3DF0000000000000
-  %u = call double @llvm.minnum.f64(double %uf, double 0x3FEFFFFFFFFFFFFF)
+  %uf = fmul double %un, f0x3DF0000000000000
+  %u = call double @llvm.minnum.f64(double %uf, double f0x3FEFFFFFFFFFFFFF)
   ret double %u
 }""",
         """define dso_local double @pbrt_rng_uniform_f32(ptr captures(none) %rng) nounwind memory(argmem: readwrite) alwaysinline {
@@ -4018,8 +4020,8 @@ entry:
   %hish = shl i64 %hi64, 32
   %bits = or i64 %hish, %lo64
   %un = uitofp i64 %bits to double
-  %uf = fmul double %un, 0x3BF0000000000000
-  %u = call double @llvm.minnum.f64(double %uf, double 0x3FEFFFFFFFFFFFFF)
+  %uf = fmul double %un, f0x3BF0000000000000
+  %u = call double @llvm.minnum.f64(double %uf, double f0x3FEFFFFFFFFFFFFF)
   ret double %u
 }""",
         "film_camera.ll pbrt_rng_uniform_f32 -> v4 Uniform<double>",
@@ -4027,8 +4029,8 @@ entry:
     # 4. Upgrade perspective unit-ray check from 8*FLT_EPSILON -> 8*DBL_EPSILON
     s = must_replace(
         s,
-        "  %unit = fcmp ole double %ae, 0x3EB0000000000000 ; 8 * FLT_EPSILON",
-        "  %unit = fcmp ole double %ae, 0x3CE0000000000000 ; 8 * DBL_EPSILON",
+        "  %unit = fcmp ole double %ae, f0x3EB0000000000000 ; 8 * FLT_EPSILON",
+        "  %unit = fcmp ole double %ae, f0x3CE0000000000000 ; 8 * DBL_EPSILON",
         "film_camera.ll 8*DBL_EPSILON",
     )
     # 5. Upgrade @g_cc_swatches to true FP64 values from v4/src/pbrt/film.cpp (+ align 8)
@@ -4040,28 +4042,28 @@ entry:
     s = must_replace(
         s,
         """@g_wb_lms_from_xyz = private unnamed_addr constant [9 x double] [
-  double 0x3FECA4A8C0000000, double 0x3FD10CB2A0000000, double 0xBFC4A8C160000000,
-  double 0xBFE801A360000000, double 0x3FFB6A7F00000000, double 0x3FA2CA57A0000000,
-  double 0x3FA3EAB360000000, double 0xBFB1893740000000, double 0x3FF0793DE0000000
+  double f0x3FECA4A8C0000000, double f0x3FD10CB2A0000000, double f0xBFC4A8C160000000,
+  double f0xBFE801A360000000, double f0x3FFB6A7F00000000, double f0x3FA2CA57A0000000,
+  double f0x3FA3EAB360000000, double f0xBFB1893740000000, double f0x3FF0793DE0000000
 ], align 4
 
 @g_wb_xyz_from_lms = private unnamed_addr constant [9 x double] [
-  double 0x3FEF957260000000, double 0xBFC2D2AA60000000, double 0x3FC479AAE0000000,
-  double 0x3FDBAAE2A0000000, double 0x3FE09667C0000000, double 0x3FA93CB240000000,
-  double 0xBF81777960000000, double 0x3FA4807D60000000, double 0x3FEEFDD880000000
+  double f0x3FEF957260000000, double f0xBFC2D2AA60000000, double f0x3FC479AAE0000000,
+  double f0x3FDBAAE2A0000000, double f0x3FE09667C0000000, double f0x3FA93CB240000000,
+  double f0xBF81777960000000, double f0x3FA4807D60000000, double f0x3FEEFDD880000000
 ], align 4
 
 ; Fallback sRGB XYZFromRGB / RGBFromXYZ matrices if colorspace init was skipped in standalone tests
 @g_wb_srgb_xfr_fb = private unnamed_addr constant [9 x double] [
-  double 0x3FDA65B500000000, double 0x3FD6E285A0000000, double 0x3FC71890E0000000,
-  double 0x3FCB38E2A0000000, double 0x3FE6E285A0000000, double 0x3FB27A0D80000000,
-  double 0x3F93CC47C0000000, double 0x3FBE835CE0000000, double 0x3FEE68E0E0000000
+  double f0x3FDA65B500000000, double f0x3FD6E285A0000000, double f0x3FC71890E0000000,
+  double f0x3FCB38E2A0000000, double f0x3FE6E285A0000000, double f0x3FB27A0D80000000,
+  double f0x3F93CC47C0000000, double f0x3FBE835CE0000000, double f0x3FEE68E0E0000000
 ], align 4
 
 @g_wb_srgb_rfx_fb = private unnamed_addr constant [9 x double] [
-  double 0x4009EC6E20000000, double 0xBFF89819A0000000, double 0xBFDFE7E9E0000000,
-  double 0xBFEF043BC0000000, double 0x3FFE042560000000, double 0x3FA546D5A0000000,
-  double 0x3FAC7D4EC0000000, double 0xBFCA1D8820000000, double 0x3FF0EA66C0000000
+  double f0x4009EC6E20000000, double f0xBFF89819A0000000, double f0xBFDFE7E9E0000000,
+  double f0xBFEF043BC0000000, double f0x3FFE042560000000, double f0x3FA546D5A0000000,
+  double f0x3FAC7D4EC0000000, double f0xBFCA1D8820000000, double f0x3FF0EA66C0000000
 ], align 4""",
         """@g_wb_lms_from_xyz = private unnamed_addr constant [9 x double] [
   double 0.8951,  double 0.2664,  double -0.1614,
@@ -4077,40 +4079,40 @@ entry:
 
 ; Fallback sRGB XYZFromRGB / RGBFromXYZ matrices if colorspace init was skipped in standalone tests
 @g_wb_srgb_xfr_fb = private unnamed_addr constant [9 x double] [
-  double 0x3FDA65B4F641DB50, double 0x3FD6E285A7CF2143, double 0x3FC71890E706E9FC,
-  double 0x3FCB38E29DF3EA2A, double 0x3FE6E285A7CF2143, double 0x3FB27A0D859F2196,
-  double 0x3F93CC47B8B16476, double 0x3FBE835CDFBED702, double 0x3FEE68E0EBEB3C9D
+  double f0x3FDA65B4F641DB50, double f0x3FD6E285A7CF2143, double f0x3FC71890E706E9FC,
+  double f0x3FCB38E29DF3EA2A, double f0x3FE6E285A7CF2143, double f0x3FB27A0D859F2196,
+  double f0x3F93CC47B8B16476, double f0x3FBE835CDFBED702, double f0x3FEE68E0EBEB3C9D
 ], align 8
 
 @g_wb_srgb_rfx_fb = private unnamed_addr constant [9 x double] [
-  double 0x4009EC6E0E813BE0, double 0xBFF89819A4BC3F5F, double 0xBFDFE7E9EA77AC27,
-  double 0xBFEF043BB56AFED9, double 0x3FFE042569E7F0B2, double 0x3FA546D59A68D72C,
-  double 0x3FAC7D4EB273D8E9, double 0xBFCA1D882394DC27, double 0x3FF0EA66B9F4C8C9
+  double f0x4009EC6E0E813BE0, double f0xBFF89819A4BC3F5F, double f0xBFDFE7E9EA77AC27,
+  double f0xBFEF043BB56AFED9, double f0x3FFE042569E7F0B2, double f0x3FA546D59A68D72C,
+  double f0x3FAC7D4EB273D8E9, double f0xBFCA1D882394DC27, double f0x3FF0EA66B9F4C8C9
 ], align 8""",
         "film_camera.ll bradford and srgb fallback matrices",
     )
     # 7. Upgrade CIE Spectra::D daylight illuminant constants from FP32 hex to exact FP64
     for old_hex, new_hex in (
-        ("0x3FF7055320000000", "0x3FF705532617C1BE"),  # 1.4388
-        ("0x3FF7020C40000000", "0x3FF7020C49BA5E35"),  # 1.4380
-        ("0xC1F12993E0000000", "0xC1F12993DC000000"),  # -4.607e9
-        ("0xC1DDE5CF20000000", "0xC1DDE5CF00000000"),  # -2.0064e9
-        ("0x4058C70A40000000", "0x4058C70A3D70A3D7"),  # 99.11
-        ("0x406EEF5C40000000", "0x406EEF5C28F5C28F"),  # 247.48
-        ("0x3FCF3D74E0000000", "0x3FCF3D74D594F26B"),  # 0.244063
-        ("0x3FCE5753A0000000", "0x3FCE5753A3EC02F3"),  # 0.237040
-        ("0x4006F5C280000000", "0x4006F5C28F5C28F6"),  # 2.870
-        ("0x3FD19999A0000000", "0x3FD199999999999A"),  # 0.275
-        ("0x3F98ADABA0000000", "0x3F98ADAB9F559B3D"),  # 0.0241
-        ("0x3FD06594A0000000", "0x3FD06594AF4F0D84"),  # 0.2562
-        ("0xBFE77DBF40000000", "0xBFE77DBF487FCB92"),  # -0.7341
-        ("0xBFF59FBE80000000", "0xBFF59FBE76C8B439"),  # -1.3515
-        ("0xBFFC532620000000", "0xBFFC532617C1BDA5"),  # -1.7703
-        ("0x4017A54600000000", "0x4017A5460AA64C30"),  # 5.9114
-        ("0xC03F714120000000", "0xC03F7141205BC01A"),  # -31.4424
-        ("0x403E125AE0000000", "0x403E125AEE631F8A"),  # 30.0717
-        ("0x3FD403B7E0000000", "0x3FD403B7B00515E9"),  # D65 x = 0.3127269
-        ("0x3FD50EB760000000", "0x3FD50EB752E80461"),  # D65 y = 0.3290232
+        ("f0x3FF7055320000000", "f0x3FF705532617C1BE"),  # 1.4388
+        ("f0x3FF7020C40000000", "f0x3FF7020C49BA5E35"),  # 1.4380
+        ("f0xC1F12993E0000000", "f0xC1F12993DC000000"),  # -4.607e9
+        ("f0xC1DDE5CF20000000", "f0xC1DDE5CF00000000"),  # -2.0064e9
+        ("f0x4058C70A40000000", "f0x4058C70A3D70A3D7"),  # 99.11
+        ("f0x406EEF5C40000000", "f0x406EEF5C28F5C28F"),  # 247.48
+        ("f0x3FCF3D74E0000000", "f0x3FCF3D74D594F26B"),  # 0.244063
+        ("f0x3FCE5753A0000000", "f0x3FCE5753A3EC02F3"),  # 0.237040
+        ("f0x4006F5C280000000", "f0x4006F5C28F5C28F6"),  # 2.870
+        ("f0x3FD19999A0000000", "f0x3FD199999999999A"),  # 0.275
+        ("f0x3F98ADABA0000000", "f0x3F98ADAB9F559B3D"),  # 0.0241
+        ("f0x3FD06594A0000000", "f0x3FD06594AF4F0D84"),  # 0.2562
+        ("f0xBFE77DBF40000000", "f0xBFE77DBF487FCB92"),  # -0.7341
+        ("f0xBFF59FBE80000000", "f0xBFF59FBE76C8B439"),  # -1.3515
+        ("f0xBFFC532620000000", "f0xBFFC532617C1BDA5"),  # -1.7703
+        ("f0x4017A54600000000", "f0x4017A5460AA64C30"),  # 5.9114
+        ("f0xC03F714120000000", "f0xC03F7141205BC01A"),  # -31.4424
+        ("f0x403E125AE0000000", "f0x403E125AEE631F8A"),  # 30.0717
+        ("f0x3FD403B7E0000000", "f0x3FD403B7B00515E9"),  # D65 x = 0.3127269
+        ("f0x3FD50EB760000000", "f0x3FD50EB752E80461"),  # D65 y = 0.3290232
     ):
         s = s.replace(old_hex, new_hex)
     # 7. Remove dead lml_rng_uniform_f64 declaration (pbrt_rng_uniform_f32 uses lml_rng_uniform_u32 directly)
@@ -4282,38 +4284,38 @@ def patch_image_ll(text: str) -> str:
     s = must_replace(
         s,
         """@g_dcip3_to_srgb = private unnamed_addr constant [9 x double] [
-  double 0x3FF3993080000000, double 0xBFCCC983A0000000, double 0.0,
-  double 0xBFA5895520000000, double 0x3FF0AC4AA0000000, double 0.0,
-  double 0xBF941DC6A0000000, double 0xBFB422A560000000, double 0x3FF192A180000000
+  double f0x3FF3993080000000, double f0xBFCCC983A0000000, double 0.0,
+  double f0xBFA5895520000000, double f0x3FF0AC4AA0000000, double 0.0,
+  double f0xBF941DC6A0000000, double f0xBFB422A560000000, double f0x3FF192A180000000
 ], align 4
 
 @g_rec2020_to_srgb = private unnamed_addr constant [9 x double] [
-  double 0x3FFA90D5E0000000, double 0xBFE2CD1C60000000, double 0xBFB2A47C00000000,
-  double 0xBFBFE36A60000000, double 0x3FF2206800000000, double 0xBF8118A980000000,
-  double 0xBF9297A920000000, double 0xBFB9C10AE0000000, double 0x3FF1E66F60000000
+  double f0x3FFA90D5E0000000, double f0xBFE2CD1C60000000, double f0xBFB2A47C00000000,
+  double f0xBFBFE36A60000000, double f0x3FF2206800000000, double f0xBF8118A980000000,
+  double f0xBF9297A920000000, double f0xBFB9C10AE0000000, double f0x3FF1E66F60000000
 ], align 4
 
 @g_aces_to_srgb = private unnamed_addr constant [9 x double] [
-  double 0x400476ADE0000000, double 0xBFF1E89EE0000000, double 0xBFD91257C0000000,
-  double 0xBFD1CA9560000000, double 0x3FF5DB5A00000000, double 0xBFB7EEDE60000000,
-  double 0xBF91963C60000000, double 0xBFC3043140000000, double 0x3FF14CDFE0000000
+  double f0x400476ADE0000000, double f0xBFF1E89EE0000000, double f0xBFD91257C0000000,
+  double f0xBFD1CA9560000000, double f0x3FF5DB5A00000000, double f0xBFB7EEDE60000000,
+  double f0xBF91963C60000000, double f0xBFC3043140000000, double f0x3FF14CDFE0000000
 ], align 4""",
         """@g_dcip3_to_srgb = private unnamed_addr constant [9 x double] [
-  double 0x3FF39930728A2339, double 0xBFCCC983945119CC, double 0.0,
-  double 0xBFA5895530778328, double 0x3FF0AC4AA983BC17, double 0.0,
-  double 0xBF941DC6A6E70DEF, double 0xBFB422A555E64A7E, double 0x3FF192A16FFA00E1
+  double f0x3FF39930728A2339, double f0xBFCCC983945119CC, double 0.0,
+  double f0xBFA5895530778328, double f0x3FF0AC4AA983BC17, double 0.0,
+  double f0xBF941DC6A6E70DEF, double f0xBFB422A555E64A7E, double f0x3FF192A16FFA00E1
 ], align 8
 
 @g_rec2020_to_srgb = private unnamed_addr constant [9 x double] [
-  double 0x3FFA90D5E8DC6C50, double 0xBFE2CD1C51BDA554, double 0xBFB2A47BFFD99A7F,
-  double 0xBFBFE36A741198FC, double 0x3FF22067FA2EE203, double 0xBF8118A976E43A1C,
-  double 0xBF9297A91391462B, double 0xBFB9C10AD83ADB01, double 0x3FF1E66F51D1F2CB
+  double f0x3FFA90D5E8DC6C50, double f0xBFE2CD1C51BDA554, double f0xBFB2A47BFFD99A7F,
+  double f0xBFBFE36A741198FC, double f0x3FF22067FA2EE203, double f0xBF8118A976E43A1C,
+  double f0xBF9297A91391462B, double f0xBFB9C10AD83ADB01, double f0x3FF1E66F51D1F2CB
 ], align 8
 
 @g_aces_to_srgb = private unnamed_addr constant [9 x double] [
-  double 0x400476ADD14457A5, double 0xBFF1E89ED7BA3A03, double 0xBFD91257C4577863,
-  double 0xBFD1CA956E2C52FE, double 0x3FF5DB59FEA24EDB, double 0xBFB7EEDE544539DF,
-  double 0xBF91963C5FD74F9A, double 0xBFC304313676D564, double 0x3FF14CDFD86AAD51
+  double f0x400476ADD14457A5, double f0xBFF1E89ED7BA3A03, double f0xBFD91257C4577863,
+  double f0xBFD1CA956E2C52FE, double f0x3FF5DB59FEA24EDB, double f0xBFB7EEDE544539DF,
+  double f0xBF91963C5FD74F9A, double f0xBFC304313676D564, double f0x3FF14CDFD86AAD51
 ], align 8""",
         "image.ll colorspace matrices",
     )
@@ -4676,8 +4678,8 @@ def patch_bvh_ll(text: str) -> str:
     s = generic_transform(text)
     s = must_replace(
         s,
-        "  %ne = fmul double %nf, 0x3E70000000000000",
-        "  %ne = fmul double %nf, 0x3CA0000000000000",
+        "  %ne = fmul double %nf, f0x3E70000000000000",
+        "  %ne = fmul double %nf, f0x3CA0000000000000",
         "bvh.ll gamma_const 2^-53",
     )
     # 0a. %struct.MBVH8Node: widen field 1 (valid_mask) & field 3 (pad0) to i64 so <4 x double> loads
@@ -4836,10 +4838,10 @@ def patch_bvh_ll(text: str) -> str:
         """  %h24 = lshr i64 %h, 40
   %u32 = trunc i64 %h24 to i32
   %uf = uitofp i32 %u32 to double
-  %u = fmul double %uf, 0x3E70000000000000 ; 0x1p-24""",
+  %u = fmul double %uf, f0x3E70000000000000 ; 0x1p-24""",
         """  %h53 = lshr i64 %h, 11
   %uf = uitofp i64 %h53 to double
-  %u = fmul double %uf, 0x3CA0000000000000 ; 0x1p-53""",
+  %u = fmul double %uf, f0x3CA0000000000000 ; 0x1p-53""",
         "bvh.ll ray hash 53-bit output",
     )
     # 4. MBVH8 3-hit & 4-hit sort blocks (widen keys i64 -> i128)
@@ -5644,27 +5646,27 @@ def patch_scattering_ll(text: str) -> str:
     # for double g. The generic decimal upgrade would move the branch.
     return must_replace(
         generic_transform(text),
-        "%iso = fcmp olt double %ag, 0x3F50624DD2F1A9FC",
-        "%iso = fcmp olt double %ag, 0x3F50624DE0000000",
+        "%iso = fcmp olt double %ag, f0x3F50624DD2F1A9FC",
+        "%iso = fcmp olt double %ag, f0x3F50624DE0000000",
         "scattering.ll HG isotropic threshold",
     )
 
 
 def patch_005_ll(text: str) -> str:
-    return generic_transform(text).replace("0x3FA99999A0000000", "0x3FA999999999999A")
+    return generic_transform(text).replace("f0x3FA99999A0000000", "f0x3FA999999999999A")
 
 
 def patch_realistic_cam_ll(text: str) -> str:
     out = generic_transform(text)
     for f32_hex, f64_hex in (
-        ("0x3FA99999A0000000", "0x3FA999999999999A"),  # 0.05
-        ("0xBFA99999A0000000", "0xBFA999999999999A"),  # -0.05
-        ("0x3F8EB851E0000000", "0x3F8EB851EB851EB8"),  # 0.015
-        ("0x3F747AE140000000", "0x3F747AE147AE147B"),  # 0.005
-        ("0x3F50624DE0000000", "0x3F50624DD2F1A9FC"),  # 0.001
-        ("0x3F40624DE0000000", "0x3F40624DD2F1A9FC"),  # 0.0005
-        ("0x3FA1EB8520000000", "0x3FA1EB851EB851EC"),  # 0.035
-        ("0x3D71979980000000", "0x3D719799812DEA11"),  # 1e-12
+        ("f0x3FA99999A0000000", "f0x3FA999999999999A"),  # 0.05
+        ("f0xBFA99999A0000000", "f0xBFA999999999999A"),  # -0.05
+        ("f0x3F8EB851E0000000", "f0x3F8EB851EB851EB8"),  # 0.015
+        ("f0x3F747AE140000000", "f0x3F747AE147AE147B"),  # 0.005
+        ("f0x3F50624DE0000000", "f0x3F50624DD2F1A9FC"),  # 0.001
+        ("f0x3F40624DE0000000", "f0x3F40624DD2F1A9FC"),  # 0.0005
+        ("f0x3FA1EB8520000000", "f0x3FA1EB851EB851EC"),  # 0.035
+        ("f0x3D71979980000000", "f0x3D719799812DEA11"),  # 1e-12
     ):
         out = out.replace(f32_hex, f64_hex)
     return out
@@ -5723,6 +5725,7 @@ def _link_or_copy_dir(dst: Path, src: Path) -> None:
 
 
 def main() -> None:
+    OUT_PROJ.parent.mkdir(parents=True, exist_ok=True)
     if OUT_PROJ.exists():
         shutil.rmtree(OUT_PROJ)
     OUT_PROJ.mkdir(parents=True, exist_ok=True)
@@ -5769,7 +5772,7 @@ def main() -> None:
         "lib/core/spherical_triangle.ll": patch_spherical_triangle_ll,
         "lib/core/curves.ll": patch_curves_ll,
         "lib/core/accel_extra.ll": patch_accel_extra_ll,
-        "lib/core/bssrdf.ll": lambda t: patch_bssrdf_ll(t).replace("0x3FA99999A0000000", "0x3FA999999999999A"),
+        "lib/core/bssrdf.ll": lambda t: patch_bssrdf_ll(t).replace("f0x3FA99999A0000000", "f0x3FA999999999999A"),
         "lib/core/bvh.ll": patch_bvh_ll,
         "lib/core/bxdf.ll": patch_bxdf_ll,
         "lib/core/film_camera.ll": patch_film_camera_ll,

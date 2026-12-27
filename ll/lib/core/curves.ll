@@ -672,8 +672,8 @@ pack:
   %wb = call float @llvm.fmuladd.f32(float %u1, float %dw, float %w0)
   %mw = call float @fmax_s(float %w0, float %w1)
   %mw_pos = fcmp ogt float %mw, 0.0
-  %eps = fmul float %mw, 0x3FA99999A0000000 ; 0.05
-  %inv_raw = fdiv float 0x3FF0F876C0000000, %eps ; (sqrt(2)*6/8) / eps
+  %eps = fmul float %mw, f0x3D4CCCCD ; 0.05
+  %inv_raw = fdiv float f0x3F87C3B6, %eps ; (sqrt(2)*6/8) / eps
   %inv_eps = select i1 %mw_pos, float %inv_raw, float 0.0
 
   %cid_m = and i32 %curve_id, 1073741823
@@ -1542,7 +1542,7 @@ basis_ready:
 
 rot_cyl:
   %theta = call float @llvm.fmuladd.f32(float %v_hit, float 180.0, float -90.0)
-  %rad = fmul float %theta, 0x3F91DF46A0000000 ; pi/180
+  %rad = fmul float %theta, f0x3C8EFA35 ; pi/180
   %sc_rot = call { float, float } @pbrt_fast_sincosf(float %rad)
   %s_rot = extractvalue { float, float } %sc_rot, 0
   %c_rot = extractvalue { float, float } %sc_rot, 1

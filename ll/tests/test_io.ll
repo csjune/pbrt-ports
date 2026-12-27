@@ -255,9 +255,9 @@ verify:
   %ar = call float @img_avg_ch(ptr %im, i32 0)
   %ag = call float @img_avg_ch(ptr %im, i32 1)
   %ab = call float @img_avg_ch(ptr %im, i32 2)
-  %okr = call i1 @near_f(float %ar, float 0x3FDFFA1DC0000000, float 0x3F60624DE0000000) ; 0.499641 +- 0.002
-  %okg = call i1 @near_f(float %ag, float 0x3FE0061620000000, float 0x3F60624DE0000000) ; 0.500743
-  %okb = call i1 @near_f(float %ab, float 0x3FE0C9BE80000000, float 0x3F60624DE0000000) ; 0.524631
+  %okr = call i1 @near_f(float %ar, float f0x3EFFD0EE, float f0x3B03126F) ; 0.499641 +- 0.002
+  %okg = call i1 @near_f(float %ag, float f0x3F0030B1, float f0x3B03126F) ; 0.500743
+  %okb = call i1 @near_f(float %ab, float f0x3F064DF4, float f0x3B03126F) ; 0.524631
   call void @io_check(i1 %okr)
   call void @io_check(i1 %okg)
   call void @io_check(i1 %okb)
@@ -274,8 +274,8 @@ verify:
 cmp2:
   %ar2 = call float @img_avg_ch(ptr %im2, i32 0)
   %ab2 = call float @img_avg_ch(ptr %im2, i32 2)
-  %rt_r = call i1 @near_f(float %ar, float %ar2, float 0x3F1A36E2E0000000) ; 1e-4
-  %rt_b = call i1 @near_f(float %ab, float %ab2, float 0x3F1A36E2E0000000)
+  %rt_r = call i1 @near_f(float %ar, float %ar2, float f0x38D1B717) ; 1e-4
+  %rt_b = call i1 @near_f(float %ab, float %ab2, float f0x38D1B717)
   call void @io_check(i1 %rt_r)
   call void @io_check(i1 %rt_b)
   call void @lml_img_free(ptr %im2)
@@ -310,9 +310,9 @@ chk1:
   %ar1 = call float @img_avg_ch(ptr %im1, i32 0)
   %ag1 = call float @img_avg_ch(ptr %im1, i32 1)
   %ab1 = call float @img_avg_ch(ptr %im1, i32 2)
-  %k1r = call i1 @near_f(float %ar1, float 0x3FE0B4CC00000000, float 0x3F50624DE0000000) ; 0.52207 +- 1e-3
-  %k1g = call i1 @near_f(float %ag1, float 0x3FE2308FA0000000, float 0x3F50624DE0000000) ; 0.568428
-  %k1b = call i1 @near_f(float %ab1, float 0x3FD4CC9EE0000000, float 0x3F50624DE0000000) ; 0.324989
+  %k1r = call i1 @near_f(float %ar1, float f0x3F05A660, float f0x3A83126F) ; 0.52207 +- 1e-3
+  %k1g = call i1 @near_f(float %ag1, float f0x3F11847D, float f0x3A83126F) ; 0.568428
+  %k1b = call i1 @near_f(float %ab1, float f0x3EA664F7, float f0x3A83126F) ; 0.324989
   call void @io_check(i1 %k1r)
   call void @io_check(i1 %k1g)
   call void @io_check(i1 %k1b)
@@ -328,9 +328,9 @@ chk2:
   %ar2 = call float @img_avg_ch(ptr %im2, i32 0)
   %ag2 = call float @img_avg_ch(ptr %im2, i32 1)
   %ab2 = call float @img_avg_ch(ptr %im2, i32 2)
-  %k2r = call i1 @near_f(float %ar2, float 0x3FE6D5A520000000, float 0x3F50624DE0000000) ; 0.71358
-  %k2g = call i1 @near_f(float %ag2, float 0x3FE718BD40000000, float 0x3F50624DE0000000) ; 0.72177
-  %k2b = call i1 @near_f(float %ab2, float 0x3FE93FEE80000000, float 0x3F50624DE0000000) ; 0.789054
+  %k2r = call i1 @near_f(float %ar2, float f0x3F36AD29, float f0x3A83126F) ; 0.71358
+  %k2g = call i1 @near_f(float %ag2, float f0x3F38C5EA, float f0x3A83126F) ; 0.72177
+  %k2b = call i1 @near_f(float %ab2, float f0x3F49FF74, float f0x3A83126F) ; 0.789054
   call void @io_check(i1 %k2r)
   call void @io_check(i1 %k2g)
   call void @io_check(i1 %k2b)
@@ -400,7 +400,7 @@ do_qoi:
   br i1 %q_ok, label %chk_q, label %do_hdr
 chk_q:
   %qr = call float @lml_img_get_channel(ptr %im, i32 5, i32 7, i32 0, i32 1)
-  %qok1 = call i1 @near_f(float %qr, float 0.75, float 0x3F847AE140000000) ; 0.01
+  %qok1 = call i1 @near_f(float %qr, float 0.75, float f0x3C23D70A) ; 0.01
   call void @io_check(i1 %qok1)
   call void @lml_img_free(ptr %im)
   br label %do_hdr
@@ -414,7 +414,7 @@ do_hdr:
   br i1 %h_ok, label %chk_h, label %done
 chk_h:
   %hr = call float @lml_img_get_channel(ptr %im, i32 5, i32 7, i32 0, i32 1)
-  %hok1 = call i1 @near_f(float %hr, float 0.75, float 0x3F847AE140000000)
+  %hok1 = call i1 @near_f(float %hr, float 0.75, float f0x3C23D70A)
   call void @io_check(i1 %hok1)
   call void @lml_img_free(ptr %im)
   br label %done
@@ -528,14 +528,14 @@ sample:
   %match = icmp eq i32 %storage, %fmt
   call void @io_check(i1 %match)
   %r = call float @lml_img_get_channel(ptr %base, i32 0, i32 1, i32 0, i32 2)
-  %red = call i1 @near_f(float %r, float 0x3FD9179800000000, float 0.00390625)
+  %red = call i1 @near_f(float %r, float f0x3EC8BCC0, float 0.00390625)
   call void @io_check(i1 %red)
   %rgba = icmp eq i32 %fmt, 0
   br i1 %rgba, label %alpha, label %free
 alpha:
   %a = call float @lml_img_get_channel(ptr %base, i32 0, i32 1, i32 3, i32 2)
   %code = fmul float %a, 255.0
-  %linear = call i1 @near_f(float %code, float 100.0, float 0x3F1A36E2E0000000)
+  %linear = call i1 @near_f(float %code, float 100.0, float f0x38D1B717)
   call void @io_check(i1 %linear)
   br label %free
 free:
@@ -558,8 +558,8 @@ sample:
   %a = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.375, float 0.375, float 0.0, float 0.0, float 0.0, float 0.0)
   %b = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.625, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
   %c = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.375, float 0.625, float 0.0, float 0.0, float 0.0, float 0.0)
-  %ca = call i1 @near_f(float %a, float %center, float 0x3EC0C6F7A0000000)
-  %cb = call i1 @near_f(float %b, float %tail, float 0x3EC0C6F7A0000000)
+  %ca = call i1 @near_f(float %a, float %center, float f0x360637BD)
+  %cb = call i1 @near_f(float %b, float %tail, float f0x360637BD)
   %cc = fcmp oeq float %c, 0.0
   call void @io_check(i1 %ca)
   call void @io_check(i1 %cb)
@@ -576,9 +576,9 @@ entry:
   call void @io_begin(ptr @n_npot)
   call void @check_resize_format(ptr @npot_half_image, i32 1)
   call void @check_resize_format(ptr @npot_rgba_image, i32 0)
-  call void @check_lanczos(i32 0, float 0x3FC3ACEEE0000000, float 0x3F7AE09600000000)
-  call void @check_lanczos(i32 1, float 0x3FBFF4D320000000, float 0x3F7AE09600000000)
-  call void @check_lanczos(i32 2, float 0x3FC3ACEEE0000000, float 0x3F8D5F55A0000000)
+  call void @check_lanczos(i32 0, float f0x3E1D6777, float f0x3BD704B0)
+  call void @check_lanczos(i32 1, float f0x3DFFA699, float f0x3BD704B0)
+  call void @check_lanczos(i32 2, float f0x3E1D6777, float f0x3C6AFAAD)
   ; Repeat reaches the impulse across the right edge. Store round(.099025*255).
   %built = call i32 @pbrt_mipmap_init(ptr %mm, ptr @impulse8_image, i32 2, i32 1, float 8.0)
   %ok = icmp ne i32 %built, 0
@@ -587,7 +587,7 @@ entry:
 sample:
   %v = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.875, float 0.5, float 0.0, float 0.0, float 0.0, float 0.0)
   %code = fmul float %v, 255.0
-  %c = call i1 @near_f(float %code, float 25.0, float 0x3F1A36E2E0000000)
+  %c = call i1 @near_f(float %code, float 25.0, float f0x38D1B717)
   call void @io_check(i1 %c)
   call void @pbrt_mipmap_free(ptr %mm)
   br label %done
@@ -689,9 +689,9 @@ check:
   %mode = getelementptr %struct.PbrtMIPMap, ptr %mm, i64 0, i32 2
   store i32 2, ptr %mode, align 4
   %base = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.1875, float 0.0, float 0.0)
-  %base_err = fsub float %base, 0x3FE6A3FE60000000
+  %base_err = fsub float %base, f0x3F351FF3
   %base_abs = call float @llvm.fabs.f32(float %base_err)
-  %base_ok = fcmp olt float %base_abs, 0x3F1A36E2E0000000
+  %base_ok = fcmp olt float %base_abs, f0x38D1B717
   call void @io_check(i1 %base_ok)
   ; dst = 0.125 -> width = 0.25 -> lod = 0 -> level 0 (1.0).
   %at0 = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.125, float 0.0, float 0.0)
@@ -745,7 +745,7 @@ srgb:
   %rgb = call float @lml_img_get_channel(ptr %last, i32 0, i32 0, i32 0, i32 1)
   %a = call float @lml_img_get_channel(ptr %last, i32 0, i32 0, i32 3, i32 1)
   ; sRGB(0.5) rounds to 188, linear(0.5) to 128.
-  %rgb_ok = call i1 @near_f(float %rgb, float 0x3FE017A560000000, float 0x3F1A36E2E0000000)
+  %rgb_ok = call i1 @near_f(float %rgb, float f0x3F00BD2B, float f0x38D1B717)
   %expected_a = fdiv float 128.0, 255.0
   %a_ok = fcmp oeq float %a, %expected_a
   call void @io_check(i1 %rgb_ok)
@@ -793,7 +793,7 @@ build_mm:
   ; Wide footprint -> top level (1x1) == 0.5
   %c_top = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float 0.5, float 0.5, float 1.0, float 0.0, float 0.0, float 1.0)
   %tr = extractvalue %struct.Vec3f %c_top, 0
-  %ok_top = call i1 @near_f(float %tr, float 0.5, float 0x3F1A36E2E0000000)
+  %ok_top = call i1 @near_f(float %tr, float 0.5, float f0x38D1B717)
   call void @io_check(i1 %ok_top)
 
   call void @pbrt_mipmap_free(ptr %mm)
@@ -971,9 +971,9 @@ test_ns:
   %r_top = extractvalue %struct.Vec3f %c_top, 0
   %g_top = extractvalue %struct.Vec3f %c_top, 1
   %b_top = extractvalue %struct.Vec3f %c_top, 2
-  %kr = call i1 @near_f(float %r_top, float 1.0, float 0x3F1A36E2E0000000)
-  %kg = call i1 @near_f(float %g_top, float 1.0, float 0x3F1A36E2E0000000)
-  %kb = call i1 @near_f(float %b_top, float 1.0, float 0x3F1A36E2E0000000)
+  %kr = call i1 @near_f(float %r_top, float 1.0, float f0x38D1B717)
+  %kg = call i1 @near_f(float %g_top, float 1.0, float f0x38D1B717)
+  %kb = call i1 @near_f(float %b_top, float 1.0, float f0x38D1B717)
   call void @io_check(i1 %kr)
   call void @io_check(i1 %kg)
   call void @io_check(i1 %kb)
@@ -1016,22 +1016,22 @@ run_modes:
   ; Point at s=0.125 with zero differentials stays 0.0 (level 0, not 0.5!)
   %c_pt0 = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm_pt, float 0.125, float 0.125, float 0.0, float 0.0, float 0.0, float 0.0)
   %r_pt0 = extractvalue %struct.Vec3f %c_pt0, 0
-  %k_pt0 = call i1 @near_f(float %r_pt0, float 0.0, float 0x3F1A36E2E0000000)
+  %k_pt0 = call i1 @near_f(float %r_pt0, float 0.0, float f0x38D1B717)
   call void @io_check(i1 %k_pt0)
   ; Point at s=0.125 with wide differentials selects coarse MIP level -> 0.5 (matches pbrt-v4)
   %c_pt = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm_pt, float 0.125, float 0.125, float 1.0, float 0.0, float 0.0, float 1.0)
   %r_pt = extractvalue %struct.Vec3f %c_pt, 0
-  %k_pt = call i1 @near_f(float %r_pt, float 0.5, float 0x3F1A36E2E0000000)
+  %k_pt = call i1 @near_f(float %r_pt, float 0.5, float f0x38D1B717)
   call void @io_check(i1 %k_pt)
   ; Bilinear at s=0.5 with zero differentials gives 0.5
   %c_bl = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm_bl, float 0.5, float 0.5, float 0.0, float 0.0, float 0.0, float 0.0)
   %r_bl = extractvalue %struct.Vec3f %c_bl, 0
-  %k_bl = call i1 @near_f(float %r_bl, float 0.5, float 0x3F1A36E2E0000000)
+  %k_bl = call i1 @near_f(float %r_bl, float 0.5, float f0x38D1B717)
   call void @io_check(i1 %k_bl)
   ; EWA on all-1.0 image with anisotropic differentials preserves 1.0
   %c_ew = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm_ew, float 0.5, float 0.5, float 0.03125, float 0.0, float 0.0, float 0.5)
   %r_ew = extractvalue %struct.Vec3f %c_ew, 0
-  %k_ew = call i1 @near_f(float %r_ew, float 1.0, float 0x3F1A36E2E0000000)
+  %k_ew = call i1 @near_f(float %r_ew, float 1.0, float f0x38D1B717)
   call void @io_check(i1 %k_ew)
 
   call void @pbrt_mipmap_free(ptr %mm_pt)

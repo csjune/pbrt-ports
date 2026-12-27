@@ -48,22 +48,22 @@ declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
 ; Catmull-Rom to Cubic Bezier conversion matrices (exact IEEE-754 f32 literals)
 @c_toC2B = private unnamed_addr constant [16 x float] [
   float 0.0,                 float 1.0, float 0.0,                 float 0.0,
-  float 0xBFC5555560000000,  float 1.0, float 0x3FC5555560000000,  float 0.0,
-  float 0.0,                 float 0x3FC5555560000000, float 1.0,  float 0xBFC5555560000000,
+  float f0xBE2AAAAB,  float 1.0, float f0x3E2AAAAB,  float 0.0,
+  float 0.0,                 float f0x3E2AAAAB, float 1.0,  float f0xBE2AAAAB,
   float 0.0,                 float 0.0, float 1.0,                 float 0.0
 ], align 16
 
 @c_toC2B0 = private unnamed_addr constant [16 x float] [
   float 0.0, float 1.0,                float 0.0,                float 0.0,
-  float 0.0, float 0.5,                float 0x3FE5555560000000, float 0xBFC5555560000000,
-  float 0.0, float 0x3FC5555560000000, float 1.0,                float 0xBFC5555560000000,
+  float 0.0, float 0.5,                float f0x3F2AAAAB, float f0xBE2AAAAB,
+  float 0.0, float f0x3E2AAAAB, float 1.0,                float f0xBE2AAAAB,
   float 0.0, float 0.0,                float 1.0,                float 0.0
 ], align 16
 
 @c_toC2B1 = private unnamed_addr constant [16 x float] [
   float 0.0,                 float 1.0,                float 0.0, float 0.0,
-  float 0xBFC5555560000000,  float 1.0,                float 0x3FC5555560000000, float 0.0,
-  float 0xBFC5555560000000,  float 0x3FE5555560000000, float 0.5, float 0.0,
+  float f0xBE2AAAAB,  float 1.0,                float f0x3E2AAAAB, float 0.0,
+  float f0xBE2AAAAB,  float f0x3F2AAAAB, float 0.5, float 0.0,
   float 0.0,                 float 0.0,                float 1.0, float 0.0
 ], align 16
 
@@ -199,14 +199,14 @@ emit_neg:
   %rm = call i32 @lml_buf_push_u8(ptr %buf, i8 45)
   br label %chk_inf
 chk_inf:
-  %is_inf = fcmp oeq double %av, 0x7FF0000000000000
+  %is_inf = fcmp oeq double %av, f0x7FF0000000000000
   br i1 %is_inf, label %emit_inf, label %chk_exact_frac
 emit_inf:
   %ri = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_inf)
   ret void
 chk_exact_frac:
   ; 1e12 <= av < 2^52 (can still have fractional digits)
-  %lt_2p52 = fcmp olt double %av, 0x4330000000000000
+  %lt_2p52 = fcmp olt double %av, f0x4330000000000000
   br i1 %lt_2p52, label %do_frac, label %chk_u64
 do_frac:
   %fl = call double @llvm.floor.f64(double %av)
@@ -240,7 +240,7 @@ fpush:
   ret void
 chk_u64:
   ; 2^52 <= av < 1e19: exact integer, fits in u64
-  %lt_1e19 = fcmp olt double %av, 0x43E158E460913D00
+  %lt_1e19 = fcmp olt double %av, f0x43E158E460913D00
   br i1 %lt_1e19, label %do_u64, label %chk_1e30
 do_u64:
   %iu = fptoui double %av to i64
@@ -248,7 +248,7 @@ do_u64:
   %dz = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_dot_zeros6)
   ret void
 chk_1e30:
-  %is_1e30 = fcmp oeq double %av, 0x46293E5939A08CEA
+  %is_1e30 = fcmp oeq double %av, f0x46293E5939A08CEA
   br i1 %is_1e30, label %emit_1e30, label %scale_huge
 emit_1e30:
   %p1e30 = call i32 @lml_buf_push_cstr(ptr %buf, ptr @s_pos_1e30)
@@ -258,7 +258,7 @@ scale_huge:
 sh_loop:
   %sv = phi double [ %av, %scale_huge ], [ %sv1, %sh_step ]
   %nz = phi i32 [ 0, %scale_huge ], [ %nz1, %sh_step ]
-  %big = fcmp oge double %sv, 0x43ABC16D674EC800 ; 1e18
+  %big = fcmp oge double %sv, f0x43ABC16D674EC800 ; 1e18
   br i1 %big, label %sh_step, label %sh_emit
 sh_step:
   %sv1 = fdiv double %sv, 10.0
@@ -852,7 +852,7 @@ chk_a4_fin:
   %e4_nul = icmp eq i8 %ec4, 0
   %v4_d = load double, ptr %tmp_f64, align 8
   %v4_abs = call double @llvm.fabs.f64(double %v4_d)
-  %v4_fin = fcmp olt double %v4_abs, 0x7FF0000000000000
+  %v4_fin = fcmp olt double %v4_abs, f0x7FF0000000000000
   %v4_ok = and i1 %e4_nul, %v4_fin
   br i1 %v4_ok, label %a4_ok, label %bad_cli_arg
 a4_ok:
@@ -883,7 +883,7 @@ do_load:
   %hf_ds0 = getelementptr %struct.CyHair, ptr %hair, i64 0, i32 9
   %hf_dt0 = getelementptr %struct.CyHair, ptr %hair, i64 0, i32 10
   store i32 -1, ptr %hf_ds0, align 4
-  store float 0x3F847AE140000000, ptr %hf_dt0, align 4 ; 0.01f
+  store float f0x3C23D70A, ptr %hf_dt0, align 4 ; 0.01f
 
   %loaded = call i32 @cyhair_load(ptr %hair, ptr %a1)
   %load_ok = icmp ne i32 %loaded, 0
@@ -1031,12 +1031,12 @@ init_bounds:
   %bmax0 = getelementptr [3 x double], ptr %bmax, i64 0, i64 0
   %bmax1 = getelementptr [3 x double], ptr %bmax, i64 0, i64 1
   %bmax2 = getelementptr [3 x double], ptr %bmax, i64 0, i64 2
-  store double 0x46293E5939A08CEA, ptr %bmin0, align 8 ; 1e30
-  store double 0x46293E5939A08CEA, ptr %bmin1, align 8
-  store double 0x46293E5939A08CEA, ptr %bmin2, align 8
-  store double 0xC6293E5939A08CEA, ptr %bmax0, align 8 ; -1e30
-  store double 0xC6293E5939A08CEA, ptr %bmax1, align 8
-  store double 0xC6293E5939A08CEA, ptr %bmax2, align 8
+  store double f0x46293E5939A08CEA, ptr %bmin0, align 8 ; 1e30
+  store double f0x46293E5939A08CEA, ptr %bmin1, align 8
+  store double f0x46293E5939A08CEA, ptr %bmin2, align 8
+  store double f0xC6293E5939A08CEA, ptr %bmax0, align 8 ; -1e30
+  store double f0xC6293E5939A08CEA, ptr %bmax1, align 8
+  store double f0xC6293E5939A08CEA, ptr %bmax2, align 8
   %rad_d = fpext float %rad_val to double
   br label %strand_loop
 

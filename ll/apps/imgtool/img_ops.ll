@@ -811,10 +811,10 @@ st_mx_fail:
   %has_mf = icmp ne ptr %out_max, null
   br i1 %has_mf, label %do_mx_fail, label %ret_nan_fail
 do_mx_fail:
-  store float 0x7FF8000000000000, ptr %out_max, align 4
+  store float f0x7FC00000, ptr %out_max, align 4
   br label %ret_nan_fail
 ret_nan_fail:
-  ret float 0x7FF8000000000000
+  ret float f0x7FC00000
 
 yloop:
   %y = phi i32 [ 0, %chk_ei ], [ 0, %init_ei ], [ %y1, %ynext ]
@@ -841,7 +841,7 @@ chk_mse:
   %is_mse = icmp eq i32 %metric, 1
   br i1 %is_mse, label %acc_err, label %do_mrse
 do_mrse:
-  %den0 = fadd double %vrd, 0x3F847AE147AE147B ; vr + 0.01
+  %den0 = fadd double %vrd, f0x3F847AE147AE147B ; vr + 0.01
   %den = fmul double %den0, %den0
   %e_mrse = fdiv double %sq, %den
   br label %acc_err
@@ -849,7 +849,7 @@ do_mrse:
 acc_err:
   %err = phi double [ %e_mae, %do_mae ], [ %sq, %chk_mse ], [ %e_mrse, %do_mrse ]
   %aerr = call double @llvm.fabs.f64(double %err)
-  %is_inf = fcmp oeq double %aerr, 0x7FF0000000000000
+  %is_inf = fcmp oeq double %aerr, f0x7FF0000000000000
   br i1 %is_inf, label %cnext, label %add_it
 add_it:
   %c64 = sext i32 %c to i64

@@ -169,7 +169,7 @@ entry:
   %den = select i1 %large, float %m, float 1.0
   %cl = fdiv float %mc, %den
   %scale = select i1 %large, float %cl, float 1.0
-  %wc = fmul float %wt, 0x405AB6D760000000
+  %wc = fmul float %wt, f0x42D5B6BB
   %mult = select i1 %term, float 4.0, float 1.0
   %ww = fmul float %mult, %wt
   %wd = fpext float %ww to double

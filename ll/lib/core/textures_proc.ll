@@ -129,8 +129,8 @@ define internal i32 @safe_fptosi_nonneg(float %x) nounwind memory(none) alwaysin
 entry:
   %ge0 = fcmp oge float %x, 0.0
   %x1 = select i1 %ge0, float %x, float 0.0
-  %le_max = fcmp ole float %x1, 0x41DFFFFFC0000000 ; 2147483520.0
-  %x2 = select i1 %le_max, float %x1, float 0x41DFFFFFC0000000
+  %le_max = fcmp ole float %x1, f0x4EFFFFFE ; 2147483520.0
+  %x2 = select i1 %le_max, float %x1, float f0x4EFFFFFE
   %iv = fptosi float %x2 to i32
   ret i32 %iv
 }
@@ -156,7 +156,7 @@ loop:
   %nv = call float @pbrt_perlin_noise3(float %qx, float %qy, float %qz)
   %sum1 = call float @llvm.fmuladd.f32(float %amp, float %nv, float %sum)
   %amp1 = fmul float %amp, %omega
-  %freq1 = fmul float %freq, 0x3FFFD70A40000000 ; 1.99
+  %freq1 = fmul float %freq, f0x3FFEB852 ; 1.99
   %i1 = add i32 %i, 1
   %more = icmp slt i32 %i1, %noct
   br i1 %more, label %loop, label %done
@@ -186,7 +186,7 @@ loop:
   %anv = call float @llvm.fabs.f32(float %nv)
   %sum1 = call float @llvm.fmuladd.f32(float %amp, float %anv, float %sum)
   %amp1 = fmul float %amp, %omega
-  %freq1 = fmul float %freq, 0x3FFFD70A40000000
+  %freq1 = fmul float %freq, f0x3FFEB852
   %i1 = add i32 %i, 1
   %more = icmp slt i32 %i1, %noct
   br i1 %more, label %loop, label %done
@@ -212,15 +212,15 @@ go:
 }
 
 @g_marble_c = private unnamed_addr constant [27 x float] [
-  float 0x3FE28F5C20000000, float 0x3FE28F5C20000000, float 0x3FE3333340000000,
-  float 0x3FE28F5C20000000, float 0x3FE28F5C20000000, float 0x3FE3333340000000,
-  float 0x3FE28F5C20000000, float 0x3FE28F5C20000000, float 0x3FE3333340000000,
-  float 0x3FE0000000000000, float 0x3FE0000000000000, float 0x3FE0000000000000,
-  float 0x3FE3333340000000, float 0x3FE28F5C20000000, float 0x3FE28F5C20000000,
-  float 0x3FE28F5C20000000, float 0x3FE28F5C20000000, float 0x3FE3333340000000,
-  float 0x3FE28F5C20000000, float 0x3FE28F5C20000000, float 0x3FE3333340000000,
-  float 0x3FC99999A0000000, float 0x3FC99999A0000000, float 0x3FC70A3D80000000,
-  float 0x3FE0000000000000, float 0x3FE0000000000000, float 0x3FE0000000000000
+  float f0x3F147AE1, float f0x3F147AE1, float f0x3F19999A,
+  float f0x3F147AE1, float f0x3F147AE1, float f0x3F19999A,
+  float f0x3F147AE1, float f0x3F147AE1, float f0x3F19999A,
+  float f0x3F000000, float f0x3F000000, float f0x3F000000,
+  float f0x3F19999A, float f0x3F147AE1, float f0x3F147AE1,
+  float f0x3F147AE1, float f0x3F147AE1, float f0x3F19999A,
+  float f0x3F147AE1, float f0x3F147AE1, float f0x3F19999A,
+  float f0x3E4CCCCD, float f0x3E4CCCCD, float f0x3E3851EC,
+  float f0x3F000000, float f0x3F000000, float f0x3F000000
 ], align 4
 
 ; Map only the leaf's own 3D evaluation. Children may have been declared
@@ -546,7 +546,7 @@ do_wrinkled:
 
 do_windy:
   %mapped_do_windy = call %struct.Vec3f @map_texture_point(ptr %d, %struct.Vec3f %p)
-  %ps_w = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %mapped_do_windy, float 0x3FB99999A0000000) ; 0.1
+  %ps_w = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %mapped_do_windy, float f0x3DCCCCCD) ; 0.1
   %wstr0 = call float @proc_fbm(%struct.Vec3f %ps_w, i32 3, float 0.5)
   %wstr = call float @llvm.fabs.f32(float %wstr0)
   %wh = call float @proc_fbm(%struct.Vec3f %mapped_do_windy, i32 6, float 0.5)

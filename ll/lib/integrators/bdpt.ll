@@ -293,7 +293,7 @@ comp:
   %wo_ng = call float @pbrt_abs_dot_normal(%struct.Vec3f %wo, %struct.Vec3f %ng)
   %wi_ns = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi, %struct.Vec3f %ns)
   %den = fmul float %wo_ng, %wi_ns
-  %bad = fcmp ule float %den, 0x3BD0000000000000
+  %bad = fcmp ule float %den, f0x1E800000
   br i1 %bad, label %ret0, label %div_ok
 div_ok:
   %num = fmul float %wo_ns, %wi_ng
@@ -443,27 +443,27 @@ k_sph_eqr:
   %st2_p = fcmp ogt float %st2_0, 0.0
   %st2 = select i1 %st2_p, float %st2_0, float 0.0
   %sin_t = call float @llvm.sqrt.f32(float %st2)
-  %st_bad = fcmp ule float %sin_t, 0x3EB0C6F7A0000000
+  %st_bad = fcmp ule float %sin_t, f0x358637BD
   br i1 %st_bad, label %ret0, label %k_sph_eqr_ok
 k_sph_eqr_ok:
   %th_r = call float @lml_acosf(float %wy_r)
   %ph_r0 = call float @lml_atan2f(float %wz_r, float %wx_r)
   %ph_neg = fcmp olt float %ph_r0, 0.0
-  %ph_p2p = fadd float %ph_r0, 0x401921FB60000000
+  %ph_p2p = fadd float %ph_r0, f0x40C90FDB
   %ph_r = select i1 %ph_neg, float %ph_p2p, float %ph_r0
-  %nx_r = fmul float %ph_r, 0x3FC45F3060000000 ; / (2*pi)
-  %ny_r = fmul float %th_r, 0x3FD45F3060000000 ; / pi
-  %den_r = fmul float 0x4033BD3CC0000000, %sin_t ; 2*pi^2 * sin(theta)
+  %nx_r = fmul float %ph_r, f0x3E22F983 ; / (2*pi)
+  %ny_r = fmul float %th_r, f0x3EA2F983 ; / pi
+  %den_r = fmul float f0x419DE9E6, %sin_t ; 2*pi^2 * sin(theta)
   %we_r = fdiv float 1.0, %den_r
   br label %k_sph_fin
 k_sph_fin:
   %nx_s = phi float [ %nx_e, %k_sph_eqa ], [ %nx_r, %k_sph_eqr_ok ]
   %ny_s = phi float [ %ny_e, %k_sph_eqa ], [ %ny_r, %k_sph_eqr_ok ]
-  %we_s = phi float [ 0x3FB45F3060000000, %k_sph_eqa ], [ %we_r, %k_sph_eqr_ok ]
+  %we_s = phi float [ f0x3DA2F983, %k_sph_eqa ], [ %we_r, %k_sph_eqr_ok ]
   %px_s0 = fmul float %nx_s, %rxf
   %py_s0 = fmul float %ny_s, %ryf
-  %rx_m = fsub float %rxf, 0x3F1A36E2E0000000
-  %ry_m = fsub float %ryf, 0x3F1A36E2E0000000
+  %rx_m = fsub float %rxf, f0x38D1B717
+  %ry_m = fsub float %ryf, f0x38D1B717
   %px_p = fcmp ogt float %px_s0, 0.0
   %px_s1 = select i1 %px_p, float %px_s0, float 0.0
   %px_l = fcmp olt float %px_s1, %rx_m
@@ -507,7 +507,7 @@ ko_chk_l:
   br i1 %has_lo, label %ko_dof, label %ko_pin
 ko_pin:
   ; Pinhole orthographic accepts only rays parallel to camera +z
-  %not_par = fcmp ult float %cos_o, 0x3FEFF7CEE0000000 ; 0.999
+  %not_par = fcmp ult float %cos_o, f0x3F7FBE77 ; 0.999
   br i1 %not_par, label %ret0, label %ko_pin_proj
 ko_pin_proj:
   %ro_co = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi_p, %struct.Vec3f %ro)
@@ -539,7 +539,7 @@ ko_pin_ret:
   %we_op = fdiv float 1.0, %a_o
   ret float %we_op
 ko_dof:
-  %beh_od = fcmp ule float %cos_o, 0x3EB0C6F7A0000000
+  %beh_od = fcmp ule float %cos_o, f0x358637BD
   %fd_bad = fcmp ule float %fd_o, 0.0
   %od_bad = or i1 %beh_od, %fd_bad
   br i1 %od_bad, label %ret0, label %ko_dof_proj
@@ -574,7 +574,7 @@ ko_dof_b:
   br i1 %in_od, label %ko_dof_ret, label %ret0
 ko_dof_ret:
   %lr2_o = fmul float %lr_o, %lr_o
-  %la_o = fmul float 0x400921FB60000000, %lr2_o
+  %la_o = fmul float f0x40490FDB, %lr2_o
   %c2_o = fmul float %cos_o, %cos_o
   %c4_o = fmul float %c2_o, %c2_o
   %fd2_o = fmul float %fd_o, %fd_o
@@ -603,7 +603,7 @@ project:
   %lr = load float, ptr %f8, align 4
   %fd = load float, ptr %f9, align 4
   %ath = call float @llvm.fabs.f32(float %th)
-  %th_bad = fcmp ule float %ath, 0x3D71979980000000
+  %th_bad = fcmp ule float %ath, f0x2B8CBCCC
   %dx_s = fsub float %sx1, %sx0
   %dy_s = fsub float %sy1, %sy0
   %sw_a0 = fmul float %dx_s, %dy_s
@@ -655,7 +655,7 @@ eval_we:
   %th2 = fmul float %th, %th
   %A = fmul float %sw_a, %th2
   %lr2 = fmul float %lr, %lr
-  %la_d = fmul float 0x400921FB60000000, %lr2 ; pi * r^2
+  %la_d = fmul float f0x40490FDB, %lr2 ; pi * r^2
   %lens_area = select i1 %has_l, float %la_d, float 1.0
   %c2 = fmul float %cos_t, %cos_t
   %c4 = fmul float %c2, %c2
@@ -720,7 +720,7 @@ k_sph_ok:
   br i1 %is_eqr, label %k_sph_eqr, label %k_sph_eqa
 k_sph_eqa:
   store float 1.0, ptr %out_pdf_pos, align 4
-  store float 0x3FB45F3060000000, ptr %out_pdf_dir, align 4
+  store float f0x3DA2F983, ptr %out_pdf_dir, align 4
   ret void
 k_sph_eqr:
   %wy_r0 = extractvalue %struct.Vec3f %wc_s, 1
@@ -730,10 +730,10 @@ k_sph_eqr:
   %st2_p = fcmp ogt float %st2_0, 0.0
   %st2 = select i1 %st2_p, float %st2_0, float 0.0
   %sin_t = call float @llvm.sqrt.f32(float %st2)
-  %st_bad = fcmp ule float %sin_t, 0x3EB0C6F7A0000000
+  %st_bad = fcmp ule float %sin_t, f0x358637BD
   br i1 %st_bad, label %ret0, label %k_sph_eqr_ok
 k_sph_eqr_ok:
-  %den_r = fmul float 0x4033BD3CC0000000, %sin_t
+  %den_r = fmul float f0x419DE9E6, %sin_t
   %pd_r = fdiv float 1.0, %den_r
   store float 1.0, ptr %out_pdf_pos, align 4
   store float %pd_r, ptr %out_pdf_dir, align 4
@@ -760,7 +760,7 @@ ko_chk_l:
   %has_lo = fcmp ogt float %lr_o, 0.0
   br i1 %has_lo, label %ko_dof, label %ko_pin
 ko_pin:
-  %not_par = fcmp ult float %cos_o, 0x3FEFF7CEE0000000
+  %not_par = fcmp ult float %cos_o, f0x3F7FBE77
   br i1 %not_par, label %ret0, label %ko_pin_proj
 ko_pin_proj:
   %ro_co = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi_p, %struct.Vec3f %ro)
@@ -786,7 +786,7 @@ ko_pin_ret:
   store float 0.0, ptr %out_pdf_dir, align 4
   ret void
 ko_dof:
-  %beh_od = fcmp ule float %cos_o, 0x3EB0C6F7A0000000
+  %beh_od = fcmp ule float %cos_o, f0x358637BD
   %fd_bad = fcmp ule float %fd_o, 0.0
   %od_bad = or i1 %beh_od, %fd_bad
   br i1 %od_bad, label %ret0, label %ko_dof_proj
@@ -813,7 +813,7 @@ ko_dof_proj:
   br i1 %in_od, label %ko_dof_ret, label %ret0
 ko_dof_ret:
   %lr2_o = fmul float %lr_o, %lr_o
-  %la_o = fmul float 0x400921FB60000000, %lr2_o
+  %la_o = fmul float f0x40490FDB, %lr2_o
   %pp_od = fdiv float 1.0, %la_o
   %c2_o = fmul float %cos_o, %cos_o
   %c3_o = fmul float %c2_o, %cos_o
@@ -842,7 +842,7 @@ project:
   %lr = load float, ptr %f8, align 4
   %fd = load float, ptr %f9, align 4
   %ath = call float @llvm.fabs.f32(float %th)
-  %th_bad = fcmp ule float %ath, 0x3D71979980000000
+  %th_bad = fcmp ule float %ath, f0x2B8CBCCC
   %dx_s = fsub float %sx1, %sx0
   %dy_s = fsub float %sy1, %sy0
   %sw_a0 = fmul float %dx_s, %dy_s
@@ -885,7 +885,7 @@ eval_pdf:
   %th2 = fmul float %th, %th
   %A = fmul float %sw_a, %th2
   %lr2 = fmul float %lr, %lr
-  %la_d = fmul float 0x400921FB60000000, %lr2
+  %la_d = fmul float f0x40490FDB, %lr2
   %lens_area = select i1 %has_l, float %la_d, float 1.0
   %p_pos = fdiv float 1.0, %lens_area
   %c2 = fmul float %cos_t, %cos_t
@@ -940,7 +940,7 @@ k_ortho_pin:
   %rcx = extractvalue %struct.Vec3f %ref_c, 0
   %rcy = extractvalue %struct.Vec3f %ref_c, 1
   %rcz = extractvalue %struct.Vec3f %ref_c, 2
-  %behind_o = fcmp ule float %rcz, 0x3EB0C6F7A0000000
+  %behind_o = fcmp ule float %rcz, f0x358637BD
   br i1 %behind_o, label %fail, label %kop_ok
 kop_ok:
   %plc_o = call %struct.Vec3f @pbrt_vec3_make(float %rcx, float %rcy, float 0.0)
@@ -998,7 +998,7 @@ ok_d:
 
 eval:
   %lr2 = fmul float %lr, %lr
-  %la_d = fmul float 0x400921FB60000000, %lr2
+  %la_d = fmul float f0x40490FDB, %lr2
   %lens_area = select i1 %has_l, float %la_d, float 1.0
   %den = fmul float %ac, %lens_area
   %pdf = fdiv float %d2, %den
@@ -1242,7 +1242,7 @@ lgn_rgb:
   %gv2 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
   %gvs0 = fadd float %gv0, %gv1
   %gvs1 = fadd float %gvs0, %gv2
-  %gv_avg = fmul float %gvs1, 0x3FD5555560000000
+  %gv_avg = fmul float %gvs1, f0x3EAAAAAB
   %gv_rp = fcmp ogt float %gv_avg, 0.0
   %gv_r = select i1 %gv_rp, float %gv_avg, float 0.0
   br label %lgn_emit
@@ -1299,7 +1299,7 @@ le_spot:
 le_distant:
   %wi_d = load %struct.Vec3f, ptr %f4, align 4 ; points toward distant light
   %rad_d0 = load float, ptr %f6, align 4
-  %rad_d_ok = fcmp ogt float %rad_d0, 0x3F1A36E2E0000000
+  %rad_d_ok = fcmp ogt float %rad_d0, f0x38D1B717
   %rad_d = select i1 %rad_d_ok, float %rad_d0, float 1.0
   %ctr_d = load %struct.Vec3f, ptr %f14, align 4
   %fr_d = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %wi_d)
@@ -1314,7 +1314,7 @@ le_distant:
   %pos_d = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pdisk_d, %struct.Vec3f %off2_d)
   %dir_d = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_d)
   %r2_d = fmul float %rad_d, %rad_d
-  %pr2_d = fmul float 0x400921FB60000000, %r2_d
+  %pr2_d = fmul float f0x40490FDB, %r2_d
   %ppos_d = fdiv float 1.0, %pr2_d
   %spec_d = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lams)
   %vsc_d = call <4 x float> @splat4(float %scale)
@@ -1346,8 +1346,8 @@ la_twoside:
   %u2_sub = fsub float %u2x, 0.5
   %r_hi0 = fmul float %u2_sub, 2.0
   %rx_raw = select i1 %lt_h, float %r_lo0, float %r_hi0
-  %rx_lt = fcmp olt float %rx_raw, 0x3FEFFFFFE0000000
-  %rx_cl = select i1 %rx_lt, float %rx_raw, float 0x3FEFFFFFE0000000
+  %rx_lt = fcmp olt float %rx_raw, f0x3F7FFFFF
+  %rx_cl = select i1 %rx_lt, float %rx_raw, float f0x3F7FFFFF
   %u2_r0 = insertvalue %struct.Vec2f poison, float %rx_cl, 0
   %u2_r = insertvalue %struct.Vec2f %u2_r0, float %u2y, 1
   %wl_20 = call %struct.Vec3f @pbrt_sample_cosine_hemisphere(%struct.Vec2f %u2_r)
@@ -1388,9 +1388,9 @@ le_unif_inf:
 sky_disk:
   %dir_u = phi %struct.Vec3f [ %dir_ui, %le_unif_inf ], [ %dir_ptl, %le_portal ]
   %L_u = phi <4 x float> [ %l_ui, %le_unif_inf ], [ %l_ptl, %le_portal ]
-  %pdir_u = phi float [ 0x3FB45F3060000000, %le_unif_inf ], [ %pd_portal, %le_portal ]
+  %pdir_u = phi float [ f0x3DA2F983, %le_unif_inf ], [ %pd_portal, %le_portal ]
   %rad_u0 = load float, ptr %f6, align 4
-  %rad_u_ok = fcmp ogt float %rad_u0, 0x3F1A36E2E0000000
+  %rad_u_ok = fcmp ogt float %rad_u0, f0x38D1B717
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
   %ctr_u = load %struct.Vec3f, ptr %f14, align 4
   %ndir_u = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %dir_u)
@@ -1405,7 +1405,7 @@ sky_disk:
   %off2_u = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %ndir_u, float %rad_u)
   %pos_u = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pdisk_u, %struct.Vec3f %off2_u)
   %r2_u = fmul float %rad_u, %rad_u
-  %pr2_u = fmul float 0x400921FB60000000, %r2_u
+  %pr2_u = fmul float f0x40490FDB, %r2_u
   %ppos_u = fdiv float 1.0, %pr2_u
   br label %store_out
 
@@ -1424,7 +1424,7 @@ li_ok:
   %wi_i = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_i, %struct.Vec3f %wl_i)
   %dir_i = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %wi_i) ; points into scene
   %rad_i0 = load float, ptr %f6, align 4
-  %rad_i_ok = fcmp ogt float %rad_i0, 0x3F1A36E2E0000000
+  %rad_i_ok = fcmp ogt float %rad_i0, f0x38D1B717
   %rad_i = select i1 %rad_i_ok, float %rad_i0, float 1.0
   %ctr_i = load %struct.Vec3f, ptr %f14, align 4
   %fr_i = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %wi_i)
@@ -1438,9 +1438,9 @@ li_ok:
   %off2_i = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wi_i, float %rad_i)
   %pos_i = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %pdisk_i, %struct.Vec3f %off2_i)
   %r2_i = fmul float %rad_i, %rad_i
-  %pr2_i = fmul float 0x400921FB60000000, %r2_i
+  %pr2_i = fmul float f0x40490FDB, %r2_i
   %ppos_i = fdiv float 1.0, %pr2_i
-  %pdir_i = fdiv float %mp_i, 0x402921FB60000000 ; mapPDF / (4*pi)
+  %pdir_i = fdiv float %mp_i, f0x41490FDB ; mapPDF / (4*pi)
   %L_i = call <4 x float> @pbrt_image_infinite_le_uv(ptr %light, ptr %pc2_i, %struct.Vec2f %uv_i, <4 x float> %lams)
   br label %store_out
 
@@ -1450,7 +1450,7 @@ store_out:
   %out_d = phi %struct.Vec3f [ %dir_p, %le_point ], [ %dir_s, %le_spot ], [ %dir_d, %le_distant ], [ %dir_a, %la_fin ], [ %dir_u, %sky_disk ], [ %dir_i, %li_ok ], [ %dir_pr, %lpr_fin ], [ %dir_gn, %lgn_emit ]
   %out_n = phi %struct.Vec3f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %nl_a, %la_fin ], [ zeroinitializer, %sky_disk ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
   %out_pp = phi float [ 1.0, %le_point ], [ 1.0, %le_spot ], [ %ppos_d, %le_distant ], [ %ppos_a, %la_fin ], [ %ppos_u, %sky_disk ], [ %ppos_i, %li_ok ], [ 1.0, %lpr_fin ], [ 1.0, %lgn_emit ]
-  %out_pd = phi float [ 0x3FB45F3060000000, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ %pdir_u, %sky_disk ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ 0x3FB45F3060000000, %lgn_emit ]
+  %out_pd = phi float [ f0x3DA2F983, %le_point ], [ %pdir_s, %le_spot ], [ 1.0, %le_distant ], [ %pdir_a, %la_fin ], [ %pdir_u, %sky_disk ], [ %pdir_i, %li_ok ], [ %pdir_pr, %lpr_fin ], [ f0x3DA2F983, %lgn_emit ]
   %out_hn = phi i32 [ 0, %le_point ], [ 0, %le_spot ], [ 0, %le_distant ], [ 1, %la_fin ], [ 0, %sky_disk ], [ 0, %li_ok ], [ 0, %lpr_fin ], [ 0, %lgn_emit ]
   %out_uv = phi %struct.Vec2f [ zeroinitializer, %le_point ], [ zeroinitializer, %le_spot ], [ zeroinitializer, %le_distant ], [ %uv_val, %la_fin ], [ zeroinitializer, %sky_disk ], [ zeroinitializer, %li_ok ], [ zeroinitializer, %lpr_fin ], [ zeroinitializer, %lgn_emit ]
 
@@ -1508,13 +1508,13 @@ p_proj:
   %wl_p0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_pr, %struct.Vec3f %d)
   %wl_p = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_p0)
   %wlz_p = extractvalue %struct.Vec3f %wl_p, 2
-  %zbad_p = fcmp ole float %wlz_p, 0x3F50624DE0000000
+  %zbad_p = fcmp ole float %wlz_p, f0x3A83126F
   br i1 %zbad_p, label %ret0, label %ppr_chk
 ppr_chk:
   %thf_p = load float, ptr %f6, align 4
   %asp_p = load float, ptr %f7, align 4
   %athf_p = call float @llvm.fabs.f32(float %thf_p)
-  %thf_pb = fcmp ule float %athf_p, 0x3D71979980000000
+  %thf_pb = fcmp ule float %athf_p, f0x2B8CBCCC
   %asp_pb = fcmp ule float %asp_p, 0.0
   %ppr_bad = or i1 %thf_pb, %asp_pb
   br i1 %ppr_bad, label %ret0, label %ppr_chk2
@@ -1555,7 +1555,7 @@ ppr_st:
 
 p_point:
   store float 0.0, ptr %out_pdf_pos, align 4
-  store float 0x3FB45F3060000000, ptr %out_pdf_dir, align 4 ; 1/(4*pi)
+  store float f0x3DA2F983, ptr %out_pdf_dir, align 4 ; 1/(4*pi)
   ret void
 
 p_spot:
@@ -1571,10 +1571,10 @@ p_spot:
 
 p_distant:
   %rad_d0 = load float, ptr %f6, align 4
-  %rad_d_ok = fcmp ogt float %rad_d0, 0x3F1A36E2E0000000
+  %rad_d_ok = fcmp ogt float %rad_d0, f0x38D1B717
   %rad_d = select i1 %rad_d_ok, float %rad_d0, float 1.0
   %r2_d = fmul float %rad_d, %rad_d
-  %pr2_d = fmul float 0x400921FB60000000, %r2_d
+  %pr2_d = fmul float f0x40490FDB, %r2_d
   %pp_d = fdiv float 1.0, %pr2_d
   store float %pp_d, ptr %out_pdf_pos, align 4
   store float 0.0, ptr %out_pdf_dir, align 4
@@ -1609,12 +1609,12 @@ p_portal:
 p_unif_inf:
   br label %p_sky
 p_sky:
-  %dir_pdf = phi float [ %pd_sky, %p_portal ], [ 0x3FB45F3060000000, %p_unif_inf ]
+  %dir_pdf = phi float [ %pd_sky, %p_portal ], [ f0x3DA2F983, %p_unif_inf ]
   %rad_u0 = load float, ptr %f6, align 4
-  %rad_u_ok = fcmp ogt float %rad_u0, 0x3F1A36E2E0000000
+  %rad_u_ok = fcmp ogt float %rad_u0, f0x38D1B717
   %rad_u = select i1 %rad_u_ok, float %rad_u0, float 1.0
   %r2_u = fmul float %rad_u, %rad_u
-  %pr2_u = fmul float 0x400921FB60000000, %r2_u
+  %pr2_u = fmul float f0x40490FDB, %r2_u
   %pp_u = fdiv float 1.0, %pr2_u
   store float %pp_u, ptr %out_pdf_pos, align 4
   store float %dir_pdf, ptr %out_pdf_dir, align 4
@@ -1622,11 +1622,11 @@ p_sky:
 
 p_img_inf:
   %rad_i0 = load float, ptr %f6, align 4
-  %rad_i_ok = fcmp ogt float %rad_i0, 0x3F1A36E2E0000000
+  %rad_i_ok = fcmp ogt float %rad_i0, f0x38D1B717
   %rad_i = select i1 %rad_i_ok, float %rad_i0, float 1.0
   %pc2_i = load ptr, ptr %f12, align 8
   %r2_i = fmul float %rad_i, %rad_i
-  %pr2_i = fmul float 0x400921FB60000000, %r2_i
+  %pr2_i = fmul float f0x40490FDB, %r2_i
   %pp_i = fdiv float 1.0, %pr2_i
   %has_p = icmp ne ptr %pc2_i, null
   br i1 %has_p, label %pi_ok, label %pi_z
@@ -1637,7 +1637,7 @@ pi_ok:
   %wl_i = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_i0)
   %uv_i = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl_i)
   %mp_i = call float @pbrt_pc2d_pdf(ptr %pc2_i, %struct.Vec2f %uv_i)
-  %pd_i = fdiv float %mp_i, 0x402921FB60000000
+  %pd_i = fdiv float %mp_i, f0x41490FDB
   store float %pp_i, ptr %out_pdf_pos, align 4
   store float %pd_i, ptr %out_pdf_dir, align 4
   ret void
@@ -2017,7 +2017,7 @@ do_inf:
   %def_rad = or i1 %wb_empty, %rad_bad
   %rad = select i1 %def_rad, float 1.0, float %rad1
   %r2 = fmul float %rad, %rad
-  %pr2 = fmul float 0x400921FB60000000, %r2
+  %pr2 = fmul float f0x40490FDB, %r2
   %pdf_inf = fdiv float 1.0, %pr2
   br label %mul_next
 
@@ -2357,10 +2357,10 @@ trace:
   br i1 %no_if, label %trace_bvh, label %trace_slow
 trace_bvh:
   %bvh = getelementptr inbounds %struct.PbrtScene, ptr %sc, i64 0, i32 21
-  %occ_b = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x3FEFFF2E40000000) ; 1 - 1e-4
+  %occ_b = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x3F7FF972) ; 1 - 1e-4
   br label %trace_join
 trace_slow:
-  %occ_s = call i32 @bdpt_shadow_occluded_slow(ptr %sc, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x3FEFFF2E40000000)
+  %occ_s = call i32 @bdpt_shadow_occluded_slow(ptr %sc, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x3F7FF972)
   br label %trace_join
 trace_join:
   %occl = phi i32 [ %occ_b, %trace_bvh ], [ %occ_s, %trace_slow ]
@@ -2461,7 +2461,7 @@ loop:
   br i1 %is_blk, label %done_cur, label %trace
 
 trace:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %on_miss
 

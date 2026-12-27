@@ -315,7 +315,7 @@ run4:
   %fl4_ok = icmp eq i32 %fl4, 1
   call void @t_check(i1 %fl4_ok)
   %e0 = load float, ptr %err, align 4
-  %e0_ok = call i1 @near_f(float %e0, float 0.0, float 0x3E7AD7F2A0000000) ; 1e-7
+  %e0_ok = call i1 @near_f(float %e0, float 0.0, float f0x33D6BF95) ; 1e-7
   call void @t_check(i1 %e0_ok)
 
   ; Real 512x512 flip_a.exr vs flip_b.exr parity against pbrt-v4 (0.14557932)
@@ -350,8 +350,8 @@ chk_real:
   %avgd = fdiv double %sum1, 262144.0
   %avgf = fptrunc double %avgd to float
   %mv = load float, ptr %mean_f, align 4
-  %ok_fl = call i1 @near_f(float %avgf, float 0x3FC2A247E0000000, float 0x3F1A36E2E0000000) ; 0.1455774 +- 1e-4
-  %ok_flm = call i1 @near_f(float %mv, float %avgf, float 0x3E7AD7F2A0000000)
+  %ok_fl = call i1 @near_f(float %avgf, float f0x3E15123F, float f0x38D1B717) ; 0.1455774 +- 1e-4
+  %ok_flm = call i1 @near_f(float %mv, float %avgf, float f0x33D6BF95)
   call void @t_check(i1 %ok_fl)
   call void @t_check(i1 %ok_flm)
   call void @lml_free(ptr %out_f)
@@ -382,9 +382,9 @@ run:
   %mse = call float @imgtool_image_diff_metric(ptr %im_b, ptr %im_a, i32 1, ptr null, ptr %mx)
   %mrse = call float @imgtool_image_diff_metric(ptr %im_b, ptr %im_a, i32 2, ptr null, ptr %mx)
   %same = call float @imgtool_image_diff_metric(ptr %im_a, ptr %im_a, i32 1, ptr null, ptr %mx)
-  %ok1 = call i1 @near_f(float %mae, float 0x3F904C1A80000000, float 0x3EE4F8B580000000)  ; 0.01591555 +- 1e-5
-  %ok2 = call i1 @near_f(float %mse, float 0x3F361E8F80000000, float 0x3E7AD7F2A0000000)  ; 0.0003374995 +- 1e-7
-  %ok3 = call i1 @near_f(float %mrse, float 0x3F74F02B80000000, float 0x3EE4F8B580000000) ; 0.005111888 +- 1e-5
+  %ok1 = call i1 @near_f(float %mae, float f0x3C8260D4, float f0x3727C5AC)  ; 0.01591555 +- 1e-5
+  %ok2 = call i1 @near_f(float %mse, float f0x39B0F47C, float f0x33D6BF95)  ; 0.0003374995 +- 1e-7
+  %ok3 = call i1 @near_f(float %mrse, float f0x3BA7815C, float f0x3727C5AC) ; 0.005111888 +- 1e-5
   %ok4 = fcmp oeq float %same, 0.0
   call void @t_check(i1 %ok1)
   call void @t_check(i1 %ok2)
@@ -410,9 +410,9 @@ entry:
   %zx = extractvalue %struct.Vec3f %z, 0
   %zy = extractvalue %struct.Vec3f %z, 1
   %zz = extractvalue %struct.Vec3f %z, 2
-  %z_ok0 = call i1 @near_f(float %zx, float 0.0, float 0x3EE4F8B580000000)
-  %z_ok1 = call i1 @near_f(float %zy, float 0.0, float 0x3EE4F8B580000000)
-  %z_ok2 = call i1 @near_f(float %zz, float 1.0, float 0x3EE4F8B580000000)
+  %z_ok0 = call i1 @near_f(float %zx, float 0.0, float f0x3727C5AC)
+  %z_ok1 = call i1 @near_f(float %zy, float 0.0, float f0x3727C5AC)
+  %z_ok2 = call i1 @near_f(float %zz, float 1.0, float f0x3727C5AC)
   call void @t_check(i1 %z_ok0)
   call void @t_check(i1 %z_ok1)
   call void @t_check(i1 %z_ok2)
@@ -421,13 +421,13 @@ entry:
   call void @imgtool_wrap_equal_area_square(float -0.125, float 0.25, ptr %wu, ptr %wv)
   %u1 = load float, ptr %wu, align 4
   %v1 = load float, ptr %wv, align 4
-  %w_ok0 = call i1 @near_f(float %u1, float 0.125, float 0x3EE4F8B580000000)
-  %w_ok1 = call i1 @near_f(float %v1, float 0.75, float 0x3EE4F8B580000000)
+  %w_ok0 = call i1 @near_f(float %u1, float 0.125, float f0x3727C5AC)
+  %w_ok1 = call i1 @near_f(float %v1, float 0.75, float f0x3727C5AC)
   call void @t_check(i1 %w_ok0)
   call void @t_check(i1 %w_ok1)
 
   ; Hosek-Wilkie sky radiance: sun disk (gamma=0) >> zenith background (gamma=1.0)
-  call void @imgtool_hosek_init(ptr %st, double 0x3FE0C152382D7365, double 3.0, double 0.5) ; elev=30 deg
+  call void @imgtool_hosek_init(ptr %st, double f0x3FE0C152382D7365, double 3.0, double 0.5) ; elev=30 deg
   %r_sky = call double @imgtool_hosek_solar_radiance(ptr %st, double 0.5, double 1.0, double 550.0)
   %r_sun = call double @imgtool_hosek_solar_radiance(ptr %st, double 1.0, double 0.0, double 550.0)
   %s_pos = fcmp ogt double %r_sky, 0.0
@@ -439,14 +439,14 @@ entry:
   %d65 = call %struct.Vec2f @imgtool_daylight_xy(float 6500.0)
   %d65x = extractvalue %struct.Vec2f %d65, 0
   %d65y = extractvalue %struct.Vec2f %d65, 1
-  %k_d65x = call i1 @near_f(float %d65x, float 0x3FD40346E0000000, float 0x3F60624DE0000000) ; 0.3127 +- 0.002
-  %k_d65y = call i1 @near_f(float %d65y, float 0x3FD50E5600000000, float 0x3F60624DE0000000) ; 0.3290 +- 0.002
+  %k_d65x = call i1 @near_f(float %d65x, float f0x3EA01A37, float f0x3B03126F) ; 0.3127 +- 0.002
+  %k_d65y = call i1 @near_f(float %d65y, float f0x3EA872B0, float f0x3B03126F) ; 0.3290 +- 0.002
   call void @t_check(i1 %k_d65x)
   call void @t_check(i1 %k_d65y)
 
   %d30 = call %struct.Vec2f @imgtool_daylight_xy(float 3000.0)
   %d30x = extractvalue %struct.Vec2f %d30, 0
-  %k_d30 = call i1 @near_f(float %d30x, float 0x3FDBF62B60000000, float 0x3F747AE140000000) ; 0.4369 +- 0.005
+  %k_d30 = call i1 @near_f(float %d30x, float f0x3EDFB15B, float f0x3BA3D70A) ; 0.4369 +- 0.005
   call void @t_check(i1 %k_d30)
 
   call void @t_end()
@@ -501,13 +501,13 @@ chk_crop:
   ; GaussianFilter preserves constant 0.75
   %gok = call i32 @imgtool_gaussian_filter(ptr %src, ptr %dst, i32 3, float 1.5)
   %gv = call float @lml_img_get_channel(ptr %dst, i32 4, i32 4, i32 1, i32 1)
-  %gv_ok = call i1 @near_f(float %gv, float 0.75, float 0x3EE4F8B580000000)
+  %gv_ok = call i1 @near_f(float %gv, float 0.75, float f0x3727C5AC)
   call void @t_check(i1 %gv_ok)
   call void @lml_img_free(ptr %dst)
   call void @lml_img_free(ptr %src)
 
   ; WhiteBalance(D65, D65) == Identity
-  call void @imgtool_white_balance_mat(float 0x3FD40346E0000000, float 0x3FD50E5600000000, float 0x3FD40346E0000000, float 0x3FD50E5600000000, ptr %m)
+  call void @imgtool_white_balance_mat(float f0x3EA01A37, float f0x3EA872B0, float f0x3EA01A37, float f0x3EA872B0, ptr %m)
   %m0p = getelementptr float, ptr %m, i64 0
   %m1p = getelementptr float, ptr %m, i64 1
   %m4p = getelementptr float, ptr %m, i64 4
@@ -516,10 +516,10 @@ chk_crop:
   %m1 = load float, ptr %m1p, align 4
   %m4 = load float, ptr %m4p, align 4
   %m8 = load float, ptr %m8p, align 4
-  %wb0 = call i1 @near_f(float %m0, float 1.0, float 0x3F1A36E2E0000000)
-  %wb1 = call i1 @near_f(float %m1, float 0.0, float 0x3F1A36E2E0000000)
-  %wb4 = call i1 @near_f(float %m4, float 1.0, float 0x3F1A36E2E0000000)
-  %wb8 = call i1 @near_f(float %m8, float 1.0, float 0x3F1A36E2E0000000)
+  %wb0 = call i1 @near_f(float %m0, float 1.0, float f0x38D1B717)
+  %wb1 = call i1 @near_f(float %m1, float 0.0, float f0x38D1B717)
+  %wb4 = call i1 @near_f(float %m4, float 1.0, float f0x38D1B717)
+  %wb8 = call i1 @near_f(float %m8, float 1.0, float f0x38D1B717)
   call void @t_check(i1 %wb0)
   call void @t_check(i1 %wb1)
   call void @t_check(i1 %wb4)
@@ -578,7 +578,7 @@ entry:
   %bg0 = icmp ne i32 %gok0, 0
   call void @t_check(i1 %bg0)
   %gv0 = call float @lml_img_get_channel(ptr %dst, i32 0, i32 0, i32 0, i32 1)
-  %gv0_ok = call i1 @near_f(float %gv0, float 0.75, float 0x3E7AD7F2A0000000)
+  %gv0_ok = call i1 @near_f(float %gv0, float 0.75, float f0x33D6BF95)
   call void @t_check(i1 %gv0_ok)
   call void @lml_img_free(ptr %dst)
   call void @lml_img_free(ptr %a)
@@ -722,11 +722,11 @@ entry:
   %v01g = call float @lml_img_get_channel(ptr %dec, i32 0, i32 1, i32 1, i32 1)
   %v11b = call float @lml_img_get_channel(ptr %dec, i32 1, i32 1, i32 2, i32 1)
   %c_v00 = fcmp oeq float %v00, 0.0
-  %c_v20 = call i1 @near_f(float %v20, float 12.5, float 0x3F50624DE0000000) ; 1e-3
+  %c_v20 = call i1 @near_f(float %v20, float 12.5, float f0x3A83126F) ; 1e-3
   %c_v30 = call i1 @near_f(float %v30, float 1024.0, float 0.5)
   %c_v01r = fcmp oeq float %v01r, 0.0
-  %c_v01g = call i1 @near_f(float %v01g, float 2.0, float 0x3F50624DE0000000)
-  %c_v11b = call i1 @near_f(float %v11b, float 0.015625, float 0x3EE4F8B580000000)
+  %c_v01g = call i1 @near_f(float %v01g, float 2.0, float f0x3A83126F)
+  %c_v11b = call i1 @near_f(float %v11b, float 0.015625, float f0x3727C5AC)
   call void @t_check(i1 %c_v00)
   call void @t_check(i1 %c_v20)
   call void @t_check(i1 %c_v30)
@@ -926,16 +926,16 @@ entry:
   %e0 = call float @imgtool_erfinv(float 0.0)
   %ep5 = call float @imgtool_erfinv(float 0.5)
   %em5 = call float @imgtool_erfinv(float -0.5)
-  %ehi = call float @imgtool_erfinv(float 0x3FEFFF2E40000000) ; 0.9999f
+  %ehi = call float @imgtool_erfinv(float f0x3F7FF972) ; 0.9999f
   %e1 = call float @imgtool_erfinv(float 1.0)
   %em1 = call float @imgtool_erfinv(float -1.0)
   %neg_ep5 = fneg float %ep5
   %ok_e0 = fcmp oeq float %e0, 0.0
-  %ok_ep5 = call i1 @near_f(float %ep5, float 0x3FDE861FC0000000, float 0x3EB0C6F7A0000000) ; 0.47693628 +- 1e-6
+  %ok_ep5 = call i1 @near_f(float %ep5, float f0x3EF430FE, float f0x358637BD) ; 0.47693628 +- 1e-6
   %ok_sym = fcmp oeq float %em5, %neg_ep5
-  %ok_ehi = call i1 @near_f(float %ehi, float 0x4006022DC0000000, float 0x3F1A36E2E0000000) ; 2.7510638 +- 1e-4
+  %ok_ehi = call i1 @near_f(float %ehi, float f0x4030116E, float f0x38D1B717) ; 2.7510638 +- 1e-4
   %ok_e1_ord = fcmp ord float %e1, 0.0
-  %ok_e1_fin = fcmp olt float %e1, 0x7FF0000000000000
+  %ok_e1_fin = fcmp olt float %e1, f0x7F800000
   %ok_em1_ord = fcmp ord float %em1, 0.0
   call void @t_check(i1 %ok_e0)
   call void @t_check(i1 %ok_ep5)
@@ -946,9 +946,9 @@ entry:
   call void @t_check(i1 %ok_em1_ord)
 
   %sn0 = call float @imgtool_sample_normal(float 0.5, float 2.5, float 0.5)
-  %sn1 = call float @imgtool_sample_normal(float 0x3FEAEC4BE0000000, float 0.0, float 1.0) ; u=0.84134475 -> 1.0
-  %ok_sn0 = call i1 @near_f(float %sn0, float 2.5, float 0x3EB0C6F7A0000000)
-  %ok_sn1 = call i1 @near_f(float %sn1, float 1.0, float 0x3F1A36E2E0000000)
+  %sn1 = call float @imgtool_sample_normal(float f0x3F57625F, float 0.0, float 1.0) ; u=0.84134475 -> 1.0
+  %ok_sn0 = call i1 @near_f(float %sn0, float 2.5, float f0x358637BD)
+  %ok_sn1 = call i1 @near_f(float %sn1, float 1.0, float f0x38D1B717)
   call void @t_check(i1 %ok_sn0)
   call void @t_check(i1 %ok_sn1)
 
@@ -1121,10 +1121,10 @@ wr_tiles:
   call void @t_check(i1 %ch_ok)
   ; Verify pixel (5,5) from sp_a copied into crops image at (5 + (5-4), 5 + (5-4)) = (6, 6)
   %cr_r = call float @lml_img_get_channel(ptr %sp_cr, i32 6, i32 6, i32 0, i32 1)
-  %cr_r_ok = call i1 @near_f(float %cr_r, float 0.75, float 0x3EE4F8B580000000)
+  %cr_r_ok = call i1 @near_f(float %cr_r, float 0.75, float f0x3727C5AC)
   ; And pixel (5,5) from sp_b copied at (24 + 5 + 1, 6) = (30, 6)
   %cr_g = call float @lml_img_get_channel(ptr %sp_cr, i32 30, i32 6, i32 1, i32 1)
-  %cr_g_ok = call i1 @near_f(float %cr_g, float 0.5, float 0x3EE4F8B580000000)
+  %cr_g_ok = call i1 @near_f(float %cr_g, float 0.5, float f0x3727C5AC)
   call void @t_check(i1 %cr_r_ok)
   call void @t_check(i1 %cr_g_ok)
   call void @lml_img_free(ptr %sp_out)
@@ -1162,9 +1162,9 @@ wr_tiles:
   %ft1 = call i1 @chk_fmt_f32(float 0.0078125, ptr @s_exp_tie1)
   %ft3 = call i1 @chk_fmt_f32(float 0.0234375, ptr @s_exp_tie3)
   %ft_nz = call i1 @chk_fmt_f32(float -0.0, ptr @s_exp_nz)
-  %ft_e20 = call i1 @chk_fmt_f32(float 0x4415AF1D80000000, ptr @s_exp_e20)
-  %ft_nan = call i1 @chk_fmt_f32(float 0x7FF8000000000000, ptr @s_exp_nan)
-  %ft_ninf = call i1 @chk_fmt_f32(float 0xFFF0000000000000, ptr @s_exp_ninf)
+  %ft_e20 = call i1 @chk_fmt_f32(float f0x60AD78EC, ptr @s_exp_e20)
+  %ft_nan = call i1 @chk_fmt_f32(float f0x7FC00000, ptr @s_exp_nan)
+  %ft_ninf = call i1 @chk_fmt_f32(float f0xFF800000, ptr @s_exp_ninf)
   call void @t_check(i1 %ft1)
   call void @t_check(i1 %ft3)
   call void @t_check(i1 %ft_nz)
@@ -1331,13 +1331,13 @@ run64:
   %c63p = getelementptr [64 x float], ptr %ch_avgs, i64 0, i64 63
   %c63v = load float, ptr %c63p, align 4
   ; ch 63 value = 63 * 0.015625 + 0.25 = 1.234375
-  %c63_ok = call i1 @near_f(float %c63v, float 1.234375, float 0x3EE4F8B580000000)
+  %c63_ok = call i1 @near_f(float %c63v, float 1.234375, float f0x3727C5AC)
   call void @t_check(i1 %c63_ok)
   ; Perturb channel 63 on pixel (0,0) in im64b by +1.0 -> MAE on ch 63 = 1/8 = 0.125
   call void @lml_img_set_channel(ptr %im64b, i32 0, i32 0, i32 63, float 2.234375)
   %d64 = call float @imgtool_image_diff_metric(ptr %im64b, ptr %im64, i32 0, ptr null, ptr %mx)
   %mx64 = load float, ptr %mx, align 4
-  %mx64_ok = call i1 @near_f(float %mx64, float 0.125, float 0x3EE4F8B580000000)
+  %mx64_ok = call i1 @near_f(float %mx64, float 0.125, float f0x3727C5AC)
   call void @t_check(i1 %mx64_ok)
 
   ; Put a spike (100.0) in all 64 channels at pixel (1,1) for despike test, write 64ch EXR
@@ -1381,7 +1381,7 @@ wr64:
   br i1 %br_ds64, label %chk_ds64, label %run64_avg
 chk_ds64:
   %ds_v63 = call float @lml_img_get_channel(ptr %tmp_im, i32 1, i32 1, i32 63, i32 1)
-  %ds_v63_ok = call i1 @near_f(float %ds_v63, float 1.234375, float 0x3EE4F8B580000000)
+  %ds_v63_ok = call i1 @near_f(float %ds_v63, float 1.234375, float f0x3727C5AC)
   call void @t_check(i1 %ds_v63_ok)
   call void @lml_img_free(ptr %tmp_im)
   br label %run64_avg
@@ -1426,7 +1426,7 @@ test_skymodel:
   %rc_skynan = call i32 @imgtool_cmd_makesky(i32 6, ptr %av)
   %skynan_ok = icmp eq i32 %rc_skynan, 1
   call void @t_check(i1 %skynan_ok)
-  call void @imgtool_hosek_init(ptr %st, double 0x7FF8000000000000, double 0x7FF8000000000000, double 0x7FF8000000000000)
+  call void @imgtool_hosek_init(ptr %st, double f0x7FF8000000000000, double f0x7FF8000000000000, double f0x7FF8000000000000)
   %hr_nan = call double @imgtool_hosek_solar_radiance(ptr %st, double 0.5, double 1.0, double 550.0)
   %hr_ord = fcmp ord double %hr_nan, 0.0
   call void @t_check(i1 %hr_ord)
@@ -1490,7 +1490,7 @@ test_skymodel:
 
   ; 6. D4-M4 & D4-M3: chroma_close b==0.0 (no div-by-zero) + custom EXR chromaticities cs_id==5
   %cc_z0 = call i1 @imgtool_chroma_close(float 0.0, float 0.0)
-  %cc_z1 = call i1 @imgtool_chroma_close(float 0x3EE4F8B580000000, float 0.0) ; 1e-5 vs 0.0 -> true
+  %cc_z1 = call i1 @imgtool_chroma_close(float f0x3727C5AC, float 0.0) ; 1e-5 vs 0.0 -> true
   %cc_z2 = call i1 @imgtool_chroma_close(float 0.0625, float 0.0) ; 0.0625 vs 0.0 -> false
   %cc_z2_f = xor i1 %cc_z2, true
   call void @t_check(i1 %cc_z0)
@@ -1509,14 +1509,14 @@ test_skymodel:
   %mc5 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 5
   %mc6 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 6
   %mc7 = getelementptr %struct.ImgMeta, ptr %meta, i64 0, i32 15, i64 7
-  store float 0x3FE47AE140000000, ptr %mc0, align 4 ; 0.64
-  store float 0x3FD51EB860000000, ptr %mc1, align 4 ; 0.33
-  store float 0x3FCAE147A0000000, ptr %mc2, align 4 ; 0.21
-  store float 0x3FE6B851E0000000, ptr %mc3, align 4 ; 0.71
-  store float 0x3FC3333340000000, ptr %mc4, align 4 ; 0.15
-  store float 0x3FAEB851E0000000, ptr %mc5, align 4 ; 0.06
-  store float 0x3FD40346E0000000, ptr %mc6, align 4 ; 0.3127
-  store float 0x3FD50E5600000000, ptr %mc7, align 4 ; 0.3290
+  store float f0x3F23D70A, ptr %mc0, align 4 ; 0.64
+  store float f0x3EA8F5C3, ptr %mc1, align 4 ; 0.33
+  store float f0x3E570A3D, ptr %mc2, align 4 ; 0.21
+  store float f0x3F35C28F, ptr %mc3, align 4 ; 0.71
+  store float f0x3E19999A, ptr %mc4, align 4 ; 0.15
+  store float f0x3D75C28F, ptr %mc5, align 4 ; 0.06
+  store float f0x3EA01A37, ptr %mc6, align 4 ; 0.3127
+  store float f0x3EA872B0, ptr %mc7, align 4 ; 0.3290
   %c5_cs = call ptr @imgtool_meta_to_colorspace(ptr %meta, ptr %tmp_cs)
   %c5_is_tmp = icmp eq ptr %c5_cs, %tmp_cs
   call void @t_check(i1 %c5_is_tmp)
@@ -1526,8 +1526,8 @@ test_skymodel:
   %id0 = load float, ptr %id_m, align 4
   %id1p = getelementptr float, ptr %id_m, i64 1
   %id1 = load float, ptr %id1p, align 4
-  %id0_ok = call i1 @near_f(float %id0, float 1.0, float 0x3F1A36E2E0000000)
-  %id1_ok = call i1 @near_f(float %id1, float 0.0, float 0x3F1A36E2E0000000)
+  %id0_ok = call i1 @near_f(float %id0, float 1.0, float f0x38D1B717)
+  %id1_ok = call i1 @near_f(float %id1, float 0.0, float f0x38D1B717)
   call void @t_check(i1 %id0_ok)
   call void @t_check(i1 %id1_ok)
   %wc5 = call i32 @imgtool_write_image_exr_meta(ptr @p_tmp_c5, ptr %im3, ptr %meta)

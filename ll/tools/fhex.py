@@ -6,16 +6,21 @@ import sys
 
 
 def f32_hex(x: float) -> str:
-    b = struct.pack(">f", x)
-    f = struct.unpack(">f", b)[0]
-    d = struct.unpack(">Q", struct.pack(">d", f))[0]
-    assert (d & ((1 << 29) - 1)) == 0
-    return f"0x{d:016X}"
+    return 'f0x' + struct.pack('>f', x).hex().upper()
 
 
 def f64_hex(x: float) -> str:
-    d = struct.unpack(">Q", struct.pack(">d", x))[0]
-    return f"0x{d:016X}"
+    return 'f0x' + struct.pack('>d', x).hex().upper()
+
+
+def widen_f32(bits: int) -> str:
+    """Encode a binary32 bit pattern as binary64 without quieting signaling NaNs."""
+    if bits & 0x7F800000 == 0x7F800000:
+        sign = (bits >> 31) << 63
+        payload = (bits & 0x7FFFFF) << 29
+        return f'f0x{sign | 0x7FF0000000000000 | payload:016X}'
+    value, = struct.unpack('>f', bits.to_bytes(4, 'big'))
+    return f64_hex(value)
 
 
 if __name__ == "__main__":

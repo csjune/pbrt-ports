@@ -217,53 +217,53 @@ declare i64 @lml_mix_bits(i64)
 @s_mss_46 = private unnamed_addr constant [28 x i8] c"Pacific Ocean Surface Water\00", align 1
 
 @g_mss_presets = private unnamed_addr constant [47 x %struct.MeasuredSSPreset] [
-  %struct.MeasuredSSPreset { ptr @s_mss_0, float 0x3F689374C0000000, float 0x3F6BDA5120000000, float 0x3FA78D4FE0000000, float 0x400251EB80000000, float 0x40031EB860000000, float 0x3FFF851EC0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_1, float 0x3F8EB851E0000000, float 0x3FB3B645A0000000, float 0x3FC851EB80000000, float 0x3FC3333340000000, float 0x3FCAE147A0000000, float 0x3FD851EB80000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_2, float 0x3F926E9780000000, float 0x3FB6872B00000000, float 0x3FC99999A0000000, float 0x3FC851EB80000000, float 0x3FD0000000000000, float 0x3FD47AE140000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_3, float 0x3F2A36E2E0000000, float 0x3F66F00680000000, float 0x3F90B0F280000000, float 0x401D851EC0000000, float 0x4015E147A0000000, float 0x4009333340000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_4, float 0x3FAF3B6460000000, float 0x3FEF0A3D80000000, float 0x3FF7333340000000, float 0x3FC70A3D80000000, float 0x3FB1EB8520000000, float 0x3F9EB851E0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_5, float 0x3F613404E0000000, float 0x3F70CB2960000000, float 0x3F7D14E3C0000000, float 0x4001851EC0000000, float 0x4004F5C280000000, float 3.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_6, float 0x3F63A92A40000000, float 0x3F826E9780000000, float 0x3FBEB851E0000000, float 0x3FE5C28F60000000, float 0x3FE6666660000000, float 0x3FE19999A0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_7, float 0x3F56F00680000000, float 0x3F647AE140000000, float 0x3F8D14E3C0000000, float 0x3FE6666660000000, float 0x3FF3851EC0000000, float 0x3FFE666660000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_8, float 0x3FA0624DE0000000, float 0x3FC5C28F60000000, float 0x3FDEB851E0000000, float 0x3FE7AE1480000000, float 0x3FEC28F5C0000000, float 0x3FF028F5C0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_9, float 0x3F8A9FBE80000000, float 0x3FB1EB8520000000, float 0x3FC28F5C20000000, float 0x3FF170A3E0000000, float 0x3FF970A3E0000000, float 0x3FFCA3D700000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_10, float 0.0, float 0.0, float 0.0, float 0x4027333340000000, float 0x4034666660000000, float 0x402DCCCCC0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_11, float 0x3F5205BC00000000, float 0x3F63A92A40000000, float 0x3F8CAC0840000000, float 0x4004666660000000, float 0x4009AE1480000000, float 0x400E28F5C0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_12, float 0x3F678D4FE0000000, float 0x3F778D4FE0000000, float 0x3F878D4FE0000000, float 0x3FEC8A3300000000, float 0x3FF837B4A0000000, float 0x4004418940000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_13, float 0x3F64EF7B40000000, float 0x3F74EF6080000000, float 0x3F8A2B5A20000000, float 0x4003E2EB20000000, float 0x400955CFA0000000, float 0x401215E9E0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_14, float 0x3F591F2060000000, float 0x3F72D77320000000, float 0x3F94695100000000, float 0x4012348800000000, float 0x4017514E40000000, float 0x401C8B43A0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_15, float 0x4013318FC0000000, float 0x401A4CE700000000, float 0x4021B2D780000000, float 0x3FE72934A0000000, float 0x3FEB0EE8E0000000, float 0x3FF0652BE0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_16, float 0x400E2D0E60000000, float 0x40174A8C20000000, float 0x401F47AE20000000, float 0x3FD439AC00000000, float 0x3FD8AA10E0000000, float 0x3FDECDC880000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_17, float 0x3F578D4FE0000000, float 0x3F7D70A3E0000000, float 0x3FA26655A0000000, float 0x3FD3919260000000, float 0x3FD5E8BC20000000, float 0x3FE3BB83C0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_18, float 0x3F5F673900000000, float 0x3F83A068C0000000, float 0x3FB0AEC8E0000000, float 0x3FE2F38C60000000, float 0x3FE7A31A40000000, float 0x3FF78240C0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_19, float 0x3F878D4FE0000000, float 0x3FA2D77320000000, float 0x3FC404EA40000000, float 0x3FE4C6A7E0000000, float 0x3FEADA6620000000, float 0x3FF1B0F280000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_20, float 0x3F849BE900000000, float 0x3FA6147AE0000000, float 0x3FC2666660000000, float 0x3FF7560420000000, float 0x400107FCC0000000, float 0x40079F2120000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_21, float 0x3FB9A2C660000000, float 0x3FC51FB400000000, float 0x3FCF972480000000, float 0x3F17583EE0000000, float 0x3F15F25AA0000000, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_22, float 0x3FB775C8E0000000, float 0x3FC21F4B20000000, float 0x3FCA887A80000000, float 0x3F102C6A60000000, float 0x3F0650D7E0000000, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_23, float 0x3F5EE67520000000, float 0x3F5DFEEE80000000, float 0x3F60678C00000000, float 0x3ED94B4EC0000000, float 0x3EDAE6DF60000000, float 0x3EDB797040000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_24, float 0x3F99639920000000, float 0x3F93C07EE0000000, float 0x3F822EA100000000, float 0x3F64218AA0000000, float 0x3F68A222E0000000, float 0x3F6E939EA0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_25, float 0x3F8614DF80000000, float 0x3F88476F20000000, float 0x3F9892AB60000000, float 0x3EF2DB01A0000000, float 0x3EECDA4520000000, float 0x3EE936CC80000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_26, float 0x3F88B93460000000, float 0x3F909289E0000000, float 0x3F9451B940000000, float 0x3EF259E380000000, float 0x3EF3FECBC0000000, float 0x3EEB02E5C0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_27, float 0x3FBDC725C0000000, float 0x3FD01F4B20000000, float 0x3FD2D67780000000, float 0x3EF627C5E0000000, float 0.0, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_28, float 0x3F87891E20000000, float 0x3F998244E0000000, float 0x3FAD962060000000, float 0x3EF98A03A0000000, float 0x3EF93FA840000000, float 0x3EE6278120000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_29, float 0x3F793F6C20000000, float 0x3F8CA3A4C0000000, float 0x3FA1E94AC0000000, float 0x3F0AB2A2A0000000, float 0x3F068CB460000000, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_30, float 0x3F6B7A4460000000, float 0x3F8E7FB260000000, float 0x3F9AED99C0000000, float 0x3F63B08140000000, float 0x3F69B36520000000, float 0x3F7058DDE0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_31, float 0x3F8A893320000000, float 0x3F984F8F80000000, float 0x3FAAB7DC80000000, float 0x3F21D76DE0000000, float 0x3F24C1AE00000000, float 0x3F2DC0DB20000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_32, float 0x3FA4311620000000, float 0x3FB81EFFA0000000, float 0x3FBFCF80E0000000, float 0x3F1B44AA00000000, float 0x3F1E877FA0000000, float 0x3F147BD1C0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_33, float 0x3FBAA25D80000000, float 0x3FCEAA8EC0000000, float 0x3FD2C49BA0000000, float 0x3F0C379920000000, float 0.0, float 0.0 },
-  %struct.MeasuredSSPreset { ptr @s_mss_34, float 0x3FB5FB6140000000, float 0x3FC77121A0000000, float 0x3FD02AED20000000, float 0x3F86883780000000, float 0x3F8660E520000000, float 0x3F869A0AE0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_35, float 0x3F8C432CA0000000, float 0x3F93486F00000000, float 0x3FAD126640000000, float 0x3FCD379FA0000000, float 0x3FCEB7AA20000000, float 0x3FD4F56EA0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_36, float 0x3F8CE42180000000, float 0x3FA76512A0000000, float 0x3FAF995EE0000000, float 0x3F4783AA40000000, float 0x3F4B350FA0000000, float 0x3F4D8B2B40000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_37, float 0x3F8DACEEE0000000, float 0x3FADACEEE0000000, float 0x3FB36922E0000000, float 0x3F248A50A0000000, float 0x3F24E6ECE0000000, float 0x3EEFD5B360000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_38, float 0x3FB5A9B8C0000000, float 0x3FC414A4E0000000, float 0x3FCA113400000000, float 0x3F98605680000000, float 0x3F9D7ECBC0000000, float 0x3FA1908E60000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_39, float 0x40036E2EC0000000, float 0x40124D8440000000, float 0x401CD9CE00000000, float 0x3FA4983D80000000, float 0x3FA72CD7C0000000, float 0x3FAA274A00000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_40, float 0x3F57BD8BE0000000, float 0x3F6C304CC0000000, float 0x3F801A7A00000000, float 0x3F24783220000000, float 0x3F26E9FC60000000, float 0x3F27184A80000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_41, float 0x3F53165D40000000, float 0x3F6361DCA0000000, float 0x3F6A2C66A0000000, float 0x3F1FBA2FA0000000, float 0x3F21229220000000, float 0x3F206BB300000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_42, float 0x4041EC0840000000, float 0x4048C60420000000, float 0x404E8AC080000000, float 0x3FFD7F62C0000000, float 0x4004AE48E0000000, float 0x40015460A0000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_43, float 0x3FD22F8380000000, float 0x3FD4D844E0000000, float 0x3FD5DACEE0000000, float 0x3F9BFD2EA0000000, float 0x3FA09D6AE0000000, float 0x3FA05F8D20000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_44, float 0x3F89E1F3A0000000, float 0x3F9FCBD560000000, float 0x3FA9A9DA60000000, float 0x3F2D313E40000000, float 0x3F30B85F00000000, float 0x3F31C2A020000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_45, float 0x4031808320000000, float 0x403B010620000000, float 0x4041B76C80000000, float 0x4006621960000000, float 0x400C5C91E0000000, float 0x4011589380000000 },
-  %struct.MeasuredSSPreset { ptr @s_mss_46, float 0x3FA04DFCE0000000, float 0x3FA009B300000000, float 0x3F9EDEDAE0000000, float 0x3F271F0080000000, float 0x3F3508A5C0000000, float 0x3F29B65F80000000 }
+  %struct.MeasuredSSPreset { ptr @s_mss_0, float f0x3B449BA6, float f0x3B5ED289, float f0x3D3C6A7F, float f0x40128F5C, float f0x4018F5C3, float f0x3FFC28F6 },
+  %struct.MeasuredSSPreset { ptr @s_mss_1, float f0x3C75C28F, float f0x3D9DB22D, float f0x3E428F5C, float f0x3E19999A, float f0x3E570A3D, float f0x3EC28F5C },
+  %struct.MeasuredSSPreset { ptr @s_mss_2, float f0x3C9374BC, float f0x3DB43958, float f0x3E4CCCCD, float f0x3E428F5C, float f0x3E800000, float f0x3EA3D70A },
+  %struct.MeasuredSSPreset { ptr @s_mss_3, float f0x3951B717, float f0x3B378034, float f0x3C858794, float f0x40EC28F6, float f0x40AF0A3D, float f0x4049999A },
+  %struct.MeasuredSSPreset { ptr @s_mss_4, float f0x3D79DB23, float f0x3F7851EC, float f0x3FB9999A, float f0x3E3851EC, float f0x3D8F5C29, float f0x3CF5C28F },
+  %struct.MeasuredSSPreset { ptr @s_mss_5, float f0x3B09A027, float f0x3B86594B, float f0x3BE8A71E, float f0x400C28F6, float f0x4027AE14, float 3.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_6, float f0x3B1D4952, float f0x3C1374BC, float f0x3DF5C28F, float f0x3F2E147B, float f0x3F333333, float f0x3F0CCCCD },
+  %struct.MeasuredSSPreset { ptr @s_mss_7, float f0x3AB78034, float f0x3B23D70A, float f0x3C68A71E, float f0x3F333333, float f0x3F9C28F6, float f0x3FF33333 },
+  %struct.MeasuredSSPreset { ptr @s_mss_8, float f0x3D03126F, float f0x3E2E147B, float f0x3EF5C28F, float f0x3F3D70A4, float f0x3F6147AE, float f0x3F8147AE },
+  %struct.MeasuredSSPreset { ptr @s_mss_9, float f0x3C54FDF4, float f0x3D8F5C29, float f0x3E147AE1, float f0x3F8B851F, float f0x3FCB851F, float f0x3FE51EB8 },
+  %struct.MeasuredSSPreset { ptr @s_mss_10, float 0.0, float 0.0, float 0.0, float f0x4139999A, float f0x41A33333, float f0x416E6666 },
+  %struct.MeasuredSSPreset { ptr @s_mss_11, float f0x3A902DE0, float f0x3B1D4952, float f0x3C656042, float f0x40233333, float f0x404D70A4, float f0x407147AE },
+  %struct.MeasuredSSPreset { ptr @s_mss_12, float f0x3B3C6A7F, float f0x3BBC6A7F, float f0x3C3C6A7F, float f0x3F645198, float f0x3FC1BDA5, float f0x40220C4A },
+  %struct.MeasuredSSPreset { ptr @s_mss_13, float f0x3B277BDA, float f0x3BA77B04, float f0x3C515AD1, float f0x401F1759, float f0x404AAE7D, float f0x4090AF4F },
+  %struct.MeasuredSSPreset { ptr @s_mss_14, float f0x3AC8F903, float f0x3B96BB99, float f0x3CA34A88, float f0x4091A440, float f0x40BA8A72, float f0x40E45A1D },
+  %struct.MeasuredSSPreset { ptr @s_mss_15, float f0x40998C7E, float f0x40D26738, float f0x410D96BC, float f0x3F3949A5, float f0x3F587747, float f0x3F83295F },
+  %struct.MeasuredSSPreset { ptr @s_mss_16, float f0x40716873, float f0x40BA5461, float f0x40FA3D71, float f0x3EA1CD60, float f0x3EC55087, float f0x3EF66E44 },
+  %struct.MeasuredSSPreset { ptr @s_mss_17, float f0x3ABC6A7F, float f0x3BEB851F, float f0x3D1332AD, float f0x3E9C8C93, float f0x3EAF45E1, float f0x3F1DDC1E },
+  %struct.MeasuredSSPreset { ptr @s_mss_18, float f0x3AFB39C8, float f0x3C1D0346, float f0x3D857647, float f0x3F179C63, float f0x3F3D18D2, float f0x3FBC1206 },
+  %struct.MeasuredSSPreset { ptr @s_mss_19, float f0x3C3C6A7F, float f0x3D16BB99, float f0x3E202752, float f0x3F26353F, float f0x3F56D331, float f0x3F8D8794 },
+  %struct.MeasuredSSPreset { ptr @s_mss_20, float f0x3C24DF48, float f0x3D30A3D7, float f0x3E133333, float f0x3FBAB021, float f0x40083FE6, float f0x403CF909 },
+  %struct.MeasuredSSPreset { ptr @s_mss_21, float f0x3DCD1633, float f0x3E28FDA0, float f0x3E7CB924, float f0x38BAC1F7, float f0x38AF92D5, float 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_22, float f0x3DBBAE47, float f0x3E10FA59, float f0x3E5443D4, float f0x38816353, float f0x383286BF, float 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_23, float f0x3AF733A9, float f0x3AEFF774, float f0x3B033C60, float f0x36CA5A76, float f0x36D736FB, float f0x36DBCB82 },
+  %struct.MeasuredSSPreset { ptr @s_mss_24, float f0x3CCB1CC9, float f0x3C9E03F7, float f0x3C117508, float f0x3B210C55, float f0x3B451117, float f0x3B749CF5 },
+  %struct.MeasuredSSPreset { ptr @s_mss_25, float f0x3C30A6FC, float f0x3C423B79, float f0x3CC4955B, float f0x3796D80D, float f0x3766D229, float f0x3749B664 },
+  %struct.MeasuredSSPreset { ptr @s_mss_26, float f0x3C45C9A3, float f0x3C84944F, float f0x3CA28DCA, float f0x3792CF1C, float f0x379FF65E, float f0x3758172E },
+  %struct.MeasuredSSPreset { ptr @s_mss_27, float f0x3DEE392E, float f0x3E80FA59, float f0x3E96B3BC, float f0x37B13E2F, float 0.0, float 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_28, float f0x3C3C48F1, float f0x3CCC1227, float f0x3D6CB103, float f0x37CC501D, float f0x37C9FD42, float f0x37313C09 },
+  %struct.MeasuredSSPreset { ptr @s_mss_29, float f0x3BC9FB61, float f0x3C651D26, float f0x3D0F4A56, float f0x38559515, float f0x383465A3, float 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_30, float f0x3B5BD223, float f0x3C73FD93, float f0x3CD76CCE, float f0x3B1D840A, float f0x3B4D9B29, float f0x3B82C6EF },
+  %struct.MeasuredSSPreset { ptr @s_mss_31, float f0x3C544999, float f0x3CC27C7C, float f0x3D55BEE4, float f0x390EBB6F, float f0x39260D70, float f0x396E06D9 },
+  %struct.MeasuredSSPreset { ptr @s_mss_32, float f0x3D2188B1, float f0x3DC0F7FD, float f0x3DFE7C07, float f0x38DA2550, float f0x38F43BFD, float f0x38A3DE8E },
+  %struct.MeasuredSSPreset { ptr @s_mss_33, float f0x3DD512EC, float f0x3E755476, float f0x3E9624DD, float f0x3861BCC9, float 0.0, float 0.0 },
+  %struct.MeasuredSSPreset { ptr @s_mss_34, float f0x3DAFDB0A, float f0x3E3B890D, float f0x3E815769, float f0x3C3441BC, float f0x3C330729, float f0x3C34D057 },
+  %struct.MeasuredSSPreset { ptr @s_mss_35, float f0x3C621965, float f0x3C9A4378, float f0x3D689332, float f0x3E69BCFD, float f0x3E75BD51, float f0x3EA7AB75 },
+  %struct.MeasuredSSPreset { ptr @s_mss_36, float f0x3C67210C, float f0x3D3B2895, float f0x3D7CCAF7, float f0x3A3C1D52, float f0x3A59A87D, float f0x3A6C595A },
+  %struct.MeasuredSSPreset { ptr @s_mss_37, float f0x3C6D6777, float f0x3D6D6777, float f0x3D9B4917, float f0x39245285, float f0x39273767, float f0x377EAD9B },
+  %struct.MeasuredSSPreset { ptr @s_mss_38, float f0x3DAD4DC6, float f0x3E20A527, float f0x3E5089A0, float f0x3CC302B4, float f0x3CEBF65E, float f0x3D0C8473 },
+  %struct.MeasuredSSPreset { ptr @s_mss_39, float f0x401B7176, float f0x40926C22, float f0x40E6CE70, float f0x3D24C1EC, float f0x3D3966BE, float f0x3D513A50 },
+  %struct.MeasuredSSPreset { ptr @s_mss_40, float f0x3ABDEC5F, float f0x3B618266, float f0x3C00D3D0, float f0x3923C191, float f0x39374FE3, float f0x3938C254 },
+  %struct.MeasuredSSPreset { ptr @s_mss_41, float f0x3A98B2EA, float f0x3B1B0EE5, float f0x3B516335, float f0x38FDD17D, float f0x39091491, float f0x39035D98 },
+  %struct.MeasuredSSPreset { ptr @s_mss_42, float f0x420F6042, float f0x42463021, float f0x42745604, float f0x3FEBFB16, float f0x40257247, float f0x400AA305 },
+  %struct.MeasuredSSPreset { ptr @s_mss_43, float f0x3E917C1C, float f0x3EA6C227, float f0x3EAED677, float f0x3CDFE975, float f0x3D04EB57, float f0x3D02FC69 },
+  %struct.MeasuredSSPreset { ptr @s_mss_44, float f0x3C4F0F9D, float f0x3CFE5EAB, float f0x3D4D4ED3, float f0x396989F2, float f0x3985C2F8, float f0x398E1501 },
+  %struct.MeasuredSSPreset { ptr @s_mss_45, float f0x418C0419, float f0x41D80831, float f0x420DBB64, float f0x403310CB, float f0x4062E48F, float f0x408AC49C },
+  %struct.MeasuredSSPreset { ptr @s_mss_46, float f0x3D026FE7, float f0x3D004D98, float f0x3CF6F6D7, float f0x3938F804, float f0x39A8452E, float f0x394DB2FC }
 ], align 8
 
 define dso_local i32 @pbrt_measured_sss_preset(ptr %name, ptr %out_sa, ptr %out_ss) nounwind {
@@ -313,11 +313,11 @@ ret0:
 
 define dso_local float @pbrt_burley_s(float %A) nounwind memory(none) {
 entry:
-  %d0 = fsub float %A, 0x3FE99999A0000000 ; A - 0.8
+  %d0 = fsub float %A, f0x3F4CCCCD ; A - 0.8
   %ad = call float @llvm.fabs.f32(float %d0)
   %ad2 = fmul float %ad, %ad
   %ad3 = fmul float %ad2, %ad
-  %b0 = fsub float 0x3FFD9999A0000000, %A ; 1.85 - A
+  %b0 = fsub float f0x3FECCCCD, %A ; 1.85 - A
   %s = call float @llvm.fmuladd.f32(float 7.0, float %ad3, float %b0)
   ret float %s
 }
@@ -343,7 +343,7 @@ entry:
 define internal float @bss_safe_eta(float %eta) nounwind memory(none) alwaysinline {
 entry:
   %gt0 = fcmp ogt float %eta, 0.0
-  %fin = fcmp olt float %eta, 0x7FF0000000000000
+  %fin = fcmp olt float %eta, f0x7F800000
   %ok = and i1 %gt0, %fin
   %r = select i1 %ok, float %eta, float 1.5
   ret float %r
@@ -351,7 +351,7 @@ entry:
 
 define internal float @bss_safe_alpha(float %a) nounwind memory(none) alwaysinline {
 entry:
-  %gt0 = fcmp oge float %a, 0x3F50624DE0000000 ; 1e-3
+  %gt0 = fcmp oge float %a, f0x3A83126F ; 1e-3
   %le1 = fcmp ole float %a, 1.0
   %ok = and i1 %gt0, %le1
   %r = select i1 %ok, float %a, float 0.125
@@ -397,9 +397,9 @@ ret0:
 define dso_local float @pbrt_burley_eval_sr(float %A, float %d, float %r) nounwind memory(none) {
 entry:
   %a_ok = fcmp oge float %A, 0.0
-  %a_fin = fcmp olt float %A, 0x7FF0000000000000
-  %r_fin = fcmp olt float %r, 0x7FF0000000000000
-  %d_fin = fcmp olt float %d, 0x7FF0000000000000
+  %a_fin = fcmp olt float %A, f0x7F800000
+  %r_fin = fcmp olt float %r, f0x7F800000
+  %d_fin = fcmp olt float %d, f0x7F800000
   %ok0 = and i1 %a_ok, %a_fin
   %ok1 = and i1 %r_fin, %d_fin
   %ok = and i1 %ok0, %ok1
@@ -407,10 +407,10 @@ entry:
 ret0:
   ret float 0.0
 eval:
-  %r_gt = fcmp ogt float %r, 0x3EB0C6F7A0000000
-  %r_cl = select i1 %r_gt, float %r, float 0x3EB0C6F7A0000000
-  %d_gt = fcmp ogt float %d, 0x3EB0C6F7A0000000
-  %d_cl = select i1 %d_gt, float %d, float 0x3EB0C6F7A0000000
+  %r_gt = fcmp ogt float %r, f0x358637BD
+  %r_cl = select i1 %r_gt, float %r, float f0x358637BD
+  %d_gt = fcmp ogt float %d, f0x358637BD
+  %d_cl = select i1 %d_gt, float %d, float f0x358637BD
   %nr = fneg float %r_cl
   %d3 = fmul float 3.0, %d_cl
   %arg2 = fdiv float %nr, %d3
@@ -418,7 +418,7 @@ eval:
   %e32 = fmul float %e3, %e3
   %es = call float @llvm.fmuladd.f32(float %e32, float %e3, float %e3) ; exp(-r/d) + exp(-r/(3*d))
   %num = fmul float %A, %es
-  %p8 = fmul float 0x403921FB60000000, %d_cl ; 8*pi*d
+  %p8 = fmul float f0x41C90FDB, %d_cl ; 8*pi*d
   %den = fmul float %p8, %r_cl
   %den_ok = fcmp ogt float %den, 0.0
   %res0 = fdiv float %num, %den
@@ -430,25 +430,25 @@ eval:
 define dso_local float @pbrt_burley_sample_sr(float %d, float %u_in) nounwind memory(none) {
 entry:
   %d_ok0 = fcmp ogt float %d, 0.0
-  %d_ok1 = fcmp olt float %d, 0x7FF0000000000000
+  %d_ok1 = fcmp olt float %d, f0x7F800000
   %d_ok = and i1 %d_ok0, %d_ok1
   br i1 %d_ok, label %go, label %ret0
 ret0:
   ret float 0.0
 go:
-  %u = call float @bss_clamp_nan(float %u_in, float 0x3EB0C6F7A0000000, float 0x3FEFFFFFE0000000)
+  %u = call float @bss_clamp_nan(float %u_in, float f0x358637BD, float f0x3F7FFFFF)
   %omu = fsub float 1.0, %u
   %l = call float @lml_logf(float %omu)
   ; Asymptotic max(-2*log(1-u), -3*log(1-u) - 3*log(4/3)) converges in ~2 Newton steps across [0, 1)
   %r_lo = fmul float -2.0, %l
-  %r_hi = call float @llvm.fmuladd.f32(float -3.0, float %l, float 0xBFEB9E1320000000)
+  %r_hi = call float @llvm.fmuladd.f32(float -3.0, float %l, float f0xBF5CF099)
   %r0 = call float @llvm.maxnum.f32(float %r_lo, float %r_hi)
   br label %newton
 newton:
   %i = phi i32 [ 0, %go ], [ %i1, %newton ]
   %x = phi float [ %r0, %go ], [ %x_next, %newton ]
   %nx = fneg float %x
-  %nx3 = fmul float %nx, 0x3FD5555560000000 ; -x/3
+  %nx3 = fmul float %nx, f0x3EAAAAAB ; -x/3
   %e3 = call float @lml_expf(float %nx3)
   %e32 = fmul float %e3, %e3
   %e1 = fmul float %e32, %e3 ; exp(-x) = exp(-x/3)^3
@@ -459,14 +459,14 @@ newton:
   ; f'(x) = 0.25*(e1 + e3)
   %es = fadd float %e1, %e3
   %dfx = fmul float 0.25, %es
-  %df_gt = fcmp ogt float %dfx, 0x3EB0C6F7A0000000
-  %df_ok = select i1 %df_gt, float %dfx, float 0x3EB0C6F7A0000000
+  %df_gt = fcmp ogt float %dfx, f0x358637BD
+  %df_ok = select i1 %df_gt, float %dfx, float f0x358637BD
   %step = fdiv float %fx, %df_ok
   %x1 = fsub float %x, %step
   %x1_gt = fcmp ogt float %x1, 0.0
   %x_next = select i1 %x1_gt, float %x1, float 0.0
   %astep = call float @llvm.fabs.f32(float %step)
-  %tol = fmul float 0x3EE4F8B580000000, %x_next ; 1e-5 * x_next
+  %tol = fmul float f0x3727C5AC, %x_next ; 1e-5 * x_next
   %conv = fcmp ole float %astep, %tol
   %i1 = add i32 %i, 1
   %lt_lim = icmp slt i32 %i1, 5
@@ -489,14 +489,14 @@ entry:
   %lt1 = fcmp olt float %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call float @llvm.fma.f32(float 0xBFFBD59B40000000, float %eta, float 0x3FDD6B11C0000000)
-  %lo2 = call float @llvm.fma.f32(float 0x400B0370C0000000, float %e2, float %lo1)
+  %lo1 = call float @llvm.fma.f32(float f0xBFDEACDA, float %eta, float f0x3EEB588E)
+  %lo2 = call float @llvm.fma.f32(float f0x40581B86, float %e2, float %lo1)
   ; The unsuffixed 3.904945 promotes the sum, not the eta^4, eta^5 products.
   %pre = fpext float %lo2 to double
   %cube = fpext float %e3 to double
-  %third = call double @llvm.fma.f64(double 0xC00F3D53CDDD6E05, double %cube, double %pre)
-  %a = fmul float 0x4003F13160000000, %e4
-  %b = fmul float 0x3FE5E6AFC0000000, %e5
+  %third = call double @llvm.fma.f64(double f0xC00F3D53CDDD6E05, double %cube, double %pre)
+  %a = fmul float f0x401F898B, %e4
+  %b = fmul float f0x3F2F357E, %e5
   %aw = fpext float %a to double
   %bw = fpext float %b to double
   %fourth = fadd double %third, %aw
@@ -504,11 +504,11 @@ lo:
   %result = fptrunc double %fifth to float
   ret float %result
 hi:
-  %hi1 = call float @llvm.fma.f32(float 0x40263A29C0000000, float %eta, float 0xC01277AA20000000)
-  %hi2 = call float @llvm.fma.f32(float 0xC024EDE000000000, float %e2, float %hi1)
-  %hi3 = call float @llvm.fma.f32(float 0x4014754CA0000000, float %e3, float %hi2)
-  %hi4 = call float @llvm.fma.f32(float 0xBFF45A07C0000000, float %e4, float %hi3)
-  %hi5 = call float @llvm.fma.f32(float 0x3FC0509C00000000, float %e5, float %hi4)
+  %hi1 = call float @llvm.fma.f32(float f0x4131D14E, float %eta, float f0xC093BD51)
+  %hi2 = call float @llvm.fma.f32(float f0xC1276F00, float %e2, float %hi1)
+  %hi3 = call float @llvm.fma.f32(float f0x40A3AA65, float %e3, float %hi2)
+  %hi4 = call float @llvm.fma.f32(float f0xBFA2D03E, float %e4, float %hi3)
+  %hi5 = call float @llvm.fma.f32(float f0x3E0284E0, float %e5, float %hi4)
   ret float %hi5
 }
 
@@ -521,24 +521,24 @@ entry:
   %lt1 = fcmp olt float %eta, 1.0
   br i1 %lt1, label %lo, label %hi
 lo:
-  %lo1 = call float @llvm.fma.f32(float 0xBFEBF3B640000000, float %eta, float 0x3FD1AC4720000000)
-  %lo2 = call float @llvm.fma.f32(float 0x3FF1EEAC80000000, float %e2, float %lo1)
-  %lo3 = call float @llvm.fma.f32(float 0xBFE4D49520000000, float %e3, float %lo2)
-  %lo4 = call float @llvm.fma.f32(float 0x3FB42E33E0000000, float %e4, float %lo3)
-  %lo5 = call float @llvm.fma.f32(float 0x3FA8E21960000000, float %e5, float %lo4)
+  %lo1 = call float @llvm.fma.f32(float f0xBF5F9DB2, float %eta, float f0x3E8D6239)
+  %lo2 = call float @llvm.fma.f32(float f0x3F8F7564, float %e2, float %lo1)
+  %lo3 = call float @llvm.fma.f32(float f0xBF26A4A9, float %e3, float %lo2)
+  %lo4 = call float @llvm.fma.f32(float f0x3DA1719F, float %e4, float %lo3)
+  %lo5 = call float @llvm.fma.f32(float f0x3D4710CB, float %e5, float %lo4)
   ret float %lo5
 hi:
   %r = fdiv float 1.0, %eta
   %r2 = fmul float %r, %r
   %r3 = fmul float %r2, %r
-  %hi1 = call float @llvm.fma.f32(float 0x4046A78380000000, float %r3, float 0xC0811843A0000000)
-  %hi2 = call float @llvm.fma.f32(float 0xC06B573340000000, float %r2, float %hi1)
-  %hi3 = call float @llvm.fma.f32(float 0x407CAD7CE0000000, float %r, float %hi2)
-  %hi4 = call float @llvm.fma.f32(float 0x407948E980000000, float %eta, float %hi3)
-  %hi5 = call float @llvm.fma.f32(float 0xC067B09BA0000000, float %e2, float %hi4)
-  %hi6 = call float @llvm.fma.f32(float 0x404B7762C0000000, float %e3, float %hi5)
-  %hi7 = call float @llvm.fma.f32(float 0xC022031660000000, float %e4, float %hi6)
-  %hi8 = call float @llvm.fma.f32(float 0x3FE47620E0000000, float %e5, float %hi7)
+  %hi1 = call float @llvm.fma.f32(float f0x42353C1C, float %r3, float f0xC408C21D)
+  %hi2 = call float @llvm.fma.f32(float f0xC35AB99A, float %r2, float %hi1)
+  %hi3 = call float @llvm.fma.f32(float f0x43E56BE7, float %r, float %hi2)
+  %hi4 = call float @llvm.fma.f32(float f0x43CA474C, float %eta, float %hi3)
+  %hi5 = call float @llvm.fma.f32(float f0xC33D84DD, float %e2, float %hi4)
+  %hi6 = call float @llvm.fma.f32(float f0x425BBB16, float %e3, float %hi5)
+  %hi7 = call float @llvm.fma.f32(float f0xC11018B3, float %e4, float %hi6)
+  %hi8 = call float @llvm.fma.f32(float f0x3F23B107, float %e5, float %hi7)
   ret float %hi8
 }
 
@@ -802,13 +802,13 @@ inv_nb:
   %fx0 = fsub float %f0, %u
   %fx1 = fsub float %f1, %u
   %afx0 = call float @llvm.fabs.f32(float %fx0)
-  %c_e0 = fcmp olt float %afx0, 0x3EB0C6F7A0000000 ; 1e-6
+  %c_e0 = fcmp olt float %afx0, f0x358637BD ; 1e-6
   br i1 %c_e0, label %ret_x0, label %chk_e1
 ret_x0:
   ret float %x0
 chk_e1:
   %afx1 = call float @llvm.fabs.f32(float %fx1)
-  %c_e1 = fcmp olt float %afx1, 0x3EB0C6F7A0000000 ; 1e-6
+  %c_e1 = fcmp olt float %afx1, f0x358637BD ; 1e-6
   br i1 %c_e1, label %ret_x1, label %nb_init
 ret_x1:
   ret float %x1
@@ -869,8 +869,8 @@ nb_loop:
 
   %bw = fsub float %b_n, %a_n
   %aval = call float @llvm.fabs.f32(float %val)
-  %conv_x = fcmp olt float %bw, 0x3EB0C6F7A0000000 ; 1e-6
-  %conv_f = fcmp olt float %aval, 0x3EB0C6F7A0000000 ; 1e-6
+  %conv_x = fcmp olt float %bw, f0x358637BD ; 1e-6
+  %conv_f = fcmp olt float %aval, f0x358637BD ; 1e-6
   %iter1 = add nsw i32 %iter, 1
   %hit_lim = icmp sge i32 %iter1, 64
   %done0 = or i1 %conv_x, %conv_f
@@ -1066,7 +1066,7 @@ s2d_nb:
   %m2d0_md1 = fsub float %d0_2, %d1
   %d0_p_d1 = fadd float %d0, %d1
   %c2 = fmul float 0.5, %d0
-  %c3 = call float @llvm.fmuladd.f32(float 0x3FD5555560000000, float %m2d0_md1, float %df) ; (1/3)*(-2*d0-d1) + (f1-f0)
+  %c3 = call float @llvm.fmuladd.f32(float f0x3EAAAAAB, float %m2d0_md1, float %df) ; (1/3)*(-2*d0-d1) + (f1-f0)
   %c4_a = fmul float 0.25, %d0_p_d1
   %c4 = call float @llvm.fmuladd.f32(float -0.5, float %df, float %c4_a) ; 0.25*(d0+d1) + 0.5*(f0-f1)
   %p2 = call float @llvm.fmuladd.f32(float 3.0, float %df, float %m2d0_md1) ; -2*d0 - d1 + 3*(f1-f0)
@@ -1078,12 +1078,12 @@ s2d_nb:
   %F1 = fadd float %F1_b, %c4
   %fx1 = fsub float %F1, %u_seg
 
-  %e0_ok = fcmp oge float %fx0, 0xBEB0C6F7A0000000 ; fx0 >= -1e-6 (u_seg <= 1e-6)
+  %e0_ok = fcmp oge float %fx0, f0xB58637BD ; fx0 >= -1e-6 (u_seg <= 1e-6)
   br i1 %e0_ok, label %ret_t0, label %chk_t1
 ret_t0:
   br label %emit
 chk_t1:
-  %e1_ok = fcmp ole float %fx1, 0x3EB0C6F7A0000000 ; fx1 <= 1e-6
+  %e1_ok = fcmp ole float %fx1, f0x358637BD ; fx1 <= 1e-6
   br i1 %e1_ok, label %ret_t1, label %s2d_nb_init
 ret_t1:
   br label %emit
@@ -1122,8 +1122,8 @@ s2d_nb_loop:
 
   %bw = fsub float %b_n, %a_n
   %aval = call float @llvm.fabs.f32(float %val)
-  %conv_x = fcmp olt float %bw, 0x3EB0C6F7A0000000 ; 1e-6
-  %conv_f = fcmp olt float %aval, 0x3EB0C6F7A0000000 ; 1e-6
+  %conv_x = fcmp olt float %bw, f0x358637BD ; 1e-6
+  %conv_f = fcmp olt float %aval, f0x358637BD ; 1e-6
   %iter1 = add nsw i32 %iter, 1
   %hit_lim = icmp sge i32 %iter1, 64
   %done0 = or i1 %conv_x, %conv_f
@@ -1195,7 +1195,7 @@ go:
   %ze = fdiv float %ze_n1, %ze_d
   %ze2 = fmul float 2.0, %ze
   %r2 = fmul float %r, %r
-  %inv_4pi_dg = fdiv float 0x3FB45F3060000000, %dg
+  %inv_4pi_dg = fdiv float f0x3DA2F983, %dg
   %neg_sig_tr = fneg float %sig_tr
   %neg_2spt = fmul float -2.0, %sp_t
   br label %loop
@@ -1240,7 +1240,7 @@ loop:
   %ev_n = fmul float %ev_n0, %ev
   %ev_term = fdiv float %ev_n, %dv3
   %edn_diff = fsub float %er_term, %ev_term
-  %EDn = fmul float 0x3FB45F3060000000, %edn_diff
+  %EDn = fmul float f0x3DA2F983, %edn_diff
 
   %E0 = fmul float %phiD, %cPhi
   %E_mul = fmul float %EDn, %cE
@@ -1398,12 +1398,12 @@ init_hdr:
   %pr0 = getelementptr inbounds float, ptr %rad_arr, i64 0
   %pr1 = getelementptr inbounds float, ptr %rad_arr, i64 1
   store float 0.0, ptr %pr0, align 4
-  store float 0x3F647AE140000000, ptr %pr1, align 4 ; 2.5e-3f
+  store float f0x3B23D70A, ptr %pr1, align 4 ; 2.5e-3f
   br label %rad_loop
 rad_loop:
   %rj = phi i32 [ 2, %init_hdr ], [ %rj1, %rad_loop ]
-  %rprev = phi float [ 0x3F647AE140000000, %init_hdr ], [ %rcur, %rad_loop ]
-  %rcur = fmul float %rprev, 0x3FF3333340000000 ; 1.2f
+  %rprev = phi float [ f0x3B23D70A, %init_hdr ], [ %rcur, %rad_loop ]
+  %rcur = fmul float %rprev, f0x3F99999A ; 1.2f
   %rj64 = sext i32 %rj to i64
   %prj = getelementptr inbounds float, ptr %rad_arr, i64 %rj64
   store float %rcur, ptr %prj, align 4
@@ -1474,7 +1474,7 @@ inner_rad:
   %ss_v = call float @bss_beam_diffusion_ss_fast(float %rhof_i, float %sa_i, float %g_in, float %eta_in, float %rf_j, ptr %exp_samps)
   %ms_v = call float @bss_beam_diffusion_ms_fast(float %rhof_i, float %sa_i, float %g_in, float %f1, float %f2, float %cPhi, float %cE, float %rf_j, ptr %exp_samps)
   %sum_sm = fadd float %ss_v, %ms_v
-  %tpir = fmul float 0x401921FB60000000, %rf_j ; 2 * Pi * r
+  %tpir = fmul float f0x40C90FDB, %rf_j ; 2 * Pi * r
   %pv_d = fmul float %tpir, %sum_sm
   %pprof_j = getelementptr inbounds float, ptr %prof_row, i64 %oj64
   store float %pv_d, ptr %pprof_j, align 4
@@ -1500,7 +1500,7 @@ define dso_local ptr @pbrt_bssrdf_table_get_or_create(float %g_raw, float %eta_r
 entry:
   %g_not_nan = fcmp oeq float %g_raw, %g_raw
   %g0 = select i1 %g_not_nan, float %g_raw, float 0.0
-  %g = call float @bss_clamp_nan(float %g0, float 0xBFEFAE1480000000, float 0x3FEFAE1480000000) ; [-0.99, 0.99]
+  %g = call float @bss_clamp_nan(float %g0, float f0xBF7D70A4, float f0x3F7D70A4) ; [-0.99, 0.99]
   %eta = call float @bss_safe_eta(float %eta_raw)
 
   ; Lock-free fast read scan of published linked list
@@ -1521,8 +1521,8 @@ fast_chk:
   %de = fsub float %fe, %eta
   %adg = call float @llvm.fabs.f32(float %dg)
   %ade = call float @llvm.fabs.f32(float %de)
-  %mg = fcmp ole float %adg, 0x3EE4F8B580000000 ; 1e-5
-  %me = fcmp ole float %ade, 0x3EE4F8B580000000 ; 1e-5
+  %mg = fcmp ole float %adg, f0x3727C5AC ; 1e-5
+  %me = fcmp ole float %ade, f0x3727C5AC ; 1e-5
   %match = and i1 %mg, %me
   br i1 %match, label %ret_fast, label %fast_next
 ret_fast:
@@ -1576,8 +1576,8 @@ lk_chk:
   %lde = fsub float %le, %eta
   %ladg = call float @llvm.fabs.f32(float %ldg)
   %lade = call float @llvm.fabs.f32(float %lde)
-  %lmg = fcmp ole float %ladg, 0x3EE4F8B580000000
-  %lme = fcmp ole float %lade, 0x3EE4F8B580000000
+  %lmg = fcmp ole float %ladg, f0x3727C5AC
+  %lme = fcmp ole float %lade, f0x3727C5AC
   %lmatch = and i1 %lmg, %lme
   br i1 %lmatch, label %unlock_ret_found, label %lk_next
 lk_next:
@@ -1710,7 +1710,7 @@ scale_sr:
   %ropt_nz = fcmp one float %r_opt, 0.0
   br i1 %ropt_nz, label %div_2pir, label %mul_st2
 div_2pir:
-  %tpir = fmul float 0x401921FB60000000, %r_opt ; 2 * Pi * rOptical
+  %tpir = fmul float f0x40C90FDB, %r_opt ; 2 * Pi * rOptical
   %sr_div = fdiv float %sr_j_n, %tpir
   br label %mul_st2
 mul_st2:
@@ -1997,7 +1997,7 @@ sig_eval:
   %ss_cl = call <4 x float> @llvm.maxnum.v4f32(<4 x float> %ss_v, <4 x float> zeroinitializer)
   %st_s = fadd <4 x float> %sa_cl, %ss_cl
   %st_ok0 = fcmp ogt <4 x float> %st_s, zeroinitializer
-  %st_ok1 = fcmp olt <4 x float> %st_s, <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>
+  %st_ok1 = fcmp olt <4 x float> %st_s, <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>
   %st_ok = and <4 x i1> %st_ok0, %st_ok1
   %st_safe = select <4 x i1> %st_ok, <4 x float> %st_s, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>
   %rho_s0 = fdiv <4 x float> %ss_cl, %st_safe
@@ -2037,9 +2037,9 @@ entry:
   %au1 = call float @bss_clamp_nan(float %au0, float 0.0, float 1.0)
   %av1 = call float @bss_clamp_nan(float %av0, float 0.0, float 1.0)
   %am = call float @llvm.maxnum.f32(float %au1, float %av1)
-  %rough = fcmp oge float %am, 0x3F50624DE0000000
-  %au_c = call float @bss_clamp_nan(float %au1, float 0x3F1A36E2E0000000, float 1.0)
-  %av_c = call float @bss_clamp_nan(float %av1, float 0x3F1A36E2E0000000, float 1.0)
+  %rough = fcmp oge float %am, f0x3A83126F
+  %au_c = call float @bss_clamp_nan(float %au1, float f0x38D1B717, float 1.0)
+  %av_c = call float @bss_clamp_nan(float %av1, float f0x38D1B717, float 1.0)
   %au = select i1 %rough, float %au_c, float %au1
   %av = select i1 %rough, float %av_c, float %av1
   %t0 = insertvalue %struct.TrowbridgeReitz undef, float %au, 0
@@ -2115,12 +2115,12 @@ eval:
   %inv_eta = fdiv float 1.0, %eta
   %fm1 = call float @pbrt_fresnel_moment1(float %inv_eta)
   %c0 = call float @llvm.fmuladd.f32(float -2.0, float %fm1, float 1.0)
-  %c_norm = call float @llvm.maxnum.f32(float %c0, float 0x3F1A36E2E0000000)
+  %c_norm = call float @llvm.maxnum.f32(float %c0, float f0x38D1B717)
   %to = fsub float 1.0, %Fo
   %ti = fsub float 1.0, %Fi
   %toti = fmul float %to, %ti
   %dfac0 = fdiv float %toti, %c_norm
-  %dfac = fmul float %dfac0, 0x3FD45F3060000000 ; / pi
+  %dfac = fmul float %dfac0, f0x3EA2F983 ; / pi
   %vdf = call <4 x float> @splat4_b(float %dfac)
   %f_diff = fmul <4 x float> %Rd, %vdf
 
@@ -2131,7 +2131,7 @@ eval:
   %au = extractvalue %struct.TrowbridgeReitz %tr, 0
   %av = extractvalue %struct.TrowbridgeReitz %tr, 1
   %am = call float @llvm.maxnum.f32(float %au, float %av)
-  %smooth = fcmp ult float %am, 0x3F50624DE0000000
+  %smooth = fcmp ult float %am, f0x3A83126F
   br i1 %smooth, label %ret_diff, label %add_spec
 ret_diff:
   ret <4 x float> %f_diff
@@ -2217,7 +2217,7 @@ eval:
   %au = extractvalue %struct.TrowbridgeReitz %tr, 0
   %av = extractvalue %struct.TrowbridgeReitz %tr, 1
   %am = call float @llvm.maxnum.f32(float %au, float %av)
-  %smooth = fcmp ult float %am, 0x3F50624DE0000000
+  %smooth = fcmp ult float %am, f0x3A83126F
   br i1 %smooth, label %ret_d, label %mix_p
 ret_d:
   %pd = fmul float %p_diff, %cos_pdf
@@ -2287,7 +2287,7 @@ do_spec:
   %au = extractvalue %struct.TrowbridgeReitz %tr, 0
   %av = extractvalue %struct.TrowbridgeReitz %tr, 1
   %am = call float @llvm.maxnum.f32(float %au, float %av)
-  %smooth = fcmp ult float %am, 0x3F50624DE0000000
+  %smooth = fcmp ult float %am, f0x3A83126F
   br i1 %smooth, label %spec_delta, label %spec_rough
 
 spec_delta:
@@ -2365,7 +2365,7 @@ entry:
   %c = call float @llvm.fmuladd.f32(float -2.0, float %fm1, float 1.0)
   %F = call float @pbrt_fresnel_dielectric(float %cos_i, float %eta)
   %omF = fsub float 1.0, %F
-  %den = fmul float %c, 0x400921FB60000000 ; c * pi
+  %den = fmul float %c, f0x40490FDB ; c * pi
   %normalized = fdiv float %omF, %den
   %eta2 = fmul float %eta, %eta
   %result = fmul float %normalized, %eta2
@@ -2392,7 +2392,7 @@ eval:
   %wp = icmp ne ptr %out_pdf, null
   br i1 %wp, label %st_p, label %done
 st_p:
-  %pdf = fmul float %cos_i, 0x3FD45F3060000000 ; cos_i / pi
+  %pdf = fmul float %cos_i, f0x3EA2F983 ; cos_i / pi
   store float %pdf, ptr %out_pdf, align 4
   br label %done
 done:
@@ -2416,7 +2416,7 @@ eval:
   %wi_w = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %fr, %struct.Vec3f %wi_loc)
   %fval = call float @bss_sw_radiance(float %cos_i, float %eta_in)
   %vf = call <4 x float> @splat4_b(float %fval)
-  %pdf = fmul float %cos_i, 0x3FD45F3060000000 ; cos_i / pi
+  %pdf = fmul float %cos_i, f0x3EA2F983 ; cos_i / pi
   %s0 = insertvalue %struct.BSDFSample poison, <4 x float> %vf, 0
   %s1 = insertvalue %struct.BSDFSample %s0, %struct.Vec3f %wi_w, 1
   %s2 = insertvalue %struct.BSDFSample %s1, float %pdf, 2
@@ -2532,10 +2532,10 @@ sample_hero:
 
 sample_r:
   %r = call float @pbrt_tabulated_bssrdf_sample_sr(ptr %tbl, float %st0, float %rho0, float %u2_x)
-  %r_max = call float @pbrt_tabulated_bssrdf_sample_sr(ptr %tbl, float %st0, float %rho0, float 0x3FEFF7CEE0000000) ; 0.999
+  %r_max = call float @pbrt_tabulated_bssrdf_sample_sr(ptr %tbl, float %st0, float %rho0, float f0x3F7FBE77) ; 0.999
   %r_ge0 = fcmp oge float %r, 0.0
   %r_lt = fcmp olt float %r, %r_max
-  %rm_fin = fcmp olt float %r_max, 0x7FF0000000000000
+  %rm_fin = fcmp olt float %r_max, f0x7F800000
   %r_ok0 = and i1 %r_ge0, %r_lt
   %r_ok = and i1 %r_ok0, %rm_fin
   br i1 %r_ok, label %build_seg, label %ret0
@@ -2564,7 +2564,7 @@ pick_axis:
   %ax_y = select i1 %is_ax0, %struct.Vec3f %vx, %struct.Vec3f %ax_y1
   %ax_z = select i1 %is_ax0, %struct.Vec3f %vy, %struct.Vec3f %ax_z1
 
-  %phi = fmul float %u2_y, 0x401921FB60000000 ; 2*pi*u2.y
+  %phi = fmul float %u2_y, f0x40C90FDB ; 2*pi*u2.y
   %sc_phi = call { float, float } @pbrt_fast_sincosf(float %phi)
   %sphi = extractvalue { float, float } %sc_phi, 0
   %cphi = extractvalue { float, float } %sc_phi, 1
@@ -2708,7 +2708,7 @@ sp_check:
   %sp_ok = icmp eq i32 %sp_blk, 0
   %pdf0 = extractelement <4 x float> %pdf_acc_n, i32 0
   %p0_pos = fcmp ogt float %pdf0, 0.0
-  %p0_fin = fcmp olt float %pdf0, 0x7FF0000000000000
+  %p0_fin = fcmp olt float %pdf0, f0x7F800000
   %p0_ok = and i1 %p0_pos, %p0_fin
   %all_ok = and i1 %sp_ok, %p0_ok
   br i1 %all_ok, label %sp_commit, label %ret0
@@ -2748,28 +2748,28 @@ ret0:
 
 define internal float @rgl_theta2u(float %theta) nounwind memory(none) alwaysinline {
 entry:
-  %t = fmul float %theta, 0x3FE45F3060000000 ; 2 / Pi
+  %t = fmul float %theta, f0x3F22F983 ; 2 / Pi
   %u = call float @lml_safe_sqrtf(float %t)
   ret float %u
 }
 
 define internal float @rgl_phi2u(float %phi) nounwind memory(none) alwaysinline {
 entry:
-  %u = call float @llvm.fmuladd.f32(float %phi, float 0x3FC45F3060000000, float 0.5) ; phi / (2*Pi) + 0.5
+  %u = call float @llvm.fmuladd.f32(float %phi, float f0x3E22F983, float 0.5) ; phi / (2*Pi) + 0.5
   ret float %u
 }
 
 define internal float @rgl_u2theta(float %u) nounwind memory(none) alwaysinline {
 entry:
   %u2 = fmul float %u, %u
-  %th = fmul float %u2, 0x3FF921FB60000000 ; Pi / 2
+  %th = fmul float %u2, f0x3FC90FDB ; Pi / 2
   ret float %th
 }
 
 define internal float @rgl_u2phi(float %u) nounwind memory(none) alwaysinline {
 entry:
   %t = call float @llvm.fmuladd.f32(float 2.0, float %u, float -1.0)
-  %ph = fmul float %t, 0x400921FB60000000 ; Pi
+  %ph = fmul float %t, f0x40490FDB ; Pi
   ret float %ph
 }
 
@@ -2936,7 +2936,7 @@ calc:
   %nm1_f = sitofp i32 %nm1 to float
   %dv = fdiv float %span, %nm1_f
   %dv_ok0 = fcmp ogt float %dv, 0.0
-  %dv_ok1 = fcmp olt float %dv, 0x7FF0000000000000
+  %dv_ok1 = fcmp olt float %dv, f0x7F800000
   %dv_ok = and i1 %dv_ok0, %dv_ok1
   br i1 %dv_ok, label %chk_loop, label %ret0
 chk_loop:
@@ -2951,7 +2951,7 @@ chk_step:
   %exp = call float @llvm.fmuladd.f32(float %if, float %dv, float %v0)
   %diff = fsub float %v, %exp
   %adiff = call float @llvm.fabs.f32(float %diff)
-  %close = fcmp olt float %adiff, 0x3F50624DE0000000 ; 1e-3
+  %close = fcmp olt float %adiff, f0x3A83126F ; 1e-3
   %i1 = add i32 %i, 1
   br i1 %close, label %chk_loop, label %ret0
 ok_unif:
@@ -3302,7 +3302,7 @@ norm_prep:
   %tot_p = getelementptr float, ptr %mc_sl, i64 %ym1_64
   %tot = load float, ptr %tot_p, align 4
   %t_pos = fcmp ogt float %tot, 0.0
-  %t_fin = fcmp olt float %tot, 0x7FF0000000000000
+  %t_fin = fcmp olt float %tot, f0x7F800000
   %t_ok = and i1 %t_pos, %t_fin
   %inv_t = fdiv float 1.0, %tot
   %norm = select i1 %t_ok, float %inv_t, float 0.0
@@ -3757,7 +3757,7 @@ chk_red:
   %ph1_v = load float, ptr %ph_src1, align 1
   %ph_span = fsub float %ph1_v, %ph0_v
   %span_pos = fcmp ogt float %ph_span, 0.0
-  %red_f = fdiv float 0x401921FB60000000, %ph_span ; 2*Pi / span
+  %red_f = fdiv float f0x40C90FDB, %ph_span ; 2*Pi / span
   %red_d = fsub float %red_f, 1.0
   %red_ad = call float @llvm.fabs.f32(float %red_d)
   %red_ok = fcmp olt float %red_ad, 0.5
@@ -4333,7 +4333,7 @@ wl_blend:
   %tr1 = fmul float %w1y, %r1
   %val = call float @llvm.fmuladd.f32(float %w0y, float %r0, float %tr1)
   %val_pos = fcmp ogt float %val, 0.0
-  %val_fin = fcmp olt float %val, 0x7FF0000000000000
+  %val_fin = fcmp olt float %val, f0x7F800000
   %val_ok = and i1 %val_pos, %val_fin
   %val_cl = select i1 %val_ok, float %val, float 0.0
   %acc1 = insertelement <4 x float> %acc, float %val_cl, i32 %k
@@ -4375,8 +4375,8 @@ entry:
   ; Clamp sample to [1 - OneMinusEpsilon, OneMinusEpsilon]
   %ux0 = extractvalue %struct.Vec2f %sample_in, 0
   %uy0 = extractvalue %struct.Vec2f %sample_in, 1
-  %sx0 = call float @bss_clamp_nan(float %ux0, float 0x3E70000000000000, float 0x3FEFFFFFE0000000)
-  %sy0 = call float @bss_clamp_nan(float %uy0, float 0x3E70000000000000, float 0x3FEFFFFFE0000000)
+  %sx0 = call float @bss_clamp_nan(float %ux0, float f0x33800000, float f0x3F7FFFFF)
+  %sy0 = call float @bss_clamp_nan(float %uy0, float f0x33800000, float f0x3F7FFFFF)
 
   %idx0 = extractvalue %struct.ParamWeight %pw0, 0
   %w00 = extractvalue %struct.ParamWeight %pw0, 1
@@ -4486,7 +4486,7 @@ row_done:
   %r_diff = fsub float %r0, %r1
   %r_sum = fadd float %r0, %r1
   %r_adiff = call float @llvm.fabs.f32(float %r_diff)
-  %r_thr = fmul float 0x3F1A36E2E0000000, %r_sum ; 1e-4 * (r0 + r1)
+  %r_thr = fmul float f0x38D1B717, %r_sum ; 1e-4 * (r0 + r1)
   %r_const = fcmp olt float %r_adiff, %r_thr
   %ry_lin_n = fmul float 2.0, %sy_rem
   %r0_sq = fmul float %r0, %r0
@@ -4605,7 +4605,7 @@ col_done:
   %c_diff = fsub float %c0, %c1
   %c_sum = fadd float %c0, %c1
   %c_adiff = call float @llvm.fabs.f32(float %c_diff)
-  %c_thr = fmul float 0x3F1A36E2E0000000, %c_sum
+  %c_thr = fmul float f0x38D1B717, %c_sum
   %c_const = fcmp olt float %c_adiff, %c_thr
   %cx_lin_n = fmul float 2.0, %sx_rem
   %c0_sq = fmul float %c0, %c0
@@ -4865,7 +4865,7 @@ flip_chk:
   %h2 = call float @llvm.fmuladd.f32(float %hz, float %hz, float %h2b)
   %hl = call float @llvm.sqrt.f32(float %h2)
   %hl_ok0 = fcmp ogt float %hl, 0.0
-  %hl_ok1 = fcmp olt float %hl, 0x7FF0000000000000
+  %hl_ok1 = fcmp olt float %hl, f0x7F800000
   %hl_ok = and i1 %hl_ok0, %hl_ok1
   br i1 %hl_ok, label %eval, label %ret0
 
@@ -4942,9 +4942,9 @@ eval:
   %den0 = fmul float 4.0, %sig_v
   %den = fmul float %den0, %wiz
   %d_pos = fcmp ogt float %den, 0.0
-  %d_fin = fcmp olt float %den, 0x7FF0000000000000
+  %d_fin = fcmp olt float %den, f0x7F800000
   %n_ge0 = fcmp oge float %ndf_v, 0.0
-  %n_fin = fcmp olt float %ndf_v, 0x7FF0000000000000
+  %n_fin = fcmp olt float %ndf_v, f0x7F800000
   %ok0 = and i1 %d_pos, %d_fin
   %ok1 = and i1 %n_ge0, %n_fin
   %f_ok = and i1 %ok0, %ok1
@@ -4962,17 +4962,17 @@ do_pdf:
   %d0 = fmul float %wox, %wmx
   %d1 = call float @llvm.fmuladd.f32(float %woy, float %wmy, float %d0)
   %dot_om = call float @llvm.fmuladd.f32(float %woz, float %wmz, float %d1)
-  %j0 = fmul float 0x4033BD3CC0000000, %uwm_x ; 2 * Pi^2 * u_wm.x
+  %j0 = fmul float f0x419DE9E6, %uwm_x ; 2 * Pi^2 * u_wm.x
   %j1 = fmul float %j0, %sin_m
-  %j_gt = fcmp ogt float %j1, 0x3EB0C6F7A0000000 ; 1e-6
-  %j_cl = select i1 %j_gt, float %j1, float 0x3EB0C6F7A0000000
+  %j_gt = fcmp ogt float %j1, f0x358637BD ; 1e-6
+  %j_cl = select i1 %j_gt, float %j1, float f0x358637BD
   %j4 = fmul float 4.0, %dot_om
   %jac = fmul float %j4, %j_cl
   %jac_ok = fcmp ogt float %jac, 0.0
   %p_num = fmul float %vndf_pdf, %lum_pdf
   %p_div = fdiv float %p_num, %jac
   %p_pos = fcmp ogt float %p_div, 0.0
-  %p_fin = fcmp olt float %p_div, 0x7FF0000000000000
+  %p_fin = fcmp olt float %p_div, f0x7F800000
   %p_ok0 = and i1 %jac_ok, %p_pos
   %p_ok = and i1 %p_ok0, %p_fin
   %p_out = select i1 %p_ok, float %p_div, float 0.0
@@ -5021,7 +5021,7 @@ flip_chk:
   %h2 = call float @llvm.fmuladd.f32(float %hz, float %hz, float %h2b)
   %hl = call float @llvm.sqrt.f32(float %h2)
   %hl_ok0 = fcmp ogt float %hl, 0.0
-  %hl_ok1 = fcmp olt float %hl, 0x7FF0000000000000
+  %hl_ok1 = fcmp olt float %hl, f0x7F800000
   %hl_ok = and i1 %hl_ok0, %hl_ok1
   br i1 %hl_ok, label %eval, label %ret0
 
@@ -5116,10 +5116,10 @@ eval_join:
   %d1 = call float @llvm.fmuladd.f32(float %woy, float %wmy, float %d0)
   %dot_om = call float @llvm.fmuladd.f32(float %woz, float %wmz, float %d1)
 
-  %j0 = fmul float 0x4033BD3CC0000000, %uwm_x ; 2 * Pi^2 * u_wm.x
+  %j0 = fmul float f0x419DE9E6, %uwm_x ; 2 * Pi^2 * u_wm.x
   %j1 = fmul float %j0, %sin_m
-  %j_gt = fcmp ogt float %j1, 0x3EB0C6F7A0000000 ; 1e-6
-  %j_cl = select i1 %j_gt, float %j1, float 0x3EB0C6F7A0000000
+  %j_gt = fcmp ogt float %j1, f0x358637BD ; 1e-6
+  %j_cl = select i1 %j_gt, float %j1, float f0x358637BD
   %j4 = fmul float 4.0, %dot_om
   %jac = fmul float %j4, %j_cl
   %jac_ok = fcmp ogt float %jac, 0.0
@@ -5129,7 +5129,7 @@ finish:
   %num = fmul float %vndf_pdf, %lum_pdf
   %res = fdiv float %num, %jac
   %r_pos = fcmp ogt float %res, 0.0
-  %r_fin = fcmp olt float %res, 0x7FF0000000000000
+  %r_fin = fcmp olt float %res, f0x7F800000
   %r_ok = and i1 %r_pos, %r_fin
   %out = select i1 %r_ok, float %res, float 0.0
   ret float %out
@@ -5191,7 +5191,7 @@ flip_chk:
   %u_warp = extractvalue %struct.PLSample %s1, 0
   %lum_pdf = extractvalue %struct.PLSample %s1, 1
   %lp_ok0 = fcmp ogt float %lum_pdf, 0.0
-  %lp_ok1 = fcmp olt float %lum_pdf, 0x7FF0000000000000
+  %lp_ok1 = fcmp olt float %lum_pdf, f0x7F800000
   %lp_ok = and i1 %lp_ok0, %lp_ok1
   br i1 %lp_ok, label %samp_vn, label %ret0
 
@@ -5201,7 +5201,7 @@ samp_vn:
   %u_wm = extractvalue %struct.PLSample %s2, 0
   %vn_pdf = extractvalue %struct.PLSample %s2, 1
   %vp_ok0 = fcmp ogt float %vn_pdf, 0.0
-  %vp_ok1 = fcmp olt float %vn_pdf, 0x7FF0000000000000
+  %vp_ok1 = fcmp olt float %vn_pdf, f0x7F800000
   %vp_ok = and i1 %vp_ok0, %vp_ok1
   br i1 %vp_ok, label %build_wm, label %ret0
 
@@ -5240,10 +5240,10 @@ eval_sample:
   %d1 = call float @llvm.fmuladd.f32(float %woy, float %wmy, float %d0)
   %dot_om = call float @llvm.fmuladd.f32(float %woz, float %ct_cl, float %d1)
 
-  %j0 = fmul float 0x4033BD3CC0000000, %uwm_x ; 2 * Pi^2 * u_wm.x
+  %j0 = fmul float f0x419DE9E6, %uwm_x ; 2 * Pi^2 * u_wm.x
   %j1 = fmul float %j0, %sin_m
-  %j_gt = fcmp ogt float %j1, 0x3EB0C6F7A0000000 ; 1e-6
-  %j_cl = select i1 %j_gt, float %j1, float 0x3EB0C6F7A0000000
+  %j_gt = fcmp ogt float %j1, f0x358637BD ; 1e-6
+  %j_cl = select i1 %j_gt, float %j1, float f0x358637BD
   %j4 = fmul float 4.0, %dot_om
   %jac = fmul float %j4, %j_cl
   %jac_ok = fcmp ogt float %jac, 0.0
@@ -5253,7 +5253,7 @@ calc_pdf:
   %pdf0 = fdiv float %vn_pdf, %jac
   %tot_pdf = fmul float %pdf0, %lum_pdf
   %tp_pos = fcmp ogt float %tot_pdf, 0.0
-  %tp_fin = fcmp olt float %tot_pdf, 0x7FF0000000000000
+  %tp_fin = fcmp olt float %tot_pdf, f0x7F800000
   %tp_ok = and i1 %tp_pos, %tp_fin
   br i1 %tp_ok, label %calc_fr, label %ret0
 
@@ -5269,9 +5269,9 @@ calc_fr:
   %den0 = fmul float 4.0, %sig_v
   %den = fmul float %den0, %wi0z
   %d_pos = fcmp ogt float %den, 0.0
-  %d_fin = fcmp olt float %den, 0x7FF0000000000000
+  %d_fin = fcmp olt float %den, f0x7F800000
   %n_ge0 = fcmp oge float %ndf_v, 0.0
-  %n_fin = fcmp olt float %ndf_v, 0x7FF0000000000000
+  %n_fin = fcmp olt float %ndf_v, f0x7F800000
   %sc_ok0 = and i1 %d_pos, %d_fin
   %sc_ok1 = and i1 %n_ge0, %n_fin
   %sc_ok = and i1 %sc_ok0, %sc_ok1
@@ -5666,7 +5666,7 @@ read_alpha:
 do_ra:
   %ap0 = getelementptr i8, ptr %buf, i64 %data_off
   %a0_raw = load float, ptr %ap0, align 1
-  %a0_cl = call float @bss_clamp_nan(float %a0_raw, float 0x3F747AE140000000, float 1.0) ; [0.005, 1.0]
+  %a0_cl = call float @bss_clamp_nan(float %a0_raw, float f0x3BA3D70A, float 1.0) ; [0.005, 1.0]
   %has_a1_0 = icmp uge i64 %sh0, 2
   %has_a1_1 = icmp uge i64 %rem_a, 8
   %has_a1 = and i1 %has_a1_0, %has_a1_1
@@ -5675,7 +5675,7 @@ ld_a1:
   %ap1_off = add i64 %data_off, 4
   %ap1 = getelementptr i8, ptr %buf, i64 %ap1_off
   %a1_raw = load float, ptr %ap1, align 1
-  %a1_cl = call float @bss_clamp_nan(float %a1_raw, float 0x3F747AE140000000, float 1.0)
+  %a1_cl = call float @bss_clamp_nan(float %a1_raw, float f0x3BA3D70A, float 1.0)
   br label %field_next
 use_a0:
   br label %field_next
@@ -5694,7 +5694,7 @@ do_rs:
   %s0_pos = fcmp ogt float %s0_raw, 0.0
   %s0_fin = fcmp olt float %s0_raw, 10.0
   %s0_ok = and i1 %s0_pos, %s0_fin
-  %s0_cl = call float @bss_clamp_nan(float %s0_raw, float 0x3F747AE140000000, float 1.0)
+  %s0_cl = call float @bss_clamp_nan(float %s0_raw, float f0x3BA3D70A, float 1.0)
   %s0_use = select i1 %s0_ok, float %s0_cl, float %au_acc
   br label %field_next
 
@@ -5736,7 +5736,7 @@ rr_done:
 rr_avg:
   %rcf = sitofp i32 %rcnt1 to float
   %ravg0 = fdiv float %rsum1, %rcf
-  %ravg = call float @bss_clamp_nan(float %ravg0, float 0x3FA99999A0000000, float 0x3FEF5C2900000000) ; [0.05, 0.98]
+  %ravg = call float @bss_clamp_nan(float %ravg0, float f0x3D4CCCCD, float f0x3F7AE148) ; [0.05, 0.98]
   %rgb_est = call %struct.Vec3f @pbrt_vec3_make(float %ravg, float %ravg, float %ravg)
   br label %field_next
 

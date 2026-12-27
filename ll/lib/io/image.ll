@@ -75,21 +75,21 @@ declare i32 @lml_ply_write_file(ptr, ptr)
 
 ; Exact 3x3 sRGB.RGBFromXYZ * src.XYZFromRGB matrices matching pbrt-v4 ConvertRGBColorSpace:
 @g_dcip3_to_srgb = private unnamed_addr constant [9 x float] [
-  float 0x3FF3993080000000, float 0xBFCCC983A0000000, float 0.0,
-  float 0xBFA5895520000000, float 0x3FF0AC4AA0000000, float 0.0,
-  float 0xBF941DC6A0000000, float 0xBFB422A560000000, float 0x3FF192A180000000
+  float f0x3F9CC984, float f0xBE664C1D, float 0.0,
+  float f0xBD2C4AA9, float f0x3F856255, float 0.0,
+  float f0xBCA0EE35, float f0xBDA1152B, float f0x3F8C950C
 ], align 4
 
 @g_rec2020_to_srgb = private unnamed_addr constant [9 x float] [
-  float 0x3FFA90D5E0000000, float 0xBFE2CD1C60000000, float 0xBFB2A47C00000000,
-  float 0xBFBFE36A60000000, float 0x3FF2206800000000, float 0xBF8118A980000000,
-  float 0xBF9297A920000000, float 0xBFB9C10AE0000000, float 0x3FF1E66F60000000
+  float f0x3FD486AF, float f0xBF1668E3, float f0xBD9523E0,
+  float f0xBDFF1B53, float f0x3F910340, float f0xBC08C54C,
+  float f0xBC94BD49, float f0xBDCE0857, float f0x3F8F337B
 ], align 4
 
 @g_aces_to_srgb = private unnamed_addr constant [9 x float] [
-  float 0x400476ADE0000000, float 0xBFF1E89EE0000000, float 0xBFD91257C0000000,
-  float 0xBFD1CA9560000000, float 0x3FF5DB5A00000000, float 0xBFB7EEDE60000000,
-  float 0xBF91963C60000000, float 0xBFC3043140000000, float 0x3FF14CDFE0000000
+  float f0x4023B56F, float f0xBF8F44F7, float f0xBEC892BE,
+  float f0xBE8E54AB, float f0x3FAEDAD0, float f0xBDBF76F3,
+  float f0xBC8CB1E3, float f0xBE18218A, float f0x3F8A66FF
 ], align 4
 
 ; ============================================================================
@@ -1177,11 +1177,11 @@ calc:
   %y = call float @llvm.maxnum.f32(float %sy_abs, float %ty_abs)
   %size = call float @llvm.maxnum.f32(float %x, float %y)
   %span = fmul float %size, 2.0
-  %width = call float @llvm.maxnum.f32(float %span, float 0x3E45798EE0000000)
+  %width = call float @llvm.maxnum.f32(float %span, float f0x322BCC77)
   %ln = call float @lml_logf(float %width)
   %last = sub i32 %nl, 1
   %lastf = sitofp i32 %last to float
-  %lod = call float @llvm.fmuladd.f32(float %ln, float 0x3FF7154760000000, float %lastf)
+  %lod = call float @llvm.fmuladd.f32(float %ln, float f0x3FB8AA3B, float %lastf)
   %gt0 = fcmp ogt float %lod, 0.0
   %lt1 = fcmp olt float %lod, 1.0
   %in_range = and i1 %gt0, %lt1

@@ -12,7 +12,7 @@
 
 ## Strict LLVM IR Rules (`lml lint` + Zero-CRT + LLVM 23)
 1. **No `target datalayout` or `target triple`** in portable `.ll` files (`lml` injects `-target`).
-2. **Exact `float` literals only**: dyadic decimals (`0.0`, `0.5`, `1.0`, `2.0`, `-1.5`, etc.) OR exact IEEE-754 hex double literals (`0x...`) whose bottom 29 bits are zero (use `tools/fhex.py` or Python `struct` to verify).
+2. **Exact `float` literals only**: Use exact dyadic decimals or LLVM 23 native IEEE bit literals (`float f0x3F800000`, `double f0x3FF0000000000000`). Use signed specials for infinity/NaNs or native bits for exact payloads. Do not emit deprecated double-encoded `0x` literals.
 3. **All `alloca` in `entry:` block only**.
 4. **Zero-CRT / Zero-libc**: Never call `sinf`, `cosf`, `expf`, `logf`, `powf`, `printf`, `malloc`, `pthread_*`, or LLVM intrinsics that lower to libm (`@llvm.sin.*`, `@llvm.cos.*`, `@llvm.exp.*`, `@llvm.log.*`, `@llvm.pow.*`). Use `@lml_sinf`, `@lml_cosf`, `@lml_expf`, `@lml_logf`, `@lml_powf`, etc. from `lml/math` (`lml-std`), and hardware-lowered intrinsics (`@llvm.sqrt.*`, `@llvm.fabs.*`, `@llvm.fma.*`, `@llvm.fmuladd.*`, `@llvm.floor.*`, `@llvm.ceil.*`, `@llvm.trunc.*`, `@llvm.minnum.*`, `@llvm.maxnum.*`, `@llvm.ctlz.*`, `@llvm.cttz.*`, `@llvm.ctpop.*`, `@llvm.bitreverse.*`, `@llvm.umul.with.overflow.*`).
 5. **Performance attributes & `poison` (LLVM 23)**: Do NOT put `minsize optsize` on renderer/math/runtime hot functions — only put `nounwind` (plus `alwaysinline` / `memory(none)` / `memory(read)` / `captures(none)` where appropriate; never deprecated `readonly` / `readnone` / `nocapture`) so `-O3 -flto` vectorizes and inlines aggressively. Use `poison` instead of `undef` in new/edited LLVM 23 IR.

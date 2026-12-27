@@ -17,7 +17,9 @@ permissions:
   contents: read
 
 env:
-  LLVM_VER: "23.1.7"
+  LLVM_VER: "23.1.8"
+  # LLVM 23.1.8 has no official Windows x64 host archive.
+  LLVM_WIN_X64_VER: "23.1.7"
   ZIG_VER: "0.17.1"
 
 concurrency:
@@ -213,7 +215,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: d2386506ed946479e78465f436deacb5b20f560c
+          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
           path: _lml
           persist-credentials: false
 
@@ -228,7 +230,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ll/lib/data/bin
-          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
+          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py', 'll/tools/fhex.py') }}
 
       - name: Generate data tables
         if: steps.cache-ll-data.outputs.cache-hit != 'true'
@@ -509,8 +511,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: v4o-ccache-llvm23-v1-${{ matrix.float }}-${{ github.sha }}
-          restore-keys: v4o-ccache-llvm23-v1-${{ matrix.float }}-
+          key: v4o-ccache-llvm${{ env.LLVM_VER }}-v1-${{ matrix.float }}-${{ github.sha }}
+          restore-keys: v4o-ccache-llvm${{ env.LLVM_VER }}-v1-${{ matrix.float }}-
 
       - name: Configure v4o (Release, portable x86-64, ${{ matrix.float }})
         run: |
@@ -792,21 +794,22 @@ jobs:
           echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
           "$HOME/.local/llvm-23/bin/clang" --version
 
-      - name: Cache LLVM ${{ env.LLVM_VER }} (Windows)
+      - name: Cache LLVM ${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }} (Windows)
         id: cache-llvm-win
         if: runner.os == 'Windows'
         uses: actions/cache@v4
         with:
           path: C:\llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-${{ matrix.os }}-v1
+          key: llvm-slim-${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }}-${{ matrix.os }}-v1
 
-      - name: Install LLVM ${{ env.LLVM_VER }} (Windows)
+      - name: Install LLVM ${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }} (Windows)
         if: runner.os == 'Windows' && steps.cache-llvm-win.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VER)/clang+llvm-$($env:LLVM_VER)-$arch.tar.xz"
+          $version = if ($env:RUNNER_ARCH -eq 'ARM64') { $env:LLVM_VER } else { $env:LLVM_WIN_X64_VER }
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang+llvm-$version-$arch.tar.xz"
           $tarball = Join-Path $env:RUNNER_TEMP "llvm-win.tar.xz"
           curl.exe -fsSL -o $tarball $url
           if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
@@ -835,7 +838,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: d2386506ed946479e78465f436deacb5b20f560c
+          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
           path: _lml
           persist-credentials: false
 
@@ -859,7 +862,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ll/lib/data/bin
-          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
+          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py', 'll/tools/fhex.py') }}
 
       - name: Generate data tables
         if: steps.cache-ll-data.outputs.cache-hit != 'true'
@@ -957,21 +960,22 @@ jobs:
           echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
           "$HOME/.local/llvm-23/bin/clang" --version
 
-      - name: Cache LLVM ${{ env.LLVM_VER }} (Windows)
+      - name: Cache LLVM ${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }} (Windows)
         id: cache-llvm-win
         if: runner.os == 'Windows'
         uses: actions/cache@v4
         with:
           path: C:\llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-${{ matrix.os }}-v1
+          key: llvm-slim-${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }}-${{ matrix.os }}-v1
 
-      - name: Install LLVM ${{ env.LLVM_VER }} (Windows)
+      - name: Install LLVM ${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }} (Windows)
         if: runner.os == 'Windows' && steps.cache-llvm-win.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VER)/clang+llvm-$($env:LLVM_VER)-$arch.tar.xz"
+          $version = if ($env:RUNNER_ARCH -eq 'ARM64') { $env:LLVM_VER } else { $env:LLVM_WIN_X64_VER }
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang+llvm-$version-$arch.tar.xz"
           $tarball = Join-Path $env:RUNNER_TEMP "llvm-win.tar.xz"
           curl.exe -fsSL -o $tarball $url
           if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
@@ -1120,21 +1124,22 @@ jobs:
           echo "$HOME/.local/llvm-23/bin" >> "$GITHUB_PATH"
           "$HOME/.local/llvm-23/bin/clang++" --version
 
-      - name: Cache LLVM ${{ env.LLVM_VER }} (Windows)
+      - name: Cache LLVM ${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }} (Windows)
         id: cache-llvm-win
         if: runner.os == 'Windows'
         uses: actions/cache@v4
         with:
           path: C:\llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-${{ matrix.os }}-v1
+          key: llvm-slim-${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }}-${{ matrix.os }}-v1
 
-      - name: Install LLVM ${{ env.LLVM_VER }} (Windows)
+      - name: Install LLVM ${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }} (Windows)
         if: runner.os == 'Windows' && steps.cache-llvm-win.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VER)/clang+llvm-$($env:LLVM_VER)-$arch.tar.xz"
+          $version = if ($env:RUNNER_ARCH -eq 'ARM64') { $env:LLVM_VER } else { $env:LLVM_WIN_X64_VER }
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang+llvm-$version-$arch.tar.xz"
           $tarball = Join-Path $env:RUNNER_TEMP "llvm-win.tar.xz"
           curl.exe -fsSL -o $tarball $url
           if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
@@ -1327,7 +1332,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: d2386506ed946479e78465f436deacb5b20f560c
+          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
           path: _lml
           persist-credentials: false
 
@@ -1338,7 +1343,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ll/lib/data/bin
-          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py') }}
+          key: ll-data-bin-v2-${{ hashFiles('ll/tools/gen_tables.py', 'll/tools/fhex.py') }}
 
       - name: "ll: Bootstrap lml, lint, test, build 7 CLIs, and verify Zero-CRT"
         id: mac-ll
@@ -1553,7 +1558,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: d2386506ed946479e78465f436deacb5b20f560c
+          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
           path: _lml
           persist-credentials: false
       - name: Bootstrap lml CLI

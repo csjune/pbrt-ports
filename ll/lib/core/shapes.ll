@@ -825,7 +825,7 @@ done_uv:
   %duv12y = fsub float %c_v1, %c_v2
   %det_uv = call float @pbrt_diff_of_products(float %duv02x, float %duv12y, float %duv02y, float %duv12x)
   %det_abs = call float @llvm.fabs.f32(float %det_uv)
-  %uv_det_ok = fcmp oge float %det_abs, 0x3E112E0BE0000000 ; 1e-9f
+  %uv_det_ok = fcmp oge float %det_abs, f0x3089705F ; 1e-9f
   br i1 %uv_det_ok, label %uv_deriv, label %fb_deriv
 
 uv_deriv:
@@ -1364,7 +1364,7 @@ entry:
   %hi = call float @lml_next_float_up(float %h)
   %v = insertvalue %struct.Interval poison, float %lo, 0
   %r = insertvalue %struct.Interval %v, float %hi, 1
-  %out = select i1 %cross, %struct.Interval { float 0xFFF0000000000000, float 0x7FF0000000000000 }, %struct.Interval %r
+  %out = select i1 %cross, %struct.Interval { float f0xFF800000, float f0x7F800000 }, %struct.Interval %r
   ret %struct.Interval %out
 }
 
@@ -1606,7 +1606,7 @@ define internal %struct.Vec3f @quadric_normalize(%struct.Vec3f %v) nounwind memo
 entry:
   %l = call float @quadric_length(%struct.Vec3f %v)
   %positive = fcmp ogt float %l, 0.0
-  %finite = fcmp olt float %l, 0x7FF0000000000000
+  %finite = fcmp olt float %l, f0x7F800000
   %ok = and i1 %positive, %finite
   br i1 %ok, label %normal, label %degenerate
 normal:
@@ -1648,7 +1648,7 @@ pick:
   %full_z0 = fcmp ole float %zmin, %nrad
   %full_z1 = fcmp oge float %zmax, %rad
   %full_z = and i1 %full_z0, %full_z1
-  %full_phi = fcmp oge float %phimax, 0x401921FB60000000
+  %full_phi = fcmp oge float %phimax, f0x40C90FDB
   %no_out_p = icmp eq ptr %out_p, null
   %no_out_phi = icmp eq ptr %out_phi, null
   %skip_phi = and i1 %full_phi, %no_out_phi
@@ -1680,7 +1680,7 @@ test_hit:
   %zx = fcmp oeq float %px0, 0.0
   %zy = fcmp oeq float %py, 0.0
   %zxy = and i1 %zx, %zy
-  %epsx = fmul float 0x3EE4F8B580000000, %rad ; 1e-5 * radius
+  %epsx = fmul float f0x3727C5AC, %rad ; 1e-5 * radius
   %px = select i1 %zxy, float %epsx, float %px0
   %ph = call %struct.Vec3f @pbrt_vec3_make(float %px, float %py, float %pz)
 
@@ -1701,7 +1701,7 @@ chk_clip_nophi:
 eval_phi:
   %phi0 = call float @lml_atan2f(float %py, float %px)
   %phi_neg = fcmp olt float %phi0, 0.0
-  %phi_p = fadd float %phi0, 0x401921FB60000000
+  %phi_p = fadd float %phi0, f0x40C90FDB
   %phi_v = select i1 %phi_neg, float %phi_p, float %phi0
   %clip_p = fcmp ugt float %phi_v, %phimax
   %ph_nan = fcmp uno float %pz, %phi_v
@@ -1783,14 +1783,14 @@ chk_r:
   %out_r = or i1 %gt_r, %lt_ir
   br i1 %out_r, label %miss, label %chk_phi_skip
 chk_phi_skip:
-  %full_phi = fcmp oge float %phimax, 0x401921FB60000000 ; 2*pi
+  %full_phi = fcmp oge float %phimax, f0x40C90FDB ; 2*pi
   %no_ophi = icmp eq ptr %out_phi, null
   %skip_phi = and i1 %full_phi, %no_ophi
   br i1 %skip_phi, label %hit_ok, label %chk_phi
 chk_phi:
   %phi0 = call float @lml_atan2f(float %py, float %px)
   %pneg = fcmp olt float %phi0, 0.0
-  %phip = fadd float %phi0, 0x401921FB60000000
+  %phip = fadd float %phi0, f0x40C90FDB
   %phi = select i1 %pneg, float %phip, float %phi0
   %gtp = fcmp ugt float %phi, %phimax
   br i1 %gtp, label %miss, label %hit_ok
@@ -1847,7 +1847,7 @@ pick:
   %oiy = extractvalue %struct.Vec3f %oi, 1
   %dix = extractvalue %struct.Vec3f %di, 0
   %diy = extractvalue %struct.Vec3f %di, 1
-  %full_phi = fcmp oge float %phimax, 0x401921FB60000000
+  %full_phi = fcmp oge float %phimax, f0x40C90FDB
   %no_ophi = icmp eq ptr %out_phi, null
   %no_op = icmp eq ptr %out_p, null
   %skip_phi = and i1 %full_phi, %no_ophi
@@ -1887,13 +1887,13 @@ reproj_xy:
   %zx = fcmp oeq float %px1, 0.0
   %zy = fcmp oeq float %py, 0.0
   %zxy = and i1 %zx, %zy
-  %epsx = fmul float 0x3EE4F8B580000000, %rad
+  %epsx = fmul float f0x3727C5AC, %rad
   %px = select i1 %zxy, float %epsx, float %px1
   br i1 %skip_phi, label %hit, label %eval_phi
 eval_phi:
   %phi0 = call float @lml_atan2f(float %py, float %px)
   %pn = fcmp olt float %phi0, 0.0
-  %pp = fadd float %phi0, 0x401921FB60000000
+  %pp = fadd float %phi0, f0x40C90FDB
   %phi = select i1 %pn, float %pp, float %phi0
   %cp = fcmp ugt float %phi, %phimax
   br i1 %cp, label %chk_r1, label %hit
@@ -2402,7 +2402,7 @@ define internal float @emitter_azimuth(float %x, float %y, float %limit) nounwin
 entry:
   %a = call float @lml_atan2f(float %y, float %x)
   %neg = fcmp olt float %a, 0.0
-  %wrap = fadd float %a, 0x401921FB60000000
+  %wrap = fadd float %a, f0x40C90FDB
   %phi = select i1 %neg, float %wrap, float %a
   %u = fdiv float %phi, %limit
   ret float %u
@@ -2463,11 +2463,11 @@ cone:
   %s2max = select i1 %generate, float %sample_s2, float %query_s2
   %c2max = fsub float 1.0, %s2max
   %cmax = call float @lml_safe_sqrtf(float %c2max)
-  %small = fcmp olt float %s2max, 0x3F46742040000000 ; sin^2(1.5 degrees)
+  %small = fcmp olt float %s2max, f0x3A33A102 ; sin^2(1.5 degrees)
   %width0 = fsub float 1.0, %cmax
   %width1 = fmul float %s2max, 0.5
   %width = select i1 %small, float %width1, float %width0
-  %omega = fmul float 0x401921FB60000000, %width
+  %omega = fmul float f0x40C90FDB, %width
   %pdf = fdiv float 1.0, %omega
   br i1 %generate, label %sample, label %done
 sample:
@@ -2490,7 +2490,7 @@ sample:
   %ca2 = fmul float %ca, %ca
   %sa2 = fsub float 1.0, %ca2
   %sa = call float @lml_safe_sqrtf(float %sa2)
-  %phi = fmul float %y, 0x401921FB60000000
+  %phi = fmul float %y, f0x40C90FDB
   %co = call float @lml_cosf(float %phi)
   %sn = call float @lml_sinf(float %phi)
   %wx = fmul float %co, %sa

@@ -629,7 +629,7 @@ define internal float @blp_inverse_partial(float %a, float %b) nounwind memory(n
 entry:
   %d = fsub float %a, %b
   %abs = call float @llvm.fabs.f32(float %d)
-  %small = fcmp olt float %abs, 0x3E45798EE0000000 ; 1e-8f
+  %small = fcmp olt float %abs, f0x322BCC77 ; 1e-8f
   %den = select i1 %small, float 1.0, float %d
   %inv = fdiv float 1.0, %den
   %result = select i1 %small, float 0.0, float %inv
@@ -1305,7 +1305,7 @@ bd_v4:
 
 bd_v5:
   %b_denom = sitofp i32 %b_last to float
-  %b_theta = fdiv float 0x400921FB60000000, %b_denom ; Pi / (valence - 1)
+  %b_theta = fdiv float f0x40490FDB, %b_denom ; Pi / (valence - 1)
   %b_st = call float @lml_sinf(float %b_theta)
   %b_ct = call float @lml_cosf(float %b_theta)
   %b_2ct = fmul float 2.0, %b_ct
@@ -1411,7 +1411,7 @@ in_tangents_loop:
 
 in_tangents_step:
   %ijf = sitofp i32 %ij to float
-  %i_num = fmul float 0x401921FB60000000, %ijf ; 2 * Pi * j
+  %i_num = fmul float f0x40C90FDB, %ijf ; 2 * Pi * j
   %i_ang = fdiv float %i_num, %in_valf
   %i_cs = call float @lml_cosf(float %i_ang)
   %i_sn = call float @lml_sinf(float %i_ang)
@@ -2052,9 +2052,9 @@ tri_step:
   %d20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %pt2, %struct.Vec3f %pt0)
 
   ; Split iff all edges finite and max(d01, d12, d20) >= max_dist (exact pbrt-v4 match)
-  %f01 = fcmp olt float %d01, 0x7FF0000000000000
-  %f12 = fcmp olt float %d12, 0x7FF0000000000000
-  %f20 = fcmp olt float %d20, 0x7FF0000000000000
+  %f01 = fcmp olt float %d01, f0x7F800000
+  %f12 = fcmp olt float %d12, f0x7F800000
+  %f20 = fcmp olt float %d20, f0x7F800000
   %f012 = and i1 %f01, %f12
   %all_fin = and i1 %f012, %f20
   %s01 = fcmp oge float %d01, %max_dist
@@ -2750,9 +2750,9 @@ ser_check_d:
   %sd01 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %spt0, %struct.Vec3f %spt1)
   %sd12 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %spt1, %struct.Vec3f %spt2)
   %sd20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %spt2, %struct.Vec3f %spt0)
-  %sf01 = fcmp olt float %sd01, 0x7FF0000000000000
-  %sf12 = fcmp olt float %sd12, 0x7FF0000000000000
-  %sf20 = fcmp olt float %sd20, 0x7FF0000000000000
+  %sf01 = fcmp olt float %sd01, f0x7F800000
+  %sf12 = fcmp olt float %sd12, f0x7F800000
+  %sf20 = fcmp olt float %sd20, f0x7F800000
   %sf012 = and i1 %sf01, %sf12
   %sall_f = and i1 %sf012, %sf20
   %ss01 = fcmp oge float %sd01, %max_dist
@@ -3443,7 +3443,7 @@ len:
   %m0 = call float @llvm.maxnum.f32(float %abx, float %aby)
   %m = call float @llvm.maxnum.f32(float %m0, float %abz)
   %is_z = fcmp oeq float %m, 0.0
-  %not_fin = fcmp uge float %m, 0x7FF0000000000000
+  %not_fin = fcmp uge float %m, f0x7F800000
   %ret_m = or i1 %is_z, %not_fin
   br i1 %ret_m, label %done_m, label %chk_rng
 
@@ -3451,8 +3451,8 @@ done_m:
   ret float %m
 
 chk_rng:
-  %ge_lo = fcmp oge float %m, 0x3C30000000000000 ; 2^-60 (exact in FP32 & FP64)
-  %le_hi = fcmp ole float %m, 0x43B0000000000000 ; 2^60  (exact in FP32 & FP64)
+  %ge_lo = fcmp oge float %m, f0x21800000 ; 2^-60 (exact in FP32 & FP64)
+  %le_hi = fcmp ole float %m, f0x5D800000 ; 2^60  (exact in FP32 & FP64)
   %fast_ok = and i1 %ge_lo, %le_hi
   br i1 %fast_ok, label %fast, label %scaled
 
@@ -3492,7 +3492,7 @@ ret_zero:
 
 chk_el:
   %el_pos = fcmp ogt float %edge_length, 0.0
-  %el_fin = fcmp olt float %edge_length, 0x7FF0000000000000
+  %el_fin = fcmp olt float %edge_length, f0x7F800000
   %el_ok = and i1 %el_pos, %el_fin
   br i1 %el_ok, label %prep, label %ret_orig
 
@@ -3542,9 +3542,9 @@ calc:
   %d01 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p0, %struct.Vec3f %p1)
   %d12 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p1, %struct.Vec3f %p2)
   %d20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p2, %struct.Vec3f %p0)
-  %f01 = fcmp olt float %d01, 0x7FF0000000000000
-  %f12 = fcmp olt float %d12, 0x7FF0000000000000
-  %f20 = fcmp olt float %d20, 0x7FF0000000000000
+  %f01 = fcmp olt float %d01, f0x7F800000
+  %f12 = fcmp olt float %d12, f0x7F800000
+  %f20 = fcmp olt float %d20, f0x7F800000
   %f012 = and i1 %f01, %f12
   %all_fin = and i1 %f012, %f20
   %d012 = call float @llvm.maxnum.f32(float %d01, float %d12)
@@ -4553,9 +4553,9 @@ dfs_pop:
   %d20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p2, %struct.Vec3f %p0)
 
   ; Split iff all edges finite, any edge >= edge_length, depth < 32, and stack depth < 254
-  %f01 = fcmp olt float %d01, 0x7FF0000000000000
-  %f12 = fcmp olt float %d12, 0x7FF0000000000000
-  %f20 = fcmp olt float %d20, 0x7FF0000000000000
+  %f01 = fcmp olt float %d01, f0x7F800000
+  %f12 = fcmp olt float %d12, f0x7F800000
+  %f20 = fcmp olt float %d20, f0x7F800000
   %f012 = and i1 %f01, %f12
   %all_fin = and i1 %f012, %f20
   %s01 = fcmp oge float %d01, %edge_length

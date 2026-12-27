@@ -323,7 +323,7 @@ entry:
   %chains = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 43
   %large = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 44
   store i32 1000, ptr %chains, align 4
-  store float 0x3FD3333340000000, ptr %large, align 4
+  store float f0x3E99999A, ptr %large, align 4
   store i32 0, ptr %f2, align 4  ; ZSobol
   store i32 16, ptr %f3, align 4 ; 16 spp
   %randomization = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 45
@@ -347,12 +347,12 @@ entry:
   store i32 720, ptr %fh, align 4
   store i32 1280, ptr %fx1, align 4
   store i32 720, ptr %fy1, align 4
-  store float 0x7FF0000000000000, ptr %fmc, align 4
+  store float f0x7F800000, ptr %fmc, align 4
   call void @pbrt_filter_init_default(ptr %fflt)
 
   ; Default Camera: Perspective, fov 90, identity transform
   call void @pbrt_xform_identity(ptr %id_xf)
-  call void @pbrt_camera_init(ptr %f0, i32 0, ptr %id_xf, float 90.0, i32 1280, i32 720, float 0.0, float 0x412E848000000000, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  call void @pbrt_camera_init(ptr %f0, i32 0, ptr %id_xf, float 90.0, i32 1280, i32 720, float 0.0, float f0x49742400, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
 
   ; Material 0: default diffuse (0.5, 0.5, 0.5)
   %msz_p = getelementptr %struct.PbrtMaterial, ptr null, i64 1

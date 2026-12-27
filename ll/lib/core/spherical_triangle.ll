@@ -41,7 +41,7 @@ entry:
   %sum = fadd float %a, %b
   %num = fmul float %u, %sum
   %x = fdiv float %num, %den
-  %result = call float @llvm.minnum.f32(float %x, float 0x3FEFFFFFE0000000)
+  %result = call float @llvm.minnum.f32(float %x, float f0x3F7FFFFF)
   ret float %result
 }
 
@@ -125,14 +125,14 @@ entry:
   %d = fsub float 1.0, %x
   %half = fmul float %d, 0.5
   %t = select i1 %small, float %sq, float %half
-  %m0 = fmul float %t, 0x3FA596D280000000
-  %p0 = fadd float %m0, 0x3F98C283C0000000
+  %m0 = fmul float %t, f0x3D2CB694
+  %p0 = fadd float %m0, f0x3CC6141E
   %m1 = fmul float %t, %p0
-  %p1 = fadd float %m1, 0x3FA747E4A0000000
+  %p1 = fadd float %m1, f0x3D3A3F25
   %m2 = fmul float %t, %p1
-  %p2 = fadd float %m2, 0x3FB3301E40000000
+  %p2 = fadd float %m2, f0x3D9980F2
   %m3 = fmul float %t, %p2
-  %p3 = fadd float %m3, 0x3FC5555C80000000
+  %p3 = fadd float %m3, f0x3E2AAAE4
   %r = fmul float %t, %p3
   br i1 %small, label %direct, label %reduce
 direct:
@@ -151,12 +151,12 @@ reduce:
   %twice = fadd float %root, %root
   %product = fmul float %twice, %r
   %tail = fadd float %lo, %lo
-  %delta = fsub float 0xBE6777A5C0000000, %tail
+  %delta = fsub float f0xB33BBD2E, %tail
   %corr = fsub float %product, %delta
   %head = fadd float %hi, %hi
-  %base = fsub float 0x3FE921FB60000000, %head
+  %base = fsub float f0x3F490FDB, %head
   %rest = fsub float %corr, %base
-  %result = fsub float 0x3FE921FB60000000, %rest
+  %result = fsub float f0x3F490FDB, %rest
   ret float %result
 }
 
@@ -172,7 +172,7 @@ entry:
   %x = fmul float %len, 0.5
   %half = call float @chord_asin(float %x)
   %theta = fadd float %half, %half
-  %supp = fsub float 0x400921FB60000000, %theta
+  %supp = fsub float f0x40490FDB, %theta
   %angle = select i1 %obtuse, float %supp, float %theta
   ret float %angle
 }
@@ -227,7 +227,7 @@ entry:
   %y = extractvalue %struct.Vec2f %u, 1
   %one_m_x = fsub float 1.0, %x
   %hi = fmul float %x, %sum
-  %ap_pi.mul = fmul float %one_m_x, 0x400921FB60000000
+  %ap_pi.mul = fmul float %one_m_x, f0x40490FDB
   %ap_pi = fadd float %ap_pi.mul, %hi
   %sc = call { float, float } @lml_sampling_sincosf(float %alpha)
   %sa = extractvalue { float, float } %sc, 0
@@ -273,7 +273,7 @@ entry:
   %valid = fcmp one float %div, 0.0
   br i1 %valid, label %solve, label %center
 center:
-  ret %struct.Vec3f { float 0x3FD5555560000000, float 0x3FD5555560000000, float 0x3FD5555560000000 }
+  ret %struct.Vec3f { float f0x3EAAAAAB, float f0x3EAAAAAB, float f0x3EAAAAAB }
 solve:
   %rd = fdiv float 1.0, %div
   %s = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p, %struct.Vec3f %v0)
@@ -316,7 +316,7 @@ entry:
   %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %unit)
   %cp = select i1 %flip, %struct.Vec3f %neg, %struct.Vec3f %unit
   %dot = call float @pbrt_vec3_dot(%struct.Vec3f %a, %struct.Vec3f %cp)
-  %near_a = fcmp ogt float %dot, 0x3FEFFFFCC0000000 ; cos(0.1 degrees)
+  %near_a = fcmp ogt float %dot, f0x3F7FFFE6 ; cos(0.1 degrees)
   br i1 %near_a, label %invert_arc, label %subtriangle
 subtriangle:
   %cpb = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %cp, %struct.Vec3f %b)
@@ -337,7 +337,7 @@ invert_area:
   %gamma = call float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %n_acp, %struct.Vec3f %m_cpb)
   %t = fadd float %alpha, %beta
   %sum = fadd float %t, %gamma
-  %ap = fsub float %sum, 0x400921FB60000000
+  %ap = fsub float %sum, f0x40490FDB
   %ratio = fdiv float %ap, %area
   br label %invert_arc
 invert_arc:
@@ -380,8 +380,8 @@ entry:
   %half = call float @lml_atan2f(float %det, float %den)
   %twice = fmul float 2.0, %half
   %omega = call float @llvm.fabs.f32(float %twice)
-  %large = fcmp oge float %omega, 0x3F33A92A40000000 ; 0.0003 sr
-  %small = fcmp ole float %omega, 0x4018E147A0000000 ; 6.22 sr
+  %large = fcmp oge float %omega, f0x399D4952 ; 0.0003 sr
+  %small = fcmp ole float %omega, f0x40C70A3D ; 6.22 sr
   %stable = and i1 %large, %small
   br i1 %stable, label %angles, label %fallback
 angles:
@@ -398,7 +398,7 @@ angles:
   %gamma = call float @tri_angle(%struct.Vec3f %n_ca, %struct.Vec3f %m_bc)
   %t = fadd float %alpha, %beta
   %sum = fadd float %t, %gamma
-  %area = fsub float %sum, 0x400921FB60000000
+  %area = fsub float %sum, f0x40490FDB
   %valid = fcmp ogt float %area, 0.0
   br i1 %valid, label %warp, label %fallback
 fallback:
@@ -415,9 +415,9 @@ cosine:
   %aa = call float @llvm.fabs.f32(float %da)
   %bb = call float @llvm.fabs.f32(float %db)
   %cc = call float @llvm.fabs.f32(float %dc)
-  %wa = call float @llvm.maxnum.f32(float %aa, float 0x3F847AE140000000)
-  %wb = call float @llvm.maxnum.f32(float %bb, float 0x3F847AE140000000)
-  %wc = call float @llvm.maxnum.f32(float %cc, float 0x3F847AE140000000)
+  %wa = call float @llvm.maxnum.f32(float %aa, float f0x3C23D70A)
+  %wb = call float @llvm.maxnum.f32(float %bb, float f0x3C23D70A)
+  %wc = call float @llvm.maxnum.f32(float %cc, float f0x3C23D70A)
   br i1 %sample, label %forward, label %reverse
 forward:
   %ux = extractvalue %struct.Vec2f %u, 0

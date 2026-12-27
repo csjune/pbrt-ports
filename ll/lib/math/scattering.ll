@@ -351,13 +351,13 @@ define dso_local %struct.TrowbridgeReitz @pbrt_tr_regularize(%struct.TrowbridgeR
 entry:
   %ax = extractvalue %struct.TrowbridgeReitz %tr, 0
   %ay = extractvalue %struct.TrowbridgeReitz %tr, 1
-  %lx = fcmp olt float %ax, 0x3FD3333340000000 ; 0.3f
+  %lx = fcmp olt float %ax, f0x3E99999A ; 0.3f
   %ax2 = fmul float %ax, 2.0
-  %axc = call float @pbrt_clampf(float %ax2, float 0x3FB99999A0000000, float 0x3FD3333340000000) ; [0.1f, 0.3f]
+  %axc = call float @pbrt_clampf(float %ax2, float f0x3DCCCCCD, float f0x3E99999A) ; [0.1f, 0.3f]
   %ax_r = select i1 %lx, float %axc, float %ax
-  %ly = fcmp olt float %ay, 0x3FD3333340000000 ; 0.3f
+  %ly = fcmp olt float %ay, f0x3E99999A ; 0.3f
   %ay2 = fmul float %ay, 2.0
-  %ayc = call float @pbrt_clampf(float %ay2, float 0x3FB99999A0000000, float 0x3FD3333340000000) ; [0.1f, 0.3f]
+  %ayc = call float @pbrt_clampf(float %ay2, float f0x3DCCCCCD, float f0x3E99999A) ; [0.1f, 0.3f]
   %ay_r = select i1 %ly, float %ayc, float %ay
   %t0 = insertvalue %struct.TrowbridgeReitz undef, float %ax_r, 0
   %t1 = insertvalue %struct.TrowbridgeReitz %t0, float %ay_r, 1
@@ -395,7 +395,7 @@ entry:
   %wz = extractvalue %struct.Vec3f %wm, 2
   %c2 = fmul float %wz, %wz
   %c4 = fmul float %c2, %c2
-  %grazing = fcmp olt float %c4, 0x3C9CD2B2A0000000
+  %grazing = fcmp olt float %c4, f0x24E69595
   %bad_ax = fcmp ule float %ax, 0.0
   %bad_ay = fcmp ule float %ay, 0.0
   %bad_a = or i1 %bad_ax, %bad_ay
@@ -416,7 +416,7 @@ eval:
   %t.prod = fmul float %tan2, %xy
   %t = fadd float %t.prod, 1.0
   %t2 = fmul float %t, %t
-  %u = fmul float 0x400921FB60000000, %ax
+  %u = fmul float f0x40490FDB, %ax
   %v = fmul float %u, %ay
   %base = fmul float %v, %c4
   %den = fmul float %base, %t2
@@ -430,7 +430,7 @@ entry:
   %c2 = fmul float %wz, %wz
   %a = call { float, float, float } @tr_angles(%struct.Vec3f %w, float %c2)
   %tan2 = extractvalue { float, float, float } %a, 0
-  %inf = fcmp oeq float %tan2, 0x7FF0000000000000
+  %inf = fcmp oeq float %tan2, f0x7F800000
   br i1 %inf, label %ret0, label %eval
 ret0:
   ret float 0.0
@@ -512,7 +512,7 @@ entry:
   %wh = select i1 %negz, %struct.Vec3f %nwh0, %struct.Vec3f %wh0
   %whz = extractvalue %struct.Vec3f %wh, 2
   ; Avoid normalizing a near-zero cross product at the pole.
-  %tilted = fcmp olt float %whz, 0x3FEFFFEB00000000
+  %tilted = fcmp olt float %whz, f0x3F7FFF58
   br i1 %tilted, label %basis, label %warp
 basis:
   %t = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f { float 0.0, float 0.0, float 1.0 }, %struct.Vec3f %wh)
@@ -563,7 +563,7 @@ warp:
   ; Unstretch back to ellipsoid (wm.z > 0 matching pbrt-v4, with rz*rz rounded separately)
   %fx = fmul float %ax, %nhx
   %fy = fmul float %ay, %nhy
-  %fz = call float @pbrt_clampf(float %nhz, float 0x3EB0C6F7A0000000, float 0x7FF0000000000000)
+  %fz = call float @pbrt_clampf(float %nhz, float f0x358637BD, float f0x7F800000)
   %fy2 = fmul float %fy, %fy
   %xy2.prod = fmul float %fx, %fx
   %xy2 = fadd float %xy2.prod, %fy2
@@ -592,9 +592,9 @@ define dso_local float @pbrt_hg_p(float %cos_theta, float %g_in) nounwind memory
 entry:
   %g_nan = fcmp uno float %g_in, %g_in
   %g0 = select i1 %g_nan, float 0.0, float %g_in
-  %g = call float @pbrt_clampf(float %g0, float 0xBFEFAE1480000000, float 0x3FEFAE1480000000)
+  %g = call float @pbrt_clampf(float %g0, float f0xBF7D70A4, float f0x3F7D70A4)
   %num = call float @hg_one_minus_square(float %g)
-  %n = fmul float 0x3FB45F3060000000, %num
+  %n = fmul float f0x3DA2F983, %num
   %one_plus_prod = fmul float %g, %g
   %one_plus = fadd float 1.0, %one_plus_prod
   %twog = fmul float 2.0, %g
@@ -610,12 +610,12 @@ define dso_local float @pbrt_hg_sample(%struct.Vec3f %wo, float %g_in, %struct.V
 entry:
   %g_nan = fcmp uno float %g_in, %g_in
   %g0 = select i1 %g_nan, float 0.0, float %g_in
-  %g = call float @pbrt_clampf(float %g0, float 0xBFEFAE1480000000, float 0x3FEFAE1480000000) ; [-0.99, 0.99]
+  %g = call float @pbrt_clampf(float %g0, float f0xBF7D70A4, float f0x3F7D70A4) ; [-0.99, 0.99]
   %u0_raw = extractvalue %struct.Vec2f %u, 0
   %u1 = extractvalue %struct.Vec2f %u, 1
   %u0 = call float @pbrt_clampf(float %u0_raw, float 0.0, float 1.0)
   %ag = call float @llvm.fabs.f32(float %g)
-  %iso = fcmp olt float %ag, 0x3F50624DE0000000 ; 1e-3
+  %iso = fcmp olt float %ag, f0x3A83126F ; 1e-3
   br i1 %iso, label %do_iso, label %do_aniso
 do_iso:
   %u02 = fmul float 2.0, %u0
@@ -647,7 +647,7 @@ build_dir:
   %s2_prod = fmul float %nct, %ct_raw
   %s2 = fadd float 1.0, %s2_prod
   %st = call float @lml_safe_sqrtf(float %s2)
-  %phi = fmul float 0x401921FB60000000, %u1
+  %phi = fmul float f0x40C90FDB, %u1
   %sincos = call {float, float} @lml_sampling_sincosf(float %phi)
   %sp = extractvalue {float, float} %sincos, 0
   %cp = extractvalue {float, float} %sincos, 1

@@ -7,21 +7,11 @@ import struct
 import sys
 from pathlib import Path
 
+from fhex import f32_hex, f64_hex
+
 PBRT_V4 = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PBRT_V4_UTIL", "../v4/src/pbrt/util"))
 OUT_DIR = Path(__file__).resolve().parent.parent / "lib/data"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def f32_hex(val: float) -> str:
-    f = struct.unpack(">f", struct.pack(">f", val))[0]
-    d = struct.unpack(">Q", struct.pack(">d", f))[0]
-    assert (d & ((1 << 29) - 1)) == 0
-    return f"0x{d:016X}"
-
-
-def f64_hex(val: float) -> str:
-    d = struct.unpack(">Q", struct.pack(">d", val))[0]
-    return f"0x{d:016X}"
 
 
 def bytes_to_ir_cstr(raw: bytes) -> str:

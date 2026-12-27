@@ -185,7 +185,7 @@ finish:
   %dn = call float @pbrt_dot_normal(%struct.Vec3f %d, %struct.Vec3f %n)
   %going_out = fcmp ogt float %dn, 0.0
   %med = select i1 %going_out, i32 %out_m, i32 %in_m
-  store float 0x3FEFFF2E40000000, ptr %out_tmax, align 4 ; 1 - 1e-4
+  store float f0x3F7FF972, ptr %out_tmax, align 4 ; 1 - 1e-4
   %r0 = insertvalue %struct.Ray poison, %struct.Vec3f %o, 0
   %r1 = insertvalue %struct.Ray %r0, %struct.Vec3f %d, 1
   %r2 = insertvalue %struct.Ray %r1, float 0.0, 2
@@ -306,10 +306,10 @@ project:
   %y2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %y)
   %ox2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %ox)
   %oy2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %oy)
-  %x_ok = fcmp ole float %x2, 0x4341C37940000000 ; 1e16f
-  %y_ok = fcmp ole float %y2, 0x4341C37940000000
-  %ox_ok = fcmp ole float %ox2, 0x4341C37940000000
-  %oy_ok = fcmp ole float %oy2, 0x4341C37940000000
+  %x_ok = fcmp ole float %x2, f0x5A0E1BCA ; 1e16f
+  %y_ok = fcmp ole float %y2, f0x5A0E1BCA
+  %ox_ok = fcmp ole float %ox2, f0x5A0E1BCA
+  %oy_ok = fcmp ole float %oy2, f0x5A0E1BCA
   %dirs_ok = and i1 %x_ok, %y_ok
   %origins_ok = and i1 %ox_ok, %oy_ok
   %ok = and i1 %dirs_ok, %origins_ok

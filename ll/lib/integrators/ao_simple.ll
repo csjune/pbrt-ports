@@ -242,13 +242,13 @@ ao_init:
   %extra_i = load i32, ptr %ei_p, align 4
   %extra_f = load float, ptr %ef_p, align 4
   %has_md = fcmp ogt float %extra_f, 0.0
-  %max_dist = select i1 %has_md, float %extra_f, float 0x7FF0000000000000
+  %max_dist = select i1 %has_md, float %extra_f, float f0x7F800000
   %use_cos = icmp eq i32 %extra_i, 0
   br label %retry
 
 retry:
   %ro = phi %struct.Vec3f [ %ro0, %ao_init ], [ %iro, %iface_pass ]
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd0, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd0, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %chk_mat, label %ret0
 
@@ -293,7 +293,7 @@ samp_unif:
 
 test_occ:
   %wi_loc = phi %struct.Vec3f [ %wi_c, %samp_cos ], [ %wi_u, %samp_unif ]
-  %pdf = phi float [ %pdf_c, %samp_cos ], [ 0x3FC45F3060000000, %samp_unif ] ; 1/(2*pi)
+  %pdf = phi float [ %pdf_c, %samp_cos ], [ f0x3E22F983, %samp_unif ] ; 1/(2*pi)
   %pdf_ok = fcmp ogt float %pdf, 0.0
   br i1 %pdf_ok, label %trace_ao, label %ret0
 
@@ -319,9 +319,9 @@ eval_illum:
   %vil = call <4 x float> @pbrt_densely_sampled_eval4(ptr %il, <4 x float> %lams)
 
   ; illumScale * illuminant(lambda) * dot(wi, n) / (pi * pdf)
-  %pi_pdf = fmul float 0x400921FB60000000, %pdf
+  %pi_pdf = fmul float f0x40490FDB, %pdf
   %w0 = fdiv float %cos_t, %pi_pdf
-  %w = fmul float %w0, 0x3F832A7320000000 ; 1 / CIE_Y_integral (106.856895)
+  %w = fmul float %w0, f0x3C195399 ; 1 / CIE_Y_integral (106.856895)
   %vw = call <4 x float> @splat4(float %w)
   %res = fmul <4 x float> %vil, %vw
   ret <4 x float> %res
@@ -553,7 +553,7 @@ ret_cur:
   ret <4 x float> %L
 
 trace:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %on_miss
 
@@ -831,7 +831,7 @@ hemisphere:
   br label %uniform_eval
 uniform_eval:
   %wi_un = phi %struct.Vec3f [ %ws, %sphere ], [ %folded, %hemisphere ]
-  %pdf_un = phi float [ 0x3FB45F3060000000, %sphere ], [ 0x3FC45F3060000000, %hemisphere ]
+  %pdf_un = phi float [ f0x3DA2F983, %sphere ], [ f0x3E22F983, %hemisphere ]
   %f_un = call <4 x float> @pbrt_bsdf_f_diff(ptr %mats, i32 %mat_id, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec3f %si_dp, %struct.Vec2f %si_uv, %struct.TextureDiffs %uvd, %struct.Vec3f %si_wo, %struct.Vec3f %wi_un, <4 x float> %lams, i32 0)
   %cos_un = call float @pbrt_abs_dot_normal(%struct.Vec3f %wi_un, %struct.Vec3f %si_ns)
   %vcos_un = call <4 x float> @splat4(float %cos_un)
@@ -1086,7 +1086,7 @@ walk_loop:
   %ro = phi %struct.Vec3f [ %ro0, %rw_init ], [ %nro, %step_dir ], [ %iro, %iface_pass ]
   %rd = phi %struct.Vec3f [ %rd0, %rw_init ], [ %nrd, %step_dir ], [ %rd, %iface_pass ]
 
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %on_miss
 
@@ -1222,7 +1222,7 @@ rw_after_bump:
   br i1 %is_fblk, label %ret_emit, label %step_dir
 
 step_dir:
-  %fourpi = call <4 x float> @splat4(float 0x402921FB60000000) ; 4*pi = 1 / UniformSpherePDF
+  %fourpi = call <4 x float> @splat4(float f0x41490FDB) ; 4*pi = 1 / UniformSpherePDF
   %b0 = fmul <4 x float> %beta, %fcos
   %beta_next = fmul <4 x float> %b0, %fourpi
   %nray = call %struct.Ray @pbrt_spawn_ray(ptr %si, %struct.Vec3f %wp)
@@ -1516,7 +1516,7 @@ dv_emit:
 dv_vis:
   %dv_o = call %struct.Vec3f @pbrt_offset_ray_origin(%struct.Vec3f %le_p, %struct.Vec3f %perr, %struct.Vec3f %le_n, %struct.Vec3f %c0_dir)
   %dv_d = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %c0_pl, %struct.Vec3f %dv_o)
-  %dv_occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %dv_o, %struct.Vec3f %dv_d, float 0x3FEFFF2E40000000)
+  %dv_occ = call i32 @pbrt_bvh_intersect_p(ptr %bvh, %struct.Vec3f %dv_o, %struct.Vec3f %dv_d, float f0x3F7FF972)
   %dv_ok = icmp eq i32 %dv_occ, 0
   br i1 %dv_ok, label %dv_splat, label %start_trace
 dv_splat:
@@ -1568,7 +1568,7 @@ walk_loop:
   br i1 %is_bblk, label %done, label %trace_lp
 
 trace_lp:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %done
 

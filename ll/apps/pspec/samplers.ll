@@ -802,7 +802,7 @@ h_loop:
 h_step:
   %hi64 = sext i32 %hi to i64
   %hx = call float @lml_radical_inverse_with_base_f32(i64 2, i64 9223372036854775805, float 0.5, i64 %hi64)
-  %hy = call float @lml_radical_inverse_with_base_f32(i64 3, i64 6148914691236517202, float 0x3FD5555560000000, i64 %hi64)
+  %hy = call float @lml_radical_inverse_with_base_f32(i64 3, i64 6148914691236517202, float f0x3EAAAAAB, i64 %hi64)
   %hb = shl i64 %hi64, 1
   %hb1 = add i64 %hb, 1
   %hxp = getelementptr float, ptr %out_pts, i64 %hb
@@ -904,8 +904,8 @@ hp2_s:
 hp_b3:
   %rf2 = uitofp i64 %r2 to float
   %vx2_0 = fmul float %im2, %rf2
-  %ov2 = fcmp ogt float %vx2_0, 0x3FEFFFFFE0000000
-  %hpx = select i1 %ov2, float 0x3FEFFFFFE0000000, float %vx2_0
+  %ov2 = fcmp ogt float %vx2_0, f0x3F7FFFFF
+  %hpx = select i1 %ov2, float f0x3F7FFFFF, float %vx2_0
   br label %hp3_l
 hp3_l:
   %a3 = phi i64 [ %hpi64, %hp_b3 ], [ %a3n, %hp3_s ]
@@ -930,14 +930,14 @@ hp3_s:
   %pv3_64 = zext i16 %pv3 to i64
   %r3_0 = mul i64 %r3, 3
   %r3n = add i64 %r3_0, %pv3_64
-  %im3n = fmul float %im3, 0x3FD5555560000000
+  %im3n = fmul float %im3, f0x3EAAAAAB
   %di3n = add i32 %di3, 1
   br label %hp3_l
 hp_store:
   %rf3 = uitofp i64 %r3 to float
   %vy3_0 = fmul float %im3, %rf3
-  %ov3 = fcmp ogt float %vy3_0, 0x3FEFFFFFE0000000
-  %hpy = select i1 %ov3, float 0x3FEFFFFFE0000000, float %vy3_0
+  %ov3 = fcmp ogt float %vy3_0, f0x3F7FFFFF
+  %hpy = select i1 %ov3, float f0x3F7FFFFF, float %vy3_0
   %hpb = shl i64 %hpi64, 1
   %hpb1 = add i64 %hpb, 1
   %hpxp = getelementptr float, ptr %out_pts, i64 %hpb
@@ -1089,10 +1089,10 @@ pmj_step:
   %uy1m = fsub float %uy1, 1.0
   %ux2 = select i1 %gx1, float %ux1m, float %ux1
   %uy2 = select i1 %gy1, float %uy1m, float %uy1
-  %ox = fcmp ogt float %ux2, 0x3FEFFFFFE0000000
-  %oy = fcmp ogt float %uy2, 0x3FEFFFFFE0000000
-  %uxf = select i1 %ox, float 0x3FEFFFFFE0000000, float %ux2
-  %uyf = select i1 %oy, float 0x3FEFFFFFE0000000, float %uy2
+  %ox = fcmp ogt float %ux2, f0x3F7FFFFF
+  %oy = fcmp ogt float %uy2, f0x3F7FFFFF
+  %uxf = select i1 %ox, float f0x3F7FFFFF, float %ux2
+  %uyf = select i1 %oy, float f0x3F7FFFFF, float %uy2
   %pb = shl i64 %pi64, 1
   %pb1 = add i64 %pb, 1
   %pxp = getelementptr float, ptr %out_pts, i64 %pb

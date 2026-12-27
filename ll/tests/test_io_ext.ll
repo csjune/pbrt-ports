@@ -241,9 +241,9 @@ verify:
   %c0 = load float, ptr %p0, align 4
   %c1 = load float, ptr %p1, align 4
   %c2 = load float, ptr %p2, align 4
-  %kc0 = call i1 @ie_near(float %c0, float 0x3FCE000000000000, float 0x3EE4F8B580000000)
-  %kc1 = call i1 @ie_near(float %c1, float 0x3FE06665E0000000, float 0x3EE4F8B580000000)
-  %kc2 = call i1 @ie_near(float %c2, float 0x3FE07059A0000000, float 0x3EE4F8B580000000)
+  %kc0 = call i1 @ie_near(float %c0, float f0x3E700000, float f0x3727C5AC)
+  %kc1 = call i1 @ie_near(float %c1, float f0x3F03332F, float f0x3727C5AC)
+  %kc2 = call i1 @ie_near(float %c2, float f0x3F0382CD, float f0x3727C5AC)
   call void @ie_check(i1 %kc0)
   call void @ie_check(i1 %kc1)
   call void @ie_check(i1 %kc2)
@@ -253,9 +253,9 @@ verify:
   %v00_r = load float, ptr %p0, align 4
   %v00_g = load float, ptr %p1, align 4
   %v00_b = load float, ptr %p2, align 4
-  %kp0 = call i1 @ie_near(float %v00_r, float 0.0, float 0x3EB0C6F7A0000000)
-  %kp1 = call i1 @ie_near(float %v00_g, float 0x3FC99999A0000000, float 0x3EE4F8B580000000)
-  %kp2 = call i1 @ie_near(float %v00_b, float 0.5, float 0x3EB0C6F7A0000000)
+  %kp0 = call i1 @ie_near(float %v00_r, float 0.0, float f0x358637BD)
+  %kp1 = call i1 @ie_near(float %v00_g, float f0x3E4CCCCD, float f0x3727C5AC)
+  %kp2 = call i1 @ie_near(float %v00_b, float 0.5, float f0x358637BD)
   call void @ie_check(i1 %kp0)
   call void @ie_check(i1 %kp1)
   call void @ie_check(i1 %kp2)
@@ -265,9 +265,9 @@ verify:
   %v88_r = load float, ptr %p0, align 4
   %v88_g = load float, ptr %p1, align 4
   %v88_b = load float, ptr %p2, align 4
-  %kp3 = call i1 @ie_near(float %v88_r, float 0.25, float 0x3EB0C6F7A0000000)
-  %kp4 = call i1 @ie_near(float %v88_g, float 0x3FE1111120000000, float 0x3F1A36E2E0000000)
-  %kp5 = call i1 @ie_near(float %v88_b, float 0x3FECA9E6E0000000, float 0x3F1A36E2E0000000)
+  %kp3 = call i1 @ie_near(float %v88_r, float 0.25, float f0x358637BD)
+  %kp4 = call i1 @ie_near(float %v88_g, float f0x3F088889, float f0x38D1B717)
+  %kp5 = call i1 @ie_near(float %v88_b, float f0x3F654F37, float f0x38D1B717)
   call void @ie_check(i1 %kp3)
   call void @ie_check(i1 %kp4)
   call void @ie_check(i1 %kp5)
@@ -276,20 +276,20 @@ verify:
   %g3 = call i32 @pbrt_ptex_get_pixel(ptr %pt, i32 3, i32 15, i32 15, i32 0, i32 3, ptr %p0)
   %v3_r = load float, ptr %p0, align 4
   %v3_g = load float, ptr %p1, align 4
-  %kp6 = call i1 @ie_near(float %v3_r, float 0x3FF11999A0000000, float 0x3F1A36E2E0000000) ; 1.06875
-  %kp7 = call i1 @ie_near(float %v3_g, float 0x3FEA666660000000, float 0x3F1A36E2E0000000) ; 0.825
+  %kp6 = call i1 @ie_near(float %v3_r, float f0x3F88CCCD, float f0x38D1B717) ; 1.06875
+  %kp7 = call i1 @ie_near(float %v3_g, float f0x3F533333, float f0x38D1B717) ; 0.825
   call void @ie_check(i1 %kp6)
   call void @ie_check(i1 %kp7)
 
   ; Point & Bilinear eval at texel center (8.5/16 = 0.53125, 8.5/16) matches px(8,8)
   %ep = call i32 @pbrt_ptex_eval_point(ptr %pt, i32 0, float 0.53125, float 0.53125, i32 0, i32 3, ptr %p0)
   %pr0 = load float, ptr %p0, align 4
-  %k_pt = call i1 @ie_near(float %pr0, float 0.25, float 0x3EB0C6F7A0000000)
+  %k_pt = call i1 @ie_near(float %pr0, float 0.25, float f0x358637BD)
   call void @ie_check(i1 %k_pt)
 
   %eb = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 0, float 0.53125, float 0.53125, i32 0, i32 3, ptr %p0)
   %br0 = load float, ptr %p0, align 4
-  %k_bl = call i1 @ie_near(float %br0, float 0.25, float 0x3EB0C6F7A0000000)
+  %k_bl = call i1 @ie_near(float %br0, float 0.25, float f0x358637BD)
   call void @ie_check(i1 %k_bl)
 
   ; Bilinear across bottom edge of face 0 (v=0.0, u=0.53125) blends with adjacent face 1!
@@ -303,7 +303,7 @@ verify:
   ; Filtered eval with wide footprint (>= 1.0) returns face const average
   %ef = call i32 @pbrt_ptex_eval_filtered(ptr %pt, i32 0, float 0.5, float 0.5, float 1.0, float 0.0, float 0.0, float 1.0, i32 0, i32 3, ptr %p0)
   %fr0 = load float, ptr %p0, align 4
-  %k_fl = call i1 @ie_near(float %fr0, float 0x3FCE000000000000, float 0x3EE4F8B580000000)
+  %k_fl = call i1 @ie_near(float %fr0, float f0x3E700000, float f0x3727C5AC)
   call void @ie_check(i1 %k_fl)
 
   ; Filtered intermediate footprint via eval_rgb
@@ -346,15 +346,15 @@ chk_s1:
   ; Face 0 edited const = [128/255, 127/255]
   %gc0 = call i32 @pbrt_ptex_get_face_constant(ptr %pt, i32 0, i32 0, i32 2, ptr %p0)
   %ec0 = load float, ptr %p0, align 4
-  %k_ec = call i1 @ie_near(float %ec0, float 0.5, float 0x3F847AE140000000) ; ~0.502 +- 0.01
+  %k_ec = call i1 @ie_near(float %ec0, float 0.5, float f0x3C23D70A) ; ~0.502 +- 0.01
   call void @ie_check(i1 %k_ec)
 
   ; Face 0 edited DiffZipped pixel (3,3) -> idx 15 -> ch0=255/255=1.0, ch1=0/255=0.0
   %g0 = call i32 @pbrt_ptex_get_pixel(ptr %pt, i32 0, i32 3, i32 3, i32 0, i32 2, ptr %p0)
   %f0r = load float, ptr %p0, align 4
   %f0g = load float, ptr %p1, align 4
-  %kf0 = call i1 @ie_near(float %f0r, float 1.0, float 0x3EB0C6F7A0000000)
-  %kf1 = call i1 @ie_near(float %f0g, float 0.0, float 0x3EB0C6F7A0000000)
+  %kf0 = call i1 @ie_near(float %f0r, float 1.0, float f0x358637BD)
+  %kf1 = call i1 @ie_near(float %f0g, float 0.0, float f0x358637BD)
   call void @ie_check(i1 %kf0)
   call void @ie_check(i1 %kf1)
 
@@ -366,29 +366,29 @@ chk_s1:
   %gt0 = call i32 @pbrt_ptex_get_pixel(ptr %pt, i32 1, i32 0, i32 0, i32 0, i32 2, ptr %p0)
   %t0r = load float, ptr %p0, align 4
   %t0g = load float, ptr %p1, align 4
-  %e20 = fmul float 20.0, 0x3F70101020000000
-  %e40 = fmul float 40.0, 0x3F70101020000000
-  %kt0 = call i1 @ie_near(float %t0r, float %e20, float 0x3EE4F8B580000000)
-  %kt1 = call i1 @ie_near(float %t0g, float %e40, float 0x3EE4F8B580000000)
+  %e20 = fmul float 20.0, f0x3B808081
+  %e40 = fmul float 40.0, f0x3B808081
+  %kt0 = call i1 @ie_near(float %t0r, float %e20, float f0x3727C5AC)
+  %kt1 = call i1 @ie_near(float %t0g, float %e40, float f0x3727C5AC)
   call void @ie_check(i1 %kt0)
   call void @ie_check(i1 %kt1)
 
   %gt1 = call i32 @pbrt_ptex_get_pixel(ptr %pt, i32 1, i32 3, i32 1, i32 0, i32 2, ptr %p0)
   %t1r = load float, ptr %p0, align 4
-  %e80 = fmul float 80.0, 0x3F70101020000000
-  %kt2 = call i1 @ie_near(float %t1r, float %e80, float 0x3EE4F8B580000000)
+  %e80 = fmul float 80.0, f0x3B808081
+  %kt2 = call i1 @ie_near(float %t1r, float %e80, float f0x3727C5AC)
   call void @ie_check(i1 %kt2)
 
   %gt2 = call i32 @pbrt_ptex_get_pixel(ptr %pt, i32 1, i32 1, i32 3, i32 0, i32 2, ptr %p0)
   %t2r = load float, ptr %p0, align 4
-  %e70 = fmul float 70.0, 0x3F70101020000000
-  %kt3 = call i1 @ie_near(float %t2r, float %e70, float 0x3EE4F8B580000000)
+  %e70 = fmul float 70.0, f0x3B808081
+  %kt3 = call i1 @ie_near(float %t2r, float %e70, float f0x3727C5AC)
   call void @ie_check(i1 %kt3)
 
   %gt3 = call i32 @pbrt_ptex_get_pixel(ptr %pt, i32 1, i32 3, i32 3, i32 0, i32 2, ptr %p0)
   %t3r = load float, ptr %p0, align 4
-  %e200 = fmul float 200.0, 0x3F70101020000000
-  %kt4 = call i1 @ie_near(float %t3r, float %e200, float 0x3EE4F8B580000000)
+  %e200 = fmul float 200.0, f0x3B808081
+  %kt4 = call i1 @ie_near(float %t3r, float %e200, float f0x3727C5AC)
   call void @ie_check(i1 %kt4)
 
   ; BorderMode::Black on v: v = 2.5 -> returns 0.0
@@ -400,7 +400,7 @@ chk_s1:
   ; BorderMode::Periodic on u: u = 1.125 == u = 0.125 (tile 0 -> 20/255)
   %eb_per = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 1, float 1.125, float 0.125, i32 0, i32 2, ptr %p0)
   %prv = load float, ptr %p0, align 4
-  %k_per = call i1 @ie_near(float %prv, float %e20, float 0x3EE4F8B580000000)
+  %k_per = call i1 @ie_near(float %prv, float %e20, float f0x3727C5AC)
   call void @ie_check(i1 %k_per)
 
   ; Out-of-bounds faceid returns 0
@@ -424,11 +424,11 @@ chk_tri:
   %ktd = icmp eq i32 %tdt, 2 ; Half
   call void @ie_check(i1 %ktm)
   call void @ie_check(i1 %ktd)
-  %te1 = call i32 @pbrt_ptex_eval_point(ptr %pt, i32 0, float 0x3FB99999A0000000, float 0x3FB99999A0000000, i32 0, i32 1, ptr %p0) ; 0.1, 0.1
+  %te1 = call i32 @pbrt_ptex_eval_point(ptr %pt, i32 0, float f0x3DCCCCCD, float f0x3DCCCCCD, i32 0, i32 1, ptr %p0) ; 0.1, 0.1
   %tv1 = load float, ptr %p0, align 4
   %k_ev = call i1 @ie_near(float %tv1, float 0.5, float 0.0)
   call void @ie_check(i1 %k_ev)
-  %te2 = call i32 @pbrt_ptex_eval_point(ptr %pt, i32 0, float 0x3FC99999A0000000, float 0x3FC99999A0000000, i32 0, i32 1, ptr %p0) ; 0.2, 0.2
+  %te2 = call i32 @pbrt_ptex_eval_point(ptr %pt, i32 0, float f0x3E4CCCCD, float f0x3E4CCCCD, i32 0, i32 1, ptr %p0) ; 0.2, 0.2
   %tv2 = load float, ptr %p0, align 4
   %k_od = call i1 @ie_near(float %tv2, float 0.75, float 0.0)
   call void @ie_check(i1 %k_od)
@@ -460,7 +460,7 @@ entry:
   %s0 = add i32 %i, %j8
   %s1 = add i32 %s0, %k64
   %sf = sitofp i32 %s1 to float
-  %p = fmul float %sf, 0x3F847AE140000000 ; 0.01
+  %p = fmul float %sf, f0x3C23D70A ; 0.01
   %r = fadd float %p, 0.5
   ret float %r
 }
@@ -1763,41 +1763,41 @@ entry:
 
 chk_corners:
   ; Face 0 corner (0.01, 0.01): exact Disney Ptex 2.4 = (0.227375, 0.412500, 0.528080)
-  %e0 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 0, float 0x3F847AE140000000, float 0x3F847AE140000000, i32 0, i32 3, ptr %p0)
+  %e0 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 0, float f0x3C23D70A, float f0x3C23D70A, i32 0, i32 3, ptr %p0)
   %r0 = load float, ptr %p0, align 4
   %g0 = load float, ptr %p1, align 4
   %b0 = load float, ptr %p2, align 4
-  %k00 = call i1 @ie_near(float %r0, float 0x3FCD1A9FC0000000, float 0x3F1A36E2E0000000)
-  %k01 = call i1 @ie_near(float %g0, float 0x3FDA666660000000, float 0x3F1A36E2E0000000)
-  %k02 = call i1 @ie_near(float %b0, float 0x3FE0E60800000000, float 0x3F1A36E2E0000000)
+  %k00 = call i1 @ie_near(float %r0, float f0x3E68D4FE, float f0x38D1B717)
+  %k01 = call i1 @ie_near(float %g0, float f0x3ED33333, float f0x38D1B717)
+  %k02 = call i1 @ie_near(float %b0, float f0x3F073040, float f0x38D1B717)
   call void @ie_check(i1 %k00)
   call void @ie_check(i1 %k01)
   call void @ie_check(i1 %k02)
 
   ; Face 1 corner (0.01, 0.01): exact Disney Ptex 2.4 = (0.427375, 0.412500, 0.587413)
-  %e1 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 1, float 0x3F847AE140000000, float 0x3F847AE140000000, i32 0, i32 3, ptr %p0)
+  %e1 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 1, float f0x3C23D70A, float f0x3C23D70A, i32 0, i32 3, ptr %p0)
   %r1 = load float, ptr %p0, align 4
   %b1 = load float, ptr %p2, align 4
-  %k10 = call i1 @ie_near(float %r1, float 0x3FDB5A1CA0000000, float 0x3F1A36E2E0000000)
-  %k12 = call i1 @ie_near(float %b1, float 0x3FE2CC1660000000, float 0x3F1A36E2E0000000)
+  %k10 = call i1 @ie_near(float %r1, float f0x3EDAD0E5, float f0x38D1B717)
+  %k12 = call i1 @ie_near(float %b1, float f0x3F1660B3, float f0x38D1B717)
   call void @ie_check(i1 %k10)
   call void @ie_check(i1 %k12)
 
   ; Face 2 corner (0.01, 0.01): exact Disney Ptex 2.4 = (0.627375, 0.412500, 0.625345)
-  %e2 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 2, float 0x3F847AE140000000, float 0x3F847AE140000000, i32 0, i32 3, ptr %p0)
+  %e2 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 2, float f0x3C23D70A, float f0x3C23D70A, i32 0, i32 3, ptr %p0)
   %r2 = load float, ptr %p0, align 4
   %b2 = load float, ptr %p2, align 4
-  %k20 = call i1 @ie_near(float %r2, float 0x3FE41374C0000000, float 0x3F1A36E2E0000000)
-  %k22 = call i1 @ie_near(float %b2, float 0x3FE402D380000000, float 0x3F1A36E2E0000000)
+  %k20 = call i1 @ie_near(float %r2, float f0x3F209BA6, float f0x38D1B717)
+  %k22 = call i1 @ie_near(float %b2, float f0x3F20169C, float f0x38D1B717)
   call void @ie_check(i1 %k20)
   call void @ie_check(i1 %k22)
 
   ; Face 3 corner (0.01, 0.01): exact Disney Ptex 2.4 = (0.555375, 0.412500, 0.851778)
-  %e3 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 3, float 0x3F847AE140000000, float 0x3F847AE140000000, i32 0, i32 3, ptr %p0)
+  %e3 = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 3, float f0x3C23D70A, float f0x3C23D70A, i32 0, i32 3, ptr %p0)
   %r3 = load float, ptr %p0, align 4
   %b3 = load float, ptr %p2, align 4
-  %k30 = call i1 @ie_near(float %r3, float 0x3FE1C5A1C0000000, float 0x3F1A36E2E0000000)
-  %k32 = call i1 @ie_near(float %b3, float 0x3FEB41C3E0000000, float 0x3F1A36E2E0000000)
+  %k30 = call i1 @ie_near(float %r3, float f0x3F0E2D0E, float f0x38D1B717)
+  %k32 = call i1 @ie_near(float %b3, float f0x3F5A0E1F, float f0x38D1B717)
   call void @ie_check(i1 %k30)
   call void @ie_check(i1 %k32)
 
@@ -1814,10 +1814,10 @@ chk_per:
   br i1 %ob2, label %do_per, label %done
 
 do_per:
-  %ep = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 1, float 0x3F847AE140000000, float 0.25, i32 0, i32 2, ptr %p0)
+  %ep = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 1, float f0x3C23D70A, float 0.25, i32 0, i32 2, ptr %p0)
   %pv0 = load float, ptr %p0, align 4
-  %e20 = fmul float 20.0, 0x3F70101020000000
-  %kp0 = call i1 @ie_near(float %pv0, float %e20, float 0x3F1A36E2E0000000)
+  %e20 = fmul float 20.0, f0x3B808081
+  %kp0 = call i1 @ie_near(float %pv0, float %e20, float f0x38D1B717)
   call void @ie_check(i1 %kp0)
   call void @pbrt_ptex_free(ptr %pt)
   br label %done
@@ -1871,15 +1871,15 @@ face_loop:
 face_eval:
   %fid0 = add i32 %fi, %tid
   %fid = and i32 %fid0, 3
-  %eok = call i32 @pbrt_ptex_eval_bilinear(ptr @g_mt_ptex, i32 %fid, float 0x3F847AE140000000, float 0x3F847AE140000000, i32 0, i32 3, ptr %p0)
+  %eok = call i32 @pbrt_ptex_eval_bilinear(ptr @g_mt_ptex, i32 %fid, float f0x3C23D70A, float f0x3C23D70A, i32 0, i32 3, ptr %p0)
   %g_v = load float, ptr %p0, align 4
   %is_f0 = icmp eq i32 %fid, 0
   %is_f1 = icmp eq i32 %fid, 1
   %is_f2 = icmp eq i32 %fid, 2
-  %ex0 = select i1 %is_f2, float 0x3FE41374C0000000, float 0x3FE1C5A1C0000000
-  %ex1 = select i1 %is_f1, float 0x3FDB5A1CA0000000, float %ex0
-  %exp_r = select i1 %is_f0, float 0x3FCD1A9FC0000000, float %ex1
-  %nr = call i1 @ie_near(float %g_v, float %exp_r, float 0x3F1A36E2E0000000)
+  %ex0 = select i1 %is_f2, float f0x3F209BA6, float f0x3F0E2D0E
+  %ex1 = select i1 %is_f1, float f0x3EDAD0E5, float %ex0
+  %exp_r = select i1 %is_f0, float f0x3E68D4FE, float %ex1
+  %nr = call i1 @ie_near(float %g_v, float %exp_r, float f0x38D1B717)
   %ok_b = icmp ne i32 %eok, 0
   %good = and i1 %ok_b, %nr
   br i1 %good, label %face_next, label %rec_err1
@@ -2103,7 +2103,7 @@ chk_nv_low:
   %v_nan = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %p_nan)
   %kv_nan = fcmp oeq float %v_nan, 0.25
   call void @ie_check(i1 %kv_nan)
-  %p_big = call %struct.Vec3f @pbrt_vec3_make(float 0x4415AF1D80000000, float 0.0, float 0.0) ; 1e20
+  %p_big = call %struct.Vec3f @pbrt_vec3_make(float f0x60AD78EC, float 0.0, float 0.0) ; 1e20
   %v_big = call float @pbrt_nanovdb_sample_trilinear_index(ptr %grid, %struct.Vec3f %p_big)
   %kv_big = fcmp oeq float %v_big, 0.25
   call void @ie_check(i1 %kv_big)
@@ -2131,7 +2131,7 @@ chk_pt_bn:
   %e_in = call i32 @pbrt_ptex_eval_bilinear(ptr %pt, i32 0, float 0.5, float 0.5, i32 0, i32 1, ptr %px0)
   %v_in = load float, ptr %px0, align 4
   %ke_in = icmp ne i32 %e_in, 0
-  %kv_in = call i1 @ie_near(float %v_in, float 0.5, float 0x3F1A36E2E0000000)
+  %kv_in = call i1 @ie_near(float %v_in, float 0.5, float f0x38D1B717)
   call void @ie_check(i1 %ke_in)
   call void @ie_check(i1 %kv_in)
   ; Outside v_border=Black at v=-0.5 and v=-1.5 -> MUST be 0.0 (NOT bypassed to 0.5 by flag_nbconstant!)

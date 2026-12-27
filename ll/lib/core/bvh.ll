@@ -291,7 +291,7 @@ declare void @pbrt_kdtree_free(ptr)
 define internal float @gamma_const(i32 %n) nounwind memory(none) alwaysinline {
 entry:
   %nf = sitofp i32 %n to float
-  %ne = fmul float %nf, 0x3E70000000000000
+  %ne = fmul float %nf, f0x33800000
   %den = fsub float 1.0, %ne
   %res = fdiv float %ne, %den
   ret float %res
@@ -325,12 +325,12 @@ entry:
 
 define internal <4 x float> @v4_inf_pos() nounwind memory(none) alwaysinline {
 entry:
-  ret <4 x float> <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0.0>
+  ret <4 x float> <float f0x7F800000, float f0x7F800000, float f0x7F800000, float 0.0>
 }
 
 define internal <4 x float> @v4_inf_neg() nounwind memory(none) alwaysinline {
 entry:
-  ret <4 x float> <float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000, float 0.0>
+  ret <4 x float> <float f0xFF800000, float f0xFF800000, float f0xFF800000, float 0.0>
 }
 
 define internal %struct.Bounds3f @v4_to_bounds3(<4 x float> %mn, <4 x float> %mx) nounwind memory(none) alwaysinline {
@@ -476,12 +476,12 @@ done:
 
 define internal %struct.Bounds3f @box_empty() nounwind memory(none) alwaysinline {
 entry:
-  %mn0 = insertvalue %struct.Vec3f undef, float 0x7FF0000000000000, 0
-  %mn1 = insertvalue %struct.Vec3f %mn0, float 0x7FF0000000000000, 1
-  %mn = insertvalue %struct.Vec3f %mn1, float 0x7FF0000000000000, 2
-  %mx0 = insertvalue %struct.Vec3f undef, float 0xFFF0000000000000, 0
-  %mx1 = insertvalue %struct.Vec3f %mx0, float 0xFFF0000000000000, 1
-  %mx = insertvalue %struct.Vec3f %mx1, float 0xFFF0000000000000, 2
+  %mn0 = insertvalue %struct.Vec3f undef, float f0x7F800000, 0
+  %mn1 = insertvalue %struct.Vec3f %mn0, float f0x7F800000, 1
+  %mn = insertvalue %struct.Vec3f %mn1, float f0x7F800000, 2
+  %mx0 = insertvalue %struct.Vec3f undef, float f0xFF800000, 0
+  %mx1 = insertvalue %struct.Vec3f %mx0, float f0xFF800000, 1
+  %mx = insertvalue %struct.Vec3f %mx1, float f0xFF800000, 2
   %b0 = insertvalue %struct.Bounds3f undef, %struct.Vec3f %mn, 0
   %b1 = insertvalue %struct.Bounds3f %b0, %struct.Vec3f %mx, 1
   ret %struct.Bounds3f %b1
@@ -944,7 +944,7 @@ bwd_loop:
   %rcnt = phi i32 [ 0, %fwd_loop ], [ %rcnt_n, %bwd_loop ]
   %rmn = phi <4 x float> [ %inf_p, %fwd_loop ], [ %rmn_n, %bwd_loop ]
   %rmx = phi <4 x float> [ %inf_n, %fwd_loop ], [ %rmx_n, %bwd_loop ]
-  %best_lr = phi float [ 0x7FF0000000000000, %fwd_loop ], [ %best_lr_n, %bwd_loop ]
+  %best_lr = phi float [ f0x7F800000, %fwd_loop ], [ %best_lr_n, %bwd_loop ]
   %best_split = phi i32 [ 0, %fwd_loop ], [ %best_s_loop, %bwd_loop ]
 
   %ri_p1 = add nuw nsw i64 %ri, 1
@@ -1640,7 +1640,7 @@ bwd_loop:
   %rcnt = phi i32 [ 0, %fwd_loop ], [ %rcnt_n, %bwd_loop ]
   %rmn = phi <4 x float> [ %inf_p, %fwd_loop ], [ %rmn_n, %bwd_loop ]
   %rmx = phi <4 x float> [ %inf_n, %fwd_loop ], [ %rmx_n, %bwd_loop ]
-  %best_lr = phi float [ 0x7FF0000000000000, %fwd_loop ], [ %best_lr_n, %bwd_loop ]
+  %best_lr = phi float [ f0x7F800000, %fwd_loop ], [ %best_lr_n, %bwd_loop ]
   %best_split = phi i32 [ 0, %fwd_loop ], [ %best_s_loop, %bwd_loop ]
   %ri_p1 = add nuw nsw i64 %ri, 1
   %src_p = getelementptr inbounds [12 x i32], ptr %bk_cnt, i64 0, i64 %ri_p1
@@ -1939,7 +1939,7 @@ bwd_loop:
   %rcnt = phi i32 [ 0, %fwd_loop ], [ %rcnt_n, %bwd_loop ]
   %rmn = phi <4 x float> [ %inf_p, %fwd_loop ], [ %rmn_n, %bwd_loop ]
   %rmx = phi <4 x float> [ %inf_n, %fwd_loop ], [ %rmx_n, %bwd_loop ]
-  %best_lr = phi float [ 0x7FF0000000000000, %fwd_loop ], [ %best_lr_n, %bwd_loop ]
+  %best_lr = phi float [ f0x7F800000, %fwd_loop ], [ %best_lr_n, %bwd_loop ]
   %best_split = phi i32 [ 0, %fwd_loop ], [ %best_s_loop, %bwd_loop ]
   %ri_p1 = add nuw nsw i64 %ri, 1
   %src_p = getelementptr inbounds [12 x i32], ptr %bk_cnt, i64 0, i64 %ri_p1
@@ -3874,8 +3874,8 @@ entry:
 
 mm_loop:
   %i = phi i32 [ 0, %entry ], [ %i1, %mm_loop ]
-  %pmin = phi float [ 0x7FF0000000000000, %entry ], [ %pmin1, %mm_loop ]
-  %pmax = phi float [ 0xFFF0000000000000, %entry ], [ %pmax1, %mm_loop ]
+  %pmin = phi float [ f0x7F800000, %entry ], [ %pmin1, %mm_loop ]
+  %pmax = phi float [ f0xFF800000, %entry ], [ %pmax1, %mm_loop ]
   %vn = extractelement <8 x float> %vmin, i32 %i
   %vx = extractelement <8 x float> %vmax, i32 %i
   %pmin1 = call float @fmin_s(float %pmin, float %vn)
@@ -3890,7 +3890,7 @@ chk_ext:
   %pmax_d = fpext float %pmax1 to double
   %ext_d = fsub double %pmax_d, %pmin_d
   %ext_le0 = fcmp ule double %ext_d, 0.0
-  %ext_inf = fcmp oeq double %ext_d, 0x7FF0000000000000
+  %ext_inf = fcmp oeq double %ext_d, f0x7FF0000000000000
   %is_flat = or i1 %ext_le0, %ext_inf
   br i1 %is_flat, label %flat_axis, label %comp_scale
 
@@ -3917,12 +3917,12 @@ comp_scale:
   %s_raw_d = fdiv double %ext_d, 255.0
   %s_raw = fptrunc double %s_raw_d to float
   %s_pos = fcmp ogt float %s_raw, 0.0
-  %s_init = select i1 %s_pos, float %s_raw, float 0x3810000000000000
+  %s_init = select i1 %s_pos, float %s_raw, float f0x00800000
   br label %s_chk_loop
 
 s_chk_loop:
   %scale = phi float [ %s_init, %comp_scale ], [ %s_up, %s_bump ]
-  %s_fin = fcmp olt float %scale, 0x7FF0000000000000
+  %s_fin = fcmp olt float %scale, f0x7F800000
   %s_m255 = fmul float 255.0, %scale
   %s_top_a = fadd float %pmin1, %s_m255
   %s_top_f = call float @llvm.fmuladd.f32(float 255.0, float %scale, float %pmin1)
@@ -4354,7 +4354,7 @@ chk_blp_sa:
   %sa_r = call float @box_sa(%struct.Bounds3f %rbox)
   %sa_c = fadd float %sa_l, %sa_r
   %sa_p_z = fcmp oeq float %sa_p, 0.0
-  %sa_lim = fmul float 0x3FEB333340000000, %sa_p ; 0.85f * sa_p
+  %sa_lim = fmul float f0x3F59999A, %sa_p ; 0.85f * sa_p
   %sa_ge = fcmp oge float %sa_c, %sa_lim
   %do_coll = or i1 %sa_p_z, %sa_ge
   %cbit = select i1 %do_coll, i32 134217728, i32 0
@@ -6074,8 +6074,8 @@ aa_ok:
   %vm_p = getelementptr %struct.MBVH8Node, ptr %node, i64 0, i32 1
   %valid_mask = load i8, ptr %vm_p, align 4
 
-  %pinf = call <8 x float> @splat8(float 0x7FF0000000000000)
-  %ninf = call <8 x float> @splat8(float 0xFFF0000000000000)
+  %pinf = call <8 x float> @splat8(float f0x7F800000)
+  %ninf = call <8 x float> @splat8(float f0xFF800000)
   %v_tmax = call <8 x float> @splat8(float %tmax)
   %g2 = call float @gamma_const(i32 2)
   %g3 = call float @gamma_const(i32 3)
@@ -6091,7 +6091,7 @@ aa_ok:
   %rox = extractelement <4 x float> %ro4, i32 0
   %orx = extractelement <4 x float> %orig4, i32 0
   %scx = extractelement <4 x float> %scl4, i32 0
-  %x_inf = fcmp oge float %aidx, 0x7FF0000000000000
+  %x_inf = fcmp oge float %aidx, f0x7F800000
   br i1 %x_inf, label %aa_x0, label %aa_xnz
 
 aa_x0:
@@ -6152,7 +6152,7 @@ aa_y:
   %roy = extractelement <4 x float> %ro4, i32 1
   %ory = extractelement <4 x float> %orig4, i32 1
   %scy = extractelement <4 x float> %scl4, i32 1
-  %y_inf = fcmp oge float %aidy, 0x7FF0000000000000
+  %y_inf = fcmp oge float %aidy, f0x7F800000
   br i1 %y_inf, label %aa_y0, label %aa_ynz
 
 aa_y0:
@@ -6214,7 +6214,7 @@ aa_z:
   %roz = extractelement <4 x float> %ro4, i32 2
   %orz = extractelement <4 x float> %orig4, i32 2
   %scz = extractelement <4 x float> %scl4, i32 2
-  %z_inf = fcmp oge float %aidz, 0x7FF0000000000000
+  %z_inf = fcmp oge float %aidz, f0x7F800000
   br i1 %z_inf, label %aa_z0, label %aa_znz
 
 aa_z0:
@@ -7155,7 +7155,7 @@ entry:
   %h24 = lshr i64 %h, 40
   %u32 = trunc i64 %h24 to i32
   %uf = uitofp i32 %u32 to float
-  %u = fmul float %uf, 0x3E70000000000000 ; 0x1p-24
+  %u = fmul float %uf, f0x33800000 ; 0x1p-24
   ret float %u
 }
 
@@ -9148,9 +9148,9 @@ prep_slab:
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
   ; Fall back to exact AA/huge-inv_d path if |inv_d| >= 2^59 (~5.76e17) or NaN
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 
@@ -9928,9 +9928,9 @@ prep_slab:
   %aidx = call float @llvm.fabs.f32(float %idx)
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 
@@ -10240,9 +10240,9 @@ entry:
   %aidx = call float @llvm.fabs.f32(float %idx)
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 
@@ -10459,9 +10459,9 @@ entry:
   %aidx = call float @llvm.fabs.f32(float %idx)
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 
@@ -10541,9 +10541,9 @@ entry:
   %aidx = call float @llvm.fabs.f32(float %idx)
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 
@@ -10868,9 +10868,9 @@ entry:
   %aidx = call float @llvm.fabs.f32(float %idx)
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 
@@ -11061,9 +11061,9 @@ entry:
   %aidx = call float @llvm.fabs.f32(float %idx)
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 
@@ -11695,9 +11695,9 @@ entry:
   %aidx = call float @llvm.fabs.f32(float %idx)
   %aidy = call float @llvm.fabs.f32(float %idy)
   %aidz = call float @llvm.fabs.f32(float %idz)
-  %ix_aa = fcmp uge float %aidx, 0x43A0000000000000
-  %iy_aa = fcmp uge float %aidy, 0x43A0000000000000
-  %iz_aa = fcmp uge float %aidz, 0x43A0000000000000
+  %ix_aa = fcmp uge float %aidx, f0x5D000000
+  %iy_aa = fcmp uge float %aidy, f0x5D000000
+  %iz_aa = fcmp uge float %aidz, f0x5D000000
   %aa0 = or i1 %ix_aa, %iy_aa
   %is_aa = or i1 %aa0, %iz_aa
 

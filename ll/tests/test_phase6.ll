@@ -484,8 +484,8 @@ entry:
   call void @p6_check(i1 %kpf0)
   %v_pfm0 = call float @lml_img_get_channel(ptr %img, i32 0, i32 0, i32 0, i32 1)
   %v_pfm1 = call float @lml_img_get_channel(ptr %img, i32 1, i32 0, i32 0, i32 1)
-  %kpf1 = call i1 @p6_near(float %v_pfm0, float 0.5, float 0x3F50624DE0000000)
-  %kpf2 = call i1 @p6_near(float %v_pfm1, float 2.0, float 0x3F50624DE0000000)
+  %kpf1 = call i1 @p6_near(float %v_pfm0, float 0.5, float f0x3A83126F)
+  %kpf2 = call i1 @p6_near(float %v_pfm1, float 2.0, float f0x3A83126F)
   call void @p6_check(i1 %kpf1)
   call void @p6_check(i1 %kpf2)
   call void @lml_img_free(ptr %img)
@@ -621,8 +621,8 @@ entry:
   %t0_1 = load float, ptr %t0_p, align 4
   %t1_1 = load float, ptr %t1_p, align 4
   %t2_1 = load float, ptr %t2_p, align 4
-  %kt1a = call i1 @p6_near(float %t1_1, float %t0_1, float 0x3F50624DE0000000)
-  %kt1b = call i1 @p6_near(float %t2_1, float %t0_1, float 0x3F50624DE0000000)
+  %kt1a = call i1 @p6_near(float %t1_1, float %t0_1, float f0x3A83126F)
+  %kt1b = call i1 @p6_near(float %t2_1, float %t0_1, float f0x3A83126F)
   call void @p6_check(i1 %kt1a)
   call void @p6_check(i1 %kt1b)
 
@@ -638,7 +638,7 @@ entry:
   call void @p6_check(i1 %kb1)
   call void @p6_check(i1 %kb2)
   %t2_2 = load float, ptr %t2_p, align 4
-  %kt2 = call i1 @p6_near(float %t2_2, float 6.0, float 0x3F50624DE0000000)
+  %kt2 = call i1 @p6_near(float %t2_2, float 6.0, float f0x3A83126F)
   call void @p6_check(i1 %kt2)
 
   ; Ray 3: axis-aligned ray right ON the x=0 split plane (0.0 * Inf NaN hazard test!)
@@ -729,7 +729,7 @@ entry:
 
   %bnd = call %struct.Bounds3f @pbrt_shape_bounds(ptr %sh)
   %bmaxz = extractvalue %struct.Bounds3f %bnd, 1, 2
-  %kb0 = call i1 @p6_near(float %bmaxz, float 0.5, float 0x3F50624DE0000000)
+  %kb0 = call i1 @p6_near(float %bmaxz, float 0.5, float f0x3A83126F)
   call void @p6_check(i1 %kb0)
   %area = call float @pbrt_shape_area(ptr %sh)
   %kb1 = fcmp ogt float %area, 3.5
@@ -743,14 +743,14 @@ entry:
   call void @p6_check(i1 %kb2)
   %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
   %th = load float, ptr %tp, align 4
-  %kb3 = call i1 @p6_near(float %th, float 4.875, float 0x3F50624DE0000000)
+  %kb3 = call i1 @p6_near(float %th, float 4.875, float f0x3A83126F)
   call void @p6_check(i1 %kb3)
   %uvp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7
   %uv = load %struct.Vec2f, ptr %uvp, align 4
   %uh = extractvalue %struct.Vec2f %uv, 0
   %vh = extractvalue %struct.Vec2f %uv, 1
-  %kb4 = call i1 @p6_near(float %uh, float 0.5, float 0x3F50624DE0000000)
-  %kb5 = call i1 @p6_near(float %vh, float 0.5, float 0x3F50624DE0000000)
+  %kb4 = call i1 @p6_near(float %uh, float 0.5, float f0x3A83126F)
+  %kb5 = call i1 @p6_near(float %vh, float 0.5, float f0x3A83126F)
   call void @p6_check(i1 %kb4)
   call void @p6_check(i1 %kb5)
 
@@ -813,7 +813,7 @@ entry:
   call void @p6_check(i1 %kn_ok)
   %n0_v = load %struct.Vec3f, ptr %on_p, align 4
   %n0_len = call float @pbrt_vec3_len(%struct.Vec3f %n0_v)
-  %kn_u = call i1 @p6_near(float %n0_len, float 1.0, float 0x3F50624DE0000000)
+  %kn_u = call i1 @p6_near(float %n0_len, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %kn_u)
   call void @lml_free(ptr %on_p)
   call void @lml_free(ptr %ov_p)
@@ -860,15 +860,15 @@ entry:
   call void @p6_check(i1 %km1)
   %sa_v = load %struct.Vec3f, ptr %sa, align 4
   %sa_x = extractvalue %struct.Vec3f %sa_v, 0
-  %km2 = call i1 @p6_near(float %sa_x, float 0x3FA0624DE0000000, float 0x3F50624DE0000000)
+  %km2 = call i1 @p6_near(float %sa_x, float f0x3D03126F, float f0x3A83126F)
   call void @p6_check(i1 %km2)
 
   ; Burley s(0.8) = 1.05, R(r) > 0, sample_sr > 0
-  %bs08 = call float @pbrt_burley_s(float 0x3FE99999A0000000)
-  %kb0 = call i1 @p6_near(float %bs08, float 0x3FF0CCCCC0000000, float 0x3F50624DE0000000)
+  %bs08 = call float @pbrt_burley_s(float f0x3F4CCCCD)
+  %kb0 = call i1 @p6_near(float %bs08, float f0x3F866666, float f0x3A83126F)
   call void @p6_check(i1 %kb0)
-  %br = call float @pbrt_burley_eval_sr(float 0x3FE99999A0000000, float 0x3F847AE140000000, float 0x3F747AE140000000)
-  %bsr = call float @pbrt_burley_sample_sr(float 0x3F847AE140000000, float 0.5)
+  %br = call float @pbrt_burley_eval_sr(float f0x3F4CCCCD, float f0x3C23D70A, float f0x3BA3D70A)
+  %bsr = call float @pbrt_burley_sample_sr(float f0x3C23D70A, float 0.5)
   %kb1 = fcmp ogt float %br, 0.0
   %kb2 = fcmp ogt float %bsr, 0.0
   call void @p6_check(i1 %kb1)
@@ -889,14 +889,14 @@ entry:
   %m0_t0 = getelementptr %struct.PbrtMaterial, ptr %m0, i64 0, i32 1
   %m0_c0 = getelementptr %struct.PbrtMaterial, ptr %m0, i64 0, i32 4
   store i32 -1, ptr %m0_t0, align 4
-  %red = call %struct.Vec3f @pbrt_vec3_make(float 0x3FE99999A0000000, float 0x3FB99999A0000000, float 0x3FB99999A0000000)
+  %red = call %struct.Vec3f @pbrt_vec3_make(float f0x3F4CCCCD, float f0x3DCCCCCD, float f0x3DCCCCCD)
   store %struct.Vec3f %red, ptr %m0_c0, align 4
 
   ; m1: diffuse blue (0.1, 0.1, 0.8)
   %m1_t0 = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 1
   %m1_c0 = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 4
   store i32 -1, ptr %m1_t0, align 4
-  %blu = call %struct.Vec3f @pbrt_vec3_make(float 0x3FB99999A0000000, float 0x3FB99999A0000000, float 0x3FE99999A0000000)
+  %blu = call %struct.Vec3f @pbrt_vec3_make(float f0x3DCCCCCD, float f0x3DCCCCCD, float f0x3F4CCCCD)
   store %struct.Vec3f %blu, ptr %m1_c0, align 4
 
   ; m2: mix(m0, m1)
@@ -922,9 +922,9 @@ entry:
   %ss_v = load %struct.Vec3f, ptr %ss, align 4
   store %struct.Vec3f %sa_v, ptr %m3_c0, align 4
   store %struct.Vec3f %ss_v, ptr %m3_c1, align 4
-  store float 0x3FB99999A0000000, ptr %m3_r0, align 4
-  store float 0x3FB99999A0000000, ptr %m3_r1, align 4
-  store float 0x3FF547AE20000000, ptr %m3_et, align 4
+  store float f0x3DCCCCCD, ptr %m3_r0, align 4
+  store float f0x3DCCCCCD, ptr %m3_r1, align 4
+  store float f0x3FAA3D71, ptr %m3_et, align 4
 
   ; m4: measured
   %mid_meas = call i32 @pbrt_measured_bsdf_load(ptr null)
@@ -959,8 +959,8 @@ entry:
   %chk_p = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %smh_wi, <4 x float> %lams)
   %smh_fa = call float @pbrt_spec_avg(<4 x float> %smh_f)
   %chk_fa = call float @pbrt_spec_avg(<4 x float> %chk_f)
-  %km_mis0 = call i1 @p6_near(float %smh_fa, float %chk_fa, float 0x3F50624DE0000000)
-  %km_mis1 = call i1 @p6_near(float %smh_p, float %chk_p, float 0x3F50624DE0000000)
+  %km_mis0 = call i1 @p6_near(float %smh_fa, float %chk_fa, float f0x3A83126F)
+  %km_mis1 = call i1 @p6_near(float %smh_p, float %chk_p, float f0x3A83126F)
   call void @p6_check(i1 %km_mis0)
   call void @p6_check(i1 %km_mis1)
 
@@ -973,7 +973,7 @@ entry:
   call void @p6_check(i1 %km4b)
 
   store float 1.0, ptr %m2_amt, align 4
-  %sm1 = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float 0x3FEFFFFFE0000000, %struct.Vec2f %uv, <4 x float> %lams)
+  %sm1 = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mats, i32 2, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, float f0x3F7FFFFF, %struct.Vec2f %uv, <4 x float> %lams)
   %sm1_p = extractvalue %struct.BSDFSample %sm1, 2
   %km5a = call i1 @p6_is_finite(float %sm1_p)
   %km5b = fcmp ogt float %sm1_p, 0.0
@@ -1022,8 +1022,8 @@ entry:
   %mt_c = getelementptr %struct.PbrtTexture, ptr %mtex, i64 0, i32 2
   %v_amt = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float 0.25, float 0.25)
   store %struct.Vec3f %v_amt, ptr %mt_c, align 4 ; Constant texture = 0.25
-  store float 0x3FB99999A0000000, ptr %m3_r0, align 4 ; restore glossy roughness on m3
-  store float 0x3FB99999A0000000, ptr %m3_r1, align 4
+  store float f0x3DCCCCCD, ptr %m3_r0, align 4 ; restore glossy roughness on m3
+  store float f0x3DCCCCCD, ptr %m3_r1, align 4
   store i32 0, ptr %m2_a, align 4 ; diffuse
   store i32 3, ptr %m2_b, align 4 ; glossy subsurface (different PDF!)
   store i32 0, ptr %m2_t, align 4 ; amount texture = tex 0 (0.25)
@@ -1032,7 +1032,7 @@ entry:
   %smt_wi = extractvalue %struct.BSDFSample %smt, 1
   %smt_p = extractvalue %struct.BSDFSample %smt, 2
   %chk_tp = call float @pbrt_bsdf_pdf_ex(ptr %mats, i32 2, ptr %mtex, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %wo, %struct.Vec3f %smt_wi, <4 x float> %lams)
-  %ktm_ok = call i1 @p6_near(float %smt_p, float %chk_tp, float 0x3F50624DE0000000)
+  %ktm_ok = call i1 @p6_near(float %smt_p, float %chk_tp, float f0x3A83126F)
   call void @p6_check(i1 %ktm_ok)
 
   ; Cyclic MixMaterial (m2 -> mix(m2, m2)): must terminate cleanly with 0 (no stack overflow!)
@@ -1120,7 +1120,7 @@ init_t:
   store %struct.Vec3f %c11, ptr %d7, align 4
   store float 0.5, ptr %d8, align 4
   store float 1.0, ptr %d9, align 4
-  store float 0x3FC99999A0000000, ptr %d10, align 4
+  store float f0x3E4CCCCD, ptr %d10, align 4
   %ti1 = add i32 %ti, 1
   %tmore = icmp slt i32 %ti1, 10
   br i1 %tmore, label %init_t, label %setup_spec
@@ -1156,7 +1156,7 @@ setup_spec:
   ; Check Bilerp
   %rbil = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 0, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
   %rbil_x = extractvalue %struct.Vec3f %rbil, 0
-  %kt0 = call i1 @p6_near(float %rbil_x, float 0.5, float 0x3F50624DE0000000)
+  %kt0 = call i1 @p6_near(float %rbil_x, float 0.5, float f0x3A83126F)
   call void @p6_check(i1 %kt0)
 
   ; Check Checkerboard 2D parity: (0.5,0.5) -> even -> red; (1.25,0.25) -> odd -> blue
@@ -1164,8 +1164,8 @@ setup_spec:
   %rck1 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 1, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_b)
   %rck0_r = extractvalue %struct.Vec3f %rck0, 0
   %rck1_b = extractvalue %struct.Vec3f %rck1, 2
-  %kt1 = call i1 @p6_near(float %rck0_r, float 1.0, float 0x3F50624DE0000000)
-  %kt2 = call i1 @p6_near(float %rck1_b, float 1.0, float 0x3F50624DE0000000)
+  %kt1 = call i1 @p6_near(float %rck0_r, float 1.0, float f0x3A83126F)
+  %kt2 = call i1 @p6_near(float %rck1_b, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %kt1)
   call void @p6_check(i1 %kt2)
 
@@ -1187,8 +1187,8 @@ setup_spec:
   %rscl = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 2, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
   %rscl_x = extractvalue %struct.Vec3f %rscl, 0
   %rscl_y = extractvalue %struct.Vec3f %rscl, 1
-  %kt3a = call i1 @p6_near(float %rscl_x, float 0.25, float 0x3F50624DE0000000)
-  %kt3b = call i1 @p6_near(float %rscl_y, float 0.5, float 0x3F50624DE0000000)
+  %kt3a = call i1 @p6_near(float %rscl_x, float 0.25, float f0x3A83126F)
+  %kt3b = call i1 @p6_near(float %rscl_y, float 0.5, float f0x3A83126F)
   call void @p6_check(i1 %kt3a)
   call void @p6_check(i1 %kt3b)
 
@@ -1196,8 +1196,8 @@ setup_spec:
   %rmix = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 3, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f %uv_a)
   %rmix_x = extractvalue %struct.Vec3f %rmix, 0
   %rmix_z = extractvalue %struct.Vec3f %rmix, 2
-  %kt4a = call i1 @p6_near(float %rmix_x, float 0.5, float 0x3F50624DE0000000)
-  %kt4b = call i1 @p6_near(float %rmix_z, float 0.5, float 0x3F50624DE0000000)
+  %kt4a = call i1 @p6_near(float %rmix_x, float 0.5, float f0x3A83126F)
+  %kt4b = call i1 @p6_near(float %rmix_z, float 0.5, float f0x3A83126F)
   call void @p6_check(i1 %kt4a)
   call void @p6_check(i1 %kt4b)
 
@@ -1226,8 +1226,8 @@ chk_dirmix:
   %rdm1 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb(ptr %texs, i32 9, %struct.Vec3f %p3, %struct.Vec3f %side, %struct.Vec2f %uv_a)
   %dm0_r = extractvalue %struct.Vec3f %rdm0, 0
   %dm1_b = extractvalue %struct.Vec3f %rdm1, 2
-  %kdm0 = call i1 @p6_near(float %dm0_r, float 1.0, float 0x3F50624DE0000000)
-  %kdm1 = call i1 @p6_near(float %dm1_b, float 1.0, float 0x3F50624DE0000000)
+  %kdm0 = call i1 @p6_near(float %dm0_r, float 1.0, float f0x3A83126F)
+  %kdm1 = call i1 @p6_near(float %dm1_b, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %kdm0)
   call void @p6_check(i1 %kdm1)
 
@@ -1351,7 +1351,7 @@ entry:
   call void @p6_check(i1 %kd_wide)
   call void @pbrt_realistic_lens_set_diagonal(i32 %lid, float 35.0)
   %rz_rest = call float @pbrt_realistic_lens_rear_z(i32 %lid)
-  %kd_rest = call i1 @p6_near(float %rz_rest, float %rz_far, float 0x3F1A36E2E0000000)
+  %kd_rest = call i1 @p6_near(float %rz_rest, float %rz_far, float f0x38D1B717)
   call void @p6_check(i1 %kd_rest)
 
   ; End-to-end RealisticCamera multi-bounce path vs wavefront parity (catches RR collapse & weightSum bugs)
@@ -1441,14 +1441,14 @@ rc_sum_done:
   %ray_eqa = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf, %struct.Vec2f %ul, float 0.0)
   %eqa_d = extractvalue %struct.Ray %ray_eqa, 1
   %eqa_l = call float @pbrt_vec3_len(%struct.Vec3f %eqa_d)
-  %ksph0 = call i1 @p6_near(float %eqa_l, float 1.0, float 0x3F50624DE0000000)
+  %ksph0 = call i1 @p6_near(float %eqa_l, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %ksph0)
   call void @pbrt_camera_init(ptr %cam, i32 2, ptr %xf, float -1.0, i32 64, i32 64, float 0.0, float 10.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
   %pf_top0 = insertvalue %struct.Vec2f undef, float 16.0, 0
   %pf_top = insertvalue %struct.Vec2f %pf_top0, float 0.0, 1
   %ray_eqr = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f %pf_top, %struct.Vec2f %ul, float 0.0)
   %eqr_dy = extractvalue %struct.Ray %ray_eqr, 1, 1
-  %ksph1 = call i1 @p6_near(float %eqr_dy, float 1.0, float 0x3F50624DE0000000)
+  %ksph1 = call i1 @p6_near(float %eqr_dy, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %ksph1)
 
   ; Camera SampleWi & PDF_We on Perspective camera (weighted ray returns 1.0)
@@ -1557,7 +1557,7 @@ test_lights:
   %avg_gn0 = call float @pbrt_spec_avg(<4 x float> %L_gn0)
   %gn_rat = fdiv float %avg_gn, %avg_gn0
   %kgn0 = icmp eq i32 %v_gn, 1
-  %kgn1 = call i1 @p6_near(float %gn_rat, float 1.5, float 0x3F50624DE0000000)
+  %kgn1 = call i1 @p6_near(float %gn_rat, float 1.5, float f0x3A83126F)
   call void @p6_check(i1 %kgn0)
   call void @p6_check(i1 %kgn1)
 
@@ -1597,7 +1597,7 @@ test_lights:
   %avg_lez = call float @pbrt_spec_avg(<4 x float> %le_z)
   %kpt0 = icmp eq i32 %v_pt, 1
   %kpt1 = fcmp ogt float %pdf_pt, 0.0
-  %kpt2 = call i1 @p6_near(float %pdf_chk, float %pdf_pt, float 0x3F50624DE0000000)
+  %kpt2 = call i1 @p6_near(float %pdf_chk, float %pdf_pt, float f0x3A83126F)
   %kpt3 = fcmp ogt float %avg_le, 0.0
   %kpt4 = fcmp oeq float %avg_lez, 0.0
   %kpt5 = fcmp oeq float %avg_lem, 0.0
@@ -1630,7 +1630,7 @@ test_lights:
   %larger = fcmp ogt float %origin_out, %full_out
   %in_ratio = fdiv float %full_in, %origin_in
   %out_ratio = fdiv float %full_out, %origin_out
-  %same_mass = call i1 @p6_near(float %in_ratio, float %out_ratio, float 0x3EB0C6F7A0000000)
+  %same_mass = call i1 @p6_near(float %in_ratio, float %out_ratio, float f0x358637BD)
   call void @p6_check(i1 %same_in)
   call void @p6_check(i1 %zero_back)
   call void @p6_check(i1 %nonzero)
@@ -2063,7 +2063,7 @@ inspect:
   call void @p6_check(i1 %point_shared)
   %sp = getelementptr %struct.PbrtLight, ptr %lights, i64 1, i32 3
   %scale = load float, ptr %sp, align 4
-  %ref = fdiv float 100.0, 0x4034969A20000000
+  %ref = fdiv float 100.0, f0x41A4B4D1
   %scaled = fcmp oeq float %scale, %ref
   call void @p6_check(i1 %scaled)
   %point_sp = getelementptr %struct.PbrtLight, ptr %lights, i64 3, i32 3
@@ -2073,12 +2073,12 @@ inspect:
   call void @p6_check(i1 %half_ok)
   %l2500 = getelementptr %struct.PbrtLight, ptr %lights, i64 1
   %v2500 = call <4 x float> @pbrt_light_eval_illum4(ptr %l2500, %struct.Vec3f zeroinitializer, <4 x float> <float 359.5, float 449.25, float 600.5, float 830.0>)
-  %cmp2500 = fcmp oeq <4 x float> %v2500, <float 0x3F7702E120000000, float 0x3FA6AAE5E0000000, float 0x3FD0DD9360000000, float 0x3FE797D620000000>
+  %cmp2500 = fcmp oeq <4 x float> %v2500, <float f0x3BB81709, float f0x3D35572F, float f0x3E86EC9B, float f0x3F3CBEB1>
   %ok2500 = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp2500)
   call void @p6_check(i1 %ok2500)
   %l6500 = getelementptr %struct.PbrtLight, ptr %lights, i64 4
   %v6500 = call <4 x float> @pbrt_light_eval_illum4(ptr %l6500, %struct.Vec3f zeroinitializer, <4 x float> <float 359.5, float 449.25, float 600.5, float 830.0>)
-  %cmp6500 = fcmp oeq <4 x float> %v6500, <float 0x3FEC6629C0000000, float 0x3FEFFEDF00000000, float 0x3FEA634CC0000000, float 0x3FDE66D520000000>
+  %cmp6500 = fcmp oeq <4 x float> %v6500, <float f0x3F63314E, float f0x3F7FF6F8, float f0x3F531A66, float f0x3EF336A9>
   %ok6500 = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %cmp6500)
   call void @p6_check(i1 %ok6500)
   br label %done
@@ -2633,10 +2633,10 @@ entry:
   %r1_uv = load %struct.Vec2f, ptr %si_uvp, align 4
   %r1_u = extractvalue %struct.Vec2f %r1_uv, 0
   %r1_v = extractvalue %struct.Vec2f %r1_uv, 1
-  %k_r1_t = call i1 @p6_near(float %r1_t, float 4.875, float 0x3F50624DE0000000)
+  %k_r1_t = call i1 @p6_near(float %r1_t, float 4.875, float f0x3A83126F)
   %k_r1_m = icmp eq i32 %r1_m, 11
-  %k_r1_u = call i1 @p6_near(float %r1_u, float 1.0, float 0x3F50624DE0000000)
-  %k_r1_v = call i1 @p6_near(float %r1_v, float 1.0, float 0x3F50624DE0000000)
+  %k_r1_u = call i1 @p6_near(float %r1_u, float 1.0, float f0x3A83126F)
+  %k_r1_v = call i1 @p6_near(float %r1_v, float 1.0, float f0x3A83126F)
   call void @p6_check(i1 %k_r1_h)
   call void @p6_check(i1 %k_r1_t)
   call void @p6_check(i1 %k_r1_m)
@@ -2657,7 +2657,7 @@ entry:
   %r2a_t = load float, ptr %si_tp, align 4
   %r2a_m = load i32, ptr %si_mp, align 4
   %k_2ah = icmp eq i32 %h2a, 1
-  %k_2at = call i1 @p6_near(float %r2a_t, float 4.0, float 0x3F50624DE0000000)
+  %k_2at = call i1 @p6_near(float %r2a_t, float 4.0, float f0x3A83126F)
   %k_2am = icmp eq i32 %r2a_m, 33
   %sp2a = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro2a, %struct.Vec3f %rd_z, float 5.0)
   %k_sp2a = icmp eq i32 %sp2a, 1
@@ -2672,7 +2672,7 @@ entry:
   %r2b_t = load float, ptr %si_tp, align 4
   %r2b_m = load i32, ptr %si_mp, align 4
   %k_2bh = icmp eq i32 %h2b, 1
-  %k_2bt = call i1 @p6_near(float %r2b_t, float 6.0, float 0x3F50624DE0000000)
+  %k_2bt = call i1 @p6_near(float %r2b_t, float 6.0, float f0x3A83126F)
   %k_2bm = icmp eq i32 %r2b_m, 44
   %sp2b = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro2b, %struct.Vec3f %rd_z, float 5.0)
   %k_sp2b = icmp eq i32 %sp2b, 0
@@ -2690,9 +2690,9 @@ entry:
   %r3_uv = load %struct.Vec2f, ptr %si_uvp, align 4
   %r3_u = extractvalue %struct.Vec2f %r3_uv, 0
   %k_3h = icmp eq i32 %h3, 1
-  %k_3t = call i1 @p6_near(float %r3_t, float 0.75, float 0x3F50624DE0000000)
+  %k_3t = call i1 @p6_near(float %r3_t, float 0.75, float f0x3A83126F)
   %k_3m = icmp eq i32 %r3_m, 55
-  %k_3u = call i1 @p6_near(float %r3_u, float 0.75, float 0x3F50624DE0000000)
+  %k_3u = call i1 @p6_near(float %r3_u, float 0.75, float f0x3A83126F)
   %sp3a = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro3, %struct.Vec3f %rd3, float 0.5)
   %sp3b = call i32 @pbrt_bvh_intersect_p(ptr %bvh1, %struct.Vec3f %ro3, %struct.Vec3f %rd3, float 1.0)
   %k_sp3a = icmp eq i32 %sp3a, 0
@@ -2731,7 +2731,7 @@ entry:
   store float 0.25, ptr %m0_p0, align 4
   store float -0.25, ptr %m0_p1, align 4
   store float 0.25, ptr %m0_p2, align 4
-  store float 0x401921FB60000000, ptr %m0_p3, align 4
+  store float f0x40C90FDB, ptr %m0_p3, align 4
   store i32 77, ptr %m0_m, align 4
   store i32 -1, ptr %m0_al, align 4
 
@@ -2793,7 +2793,7 @@ entry:
   %mx1_t = load float, ptr %si_tp, align 4
   %mx1_m = load i32, ptr %si_mp, align 4
   %k_mx1h = icmp eq i32 %hmx1, 1
-  %k_mx1t = call i1 @p6_near(float %mx1_t, float 5.0, float 0x3F50624DE0000000)
+  %k_mx1t = call i1 @p6_near(float %mx1_t, float 5.0, float f0x3A83126F)
   %k_mx1m = icmp eq i32 %mx1_m, 88
   %spmx1a = call i32 @pbrt_bvh_intersect_p(ptr %bvh2, %struct.Vec3f %romx1, %struct.Vec3f %rd_z, float 4.875)
   %spmx1b = call i32 @pbrt_bvh_intersect_p(ptr %bvh2, %struct.Vec3f %romx1, %struct.Vec3f %rd_z, float 5.5)
@@ -2810,7 +2810,7 @@ entry:
   %mx2_t = load float, ptr %si_tp, align 4
   %mx2_m = load i32, ptr %si_mp, align 4
   %k_mx2h = icmp eq i32 %hmx2, 1
-  %k_mx2t = call i1 @p6_near(float %mx2_t, float 4.75, float 0x3F50624DE0000000)
+  %k_mx2t = call i1 @p6_near(float %mx2_t, float 4.75, float f0x3A83126F)
   %k_mx2m = icmp eq i32 %mx2_m, 77
   call void @p6_check(i1 %k_mx2h)
   call void @p6_check(i1 %k_mx2t)
@@ -2858,13 +2858,13 @@ declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct
 
 define internal void @check_grazing_portal() nounwind {
 entry:
-  %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0x3FEFFF3000000000, float 0x3FE637ADC0000000}, %struct.Vec3f zeroinitializer, i1 true, i1 true, i1 false)
+  %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f {float f0x3F7FF980, float f0x3F31BD6E}, %struct.Vec3f zeroinitializer, i1 true, i1 true, i1 false)
   %w = extractvalue %struct.PortalSample %s, 0
   %x = extractvalue %struct.Vec3f %w, 0
   %pdf = extractvalue %struct.PortalSample %s, 1
   %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr null, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 true, i1 false)
   %eval = extractvalue %struct.PortalSample %q, 1
-  %dir_ok = fcmp oeq float %x, 0x3FEFFFFFE0000000
+  %dir_ok = fcmp oeq float %x, f0x3F7FFFFF
   %ref_ok = call i1 @p6_near(float %pdf, float 264.81640625, float 0.001953125)
   %consistent = fcmp oeq float %pdf, %eval
   call void @p6_check(i1 %dir_ok)

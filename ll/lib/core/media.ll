@@ -266,8 +266,8 @@ entry:
 
   %ao = call <4 x float> @llvm.fabs.v4f32(<4 x float> %vo)
   %ad = call <4 x float> @llvm.fabs.v4f32(<4 x float> %vd)
-  %o_fin = fcmp olt <4 x float> %ao, <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>
-  %d_fin = fcmp olt <4 x float> %ad, <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>
+  %o_fin = fcmp olt <4 x float> %ao, <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>
+  %d_fin = fcmp olt <4 x float> %ad, <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>
   %b_ord = fcmp ole <4 x float> %vp0, %vp1
   %vok0 = and <4 x i1> %o_fin, %d_fin
   %vok = and <4 x i1> %vok0, %b_ord
@@ -293,14 +293,14 @@ slab:
   %vlo0 = select <4 x i1> %vsw, <4 x float> %vt1, <4 x float> %vt0
   %vhi_raw = select <4 x i1> %vsw, <4 x float> %vt0, <4 x float> %vt1
   ; Match pbrt-v4 Bounds3::IntersectP robust slab bound: tFar *= 1 + 2 * gamma(3)
-  %vhi0 = fmul <4 x float> %vhi_raw, <float 0x3FF0000060000000, float 0x3FF0000060000000, float 0x3FF0000060000000, float 0x3FF0000060000000>
+  %vhi0 = fmul <4 x float> %vhi_raw, <float f0x3F800003, float f0x3F800003, float f0x3F800003, float f0x3F800003>
 
   %vdz = fcmp oeq <4 x float> %vd, zeroinitializer
   %vge = fcmp oge <4 x float> %vo, %vp0
   %vle = fcmp ole <4 x float> %vo, %vp1
   %vin = and <4 x i1> %vge, %vle
-  %vlo_z = select <4 x i1> %vin, <4 x float> <float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000>, <4 x float> <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>
-  %vhi_z = select <4 x i1> %vin, <4 x float> <float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000, float 0x7FF0000000000000>, <4 x float> <float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000, float 0xFFF0000000000000>
+  %vlo_z = select <4 x i1> %vin, <4 x float> <float f0xFF800000, float f0xFF800000, float f0xFF800000, float f0xFF800000>, <4 x float> <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>
+  %vhi_z = select <4 x i1> %vin, <4 x float> <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>, <4 x float> <float f0xFF800000, float f0xFF800000, float f0xFF800000, float f0xFF800000>
   %vlo = select <4 x i1> %vdz, <4 x float> %vlo_z, <4 x float> %vlo0
   %vhi = select <4 x i1> %vdz, <4 x float> %vhi_z, <4 x float> %vhi0
 
@@ -323,7 +323,7 @@ slab:
   %t1 = call float @llvm.minnum.f32(float %n1, float %tz1)
 
   %t_ok0 = fcmp olt float %t0, %t1
-  %t_ok1 = fcmp olt float %t0, 0x7FF0000000000000
+  %t_ok1 = fcmp olt float %t0, f0x7F800000
   %t_ok2 = and i1 %t_ok0, %t_ok1
   %is_hit = and i1 %t_ok2, %all_ord
   br i1 %is_hit, label %hit, label %miss
@@ -2030,7 +2030,7 @@ entry:
   br i1 %has_wisp, label %wisp_init, label %fbm_entry
 
 wisp_init:
-  %vomega0 = fmul float 0x3FA99999A0000000, %cwisp ; 0.05 * wispiness
+  %vomega0 = fmul float f0x3D4CCCCD, %cwisp ; 0.05 * wispiness
   br label %wisp_loop
 wisp_loop:
   %wi = phi i32 [ 0, %wisp_init ], [ %wi1, %wisp_loop ]
@@ -2042,12 +2042,12 @@ wisp_loop:
   %wqy = extractvalue %struct.Vec3f %wq, 1
   %wqz = extractvalue %struct.Vec3f %wq, 2
   ; Central-difference DNoise(wq) with exact dyadic eps = 2^-10 (1/(2*eps) = 512.0)
-  %wxp = fadd float %wqx, 0x3F50000000000000
-  %wxm = fsub float %wqx, 0x3F50000000000000
-  %wyp = fadd float %wqy, 0x3F50000000000000
-  %wym = fsub float %wqy, 0x3F50000000000000
-  %wzp = fadd float %wqz, 0x3F50000000000000
-  %wzm = fsub float %wqz, 0x3F50000000000000
+  %wxp = fadd float %wqx, f0x3A800000
+  %wxm = fsub float %wqx, f0x3A800000
+  %wyp = fadd float %wqy, f0x3A800000
+  %wym = fsub float %wqy, f0x3A800000
+  %wzp = fadd float %wqz, f0x3A800000
+  %wzm = fsub float %wqz, f0x3A800000
   %nxp_w = call float @pbrt_perlin_noise3(float %wxp, float %wqy, float %wqz)
   %nxm_w = call float @pbrt_perlin_noise3(float %wxm, float %wqy, float %wqz)
   %nyp_w = call float @pbrt_perlin_noise3(float %wqx, float %wyp, float %wqz)
@@ -2064,7 +2064,7 @@ wisp_loop:
   %dvec = call %struct.Vec3f @pbrt_vec3_make(float %gnx, float %gny, float %gnz)
   %wpp1 = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %wpp, %struct.Vec3f %dvec)
   %vom1 = fmul float %vom, 0.5
-  %vlam1 = fmul float %vlam, 0x3FFFD70A40000000 ; 1.99
+  %vlam1 = fmul float %vlam, f0x3FFEB852 ; 1.99
   %wi1 = add i32 %wi, 1
   %wmore = icmp slt i32 %wi1, 2
   br i1 %wmore, label %wisp_loop, label %fbm_entry
@@ -2084,7 +2084,7 @@ fbm_loop:
   %nv = call float @pbrt_perlin_noise3(float %lpx, float %lpy, float %lpz)
   %d_acc1 = call float @llvm.fmuladd.f32(float %om, float %nv, float %d_acc)
   %om1 = fmul float %om, 0.5
-  %lam1 = fmul float %lam, 0x3FFFD70A40000000 ; 1.99
+  %lam1 = fmul float %lam, f0x3FFEB852 ; 1.99
   %fi1 = add i32 %fi, 1
   %fmore = icmp slt i32 %fi1, 5
   br i1 %fmore, label %fbm_loop, label %cloud_fin
@@ -2922,7 +2922,7 @@ entry:
   %s00 = fadd float %a00, %a01
   %s01 = fadd float %s00, %a02
   %s0 = fadd float %s01, %a03
-  %ex = fmul float 0x3E88000040000000, %s0
+  %ex = fmul float f0x34400002, %s0
 
   %a10 = call float @llvm.fabs.f32(float %p10)
   %a11 = call float @llvm.fabs.f32(float %p11)
@@ -2931,7 +2931,7 @@ entry:
   %s10 = fadd float %a10, %a11
   %s11 = fadd float %s10, %a12
   %s1 = fadd float %s11, %a13
-  %ey = fmul float 0x3E88000040000000, %s1
+  %ey = fmul float f0x34400002, %s1
 
   %a20 = call float @llvm.fabs.f32(float %p20)
   %a21 = call float @llvm.fabs.f32(float %p21)
@@ -2940,7 +2940,7 @@ entry:
   %s20 = fadd float %a20, %a21
   %s21 = fadd float %s20, %a22
   %s2 = fadd float %s21, %a23
-  %ez = fmul float 0x3E88000040000000, %s2
+  %ez = fmul float f0x34400002, %s2
 
   %ex0 = fcmp oeq float %ex, 0.0
   %lx_s = fsub float %xp, %ex
@@ -3337,7 +3337,7 @@ axis_loop:
   %agd = call float @llvm.fabs.f32(float %gd)
   %agdr = fmul float %agd, %res_f
   %dt_raw = fdiv float 1.0, %agdr
-  %dt = select i1 %is_z, float 0x7FF0000000000000, float %dt_raw
+  %dt = select i1 %is_z, float f0x7F800000, float %dt_raw
 
   %pos_d = fcmp oge float %gd, 0.0
   %voxp1 = add i32 %vox, 1
@@ -3347,7 +3347,7 @@ axis_loop:
   %dist_nv = fsub float %nv_pos, %gi
   %t_cross0 = fdiv float %dist_nv, %gd
   %t_cross_nz = fadd float %t0, %t_cross0
-  %t_cross = select i1 %is_z, float 0x7FF0000000000000, float %t_cross_nz
+  %t_cross = select i1 %is_z, float f0x7F800000, float %t_cross_nz
   %step_v = select i1 %pos_d, i32 1, i32 -1
   %lim_v = select i1 %pos_d, i32 %lim_pos, i32 -1
 
@@ -3702,9 +3702,9 @@ entry:
   %r2 = shl i32 %xsh, %r2_sh
   %u = or i32 %r1, %r2
   %f = uitofp i32 %u to float
-  %v = fmul float %f, 0x3DF0000000000000
-  %over = fcmp ogt float %v, 0x3FEFFFFFE0000000
-  %res = select i1 %over, float 0x3FEFFFFFE0000000, float %v
+  %v = fmul float %f, f0x2F800000
+  %over = fcmp ogt float %v, f0x3F7FFFFF
+  %res = select i1 %over, float f0x3F7FFFFF, float %v
   %p0 = insertvalue { float, i64 } poison, float %res, 0
   %p1 = insertvalue { float, i64 } %p0, i64 %nxt, 1
   ret { float, i64 } %p1
@@ -3868,9 +3868,9 @@ setup_regs:
   %dt0_r = fmul float %aig0, 0.015625
   %dt1_r = fmul float %aig1, 0.015625
   %dt2_r = fmul float %aig2, 0.015625
-  %dt0 = select i1 %z0, float 0x7FF0000000000000, float %dt0_r
-  %dt1 = select i1 %z1, float 0x7FF0000000000000, float %dt1_r
-  %dt2 = select i1 %z2, float 0x7FF0000000000000, float %dt2_r
+  %dt0 = select i1 %z0, float f0x7F800000, float %dt0_r
+  %dt1 = select i1 %z1, float f0x7F800000, float %dt1_r
+  %dt2 = select i1 %z2, float f0x7F800000, float %dt2_r
   %vdt0 = insertelement <4 x float> zeroinitializer, float %dt0, i32 0
   %vdt1 = insertelement <4 x float> %vdt0, float %dt1, i32 1
   %v_dt = insertelement <4 x float> %vdt1, float %dt2, i32 2
@@ -3896,9 +3896,9 @@ setup_regs:
   %tc0_nz = call float @llvm.fmuladd.f32(float %dnv0, float %inv_gd0, float %t0)
   %tc1_nz = call float @llvm.fmuladd.f32(float %dnv1, float %inv_gd1, float %t0)
   %tc2_nz = call float @llvm.fmuladd.f32(float %dnv2, float %inv_gd2, float %t0)
-  %nt0_0 = select i1 %z0, float 0x7FF0000000000000, float %tc0_nz
-  %nt1_0 = select i1 %z1, float 0x7FF0000000000000, float %tc1_nz
-  %nt2_0 = select i1 %z2, float 0x7FF0000000000000, float %tc2_nz
+  %nt0_0 = select i1 %z0, float f0x7F800000, float %tc0_nz
+  %nt1_0 = select i1 %z1, float f0x7F800000, float %tc1_nz
+  %nt2_0 = select i1 %z2, float f0x7F800000, float %tc2_nz
   ; Pack {nt0, nt1, nt2, t1} into a single XMM register!
   %vnt0_0 = insertelement <4 x float> poison, float %nt0_0, i32 0
   %vnt0_1 = insertelement <4 x float> %vnt0_0, float %nt1_0, i32 1
@@ -4074,7 +4074,7 @@ upd_ratio:
   br i1 %both_pos, label %rr_test, label %ret_zero
 
 rr_test:
-  %rr_thr = fmul float 0x3FA99999A0000000, %rlru ; 0.05 * (rl + ru)
+  %rr_thr = fmul float f0x3D4CCCCD, %rlru ; 0.05 * (rl + ru)
   %do_rr0 = fcmp olt float %Tr_nz, %rr_thr
   %do_rr = call i1 @llvm.expect.i1(i1 %do_rr0, i1 false)
   br i1 %do_rr, label %do_rr_draw, label %step_cont
@@ -4262,9 +4262,9 @@ setup_regs:
   %dt0_r = fmul float %aig0, 0.015625
   %dt1_r = fmul float %aig1, 0.015625
   %dt2_r = fmul float %aig2, 0.015625
-  %dt0 = select i1 %z0, float 0x7FF0000000000000, float %dt0_r
-  %dt1 = select i1 %z1, float 0x7FF0000000000000, float %dt1_r
-  %dt2 = select i1 %z2, float 0x7FF0000000000000, float %dt2_r
+  %dt0 = select i1 %z0, float f0x7F800000, float %dt0_r
+  %dt1 = select i1 %z1, float f0x7F800000, float %dt1_r
+  %dt2 = select i1 %z2, float f0x7F800000, float %dt2_r
   %vdt0 = insertelement <4 x float> zeroinitializer, float %dt0, i32 0
   %vdt1 = insertelement <4 x float> %vdt0, float %dt1, i32 1
   %v_dt = insertelement <4 x float> %vdt1, float %dt2, i32 2
@@ -4290,9 +4290,9 @@ setup_regs:
   %tc0_nz = call float @llvm.fmuladd.f32(float %dnv0, float %inv_gd0, float %t0)
   %tc1_nz = call float @llvm.fmuladd.f32(float %dnv1, float %inv_gd1, float %t0)
   %tc2_nz = call float @llvm.fmuladd.f32(float %dnv2, float %inv_gd2, float %t0)
-  %nt0_0 = select i1 %z0, float 0x7FF0000000000000, float %tc0_nz
-  %nt1_0 = select i1 %z1, float 0x7FF0000000000000, float %tc1_nz
-  %nt2_0 = select i1 %z2, float 0x7FF0000000000000, float %tc2_nz
+  %nt0_0 = select i1 %z0, float f0x7F800000, float %tc0_nz
+  %nt1_0 = select i1 %z1, float f0x7F800000, float %tc1_nz
+  %nt2_0 = select i1 %z2, float f0x7F800000, float %tc2_nz
   %vnt0_0 = insertelement <4 x float> poison, float %nt0_0, i32 0
   %vnt0_1 = insertelement <4 x float> %vnt0_0, float %nt1_0, i32 1
   %vnt0_2 = insertelement <4 x float> %vnt0_1, float %nt2_0, i32 2
@@ -4468,7 +4468,7 @@ upd_null:
   %rl_fac = fdiv float %maj_d, %sn_d
   %rl_nz = fmul float %rl_in, %rl_fac
   %rl_abs = call float @llvm.fabs.f32(float %rl_nz)
-  %rl_fin = fcmp olt float %rl_abs, 0x7FF0000000000000
+  %rl_fin = fcmp olt float %rl_abs, f0x7F800000
   br i1 %rl_fin, label %step_cont, label %ret_abs
 
 step_cont:
@@ -4611,7 +4611,7 @@ setup_regs:
   %pabs_pos = fcmp ogt float %p_abs_fac, 0.0
   %iru_pos = fcmp ogt float %inv_ru_avg, 0.0
   %iru_abs = call float @llvm.fabs.f32(float %inv_ru_avg)
-  %iru_fin = fcmp olt float %iru_abs, 0x7FF0000000000000
+  %iru_fin = fcmp olt float %iru_abs, f0x7F800000
   %em0 = and i1 %want_em, %has_tg
   %em1 = and i1 %lsc_pos, %pabs_pos
   %em2 = and i1 %iru_pos, %iru_fin
@@ -4682,9 +4682,9 @@ setup_regs:
   %dt0_r = fmul float %aig0, 0.015625
   %dt1_r = fmul float %aig1, 0.015625
   %dt2_r = fmul float %aig2, 0.015625
-  %dt0 = select i1 %z0, float 0x7FF0000000000000, float %dt0_r
-  %dt1 = select i1 %z1, float 0x7FF0000000000000, float %dt1_r
-  %dt2 = select i1 %z2, float 0x7FF0000000000000, float %dt2_r
+  %dt0 = select i1 %z0, float f0x7F800000, float %dt0_r
+  %dt1 = select i1 %z1, float f0x7F800000, float %dt1_r
+  %dt2 = select i1 %z2, float f0x7F800000, float %dt2_r
   %vdt0 = insertelement <4 x float> zeroinitializer, float %dt0, i32 0
   %vdt1 = insertelement <4 x float> %vdt0, float %dt1, i32 1
   %v_dt = insertelement <4 x float> %vdt1, float %dt2, i32 2
@@ -4710,9 +4710,9 @@ setup_regs:
   %tc0_nz = call float @llvm.fmuladd.f32(float %dnv0, float %inv_gd0, float %t0)
   %tc1_nz = call float @llvm.fmuladd.f32(float %dnv1, float %inv_gd1, float %t0)
   %tc2_nz = call float @llvm.fmuladd.f32(float %dnv2, float %inv_gd2, float %t0)
-  %nt0_0 = select i1 %z0, float 0x7FF0000000000000, float %tc0_nz
-  %nt1_0 = select i1 %z1, float 0x7FF0000000000000, float %tc1_nz
-  %nt2_0 = select i1 %z2, float 0x7FF0000000000000, float %tc2_nz
+  %nt0_0 = select i1 %z0, float f0x7F800000, float %tc0_nz
+  %nt1_0 = select i1 %z1, float f0x7F800000, float %tc1_nz
+  %nt2_0 = select i1 %z2, float f0x7F800000, float %tc2_nz
   %vnt0_0 = insertelement <4 x float> poison, float %nt0_0, i32 0
   %vnt0_1 = insertelement <4 x float> %vnt0_0, float %nt1_0, i32 1
   %vnt0_2 = insertelement <4 x float> %vnt0_1, float %nt2_0, i32 2
@@ -4928,7 +4928,7 @@ upd_null:
   %rl_fac = fdiv float %maj_d, %sn_d
   %rl_nz = fmul float %rl_in, %rl_fac
   %rl_abs = call float @llvm.fabs.f32(float %rl_nz)
-  %rl_fin = fcmp olt float %rl_abs, 0x7FF0000000000000
+  %rl_fin = fcmp olt float %rl_abs, f0x7F800000
   br i1 %rl_fin, label %step_cont, label %ret_abs
 
 step_cont:

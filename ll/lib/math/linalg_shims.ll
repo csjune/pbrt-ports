@@ -128,7 +128,7 @@ entry:
   %l2 = call float @llvm.fma.f32(float %z, float %z, float %xy)
   %l = call float @llvm.sqrt.f32(float %l2)
   %positive = fcmp ogt float %l, 0.0
-  %finite = fcmp olt float %l, 0x7FF0000000000000
+  %finite = fcmp olt float %l, f0x7F800000
   %ok = and i1 %positive, %finite
   br i1 %ok, label %normal, label %degenerate
 normal:
@@ -190,7 +190,7 @@ entry:
   %l2 = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %v)
   %l = call float @llvm.sqrt.f32(float %l2)
   %positive = fcmp ogt float %l, 0.0
-  %finite = fcmp olt float %l, 0x7FF0000000000000
+  %finite = fcmp olt float %l, f0x7F800000
   %ok = and i1 %positive, %finite
   br i1 %ok, label %normal, label %degenerate
 normal:
@@ -355,10 +355,10 @@ entry:
   %ay = call float @llvm.fabs.f32(float %fy)
   %bx = call float @llvm.fabs.f32(float %tx)
   %by = call float @llvm.fabs.f32(float %ty)
-  %ax_ok = fcmp olt float %ax, 0x3FE70A3D80000000 ; 0.72f
-  %bx_ok = fcmp olt float %bx, 0x3FE70A3D80000000
-  %ay_ok = fcmp olt float %ay, 0x3FE70A3D80000000
-  %by_ok = fcmp olt float %by, 0x3FE70A3D80000000
+  %ax_ok = fcmp olt float %ax, f0x3F3851EC ; 0.72f
+  %bx_ok = fcmp olt float %bx, f0x3F3851EC
+  %ay_ok = fcmp olt float %ay, f0x3F3851EC
+  %by_ok = fcmp olt float %by, f0x3F3851EC
   %use_x = and i1 %ax_ok, %bx_ok
   %use_y = and i1 %ay_ok, %by_ok
   %yz = select i1 %use_y, %struct.Vec3f %y, %struct.Vec3f %z

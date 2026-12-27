@@ -573,8 +573,8 @@ cloop:
 
 scan_y:
   %y = phi i32 [ 0, %cloop ], [ %y1, %scan_ynext ]
-  %vmin = phi float [ 0x7FF0000000000000, %cloop ], [ %vmin_x, %scan_ynext ]
-  %vmax = phi float [ 0xFFF0000000000000, %cloop ], [ %vmax_x, %scan_ynext ]
+  %vmin = phi float [ f0x7F800000, %cloop ], [ %vmin_x, %scan_ynext ]
+  %vmax = phi float [ f0xFF800000, %cloop ], [ %vmax_x, %scan_ynext ]
   %vsum = phi double [ 0.0, %cloop ], [ %vsum_x, %scan_ynext ]
   %ninf = phi i32 [ 0, %cloop ], [ %ninf_x, %scan_ynext ]
   %nnan = phi i32 [ 0, %cloop ], [ %nnan_x, %scan_ynext ]
@@ -602,7 +602,7 @@ on_nan:
   br label %scan_xnext
 chk_inf:
   %av = call float @llvm.fabs.f32(float %v)
-  %is_inf = fcmp oeq float %av, 0x7FF0000000000000
+  %is_inf = fcmp oeq float %av, f0x7F800000
   br i1 %is_inf, label %on_inf, label %on_val
 on_inf:
   %inf_inc = add i32 %inf_c, 1
@@ -1072,12 +1072,12 @@ fca_loop:
   %ar0 = call float @llvm.fabs.f32(float %vr0_0)
   %ar1 = call float @llvm.fabs.f32(float %vr1_0)
   %ar2 = call float @llvm.fabs.f32(float %vr2_0)
-  %inf_c0 = fcmp oeq float %ac0, 0x7FF0000000000000
-  %inf_c1 = fcmp oeq float %ac1, 0x7FF0000000000000
-  %inf_c2 = fcmp oeq float %ac2, 0x7FF0000000000000
-  %inf_r0 = fcmp oeq float %ar0, 0x7FF0000000000000
-  %inf_r1 = fcmp oeq float %ar1, 0x7FF0000000000000
-  %inf_r2 = fcmp oeq float %ar2, 0x7FF0000000000000
+  %inf_c0 = fcmp oeq float %ac0, f0x7F800000
+  %inf_c1 = fcmp oeq float %ac1, f0x7F800000
+  %inf_c2 = fcmp oeq float %ac2, f0x7F800000
+  %inf_r0 = fcmp oeq float %ar0, f0x7F800000
+  %inf_r1 = fcmp oeq float %ar1, f0x7F800000
+  %inf_r2 = fcmp oeq float %ar2, f0x7F800000
   %vc0 = select i1 %inf_c0, float 0.0, float %vc0_0
   %vc1 = select i1 %inf_c1, float 0.0, float %vc1_0
   %vc2 = select i1 %inf_c2, float 0.0, float %vc2_0
@@ -1142,7 +1142,7 @@ ci_c:
   %cc = phi i32 [ 0, %ci_x ], [ %cc_n, %ci_cnext ]
   %v1 = call float @lml_img_get_channel(ptr %cur_img, i32 %cx, i32 %cy, i32 %cc, i32 1)
   %av1 = call float @llvm.fabs.f32(float %v1)
-  %inf1 = fcmp oeq float %av1, 0x7FF0000000000000
+  %inf1 = fcmp oeq float %av1, f0x7F800000
   br i1 %inf1, label %z1, label %chk_v2
 z1:
   call void @lml_img_set_channel(ptr %cur_img, i32 %cx, i32 %cy, i32 %cc, float 0.0)
@@ -1150,7 +1150,7 @@ z1:
 chk_v2:
   %v2 = call float @lml_img_get_channel(ptr %ref_img, i32 %cx, i32 %cy, i32 %cc, i32 1)
   %av2 = call float @llvm.fabs.f32(float %v2)
-  %inf2 = fcmp oeq float %av2, 0x7FF0000000000000
+  %inf2 = fcmp oeq float %av2, f0x7F800000
   br i1 %inf2, label %z2, label %ci_cnext
 z2:
   call void @lml_img_set_channel(ptr %ref_img, i32 %cx, i32 %cy, i32 %cc, float 0.0)
@@ -1415,8 +1415,8 @@ entry:
   store float 1.0, ptr %scale, align 4
   store float 1.0, ptr %gamma, align 4
   store float 1.0, ptr %maxy, align 4
-  store float 0x7FF0000000000000, ptr %despike, align 4
-  store float 0x7FF0000000000000, ptr %clamp_v, align 4
+  store float f0x7F800000, ptr %despike, align 4
+  store float f0x7F800000, ptr %clamp_v, align 4
   %cw0 = getelementptr [4 x i32], ptr %crop_w, i64 0, i64 0
   %cw1 = getelementptr [4 x i32], ptr %crop_w, i64 0, i64 1
   %cw2 = getelementptr [4 x i32], ptr %crop_w, i64 0, i64 2
@@ -1737,7 +1737,7 @@ step_clamp:
   %h = load i32, ptr %hp, align 4
   %ch = load i32, ptr %chp, align 4
   %cl_lim = load float, ptr %clamp_v, align 4
-  %do_cl = fcmp olt float %cl_lim, 0x7FF0000000000000
+  %do_cl = fcmp olt float %cl_lim, f0x7F800000
   br i1 %do_cl, label %cl_y, label %step_cs
 
 cl_y:
@@ -1860,7 +1860,7 @@ bw_yn:
 
 step_despike:
   %dl = load float, ptr %despike, align 4
-  %do_ds = fcmp olt float %dl, 0x7FF0000000000000
+  %do_ds = fcmp olt float %dl, f0x7F800000
   br i1 %do_ds, label %ds_init, label %step_scale
 ds_init:
   %ds_ch_hi = icmp sgt i32 %ch, 64
@@ -2146,7 +2146,7 @@ pr_x:
   br i1 %prxd, label %pr_yn, label %pr_m
 pr_m:
   %pmc = phi i32 [ 0, %pr_x ], [ %pmc1, %pr_m ]
-  %pmv = phi float [ 0xFFF0000000000000, %pr_x ], [ %pmv1, %pr_m ]
+  %pmv = phi float [ f0xFF800000, %pr_x ], [ %pmv1, %pr_m ]
   %pv = call float @lml_img_get_channel(ptr %img, i32 %prx, i32 %pry, i32 %pmc, i32 1)
   %pgt = fcmp ogt float %pv, %pmv
   %pmv1 = select i1 %pgt, float %pv, float %pmv
@@ -2401,8 +2401,8 @@ entry:
 
   store ptr null, ptr %in_file, align 8
   store ptr null, ptr %out_file, align 8
-  store float 0x7FF0000000000000, ptr %level, align 4
-  store float 0x3FD3333340000000, ptr %scale, align 4 ; 0.3
+  store float f0x7F800000, ptr %level, align 4
+  store float f0x3E99999A, ptr %scale, align 4 ; 0.3
   store i32 15, ptr %width, align 4
   store i32 5, ptr %iters, align 4
   store i32 2, ptr %idx, align 4

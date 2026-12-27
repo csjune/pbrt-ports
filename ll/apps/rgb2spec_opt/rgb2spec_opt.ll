@@ -133,7 +133,7 @@ entry:
 ; degree-six seed on [1/2,1), one Halley step, then signed exponent remainder.
 ; Keep the operations uncontracted; even one ulp can change the optimizer path.
 @lab_scale = private unnamed_addr constant [5 x double] [
-  double 0x3FE428A2F98D728A, double 0x3FE965FEA53D6E3C, double 0x3FF0000000000000, double 0x3FF428A2F98D728B, double 0x3FF965FEA53D6E3D
+  double f0x3FE428A2F98D728A, double f0x3FE965FEA53D6E3C, double f0x3FF0000000000000, double f0x3FF428A2F98D728B, double f0x3FF965FEA53D6E3D
 ]
 
 define internal double @lab_cbrt(double %x) nounwind memory(none) {
@@ -149,18 +149,18 @@ normal:
   %fraction = and i64 %bits, 4503599627370495
   %unit = or i64 %fraction, 4602678819172646912
   %m = bitcast i64 %unit to double
-  %p0 = fmul double 0xBFC29801E893366D, %m
-  %y0 = fadd double %p0, 0x3FE91E2A6FE7E984
+  %p0 = fmul double f0xBFC29801E893366D, %m
+  %y0 = fadd double %p0, f0x3FE91E2A6FE7E984
   %p1 = fmul double %y0, %m
-  %y1 = fadd double %p1, 0xBFFD5AE6CFA20F0C
+  %y1 = fadd double %p1, f0xBFFD5AE6CFA20F0C
   %p2 = fmul double %y1, %m
-  %y2 = fadd double %p2, 0x40039350ADAD51EC
+  %y2 = fadd double %p2, f0x40039350ADAD51EC
   %p3 = fmul double %y2, %m
-  %y3 = fadd double %p3, 0xC000EB8277CD8D5D
+  %y3 = fadd double %p3, f0xC000EB8277CD8D5D
   %p4 = fmul double %y3, %m
-  %y4 = fadd double %p4, 0x3FF8218DDE9028B4
+  %y4 = fadd double %p4, f0x3FF8218DDE9028B4
   %p5 = fmul double %y4, %m
-  %y5 = fadd double %p5, 0x3FD6B69CBA168FF2
+  %y5 = fadd double %p5, f0x3FD6B69CBA168FF2
   %square = fmul double %y5, %y5
   %cube = fmul double %square, %y5
   %twom = fadd double %m, %m
@@ -714,7 +714,7 @@ entry:
   %t2p = getelementptr [3 x double], ptr %tmp, i64 0, i64 2
   %r0p = getelementptr [3 x double], ptr %r0, i64 0, i64 0
   %r1p = getelementptr [3 x double], ptr %r1, i64 0, i64 0
-  %two_eps = fmul double 2.0, 0x3F1A36E2EB1C432D ; 2.0 * 1e-4
+  %two_eps = fmul double 2.0, f0x3F1A36E2EB1C432D ; 2.0 * 1e-4
   br label %loop
 
 loop:
@@ -724,14 +724,14 @@ loop:
   store double %c2, ptr %t2p, align 8
   %tip = getelementptr [3 x double], ptr %tmp, i64 0, i64 %i
   %base_v = load double, ptr %tip, align 8
-  %vm = fsub double %base_v, 0x3F1A36E2EB1C432D ; 1e-4
+  %vm = fsub double %base_v, f0x3F1A36E2EB1C432D ; 1e-4
   store double %vm, ptr %tip, align 8
   call void @eval_residual(ptr %t0p, ptr %rgb, ptr %r0p)
 
   store double %c0, ptr %t0p, align 8
   store double %c1, ptr %t1p, align 8
   store double %c2, ptr %t2p, align 8
-  %vp = fadd double %base_v, 0x3F1A36E2EB1C432D ; 1e-4
+  %vp = fadd double %base_v, f0x3F1A36E2EB1C432D ; 1e-4
   store double %vp, ptr %tip, align 8
   call void @eval_residual(ptr %t0p, ptr %rgb, ptr %r1p)
 
@@ -812,7 +812,7 @@ step:
   store ptr %row2, ptr %jr2p, align 8
   call void @eval_residual(ptr %coeffs, ptr %rgb, ptr %res0p)
   call void @eval_jacobian(ptr %coeffs, ptr %rgb, ptr %jr0p)
-  %rv = call i32 @lup_decompose_3(ptr %jr0p, ptr %p0p, double 0x3CD203AF9EE75616) ; 1e-15
+  %rv = call i32 @lup_decompose_3(ptr %jr0p, ptr %p0p, double f0x3CD203AF9EE75616) ; 1e-15
   %lup_ok = icmp eq i32 %rv, 1
   br i1 %lup_ok, label %solve, label %fail
 
@@ -853,7 +853,7 @@ solve:
   store double %sc1, ptr %c1p, align 8
   store double %sc2, ptr %c2p, align 8
 
-  %conv = fcmp olt double %r, 0x3EB0C6F7A0B5ED8D ; 1e-6
+  %conv = fcmp olt double %r, f0x3EB0C6F7A0B5ED8D ; 1e-6
   br i1 %conv, label %ok, label %next
 
 next:

@@ -101,34 +101,34 @@ entry:
   %a2d = fmul double %ad, %ad
   %md = fsub double 1.0, %a2d
   %m = fptrunc double %md to float
-  %gt_min = fcmp ogt float %m, 0x3810000000000000 ; FLT_MIN (2^-126)
-  %cl = select i1 %gt_min, float %m, float 0x3810000000000000
+  %gt_min = fcmp ogt float %m, f0x00800000 ; FLT_MIN (2^-126)
+  %cl = select i1 %gt_min, float %m, float f0x00800000
   %t = call float @lml_logf(float %cl)
   %at = call float @llvm.fabs.f32(float %t)
   %hi = fcmp ogt float %at, 6.125
   br i1 %hi, label %br_hi, label %br_lo
 
 br_hi:
-  %h0 = call float @llvm.fmuladd.f32(float 0x3DF4DEB440000000, float %t, float 0x3E5F7C9AE0000000)
-  %h1 = call float @llvm.fmuladd.f32(float %h0, float %t, float 0x3EB47E5120000000)
-  %h2 = call float @llvm.fmuladd.f32(float %h1, float %t, float 0x3EFDCA7DE0000000)
-  %h3 = call float @llvm.fmuladd.f32(float %h2, float %t, float 0x3F39CAB920000000)
-  %h4 = call float @llvm.fmuladd.f32(float %h3, float %t, float 0x3F68CC0DE0000000)
-  %h5 = call float @llvm.fmuladd.f32(float %h4, float %t, float 0x3F73CA9200000000)
-  %h6 = call float @llvm.fmuladd.f32(float %h5, float %t, float 0xBFD0EFF660000000)
-  %h7 = call float @llvm.fmuladd.f32(float %h6, float %t, float 0x3FEAE16A40000000)
+  %h0 = call float @llvm.fmuladd.f32(float f0x2FA6F5A2, float %t, float f0x32FBE4D7)
+  %h1 = call float @llvm.fmuladd.f32(float %h0, float %t, float f0x35A3F289)
+  %h2 = call float @llvm.fmuladd.f32(float %h1, float %t, float f0x37EE53EF)
+  %h3 = call float @llvm.fmuladd.f32(float %h2, float %t, float f0x39CE55C9)
+  %h4 = call float @llvm.fmuladd.f32(float %h3, float %t, float f0x3B46606F)
+  %h5 = call float @llvm.fmuladd.f32(float %h4, float %t, float f0x3B9E5490)
+  %h6 = call float @llvm.fmuladd.f32(float %h5, float %t, float f0xBE877FB3)
+  %h7 = call float @llvm.fmuladd.f32(float %h6, float %t, float f0x3F570B52)
   br label %done
 
 br_lo:
-  %l0 = call float @llvm.fmuladd.f32(float 0x3E375C0000000000, float %t, float 0x3E833B4580000000)
-  %l1 = call float @llvm.fmuladd.f32(float %l0, float %t, float 0x3EB49929C0000000)
-  %l2 = call float @llvm.fmuladd.f32(float %l1, float %t, float 0x3E7E52BBA0000000)
-  %l3 = call float @llvm.fmuladd.f32(float %l2, float %t, float 0xBF0D70C120000000)
-  %l4 = call float @llvm.fmuladd.f32(float %l3, float %t, float 0xBF235BE9A0000000)
-  %l5 = call float @llvm.fmuladd.f32(float %l4, float %t, float 0x3F62F64020000000)
-  %l6 = call float @llvm.fmuladd.f32(float %l5, float %t, float 0x3F87A1E4C0000000)
-  %l7 = call float @llvm.fmuladd.f32(float %l6, float %t, float 0xBFCDB2AEE0000000)
-  %l8 = call float @llvm.fmuladd.f32(float %l7, float %t, float 0x3FEC5BF880000000)
+  %l0 = call float @llvm.fmuladd.f32(float f0x31BAE000, float %t, float f0x3419DA2C)
+  %l1 = call float @llvm.fmuladd.f32(float %l0, float %t, float f0x35A4C94E)
+  %l2 = call float @llvm.fmuladd.f32(float %l1, float %t, float f0x33F295DD)
+  %l3 = call float @llvm.fmuladd.f32(float %l2, float %t, float f0xB86B8609)
+  %l4 = call float @llvm.fmuladd.f32(float %l3, float %t, float f0xB91ADF4D)
+  %l5 = call float @llvm.fmuladd.f32(float %l4, float %t, float f0x3B17B201)
+  %l6 = call float @llvm.fmuladd.f32(float %l5, float %t, float f0x3C3D0F26)
+  %l7 = call float @llvm.fmuladd.f32(float %l6, float %t, float f0xBE6D9577)
+  %l8 = call float @llvm.fmuladd.f32(float %l7, float %t, float f0x3F62DFC4)
   br label %done
 
 done:
@@ -142,7 +142,7 @@ entry:
   %u2 = fmul float 2.0, %u
   %a = fsub float %u2, 1.0
   %ei = call float @imgtool_erfinv(float %a)
-  %s = fmul float 0x3FF6A09E60000000, %sigma ; Sqrt2 * sigma
+  %s = fmul float f0x3FB504F3, %sigma ; Sqrt2 * sigma
   %se = fmul float %s, %ei
   %res = fadd float %mu, %se
   ret float %res
@@ -1313,10 +1313,10 @@ crop_body:
   ; edges[0]=(0.8, 0.15, 0.15), edges[1]=(0.15, 0.8, 0.15), edges[2]=(0.15, 0.15, 0.8)
   %is_c0 = icmp eq i32 %ci, 0
   %is_c1 = icmp eq i32 %ci, 1
-  %er = select i1 %is_c0, float 0x3FE99999A0000000, float 0x3FC3333340000000
-  %eg = select i1 %is_c1, float 0x3FE99999A0000000, float 0x3FC3333340000000
+  %er = select i1 %is_c0, float f0x3F4CCCCD, float f0x3E19999A
+  %eg = select i1 %is_c1, float f0x3F4CCCCD, float f0x3E19999A
   %is_c2 = icmp eq i32 %ci, 2
-  %eb = select i1 %is_c2, float 0x3FE99999A0000000, float 0x3FC3333340000000
+  %eb = select i1 %is_c2, float f0x3F4CCCCD, float f0x3E19999A
 
   call void @splitn_draw_box(ptr %result, i64 %cx0_64, i64 %cy0_64, i64 %cx1_64, i64 %cy1_64, i64 5, float %er, float %eg, float %eb)
   %stride64 = add i64 %csz64, 16 ; cropSize + 2*5 + 6
@@ -1695,7 +1695,7 @@ m_dx:
 m_dy:
   %dy = phi i32 [ %neg_r, %m_dx ], [ %dy1, %m_dy ]
   %u = call float @lml_rng_uniform_f32(ptr %rng)
-  %noise = call float @imgtool_sample_normal(float %u, float 0.0, float 0x3FB99999A0000000) ; sigma=0.1f
+  %noise = call float @imgtool_sample_normal(float %u, float 0.0, float f0x3DCCCCCD) ; sigma=0.1f
   %sx = add i32 %px, %dx
   %sy = add i32 %py, %dy
   %pv = call float @lml_img_get_channel(ptr %img, i32 %sx, i32 %sy, i32 %mc, i32 1)

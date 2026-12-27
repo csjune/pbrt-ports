@@ -88,11 +88,11 @@ alloc_slot:
 
   ; Default single biconvex thin lens fallback if file missing
   store i32 0, ptr %cnt_p, align 4
-  store float 0x3FA99999A0000000, ptr %rz_p, align 4 ; 0.05m
-  store float 0x3F8EB851E0000000, ptr %rr_p, align 4 ; 0.015m
+  store float f0x3D4CCCCD, ptr %rz_p, align 4 ; 0.05m
+  store float f0x3C75C28F, ptr %rr_p, align 4 ; 0.015m
   store float %focus_dist, ptr %fd_p, align 4
-  store float 0x3FA1EB8520000000, ptr %diag_p, align 4 ; 0.035m
-  store float 0x3FA99999A0000000, ptr %orz_p, align 4
+  store float f0x3D0F5C29, ptr %diag_p, align 4 ; 0.035m
+  store float f0x3D4CCCCD, ptr %orz_p, align 4
 
   %no_p = icmp eq ptr %path, null
   br i1 %no_p, label %init_fallback, label %read_f
@@ -208,14 +208,14 @@ store_elem:
   %eta_v = load float, ptr %r2p, align 4
   %ap_mm = load float, ptr %r3p, align 4
   ; Convert mm -> m (* 0.001) and diameter -> radius (* 0.0005)
-  %rad_m = fmul float %rad_mm, 0x3F50624DE0000000
-  %thk_m = fmul float %thk_mm, 0x3F50624DE0000000
-  %apr_m0 = fmul float %ap_mm, 0x3F40624DE0000000
+  %rad_m = fmul float %rad_mm, f0x3A83126F
+  %thk_m = fmul float %thk_mm, f0x3A83126F
+  %apr_m0 = fmul float %ap_mm, f0x3A03126F
   ; Clamp stop (rad == 0) to aperture_diam * 0.0005 if positive
   %is_stop = fcmp oeq float %rad_mm, 0.0
   %has_ap = fcmp ogt float %aperture_diam, 0.0
   %use_ap = and i1 %is_stop, %has_ap
-  %req_r = fmul float %aperture_diam, 0x3F40624DE0000000
+  %req_r = fmul float %aperture_diam, f0x3A03126F
   %ap_cl = call float @llvm.minnum.f32(float %apr_m0, float %req_r)
   %apr_m = select i1 %use_ap, float %ap_cl, float %apr_m0
 
@@ -251,22 +251,22 @@ init_fallback:
   %e0_1 = getelementptr %struct.LensElement, ptr %e0, i64 0, i32 1
   %e0_2 = getelementptr %struct.LensElement, ptr %e0, i64 0, i32 2
   %e0_3 = getelementptr %struct.LensElement, ptr %e0, i64 0, i32 3
-  store float 0x3FA99999A0000000, ptr %e0_0, align 4 ; +50mm
-  store float 0x3F747AE140000000, ptr %e0_1, align 4 ; 5mm
+  store float f0x3D4CCCCD, ptr %e0_0, align 4 ; +50mm
+  store float f0x3BA3D70A, ptr %e0_1, align 4 ; 5mm
   store float 1.5, ptr %e0_2, align 4
-  store float 0x3F8EB851E0000000, ptr %e0_3, align 4 ; 15mm
+  store float f0x3C75C28F, ptr %e0_3, align 4 ; 15mm
   %e1_0 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 0
   %e1_1 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 1
   %e1_2 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 2
   %e1_3 = getelementptr %struct.LensElement, ptr %e1, i64 0, i32 3
-  store float 0xBFA99999A0000000, ptr %e1_0, align 4 ; -50mm
-  store float 0x3FA99999A0000000, ptr %e1_1, align 4 ; 50mm back focus
+  store float f0xBD4CCCCD, ptr %e1_0, align 4 ; -50mm
+  store float f0x3D4CCCCD, ptr %e1_1, align 4 ; 50mm back focus
   store float 1.0, ptr %e1_2, align 4
-  store float 0x3F8EB851E0000000, ptr %e1_3, align 4
+  store float f0x3C75C28F, ptr %e1_3, align 4
   store i32 2, ptr %cnt_p, align 4
-  store float 0x3FA99999A0000000, ptr %rz_p, align 4
-  store float 0x3F8EB851E0000000, ptr %rr_p, align 4
-  store float 0x3FA99999A0000000, ptr %orz_p, align 4
+  store float f0x3D4CCCCD, ptr %rz_p, align 4
+  store float f0x3C75C28F, ptr %rr_p, align 4
+  store float f0x3D4CCCCD, ptr %orz_p, align 4
   call void @focus_thick_lens(ptr %stk, float %focus_dist)
   call void @compute_exit_pupil_bounds(ptr %stk)
   ret i32 %lid
@@ -301,7 +301,7 @@ chk_chg:
   %stk = getelementptr [16 x %struct.LensStack], ptr @g_lens_stacks, i64 0, i64 %l64
   %diag_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 6
   %old_diag = load float, ptr %diag_p, align 4
-  %diag_m = fmul float %diag_mm, 0x3F50624DE0000000
+  %diag_m = fmul float %diag_mm, f0x3A83126F
   %chg = fcmp one float %diag_m, %old_diag
   br i1 %chg, label %update, label %ret
 update:
@@ -693,7 +693,7 @@ trace_parax:
   %diag_p = getelementptr %struct.LensStack, ptr %stk, i64 0, i32 6
   %film_diag = load float, ptr %diag_p, align 4
   ; Paraxial height x = 0.001 * film_diag
-  %parax_x = fmul float %film_diag, 0x3F50624DE0000000
+  %parax_x = fmul float %film_diag, f0x3A83126F
   %z_sc = fadd float %fz_acc1, 1.0
   %ro_sc = call %struct.Vec3f @pbrt_vec3_make(float %parax_x, float 0.0, float %z_sc)
   %rd_sc = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
@@ -718,8 +718,8 @@ cardinal:
   %d2x = extractvalue %struct.Vec3f %d2, 0
   %ad1x = call float @llvm.fabs.f32(float %d1x)
   %ad2x = call float @llvm.fabs.f32(float %d2x)
-  %g1 = fcmp ogt float %ad1x, 0x3D71979980000000 ; 1e-12
-  %g2 = fcmp ogt float %ad2x, 0x3D71979980000000
+  %g1 = fcmp ogt float %ad1x, f0x2B8CBCCC ; 1e-12
+  %g2 = fcmp ogt float %ad2x, f0x2B8CBCCC
   %gd = and i1 %g1, %g2
   br i1 %gd, label %solve_focus, label %ret
 
@@ -761,7 +761,7 @@ apply_delta:
   %num1 = fsub float %num0, %rc
   %delta = fmul float 0.5, %num1
   %new_rz = fadd float %rear_z, %delta
-  %rz_pos = fcmp ogt float %new_rz, 0x3F50624DE0000000 ; > 1mm
+  %rz_pos = fcmp ogt float %new_rz, f0x3A83126F ; > 1mm
   br i1 %rz_pos, label %store_rz, label %ret
 
 store_rz:
@@ -792,10 +792,10 @@ entry:
 
 loop:
   %i = phi i32 [ 0, %entry ], [ %i1, %next ]
-  %min_x = phi float [ 0x7FF0000000000000, %entry ], [ %min_x_n, %next ]
-  %min_y = phi float [ 0x7FF0000000000000, %entry ], [ %min_y_n, %next ]
-  %max_x = phi float [ 0xFFF0000000000000, %entry ], [ %max_x_n, %next ]
-  %max_y = phi float [ 0xFFF0000000000000, %entry ], [ %max_y_n, %next ]
+  %min_x = phi float [ f0x7F800000, %entry ], [ %min_x_n, %next ]
+  %min_y = phi float [ f0x7F800000, %entry ], [ %min_y_n, %next ]
+  %max_x = phi float [ f0xFF800000, %entry ], [ %max_x_n, %next ]
+  %max_y = phi float [ f0xFF800000, %entry ], [ %max_y_n, %next ]
   %done = icmp sge i32 %i, 65536
   br i1 %done, label %finish, label %step
 
@@ -1087,7 +1087,7 @@ dof_pt:
   %ly = fmul float %ly0, %lens_r
   %pl_c_d = call %struct.Vec3f @pbrt_vec3_make(float %lx, float %ly, float 0.0)
   %lr2 = fmul float %lens_r, %lens_r
-  %la_d = fmul float 0x400921FB60000000, %lr2
+  %la_d = fmul float f0x40490FDB, %lr2
   br label %got_lens
 pin_pt:
   %pl_c_p = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)
@@ -1211,7 +1211,7 @@ ret0:
 ok:
   %has_dof = fcmp ogt float %lens_r, 0.0
   %lr2 = fmul float %lens_r, %lens_r
-  %la_d = fmul float 0x400921FB60000000, %lr2
+  %la_d = fmul float f0x40490FDB, %lr2
   %la = select i1 %has_dof, float %la_d, float 1.0
   %dsx = fsub float %sx1, %sx0
   %dsy = fsub float %sy1, %sy0

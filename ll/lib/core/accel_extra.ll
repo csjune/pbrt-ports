@@ -619,9 +619,9 @@ encode_codes:
   %ex0 = fsub float %mxx, %mnx
   %ey0 = fsub float %mxy, %mny
   %ez0 = fsub float %mxz, %mnz
-  %ex = call float @llvm.maxnum.f32(float %ex0, float 0x3E7AD7F2A0000000)
-  %ey = call float @llvm.maxnum.f32(float %ey0, float 0x3E7AD7F2A0000000)
-  %ez = call float @llvm.maxnum.f32(float %ez0, float 0x3E7AD7F2A0000000)
+  %ex = call float @llvm.maxnum.f32(float %ex0, float f0x33D6BF95)
+  %ey = call float @llvm.maxnum.f32(float %ey0, float f0x33D6BF95)
+  %ez = call float @llvm.maxnum.f32(float %ez0, float f0x33D6BF95)
   br label %enc_loop
 
 enc_loop:
@@ -830,7 +830,7 @@ eval_sah:
   %lo_a = call float @v3_ax(%struct.Vec3f %bmin, i32 %ax)
   %hi_a = call float @v3_ax(%struct.Vec3f %bmax, i32 %ax)
   %span = fsub float %hi_a, %lo_a
-  %degen = fcmp ule float %span, 0x3EB0C6F7A0000000
+  %degen = fcmp ule float %span, f0x358637BD
   br i1 %degen, label %make_leaf, label %sah_init
 
 sah_init:
@@ -1312,8 +1312,8 @@ x_nz:
   br label %slab_y
 
 slab_y:
-  %txmin = phi float [ 0xFFF0000000000000, %x_zero ], [ %txmin_nz, %x_nz ]
-  %txmax = phi float [ 0x7FF0000000000000, %x_zero ], [ %txmax_nz, %x_nz ]
+  %txmin = phi float [ f0xFF800000, %x_zero ], [ %txmin_nz, %x_nz ]
+  %txmax = phi float [ f0x7F800000, %x_zero ], [ %txmax_nz, %x_nz ]
   %dy_z = fcmp oeq float %dy, 0.0
   br i1 %dy_z, label %y_zero, label %y_nz
 y_zero:
@@ -1332,8 +1332,8 @@ y_nz:
   br label %slab_z
 
 slab_z:
-  %tymin = phi float [ 0xFFF0000000000000, %y_zero ], [ %tymin_nz, %y_nz ]
-  %tymax = phi float [ 0x7FF0000000000000, %y_zero ], [ %tymax_nz, %y_nz ]
+  %tymin = phi float [ f0xFF800000, %y_zero ], [ %tymin_nz, %y_nz ]
+  %tymax = phi float [ f0x7F800000, %y_zero ], [ %tymax_nz, %y_nz ]
   %dz_z = fcmp oeq float %dz, 0.0
   br i1 %dz_z, label %z_zero, label %z_nz
 z_zero:
@@ -1352,8 +1352,8 @@ z_nz:
   br label %slab_fin
 
 slab_fin:
-  %tzmin = phi float [ 0xFFF0000000000000, %z_zero ], [ %tzmin_nz, %z_nz ]
-  %tzmax = phi float [ 0x7FF0000000000000, %z_zero ], [ %tzmax_nz, %z_nz ]
+  %tzmin = phi float [ f0xFF800000, %z_zero ], [ %tzmin_nz, %z_nz ]
+  %tzmax = phi float [ f0x7F800000, %z_zero ], [ %tzmax_nz, %z_nz ]
   %un0 = fcmp uno float %txmin, %txmax
   %un1 = fcmp uno float %tymin, %tymax
   %un2 = fcmp uno float %tzmin, %tzmax

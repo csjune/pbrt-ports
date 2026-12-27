@@ -203,7 +203,7 @@ entry:
   %h2 = xor i64 %h1c, %h2a
   %top24 = lshr i64 %h2, 40
   %u_f = uitofp i64 %top24 to float
-  %u = fmul float %u_f, 0x3E70000000000000
+  %u = fmul float %u_f, f0x33800000
   ret float %u
 }
 declare <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr, %struct.Vec3f) nounwind memory(read)
@@ -279,7 +279,7 @@ entry:
   %q = fdiv float %vmu, %r
   %qp1 = fadd float %q, 1.0
   %pbase = select i1 %rz, float 1.0, float %qp1
-  %phi = fmul float %pbase, 0x3FE921FB60000000 ; pi/4
+  %phi = fmul float %pbase, f0x3F490FDB ; pi/4
   %nr = fneg float %r
   %zmag = call float @llvm.fma.f32(float %nr, float %r, float 1.0)
   %z = call float @llvm.copysign.f32(float %zmag, float %sd)
@@ -314,12 +314,12 @@ entry:
   %bdiv = fdiv float %b0, %a
   %b = select i1 %az, float 0.0, float %bdiv
   ; Horner evaluation of 6th-degree Clarberg minimax polynomial for atan(b)*2/pi
-  %p6 = call float @llvm.fmuladd.f32(float %b, float 0xBF99BE1040000000, float 0x3FA5746D00000000)
-  %p5 = call float @llvm.fmuladd.f32(float %b, float %p6, float 0x3FB692C5C0000000)
-  %p4 = call float @llvm.fmuladd.f32(float %b, float %p5, float 0xBFCFA8A1C0000000)
-  %p3 = call float @llvm.fmuladd.f32(float %b, float %p4, float 0x3F79384B40000000)
-  %p2 = call float @llvm.fmuladd.f32(float %b, float %p3, float 0x3FE45BF7C0000000)
-  %phi0 = call float @llvm.fmuladd.f32(float %b, float %p2, float 0x3ED10F8960000000)
+  %p6 = call float @llvm.fmuladd.f32(float %b, float f0xBCCDF082, float f0x3D2BA368)
+  %p5 = call float @llvm.fmuladd.f32(float %b, float %p6, float f0x3DB4962E)
+  %p4 = call float @llvm.fmuladd.f32(float %b, float %p5, float f0xBE7D450E)
+  %p3 = call float @llvm.fmuladd.f32(float %b, float %p4, float f0x3BC9C25A)
+  %p2 = call float @llvm.fmuladd.f32(float %b, float %p3, float f0x3F22DFBE)
+  %phi0 = call float @llvm.fmuladd.f32(float %b, float %p2, float f0x36887C4B)
   %xlty = fcmp olt float %x, %y
   %omphi = fsub float 1.0, %phi0
   %phi = select i1 %xlty, float %omphi, float %phi0
@@ -374,7 +374,7 @@ b_loop:
   %b = phi i32 [ 1, %entry ], [ %b1, %b_store ]
   %k = phi i32 [ 0, %entry ], [ %k_cur, %b_store ]
   %bf = sitofp i32 %b to float
-  %tb = fmul float %bf, 0x3F80000000000000 ; 1/128 = 0.0078125 exact power-of-2
+  %tb = fmul float %bf, f0x3C000000 ; 1/128 = 0.0078125 exact power-of-2
   br label %k_loop
 
 k_loop:
@@ -489,15 +489,15 @@ entry:
 define internal void @pc2d_store_packed_px(ptr noalias captures(none) %packed, ptr noalias captures(none) %weights, i64 %idx, float %r0, float %g0, float %b0) nounwind alwaysinline {
 entry:
   %r_ok0 = fcmp ogt float %r0, 0.0
-  %r_ok1 = fcmp olt float %r0, 0x7FF0000000000000
+  %r_ok1 = fcmp olt float %r0, f0x7F800000
   %r_ok = and i1 %r_ok0, %r_ok1
   %r = select i1 %r_ok, float %r0, float 0.0
   %g_ok0 = fcmp ogt float %g0, 0.0
-  %g_ok1 = fcmp olt float %g0, 0x7FF0000000000000
+  %g_ok1 = fcmp olt float %g0, f0x7F800000
   %g_ok = and i1 %g_ok0, %g_ok1
   %g = select i1 %g_ok, float %g0, float 0.0
   %b_ok0 = fcmp ogt float %b0, 0.0
-  %b_ok1 = fcmp olt float %b0, 0x7FF0000000000000
+  %b_ok1 = fcmp olt float %b0, f0x7F800000
   %b_ok = and i1 %b_ok0, %b_ok1
   %b = select i1 %b_ok, float %b0, float 0.0
   %weight_p = getelementptr inbounds float, ptr %weights, i64 %idx
@@ -729,7 +729,7 @@ sum:
   %sp = getelementptr inbounds float, ptr %src, i64 %i
   %raw = load float, ptr %sp, align 4
   %av = call float @llvm.fabs.f32(float %raw)
-  %finite = fcmp olt float %av, 0x7FF0000000000000
+  %finite = fcmp olt float %av, f0x7F800000
   %val = select i1 %finite, float %av, float 0.0
   %fp = getelementptr inbounds float, ptr %weight, i64 %i
   store float %val, ptr %fp, align 4
@@ -742,7 +742,7 @@ sum:
   br i1 %more, label %sum, label %prepare
 prepare:
   %pos = fcmp ogt float %total, 0.0
-  %ok = fcmp olt float %total, 0x7FF0000000000000
+  %ok = fcmp olt float %total, f0x7F800000
   %usable = and i1 %pos, %ok
   %den = select i1 %usable, float %total, float %nf
   br label %normalize
@@ -1203,9 +1203,9 @@ entry:
   %g = extractvalue %struct.Vec3f %rgb, 1
   %b = extractvalue %struct.Vec3f %rgb, 2
   ; Approximate Y luminance (0.2126 R + 0.7152 G + 0.0722 B) * 106.856895
-  %a0 = fmul float %r, 0x3FCB367A00000000 ; 0.2126
-  %a1 = call float @llvm.fmuladd.f32(float %g, float 0x3FE6E2EB20000000, float %a0) ; 0.7152
-  %lum = call float @llvm.fmuladd.f32(float %b, float 0x3FB27BB300000000, float %a1) ; 0.0722
+  %a0 = fmul float %r, f0x3E59B3D0 ; 0.2126
+  %a1 = call float @llvm.fmuladd.f32(float %g, float f0x3F371759, float %a0) ; 0.7152
+  %lum = call float @llvm.fmuladd.f32(float %b, float f0x3D93DD98, float %a1) ; 0.0722
   ret float %lum
 }
 
@@ -1502,7 +1502,7 @@ bake_rgb:
   store i32 1, ptr %f17_l, align 4
   %lum0 = call float @rgb_lum(%struct.Vec3f %rgb)
   %lum1 = fmul float %lum0, %scale
-  %lum_rgb = fmul float %lum1, 0x405AB6D760000000 ; back to photometric power units
+  %lum_rgb = fmul float %lum1, f0x42D5B6BB ; back to photometric power units
 
   br label %dispatch
 dispatch:
@@ -1520,12 +1520,12 @@ dispatch:
   ]
 
 k_proj:
-  %pw_pr = fmul float %lum, 0x401921FB60000000
+  %pw_pr = fmul float %lum, f0x40C90FDB
   store float %pw_pr, ptr %f15, align 4
   ret void
 
 k_gonio:
-  %pw_gn = fmul float %lum, 0x402921FB60000000
+  %pw_gn = fmul float %lum, f0x41490FDB
   store float %pw_gn, ptr %f15, align 4
   ret void
 
@@ -1539,25 +1539,25 @@ k_portal:
   store ptr %pt, ptr %f12, align 8
   store float %rad, ptr %f6, align 4
   %r2_pt = fmul float %rad, %rad
-  %k_pt = fmul float 0x402921FB60000000, %r2_pt
+  %k_pt = fmul float f0x41490FDB, %r2_pt
   %pw_pt = fmul float %lum, %k_pt
   store float %pw_pt, ptr %f15, align 4
   ret void
 
 k_point:
-  %pw_p = fmul float %lum, 0x402921FB60000000 ; 4*pi
+  %pw_p = fmul float %lum, f0x41490FDB ; 4*pi
   store float %pw_p, ptr %f15, align 4
   ret void
 
 k_spot:
-  %pw_s = fmul float %lum, 0x401921FB60000000 ; ~2*pi
+  %pw_s = fmul float %lum, f0x40C90FDB ; ~2*pi
   store float %pw_s, ptr %f15, align 4
   ret void
 
 k_distant:
   store float %rad, ptr %f6, align 4
   %r2_d = fmul float %rad, %rad
-  %pr2_d = fmul float 0x400921FB60000000, %r2_d
+  %pr2_d = fmul float f0x40490FDB, %r2_d
   %pw_d = fmul float %lum, %pr2_d
   store float %pw_d, ptr %f15, align 4
   ret void
@@ -1565,7 +1565,7 @@ k_distant:
 k_unif_inf:
   store float %rad, ptr %f6, align 4
   %r2_u = fmul float %rad, %rad
-  %k_u = fmul float 0x4043BD3CC0000000, %r2_u ; 4*pi^2
+  %k_u = fmul float f0x421DE9E6, %r2_u ; 4*pi^2
   %pw_u = fmul float %lum, %k_u
   store float %pw_u, ptr %f15, align 4
   ret void
@@ -1611,7 +1611,7 @@ ka_power:
   %is_ts = icmp ne i32 %ts_b, 0
   %ts_m = select i1 %is_ts, float 2.0, float 1.0
   %p0_a = fmul float %lum, %measure
-  %p1_a = fmul float %p0_a, 0x400921FB60000000
+  %p1_a = fmul float %p0_a, f0x40490FDB
   %pw_a = fmul float %p1_a, %ts_m
   store float %pw_a, ptr %f15, align 4
   ret void
@@ -1842,8 +1842,8 @@ do_free_ipix:
 img_set_pow:
   %r2_i = fmul float %rad, %rad
   %pw0 = fmul float %avg, %scale
-  %pw1 = fmul float %pw0, 0x405AB6D760000000
-  %pw2 = fmul float %pw1, 0x4043BD3CC0000000 ; 4*pi^2
+  %pw1 = fmul float %pw0, f0x42D5B6BB
+  %pw2 = fmul float %pw1, f0x421DE9E6 ; 4*pi^2
   %pw_i = fmul float %pw2, %r2_i
   store float %pw_i, ptr %f15, align 4
   ret void
@@ -2052,15 +2052,15 @@ got_rgb:
   %g0 = phi float [ %gh, %fast_ld16 ], [ %gf, %fast_ld32 ], [ %gs, %slow_ld ]
   %b0 = phi float [ %bh, %fast_ld16 ], [ %bf, %fast_ld32 ], [ %bs, %slow_ld ]
   %r_ok0 = fcmp ogt float %r0, 0.0
-  %r_ok1 = fcmp olt float %r0, 0x7FF0000000000000
+  %r_ok1 = fcmp olt float %r0, f0x7F800000
   %r_ok = and i1 %r_ok0, %r_ok1
   %r = select i1 %r_ok, float %r0, float 0.0
   %g_ok0 = fcmp ogt float %g0, 0.0
-  %g_ok1 = fcmp olt float %g0, 0x7FF0000000000000
+  %g_ok1 = fcmp olt float %g0, f0x7F800000
   %g_ok = and i1 %g_ok0, %g_ok1
   %g = select i1 %g_ok, float %g0, float 0.0
   %b_ok0 = fcmp ogt float %b0, 0.0
-  %b_ok1 = fcmp olt float %b0, 0x7FF0000000000000
+  %b_ok1 = fcmp olt float %b0, f0x7F800000
   %b_ok = and i1 %b_ok0, %b_ok1
   %b = select i1 %b_ok, float %b0, float 0.0
   %raw = call %struct.Vec3f @pbrt_vec3_make(float %r, float %g, float %b)
@@ -2496,7 +2496,7 @@ spr_ok:
   %wl_pr0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mi_pr, %struct.Vec3f %nwi_pr)
   %wl_pr = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl_pr0)
   %wlz = extractvalue %struct.Vec3f %wl_pr, 2
-  %z_bad = fcmp ole float %wlz, 0x3F50624DE0000000
+  %z_bad = fcmp ole float %wlz, f0x3A83126F
   br i1 %z_bad, label %fail, label %spr_proj
 spr_proj:
   %thf = load float, ptr %f6, align 4
@@ -2597,7 +2597,7 @@ sgn_rgb:
   %gv2 = call float @lml_img_get_channel(ptr %img_gn, i32 %ixg, i32 %iyg, i32 2, i32 3)
   %gvs0 = fadd float %gv0, %gv1
   %gvs1 = fadd float %gvs0, %gv2
-  %gv_avg = fmul float %gvs1, 0x3FD5555560000000 ; / 3.0 matching pbrt-v4 RGB Average()
+  %gv_avg = fmul float %gvs1, f0x3EAAAAAB ; / 3.0 matching pbrt-v4 RGB Average()
   %gv_r = call float @llvm.maxnum.f32(float %gv_avg, float 0.0)
   br label %sgn_emit
 sgn_gray:
@@ -2775,7 +2775,7 @@ su_ok:
   %L_u = fmul <4 x float> %spec_u, %vsu
   %ru0 = insertvalue %struct.LightLiSample undef, <4 x float> %L_u, 0
   %ru1 = insertvalue %struct.LightLiSample %ru0, %struct.Vec3f %wi_u, 1
-  %ru2 = insertvalue %struct.LightLiSample %ru1, float 0x3FB45F3060000000, 2 ; 1/(4*pi)
+  %ru2 = insertvalue %struct.LightLiSample %ru1, float f0x3DA2F983, 2 ; 1/(4*pi)
   %ru3 = insertvalue %struct.LightLiSample %ru2, %struct.Vec3f %pl_u, 3
   %ru4 = insertvalue %struct.LightLiSample %ru3, i32 0, 4
   %ru5 = insertvalue %struct.LightLiSample %ru4, i32 1, 5
@@ -2797,7 +2797,7 @@ si_ok:
   %wl_i = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %uv_i)
   %m_i = getelementptr %struct.Transform, ptr %f1, i64 0, i32 0
   %wi_i = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_i, %struct.Vec3f %wl_i)
-  %pdf_i = fdiv float %mpdf, 0x402921FB60000000 ; mapPDF / (4*pi)
+  %pdf_i = fdiv float %mpdf, f0x41490FDB ; mapPDF / (4*pi)
   %L_i = call <4 x float> @pbrt_image_infinite_le_uv(ptr %light, ptr %pc2, %struct.Vec2f %uv_i, <4 x float> %lams)
   %rad_i = load float, ptr %f6, align 4
   %pl_i = call %struct.Vec3f @infinite_light_point(%struct.Vec3f %ref_p, %struct.Vec3f %wi_i, float %rad_i)
@@ -2922,7 +2922,7 @@ p_surface:
   ret float %r_a
 p_unif:
   %inc_u = icmp ne i32 %allow_inc, 0
-  %r_u = select i1 %inc_u, float 0.0, float 0x3FB45F3060000000
+  %r_u = select i1 %inc_u, float 0.0, float f0x3DA2F983
   ret float %r_u
 p_img:
   %pc2_f = load ptr, ptr %f12, align 8
@@ -2937,7 +2937,7 @@ pi_eval:
   %wl = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %wl0)
   %uv = call %struct.Vec2f @pbrt_equal_area_sphere_to_square(%struct.Vec3f %wl)
   %mp = call float @pbrt_pc2d_pdf(ptr %pc2, %struct.Vec2f %uv)
-  %res = fdiv float %mp, 0x402921FB60000000
+  %res = fdiv float %mp, f0x41490FDB
   ret float %res
 ret0:
   ret float 0.0
@@ -3044,10 +3044,10 @@ define internal %struct.DirectionCone @lb_dir_cone_union(%struct.DirectionCone %
 entry:
   %ca = extractvalue %struct.DirectionCone %a, 1
   %cb = extractvalue %struct.DirectionCone %b, 1
-  %a_emp = fcmp oeq float %ca, 0x7FF0000000000000
+  %a_emp = fcmp oeq float %ca, f0x7F800000
   br i1 %a_emp, label %ret_b, label %chk_b
 chk_b:
-  %b_emp = fcmp oeq float %cb, 0x7FF0000000000000
+  %b_emp = fcmp oeq float %cb, f0x7F800000
   br i1 %b_emp, label %ret_a, label %merge
 ret_a:
   ret %struct.DirectionCone %a
@@ -3060,19 +3060,19 @@ merge:
   %tb = call float @pbrt_safe_acosf(float %cb)
   %td = call float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %wa, %struct.Vec3f %wb)
   %td_b = fadd float %td, %tb
-  %mb = call float @llvm.minnum.f32(float %td_b, float 0x400921FB60000000) ; pi
+  %mb = call float @llvm.minnum.f32(float %td_b, float f0x40490FDB) ; pi
   %in_a = fcmp ole float %mb, %ta
   br i1 %in_a, label %ret_a, label %chk_in_b
 chk_in_b:
   %td_a = fadd float %td, %ta
-  %ma = call float @llvm.minnum.f32(float %td_a, float 0x400921FB60000000) ; pi
+  %ma = call float @llvm.minnum.f32(float %td_a, float f0x40490FDB) ; pi
   %in_b = fcmp ole float %ma, %tb
   br i1 %in_b, label %ret_b, label %calc_cone
 calc_cone:
   %ts0 = fadd float %ta, %td
   %ts1 = fadd float %ts0, %tb
   %to = fmul float %ts1, 0.5
-  %full = fcmp oge float %to, 0x400921FB60000000 ; >= pi
+  %full = fcmp oge float %to, f0x40490FDB ; >= pi
   br i1 %full, label %ret_sphere, label %rot_axis
 rot_axis:
   %wr = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %wa, %struct.Vec3f %wb)
@@ -3186,12 +3186,12 @@ eval:
   %to = call float @pbrt_safe_acosf(float %co)
   %te = call float @pbrt_safe_acosf(float %ce)
   %tote = fadd float %to, %te
-  %tw = call float @llvm.minnum.f32(float %tote, float 0x400921FB60000000) ; pi
+  %tw = call float @llvm.minnum.f32(float %tote, float f0x40490FDB) ; pi
   %co2 = fmul float %co, %co
   %omco2 = fsub float 1.0, %co2
   %so = call float @lml_safe_sqrtf(float %omco2)
   %omco = fsub float 1.0, %co
-  %m0 = fmul float 0x401921FB60000000, %omco ; 2*pi*(1 - cosTheta_o)
+  %m0 = fmul float f0x40C90FDB, %omco ; 2*pi*(1 - cosTheta_o)
   %tw2 = fmul float 2.0, %tw
   %ang = fsub float %to, %tw2
   %c_ang = call float @lml_cosf(float %ang)
@@ -3201,7 +3201,7 @@ eval:
   %t1c = fmul float %to2, %so
   %t1d = fsub float %t1b, %t1c
   %t1e = fadd float %t1d, %co
-  %m1 = fmul float 0x3FF921FB60000000, %t1e ; (pi/2) * (...)
+  %m1 = fmul float f0x3FC90FDB, %t1e ; (pi/2) * (...)
   %mw = fadd float %m0, %m1
   %pmn = extractvalue %struct.Bounds3f %pbounds, 0
   %pmx = extractvalue %struct.Bounds3f %pbounds, 1
@@ -3538,7 +3538,7 @@ ret_zero:
 k_point:
   %pos_p = load %struct.Vec3f, ptr %f4, align 4
   %peak_p = call float @lb_emission_peak(ptr %light)
-  %k_p = fmul float %scale, 0x402921FB60000000 ; 4*pi
+  %k_p = fmul float %scale, f0x41490FDB ; 4*pi
   %phi_p = fmul float %k_p, %peak_p
   %bp0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %pos_p, 0
   %bp = insertvalue %struct.Bounds3f %bp0, %struct.Vec3f %pos_p, 1
@@ -3555,7 +3555,7 @@ k_spot:
   %cfal = call float @pbrt_clampf(float %cfal_r, float -1.0, float 1.0)
   %peak_s = call float @lb_emission_peak(ptr %light)
   %max_s = fmul float %scale, %peak_s
-  %phi_s = fmul float %max_s, 0x402921FB60000000 ; 4*pi (exact v4 SpotLight::Bounds)
+  %phi_s = fmul float %max_s, f0x41490FDB ; 4*pi (exact v4 SpotLight::Bounds)
   %t_tot = call float @pbrt_safe_acosf(float %ctot)
   %t_fal = call float @pbrt_safe_acosf(float %cfal)
   %dt_s0 = fsub float %t_tot, %t_fal
@@ -3564,7 +3564,7 @@ k_spot:
   %at_one = fcmp oeq float %ce_s0, 1.0
   %falloff = fcmp one float %ctot, %cfal
   %ce_ge1 = and i1 %at_one, %falloff
-  %ce_s = select i1 %ce_ge1, float 0x3FEFF7CEE0000000, float %ce_s0 ; 0.999 only for rounded falloff
+  %ce_s = select i1 %ce_ge1, float f0x3F7FBE77, float %ce_s0 ; 0.999 only for rounded falloff
   %bs0 = insertvalue %struct.Bounds3f poison, %struct.Vec3f %pos_s, 0
   %bs = insertvalue %struct.Bounds3f %bs0, %struct.Vec3f %pos_s, 1
   br label %emit_lb
@@ -3578,7 +3578,7 @@ k_proj:
   %thf = load float, ptr %f6, align 4
   %asp = load float, ptr %f7, align 4
   %asp_g1 = fcmp ogt float %asp, 1.0
-  %asp_cl = call float @fmax_z(float %asp, float 0x3EB0C6F7A0000000) ; 1e-6
+  %asp_cl = call float @fmax_z(float %asp, float f0x358637BD) ; 1e-6
   %iasp = fdiv float 1.0, %asp_cl
   %bx_pr = select i1 %asp_g1, float %asp, float 1.0
   %by_pr = select i1 %asp_g1, float 1.0, float %iasp
@@ -3642,7 +3642,7 @@ proj_done:
 k_gonio:
   %peak_gn = call float @lb_emission_peak(ptr %light)
   %gn_scaled = fmul float %scale, %peak_gn
-  %gn_phi = fmul float %gn_scaled, 0x402921FB60000000
+  %gn_phi = fmul float %gn_scaled, f0x41490FDB
   %pos_gn = load %struct.Vec3f, ptr %f4, align 4
   %img_gn = load ptr, ptr %f11, align 8
   %has_ign = icmp ne ptr %img_gn, null
@@ -3720,7 +3720,7 @@ shape_lb:
   %sw = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
   %sa_sh = load float, ptr %f6, align 4
   %sa_scale = fmul float %scale, %sa_sh
-  %sa_flux = fmul float %sa_scale, 0x400921FB60000000
+  %sa_flux = fmul float %sa_scale, f0x40490FDB
   %sp = fmul float %peak_a, %sa_flux
   %sts0 = load i32, ptr %f9, align 4
   %sts = and i32 %sts0, 1
@@ -3801,7 +3801,7 @@ fa_merge_cone:
   %area_a = fmul float 0.5, %cr_len
   ; Exact v4 DiffuseAreaLight::Bounds(): phi = Lemit->MaxValue() * scale * area * Pi (no *2 for twoSided)
   %scale_a = fmul float %scale, %area_a
-  %factor_a = fmul float %scale_a, 0x400921FB60000000
+  %factor_a = fmul float %scale_a, f0x40490FDB
   %phi_a = fmul float %peak_a, %factor_a
   %ts_raw = load i32, ptr %f9, align 4
   %ts_a = and i32 %ts_raw, 1
@@ -3905,7 +3905,7 @@ sah_init:
 
 dim_loop:
   %dim = phi i32 [ 0, %sah_init ], [ %dim1, %dim_next ]
-  %min_cost = phi float [ 0x7FF0000000000000, %sah_init ], [ %mc_n, %dim_next ]
+  %min_cost = phi float [ f0x7F800000, %sah_init ], [ %mc_n, %dim_next ]
   %min_bkt = phi i32 [ -1, %sah_init ], [ %mb_n, %dim_next ]
   %min_dim = phi i32 [ -1, %sah_init ], [ %md_n, %dim_next ]
   %d_done = icmp sge i32 %dim, 3
@@ -4196,9 +4196,9 @@ after_norm:
   ; Exact upstream d2 clamp: max(d2, Length(Diagonal()) / 2) with 1e-12 zero-distance guard
   %den0 = call <2 x float> @llvm.maxnum.v2f32(<2 x float> %d2, <2 x float> %radius)
   %positive_den = fcmp ogt <2 x float> %den0, zeroinitializer
-  %den = select <2 x i1> %positive_den, <2 x float> %den0, <2 x float> <float 0x3D71979980000000, float 0x3D71979980000000>
+  %den = select <2 x i1> %positive_den, <2 x float> %den0, <2 x float> <float f0x2B8CBCCC, float f0x2B8CBCCC>
   %quotient0 = fdiv <2 x float> %num, %den
-  %quotient = call <2 x float> @llvm.minnum.v2f32(<2 x float> %quotient0, <2 x float> <float 0x47EFFFFFE0000000, float 0x47EFFFFFE0000000>)
+  %quotient = call <2 x float> @llvm.minnum.v2f32(<2 x float> %quotient0, <2 x float> <float f0x7F7FFFFF, float f0x7F7FFFFF>)
   %imp0 = fmul <2 x float> %quotient, %cpi
   %imp_pos = fcmp ogt <2 x float> %imp0, zeroinitializer
   %imp = select <2 x i1> %imp_pos, <2 x float> %imp0, <2 x float> zeroinitializer
@@ -4326,7 +4326,7 @@ start:
   %a0 = fmul float 4.0, %p02
   %A = fmul float %a0, %extent
   %proj_scale = fmul float %scale, %A
-  %fourpi2 = fmul float 0x402921FB60000000, 0x400921FB60000000
+  %fourpi2 = fmul float f0x41490FDB, f0x40490FDB
   %disk = fmul float %fourpi2, %p02
   %inf_scale = fmul float %disk, %scale
   %factor = select i1 %project, float %proj_scale, float %inf_scale
@@ -4413,7 +4413,7 @@ finish:
 define internal <4 x float> @gonio_phi(ptr captures(none) %img, <4 x float> %I) nounwind memory(read) {
 entry:
   %i4 = call <4 x float> @splat4(float 4.0)
-  %pi = call <4 x float> @splat4(float 0x400921FB60000000)
+  %pi = call <4 x float> @splat4(float f0x40490FDB)
   %t = fmul <4 x float> %I, %i4
   %base = fmul <4 x float> %t, %pi
   %missing = icmp eq ptr %img, null
@@ -4521,7 +4521,7 @@ calc:
   %L = fmul <4 x float> %sum, %vsc
   %sides = and i32 %flags, 1
   %two = icmp ne i32 %sides, 0
-  %k = select i1 %two, float 0x401921FB60000000, float 0x400921FB60000000
+  %k = select i1 %two, float f0x40C90FDB, float f0x40490FDB
   %measure = fmul float %k, %area
   %m = call <4 x float> @splat4(float %measure)
   %phi = fmul <4 x float> %L, %m
@@ -4580,7 +4580,7 @@ constant:
   %S = call <4 x float> @pbrt_light_eval_illum4(ptr %light, %struct.Vec3f %rgb, <4 x float> %lambda)
   %sf = call <4 x float> @splat4(float %scale)
   %I = fmul <4 x float> %S, %sf
-  %pi = call <4 x float> @splat4(float 0x400921FB60000000)
+  %pi = call <4 x float> @splat4(float f0x40490FDB)
   %r2 = fmul float %p0, %p0
   switch i32 %kind, label %point [
     i32 1, label %spot
@@ -4590,7 +4590,7 @@ constant:
     i32 7, label %gonio
   ]
 point:
-  %f = fmul float 0x402921FB60000000, %scale
+  %f = fmul float f0x41490FDB, %scale
   %fp = call <4 x float> @splat4(float %f)
   %pt_phi = fmul <4 x float> %fp, %S
   ret <4 x float> %pt_phi
@@ -4613,13 +4613,13 @@ area:
   %flags = load i32, ptr %f9, align 4
   %sides = and i32 %flags, 1
   %two = icmp ne i32 %sides, 0
-  %k = select i1 %two, float 0x401921FB60000000, float 0x400921FB60000000
+  %k = select i1 %two, float f0x40C90FDB, float f0x40490FDB
   %measure = fmul float %k, %p0
   %m = call <4 x float> @splat4(float %measure)
   %area_phi = fmul <4 x float> %I, %m
   ret <4 x float> %area_phi
 uniform:
-  %fourpi2 = fmul float 0x402921FB60000000, 0x400921FB60000000
+  %fourpi2 = fmul float f0x41490FDB, f0x40490FDB
   %sphere = fmul float %fourpi2, %r2
   %su = fmul float %sphere, %scale
   %u = call <4 x float> @splat4(float %su)
@@ -4738,7 +4738,7 @@ ploop_next:
   %last = icmp eq i64 %pi1, %n64
   br i1 %last, label %check_sum, label %ploop
 check_sum:
-  %finite = fcmp olt double %sum, 0x7FF0000000000000
+  %finite = fcmp olt double %sum, f0x7FF0000000000000
   ; Each black emitter retains zero weight. If all are black v4 builds
   ; a uniform AliasTable (same intervals and remapping as Uniform).
   %positive = fcmp ogt double %sum, 0.0
@@ -5065,7 +5065,7 @@ k_pow:
   %pmfs = extractvalue %struct.PowerAlias %dist, 0
   %q = extractvalue %struct.PowerAlias %dist, 1
   %aliases = extractvalue %struct.PowerAlias %dist, 2
-  %u_pw = call float @pbrt_clampf(float %u_in, float 0.0, float 0x3FEFFFFFE0000000)
+  %u_pw = call float @pbrt_clampf(float %u_in, float 0.0, float f0x3F7FFFFF)
   %idx_pw = call i32 @pbrt_alias_sample(ptr %q, ptr %aliases, i32 %nl, float %u_pw, ptr %fraction_p)
   %pp = getelementptr float, ptr %pmfs, i32 %idx_pw
   %pmf_pw = load float, ptr %pp, align 4
@@ -5088,7 +5088,7 @@ k_bvh:
   br i1 %tot_zero, label %ret_none, label %k_bvh_go
 
 k_bvh_go:
-  %u_cl = call float @pbrt_clampf(float %u_in, float 0.0, float 0x3FEFFFFFE0000000)
+  %u_cl = call float @pbrt_clampf(float %u_in, float 0.0, float f0x3F7FFFFF)
   %n_inf_f = sitofp i32 %n_inf to float
   %tot_top_f = sitofp i32 %tot_top to float
   %p_inf = fdiv float %n_inf_f, %tot_top_f
@@ -5107,7 +5107,7 @@ bvh_inf_ok:
   %pinf_pos = fcmp ogt float %p_inf, 0.0
   %u_inf_r = fdiv float %u_cl, %p_inf
   %u_inf0 = select i1 %pinf_pos, float %u_inf_r, float 0.0
-  %u_inf = call float @llvm.minnum.f32(float %u_inf0, float 0x3FEFFFFFE0000000)
+  %u_inf = call float @llvm.minnum.f32(float %u_inf0, float f0x3F7FFFFF)
   %ii_f = fmul float %u_inf, %n_inf_f
   %nim1 = sub i32 %n_inf, 1
   %ii = call i32 @safe_fptosi_clamped(float %ii_f, i32 %nim1)
@@ -5130,7 +5130,7 @@ bvh_tree:
 bvh_tree_go:
   %u0 = fsub float %u_cl, %p_inf
   %u_t0 = fdiv float %u0, %p_tree
-  %u_t = call float @pbrt_clampf(float %u_t0, float 0.0, float 0x3FEFFFFFE0000000)
+  %u_t = call float @pbrt_clampf(float %u_t0, float 0.0, float f0x3F7FFFFF)
 
   br i1 %is_ex, label %ex_sample, label %bvh_walk
 
@@ -5214,7 +5214,7 @@ descend:
   %ci0_raw = extractelement <2 x float> %vimp, i32 0
   %ci1_raw = extractelement <2 x float> %vimp, i32 1
   %sum_raw = fadd float %ci0_raw, %ci1_raw
-  %sum_inf = fcmp oeq float %sum_raw, 0x7FF0000000000000
+  %sum_inf = fcmp oeq float %sum_raw, f0x7F800000
   %ci0_h = fmul float %ci0_raw, 0.5
   %ci1_h = fmul float %ci1_raw, 0.5
   %sum_h = fadd float %ci0_h, %ci1_h
@@ -5245,7 +5245,7 @@ up_ready:
 desc_step:
   %pmf_next = fmul float %pmf_cur, %node_pmf
   %u_n0 = fdiv float %u_num, %imp_sel
-  %u_next = call float @pbrt_clampf(float %u_n0, float 0.0, float 0x3FEFFFFFE0000000)
+  %u_next = call float @pbrt_clampf(float %u_n0, float 0.0, float f0x3F7FFFFF)
   %c0_p = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 13
   %c1_p = getelementptr inbounds %struct.LightSiblingPair, ptr %pair, i64 0, i32 14
   %c0_ref = load i32, ptr %c0_p, align 4
@@ -5265,7 +5265,7 @@ bvh_leaf:
 selected:
   %id = phi i32 [ %eid, %ex_sample ], [ %idx, %k_unif ], [ %idx_pw, %k_pow ], [ %lid_i, %bvh_inf_ok ], [ %sli, %single_hit ], [ %lid_leaf, %bvh_leaf ]
   %fraction = phi float [ %face, %ex_sample ], [ %rem_u, %k_unif ], [ %rem_p, %k_pow ], [ %rem_inf, %bvh_inf_ok ], [ %u_t, %single_hit ], [ %u_next, %bvh_leaf ]
-  %u_face = call float @pbrt_clampf(float %fraction, float 0.0, float 0x3FEFFFFFE0000000)
+  %u_face = call float @pbrt_clampf(float %fraction, float 0.0, float f0x3F7FFFFF)
   %r0 = insertvalue { i32, float } poison, i32 %id, 0
   %r = insertvalue { i32, float } %r0, float %u_face, 1
   ret { i32, float } %r
@@ -5436,7 +5436,7 @@ walk:
   %ci0_raw = extractelement <2 x float> %vimp, i32 0
   %ci1_raw = extractelement <2 x float> %vimp, i32 1
   %sum_raw = fadd float %ci0_raw, %ci1_raw
-  %sum_inf = fcmp oeq float %sum_raw, 0x7FF0000000000000
+  %sum_inf = fcmp oeq float %sum_raw, f0x7F800000
   %ci0_h = fmul float %ci0_raw, 0.5
   %ci1_h = fmul float %ci1_raw, 0.5
   %sum_h = fadd float %ci0_h, %ci1_h

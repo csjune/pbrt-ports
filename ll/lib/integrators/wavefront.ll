@@ -278,8 +278,8 @@ ret1:
   %o = call <4 x float> @wf_splat4(float 1.0)
   ret <4 x float> %o
 comp:
-  %dt_lt = fcmp olt float %dt_in, 0x47EFFFFFE0000000
-  %dt = select i1 %dt_lt, float %dt_in, float 0x47EFFFFFE0000000
+  %dt_lt = fcmp olt float %dt_in, f0x7F7FFFFF
+  %dt = select i1 %dt_lt, float %dt_in, float f0x7F7FFFFF
   %ndt = fneg float %dt
   %vndt = call <4 x float> @wf_splat4(float %ndt)
   %is_z = fcmp ole <4 x float> %s, zeroinitializer
@@ -496,7 +496,7 @@ push_med:
   %m3 = getelementptr %struct.WfHitItem, ptr %mq, i64 0, i32 3
   %m4 = getelementptr %struct.WfHitItem, ptr %mq, i64 0, i32 4
   %m5 = getelementptr %struct.WfHitItem, ptr %mq, i64 0, i32 5
-  %hit_m = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %m5)
+  %hit_m = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %m5)
   store i32 %pid, ptr %m0, align 4
   store %struct.Vec3f %ro, ptr %m1, align 4
   store %struct.Vec3f %rd, ptr %m2, align 4
@@ -509,7 +509,7 @@ route_nomed:
   %nh64 = sext i32 %nh to i64
   %hq = getelementptr %struct.WfHitItem, ptr %hit_q, i64 %nh64
   %h5 = getelementptr %struct.WfHitItem, ptr %hq, i64 0, i32 5
-  %hit_n = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %h5)
+  %hit_n = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %h5)
   %is_hit = icmp ne i32 %hit_n, 0
   br i1 %is_hit, label %push_hit, label %push_miss
 
@@ -631,7 +631,7 @@ item_start:
 
   %si_tp = getelementptr inbounds %struct.SurfaceInteraction, ptr %m5, i64 0, i32 8
   %si_t = load float, ptr %si_tp, align 4
-  %tmax0 = select i1 %is_hit, float %si_t, float 0x7FF0000000000000
+  %tmax0 = select i1 %is_hit, float %si_t, float f0x7F800000
   %rd_len_sq = call float @pbrt_vec3_len_sq(%struct.Vec3f %rd)
   %rd_bad = fcmp ule float %rd_len_sq, 0.0
   %mid_ok0 = icmp sge i32 %med_id, 0
@@ -936,7 +936,7 @@ med_nee_emit:
   store i32 %pid, ptr %f0, align 4
   store %struct.Vec3f %mpt, ptr %f1, align 4
   store %struct.Vec3f %srd, ptr %f2, align 4
-  store float 0x3FEFFF2E40000000, ptr %f3, align 4
+  store float f0x3F7FF972, ptr %f3, align 4
   store i32 %med_id, ptr %f4, align 4
   store %struct.Vec3f %ls_pl, ptr %f5, align 4
   store <4 x float> %num, ptr %f6, align 16
@@ -2066,7 +2066,7 @@ rt_upd:
 rt_rr_chk:
   %trm = call float @wf_spec4_max(<4 x float> %Tr_up)
   %tr_est = fdiv float %trm, %avgr
-  %drr = fcmp olt float %tr_est, 0x3FA99999A0000000
+  %drr = fcmp olt float %tr_est, f0x3D4CCCCD
   br i1 %drr, label %rt_rr, label %rt_alive
 rt_rr:
   %urr = call float @pbrt_rng_uniform_f32(ptr %rng)

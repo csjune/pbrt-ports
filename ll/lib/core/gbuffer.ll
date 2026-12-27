@@ -41,28 +41,28 @@
 }
 
 @ucRho = private unnamed_addr constant [16 x float] [
-  float 0x3FE83CC140000000, float 0x3FD83CC140000000, float 0x3FE6AACAE0000000, float 0x3FC83CC140000000,
-  float 0x3FED472880000000, float 0x3FD6AACAE0000000, float 0x3FE32BB600000000, float 0x3FB83CC100000000,
-  float 0x3FEB73B100000000, float 0x3FDD472860000000, float 0x3FE5F9EE00000000, float 0x3FC6AACAC0000000,
-  float 0x3FEEF55D80000000, float 0x3FD32BB600000000, float 0x3FE0442880000000, float 0x3FA83CC100000000
+  float f0x3F41E60A, float f0x3EC1E60A, float f0x3F355657, float f0x3E41E60A,
+  float f0x3F6A3944, float f0x3EB55657, float f0x3F195DB0, float f0x3DC1E608,
+  float f0x3F5B9D88, float f0x3EEA3943, float f0x3F2FCF70, float f0x3E355656,
+  float f0x3F77AAEC, float f0x3E995DB0, float f0x3F022144, float f0x3D41E608
 ]
 @uRho = private unnamed_addr constant [16 x %struct.Vec2f] [
-  %struct.Vec2f { float 0x3FEB643AA0000000, float 0x3FE2407240000000 },
-  %struct.Vec2f { float 0x3FD86FC9C0000000, float 0x3FEB424E60000000 },
-  %struct.Vec2f { float 0x3FD242D060000000, float 0x3FE874D5A0000000 },
-  %struct.Vec2f { float 0x3FE777D960000000, float 0x3FBD33E360000000 },
-  %struct.Vec2f { float 0x3FE15D7EC0000000, float 0x3FD60BB6E0000000 },
-  %struct.Vec2f { float 0x3FC04A83C0000000, float 0x3FDA8CDEA0000000 },
-  %struct.Vec2f { float 0x3FEEDED280000000, float 0x3FEE4F26A0000000 },
-  %struct.Vec2f { float 0x3FE302C6E0000000, float 0x3FE4973FC0000000 },
-  %struct.Vec2f { float 0x3FB8591040000000, float 0x3FC5CEA6C0000000 },
-  %struct.Vec2f { float 0x3FEA6A0980000000, float 0x3FD0DADFC0000000 },
-  %struct.Vec2f { float 0x3FDB7C6320000000, float 0x3FDD160520000000 },
-  %struct.Vec2f { float 0x3FCF4A7720000000, float 0x3FEA206EA0000000 },
-  %struct.Vec2f { float 0x3FE8324200000000, float 0x3FE7667720000000 },
-  %struct.Vec2f { float 0x3FE0846C80000000, float 0x3FC390A780000000 },
-  %struct.Vec2f { float 0x3FC7275680000000, float 0x3FCB6A0DC0000000 },
-  %struct.Vec2f { float 0x3FECC128C0000000, float 0x3FE01FECA0000000 }
+  %struct.Vec2f { float f0x3F5B21D5, float f0x3F120392 },
+  %struct.Vec2f { float f0x3EC37E4E, float f0x3F5A1273 },
+  %struct.Vec2f { float f0x3E921683, float f0x3F43A6AD },
+  %struct.Vec2f { float f0x3F3BBECB, float f0x3DE99F1B },
+  %struct.Vec2f { float f0x3F0AEBF6, float f0x3EB05DB7 },
+  %struct.Vec2f { float f0x3E02541E, float f0x3ED466F5 },
+  %struct.Vec2f { float f0x3F76F694, float f0x3F727935 },
+  %struct.Vec2f { float f0x3F181637, float f0x3F24B9FE },
+  %struct.Vec2f { float f0x3DC2C882, float f0x3E2E7536 },
+  %struct.Vec2f { float f0x3F53504C, float f0x3E86D6FE },
+  %struct.Vec2f { float f0x3EDBE319, float f0x3EE8B029 },
+  %struct.Vec2f { float f0x3E7A53B9, float f0x3F510375 },
+  %struct.Vec2f { float f0x3F419210, float f0x3F3B33B9 },
+  %struct.Vec2f { float f0x3F042364, float f0x3E1C853C },
+  %struct.Vec2f { float f0x3E393AB4, float f0x3E5B506E },
+  %struct.Vec2f { float f0x3F660946, float f0x3F00FF65 }
 ]
 
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)

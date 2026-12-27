@@ -91,29 +91,29 @@ declare void @lml_img_free(ptr)
 @s_ninf = private unnamed_addr constant [5 x i8] c"-Inf\00", align 1
 @s_nzero = private unnamed_addr constant [3 x i8] c"-0\00", align 1
 @c_pow10_d = private unnamed_addr constant [23 x double] [
-  double 0x3FF0000000000000,
-  double 0x4024000000000000,
-  double 0x4059000000000000,
-  double 0x408F400000000000,
-  double 0x40C3880000000000,
-  double 0x40F86A0000000000,
-  double 0x412E848000000000,
-  double 0x416312D000000000,
-  double 0x4197D78400000000,
-  double 0x41CDCD6500000000,
-  double 0x4202A05F20000000,
-  double 0x42374876E8000000,
-  double 0x426D1A94A2000000,
-  double 0x42A2309CE5400000,
-  double 0x42D6BCC41E900000,
-  double 0x430C6BF526340000,
-  double 0x4341C37937E08000,
-  double 0x4376345785D8A000,
-  double 0x43ABC16D674EC800,
-  double 0x43E158E460913D00,
-  double 0x4415AF1D78B58C40,
-  double 0x444B1AE4D6E2EF50,
-  double 0x4480F0CF064DD592
+  double f0x3FF0000000000000,
+  double f0x4024000000000000,
+  double f0x4059000000000000,
+  double f0x408F400000000000,
+  double f0x40C3880000000000,
+  double f0x40F86A0000000000,
+  double f0x412E848000000000,
+  double f0x416312D000000000,
+  double f0x4197D78400000000,
+  double f0x41CDCD6500000000,
+  double f0x4202A05F20000000,
+  double f0x42374876E8000000,
+  double f0x426D1A94A2000000,
+  double f0x42A2309CE5400000,
+  double f0x42D6BCC41E900000,
+  double f0x430C6BF526340000,
+  double f0x4341C37937E08000,
+  double f0x4376345785D8A000,
+  double f0x43ABC16D674EC800,
+  double f0x43E158E460913D00,
+  double f0x4415AF1D78B58C40,
+  double f0x444B1AE4D6E2EF50,
+  double f0x4480F0CF064DD592
 ], align 8
 @c_pow10_i = private unnamed_addr constant [10 x i64] [
   i64 1, i64 10, i64 100, i64 1000, i64 10000,
@@ -229,7 +229,7 @@ pos_loop:
   %gt22 = icmp sgt i32 %pp, 22
   br i1 %gt22, label %pos_big, label %pos_last
 pos_big:
-  %xp1 = fmul double %xp, 0x4480F0CF064DD592 ; 1e22
+  %xp1 = fmul double %xp, f0x4480F0CF064DD592 ; 1e22
   %pp1 = sub i32 %pp, 22
   br label %pos_loop
 pos_last:
@@ -247,7 +247,7 @@ neg_loop:
   %ngt22 = icmp sgt i32 %pn, 22
   br i1 %ngt22, label %neg_big, label %neg_last
 neg_big:
-  %xn1 = fdiv double %xn, 0x4480F0CF064DD592 ; 1e22
+  %xn1 = fdiv double %xn, f0x4480F0CF064DD592 ; 1e22
   %pn1 = sub i32 %pn, 22
   br label %neg_loop
 neg_last:
@@ -378,7 +378,7 @@ k_loop:
 dm_loop:
   %dmi = phi i32 [ 0, %k_loop ], [ %dmi1, %dm_next ]
   %bfound = phi i32 [ 0, %k_loop ], [ %bfound_n, %dm_next ]
-  %berr = phi double [ 0x7FEFFFFFFFFFFFFF, %k_loop ], [ %berr_n, %dm_next ]
+  %berr = phi double [ f0x7FEFFFFFFFFFFFFF, %k_loop ], [ %berr_n, %dm_next ]
   %bodd = phi i64 [ 2, %k_loop ], [ %bodd_n, %dm_next ]
   %bm = phi i64 [ 0, %k_loop ], [ %bm_n, %dm_next ]
   %bep = phi i32 [ 0, %k_loop ], [ %bep_n, %dm_next ]
@@ -1145,12 +1145,12 @@ bounds_init:
   br label %bb_loop
 bb_loop:
   %bi = phi i32 [ 0, %bounds_init ], [ %bi1, %bb_step ]
-  %mnx = phi float [ 0x7FF0000000000000, %bounds_init ], [ %mnx1, %bb_step ]
-  %mny = phi float [ 0x7FF0000000000000, %bounds_init ], [ %mny1, %bb_step ]
-  %mnz = phi float [ 0x7FF0000000000000, %bounds_init ], [ %mnz1, %bb_step ]
-  %mxx = phi float [ 0xFFF0000000000000, %bounds_init ], [ %mxx1, %bb_step ]
-  %mxy = phi float [ 0xFFF0000000000000, %bounds_init ], [ %mxy1, %bb_step ]
-  %mxz = phi float [ 0xFFF0000000000000, %bounds_init ], [ %mxz1, %bb_step ]
+  %mnx = phi float [ f0x7F800000, %bounds_init ], [ %mnx1, %bb_step ]
+  %mny = phi float [ f0x7F800000, %bounds_init ], [ %mny1, %bb_step ]
+  %mnz = phi float [ f0x7F800000, %bounds_init ], [ %mnz1, %bb_step ]
+  %mxx = phi float [ f0xFF800000, %bounds_init ], [ %mxx1, %bb_step ]
+  %mxy = phi float [ f0xFF800000, %bounds_init ], [ %mxy1, %bb_step ]
+  %mxz = phi float [ f0xFF800000, %bounds_init ], [ %mxz1, %bb_step ]
   %bm = icmp slt i32 %bi, %nv
   br i1 %bm, label %bb_step, label %emit_bb
 bb_step:
@@ -1714,9 +1714,9 @@ sc_chk_fin:
   %d0 = load double, ptr %tmp_f64, align 8
   %f0 = fptrunc double %d0 to float
   %af0 = call double @llvm.fabs.f64(double %d0)
-  %d0_nf = fcmp uge double %af0, 0x7FF0000000000000
-  %f0_nf = fcmp uge float %f0, 0x7FF0000000000000
-  %f0_nnf = fcmp ule float %f0, 0xFFF0000000000000
+  %d0_nf = fcmp uge double %af0, f0x7FF0000000000000
+  %f0_nf = fcmp uge float %f0, f0x7F800000
+  %f0_nnf = fcmp ule float %f0, f0xFF800000
   %sc_b0 = or i1 %eb0, %d0_nf
   %sc_b1 = or i1 %f0_nf, %f0_nnf
   %sc_bad = or i1 %sc_b0, %sc_b1
@@ -1749,9 +1749,9 @@ uvs_chk_fin:
   %d1 = load double, ptr %tmp_f64, align 8
   %f1 = fptrunc double %d1 to float
   %af1 = call double @llvm.fabs.f64(double %d1)
-  %d1_nf = fcmp uge double %af1, 0x7FF0000000000000
-  %f1_nf = fcmp uge float %f1, 0x7FF0000000000000
-  %f1_nnf = fcmp ule float %f1, 0xFFF0000000000000
+  %d1_nf = fcmp uge double %af1, f0x7FF0000000000000
+  %f1_nf = fcmp uge float %f1, f0x7F800000
+  %f1_nnf = fcmp ule float %f1, f0xFF800000
   %uvs_b0 = or i1 %eb1, %d1_nf
   %uvs_b1 = or i1 %f1_nf, %f1_nnf
   %uvs_bad = or i1 %uvs_b0, %uvs_b1
@@ -1786,7 +1786,7 @@ el_chk_pos:
   %d2 = load double, ptr %tmp_f64, align 8
   %f2 = fptrunc double %d2 to float
   %el_gt0 = fcmp ogt float %f2, 0.0
-  %el_fin = fcmp olt float %f2, 0x7FF0000000000000
+  %el_fin = fcmp olt float %f2, f0x7F800000
   %el_valid = and i1 %el_gt0, %el_fin
   br i1 %el_valid, label %el_ok, label %err_el
 err_el:

@@ -60,7 +60,7 @@ entry:
   %f = fmul float %a, %fpdf
   %g = fmul float %b, %gpdf
   %f2 = fmul float %f, %f
-  %inf = fcmp oeq float %f2, 0x7FF0000000000000
+  %inf = fcmp oeq float %f2, f0x7F800000
   br i1 %inf, label %full, label %ratio
 full:
   ret float 1.0
@@ -577,7 +577,7 @@ entry:
   %i = select i1 %inside, i32 %trunc, i32 %last
   %fi = uitofp i32 %i to float
   %raw = fsub float %scaled, %fi
-  %up = call float @llvm.minnum.f32(float %raw, float 0x3FEFFFFFE0000000)
+  %up = call float @llvm.minnum.f32(float %raw, float f0x3F7FFFFF)
   %qp = getelementptr float, ptr %q, i32 %i
   %ap = getelementptr i32, ptr %aliases, i32 %i
   %threshold = load float, ptr %qp, align 4
@@ -594,7 +594,7 @@ fraction:
   %delta = fsub float %up, %threshold
   %offset = select i1 %own, float %up, float %delta
   %t = fdiv float %offset, %width
-  %v = call float @llvm.minnum.f32(float %t, float 0x3FEFFFFFE0000000)
+  %v = call float @llvm.minnum.f32(float %t, float f0x3F7FFFFF)
   store float %v, ptr %rem, align 4
   br label %done
 done:

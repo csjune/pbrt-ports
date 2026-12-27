@@ -264,33 +264,33 @@ define internal float @mlt_erf_inv(float %a) nounwind memory(none) {
 entry:
   %neg = fneg float %a
   %r = call float @llvm.fma.f32(float %a, float %neg, float 1.0)
-  %arg = call float @llvm.maxnum.f32(float %r, float 0x3810000000000000)
+  %arg = call float @llvm.maxnum.f32(float %r, float f0x00800000)
   %t = call float @lml_logf(float %arg)
   %outer = fcmp olt float %t, -6.125
   br i1 %outer, label %tail, label %middle
 
 tail:
-  %tail0 = call float @llvm.fma.f32(float 0x3DF4DEB440000000, float %t, float 0x3E5F7C9AE0000000)
-  %tail1 = call float @llvm.fma.f32(float %tail0, float %t, float 0x3EB47E5120000000)
-  %tail2 = call float @llvm.fma.f32(float %tail1, float %t, float 0x3EFDCA7DE0000000)
-  %tail3 = call float @llvm.fma.f32(float %tail2, float %t, float 0x3F39CAB920000000)
-  %tail4 = call float @llvm.fma.f32(float %tail3, float %t, float 0x3F68CC0DE0000000)
-  %tail5 = call float @llvm.fma.f32(float %tail4, float %t, float 0x3F73CA9200000000)
-  %tail6 = call float @llvm.fma.f32(float %tail5, float %t, float 0xBFD0EFF660000000)
-  %tail7 = call float @llvm.fma.f32(float %tail6, float %t, float 0x3FEAE16A40000000)
+  %tail0 = call float @llvm.fma.f32(float f0x2FA6F5A2, float %t, float f0x32FBE4D7)
+  %tail1 = call float @llvm.fma.f32(float %tail0, float %t, float f0x35A3F289)
+  %tail2 = call float @llvm.fma.f32(float %tail1, float %t, float f0x37EE53EF)
+  %tail3 = call float @llvm.fma.f32(float %tail2, float %t, float f0x39CE55C9)
+  %tail4 = call float @llvm.fma.f32(float %tail3, float %t, float f0x3B46606F)
+  %tail5 = call float @llvm.fma.f32(float %tail4, float %t, float f0x3B9E5490)
+  %tail6 = call float @llvm.fma.f32(float %tail5, float %t, float f0xBE877FB3)
+  %tail7 = call float @llvm.fma.f32(float %tail6, float %t, float f0x3F570B52)
   %tail_result = fmul float %a, %tail7
   ret float %tail_result
 
 middle:
-  %middle0 = call float @llvm.fma.f32(float 0x3E375C0000000000, float %t, float 0x3E833B4580000000)
-  %middle1 = call float @llvm.fma.f32(float %middle0, float %t, float 0x3EB49929C0000000)
-  %middle2 = call float @llvm.fma.f32(float %middle1, float %t, float 0x3E7E52BBA0000000)
-  %middle3 = call float @llvm.fma.f32(float %middle2, float %t, float 0xBF0D70C120000000)
-  %middle4 = call float @llvm.fma.f32(float %middle3, float %t, float 0xBF235BE9A0000000)
-  %middle5 = call float @llvm.fma.f32(float %middle4, float %t, float 0x3F62F64020000000)
-  %middle6 = call float @llvm.fma.f32(float %middle5, float %t, float 0x3F87A1E4C0000000)
-  %middle7 = call float @llvm.fma.f32(float %middle6, float %t, float 0xBFCDB2AEE0000000)
-  %middle8 = call float @llvm.fma.f32(float %middle7, float %t, float 0x3FEC5BF880000000)
+  %middle0 = call float @llvm.fma.f32(float f0x31BAE000, float %t, float f0x3419DA2C)
+  %middle1 = call float @llvm.fma.f32(float %middle0, float %t, float f0x35A4C94E)
+  %middle2 = call float @llvm.fma.f32(float %middle1, float %t, float f0x33F295DD)
+  %middle3 = call float @llvm.fma.f32(float %middle2, float %t, float f0xB86B8609)
+  %middle4 = call float @llvm.fma.f32(float %middle3, float %t, float f0xB91ADF4D)
+  %middle5 = call float @llvm.fma.f32(float %middle4, float %t, float f0x3B17B201)
+  %middle6 = call float @llvm.fma.f32(float %middle5, float %t, float f0x3C3D0F26)
+  %middle7 = call float @llvm.fma.f32(float %middle6, float %t, float f0xBE6D9577)
+  %middle8 = call float @llvm.fma.f32(float %middle7, float %t, float f0x3F62DFC4)
   %middle_result = fmul float %a, %middle8
   ret float %middle_result
 }
@@ -300,7 +300,7 @@ entry:
   %us = call float @pbrt_rng_uniform_f32(ptr %rng_p)
   %e0 = call float @llvm.fmuladd.f32(float 2.0, float %us, float -1.0)
   %ei = call float @mlt_erf_inv(float %e0)
-  %d0 = fmul float 0x3FF6A09E60000000, %eff_sig ; sqrt(2) * eff_sig
+  %d0 = fmul float f0x3FB504F3, %eff_sig ; sqrt(2) * eff_sig
   %delta = fmul float %d0, %ei
   %v1 = fadd float %v_in, %delta
   %fl1 = call float @llvm.floor.f32(float %v1)
@@ -308,7 +308,7 @@ entry:
   %sv = fsub float %v2, %v2
   %fin = fcmp oeq float %sv, 0.0
   %v_safe = select i1 %fin, float %v2, float %v_in
-  %v3 = call float @pbrt_clampf(float %v_safe, float 0.0, float 0x3FEFFFFFE0000000)
+  %v3 = call float @pbrt_clampf(float %v_safe, float 0.0, float f0x3F7FFFFF)
   ret float %v3
 }
 
@@ -487,7 +487,7 @@ entry:
   %abc = fadd float %ab, %c
   %sum = fadd float %abc, %d
   %avg = fmul float %sum, 0.25
-  %y = fdiv float %avg, 0x405AB6D760000000
+  %y = fdiv float %avg, f0x42D5B6BB
   %sy = fsub float %y, %y
   %fin = fcmp oeq float %sy, 0.0
   %pos = fcmp ogt float %y, 0.0
@@ -932,7 +932,7 @@ setup:
   %valid_w = fcmp ogt float %width, 0.0
   %valid_h = fcmp ogt float %height, 0.0
   %both = and i1 %valid_w, %valid_h
-  %fits = fcmp olt float %area, 0x43E0000000000000
+  %fits = fcmp olt float %area, f0x5F000000
   %valid = and i1 %both, %fits
   br i1 %valid, label %setup_dims, label %fail_early
 
@@ -973,7 +973,7 @@ setup_chains:
   %n_chains = zext i32 %nc to i64
   %large_prob = load float, ptr %lp_p, align 4
   %has_sig = fcmp ogt float %ef, 0.0
-  %sigma = select i1 %has_sig, float %ef, float 0x3F847AE140000000 ; 0.01
+  %sigma = select i1 %has_sig, float %ef, float f0x3C23D70A ; 0.01
 
   %w_bytes = mul i64 %n_bsamp, ptrtoint (ptr getelementptr (float, ptr null, i32 1) to i64)
   %weights = call ptr @lml_alloc_zero(i64 %w_bytes)

@@ -250,7 +250,7 @@ lg_neg:
   %lgm = call i32 @lml_buf_push_u8(ptr %buf, i8 45)
   br label %lg_pos
 lg_pos:
-  %lt_2p52 = fcmp olt double %av, 0x4330000000000000
+  %lt_2p52 = fcmp olt double %av, f0x4330000000000000
   br i1 %lt_2p52, label %lg_frac, label %chk_u64
 lg_frac:
   %fl = call double @llvm.floor.f64(double %av)
@@ -279,7 +279,7 @@ floop:
   %fmore = icmp ne i64 %fd_next, 0
   br i1 %fmore, label %floop, label %done
 chk_u64:
-  %lt_1e19 = fcmp olt double %av, 0x43E158E460913D00
+  %lt_1e19 = fcmp olt double %av, f0x43E158E460913D00
   br i1 %lt_1e19, label %lg_u64, label %lg_huge
 lg_u64:
   %u64v = fptoui double %av to i64
@@ -291,7 +291,7 @@ lg_huge:
 hloop:
   %hv = phi double [ %av, %lg_huge ], [ %hv_n, %hstep ]
   %zcnt = phi i32 [ 0, %lg_huge ], [ %zcnt1, %hstep ]
-  %ge_1e18 = fcmp oge double %hv, 0x43ABC16D674EC800
+  %ge_1e18 = fcmp oge double %hv, f0x43ABC16D674EC800
   br i1 %ge_1e18, label %hstep, label %hdone
 hstep:
   %hv_n = fdiv double %hv, 10.0
@@ -591,7 +591,7 @@ k_step:
   %m1 = fmul float %wy, %u1
   %dot = fadd float %m0, %m1
   ; -2 * Pi = 0xC01921FB60000000
-  %ang = fmul float 0xC01921FB60000000, %dot
+  %ang = fmul float f0xC0C90FDB, %dot
   call void @lml_sincosf(float %ang, ptr %sv, ptr %cv)
   %s_val = load float, ptr %sv, align 4
   %c_val = load float, ptr %cv, align 4

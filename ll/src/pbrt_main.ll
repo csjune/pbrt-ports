@@ -199,7 +199,7 @@ chk_nul:
 chk_fin:
   %v = load float, ptr %out, align 4
   %av = call float @llvm.fabs.f32(float %v)
-  %fin = fcmp olt float %av, 0x7FF0000000000000
+  %fin = fcmp olt float %av, f0x7F800000
   %res = zext i1 %fin to i32
   ret i32 %res
 ret0:

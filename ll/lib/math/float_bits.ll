@@ -32,7 +32,7 @@ define dso_local float @pbrt_gamma(i32 %n) nounwind memory(none) alwaysinline {
 entry:
   %nf = sitofp i32 %n to float
   ; MachineEpsilon * 0.5 = 2^-24 = 0x3E70000000000000
-  %ne = fmul float %nf, 0x3E70000000000000
+  %ne = fmul float %nf, f0x33800000
   %den = fsub float 1.0, %ne
   %res = fdiv float %ne, %den
   ret float %res

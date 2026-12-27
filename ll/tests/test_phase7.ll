@@ -252,9 +252,9 @@ xs:
   %o0 = fcmp oeq float %fr, 0.0
   %o1 = fcmp oeq float %fg, 0.0
   %o2 = fcmp oeq float %fb, 0.0
-  %o3 = fcmp oge float %r, 0xBFA99999A0000000 ; >= -0.05 (allows tiny out-of-gamut sRGB splat overshoot)
-  %o4 = fcmp oge float %g, 0xBFA99999A0000000
-  %o5 = fcmp oge float %b, 0xBFA99999A0000000
+  %o3 = fcmp oge float %r, f0xBD4CCCCD ; >= -0.05 (allows tiny out-of-gamut sRGB splat overshoot)
+  %o4 = fcmp oge float %g, f0xBD4CCCCD
+  %o5 = fcmp oge float %b, f0xBD4CCCCD
   %oa = and i1 %o0, %o1
   %ob = and i1 %o2, %o3
   %oc = and i1 %o4, %o5
@@ -425,7 +425,7 @@ entry:
   store %struct.SquareMatrix4 %mi_val, ptr %m_dst, align 16
   store %struct.SquareMatrix4 %m_val, ptr %mi_dst, align 16
 
-  %film_init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 0, i32 100, i32 100, float 0x7FF0000000000000, ptr null)
+  %film_init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 0, i32 100, i32 100, float f0x7F800000, ptr null)
   %film_ok = icmp ne i32 %film_init, 0
   call void @p7_chk(i1 %film_ok)
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf_w, float 60.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
@@ -445,8 +445,8 @@ entry:
   %adx = call float @llvm.fabs.f32(float %dx)
   %ady = call float @llvm.fabs.f32(float %dy)
   %c1 = fcmp ogt float %we, 0.0
-  %c2 = fcmp olt float %adx, 0x3F50624DE0000000 ; 1e-3
-  %c3 = fcmp olt float %ady, 0x3F50624DE0000000
+  %c2 = fcmp olt float %adx, f0x3A83126F ; 1e-3
+  %c3 = fcmp olt float %ady, f0x3A83126F
   call void @p7_chk(i1 %c1)
   call void @p7_chk(i1 %c2)
   call void @p7_chk(i1 %c3)
@@ -473,8 +473,8 @@ entry:
   %dsy = fsub float %sy, 67.25
   %adsx = call float @llvm.fabs.f32(float %dsx)
   %adsy = call float @llvm.fabs.f32(float %dsy)
-  %c7 = fcmp olt float %adsx, 0x3F50624DE0000000
-  %c8 = fcmp olt float %adsy, 0x3F50624DE0000000
+  %c7 = fcmp olt float %adsx, f0x3A83126F
+  %c8 = fcmp olt float %adsy, f0x3A83126F
   call void @p7_chk(i1 %c7)
   call void @p7_chk(i1 %c8)
 
@@ -515,11 +515,11 @@ entry:
   %pd_l = load float, ptr %pdf_dir, align 4
   %dpl = fsub float %le_pd, %pd_l
   %adpl = call float @llvm.fabs.f32(float %dpl)
-  %c12 = fcmp olt float %adpl, 0x3EE4F8B580000000 ; 1e-5
+  %c12 = fcmp olt float %adpl, f0x3727C5AC ; 1e-5
   call void @p7_chk(i1 %c12)
 
   ; MLTSampler: StartIteration, small/large step, Reject exact rollback!
-  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 0.0, i32 3)
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float f0x3C23D70A, float 0.0, i32 3)
   call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 0)
   %v0_a = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
   %v0_b = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
@@ -555,14 +555,14 @@ entry:
   %m1_k = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 0
   %m1_ru = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 7
   store i32 1, ptr %m1_k, align 4
-  store float 0x3F40624DE0000000, ptr %m1_ru, align 4 ; 0.0005
+  store float f0x3A03126F, ptr %m1_ru, align 4 ; 0.0005
   ; mat[2] = Dielectric(ru=0.3, eta=1.0, remap=0) -> delta=1
   %m2 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 2
   %m2_k = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 0
   %m2_ru = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 7
   %m2_e = getelementptr %struct.PbrtMaterial, ptr %m2, i64 0, i32 9
   store i32 2, ptr %m2_k, align 4
-  store float 0x3FD3333340000000, ptr %m2_ru, align 4 ; 0.3
+  store float f0x3E99999A, ptr %m2_ru, align 4 ; 0.3
   store float 1.0, ptr %m2_e, align 4
   ; mat[3] = Mix(mat[1], mat[0]) -> delta=0
   %m3 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 3
@@ -670,7 +670,7 @@ entry:
   %hdr_pmf = alloca [3 x float], align 4
   %aliases = alloca [6 x i32], align 4
   call void @p7_begin(ptr @n_p7_mlt)
-  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 0.0, i32 3)
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float f0x3C23D70A, float 0.0, i32 3)
   call void @p7_mlt_pair(ptr %ms, i32 0, i32 1058559456, i32 1054483288, i32 0)
   call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060408320, i32 1021087749, i32 0)
   call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
@@ -682,7 +682,7 @@ entry:
   call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
   call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060235070, i32 1024388825, i32 2)
   call void @pbrt_mlt_sampler_free(ptr %ms)
-  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 1.0, i32 3)
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float f0x3C23D70A, float 1.0, i32 3)
   call void @p7_mlt_pair(ptr %ms, i32 0, i32 1058559456, i32 1054483288, i32 0)
   call void @p7_mlt_pair(ptr %ms, i32 1, i32 1060408320, i32 1021087749, i32 0)
   call void @pbrt_mlt_sampler_start_iteration(ptr %ms)
@@ -697,7 +697,7 @@ entry:
 
   ; Jump to dimension 3*349526. A fresh sampler still consumes its first
   ; PCG draw, even when the requested index is larger than one million.
-  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float 0x3F847AE140000000, float 1.0, i32 3)
+  call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float f0x3C23D70A, float 1.0, i32 3)
   %sample_ptr = getelementptr %struct.MLTSampler, ptr %ms, i64 0, i32 11
   store i32 349526, ptr %sample_ptr, align 4
   %deep = call float @pbrt_mlt_sampler_get_1d(ptr %ms)
@@ -708,8 +708,8 @@ entry:
 
   ; CPU v4: 2^127 + 2^126 + 2^126 is finite as double but rounds to
   ; Float infinity. PMF returns zero while each bin still selects itself.
-  store [3 x float] [float 0x47E0000000000000, float 0x47D0000000000000, float 0x47D0000000000000], ptr %weights, align 4
-  %hdr_ok = call i1 @pbrt_alias_build(ptr %weights, ptr %aliases, i32 3, double 0x47F0000000000000, ptr %hdr_pmf)
+  store [3 x float] [float f0x7F000000, float f0x7E800000, float f0x7E800000], ptr %weights, align 4
+  %hdr_ok = call i1 @pbrt_alias_build(ptr %weights, ptr %aliases, i32 3, double f0x47F0000000000000, ptr %hdr_pmf)
   call void @p7_chk(i1 %hdr_ok)
   br i1 %hdr_ok, label %check_hdr, label %normal_weights
 check_hdr:
@@ -754,7 +754,7 @@ parse:
   %n0 = load i32, ptr %np, align 4
   %l0 = load float, ptr %lp, align 4
   %default_n = icmp eq i32 %n0, 1000
-  %default_l = fcmp oeq float %l0, 0x3FD3333340000000
+  %default_l = fcmp oeq float %l0, f0x3E99999A
   call void @p7_chk(i1 %default_n)
   call void @p7_chk(i1 %default_l)
   %written = call i32 @pbrt_write_entire_file(ptr @p_mlt_opts, ptr @s_mlt_opts, i64 246)
@@ -785,7 +785,7 @@ entry:
   ; Gaussian radii (1.5, 2.5), crop [0,100) x [10,80): samples extend
   ; beyond full resolution in x, but in y stop at the expanded crop.
   store %struct.PbrtFilter {i32 2, float 1.5, float 2.5, float 0.5, float 0.0}, ptr %filter, align 4
-  %init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 10, i32 100, i32 80, float 0x7FF0000000000000, ptr %filter)
+  %init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 10, i32 100, i32 80, float f0x7F800000, ptr %filter)
   %ok = icmp ne i32 %init, 0
   call void @p7_chk(i1 %ok)
   call void @check_camera_support(ptr %cam, ptr %film, float -0.75, float 50.0, i1 true)
@@ -835,9 +835,9 @@ entry:
   %cr = extractvalue %struct.Vec3f %m_cos, 0
   %cg = extractvalue %struct.Vec3f %m_cos, 1
   %cb = extractvalue %struct.Vec3f %m_cos, 2
-  %dr = call i1 @rel_close(float %cr, float 1.0, float 0x3FA99999A0000000) ; 5%
-  %dg = call i1 @rel_close(float %cg, float 1.0, float 0x3FA99999A0000000)
-  %db = call i1 @rel_close(float %cb, float 1.0, float 0x3FA99999A0000000)
+  %dr = call i1 @rel_close(float %cr, float 1.0, float f0x3D4CCCCD) ; 5%
+  %dg = call i1 @rel_close(float %cg, float 1.0, float f0x3D4CCCCD)
+  %db = call i1 @rel_close(float %cb, float 1.0, float f0x3D4CCCCD)
   call void @p7_chk(i1 %dr)
   call void @p7_chk(i1 %dg)
   call void @p7_chk(i1 %db)
@@ -848,7 +848,7 @@ entry:
   %cf2 = icmp eq i32 %f2, 1
   call void @p7_chk(i1 %cf2)
   %ug = extractvalue %struct.Vec3f %m_unif, 1
-  %dug = call i1 @rel_close(float %ug, float 1.0, float 0x3FB99999A0000000) ; 10%
+  %dug = call i1 @rel_close(float %ug, float 1.0, float f0x3DCCCCCD) ; 10%
   call void @p7_chk(i1 %dug)
 
   ; 3. AO inside open-front Cornell box -> occluded (< 0.65) and non-black (> 0.05)
@@ -857,8 +857,8 @@ entry:
   %cf3 = icmp eq i32 %f3, 1
   call void @p7_chk(i1 %cf3)
   %bg = extractvalue %struct.Vec3f %m_box, 1
-  %b_lo = fcmp ogt float %bg, 0x3FA99999A0000000 ; > 0.05
-  %b_hi = fcmp olt float %bg, 0x3FE6666660000000 ; < 0.7
+  %b_lo = fcmp ogt float %bg, f0x3D4CCCCD ; > 0.05
+  %b_hi = fcmp olt float %bg, f0x3F333333 ; < 0.7
   call void @p7_chk(i1 %b_lo)
   call void @p7_chk(i1 %b_hi)
 
@@ -892,7 +892,7 @@ entry:
   %pr = extractvalue %struct.Vec3f %m_path, 0
   %pg = extractvalue %struct.Vec3f %m_path, 1
   %pb = extractvalue %struct.Vec3f %m_path, 2
-  %p_pos = fcmp ogt float %pg, 0x3FB99999A0000000 ; > 0.1
+  %p_pos = fcmp ogt float %pg, f0x3DCCCCCD ; > 0.1
   call void @p7_chk(i1 %p_pos)
 
   ; SimplePath (64 spp)
@@ -903,9 +903,9 @@ entry:
   %sr = extractvalue %struct.Vec3f %m_sp, 0
   %sg = extractvalue %struct.Vec3f %m_sp, 1
   %sb = extractvalue %struct.Vec3f %m_sp, 2
-  %sp_r = call i1 @rel_close(float %sr, float %pr, float 0x3FC3333340000000) ; 15%
-  %sp_g = call i1 @rel_close(float %sg, float %pg, float 0x3FC3333340000000)
-  %sp_b = call i1 @rel_close(float %sb, float %pb, float 0x3FC3333340000000)
+  %sp_r = call i1 @rel_close(float %sr, float %pr, float f0x3E19999A) ; 15%
+  %sp_g = call i1 @rel_close(float %sg, float %pg, float f0x3E19999A)
+  %sp_b = call i1 @rel_close(float %sb, float %pb, float f0x3E19999A)
   call void @p7_chk(i1 %sp_r)
   call void @p7_chk(i1 %sp_g)
   call void @p7_chk(i1 %sp_b)
@@ -918,9 +918,9 @@ entry:
   %rr = extractvalue %struct.Vec3f %m_rw, 0
   %rg = extractvalue %struct.Vec3f %m_rw, 1
   %rb = extractvalue %struct.Vec3f %m_rw, 2
-  %rw_r = call i1 @rel_close(float %rr, float %pr, float 0x3FC99999A0000000) ; 20%
-  %rw_g = call i1 @rel_close(float %rg, float %pg, float 0x3FC99999A0000000)
-  %rw_b = call i1 @rel_close(float %rb, float %pb, float 0x3FC99999A0000000)
+  %rw_r = call i1 @rel_close(float %rr, float %pr, float f0x3E4CCCCD) ; 20%
+  %rw_g = call i1 @rel_close(float %rg, float %pg, float f0x3E4CCCCD)
+  %rw_b = call i1 @rel_close(float %rb, float %pb, float f0x3E4CCCCD)
   call void @p7_chk(i1 %rw_r)
   call void @p7_chk(i1 %rw_g)
   call void @p7_chk(i1 %rw_b)
@@ -933,9 +933,9 @@ entry:
   %lr = extractvalue %struct.Vec3f %m_lp, 0
   %lg = extractvalue %struct.Vec3f %m_lp, 1
   %lb = extractvalue %struct.Vec3f %m_lp, 2
-  %lp_ok_r = call i1 @rel_close(float %lr, float %pr, float 0x3FC3333340000000) ; 15%
-  %lp_ok_g = call i1 @rel_close(float %lg, float %pg, float 0x3FC3333340000000)
-  %lp_ok_b = call i1 @rel_close(float %lb, float %pb, float 0x3FC3333340000000)
+  %lp_ok_r = call i1 @rel_close(float %lr, float %pr, float f0x3E19999A) ; 15%
+  %lp_ok_g = call i1 @rel_close(float %lg, float %pg, float f0x3E19999A)
+  %lp_ok_b = call i1 @rel_close(float %lb, float %pb, float f0x3E19999A)
   call void @p7_chk(i1 %lp_ok_r)
   call void @p7_chk(i1 %lp_ok_g)
   call void @p7_chk(i1 %lp_ok_b)
@@ -989,9 +989,9 @@ entry:
   %br = extractvalue %struct.Vec3f %m_bd, 0
   %bg = extractvalue %struct.Vec3f %m_bd, 1
   %bb = extractvalue %struct.Vec3f %m_bd, 2
-  %bd_r = call i1 @rel_close(float %br, float %pr, float 0x3FB99999A0000000) ; 10%
-  %bd_g = call i1 @rel_close(float %bg, float %pg, float 0x3FB99999A0000000)
-  %bd_b = call i1 @rel_close(float %bb, float %pb, float 0x3FB99999A0000000)
+  %bd_r = call i1 @rel_close(float %br, float %pr, float f0x3DCCCCCD) ; 10%
+  %bd_g = call i1 @rel_close(float %bg, float %pg, float f0x3DCCCCCD)
+  %bd_b = call i1 @rel_close(float %bb, float %pb, float f0x3DCCCCCD)
   call void @p7_chk(i1 %bd_r)
   call void @p7_chk(i1 %bd_g)
   call void @p7_chk(i1 %bd_b)
@@ -1015,9 +1015,9 @@ entry:
   %mr = extractvalue %struct.Vec3f %m_mlt, 0
   %mg = extractvalue %struct.Vec3f %m_mlt, 1
   %mb = extractvalue %struct.Vec3f %m_mlt, 2
-  %ml_r = call i1 @rel_close(float %mr, float %pr, float 0x3FC3333340000000) ; 15%
-  %ml_g = call i1 @rel_close(float %mg, float %pg, float 0x3FC3333340000000)
-  %ml_b = call i1 @rel_close(float %mb, float %pb, float 0x3FC3333340000000)
+  %ml_r = call i1 @rel_close(float %mr, float %pr, float f0x3E19999A) ; 15%
+  %ml_g = call i1 @rel_close(float %mg, float %pg, float f0x3E19999A)
+  %ml_b = call i1 @rel_close(float %mb, float %pb, float f0x3E19999A)
   call void @p7_chk(i1 %ml_r)
   call void @p7_chk(i1 %ml_g)
   call void @p7_chk(i1 %ml_b)
@@ -1040,9 +1040,9 @@ entry:
   %sr = extractvalue %struct.Vec3f %m_sppm, 0
   %sg = extractvalue %struct.Vec3f %m_sppm, 1
   %sb = extractvalue %struct.Vec3f %m_sppm, 2
-  %sp_r = call i1 @rel_close(float %sr, float %pr, float 0x3FBEB851E0000000) ; 12%
-  %sp_g = call i1 @rel_close(float %sg, float %pg, float 0x3FBEB851E0000000)
-  %sp_b = call i1 @rel_close(float %sb, float %pb, float 0x3FBEB851E0000000)
+  %sp_r = call i1 @rel_close(float %sr, float %pr, float f0x3DF5C28F) ; 12%
+  %sp_g = call i1 @rel_close(float %sg, float %pg, float f0x3DF5C28F)
+  %sp_b = call i1 @rel_close(float %sb, float %pb, float f0x3DF5C28F)
   call void @p7_chk(i1 %sp_r)
   call void @p7_chk(i1 %sp_g)
   call void @p7_chk(i1 %sp_b)
@@ -1135,7 +1135,7 @@ entry:
   %c_lp = call float @caustic_center_luma(ptr @p_caustic, i32 4, i32 128, i32 0, float 0.0, ptr %f4)
   %c_bd = call float @caustic_center_luma(ptr @p_caustic, i32 5, i32 128, i32 0, float 0.0, ptr %f5)
   %c_mlt = call float @caustic_center_luma(ptr @p_caustic, i32 6, i32 128, i32 0, float 0.0, ptr %f6)
-  %c_sppm = call float @caustic_center_luma(ptr @p_caustic, i32 7, i32 32, i32 16384, float 0x3FB47AE140000000, ptr %f7) ; r=0.08
+  %c_sppm = call float @caustic_center_luma(ptr @p_caustic, i32 7, i32 32, i32 16384, float f0x3DA3D70A, ptr %f7) ; r=0.08
 
   %ok0 = load i32, ptr %f0, align 4
   %ok4 = load i32, ptr %f4, align 4
@@ -1154,11 +1154,11 @@ entry:
   call void @p7_chk(i1 %a7)
 
   ; PathIntegrator sees dark shadow (< 0.15), while all 4 caustic integrators see bright caustic (> 0.8)!
-  %p_dark = fcmp olt float %c_path, 0x3FC3333340000000 ; < 0.15
-  %g4 = fcmp ogt float %c_lp, 0x3FE99999A0000000 ; > 0.8
-  %g5 = fcmp ogt float %c_bd, 0x3FE99999A0000000
-  %g6 = fcmp ogt float %c_mlt, 0x3FE99999A0000000
-  %g7 = fcmp ogt float %c_sppm, 0x3FE99999A0000000
+  %p_dark = fcmp olt float %c_path, f0x3E19999A ; < 0.15
+  %g4 = fcmp ogt float %c_lp, f0x3F4CCCCD ; > 0.8
+  %g5 = fcmp ogt float %c_bd, f0x3F4CCCCD
+  %g6 = fcmp ogt float %c_mlt, f0x3F4CCCCD
+  %g7 = fcmp ogt float %c_sppm, f0x3F4CCCCD
   call void @p7_chk(i1 %p_dark)
   call void @p7_chk(i1 %g4)
   call void @p7_chk(i1 %g5)
@@ -1166,9 +1166,9 @@ entry:
   call void @p7_chk(i1 %g7)
 
   ; Cross-integrator quantitative caustic energy parity vs BDPT
-  %eq_lp = call i1 @rel_close(float %c_lp, float %c_bd, float 0x3FC99999A0000000) ; 20%
+  %eq_lp = call i1 @rel_close(float %c_lp, float %c_bd, float f0x3E4CCCCD) ; 20%
   %eq_sp = call i1 @rel_close(float %c_sppm, float %c_bd, float 0.25) ; 25%
-  %eq_ml = call i1 @rel_close(float %c_mlt, float %c_bd, float 0x3FD6666660000000) ; 35%
+  %eq_ml = call i1 @rel_close(float %c_mlt, float %c_bd, float f0x3EB33333) ; 35%
   call void @p7_chk(i1 %eq_lp)
   call void @p7_chk(i1 %eq_sp)
   call void @p7_chk(i1 %eq_ml)
@@ -1231,11 +1231,11 @@ inf_test:
   %mlg = extractvalue %struct.Vec3f %m_ml, 1
   %pmg = extractvalue %struct.Vec3f %m_pm, 1
 
-  %ok_sp = call i1 @rel_close(float %spg, float %pg, float 0x3FB99999A0000000) ; 10%
-  %ok_rw = call i1 @rel_close(float %rwg, float %pg, float 0x3FC3333340000000) ; 15%
-  %ok_bd = call i1 @rel_close(float %bdg, float %pg, float 0x3FB99999A0000000) ; 10%
-  %ok_ml = call i1 @rel_close(float %mlg, float %pg, float 0x3FC3333340000000) ; 15%
-  %ok_pm = call i1 @rel_close(float %pmg, float %pg, float 0x3FB99999A0000000) ; 10%
+  %ok_sp = call i1 @rel_close(float %spg, float %pg, float f0x3DCCCCCD) ; 10%
+  %ok_rw = call i1 @rel_close(float %rwg, float %pg, float f0x3E19999A) ; 15%
+  %ok_bd = call i1 @rel_close(float %bdg, float %pg, float f0x3DCCCCCD) ; 10%
+  %ok_ml = call i1 @rel_close(float %mlg, float %pg, float f0x3E19999A) ; 15%
+  %ok_pm = call i1 @rel_close(float %pmg, float %pg, float f0x3DCCCCCD) ; 10%
   call void @p7_chk(i1 %ok_sp)
   call void @p7_chk(i1 %ok_rw)
   call void @p7_chk(i1 %ok_bd)
@@ -1372,10 +1372,10 @@ entry:
   %cbg = extractvalue %struct.Vec3f %cb, 1
   %cmg = extractvalue %struct.Vec3f %cm, 1
   %csg = extractvalue %struct.Vec3f %cs, 1
-  %oc_l = call i1 @rel_close(float %clg, float %cpg, float 0x3FB99999A0000000) ; 10%
-  %oc_b = call i1 @rel_close(float %cbg, float %cpg, float 0x3FB99999A0000000)
-  %oc_m = call i1 @rel_close(float %cmg, float %cpg, float 0x3FB99999A0000000)
-  %oc_s = call i1 @rel_close(float %csg, float %cpg, float 0x3FB99999A0000000)
+  %oc_l = call i1 @rel_close(float %clg, float %cpg, float f0x3DCCCCCD) ; 10%
+  %oc_b = call i1 @rel_close(float %cbg, float %cpg, float f0x3DCCCCCD)
+  %oc_m = call i1 @rel_close(float %cmg, float %cpg, float f0x3DCCCCCD)
+  %oc_s = call i1 @rel_close(float %csg, float %cpg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %oc_l)
   call void @p7_chk(i1 %oc_b)
   call void @p7_chk(i1 %oc_m)
@@ -1392,13 +1392,13 @@ entry:
   %sbg = extractvalue %struct.Vec3f %sb, 1
   %smg = extractvalue %struct.Vec3f %sm, 1
   %ssg = extractvalue %struct.Vec3f %ss, 1
-  %os_l = call i1 @rel_close(float %slg, float %spg, float 0x3FB99999A0000000)
-  %os_b = call i1 @rel_close(float %sbg, float %spg, float 0x3FB99999A0000000)
+  %os_l = call i1 @rel_close(float %slg, float %spg, float f0x3DCCCCCD)
+  %os_b = call i1 @rel_close(float %sbg, float %spg, float f0x3DCCCCCD)
   ; v4 MLT, spot, 128 mutations/pixel, seed 0: mean G = 0.151798.
   ; The expanded SampleBounds mutation count makes tiny filtered frames
   ; differ from Path even in v4. Compare the same estimator (5%).
-  %os_m = call i1 @rel_close(float %smg, float 0x3FC36E1DE0000000, float 0x3FA99999A0000000)
-  %os_s = call i1 @rel_close(float %ssg, float %spg, float 0x3FB99999A0000000)
+  %os_m = call i1 @rel_close(float %smg, float f0x3E1B70EF, float f0x3D4CCCCD)
+  %os_s = call i1 @rel_close(float %ssg, float %spg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %os_l)
   call void @p7_chk(i1 %os_b)
   call void @p7_chk(i1 %os_m)
@@ -1415,13 +1415,13 @@ entry:
   %dbg = extractvalue %struct.Vec3f %db, 1
   %dmg = extractvalue %struct.Vec3f %dm, 1
   %dsg = extractvalue %struct.Vec3f %ds, 1
-  %od_l = call i1 @rel_close(float %dlg, float %dpg, float 0x3FB99999A0000000)
-  %od_b = call i1 @rel_close(float %dbg, float %dpg, float 0x3FB99999A0000000)
+  %od_l = call i1 @rel_close(float %dlg, float %dpg, float f0x3DCCCCCD)
+  %od_b = call i1 @rel_close(float %dbg, float %dpg, float f0x3DCCCCCD)
   ; v4 MLT, distant, 128 mutations/pixel, seed 0: mean G = 0.447037.
   ; The expanded SampleBounds mutation count makes tiny filtered frames
   ; differ from Path even in v4. Compare the same estimator (5%).
-  %od_m = call i1 @rel_close(float %dmg, float 0x3FDC9C4120000000, float 0x3FA99999A0000000)
-  %od_s = call i1 @rel_close(float %dsg, float %dpg, float 0x3FB99999A0000000)
+  %od_m = call i1 @rel_close(float %dmg, float f0x3EE4E209, float f0x3D4CCCCD)
+  %od_s = call i1 @rel_close(float %dsg, float %dpg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %od_l)
   call void @p7_chk(i1 %od_b)
   call void @p7_chk(i1 %od_m)
@@ -1474,10 +1474,10 @@ lp_mean:
   %mbg = extractvalue %struct.Vec3f %mb, 1
   %mmg = extractvalue %struct.Vec3f %mm, 1
   %msg = extractvalue %struct.Vec3f %ms, 1
-  %om_l = call i1 @rel_close(float %mlg, float %mpg, float 0x3FBEB851E0000000) ; 12%
-  %om_b = call i1 @rel_close(float %mbg, float %mpg, float 0x3FB99999A0000000) ; 10%
-  %om_m = call i1 @rel_close(float %mmg, float %mpg, float 0x3FC3333340000000) ; 15%
-  %om_s = call i1 @rel_close(float %msg, float %mpg, float 0x3FB99999A0000000) ; 10%
+  %om_l = call i1 @rel_close(float %mlg, float %mpg, float f0x3DF5C28F) ; 12%
+  %om_b = call i1 @rel_close(float %mbg, float %mpg, float f0x3DCCCCCD) ; 10%
+  %om_m = call i1 @rel_close(float %mmg, float %mpg, float f0x3E19999A) ; 15%
+  %om_s = call i1 @rel_close(float %msg, float %mpg, float f0x3DCCCCCD) ; 10%
   call void @p7_chk(i1 %om_l)
   call void @p7_chk(i1 %om_b)
   call void @p7_chk(i1 %om_m)
@@ -1486,7 +1486,7 @@ lp_mean:
   ; 2. v4 IntersectP blocks surface connections; BDPT and MLT instead use Tr.
   %ia = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 1, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
   %iag = extractvalue %struct.Vec3f %ia, 1
-  %ia_ok = call i1 @rel_close(float %iag, float 0x3FC44553C0000000, float 0x3F747AE140000000) ; AO: partial occlusion
+  %ia_ok = call i1 @rel_close(float %iag, float f0x3E222A9E, float f0x3BA3D70A) ; AO: partial occlusion
   call void @p7_chk(i1 %ia_ok)
 
   %isp = call %struct.Vec3f @run_scene_int(ptr @p_iface, i32 2, i32 32, i32 0, float 0.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
@@ -1501,8 +1501,8 @@ lp_mean:
   %ismg = extractvalue %struct.Vec3f %ism, 1
   %oi_p = fcmp oeq float %ispg, 0.0
   %oi_l = fcmp oeq float %ilpg, 0.0
-  %oi_b = call i1 @rel_close(float %ibdg, float 0x3FCAD055E0000000, float 0x3F747AE140000000)
-  %oi_m = call i1 @rel_close(float %imlg, float %ibdg, float 0x3FC3333340000000)
+  %oi_b = call i1 @rel_close(float %ibdg, float f0x3E5682AF, float f0x3BA3D70A)
+  %oi_m = call i1 @rel_close(float %imlg, float %ibdg, float f0x3E19999A)
   %oi_s = fcmp oeq float %ismg, 0.0
   call void @p7_chk(i1 %oi_p)
   call void @p7_chk(i1 %oi_l)
@@ -1517,8 +1517,8 @@ lp_mean:
   %fpg = extractvalue %struct.Vec3f %fp, 1
   %fbg = extractvalue %struct.Vec3f %fb, 1
   %fsg = extractvalue %struct.Vec3f %fs, 1
-  %of_b = call i1 @rel_close(float %fbg, float %fpg, float 0x3FB47AE140000000) ; 8%
-  %of_s = call i1 @rel_close(float %fsg, float %fpg, float 0x3FB47AE140000000) ; 8%
+  %of_b = call i1 @rel_close(float %fbg, float %fpg, float f0x3DA3D70A) ; 8%
+  %of_s = call i1 @rel_close(float %fsg, float %fpg, float f0x3DA3D70A) ; 8%
   call void @p7_chk(i1 %of_b)
   call void @p7_chk(i1 %of_s)
 
@@ -1529,9 +1529,9 @@ lp_mean:
   %s4sr = extractvalue %struct.Vec3f %s4s, 0
   %s4sg = extractvalue %struct.Vec3f %s4s, 1
   %s4sb = extractvalue %struct.Vec3f %s4s, 2
-  %o4r = call i1 @rel_close(float %s4sr, float 0x3FCB85AD60000000, float 0x3F50624DE0000000)
-  %o4g = call i1 @rel_close(float %s4sg, float 0x3FCD695520000000, float 0x3F50624DE0000000)
-  %o4b = call i1 @rel_close(float %s4sb, float 0x3FCE856E60000000, float 0x3F50624DE0000000)
+  %o4r = call i1 @rel_close(float %s4sr, float f0x3E5C2D6B, float f0x3A83126F)
+  %o4g = call i1 @rel_close(float %s4sg, float f0x3E6B4AA9, float f0x3A83126F)
+  %o4b = call i1 @rel_close(float %s4sb, float f0x3E742B73, float f0x3A83126F)
   call void @p7_chk(i1 %o4r)
   call void @p7_chk(i1 %o4g)
   call void @p7_chk(i1 %o4b)
@@ -1541,15 +1541,15 @@ lp_mean:
   %s64 = call %struct.Vec3f @run_scene_int(ptr @p_crop, i32 7, i32 64, i32 4096, float 1.0, i32 8, i32 8, ptr %fin, ptr null, ptr null)
   %s4pr = extractvalue %struct.Vec3f %s4p, 0
   %s64r = extractvalue %struct.Vec3f %s64, 0
-  %o64r = call i1 @rel_close(float %s64r, float %s4pr, float 0x3FAEB851E0000000)
+  %o64r = call i1 @rel_close(float %s64r, float %s4pr, float f0x3D75C28F)
   call void @p7_chk(i1 %o64r)
   %s4pg = extractvalue %struct.Vec3f %s4p, 1
   %s64g = extractvalue %struct.Vec3f %s64, 1
-  %o64g = call i1 @rel_close(float %s64g, float %s4pg, float 0x3FAEB851E0000000)
+  %o64g = call i1 @rel_close(float %s64g, float %s4pg, float f0x3D75C28F)
   call void @p7_chk(i1 %o64g)
   %s4pb = extractvalue %struct.Vec3f %s4p, 2
   %s64b = extractvalue %struct.Vec3f %s64, 2
-  %o64b = call i1 @rel_close(float %s64b, float %s4pb, float 0x3FAEB851E0000000)
+  %o64b = call i1 @rel_close(float %s64b, float %s4pb, float f0x3D75C28F)
   call void @p7_chk(i1 %o64b)
 
   call void @p7_end()
@@ -1627,13 +1627,13 @@ entry:
   %pbg = extractvalue %struct.Vec3f %pb, 1
   %pmg = extractvalue %struct.Vec3f %pm, 1
   %psg = extractvalue %struct.Vec3f %ps, 1
-  %op_l = call i1 @rel_close(float %plg, float %ppg, float 0x3FB99999A0000000)
-  %op_b = call i1 @rel_close(float %pbg, float %ppg, float 0x3FB99999A0000000)
+  %op_l = call i1 @rel_close(float %plg, float %ppg, float f0x3DCCCCCD)
+  %op_b = call i1 @rel_close(float %pbg, float %ppg, float f0x3DCCCCCD)
   ; v4 MLT, projection, 128 mutations/pixel, seed 0: mean G = 0.294512.
   ; The expanded SampleBounds mutation count makes tiny filtered frames
   ; differ from Path even in v4. Compare the same estimator (5%).
-  %op_m = call i1 @rel_close(float %pmg, float 0x3FD2D948E0000000, float 0x3FA99999A0000000)
-  %op_s = call i1 @rel_close(float %psg, float %ppg, float 0x3FB99999A0000000)
+  %op_m = call i1 @rel_close(float %pmg, float f0x3E96CA47, float f0x3D4CCCCD)
+  %op_s = call i1 @rel_close(float %psg, float %ppg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %op_l)
   call void @p7_chk(i1 %op_b)
   call void @p7_chk(i1 %op_m)
@@ -1662,10 +1662,10 @@ entry:
   %gbg = extractvalue %struct.Vec3f %gb, 1
   %gmg = extractvalue %struct.Vec3f %gm, 1
   %gsg = extractvalue %struct.Vec3f %gs, 1
-  %og_l = call i1 @rel_close(float %glg, float %gpg, float 0x3FBEB851E0000000)
-  %og_b = call i1 @rel_close(float %gbg, float %gpg, float 0x3FB99999A0000000)
-  %og_m = call i1 @rel_close(float %gmg, float %gpg, float 0x3FC3333340000000)
-  %og_s = call i1 @rel_close(float %gsg, float %gpg, float 0x3FB99999A0000000)
+  %og_l = call i1 @rel_close(float %glg, float %gpg, float f0x3DF5C28F)
+  %og_b = call i1 @rel_close(float %gbg, float %gpg, float f0x3DCCCCCD)
+  %og_m = call i1 @rel_close(float %gmg, float %gpg, float f0x3E19999A)
+  %og_s = call i1 @rel_close(float %gsg, float %gpg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %og_l)
   call void @p7_chk(i1 %og_b)
   call void @p7_chk(i1 %og_m)
@@ -1695,9 +1695,9 @@ entry:
   call void @p7_chk(i1 %seam)
   %ot_p = call i1 @rel_close(float %tpg, float 1.220703125, float 0.0625)
   call void @p7_chk(i1 %ot_p)
-  %ot_b = call i1 @rel_close(float %tbg, float 1.46875, float 0x3FB99999A0000000)
-  %ot_m = call i1 @rel_close(float %tmg, float 1.4931640625, float 0x3FC3333340000000)
-  %ot_s = call i1 @rel_close(float %tsg, float 1.279296875, float 0x3FBEB851E0000000)
+  %ot_b = call i1 @rel_close(float %tbg, float 1.46875, float f0x3DCCCCCD)
+  %ot_m = call i1 @rel_close(float %tmg, float 1.4931640625, float f0x3E19999A)
+  %ot_s = call i1 @rel_close(float %tsg, float 1.279296875, float f0x3DF5C28F)
   call void @p7_chk(i1 %ot_b)
   call void @p7_chk(i1 %ot_m)
   call void @p7_chk(i1 %ot_s)
@@ -1713,10 +1713,10 @@ entry:
   %dbg = extractvalue %struct.Vec3f %db, 1
   %dmg = extractvalue %struct.Vec3f %dm, 1
   %dsg = extractvalue %struct.Vec3f %ds, 1
-  %od_l = call i1 @rel_close(float %dlg, float %dpg, float 0x3FB99999A0000000)
-  %od_b = call i1 @rel_close(float %dbg, float %dpg, float 0x3FB99999A0000000)
-  %od_m = call i1 @rel_close(float %dmg, float %dpg, float 0x3FC3333340000000)
-  %od_s = call i1 @rel_close(float %dsg, float %dpg, float 0x3FB99999A0000000)
+  %od_l = call i1 @rel_close(float %dlg, float %dpg, float f0x3DCCCCCD)
+  %od_b = call i1 @rel_close(float %dbg, float %dpg, float f0x3DCCCCCD)
+  %od_m = call i1 @rel_close(float %dmg, float %dpg, float f0x3E19999A)
+  %od_s = call i1 @rel_close(float %dsg, float %dpg, float f0x3DCCCCCD)
   call void @p7_chk(i1 %od_l)
   call void @p7_chk(i1 %od_b)
   call void @p7_chk(i1 %od_m)
@@ -1756,7 +1756,7 @@ entry:
   %fs_ok = icmp ne i32 %fs, 0
   %ok_p = fcmp oeq float %vpg, 0.0
   %ok_s = fcmp oeq float %vsg, 0.0
-  %ok_w = call i1 @rel_close(float %vwg, float 0x3FCAC74FC0000000, float 0x3F747AE140000000)
+  %ok_w = call i1 @rel_close(float %vwg, float f0x3E563A7E, float f0x3BA3D70A)
   call void @p7_chk(i1 %fs_ok)
   call void @p7_chk(i1 %ok_p)
   call void @p7_chk(i1 %ok_s)
@@ -1790,7 +1790,7 @@ entry:
   %vpg = extractvalue %struct.Vec3f %vp, 1
   %vsg = extractvalue %struct.Vec3f %vs, 1
   %ok_p = fcmp ogt float %vpg, 0.25
-  %ok_m = call i1 @rel_close(float %vsg, float %vpg, float 0x3FBEB851E0000000) ; within 12% (double-count was ~2x!)
+  %ok_m = call i1 @rel_close(float %vsg, float %vpg, float f0x3DF5C28F) ; within 12% (double-count was ~2x!)
   call void @p7_chk(i1 %ok_p)
   call void @p7_chk(i1 %ok_m)
   call void @p7_end()
@@ -1828,7 +1828,7 @@ entry:
   store %struct.SquareMatrix4 %mi_val, ptr %m_dst, align 16
   store %struct.SquareMatrix4 %m_val, ptr %mi_dst, align 16
 
-  %film_init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 0, i32 100, i32 100, float 0x7FF0000000000000, ptr null)
+  %film_init = call i32 @pbrt_film_init(ptr %film, i32 100, i32 100, i32 0, i32 0, i32 100, i32 100, float f0x7F800000, ptr null)
   %film_ok = icmp ne i32 %film_init, 0
   call void @p7_chk(i1 %film_ok)
   call void @pbrt_camera_init(ptr %cam, i32 1, ptr %xf_w, float 0.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 1, float -2.0, float 2.0, float -2.0, float 2.0)
@@ -1849,9 +1849,9 @@ entry:
   %adrx = call float @llvm.fabs.f32(float %drx)
   %dry = fsub float %ry, 75.0
   %adry = call float @llvm.fabs.f32(float %dry)
-  %ok_we = fcmp olt float %adwe, 0x3F50624DE0000000
-  %ok_rx = fcmp olt float %adrx, 0x3F50624DE0000000
-  %ok_ry = fcmp olt float %adry, 0x3F50624DE0000000
+  %ok_we = fcmp olt float %adwe, f0x3A83126F
+  %ok_rx = fcmp olt float %adrx, f0x3A83126F
+  %ok_ry = fcmp olt float %adry, f0x3A83126F
   call void @p7_chk(i1 %ok_we)
   call void @p7_chk(i1 %ok_rx)
   call void @p7_chk(i1 %ok_ry)
@@ -1861,7 +1861,7 @@ entry:
   %pd = load float, ptr %pdf_dir, align 4
   %dpp = fsub float %pp, 0.0625
   %adpp = call float @llvm.fabs.f32(float %dpp)
-  %ok_pp = fcmp olt float %adpp, 0x3F50624DE0000000
+  %ok_pp = fcmp olt float %adpp, f0x3A83126F
   %ok_pd = fcmp oeq float %pd, 0.0
   call void @p7_chk(i1 %ok_pp)
   call void @p7_chk(i1 %ok_pd)
@@ -1887,10 +1887,10 @@ entry:
   %adsx = call float @llvm.fabs.f32(float %dsx)
   %dsy = fsub float %sy, 75.0
   %adsy = call float @llvm.fabs.f32(float %dsy)
-  %ok_swi = fcmp olt float %adswi, 0x3F50624DE0000000
-  %ok_spd = fcmp olt float %adspd, 0x3F50624DE0000000
-  %ok_sx = fcmp olt float %adsx, 0x3F50624DE0000000
-  %ok_sy = fcmp olt float %adsy, 0x3F50624DE0000000
+  %ok_swi = fcmp olt float %adswi, f0x3A83126F
+  %ok_spd = fcmp olt float %adspd, f0x3A83126F
+  %ok_sx = fcmp olt float %adsx, f0x3A83126F
+  %ok_sy = fcmp olt float %adsy, f0x3A83126F
   call void @p7_chk(i1 %ok_swi)
   call void @p7_chk(i1 %ok_spd)
   call void @p7_chk(i1 %ok_sx)
@@ -1914,8 +1914,8 @@ entry:
   call void @p7_chk(i1 %fb_ok)
   %vpg = extractvalue %struct.Vec3f %vp, 1
   %vbg = extractvalue %struct.Vec3f %vb, 1
-  %ok_op = fcmp ogt float %vpg, 0x3FB99999A0000000 ; > 0.1
-  %ok_ob = call i1 @rel_close(float %vbg, float %vpg, float 0x3FB99999A0000000) ; within 10%
+  %ok_op = fcmp ogt float %vpg, f0x3DCCCCCD ; > 0.1
+  %ok_ob = call i1 @rel_close(float %vbg, float %vpg, float f0x3DCCCCCD) ; within 10%
   call void @p7_chk(i1 %ok_op)
   call void @p7_chk(i1 %ok_ob)
   call void @p7_end()
@@ -1942,9 +1942,9 @@ entry:
   %g = extractvalue %struct.Vec3f %img, 1
   %gl = extractvalue %struct.Vec3f %l, 1
   %gr = extractvalue %struct.Vec3f %r, 1
-  %overall = call i1 @rel_close(float %g, float 0x3FD4BEA000000000, float 0x3F50624DE0000000)
-  %lok = call i1 @rel_close(float %gl, float 0x3FCEA62660000000, float 0x3F50624DE0000000)
-  %rok = call i1 @rel_close(float %gr, float 0x3FD1FB1AA0000000, float 0x3F50624DE0000000)
+  %overall = call i1 @rel_close(float %g, float f0x3EA5F500, float f0x3A83126F)
+  %lok = call i1 @rel_close(float %gl, float f0x3E753133, float f0x3A83126F)
+  %rok = call i1 @rel_close(float %gr, float f0x3E8FD8D5, float f0x3A83126F)
   call void @p7_chk(i1 %overall)
   call void @p7_chk(i1 %lok)
   call void @p7_chk(i1 %rok)
@@ -1981,9 +1981,9 @@ entry:
   %er = fmul float %r1, 5.0
   %eg = fmul float %g1, 5.0
   %eb = fmul float %b1, 5.0
-  %ok_r = call i1 @rel_close(float %r5, float %er, float 0x3F50624DE0000000)
-  %ok_g = call i1 @rel_close(float %g5, float %eg, float 0x3F50624DE0000000)
-  %ok_b = call i1 @rel_close(float %b5, float %eb, float 0x3F50624DE0000000)
+  %ok_r = call i1 @rel_close(float %r5, float %er, float f0x3A83126F)
+  %ok_g = call i1 @rel_close(float %g5, float %eg, float f0x3A83126F)
+  %ok_b = call i1 @rel_close(float %b5, float %eb, float f0x3A83126F)
   call void @p7_chk(i1 %ok_r)
   call void @p7_chk(i1 %ok_g)
   call void @p7_chk(i1 %ok_b)

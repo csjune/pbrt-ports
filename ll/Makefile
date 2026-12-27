@@ -31,7 +31,7 @@ TABLES := $(wildcard lib/data/bin/*.bin) $(wildcard ../data/rgbspectrum/*.bin)
 ifeq ($(FLOAT_AS_DOUBLE),1)
 BUILD := build-double
 FP64_PROJ := $(BUILD)/project
-FP64_SRCS := lml.json lml.lock tools/gen_fp64.py tools/gen_tables.py \
+FP64_SRCS := lml.json lml.lock tools/gen_fp64.py tools/gen_tables.py tools/fhex.py \
 	$(wildcard lib/*.ll lib/*/*.ll lib/*/*.json src/*.ll tests/*.ll) $(TABLES)
 
 all: release
@@ -48,6 +48,7 @@ $(BUILD)/pbrt$(EXE_EXT): $(FP64_PROJ)/.stamp
 	cp -f $(FP64_PROJ)/build/pbrt$(EXE_EXT) $@
 
 test: $(FP64_PROJ)/.stamp
+	python3 tests/test_literals.py
 	python3 tests/check_fp64_keys.py $(FP64_PROJ)/lib/core/bvh.ll
 	cd $(FP64_PROJ) && PATH="$(LLVM_BIN):$$PATH" $(LML) test $(CPU_FLAG)
 else

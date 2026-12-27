@@ -336,7 +336,7 @@ cmp_al:
   %av = phi float [ %rv, %chk_r ], [ %av_rm, %rm_al ]
   %al_gt = fcmp ogt float %au, %av
   %alpha = select i1 %al_gt, float %au, float %av
-  %sm = fcmp olt float %alpha, 0x3F50624DE0000000 ; 1e-3 matching bxdf.ll
+  %sm = fcmp olt float %alpha, f0x3A83126F ; 1e-3 matching bxdf.ll
   %is_e = icmp eq i32 %kind, 2
   br i1 %is_e, label %chk_e1, label %ret_cd
 chk_e1:
@@ -829,7 +829,7 @@ bounce:
   %ro = phi %struct.Vec3f [ %ro0, %pix_start ], [ %nro, %next_b ], [ %iro, %iface_pass ]
   %rd = phi %struct.Vec3f [ %rd0, %pix_start ], [ %nrd, %next_b ], [ %rd, %iface_pass ]
 
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %on_hit, label %on_miss
 
@@ -1098,8 +1098,8 @@ after_p:
   br i1 %do_rr, label %rr_step, label %next_b
 rr_step:
   %q0 = fsub float 1.0, %mrr
-  %q_gt = fcmp ogt float %q0, 0x3FA99999A0000000
-  %q = select i1 %q_gt, float %q0, float 0x3FA99999A0000000 ; max(0.05, 1 - mrr)
+  %q_gt = fcmp ogt float %q0, f0x3D4CCCCD
+  %q = select i1 %q_gt, float %q0, float f0x3D4CCCCD ; max(0.05, 1 - mrr)
   %urr = call float @pbrt_sampler_get_1d(ptr %samp)
   %kill = fcmp ult float %urr, %q
   br i1 %kill, label %x_next, label %rr_surv
@@ -1424,7 +1424,7 @@ b_loop:
   br i1 %bdone, label %ph_next, label %b_trace
 
 b_trace:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   br i1 %is_hit, label %b_hit, label %ph_next
 
@@ -1906,7 +1906,7 @@ up_shrink:
   %phi_v = call %struct.Vec3f @pbrt_vec3_make(float %p0, float %p1, float %p2)
 
   %mf = sitofp i32 %m to float
-  %gm = fmul float 0x3FE5555560000000, %mf ; gamma = 2/3
+  %gm = fmul float f0x3F2AAAAB, %mf ; gamma = 2/3
   %n_new = fadd float %n_old, %gm
   %nm = fadd float %n_old, %mf
   %ratio = fdiv float %n_new, %nm
@@ -1980,7 +1980,7 @@ entry:
   %total = mul i64 %iterations64, %ppi
   %photons = uitofp i64 %total to float
   %nf = uitofp i32 %iterations to float
-  %np_pi = fmul float %photons, 0x400921FB60000000
+  %np_pi = fmul float %photons, f0x40490FDB
   %cw64 = sext i32 %cw to i64
   %fw64 = sext i32 %full_w to i64
   %y_start = trunc i64 %start to i32
@@ -2216,9 +2216,9 @@ setup:
   %wd_bad = fcmp une float %swd, 0.0
   %wd_def = or i1 %wb_emp, %wd_bad
   %wdlen1 = select i1 %wd_def, float 1.0, float %wdlen0
-  %wd_gt = fcmp ogt float %wdlen1, 0x3FB99999A0000000 ; 0.1
-  %wdlen = select i1 %wd_gt, float %wdlen1, float 0x3FB99999A0000000
-  %r_auto = fmul float %wdlen, 0x3F999999A0000000 ; 0.025
+  %wd_gt = fcmp ogt float %wdlen1, f0x3DCCCCCD ; 0.1
+  %wdlen = select i1 %wd_gt, float %wdlen1, float f0x3DCCCCCD
+  %r_auto = fmul float %wdlen, f0x3CCCCCCD ; 0.025
   %has_r = fcmp ogt float %ef, 0.0
   %init_rad = select i1 %has_r, float %ef, float %r_auto
 

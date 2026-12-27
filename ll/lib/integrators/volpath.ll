@@ -293,8 +293,8 @@ entry:
 ; Safe exp(-dt * sigma_maj) avoiding 0 * +inf = NaN
 define internal <4 x float> @safe_exp_neg_dt(<4 x float> %sig, float %dt_in) nounwind memory(none) alwaysinline {
 entry:
-  %dt_lt = fcmp olt float %dt_in, 0x47EFFFFFE0000000
-  %dt = select i1 %dt_lt, float %dt_in, float 0x47EFFFFFE0000000 ; clamp to FLT_MAX
+  %dt_lt = fcmp olt float %dt_in, f0x7F7FFFFF
+  %dt = select i1 %dt_lt, float %dt_in, float f0x7F7FFFFF ; clamp to FLT_MAX
   %ndt = fneg float %dt
   %vndt = call <4 x float> @splat4(float %ndt)
   %is_z = fcmp ole <4 x float> %sig, zeroinitializer
@@ -619,7 +619,7 @@ sh_start:
   %lro0 = phi %struct.Vec3f [ %sro_s, %sh_surf ], [ %p_med, %sh_med ]
   %lrd0 = phi %struct.Vec3f [ %srd_s, %sh_surf ], [ %srd_m, %sh_med ]
   %lmed0 = phi i32 [ %smed_s, %sh_surf ], [ %med_id, %sh_med ]
-  %ltm0 = phi float [ %stm_s, %sh_surf ], [ 0x3FEFFF2E40000000, %sh_med ]
+  %ltm0 = phi float [ %stm_s, %sh_surf ], [ f0x3F7FF972, %sh_med ]
   %one4 = call <4 x float> @splat4(float 1.0)
   ; Any-hit shadow fast path when scene has no media, no interface materials, and ray starts in vacuum
   %hm0 = icmp sgt i32 %n_media, 0
@@ -817,7 +817,7 @@ rt_gen_upd:
 rt_rr_chk:
   %tr_max = call float @spec4_max(<4 x float> %Tr_up)
   %tr_est = fdiv float %tr_max, %avg_rr
-  %do_rr = fcmp olt float %tr_est, 0x3FA99999A0000000
+  %do_rr = fcmp olt float %tr_est, f0x3D4CCCCD
   br i1 %do_rr, label %rt_rr, label %rt_chk_alive
 rt_rr:
   %u_rr = call float @pbrt_rng_uniform_f32(ptr %rng)
@@ -1153,7 +1153,7 @@ ret_cur_L:
   ret <4 x float> %L
 
 trace_ray:
-  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0x7FF0000000000000, ptr %si)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %bvh, %struct.Vec3f %ro, %struct.Vec3f %rd, float f0x7F800000, ptr %si)
   %is_hit = icmp ne i32 %hit, 0
   %in_med0 = icmp sge i32 %med_id, 0
   %in_med1 = icmp slt i32 %med_id, %n_media
@@ -1166,7 +1166,7 @@ trace_ray:
 sample_med:
   %si_t_p = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
   %si_t = load float, ptr %si_t_p, align 4
-  %tmax_m0 = select i1 %is_hit, float %si_t, float 0x7FF0000000000000
+  %tmax_m0 = select i1 %is_hit, float %si_t, float f0x7F800000
   %rd_len = call float @llvm.sqrt.f32(float %rd_len_sq)
   %rl_bad = fcmp ule float %rd_len, 0.0
   br i1 %rl_bad, label %ret_cur_L, label %sample_med_ok

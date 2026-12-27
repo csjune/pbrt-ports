@@ -363,7 +363,7 @@ ac:
   br i1 %is_nan, label %fail_nan, label %ac_ok
 ac_ok:
   %av0 = call float @llvm.fabs.f32(float %v0)
-  %is_inf = fcmp oeq float %av0, 0x7FF0000000000000
+  %is_inf = fcmp oeq float %av0, f0x7F800000
   %v1 = select i1 %is_inf, float 0.0, float %v0
   %vd = fpext float %v1 to double
   %vs = fdiv double %vd, %nf_d
@@ -559,7 +559,7 @@ chk_req:
   %has_pr = icmp ne ptr %prp, null
   %has_t_set = icmp ne i32 %ht_i, 0
   %t_gt0 = fcmp ogt float %tv, 0.0
-  %t_fin = fcmp olt float %tv, 0x7FF0000000000000
+  %t_fin = fcmp olt float %tv, f0x7F800000
   %t_valid = and i1 %t_gt0, %t_fin
   %t_inv = xor i1 %t_valid, true
   %bad_t = and i1 %has_t_set, %t_inv
@@ -648,9 +648,9 @@ ld_xy:
   %sx_p = load float, ptr %xyp0, align 4
   %sy_p = load float, ptr %xyp1, align 4
   %asx_p = call float @llvm.fabs.f32(float %sx_p)
-  %sx_fin = fcmp olt float %asx_p, 0x7FF0000000000000
+  %sx_fin = fcmp olt float %asx_p, f0x7F800000
   %sy_gt0 = fcmp ogt float %sy_p, 0.0
-  %sy_fin = fcmp olt float %sy_p, 0x7FF0000000000000
+  %sy_fin = fcmp olt float %sy_p, f0x7F800000
   %sy_ok0 = and i1 %sy_gt0, %sy_fin
   %sy_ok = and i1 %sx_fin, %sy_ok0
   br i1 %sy_ok, label %apply_wb, label %bad_prim
@@ -827,8 +827,8 @@ sample_pt:
   %dir = call %struct.Vec3f @imgtool_equal_area_square_to_sphere(float %qu, float %qv)
   %theta = call float @imgtool_spherical_theta(%struct.Vec3f %dir)
   %phi = call float @imgtool_spherical_phi(%struct.Vec3f %dir)
-  %lu = fdiv float %phi, 0x401921FB60000000   ; phi / (2*pi)
-  %lv = fdiv float %theta, 0x400921FB60000000 ; theta / pi
+  %lu = fdiv float %phi, f0x40C90FDB   ; phi / (2*pi)
+  %lv = fdiv float %theta, f0x40490FDB ; theta / pi
   br label %ch_acc
 ch_acc:
   %c = phi i32 [ 0, %sample_pt ], [ %c1, %ch_acc ]
@@ -1255,7 +1255,7 @@ chk_req:
   %no_o = icmp eq ptr %outf, null
   %a_lo = fcmp ult float %alb, 0.0
   %a_hi = fcmp ugt float %alb, 1.0
-  %t_lo = fcmp ult float %turb, 0x3FFB333340000000 ; 1.7
+  %t_lo = fcmp ult float %turb, f0x3FD9999A ; 1.7
   %t_hi = fcmp ugt float %turb, 10.0
   %e_lo = fcmp ult float %edeg, 0.0
   %e_hi = fcmp ugt float %edeg, 90.0
@@ -1270,7 +1270,7 @@ chk_req:
   br i1 %bad, label %bad_req, label %init_sky
 
 init_sky:
-  %erad = fmul float %edeg, 0x3F91DF46A0000000 ; * PI/180
+  %erad = fmul float %edeg, f0x3C8EFA35 ; * PI/180
   %sc = call float @lml_cosf(float %erad)
   %ss = call float @lml_sinf(float %erad)
   %sunDir = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float %sc, float %ss)
@@ -1726,7 +1726,7 @@ wc:
   br i1 %is_mrse, label %w_mrse, label %w_plain
 w_mrse:
   %vr = call float @lml_img_get_channel(ptr %ref_img, i32 %x, i32 %y, i32 %c, i32 1)
-  %den = fadd float 0x3F847AE140000000, %vr
+  %den = fadd float f0x3C23D70A, %vr
   %v_rel = fdiv float %v, %den
   br label %w_push
 w_plain:
@@ -1911,7 +1911,7 @@ entry:
   store ptr null, ptr %out_file, align 8
   store i32 0, ptr %pm, align 4
   store i32 0, ptr %ramp, align 4
-  store float 0xFFF0000000000000, ptr %maxv, align 4 ; -Inf
+  store float f0xFF800000, ptr %maxv, align 4 ; -Inf
   store i32 2, ptr %idx, align 4
   br label %aloop
 
@@ -2025,12 +2025,12 @@ find_max:
   %ch = load i32, ptr %chp, align 4
   %chf = sitofp i32 %ch to float
   %mv0 = load float, ptr %maxv, align 4
-  %auto_m = fcmp oeq float %mv0, 0xFFF0000000000000
+  %auto_m = fcmp oeq float %mv0, f0xFF800000
   br i1 %auto_m, label %my, label %gen_out
 
 my:
   %y_m = phi i32 [ 0, %find_max ], [ %y_m1, %myn ]
-  %mx = phi float [ 0xFFF0000000000000, %find_max ], [ %mx_x, %myn ]
+  %mx = phi float [ f0xFF800000, %find_max ], [ %mx_x, %myn ]
   %myd = icmp sge i32 %y_m, %h
   br i1 %myd, label %gen_out, label %mx_l
 mx_l:

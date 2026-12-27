@@ -17,11 +17,9 @@
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
-declare float @llvm.fmuladd.f32(float, float, float)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare <4 x float> @llvm.floor.v4f32(<4 x float>)
 declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
-declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @lml_powf(float, float) memory(none)
 declare double @llvm.fma.f64(double, double, double)
 declare float @llvm.copysign.f32(float, float)
@@ -1182,8 +1180,10 @@ done:
   ret void
 }
 
-; Vectorized 4-lane [472 x <4 x float>] sensor/CIE LUT sum (4 vmovaps + 3 vfmadd)
-define internal <4 x float> @swl_to_lut_sum4(ptr noalias captures(none) %lut472, <4 x float> %spec, %struct.SampledWavelengths %swl) alwaysinline nounwind memory(read) {
+; PixelSensor divides L by PDF first. SampledSpectrum::ToXYZ divides
+; after multiplying by the matching curve. The call-site flag is constant.
+; Accumulate in wavelength order with separate product rounding (CPU v4).
+define internal <4 x float> @swl_to_lut_sum4(ptr noalias captures(none) %lut472, <4 x float> %spec, %struct.SampledWavelengths %swl, i1 %sensor) alwaysinline nounwind memory(read) {
 entry:
   %lams = extractvalue %struct.SampledWavelengths %swl, 0
   %pdfs = extractvalue %struct.SampledWavelengths %swl, 1
@@ -1197,11 +1197,6 @@ entry:
   %lf = call <4 x float> @llvm.floor.v4f32(<4 x float> %c1)
   %li = fptosi <4 x float> %lf to <4 x i32>
   %off = sub nsw <4 x i32> %li, <i32 360, i32 360, i32 360, i32 360>
-
-  ; Vector safe divide w = (pdf == 0) ? 0 : spec / pdf
-  %pz = fcmp oeq <4 x float> %pdfs, zeroinitializer
-  %wq = fdiv <4 x float> %spec, %pdfs
-  %wv = select <4 x i1> %pz, <4 x float> zeroinitializer, <4 x float> %wq
 
   %ok = icmp ult <4 x i32> %off, <i32 471, i32 471, i32 471, i32 471>
   %idx = select <4 x i1> %ok, <4 x i32> %off, <4 x i32> <i32 471, i32 471, i32 471, i32 471>
@@ -1223,15 +1218,44 @@ entry:
   %xyz2 = load <4 x float>, ptr %p2, align 16
   %xyz3 = load <4 x float>, ptr %p3, align 16
 
-  %w0 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> <i32 0, i32 0, i32 0, i32 0>
-  %w1 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
-  %w2 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
-  %w3 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
-
-  %s0 = fmul <4 x float> %xyz0, %w0
-  %s1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %xyz1, <4 x float> %w1, <4 x float> %s0)
-  %s2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %xyz2, <4 x float> %w2, <4 x float> %s1)
-  %s3 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %xyz3, <4 x float> %w3, <4 x float> %s2)
+  br i1 %sensor, label %sensor_rgb, label %to_xyz
+sensor_rgb:
+  %wv = call <4 x float> @pbrt_spec_safe_div(<4 x float> %spec, <4 x float> %pdfs)
+  %w0 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> splat (i32 0)
+  %a0 = fmul <4 x float> %xyz0, %w0
+  %w1 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> splat (i32 1)
+  %a1 = fmul <4 x float> %xyz1, %w1
+  %w2 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> splat (i32 2)
+  %a2 = fmul <4 x float> %xyz2, %w2
+  %w3 = shufflevector <4 x float> %wv, <4 x float> poison, <4 x i32> splat (i32 3)
+  %a3 = fmul <4 x float> %xyz3, %w3
+  br label %accumulate
+to_xyz:
+  %l0 = shufflevector <4 x float> %spec, <4 x float> poison, <4 x i32> splat (i32 0)
+  %pdf0 = shufflevector <4 x float> %pdfs, <4 x float> poison, <4 x i32> splat (i32 0)
+  %m0 = fmul <4 x float> %xyz0, %l0
+  %b0 = call <4 x float> @pbrt_spec_safe_div(<4 x float> %m0, <4 x float> %pdf0)
+  %l1 = shufflevector <4 x float> %spec, <4 x float> poison, <4 x i32> splat (i32 1)
+  %pdf1 = shufflevector <4 x float> %pdfs, <4 x float> poison, <4 x i32> splat (i32 1)
+  %m1 = fmul <4 x float> %xyz1, %l1
+  %b1 = call <4 x float> @pbrt_spec_safe_div(<4 x float> %m1, <4 x float> %pdf1)
+  %l2 = shufflevector <4 x float> %spec, <4 x float> poison, <4 x i32> splat (i32 2)
+  %pdf2 = shufflevector <4 x float> %pdfs, <4 x float> poison, <4 x i32> splat (i32 2)
+  %m2 = fmul <4 x float> %xyz2, %l2
+  %b2 = call <4 x float> @pbrt_spec_safe_div(<4 x float> %m2, <4 x float> %pdf2)
+  %l3 = shufflevector <4 x float> %spec, <4 x float> poison, <4 x i32> splat (i32 3)
+  %pdf3 = shufflevector <4 x float> %pdfs, <4 x float> poison, <4 x i32> splat (i32 3)
+  %m3 = fmul <4 x float> %xyz3, %l3
+  %b3 = call <4 x float> @pbrt_spec_safe_div(<4 x float> %m3, <4 x float> %pdf3)
+  br label %accumulate
+accumulate:
+  %v0 = phi <4 x float> [ %a0, %sensor_rgb ], [ %b0, %to_xyz ]
+  %v1 = phi <4 x float> [ %a1, %sensor_rgb ], [ %b1, %to_xyz ]
+  %v2 = phi <4 x float> [ %a2, %sensor_rgb ], [ %b2, %to_xyz ]
+  %v3 = phi <4 x float> [ %a3, %sensor_rgb ], [ %b3, %to_xyz ]
+  %s1 = fadd <4 x float> %v0, %v1
+  %s2 = fadd <4 x float> %s1, %v2
+  %s3 = fadd <4 x float> %s2, %v3
   ret <4 x float> %s3
 }
 
@@ -1243,7 +1267,7 @@ entry:
 ; SampledSpectrum -> unscaled Sensor RGB using arbitrary [472 x <4 x float>] LUT (r_bar, g_bar, b_bar, 0)
 define dso_local %struct.Vec3f @pbrt_swl_to_lut4(ptr noalias captures(none) %lut472, <4 x float> %spec, %struct.SampledWavelengths %swl) nounwind memory(read) {
 entry:
-  %sum = call <4 x float> @swl_to_lut_sum4(ptr %lut472, <4 x float> %spec, %struct.SampledWavelengths %swl)
+  %sum = call <4 x float> @swl_to_lut_sum4(ptr %lut472, <4 x float> %spec, %struct.SampledWavelengths %swl, i1 true)
   %scaled = fmul <4 x float> %sum, <float 0.25, float 0.25, float 0.25, float 0.25>
   %rx = extractelement <4 x float> %scaled, i32 0
   %ry = extractelement <4 x float> %scaled, i32 1
@@ -1258,7 +1282,7 @@ entry:
 ; Matches pbrt-v4 PixelSensor::ToSensorRGB (without / CIE_Y_integral, avoiding /106.856895 * 106.856895).
 define dso_local %struct.Vec3f @pbrt_swl_to_xyz_unscaled(<4 x float> %spec, %struct.SampledWavelengths %swl) nounwind memory(read) {
 entry:
-  %sum = call <4 x float> @swl_to_lut_sum4(ptr @g_spec_CIE_XYZ, <4 x float> %spec, %struct.SampledWavelengths %swl)
+  %sum = call <4 x float> @swl_to_lut_sum4(ptr @g_spec_CIE_XYZ, <4 x float> %spec, %struct.SampledWavelengths %swl, i1 true)
   %scaled = fmul <4 x float> %sum, <float 0.25, float 0.25, float 0.25, float 0.25>
   %rx = extractelement <4 x float> %scaled, i32 0
   %ry = extractelement <4 x float> %scaled, i32 1
@@ -1271,9 +1295,9 @@ entry:
 
 define dso_local %struct.Vec3f @pbrt_swl_to_xyz(<4 x float> %spec, %struct.SampledWavelengths %swl) nounwind memory(read) {
 entry:
-  %sum = call <4 x float> @swl_to_lut_sum4(ptr @g_spec_CIE_XYZ, <4 x float> %spec, %struct.SampledWavelengths %swl)
-  ; Multiply by 0.25 / CIE_Y_integral (0x3F632A7320000000 = 0.0023395775351673365)
-  %scaled = fmul <4 x float> %sum, <float f0x3B195399, float f0x3B195399, float f0x3B195399, float f0x3B195399>
+  %sum = call <4 x float> @swl_to_lut_sum4(ptr @g_spec_CIE_XYZ, <4 x float> %spec, %struct.SampledWavelengths %swl, i1 false)
+  %avg = fmul <4 x float> %sum, splat (float 0.25)
+  %scaled = fdiv <4 x float> %avg, splat (float f0x42D5B6BB)
   %rx = extractelement <4 x float> %scaled, i32 0
   %ry = extractelement <4 x float> %scaled, i32 1
   %rz = extractelement <4 x float> %scaled, i32 2
@@ -1713,7 +1737,8 @@ y_loop:
   store float %val, ptr %ip, align 4
   %cyp = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %yi64
   %cy = load float, ptr %cyp, align 4
-  %ysum1 = call float @llvm.fmuladd.f32(float %val, float %cy, float %ysum)
+  %ysum1_product = fmul float %val, %cy
+  %ysum1 = fadd float %ysum, %ysum1_product
   %yi1 = add i32 %yi, 1
   %ymore = icmp slt i32 %yi1, 471
   br i1 %ymore, label %y_loop, label %scale_illum
@@ -1740,9 +1765,12 @@ xyz_loop:
   %cxv = load float, ptr %cxp, align 4
   %cyv = load float, ptr %cyp2, align 4
   %czv = load float, ptr %czp, align 4
-  %wx1 = call float @llvm.fmuladd.f32(float %v, float %cxv, float %wx)
-  %wy1 = call float @llvm.fmuladd.f32(float %v, float %cyv, float %wy)
-  %wz1 = call float @llvm.fmuladd.f32(float %v, float %czv, float %wz)
+  %wx1_product = fmul float %v, %cxv
+  %wx1 = fadd float %wx, %wx1_product
+  %wy1_product = fmul float %v, %cyv
+  %wy1 = fadd float %wy, %wy1_product
+  %wz1_product = fmul float %v, %czv
+  %wz1 = fadd float %wz, %wz1_product
   %xi1 = add i32 %xi, 1
   %xmore = icmp slt i32 %xi1, 471
   br i1 %xmore, label %xyz_loop, label %build_mats
@@ -1867,7 +1895,8 @@ loop:
   %cp = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %i
   %iv = load float, ptr %vp, align 4
   %cy = load float, ptr %cp, align 4
-  %sum1 = call float @llvm.fmuladd.f32(float %iv, float %cy, float %sum)
+  %sum1_product = fmul float %iv, %cy
+  %sum1 = fadd float %sum, %sum1_product
   %i1 = add nuw i64 %i, 1
   %more = icmp ult i64 %i1, 471
   br i1 %more, label %loop, label %done
@@ -1947,9 +1976,12 @@ loop:
   %cx = load float, ptr %cxp, align 4
   %cy = load float, ptr %cyp, align 4
   %cz = load float, ptr %czp, align 4
-  %sx1 = call float @llvm.fmuladd.f32(float %v, float %cx, float %sx)
-  %sy1 = call float @llvm.fmuladd.f32(float %v, float %cy, float %sy)
-  %sz1 = call float @llvm.fmuladd.f32(float %v, float %cz, float %sz)
+  %sx1_product = fmul float %v, %cx
+  %sx1 = fadd float %sx, %sx1_product
+  %sy1_product = fmul float %v, %cy
+  %sy1 = fadd float %sy, %sy1_product
+  %sz1_product = fmul float %v, %cz
+  %sz1 = fadd float %sz, %sz1_product
   %i1 = add i32 %i, 1
   %more = icmp slt i32 %i1, 471
   br i1 %more, label %loop, label %done
@@ -1988,9 +2020,12 @@ loop:
   %cx = load float, ptr %cxp, align 4
   %cy = load float, ptr %cyp, align 4
   %cz = load float, ptr %czp, align 4
-  %sx1 = call float @llvm.fmuladd.f32(float %v, float %cx, float %sx)
-  %sy1 = call float @llvm.fmuladd.f32(float %v, float %cy, float %sy)
-  %sz1 = call float @llvm.fmuladd.f32(float %v, float %cz, float %sz)
+  %sx1_product = fmul float %v, %cx
+  %sx1 = fadd float %sx, %sx1_product
+  %sy1_product = fmul float %v, %cy
+  %sy1 = fadd float %sy, %sy1_product
+  %sz1_product = fmul float %v, %cz
+  %sz1 = fadd float %sz, %sz1_product
   %i1 = add i32 %i, 1
   %more = icmp slt i32 %i1, 471
   br i1 %more, label %loop, label %done
@@ -2027,9 +2062,12 @@ loop:
   %cx = load float, ptr %cxp, align 4
   %cy = load float, ptr %cyp, align 4
   %cz = load float, ptr %czp, align 4
-  %sx1 = call float @llvm.fmuladd.f32(float %v, float %cx, float %sx)
-  %sy1 = call float @llvm.fmuladd.f32(float %v, float %cy, float %sy)
-  %sz1 = call float @llvm.fmuladd.f32(float %v, float %cz, float %sz)
+  %sx1_product = fmul float %v, %cx
+  %sx1 = fadd float %sx, %sx1_product
+  %sy1_product = fmul float %v, %cy
+  %sy1 = fadd float %sy, %sy1_product
+  %sz1_product = fmul float %v, %cz
+  %sz1 = fadd float %sz, %sz1_product
   %i1 = add i32 %i, 1
   %more = icmp slt i32 %i1, 471
   br i1 %more, label %loop, label %done
@@ -2130,9 +2168,12 @@ loop_next:
   %cx = load float, ptr %cxp, align 4
   %cy = load float, ptr %cyp, align 4
   %cz = load float, ptr %czp, align 4
-  %sx1 = call float @llvm.fmuladd.f32(float %v, float %cx, float %sx)
-  %sy1 = call float @llvm.fmuladd.f32(float %v, float %cy, float %sy)
-  %sz1 = call float @llvm.fmuladd.f32(float %v, float %cz, float %sz)
+  %sx1_product = fmul float %v, %cx
+  %sx1 = fadd float %sx, %sx1_product
+  %sy1_product = fmul float %v, %cy
+  %sy1 = fadd float %sy, %sy1_product
+  %sz1_product = fmul float %v, %cz
+  %sz1 = fadd float %sz, %sz1_product
   %i1 = add i32 %i, 1
   %more = icmp slt i32 %i1, 471
   br i1 %more, label %loop, label %done
@@ -2165,7 +2206,8 @@ loop:
   %i64 = zext i32 %i to i64
   %cyp = getelementptr [471 x float], ptr @g_spec_CIE_Y, i64 0, i64 %i64
   %cy = load float, ptr %cyp, align 4
-  %sy1 = call float @llvm.fmuladd.f32(float %v, float %cy, float %sy)
+  %sy1_product = fmul float %v, %cy
+  %sy1 = fadd float %sy, %sy1_product
   %i1 = add i32 %i, 1
   %more = icmp slt i32 %i1, 471
   br i1 %more, label %loop, label %done

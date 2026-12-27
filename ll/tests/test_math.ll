@@ -2101,6 +2101,113 @@ done:
   ret void
 }
 
+@n_lut_order = private unnamed_addr constant [15 x i8] c"math/lut_order\00"
+@n_xyz_order = private unnamed_addr constant [15 x i8] c"math/xyz_order\00"
+@n_y_order = private unnamed_addr constant [13 x i8] c"math/y_order\00"
+declare %struct.Vec3f @pbrt_swl_to_lut4(ptr, <4 x float>, %struct.SampledWavelengths) nounwind memory(read)
+declare ptr @pbrt_spectrum_cie_xyz_lut() nounwind memory(none)
+declare float @pbrt_spectrum_pairs_to_y(ptr, i32) nounwind memory(read)
+
+; The sensor divides radiance first. SampledSpectrum::ToXYZ divides the
+; product. Use the scalar X curve as an independent reference for both.
+define internal void @check_swl_order(i1 %sensor) nounwind {
+entry:
+  %lut = call ptr @pbrt_spectrum_cie_xyz_lut()
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %compare ]
+  %lambda = add i32 %i, 360
+  %l = sitofp i32 %lambda to float
+  %l0 = insertelement <4 x float> poison, float %l, i32 0
+  %lams = shufflevector <4 x float> %l0, <4 x float> poison, <4 x i32> zeroinitializer
+  %sw0 = insertvalue %struct.SampledWavelengths poison, <4 x float> %lams, 0
+  %sw = insertvalue %struct.SampledWavelengths %sw0, <4 x float> <float 3.0, float 7.0, float 0.0, float 11.0>, 1
+  %p = getelementptr [471 x float], ptr @g_spec_CIE_X, i32 0, i32 %i
+  %x = load float, ptr %p, align 4
+  br i1 %sensor, label %rgb, label %xyz
+rgb:
+  %v = call %struct.Vec3f @pbrt_swl_to_lut4(ptr %lut, <4 x float> <float 2.0, float 5.0, float 99.0, float 13.0>, %struct.SampledWavelengths %sw)
+  %w0 = fdiv float 2.0, 3.0
+  %w1 = fdiv float 5.0, 7.0
+  %w3 = fdiv float 13.0, 11.0
+  %r0 = fmul float %x, %w0
+  %r1 = fmul float %x, %w1
+  %r3 = fmul float %x, %w3
+  %ra = fadd float %r0, %r1
+  %rb = fadd float %ra, %r3
+  %r = fdiv float %rb, 4.0
+  br label %compare
+xyz:
+  %z = call %struct.Vec3f @pbrt_swl_to_xyz(<4 x float> <float 2.0, float 5.0, float 99.0, float 13.0>, %struct.SampledWavelengths %sw)
+  %p0 = fmul float %x, 2.0
+  %p1 = fmul float %x, 5.0
+  %p3 = fmul float %x, 13.0
+  %q0 = fdiv float %p0, 3.0
+  %q1 = fdiv float %p1, 7.0
+  %q3 = fdiv float %p3, 11.0
+  %qa = fadd float %q0, %q1
+  %qb = fadd float %qa, %q3
+  %avg = fdiv float %qb, 4.0
+  %norm = fdiv float %avg, f0x42D5B6BB
+  br label %compare
+compare:
+  %actual = phi %struct.Vec3f [ %v, %rgb ], [ %z, %xyz ]
+  %expected = phi float [ %r, %rgb ], [ %norm, %xyz ]
+  %red = extractvalue %struct.Vec3f %actual, 0
+  %eq = fcmp oeq float %red, %expected
+  %ok = zext i1 %eq to i32
+  call void @lml_test_assert_true(i32 %ok, ptr null)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 471
+  br i1 %more, label %loop, label %done
+done:
+  ret void
+}
+
+define internal void @t_spectrum_order() nounwind {
+entry:
+  %pairs = alloca [4 x float], align 16
+  call void @lml_test_begin(ptr @n_lut_order)
+  call void @check_swl_order(i1 true)
+  call void @lml_test_end()
+  call void @lml_test_begin(ptr @n_xyz_order)
+  call void @check_swl_order(i1 false)
+  call void @lml_test_end()
+  call void @lml_test_begin(ptr @n_y_order)
+  br label %curve
+curve:
+  %n = phi i32 [ 1, %entry ], [ %inc, %check ]
+  %value = sitofp i32 %n to float
+  %line = insertelement <4 x float> <float 360.0, float 0.125, float 830.0, float 0.0>, float %value, i32 3
+  store <4 x float> %line, ptr %pairs, align 16
+  %actual = call float @pbrt_spectrum_pairs_to_y(ptr %pairs, i32 4)
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %curve ], [ %next, %loop ]
+  %sum = phi float [ 0.0, %curve ], [ %add, %loop ]
+  %nm = add i32 %i, 360
+  %lam = sitofp i32 %nm to float
+  %v = call float @pbrt_piecewise_linear_eval(ptr %pairs, i32 4, float %lam)
+  %p = getelementptr [471 x float], ptr @g_spec_CIE_Y, i32 0, i32 %i
+  %y = load float, ptr %p, align 4
+  %prod = fmul float %v, %y
+  %add = fadd float %sum, %prod
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 471
+  br i1 %more, label %loop, label %check
+check:
+  %want = fdiv float %add, f0x42D5B6BB
+  %eq = fcmp oeq float %actual, %want
+  %ok = zext i1 %eq to i32
+  call void @lml_test_assert_true(i32 %ok, ptr null)
+  %inc = add i32 %n, 1
+  %again = icmp ule i32 %inc, 32
+  br i1 %again, label %curve, label %done
+done:
+  call void @lml_test_end()
+  ret void
+}
+
 define dso_local void @test_math_all() nounwind {
 entry:
   call void @t_float_bits()
@@ -2108,6 +2215,7 @@ entry:
   call void @t_bounds3()
   call void @t_matrix_xform()
   call void @t_trig_pair()
+  call void @t_spectrum_order()
   call void @t_cosine_reference()
   call void @t_sampling()
   call void @t_lowdiscrepancy()

@@ -200,7 +200,6 @@ HEX_CONST_MAP: dict[str, str] = {
     "f0x3FF7154760000000": "f0x3FF71547652B82FE",  # 1/ln(2)
     "f0x405AB6D760000000": "f0x405AB6D75E2046C7",  # CIE_Y_integral (106.856895)
     "f0x3F832A7320000000": "f0x3F832A732B8CE602",  # 1 / CIE_Y_integral
-    "f0x3F632A7320000000": "f0x3F632A732B8CE602",  # 0.25 / CIE_Y_integral
     "f0x4043BD3CC0000000": "f0x4043BD3CC9BE45DE",  # 4 * Pi^2
     "f0x4033BD3CC0000000": "f0x4033BD3CC9BE45DE",  # 2 * Pi^2
     "f0x3FD5555560000000": "f0x3FD5555555555555",  # 1/3
@@ -5629,7 +5628,12 @@ def bridge_test_fixed_f32_apis(s: str) -> str:
 
 
 def patch_test_generic(text: str) -> str:
-    return bridge_test_fixed_f32_apis(generic_transform(text, upgrade_bare_hex=False))
+    # Test fixtures normally retain their FP32 encodings. The CIE normalizer
+    # is an unsuffixed v4 literal in both the estimator and its reference.
+    s = generic_transform(text, upgrade_bare_hex=False)
+    cie = "f0x405AB6D760000000"
+    s = s.replace(cie, HEX_CONST_MAP[cie])
+    return bridge_test_fixed_f32_apis(s)
 
 
 def avoid_truncdfhf2(s: str) -> str:

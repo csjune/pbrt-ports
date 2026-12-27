@@ -78,6 +78,86 @@ Eight additional LML modules had identical `.text`: CLI lint and manifest lockin
 | Inlining and target features | `alwaysinline` now respects feature compatibility. The renderer already vectorizes in the tested baseline. Do not force unsupported ISA features in portable IR. |
 | `dereferenceable` | LLVM 23 narrows the guarantee to the definition point. No explicit occurrences in renderer `lib`/`src` in either precision. Optimized BVH IR already infers it for some memory intrinsics. No blanket pointer guarantees without lifetime, size and nullability proofs. |
 | `noipa`, `!callgraph` | The former disables interprocedural reasoning; the latter describes a call graph section, not measured edge frequencies. Neither substitutes for profiling or justifies changing Full LTO. |
-| Module assembly features and bitcode libcalls | Target annotations can solve an actual LTO mismatch, but the portable IR and OS-specific startup code have no demonstrated need here. Compiler-managed bitcode libcalls still have platform limitations, notably Mach-O; retain the Zero-CRT boundary. |
+| Module assembly features | No demonstrated LTO feature mismatch in the portable IR and OS-specific startup code. |
+| Compiler-managed bitcode libcalls | Already in use: the LML runtime supplies the standard memory symbols as bitcode. LLVM 23 automatically handles supported LTO links; no new switch is required. Retain existing protections and the Zero-CRT contract. See the follow-up below. |
 
 **Decision:** adopt the supported syntax and patch release, not speculative optimization flags. A future speed claim needs matched builds, profile controls, and a separately authorized measurement.
+
+## Memory libcalls and inline lowering
+
+[PBRT #231](https://github.com/csjune/pbrt-ports/issues/231) · [LML link checks](https://github.com/lml-pkg/lml/blob/7e874ea/tools/test_libcalls.py) · [Runtime safeguards](https://github.com/lml-pkg/lml-std/blob/b9a4cfc/core/README.md#llvm-23-memory-libcalls) · [Extension audit](https://github.com/lml-pkg/lml-ext/blob/de08e33/docs/MEMORY.md)
+
+The normal Linux build links `lml/core` bitcode defining `memcpy`, `memmove`
+and `memset`. These are not dependencies on a host libc. [LLVM's LTO
+change](https://github.com/llvm/llvm-project/pull/164916) protects recognized
+library functions during optimization and handles bitcode archive references
+on supported paths. It does not make every intrinsic an inline instruction.
+`llvm.compiler.used` and `"no-builtins"` serve different purposes. The
+separate Mach-O path and distributed ThinLTO cannot be assumed to have the
+same guarantees. The related LML changes were tests, CI and documentation;
+this audit uses the unchanged production dependency pins from `36c33cd`.
+
+### Source inventory
+
+At `ce76c68`, count static copy, move and fill calls by how the length is
+written. A size derived from IR types is not a literal. Other operands include
+SSA values that may become constant during optimization. The FP64 project is
+generated separately and excludes the six tools. None of these counts is an
+execution frequency.
+
+| IR scope | Integer literal | `ptrtoint` size expression | Other |
+|---|---:|---:|---:|
+| `ll/lib` + `ll/src` | 9 | 35 | 84 |
+| `ll/apps` (including tool tests) | 30 | 0 | 9 |
+| `ll/tests` | 26 | 1 | 51 |
+| Generated FP64 renderer | 9 | 35 | 80 |
+| Generated FP64 tests | 27 | 1 | 51 |
+
+### Final code experiment
+
+Linux x64 Clang/LLD 23.1.8, native non-PGO Full LTO. For each precision take
+all 107 actual renderer bitcode inputs, including dependencies, in link order
+from the **unprofiled** link record (`build/unprofiled/pbrt.link.stamp` or
+`build-double/project/build/pbrt.link.stamp`). Restore the project working
+directory so assembly table inclusions resolve. Relink with the original flags
+including `--lto-O3 -plugin-opt=mcpu=native --gc-sections --icf=safe`.
+Both the original inputs and the unmodified disassemble/reassemble controls
+matched the respective release executable byte for byte.
+
+In diagnostic copies of the pre-link optimized bitcode, replace only
+nonvolatile, literal `i64` length `llvm.memcpy.p0.p0.i64` and
+`llvm.memset.p0.i64` calls with their `.inline` counterparts. Keep operands,
+alignment and volatility intact. Leave direct library calls, moves and
+unknown sizes alone. The all-size variant covered 131 copies and 210 fills in
+FP32, 131 copies and 234 fills in FP64. This stage also includes operations
+introduced by the compiler. Use `llvm-objcopy` for `.text` and match direct
+calls and tail jumps in `llvm-objdump -d` to the three addresses in the LLD map.
+
+| Precision | Variant | Modified sites | `.text` bytes | Direct sites: copy / fill / move |
+|---|---|---:|---:|---:|
+| FP32 | Ordinary | 0 | 1,543,937 | 184 / 41 / 36 |
+| FP32 | Inline ≤64 B | 187 | 1,543,489 | 184 / 41 / 36 |
+| FP32 | Inline all eligible | 341 | 1,563,665 | 176 / 30 / 36 |
+| FP64 | Ordinary | 0 | 1,565,986 | 186 / 47 / 36 |
+| FP64 | Inline ≤64 B | 190 | 1,565,106 | 186 / 47 / 36 |
+| FP64 | Inline all eligible | 365 | 1,598,146 | 172 / 33 / 36 |
+
+- **BVH:** [level copy and traversal](../ll/lib/core/bvh.ll) include variable
+  byte counts. The optimized input also contains a 168/312-byte copy and four
+  32/48-byte fills. Calls from `mbvh8_stack_grow` and `pbrt_bvh_build_ex`
+  remain in both modes. The all-size variant removes one FP64 cold leaf copy.
+- **Film:** [film_camera](../ll/lib/core/film_camera.ll) contributes five
+  eligible fills of 16–40 bytes in FP32 and seven of 16–56 bytes in FP64.
+  No direct memory call sites disappear in the ≤64-byte variant.
+- **Shading:** [bxdf](../ll/lib/core/bxdf.ll) has no eligible pre-link sites.
+  The measured BSDF loader loses one fill under the all-size variant in each
+  precision. FP64 also loses a copy in `volpath_sss_step`. Many other removed
+  sites belong to parsing, initialization and scene construction. Inlining
+  during LTO means caller names need not identify the original IR module.
+
+**Decision:** no forced-inline production rewrite. The small variant removes
+no direct memory calls. The broad variant removes 19/28 static sites but adds
+19,728/32,160 bytes of code. Neither result measures runtime benefit. Both
+variants in both precisions passed the 51-case `--exact --seeds 2` check above:
+392 finite, bit-identical cross-build RGB pairs plus 16 repeat pairs. No PGO,
+benchmark, precision, rendering or memory-aliasing policy change was made.

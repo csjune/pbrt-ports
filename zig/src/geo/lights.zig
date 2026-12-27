@@ -2029,10 +2029,10 @@ inline fn clbImportance2(s: *const LightSiblingPair, p: Vec3, n: Vec3, has_norma
 // 5. Common Light Helpers
 // ============================================================================
 
-/// Match CPU v4 infinite/distant light endpoint FMA(wi, 2 * sceneRadius, ref).
+/// CPU v4 rounds wi * (2 * sceneRadius) before adding the reference.
 inline fn infiniteLightPoint(ref: Vec3, wi: Vec3, scene_radius: Float) Vec3 {
     const r2 = 2.0 * scene_radius;
-    return Vec3.init(m.cfFma(wi.x, r2, ref.x), m.cfFma(wi.y, r2, ref.y), m.cfFma(wi.z, r2, ref.z));
+    return ref.add(wi.scale(r2));
 }
 
 /// LightBase::LookupSpectrum samples fixed emitters at every integer nm.
@@ -5121,4 +5121,11 @@ test "All 4 Light Samplers: PMF sums to 1.0, BVH tree parity, deep trails & ISS-
             }
         }
     }
+}
+
+test "infinite light endpoint rounds the displacement before addition" {
+    const e: Float = if (Float == f32) 0x1p-14 else 0x1p-29;
+    const wi = Vec3.init(0.5 + e, 0, 0);
+    const point = infiniteLightPoint(Vec3.init(-0.25, 0, 0), wi, (0.5 - e) / 2);
+    try std.testing.expectEqual(@as(Float, 0), point.x);
 }

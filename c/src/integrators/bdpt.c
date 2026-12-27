@@ -1709,10 +1709,8 @@ static SampledSpectrum mlt_eval_L(const PbrtScene *scene, const PbrtLightSampler
     *out_swl = pbrt_film_sample_wavelengths(&scene->film, u_lam);
 
     Bounds2f sample_bounds = pbrt_film_sample_bounds(&scene->film);
-    /* Match the CPU reference Lerp contraction, also used by LL. */
     Vec2f u = mlt_sampler_get_2d(ms);
-    *out_p_raster = vec2(cf_fma(u.x, sample_bounds.pmax.x, (PBRT_F(1.0) - u.x) * sample_bounds.pmin.x),
-                         cf_fma(u.y, sample_bounds.pmax.y, (PBRT_F(1.0) - u.y) * sample_bounds.pmin.y));
+    *out_p_raster = pbrt_mlt_raster(sample_bounds, u);
 
     PbrtCameraSample cs = {
         .p_film        = *out_p_raster,

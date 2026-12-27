@@ -103,6 +103,9 @@ void pbrt_integrate_random_walk(PbrtScene *scene, const PbrtSceneOptions *opts, 
 /* P5-B: BDPT, LightPath, MLT (src/integrators/bdpt.c) */
 void pbrt_integrate_bdpt(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 void pbrt_integrate_lightpath(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
+PBRT_INLINE Vec2f pbrt_mlt_raster(Bounds2f sample_bounds, Vec2f u) {
+    return bounds2f_lerp(sample_bounds, u);
+}
 void pbrt_integrate_mlt(PbrtScene *scene, const PbrtSceneOptions *opts, PbrtRenderStats *out_stats);
 
 /* P5-C: SPPM (src/integrators/sppm.c) */

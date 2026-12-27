@@ -322,3 +322,40 @@ inputs). Keep this local to float visible sampling, not generic libm.
 the change. Non-PGO four-seed MAE fell from 1.05027e-5 to 5.95982e-9 and
 1.50432e-5 to 4.52726e-9. Both precision builds passed the two scenes,
 Zero-CRT, and unit tests (540 float, 498 double, plus 16 zstd per mode).
+
+### Cross-port rounding and repeat audit (#259, #198, #4)
+
+C and Zig both fused the last product in MLT raster interpolation and the
+infinite/distant light endpoint. Use the existing Bounds2 lerp and a rounded
+vector displacement respectively. Cancellation inputs distinguish the two
+orders in both precisions. The previous C light expectation assumed a fused
+endpoint; the test now checks equality to the two operations. Both ports
+failed the targeted tests before correction and passed the regular float and
+double checks afterwards. See also the measured-table tests in LL_MATH.md.
+
+Non-PGO CPU paths after #201, #202 and #259 (49 cases, decoded RGB MAE
+limit 1e-5, one worker, matching precision, independent repeat controls):
+
+| Ordinary surface budget | Precision | Each of C, Zig, LL, cpp, C#, v4o vs v4 |
+|---|---|---|
+| 32 spp, seed 0 | float / double | 49/49 each |
+| 128 spp, seeds 0–3 | double | 49/49 each |
+| 128 spp, seeds 0–3 | float | 48/49 each, `cc_flat` only (2.333e-5 to 2.357e-5) |
+
+All decoded channels were finite. All six ports repeated Mix and BDPT exactly;
+v4 repeated BDPT but not Mix. Recording `MixMaterial` on the same first hit
+across six processes per precision gave six distinct pairs of address-based
+keys, draws and images. Substituting fixed keys in that diagnostic binary only
+produced one image in six processes per precision. Do not replace the pinned
+v4 reference or use its Mix output as a cross-process identity oracle.
+
+On `cc_flat`, pair the primary ray and wavelength packet, not the record
+index: the tile order differs. For v4 vs v4o all eight traced images matched
+their respective ordinary outputs. Across 196,608 samples, 64 primary rays
+landed exactly on the receiver diagonal. Each had the same hit distance but a
+different selected triangle. For example at t = 5.30083227 the v4 UV was
+(0.46678853, 0) and dpdu (2, 2, 0); v4o had UV (0.46678853, 0.46678853)
+and dpdu (0, 2, 0). All 41 unequal final spectral contributions first differed
+at the UV/frame record on this edge. The two triangles are not shading
+equivalent. This identifies a traversal-sensitive tie, not a license to
+change the scene, introduce an epsilon or loosen the check.

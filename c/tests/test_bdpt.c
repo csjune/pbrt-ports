@@ -131,6 +131,13 @@ static const char CORNELL_BOX_PBRT[] =
     "AttributeEnd\n";
 
 static void test_cornell_bdpt_lightpath_mlt_parity(void) {
+    // Lerp, not a fused second product. Both terms round to +/-0.25.
+    Float e = sizeof(Float) == 4 ? 0x1p-14 : 0x1p-29;
+    Float u = PBRT_F(0.5) + e;
+    Bounds2f bounds = bounds2f_make(vec2(-u, -u), vec2(1 - u, 1 - u));
+    Vec2f raster = pbrt_mlt_raster(bounds, vec2(u, u));
+    EXPECT_TRUE(raster.x == 0 && raster.y == 0);
+
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
     PbrtParseError err = {};

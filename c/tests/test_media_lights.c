@@ -2312,16 +2312,17 @@ static void test_nanovdb_disk_equal_area_and_light_parity(void) {
         PbrtLight l16;
         EXPECT_TRUE(pbrt_light_init_image_infinite(&l16, xf_identity(), img16, false, nullptr, PBRT_F(1.0)));
         pbrt_light_preprocess(&l16, (Bounds3f){ vec3(-PBRT_F(1000.5), PBRT_F(0.0), PBRT_F(0.0)), vec3(PBRT_F(1000.5), PBRT_F(0.0), PBRT_F(0.0)) });
-        PbrtLightSampleCtx ctx_fma = pbrt_light_ctx_point(vec3(PBRT_F(3.0) / PBRT_F(16384.0), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.0));
-        PbrtLightLiSample ls16 = pbrt_light_sample_li(&l16, ctx_fma, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, false, nullptr, nullptr);
+        PbrtLightSampleCtx ctx_endpoint = pbrt_light_ctx_point(vec3(PBRT_F(3.0) / PBRT_F(16384.0), PBRT_F(0.0), PBRT_F(0.0)), PBRT_F(0.0));
+        PbrtLightLiSample ls16 = pbrt_light_sample_li(&l16, ctx_endpoint, vec2(PBRT_F(0.5), PBRT_F(0.5)), &swl, false, nullptr, nullptr);
         EXPECT_TRUE(ls16.valid);
 #ifndef PBRT_FLOAT_AS_DOUBLE
         EXPECT_EQ_I64(test_f32_bits(ls16.wi.z), 0x3e700000u);
-        EXPECT_EQ_I64(test_f32_bits(ls16.p_light.x), 0xc4f1a10du);
 #else
         EXPECT_NEAR_F32(ls16.wi.z, test_u32_f32(0x3e700000u), 1e-6);
-        EXPECT_NEAR_F32(ls16.p_light.x, test_u32_f32(0xc4f1a10du), 1e-2);
 #endif
+        // CPU rounds the displacement before adding the context point.
+        Float dx = ls16.wi.x * PBRT_F(2001.0);
+        EXPECT_TRUE(ls16.p_light.x == dx + PBRT_F(3.0) / PBRT_F(16384.0));
         pbrt_light_destroy(&l16);
     }
 

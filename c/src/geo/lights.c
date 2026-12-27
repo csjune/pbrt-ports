@@ -2113,10 +2113,10 @@ SampledSpectrum pbrt_light_l_area(const PbrtLight *l, Vec3f p, Vec3f n, Vec2f uv
     return spec_splat(l->scale) * pbrt_spec_param_sample_tabulated(&l->spec, swl);
 }
 
-/* Match CPU v4 infinite/distant light endpoint FMA(wi, 2 * sceneRadius, ref). */
+/* CPU v4 rounds wi * (2 * sceneRadius) before adding the reference. */
 PBRT_INLINE Vec3f infinite_light_point(Vec3f ref, Vec3f wi, Float scene_radius) {
     Float r2 = PBRT_F(2.0) * scene_radius;
-    return vec3(cf_fma(wi.x, r2, ref.x), cf_fma(wi.y, r2, ref.y), cf_fma(wi.z, r2, ref.z));
+    return v3_add(ref, v3_scale(wi, r2));
 }
 
 PbrtLightLiSample pbrt_light_sample_li(const PbrtLight *l, PbrtLightSampleCtx ctx, Vec2f u,

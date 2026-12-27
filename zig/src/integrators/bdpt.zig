@@ -1983,6 +1983,10 @@ inline fn mltScalarC(L: SampledSpectrum, swl: *const SampledWavelengths) Float {
     return if (math.cfIsfinite(y) and y > 0.0) y else 0.0;
 }
 
+fn mltRaster(sample_bounds: Bounds2, uv: Vec2) Vec2 {
+    return sample_bounds.lerp(uv);
+}
+
 fn mltEvalL(
     scene: *const sc.Scene,
     power_ls: *const lights.LightSampler,
@@ -2022,12 +2026,8 @@ fn mltEvalL(
     out_swl.* = scene.film.sampleWavelengths(u_lam);
 
     const sample_bounds = scene.film.sampleBounds();
-    // Match the CPU reference Lerp contraction, also used by LL.
     const uv = ms.get2D();
-    out_p_raster.* = Vec2.init(
-        math.cfFma(uv.x, sample_bounds.pmax.x, (1.0 - uv.x) * sample_bounds.pmin.x),
-        math.cfFma(uv.y, sample_bounds.pmax.y, (1.0 - uv.y) * sample_bounds.pmin.y),
-    );
+    out_p_raster.* = mltRaster(sample_bounds, uv);
 
     const t_samp = ms.get1D();
     const lens_samp = ms.get2D();
@@ -2632,6 +2632,14 @@ test "lightpath cornell box splats finite positive radiance with zero leaks" {
 
     const mean = try checkFilmFiniteAndMean(scene.film, stats.splat_scale);
     try std.testing.expect(mean > 0.05 and mean < 50.0);
+}
+
+test "MLT raster uses separately rounded Lerp products" {
+    const e: Float = if (Float == f32) 0x1p-14 else 0x1p-29;
+    const u = 0.5 + e;
+    const bounds = Bounds2{ .pmin = Vec2.init(-u, -u), .pmax = Vec2.init(1 - u, 1 - u) };
+    const raster = mltRaster(bounds, Vec2.init(u, u));
+    try std.testing.expect(raster.x == 0 and raster.y == 0);
 }
 
 test "mlt sampler accept/reject restoration and cornell box render" {

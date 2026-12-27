@@ -1,5 +1,7 @@
 # CPU correctness follow-up: shared paths and port-specific defects
 
+See the [19-scene CPU accuracy report](CPU_ACCURACY_199.md) for the later non-PGO snapshot, full per-port tables and controlled high-error comparisons.
+
 This follows the [seven-renderer preflight](CPU_PREFLIGHT.md). It is **not** a timing run. The baseline is `28fdbfc`; the CPU reference is now `00e1cdb` (tests only since `25a92cf`). Native profile training and official measurements remain separate. Use the [reference policy](V4_REFERENCE.md) and the [parity test index](V4_PARITY_TESTS.md).
 
 ## Isolated real-scene comparisons

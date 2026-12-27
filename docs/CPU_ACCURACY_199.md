@@ -1,0 +1,282 @@
+# CPU accuracy on 19 scenes before PGO (#199)
+
+The largest **shared** pixel errors are in `hair`, while the largest **port-specific** outlier against the other ports on `sssdragon` is Zig. The largest absolute scene mean shift is LL on `villa`. These are different problems: a small signed mean can hide large differences of opposite sign. See [controlled comparisons](#controlled-comparisons) below.
+
+## Scope and checks
+
+- FP32 CPU only, Linux x86-64, six physical P-cores, compact meshes in the ports. Native builds without PGO training; C# Release runtime. No Wavefront or performance data. This is a fresh set, not a comparison with the historical one-sample [preflight](CPU_PREFLIGHT.md).
+- 19 default scene windows and the SPP below, 7 implementations, seed 0: **133 images, 114 comparisons**. All 182 saved EXRs including repeats and controls passed channel, finite RGB, window, SPP, seed and file checks. Sixteen interrupted attempts were discarded and successfully retried. External load was permitted for accuracy; thermal and memory stops remained active. Cooling was increased on resumption. No times are used.
+- **21/21** separate repeats of `pavilion-day`, `pavilion-night` and `head` matched decoded RGB bit for bit within each implementation. This does not assert determinism for other scenes. Seeds 1 and 2 on `ganesha` and `explosion` produced **28/28** distinct outputs; they are not additional weights for these scenes.
+- Each comparison uses the same seed and scene in v4. MAE is absolute error per linear RGB component. FLIP is the CPU `imgtool` perceptual metric. Δ% is 100 × (port mean RGB / reference mean RGB − 1), not luminance. MAE is scale-dependent. Reported means weight each scene equally, **not** each pixel. No pass threshold from the small synthetic path tests is applied to noisy real scenes.
+
+## Per-port summary
+
+| Port | Mean MAE | Median MAE | Mean FLIP | Median FLIP | Mean abs Δ% | Median abs Δ% | Worst abs Δ% (scene) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| v4o | 0.027738 | 0.005877 | 0.052424 | 0.023858 | 0.046871 | 0.006289 | 0.34025 (pavilion-night) |
+| C++ | 0.029662 | 0.008497 | 0.057086 | 0.031367 | 0.040196 | 0.006563 | 0.34283 (pavilion-night) |
+| C# | 0.032389 | 0.014546 | 0.060937 | 0.049741 | 0.047924 | 0.007965 | 0.35844 (pavilion-night) |
+| C | 0.036257 | 0.012190 | 0.068940 | 0.044121 | 0.031645 | 0.009641 | 0.19137 (pavilion-night) |
+| Zig | 0.043374 | 0.020735 | 0.079350 | 0.055423 | 0.037670 | 0.009655 | 0.20712 (pavilion-night) |
+| LL | 0.034712 | 0.009737 | 0.064963 | 0.041137 | 0.076210 | 0.009649 | 0.55083 (villa) |
+
+v4o has the lowest mean and median MAE and FLIP; C has the lowest mean absolute scene shift. LL has the largest mean absolute shift, but its median is below 0.01%. These are descriptive statistics, not estimates of an underlying bias.
+
+## Scene summary
+
+Mean across the six ports, ordered by mean FLIP. The last column retains the sign of the largest absolute mean RGB difference. The next three tables give all individual values.
+
+| Scene | Mean MAE | Mean FLIP | Largest shift |
+|---|---:|---:|---:|
+| hair | 0.24956 | 0.22081 | -0.17895% (C#) |
+| kroken | 0.087224 | 0.19717 | +0.12174% (LL) |
+| bunny-fur | 0.075206 | 0.12789 | -0.16256% (v4o) |
+| bistro | 0.043863 | 0.11392 | -0.049611% (C#) |
+| villa | 0.039835 | 0.11043 | +0.55083% (LL) |
+| zero-day | 0.033053 | 0.089216 | +0.15295% (Zig) |
+| disney-cloud | 0.028525 | 0.062404 | +0.12274% (v4o) |
+| bunny-cloud | 0.018028 | 0.05507 | -0.010995% (v4o) |
+| sssdragon | 0.02166 | 0.053063 | +0.0091397% (Zig) |
+| transparent-machines | 0.014757 | 0.037778 | +0.003537% (C#) |
+| explosion | 0.0098046 | 0.03439 | -0.017527% (C++) |
+| landscape | 0.0045438 | 0.031396 | -0.035081% (Zig) |
+| pavilion-night | 0.0059318 | 0.024421 | +0.35844% (C#) |
+| pavilion-day | 0.0076799 | 0.021512 | -0.011341% (Zig) |
+| sanmiguel | 0.0030696 | 0.019897 | +0.0063481% (Zig) |
+| bmw-m6 | 0.003489 | 0.013336 | -0.038926% (v4o) |
+| sportscar | 0.00017583 | 0.0017716 | +0.028772% (LL) |
+| head | 1.5352e-05 | 0.00050501 | -0.00022772% (LL) |
+| ganesha | 2.0504e-06 | 6.5332e-05 | -7.3216e-05% (LL) |
+
+## Linear RGB MAE
+
+| Scene | SPP | v4o | C++ | C# | C | Zig | LL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pavilion-day | 32 | 0.0068187 | 0.00682137 | 0.00615986 | 0.00888564 | 0.00917069 | 0.00822308 |
+| pavilion-night | 16 | 0.00587661 | 0.00587803 | 0.00523513 | 0.00652064 | 0.00663445 | 0.00544583 |
+| bistro | 8 | 0.0433019 | 0.0433027 | 0.0497944 | 0.0551734 | 0.0551734 | 0.0164312 |
+| bmw-m6 | 64 | 0.00398094 | 0.00398094 | 0.00402573 | 0.00402574 | 0.00402574 | 0.00089485 |
+| bunny-cloud | 16 | 0.018108 | 0.018108 | 0.020747 | 0.020735 | 0.020735 | 0.00973732 |
+| bunny-fur | 8 | 0.0745095 | 0.0746731 | 0.074547 | 0.0763344 | 0.0763344 | 0.0748379 |
+| disney-cloud | 8 | 0.02645 | 0.02645 | 0.0296347 | 0.0295843 | 0.0295843 | 0.0294454 |
+| explosion | 32 | 0.0048417 | 0.0119271 | 0.0055961 | 0.0121896 | 0.0121896 | 0.0120837 |
+| ganesha | 64 | 1.83085e-06 | 1.86135e-06 | 1.84863e-06 | 2.83941e-06 | 2.84467e-06 | 1.07744e-06 |
+| hair | 2 | 0.249908 | 0.249002 | 0.248795 | 0.250164 | 0.250133 | 0.249329 |
+| head | 128 | 8.59874e-06 | 8.6008e-06 | 8.61236e-06 | 1.65616e-05 | 1.72934e-05 | 3.24457e-05 |
+| kroken | 4 | 0.0660519 | 0.0672822 | 0.0665022 | 0.0960755 | 0.114376 | 0.113054 |
+| landscape | 2 | 0.00191614 | 0.00191615 | 0.00266905 | 0.00710558 | 0.00710778 | 0.00654819 |
+| sanmiguel | 16 | 0.00117962 | 0.00320027 | 0.00105006 | 0.00345923 | 0.002801 | 0.00672739 |
+| sportscar | 32 | 0.000170126 | 0.000172486 | 0.000182148 | 0.000120932 | 0.000120932 | 0.000288341 |
+| sssdragon | 16 | 0.00849718 | 0.00849718 | 0.0145658 | 0.00919174 | 0.0872601 | 0.00194926 |
+| transparent-machines | 16 | 0.000219325 | 0.000219338 | 0.0217192 | 0.0221277 | 0.0221277 | 0.0221298 |
+| villa | 32 | 0.0108541 | 0.0108541 | 0.0496033 | 0.0512311 | 0.0525806 | 0.0638886 |
+| zero-day | 16 | 0.00432927 | 0.0312837 | 0.0145462 | 0.0359488 | 0.0737264 | 0.038484 |
+
+## FLIP
+
+| Scene | SPP | v4o | C++ | C# | C | Zig | LL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pavilion-day | 32 | 0.020089 | 0.0200854 | 0.0187057 | 0.0235993 | 0.024133 | 0.0224571 |
+| pavilion-night | 16 | 0.0238585 | 0.0238613 | 0.0219465 | 0.0264708 | 0.0266092 | 0.0237772 |
+| bistro | 8 | 0.115896 | 0.115896 | 0.125565 | 0.131783 | 0.131783 | 0.0625767 |
+| bmw-m6 | 64 | 0.0150252 | 0.0150252 | 0.0151899 | 0.01519 | 0.01519 | 0.00439826 |
+| bunny-cloud | 16 | 0.0572896 | 0.0572896 | 0.0624228 | 0.0623996 | 0.0623996 | 0.0286214 |
+| bunny-fur | 8 | 0.127118 | 0.127402 | 0.127729 | 0.128672 | 0.128672 | 0.12775 |
+| disney-cloud | 8 | 0.0594737 | 0.0594739 | 0.0637653 | 0.0639826 | 0.0639826 | 0.0637446 |
+| explosion | 32 | 0.0196807 | 0.0408967 | 0.0216756 | 0.0414757 | 0.0414757 | 0.0411367 |
+| ganesha | 64 | 6.88487e-05 | 6.91379e-05 | 6.91311e-05 | 8.21742e-05 | 8.22328e-05 | 2.04684e-05 |
+| hair | 2 | 0.220951 | 0.220845 | 0.220872 | 0.220803 | 0.22072 | 0.220691 |
+| head | 128 | 0.000354707 | 0.000354923 | 0.000357098 | 0.000551324 | 0.000570107 | 0.000841879 |
+| kroken | 4 | 0.174092 | 0.175677 | 0.174239 | 0.2093 | 0.228625 | 0.221095 |
+| landscape | 2 | 0.0177906 | 0.0177908 | 0.022334 | 0.0441212 | 0.044203 | 0.0421379 |
+| sanmiguel | 16 | 0.0101035 | 0.0221357 | 0.00901208 | 0.0233829 | 0.0192626 | 0.0354881 |
+| sportscar | 32 | 0.00164625 | 0.00166736 | 0.00172488 | 0.00149965 | 0.00149965 | 0.00259188 |
+| sssdragon | 16 | 0.0313665 | 0.0313665 | 0.0531149 | 0.0360334 | 0.150364 | 0.0161351 |
+| transparent-machines | 16 | 0.00269782 | 0.00269925 | 0.0549508 | 0.0554234 | 0.0554234 | 0.0554721 |
+| villa | 32 | 0.0730972 | 0.0730972 | 0.114391 | 0.120118 | 0.124734 | 0.157157 |
+| zero-day | 16 | 0.0254619 | 0.0789963 | 0.0497414 | 0.104972 | 0.167926 | 0.1082 |
+
+## Signed mean RGB difference (%)
+
+| Scene | SPP | v4o | C++ | C# | C | Zig | LL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| pavilion-day | 32 | -0.00552537 | -0.00588939 | -0.00656785 | -0.0039013 | -0.0113406 | -0.0066815 |
+| pavilion-night | 16 | +0.340246 | +0.34283 | +0.358442 | +0.191374 | +0.207123 | +0.323923 |
+| bistro | 8 | -0.0357296 | -0.0357384 | -0.0496107 | +0.00615681 | +0.00614895 | +0.00964918 |
+| bmw-m6 | 64 | -0.0389264 | -0.0389263 | -0.00957788 | -0.00965527 | -0.00965527 | -0.00995542 |
+| bunny-cloud | 16 | -0.0109954 | -0.0109952 | -0.00796482 | -0.00964071 | -0.00964071 | -0.00612926 |
+| bunny-fur | 8 | -0.162561 | -0.0789462 | -0.096569 | -0.0662874 | -0.0662874 | -0.0734335 |
+| disney-cloud | 8 | +0.122743 | +0.122743 | +0.0614711 | +0.0143453 | +0.0143453 | +0.0942453 |
+| explosion | 32 | -0.0130444 | -0.0175269 | +0.00569165 | -0.00778593 | -0.00778593 | -0.00116954 |
+| ganesha | 64 | -6.17552e-07 | -3.87196e-07 | -7.13528e-08 | -7.17943e-05 | -7.16539e-05 | -7.32158e-05 |
+| hair | 2 | +0.125476 | -0.0596744 | -0.178946 | +0.108502 | -0.133744 | +0.10889 |
+| head | 128 | +0.000109658 | +0.000109889 | +0.000107812 | +0.000165203 | +5.62161e-05 | -0.000227721 |
+| kroken | 4 | +0.00628865 | +0.00656345 | +0.0283128 | +0.0639298 | +0.0303027 | +0.121744 |
+| landscape | 2 | -0.00179719 | -0.00179724 | +0.000114802 | -0.0343367 | -0.035081 | +0.00647274 |
+| sanmiguel | 16 | -0.00165532 | +0.00384875 | -0.000728957 | +0.00021233 | +0.00634806 | -0.00345169 |
+| sportscar | 32 | +0.000157607 | +0.000266819 | +0.000249309 | -2.06101e-05 | -2.06101e-05 | +0.0287716 |
+| sssdragon | 16 | -0.00251432 | -0.0025143 | -0.00633277 | -0.00287301 | +0.00913967 | -0.00127917 |
+| transparent-machines | 16 | -0.000357375 | -0.000357657 | +0.003537 | +0.00314229 | +0.00314229 | -0.00326727 |
+| villa | 32 | +0.00481815 | +0.00481781 | -0.0533448 | -0.0187656 | -0.0125431 | +0.55083 |
+| zero-day | 16 | -0.017597 | +0.0301754 | +0.0429926 | -0.0600953 | +0.152953 | -0.0977939 |
+
+## Additional seeds
+
+Range of same-seed port–v4 MAE over seeds 0, 1 and 2. For scale only, comparing v4 with **itself at different seeds** (0 vs 1, 0 vs 2) gives 0.04290 and 0.04692 for `ganesha`, 0.27547 and 0.27552 for `explosion`. Those are not tolerances or error bars. A small same-seed distance does not show convergence.
+
+| Port | ganesha MAE | explosion MAE |
+|---|---:|---:|
+| v4o | 1.8309e-06 – 1.8317e-06 | 0.0048417 – 0.0048775 |
+| C++ | 1.8485e-06 – 1.8613e-06 | 0.011895 – 0.011946 |
+| C# | 1.8464e-06 – 1.8498e-06 | 0.0055961 – 0.0056504 |
+| C | 2.7747e-06 – 2.8394e-06 | 0.01219 – 0.012296 |
+| Zig | 2.776e-06 – 2.8447e-06 | 0.01219 – 0.012296 |
+| LL | 1.0263e-06 – 1.0774e-06 | 0.012076 – 0.012124 |
+
+## Controlled comparisons
+
+These **diagnostic** FP32 runs are outside the 182-image set. Rectangles use source-image `(x,y,width,height)`, without resizing. Compare each port against v4 with the same input, camera, seed 0 and SPP unless specified. Scene edits affect **both** sides; executable substitutions affect only the indicated port. Removing a material or truncating a path changes the transport problem, so these are localization tests, not candidate optimizations. We selected high-error regions; their MAEs are not estimates of the full image. “Top 1%” ranks pixels by the mean of the three absolute channel errors, not intensity.
+
+### Curves: hair and bunny-fur
+
+`hair` alone contributes 30.4–47.4% of the sum of 19 MAEs depending on port. The 1% most discrepant pixels account for 46.9–47.2% of its absolute error. All six ports have similar full-image errors (0.2488–0.2502), but the implementation experiment below is **v4o only**. Do not assume the same cause in every CPU kernel.
+
+| v4o vs v4: regional MAE | hair (192,320,64,64), 2 spp | bunny-fur (768,128,64,64), 8 spp |
+|---|---:|---:|
+| Pinned baseline | 1.233404 | 0.378160 |
+| Generic curve path instead of MBVH8 direct/hot curve path | 1.314805 | 0.374241 |
+| Generic + original ray-space projection | 0.681411 | 0.348477 |
+| Generic + original intersection and recursion | 0.146370 | 0.235429 |
+| Remove curve geometry | 0 | 0 |
+| Substitute diffuse for hair material | 0.246715 | 0.002211 |
+| Limit depth to 1 | 0.037944 | 0.002380 |
+| Limit depth to 3 | 0.653360 | 0.048633 |
+| Unmodified scene at 32 spp | 0.600486 | 0.215705 |
+| v4 seed 0 vs v4 seed 1 at original SPP | 1.717026 | 0.424706 |
+
+Merely bypassing the specialized path is not a fix. With the same generic traversal, substituting v4's `LookAt` projection for direct dot products in `Curve::IntersectRay` lowers the `hair` error substantially; substituting the original recursive code too lowers it further. See `v4o/src/pbrt/cpu/aggregates.cpp` (direct and generic hot curves) and `v4o/src/pbrt/shapes.cpp`. Editing `shapes.cpp` *without* bypassing the specialized path did not reproduce this improvement. The remaining differences, particularly on `bunny-fur`, are not explained by projection alone. Both long scattering paths and low sample counts amplify divergence. This does not prove unbiasedness or identify a single erroneous hit.
+
+### Camera rounding and stochastic coatings
+
+At `sssdragon` (16,269), instrumented C and Zig matched their own uninstrumented RGB. The first logged world direction differed by one ULP on each axis, the normal and three BSDF samples matched, and the local `wo` differed by 2/1/1 ULP. This matters: v4 `LayeredBxDF` seeds its internal walks from floating-point directions (`v4/src/pbrt/bxdfs.h`, `f`, `Sample_f`, `PDF`). The same primary sampler seed does not couple these walks once those bits differ.
+
+In `zig/src/core/transform.zig`, `Transform.perspective` uses `cfTan`; the FP32 path in `zig/src/sys/math.zig` divides separately rounded FP32 sine and cosine. v4 `Perspective` calls `std::tan` on the half angle. A **diagnostic** Zig executable changed just that camera tangent to an FP64 evaluation rounded to FP32 **before** the reciprocal. This is a sensitivity test, not a claim that promoting arithmetic is a universal implementation of `tanf`.
+
+| Zig vs v4: regional MAE | Baseline | Camera change only | Coated diffuse → diffuse only |
+|---|---:|---:|---:|
+| sssdragon (0,256,96,96) | 0.149479 | 0.012583 | 0.00001176 |
+| sssdragon (576,320,96,96) | 0.090045 | 0.010224 | — |
+| zero-day (1024,320,128,128) | 0.135223 | 0.071335 | 0.000378 |
+| kroken (512,704,96,96) | 0.308744 | 0.235427 | 0.141710 |
+
+Removing the dragon left the first region at **0.148663**. The discrepancy there is not primarily subsurface transport. The camera change brings both regions to C's MAE. The full-image Zig baseline has 74.5% of pixels over 0.01 RGB MAE; its top 1% contribute only 5.4%. On `zero-day`, setting the lens radius to zero left the error at 0.136925; the aperture is not the main explanation for this crop.
+
+**Full 1366×1024 confirmation** (16 spp): the isolated camera change reduced Zig MAE from **0.08726013 to 0.009191737** (−89.47%), FLIP from **0.150364 to 0.036033** (−76.04%), and Δ from +0.009140% to −0.002873%. Decoded RGB matched the pinned C image bit for bit, **not** the v4 reference.
+At five actual FOVs, a standalone call into the pinned Zig math code gave these FP32 camera scale bits (`1 / tan(fovRadians / 2)`). The alternate matched the local platform `tanf` reciprocal in all five tests. At 28.841503° the tangent itself changed from `3e83a82c` to `3e83a82d`; the reciprocal differed by two ULP. At 45° the tangent difference vanished on reciprocation.
+
+| Scene | FOV (°) | Zig scale | Diagnostic / platform scale |
+|---|---:|---|---|
+| sssdragon | 28.841503 | `4078e3aa` | `4078e3a8` |
+| kroken | 17 | `40d61df5` | `40d61df4` |
+| zero-day | 22.275333 | `40a28a29` | `40a28a28` |
+| bistro | 45 | `401a8279` | `401a8279` |
+| villa | 48 | `400fbf11` | `400fbf11` |
+
+### kroken: visibility versus shading
+
+The largest full-image FLIP is Zig `kroken` (0.228625, 4 spp). Full-frame G-buffer checks show **99.82%** exact stored position matches for Zig, yet RGB MAE on those pixels is still **0.1143** (all pixels 0.1144). Even where all stored position, geometric and shading normal components agree within 0.001, MAE is **0.1111** on 78.4% of pixels. This points away from gross first-surface displacement as the main explanation; stored, filtered channels cannot exclude per-sample hit or shading differences. A cropped reference rerender differed from the corresponding full frame in 12 of 27,648 RGB components; the matched crop reference, not the full frame, was used in the experiment.
+
+In the same `kroken` crop, simultaneously replacing coated diffuse and changing the tangent reduced Zig MAE to 0.135021, not zero. Depth 1 alone gave 0.051672 (0.017189 with the tangent substitution), with a much darker reference. Neither test identifies all residuals.
+
+### bistro: coated paths vs aperture
+
+In (1408,640,64,64) at 8 spp the v4o / LL MAEs were 0.233016 / 0.060091. With a pinhole camera they were 0.235428 / 0.049705; replacing coated diffuse with diffuse gave 0.004646 / 0.001029 instead. The reference mean changed from 0.75717 to 1.17077 with the material replacement. This isolates the dominant path family in the crop, not a proven bug in the coating math.
+
+### villa: largest signed mean change
+
+LL is **+0.550830%** over the full scene. It is not a uniform exposure shift: 29.16% of pixels differ, and positive and negative errors offset each other. The largest average absolute error in a complete 64×64 tile starts at (512,704), the largest absolute signed mean at (1728,768). A different region on the left at (64,320,128,128) shows a large positive shift. There the original means are 0.174277 (v4) and 0.212403 (LL).
+
+| 32 spp, same left region | LL vs v4 MAE |
+|---|---:|
+| Original | 0.177966 |
+| Compact meshes disabled | 0.177966 |
+| Path instead of volpath | 0.183704 |
+| Uniform environment in place of sky texture | 0.229860 |
+| Limit depth to 1 | 0.005190 |
+| Coated diffuse replaced with diffuse | 0.004147 |
+
+**Root cause of the positive shift:** `villa/materials.pbrt:535` sets `FrontCol` roughness to **2**. The v4 Trowbridge–Reitz constructor (`v4/src/pbrt/util/scattering.h:114–123,197`) maps this to α = √2, applying a lower bound when not smooth. LL `make_tr_aniso` (`ll/lib/core/bxdf.ll:1239–1245`) also caps both axes at **1**, twice. Changing only the material from 2 to 1 changed the reference mean in this region from 0.174277 to 0.211826 but left LL unchanged. Defaulting unspecified roughness to zero made no difference.
+
+As a separate test, **keep the original scene** and disable only those upper limits in an isolated LL executable. At seed 0 the other five ports were within −0.161% to +0.583% of the reference in this region, while LL was +21.88%.
+
+| Seed | Reference mean | LL mean | LL without cap | Original MAE | Without cap MAE |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0.174277 | 0.212403 | 0.174595 | 0.177966 | 0.004464 |
+| 1 | 0.177212 | 0.214523 | 0.176672 | 0.179068 | 0.004143 |
+| 2 | 0.178264 | 0.213383 | 0.178295 | 0.185464 | 0.004655 |
+
+**Full 1800×870 confirmation** (32 spp, seed 0): LL Δ fell from **+0.550830% to +0.017369%**. MAE fell from 0.063889 to 0.051783 and FLIP from 0.157157 to 0.117881. This accounts for most of the mean shift, not all pixel disagreement. Neither diagnostic binary contributes to the baseline tables.
+
+### transparent-machines: deep glass paths
+
+v4o and C++ have full-frame MAE near 0.00022, whereas C#, C, Zig and LL are around 0.022. At (768,704,128,128) the LL MAE is **0.128809**. Replacing BK7 with scalar eta 1.5 reduces it to **0.066672**; disabling wavelength jitter alone leaves **0.107830**. Reducing the scene's depth from 256 to 3 gives **8.8e-8**, but also darkens the reference mean from 0.298899 to 0.002554. Long paths and dispersion are implicated; this is not a valid fix or proof of a specific refraction bug.
+
+### Interpretation and next checks
+
+- For `pavilion-night`, the mean shifts are all positive (0.191–0.358%) at this seed, even though all same-seed repeats matched. The most discrepant 1% contribute 63.9–71.1% of absolute error. Repeating a seed tests determinism, not bias. Additional independent seeds are needed before inferring bias.
+- Implementation and regression work is separate from this verification: [LL roughness](https://github.com/csjune/pbrt-ports/issues/263), [Zig perspective](https://github.com/csjune/pbrt-ports/issues/264), [curve hits](https://github.com/csjune/pbrt-ports/issues/265) and [coating / glass path replay](https://github.com/csjune/pbrt-ports/issues/266). No production renderers, baseline images or original scenes were replaced.
+
+## Reproduction identifiers
+
+- `head`: `4bf460d3dfff5392d51d9474726a5891f20c7c2b`
+- `source_tree`: `e3a2f9d1aa5340b1390598bbd288cdc683f1e4b5`
+- `v4`: `00e1cdb07e3d6fbb43ff39619a3c78c5c068b6fb`
+- `scenes_revision`: `30cf4a0346ae5a80a2d7a530a3ef7d0fa4f70572`
+- `assets`: `6360dadbfdc213f24d1f77167b4b9eabd2225fb6c9f824396910c0121fd0904e`
+
+SHA-256 of the files used for this snapshot. The asset manifest includes local file metadata. The per-file manifest, RGB and EXR hashes, checks, rejected attempts and raw probes are retained privately.
+
+| Input | SHA-256 |
+|---|---:|
+| c0 | `318237a39a16a7d070cd4d80eb7dd7ce56b3148c0b7260c0d7bf3f5ae02f4feb` |
+| cpp0 | `a7edf480cfc7cf655849e22fcaf8b5176f1189d4744c007cb71e55c818e27f4d` |
+| zig0 | `ce90a536a055b2d96cd2434923f9d1575d9b6e50fdc574c303c0da958e13df59` |
+| ll0 | `c04d0c1103439dbd26a740e5a2abfe4d7d8559b66e37760cf3f03f4f3ea89edc` |
+| v4o0 | `db849c48eadd2409dbfaaae7c0cbf6bbcc2669dacc575d2672d5e8d4e0971b79` |
+| pbrt | `7cee63616002038941aac2ddb831958f0fc3ef03d27870a4b8feec6d9068c9e8` |
+| Pbrt.Cmd.dll | `ce288fcbbcfbde20eaa47e06702e827d44c32f7dcad66ada0aad48bf5b92f328` |
+| imgtool | `7e8520771b4337bc8aece2c707b4d928e4cfff5bc3eb6707e1c61a9167c68059` |
+| px | `8d38c135e9f398da9e288871d69937181e05bbc43ab817fea45a8023798c888d` |
+| Pbrt.dll | `0b189964b572d3c61572ee1eb624e500e1fe373557f771232356746eb8e8bb9a` |
+| verify19.py | `c50caf14073b9855bdef3485ea4dca6f5cee8bc93aa64393511ffbe7ddb54c6d` |
+| bench.py | `b12a1aa392050cb746859fb687231e8b291c9a6d39d54df69102ba8e7e33d645` |
+| bench_guard.py | `23f551c215fd61f6c468c7ae0f1039ae31361a2e12694d591b98fd1d62dfcfe2` |
+| bench_cooling.py | `33424045ca4633bbc88f46741a6e4d37290885966f12b6daad62092eb60451d5` |
+| build-v4o.log | `fc4df8cbc196506aa6d7f5772914fc5fbdaf2a937ab0ba1294fced3c38e12f27` |
+| build-c.log | `641105bd5f51127e11a721ce25629eb52a4aa2aa3bc9e984877e1ef0f7934e78` |
+| build-cpp.log | `668c68076ba64c9c6168a089f55c00f2bd6ab30f9c672a0352c82278d3714d99` |
+| build-zig.log | `704d8179224cb28d616d8e4dc65e73326ef1b0299ee5d3d8aa69681cb349fd05` |
+| build-ll.log | `2ca48d42e3a8d3f74660f9f2af3725df0559f39f0a120ccb783ee0f5f8c013ba` |
+| build-cs.log | `209f703ec1f2c678aa09c3d756917f31d934387755feb866107c966a4b1c55d7` |
+
+| Scene file | SHA-256 |
+|---|---:|
+| barcelona-pavilion/pavilion-day.pbrt | `94f863e7885c12a0a65bfc5af9b9a726a99000f882de2e0565fd1f191e7193c1` |
+| barcelona-pavilion/pavilion-night.pbrt | `ef24f82116858679ca1cd1ca5729121762469b82b023bf3dbdb6cfd215901373` |
+| bistro/bistro_vespa.pbrt | `964910888413901bdc6d83ae41be2a374cdf544a1e5532e068ec010f3a439bf5` |
+| bmw-m6/bmw-m6.pbrt | `aa3a76499c528e6e83a5597dffa7d41a5659183c344e9df73548d141809654d1` |
+| bunny-cloud/bunny-cloud.pbrt | `756dfd03579ecdd7efb23312346128d3d26072b4915af91445330c1e81a564a2` |
+| bunny-fur/bunny-fur.pbrt | `c8de073aee0632f24b81c50426c24344d5a46b0f40819cc56662d30b30d68db7` |
+| disney-cloud/disney-cloud.pbrt | `869dc220452271fef60893d437112d1ca9eede54ceba70d7483a1115ab6be7af` |
+| explosion/explosion.pbrt | `67a653dccee0ee2b755058fd4d6735c7f2ee6e3e1d0e2e27bc282ba7cb4698c7` |
+| ganesha/ganesha.pbrt | `daaf17819122906025e6cc82ffd87c7d72330dfea5648f967b1c4f508f484e26` |
+| hair/hair-blonde-50-bounces.pbrt | `699c2e0351a3bf261bbeb1cadbb65e9c8e97b8fc87a32edf55c2408cf41c403e` |
+| head/head.pbrt | `3f078e775310415fb8c7495dd39601f7f39e7cb9eac94ad63155e641b391d954` |
+| kroken/camera-1.pbrt | `12e133570c49129e9f437677264d328931033c8e0370e7e4006d008cfd928bf0` |
+| landscape/view-0.pbrt | `beb6395ba68054022a86df38852714468c0f2021fd821c163951e4a6c86d4883` |
+| sanmiguel/sanmiguel-courtyard-second.pbrt | `7b600632b9140833ed9d0300aec18980c1ebb03972499dd63a7ca411b0ba65a3` |
+| sportscar/sportscar-sky.pbrt | `fc09ff77dab0eabff702d825af47baffd4c634bf640c8082da919bbe143c33e5` |
+| sssdragon/dragon_10.pbrt | `7c8270f25e0cce43c3b1db3f92b193735ba8e8002ece03ec843c2b88a4ac61fa` |
+| transparent-machines/frame675.pbrt | `3008a4a606c37058936c5c44b8e2757ce9488c1bf371ded4018d3fde733e9525` |
+| villa/villa-daylight.pbrt | `7945ab3af309cabf69e1dce4250453dcf2b7755c10a7712bab9c4d227ee58f5e` |
+| zero-day/frame25.pbrt | `c56fc342bd9fa911ed1eac3c4d1d453587e773805d18ecb43137c056edef324f` |

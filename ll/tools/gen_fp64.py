@@ -3374,8 +3374,39 @@ def patch_float_bits_ll(text: str) -> str:
     return s
 
 
+def measured_float_boundaries(s: str) -> str:
+    # PiecewiseLinear2D stores binary32 tables and returns float from both
+    # fetch lambdas and Evaluate. Keep the wider LL containers, but round
+    # *before* any subsequent use. Prefix sums and lookup FMAs use double.
+    boundaries = {
+        "pl2d_init_raw": "px py unit stored",
+        "pl2d_init_cdf": "px py cf mf inv_t cc_sc dst_sc mc_sc",
+        "pl2d_sample2_pw": "ri_mv ra_mv m_rv cvi0 cvi1 cmvi cva0 cva1 cmva fc0 fc1 fc",
+        "pl2d_eval0": "value",
+        "pl2d_eval2_pw": "res",
+        "pl2d_eval3_spec4_pw": "scaled",
+    }
+    for fn, names in boundaries.items():
+        start = s.index(f"@{fn}(")
+        end = s.index("\n}", start)
+        body = s[start:end]
+        for name in names.split():
+            line = f"  %{name} = "
+            if body.count(line) != 1:
+                raise RuntimeError(f"expected one measured precision boundary: {fn}/{name}")
+            split = body.index("\n", body.index(line))
+            rest = re.sub(rf"%{name}(?![\w.])", f"%{name}.rounded", body[split:])
+            body = (body[:split] + f"\n  %{name}.f = fptrunc double %{name} to float"
+                    f"\n  %{name}.rounded = fpext float %{name}.f to double" + rest)
+        if fn == "pl2d_sample2_pw":
+            # CPU uses 1e-4f, not a double literal, for both linear limits.
+            body = body.replace("f0x3F1A36E2EB1C432D", "f0x3F1A36E2E0000000")
+        s = s[:start] + body + s[end:]
+    return s
+
+
 def patch_bssrdf_ll(text: str) -> str:
-    s = generic_transform(text)
+    s = measured_float_boundaries(generic_transform(text))
     # PiecewiseLinear2D stores both weights in float. Sample computes the
     # width in Float, while Evaluate/Invert subtract two float knots.
     lo = s.index("define dso_local %struct.ParamWeight @pbrt_measured_param_weights(")
@@ -3468,7 +3499,7 @@ def patch_bssrdf_ll(text: str) -> str:
     if n[0] != 10:
         raise RuntimeError(f"gen_fp64: expected 10 binary float32 loads in bssrdf.ll, got {n[0]}")
     # RGL tensor_file dtype 10 stores IEEE-754 32-bit floats on disk; promote via f32->f64 loop
-    # instead of raw byte memcpy in @pl2d_init_raw (copy_dim0) and @rgl_parse_tensor (phi/theta/wl).
+    # instead of raw byte memcpy in @rgl_parse_tensor (phi/theta/wl).
     rgl_copy_helper = """
 define internal void @rgl_copy_f32_to_f64(ptr %dst, ptr %src_bytes, i64 %count) nounwind {
 entry:
@@ -3494,14 +3525,6 @@ done:
         "define internal i32 @pl2d_init_raw(",
         rgl_copy_helper + "\ndefine internal i32 @pl2d_init_raw(",
         "bssrdf.ll insert rgl_copy_f32_to_f64",
-    )
-    s = must_replace(
-        s,
-        """copy_dim0:
-  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src_bytes, i64 %bytes, i1 false)""",
-        """copy_dim0:
-  call void @rgl_copy_f32_to_f64(ptr %dst, ptr %src_bytes, i64 %tot_f)""",
-        "bssrdf.ll pl2d_init_raw copy_dim0 f32->f64",
     )
     s = must_replace(
         s,

@@ -1629,71 +1629,6 @@ inline fn measU2Phi(u: Float) Float {
     return (2.0 * u - 1.0) * types.pi;
 }
 
-inline fn measCorners4(arr: []const Float, idx: usize, width: usize) Float4 {
-    return .{ arr[idx], arr[idx + 1], arr[idx + width], arr[idx + width + 1] };
-}
-
-inline fn measBlend4(a: Float4, b: Float4, w0: Float, w1: Float) Float4 {
-    return @mulAdd(Float4, a, @splat(w0), b * @as(Float4, @splat(w1)));
-}
-
-inline fn measAngleCorners(arr: []const Float, idx: usize, width: usize, dp: usize, dt: usize, w: [4]Float) Float4 {
-    var a = measCorners4(arr, idx, width);
-    var b = measCorners4(arr, idx + dt, width);
-    if (dp != 0) {
-        a = measBlend4(a, measCorners4(arr, idx + dp, width), w[0], w[1]);
-        b = measBlend4(b, measCorners4(arr, idx + dt + dp, width), w[0], w[1]);
-    }
-    return measBlend4(a, b, w[2], w[3]);
-}
-
-/// 4-wavelength fused spectral interpolation over RGL spectra PiecewiseLinear2D (dim = 3).
-fn measEvalSpectra(pl: *const PiecewiseLinear2D, pos: Vec2, ang: *const sampling.PL2DAngles, lambda: Float4) Float4 {
-    const px = types.fclamp(pos.x * pl.inv_patch_size.x, 0.0, pl.inv_patch_size.x);
-    const py = types.fclamp(pos.y * pl.inv_patch_size.y, 0.0, pl.inv_patch_size.y);
-    const ox: usize = @min(@as(usize, @intFromFloat(px)), pl.size_x - 2);
-    const oy: usize = @min(@as(usize, @intFromFloat(py)), pl.size_y - 2);
-    const w1x = px - @as(Float, @floatFromInt(ox));
-    const w1y = py - @as(Float, @floatFromInt(oy));
-    const wx0 = 1.0 - w1x;
-    const wy0 = 1.0 - w1y;
-
-    const slice_size = pl.size_x * pl.size_y;
-    const dp: usize = @as(usize, pl.param_strides[0]) * slice_size;
-    const dt: usize = @as(usize, pl.param_strides[1]) * slice_size;
-    const dl: usize = @as(usize, pl.param_strides[2]) * slice_size;
-    const base = (ox + oy * pl.size_x) + @as(usize, ang.offset) * @as(usize, pl.param_size[2]) * slice_size;
-
-    var corners: [4]Float4 = undefined;
-    inline for (0..4) |lane| {
-        var wl_w0: Float = 1.0;
-        var wl_w1: Float = 0.0;
-        var wl_off: usize = 0;
-        if (pl.param_size[2] > 1) {
-            const pv = pl.param_values[2];
-            const idx = sampling.sortedInterval(pv, lambda[lane]);
-            const p0 = pv[idx];
-            const p1 = pv[idx + 1];
-            const tv = if (p1 > p0) types.fclamp((lambda[lane] - p0) / (p1 - p0), 0.0, 1.0) else 0.0;
-            wl_w0 = 1.0 - tv;
-            wl_w1 = tv;
-            wl_off = @as(usize, pl.param_strides[2]) * idx;
-        }
-        const p_off = base + wl_off * slice_size;
-        const a = measAngleCorners(pl.data, p_off, pl.size_x, dp, dt, ang.weights);
-        const b = measAngleCorners(pl.data, p_off + dl, pl.size_x, dp, dt, ang.weights);
-        corners[lane] = measBlend4(a, b, wl_w0, wl_w1);
-    }
-
-    var v: [4]Float4 = undefined;
-    inline for (0..4) |k| {
-        v[k] = .{ corners[0][k], corners[1][k], corners[2][k], corners[3][k] };
-    }
-    const a = measBlend4(v[0], v[1], wx0, w1x);
-    const b = measBlend4(v[2], v[3], wx0, w1x);
-    return measBlend4(a, b, wy0, w1y) * @as(Float4, @splat(pl.inv_patch_size.x * pl.inv_patch_size.y));
-}
-
 fn measuredF(brdf_opt: ?*const MeasuredBxDFData, lambda: Float4, wo_in: Vec3, wi_in: Vec3) SampledSpectrum {
     const brdf = brdf_opt orelse return spec.specZero();
     if (!vm.sameHemisphere(wo_in, wi_in)) return spec.specZero();
@@ -1718,7 +1653,7 @@ fn measuredF(brdf_opt: ?*const MeasuredBxDFData, lambda: Float4, wo_in: Vec3, wi
     const angles = brdf.vndf.angles(phi_o, theta_o);
     const ui = brdf.vndf.invert2(u_wm, &angles);
 
-    const fr = spec.specClampZero(measEvalSpectra(&brdf.spectra, ui.p, &angles, lambda));
+    const fr = spec.specClampZero(brdf.spectra.evalSpectra(ui.p, &angles, lambda));
     const scale = brdf.ndf.eval(u_wm, &.{}) / (4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.cosTheta(wi));
     return fr * spec.specSplat(scale);
 }
@@ -1759,7 +1694,7 @@ fn measuredSampleF(
     var wi = reflect(wo, wm);
     if (wi.z <= 0.0) return BSDFSample.invalid();
 
-    var fr = spec.specClampZero(measEvalSpectra(&brdf.spectra, ul, &angles, lambda));
+    var fr = spec.specClampZero(brdf.spectra.evalSpectra(ul, &angles, lambda));
     const u_wo = Vec2.init(measTheta2U(theta_o), measPhi2U(phi_o));
     const scale = brdf.ndf.eval(u_wm, &.{}) / (4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.absCosTheta(wi));
     fr = fr * spec.specSplat(scale);
@@ -1850,7 +1785,7 @@ fn measuredFAndPdf(
         }
     }
 
-    const fr = spec.specClampZero(measEvalSpectra(&brdf.spectra, ui.p, &angles, lambda));
+    const fr = spec.specClampZero(brdf.spectra.evalSpectra(ui.p, &angles, lambda));
     const scale = brdf.ndf.eval(u_wm, &.{}) / (4.0 * brdf.sigma.eval(u_wo, &.{}) * vm.cosTheta(wi));
     return fr * spec.specSplat(scale);
 }

@@ -391,3 +391,28 @@ Non-PGO CPU validation, RGB MAE of averaged images (unchanged MLT budget):
 
 Repeat with `--case mlt --case mltreg --case bdpt --case bdptreg` at both
 `--spp 32 --seeds 1` and `--spp 128 --seeds 4` against matching CPU v4.
+
+### Measured tables (#257, #259)
+
+`PiecewiseLinear2D` is mixed precision. Even in double builds, CPU v4
+computes patch reciprocals as `1.f / (size - 1)`, integrates in double but
+stores each prefix in float, and normalizes the float tables using a float
+reciprocal. Preserve binary32 rounding at those boundaries, at Sample's
+marginal and conditional fetches, and at Evaluate's return. The recursive
+lookup itself uses `Float` FMA (phi, then theta, then wavelength). Raw
+spectral and NDF data also get scaled by the reciprocal patch count before
+interpolation and multiplied back afterwards. Cancellation is not bit exact.
+
+`python3 tests/check_measured.py build-double/project` from `ll/` exercises
+the actual internal IR using a 4×3 two-slice fixture against CPU v4; C and
+Zig check the same normalized fixture. C and Zig also distinguish Sample
+from Evaluate/Invert parameter widths. Zig now uses one spectral evaluator.
+
+Isolated non-PGO path check: sphere, 24×16, Sobol 32 spp, depth 4, seed 1,
+point + infinite illumination. All pixels finite. Decoded RGB MAE against
+matching v4, before → after the table changes:
+
+| Material | LL float | C and Zig float | LL double | C and Zig double |
+|---|---:|---:|---:|---:|
+| cm_white_spec | 1.344e-7 → 1.315e-7 | 1.075e-7 unchanged | 5.187e-9 → 0 | 5.239e-9 → 0 |
+| acrylic_felt_white_spec | 1.083e-7 → 1.054e-7 | 1.033e-7 unchanged | 5.342e-9 → 0 | 5.384e-9 → 0 |

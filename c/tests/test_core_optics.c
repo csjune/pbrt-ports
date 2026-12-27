@@ -1134,6 +1134,30 @@ static void append_bytes(u8 *buf, usize *pos, const void *src, usize n) {
 }
 
 static void test_pl2d_specializations(void) {
+    // CPU PiecewiseLinear2D<2>: patch widths and stored CDFs are float.
+    {
+        Float data[24], phi[] = {0}, theta[] = {0, 1}, params[] = {0, 0.375};
+        for (int i = 0; i < 24; ++i) data[i] = (float)(i % 7 + 1) * 0.17f;
+        const Float *axes[] = {phi, theta};
+        const i32 res[] = {1, 2};
+        PiecewiseLinear2D grid;
+        pbrt_pl2d_init(&grid, data, 4, 3, 2, res, axes, true, true);
+        Vec2f u = {0.375, 0.625};
+        PLSample v = pbrt_pl2d_sample(&grid, u, params);
+        Float eval = pbrt_pl2d_eval(&grid, u, params);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        EXPECT_TRUE(v.p.x == 0x1.91869f263cda3p-2);
+        EXPECT_TRUE(v.p.y == 0x1.37592658b3464p-1);
+        EXPECT_TRUE(v.pdf == 0x1.2abb606797c48p+0);
+        EXPECT_TRUE(eval == 0x1.211f980000000p+0);
+#else
+        EXPECT_TRUE(v.p.x == 0x1.91869e0000000p-2);
+        EXPECT_TRUE(v.p.y == 0x1.3759280000000p-1);
+        EXPECT_TRUE(v.pdf == 0x1.2abb600000000p+0);
+        EXPECT_TRUE(eval == 0x1.211f980000000p+0);
+#endif
+        pbrt_pl2d_destroy(&grid);
+    }
     const Float phi[] = {-3, 0, 3}, theta[] = {0, PBRT_F(0.3), PBRT_F(1.5)}, wl[] = {390, 470, 600, 730};
     const Float *axes[] = {phi, theta, wl};
     Float data[3 * 3 * 4 * 12];

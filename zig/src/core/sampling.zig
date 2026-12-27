@@ -887,7 +887,7 @@ pub const AliasTable = struct {
 // ============================================================================
 
 pub const PLSample = struct { p: Vec2, pdf: Float };
-pub const PL2DAngles = struct { offset: u32, weights: [4]Float };
+pub const PL2DAngles = struct { offset: u32, weights: [4]Float, sample_weights: [4]Float };
 
 pub const PiecewiseLinear2D = struct {
     dim: i32 = 0,
@@ -901,6 +901,11 @@ pub const PiecewiseLinear2D = struct {
     data: []Float = &.{},
     marginal_cdf: []Float = &.{},
     conditional_cdf: []Float = &.{},
+
+    // CPU v4 stores float tables even in double mode. Promote only after rounding.
+    inline fn stored(x: Float) Float {
+        return @as(f32, @floatCast(x));
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -917,7 +922,7 @@ pub const PiecewiseLinear2D = struct {
             .dim = dim,
             .size_x = x_size,
             .size_y = y_size,
-            .patch_size = Vec2.init(1.0 / @as(Float, @floatFromInt(x_size - 1)), 1.0 / @as(Float, @floatFromInt(y_size - 1))),
+            .patch_size = Vec2.init(1.0 / @as(f32, @floatFromInt(x_size - 1)), 1.0 / @as(f32, @floatFromInt(y_size - 1))),
             .inv_patch_size = Vec2.init(@floatFromInt(x_size - 1), @floatFromInt(y_size - 1)),
         };
         errdefer pl.deinit(allocator);
@@ -928,6 +933,7 @@ pub const PiecewiseLinear2D = struct {
             const ui: usize = @intCast(i);
             pl.param_size[ui] = @intCast(param_res[ui]);
             pl.param_values[ui] = try allocator.dupe(Float, param_values_in[ui][0..param_res[ui]]);
+            for (pl.param_values[ui]) |*v| v.* = stored(v.*);
             pl.param_strides[ui] = if (param_res[ui] > 1) slices else 0;
             slices *= pl.param_size[ui];
         }
@@ -948,8 +954,8 @@ pub const PiecewiseLinear2D = struct {
                     var idx = y * x_size;
                     ccdf[idx] = 0.0;
                     for (0..x_size - 1) |_| {
-                        sum += 0.5 * (@as(f64, @floatCast(din[idx])) + @as(f64, @floatCast(din[idx + 1])));
-                        ccdf[idx + 1] = @floatCast(sum);
+                        sum += 0.5 * (@as(f64, stored(din[idx])) + @as(f64, stored(din[idx + 1])));
+                        ccdf[idx + 1] = @as(f32, @floatCast(sum));
                         idx += 1;
                     }
                 }
@@ -957,32 +963,33 @@ pub const PiecewiseLinear2D = struct {
                 var msum: f64 = 0.0;
                 for (0..y_size - 1) |y| {
                     msum += 0.5 * (@as(f64, @floatCast(ccdf[(y + 1) * x_size - 1])) + @as(f64, @floatCast(ccdf[(y + 2) * x_size - 1])));
-                    mcdf[y + 1] = @floatCast(msum);
+                    mcdf[y + 1] = @as(f32, @floatCast(msum));
                 }
-                const inv_norm: Float = if (mcdf[y_size - 1] > 0.0) (1.0 / mcdf[y_size - 1]) else 0.0;
-                for (0..n_values) |k| ccdf[k] *= inv_norm;
-                for (0..y_size) |k| mcdf[k] *= inv_norm;
-                for (0..n_values) |k| dout[k] = din[k] * inv_norm;
+                const inv_norm: Float = if (mcdf[y_size - 1] > 0.0) stored(1.0 / mcdf[y_size - 1]) else 0.0;
+                for (0..n_values) |k| ccdf[k] = stored(ccdf[k] * inv_norm);
+                for (0..y_size) |k| mcdf[k] = stored(mcdf[k] * inv_norm);
+                for (0..n_values) |k| dout[k] = stored(stored(din[k]) * inv_norm);
             }
         } else {
             const hprod = pl.inv_patch_size.x * pl.inv_patch_size.y;
             for (0..slices) |s| {
                 const dout = pl.data[s * n_values .. (s + 1) * n_values];
                 const din = data[s * n_values .. (s + 1) * n_values];
-                var norm: Float = 1.0 / hprod;
+                var norm: Float = stored(1.0 / hprod);
                 if (normalize) {
                     var sum: f64 = 0.0;
                     for (0..y_size - 1) |y| {
                         var idx = y * x_size;
                         for (0..x_size - 1) |_| {
-                            const avg = 0.25 * (din[idx] + din[idx + 1] + din[idx + x_size] + din[idx + x_size + 1]);
+                            const avg = 0.25 * (@as(f32, @floatCast(din[idx])) + @as(f32, @floatCast(din[idx + 1])) +
+                                @as(f32, @floatCast(din[idx + x_size])) + @as(f32, @floatCast(din[idx + x_size + 1])));
                             sum += @floatCast(avg);
                             idx += 1;
                         }
                     }
-                    norm = if (sum > 0.0) @floatCast(1.0 / sum) else 0.0;
+                    norm = if (sum > 0.0) @as(f32, @floatCast(1.0 / sum)) else 0.0;
                 }
-                for (0..n_values) |k| dout[k] = din[k] * norm;
+                for (0..n_values) |k| dout[k] = stored(stored(din[k]) * norm);
             }
         }
         return pl;
@@ -1016,7 +1023,7 @@ pub const PiecewiseLinear2D = struct {
         return m.cfFma(a, w[4], b * w[5]);
     }
 
-    inline fn axisWeights(pl: *const PiecewiseLinear2D, d: usize, value: Float, w: *[2]Float) u32 {
+    inline fn axisWeights(pl: *const PiecewiseLinear2D, d: usize, value: Float, w: *[2]Float, sampling: bool) u32 {
         if (pl.param_size[d] <= 1) {
             w[0] = 1.0;
             w[1] = 0.0;
@@ -1026,17 +1033,18 @@ pub const PiecewiseLinear2D = struct {
         const idx = sortedInterval(v, value);
         const p0 = v[idx];
         const p1 = v[idx + 1];
-        const t = if (p1 > p0) types.fclamp((value - p0) / (p1 - p0), 0.0, 1.0) else 0.0;
+        const width = if (sampling) p1 - p0 else stored(p1 - p0);
+        const t: f32 = if (width > 0) @floatCast(types.fclamp((value - p0) / width, 0.0, 1.0)) else 0;
         w[0] = 1.0 - t;
         w[1] = t;
         return pl.param_strides[d] * @as(u32, @intCast(idx));
     }
 
-    fn paramWeights(pl: *const PiecewiseLinear2D, params: []const Float, pw: *[6]Float) u32 {
+    fn paramWeights(pl: *const PiecewiseLinear2D, params: []const Float, pw: *[6]Float, sampling: bool) u32 {
         var offset: u32 = 0;
         for (0..@intCast(pl.dim)) |d| {
             var w2: [2]Float = undefined;
-            offset += pl.axisWeights(d, params[d], &w2);
+            offset += pl.axisWeights(d, params[d], &w2, sampling);
             pw[2 * d] = w2[0];
             pw[2 * d + 1] = w2[1];
         }
@@ -1046,9 +1054,14 @@ pub const PiecewiseLinear2D = struct {
     pub fn angles(pl: *const PiecewiseLinear2D, phi: Float, theta: Float) PL2DAngles {
         var w0: [2]Float = undefined;
         var w1: [2]Float = undefined;
-        const o0 = pl.axisWeights(0, phi, &w0);
-        const o1 = pl.axisWeights(1, theta, &w1);
-        return .{ .offset = o0 + o1, .weights = .{ w0[0], w0[1], w1[0], w1[1] } };
+        const o0 = pl.axisWeights(0, phi, &w0, false);
+        const o1 = pl.axisWeights(1, theta, &w1, false);
+        const weights = [4]Float{ w0[0], w0[1], w1[0], w1[1] };
+        if (Float == f64) {
+            _ = pl.axisWeights(0, phi, &w0, true);
+            _ = pl.axisWeights(1, theta, &w1, true);
+        }
+        return .{ .offset = o0 + o1, .weights = weights, .sample_weights = .{ w0[0], w0[1], w1[0], w1[1] } };
     }
 
     const Patch = struct { index: usize, wx: [2]Float, wy: [2]Float };
@@ -1074,12 +1087,12 @@ pub const PiecewiseLinear2D = struct {
         const hprod = pl.inv_patch_size.x * pl.inv_patch_size.y;
         const a = m.cfFma(patch.wx[0], v00, patch.wx[1] * v10);
         const b = m.cfFma(patch.wx[0], v01, patch.wx[1] * v11);
-        return m.cfFma(patch.wy[0], a, patch.wy[1] * b) * hprod;
+        return stored(m.cfFma(patch.wy[0], a, patch.wy[1] * b) * hprod);
     }
 
     pub fn eval(pl: *const PiecewiseLinear2D, pos: Vec2, params: []const Float) Float {
         var pw: [6]Float = .{ 0, 0, 0, 0, 0, 0 };
-        const off = pl.paramWeights(params, &pw);
+        const off = pl.paramWeights(params, &pw, false);
         return pl.evalImpl(pos, pl.dim, off, &pw);
     }
 
@@ -1097,7 +1110,7 @@ pub const PiecewiseLinear2D = struct {
         while (sz > 0) {
             const half: usize = @as(usize, @intCast(sz)) >> 1;
             const mid: usize = @as(usize, @intCast(first)) + half;
-            const mv = pl.lookup(pl.marginal_cdf, m_off + mid, pl.size_y, pw, dim);
+            const mv = stored(pl.lookup(pl.marginal_cdf, m_off + mid, pl.size_y, pw, dim));
             if (mv < sy) {
                 first = @as(isize, @intCast(mid)) + 1;
                 sz -= @as(isize, @intCast(half)) + 1;
@@ -1106,13 +1119,13 @@ pub const PiecewiseLinear2D = struct {
             }
         }
         const row: usize = @intCast(std.math.clamp(first - 1, 0, @as(isize, @intCast(pl.size_y)) - 2));
-        sy -= pl.lookup(pl.marginal_cdf, m_off + row, pl.size_y, pw, dim);
+        sy -= stored(pl.lookup(pl.marginal_cdf, m_off + row, pl.size_y, pw, dim));
 
         const slice_size = pl.size_x * pl.size_y;
         var off = row * pl.size_x + @as(usize, slice_offset) * slice_size;
         const r0 = pl.lookup(pl.conditional_cdf, off + pl.size_x - 1, slice_size, pw, dim);
         const r1 = pl.lookup(pl.conditional_cdf, off + pl.size_x * 2 - 1, slice_size, pw, dim);
-        var is_const = m.cfFabs(r0 - r1) < 1e-4 * (r0 + r1);
+        var is_const = m.cfFabs(r0 - r1) < @as(Float, @as(f32, 1e-4)) * (r0 + r1);
         sy = if (is_const) (2.0 * sy) else (r0 - m.cfSafeSqrt(r0 * r0 - 2.0 * sy * (r0 - r1)));
         const rden = if (is_const) (r0 + r1) else (r0 - r1);
         sy = if (rden != 0.0) (sy / rden) else 0.0;
@@ -1123,9 +1136,9 @@ pub const PiecewiseLinear2D = struct {
         while (sz > 0) {
             const half: usize = @as(usize, @intCast(sz)) >> 1;
             const mid: usize = @as(usize, @intCast(first)) + half;
-            const v0 = pl.lookup(pl.conditional_cdf, off + mid, slice_size, pw, dim);
-            const v1 = pl.lookup(pl.conditional_cdf, off + pl.size_x + mid, slice_size, pw, dim);
-            if ((1.0 - sy) * v0 + sy * v1 < sx) {
+            const v0 = stored(pl.lookup(pl.conditional_cdf, off + mid, slice_size, pw, dim));
+            const v1 = stored(pl.lookup(pl.conditional_cdf, off + pl.size_x + mid, slice_size, pw, dim));
+            if (stored((1.0 - sy) * v0 + sy * v1) < sx) {
                 first = @as(isize, @intCast(mid)) + 1;
                 sz -= @as(isize, @intCast(half)) + 1;
             } else {
@@ -1134,9 +1147,9 @@ pub const PiecewiseLinear2D = struct {
         }
         const col: usize = @intCast(std.math.clamp(first - 1, 0, @as(isize, @intCast(pl.size_x)) - 2));
         {
-            const v0 = pl.lookup(pl.conditional_cdf, off + col, slice_size, pw, dim);
-            const v1 = pl.lookup(pl.conditional_cdf, off + pl.size_x + col, slice_size, pw, dim);
-            sx -= (1.0 - sy) * v0 + sy * v1;
+            const v0 = stored(pl.lookup(pl.conditional_cdf, off + col, slice_size, pw, dim));
+            const v1 = stored(pl.lookup(pl.conditional_cdf, off + pl.size_x + col, slice_size, pw, dim));
+            sx -= stored((1.0 - sy) * v0 + sy * v1);
         }
         off += col;
         const v00 = pl.lookup(pl.data, off, slice_size, pw, dim);
@@ -1145,7 +1158,7 @@ pub const PiecewiseLinear2D = struct {
         const v11 = pl.lookup(pl.data, off + pl.size_x + 1, slice_size, pw, dim);
         const c0 = m.cfFma(1.0 - sy, v00, sy * v01);
         const c1 = m.cfFma(1.0 - sy, v10, sy * v11);
-        is_const = m.cfFabs(c0 - c1) < 1e-4 * (c0 + c1);
+        is_const = m.cfFabs(c0 - c1) < @as(Float, @as(f32, 1e-4)) * (c0 + c1);
         sx = if (is_const) (2.0 * sx) else (c0 - m.cfSafeSqrt(c0 * c0 - 2.0 * sx * (c0 - c1)));
         const cden = if (is_const) (c0 + c1) else (c0 - c1);
         sx = if (cden != 0.0) (sx / cden) else 0.0;
@@ -1158,12 +1171,12 @@ pub const PiecewiseLinear2D = struct {
 
     pub fn sample(pl: *const PiecewiseLinear2D, u: Vec2, params: []const Float) PLSample {
         var pw: [6]Float = .{ 0, 0, 0, 0, 0, 0 };
-        const off = pl.paramWeights(params, &pw);
+        const off = pl.paramWeights(params, &pw, true);
         return pl.sampleImpl(u, pl.dim, off, &pw);
     }
 
     pub fn sample2(pl: *const PiecewiseLinear2D, u: Vec2, ang: *const PL2DAngles) PLSample {
-        return pl.sampleImpl(u, 2, ang.offset, &ang.weights);
+        return pl.sampleImpl(u, 2, ang.offset, &ang.sample_weights);
     }
 
     fn invertImpl(pl: *const PiecewiseLinear2D, s_in: Vec2, dim: i32, slice_offset: u32, pw: []const Float) PLSample {
@@ -1206,7 +1219,7 @@ pub const PiecewiseLinear2D = struct {
 
     pub fn invert(pl: *const PiecewiseLinear2D, s_in: Vec2, params: []const Float) PLSample {
         var pw: [6]Float = .{ 0, 0, 0, 0, 0, 0 };
-        const off = pl.paramWeights(params, &pw);
+        const off = pl.paramWeights(params, &pw, false);
         return pl.invertImpl(s_in, pl.dim, off, &pw);
     }
 
@@ -1242,7 +1255,7 @@ pub const PiecewiseLinear2D = struct {
         var corners: [4]Float4 = undefined;
         inline for (0..4) |i| {
             var w: [2]Float = undefined;
-            const p_off = base + @as(usize, pl.axisWeights(2, lambda[i], &w)) * slice_size;
+            const p_off = base + @as(usize, pl.axisWeights(2, lambda[i], &w, false)) * slice_size;
             const a = angleCorners(pl.data, p_off, pl.size_x, dp, dt, ang.weights);
             const b = angleCorners(pl.data, p_off + dl, pl.size_x, dp, dt, ang.weights);
             corners[i] = blend4(a, b, w[0], w[1]);
@@ -1251,7 +1264,8 @@ pub const PiecewiseLinear2D = struct {
         inline for (0..4) |k| v[k] = .{ corners[0][k], corners[1][k], corners[2][k], corners[3][k] };
         const a = blend4(v[0], v[1], patch.wx[0], patch.wx[1]);
         const b = blend4(v[2], v[3], patch.wx[0], patch.wx[1]);
-        return blend4(a, b, patch.wy[0], patch.wy[1]) * @as(Float4, @splat(pl.inv_patch_size.x * pl.inv_patch_size.y));
+        const result = blend4(a, b, patch.wy[0], patch.wy[1]) * @as(Float4, @splat(pl.inv_patch_size.x * pl.inv_patch_size.y));
+        return @floatCast(@as(@Vector(4, f32), @floatCast(result)));
     }
 };
 
@@ -2295,5 +2309,27 @@ test "phase samples match CPU directions and the sampled PDF" {
         const wi = sampleHg(wo, v[0], Vec2.init(v[1], v[2]), &pdf);
         try std.testing.expectEqual(Vec3.init(v[3], v[4], v[5]), wi);
         try std.testing.expectEqual(v[6], pdf);
+    }
+}
+
+test "measured material patch widths and CDF storage match CPU v4" {
+    const alloc = std.testing.allocator;
+    var data: [24]Float = undefined;
+    for (&data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 7 + 1)) * 0.17;
+    var grid = try PiecewiseLinear2D.init(alloc, &data, 4, 3, 2, &.{ 1, 2 }, &.{ &.{0}, &.{ 0, 1 } }, true, true);
+    defer grid.deinit(alloc);
+    const u = Vec2.init(0.375, 0.625);
+    const v = grid.sample(u, &.{ 0, 0.375 });
+    const eval = grid.eval(u, &.{ 0, 0.375 });
+    if (Float == f64) {
+        try std.testing.expectEqual(@as(Float, 0x1.91869f263cda3p-2), v.p.x);
+        try std.testing.expectEqual(@as(Float, 0x1.37592658b3464p-1), v.p.y);
+        try std.testing.expectEqual(@as(Float, 0x1.2abb606797c48p+0), v.pdf);
+        try std.testing.expectEqual(@as(Float, 0x1.211f980000000p+0), eval);
+    } else {
+        try std.testing.expectEqual(@as(Float, 0x1.91869e0000000p-2), v.p.x);
+        try std.testing.expectEqual(@as(Float, 0x1.3759280000000p-1), v.p.y);
+        try std.testing.expectEqual(@as(Float, 0x1.2abb600000000p+0), v.pdf);
+        try std.testing.expectEqual(@as(Float, 0x1.211f980000000p+0), eval);
     }
 }

@@ -192,7 +192,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-v3
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-measured-v1
 
       - name: Install slim LLVM ${{ env.LLVM_VER }}
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -204,7 +204,7 @@ jobs:
               '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
               '*/bin/lld' '*/bin/ld.lld' \
               '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
-              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
+              '*/bin/llvm-extract' '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
               '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
               '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
 
@@ -269,6 +269,7 @@ jobs:
           set -euo pipefail
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1
           make BUILD_NATIVE=0 FLOAT_AS_DOUBLE=1 test
+          python3 tests/check_measured.py build-double/project
           python3 ../tools/check_mesh_cli.py build-double/pbrt
           python3 ../tools/check_film_cli.py build-double/pbrt
           python3 ../tools/check_portal_bdpt.py --fp64 build-double/pbrt

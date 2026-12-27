@@ -3007,16 +3007,14 @@ entry:
   %bytes = mul i64 %tot_f, ptrtoint (ptr getelementptr (float, ptr null, i32 1) to i64)
   %dst = call ptr @lml_alloc_zero(i64 %bytes)
   %ok = icmp ne ptr %dst, null
-  br i1 %ok, label %chk_dim, label %fail
+  br i1 %ok, label %trans_dim3, label %fail
 fail:
   ret i32 0
-chk_dim:
-  %is_dim0 = icmp eq i32 %slices, 1
-  br i1 %is_dim0, label %copy_dim0, label %trans_dim3
-copy_dim0:
-  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src_bytes, i64 %bytes, i1 false)
-  br label %fill_hdr
 trans_dim3:
+  ; Even raw tables are scaled on input and unscaled after interpolation.
+  ; Cancelling the two factors changes the rounded table entries.
+  %area = fmul float %inv_px, %inv_py
+  %unit = fdiv float 1.0, %area
   ; Transpose [n_phi][n_th][n_wl][y*x] -> [n_phi][y*x][n_wl][n_th] (theta_i innermost, 0% extra RAM!)
   %n0_64 = sext i32 %p0_sz to i64
   %n1_64 = sext i32 %p1_sz to i64
@@ -3055,7 +3053,8 @@ t_k:
   %d3 = mul i64 %d2, %n1_64
   %d_idx = add i64 %d3, %it
   %dp_k = getelementptr float, ptr %dst, i64 %d_idx
-  store float %sv_k, ptr %dp_k, align 4
+  %stored = fmul float %sv_k, %unit
+  store float %stored, ptr %dp_k, align 4
   %ik1 = add i64 %ik, 1
   %ik_more = icmp slt i64 %ik1, %sl_sz64
   br i1 %ik_more, label %t_k, label %t_wl_next
@@ -3098,7 +3097,7 @@ fill_hdr:
   store float %py, ptr %f3, align 4
   store float %inv_px, ptr %f4, align 4
   store float %inv_py, ptr %f5, align 4
-  store float 1.0, ptr %f6, align 4
+  store float %area, ptr %f6, align 4
   store i32 %sl_sz, ptr %f7, align 4
   store i32 %p0_sz, ptr %f8, align 4
   store i32 %p1_sz, ptr %f9, align 4
@@ -3952,11 +3951,12 @@ entry:
 
 define internal float @pl2d_lookup2_aniso(ptr captures(none) %arr, i64 %base, i64 %phi_stride, i64 %d_th, float %w00, float %w01, float %w10, float %w11) nounwind memory(read) alwaysinline {
 entry:
-  %a0 = call float @pl2d_lookup2_iso(ptr %arr, i64 %base, i64 %d_th, float %w10, float %w11)
-  %base_p1 = add nsw i64 %base, %phi_stride
-  %a1 = call float @pl2d_lookup2_iso(ptr %arr, i64 %base_p1, i64 %d_th, float %w10, float %w11)
-  %t1 = fmul float %a1, %w01
-  %res = call float @llvm.fma.f32(float %a0, float %w00, float %t1)
+  ; v4 lookup<2> evaluates dimension 0 (phi) before dimension 1.
+  %a0 = call float @pl2d_lookup2_iso(ptr %arr, i64 %base, i64 %phi_stride, float %w00, float %w01)
+  %base_t1 = add nsw i64 %base, %d_th
+  %a1 = call float @pl2d_lookup2_iso(ptr %arr, i64 %base_t1, i64 %phi_stride, float %w00, float %w01)
+  %t1 = fmul float %a1, %w11
+  %res = call float @llvm.fma.f32(float %a0, float %w10, float %t1)
   ret float %res
 }
 
@@ -4057,7 +4057,9 @@ entry:
   %r1 = call float @llvm.fma.f32(float %w0x, float %v01, float %t11)
   %tr1 = fmul float %w1y, %r1
   %res = call float @llvm.fma.f32(float %w0y, float %r0, float %tr1)
-  ret float %res
+  %area = fmul float %ipx, %ipy
+  %value = fmul float %res, %area
+  ret float %value
 }
 
 ; PiecewiseLinear2D<2>::Evaluate with precomputed (pw0, pw1) on contiguous [phi][theta][y][x]
@@ -4306,10 +4308,12 @@ wl_blend:
   %r1 = call float @llvm.fma.f32(float %w0x, float %v01, float %t11)
   %tr1 = fmul float %w1y, %r1
   %val = call float @llvm.fma.f32(float %w0y, float %r0, float %tr1)
-  %val_pos = fcmp ogt float %val, 0.0
-  %val_fin = fcmp olt float %val, f0x7F800000
+  %area = fmul float %ipx, %ipy
+  %scaled = fmul float %val, %area
+  %val_pos = fcmp ogt float %scaled, 0.0
+  %val_fin = fcmp olt float %scaled, f0x7F800000
   %val_ok = and i1 %val_pos, %val_fin
-  %val_cl = select i1 %val_ok, float %val, float 0.0
+  %val_cl = select i1 %val_ok, float %scaled, float 0.0
   %acc1 = insertelement <4 x float> %acc, float %val_cl, i32 %k
   %k1 = add i32 %k, 1
   %more = icmp slt i32 %k1, 4

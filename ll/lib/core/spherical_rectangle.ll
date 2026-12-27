@@ -25,7 +25,6 @@ declare float @llvm.maxnum.f32(float, float)
 
 declare float @llvm.copysign.f32(float, float)
 declare float @llvm.sqrt.f32(float)
-declare float @llvm.fmuladd.f32(float, float, float)
 declare float @pbrt_abs_dot_normal(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) nounwind memory(none)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) nounwind memory(none)
@@ -289,7 +288,8 @@ define internal float @y_error(float %u, float %h0, float %h1, float %dd, float 
 entry:
   %left = fsub float 1.0, %u
   %a = fmul float %left, %h0
-  %h = call float @llvm.fmuladd.f32(float %u, float %h1, float %a)
+  %h.mul = fmul float %u, %h1
+  %h = fadd float %a, %h.mul
   %top = fmul float %h, %dd
   %h2 = fmul float %h, %h
   %residual = fsub float 1.0, %h2
@@ -407,15 +407,18 @@ entry:
   %g23 = fadd float %g2, %g3
   %offset = fsub float %ux, 1.0
   %tail = fmul float %offset, %g23
-  %au = call float @llvm.fmuladd.f32(float %ux, float %g01, float %tail)
+  %au.mul = fmul float %ux, %g01
+  %au = fadd float %tail, %au.mul
   %au_sc_pair = call { float, float } @pbrt_sincos(float %au)
   %cos = extractvalue { float, float } %au_sc_pair, 1
   %nb1 = fneg float %b1
-  %top = call float @llvm.fmuladd.f32(float %cos, float %b0, float %nb1)
+  %top.mul = fmul float %cos, %b0
+  %top = fadd float %nb1, %top.mul
   %sin = extractvalue { float, float } %au_sc_pair, 0
   %fu = fdiv float %top, %sin
   %b02 = fmul float %b0, %b0
-  %len2 = call float @llvm.fmuladd.f32(float %fu, float %fu, float %b02)
+  %len2.mul = fmul float %fu, %fu
+  %len2 = fadd float %b02, %len2.mul
   %len = call float @llvm.sqrt.f32(float %len2)
   %inv = fdiv float 1.0, %len
   %s = call float @llvm.copysign.f32(float %inv, float %fu)
@@ -428,7 +431,8 @@ entry:
   %rawx = fdiv float %cx, %sinx
   %xu = call float @pbrt_clampf(float %rawx, float %x0, float %x1)
   %z2 = fmul float %z0, %z0
-  %d2 = call float @llvm.fmuladd.f32(float %xu, float %xu, float %z2)
+  %d2.mul = fmul float %xu, %xu
+  %d2 = fadd float %z2, %d2.mul
   %dd = call float @llvm.sqrt.f32(float %d2)
   %dd2 = fmul float %dd, %dd
   %y0sq = fmul float %y0, %y0
@@ -440,7 +444,8 @@ entry:
   %dist1 = call float @llvm.sqrt.f32(float %hyp1)
   %h1 = fdiv float %y1, %dist1
   %hdelta = fsub float %h1, %h0
-  %hv = call float @llvm.fmuladd.f32(float %uy, float %hdelta, float %h0)
+  %hv.mul = fmul float %uy, %hdelta
+  %hv = fadd float %h0, %hv.mul
   %hv2 = fmul float %hv, %hv
   %stable = fcmp olt float %hv2, f0x3F7FFFEF
   br i1 %stable, label %solve, label %result

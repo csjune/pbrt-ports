@@ -193,8 +193,6 @@ declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.sqrt.f32(float)
-declare float @llvm.fmuladd.f32(float, float, float)
-declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare float @lml_floorf(float)
 declare float @lml_ceilf(float)
 
@@ -1631,9 +1629,12 @@ xf_loop_p:
   %apvy = shufflevector <4 x float> %apvy0, <4 x float> undef, <4 x i32> zeroinitializer
   %apvz0 = insertelement <4 x float> undef, float %apz, i32 0
   %apvz = shufflevector <4 x float> %apvz0, <4 x float> undef, <4 x i32> zeroinitializer
-  %apw0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %mc0, <4 x float> %apvx, <4 x float> %mc3)
-  %apw1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %mc1, <4 x float> %apvy, <4 x float> %apw0)
-  %apw2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %mc2, <4 x float> %apvz, <4 x float> %apw1)
+  %apw0.mul = fmul <4 x float> %mc0, %apvx
+  %apw1.mul = fmul <4 x float> %mc1, %apvy
+  %apw1 = fadd <4 x float> %apw0.mul, %apw1.mul
+  %apw2.mul = fmul <4 x float> %mc2, %apvz
+  %apw.xyz = fadd <4 x float> %apw1, %apw2.mul
+  %apw2 = fadd <4 x float> %apw.xyz, %mc3
   %aprx = extractelement <4 x float> %apw2, i32 0
   %apry = extractelement <4 x float> %apw2, i32 1
   %aprz = extractelement <4 x float> %apw2, i32 2
@@ -1668,9 +1669,12 @@ xf_loop_pn:
   %pnvy = shufflevector <4 x float> %pnvy0, <4 x float> undef, <4 x i32> zeroinitializer
   %pnvz0 = insertelement <4 x float> undef, float %pnpz, i32 0
   %pnvz = shufflevector <4 x float> %pnvz0, <4 x float> undef, <4 x i32> zeroinitializer
-  %pnw0 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %mc0, <4 x float> %pnvx, <4 x float> %mc3)
-  %pnw1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %mc1, <4 x float> %pnvy, <4 x float> %pnw0)
-  %pnw2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %mc2, <4 x float> %pnvz, <4 x float> %pnw1)
+  %pnw0.mul = fmul <4 x float> %mc0, %pnvx
+  %pnw1.mul = fmul <4 x float> %mc1, %pnvy
+  %pnw1 = fadd <4 x float> %pnw0.mul, %pnw1.mul
+  %pnw2.mul = fmul <4 x float> %mc2, %pnvz
+  %pnw.xyz = fadd <4 x float> %pnw1, %pnw2.mul
+  %pnw2 = fadd <4 x float> %pnw.xyz, %mc3
   %pnrx = extractelement <4 x float> %pnw2, i32 0
   %pnry = extractelement <4 x float> %pnw2, i32 1
   %pnrz = extractelement <4 x float> %pnw2, i32 2
@@ -1691,8 +1695,10 @@ xf_loop_pn:
   %nnvz0 = insertelement <4 x float> undef, float %pnnz, i32 0
   %nnvz = shufflevector <4 x float> %nnvz0, <4 x float> undef, <4 x i32> zeroinitializer
   %nnw0 = fmul <4 x float> %ir0, %nnvx
-  %nnw1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %ir1, <4 x float> %nnvy, <4 x float> %nnw0)
-  %nnw2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %ir2, <4 x float> %nnvz, <4 x float> %nnw1)
+  %nnw1.mul = fmul <4 x float> %ir1, %nnvy
+  %nnw1 = fadd <4 x float> %nnw0, %nnw1.mul
+  %nnw2.mul = fmul <4 x float> %ir2, %nnvz
+  %nnw2 = fadd <4 x float> %nnw1, %nnw2.mul
   %nnx0 = extractelement <4 x float> %nnw2, i32 0
   %nny0 = extractelement <4 x float> %nnw2, i32 1
   %nnz0 = extractelement <4 x float> %nnw2, i32 2
@@ -5525,9 +5531,12 @@ entry:
   %x0 = fmul float %omt, %ax
   %y0 = fmul float %omt, %ay
   %z0 = fmul float %omt, %az
-  %x = call float @llvm.fmuladd.f32(float %t, float %bx, float %x0)
-  %y = call float @llvm.fmuladd.f32(float %t, float %by, float %y0)
-  %z = call float @llvm.fmuladd.f32(float %t, float %bz, float %z0)
+  %x.mul = fmul float %t, %bx
+  %x = fadd float %x0, %x.mul
+  %y.mul = fmul float %t, %by
+  %y = fadd float %y0, %y.mul
+  %z.mul = fmul float %t, %bz
+  %z = fadd float %z0, %z.mul
   %r0 = insertvalue %struct.Vec3f undef, float %x, 0
   %r1 = insertvalue %struct.Vec3f %r0, float %y, 1
   %r2 = insertvalue %struct.Vec3f %r1, float %z, 2
@@ -5590,8 +5599,10 @@ fallback:
   %ly = call float @pbrt_vec3_len(%struct.Vec3f %cy)
   %lz = call float @pbrt_vec3_len(%struct.Vec3f %cz)
   %sx0 = fmul float %lx, %lx
-  %sx1 = call float @llvm.fmuladd.f32(float %ly, float %ly, float %sx0)
-  %sx2 = call float @llvm.fmuladd.f32(float %lz, float %lz, float %sx1)
+  %sx1.mul = fmul float %ly, %ly
+  %sx1 = fadd float %sx0, %sx1.mul
+  %sx2.mul = fmul float %lz, %lz
+  %sx2 = fadd float %sx1, %sx2.mul
   %savg = fmul float %sx2, f0x3EAAAAAB ; / 3.0
   %sfb = call float @llvm.sqrt.f32(float %savg)
   ret float %sfb
@@ -6301,9 +6312,11 @@ cv_widths:
   %omu0 = fsub float 1.0, %u0
   %omu1 = fsub float 1.0, %u1
   %sw0_a = fmul float %omu0, %w0_raw
-  %sw0_obj = call float @llvm.fmuladd.f32(float %u0, float %w1_raw, float %sw0_a)
+  %sw0_obj.mul = fmul float %u0, %w1_raw
+  %sw0_obj = fadd float %sw0_a, %sw0_obj.mul
   %sw1_a = fmul float %omu1, %w0_raw
-  %sw1_obj = call float @llvm.fmuladd.f32(float %u1, float %w1_raw, float %sw1_a)
+  %sw1_obj.mul = fmul float %u1, %w1_raw
+  %sw1_obj = fadd float %sw1_a, %sw1_obj.mul
   %t_chord = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q3, %struct.Vec3f %q0)
   %t0_raw = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %q1, %struct.Vec3f %q0)
   %t0_l = call float @pbrt_vec3_len(%struct.Vec3f %t0_raw)
@@ -7188,7 +7201,8 @@ do_spot:
   %sp_hp = fcmp ogt float %sp_pwr, 0.0
   %sp_t0 = fsub float 1.0, %cos_fal
   %sp_t1 = fsub float %cos_fal, %cos_tot
-  %sp_t2 = call float @llvm.fmuladd.f32(float 0.5, float %sp_t1, float %sp_t0)
+  %sp_t2.mul = fmul float 0.5, %sp_t1
+  %sp_t2 = fadd float %sp_t0, %sp_t2.mul
   %sp_ke = fmul float f0x40C90FDB, %sp_t2 ; 2*Pi * (...)
   %sp_ke_ok = fcmp ogt float %sp_ke, 0.0
   %sp_do = and i1 %sp_hp, %sp_ke_ok
@@ -7299,7 +7313,8 @@ pr_px_init:
   %pryf = sitofp i32 %pry to float
   %pry05 = fadd float %pryf, 0.5
   %pr_v = fdiv float %pry05, %pr_hf
-  %pr_v2 = call float @llvm.fmuladd.f32(float 2.0, float %pr_v, float -1.0)
+  %pr_v2.mul = fmul float 2.0, %pr_v
+  %pr_v2 = fadd float -1.0, %pr_v2.mul
   %pr_psy = fmul float %pr_v2, %pr_sym
   %pr_wy = fmul float %pr_psy, %thf_pr
   %pr_wy2 = fmul float %pr_wy, %pr_wy
@@ -7313,10 +7328,12 @@ pr_px_b:
   %prxf = sitofp i32 %prx to float
   %prx05 = fadd float %prxf, 0.5
   %pr_u = fdiv float %prx05, %pr_wf
-  %pr_u2 = call float @llvm.fmuladd.f32(float 2.0, float %pr_u, float -1.0)
+  %pr_u2.mul = fmul float 2.0, %pr_u
+  %pr_u2 = fadd float -1.0, %pr_u2.mul
   %pr_psx = fmul float %pr_u2, %pr_sxm
   %pr_wx = fmul float %pr_psx, %thf_pr
-  %pr_r2a = call float @llvm.fmuladd.f32(float %pr_wx, float %pr_wx, float %pr_wy2)
+  %pr_r2a.mul = fmul float %pr_wx, %pr_wx
+  %pr_r2a = fadd float %pr_wy2, %pr_r2a.mul
   %pr_r2 = fadd float 1.0, %pr_r2a
   %pr_r = call float @llvm.sqrt.f32(float %pr_r2)
   %pr_wz = fdiv float 1.0, %pr_r
@@ -7326,9 +7343,12 @@ pr_px_b:
   %pr_c1 = call float @pbrt_image_get_channel(ptr %img_pr, i32 %prx, i32 %pry, i32 1, i32 1)
   %pr_c2 = call float @pbrt_image_get_channel(ptr %img_pr, i32 %prx, i32 %pry, i32 2, i32 1)
   %pr_l0 = fmul float %pr_c0, %pr_ly0
-  %pr_l1 = call float @llvm.fmuladd.f32(float %pr_c1, float %pr_ly1, float %pr_l0)
-  %pr_lum = call float @llvm.fmuladd.f32(float %pr_c2, float %pr_ly2, float %pr_l1)
-  %pr_sx1 = call float @llvm.fmuladd.f32(float %pr_lum, float %pr_dw, float %pr_sx)
+  %pr_l1.mul = fmul float %pr_c1, %pr_ly1
+  %pr_l1 = fadd float %pr_l0, %pr_l1.mul
+  %pr_lum.mul = fmul float %pr_c2, %pr_ly2
+  %pr_lum = fadd float %pr_l1, %pr_lum.mul
+  %pr_sx1.mul = fmul float %pr_lum, %pr_dw
+  %pr_sx1 = fadd float %pr_sx, %pr_sx1.mul
   %prx1 = add i32 %prx, 1
   br label %pr_px
 pr_py_n:
@@ -7553,9 +7573,12 @@ ie_acc:
   %ie_c1 = call float @pbrt_image_get_channel(ptr %img_p, i32 %iex, i32 %iey, i32 1, i32 1)
   %ie_c2 = call float @pbrt_image_get_channel(ptr %img_p, i32 %iex, i32 %iey, i32 2, i32 1)
   %ie_l0 = fmul float %ie_c0, %ie_ly0
-  %ie_l1 = call float @llvm.fmuladd.f32(float %ie_c1, float %ie_ly1, float %ie_l0)
-  %ie_lum = call float @llvm.fmuladd.f32(float %ie_c2, float %ie_ly2, float %ie_l1)
-  %ie_sxa = call float @llvm.fmuladd.f32(float %ie_lum, float %ie_wz, float %ie_sx)
+  %ie_l1.mul = fmul float %ie_c1, %ie_ly1
+  %ie_l1 = fadd float %ie_l0, %ie_l1.mul
+  %ie_lum.mul = fmul float %ie_c2, %ie_ly2
+  %ie_lum = fadd float %ie_l1, %ie_lum.mul
+  %ie_sxa.mul = fmul float %ie_lum, %ie_wz
+  %ie_sxa = fadd float %ie_sx, %ie_sxa.mul
   br label %ie_px_n
 ie_px_n:
   %ie_sx1 = phi float [ %ie_sx, %ie_px_b ], [ %ie_sxa, %ie_acc ]

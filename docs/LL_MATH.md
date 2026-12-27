@@ -46,25 +46,23 @@ compile flags; CPU v4 here uses `-ffp-contract=off`.
 
 ## Static inventory, not a mismatch count
 
-Count direct `call` sites to the intrinsics in `ll/{lib,src}` and the
-corresponding generated FP64 project, excluding dependencies and tests.
+Direct `call` sites in `ll/{lib,src}` and the generated project, excluding
+libraries and tests. The first pair is the #250 baseline; the second pair
+includes #252.
 
-| Intrinsic | FP32 | FP64 |
-|---|---:|---:|
-| `llvm.fma` | 76 | 55 |
-| `llvm.fmuladd` | 534 | 532 |
+| Intrinsic | FP32 before | FP64 before | FP32 after | FP64 after |
+|---|---:|---:|---:|---:|
+| `llvm.fma` | 76 | 55 | 111 | 90 |
+| `llvm.fmuladd` | 534 | 532 | 30 | 30 |
 
-Remaining optional sites span 16 files, notably `bvh.ll` and `bssrdf.ll`
-(98 each), `bxdf.ll` (58), and `media.ll` (58/56). These are not necessarily
-executed, fused or incorrect. Next compare alpha intersections, slab tests,
-measured-material sampling and volume tracking against their corresponding
-v4 expressions before changing individual sites. Do not bulk substitute FMA
-or turn on fast math. The audit is **not** a proof of all-path bit parity.
-
-The dependency pins in `ll/lml.lock` are unchanged. In particular the
-[standalone packed math work](https://github.com/lml-pkg/lml-std/issues/16)
-is not part of these renderer comparisons. A separate pin update must pass
-its own validation; standalone throughput is not a PBRT speed measurement.
+The 30 optional sites per precision are compressed slab decoding (21),
+Burley (4), the measured-table uniformity check (1), packed hair kernels
+(3) and the patch Jacobian (1). `ll/tests/check_packages.py` rejects
+optional calls outside those functions and checks required fused results.
+The audit concerns the **optional** inventory, not every pre-existing
+`llvm.fma` or every expression in the renderer. It does not establish
+all-path bit parity. The #250 and #252 arithmetic comparisons used the
+same pre-update standard-library revision `788348e`.
 
 ## Non-PGO validation
 
@@ -156,3 +154,43 @@ DDA steps and the three achromatic tracking paths. This is not a change to
 sampling probabilities or to the separate NanoVDB library implementation.
 FP32 / FP64: 219 / 238 tests passed. 98 controls each: FP32 mean MAE vs v4
 1.59582941e-6, FP64 unchanged; no non-finite channels, Mix and BDPT repeat.
+
+### Remaining families and cumulative checks
+
+- `util/math.cpp`: use rounded `r*r` for both forward equal-area radicands,
+  but required FMA in the inverse `EvaluatePolynomial`. The extended
+  `math/sample_round` failed before. The old phase 5 fixture itself expected
+  fused z. Calling CPU v4 on the same inputs gives FP32 `BE62C3D0`,
+  `3F7C1584`; FP64 `BFCC587A3E000000`, `3FEF82B0902099E0`. Require exact z
+  in both modes, not a broader tolerance.
+- `shapes.cpp`, `cameras.cpp`, `util/mesh.cpp` and `util/transform.h`:
+  weighted Lerp for curves and pupil bounds, separate lens and ray products,
+  compensated Cross for displacement normals, translation last for ordinary
+  PLY and displaced points (not the interval-point overload).
+- `util/math.h::Mul`, `util/sampling.cpp`, `util/spectrum.cpp` and renderer
+  call sites: separate matrix-vector, spectrum and filter accumulations,
+  procedural texture evaluation, spherical rectangles, paired light bounds,
+  projection coordinates, light sums, BDPT and MLT mappings. Preserve the
+  FP32 image storage boundary in generated FP64.
+
+Full LTO without PGO, 219 FP32 and 238 FP64 unit tests, 7 packages × 5
+resolution targets, both Zero-CRT links and both repeat controls passed.
+For the same 49 small cases × two seeds in each precision (no non-finite
+channels), the FP32 MAE vs v4 changed from 1.59532611e-6 to 1.59585180e-6
+(20 lower, 13 higher, 65 tied; largest increase 4.09e-8 on `tabvolpatha`,
+seed 1). FP64 was unchanged at PFM precision (9.34724890e-7). The four
+C# controls × two seeds had unchanged mean MAE in both modes.
+
+External smoke checks, not performance measurements or convergence claims:
+`bunny-cloud` (24×16, depth 8, 8 spp, seed 0) MAE vs v4 went from
+0.025090 to 0.014996 (FP32), 0.026278 to 0.018214 (FP64). For
+`pavilion-night` at 80×42, 4 spp, average the images for seeds 0–3 before
+computing error. Six threads, decoded finite PFM RGB in each case.
+
+| Precision | MAE before → after | Signed mean RGB difference vs v4 |
+|---|---:|---:|
+| FP32 | 0.0049271 → 0.0034126 | -0.4585% → +0.5594% |
+| FP64 | 0.0052077 → 0.0054280 | -3.1671% → -3.8269% |
+
+Seed-level errors move in both directions. These low-spp observations do
+not establish a brightness correction or a uniform reduction in error.

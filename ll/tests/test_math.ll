@@ -2237,6 +2237,22 @@ entry:
 
 ; With zero azimuth x equals the radius. These samples expose unintended
 ; contraction in 1-z*z and (1-u)+u*cosThetaMax on FMA-capable targets.
+declare %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f) nounwind memory(none)
+
+; On the horizontal midline, r = abs(2*x-1). CPU v4 rounds Sqr(r)
+; before subtraction, unlike the fused Horner steps of the inverse map.
+define internal float @equal_area_z_reference(float %x) noinline nounwind memory(none) {
+entry:
+  %two = fmul float %x, 2.0
+  %u = fsub float %two, 1.0
+  %au = call float @llvm.fabs.f32(float %u)
+  %sd = fsub float 1.0, %au
+  %r = fsub float 1.0, %sd
+  %r2 = fmul float %r, %r
+  %z = fsub float 1.0, %r2
+  ret float %z
+}
+
 define internal void @check_sample_round(float %numerator) nounwind {
 entry:
   %u = fdiv float %numerator, 10000.0
@@ -2256,7 +2272,13 @@ entry:
   %se = fcmp oeq float %sx, %sr
   %ce = fcmp oeq float %cz, %ct
   %hs = and i1 %he, %se
-  %all = and i1 %hs, %ce
+  %mid = insertvalue %struct.Vec2f %point, float 0.5, 1
+  %mapped = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %mid)
+  %mz = extractvalue %struct.Vec3f %mapped, 2
+  %zref = call float @equal_area_z_reference(float %u)
+  %me = fcmp oeq float %mz, %zref
+  %all3 = and i1 %hs, %ce
+  %all = and i1 %all3, %me
   %ok = zext i1 %all to i32
   call void @lml_test_assert_true(i32 %ok, ptr null)
   ret void

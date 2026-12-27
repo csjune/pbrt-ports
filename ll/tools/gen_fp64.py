@@ -1582,11 +1582,12 @@ check_red:
         "  %m13_rf_ = bitcast i32 1070386380 to float\n  %m13_rd_ = fpext float %m13_rf_ to double\n  %ok_13 = call i1 @__p5_near(double %mi_13, double %m13_rd_, double 1.0e-6)",
         "test_phase5.ll grid_boundary_dda mi_13",
     )
+    # The two z components are purely algebraic; compare exact v4 CPU bits.
+    s = must_replace(s, "%ea0z, f0xBFCC587A00000000", "%ea0z, f0xBFCC587A3E000000", "equal area z0")
+    s = must_replace(s, "%ea1z, f0x3FEF82B080000000", "%ea1z, f0x3FEF82B0902099E0", "equal area z1")
     for v, ref, out, tol in [
         ("%ea0x", "f0xBFEF33D3E0000000", "%ok_ea0x", "1.0e-5"),
         ("%ea0y", "f0x3F8BE25240000000", "%ok_ea0y", "1.0e-5"),
-        ("%ea0z", "f0xBFCC587A40000000", "%ok_ea0z", "1.0e-5"),
-        ("%ea1z", "f0x3FEF82B0A0000000", "%ok_ea1z", "1.0e-5"),
         ("%rvy", "f0x3FB8216880000000", "%ok_rvy", "1.0e-5"),
         ("%rvz", "f0x3FECF6BBA0000000", "%ok_rvz", "1.0e-5"),
         ("%ls2_pdf", "f0x3FC1B6F260000000", "%ok_l2p", "1.0e-5"),
@@ -3768,18 +3769,18 @@ def patch_lights_ll(text: str) -> str:
     # 0. EqualAreaSphereToSquare Clarberg 6th-degree minimax coefficients (full FP64 from v4/src/pbrt/util/math.cpp:331-337)
     s = must_replace(
         s,
-        """  %p6 = call double @llvm.fmuladd.f64(double %b, double f0xBF99BE1040000000, double f0x3FA5746D00000000)
-  %p5 = call double @llvm.fmuladd.f64(double %b, double %p6, double f0x3FB692C5C0000000)
-  %p4 = call double @llvm.fmuladd.f64(double %b, double %p5, double f0xBFCFA8A1C0000000)
-  %p3 = call double @llvm.fmuladd.f64(double %b, double %p4, double f0x3F79384B40000000)
-  %p2 = call double @llvm.fmuladd.f64(double %b, double %p3, double f0x3FE45BF7C0000000)
-  %phi0 = call double @llvm.fmuladd.f64(double %b, double %p2, double f0x3ED10F8960000000)""",
-        """  %p6 = call double @llvm.fmuladd.f64(double %b, double f0xBF99BE1041E3D47A, double f0x3FA5746CF3D6840C)
-  %p5 = call double @llvm.fmuladd.f64(double %b, double %p6, double f0x3FB692C5B0C7392E)
-  %p4 = call double @llvm.fmuladd.f64(double %b, double %p5, double f0xBFCFA8A1BBD20064)
-  %p3 = call double @llvm.fmuladd.f64(double %b, double %p4, double f0x3F79384B4527AA6E)
-  %p2 = call double @llvm.fmuladd.f64(double %b, double %p3, double f0x3FE45BF7C599911A)
-  %phi0 = call double @llvm.fmuladd.f64(double %b, double %p2, double f0x3ED10F896EE726D9)""",
+        """  %p6 = call double @llvm.fma.f64(double %b, double f0xBF99BE1040000000, double f0x3FA5746D00000000)
+  %p5 = call double @llvm.fma.f64(double %b, double %p6, double f0x3FB692C5C0000000)
+  %p4 = call double @llvm.fma.f64(double %b, double %p5, double f0xBFCFA8A1C0000000)
+  %p3 = call double @llvm.fma.f64(double %b, double %p4, double f0x3F79384B40000000)
+  %p2 = call double @llvm.fma.f64(double %b, double %p3, double f0x3FE45BF7C0000000)
+  %phi0 = call double @llvm.fma.f64(double %b, double %p2, double f0x3ED10F8960000000)""",
+        """  %p6 = call double @llvm.fma.f64(double %b, double f0xBF99BE1041E3D47A, double f0x3FA5746CF3D6840C)
+  %p5 = call double @llvm.fma.f64(double %b, double %p6, double f0x3FB692C5B0C7392E)
+  %p4 = call double @llvm.fma.f64(double %b, double %p5, double f0xBFCFA8A1BBD20064)
+  %p3 = call double @llvm.fma.f64(double %b, double %p4, double f0x3F79384B4527AA6E)
+  %p2 = call double @llvm.fma.f64(double %b, double %p3, double f0x3FE45BF7C599911A)
+  %phi0 = call double @llvm.fma.f64(double %b, double %p2, double f0x3ED10F896EE726D9)""",
         "lights.ll Clarberg EqualAreaSphereToSquare FP64 coeffs",
     )
     # 1. hash_seed_vec3 (lines 184-201): hash 3x 64-bit doubles directly
@@ -4258,14 +4259,20 @@ def patch_image_ll(text: str) -> str:
   %fg = load double, ptr %fp1, align 8
   %fb = load double, ptr %fp2, align 8
   %fr0 = fmul double %m00, %fr
-  %fr1 = call double @llvm.fmuladd.f64(double %m01, double %fg, double %fr0)
-  %fr2 = call double @llvm.fmuladd.f64(double %m02, double %fb, double %fr1)
+  %fr1.mul = fmul double %m01, %fg
+  %fr1 = fadd double %fr0, %fr1.mul
+  %fr2.mul = fmul double %m02, %fb
+  %fr2 = fadd double %fr1, %fr2.mul
   %fg0 = fmul double %m10, %fr
-  %fg1 = call double @llvm.fmuladd.f64(double %m11, double %fg, double %fg0)
-  %fg2 = call double @llvm.fmuladd.f64(double %m12, double %fb, double %fg1)
+  %fg1.mul = fmul double %m11, %fg
+  %fg1 = fadd double %fg0, %fg1.mul
+  %fg2.mul = fmul double %m12, %fb
+  %fg2 = fadd double %fg1, %fg2.mul
   %fb0 = fmul double %m20, %fr
-  %fb1 = call double @llvm.fmuladd.f64(double %m21, double %fg, double %fb0)
-  %fb2 = call double @llvm.fmuladd.f64(double %m22, double %fb, double %fb1)
+  %fb1.mul = fmul double %m21, %fg
+  %fb1 = fadd double %fb0, %fb1.mul
+  %fb2.mul = fmul double %m22, %fb
+  %fb2 = fadd double %fb1, %fb2.mul
   store double %fr2, ptr %fp0, align 8
   store double %fg2, ptr %fp1, align 8
   store double %fb2, ptr %fp2, align 8""",
@@ -4280,14 +4287,20 @@ def patch_image_ll(text: str) -> str:
   %fg = fpext float %fg_f to double
   %fb = fpext float %fb_f to double
   %fr0 = fmul double %m00, %fr
-  %fr1 = call double @llvm.fmuladd.f64(double %m01, double %fg, double %fr0)
-  %fr2 = call double @llvm.fmuladd.f64(double %m02, double %fb, double %fr1)
+  %fr1.mul = fmul double %m01, %fg
+  %fr1 = fadd double %fr0, %fr1.mul
+  %fr2.mul = fmul double %m02, %fb
+  %fr2 = fadd double %fr1, %fr2.mul
   %fg0 = fmul double %m10, %fr
-  %fg1 = call double @llvm.fmuladd.f64(double %m11, double %fg, double %fg0)
-  %fg2 = call double @llvm.fmuladd.f64(double %m12, double %fb, double %fg1)
+  %fg1.mul = fmul double %m11, %fg
+  %fg1 = fadd double %fg0, %fg1.mul
+  %fg2.mul = fmul double %m12, %fb
+  %fg2 = fadd double %fg1, %fg2.mul
   %fb0 = fmul double %m20, %fr
-  %fb1 = call double @llvm.fmuladd.f64(double %m21, double %fg, double %fb0)
-  %fb2 = call double @llvm.fmuladd.f64(double %m22, double %fb, double %fb1)
+  %fb1.mul = fmul double %m21, %fg
+  %fb1 = fadd double %fb0, %fb1.mul
+  %fb2.mul = fmul double %m22, %fb
+  %fb2 = fadd double %fb1, %fb2.mul
   %fr2_f = fptrunc double %fr2 to float
   %fg2_f = fptrunc double %fg2 to float
   %fb2_f = fptrunc double %fb2 to float

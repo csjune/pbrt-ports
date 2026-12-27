@@ -91,7 +91,6 @@ declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr no
 declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg)
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.floor.f32(float)
-declare float @llvm.fmuladd.f32(float, float, float)
 declare i1 @llvm.expect.i1(i1, i1)
 
 declare i64 @lml_time_monotonic_ns()
@@ -298,7 +297,8 @@ middle:
 define internal float @mlt_small_step(ptr captures(none) %rng_p, float %v_in, float %eff_sig) nounwind alwaysinline {
 entry:
   %us = call float @pbrt_rng_uniform_f32(ptr %rng_p)
-  %e0 = call float @llvm.fmuladd.f32(float 2.0, float %us, float -1.0)
+  %e0.mul = fmul float 2.0, %us
+  %e0 = fadd float -1.0, %e0.mul
   %ei = call float @mlt_erf_inv(float %e0)
   %d0 = fmul float f0x3FB504F3, %eff_sig ; sqrt(2) * eff_sig
   %delta = fmul float %d0, %ei

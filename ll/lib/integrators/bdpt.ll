@@ -112,7 +112,6 @@
 declare float @llvm.fabs.f32(float)
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.floor.f32(float)
-declare float @llvm.fmuladd.f32(float, float, float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg)
 
@@ -1178,8 +1177,10 @@ lpr_ok2:
 lpr_eval:
   %u_pr = extractvalue %struct.Vec2f %u1, 0
   %v_pr = extractvalue %struct.Vec2f %u1, 1
-  %sx0_pr = call float @llvm.fmuladd.f32(float 2.0, float %u_pr, float -1.0)
-  %sy0_pr = call float @llvm.fmuladd.f32(float -2.0, float %v_pr, float 1.0)
+  %sx0_pr.mul = fmul float 2.0, %u_pr
+  %sx0_pr = fadd float -1.0, %sx0_pr.mul
+  %sy0_pr.mul = fmul float -2.0, %v_pr
+  %sy0_pr = fadd float 1.0, %sy0_pr.mul
   %sx_pr = fmul float %sx0_pr, %bx_pr
   %sy_pr = fmul float %sy0_pr, %by_pr
   %dx_pr = fmul float %sx_pr, %thf_pr

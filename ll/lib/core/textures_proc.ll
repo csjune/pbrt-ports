@@ -20,7 +20,6 @@ declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f) memory(read)
 declare float @llvm.maxnum.f32(float, float)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f) memory(argmem: read)
 declare float @llvm.fabs.f32(float)
-declare float @llvm.fmuladd.f32(float, float, float)
 declare float @llvm.floor.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @lml_sinf(float)
@@ -118,8 +117,10 @@ entry:
   %vd = load float, ptr %vdp, align 4
   %u0 = extractvalue %struct.Vec2f %uv, 0
   %v0 = extractvalue %struct.Vec2f %uv, 1
-  %su = call float @llvm.fmuladd.f32(float %u0, float %us, float %ud)
-  %sv = call float @llvm.fmuladd.f32(float %v0, float %vs, float %vd)
+  %su.mul = fmul float %u0, %us
+  %su = fadd float %ud, %su.mul
+  %sv.mul = fmul float %v0, %vs
+  %sv = fadd float %vd, %sv.mul
   %r0 = insertvalue %struct.Vec2f poison, float %su, 0
   %r1 = insertvalue %struct.Vec2f %r0, float %sv, 1
   ret %struct.Vec2f %r1
@@ -154,7 +155,8 @@ loop:
   %qy = fmul float %py, %freq
   %qz = fmul float %pz, %freq
   %nv = call float @pbrt_perlin_noise3(float %qx, float %qy, float %qz)
-  %sum1 = call float @llvm.fmuladd.f32(float %amp, float %nv, float %sum)
+  %sum1.mul = fmul float %amp, %nv
+  %sum1 = fadd float %sum, %sum1.mul
   %amp1 = fmul float %amp, %omega
   %freq1 = fmul float %freq, f0x3FFEB852 ; 1.99
   %i1 = add i32 %i, 1
@@ -184,7 +186,8 @@ loop:
   %qz = fmul float %pz, %freq
   %nv = call float @pbrt_perlin_noise3(float %qx, float %qy, float %qz)
   %anv = call float @llvm.fabs.f32(float %nv)
-  %sum1 = call float @llvm.fmuladd.f32(float %amp, float %anv, float %sum)
+  %sum1.mul = fmul float %amp, %anv
+  %sum1 = fadd float %sum, %sum1.mul
   %amp1 = fmul float %amp, %omega
   %freq1 = fmul float %freq, f0x3FFEB852
   %i1 = add i32 %i, 1
@@ -243,7 +246,8 @@ entry:
   %a = call float @llvm.fabs.f32(float %y)
   %two = fmul float %a, 2.0
   %width = fsub float 1.0, %two
-  %d = call float @llvm.fmuladd.f32(float %y, float %width, float %half)
+  %d.mul = fmul float %y, %width
+  %d = fadd float %half, %d.mul
   ret float %d
 }
 
@@ -567,7 +571,8 @@ do_marble:
   %pm = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %mapped_do_marble, float %mb_f1)
   %fm = call float @proc_fbm(%struct.Vec3f %pm, i32 %mb_i3, float %mb_f0)
   %py_m = extractvalue %struct.Vec3f %pm, 1
-  %m_arg = call float @llvm.fmuladd.f32(float %mb_f2, float %fm, float %py_m)
+  %m_arg.mul = fmul float %mb_f2, %fm
+  %m_arg = fadd float %py_m, %m_arg.mul
   %sm = call float @lml_sinf(float %m_arg)
   %t0_m = fadd float 1.0, %sm
   %t_m = fmul float 0.5, %t0_m
@@ -618,7 +623,8 @@ dots_rad:
   %dx_d = fsub float %dt_su, %cell_u
   %dy_d = fsub float %dt_sv, %cell_v
   %dx2 = fmul float %dx_d, %dx_d
-  %r2_d = call float @llvm.fmuladd.f32(float %dy_d, float %dy_d, float %dx2)
+  %r2_d.mul = fmul float %dy_d, %dy_d
+  %r2_d = fadd float %dx2, %r2_d.mul
   %in_dot = fcmp olt float %r2_d, 0.125
   br i1 %in_dot, label %dots_in, label %dots_out
 dots_in:

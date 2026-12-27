@@ -17,7 +17,6 @@ declare i32 @lml_parallel_num_threads()
 declare void @lml_thread_yield()
 declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
-declare float @llvm.fmuladd.f32(float, float, float)
 declare float @lml_logf(float) nounwind memory(none)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
@@ -310,14 +309,20 @@ f32_body:
   %fg = load float, ptr %fp1, align 4
   %fb = load float, ptr %fp2, align 4
   %fr0 = fmul float %m00, %fr
-  %fr1 = call float @llvm.fmuladd.f32(float %m01, float %fg, float %fr0)
-  %fr2 = call float @llvm.fmuladd.f32(float %m02, float %fb, float %fr1)
+  %fr1.mul = fmul float %m01, %fg
+  %fr1 = fadd float %fr0, %fr1.mul
+  %fr2.mul = fmul float %m02, %fb
+  %fr2 = fadd float %fr1, %fr2.mul
   %fg0 = fmul float %m10, %fr
-  %fg1 = call float @llvm.fmuladd.f32(float %m11, float %fg, float %fg0)
-  %fg2 = call float @llvm.fmuladd.f32(float %m12, float %fb, float %fg1)
+  %fg1.mul = fmul float %m11, %fg
+  %fg1 = fadd float %fg0, %fg1.mul
+  %fg2.mul = fmul float %m12, %fb
+  %fg2 = fadd float %fg1, %fg2.mul
   %fb0 = fmul float %m20, %fr
-  %fb1 = call float @llvm.fmuladd.f32(float %m21, float %fg, float %fb0)
-  %fb2 = call float @llvm.fmuladd.f32(float %m22, float %fb, float %fb1)
+  %fb1.mul = fmul float %m21, %fg
+  %fb1 = fadd float %fb0, %fb1.mul
+  %fb2.mul = fmul float %m22, %fb
+  %fb2 = fadd float %fb1, %fb2.mul
   store float %fr2, ptr %fp0, align 4
   store float %fg2, ptr %fp1, align 4
   store float %fb2, ptr %fp2, align 4
@@ -341,14 +346,20 @@ f16_body:
   %hg = fpext half %h1 to float
   %hb = fpext half %h2 to float
   %hr0 = fmul float %m00, %hr
-  %hr1 = call float @llvm.fmuladd.f32(float %m01, float %hg, float %hr0)
-  %hr2 = call float @llvm.fmuladd.f32(float %m02, float %hb, float %hr1)
+  %hr1.mul = fmul float %m01, %hg
+  %hr1 = fadd float %hr0, %hr1.mul
+  %hr2.mul = fmul float %m02, %hb
+  %hr2 = fadd float %hr1, %hr2.mul
   %hg0 = fmul float %m10, %hr
-  %hg1 = call float @llvm.fmuladd.f32(float %m11, float %hg, float %hg0)
-  %hg2 = call float @llvm.fmuladd.f32(float %m12, float %hb, float %hg1)
+  %hg1.mul = fmul float %m11, %hg
+  %hg1 = fadd float %hg0, %hg1.mul
+  %hg2.mul = fmul float %m12, %hb
+  %hg2 = fadd float %hg1, %hg2.mul
   %hb0 = fmul float %m20, %hr
-  %hb1 = call float @llvm.fmuladd.f32(float %m21, float %hg, float %hb0)
-  %hb2 = call float @llvm.fmuladd.f32(float %m22, float %hb, float %hb1)
+  %hb1.mul = fmul float %m21, %hg
+  %hb1 = fadd float %hb0, %hb1.mul
+  %hb2.mul = fmul float %m22, %hb
+  %hb2 = fadd float %hb1, %hb2.mul
   %o0 = fptrunc float %hr2 to half
   %o1 = fptrunc float %hg2 to half
   %o2 = fptrunc float %hb2 to half
@@ -1181,7 +1192,8 @@ calc:
   %ln = call float @lml_logf(float %width)
   %last = sub i32 %nl, 1
   %lastf = sitofp i32 %last to float
-  %lod = call float @llvm.fmuladd.f32(float %ln, float f0x3FB8AA3B, float %lastf)
+  %lod.mul = fmul float %ln, f0x3FB8AA3B
+  %lod = fadd float %lastf, %lod.mul
   %gt0 = fcmp ogt float %lod, 0.0
   %lt1 = fcmp olt float %lod, 1.0
   %in_range = and i1 %gt0, %lt1
@@ -1249,9 +1261,12 @@ blend:
   %m0 = fmul float %om, %a0
   %m1 = fmul float %om, %a1
   %m2 = fmul float %om, %a2
-  %o0 = call float @llvm.fmuladd.f32(float %lod, float %b0, float %m0)
-  %o1 = call float @llvm.fmuladd.f32(float %lod, float %b1, float %m1)
-  %o2 = call float @llvm.fmuladd.f32(float %lod, float %b2, float %m2)
+  %o0.mul = fmul float %lod, %b0
+  %o0 = fadd float %m0, %o0.mul
+  %o1.mul = fmul float %lod, %b1
+  %o1 = fadd float %m1, %o1.mul
+  %o2.mul = fmul float %lod, %b2
+  %o2 = fadd float %m2, %o2.mul
   %v0 = insertvalue %struct.Vec3f poison, float %o0, 0
   %v1 = insertvalue %struct.Vec3f %v0, float %o1, 1
   %v2 = insertvalue %struct.Vec3f %v1, float %o2, 2
@@ -1283,7 +1298,8 @@ blend:
   %b = call float @mipmap_bilerp_scalar(ptr %lvl1, float %u, float %v, i32 %wrap)
   %om = fsub float 1.0, %lod
   %m = fmul float %om, %a
-  %out = call float @llvm.fmuladd.f32(float %lod, float %b, float %m)
+  %out.mul = fmul float %lod, %b
+  %out = fadd float %m, %out.mul
   ret float %out
 fallback:
   %r = call float @lml_mipmap_lookup_scalar_f32(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)

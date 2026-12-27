@@ -33,7 +33,6 @@ declare float @llvm.fabs.f32(float)
 declare float @llvm.sqrt.f32(float)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
-declare float @llvm.fmuladd.f32(float, float, float)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
@@ -358,18 +357,24 @@ entry:
   %dz = extractvalue %struct.Vec3f %rd, 2
 
   %a0 = fmul float %dx, %dx
-  %a1 = call float @llvm.fmuladd.f32(float %dy, float %dy, float %a0)
-  %a = call float @llvm.fmuladd.f32(float %dz, float %dz, float %a1)
+  %a1.mul = fmul float %dy, %dy
+  %a1 = fadd float %a0, %a1.mul
+  %a.mul = fmul float %dz, %dz
+  %a = fadd float %a1, %a.mul
   %a_bad = fcmp ule float %a, 0.0
   br i1 %a_bad, label %miss, label %solve
 solve:
   %b0 = fmul float %dx, %ox
-  %b1 = call float @llvm.fmuladd.f32(float %dy, float %oy, float %b0)
-  %b2 = call float @llvm.fmuladd.f32(float %dz, float %oz, float %b1)
+  %b1.mul = fmul float %dy, %oy
+  %b1 = fadd float %b0, %b1.mul
+  %b2.mul = fmul float %dz, %oz
+  %b2 = fadd float %b1, %b2.mul
   %b = fmul float 2.0, %b2
   %c0 = fmul float %ox, %ox
-  %c1 = call float @llvm.fmuladd.f32(float %oy, float %oy, float %c0)
-  %c2 = call float @llvm.fmuladd.f32(float %oz, float %oz, float %c1)
+  %c1.mul = fmul float %oy, %oy
+  %c1 = fadd float %c0, %c1.mul
+  %c2.mul = fmul float %oz, %oz
+  %c2 = fadd float %c1, %c2.mul
   %R2 = fmul float %R, %R
   %c = fsub float %c2, %R2
 
@@ -404,9 +409,12 @@ roots:
   br i1 %t_bad, label %miss, label %hit
 
 hit:
-  %hx = call float @llvm.fmuladd.f32(float %t, float %dx, float %ox)
-  %hy = call float @llvm.fmuladd.f32(float %t, float %dy, float %oy)
-  %hz = call float @llvm.fmuladd.f32(float %t, float %dz, float %oz)
+  %hx.mul = fmul float %t, %dx
+  %hx = fadd float %ox, %hx.mul
+  %hy.mul = fmul float %t, %dy
+  %hy = fadd float %oy, %hy.mul
+  %hz.mul = fmul float %t, %dz
+  %hz = fadd float %oz, %hz.mul
   %n0 = call %struct.Vec3f @pbrt_vec3_make(float %hx, float %hy, float %hz)
   %n1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %n0)
   %dot = call float @pbrt_vec3_dot(%struct.Vec3f %n1, %struct.Vec3f %rd)
@@ -474,7 +482,8 @@ stop_hit:
   %sx = extractvalue %struct.Vec3f %ph_s, 0
   %sy = extractvalue %struct.Vec3f %ph_s, 1
   %r2_s0 = fmul float %sx, %sx
-  %r2_s = call float @llvm.fmuladd.f32(float %sy, float %sy, float %r2_s0)
+  %r2_s.mul = fmul float %sy, %sy
+  %r2_s = fadd float %r2_s0, %r2_s.mul
   %apr2_s = fmul float %apr, %apr
   %vig_s = fcmp ogt float %r2_s, %apr2_s
   br i1 %vig_s, label %fail, label %trace_next
@@ -492,7 +501,8 @@ sph_hit:
   %hx = extractvalue %struct.Vec3f %ph_h, 0
   %hy = extractvalue %struct.Vec3f %ph_h, 1
   %r2_h0 = fmul float %hx, %hx
-  %r2_h = call float @llvm.fmuladd.f32(float %hy, float %hy, float %r2_h0)
+  %r2_h.mul = fmul float %hy, %hy
+  %r2_h = fadd float %r2_h0, %r2_h.mul
   %apr2_h = fmul float %apr, %apr
   %vig_h = fcmp ogt float %r2_h, %apr2_h
   br i1 %vig_h, label %fail, label %sph_refract
@@ -591,7 +601,8 @@ stop_hit:
   %sx = extractvalue %struct.Vec3f %ph_s, 0
   %sy = extractvalue %struct.Vec3f %ph_s, 1
   %r2_s0 = fmul float %sx, %sx
-  %r2_s = call float @llvm.fmuladd.f32(float %sy, float %sy, float %r2_s0)
+  %r2_s.mul = fmul float %sy, %sy
+  %r2_s = fadd float %r2_s0, %r2_s.mul
   %apr2_s = fmul float %apr, %apr
   %vig_s = fcmp ogt float %r2_s, %apr2_s
   br i1 %vig_s, label %fail, label %trace_next
@@ -609,7 +620,8 @@ sph_hit:
   %hx = extractvalue %struct.Vec3f %ph_h, 0
   %hy = extractvalue %struct.Vec3f %ph_h, 1
   %r2_h0 = fmul float %hx, %hx
-  %r2_h = call float @llvm.fmuladd.f32(float %hy, float %hy, float %r2_h0)
+  %r2_h.mul = fmul float %hy, %hy
+  %r2_h = fadd float %r2_h0, %r2_h.mul
   %apr2_h = fmul float %apr, %apr
   %vig_h = fcmp ogt float %r2_h, %apr2_h
   br i1 %vig_h, label %fail, label %sph_refract
@@ -729,11 +741,13 @@ solve_focus:
   %d1z = extractvalue %struct.Vec3f %d1, 2
   %no1x = fneg float %o1x
   %tf0 = fdiv float %no1x, %d1x
-  %fz0_p = call float @llvm.fmuladd.f32(float %tf0, float %d1z, float %o1z)
+  %fz0_p.mul = fmul float %tf0, %d1z
+  %fz0_p = fadd float %o1z, %fz0_p.mul
   %fz0 = fneg float %fz0_p
   %dx0 = fsub float %parax_x, %o1x
   %tp0 = fdiv float %dx0, %d1x
-  %pz0_p = call float @llvm.fmuladd.f32(float %tp0, float %d1z, float %o1z)
+  %pz0_p.mul = fmul float %tp0, %d1z
+  %pz0_p = fadd float %o1z, %pz0_p.mul
   %pz0 = fneg float %pz0_p
 
   %o2x = extractvalue %struct.Vec3f %o2, 0
@@ -741,7 +755,8 @@ solve_focus:
   %d2z = extractvalue %struct.Vec3f %d2, 2
   %dx1 = fsub float %parax_x, %o2x
   %tp1 = fdiv float %dx1, %d2x
-  %pz1_p = call float @llvm.fmuladd.f32(float %tp1, float %d2z, float %o2z)
+  %pz1_p.mul = fmul float %tp1, %d2z
+  %pz1_p = fadd float %o2z, %pz1_p.mul
   %pz1 = fneg float %pz1_p
 
   ; f = fz0 - pz0; z = -focus_dist; c = (pz1 - z - pz0)*(pz1 - z - 4*f - pz0)
@@ -787,7 +802,6 @@ entry:
   %proj_r = fmul float %rear_r, 1.5
   %proj_w = fmul float %proj_r, 2.0
   %neg_proj_r = fneg float %proj_r
-  %fx_span = fsub float %film_x1, %film_x0
   br label %loop
 
 loop:
@@ -803,8 +817,14 @@ step:
   %i64 = zext nneg i32 %i to i64
   %u0 = call float @pbrt_radical_inverse_indexed(i32 0, i64 %i64)
   %u1 = call float @pbrt_radical_inverse_indexed(i32 1, i64 %i64)
-  %rx = call float @llvm.fmuladd.f32(float %u0, float %proj_w, float %neg_proj_r)
-  %ry = call float @llvm.fmuladd.f32(float %u1, float %proj_w, float %neg_proj_r)
+  %rx.om = fsub float 1.0, %u0
+  %rx.a = fmul float %rx.om, %neg_proj_r
+  %rx.b = fmul float %u0, %proj_r
+  %rx = fadd float %rx.a, %rx.b
+  %ry.om = fsub float 1.0, %u1
+  %ry.a = fmul float %ry.om, %neg_proj_r
+  %ry.b = fmul float %u1, %proj_r
+  %ry = fadd float %ry.a, %ry.b
   %in_x0 = fcmp oge float %rx, %min_x
   %in_x1 = fcmp ole float %rx, %max_x
   %in_y0 = fcmp oge float %ry, %min_y
@@ -818,7 +838,10 @@ trace:
   %iflt = sitofp i32 %i to float
   %ihalf = fadd float %iflt, 0.5
   %t_fx = fdiv float %ihalf, 65536.0
-  %fx = call float @llvm.fmuladd.f32(float %t_fx, float %fx_span, float %film_x0)
+  %fx.om = fsub float 1.0, %t_fx
+  %fx.a = fmul float %fx.om, %film_x0
+  %fx.b = fmul float %t_fx, %film_x1
+  %fx = fadd float %fx.a, %fx.b
   %pf = call %struct.Vec3f @pbrt_vec3_make(float %fx, float 0.0, float 0.0)
   %pr = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rear_z)
   %d0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %pr, %struct.Vec3f %pf)
@@ -926,7 +949,8 @@ go:
   %rxf = sitofp i32 %rx to float
   %ryf = sitofp i32 %ry to float
   %diag_px0 = fmul float %rxf, %rxf
-  %diag_px1 = call float @llvm.fmuladd.f32(float %ryf, float %ryf, float %diag_px0)
+  %diag_px1.mul = fmul float %ryf, %ryf
+  %diag_px1 = fadd float %diag_px0, %diag_px1.mul
   %diag_px = call float @llvm.sqrt.f32(float %diag_px1)
   %diag_bad = fcmp ule float %diag_px, 0.0
   br i1 %diag_bad, label %ret_zero, label %go_diag
@@ -945,7 +969,8 @@ go_diag:
 
   ; Sample exit pupil bound for radial bin of p_sens (matching v4 SampleExitPupil)
   %rf2_0 = fmul float %fx, %fx
-  %rf2 = call float @llvm.fmuladd.f32(float %fy, float %fy, float %rf2_0)
+  %rf2.mul = fmul float %fy, %fy
+  %rf2 = fadd float %rf2_0, %rf2.mul
   %r_film = call float @llvm.sqrt.f32(float %rf2)
   %half_diag = fmul float %film_diag, 0.5
   %bin_f0 = fdiv float %r_film, %half_diag
@@ -976,8 +1001,14 @@ sample_pupil:
   %pdf_ep = fdiv float 1.0, %area
   %ux = extractvalue %struct.Vec2f %u_lens, 0
   %uy = extractvalue %struct.Vec2f %u_lens, 1
-  %plx = call float @llvm.fmuladd.f32(float %ux, float %bdx, float %bx0)
-  %ply = call float @llvm.fmuladd.f32(float %uy, float %bdy, float %by0)
+  %plx.om = fsub float 1.0, %ux
+  %plx.a = fmul float %plx.om, %bx0
+  %plx.b = fmul float %ux, %bx1
+  %plx = fadd float %plx.a, %plx.b
+  %ply.om = fsub float 1.0, %uy
+  %ply.a = fmul float %ply.om, %by0
+  %ply.b = fmul float %uy, %by1
+  %ply = fadd float %ply.a, %ply.b
   %rf_nz = fcmp one float %r_film, 0.0
   %sin_raw = fdiv float %fy, %r_film
   %cos_raw = fdiv float %fx, %r_film
@@ -985,9 +1016,11 @@ sample_pupil:
   %cos_t = select i1 %rf_nz, float %cos_raw, float 1.0
   %nsin_t = fneg float %sin_t
   %rot_x0 = fmul float %nsin_t, %ply
-  %rot_x = call float @llvm.fmuladd.f32(float %cos_t, float %plx, float %rot_x0)
+  %rot_x.mul = fmul float %cos_t, %plx
+  %rot_x = fadd float %rot_x0, %rot_x.mul
   %rot_y0 = fmul float %cos_t, %ply
-  %rot_y = call float @llvm.fmuladd.f32(float %sin_t, float %plx, float %rot_y0)
+  %rot_y.mul = fmul float %sin_t, %plx
+  %rot_y = fadd float %rot_y0, %rot_y.mul
   %p_pupil = call %struct.Vec3f @pbrt_vec3_make(float %rot_x, float %rot_y, float %rear_z)
   %d_init0 = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %p_pupil, %struct.Vec3f %p_sens)
   %d_init = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %d_init0)

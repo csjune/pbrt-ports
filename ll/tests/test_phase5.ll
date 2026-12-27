@@ -1152,7 +1152,7 @@ entry:
   call void @p5_begin(ptr @n_p5_9)
   call void @pbrt_colorspace_init_builtins()
 
-  ; 1. EqualAreaSquareToSphere FMA(-r, r, 1/2) & (cphi*r)*sq
+  ; 1. CPU v4 EqualAreaSquareToSphere: 1-Sqr(r), 2-Sqr(r) and (cphi*r)*sq
   %uv0 = insertvalue %struct.Vec2f { float f0x3B808000, float f0x3F101000 }, float f0x3B808000, 0
   %ea0 = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %uv0)
   %ea0x = extractvalue %struct.Vec3f %ea0, 0
@@ -1160,7 +1160,7 @@ entry:
   %ea0z = extractvalue %struct.Vec3f %ea0, 2
   %ok_ea0x = fcmp oeq float %ea0x, f0xBF799E9F
   %ok_ea0y = fcmp oeq float %ea0y, f0x3C5F1292
-  %ok_ea0z = fcmp oeq float %ea0z, f0xBE62C3D2
+  %ok_ea0z = fcmp oeq float %ea0z, f0xBE62C3D0
   call void @p5_chk(i1 %ok_ea0x)
   call void @p5_chk(i1 %ok_ea0y)
   call void @p5_chk(i1 %ok_ea0z)
@@ -1168,7 +1168,7 @@ entry:
   %uv1 = insertvalue %struct.Vec2f { float f0x3EFFB535, float f0x3F0FAF57 }, float f0x3EFFB535, 0
   %ea1 = call %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %uv1)
   %ea1z = extractvalue %struct.Vec3f %ea1, 2
-  %ok_ea1z = fcmp oeq float %ea1z, f0x3F7C1585
+  %ok_ea1z = fcmp oeq float %ea1z, f0x3F7C1584
   call void @p5_chk(i1 %ok_ea1z)
 
   ; 2. mat4_apply_vec with uncontracted v4 Transform::Apply(Vector3f)

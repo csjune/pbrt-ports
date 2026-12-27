@@ -20,7 +20,6 @@ SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i3
 # Test at IR level too: a backend without hardware FMA can mask the bug.
 OPTIONAL = {
     'bxdf.ll': {'hair_mp4', 'hair_np4'},
-    'media.ll': set(),
     'bssrdf.ll': {'pbrt_burley_s', 'pbrt_burley_eval_sr', 'pbrt_burley_sample_sr',
                   'pl2d_check_uniform'},
     'bvh.ll': {'mbvh8_slab_test', 'mbvh8_slab_test_aa_cold'},
@@ -29,6 +28,7 @@ OPTIONAL = {
 
 # Do not turn a v4 FMA into an optional one (or two operations).
 REQUIRED = {
+    'lights.ll': {'pbrt_equal_area_sphere_to_square': {'p6', 'p5', 'p4', 'p3', 'p2', 'phi0'}},
     'bssrdf.ll': {
         'pbrt_sample_catmull_rom_2d': {'F_3', 'F_2', 'F_1', 'Fhat', 'f_2', 'f_1', 'fhat_l'},
         'pl2d_lookup2_iso': {'res'}, 'pl2d_lookup2_aniso': {'res'},
@@ -45,12 +45,17 @@ REQUIRED = {
 
 def check_contraction(root):
     errors = []
-    for name, allowed in OPTIONAL.items():
-        path, = root.glob('lib/*/' + name)
+    files = [path for folder in ('lib', 'src') for path in (root / folder).rglob('*.ll')]
+    for name in REQUIRED.keys() - {path.name for path in files}:
+        errors.append(f'missing required module {name}')
+    for path in sorted(files):
+        name = path.name
+        allowed = OPTIONAL.get(name, set())
         required = REQUIRED.get(name, {})
         missing = {(fn, var) for fn, results in required.items() for var in results}
+        fn = None
         for number, line in enumerate(path.read_text().splitlines(), 1):
-            code = line.partition(';')[0]
+            code = line.partition(';')[0].strip()
             if code.startswith('define '):
                 fn = code.split('@', 1)[1].split('(', 1)[0]
             if 'call ' not in code:

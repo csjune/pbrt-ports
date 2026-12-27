@@ -112,8 +112,6 @@ declare float @llvm.sqrt.f32(float)
 declare <2 x float> @llvm.sqrt.v2f32(<2 x float>)
 declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)
 declare float @llvm.fma.f32(float, float, float)
-declare float @llvm.fmuladd.f32(float, float, float)
-declare <2 x float> @llvm.fmuladd.v2f32(<2 x float>, <2 x float>, <2 x float>)
 declare float @llvm.copysign.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
@@ -266,8 +264,10 @@ define dso_local %struct.Vec3f @pbrt_equal_area_square_to_sphere(%struct.Vec2f %
 entry:
   %px = extractvalue %struct.Vec2f %p, 0
   %py = extractvalue %struct.Vec2f %p, 1
-  %u = call float @llvm.fmuladd.f32(float 2.0, float %px, float -1.0)
-  %v = call float @llvm.fmuladd.f32(float 2.0, float %py, float -1.0)
+  %u.mul = fmul float 2.0, %px
+  %u = fadd float -1.0, %u.mul
+  %v.mul = fmul float 2.0, %py
+  %v = fadd float -1.0, %v.mul
   %up = call float @llvm.fabs.f32(float %u)
   %vp = call float @llvm.fabs.f32(float %v)
   %upvp = fadd float %up, %vp
@@ -280,15 +280,15 @@ entry:
   %qp1 = fadd float %q, 1.0
   %pbase = select i1 %rz, float 1.0, float %qp1
   %phi = fmul float %pbase, f0x3F490FDB ; pi/4
-  %nr = fneg float %r
-  %zmag = call float @llvm.fma.f32(float %nr, float %r, float 1.0)
+  %r2 = fmul float %r, %r
+  %zmag = fsub float 1.0, %r2
   %z = call float @llvm.copysign.f32(float %zmag, float %sd)
   %sc = call { float, float } @pbrt_fast_sincosf(float %phi)
   %sphi0 = extractvalue { float, float } %sc, 0
   %cphi0 = extractvalue { float, float } %sc, 1
   %cphi = call float @llvm.copysign.f32(float %cphi0, float %u)
   %sphi = call float @llvm.copysign.f32(float %sphi0, float %v)
-  %t2mr2 = call float @llvm.fma.f32(float %nr, float %r, float 2.0)
+  %t2mr2 = fsub float 2.0, %r2
   %sq = call float @lml_safe_sqrtf(float %t2mr2)
   %cr = fmul float %cphi, %r
   %sr = fmul float %sphi, %r
@@ -314,12 +314,12 @@ entry:
   %bdiv = fdiv float %b0, %a
   %b = select i1 %az, float 0.0, float %bdiv
   ; Horner evaluation of 6th-degree Clarberg minimax polynomial for atan(b)*2/pi
-  %p6 = call float @llvm.fmuladd.f32(float %b, float f0xBCCDF082, float f0x3D2BA368)
-  %p5 = call float @llvm.fmuladd.f32(float %b, float %p6, float f0x3DB4962E)
-  %p4 = call float @llvm.fmuladd.f32(float %b, float %p5, float f0xBE7D450E)
-  %p3 = call float @llvm.fmuladd.f32(float %b, float %p4, float f0x3BC9C25A)
-  %p2 = call float @llvm.fmuladd.f32(float %b, float %p3, float f0x3F22DFBE)
-  %phi0 = call float @llvm.fmuladd.f32(float %b, float %p2, float f0x36887C4B)
+  %p6 = call float @llvm.fma.f32(float %b, float f0xBCCDF082, float f0x3D2BA368)
+  %p5 = call float @llvm.fma.f32(float %b, float %p6, float f0x3DB4962E)
+  %p4 = call float @llvm.fma.f32(float %b, float %p5, float f0xBE7D450E)
+  %p3 = call float @llvm.fma.f32(float %b, float %p4, float f0x3BC9C25A)
+  %p2 = call float @llvm.fma.f32(float %b, float %p3, float f0x3F22DFBE)
+  %phi0 = call float @llvm.fma.f32(float %b, float %p2, float f0x36887C4B)
   %xlty = fcmp olt float %x, %y
   %omphi = fsub float 1.0, %phi0
   %phi = select i1 %xlty, float %omphi, float %phi0
@@ -1204,8 +1204,10 @@ entry:
   %b = extractvalue %struct.Vec3f %rgb, 2
   ; Approximate Y luminance (0.2126 R + 0.7152 G + 0.0722 B) * 106.856895
   %a0 = fmul float %r, f0x3E59B3D0 ; 0.2126
-  %a1 = call float @llvm.fmuladd.f32(float %g, float f0x3F371759, float %a0) ; 0.7152
-  %lum = call float @llvm.fmuladd.f32(float %b, float f0x3D93DD98, float %a1) ; 0.0722
+  %a1.mul = fmul float %g, f0x3F371759
+  %a1 = fadd float %a0, %a1.mul
+  %lum.mul = fmul float %b, f0x3D93DD98
+  %lum = fadd float %a1, %lum.mul
   ret float %lum
 }
 
@@ -4099,8 +4101,10 @@ entry:
   %dy = fsub <2 x float> %py2, %cy
   %dz = fsub <2 x float> %pz2, %cz
   %dx2 = fmul <2 x float> %dx, %dx
-  %dxy2 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %dy, <2 x float> %dy, <2 x float> %dx2)
-  %d2 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %dz, <2 x float> %dz, <2 x float> %dxy2)
+  %dxy2.mul = fmul <2 x float> %dy, %dy
+  %dxy2 = fadd <2 x float> %dx2, %dxy2.mul
+  %d2.mul = fmul <2 x float> %dz, %dz
+  %d2 = fadd <2 x float> %dxy2, %d2.mul
 
   ; Preserve the zero-distance guard without clamping finite distances.
   %d2_pos = fcmp ogt <2 x float> %d2, zeroinitializer
@@ -4125,8 +4129,10 @@ entry:
 
   ; cosTheta_w = Dot(w, wi); if (twoSided) cosTheta_w = |cosTheta_w|; clamp [-1, 1]
   %cw0 = fmul <2 x float> %wx, %wix
-  %cw1 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wy, <2 x float> %wiy, <2 x float> %cw0)
-  %cw_raw = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wz, <2 x float> %wiz, <2 x float> %cw1)
+  %cw1.mul = fmul <2 x float> %wy, %wiy
+  %cw1 = fadd <2 x float> %cw0, %cw1.mul
+  %cw_raw.mul = fmul <2 x float> %wz, %wiz
+  %cw_raw = fadd <2 x float> %cw1, %cw_raw.mul
   %acw = call <2 x float> @llvm.fabs.v2f32(<2 x float> %cw_raw)
   %is_ts = fcmp ogt <2 x float> %two_s, zeroinitializer
   %cw_ts = select <2 x i1> %is_ts, <2 x float> %acw, <2 x float> %cw_raw
@@ -4154,7 +4160,8 @@ entry:
   ; theta_x = max(0, theta_w - theta_o)
   %gt_o = fcmp ogt <2 x float> %cw, %cos_o
   %cxc0 = fmul <2 x float> %cw, %cos_o
-  %cx_sub = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %sw, <2 x float> %sin_o, <2 x float> %cxc0)
+  %cx_sub.mul = fmul <2 x float> %sw, %sin_o
+  %cx_sub = fadd <2 x float> %cxc0, %cx_sub.mul
   %sxc0 = fmul <2 x float> %sw, %cos_o
   %sxc1 = fmul <2 x float> %cw, %sin_o
   %sx_sub = fsub <2 x float> %sxc0, %sxc1
@@ -4164,15 +4171,18 @@ entry:
   ; theta' = max(0, theta_x - theta_b)
   %gt_b = fcmp ogt <2 x float> %cos_x, %cb
   %cpc0 = fmul <2 x float> %cos_x, %cb
-  %cp_sub = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %sin_x, <2 x float> %sb, <2 x float> %cpc0)
+  %cp_sub.mul = fmul <2 x float> %sin_x, %sb
+  %cp_sub = fadd <2 x float> %cpc0, %cp_sub.mul
   %cp = select <2 x i1> %gt_b, <2 x float> <float 1.0, float 1.0>, <2 x float> %cp_sub
 
   ; Account for cos(max(0, theta_i - theta_b)) at surfaces (|n| > 0)
   br i1 %has_n, label %do_norm, label %after_norm
 do_norm:
   %ci0 = fmul <2 x float> %wix, %nx2
-  %ci1 = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wiy, <2 x float> %ny2, <2 x float> %ci0)
-  %ci_raw = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %wiz, <2 x float> %nz2, <2 x float> %ci1)
+  %ci1.mul = fmul <2 x float> %wiy, %ny2
+  %ci1 = fadd <2 x float> %ci0, %ci1.mul
+  %ci_raw.mul = fmul <2 x float> %wiz, %nz2
+  %ci_raw = fadd <2 x float> %ci1, %ci_raw.mul
   %ci_abs = call <2 x float> @llvm.fabs.v2f32(<2 x float> %ci_raw)
   %ci = call <2 x float> @llvm.minnum.v2f32(<2 x float> %ci_abs, <2 x float> <float 1.0, float 1.0>)
   %ci2 = fmul <2 x float> %ci, %ci
@@ -4181,7 +4191,8 @@ do_norm:
   %si = call <2 x float> @llvm.sqrt.v2f32(<2 x float> %si2_p)
   %gt_i = fcmp ogt <2 x float> %ci, %cb
   %cic0 = fmul <2 x float> %ci, %cb
-  %cpi_sub = call <2 x float> @llvm.fmuladd.v2f32(<2 x float> %si, <2 x float> %sb, <2 x float> %cic0)
+  %cpi_sub.mul = fmul <2 x float> %si, %sb
+  %cpi_sub = fadd <2 x float> %cic0, %cpi_sub.mul
   %cpi_n = select <2 x i1> %gt_i, <2 x float> <float 1.0, float 1.0>, <2 x float> %cpi_sub
   br label %after_norm
 

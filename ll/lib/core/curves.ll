@@ -44,8 +44,6 @@ declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare float @llvm.sqrt.f32(float)
-declare float @llvm.fmuladd.f32(float, float, float)
-declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @lml_lerpf(float, float, float) memory(none)
@@ -209,9 +207,12 @@ entry:
   %rx0 = fmul float %ax, %omt
   %ry0 = fmul float %ay, %omt
   %rz0 = fmul float %az, %omt
-  %rx = call float @llvm.fmuladd.f32(float %bx, float %t, float %rx0)
-  %ry = call float @llvm.fmuladd.f32(float %by, float %t, float %ry0)
-  %rz = call float @llvm.fmuladd.f32(float %bz, float %t, float %rz0)
+  %rx.mul = fmul float %bx, %t
+  %rx = fadd float %rx0, %rx.mul
+  %ry.mul = fmul float %by, %t
+  %ry = fadd float %ry0, %ry.mul
+  %rz.mul = fmul float %bz, %t
+  %rz = fadd float %rz0, %rz.mul
   %v0 = insertvalue %struct.Vec3f undef, float %rx, 0
   %v1 = insertvalue %struct.Vec3f %v0, float %ry, 1
   %v2 = insertvalue %struct.Vec3f %v1, float %rz, 2
@@ -667,9 +668,14 @@ pack:
   %vz2 = insertelement <4 x float> %vz1, float %z2, i32 2
   %vz = insertelement <4 x float> %vz2, float %z3, i32 3
 
-  %dw = fsub float %w1, %w0
-  %wa = call float @llvm.fmuladd.f32(float %u0, float %dw, float %w0)
-  %wb = call float @llvm.fmuladd.f32(float %u1, float %dw, float %w0)
+  %wa.om = fsub float 1.0, %u0
+  %wa.a = fmul float %wa.om, %w0
+  %wa.b = fmul float %u0, %w1
+  %wa = fadd float %wa.a, %wa.b
+  %wb.om = fsub float 1.0, %u1
+  %wb.a = fmul float %wb.om, %w0
+  %wb.b = fmul float %u1, %w1
+  %wb = fadd float %wb.a, %wb.b
   %mw = call float @fmax_s(float %w0, float %w1)
   %mw_pos = fcmp ogt float %mw, 0.0
   %eps = fmul float %mw, f0x3D4CCCCD ; 0.05
@@ -790,9 +796,14 @@ use_direct:
   %mxz23 = call float @llvm.maxnum.f32(float %z2, float %z3)
   %mxz0 = call float @llvm.maxnum.f32(float %mxz01, float %mxz23)
 
-  %dw = fsub float %w1, %w0
-  %wa = call float @llvm.fmuladd.f32(float %u0, float %dw, float %w0)
-  %wb = call float @llvm.fmuladd.f32(float %u1, float %dw, float %w0)
+  %wa.om = fsub float 1.0, %u0
+  %wa.a = fmul float %wa.om, %w0
+  %wa.b = fmul float %u0, %w1
+  %wa = fadd float %wa.a, %wa.b
+  %wb.om = fsub float 1.0, %u1
+  %wb.a = fmul float %wb.om, %w0
+  %wb.b = fmul float %u1, %w1
+  %wb = fadd float %wb.a, %wb.b
   %wm = call float @llvm.maxnum.f32(float %wa, float %wb)
   %hw = fmul float %wm, 0.5
 
@@ -844,14 +855,16 @@ entry:
   %p1xy = shufflevector <4 x float> %rx, <4 x float> %ry, <4 x i32> <i32 1, i32 2, i32 5, i32 6>
   %p2xy = shufflevector <4 x float> %rx, <4 x float> %ry, <4 x i32> <i32 2, i32 3, i32 6, i32 7>
   %sxy = fadd <4 x float> %p0xy, %p2xy
-  %dxy = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %n2_4, <4 x float> %p1xy, <4 x float> %sxy)
+  %dxy.mul = fmul <4 x float> %n2_4, %p1xy
+  %dxy = fadd <4 x float> %sxy, %dxy.mul
   %axy = call <4 x float> @llvm.fabs.v4f32(<4 x float> %dxy)
 
   %p0z = shufflevector <4 x float> %rz, <4 x float> poison, <4 x i32> <i32 0, i32 1, i32 0, i32 1>
   %p1z = shufflevector <4 x float> %rz, <4 x float> poison, <4 x i32> <i32 1, i32 2, i32 1, i32 2>
   %p2z = shufflevector <4 x float> %rz, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 2, i32 3>
   %szv = fadd <4 x float> %p0z, %p2z
-  %dzv = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %n2_4, <4 x float> %p1z, <4 x float> %szv)
+  %dzv.mul = fmul <4 x float> %n2_4, %p1z
+  %dzv = fadd <4 x float> %szv, %dzv.mul
   %azv = call <4 x float> @llvm.fabs.v4f32(<4 x float> %dzv)
 
   %mall = call <4 x float> @vmax4(<4 x float> %axy, <4 x float> %azv)
@@ -984,7 +997,8 @@ leaf:
   %nc0y = fneg float %c0y
   %dx0_e = fsub float %c0x, %c1x
   %e0a = fmul float %dy0, %nc0y
-  %edge0 = call float @llvm.fmuladd.f32(float %c0x, float %dx0_e, float %e0a)
+  %edge0.mul = fmul float %c0x, %dx0_e
+  %edge0 = fadd float %e0a, %edge0.mul
   %lt_e0 = fcmp ult float %edge0, 0.0
   br i1 %lt_e0, label %pop_chk, label %chk_e1
 
@@ -993,7 +1007,8 @@ chk_e1:
   %nc3y = fneg float %c3y
   %dx1_e = fsub float %c3x, %c2x
   %e1a = fmul float %dy1, %nc3y
-  %edge1 = call float @llvm.fmuladd.f32(float %c3x, float %dx1_e, float %e1a)
+  %edge1.mul = fmul float %c3x, %dx1_e
+  %edge1 = fadd float %e1a, %edge1.mul
   %lt_e1 = fcmp ult float %edge1, 0.0
   br i1 %lt_e1, label %pop_chk, label %proj_w
 
@@ -1001,23 +1016,29 @@ proj_w:
   %sx = fsub float %c3x, %c0x
   %sy = fsub float %c3y, %c0y
   %sx2 = fmul float %sx, %sx
-  %denom = call float @llvm.fmuladd.f32(float %sy, float %sy, float %sx2)
+  %denom.mul = fmul float %sy, %sy
+  %denom = fadd float %sx2, %denom.mul
   %dz_l = fcmp ule float %denom, 0.0
   br i1 %dz_l, label %pop_chk, label %eval_hit
 
 eval_hit:
   %nc0x = fneg float %c0x
   %wn0 = fmul float %nc0x, %sx
-  %wn = call float @llvm.fmuladd.f32(float %nc0y, float %sy, float %wn0)
+  %wn.mul = fmul float %nc0y, %sy
+  %wn = fadd float %wn0, %wn.mul
   %w = fdiv float %wn, %denom
   %w_ge0 = fcmp oge float %w, 0.0
   %wc0 = select i1 %w_ge0, float %w, float 0.0
   %w_le1 = fcmp ole float %wc0, 1.0
   %wc = select i1 %w_le1, float %wc0, float 1.0
-  %ds = fsub float %s1, %s0
-  %s_hit = call float @llvm.fmuladd.f32(float %wc, float %ds, float %s0)
-  %dw_l = fsub float %w_b, %w_a
-  %hw_raw = call float @llvm.fmuladd.f32(float %wc, float %dw_l, float %w_a)
+  %s_hit.om = fsub float 1.0, %wc
+  %s_hit.a = fmul float %s_hit.om, %s0
+  %s_hit.b = fmul float %wc, %s1
+  %s_hit = fadd float %s_hit.a, %s_hit.b
+  %hw_raw.om = fsub float 1.0, %wc
+  %hw_raw.a = fmul float %hw_raw.om, %w_a
+  %hw_raw.b = fmul float %wc, %w_b
+  %hw_raw = fadd float %hw_raw.a, %hw_raw.b
   br i1 %is_rib, label %rib_w, label %chk_dist
 
 rib_w:
@@ -1040,8 +1061,10 @@ rib_w:
   br i1 %na_z, label %rib_scale, label %rib_slerp
 
 rib_slerp:
-  %rdu = fsub float %ru1, %ru0
-  %u_rib = call float @llvm.fmuladd.f32(float %s_hit, float %rdu, float %ru0)
+  %u_rib.om = fsub float 1.0, %s_hit
+  %u_rib.a = fmul float %u_rib.om, %ru0
+  %u_rib.b = fmul float %s_hit, %ru1
+  %u_rib = fadd float %u_rib.a, %u_rib.b
   %omu = fsub float 1.0, %u_rib
   %a0_s = fmul float %omu, %na
   %a1_s = fmul float %u_rib, %na
@@ -1087,7 +1110,8 @@ eval_xy:
   %pcx = call float @hsum4(<4 x float> %px_v)
   %pcy = call float @hsum4(<4 x float> %py_v)
   %pcx2 = fmul float %pcx, %pcx
-  %dist2 = call float @llvm.fmuladd.f32(float %pcy, float %pcy, float %pcx2)
+  %dist2.mul = fmul float %pcy, %pcy
+  %dist2 = fadd float %pcx2, %dist2.mul
   %hit_w2 = fmul float %hit_w, %hit_w
   %r2_lim = fmul float %hit_w2, 0.25
   %too_wide = fcmp ugt float %dist2, %r2_lim
@@ -1129,8 +1153,10 @@ update_best:
   %dpy0 = call float @hsum4(<4 x float> %dy_dv)
   %dpz0 = call float @hsum4(<4 x float> %dz_dv)
   %dl2a = fmul float %dpx0, %dpx0
-  %dl2b = call float @llvm.fmuladd.f32(float %dpy0, float %dpy0, float %dl2a)
-  %dl2 = call float @llvm.fmuladd.f32(float %dpz0, float %dpz0, float %dl2b)
+  %dl2b.mul = fmul float %dpy0, %dpy0
+  %dl2b = fadd float %dl2a, %dl2b.mul
+  %dl2.mul = fmul float %dpz0, %dpz0
+  %dl2 = fadd float %dl2b, %dl2.mul
   %dl_ok = fcmp ogt float %dl2, 0.0
   %dpx = select i1 %dl_ok, float %dpx0, float %sx
   %dpy = select i1 %dl_ok, float %dpy0, float %sy
@@ -1138,7 +1164,8 @@ update_best:
   %dist = call float @llvm.sqrt.f32(float %dist2)
   %npcy = fneg float %pcy
   %ef0 = fmul float %dpx, %npcy
-  %ef = call float @llvm.fmuladd.f32(float %pcx, float %dpy, float %ef0)
+  %ef.mul = fmul float %pcx, %dpy
+  %ef = fadd float %ef0, %ef.mul
   %dw_r = fdiv float %dist, %hit_w
   %v_pos = fadd float 0.5, %dw_r
   %v_neg = fsub float 0.5, %dw_r
@@ -1243,8 +1270,10 @@ proj_z_first:
   %vdiry = call <4 x float> @splat4(float %diry)
   %vdirz = call <4 x float> @splat4(float %dirz)
   %rz0 = fmul <4 x float> %dx, %vdirx
-  %rz1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dy, <4 x float> %vdiry, <4 x float> %rz0)
-  %rz = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dz, <4 x float> %vdirz, <4 x float> %rz1)
+  %rz1.mul = fmul <4 x float> %dy, %vdiry
+  %rz1 = fadd <4 x float> %rz0, %rz1.mul
+  %rz.mul = fmul <4 x float> %dz, %vdirz
+  %rz = fadd <4 x float> %rz1, %rz.mul
 
   %zs1 = shufflevector <4 x float> %rz, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>
   %zmn1 = call <4 x float> @vmin4(<4 x float> %rz, <4 x float> %zs1)
@@ -1286,8 +1315,10 @@ build_frame_y:
   %dx0z = fsub float %cz0a, %cz0b
 
   %dx2a = fmul float %dx0x, %dx0x
-  %dx2b = call float @llvm.fmuladd.f32(float %dx0y, float %dx0y, float %dx2a)
-  %dx2 = call float @llvm.fmuladd.f32(float %dx0z, float %dx0z, float %dx2b)
+  %dx2b.mul = fmul float %dx0y, %dx0y
+  %dx2b = fadd float %dx2a, %dx2b.mul
+  %dx2.mul = fmul float %dx0z, %dx0z
+  %dx2 = fadd float %dx2b, %dx2.mul
   %dx_ok0 = fcmp ogt float %dx2, 0.0
   %dx_ok = call i1 @llvm.expect.i1(i1 %dx_ok0, i1 true)
   br i1 %dx_ok, label %fast_proj_y, label %make_dx
@@ -1298,8 +1329,10 @@ fast_proj_y:
   %vdx0y = call <4 x float> @splat4(float %dx0y)
   %vdx0z = call <4 x float> @splat4(float %dx0z)
   %uy0 = fmul <4 x float> %dx, %vdx0x
-  %uy1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dy, <4 x float> %vdx0y, <4 x float> %uy0)
-  %uy = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dz, <4 x float> %vdx0z, <4 x float> %uy1)
+  %uy1.mul = fmul <4 x float> %dy, %vdx0y
+  %uy1 = fadd <4 x float> %uy0, %uy1.mul
+  %uy.mul = fmul <4 x float> %dz, %vdx0z
+  %uy = fadd <4 x float> %uy1, %uy.mul
 
   %uys1 = shufflevector <4 x float> %uy, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>
   %uymn1 = call <4 x float> @vmin4(<4 x float> %uy, <4 x float> %uys1)
@@ -1339,7 +1372,8 @@ make_dx:
   %use_x_fb = fcmp ogt float %adx_fb, %ady_fb
   %c_fb = select i1 %use_x_fb, float %dirx, float %diry
   %l2_fb0 = fmul float %c_fb, %c_fb
-  %l2_fb = call float @llvm.fmuladd.f32(float %dirz, float %dirz, float %l2_fb0)
+  %l2_fb.mul = fmul float %dirz, %dirz
+  %l2_fb = fadd float %l2_fb0, %l2_fb.mul
   %len_fb = call float @llvm.sqrt.f32(float %l2_fb)
   %inv_fb = fdiv float 1.0, %len_fb
   %ndirz = fneg float %dirz
@@ -1355,8 +1389,10 @@ make_dx:
   %vupy1 = call <4 x float> @splat4(float %upy1)
   %vupz1 = call <4 x float> @splat4(float %upz1)
   %by0 = fmul <4 x float> %dx, %vupx1
-  %by1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dy, <4 x float> %vupy1, <4 x float> %by0)
-  %ry_b = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dz, <4 x float> %vupz1, <4 x float> %by1)
+  %by1.mul = fmul <4 x float> %dy, %vupy1
+  %by1 = fadd <4 x float> %by0, %by1.mul
+  %ry_b.mul = fmul <4 x float> %dz, %vupz1
+  %ry_b = fadd <4 x float> %by1, %ry_b.mul
   %bys1 = shufflevector <4 x float> %ry_b, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>
   %bymn1 = call <4 x float> @vmin4(<4 x float> %ry_b, <4 x float> %bys1)
   %bymx1 = call <4 x float> @vmax4(<4 x float> %ry_b, <4 x float> %bys1)
@@ -1392,8 +1428,10 @@ proj_x:
   %vrgy = call <4 x float> @splat4(float %rgy)
   %vrgz = call <4 x float> @splat4(float %rgz)
   %rx0 = fmul <4 x float> %dx, %vrgx
-  %rx1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dy, <4 x float> %vrgy, <4 x float> %rx0)
-  %rx = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %dz, <4 x float> %vrgz, <4 x float> %rx1)
+  %rx1.mul = fmul <4 x float> %dy, %vrgy
+  %rx1 = fadd <4 x float> %rx0, %rx1.mul
+  %rx.mul = fmul <4 x float> %dz, %vrgz
+  %rx = fadd <4 x float> %rx1, %rx.mul
 
   %xs1 = shufflevector <4 x float> %rx, <4 x float> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>
   %xmn1 = call <4 x float> @vmin4(<4 x float> %rx, <4 x float> %xs1)
@@ -1466,7 +1504,10 @@ load_cp:
   %s3 = load %struct.Vec3f, ptr %s3p, align 4
 
   %du_seg = fsub float %uMax, %uMin
-  %u_raw = call float @llvm.fmuladd.f32(float %s_hit, float %du_seg, float %uMin)
+  %u_raw.om = fsub float 1.0, %s_hit
+  %u_raw.a = fmul float %u_raw.om, %uMin
+  %u_raw.b = fmul float %s_hit, %uMax
+  %u_raw = fadd float %u_raw.a, %u_raw.b
   %u_hit = call float @pbrt_clampf(float %u_raw, float %uMin, float %uMax)
   br i1 %is_pre, label %dpdu_pre, label %dpdu_full
 
@@ -1541,7 +1582,10 @@ basis_ready:
   br i1 %is_cyl, label %rot_cyl, label %dpdv_to_w
 
 rot_cyl:
-  %theta = call float @llvm.fmuladd.f32(float %v_hit, float 180.0, float -90.0)
+  %theta.om = fsub float 1.0, %v_hit
+  %theta.a = fmul float %theta.om, -90.0
+  %theta.b = fmul float %v_hit, 90.0
+  %theta = fadd float %theta.a, %theta.b
   %rad = fmul float %theta, f0x3C8EFA35 ; pi/180
   %sc_rot = call { float, float } @pbrt_fast_sincosf(float %rad)
   %s_rot = extractvalue { float, float } %sc_rot, 0

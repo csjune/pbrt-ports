@@ -353,6 +353,7 @@ pub const BVH = struct {
     alpha_meta: []align(32) AlphaTri8Meta = &.{},
 
     // Direct HotCurve leaves + optional ribbon normals side-table
+    curve_xforms: []Transform = &.{},
     hot_curves: []align(64) HotCurve = &.{},
     hot_curve_ribbon_idx: []u32 = &.{},
     curve_ribbons: []CurveRibbonData = &.{},
@@ -397,6 +398,7 @@ pub const BVH = struct {
         if (self.anim_xforms.len > 0) allocator.free(self.anim_xforms);
         if (self.multi_leaves.len > 0) allocator.free(self.multi_leaves);
         if (self.generic_refs.len > 0) allocator.free(self.generic_refs);
+        if (self.curve_xforms.len > 0) allocator.free(self.curve_xforms);
         if (self.groups.len > 0) allocator.free(self.groups);
         if (self.trimeshes.len > 0) allocator.free(self.trimeshes);
         if (self.blpmeshes.len > 0) allocator.free(self.blpmeshes);
@@ -583,6 +585,7 @@ pub const BVHBuilder = struct {
     spheres: std.ArrayList(Sphere) = .empty,
     cylinders: std.ArrayList(Cylinder) = .empty,
     disks: std.ArrayList(Disk) = .empty,
+    curve_xforms: std.ArrayList(Transform) = .empty,
     curves: std.ArrayList(Curve) = .empty,
     instances: std.ArrayList(BVHInstance) = .empty,
     has_ribbon_curves: bool = false,
@@ -599,6 +602,7 @@ pub const BVHBuilder = struct {
         self.spheres.deinit(allocator);
         self.cylinders.deinit(allocator);
         self.disks.deinit(allocator);
+        self.curve_xforms.deinit(allocator);
         self.curves.deinit(allocator);
         self.instances.deinit(allocator);
         self.* = .{};
@@ -774,7 +778,23 @@ pub const BVHBuilder = struct {
         medium_outside: i32,
         alpha_tex_id: i32,
     ) !u32 {
+        return self.addCurvesXf(allocator, curves_in, Transform.identity(), material_id, area_light_id, medium_inside, medium_outside, alpha_tex_id);
+    }
+
+    pub fn addCurvesXf(
+        self: *BVHBuilder,
+        allocator: std.mem.Allocator,
+        curves_in: []const Curve,
+        xf: Transform,
+        material_id: i32,
+        area_light_id: i32,
+        medium_inside: i32,
+        medium_outside: i32,
+        alpha_tex_id: i32,
+    ) !u32 {
         if (curves_in.len == 0) return invalid_index;
+        const xid: u32 = @intCast(self.curve_xforms.items.len);
+        try self.curve_xforms.append(allocator, xf);
         const first_cid: u32 = @intCast(self.curves.items.len);
         const gid = try self.pushGroup(allocator, .{
             .material_id = material_id,
@@ -782,7 +802,7 @@ pub const BVHBuilder = struct {
             .medium_inside = medium_inside,
             .medium_outside = medium_outside,
             .alpha_tex_id = alpha_tex_id,
-            .shape_id = 0,
+            .shape_id = xid,
             .shape_kind = .curve,
         });
 
@@ -964,7 +984,7 @@ fn builderPrimBounds(b: *const BVHBuilder, pi: u32) Bounds3 {
         .disk => b.disks.items[g.shape_id].bounds(),
         .curve => blk: {
             const seg = b.curves.items[ref.prim_id >> 6].extractSubseg(ref.prim_id & 63);
-            break :blk seg.bounds();
+            break :blk b.curve_xforms.items[g.shape_id].applyBounds(seg.bounds());
         },
         .instance => blk: {
             const inst = &b.instances.items[g.shape_id];
@@ -3378,6 +3398,7 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
     // Transfer (zero-copy when consume) or copy shape-group & referenced geometry tables
     if (consume) {
         out_bvh.groups = try b.groups.toOwnedSlice(allocator);
+        out_bvh.curve_xforms = try b.curve_xforms.toOwnedSlice(allocator);
         out_bvh.trimeshes = try b.trimeshes.toOwnedSlice(allocator);
         out_bvh.blpmeshes = try b.blpmeshes.toOwnedSlice(allocator);
         out_bvh.spheres = try b.spheres.toOwnedSlice(allocator);
@@ -3389,6 +3410,7 @@ fn bvhBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts: BuildOptions
         b.* = .{};
     } else {
         if (b.groups.items.len > 0) out_bvh.groups = try allocator.dupe(ShapeGroup, b.groups.items);
+        out_bvh.curve_xforms = try allocator.dupe(Transform, b.curve_xforms.items);
         if (b.trimeshes.items.len > 0) out_bvh.trimeshes = try allocator.dupe(*const TriangleMesh, b.trimeshes.items);
         if (b.blpmeshes.items.len > 0) out_bvh.blpmeshes = try allocator.dupe(*const BilinearPatchMesh, b.blpmeshes.items);
         if (b.spheres.items.len > 0) out_bvh.spheres = try allocator.dupe(Sphere, b.spheres.items);
@@ -3418,13 +3440,6 @@ const RayTriPrecomp = struct {
 const BVHRayTriCtx = struct {
     ray: Ray,
     rp: RayTriPrecomp = .{},
-};
-
-const BVHCurveRay = struct {
-    dir: Vec3 = .{},
-    len: Float = 0,
-    inv_len: Float = 0,
-    init: bool = false,
 };
 
 const CompactHitKind = enum(u8) {
@@ -4129,6 +4144,7 @@ const PrimTables = struct {
     spheres: []const Sphere,
     cylinders: []const Cylinder,
     disks: []const Disk,
+    curve_xforms: []const Transform,
     hot_curves: []const HotCurve,
     hot_curve_ribbon_idx: []const u32,
     curve_ribbons: []const CurveRibbonData,
@@ -4247,18 +4263,12 @@ fn intersectGenericPrim(
                 &tbl.curve_ribbons[tbl.hot_curve_ribbon_idx[hc_idx]]
             else
                 null;
-            const rl = ray.d.len();
-            if (!(rl > 0.0)) return false;
-            const inv_rl = 1.0 / rl;
-            const rdir = ray.d.scale(inv_rl);
+            const xf = &tbl.curve_xforms[g.shape_id];
             var ch: CurveHit = .{};
             if (!hc.intersectRaw(
                 rib,
                 g.alpha_tex_id,
-                ray.o,
-                rdir,
-                rl,
-                inv_rl,
+                xf,
                 cur_tmax.*,
                 alpha_fn,
                 alpha_ctx,
@@ -4267,7 +4277,7 @@ fn intersectGenericPrim(
                 if (out_si != null) &ch else null,
             )) return false;
             th = if (out_si != null) ch.t else cur_tmax.*;
-            if (out_si) |osi| osi.* = hc.fillSi(&ch, ray);
+            if (out_si) |osi| osi.* = hc.fillSi(&ch, xf, ray);
         },
         .instance => {
             const inst = &tbl.hot_instances[ref.prim_id];
@@ -4303,6 +4313,7 @@ inline fn bvhPrimTables(bvh: *const BVH) PrimTables {
         .spheres = bvh.spheres,
         .cylinders = bvh.cylinders,
         .disks = bvh.disks,
+        .curve_xforms = bvh.curve_xforms,
         .hot_curves = bvh.hot_curves,
         .hot_curve_ribbon_idx = bvh.hot_curve_ribbon_idx,
         .curve_ribbons = bvh.curve_ribbons,
@@ -4400,19 +4411,12 @@ fn bvhLeafCurveClosest(
     cur_kind: LeafKind,
     cur_meta: u8,
     ray: *const Ray,
-    cray: *BVHCurveRay,
     alpha_fn: ?AlphaEvalFn,
     alpha_ctx: ?*anyopaque,
     alpha_u: Float,
     cur_tmax: *Float,
     hit: *BVHCompactHit,
 ) void {
-    if (!cray.init) {
-        cray.len = ray.d.len();
-        cray.inv_len = 1.0 / cray.len;
-        cray.dir = ray.d.scale(cray.inv_len);
-        cray.init = true;
-    }
     var first = cur_idx;
     var count: u32 = cur_meta;
     if (cur_kind == .curve_multi) {
@@ -4432,10 +4436,7 @@ fn bvhLeafCurveClosest(
         if (hc.intersectRaw(
             rib,
             alpha_tex_id,
-            ray.o,
-            cray.dir,
-            cray.len,
-            cray.inv_len,
+            &bvh.curve_xforms[bvh.groups[hc.group()].shape_id],
             cur_tmax.*,
             alpha_fn,
             alpha_ctx,
@@ -4556,7 +4557,7 @@ fn bvhMaterializeOther(bvh: *const BVH, hit: *const BVHCompactHit, ray: *const R
         },
         .curve => {
             const hc = &bvh.hot_curves[hit.curve_idx];
-            out_si.* = hc.fillSi(&hit.curve_hit, ray.*);
+            out_si.* = hc.fillSi(&hit.curve_hit, &bvh.curve_xforms[bvh.groups[hc.group()].shape_id], ray.*);
             applyGroupMeta(out_si, &bvh.groups[hc.group()], hit.curve_idx);
         },
         .blp => {
@@ -4586,7 +4587,6 @@ inline fn bvhDispatchLeafClosest(
     cur_kind: LeafKind,
     cur_meta: u8,
     rctx: *const BVHRayTriCtx,
-    cray: *BVHCurveRay,
     alpha_fn: ?AlphaEvalFn,
     alpha_ctx: ?*anyopaque,
     alpha_u: Float,
@@ -4629,7 +4629,7 @@ inline fn bvhDispatchLeafClosest(
             }
         }
     } else if (cur_kind == .curve or cur_kind == .curve_multi) {
-        bvhLeafCurveClosest(bvh, cur_idx, cur_kind, cur_meta, &rctx.ray, cray, alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit);
+        bvhLeafCurveClosest(bvh, cur_idx, cur_kind, cur_meta, &rctx.ray, alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit);
     } else if (kind_u >= @backingInt(LeafKind.blp)) {
         bvhLeafExtClosest(bvh, cur_idx, cur_kind, cur_meta, &rctx.ray, alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit, out_si);
     }
@@ -4692,7 +4692,6 @@ fn bvhIntersectLeafOnlyRoot(
     if (hit_mask == 0) return null;
 
     const tmin_arr: [8]Float = tmin_v;
-    var cray = BVHCurveRay{};
     var hit = BVHCompactHit{};
     var out_si = SurfaceInteraction{};
     var cur_tmax = t_max;
@@ -4744,7 +4743,7 @@ fn bvhIntersectLeafOnlyRoot(
         k -= 1;
         if (items[k].t > cur_tmax) continue;
         const ln: usize = items[k].lane;
-        bvhDispatchLeafClosest(bvh, node.leaf_idx[ln], node.leaf_kind[ln], node.meta[ln], &rctx, &cray, alpha_fn, alpha_ctx, alpha_u, &cur_tmax, &hit, &out_si);
+        bvhDispatchLeafClosest(bvh, node.leaf_idx[ln], node.leaf_kind[ln], node.meta[ln], &rctx, alpha_fn, alpha_ctx, alpha_u, &cur_tmax, &hit, &out_si);
     }
 
     if (hit.kind == .none) return null;
@@ -4776,7 +4775,6 @@ fn bvhIntersectImpl(
     const use_fast_slab = m.cfFabs(inv_d4[0]) < 1e18 and m.cfFabs(inv_d4[1]) < 1e18 and m.cfFabs(inv_d4[2]) < 1e18;
     const ray_o4 = Float4{ ray.o.x, ray.o.y, ray.o.z, 0.0 };
     const off = nodeSlabOffsets(neg_x, neg_y, neg_z);
-    var cray = BVHCurveRay{};
 
     var stack_buf: [128]BVHStackItem = undefined;
     var stk: []BVHStackItem = &stack_buf;
@@ -4866,7 +4864,7 @@ fn bvhIntersectImpl(
                 continue;
             }
         } else {
-            bvhDispatchLeafClosest(bvh, cur_idx, cur_kind, cur_meta, &rctx, &cray, alpha_fn, alpha_ctx, alpha_u, &cur_tmax, &hit, &out_si);
+            bvhDispatchLeafClosest(bvh, cur_idx, cur_kind, cur_meta, &rctx, alpha_fn, alpha_ctx, alpha_u, &cur_tmax, &hit, &out_si);
         }
 
         // Pop next unpruned stack entry
@@ -4896,7 +4894,6 @@ fn bvhLeafExtAny(
     cur_kind: LeafKind,
     cur_meta: u8,
     ray: *const Ray,
-    cray: *BVHCurveRay,
     alpha_fn: ?AlphaEvalFn,
     alpha_ctx: ?*anyopaque,
     alpha_u: Float,
@@ -4904,12 +4901,6 @@ fn bvhLeafExtAny(
 ) bool {
     switch (cur_kind) {
         .curve, .curve_multi => {
-            if (!cray.init) {
-                cray.len = ray.d.len();
-                cray.inv_len = 1.0 / cray.len;
-                cray.dir = ray.d.scale(cray.inv_len);
-                cray.init = true;
-            }
             var first = cur_idx;
             var count: u32 = cur_meta;
             if (cur_kind == .curve_multi) {
@@ -4925,7 +4916,7 @@ fn bvhLeafExtAny(
                 else
                     null;
                 const alpha_tex_id: i32 = if (hc.hasAlpha()) bvh.groups[hc.group()].alpha_tex_id else -1;
-                if (hc.intersectRaw(rib, alpha_tex_id, ray.o, cray.dir, cray.len, cray.inv_len, t_max, alpha_fn, alpha_ctx, ray.*, alpha_u, null)) {
+                if (hc.intersectRaw(rib, alpha_tex_id, &bvh.curve_xforms[bvh.groups[hc.group()].shape_id], t_max, alpha_fn, alpha_ctx, ray.*, alpha_u, null)) {
                     return true;
                 }
             }
@@ -4983,7 +4974,6 @@ inline fn bvhDispatchLeafAny(
     cur_kind: LeafKind,
     cur_meta: u8,
     rctx: *const BVHRayTriCtx,
-    cray: *BVHCurveRay,
     alpha_fn: ?AlphaEvalFn,
     alpha_ctx: ?*anyopaque,
     alpha_u: Float,
@@ -5025,7 +5015,7 @@ inline fn bvhDispatchLeafAny(
         }
         return false;
     }
-    return bvhLeafExtAny(bvh, cur_idx, cur_kind, cur_meta, &rctx.ray, cray, alpha_fn, alpha_ctx, alpha_u, t_max);
+    return bvhLeafExtAny(bvh, cur_idx, cur_kind, cur_meta, &rctx.ray, alpha_fn, alpha_ctx, alpha_u, t_max);
 }
 
 fn bvhIntersectPLeafOnlyRoot(
@@ -5051,11 +5041,10 @@ fn bvhIntersectPLeafOnlyRoot(
     } else evalCwbvh8NodeSlow(node, ray, t_max, null);
     if (hit_mask == 0) return false;
 
-    var cray = BVHCurveRay{};
     while (hit_mask != 0) {
         const ln: usize = @ctz(hit_mask);
         hit_mask &= hit_mask - 1;
-        if (bvhDispatchLeafAny(bvh, node.leaf_idx[ln], node.leaf_kind[ln], node.meta[ln], &rctx, &cray, alpha_fn, alpha_ctx, alpha_u, t_max)) {
+        if (bvhDispatchLeafAny(bvh, node.leaf_idx[ln], node.leaf_kind[ln], node.meta[ln], &rctx, alpha_fn, alpha_ctx, alpha_u, t_max)) {
             return true;
         }
     }
@@ -5086,7 +5075,6 @@ fn bvhIntersectPImpl(
     const use_fast_slab = m.cfFabs(inv_d4[0]) < 1e18 and m.cfFabs(inv_d4[1]) < 1e18 and m.cfFabs(inv_d4[2]) < 1e18;
     const ray_o4 = Float4{ ray.o.x, ray.o.y, ray.o.z, 0.0 };
     const off = nodeSlabOffsets(neg_x, neg_y, neg_z);
-    var cray = BVHCurveRay{};
 
     var stack_buf: [128]BVHStackItemP = undefined;
     var stk: []BVHStackItemP = &stack_buf;
@@ -5125,7 +5113,7 @@ fn bvhIntersectPImpl(
                 continue;
             }
         } else {
-            if (bvhDispatchLeafAny(bvh, cur_idx, cur_kind, cur_meta, &rctx, &cray, alpha_fn, alpha_ctx, alpha_u, t_max)) {
+            if (bvhDispatchLeafAny(bvh, cur_idx, cur_kind, cur_meta, &rctx, alpha_fn, alpha_ctx, alpha_u, t_max)) {
                 return true;
             }
         }
@@ -5385,6 +5373,7 @@ pub const KdTree = struct {
     cylinders: []Cylinder = &.{},
     disks: []Disk = &.{},
 
+    curve_xforms: []Transform = &.{},
     hot_curves: []align(64) HotCurve = &.{},
     hot_curve_ribbon_idx: []u32 = &.{},
     curve_ribbons: []CurveRibbonData = &.{},
@@ -5395,6 +5384,7 @@ pub const KdTree = struct {
         if (self.nodes.len > 0) allocator.free(self.nodes);
         if (self.prim_indices.len > 0) allocator.free(self.prim_indices);
         if (self.prim_refs.len > 0) allocator.free(self.prim_refs);
+        if (self.curve_xforms.len > 0) allocator.free(self.curve_xforms);
         if (self.groups.len > 0) allocator.free(self.groups);
         if (self.trimeshes.len > 0) allocator.free(self.trimeshes);
         if (self.blpmeshes.len > 0) allocator.free(self.blpmeshes);
@@ -5425,6 +5415,7 @@ pub const KdTree = struct {
             .spheres = self.spheres,
             .cylinders = self.cylinders,
             .disks = self.disks,
+            .curve_xforms = self.curve_xforms,
             .hot_curves = self.hot_curves,
             .hot_curve_ribbon_idx = self.hot_curve_ribbon_idx,
             .curve_ribbons = self.curve_ribbons,
@@ -5846,6 +5837,7 @@ fn kdTreeBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts_in: KdTree
 
     if (consume) {
         out.groups = try b.groups.toOwnedSlice(allocator);
+        out.curve_xforms = try b.curve_xforms.toOwnedSlice(allocator);
         out.trimeshes = try b.trimeshes.toOwnedSlice(allocator);
         out.blpmeshes = try b.blpmeshes.toOwnedSlice(allocator);
         out.spheres = try b.spheres.toOwnedSlice(allocator);
@@ -5857,6 +5849,7 @@ fn kdTreeBuildImpl(b: *BVHBuilder, allocator: std.mem.Allocator, opts_in: KdTree
         b.* = .{};
     } else {
         if (b.groups.items.len > 0) out.groups = try allocator.dupe(ShapeGroup, b.groups.items);
+        out.curve_xforms = try allocator.dupe(Transform, b.curve_xforms.items);
         if (b.trimeshes.items.len > 0) out.trimeshes = try allocator.dupe(*const TriangleMesh, b.trimeshes.items);
         if (b.blpmeshes.items.len > 0) out.blpmeshes = try allocator.dupe(*const BilinearPatchMesh, b.blpmeshes.items);
         if (b.spheres.items.len > 0) out.spheres = try allocator.dupe(Sphere, b.spheres.items);

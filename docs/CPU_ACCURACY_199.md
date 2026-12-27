@@ -340,6 +340,32 @@ observed in C# (FP64 exact). C and Zig measured ~0.00019474, LL ~0.00016030
 in both precisions. These are separate implementations; image differences alone
 do not identify which operation diverges. The real hair windows still differ.
 
+#### Parent-space follow-up: C, Zig and C# (#265)
+
+The new split-parent tests failed on the previous implementations. C and Zig
+now retain parent control points and endpoint widths, share the object transform
+per batch and use the v4 ray frame, subdivision, widths and parent derivative.
+C# compact leaves borrow the parent and use the same kernel as ordinary curves.
+This includes the interval origin adjustment even with the identity transform.
+The rotation probe now measures 3.77420e-6 / 3.77795e-6 (C and Zig FP32 / FP64)
+and zero in both C# builds. With `Scale 1 1.5 0.7` before the rotation, the
+largest of the six errors is 5.46e-6; C# differs in one FP32 channel and zero
+FP64 channels. These are MAEs, not claims of complete path identity.
+
+Same 64×64 windows as above; linear RGB MAE vs matching v4, not full images.
+C# has no matching frozen pre-change crop in this comparison.
+
+| Scene | Seed | C before | Zig before | C and Zig after | C# after |
+|---|---:|---:|---:|---:|---:|
+| hair | 0 | 1.300715 | 1.314888 | 0.826210 | 0.315549 |
+| hair | 1 | 1.313261 | 1.269011 | 0.891274 | 0.318046 |
+| bunny-fur | 0 | 0.386322 | 0.386322 | 0.356624 | 0.300917 |
+| bunny-fur | 1 | 0.382844 | 0.382844 | 0.357465 | 0.293828 |
+
+All three passed both precision suites (C# 629 / 562 passed, 14 FP64 skips),
+588 finite scene comparisons at the two existing budgets and 24 matching
+port repeat pairs. The original v4 mix repeat differences remain as in #198.
+
 ### Coating and glass path controls (#266)
 
 These are non-PGO **8×8 per-sample trace windows**, not new full-image scores.

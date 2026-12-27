@@ -675,6 +675,44 @@ static void test_analytic_shapes_and_blp(void) {
  * ============================================================================ */
 
 static void test_curves_and_568_fix(void) {
+    /* v4 Curve::Intersect, split parent, varying width and a non-unit ray. */
+    for (int kind = 0; kind < 2; ++kind) {
+        Vec3f parent[4] = {{-1,0,0},{-0.4f,0.35f,0.3f},{0.4f,-0.2f,-0.1f},{1,0,0.2f}};
+        PbrtCurve c = pbrt_curve_make(parent, 0.25f, 0.08f,
+            kind ? PBRT_CURVE_CYLINDER : PBRT_CURVE_FLAT, nullptr, 0, 1, 2, false, false);
+        PbrtBVHBuilder builder;
+        pbrt_bvh_builder_init(&builder);
+        pbrt_bvh_builder_add_curves(&builder, &c, 1, 11, -1, -1, -1, -1);
+        PbrtBVH packed = {};
+        EXPECT_TRUE(pbrt_bvh_build(&builder, &packed));
+        for (int i = 0; i < 8; ++i) {
+            Ray r = ray_make(vec3(-0.37f, 0.14f + (f32)i * 0.025f, -1.5f), vec3(0.17f, -0.08f, 1.2f), 0, -1);
+            SurfaceInteraction h;
+            Float t = 0;
+            bool ok = pbrt_bvh_intersect(&packed, r, 10, nullptr, nullptr, 0, &h, &t);
+            EXPECT_TRUE(ok == (i < 6));
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&packed, r, 10, nullptr, nullptr, 0) == ok);
+            if (!ok) continue;
+            EXPECT_TRUE(!pbrt_bvh_intersect_p(&packed, r, t - PBRT_F(0.00001), nullptr, nullptr, 0));
+            EXPECT_TRUE(pbrt_bvh_intersect_p(&packed, r, t + PBRT_F(0.00001), nullptr, nullptr, 0));
+            PbrtCurve part;
+            pbrt_curve_extract_subseg(&c, 1, &part);
+            Float direct_t = 0;
+            EXPECT_TRUE(pbrt_curve_intersect(&part, r, 10, nullptr, nullptr, -1, 0, nullptr, &direct_t));
+            EXPECT_TRUE(t == direct_t);
+            if (i == 0) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+                EXPECT_TRUE(t == 0x1.56c1a2881f44ap+0);
+                EXPECT_TRUE(h.dpdu.x == 0x1.0c1ea3ed7dbcap+1);
+#else
+                EXPECT_TRUE(t == 0x1.56c1ap+0f);
+                EXPECT_TRUE(h.dpdu.x == 0x1.0c1ea4p+1f);
+#endif
+            }
+        }
+        pbrt_bvh_destroy(&packed);
+        pbrt_bvh_builder_destroy(&builder);
+    }
     /* Vertical cylinder curve along Y at z=5, width=1.0 (radius=0.5) */
     Vec3f cp[4] = {
         { PBRT_F(0.0), -PBRT_F(2.0), PBRT_F(5.0) },

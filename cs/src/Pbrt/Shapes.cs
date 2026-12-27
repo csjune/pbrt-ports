@@ -2041,11 +2041,33 @@ public sealed class Curve : Shape
 
     // (pbrt passes a null ShapeIntersection pointer for IntersectP();
     // _wantSi_ is false then.)
+    // Stack-only view shared by ordinary shapes and packed MBVH8 leaves. A packed
+    // segment borrows its parent's object-space control points without allocating a Shape.
+    internal readonly ref struct Segment(ReadOnlySpan<Point3f> cp, Float w0, Float w1,
+                                         CurveType kind, Transform render, Transform obj, bool reverse,
+                                         CurveCommon? ribbon = null)
+    {
+        internal readonly ReadOnlySpan<Point3f> cpObj = cp;
+        internal readonly Float width0 = w0, width1 = w1;
+        internal readonly CurveType type = kind;
+        internal readonly Transform renderFromObject = render, objectFromRender = obj;
+        internal readonly bool flip = reverse ^ render.SwapsHandedness();
+        internal readonly CurveCommon? Ribbon = ribbon;
+    }
+
     private bool IntersectRay(in Ray r, Float tMax, ref bool hasHit, ref ShapeIntersection si, bool wantSi)
+    {
+        Segment parent = new(common.cpObj, common.width[0], common.width[1], common.type,
+                             common.renderFromObject, common.objectFromRender, common.reverseOrientation, common);
+        return IntersectSegment(in parent, uMin, uMax, in r, tMax, ref hasHit, ref si, wantSi);
+    }
+
+    internal static bool IntersectSegment(in Segment common, Float uMin, Float uMax, in Ray r, Float tMax,
+                                          ref bool hasHit, ref ShapeIntersection si, bool wantSi)
     {
         nCurveHits.Denom();
         // Transform _Ray_ to curve's object space
-        Ray ray = common.objectFromRender.Apply(r);
+        Ray ray = common.objectFromRender.ApplyCurveRay(r);
 
         // Get object-space control points for curve segment, _cpObj_
         Array4<Point3f> cpObj = CubicBezierControlPoints(common.cpObj, uMin, uMax);
@@ -2061,8 +2083,8 @@ public sealed class Curve : Shape
                             ApplyMatrixPoint(in rayFromObjectM, cpObj[3])];
 
         // Test ray against bound of projected control points
-        Float maxWidth = FMath.Max(Lerp(uMin, common.width[0], common.width[1]),
-                                   Lerp(uMax, common.width[0], common.width[1]));
+        Float maxWidth = FMath.Max(Lerp(uMin, common.width0, common.width1),
+                                   Lerp(uMax, common.width0, common.width1));
         Bounds3f curveBounds = Union(new Bounds3f(cp[0], cp[1]), new Bounds3f(cp[2], cp[3]));
         curveBounds = Expand(curveBounds, 0.5f * maxWidth);
         Bounds3f rayBounds = new(new Point3f(0, 0, 0), new Point3f(0, 0, Length(ray.d) * tMax));
@@ -2078,18 +2100,18 @@ public sealed class Curve : Shape
         int maxDepth = 0;
         if (L0 > 0)
         {
-            Float eps = FMath.Max(common.width[0], common.width[1]) * .05f; // width / 20
+            Float eps = FMath.Max(common.width0, common.width1) * .05f; // width / 20
             // Compute log base 4 by dividing log2 in half.
             int r0 = Log2Int(1.41421356237f * 6f * L0 / (8f * eps)) / 2;
             maxDepth = Clamp(r0, 0, 10);
         }
 
         // Recursively test for ray--curve intersection
-        return RecursiveIntersect(ray, tMax, cp, in objectFromRayM, in rayFromObjectM, uMin, uMax, maxDepth, ref hasHit, ref si, wantSi);
+        return RecursiveIntersect(in common, ray, tMax, cp, in objectFromRayM, in rayFromObjectM, uMin, uMax, maxDepth, ref hasHit, ref si, wantSi);
     }
 
     [SkipLocalsInit]
-    private bool RecursiveIntersect(in Ray ray, Float tMax, ReadOnlySpan<Point3f> cp,
+    private static bool RecursiveIntersect(in Segment common, in Ray ray, Float tMax, ReadOnlySpan<Point3f> cp,
                                     in SquareMatrix4 objectFromRayM, in SquareMatrix4 rayFromObjectM,
                                     Float u0, Float u1, int depth, ref bool hasHit, ref ShapeIntersection si, bool wantSi)
     {
@@ -2103,8 +2125,8 @@ public sealed class Curve : Shape
             for (int seg = 0; seg < 2; ++seg)
             {
                 // Check ray against curve segment's bounding box
-                Float maxWidth = FMath.Max(Lerp(u[seg], common.width[0], common.width[1]),
-                                           Lerp(u[seg + 1], common.width[0], common.width[1]));
+                Float maxWidth = FMath.Max(Lerp(u[seg], common.width0, common.width1),
+                                           Lerp(u[seg + 1], common.width0, common.width1));
                 ReadOnlySpan<Point3f> cps = cpSplit.Slice(3 * seg, 4);
                 Bounds3f curveBounds = Union(new Bounds3f(cps[0], cps[1]), new Bounds3f(cps[2], cps[3]));
                 curveBounds = Expand(curveBounds, 0.5f * maxWidth);
@@ -2113,7 +2135,7 @@ public sealed class Curve : Shape
                     continue;
 
                 // Recursively test ray-segment intersection
-                bool hit = RecursiveIntersect(ray, tMax, cps, in objectFromRayM, in rayFromObjectM, u[seg], u[seg + 1], depth - 1, ref hasHit, ref si,
+                bool hit = RecursiveIntersect(in common, ray, tMax, cps, in objectFromRayM, in rayFromObjectM, u[seg], u[seg + 1], depth - 1, ref hasHit, ref si,
                                               wantSi);
                 if (hit && !wantSi)
                     return true;
@@ -2143,18 +2165,19 @@ public sealed class Curve : Shape
 
             // Compute $u$ coordinate of curve intersection point and _hitWidth_
             Float u = Clamp(Lerp(w, u0, u1), u0, u1);
-            Float hitWidth = Lerp(u, common.width[0], common.width[1]);
+            Float hitWidth = Lerp(u, common.width0, common.width1);
             Normal3f nHit = default;
             if (common.type == CurveType.Ribbon)
             {
                 // Scale _hitWidth_ based on ribbon orientation
-                if (common.normalAngle == 0)
-                    nHit = common.n[0];
+                CurveCommon ribbon = common.Ribbon!;
+                if (ribbon.normalAngle == 0)
+                    nHit = ribbon.n[0];
                 else
                 {
-                    Float sin0 = FMath.Sin((1 - u) * common.normalAngle) * common.invSinNormalAngle;
-                    Float sin1 = FMath.Sin(u * common.normalAngle) * common.invSinNormalAngle;
-                    nHit = sin0 * common.n[0] + sin1 * common.n[1];
+                    Float sin0 = FMath.Sin((1 - u) * ribbon.normalAngle) * ribbon.invSinNormalAngle;
+                    Float sin1 = FMath.Sin(u * ribbon.normalAngle) * ribbon.invSinNormalAngle;
+                    nHit = sin0 * ribbon.n[0] + sin1 * ribbon.n[1];
                 }
                 hitWidth *= AbsDot(nHit, ray.d) / rayLength;
             }
@@ -2207,7 +2230,7 @@ public sealed class Curve : Shape
                 // Compute error bounds for curve intersection
                 Vector3f pError = new(hitWidth, hitWidth, hitWidth);
 
-                bool flipNormal = common.reverseOrientation ^ common.transformSwapsHandedness;
+                bool flipNormal = common.flip;
                 Point3fi pi = new(ray.At(tHit), pError);
                 SurfaceInteraction intr = new(pi, new Point2f(u, v), -ray.d, dpdu, dpdv, new Normal3f(),
                                               new Normal3f(), ray.time, flipNormal);
@@ -2487,18 +2510,14 @@ public sealed class Curve : Shape
         if (nSegments <= 0)
             return false;
 
-        bool isIdentity = renderFromObject.IsIdentity();
-        float scale = 1f;
-        bool canHot = alpha == null && areaLights == null && type != CurveType.Ribbon &&
-                      !renderFromObject.SwapsHandedness() &&
-                      MBVH8Tree.IsRigidUniformScale(renderFromObject, out scale);
+        bool canHot = alpha == null && areaLights == null && type != CurveType.Ribbon;
 
         ReadOnlySpan<Point3f> cpa = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(cp);
         int cpOffset = 0;
 
         if (canHot)
         {
-            int styleIdx = batch.AddCurveStyle(type, reverseOrientation, isIdentity,
+            int styleIdx = batch.AddCurveStyle(type, reverseOrientation, renderFromObject,
                                                material, in mediumInterface, hasMediumInterface);
             int nSplits = 1 << sd;
             for (int seg = 0; seg < nSegments; ++seg)
@@ -2528,14 +2547,9 @@ public sealed class Curve : Shape
                     ++cpOffset;
                 }
 
-                Point3f p0 = isIdentity ? segCpBezier[0] : renderFromObject.Apply(segCpBezier[0]);
-                Point3f p1 = isIdentity ? segCpBezier[1] : renderFromObject.Apply(segCpBezier[1]);
-                Point3f p2 = isIdentity ? segCpBezier[2] : renderFromObject.Apply(segCpBezier[2]);
-                Point3f p3 = isIdentity ? segCpBezier[3] : renderFromObject.Apply(segCpBezier[3]);
-                float sw0 = Lerp(seg / (float)nSegments, width0, width1) * scale;
-                float sw1 = Lerp((seg + 1) / (float)nSegments, width0, width1) * scale;
-                float maxWidthEps = MathF.Max(sw0, sw1) * 0.05f;
-                batch.AddCurveParent(p0, p1, p2, p3, sw0, sw1, maxWidthEps, sd, styleIdx);
+                float sw0 = Lerp(seg / (float)nSegments, width0, width1);
+                float sw1 = Lerp((seg + 1) / (float)nSegments, width0, width1);
+                batch.AddCurveParent(segCpBezier[0], segCpBezier[1], segCpBezier[2], segCpBezier[3], sw0, sw1, sd, styleIdx);
             }
 
             RecordBatchStats(nSegments, nSplits);

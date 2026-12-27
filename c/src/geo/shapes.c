@@ -2353,17 +2353,9 @@ i32 pbrt_curve_split(const PbrtCurve *src, PbrtCurve *out_segs) {
         PbrtCurve seg = *src;
         Float a = src->u_min + (Float)i * du;
         Float b = (i + 1 == n_segs) ? src->u_max : (src->u_min + (Float)(i + 1) * du);
-        if (src->flags & PBRT_CURVE_FLAG_PREBLOSSOMED) {
-            Float s0 = (Float)i / (Float)n_segs;
-            Float s1 = (Float)(i + 1) / (Float)n_segs;
-            pbrt_curve_cubic_subseg(src->cp, s0, s1, seg.cp);
-        } else {
-            pbrt_curve_cubic_subseg(src->cp, a, b, seg.cp);
-        }
         seg.u_min = a;
         seg.u_max = b;
         seg.split_depth = 0;
-        seg.flags |= PBRT_CURVE_FLAG_PREBLOSSOMED;
         out_segs[i] = seg;
     }
     return n_segs;
@@ -2379,34 +2371,17 @@ void pbrt_curve_extract_subseg(const PbrtCurve *parent, u32 seg_idx, PbrtCurve *
     PbrtCurve seg = *parent;
     Float a = parent->u_min + (Float)seg_idx * du;
     Float b = (seg_idx + 1u == n_segs) ? parent->u_max : (parent->u_min + (Float)(seg_idx + 1u) * du);
-    if (parent->flags & PBRT_CURVE_FLAG_PREBLOSSOMED) {
-        Float s0 = (Float)seg_idx / (Float)n_segs;
-        Float s1 = (Float)(seg_idx + 1u) / (Float)n_segs;
-        pbrt_curve_cubic_subseg(parent->cp, s0, s1, seg.cp);
-    } else {
-        pbrt_curve_cubic_subseg(parent->cp, a, b, seg.cp);
-    }
     seg.u_min = a;
     seg.u_max = b;
     seg.split_depth = 0;
-    seg.flags |= PBRT_CURVE_FLAG_PREBLOSSOMED;
     *out_seg = seg;
 }
 
 void pbrt_curve_pack_hot(const PbrtCurve *src, u32 group_id, bool has_alpha,
                          PbrtHotCurve *out_hot, PbrtCurveRibbonData *out_ribbon) {
-    Vec3f seg_cp[4];
-    const Vec3f *cp = src->cp;
-    if (!(src->flags & PBRT_CURVE_FLAG_PREBLOSSOMED) &&
-        !(src->u_min == PBRT_F(0.0) && src->u_max == PBRT_F(1.0))) {
-        pbrt_curve_cubic_subseg(src->cp, src->u_min, src->u_max, seg_cp);
-        cp = seg_cp;
-    }
-    out_hot->cp_x = (Float4){ cp[0].x, cp[1].x, cp[2].x, cp[3].x };
-    out_hot->cp_y = (Float4){ cp[0].y, cp[1].y, cp[2].y, cp[3].y };
-    out_hot->cp_z = (Float4){ cp[0].z, cp[1].z, cp[2].z, cp[3].z };
-    out_hot->width[0] = cf_lerp(src->u_min, src->width[0], src->width[1]);
-    out_hot->width[1] = cf_lerp(src->u_max, src->width[0], src->width[1]);
+    for (int i = 0; i < 4; ++i) out_hot->cp[i] = src->cp[i];
+    out_hot->width[0] = src->width[0];
+    out_hot->width[1] = src->width[1];
 
     i32 u0_i = i32_clamp((i32)cf_floor(src->u_min * PBRT_F(65536.0) + PBRT_F(0.5)), 0, 65535);
     i32 u1_i = i32_clamp((i32)cf_floor(src->u_max * PBRT_F(65536.0) + PBRT_F(0.5)), u0_i + 1, 65536);
@@ -2431,7 +2406,7 @@ void pbrt_curve_pack_hot(const PbrtCurve *src, u32 group_id, bool has_alpha,
 Bounds3f pbrt_curve_bounds(const PbrtCurve *c) {
     Vec3f seg[4];
     const Vec3f *cp = c->cp;
-    if (!(c->flags & PBRT_CURVE_FLAG_PREBLOSSOMED) && !(c->u_min == PBRT_F(0.0) && c->u_max == PBRT_F(1.0))) {
+    if (!(c->u_min == PBRT_F(0.0) && c->u_max == PBRT_F(1.0))) {
         pbrt_curve_cubic_subseg(c->cp, c->u_min, c->u_max, seg);
         cp = seg;
     }
@@ -2447,7 +2422,7 @@ Bounds3f pbrt_curve_bounds(const PbrtCurve *c) {
 Float pbrt_curve_area(const PbrtCurve *c) {
     Vec3f seg[4];
     const Vec3f *cp = c->cp;
-    if (!(c->flags & PBRT_CURVE_FLAG_PREBLOSSOMED) && !(c->u_min == PBRT_F(0.0) && c->u_max == PBRT_F(1.0))) {
+    if (!(c->u_min == PBRT_F(0.0) && c->u_max == PBRT_F(1.0))) {
         pbrt_curve_cubic_subseg(c->cp, c->u_min, c->u_max, seg);
         cp = seg;
     }
@@ -2457,337 +2432,160 @@ Float pbrt_curve_area(const PbrtCurve *c) {
     return len * PBRT_F(0.5) * (wa + wb);
 }
 
-PBRT_INLINE void subdiv_bezier4(Float4 p, Float4 *left, Float4 *right) {
-    const Float4 half = v4_splat(PBRT_F(0.5));
-    Float4 p1  = __builtin_shufflevector(p, p, 1, 2, 3, 3);
-    Float4 m1  = (p + p1) * half;                           /* [p01, p12, p23, p3] */
-    Float4 m1s = __builtin_shufflevector(m1, m1, 1, 2, 2, 3);
-    Float4 m2  = (m1 + m1s) * half;                         /* [p012, p123, p23, p3] */
-    Float4 m2s = __builtin_shufflevector(m2, m2, 1, 1, 2, 3);
-    Float4 r   = (m2 + m2s) * half;                         /* [pMid, p123, p23, p3] */
-    Float4 l01 = __builtin_shufflevector(p, m1, 0, 4, 0, 4);
-    Float4 l23 = __builtin_shufflevector(m2, r, 0, 4, 0, 4);
-    *left  = __builtin_shufflevector(l01, l23, 0, 1, 4, 5);
-    *right = r;
+/* Keep the original parent parameterization through all recursive splits. */
+static Vec3f curve_eval(const Vec3f p[4], Float u, Vec3f *deriv) {
+    Vec3f a = v3_lerp(u, p[0], p[1]), b = v3_lerp(u, p[1], p[2]), c = v3_lerp(u, p[2], p[3]);
+    Vec3f l = v3_lerp(u, a, b), r = v3_lerp(u, b, c), d = v3_sub(r, l);
+    *deriv = v3_len_sq(d) > 0 ? v3_scale(d, 3) : v3_sub(p[3], p[0]);
+    return v3_lerp(u, l, r);
 }
 
-PBRT_INLINE bool curve_overlaps_ray4(Float4 vx, Float4 vy, Float4 vz, Float hw, Float z_max, Float *out_minz) {
-    if (v4_hmin(vy) > hw || v4_hmax(vy) < -hw) return false;
-    if (v4_hmin(vx) > hw || v4_hmax(vx) < -hw) return false;
-    Float mnz = v4_hmin(vz);
-    if (mnz > z_max + hw || v4_hmax(vz) < -hw) return false;
-    *out_minz = mnz;
-    return true;
-}
-
-PBRT_NOINLINE PBRT_COLD static bool curve_subdiv_hot(
-    Float4 rx, Float4 ry, Float4 rz,
-    const PbrtHotCurve *hc, const PbrtCurveRibbonData *ribbon,
-    i32 alpha_tex_id,
-    Vec3f ex, Vec3f ey, Vec3f ez,
-    Float ray_len, Float inv_rl, Float t_max,
-    PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Ray orig_ray, Float alpha_u,
-    PbrtCurveHit *out_hit) {
-
-    /* Vectorized L0 = max_{i in 0..1, c in x..z} |cp[i].c - 2*cp[i+1].c + cp[i+2].c| */
-    Float4 n2 = v4_splat(-PBRT_F(2.0));
-    Float4 p0xy = __builtin_shufflevector(rx, ry, 0, 1, 4, 5);
-    Float4 p1xy = __builtin_shufflevector(rx, ry, 1, 2, 5, 6);
-    Float4 p2xy = __builtin_shufflevector(rx, ry, 2, 3, 6, 7);
-    Float4 axy  = v4_abs(v4_fma(n2, p1xy, p0xy + p2xy));
-
-    Float4 p0z = __builtin_shufflevector(rz, rz, 0, 1, 0, 1);
-    Float4 p1z = __builtin_shufflevector(rz, rz, 1, 2, 1, 2);
-    Float4 p2z = __builtin_shufflevector(rz, rz, 2, 3, 2, 3);
-    Float4 az  = v4_abs(v4_fma(n2, p1z, p0z + p2z));
-
-    Float l0 = v4_hmax(v4_max(axy, az));
-    i32 max_depth = 0;
-    Float mw = cf_max(hc->width[0], hc->width[1]);
-    Float arg = (mw > PBRT_F(0.0)) ? (l0 * (PBRT_SQRT2 * PBRT_F(6.0) / (PBRT_F(8.0) * PBRT_F(0.05))) / mw) : PBRT_F(0.0);
-    if (arg > PBRT_F(1.0)) {
+static i32 curve_depth(const Vec3f cp[4], Float width) {
+    Float l0 = 0;
+    for (int i = 0; i < 2; ++i) {
+        Vec3f d = v3_add(v3_sub(cp[i], v3_scale(cp[i + 1], 2)), cp[i + 2]);
+        l0 = cf_max(l0, v3_max_comp(v3_abs(d)));
+    }
+    if (!(l0 > 0 && width > 0)) return 0;
+    Float arg = (1.41421356237f * 6.f) * l0 / (8 * (width * .05f));
+    if (arg <= 1) return 0;
 #ifdef PBRT_FLOAT_AS_DOUBLE
-        u64 bits = f64_to_u64(arg);
-        i32 e_raw = (i32)(bits >> 52) - 1023;
-        u64 sig = bits & 0x000FFFFFFFFFFFFFull;
-        i32 l2 = e_raw + (sig >= 0x0006a09e667f3bcdull ? 1 : 0);
+    u64 bits = f64_to_u64(arg);
+    i32 l2 = (i32)(bits >> 52) - 1023 + ((bits & 0xfffffffffffffull) >= 0x6a09e667f3bcdull);
 #else
-        u32 bits = f32_to_u32(arg);
-        i32 e_raw = (i32)(bits >> 23) - 127;
-        i32 sig = (i32)(bits & 0x007FFFFFu);
-        i32 l2 = e_raw + (sig >= 0x003504F3 ? 1 : 0);
+    u32 bits = f32_to_u32(arg);
+    i32 l2 = (i32)(bits >> 23) - 127 + ((bits & 0x7fffffu) >= 0x3504f3u);
 #endif
-        max_depth = i32_clamp(l2 >> 1, 0, 10);
+    return i32_clamp(l2 / 2, 0, 10);
+}
+
+typedef struct CurveSegment {
+    Vec3f p[4];
+    Float u0, u1;
+    i32 depth;
+} CurveSegment;
+
+static void curve_subdivide(const CurveSegment *s, CurveSegment *left, CurveSegment *right) {
+    const Vec3f *p = s->p;
+    Vec3f mid = v3_scale(v3_add(v3_add(v3_add(p[0], v3_scale(p[1], 3)), v3_scale(p[2], 3)), p[3]), PBRT_F(0.125));
+    Float u = (s->u0 + s->u1) / 2;
+    *left = (CurveSegment){{p[0], v3_scale(v3_add(p[0], p[1]), PBRT_F(0.5)),
+        v3_scale(v3_add(v3_add(p[0], v3_scale(p[1], 2)), p[2]), PBRT_F(0.25)), mid}, s->u0, u, s->depth - 1};
+    *right = (CurveSegment){{mid, v3_scale(v3_add(v3_add(p[1], v3_scale(p[2], 2)), p[3]), PBRT_F(0.25)),
+        v3_scale(v3_add(p[2], p[3]), PBRT_F(0.5)), p[3]}, u, s->u1, s->depth - 1};
+}
+
+static Transform curve_frame(const PbrtHotCurve *hc, Ray ray, Vec3f cp[4]) {
+    pbrt_curve_cubic_subseg(hc->cp, pbrt_hot_curve_u_min(hc), pbrt_hot_curve_u_max(hc), cp);
+    Vec3f dx = v3_cross(ray.d, v3_sub(cp[3], cp[0]));
+    if (v3_len_sq(dx) == 0) {
+        Vec3f dy;
+        pbrt_coordinate_system(ray.d, &dx, &dy);
     }
-
-    typedef struct CurveStackEntry {
-        alignas(alignof(Float4)) Float4 cx, cy, cz;
-        Float   s0, s1;
-        Float   wa, wb;
-        i32   depth;
-    } CurveStackEntry;
-
-    CurveStackEntry stack[16];
-    stack[0] = (CurveStackEntry){ rx, ry, rz, PBRT_F(0.0), PBRT_F(1.0), hc->width[0], hc->width[1], max_depth };
-    i32 sp = 1;
-
-    Float cur_t = t_max;
-    Float z_max = ray_len * t_max;
-    bool hit_any = false;
-    bool is_ribbon = (pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON) && (ribbon != nullptr);
-    bool has_alpha = (alpha_tex_id >= 0) && (alpha_fn != nullptr);
-    Float hc_u_min = pbrt_hot_curve_u_min(hc);
-    Float hc_u_max = pbrt_hot_curve_u_max(hc);
-
-    while (sp > 0) {
-        CurveStackEntry cur = stack[--sp];
-        if (cur.depth > 0) {
-            Float4 lx, rx_s, ly, ry_s, lz, rz_s;
-            subdiv_bezier4(cur.cx, &lx, &rx_s);
-            subdiv_bezier4(cur.cy, &ly, &ry_s);
-            subdiv_bezier4(cur.cz, &lz, &rz_s);
-
-            Float smid = PBRT_F(0.5) * (cur.s0 + cur.s1);
-            Float wmid = PBRT_F(0.5) * (cur.wa + cur.wb);
-            Float hw0 = PBRT_F(0.5) * cf_max(cur.wa, wmid);
-            Float hw1 = PBRT_F(0.5) * cf_max(wmid, cur.wb);
-            Float mz0 = PBRT_F(0.0), mz1 = PBRT_F(0.0);
-            bool ok0 = curve_overlaps_ray4(lx, ly, lz, hw0, z_max, &mz0);
-            bool ok1 = curve_overlaps_ray4(rx_s, ry_s, rz_s, hw1, z_max, &mz1);
-
-            if (ok0 && ok1) {
-                if (mz0 <= mz1) {
-                    stack[sp++] = (CurveStackEntry){ rx_s, ry_s, rz_s, smid, cur.s1, wmid, cur.wb, cur.depth - 1 };
-                    stack[sp++] = (CurveStackEntry){ lx, ly, lz, cur.s0, smid, cur.wa, wmid, cur.depth - 1 };
-                } else {
-                    stack[sp++] = (CurveStackEntry){ lx, ly, lz, cur.s0, smid, cur.wa, wmid, cur.depth - 1 };
-                    stack[sp++] = (CurveStackEntry){ rx_s, ry_s, rz_s, smid, cur.s1, wmid, cur.wb, cur.depth - 1 };
-                }
-            } else if (ok0) {
-                stack[sp++] = (CurveStackEntry){ lx, ly, lz, cur.s0, smid, cur.wa, wmid, cur.depth - 1 };
-            } else if (ok1) {
-                stack[sp++] = (CurveStackEntry){ rx_s, ry_s, rz_s, smid, cur.s1, wmid, cur.wb, cur.depth - 1 };
-            }
-            continue;
-        }
-
-        /* Leaf test: endpoint tangent perpendiculars */
-        Float c0x = cur.cx[0], c1x = cur.cx[1], c2x = cur.cx[2], c3x = cur.cx[3];
-        Float c0y = cur.cy[0], c1y = cur.cy[1], c2y = cur.cy[2], c3y = cur.cy[3];
-
-        Float edge0 = cf_fma(c0x, c0x - c1x, (c1y - c0y) * (-c0y));
-        if (!(edge0 >= PBRT_F(0.0))) continue;
-        Float edge1 = cf_fma(c3x, c3x - c2x, (c2y - c3y) * (-c3y));
-        if (!(edge1 >= PBRT_F(0.0))) continue;
-
-        Float sx = c3x - c0x, sy = c3y - c0y;
-        Float denom = cf_fma(sy, sy, sx * sx);
-        if (!(denom > PBRT_F(0.0))) continue;
-        Float w = cf_fma(-c0y, sy, -c0x * sx) / denom;
-        Float wc = cf_clamp(w, PBRT_F(0.0), PBRT_F(1.0));
-        Float s_hit = cf_clamp(cf_lerp(w, cur.s0, cur.s1), cur.s0, cur.s1);
-        Float hit_w = cf_lerp(wc, cur.wa, cur.wb);
-
-        Vec3f n_hit = vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0));
-        if (is_ribbon) {
-            if (ribbon->normal_angle == PBRT_F(0.0)) {
-                n_hit = ribbon->n0;
-            } else {
-                Float u_rib = cf_lerp(s_hit, hc_u_min, hc_u_max);
-                Float s0 = cf_sin((PBRT_F(1.0) - u_rib) * ribbon->normal_angle) * ribbon->inv_sin_normal_angle;
-                Float s1 = cf_sin(u_rib * ribbon->normal_angle) * ribbon->inv_sin_normal_angle;
-                n_hit = v3_add(v3_scale(ribbon->n0, s0), v3_scale(ribbon->n1, s1));
-            }
-            hit_w *= v3_abs_dot(n_hit, ez);
-        }
-        if (!(hit_w > PBRT_F(0.0))) continue;
-
-        /* Cubic Bernstein evaluation for X, Y (defer Z & derivative until inside width) */
-        Float omt = PBRT_F(1.0) - wc;
-        Float omt2 = omt * omt, wc2 = wc * wc;
-        Float4 bv = { omt * omt2, PBRT_F(3.0) * wc * omt2, PBRT_F(3.0) * wc2 * omt, wc * wc2 };
-        Float pcx = v4_hsum(cur.cx * bv);
-        Float pcy = v4_hsum(cur.cy * bv);
-        Float dist2 = cf_fma(pcy, pcy, pcx * pcx);
-        if (dist2 > PBRT_F(0.25) * hit_w * hit_w) continue;
-
-        Float pcz = v4_hsum(cur.cz * bv);
-        if (pcz <= PBRT_F(0.0) || pcz > z_max) continue;
-
-        Float t_hit = pcz * inv_rl;
-        if (t_hit > cur_t) continue;
-
-        if (!out_hit && !has_alpha)
-            return true;
-
-        /* Compute transverse v coordinate (needed for out_hit or alpha UV) */
-        Float tw2 = PBRT_F(2.0) * wc * omt;
-        Float4 dv = { -omt2, omt2 - tw2, tw2 - wc2, wc2 };
-        Float dpx = v4_hsum(cur.cx * dv);
-        Float dpy = v4_hsum(cur.cy * dv);
-        Float dpz = v4_hsum(cur.cz * dv);
-        if (dpx * dpx + dpy * dpy + dpz * dpz <= PBRT_F(0.0)) {
-            dpx = sx;
-            dpy = sy;
-        }
-        Float dist = cf_sqrt(dist2);
-        Float ef = cf_fma(pcx, dpy, dpx * (-pcy));
-        Float v_hit = (ef > PBRT_F(0.0)) ? (PBRT_F(0.5) + dist / hit_w) : (PBRT_F(0.5) - dist / hit_w);
-        v_hit = cf_clamp(v_hit, PBRT_F(0.0), PBRT_F(1.0));
-
-        if (has_alpha) {
-            Float u_hit = cf_clamp(cf_lerp(s_hit, hc_u_min, hc_u_max), hc_u_min, hc_u_max);
-            if (!pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, vec2(u_hit, v_hit), 0,
-                                 orig_ray, t_hit, alpha_u))
-                continue;
-            if (!out_hit) return true;
-        }
-
-        cur_t = t_hit;
-        z_max = pcz;
-        out_hit->t = t_hit;
-        out_hit->s = s_hit;
-        out_hit->v = v_hit;
-        out_hit->hit_width = hit_w;
-        out_hit->n_hit = n_hit;
-        out_hit->ex = ex;
-        out_hit->ey = ey;
-        out_hit->ez = ez;
-        hit_any = true;
-    }
-    return hit_any;
+    return xf_look_at(ray.o, v3_add(ray.o, ray.d), dx);
 }
 
 bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonData *ribbon,
-                                  i32 alpha_tex_id,
-                                  Vec3f ro, Vec3f dir, Float ray_len, Float inv_rl,
-                                  Float t_max, PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
+                                  i32 alpha_tex_id, const Transform *xf, Float t_max,
+                                  PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                   Ray orig_ray, Float alpha_u, PbrtCurveHit *out_hit) {
-    Float wmax = cf_max(hc->width[0], hc->width[1]);
-    if (PBRT_UNLIKELY(!(wmax > PBRT_F(0.0)) || !(t_max > PBRT_F(0.0))))
-        return false;
-
-    Float hw = PBRT_F(0.5) * wmax;
-    Float4 dx = hc->cp_x - v4_splat(ro.x);
-    Float4 dy = hc->cp_y - v4_splat(ro.y);
-    Float4 dz = hc->cp_z - v4_splat(ro.z);
-
-    /* Z-first overlap reject before cross/sqrt */
-    Float4 rz = v4_fma(dz, v4_splat(dir.z), v4_fma(dy, v4_splat(dir.y), dx * v4_splat(dir.x)));
-    Float z_max = ray_len * t_max;
-    if (v4_hmax(rz) < -hw || v4_hmin(rz) > z_max + hw)
-        return false;
-
-    /* Chord = cp3 - cp0 */
-    Vec3f chord = vec3(dx[3] - dx[0], dy[3] - dy[0], dz[3] - dz[0]);
-    Vec3f dy_raw = v3_cross(dir, chord);
-    Float dy2 = v3_len_sq(dy_raw);
-
-    Vec3f ey;
-    Float4 ry;
-    if (PBRT_LIKELY(dy2 > PBRT_F(0.0))) {
-        /* Zero-sqrt narrow-axis Y early rejection */
-        Float4 uy = v4_fma(dz, v4_splat(dy_raw.z),
-                          v4_fma(dy, v4_splat(dy_raw.y), dx * v4_splat(dy_raw.x)));
-        Float dout = cf_max(-v4_hmax(uy), v4_hmin(uy));
-        if (dout > PBRT_F(0.0) && dout * dout > hw * hw * dy2)
-            return false;
-        Float inv_dy = PBRT_F(1.0) / cf_sqrt(dy2);
-        ey = v3_scale(dy_raw, inv_dy);
-        ry = uy * v4_splat(inv_dy);
-    } else {
-        Vec3f tmp;
-        pbrt_coordinate_system(dir, &ey, &tmp);
-        ry = v4_fma(dz, v4_splat(ey.z), v4_fma(dy, v4_splat(ey.y), dx * v4_splat(ey.x)));
-        if (v4_hmax(ry) < -hw || v4_hmin(ry) > hw)
-            return false;
+    Ray ray = xf_inv_ray(xf, orig_ray);
+    Float len = v3_len(ray.d), width = cf_max(hc->width[0], hc->width[1]);
+    if (!(len > 0 && width > 0 && t_max > 0)) return false;
+    CurveSegment stack[11];  /* one pending right sibling per level, depth <= 10 */
+    int n = 1;
+    Vec3f cp[4];
+    Transform frame = curve_frame(hc, ray, cp);
+    for (int i = 0; i < 4; ++i) stack[0].p[i] = xf_point(&frame, cp[i]);
+    stack[0].u0 = pbrt_hot_curve_u_min(hc);
+    stack[0].u1 = pbrt_hot_curve_u_max(hc);
+    stack[0].depth = curve_depth(stack[0].p, width);
+    bool found = false;
+    while (n) {
+        CurveSegment s = stack[--n];
+        const Vec3f *p = s.p;
+        Float hw = PBRT_F(0.5) * cf_max(cf_lerp(s.u0, hc->width[0], hc->width[1]),
+                                         cf_lerp(s.u1, hc->width[0], hc->width[1]));
+        Bounds3f b = bounds3f_union(bounds3f_make(p[0], p[1]), bounds3f_make(p[2], p[3]));
+        if (b.pmin.x - hw > 0 || b.pmax.x + hw < 0 || b.pmin.y - hw > 0 || b.pmax.y + hw < 0 ||
+            b.pmin.z - hw > len * t_max || b.pmax.z + hw < 0) continue;
+        if (s.depth) {
+            curve_subdivide(&s, &stack[n + 1], &stack[n]); // LIFO, left child first
+            n += 2;
+            continue;
+        }
+        if ((p[1].y - p[0].y) * -p[0].y + p[0].x * (p[0].x - p[1].x) < 0 ||
+            (p[2].y - p[3].y) * -p[3].y + p[3].x * (p[3].x - p[2].x) < 0) continue;
+        Float dx = p[3].x - p[0].x, dy = p[3].y - p[0].y, denom = dx * dx + dy * dy;
+        if (denom == 0) continue;
+        Float w = (-p[0].x * dx - p[0].y * dy) / denom;
+        Float u = cf_clamp(cf_lerp(w, s.u0, s.u1), s.u0, s.u1);
+        Float hit_w = cf_lerp(u, hc->width[0], hc->width[1]);
+        Vec3f normal = {0};
+        if (ribbon) {
+            Float a = ribbon->normal_angle;
+            normal = a == 0 ? ribbon->n0 : v3_add(
+                v3_scale(ribbon->n0, cf_sin((1 - u) * a) * ribbon->inv_sin_normal_angle),
+                v3_scale(ribbon->n1, cf_sin(u * a) * ribbon->inv_sin_normal_angle));
+            hit_w *= v3_abs_dot(normal, ray.d) / len;
+        }
+        Vec3f dp;
+        Vec3f pc = curve_eval(p, cf_clamp(w, 0, 1), &dp);
+        Float d2 = pc.x * pc.x + pc.y * pc.y;
+        if (!(hit_w > 0) || d2 > hit_w * hit_w * PBRT_F(0.25) || pc.z < 0 || pc.z > len * t_max) continue;
+        Float t = pc.z / len;
+        if (found && t > out_hit->t) continue;
+        Float dv = cf_sqrt(d2) / hit_w;
+        Float v = PBRT_F(0.5) + ((dp.x * -pc.y + pc.x * dp.y > 0) ? dv : -dv);
+        if (alpha_tex_id >= 0 && alpha_fn &&
+            !pbrt_alpha_test(alpha_fn, alpha_ctx, alpha_tex_id, vec2(u, v), 0, orig_ray, t, alpha_u)) continue;
+        if (!out_hit) return true;
+        *out_hit = (PbrtCurveHit){t, u, v, hit_w, normal};
+        found = true;
     }
-
-    Vec3f ex = v3_cross(ey, dir);
-    Float4 rx = v4_fma(dz, v4_splat(ex.z), v4_fma(dy, v4_splat(ex.y), dx * v4_splat(ex.x)));
-    if (v4_hmax(rx) < -hw || v4_hmin(rx) > hw)
-        return false;
-
-    return curve_subdiv_hot(rx, ry, rz, hc, ribbon, alpha_tex_id, ex, ey, dir, ray_len, inv_rl, t_max,
-                            alpha_fn, alpha_ctx, orig_ray, alpha_u, out_hit);
+    return found;
 }
 
 void pbrt_hot_curve_fill_si(const PbrtHotCurve *hc, const PbrtCurveHit *hit,
-                            Ray ray, SurfaceInteraction *out_si) {
-    Float hc_u_min = pbrt_hot_curve_u_min(hc);
-    Float du_seg   = pbrt_hot_curve_du(hc);
-    Float hc_u_max = hc_u_min + du_seg;
-    Float u_hit = cf_clamp(cf_lerp(hit->s, hc_u_min, hc_u_max), hc_u_min, hc_u_max);
-    Float wc = cf_clamp(hit->s, PBRT_F(0.0), PBRT_F(1.0));
-
-    /* Evaluate cubic Bezier tangent dC_seg/ds on pre-blossomed control points, then scale by 1/du_seg */
-    Vec3f p0 = vec3(hc->cp_x[0], hc->cp_y[0], hc->cp_z[0]);
-    Vec3f p1 = vec3(hc->cp_x[1], hc->cp_y[1], hc->cp_z[1]);
-    Vec3f p2 = vec3(hc->cp_x[2], hc->cp_y[2], hc->cp_z[2]);
-    Vec3f p3 = vec3(hc->cp_x[3], hc->cp_y[3], hc->cp_z[3]);
-    Vec3f a0 = v3_lerp(wc, p0, p1), a1 = v3_lerp(wc, p1, p2), a2 = v3_lerp(wc, p2, p3);
-    Vec3f b0 = v3_lerp(wc, a0, a1), b1 = v3_lerp(wc, a1, a2);
-    Vec3f dpds = v3_sub(b1, b0);
-    Vec3f dpdu_seg = (v3_len_sq(dpds) > PBRT_F(0.0)) ? v3_scale(dpds, PBRT_F(3.0)) : v3_sub(p3, p0);
-    Vec3f dpdu = (du_seg > PBRT_F(0.0)) ? v3_scale(dpdu_seg, PBRT_F(1.0) / du_seg) : dpdu_seg;
-    if (v3_len_sq(dpdu) == PBRT_F(0.0)) dpdu = hit->ex;
-
-    PbrtCurveType ctype = pbrt_hot_curve_type(hc);
-    Vec3f dpdv;
-    if (ctype == PBRT_CURVE_RIBBON) {
+                            const Transform *xf, Ray orig_ray, SurfaceInteraction *out_si) {
+    Ray ray = xf_inv_ray(xf, orig_ray);
+    Vec3f dpdu, dpdv;
+    curve_eval(hc->cp, hit->u, &dpdu);
+    if (pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON) {
         dpdv = v3_scale(v3_norm(v3_cross(hit->n_hit, dpdu)), hit->hit_width);
     } else {
-        Vec3f dpdu_plane = vec3(v3_dot(dpdu, hit->ex),
-                                v3_dot(dpdu, hit->ey),
-                                v3_dot(dpdu, hit->ez));
-        Vec3f dvp0 = vec3(-dpdu_plane.y, dpdu_plane.x, PBRT_F(0.0));
-        Vec3f dpdv_plane = v3_scale(v3_len_sq(dvp0) > PBRT_F(0.0) ? v3_norm(dvp0) : vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)),
-                                    hit->hit_width);
-        if (ctype == PBRT_CURVE_CYLINDER) {
-            /* CRITICAL #568 FIX: Rotate(+theta, dpduPlane) with theta in [-90, +90] deg! */
-            Float theta_rad = pbrt_radians(cf_lerp(hit->v, -PBRT_F(90.0), PBRT_F(90.0)));
-            Float sr, cr;
-            cf_sincos(theta_rad, &sr, &cr);
-            Vec3f axis = v3_norm(dpdu_plane);
-            Float kdv = v3_dot(axis, dpdv_plane);
-            dpdv_plane = v3_add(v3_add(v3_scale(dpdv_plane, cr),
-                                       v3_scale(v3_cross(axis, dpdv_plane), sr)),
-                                v3_scale(axis, kdv * (PBRT_F(1.0) - cr)));
+        Vec3f cp[4];
+        Transform frame = curve_frame(hc, ray, cp);
+        Vec3f du = xf_vec(&frame, dpdu);
+        Vec3f dv = v3_scale(v3_norm(vec3(-du.y, du.x, 0)), hit->hit_width);
+        if (pbrt_hot_curve_type(hc) == PBRT_CURVE_CYLINDER) {
+            Transform rot = xf_rotate(cf_lerp(hit->v, -90, 90), du);
+            dv = xf_vec(&rot, dv);
         }
-        dpdv = v3_add(v3_add(v3_scale(hit->ex, dpdv_plane.x),
-                             v3_scale(hit->ey, dpdv_plane.y)),
-                      v3_scale(hit->ez, dpdv_plane.z));
+        dpdv = xf_inv_vec(&frame, dv);
     }
-
-    Vec3f p_hit = ray_at(ray, hit->t);
-    Vec3f p_err = vec3_splat(hit->hit_width);
-    bool flip_normal = (hc->group_flags & PBRT_HC_FLAG_FLIP_NORMAL) != 0u;
-    pbrt_si_init_geom(out_si, p_hit, p_err, vec2(u_hit, hit->v), v3_neg(hit->ez),
-                      dpdu, dpdv, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)),
-                      ray.time, flip_normal, 0);
+    bool flip = (hc->group_flags & PBRT_HC_FLAG_FLIP_NORMAL) != 0;
+    pbrt_si_init_geom(out_si, ray_at(ray, hit->t), vec3_splat(hit->hit_width), vec2(hit->u, hit->v),
+                      v3_neg(ray.d), dpdu, dpdv, vec3_splat(0), vec3_splat(0), ray.time, flip, 0);
+    *out_si = xf_surface_interaction(xf, out_si);
 }
 
 bool pbrt_curve_intersect(const PbrtCurve *c, Ray ray, Float t_max,
                           PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                           i32 alpha_tex_id, Float alpha_u,
                           SurfaceInteraction *out_si, Float *out_t_hit) {
-    Float rd2 = v3_len_sq(ray.d);
-    if (!(rd2 > PBRT_F(0.0)) || !(t_max > PBRT_F(0.0))) return false;
-    Float rl = cf_sqrt(rd2);
-    Float inv_rl = PBRT_F(1.0) / rl;
-    Vec3f dir = v3_scale(ray.d, inv_rl);
-
+    Transform identity = xf_identity();
     PbrtHotCurve hc;
     PbrtCurveRibbonData rib = {0};
     pbrt_curve_pack_hot(c, 0u, alpha_tex_id >= 0, &hc, &rib);
     PbrtCurveHit hit;
     bool ok = pbrt_hot_curve_intersect_raw(&hc, c->type == PBRT_CURVE_RIBBON ? &rib : nullptr,
                                            alpha_tex_id,
-                                           ray.o, dir, rl, inv_rl, t_max,
+                                           &identity, t_max,
                                            alpha_fn, alpha_ctx, ray, alpha_u,
                                            out_si || out_t_hit ? &hit : nullptr);
     if (!ok) return false;
-    if (out_si) pbrt_hot_curve_fill_si(&hc, &hit, ray, out_si);
+    if (out_si) pbrt_hot_curve_fill_si(&hc, &hit, &identity, ray, out_si);
     if (out_t_hit) *out_t_hit = hit.t;
     return true;
 }

@@ -904,25 +904,6 @@ fn xfEqual(a: *const Transform, b: *const Transform) bool {
     return std.mem.eql(u8, std.mem.asBytes(&a.m), std.mem.asBytes(&b.m));
 }
 
-fn xformUniformScale(xf: *const Transform) ?Float {
-    const c0 = Vec3.init(xf.m.m[0][0], xf.m.m[1][0], xf.m.m[2][0]);
-    const c1 = Vec3.init(xf.m.m[0][1], xf.m.m[1][1], xf.m.m[2][1]);
-    const c2 = Vec3.init(xf.m.m[0][2], xf.m.m[1][2], xf.m.m[2][2]);
-    const l0 = c0.len();
-    const l1 = c1.len();
-    const l2 = c2.len();
-    if (!(l0 > 0.0 and l1 > 0.0 and l2 > 0.0)) return null;
-    const tol = 1e-5 * l0;
-    if (m.cfFabs(l1 - l0) > tol or m.cfFabs(l2 - l0) > tol) return null;
-    if (m.cfFabs(Vec3.dot(c0, c1)) > 1e-5 * l0 * l1 or
-        m.cfFabs(Vec3.dot(c0, c2)) > 1e-5 * l0 * l2 or
-        m.cfFabs(Vec3.dot(c1, c2)) > 1e-5 * l1 * l2)
-    {
-        return null;
-    }
-    return l0;
-}
-
 fn imageHasBadPixels(img: *const codec.Image) bool {
     if (img.width <= 0 or img.height <= 0) return true;
     const pix = img.pixels_f32 orelse return false;
@@ -1875,8 +1856,8 @@ const SceneBuilder = struct {
         if (cp_in.len < 3) return null;
 
         const width = pl.getOneFloat("width", 1.0);
-        var width0 = pl.getOneFloat("width0", width);
-        var width1 = pl.getOneFloat("width1", width);
+        const width0 = pl.getOneFloat("width0", width);
+        const width1 = pl.getOneFloat("width1", width);
         const degree = pl.getOneInt("degree", 3);
         if (degree != 2 and degree != 3) return null;
         const deg_u: usize = @intCast(degree);
@@ -1910,16 +1891,6 @@ const SceneBuilder = struct {
 
         const sd: u8 = @intCast(std.math.clamp(pl.getOneInt("splitdepth", 3), 0, 6));
 
-        const w_scale: Float = xformUniformScale(xf) orelse blk: {
-            const det = m.cfFabs(xf.m.det3x3());
-            break :blk if (m.cfFabs(det - 1.0) < 1e-5)
-                1.0
-            else
-                m.cfPow(types.fmax(det, 1e-12), 1.0 / 3.0);
-        };
-        width0 *= w_scale;
-        width1 *= w_scale;
-
         const base: u32 = @intCast(self.pending_curves.items.len);
         try self.pending_curves.ensureUnusedCapacity(self.allocator, n_segs);
         const n_segs_f: Float = @floatFromInt(n_segs);
@@ -1929,19 +1900,19 @@ const SceneBuilder = struct {
             if (!is_bspline) {
                 if (degree == 2) {
                     const q = [3]Vec3{
-                        xf.applyPoint(cp_in[seg * 2 + 0]),
-                        xf.applyPoint(cp_in[seg * 2 + 1]),
-                        xf.applyPoint(cp_in[seg * 2 + 2]),
+                        cp_in[seg * 2 + 0],
+                        cp_in[seg * 2 + 1],
+                        cp_in[seg * 2 + 2],
                     };
                     seg_cp = elevateQuadToCubic(q);
                 } else {
-                    for (0..4) |k| seg_cp[k] = xf.applyPoint(cp_in[seg * 3 + k]);
+                    for (0..4) |k| seg_cp[k] = cp_in[seg * 3 + k];
                 }
             } else {
                 if (degree == 2) {
-                    const p0 = xf.applyPoint(cp_in[seg + 0]);
-                    const p1 = xf.applyPoint(cp_in[seg + 1]);
-                    const p2 = xf.applyPoint(cp_in[seg + 2]);
+                    const p0 = cp_in[seg + 0];
+                    const p1 = cp_in[seg + 1];
+                    const p2 = cp_in[seg + 2];
                     const q = [3]Vec3{
                         p0.add(p1).scale(0.5),
                         p1,
@@ -1950,10 +1921,10 @@ const SceneBuilder = struct {
                     seg_cp = elevateQuadToCubic(q);
                 } else {
                     const bs = [4]Vec3{
-                        xf.applyPoint(cp_in[seg + 0]),
-                        xf.applyPoint(cp_in[seg + 1]),
-                        xf.applyPoint(cp_in[seg + 2]),
-                        xf.applyPoint(cp_in[seg + 3]),
+                        cp_in[seg + 0],
+                        cp_in[seg + 1],
+                        cp_in[seg + 2],
+                        cp_in[seg + 3],
                     };
                     seg_cp = bsplineToBezier(bs);
                 }
@@ -1968,8 +1939,8 @@ const SceneBuilder = struct {
             if (ctype == .ribbon) {
                 if (normals) |ns| {
                     rib_opt = .{
-                        xf.applyNormal(ns[seg]).norm(),
-                        xf.applyNormal(ns[seg + 1]).norm(),
+                        ns[seg],
+                        ns[seg + 1],
                     };
                 }
             }
@@ -2007,6 +1978,7 @@ const SceneBuilder = struct {
         if (sh.payload == .curve and list.items.len > 0) {
             const prev = &list.items[list.items.len - 1];
             if (prev.payload == .curve and
+                std.meta.eql(prev.render_from_obj, sh.render_from_obj) and
                 prev.payload.curve.offset + prev.payload.curve.count == sh.payload.curve.offset and
                 prev.mat_pending_idx == sh.mat_pending_idx and
                 prev.area_light_idx == sh.area_light_idx and
@@ -2471,11 +2443,7 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
 
     const is_anim_world = (b.active_proto < 0) and b.gsIsAnimated();
     const world_xf = if (b.active_proto >= 0) Transform.fromMat4(b.gs.ctm[0].m) else b.renderFromObj(0);
-    const is_nonunif_curve = std.mem.eql(u8, name, "curve") and !is_anim_world and (xformUniformScale(&world_xf) == null);
-    if (is_nonunif_curve and b.active_proto >= 0) {
-        b.warn(loc, "non-uniformly scaled curve inside ObjectBegin uses approximate width scaling", .{});
-    }
-    const wrap_in_proto = is_anim_world or (is_nonunif_curve and b.active_proto < 0);
+    const wrap_in_proto = is_anim_world;
     const xf = if (wrap_in_proto) Transform.identity() else world_xf;
     const rev = b.gs.reverse_orientation;
 
@@ -2486,8 +2454,6 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
                 b.warn(loc, "area lights inside ObjectBegin are ignored (matching pbrt-v4)", .{});
             } else if (is_anim_world) {
                 b.warn(loc, "area lights on animated shapes are ignored", .{});
-            } else if (wrap_in_proto) {
-                b.warn(loc, "area lights on non-uniformly scaled curves are ignored", .{});
             } else {
                 const afn = b.gs.area_light_params.getOneString("filename", "");
                 const raw_id: i32 = if (afn.len > 0)
@@ -5357,7 +5323,7 @@ fn materializeShape(
             if (cv.count > 0) {
                 const start_u: usize = @intCast(cv.offset);
                 const end_u: usize = start_u + @as(usize, @intCast(cv.count));
-                _ = try bvh_b.addCurves(alloc, b.pending_curves.items[start_u..end_u], mat_id, -1, med_in, med_out, alpha_id);
+                _ = try bvh_b.addCurvesXf(alloc, b.pending_curves.items[start_u..end_u], sh.render_from_obj, mat_id, -1, med_in, med_out, alpha_id);
                 cv.count = 0;
             }
         },

@@ -87,16 +87,14 @@ public sealed class CameraSceneEntity : SceneEntity
 #if !PBRT_FLOAT_AS_DOUBLE
 // Adjacent curves with the same immutable scene state share one entity.
 // Only numeric parent segments go in the pool, never material references.
-internal sealed class ParsedCurves(CurveType type, bool identity, float scale)
+internal sealed class ParsedCurves(CurveType type)
 {
     public readonly CurveType Type = type;
-    public readonly bool Identity = identity;
-    public readonly float Scale = scale;
     public const int Capacity = 1024;
     private CurveParentSegment[] parents = ArrayPool<CurveParentSegment>.Shared.Rent(16);
     public int Count { get; private set; }
 
-    public void Append(ReadOnlySpan<float> p, float w0, float w1, Transform transform)
+    public void Append(ReadOnlySpan<float> p, float w0, float w1)
     {
         if (Count == parents.Length)
         {
@@ -105,13 +103,11 @@ internal sealed class ParsedCurves(CurveType type, bool identity, float scale)
             ArrayPool<CurveParentSegment>.Shared.Return(parents);
             parents = next;
         }
-        Point3f Convert(Point3f point) => Identity ? point : transform.Apply(point);
-        float sw0 = Lerp(0f, w0, w1) * Scale, sw1 = Lerp(1f, w0, w1) * Scale;
         parents[Count++] = new CurveParentSegment
         {
-            Cp0 = Convert(new(p[0], p[1], p[2])), Cp1 = Convert(new(p[3], p[4], p[5])),
-            Cp2 = Convert(new(p[6], p[7], p[8])), Cp3 = Convert(new(p[9], p[10], p[11])),
-            W0 = sw0, W1 = sw1, MaxWidthEps = MathF.Max(sw0, sw1) * 0.05f,
+            Cp0 = new(p[0], p[1], p[2]), Cp1 = new(p[3], p[4], p[5]),
+            Cp2 = new(p[6], p[7], p[8]), Cp3 = new(p[9], p[10], p[11]),
+            W0 = w0, W1 = w1,
             SplitDepth = Options.useGPU ? 0 : 3, ExplicitUMax = 1f
         };
     }
@@ -1160,7 +1156,7 @@ public sealed class BasicScene
 
             if (sh.curves is { } curves)
             {
-                int style = dst.AddCurveStyle(curves.Type, sh.reverseOrientation, curves.Identity, mtl, in mi, hasMi);
+                int style = dst.AddCurveStyle(curves.Type, sh.reverseOrientation, sh.renderFromObject, mtl, in mi, hasMi);
                 curves.Resolve(dst, style);
                 return;
             }
@@ -2265,8 +2261,6 @@ public sealed class BasicSceneBuilder : ParserTarget
         !CTMIsAnimated();
 
     private Transform? lastCurveCtm, lastCurveTransform, lastCurveInverse;
-    private float curveScale;
-    private bool curveEligible;
 
     internal bool TryAppendCurve(ReadOnlySpan<float> p, float width0, float width1, CurveType type, FileLoc loc)
     {
@@ -2276,11 +2270,7 @@ public sealed class BasicSceneBuilder : ParserTarget
             lastCurveCtm = g.ctm[0];
             lastCurveTransform = transformCache.Lookup(RenderFromObject(0));
             lastCurveInverse = transformCache.Lookup(Inverse(lastCurveTransform));
-            curveEligible = !lastCurveTransform.SwapsHandedness() &&
-                            MBVH8Tree.IsRigidUniformScale(lastCurveTransform, out curveScale);
         }
-        if (!curveEligible)
-            return false;
 
         var list = activeInstanceDefinition?.entity.shapes ?? shapes;
         ShapeSceneEntity? last = list.Count > 0 ? list[^1] : null;
@@ -2289,12 +2279,12 @@ public sealed class BasicSceneBuilder : ParserTarget
             last.materialIndex != g.currentMaterialIndex || last.materialName != g.currentMaterialName ||
             last.insideMedium != g.currentInsideMedium || last.outsideMedium != g.currentOutsideMedium)
         {
-            curves = new ParsedCurves(type, lastCurveTransform!.IsIdentity(), curveScale);
-            list.Add(new ShapeSceneEntity("curve", new ParameterDictionary(), loc, lastCurveTransform,
+            curves = new ParsedCurves(type);
+            list.Add(new ShapeSceneEntity("curve", new ParameterDictionary(), loc, lastCurveTransform!,
                 lastCurveInverse!, g.reverseOrientation, g.currentMaterialIndex, g.currentMaterialName, -1,
                 g.currentInsideMedium, g.currentOutsideMedium) { curves = curves });
         }
-        curves.Append(p, width0, width1, lastCurveTransform!);
+        curves.Append(p, width0, width1);
         return true;
     }
 #endif

@@ -3178,9 +3178,6 @@ pub const CurveType = enum(u8) {
     ribbon = 2,
 };
 
-pub const curve_flag_preblossomed: u8 = 1 << 0;
-pub const curve_flag_flip_normal: u8 = 1 << 1;
-
 pub const CurveCommon = struct {
     cp: [4]Vec3 = .{ Vec3.zero(), Vec3.zero(), Vec3.zero(), Vec3.zero() },
     width: [2]Float = .{ 0, 0 },
@@ -3233,11 +3230,9 @@ pub const hc_type_mask: u32 = 0x0300_0000;
 pub const hc_flag_flip_normal: u32 = 1 << 26;
 pub const hc_flag_has_alpha: u32 = 1 << 27;
 
-/// 64-byte (in FP32; 128-byte in FP64) cache-line SoA curve record for direct BVH leaf traversal.
+/// 64-byte FP32 parent curve record for direct BVH leaf traversal.
 pub const HotCurve = struct {
-    cp_x: Float4 align(@alignOf(Float4)) = @splat(0),
-    cp_y: Float4 = @splat(0),
-    cp_z: Float4 = @splat(0),
+    cp: [4]Vec3 = @splat(Vec3.zero()), // Parent object-space control points
     width: [2]Float = .{ 0, 0 },
     u_min_q: u16 = 0,
     du_m1_q: u16 = 0,
@@ -3267,14 +3262,18 @@ pub const HotCurve = struct {
         return (self.group_flags & hc_flag_has_alpha) != 0;
     }
 
+    fn frame(self: *const HotCurve, ray: Ray, cp: *[4]Vec3) Transform {
+        cp.* = curveCubicSubseg(self.cp, self.uMin(), self.uMax());
+        var dx = Vec3.cross(ray.d, cp[3].sub(cp[0]));
+        if (dx.lenSq() == 0) dx = vm.coordinateSystem(ray.d).v2;
+        return Transform.lookAt(ray.o, ray.o.add(ray.d), dx);
+    }
+
     pub fn intersectRaw(
         self: *const HotCurve,
         ribbon: ?*const CurveRibbonData,
         alpha_tex_id: i32,
-        ro: Vec3,
-        dir: Vec3,
-        ray_len: Float,
-        inv_rl: Float,
+        xf: *const Transform,
         t_max: Float,
         alpha_fn: ?AlphaEvalFn,
         alpha_ctx: ?*anyopaque,
@@ -3282,118 +3281,84 @@ pub const HotCurve = struct {
         alpha_u: Float,
         out_hit: ?*CurveHit,
     ) bool {
-        const wmax = types.fmax(self.width[0], self.width[1]);
-        if (!(wmax > 0.0) or !(t_max > 0.0)) return false;
-
-        const hw = 0.5 * wmax;
-        const dx = self.cp_x - v4Splat(ro.x);
-        const dy = self.cp_y - v4Splat(ro.y);
-        const dz = self.cp_z - v4Splat(ro.z);
-
-        // Z-first overlap reject before cross/sqrt
-        const rz = v4Fma(dz, v4Splat(dir.z), v4Fma(dy, v4Splat(dir.y), dx * v4Splat(dir.x)));
-        const z_max = ray_len * t_max;
-        if (v4Hmax(rz) < -hw or v4Hmin(rz) > z_max + hw) return false;
-
-        // Chord = cp3 - cp0
-        const chord = Vec3.init(dx[3] - dx[0], dy[3] - dy[0], dz[3] - dz[0]);
-        const dy_raw = Vec3.cross(dir, chord);
-        const dy2 = dy_raw.lenSq();
-
-        var ey: Vec3 = undefined;
-        var ry: Float4 = undefined;
-        if (dy2 > 0.0) {
-            // Zero-sqrt narrow-axis Y early rejection
-            const uy = v4Fma(dz, v4Splat(dy_raw.z), v4Fma(dy, v4Splat(dy_raw.y), dx * v4Splat(dy_raw.x)));
-            const dout = types.fmax(-v4Hmax(uy), v4Hmin(uy));
-            if (dout > 0.0 and dout * dout > hw * hw * dy2) return false;
-            const inv_dy = 1.0 / m.cfSqrt(dy2);
-            ey = dy_raw.scale(inv_dy);
-            ry = uy * v4Splat(inv_dy);
-        } else {
-            const cs = vm.coordinateSystem(dir);
-            ey = cs.v2;
-            ry = v4Fma(dz, v4Splat(ey.z), v4Fma(dy, v4Splat(ey.y), dx * v4Splat(ey.x)));
-            if (v4Hmax(ry) < -hw or v4Hmin(ry) > hw) return false;
+        const ray = xf.applyInvRay(orig_ray);
+        const len = ray.d.len();
+        const width = types.fmax(self.width[0], self.width[1]);
+        if (!(len > 0 and width > 0 and t_max > 0)) return false;
+        // Each of the ten levels has at most one pending right sibling.
+        var stack: [11]CurveSegment = undefined;
+        var n: usize = 1;
+        var cp: [4]Vec3 = undefined;
+        const tr = self.frame(ray, &cp);
+        for (&cp) |*p| p.* = tr.applyPoint(p.*);
+        stack[0] = .{ .p = cp, .u0 = self.uMin(), .u1 = self.uMax(), .depth = curveDepth(cp, width) };
+        var found = false;
+        while (n != 0) {
+            n -= 1;
+            const s = stack[n];
+            const p = s.p;
+            const hw = 0.5 * types.fmax(types.flerp(s.u0, self.width[0], self.width[1]), types.flerp(s.u1, self.width[0], self.width[1]));
+            const b = Bounds3.init(p[0], p[1]).unionBox(Bounds3.init(p[2], p[3]));
+            if (b.pmin.x - hw > 0 or b.pmax.x + hw < 0 or b.pmin.y - hw > 0 or b.pmax.y + hw < 0 or
+                b.pmin.z - hw > len * t_max or b.pmax.z + hw < 0) continue;
+            if (s.depth > 0) {
+                s.subdivide(&stack[n + 1], &stack[n]); // LIFO, left child first
+                n += 2;
+                continue;
+            }
+            if ((p[1].y - p[0].y) * -p[0].y + p[0].x * (p[0].x - p[1].x) < 0 or
+                (p[2].y - p[3].y) * -p[3].y + p[3].x * (p[3].x - p[2].x) < 0) continue;
+            const dx = p[3].x - p[0].x;
+            const dy = p[3].y - p[0].y;
+            const denom = dx * dx + dy * dy;
+            if (denom == 0) continue;
+            const w = (-p[0].x * dx - p[0].y * dy) / denom;
+            const u = types.fclamp(types.flerp(w, s.u0, s.u1), s.u0, s.u1);
+            var hit_w = types.flerp(u, self.width[0], self.width[1]);
+            var normal = Vec3.zero();
+            if (ribbon) |rib| {
+                const a = rib.normal_angle;
+                normal = if (a == 0) rib.n0 else rib.n0.scale(m.cfSin((1 - u) * a) * rib.inv_sin_normal_angle).add(rib.n1.scale(m.cfSin(u * a) * rib.inv_sin_normal_angle));
+                hit_w *= Vec3.absDot(normal, ray.d) / len;
+            }
+            var dp: Vec3 = undefined;
+            const pc = curveEval(p, types.fclamp(w, 0, 1), &dp);
+            const d2 = pc.x * pc.x + pc.y * pc.y;
+            if (!(hit_w > 0) or d2 > hit_w * hit_w * 0.25 or pc.z < 0 or pc.z > len * t_max) continue;
+            const t = pc.z / len;
+            if (found and t > out_hit.?.t) continue;
+            const dv = m.cfSqrt(d2) / hit_w;
+            const v = 0.5 + (if (dp.x * -pc.y + pc.x * dp.y > 0) dv else -dv);
+            if (alpha_tex_id >= 0 and alpha_fn != null and !alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u, v), 0, orig_ray, t, alpha_u)) continue;
+            const hit = out_hit orelse return true;
+            hit.* = .{ .t = t, .u = u, .v = v, .hit_width = hit_w, .n_hit = normal };
+            found = true;
         }
-
-        const ex = Vec3.cross(ey, dir);
-        const rx = v4Fma(dz, v4Splat(ex.z), v4Fma(dy, v4Splat(ex.y), dx * v4Splat(ex.x)));
-        if (v4Hmax(rx) < -hw or v4Hmin(rx) > hw) return false;
-
-        return curveSubdivHot(
-            rx,
-            ry,
-            rz,
-            self,
-            ribbon,
-            alpha_tex_id,
-            ex,
-            ey,
-            dir,
-            ray_len,
-            inv_rl,
-            t_max,
-            alpha_fn,
-            alpha_ctx,
-            orig_ray,
-            alpha_u,
-            out_hit,
-        );
+        return found;
     }
 
-    pub fn fillSi(self: *const HotCurve, hit: *const CurveHit, ray: Ray) SurfaceInteraction {
-        const hc_u_min = self.uMin();
-        const du_seg = self.du();
-        const hc_u_max = hc_u_min + du_seg;
-        const u_hit = types.fclamp(types.flerp(hit.s, hc_u_min, hc_u_max), hc_u_min, hc_u_max);
-        const wc = types.fclamp(hit.s, 0.0, 1.0);
-
-        const p0 = Vec3.init(self.cp_x[0], self.cp_y[0], self.cp_z[0]);
-        const p1 = Vec3.init(self.cp_x[1], self.cp_y[1], self.cp_z[1]);
-        const p2 = Vec3.init(self.cp_x[2], self.cp_y[2], self.cp_z[2]);
-        const p3 = Vec3.init(self.cp_x[3], self.cp_y[3], self.cp_z[3]);
-        const a0 = Vec3.lerp(wc, p0, p1);
-        const a1 = Vec3.lerp(wc, p1, p2);
-        const a2 = Vec3.lerp(wc, p2, p3);
-        const b0 = Vec3.lerp(wc, a0, a1);
-        const b1 = Vec3.lerp(wc, a1, a2);
-        const dpds = b1.sub(b0);
-        const dpdu_seg = if (dpds.lenSq() > 0.0) dpds.scale(3.0) else p3.sub(p0);
-        var dpdu = if (du_seg > 0.0) dpdu_seg.scale(1.0 / du_seg) else dpdu_seg;
-        if (dpdu.lenSq() == 0.0) dpdu = hit.ex;
-
-        const ctype = self.curveType();
+    pub fn fillSi(self: *const HotCurve, hit: *const CurveHit, xf: *const Transform, orig_ray: Ray) SurfaceInteraction {
+        const ray = xf.applyInvRay(orig_ray);
+        var dpdu: Vec3 = undefined;
+        _ = curveEval(self.cp, hit.u, &dpdu);
         var dpdv: Vec3 = undefined;
-        if (ctype == .ribbon) {
+        if (self.curveType() == .ribbon) {
             dpdv = Vec3.cross(hit.n_hit, dpdu).norm().scale(hit.hit_width);
         } else {
-            const dpdu_plane = Vec3.init(
-                Vec3.dot(dpdu, hit.ex),
-                Vec3.dot(dpdu, hit.ey),
-                Vec3.dot(dpdu, hit.ez),
-            );
-            const dvp0 = Vec3.init(-dpdu_plane.y, dpdu_plane.x, 0.0);
-            var dpdv_plane = (if (dvp0.lenSq() > 0.0) dvp0.norm() else Vec3.init(1.0, 0.0, 0.0)).scale(hit.hit_width);
-            if (ctype == .cylinder) {
-                // CRITICAL #568 FIX: Rotate(+theta, dpduPlane) with theta in [-90, +90] deg!
-                const theta_rad = vm.radians(types.flerp(hit.v, -90.0, 90.0));
-                const sc = m.cfSincos(theta_rad);
-                const axis = dpdu_plane.norm();
-                const kdv = Vec3.dot(axis, dpdv_plane);
-                dpdv_plane = dpdv_plane.scale(sc.c)
-                    .add(Vec3.cross(axis, dpdv_plane).scale(sc.s))
-                    .add(axis.scale(kdv * (1.0 - sc.c)));
+            var cp: [4]Vec3 = undefined;
+            const tr = self.frame(ray, &cp);
+            const d = tr.applyVec(dpdu);
+            var dv = Vec3.init(-d.y, d.x, 0).norm().scale(hit.hit_width);
+            if (self.curveType() == .cylinder) {
+                const rot = Transform.rotate(types.flerp(hit.v, -90, 90), d);
+                dv = rot.applyVec(dv);
             }
-            dpdv = hit.ex.scale(dpdv_plane.x).add(hit.ey.scale(dpdv_plane.y)).add(hit.ez.scale(dpdv_plane.z));
+            dpdv = tr.applyInvVec(dv);
         }
-
-        const p_hit = ray.at(hit.t);
-        const p_err = Vec3.splat(hit.hit_width);
-        const flip_normal = (self.group_flags & hc_flag_flip_normal) != 0;
-        var out_si: SurfaceInteraction = undefined;
-        siInitGeom(&out_si, p_hit, p_err, Vec2.init(u_hit, hit.v), hit.ez.neg(), dpdu, dpdv, Vec3.zero(), Vec3.zero(), ray.time, flip_normal, 0);
-        return out_si;
+        const flip = (self.group_flags & hc_flag_flip_normal) != 0;
+        var si: SurfaceInteraction = undefined;
+        siInitGeom(&si, ray.at(hit.t), Vec3.splat(hit.hit_width), Vec2.init(hit.u, hit.v), ray.d.neg(), dpdu, dpdv, Vec3.zero(), Vec3.zero(), ray.time, flip, 0);
+        return xf.applySurfaceInteraction(&si);
     }
 };
 
@@ -3405,13 +3370,10 @@ comptime {
 
 pub const CurveHit = struct {
     t: Float = 0,
-    s: Float = 0, // Local parameter in [0, 1] along sub-segment
+    u: Float = 0, // Parent parameter
     v: Float = 0, // Transverse parameter in [0, 1]
     hit_width: Float = 0,
     n_hit: Vec3 = .{}, // Ribbon interpolated normal
-    ex: Vec3 = .{}, // Orthonormal ray-curve frame
-    ey: Vec3 = .{},
-    ez: Vec3 = .{},
 };
 
 pub fn blossomCubic(cp: [4]Vec3, t0: Float, t1: Float, t2: Float) Vec3 {
@@ -3454,65 +3416,50 @@ pub fn curveBsplineToBezier(bs: [4]Vec3) [4]Vec3 {
     };
 }
 
-inline fn subdivBezier4(p: Float4, left: *Float4, right: *Float4) void {
-    const half = v4Splat(0.5);
-    const p1 = @shuffle(Float, p, undefined, [4]i32{ 1, 2, 3, 3 });
-    const m1 = (p + p1) * half; // [p01, p12, p23, p3]
-    const m1s = @shuffle(Float, m1, undefined, [4]i32{ 1, 2, 2, 3 });
-    const m2 = (m1 + m1s) * half; // [p012, p123, p23, p3]
-    const m2s = @shuffle(Float, m2, undefined, [4]i32{ 1, 1, 2, 3 });
-    const r = (m2 + m2s) * half; // [pMid, p123, p23, p3]
-    const l01 = @shuffle(Float, p, m1, [4]i32{ 0, -1, 0, -1 });
-    const l23 = @shuffle(Float, m2, r, [4]i32{ 0, -1, 0, -1 });
-    left.* = @shuffle(Float, l01, l23, [4]i32{ 0, 1, -1, -2 });
-    right.* = r;
+fn curveEval(p: [4]Vec3, u: Float, deriv: *Vec3) Vec3 {
+    const a = Vec3.lerp(u, p[0], p[1]);
+    const b = Vec3.lerp(u, p[1], p[2]);
+    const c = Vec3.lerp(u, p[2], p[3]);
+    const l = Vec3.lerp(u, a, b);
+    const r = Vec3.lerp(u, b, c);
+    const d = r.sub(l);
+    deriv.* = if (d.lenSq() > 0) d.scale(3) else p[3].sub(p[0]);
+    return Vec3.lerp(u, l, r);
 }
 
-inline fn curveOverlapsRay4(vx: Float4, vy: Float4, vz: Float4, hw: Float, z_max: Float, out_minz: *Float) bool {
-    if (v4Hmin(vy) > hw or v4Hmax(vy) < -hw) return false;
-    if (v4Hmin(vx) > hw or v4Hmax(vx) < -hw) return false;
-    const mnz = v4Hmin(vz);
-    if (mnz > z_max + hw or v4Hmax(vz) < -hw) return false;
-    out_minz.* = mnz;
-    return true;
-}
+const CurveSegment = struct {
+    p: [4]Vec3,
+    u0: Float,
+    u1: Float,
+    depth: i32,
 
-fn curveSubdivHot(
-    rx: Float4,
-    ry: Float4,
-    rz: Float4,
-    hc: *const HotCurve,
-    ribbon: ?*const CurveRibbonData,
-    alpha_tex_id: i32,
-    ex: Vec3,
-    ey: Vec3,
-    ez: Vec3,
-    ray_len: Float,
-    inv_rl: Float,
-    t_max: Float,
-    alpha_fn: ?AlphaEvalFn,
-    alpha_ctx: ?*anyopaque,
-    orig_ray: Ray,
-    alpha_u: Float,
-    out_hit: ?*CurveHit,
-) bool {
-    @branchHint(.cold);
-    // Vectorized L0 = max_{i in 0..1, c in x..z} |cp[i].c - 2*cp[i+1].c + cp[i+2].c|
-    const n2 = v4Splat(-2.0);
-    const p0xy = @shuffle(Float, rx, ry, [4]i32{ 0, 1, -1, -2 });
-    const p1xy = @shuffle(Float, rx, ry, [4]i32{ 1, 2, -2, -3 });
-    const p2xy = @shuffle(Float, rx, ry, [4]i32{ 2, 3, -3, -4 });
-    const axy = v4Abs(v4Fma(n2, p1xy, p0xy + p2xy));
+    fn subdivide(s: *const CurveSegment, left: *CurveSegment, right: *CurveSegment) void {
+        const p = s.p;
+        const mid = p[0].add(p[1].scale(3)).add(p[2].scale(3)).add(p[3]).scale(0.125);
+        const u = (s.u0 + s.u1) / 2;
+        left.* = .{
+            .p = .{ p[0], p[0].add(p[1]).scale(0.5), p[0].add(p[1].scale(2)).add(p[2]).scale(0.25), mid },
+            .u0 = s.u0,
+            .u1 = u,
+            .depth = s.depth - 1,
+        };
+        right.* = .{
+            .p = .{ mid, p[1].add(p[2].scale(2)).add(p[3]).scale(0.25), p[2].add(p[3]).scale(0.5), p[3] },
+            .u0 = u,
+            .u1 = s.u1,
+            .depth = s.depth - 1,
+        };
+    }
+};
 
-    const p0z = @shuffle(Float, rz, undefined, [4]i32{ 0, 1, 0, 1 });
-    const p1z = @shuffle(Float, rz, undefined, [4]i32{ 1, 2, 1, 2 });
-    const p2z = @shuffle(Float, rz, undefined, [4]i32{ 2, 3, 2, 3 });
-    const az = v4Abs(v4Fma(n2, p1z, p0z + p2z));
-
-    const l0 = v4Hmax(v4Max(axy, az));
+fn curveDepth(cp: [4]Vec3, width: Float) i32 {
+    var l0: Float = 0;
+    for (0..2) |i| {
+        const d = cp[i].sub(cp[i + 1].scale(2)).add(cp[i + 2]);
+        l0 = types.fmax(l0, d.abs().maxComp());
+    }
+    const arg: Float = @as(f32, @as(f32, 1.41421356237) * 6) * l0 / (8 * (width * @as(f32, 0.05)));
     var max_depth: i32 = 0;
-    const mw = types.fmax(hc.width[0], hc.width[1]);
-    const arg: Float = if (mw > 0.0) (l0 * (types.sqrt2 * 6.0 / (8.0 * 0.05)) / mw) else 0.0;
     if (arg > 1.0) {
         const l2: i32 = if (types.float_as_double) blk: {
             const bits = types.f64ToU64(arg);
@@ -3527,178 +3474,7 @@ fn curveSubdivHot(
         };
         max_depth = std.math.clamp(l2 >> 1, 0, 10);
     }
-
-    const CurveStackEntry = struct {
-        cx: Float4 align(@alignOf(Float4)),
-        cy: Float4,
-        cz: Float4,
-        s0: Float,
-        s1: Float,
-        wa: Float,
-        wb: Float,
-        depth: i32,
-    };
-
-    var stack: [16]CurveStackEntry = undefined;
-    stack[0] = .{
-        .cx = rx,
-        .cy = ry,
-        .cz = rz,
-        .s0 = 0.0,
-        .s1 = 1.0,
-        .wa = hc.width[0],
-        .wb = hc.width[1],
-        .depth = max_depth,
-    };
-    var sp: usize = 1;
-
-    var cur_t = t_max;
-    var z_max = ray_len * t_max;
-    var hit_any = false;
-    const is_ribbon = hc.curveType() == .ribbon and ribbon != null;
-    const has_alpha = alpha_tex_id >= 0 and alpha_fn != null;
-    const hc_u_min = hc.uMin();
-    const hc_u_max = hc.uMax();
-
-    while (sp > 0) {
-        sp -= 1;
-        const cur = stack[sp];
-        if (cur.depth > 0) {
-            var lx: Float4 = undefined;
-            var rx_s: Float4 = undefined;
-            var ly: Float4 = undefined;
-            var ry_s: Float4 = undefined;
-            var lz: Float4 = undefined;
-            var rz_s: Float4 = undefined;
-            subdivBezier4(cur.cx, &lx, &rx_s);
-            subdivBezier4(cur.cy, &ly, &ry_s);
-            subdivBezier4(cur.cz, &lz, &rz_s);
-
-            const smid = 0.5 * (cur.s0 + cur.s1);
-            const wmid = 0.5 * (cur.wa + cur.wb);
-            const hw0 = 0.5 * types.fmax(cur.wa, wmid);
-            const hw1 = 0.5 * types.fmax(wmid, cur.wb);
-            var mz0: Float = 0.0;
-            var mz1: Float = 0.0;
-            const ok0 = curveOverlapsRay4(lx, ly, lz, hw0, z_max, &mz0);
-            const ok1 = curveOverlapsRay4(rx_s, ry_s, rz_s, hw1, z_max, &mz1);
-
-            if (ok0 and ok1) {
-                if (mz0 <= mz1) {
-                    stack[sp] = .{ .cx = rx_s, .cy = ry_s, .cz = rz_s, .s0 = smid, .s1 = cur.s1, .wa = wmid, .wb = cur.wb, .depth = cur.depth - 1 };
-                    sp += 1;
-                    stack[sp] = .{ .cx = lx, .cy = ly, .cz = lz, .s0 = cur.s0, .s1 = smid, .wa = cur.wa, .wb = wmid, .depth = cur.depth - 1 };
-                    sp += 1;
-                } else {
-                    stack[sp] = .{ .cx = lx, .cy = ly, .cz = lz, .s0 = cur.s0, .s1 = smid, .wa = cur.wa, .wb = wmid, .depth = cur.depth - 1 };
-                    sp += 1;
-                    stack[sp] = .{ .cx = rx_s, .cy = ry_s, .cz = rz_s, .s0 = smid, .s1 = cur.s1, .wa = wmid, .wb = cur.wb, .depth = cur.depth - 1 };
-                    sp += 1;
-                }
-            } else if (ok0) {
-                stack[sp] = .{ .cx = lx, .cy = ly, .cz = lz, .s0 = cur.s0, .s1 = smid, .wa = cur.wa, .wb = wmid, .depth = cur.depth - 1 };
-                sp += 1;
-            } else if (ok1) {
-                stack[sp] = .{ .cx = rx_s, .cy = ry_s, .cz = rz_s, .s0 = smid, .s1 = cur.s1, .wa = wmid, .wb = cur.wb, .depth = cur.depth - 1 };
-                sp += 1;
-            }
-            continue;
-        }
-
-        // Leaf test: endpoint tangent perpendiculars
-        const c0x = cur.cx[0];
-        const c1x = cur.cx[1];
-        const c2x = cur.cx[2];
-        const c3x = cur.cx[3];
-        const c0y = cur.cy[0];
-        const c1y = cur.cy[1];
-        const c2y = cur.cy[2];
-        const c3y = cur.cy[3];
-
-        const edge0 = m.cfFma(c0x, c0x - c1x, (c1y - c0y) * (-c0y));
-        if (!(edge0 >= 0.0)) continue;
-        const edge1 = m.cfFma(c3x, c3x - c2x, (c2y - c3y) * (-c3y));
-        if (!(edge1 >= 0.0)) continue;
-
-        const sx = c3x - c0x;
-        const sy = c3y - c0y;
-        const denom = m.cfFma(sy, sy, sx * sx);
-        if (!(denom > 0.0)) continue;
-        const w = m.cfFma(-c0y, sy, -c0x * sx) / denom;
-        const wc = types.fclamp(w, 0.0, 1.0);
-        const s_hit = types.fclamp(types.flerp(w, cur.s0, cur.s1), cur.s0, cur.s1);
-        var hit_w = types.flerp(wc, cur.wa, cur.wb);
-
-        var n_hit = Vec3.zero();
-        if (is_ribbon) {
-            const rib = ribbon.?;
-            if (rib.normal_angle == 0.0) {
-                n_hit = rib.n0;
-            } else {
-                const u_rib = types.flerp(s_hit, hc_u_min, hc_u_max);
-                const s0 = m.cfSin((1.0 - u_rib) * rib.normal_angle) * rib.inv_sin_normal_angle;
-                const s1 = m.cfSin(u_rib * rib.normal_angle) * rib.inv_sin_normal_angle;
-                n_hit = rib.n0.scale(s0).add(rib.n1.scale(s1));
-            }
-            hit_w *= Vec3.absDot(n_hit, ez);
-        }
-        if (!(hit_w > 0.0)) continue;
-
-        // Cubic Bernstein evaluation for X, Y (defer Z & derivative until inside width)
-        const omt = 1.0 - wc;
-        const omt2 = omt * omt;
-        const wc2 = wc * wc;
-        const bv = Float4{ omt * omt2, 3.0 * wc * omt2, 3.0 * wc2 * omt, wc * wc2 };
-        const pcx = v4Hsum(cur.cx * bv);
-        const pcy = v4Hsum(cur.cy * bv);
-        const dist2 = m.cfFma(pcy, pcy, pcx * pcx);
-        if (dist2 > 0.25 * hit_w * hit_w) continue;
-
-        const pcz = v4Hsum(cur.cz * bv);
-        if (pcz <= 0.0 or pcz > z_max) continue;
-
-        const t_hit = pcz * inv_rl;
-        if (t_hit > cur_t) continue;
-
-        if (out_hit == null and !has_alpha) return true;
-
-        // Compute transverse v coordinate (needed for out_hit or alpha UV)
-        const tw2 = 2.0 * wc * omt;
-        const dv = Float4{ -omt2, omt2 - tw2, tw2 - wc2, wc2 };
-        var dpx = v4Hsum(cur.cx * dv);
-        var dpy = v4Hsum(cur.cy * dv);
-        const dpz = v4Hsum(cur.cz * dv);
-        if (dpx * dpx + dpy * dpy + dpz * dpz <= 0.0) {
-            dpx = sx;
-            dpy = sy;
-        }
-        const dist = m.cfSqrt(dist2);
-        const ef = m.cfFma(pcx, dpy, dpx * (-pcy));
-        var v_hit: Float = if (ef > 0.0) (0.5 + dist / hit_w) else (0.5 - dist / hit_w);
-        v_hit = types.fclamp(v_hit, 0.0, 1.0);
-
-        if (has_alpha) {
-            const u_hit = types.fclamp(types.flerp(s_hit, hc_u_min, hc_u_max), hc_u_min, hc_u_max);
-            if (!alphaTest(alpha_fn, alpha_ctx, alpha_tex_id, Vec2.init(u_hit, v_hit), 0, orig_ray, t_hit, alpha_u)) {
-                continue;
-            }
-            if (out_hit == null) return true;
-        }
-
-        cur_t = t_hit;
-        z_max = pcz;
-        const oh = out_hit.?;
-        oh.t = t_hit;
-        oh.s = s_hit;
-        oh.v = v_hit;
-        oh.hit_width = hit_w;
-        oh.n_hit = n_hit;
-        oh.ex = ex;
-        oh.ey = ey;
-        oh.ez = ez;
-        hit_any = true;
-    }
-    return hit_any;
+    return max_depth;
 }
 
 pub const Curve = struct {
@@ -3713,7 +3489,6 @@ pub const Curve = struct {
     split_depth: u8 = 0,
     reverse_orientation: bool = false,
     transform_swaps_handedness: bool = false,
-    flags: u8 = 0,
 
     pub fn init(
         cp: [4]Vec3,
@@ -3762,11 +3537,10 @@ pub const Curve = struct {
             .split_depth = split_depth,
             .reverse_orientation = common.reverse_orientation,
             .transform_swaps_handedness = common.transform_swaps_handedness,
-            .flags = 0,
         };
     }
 
-    /// Splits curve into `(1 << split_depth)` pre-blossomed sub-segments written to `out_segs`.
+    /// Splits curve into `(1 << split_depth)` parent-parameter sub-segments written to `out_segs`.
     pub fn split(self: *const Curve, out_segs: []Curve) usize {
         const shift: u4 = @intCast(@min(self.split_depth, 10));
         const n_segs: usize = @as(usize, 1) << shift;
@@ -3777,23 +3551,15 @@ pub const Curve = struct {
             const si_f: Float = @floatFromInt(si);
             const a = self.u_min + si_f * du;
             const b = if (si + 1 == n_segs) self.u_max else (self.u_min + @as(Float, @floatFromInt(si + 1)) * du);
-            if ((self.flags & curve_flag_preblossomed) != 0) {
-                const s0 = si_f / n_segs_f;
-                const s1 = @as(Float, @floatFromInt(si + 1)) / n_segs_f;
-                seg.cp = curveCubicSubseg(self.cp, s0, s1);
-            } else {
-                seg.cp = curveCubicSubseg(self.cp, a, b);
-            }
             seg.u_min = a;
             seg.u_max = b;
             seg.split_depth = 0;
-            seg.flags |= curve_flag_preblossomed;
             out_segs[si] = seg;
         }
         return n_segs;
     }
 
-    /// Extracts a single pre-blossomed sub-segment `seg_idx` in `[0, 1 << split_depth)` on the fly.
+    /// Extracts a single parent-parameter sub-segment `seg_idx` in `[0, 1 << split_depth)` on the fly.
     pub fn extractSubseg(self: *const Curve, seg_idx: u32) Curve {
         if (self.split_depth == 0) return self.*;
         const shift: u5 = @intCast(@min(self.split_depth, 10));
@@ -3804,17 +3570,9 @@ pub const Curve = struct {
         const si_f: Float = @floatFromInt(seg_idx);
         const a = self.u_min + si_f * du;
         const b = if (seg_idx + 1 == n_segs) self.u_max else (self.u_min + @as(Float, @floatFromInt(seg_idx + 1)) * du);
-        if ((self.flags & curve_flag_preblossomed) != 0) {
-            const s0 = si_f / n_segs_f;
-            const s1 = @as(Float, @floatFromInt(seg_idx + 1)) / n_segs_f;
-            seg.cp = curveCubicSubseg(self.cp, s0, s1);
-        } else {
-            seg.cp = curveCubicSubseg(self.cp, a, b);
-        }
         seg.u_min = a;
         seg.u_max = b;
         seg.split_depth = 0;
-        seg.flags |= curve_flag_preblossomed;
         return seg;
     }
 
@@ -3825,16 +3583,8 @@ pub const Curve = struct {
         out_hot: *HotCurve,
         out_ribbon: ?*CurveRibbonData,
     ) void {
-        const cp: [4]Vec3 = if ((self.flags & curve_flag_preblossomed) == 0 and !(self.u_min == 0.0 and self.u_max == 1.0))
-            curveCubicSubseg(self.cp, self.u_min, self.u_max)
-        else
-            self.cp;
-
-        out_hot.cp_x = .{ cp[0].x, cp[1].x, cp[2].x, cp[3].x };
-        out_hot.cp_y = .{ cp[0].y, cp[1].y, cp[2].y, cp[3].y };
-        out_hot.cp_z = .{ cp[0].z, cp[1].z, cp[2].z, cp[3].z };
-        out_hot.width[0] = types.flerp(self.u_min, self.width[0], self.width[1]);
-        out_hot.width[1] = types.flerp(self.u_max, self.width[0], self.width[1]);
+        out_hot.cp = self.cp;
+        out_hot.width = self.width;
 
         const u0_f = types.fclamp(m.cfFloor(self.u_min * 65536.0 + 0.5), 0.0, 65535.0);
         const u0_i: i32 = @intFromFloat(u0_f);
@@ -3859,7 +3609,7 @@ pub const Curve = struct {
     }
 
     pub fn bounds(self: *const Curve) Bounds3 {
-        const cp: [4]Vec3 = if ((self.flags & curve_flag_preblossomed) == 0 and !(self.u_min == 0.0 and self.u_max == 1.0))
+        const cp: [4]Vec3 = if (!(self.u_min == 0.0 and self.u_max == 1.0))
             curveCubicSubseg(self.cp, self.u_min, self.u_max)
         else
             self.cp;
@@ -3878,7 +3628,7 @@ pub const Curve = struct {
     }
 
     pub fn area(self: *const Curve) Float {
-        const cp: [4]Vec3 = if ((self.flags & curve_flag_preblossomed) == 0 and !(self.u_min == 0.0 and self.u_max == 1.0))
+        const cp: [4]Vec3 = if (!(self.u_min == 0.0 and self.u_max == 1.0))
             curveCubicSubseg(self.cp, self.u_min, self.u_max)
         else
             self.cp;
@@ -3897,22 +3647,17 @@ pub const Curve = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) ?ShapeIntersection {
-        const rd2 = ray.d.lenSq();
-        if (!(rd2 > 0.0) or !(t_max > 0.0)) return null;
-        const rl = m.cfSqrt(rd2);
-        const inv_rl = 1.0 / rl;
-        const dir = ray.d.scale(inv_rl);
-
+        const identity = Transform.identity();
         var hc: HotCurve = .{};
         var rib: CurveRibbonData = .{};
         self.packHot(0, alpha_tex_id >= 0, &hc, &rib);
         var hit: CurveHit = .{};
         const rib_ptr: ?*const CurveRibbonData = if (self.type == .ribbon) &rib else null;
-        if (!hc.intersectRaw(rib_ptr, alpha_tex_id, ray.o, dir, rl, inv_rl, t_max, alpha_fn, alpha_ctx, ray, alpha_u, &hit)) {
+        if (!hc.intersectRaw(rib_ptr, alpha_tex_id, &identity, t_max, alpha_fn, alpha_ctx, ray, alpha_u, &hit)) {
             return null;
         }
         return .{
-            .intr = hc.fillSi(&hit, ray),
+            .intr = hc.fillSi(&hit, &identity, ray),
             .t_hit = hit.t,
         };
     }
@@ -3926,17 +3671,12 @@ pub const Curve = struct {
         alpha_tex_id: i32,
         alpha_u: Float,
     ) bool {
-        const rd2 = ray.d.lenSq();
-        if (!(rd2 > 0.0) or !(t_max > 0.0)) return false;
-        const rl = m.cfSqrt(rd2);
-        const inv_rl = 1.0 / rl;
-        const dir = ray.d.scale(inv_rl);
-
+        const identity = Transform.identity();
         var hc: HotCurve = .{};
         var rib: CurveRibbonData = .{};
         self.packHot(0, alpha_tex_id >= 0, &hc, &rib);
         const rib_ptr: ?*const CurveRibbonData = if (self.type == .ribbon) &rib else null;
-        return hc.intersectRaw(rib_ptr, alpha_tex_id, ray.o, dir, rl, inv_rl, t_max, alpha_fn, alpha_ctx, ray, alpha_u, null);
+        return hc.intersectRaw(rib_ptr, alpha_tex_id, &identity, t_max, alpha_fn, alpha_ctx, ray, alpha_u, null);
     }
 };
 
@@ -4863,6 +4603,29 @@ test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampli
     try t.expect(!disk.intersectP(ray_d_hole, 10.0, null, null, -1, 0.0));
     const nb_d = disk.normalBounds();
     try t.expectApproxEqAbs(@as(Float, 1.0), nb_d.w.z, tol);
+}
+
+test "split curve: v4 non-unit ray, parent derivative and shadow thresholds" {
+    const cp = [4]Vec3{ Vec3.init(-1, 0, 0), Vec3.init(@as(f32, -0.4), @as(f32, 0.35), @as(f32, 0.3)), Vec3.init(@as(f32, 0.4), @as(f32, -0.2), @as(f32, -0.1)), Vec3.init(1, 0, @as(f32, 0.2)) };
+    for ([_]CurveType{ .flat, .cylinder }) |kind| {
+        const parent = Curve.init(cp, 0.25, @as(f32, 0.08), kind, null, 0, 1, 2, false, false);
+        const seg = parent.extractSubseg(1);
+        for (0..8) |i| {
+            const y: f32 = 0.14 + @as(f32, @floatFromInt(i)) * 0.025;
+            const ray = Ray.init(Vec3.init(@as(f32, -0.37), y, -1.5), Vec3.init(@as(f32, 0.17), @as(f32, -0.08), @as(f32, 1.2)), 0, -1);
+            const hit = seg.intersect(ray, 10, null, null, -1, 0);
+            try std.testing.expectEqual(i < 6, hit != null);
+            try std.testing.expectEqual(i < 6, seg.intersectP(ray, 10, null, null, -1, 0));
+            if (hit) |h| {
+                try std.testing.expect(!seg.intersectP(ray, h.t_hit - 0.00001, null, null, -1, 0));
+                try std.testing.expect(seg.intersectP(ray, h.t_hit + 0.00001, null, null, -1, 0));
+                if (i == 0) {
+                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.56c1ap+0 else 0x1.56c1a2881f44ap+0), h.t_hit);
+                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.0c1ea4p+1 else 0x1.0c1ea3ed7dbcap+1), h.intr.dpdu.x);
+                }
+            }
+        }
+    }
 }
 
 test "Curve flat, cylinder (#568 normal rotation), and ribbon intersection + Shape union" {

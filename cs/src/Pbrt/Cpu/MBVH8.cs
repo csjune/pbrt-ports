@@ -85,17 +85,18 @@ internal sealed class CurveStyle
 {
     public readonly CurveType Type;
     public readonly bool ReverseOrientation;
-    public readonly bool IsIdentityTransform;
+    public readonly Transform RenderFromObject, ObjectFromRender;
     public readonly Material? Material;
     public readonly MediumInterface MediumInterface;
     public readonly bool HasMediumInterface;
 
-    public CurveStyle(CurveType type, bool reverseOrientation, bool isIdentityTransform,
+    public CurveStyle(CurveType type, bool reverseOrientation, Transform renderFromObject,
                       Material? material, in MediumInterface mediumInterface, bool hasMediumInterface)
     {
         Type = type;
         ReverseOrientation = reverseOrientation;
-        IsIdentityTransform = isIdentityTransform;
+        RenderFromObject = renderFromObject;
+        ObjectFromRender = Inverse(renderFromObject);
         Material = material;
         MediumInterface = mediumInterface;
         HasMediumInterface = hasMediumInterface;
@@ -105,7 +106,7 @@ internal sealed class CurveStyle
 internal struct CurveParentSegment
 {
     public Point3f Cp0, Cp1, Cp2, Cp3;
-    public float W0, W1, MaxWidthEps;
+    public float W0, W1;
     public int SplitDepth; // >= 0: (1 << SplitDepth) uniform sub-segments over [0,1]; -1: single explicit [UMin,UMax]
     public int StyleIdx;
     public float ExplicitUMin, ExplicitUMax;
@@ -205,16 +206,16 @@ internal sealed class BVHBatchInput
         TotalPrimitives += count;
     }
 
-    public int AddCurveStyle(CurveType type, bool reverseOrientation, bool isIdentityTransform,
+    public int AddCurveStyle(CurveType type, bool reverseOrientation, Transform renderFromObject,
                              Material? material, in MediumInterface mediumInterface, bool hasMediumInterface)
     {
-        CurveStyleKey key = new(type, reverseOrientation, isIdentityTransform,
+        CurveStyleKey key = new(type, reverseOrientation, renderFromObject,
                                 material, mediumInterface, hasMediumInterface);
         curveStyleMap ??= new();
         if (curveStyleMap.TryGetValue(key, out int existing))
             return existing;
         int idx = CurveStyles.Count;
-        CurveStyles.Add(new CurveStyle(type, reverseOrientation, isIdentityTransform,
+        CurveStyles.Add(new CurveStyle(type, reverseOrientation, renderFromObject,
                                        material, in mediumInterface, hasMediumInterface));
         curveStyleMap[key] = idx;
         return idx;
@@ -227,13 +228,13 @@ internal sealed class BVHBatchInput
     }
 
     public void AddCurveParent(Point3f cp0, Point3f cp1, Point3f cp2, Point3f cp3,
-                               float w0, float w1, float maxWidthEps, int splitDepth, int styleIdx,
+                               float w0, float w1, int splitDepth, int styleIdx,
                                float explicitUMin = 0f, float explicitUMax = 1f)
     {
         CurveParentSegment seg = new()
         {
             Cp0 = cp0, Cp1 = cp1, Cp2 = cp2, Cp3 = cp3,
-            W0 = w0, W1 = w1, MaxWidthEps = maxWidthEps,
+            W0 = w0, W1 = w1,
             SplitDepth = splitDepth, StyleIdx = styleIdx,
             ExplicitUMin = explicitUMin, ExplicitUMax = explicitUMax
         };
@@ -267,7 +268,7 @@ internal sealed class BVHBatchInput
             for (int i = 0; i < other.CurveStyles.Count; ++i)
             {
                 CurveStyle cs = other.CurveStyles[i];
-                styleRemap[i] = AddCurveStyle(cs.Type, cs.ReverseOrientation, cs.IsIdentityTransform,
+                styleRemap[i] = AddCurveStyle(cs.Type, cs.ReverseOrientation, cs.RenderFromObject,
                                               cs.Material, in cs.MediumInterface, cs.HasMediumInterface);
             }
         }
@@ -356,23 +357,23 @@ internal sealed class BVHBatchInput
             HashCode.Combine(RuntimeHelpers.GetHashCode(Mesh), RuntimeHelpers.GetHashCode(Mat), HasMi);
     }
 
-    private readonly struct CurveStyleKey(CurveType type, bool rev, bool isId, Material? mat,
+    private readonly struct CurveStyleKey(CurveType type, bool rev, Transform xf, Material? mat,
                                           MediumInterface mi, bool hasMi) : IEquatable<CurveStyleKey>
     {
         public readonly CurveType Type = type;
         public readonly bool Rev = rev;
-        public readonly bool IsId = isId;
+        public readonly Transform Xf = xf;
         public readonly Material? Mat = mat;
         public readonly MediumInterface Mi = mi;
         public readonly bool HasMi = hasMi;
 
         public bool Equals(CurveStyleKey o) =>
-            Type == o.Type && Rev == o.Rev && IsId == o.IsId && ReferenceEquals(Mat, o.Mat) &&
+            Type == o.Type && Rev == o.Rev && ReferenceEquals(Xf, o.Xf) && ReferenceEquals(Mat, o.Mat) &&
             HasMi == o.HasMi && ReferenceEquals(Mi.inside, o.Mi.inside) && ReferenceEquals(Mi.outside, o.Mi.outside);
 
         public override bool Equals(object? obj) => obj is CurveStyleKey o && Equals(o);
         public override int GetHashCode() =>
-            HashCode.Combine((int)Type, Rev, IsId, RuntimeHelpers.GetHashCode(Mat), HasMi);
+            HashCode.Combine((int)Type, Rev, RuntimeHelpers.GetHashCode(Xf), RuntimeHelpers.GetHashCode(Mat), HasMi);
     }
 
     private sealed class TriGroupAcc
@@ -535,40 +536,18 @@ internal sealed class BVHBatchInput
                                        ref Dictionary<CurveStyleKey, int>? styleMap)
     {
         CurveCommon common = curve.Common;
-        if (common.type == CurveType.Ribbon || common.transformSwapsHandedness)
-            return false;
-        if (!MBVH8Tree.IsRigidUniformScale(common.renderFromObject, out float scale))
-            return false;
-
+        if (common.type == CurveType.Ribbon) return false;
         styleMap ??= new();
-        CurveStyleKey key = new(common.type, common.reverseOrientation, common.isIdentityTransform, mat, mi, hasMi);
+        CurveStyleKey key = new(common.type, common.reverseOrientation, common.renderFromObject, mat, mi, hasMi);
         if (!styleMap.TryGetValue(key, out int styleIdx))
         {
-            styleIdx = batch.AddCurveStyle(common.type, common.reverseOrientation, common.isIdentityTransform,
+            styleIdx = batch.AddCurveStyle(common.type, common.reverseOrientation, common.renderFromObject,
                                            mat, in mi, hasMi);
             styleMap[key] = styleIdx;
         }
 
-        Point3f p0, p1, p2, p3;
-        if (common.isIdentityTransform)
-        {
-            p0 = common.cpObj[0];
-            p1 = common.cpObj[1];
-            p2 = common.cpObj[2];
-            p3 = common.cpObj[3];
-        }
-        else
-        {
-            p0 = common.renderFromObject.Apply(common.cpObj[0]);
-            p1 = common.renderFromObject.Apply(common.cpObj[1]);
-            p2 = common.renderFromObject.Apply(common.cpObj[2]);
-            p3 = common.renderFromObject.Apply(common.cpObj[3]);
-        }
-
-        float w0 = common.width[0] * scale;
-        float w1 = common.width[1] * scale;
-        float maxWidthEps = common.maxWidth * scale * 0.05f;
-        batch.AddCurveParent(p0, p1, p2, p3, w0, w1, maxWidthEps, -1, styleIdx, curve.UMin, curve.UMax);
+        batch.AddCurveParent(common.cpObj[0], common.cpObj[1], common.cpObj[2], common.cpObj[3],
+                             common.width[0], common.width[1], -1, styleIdx, curve.UMin, curve.UMax);
         return true;
     }
 }
@@ -604,12 +583,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     private const byte HIT_NONE = 0;
     private const byte HIT_TRI = 1;
     private const byte HIT_TRI_ALPHA = 2;
-    private const byte HIT_CURVE = 3;
     private const byte HIT_QUAD = 4;
     private const byte HIT_GENERIC = 5;
     private const byte HIT_MIXED_TRI = 6;
     private const byte HIT_MIXED_QUAD = 7;
-    private const byte HIT_MIXED_CURVE = 8;
 
     // FlatBVHNode.Meta flags
     private const uint FLAT_LEAF_BIT = 0x80000000u;
@@ -711,32 +688,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public int ElemIndex;
     }
 
-    // 64-byte (1 cache line, 64B-aligned) SoA pre-blossomed render-space cubic Bezier curve segment
-    [StructLayout(LayoutKind.Sequential, Size = 64)]
+    // Leaves reference the parent, preserving object coordinates and the full derivative.
     private struct HotCurve
     {
-        public float X0, X1, X2, X3;
-        public float Y0, Y1, Y2, Y3;
-        public float Z0, Z1, Z2, Z3;
-        public float W0;
-        public float W1;
-        public float MaxWidthEps;
-        public int MetaIdx;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Size = 16)]
-    private struct HotCurveMeta
-    {
-        public int ParentIdx;
-        public int StyleIdx;
-        public float UMin;
-        public float UMax;
-    }
-
-    [StructLayout(LayoutKind.Sequential, Size = 48)]
-    private struct HotCurveParent
-    {
-        public Point3f Cp0, Cp1, Cp2, Cp3;
+        public int ParentIdx, SubIdx;
     }
 
     // 64-byte (1 cache line, 64B-aligned) bilinear patch
@@ -944,26 +899,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public int Kx, Ky, Kz;
     }
 
-    private struct CurveRayPrecomp
-    {
-        public Vector128<float> VOx, VOy, VOz;
-        public Vector128<float> VEzX, VEzY, VEzZ;
-        public float EzX, EzY, EzZ;
-        public float RayLen, InvRayLen;
-    }
-
-    internal struct HotCurveHit
-    {
-        public int MetaIdx;
-        public float THit;
-        public float SegS;
-        public float HitWidth;
-        public float PtCurveDist2;
-        public Point3f Pc;
-        public Vector3f Dpcdw;
-        public Vector3f Ex, Ey, Ez;
-    }
-
     // Reserve a full fan-out once per branching node. The closest-hit sort
     // temporarily pushes all eight, including the next child to visit.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -998,7 +933,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         public int BestTriBlockIdx;
         public int BestTriLane;
         public long BestAlphaLaneIdx;
-        public HotCurveHit BestCurveHit;
         public BilinearIntersection BestBlpIsect;
         public int BestQuadIdx;
         public PrimRef BestMixedRef;
@@ -1033,8 +967,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     private Tri8MultiLeaf* tri8AlphaMultiLeaves;
 
     private HotCurve* hotCurves;
-    private HotCurveMeta* hotCurveMeta;
-    private HotCurveParent* hotCurveParents;
     private HotRangeLeaf* hotCurveMultiLeaves;
 
     private HotQuad* hotQuads;
@@ -1051,7 +983,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     private readonly TriMeshBatch[] alphaTriBatches;
     private readonly QuadMeshBatch[] quadBatches;
     private readonly CurveStyle[] curveStyles;
-    private readonly CurveParentSegment[]? mixedCurveParents; // non-null only if a mixed GenericLeaf references KIND_CURVE
+    private readonly CurveParentSegment[] curveParents = [];
     private readonly HotInstanceEntry[] instances;
     private readonly Primitive[] genericPrimitives;
 
@@ -1097,8 +1029,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         FreeAligned(ref tri8AlphaLanes);
         FreeAligned(ref tri8AlphaMultiLeaves);
         FreeAligned(ref hotCurves);
-        FreeAligned(ref hotCurveMeta);
-        FreeAligned(ref hotCurveParents);
         FreeAligned(ref hotCurveMultiLeaves);
         FreeAligned(ref hotQuads);
         FreeAligned(ref hotQuadMultiLeaves);
@@ -1150,39 +1080,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         AdviseHugePages(ptr, bytes);
         NativeMemory.Clear(ptr, bytes);
         return ptr;
-    }
-
-    internal static bool IsRigidUniformScale(Transform xf, out float scale)
-    {
-        if (xf.IsIdentity())
-        {
-            scale = 1f;
-            return true;
-        }
-        ref readonly SquareMatrix4 m = ref xf.GetMatrix();
-        if (m[3, 0] != 0f || m[3, 1] != 0f || m[3, 2] != 0f || m[3, 3] != 1f)
-        {
-            scale = 1f;
-            return false;
-        }
-        Vector3f c0 = new(m[0, 0], m[1, 0], m[2, 0]);
-        Vector3f c1 = new(m[0, 1], m[1, 1], m[2, 1]);
-        Vector3f c2 = new(m[0, 2], m[1, 2], m[2, 2]);
-        float s0 = LengthSquared(c0), s1 = LengthSquared(c1), s2 = LengthSquared(c2);
-        if (s0 <= 0f || !float.IsFinite(s0))
-        {
-            scale = 1f;
-            return false;
-        }
-        float tol = 1e-4f * s0;
-        if (MathF.Abs(s1 - s0) > tol || MathF.Abs(s2 - s0) > tol ||
-            MathF.Abs(Dot(c0, c1)) > tol || MathF.Abs(Dot(c0, c2)) > tol || MathF.Abs(Dot(c1, c2)) > tol)
-        {
-            scale = 1f;
-            return false;
-        }
-        scale = MathF.Sqrt(s0);
-        return true;
     }
 
     // ---- Constructor: Flat Native In-Place Parallel Hoare BVH Build + 3-Pass MBVH8 Collapse ----
@@ -1285,21 +1182,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         }
 
-        // Copy parent curve control points into unmanaged memory for deferred curve shading
-        if (curveParentSegs.Length > 0)
-        {
-            hotCurveParents = AllocAligned<HotCurveParent>(curveParentSegs.Length);
-            for (int i = 0; i < curveParentSegs.Length; ++i)
-            {
-                hotCurveParents[i] = new HotCurveParent
-                {
-                    Cp0 = curveParentSegs[i].Cp0,
-                    Cp1 = curveParentSegs[i].Cp1,
-                    Cp2 = curveParentSegs[i].Cp2,
-                    Cp3 = curveParentSegs[i].Cp3
-                };
-            }
-        }
+        curveParents = curveParentSegs;
 
         int nThreads = (allowParallel && ParallelJob.threadPool != null) ? RunningThreads() : 1;
         bool isAllOpaqueTri = alphaTriBatches.Length == 0 && quadBatches.Length == 0 &&
@@ -1412,8 +1295,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             // ---- Step 3: 3-Pass Parallel Lock-Free Collapse into 128B Quantized MBVH8 ----
             BuildMBVH8FromFlat(topNodes, taskTrees, ordered, rootRef, curveParentSegs, totalPrims, nThreads);
 
-            if (genericLeaves != null && curveParentSegs.Length > 0)
-                mixedCurveParents = curveParentSegs;
             hasTri8 = tri8Verts != null || tri8AlphaVerts != null;
             bool leafOnly = nNodes == 1;
             if (leafOnly)
@@ -1598,11 +1479,13 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                         float maxX = MathF.Max(MathF.Max(cp[0].x, cp[1].x), MathF.Max(cp[2].x, cp[3].x)) + hw;
                         float maxY = MathF.Max(MathF.Max(cp[0].y, cp[1].y), MathF.Max(cp[2].y, cp[3].y)) + hw;
                         float maxZ = MathF.Max(MathF.Max(cp[0].z, cp[1].z), MathF.Max(cp[2].z, cp[3].z)) + hw;
+                        Bounds3f b = curveStyles[seg.StyleIdx].RenderFromObject.Apply(
+                            new Bounds3f(new Point3f(minX, minY, minZ), new Point3f(maxX, maxY, maxZ)));
                         BVHBuildPrim* bp = dst + (nint)pos;
-                        bp->MinX = minX; bp->MinY = minY; bp->MinZ = minZ; bp->SourceId = sourceId;
-                        bp->MaxX = maxX; bp->MaxY = maxY; bp->MaxZ = maxZ; bp->ElemIndex = e;
-                        Vector128<float> vMin = Vector128.Create(minX, minY, minZ, 0f);
-                        Vector128<float> vMax = Vector128.Create(maxX, maxY, maxZ, 0f);
+                        bp->MinX = b.pMin.x; bp->MinY = b.pMin.y; bp->MinZ = b.pMin.z; bp->SourceId = sourceId;
+                        bp->MaxX = b.pMax.x; bp->MaxY = b.pMax.y; bp->MaxZ = b.pMax.z; bp->ElemIndex = e;
+                        Vector128<float> vMin = Vector128.Create(b.pMin.x, b.pMin.y, b.pMin.z, 0f);
+                        Vector128<float> vMax = Vector128.Create(b.pMax.x, b.pMax.y, b.pMax.z, 0f);
                         lb.UnionBox(vMin, vMax);
                         lcb.UnionPoint((vMin + vMax) * vHalf);
                     }
@@ -2878,7 +2761,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             TaskTree[] localTaskTrees = new TaskTree[nTreelets];
             taskTrees = localTaskTrees;
             bool isAllOpaqueTri = alphaTriBatches.Length == 0 && quadBatches.Length == 0 &&
-                                  hotCurveParents == null && instances.Length == 0 && genericPrimitives.Length == 0;
+                                  curveParents.Length == 0 && instances.Length == 0 && genericPrimitives.Length == 0;
             nint sortedAddr = (nint)sorted;
             nint orderedAddr = (nint)ordered;
 
@@ -3543,7 +3426,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         tri8AlphaMultiLeaves = AllocAligned<Tri8MultiLeaf>(t.NAlphaMulti);
 
         hotCurves = AllocAligned<HotCurve>(t.NHotCurves);
-        hotCurveMeta = AllocAligned<HotCurveMeta>(t.NHotCurves);
         hotCurveMultiLeaves = AllocAligned<HotRangeLeaf>(t.NHotCurveMulti);
 
         hotQuads = AllocAligned<HotQuad>(t.NHotQuads);
@@ -3563,7 +3445,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             t.NTri8Multi * sizeof(Tri8MultiLeaf) +
             t.NAlphaBlocks * (sizeof(Tri8Verts) + 8L * sizeof(Tri8AlphaLane)) +
             t.NAlphaMulti * sizeof(Tri8MultiLeaf) +
-            t.NHotCurves * (sizeof(HotCurve) + sizeof(HotCurveMeta)) +
+            t.NHotCurves * sizeof(HotCurve) +
             t.NHotCurveMulti * sizeof(HotRangeLeaf) +
             t.NHotQuads * sizeof(HotQuad) +
             t.NHotQuadMulti * sizeof(HotRangeLeaf) +
@@ -3811,34 +3693,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             case KIND_CURVE:
             {
                 long first = cur.NHotCurves;
-                Span<Point3f> parentCp = stackalloc Point3f[4];
                 for (int i = 0; i < nPrims; ++i)
                 {
                     PrimRef pr = ordered[offsets[i]];
-                    int parentIdx = pr.SrcIdx();
-                    ref readonly CurveParentSegment seg = ref curveParentSegs[parentIdx];
-                    seg.GetURange(pr.ElemIndex, out float uMin, out float uMax);
-                    parentCp[0] = seg.Cp0; parentCp[1] = seg.Cp1; parentCp[2] = seg.Cp2; parentCp[3] = seg.Cp3;
-                    Array4<Point3f> cp = CubicBezierControlPoints(parentCp, uMin, uMax);
-
-                    nint idx = (nint)cur.NHotCurves++;
-                    hotCurves[idx] = new HotCurve
-                    {
-                        X0 = cp[0].x, X1 = cp[1].x, X2 = cp[2].x, X3 = cp[3].x,
-                        Y0 = cp[0].y, Y1 = cp[1].y, Y2 = cp[2].y, Y3 = cp[3].y,
-                        Z0 = cp[0].z, Z1 = cp[1].z, Z2 = cp[2].z, Z3 = cp[3].z,
-                        W0 = Lerp(uMin, seg.W0, seg.W1),
-                        W1 = Lerp(uMax, seg.W0, seg.W1),
-                        MaxWidthEps = seg.MaxWidthEps,
-                        MetaIdx = (int)idx
-                    };
-                    hotCurveMeta[idx] = new HotCurveMeta
-                    {
-                        ParentIdx = parentIdx,
-                        StyleIdx = seg.StyleIdx,
-                        UMin = uMin,
-                        UMax = uMax
-                    };
+                    hotCurves[(nint)cur.NHotCurves++] = new HotCurve { ParentIdx = pr.SrcIdx(), SubIdx = pr.ElemIndex };
                 }
                 if (nPrims <= 15)
                 {
@@ -4167,30 +4025,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             Kx = kx,
             Ky = ky,
             Kz = kz
-        };
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static CurveRayPrecomp MakeCurveRayPrecomp(in Ray ray)
-    {
-        float rayLen = Length(ray.d);
-        float invRayLen = 1f / rayLen;
-        float ezx = ray.d.x * invRayLen;
-        float ezy = ray.d.y * invRayLen;
-        float ezz = ray.d.z * invRayLen;
-        return new CurveRayPrecomp
-        {
-            VOx = Vector128.Create(ray.o.x),
-            VOy = Vector128.Create(ray.o.y),
-            VOz = Vector128.Create(ray.o.z),
-            VEzX = Vector128.Create(ezx),
-            VEzY = Vector128.Create(ezy),
-            VEzZ = Vector128.Create(ezz),
-            EzX = ezx,
-            EzY = ezy,
-            EzZ = ezz,
-            RayLen = rayLen,
-            InvRayLen = invRayLen
         };
     }
 
@@ -4922,506 +4756,32 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         return false;
     }
 
-    // ---- 64B Single-Cache-Line SoA HotCurve SIMD Iterative Subdivision Intersection ----
-
-    [StructLayout(LayoutKind.Sequential, Size = 64)]
-    private struct CurveStackItem
+    // Pure and mixed leaves use the same object-space kernel as Curve.Intersect.
+    // Only a successful closest hit may overwrite the caller's pending interaction.
+    private bool IntersectCurve(int parentIdx, int subIdx, in Ray ray, float tMax,
+                                ref ShapeIntersection si, bool closest)
     {
-        public Vector128<float> Vx, Vy, Vz;
-        public float S0, S1;
-        public int Depth;
-        private int _pad;
+        ref readonly CurveParentSegment seg = ref curveParents[parentIdx];
+        seg.GetURange(subIdx, out float uMin, out float uMax);
+        CurveStyle style = curveStyles[seg.StyleIdx];
+        ReadOnlySpan<Point3f> cp = [seg.Cp0, seg.Cp1, seg.Cp2, seg.Cp3];
+        Curve.Segment parent = new(cp, seg.W0, seg.W1, style.Type, style.RenderFromObject,
+                                   style.ObjectFromRender, style.ReverseOrientation);
+        bool hasHit = false;
+        if (!Curve.IntersectSegment(in parent, uMin, uMax, in ray, tMax, ref hasHit, ref si, closest))
+            return false;
+        if (closest)
+        {
+            MediumInterface? mi = style.HasMediumInterface ? style.MediumInterface : null;
+            si.intr.SetIntersectionProperties(style.Material, null, in mi, ray.medium);
+        }
+        return true;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float HMin4(Vector128<float> v)
+    private bool IntersectCurveP(int parentIdx, int subIdx, in Ray ray, float tMax)
     {
-        Vector128<float> m = Sse.Min(v, Sse.MoveHighToLow(v, v));
-        return Sse.MinScalar(m, Sse.Shuffle(m, m, 0x55)).ToScalar();
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float HMax4(Vector128<float> v)
-    {
-        Vector128<float> m = Sse.Max(v, Sse.MoveHighToLow(v, v));
-        return Sse.MaxScalar(m, Sse.Shuffle(m, m, 0x55)).ToScalar();
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<float> SecondDiffAbs2(Vector128<float> v, Vector128<float> vNegTwo, Vector128<float> vSignMask)
-    {
-        Vector128<float> s1 = Sse.Shuffle(v, v, 0xF9); // [v1, v2, v3, v3]
-        Vector128<float> s2 = Sse.Shuffle(v, v, 0xFE); // [v2, v3, v3, v3]
-        Vector128<float> dd = Fma.MultiplyAdd(vNegTwo, s1, Sse.Add(v, s2));
-        return Sse.AndNot(vSignMask, dd);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SubdivideBezier4(Vector128<float> v, Vector128<float> vHalf,
-                                         out Vector128<float> left, out Vector128<float> right)
-    {
-        Vector128<float> q = Sse.Multiply(Sse.Add(v, Sse.Shuffle(v, v, 0xF9)), vHalf); // [p01, p12, p23, p3]
-        Vector128<float> r = Sse.Multiply(Sse.Add(q, Sse.Shuffle(q, q, 0xF9)), vHalf); // [p012, p123, ..., p3]
-        Vector128<float> m = Sse.Multiply(Sse.Add(r, Sse.Shuffle(r, r, 0x55)), vHalf); // [pMid, ...]
-        Vector128<float> l01 = Sse.UnpackLow(v, q);                                    // [p0, p01, p1, p12]
-        Vector128<float> l23 = Sse.UnpackLow(r, m);                                    // [p012, pMid, p123, ...]
-        left = Sse.Shuffle(l01, l23, 0x44);                                            // [p0, p01, p012, pMid]
-        right = Sse.Shuffle(l23, q, 0xE9);                                             // [pMid, p123, p23, p3]
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool OverlapsCurveRaySimd(Vector128<float> vx, Vector128<float> vy, Vector128<float> vz,
-                                             float hw, float zm)
-    {
-        Vector128<float> vHw = Vector128.Create(hw);
-        Vector128<float> vNegHw = Vector128.Create(-hw);
-        if (Sse.MoveMask(Sse.CompareGreaterThan(vy, vHw)) == 0xF) return false;
-        if (Sse.MoveMask(Sse.CompareLessThan(vy, vNegHw)) == 0xF) return false;
-        if (Sse.MoveMask(Sse.CompareGreaterThan(vx, vHw)) == 0xF) return false;
-        if (Sse.MoveMask(Sse.CompareLessThan(vx, vNegHw)) == 0xF) return false;
-        if (Sse.MoveMask(Sse.CompareGreaterThan(vz, Vector128.Create(zm + hw))) == 0xF) return false;
-        return Sse.MoveMask(Sse.CompareLessThan(vz, vNegHw)) != 0xF;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectHotCurveClosest(HotCurve* hc, in CurveRayPrecomp cp,
-                                                 ref float tMax, ref HotCurveHit bestHit)
-    {
-        float w0 = hc->W0, w1 = hc->W1;
-        float hw0 = (w0 > w1 ? w0 : w1) * 0.5f;
-        float zMax = cp.RayLen * tMax;
-
-        // 3 SIMD loads + 3 SIMD subtracts translate all 4 control points relative to ray.o
-        Vector128<float> vx = Sse.Subtract(Vector128.Load(&hc->X0), cp.VOx);
-        Vector128<float> vy = Sse.Subtract(Vector128.Load(&hc->Y0), cp.VOy);
-        Vector128<float> vz = Sse.Subtract(Vector128.Load(&hc->Z0), cp.VOz);
-
-        // Chord direction cd = p3 - p0, narrow-axis normal dyRaw = rayEz × cd
-        float cdx = hc->X3 - hc->X0;
-        float cdy = hc->Y3 - hc->Y0;
-        float cdz = hc->Z3 - hc->Z0;
-        float dyX = MathF.FusedMultiplyAdd(cp.EzY, cdz, -(cp.EzZ * cdy));
-        float dyY = MathF.FusedMultiplyAdd(cp.EzZ, cdx, -(cp.EzX * cdz));
-        float dyZ = MathF.FusedMultiplyAdd(cp.EzX, cdy, -(cp.EzY * cdx));
-        float dyLen2 = dyX * dyX + dyY * dyY + dyZ * dyZ;
-        float hwSq = (hw0 * hw0) * dyLen2;
-
-        Vector128<float> cpX, cpY, cpZ;
-        Vector3f ex, ey;
-        if (dyLen2 > 1e-16f && (hwSq > 0f || hw0 == 0f))
-        {
-            // 1. Zero-sqrt narrow-axis Y rejection FIRST (rejects ~85% of hair misses!)
-            Vector128<float> vyRaw = Fma.MultiplyAdd(Vector128.Create(dyZ), vz,
-                                     Fma.MultiplyAdd(Vector128.Create(dyY), vy,
-                                     Sse.Multiply(Vector128.Create(dyX), vx)));
-            int ySigns = Sse.MoveMask(vyRaw);
-            if (ySigns == 0)
-            {
-                float yMinR = HMin4(vyRaw);
-                if (yMinR * yMinR > hwSq) return false;
-            }
-            else if (ySigns == 0xF)
-            {
-                float yMaxR = HMax4(vyRaw);
-                if (yMaxR * yMaxR > hwSq) return false;
-            }
-
-            // 2. Zero-sqrt Z rejection
-            cpZ = Fma.MultiplyAdd(cp.VEzZ, vz,
-                  Fma.MultiplyAdd(cp.VEzY, vy,
-                  Sse.Multiply(cp.VEzX, vx)));
-            if (Sse.MoveMask(Sse.CompareGreaterThan(cpZ, Vector128.Create(zMax + hw0))) == 0xF) return false;
-            if (Sse.MoveMask(Sse.CompareLessThan(cpZ, Vector128.Create(-hw0))) == 0xF) return false;
-
-            // 3. Zero-sqrt X rejection BEFORE Sqrt: ||dyRaw × rayEz|| == ||dyRaw|| since dyRaw ⊥ rayEz and |rayEz| == 1!
-            float exX = MathF.FusedMultiplyAdd(dyY, cp.EzZ, -(dyZ * cp.EzY));
-            float exY = MathF.FusedMultiplyAdd(dyZ, cp.EzX, -(dyX * cp.EzZ));
-            float exZ = MathF.FusedMultiplyAdd(dyX, cp.EzY, -(dyY * cp.EzX));
-            Vector128<float> vxRaw = Fma.MultiplyAdd(Vector128.Create(exZ), vz,
-                                     Fma.MultiplyAdd(Vector128.Create(exY), vy,
-                                     Sse.Multiply(Vector128.Create(exX), vx)));
-            int xSigns = Sse.MoveMask(vxRaw);
-            if (xSigns == 0)
-            {
-                float xMinR = HMin4(vxRaw);
-                if (xMinR * xMinR > hwSq) return false;
-            }
-            else if (xSigns == 0xF)
-            {
-                float xMaxR = HMax4(vxRaw);
-                if (xMaxR * xMaxR > hwSq) return false;
-            }
-
-            // All 3 axes overlap: compute single reciprocal sqrt and finish ray-space projection
-            float invDyLen = 1f / MathF.Sqrt(dyLen2);
-            Vector128<float> vInv = Vector128.Create(invDyLen);
-            cpX = Sse.Multiply(vxRaw, vInv);
-            cpY = Sse.Multiply(vyRaw, vInv);
-            ex = new Vector3f(exX * invDyLen, exY * invDyLen, exZ * invDyLen);
-            ey = new Vector3f(dyX * invDyLen, dyY * invDyLen, dyZ * invDyLen);
-        }
-        else
-        {
-            cpZ = Fma.MultiplyAdd(cp.VEzZ, vz,
-                  Fma.MultiplyAdd(cp.VEzY, vy,
-                  Sse.Multiply(cp.VEzX, vx)));
-            if (Sse.MoveMask(Sse.CompareGreaterThan(cpZ, Vector128.Create(zMax + hw0))) == 0xF) return false;
-            if (Sse.MoveMask(Sse.CompareLessThan(cpZ, Vector128.Create(-hw0))) == 0xF) return false;
-
-            if (dyLen2 > 0f)
-            {
-                float invDyLen = 1f / MathF.Sqrt(dyLen2);
-                ey = new Vector3f(dyX * invDyLen, dyY * invDyLen, dyZ * invDyLen);
-                ex = new Vector3f(
-                    MathF.FusedMultiplyAdd(ey.y, cp.EzZ, -(ey.z * cp.EzY)),
-                    MathF.FusedMultiplyAdd(ey.z, cp.EzX, -(ey.x * cp.EzZ)),
-                    MathF.FusedMultiplyAdd(ey.x, cp.EzY, -(ey.y * cp.EzX)));
-            }
-            else
-            {
-                Vector3f ez = new(cp.EzX, cp.EzY, cp.EzZ);
-                CoordinateSystem(ez, out Vector3f dx, out ey);
-                ex = Cross(dx, ez);
-                ey = Cross(ez, ex);
-            }
-            cpX = Fma.MultiplyAdd(Vector128.Create(ex.z), vz,
-                  Fma.MultiplyAdd(Vector128.Create(ex.y), vy,
-                  Sse.Multiply(Vector128.Create(ex.x), vx)));
-            cpY = Fma.MultiplyAdd(Vector128.Create(ey.z), vz,
-                  Fma.MultiplyAdd(Vector128.Create(ey.y), vy,
-                  Sse.Multiply(Vector128.Create(ey.x), vx)));
-            if (!OverlapsCurveRaySimd(cpX, cpY, cpZ, hw0, zMax))
-                return false;
-        }
-
-        // SIMD flatness estimation L0
-        Vector128<float> vNegTwo = Vector128.Create(-2f);
-        Vector128<float> vSignMask = Vector128.Create(-0.0f);
-        Vector128<float> vAbsDD = Sse.Max(SecondDiffAbs2(cpX, vNegTwo, vSignMask),
-                                  Sse.Max(SecondDiffAbs2(cpY, vNegTwo, vSignMask),
-                                          SecondDiffAbs2(cpZ, vNegTwo, vSignMask)));
-        float L0 = MathF.Max(vAbsDD.ToScalar(), Sse.Shuffle(vAbsDD, vAbsDD, 0x55).ToScalar());
-
-        int maxDepth = 0;
-        if (L0 > 0f && hc->MaxWidthEps > 0f)
-        {
-            int r0 = Log2Int(1.41421356237f * 6f * L0 / (8f * hc->MaxWidthEps)) >> 1;
-            maxDepth = Math.Clamp(r0, 0, 10);
-        }
-
-        CurveStackItem* stack = stackalloc CurveStackItem[16];
-        stack[0] = new CurveStackItem { Vx = cpX, Vy = cpY, Vz = cpZ, S0 = 0f, S1 = 1f, Depth = maxDepth };
-        int sp = 1;
-
-        Vector128<float> vHalf = Vector128.Create(0.5f);
-        bool hitAny = false;
-
-        while (sp > 0)
-        {
-            CurveStackItem cur = stack[--sp];
-            if (cur.Depth > 0)
-            {
-                SubdivideBezier4(cur.Vx, vHalf, out Vector128<float> lx, out Vector128<float> rx);
-                SubdivideBezier4(cur.Vy, vHalf, out Vector128<float> ly, out Vector128<float> ry);
-                SubdivideBezier4(cur.Vz, vHalf, out Vector128<float> lz, out Vector128<float> rz);
-
-                float sMid = 0.5f * (cur.S0 + cur.S1);
-                float wa = Lerp(cur.S0, w0, w1), wm = Lerp(sMid, w0, w1), wb = Lerp(cur.S1, w0, w1);
-                float hwa = 0.5f * (wa > wm ? wa : wm);
-                float hwb = 0.5f * (wm > wb ? wm : wb);
-
-                bool ok0 = OverlapsCurveRaySimd(lx, ly, lz, hwa, zMax);
-                bool ok1 = OverlapsCurveRaySimd(rx, ry, rz, hwb, zMax);
-                if (!ok0 && !ok1)
-                    continue;
-                int nextD = cur.Depth - 1;
-                if (ok0 && ok1)
-                {
-                    if (HMin4(lz) > HMin4(rz))
-                    {
-                        stack[sp++] = new CurveStackItem { Vx = lx, Vy = ly, Vz = lz, S0 = cur.S0, S1 = sMid, Depth = nextD };
-                        stack[sp++] = new CurveStackItem { Vx = rx, Vy = ry, Vz = rz, S0 = sMid, S1 = cur.S1, Depth = nextD };
-                    }
-                    else
-                    {
-                        stack[sp++] = new CurveStackItem { Vx = rx, Vy = ry, Vz = rz, S0 = sMid, S1 = cur.S1, Depth = nextD };
-                        stack[sp++] = new CurveStackItem { Vx = lx, Vy = ly, Vz = lz, S0 = cur.S0, S1 = sMid, Depth = nextD };
-                    }
-                }
-                else if (ok0)
-                {
-                    stack[sp++] = new CurveStackItem { Vx = lx, Vy = ly, Vz = lz, S0 = cur.S0, S1 = sMid, Depth = nextD };
-                }
-                else
-                {
-                    stack[sp++] = new CurveStackItem { Vx = rx, Vy = ry, Vz = rz, S0 = sMid, S1 = cur.S1, Depth = nextD };
-                }
-                continue;
-            }
-
-            float x0 = cur.Vx.GetElement(0), x1 = cur.Vx.GetElement(1), x2 = cur.Vx.GetElement(2), x3 = cur.Vx.GetElement(3);
-            float y0 = cur.Vy.GetElement(0), y1 = cur.Vy.GetElement(1), y2 = cur.Vy.GetElement(2), y3 = cur.Vy.GetElement(3);
-
-            float edge = (y1 - y0) * -y0 + x0 * (x0 - x1);
-            if (edge < 0f) continue;
-            edge = (y2 - y3) * -y3 + x3 * (x3 - x2);
-            if (edge < 0f) continue;
-
-            float segDx = x3 - x0;
-            float segDy = y3 - y0;
-            float denom = segDx * segDx + segDy * segDy;
-            if (denom == 0f) continue;
-            float w = (-x0 * segDx - y0 * segDy) / denom;
-
-            float s = Math.Clamp(Lerp(w, cur.S0, cur.S1), cur.S0, cur.S1);
-            float hitWidth = Lerp(s, w0, w1);
-
-            float wc = Math.Clamp(w, 0f, 1f);
-            float iw = 1f - wc;
-            float qx0 = iw * x0 + wc * x1, qx1 = iw * x1 + wc * x2, qx2 = iw * x2 + wc * x3;
-            float rx0 = iw * qx0 + wc * qx1, rx1 = iw * qx1 + wc * qx2;
-            float pcx = iw * rx0 + wc * rx1;
-
-            float qy0 = iw * y0 + wc * y1, qy1 = iw * y1 + wc * y2, qy2 = iw * y2 + wc * y3;
-            float ry0 = iw * qy0 + wc * qy1, ry1 = iw * qy1 + wc * qy2;
-            float pcy = iw * ry0 + wc * ry1;
-
-            float ptCurveDist2 = pcx * pcx + pcy * pcy;
-            if (ptCurveDist2 > hitWidth * hitWidth * 0.25f) continue;
-
-            // Evaluate Z only after passing radial distance test
-            float z0 = cur.Vz.GetElement(0), z1 = cur.Vz.GetElement(1), z2 = cur.Vz.GetElement(2), z3 = cur.Vz.GetElement(3);
-            float qz0 = iw * z0 + wc * z1, qz1 = iw * z1 + wc * z2, qz2 = iw * z2 + wc * z3;
-            float rz0 = iw * qz0 + wc * qz1, rz1 = iw * qz1 + wc * qz2;
-            float pcz = iw * rz0 + wc * rz1;
-            if (pcz < 0f || pcz > zMax) continue;
-
-            float tHit = pcz * cp.InvRayLen;
-            if (tHit >= tMax) continue;
-
-            tMax = tHit;
-            zMax = pcz;
-            Vector3f dpcdw = new(3f * (rx1 - rx0), 3f * (ry1 - ry0), 3f * (rz1 - rz0));
-            if (LengthSquared(dpcdw) == 0f)
-                dpcdw = new Vector3f(x3 - x0, y3 - y0, z3 - z0);
-
-            bestHit.MetaIdx = hc->MetaIdx;
-            bestHit.THit = tHit;
-            bestHit.SegS = s;
-            bestHit.HitWidth = hitWidth;
-            bestHit.PtCurveDist2 = ptCurveDist2;
-            bestHit.Pc = new Point3f(pcx, pcy, pcz);
-            bestHit.Dpcdw = dpcdw;
-            bestHit.Ex = ex;
-            bestHit.Ey = ey;
-            bestHit.Ez = new Vector3f(cp.EzX, cp.EzY, cp.EzZ);
-            hitAny = true;
-        }
-        return hitAny;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
-    private static bool IntersectHotCurveAny(HotCurve* hc, in CurveRayPrecomp cp, float zMax)
-    {
-        float w0 = hc->W0, w1 = hc->W1;
-        float hw0 = (w0 > w1 ? w0 : w1) * 0.5f;
-
-        Vector128<float> vx = Sse.Subtract(Vector128.Load(&hc->X0), cp.VOx);
-        Vector128<float> vy = Sse.Subtract(Vector128.Load(&hc->Y0), cp.VOy);
-        Vector128<float> vz = Sse.Subtract(Vector128.Load(&hc->Z0), cp.VOz);
-
-        float cdx = hc->X3 - hc->X0;
-        float cdy = hc->Y3 - hc->Y0;
-        float cdz = hc->Z3 - hc->Z0;
-        float dyX = MathF.FusedMultiplyAdd(cp.EzY, cdz, -(cp.EzZ * cdy));
-        float dyY = MathF.FusedMultiplyAdd(cp.EzZ, cdx, -(cp.EzX * cdz));
-        float dyZ = MathF.FusedMultiplyAdd(cp.EzX, cdy, -(cp.EzY * cdx));
-        float dyLen2 = dyX * dyX + dyY * dyY + dyZ * dyZ;
-        float hwSq = (hw0 * hw0) * dyLen2;
-
-        Vector128<float> cpX, cpY, cpZ;
-        if (dyLen2 > 1e-16f && (hwSq > 0f || hw0 == 0f))
-        {
-            Vector128<float> vyRaw = Fma.MultiplyAdd(Vector128.Create(dyZ), vz,
-                                     Fma.MultiplyAdd(Vector128.Create(dyY), vy,
-                                     Sse.Multiply(Vector128.Create(dyX), vx)));
-            int ySigns = Sse.MoveMask(vyRaw);
-            if (ySigns == 0)
-            {
-                float yMinR = HMin4(vyRaw);
-                if (yMinR * yMinR > hwSq) return false;
-            }
-            else if (ySigns == 0xF)
-            {
-                float yMaxR = HMax4(vyRaw);
-                if (yMaxR * yMaxR > hwSq) return false;
-            }
-
-            cpZ = Fma.MultiplyAdd(cp.VEzZ, vz,
-                  Fma.MultiplyAdd(cp.VEzY, vy,
-                  Sse.Multiply(cp.VEzX, vx)));
-            if (Sse.MoveMask(Sse.CompareGreaterThan(cpZ, Vector128.Create(zMax + hw0))) == 0xF) return false;
-            if (Sse.MoveMask(Sse.CompareLessThan(cpZ, Vector128.Create(-hw0))) == 0xF) return false;
-
-            float exX = MathF.FusedMultiplyAdd(dyY, cp.EzZ, -(dyZ * cp.EzY));
-            float exY = MathF.FusedMultiplyAdd(dyZ, cp.EzX, -(dyX * cp.EzZ));
-            float exZ = MathF.FusedMultiplyAdd(dyX, cp.EzY, -(dyY * cp.EzX));
-            Vector128<float> vxRaw = Fma.MultiplyAdd(Vector128.Create(exZ), vz,
-                                     Fma.MultiplyAdd(Vector128.Create(exY), vy,
-                                     Sse.Multiply(Vector128.Create(exX), vx)));
-            int xSigns = Sse.MoveMask(vxRaw);
-            if (xSigns == 0)
-            {
-                float xMinR = HMin4(vxRaw);
-                if (xMinR * xMinR > hwSq) return false;
-            }
-            else if (xSigns == 0xF)
-            {
-                float xMaxR = HMax4(vxRaw);
-                if (xMaxR * xMaxR > hwSq) return false;
-            }
-
-            Vector128<float> vInv = Vector128.Create(1f / MathF.Sqrt(dyLen2));
-            cpX = Sse.Multiply(vxRaw, vInv);
-            cpY = Sse.Multiply(vyRaw, vInv);
-        }
-        else
-        {
-            cpZ = Fma.MultiplyAdd(cp.VEzZ, vz,
-                  Fma.MultiplyAdd(cp.VEzY, vy,
-                  Sse.Multiply(cp.VEzX, vx)));
-            if (Sse.MoveMask(Sse.CompareGreaterThan(cpZ, Vector128.Create(zMax + hw0))) == 0xF) return false;
-            if (Sse.MoveMask(Sse.CompareLessThan(cpZ, Vector128.Create(-hw0))) == 0xF) return false;
-
-            Vector3f ex, ey;
-            if (dyLen2 > 0f)
-            {
-                float invDyLen = 1f / MathF.Sqrt(dyLen2);
-                ey = new Vector3f(dyX * invDyLen, dyY * invDyLen, dyZ * invDyLen);
-                ex = new Vector3f(
-                    MathF.FusedMultiplyAdd(ey.y, cp.EzZ, -(ey.z * cp.EzY)),
-                    MathF.FusedMultiplyAdd(ey.z, cp.EzX, -(ey.x * cp.EzZ)),
-                    MathF.FusedMultiplyAdd(ey.x, cp.EzY, -(ey.y * cp.EzX)));
-            }
-            else
-            {
-                Vector3f ez = new(cp.EzX, cp.EzY, cp.EzZ);
-                CoordinateSystem(ez, out Vector3f dx, out ey);
-                ex = Cross(dx, ez);
-                ey = Cross(ez, ex);
-            }
-            cpX = Fma.MultiplyAdd(Vector128.Create(ex.z), vz,
-                  Fma.MultiplyAdd(Vector128.Create(ex.y), vy,
-                  Sse.Multiply(Vector128.Create(ex.x), vx)));
-            cpY = Fma.MultiplyAdd(Vector128.Create(ey.z), vz,
-                  Fma.MultiplyAdd(Vector128.Create(ey.y), vy,
-                  Sse.Multiply(Vector128.Create(ey.x), vx)));
-            if (!OverlapsCurveRaySimd(cpX, cpY, cpZ, hw0, zMax))
-                return false;
-        }
-
-        Vector128<float> vNegTwo = Vector128.Create(-2f);
-        Vector128<float> vSignMask = Vector128.Create(-0.0f);
-        Vector128<float> vAbsDD = Sse.Max(SecondDiffAbs2(cpX, vNegTwo, vSignMask),
-                                  Sse.Max(SecondDiffAbs2(cpY, vNegTwo, vSignMask),
-                                          SecondDiffAbs2(cpZ, vNegTwo, vSignMask)));
-        float L0 = MathF.Max(vAbsDD.ToScalar(), Sse.Shuffle(vAbsDD, vAbsDD, 0x55).ToScalar());
-
-        int maxDepth = 0;
-        if (L0 > 0f && hc->MaxWidthEps > 0f)
-        {
-            int r0 = Log2Int(1.41421356237f * 6f * L0 / (8f * hc->MaxWidthEps)) >> 1;
-            maxDepth = Math.Clamp(r0, 0, 10);
-        }
-
-        CurveStackItem* stack = stackalloc CurveStackItem[16];
-        stack[0] = new CurveStackItem { Vx = cpX, Vy = cpY, Vz = cpZ, S0 = 0f, S1 = 1f, Depth = maxDepth };
-        int sp = 1;
-        Vector128<float> vHalf = Vector128.Create(0.5f);
-
-        while (sp > 0)
-        {
-            CurveStackItem cur = stack[--sp];
-            if (cur.Depth > 0)
-            {
-                SubdivideBezier4(cur.Vx, vHalf, out Vector128<float> lx, out Vector128<float> rx);
-                SubdivideBezier4(cur.Vy, vHalf, out Vector128<float> ly, out Vector128<float> ry);
-                SubdivideBezier4(cur.Vz, vHalf, out Vector128<float> lz, out Vector128<float> rz);
-
-                float sMid = 0.5f * (cur.S0 + cur.S1);
-                float wa = Lerp(cur.S0, w0, w1), wm = Lerp(sMid, w0, w1), wb = Lerp(cur.S1, w0, w1);
-                float hwa = 0.5f * (wa > wm ? wa : wm);
-                float hwb = 0.5f * (wm > wb ? wm : wb);
-
-                bool ok0 = OverlapsCurveRaySimd(lx, ly, lz, hwa, zMax);
-                bool ok1 = OverlapsCurveRaySimd(rx, ry, rz, hwb, zMax);
-                if (!ok0 && !ok1)
-                    continue;
-                int nextD = cur.Depth - 1;
-                if (ok0 && ok1)
-                {
-                    if (HMin4(lz) > HMin4(rz))
-                    {
-                        stack[sp++] = new CurveStackItem { Vx = lx, Vy = ly, Vz = lz, S0 = cur.S0, S1 = sMid, Depth = nextD };
-                        stack[sp++] = new CurveStackItem { Vx = rx, Vy = ry, Vz = rz, S0 = sMid, S1 = cur.S1, Depth = nextD };
-                    }
-                    else
-                    {
-                        stack[sp++] = new CurveStackItem { Vx = rx, Vy = ry, Vz = rz, S0 = sMid, S1 = cur.S1, Depth = nextD };
-                        stack[sp++] = new CurveStackItem { Vx = lx, Vy = ly, Vz = lz, S0 = cur.S0, S1 = sMid, Depth = nextD };
-                    }
-                }
-                else if (ok0)
-                {
-                    stack[sp++] = new CurveStackItem { Vx = lx, Vy = ly, Vz = lz, S0 = cur.S0, S1 = sMid, Depth = nextD };
-                }
-                else
-                {
-                    stack[sp++] = new CurveStackItem { Vx = rx, Vy = ry, Vz = rz, S0 = sMid, S1 = cur.S1, Depth = nextD };
-                }
-                continue;
-            }
-
-            float x0 = cur.Vx.GetElement(0), x1 = cur.Vx.GetElement(1), x2 = cur.Vx.GetElement(2), x3 = cur.Vx.GetElement(3);
-            float y0 = cur.Vy.GetElement(0), y1 = cur.Vy.GetElement(1), y2 = cur.Vy.GetElement(2), y3 = cur.Vy.GetElement(3);
-
-            float edge = (y1 - y0) * -y0 + x0 * (x0 - x1);
-            if (edge < 0f) continue;
-            edge = (y2 - y3) * -y3 + x3 * (x3 - x2);
-            if (edge < 0f) continue;
-
-            float segDx = x3 - x0;
-            float segDy = y3 - y0;
-            float denom = segDx * segDx + segDy * segDy;
-            if (denom == 0f) continue;
-            float w = (-x0 * segDx - y0 * segDy) / denom;
-
-            float s = Math.Clamp(Lerp(w, cur.S0, cur.S1), cur.S0, cur.S1);
-            float hitWidth = Lerp(s, w0, w1);
-
-            float wc = Math.Clamp(w, 0f, 1f);
-            float iw = 1f - wc;
-            float qx0 = iw * x0 + wc * x1, qx1 = iw * x1 + wc * x2, qx2 = iw * x2 + wc * x3;
-            float rx0 = iw * qx0 + wc * qx1, rx1 = iw * qx1 + wc * qx2;
-            float pcx = iw * rx0 + wc * rx1;
-
-            float qy0 = iw * y0 + wc * y1, qy1 = iw * y1 + wc * y2, qy2 = iw * y2 + wc * y3;
-            float ry0 = iw * qy0 + wc * qy1, ry1 = iw * qy1 + wc * qy2;
-            float pcy = iw * ry0 + wc * ry1;
-
-            if (pcx * pcx + pcy * pcy > hitWidth * hitWidth * 0.25f) continue;
-
-            float z0 = cur.Vz.GetElement(0), z1 = cur.Vz.GetElement(1), z2 = cur.Vz.GetElement(2), z3 = cur.Vz.GetElement(3);
-            float qz0 = iw * z0 + wc * z1, qz1 = iw * z1 + wc * z2, qz2 = iw * z2 + wc * z3;
-            float rz0 = iw * qz0 + wc * qz1, rz1 = iw * qz1 + wc * qz2;
-            float pcz = iw * rz0 + wc * rz1;
-            if (pcz < 0f || pcz > zMax) continue;
-
-            return true;
-        }
-        return false;
+        ShapeIntersection unused = default;
+        return IntersectCurve(parentIdx, subIdx, in ray, tMax, ref unused, false);
     }
 
     // ---- Main Closest-Hit Entry Points (Zero-Copy TryIntersect + Unmanaged RawHit) ----
@@ -5701,8 +5061,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Unsafe.SkipInit(out RayTriPrecomp triPrecomp);
         if (hasTri8)
             triPrecomp = MakeRayTriPrecomp(in ray);
-        Unsafe.SkipInit(out CurveRayPrecomp curvePrecomp);
-        bool curvePrecompReady = false;
         float* triScratch = stackalloc float[5 * 8];
 
         byte bestHitKind = HIT_NONE;
@@ -5710,7 +5068,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         int bestTriBlockIdx = -1;
         int bestTriLane = -1;
         long bestAlphaLaneIdx = -1;
-        Unsafe.SkipInit(out HotCurveHit bestCurveHit);
         Unsafe.SkipInit(out BilinearIntersection bestBlpIsect);
         int bestQuadIdx = -1;
         Unsafe.SkipInit(out PrimRef bestMixedRef);
@@ -5721,10 +5078,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         if (hitMask == 0)
         {
             IntersectSingleLeafClosest(node->Child[i0], node->ChildType[i0], in ray, in triPrecomp,
-                                       ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                       triScratch,
                                        ref curTMax, ref slabTMax, ref bestHitKind,
                                        ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
-                                       ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                       ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
                                        ref outHit, ref outGenericSi, ref hasInstHit);
         }
         else
@@ -5751,18 +5108,18 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     secondTMin = tm0;
                 }
                 IntersectSingleLeafClosest(node->Child[firstChild], node->ChildType[firstChild], in ray, in triPrecomp,
-                                           ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                           triScratch,
                                            ref curTMax, ref slabTMax, ref bestHitKind,
                                            ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
-                                           ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                           ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
                                            ref outHit, ref outGenericSi, ref hasInstHit);
                 if (secondTMin < slabTMax)
                 {
                     IntersectSingleLeafClosest(node->Child[secondChild], node->ChildType[secondChild], in ray, in triPrecomp,
-                                               ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                               triScratch,
                                                ref curTMax, ref slabTMax, ref bestHitKind,
                                                ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
-                                               ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                               ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
                                                ref outHit, ref outGenericSi, ref hasInstHit);
                 }
             }
@@ -5795,10 +5152,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     if (next.TMin >= slabTMax)
                         break;
                     IntersectSingleLeafClosest(next.Index, next.Type, in ray, in triPrecomp,
-                                               ref curvePrecomp, ref curvePrecompReady, triScratch,
+                                               triScratch,
                                                ref curTMax, ref slabTMax, ref bestHitKind,
                                                ref bestTriTi, ref bestTriBlockIdx, ref bestTriLane, ref bestAlphaLaneIdx,
-                                               ref bestCurveHit, ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
+                                               ref bestBlpIsect, ref bestQuadIdx, ref bestMixedRef,
                                                ref outHit, ref outGenericSi, ref hasInstHit);
                 }
             }
@@ -5811,18 +5168,17 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             return true;
 
         WriteRawHitWinner(bestHitKind, curTMax, in ray, in bestTriTi, bestTriBlockIdx, bestTriLane,
-                          bestAlphaLaneIdx, in bestCurveHit, in bestBlpIsect, bestQuadIdx, bestMixedRef, ref outHit);
+                          bestAlphaLaneIdx, in bestBlpIsect, bestQuadIdx, bestMixedRef, ref outHit);
         return true;
     }
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void IntersectSingleLeafClosest(int curIdx, byte curType, in Ray ray, in RayTriPrecomp triPrecomp,
-                                            ref CurveRayPrecomp curvePrecomp, ref bool curvePrecompReady,
                                             float* triScratch, ref float curTMax, ref float slabTMax,
                                             ref byte bestHitKind, ref TriangleIntersection bestTriTi,
                                             ref int bestTriBlockIdx, ref int bestTriLane, ref long bestAlphaLaneIdx,
-                                            ref HotCurveHit bestCurveHit, ref BilinearIntersection bestBlpIsect,
+                                            ref BilinearIntersection bestBlpIsect,
                                             ref int bestQuadIdx, ref PrimRef bestMixedRef,
                                             ref RawHit outHit, ref ShapeIntersection outGenericSi, ref bool hasInstHit)
     {
@@ -5857,7 +5213,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             {
                 PrimRef pr = genericPrimRefs[(nint)(gl.First + i)];
                 if (IntersectMixedPrimClosest(pr, in ray, ref curTMax, ref bestHitKind,
-                                              ref bestTriTi, ref bestBlpIsect, ref bestCurveHit, ref bestMixedRef,
+                                              ref bestTriTi, ref bestBlpIsect, ref bestMixedRef,
                                               ref outHit, ref outGenericSi, ref hasInstHit))
                 {
                     slabTMax = NextFloatUp(curTMax);
@@ -5889,11 +5245,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         }
         else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
         {
-            if (!curvePrecompReady)
-            {
-                curvePrecomp = MakeCurveRayPrecomp(in ray);
-                curvePrecompReady = true;
-            }
             int first = curIdx;
             int cnt = curTag == TAG_CURVE_SINGLE ? (curType >> 4) : 0;
             if (cnt == 0)
@@ -5907,10 +5258,11 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             {
                 if (i + 1 < cnt)
                     Sse.Prefetch0(hcPtr + i + 1);
-                if (IntersectHotCurveClosest(hcPtr + i, in curvePrecomp, ref curTMax, ref bestCurveHit))
+                if (IntersectCurve(hcPtr[i].ParentIdx, hcPtr[i].SubIdx, in ray, curTMax, ref outGenericSi, true))
                 {
+                    curTMax = outGenericSi.tHit;
                     slabTMax = NextFloatUp(curTMax);
-                    bestHitKind = HIT_CURVE;
+                    bestHitKind = HIT_GENERIC;
                     hasInstHit = false;
                 }
             }
@@ -5938,7 +5290,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WriteRawHitWinner(byte bestHitKind, float curTMax, in Ray ray,
                                           in TriangleIntersection bestTriTi, int bestTriBlockIdx, int bestTriLane,
-                                          long bestAlphaLaneIdx, in HotCurveHit bestCurveHit,
+                                          long bestAlphaLaneIdx,
                                           in BilinearIntersection bestBlpIsect, int bestQuadIdx, PrimRef bestMixedRef,
                                           ref RawHit outHit)
     {
@@ -5958,9 +5310,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 outHit.BestTriTi = bestTriTi;
                 outHit.BestAlphaLaneIdx = bestAlphaLaneIdx;
                 break;
-            case HIT_CURVE:
-                outHit.BestCurveHit = bestCurveHit;
-                break;
             case HIT_QUAD:
                 outHit.BestBlpIsect = bestBlpIsect;
                 outHit.BestQuadIdx = bestQuadIdx;
@@ -5971,10 +5320,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 break;
             case HIT_MIXED_QUAD:
                 outHit.BestBlpIsect = bestBlpIsect;
-                outHit.BestMixedRef = bestMixedRef;
-                break;
-            case HIT_MIXED_CURVE:
-                outHit.BestCurveHit = bestCurveHit;
                 outHit.BestMixedRef = bestMixedRef;
                 break;
         }
@@ -6004,8 +5349,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         if (hasTri8)
             triPrecomp = MakeRayTriPrecomp(in ray);
 
-        Unsafe.SkipInit(out CurveRayPrecomp curvePrecomp);
-        bool curvePrecompReady = false;
 
         Span<StackItem> stack = stackalloc StackItem[224];
         float* tMins = stackalloc float[8];
@@ -6017,7 +5360,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         int bestTriBlockIdx = -1;
         int bestTriLane = -1;
         long bestAlphaLaneIdx = -1;
-        Unsafe.SkipInit(out HotCurveHit bestCurveHit);
         Unsafe.SkipInit(out BilinearIntersection bestBlpIsect);
         int bestQuadIdx = -1;
         Unsafe.SkipInit(out PrimRef bestMixedRef);
@@ -6194,11 +5536,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
                 else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
                 {
-                    if (!curvePrecompReady)
-                    {
-                        curvePrecomp = MakeCurveRayPrecomp(in ray);
-                        curvePrecompReady = true;
-                    }
                     int first = curIdx;
                     int cnt = curTag == TAG_CURVE_SINGLE ? (curType >> 4) : 0;
                     if (cnt == 0)
@@ -6212,11 +5549,12 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     {
                         if (i + 1 < cnt)
                             Sse.Prefetch0(hcPtr + i + 1);
-                        if (IntersectHotCurveClosest(hcPtr + i, in curvePrecomp, ref curTMax, ref bestCurveHit))
+                        if (IntersectCurve(hcPtr[i].ParentIdx, hcPtr[i].SubIdx, in ray, curTMax, ref outGenericSi, true))
                         {
+                            curTMax = outGenericSi.tHit;
                             slabTMax = NextFloatUp(curTMax);
                             vSlabTMax = Vector256.Create(slabTMax);
-                            bestHitKind = HIT_CURVE;
+                            bestHitKind = HIT_GENERIC;
                             hasInstHit = false;
                         }
                     }
@@ -6247,7 +5585,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     {
                         PrimRef pr = genericPrimRefs[(nint)(gl.First + i)];
                         if (IntersectMixedPrimClosest(pr, in ray, ref curTMax, ref bestHitKind,
-                                                      ref bestTriTi, ref bestBlpIsect, ref bestCurveHit, ref bestMixedRef,
+                                                      ref bestTriTi, ref bestBlpIsect, ref bestMixedRef,
                                                       ref outHit, ref outGenericSi, ref hasInstHit))
                         {
                             slabTMax = NextFloatUp(curTMax);
@@ -6284,7 +5622,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             return true;
 
         WriteRawHitWinner(bestHitKind, curTMax, in ray, in bestTriTi, bestTriBlockIdx, bestTriLane,
-                          bestAlphaLaneIdx, in bestCurveHit, in bestBlpIsect, bestQuadIdx, bestMixedRef, ref outHit);
+                          bestAlphaLaneIdx, in bestBlpIsect, bestQuadIdx, bestMixedRef, ref outHit);
         return true;
     }
 
@@ -6293,7 +5631,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool IntersectMixedPrimClosest(PrimRef pr, in Ray ray, ref float curTMax, ref byte bestHitKind,
                                            ref TriangleIntersection bestTriTi, ref BilinearIntersection bestBlpIsect,
-                                           ref HotCurveHit bestCurveHit, ref PrimRef bestMixedRef,
+                                           ref PrimRef bestMixedRef,
                                            ref RawHit outHit, ref ShapeIntersection outGenericSi, ref bool hasInstHit)
     {
         byte kind = pr.Kind();
@@ -6366,30 +5704,10 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
             case KIND_CURVE:
             {
-                if (mixedCurveParents == null)
+                if (!IntersectCurve(pr.SrcIdx(), pr.ElemIndex, in ray, curTMax, ref outGenericSi, true))
                     return false;
-                int parentIdx = pr.SrcIdx();
-                ref readonly CurveParentSegment seg = ref mixedCurveParents[parentIdx];
-                seg.GetURange(pr.ElemIndex, out float uMin, out float uMax);
-                Span<Point3f> parentCp = [seg.Cp0, seg.Cp1, seg.Cp2, seg.Cp3];
-                Array4<Point3f> subCp = CubicBezierControlPoints(parentCp, uMin, uMax);
-                HotCurve hc = new()
-                {
-                    X0 = subCp[0].x, X1 = subCp[1].x, X2 = subCp[2].x, X3 = subCp[3].x,
-                    Y0 = subCp[0].y, Y1 = subCp[1].y, Y2 = subCp[2].y, Y3 = subCp[3].y,
-                    Z0 = subCp[0].z, Z1 = subCp[1].z, Z2 = subCp[2].z, Z3 = subCp[3].z,
-                    W0 = Lerp(uMin, seg.W0, seg.W1),
-                    W1 = Lerp(uMax, seg.W0, seg.W1),
-                    MaxWidthEps = seg.MaxWidthEps,
-                    MetaIdx = 0
-                };
-                CurveRayPrecomp cp = MakeCurveRayPrecomp(in ray);
-                Unsafe.SkipInit(out HotCurveHit ch);
-                if (!IntersectHotCurveClosest(&hc, in cp, ref curTMax, ref ch))
-                    return false;
-                bestCurveHit = ch;
-                bestMixedRef = pr;
-                bestHitKind = HIT_MIXED_CURVE;
+                curTMax = outGenericSi.tHit;
+                bestHitKind = HIT_GENERIC;
                 hasInstHit = false;
                 return true;
             }
@@ -6491,9 +5809,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
     {
         switch (hit.HitKind)
         {
-            case HIT_CURVE:
-                MaterializeCurveHit(in hit, rayTime, rayMedium, out si);
-                return;
             case HIT_TRI_ALPHA:
                 MaterializeTriAlphaHit(in hit, rayTime, rayMedium, out si);
                 return;
@@ -6527,56 +5842,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         {
             MediumInterface? noMi = null;
             si.intr.SetIntersectionProperties(b.Material, areaLight, in noMi, rayMedium);
-        }
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private void MaterializeCurveHit(in RawHit hit, float rayTime, Medium? rayMedium, out ShapeIntersection si)
-    {
-        ref readonly HotCurveHit ch = ref hit.BestCurveHit;
-        HotCurveMeta cm = hotCurveMeta[(nint)ch.MetaIdx];
-        HotCurveParent cp = hotCurveParents[(nint)cm.ParentIdx];
-        GC.KeepAlive(this);
-        CurveStyle style = curveStyles[cm.StyleIdx];
-
-        float u = Math.Clamp(Lerp(ch.SegS, cm.UMin, cm.UMax), cm.UMin, cm.UMax);
-        float ptCurveDist = MathF.Sqrt(ch.PtCurveDist2);
-        float edgeFunc = ch.Dpcdw.x * -ch.Pc.y + ch.Pc.x * ch.Dpcdw.y;
-        float v = (edgeFunc > 0f) ? 0.5f + ptCurveDist / ch.HitWidth : 0.5f - ptCurveDist / ch.HitWidth;
-
-        Span<Point3f> parentCp = [cp.Cp0, cp.Cp1, cp.Cp2, cp.Cp3];
-        EvaluateCubicBezier(parentCp, u, out Vector3f dpdu);
-        CHECK(new Vector3f(0, 0, 0) != dpdu);
-
-        Vector3f dpduPlane = new(Dot(ch.Ex, dpdu), Dot(ch.Ey, dpdu), Dot(ch.Ez, dpdu));
-        Vector3f dpdvPlane = Normalize(new Vector3f(-dpduPlane.y, dpduPlane.x, 0f)) * ch.HitWidth;
-        if (style.Type == CurveType.Cylinder)
-        {
-            float rad = Radians(Lerp(v, -90f, 90f));
-            Vector3f axis = Normalize(dpduPlane);
-            dpdvPlane = dpdvPlane * MathF.Cos(rad) + Cross(axis, dpdvPlane) * MathF.Sin(rad);
-        }
-        Vector3f dpdv = ch.Ex * dpdvPlane.x + ch.Ey * dpdvPlane.y + ch.Ez * dpdvPlane.z;
-
-        Point3f pHit = hit.LocalOrigin + hit.LocalDir * ch.THit;
-        Vector3f pError = new(ch.HitWidth, ch.HitWidth, ch.HitWidth);
-        if (!style.IsIdentityTransform)
-            pError += Gamma(3) * Abs(new Vector3f(pHit));
-        Point3fi pi = new(pHit, pError);
-        si.tHit = ch.THit;
-        si.intr = new SurfaceInteraction(pi, new Point2f(u, v), -ch.Ez, dpdu, dpdv,
-                                         new Normal3f(), new Normal3f(), rayTime,
-                                         style.ReverseOrientation);
-        if (style.HasMediumInterface)
-        {
-            MediumInterface? mi = style.MediumInterface;
-            si.intr.SetIntersectionProperties(style.Material, null, in mi, rayMedium);
-        }
-        else
-        {
-            MediumInterface? noMi = null;
-            si.intr.SetIntersectionProperties(style.Material, null, in noMi, rayMedium);
         }
     }
 
@@ -6652,56 +5917,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 {
                     MediumInterface? noMi = null;
                     si.intr.SetIntersectionProperties(b.Material, areaLight, in noMi, rayMedium);
-                }
-                return;
-            }
-
-            case HIT_MIXED_CURVE:
-            {
-                ref readonly HotCurveHit ch = ref hit.BestCurveHit;
-                PrimRef pr = hit.BestMixedRef;
-                int parentIdx = pr.SrcIdx();
-                ref readonly CurveParentSegment seg = ref mixedCurveParents![parentIdx];
-                seg.GetURange(pr.ElemIndex, out float uMin, out float uMax);
-                CurveStyle style = curveStyles[seg.StyleIdx];
-
-                float u = Math.Clamp(Lerp(ch.SegS, uMin, uMax), uMin, uMax);
-                float ptCurveDist = MathF.Sqrt(ch.PtCurveDist2);
-                float edgeFunc = ch.Dpcdw.x * -ch.Pc.y + ch.Pc.x * ch.Dpcdw.y;
-                float v = (edgeFunc > 0f) ? 0.5f + ptCurveDist / ch.HitWidth : 0.5f - ptCurveDist / ch.HitWidth;
-
-                Span<Point3f> parentCp = [seg.Cp0, seg.Cp1, seg.Cp2, seg.Cp3];
-                EvaluateCubicBezier(parentCp, u, out Vector3f dpdu);
-                CHECK(new Vector3f(0, 0, 0) != dpdu);
-
-                Vector3f dpduPlane = new(Dot(ch.Ex, dpdu), Dot(ch.Ey, dpdu), Dot(ch.Ez, dpdu));
-                Vector3f dpdvPlane = Normalize(new Vector3f(-dpduPlane.y, dpduPlane.x, 0f)) * ch.HitWidth;
-                if (style.Type == CurveType.Cylinder)
-                {
-                    float rad = Radians(Lerp(v, -90f, 90f));
-                    Vector3f axis = Normalize(dpduPlane);
-                    dpdvPlane = dpdvPlane * MathF.Cos(rad) + Cross(axis, dpdvPlane) * MathF.Sin(rad);
-                }
-                Vector3f dpdv = ch.Ex * dpdvPlane.x + ch.Ey * dpdvPlane.y + ch.Ez * dpdvPlane.z;
-
-                Point3f pHit = hit.LocalOrigin + hit.LocalDir * ch.THit;
-                Vector3f pError = new(ch.HitWidth, ch.HitWidth, ch.HitWidth);
-                if (!style.IsIdentityTransform)
-                    pError += Gamma(3) * Abs(new Vector3f(pHit));
-                Point3fi pi = new(pHit, pError);
-                si.tHit = ch.THit;
-                si.intr = new SurfaceInteraction(pi, new Point2f(u, v), -ch.Ez, dpdu, dpdv,
-                                                 new Normal3f(), new Normal3f(), rayTime,
-                                                 style.ReverseOrientation);
-                if (style.HasMediumInterface)
-                {
-                    MediumInterface? mi = style.MediumInterface;
-                    si.intr.SetIntersectionProperties(style.Material, null, in mi, rayMedium);
-                }
-                else
-                {
-                    MediumInterface? noMi = null;
-                    si.intr.SetIntersectionProperties(style.Material, null, in noMi, rayMedium);
                 }
                 return;
             }
@@ -6799,9 +6014,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         Unsafe.SkipInit(out RayTriPrecomp triPrecomp);
         if (hasTri8)
             triPrecomp = MakeRayTriPrecomp(in ray);
-        Unsafe.SkipInit(out CurveRayPrecomp curvePrecomp);
-        float curveZMax = 0f;
-        bool curvePrecompReady = false;
 
         bool hit = false;
         while (hitMask != 0)
@@ -6870,12 +6082,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
             }
             else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
             {
-                if (!curvePrecompReady)
-                {
-                    curvePrecomp = MakeCurveRayPrecomp(in ray);
-                    curveZMax = curvePrecomp.RayLen * tMax;
-                    curvePrecompReady = true;
-                }
                 int first = curIdx;
                 int cnt = curTag == TAG_CURVE_SINGLE ? (curType >> 4) : 0;
                 if (cnt == 0)
@@ -6889,7 +6095,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 {
                     if (i + 1 < cnt)
                         Sse.Prefetch0(hcPtr + i + 1);
-                    if (IntersectHotCurveAny(hcPtr + i, in curvePrecomp, curveZMax))
+                    if (IntersectCurveP(hcPtr[i].ParentIdx, hcPtr[i].SubIdx, in ray, tMax))
                     {
                         hit = true;
                         break;
@@ -6976,9 +6182,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         if (hasTri8)
             triPrecomp = MakeRayTriPrecomp(in ray);
 
-        Unsafe.SkipInit(out CurveRayPrecomp curvePrecomp);
-        float curveZMax = 0f;
-        bool curvePrecompReady = false;
 
         Span<int> stackIdx = stackalloc int[256];
         Span<byte> stackType = stackalloc byte[256];
@@ -7106,12 +6309,6 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                 }
                 else if (curTag == TAG_CURVE_SINGLE || curTag == TAG_CURVE_MULTI)
                 {
-                    if (!curvePrecompReady)
-                    {
-                        curvePrecomp = MakeCurveRayPrecomp(in ray);
-                        curveZMax = curvePrecomp.RayLen * tMax;
-                        curvePrecompReady = true;
-                    }
                     int first = curIdx;
                     int cnt = curTag == TAG_CURVE_SINGLE ? (curType >> 4) : 0;
                     if (cnt == 0)
@@ -7125,7 +6322,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
                     {
                         if (i + 1 < cnt)
                             Sse.Prefetch0(hcPtr + i + 1);
-                        if (IntersectHotCurveAny(hcPtr + i, in curvePrecomp, curveZMax))
+                        if (IntersectCurveP(hcPtr[i].ParentIdx, hcPtr[i].SubIdx, in ray, tMax))
                             goto Hit;
                     }
                 }
@@ -7246,24 +6443,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
 
             case KIND_CURVE:
             {
-                if (mixedCurveParents == null)
-                    return false;
-                ref readonly CurveParentSegment seg = ref mixedCurveParents[pr.SrcIdx()];
-                seg.GetURange(pr.ElemIndex, out float uMin, out float uMax);
-                Span<Point3f> parentCp = [seg.Cp0, seg.Cp1, seg.Cp2, seg.Cp3];
-                Array4<Point3f> subCp = CubicBezierControlPoints(parentCp, uMin, uMax);
-                HotCurve hc = new()
-                {
-                    X0 = subCp[0].x, X1 = subCp[1].x, X2 = subCp[2].x, X3 = subCp[3].x,
-                    Y0 = subCp[0].y, Y1 = subCp[1].y, Y2 = subCp[2].y, Y3 = subCp[3].y,
-                    Z0 = subCp[0].z, Z1 = subCp[1].z, Z2 = subCp[2].z, Z3 = subCp[3].z,
-                    W0 = Lerp(uMin, seg.W0, seg.W1),
-                    W1 = Lerp(uMax, seg.W0, seg.W1),
-                    MaxWidthEps = seg.MaxWidthEps,
-                    MetaIdx = 0
-                };
-                CurveRayPrecomp cp = MakeCurveRayPrecomp(in ray);
-                return IntersectHotCurveAny(&hc, in cp, cp.RayLen * tMax);
+                return IntersectCurveP(pr.SrcIdx(), pr.ElemIndex, in ray, tMax);
             }
 
             case KIND_INSTANCE:

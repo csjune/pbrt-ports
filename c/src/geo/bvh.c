@@ -159,6 +159,7 @@ void pbrt_bvh_builder_init(PbrtBVHBuilder *b) {
 void pbrt_bvh_builder_destroy(PbrtBVHBuilder *b) {
     if (!b) return;
     sys_free(b->groups);
+    sys_free(b->curve_xforms);
     sys_free(b->prim_refs);
     sys_free(b->trimeshes);
     sys_free(b->blpmeshes);
@@ -310,7 +311,18 @@ u32 pbrt_bvh_builder_add_disk(PbrtBVHBuilder *b, const PbrtDisk *disk,
 u32 pbrt_bvh_builder_add_curves(PbrtBVHBuilder *b, const PbrtCurve *curves, i32 n_curves,
                                 i32 material_id, i32 area_light_id,
                                 i32 medium_inside, i32 medium_outside, i32 alpha_tex_id) {
+    Transform identity = xf_identity();
+    return pbrt_bvh_builder_add_curves_xf(b, curves, n_curves, &identity, material_id, area_light_id,
+                                           medium_inside, medium_outside, alpha_tex_id);
+}
+
+u32 pbrt_bvh_builder_add_curves_xf(PbrtBVHBuilder *b, const PbrtCurve *curves, i32 n_curves,
+                                   const Transform *xf, i32 material_id, i32 area_light_id,
+                                   i32 medium_inside, i32 medium_outside, i32 alpha_tex_id) {
     if (!curves || n_curves <= 0) return UINT32_MAX;
+    BVH_VEC_GROW(b->curve_xforms, b->n_curve_xforms, b->cap_curve_xforms, 1, Transform);
+    u32 xid = b->n_curve_xforms++;
+    b->curve_xforms[xid] = *xf;
     u32 first_cid = b->n_curves;
     u32 gid = builder_push_group(b, (PbrtShapeGroup){
         .material_id    = material_id,
@@ -318,7 +330,7 @@ u32 pbrt_bvh_builder_add_curves(PbrtBVHBuilder *b, const PbrtCurve *curves, i32 
         .medium_inside  = medium_inside,
         .medium_outside = medium_outside,
         .alpha_tex_id   = alpha_tex_id,
-        .shape_id       = 0u,
+        .shape_id       = xid,
         .shape_kind     = PBRT_SHAPE_CURVE,
         ._pad           = {0},
     });
@@ -467,7 +479,7 @@ static Bounds3f builder_prim_bounds(const PbrtBVHBuilder *b, u32 pi) {
     case PBRT_SHAPE_CURVE: {
         PbrtCurve seg;
         pbrt_curve_extract_subseg(&b->curves[ref->prim_id >> 6], ref->prim_id & 63u, &seg);
-        return pbrt_curve_bounds(&seg);
+        return xf_bounds(&b->curve_xforms[g->shape_id], pbrt_curve_bounds(&seg));
     }
     case PBRT_SHAPE_INSTANCE: {
         const PbrtBVHInstance *inst = &b->instances[g->shape_id];
@@ -2256,6 +2268,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
 
     /* Transfer (zero-copy when consume) or copy shape-group & referenced geometry tables */
     if (consume) {
+        out_bvh->curve_xforms = b->curve_xforms;
         out_bvh->n_groups    = b->n_groups;    out_bvh->groups    = b->groups;
         out_bvh->n_trimeshes = b->n_trimeshes; out_bvh->trimeshes = b->trimeshes;
         out_bvh->n_blpmeshes = b->n_blpmeshes; out_bvh->blpmeshes = b->blpmeshes;
@@ -2267,6 +2280,10 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
         sys_free(b->instances);
         memset(b, 0, sizeof(*b));
     } else {
+        if (b->n_curve_xforms) {
+            out_bvh->curve_xforms = bvh_alloc(b->n_curve_xforms, sizeof(Transform), 16);
+            memcpy(out_bvh->curve_xforms, b->curve_xforms, (usize)b->n_curve_xforms * sizeof(Transform));
+        }
         if (b->n_groups > 0) {
             out_bvh->n_groups = b->n_groups;
             out_bvh->groups = (PbrtShapeGroup *)bvh_alloc(b->n_groups, sizeof(PbrtShapeGroup), 16);
@@ -2329,6 +2346,7 @@ void pbrt_bvh_destroy(PbrtBVH *bvh) {
     sys_free(bvh->multi_leaves);
     sys_free(bvh->generic_refs);
     sys_free(bvh->groups);
+    sys_free(bvh->curve_xforms);
     sys_free(bvh->trimeshes);
     sys_free(bvh->blpmeshes);
     sys_free(bvh->spheres);
@@ -2352,12 +2370,6 @@ typedef struct BVHRayTriCtx {
     RayTriPrecomp rp;
 } BVHRayTriCtx;
 
-typedef struct BVHCurveRay {
-    Vec3f dir;
-    Float   len;
-    Float   inv_len;
-    bool  init;
-} BVHCurveRay;
 
 enum : u8 {
     BVH_HIT_NONE         = 0,
@@ -3026,18 +3038,15 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
         const PbrtCurveRibbonData *rib =
             (pbrt_hot_curve_type(hc) == PBRT_CURVE_RIBBON && bvh->curve_ribbons && bvh->hot_curve_ribbon_idx)
                 ? &bvh->curve_ribbons[bvh->hot_curve_ribbon_idx[hc_idx]] : nullptr;
-        Float rl = v3_len(ray.d);
-        if (!(rl > PBRT_F(0.0))) return false;
-        Float inv_rl = PBRT_F(1.0) / rl;
-        Vec3f rdir = v3_scale(ray.d, inv_rl);
+        const Transform *xf = &bvh->curve_xforms[g->shape_id];
         PbrtCurveHit ch;
-        if (!pbrt_hot_curve_intersect_raw(hc, rib, g->alpha_tex_id, ray.o, rdir, rl, inv_rl,
+        if (!pbrt_hot_curve_intersect_raw(hc, rib, g->alpha_tex_id, xf,
                                           *cur_tmax, alpha_fn, alpha_ctx, ray, alpha_u,
                                           out_si ? &ch : nullptr))
             return false;
         th = out_si ? ch.t : *cur_tmax;
         if (out_si)
-            pbrt_hot_curve_fill_si(hc, &ch, ray, out_si);
+            pbrt_hot_curve_fill_si(hc, &ch, xf, ray, out_si);
         break;
     }
     case PBRT_SHAPE_INSTANCE: {
@@ -3162,15 +3171,9 @@ PBRT_NOINLINE PBRT_COLD static void bvh_stack_p_grow(
 
 PBRT_NOINLINE static void bvh_leaf_curve_closest(
     const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
-    const Ray *ray, BVHCurveRay *cray,
+    const Ray *ray,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u,
     Float *cur_tmax, BVHCompactHit *hit) {
-    if (PBRT_UNLIKELY(!cray->init)) {
-        cray->len     = v3_len(ray->d);
-        cray->inv_len = PBRT_F(1.0) / cray->len;
-        cray->dir     = v3_scale(ray->d, cray->inv_len);
-        cray->init    = true;
-    }
     u32 first = cur_idx, count = (u32)cur_meta;
     if (PBRT_UNLIKELY(cur_kind == PBRT_LEAF_CURVE_MULTI)) {
         first = bvh->multi_leaves[cur_idx].first;
@@ -3186,8 +3189,8 @@ PBRT_NOINLINE static void bvh_leaf_curve_closest(
         i32 alpha_tex_id = PBRT_UNLIKELY(pbrt_hot_curve_has_alpha(hc))
                          ? bvh->groups[pbrt_hot_curve_group(hc)].alpha_tex_id : -1;
         PbrtCurveHit ch;
-        if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, ray->o, cray->dir, cray->len,
-                                         cray->inv_len, *cur_tmax, alpha_fn, alpha_ctx,
+        const Transform *xf = &bvh->curve_xforms[bvh->groups[pbrt_hot_curve_group(hc)].shape_id];
+        if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, xf, *cur_tmax, alpha_fn, alpha_ctx,
                                          *ray, alpha_u, &ch)) {
             *cur_tmax       = ch.t;
             hit->kind       = BVH_HIT_CURVE;
@@ -3312,7 +3315,8 @@ PBRT_NOINLINE static void bvh_materialize_other(
     }
     case BVH_HIT_CURVE: {
         const PbrtHotCurve *hc = &bvh->hot_curves[hit->u.curve.idx];
-        pbrt_hot_curve_fill_si(hc, &hit->u.curve.ch, *ray, out_si);
+        const Transform *xf = &bvh->curve_xforms[bvh->groups[pbrt_hot_curve_group(hc)].shape_id];
+        pbrt_hot_curve_fill_si(hc, &hit->u.curve.ch, xf, *ray, out_si);
         apply_group_meta(out_si, &bvh->groups[pbrt_hot_curve_group(hc)], hit->u.curve.idx);
         break;
     }
@@ -3342,7 +3346,7 @@ PBRT_INLINE void bvh_finish_hit(const PbrtBVH *bvh, const BVHCompactHit *hit,
 
 PBRT_INLINE void bvh_dispatch_leaf_closest(
     const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
-    const BVHRayTriCtx *rctx, BVHCurveRay *cray,
+    const BVHRayTriCtx *rctx,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u,
     Float *cur_tmax, BVHCompactHit *hit, SurfaceInteraction *out_si) {
     if (PBRT_LIKELY(cur_kind >= PBRT_LEAF_TRI8 && cur_kind <= PBRT_LEAF_ALPHA8_MULTI)) {
@@ -3377,7 +3381,7 @@ PBRT_INLINE void bvh_dispatch_leaf_closest(
             }
         }
     } else if (cur_kind == PBRT_LEAF_CURVE || cur_kind == PBRT_LEAF_CURVE_MULTI) {
-        bvh_leaf_curve_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray, cray,
+        bvh_leaf_curve_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray,
                                alpha_fn, alpha_ctx, alpha_u, cur_tmax, hit);
     } else if (cur_kind >= PBRT_LEAF_BLP) {
         bvh_leaf_ext_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray,
@@ -3417,7 +3421,6 @@ PBRT_NOINLINE static bool bvh_intersect_leaf_only_root(
     }
     if (!hit_mask) return false;
 
-    BVHCurveRay cray = { .init = false };
     BVHCompactHit hit;
     hit.kind = BVH_HIT_NONE;
     Float cur_tmax = t_max;
@@ -3464,7 +3467,7 @@ PBRT_NOINLINE static bool bvh_intersect_leaf_only_root(
         if (items[k].t > cur_tmax) continue;
         i32 ln = items[k].lane;
         bvh_dispatch_leaf_closest(bvh, node->leaf_idx[ln], node->leaf_kind[ln],
-                                  node->meta[ln], &rctx, &cray, alpha_fn, alpha_ctx,
+                                  node->meta[ln], &rctx, alpha_fn, alpha_ctx,
                                   alpha_u, &cur_tmax, &hit, out_si);
     }
 
@@ -3501,7 +3504,6 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, Float t_max,
     usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, BVH_BMIN_Y) : offsetof(PbrtCWBVH8Node, BVH_BMAX_Y);
     usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, BVH_BMAX_Z) : offsetof(PbrtCWBVH8Node, BVH_BMIN_Z);
     usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, BVH_BMIN_Z) : offsetof(PbrtCWBVH8Node, BVH_BMAX_Z);
-    BVHCurveRay cray = { .init = false };
 
     BVHStackItem stack_buf[128];
     BVHStackItem *stk = stack_buf;
@@ -3589,7 +3591,7 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, Float t_max,
                 continue;
             }
         } else {
-            bvh_dispatch_leaf_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx, &cray,
+            bvh_dispatch_leaf_closest(bvh, cur_idx, cur_kind, cur_meta, &rctx,
                                       alpha_fn, alpha_ctx, alpha_u, &cur_tmax, &hit, out_si);
         }
 
@@ -3617,17 +3619,11 @@ bool pbrt_bvh_intersect(const PbrtBVH *bvh, Ray ray, Float t_max,
 
 PBRT_NOINLINE static bool bvh_leaf_ext_any(
     const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
-    const Ray *ray, BVHCurveRay *cray,
+    const Ray *ray,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u, Float t_max) {
     switch (cur_kind) {
     case PBRT_LEAF_CURVE:
     case PBRT_LEAF_CURVE_MULTI: {
-        if (PBRT_UNLIKELY(!cray->init)) {
-            cray->len     = v3_len(ray->d);
-            cray->inv_len = PBRT_F(1.0) / cray->len;
-            cray->dir     = v3_scale(ray->d, cray->inv_len);
-            cray->init    = true;
-        }
         u32 first = cur_idx, count = (u32)cur_meta;
         if (cur_kind == PBRT_LEAF_CURVE_MULTI) {
             first = bvh->multi_leaves[cur_idx].first;
@@ -3642,8 +3638,8 @@ PBRT_NOINLINE static bool bvh_leaf_ext_any(
                     ? &bvh->curve_ribbons[bvh->hot_curve_ribbon_idx[hc_idx]] : nullptr;
             i32 alpha_tex_id = PBRT_UNLIKELY(pbrt_hot_curve_has_alpha(hc))
                              ? bvh->groups[pbrt_hot_curve_group(hc)].alpha_tex_id : -1;
-            if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, ray->o, cray->dir, cray->len,
-                                             cray->inv_len, t_max, alpha_fn, alpha_ctx,
+            const Transform *xf = &bvh->curve_xforms[bvh->groups[pbrt_hot_curve_group(hc)].shape_id];
+            if (pbrt_hot_curve_intersect_raw(hc, rib, alpha_tex_id, xf, t_max, alpha_fn, alpha_ctx,
                                              *ray, alpha_u, nullptr))
                 return true;
         }
@@ -3698,7 +3694,7 @@ PBRT_NOINLINE static bool bvh_leaf_ext_any(
 
 PBRT_INLINE bool bvh_dispatch_leaf_any(
     const PbrtBVH *bvh, u32 cur_idx, u8 cur_kind, u8 cur_meta,
-    const BVHRayTriCtx *rctx, BVHCurveRay *cray,
+    const BVHRayTriCtx *rctx,
     PbrtAlphaEvalFn alpha_fn, void *alpha_ctx, Float alpha_u, Float t_max) {
     if (PBRT_LIKELY(cur_kind >= PBRT_LEAF_TRI8 && cur_kind <= PBRT_LEAF_ALPHA8_MULTI)) {
         const bool is_alpha = (cur_kind >= PBRT_LEAF_ALPHA8);
@@ -3734,7 +3730,7 @@ PBRT_INLINE bool bvh_dispatch_leaf_any(
         }
         return false;
     }
-    return bvh_leaf_ext_any(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray, cray,
+    return bvh_leaf_ext_any(bvh, cur_idx, cur_kind, cur_meta, &rctx->ray,
                             alpha_fn, alpha_ctx, alpha_u, t_max);
 }
 
@@ -3767,13 +3763,12 @@ PBRT_NOINLINE static bool bvh_intersect_p_leaf_only_root(
     }
     if (!hit_mask) return false;
 
-    BVHCurveRay cray = { .init = false };
 
     while (hit_mask) {
         i32 ln = __builtin_ctz(hit_mask);
         hit_mask &= hit_mask - 1u;
         if (bvh_dispatch_leaf_any(bvh, node->leaf_idx[ln], node->leaf_kind[ln], node->meta[ln],
-                                  &rctx, &cray, alpha_fn, alpha_ctx, alpha_u, t_max))
+                                  &rctx, alpha_fn, alpha_ctx, alpha_u, t_max))
             return true;
     }
     return false;
@@ -3803,7 +3798,6 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, Float t_max,
     usize off_fy = neg_y ? offsetof(PbrtCWBVH8Node, BVH_BMIN_Y) : offsetof(PbrtCWBVH8Node, BVH_BMAX_Y);
     usize off_nz = neg_z ? offsetof(PbrtCWBVH8Node, BVH_BMAX_Z) : offsetof(PbrtCWBVH8Node, BVH_BMIN_Z);
     usize off_fz = neg_z ? offsetof(PbrtCWBVH8Node, BVH_BMIN_Z) : offsetof(PbrtCWBVH8Node, BVH_BMAX_Z);
-    BVHCurveRay cray = { .init = false };
 
     BVHStackItemP stack_buf[128];
     BVHStackItemP *stk = stack_buf;
@@ -3846,7 +3840,7 @@ bool pbrt_bvh_intersect_p(const PbrtBVH *bvh, Ray ray, Float t_max,
                 continue;
             }
         } else {
-            if (bvh_dispatch_leaf_any(bvh, cur_idx, cur_kind, cur_meta, &rctx, &cray,
+            if (bvh_dispatch_leaf_any(bvh, cur_idx, cur_kind, cur_meta, &rctx,
                                       alpha_fn, alpha_ctx, alpha_u, t_max)) {
                 if (PBRT_UNLIKELY(stk != stack_buf)) sys_free(stk);
                 return true;

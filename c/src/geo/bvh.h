@@ -32,7 +32,7 @@ typedef struct PbrtShapeGroup {
     i32           medium_inside;
     i32           medium_outside;
     i32           alpha_tex_id;
-    u32           shape_id;   /* Mesh / analytic shape / instance index (0 for curves) */
+    u32           shape_id;   /* Mesh / analytic shape / instance or curve transform index */
     PbrtShapeKind shape_kind;
     u8            flags;      /* bit 0 = pure interface (no material/area_light/alpha) */
     u8            _pad[2];
@@ -219,6 +219,7 @@ struct PbrtBVH {
     u32                n_alpha_blocks;
 
     /* Direct HotCurve leaves + optional ribbon normals side-table */
+    Transform           *curve_xforms;
     PbrtHotCurve        *hot_curves;
     u32                 *hot_curve_ribbon_idx; /* nullptr if no ribbon curves */
     PbrtCurveRibbonData *curve_ribbons;        /* nullptr if no ribbon curves */
@@ -283,6 +284,8 @@ typedef struct PbrtBVHBuilder {
     PbrtDisk                     *disks;
     u32                           n_disks, cap_disks;
 
+    Transform                    *curve_xforms;
+    u32                           n_curve_xforms, cap_curve_xforms;
     PbrtCurve                    *curves;
     u32                           n_curves, cap_curves;
 
@@ -313,6 +316,9 @@ u32 pbrt_bvh_builder_add_disk(PbrtBVHBuilder *b, const PbrtDisk *disk,
                               i32 medium_inside, i32 medium_outside, i32 alpha_tex_id);
 u32 pbrt_bvh_builder_add_curves(PbrtBVHBuilder *b, const PbrtCurve *curves, i32 n_curves,
                                 i32 material_id, i32 area_light_id,
+                                i32 medium_inside, i32 medium_outside, i32 alpha_tex_id);
+u32 pbrt_bvh_builder_add_curves_xf(PbrtBVHBuilder *b, const PbrtCurve *curves, i32 n_curves,
+                                const Transform *xf, i32 material_id, i32 area_light_id,
                                 i32 medium_inside, i32 medium_outside, i32 alpha_tex_id);
 u32 pbrt_bvh_builder_add_instance(PbrtBVHBuilder *b, const PbrtBVHInstance *inst);
 

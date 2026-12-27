@@ -556,6 +556,35 @@ public class ShapesTests
     }
 
     [Fact]
+    public void SplitCurvePreservesParentFrameAndShadowThreshold()
+    {
+        Transform id = new();
+        Point3f[] cp = [new(-1, 0, 0), new(-.4f, .35f, .3f), new(.4f, -.2f, -.1f), new(1, 0, .2f)];
+        foreach (CurveType type in new[] { CurveType.Flat, CurveType.Cylinder })
+        {
+            CurveCommon parent = new(cp, .25f, .08f, type, [], id, id, false);
+            Curve[] curves = [.. Enumerable.Range(0, 4).Select(j => new Curve(parent, j * .25f, (j + 1) * .25f))];
+            List<Primitive> pieces = [.. curves.Select(c => new SimplePrimitive(c, null))];
+            BVHAggregate packed = new(pieces);
+            for (int i = 0; i < 8; ++i)
+            {
+                Ray ray = new(new Point3f(-.37f, .14f + i * .025f, -1.5f), new Vector3f(.17f, -.08f, 1.2f));
+                ShapeIntersection? actual = packed.Intersect(ray, 10);
+                Assert.Equal(i < 6, actual.HasValue);
+                Assert.Equal(i < 6, packed.IntersectP(ray, 10));
+                if (actual is not { } h) continue;
+                ShapeIntersection direct = curves[1].Intersect(ray, 10)!.Value;
+                Assert.Equal(direct.tHit, h.tHit);
+                Assert.Equal(direct.intr.uv, h.intr.uv);
+                Assert.Equal(direct.intr.dpdu, h.intr.dpdu);
+                Assert.Equal(direct.intr.dpdv, h.intr.dpdv);
+                Assert.False(packed.IntersectP(ray, direct.tHit - 1e-5f));
+                Assert.True(packed.IntersectP(ray, direct.tHit + 1e-5f));
+            }
+        }
+    }
+
+    [Fact]
     public void CurveCylinderNormalOrientation()
     {
         Transform identity = new();

@@ -325,6 +325,13 @@ public sealed partial class Transform : IEquatable<Transform>
         return OffsetRay(o, d, r, ref tMax);
     }
 
+    // Curve::IntersectRay applies the interval origin offset even for an identity transform.
+    internal Ray ApplyCurveRay(in Ray r)
+    {
+        Float tMax = 0;
+        return ApplyRayColsGeneral(in mT, in r, ref tMax);
+    }
+
     // Use the camera's rounded direction for both the ray and its origin offset.
     internal Ray ApplyCameraRay(in Ray r)
     {

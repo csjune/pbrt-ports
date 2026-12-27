@@ -999,22 +999,6 @@ static bool builder_gs_is_animated(const SceneBuilder *b) {
     return false;
 }
 
-static bool xform_uniform_scale(const Transform *xf, Float *out_s) {
-    Vec3f c0 = vec3(xf->m.m[0][0], xf->m.m[1][0], xf->m.m[2][0]);
-    Vec3f c1 = vec3(xf->m.m[0][1], xf->m.m[1][1], xf->m.m[2][1]);
-    Vec3f c2 = vec3(xf->m.m[0][2], xf->m.m[1][2], xf->m.m[2][2]);
-    Float l0 = v3_len(c0), l1 = v3_len(c1), l2 = v3_len(c2);
-    if (!(l0 > PBRT_F(0.0) && l1 > PBRT_F(0.0) && l2 > PBRT_F(0.0))) return false;
-    Float tol = PBRT_F(1e-5) * l0;
-    if (cf_fabs(l1 - l0) > tol || cf_fabs(l2 - l0) > tol) return false;
-    if (cf_fabs(v3_dot(c0, c1)) > PBRT_F(1e-5) * l0 * l1 ||
-        cf_fabs(v3_dot(c0, c2)) > PBRT_F(1e-5) * l0 * l2 ||
-        cf_fabs(v3_dot(c1, c2)) > PBRT_F(1e-5) * l1 * l2)
-        return false;
-    if (out_s) *out_s = l0;
-    return true;
-}
-
 static void builder_save_coord_sys(SceneBuilder *b, const char *name, const Transform ctm[2]) {
     i32 idx = simap_find(&b->coord_sys_map, name);
     if (idx >= 0) {
@@ -1694,17 +1678,6 @@ static bool build_inline_curves_into(SceneBuilder *b, const PbrtParamList *pl, c
     i32 sd = pbrt_param_get_one_int(pl, "splitdepth", 3);
     sd = i32_clamp(sd, 0, 6);
 
-    /* Uniform scale factor for render-space curve width */
-    Float w_scale = PBRT_F(1.0);
-    if (!xform_uniform_scale(xf, &w_scale)) {
-        Float det = cf_fabs(mat4_det3x3(xf->m));
-        w_scale = (cf_fabs(det - PBRT_F(1.0)) < PBRT_F(1e-5))
-            ? PBRT_F(1.0)
-            : cf_pow(cf_max(det, PBRT_F(1e-12)), PBRT_F(1.0) / PBRT_F(3.0));
-    }
-    width0 *= w_scale;
-    width1 *= w_scale;
-
     usize need = (usize)b->n_pending_curves + (usize)n_segs;
     if (need > (usize)b->cap_pending_curves) {
         usize nc = b->cap_pending_curves
@@ -1726,20 +1699,20 @@ static bool build_inline_curves_into(SceneBuilder *b, const PbrtParamList *pl, c
         if (!is_bspline) {
             if (degree == 2) {
                 Vec3f q[3] = {
-                    xf_point(xf, cp_in[seg * 2 + 0]),
-                    xf_point(xf, cp_in[seg * 2 + 1]),
-                    xf_point(xf, cp_in[seg * 2 + 2]),
+                    cp_in[seg * 2 + 0],
+                    cp_in[seg * 2 + 1],
+                    cp_in[seg * 2 + 2],
                 };
                 pbrt_curve_elevate_quad_to_cubic(q, seg_cp);
             } else {
                 for (i32 k = 0; k < 4; ++k)
-                    seg_cp[k] = xf_point(xf, cp_in[seg * 3 + k]);
+                    seg_cp[k] = cp_in[seg * 3 + k];
             }
         } else {
             if (degree == 2) {
-                Vec3f p0 = xf_point(xf, cp_in[seg + 0]);
-                Vec3f p1 = xf_point(xf, cp_in[seg + 1]);
-                Vec3f p2 = xf_point(xf, cp_in[seg + 2]);
+                Vec3f p0 = cp_in[seg + 0];
+                Vec3f p1 = cp_in[seg + 1];
+                Vec3f p2 = cp_in[seg + 2];
                 Vec3f q[3] = {
                     v3_scale(v3_add(p0, p1), PBRT_F(0.5)),
                     p1,
@@ -1748,10 +1721,10 @@ static bool build_inline_curves_into(SceneBuilder *b, const PbrtParamList *pl, c
                 pbrt_curve_elevate_quad_to_cubic(q, seg_cp);
             } else {
                 Vec3f bs[4] = {
-                    xf_point(xf, cp_in[seg + 0]),
-                    xf_point(xf, cp_in[seg + 1]),
-                    xf_point(xf, cp_in[seg + 2]),
-                    xf_point(xf, cp_in[seg + 3]),
+                    cp_in[seg + 0],
+                    cp_in[seg + 1],
+                    cp_in[seg + 2],
+                    cp_in[seg + 3],
                 };
                 pbrt_curve_bspline_to_bezier(bs, seg_cp);
             }
@@ -1765,8 +1738,8 @@ static bool build_inline_curves_into(SceneBuilder *b, const PbrtParamList *pl, c
         Vec3f rib_n[2] = { { 0, 0, 1 }, { 0, 0, 1 } };
         const Vec3f *rib_ptr = nullptr;
         if (ctype == PBRT_CURVE_RIBBON && N) {
-            rib_n[0] = v3_norm(xf_normal(xf, N[seg]));
-            rib_n[1] = v3_norm(xf_normal(xf, N[seg + 1]));
+            rib_n[0] = N[seg];
+            rib_n[1] = N[seg + 1];
             rib_ptr  = rib_n;
         }
         curves[seg] = pbrt_curve_make(seg_cp, sw0, sw1, ctype, rib_ptr,
@@ -1800,6 +1773,8 @@ static bool push_pending_shape(SceneBuilder *b, PendingShape sh) {
     if (sh.kind == PSHAPE_CURVE && n > 0) {
         PendingShape *prev = &arr[n - 1];
         if (prev->kind == PSHAPE_CURVE &&
+            memcmp(&prev->render_from_obj.m, &sh.render_from_obj.m, sizeof(Mat4)) == 0 &&
+            memcmp(&prev->render_from_obj.m_inv, &sh.render_from_obj.m_inv, sizeof(Mat4)) == 0 &&
             prev->u.curve.offset + prev->u.curve.count == sh.u.curve.offset &&
             prev->mat_pending_idx == sh.mat_pending_idx &&
             prev->area_light_idx == sh.area_light_idx &&
@@ -1861,12 +1836,7 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
     const bool is_anim_world = (b->active_proto < 0) && builder_gs_is_animated(b);
     /* Shapes inside ObjectBegin use local ctm[0] (instance applies render_from_world * ctm_inst). */
     Transform world_xf = (b->active_proto >= 0) ? xf_from_mat4(b->gs.ctm[0].m) : builder_render_from_obj(b, 0);
-    Float curve_us = PBRT_F(1.0);
-    const bool is_nonunif_curve = c_streq(name, "curve") && !is_anim_world && !xform_uniform_scale(&world_xf, &curve_us);
-    if (is_nonunif_curve && b->active_proto >= 0) {
-        builder_warn(b, loc, "non-uniformly scaled curve inside ObjectBegin uses approximate width scaling");
-    }
-    const bool wrap_in_proto = is_anim_world || (is_nonunif_curve && b->active_proto < 0);
+    const bool wrap_in_proto = is_anim_world;
     Transform xf = wrap_in_proto ? xf_identity() : world_xf;
     bool rev = b->gs.reverse_orientation;
 
@@ -1876,8 +1846,6 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
             builder_warn(b, loc, "area lights inside ObjectBegin are ignored (matching pbrt-v4)");
         } else if (is_anim_world) {
             builder_warn(b, loc, "area lights on animated shapes are ignored");
-        } else if (wrap_in_proto) {
-            builder_warn(b, loc, "area lights on non-uniformly scaled curves are ignored");
         } else {
             if (b->n_area_lights >= b->cap_area_lights) {
                 i32 nc = b->cap_area_lights ? b->cap_area_lights * 2 : 16;
@@ -4393,8 +4361,8 @@ static void materialize_shape(SceneBuilder *b, PbrtScene *s, PendingShape *sh,
 
     case PSHAPE_CURVE: {
         if (b->pending_curves && sh->u.curve.count > 0u) {
-            (void)pbrt_bvh_builder_add_curves(bvh_b, &b->pending_curves[sh->u.curve.offset],
-                                              (i32)sh->u.curve.count,
+            (void)pbrt_bvh_builder_add_curves_xf(bvh_b, &b->pending_curves[sh->u.curve.offset],
+                                              (i32)sh->u.curve.count, &sh->render_from_obj,
                                               mat_id, -1, med_in, med_out, alpha_id);
             sh->u.curve.count = 0u;
         }

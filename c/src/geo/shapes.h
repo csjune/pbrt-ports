@@ -322,13 +322,8 @@ typedef enum : u8 {
     PBRT_CURVE_RIBBON   = 2,
 } PbrtCurveType;
 
-enum : u8 {
-    PBRT_CURVE_FLAG_PREBLOSSOMED = 1u << 0,
-    PBRT_CURVE_FLAG_FLIP_NORMAL  = 1u << 1,
-};
-
 typedef struct PbrtCurve {
-    Vec3f         cp[4];                /* Render-space cubic Bezier CPs */
+    Vec3f         cp[4];                /* Parent object-space control points */
     Float           width[2];             /* Endpoint widths over full [0, 1] curve */
     Float           u_min, u_max;         /* Parametric sub-segment in [0, 1] */
     Vec3f         n[2];                 /* Ribbon endpoint normals (normalized) */
@@ -338,7 +333,6 @@ typedef struct PbrtCurve {
     u8            split_depth;
     bool          reverse_orientation;
     bool          transform_swaps_handedness;
-    u8            flags;
 } PbrtCurve;
 
 /* Optional side-table entry for RIBBON curves (not touched for Flat/Cylinder) */
@@ -349,7 +343,7 @@ typedef struct PbrtCurveRibbonData {
     Float   inv_sin_normal_angle;
 } PbrtCurveRibbonData;
 
-/* 64-byte (1-cache-line) SoA curve record for direct BVH leaf traversal */
+/* 64-byte (1-cache-line) curve record for direct BVH leaf traversal */
 enum : u32 {
     PBRT_HC_GROUP_MASK       = 0x00FFFFFFu,
     PBRT_HC_TYPE_SHIFT       = 24u,
@@ -359,10 +353,8 @@ enum : u32 {
 };
 
 typedef struct PbrtHotCurve {
-    alignas(alignof(Float4)) Float4 cp_x; /*  0..15: Pre-blossomed control points X */
-    Float4 cp_y;             /* 16..31: Pre-blossomed control points Y */
-    Float4 cp_z;             /* 32..47: Pre-blossomed control points Z */
-    Float   width[2];         /* 48..55: Segment endpoint widths w_a, w_b */
+    Vec3f cp[4];             /* Parent control points, not a rounded sub-curve */
+    Float width[2];          /* Parent endpoint widths */
     u16   u_min_q;          /* 56..57: Quantized u_min = u_min_q / 65536.0f */
     u16   du_m1_q;          /* 58..59: Quantized du = (du_m1_q + 1) / 65536.0f */
     u32   group_flags;      /* 60..63: group_id[0..23] | curve_type[24..25] | flags[26..31] */
@@ -392,11 +384,10 @@ PBRT_INLINE bool pbrt_hot_curve_has_alpha(const PbrtHotCurve *hc) {
 
 typedef struct PbrtCurveHit {
     Float   t;
-    Float   s;         /* Local parameter in [0, 1] along sub-segment */
+    Float   u;         /* Parent curve parameter */
     Float   v;         /* Transverse parameter in [0, 1] */
     Float   hit_width;
     Vec3f n_hit;     /* Ribbon interpolated normal */
-    Vec3f ex, ey, ez;/* Orthonormal ray-curve frame */
 } PbrtCurveHit;
 
 PbrtCurve pbrt_curve_make(const Vec3f cp[4], Float w0, Float w1,
@@ -406,9 +397,9 @@ PbrtCurve pbrt_curve_make(const Vec3f cp[4], Float w0, Float w1,
 void      pbrt_curve_cubic_subseg(const Vec3f cp[4], Float u_min, Float u_max, Vec3f out_cp[4]);
 void      pbrt_curve_elevate_quad_to_cubic(const Vec3f q[3], Vec3f out_cp[4]);
 void      pbrt_curve_bspline_to_bezier(const Vec3f bs[4], Vec3f out_cp[4]);
-/* Splits curve into (1 << split_depth) pre-blossomed sub-segments written to out_segs[]. */
+/* Splits curve into (1 << split_depth) parent-parameter sub-segments written to out_segs[]. */
 i32       pbrt_curve_split(const PbrtCurve *src, PbrtCurve *out_segs);
-/* Extracts a single pre-blossomed sub-segment seg_idx in [0, 1 << split_depth) on the fly. */
+/* Extracts a single parent-parameter sub-segment seg_idx in [0, 1 << split_depth) on the fly. */
 void      pbrt_curve_extract_subseg(const PbrtCurve *parent, u32 seg_idx, PbrtCurve *out_seg);
 void      pbrt_curve_pack_hot(const PbrtCurve *src, u32 group_id, bool has_alpha,
                               PbrtHotCurve *out_hot, PbrtCurveRibbonData *out_ribbon);
@@ -418,11 +409,11 @@ Float      pbrt_curve_area(const PbrtCurve *c);
 
 bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonData *ribbon,
                                   i32 alpha_tex_id,
-                                  Vec3f ro, Vec3f dir, Float ray_len, Float inv_rl,
+                                  const Transform *xf,
                                   Float t_max, PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,
                                   Ray orig_ray, Float alpha_u, PbrtCurveHit *out_hit);
 void pbrt_hot_curve_fill_si(const PbrtHotCurve *hc, const PbrtCurveHit *hit,
-                            Ray ray, SurfaceInteraction *out_si);
+                            const Transform *xf, Ray ray, SurfaceInteraction *out_si);
 
 bool pbrt_curve_intersect(const PbrtCurve *c, Ray ray, Float t_max,
                           PbrtAlphaEvalFn alpha_fn, void *alpha_ctx,

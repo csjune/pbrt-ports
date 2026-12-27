@@ -2036,12 +2036,78 @@ entry:
   ret void
 }
 
+@n_trig_pair = private unnamed_addr constant [15 x i8] c"math/trig_pair\00"
+declare float @lml_sinf(float) nounwind memory(none)
+declare float @lml_cosf(float) nounwind memory(none)
+declare { float, float } @pbrt_sincos(float) nounwind memory(none)
+declare float @llvm.copysign.f32(float, float)
+
+; Exact equality, including zero signs. Compare in Float, also in the FP64 build.
+define internal void @check_trig_pair(float %x) nounwind {
+entry:
+  %pair = call { float, float } @pbrt_sincos(float %x)
+  %s = extractvalue { float, float } %pair, 0
+  %c = extractvalue { float, float } %pair, 1
+  %ss = call float @lml_sinf(float %x)
+  %cc = call float @lml_cosf(float %x)
+  %se = fcmp oeq float %s, %ss
+  %ce = fcmp oeq float %c, %cc
+  %sn = fcmp uno float %s, %s
+  %cn = fcmp uno float %c, %c
+  %ssn = fcmp uno float %ss, %ss
+  %ccn = fcmp uno float %cc, %cc
+  %boths = and i1 %sn, %ssn
+  %bothc = and i1 %cn, %ccn
+  %signs = call float @llvm.copysign.f32(float 1.0, float %s)
+  %signss = call float @llvm.copysign.f32(float 1.0, float %ss)
+  %signc = call float @llvm.copysign.f32(float 1.0, float %c)
+  %signcc = call float @llvm.copysign.f32(float 1.0, float %cc)
+  %es = fcmp oeq float %signs, %signss
+  %ec = fcmp oeq float %signc, %signcc
+  %seq = and i1 %se, %es
+  %ceq = and i1 %ce, %ec
+  %sok = or i1 %seq, %boths
+  %cok = or i1 %ceq, %bothc
+  %good = and i1 %sok, %cok
+  %ok = zext i1 %good to i32
+  call void @lml_test_assert_true(i32 %ok, ptr null)
+  ret void
+}
+
+define internal void @t_trig_pair() nounwind {
+entry:
+  call void @lml_test_begin(ptr @n_trig_pair)
+  call void @check_trig_pair(float 0.0)
+  call void @check_trig_pair(float -0.0)
+  call void @check_trig_pair(float f0x39800000)
+  call void @check_trig_pair(float f0x3FC90FDB)
+  call void @check_trig_pair(float f0xC0490FDB)
+  call void @check_trig_pair(float f0x40C90FDB)
+  call void @check_trig_pair(float 8192.0)
+  call void @check_trig_pair(float f0x7F7FFFFF)
+  call void @check_trig_pair(float +inf)
+  call void @check_trig_pair(float +qnan)
+  br label %loop
+loop:
+  %i = phi i32 [ -4096, %entry ], [ %next, %loop ]
+  %if = sitofp i32 %i to float
+  %x = fmul float %if, 0.001953125
+  call void @check_trig_pair(float %x)
+  %next = add i32 %i, 1
+  %more = icmp sle i32 %next, 4096
+  br i1 %more, label %loop, label %done
+done:
+  call void @lml_test_end()
+  ret void
+}
+
 define dso_local void @test_math_all() nounwind {
 entry:
   call void @t_float_bits()
   call void @t_vec_frame_oct()
   call void @t_bounds3()
   call void @t_matrix_xform()
+  call void @t_trig_pair()
   call void @t_cosine_reference()
   call void @t_sampling()
   call void @t_lowdiscrepancy()

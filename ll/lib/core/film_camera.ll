@@ -91,8 +91,8 @@ declare i32 @llvm.bitreverse.i32(i32)
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare i32 @lml_parallel_num_threads()
 
+declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_sinf(float)
-declare float @lml_cosf(float)
 declare float @lml_tanf(float)
 declare float @pbrt_fast_exp(float) nounwind memory(none)
 declare ptr @lml_alloc_zero(i64)
@@ -3236,10 +3236,12 @@ k_sph:
 k_sph_eqrect:
   %theta = fmul float f0x40490FDB, %ny
   %phi = fmul float f0x40C90FDB, %nx
-  %st = call float @lml_sinf(float %theta)
-  %ct = call float @lml_cosf(float %theta)
-  %sp = call float @lml_sinf(float %phi)
-  %cp = call float @lml_cosf(float %phi)
+  %theta_sc_pair = call { float, float } @pbrt_sincos(float %theta)
+  %st = extractvalue { float, float } %theta_sc_pair, 0
+  %ct = extractvalue { float, float } %theta_sc_pair, 1
+  %phi_sc_pair = call { float, float } @pbrt_sincos(float %phi)
+  %sp = extractvalue { float, float } %phi_sc_pair, 0
+  %cp = extractvalue { float, float } %phi_sc_pair, 1
   %sdx_r = fmul float %st, %cp
   %sdz_r = fmul float %st, %sp
   %sd_r = call %struct.Vec3f @pbrt_vec3_make(float %sdx_r, float %ct, float %sdz_r)

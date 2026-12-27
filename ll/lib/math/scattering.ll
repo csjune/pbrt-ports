@@ -32,6 +32,21 @@ declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 ; Fast Zero-CRT Transcendentals (Branchless Cephes SinCos, Estrin Log)
 ; ============================================================================
 
+; Full-range scalar pair. Do not substitute the sampling approximation.
+declare void @lml_sincosf(float, ptr captures(none), ptr captures(none)) nounwind memory(argmem: write)
+
+define dso_local { float, float } @pbrt_sincos(float %x) alwaysinline nounwind memory(none) {
+entry:
+  %sp = alloca float, align 8
+  %cp = alloca float, align 8
+  call void @lml_sincosf(float %x, ptr %sp, ptr %cp)
+  %s = load float, ptr %sp, align 8
+  %c = load float, ptr %cp, align 8
+  %a = insertvalue { float, float } poison, float %s, 0
+  %pair = insertvalue { float, float } %a, float %c, 1
+  ret { float, float } %pair
+}
+
 ; Same angle reduction as the geometric samplers.
 ; Returns { sin(x), cos(x) }.
 declare { float, float } @lml_sampling_sincosf(float) nounwind

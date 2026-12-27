@@ -42,6 +42,7 @@ declare <4 x float> @llvm.fmuladd.v4f32(<4 x float>, <4 x float>, <4 x float>)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @pbrt_gamma(i32) memory(none)
 declare float @pbrt_clampf(float, float, float) memory(none)
+declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) memory(none)
 declare float @pbrt_safe_acosf(float) memory(none)
 declare float @lml_atan2f(float, float) nounwind memory(none)
@@ -2375,8 +2376,6 @@ miss:
 
 ; Area emitters use the intersection geometry. Quadrics sample uniformly in
 ; object area (azimuth and z or squared radius); warped patches use a bilinear area proposal.
-declare float @lml_cosf(float) nounwind memory(none)
-declare float @lml_sinf(float) nounwind memory(none)
 declare void @pbrt_bilinear_fill_si(ptr, i32, %struct.Vec3f, float, float, float, ptr)
 
 declare %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f) nounwind memory(none)
@@ -2491,8 +2490,9 @@ sample:
   %sa2 = fsub float 1.0, %ca2
   %sa = call float @lml_safe_sqrtf(float %sa2)
   %phi = fmul float %y, f0x40C90FDB
-  %co = call float @lml_cosf(float %phi)
-  %sn = call float @lml_sinf(float %phi)
+  %phi_sc_pair = call { float, float } @pbrt_sincos(float %phi)
+  %co = extractvalue { float, float } %phi_sc_pair, 1
+  %sn = extractvalue { float, float } %phi_sc_pair, 0
   %wx = fmul float %co, %sa
   %wy = fmul float %sn, %sa
   %w = call %struct.Vec3f @pbrt_vec3_make(float %wx, float %wy, float %ca)
@@ -2603,8 +2603,9 @@ cylinder:
   %z1 = fmul float %x, %b
   %z = fadd float %z0, %z1
   %phi = fmul float %y, %pm
-  %co = call float @lml_cosf(float %phi)
-  %sn = call float @lml_sinf(float %phi)
+  %phi_sc_pair = call { float, float } @pbrt_sincos(float %phi)
+  %co = extractvalue { float, float } %phi_sc_pair, 1
+  %sn = extractvalue { float, float } %phi_sc_pair, 0
   %cx = fmul float %co, %r
   %cy = fmul float %sn, %r
   %cn0 = call %struct.Vec3f @pbrt_vec3_make(float %cx, float %cy, float 0.0)

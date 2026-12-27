@@ -939,7 +939,7 @@ entry:
   ret ptr %result
 }
 
-declare float @lml_cosf(float) nounwind memory(none)
+declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_sinf(float) nounwind memory(none)
 
 ; Exact Loop limit-surface unit tangent normals Normalize(Cross(T, S)) computed
@@ -1306,8 +1306,9 @@ bd_v4:
 bd_v5:
   %b_denom = sitofp i32 %b_last to float
   %b_theta = fdiv float f0x40490FDB, %b_denom ; Pi / (valence - 1)
-  %b_st = call float @lml_sinf(float %b_theta)
-  %b_ct = call float @lml_cosf(float %b_theta)
+  %b_theta_sc_pair = call { float, float } @pbrt_sincos(float %b_theta)
+  %b_st = extractvalue { float, float } %b_theta_sc_pair, 0
+  %b_ct = extractvalue { float, float } %b_theta_sc_pair, 1
   %b_2ct = fmul float 2.0, %b_ct
   %b_cf = fsub float %b_2ct, 2.0
   %bv5_end = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %br0, %struct.Vec3f %brlast)
@@ -1413,8 +1414,9 @@ in_tangents_step:
   %ijf = sitofp i32 %ij to float
   %i_num = fmul float f0x40C90FDB, %ijf ; 2 * Pi * j
   %i_ang = fdiv float %i_num, %in_valf
-  %i_cs = call float @lml_cosf(float %i_ang)
-  %i_sn = call float @lml_sinf(float %i_ang)
+  %i_ang_sc_pair = call { float, float } @pbrt_sincos(float %i_ang)
+  %i_cs = extractvalue { float, float } %i_ang_sc_pair, 1
+  %i_sn = extractvalue { float, float } %i_ang_sc_pair, 0
   %ij64 = sext i32 %ij to i64
   %ij_rp = getelementptr %struct.Vec3f, ptr %ring, i64 %ij64
   %ij_rv = load %struct.Vec3f, ptr %ij_rp, align 4

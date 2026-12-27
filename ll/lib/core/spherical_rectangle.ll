@@ -17,10 +17,9 @@ declare float @pbrt_diff_of_products(float, float, float, float) nounwind memory
 declare %struct.Vec2f @pbrt_sample_bilinear(%struct.Vec2f, ptr captures(none)) nounwind memory(read)
 declare float @pbrt_bilinear_pdf(%struct.Vec2f, ptr captures(none)) nounwind memory(read)
 declare float @pbrt_clampf(float, float, float) nounwind memory(none)
+declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
 declare float @lml_atan2f(float, float) nounwind memory(none)
-declare float @lml_sinf(float) nounwind memory(none)
-declare float @lml_cosf(float) nounwind memory(none)
 declare float @llvm.fabs.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 
@@ -409,10 +408,11 @@ entry:
   %offset = fsub float %ux, 1.0
   %tail = fmul float %offset, %g23
   %au = call float @llvm.fmuladd.f32(float %ux, float %g01, float %tail)
-  %cos = call float @lml_cosf(float %au)
+  %au_sc_pair = call { float, float } @pbrt_sincos(float %au)
+  %cos = extractvalue { float, float } %au_sc_pair, 1
   %nb1 = fneg float %b1
   %top = call float @llvm.fmuladd.f32(float %cos, float %b0, float %nb1)
-  %sin = call float @lml_sinf(float %au)
+  %sin = extractvalue { float, float } %au_sc_pair, 0
   %fu = fdiv float %top, %sin
   %b02 = fmul float %b0, %b0
   %len2 = call float @llvm.fmuladd.f32(float %fu, float %fu, float %b02)

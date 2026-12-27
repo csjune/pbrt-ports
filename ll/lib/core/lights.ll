@@ -128,10 +128,10 @@ declare %struct.Vec3f @pbrt_octahedral_decode(i32) nounwind memory(none)
 
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float) nounwind memory(none)
+declare { float, float } @pbrt_sincos(float) nounwind memory(none)
 declare float @lml_safe_sqrtf(float) nounwind memory(none)
 declare float @pbrt_safe_acosf(float) nounwind memory(none)
 declare float @lml_cosf(float) nounwind memory(none)
-declare float @lml_sinf(float) nounwind memory(none)
 declare float @lml_next_float_down(float) nounwind memory(none)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
@@ -3087,8 +3087,9 @@ do_rot:
   %inv_wrl = fdiv float 1.0, %wrl
   %u = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wr, float %inv_wrl)
   %vp = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %u, %struct.Vec3f %wa)
-  %cr = call float @lml_cosf(float %tr)
-  %sr = call float @lml_sinf(float %tr)
+  %tr_sc_pair = call { float, float } @pbrt_sincos(float %tr)
+  %cr = extractvalue { float, float } %tr_sc_pair, 1
+  %sr = extractvalue { float, float } %tr_sc_pair, 0
   %w0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %wa, float %cr)
   %w1 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %vp, float %sr)
   %w_raw = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %w0, %struct.Vec3f %w1)

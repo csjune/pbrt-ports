@@ -4112,7 +4112,7 @@ setup_kinds:
   store float 0.5, ptr %cc_g, align 4
   store i32 7, ptr %k7, align 4
   store i32 8, ptr %k8, align 4
-  ; Hair parameters: eum=0.3, phe=0.2, alpha=2.0, beta_m=0.25, beta_n=0.3
+  ; Hair parameters: eum=0.3, phe=0.2, alpha=2.0, beta_m=0.25, beta_n=0.125
   %h_r0p = getelementptr [9 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 7, i32 4
   %h_v0 = call %struct.Vec3f @pbrt_vec3_make(float f0x3E99999A, float f0x3E4CCCCD, float 2.0)
   store %struct.Vec3f %h_v0, ptr %h_r0p, align 4
@@ -4143,6 +4143,23 @@ setup_kinds:
   call void @pbrt_material_bake(ptr %m5p, ptr null, i32 0)
   call void @pbrt_material_bake(ptr %m6p, ptr null, i32 0)
   call void @pbrt_material_bake(ptr %m7p, ptr null, i32 0)
+  ; HairBxDF::SigmaAFromReflectance: beta_n=1/8 is dyadic, as are
+  ; its powers. Isolate rounding of the coefficient sum from log().
+  %hair_slot = getelementptr %struct.PbrtMaterial, ptr %m7p, i64 0, i32 16
+  %hair_params = load <4 x float>, ptr %hair_slot, align 4
+  %hair_d = extractelement <4 x float> %hair_params, i32 3
+  %h1d = fmul float f0x3E5C28F6, 0.125
+  %h2d = fmul float f0x40220C4A, 0.015625
+  %h3d = fmul float f0x412BAE14, 0.001953125
+  %h4d = fmul float f0x40B25E35, 0.000244140625
+  %h5d = fmul float f0x3E7AE148, 0.000030517578125
+  %hd1 = fsub float f0x40BF020C, %h1d
+  %hd2 = fadd float %hd1, %h2d
+  %hd3 = fsub float %hd2, %h3d
+  %hd4 = fadd float %hd3, %h4d
+  %hd5 = fadd float %hd4, %h5d
+  %hair_ok = fcmp oeq float %hair_d, %hd5
+  call void @c_check(i1 %hair_ok)
 
   %p = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float -0.5, float 1.25)
   %ns0 = call %struct.Vec3f @pbrt_vec3_make(float 0.25, float 0.5, float 0.75)

@@ -139,3 +139,20 @@ nodes, values and v4 CDF, compare `u=i/256` for `i=1..255` against CPU v4:
 
 219 / 238 tests passed. Cumulative 98-control FP32 MAE vs v4 was
 1.59583600e-6 (a small increase, not a quality gain); FP64 unchanged.
+
+### BxDF and media
+
+`HairBxDF` (`bxdfs.cpp`) evaluates `Pow<20>` and `Pow<22>` by recursive
+squaring. Match this order and share a separately rounded sum of powers for
+`SigmaAFromReflectance`. Cache the denominator, not its reciprocal, and divide
+in both the gray and spectral paths. The extended `prepared_bsdf_bitexact`
+test distinguishes the old cache value from the CPU expression. Keep the
+independent packed longitudinal and azimuthal approximations separate from
+v4's ordinary dot products, rotations, sample reconstruction and mixture PDFs.
+
+Match separate products in UV and normal mapping, scalar and packed density
+interpolation, grid coordinates, majorant bounds, cloud density, ray positions,
+DDA steps and the three achromatic tracking paths. This is not a change to
+sampling probabilities or to the separate NanoVDB library implementation.
+FP32 / FP64: 219 / 238 tests passed. 98 controls each: FP32 mean MAE vs v4
+1.59582941e-6, FP64 unchanged; no non-finite channels, Mix and BDPT repeat.

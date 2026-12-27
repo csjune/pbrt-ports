@@ -624,7 +624,7 @@ bk_ccond_const:
   ret void
 
 bk_hair:
-  ; Precompute Hair mp constants (v[0..2], mp_c[0..2], small_mask), sv, inv_norm, e_pi, s0, c0, inv_denom(bn), and sigma_a poly4!
+  ; Precompute Hair mp constants (v[0..2], mp_c[0..2], small_mask), sv, inv_norm, e_pi, s0, c0, denom(bn), and sigma_a poly4!
   %eum = extractvalue %struct.Vec3f %rgb_r0, 0
   %phe = extractvalue %struct.Vec3f %rgb_r0, 1
   %alp = extractvalue %struct.Vec3f %rgb_r0, 2
@@ -632,12 +632,14 @@ bk_hair:
   %bn = call float @pbrt_clampf(float %rv, float f0x3C23D70A, float 1.0)
   %bm2 = fmul float %bm, %bm
   %bm4 = fmul float %bm2, %bm2
-  %bm8 = fmul float %bm4, %bm4
-  %bm16 = fmul float %bm8, %bm8
-  %bm20 = fmul float %bm16, %bm4
+  %bm5 = fmul float %bm4, %bm
+  %bm10 = fmul float %bm5, %bm5
+  %bm20 = fmul float %bm10, %bm10
   %ht0 = fmul float f0x3F39DB23, %bm
-  %ht1 = call float @llvm.fmuladd.f32(float f0x3F4FDF3B, float %bm2, float %ht0)
-  %ht2 = call float @llvm.fmuladd.f32(float f0x406CCCCD, float %bm20, float %ht1)
+  %ht1.mul = fmul float f0x3F4FDF3B, %bm2
+  %ht1 = fadd float %ht0, %ht1.mul
+  %ht2.mul = fmul float f0x406CCCCD, %bm20
+  %ht2 = fadd float %ht1, %ht2.mul
   %v0_h = fmul float %ht2, %ht2
   %v1_h = fmul float 0.25, %v0_h
   %v2_h = fmul float 4.0, %v0_h
@@ -661,13 +663,15 @@ bk_hair:
 
   %bn2 = fmul float %bn, %bn
   %bn4 = fmul float %bn2, %bn2
-  %bn8 = fmul float %bn4, %bn4
-  %bn16 = fmul float %bn8, %bn8
-  %bn20 = fmul float %bn16, %bn4
-  %bn22 = fmul float %bn20, %bn2
+  %bn5 = fmul float %bn4, %bn
+  %bn10 = fmul float %bn5, %bn5
+  %bn11 = fmul float %bn10, %bn
+  %bn22 = fmul float %bn11, %bn11
   %hs0 = fmul float f0x3E87AE14, %bn
-  %hs1 = call float @llvm.fmuladd.f32(float f0x3F98D4FE, float %bn2, float %hs0)
-  %hs2 = call float @llvm.fmuladd.f32(float f0x40ABE76D, float %bn22, float %hs1)
+  %hs1.mul = fmul float f0x3F98D4FE, %bn2
+  %hs1 = fadd float %hs0, %hs1.mul
+  %hs2.mul = fmul float f0x40ABE76D, %bn22
+  %hs2 = fadd float %hs1, %hs2.mul
   %sv_h = fmul float f0x3F206C99, %hs2
   %sv_h_pos = fcmp ogt float %sv_h, 0.0
   %scl_h = select i1 %sv_h_pos, float %sv_h, float 0.0
@@ -685,13 +689,7 @@ bk_hair:
   %om_sa0h = fsub float 1.0, %sa02_h
   %ca0_h = call float @lml_safe_sqrtf(float %om_sa0h)
 
-  ; Precompute 1 / denom(bn) for SigmaAFromReflectance
-  %hd_p4 = call float @llvm.fmuladd.f32(float f0x3E7AE148, float %bn, float f0x40B25E35)
-  %hd_p3 = call float @llvm.fmuladd.f32(float %hd_p4, float %bn, float f0xC12BAE14)
-  %hd_p2 = call float @llvm.fmuladd.f32(float %hd_p3, float %bn, float f0x40220C4A)
-  %hd_p1 = call float @llvm.fmuladd.f32(float %hd_p2, float %bn, float f0xBE5C28F6)
-  %hd_den = call float @llvm.fmuladd.f32(float %hd_p1, float %bn, float f0x40BF020C)
-  %inv_den_bn = fdiv float 1.0, %hd_den
+  %hd_den = call float @hair_reflectance_denominator(float %bn)
 
   ; Hair color mode in f1 (%tex_r): <=0 concentration (f4.x/y), 1 direct sigma_a RGB (f5), 2 albedo color/reflectance RGB (f5)
   %is_h_sa = icmp eq i32 %tex_r, 1
@@ -718,7 +716,7 @@ bk_hair_col_gray:
   %hcr_pos = select i1 %hcr_neg, float 1.0, float %hcr_hi
   %hcr_pos2 = select i1 %hcr_zero, float 1.0, float %hcr_pos
   %hcr_lg = call float @lml_logf(float %hcr_pos2)
-  %hcr_t = fmul float %hcr_lg, %inv_den_bn
+  %hcr_t = fdiv float %hcr_lg, %hd_den
   %hcr_sa0 = fmul float %hcr_t, %hcr_t
   %hcr_sa1 = select i1 %hcr_zero, float f0x7F800000, float %hcr_sa0
   %hcr_sa = select i1 %hcr_neg, float 0.0, float %hcr_sa1
@@ -732,11 +730,14 @@ bk_hair_conc:
   %ce_h = call float @llvm.maxnum.f32(float %eum, float 0.0)
   %cp_h = call float @llvm.maxnum.f32(float %phe, float 0.0)
   %sr0_h = fmul float %ce_h, f0x3ED6872B
-  %sr_h = call float @llvm.fmuladd.f32(float %cp_h, float f0x3E3F7CEE, float %sr0_h)
+  %sr_h.mul = fmul float %cp_h, f0x3E3F7CEE
+  %sr_h = fadd float %sr0_h, %sr_h.mul
   %sg0_h = fmul float %ce_h, f0x3F326E98
-  %sg_h = call float @llvm.fmuladd.f32(float %cp_h, float f0x3ECCCCCD, float %sg0_h)
+  %sg_h.mul = fmul float %cp_h, f0x3ECCCCCD
+  %sg_h = fadd float %sg0_h, %sg_h.mul
   %sb0_h = fmul float %ce_h, f0x3FAF5C29
-  %sb_h = call float @llvm.fmuladd.f32(float %cp_h, float f0x3F866666, float %sb0_h)
+  %sb_h.mul = fmul float %cp_h, f0x3F866666
+  %sb_h = fadd float %sb0_h, %sb_h.mul
   %srgb_h = call %struct.Vec3f @pbrt_vec3_make(float %sr_h, float %sg_h, float %sb_h)
   %sa_poly_conc = call <4 x float> @pbrt_rgb_unbounded_bake(%struct.Vec3f %srgb_h)
   br label %bk_hair_store
@@ -749,7 +750,7 @@ bk_hair_store:
   ; baked_r0 = sa_poly (or albedo poly when f3 != 0)
   ; baked_r1 = [v0, v1, v2, sv_clamped]
   ; baked_r2 = [mp_c0, mp_c1, mp_c2, inv_norm]
-  ; baked_extra = [e_pi, s0, c0, inv_denom_bn]
+  ; baked_extra = [e_pi, s0, c0, denom_bn]
   %hv0 = insertelement <4 x float> poison, float %v0_h, i32 0
   %hv1 = insertelement <4 x float> %hv0, float %v1_h, i32 1
   %hv2 = insertelement <4 x float> %hv1, float %v2_h, i32 2
@@ -761,7 +762,7 @@ bk_hair_store:
   %he0 = insertelement <4 x float> undef, float %e_pi_h, i32 0
   %he1 = insertelement <4 x float> %he0, float %sa0_h, i32 1
   %he2 = insertelement <4 x float> %he1, float %ca0_h, i32 2
-  %he3 = insertelement <4 x float> %he2, float %inv_den_bn, i32 3
+  %he3 = insertelement <4 x float> %he2, float %hd_den, i32 3
   store <4 x float> %sa_poly, ptr %b0p, align 4
   store <4 x float> %hv3, ptr %b1p, align 4
   store <4 x float> %hr3, ptr %b2p, align 4
@@ -868,8 +869,10 @@ do_img_lu:
   %vd = load float, ptr %vdp, align 4
   %u0 = extractvalue %struct.Vec2f %uv, 0
   %v0 = extractvalue %struct.Vec2f %uv, 1
-  %s = call float @llvm.fmuladd.f32(float %us, float %u0, float %ud)
-  %t_raw = call float @llvm.fmuladd.f32(float %vs, float %v0, float %vd)
+  %s.mul = fmul float %us, %u0
+  %s = fadd float %ud, %s.mul
+  %t_raw.mul = fmul float %vs, %v0
+  %t_raw = fadd float %vd, %t_raw.mul
   ; Flip V for pbrt-v4 ImageTexture (t = 1 - t_raw)
   %t = fsub float 1.0, %t_raw
   %dudx = extractelement <4 x float> %uv_diffs, i32 0
@@ -954,8 +957,10 @@ do_img_lu:
   %vd = load float, ptr %vdp, align 4
   %u0 = extractvalue %struct.Vec2f %uv, 0
   %v0 = extractvalue %struct.Vec2f %uv, 1
-  %s = call float @llvm.fmuladd.f32(float %us, float %u0, float %ud)
-  %t_raw = call float @llvm.fmuladd.f32(float %vs, float %v0, float %vd)
+  %s.mul = fmul float %us, %u0
+  %s = fadd float %ud, %s.mul
+  %t_raw.mul = fmul float %vs, %v0
+  %t_raw = fadd float %vd, %t_raw.mul
   ; Flip V for pbrt-v4 ImageTexture (t = 1 - t_raw)
   %t = fsub float 1.0, %t_raw
   %dudx = extractelement <4 x float> %uv_diffs, i32 0
@@ -1051,12 +1056,17 @@ do_nmap:
   %nm_r = extractvalue %struct.Vec3f %nm_rgb, 0
   %nm_g = extractvalue %struct.Vec3f %nm_rgb, 1
   %nm_b = extractvalue %struct.Vec3f %nm_rgb, 2
-  %tx = call float @llvm.fmuladd.f32(float 2.0, float %nm_r, float -1.0)
-  %ty = call float @llvm.fmuladd.f32(float 2.0, float %nm_g, float -1.0)
-  %tz = call float @llvm.fmuladd.f32(float 2.0, float %nm_b, float -1.0)
+  %tx.mul = fmul float 2.0, %nm_r
+  %tx = fadd float -1.0, %tx.mul
+  %ty.mul = fmul float 2.0, %nm_g
+  %ty = fadd float -1.0, %ty.mul
+  %tz.mul = fmul float 2.0, %nm_b
+  %tz = fadd float -1.0, %tz.mul
   %tl2_0 = fmul float %tx, %tx
-  %tl2_1 = call float @llvm.fmuladd.f32(float %ty, float %ty, float %tl2_0)
-  %tl2 = call float @llvm.fmuladd.f32(float %tz, float %tz, float %tl2_1)
+  %tl2_1.mul = fmul float %ty, %ty
+  %tl2_1 = fadd float %tl2_0, %tl2_1.mul
+  %tl2.mul = fmul float %tz, %tz
+  %tl2 = fadd float %tl2_1, %tl2.mul
   %tl_gt = fcmp ogt float %tl2, f0x2B8CBCCC ; 1e-12
   %tl_fin = fcmp olt float %tl2, f0x7F800000
   %tl_ok = and i1 %tl_gt, %tl_fin
@@ -2771,7 +2781,8 @@ entry:
   %a = fmul float %p2, %gt
   %b = fmul float 2.0, %go
   %c = fsub float %a, %b
-  %r = call float @llvm.fmuladd.f32(float %pf, float f0x40490FDB, float %c)
+  %r.mul = fmul float %pf, f0x40490FDB
+  %r = fadd float %c, %r.mul
   ret float %r
 }
 
@@ -2907,8 +2918,27 @@ entry:
 
 declare <4 x float> @lml_log4f(<4 x float>) nounwind memory(none)
 
-; Vectorized SIMD4 HairBxDF::SigmaAFromReflectance using precomputed inv_denom (0 scalar logf, 0 fdiv!)
-define internal <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %c, float %inv_denom) nounwind memory(none) alwaysinline {
+; HairBxDF::SigmaAFromReflectance sums powers, not a Horner polynomial.
+define internal float @hair_reflectance_denominator(float %bn) nounwind memory(none) alwaysinline {
+entry:
+  %b2 = fmul float %bn, %bn
+  %b3 = fmul float %b2, %bn
+  %b4 = fmul float %b2, %b2
+  %b5 = fmul float %b4, %bn
+  %a1 = fmul float f0x3E5C28F6, %bn
+  %a2 = fmul float f0x40220C4A, %b2
+  %a3 = fmul float f0x412BAE14, %b3
+  %a4 = fmul float f0x40B25E35, %b4
+  %a5 = fmul float f0x3E7AE148, %b5
+  %d1 = fsub float f0x40BF020C, %a1
+  %d2 = fadd float %d1, %a2
+  %d3 = fsub float %d2, %a3
+  %d4 = fadd float %d3, %a4
+  %d5 = fadd float %d4, %a5
+  ret float %d5
+}
+
+define internal <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %c, float %denom) nounwind memory(none) alwaysinline {
 entry:
   %c_neg = fcmp olt <4 x float> %c, zeroinitializer
   %c_zero = fcmp oeq <4 x float> %c, zeroinitializer
@@ -2917,8 +2947,8 @@ entry:
   %cc1 = select <4 x i1> %c_neg, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %cc0
   %cc = select <4 x i1> %c_zero, <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, <4 x float> %cc1
   %lg = call <4 x float> @lml_log4f(<4 x float> %cc)
-  %vid = call <4 x float> @spec_splat(float %inv_denom)
-  %t = fmul <4 x float> %lg, %vid
+  %vid = call <4 x float> @spec_splat(float %denom)
+  %t = fdiv <4 x float> %lg, %vid
   %res0 = fmul <4 x float> %t, %t
   %res1 = select <4 x i1> %c_zero, <4 x float> <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>, <4 x float> %res0
   %res = select <4 x i1> %c_neg, <4 x float> zeroinitializer, <4 x float> %res1
@@ -2929,14 +2959,8 @@ entry:
 define internal <4 x float> @hair_sigma_a_from_reflectance(<4 x float> %c, float %bn_in) nounwind memory(none) {
 entry:
   %bn = call float @pbrt_clampf(float %bn_in, float f0x3C23D70A, float 1.0)
-  ; denom = 5.969 - 0.215*bn + 2.532*bn^2 - 10.73*bn^3 + 5.574*bn^4 + 0.245*bn^5
-  %p4 = call float @llvm.fmuladd.f32(float f0x3E7AE148, float %bn, float f0x40B25E35)
-  %p3 = call float @llvm.fmuladd.f32(float %p4, float %bn, float f0xC12BAE14)
-  %p2 = call float @llvm.fmuladd.f32(float %p3, float %bn, float f0x40220C4A)
-  %p1 = call float @llvm.fmuladd.f32(float %p2, float %bn, float f0xBE5C28F6)
-  %denom = call float @llvm.fmuladd.f32(float %p1, float %bn, float f0x40BF020C)
-  %inv_den = fdiv float 1.0, %denom
-  %res = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %c, float %inv_den)
+  %denom = call float @hair_reflectance_denominator(float %bn)
+  %res = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %c, float %denom)
   ret <4 x float> %res
 }
 
@@ -2948,12 +2972,14 @@ entry:
   ; v[0] = (0.726*bm + 0.812*bm^2 + 3.7*bm^20)^2
   %bm2 = fmul float %bm, %bm
   %bm4 = fmul float %bm2, %bm2
-  %bm8 = fmul float %bm4, %bm4
-  %bm16 = fmul float %bm8, %bm8
-  %bm20 = fmul float %bm16, %bm4
+  %bm5 = fmul float %bm4, %bm
+  %bm10 = fmul float %bm5, %bm5
+  %bm20 = fmul float %bm10, %bm10
   %t0 = fmul float f0x3F39DB23, %bm
-  %t1 = call float @llvm.fmuladd.f32(float f0x3F4FDF3B, float %bm2, float %t0)
-  %t2 = call float @llvm.fmuladd.f32(float f0x406CCCCD, float %bm20, float %t1)
+  %t1.mul = fmul float f0x3F4FDF3B, %bm2
+  %t1 = fadd float %t0, %t1.mul
+  %t2.mul = fmul float f0x406CCCCD, %bm20
+  %t2 = fadd float %t1, %t2.mul
   %v0 = fmul float %t2, %t2
   %v1 = fmul float 0.25, %v0
   %v2 = fmul float 4.0, %v0
@@ -2968,13 +2994,15 @@ entry:
   ; s = SqrtPiOver8 * (0.265*bn + 1.194*bn^2 + 5.372*bn^22)
   %bn2 = fmul float %bn, %bn
   %bn4 = fmul float %bn2, %bn2
-  %bn8 = fmul float %bn4, %bn4
-  %bn16 = fmul float %bn8, %bn8
-  %bn20 = fmul float %bn16, %bn4
-  %bn22 = fmul float %bn20, %bn2
+  %bn5 = fmul float %bn4, %bn
+  %bn10 = fmul float %bn5, %bn5
+  %bn11 = fmul float %bn10, %bn
+  %bn22 = fmul float %bn11, %bn11
   %s0 = fmul float f0x3E87AE14, %bn
-  %s1 = call float @llvm.fmuladd.f32(float f0x3F98D4FE, float %bn2, float %s0)
-  %s2 = call float @llvm.fmuladd.f32(float f0x40ABE76D, float %bn22, float %s1)
+  %s1.mul = fmul float f0x3F98D4FE, %bn2
+  %s1 = fadd float %s0, %s1.mul
+  %s2.mul = fmul float f0x40ABE76D, %bn22
+  %s2 = fadd float %s1, %s2.mul
   %sv = fmul float f0x3F206C99, %s2
   store float %sv, ptr %out_s, align 4
 
@@ -3035,11 +3063,14 @@ sa_conc:
   %ce = call float @llvm.maxnum.f32(float %eum, float 0.0)
   %cp = call float @llvm.maxnum.f32(float %phe, float 0.0)
   %sr0 = fmul float %ce, f0x3ED6872B ; 0.419
-  %sr = call float @llvm.fmuladd.f32(float %cp, float f0x3E3F7CEE, float %sr0) ; 0.187
+  %sr.mul = fmul float %cp, f0x3E3F7CEE
+  %sr = fadd float %sr0, %sr.mul
   %sg0 = fmul float %ce, f0x3F326E98 ; 0.697
-  %sg = call float @llvm.fmuladd.f32(float %cp, float f0x3ECCCCCD, float %sg0) ; 0.4
+  %sg.mul = fmul float %cp, f0x3ECCCCCD
+  %sg = fadd float %sg0, %sg.mul
   %sb0 = fmul float %ce, f0x3FAF5C29 ; 1.37
-  %sb = call float @llvm.fmuladd.f32(float %cp, float f0x3F866666, float %sb0) ; 1.05
+  %sb.mul = fmul float %cp, f0x3F866666
+  %sb = fadd float %sb0, %sb.mul
   %srgb = call %struct.Vec3f @pbrt_vec3_make(float %sr, float %sg, float %sb)
   %sa_spec = call <4 x float> @pbrt_rgb_to_unbounded_spec4(%struct.Vec3f %srgb, <4 x float> %lams)
   store <4 x float> %sa_spec, ptr %out_sa, align 16
@@ -3135,13 +3166,13 @@ baked_calc_sa:
   %b0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
   %sa_poly = load <4 x float>, ptr %b0p, align 4
   %sa_raw = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sa_poly, <4 x float> %lams)
-  %binv_d = extractelement <4 x float> %he, i32 3
+  %bden = extractelement <4 x float> %he, i32 3
   %hrf3p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
   %is_refl_b = load i32, ptr %hrf3p, align 4
   %is_refl = icmp ne i32 %is_refl_b, 0
   br i1 %is_refl, label %baked_refl, label %baked_rest
 baked_refl:
-  %sa_from_c = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %sa_raw, float %binv_d)
+  %sa_from_c = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %sa_raw, float %bden)
   br label %baked_rest
 baked_rest:
   %sa_bk = phi <4 x float> [ %pre_sa, %load_baked ], [ %sa_raw, %baked_calc_sa ], [ %sa_from_c, %baked_refl ]
@@ -3269,9 +3300,11 @@ setup_done:
   ; Single atan2 for phi = phi_i - phi_o = atan2(wiz*woy - wiy*woz, wiy*woy + wiz*woz)
   %dphi_y0 = fmul float %wiz, %woy
   %nwiy = fneg float %wiy
-  %dphi_y = call float @llvm.fmuladd.f32(float %nwiy, float %woz, float %dphi_y0)
+  %dphi_y.mul = fmul float %nwiy, %woz
+  %dphi_y = fadd float %dphi_y0, %dphi_y.mul
   %dphi_x0 = fmul float %wiy, %woy
-  %dphi_x = call float @llvm.fmuladd.f32(float %wiz, float %woz, float %dphi_x0)
+  %dphi_x.mul = fmul float %wiz, %woz
+  %dphi_x = fadd float %dphi_x0, %dphi_x.mul
   %phi = call float @lml_atan2f(float %dphi_y, float %dphi_x)
 
   %eta = call float @safe_eta_b(float %eta_in)
@@ -3316,11 +3349,13 @@ setup_done:
   %vsto = call <4 x float> @spec_splat(float %sto)
   %vcto = call <4 x float> @spec_splat(float %cto)
   %stp4_0 = fmul <4 x float> %vsto, %cos_k4
-  %stp4 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vcto, <4 x float> %sin_k4, <4 x float> %stp4_0)
+  %stp4.mul = fmul <4 x float> %vcto, %sin_k4
+  %stp4 = fadd <4 x float> %stp4_0, %stp4.mul
   %ctp4_0 = fmul <4 x float> %vcto, %cos_k4
   %nsto = fneg float %sto
   %vnsto = call <4 x float> @spec_splat(float %nsto)
-  %ctp4_raw = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vnsto, <4 x float> %sin_k4, <4 x float> %ctp4_0)
+  %ctp4_raw.mul = fmul <4 x float> %vnsto, %sin_k4
+  %ctp4_raw = fadd <4 x float> %ctp4_0, %ctp4_raw.mul
   %ctp4 = call <4 x float> @llvm.fabs.v4f32(<4 x float> %ctp4_raw)
   %mp4 = call <4 x float> @hair_mp4(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %variance, <4 x float> %mpc_vec, <4 x i1> %sm_vec)
   %np4 = call <4 x float> @hair_np4(float %phi, float %sv_cl, float %inv_norm_os, float %go, float %gt)
@@ -3358,9 +3393,12 @@ do_f4:
   %vmn2 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
   %vmn3 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
   %ft0 = fmul <4 x float> %vmn0, %ap0_v
-  %ft1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vmn1, <4 x float> %ap1_v, <4 x float> %ft0)
-  %ft2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vmn2, <4 x float> %ap2_v, <4 x float> %ft1)
-  %ftot = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vmn3, <4 x float> %ap3_v, <4 x float> %ft2)
+  %ft1.mul = fmul <4 x float> %vmn1, %ap1_v
+  %ft1 = fadd <4 x float> %ft0, %ft1.mul
+  %ft2.mul = fmul <4 x float> %vmn2, %ap2_v
+  %ft2 = fadd <4 x float> %ft1, %ft2.mul
+  %ftot.mul = fmul <4 x float> %vmn3, %ap3_v
+  %ftot = fadd <4 x float> %ft2, %ftot.mul
   %acw = call float @llvm.fabs.f32(float %wiz)
   %gt0 = fcmp ogt float %acw, 0.0
   br i1 %gt0, label %div_cos, label %ret_raw
@@ -3401,13 +3439,13 @@ baked_calc_sa:
   %b0p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 13
   %sa_poly = load <4 x float>, ptr %b0p, align 4
   %sa_raw = call <4 x float> @pbrt_rgb_poly4_eval(<4 x float> %sa_poly, <4 x float> %lams)
-  %binv_d = extractelement <4 x float> %he, i32 3
+  %bden = extractelement <4 x float> %he, i32 3
   %hrf3p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 3
   %is_refl_b = load i32, ptr %hrf3p, align 4
   %is_refl = icmp ne i32 %is_refl_b, 0
   br i1 %is_refl, label %baked_refl, label %baked_rest
 baked_refl:
-  %sa_from_c = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %sa_raw, float %binv_d)
+  %sa_from_c = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %sa_raw, float %bden)
   br label %baked_rest
 baked_rest:
   %sa_bk = phi <4 x float> [ %pre_sa, %load_baked ], [ %sa_raw, %baked_calc_sa ], [ %sa_from_c, %baked_refl ]
@@ -3574,11 +3612,13 @@ setup_done:
   %vsto = call <4 x float> @spec_splat(float %sto)
   %vcto = call <4 x float> @spec_splat(float %cto)
   %stp4_0 = fmul <4 x float> %vsto, %cos_k4
-  %stp4 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vcto, <4 x float> %sin_k4, <4 x float> %stp4_0)
+  %stp4.mul = fmul <4 x float> %vcto, %sin_k4
+  %stp4 = fadd <4 x float> %stp4_0, %stp4.mul
   %ctp4_0 = fmul <4 x float> %vcto, %cos_k4
   %nsto = fneg float %sto
   %vnsto = call <4 x float> @spec_splat(float %nsto)
-  %ctp4_raw = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vnsto, <4 x float> %sin_k4, <4 x float> %ctp4_0)
+  %ctp4_raw.mul = fmul <4 x float> %vnsto, %sin_k4
+  %ctp4_raw = fadd <4 x float> %ctp4_0, %ctp4_raw.mul
   %ctp4 = call <4 x float> @llvm.fabs.v4f32(<4 x float> %ctp4_raw)
 
   ; Sample discrete lobe p in 0..3 with remapped uc
@@ -3634,9 +3674,11 @@ picked:
   %omu0 = fsub float 1.0, %u0
   %n2ov = fdiv float -2.0, %vp_s
   %en2ov = call float @pbrt_fast_exp(float %n2ov)
-  %lg_arg = call float @llvm.fmuladd.f32(float %omu0, float %en2ov, float %u0m)
+  %lg_arg.mul = fmul float %omu0, %en2ov
+  %lg_arg = fadd float %u0m, %lg_arg.mul
   %lg_v = call float @lml_logf(float %lg_arg)
-  %cosT = call float @llvm.fmuladd.f32(float %vp_s, float %lg_v, float 1.0)
+  %cosT.mul = fmul float %vp_s, %lg_v
+  %cosT = fadd float 1.0, %cosT.mul
   %cosT2 = fmul float %cosT, %cosT
   %om_cT2 = fsub float 1.0, %cosT2
   %sinT = call float @lml_safe_sqrtf(float %om_cT2)
@@ -3645,7 +3687,8 @@ picked:
   %ncT = fneg float %cosT
   %sti0 = fmul float %ncT, %stpo
   %sTcP = fmul float %sinT, %cosP
-  %sti = call float @llvm.fmuladd.f32(float %sTcP, float %ctpo, float %sti0)
+  %sti.mul = fmul float %sTcP, %ctpo
+  %sti = fadd float %sti0, %sti.mul
   %sti2 = fmul float %sti, %sti
   %om_sti2 = fsub float 1.0, %sti2
   %cti = call float @lml_safe_sqrtf(float %om_sti2)
@@ -3698,9 +3741,12 @@ dphi_done:
   %vmn2 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
   %vmn3 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
   %ft0 = fmul <4 x float> %vmn0, %ap0_v
-  %ft1 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vmn1, <4 x float> %ap1_v, <4 x float> %ft0)
-  %ft2 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vmn2, <4 x float> %ap2_v, <4 x float> %ft1)
-  %ftot = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> %vmn3, <4 x float> %ap3_v, <4 x float> %ft2)
+  %ft1.mul = fmul <4 x float> %vmn1, %ap1_v
+  %ft1 = fadd <4 x float> %ft0, %ft1.mul
+  %ft2.mul = fmul <4 x float> %vmn2, %ap2_v
+  %ft2 = fadd <4 x float> %ft1, %ft2.mul
+  %ftot.mul = fmul <4 x float> %vmn3, %ap3_v
+  %ftot = fadd <4 x float> %ft2, %ftot.mul
 
   %acw = call float @llvm.fabs.f32(float %wiz)
   %gt0 = fcmp ogt float %acw, 0.0
@@ -4405,7 +4451,8 @@ mx_st_pdf:
   %def_b = fcmp olt float %pbv, 0.0
   %any_def = or i1 %def_a, %def_b
   %pm0 = fmul float %oma_f, %pav
-  %pm_tot = call float @llvm.fmuladd.f32(float %amt_f, float %pbv, float %pm0)
+  %pm_tot.mul = fmul float %amt_f, %pbv
+  %pm_tot = fadd float %pm0, %pm_tot.mul
   %pm_out = select i1 %any_def, float -1.0, float %pm_tot
   store float %pm_out, ptr %out_pdf, align 4
   br label %mx_ret
@@ -4431,7 +4478,8 @@ m_hair:
   %h_bf = load i32, ptr %h_bfp, align 4
   %h_eta = call float @mat_load_eta(ptr %mp)
   %uv_v = extractvalue %struct.Vec2f %uv, 1
-  %h0 = call float @llvm.fmuladd.f32(float 2.0, float %uv_v, float -1.0)
+  %h0.mul = fmul float 2.0, %uv_v
+  %h0 = fadd float -1.0, %h0.mul
   %h_v = call float @clamp_nan_b(float %h0, float -1.0, float 1.0)
   %h_bk0 = and i32 %h_bf, 1
   %h_is_bk = icmp ne i32 %h_bk0, 0
@@ -4813,7 +4861,8 @@ pmx_b0:
 pmx_fin:
   %pb_r = phi float [ %pb_v, %pmx_b ], [ 0.0, %pmx_b0 ]
   %pm0 = fmul float %poma, %pa_r
-  %pm_tot = call float @llvm.fmuladd.f32(float %pamt, float %pb_r, float %pm0)
+  %pm_tot.mul = fmul float %pamt, %pb_r
+  %pm_tot = fadd float %pm0, %pm_tot.mul
   ret float %pm_tot
 
 p_sss:
@@ -4832,7 +4881,8 @@ p_hair:
   %ph_bf = load i32, ptr %ph_bfp, align 4
   %ph_eta = call float @mat_load_eta(ptr %mp)
   %uv_vp = extractvalue %struct.Vec2f %uv, 1
-  %h0_p = call float @llvm.fmuladd.f32(float 2.0, float %uv_vp, float -1.0)
+  %h0_p.mul = fmul float 2.0, %uv_vp
+  %h0_p = fadd float -1.0, %h0_p.mul
   %h_p = call float @clamp_nan_b(float %h0_p, float -1.0, float 1.0)
   %ph_bk0 = and i32 %ph_bf, 1
   %ph_is_bk = icmp ne i32 %ph_bk0, 0
@@ -5124,7 +5174,8 @@ s_hair:
   %sh_bf = load i32, ptr %sh_bfp, align 4
   %sh_eta = call float @mat_load_eta(ptr %mp)
   %uv_vs = extractvalue %struct.Vec2f %uv, 1
-  %h0_s = call float @llvm.fmuladd.f32(float 2.0, float %uv_vs, float -1.0)
+  %h0_s.mul = fmul float 2.0, %uv_vs
+  %h0_s = fadd float -1.0, %h0_s.mul
   %h_s = call float @clamp_nan_b(float %h0_s, float -1.0, float 1.0)
   %sh_bk0 = and i32 %sh_bf, 1
   %sh_is_bk = icmp ne i32 %sh_bk0, 0
@@ -5934,7 +5985,8 @@ p_cc_st:
 p_hair:
   %h_eta = call float @mat_load_eta(ptr %mp)
   %uv_vh = extractvalue %struct.Vec2f %uv, 1
-  %h0_p = call float @llvm.fmuladd.f32(float 2.0, float %uv_vh, float -1.0)
+  %h0_p.mul = fmul float 2.0, %uv_vh
+  %h0_p = fadd float -1.0, %h0_p.mul
   %h_v = call float @clamp_nan_b(float %h0_p, float -1.0, float 1.0)
   %h_f0_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 2
   %h_f1_p = getelementptr inbounds %struct.PbrtPreparedBSDF, ptr %out, i64 0, i32 3
@@ -5957,8 +6009,8 @@ p_hair_sa:
   br i1 %h_is_refl, label %p_hair_refl, label %p_hair_sa_st
 p_hair_refl:
   %h_ev = load <4 x float>, ptr %hbep, align 4
-  %h_inv_d = extractelement <4 x float> %h_ev, i32 3
-  %h_sa_c = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %h_sa_raw, float %h_inv_d)
+  %h_den = extractelement <4 x float> %h_ev, i32 3
+  %h_sa_c = call <4 x float> @hair_sigma_a_from_reflectance_fast(<4 x float> %h_sa_raw, float %h_den)
   br label %p_hair_sa_st
 p_hair_sa_st:
   %h_sa = phi <4 x float> [ %h_sa_raw, %p_hair_sa ], [ %h_sa_c, %p_hair_refl ]

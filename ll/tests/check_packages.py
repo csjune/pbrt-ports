@@ -19,6 +19,8 @@ SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i3
 # Optional contraction is allowed only in independently reviewed kernels.
 # Test at IR level too: a backend without hardware FMA can mask the bug.
 OPTIONAL = {
+    'bxdf.ll': {'hair_mp4', 'hair_np4'},
+    'media.ll': set(),
     'bssrdf.ll': {'pbrt_burley_s', 'pbrt_burley_eval_sr', 'pbrt_burley_sample_sr',
                   'pl2d_check_uniform'},
     'bvh.ll': {'mbvh8_slab_test', 'mbvh8_slab_test_aa_cold'},

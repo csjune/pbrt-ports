@@ -243,6 +243,7 @@ request the default. Prepared BSDF fields 3, 11 and 12 cache the evaluated
 thickness, originating material pointer and evaluated `g`, respectively.
 
 - **Material** (`PbrtMaterial.kind`): `0..8` (Phases 4–5), `9=Mix` (`f1=mat_a, f2=mat_b, f3=amt_tex_id, f7=amount`), `10=Subsurface` (`f4=sigma_a, f5=sigma_s, f7=ru, f8=rv, f9=eta, f11=g`), `11=Measured` (`f1=measured_bsdf_id`).
+  For baked hair, field 16 lane 3 stores the `SigmaAFromReflectance` denominator (not its reciprocal). Re-bake materials when changing renderer versions.
   - Conductors (1) and coated conductors (5) use `f2`/`f3` for named eta/k curves: `-2-id` identifies an entry in the named spectrum table, and `-1` leaves that channel on the RGB path. A missing channel defaults independently to copper unless reflectance was supplied. Named curves bypass RGB baking and use the fractional wavelength; a coating's separate interface eta still applies. These tags are negative, never texture IDs.
 - **Texture** (`PbrtTexture.kind`): `0=Constant`, `1=ImageMap`, `2=Bilerp`, `3=Checkerboard`, `4=Scale`, `5=Mix`, `6=Fbm`, `7=Wrinkled`, `8=Windy`, `9=Marble`, `10=Dots`, `11=DirectionMix` (`extra_ptr -> %struct.PbrtProcTexData`, 144B including the 64B texture-from-render matrix for 3D mappings), `12=Ptex` (`extra_ptr -> %struct.PbrtPtex`, 112B).
 - **Medium** (`PbrtMedium.kind`): `0=Homogeneous`, `1=UniformGrid`, `2=RGBGrid`, `3=Cloud`, `4=NanoVDB` (`f14=density_grid_ptr, f15=temp_grid_ptr, f20=64x64x64 majorant`).

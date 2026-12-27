@@ -194,3 +194,22 @@ computing error. Six threads, decoded finite PFM RGB in each case.
 
 Seed-level errors move in both directions. These low-spp observations do
 not establish a brightness correction or a uniform reduction in error.
+
+## Isolated standard library update (#253)
+
+With `23b2c7be` renderer sources held fixed, update only `lml-std` from
+`788348e` to `d332fe7` in all seven lockfiles (45 entries); `lml-ext` stays
+at `bf94820`. This includes the [packed binary64 math change](https://github.com/lml-pkg/lml-std/issues/16).
+Generated FP64 calls `lml_exp4` four times and `lml_log4` twice statically.
+Full non-PGO rebuild: the FP32 executable was byte-identical; FP64 code
+changed. Both Zero-CRT links, default and x86-64-v3 O3 Full LTO unit suites
+(219/219 and 238/238), imgtool (9/9), literals (6/6), generated traversal
+keys and both contraction checks passed. All 7 package graphs verified on
+5 targets (not execution tests on other platforms).
+
+`tools/check_path_parity.py NEW OLD --exact --seeds 2` passed 51/51 per
+precision: 49 old-vs-new cases × two seeds, plus two repeat controls.
+Seed 0 of the two reduced external scenes above also matched in each mode.
+Thus 200 paired finite PFM RGB payloads were byte-identical, not a claim
+of internal FP64 equality or of faster rendering. The earlier low-spp
+night variation is tracked separately in [#254](https://github.com/csjune/pbrt-ports/issues/254).

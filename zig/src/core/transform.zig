@@ -192,7 +192,10 @@ pub const Transform = struct {
             .{ 0, 0, f / (f - n), -f * n / (f - n) },
             .{ 0, 0, 1, 0 },
         } };
-        const inv_tan = 1.0 / m.cfTan(vm.radians(fov_deg) * 0.5);
+        // Match v4's tanf boundary: round the quotient, not sin and cos separately.
+        const half_angle = vm.radians(fov_deg) * 0.5;
+        const tangent: Float = @floatCast(m.tan(half_angle));
+        const inv_tan = 1.0 / tangent;
         return compose(scale(inv_tan, inv_tan, 1.0), fromMat4(persp));
     }
 

@@ -3614,6 +3614,28 @@ pub fn computeDifferentials(
 // Unit Tests (FP32 & FP64, Zero-Leak Verified under std.testing.allocator)
 // ============================================================================
 
+test "perspective half-angle rounding matches v4 camera scale (#264)" {
+    if (types.float_as_double) {
+        const p = xf.Transform.perspective(90, 0.01, 1000);
+        try std.testing.expectApproxEqAbs(@as(Float, 1), p.m.m[0][0], 1e-14);
+        return;
+    }
+    // CPU v4: 1 / tanf(Radians(fov) / 2), not cosf / sinf.
+    const fovs = [_]f32{ 28.841503, 17, 22.275333, 45, 48 };
+    const scales = [_]u32{ 0x4078e3a8, 0x40d61df4, 0x40a28a28, 0x401a8279, 0x400fbf11 };
+    // ApplyInverse also includes the projective matrix inversion.
+    const rays = [_]u32{ 0x3e83a82c, 0x3e1909ae, 0x3e499999, 0x3ed413cd, 0x3ee3f503 };
+    for (fovs, scales, rays) |fov, bits, ray_bits| {
+        const p = xf.Transform.perspective(fov, 0.01, 1000);
+        const expected: f32 = @bitCast(bits);
+        try std.testing.expectEqual(expected, p.m.m[0][0]);
+        try std.testing.expectEqual(expected, p.m.m[1][1]);
+        const ray = p.applyInvVec(.{ .x = 1, .y = -1, .z = 0 });
+        try std.testing.expectEqual(@as(f32, @bitCast(ray_bits)), ray.x);
+        try std.testing.expectEqual(-ray.x, ray.y);
+    }
+}
+
 test "AnimatedTransform exact motion bounds (ISS-51) and CameraTransform" {
     const t = std.testing;
 

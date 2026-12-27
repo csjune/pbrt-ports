@@ -295,3 +295,20 @@ fell from +0.55083% to +0.01737%, MAE from 0.063889 to 0.051783 and FLIP
 from 0.157157 to 0.117881. In (64,320,128,128), seeds 0–2 gave MAEs of
 0.004464, 0.004143 and 0.004655. The remaining error is not explained by
 this clamp alone; see #266.
+
+## Follow-up: Zig perspective (#264)
+
+Round the tangent once before the reciprocal, keeping the half-angle and
+matrix in the renderer's precision. This is not a general change to Zig math
+or a claim of correctly rounded `tanf` for every input. The regression checks
+the v4 CPU projection and inverse-transformed vector at the five FOVs above,
+plus the double-precision 90° case. The former failed before the fix.
+Both precision suites, Zero-CRT, the two repeat checks and 49 controls at
+both precisions and budgets passed. Full non-PGO seed-0 comparisons used the
+same inputs as #199; all decoded RGB values were finite.
+
+| Scene | SPP | New mean RGB delta | New MAE | New FLIP |
+|---|---:|---:|---:|---:|
+| sssdragon | 16 | −0.002873% | 0.009192 | 0.036033 |
+| zero-day | 16 | −0.075727% | 0.036922 | 0.107358 |
+| kroken | 4 | +0.100897% | 0.096838 | 0.209838 |

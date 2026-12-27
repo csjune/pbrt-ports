@@ -359,3 +359,17 @@ and dpdu (0, 2, 0). All 41 unequal final spectral contributions first differed
 at the UV/frame record on this edge. The two triangles are not shading
 equivalent. This identifies a traversal-sensitive tie, not a license to
 change the scene, introduce an epsilon or loosen the check.
+
+### Exact-length strings (#261)
+
+A relative scene name under Memcheck exposed a conditional on uninitialized
+stack bytes in C `c_path_join`. The shared C/cpp `strlen` fetched aligned
+words even at the end of a string without a known allocation size. ASan
+confirmed an 8-byte load on a 1-byte allocation in **both** runtimes.
+Scan through the first terminator only; `memchr` remains separately bounded.
+`python3 tools/check_strlen.py c` and `python3 tools/check_strlen.py cpp`
+extract the instrumented function under a private symbol and test lengths
+0–64 at 16 offsets with exactly one trailing terminator. Both passed, as did
+the LLVM 23 ELF/COFF libcall checks and both non-PGO precision suites.
+Decoded RGB for 49 cases × two precisions × two ports was finite and bit
+identical before and after (ordinary surfaces 32 spp, seed 0).

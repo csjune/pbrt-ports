@@ -80,7 +80,7 @@ jobs:
           fi
 
           c=false; cs=false; ll=false; v4o=false; cpp=false; zig=false
-          if printf '%s\n' "$FILES" | grep -qE '^tools/(memory_cases\.h|check_memory_libcalls\.py)$'; then
+          if printf '%s\n' "$FILES" | grep -qE '^tools/(memory_cases\.h|check_memory_libcalls\.py|check_strlen\.py)$'; then
             c=true
             cpp=true
           fi
@@ -340,7 +340,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-memory-v1
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-memory-v2
 
       - name: Install slim LLVM ${{ env.LLVM_VER }}
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -354,6 +354,7 @@ jobs:
               '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
               '*/bin/llvm-extract' '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
               '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.asan*' \
               '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
 
       - name: Configure LLVM 23 PATH
@@ -364,7 +365,9 @@ jobs:
           "$HOME/.local/llvm-23/bin/llvm-readobj" --version
 
       - name: Check implicit memory calls and LTO archive extraction
-        run: python3 tools/check_memory_libcalls.py c
+        run: |
+          python3 tools/check_memory_libcalls.py c
+          python3 tools/check_strlen.py c
 
       - name: Check incremental switch from ThinLTO to default Full LTO
         working-directory: c
@@ -592,7 +595,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/llvm-23
-          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-memory-v1
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-x64-memory-v2
 
       - name: Install slim LLVM ${{ env.LLVM_VER }}
         if: steps.cache-llvm.outputs.cache-hit != 'true'
@@ -606,6 +609,7 @@ jobs:
               '*/bin/llvm-ar' '*/bin/llvm-ranlib' \
               '*/bin/llvm-extract' '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' '*/bin/llvm-as' \
               '*/bin/opt' '*/bin/llvm-nm' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.asan*' \
               '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
 
       - name: Configure LLVM 23 PATH
@@ -616,7 +620,9 @@ jobs:
           "$HOME/.local/llvm-23/bin/llvm-readobj" --version
 
       - name: Check implicit memory calls and LTO archive extraction
-        run: python3 tools/check_memory_libcalls.py cpp
+        run: |
+          python3 tools/check_memory_libcalls.py cpp
+          python3 tools/check_strlen.py cpp
 
       - name: Build all 7 CLIs + tests, verify Zero-CRT, and run CLI parity (FP32)
         working-directory: cpp

@@ -301,25 +301,11 @@ int bcmp(const void *a, const void *b, usize n) {
 
 __attribute__((used))
 usize strlen(const char *s) {
-    const char *p = s;
-    while (((uintptr_t)p & 7u) != 0) {
-        if (*p == '\0')
-            return (usize)(p - s);
-        ++p;
-    }
-    constexpr u64 LO = 0x0101010101010101ull;
-    constexpr u64 HI = 0x8080808080808080ull;
-    for (;;) {
-        u64 w;
-        __builtin_memcpy(&w, p, 8);
-        if (((w - LO) & ~w & HI) != 0) {
-            for (usize i = 0; i < 8; ++i) {
-                if (p[i] == '\0')
-                    return (usize)(p + i - s);
-            }
-        }
-        p += 8;
-    }
+    // Alignment does not imply readable padding beyond the terminator.
+    usize n = 0;
+    while (s[n] != '\0')
+        ++n;
+    return n;
 }
 
 __attribute__((used))

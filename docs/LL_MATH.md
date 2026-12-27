@@ -116,3 +116,26 @@ separate and wider checks. The independent patch emitter Jacobian is also
 outside the direct translation. `check_packages.py` guards these boundaries.
 FP32 / FP64 tests: 218 / 237 passed; same 98 controls per precision as above,
 FP32 mean MAE against v4 1.59531506e-6, FP64 unchanged (identical channels).
+
+### Splines and measured materials
+
+`InvertCatmullRom` in `util/math.cpp` evaluates two derivative products,
+not their factored equivalent. For `SampleCatmullRom2D` (`util/sampling.cpp`)
+`1.f/3.f` is binary32 even when `Float` is double; add `f1` before subtracting
+`f0`. Evaluate the two Horner polynomials with required FMA and match
+`NewtonBisection` endpoint and tolerance semantics. Its last evaluation before
+either early return is at one. In `util/sampling.h`, `PiecewiseLinear2D`
+requires FMA in recursive lookup, evaluation, the two sample columns and the
+inverse PDF, but **not** in conditional CDF blending or the final sample PDF.
+The uniformity detector and independent Burley profile are not v4 kernels.
+
+`core/spline_order` failed on the original x86-64-v3 build. Using the test's
+nodes, values and v4 CDF, compare `u=i/256` for `i=1..255` against CPU v4:
+
+| Precision | Inverse differences | Sample x | Sample f | Sample PDF |
+|---|---:|---:|---:|---:|
+| FP32 before → after | 69 → 0 | 40 → 0 | 25 → 0 | 25 → 0 |
+| FP64 before → after | 71 → 0 | 255 → 0 | 254 → 0 | 254 → 0 |
+
+219 / 238 tests passed. Cumulative 98-control FP32 MAE vs v4 was
+1.59583600e-6 (a small increase, not a quality gain); FP64 unchanged.

@@ -1007,6 +1007,16 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # Exact CPU v4 results for the nonuniform Catmull-Rom test.
+    s = must_replace(s, "%spline_inv = fcmp oeq double %inv, f0x3FB67B6900000000",
+                     "%spline_inv = fcmp oeq double %inv, f0x3FB67B693C6A6386", "FP64 spline inv")
+    s = must_replace(s, "%spline_x = fcmp oeq double %x, f0x3FEAC1D300000000",
+                     "%spline_x = fcmp oeq double %x, f0x3FEAC1D2F307BC4B", "FP64 spline x")
+    s = must_replace(s, "%spline_y = fcmp oeq double %y, f0x3FD29CAA40000000",
+                     "%spline_y = fcmp oeq double %y, f0x3FD29CAA3B651A4E", "FP64 spline y")
+    s = must_replace(s, "%spline_p = fcmp oeq double %p, f0x3FD1DE1420000000",
+                     "%spline_p = fcmp oeq double %p, f0x3FD1DE14100F237F", "FP64 spline p")
+
     # Gaussian samples from a native Float=double CPU reference, not promoted FP32.
     for axis, single, double in (
         ("x", "f0xBFD0ECB240000000", "f0xBFD0ECB155D153D2"),
@@ -3358,6 +3368,13 @@ def patch_float_bits_ll(text: str) -> str:
 
 def patch_bssrdf_ll(text: str) -> str:
     s = generic_transform(text)
+    # SampleCatmullRom2D uses a float constant expression even in double mode.
+    s = must_replace(s, "%c3mul = fmul double f0x3FD5555555555555,",
+                     "%c3mul = fmul double f0x3FD5555560000000,", "spline 1.f/3.f")
+    # NewtonBisection defaults are 1e-6f, not a binary64 literal.
+    lo = s.index("define dso_local double @pbrt_invert_catmull_rom(")
+    hi = s.index("\n}", s.index("define dso_local double @pbrt_sample_catmull_rom_2d("))
+    s = s[:lo] + s[lo:hi].replace("f0x3EB0C6F7A0B5ED8D", "f0x3EB0C6F7A0000000") + s[hi:]
     s = must_replace(
         s,
         "  %sx0 = call double @bss_clamp_nan(double %ux0, double f0x3E70000000000000, double f0x3FEFFFFFFFFFFFFF)",

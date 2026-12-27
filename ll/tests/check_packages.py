@@ -19,12 +19,23 @@ SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i3
 # Optional contraction is allowed only in independently reviewed kernels.
 # Test at IR level too: a backend without hardware FMA can mask the bug.
 OPTIONAL = {
+    'bssrdf.ll': {'pbrt_burley_s', 'pbrt_burley_eval_sr', 'pbrt_burley_sample_sr',
+                  'pl2d_check_uniform'},
     'bvh.ll': {'mbvh8_slab_test', 'mbvh8_slab_test_aa_cold'},
     'shapes.ll': {'pbrt_shape_emitter_measure'},
 }
 
 # Do not turn a v4 FMA into an optional one (or two operations).
 REQUIRED = {
+    'bssrdf.ll': {
+        'pbrt_sample_catmull_rom_2d': {'F_3', 'F_2', 'F_1', 'Fhat', 'f_2', 'f_1', 'fhat_l'},
+        'pl2d_lookup2_iso': {'res'}, 'pl2d_lookup2_aniso': {'res'},
+        'pl2d_lookup3_iso': {'res'}, 'pl2d_lookup3_aniso': {'res'},
+        'pl2d_eval0': {'r0', 'r1', 'res'}, 'pl2d_eval2_pw': {'r0', 'r1', 'raw'},
+        'pl2d_eval3_spec4_pw': {'r0', 'r1', 'val'},
+        'pl2d_sample2_pw': {'ri_mv', 'cvi0', 'cvi1', 'c0', 'c1'},
+        'pl2d_invert2_pw': {'c0', 'c1', 'pdf_raw'},
+    },
     'bvh.ll': {'quantize_axis': {'s_top_f', 'q0_fma', 'q1_fma'},
                'tri8_edge': {'diff', 'err'}},
 }

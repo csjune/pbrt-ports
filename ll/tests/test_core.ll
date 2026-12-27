@@ -994,6 +994,42 @@ entry:
 
 declare %struct.BSDFSample @pbrt_bssrdf_sw_sample_world(%struct.Vec3f, %struct.Vec3f, %struct.Vec2f, float)
 declare <4 x float> @pbrt_bssrdf_sw_f_and_pdf_world(%struct.Vec3f, %struct.Vec3f, float, ptr)
+; CPU v4 InvertCatmullRom(u=2/256) and SampleCatmullRom2D(u=80/256).
+; Nonuniform spacing distinguishes the integral coefficient and endpoint order.
+@n_spline_order = private unnamed_addr constant [18 x i8] c"core/spline_order\00"
+@spline_x = private constant [4 x float] [float 0.0, float 0.375, float 1.25, float 2.0]
+@spline_v = private constant [4 x float] [float 0.0, float 0.0625, float 0.75, float 1.0]
+@spline_alpha = private constant [2 x float] [float 0.0, float 1.0]
+@spline_f = private constant [8 x float] [float 1.0, float 0.25, float 0.5, float 1.0, float 1.0, float 0.25, float 0.5, float 1.0]
+declare float @pbrt_invert_catmull_rom(ptr, ptr, i32, float) nounwind memory(argmem: read)
+declare float @pbrt_integrate_catmull_rom(ptr, ptr, i32, ptr) nounwind memory(argmem: readwrite)
+declare float @pbrt_sample_catmull_rom_2d(ptr, i32, ptr, i32, ptr, ptr, float, float, ptr, ptr) nounwind memory(argmem: readwrite)
+
+define internal void @test_spline_order() nounwind {
+entry:
+  %cdf = alloca [8 x float], align 8
+  %f = alloca float, align 8
+  %pdf = alloca float, align 8
+  call void @c_begin(ptr @n_spline_order)
+  %inv = call float @pbrt_invert_catmull_rom(ptr @spline_x, ptr @spline_v, i32 4, float 0.0078125)
+  %row = getelementptr float, ptr %cdf, i64 4
+  %m0 = call float @pbrt_integrate_catmull_rom(ptr @spline_x, ptr @spline_f, i32 4, ptr %cdf)
+  %m1 = call float @pbrt_integrate_catmull_rom(ptr @spline_x, ptr @spline_f, i32 4, ptr %row)
+  %x = call float @pbrt_sample_catmull_rom_2d(ptr @spline_alpha, i32 2, ptr @spline_x, i32 4, ptr @spline_f, ptr %cdf, float 0.0, float 0.3125, ptr %f, ptr %pdf)
+  %y = load float, ptr %f, align 8
+  %p = load float, ptr %pdf, align 8
+  %spline_inv = fcmp oeq float %inv, f0x3DB3DB48
+  call void @c_check(i1 %spline_inv)
+  %spline_x = fcmp oeq float %x, f0x3F560E98
+  call void @c_check(i1 %spline_x)
+  %spline_y = fcmp oeq float %y, f0x3E94E552
+  call void @c_check(i1 %spline_y)
+  %spline_p = fcmp oeq float %p, f0x3E8EF0A1
+  call void @c_check(i1 %spline_p)
+  call void @c_end()
+  ret void
+}
+
 @n_sw_tangent = private unnamed_addr constant [23 x i8] c"core/bssrdf_sw_tangent\00"
 
 ; FromXZ(normalize(dpdu), ns) rotates both local axes. For ns = +Z and
@@ -5080,6 +5116,7 @@ entry:
   call void @test_filter_table()
   call void @test_raster()
   call void @test_mesh_dimensions()
+  call void @test_spline_order()
   call void @test_uv_order()
   call void @test_triangle_medium_vertex()
   call void @test_light_origin()

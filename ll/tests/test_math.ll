@@ -158,6 +158,7 @@ declare i32 @pbrt_refract(%struct.Vec3f, %struct.Vec3f, float, ptr, ptr)
 declare float @pbrt_fresnel_dielectric(float, float)
 declare float @pbrt_fresnel_complex(float, float, float)
 declare <4 x float> @pbrt_fresnel_complex4(float, <4 x float>, <4 x float>)
+declare float @pbrt_tr_d_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_tr_d(%struct.TrowbridgeReitz, %struct.Vec3f)
 declare float @pbrt_tr_g(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec2f)
@@ -1086,6 +1087,23 @@ entry:
   call void @lml_test_assert_true(i32 %x2_i, ptr @m_ok)
   call void @lml_test_assert_true(i32 %y2_i, ptr @m_ok)
   call void @lml_test_assert_true(i32 %z2_i, ptr @m_ok)
+
+  ; v4 #263: a broad anisotropic lobe, normal incidence, u = (1/4, 0).
+  %wide = insertvalue %struct.TrowbridgeReitz { float 2.0, float poison }, float 0.5, 1
+  %wide_wo = insertvalue %struct.Vec3f zeroinitializer, float 1.0, 2
+  %wide_wm = call %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz %wide, %struct.Vec3f %wide_wo, %struct.Vec2f { float 0.25, float 0.0 })
+  %wide_x = extractvalue %struct.Vec3f %wide_wm, 0
+  %wide_z = extractvalue %struct.Vec3f %wide_wm, 2
+  %wide_d = call float @pbrt_tr_d(%struct.TrowbridgeReitz %wide, %struct.Vec3f %wide_wm)
+  %wide_pdf = call float @pbrt_tr_d_wm(%struct.TrowbridgeReitz %wide, %struct.Vec3f %wide_wo, %struct.Vec3f %wide_wm)
+  %wide_x_ok = call i32 @near_f32(float %wide_x, float f0x3F418490, float f0x358637BD)
+  call void @lml_test_assert_true(i32 %wide_x_ok, ptr @m_ok)
+  %wide_z_ok = call i32 @near_f32(float %wide_z, float f0x3F279762, float f0x358637BD)
+  call void @lml_test_assert_true(i32 %wide_z_ok, ptr @m_ok)
+  %wide_d_ok = call i32 @near_f32(float %wide_d, float f0x3F798E12, float f0x358637BD)
+  call void @lml_test_assert_true(i32 %wide_d_ok, ptr @m_ok)
+  %wide_pdf_ok = call i32 @near_f32(float %wide_pdf, float f0x3F235F40, float f0x358637BD)
+  call void @lml_test_assert_true(i32 %wide_pdf_ok, ptr @m_ok)
 
   ; Trowbridge-Reitz VNDF sample_wm: unit length and positive z
   %tr0 = insertvalue %struct.TrowbridgeReitz undef, float 0.25, 0

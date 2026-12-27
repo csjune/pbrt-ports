@@ -280,3 +280,18 @@ SHA-256 of the files used for this snapshot. The asset manifest includes local f
 | transparent-machines/frame675.pbrt | `3008a4a606c37058936c5c44b8e2757ce9488c1bf371ded4018d3fde733e9525` |
 | villa/villa-daylight.pbrt | `7945ab3af309cabf69e1dce4250453dcf2b7755c10a7712bab9c4d227ee58f5e` |
 | zero-day/frame25.pbrt | `c56fc342bd9fa911ed1eac3c4d1d453587e773805d18ecb43137c056edef324f` |
+
+## Follow-up: LL roughness (#263)
+
+The original tables above remain the #199 baseline. LL now preserves anisotropic
+slope scales above one with and without remapping. The rough-lobe floor and
+smooth case remain distinct. Before the fix the prepared-BSDF regression failed.
+The corrected preparation and a v4 sample, D and visible-normal PDF for axes
+(2, 0.5) pass in FP32 and FP64, both default and optimized. All 49 controls at
+both budgets and precisions passed; Mix and BDPT repeats matched within LL.
+
+With the original non-PGO `villa` input (1800×870, 32 spp), mean RGB delta
+fell from +0.55083% to +0.01737%, MAE from 0.063889 to 0.051783 and FLIP
+from 0.157157 to 0.117881. In (64,320,128,128), seeds 0–2 gave MAEs of
+0.004464, 0.004143 and 0.004655. The remaining error is not explained by
+this clamp alone; see #266.

@@ -150,6 +150,7 @@ declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, 
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
 declare void @pbrt_bsdf_prepared_set_wo(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: readwrite)
+declare float @pbrt_tr_roughness_to_alpha(float)
 declare i32 @pbrt_bsdf_prepare(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, i32, ptr)
 declare <4 x float> @pbrt_bsdf_prepared_f_and_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, ptr)
 declare float @pbrt_bsdf_prepared_pdf(ptr, %struct.Vec3f, %struct.Vec3f, <4 x float>)
@@ -4186,7 +4187,6 @@ setup_kinds:
   call void @pbrt_material_bake(ptr %m1p, ptr null, i32 0)
   call void @pbrt_material_bake(ptr %m2p, ptr null, i32 0)
   call void @pbrt_material_bake(ptr %m4p, ptr null, i32 0)
-  call void @pbrt_material_bake(ptr %m5p, ptr null, i32 0)
   call void @pbrt_material_bake(ptr %m6p, ptr null, i32 0)
   call void @pbrt_material_bake(ptr %m7p, ptr null, i32 0)
   ; HairBxDF::SigmaAFromReflectance: beta_n=1/8 is dyadic, as are
@@ -4241,6 +4241,52 @@ setup_kinds:
   call void @chk_f32_eq(float %res_xz, float f0x360637BD)
   call void @chk_f32_eq(float %tiny_xy, float f0x3F4CCCCD)
   call void @chk_f32_eq(float %tiny_yx, float f0xBF4CCCCD)
+
+  ; #263: v4 floors rough axes but does not saturate alpha at one.
+  ; Use the existing coated diffuse material, then restore its defaults.
+  %alpha_u = getelementptr %struct.PbrtMaterial, ptr %m5p, i64 0, i32 7
+  %alpha_v = getelementptr %struct.PbrtMaterial, ptr %m5p, i64 0, i32 8
+  %alpha_remap = getelementptr %struct.PbrtMaterial, ptr %m5p, i64 0, i32 12
+  %alpha_tr = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 6
+  %root2 = call float @pbrt_tr_roughness_to_alpha(float 2.0)
+  store float 2.0, ptr %alpha_u, align 4
+  store float 0.25, ptr %alpha_v, align 4
+  store i32 1, ptr %alpha_remap, align 4
+  %alpha_ok0 = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 5, ptr null, %struct.Vec3f %p, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i32 0, ptr %prep)
+  %alpha_valid0 = icmp eq i32 %alpha_ok0, 1
+  call void @c_check(i1 %alpha_valid0)
+  %alpha_value0 = load %struct.TrowbridgeReitz, ptr %alpha_tr, align 4
+  %alpha_x0 = extractvalue %struct.TrowbridgeReitz %alpha_value0, 0
+  %alpha_y0 = extractvalue %struct.TrowbridgeReitz %alpha_value0, 1
+  call void @chk_f32_eq(float %alpha_x0, float %root2)
+  call void @chk_f32_eq(float %alpha_y0, float 0.5)
+  store float 0.5, ptr %alpha_u, align 4
+  store float 2.0, ptr %alpha_v, align 4
+  store i32 0, ptr %alpha_remap, align 4
+  %alpha_ok1 = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 5, ptr null, %struct.Vec3f %p, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i32 0, ptr %prep)
+  %alpha_valid1 = icmp eq i32 %alpha_ok1, 1
+  call void @c_check(i1 %alpha_valid1)
+  %alpha_value1 = load %struct.TrowbridgeReitz, ptr %alpha_tr, align 4
+  %alpha_x1 = extractvalue %struct.TrowbridgeReitz %alpha_value1, 0
+  %alpha_y1 = extractvalue %struct.TrowbridgeReitz %alpha_value1, 1
+  call void @chk_f32_eq(float %alpha_x1, float 0.5)
+  call void @chk_f32_eq(float %alpha_y1, float 2.0)
+  store float 0.0, ptr %alpha_u, align 4
+  store float 0.0, ptr %alpha_v, align 4
+  store i32 0, ptr %alpha_remap, align 4
+  %alpha_ok2 = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 5, ptr null, %struct.Vec3f %p, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i32 0, ptr %prep)
+  %alpha_valid2 = icmp eq i32 %alpha_ok2, 1
+  call void @c_check(i1 %alpha_valid2)
+  %alpha_value2 = load %struct.TrowbridgeReitz, ptr %alpha_tr, align 4
+  %alpha_x2 = extractvalue %struct.TrowbridgeReitz %alpha_value2, 0
+  %alpha_y2 = extractvalue %struct.TrowbridgeReitz %alpha_value2, 1
+  call void @chk_f32_eq(float %alpha_x2, float 0.0)
+  call void @chk_f32_eq(float %alpha_y2, float 0.0)
+  store float 0.25, ptr %alpha_u, align 4
+  store float 0.125, ptr %alpha_v, align 4
+  store i32 1, ptr %alpha_remap, align 4
+
+  call void @pbrt_material_bake(ptr %m5p, ptr null, i32 0)
 
   ; Test fallback for ThinDielectric (slot 8) returns 0
   %fb_r = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 8, ptr null, %struct.Vec3f %p, i32 0, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %wo, <4 x float> %lams, i32 0, ptr %prep)

@@ -1236,16 +1236,17 @@ entry:
   %rav = call float @pbrt_tr_roughness_to_alpha(float %rv_in)
   %au0 = select i1 %do_r, float %rau, float %ru_in
   %av0 = select i1 %do_r, float %rav, float %rv_in
-  %au1 = call float @clamp_nan_b(float %au0, float 0.0, float 1.0)
-  %av1 = call float @clamp_nan_b(float %av0, float 0.0, float 1.0)
+  ; Alpha is a slope scale, not a fraction. Preserve values above one.
+  %au1 = call float @llvm.maxnum.f32(float %au0, float 0.0)
+  %av1 = call float @llvm.maxnum.f32(float %av0, float 0.0)
   %gt = fcmp ogt float %au1, %av1
   %am = select i1 %gt, float %au1, float %av1
   %rough = fcmp oge float %am, f0x3A83126F ; >= 1e-3
-  %au_c = call float @clamp_nan_b(float %au1, float f0x38D1B717, float 1.0) ; >= 1e-4 when rough
-  %av_c = call float @clamp_nan_b(float %av1, float f0x38D1B717, float 1.0)
+  %au_c = call float @llvm.maxnum.f32(float %au1, float f0x38D1B717) ; >= 1e-4 when rough
+  %av_c = call float @llvm.maxnum.f32(float %av1, float f0x38D1B717)
   %au = select i1 %rough, float %au_c, float %au1
   %av = select i1 %rough, float %av_c, float %av1
-  %t0 = insertvalue %struct.TrowbridgeReitz undef, float %au, 0
+  %t0 = insertvalue %struct.TrowbridgeReitz poison, float %au, 0
   %t1 = insertvalue %struct.TrowbridgeReitz %t0, float %av, 1
   ret %struct.TrowbridgeReitz %t1
 }

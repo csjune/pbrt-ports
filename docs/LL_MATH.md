@@ -97,3 +97,22 @@ FP32 (also `--opt O3 --cpu x86-64-v3`) and 236/236 FP64. Both links have
 empty `NeededLibraries`; seven package graphs verified on five targets.
 No PGO training or official performance measurements. Remaining expression
 classification is tracked in [#252](https://github.com/csjune/pbrt-ports/issues/252).
+
+## Follow-up: intersection rounding (#252)
+
+`IntersectTriangle` (`shapes.cpp`) multiplies by gamma first in the error
+bound and sums three separately rounded products for scaled distance. Match
+that order in scalar and packed candidates (closest and any hit). Keep the
+compensated `DifferenceOfProducts` edge FMA. `Triangle` in `shapes.h` also
+uses separate products for position, UV and normal interpolation, including
+alpha evaluation. `core/uv_order` failed before and passed after at O3 on
+x86-64-v3 for 256 weights. Box surface area, propagated instance error,
+ray lengths, analytic shape hits and sphere sampling follow the same
+non-contraction policy. Use `(1-t)*a+t*b` for patch interpolation.
+
+Compressed MBVH8 slabs are not a v4 expression. Keep the 21 optional decode
+sites, but require the three fused checks in `quantize_axis` alongside the
+separate and wider checks. The independent patch emitter Jacobian is also
+outside the direct translation. `check_packages.py` guards these boundaries.
+FP32 / FP64 tests: 218 / 237 passed; same 98 controls per precision as above,
+FP32 mean MAE against v4 1.59531506e-6, FP64 unchanged (identical channels).

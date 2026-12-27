@@ -3245,6 +3245,51 @@ declare { %struct.Vec3f, float } @pbrt_tri_spherical(ptr captures(none), i32, %s
 
 declare float @pbrt_tri_point_uv(ptr captures(none), i32, %struct.Vec3f, ptr captures(none), ptr captures(none), ptr captures(none), ptr captures(none)) nounwind memory(read, argmem: readwrite)
 
+; Triangle::InteractionFromIntersection and Sample use the same three
+; rounded products. A cutout can distinguish even adjacent UV values.
+@n_uv_order = private unnamed_addr constant [14 x i8] c"core/uv_order\00"
+@uv_order_data = private constant [6 x float] [float -2.0, float 0.0, float 1.125, float 0.0, float 0.75, float 1.0]
+@uv_order_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr @uv_order_data, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
+
+define internal float @uv_reference(float %a, float %b, float %c) noinline nounwind memory(none) {
+entry:
+  %p = fmul float %a, -2.0
+  %q = fmul float %b, 1.125
+  %r = fmul float %c, 0.75
+  %pq = fadd float %p, %q
+  %u = fadd float %pq, %r
+  ret float %u
+}
+
+define internal void @test_uv_order() nounwind {
+entry:
+  %p = alloca %struct.Vec3f, align 8
+  %n = alloca %struct.Vec3f, align 8
+  %uv = alloca %struct.Vec2f, align 8
+  call void @c_begin(ptr @n_uv_order)
+  br label %loop
+loop:
+  %i = phi i32 [ 1, %entry ], [ %next, %loop ]
+  %f = uitofp i32 %i to float
+  %b = fdiv float %f, 257.0
+  %rem = fsub float 1.0, %b
+  %a = fmul float %rem, 0.5
+  %w0 = insertvalue %struct.Vec3f poison, float %a, 0
+  %w1 = insertvalue %struct.Vec3f %w0, float %b, 1
+  %w = insertvalue %struct.Vec3f %w1, float %a, 2
+  %area = call float @pbrt_tri_point_uv(ptr @uv_order_mesh, i32 0, %struct.Vec3f %w, ptr %p, ptr %n, ptr %uv, ptr null)
+  %actual = load float, ptr %uv, align 8
+  %expected = call float @uv_reference(float %a, float %b, float %a)
+  %ok = fcmp oeq float %actual, %expected
+  call void @c_check(i1 %ok)
+  %next = add nuw i32 %i, 1
+  %more = icmp ult i32 %next, 257
+  br i1 %more, label %loop, label %done
+done:
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_triangle_medium_vertex() nounwind {
 entry:
   %pos = alloca %struct.Vec3f, align 4
@@ -5035,6 +5080,7 @@ entry:
   call void @test_filter_table()
   call void @test_raster()
   call void @test_mesh_dimensions()
+  call void @test_uv_order()
   call void @test_triangle_medium_vertex()
   call void @test_light_origin()
   call void @test_patch_incident()

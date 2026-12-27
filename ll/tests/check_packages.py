@@ -16,7 +16,43 @@ TARGETS = ['linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64', 'macos-ar
 SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i32, ptr }'
 
 
+# Optional contraction is allowed only in independently reviewed kernels.
+# Test at IR level too: a backend without hardware FMA can mask the bug.
+OPTIONAL = {
+    'bvh.ll': {'mbvh8_slab_test', 'mbvh8_slab_test_aa_cold'},
+    'shapes.ll': {'pbrt_shape_emitter_measure'},
+}
+
+# Do not turn a v4 FMA into an optional one (or two operations).
+REQUIRED = {
+    'bvh.ll': {'quantize_axis': {'s_top_f', 'q0_fma', 'q1_fma'},
+               'tri8_edge': {'diff', 'err'}},
+}
+
+
+def check_contraction(root):
+    errors = []
+    for name, allowed in OPTIONAL.items():
+        path, = root.glob('lib/*/' + name)
+        required = REQUIRED.get(name, {})
+        missing = {(fn, var) for fn, results in required.items() for var in results}
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            code = line.partition(';')[0]
+            if code.startswith('define '):
+                fn = code.split('@', 1)[1].split('(', 1)[0]
+            if 'call ' not in code:
+                continue
+            if '@llvm.fmuladd.' in code and fn not in allowed:
+                errors.append(f'{name}:{number}: optional contraction in {fn}')
+            if '@llvm.fma.' in code:
+                missing.discard((fn, code.split('=', 1)[0].strip().lstrip('%')))
+        errors.extend(f'{name}: missing required FMA {fn} %{var}' for fn, var in sorted(missing))
+    if errors:
+        raise AssertionError('\n'.join(errors))
+
+
 def check_renderer_fp():
+    check_contraction(ROOT)
     # These IR instructions can feed sign-sensitive hashes, intersection
     # decisions or texture derivatives. Keep intentional fma/fmuladd calls
     # explicit rather than granting contraction over arbitrary operations.

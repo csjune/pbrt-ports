@@ -3285,6 +3285,43 @@ declare float @pbrt_tri_point_uv(ptr captures(none), i32, %struct.Vec3f, ptr cap
 ; rounded products. A cutout can distinguish even adjacent UV values.
 declare void @pbrt_tri_fill_si(ptr, i32, i32, %struct.Vec3f, float, float, float, float, ptr) nounwind memory(read, argmem: readwrite)
 
+%struct.ParamWeight = type { i32, float, float }
+declare %struct.ParamWeight @pbrt_measured_param_weights(ptr captures(none), i32, float, i1) nounwind memory(argmem: read)
+@n_measured_knots = private unnamed_addr constant [20 x i8] c"core/measured_knots\00"
+; A middle knot less than 1e-3 from uniform still defines the actual cell.
+@near_knots = private constant [3 x float] [float 0.0, float 1.00048828125, float 2.0]
+@wide_knots = private constant [2 x float] [float f0xB3800000, float 1.0]
+
+define internal void @check_knot(ptr captures(none) %knots, i32 %size, float %x, i1 %sample, i32 %idx, float %left, float %right) nounwind {
+entry:
+  %pw = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %knots, i32 %size, float %x, i1 %sample)
+  %i = extractvalue %struct.ParamWeight %pw, 0
+  %u = extractvalue %struct.ParamWeight %pw, 1
+  %v = extractvalue %struct.ParamWeight %pw, 2
+  %a = icmp eq i32 %i, %idx
+  %b = fcmp oeq float %u, %left
+  %c = fcmp oeq float %v, %right
+  call void @c_check(i1 %a)
+  call void @c_check(i1 %b)
+  call void @c_check(i1 %c)
+  ret void
+}
+
+define internal void @test_measured_knots() nounwind {
+entry:
+  call void @c_begin(ptr @n_measured_knots)
+  call void @check_knot(ptr @near_knots, i32 1, float 1.0, i1 false, i32 0, float 1.0, float 0.0)
+  call void @check_knot(ptr @near_knots, i32 3, float -1.0, i1 true, i32 0, float 1.0, float 0.0)
+  call void @check_knot(ptr @near_knots, i32 3, float 1.0, i1 false, i32 0, float f0x39FFE000, float f0x3F7FE004)
+  call void @check_knot(ptr @near_knots, i32 3, float 1.00048828125, i1 true, i32 1, float 1.0, float 0.0)
+  call void @check_knot(ptr @near_knots, i32 3, float 1.500244140625, i1 false, i32 1, float 0.5, float 0.5)
+  call void @check_knot(ptr @near_knots, i32 3, float 3.0, i1 true, i32 1, float 0.0, float 1.0)
+  call void @check_knot(ptr @wide_knots, i32 2, float 0.0625, i1 false, i32 0, float f0x3F6FFFFF, float f0x3D800008)
+  call void @check_knot(ptr @wide_knots, i32 2, float 0.0625, i1 true, i32 0, float f0x3F6FFFFF, float f0x3D800008)
+  call void @c_end()
+  ret void
+}
+
 @n_uv_order = private unnamed_addr constant [14 x i8] c"core/uv_order\00"
 @uv_order_data = private constant [6 x float] [float -2.0, float 0.0, float 1.125, float 0.0, float 0.75, float 1.0]
 @uv_order_mesh = private constant %struct.PbrtTriMesh { i32 3, i32 1, ptr @tri_p, ptr null, ptr @uv_order_data, ptr @tri_i, i32 0, i32 0, i32 0, i32 0, i32 0 }
@@ -5143,6 +5180,7 @@ entry:
   call void @test_raster()
   call void @test_mesh_dimensions()
   call void @test_spline_order()
+  call void @test_measured_knots()
   call void @test_uv_order()
   call void @test_triangle_medium_vertex()
   call void @test_light_origin()

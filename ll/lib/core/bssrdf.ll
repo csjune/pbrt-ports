@@ -40,7 +40,7 @@
   ptr,               ; 17:data
   ptr,               ; 18:marginal_cdf
   ptr,               ; 19:conditional_cdf
-  i32, float, float  ; 20:p2_uniform, 21:p2_v0, 22:p2_inv_dv (O(1) wavelength lookup)
+  i32, float, float  ; 20..22: reserved (legacy grid cache)
 }
 %struct.PLSample = type { %struct.Vec2f, float }
 %struct.ParamWeight = type { i32, float, float }
@@ -53,8 +53,8 @@
   %struct.PL2D,      ; 9:vndf (Dim=2, CDF, contiguous [phi][theta][y][x])
   %struct.PL2D,      ; 10:luminance (Dim=2, CDF, contiguous [phi][theta][y][x])
   %struct.PL2D,      ; 11:spectra (Dim=3, transposed [phi][y][x][wl][theta])
-  i32, float, float, ; 12:phi_unif, 13:phi_v0, 14:phi_inv_dv
-  i32, float, float  ; 15:th_unif, 16:th_v0, 17:th_inv_dv
+  i32, float, float, ; 12..14: reserved (legacy grid cache)
+  i32, float, float  ; 15..17: reserved (legacy grid cache)
 }
 %struct.TensorFieldInfo = type {
   i32, i32, i32,     ; 0:found, 1:ndim, 2:dtype
@@ -2978,59 +2978,11 @@ done:
   ret void
 }
 
-; Check whether a 1D parameter grid arr[0..n-1] is uniform within 1e-3 (returns 1 + sets v0, inv_dv)
-define internal i32 @pl2d_check_uniform(ptr %arr, i32 %n, ptr %out_v0, ptr %out_inv_dv) nounwind {
-entry:
-  store float 0.0, ptr %out_v0, align 4
-  store float 0.0, ptr %out_inv_dv, align 4
-  %null_a = icmp eq ptr %arr, null
-  %lt2 = icmp slt i32 %n, 2
-  %bad = or i1 %null_a, %lt2
-  br i1 %bad, label %ret0, label %calc
-ret0:
-  ret i32 0
-calc:
-  %v0 = load float, ptr %arr, align 4
-  %nm1 = sub i32 %n, 1
-  %nm1_64 = sext i32 %nm1 to i64
-  %vl_p = getelementptr float, ptr %arr, i64 %nm1_64
-  %vl = load float, ptr %vl_p, align 4
-  %span = fsub float %vl, %v0
-  %nm1_f = sitofp i32 %nm1 to float
-  %dv = fdiv float %span, %nm1_f
-  %dv_ok0 = fcmp ogt float %dv, 0.0
-  %dv_ok1 = fcmp olt float %dv, f0x7F800000
-  %dv_ok = and i1 %dv_ok0, %dv_ok1
-  br i1 %dv_ok, label %chk_loop, label %ret0
-chk_loop:
-  %i = phi i32 [ 0, %calc ], [ %i1, %chk_step ]
-  %done = icmp sge i32 %i, %n
-  br i1 %done, label %ok_unif, label %chk_step
-chk_step:
-  %i64 = sext i32 %i to i64
-  %vp = getelementptr float, ptr %arr, i64 %i64
-  %v = load float, ptr %vp, align 4
-  %if = sitofp i32 %i to float
-  %exp = call float @llvm.fmuladd.f32(float %if, float %dv, float %v0)
-  %diff = fsub float %v, %exp
-  %adiff = call float @llvm.fabs.f32(float %diff)
-  %close = fcmp olt float %adiff, f0x3A83126F ; 1e-3
-  %i1 = add i32 %i, 1
-  br i1 %close, label %chk_loop, label %ret0
-ok_unif:
-  %inv_dv = fdiv float 1.0, %dv
-  store float %v0, ptr %out_v0, align 4
-  store float %inv_dv, ptr %out_inv_dv, align 4
-  ret i32 1
-}
-
 ; Build unnormalized PiecewiseLinear2D:
 ; - Dim=0 (p0=p1=p2=1): raw [y][x]
 ; - Dim=3 (spectra): transposed from [phi][th][wl][y][x] -> [phi][y][x][wl][th] (theta_i innermost!)
 define internal i32 @pl2d_init_raw(ptr %pl, ptr %src_bytes, i32 %xSize, i32 %ySize, i32 %p0_sz, i32 %p1_sz, i32 %p2_sz, ptr %p0_v, ptr %p1_v, ptr %p2_v) nounwind {
 entry:
-  %v0_a = alloca float, align 4
-  %idv_a = alloca float, align 4
   %xm1 = sub i32 %xSize, 1
   %ym1 = sub i32 %ySize, 1
   %inv_px = sitofp i32 %xm1 to float
@@ -3117,9 +3069,6 @@ t_phi_next:
   %ip1 = add i64 %ip, 1
   br label %t_phi
 fill_hdr:
-  %p2_u = call i32 @pl2d_check_uniform(ptr %p2_v, i32 %p2_sz, ptr %v0_a, ptr %idv_a)
-  %p2_v0 = load float, ptr %v0_a, align 4
-  %p2_idv = load float, ptr %idv_a, align 4
   %f0 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 0
   %f1 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 1
   %f2 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 2
@@ -3163,9 +3112,9 @@ fill_hdr:
   store ptr %dst, ptr %f17, align 8
   store ptr null, ptr %f18, align 8
   store ptr null, ptr %f19, align 8
-  store i32 %p2_u, ptr %f20, align 4
-  store float %p2_v0, ptr %f21, align 4
-  store float %p2_idv, ptr %f22, align 4
+  store i32 0, ptr %f20, align 4
+  store float 0.0, ptr %f21, align 4
+  store float 0.0, ptr %f22, align 4
   ret i32 1
 }
 
@@ -3419,10 +3368,6 @@ all_done:
 define internal ptr @rgl_parse_tensor(ptr %buf, i64 %len) nounwind {
 entry:
   %fields = alloca [10 x %struct.TensorFieldInfo], align 8
-  %pu_v0 = alloca float, align 4
-  %pu_idv = alloca float, align 4
-  %tu_v0 = alloca float, align 4
-  %tu_idv = alloca float, align 4
   %fsz_p = getelementptr [10 x %struct.TensorFieldInfo], ptr null, i64 1
   %fsz = ptrtoint ptr %fsz_p to i64
   call void @llvm.memset.p0.i64(ptr %fields, i8 0, i64 %fsz, i1 false)
@@ -3893,25 +3838,18 @@ build_tables:
   call void @llvm.memcpy.p0.p0.i64(ptr %th_arr, ptr %src_th, i64 %th_bytes, i1 false)
   call void @llvm.memcpy.p0.p0.i64(ptr %wl_arr, ptr %src_wl, i64 %wl_bytes, i1 false)
 
-  ; Detect uniform phi_i / theta_i grids once at load time for O(1) param lookup
-  %phi_u = call i32 @pl2d_check_uniform(ptr %phi_arr, i32 %n_phi32, ptr %pu_v0, ptr %pu_idv)
-  %th_u = call i32 @pl2d_check_uniform(ptr %th_arr, i32 %n_th32, ptr %tu_v0, ptr %tu_idv)
-  %pv0_val = load float, ptr %pu_v0, align 4
-  %pidv_val = load float, ptr %pu_idv, align 4
-  %tv0_val = load float, ptr %tu_v0, align 4
-  %tidv_val = load float, ptr %tu_idv, align 4
   %r12 = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 12
   %r13 = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 13
   %r14 = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 14
   %r15 = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 15
   %r16 = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 16
   %r17 = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 17
-  store i32 %phi_u, ptr %r12, align 4
-  store float %pv0_val, ptr %r13, align 4
-  store float %pidv_val, ptr %r14, align 4
-  store i32 %th_u, ptr %r15, align 4
-  store float %tv0_val, ptr %r16, align 4
-  store float %tidv_val, ptr %r17, align 4
+  store i32 0, ptr %r12, align 4
+  store float 0.0, ptr %r13, align 4
+  store float 0.0, ptr %r14, align 4
+  store i32 0, ptr %r15, align 4
+  store float 0.0, ptr %r16, align 4
+  store float 0.0, ptr %r17, align 4
 
   %src_ndf = getelementptr i8, ptr %buf, i64 %ndf_off
   %src_sig = getelementptr i8, ptr %buf, i64 %sig_off
@@ -3964,41 +3902,20 @@ ret_null:
 
 ; ============================================================================
 ; PiecewiseLinear2D Runtime Evaluation, Sampling, and Inversion
-; (Dim=2 contiguous [phi][theta][y][x]; Dim=3 transposed [phi][y][x][wl][theta] + O(1) uniform grid + branchless cmov BS)
+; (Dim=2 contiguous [phi][theta][y][x]; Dim=3 transposed [phi][y][x][wl][theta])
 ; ============================================================================
 
-define internal %struct.ParamWeight @pl2d_param_lookup_fast(ptr captures(none) %vals, i32 %sz, i32 %is_unif, float %v0, float %inv_dv, float %param) nounwind memory(read) alwaysinline {
+; PiecewiseLinear2D: even a nearly uniform table can move the active cell.
+; In FP64, Sample and Evaluate/Invert use different knot-width precision.
+define dso_local %struct.ParamWeight @pbrt_measured_param_weights(ptr captures(none) %vals, i32 %sz, float %param, i1 %sampling) nounwind memory(argmem: read) alwaysinline {
 entry:
   %is1 = icmp sle i32 %sz, 1
-  br i1 %is1, label %ret_one, label %chk_unif
+  br i1 %is1, label %ret_one, label %search
 ret_one:
-  %r0 = insertvalue %struct.ParamWeight undef, i32 0, 0
+  %r0 = insertvalue %struct.ParamWeight poison, i32 0, 0
   %r1 = insertvalue %struct.ParamWeight %r0, float 1.0, 1
   %r2 = insertvalue %struct.ParamWeight %r1, float 0.0, 2
   ret %struct.ParamWeight %r2
-chk_unif:
-  %u_ok = icmp ne i32 %is_unif, 0
-  br i1 %u_ok, label %fast_unif, label %search
-fast_unif:
-  %nm1 = sub i32 %sz, 1
-  %nm2 = sub i32 %sz, 2
-  %nm1_f = sitofp i32 %nm1 to float
-  %diff_u = fsub float %param, %v0
-  %t_raw_u = fmul float %diff_u, %inv_dv
-  %t_cl_u = call float @bss_clamp_nan(float %t_raw_u, float 0.0, float %nm1_f)
-  %idx0_u = fptosi float %t_cl_u to i32
-  %lt0_u = icmp slt i32 %idx0_u, 0
-  %idx1_u = select i1 %lt0_u, i32 0, i32 %idx0_u
-  %gt_u = icmp sgt i32 %idx1_u, %nm2
-  %idx_u = select i1 %gt_u, i32 %nm2, i32 %idx1_u
-  %idx_uf = sitofp i32 %idx_u to float
-  %w1_raw_u = fsub float %t_raw_u, %idx_uf
-  %w1_u = call float @bss_clamp_nan(float %w1_raw_u, float 0.0, float 1.0)
-  %w0_u = fsub float 1.0, %w1_u
-  %u0 = insertvalue %struct.ParamWeight undef, i32 %idx_u, 0
-  %u1 = insertvalue %struct.ParamWeight %u0, float %w0_u, 1
-  %u2 = insertvalue %struct.ParamWeight %u1, float %w1_u, 2
-  ret %struct.ParamWeight %u2
 search:
   %idx = call i32 @pbrt_find_interval_f32(ptr %vals, i32 %sz, float %param)
   %idx64 = sext i32 %idx to i64
@@ -4014,7 +3931,7 @@ search:
   %t_sel = select i1 %dp_ok, float %t_raw, float 0.0
   %w1 = call float @bss_clamp_nan(float %t_sel, float 0.0, float 1.0)
   %w0 = fsub float 1.0, %w1
-  %s0 = insertvalue %struct.ParamWeight undef, i32 %idx, 0
+  %s0 = insertvalue %struct.ParamWeight poison, i32 %idx, 0
   %s1 = insertvalue %struct.ParamWeight %s0, float %w0, 1
   %s2 = insertvalue %struct.ParamWeight %s1, float %w1, 2
   ret %struct.ParamWeight %s2
@@ -4256,7 +4173,7 @@ blend:
 }
 
 ; PiecewiseLinear2D<3>::Evaluate across 4 wavelengths on transposed [phi][y][x][wl][theta]
-; Uses O(1) uniform wavelength index lookup (PL2D.20..22) and shared (pw0, pw1)
+; Use the stored wavelength knots and shared angular weights (pw0, pw1).
 define internal <4 x float> @pl2d_eval3_spec4_pw(ptr %pl, %struct.Vec2f %pos, %struct.ParamWeight %pw0, %struct.ParamWeight %pw1, <4 x float> %lams) nounwind memory(read) {
 entry:
   %p0 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 0
@@ -4269,9 +4186,6 @@ entry:
   %p10 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 10
   %p16 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 16
   %p17 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 17
-  %p20 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 20
-  %p21 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 21
-  %p22 = getelementptr %struct.PL2D, ptr %pl, i64 0, i32 22
 
   %xs = load i32, ptr %p0, align 4
   %ys = load i32, ptr %p1, align 4
@@ -4283,9 +4197,6 @@ entry:
   %n2 = load i32, ptr %p10, align 4
   %pv2 = load ptr, ptr %p16, align 8
   %data = load ptr, ptr %p17, align 8
-  %p2_u = load i32, ptr %p20, align 4
-  %p2_v0 = load float, ptr %p21, align 4
-  %p2_idv = load float, ptr %p22, align 4
 
   %idx0 = extractvalue %struct.ParamWeight %pw0, 0
   %w00 = extractvalue %struct.ParamWeight %pw0, 1
@@ -4357,7 +4268,7 @@ wl_loop:
   %k = phi i32 [ 0, %entry ], [ %k1, %wl_blend ]
   %acc = phi <4 x float> [ zeroinitializer, %entry ], [ %acc1, %wl_blend ]
   %lam = extractelement <4 x float> %lams, i32 %k
-  %pw2 = call %struct.ParamWeight @pl2d_param_lookup_fast(ptr %pv2, i32 %n2, i32 %p2_u, float %p2_v0, float %p2_idv, float %lam)
+  %pw2 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %pv2, i32 %n2, float %lam, i1 false)
   %idx2 = extractvalue %struct.ParamWeight %pw2, 0
   %w20 = extractvalue %struct.ParamWeight %pw2, 1
   %w21 = extractvalue %struct.ParamWeight %pw2, 2
@@ -4959,28 +4870,16 @@ eval:
   %nth_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 2
   %phi_arr_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 4
   %th_arr_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 5
-  %pu_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 12
-  %pv0_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 13
-  %pidv_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 14
-  %tu_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 15
-  %tv0_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 16
-  %tidv_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 17
 
   %iso = load i32, ptr %iso_p, align 4
   %n_phi = load i32, ptr %nphi_p, align 4
   %n_th = load i32, ptr %nth_p, align 4
   %phi_arr = load ptr, ptr %phi_arr_p, align 8
   %th_arr = load ptr, ptr %th_arr_p, align 8
-  %phi_u = load i32, ptr %pu_p, align 4
-  %phi_v0 = load float, ptr %pv0_p, align 4
-  %phi_idv = load float, ptr %pidv_p, align 4
-  %th_u = load i32, ptr %tu_p, align 4
-  %th_v0 = load float, ptr %tv0_p, align 4
-  %th_idv = load float, ptr %tidv_p, align 4
 
   ; Compute (pw0, pw1) ONCE and share across pl_vn, pl_sp, pl_lm!
-  %pw0 = call %struct.ParamWeight @pl2d_param_lookup_fast(ptr %phi_arr, i32 %n_phi, i32 %phi_u, float %phi_v0, float %phi_idv, float %phi_o)
-  %pw1 = call %struct.ParamWeight @pl2d_param_lookup_fast(ptr %th_arr, i32 %n_th, i32 %th_u, float %th_v0, float %th_idv, float %theta_o)
+  %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 false)
+  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 false)
 
   %is_iso = icmp ne i32 %iso, 0
   %phi_diff = fsub float %phi_m, %phi_o
@@ -5117,19 +5016,13 @@ eval:
   %nphi_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 1
   %nth_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 2
   %th_arr_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 5
-  %tu_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 15
-  %tv0_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 16
-  %tidv_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 17
 
   %iso = load i32, ptr %iso_p, align 4
   %n_phi = load i32, ptr %nphi_p, align 4
   %n_th = load i32, ptr %nth_p, align 4
   %th_arr = load ptr, ptr %th_arr_p, align 8
-  %th_u = load i32, ptr %tu_p, align 4
-  %th_v0 = load float, ptr %tv0_p, align 4
-  %th_idv = load float, ptr %tidv_p, align 4
 
-  %pw1 = call %struct.ParamWeight @pl2d_param_lookup_fast(ptr %th_arr, i32 %n_th, i32 %th_u, float %th_v0, float %th_idv, float %theta_o)
+  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 false)
 
   %is_iso = icmp ne i32 %iso, 0
   %nphi_le1 = icmp sle i32 %n_phi, 1
@@ -5158,14 +5051,8 @@ eval_aniso:
   %phi_o = call float @lml_atan2f(float %woy, float %wox)
   %phi_m = call float @lml_atan2f(float %wmy, float %wmx)
   %phi_arr_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 4
-  %pu_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 12
-  %pv0_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 13
-  %pidv_p = getelementptr inbounds %struct.RglBsdfData, ptr %rgl, i64 0, i32 14
   %phi_arr = load ptr, ptr %phi_arr_p, align 8
-  %phi_u = load i32, ptr %pu_p, align 4
-  %phi_v0 = load float, ptr %pv0_p, align 4
-  %phi_idv = load float, ptr %pidv_p, align 4
-  %pw0_a = call %struct.ParamWeight @pl2d_param_lookup_fast(ptr %phi_arr, i32 %n_phi, i32 %phi_u, float %phi_v0, float %phi_idv, float %phi_o)
+  %pw0_a = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 false)
   %phi_diff = fsub float %phi_m, %phi_o
   %phi_m_a = select i1 %is_iso, float %phi_diff, float %phi_m
   br label %eval_join
@@ -5244,26 +5131,14 @@ flip_chk:
   %nth_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 2
   %phi_arr_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 4
   %th_arr_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 5
-  %pu_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 12
-  %pv0_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 13
-  %pidv_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 14
-  %tu_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 15
-  %tv0_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 16
-  %tidv_p = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 17
 
   %n_phi = load i32, ptr %nphi_p, align 4
   %n_th = load i32, ptr %nth_p, align 4
   %phi_arr = load ptr, ptr %phi_arr_p, align 8
   %th_arr = load ptr, ptr %th_arr_p, align 8
-  %phi_u = load i32, ptr %pu_p, align 4
-  %phi_v0 = load float, ptr %pv0_p, align 4
-  %phi_idv = load float, ptr %pidv_p, align 4
-  %th_u = load i32, ptr %tu_p, align 4
-  %th_v0 = load float, ptr %tv0_p, align 4
-  %th_idv = load float, ptr %tidv_p, align 4
 
-  %pw0 = call %struct.ParamWeight @pl2d_param_lookup_fast(ptr %phi_arr, i32 %n_phi, i32 %phi_u, float %phi_v0, float %phi_idv, float %phi_o)
-  %pw1 = call %struct.ParamWeight @pl2d_param_lookup_fast(ptr %th_arr, i32 %n_th, i32 %th_u, float %th_v0, float %th_idv, float %theta_o)
+  %pw0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 true)
+  %pw1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 true)
 
   %pl_ndf = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 7
   %pl_sig = getelementptr %struct.RglBsdfData, ptr %rgl, i64 0, i32 8
@@ -5345,7 +5220,10 @@ calc_pdf:
   br i1 %tp_ok, label %calc_fr, label %ret0
 
 calc_fr:
-  %fr0 = call <4 x float> @pl2d_eval3_spec4_pw(ptr %pl_sp, %struct.Vec2f %u_warp, %struct.ParamWeight %pw0, %struct.ParamWeight %pw1, <4 x float> %lams)
+  ; The spectrum uses Evaluate weights even when reached via Sample_f.
+  %eval0 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %phi_arr, i32 %n_phi, float %phi_o, i1 false)
+  %eval1 = call %struct.ParamWeight @pbrt_measured_param_weights(ptr %th_arr, i32 %n_th, float %theta_o, i1 false)
+  %fr0 = call <4 x float> @pl2d_eval3_spec4_pw(ptr %pl_sp, %struct.Vec2f %u_warp, %struct.ParamWeight %eval0, %struct.ParamWeight %eval1, <4 x float> %lams)
   %uwo_x = call float @rgl_theta2u(float %theta_o)
   %uwo_y = call float @rgl_phi2u(float %phi_o)
   %uwo0 = insertvalue %struct.Vec2f undef, float %uwo_x, 0

@@ -319,3 +319,46 @@ Same reduced assets as #252: pooled MAE for `pavilion-night` was
 `bunny-cloud` 0.014996 → 0.013756 and 0.018214 → 0.019284. All ten
 individual forced-fusion vs forced-split PFM RGB comparisons were byte
 identical. These are different comparisons, not a claim of v4 bit parity.
+
+## Measured-material parameter grids (#256)
+
+The former LL `pl2d_check_uniform` tolerance of 0.001 could replace the
+actual knots with an ideal grid, moving **both** the cell and its weights.
+For `[0, 1.00048828125, 2]` at 1, CPU v4 selects cell 0 with right weight
+`float(2048/2049)`, not cell 1 with right weight 0. This is independent
+of whether the optional multiply-add in that check happened to fuse.
+
+Use `FindInterval` on the stored phi, theta and wavelength values, then
+interpolate the actual adjacent knots. Match `PiecewiseLinear2D` in
+`v4/src/pbrt/util/sampling.h`: Sample subtracts `Float` endpoints;
+Evaluate and Invert subtract `float` endpoints. All three store the right
+weight in binary32 **before** forming the binary32 complement. In a
+sampled BSDF the spectral lookup still uses Evaluate weights. The old
+cache fields remain reserved for layout stability. Removing the test
+leaves **29 optional sites** per precision, not 30.
+
+`core/measured_knots` failed alone in both old suites. It covers singleton,
+clamped, interior and exact knot cases and a width that distinguishes the
+FP64 sampling and evaluation rules. For nine distinct parameter arrays
+from local RGL assets and two synthetic arrays, compare the extracted LL
+routine to v4 `FindInterval` and the corresponding weight expressions.
+Test each knot and its immediate neighbors plus 8,193 evenly spaced inputs,
+in both lookup modes: **181,788/181,788** matching indices and weight pairs
+per precision. This isolates the parameter lookup, not every subsequent
+BRDF operation or the precision of the entire measured-material pipeline.
+
+Final non-PGO checks passed: FP32 220/220 and FP64 239/239 at both
+default and O3 x86-64-v3 Full LTO, imgtool 9/9, literals 6/6, Zero-CRT,
+traversal keys, both contraction checks, 7 package graphs × 5 targets,
+Mix/BDPT repeats and finite PFM output. The small-control and C# means
+are unchanged from #255 (including the MLT outlier). Relative to #255,
+all six FP32/FP64 bunny and FP32 night paired frames matched byte for
+byte. All four FP64 night frames changed: 4 spp pooled MAE vs CPU v4
+0.0054327 → 0.0055124; signed mean difference −3.801% → −3.690%.
+
+At 16 spp on the same eight seeds as #254, the final FP64 night pooled
+MAE was 0.0040361 and the signed mean difference was +1.486%. Relative
+to `23b2c7be` (before the pin, required-FMA and grid changes), mean
+paired brightness shift was −0.262 percentage points (approximate 95%
+t interval −0.890 to +0.366). Neither the seed-dependent sign nor this
+interval establishes a systematic brightness improvement or regression.

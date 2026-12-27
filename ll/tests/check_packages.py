@@ -22,7 +22,7 @@ SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i3
 OPTIONAL = {
     'bxdf.ll': {'hair_mp4': {'asym'}, 'hair_np4': {'step', 'phip4'}},
     'bssrdf.ll': {'pbrt_burley_s': {'s'}, 'pbrt_burley_eval_sr': {'es'},
-                  'pbrt_burley_sample_sr': {'r_hi', 's13'}, 'pl2d_check_uniform': {'exp'}},
+                  'pbrt_burley_sample_sr': {'r_hi', 's13'}},
     'bvh.ll': {
         'mbvh8_slab_test': {f'b{axis}_{side}' for axis in 'xyz' for side in 'ab'},
         'mbvh8_slab_test_aa_cold': {name for axis in 'xyz' for name in

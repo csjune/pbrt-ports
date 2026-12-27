@@ -1007,6 +1007,10 @@ declare double @pbrt_sum_of_products(double, double, double, double) nounwind me
 
 def patch_test_core_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # Sample uses Float for the knot difference; Evaluate and Invert use float.
+    s = must_replace(s, "double 0.0625, i1 true, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB0000100000000",
+                     "double 0.0625, i1 true, i32 0, double f0x3FEDFFFFE0000000, double f0x3FB00000E0000000",
+                     "test_core.ll sampled parameter weight")
     # Exact CPU v4 results for the nonuniform Catmull-Rom test.
     s = must_replace(s, "%spline_inv = fcmp oeq double %inv, f0x3FB67B6900000000",
                      "%spline_inv = fcmp oeq double %inv, f0x3FB67B693C6A6386", "FP64 spline inv")
@@ -3369,6 +3373,29 @@ def patch_float_bits_ll(text: str) -> str:
 
 def patch_bssrdf_ll(text: str) -> str:
     s = generic_transform(text)
+    # PiecewiseLinear2D stores both weights in float. Sample computes the
+    # width in Float, while Evaluate/Invert subtract two float knots.
+    lo = s.index("define dso_local %struct.ParamWeight @pbrt_measured_param_weights(")
+    hi = s.index("\n}", lo)
+    lookup = must_replace(
+        s[lo:hi], "  %dp = fsub double %p1, %p0",
+        """  %width = fsub double %p1, %p0
+  %width_f = fptrunc double %width to float
+  %eval_width = fpext float %width_f to double
+  %dp = select i1 %sampling, double %width, double %eval_width""",
+        "measured parameter width",
+    )
+    lookup = must_replace(
+        lookup, """  %w1 = call double @bss_clamp_nan(double %t_sel, double 0.0, double 1.0)
+  %w0 = fsub double 1.0, %w1""",
+        """  %weight = call double @bss_clamp_nan(double %t_sel, double 0.0, double 1.0)
+  %right = fptrunc double %weight to float
+  %left = fsub float 1.0, %right
+  %w1 = fpext float %right to double
+  %w0 = fpext float %left to double""",
+        "measured parameter weights",
+    )
+    s = s[:lo] + lookup + s[hi:]
     # SampleCatmullRom2D uses a float constant expression even in double mode.
     s = must_replace(s, "%c3mul = fmul double f0x3FD5555555555555,",
                      "%c3mul = fmul double f0x3FD5555560000000,", "spline 1.f/3.f")

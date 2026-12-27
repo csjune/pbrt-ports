@@ -161,3 +161,164 @@ no direct memory calls. The broad variant removes 19/28 static sites but adds
 variants in both precisions passed the 51-case `--exact --seeds 2` check above:
 392 finite, bit-identical cross-build RGB pairs plus 16 repeat pairs. No PGO,
 benchmark, precision, rendering or memory-aliasing policy change was made.
+
+## Native memory runtime audit
+
+Follow-up to #231, tracked in #232–#246. LLVM/LLD 23.1.8, Linux x64,
+non-PGO unless marked otherwise. These are correctness tests and code
+inspections, **not** timing results. No change to the renderer's numerical
+policy, sampling, LTO defaults or the reference implementation.
+
+### Regression coverage and fixes
+
+- **C mapping sizes (#245).** Before the fix, ordinary, zeroed and aligned
+  allocations and a mapped resize could report success for unrepresentable
+  sizes. The small-block header check alone did not cover the mapping's
+  alignment, header and page rounding. Check each addition before `mmap`
+  or `mremap`. An unsuccessful resize must leave the old bytes usable.
+- **C and cpp arenas (#246).** Both failed tests on fresh and populated
+  arenas. An unchecked end address could appear to fit and change the cursor.
+  Check padding against remaining space, validate alignment after applying
+  the existing minimum, and reject overflowing chunk sizes before mapping.
+  The next valid allocation must still start at the previous cursor plus padding.
+  Both defects reproduced without LTO; neither is evidence of an LLVM bug.
+- **Native ABI (#232–#233).** [Shared cases](../tools/memory_cases.h) use
+  volatile function pointers, 32 lengths (0 through 4097, selected boundaries),
+  all 32 × 32 source/destination offsets for copies, 32 fill offsets, and
+  ten move distances in both directions. Check the return pointer, low-byte
+  fill and surrounding bytes against a separate snapshot. These are byte
+  guards, not inaccessible pages. [cpp allocation tests](../cpp/tests/test_zstd.cpp)
+  call the standard wrappers, including zero-size policy, overflowing products,
+  alignment errors, failure preserving the live allocation and the POSIX output
+  pointer. Native runtime suites passed without LTO, with local ThinLTO, and
+  with Full LTO in both precisions (C 15, cpp 16 per configuration).
+- **Links (#234–#236).** Run [the two CI probes](../tools/README.md#llvm-memory-link-checks-no-pgo)
+  on a Linux host. Inspect `-O2` and `-O3` objects for direct edges among
+  five primitives. Allow `memmove` → `memcpy` and `bcmp` → `memcmp`; four
+  synthetic failures exercise recursion, relocations and a cycle. This is
+  not a proof about arbitrary indirect calls. Extract the five definitions
+  to omit unrelated OS services; compile the builtin-only caller and the
+  extracted module for each LTO mode. No initial undefined memory names;
+  all three must fail to resolve with the runtime absent. Link both directly
+  and via an ordinary archive, check maps and reject imports/dependencies.
+  All 16 combinations (two ports × ELF/COFF × x64/ARM64 × Full/Thin) passed
+  on **each** of LLVM 23.1.7 and 23.1.8. Cross-link probes are not executed.
+- **Zig (#242).** With Zig 0.17.1 the Linux build keeps libc disabled. For
+  each precision, rebuild with `zig build -Drelease -Dstrip=false -Dcpu=native`
+  (add `-Dfloat_as_double=true` for FP64). `llvm-nm` and `llvm-addr2line`
+  locate all three local definitions in Zig's `compiler_rt`, not LML or a
+  host CRT. The new dynamic-length copy, overlap and guard test ran in both
+  native suites (122/122 each); all 14 CLI Zero-CRT checks passed.
+
+### Retention and Windows (#237–#238)
+
+`mem.c` in each port supplies nine retained names. At `-O3` for Linux
+x86-64-v3 and AArch64, dropping only `-fno-builtin` while retaining
+`-ffreestanding` left the same `"no-builtins"` IR and identical bitcode.
+Removing `used` removes the explicit retention list. The four combinations
+of the two switches gave identical object `.text` within each port/target.
+The isolated link matrix also passed without `used`. This does not prove
+that all standard names, other targets or later code generators are safe
+without protection. Keep both safeguards and the native Mach-O exception.
+
+For Windows FP32 cross-links, use the normal build script's object order and
+`/NODEFAULTLIB`, switching only `mem.o` from native to Full LTO. Resolve the
+OS imports with local import libraries, check PE imports (kernel32/ws2_32
+allowlist) and the three names in both maps. Renderer and runtime test links
+succeeded in both modes. **PE file bytes**, after the allocation fixes:
+
+| Port | Target | Native `mem.o` | Bitcode `mem.o` | Change |
+|---|---|---:|---:|---:|
+| C | x64 | 43,865,088 | 43,922,944 | +57,856 |
+| C | ARM64 | 43,445,248 | 43,524,096 | +78,848 |
+| cpp | x64 | 48,369,152 | 48,392,192 | +23,040 |
+| cpp | ARM64 | 46,632,448 | 46,660,608 | +28,160 |
+
+These are Linux-hosted link checks, not Windows execution or a native SDK
+qualification. No speed evidence and larger binaries: retain native `mem.o`.
+
+### Source and final Full LTO (#239–#240)
+
+At `395bc55` count lexical calls to the three primitives and their explicit
+builtins under each `src/`, excluding declarations, comments and strings.
+Literal / contains `sizeof` / other: C **181 / 262 / 105**, cpp **129 / 116 /
+97**. This includes conditional branches and tools; a size expression can
+be dynamic. Instead of guessing from spelling, inspect the optimized bitcode
+inputs of the renderer. Counts below include direct calls and intrinsics and
+can include repeated template instantiations. The inline candidates are only
+nonvolatile fixed-length copy/fill intrinsics, not moves or direct libcalls.
+
+| Port | Fixed | Variable | Candidates ≤64 B | All candidates |
+|---|---:|---:|---:|---:|
+| C FP32 | 2,230 | 243 | 1,106 | 1,563 |
+| C FP64 | 2,595 | 239 | 1,021 | 1,850 |
+| cpp FP32 | 23,013 | 3,834 | 20,664 | 22,785 |
+| cpp FP64 | 27,449 | 3,734 | 23,345 | 27,087 |
+
+Use the same IR substitution as the LL experiment above. Replay C's actual
+link command; for cpp use `pbrt.objects` and reconstruct `libpbrt.a` with
+the entry point and RGB tables outside the archive, followed by startup and
+runtime objects as in `cpp/tools/build.py`. Reuse identical inputs, not
+separately compiled `__TIME__` banners. Original and ordinary reassembled
+controls each matched all four executables byte for byte. Count direct
+calls and tail jumps (including `addr32` prefixes) by matching addresses to
+LLD maps. Each cell is **`.text` bytes / static sites**, not execution counts.
+
+| Port | Ordinary | Inline ≤64 B | Broader variant |
+|---|---:|---:|---:|
+| C FP32 | 1,703,992 / 277 | 1,705,240 / 277 | 1,739,816 / 225 |
+| C FP64 | 1,767,384 / 356 | 1,768,792 / 356 | 1,812,504 / 228 |
+| cpp FP32 | 6,155,326 / 1,809 | 6,163,310 / 1,809 | 6,207,934 / 1,698 |
+| cpp FP64 | 6,000,270 / 1,788 | 6,004,350 / 1,794 | 6,043,566 / 1,642 |
+| LL FP32 (#231) | 1,543,937 / 261 | 1,543,489 / 261 | 1,563,665 / 242 |
+| LL FP64 (#231) | 1,565,986 / 269 | 1,565,106 / 269 | 1,598,146 / 241 |
+
+The broader variant uses all eligible C and LL operations. For cpp stop at
+4096 bytes (22,773 / 27,075 candidates); the unrestricted FP32 link was
+stopped after encountering sizes up to 4 MiB. It is not a result. In C FP32,
+eight `bvh_build_impl` fills disappear but stack growth copies remain. In
+cpp the `FilmBase` constructor and BVH build code contribute multiple sites;
+counts in construction paths do not measure per-ray costs. Small operations
+alone did not reduce the total in any configuration. No forced inlining.
+
+### Standalone SIMD inspection (#241)
+
+Compile each `src/sys/mem.c` with Clang `-O3 -std=c23 -ffreestanding
+-fno-builtin` and LML `core/core.ll` with `-O3`, using Linux triples and
+`-march=x86-64-v3` on x64. `llvm-nm -S` function bytes in **copy / move /
+fill** order, before LTO (not the native-CPU renderer sizes above):
+
+| Target | C and cpp (each) | LL |
+|---|---:|---:|
+| x64 | 612 / 2,462 / 574 | 280 / 750 / 230 |
+| ARM64 | 236 / 976 / 188 | 300 / 444 / 252 |
+
+`llvm-objdump -dr` shows YMM/XMM transfers on x64 and NEON on ARM64.
+C/cpp bulk copies use four 32-byte or four 16-byte vectors respectively,
+with a final in-range vector and smaller tails. Overlapping moves require
+ordered traversal; the disjoint delegation is intentional. LL's portable
+vectors are also lowered to target-specific instructions. Smaller code does
+not establish better throughput. Dynamic cost (#243) and profiled builds
+(#244) are separate from this static comparison.
+
+### Native verification
+
+Linux x64 non-PGO Full LTO, including the new tests: C **216/216** FP32,
+**220/220** FP64; cpp **555/555** FP32, **514/514** FP64 including the 16
+runtime tests. Zero-CRT checks passed for 44 C and 18 cpp outputs across
+the two precisions. The Zig counts above are separate.
+
+Run `python3 tools/check_path_parity.py BEFORE AFTER --exact --seeds 2`
+for each pair. Each suite compares 49 synthetic scenes per seed plus two
+repeat cases per seed, checks dimensions and finite RGB, and compares the
+**decoded FP32 PFM payload** byte for byte, including for FP64 renderers.
+This does not assert identity of all intermediate FP64 values.
+
+| Paired C/cpp suites | Exact finite RGB comparisons | Repeat comparisons |
+|---|---:|---:|
+| Final allocation fixes vs pre-fix build (4) | 392/392 | 16/16 |
+| Two diagnostic inline variants vs their own controls (8) | 784/784 | 32/32 |
+| Prior non-PGO executable vs rebuilt pre-fix control (4) | 392/392 | 16/16 |
+
+The prior-executable row is a build reproducibility control, not additional
+scene coverage. No PGO training or official benchmark was used for this audit.

@@ -92,6 +92,16 @@ else
              -Wl,-e,_start,--gc-sections,--build-id=none
 endif
 
+# perf DWARF diagnostics must not reuse or replace release objects.
+ifeq ($(UNWIND),1)
+  ifneq ($(TARGET)/$(PGO),linux-x64/0)
+    $(error UNWIND=1 requires linux-x64 and PGO=0)
+  endif
+  override BUILD := $(BUILD)/unwind
+  CFLAGS_COMMON := $(filter-out -fno-asynchronous-unwind-tables -fno-unwind-tables,$(CFLAGS_COMMON)) -fasynchronous-unwind-tables
+  LDFLAGS += -Wl,-z,separate-code
+endif
+
 SYS_SRCS := src/sys/math.c src/sys/thread.c src/sys/io_fmt.c src/sys/display.c $(SYS_OS_SRC)
 MEM_SRC  := src/sys/mem.c
 

@@ -31,6 +31,8 @@ All six ports (`cs`, `v4o`, `cpp`, `c`, `ll`, `zig`) build and run across **5 ta
 
 ## Quick Build & Test
 
+For call-chain analysis without training, see [isolated profiling builds and verification](docs/UNWIND.md).
+
 Native Linux Release builds of `v4o/`, `cpp/`, `c/`, and `ll/` use Full LTO + [automatic PGO](tools/README.md#automatic-release-pgo) (LLVM 23 toolchain with `llvm-profdata` and the compiler-rt profile library; BOLT stays off). `cs/` uses .NET Dynamic PGO; `v4/` is the upstream reference.
 
 ### C# (.NET 11)

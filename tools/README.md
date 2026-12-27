@@ -1,5 +1,7 @@
 # CPU profiling and benchmark tools
 
+For isolated Linux call-chain builds, perf regression checks and .NET JIT maps, see [CPU call chains](../docs/UNWIND.md).
+
 For the timing protocol and dry run, see [Guarded seven-way benchmark](#guarded-seven-way-benchmark).
 
 ## LLVM memory link checks (no PGO)

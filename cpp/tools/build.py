@@ -324,6 +324,7 @@ def main() -> int:
     ap.add_argument('--only', action='append', default=[], help='Build only named target(s)')
     ap.add_argument('--lto', choices=('thin', 'full', 'none'), default='full')
     ap.add_argument('--pbrt-output-name', default='pbrt')
+    ap.add_argument('--unwind', action='store_true', help='Linux x64 perf build in OUT/unwind')
     ap.add_argument('--native', action='store_true')
     ap.add_argument('--conservative-fp', action='store_true')
     ap.add_argument('--test', action='store_true')
@@ -354,6 +355,10 @@ def main() -> int:
     if args.target != detect_host_target():
         default_out = default_out / args.target
     out_dir = Path(args.out_dir).resolve() if args.out_dir else default_out
+    if args.unwind:
+        if args.target != 'linux-x64' or args.compile_only:
+            ap.error('--unwind requires a linked Linux x64 build')
+        out_dir /= 'unwind'
     obj_dir = out_dir / 'obj'
     obj_dir.mkdir(parents=True, exist_ok=True)
 
@@ -394,7 +399,9 @@ def main() -> int:
         '-O3', '-target', cfg['triple'], *arch_flags, *defs,
         '-nostdlibinc', '-nostdlib', '-nodefaultlibs',
         '-fno-math-errno', '-fno-trapping-math', '-ffp-contract=off',
-        '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
+        '-fno-stack-protector',
+        *(['-fasynchronous-unwind-tables'] if args.unwind else
+          ['-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
         '-ffunction-sections', '-fdata-sections',
         '-fvisibility=hidden', '-fomit-frame-pointer',
         *INCLUDE_FLAGS,
@@ -521,6 +528,8 @@ def main() -> int:
             if args.lto != 'none':
                 ld.append('-Wl,--lto-O3,--icf=safe')
             ld.extend([f'-Wl,-e,{cfg["entry"]},--gc-sections,--build-id=none'])
+            if args.unwind:
+                ld.append('-Wl,-z,separate-code')
             ld.extend(objs)
             ld.extend(['-o', str(exe)])
             run_cmd(ld)

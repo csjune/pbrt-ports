@@ -7,6 +7,10 @@ pub fn build(b: *std.Build) void {
     const float_as_double = b.option(bool, "float_as_double", "Build with Float = f64 (PBRT_FLOAT_AS_DOUBLE)") orelse false;
     const strip = b.option(bool, "strip", "Strip debug symbols from release binaries") orelse (optimize != .debug);
 
+    const unwind = b.option(bool, "unwind", "Linux x64 perf diagnostics in unwind/bin") orelse false;
+    if (unwind and (target.result.os.tag != .linux or target.result.cpu.arch != .x86_64))
+        @panic("-Dunwind requires Linux x64");
+
     const options = b.addOptions();
     options.addOption(bool, "float_as_double", float_as_double);
 
@@ -22,8 +26,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = need_macos_system,
-        .strip = strip,
-        .unwind_tables = if (is_fast) .none else null,
+        .strip = if (unwind) false else strip,
+        .unwind_tables = if (unwind) .async else if (is_fast) .none else null,
         .stack_protector = if (is_fast) false else null,
         .stack_check = if (is_fast and !is_windows) false else null,
         .omit_frame_pointer = if (is_fast) true else null,
@@ -73,8 +77,8 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = need_macos_system,
-            .strip = strip,
-            .unwind_tables = if (is_fast) .none else null,
+            .strip = if (unwind) false else strip,
+            .unwind_tables = if (unwind) .async else if (is_fast) .none else null,
             .stack_protector = if (is_fast) false else null,
             .stack_check = if (is_fast and !is_windows) false else null,
             .omit_frame_pointer = if (is_fast) true else null,
@@ -87,7 +91,11 @@ pub fn build(b: *std.Build) void {
             .name = app.name,
             .root_module = exe_mod,
         });
-        b.installArtifact(exe);
+        if (unwind) {
+            exe.setLinkerScript(b.path("tools/unwind.ld"));
+            const install = b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "unwind/bin" } } });
+            b.getInstallStep().dependOn(&install.step);
+        } else b.installArtifact(exe);
     }
 
     const unit_tests = b.addTest(.{

@@ -83,3 +83,14 @@ $(BUILD)/pbrt$(EXE_EXT): $(PGO_BASE)
 	cp -f $< $@
 endif
 endif
+
+# Linux x64, O3, Full LTO only. Never replace the normal renderer or its stamp.
+LML_UNWIND ?= $(dir $(shell command -v $(LML)))../tools/unwind.py
+UNWIND_PROJECT := $(if $(filter 1,$(FLOAT_AS_DOUBLE)),$(FP64_PROJ),.)
+.PHONY: unwind
+unwind: $(if $(filter 1,$(FLOAT_AS_DOUBLE)),$(FP64_PROJ)/.stamp,)
+	@test "$(UNAME_S)/$(UNAME_M)/$(TARGET)/$(PGO)" = Linux/x86_64//0 || { echo 'unwind requires native Linux x64 and PGO=0'; exit 1; }
+	@test -f "$(LML_UNWIND)" || { echo 'Set LML_UNWIND to the LML checkout tools/unwind.py'; exit 1; }
+	cd $(UNWIND_PROJECT) && PATH="$(LLVM_BIN):$$PATH" $(LML) lint
+	cd $(UNWIND_PROJECT) && PATH="$(LLVM_BIN):$$PATH" $(LML) build $(CPU_FLAG) --lto full --rebuild -o build/control/pbrt
+	cd $(UNWIND_PROJECT) && PATH="$(LLVM_BIN):$$PATH" python3 "$(abspath $(LML_UNWIND))" build/control/pbrt

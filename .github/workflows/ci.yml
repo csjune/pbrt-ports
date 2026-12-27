@@ -219,7 +219,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
+          ref: b03bf7430b67d57e29c82222604d1b9287dfa5de
           path: _lml
           persist-credentials: false
 
@@ -848,7 +848,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
+          ref: b03bf7430b67d57e29c82222604d1b9287dfa5de
           path: _lml
           persist-credentials: false
 
@@ -1342,7 +1342,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
+          ref: b03bf7430b67d57e29c82222604d1b9287dfa5de
           path: _lml
           persist-credentials: false
 
@@ -1568,7 +1568,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lml-pkg/lml
-          ref: a02b259bbcbe09dc24138a5ca4ff5e8efa9e6a5a
+          ref: b03bf7430b67d57e29c82222604d1b9287dfa5de
           path: _lml
           persist-credentials: false
       - name: Bootstrap lml CLI

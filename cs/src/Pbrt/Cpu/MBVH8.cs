@@ -1304,13 +1304,9 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         int nThreads = (allowParallel && ParallelJob.threadPool != null) ? RunningThreads() : 1;
         bool isAllOpaqueTri = alphaTriBatches.Length == 0 && quadBatches.Length == 0 &&
                               curveParentSegs.Length == 0 && instances.Length == 0 && genericPrimitives.Length == 0;
-        bool isAllPureTri = quadBatches.Length == 0 && curveParentSegs.Length == 0 &&
-                            instances.Length == 0 && genericPrimitives.Length == 0;
-
-        int leafStopThreshold = splitMethod == BVHAggregate.SplitMethod.SAH
-            ? (isAllPureTri ? 4 : 1)
-            : Math.Max(1, maxPrimsInNode);
-        int sahLeafMax = isAllPureTri ? Math.Max(maxPrimsInNode, 8) : Math.Max(1, maxPrimsInNode);
+        // SAH determines the order of equal-distance hits before Tri8 packing.
+        int sahLeafMax = Math.Max(1, maxPrimsInNode);
+        int leafStopThreshold = splitMethod == BVHAggregate.SplitMethod.SAH ? 1 : sahLeafMax;
 
         BVHBuildPrim* bprims = null;
         PrimRef* ordered = null;
@@ -2480,7 +2476,7 @@ internal sealed unsafe class MBVH8Tree : IDisposable
         SimdBounds rightB = SimdBounds.Empty, rightCB = SimdBounds.Empty;
         Vector128<float> vHalf = Vector128.Create(0.5f);
 
-        if (count <= 4)
+        if (count == 2)
         {
             mid = count >> 1;
             QuickSelectPrim(bprims + (nint)start, count, mid, dim);

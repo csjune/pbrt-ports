@@ -566,14 +566,14 @@ typedef struct BVH2Node {
 static_assert(sizeof(BVH2Node) == 40, "BVH2Node must be 40 bytes");
 #endif
 
-static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u32 leaf_stop,
+static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u32 sah_leaf_max,
                           SimdBox b_in, SimdBox c2_in, BVH2Node *nodes, u32 *node_cnt) {
     i32 my_idx = (i32)(*node_cnt)++;
     BVH2Node *node = &nodes[my_idx];
     node->bounds = simd_box_to_bounds3f(b_in);
     u32 n = end - start;
 
-    if (n <= leaf_stop || (depth >= 120 && n <= 16380u)) {
+    if (n == 1u || (depth >= 120 && n <= 16380u)) {
         node->is_leaf = 1u;
         node->first_prim = start;
         node->n_prims = n;
@@ -597,8 +597,8 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
         compute_range_bounds(bprims, start, mid, &lb, &lc2);
         compute_range_bounds(bprims, mid, end, &rb, &rc2);
         node->is_leaf = 0u;
-        i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, leaf_stop, lb, lc2, nodes, node_cnt);
-        i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, leaf_stop, rb, rc2, nodes, node_cnt);
+        i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
+        i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
         nodes[my_idx].c0 = c0;
         nodes[my_idx].c1 = c1;
         return my_idx;
@@ -610,8 +610,8 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
         compute_range_bounds(bprims, start, mid, &lb, &lc2);
         compute_range_bounds(bprims, mid, end, &rb, &rc2);
         node->is_leaf = 0u;
-        i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, leaf_stop, lb, lc2, nodes, node_cnt);
-        i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, leaf_stop, rb, rc2, nodes, node_cnt);
+        i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
+        i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
         nodes[my_idx].c0 = c0;
         nodes[my_idx].c1 = c1;
         return my_idx;
@@ -630,8 +630,8 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
         simd_box_accum(&lb, &lc2, &bprims[start]);
         simd_box_accum(&rb, &rc2, &bprims[start + 1]);
         node->is_leaf = 0u;
-        i32 c0 = bvh2_build_rec(bprims, start, start + 1, depth + 1, leaf_stop, lb, lc2, nodes, node_cnt);
-        i32 c1 = bvh2_build_rec(bprims, start + 1, end, depth + 1, leaf_stop, rb, rc2, nodes, node_cnt);
+        i32 c0 = bvh2_build_rec(bprims, start, start + 1, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
+        i32 c1 = bvh2_build_rec(bprims, start + 1, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
         nodes[my_idx].c0 = c0;
         nodes[my_idx].c1 = c1;
         return my_idx;
@@ -685,7 +685,7 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     Float sa_tot = simd_box_sa(b_in);
     Float leaf_cost = (Float)n;
     Float split_cost = (sa_tot > PBRT_F(0.0)) ? (PBRT_F(0.5) + min_cost / sa_tot) : PBRT_F(0.0);
-    if (leaf_stop > 1u && n <= 8u && sa_tot > PBRT_F(0.0) && split_cost >= leaf_cost) {
+    if (n <= sah_leaf_max && sa_tot > PBRT_F(0.0) && split_cost >= leaf_cost) {
         node->is_leaf = 1u;
         node->first_prim = start;
         node->n_prims = n;
@@ -703,8 +703,8 @@ static i32 bvh2_build_rec(BVHBuildPrim *bprims, u32 start, u32 end, i32 depth, u
     }
 
     node->is_leaf = 0u;
-    i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, leaf_stop, lb, lc2, nodes, node_cnt);
-    i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, leaf_stop, rb, rc2, nodes, node_cnt);
+    i32 c0 = bvh2_build_rec(bprims, start, mid, depth + 1, sah_leaf_max, lb, lc2, nodes, node_cnt);
+    i32 c1 = bvh2_build_rec(bprims, mid, end, depth + 1, sah_leaf_max, rb, rc2, nodes, node_cnt);
     nodes[my_idx].c0 = c0;
     nodes[my_idx].c1 = c1;
     return my_idx;
@@ -961,7 +961,7 @@ typedef struct BVH2ParCtx {
     BVHBuildPrim *bprims;
     BVH2Node     *nodes;
     BVH2Task     *tasks;
-    u32           leaf_stop;
+    u32           sah_leaf_max;
 } BVH2ParCtx;
 
 static void bvh2_par_worker(i64 start, i64 end, i32 tid, void *vctx) {
@@ -971,7 +971,7 @@ static void bvh2_par_worker(i64 start, i64 end, i32 tid, void *vctx) {
         BVH2Task *tk = &ctx->tasks[t];
         u32 local_cnt = tk->node_slice_base;
         i32 sub_root = bvh2_build_rec(ctx->bprims, tk->start, tk->end, tk->depth,
-                                      ctx->leaf_stop, tk->box, tk->c2box,
+                                      ctx->sah_leaf_max, tk->box, tk->c2box,
                                       ctx->nodes, &local_cnt);
         if (tk->child_slot == 0)
             ctx->nodes[tk->parent_node].c0 = sub_root;
@@ -980,7 +980,7 @@ static void bvh2_par_worker(i64 start, i64 end, i32 tid, void *vctx) {
     }
 }
 
-static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
+static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 sah_leaf_max,
                                BVH2Node *nodes, u32 *out_node_cnt) {
     i32 nthreads = sys_parallel_nthreads();
     SimdBox root_b, root_c2;
@@ -988,7 +988,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
 
     if (n_prims < 8192u) {
         u32 cnt = 0;
-        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, leaf_stop, root_b, root_c2, nodes, &cnt);
+        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, sah_leaf_max, root_b, root_c2, nodes, &cnt);
         *out_node_cnt = cnt;
         return r;
     }
@@ -1122,7 +1122,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
 
     if (top_nodes == 0) {
         u32 cnt = 0;
-        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, leaf_stop, root_b, root_c2, nodes, &cnt);
+        i32 r = bvh2_build_rec(bprims, 0u, n_prims, 0, sah_leaf_max, root_b, root_c2, nodes, &cnt);
         *out_node_cnt = cnt;
         return r;
     }
@@ -1145,7 +1145,7 @@ static i32 build_bvh2_parallel(BVHBuildPrim *bprims, u32 n_prims, u32 leaf_stop,
         u32 len = tasks[i].end - tasks[i].start;
         offset += 2u * len; /* safe disjoint slice upper bound */
     }
-    BVH2ParCtx pctx = { bprims, nodes, tasks, leaf_stop };
+    BVH2ParCtx pctx = { bprims, nodes, tasks, sah_leaf_max };
     sys_parallel_for(0, n_tasks, 1, bvh2_par_worker, &pctx);
     *out_node_cnt = offset;
     return 0;
@@ -2042,10 +2042,12 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     if (max_bvh2_nodes > INT32_MAX)
         bvh_fatal("BVH node index overflow\n");
 
-    /* Check if pure triangle build -> use leaf_stop = 4 for optimal Tri8 packing */
+    /* The SAH cap is not an early exit: partition before packing Tri8 so
+     * shared-edge hits retain their shading-frame order. Mixed leaves
+     * still need single primitives for the typed emitters. */
     bool pure_tris = (b->n_blpmeshes == 0 && b->n_spheres == 0 && b->n_cylinders == 0 &&
                       b->n_disks == 0 && b->n_curves == 0 && b->n_instances == 0);
-    u32 leaf_stop = pure_tris ? 4u : 1u;
+    u32 sah_leaf_max = pure_tris ? 4u : 1u;
 
     /* 1. Compute per-primitive bounds in parallel */
     BVHBuildPrim *bprims = (BVHBuildPrim *)bvh_alloc(n_prims, sizeof(BVHBuildPrim), 64);
@@ -2058,7 +2060,7 @@ static bool bvh_build_impl(PbrtBVHBuilder *b, PbrtBVH *out_bvh, bool consume) {
     /* 2. Build SAH BVH2 (parallel top-level binning/partitioning + parallel subtrees) */
     BVH2Node *bvh2_nodes = (BVH2Node *)bvh_alloc(max_bvh2_nodes, sizeof(BVH2Node), 16);
     u32 bvh2_cnt = 0;
-    i32 root_idx = build_bvh2_parallel(bprims, n_prims, leaf_stop, bvh2_nodes, &bvh2_cnt);
+    i32 root_idx = build_bvh2_parallel(bprims, n_prims, sah_leaf_max, bvh2_nodes, &bvh2_cnt);
     out_bvh->world_bounds = bvh2_nodes[root_idx].bounds;
 
     /* Compact 32B BVHBuildPrim[] -> 4B prim_order[] and release bprims BEFORE classify/emit */

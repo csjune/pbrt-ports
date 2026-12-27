@@ -1148,7 +1148,10 @@ fn bvh2BuildRec(
     nodes[my_idx] = .{ .bounds = b_in.toBounds3() };
     const n = end - start;
 
-    if (n <= leaf_stop or (depth >= 120 and n <= 16380)) {
+    // For SAH the leaf cap applies only after computing split cost. Early
+    // Tri8 packing can reverse the final winner on a shared diagonal.
+    const stop = if (split_method == .sah) 1 else leaf_stop;
+    if (n <= stop or (depth >= 120 and n <= 16380)) {
         nodes[my_idx].is_leaf = true;
         nodes[my_idx].a = start;
         nodes[my_idx].b = n;
@@ -1288,7 +1291,7 @@ fn bvh2BuildRec(
             const sa_tot = b_in.surfaceArea();
             const leaf_cost: Float = @floatFromInt(n);
             const split_cost: Float = if (sa_tot > 0.0) (0.5 + min_cost / sa_tot) else 0.0;
-            if (leaf_stop > 1 and n <= 8 and sa_tot > 0.0 and split_cost >= leaf_cost) {
+            if (n <= leaf_stop and sa_tot > 0.0 and split_cost >= leaf_cost) {
                 nodes[my_idx].is_leaf = true;
                 nodes[my_idx].a = start;
                 nodes[my_idx].b = n;

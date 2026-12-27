@@ -1657,6 +1657,8 @@ jobs:
           fi
           # Mean brightness vs v4 is a separate check, not path equivalence.
           for bin in {c,ll,v4o,cpp,zig}/"$BUILD_DIR"/pbrt "$cs"; do
+            # Shared-edge SAH order changes shading even when hit distance agrees.
+            python3 tools/check_path_parity.py --case cc_flat --spp 128 --seeds 4 "$bin" _build-v4/pbrt
             python3 tools/check_path_parity.py --spp 128 --seeds 4 --max-rel-mean 4.0 "$bin" _build-v4/pbrt
             python3 tools/check_parity_cli.py --reference _build-v4/pbrt "$bin"
           done

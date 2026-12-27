@@ -1,6 +1,6 @@
 ; lib/core/bvh.ll -- 12-bucket SAH BVH + 128B Quantized CWBVH8 + 288B Tri8Verts/AlphaLane + HotCurve + HotBLP
 ;   - 32-byte 16B-aligned BVHBuildPrim (pmin.w=mid, pmax.w=tid, lane-3 zeroed before FP ops!) & SoA SAH buckets
-;   - leafStopThreshold=4 for pure-triangle BVHs + 256-task parallel SAH + 2048-frontier parallel MBVH8 collapse
+;   - SAH leaf cost cap of 4 before triangle packing + 256-task parallel SAH + 2048-frontier parallel MBVH8 collapse
 ;   - 128-byte (2-CL) 64B-aligned origin+scale CWBVH8 MBVH8Node (zero exp decode, zero per-node err4!)
 ;   - 288-byte hot SoA Tri8Verts + compact per-tri BVHPrimRef/AlphaLane + unified inline opaque/alpha Tri8 traversal
 
@@ -730,7 +730,7 @@ done_store:
 
 ; Recursive 12-bucket SAH builder directly emitting DFS pre-order LinearBVHNode array!
 ; Receives exact (bmin, bmax, c2min, c2max) from parent partition (zero bounds_loop!),
-; zeroes lane 3 before all FP ops (zero denormal vsubps assists!), and stops at leaf_stop (4 for pure tris, 1 otherwise).
+; zeroes lane 3 before all FP ops (zero denormal vsubps assists!), and applies the leaf cost after SAH partition selection.
 define internal i32 @bvh_build_rec(ptr %bprims, i32 %start, i32 %end, i32 %depth, i32 %leaf_stop, <4 x float> %bmin_in, <4 x float> %bmax_in, <4 x float> %c2min_in, <4 x float> %c2max_in, ptr %nodes, ptr %node_cnt_p, ptr %ordered, ptr %ord_cnt_p) nounwind {
 entry:
   %bk_min = alloca [12 x <4 x float>], align 16
@@ -811,18 +811,7 @@ split_two:
   %p0_mx_z = insertelement <4 x float> %p0_mx, float 0.0, i32 3
   %p1_mn_z = insertelement <4 x float> %p1_mn, float 0.0, i32 3
   %p1_mx_z = insertelement <4 x float> %p1_mx, float 0.0, i32 3
-  ; 2-prim SAH check (maxPrimsInNode=4): merge heavily-overlapping pair into 1 leaf if 0.5+(sa0+sa1)/sa_tot >= 2.0
-  %sa2_0 = call float @box_sa_v4(<4 x float> %p0_mn_z, <4 x float> %p0_mx_z)
-  %sa2_1 = call float @box_sa_v4(<4 x float> %p1_mn_z, <4 x float> %p1_mx_z)
-  %sa2_tot = call float @box_sa_v4(<4 x float> %bmin_in, <4 x float> %bmax_in)
-  %sa2_sum = fadd float %sa2_0, %sa2_1
-  %sa2_lim = fmul float 1.5, %sa2_tot
-  %sa2_pos = fcmp ogt float %sa2_tot, 0.0
-  %sa2_ge = fcmp oge float %sa2_sum, %sa2_lim
-  %merge2 = and i1 %sa2_pos, %sa2_ge
-  br i1 %merge2, label %make_leaf, label %do_split_two
-
-do_split_two:
+  ; CPU v4 partitions a distinct-centroid pair by equal counts.
   %c2_0 = fadd <4 x float> %p0_mn_z, %p0_mx_z
   %c2_1 = fadd <4 x float> %p1_mn_z, %p1_mx_z
   %ca0 = call float @v4_axis(<4 x float> %c2_0, i32 %dim)
@@ -986,7 +975,7 @@ chk_split:
   %q = select i1 %sa_pos, float %q_raw, float 0.0
   %best_c_n = fadd float 0.5, %q
   %best_s_n = select i1 %sa_pos, i32 %best_s_loop, i32 10
-  ; maxPrimsInNode = 4: stop at leaf of 2..4 prims when SAH cost >= leaf_cost!
+  ; maxPrimsInNode = 4: stop at leaf of 3..4 prims when SAH cost >= leaf_cost!
   %leaf_cost = sitofp i32 %n_prims to float
   %do_split0 = fcmp olt float %best_c_n, %leaf_cost
   %must_split = icmp sgt i32 %n_prims, 4
@@ -2710,12 +2699,8 @@ free_empty:
   br label %ret_empty
 
 choose_build:
-  %no_sh = icmp eq i32 %ns_c, 0
-  %no_cv = icmp eq i32 %nc_c, 0
-  %no_in = icmp eq i32 %ni_c, 0
-  %pt0 = and i1 %no_sh, %no_cv
-  %is_pure_tri = and i1 %pt0, %no_in
-  %leaf_stop = select i1 %is_pure_tri, i32 4, i32 1
+  ; Do not stop early for pure triangles: SAH orders coincident hits
+  ; before the final Tri8 collapse. Preserve the worker context layout.
   %big_bvh = icmp sge i32 %pii, 32768
   ; Use the same partition order at every worker count. Chunk swaps can
   ; permute equidistant faces, so choosing the builder based on %has_mt
@@ -2731,7 +2716,7 @@ run_ser:
   %r_cmx_s = load <4 x float>, ptr %root_c2mx_a, align 16
   store i32 0, ptr %node_cnt, align 4
   store i32 0, ptr %ord_cnt, align 4
-  %root_s = call i32 @bvh_build_rec(ptr %bprims, i32 0, i32 %pii, i32 0, i32 %leaf_stop, <4 x float> %r_bmn_s, <4 x float> %r_bmx_s, <4 x float> %r_cmn_s, <4 x float> %r_cmx_s, ptr %nodes, ptr %node_cnt, ptr %ordered, ptr %ord_cnt)
+  %root_s = call i32 @bvh_build_rec(ptr %bprims, i32 0, i32 %pii, i32 0, i32 1, <4 x float> %r_bmn_s, <4 x float> %r_bmx_s, <4 x float> %r_cmn_s, <4 x float> %r_cmx_s, ptr %nodes, ptr %node_cnt, ptr %ordered, ptr %ord_cnt)
   %raw_bp_s = load ptr, ptr %raw_bprims, align 8
   call void @lml_free(ptr %raw_bp_s)
   %nc_ser = load i32, ptr %node_cnt, align 4
@@ -3210,7 +3195,7 @@ launch_tasks_go:
   store ptr %task_top_ids, ptr %tc4, align 8
   store ptr %task_src, ptr %tc5, align 8
   store ptr %task_cnt, ptr %tc6, align 8
-  store i32 %leaf_stop, ptr %tc7, align 4
+  store i32 1, ptr %tc7, align 4
   store ptr %task_order, ptr %tc8, align 8
   %ntsk64 = sext i32 %ntsk to i64
   call void @lml_parallel_for(i64 0, i64 %ntsk64, i64 1, ptr @bvh_build_task_worker, ptr %task_ctx)

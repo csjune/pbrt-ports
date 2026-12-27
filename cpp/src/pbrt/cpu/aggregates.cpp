@@ -1486,11 +1486,9 @@ BVHAggregate::BVHAggregate(std::vector<Primitive> prims, int maxPrimsInNode,
         if (compactRunsOk && !compactRuns.empty())
             std::vector<Primitive>().swap(primitives);
 
-        // Pure-triangle MBVH8 unconditionally collapses any subtree with <= 4 tris
-        // into a single AVX2 Tri8 leaf, so stopping SAH recursion at <= 4 avoids 4x
-        // wasted BVHBuildNode allocations while producing the identical MBVH8 tree!
-        int leafStopThreshold =
-            (isAllPureTri && splitMethod == SplitMethod::SAH) ? 4 : 1;
+        // Collapse only after SAH partitioning: even a four-triangle split
+        // can reorder equal-distance hits and change the selected UV frame.
+        constexpr int leafStopThreshold = 1;
         size_t parThreshold =
             std::max<size_t>(2048, origNumPrims / size_t(std::max(16, 16 * RunningThreads())));
         size_t innerParThreshold = std::max<size_t>(65536, origNumPrims / 32);

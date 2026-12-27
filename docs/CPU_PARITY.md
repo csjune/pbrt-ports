@@ -401,3 +401,39 @@ regular build. The diagnostics had no ELF shared library dependencies.
 Earlier unsupported instruction aborts were excluded, not suppressed. This
 is bounded control coverage, not an audit of every allocator lifetime, BVH
 depth, platform or multithreaded interleaving. No PGO or official samples.
+
+### Restore SAH ordering before Tri8 packing (#4)
+
+The earlier `cc_flat` failure above came from a build shortcut, not an
+intersection epsilon. CPU v4 partitions the four-candidate subtree into
+pairs `[6,7]` and `[0,1]`. The old v4o builder skipped this step and emitted
+`[1,0,7,6]`. Both implementations accepted the later hit at the same
+distance. Reversing 6 and 7 therefore changed the tangent frame on the
+shared diagonal. Disabling only the shortcut in an isolated v4o control
+restored `[6,7]` and the original RGB bits for **each** of the four seeds.
+
+Partition before packing, retaining the SAH cost test for small sets and
+splitting distinct-centroid pairs by equal counts. Keep the SIMD leaf
+representation: its capacity does not justify skipping the ordering step.
+This is not a new global triangle-ID tie break. No edits to v4, ray tests,
+sampling, scene geometry, tolerances or material code were needed.
+
+`tools/check_path_parity.py --case cc_flat --spp 128 --seeds 4 PORT V4`
+is now an explicit CI check, separate from the much looser mean brightness
+check. Decoded linear RGB MAE of the mean image, matched precision, one
+worker, 24×16, non-PGO:
+
+| Port | Before FP32 | After FP32 | After FP64 |
+|---|---:|---:|---:|
+| v4o | 2.33335e-5 | 0 | 0 |
+| cpp | 2.33380e-5 | 4.52080e-9 | 0 |
+| C# | 2.33383e-5 | 4.83447e-9 | 0 |
+| C | 2.35602e-5 | 2.28149e-7 | 4.36557e-11 |
+| Zig | 2.35602e-5 | 2.28149e-7 | 4.36557e-11 |
+| LL | 2.35627e-5 | 2.30740e-7 | 4.36557e-11 |
+
+All six failed the existing 1e-5 MAE threshold before the correction.
+This does not imply identical samples in all ports. Checking individual
+RGB bit patterns, v4o matches v4 in both modes. In FP32 cpp differs at
+65–70 pixels per seed, C# at 53–73, and C, Zig and LL at all 384. In FP64
+cpp and C# match, and C, Zig and LL differ at 2–4 pixels per seed.

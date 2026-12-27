@@ -2596,6 +2596,13 @@ mix_checked:
 
   ; Perspective camera at origin looking +Z, fov=90 deg, 100x100 -> at z=2, screen spans [-2, 2], pixel step = 0.04; dpdu=(2,0,0) -> dudx ~ 0.02
   call void @pbrt_xform_identity(ptr %xf)
+  ; A non-central lens sample has a nonzero Point3fi error even for
+  ; identity. Its +Z direction must move the origin off the lens plane.
+  call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 90.0, i32 100, i32 100, float 0.25, float 2.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
+  %lens_ray = call %struct.Ray @pbrt_camera_generate_ray(ptr %cam, %struct.Vec2f { float 50.0, float 50.0 }, %struct.Vec2f { float 0.75, float 0.5 }, float 0.5)
+  %lens_z = extractvalue %struct.Ray %lens_ray, 0, 2
+  %lens_positive = fcmp ogt float %lens_z, 0.0
+  call void @c_check(i1 %lens_positive)
   call void @pbrt_camera_init(ptr %cam, i32 0, ptr %xf, float 90.0, i32 100, i32 100, float 0.0, float 1000.0, float 0.0, float 1.0, i32 -1, i32 0, float -1.0, float 1.0, float -1.0, float 1.0)
   call void @pbrt_camera_find_min_diffs(ptr %cam, ptr %md)
   %pf = insertvalue %struct.Vec2f { float 50.0, float 50.0 }, float 50.0, 1

@@ -1814,9 +1814,11 @@ interp:
   %num = fsub float %lam, %la
   %t0 = fdiv float %num, %den
   %t = select i1 %zden, float 0.0, float %t0
-  %dv = fsub float %vb, %va
-  %dv_t = fmul float %dv, %t
-  %res = fadd float %va, %dv_t
+  ; Preserve the two products of PiecewiseLinearSpectrum::Lerp.
+  %omt = fsub float 1.0, %t
+  %left = fmul float %omt, %va
+  %right = fmul float %t, %vb
+  %res = fadd float %left, %right
   ret float %res
 next:
   %i1 = add i32 %i, 1

@@ -1711,6 +1711,11 @@ def patch_test_phase7_ll(text: str) -> str:
 def patch_test_parity_fixes_ll(text: str) -> str:
     s = patch_test_generic(text)
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
+    # v4 FP64 reference, not the widened FP32 result.
+    s = must_replace(s, "%glass0, f0x3FF87EAF00000000", "%glass0, f0x3FF87EAF0A7F7F64", "BK7 wavelength 0")
+    s = must_replace(s, "%glass1, f0x3FF849E6C0000000", "%glass1, f0x3FF849E6C6E1F7A6", "BK7 wavelength 1")
+    s = must_replace(s, "%glass2, f0x3FF8568D40000000", "%glass2, f0x3FF8568D49FF2CB4", "BK7 wavelength 2")
+    s = must_replace(s, "%glass3, f0x3FF831E300000000", "%glass3, f0x3FF831E3161C1B23", "BK7 wavelength 3")
     # check_aces_env fills an lml_img_init(..., format=2) buffer, which is fixed 32-bit float*.
     s = must_replace(
         s,

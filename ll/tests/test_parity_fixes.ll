@@ -804,7 +804,20 @@ chk_f7:
   %m1_f12p = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 12
   %m1_f12 = load i32, ptr %m1_f12p, align 4
   %m1_sp = and i32 %m1_f12, 65280
-  %bk7_fl = icmp ne i32 %m1_sp, 0
+  %bk7_named = icmp ne i32 %m1_sp, 0
+  ; v4 PiecewiseLinearSpectrum, four observed BK7 wavelengths (#266).
+  %glass0 = call float @pbrt_mat_eval_eta(ptr %m1, float 399.88922119140625)
+  %eta_ok0 = fcmp oeq float %glass0, f0x3FC3F578
+  %glass1 = call float @pbrt_mat_eval_eta(ptr %m1, float 559.97235107421875)
+  %eta_ok1 = fcmp oeq float %glass1, f0x3FC24F36
+  %glass2 = call float @pbrt_mat_eval_eta(ptr %m1, float 504.6134033203125)
+  %eta_ok2 = fcmp oeq float %glass2, f0x3FC2B46A
+  %glass3 = call float @pbrt_mat_eval_eta(ptr %m1, float 735.349609375)
+  %eta_ok3 = fcmp oeq float %glass3, f0x3FC18F18
+  %eta01 = and i1 %eta_ok0, %eta_ok1
+  %eta23 = and i1 %eta_ok2, %eta_ok3
+  %all_eta = and i1 %eta01, %eta23
+  %bk7_fl = and i1 %bk7_named, %all_eta
   %e_400 = call float @pbrt_mat_eval_eta(ptr %m1, float 400.0)
   %e_700 = call float @pbrt_mat_eval_eta(ptr %m1, float 700.0)
   %bk7_0 = call i1 @approx_f(float %e_400, float f0x3FC3F141, float f0x3C23D70A) ; 1.5308 +- 0.01

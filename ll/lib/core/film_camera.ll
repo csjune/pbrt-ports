@@ -3137,23 +3137,7 @@ entry:
   ret %struct.Ray %r
 }
 
-; Keep the CPU ray transform uncontracted. A change in the low
-; bits can select a different layered BSDF seed or glass roulette branch.
-define internal float @camera_direction_component(<4 x float> %row, %struct.Vec3f %d) nounwind alwaysinline memory(none) {
-entry:
-  %a = extractelement <4 x float> %row, i32 0
-  %b = extractelement <4 x float> %row, i32 1
-  %c = extractelement <4 x float> %row, i32 2
-  %x = extractvalue %struct.Vec3f %d, 0
-  %y = extractvalue %struct.Vec3f %d, 1
-  %z = extractvalue %struct.Vec3f %d, 2
-  %by = fmul float %b, %y
-  %xy_product = fmul float %a, %x
-  %xy = fadd float %xy_product, %by
-  %r_product = fmul float %c, %z
-  %r = fadd float %r_product, %xy
-  ret float %r
-}
+declare void @pbrt_mat4_apply_ray_tmax(ptr noalias readonly captures(none), %struct.Vec3f, %struct.Vec3f, float, ptr noalias captures(none), ptr noalias captures(none), ptr noalias captures(none)) nounwind memory(argmem: readwrite)
 
 define internal %struct.Ray @camera_ray_at_offset(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis) nounwind memory(read) {
 entry:
@@ -3163,6 +3147,9 @@ entry:
 
 define internal %struct.Ray @camera_ray_at_offset_w(ptr %cam, %struct.Vec2f %p_film, %struct.Vec2f %u_lens, float %u_time, i32 %axis, ptr %out_weight) nounwind {
 entry:
+  %ro_out = alloca %struct.Vec3f, align 16
+  %rd_out = alloca %struct.Vec3f, align 16
+  %unused_limit = alloca float, align 8
   %f0 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 0
   %f1 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 1
   %f3 = getelementptr %struct.PbrtCamera, ptr %cam, i64 0, i32 3
@@ -3323,15 +3310,9 @@ to_world:
   %oc = phi %struct.Vec3f [ %ro_c, %chk_dof ], [ %ro_d, %do_dof ], [ %so, %k_sph_join ]
   %dc = phi %struct.Vec3f [ %rd_c, %chk_dof ], [ %rd_d, %do_dof ], [ %sd, %k_sph_join ]
   %m_p = getelementptr %struct.Transform, ptr %f1, i64 0, i32 0
-  %ow = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m_p, %struct.Vec3f %oc)
-  %m = load %struct.SquareMatrix4, ptr %m_p, align 16
-  %row0 = extractvalue %struct.SquareMatrix4 %m, 0, 0
-  %row1 = extractvalue %struct.SquareMatrix4 %m, 0, 1
-  %row2 = extractvalue %struct.SquareMatrix4 %m, 0, 2
-  %wx = call float @camera_direction_component(<4 x float> %row0, %struct.Vec3f %dc)
-  %wy = call float @camera_direction_component(<4 x float> %row1, %struct.Vec3f %dc)
-  %wz = call float @camera_direction_component(<4 x float> %row2, %struct.Vec3f %dc)
-  %dw0 = call %struct.Vec3f @pbrt_vec3_make(float %wx, float %wy, float %wz)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %m_p, %struct.Vec3f %oc, %struct.Vec3f %dc, float 0.0, ptr %ro_out, ptr %rd_out, ptr %unused_limit)
+  %ow = load %struct.Vec3f, ptr %ro_out, align 16
+  %dw0 = load %struct.Vec3f, ptr %rd_out, align 16
   ; GenerateRay already normalized the perspective direction in camera
   ; space. Re-normalizing after a rigid transform can change even an
   ; identity ray's low bits (and the RNG keyed by a subsequent shadow ray).

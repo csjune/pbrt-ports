@@ -1,5 +1,7 @@
 # Cross-Port Optimization Matrix
 
+See the [LLVM 23 toolchain, literal and code-generation audit](LLVM23.md) for the non-PGO patch comparison.
+
 ## Current CPU implementations
 
 The reference is the parent repository’s [pinned `v4` fork](V4_REFERENCE.md), not a floating upstream branch. These are implementation choices, **not measured rankings**. All seven support FP32 and FP64. This table describes the usual Linux x64 CPU builds; specific paths depend on precision and hardware.

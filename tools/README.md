@@ -2,6 +2,22 @@
 
 For the timing protocol and dry run, see [Guarded seven-way benchmark](#guarded-seven-way-benchmark).
 
+## LLVM memory link checks (no PGO)
+
+With LLVM 23 and LLD on PATH, from the repository root:
+
+```sh
+python3 tools/check_memory_libcalls.py c
+python3 tools/check_memory_libcalls.py cpp
+```
+
+These Linux-hosted tests cross-compile the freestanding memory primitives
+for x64 and ARM64 ELF and COFF. They check optimized call edges and run
+implicit-libcall links with a missing runtime, an object and an ordinary
+bitcode archive under Full and local ThinLTO. The probes have no OS startup
+code and must not be executed. Run each port's native unit tests separately
+for byte, return-pointer and allocator checks. See the [runtime audit](../docs/LLVM23.md#native-memory-runtime-audit).
+
 ## Automatic Release PGO
 
 Profile-guided optimization (PGO) uses execution counts to guide compiler

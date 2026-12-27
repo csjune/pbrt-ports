@@ -580,179 +580,108 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
 #ifndef PBRT_IS_GPU_CODE
     ++nCurveTests;
 #endif
-    // Compute segment control points and half max width on the fly
-    pstd::array<Point3f, 4> cpSeg =
-        (uMin == 0 && uMax == 1)
-            ? pstd::array<Point3f, 4>{common->cpObj[0], common->cpObj[1],
-                                      common->cpObj[2], common->cpObj[3]}
-            : CubicBezierControlPoints(pstd::span<const Point3f>(common->cpObj), uMin,
-                                       uMax);
-    Float w0Seg = Lerp(uMin, common->width[0], common->width[1]);
-    Float w1Seg = Lerp(uMax, common->width[0], common->width[1]);
-    Float segHalfMaxWidth = std::max(w0Seg, w1Seg) * 0.5f;
-
     // Transform _Ray_ to curve's object space
-    Ray ray = common->isIdentityTransform ? r : (*common->objectFromRender)(r);
+    Ray ray = (*common->objectFromRender)(r);
 
-    // Build orthonormal ray coordinate basis (ex, ey, ez) directly — zero 4x4 matrix inverse!
-    Float rayLength = Length(ray.d);
-    Float invRayLength = 1 / rayLength;
-    Vector3f ez = ray.d * invRayLength;
-    Vector3f dx = Cross(ray.d, cpSeg[3] - cpSeg[0]);
-    Vector3f exRaw = Cross(dx, ez);
-    Float exLen2 = LengthSquared(exRaw);
-    Vector3f ex;
-    if (exLen2 > 0) {
-        ex = exRaw / std::sqrt(exLen2);
-    } else {
+    // Get object-space control points for curve segment, _cpObj_
+    pstd::array<Point3f, 4> cpObj =
+        CubicBezierControlPoints(pstd::span<const Point3f>(common->cpObj), uMin, uMax);
+
+    // Project curve control points to plane perpendicular to ray
+    Vector3f dx = Cross(ray.d, cpObj[3] - cpObj[0]);
+    if (LengthSquared(dx) == 0) {
         Vector3f dy;
-        CoordinateSystem(ez, &dx, &dy);
-        ex = Cross(dx, ez);
+        CoordinateSystem(ray.d, &dx, &dy);
     }
-    Vector3f ey = Cross(ez, ex);
+    Transform rayFromObject = LookAt(ray.o, ray.o + ray.d, dx);
+    pstd::array<Point3f, 4> cp = {rayFromObject(cpObj[0]), rayFromObject(cpObj[1]),
+                                  rayFromObject(cpObj[2]), rayFromObject(cpObj[3])};
 
-    // Project precomputed segment control points into ray space
-    Point3f cp0[4];
-    for (int i = 0; i < 4; ++i) {
-        Vector3f v = cpSeg[i] - ray.o;
-        cp0[i] = Point3f(Dot(ex, v), Dot(ey, v), Dot(ez, v));
-    }
-
-    // Fast scalar AABB reject against ray segment [0,0,0]..[0,0, zMax]
-    Float zMax = rayLength * tMax;
-    auto overlapsRay = [](const Point3f p[4], Float hw, Float zm) -> bool {
-        Float minX = std::min(std::min(p[0].x, p[1].x), std::min(p[2].x, p[3].x));
-        if (minX > hw)
-            return false;
-        Float maxX = std::max(std::max(p[0].x, p[1].x), std::max(p[2].x, p[3].x));
-        if (maxX < -hw)
-            return false;
-        Float minY = std::min(std::min(p[0].y, p[1].y), std::min(p[2].y, p[3].y));
-        if (minY > hw)
-            return false;
-        Float maxY = std::max(std::max(p[0].y, p[1].y), std::max(p[2].y, p[3].y));
-        if (maxY < -hw)
-            return false;
-        Float minZ = std::min(std::min(p[0].z, p[1].z), std::min(p[2].z, p[3].z));
-        if (minZ > zm + hw)
-            return false;
-        Float maxZ = std::max(std::max(p[0].z, p[1].z), std::max(p[2].z, p[3].z));
-        return maxZ >= -hw;
-    };
-
-    if (!overlapsRay(cp0, segHalfMaxWidth, zMax))
+    // Test ray against bound of projected control points
+    Float maxWidth = std::max(Lerp(uMin, common->width[0], common->width[1]),
+                              Lerp(uMax, common->width[0], common->width[1]));
+    Bounds3f curveBounds = Union(Bounds3f(cp[0], cp[1]), Bounds3f(cp[2], cp[3]));
+    curveBounds = Expand(curveBounds, 0.5f * maxWidth);
+    Bounds3f rayBounds(Point3f(0, 0, 0), Point3f(0, 0, Length(ray.d) * tMax));
+    if (!Overlaps(rayBounds, curveBounds))
         return false;
 
     // Compute refinement depth for curve, _maxDepth_
     Float L0 = 0;
     for (int i = 0; i < 2; ++i)
         L0 = std::max(
-            L0, std::max(std::max(std::abs(cp0[i].x - 2 * cp0[i + 1].x + cp0[i + 2].x),
-                                  std::abs(cp0[i].y - 2 * cp0[i + 1].y + cp0[i + 2].y)),
-                         std::abs(cp0[i].z - 2 * cp0[i + 1].z + cp0[i + 2].z)));
+            L0, std::max(std::max(std::abs(cp[i].x - 2 * cp[i + 1].x + cp[i + 2].x),
+                                  std::abs(cp[i].y - 2 * cp[i + 1].y + cp[i + 2].y)),
+                         std::abs(cp[i].z - 2 * cp[i + 1].z + cp[i + 2].z)));
     int maxDepth = 0;
     if (L0 > 0) {
-        Float eps = common->maxWidth * .05f;  // width / 20
+        Float eps = std::max(common->width[0], common->width[1]) * .05f;  // width / 20
+        // Compute log base 4 by dividing log2 in half.
         int r0 = Log2Int(1.41421356237f * 6.f * L0 / (8.f * eps)) / 2;
         maxDepth = Clamp(r0, 0, 10);
     }
 
-    // Iterative subdivision stack with zMax tightening and deferred SurfaceInteraction
-    struct CurveStackItem {
-        Point3f cp[4];
-        Float u0, u1;
-        int depth;
-    };
-    CurveStackItem stack[16];
-    int sp = 0;
-    for (int i = 0; i < 4; ++i)
-        stack[0].cp[i] = cp0[i];
-    stack[0].u0 = uMin;
-    stack[0].u1 = uMax;
-    stack[0].depth = maxDepth;
-    sp = 1;
+    // Recursively test for ray--curve intersection
+    pstd::span<const Point3f> cpSpan(cp);
+    return RecursiveIntersect(ray, tMax, cpSpan, Inverse(rayFromObject), uMin, uMax,
+                              maxDepth, si);
+}
 
-    bool hitAny = false;
-    Float bestT = tMax;
-    Float bestU = 0, bestHitWidth = 0, bestPtCurveDist2 = 0;
-    Point3f bestPc;
-    Vector3f bestDpcdw;
-    Normal3f bestNHit;
+bool Curve::RecursiveIntersect(const Ray &ray, Float tMax, pstd::span<const Point3f> cp,
+                               const Transform &objectFromRay, Float u0, Float u1,
+                               int depth, pstd::optional<ShapeIntersection> *si) const {
+    Float rayLength = Length(ray.d);
+    if (depth > 0) {
+        // Split curve segment into subsegments and test for intersection
+        pstd::array<Point3f, 7> cpSplit = SubdivideCubicBezier(cp);
+        Float u[3] = {u0, (u0 + u1) / 2, u1};
+        for (int seg = 0; seg < 2; ++seg) {
+            // Check ray against curve segment's bounding box
+            Float maxWidth =
+                std::max(Lerp(u[seg], common->width[0], common->width[1]),
+                         Lerp(u[seg + 1], common->width[0], common->width[1]));
+            pstd::span<const Point3f> cps = pstd::MakeConstSpan(&cpSplit[3 * seg], 4);
+            Bounds3f curveBounds =
+                Union(Bounds3f(cps[0], cps[1]), Bounds3f(cps[2], cps[3]));
+            curveBounds = Expand(curveBounds, 0.5f * maxWidth);
+            Bounds3f rayBounds(Point3f(0, 0, 0), Point3f(0, 0, Length(ray.d) * tMax));
+            if (!Overlaps(rayBounds, curveBounds))
+                continue;
 
-    const Float w0Common = common->width[0];
-    const Float w1Common = common->width[1];
-
-    while (sp > 0) {
-        CurveStackItem cur = stack[--sp];
-        const Point3f *cp = cur.cp;
-
-        if (cur.depth > 0) {
-            // Subdivide cubic Bezier directly without span/array wrappers
-            Point3f p01 = (cp[0] + cp[1]) * 0.5f;
-            Point3f p12 = (cp[1] + cp[2]) * 0.5f;
-            Point3f p23 = (cp[2] + cp[3]) * 0.5f;
-            Point3f p012 = (p01 + p12) * 0.5f;
-            Point3f p123 = (p12 + p23) * 0.5f;
-            Point3f pMid = (p012 + p123) * 0.5f;
-
-            Point3f sub[2][4] = {
-                {cp[0], p01, p012, pMid},
-                {pMid, p123, p23, cp[3]},
-            };
-            Float uMid = 0.5f * (cur.u0 + cur.u1);
-            Float uEnds[3] = {cur.u0, uMid, cur.u1};
-            Float wEnds[3] = {Lerp(uEnds[0], w0Common, w1Common),
-                              Lerp(uEnds[1], w0Common, w1Common),
-                              Lerp(uEnds[2], w0Common, w1Common)};
-
-            bool ok[2];
-            Float minZ[2];
-            for (int seg = 0; seg < 2; ++seg) {
-                Float hw = 0.5f * std::max(wEnds[seg], wEnds[seg + 1]);
-                ok[seg] = overlapsRay(sub[seg], hw, zMax);
-                if (ok[seg])
-                    minZ[seg] = std::min(std::min(sub[seg][0].z, sub[seg][1].z),
-                                         std::min(sub[seg][2].z, sub[seg][3].z));
-            }
-            // Push farther segment first so nearer segment is tested first
-            int first = (ok[0] && ok[1] && minZ[0] > minZ[1]) ? 0 : 1;
-            int second = 1 - first;
-            int order[2] = {first, second};
-            for (int k = 0; k < 2; ++k) {
-                int seg = order[k];
-                if (!ok[seg])
-                    continue;
-                CurveStackItem &dst = stack[sp++];
-                for (int i = 0; i < 4; ++i)
-                    dst.cp[i] = sub[seg][i];
-                dst.u0 = uEnds[seg];
-                dst.u1 = uEnds[seg + 1];
-                dst.depth = cur.depth - 1;
-            }
-            continue;
+            // Recursively test ray-segment intersection
+            bool hit = RecursiveIntersect(ray, tMax, cps, objectFromRay, u[seg],
+                                          u[seg + 1], depth - 1, si);
+            if (hit && !si)
+                return true;
         }
+        return si ? si->has_value() : false;
 
-        // Leaf test: tangent perpendiculars at curve endpoints
+    } else {
+        // Intersect ray with curve segment
+        // Test ray against segment endpoint boundaries
+        // Test sample point against tangent perpendicular at curve start
         Float edge = (cp[1].y - cp[0].y) * -cp[0].y + cp[0].x * (cp[0].x - cp[1].x);
         if (edge < 0)
-            continue;
+            return false;
+
+        // Test sample point against tangent perpendicular at curve end
         edge = (cp[2].y - cp[3].y) * -cp[3].y + cp[3].x * (cp[3].x - cp[2].x);
         if (edge < 0)
-            continue;
+            return false;
 
-        // Find parameter w along linearized segment
-        Float segDx = cp[3].x - cp[0].x;
-        Float segDy = cp[3].y - cp[0].y;
-        Float denom = segDx * segDx + segDy * segDy;
+        // Find line $w$ that gives minimum distance to sample point
+        Vector2f segmentDir = Point2f(cp[3].x, cp[3].y) - Point2f(cp[0].x, cp[0].y);
+        Float denom = LengthSquared(segmentDir);
         if (denom == 0)
-            continue;
-        Float w = (-cp[0].x * segDx - cp[0].y * segDy) / denom;
+            return false;
+        Float w = Dot(-Vector2f(cp[0].x, cp[0].y), segmentDir) / denom;
 
-        // Compute u coordinate and width
-        Float u = Clamp(Lerp(w, cur.u0, cur.u1), cur.u0, cur.u1);
-        Float hitWidth = Lerp(u, w0Common, w1Common);
+        // Compute $u$ coordinate of curve intersection point and _hitWidth_
+        Float u = Clamp(Lerp(w, u0, u1), u0, u1);
+        Float hitWidth = Lerp(u, common->width[0], common->width[1]);
         Normal3f nHit;
         if (common->type == CurveType::Ribbon) {
+            // Scale _hitWidth_ based on ribbon orientation
             if (common->normalAngle == 0)
                 nHit = common->n[0];
             else {
@@ -762,88 +691,72 @@ bool Curve::IntersectRay(const Ray &r, Float tMax,
                     std::sin(u * common->normalAngle) * common->invSinNormalAngle;
                 nHit = sin0 * common->n[0] + sin1 * common->n[1];
             }
-            hitWidth *= AbsDot(nHit, ez);
+            hitWidth *= AbsDot(nHit, ray.d) / rayLength;
         }
 
-        // Evaluate cubic Bezier point & tangent directly at wc = Clamp(w, 0, 1)
-        Float wc = Clamp(w, Float(0), Float(1));
-        Float w1 = 1 - wc;
-        Point3f q0 = w1 * cp[0] + wc * cp[1];
-        Point3f q1 = w1 * cp[1] + wc * cp[2];
-        Point3f q2 = w1 * cp[2] + wc * cp[3];
-        Point3f r0 = w1 * q0 + wc * q1;
-        Point3f r1 = w1 * q1 + wc * q2;
-        Point3f pc = w1 * r0 + wc * r1;
-
+        // Test intersection point against curve width
+        Vector3f dpcdw;
+        Point3f pc =
+            EvaluateCubicBezier(pstd::span<const Point3f>(cp), Clamp(w, 0, 1), &dpcdw);
         Float ptCurveDist2 = Sqr(pc.x) + Sqr(pc.y);
-        if (ptCurveDist2 > Sqr(hitWidth) * 0.25f)
-            continue;
-        if (pc.z < 0 || pc.z > zMax)
-            continue;
 
+        if (ptCurveDist2 > Sqr(hitWidth) * 0.25f)
+            return false;
+        if (pc.z < 0 || pc.z > rayLength * tMax)
+            return false;
+
+        if (si) {
+            // Initialize _ShapeIntersection_ for curve intersection
+            // Compute _tHit_ for curve intersection
+            // FIXME: this tHit isn't quite right for ribbons...
+            Float tHit = pc.z / rayLength;
+            if (si->has_value() && tHit > si->value().tHit)
+                return false;
+
+            // Initialize _SurfaceInteraction_ _intr_ for curve intersection
+            // Compute $v$ coordinate of curve intersection point
+            Float ptCurveDist = std::sqrt(ptCurveDist2);
+            Float edgeFunc = dpcdw.x * -pc.y + pc.x * dpcdw.y;
+            Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / hitWidth
+                                     : 0.5f - ptCurveDist / hitWidth;
+
+            // Compute $\dpdu$ and $\dpdv$ for curve intersection
+            Vector3f dpdu, dpdv;
+            EvaluateCubicBezier(pstd::MakeConstSpan(common->cpObj), u, &dpdu);
+            CHECK_NE(Vector3f(0, 0, 0), dpdu);
+            if (common->type == CurveType::Ribbon)
+                dpdv = Normalize(Cross(nHit, dpdu)) * hitWidth;
+            else {
+                // Compute curve $\dpdv$ for flat and cylinder curves
+                Vector3f dpduPlane = objectFromRay.ApplyInverse(dpdu);
+                Vector3f dpdvPlane =
+                    Normalize(Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * hitWidth;
+                if (common->type == CurveType::Cylinder) {
+                    // Rotate _dpdvPlane_ to give cylindrical appearance
+                    Float theta = Lerp(v, -90, 90);
+                    Transform rot = Rotate(theta, dpduPlane);
+                    dpdvPlane = rot(dpdvPlane);
+                }
+                dpdv = objectFromRay(dpdvPlane);
+            }
+
+            // Compute error bounds for curve intersection
+            Vector3f pError(hitWidth, hitWidth, hitWidth);
+
+            bool flipNormal =
+                common->reverseOrientation ^ common->transformSwapsHandedness;
+            Point3fi pi(ray(tHit), pError);
+            SurfaceInteraction intr(pi, {u, v}, -ray.d, dpdu, dpdv, Normal3f(),
+                                    Normal3f(), ray.time, flipNormal);
+            intr = (*common->renderFromObject)(intr);
+
+            *si = ShapeIntersection{intr, tHit};
+        }
 #ifndef PBRT_IS_GPU_CODE
         ++nCurveHits;
 #endif
-        if (!si)
-            return true;
-
-        Float tHit = pc.z * invRayLength;
-        if (hitAny && tHit >= bestT)
-            continue;
-
-        bestT = tHit;
-        zMax = pc.z;
-        bestU = u;
-        bestHitWidth = hitWidth;
-        bestPtCurveDist2 = ptCurveDist2;
-        bestPc = pc;
-        Vector3f dpcdw = 3 * (r1 - r0);
-        if (LengthSquared(dpcdw) == 0)
-            dpcdw = cp[3] - cp[0];
-        bestDpcdw = dpcdw;
-        bestNHit = nHit;
-        hitAny = true;
+        return true;
     }
-
-    if (!hitAny)
-        return false;
-
-    // Construct SurfaceInteraction ONCE for the winning closest hit
-    Float ptCurveDist = std::sqrt(bestPtCurveDist2);
-    Float edgeFunc = bestDpcdw.x * -bestPc.y + bestPc.x * bestDpcdw.y;
-    Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / bestHitWidth
-                             : 0.5f - ptCurveDist / bestHitWidth;
-
-    Vector3f dpdu, dpdv;
-    EvaluateCubicBezier(pstd::MakeConstSpan(common->cpObj), bestU, &dpdu);
-    CHECK_NE(Vector3f(0, 0, 0), dpdu);
-    if (common->type == CurveType::Ribbon) {
-        dpdv = Normalize(Cross(bestNHit, dpdu)) * bestHitWidth;
-    } else {
-        // Transform dpdu to ray space: rayFromObject(dpdu)
-        Vector3f dpduPlane(Dot(ex, dpdu), Dot(ey, dpdu), Dot(ez, dpdu));
-        Vector3f dpdvPlane =
-            Normalize(Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * bestHitWidth;
-        if (common->type == CurveType::Cylinder) {
-            // Rodrigues rotation around axis = Normalize(dpduPlane) (orthogonal to dpdvPlane)
-            Float rad = Radians(Lerp(v, Float(-90), Float(90)));
-            Vector3f axis = Normalize(dpduPlane);
-            dpdvPlane = dpdvPlane * std::cos(rad) + Cross(axis, dpdvPlane) * std::sin(rad);
-        }
-        // Transform dpdvPlane back to object space: objectFromRay(dpdvPlane)
-        dpdv = ex * dpdvPlane.x + ey * dpdvPlane.y + ez * dpdvPlane.z;
-    }
-
-    Vector3f pError(bestHitWidth, bestHitWidth, bestHitWidth);
-    bool flipNormal = common->reverseOrientation ^ common->transformSwapsHandedness;
-    Point3fi pi(ray(bestT), pError);
-    SurfaceInteraction intr(pi, {bestU, v}, -ez, dpdu, dpdv, Normal3f(), Normal3f(),
-                            ray.time, flipNormal);
-    if (!common->isIdentityTransform)
-        intr = (*common->renderFromObject)(intr);
-
-    *si = ShapeIntersection{intr, bestT};
-    return true;
 }
 
 PBRT_CPU_GPU pstd::optional<ShapeSample> Curve::Sample(Point2f u) const {

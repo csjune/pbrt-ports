@@ -516,16 +516,15 @@ struct Tri8AlphaMultiLeaf {
     uint8_t lastBlockCount;
 };
 
-// Pre-transformed render-space curve segment (64B SoA = 1 cache line, SSE2-ready)
-struct alignas(64) HotCurve {
-    alignas(16) float cpx[4];
-    alignas(16) float cpy[4];
-    alignas(16) float cpz[4];
-    float w0, w1;
-    float maxWidthEps;
-    uint32_t primAndFlags;  // bits 0..30 = primIndex; bit 31 = isCylinder
+// Keep MBVH8 segment packing, but intersect in the parent's object space.
+// A rescaled derivative from the split control points is not bit-equivalent.
+struct HotCurve {
+    const CurveCommon *parent;
+    Float uMin, uMax;
+    uint32_t material;
+
+    Curve Segment() const { return Curve(parent, uMin, uMax); }
 };
-static_assert(sizeof(HotCurve) == 64, "HotCurve must be 64 bytes");
 
 struct HotCurveMultiLeaf {
     int32_t firstCurve;
@@ -993,6 +992,13 @@ struct DirectCurveStorage {
             pstd::span<const Point3f>(parent.cpObj, 4), parent.width0, parent.width1,
             type, pstd::span<const Normal3f>(), st.renderFromObject, st.objectFromRender,
             st.reverseOrientation);
+    }
+
+    const CurveCommon *Parent(size_t i) const { return &commons[i]; }
+
+    void ReserveSegments(size_t n) {
+        curves.reserve(n);
+        primitives.reserve(n);
     }
 
     Primitive AddSegment(const CurveCommon *common, int seg, int nSub, Material mat) {
@@ -3136,264 +3142,6 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectTri8AlphaAn
     return IntersectTri8AlphaAnyHitTail(blk, am, candMask, e0, e1, e2, ray, rp, tMax);
 }
 
-#ifndef PBRT_CONSERVATIVE_FP
-struct HotCurveHit {
-    uint32_t primAndFlags;
-    float tHit;
-    float segS;
-    float hitWidth;
-    float ptCurveDist2;
-    Point3f pc;
-    Vector3f dpcdw;
-    Vector3f ex, ey, ez;
-};
-
-PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline float HMin4(__m128 v) {
-    __m128 shuf = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1));
-    __m128 m = _mm_min_ps(v, shuf);
-    shuf = _mm_movehl_ps(shuf, m);
-    return _mm_cvtss_f32(_mm_min_ss(m, shuf));
-}
-
-PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline float HMax4(__m128 v) {
-    __m128 shuf = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1));
-    __m128 m = _mm_max_ps(v, shuf);
-    shuf = _mm_movehl_ps(shuf, m);
-    return _mm_cvtss_f32(_mm_max_ss(m, shuf));
-}
-
-PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool OverlapsCurveRay4(
-    __m128 px, __m128 py, __m128 pz, float hw, float zm, float *outMinZ) {
-    if (HMin4(py) > hw || HMax4(py) < -hw)
-        return false;
-    if (HMin4(px) > hw || HMax4(px) < -hw)
-        return false;
-    float minZ = HMin4(pz);
-    if (minZ > zm + hw || HMax4(pz) < -hw)
-        return false;
-    *outMinZ = minZ;
-    return true;
-}
-
-PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline __m128 SecondDiffAbs4(
-    __m128 p, __m128 vNeg2, __m128 vSignMask) {
-    __m128 p1 = _mm_shuffle_ps(p, p, _MM_SHUFFLE(3, 3, 2, 1));
-    __m128 p2 = _mm_shuffle_ps(p, p, _MM_SHUFFLE(3, 3, 3, 2));
-    __m128 d2 = _mm_add_ps(_mm_fmadd_ps(vNeg2, p1, p), p2);
-    return _mm_andnot_ps(vSignMask, d2);
-}
-
-PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline void SubdivideBezier4(
-    __m128 p, __m128 &left, __m128 &right) {
-    const __m128 half = _mm_set1_ps(0.5f);
-    __m128 pSh1 = _mm_shuffle_ps(p, p, _MM_SHUFFLE(3, 3, 2, 1));  // [p1, p2, p3, p3]
-    __m128 q = _mm_mul_ps(_mm_add_ps(p, pSh1), half);             // [p01, p12, p23, p3]
-    __m128 qSh1 = _mm_shuffle_ps(q, q, _MM_SHUFFLE(3, 3, 2, 1));  // [p12, p23, p3, p3]
-    __m128 r = _mm_mul_ps(_mm_add_ps(q, qSh1), half);             // [p012, p123, ...]
-    __m128 rSh1 = _mm_shuffle_ps(r, r, _MM_SHUFFLE(1, 1, 1, 1));
-    __m128 mid = _mm_mul_ps(_mm_add_ps(r, rSh1), half);           // [pMid, ...]
-
-    __m128 l01 = _mm_unpacklo_ps(p, q);     // [p0, p01, p1, p12]
-    __m128 l23 = _mm_unpacklo_ps(r, mid);   // [p012, pMid, p123, pMid]
-    left = _mm_movelh_ps(l01, l23);         // [p0, p01, p012, pMid]
-    right = _mm_shuffle_ps(l23, q, _MM_SHUFFLE(3, 2, 2, 1));  // [pMid, p123, p23, p3]
-}
-
-// Outlined curve subdivision kernel (~1 KiB stack kept out of the 80% early-reject path!)
-PBRT_MBVH8_TARGET [[gnu::noinline]] static bool IntersectHotCurveSubdiv(
-    __m128 px0, __m128 py0, __m128 pz0, float w0, float w1, float maxWidthEps,
-    uint32_t primAndFlags, const Vector3f &ex, const Vector3f &ey, const Vector3f &rayEz,
-    float invRayLen, float zMax, float &tMax, HotCurveHit *bestHit) {
-    __m128 vSignMask = _mm_set1_ps(-0.0f);
-    __m128 vNeg2 = _mm_set1_ps(-2.f);
-    __m128 d2Max = _mm_max_ps(
-        SecondDiffAbs4(px0, vNeg2, vSignMask),
-        _mm_max_ps(SecondDiffAbs4(py0, vNeg2, vSignMask),
-                   SecondDiffAbs4(pz0, vNeg2, vSignMask)));
-    float L0 = _mm_cvtss_f32(
-        _mm_max_ss(d2Max, _mm_shuffle_ps(d2Max, d2Max, _MM_SHUFFLE(1, 1, 1, 1))));
-    int maxDepth = 0;
-    if (L0 > 0.f && maxWidthEps > 0.f) {
-        int r0 = Log2Int(1.41421356237f * 6.f * L0 / (8.f * maxWidthEps)) / 2;
-        maxDepth = Clamp(r0, 0, 10);
-    }
-
-    struct alignas(16) CurveStackItem {
-        __m128 px, py, pz;
-        float s0, s1;
-        float wa, wb;
-        int depth;
-    };
-    CurveStackItem stack[16];
-    stack[0] = {px0, py0, pz0, 0.f, 1.f, w0, w1, maxDepth};
-    int sp = 1;
-    bool hitAny = false;
-
-    while (sp > 0) {
-        CurveStackItem cur = stack[--sp];
-
-        if (cur.depth > 0) {
-            __m128 lx, rx, ly, ry, lz, rz;
-            SubdivideBezier4(cur.px, lx, rx);
-            SubdivideBezier4(cur.py, ly, ry);
-            SubdivideBezier4(cur.pz, lz, rz);
-
-            float sMid = 0.5f * (cur.s0 + cur.s1);
-            float wMid = 0.5f * (cur.wa + cur.wb);
-            float hw0 = 0.5f * std::max(cur.wa, wMid);
-            float hw1 = 0.5f * std::max(wMid, cur.wb);
-
-            float minZ0 = 0.f, minZ1 = 0.f;
-            bool ok0 = OverlapsCurveRay4(lx, ly, lz, hw0, zMax, &minZ0);
-            bool ok1 = OverlapsCurveRay4(rx, ry, rz, hw1, zMax, &minZ1);
-
-            if (ok0 && ok1) {
-                if (minZ0 <= minZ1) {
-                    stack[sp++] = {rx, ry, rz, sMid, cur.s1, wMid, cur.wb, cur.depth - 1};
-                    stack[sp++] = {lx, ly, lz, cur.s0, sMid, cur.wa, wMid, cur.depth - 1};
-                } else {
-                    stack[sp++] = {lx, ly, lz, cur.s0, sMid, cur.wa, wMid, cur.depth - 1};
-                    stack[sp++] = {rx, ry, rz, sMid, cur.s1, wMid, cur.wb, cur.depth - 1};
-                }
-            } else if (ok0) {
-                stack[sp++] = {lx, ly, lz, cur.s0, sMid, cur.wa, wMid, cur.depth - 1};
-            } else if (ok1) {
-                stack[sp++] = {rx, ry, rz, sMid, cur.s1, wMid, cur.wb, cur.depth - 1};
-            }
-            continue;
-        }
-
-        alignas(16) float cx[4], cy[4];
-        _mm_store_ps(cx, cur.px);
-        _mm_store_ps(cy, cur.py);
-
-        float edge = (cy[1] - cy[0]) * -cy[0] + cx[0] * (cx[0] - cx[1]);
-        if (edge < 0.f)
-            continue;
-        edge = (cy[2] - cy[3]) * -cy[3] + cx[3] * (cx[3] - cx[2]);
-        if (edge < 0.f)
-            continue;
-
-        float segDx = cx[3] - cx[0];
-        float segDy = cy[3] - cy[0];
-        float denom = segDx * segDx + segDy * segDy;
-        if (denom == 0.f)
-            continue;
-        float w = (-cx[0] * segDx - cy[0] * segDy) / denom;
-
-        float s = Clamp(Lerp(w, cur.s0, cur.s1), cur.s0, cur.s1);
-        float hitWidth = Lerp(s, w0, w1);
-
-        float wc = Clamp(w, 0.f, 1.f);
-        float iw = 1.f - wc;
-        // Defer pc.z and dpcdw until x^2 + y^2 <= 0.25 * hitWidth^2
-        float q0x = iw * cx[0] + wc * cx[1];
-        float q1x = iw * cx[1] + wc * cx[2];
-        float q2x = iw * cx[2] + wc * cx[3];
-        float r0x = iw * q0x + wc * q1x;
-        float r1x = iw * q1x + wc * q2x;
-        float pcx = iw * r0x + wc * r1x;
-
-        float q0y = iw * cy[0] + wc * cy[1];
-        float q1y = iw * cy[1] + wc * cy[2];
-        float q2y = iw * cy[2] + wc * cy[3];
-        float r0y = iw * q0y + wc * q1y;
-        float r1y = iw * q1y + wc * q2y;
-        float pcy = iw * r0y + wc * r1y;
-
-        float ptCurveDist2 = Sqr(pcx) + Sqr(pcy);
-        if (ptCurveDist2 > Sqr(hitWidth) * 0.25f)
-            continue;
-
-        alignas(16) float cz[4];
-        _mm_store_ps(cz, cur.pz);
-        float q0z = iw * cz[0] + wc * cz[1];
-        float q1z = iw * cz[1] + wc * cz[2];
-        float q2z = iw * cz[2] + wc * cz[3];
-        float r0z = iw * q0z + wc * q1z;
-        float r1z = iw * q1z + wc * q2z;
-        float pcz = iw * r0z + wc * r1z;
-
-        if (pcz < 0.f || pcz > zMax)
-            continue;
-
-        if (!bestHit)
-            return true;
-
-        float tHit = pcz * invRayLen;
-        if (tHit >= tMax)
-            continue;
-
-        tMax = tHit;
-        zMax = pcz;
-        Vector3f dpcdw(3.f * (r1x - r0x), 3.f * (r1y - r0y), 3.f * (r1z - r0z));
-        if (LengthSquared(dpcdw) == 0.f)
-            dpcdw = Vector3f(cx[3] - cx[0], cy[3] - cy[0], cz[3] - cz[0]);
-        bestHit->primAndFlags = primAndFlags;
-        bestHit->tHit = tHit;
-        bestHit->segS = s;
-        bestHit->hitWidth = hitWidth;
-        bestHit->ptCurveDist2 = ptCurveDist2;
-        bestHit->pc = Point3f(pcx, pcy, pcz);
-        bestHit->dpcdw = dpcdw;
-        bestHit->ex = ex;
-        bestHit->ey = ey;
-        bestHit->ez = rayEz;
-        hitAny = true;
-    }
-    return hitAny;
-}
-
-// Single-cache-line 64B SoA render-space HotCurve intersection (Y-first SSE2 early reject)
-PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectHotCurve(
-    const HotCurve &hc, const Ray &ray, float rayLen, float invRayLen,
-    const Vector3f &rayEz, float &tMax, HotCurveHit *bestHit) {
-    Vector3f c03(hc.cpx[3] - hc.cpx[0], hc.cpy[3] - hc.cpy[0], hc.cpz[3] - hc.cpz[0]);
-    Vector3f dyRaw = Cross(rayEz, c03);
-    float dyLen2 = LengthSquared(dyRaw);
-    Vector3f ex, ey;
-    if (dyLen2 > 0.f) [[likely]] {
-        ey = dyRaw * (1.f / std::sqrt(dyLen2));
-        ex = Cross(ey, rayEz);
-    } else {
-        Vector3f dx;
-        CoordinateSystem(rayEz, &dx, &ey);
-        ex = Cross(dx, rayEz);
-        ey = Cross(rayEz, ex);
-    }
-
-    __m128 vx = _mm_sub_ps(_mm_load_ps(hc.cpx), _mm_set1_ps(ray.o.x));
-    __m128 vy = _mm_sub_ps(_mm_load_ps(hc.cpy), _mm_set1_ps(ray.o.y));
-    __m128 vz = _mm_sub_ps(_mm_load_ps(hc.cpz), _mm_set1_ps(ray.o.z));
-
-    float hw0 = std::max(hc.w0, hc.w1) * 0.5f;
-
-    // Y-first projection (perpendicular to curve chord -> rejects majority immediately)
-    __m128 py = _mm_fmadd_ps(
-        _mm_set1_ps(ey.z), vz,
-        _mm_fmadd_ps(_mm_set1_ps(ey.y), vy, _mm_mul_ps(_mm_set1_ps(ey.x), vx)));
-    if (HMin4(py) > hw0 || HMax4(py) < -hw0)
-        return false;
-
-    __m128 px = _mm_fmadd_ps(
-        _mm_set1_ps(ex.z), vz,
-        _mm_fmadd_ps(_mm_set1_ps(ex.y), vy, _mm_mul_ps(_mm_set1_ps(ex.x), vx)));
-    if (HMin4(px) > hw0 || HMax4(px) < -hw0)
-        return false;
-
-    __m128 pz = _mm_fmadd_ps(
-        _mm_set1_ps(rayEz.z), vz,
-        _mm_fmadd_ps(_mm_set1_ps(rayEz.y), vy, _mm_mul_ps(_mm_set1_ps(rayEz.x), vx)));
-    float zMax = rayLen * tMax;
-    if (HMin4(pz) > zMax + hw0 || HMax4(pz) < -hw0)
-        return false;
-
-    return IntersectHotCurveSubdiv(px, py, pz, hc.w0, hc.w1, hc.maxWidthEps,
-                                   hc.primAndFlags, ex, ey, rayEz, invRayLen, zMax, tMax,
-                                   bestHit);
-}
-#endif
-
 // HotInstance ray transform (uses hot cache line 0 objFromRender[3][4])
 PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline Ray TransformHotInstanceRay(
     const HotInstance &inst, const Ray &r, float &tMaxObj) {
@@ -3533,6 +3281,15 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
     const bool hasDirectCurves = (directCurves != nullptr && directSegCount > 0);
     const bool isAllDirectCurves = hasDirectCurves && primitives.empty();
 #ifndef PBRT_CONSERVATIVE_FP
+    // Allocate once before parallel leaf emission. Generic and packed leaves
+    // may share a parent; neither may point into the temporary input batch.
+    if (hasDirectCurves) {
+        directCurveStorage = std::make_unique<DirectCurveStorage>(directCurves->Size(), 0);
+        for (size_t i = 0; i < directCurves->Size(); ++i) {
+            const auto &parent = (*directCurves)[i];
+            directCurveStorage->AddParent(parent, directCurves->states[parent.stateIdx]);
+        }
+    }
     const bool allowHotCurves = !curveMaterials.empty();
     const bool allowGenericHotCurves =
         allowHotCurves && (curveMaterials.size() < (1u << 19));
@@ -3911,45 +3668,10 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
                         segIdx = int(k - size_t(parentSegPrefix[parentIdx]));
                     }
                     const DirectCurveParent &parent = (*directCurves)[parentIdx];
-                    const DirectCurveState &st = directCurves->states[parent.stateIdx];
-                    const int sd = int(parent.splitDepth);
-                    const int nSub = 1 << sd;
-                    const Float uMin = segIdx / Float(nSub);
-                    const Float uMax = (segIdx + 1) / Float(nSub);
-                    pstd::array<Point3f, 4> seg =
-                        (uMin == 0.f && uMax == 1.f)
-                            ? pstd::array<Point3f, 4>{parent.cpObj[0], parent.cpObj[1],
-                                                      parent.cpObj[2], parent.cpObj[3]}
-                            : CubicBezierControlPoints(
-                                  pstd::span<const Point3f>(parent.cpObj, 4), uMin, uMax);
-                    HotCurve hc{};
-                    if (st.isIdentityTransform) {
-                        for (int j = 0; j < 4; ++j) {
-                            hc.cpx[j] = seg[j].x;
-                            hc.cpy[j] = seg[j].y;
-                            hc.cpz[j] = seg[j].z;
-                        }
-                    } else {
-                        for (int j = 0; j < 4; ++j) {
-                            Point3f p = (*st.renderFromObject)(seg[j]);
-                            hc.cpx[j] = p.x;
-                            hc.cpy[j] = p.y;
-                            hc.cpz[j] = p.z;
-                        }
-                    }
-                    hc.w0 = st.uniformScale * Lerp(uMin, parent.width0, parent.width1);
-                    hc.w1 = st.uniformScale * Lerp(uMax, parent.width0, parent.width1);
-                    hc.maxWidthEps =
-                        st.uniformScale * std::max(parent.width0, parent.width1) * 0.05f;
-                    uint32_t matIdx = directStateMatIdx[parent.stateIdx];
-                    hc.primAndFlags =
-                        (matIdx & 0x7FFFFu) |
-                        (uint32_t(segIdx & 0x7Fu) << 19) |
-                        (uint32_t(sd & 7) << 26) |
-                        (!st.isIdentityTransform ? 0x20000000u : 0u) |
-                        (st.reverseOrientation ? 0x40000000u : 0u) |
-                        (parent.isCylinder ? 0x80000000u : 0u);
-                    hotCurves[cur.nHotCurves++] = hc;
+                    Float count = Float(1 << parent.splitDepth);
+                    hotCurves[cur.nHotCurves++] = {directCurveStorage->Parent(parentIdx),
+                                                   segIdx / count, (segIdx + 1) / count,
+                                                   directStateMatIdx[parent.stateIdx]};
                     continue;
                 }
                 const Curve *curve = nullptr;
@@ -3958,40 +3680,8 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
                 int sd = 0, segIdx = 0;
                 ExtractEligibleCurve(primitives[size_t(pi) - directSegCount], &curve,
                                      &scale, &mat, &sd, &segIdx);
-                const CurveCommon *common = curve->GetCommon();
-                pstd::array<Point3f, 4> seg =
-                    (curve->UMin() == 0.f && curve->UMax() == 1.f)
-                        ? pstd::array<Point3f, 4>{common->cpObj[0], common->cpObj[1],
-                                                  common->cpObj[2], common->cpObj[3]}
-                        : CubicBezierControlPoints(pstd::span<const Point3f>(common->cpObj),
-                                                   curve->UMin(), curve->UMax());
-                HotCurve hc{};
-                if (common->isIdentityTransform) {
-                    for (int j = 0; j < 4; ++j) {
-                        hc.cpx[j] = seg[j].x;
-                        hc.cpy[j] = seg[j].y;
-                        hc.cpz[j] = seg[j].z;
-                    }
-                } else {
-                    for (int j = 0; j < 4; ++j) {
-                        Point3f p = (*common->renderFromObject)(seg[j]);
-                        hc.cpx[j] = p.x;
-                        hc.cpy[j] = p.y;
-                        hc.cpz[j] = p.z;
-                    }
-                }
-                hc.w0 = scale * Lerp(curve->UMin(), common->width[0], common->width[1]);
-                hc.w1 = scale * Lerp(curve->UMax(), common->width[0], common->width[1]);
-                hc.maxWidthEps = scale * common->maxWidth * 0.05f;
-                uint32_t matIdx = findCurveMatIdx(mat);
-                hc.primAndFlags =
-                    (matIdx & 0x7FFFFu) |
-                    (uint32_t(segIdx & 0x7Fu) << 19) |
-                    (uint32_t(sd & 7) << 26) |
-                    (!common->isIdentityTransform ? 0x20000000u : 0u) |
-                    (common->reverseOrientation ? 0x40000000u : 0u) |
-                    (common->type == CurveType::Cylinder ? 0x80000000u : 0u);
-                hotCurves[cur.nHotCurves++] = hc;
+                hotCurves[cur.nHotCurves++] = {curve->GetCommon(), curve->UMin(),
+                                               curve->UMax(), findCurveMatIdx(mat)};
             }
             if (nPrims <= 15) {
                 outChild = firstCurve;
@@ -4349,7 +4039,6 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
     }
 
     hasTri8 = !tri8Verts.empty() || !tri8AlphaVerts.empty();
-    hasHotCurves = !hotCurves.empty();
     hasCachedNullMaterial = true;
     rootIsLeafOnly = false;
     if (mbvhNodes.size() == 1) {
@@ -4386,9 +4075,7 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
                     ++nDirectGeneric;
         }
         if (nDirectGeneric > 0)
-            directCurveStorage = std::make_unique<DirectCurveStorage>(
-                std::min(nDirectGeneric, directCurves->Size()), nDirectGeneric);
-        std::unordered_map<size_t, CurveCommon *> directParentCommons;
+            directCurveStorage->ReserveSegments(nDirectGeneric);
 #endif
         for (int &pi : genericPrimIndices) {
             int newIdx = int(compactPrims.size());
@@ -4409,13 +4096,9 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
                     segIdx = int(k - size_t(parentSegPrefix[parentIdx]));
                 }
                 const DirectCurveParent &parent = (*directCurves)[parentIdx];
-                const DirectCurveState &st = directCurves->states[parent.stateIdx];
-                auto [it, inserted] = directParentCommons.emplace(parentIdx, nullptr);
-                if (inserted)
-                    it->second = directCurveStorage->AddParent(parent, st);
                 int nSub = 1 << int(parent.splitDepth);
                 Material mat = curveMaterials[directStateMatIdx[parent.stateIdx]];
-                gp = directCurveStorage->AddSegment(it->second, segIdx, nSub, mat);
+                gp = directCurveStorage->AddSegment(directCurveStorage->Parent(parentIdx), segIdx, nSub, mat);
             } else {
                 gp = primitives[size_t(pi) - directSegCount];
             }
@@ -4487,13 +4170,7 @@ PBRT_MBVH8_TARGET void BVHAggregate::prefetchChildMBVH8(int32_t idx,
 
 PBRT_MBVH8_TARGET bool BVHAggregate::testLeafAnyMBVH8(
     int32_t idx, uint8_t packedType, const Ray &ray, Float tMax,
-    const RayTriPrecomp &triPrecomp, float rayLen, float invRayLen,
-    const Vector3f &rayEz) const {
-#ifdef PBRT_CONSERVATIVE_FP
-    (void)rayLen;
-    (void)invRayLen;
-    (void)rayEz;
-#endif
+    const RayTriPrecomp &triPrecomp) const {
     uint8_t tag = packedType & 0x0Fu;
     if (tag == MBVH8_TRI8_SINGLE) {
         return IntersectTri8Any(tri8Verts[idx], packedType >> 4, ray, triPrecomp, tMax);
@@ -4538,10 +4215,8 @@ PBRT_MBVH8_TARGET bool BVHAggregate::testLeafAnyMBVH8(
             first = cl.firstCurve;
             cnt = cl.numCurves;
         }
-        float tLim = tMax;
         for (int i = 0; i < cnt; ++i) {
-            if (IntersectHotCurve(hotCurves[first + i], ray, rayLen, invRayLen, rayEz,
-                                  tLim, nullptr))
+            if (hotCurves[first + i].Segment().IntersectP(ray, tMax))
                 return true;
         }
         return false;
@@ -4592,7 +4267,6 @@ enum : uint8_t {
     MBVH8_HIT_NONE      = 0,
     MBVH8_HIT_TRI       = 1,
     MBVH8_HIT_TRI_ALPHA = 2,
-    MBVH8_HIT_CURVE     = 3,
     MBVH8_HIT_BLP       = 4,
     MBVH8_HIT_GENERIC   = 5,
 };
@@ -4617,21 +4291,6 @@ struct MBVH8RawHit {
             int32_t blockIdx;
             int32_t lane;
         } tri;
-#ifndef PBRT_CONSERVATIVE_FP
-        struct {
-            int32_t curveIdx;
-            uint32_t primAndFlags;
-            float tHit;
-            float segS;
-            float hitWidth;
-            float ptCurveDist2;
-            float pc[3];
-            float dpcdw[3];
-            float ex[3];
-            float ey[3];
-            float ez[3];
-        } curve;
-#endif
         struct {
             float u, v, t;
             int32_t quadIdx;
@@ -4642,38 +4301,6 @@ static_assert(std::is_trivially_copyable_v<MBVH8RawHit>,
               "MBVH8RawHit must be trivially copyable");
 static_assert(std::is_trivially_default_constructible_v<MBVH8RawHit>,
               "MBVH8RawHit must be trivially default-constructible");
-
-#ifndef PBRT_CONSERVATIVE_FP
-static inline void StoreHotCurveRawHit(MBVH8RawHit &hit, const BVHAggregate *owner,
-                                       int curveIdx, float curTMax,
-                                       const HotCurveHit &ch) {
-    hit.owner = owner;
-    hit.t = curTMax;
-    hit.kind = MBVH8_HIT_CURVE;
-    hit.instDepth = 0;
-    hit.u.curve.curveIdx = curveIdx;
-    hit.u.curve.primAndFlags = ch.primAndFlags;
-    hit.u.curve.tHit = ch.tHit;
-    hit.u.curve.segS = ch.segS;
-    hit.u.curve.hitWidth = ch.hitWidth;
-    hit.u.curve.ptCurveDist2 = ch.ptCurveDist2;
-    hit.u.curve.pc[0] = ch.pc.x;
-    hit.u.curve.pc[1] = ch.pc.y;
-    hit.u.curve.pc[2] = ch.pc.z;
-    hit.u.curve.dpcdw[0] = ch.dpcdw.x;
-    hit.u.curve.dpcdw[1] = ch.dpcdw.y;
-    hit.u.curve.dpcdw[2] = ch.dpcdw.z;
-    hit.u.curve.ex[0] = ch.ex.x;
-    hit.u.curve.ex[1] = ch.ex.y;
-    hit.u.curve.ex[2] = ch.ex.z;
-    hit.u.curve.ey[0] = ch.ey.x;
-    hit.u.curve.ey[1] = ch.ey.y;
-    hit.u.curve.ey[2] = ch.ey.z;
-    hit.u.curve.ez[0] = ch.ez.x;
-    hit.u.curve.ez[1] = ch.ez.y;
-    hit.u.curve.ez[2] = ch.ez.z;
-}
-#endif
 
 // Use the original, unquantized positions of the winning lane. The indexed
 // mesh still supplies the UVs, normals, tangents and face index.
@@ -4751,65 +4378,6 @@ static inline SurfaceInteraction MaterializeTriangle(const TriangleMesh *mesh,
         }
         si = ShapeIntersection{intr, ti.t};
     }
-#ifndef PBRT_CONSERVATIVE_FP
-    else if (hit.kind == MBVH8_HIT_CURVE) {
-        const auto &c = hit.u.curve;
-        const HotCurve &hc = owner->hotCurves[c.curveIdx];
-        uint32_t meta = hc.primAndFlags;
-        bool isCyl = (meta & 0x80000000u) != 0;
-        bool revOrient = (meta & 0x40000000u) != 0;
-        bool hasXform = (meta & 0x20000000u) != 0;
-        int sd = int((meta >> 26) & 7u);
-        int segIdx = int((meta >> 19) & 0x7Fu);
-        uint32_t matIdx = meta & 0x7FFFFu;
-        Material mat = owner->curveMaterials[matIdx];
-
-        int nSub = 1 << sd;
-        Float invNSub = Float(1) / Float(nSub);
-        Float uMin = Float(segIdx) * invNSub;
-        Float uMax = Float(segIdx + 1) * invNSub;
-        Float u = Clamp(Lerp(c.segS, uMin, uMax), uMin, uMax);
-        Float ptCurveDist = std::sqrt(c.ptCurveDist2);
-        Float edgeFunc = c.dpcdw[0] * -c.pc[1] + c.pc[0] * c.dpcdw[1];
-        Float v = (edgeFunc > 0) ? 0.5f + ptCurveDist / c.hitWidth
-                                 : 0.5f - ptCurveDist / c.hitWidth;
-
-        Point3f segCp[4] = {
-            Point3f(hc.cpx[0], hc.cpy[0], hc.cpz[0]),
-            Point3f(hc.cpx[1], hc.cpy[1], hc.cpz[1]),
-            Point3f(hc.cpx[2], hc.cpy[2], hc.cpz[2]),
-            Point3f(hc.cpx[3], hc.cpy[3], hc.cpz[3]),
-        };
-        Vector3f dpdu;
-        EvaluateCubicBezier(pstd::MakeConstSpan(segCp), c.segS, &dpdu);
-        dpdu *= Float(nSub);
-        DCHECK_NE(Vector3f(0, 0, 0), dpdu);
-
-        Vector3f ex(c.ex[0], c.ex[1], c.ex[2]);
-        Vector3f ey(c.ey[0], c.ey[1], c.ey[2]);
-        Vector3f ez(c.ez[0], c.ez[1], c.ez[2]);
-        Vector3f dpduPlane(Dot(ex, dpdu), Dot(ey, dpdu), Dot(ez, dpdu));
-        Vector3f dpdvPlane =
-            Normalize(Vector3f(-dpduPlane.y, dpduPlane.x, 0)) * c.hitWidth;
-        if (isCyl) {
-            Float rad = Radians(Lerp(v, Float(-90), Float(90)));
-            Vector3f axis = Normalize(dpduPlane);
-            dpdvPlane =
-                dpdvPlane * std::cos(rad) + Cross(axis, dpdvPlane) * std::sin(rad);
-        }
-        Vector3f dpdv = ex * dpdvPlane.x + ey * dpdvPlane.y + ez * dpdvPlane.z;
-
-        Point3f pHit = localRay(c.tHit);
-        Vector3f pError(c.hitWidth, c.hitWidth, c.hitWidth);
-        if (hasXform)
-            pError += gamma(3) * Abs(Vector3f(pHit));
-        Point3fi pi(pHit, pError);
-        SurfaceInteraction intr(pi, {u, v}, -ez, dpdu, dpdv, Normal3f(), Normal3f(),
-                                localRay.time, revOrient);
-        intr.SetIntersectionProperties(mat, nullptr, nullptr, localRay.medium);
-        si = ShapeIntersection{intr, c.tHit};
-    }
-#endif
     else if (hit.kind == MBVH8_HIT_BLP) {
         const HotQuad &q = owner->hotQuads[hit.u.blp.quadIdx];
         SurfaceInteraction intr = BilinearPatch::InteractionFromIntersection(
@@ -4897,9 +4465,6 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH
     }
 #ifndef PBRT_CONSERVATIVE_FP
     else if (tag == MBVH8_CURVE_LEAF) {
-        float rayLen = Length(ray.d);
-        float invRayLen = 1.f / rayLen;
-        Vector3f rayEz = ray.d * invRayLen;
         int cnt = packedType >> 4;
         int first = idx;
         if (cnt == 0) {
@@ -4907,11 +4472,16 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectExtendedLeafMBVH
             first = cl.firstCurve;
             cnt = cl.numCurves;
         }
-        HotCurveHit ch;
         for (int i = 0; i < cnt; ++i) {
-            if (IntersectHotCurve(hotCurves[first + i], ray, rayLen, invRayLen, rayEz,
-                                  curTMax, &ch)) {
-                StoreHotCurveRawHit(hit, this, first + i, curTMax, ch);
+            const HotCurve &segment = hotCurves[first + i];
+            if (auto si = segment.Segment().Intersect(ray, curTMax)) {
+                si->intr.SetIntersectionProperties(curveMaterials[segment.material],
+                                                   nullptr, nullptr, ray.medium);
+                *genericSi = si;
+                hit.owner = this;
+                hit.t = curTMax = si->tHit;
+                hit.kind = MBVH8_HIT_GENERIC;
+                hit.instDepth = 0;
                 hitAny = true;
             }
         }
@@ -5313,16 +4883,6 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
     if (hasTri8)
         triPrecomp = MakeRayTriPrecomp(ray);
 
-#ifndef PBRT_CONSERVATIVE_FP
-    float rayLen = 0.f, invRayLen = 0.f;
-    Vector3f rayEz;
-    if (hasHotCurves) {
-        rayLen = Length(ray.d);
-        invRayLen = 1.f / rayLen;
-        rayEz = ray.d * invRayLen;
-    }
-#endif
-
     struct StackItem {
         int32_t index;
         uint8_t type;
@@ -5572,24 +5132,6 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectMBVH8Raw(
                     }
                 }
             }
-#ifndef PBRT_CONSERVATIVE_FP
-            else if (curTag == MBVH8_CURVE_LEAF) {
-                int cnt = curType >> 4;
-                int first = curIdx;
-                if (cnt == 0) {
-                    const HotCurveMultiLeaf &cl = hotCurveMultiLeaves[curIdx];
-                    first = cl.firstCurve;
-                    cnt = cl.numCurves;
-                }
-                HotCurveHit ch;
-                for (int i = 0; i < cnt; ++i) {
-                    if (IntersectHotCurve(hotCurves[first + i], ray, rayLen, invRayLen,
-                                          rayEz, curTMax, &ch)) {
-                        StoreHotCurveRawHit(hit, this, first + i, curTMax, ch);
-                    }
-                }
-            }
-#endif
             else {
                 intersectExtendedLeafMBVH8(curIdx, curType, ray, curTMax, triPrecomp,
                                            hit, genericSi);
@@ -5775,21 +5317,11 @@ PBRT_MBVH8_TARGET [[gnu::noinline]] bool BVHAggregate::intersectPMBVH8LeafOnlyRo
     if (hasTri8)
         triPrecomp = MakeRayTriPrecomp(ray);
 
-    float rayLen = 0.f, invRayLen = 0.f;
-    Vector3f rayEz;
-#ifndef PBRT_CONSERVATIVE_FP
-    if (hasHotCurves) {
-        rayLen = Length(ray.d);
-        invRayLen = 1.f / rayLen;
-        rayEz = ray.d * invRayLen;
-    }
-#endif
-
     while (hitMask) {
         int lane = __builtin_ctz(hitMask);
         hitMask &= hitMask - 1;
         if (testLeafAnyMBVH8(node->child[lane], node->childType[lane], ray, tMax,
-                             triPrecomp, rayLen, invRayLen, rayEz))
+                             triPrecomp))
             return true;
     }
     return false;
@@ -5826,16 +5358,6 @@ PBRT_MBVH8_TARGET bool BVHAggregate::intersectPMBVH8(const Ray &ray, Float tMax)
     RayTriPrecomp triPrecomp;
     if (hasTri8)
         triPrecomp = MakeRayTriPrecomp(ray);
-
-    float rayLen = 0.f, invRayLen = 0.f;
-    Vector3f rayEz;
-#ifndef PBRT_CONSERVATIVE_FP
-    if (hasHotCurves) {
-        rayLen = Length(ray.d);
-        invRayLen = 1.f / rayLen;
-        rayEz = ray.d * invRayLen;
-    }
-#endif
 
     struct StackItem {
         int32_t index;
@@ -5999,7 +5521,7 @@ PBRT_MBVH8_TARGET bool BVHAggregate::intersectPMBVH8(const Ray &ray, Float tMax)
                             stack[sp++] = {node->child[i0], ct};
                         }
                     } else if (testLeafAnyMBVH8(node->child[i0], ct, ray, tMax,
-                                                triPrecomp, rayLen, invRayLen, rayEz)) {
+                                                triPrecomp)) {
                         bvhNodesVisited += nodesVisited;
                         return true;
                     }
@@ -6017,8 +5539,7 @@ PBRT_MBVH8_TARGET bool BVHAggregate::intersectPMBVH8(const Ray &ray, Float tMax)
         } else {
             if (sp > 0)
                 prefetchChildMBVH8(stack[sp - 1].index, stack[sp - 1].type);
-            if (testLeafAnyMBVH8(curIdx, curType, ray, tMax, triPrecomp, rayLen,
-                                 invRayLen, rayEz)) {
+            if (testLeafAnyMBVH8(curIdx, curType, ray, tMax, triPrecomp)) {
                 bvhNodesVisited += nodesVisited;
                 return true;
             }

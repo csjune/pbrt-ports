@@ -76,6 +76,49 @@ TEST(BVHAggregate, MaterializedDirectCurves) {
     EXPECT_TRUE(bool(kd->Intersect(ray, Infinity)));
 }
 
+TEST(BVHAggregate, PackedCurveReference) {
+    // Non-unit ray, varying width and a split parent. Reference values from v4
+    // Curve::Intersect (the parent derivative is not the segment derivative).
+    Transform id;
+    Point3f cp[] = {{-1.f, 0.f, 0.f}, {-0.4f, 0.35f, 0.3f},
+                    {0.4f, -0.2f, -0.1f}, {1.f, 0.f, 0.2f}};
+    for (bool cylinder : {false, true}) {
+        DirectCurveState state;
+        state.renderFromObject = state.objectFromRender = &id;
+        DirectCurveBatch batch;
+        batch.PushParent(cp, 0.25f, 0.08f, batch.InternState(state), 2, cylinder);
+        BVHAggregate bvh({}, 1, BVHAggregate::SplitMethod::SAH, std::move(batch),
+                         {nullptr});
+        CurveCommon parent({cp, 4}, 0.25f, 0.08f,
+                           cylinder ? CurveType::Cylinder : CurveType::Flat, {}, &id,
+                           &id, false);
+        for (int i = 0; i != 8; ++i) {
+            Ray ray({-0.37f, 0.14f + i * 0.025f, -1.5f}, {0.17f, -0.08f, 1.2f});
+            auto hit = bvh.Intersect(ray, Infinity);
+            EXPECT_EQ(bool(hit), i < 6);
+            EXPECT_EQ(bvh.IntersectP(ray, Infinity), i < 6);
+            if (!hit) continue;
+            auto generic = Curve(&parent, 0.25f, 0.5f).Intersect(ray, Infinity);
+            ASSERT_TRUE(bool(generic));
+            EXPECT_EQ(hit->tHit, generic->tHit);
+            EXPECT_EQ(hit->intr.uv, generic->intr.uv);
+            EXPECT_EQ(hit->intr.dpdu, generic->intr.dpdu);
+            EXPECT_EQ(hit->intr.dpdv, generic->intr.dpdv);
+            EXPECT_FALSE(bvh.IntersectP(ray, hit->tHit - 0.00001f));
+            EXPECT_TRUE(bvh.IntersectP(ray, hit->tHit + 0.00001f));
+            if (i == 0) {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+                EXPECT_EQ(hit->tHit, 0x1.56c1a2881f44ap+0);
+                EXPECT_EQ(hit->intr.dpdu.x, 0x1.0c1ea3ed7dbcap+1);
+#else
+                EXPECT_EQ(hit->tHit, 0x1.56c1ap+0f);
+                EXPECT_EQ(hit->intr.dpdu.x, 0x1.0c1ea4p+1f);
+#endif
+            }
+        }
+    }
+}
+
 TEST(BVHAggregate, PackedMeshPositions) {
     // Two distinct owners (e.g. a render mesh and a sampleable shape) share
     // exactly one allocation. Dropping the former must not invalidate the latter.

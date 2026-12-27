@@ -312,3 +312,30 @@ same inputs as #199; all decoded RGB values were finite.
 | sssdragon | 16 | −0.002873% | 0.009192 | 0.036033 |
 | zero-day | 16 | −0.075727% | 0.036922 | 0.107358 |
 | kroken | 4 | +0.100897% | 0.096838 | 0.209838 |
+
+### Packed curve intersection (#265)
+
+C++ and v4o retain MBVH8 segment references, but now store the parent and
+parameter interval for both direct and generic inputs. Both regular and shadow
+queries use the same object-space projection and recursive curve tests as v4.
+The hit uses the derivative of the original parent, not a rescaled derivative
+of a rounded subcurve. The packed/generic regression covers flat and cylinder
+curves, varying width, a non-unit ray and shadow cutoffs on either side of the
+reference distance. It failed before the change. No performance claim is made.
+
+Same full-resolution 64×64 windows, linear RGB MAE vs v4, before → after:
+
+| Scene, origin, spp | Seed | v4o | C++ |
+|---|---:|---:|---:|
+| hair (192,320), 2 | 0 | 1.233404 → 0.146370 | 1.235980 → 0.336254 |
+| hair (192,320), 2 | 1 | 1.299695 → 0.142624 | 1.289438 → 0.304239 |
+| bunny-fur (768,128), 8 | 0 | 0.378160 → 0.235429 | 0.377842 → 0.299409 |
+| bunny-fur (768,128), 8 | 1 | 0.374771 → 0.234636 | 0.380507 → 0.299061 |
+
+Both precisions passed unit tests and the two 49-scene budgets (392 comparisons
+across these ports); all outputs were finite. On a separate 48×32 diffuse,
+16 spp, split-depth-2 flat/cylinder probe rotated 12 degrees, both now match
+v4 pixel-for-pixel in both precisions. Before, FP32 MAE was 0.00016009, also
+observed in C# (FP64 exact). C and Zig measured ~0.00019474, LL ~0.00016030
+in both precisions. These are separate implementations; image differences alone
+do not identify which operation diverges. The real hair windows still differ.

@@ -342,9 +342,7 @@ class BVHAggregate {
         const Ray &ray, Float tMax) const;
     PBRT_MBVH8_TARGET bool testLeafAnyMBVH8(int32_t idx, uint8_t packedType,
                                             const Ray &ray, Float tMax,
-                                            const RayTriPrecomp &triPrecomp,
-                                            float rayLen, float invRayLen,
-                                            const Vector3f &rayEz) const;
+                                            const RayTriPrecomp &triPrecomp) const;
     PBRT_MBVH8_TARGET void prefetchChildMBVH8(int32_t idx, uint8_t packedType) const;
 #endif
 #ifndef PBRT_BVH_MBVH8_STATIC
@@ -380,7 +378,6 @@ class BVHAggregate {
     std::vector<GenericLeaf> genericLeaves;
     std::vector<int> genericPrimIndices;
     bool hasTri8 = false;
-    bool hasHotCurves = false;
     bool rootIsLeafOnly = false;
     bool hasCachedNullMaterial = false;
     bool cachedNullMaterial = false;

@@ -96,7 +96,7 @@ declare i1 @llvm.expect.i1(i1, i1)
 declare i64 @lml_time_monotonic_ns()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
 declare void @pbrt_exr_set_default_render_time_sec(float)
-declare float @lml_logf(float) memory(none)
+declare double @lml_log(double) memory(none)
 declare float @llvm.fma.f32(float, float, float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @pbrt_clampf(float, float, float) memory(none)
@@ -259,12 +259,17 @@ entry:
 
 ; v4 util/math.h ErfInv (https://stackoverflow.com/a/49743348). The standard
 ; library variant clamps the tails, which changes small steps near u = 0 or 1.
-define internal float @mlt_erf_inv(float %a) nounwind memory(none) {
+define dso_local float @pbrt_mlt_erf_inv(float %a) nounwind memory(none) {
 entry:
   %neg = fneg float %a
   %r = call float @llvm.fma.f32(float %a, float %neg, float 1.0)
   %arg = call float @llvm.maxnum.f32(float %r, float f0x00800000)
-  %t = call float @lml_logf(float %arg)
+  ; CPU ErfInv consumes one rounded binary32 logarithm. A one-ulp error
+  ; in the fast logf kernel perturbs primary samples (#201). Round the
+  ; wider kernel here, before evaluating the original float polynomial.
+  %arg_d = fpext float %arg to double
+  %log_d = call double @lml_log(double %arg_d)
+  %t = fptrunc double %log_d to float
   %outer = fcmp olt float %t, -6.125
   br i1 %outer, label %tail, label %middle
 
@@ -299,7 +304,7 @@ entry:
   %us = call float @pbrt_rng_uniform_f32(ptr %rng_p)
   %e0.mul = fmul float 2.0, %us
   %e0 = fadd float -1.0, %e0.mul
-  %ei = call float @mlt_erf_inv(float %e0)
+  %ei = call float @pbrt_mlt_erf_inv(float %e0)
   %d0 = fmul float f0x3FB504F3, %eff_sig ; sqrt(2) * eff_sig
   %delta = fmul float %d0, %ei
   %v1 = fadd float %v_in, %delta

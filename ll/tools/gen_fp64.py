@@ -1655,6 +1655,9 @@ def patch_test_phase6_ll(text: str) -> str:
 
 def patch_test_phase7_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # CPU v4 uses a different inverse-erf algorithm for double.
+    s = must_replace(s, "%inv_ok = fcmp oeq double %inv, f0xBFEA540700000000",
+                     "%inv_ok = fcmp oeq double %inv, f0xBFEA54071D0B3C4E", "MLT ErfInv")
     s = must_replace(
         s,
         "  %hdr_zero = fcmp oeq double %hdr_p, 0.0",
@@ -3676,14 +3679,14 @@ def patch_bdpt_ll(text: str) -> str:
 def patch_mlt_ll(text: str) -> str:
     s = generic_transform(text)
     s = "declare double @lml_erfinv(double) nounwind memory(none)\n" + s
-    pat = r"define internal double @mlt_erf_inv\(double %a\) nounwind memory\(none\) \{.*?\n\}"
-    new_body = """define internal double @mlt_erf_inv(double %a) nounwind memory(none) {
+    pat = r"define dso_local double @pbrt_mlt_erf_inv\(double %a\) nounwind memory\(none\) \{.*?\n\}"
+    new_body = """define dso_local double @pbrt_mlt_erf_inv(double %a) nounwind memory(none) {
 entry:
   %r = call double @lml_erfinv(double %a)
   ret double %r
 }"""
     if not re.search(pat, s, re.S):
-        raise RuntimeError("gen_fp64: could not locate @mlt_erf_inv in mlt.ll")
+        raise RuntimeError("gen_fp64: could not locate @pbrt_mlt_erf_inv in mlt.ll")
     s = re.sub(pat, new_body, s, count=1, flags=re.S)
     return s
 

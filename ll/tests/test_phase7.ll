@@ -2,6 +2,15 @@
 ; Covers all 7 remaining integrators:
 ;   AO, SimplePath, RandomWalk, LightPath, BDPT, MLT, SPPM
 
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.BDPTVertex = type {
+  i32, i32, <4 x float>, float, float,
+  %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
+  %struct.Vec3f, %struct.Vec2f,
+  i32, i32, i32, i32, i32, i32, %struct.TextureDiffs
+}
+
+declare %struct.Vec3f @pbrt_bdpt_light_origin(ptr, ptr, <4 x float>)
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
@@ -128,6 +137,7 @@ declare void @pbrt_bdpt_camera_pdf_we(ptr, ptr, %struct.Vec3f, %struct.Vec3f, pt
 declare i32 @pbrt_bdpt_camera_sample_wi(ptr, ptr, %struct.Vec3f, %struct.Vec2f, ptr)
 declare i32 @pbrt_light_sample_le(ptr, ptr, %struct.Vec2f, %struct.Vec2f, float, <4 x float>, ptr)
 declare void @pbrt_light_pdf_le(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, ptr, ptr)
+declare float @pbrt_mlt_erf_inv(float) nounwind memory(none)
 declare void @pbrt_mlt_sampler_init(ptr, i64, i32, float, float, i32)
 declare void @pbrt_mlt_sampler_free(ptr)
 declare void @pbrt_mlt_sampler_start_iteration(ptr)
@@ -404,6 +414,8 @@ entry:
   %lt = alloca %struct.PbrtLight, align 16
   %les = alloca %struct.LightLeSample, align 16
   %ms = alloca %struct.MLTSampler, align 8
+  %scene = alloca %struct.PbrtScene, align 16
+  %vertex = alloca %struct.BDPTVertex, align 32
   %mats = alloca [5 x %struct.PbrtMaterial], align 16
 
   call void @p7_begin(ptr @n_p7_1)
@@ -518,6 +530,12 @@ entry:
   %c12 = fcmp olt float %adpl, f0x3727C5AC ; 1e-5
   call void @p7_chk(i1 %c12)
 
+  ; CPU v4 ErfInv(2u-1): seed 1, chain 1, proposal 1555, primary dimension 5.
+  ; Check mutation rounding independently of the BDPT light origin.
+  %inv = call float @pbrt_mlt_erf_inv(float f0xBF416198)
+  %inv_ok = fcmp oeq float %inv, f0xBF52A038
+  call void @p7_chk(i1 %inv_ok)
+
   ; MLTSampler: StartIteration, small/large step, Reject exact rollback!
   call void @pbrt_mlt_sampler_init(ptr %ms, i64 42, i32 1, float f0x3C23D70A, float 0.0, i32 3)
   call void @pbrt_mlt_sampler_start_stream(ptr %ms, i32 0)
@@ -550,6 +568,29 @@ entry:
   %msz = ptrtoint ptr %msz_p to i64
   call void @llvm.memset.p0.i64(ptr %mats, i8 0, i64 %msz, i1 false)
   ; mat[0] = Diffuse (kind=0)
+  ; ConnectBDPT(s=1): offset the light context only, never the vertex.
+  store %struct.PbrtScene zeroinitializer, ptr %scene, align 16
+  %sp_m = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 15
+  %sp_n = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 16
+  store ptr %mats, ptr %sp_m, align 8
+  store i32 5, ptr %sp_n, align 4
+  store %struct.BDPTVertex zeroinitializer, ptr %vertex, align 32
+  %verr = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 6
+  %vwo = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 7
+  %vng = getelementptr %struct.BDPTVertex, ptr %vertex, i64 0, i32 8
+  store %struct.Vec3f { float 0.0, float 0.0, float 0.125 }, ptr %verr, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %vwo, align 4
+  store %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, ptr %vng, align 4
+  store i32 2, ptr %vertex, align 4
+  %vctx = call %struct.Vec3f @pbrt_bdpt_light_origin(ptr %scene, ptr %vertex, <4 x float> zeroinitializer)
+  %vcz = extractvalue %struct.Vec3f %vctx, 2
+  %vshift = fcmp ogt float %vcz, 0.125
+  store i32 0, ptr %vertex, align 4
+  %vcam = call %struct.Vec3f @pbrt_bdpt_light_origin(ptr %scene, ptr %vertex, <4 x float> zeroinitializer)
+  %vcamz = extractvalue %struct.Vec3f %vcam, 2
+  %vstill = fcmp oeq float %vcamz, 0.0
+  %vvalid = and i1 %vshift, %vstill
+  call void @p7_chk(i1 %vvalid)
   ; mat[1] = Conductor(ru=0.0005, remap=0) -> delta=1
   %m1 = getelementptr [5 x %struct.PbrtMaterial], ptr %mats, i64 0, i64 1
   %m1_k = getelementptr %struct.PbrtMaterial, ptr %m1, i64 0, i32 0

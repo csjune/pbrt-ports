@@ -64,7 +64,7 @@ def required_sites(fp64):
     else:
         sites['spectrum.ll']['visible_cosh'] = {'a', 'b', 'fit'}
         sites['media.ll'] = {'nvdb_world_to_index_vec3r': {'rx0', 'rx', 'ry0', 'ry', 'rz0', 'rz'}}
-        sites['mlt.ll'] = {'mlt_erf_inv': {'r'} | {f'tail{i}' for i in range(8)} |
+        sites['mlt.ll'] = {'pbrt_mlt_erf_inv': {'r'} | {f'tail{i}' for i in range(8)} |
                                           {f'middle{i}' for i in range(9)}}
     return sites
 

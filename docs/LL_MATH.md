@@ -362,3 +362,32 @@ to `23b2c7be` (before the pin, required-FMA and grid changes), mean
 paired brightness shift was −0.262 percentage points (approximate 95%
 t interval −0.890 to +0.366). Neither the seed-dependent sign nor this
 interval establishes a systematic brightness improvement or regression.
+
+### MLT acceptance and the BDPT light context (#201, #260)
+
+With `tools/check_path_parity.py`'s `mlt` scene, FP32 seed 1, chain 1,
+proposal 1555, the two renderers select bootstrap 3404 and the same raster
+position. At draw 0.97893250 the old LL ratio (0.97893840) accepted while
+CPU v4 (0.97888106) rejected. A separate primary dimension 5 discrepancy
+came from the float log in ErfInv. Rounding `lml_log` to float *before* the
+float polynomial reduces inverse-erf differences on the 24-bit grid, but
+alone still left 621 different decisions. No change to LML or FP64 ErfInv.
+
+The decisive difference was `ConnectBDPT(s=1)`: only the light-sampling
+context moves toward `wo` for reflection alone or `-wo` for transmission
+alone. Use resolved materials and evaluated lobes as in the path integrator;
+keep the original vertex for scattering, visibility and MIS. With the offset,
+the ratio matches v4. Sorting records by chain and iteration, all 179,712
+bootstrap-index / draw / decision comparisons matched across `mlt` and
+`mltreg`, seeds 0–3. Instrumented and ordinary PFM pixels matched. This is
+not a bit identity guarantee for arbitrary chains or splat order.
+
+Non-PGO CPU validation, RGB MAE of averaged images (unchanged MLT budget):
+
+| Case | FP32 32 seeds before | FP32 32 seeds after | FP32 seeds 0–3 | FP64 seeds 0–3 |
+|---|---:|---:|---:|---:|
+| mlt | 9.85954e-4 | 3.20567e-7 | 3.02677e-7 | 4.59107e-9 |
+| mltreg | 2.27012e-3 | 3.16816e-7 | 3.27089e-7 | 5.99440e-9 |
+
+Repeat with `--case mlt --case mltreg --case bdpt --case bdptreg` at both
+`--spp 32 --seeds 1` and `--spp 128 --seeds 4` against matching CPU v4.

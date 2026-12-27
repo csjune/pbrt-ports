@@ -106,6 +106,17 @@
   i32, i32, i32, i32, i32, i32, %struct.TextureDiffs
 }
 
+%struct.TrowbridgeReitz = type { float, float }
+%struct.PbrtPreparedBSDF = type {
+  i32, i32, float, float,
+  %struct.Frame, %struct.Vec3f,
+  %struct.TrowbridgeReitz, %struct.TrowbridgeReitz,
+  <4 x float>, <4 x float>, <4 x float>,
+  ptr, float, %struct.Vec3f
+}
+declare %struct.Vec3f @pbrt_direct_light_origin(ptr captures(none), ptr captures(none), i32) nounwind memory(argmem: read)
+declare i32 @pbrt_bsdf_prepare(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, <4 x float>, i32, ptr)
+
 %struct.PbrtCamMinDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.BDPTRenderCtx = type { ptr, ptr, i32, float, float, float, %struct.PbrtCamMinDiff }
 
@@ -1835,6 +1846,65 @@ ret_f:
   ret i1 false
 }
 
+; CPU ConnectBDPT, s=1. Only SampleLi sees the offset. Vertex fields 5..8
+; are the SurfaceInteraction prefix (p, error, wo, ng) read by the shared
+; direct-light helper. The walk already resolved Mix and bump mapping.
+define dso_local %struct.Vec3f @pbrt_bdpt_light_origin(ptr %sc, ptr %v, <4 x float> %lams) nounwind {
+entry:
+  %prep = alloca %struct.PbrtPreparedBSDF, align 32
+  %pp = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 5
+  %p = load %struct.Vec3f, ptr %pp, align 4
+  %type = load i32, ptr %v, align 4
+  %surface = icmp eq i32 %type, 2
+  br i1 %surface, label %material, label %unchanged
+material:
+  %mid_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 12
+  %mid = load i32, ptr %mid_p, align 4
+  %mats_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %mats = load ptr, ptr %mats_p, align 8
+  %n = load i32, ptr %nm_p, align 4
+  %has = icmp ne ptr %mats, null
+  %valid = icmp ult i32 %mid, %n
+  %ok = and i1 %has, %valid
+  br i1 %ok, label %classify, label %unchanged
+classify:
+  %idx = zext i32 %mid to i64
+  %mat = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %idx
+  %kind = load i32, ptr %mat, align 4
+  ; Only dielectric and diffuse transmission need evaluated lobe data.
+  switch i32 %kind, label %origin [
+    i32 2, label %prepare
+    i32 3, label %prepare
+  ]
+prepare:
+  %texs_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %texs = load ptr, ptr %texs_p, align 8
+  %wo_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 7
+  %ns_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 9
+  %dp_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 10
+  %uv_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 11
+  %wo = load %struct.Vec3f, ptr %wo_p, align 4
+  %ns = load %struct.Vec3f, ptr %ns_p, align 4
+  %dpdu = load %struct.Vec3f, ptr %dp_p, align 4
+  %uv = load %struct.Vec2f, ptr %uv_p, align 4
+  %tri_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 17
+  %uvd_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 18
+  %tri = load i32, ptr %tri_p, align 4
+  %uvd = load %struct.TextureDiffs, ptr %uvd_p, align 16
+  %vertex_reg_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 16
+  %regularize = load i32, ptr %vertex_reg_p, align 4
+  %ready = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 %mid, ptr %texs, %struct.Vec3f %p, i32 %tri, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.TextureDiffs %uvd, %struct.Vec3f %wo, <4 x float> %lams, i32 %regularize, ptr %prep)
+  %success = icmp ne i32 %ready, 0
+  br i1 %success, label %origin, label %unchanged
+origin:
+  %bsdf = phi ptr [ null, %classify ], [ %prep, %prepare ]
+  %ctx = call %struct.Vec3f @pbrt_direct_light_origin(ptr %pp, ptr %bsdf, i32 %kind)
+  ret %struct.Vec3f %ctx
+unchanged:
+  ret %struct.Vec3f %p
+}
+
 define internal <4 x float> @vertex_f_and_pdf_lam(ptr %sc, ptr %v, ptr %next, <4 x float> %lams, i32 %mode, ptr %out_pdf) nounwind {
 entry:
   store float -1.0, ptr %out_pdf, align 4
@@ -3495,9 +3565,8 @@ s1_samp:
 s1_samp_go:
   %l1_64 = sext i32 %lid1 to i64
   %lt1 = getelementptr %struct.PbrtLight, ptr %lights1, i64 %l1_64
-  %pt1_pp = getelementptr %struct.BDPTVertex, ptr %pt_1, i64 0, i32 5
   %pt1_nsp = getelementptr %struct.BDPTVertex, ptr %pt_1, i64 0, i32 9
-  %pt1_p = load %struct.Vec3f, ptr %pt1_pp, align 4
+  %pt1_p = call %struct.Vec3f @pbrt_bdpt_light_origin(ptr %sc, ptr %pt_1, <4 x float> %lams)
   %pt1_ns = load %struct.Vec3f, ptr %pt1_nsp, align 4
   %ls1 = call %struct.LightLiSample @pbrt_bdpt_sample_li(ptr %lt1, ptr %meshes1, %struct.Vec3f %pt1_p, %struct.Vec3f %pt1_ns, %struct.Vec2f %u_l2, float %u_lt1, <4 x float> %lams, ptr %nl_a, ptr %err_a)
   %ls1_L = extractvalue %struct.LightLiSample %ls1, 0

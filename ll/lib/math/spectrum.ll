@@ -24,7 +24,7 @@ declare float @lml_powf(float, float) memory(none)
 declare double @llvm.fma.f64(double, double, double)
 declare float @llvm.copysign.f32(float, float)
 declare float @pbrt_clampf(float, float, float) memory(none)
-declare float @lml_lerpf(float, float, float) memory(none)
+declare float @pbrt_lerp(float, float, float) memory(none)
 declare i32 @pbrt_find_interval_f32(ptr readonly captures(none), i32, float) memory(read)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float) memory(none)
 declare i32 @pbrt_mat3_invert(ptr readonly captures(none), ptr captures(none))
@@ -918,7 +918,7 @@ ret_v0:
   ret float %val0
 do_lerp:
   %t = fdiv float %num, %den
-  %res = call float @lml_lerpf(float %t, float %val0, float %val1)
+  %res = call float @pbrt_lerp(float %t, float %val0, float %val1)
   ret float %res
 }
 

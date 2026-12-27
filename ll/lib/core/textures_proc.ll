@@ -24,7 +24,7 @@ declare float @llvm.floor.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @lml_sinf(float)
 declare float @pbrt_clampf(float, float, float)
-declare float @lml_lerpf(float, float, float)
+declare float @pbrt_lerp(float, float, float)
 declare float @pbrt_perlin_noise3(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
 declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
@@ -77,9 +77,9 @@ entry:
   %bx = extractvalue %struct.Vec3f %b, 0
   %by = extractvalue %struct.Vec3f %b, 1
   %bz = extractvalue %struct.Vec3f %b, 2
-  %rx = call float @lml_lerpf(float %t, float %ax, float %bx)
-  %ry = call float @lml_lerpf(float %t, float %ay, float %by)
-  %rz = call float @lml_lerpf(float %t, float %az, float %bz)
+  %rx = call float @pbrt_lerp(float %t, float %ax, float %bx)
+  %ry = call float @pbrt_lerp(float %t, float %ay, float %by)
+  %rz = call float @pbrt_lerp(float %t, float %az, float %bz)
   %r = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rz)
   ret %struct.Vec3f %r
 }
@@ -602,9 +602,9 @@ do_marble:
   %br_v = load float, ptr %b0p, align 4
   %bg = load float, ptr %b1p, align 4
   %bb = load float, ptr %b2p, align 4
-  %mr_r = call float @lml_lerpf(float %frac, float %ar, float %br_v)
-  %mg_r = call float @lml_lerpf(float %frac, float %ag, float %bg)
-  %mb_r = call float @lml_lerpf(float %frac, float %ab, float %bb)
+  %mr_r = call float @pbrt_lerp(float %frac, float %ar, float %br_v)
+  %mg_r = call float @pbrt_lerp(float %frac, float %ag, float %bg)
+  %mb_r = call float @pbrt_lerp(float %frac, float %ab, float %bb)
   %m_res = call %struct.Vec3f @pbrt_vec3_make(float %mr_r, float %mg_r, float %mb_r)
   ret %struct.Vec3f %m_res
 
@@ -923,7 +923,7 @@ do_mix:
   %p0 = load float, ptr %df8, align 4
   %amt0 = call float @eval_child_float(ptr %texs, i32 %tc, float %p0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
   %amt = call float @clamp_nan(float %amt0, float 0.0, float 1.0)
-  %mr = call float @lml_lerpf(float %amt, float %t0, float %t1)
+  %mr = call float @pbrt_lerp(float %amt, float %t0, float %t1)
   ret float %mr
 
 do_other:

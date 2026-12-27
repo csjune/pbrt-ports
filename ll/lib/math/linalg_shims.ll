@@ -15,13 +15,7 @@ declare %struct.Vec3f @lml_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @lml_vec3_neg(%struct.Vec3f)
-declare float @lml_vec3_dot(%struct.Vec3f, %struct.Vec3f)
-declare float @lml_vec3_abs_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @lml_vec3_cross_compensated(%struct.Vec3f, %struct.Vec3f)
-declare float @lml_vec3_len_sq(%struct.Vec3f)
-declare float @lml_vec3_len_f32(%struct.Vec3f)
-declare %struct.Vec3f @lml_vec3_normalize_f32(%struct.Vec3f)
-declare %struct.Vec3f @lml_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
 declare void @lml_orthonormal_basis_from_unit_vector(%struct.Vec3f, ptr, ptr)
 declare float @lml_angle_between_unit_vectors_rad_f32(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Frame @lml_frame_from_unit_z(%struct.Vec3f)
@@ -88,12 +82,13 @@ define dso_local %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %a) nounwind memory(
 }
 
 define dso_local float @pbrt_vec3_dot(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
-  %r = call float @lml_vec3_dot(%struct.Vec3f %a, %struct.Vec3f %b)
+  %r = call float @pbrt_shading_dot(%struct.Vec3f %a, %struct.Vec3f %b)
   ret float %r
 }
 
 define dso_local float @pbrt_vec3_abs_dot(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
-  %r = call float @lml_vec3_abs_dot(%struct.Vec3f %a, %struct.Vec3f %b)
+  %d = call float @pbrt_shading_dot(%struct.Vec3f %a, %struct.Vec3f %b)
+  %r = call float @llvm.fabs.f32(float %d)
   ret float %r
 }
 
@@ -103,22 +98,26 @@ define dso_local %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %a, %struct.Vec3f 
 }
 
 define dso_local float @pbrt_vec3_len_sq(%struct.Vec3f %a) nounwind memory(none) alwaysinline {
-  %r = call float @lml_vec3_len_sq(%struct.Vec3f %a)
+  %r = call float @pbrt_shading_dot(%struct.Vec3f %a, %struct.Vec3f %a)
   ret float %r
 }
 
 define dso_local float @pbrt_vec3_len(%struct.Vec3f %a) nounwind memory(none) alwaysinline {
-  %r = call float @lml_vec3_len_f32(%struct.Vec3f %a)
+  %sq = call float @pbrt_vec3_len_sq(%struct.Vec3f %a)
+  %r = call float @llvm.sqrt.f32(float %sq)
   ret float %r
 }
 
 define dso_local %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %a) nounwind memory(none) alwaysinline {
-  %r = call %struct.Vec3f @lml_vec3_normalize_f32(%struct.Vec3f %a)
+  %r = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %a)
   ret %struct.Vec3f %r
 }
 
 define dso_local %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f %v, %struct.Vec3f %ref) nounwind memory(none) alwaysinline {
-  %r = call %struct.Vec3f @lml_vec3_face_forward(%struct.Vec3f %v, %struct.Vec3f %ref)
+  %d = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %ref)
+  %flip = fcmp olt float %d, 0.0
+  %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %v)
+  %r = select i1 %flip, %struct.Vec3f %neg, %struct.Vec3f %v
   ret %struct.Vec3f %r
 }
 

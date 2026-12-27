@@ -119,7 +119,6 @@ declare %struct.Vec3f @pbrt_ray_at(%struct.Vec3f, %struct.Vec3f, float) memory(n
 declare float @llvm.fma.f32(float, float, float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @pbrt_clampf(float, float, float) memory(none)
-declare float @lml_lerpf(float, float, float) memory(none)
 declare float @lml_next_float_up(float) nounwind memory(none)
 declare float @lml_next_float_down(float) nounwind memory(none)
 declare float @pbrt_perlin_noise3(float, float, float) memory(none)

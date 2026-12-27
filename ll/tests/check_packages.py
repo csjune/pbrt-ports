@@ -69,6 +69,12 @@ def required_sites(fp64):
     return sites
 
 
+# LML may use a wider monotone lerp or contract vector dots. CPU v4 does not.
+GENERIC_ROUNDING = re.compile(
+    r'@lml_(?:lerpf|lerp_f64|vec3_(?:dot|abs_dot|len_sq|len|normalize|face_forward)(?:_f32|_f64)?)\('
+)
+
+
 def check_contraction(root, *, fp64=False):
     errors = []
     files = [path for folder in ('lib', 'src') for path in (root / folder).rglob('*.ll')]
@@ -86,6 +92,8 @@ def check_contraction(root, *, fp64=False):
                 fn = code.split('@', 1)[1].split('(', 1)[0]
             if 'call ' not in code:
                 continue
+            if GENERIC_ROUNDING.search(code):
+                errors.append(f'{name}:{number}: use the CPU rounding helper in {fn}')
             result = code.split('=', 1)[0].strip().lstrip('%')
             if '@llvm.fmuladd.' in code and result not in OPTIONAL.get(name, {}).get(fn, ()):
                 errors.append(f'{name}:{number}: optional contraction in {fn} %{result}')

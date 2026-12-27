@@ -69,7 +69,7 @@ declare float @lml_cosf(float)
 declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @lml_atan2f(float, float)
 declare float @lml_powf(float, float)
-declare float @lml_lerpf(float, float, float)
+declare float @pbrt_lerp(float, float, float)
 declare float @pbrt_safe_asinf(float)
 declare float @pbrt_clampf(float, float, float)
 declare float @lml_safe_sqrtf(float)
@@ -2752,7 +2752,7 @@ entry:
   %ope = fadd float 1.0, %e
   %cb = fdiv float 1.0, %ope
   %ca = fmul float %e, %cb
-  %u0 = call float @lml_lerpf(float %u_in, float %ca, float %cb)
+  %u0 = call float @pbrt_lerp(float %u_in, float %ca, float %cb)
   %u = call float @clamp_nan_b(float %u0, float 0.0, float f0x3F7FFFFF)
   %inv_u = fdiv float 1.0, %u
   %arg = fsub float %inv_u, 1.0

@@ -154,3 +154,14 @@ entry:
   ret %struct.Interval %res
 }
 
+
+; CPU util/math.h Lerp: the products and the complement round in Float.
+; Generic monotone interpolation has a different rounding contract.
+define dso_local float @pbrt_lerp(float %t, float %a, float %b) nounwind memory(none) alwaysinline {
+entry:
+  %u = fsub float 1.0, %t
+  %left = fmul float %u, %a
+  %right = fmul float %t, %b
+  %r = fadd float %left, %right
+  ret float %r
+}

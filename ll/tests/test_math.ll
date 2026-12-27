@@ -73,6 +73,7 @@ declare %struct.Interval @pbrt_interval_add(%struct.Interval, %struct.Interval)
 declare %struct.Interval @pbrt_interval_mul(%struct.Interval, %struct.Interval)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
+declare float @pbrt_lerp(float, float, float) nounwind memory(none)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_vec3_len(%struct.Vec3f)
@@ -262,6 +263,26 @@ entry:
 define internal void @t_vec_frame_oct() nounwind {
 entry:
   call void @lml_test_begin(ptr @n_t2)
+
+  ; The monotone library lerp rounds up one ULP for these binary32 inputs.
+  %t = fadd float 0.0, f0x3DCCCCCD
+  %one_minus = fsub float 1.0, %t
+  %left = fmul float %one_minus, %t
+  %right = fmul float %t, f0x3F666666
+  %expected = fadd float %left, %right
+  %interp = call float @pbrt_lerp(float %t, float %t, float f0x3F666666)
+  %exact = fcmp oeq float %interp, %expected
+  %exact_i = zext i1 %exact to i32
+  call void @lml_test_assert_true(i32 %exact_i, ptr @m_ok)
+  ; Rounded products cancel; contracting the second product leaves a residue.
+  %product = fmul float %t, %t
+  %neg_product = fneg float %product
+  %da = call %struct.Vec3f @pbrt_vec3_make(float %neg_product, float %t, float 0.0)
+  %db = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float %t, float 0.0)
+  %cancel = call float @pbrt_vec3_dot(%struct.Vec3f %da, %struct.Vec3f %db)
+  %cancel_ok = fcmp oeq float %cancel, 0.0
+  %cancel_i = zext i1 %cancel_ok to i32
+  call void @lml_test_assert_true(i32 %cancel_i, ptr @m_ok)
 
   %z0 = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 2.0, float 3.0)
   %z = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %z0)

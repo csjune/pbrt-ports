@@ -416,3 +416,27 @@ matching v4, before → after the table changes:
 |---|---:|---:|---:|---:|
 | cm_white_spec | 1.344e-7 → 1.315e-7 | 1.075e-7 unchanged | 5.187e-9 → 0 | 5.239e-9 → 0 |
 | acrylic_felt_white_spec | 1.083e-7 → 1.054e-7 | 1.033e-7 unchanged | 5.342e-9 → 0 | 5.384e-9 → 0 |
+
+### Library calls and CPU operation order (#258)
+
+The 13 scalar lerps (spectrum, procedural textures, film/camera, trimmed
+logistic sampling) now use CPU `Lerp` in both precisions. For binary32
+`t = a = 0.1f, b = 0.9f`, the weighted sum gives `0x3e3851eb`; the wider
+monotone LML routine gives `0x3e3851ec`. Generic vector dots permit
+contraction, including via length and normalization. Route ordinary vector
+operations through the PBRT shading dot and normalization helpers, retaining
+the distinct compensated normal dot and cross. `math/vec3_frame_octahedr`
+checks the lerp and cancellation of separately rounded products. The IR gate
+rejects reintroduction of those generic calls, including generated FP64.
+
+Do not infer that every LML call should be replaced. Construction, vector
+add/subtract/scale and negation have no such intermediate product sum.
+Transcendental kernels, compensated operations and image filters need their
+own contracts; these tests do not certify every library function as bit
+identical to the host libm. No LML changes or fast-math flags.
+
+After the table changes, non-PGO checks on the same 49 small inputs × two
+seeds (32 spp for ordinary surfaces) gave mean per-image MAE versus v4 of
+2.57057e-7 → 2.52579e-7 (float) and 9.34725e-7 → 9.34733e-7 (double).
+The four-seed FP32 MLT/MLTReg MAEs remain 2.98e-7 and 3.13e-7. Neither
+these checks nor the measured fixtures are official benchmark results.

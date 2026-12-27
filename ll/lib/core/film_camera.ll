@@ -96,7 +96,7 @@ declare float @pbrt_fast_exp(float) nounwind memory(none)
 declare ptr @lml_alloc_zero(i64)
 declare float @lml_erff(float)
 declare float @pbrt_clampf(float, float, float)
-declare float @lml_lerpf(float, float, float)
+declare float @pbrt_lerp(float, float, float)
 declare float @lml_safe_sqrtf(float)
 
 declare %struct.Vec3f @pbrt_vec3_make(float, float, float)
@@ -1567,7 +1567,7 @@ interp:
   %num = fsub float %lam, %la
   %t0 = fdiv float %num, %den
   %t = select i1 %zden, float 0.0, float %t0
-  %res = call float @lml_lerpf(float %t, float %va, float %vb)
+  %res = call float @pbrt_lerp(float %t, float %va, float %vb)
   ret float %res
 next:
   %i1 = add i32 %i, 1
@@ -1616,7 +1616,7 @@ interp:
   %num = fsub float %lam, %la
   %t0 = fdiv float %num, %den
   %t = select i1 %zden, float 0.0, float %t0
-  %res = call float @lml_lerpf(float %t, float %va, float %vb)
+  %res = call float @pbrt_lerp(float %t, float %va, float %vb)
   ret float %res
 next:
   %i1 = add i32 %i, 1
@@ -2035,7 +2035,7 @@ lam_loop:
   %swp1 = getelementptr inbounds [36 x float], ptr %sw_row, i64 0, i64 %sib64
   %swv0 = load float, ptr %swp0, align 4
   %swv1 = load float, ptr %swp1, align 4
-  %sw_f = call float @lml_lerpf(float %tf, float %swv0, float %swv1)
+  %sw_f = call float @pbrt_lerp(float %tf, float %swv0, float %swv1)
 
   %lk64 = zext nneg i32 %lk to i64
   %ldi_p = getelementptr [471 x float], ptr %d_ill, i64 0, i64 %lk64
@@ -3202,7 +3202,7 @@ entry:
   %ryf = sitofp i32 %ryc to float
   %nx = fdiv float %px, %rxf
   %ny = fdiv float %py, %ryf
-  %time = call float @lml_lerpf(float %u_time, float %sh0, float %sh1)
+  %time = call float @pbrt_lerp(float %u_time, float %sh0, float %sh1)
 
   %is_real = icmp sge i32 %kind, 3
   br i1 %is_real, label %k_real, label %k_std

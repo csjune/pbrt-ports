@@ -2208,6 +2208,78 @@ done:
   ret void
 }
 
+declare float @llvm.sqrt.f32(float)
+@n_sample_round = private unnamed_addr constant [18 x i8] c"math/sample_round\00"
+declare %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_sample_uniform_hemisphere(%struct.Vec2f) nounwind memory(none)
+declare %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f, float) nounwind memory(none)
+
+; Keep the reference outside the inlined sampler so GVN cannot reuse its
+; products before the backend chooses whether to contract them.
+define internal %struct.Vec3f @sample_round_reference(float %u, float %limit) noinline nounwind memory(none) {
+entry:
+  %u2 = fmul float %u, %u
+  %h2 = fsub float 1.0, %u2
+  %hr = call float @llvm.sqrt.f32(float %h2)
+  %twice = fmul float %u, 2.0
+  %z = fsub float 1.0, %twice
+  %z2 = fmul float %z, %z
+  %s2 = fsub float 1.0, %z2
+  %sr = call float @llvm.sqrt.f32(float %s2)
+  %left = fsub float 1.0, %u
+  %right = fmul float %u, %limit
+  %ct = fadd float %left, %right
+  %v0 = insertvalue %struct.Vec3f poison, float %hr, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %sr, 1
+  %v2 = insertvalue %struct.Vec3f %v1, float %ct, 2
+  ret %struct.Vec3f %v2
+}
+
+; With zero azimuth x equals the radius. These samples expose unintended
+; contraction in 1-z*z and (1-u)+u*cosThetaMax on FMA-capable targets.
+define internal void @check_sample_round(float %numerator) nounwind {
+entry:
+  %u = fdiv float %numerator, 10000.0
+  %point = insertvalue %struct.Vec2f zeroinitializer, float %u, 0
+  %limit = fdiv float 7.0, 10.0
+  %h = call %struct.Vec3f @pbrt_sample_uniform_hemisphere(%struct.Vec2f %point)
+  %s = call %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %point)
+  %c = call %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f %point, float %limit)
+  %hx = extractvalue %struct.Vec3f %h, 0
+  %sx = extractvalue %struct.Vec3f %s, 0
+  %cz = extractvalue %struct.Vec3f %c, 2
+  %ref = call %struct.Vec3f @sample_round_reference(float %u, float %limit)
+  %hr = extractvalue %struct.Vec3f %ref, 0
+  %sr = extractvalue %struct.Vec3f %ref, 1
+  %ct = extractvalue %struct.Vec3f %ref, 2
+  %he = fcmp oeq float %hx, %hr
+  %se = fcmp oeq float %sx, %sr
+  %ce = fcmp oeq float %cz, %ct
+  %hs = and i1 %he, %se
+  %all = and i1 %hs, %ce
+  %ok = zext i1 %all to i32
+  call void @lml_test_assert_true(i32 %ok, ptr null)
+  ret void
+}
+
+define internal void @t_sample_round() nounwind {
+entry:
+  call void @lml_test_begin(ptr @n_sample_round)
+  ; 6416/10000 is a binary32 witness, 6774/10000 a binary64 witness.
+  ; Use runtime inputs: constant folding can hide optional contraction.
+  br label %loop
+loop:
+  %i = phi i32 [ 1, %entry ], [ %next, %loop ]
+  %n = sitofp i32 %i to float
+  call void @check_sample_round(float %n)
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, 10000
+  br i1 %more, label %loop, label %done
+done:
+  call void @lml_test_end()
+  ret void
+}
+
 define dso_local void @test_math_all() nounwind {
 entry:
   call void @t_float_bits()
@@ -2216,6 +2288,7 @@ entry:
   call void @t_matrix_xform()
   call void @t_trig_pair()
   call void @t_spectrum_order()
+  call void @t_sample_round()
   call void @t_cosine_reference()
   call void @t_sampling()
   call void @t_lowdiscrepancy()

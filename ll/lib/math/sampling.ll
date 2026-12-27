@@ -105,27 +105,55 @@ entry:
   ret float %result
 }
 
-declare %struct.Vec3f @lml_sample_uniform_hemisphere(%struct.Vec2f) nounwind
+; The general-purpose samplers permit contraction. CPU v4 rounds z*z
+; and u*cosThetaMax before the subtraction or addition. Keep that policy
+; here, but share the bounded azimuth kernel with the other samplers.
+declare float @lml_safe_sqrtf(float) nounwind memory(none)
+declare { float, float } @lml_sampling_sincosf(float) nounwind memory(none)
+
+define internal %struct.Vec3f @uniform_direction(float %z, float %u1) alwaysinline nounwind memory(none) {
+entry:
+  %square = fmul float %z, %z
+  %rem = fsub float 1.0, %square
+  %radius = call float @lml_safe_sqrtf(float %rem)
+  %phi = fmul float f0x40C90FDB, %u1
+  %sc = call { float, float } @lml_sampling_sincosf(float %phi)
+  %sin = extractvalue { float, float } %sc, 0
+  %cos = extractvalue { float, float } %sc, 1
+  %x = fmul float %radius, %cos
+  %y = fmul float %radius, %sin
+  %v0 = insertvalue %struct.Vec3f poison, float %x, 0
+  %v1 = insertvalue %struct.Vec3f %v0, float %y, 1
+  %v2 = insertvalue %struct.Vec3f %v1, float %z, 2
+  ret %struct.Vec3f %v2
+}
 
 define dso_local %struct.Vec3f @pbrt_sample_uniform_hemisphere(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
 entry:
-  %result = call %struct.Vec3f @lml_sample_uniform_hemisphere(%struct.Vec2f %u)
+  %z = extractvalue %struct.Vec2f %u, 0
+  %u1 = extractvalue %struct.Vec2f %u, 1
+  %result = call %struct.Vec3f @uniform_direction(float %z, float %u1)
   ret %struct.Vec3f %result
 }
-
-declare %struct.Vec3f @lml_sample_uniform_sphere(%struct.Vec2f) nounwind
 
 define dso_local %struct.Vec3f @pbrt_sample_uniform_sphere(%struct.Vec2f %u) nounwind memory(none) alwaysinline {
 entry:
-  %result = call %struct.Vec3f @lml_sample_uniform_sphere(%struct.Vec2f %u)
+  %u0 = extractvalue %struct.Vec2f %u, 0
+  %u1 = extractvalue %struct.Vec2f %u, 1
+  %twice = fmul float 2.0, %u0
+  %z = fsub float 1.0, %twice
+  %result = call %struct.Vec3f @uniform_direction(float %z, float %u1)
   ret %struct.Vec3f %result
 }
 
-declare %struct.Vec3f @lml_sample_uniform_cone(%struct.Vec2f, float) nounwind
-
 define dso_local %struct.Vec3f @pbrt_sample_uniform_cone(%struct.Vec2f %u, float %cos_theta_max) nounwind memory(none) alwaysinline {
 entry:
-  %result = call %struct.Vec3f @lml_sample_uniform_cone(%struct.Vec2f %u, float %cos_theta_max)
+  %u0 = extractvalue %struct.Vec2f %u, 0
+  %u1 = extractvalue %struct.Vec2f %u, 1
+  %left = fsub float 1.0, %u0
+  %right = fmul float %u0, %cos_theta_max
+  %z = fadd float %left, %right
+  %result = call %struct.Vec3f @uniform_direction(float %z, float %u1)
   ret %struct.Vec3f %result
 }
 

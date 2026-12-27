@@ -1,0 +1,99 @@
+# LL arithmetic and library boundaries
+
+[Arithmetic audit #250](https://github.com/csjune/pbrt-ports/issues/250) ·
+[Paired trigonometry #251](https://github.com/csjune/pbrt-ports/issues/251)
+
+Use the pinned CPU v4 implementation as the numerical reference, not a
+particular CPU instruction count. LML's general-purpose routines optimize
+within their own contracts. Matching the reference's estimator, rounding
+order and sampling decisions is the renderer's responsibility. In particular,
+`llvm.fma` specifies a fused result, `llvm.fmuladd` permits contraction, and
+plain `fmul` followed by `fadd` without contraction rounds separately. The
+same source expression in C++ can have different semantics under different
+compile flags; CPU v4 here uses `-ffp-contract=off`.
+
+## Tested paths
+
+- **Full-range sine/cosine:** Eight same-argument pairs across camera rays,
+  sphere sampling, light bounds, rectangular sampling and subdivision use
+  `pbrt_sincos`. This is **not** `pbrt_fast_sincosf`, a sampling-specific
+  approximation. `math/trig_pair` covers 8,193 angles, signed zeros, quadrant
+  boundaries, tiny/large angles, infinity and NaN (by class). On its own the
+  change passed `check_path_parity.py --exact --seeds 2` in both precisions
+  (51/51 each) against pre-change LL. No time claim for a full render.
+- **Sensor:** `PixelSensor::ToSensorRGB` (`v4/src/pbrt/film.h`) computes
+  `curve * SafeDiv(L, pdf)`. Average the four separately rounded products in
+  wavelength order. Do not fuse the last three terms into the sum.
+- **XYZ:** `SampledSpectrum::ToXYZ` (`v4/src/pbrt/util/spectrum.cpp`) instead
+  computes `SafeDiv(curve * L, pdf)`. Divide the average by `CIE_Y_integral`;
+  do not combine reciprocal normalization with averaging. This also applies
+  to G-buffer albedo, not just a sensor preview.
+- **Inner products:** `InnerProduct` (`v4/src/pbrt/util/spectrum.h`) sums
+  rounded products in increasing wavelength order. Remove optional fusion in
+  18 spectral sum sites. Keep explicit FMA, e.g. the `FastExp` polynomial.
+  `math/lut_order`, `math/xyz_order` and `math/y_order` failed before and
+  passed after in both modes. The first two use a scalar X reference at all
+  471 wavelengths and a zero-PDF lane. The third checks 32 distinct curves.
+  The FP64 test generator must use the unsuffixed constant `106.856895`,
+  not a widened binary32 encoding.
+- **Uniform hemisphere, sphere and cone:** follow `v4/src/pbrt/util/sampling.h`
+  for the radius and cone cosine. The general samplers allow contraction
+  in `1-z*z` and `(1-u)+u*cosThetaMax`. The LL implementation rounds each
+  product first, retaining the shared bounded azimuth kernel. `math/sample_round`
+  compares 9,999 variable inputs with a noinline oracle at zero azimuth.
+  At `-O3` on x86-64-v3 the old FP32 code failed only this test. Inlining the
+  oracle or testing constants alone obscured the difference.
+
+## Static inventory, not a mismatch count
+
+Count direct `call` sites to the intrinsics in `ll/{lib,src}` and the
+corresponding generated FP64 project, excluding dependencies and tests.
+
+| Intrinsic | FP32 | FP64 |
+|---|---:|---:|
+| `llvm.fma` | 76 | 55 |
+| `llvm.fmuladd` | 534 | 532 |
+
+Remaining optional sites span 16 files, notably `bvh.ll` and `bssrdf.ll`
+(98 each), `bxdf.ll` (58), and `media.ll` (58/56). These are not necessarily
+executed, fused or incorrect. Next compare alpha intersections, slab tests,
+measured-material sampling and volume tracking against their corresponding
+v4 expressions before changing individual sites. Do not bulk substitute FMA
+or turn on fast math. The audit is **not** a proof of all-path bit parity.
+
+The dependency pins in `ll/lml.lock` are unchanged. In particular the
+[standalone packed math work](https://github.com/lml-pkg/lml-std/issues/16)
+is not part of these renderer comparisons. A separate pin update must pass
+its own validation; standalone throughput is not a PBRT speed measurement.
+
+## Non-PGO validation
+
+LLVM 23.1.8, Linux x86-64, native Full LTO, CPU v4 `00e1cdb`.
+Compare LL before the series (`fbf8226`) and after against the same v4
+binary per precision. Use the 49 non-repeat cases from
+`tools/check_path_parity.py` (no optional assets), one thread, seeds 0 and
+1, default 32 spp where applicable. For each case and seed compute mean
+absolute RGB channel error **before** averaging cases, giving each image
+equal weight. This differs from the script's default error on seed-averaged
+images. All comparisons use finite decoded binary32 PFM values.
+
+| Reference | Mode | Images | Mean MAE before | Mean MAE after |
+|---|---|---:|---:|---:|
+| v4 | FP32 | 98 | 1.59525732e-6 | 1.59532611e-6 |
+| v4 | FP64 | 98 | 9.34724890e-7 | 9.34724890e-7 |
+| C# | FP32 | 8 | 3.50428309e-7 | 3.51022714e-7 |
+| C# | FP64 | 8 | 5.87331467e-8 | 5.87331467e-8 |
+
+C# controls: `glasspath`, `glassvolpath`, `cc`, `bdpt`. Against v4, FP32
+MAE decreased in 54 samples, increased in 43 and was unchanged in one.
+The largest absolute change in a sample's MAE was 1.49e-8. The slight
+increase in the mean is **not** an accuracy improvement. These changes fix
+specific evaluation orders established by independent reference tests;
+they are not intended to tune a scene metric. FP64 outputs were numerically
+unchanged at PFM precision, not necessarily internally bit-identical.
+
+Both Mix and BDPT repeat checks passed per mode. LL unit tests: 217/217
+FP32 (also `--opt O3 --cpu x86-64-v3`) and 236/236 FP64. Both links have
+empty `NeededLibraries`; seven package graphs verified on five targets.
+No PGO training or official performance measurements. Remaining expression
+classification is tracked in [#252](https://github.com/csjune/pbrt-ports/issues/252).

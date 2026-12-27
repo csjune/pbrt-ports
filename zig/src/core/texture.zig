@@ -1562,7 +1562,8 @@ pub const MIPMap = struct {
                 for (0..256) |idx| {
                     const uv = @as(Float, @floatFromInt(idx)) * inv255;
                     if (use_linear) {
-                        mm.u8_lut[idx] = uv;
+                        // LinearColorEncoding::ToLinear uses byte / 255.f even in FP64.
+                        mm.u8_lut[idx] = @as(f32, @floatFromInt(idx)) / 255.0;
                     } else {
                         mm.u8_lut[idx] = if (idx == 0) 0.0 else if (idx == 255) 1.0 else m.cfPow(uv, opt.gamma);
                     }
@@ -3627,6 +3628,26 @@ test "TextureStore all float & spectrum texture nodes, alpha callback, bumpMap &
     try t.expectEqual(@as(Float, 0.0), store.evalFloat(999, &ctx));
     try t.expect(spec.specIsZero(store.evalSpectrum(-1, &ctx, &swl)));
     try t.expectEqual(@as(Float, 1.0), store.evalAlpha(-1, Vec2.init(0.5, 0.5), 0));
+}
+
+test "linear normal maps decode all bytes by FP32 division in both precisions" {
+    const alloc = std.testing.allocator;
+    var bytes: [256 * 3]u8 = undefined;
+    for (&bytes, 0..) |*v, i| v.* = @intCast(i / 3);
+    const image = codec.Image{ .width = 16, .height = 16, .n_channels = 3, .fmt = .u8, .pixels_u8 = &bytes };
+    var opt = MIPMapOptions.default();
+    opt.encoding = .linear;
+    var mm = try MIPMap.initFromImage(alloc, &image, opt);
+    defer mm.deinit(alloc);
+    for (0..256) |i| {
+        const u = (@as(Float, @floatFromInt(i % 16)) + 0.5) / 16;
+        const v = (@as(Float, @floatFromInt(i / 16)) + 0.5) / 16;
+        const n = mm.lookupNormal(Vec2.init(u, v));
+        const expected: Float = @as(f32, @floatFromInt(i)) / 255.0;
+        try std.testing.expectEqual(expected, n.x);
+        try std.testing.expectEqual(expected, n.y);
+        try std.testing.expectEqual(expected, n.z);
+    }
 }
 
 test "MIPMap parallel NPOT U8/F32 paths, X-only/Y-only resize, gamma/linear U8, channels & Ptex store" {

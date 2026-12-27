@@ -487,3 +487,55 @@ seven packages on five targets. These checks do not replace the #199 full
 matrix. Follow-up traces should compare texel decoding and displacement at
 identical material inputs, and the instance transforms and hit coordinates
 before the first glass refraction. No PGO training or performance run.
+
+#### Linear byte decoding and final trace comparison (#266)
+
+`LinearColorEncoding::ToLinear` in v4 divides a byte by `255.f`, even
+when the output is double. C and Zig had multiplied by a rounded reciprocal
+in the output precision. This differed for 126 of 256 codes in C FP32;
+Zig first failed at byte 3. Both ports now perform the FP32 division before
+widening. New tests read all 256 texel centers of a 16×16 linear RGB image
+through the normal-map lookup, in both precisions. This is not a change to
+sRGB, gamma, alpha, filtering, sample counts or the coating estimator.
+
+The same bistro 8×8 trace window at 8 spp gave these results. The before
+column uses C with the preceding normal-frame fixes, not the #199 release.
+
+| Seed | Before MAE | C / Zig after MAE | C normal mismatches | C local direction mismatches |
+|---|---:|---:|---:|---:|
+| 0 | 0.059108336 | 0.000090204 | 373 → 0 | 343 → 0 |
+| 1 | 0.044201944 | 0.000837723 | 376 → 0 | 356 → 0 |
+
+Replaying the same seed, two-sided local direction and external variates
+through the original and C coating RNG initializers gave bit-identical first
+16 draws for all 7,424 input tuples (118,784 draws). This checks the stream
+that *would* be used, not whether the top interface transmitted. Using each
+renderer’s own inputs instead, bistro stream mismatches fell from 699 to 0;
+zero-day still had 1,572, kroken 256 and villa none. No RNG was replaced.
+
+The instrumented original and final C builds each matched their own normal
+RGB in all nine windows. Pair by four initial wavelengths and compare the
+first sampled BSDF at depth 1. Counts after the accepted-pair column are
+mismatches **within those pairs**; `f` and MIS refer only to the first logged
+spectral component and the logged path/volume MIS state respectively.
+
+| Scene | Paths | Accept/reject differs | Both accepted | Direction | f | PDF | eta | MIS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bistro | 1,024 | 0 | 690 | 0 | 135 | 0 | 0 | 0 |
+| zero-day | 2,048 | 273 | 1,686 | 1,295 | 1,170 | 1,171 | 0 | 1,209 |
+| villa | 4,096 | 0 | 1,901 | 0 | 0 | 0 | 0 | 0 |
+| transparent-machines | 2,048 | 0 | 2,048 | 2,031 | 1,537 | 199 | 0 | 129 |
+| kroken (seed 0 only) | 256 | 0 | 256 | 256 | 0 | 0 | 0 | 0 |
+
+Of 4,613 aligned roulette events, 265 decisions differed. **None** differed
+among the 1,193 with equal logged histories up to that event or the 2,069
+with equal probability and random input. Those are overlapping subsets.
+The traces do not implicate roulette. Remaining discrepancies include 482
+initial rays in zero-day, post-material normals in kroken even though the
+pre-map frame agrees, and glass hit geometry before refraction. These small
+windows do not establish full-image convergence or systematic bias. The
+investigation closes the isolation task, not strict parity (#217).
+
+C and Zig each passed 196 finite small-scene comparisons across both
+precisions and sample budgets (maximum MAE 9.504e−6), eight exact Mix/BDPT
+repeat pairs, unit suites and Zero-CRT checks. No PGO or timing run.

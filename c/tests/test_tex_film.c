@@ -1074,6 +1074,27 @@ static void test_cameras_projective_and_spherical(void) {
     pbrt_filter_destroy(&box);
 }
 
+static void test_normal_map_linear_bytes(void) {
+    u8 values[256 * 3];
+    for (i32 i = 0; i < 256; ++i)
+        values[3*i] = values[3*i + 1] = values[3*i + 2] = (u8)i;
+    CImage img = { .width=16, .height=16, .n_channels=3, .fmt=CIMG_FMT_U8, .pixels_u8=values };
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.encoding = CIMG_ENC_LINEAR;
+    PbrtMIPMap mm;
+    bool ok = pbrt_mipmap_init_from_image(&mm, &img, opt);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    for (i32 i = 0; i < 256; ++i) {
+        Vec2f st = vec2(((i % 16) + 0.5f) / 16, ((i / 16) + 0.5f) / 16);
+        Vec3f n = pbrt_mipmap_lookup_normal(&mm, st);
+        // v4 LinearColorEncoding divides by a float literal in both builds.
+        Float expected = (Float)((f32)i / 255.f);
+        EXPECT_TRUE(n.x == expected && n.y == expected && n.z == expected);
+    }
+    pbrt_mipmap_destroy(&mm);
+}
+
 static void test_mipmap_unquantized_reductions(void) {
     u8 values[16] = { 1,1,0,0, 0,0,0,0, 1,1,0,0, 0,0,0,0 };
     CImage img = { .width=4, .height=4, .n_channels=1, .fmt=CIMG_FMT_U8, .pixels_u8=values };
@@ -1324,6 +1345,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(mipmap_filters_and_wrap);
     TEST_RUN(ewa_fp32_reference);
     TEST_RUN(ewa_wide_footprint);
+    TEST_RUN(normal_map_linear_bytes);
     TEST_RUN(mipmap_unquantized_reductions);
     TEST_RUN(mipmap_level0_normal_unblurred);
     TEST_RUN(disable_image_textures);

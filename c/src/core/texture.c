@@ -1020,7 +1020,8 @@ static bool mipmap_init_from_image_impl(PbrtMIPMap *mm, CImage *img, PbrtMIPMapO
             for (i32 i = 0; i < 256; ++i) {
                 Float u = (Float)i * (PBRT_F(1.0) / PBRT_F(255.0));
                 if (use_linear) {
-                    mm->u8_lut[i] = u;
+                    // LinearColorEncoding::ToLinear uses byte / 255.f even in FP64.
+                    mm->u8_lut[i] = (Float)((f32)i / 255.f);
                 } else {
                     mm->u8_lut[i] = (i == 0) ? PBRT_F(0.0) : ((i == 255) ? PBRT_F(1.0) : cf_pow(u, opt.gamma));
                 }

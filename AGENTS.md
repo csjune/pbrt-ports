@@ -10,6 +10,12 @@ Apply this rule to every port (`cs/`, `v4o/`, `cpp/`, `c/`, `ll/`, `zig/`), incl
 
 For LLVM IR work, also follow [the LL authoring rules](ll/AGENTS.md).
 
+## Scope of accuracy renders
+
+- For each implementation, review all changes since its last verified baseline, including shared code, build flags and dependencies. Render only changed implementations and, for each one, only scenes that can exercise the affected paths. Include all scenes that could be affected if a change is broad. Skip rendering for documentation-only changes.
+- Reuse verified results for unchanged pairs, including `v4/` references, when the relevant code, scene assets, precision, seed, SPP and other render settings still match. Generate missing or invalid references only for the selected comparisons. Keep applicable repeat and seed checks.
+- Report which pairs were rerendered or reused and why. Require a full matrix only when every pair is affected or the user explicitly requests it. Apply this scope to accuracy renders only. Keep the regression and FP32/FP64 checks for affected ports.
+
 ## Verification (FP32 and FP64)
 
 Test both FP32 and FP64 for affected ports (see `.github/workflows/ci.yml` for pinned LLVM 23 / `lml` bootstrap steps and `tools/check_*.py` CLI parity checks):

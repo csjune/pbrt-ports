@@ -339,3 +339,95 @@ v4 pixel-for-pixel in both precisions. Before, FP32 MAE was 0.00016009, also
 observed in C# (FP64 exact). C and Zig measured ~0.00019474, LL ~0.00016030
 in both precisions. These are separate implementations; image differences alone
 do not identify which operation diverges. The real hair windows still differ.
+
+### Coating and glass path controls (#266)
+
+These are non-PGO **8×8 per-sample trace windows**, not new full-image scores.
+Use the #199 scene files, resolution and sampler, seeds 0 and 1, and the pixel
+origins below. The original v4 was not changed. For the first comparison,
+instrumented single-thread v4 and C produced the same decoded RGB as their
+respective uninstrumented controls. We paired paths by the four initial
+wavelengths and checked the camera ray, surface, external BSDF variates,
+world-space sample, PDF, eta, MIS state and roulette. Counts of first hits
+and first BSDF samples are different denominators; later roulette decisions
+are not evidence of an error in roulette if the paths have already diverged.
+
+| Scene | Origin | SPP | First differences and isolation |
+|---|---:|---:|---|
+| transparent-machines | 800,730 | 16 | Per seed, all 1,024 camera rays match; 955 positions differ, the remaining 69 first differ at the normal. |
+| bistro | 1430,667 | 8 | All 1,024 initial origins differed across two seeds. Correcting the ray offset removes every origin difference and all 19 first-position differences. |
+| zero-day | 1040,355 | 16 | The same fix removes 2,048/2,048 origin differences. 241 directions per seed still differ. |
+| villa | 122,380 | 32 | All 4,096 initial rays, first shading normals and external variates agree. The 1,901 paired first BSDF samples agree on direction, first spectral component, PDF, eta and logged MIS state. Some later paths diverge. |
+| kroken | 550,734 | 4 | All 512 first positions agree; all 512 first shading normals differ before the map corrections. |
+
+#### Isolating the spectrum and ray corrections
+
+* C and Zig were re-interpolating rounded 1 nm samples. Cache original
+  interval indices instead, except for integer-bin illuminant sampling. Scale
+  the endpoints before interpolation for normalized sources. Test every D65
+  bin against the scalar lookup. LL used `a + (b-a)*t` rather than the two
+  products in v4 `Lerp`; fix both the generated table and its generator.
+  The four fractional BK7 wavelengths in the tests are actual path inputs,
+  with independent v4 FP32 and FP64 reference values.
+* Use the point error interval for transformed lens origins, including
+  off-center samples at identity. Share the forward and inverse transform
+  math in C and Zig, and the camera and medium transform math in LL.
+* C, transparent-machines: at the first BSDF, eta mismatches fell from
+  375/1,024 and 395/1,024 to zero. PDF mismatches fell from 182 and 179
+  to 92 and 107. Differences in the logged MIS state fell from 117 and
+  103 to 65 and 64. The ray-only control left both RGB images unchanged;
+  spectrum-only and both changes gave identical RGB. **This does not fix
+  geometry**: first UV differs on all 2,048 samples and the pre-map normal
+  differs on 2,046. The direction in the BSDF frame differs on 2,046 too.
+* Corresponding C RGB MAEs were 0.183117 → 0.196311 and 0.192777 → 0.191804.
+  LL was 0.195492 → 0.197138 and 0.201419 → 0.190788. A closer index of
+  refraction is not a guarantee of smaller error for every sample path.
+
+#### Separating mapping from the coating sampler
+
+A second trace recorded pre-material UV, shading normal, tangent, texture
+coordinate derivatives, post-material normal and local outgoing direction.
+The layered sampler uses `Hash(seed, wo)` and `Hash(uc, u)`: identical
+external sampler values alone are insufficient. With ray and spectrum fixes
+but before map changes, bistro had identical UV, input normal and tangent on
+1,024/1,024 pairs. Output normals differed on 1,018 and local directions on
+931. Among 93 matching local-direction and variate inputs, the accept/reject
+decision always agreed and all 60 paired sample PDFs matched. Of the other
+931 inputs, 373 had different accept/reject decisions. This does not prove
+bitwise BSDF equivalence: the world-space frames and later bounces can differ.
+
+For normal maps, use the level-zero `Image::BilerpChannel` sum, the supplied
+normalized tangent and the original frame-to-render evaluation order. Rebuild
+the normal from the new derivatives, orienting only the result. For bump maps
+use the supplied derivatives without an extra projection. The regressions
+cover a skew tangent, a flat displacement and a tilted orthogonal frame.
+The ordinary MIP filter, transport estimator and sample counts are unchanged.
+
+| C window | Seed | #199 C | Ray + knots | Final C |
+|---|---:|---:|---:|---:|
+| bistro | 0 | 0.067300 | 0.067307 | 0.059108 |
+| bistro | 1 | 0.064787 | 0.064007 | 0.044202 |
+| kroken | 0 | 0.391169 | 0.380784 | 0.297104 |
+| zero-day | 0 | 0.128631 | 0.128631 | 0.128631 |
+| zero-day | 1 | 0.171019 | 0.171019 | 0.171017 |
+| villa | 0 | 0.008150 | 0.008150 | 0.008150 |
+| villa | 1 | 0.001265 | 0.001265 | 0.001265 |
+
+The last column includes the normalized illuminant cache correction. With only
+that and the normal-map changes on top of the ray and knot control, bistro was
+already at the final values; kroken was 0.297389. In bistro, post-map normals
+now differ on 749/1,024 inputs and local directions on 699/1,024. In kroken
+seed 0, UV, derivatives, input normal and tangent match for all 256 pairs,
+but all final normals and local directions still differ. Do not extrapolate
+that single final kroken window to the full image or a systematic bias.
+Zig and C match each other exactly for both bistro and transparent-machines
+windows and seeds, not for zero-day (21 and 36 different channels).
+
+The five changed ports passed both 49-scene budgets in FP32 and FP64 (980
+comparisons, maximum MAE 9.504e−6). Mix and BDPT repeats agreed within each
+port. All decoded controls and diagnostic windows were finite. LL also passed
+220/220 and 239/239 in both default and optimized configurations, lint and
+seven packages on five targets. These checks do not replace the #199 full
+matrix. Follow-up traces should compare texel decoding and displacement at
+identical material inputs, and the instance transforms and hit coordinates
+before the first glass refraction. No PGO training or performance run.

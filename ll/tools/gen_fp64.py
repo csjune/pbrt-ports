@@ -111,7 +111,6 @@ LML_MAP: dict[str, str] = {
     "lml_xform_scale": "lml_xform_scale_f64",
     "lml_xform_rotate_deg_f32": "lml_xform_rotate_deg_f64",
     "lml_xform_perspective_fov_deg_f32": "lml_xform_perspective_fov_deg_f64",
-    "lml_xform_look_at_compensated": "lml_xform_look_at_compensated_f64",
     "lml_xform_apply_normal": "lml_xform_apply_normal_f64",
     "lml_xform_apply_bounds": "lml_xform_apply_bounds_f64",
     "lml_perlin_noise3": "lml_perlin_noise3_f64",
@@ -1517,6 +1516,8 @@ done:
   ret double %avg
 }
 """ + s
+    s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A00000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44A", "test_phase5.ll v4 curve t")
+    s = must_replace(s, "fcmp oeq double %split.du, f0x4000C1EA40000000", "fcmp oeq double %split.du, f0x4000C1EA3ED7DBCA", "test_phase5.ll v4 curve du")
     s = must_replace(s, "  %err_ok = fcmp oeq double %err, f0x3EB7000000000000", "  %err_ok = fcmp ole double %err, 1.0e-12", "test_phase5.ll sphere err")
     s = must_replace(s, "  %oz_ok = fcmp oeq double %oz, f0x3FFFFFFE60000000", "  %oz_ok = call i1 @__p5_near(double %oz, double 2.0, double 1.0e-12)", "test_phase5.ll sphere oz")
     s = must_replace(

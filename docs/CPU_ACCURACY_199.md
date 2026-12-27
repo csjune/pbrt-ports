@@ -366,6 +366,36 @@ All three passed both precision suites (C# 629 / 562 passed, 14 FP64 skips),
 588 finite scene comparisons at the two existing budgets and 24 matching
 port repeat pairs. The original v4 mix repeat differences remain as in #198.
 
+#### Parent-space follow-up: LL (#265)
+
+The packed leaf now contains segment IDs. A parent retains the original
+object-space points, widths, optional ribbon frame and a store-owned transform
+shared between consecutive equal matrices. Generic and packed tests share the
+same projection, subdivision and shadow predicates. Reconstruct derivatives
+from the parent only for the winning hit.
+
+The non-unit split-ray regression still differed by one FP32 ULP after
+restoring the geometry. The first 21 scalar inputs (adjusted origin, direction,
+sub-curve and up vector) agreed with the C control, but the LookAt matrix did
+not: LML's generic lengths allow multiply-add contraction. The PBRT shim now
+normalizes the axes using separate products without changing LML. The 65
+captured FP32 components through projected control points then matched, as did
+v4 distance and parent tangent in both precisions. The rotation probe measured
+3.77417e-6 / 3.77795e-6; the nonuniform case measured 5.44498e-6 / 5.45970e-6.
+
+| 64×64 window | Seed | #199 LL MAE | Corrected LL MAE |
+|---|---:|---:|---:|
+| hair | 0 | 1.208069 | 0.850337 |
+| hair | 1 | 1.308540 | 0.850109 |
+| bunny-fur | 0 | 0.383846 | 0.356394 |
+| bunny-fur | 1 | 0.382602 | 0.353918 |
+
+These are end-to-end comparisons, not an ablation of the frame change alone.
+All 196 LL scene comparisons passed, including finite output and separate
+repeat checks. Default and optimized tests passed 220/220 and 239/239, with
+lint and all seven packages on five targets. This closes the shared curve
+investigation, not all differences along later hair-scattering paths.
+
 ### Coating and glass path controls (#266)
 
 These are non-PGO **8×8 per-sample trace windows**, not new full-image scores.

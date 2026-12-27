@@ -20,7 +20,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
-  i32, i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32, ptr
 }
 %struct.PbrtMedium = type {
   i32, %struct.Transform, %struct.Bounds3f,

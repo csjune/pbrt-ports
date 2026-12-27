@@ -26,7 +26,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
-  i32, i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32, ptr
 }
 %struct.LinearBVHNode = type { %struct.Bounds3f, i32, i16, i8, i8 }
 %struct.BVHPrimRef = type { i32, i32 }

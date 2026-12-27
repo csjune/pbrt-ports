@@ -1133,7 +1133,7 @@ entry:
 }
 
 ; Transform object-space error bound through SquareMatrix4 (factored SIMD pbrt-v4 gamma(3) bound)
-define internal %struct.Vec3f @xform_point_error(ptr noalias readonly captures(none) %m, %struct.Vec3f %pObj, %struct.Vec3f %pErrObj) nounwind memory(argmem: read) alwaysinline {
+define dso_local %struct.Vec3f @pbrt_xform_point_error(ptr noalias readonly captures(none) %m, %struct.Vec3f %pObj, %struct.Vec3f %pErrObj) nounwind memory(argmem: read) alwaysinline {
 entry:
   %r0p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 0
   %r1p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 1
@@ -2099,7 +2099,7 @@ fill_sph_iface:
   %p_obj_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj_i, 0
   %pe_obj_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj_i, 1
   %rp_i = call %struct.Vec3f @mat4_apply_point_affine(ptr %m, %struct.Vec3f %p_obj_i)
-  %re_i = call %struct.Vec3f @xform_point_error(ptr %m, %struct.Vec3f %p_obj_i, %struct.Vec3f %pe_obj_i)
+  %re_i = call %struct.Vec3f @pbrt_xform_point_error(ptr %m, %struct.Vec3f %p_obj_i, %struct.Vec3f %pe_obj_i)
   %render_i = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %rp_i, %struct.Vec3f %re_i)
   %p_w_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %render_i, 0
   %pe_w_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %render_i, 1
@@ -2333,7 +2333,7 @@ finish:
   %p_obj = extractvalue { %struct.Vec3f, %struct.Vec3f } %object, 0
   %pe_obj = extractvalue { %struct.Vec3f, %struct.Vec3f } %object, 1
   %rp = call %struct.Vec3f @mat4_apply_point_affine(ptr %m, %struct.Vec3f %p_obj)
-  %re = call %struct.Vec3f @xform_point_error(ptr %m, %struct.Vec3f %p_obj, %struct.Vec3f %pe_obj)
+  %re = call %struct.Vec3f @pbrt_xform_point_error(ptr %m, %struct.Vec3f %p_obj, %struct.Vec3f %pe_obj)
   %render = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %rp, %struct.Vec3f %re)
   %p_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 0
   %pe_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1
@@ -2657,7 +2657,7 @@ emit:
   %po = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 0
   %eo = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 1
   %pw = call %struct.Vec3f @mat4_apply_point_affine(ptr %xf, %struct.Vec3f %po)
-  %ew = call %struct.Vec3f @xform_point_error(ptr %xf, %struct.Vec3f %po, %struct.Vec3f %eo)
+  %ew = call %struct.Vec3f @pbrt_xform_point_error(ptr %xf, %struct.Vec3f %po, %struct.Vec3f %eo)
   %render = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %pw, %struct.Vec3f %ew)
   %world = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 0
   %pe = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1

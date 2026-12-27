@@ -28,11 +28,11 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
-  i32, i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32, ptr
 }
 
-; 64-byte 1-cache-line SoA hot curve record (defined & packed by lib/core/curves.ll)
-%struct.HotCurve = type { <4 x float>, <4 x float>, <4 x float>, float, float, float, i32 }
+; Segment ID resolved via the parent store in lib/core/curves.ll
+%struct.HotCurve = type { i32 }
 ; Stored in PbrtShape.extra_ptr when kind == 3 (matches lib/core/shapes_ext.ll)
 %struct.BilinearPatchData = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -72,7 +72,7 @@
 ;   16384..32767=alpha-enabled Tri8 leaf ((meta-16383) tris at alpha_verts[child_idx..]),
 ;   32768..40959=generic leaf ((meta-32768) prims at prims[child_idx..]),
 ;   40960..49151=HotBLP leaf ((meta-40960) contiguous 64B HotBLPs at hot_blps[child_idx..]),
-;   49152..65535=HotCurve leaf ((meta-49152) contiguous 64B HotCurves at hot_curves[child_idx..])
+;   49152..65535=HotCurve leaf ((meta-49152) contiguous curve IDs at hot_curves[child_idx..])
 %struct.MBVH8Node = type {
   [3 x float],
   i32,
@@ -274,12 +274,11 @@ declare i32 @pbrt_blp_intersect_hot(ptr, %struct.Vec3f, %struct.Vec3f, float, pt
 declare void @pbrt_bilinear_fill_si(ptr, i32, %struct.Vec3f, float, float, float, ptr)
 declare ptr @pbrt_curve_resolve(ptr, i64, ptr)
 declare %struct.Bounds3f @pbrt_curve_bounds(ptr)
-declare void @pbrt_curve_pack_hot(ptr, i32, ptr)
 declare i32 @pbrt_curve_intersect(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_curve_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
-declare i32 @pbrt_curve_intersect_hot(ptr, ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, ptr, ptr)
-declare i32 @pbrt_curve_intersect_raw(ptr, %struct.Vec3f, %struct.Vec3f, float, float, float, ptr, ptr, ptr, ptr, ptr)
-declare void @pbrt_curve_fill_si(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, float, float, float, %struct.Vec3f, ptr)
+declare i32 @pbrt_curve_intersect_hot(ptr, ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr)
+declare i32 @pbrt_curve_intersect_raw(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr, ptr, ptr)
+declare void @pbrt_curve_fill_si(ptr, i32, %struct.Vec3f, %struct.Vec3f, float, float, float, float, %struct.Vec3f, ptr)
 declare i32 @pbrt_kdtree_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_kdtree_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 declare void @pbrt_kdtree_free(ptr)
@@ -3615,10 +3614,9 @@ ret_cnt:
   ret i32 %n_tris
 }
 
-; Pack all curves in a pure-curve binary leaf into contiguous 64B SoA HotCurve records
+; Pack all curves in a pure-curve binary leaf into contiguous segment IDs
 define internal i32 @pack_leaf_curves(i32 %bin_idx, ptr %bin_nodes, ptr %prims, ptr %curves, ptr %hot_curves, ptr %hc_cnt_p, ptr %out_first_hc) nounwind {
 entry:
-  %resolved_curve = alloca %struct.PbrtCurve, align 4
   %b64 = sext i32 %bin_idx to i64
   %bnp = getelementptr %struct.LinearBVHNode, ptr %bin_nodes, i64 %b64
   %fp_p = getelementptr %struct.LinearBVHNode, ptr %bnp, i64 0, i32 1
@@ -3640,12 +3638,10 @@ loop:
   %pref = getelementptr %struct.BVHPrimRef, ptr %prims, i64 %pi64
   %tid_p = getelementptr %struct.BVHPrimRef, ptr %pref, i64 0, i32 1
   %cid = load i32, ptr %tid_p, align 4
-  %cid64 = sext i32 %cid to i64
-  %cvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %cid64, ptr %resolved_curve)
   %hi = add i32 %first_hc, %k
   %hi64 = sext i32 %hi to i64
   %dst = getelementptr %struct.HotCurve, ptr %hot_curves, i64 %hi64
-  call void @pbrt_curve_pack_hot(ptr %cvp, i32 %cid, ptr %dst)
+  store i32 %cid, ptr %dst, align 4
   %k1 = add i32 %k, 1
   %more = icmp slt i32 %k1, %np
   br i1 %more, label %loop, label %done
@@ -8335,51 +8331,15 @@ blp_next:
   %blp_more = icmp slt i32 %bi1, %blp_end
   br i1 %blp_more, label %blp_loop, label %done
 
-; --- Contiguous 64B SoA HotCurve leaf (meta >= 49152) with hi+1 & hi+2 prefetch ---
+; --- Contiguous curve ID leaf (meta >= 49152) with hi+1 & hi+2 prefetch ---
 do_hc_leaf:
   %pk12 = getelementptr %struct.MBVH8Pack, ptr %pack, i64 0, i32 12
   %hot_curves = load ptr, ptr %pk12, align 8
   %f9_h = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 9
   %curves_h = load ptr, ptr %f9_h, align 8
-  ; Lazy curve ray prep (computed at most ONCE per ray!)
-  %hs_rlp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 13
-  %hs_irlp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 14
-  %hs_dirp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 15
-  %rl_cur = load float, ptr %hs_rlp, align 4
-  %need_cvp = fcmp oeq float %rl_cur, 0.0
-  br i1 %need_cvp, label %init_cvp_h, label %load_cvp_h
-
-init_cvp_h:
-  %dx_h = extractvalue %struct.Vec3f %rd, 0
-  %dy_h = extractvalue %struct.Vec3f %rd, 1
-  %dz_h = extractvalue %struct.Vec3f %rd, 2
-  %rl0_h = fmul float %dx_h, %dx_h
-  %rl1_h.mul = fmul float %dy_h, %dy_h
-  %rl1_h = fadd float %rl0_h, %rl1_h.mul
-  %rl2_h.mul = fmul float %dz_h, %dz_h
-  %rl2_h = fadd float %rl1_h, %rl2_h.mul
-  %rl_init = call float @llvm.sqrt.f32(float %rl2_h)
-  %irl_init = fdiv float 1.0, %rl_init
-  %cdx_h = fmul float %dx_h, %irl_init
-  %cdy_h = fmul float %dy_h, %irl_init
-  %cdz_h = fmul float %dz_h, %irl_init
-  %cd0_h = insertvalue %struct.Vec3f undef, float %cdx_h, 0
-  %cd1_h = insertvalue %struct.Vec3f %cd0_h, float %cdy_h, 1
-  %cdir_init = insertvalue %struct.Vec3f %cd1_h, float %cdz_h, 2
-  store float %rl_init, ptr %hs_rlp, align 4
-  store float %irl_init, ptr %hs_irlp, align 4
-  store %struct.Vec3f %cdir_init, ptr %hs_dirp, align 4
-  br label %hc_start
-
-load_cvp_h:
-  %irl_ld = load float, ptr %hs_irlp, align 4
-  %cdir_ld = load %struct.Vec3f, ptr %hs_dirp, align 4
   br label %hc_start
 
 hc_start:
-  %c_rl = phi float [ %rl_init, %init_cvp_h ], [ %rl_cur, %load_cvp_h ]
-  %c_irl = phi float [ %irl_init, %init_cvp_h ], [ %irl_ld, %load_cvp_h ]
-  %cdir = phi %struct.Vec3f [ %cdir_init, %init_cvp_h ], [ %cdir_ld, %load_cvp_h ]
   %n_hc = sub i32 %cur_meta, 49152
   %hc_end = add i32 %cur_idx, %n_hc
   %hc_last = sub i32 %hc_end, 1
@@ -8405,7 +8365,7 @@ hc_loop:
   %hi64 = sext i32 %hi to i64
   %hcp = getelementptr %struct.HotCurve, ptr %hot_curves, i64 %hi64
   %hctm = load float, ptr %hs_tmp_h, align 4
-  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %cdir, float %c_rl, float %c_irl, float %hctm, ptr %tmp_t, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
+  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %rd, float %hctm, ptr %tmp_t, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
   %hch_b = icmp ne i32 %hch, 0
   br i1 %hch_b, label %hc_accept, label %hc_next
 
@@ -8415,9 +8375,7 @@ hc_accept:
   %hv = load float, ptr %tmp_v, align 4
   %hhw = load float, ptr %tmp_hw, align 4
   %hnh = load %struct.Vec3f, ptr %tmp_nh, align 4
-  %hid_p = getelementptr %struct.HotCurve, ptr %hcp, i64 0, i32 6
-  %hid_ty = load i32, ptr %hid_p, align 4
-  %hcid = and i32 %hid_ty, 1073741823
+  %hcid = load i32, ptr %hcp, align 4
   %hs_wk_h = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 1
   %hs_hit_h = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 2
   %hs_cid = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 8
@@ -8586,46 +8544,11 @@ g_chk_cv:
   br i1 %gis_cv, label %g_cv, label %g_chk_inst
 
 g_cv:
-  %g_rlp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 13
-  %g_irlp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 14
-  %g_dirp = getelementptr %struct.MBVH8HitState, ptr %hit_state, i64 0, i32 15
-  %grl0 = load float, ptr %g_rlp, align 4
-  %g_need_cv = fcmp oeq float %grl0, 0.0
-  br i1 %g_need_cv, label %g_init_cv, label %g_load_cv
-
-g_init_cv:
-  %dx_g = extractvalue %struct.Vec3f %rd, 0
-  %dy_g = extractvalue %struct.Vec3f %rd, 1
-  %dz_g = extractvalue %struct.Vec3f %rd, 2
-  %gr0 = fmul float %dx_g, %dx_g
-  %gr1.mul = fmul float %dy_g, %dy_g
-  %gr1 = fadd float %gr0, %gr1.mul
-  %gr2.mul = fmul float %dz_g, %dz_g
-  %gr2 = fadd float %gr1, %gr2.mul
-  %grl_i = call float @llvm.sqrt.f32(float %gr2)
-  %girl_i = fdiv float 1.0, %grl_i
-  %gcdx = fmul float %dx_g, %girl_i
-  %gcdy = fmul float %dy_g, %girl_i
-  %gcdz = fmul float %dz_g, %girl_i
-  %gcd0 = insertvalue %struct.Vec3f undef, float %gcdx, 0
-  %gcd1 = insertvalue %struct.Vec3f %gcd0, float %gcdy, 1
-  %gcdir_i = insertvalue %struct.Vec3f %gcd1, float %gcdz, 2
-  store float %grl_i, ptr %g_rlp, align 4
-  store float %girl_i, ptr %g_irlp, align 4
-  store %struct.Vec3f %gcdir_i, ptr %g_dirp, align 4
-  br label %g_cv_run
-
-g_load_cv:
-  %girl_l = load float, ptr %g_irlp, align 4
-  %gcdir_l = load %struct.Vec3f, ptr %g_dirp, align 4
   br label %g_cv_run
 
 g_cv_run:
-  %gc_rl = phi float [ %grl_i, %g_init_cv ], [ %grl0, %g_load_cv ]
-  %gc_irl = phi float [ %girl_i, %g_init_cv ], [ %girl_l, %g_load_cv ]
-  %gc_dir = phi %struct.Vec3f [ %gcdir_i, %g_init_cv ], [ %gcdir_l, %g_load_cv ]
   %gcvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %gtid64, ptr %resolved_curve)
-  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %gc_dir, float %gc_rl, float %gc_irl, float %gtm, ptr %tmp_t, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
+  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %gtm, ptr %tmp_t, ptr %tmp_s, ptr %tmp_v, ptr %tmp_hw, ptr %tmp_nh)
   %gc_b = icmp ne i32 %gc_ok, 0
   br i1 %gc_b, label %g_hit_cv, label %gen_next
 
@@ -8763,44 +8686,9 @@ do_hc_leaf:
   %hot_curves = load ptr, ptr %pk12, align 8
   %f9_h = getelementptr %struct.PbrtBVH, ptr %bvh, i64 0, i32 9
   %curves_h = load ptr, ptr %f9_h, align 8
-  %cp_rlp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 0
-  %cp_irlp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 1
-  %cp_dirp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 2
-  %rl_cur = load float, ptr %cp_rlp, align 4
-  %need_cvp = fcmp oeq float %rl_cur, 0.0
-  br i1 %need_cvp, label %init_cvp_h, label %load_cvp_h
-
-init_cvp_h:
-  %dx_h = extractvalue %struct.Vec3f %rd, 0
-  %dy_h = extractvalue %struct.Vec3f %rd, 1
-  %dz_h = extractvalue %struct.Vec3f %rd, 2
-  %rl0_h = fmul float %dx_h, %dx_h
-  %rl1_h.mul = fmul float %dy_h, %dy_h
-  %rl1_h = fadd float %rl0_h, %rl1_h.mul
-  %rl2_h.mul = fmul float %dz_h, %dz_h
-  %rl2_h = fadd float %rl1_h, %rl2_h.mul
-  %rl_init = call float @llvm.sqrt.f32(float %rl2_h)
-  %irl_init = fdiv float 1.0, %rl_init
-  %cdx_h = fmul float %dx_h, %irl_init
-  %cdy_h = fmul float %dy_h, %irl_init
-  %cdz_h = fmul float %dz_h, %irl_init
-  %cd0_h = insertvalue %struct.Vec3f undef, float %cdx_h, 0
-  %cd1_h = insertvalue %struct.Vec3f %cd0_h, float %cdy_h, 1
-  %cdir_init = insertvalue %struct.Vec3f %cd1_h, float %cdz_h, 2
-  store float %rl_init, ptr %cp_rlp, align 4
-  store float %irl_init, ptr %cp_irlp, align 4
-  store %struct.Vec3f %cdir_init, ptr %cp_dirp, align 4
-  br label %hc_start
-
-load_cvp_h:
-  %irl_ld = load float, ptr %cp_irlp, align 4
-  %cdir_ld = load %struct.Vec3f, ptr %cp_dirp, align 4
   br label %hc_start
 
 hc_start:
-  %c_rl = phi float [ %rl_init, %init_cvp_h ], [ %rl_cur, %load_cvp_h ]
-  %c_irl = phi float [ %irl_init, %init_cvp_h ], [ %irl_ld, %load_cvp_h ]
-  %cdir = phi %struct.Vec3f [ %cdir_init, %init_cvp_h ], [ %cdir_ld, %load_cvp_h ]
   %n_hc = sub i32 %cur_meta, 49152
   %hc_end = add i32 %cur_idx, %n_hc
   %hc_last = sub i32 %hc_end, 1
@@ -8823,7 +8711,7 @@ hc_loop:
 
   %hi64 = sext i32 %hi to i64
   %hcp = getelementptr %struct.HotCurve, ptr %hot_curves, i64 %hi64
-  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %cdir, float %c_rl, float %c_irl, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
+  %hch = call i32 @pbrt_curve_intersect_hot(ptr %hcp, ptr %curves_h, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
   %hch_b = icmp ne i32 %hch, 0
   br i1 %hch_b, label %ret1, label %hc_cont
 
@@ -8938,46 +8826,11 @@ g_chk_cv:
   br i1 %gis_cv, label %g_cv, label %g_chk_inst
 
 g_cv:
-  %g_rlp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 0
-  %g_irlp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 1
-  %g_dirp = getelementptr %struct.CurveRayPrep, ptr %cv_prep, i64 0, i32 2
-  %grl0 = load float, ptr %g_rlp, align 4
-  %g_need_cv = fcmp oeq float %grl0, 0.0
-  br i1 %g_need_cv, label %g_init_cv, label %g_load_cv
-
-g_init_cv:
-  %dx_g = extractvalue %struct.Vec3f %rd, 0
-  %dy_g = extractvalue %struct.Vec3f %rd, 1
-  %dz_g = extractvalue %struct.Vec3f %rd, 2
-  %gr0 = fmul float %dx_g, %dx_g
-  %gr1.mul = fmul float %dy_g, %dy_g
-  %gr1 = fadd float %gr0, %gr1.mul
-  %gr2.mul = fmul float %dz_g, %dz_g
-  %gr2 = fadd float %gr1, %gr2.mul
-  %grl_i = call float @llvm.sqrt.f32(float %gr2)
-  %girl_i = fdiv float 1.0, %grl_i
-  %gcdx = fmul float %dx_g, %girl_i
-  %gcdy = fmul float %dy_g, %girl_i
-  %gcdz = fmul float %dz_g, %girl_i
-  %gcd0 = insertvalue %struct.Vec3f undef, float %gcdx, 0
-  %gcd1 = insertvalue %struct.Vec3f %gcd0, float %gcdy, 1
-  %gcdir_i = insertvalue %struct.Vec3f %gcd1, float %gcdz, 2
-  store float %grl_i, ptr %g_rlp, align 4
-  store float %girl_i, ptr %g_irlp, align 4
-  store %struct.Vec3f %gcdir_i, ptr %g_dirp, align 4
-  br label %g_cv_run
-
-g_load_cv:
-  %girl_l = load float, ptr %g_irlp, align 4
-  %gcdir_l = load %struct.Vec3f, ptr %g_dirp, align 4
   br label %g_cv_run
 
 g_cv_run:
-  %gc_rl = phi float [ %grl_i, %g_init_cv ], [ %grl0, %g_load_cv ]
-  %gc_irl = phi float [ %girl_i, %g_init_cv ], [ %girl_l, %g_load_cv ]
-  %gc_dir = phi %struct.Vec3f [ %gcdir_i, %g_init_cv ], [ %gcdir_l, %g_load_cv ]
   %gcvp = call ptr @pbrt_curve_resolve(ptr %curves, i64 %gtid64, ptr %resolved_curve)
-  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %gc_dir, float %gc_rl, float %gc_irl, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
+  %gc_ok = call i32 @pbrt_curve_intersect_raw(ptr %gcvp, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr null, ptr null, ptr null, ptr null, ptr null)
   br label %g_chk
 
 g_chk_inst:
@@ -9869,7 +9722,7 @@ build_cv_si:
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Vec3f %wcdir, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:
@@ -10468,7 +10321,7 @@ build_cv_si:
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Vec3f %wcdir, float %fin_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %fin_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:
@@ -10874,7 +10727,7 @@ build_cv_si:
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Vec3f %wcdir, float %cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:
@@ -11694,7 +11547,7 @@ build_cv_si:
   %wcdir = load %struct.Vec3f, ptr %hs_cd_f, align 4
   %wcid64 = sext i32 %wcid to i64
   %wcvp = call ptr @pbrt_curve_resolve(ptr %curves_fin, i64 %wcid64, ptr %resolved_curve)
-  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, %struct.Vec3f %wcdir, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
+  call void @pbrt_curve_fill_si(ptr %wcvp, i32 %wcid, %struct.Vec3f %ro, %struct.Vec3f %rd, float %pop_cur_tm, float %wcs, float %wcv, float %wchw, %struct.Vec3f %wcnh, ptr %out_si)
   ret i32 1
 
 chk_wblp:

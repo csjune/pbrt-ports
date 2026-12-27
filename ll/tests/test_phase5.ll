@@ -22,7 +22,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
-  i32, i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32, ptr
 }
 %struct.PbrtMedium = type {
   i32, %struct.Transform, %struct.Bounds3f,
@@ -458,6 +458,25 @@ entry:
   call void @p5_chk(i1 %nb_yok)
   call void @p5_chk(i1 %nb_zok)
 
+  ; #265: v4 split [1/4,1/2], variable width, non-unit ray, parent tangent.
+  store %struct.Vec3f { float f0xBF800000, float f0x00000000, float f0x00000000 }, ptr %c0, align 4
+  store %struct.Vec3f { float f0xBECCCCCD, float f0x3EB33333, float f0x3E99999A }, ptr %c1, align 4
+  store %struct.Vec3f { float f0x3ECCCCCD, float f0xBE4CCCCD, float f0xBDCCCCCD }, ptr %c2, align 4
+  store %struct.Vec3f { float f0x3F800000, float f0x00000000, float f0x3E4CCCCD }, ptr %c3, align 4
+  store float f0x3E800000, ptr %c4, align 4
+  store float f0x3DA3D70A, ptr %c5, align 4
+  store float f0x3E800000, ptr %c6, align 4
+  store float f0x3F000000, ptr %c7, align 4
+  store i32 1, ptr %c12, align 4
+  %split.hit = call i32 @pbrt_curve_intersect(ptr %cv, i32 0, %struct.Vec3f { float f0xBEBD70A4, float f0x3E0F5C29, float f0xBFC00000 }, %struct.Vec3f { float f0x3E2E147B, float f0xBDA3D70A, float f0x3F99999A }, float 10.0, ptr %si)
+  %split.ok = icmp eq i32 %split.hit, 1
+  call void @p5_chk(i1 %split.ok)
+  %split.t = load float, ptr %tp, align 4
+  %split.du = load float, ptr %dup, align 4
+  %split.t.ok = fcmp oeq float %split.t, f0x3FAB60D0
+  call void @p5_chk(i1 %split.t.ok)
+  %split.du.ok = fcmp oeq float %split.du, f0x40060F52
+  call void @p5_chk(i1 %split.du.ok)
   call void @p5_end()
   ret void
 }

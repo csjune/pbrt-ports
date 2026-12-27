@@ -46,7 +46,6 @@ declare void @lml_xform_mul_compensated(ptr, ptr, ptr)
 declare %struct.Vec3f @lml_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @lml_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @lml_xform_apply_normal(ptr, %struct.Vec3f)
-declare void @lml_xform_look_at_compensated(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare void @lml_xform_perspective_fov_deg_f32(float, float, float, ptr)
 
 declare float @lml_perlin_noise3(float, float, float)
@@ -772,8 +771,57 @@ define dso_local %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf, %struct.Vec3f %
   ret %struct.Vec3f %r
 }
 
+; LookAt is used for camera setup and per-ray curve frames. As in v4,
+; round each product in the three normalization lengths separately. The
+; generic compensated LookAt still permits contraction in those reductions.
 define dso_local void @pbrt_xform_look_at(%struct.Vec3f %pos, %struct.Vec3f %look, %struct.Vec3f %up, ptr %out) nounwind alwaysinline {
-  call void @lml_xform_look_at_compensated(%struct.Vec3f %pos, %struct.Vec3f %look, %struct.Vec3f %up, ptr %out)
+entry:
+  %delta = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %look, %struct.Vec3f %pos)
+  %dir = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %delta)
+  %upn = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %up)
+  %axis = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %upn, %struct.Vec3f %dir)
+  %right = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %axis)
+  %vertical = call %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f %dir, %struct.Vec3f %right)
+  %world = getelementptr float, ptr %out, i64 16
+  %right0 = extractvalue %struct.Vec3f %right, 0
+  %r00 = insertelement <4 x float> poison, float %right0, i32 0
+  %vertical0 = extractvalue %struct.Vec3f %vertical, 0
+  %r01 = insertelement <4 x float> %r00, float %vertical0, i32 1
+  %dir0 = extractvalue %struct.Vec3f %dir, 0
+  %r02 = insertelement <4 x float> %r01, float %dir0, i32 2
+  %pos0 = extractvalue %struct.Vec3f %pos, 0
+  %r03 = insertelement <4 x float> %r02, float %pos0, i32 3
+  %row0 = getelementptr float, ptr %world, i64 0
+  store <4 x float> %r03, ptr %row0, align 16
+  %right1 = extractvalue %struct.Vec3f %right, 1
+  %r10 = insertelement <4 x float> poison, float %right1, i32 0
+  %vertical1 = extractvalue %struct.Vec3f %vertical, 1
+  %r11 = insertelement <4 x float> %r10, float %vertical1, i32 1
+  %dir1 = extractvalue %struct.Vec3f %dir, 1
+  %r12 = insertelement <4 x float> %r11, float %dir1, i32 2
+  %pos1 = extractvalue %struct.Vec3f %pos, 1
+  %r13 = insertelement <4 x float> %r12, float %pos1, i32 3
+  %row1 = getelementptr float, ptr %world, i64 4
+  store <4 x float> %r13, ptr %row1, align 16
+  %right2 = extractvalue %struct.Vec3f %right, 2
+  %r20 = insertelement <4 x float> poison, float %right2, i32 0
+  %vertical2 = extractvalue %struct.Vec3f %vertical, 2
+  %r21 = insertelement <4 x float> %r20, float %vertical2, i32 1
+  %dir2 = extractvalue %struct.Vec3f %dir, 2
+  %r22 = insertelement <4 x float> %r21, float %dir2, i32 2
+  %pos2 = extractvalue %struct.Vec3f %pos, 2
+  %r23 = insertelement <4 x float> %r22, float %pos2, i32 3
+  %row2 = getelementptr float, ptr %world, i64 8
+  store <4 x float> %r23, ptr %row2, align 16
+  %row3 = getelementptr float, ptr %world, i64 12
+  store <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, ptr %row3, align 16
+  %ok = call i32 @pbrt_mat4_invert(ptr %world, ptr %out)
+  %singular = icmp eq i32 %ok, 0
+  br i1 %singular, label %fallback, label %done
+fallback:
+  call void @pbrt_xform_identity(ptr %out)
+  br label %done
+done:
   ret void
 }
 

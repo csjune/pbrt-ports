@@ -28,7 +28,7 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float,
   %struct.Vec3f, %struct.Vec3f, float, float,
-  i32, i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32, i32, ptr
 }
 %struct.PbrtMedium = type {
   i32, %struct.Transform, %struct.Bounds3f,
@@ -6338,8 +6338,38 @@ cv_add_al:
   call void @tessellate_curve_area_light(ptr %ctx, ptr %curve, i32 %nseg_sp)
   br label %cv_seg_next
 cv_seg_prep:
-  %ctype_pre = or i32 %ctype, 256
-  store i32 %ctype_pre, ptr %cf12, align 4
+  ; Intersection retains the parent and its widths in object space. The store
+  ; copies the transform before the parser reuses its stack frame.
+  %cxf = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 18
+  store ptr %ctm, ptr %cxf, align 4
+  store %struct.Vec3f %q0, ptr %cf0, align 4
+  store %struct.Vec3f %q1, ptr %cf1, align 4
+  store %struct.Vec3f %q2, ptr %cf2, align 4
+  store %struct.Vec3f %q3, ptr %cf3, align 4
+  store float %sw0_obj, ptr %cf4, align 4
+  store float %sw1_obj, ptr %cf5, align 4
+  %swap_cv = call i32 @pbrt_mat4_swaps_handedness(ptr %ctm_m)
+  %flip_cv = xor i32 %rev, %swap_cv
+  store i32 %flip_cv, ptr %cf15, align 4
+  br i1 %bc_rib, label %object_normals, label %cv_publish
+object_normals:
+  %obj_n0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rn0)
+  %obj_n1 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rn1)
+  %obj_angle = call float @pbrt_angle_between_unit_vectors_rad(%struct.Vec3f %obj_n0, %struct.Vec3f %obj_n1)
+  %obj_sin = call float @lml_sinf(float %obj_angle)
+  %obj_zero = fcmp oeq float %obj_sin, 0.0
+  %obj_inv = fdiv float 1.0, %obj_sin
+  %obj_is = select i1 %obj_zero, float 0.0, float %obj_inv
+  %obj_norm = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 8
+  %obj_norm1 = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 9
+  %obj_ang = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 10
+  %obj_isp = getelementptr %struct.PbrtCurve, ptr %curve, i64 0, i32 11
+  store %struct.Vec3f %obj_n0, ptr %obj_norm, align 4
+  store %struct.Vec3f %obj_n1, ptr %obj_norm1, align 4
+  store float %obj_angle, ptr %obj_ang, align 4
+  store float %obj_is, ptr %obj_isp, align 4
+  br label %cv_publish
+cv_publish:
   store float 0.0, ptr %cf6, align 4
   store float 1.0, ptr %cf7, align 4
   %first_cv = call i32 @add_curve_target(ptr %ctx, ptr %curve, i32 %sd)

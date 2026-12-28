@@ -841,6 +841,26 @@ TEST(TabulatedBSSRDF, DirectRadiusAndReflectance) {
     }
 }
 
+TEST(Disk, CenterHasFiniteFrame) {
+    Transform id;
+    Ray axis(Point3f(0, 0, 1), Vector3f(0, 0, -1));
+    for (bool reverse : {false, true}) {
+        Disk disk(&id, &id, reverse, 0, 2, 0, 90);
+        auto hit = disk.Intersect(axis);
+        ASSERT_TRUE(bool(hit));
+        const SurfaceInteraction &si = hit->intr;
+        EXPECT_EQ(hit->tHit, 1);
+        EXPECT_EQ(si.p(), Point3f(0, 0, 0));
+        EXPECT_EQ(si.uv, Point2f(0, 1));
+        EXPECT_EQ(si.dpdu, Vector3f(0, 2 * Radians(90), 0));
+        EXPECT_EQ(si.dpdv, Vector3f(-2, 0, 0));
+        EXPECT_NEAR(si.n.z, reverse ? -1 : 1, 1e-6);
+        EXPECT_EQ(si.shading.n, si.n);
+    }
+    Disk annulus(&id, &id, false, 0, 2, 1, 90);
+    EXPECT_FALSE(annulus.IntersectP(axis));
+}
+
 TEST(Disk, NaNRayRejected) {
     Transform id;
     Disk disk(&id, &id, false, 0.f, 1.f, 0.f, 360.f);

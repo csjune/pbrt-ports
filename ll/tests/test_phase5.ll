@@ -301,6 +301,37 @@ entry:
   %hdh_ok = icmp eq i32 %hd_hole, 0
   call void @p5_chk(i1 %hdh_ok)
 
+  ; A sector includes the center. The phi=0 tangent frame must be nonsingular.
+  store float 2.0, ptr %f2, align 4
+  store float 0.0, ptr %f4, align 4
+  store float 1.0, ptr %f5, align 4
+  %axis_p = call i32 @pbrt_shape_intersect_p(ptr %sh, %struct.Vec3f %ro_s, %struct.Vec3f %rd_s, float 100.0)
+  %axis_p_ok = icmp eq i32 %axis_p, 1
+  call void @p5_chk(i1 %axis_p_ok)
+  %axis = call i32 @pbrt_shape_intersect(ptr %sh, i32 1, %struct.Vec3f %ro_s, %struct.Vec3f %rd_s, float 100.0, ptr %si)
+  %axis_ok = icmp eq i32 %axis, 1
+  call void @p5_chk(i1 %axis_ok)
+  %axis_u_ptr = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7, i32 0
+  %axis_u = load float, ptr %axis_u_ptr, align 4
+  %axis_u_ok = fcmp oeq float %axis_u, 0.0
+  call void @p5_chk(i1 %axis_u_ok)
+  %axis_v_ptr = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 7, i32 1
+  %axis_v = load float, ptr %axis_v_ptr, align 4
+  %axis_v_ok = fcmp oeq float %axis_v, 1.0
+  call void @p5_chk(i1 %axis_v_ok)
+  %axis_nz_ptr = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3, i32 2
+  %axis_nz = load float, ptr %axis_nz_ptr, align 4
+  %axis_nz_ok = fcmp oeq float %axis_nz, 1.0
+  call void @p5_chk(i1 %axis_nz_ok)
+  %axis_duy_ptr = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 5, i32 1
+  %axis_duy = load float, ptr %axis_duy_ptr, align 4
+  %axis_duy_ok = fcmp oeq float %axis_duy, 2.0
+  call void @p5_chk(i1 %axis_duy_ok)
+  %axis_dvx_ptr = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 6, i32 0
+  %axis_dvx = load float, ptr %axis_dvx_ptr, align 4
+  %axis_dvx_ok = fcmp oeq float %axis_dvx, -2.0
+  call void @p5_chk(i1 %axis_dvx_ok)
+
   ; --- Cylinder r=1, z=[-1, 1] ---
   store i32 2, ptr %f0, align 4
   store float 1.0, ptr %f2, align 4

@@ -1833,7 +1833,12 @@ chk_phi_skip:
   %full_phi = fcmp oge float %phimax, f0x40C90FDB ; 2*pi
   %no_ophi = icmp eq ptr %out_phi, null
   %skip_phi = and i1 %full_phi, %no_ophi
-  br i1 %skip_phi, label %hit_ok, label %chk_phi
+  ; At the center, use phi=0 regardless of the signs of the two zeros.
+  %center_x = fcmp oeq float %px, 0.0
+  %center_y = fcmp oeq float %py, 0.0
+  %is_center = and i1 %center_x, %center_y
+  %skip_or_center = or i1 %skip_phi, %is_center
+  br i1 %skip_or_center, label %hit_ok, label %chk_phi
 chk_phi:
   %phi0 = call float @lml_atan2f(float %py, float %px)
   %pneg = fcmp olt float %phi0, 0.0
@@ -2272,13 +2277,17 @@ fill_dsk:
   %dr_k_ok = fcmp one float %dr_k, 0.0
   %v_k_r = fdiv float %v_k0, %dr_k
   %v_k = select i1 %dr_k_ok, float %v_k_r, float 0.0
+  ; Use the tangent at (radius, 0) for the singular center frame.
+  %rh_pos = fcmp ogt float %r_hit, 0.0
+  %tangent_x = select i1 %rh_pos, float %px_k, float %rad_k
+  %tangent_y = select i1 %rh_pos, float %py_k, float 0.0
   %npm_k = fneg float %pm_k
-  %dux_k = fmul float %npm_k, %py_k
-  %duy_k = fmul float %pm_k, %px_k
+  %dux_k = fmul float %npm_k, %tangent_y
+  %duy_k = fmul float %pm_k, %tangent_x
   %dpdu_k = call %struct.Vec3f @pbrt_vec3_make(float %dux_k, float %duy_k, float 0.0)
   %sc_k0 = fsub float %ir_k, %rad_k
-  %rh_pos = fcmp ogt float %r_hit, 0.0
-  %sc_k = fdiv float %sc_k0, %r_hit
+  %safe_r_hit = select i1 %rh_pos, float %r_hit, float 1.0
+  %sc_k = fdiv float %sc_k0, %safe_r_hit
   %dvx_k0 = fmul float %px_k, %sc_k
   %dvy_k0 = fmul float %py_k, %sc_k
   %dvx_k = select i1 %rh_pos, float %dvx_k0, float %sc_k0

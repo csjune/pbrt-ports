@@ -580,6 +580,16 @@ static void test_analytic_shapes_and_blp(void) {
 
         PbrtShapeSampleContext ctx = {};
         ctx.p = vec3(PBRT_F(0.0), PBRT_F(2.0), -PBRT_F(2.0));
+        /* At the center, the phi=0 frame stays finite even for a sector. */
+        PbrtDisk sector = pbrt_disk_make(xf_identity(), false, 2, 2, 0, 90);
+        Ray axis = ray_make(vec3(0, 0, 0), vec3(0, 0, 1), 0, -1);
+        EXPECT_TRUE(pbrt_disk_intersect_p(&sector, axis, PBRT_INF, nullptr, nullptr, -1, 0));
+        EXPECT_TRUE(pbrt_disk_intersect(&sector, axis, PBRT_INF, nullptr, nullptr, -1, 0, &si, &th));
+        EXPECT_TRUE(si.uv.x == 0 && si.uv.y == 1);
+        EXPECT_NEAR_F32(si.n.z, PBRT_F(1.0), PBRT_F(1e-6));
+        EXPECT_NEAR_F32(si.dpdu.y, PBRT_PI, PBRT_F(1e-6));
+        EXPECT_TRUE(si.dpdv.x == -2);
+
         PbrtDisk full = pbrt_disk_make(xf_identity(), false, 2, 3, 0, 360);
         PbrtShapeSample hole = pbrt_disk_sample(&d, vec2(PBRT_F(.625), PBRT_F(.5)));
         EXPECT_NEAR_F32(hole.p.x, PBRT_F(.75), PBRT_F(1e-6));

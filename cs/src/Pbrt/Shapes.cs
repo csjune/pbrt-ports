@@ -1039,8 +1039,8 @@ public sealed class Disk : Shape
         Float dist2 = Sqr(pHit.x) + Sqr(pHit.y);
         if (!(dist2 <= Sqr(radius) && dist2 >= Sqr(innerRadius)))
             return null;
-        // Test disk $\phi$ value against $\phimax$
-        Float phi = FMath.Atan2(pHit.y, pHit.x);
+        // The center belongs to every angular sector, including signed zero.
+        Float phi = pHit.x == 0 && pHit.y == 0 ? 0 : FMath.Atan2(pHit.y, pHit.x);
         if (phi < 0)
             phi += 2 * Pi;
         if (!(phi <= phiMax))
@@ -1060,8 +1060,18 @@ public sealed class Disk : Shape
         Float u = phi / phiMax;
         Float rHit = FMath.Sqrt(Sqr(pHit.x) + Sqr(pHit.y));
         Float v = (radius - rHit) / (radius - innerRadius);
-        Vector3f dpdu = new(-phiMax * pHit.y, phiMax * pHit.x, 0);
-        Vector3f dpdv = new Vector3f(pHit.x, pHit.y, 0) * (innerRadius - radius) / rHit;
+        Vector3f dpdu, dpdv;
+        if (rHit == 0)
+        {
+            // Keep the hit at the center and use the phi=0 rim tangent.
+            dpdu = new Vector3f(0, phiMax * radius, 0);
+            dpdv = new Vector3f(innerRadius - radius, 0, 0);
+        }
+        else
+        {
+            dpdu = new Vector3f(-phiMax * pHit.y, phiMax * pHit.x, 0);
+            dpdv = new Vector3f(pHit.x, pHit.y, 0) * (innerRadius - radius) / rHit;
+        }
         Normal3f dndu = new(0, 0, 0), dndv = new(0, 0, 0);
 
         // Refine disk intersection point

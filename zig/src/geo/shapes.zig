@@ -3041,7 +3041,7 @@ pub const Disk = struct {
             return null;
         }
 
-        var phi = m.cfAtan2(p_hit.y, p_hit.x);
+        var phi: Float = if (p_hit.x == 0 and p_hit.y == 0) 0 else m.cfAtan2(p_hit.y, p_hit.x);
         if (phi < 0.0) phi += 2.0 * types.pi;
         if (!(phi <= self.phi_max)) return null;
 
@@ -3097,7 +3097,7 @@ pub const Disk = struct {
             return false;
         }
 
-        var phi = m.cfAtan2(p_hit.y, p_hit.x);
+        var phi: Float = if (p_hit.x == 0 and p_hit.y == 0) 0 else m.cfAtan2(p_hit.y, p_hit.x);
         if (phi < 0.0) phi += 2.0 * types.pi;
         if (!(phi <= self.phi_max)) return false;
 
@@ -4624,6 +4624,16 @@ test "Sphere, Cylinder, and Disk analytic quadrics with interval bounds & sampli
     try t.expect(!disk.intersectP(ray_d_hole, 10.0, null, null, -1, 0.0));
     const nb_d = disk.normalBounds();
     try t.expectApproxEqAbs(@as(Float, 1.0), nb_d.w.z, tol);
+
+    // A sector includes the center and uses the phi=0 tangent frame there.
+    const sector = Disk.init(Transform.identity(), false, 2, 2, 0, 90);
+    const axis = Ray.init(Vec3.init(0, 0, 0), Vec3.init(0, 0, 1), 0, -1);
+    try t.expect(sector.intersectP(axis, 10, null, null, -1, 0));
+    const center = sector.intersect(axis, 10, null, null, -1, 0).?.intr;
+    try t.expect(center.uv.x == 0 and center.uv.y == 1);
+    try t.expectApproxEqAbs(@as(Float, 1), center.n.z, tol);
+    try t.expectApproxEqAbs(@as(Float, types.pi), center.dpdu.y, tol);
+    try t.expectEqual(@as(Float, -2), center.dpdv.x);
 }
 
 test "split curve: v4 non-unit ray, parent derivative and shadow thresholds" {

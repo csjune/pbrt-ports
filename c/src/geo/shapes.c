@@ -2187,7 +2187,7 @@ bool pbrt_disk_intersect(const PbrtDisk *d, Ray ray, Float t_max,
     if (!(dist2 <= d->radius * d->radius && dist2 >= d->inner_radius * d->inner_radius))
         return false;
 
-    Float phi = cf_atan2(p_hit.y, p_hit.x);
+    Float phi = (p_hit.x == 0 && p_hit.y == 0) ? PBRT_F(0.0) : cf_atan2(p_hit.y, p_hit.x);
     if (phi < PBRT_F(0.0)) phi += PBRT_F(2.0) * PBRT_PI;
     if (!(phi <= d->phi_max)) return false;
 

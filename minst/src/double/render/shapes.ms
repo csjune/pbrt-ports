@@ -1247,7 +1247,7 @@ fn disk_basic_intersect(shape: usize, ro_w: rec.Vec3f, rd_w: rec.Vec3f, tmax: f6
     }
     let full_phi: bool = phimax >= 6.283185307179586
     var phi_fin: f64 = 0.0
-    if full_phi && (out_phi == 0) {
+    if (full_phi && out_phi == 0) || (px == 0.0 && py == 0.0) {
         phi_fin = 0.0
     } else {
         let phi0: f64 = ffi.lml_atan2(py, px)
@@ -1599,11 +1599,15 @@ pub fn shape_intersect(shape: usize, shape_id: i32, ro: rec.Vec3f, rd: rec.Vec3f
             let v_k0: f64 = rad_k - r_hit
             let dr_k_ok: bool = dr_k < 0.0 || dr_k > 0.0
             let v_k: f64 = if dr_k_ok { v_k0 / dr_k } else { 0.0 }
-            let dux_k: f64 = -pm_k * py_k
-            let dpdu_k: rec.Vec3f = linalg_shims.vec3_make(dux_k, pm_k * px_k, 0.0)
-            let sc_k0: f64 = ir_k - rad_k
+            // At the center use the tangent at (radius, 0) and the phi=0 radial direction.
             let rh_pos: bool = r_hit > 0.0
-            let sc_k: f64 = sc_k0 / r_hit
+            let dpdu_k: rec.Vec3f = if rh_pos {
+                linalg_shims.vec3_make(-pm_k * py_k, pm_k * px_k, 0.0)
+            } else {
+                linalg_shims.vec3_make(0.0, pm_k * rad_k, 0.0)
+            }
+            let sc_k0: f64 = ir_k - rad_k
+            let sc_k: f64 = if rh_pos { sc_k0 / r_hit } else { 0.0 }
             let dvx_k0: f64 = px_k * sc_k
             let dvy_k0: f64 = py_k * sc_k
             let dvx_k: f64 = if rh_pos { dvx_k0 } else { sc_k0 }

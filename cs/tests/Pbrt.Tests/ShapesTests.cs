@@ -637,6 +637,28 @@ public class ShapesTests
         checkIntersect(r => mixedBvh.Intersect(r, Infinity));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DiskCenterHasFiniteFrame(bool reverse)
+    {
+        Transform id = new();
+        Ray axis = new(new Point3f(0, 0, 1), new Vector3f(0, 0, -1));
+        Disk disk = new(id, id, reverse, 0, 2, 0, 90);
+        var hit = disk.Intersect(axis);
+        Assert.True(hit.HasValue);
+        var si = hit.Value.intr;
+        Assert.Equal((Float)1, hit.Value.tHit);
+        Assert.Equal(new Point3f(0, 0, 0), si.p());
+        Assert.Equal(new Point2f(0, 1), si.uv);
+        Assert.Equal(new Vector3f(0, 2 * Radians(90), 0), si.dpdu);
+        Assert.Equal(new Vector3f(-2, 0, 0), si.dpdv);
+        Assert.InRange(Math.Abs(si.n.z - (reverse ? -1 : 1)), 0, (Float)1e-6);
+        Assert.Equal(si.n, si.shading.n);
+        Disk annulus = new(id, id, false, 0, 2, 1, 90);
+        Assert.False(annulus.IntersectP(axis));
+    }
+
     [Fact]
     public void Disk_NaNRayRejected()
     {

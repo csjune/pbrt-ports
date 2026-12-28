@@ -533,8 +533,8 @@ class Disk {
         Float dist2 = Sqr(pHit.x) + Sqr(pHit.y);
         if (!(dist2 <= Sqr(radius) && dist2 >= Sqr(innerRadius)))
             return {};
-        // Test disk $\phi$ value against $\phimax$
-        Float phi = std::atan2(pHit.y, pHit.x);
+        // The center belongs to every angular sector, including signed zero.
+        Float phi = pHit.x == 0 && pHit.y == 0 ? 0 : std::atan2(pHit.y, pHit.x);
         if (phi < 0)
             phi += 2 * Pi;
         if (!(phi <= phiMax))
@@ -553,8 +553,16 @@ class Disk {
         Float u = phi / phiMax;
         Float rHit = std::sqrt(Sqr(pHit.x) + Sqr(pHit.y));
         Float v = (radius - rHit) / (radius - innerRadius);
-        Vector3f dpdu(-phiMax * pHit.y, phiMax * pHit.x, 0);
-        Vector3f dpdv = Vector3f(pHit.x, pHit.y, 0) * (innerRadius - radius) / rHit;
+        Vector3f dpdu, dpdv;
+        if (rHit == 0) {
+            // Polar coordinates collapse at the center. Use the phi=0 rim
+            // tangent and inward radial direction without moving the hit.
+            dpdu = Vector3f(0, phiMax * radius, 0);
+            dpdv = Vector3f(innerRadius - radius, 0, 0);
+        } else {
+            dpdu = Vector3f(-phiMax * pHit.y, phiMax * pHit.x, 0);
+            dpdv = Vector3f(pHit.x, pHit.y, 0) * (innerRadius - radius) / rHit;
+        }
         Normal3f dndu(0, 0, 0), dndv(0, 0, 0);
 
         // Refine disk intersection point

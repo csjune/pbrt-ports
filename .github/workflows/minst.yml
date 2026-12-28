@@ -1,0 +1,173 @@
+name: Minst
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/minst.yml
+      - minst/**
+      - v4
+      - data/rgbspectrum/**
+      - cs/tests/Pbrt.Tests/Data/**
+      - ll/tests/data/**
+      - ll/tests/check_film.py
+      - tools/check_*.py
+      - tools/parity_cases.py
+  pull_request:
+    paths:
+      - .github/workflows/minst.yml
+      - minst/**
+      - v4
+      - data/rgbspectrum/**
+      - cs/tests/Pbrt.Tests/Data/**
+      - ll/tests/data/**
+      - ll/tests/check_film.py
+      - tools/check_*.py
+      - tools/parity_cases.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minst-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLVM_VER: "23.1.8"
+  # The 23.1.8 release has no Windows x64 host archive.
+  LLVM_WIN_X64_VER: "23.1.7"
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+
+      - name: Restore LLVM for Linux
+        id: llvm-linux
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/llvm-23
+          key: llvm-slim-${{ env.LLVM_VER }}-linux-${{ runner.arch == 'ARM64' && 'arm64-v1' || 'x64-measured-v1' }}
+
+      - name: Install LLVM for Linux
+        if: runner.os == 'Linux' && steps.llvm-linux.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/llvm-23"
+          archive="LLVM-${LLVM_VER}-Linux-${RUNNER_ARCH}.tar.xz"
+          curl -fsSL --retry 4 "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VER}/$archive" \
+            | tar -xJ --strip-components=1 --wildcards -C "$HOME/.local/llvm-23" \
+              '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' \
+              '*/bin/lld' '*/bin/ld.lld' '*/bin/opt' '*/bin/llvm-nm' \
+              '*/bin/llvm-ar' '*/bin/llvm-ranlib' '*/bin/llvm-extract' \
+              '*/bin/llvm-link' '*/bin/llvm-readobj' '*/bin/llvm-objdump' \
+              '*/bin/llvm-as' '*/bin/llvm-profdata' \
+              '*/lib/clang/23/lib/*/libclang_rt.profile.a' '*/lib/clang/23/include/*'
+
+      - name: Restore LLVM for Windows
+        id: llvm-win
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm-23
+          key: llvm-slim-${{ runner.arch == 'X64' && env.LLVM_WIN_X64_VER || env.LLVM_VER }}-${{ matrix.os }}-v1
+
+      - name: Install LLVM for Windows
+        if: runner.os == 'Windows' && steps.llvm-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+          $version = if ($env:RUNNER_ARCH -eq 'ARM64') { $env:LLVM_VER } else { $env:LLVM_WIN_X64_VER }
+          $archive = Join-Path $env:RUNNER_TEMP "llvm.tar.xz"
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/clang+llvm-$version-$arch-pc-windows-msvc.tar.xz"
+          curl.exe -fsSL --retry 4 -o $archive $url
+          New-Item -ItemType Directory -Force -Path "C:\llvm-23" | Out-Null
+          tar.exe -xf $archive --strip-components=1 -C "C:\llvm-23"
+          Remove-Item -Force $archive
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "C:\llvm-23\include", "C:\llvm-23\share", "C:\llvm-23\libexec", "C:\llvm-23\lib\*.lib"
+
+      - name: Select LLVM on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "C:\llvm-23\bin" >> $env:GITHUB_PATH
+          "LLVM_BIN=C:\llvm-23\bin" >> $env:GITHUB_ENV
+
+      - name: Select LLVM on Linux or macOS
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install llvm
+            bin="$(brew --prefix llvm)/bin"
+          else
+            bin="$HOME/.local/llvm-23/bin"
+          fi
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "LLVM_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Fetch lml
+        uses: actions/checkout@v7
+        with:
+          repository: lml-pkg/lml
+          ref: 94aae3cd33bc1f68384312a3b374066dcecd0959
+          path: _lml
+          persist-credentials: false
+
+      - name: Fetch Minst
+        uses: actions/checkout@v7
+        with:
+          repository: csjune/minst-lang
+          ref: ed69f06c97a51af0e04741d3f7ace5ee68a998ee
+          path: _minst
+          persist-credentials: false
+
+      - name: Bootstrap lml on Linux or macOS
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          (cd _lml && sh ./bootstrap.sh)
+          echo "$PWD/_lml/build" >> "$GITHUB_PATH"
+          echo "$PWD/_minst/target/release" >> "$GITHUB_PATH"
+
+      - name: Bootstrap lml on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$PWD\_lml\bootstrap.ps1"
+          "$PWD\_lml\build" >> $env:GITHUB_PATH
+          "$PWD\_minst\target\release" >> $env:GITHUB_PATH
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the compiler
+        run: cargo build --release --locked --manifest-path _minst/Cargo.toml
+
+      # The port resolves its runtime packages from minst/lml.lock.
+      - name: Build and test FP32
+        run: python minst/tools/build.py all
+
+      - name: Exercise all seven FP32 programs
+        run: python tools/check_minst_cli.py --check-libraries minst/build
+
+      - name: Build and test FP64
+        run: python minst/tools/build.py all --double
+
+      - name: Exercise all seven FP64 programs
+        run: python tools/check_minst_cli.py --check-libraries --fp64 minst/build-double

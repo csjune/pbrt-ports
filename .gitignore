@@ -19,6 +19,11 @@ zig/zig-out/
 zig/.zig-cache/
 zig/data/*.bin
 
+# Minst
+minst/build/
+minst/build-double/
+minst/.lml/
+
 # LLVM IR (ll/)
 ll/build/
 ll/build-double/

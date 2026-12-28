@@ -13,15 +13,16 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
 | [`zig/`](zig/) | **Zero-CRT Zig (`0.17.1`)** | Zero-dependency (`NeededLibraries: []`) pure-Zig port | [zig/README.md](zig/README.md) |
+| [`minst/`](minst/) | **Zero-CRT [Minst](https://github.com/csjune/minst-lang)** | CPU renderer and six command-line tools in Minst, with the compiler runtime and [lml packages](https://github.com/lml-pkg) | [minst/README.md](minst/README.md) |
 
-- **Dual precision:** All seven implementations support both default FP32 and FP64 (`PBRT_FLOAT_AS_DOUBLE` / `FLOAT_AS_DOUBLE=1`).
-- **Mesh compaction:** The six ports enable [Vertex Drop](docs/OPTIMIZATIONS.md#render-time-mesh-compaction) (`--compact-meshes`) by default for eligible CPU meshes; pass `--no-compact-meshes` to retain indexed positions (not applicable to `v4/`).
+- **Dual precision:** All eight implementations support both default FP32 and FP64 (`PBRT_FLOAT_AS_DOUBLE` / `FLOAT_AS_DOUBLE=1`).
+- **Mesh compaction:** All seven ports enable [Vertex Drop](docs/OPTIMIZATIONS.md#render-time-mesh-compaction) (`--compact-meshes`) by default for eligible CPU meshes; pass `--no-compact-meshes` to retain indexed positions (not applicable to `v4/`).
 
 ## Supported Targets
 
-All six ports (`cs`, `v4o`, `cpp`, `c`, `ll`, `zig`) build and run across **5 targets**:
+The build matrix covers five native targets. The [Minst workflow](.github/workflows/minst.yml) builds and tests the new port separately on the same targets.
 
-| Target | `c` (Zero-CRT C23) | `ll` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `zig` (Zero-CRT Zig) | `v4o` (C++17) | `cs` (.NET 11) |
+| Target | `c` (Zero-CRT C23) | `ll` and `minst` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `zig` (Zero-CRT Zig) | `v4o` (C++17) | `cs` (.NET 11) |
 |---|---|---|---|---|---|---|
 | `linux-x64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Clang 23 Full LTO + PGO | .NET 11 |
 | `linux-arm64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | CMake + Ninja | .NET 11 |
@@ -77,6 +78,18 @@ make                         # Linux Full LTO + IR PGO (add FLOAT_AS_DOUBLE=1 fo
 make -C zig test                   # FP32 (7 CLIs + Zero-CRT + unit tests; auto-generates LUTs)
 make -C zig FLOAT_AS_DOUBLE=1 test # FP64
 make -C zig check-all-targets      # cross-compile & verify Zero-CRT across all 5 targets
+```
+
+### Zero-CRT Minst (`minst/`, LLVM 23)
+
+Use the [pinned Minst and lml toolchains](minst/README.md) on your path. The build reads the sample tables from the `v4` submodule. It compiles all PBRT code from Minst sources.
+
+```sh
+git submodule update --init v4
+python3 minst/tools/build.py all
+python3 tools/check_minst_cli.py --check-libraries minst/build
+python3 minst/tools/build.py all --double
+python3 tools/check_minst_cli.py --check-libraries --fp64 minst/build-double
 ```
 
 ## Documentation & Tools

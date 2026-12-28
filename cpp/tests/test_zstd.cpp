@@ -736,11 +736,19 @@ TEST(ZstdRuntime, Iss92CrossTargetAndStreamGuards) {
         EXPECT_GT(oss.str().size(), size_t(100));
     }
 
+    // The test runner uses the build directory as its working directory.
+    // Keep concurrent runs separate and remove the file after the streams close.
+    struct StreamFixture {
+        std::string path = "cpp_iss92_" + std::to_string(getpid()) + ".tmp";
+        ~StreamFixture() { unlink(path.c_str()); }
+    } fixture;
+    const char *tmp = fixture.path.c_str();
+
     // 2. istream::getline preserves last line without trailing newline
     {
-        const char *tmp = "/tmp/cpp_iss92_getline.txt";
         FILE *wf = fopen(tmp, "wb");
         ASSERT_NE(wf, nullptr);
+        if (!wf) return;
         const char *payload = "first\nsecond_no_nl";
         EXPECT_EQ(fwrite(payload, 1, strlen(payload), wf), strlen(payload));
         fclose(wf);
@@ -750,21 +758,22 @@ TEST(ZstdRuntime, Iss92CrossTargetAndStreamGuards) {
         std::string line;
         while (std::getline(ifs, line)) lines.push_back(line);
         ASSERT_EQ(lines.size(), size_t(2));
+        if (lines.size() != 2) return;
         EXPECT_EQ(lines[0], "first");
         EXPECT_EQ(lines[1], "second_no_nl");
-        unlink(tmp);
     }
 
     // 3. Stream-based vfscanf handles multi-point lines, 1-float lines, and inline '#'
     {
-        const char *tmp = "/tmp/cpp_iss92_fscanf.txt";
         FILE *wf = fopen(tmp, "wb");
         ASSERT_NE(wf, nullptr);
+        if (!wf) return;
         fputs("0.1 0.2 0.3 0.4#comment\n0.5\n0.6\n", wf);
         fclose(wf);
 
         FILE *rf = fopen(tmp, "rb");
         ASSERT_NE(rf, nullptr);
+        if (!rf) return;
         float a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
         EXPECT_EQ(fscanf(rf, "%f %f", &a, &b), 2);
         EXPECT_EQ(fscanf(rf, "%f %f", &c, &d), 2);
@@ -777,19 +786,19 @@ TEST(ZstdRuntime, Iss92CrossTargetAndStreamGuards) {
         EXPECT_NEAR(e, 0.5f, 1e-6f);
         EXPECT_NEAR(f, 0.6f, 1e-6f);
         fclose(rf);
-        unlink(tmp);
     }
 
     // 4. CppFile "r+" read->tell->seek->write does not corrupt or write back read buffer
     {
-        const char *tmp = "/tmp/cpp_iss92_rw.bin";
         FILE *wf = fopen(tmp, "wb");
         ASSERT_NE(wf, nullptr);
+        if (!wf) return;
         fputs("ABCDEFGH", wf);
         fclose(wf);
 
         FILE *rw = fopen(tmp, "r+b");
         ASSERT_NE(rw, nullptr);
+        if (!rw) return;
         char b2[3] = {};
         EXPECT_EQ(fread(b2, 1, 2, rw), size_t(2));
         EXPECT_EQ(ftello(rw), int64_t(2));
@@ -799,11 +808,11 @@ TEST(ZstdRuntime, Iss92CrossTargetAndStreamGuards) {
 
         FILE *rf = fopen(tmp, "rb");
         ASSERT_NE(rf, nullptr);
+        if (!rf) return;
         char got[9] = {};
         EXPECT_EQ(fread(got, 1, 8, rf), size_t(8));
         fclose(rf);
         EXPECT_STREQ(got, "ABCDZZGH");
-        unlink(tmp);
     }
 
     // 5. from_chars float/double overflow returns result_out_of_range

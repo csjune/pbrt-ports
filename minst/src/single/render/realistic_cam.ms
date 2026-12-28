@@ -4,6 +4,7 @@ use abi.layout
 use abi.records as rec
 use formats.image_io
 use numeric.animated
+use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -11,237 +12,112 @@ use numeric.scattering
 use std.native as mem
 use tables.storage as data
 
-pub fn realistic_lens_load(path: usize, aperture_diam: f32, focus_dist: f32) -> i32 {
-    let flen: usize = mem.stack(8, 8)
-    let val: usize = mem.stack(4, 4)
-    let endp: usize = mem.stack(8, 8)
-    let row: usize = mem.stack(16, 4)
-    let cnt0: i32 = mem.atomic_load_i32(data.lens_cnt())
-    var cnt: i32 = cnt0
-    var exit_cas_slot: i32 = 0
-    loop {
-        if cnt >= 16 {
-            exit_cas_slot = 0
-            break
+// A file is a flat sequence of radius, thickness, refractive index and
+// aperture diameter. Comments and line breaks may occur between fields.
+fn read_elements(buf: usize, size: usize, aperture_diam: f32, elements: usize) -> i32 {
+    let stop = buf + size
+    let next = mem.stack(8, 8)
+    let value = mem.stack(4, 4)
+    let row = mem.stack(layout.LENS_ELEMENT_SIZE, 8)
+    var p = buf
+    var column: usize = 0
+    var count: i32 = 0
+    while p < stop {
+        let ch = mem.load_u8(p)
+        if ch == 35 {
+            while p < stop && mem.load_u8(p) != 10 {
+                p = p + 1
+            }
+        } else if ch == 32 || (ch >= 9 && ch <= 13) {
+            p = p + 1
+        } else {
+            if count >= 32 || ffi.lml_parse_f32(p, next, value) == 0 {
+                return -1
+            }
+            let end = mem.load_usize(next)
+            let x = mem.load_f32(value)
+            if end <= p || end > stop || !(ffi.fabs_f32(x) < mem.f32_from_bits(0x7f800000)) {
+                return -1
+            }
+            if end < stop {
+                let sep = mem.load_u8(end)
+                if sep != 35 && sep != 32 && (sep < 9 || sep > 13) {
+                    return -1
+                }
+            }
+            p = end
+            mem.store_f32(row + column * 4, x)
+            column = column + 1
+            if column == 4 {
+                let radius = mem.load_f32(row) / 1000.0
+                let thickness = mem.load_f32(row + 4) / 1000.0
+                let eta = mem.load_f32(row + 8)
+                var diameter = mem.load_f32(row + 12) / 1000.0
+                if radius == 0.0 {
+                    diameter = ffi.minnum_f32(diameter, aperture_diam / 1000.0)
+                }
+                let el = elements + count as usize * layout.LENS_ELEMENT_SIZE
+                mem.store_f32(el + layout.LENS_ELEMENT_RADIUS, radius)
+                mem.store_f32(el + layout.LENS_ELEMENT_THICKNESS, thickness)
+                mem.store_f32(el + layout.LENS_ELEMENT_ETA, eta)
+                mem.store_f32(el + layout.LENS_ELEMENT_APERTURE, diameter * 0.5)
+                count = count + 1
+                column = 0
+            }
         }
-        let cas: rec.I32FlagResult = vec.exchange_i32(data.lens_cnt(), cnt, cnt + 1)
-        let cnt_cur: i32 = cas.value
-        if cas.flag {
-            exit_cas_slot = 1
-            break
-        }
-        cnt = cnt_cur
     }
-    if exit_cas_slot == 0 {
+    return if column == 0 { count } else { -1 }
+}
+
+pub fn realistic_lens_load(path: usize, aperture_diam: f32, focus_dist: f32) -> i32 {
+    return realistic_lens_load_film(path, aperture_diam, focus_dist, 35.0)
+}
+
+// Focus and bound the exit pupil once, using the actual film diagonal in mm.
+pub fn realistic_lens_load_film(path: usize, aperture_diam: f32, focus_dist: f32, diagonal: f32) -> i32 {
+    if !(diagonal > 0.0 && diagonal < mem.f32_from_bits(0x7f800000)) {
         return -1
     }
-    let lid: i32 = cnt + 0
-    let stk: usize = data.lens_stacks() + lid as i64 as usize * layout.LENS_STACK_SIZE
-    let cnt_p: usize = stk + layout.LENS_STACK_COUNT
-    let rz_p: usize = stk + layout.LENS_STACK_REAR_Z
-    let rr_p: usize = stk + layout.LENS_STACK_REAR_RADIUS
-    let orz_p: usize = stk + layout.LENS_STACK_THICKNESS
-    mem.store_i32(cnt_p, 0)
-    mem.store_f32(rz_p, 0.05 as f32)
-    mem.store_f32(rr_p, 0.015 as f32)
-    mem.store_f32(stk + layout.LENS_STACK_FOCUS_DISTANCE, focus_dist)
-    mem.store_f32(stk + layout.LENS_STACK_FILM_DIAGONAL, 0.035 as f32)
-    mem.store_f32(orz_p, 0.05 as f32)
-    if path != 0 {
-        let buf: usize = image_io.read_entire_file(path, flen)
-        if buf != 0 {
-            let len_value: i64 = mem.load_i64(flen)
-            let end_buf: usize = buf + len_value as usize
-            var p: usize = buf
-            var ne: i32 = 0
-            var ne_fin: i32 = 0
-            loop {
-                let eof: bool = p >= end_buf
-                if eof || (ne >= 32) {
-                    ne_fin = ne
-                    break
-                }
-                var pw: usize = p
-                var exit_skip_ws: i32 = 0
-                var ch: u8 = 0
-                loop {
-                    if pw >= end_buf {
-                        ne_fin = ne
-                        exit_skip_ws = 0
-                        break
-                    }
-                    ch = mem.load_u8(pw)
-                    let is_sp: bool = ch == 32
-                    let is_tb: bool = ch == 9
-                    let is_cr: bool = ch == 13
-                    let is_nl: bool = ch == 10
-                    let w0: bool = is_sp || is_tb
-                    if !(w0 || (is_cr || is_nl)) {
-                        exit_skip_ws = 1
-                        break
-                    }
-                    let pw1: usize = pw + 1
-                    pw = pw1
-                }
-                if exit_skip_ws == 0 {
-                    break
-                }
-                var p_next: usize = 0
-                var ne_next: i32 = 0
-                if ch == 35 {
-                    var ps: usize = pw
-                    var exit_skip_line: i32 = 0
-                    var ps1: usize = 0
-                    loop {
-                        if ps >= end_buf {
-                            ne_fin = ne
-                            exit_skip_line = 0
-                            break
-                        }
-                        let sc: u8 = mem.load_u8(ps)
-                        let snl: bool = sc == 10
-                        ps1 = ps + 1
-                        if snl {
-                            exit_skip_line = 1
-                            break
-                        }
-                        ps = ps1
-                    }
-                    if exit_skip_line == 0 {
-                        break
-                    }
-                    p_next = ps1
-                    ne_next = ne
-                } else {
-                    var fi: i32 = 0
-                    var fp: usize = pw
-                    var exit_f_loop: i32 = 0
-                    var pbl: usize = 0
-                    loop {
-                        if fi >= 4 {
-                            exit_f_loop = 0
-                            break
-                        }
-                        var fw: usize = fp
-                        var exit_f_ws: i32 = 0
-                        loop {
-                            if fw >= end_buf {
-                                ne_fin = ne
-                                exit_f_ws = 0
-                                break
-                            }
-                            let fc: u8 = mem.load_u8(fw)
-                            let fsp: bool = fc == 32
-                            if !(fsp || (fc == 9)) {
-                                exit_f_ws = 1
-                                break
-                            }
-                            let fw1: usize = fw + 1
-                            fw = fw1
-                        }
-                        if exit_f_ws == 0 {
-                            exit_f_loop = 1
-                            break
-                        }
-                        let ok_f: i32 = ffi.lml_parse_f32(fw, endp, val)
-                        if ok_f == 0 {
-                            pbl = fw
-                            exit_f_loop = 2
-                            break
-                        }
-                        let v: f32 = mem.load_f32(val)
-                        mem.store_f32(row + fi as i64 as usize * 4, v)
-                        let fp_n: usize = mem.load_usize(endp)
-                        let fi1: i32 = fi + 1
-                        fi = fi1
-                        fp = fp_n
-                    }
-                    match exit_f_loop {
-                        0 => {
-                            let rad_mm: f32 = mem.load_f32(row)
-                            let thk_mm: f32 = mem.load_f32(row + 4)
-                            let eta_v: f32 = mem.load_f32(row + 8)
-                            let ap_mm: f32 = mem.load_f32(row + 12)
-                            let rad_m: f32 = rad_mm * 0.001 as f32
-                            let thk_m: f32 = thk_mm * 0.001 as f32
-                            let apr_m0: f32 = ap_mm * 0.0005 as f32
-                            let is_stop: bool = rad_mm == 0.0 as f32
-                            let use_ap: bool = is_stop && (aperture_diam > 0.0 as f32)
-                            let ap_cl: f32 = ffi.minnum_f32(apr_m0, aperture_diam * 0.0005 as f32)
-                            let apr_m: f32 = if use_ap { ap_cl } else { apr_m0 }
-                            let ep: usize = stk + layout.LENS_STACK_ELEMENTS + ne as i64 as usize * layout.LENS_ELEMENT_SIZE
-                            mem.store_f32(ep + layout.LENS_ELEMENT_RADIUS, rad_m)
-                            mem.store_f32(ep + layout.LENS_ELEMENT_THICKNESS, thk_m)
-                            mem.store_f32(ep + layout.LENS_ELEMENT_ETA, eta_v)
-                            mem.store_f32(ep + layout.LENS_ELEMENT_APERTURE, apr_m)
-                            let ne1: i32 = ne + 1
-                            p_next = fp
-                            ne_next = ne1
-                        }
-                        1 => {
-                            break
-                        }
-                        _ => {
-                            var exit_skip_bad_line: i32 = 0
-                            var pbl1: usize = 0
-                            loop {
-                                if pbl >= end_buf {
-                                    ne_fin = ne
-                                    exit_skip_bad_line = 0
-                                    break
-                                }
-                                let blc: u8 = mem.load_u8(pbl)
-                                let blnl: bool = blc == 10
-                                pbl1 = pbl + 1
-                                if blnl {
-                                    exit_skip_bad_line = 1
-                                    break
-                                }
-                                pbl = pbl1
-                            }
-                            if exit_skip_bad_line == 0 {
-                                break
-                            }
-                            p_next = pbl1
-                            ne_next = ne
-                        }
-                    }
-                }
-                p = p_next
-                ne = ne_next
-            }
-            ffi.lml_free(buf)
-            if ne_fin > 0 {
-                mem.store_i32(cnt_p, ne_fin)
-                let le: usize = stk + layout.LENS_STACK_ELEMENTS + (ne_fin - 1) as i64 as usize * layout.LENS_ELEMENT_SIZE
-                let lth: f32 = mem.load_f32(le + layout.LENS_ELEMENT_THICKNESS)
-                let lap: f32 = mem.load_f32(le + layout.LENS_ELEMENT_APERTURE)
-                mem.store_f32(rz_p, lth)
-                mem.store_f32(rr_p, lap)
-                mem.store_f32(orz_p, lth)
-                focus_thick_lens(stk, focus_dist)
-                compute_exit_pupil_bounds(stk)
-                return lid
-            }
-        }
+    if path == 0 || mem.load_u8(path) == 0 {
+        return -1
     }
-    let e0: usize = stk + layout.LENS_STACK_ELEMENTS
-    let e1: usize = stk + layout.LENS_STACK_ELEMENTS + layout.LENS_ELEMENT_SIZE
-    mem.store_f32(e0 + layout.LENS_ELEMENT_RADIUS, 0.05 as f32)
-    mem.store_f32(e0 + layout.LENS_ELEMENT_THICKNESS, 0.005 as f32)
-    mem.store_f32(e0 + layout.LENS_ELEMENT_ETA, 1.5 as f32)
-    mem.store_f32(e0 + layout.LENS_ELEMENT_APERTURE, 0.015 as f32)
-    mem.store_f32(e1 + layout.LENS_ELEMENT_RADIUS, -0.05 as f32)
-    mem.store_f32(e1 + layout.LENS_ELEMENT_THICKNESS, 0.05 as f32)
-    mem.store_f32(e1 + layout.LENS_ELEMENT_ETA, 1.0 as f32)
-    mem.store_f32(e1 + layout.LENS_ELEMENT_APERTURE, 0.015 as f32)
-    mem.store_i32(cnt_p, 2)
-    mem.store_f32(rz_p, 0.05 as f32)
-    mem.store_f32(rr_p, 0.015 as f32)
-    mem.store_f32(orz_p, 0.05 as f32)
+    let size = mem.stack(8, 8)
+    let buf = image_io.read_entire_file(path, size)
+    if buf == 0 {
+        return -1
+    }
+    // Validate the complete file before reserving a lens in the scene.
+    let elements = mem.stack(layout.LENS_STACK_COUNT, 16)
+    let count = read_elements(buf, mem.load_usize(size), aperture_diam, elements)
+    ffi.lml_free(buf)
+    if count <= 0 {
+        return -1
+    }
+    var id = mem.atomic_load_i32(data.lens_cnt())
+    loop {
+        if id >= 16 {
+            return -1
+        }
+        let slot = vec.exchange_i32(data.lens_cnt(), id, id + 1)
+        if slot.flag {
+            break
+        }
+        id = slot.value
+    }
+    let stk = data.lens_stacks() + id as usize * layout.LENS_STACK_SIZE
+    mem.copy(stk + layout.LENS_STACK_ELEMENTS, elements, count as usize * layout.LENS_ELEMENT_SIZE)
+    let rear = elements + (count - 1) as usize * layout.LENS_ELEMENT_SIZE
+    let thickness = mem.load_f32(rear + layout.LENS_ELEMENT_THICKNESS)
+    let radius = mem.load_f32(rear + layout.LENS_ELEMENT_APERTURE)
+    mem.store_i32(stk + layout.LENS_STACK_COUNT, count)
+    mem.store_f32(stk + layout.LENS_STACK_REAR_Z, thickness)
+    mem.store_f32(stk + layout.LENS_STACK_REAR_RADIUS, radius)
+    mem.store_f32(stk + layout.LENS_STACK_THICKNESS, thickness)
+    mem.store_f32(stk + layout.LENS_STACK_FOCUS_DISTANCE, focus_dist)
+    mem.store_f32(stk + layout.LENS_STACK_FILM_DIAGONAL, diagonal * 0.001)
     focus_thick_lens(stk, focus_dist)
     compute_exit_pupil_bounds(stk)
-    return lid
+    return id
 }
 
 pub fn realistic_lens_set_diagonal(lens_id: i32, diag_mm: f32) {
@@ -303,16 +179,12 @@ fn lens_intersect_sphere(R: f32, zCenter: f32, ro: rec.Vec3f, rd: rec.Vec3f, out
     let c1: f32 = c0 + (oy * oy)
     let c2: f32 = c1 + (oz * oz)
     let c: f32 = c2 - (R * R)
-    let b2_d: f32 = b * b
-    let disc: f32 = b2_d - ((4.0 as f32 * a) * c)
-    if !(disc >= 0.0 as f32) {
+    let disc = float_bits.diff_of_products(b, b, 4.0 as f32 * a, c)
+    if !(disc >= 0.0) {
         return 0
     }
-    let rdisc: f32 = ffi.sqrt_f32(disc)
-    let bn: bool = b < 0.0 as f32
-    let bmr: f32 = b - rdisc
-    let bs: f32 = if bn { bmr } else { b + rdisc }
-    let q: f32 = -0.5 as f32 * bs
+    let root = ffi.sqrt_f32(disc)
+    let q = -0.5 as f32 * (b + ffi.copysign_f32(root, b))
     let t0a: f32 = q / a
     let qz: bool = q == 0.0 as f32
     let t1a: f32 = if qz { t0a } else { c / q }
@@ -321,7 +193,7 @@ fn lens_intersect_sphere(R: f32, zCenter: f32, ro: rec.Vec3f, rd: rec.Vec3f, out
     let t1: f32 = if sw { t0a } else { t1a }
     let dz_pos: bool = dz > 0.0 as f32
     let t: f32 = if dz_pos != (R > 0.0 as f32) { t0 } else { t1 }
-    if !(t > 0.0 as f32) {
+    if !(t >= 0.0) {
         return 0
     }
     let hx: f32 = ox + (t * dx)
@@ -609,7 +481,7 @@ fn focus_thick_lens(stk: usize, focus_dist: f32) {
     let f_len: f32 = fz0 - pz0
     let t_a0: f32 = pz1 - -focus_dist
     let t_a: f32 = t_a0 - pz0
-    let c_val: f32 = t_a * (t_a - (4.0 as f32 * f_len))
+    let c_val = t_a * (t_a0 - 4.0 as f32 * f_len - pz0)
     if !(c_val > 0.0 as f32) {
         return
     }
@@ -622,6 +494,10 @@ fn focus_thick_lens(stk: usize, focus_dist: f32) {
     mem.store_f32(last_th_p, new_rz)
     mem.store_f32(rz_p, new_rz)
 }
+
+// The v4 exit pupil estimate uses a 1024 x 1024 low-discrepancy
+// sequence in each of the 64 radial film intervals.
+const PUPIL_SAMPLES: i32 = 1048576
 
 fn bound_exit_pupil(stk: usize, film_x0: f32, film_x1: f32) -> rec.Bounds2f {
     let ro_tmp: usize = mem.stack(layout.VEC3F_SIZE, 4)
@@ -636,7 +512,7 @@ fn bound_exit_pupil(stk: usize, film_x0: f32, film_x1: f32) -> rec.Bounds2f {
     var min_y: f32 = mem.f32_from_bits(0x7f800000)
     var max_x: f32 = mem.f32_from_bits(0xff800000)
     var max_y: f32 = mem.f32_from_bits(0xff800000)
-    while !(i >= 65536) {
+    while i < PUPIL_SAMPLES {
         let i64_value: i64 = i as u32 as i64
         let u0: f32 = sampling.radical_inverse_indexed(0, i64_value)
         let u1: f32 = sampling.radical_inverse_indexed(1, i64_value)
@@ -659,13 +535,12 @@ fn bound_exit_pupil(stk: usize, film_x0: f32, film_x1: f32) -> rec.Bounds2f {
             max_x_n = max_x
             max_y_n = max_y
         } else {
-            let t_fx: f32 = (i as f32 + 0.5 as f32) / 65536.0 as f32
+            let t_fx = (i as f32 + 0.5) / (PUPIL_SAMPLES as f32)
             let fx_a: f32 = (1.0 as f32 - t_fx) * film_x0
             let pf: rec.Vec3f = linalg_shims.vec3_make(fx_a + (t_fx * film_x1), 0.0 as f32, 0.0 as f32)
             let pr: rec.Vec3f = linalg_shims.vec3_make(rx, ry, rear_z)
-            let d0: rec.Vec3f = linalg_shims.vec3_sub(pr, pf)
-            let d: rec.Vec3f = linalg_shims.vec3_normalize(d0)
-            let tr_ok: i32 = trace_lenses_from_film(stk, pf, d, ro_tmp, rd_tmp)
+            let d = linalg_shims.vec3_sub(pr, pf)
+            let tr_ok = trace_lenses_from_film(stk, pf, d, ro_tmp, rd_tmp)
             if tr_ok != 0 {
                 let nx0: f32 = ffi.minnum_f32(min_x, rx)
                 let ny0: f32 = ffi.minnum_f32(min_y, ry)
@@ -699,7 +574,7 @@ fn bound_exit_pupil(stk: usize, film_x0: f32, film_x1: f32) -> rec.Bounds2f {
     }
     let pw2: f32 = proj_w * proj_w
     let diag: f32 = ffi.sqrt_f32(pw2 + pw2)
-    let exp: f32 = (diag * 2.0 as f32) / 256.0 as f32
+    let exp = (diag * 2.0) / ffi.sqrt_f32(PUPIL_SAMPLES as f32)
     let bx0: f32 = min_x - exp
     let by0: f32 = min_y - exp
     let bx1: f32 = max_x + exp
@@ -711,23 +586,20 @@ fn bound_exit_pupil(stk: usize, film_x0: f32, film_x1: f32) -> rec.Bounds2f {
     return b3
 }
 
-fn compute_exit_pupil_bounds(stk: usize) {
-    let film_diag: f32 = mem.load_f32(stk + layout.LENS_STACK_FILM_DIAGONAL)
-    let half_diag: f32 = film_diag * 0.5 as f32
-    var bi: i32 = 0
-    loop {
-        let bi1: i32 = bi + 1
-        let t0: f32 = bi as f32 / 64.0 as f32
-        let t1: f32 = bi1 as f32 / 64.0 as f32
-        let r0: f32 = t0 * half_diag
-        let pb: rec.Bounds2f = bound_exit_pupil(stk, r0, t1 * half_diag)
-        let dst: usize = stk + layout.LENS_STACK_PUPIL_BOUNDS + bi as u32 as i64 as usize * layout.BOUNDS2F_SIZE
-        codec.write_bounds2f(dst, pb)
-        if !(bi1 < 64) {
-            break
-        }
-        bi = bi1
+fn sample_film_intervals(first: i64, end: i64, tid: i32, stk: usize) {
+    let diagonal = mem.load_f32(stk + layout.LENS_STACK_FILM_DIAGONAL)
+    var i = first
+    while i < end {
+        let r0 = (i as f32 / 64.0) * diagonal * 0.5
+        let r1 = ((i + 1) as f32 / 64.0) * diagonal * 0.5
+        let bounds = bound_exit_pupil(stk, r0, r1)
+        codec.write_bounds2f(stk + layout.LENS_STACK_PUPIL_BOUNDS + i as usize * layout.BOUNDS2F_SIZE, bounds)
+        i = i + 1
     }
+}
+
+fn compute_exit_pupil_bounds(stk: usize) {
+    ffi.lml_parallel_for(0, 64, 1, mem.function(sample_film_intervals), stk)
 }
 
 pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec2f, u_lens: rec.Vec2f, time: f32, med_id: i32, out_weight: usize) -> rec.Ray {
@@ -745,17 +617,15 @@ pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec
         let py: f32 = p_film.y
         let rxf: f32 = rx as f32
         let ryf: f32 = ry as f32
-        let diag_px0: f32 = rxf * rxf
-        let diag_px: f32 = ffi.sqrt_f32(diag_px0 + (ryf * ryf))
-        if diag_px > 0.0 as f32 {
-            let film_diag: f32 = mem.load_f32(stk + layout.LENS_STACK_FILM_DIAGONAL)
-            let mm_per_px: f32 = film_diag / diag_px
-            let cx_px: f32 = 0.5 as f32 * rxf
-            let cy_px: f32 = 0.5 as f32 * ryf
-            let dx_px: f32 = cx_px - px
-            let dy_px: f32 = py - cy_px
-            let fx: f32 = dx_px * mm_per_px
-            let fy: f32 = dy_px * mm_per_px
+        if rx > 0 && ry > 0 {
+            let film_diag = mem.load_f32(stk + layout.LENS_STACK_FILM_DIAGONAL)
+            let aspect = ryf / rxf
+            let width = ffi.sqrt_f32((film_diag * film_diag) / (1.0 as f32 + aspect * aspect))
+            let height = aspect * width
+            let u = px / rxf
+            let v = py / ryf
+            let fx = - ((1.0 as f32 - u) * (-width * 0.5) + u * (width * 0.5))
+            let fy = (1.0 as f32 - v) * (-height * 0.5) + v * (height * 0.5)
             let p_sens: rec.Vec3f = linalg_shims.vec3_make(fx, fy, 0.0 as f32)
             let rf2_0: f32 = fx * fx
             let r_film: f32 = ffi.sqrt_f32(rf2_0 + (fy * fy))
@@ -790,12 +660,11 @@ pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec
                 let rot_x: f32 = rot_x0 + (cos_t * plx)
                 let rot_y0: f32 = cos_t * ply
                 let p_pupil: rec.Vec3f = linalg_shims.vec3_make(rot_x, rot_y0 + (sin_t * plx), rear_z)
-                let d_init0: rec.Vec3f = linalg_shims.vec3_sub(p_pupil, p_sens)
-                let d_init: rec.Vec3f = linalg_shims.vec3_normalize(d_init0)
-                let tr_ok: i32 = trace_lenses_from_film(stk, p_sens, d_init, ro_out, rd_out)
+                let d_init = linalg_shims.vec3_sub(p_pupil, p_sens)
+                let tr_ok = trace_lenses_from_film(stk, p_sens, d_init, ro_out, rd_out)
                 if tr_ok != 0 {
                     if out_weight != 0 {
-                        let cos_th: f32 = d_init.z
+                        let cos_th = linalg_shims.vec3_normalize(d_init).z
                         let c2: f32 = cos_th * cos_th
                         let c4: f32 = c2 * c2
                         let w_den: f32 = pdf_ep * (rear_z * rear_z)

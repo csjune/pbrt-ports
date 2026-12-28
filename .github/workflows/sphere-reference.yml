@@ -1,0 +1,35 @@
+name: Native v4 sphere reference
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/sphere-reference.yml
+      - tools/run_sphere_reference.sh
+      - tools/sphere_reference.cpp
+      - v4
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: true
+      - name: Read the v4 headers at the pinned revision
+        run: |
+          git -C v4 rev-parse HEAD
+          git -C v4 submodule update --init --depth 1 src/ext/double-conversion
+      - name: Report native FP32 and FP64 oblique hits
+        run: |
+          uname -sm
+          bash tools/run_sphere_reference.sh

@@ -369,6 +369,13 @@ PBRT_INLINE PbrtRNG pbrt_rng_make(u64 sequence_index, u64 seed) {
     return rng;
 }
 
+// Hash two independent Float samples in the active render precision. Draw
+// them in separate statements at the call site to preserve the sampler order.
+PBRT_INLINE PbrtRNG pbrt_rng_from_samples(Float seq, Float offset) {
+    return pbrt_rng_make(pbrt_murmur_hash64a(&seq, sizeof(seq), 0),
+                         pbrt_murmur_hash64a(&offset, sizeof(offset), 0));
+}
+
 PBRT_INLINE PbrtRNG pbrt_rng_default(void) {
     PbrtRNG rng = { PBRT_PCG32_DEFAULT_STATE, PBRT_PCG32_DEFAULT_STREAM };
     return rng;

@@ -1146,16 +1146,18 @@ entry:
         "  %wf_ = bitcast i32 %want to float\n  %wd_ = fpext float %wf_ to double\n  %same = call i1 @__c_near(double %got, double %wd_, double 1.0e-5)",
         "test_core.ll check_sample_bits",
     )
+    # v4 RNG::Uniform<double> uses two PCG words. Check the exact segment
+    # and shadow sequences with the same path keys as the FP32 fixture.
     s = must_replace(
         s,
         """  call void @check_sample_bits(double %a, ptr @v4_segment, i64 %i)
   call void @check_sample_bits(double %b, ptr @v4_shadow, i64 %i)""",
-        """  %a0_ = fcmp oge double %a, 0.0
-  %a1_ = fcmp olt double %a, 1.0
-  %b0_ = fcmp oge double %b, 0.0
-  %b1_ = fcmp olt double %b, 1.0
-  %aok_ = and i1 %a0_, %a1_
-  %bok_ = and i1 %b0_, %b1_
+        """  %a_ref_ = extractelement <5 x i64> <i64 4606794194367304519, i64 4603005136714004788, i64 4598279178348780396, i64 4596664069413068739, i64 4604136893224663629>, i64 %i
+  %b_ref_ = extractelement <5 x i64> <i64 4606388641073508613, i64 4604348385053025732, i64 4603115113719679135, i64 4593001516374066026, i64 4599705701475291884>, i64 %i
+  %a_bits_ = bitcast double %a to i64
+  %b_bits_ = bitcast double %b to i64
+  %aok_ = icmp eq i64 %a_bits_, %a_ref_
+  %bok_ = icmp eq i64 %b_bits_, %b_ref_
   call void @c_check(i1 %aok_)
   call void @c_check(i1 %bok_)""",
         "test_core.ll volpath_rng_streams seeds",
@@ -1541,36 +1543,40 @@ done:
   %pok = fcmp olt double %ap, 5.0e-3""",
         "test_phase5.ll hair_bxdf tol",
     )
-    # Only the two 24x16 multi-sample fog regressions use an image mean.
-    # Single samples have FP64 reference pixels, and may use smaller films.
+    # CPU v4 FP64 reference pixels for the same point and triangle lights.
+    s = must_replace(s, "i32 32, i32 16, i32 4, double f0x3F9F2006C0000000)",
+                     "i32 32, i32 16, i32 4, double f0x3F97046C20000000)", "test_phase5.ll FP64 fog point")
+    s = must_replace(s, "i32 32, i32 16, i32 4, double f0x3F96AF1160000000)",
+                     "i32 32, i32 16, i32 4, double f0x3F93FC66C0000000)", "test_phase5.ll FP64 fog triangle")
     s = must_replace(s, "i32 1, i32 9, i32 6, double f0x3FCC7029E0000000)",
-                     "i32 1, i32 9, i32 6, double 0.0)", "test_phase5.ll FP64 triangle red")
+                     "i32 1, i32 9, i32 6, double f0x3FCC702A20000000)", "test_phase5.ll FP64 triangle red")
     s = must_replace(s, "i32 1, i32 5, i32 6, double f0x3FEB388540000000)",
                      "i32 1, i32 5, i32 6, double f0x3FEB388560000000)", "test_phase5.ll FP64 skin red")
+    s = must_replace(s, "i32 32, i32 9, i32 6, double f0x3FEE8FFD60000000)",
+                     "i32 32, i32 9, i32 6, double f0x3FEBA6B980000000)", "test_phase5.ll FP64 wavefront shadow")
+    # Retain the whole-image check as well for both 24x16 fog scenes.
     s = must_replace(
         s,
         """  %err = fsub double %red, %expected
   %abs = call double @llvm.fabs.f64(double %err)
   %close = fcmp olt double %abs, f0x3EE4F8B580000000""",
-        """  %fog_point = icmp eq ptr %source, @s_p5_scatter
+        """  %err = fsub double %red, %expected
+  %abs = call double @llvm.fabs.f64(double %err)
+  %matches = fcmp olt double %abs, f0x3EE4F8B580000000
+  %fog_point = icmp eq ptr %source, @s_p5_scatter
   %fog_tri = icmp eq ptr %source, @s_p5_tri_shadow
   %fog = or i1 %fog_point, %fog_tri
   %many = icmp eq i32 %spp, 32
   %mean = and i1 %fog, %many
-  br i1 %mean, label %fog_mean, label %one_pixel
+  br i1 %mean, label %fog_mean, label %check_red
 fog_mean:
   %avg_r_ = call double @__p5_avg_red_24x16(ptr %image)
-  %r_lo_ = fcmp ogt double %avg_r_, 0.012
-  %r_hi_ = fcmp olt double %avg_r_, 0.035
-  %in_range = and i1 %r_lo_, %r_hi_
-  br label %check_red
-one_pixel:
-  %err = fsub double %red, %expected
-  %abs = call double @llvm.fabs.f64(double %err)
-  %matches = fcmp olt double %abs, f0x3EE4F8B580000000
+  %want_r_ = select i1 %fog_point, double f0x3F9AD5A1B8055555, double f0x3F9797139AFD5555
+  %avg_ok_ = call i1 @__p5_near(double %avg_r_, double %want_r_, double f0x3EE4F8B588E368F1)
+  %both = and i1 %matches, %avg_ok_
   br label %check_red
 check_red:
-  %close = phi i1 [ %in_range, %fog_mean ], [ %matches, %one_pixel ]""",
+  %close = phi i1 [ %both, %fog_mean ], [ %matches, %pixel ]""",
         "test_phase5.ll medium scatter range",
     )
     s = must_replace(

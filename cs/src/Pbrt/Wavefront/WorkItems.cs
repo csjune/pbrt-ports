@@ -48,6 +48,8 @@ public struct RaySamples
 public sealed class PixelSampleState(int n)
 {
     // PixelSampleState Public Members
+    // All global queues process a single film sample at a time.
+    public int sampleIndex;
     public readonly Float[] filterWeight = new Float[n];
     public readonly Point2i[] pPixel = new Point2i[n];
     public readonly SampledWavelengths[] lambda = new SampledWavelengths[n];
@@ -111,7 +113,7 @@ public struct ShadowRayWorkItem
     public Float tMax;
     public SampledWavelengths lambda;
     public SampledSpectrum Ld, r_u, r_l;
-    public int pixelIndex;
+    public int pixelIndex, depth;
 }
 
 // GetBSSRDFAndProbeRayWorkItem Definition

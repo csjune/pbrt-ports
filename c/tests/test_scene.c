@@ -306,6 +306,17 @@ static void test_concat_transform_rounding(void) {
     pbrt_scene_destroy(&scene);
 }
 
+typedef struct {
+    i32 calls;
+    PbrtRNG rng;
+} TrackingSampler;
+
+static Float tracking_next(void *ctx) {
+    TrackingSampler *s = ctx;
+    ++s->calls;
+    return pbrt_rng_float(&s->rng);
+}
+
 static void test_synthetic_cornell_and_queries(void) {
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
@@ -404,6 +415,30 @@ static void test_synthetic_cornell_and_queries(void) {
         vec3(-3, 0, PBRT_F(13.5)), vec3(0, 0, 0), vec3(0, 0, -1),
         PBRT_F(0.0), &swl, &rng, PBRT_F(0.5));
     EXPECT_TRUE(spec_is_zero(v_occ));
+
+    // An opaque blocker or a vacuum-only segment consumes no MLT dimensions.
+    // Entering fog after an interface consumes two, regardless of the number
+    // of null collisions, and fixed endpoints still converge to exp(-2).
+    TrackingSampler tracking = {0, pbrt_rng_make(13, 37)};
+    Vec3f zero = vec3(0, 0, 0);
+    SampledSpectrum blocked = pbrt_scene_tr_visibility_sampled(
+        &scene, vec3(-3, 0, 0), zero, zero, 0, vec3(-3, 0, PBRT_F(13.5)), zero, zero,
+        0, &swl, tracking_next, &tracking, PBRT_F(0.5));
+    EXPECT_TRUE(spec_is_zero(blocked));
+    SampledSpectrum clear = pbrt_scene_tr_visibility_sampled(
+        &scene, zero, zero, zero, -1, vec3(0, 0, 1), zero, zero,
+        0, &swl, tracking_next, &tracking, PBRT_F(0.5));
+    EXPECT_TRUE(clear[0] == PBRT_F(1.0));
+    EXPECT_EQ_I64(tracking.calls, 0);
+    f64 sampled_sum = 0;
+    for (i32 i = 0; i < 2048; ++i) {
+        SampledSpectrum v = pbrt_scene_tr_visibility_sampled(
+            &scene, zero, zero, zero, -1, vec3(0, 0, PBRT_F(13.5)), zero, zero,
+            0, &swl, tracking_next, &tracking, PBRT_F(0.5));
+        sampled_sum += v[0];
+    }
+    EXPECT_EQ_I64(tracking.calls, 4096);
+    EXPECT_NEAR_F64(sampled_sum / 2048, expected_tr, 0.035);
 
     /* 3. Dispersive glass-BK7 sphere at render (-3, 0, 10) terminates secondary wavelengths */
     Ray glass_ray = ray_make(vec3(-PBRT_F(3.0), PBRT_F(0.0), PBRT_F(0.0)), vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), PBRT_F(0.0), -1);

@@ -8,7 +8,7 @@ declare i64 @lml_murmur_hash64a(ptr captures(none), i64, i64) nounwind memory(re
 declare i64 @lml_hash_f32(float, i64) nounwind memory(none)
 declare void @lml_rng_set_sequence(ptr captures(none), i64, i64) nounwind memory(argmem: write)
 
-; VolPath seeds the segment PCG with two distinct four-byte keys. Both
+; VolPath seeds the segment PCG with two distinct Float keys. Both
 ; inputs are [0,1) samples (including +0), not widened integers or seeds.
 define dso_local void @pbrt_seed_medium_rng(ptr captures(none) %rng, float %u0, float %u1) nounwind memory(argmem: write) alwaysinline {
 entry:
@@ -18,15 +18,25 @@ entry:
   ret void
 }
 
-; Each shadow key is exactly three FP32 components, including signed zero.
-; Store as Vec3f, not a padded SIMD vector or a chain of seeded hashes.
-define dso_local void @pbrt_seed_shadow_rng(ptr captures(none) %rng, %struct.Vec3f %o, %struct.Vec3f %d) nounwind memory(argmem: write) alwaysinline {
+; Wavefront shadow rays can repeat exactly across camera samples. Keep
+; the three-Float geometry keys (including signed zero) and mix the five
+; packed i32 path coordinates into the offset in a single hash.
+define dso_local void @pbrt_seed_shadow_rng(ptr captures(none) %rng, %struct.Vec3f %o, %struct.Vec3f %d, i32 %x, i32 %y, i32 %sample, i32 %depth, i32 %seed) nounwind memory(argmem: write) alwaysinline {
 entry:
   %key = alloca %struct.Vec3f, align 8
+  %path = alloca [5 x i32], align 8
+  %k0 = insertvalue [5 x i32] poison, i32 %x, 0
+  %k1 = insertvalue [5 x i32] %k0, i32 %y, 1
+  %k2 = insertvalue [5 x i32] %k1, i32 %sample, 2
+  %k3 = insertvalue [5 x i32] %k2, i32 %depth, 3
+  %k4 = insertvalue [5 x i32] %k3, i32 %seed, 4
+  store [5 x i32] %k4, ptr %path, align 8
+  %mix = call i64 @lml_murmur_hash64a(ptr %path, i64 20, i64 0)
   store %struct.Vec3f %o, ptr %key, align 8
   %seq = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
   store %struct.Vec3f %d, ptr %key, align 8
-  %offset = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
+  %direction = call i64 @lml_murmur_hash64a(ptr %key, i64 ptrtoint (ptr getelementptr (%struct.Vec3f, ptr null, i64 1) to i64), i64 0)
+  %offset = xor i64 %direction, %mix
   call void @lml_rng_set_sequence(ptr %rng, i64 %seq, i64 %offset)
   ret void
 }

@@ -75,7 +75,7 @@ constexpr int kMaxBatchRays = kTileSize * kTileSize * kSamplesPerBatch;
 
 struct TilePixelState {
     Point2i pPixel;
-    int sampleIndex;
+    int sampleIndex, depth;
     SampledSpectrum L;
     SampledWavelengths lambda;
     Float filterWeight;
@@ -822,7 +822,9 @@ class CPUTiledRunner {
                 Ray ray = sr.ray;
                 Float tMax = sr.tMax;
                 Point3f pLight = ray(tMax);
-                RNG rng(Hash(ray.o), Hash(ray.d));
+                const TilePixelState &ps = st.pixels[sr.pixelIndex];
+                RNG rng = WavefrontShadowRNG(ray, ps.pPixel, ps.sampleIndex, ps.depth,
+                                             GetOptions().seed);
 
                 SampledSpectrum T_ray(1.f);
                 SampledSpectrum r_u(1.f), r_l(1.f);
@@ -1155,6 +1157,8 @@ class CPUTiledRunner {
 
             // 2a. Closest-hit intersection + direct routing
             for (const RayWorkItem &r : curRays) {
+                if (wf.haveMedia)
+                    st.pixels[r.pixelIndex].depth = r.depth;
                 pstd::optional<ShapeIntersection> si = IntersectPrim(r.ray);
                 if (!si) {
                     if (r.ray.medium) {

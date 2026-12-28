@@ -36,6 +36,28 @@ TEST(Sampler, FixedRayMediumSamples) {
     EXPECT_NEAR(Float(transmitted) / count, std::exp(Float(-1)), Float(.02));
 }
 
+TEST(Sampler, FixedRayShadowSamples) {
+    Ray ray(Point3f(0, 0, 4), Vector3f(3, 0, -4));
+    Point2i p(-17, 9);
+    auto draw = [&](Point2i pixel, int index, int depth, int seed) {
+        RNG rng = WavefrontShadowRNG(ray, pixel, index, depth, seed);
+        return rng.Uniform<Float>();
+    };
+    Float first = draw(p, 117, 3, -7);
+    EXPECT_EQ(first, draw(p, 117, 3, -7));
+    EXPECT_NE(first, draw(Point2i(17, 9), 117, 3, -7));
+    EXPECT_NE(first, draw(p, 118, 3, -7));
+    EXPECT_NE(first, draw(p, 117, 4, -7));
+    EXPECT_NE(first, draw(p, 117, 3, 7));
+    RNG camera = WavefrontMediumRNG(ray, 1, p, 117, 3, -7);
+    EXPECT_NE(first, camera.Uniform<Float>());
+    int transmitted = 0;
+    constexpr int count = 16384;
+    for (int i = 0; i < count; ++i)
+        transmitted += draw(p, i, 3, -7) >= 1 - std::exp(Float(-1));
+    EXPECT_NEAR(Float(transmitted) / count, std::exp(Float(-1)), Float(.02));
+}
+
 TEST(Sampler, RNGDimensionRestart) {
     const Point2i pixel(13, 9);
     constexpr int seed = 37;

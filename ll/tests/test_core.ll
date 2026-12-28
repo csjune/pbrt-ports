@@ -3417,15 +3417,16 @@ entry:
 
 declare <4 x float> @pbrt_fast_exp4(<4 x float>) nounwind memory(none)
 declare void @pbrt_seed_medium_rng(ptr captures(none), float, float) nounwind memory(argmem: write)
-declare void @pbrt_seed_shadow_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: write)
+declare void @pbrt_seed_shadow_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f, i32, i32, i32, i32, i32) nounwind memory(argmem: write)
 declare float @pbrt_rng_uniform_f32(ptr captures(none)) nounwind memory(argmem: readwrite)
 declare <4 x float> @pbrt_path_li(ptr, %struct.Ray, %struct.SampledWavelengths, ptr) nounwind
 declare <4 x float> @pbrt_volpath_li(ptr, %struct.Ray, %struct.SampledWavelengths, ptr) nounwind
 
-; v4 RNG(Hash(u0), Hash(u1)) and RNG(Hash(o), Hash(d)); -0 in d matters.
+; v4 RNG(Hash(u0), Hash(u1)) and wavefront RNG(Hash(o), Hash(d) ^
+; Hash(Point2i(-17, 9), 117, 3, -7)). The signed zero in d matters.
 @n_vol_rng = private unnamed_addr constant [25 x i8] c"core/volpath_rng_streams\00", align 1
 @v4_segment = private unnamed_addr constant [5 x i32] [i32 1051811760, i32 1060378245, i32 1065228623, i32 1049912141, i32 1030411934], align 4
-@v4_shadow = private unnamed_addr constant [5 x i32] [i32 1057618835, i32 1062207815, i32 1061485515, i32 1052510278, i32 1061180456], align 4
+@v4_shadow = private unnamed_addr constant [5 x i32] [i32 1042176681, i32 1061063978, i32 1059626597, i32 1020567346, i32 1064213480], align 4
 
 define internal void @test_volpath_rng() nounwind {
 entry:
@@ -3440,7 +3441,7 @@ entry:
   %all = icmp eq i4 %mask, -1
   call void @c_check(i1 %all)
   call void @pbrt_seed_medium_rng(ptr %seg, float 0.25, float 0.75)
-  call void @pbrt_seed_shadow_rng(ptr %sh, %struct.Vec3f {float 1.0, float -2.0, float 0.5}, %struct.Vec3f {float 0.5, float -0.0, float -1.0})
+  call void @pbrt_seed_shadow_rng(ptr %sh, %struct.Vec3f {float 1.0, float -2.0, float 0.5}, %struct.Vec3f {float 0.5, float -0.0, float -1.0}, i32 -17, i32 9, i32 117, i32 3, i32 -7)
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %next, %loop ]
@@ -3452,6 +3453,71 @@ loop:
   %more = icmp ult i64 %next, 5
   br i1 %more, label %loop, label %done
 done:
+  call void @c_end()
+  ret void
+}
+
+@n_shadow_dim = private unnamed_addr constant [30 x i8] c"core/shadow_medium_dimensions\00", align 1
+@k_shadow_file = private unnamed_addr constant [40 x i8] c"build/test_tmp/pbrt_ll_shadow_dims.pbrt\00", align 1
+@k_shadow_scene = private unnamed_addr constant [554 x i8] c"Film \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0ACamera \22perspective\22\0AIntegrator \22volpath\22 \22string lightsampler\22 \22uniform\22\0AWorldBegin\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_a\22 [0 0 0] \22rgb sigma_s\22 [0.000001 0.000001 0.000001]\0ALightSource \22point\22 \22point3 from\22 [5 0 0] \22rgb I\22 [40 40 40]\0AAttributeBegin\0AMaterial \22interface\22\0AMediumInterface \22fog\22 \22\22\0AShape \22sphere\22 \22float radius\22 1\0AMediumInterface \22\22 \22fog\22\0AShape \22sphere\22 \22float radius\22 2\0AAttributeEnd\0ATranslate -3 0 0\0AMaterial \22diffuse\22\0AShape \22sphere\22 \22float radius\22 0.5\0A\00", align 1
+
+declare <4 x float> @pbrt_volpath_sample_ld(ptr, ptr, %struct.Vec3f, %struct.Vec3f, i32, float, <4 x float>, ptr, <4 x float>, <4 x float>) nounwind
+
+; Sobol starts at dimension 2. Selecting the point light and sampling
+; it use three dimensions. The first medium alone needs two more.
+define internal void @check_shadow_dimensions(ptr %sc, float %x, i32 %medium, i32 %want, i1 %visible) nounwind {
+entry:
+  %sam = alloca %struct.PbrtSampler, align 8
+  call void @pbrt_sampler_init(ptr %sam, i32 3, i32 8, i32 7)
+  call void @pbrt_sampler_set_resolution(ptr %sam, i32 8, i32 8)
+  call void @pbrt_sampler_start_pixel(ptr %sam, i32 4, i32 4, i32 0, i32 2)
+  %swl = call %struct.SampledWavelengths @pbrt_swl_sample_visible(float 0.5)
+  %lambda = extractvalue %struct.SampledWavelengths %swl, 0
+  %o = insertvalue %struct.Vec3f zeroinitializer, float %x, 0
+  %ld = call <4 x float> @pbrt_volpath_sample_ld(ptr %sc, ptr null, %struct.Vec3f %o, %struct.Vec3f { float 0.0, float 0.0, float 1.0 }, i32 %medium, float 0.0, <4 x float> %lambda, ptr %sam, <4 x float> splat (float 1.0), <4 x float> splat (float 1.0))
+  %dim = getelementptr %struct.PbrtSampler, ptr %sam, i64 0, i32 5
+  %d = load i32, ptr %dim, align 4
+  %matched = icmp eq i32 %d, %want
+  call void @c_check(i1 %matched)
+  %value = extractelement <4 x float> %ld, i32 0
+  %lit = fcmp ogt float %value, 0.0
+  %black = fcmp oeq float %value, 0.0
+  %ok = select i1 %visible, i1 %lit, i1 %black
+  call void @c_check(i1 %ok)
+  ret void
+}
+
+define internal void @test_shadow_dimensions() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @c_begin(ptr @n_shadow_dim)
+  call void @pbrt_scene_init(ptr %sc)
+  %w = call i32 @test_write_scene(ptr @k_shadow_file, ptr @k_shadow_scene)
+  %written = icmp ne i32 %w, 0
+  call void @c_check(i1 %written)
+  br i1 %written, label %parse, label %end
+parse:
+  %p = call i32 @pbrt_parse_scene_file(ptr @k_shadow_file, ptr %sc)
+  %parsed = icmp ne i32 %p, 0
+  call void @c_check(i1 %parsed)
+  br i1 %parsed, label %finish, label %end
+finish:
+  %f = call i32 @pbrt_scene_finalize(ptr %sc)
+  %ready = icmp ne i32 %f, 0
+  call void @c_check(i1 %ready)
+  br i1 %ready, label %check, label %end
+check:
+  ; Light at x=5. A blocker at -3 precedes both interface spheres.
+  call void @check_shadow_dimensions(ptr %sc, float 3.0, i32 -1, i32 5, i1 true)
+  call void @check_shadow_dimensions(ptr %sc, float -4.0, i32 0, i32 5, i1 false)
+  call void @check_shadow_dimensions(ptr %sc, float 3.0, i32 0, i32 7, i1 true)
+  ; Enter fog from vacuum, then start in fog and cross fog/vacuum/fog.
+  call void @check_shadow_dimensions(ptr %sc, float 1.5, i32 -1, i32 7, i1 true)
+  call void @check_shadow_dimensions(ptr %sc, float 0.0, i32 0, i32 7, i1 true)
+  br label %end
+end:
+  call void @pbrt_scene_free(ptr %sc)
+  %removed = call i32 @lml_fs_remove(ptr @k_shadow_file)
   call void @c_end()
   ret void
 }
@@ -5710,6 +5776,7 @@ entry:
   call void @test_rng_restart()
   call void @test_v4_sampler_sequences()
   call void @test_volpath_rng()
+  call void @test_shadow_dimensions()
   call void @test_sobol_sampler_simd8()
   call void @test_glass_transport()
   call void @test_prepared_bsdf_parity()

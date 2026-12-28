@@ -7,6 +7,7 @@
 
 #include <pbrt/pbrt.h>
 
+#include <pbrt/options.h>
 #include <pbrt/util/spectrum.h>
 #include <pbrt/wavefront/workitems.h>
 
@@ -172,7 +173,10 @@ inline PBRT_CPU_GPU void TraceTransmittance(ShadowRayWorkItem sr,
     Ray ray = sr.ray;
     Float tMax = sr.tMax;
     Point3f pLight = ray(tMax);
-    RNG rng(Hash(ray.o), Hash(ray.d));
+    const int i = sr.pixelIndex;
+    RNG rng = WavefrontShadowRNG(ray, pixelSampleState->pPixel[i],
+                                 pixelSampleState->sampleIndex[i],
+                                 pixelSampleState->depth[i], GetOptions().seed);
 
     SampledSpectrum T_ray(1.f);
     SampledSpectrum r_u(1.f), r_l(1.f);

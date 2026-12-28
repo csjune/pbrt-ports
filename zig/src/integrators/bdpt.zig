@@ -180,6 +180,7 @@ const PrototypeSampler = struct {
 
 fn traceTrVisibility(
     scene: *const sc.Scene,
+    samp: *const BdptGenericSampler,
     p0: Vec3,
     err0: Vec3,
     n0: Vec3,
@@ -192,12 +193,7 @@ fn traceTrVisibility(
     ray_count: ?*i64,
 ) SampledSpectrum {
     if (ray_count) |rc| rc.* += 1;
-    const buf0 = [3]Float{ p0.x, p0.y, p0.z };
-    const buf1 = [3]Float{ p1.x, p1.y, p1.z };
-    const h0 = vm.murmurHash64A(std.mem.asBytes(&buf0), 0);
-    const h1 = vm.murmurHash64A(std.mem.asBytes(&buf1), 0);
-    var rng = PbrtRNG.init(h0, h1);
-    return scene.trVisibilityOffset(p0, err0, n0, med0, p1, err1, n1, time, swl, &rng, shapes.alpha_u_hash);
+    return scene.trVisibilityOffset(p0, err0, n0, med0, p1, err1, n1, time, swl, samp, shapes.alpha_u_hash);
 }
 
 // ============================================================================
@@ -210,7 +206,7 @@ const BdptGenericSampler = struct {
     get_2d_fn: *const fn (*anyopaque) Vec2,
     spp: i32,
 
-    inline fn get1D(self: *const BdptGenericSampler) Float {
+    pub inline fn get1D(self: *const BdptGenericSampler) Float {
         return self.get_1d_fn(self.ctx);
     }
 
@@ -743,12 +739,7 @@ fn bdptRandomWalk(
         if (rd.ray.medium_id >= 0) {
             if (scene.media.getConst(rd.ray.medium_id)) |med| {
                 const t_max: Float = if (maybe_hit) |h| h.t_hit else types.inf;
-                const hbuf0 = [4]Float{ rd.ray.o.x, rd.ray.o.y, rd.ray.o.z, t_max };
-                const hbuf1 = [3]Float{ rd.ray.d.x, rd.ray.d.y, rd.ray.d.z };
-                var med_rng = PbrtRNG.init(
-                    vm.murmurHash64A(std.mem.asBytes(&hbuf0), 0),
-                    vm.murmurHash64A(std.mem.asBytes(&hbuf1), 0),
-                );
+                var med_rng = PbrtRNG.fromSampler(samp);
                 const u_maj = samp.get1D();
 
                 var mctx = RandomWalkMedCtx{
@@ -941,6 +932,7 @@ fn generateLightSubpath(
 
 fn bdptG(
     scene: *const sc.Scene,
+    samp: *const BdptGenericSampler,
     v0: *const BdptVertex,
     v1: *const BdptVertex,
     swl: *const SampledWavelengths,
@@ -958,6 +950,7 @@ fn bdptG(
     const med0 = vertexGetMedium(v0, d.neg());
     const tr = traceTrVisibility(
         scene,
+        samp,
         v0.p,
         v0.p_err,
         v0.ng,
@@ -1151,6 +1144,7 @@ fn connectBdpt(
                         const med0 = vertexGetMedium(qs, cs.wi);
                         const tr = traceTrVisibility(
                             scene,
+                            samp,
                             qs.p,
                             qs.p_err,
                             qs.ng,
@@ -1216,6 +1210,7 @@ fn connectBdpt(
                             const med0 = vertexGetMedium(pt, ls.wi);
                             L *= traceTrVisibility(
                                 scene,
+                                samp,
                                 pt.p,
                                 pt.p_err,
                                 pt.ng,
@@ -1246,7 +1241,7 @@ fn connectBdpt(
                     L *= spec.specSplat(correctShadingNormal(qs.ng, qs.ns, qs.wo, wi, .importance));
                 }
                 if (specValidNonzero(L)) {
-                    L *= bdptG(scene, qs, pt, swl, ray_count);
+                    L *= bdptG(scene, samp, qs, pt, swl, ray_count);
                 }
             }
         }

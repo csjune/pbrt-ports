@@ -13,7 +13,9 @@
 #include <pbrt/materials.h>
 #include <pbrt/ray.h>
 #include <pbrt/util/containers.h>
+#include <pbrt/util/hash.h>
 #include <pbrt/util/pstd.h>
+#include <pbrt/util/rng.h>
 #include <pbrt/util/soa.h>
 #include <pbrt/wavefront/workqueue.h>
 
@@ -107,6 +109,7 @@ struct SOA<RaySamples> {
 struct PixelSampleState {
     // PixelSampleState Public Members
     Point2i pPixel;
+    int sampleIndex, depth;
     SampledSpectrum L;
     SampledWavelengths lambda;
     Float filterWeight;
@@ -170,6 +173,14 @@ struct ShadowRayWorkItem {
     SampledSpectrum Ld, r_u, r_l;
     int pixelIndex;
 };
+
+// Include the path identity even for fixed endpoints. Omitting tMax from
+// the sequence hash separates shadow tracking from free-flight sampling.
+PBRT_CPU_GPU inline RNG WavefrontShadowRNG(const Ray &ray, Point2i pixel,
+                                         int sampleIndex, int depth, int seed) {
+    uint64_t path = Hash(pixel, sampleIndex, depth, seed);
+    return RNG(Hash(ray.o), Hash(ray.d) ^ path);
+}
 
 // GetBSSRDFAndProbeRayWorkItem Definition
 struct GetBSSRDFAndProbeRayWorkItem {

@@ -54,7 +54,7 @@ class Integrator {
     }
 
     SampledSpectrum Tr(const Interaction &p0, const Interaction &p1,
-                       const SampledWavelengths &lambda) const;
+                       const SampledWavelengths &lambda, Sampler sampler) const;
 
     // Integrator Public Members
     Primitive aggregate;

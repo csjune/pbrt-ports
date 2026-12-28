@@ -8,6 +8,8 @@ template <> struct SOA<PixelSampleState> {
     SOA(int n, Allocator alloc) : nAlloc(n) {
         this->filterWeight = alloc.allocate_object<Float>(n);
         this->pPixel = SOA<Point2i>(n, alloc);
+        this->sampleIndex = alloc.allocate_object<int>(n);
+        this->depth = alloc.allocate_object<int>(n);
         this->lambda = SOA<SampledWavelengths>(n, alloc);
         this->L = SOA<SampledSpectrum>(n, alloc);
         this->cameraRayWeight = SOA<SampledSpectrum>(n, alloc);
@@ -18,6 +20,8 @@ template <> struct SOA<PixelSampleState> {
         nAlloc = s.nAlloc;
         this->filterWeight = s.filterWeight;
         this->pPixel = s.pPixel;
+        this->sampleIndex = s.sampleIndex;
+        this->depth = s.depth;
         this->lambda = s.lambda;
         this->L = s.L;
         this->cameraRayWeight = s.cameraRayWeight;
@@ -31,6 +35,8 @@ template <> struct SOA<PixelSampleState> {
             PixelSampleState r;
             r.filterWeight = soa->filterWeight[i];
             r.pPixel = soa->pPixel[i];
+            r.sampleIndex = soa->sampleIndex[i];
+            r.depth = soa->depth[i];
             r.lambda = soa->lambda[i];
             r.L = soa->L[i];
             r.cameraRayWeight = soa->cameraRayWeight[i];
@@ -42,6 +48,8 @@ template <> struct SOA<PixelSampleState> {
         void operator=(const PixelSampleState &a) {
             soa->filterWeight[i] = a.filterWeight;
             soa->pPixel[i] = a.pPixel;
+            soa->sampleIndex[i] = a.sampleIndex;
+            soa->depth[i] = a.depth;
             soa->lambda[i] = a.lambda;
             soa->L[i] = a.L;
             soa->cameraRayWeight[i] = a.cameraRayWeight;
@@ -64,6 +72,8 @@ template <> struct SOA<PixelSampleState> {
         PixelSampleState r;
         r.filterWeight = this->filterWeight[i];
         r.pPixel = this->pPixel[i];
+        r.sampleIndex = this->sampleIndex[i];
+        r.depth = this->depth[i];
         r.lambda = this->lambda[i];
         r.L = this->L[i];
         r.cameraRayWeight = this->cameraRayWeight[i];
@@ -75,6 +85,8 @@ template <> struct SOA<PixelSampleState> {
     int nAlloc;
     Float * PBRT_RESTRICT filterWeight;
     SOA<Point2i> pPixel;
+    int * PBRT_RESTRICT sampleIndex;
+    int * PBRT_RESTRICT depth;
     SOA<SampledWavelengths> lambda;
     SOA<SampledSpectrum> L;
     SOA<SampledSpectrum> cameraRayWeight;

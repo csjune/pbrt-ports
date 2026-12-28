@@ -53,6 +53,10 @@ Core OS, filesystem, math, compression, threading and TCP primitives come direct
 ; 0: state, 1: inc
 ```
 
+CPU VolPath uses two consecutive sampler dimensions to seed shadow tracking at the first unoccluded medium segment. The sequence and offset hash the first and second values separately. Vacuum and opaque blockers consume no extra dimensions. The stream continues across interfaces.
+
+Wavefront shadow tracking uses `Hash(origin)` as the sequence and `Hash(direction) ^ Hash(pixelX, pixelY, sampleIndex, depth, seed)` as the offset. The second hash covers five consecutive 32-bit integers in that order. Field 11 of `WfShadowItem` stores the direct-light depth before continuation. Depth starts at zero and skips null interfaces.
+
 ### `%struct.PbrtSampler` (624 bytes, align 8)
 ```llvm
 %struct.PbrtSampler = type {

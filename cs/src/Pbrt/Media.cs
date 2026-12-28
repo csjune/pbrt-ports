@@ -2190,12 +2190,12 @@ public interface IMajorantCallback
 
 public static partial class Util
 {
-    // A one-bit change in the collision point can reseed the shadow ray.
+    // A one-bit change in the collision point can reseed a wavefront shadow ray.
     // Use the same reduction in the generic and NanoVDB tracking paths.
     internal static Float MajorantLengthSquared(Vector3f d) => LengthSquared(d);
 
     // A nonzero origin first exposes this rounding at the second collision.
-    // Use exactly the same point to evaluate the medium and to seed shadow rays.
+    // Use exactly the same point to evaluate the medium and spawn shadow rays.
     internal static Point3f MajorantPoint(Point3f o, Vector3f d, Float t) =>
         o + d * t;
 

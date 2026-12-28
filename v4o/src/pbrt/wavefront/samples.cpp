@@ -62,6 +62,10 @@ void WavefrontPathIntegrator::GenerateRaySamples(int wavefrontDepth, int sampleI
 
             // Store _RaySamples_ in pixel sample state
             pixelSampleState.samples[w.pixelIndex] = rs;
+            if (haveMedia) {
+                pixelSampleState.sampleIndex[w.pixelIndex] = sampleIndex;
+                pixelSampleState.depth[w.pixelIndex] = w.depth;
+            }
         });
 }
 

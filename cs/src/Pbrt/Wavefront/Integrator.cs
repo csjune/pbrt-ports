@@ -591,6 +591,7 @@ public sealed partial class WavefrontPathIntegrator
     private void GenerateCameraRays(int y0, Transform movingFromCamera, int sampleIndex, FastThreadLocal<Sampler> samplers)
     {
         RayQueue rayQueue = CurrentRayQueue(0);
+        pixelSampleState.sampleIndex = sampleIndex;
         ParallelFor(0, maxQueueSize, (long pi) =>
         {
             int pixelIndex = (int)pi;

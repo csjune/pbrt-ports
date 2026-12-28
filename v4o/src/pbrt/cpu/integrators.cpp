@@ -80,9 +80,19 @@ inline CameraSample GetCameraSampleRef(ConcreteSampler &sampler, Point2i pPixel,
     return cs;
 }
 
+// Even identical rays need a fresh tracking stream. Consume the two sampler
+// dimensions in a defined order so that path replay and MLT stay deterministic.
+template <typename S>
+static RNG SampleMediumRNG(S &sampler) {
+    uint64_t sequence = Hash(sampler.Get1D());
+    uint64_t offset = Hash(sampler.Get1D());
+    return RNG(sequence, offset);
+}
+
+template <typename S>
 bool TraceDirectTransmittance(const Integrator &integrator, bool hasNullMaterial,
                               const Interaction &intr, const Interaction &pLight,
-                              const SampledWavelengths &lambda,
+                              const SampledWavelengths &lambda, S &sampler,
                               SampledSpectrum *T_rayOut, SampledSpectrum *r_lOut,
                               SampledSpectrum *r_uOut) {
     Ray lightRay = intr.SpawnRayTo(pLight);
@@ -93,7 +103,7 @@ bool TraceDirectTransmittance(const Integrator &integrator, bool hasNullMaterial
             integrator.IntersectP(lightRay, 1 - ShadowEpsilon))
             return false;
     } else {
-        RNG rng(Hash(lightRay.o), Hash(lightRay.d));
+        pstd::optional<RNG> trackingRNG;
 
         while (lightRay.d != Vector3f(0, 0, 0)) {
             // Trace ray through media to estimate transmittance
@@ -105,6 +115,9 @@ bool TraceDirectTransmittance(const Integrator &integrator, bool hasNullMaterial
 
             // Update transmittance for current ray segment
             if (lightRay.medium) {
+                if (!trackingRNG)
+                    trackingRNG = SampleMediumRNG(sampler);
+                RNG &rng = *trackingRNG;
                 Float tMax = si ? si->tHit : (1 - ShadowEpsilon);
 #ifndef PBRT_IS_GPU_CODE
                 if (const NanoVDBMedium *nvdb =
@@ -565,7 +578,7 @@ bool Integrator::IntersectP(const Ray &ray, Float tMax) const {
 }
 
 SampledSpectrum Integrator::Tr(const Interaction &p0, const Interaction &p1,
-                               const SampledWavelengths &lambda) const {
+                               const SampledWavelengths &lambda, Sampler sampler) const {
     // :-(
     Ray ray =
         p0.IsSurfaceInteraction() ? p0.AsSurface().SpawnRayTo(p1) : p0.SpawnRayTo(p1);
@@ -576,7 +589,7 @@ SampledSpectrum Integrator::Tr(const Interaction &p0, const Interaction &p1,
     if (!ray.medium && !hasNullMaterial)
         return IntersectP(ray, 1 - ShadowEpsilon) ? SampledSpectrum(0.f) : Tr;
 
-    RNG rng(Hash(p0.p()), Hash(p1.p()));
+    pstd::optional<RNG> trackingRNG;
 
     while (true) {
         pstd::optional<ShapeIntersection> si = Intersect(ray, 1 - ShadowEpsilon);
@@ -586,6 +599,9 @@ SampledSpectrum Integrator::Tr(const Interaction &p0, const Interaction &p1,
 
         // Update transmittance for current ray segment
         if (ray.medium) {
+            if (!trackingRNG)
+                trackingRNG = SampleMediumRNG(sampler);
+            RNG &rng = *trackingRNG;
             Point3f pExit = ray(si ? si->tHit : (1 - ShadowEpsilon));
             ray.d = pExit - ray.o;
 
@@ -1219,9 +1235,7 @@ SampledSpectrum SimpleVolPathIntegrator::Li(RayDifferential ray,
         bool scattered = false, terminated = false;
         if (ray.medium) {
             // Initialize _RNG_ for sampling the majorant transmittance
-            uint64_t hash0 = Hash(sampler.Get1D());
-            uint64_t hash1 = Hash(sampler.Get1D());
-            RNG rng(hash0, hash1);
+            RNG rng = SampleMediumRNG(sampler);
 
             // Sample medium using delta tracking
             Float tMax = si ? si->tHit : Infinity;
@@ -1680,7 +1694,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
             // Trace transmittance / shadow ray to light source
             SampledSpectrum T_ray, r_l, r_u;
             if (!TraceDirectTransmittance(*this, hasNullMaterial, intr, ls->pLight,
-                                          lambda, &T_ray, &r_l, &r_u))
+                                          lambda, s, &T_ray, &r_l, &r_u))
                 return SampledSpectrum(0.f);
 
             if (deferPDF)
@@ -1715,9 +1729,7 @@ SampledSpectrum VolPathIntegrator::Li(RayDifferential ray, SampledWavelengths &l
                 // Sample the participating medium
                 Float tMax = si ? si->tHit : Infinity;
                 // Initialize _RNG_ for sampling the majorant transmittance
-                uint64_t hash0 = Hash(s.Get1D());
-                uint64_t hash1 = Hash(s.Get1D());
-                RNG rng(hash0, hash1);
+                RNG rng = SampleMediumRNG(s);
                 Float uDist = s.Get1D();
 
                 VolPathMediumResult res = SampleVolPathMedium(
@@ -2025,7 +2037,7 @@ SampledSpectrum VolPathIntegrator::SampleLd(const Interaction &intr, const BSDF 
     // Trace shadow ray / transmittance to light source
     SampledSpectrum T_ray, r_l, r_u;
     if (!TraceDirectTransmittance(*this, hasNullMaterial, intr, ls->pLight, lambda,
-                                  &T_ray, &r_l, &r_u))
+                                  sampler, &T_ray, &r_l, &r_u))
         return SampledSpectrum(0.f);
 
     if (deferPDF)
@@ -2643,7 +2655,7 @@ int RandomWalk(const Integrator &integrator, SampledWavelengths &lambda,
         if (ray.medium) {
             // Sample participating medium for _RandomWalk()_ ray
             Float tMax = si ? si->tHit : Infinity;
-            RNG rng(Hash(ray.o, tMax), Hash(ray.d));
+            RNG rng = SampleMediumRNG(sampler);
             Float u = sampler.Get1D();
             SampledSpectrum T_maj = SampleT_maj<false>(
                 ray, tMax, u, rng, lambda,
@@ -2796,7 +2808,7 @@ SampledSpectrum G(const Integrator &integrator, Sampler sampler, const Vertex &v
         g *= AbsDot(v0.ns(), d);
     if (v1.IsOnSurface())
         g *= AbsDot(v1.ns(), d);
-    return g * integrator.Tr(v0.GetInteraction(), v1.GetInteraction(), lambda);
+    return g * integrator.Tr(v0.GetInteraction(), v1.GetInteraction(), lambda, sampler);
 }
 
 Float MISWeight(const Integrator &integrator, Camera camera, Vertex *lightVertices,
@@ -3031,7 +3043,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                 }
                 DCHECK(!L.HasNaNs());
                 if (L) {
-                    L *= integrator.Tr(cs->pRef, cs->pLens, lambda);
+                    L *= integrator.Tr(cs->pRef, cs->pLens, lambda, sampler);
 
                     // See https://github.com/mmp/pbrt-v4/issues/347
                     Film film = camera.GetFilm();
@@ -3079,7 +3091,7 @@ SampledSpectrum ConnectBDPT(const Integrator &integrator, SampledWavelengths &la
                     // Only check visibility if the path would carry radiance.
                     if (L)
                         L *= integrator.Tr(pt.GetInteraction(), lightWeight->pLight,
-                                           lambda);
+                                           lambda, sampler);
                 }
             }
         }

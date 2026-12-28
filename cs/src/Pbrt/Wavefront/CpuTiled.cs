@@ -108,7 +108,8 @@ internal sealed class DirectCPUAggregate : WavefrontAggregate
                 Ray ray = sr.ray;
                 Float tMax = sr.tMax;
                 Point3f pLight = ray.At(tMax);
-                RNG rng = new(HashPoint3f(ray.o), HashVector3f(ray.d));
+                RNG rng = WavefrontPathIntegrator.ShadowRng(sr, pixelSampleState.pPixel[sr.pixelIndex],
+                                                           pixelSampleState.sampleIndex);
 
                 SampledSpectrum T_ray = new(1f), r_u = new(1f), r_l = new(1f);
 
@@ -721,7 +722,7 @@ public sealed partial class WavefrontPathIntegrator
                     st.shadowRayQueue.Push(new ShadowRayWorkItem
                     {
                         ray = shadowRay, tMax = 1 - ShadowEpsilon, lambda = w.lambda,
-                        Ld = Ld, r_u = r_u, r_l = r_l, pixelIndex = w.pixelIndex
+                        Ld = Ld, r_u = r_u, r_l = r_l, pixelIndex = w.pixelIndex, depth = w.depth
                     });
                 }
             }
@@ -957,7 +958,7 @@ public sealed partial class WavefrontPathIntegrator
                 st.shadowRayQueue.Push(new ShadowRayWorkItem
                 {
                     ray = shadowRay, tMax = 1 - ShadowEpsilon, lambda = lambda,
-                    Ld = Ld, r_u = r_u, r_l = r_l, pixelIndex = w.pixelIndex
+                    Ld = Ld, r_u = r_u, r_l = r_l, pixelIndex = w.pixelIndex, depth = w.depth
                 });
             }
         }
@@ -996,7 +997,8 @@ public sealed partial class WavefrontPathIntegrator
                 Ray ray = sr.ray;
                 Float tMax = sr.tMax;
                 Point3f pLight = ray.At(tMax);
-                RNG rng = new(HashPoint3f(ray.o), HashVector3f(ray.d));
+                ref readonly TilePixelState pixel = ref st.pixels[sr.pixelIndex];
+                RNG rng = ShadowRng(sr, pixel.pPixel, pixel.sampleIndex);
 
                 SampledSpectrum T_ray = new(1f), r_u = new(1f), r_l = new(1f);
 
@@ -1202,7 +1204,7 @@ public sealed partial class WavefrontPathIntegrator
                 st.shadowRayQueue.Push(new ShadowRayWorkItem
                 {
                     ray = ray, tMax = 1 - ShadowEpsilon, lambda = lambda,
-                    Ld = Ld, r_u = r_u_dir, r_l = r_l, pixelIndex = w.pixelIndex
+                    Ld = Ld, r_u = r_u_dir, r_l = r_l, pixelIndex = w.pixelIndex, depth = w.depth
                 });
             }
         }

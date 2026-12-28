@@ -369,6 +369,7 @@ const WfSubsurfaceScatterQueue = struct {
 
 const WfShadowRayQueue = struct {
     count: i32 = 0,
+    depth: []i32 = &.{},
     ray: []Ray = &.{},
     t_max: []Float = &.{},
     pixel_idx: []u32 = &.{},
@@ -610,6 +611,7 @@ fn bindStateArrays(
         const sq = &st.shadow_q;
         sq.ray = slabCarve(Ray, base_opt, off, cap);
         sq.t_max = slabCarve(Float, base_opt, off, cap);
+        sq.depth = slabCarve(i32, base_opt, off, cap);
         sq.pixel_idx = slabCarve(u32, base_opt, off, cap);
         sq.Ld = slabCarve(SampledSpectrum, base_opt, off, cap);
         sq.r_u = slabCarve(SampledSpectrum, base_opt, off, cap);
@@ -965,6 +967,7 @@ inline fn shadowQPush(
     ray: Ray,
     t_max: Float,
     pixel_idx: u32,
+    depth: i32,
     Ld: SampledSpectrum,
     r_u: SampledSpectrum,
     r_l: SampledSpectrum,
@@ -978,6 +981,7 @@ inline fn shadowQPush(
     q.count += 1;
     q.ray[idx] = ray;
     q.t_max[idx] = t_max;
+    q.depth[idx] = depth;
     q.pixel_idx[idx] = pixel_idx;
     q.Ld[idx] = Ld;
     q.r_u[idx] = r_u;
@@ -1924,6 +1928,7 @@ fn stageSampleMedium(
                                     sh_ray,
                                     1.0 - wf_shadow_eps,
                                     pidx,
+                                    depth,
                                     Ld,
                                     sh_r_u,
                                     sh_r_l,
@@ -2405,6 +2410,7 @@ fn evalMaterialBucket(
                 sh_ray,
                 1.0 - wf_shadow_eps,
                 pidx,
+                depth,
                 Ld,
                 sh_r_u,
                 sh_r_l,
@@ -2569,7 +2575,8 @@ fn stageTraceShadows(ctx: *const WfRenderCtx, st: *TileWavefrontState) void {
         const p_target = ray.at(1.0);
         const orig_dir = ray.d;
 
-        var rng = PbrtRNG.init(hashVecSeed(ray.o), hashVecSeed(ray.d));
+        const path = mediumPathSeed(st.pixels.p_pixel[pidx], st.pixels.sample_idx[pidx], sq.depth[idx], ctx.render_seed);
+        var rng = PbrtRNG.init(hashVecSeed(ray.o), hashVecSeed(ray.d) ^ path);
 
         var T_ray = spec.specSplat(1.0);
         var tr_r_u = spec.specSplat(1.0);
@@ -2803,6 +2810,7 @@ fn stageSubsurface(
                                     sh_ray,
                                     1.0 - wf_shadow_eps,
                                     pidx,
+                                    depth,
                                     Ld,
                                     sh_r_u,
                                     sh_r_l,
@@ -3301,6 +3309,7 @@ fn verifyFilmFiniteAndPositive(scene: *const sc.Scene, splat_scale: Float) !stru
 test "medium samples distinguish paths even when the ray is fixed" {
     const pixel = Point2i{ .x = 5, .y = 7 };
     const path = mediumPathSeed(pixel, 3, 1, 11);
+    try std.testing.expectEqual(@as(u64, 10615658774624131495), mediumPathSeed(.{ .x = -17, .y = 9 }, 117, 3, -7));
     try std.testing.expectEqual(path, mediumPathSeed(pixel, 3, 1, 11));
     try std.testing.expect(path != mediumPathSeed(.{ .x = 6, .y = 7 }, 3, 1, 11));
     try std.testing.expect(path != mediumPathSeed(pixel, 4, 1, 11));

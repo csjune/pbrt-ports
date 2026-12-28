@@ -801,7 +801,7 @@ dda_done:
 }
 
 ; ============================================================================
-; A one-bit change in the first scattering point reseeds the shadow ray.
+; A one-bit change in the first scattering point alters the next ray.
 ; No surfaces or area lights: test the actual VolPath call site in isolation.
 declare %struct.Vec3f @pbrt_ray_at(%struct.Vec3f, %struct.Vec3f, float) memory(none)
 @n_p5_point = private unnamed_addr constant [28 x i8] c"phase5/second_scatter_point\00", align 1
@@ -840,11 +840,14 @@ entry:
 @n_p5_tri_shadow = private unnamed_addr constant [30 x i8] c"phase5/medium_triangle_shadow\00", align 1
 @s_p5_tri_shadow = private unnamed_addr constant [601 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 24 \22integer yresolution\22 16\0ALookAt 0 1.6 -5  0 0.95 0.5  0 1 0\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_s\22 [0.10 0.15 0.2] \22rgb sigma_a\22 [0.15 0.10 0.05]\0AMediumInterface \22fog\22 \22fog\22\0ACamera \22perspective\22 \22float fov\22 36\0ASampler \22sobol\22 \22integer pixelsamples\22 32\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0AWorldBegin\0AMediumInterface \22fog\22 \22fog\22\0AAttributeBegin\0A    AreaLightSource \22diffuse\22 \22rgb L\22 [12 10 8] \22bool twosided\22 true\0A    Shape \22trianglemesh\22 \22point3 P\22 [-2 4 -1  1 4 -1  1 4 1] \22integer indices\22 [0 1 2]\0AAttributeEnd\0A\00", align 1
 
-; At one sample the current CPU reference returns 0.22217296 at (9,6).
-; Dropping the light normal/error before the medium shadow ray gives zero.
-; The 32-spp (16,4) fixture separately checks the shared port stream (C,
-; cpp, v4o); its hashed transmittance stream is not v4's uncontracted one.
-define internal void @check_p5_scatter(ptr %name, ptr %source, i64 %size, i32 %spp, i32 %x, i32 %y, float %expected) nounwind {
+; Fixed pixel and wavelength samples keep the light ray constant. An
+; empty interface precedes the first real surface at direct-light depth 0.
+@n_p5_wf_shadow = private unnamed_addr constant [31 x i8] c"phase5/wavefront_shadow_stream\00", align 1
+@s_p5_wf_shadow = private unnamed_addr constant [651 x i8] c"Film \22rgb\22 \22bool savefp16\22 false \22integer xresolution\22 19 \22integer yresolution\22 13\0APixelFilter \22box\22\0ALookAt 0 0 0  0 0 1  0 1 0\0AMakeNamedMedium \22fog\22 \22string type\22 \22homogeneous\22 \22rgb sigma_s\22 [0 0 0] \22rgb sigma_a\22 [0.25 0.25 0.25]\0ACamera \22perspective\22 \22float fov\22 24\0ASampler \22independent\22 \22integer pixelsamples\22 32\0AIntegrator \22volpath\22 \22integer maxdepth\22 1\0AWorldBegin\0AAttributeBegin\0AMaterial \22interface\22\0AShape \22disk\22 \22float height\22 0.5 \22float radius\22 8\0AAttributeEnd\0ALightSource \22point\22 \22point3 from\22 [0 0 1] \22rgb I\22 [30 30 30]\0AMediumInterface \22fog\22 \22\22\0AMaterial \22diffuse\22 \22rgb reflectance\22 [0.5 0.5 0.5]\0AShape \22disk\22 \22float height\22 3 \22float radius\22 8\0A\00", align 1
+
+; CPU v4 uses the next two sampler dimensions to seed shadow tracking.
+; Check the same pixels for point and triangle emitters in both precisions.
+define internal void @check_p5_scatter(ptr %name, ptr %source, i64 %size, i1 %fixed_wavefront, i32 %spp, i32 %x, i32 %y, float %expected) nounwind {
 entry:
   %scene = alloca %struct.PbrtScene, align 16
   %image = alloca %struct.PbrtImage, align 8
@@ -865,7 +868,18 @@ finish:
 render:
   %sample_count = getelementptr inbounds %struct.PbrtScene, ptr %scene, i64 0, i32 3
   store i32 %spp, ptr %sample_count, align 4
+  br i1 %fixed_wavefront, label %wavefront, label %cpu
+wavefront:
+  %seed = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 32
+  %jitter = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 48
+  store i32 11, ptr %seed, align 4
+  store i32 3, ptr %jitter, align 4
+  call void @pbrt_render_wavefront_film(ptr %scene)
+  br label %image_ready
+cpu:
   call void @pbrt_render_volpath_film(ptr %scene)
+  br label %image_ready
+image_ready:
   %film = getelementptr %struct.PbrtScene, ptr %scene, i64 0, i32 1
   %got = call i32 @pbrt_film_to_image(ptr %film, float 1.0, ptr %image)
   %ok = icmp ne i32 %got, 0
@@ -1429,13 +1443,14 @@ entry:
   call void @test_p5_hair()
   call void @test_p5_media()
   call void @test_p5_point()
-  ; Reference reds at (16,4): point 0.01726634, triangle 0.01475924.
-  call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, i32 32, i32 16, i32 4, float f0x3C8D7223)
-  call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, i32 32, i32 16, i32 4, float f0x3C71D0BC)
+  ; CPU v4 FP32 reds at (16,4) are 0.030395608 and 0.022152206.
+  call void @check_p5_scatter(ptr @n_p5_scatter, ptr @s_p5_scatter, i64 481, i1 false, i32 32, i32 16, i32 4, float f0x3CF90036)
+  call void @check_p5_scatter(ptr @n_p5_tri_shadow, ptr @s_p5_tri_shadow, i64 600, i1 false, i32 32, i32 16, i32 4, float f0x3CB5788B)
   ; The 128x128 checkerboard spans the entry footprint. At (5,6), v4
   ; returns 0.85064948 (double: 0.85064954), versus 2.97388 unfiltered.
-  call void @check_p5_scatter(ptr @n_p5_sss_filter, ptr @s_p5_sss_filter, i64 521, i32 1, i32 5, i32 6, float f0x3F59C42A)
-  call void @check_p5_scatter(ptr @n_p5_tri_cpu, ptr @s_p5_tri_shadow, i64 600, i32 1, i32 9, i32 6, float f0x3E63814F)
+  call void @check_p5_scatter(ptr @n_p5_sss_filter, ptr @s_p5_sss_filter, i64 521, i1 false, i32 1, i32 5, i32 6, float f0x3F59C42A)
+  call void @check_p5_scatter(ptr @n_p5_tri_cpu, ptr @s_p5_tri_shadow, i64 600, i1 false, i32 1, i32 9, i32 6, float f0x3E63814F)
+  call void @check_p5_scatter(ptr @n_p5_wf_shadow, ptr @s_p5_wf_shadow, i64 650, i1 true, i32 32, i32 9, i32 6, float f0x3F747FEB)
   call void @test_p5_volpath_wf()
   call void @test_p5_reg_media()
   call void @test_p5_reg_hair_inf()

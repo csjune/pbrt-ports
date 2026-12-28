@@ -40,12 +40,10 @@ static const Vec2f g_u_rho[16] = {
     { PBRT_F(0.180888), PBRT_F(0.214174) }, { PBRT_F(0.898579), PBRT_F(0.503897) }
 };
 
-PBRT_INLINE u64 hash_f32(Float v) {
-    return pbrt_murmur_hash64a(&v, sizeof(v), 0);
-}
-
-PBRT_INLINE u64 hash_vec3(Vec3f v) {
-    return pbrt_murmur_hash64a(&v, sizeof(v), 0);
+PBRT_INLINE PbrtRNG sample_medium_rng(PbrtSampler *sampler) {
+    Float seq = pbrt_sampler_get_1d(sampler);
+    Float offset = pbrt_sampler_get_1d(sampler);
+    return pbrt_rng_from_samples(seq, offset);
 }
 
 PBRT_INLINE bool spec_all_finite(SampledSpectrum s) {
@@ -774,7 +772,8 @@ static SampledSpectrum volpath_sample_ld(const PbrtScene *scene,
         }
     } else {
         /* Full volumetric + transparent-interface ratio-tracking shadow ray */
-        PbrtRNG rng = pbrt_rng_make(hash_vec3(light_ray.o), hash_vec3(light_ray.d));
+        PbrtRNG rng;
+        bool rng_ready = false;
 
         while (light_ray.d.x != PBRT_F(0.0) || light_ray.d.y != PBRT_F(0.0) || light_ray.d.z != PBRT_F(0.0)) {
             SurfaceInteraction hit_si;
@@ -790,6 +789,10 @@ static SampledSpectrum volpath_sample_ld(const PbrtScene *scene,
                 const PbrtMedium *med = pbrt_medium_store_get_const(&scene->media,
                                                                     light_ray.medium_id);
                 if (med) {
+                    if (!rng_ready) {
+                        rng = sample_medium_rng(sampler);
+                        rng_ready = true;
+                    }
                     Float seg_t = hit ? t_hit : (PBRT_F(1.0) - PBRT_SHADOW_EPS);
                     bool handled_achrom = false;
                     if (med->kind == PBRT_MEDIUM_NANOVDB && med->tracking.density != nullptr) {
@@ -1019,9 +1022,7 @@ static SampledSpectrum volpath_li(const PbrtScene *scene,
             const PbrtMedium *med = pbrt_medium_store_get_const(&scene->media, rd.ray.medium_id);
             if (med) {
                 Float t_max = hit ? t_hit : PBRT_INF;
-                u64 h0 = hash_f32(pbrt_sampler_get_1d(sampler));
-                u64 h1 = hash_f32(pbrt_sampler_get_1d(sampler));
-                PbrtRNG rng = pbrt_rng_make(h0, h1);
+                PbrtRNG rng = sample_medium_rng(sampler);
                 Float u_maj = pbrt_sampler_get_1d(sampler);
 
                 bool handled_achrom = false;
@@ -1771,9 +1772,7 @@ static SampledSpectrum simple_volpath_li(const PbrtScene *scene,
         if (rd.ray.medium_id >= 0) {
             const PbrtMedium *med = pbrt_medium_store_get_const(&scene->media, rd.ray.medium_id);
             if (med) {
-                u64 h0 = hash_f32(pbrt_sampler_get_1d(sampler));
-                u64 h1 = hash_f32(pbrt_sampler_get_1d(sampler));
-                PbrtRNG rng = pbrt_rng_make(h0, h1);
+                PbrtRNG rng = sample_medium_rng(sampler);
                 Float t_max = hit ? t_hit : PBRT_INF;
                 Float u = pbrt_sampler_get_1d(sampler);
                 Float u_mode = pbrt_sampler_get_1d(sampler);

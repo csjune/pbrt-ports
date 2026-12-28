@@ -5084,12 +5084,14 @@ bool pbrt_scene_intersect_tr(const PbrtScene *s, Ray ray, Float t_max,
     return false;
 }
 
-SampledSpectrum pbrt_scene_tr_visibility(const PbrtScene *s,
+static SampledSpectrum scene_tr_visibility(const PbrtScene *s,
                                          Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
                                          Vec3f p1, Vec3f err1, Vec3f n1,
                                          Float time, const SampledWavelengths *swl,
-                                         PbrtRNG *rng, Float alpha_u) {
-    if (!s || !s->bvh) return spec_splat(PBRT_F(1.0));
+                                         PbrtRNG *rng, Float (*get_1d)(void *),
+                                         void *ctx, Float alpha_u) {
+    if (!s) return spec_splat(PBRT_F(1.0));
+    PbrtRNG tracking_rng;
 
     Vec3f cur_o  = pbrt_offset_ray_origin(p0, err0, n0, v3_sub(p1, p0));
     Vec3f target = pbrt_offset_ray_origin(p1, err1, n1, v3_sub(cur_o, p1));
@@ -5109,17 +5111,24 @@ SampledSpectrum pbrt_scene_tr_visibility(const PbrtScene *s,
         Ray ray = ray_make(cur_o, dir, time, cur_med);
         SurfaceInteraction si;
         Float t_hit = t_max;
-        bool hit = pbrt_bvh_intersect(s->bvh, ray, t_max, pbrt_tex_eval_alpha,
-                                      (void *)&s->textures, alpha_u, &si, &t_hit);
+        bool hit = s->bvh && pbrt_bvh_intersect(s->bvh, ray, t_max, pbrt_tex_eval_alpha,
+                                                 (void *)&s->textures, alpha_u, &si, &t_hit);
 
         if (hit && !pbrt_material_is_transparent(&s->materials, si.material_id))
             return spec_zero();
 
-        if (cur_med >= 0 && swl && rng) {
+        if (cur_med >= 0 && swl && (rng || get_1d)) {
             Float seg_t = hit ? t_hit : dist;
             const PbrtMedium *med = pbrt_medium_store_get_const(&s->media, cur_med);
-            if (med && seg_t > PBRT_F(0.0))
+            if (med && seg_t > PBRT_F(0.0)) {
+                if (!rng) {
+                    Float seq = get_1d(ctx);
+                    Float offset = get_1d(ctx);
+                    tracking_rng = pbrt_rng_from_samples(seq, offset);
+                    rng = &tracking_rng;
+                }
                 tr = tr * pbrt_medium_tr_ratio(med, ray, seg_t, rng, swl);
+            }
             if (spec_is_zero(tr)) return spec_zero();
         }
 
@@ -5131,6 +5140,24 @@ SampledSpectrum pbrt_scene_tr_visibility(const PbrtScene *s,
     }
 
     return tr;
+}
+
+SampledSpectrum pbrt_scene_tr_visibility(const PbrtScene *s,
+                                         Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
+                                         Vec3f p1, Vec3f err1, Vec3f n1,
+                                         Float time, const SampledWavelengths *swl,
+                                         PbrtRNG *rng, Float alpha_u) {
+    return scene_tr_visibility(s, p0, err0, n0, med0, p1, err1, n1, time, swl,
+                               rng, nullptr, nullptr, alpha_u);
+}
+
+SampledSpectrum pbrt_scene_tr_visibility_sampled(const PbrtScene *s,
+                                         Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
+                                         Vec3f p1, Vec3f err1, Vec3f n1,
+                                         Float time, const SampledWavelengths *swl,
+                                         Float (*get_1d)(void *), void *ctx, Float alpha_u) {
+    return scene_tr_visibility(s, p0, err0, n0, med0, p1, err1, n1, time, swl,
+                               nullptr, get_1d, ctx, alpha_u);
 }
 
 bool pbrt_scene_eval_bsdf(const PbrtScene *s, SurfaceInteraction *si,

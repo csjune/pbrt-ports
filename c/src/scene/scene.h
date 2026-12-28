@@ -198,6 +198,13 @@ SampledSpectrum pbrt_scene_tr_visibility(const PbrtScene *s,
                                          Float time, const SampledWavelengths *swl,
                                          PbrtRNG *rng, Float alpha_u);
 
+// BDPT and MLT draw a seed lazily on the first non-occluded medium segment.
+SampledSpectrum pbrt_scene_tr_visibility_sampled(const PbrtScene *s,
+                                         Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
+                                         Vec3f p1, Vec3f err1, Vec3f n1,
+                                         Float time, const SampledWavelengths *swl,
+                                         Float (*get_1d)(void *), void *ctx, Float alpha_u);
+
 /*
  * Evaluates surface BSDF (and optional TabulatedBSSRDF for SubsurfaceMaterial),
  * resolving MixMaterial, applying NormalMap/BumpMap/Displacement, and respecting

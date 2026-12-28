@@ -62,7 +62,7 @@ void CPUAggregate::IntersectShadow(int maxRays, ShadowRayQueue *shadowRayQueue,
     // Intersect shadow rays from _shadowRayQueue_ in parallel
     ParallelFor(0, shadowRayQueue->Size(), [=](int index) {
         const ShadowRayWorkItem w = (*shadowRayQueue)[index];
-        bool hit = aggregate.IntersectP(w.ray, w.tMax);
+        bool hit = aggregate && aggregate.IntersectP(w.ray, w.tMax);
         RecordShadowRayResult(w, pixelSampleState, hit);
     });
 }
@@ -75,6 +75,10 @@ void CPUAggregate::IntersectShadowTr(int maxRays, ShadowRayQueue *shadowRayQueue
         TraceTransmittance(
             w, pixelSampleState,
             [&](Ray ray, Float tMax) -> TransmittanceTraceResult {
+                // A scattering medium can cast a shadow even in a scene with
+                // no surfaces. Keep tracking the unobstructed segment.
+                if (!aggregate)
+                    return TransmittanceTraceResult{false, Point3f(), Material()};
                 si = aggregate.Intersect(ray, tMax);
 
                 if (!si)

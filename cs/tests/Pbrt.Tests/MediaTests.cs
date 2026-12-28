@@ -92,7 +92,7 @@ public class MediaTests
 
     private void CheckFogPoint(Point3f origin, Vector3f direction, float u, Point3f expected)
     {
-        // CPU fog_neutral collisions feed the shadow RNG without rounding.
+        // Wavefront fog_neutral collisions feed the shadow RNG without rounding.
         Medium fog = MakeMedium("homogeneous", "\"rgb sigma_a\" [.1 .1 .1] \"rgb sigma_s\" [.15 .15 .15]");
         Ray ray = new(origin, direction, 0, fog);
         RNG rng = new(535);

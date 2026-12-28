@@ -315,7 +315,8 @@ public static partial class Util
         Ray ray = sr.ray;
         Float tMax = sr.tMax;
         Point3f pLight = ray.At(tMax);
-        RNG rng = new(Hash(ray.o), Hash(ray.d));
+        RNG rng = WavefrontPathIntegrator.ShadowRng(sr, pixelSampleState.pPixel[sr.pixelIndex],
+                                                   pixelSampleState.sampleIndex);
 
         SampledSpectrum T_ray = new(1f);
         SampledSpectrum r_u = new(1f), r_l = new(1f);

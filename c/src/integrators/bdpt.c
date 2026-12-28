@@ -112,21 +112,6 @@ static void init_worker_sampler(PbrtSampler *dst, const PbrtScene *scene,
     }
 }
 
-static SampledSpectrum trace_tr_visibility(const PbrtScene *scene,
-                                           Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
-                                           Vec3f p1, Vec3f err1, Vec3f n1,
-                                           Float time, const SampledWavelengths *swl,
-                                           i64 *ray_count) {
-    if (ray_count) ++(*ray_count);
-    Float buf0[3] = { p0.x, p0.y, p0.z };
-    Float buf1[3] = { p1.x, p1.y, p1.z };
-    u64 h0 = pbrt_murmur_hash64a(buf0, sizeof(buf0), 0);
-    u64 h1 = pbrt_murmur_hash64a(buf1, sizeof(buf1), 0);
-    PbrtRNG rng = pbrt_rng_make(h0, h1);
-    return pbrt_scene_tr_visibility(scene, p0, err0, n0, med0, p1, err1, n1,
-                                    time, swl, &rng, PBRT_ALPHA_U_HASH);
-}
-
 /* ============================================================================
  * 2. Generic Sampler Interface (Shared Between PbrtSampler & MLTSampler)
  * ============================================================================ */
@@ -137,6 +122,16 @@ typedef struct BDPTGenericSampler {
     Vec2f (*get_2d)(void *ctx);
     i32   spp;
 } BDPTGenericSampler;
+
+static SampledSpectrum trace_tr_visibility(const PbrtScene *scene,
+                                           Vec3f p0, Vec3f err0, Vec3f n0, i32 med0,
+                                           Vec3f p1, Vec3f err1, Vec3f n1,
+                                           Float time, const SampledWavelengths *swl,
+                                           BDPTGenericSampler *samp, i64 *ray_count) {
+    if (ray_count) ++(*ray_count);
+    return pbrt_scene_tr_visibility_sampled(scene, p0, err0, n0, med0, p1, err1, n1,
+                                            time, swl, samp->get_1d, samp->ctx, PBRT_ALPHA_U_HASH);
+}
 
 static Float pbrt_samp_get_1d(void *ctx) {
     return pbrt_sampler_get_1d((PbrtSampler *)ctx);
@@ -628,10 +623,9 @@ static i32 bdpt_random_walk(const PbrtScene *scene, SampledWavelengths *swl,
             const PbrtMedium *med = pbrt_medium_store_get_const(&scene->media, rd.ray.medium_id);
             if (med) {
                 Float t_max = hit ? t_hit : PBRT_INF;
-                Float hbuf0[4] = { rd.ray.o.x, rd.ray.o.y, rd.ray.o.z, t_max };
-                Float hbuf1[3] = { rd.ray.d.x, rd.ray.d.y, rd.ray.d.z };
-                PbrtRNG med_rng = pbrt_rng_make(pbrt_murmur_hash64a(hbuf0, sizeof(hbuf0), 0),
-                                                pbrt_murmur_hash64a(hbuf1, sizeof(hbuf1), 0));
+                Float seq = samp->get_1d(samp->ctx);
+                Float offset = samp->get_1d(samp->ctx);
+                PbrtRNG med_rng = pbrt_rng_from_samples(seq, offset);
                 Float u_maj = samp->get_1d(samp->ctx);
 
                 RandomWalkMedCtx mctx = {
@@ -789,7 +783,7 @@ static i32 bdpt_gen_light_subpath(const PbrtScene *scene, const PbrtLightSampler
  * 5. Geometry Term G, MISWeight (#552 / #347), & ConnectBDPT (#385)
  * ============================================================================ */
 
-static SampledSpectrum bdpt_g(const PbrtScene *scene,
+static SampledSpectrum bdpt_g(const PbrtScene *scene, BDPTGenericSampler *samp,
                               const PbrtBDPTVertex *v0, const PbrtBDPTVertex *v1,
                               const SampledWavelengths *swl, i64 *ray_count) {
     Vec3f d = v3_sub(v0->p, v1->p);
@@ -805,7 +799,7 @@ static SampledSpectrum bdpt_g(const PbrtScene *scene,
     SampledSpectrum tr = trace_tr_visibility(scene,
                                              v0->p, v0->p_err, v0->ng, med0,
                                              v1->p, v1->p_err, v1->ng,
-                                             v0->time, swl, ray_count);
+                                             v0->time, swl, samp, ray_count);
     return tr * spec_splat(g);
 }
 
@@ -945,7 +939,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                     SampledSpectrum tr = trace_tr_visibility(scene,
                                                              qs->p, qs->p_err, qs->ng, med0,
                                                              cs.p_lens, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)),
-                                                             cs.n_lens, qs->time, swl, ray_count);
+                                                             cs.n_lens, qs->time, swl, samp, ray_count);
                     /* mmp/pbrt-v4#347: crop-window splat scaling */
                     L *= tr * spec_splat(crop_splat_scale);
                 }
@@ -991,7 +985,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                         L *= trace_tr_visibility(scene,
                                                  pt->p, pt->p_err, pt->ng, med0,
                                                  sampled.p, sampled.p_err, sampled.ng,
-                                                 pt->time, swl, ray_count);
+                                                 pt->time, swl, samp, ray_count);
                     }
                 }
             }
@@ -1012,7 +1006,7 @@ static SampledSpectrum bdpt_connect(const PbrtScene *scene, const PbrtLightSampl
                                                 PBRT_TRANSPORT_IMPORTANCE);
                 }
                 if (spec_valid_nonzero(L))
-                    L *= bdpt_g(scene, qs, pt, swl, ray_count);
+                    L *= bdpt_g(scene, samp, qs, pt, swl, ray_count);
             }
         }
     }

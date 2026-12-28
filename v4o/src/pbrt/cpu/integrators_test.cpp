@@ -740,6 +740,63 @@ Float CenterAvgG(const Image &img, int r = 2) {
 
 }  // namespace
 
+TEST(Wavefront, ShadowWithoutSurfaces) {
+    // Scattering generates shadow rays even when there is no aggregate.
+    const std::string source = R"(
+Film "rgb" "integer xresolution" 4 "integer yresolution" 4 "string filename" "$OUT$"
+Sampler "independent" "integer pixelsamples" 64
+Integrator "volpath" "integer maxdepth" 1
+MakeNamedMedium "fog" "string type" "homogeneous"
+    "spectrum sigma_s" [360 0.2 830 0.2] "spectrum sigma_a" [360 0.1 830 0.1]
+MediumInterface "fog" "fog"
+Camera "perspective" "float fov" 20
+WorldBegin
+LightSource "point" "point3 from" [3 0 0] "rgb I" [75 75 75]
+)";
+    for (bool nonTiled : {false, true})
+        EXPECT_GT(AvgAll(RenderTestScene(source, inTestDir("empty_fog.exr"), true,
+                                         nonTiled)), 0);
+}
+
+TEST(Wavefront, FixedPointLightTransmittance) {
+    // Only the segment from the disk to the point light is in the medium.
+    // Its length is five, so a pure absorber with sigma_a = .2 transmits 1/e.
+    const std::string source = R"(
+Film "rgb" "integer xresolution" 1 "integer yresolution" 1 "string filename" "$OUT$"
+    "bool savefp16" false
+PixelFilter "box"
+Sampler "independent" "integer pixelsamples" 2048
+Integrator "volpath" "integer maxdepth" 2
+MakeNamedMedium "fog" "string type" "homogeneous"
+    "spectrum sigma_s" [360 0 830 0] "spectrum sigma_a" [360 0.2 830 0.2]
+Camera "perspective" "float fov" 20
+WorldBegin
+LightSource "point" "point3 from" [3 0 0] "rgb I" [75 75 75]
+Material "diffuse" "rgb reflectance" [0.8 0.8 0.8]
+$BOUNDARY$
+Translate 1 0 0
+ReverseOrientation
+Shape "disk" "float height" 4 "float radius" 6
+)";
+    bool jitter = Options->disablePixelJitter;
+    Options->disablePixelJitter = true;
+    auto check = [&](bool wavefront, bool nonTiled = false) {
+        auto render = [&](const char *boundary) {
+            std::string text = source;
+            text.replace(text.find("$BOUNDARY$"), 10, boundary);
+            return AvgAll(RenderTestScene(text, inTestDir("point_fog.exr"), wavefront, nonTiled));
+        };
+        Float vacuum = render("");
+        Float fog = render("MediumInterface \"\" \"fog\"");
+        EXPECT_GT(vacuum, 0);
+        EXPECT_NEAR(fog / vacuum, std::exp(Float(-1)), Float(.04));
+    };
+    check(false);
+    check(true);
+    check(true, true);
+    Options->disablePixelJitter = jitter;
+}
+
 TEST(Wavefront, CameraOnlyMedium) {
     // Four units of pure absorption. No shape names a medium, but primary
     // rays must still be queued for tracking before adding area emission.

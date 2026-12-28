@@ -114,18 +114,20 @@ public abstract partial class Integrator
         }
     }
 
-    [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public SampledSpectrum Tr(in Interaction p0, in Interaction p1, in SampledWavelengths lambda)
+    // A fixed ray can be sampled many times. Draw the stream and offset from
+    // the current path, including the active primary sample stream in MLT.
+    internal static RNG SampleMediumRng(Sampler sampler)
     {
-        NanoVDBFastAccessor nvdbAcc = default;
-        return Tr(in p0, in p1, in lambda, ref nvdbAcc);
+        ulong sequence = Hash(sampler.Get1D());
+        ulong offset = Hash(sampler.Get1D());
+        return new RNG(sequence, offset);
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    internal SampledSpectrum Tr(in Interaction p0, in Interaction p1, in SampledWavelengths lambda,
-                                ref NanoVDBFastAccessor nvdbAcc)
+    public SampledSpectrum Tr(in Interaction p0, in Interaction p1, in SampledWavelengths lambda, Sampler sampler)
     {
-        RNG rng = new(HashPoint3f(p0.p()), HashPoint3f(p1.p()));
+        RNG rng = default;
+        bool rngInit = false;
 
         // (pbrt calls SurfaceInteraction::SpawnRayTo() for a surface
         // interaction, which is the same as Interaction's.)
@@ -144,6 +146,12 @@ public abstract partial class Integrator
             // Update transmittance for current ray segment
             if (ray.medium != null)
             {
+                // Reserve dimensions only once, when a segment needs tracking.
+                if (!rngInit)
+                {
+                    rng = SampleMediumRng(sampler);
+                    rngInit = true;
+                }
                 Point3f pExit = ray.At(hit ? si.tHit : (1 - ShadowEpsilon));
                 ray.d = pExit - ray.o;
 
@@ -1062,9 +1070,7 @@ public sealed class SimpleVolPathIntegrator : RayIntegrator
             if (ray.medium != null)
             {
                 // Initialize _RNG_ for sampling the majorant transmittance
-                ulong hash0 = Hash(sampler.Get1D());
-                ulong hash1 = Hash(sampler.Get1D());
-                RNG rng = new(hash0, hash1);
+                RNG rng = SampleMediumRng(sampler);
 
                 // Sample medium using delta tracking
                 Float tMax = hit ? s.tHit : Infinity;
@@ -1242,9 +1248,7 @@ public sealed class VolPathIntegrator : RayIntegrator
             {
                 Float tMax = hit ? s.tHit : Infinity;
                 // Initialize _RNG_ for sampling the majorant transmittance
-                ulong hash0 = Hash(sampler.Get1D());
-                ulong hash1 = Hash(sampler.Get1D());
-                RNG rng = new(hash0, hash1);
+                RNG rng = SampleMediumRng(sampler);
                 Float uDist = sampler.Get1D();
 
                 // Sample the participating medium (achromatic NanoVDB fast path or generic SampleT_maj)
@@ -1623,8 +1627,6 @@ public sealed class VolPathIntegrator : RayIntegrator
         }
 
         SampledSpectrum T_ray = new(1f), r_l = new(1f), r_u = new(1f);
-        Point3f initO = lightRay.o;
-        Vector3f initD = lightRay.d;
         bool rngInit = false;
         RNG rng = default;
 
@@ -1641,7 +1643,7 @@ public sealed class VolPathIntegrator : RayIntegrator
             {
                 if (!rngInit)
                 {
-                    rng = new RNG(HashPoint3f(initO), HashVector3f(initD));
+                    rng = SampleMediumRng(sampler);
                     rngInit = true;
                 }
                 Float tMax = hit ? s.tHit : (1 - ShadowEpsilon);

@@ -136,7 +136,6 @@ declare void @lml_parallel_for_2d(i32, i32, i32, i32, ptr, ptr)
 declare void @pbrt_exr_set_default_render_time_sec(float)
 
 declare void @pbrt_seed_medium_rng(ptr captures(none), float, float) nounwind memory(argmem: write)
-declare void @pbrt_seed_shadow_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: write)
 declare float @pbrt_rng_uniform_f32(ptr captures(none)) nounwind memory(argmem: readwrite)
 
 declare %struct.Vec3f @pbrt_ray_at(%struct.Vec3f, %struct.Vec3f, float) memory(none)
@@ -144,7 +143,7 @@ declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f) memory(none)
 declare float @llvm.fma.f32(float, float, float)
 
-; The majorant event position seeds the shadow RNG. Compute the length
+; The majorant event position determines the light ray. Compute the length
 ; once with the CPU reference reduction; do not multiply by its reciprocal.
 define internal float @majorant_len_sq(%struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
@@ -676,7 +675,11 @@ rt_med:
 rt_med_ok:
   br i1 %rng_ready, label %rt_rng_ok, label %rt_seed_rng
 rt_seed_rng:
-  call void @pbrt_seed_shadow_rng(ptr %rng, %struct.Vec3f %lro0, %struct.Vec3f %lrd0)
+  ; Consume two ordered dimensions only on the first unblocked medium
+  ; segment. Keep this stream across any subsequent interface crossings.
+  %u_sh0 = call float @pbrt_sampler_get_1d(ptr %samp)
+  %u_sh1 = call float @pbrt_sampler_get_1d(ptr %samp)
+  call void @pbrt_seed_medium_rng(ptr %rng, float %u_sh0, float %u_sh1)
   br label %rt_rng_ok
 rt_rng_ok:
   %lrd_unit = call %struct.Vec3f @majorant_unit(%struct.Vec3f %lrd, float %dlen)

@@ -651,6 +651,8 @@ static void test_wavefront_medium_position(void) {
 static void test_wavefront_seeds(void) {
     Point2i pixel = {5, 7};
     u64 path = wf_medium_path_seed(pixel, 3, 1, 11);
+    EXPECT_TRUE(wf_medium_path_seed((Point2i){-17, 9}, 117, 3, -7) ==
+                10615658774624131495ULL);
     EXPECT_TRUE(path == wf_medium_path_seed(pixel, 3, 1, 11));
     EXPECT_TRUE(path != wf_medium_path_seed((Point2i){6, 7}, 3, 1, 11));
     EXPECT_TRUE(path != wf_medium_path_seed(pixel, 4, 1, 11));

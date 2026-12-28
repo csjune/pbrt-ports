@@ -549,7 +549,7 @@ public static class Bdpt
             {
                 // Sample participating medium for _RandomWalk()_ ray
                 Float tMax = hit ? s.tHit : Infinity;
-                RNG rng = new(HashPoint3fFloat(ray.o, tMax), HashVector3f(ray.d));
+                RNG rng = Integrator.SampleMediumRng(sampler);
                 Float u = sampler.Get1D();
                 BdptMediumCallback cb = new(sampler, path, vertex, prev, maxDepth, ref bounces, ref beta, ref pdfFwd,
                                             ref ray, ref terminated, ref scattered, ref anyNonSpecularBounces);
@@ -639,7 +639,7 @@ public static class Bdpt
             g *= AbsDot(v0.ns(), d);
         if (v1.IsOnSurface())
             g *= AbsDot(v1.ns(), d);
-        return g * integrator.Tr(v0.GetInteraction(), v1.GetInteraction(), lambda);
+        return g * integrator.Tr(v0.GetInteraction(), v1.GetInteraction(), lambda, sampler);
     }
 
     private static readonly Vertex EmptyVertex = default;
@@ -835,7 +835,7 @@ public static class Bdpt
                     DCHECK(!L.HasNaNs());
                     if (L)
                     {
-                        L *= integrator.Tr(cs.pRef, cs.pLens, lambda);
+                        L *= integrator.Tr(cs.pRef, cs.pLens, lambda, sampler);
 
                         // See https://github.com/mmp/pbrt-v4/issues/347
                         Film film = camera.GetFilm();
@@ -884,7 +884,7 @@ public static class Bdpt
                             L *= AbsDot(lw.wi, pt.ns());
                         // Only check visibility if the path would carry radiance.
                         if (L)
-                            L *= integrator.Tr(pt.GetInteraction(), lw.pLight, lambda);
+                            L *= integrator.Tr(pt.GetInteraction(), lw.pLight, lambda, sampler);
                     }
                 }
             }

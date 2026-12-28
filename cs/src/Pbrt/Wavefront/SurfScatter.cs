@@ -241,7 +241,7 @@ public sealed partial class WavefrontPathIntegrator
                 shadowRayQueue.Push(new ShadowRayWorkItem
                 {
                     ray = ray, tMax = 1 - ShadowEpsilon, lambda = lambda, Ld = Ld, r_u = r_u, r_l = r_l,
-                    pixelIndex = w.pixelIndex
+                    pixelIndex = w.pixelIndex, depth = w.depth
                 });
             }
         });

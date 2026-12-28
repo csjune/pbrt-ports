@@ -141,9 +141,11 @@
 }
 %struct.WfRayItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.WfHitItem = type { i32, %struct.Vec3f, %struct.Vec3f, i32, i32, %struct.SurfaceInteraction }
+; Field 11 snapshots the direct-light depth before continuation paths
+; advance it. Null interfaces leave that depth unchanged.
 %struct.WfShadowItem = type {
   i32, %struct.Vec3f, %struct.Vec3f, float, i32,
-  %struct.Vec3f, <4 x float>, <4 x float>, float, float, i32
+  %struct.Vec3f, <4 x float>, <4 x float>, float, float, i32, i32
 }
 %struct.PbrtCamMinDiff = type { %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f }
 %struct.WfPoolCtx = type { ptr, i32, i32, i32, i32, i32, i32, i32, i32, ptr, float, %struct.PbrtCamMinDiff }
@@ -157,7 +159,7 @@ declare ptr @pbrt_os_mmap(i64)
 declare void @pbrt_os_munmap(ptr, i64)
 declare i64 @lml_time_monotonic_ns()
 declare void @pbrt_seed_medium_rng(ptr captures(none), float, float) nounwind memory(argmem: write)
-declare void @pbrt_seed_shadow_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: write)
+declare void @pbrt_seed_shadow_rng(ptr captures(none), %struct.Vec3f, %struct.Vec3f, i32, i32, i32, i32, i32) nounwind memory(argmem: write)
 declare float @pbrt_rng_uniform_f32(ptr captures(none)) nounwind memory(argmem: readwrite)
 declare i32 @lml_parallel_num_threads()
 declare void @lml_parallel_for(i64, i64, i64, ptr, ptr)
@@ -925,6 +927,8 @@ med_nee_emit:
   store float %pl_tot, ptr %f8, align 4
   store float %phv, ptr %f9, align 4
   store i32 %ls_dl, ptr %f10, align 4
+  %f11 = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 11
+  store i32 %depth, ptr %f11, align 4
   br label %med_phase
 
 med_phase:
@@ -1651,6 +1655,8 @@ nee_push:
   store float %pl_tot, ptr %sf8, align 4
   store float %spdf, ptr %sf9, align 4
   store i32 %ls_dl, ptr %sf10, align 4
+  %sf11 = getelementptr %struct.WfShadowItem, ptr %sh, i64 0, i32 11
+  store i32 %depth, ptr %sf11, align 4
   br label %do_bsdf
 
 do_bsdf:
@@ -1787,7 +1793,7 @@ ret:
 ; Stage 6: TraceShadowRays (Fast BVH or Volumetric Ratio Tracking)
 ; ============================================================================
 
-define internal void @wf_stage_trace_shadows(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %states, ptr noalias readonly captures(none) %sh_q, i32 %n_sh, i32 %has_iface, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med) nounwind {
+define internal void @wf_stage_trace_shadows(ptr noalias readonly captures(none) %sc, ptr noalias captures(none) %states, ptr noalias readonly captures(none) %sh_q, i32 %n_sh, i32 %has_iface, i32 %sample_idx, i32 %seed, ptr noalias captures(none) %tile_acc_d, ptr noalias captures(none) %tile_acc_t, ptr noalias captures(none) %tile_acc_med) nounwind {
 entry:
   %s_si = alloca %struct.SurfaceInteraction, align 16
   %iter = alloca %struct.MajorantIter, align 16
@@ -1928,7 +1934,13 @@ rt_med:
 rt_med_ok:
   br i1 %rng_ok, label %rt_med_go, label %rt_seed_rng
 rt_seed_rng:
-  call void @pbrt_seed_shadow_rng(ptr %rng, %struct.Vec3f %lro0, %struct.Vec3f %lrd0)
+  %xp = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 0
+  %yp = getelementptr inbounds %struct.WfPathState, ptr %st, i64 0, i32 1
+  %dp = getelementptr inbounds %struct.WfShadowItem, ptr %sh, i64 0, i32 11
+  %x = load i32, ptr %xp, align 4
+  %y = load i32, ptr %yp, align 4
+  %depth = load i32, ptr %dp, align 4
+  call void @pbrt_seed_shadow_rng(ptr %rng, %struct.Vec3f %lro0, %struct.Vec3f %lrd0, i32 %x, i32 %y, i32 %sample_idx, i32 %depth, i32 %seed)
   br label %rt_med_go
 rt_med_go:
   %lrd_u = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %lrd)
@@ -2520,7 +2532,7 @@ aft_hit:
   %do_sh = icmp sgt i32 %n_sh, 0
   br i1 %do_sh, label %run_sh, label %wf_swap
 run_sh:
-  call void @wf_stage_trace_shadows(ptr %sc, ptr %states, ptr %sh_q, i32 %n_sh, i32 %has_iface, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
+  call void @wf_stage_trace_shadows(ptr %sc, ptr %states, ptr %sh_q, i32 %n_sh, i32 %has_iface, i32 %s_idx, i32 %seed, ptr %tile_acc_d, ptr %tile_acc_t, ptr %tile_acc_med)
   br label %wf_swap
 
 wf_swap:

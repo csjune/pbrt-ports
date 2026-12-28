@@ -30,6 +30,7 @@ soa VisibleSurface;
 soa PixelSampleState {
     Float filterWeight;
     Point2i pPixel;
+    int sampleIndex, depth;
     SampledWavelengths lambda;
     SampledSpectrum L;
     SampledSpectrum cameraRayWeight;

@@ -98,13 +98,16 @@ public sealed partial class WavefrontPathIntegrator
     }
 
     // WavefrontPathIntegrator Participating Media Methods
-    // Include the film sample in the free-flight stream even when the ray
-    // geometry is fixed. Queue indices can change with tile scheduling.
-    private static RNG MediumRng(in Ray ray, Float tMax, Point2i pixel, int sampleIndex, int depth)
-    {
-        ulong path = Hash(pixel, sampleIndex, depth, Options.seed);
-        return new RNG(HashPoint3fFloat(ray.o, tMax), HashVector3f(ray.d) ^ path);
-    }
+    // Use the film sample and scattering depth for both tracking streams.
+    // Queue indices depend on scheduling and empty boundaries don't bounce.
+    private static ulong MediumRngOffset(in Ray ray, Point2i pixel, int sampleIndex, int depth) =>
+        HashVector3f(ray.d) ^ Hash(pixel, sampleIndex, depth, Options.seed);
+
+    private static RNG MediumRng(in Ray ray, Float tMax, Point2i pixel, int sampleIndex, int depth) =>
+        new(HashPoint3fFloat(ray.o, tMax), MediumRngOffset(ray, pixel, sampleIndex, depth));
+
+    internal static RNG ShadowRng(in ShadowRayWorkItem sr, Point2i pixel, int sampleIndex) =>
+        new(HashPoint3f(sr.ray.o), MediumRngOffset(sr.ray, pixel, sampleIndex, sr.depth));
 
     private void SampleMediumInteraction(int wavefrontDepth, int sampleIndex)
     {
@@ -300,7 +303,7 @@ public sealed partial class WavefrontPathIntegrator
                     shadowRayQueue.Push(new ShadowRayWorkItem
                     {
                         ray = ray, tMax = 1 - ShadowEpsilon, lambda = w.lambda, Ld = Ld, r_u = r_u, r_l = r_l,
-                        pixelIndex = w.pixelIndex
+                        pixelIndex = w.pixelIndex, depth = w.depth
                     });
                 }
             }

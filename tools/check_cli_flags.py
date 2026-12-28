@@ -225,6 +225,65 @@ Shape "disk" "float height" 4 "float radius" 6
         assert abs(total / clear - math.exp(-1)) < .04, (total, clear)
 
 
+def check_shadow_medium(run, root):
+    """Reusing a geometry-only stream gives exactly zero or one transmission."""
+    src = root / 'shadow.pbrt'
+    dst = root / 'shadow.pfm'
+
+    def brightness(text, wavefront, seed=11, threads=1):
+        src.write_text(text, encoding='ascii')
+        dst.unlink(missing_ok=True)
+        flags = ['--wavefront'] if wavefront else []
+        run(['--quiet', '--disable-pixel-jitter', '--disable-wavelength-jitter',
+             '--nthreads', str(threads), '--seed', str(seed), *flags,
+             '--outfile', str(dst), str(src)])
+        w, h, values = read_pfm(dst)
+        assert (w, h) == (1, 1) and all(map(math.isfinite, values)), (w, h, values)
+        return sum(values)
+
+    # The camera ray stays in vacuum. The shadow segment from (0, 0, 4)
+    # to (3, 0, 0) has length five and, with fog, optical depth one.
+    point = '''Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+PixelFilter "box"
+Sampler "independent" "integer pixelsamples" 4096
+Integrator "volpath" "integer maxdepth" 2
+MakeNamedMedium "fog" "string type" "homogeneous"
+    "spectrum sigma_s" [360 0 830 0] "spectrum sigma_a" [360 0.2 830 0.2]
+Camera "perspective" "float fov" 20
+WorldBegin
+LightSource "point" "point3 from" [3 0 0] "rgb I" [75 75 75]
+Material "diffuse" "rgb reflectance" [0.8 0.8 0.8]
+{boundary}
+Translate 1 0 0
+ReverseOrientation
+Shape "disk" "float height" 4 "float radius" 6
+'''
+    fog = point.format(boundary='MediumInterface "" "fog"')
+    for wave in (False, True):
+        clear = brightness(point.format(boundary=''), wave)
+        assert clear > 0
+        first = brightness(fog, wave)
+        second = brightness(fog, wave, seed=12)
+        assert first == brightness(fog, wave, threads=2)
+        assert first != second, ('shadow stream ignored the seed', wave)
+        for total in (first, second):
+            assert abs(total / clear - math.exp(-1)) < .04, (wave, total, clear)
+
+    # A point light can illuminate a scattering medium without any surfaces.
+    # The wavefront shadow queue still needs to integrate the full segment.
+    empty = '''Film "rgb" "bool savefp16" false "integer xresolution" 1 "integer yresolution" 1
+Sampler "independent" "integer pixelsamples" 256
+Integrator "volpath" "integer maxdepth" 1
+MakeNamedMedium "fog" "string type" "homogeneous"
+    "spectrum sigma_s" [360 0.2 830 0.2] "spectrum sigma_a" [360 0.1 830 0.1]
+MediumInterface "fog" "fog"
+Camera "perspective"
+WorldBegin
+LightSource "point" "point3 from" [3 0 0] "rgb I" [75 75 75]
+'''
+    assert brightness(empty, True) > 0, 'no single scattering without geometry'
+
+
 def run_cli_checks(exe, port, *, fp64=False):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -236,6 +295,7 @@ def run_cli_checks(exe, port, *, fp64=False):
             return subprocess.run([str(exe)] + args, capture_output=True, text=True, timeout=30, check=check)
 
         check_camera_medium(run, root)
+        check_shadow_medium(run, root)
 
         # --quick shrinks 64x64 -> 16x16 and succeeds
         out.unlink(missing_ok=True)

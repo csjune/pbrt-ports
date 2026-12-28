@@ -572,9 +572,10 @@ pub const Scene = struct {
         n1: Vec3,
         time: Float,
         swl: *const SampledWavelengths,
-        rng: *PbrtRNG,
+        source: anytype,
         alpha_u: Float,
     ) SampledSpectrum {
+        var tracking_rng: ?PbrtRNG = null;
         var cur_o = vm.offsetRayOrigin(p0, err0, n0, p1.sub(p0));
         const target = vm.offsetRayOrigin(p1, err1, n1, cur_o.sub(p1));
         var cur_med = med0;
@@ -606,7 +607,15 @@ pub const Scene = struct {
 
             if (cur_med >= 0) {
                 const seg_t = if (maybe_hit) |h| h.t_hit else dist;
-                self.accumulateMediumTr(cur_med, ray, seg_t, rng, swl, &tr);
+                // Preserve caller-provided streams. BDPT and MLT use one
+                // sampler seed for the entire connection, only if needed.
+                if (seg_t > 0.0 and m.cfIsfinite(seg_t) and self.media.getConst(cur_med) != null) {
+                    const rng = if (@TypeOf(source) == *PbrtRNG) source else blk: {
+                        if (tracking_rng == null) tracking_rng = PbrtRNG.fromSampler(source);
+                        break :blk &tracking_rng.?;
+                    };
+                    self.accumulateMediumTr(cur_med, ray, seg_t, rng, swl, &tr);
+                }
                 if (spec.specIsZero(tr)) return spec.specZero();
             }
 
@@ -6071,7 +6080,7 @@ const test_scene_full =
     \\# Pure interface plane at z = -2 transitioning vacuum -> fog
     \\AttributeBegin
     \\    NamedMaterial "med_bound"
-    \\    MediumInterface "fog" ""
+    \\    MediumInterface "" "fog"
     \\    Shape "trianglemesh"
     \\        "integer indices" [ 0 1 2  0 2 3 ]
     \\        "point3 P" [ -2 -2 -2   2 -2 -2   2 2 -2   -2 2 -2 ]
@@ -6191,6 +6200,7 @@ test "Scene full inline load, queries, interface pass-through, BSDF/BSSRDF, Vert
     const tr_res = scene.intersectTr(r_center, 100.0, shapes.alpha_u_hash, &rng, &swl);
     const h_sph = tr_res.hit orelse return error.TestUnexpectedResult;
     try t.expect(!h_sph.is_interface);
+    try t.expect(tr_res.ray_medium_id >= 0);
     try t.expectApproxEqAbs(@as(Float, 4.2), h_sph.t_hit, 1e-2);
     try t.expect(tr_res.tr[0] >= 0.0 and tr_res.tr[0] <= 1.0 + 1e-3);
 
@@ -6235,10 +6245,36 @@ test "Scene full inline load, queries, interface pass-through, BSDF/BSSRDF, Vert
     try t.expect(b0.isDiffuse() != b1.isDiffuse());
 
     // 7. trVisibility across interface & occluded by sphere
-    const vis_clear = scene.trVisibility(Vec3.init(0.0, 0.0, -5.0), Vec3.init(0.0, 0.0, -1.5), 0.0, -1, shapes.alpha_u_hash, &rng, &swl);
-    try t.expect(spec.specAnyNonzero(vis_clear)); // passes z=-2 interface without occlusion!
+    // Half a unit of fog at sigma_t = 0.2. One valid sample can be zero.
+    var visible_sum: f64 = 0;
+    for (0..2048) |_| {
+        const vis_clear = scene.trVisibility(Vec3.init(0.0, 0.0, -5.0), Vec3.init(0.0, 0.0, -1.5), 0.0, -1, shapes.alpha_u_hash, &rng, &swl);
+        visible_sum += vis_clear[0];
+    }
+    try t.expectApproxEqAbs(@exp(@as(f64, -0.1)), visible_sum / 2048, 0.035);
     const vis_blocked = scene.trVisibility(Vec3.init(0.0, 0.0, -5.0), Vec3.init(0.0, 0.0, 5.0), 0.0, -1, shapes.alpha_u_hash, &rng, &swl);
     try t.expect(spec.specIsZero(vis_blocked)); // blocked by opaque sphere at origin
+
+    // The generic sampler consumes no dimensions in vacuum or on an
+    // immediately blocked segment. A boundary into fog consumes exactly two.
+    const TrackingSampler = struct {
+        calls: usize = 0,
+
+        pub fn get1D(self: *@This()) Float {
+            self.calls += 1;
+            return if (self.calls == 1) 0.25 else 0.75;
+        }
+    };
+    var tracking: TrackingSampler = .{};
+    const z = Vec3.zero();
+    const eye = Vec3.init(0, 0, -5);
+    const clear = scene.trVisibilityOffset(eye, z, z, -1, Vec3.init(0, 0, -3), z, z, 0, &swl, &tracking, shapes.alpha_u_hash);
+    try t.expectEqual(@as(Float, 1), clear[0]);
+    const blocked = scene.trVisibilityOffset(Vec3.init(0, 0, -1.5), z, z, 0, z, z, z, 0, &swl, &tracking, shapes.alpha_u_hash);
+    try t.expect(spec.specIsZero(blocked));
+    try t.expectEqual(@as(usize, 0), tracking.calls);
+    _ = scene.trVisibilityOffset(eye, z, z, -1, Vec3.init(0, 0, -1.5), z, z, 0, &swl, &tracking, shapes.alpha_u_hash);
+    try t.expectEqual(@as(usize, 2), tracking.calls);
 
     // 8. Hit ObjectInstance at (0, 0, 1.8) from behind the origin sphere
     const r_inst = Ray.init(Vec3.init(0.0, 0.0, 1.0), Vec3.init(0.0, 0.0, 1.0), 0.0, -1);

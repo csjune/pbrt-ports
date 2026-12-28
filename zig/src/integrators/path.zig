@@ -52,14 +52,6 @@ const LightSampleContext = lights.LightSampleContext;
 
 const tile_size: i32 = 16;
 
-inline fn hashFloat(v: Float) u64 {
-    return vm.murmurHash64A(std.mem.asBytes(&v), 0);
-}
-
-inline fn hashVec3(v: Vec3) u64 {
-    return vm.murmurHash64A(std.mem.asBytes(&v), 0);
-}
-
 inline fn specAllFinite(s: SampledSpectrum) bool {
     return math.cfIsfinite(s[0]) and math.cfIsfinite(s[1]) and
         math.cfIsfinite(s[2]) and math.cfIsfinite(s[3]);
@@ -714,7 +706,7 @@ fn volpathSampleLd(
         }
     } else {
         // Full volumetric + transparent-interface ratio-tracking shadow ray
-        var rng = PbrtRNG.init(hashVec3(light_ray.o), hashVec3(light_ray.d));
+        var tracking_rng: ?PbrtRNG = null;
 
         while (light_ray.d.x != 0.0 or light_ray.d.y != 0.0 or light_ray.d.z != 0.0) {
             ray_count.* += 1;
@@ -728,6 +720,8 @@ fn volpathSampleLd(
 
             if (light_ray.medium_id >= 0) {
                 if (scene.media.getConst(light_ray.medium_id)) |med| {
+                    if (tracking_rng == null) tracking_rng = PbrtRNG.fromSampler(sampler);
+                    const rng = &tracking_rng.?;
                     const seg_t: Float = if (maybe_hit) |h| h.t_hit else (1.0 - common.shadow_eps);
                     var handled_achrom = false;
                     if (med.* == .nanovdb and med.nanovdb.tracking.density != null) {
@@ -736,7 +730,7 @@ fn volpathSampleLd(
                         handled_achrom = med.ratioTrackAchromaticAcc(
                             light_ray,
                             seg_t,
-                            &rng,
+                            rng,
                             acc_d,
                             &T_ray,
                             &r_l,
@@ -753,7 +747,7 @@ fn volpathSampleLd(
                                 light_ray,
                                 seg_t,
                                 u_maj,
-                                &rng,
+                                rng,
                                 swl,
                                 acc_d,
                                 &T_ray,
@@ -765,14 +759,14 @@ fn volpathSampleLd(
                                 .T_ray = T_ray,
                                 .r_l = r_l,
                                 .r_u = r_u,
-                                .rng = &rng,
+                                .rng = rng,
                             };
                             T_maj = media.sampleTMaj(
                                 med,
                                 light_ray,
                                 seg_t,
                                 u_maj,
-                                &rng,
+                                rng,
                                 swl,
                                 &sctx,
                                 volpathShadowTMajCb,
@@ -1000,9 +994,7 @@ fn volpathLi(
         if (rd.ray.medium_id >= 0) {
             if (scene.media.getConst(rd.ray.medium_id)) |med| {
                 const t_max: Float = if (maybe_hit) |h| h.t_hit else types.inf;
-                const h0 = hashFloat(sampler.get1D());
-                const h1 = hashFloat(sampler.get1D());
-                var rng = PbrtRNG.init(h0, h1);
+                var rng = PbrtRNG.fromSampler(sampler);
                 const u_maj = sampler.get1D();
 
                 var handled_achrom = false;
@@ -1915,9 +1907,7 @@ fn simpleVolpathLi(
         var terminated = false;
         if (rd.ray.medium_id >= 0) {
             if (scene.media.getConst(rd.ray.medium_id)) |med| {
-                const h0 = hashFloat(sampler.get1D());
-                const h1 = hashFloat(sampler.get1D());
-                var rng = PbrtRNG.init(h0, h1);
+                var rng = PbrtRNG.fromSampler(sampler);
                 const t_max: Float = if (maybe_hit) |h| h.t_hit else types.inf;
                 const u = sampler.get1D();
                 const u_mode = sampler.get1D();

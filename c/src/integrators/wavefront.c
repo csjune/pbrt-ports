@@ -273,6 +273,7 @@ typedef struct WfSubsurfaceScatterQueue {
 
 typedef struct WfShadowRayQueue {
     i32                 count;
+    i32                *depth;
     Ray                *ray;
     Float                *t_max;
     u32                *pixel_idx;
@@ -500,6 +501,7 @@ static void wf_bind_state_arrays(PbrtTileWavefrontState *st, const WfRenderCtx *
         WfShadowRayQueue *sq = &st->shadow_q;
         WF_CARVE(base_opt, off, sq->ray,       cap, Ray);
         WF_CARVE(base_opt, off, sq->t_max,     cap, Float);
+        WF_CARVE(base_opt, off, sq->depth,     cap, i32);
         WF_CARVE(base_opt, off, sq->pixel_idx, cap, u32);
         WF_CARVE(base_opt, off, sq->Ld,        cap, SampledSpectrum);
         WF_CARVE(base_opt, off, sq->r_u,       cap, SampledSpectrum);
@@ -736,13 +738,14 @@ PBRT_INLINE void wf_mat_q_push(WfMaterialEvalQueue *q, i32 cap, PbrtMaterialKind
     }
 }
 
-PBRT_INLINE void wf_shadow_q_push(WfShadowRayQueue *q, i32 cap, Ray ray, Float t_max, u32 pixel_idx,
+PBRT_INLINE void wf_shadow_q_push(WfShadowRayQueue *q, i32 cap, Ray ray, Float t_max, u32 pixel_idx, i32 depth,
                                   SampledSpectrum Ld, SampledSpectrum r_u, SampledSpectrum r_l,
                                   SampledWavelengths swl) {
     if (PBRT_UNLIKELY(q->count >= cap)) return;
     i32 i = q->count++;
     q->ray[i]       = ray;
     q->t_max[i]     = t_max;
+    q->depth[i]     = depth;
     q->pixel_idx[i] = pixel_idx;
     q->Ld[i]        = Ld;
     q->r_u[i]       = r_u;
@@ -1388,7 +1391,7 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
                                    : ls.p_light;
                         Ray sh_ray = ray_make(p, v3_sub(pt, p), time, med_id);
                         wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray,
-                                         PBRT_F(1.0) - WF_SHADOW_EPS, pidx, Ld, sh_r_u, sh_r_l, swl);
+                                         PBRT_F(1.0) - WF_SHADOW_EPS, pidx, depth, Ld, sh_r_u, sh_r_l, swl);
                     }
                 }
             }
@@ -1772,7 +1775,7 @@ static void wf_eval_material_bucket(const WfRenderCtx *ctx, PbrtTileWavefrontSta
             Ray sh_ray = pbrt_spawn_ray_to(si->p, si->p_err, si->n, si->time,
                                            ls.p_light, ls.p_light_err, ls.n_light, sh_med);
             wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - WF_SHADOW_EPS,
-                             pidx, Ld, sh_r_u, sh_r_l, swl);
+                             pidx, depth, Ld, sh_r_u, sh_r_l, swl);
         }
     }
 }
@@ -1911,7 +1914,9 @@ static void wf_stage_trace_shadows(const WfRenderCtx *ctx, PbrtTileWavefrontStat
         Vec3f p_target = ray_at(ray, PBRT_F(1.0));
         Vec3f orig_dir = ray.d;
 
-        PbrtRNG rng = pbrt_rng_make(wf_hash_vec_seed(ray.o), wf_hash_vec_seed(ray.d));
+        u64 path = wf_medium_path_seed(st->pixels.p_pixel[pidx], st->pixels.sample_idx[pidx],
+                                       sq->depth[i], ctx->render_seed);
+        PbrtRNG rng = pbrt_rng_make(wf_hash_vec_seed(ray.o), wf_hash_vec_seed(ray.d) ^ path);
 
         SampledSpectrum T_ray  = spec_splat(PBRT_F(1.0));
         SampledSpectrum tr_r_u = spec_splat(PBRT_F(1.0));
@@ -2079,7 +2084,7 @@ static void wf_stage_subsurface(const WfRenderCtx *ctx, PbrtTileWavefrontState *
                         Ray sh_ray = pbrt_spawn_ray_to(bsp.hit.p, bsp.hit.p_err, bsp.hit.n, time,
                                                        ls.p_light, ls.p_light_err, ls.n_light, sh_med);
                         wf_shadow_q_push(&st->shadow_q, st->cap, sh_ray, PBRT_F(1.0) - WF_SHADOW_EPS,
-                                         pidx, Ld, sh_r_u, sh_r_l, swl);
+                                         pidx, depth, Ld, sh_r_u, sh_r_l, swl);
                     }
                 }
             }

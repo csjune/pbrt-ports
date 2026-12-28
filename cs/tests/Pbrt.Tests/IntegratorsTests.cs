@@ -677,6 +677,161 @@ public class IntegratorsTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void FixedShadowRaySamplesTransmittance(bool wavefront, bool forceNonTiled)
+    {
+        // Only the five-unit connection to the point light crosses the absorber.
+        // Seeding by the ray alone makes all samples either black or unattenuated.
+        static string Scene(int spp, string medium) => $$"""
+            Film "rgb" "integer xresolution" 1 "integer yresolution" 1 "string filename" "$OUT$"
+            PixelFilter "box"
+            Sampler "independent" "integer pixelsamples" {{spp}}
+            Integrator "volpath" "integer maxdepth" 1
+            MakeNamedMedium "fog" "string type" "homogeneous"
+                "spectrum sigma_s" [360 0 830 0] "spectrum sigma_a" [360 0.2 830 0.2]
+            Camera "perspective" "float fov" 20
+            WorldBegin
+            LightSource "point" "point3 from" [3 0 0] "rgb I" [75 75 75]
+            Material "diffuse" "rgb reflectance" [0.8 0.8 0.8]
+            MediumInterface "" "{{medium}}"
+            Translate 1 0 0
+            ReverseOrientation
+            Shape "disk" "float height" 4 "float radius" 6
+            """;
+        PBRTOptions saved = Options;
+        try
+        {
+            Options = new PBRTOptions { disablePixelJitter = true, disableWavelengthJitter = true, seed = 11 };
+            Float reference = ImageAverage(RenderScene(Scene(1, ""), wavefront, forceNonTiled));
+            Float attenuated = ImageAverage(RenderScene(Scene(2048, "fog"), wavefront, forceNonTiled));
+            Assert.True(reference > 0);
+            Assert.InRange(attenuated / reference, Math.Exp(-1) - .05, Math.Exp(-1) + .05);
+        }
+        finally
+        {
+            Options = saved;
+        }
+    }
+
+    [Fact]
+    public void WavefrontShadowUsesFilmSampleAndScatteringDepth()
+    {
+        ConstantSpectrum zero = new(0);
+        HomogeneousMedium fog = new(new ConstantSpectrum(1), zero, 1, zero, 0, 0);
+        ShadowRayWorkItem sr = new()
+        {
+            ray = new Ray(new Point3f(2, 3, 4), new Vector3f(1, 0, 0), medium: fog),
+            tMax = 1, Ld = new SampledSpectrum(1), r_l = new SampledSpectrum(1),
+            lambda = SampledWavelengths.SampleVisible(.5f), depth = 4, pixelIndex = 1
+        };
+        PixelSampleState pixels = new(2);
+        pixels.pPixel[1] = new Point2i(57, 31);
+        int savedSeed = Options.seed;
+        try
+        {
+            Options.seed = 37;
+            for (int i = 0; i < 64; ++i)
+            {
+                pixels.sampleIndex = i;
+                pixels.L[1] = default;
+                TraceTransmittance(sr, pixels, static (_, _) => default,
+                                   static _ => throw new InvalidOperationException());
+                // Five packed i32s, independent of the pixel's position in the queue.
+                RNG rng = new(Hash(sr.ray.o), Hash(sr.ray.d) ^ Hash(57, 31, i, 4, 37));
+                Float expected = SampleExponential(rng.Uniform<Float>(), 1) < 1 ? 0 : 1;
+                Assert.Equal(expected, pixels.L[1][0]);
+            }
+        }
+        finally
+        {
+            Options.seed = savedSeed;
+        }
+    }
+
+    private static Camera MediumTestCamera()
+    {
+        BasicScene scene = new();
+        ParseString(new BasicSceneBuilder(scene), """
+            Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+            Camera "perspective"
+            WorldBegin
+            """);
+        return scene.GetCamera();
+    }
+
+    [Fact]
+    public void BdptConnectionSeedsOnlyOnceAndOnlyInMedia()
+    {
+        Camera camera = MediumTestCamera();
+        IndependentSampler sampler = new(64, 17);
+        BDPTIntegrator bdpt = new(camera, sampler, null, [], 2, false, false);
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.5f);
+        ConstantSpectrum zero = new(0);
+        HomogeneousMedium clear = new(zero, zero, 1, zero, 0, 0);
+        HomogeneousMedium fog = new(new ConstantSpectrum(1), zero, 1, zero, 0, 0);
+        Interaction from = new(new Point3f(), 0, (Medium?)null);
+        Interaction to = new(new Point3f(2, 0, 0), 0, (Medium?)null);
+        Sphere sphere = new(new Transform(), new Transform(), false, 1, -1, 1, 360);
+        SampledSpectrum one = new(1);
+
+        // Neither the vacuum nor an immediately blocked ray consumes an MLT dimension.
+        DebugMLTSampler replay = DebugMLTSampler.Create([], 3);
+        replay.StartStream(2);
+        Assert.Equal(1, bdpt.Tr(from, to, lambda, replay)[0]);
+        from.medium = clear;
+        DiffuseMaterial opaque = new(new SpectrumConstantTexture(zero), null, null);
+        bdpt.aggregate = new GeometricPrimitive(sphere, opaque, null, default, null);
+        Assert.Equal(0, bdpt.Tr(from, to, lambda, replay)[0]);
+        Assert.Equal(2, replay.GetNextIndex());
+
+        // The clear inner segment consumes the first tracking variate. The outer
+        // absorber continues the same stream, without a second pair of seeds.
+        bdpt.aggregate = new GeometricPrimitive(sphere, null, null, new MediumInterface(clear, fog), null);
+        Vertex a = Vertex.CreateCamera(camera, from, one), b = Vertex.CreateCamera(camera, to, one);
+        for (int i = 0; i < 64; ++i)
+        {
+            sampler.StartPixelSample(new Point2i(3, 5), i);
+            Sampler reference = sampler.Clone();
+            RNG rng = new(Hash(reference.Get1D()), Hash(reference.Get1D()));
+            _ = rng.Uniform<Float>();
+            Float expected = SampleExponential(rng.Uniform<Float>(), 1) < 1 - ShadowEpsilon ? 0 : .25f;
+            Assert.Equal(expected, Bdpt.G(bdpt, sampler, a, b, lambda)[0]);
+            Assert.Equal(reference.Get1D(), sampler.Get1D());
+        }
+    }
+
+    // A loose majorant lets the replay force a null collision before scattering.
+    private sealed class LooseMajorantMedium : Medium
+    {
+        public override bool IsEmissive() => false;
+        public override MediumProperties SamplePoint(Point3f p, in SampledWavelengths lambda) =>
+            new(default, new SampledSpectrum(.5f), new HGPhaseFunction(0), default);
+        public override RayMajorantIterator SampleRay(Ray ray, Float tMax, in SampledWavelengths lambda) =>
+            new HomogeneousMajorantIterator(0, tMax, new SampledSpectrum(1));
+    }
+
+    [Fact]
+    public void BdptRandomWalkReplaysFreeFlightAfterNullCollision()
+    {
+        Camera camera = MediumTestCamera();
+        // Two RNG seeds, the initial distance, then null and scatter events.
+        DebugMLTSampler sampler = DebugMLTSampler.Create(["0.125", "0.25", "0.5", "0.75", "0.25"], 1);
+        BDPTIntegrator bdpt = new(camera, sampler, null, [], 2, false, false);
+        SampledWavelengths lambda = SampledWavelengths.SampleVisible(.5f);
+        RayDifferential ray = new(new Point3f(), new Vector3f(0, 0, 1), medium: new LooseMajorantMedium());
+        SampledSpectrum one = new(1);
+        Vertex[] path = [Vertex.CreateCamera(camera, ray, one), default];
+        int count = Bdpt.RandomWalk(bdpt, ref lambda, ray, sampler, camera, one, 1, 1,
+                                    TransportMode.Radiance, path, 1, false);
+        RNG rng = new(Hash((Float).125f), Hash((Float).25f));
+        Assert.Equal(1, count);
+        Assert.Equal(5, sampler.GetNextIndex());
+        Assert.Equal(SampleExponential(.5f, 1) + SampleExponential(rng.Uniform<Float>(), 1), path[1].p().z);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void WavefrontNullBoundaryPreservesBounces(bool forceNonTiled)

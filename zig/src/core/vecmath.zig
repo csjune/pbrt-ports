@@ -464,6 +464,13 @@ pub const PbrtRNG = struct {
         return r;
     }
 
+    // Draw in a defined order so BDPT and MLT replay the same dimensions.
+    pub inline fn fromSampler(sampler: anytype) PbrtRNG {
+        const sequence: Float = sampler.get1D();
+        const offset: Float = sampler.get1D();
+        return init(murmurHash64A(std.mem.asBytes(&sequence), 0), murmurHash64A(std.mem.asBytes(&offset), 0));
+    }
+
     pub inline fn default() PbrtRNG {
         return .{};
     }

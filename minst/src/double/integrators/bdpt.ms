@@ -1272,21 +1272,9 @@ fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F64x4) -> bool {
             // cannot be connected, so it must not consume a light sample.
             let kind = mem.load_i32(mats + mid as usize * layout.PBRT_MATERIAL_SIZE)
             if kind == 0 || kind == 3 {
-                let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
                 let wo = codec.read_vec3f(v + layout.BDPT_VERTEX_WO)
                 let dpdu = codec.read_vec3f(v + layout.BDPT_VERTEX_DPDU)
-                if bxdf.bsdf_prepare(mats, mid, tex, pos, face, ns, dpdu, uv, footprint, wo, lams, regularize, prep) == 0 {
-                    return false
-                }
-                let reflected = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
-                if spectrum.spec_is_black(reflected) == 0 {
-                    return true
-                }
-                if kind == 0 {
-                    return false
-                }
-                let transmitted = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
-                return spectrum.spec_is_black(transmitted) == 0
+                return bxdf.bsdf_refl_trans(mats, mid, tex, pos, face, ns, dpdu, uv, footprint, wo, lams) != 0
             }
             let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mid, regularize, tex, pos, face, ns, uv, footprint)
             return is_d == 0

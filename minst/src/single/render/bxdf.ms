@@ -3811,31 +3811,27 @@ pub fn bsdf_prepared_sample(prep: usize, ns: rec.Vec3f, dpdu: rec.Vec3f, uc: f32
     }
 }
 
-// Reflection (1) and transmission (2) support for SimplePath's uniform
-// proposal. DiffuseTransmission flags depend on the actual filtered spectra,
-// not the material tag or the RGB weights used to sample a lobe.
+// Diffuse reflection (1) and transmission (2) depend on the filtered
+// spectra. Black channels carry no scattering flags in v4.
 pub fn bsdf_refl_trans(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, uvd: rec.TextureDiffs, wo: rec.Vec3f, lams: rec.F32x4) -> i32 {
     let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 16)
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
     let kind: i32 = surface_kind(mem.load_i32(mp))
     var eta: f32 = 0.0
+    if kind == 0 || kind == 3 {
+        if bsdf_prepare(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, uvd, wo, lams, 0, prep) == 0 {
+            return 0
+        }
+        let r = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+        let reflection = (spectrum.spec_is_black(r) == 0) as i32
+        if kind == 0 { return reflection }
+        let t = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+        return reflection | (if spectrum.spec_is_black(t) == 0 { 2 } else { 0 })
+    }
     match kind {
         2 => {
             eta = mat_eval_eta(mp, lams.x)
             return if eta == 1.0 as f32 { 2 } else { 3 }
-        }
-        3 => {
-            let ready: i32 = bsdf_prepare(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, uvd, wo, lams, 0, prep)
-            if ready == 0 {
-                return 0
-            }
-            let r: rec.F32x4 = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
-            let t: rec.F32x4 = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
-            let black_r: i32 = spectrum.spec_is_black(r)
-            let black_t: i32 = spectrum.spec_is_black(t)
-            let has_r: bool = black_r == 0
-            let has_t: bool = black_t == 0
-            return has_r as i32 | (if has_t { 2 } else { 0 })
         }
         8 => {
             return 3

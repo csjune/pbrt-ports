@@ -562,6 +562,43 @@ fn check_sppm_conductor() -> bool {
     return reference_case(text, 0.6808806670208772, false)
 }
 
+// These 8 x 6 v4 references use a varying checkerboard. Each pair
+// exercises direct filtering and per-hit diffuse replacement.
+fn check_randomwalk_checker() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return reference_case(text, 0.674817429545025, false)
+}
+
+fn check_randomwalk_force_checker() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nOption \"forcediffuse\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return reference_case(text, 0.7134710389913784, true)
+}
+
+fn check_lightpath_checker() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return reference_case(text, 0.08503934230253346, false)
+}
+
+fn check_lightpath_force_checker() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nOption \"forcediffuse\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return reference_case(text, 0.0845114751695222, true)
+}
+
+fn check_sppm_checker() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return reference_case(text, 0.5846608554323515, false)
+}
+
+fn check_sppm_force_checker() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nOption \"forcediffuse\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return reference_case(text, 0.593212608144515, true)
+}
+
+fn check_sppm_black_checker() -> bool {
+    let text = mem.literal("Option \"seed\" 2\nOption \"disabletexturefiltering\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"float radius\" .4 \"integer photonsperiteration\" 256\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"c\" \"spectrum\" \"checkerboard\" \"float uscale\" 4 \"float vscale\" 4\nMaterial \"diffuse\" \"texture reflectance\" \"c\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return reference_case(text, 0.5941027695209615, false)
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
@@ -580,6 +617,13 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/lightpath_subsurface"), check_lightpath_subsurface() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_subsurface"), check_bdpt_subsurface() as i32)
     ffi.lml_test_record(mem.literal("integrators/sppm_conductor"), check_sppm_conductor() as i32)
+    ffi.lml_test_record(mem.literal("integrators/randomwalk_checker"), check_randomwalk_checker() as i32)
+    ffi.lml_test_record(mem.literal("integrators/randomwalk_force_checker"), check_randomwalk_force_checker() as i32)
+    ffi.lml_test_record(mem.literal("integrators/lightpath_checker"), check_lightpath_checker() as i32)
+    ffi.lml_test_record(mem.literal("integrators/lightpath_force_checker"), check_lightpath_force_checker() as i32)
+    ffi.lml_test_record(mem.literal("integrators/sppm_checker"), check_sppm_checker() as i32)
+    ffi.lml_test_record(mem.literal("integrators/sppm_force_checker"), check_sppm_force_checker() as i32)
+    ffi.lml_test_record(mem.literal("integrators/sppm_black_checker"), check_sppm_black_checker() as i32)
     ffi.lml_test_record(mem.literal("integrators/texture_footprint"), texture_footprint() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffusetransmission"), check_bdpt_diffusetransmission() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffuse"), check_bdpt_diffuse() as i32)

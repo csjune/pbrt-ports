@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use integrators.diffuse
+use integrators.footprint
 use formats.image
 use integrators.bdpt
 use numeric.lanes as vec
@@ -676,13 +677,7 @@ pub fn render_simplepath_film(sc: usize) -> f32 {
     let y0: i32 = mem.load_i32(film + layout.PBRT_FILM_Y0)
     let x1: i32 = mem.load_i32(film + layout.PBRT_FILM_X1)
     let y1: i32 = mem.load_i32(film + layout.PBRT_FILM_Y1)
-    mem.store_usize(ctx + layout.SIMPLE_RENDER_CTX_SCENE, sc)
-    let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
-    let ds: f32 = film_camera.camera_diff_scale(spp)
-    let fixed: bool = scene.scene_jitter_disabled(sc, 1)
-    let scale: f32 = if fixed { 1.0 as f32 } else { ds }
-    mem.store_f32(ctx + layout.SIMPLE_RENDER_CTX_SCALE, scale)
-    film_camera.camera_find_min_diffs(sc + layout.PBRT_SCENE_CAMERA, ctx + layout.SIMPLE_RENDER_CTX_CAMERA_DIFFERENTIALS)
+    footprint.init(sc, ctx)
     let t0: i64 = ffi.lml_time_monotonic_ns()
     ffi.lml_parallel_for_2d(x0, y0, x1, y1, mem.function(simplepath_tile_worker), ctx)
     let t1: i64 = ffi.lml_time_monotonic_ns()
@@ -697,7 +692,7 @@ pub fn render_simplepath(sc: usize, out_override: usize) -> i32 {
     return ok_value
 }
 
-fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize) -> rec.F32x4 {
+fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize, ctx: usize, ray_diff: usize) -> rec.F32x4 {
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let lams: rec.F32x4 = swl.lambda
     let ro0: rec.Vec3f = ray0.origin
@@ -747,6 +742,7 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
         } else {
             L_after_emit = L
         }
+        let uvd = footprint.at_hit(ctx, si, ray0.time, if depth == 0 { ray_diff } else { 0 })
         let mok0: bool = mats != 0
         let mok1: bool = mat_id0 >= 0
         let mok2: bool = mat_id0 < n_mats
@@ -758,7 +754,7 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
             var mp: usize = 0
             var mk: i32 = 0
             if mk0 == 9 {
-                let mat_id_rm: i32 = bxdf.resolve_mix_material(mats, n_mats, mat_id0, textures, si)
+                let mat_id_rm: i32 = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id0, textures, si, uvd)
                 let rm_ok0: bool = mat_id_rm >= 0
                 if rm_ok0 && (mat_id_rm < n_mats) {
                     let mp_rm: usize = mats + mat_id_rm as i64 as usize * layout.PBRT_MATERIAL_SIZE
@@ -783,19 +779,19 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
                     let f17: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let has_bm_e: bool = (f17 & - 16) != 0
                     if has_bm_e {
-                        materials.apply_bump_map(mats, n_mats, textures, si)
+                        materials.apply_bump_map_diff(mats, n_mats, textures, si, uvd)
                     }
                     let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                     if diffuse.enabled(sc) {
                         let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
-                        diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, samp)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
                         mats = forced
                         mat_id = 0
                     }
                     let u: rec.Vec2f = film_camera.sampler_get_2d(samp)
                     let wp: rec.Vec3f = sampling.sample_uniform_sphere(u)
-                    let f: rec.F32x4 = bxdf.bsdf_f_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, wp, lams, 0)
+                    let f: rec.F32x4 = bxdf.bsdf_f_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, wp, lams, 0)
                     let cos_w: f32 = linalg_shims.abs_dot_normal(wp, si_ns)
                     let vcos: rec.F32x4 = splat4(cos_w)
                     let fcos: rec.F32x4 = vec.fmul_f32x4(f, vcos)
@@ -853,7 +849,11 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
     return L_inf
 }
 
-fn randomwalk_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, sc: usize) {
+fn randomwalk_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, ctx: usize) {
+    let sc = mem.load_usize(ctx + layout.SIMPLE_RENDER_CTX_SCENE)
+    let scale = mem.load_f32(ctx + layout.SIMPLE_RENDER_CTX_SCALE)
+    let ray_diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
+    let textured = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES) != 0
     let samp: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
     let w_cam_a: usize = mem.stack(4, 4)
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
@@ -915,7 +915,10 @@ fn randomwalk_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, sc: usiz
                 let w_cam: f32 = mem.load_f32(w_cam_a)
                 var L: rec.F32x4 = rec.zero_f32x4()
                 if w_cam > 0.0 as f32 {
-                    let L0: rec.F32x4 = randomwalk_li(sc, ray, swl, samp)
+                    if textured {
+                        film_camera.camera_ray_diffs(cam, pf, cs_sample.lens, cs_sample.time, scale, ray.origin, ray.direction, ray_diff)
+                    }
+                    let L0: rec.F32x4 = randomwalk_li(sc, ray, swl, samp, ctx, ray_diff)
                     let vw_cam: rec.F32x4 = splat4(w_cam)
                     let L_scaled: rec.F32x4 = vec.fmul_f32x4(L0, vw_cam)
                     L = L_scaled
@@ -952,7 +955,9 @@ pub fn render_randomwalk_film(sc: usize) -> f32 {
     let x1: i32 = mem.load_i32(film + layout.PBRT_FILM_X1)
     let y1: i32 = mem.load_i32(film + layout.PBRT_FILM_Y1)
     let t0: i64 = ffi.lml_time_monotonic_ns()
-    ffi.lml_parallel_for_2d(x0, y0, x1, y1, mem.function(randomwalk_tile_worker), sc)
+    let ctx = mem.stack(layout.SIMPLE_RENDER_CTX_SIZE, 8)
+    footprint.init(sc, ctx)
+    ffi.lml_parallel_for_2d(x0, y0, x1, y1, mem.function(randomwalk_tile_worker), ctx)
     let t1: i64 = ffi.lml_time_monotonic_ns()
     let sec: f32 = ((t1 - t0) as f64 / 1000000000.0) as f32
     image.exr_set_default_render_time_sec(sec)
@@ -965,7 +970,7 @@ pub fn render_randomwalk(sc: usize, out_override: usize) -> i32 {
     return ok_value
 }
 
-fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usize) {
+fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usize, projection: usize) {
     let p_l_a: usize = mem.stack(4, 4)
     let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 16)
     let cs: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
@@ -1103,6 +1108,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
         var mats: usize = scene_mats
         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
+        let uvd = footprint.at_hit(projection, si, path_time, 0)
         let mok0: bool = mats != 0
         let mok1: bool = mat_id0 >= 0
         let mok2: bool = mat_id0 < n_mats
@@ -1114,7 +1120,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
             var mp: usize = 0
             var mk: i32 = 0
             if mk0 == 9 {
-                let mat_id_rm: i32 = bxdf.resolve_mix_material(mats, n_mats, mat_id0, textures, si)
+                let mat_id_rm: i32 = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id0, textures, si, uvd)
                 let rm_ok0: bool = mat_id_rm >= 0
                 if rm_ok0 && (mat_id_rm < n_mats) {
                     let mp_rm: usize = mats + mat_id_rm as i64 as usize * layout.PBRT_MATERIAL_SIZE
@@ -1138,18 +1144,18 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
                     let f17_l: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let has_bm_le: bool = (f17_l & - 16) != 0
                     if has_bm_le {
-                        materials.apply_bump_map(mats, n_mats, textures, si)
+                        materials.apply_bump_map_diff(mats, n_mats, textures, si, uvd)
                     }
                     let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                     if diffuse.enabled(sc) {
                         let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
-                        diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, samp)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
                         mats = forced
                         mat_id = 0
                     }
                     let depth_next: i32 = depth + 1
-                    let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, rec.zero_texture_diffs())
+                    let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, uvd)
                     // v4 samples the camera before testing the BSDF. The
                     // direction is unused on a delta lobe but advances the path.
                     let u_c = film_camera.sampler_get_2d(samp)
@@ -1162,7 +1168,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
                             let c_pr: rec.Vec2f = codec.read_vec2f(cs + layout.BDPT_CAMERA_WI_SAMPLE_RASTER)
                             let c_pl: rec.Vec3f = codec.read_vec3f(cs + layout.BDPT_CAMERA_WI_SAMPLE_LENS)
                             if c_pdf > 0.0 as f32 {
-                                let f_c: rec.F32x4 = bxdf.bsdf_f_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, c_dir, lams, 1)
+                                let f_c: rec.F32x4 = bxdf.bsdf_f_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, c_dir, lams, 1)
                                 let csn_c: f32 = ao_correct_shading_normal(si_wo, c_dir, si_n, si_ns)
                                 let cos_c: f32 = linalg_shims.abs_dot_normal(c_dir, si_ns)
                                 let vwc: rec.F32x4 = splat4((((cos_c * csn_c) * c_wi) * crop_scale) / c_pdf)
@@ -1181,7 +1187,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
                     }
                     let uc: f32 = film_camera.sampler_get_1d(samp)
                     let u_bs: rec.Vec2f = film_camera.sampler_get_2d(samp)
-                    let bs: rec.BSDFSample = bxdf.bsdf_sample_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, uc, u_bs, lams, 1)
+                    let bs: rec.BSDFSample = bxdf.bsdf_sample_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, uc, u_bs, lams, 1)
                     let bs_f: rec.F32x4 = bs.f
                     let bs_wi: rec.Vec3f = bs.wi
                     let bs_pdf: f32 = bs.pdf
@@ -1235,7 +1241,7 @@ fn lightpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usi
             var s: i32 = 0
             while !(s >= spp) {
                 film_camera.sampler_start_pixel(samp, px, py, s, 0)
-                lightpath_eval_sample(sc, power_ls, crop_sc, samp)
+                lightpath_eval_sample(sc, power_ls, crop_sc, samp, vctx + layout.LIGHT_PATH_CTX_PROJECTION)
                 let s1: i32 = s + 1
                 s = s1
             }
@@ -1270,6 +1276,7 @@ pub fn render_lightpath_film(sc: usize) -> f32 {
     let ca_ok: bool = ca > 0.0 as f32
     let crop_sc: f32 = if ca_ok { fa / ca } else { 1.0 as f32 }
     mem.store_usize(ctx + layout.LIGHT_PATH_CTX_SCENE, sc)
+    footprint.init(sc, ctx + layout.LIGHT_PATH_CTX_PROJECTION)
     mem.store_usize(ctx + layout.LIGHT_PATH_CTX_POWER_SAMPLER, power_ls)
     mem.store_f32(ctx + layout.LIGHT_PATH_CTX_CROP_SCALE, crop_sc)
     let t0: i64 = ffi.lml_time_monotonic_ns()

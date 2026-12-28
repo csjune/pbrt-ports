@@ -481,7 +481,8 @@ pub const LIGHT_LE_SAMPLE_SIZE: usize = 96
 pub const LIGHT_PATH_CTX_SCENE: usize = 0
 pub const LIGHT_PATH_CTX_POWER_SAMPLER: usize = 8
 pub const LIGHT_PATH_CTX_CROP_SCALE: usize = 16
-pub const LIGHT_PATH_CTX_SIZE: usize = 24
+pub const LIGHT_PATH_CTX_PROJECTION: usize = 24
+pub const LIGHT_PATH_CTX_SIZE: usize = 88
 
 pub const LIGHT_SIBLING_PAIR_CX: usize = 0
 pub const LIGHT_SIBLING_PAIR_CY: usize = 8
@@ -1618,7 +1619,10 @@ pub const SPPM_CTX_FILM_PIX: usize = 272
 pub const SPPM_CTX_RHO: usize = 280
 pub const SPPM_CTX_SAMPLERS: usize = 288
 pub const SPPM_CTX_REPLAY: usize = 296
-pub const SPPM_CTX_SIZE: usize = 304
+pub const SPPM_CTX_VP_DIFFS: usize = 304
+pub const SPPM_CTX_PROJECTION: usize = 312
+pub const SPPM_CTX_SIZE: usize = 384
+pub const TEXTURE_DIFFS_SIZE: usize = 40
 
 pub const SPPM_DEPOSIT_SIZE: usize = 16
 

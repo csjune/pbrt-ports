@@ -3,12 +3,12 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use integrators.diffuse
+use integrators.footprint
 use formats.image
 use integrators.bdpt
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
-use numeric.scattering
 use numeric.spectrum
 use render.bvh
 use render.bxdf
@@ -78,155 +78,6 @@ fn sppm_safe_clamp_i32(v: f32, lo: i32, hi: i32) -> i32 {
     let iv: i32 = v as i32
     let iv1: i32 = if iv < lo { lo } else { iv }
     return if iv1 > hi { hi } else { iv1 }
-}
-
-// 0 = pure delta specular (bounce through), 1 = glossy (VP at max_depth), 2 = diffuse (VP immediately)
-fn sppm_mat_class_rec(mats: usize, n_mats: i32, mat_id: i32, depth: i32) -> i32 {
-    let m_null: bool = mats == 0
-    let neg: bool = mat_id < 0
-    let oob: bool = mat_id >= n_mats
-    let deep: bool = depth >= n_mats
-    let s0: bool = m_null || neg
-    if s0 || (oob || deep) {
-        return 2
-    }
-    let mp: usize = mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let rup: usize = mp + layout.PBRT_MATERIAL_ROUGHNESS_U
-    let rvp: usize = mp + layout.PBRT_MATERIAL_ROUGHNESS_V
-    let etap: usize = mp + layout.PBRT_MATERIAL_ETA
-    let rmp: usize = mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
-    let kind = bxdf.surface_kind(mem.load_i32(mp + layout.PBRT_MATERIAL_KIND))
-    var ru: f32 = 0.0
-    var rv_raw: f32 = 0.0
-    var rv: f32 = 0.0
-    var remap: i32 = 0
-    var au_rm: f32 = 0.0
-    var av_rm: f32 = 0.0
-    var au: f32 = 0.0
-    var av: f32 = 0.0
-    var alpha: f32 = 0.0
-    var sm: bool = false
-    var eta: f32 = 0.0
-    match kind {
-        1 => {
-            ru = mem.load_f32(rup)
-            rv_raw = mem.load_f32(rvp)
-            rv = if rv_raw < 0.0 as f32 { ru } else { rv_raw }
-            remap = mem.load_i32(rmp)
-            if (remap & 1) != 0 {
-                au_rm = scattering.tr_roughness_to_alpha(ru)
-                av_rm = scattering.tr_roughness_to_alpha(rv)
-                au = au_rm
-                av = av_rm
-            } else {
-                au = ru
-                av = rv
-            }
-            alpha = if au > av { au } else { av }
-            sm = alpha < 0.001 as f32
-            if kind != 2 {
-                return if sm { 0 } else { 1 }
-            }
-            eta = mem.load_f32(etap)
-            return if sm || (eta == 1.0 as f32) { 0 } else { 1 }
-        }
-        2 => {
-            ru = mem.load_f32(rup)
-            rv_raw = mem.load_f32(rvp)
-            rv = if rv_raw < 0.0 as f32 { ru } else { rv_raw }
-            remap = mem.load_i32(rmp)
-            if (remap & 1) != 0 {
-                au_rm = scattering.tr_roughness_to_alpha(ru)
-                av_rm = scattering.tr_roughness_to_alpha(rv)
-                au = au_rm
-                av = av_rm
-            } else {
-                au = ru
-                av = rv
-            }
-            alpha = if au > av { au } else { av }
-            sm = alpha < 0.001 as f32
-            if kind != 2 {
-                return if sm { 0 } else { 1 }
-            }
-            eta = mem.load_f32(etap)
-            return if sm || (eta == 1.0 as f32) { 0 } else { 1 }
-        }
-        5 => {
-            return 1
-        }
-        7 => {
-            return 1
-        }
-        11 => {
-            return 1
-        }
-        8 => {
-            return 0
-        }
-        9 => {
-            let ma: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE0)
-            let mb: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_TEXTURE1)
-            let d1: i32 = depth + 1
-            let va0: bool = ma >= 0
-            let va1: bool = ma < n_mats
-            let va2: bool = ma != mat_id
-            var ca: i32 = 0
-            if (va0 && va1) && va2 {
-                let ca_v: i32 = sppm_mat_class_rec(mats, n_mats, ma, d1)
-                ca = ca_v
-            } else {
-                ca = 0
-            }
-            let vb0: bool = mb >= 0
-            let vb1: bool = mb < n_mats
-            let vb2: bool = mb != mat_id
-            var cb: i32 = 0
-            if !((vb0 && vb1) && vb2) {
-                cb = 0
-                return if ca > cb { ca } else { cb }
-            }
-            let cb_v: i32 = sppm_mat_class_rec(mats, n_mats, mb, d1)
-            cb = cb_v
-            return if ca > cb { ca } else { cb }
-        }
-        _ => {
-            return 2
-        }
-    }
-}
-
-fn sppm_mat_class_fast(mats: usize, n_mats: i32, mat_id: i32, mk: i32) -> i32 {
-    var r: i32 = 0
-    match mk {
-        1 => {
-            r = sppm_mat_class_rec(mats, n_mats, mat_id, 0)
-            return r
-        }
-        2 => {
-            r = sppm_mat_class_rec(mats, n_mats, mat_id, 0)
-            return r
-        }
-        9 => {
-            r = sppm_mat_class_rec(mats, n_mats, mat_id, 0)
-            return r
-        }
-        5 => {
-            return 1
-        }
-        7 => {
-            return 1
-        }
-        11 => {
-            return 1
-        }
-        8 => {
-            return 0
-        }
-        _ => {
-            return 2
-        }
-    }
 }
 
 fn sppm_add_ld(dst_rgb: usize, L: rec.F32x4, row_r: rec.F32x4, row_g: rec.F32x4, row_b: rec.F32x4) {
@@ -347,7 +198,7 @@ fn sppm_halton_sample(dim: i32, idx: i64, seed: i32) -> f32 {
     return u
 }
 
-fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x4, samp: usize) -> rec.F32x4 {
+fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x4, samp: usize, uvd: rec.TextureDiffs) -> rec.F32x4 {
     let p_l_a: usize = mem.stack(4, 4)
     let stmax_a: usize = mem.stack(4, 4)
     let meshes_p: usize = sc + layout.PBRT_SCENE_MESHES
@@ -402,7 +253,7 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
     let textures: usize = mem.load_usize(texs_p)
-    let f: rec.F32x4 = bxdf.bsdf_f_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, ls_wi, lams, 0)
+    let f: rec.F32x4 = bxdf.bsdf_f_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, ls_wi, lams, 0)
     let cos_n: f32 = linalg_shims.abs_dot_normal(ls_wi, si_ns)
     let vcos: rec.F32x4 = splat4(cos_n)
     let fcos: rec.F32x4 = vec.fmul_f32x4(f, vcos)
@@ -421,7 +272,7 @@ fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x
     if ls_delta != 0 {
         w = 1.0 as f32
     } else {
-        let bpdf: f32 = bxdf.bsdf_pdf_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, ls_wi, lams)
+        let bpdf: f32 = bxdf.bsdf_pdf_diff_reg(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, ls_wi, lams, 0)
         let w_m: f32 = sampling.power_heuristic(1, p_light, 1, bpdf)
         w = w_m
     }
@@ -471,6 +322,13 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
     let lsamp: usize = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
     let sk: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND)
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
+    let ray_diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
+    let projected = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 8)
+    let projection = vctx + layout.SPPM_CTX_PROJECTION
+    let stored_diffs = mem.load_usize(vctx + layout.SPPM_CTX_VP_DIFFS)
+    // v4 scales SPPM camera rays by 1/sqrt(iterations) without clamping.
+    // Its camera fallback still uses the clamped sample footprint.
+    let scale = if scene.scene_jitter_disabled(sc, 1) { 1.0 as f32 } else { (1.0 as f64 / ffi.sqrt_f64(spp as f64)) as f32 }
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
     let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
@@ -507,6 +365,10 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
             let rd0_lsq: f32 = linalg_shims.vec3_len_sq(rd0)
             let rd0_z: bool = !(rd0_lsq > 0.0 as f32)
             if !(rd0_z || !(w_cam > 0.0 as f32)) {
+                var live = textures != 0
+                if live {
+                    film_camera.camera_ray_diffs(cam, pf, cs_sample.lens, time, scale, ro0, rd0, ray_diff)
+                }
                 var depth: i32 = 0
                 var beta: rec.F32x4 = beta0
                 var eta_sc: f32 = 1.0 as f32
@@ -533,6 +395,19 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                     let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
                     let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
+                    // Keep the incoming directions intact until a material is
+                    // selected. Null interfaces skip the original ray instead.
+                    var uvd = rec.zero_texture_diffs()
+                    var can_carry = false
+                    if live {
+                        codec.write_pbrt_ray_diff(projected, codec.read_pbrt_ray_diff(ray_diff))
+                        let result = film_camera.project_ray_diffs(si, projected)
+                        can_carry = result.flag
+                        uvd = result.value
+                    }
+                    if !can_carry {
+                        uvd = footprint.at_hit(projection, si, ray0.time, 0)
+                    }
                     let cm_ok0: bool = mat_id0 >= 0
                     let cm_ok1: bool = mat_id0 < n_mats
                     let cm_ok2: bool = mats != 0
@@ -544,7 +419,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         var mat_id_c: i32 = 0
                         var mk: i32 = 0
                         if mk0 == 9 {
-                            let mid_crm: i32 = bxdf.resolve_mix_material(mats, n_mats, mat_id0, textures, si)
+                            let mid_crm: i32 = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id0, textures, si, uvd)
                             let crm_ok0: bool = mid_crm >= 0
                             if crm_ok0 && (mid_crm < n_mats) {
                                 let mk_crm: i32 = mem.load_i32(mats + mid_crm as i64 as usize * layout.PBRT_MATERIAL_SIZE)
@@ -562,6 +437,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         }
                         if visit_cam_after_mix {
                             if mk == 6 {
+                                if live { ray_interaction.skip_ray_diffs(si, ray_diff) }
                                 let iray: rec.Ray = ray_interaction.spawn_ray(si, rd)
                                 let iro: rec.Vec3f = iray.origin
                                 ro = iro
@@ -609,16 +485,16 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let f17_d: i32 = mem.load_i32(mp_d + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let hb_d: bool = (f17_d & - 16) != 0
                     if hb_d {
-                        materials.apply_bump_map(mats, n_mats, textures, si)
+                        materials.apply_bump_map_diff(mats, n_mats, textures, si, uvd)
                     }
                     let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                     let ls_n: rec.Vec3f = lights.light_context_normal(lsamp, si_n, si_ns)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                     let depth_next: i32 = depth + 1
-                    var black = false
+                    var visible_diffuse = false
                     if saved != 0 {
                         let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
-                        diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, samp)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
                         if hit_max || got_vp {
                             exit_bounce = 1
                             break
@@ -626,20 +502,27 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         let reflectance = codec.read_f32x4(forced + layout.PBRT_MATERIAL_BAKED0)
                         let rho = mem.load_usize(vctx + layout.SPPM_CTX_RHO)
                         codec.write_f32x4(rho + (row + (px - bx0) as i64) as usize * 16, reflectance)
-                        black = spectrum.spec_is_black(reflectance) != 0
+                        visible_diffuse = spectrum.spec_is_black(reflectance) == 0
                         mats = forced
                         mat_id = 0
                         mk_d = 0
+                    } else if mk_d == 0 || mk_d == 3 {
+                        // A black diffuse patch has no scattering flags and
+                        // must not change the progressive photon grid.
+                        visible_diffuse = bxdf.bsdf_refl_trans(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, lams) != 0
+                    } else {
+                        visible_diffuse = mk_d == 4
                     }
-                    let mcls: i32 = sppm_mat_class_fast(mats, n_mats, mat_id, mk_d)
                     // The light and its position are sampled even for a delta
                     // interface. Its zero BSDF contribution is discarded later.
-                    let Ld: rec.F32x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp)
+                    let Ld: rec.F32x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp, uvd)
                     sppm_add_ld(pix_ld, vec.fmul_f32x4(beta, Ld), row_r, row_g, row_b)
-                    let is_diff: bool = mcls == 2 && !black
-                    let is_gl: bool = mcls == 1
+                    var visible_glossy = false
+                    if depth_next == max_depth && !visible_diffuse && mk_d != 0 && mk_d != 3 {
+                        visible_glossy = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, uvd) == 0
+                    }
                     var have_vp_next: i32 = 0
-                    if is_diff || (is_gl && (depth_next == max_depth)) {
+                    if visible_diffuse || visible_glossy {
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_VALID, 1)
                         codec.write_vec3f(pix + layout.SPPM_PIXEL_VP_P, si_p)
                         codec.write_vec3f(pix + layout.SPPM_PIXEL_VP_WO, si_wo)
@@ -649,13 +532,17 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_MAT_ID, mat_id)
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_TRI_IDX, si_tri)
                         codec.write_f32x4(pix + layout.SPPM_PIXEL_VP_BETA, beta)
+                        if stored_diffs != 0 {
+                            let index = (row + (px - bx0) as i64) as usize
+                            codec.write_texture_diffs(stored_diffs + index * layout.TEXTURE_DIFFS_SIZE, uvd)
+                        }
                         have_vp_next = 1
                     } else {
                         have_vp_next = have_vp
                     }
                     let uc: f32 = film_camera.sampler_get_1d(samp)
                     let u_bs: rec.Vec2f = film_camera.sampler_get_2d(samp)
-                    let bs: rec.BSDFSample = bxdf.bsdf_sample_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, uc, u_bs, lams, 0)
+                    let bs: rec.BSDFSample = bxdf.bsdf_sample_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, uc, u_bs, lams, 0)
                     let bs_f: rec.F32x4 = bs.f
                     let bs_wi: rec.Vec3f = bs.wi
                     let bs_pdf: f32 = bs.pdf
@@ -678,7 +565,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let eta_sc_next: f32 = if is_tr { eta_sc * (bs_eta * bs_eta) } else { eta_sc }
                     var local_prev_pdf_next: f32 = 0.0
                     if (bs_fl & 8) != 0 {
-                        let pp_c: f32 = bxdf.bsdf_pdf_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, bs_wi, lams)
+                        let pp_c: f32 = bxdf.bsdf_pdf_diff_reg(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, bs_wi, lams, 0)
                         local_prev_pdf_next = pp_c
                     } else {
                         local_prev_pdf_next = bs_pdf
@@ -704,6 +591,11 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         beta_next = beta_rr
                     } else {
                         beta_next = beta_up
+                    }
+                    live = false
+                    if can_carry && spec_b_next != 0 {
+                        live = ray_interaction.specular_ray_diffs(si, projected, uvd.uv, bs_wi, bs_fl, bs_eta)
+                        if live { codec.write_pbrt_ray_diff(ray_diff, codec.read_pbrt_ray_diff(projected)) }
                     }
                     let nray: rec.Ray = ray_interaction.spawn_ray(si, bs_wi)
                     let nro: rec.Vec3f = nray.origin
@@ -868,6 +760,10 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
     let shoot_ls: usize = mem.load_usize(vctx + layout.SPPM_CTX_SHOOT_LS)
     let grid: usize = mem.load_usize(vctx + layout.SPPM_CTX_GRID)
     let iter: i32 = mem.load_i32(vctx + layout.SPPM_CTX_ITER)
+    let projection = vctx + layout.SPPM_CTX_PROJECTION
+    let stored_diffs = mem.load_usize(vctx + layout.SPPM_CTX_VP_DIFFS)
+    let u_time = sampling.radical_inverse_indexed(2, iter as u32 as i64)
+    let path_time = film_camera.camera_sample_time(sc + layout.PBRT_SCENE_CAMERA, u_time)
     let max_depth: i32 = mem.load_i32(vctx + layout.SPPM_CTX_MAX_DEPTH)
     let ppi: i64 = mem.load_i64(vctx + layout.SPPM_CTX_PHOTONS_PER_ITER)
     let hash_size: i32 = mem.load_i32(vctx + layout.SPPM_CTX_HASH_SIZE)
@@ -957,6 +853,7 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
                         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
                         var mats: usize = scene_mats
+                        let uvd = footprint.at_hit(projection, si, path_time, 0)
                         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
                         let pm_ok0: bool = mat_id0 >= 0
@@ -972,7 +869,7 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                         var mp: usize = 0
                         var mk: i32 = 0
                         if mk0 == 9 {
-                            let mid_prm: i32 = bxdf.resolve_mix_material(mats, n_mats, mat_id0, textures, si)
+                            let mid_prm: i32 = bxdf.resolve_mix_material_diff(mats, n_mats, mat_id0, textures, si, uvd)
                             let prm_ok0: bool = mid_prm >= 0
                             if !(prm_ok0 && (mid_prm < n_mats)) {
                                 exit_b_loop = 0
@@ -1035,7 +932,13 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                                                 vp_mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
                                                 bxdf.diffuse_spectrum(vp_mats, reflectance)
                                             }
-                                            let f_vp: rec.F32x4 = bxdf.bsdf_f_full(vp_mats, vp_mid, textures, vp_p, vp_tri, vp_ns, vp_dp, vp_uv, vp_wo, wi_ph, lams, 0)
+                                            // Evaluate the visible point with the camera's
+                                            // original texture filter across photon deposits.
+                                            var vp_uvd = rec.zero_texture_diffs()
+                                            if stored_diffs != 0 {
+                                                vp_uvd = codec.read_texture_diffs(stored_diffs + pidx32 as usize * layout.TEXTURE_DIFFS_SIZE)
+                                            }
+                                            let f_vp: rec.F32x4 = bxdf.bsdf_f_diff(vp_mats, vp_mid, textures, vp_p, vp_tri, vp_ns, vp_dp, vp_uv, vp_uvd, vp_wo, wi_ph, lams, 0)
                                             let phi0: rec.F32x4 = vec.fmul_f32x4(beta, f_vp)
                                             let pblk: i32 = spectrum.spec_is_black(phi0)
                                             if pblk == 0 {
@@ -1089,13 +992,13 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                         let f17_p: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
                         let hb_p: bool = (f17_p & - 16) != 0
                         if hb_p {
-                            materials.apply_bump_map(mats, n_mats, textures, si)
+                            materials.apply_bump_map_diff(mats, n_mats, textures, si, uvd)
                         }
                         let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                         let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                         if sampler != 0 {
                             let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
-                            diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, sampler)
+                            diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, sampler)
                             mats = forced
                             mat_id = 0
                         }
@@ -1108,7 +1011,7 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                         let uy: f32 = sppm_halton_sample(hd2, hidx, seed)
                         let ub0: rec.Vec2f = rec.Vec2f { x: ux, y: 0.0 }
                         let ub: rec.Vec2f = vec.with_vec2f_1(ub0, uy)
-                        let bs: rec.BSDFSample = bxdf.bsdf_sample_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, uc, ub, lams, 1)
+                        let bs: rec.BSDFSample = bxdf.bsdf_sample_diff(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, uc, ub, lams, 1)
                         let bs_f: rec.F32x4 = bs.f
                         let bs_wi: rec.Vec3f = bs.wi
                         let bs_pdf: f32 = bs.pdf
@@ -1516,8 +1419,13 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                 // Stash one sampled BSDF per visible point and the per-worker
                                 // camera sampler used by GetBSDF during photon shooting.
                                 let force = diffuse.enabled(sc)
+                                // The forced diffuse spectrum already contains the
+                                // filtered result. Otherwise retain the projection
+                                // until the photon pass has evaluated the BSDF.
+                                let store_diffs = !force && mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES) != 0
+                                let diff_bytes = if store_diffs { npix * layout.TEXTURE_DIFFS_SIZE as i64 } else { 0 as i64 }
                                 let extra = if force { npix * 16 + (nt64 + 128) * layout.PBRT_SAMPLER_SIZE as i64 } else { 0 as i64 }
-                                let b_red = ffi.lml_alloc_zero(bounds_bytes + extra)
+                                let b_red = ffi.lml_alloc_zero(bounds_bytes + extra + diff_bytes)
                                 if b_red != 0 {
                                     var ia: i32 = 0
                                     loop {
@@ -1555,6 +1463,9 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                     mem.store_usize(ctx + layout.SPPM_CTX_GRID, grid)
                                     mem.store_usize(ctx + layout.SPPM_CTX_ARENAS, arenas)
                                     mem.store_i32(ctx + layout.SPPM_CTX_N_ARENAS, nt)
+                                    footprint.init(sc, ctx + layout.SPPM_CTX_PROJECTION)
+                                    let stored_diffs = if store_diffs { b_red + bounds_bytes as usize } else { 0 as usize }
+                                    mem.store_usize(ctx + layout.SPPM_CTX_VP_DIFFS, stored_diffs)
                                     mem.store_usize(ctx + layout.SPPM_CTX_RHO, 0)
                                     mem.store_usize(ctx + layout.SPPM_CTX_SAMPLERS, 0)
                                     mem.store_usize(ctx + layout.SPPM_CTX_REPLAY, 0)

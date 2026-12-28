@@ -9,6 +9,7 @@ use numeric.linalg_shims
 use numeric.sampling
 use numeric.scattering
 use numeric.spectrum
+use render.bssrdf
 use render.bvh
 use render.bxdf
 use render.film_aux
@@ -54,6 +55,149 @@ fn wf_exp_neg_dt(s: rec.F32x4, dt_in: f32) -> rec.F32x4 {
     let arg: rec.F32x4 = vec.select_f32x4(is_z, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, vec.fmul_f32x4(s, vndt))
     let res: rec.F32x4 = spectrum.fast_exp4(arg)
     return res
+}
+
+// Sample slots are assigned by real path depth, independent of how many
+// null boundaries, collisions or queued shadow rays precede an event.
+pub fn dimensions_per_bounce(sc: usize) -> i32 {
+    let materials = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    var i: i32 = 0
+    while i < count {
+        let material = materials + i as usize * layout.PBRT_MATERIAL_SIZE
+        if mem.load_i32(material + layout.PBRT_MATERIAL_KIND) == 10 {
+            return 10
+        }
+        i = i + 1
+    }
+    return 7
+}
+
+fn enqueue_shadow(queue: usize, count: usize, pid: i32, depth: i32, o: rec.Vec3f, d: rec.Vec3f, t_max: f32, medium: i32, numerator: rec.F32x4, ru: rec.F32x4, light_pdf: f32, scattering_pdf: f32, delta: i32) {
+    let index = mem.load_i32(count)
+    mem.store_i32(count, index + 1)
+    let item = queue + index as usize * layout.WF_SHADOW_ITEM_SIZE
+    mem.store_i32(item + layout.WF_SHADOW_ITEM_PATH_ID, pid)
+    mem.store_i32(item + layout.WF_SHADOW_ITEM_DEPTH, depth)
+    codec.write_vec3f(item + layout.WF_SHADOW_ITEM_ORIGIN, o)
+    codec.write_vec3f(item + layout.WF_SHADOW_ITEM_DIRECTION, d)
+    mem.store_f32(item + layout.WF_SHADOW_ITEM_TIME, t_max)
+    mem.store_i32(item + layout.WF_SHADOW_ITEM_MEDIUM, medium)
+    codec.write_f32x4(item + layout.WF_SHADOW_ITEM_NUMERATOR, numerator)
+    codec.write_f32x4(item + layout.WF_SHADOW_ITEM_RU, ru)
+    mem.store_f32(item + layout.WF_SHADOW_ITEM_TOTAL_LIGHT_PDF, light_pdf)
+    mem.store_f32(item + layout.WF_SHADOW_ITEM_SCATTERING_PDF, scattering_pdf)
+    mem.store_i32(item + layout.WF_SHADOW_ITEM_IS_DELTA, delta)
+}
+
+fn survive_roulette(beta: rec.F32x4, ru: rec.F32x4, eta_scale: f32, enabled: bool, u: f32) -> rec.F32x4 {
+    if !enabled {
+        return beta
+    }
+    let avg = spectrum.spec_avg(ru)
+    if !(avg > 0.0) {
+        return rec.zero_f32x4()
+    }
+    let scaled = vec.fdiv_f32x4(vec.fmul_f32x4(beta, wf_splat4(eta_scale)), wf_splat4(avg))
+    let peak = wf_spec4_max(scaled)
+    if peak >= 1.0 {
+        return beta
+    }
+    let q = 1.0 as f32 - peak
+    if u < q || q >= 1.0 {
+        return rec.zero_f32x4()
+    }
+    return vec.fdiv_f32x4(beta, wf_splat4(1.0 as f32 - q))
+}
+
+fn enqueue_surface(st: usize, pid: i32, depth: i32, si: usize, ctx_n: rec.Vec3f, wi: rec.Vec3f, beta: rec.F32x4, ru: rec.F32x4, rl: rec.F32x4, eta_scale: f32, flags: i32, queue: usize, count: usize) {
+    codec.write_f32x4(st + layout.WF_PATH_STATE_BETA, beta)
+    codec.write_f32x4(st + layout.WF_PATH_STATE_RU, ru)
+    codec.write_f32x4(st + layout.WF_PATH_STATE_RL, rl)
+    mem.store_f32(st + layout.WF_PATH_STATE_ETA_SCALE, eta_scale)
+    mem.store_i32(st + layout.WF_PATH_STATE_FLAGS, flags)
+    mem.store_i32(st + layout.WF_PATH_STATE_DEPTH, depth + 1)
+    mem.store_i32(st + layout.WF_PATH_STATE_NON_SPECULAR, 0)
+    codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_P, codec.read_vec3f(si + layout.SURFACE_INTERACTION_P))
+    codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_NS, codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL))
+    codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_N, ctx_n)
+    let ray = ray_interaction.spawn_ray(si, wi)
+    let index = mem.load_i32(count)
+    mem.store_i32(count, index + 1)
+    let item = queue + index as usize * layout.WF_RAY_ITEM_SIZE
+    mem.store_i32(item + layout.WF_RAY_ITEM_PATH_ID, pid)
+    codec.write_vec3f(item + layout.WF_RAY_ITEM_ORIGIN, ray.origin)
+    codec.write_vec3f(item + layout.WF_RAY_ITEM_DIRECTION, ray.direction)
+    mem.store_i32(item + layout.WF_RAY_ITEM_MEDIUM, ray.medium)
+}
+
+// A transmitted ray through a subsurface material contributes at its
+// probe exit. Reuse the entry's direct, indirect and roulette samples.
+fn scatter_subsurface(sc: usize, st: usize, pid: i32, depth: i32, si: usize, material: usize, mat_id: i32, lams: rec.F32x4, beta: rec.F32x4, ru: rec.F32x4, eta_scale: f32, u_light: f32, u_light2: rec.Vec2f, u_indirect: rec.Vec2f, u_rr: f32, shadow_queue: usize, n_shadows: usize, next_queue: usize, n_next: usize) {
+    let exit_si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 32)
+    let out_beta = mem.stack(16, 32)
+    let out_ru = mem.stack(16, 32)
+    let sampler = st + layout.WF_PATH_STATE_SAMPLER
+    let uc = film_camera.sampler_get_1d(sampler)
+    let u = film_camera.sampler_get_2d(sampler)
+    let textures = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+    if bssrdf.bssrdf_probe_wavefront(sc + layout.PBRT_SCENE_BVH, material, mat_id, textures, si, lams, uc, u, beta, ru, exit_si, out_beta, out_ru) == 0 {
+        return
+    }
+    // The wavefront probe carries the entry interface through the material.
+    mem.store_i32(exit_si + layout.SURFACE_INTERACTION_INSIDE, mem.load_i32(si + layout.SURFACE_INTERACTION_INSIDE))
+    mem.store_i32(exit_si + layout.SURFACE_INTERACTION_OUTSIDE, mem.load_i32(si + layout.SURFACE_INTERACTION_OUTSIDE))
+    let weight = codec.read_f32x4(out_beta)
+    let r_u = codec.read_f32x4(out_ru)
+    let p = codec.read_vec3f(exit_si + layout.SURFACE_INTERACTION_P)
+    let n = codec.read_vec3f(exit_si + layout.SURFACE_INTERACTION_NORMAL)
+    let ns = codec.read_vec3f(exit_si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
+    let dpdu = codec.read_vec3f(exit_si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+    let eta = mem.load_f32(material + layout.PBRT_MATERIAL_ETA)
+    let selector = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
+    let ctx_n = lights.light_context_normal(selector, n, ns)
+    let bs = bssrdf.bssrdf_sw_sample_world(ns, dpdu, u_indirect, eta)
+    if bs.pdf > 0.0 && bs.flags != 0 {
+        let cosine = linalg_shims.abs_dot_normal(bs.wi, ns)
+        let product = vec.fmul_f32x4(vec.fmul_f32x4(weight, bs.f), wf_splat4(cosine))
+        let exit_beta = vec.fdiv_f32x4(product, wf_splat4(bs.pdf))
+        let next_beta = survive_roulette(exit_beta, r_u, eta_scale, depth > 1, u_rr)
+        if spectrum.spec_is_black(next_beta) == 0 {
+            let r_l = vec.fdiv_f32x4(r_u, wf_splat4(bs.pdf))
+            enqueue_surface(st, pid, depth, exit_si, ctx_n, bs.wi, next_beta, r_u, r_l, eta_scale, 2, next_queue, n_next)
+        }
+    }
+
+    // Direct light at the exit is independent of indirect survival.
+    let sources = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    if sources == 0 || count <= 0 {
+        return
+    }
+    let pmf = mem.stack(8, 8)
+    let light = lights.light_sampler_sample_remapped(selector, p, ctx_n, u_light, pmf)
+    if light.a < 0 || light.a >= count || !(mem.load_f32(pmf) > 0.0) {
+        return
+    }
+    let source = sources + light.a as usize * layout.PBRT_LIGHT_SIZE
+    let meshes = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+    let light_n = mem.stack(layout.VEC3F_SIZE, 8)
+    let light_err = mem.stack(layout.VEC3F_SIZE, 8)
+    let ls = lights.volpath_sample_li(source, meshes, p, ns, u_light2, light.b, lams, light_n, light_err)
+    if ls.valid == 0 || !(ls.pdf > 0.0) || spectrum.spec_is_black(ls.radiance) != 0 {
+        return
+    }
+    let pdf = mem.stack(8, 8)
+    let f = bssrdf.bssrdf_sw_f_and_pdf_world(ns, ls.wi, eta, pdf)
+    if spectrum.spec_is_black(f) != 0 {
+        return
+    }
+    let cosine = linalg_shims.abs_dot_normal(ls.wi, ns)
+    let contribution = vec.fmul_f32x4(vec.fmul_f32x4(weight, f), wf_splat4(cosine))
+    let numerator = vec.fmul_f32x4(contribution, ls.radiance)
+    let t_max = mem.stack(8, 8)
+    let ray = ray_interaction.spawn_ray_to_interaction(exit_si, ls.point, codec.read_vec3f(light_err), codec.read_vec3f(light_n), t_max)
+    enqueue_shadow(shadow_queue, n_shadows, pid, depth, ray.origin, ray.direction, mem.load_f32(t_max), ray.medium, numerator, r_u, ls.pdf * mem.load_f32(pmf), mem.load_f32(pdf), ls.is_delta)
 }
 
 fn wf_stage_gen_rays(sc: usize, x0: i32, y0: i32, x1: i32, y1: i32, s_idx: i32, states: usize, ray_q: usize, out_n_rays: usize) -> i32 {
@@ -185,7 +329,7 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
     }
 }
 
-fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, med_q: usize, n_med: i32, miss_q: usize, n_miss_p: usize, hit_q: usize, n_hit_p: usize, sh_q: usize, n_sh_p: usize, next_q: usize, n_next_p: usize, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize) {
+fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, stride: i32, med_q: usize, n_med: i32, miss_q: usize, n_miss_p: usize, hit_q: usize, n_hit_p: usize, sh_q: usize, n_sh_p: usize, next_q: usize, n_next_p: usize, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize) {
     let iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 16)
     let mcache: usize = mem.stack(layout.MED_RAY_CACHE_SIZE, 16)
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
@@ -517,7 +661,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, med_q: us
                     let wo_m: rec.Vec3f = linalg_shims.vec3_neg(rd)
                     // RaySamples reserves the light and BSDF dimensions at
                     // the actual bounce. Null boundaries consume no slots.
-                    film_camera.sampler_start_pixel(samp, px, py, sample_index, 6 + 7 * depth)
+                    film_camera.sampler_start_pixel(samp, px, py, sample_index, 6 + stride * depth)
                     let u_ls = film_camera.sampler_get_1d(samp)
                     let u_l2 = film_camera.sampler_get_2d(samp)
                     if n_lights > 0 && lights_2 != 0 {
@@ -546,20 +690,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, med_q: us
                                     let num: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(b_sc_f, vphv), ls_L)
                                     let pl_tot: f32 = p_l * ls_pdf
                                     let srd: rec.Vec3f = linalg_shims.vec3_sub(ls_pl, mpt)
-                                    let nsh: i32 = mem.load_i32(n_sh_p)
-                                    mem.store_i32(n_sh_p, nsh + 1)
-                                    let sh: usize = sh_q + nsh as i64 as usize * layout.WF_SHADOW_ITEM_SIZE
-                                    mem.store_i32(sh + layout.WF_SHADOW_ITEM_PATH_ID, pid)
-                                    mem.store_i32(sh + layout.WF_SHADOW_ITEM_DEPTH, depth)
-                                    codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_ORIGIN, mpt)
-                                    codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_DIRECTION, srd)
-                                    mem.store_f32(sh + layout.WF_SHADOW_ITEM_TIME, 0.9999 as f32)
-                                    mem.store_i32(sh + layout.WF_SHADOW_ITEM_MEDIUM, med_id)
-                                    codec.write_f32x4(sh + layout.WF_SHADOW_ITEM_NUMERATOR, num)
-                                    codec.write_f32x4(sh + layout.WF_SHADOW_ITEM_RU, ru_sc_f)
-                                    mem.store_f32(sh + layout.WF_SHADOW_ITEM_TOTAL_LIGHT_PDF, pl_tot)
-                                    mem.store_f32(sh + layout.WF_SHADOW_ITEM_SCATTERING_PDF, phv)
-                                    mem.store_i32(sh + layout.WF_SHADOW_ITEM_IS_DELTA, ls_dl)
+                                    enqueue_shadow(sh_q, n_sh_p, pid, depth, mpt, srd, 0.9999, med_id, num, ru_sc_f, pl_tot, phv, ls_dl)
                                 }
                             }
                         }
@@ -575,15 +706,10 @@ fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, med_q: us
                         let rl_sc: rec.F32x4 = vec.fdiv_f32x4(ru_sc_f, vph)
                         var beta = vec.fdiv_f32x4(vec.fmul_f32x4(b_sc_f, vph), vph)
                         let eta = mem.load_f32(st + layout.WF_PATH_STATE_ETA_SCALE)
-                        let rr_beta = vec.fdiv_f32x4(vec.fmul_f32x4(beta, wf_splat4(eta)), wf_splat4(spectrum.spec_avg(ru_sc_f)))
-                        let max_beta = wf_spec4_max(rr_beta)
-                        if depth >= 1 && max_beta < 1.0 {
-                            let q = 1.0 as f32 - max_beta
-                            if u_rr < q {
-                                i = i + 1
-                                continue
-                            }
-                            beta = vec.fdiv_f32x4(beta, wf_splat4(1.0 as f32 - q))
+                        beta = survive_roulette(beta, ru_sc_f, eta, depth >= 1, u_rr)
+                        if spectrum.spec_is_black(beta) != 0 {
+                            i = i + 1
+                            continue
                         }
                         codec.write_f32x4(b_p, beta)
                         codec.write_f32x4(ru_p, ru_sc_f)
@@ -696,7 +822,7 @@ fn wf_stage_eval_miss(sc: usize, states: usize, miss_q: usize, n_miss: i32) {
     }
 }
 
-fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, sh_q: usize, n_sh_p: usize, next_q: usize, n_next_p: usize, diff_scale: f32, cam_md: usize) {
+fn wf_stage_eval_materials(sc: usize, states: usize, sample_index: i32, stride: i32, hit_q: usize, n_hit: i32, sh_q: usize, n_sh_p: usize, next_q: usize, n_next_p: usize, diff_scale: f32, cam_md: usize) {
     let p_l_a: usize = mem.stack(4, 4)
     let light_normal = mem.stack(layout.VEC3F_SIZE, 8)
     let light_error = mem.stack(layout.VEC3F_SIZE, 8)
@@ -943,7 +1069,9 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                             film_camera.si_position_diffs(cam_wf, path_time, cam_md, diff_scale, si, vis_origins)
                             gbuffer.visible_capture(st + layout.WF_PATH_STATE_VISIBLE, film_g, cam_wf, path_time, si, vis_origins, true, mats, mat_id, textures, uv_diffs, lams)
                         }
-                        let depth1: i32 = depth + 1
+                        let px = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_X)
+                        let py = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_Y)
+                        film_camera.sampler_start_pixel(samp, px, py, sample_index, 6 + stride * depth)
                         let hl0: bool = n_lights > 0
                         let hl: bool = hl0 && (lights_2 != 0)
                         let isd_i: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, do_reg, textures, si_p, si_tri, si_ns, si_uv, uv_diffs, lams)
@@ -1003,20 +1131,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                                         let stm: f32 = mem.load_f32(stmax_a)
                                         let num: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(beta, fhat), ls_L)
                                         let pl_tot: f32 = p_l * ls_pdf
-                                        let nsh: i32 = mem.load_i32(n_sh_p)
-                                        mem.store_i32(n_sh_p, nsh + 1)
-                                        let sh: usize = sh_q + nsh as i64 as usize * layout.WF_SHADOW_ITEM_SIZE
-                                        mem.store_i32(sh + layout.WF_SHADOW_ITEM_PATH_ID, pid)
-                                        mem.store_i32(sh + layout.WF_SHADOW_ITEM_DEPTH, depth)
-                                        codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_ORIGIN, sray.origin)
-                                        codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_DIRECTION, sray.direction)
-                                        mem.store_f32(sh + layout.WF_SHADOW_ITEM_TIME, stm)
-                                        mem.store_i32(sh + layout.WF_SHADOW_ITEM_MEDIUM, sray.medium)
-                                        codec.write_f32x4(sh + layout.WF_SHADOW_ITEM_NUMERATOR, num)
-                                        codec.write_f32x4(sh + layout.WF_SHADOW_ITEM_RU, ru)
-                                        mem.store_f32(sh + layout.WF_SHADOW_ITEM_TOTAL_LIGHT_PDF, pl_tot)
-                                        mem.store_f32(sh + layout.WF_SHADOW_ITEM_SCATTERING_PDF, spdf)
-                                        mem.store_i32(sh + layout.WF_SHADOW_ITEM_IS_DELTA, ls_dl)
+                                        enqueue_shadow(sh_q, n_sh_p, pid, depth, sray.origin, sray.direction, stm, sray.medium, num, ru, pl_tot, spdf, ls_dl)
                                     }
                                 }
                             }
@@ -1035,8 +1150,8 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                         let nfb: bool = fbk == 0
                         if (flok && pok) && nfb {
                             let cosw: f32 = linalg_shims.abs_dot_normal(bs_wi, si_ns)
-                            let vfac: rec.F32x4 = wf_splat4(cosw / bs_pdf)
-                            let beta_up: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(beta, bs_f), vfac)
+                            let product = vec.fmul_f32x4(vec.fmul_f32x4(beta, bs_f), wf_splat4(cosw))
+                            let beta_up = vec.fdiv_f32x4(product, wf_splat4(bs_pdf))
                             let issp: bool = (bs_fl & 4) != 0
                             let ans_old: i32 = sp_flags & 2
                             let sp_new: i32 = issp as i32 | (ans_old | (if issp { 0 } else { 2 }))
@@ -1056,59 +1171,16 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                                 let rl_ns: rec.F32x4 = vec.fdiv_f32x4(ru, vmp)
                                 rl_new = rl_ns
                             }
-                            var visit_push_surf: bool = false
                             let istr: bool = (bs_fl & 2) != 0
                             let es_new: f32 = if istr { eta_sc * (bs_eta * bs_eta) } else { eta_sc }
                             let u_rr: f32 = film_camera.sampler_get_1d(samp)
-                            var beta_fin: rec.F32x4 = rec.zero_f32x4()
-                            if depth1 > 1 {
-                                let ru_avg: f32 = spectrum.spec_avg(ru)
-                                if ru_avg > 0.0 as f32 {
-                                    let vrrsc: rec.F32x4 = wf_splat4(es_new / ru_avg)
-                                    let rrmax: f32 = wf_spec4_max(vec.fmul_f32x4(beta_up, vrrsc))
-                                    if rrmax < 1.0 as f32 {
-                                        let q0: f32 = 1.0 as f32 - rrmax
-                                        let q1: f32 = if q0 >= 0.0 as f32 { q0 } else { 0.0 as f32 }
-                                        let q: f32 = if q1 <= 1.0 as f32 { q1 } else { 1.0 as f32 }
-                                        if u_rr >= q {
-                                            let omq: f32 = 1.0 as f32 - q
-                                            if omq > 0.0 as f32 {
-                                                let vomq: rec.F32x4 = wf_splat4(1.0 as f32 / omq)
-                                                let beta_rr: rec.F32x4 = vec.fmul_f32x4(beta_up, vomq)
-                                                beta_fin = beta_rr
-                                                visit_push_surf = true
-                                            }
-                                        }
-                                    } else {
-                                        beta_fin = beta_up
-                                        visit_push_surf = true
-                                    }
+                            let beta_fin = survive_roulette(beta_up, ru, es_new, depth >= 1, u_rr)
+                            if spectrum.spec_is_black(beta_fin) == 0 {
+                                if istr && mk == 10 {
+                                    scatter_subsurface(sc, st, pid, depth, si, mp, mat_id, lams, beta_fin, ru, es_new, u_ls, u_l2, u_bs, u_rr, sh_q, n_sh_p, next_q, n_next_p)
                                 } else {
-                                    beta_fin = beta_up
-                                    visit_push_surf = true
+                                    enqueue_surface(st, pid, depth, si, ls_n, bs_wi, beta_fin, ru, rl_new, es_new, sp_new, next_q, n_next_p)
                                 }
-                            } else {
-                                beta_fin = beta_up
-                                visit_push_surf = true
-                            }
-                            if visit_push_surf {
-                                codec.write_f32x4(b_p, beta_fin)
-                                codec.write_f32x4(rl_p, rl_new)
-                                mem.store_f32(es_p, es_new)
-                                mem.store_i32(sp_p, sp_new)
-                                mem.store_i32(dp_p, depth1)
-                                mem.store_i32(nc_p, 0)
-                                codec.write_vec3f(pp_p, si_p)
-                                codec.write_vec3f(st + layout.WF_PATH_STATE_PREVIOUS_NS, si_ns)
-                                codec.write_vec3f(pn_p, ls_n)
-                                let nray: rec.Ray = ray_interaction.spawn_ray(si, bs_wi)
-                                let nn: i32 = mem.load_i32(n_next_p)
-                                mem.store_i32(n_next_p, nn + 1)
-                                let nq: usize = next_q + nn as i64 as usize * layout.WF_RAY_ITEM_SIZE
-                                mem.store_i32(nq + layout.WF_RAY_ITEM_PATH_ID, pid)
-                                codec.write_vec3f(nq + layout.WF_RAY_ITEM_ORIGIN, nray.origin)
-                                codec.write_vec3f(nq + layout.WF_RAY_ITEM_DIRECTION, nray.direction)
-                                mem.store_i32(nq + layout.WF_RAY_ITEM_MEDIUM, nray.medium)
                             }
                         }
                     }
@@ -1559,7 +1631,11 @@ fn wf_pool_worker(wstart: i64, wend: i64, tid: i32, vctx: usize) {
     let raw_rq: i64 = cap64 * layout.WF_RAY_ITEM_SIZE as i64
     let raw_hq: i64 = cap64 * layout.WF_HIT_ITEM_SIZE as i64
     let raw_mq: i64 = cap64 * 4
-    let raw_sq: i64 = cap64 * layout.WF_SHADOW_ITEM_SIZE as i64
+    let stride = dimensions_per_bounce(sc)
+    // A rough subsurface boundary can enqueue direct light at both entry
+    // and exit during one iteration, but only one continuation.
+    let shadows_per_ray: i64 = if stride == 10 { 2 } else { 1 }
+    let raw_sq = cap64 * shadows_per_ray * layout.WF_SHADOW_ITEM_SIZE as i64
     let sz_st: i64 = wf_align64(raw_st)
     let sz_rq: i64 = wf_align64(raw_rq)
     let sz_hq: i64 = wf_align64(raw_hq)
@@ -1628,7 +1704,7 @@ fn wf_pool_worker(wstart: i64, wend: i64, tid: i32, vctx: usize) {
                 wf_stage_intersect(sc, slab, cur_q, n_cur, med_q, n_med_a, miss_q, n_miss_a, hit_q, n_hit_a)
                 let n_med: i32 = mem.load_i32(n_med_a)
                 if n_med > 0 {
-                    wf_stage_sample_medium(sc, slab, s_idx, med_q, n_med, miss_q, n_miss_a, hit_q, n_hit_a, sh_q, n_sh_a, nxt_q, n_next_a, tile_acc_d, tile_acc_t, tile_acc_med)
+                    wf_stage_sample_medium(sc, slab, s_idx, stride, med_q, n_med, miss_q, n_miss_a, hit_q, n_hit_a, sh_q, n_sh_a, nxt_q, n_next_a, tile_acc_d, tile_acc_t, tile_acc_med)
                 }
                 let n_miss: i32 = mem.load_i32(n_miss_a)
                 if n_miss > 0 {
@@ -1636,7 +1712,7 @@ fn wf_pool_worker(wstart: i64, wend: i64, tid: i32, vctx: usize) {
                 }
                 let n_hit: i32 = mem.load_i32(n_hit_a)
                 if n_hit > 0 {
-                    wf_stage_eval_materials(sc, slab, hit_q, n_hit, sh_q, n_sh_a, nxt_q, n_next_a, diff_scale, cam_md)
+                    wf_stage_eval_materials(sc, slab, s_idx, stride, hit_q, n_hit, sh_q, n_sh_a, nxt_q, n_next_a, diff_scale, cam_md)
                 }
                 let n_sh: i32 = mem.load_i32(n_sh_a)
                 if n_sh > 0 {

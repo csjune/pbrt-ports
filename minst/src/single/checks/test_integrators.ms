@@ -720,6 +720,43 @@ fn check_wavefront_medium_override() -> bool {
     return check_reference(text, 0.029305228812204393, false, true)
 }
 
+// Reference means from v4. An open surface isolates a single reservoir
+// candidate so the checks also cover the scattering weight and exit BSDF.
+fn check_wavefront_subsurface_rough() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\" \"float roughness\" .17\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
+    return check_reference(text, 0.18309255139643532, false, true)
+}
+
+fn check_wavefront_subsurface_area() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\nShape \"trianglemesh\" \"point3 P\" [-2 4 -1 1 4 -1 1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
+    return check_reference(text, 0.03194348046478505, false, true)
+}
+
+fn check_wavefront_subsurface_interface() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nAttributeBegin\nMaterial \"interface\"\nTranslate .21 .1 1.1\nShape \"sphere\" \"float radius\" .45\nAttributeEnd\nMaterial \"subsurface\" \"string name\" \"Skin1\"\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
+    return check_reference(text, 0.18621652465986294, false, true)
+}
+
+fn check_wavefront_subsurface_colored() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"rgb reflectance\" [.7 .3 .5] \"rgb mfp\" [.24 .15 .3] \"float eta\" 1.4\nTranslate -0.1 0.2 3\nReverseOrientation\nShape \"disk\" \"float radius\" 60\n")
+    return check_reference(text, 0.35822141831482035, false, true)
+}
+
+fn check_wavefront_subsurface_unused() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMakeNamedMaterial \"named\" \"string type\" \"subsurface\" \"string name\" \"Skin1\"\nMaterial \"diffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nTranslate 1 0 -.7\nShape \"sphere\" \"float radius\" .55\n")
+    return check_reference(text, 0.5909233467860354, false, true)
+}
+
+fn check_wavefront_subsurface_mix0() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMakeNamedMaterial \"a\" \"string type\" \"subsurface\" \"string name\" \"Skin1\"\nMakeNamedMaterial \"b\" \"string type\" \"diffuse\"\nMaterial \"mix\" \"string materials\" [\"a\" \"b\"] \"float amount\" 0\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.5735566335626774, false, true)
+}
+
+fn check_wavefront_subsurface_mix1() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMakeNamedMaterial \"a\" \"string type\" \"subsurface\" \"string name\" \"Skin1\"\nMakeNamedMaterial \"b\" \"string type\" \"diffuse\"\nMaterial \"mix\" \"string materials\" [\"a\" \"b\"] \"float amount\" 1\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.6518994704302814, false, true)
+}
+
 fn check_wavefront_mirror() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
     return check_reference(text, 0.6808155532926321, false, true)
@@ -821,6 +858,13 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/wavefront_medium_area"), check_wavefront_medium_area() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_medium_interface"), check_wavefront_medium_interface() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_medium_override"), check_wavefront_medium_override() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_rough"), check_wavefront_subsurface_rough() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_area"), check_wavefront_subsurface_area() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_interface"), check_wavefront_subsurface_interface() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_colored"), check_wavefront_subsurface_colored() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_unused"), check_wavefront_subsurface_unused() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_mix0"), check_wavefront_subsurface_mix0() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_mix1"), check_wavefront_subsurface_mix1() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_mirror"), check_wavefront_mirror() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_layer"), check_bdpt_rough_layer() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_conductor"), check_bdpt_rough_conductor() as i32)

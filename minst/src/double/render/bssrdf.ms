@@ -1360,9 +1360,22 @@ pub fn bssrdf_sw_sample_world(ns: rec.Vec3f, dpdu: rec.Vec3f, u: rec.Vec2f, eta_
 // unit direction with a fixed distance epsilon. Add all matching surfaces
 // to a Float-weighted reservoir, including a random draw for the first.
 pub fn bssrdf_intersect_one(bvh_2: usize, material: i32, p0: rec.Vec3f, p1: rec.Vec3f, u: f64, selected: usize) -> f64 {
+    let seed: i64 = ffi.lml_mix_bits(mem.f64_bits(u) as i64)
+    return intersect_seeded(bvh_2, material, p0, p1, seed, selected)
+}
+
+// The wavefront reservoir uses the contiguous probe endpoint bits.
+// It must not advance the pixel sampler between the two surface events.
+fn segment_seed(p0: rec.Vec3f, p1: rec.Vec3f) -> i64 {
+    let endpoints = mem.stack(48, 8)
+    codec.write_vec3f(endpoints, p0)
+    codec.write_vec3f(endpoints + layout.VEC3F_SIZE, p1)
+    return ffi.lml_murmur_hash64a(endpoints, 2 * layout.VEC3F_SIZE as i64, 0)
+}
+
+fn intersect_seeded(bvh_2: usize, material: i32, p0: rec.Vec3f, p1: rec.Vec3f, seed: i64, selected: usize) -> f64 {
     let hit: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
-    let seed: i64 = ffi.lml_mix_bits(mem.f64_bits(u) as i64)
     let offset: i64 = ffi.lml_mix_bits(seed)
     ffi.lml_rng_set_sequence(rng, seed, offset)
     let bytes: i64 = layout.SURFACE_INTERACTION_SIZE as i64
@@ -1417,6 +1430,17 @@ pub fn bssrdf_intersect_one(bvh_2: usize, material: i32, p0: rec.Vec3f, p1: rec.
 // evaluates exact 4-wavelength Sr(d) and PDF_Sp(pi, ni).
 // Returns 1 on valid exit point (*out_pi, *out_weight = Sp * nFound / pdf[0], *out_ru_scale = pdf / pdf[0]), 0 on failure.
 pub fn bssrdf_probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usize, entry_si: usize, footprint: rec.TextureDiffs, lams: rec.F64x4, u1: f64, u2: rec.Vec2f, sampler: usize, out_pi: usize, out_weight: usize, out_ru_scale: usize) -> i32 {
+    let one = splat4_b(1.0)
+    return probe_sample(bvh_2, mat, mat_id, textures, entry_si, footprint, lams, u1, u2, sampler, one, one, out_pi, out_weight, out_ru_scale)
+}
+
+// The queued probe has no extra reservoir dimension. Incorporate the path
+// weights before division in the same order as SampleSubsurface().
+pub fn bssrdf_probe_wavefront(bvh_2: usize, mat: usize, mat_id: i32, textures: usize, entry_si: usize, lams: rec.F64x4, u1: f64, u2: rec.Vec2f, beta: rec.F64x4, ru: rec.F64x4, out_pi: usize, out_beta: usize, out_ru: usize) -> i32 {
+    return probe_sample(bvh_2, mat, mat_id, textures, entry_si, rec.zero_texture_diffs(), lams, u1, u2, 0, beta, ru, out_pi, out_beta, out_ru)
+}
+
+fn probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usize, entry_si: usize, footprint: rec.TextureDiffs, lams: rec.F64x4, u1: f64, u2: rec.Vec2f, sampler: usize, beta: rec.F64x4, ru: rec.F64x4, out_pi: usize, out_weight: usize, out_ru_scale: usize) -> i32 {
     let st_a: usize = mem.stack(32, 32)
     let rho_a: usize = mem.stack(32, 32)
     let chosen_si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
@@ -1448,7 +1472,8 @@ pub fn bssrdf_probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usiz
         return 0
     }
     let r: f64 = tabulated_bssrdf_sample_sr(tbl, st0, rho0, u2_x)
-    let r_max: f64 = tabulated_bssrdf_sample_sr(tbl, st0, rho0, 0.999)
+    let quantile = if sampler == 0 { 0.999 as f32 as f64 } else { 0.999 }
+    let r_max = tabulated_bssrdf_sample_sr(tbl, st0, rho0, quantile)
     let r_ge0: bool = r >= 0.0
     let r_lt: bool = r < r_max
     let rm_fin: bool = r_max < mem.f64_from_bits(0x7ff0000000000000)
@@ -1483,8 +1508,13 @@ pub fn bssrdf_probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usiz
     let dz_half: rec.Vec3f = linalg_shims.vec3_scale(dz, 0.5)
     let p_start: rec.Vec3f = linalg_shims.vec3_sub(mid_p, dz_half)
     let p_target: rec.Vec3f = linalg_shims.vec3_add(p_start, dz)
-    let u_res: f64 = film_camera.sampler_get_1d(sampler)
-    let prob: f64 = bssrdf_intersect_one(bvh_2, mat_id, p_start, p_target, u_res, chosen_si)
+    var prob: f64 = 0.0
+    if sampler == 0 {
+        prob = intersect_seeded(bvh_2, mat_id, p_start, p_target, segment_seed(p_start, p_target), chosen_si)
+    } else {
+        let u_res = film_camera.sampler_get_1d(sampler)
+        prob = bssrdf_intersect_one(bvh_2, mat_id, p_start, p_target, u_res, chosen_si)
+    }
     let si_sz: i64 = layout.SURFACE_INTERACTION_SIZE as i64
     if !(prob > 0.0) {
         return 0
@@ -1603,13 +1633,14 @@ pub fn bssrdf_probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usiz
         return 0
     }
     let denom: rec.F64x4 = splat4_b(prob * pdf0)
-    let wt: rec.F64x4 = vec.fdiv_f64x4(sp_acc_n, denom)
+    let wt = vec.fdiv_f64x4(vec.fmul_f64x4(beta, sp_acc_n), denom)
     let w_blk: i32 = spectrum.spec_is_black(wt)
     if w_blk != 0 {
         return 0
     }
     let vpdf0: rec.F64x4 = splat4_b(pdf0)
-    let ru_sc: rec.F64x4 = vec.with_f64x4_0(vec.fdiv_f64x4(pdf_acc_n, vpdf0), 1.0)
+    let scaled = vec.fdiv_f64x4(vec.fmul_f64x4(ru, pdf_acc_n), vpdf0)
+    let ru_sc = if sampler == 0 { scaled } else { vec.with_f64x4_0(scaled, 1.0) }
     codec.write_vec3f(cwo_p, ns_i)
     mem.copy(out_pi, chosen_si, si_sz as usize)
     codec.write_f64x4(out_weight, wt)

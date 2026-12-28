@@ -1236,7 +1236,7 @@ fn cloud_eval_density(med: usize, pm_c: rec.Vec3f) -> f64 {
     let pp0: rec.Vec3f = linalg_shims.vec3_scale(pm_c, cfreq)
     var pp: rec.Vec3f = rec.zero_vec3f()
     if cwisp > 0.0 {
-        let vomega0: f64 = 0.05 * cwisp
+        let vomega0: f64 = ((0.05 as f32) as f64) * cwisp
         var wi: i32 = 0
         var wpp: rec.Vec3f = pp0
         var vom: f64 = vomega0
@@ -1246,28 +1246,19 @@ fn cloud_eval_density(med: usize, pm_c: rec.Vec3f) -> f64 {
             let wqx: f64 = wq.x
             let wqy: f64 = wq.y
             let wqz: f64 = wq.z
-            let wxp: f64 = wqx + 0.0009765625
-            let wxm: f64 = wqx - 0.0009765625
-            let wyp: f64 = wqy + 0.0009765625
-            let wym: f64 = wqy - 0.0009765625
-            let wzp: f64 = wqz + 0.0009765625
-            let wzm: f64 = wqz - 0.0009765625
-            let nxp_w: f64 = linalg_shims.perlin_noise3(wxp, wqy, wqz)
-            let nxm_w: f64 = linalg_shims.perlin_noise3(wxm, wqy, wqz)
-            let nyp_w: f64 = linalg_shims.perlin_noise3(wqx, wyp, wqz)
-            let nym_w: f64 = linalg_shims.perlin_noise3(wqx, wym, wqz)
-            let nzp_w: f64 = linalg_shims.perlin_noise3(wqx, wqy, wzp)
-            let nzm_w: f64 = linalg_shims.perlin_noise3(wqx, wqy, wzm)
-            let gnx0: f64 = nxp_w - nxm_w
-            let gny0: f64 = nyp_w - nym_w
-            let gnz0: f64 = nzp_w - nzm_w
-            let gsc: f64 = vom * 512.0
-            let gnx: f64 = gnx0 * gsc
-            let gny: f64 = gny0 * gsc
-            let dvec: rec.Vec3f = linalg_shims.vec3_make(gnx, gny, gnz0 * gsc)
+            // v4 DNoise uses a forward difference with the original Float(.01f) increment.
+            let delta: f64 = (0.01 as f32) as f64
+            let n: f64 = linalg_shims.perlin_noise3(wqx, wqy, wqz)
+            let nx: f64 = linalg_shims.perlin_noise3(wqx + delta, wqy, wqz)
+            let ny: f64 = linalg_shims.perlin_noise3(wqx, wqy + delta, wqz)
+            let nz: f64 = linalg_shims.perlin_noise3(wqx, wqy, wqz + delta)
+            let dx: f64 = (nx - n) / delta
+            let dy: f64 = (ny - n) / delta
+            let dz: f64 = (nz - n) / delta
+            let dvec: rec.Vec3f = linalg_shims.vec3_make(vom * dx, vom * dy, vom * dz)
             let wpp1: rec.Vec3f = linalg_shims.vec3_add(wpp, dvec)
             let vom1: f64 = vom * 0.5
-            let vlam1: f64 = vlam * 1.99
+            let vlam1: f64 = vlam * ((1.99 as f32) as f64)
             let wi1: i32 = wi + 1
             if !(wi1 < 2) {
                 pp = wpp1
@@ -1291,7 +1282,7 @@ fn cloud_eval_density(med: usize, pm_c: rec.Vec3f) -> f64 {
         let nv: f64 = linalg_shims.perlin_noise3(lp.x, lp.y, lp.z)
         d_acc1 = d_acc + (om * nv)
         let om1: f64 = om * 0.5
-        let lam1: f64 = lam * 1.99
+        let lam1: f64 = lam * ((1.99 as f32) as f64)
         let fi1: i32 = fi + 1
         if !(fi1 < 5) {
             break

@@ -96,7 +96,7 @@ fn volume(text: usize, expected: f64) -> bool {
     return valid
 }
 
-// Reference means from v4, seed 0, one thread and full-precision PFM output.
+// Reference means from v4, seed 0 unless specified, one thread and full-precision PFM output.
 fn check_volume() -> bool {
     let text = mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 8 \"integer yresolution\" 6\nSampler \"halton\" \"integer pixelsamples\" 4\nIntegrator \"simplevolpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"f\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.5 .3 .1] \"rgb sigma_s\" [.1 .2 .4] \"float g\" .3\nCamera \"perspective\" \"float fov\" 32\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.45 0.63 0.8]\nMaterial \"interface\"\nMediumInterface \"f\" \"\"\nTranslate -0.1 0.2 2\nShape \"sphere\" \"float radius\" .9\n")
     return volume(text, 0.4661116347415373)
@@ -127,6 +127,11 @@ fn check_area() -> bool {
     return volume(text, 0.8341509236860374)
 }
 
+fn check_cloud() -> bool {
+    let text = mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 8 \"integer yresolution\" 6\nSampler \"halton\" \"integer pixelsamples\" 4\nIntegrator \"simplevolpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"f\" \"string type\" \"cloud\" \"rgb sigma_a\" [.5 .3 .1] \"rgb sigma_s\" [.1 .2 .4] \"float g\" .3 \"point3 p0\" [-1 -1 1] \"point3 p1\" [1 1 3]\nMediumInterface \"f\" \"f\"\nCamera \"perspective\" \"float fov\" 32\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.45 0.63 0.8]\n")
+    return volume(text, 0.4246890883231471)
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/delta_intervals"), event_intervals() as i32)
@@ -137,4 +142,5 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/simplevol_absorbed"), check_absorbed() as i32)
     ffi.lml_test_record(mem.literal("integrators/simplevol_grid"), check_grid() as i32)
     ffi.lml_test_record(mem.literal("integrators/simplevol_area"), check_area() as i32)
+    ffi.lml_test_record(mem.literal("integrators/simplevol_cloud"), check_cloud() as i32)
 }

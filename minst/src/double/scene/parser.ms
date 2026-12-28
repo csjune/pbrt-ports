@@ -2488,11 +2488,9 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                         if sss_ok != 0 {
                                                             let sa_pre0: rec.Vec3f = codec.read_vec3f(sss_sa)
                                                             let ss_pre0: rec.Vec3f = codec.read_vec3f(sss_ss)
-                                                            let sa_pre: rec.Vec3f = linalg_shims.vec3_scale(sa_pre0, sss_sc)
-                                                            let ss_pre: rec.Vec3f = linalg_shims.vec3_scale(ss_pre0, sss_sc)
                                                             sss_mode = 0
-                                                            f4_sss = sa_pre
-                                                            f5_sss = ss_pre
+                                                            f4_sss = sa_pre0
+                                                            f5_sss = ss_pre0
                                                             g_s = 0.0
                                                         } else {
                                                             let p_sa: usize = lexer.pl_find(pl, mem.literal("sigma_a"))
@@ -2505,11 +2503,9 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                                 let ss_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("sigma_s"), sss_def_ss)
                                                                 let ss_pl0_cs: usize = literal_rgb_space(pl, mem.literal("sigma_s"), rgb_cs)
                                                                 mem.store_usize(rgb1_slot, ss_pl0_cs)
-                                                                let sa_pl: rec.Vec3f = linalg_shims.vec3_scale(sa_pl0, sss_sc)
-                                                                let ss_pl: rec.Vec3f = linalg_shims.vec3_scale(ss_pl0, sss_sc)
                                                                 sss_mode = 0
-                                                                f4_sss = sa_pl
-                                                                f5_sss = ss_pl
+                                                                f4_sss = sa_pl0
+                                                                f5_sss = ss_pl0
                                                                 g_s = g_s0
                                                             } else {
                                                                 let has_rt: bool = tid_r >= 0
@@ -2522,21 +2518,20 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                                     let mfp_pl0: rec.Vec3f = lexer.pl_get_vec3(pl, mem.literal("mfp"), sss_one)
                                                                     let mfp_pl0_cs: usize = literal_rgb_space(pl, mem.literal("mfp"), rgb_cs)
                                                                     mem.store_usize(rgb1_slot, mfp_pl0_cs)
-                                                                    let mfp_pl: rec.Vec3f = linalg_shims.vec3_scale(mfp_pl0, sss_sc)
                                                                     sss_mode = 1
                                                                     f4_sss = rf_pl
-                                                                    f5_sss = mfp_pl
+                                                                    f5_sss = mfp_pl0
                                                                     g_s = g_s0
                                                                 } else {
-                                                                    let sa_def: rec.Vec3f = linalg_shims.vec3_scale(sss_def_sa, sss_sc)
-                                                                    let ss_def: rec.Vec3f = linalg_shims.vec3_scale(sss_def_ss, sss_sc)
                                                                     sss_mode = 0
-                                                                    f4_sss = sa_def
-                                                                    f5_sss = ss_def
+                                                                    f4_sss = sss_def_sa
+                                                                    f5_sss = sss_def_ss
                                                                     g_s = g_s0
                                                                 }
                                                             }
                                                         }
+                                                        // Scale the evaluated spectra, preserving the RGB inputs to the color transforms.
+                                                        mem.store_f64(f10, sss_sc)
                                                         mem.store_i32(f3, sss_mode)
                                                         codec.write_vec3f(f4, f4_sss)
                                                         codec.write_vec3f(f5, f5_sss)

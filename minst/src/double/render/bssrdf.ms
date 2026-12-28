@@ -727,19 +727,21 @@ fn bss_beam_diffusion_ss_fast(sigma_s: f64, sigma_a: f64, g: f64, eta: f64, r: f
     return ess_n / 100.0
 }
 
+// v4 uses single-precision strata for both Float widths. Share the same
+// log evaluation with SampleExponential before dividing by each extinction.
+fn fill_exponential_samples(samples: usize) {
+    var k: i32 = 0
+    while k < 100 {
+        let u = (k as f32 + 0.5 as f32) / 100.0 as f32
+        let sample = sampling.sample_exponential(u as f64, 1.0)
+        mem.store_f64(samples + k as usize * 8, sample)
+        k = k + 1
+    }
+}
+
 pub fn beam_diffusion_ms(sigma_s: f64, sigma_a: f64, g: f64, eta: f64, r: f64) -> f64 {
     let exp_samps: usize = mem.stack(800, 8)
-    var k: i32 = 0
-    loop {
-        let l: f64 = ffi.lml_log(1.0 - ((k as f64 + 0.5) as f32 / 100.0 as f32) as f64)
-        let nl: f64 = -l
-        mem.store_f64(exp_samps + k as i64 as usize * 8, nl)
-        let k1: i32 = k + 1
-        if !(k1 < 100) {
-            break
-        }
-        k = k1
-    }
+    fill_exponential_samples(exp_samps)
     let f1: f64 = fresnel_moment1(eta)
     let f2: f64 = fresnel_moment2(eta)
     let cPhi: f64 = 0.25 * ((-2.0 * f1) + 1.0)
@@ -749,17 +751,7 @@ pub fn beam_diffusion_ms(sigma_s: f64, sigma_a: f64, g: f64, eta: f64, r: f64) -
 
 pub fn beam_diffusion_ss(sigma_s: f64, sigma_a: f64, g: f64, eta: f64, r: f64) -> f64 {
     let exp_samps: usize = mem.stack(800, 8)
-    var k: i32 = 0
-    loop {
-        let l: f64 = ffi.lml_log(1.0 - ((k as f64 + 0.5) as f32 / 100.0 as f32) as f64)
-        let nl: f64 = -l
-        mem.store_f64(exp_samps + k as i64 as usize * 8, nl)
-        let k1: i32 = k + 1
-        if !(k1 < 100) {
-            break
-        }
-        k = k1
-    }
+    fill_exponential_samples(exp_samps)
     let v: f64 = bss_beam_diffusion_ss_fast(sigma_s, sigma_a, g, eta, r, exp_samps)
     return v
 }
@@ -794,7 +786,6 @@ fn compute_beam_diffusion_bssrdf(g_in: f64, eta_in: f64, tbl: usize) {
         rj = rj1
         rprev = rcur
     }
-    var ek: i32 = 0
     loop {
         let ev: f64 = spectrum.fast_exp((-8.0 * ri as f64) / 99.0)
         let om_ev: f32 = 1.0 as f32 - ev as f32
@@ -805,19 +796,9 @@ fn compute_beam_diffusion_bssrdf(g_in: f64, eta_in: f64, tbl: usize) {
             ri = ri1
             continue
         }
-        ek = 0
         break
     }
-    loop {
-        let el: f64 = ffi.lml_log(1.0 - ((ek as f64 + 0.5) as f32 / 100.0 as f32) as f64)
-        let enl: f64 = -el
-        mem.store_f64(exp_samps + ek as i64 as usize * 8, enl)
-        let ek1: i32 = ek + 1
-        if !(ek1 < 100) {
-            break
-        }
-        ek = ek1
-    }
+    fill_exponential_samples(exp_samps)
     let f1: f64 = fresnel_moment1(eta_in)
     let f2: f64 = fresnel_moment2(eta_in)
     let cPhi: f64 = 0.25 * ((-2.0 * f1) + 1.0)
@@ -1187,6 +1168,7 @@ fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx
     let eta_raw: f64 = mem.load_f64(mat + layout.PBRT_MATERIAL_ETA)
     let g_raw: f64 = mem.load_f64(mat + layout.PBRT_MATERIAL_PARAM1)
     let bflags: i32 = mem.load_i32(mat + layout.PBRT_MATERIAL_BAKED_FLAGS)
+    let scale = splat4_b(mem.load_f64(mat + layout.PBRT_MATERIAL_PARAM0))
     let tbl: usize = bssrdf_table_get_or_create(g_raw, eta_raw)
     if tbl == 0 {
         codec.write_f64x4(out_sigma_t, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
@@ -1227,7 +1209,7 @@ fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx
             mfp_v = mfp_dy
         }
         let rd_cl: rec.F64x4 = bss_clamp_nan4(rd_rm, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 })
-        let mfp_cl: rec.F64x4 = ffi.maxnum_v4f64(mfp_v, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
+        let mfp_cl: rec.F64x4 = ffi.maxnum_v4f64(vec.fmul_f64x4(scale, mfp_v), rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
         subsurface_from_diffuse(tbl, rd_cl, mfp_cl, sa_tmp, ss_tmp)
         let sa_r: rec.F64x4 = codec.read_f64x4(sa_tmp)
         let ss_r: rec.F64x4 = codec.read_f64x4(ss_tmp)
@@ -1267,8 +1249,8 @@ fn bss_eval_tabulated_params(mat: usize, textures: usize, p: rec.Vec3f, face_idx
         let ss_dy: rec.F64x4 = materials.unbounded_in_space(ss_dy_space, sg_c1, lams)
         ss_v = ss_dy
     }
-    let sa_cl: rec.F64x4 = ffi.maxnum_v4f64(sa_v, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
-    let ss_cl: rec.F64x4 = ffi.maxnum_v4f64(ss_v, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
+    let sa_cl: rec.F64x4 = ffi.maxnum_v4f64(vec.fmul_f64x4(scale, sa_v), rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
+    let ss_cl: rec.F64x4 = ffi.maxnum_v4f64(vec.fmul_f64x4(scale, ss_v), rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
     let st_s: rec.F64x4 = vec.fadd_f64x4(sa_cl, ss_cl)
     let st_ok0: rec.Flagx4 = vec.ogt_f64x4_to_flagx4(st_s, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
     let st_ok1: rec.Flagx4 = vec.olt_f64x4_to_flagx4(st_s, rec.F64x4 { x: mem.f64_from_bits(0x7ff0000000000000), y: mem.f64_from_bits(0x7ff0000000000000), z: mem.f64_from_bits(0x7ff0000000000000), w: mem.f64_from_bits(0x7ff0000000000000) })
@@ -1472,7 +1454,7 @@ fn probe_sample(bvh_2: usize, mat: usize, mat_id: i32, textures: usize, entry_si
         return 0
     }
     let r: f64 = tabulated_bssrdf_sample_sr(tbl, st0, rho0, u2_x)
-    let quantile = if sampler == 0 { 0.999 as f32 as f64 } else { 0.999 }
+    let quantile = 0.999 as f32 as f64
     let r_max = tabulated_bssrdf_sample_sr(tbl, st0, rho0, quantile)
     let r_ge0: bool = r >= 0.0
     let r_lt: bool = r < r_max

@@ -757,6 +757,23 @@ fn check_wavefront_subsurface_mix1() -> bool {
     return check_reference(text, 0.6686043490966161, false, true)
 }
 
+// A sphere admits both entry and exit intersections. The wavefront
+// reservoir depends on both endpoints, including diffusion-table rounding.
+fn check_wavefront_marble() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Marble\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.6708802042218546, false, true)
+}
+
+fn check_wavefront_scaled_mfp() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"rgb reflectance\" [.7 .3 .5] \"rgb mfp\" [.24 .15 .3] \"float eta\" 1.4 \"float scale\" 1.7\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.6583679608172841, false, true)
+}
+
+fn check_volpath_scaled_skin() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\" \"float scale\" 17\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.6182269135283099, false, false)
+}
+
 fn check_wavefront_mirror() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
     return check_reference(text, 0.6878041680902243, false, true)
@@ -865,6 +882,9 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_unused"), check_wavefront_subsurface_unused() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_mix0"), check_wavefront_subsurface_mix0() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_subsurface_mix1"), check_wavefront_subsurface_mix1() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_marble"), check_wavefront_marble() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_scaled_mfp"), check_wavefront_scaled_mfp() as i32)
+    ffi.lml_test_record(mem.literal("integrators/volpath_scaled_skin"), check_volpath_scaled_skin() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_mirror"), check_wavefront_mirror() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_layer"), check_bdpt_rough_layer() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_conductor"), check_bdpt_rough_conductor() as i32)

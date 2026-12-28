@@ -29,26 +29,6 @@ fn render_near(a: f64, b: f64, tol: f64) -> bool {
     return ad <= tol
 }
 
-fn average_red_24x16(img: usize) -> f64 {
-    var y: i32 = 0
-    var sy: f64 = 0.0
-    while !(y >= 16) {
-        var x: i32 = 0
-        var sx: f64 = sy
-        while !(x >= 24) {
-            let r_f: f32 = ffi.lml_img_get_channel(img, x, y, 0, 3)
-            let sx1: f64 = sx + r_f as f64
-            let x1: i32 = x + 1
-            x = x1
-            sx = sx1
-        }
-        let y1: i32 = y + 1
-        y = y1
-        sy = sx
-    }
-    return sy / 384.0
-}
-
 fn p5_begin(name: usize) {
     mem.store_usize(fixtures.p5_name(), name)
     mem.store_i32(fixtures.p5_ok(), 1)
@@ -490,20 +470,7 @@ fn check_p5_scatter(name: usize, source: usize, spp: i32, x: i32, y: i32, expect
                 if got != 0 {
                     let red_f32_: f32 = ffi.lml_img_get_channel(image_2, x, y, 0, 3)
                     let red: f64 = red_f32_ as f64
-                    let fog_point: bool = source == mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.15 0.15 0.15] \"rgb sigma_a\" [0.10 0.10 0.10]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n")
-                    let fog: bool = fog_point || (source == mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"))
-                    var close: bool = false
-                    if fog && (spp == 32) {
-                        let avg_r_: f64 = average_red_24x16(image_2)
-                        let r_lo_: bool = avg_r_ > 0.012
-                        let in_range: bool = r_lo_ && (avg_r_ < 0.035)
-                        close = in_range
-                    } else {
-                        let abs: f64 = ffi.fabs_f64(red - expected)
-                        let matches: bool = abs < 9.999999747378752e-06
-                        close = matches
-                    }
-                    p5_chk(close)
+                    p5_chk(ffi.fabs_f64(red - expected) < 1e-5)
                     ffi.lml_img_free(image_2)
                 } else {
                     visit_fail = true
@@ -876,10 +843,10 @@ pub fn test_phase5_all() {
     test_p5_hair()
     test_p5_media()
     test_p5_point()
-    check_p5_scatter(mem.literal("phase5/medium_first_scatter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.15 0.15 0.15] \"rgb sigma_a\" [0.10 0.10 0.10]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n"), 32, 16, 4, 0.01726633869111538)
-    check_p5_scatter(mem.literal("phase5/medium_triangle_shadow"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 32, 16, 4, 0.014759238809347153)
+    check_p5_scatter(mem.literal("phase5/medium_first_scatter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.15 0.15 0.15] \"rgb sigma_a\" [0.10 0.10 0.10]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n"), 32, 16, 4, 0.022477807477116585)
+    check_p5_scatter(mem.literal("phase5/medium_triangle_shadow"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 32, 16, 4, 0.019517522305250168)
     check_p5_scatter(mem.literal("phase5/subsurface_filter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 16 \"integer yresolution\" 16\nLookAt 0 0 -4 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 35\nIntegrator \"volpath\" \"integer maxdepth\" 1\nSampler \"halton\" \"integer pixelsamples\" 1\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1]\nTexture \"skin\" \"spectrum\" \"checkerboard\" \"float uscale\" 128 \"float vscale\" 128 \"rgb tex1\" [.125 .125 .125] \"rgb tex2\" [.875 .875 .875]\nMaterial \"subsurface\" \"texture reflectance\" \"skin\" \"rgb mfp\" [.04 .04 .04] \"float eta\" 1.33\nShape \"sphere\"\n"), 1, 5, 6, 0.8506495356559753)
-    check_p5_scatter(mem.literal("phase5/triangle_shadow_cpu"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 1, 9, 6, 0.0)
+    check_p5_scatter(mem.literal("phase5/triangle_shadow_cpu"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 1, 9, 6, 0.22217299044132233)
     test_p5_volpath_wf()
     test_p5_reg_media()
     test_p5_reg_hair_inf()

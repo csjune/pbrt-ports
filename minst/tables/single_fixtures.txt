@@ -117,7 +117,7 @@ PackedBits {
     0x3eb15fb0, 0x3f341685, 0x3f7e194f, 0x3e94634d, 0x3d6ad69e,
 
     // v4_shadow at 1320 (5 x 32 bits)
-    0x3f09fb93, 0x3f500147, 0x3f44fbcb, 0x3ebc0846, 0x3f405428,
+    0x3f7110e0, 0x3f20419f, 0x3d8157c3, 0x3f1549a4, 0x3e8cbefd,
 
     // wide_knots at 1340 (2 x 32 bits)
     0xb3800000, 0x3f800000,

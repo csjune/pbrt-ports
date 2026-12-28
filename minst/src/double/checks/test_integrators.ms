@@ -333,7 +333,50 @@ fn report_gaussian() -> bool {
     return function_case(text, expected, true, false)
 }
 
-fn option_case(text: usize, sampler: i32, sppm: i32, flags: i32) -> bool {
+// Start at Sobol dimension two. Choosing and sampling a point light
+// consumes three dimensions. Only unblocked media need two more,
+// regardless of the number of interfaces crossing the shadow ray.
+fn shadow_dimensions(text: usize, medium: i32, dimension: i32, blocked: bool) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    var valid = read_scene(sc, text) && scene.scene_finalize(sc) != 0
+    if valid {
+        let sampler = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+        film_camera.sampler_init(sampler, 3, 8, 7)
+        film_camera.sampler_set_resolution(sampler, 8, 8)
+        film_camera.sampler_start_pixel(sampler, 4, 4, 0, 2)
+        let w = rec.F64x4 { x: 500.0, y: 525.0, z: 550.0, w: 575.0 }
+        let ones = rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+        let wo = rec.Vec3f { x: 0.0, y: 0.0, z: -1.0 }
+        let result = volpath.volpath_sample_ld(sc, 0, rec.zero_vec3f(), wo, medium, 0.0, w, sampler, ones, ones)
+        valid = mem.load_i32(sampler + layout.PBRT_SAMPLER_DIMENSION) == dimension
+        valid = valid && (if blocked { result.x == 0.0 } else { result.x > 0.0 })
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
+fn check_shadow_vacuum() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.001 .001 .001] \"rgb sigma_s\" [.003 .003 .003]\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 8]\nTranslate 5 0 2\nShape \"sphere\"\n")
+    return shadow_dimensions(text, -1, 5, false)
+}
+
+fn check_shadow_medium() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.001 .001 .001] \"rgb sigma_s\" [.003 .003 .003]\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 8]\nTranslate 5 0 2\nShape \"sphere\"\n")
+    return shadow_dimensions(text, 0, 7, false)
+}
+
+fn check_shadow_blocked() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.001 .001 .001] \"rgb sigma_s\" [.003 .003 .003]\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 8]\nTranslate 0 0 2\nShape \"sphere\"\n")
+    return shadow_dimensions(text, 0, 5, true)
+}
+
+fn check_shadow_interfaces() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.001 .001 .001] \"rgb sigma_s\" [.003 .003 .003]\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 8]\nMaterial \"interface\"\nMediumInterface \"fog\" \"\"\nTranslate 0.25 0 2\nShape \"sphere\"\nTranslate 0 0 4\nShape \"sphere\"\n")
+    return shadow_dimensions(text, -1, 7, false)
+}
+
+fn option_case(text: usize, sampler: i32, sppm: i32, flags: i32, global_seed: i32) -> bool {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
     mem.store_i32(sc + layout.PBRT_SCENE_SEED, 7)
@@ -341,6 +384,7 @@ fn option_case(text: usize, sampler: i32, sppm: i32, flags: i32) -> bool {
     var valid = read_scene(sc, text)
     if valid {
         valid = mem.load_i32(sc + layout.PBRT_SCENE_SEED) == sampler
+        valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED) == global_seed
         valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED) == sppm
         valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_DISABLED_JITTER_MASK) == flags
     }
@@ -350,15 +394,15 @@ fn option_case(text: usize, sampler: i32, sppm: i32, flags: i32) -> bool {
 
 fn option_precedence() -> bool {
     let prefix = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"independent\" \"integer seed\" 5\nIntegrator \"sppm\"\nOption \"seed\" 4\nOption \"disablePixelJitter\" false\nWorldBegin\n")
-    if !option_case(prefix, 5, 4, 2) {
+    if !option_case(prefix, 5, 4, 2, 4) {
         return false
     }
     let explicit = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nOption \"seed\" 10\nSampler \"halton\" \"integer seed\" 0\nIntegrator \"sppm\" \"integer seed\" 11\nOption \"seed\" 8\nOption \"disablewavelengthjitter\" false\nWorldBegin\n")
-    if !option_case(explicit, 0, 11, 1) {
+    if !option_case(explicit, 0, 11, 1, 8) {
         return false
     }
     let repeated = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"halton\" \"integer seed\" 4\nIntegrator \"sppm\" \"integer seed\" 13\nSampler \"zsobol\"\nIntegrator \"sppm\"\nWorldBegin\n")
-    return option_case(repeated, 7, 7, 3)
+    return option_case(repeated, 7, 7, 3, 7)
 }
 
 fn displaced_triangles(scale: f64) -> i32 {
@@ -723,6 +767,10 @@ fn check_forced_wavefront() -> bool {
 pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/wavefront_force_diffuse_conflict"), check_forced_wavefront() as i32)
     rgb2spec_init.colorspace_init_builtins()
+    ffi.lml_test_record(mem.literal("integrators/shadow_vacuum"), check_shadow_vacuum() as i32)
+    ffi.lml_test_record(mem.literal("integrators/shadow_medium"), check_shadow_medium() as i32)
+    ffi.lml_test_record(mem.literal("integrators/shadow_blocked"), check_shadow_blocked() as i32)
+    ffi.lml_test_record(mem.literal("integrators/shadow_interfaces"), check_shadow_interfaces() as i32)
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
     ffi.lml_test_record(mem.literal("integrators/displacement_scale"), displacement_scale() as i32)
     ffi.lml_test_record(mem.literal("integrators/force_diffuse_path"), diffuse_path() as i32)

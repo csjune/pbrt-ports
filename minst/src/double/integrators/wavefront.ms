@@ -541,6 +541,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                                     mem.store_i32(n_sh_p, nsh + 1)
                                     let sh: usize = sh_q + nsh as i64 as usize * layout.WF_SHADOW_ITEM_SIZE
                                     mem.store_i32(sh + layout.WF_SHADOW_ITEM_PATH_ID, pid)
+                                    mem.store_i32(sh + layout.WF_SHADOW_ITEM_DEPTH, depth)
                                     codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_ORIGIN, mpt)
                                     codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_DIRECTION, srd)
                                     mem.store_f64(sh + layout.WF_SHADOW_ITEM_TIME, 0.9999)
@@ -980,6 +981,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                                         mem.store_i32(n_sh_p, nsh + 1)
                                         let sh: usize = sh_q + nsh as i64 as usize * layout.WF_SHADOW_ITEM_SIZE
                                         mem.store_i32(sh + layout.WF_SHADOW_ITEM_PATH_ID, pid)
+                                        mem.store_i32(sh + layout.WF_SHADOW_ITEM_DEPTH, depth)
                                         codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_ORIGIN, sray.origin)
                                         codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_DIRECTION, sray.direction)
                                         mem.store_f64(sh + layout.WF_SHADOW_ITEM_TIME, stm)
@@ -1105,7 +1107,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
     }
 }
 
-fn wf_stage_trace_shadows(sc: usize, states: usize, sh_q: usize, n_sh: i32, has_iface: i32, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize) {
+fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usize, n_sh: i32, has_iface: i32, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize) {
     let s_si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
     let mcache: usize = mem.stack(layout.MED_RAY_CACHE_SIZE, 32)
@@ -1197,7 +1199,12 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sh_q: usize, n_sh: i32, has_
                             break
                         }
                         if !rng_ok {
-                            sampling.seed_shadow_rng(rng, lro0, lrd0)
+                            // The path state may already have advanced to the next bounce.
+                            let depth = mem.load_i32(sh + layout.WF_SHADOW_ITEM_DEPTH)
+                            let px = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_X)
+                            let py = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_Y)
+                            let seed = mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED)
+                            sampling.seed_shadow_rng(rng, lro0, lrd0, px, py, sample_index, depth, seed)
                         }
                         let lrd_u: rec.Vec3f = linalg_shims.vec3_normalize(lrd)
                         let seg_tmax: f64 = seg_tmax_r * dlen
@@ -1674,7 +1681,7 @@ fn wf_pool_worker(wstart: i64, wend: i64, tid: i32, vctx: usize) {
                 }
                 let n_sh: i32 = mem.load_i32(n_sh_a)
                 if n_sh > 0 {
-                    wf_stage_trace_shadows(sc, slab, sh_q, n_sh, has_iface, tile_acc_d, tile_acc_t, tile_acc_med)
+                    wf_stage_trace_shadows(sc, slab, s_idx, sh_q, n_sh, has_iface, tile_acc_d, tile_acc_t, tile_acc_med)
                 }
                 let n_nxt: i32 = mem.load_i32(n_next_a)
                 n_cur = n_nxt

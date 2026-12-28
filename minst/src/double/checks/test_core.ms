@@ -2246,25 +2246,39 @@ fn test_volpath_rng() {
     let te: rec.Flagx4 = vec.eq_i32x4_to_flagx4(vec.bitcast_f32x4_to_i32x4(vec.fptrunc_f64x4_to_f32x4(tr)), rec.I32x4 { x: 1065353216, y: 1061641712, z: 1052530480, w: 0 })
     c_check(vec.pack_flagx4(te) == 15)
     sampling.seed_medium_rng(seg, 0.25, 0.75)
-    sampling.seed_shadow_rng(sh, rec.Vec3f { x: 1.0, y: -2.0, z: 0.5 }, rec.Vec3f { x: 0.5, y: -0.0, z: -1.0 })
+    let origin = rec.Vec3f { x: 1.0, y: -2.0, z: 0.5 }
+    let direction = rec.Vec3f { x: 0.5, y: -0.0, z: -1.0 }
+    // Direct v4 RNG(Hash(o), Hash(d) ^ Hash(x, y, sample, depth, seed)).
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 19, 2, -7)
+    let expected = mem.stack(40, 8)
+    mem.store_i64(expected + 0, 4603951149677483216)
+    mem.store_i64(expected + 8, 4606163185546587556)
+    mem.store_i64(expected + 16, 4604749431547071991)
+    mem.store_i64(expected + 24, 4601524015784051388)
+    mem.store_i64(expected + 32, 4605909073222914324)
     var i: i64 = 0
     loop {
         let a: f64 = film_camera.rng_uniform_f32(seg)
         let b: f64 = film_camera.rng_uniform_f32(sh)
-        let a0_: bool = a >= 0.0
-        let a1_: bool = a < 1.0
-        let b0_: bool = b >= 0.0
-        let b1_: bool = b < 1.0
-        let aok_: bool = a0_ && a1_
-        let bok_: bool = b0_ && b1_
-        c_check(aok_)
-        c_check(bok_)
+        c_check(a >= 0.0 && a < 1.0)
+        c_check(mem.f64_bits(b) == mem.load_u64(expected + i as usize * 8))
         let next: i64 = i + 1
         if !(next as u64 < 5 as u64) {
             break
         }
         i = next
     }
+    // Exercise each key independently without changing the ray.
+    sampling.seed_shadow_rng(sh, origin, direction, 11, 31, 19, 2, -7)
+    c_check(mem.f64_bits(film_camera.rng_uniform_f32(sh)) == 4576224893048216985)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 32, 19, 2, -7)
+    c_check(mem.f64_bits(film_camera.rng_uniform_f32(sh)) == 4594237841193739723)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 20, 2, -7)
+    c_check(mem.f64_bits(film_camera.rng_uniform_f32(sh)) == 4601792587522703594)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 19, 3, -7)
+    c_check(mem.f64_bits(film_camera.rng_uniform_f32(sh)) == 4606562450354867840)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 19, 2, -6)
+    c_check(mem.f64_bits(film_camera.rng_uniform_f32(sh)) == 4605914651458844363)
     c_end()
 }
 

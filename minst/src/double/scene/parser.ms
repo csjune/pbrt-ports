@@ -6016,6 +6016,8 @@ fn select_seed(pl: usize, target: usize, present: usize) {
 
 fn resolve_seeds(ctx: usize, sc: usize) {
     let seed = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_DEFAULT_SEED)
+    // Wavefront shadow streams use the global option, even with a sampler-specific seed.
+    mem.store_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED, seed)
     if mem.load_u8(ctx + layout.PBRT_PARSE_CTX_HAS_SAMPLER_SEED) == 0 {
         mem.store_i32(sc + layout.PBRT_SCENE_SEED, seed)
     }

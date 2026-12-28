@@ -7,22 +7,29 @@ use std.native as mem
 use tables.samples
 use tables.storage as data
 
-// VolPath seeds the segment PCG with two distinct four-byte keys. Both
-// inputs are [0,1) samples (including +0), not widened integers or seeds.
+// Hash each sample at its original precision. Both inputs can be +0.
 pub fn seed_medium_rng(rng: usize, u0: f32, u1: f32) {
     let seq: i64 = ffi.lml_hash_f32(u0, 0)
     let offset: i64 = ffi.lml_hash_f32(u1, 0)
     ffi.lml_rng_set_sequence(rng, seq, offset)
 }
 
-// Each shadow key is exactly three FP32 components, including signed zero.
-// Store as Vec3f, not a padded SIMD vector or a chain of seeded hashes.
-pub fn seed_shadow_rng(rng: usize, o: rec.Vec3f, d: rec.Vec3f) {
+// Wavefront cannot advance a sampler from a deferred shadow queue.
+// Hash three unpadded coordinates (including signed zero) and the same
+// five consecutive signed 32-bit values as v4, independent of tile order.
+pub fn seed_shadow_rng(rng: usize, o: rec.Vec3f, d: rec.Vec3f, x: i32, y: i32, sample_index: i32, depth: i32, seed: i32) {
+    let path = mem.stack(20, 8)
+    mem.store_i32(path, x)
+    mem.store_i32(path + 4, y)
+    mem.store_i32(path + 8, sample_index)
+    mem.store_i32(path + 12, depth)
+    mem.store_i32(path + 16, seed)
+    let path_hash = ffi.lml_murmur_hash64a(path, 20, 0)
     let key: usize = mem.stack(layout.VEC3F_SIZE, 8)
     codec.write_vec3f(key, o)
     let seq: i64 = ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0)
     codec.write_vec3f(key, d)
-    let offset: i64 = ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0)
+    let offset = ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0) ^ path_hash
     ffi.lml_rng_set_sequence(rng, seq, offset)
 }
 

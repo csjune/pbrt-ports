@@ -365,7 +365,11 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                     break
                 }
                 if !rng_ready {
-                    sampling.seed_shadow_rng(rng, lro0, lrd0)
+                    // A vacuum or opaque blocker consumes no shadow samples.
+                    // Keep this stream across the remaining medium boundaries.
+                    let u0 = film_camera.sampler_get_1d(samp)
+                    let u1 = film_camera.sampler_get_1d(samp)
+                    sampling.seed_medium_rng(rng, u0, u1)
                 }
                 let lrd_unit: rec.Vec3f = media.majorant_unit(lrd, dlen)
                 let seg_tmax_n: f64 = seg_tmax_raw * dlen
@@ -599,7 +603,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
     return vec.fdiv_f64x4(c2, vden)
 }
 
-fn volpath_sample_ld(sc: usize, si_ptr: usize, p_med: rec.Vec3f, wo_med: rec.Vec3f, med_id: i32, g_med: f64, lams: rec.F64x4, samp: usize, beta: rec.F64x4, r_p: rec.F64x4) -> rec.F64x4 {
+pub fn volpath_sample_ld(sc: usize, si_ptr: usize, p_med: rec.Vec3f, wo_med: rec.Vec3f, med_id: i32, g_med: f64, lams: rec.F64x4, samp: usize, beta: rec.F64x4, r_p: rec.F64x4) -> rec.F64x4 {
     let acc_d: usize = mem.stack(layout.PBRT_NANO_VDB_ACCESSOR_SIZE, 8)
     let acc_t: usize = mem.stack(layout.PBRT_NANO_VDB_ACCESSOR_SIZE, 8)
     let acc_med: usize = mem.stack(4, 4)

@@ -2217,7 +2217,10 @@ fn test_volpath_rng() {
     let te: rec.Flagx4 = vec.eq_i32x4_to_flagx4(vec.bitcast_f32x4_to_i32x4(tr), rec.I32x4 { x: 1065353216, y: 1061641712, z: 1052530480, w: 0 })
     c_check(vec.pack_flagx4(te) == 15)
     sampling.seed_medium_rng(seg, 0.25 as f32, 0.75 as f32)
-    sampling.seed_shadow_rng(sh, rec.Vec3f { x: 1.0 as f32, y: -2.0 as f32, z: 0.5 as f32 }, rec.Vec3f { x: 0.5 as f32, y: -0.0 as f32, z: -1.0 as f32 })
+    let origin = rec.Vec3f { x: 1.0 as f32, y: -2.0 as f32, z: 0.5 as f32 }
+    let direction = rec.Vec3f { x: 0.5 as f32, y: -0.0 as f32, z: -1.0 as f32 }
+    // Direct v4 RNG(Hash(o), Hash(d) ^ Hash(x, y, sample, depth, seed)).
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 19, 2, -7)
     var i: i64 = 0
     loop {
         let a: f32 = film_camera.rng_uniform_f32(seg)
@@ -2230,6 +2233,17 @@ fn test_volpath_rng() {
         }
         i = next
     }
+    // Exercise each key independently without changing the ray.
+    sampling.seed_shadow_rng(sh, origin, direction, 11, 31, 19, 2, -7)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1064593698)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 32, 19, 2, -7)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1058006897)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 20, 2, -7)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1016601873)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 19, 3, -7)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1064669904)
+    sampling.seed_shadow_rng(sh, origin, direction, 10, 31, 19, 2, -6)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1056350500)
     c_end()
 }
 

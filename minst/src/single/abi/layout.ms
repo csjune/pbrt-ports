@@ -1377,6 +1377,7 @@ pub const PBRT_SCENE_GRID_WIDTH: usize = 764
 pub const PBRT_SCENE_DISABLE_STRATIFIED_JITTER: usize = 768
 pub const PBRT_SCENE_DISABLED_JITTER_MASK: usize = 772
 pub const PBRT_SCENE_REGULARIZE: usize = 776
+pub const PBRT_SCENE_OPTIONS_SEED: usize = 780
 pub const PBRT_SCENE_INTEGRATOR_NAME: usize = 784
 pub const PBRT_SCENE_FUNCTION_NAME: usize = 792
 pub const PBRT_SCENE_FUNCTION_OUTPUT: usize = 800
@@ -1926,6 +1927,7 @@ pub const WF_SHADOW_ITEM_RU: usize = 64
 pub const WF_SHADOW_ITEM_TOTAL_LIGHT_PDF: usize = 80
 pub const WF_SHADOW_ITEM_SCATTERING_PDF: usize = 84
 pub const WF_SHADOW_ITEM_IS_DELTA: usize = 88
+pub const WF_SHADOW_ITEM_DEPTH: usize = 92
 pub const WF_SHADOW_ITEM_SIZE: usize = 96
 
 pub const WORKER_CTX_GAMUT: usize = 0

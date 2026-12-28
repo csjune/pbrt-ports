@@ -69,14 +69,15 @@ TEST(ThreadLocal, Consistency) {
 
     std::vector<AsyncJob<int> *> jobs;
     for (int i = 0; i < 100; ++i) {
-        jobs.push_back(RunAsync([&]() {
+        // The job can run after the loop has advanced or finished.
+        jobs.push_back(RunAsync([&tids, &busywork, i]() {
             EXPECT_EQ(std::this_thread::get_id(), tids.Get());
             busywork(i);
             return i;
         }));
     }
     for (int i = 0; i < 100; ++i)
-        (void)jobs[i]->GetResult();
+        EXPECT_EQ(i, jobs[i]->GetResult());
 
     ParallelFor(0, 1000, [&](int64_t index) {
         EXPECT_EQ(std::this_thread::get_id(), tids.Get());

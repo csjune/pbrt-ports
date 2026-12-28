@@ -117,12 +117,15 @@ inline int _cpp_run_tests(const char *filter = nullptr) {
         instantiated = true;
         for (auto &fn : lazy_instantiators()) fn();
     }
+    // Preserve the last test name in CI logs even if the runner times out.
+    const bool reportProgress = getenv("CI") != nullptr;
     int run = 0, passed = 0, failed = 0;
     for (const auto &tc : registry()) {
         char full[256];
         snprintf(full, sizeof(full), "%s.%s", tc.suite.c_str(), tc.name.c_str());
         if (!_match_filter(full, filter)) continue;
         ++run;
+        if (reportProgress) fprintf(stderr, "[ RUN      ] %s\n", full);
         TestResult &res = current_result();
         res.failed = false;
         Test *t = tc.factory();

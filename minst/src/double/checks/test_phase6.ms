@@ -779,7 +779,7 @@ fn t_p6_cam_lights() {
     let kd_rest: bool = p6_near(rz_rest, rz_far, 9.999999747378752e-5)
     p6_check(kd_rest)
     rgb2spec_init.colorspace_init_builtins()
-    let rwf_ok: i32 = scene_files.write_text(mem.literal("build/test_p6_rc_wf.pbrt"), mem.literal("Camera \"realistic\" \"string lensfile\" \"build/test_p6_lens.dat\" \"float aperturediameter\" 10 \"float focusdistance\" 10\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [ 1.0 1.0 1.0 ]\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nTranslate 0 0 4\nShape \"sphere\" \"float radius\" 1.0\n"))
+    let rwf_ok: i32 = scene_files.write_text(mem.literal("build/test_p6_rc_wf.pbrt"), mem.literal("Camera \"realistic\" \"string lensfile\" \"test_p6_lens.dat\" \"float aperturediameter\" 10 \"float focusdistance\" 10\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [ 1.0 1.0 1.0 ]\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nTranslate 0 0 4\nShape \"sphere\" \"float radius\" 1.0\n"))
     p6_check(rwf_ok != 0)
     scene.scene_init(sc_p)
     let pp_ok: i32 = parser.parse_scene_file(mem.literal("build/test_p6_rc_wf.pbrt"), sc_p)

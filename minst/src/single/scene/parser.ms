@@ -2715,12 +2715,112 @@ fn instance_transform(ctx: usize, world_from_instance: usize, out: usize) {
     animated.compose(base, ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER, out)
 }
 
+// A projection can name an aspect ratio independently of the film. A valid
+// screenwindow always takes precedence, in either parameter order.
+fn read_camera_window(ctx: usize, pl: usize) {
+    let count = mem.stack(4, 4)
+    let aspect = lexer.pl_get_floats(pl, mem.literal("frameaspectratio"), count)
+    if aspect != 0 && mem.load_i32(count) != 1 {
+        mem.store_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR, mem.literal("frameaspectratio requires one value.\n"))
+        return
+    }
+    let window = lexer.pl_get_floats(pl, mem.literal("screenwindow"), count)
+    if window != 0 && mem.load_i32(count) == 4 {
+        mem.store_i32(ctx + layout.PBRT_PARSE_CTX_HAS_SCREEN_WINDOW, 1)
+        mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_X0, mem.load_f32(window))
+        mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_X1, mem.load_f32(window + 4))
+        mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y0, mem.load_f32(window + 8))
+        mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y1, mem.load_f32(window + 12))
+        return
+    }
+    if window != 0 {
+        args_log.err_value(mem.literal("screenwindow requires four values. Using the frame aspect ratio.\n"))
+    }
+    if aspect == 0 {
+        return
+    }
+    let frame = mem.load_f32(aspect)
+    if frame == 0.0 {
+        mem.store_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR, mem.literal("frameaspectratio cannot be zero.\n"))
+        return
+    }
+    let x = if frame > 1.0 { frame } else { 1.0 as f32 }
+    let y = if frame > 1.0 { 1.0 as f32 } else { 1.0 as f32 / frame }
+    if x - x != 0.0 || y - y != 0.0 {
+        mem.store_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR, mem.literal("frameaspectratio produced a non-finite camera window.\n"))
+        return
+    }
+    mem.store_i32(ctx + layout.PBRT_PARSE_CTX_HAS_SCREEN_WINDOW, 1)
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_X0, -x)
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_X1, x)
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y0, -y)
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y1, y)
+}
+
+// v4 constructs only the final camera. Save a pending error or the resolved
+// lens path while this file's directory and parameter arena are still live.
+// Replacing a camera discards both its validation state and its lens path.
+fn read_camera_parameters(ctx: usize, name: usize, pl: usize) {
+    let error = ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR
+    let path = ctx + layout.PBRT_PARSE_CTX_CAMERA_LENS_PATH
+    ffi.lml_free(mem.load_usize(path))
+    mem.store_usize(path, 0)
+    mem.store_usize(error, 0)
+    mem.store_i32(ctx + layout.PBRT_PARSE_CTX_HAS_SCREEN_WINDOW, 0)
+    let kind = ctx + layout.PBRT_PARSE_CTX_CAMERA_KIND
+    var fov = lexer.pl_get_float(pl, mem.literal("fov"), 90.0)
+    if name != 0 && ffi.lml_str_eq(name, mem.literal("perspective")) != 0 {
+        mem.store_i32(kind, 0)
+        read_camera_window(ctx, pl)
+    } else if name != 0 && ffi.lml_str_eq(name, mem.literal("orthographic")) != 0 {
+        mem.store_i32(kind, 1)
+        read_camera_window(ctx, pl)
+    } else if name != 0 && ffi.lml_str_eq(name, mem.literal("spherical")) != 0 {
+        mem.store_i32(kind, 2)
+        let mapping = lexer.pl_get_str(pl, mem.literal("mapping"), mem.literal("equalarea"))
+        if ffi.lml_str_eq(mapping, mem.literal("equirectangular")) != 0 {
+            fov = -1.0
+        } else if ffi.lml_str_eq(mapping, mem.literal("equalarea")) != 0 {
+            fov = 0.0
+        } else {
+            mem.store_usize(error, mem.literal("Unknown spherical camera mapping. Expected equalarea or equirectangular.\n"))
+        }
+    } else if name != 0 && ffi.lml_str_eq(name, mem.literal("realistic")) != 0 {
+        mem.store_i32(kind, 3)
+        let file = lexer.pl_get_str(pl, mem.literal("lensfile"), 0)
+        if file == 0 || mem.load_u8(file) == 0 {
+            mem.store_usize(error, mem.literal("Realistic camera requires a lensfile.\n"))
+        } else {
+            let directory = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
+            let full = scene.path_join_alloc(directory, file)
+            if full == 0 {
+                mem.store_usize(error, mem.literal("Could not resolve realistic camera lensfile.\n"))
+            }
+            mem.store_usize(path, full)
+        }
+        mem.store_f32(ctx + layout.PBRT_PARSE_CTX_APERTURE_DIAMETER, lexer.pl_get_float(pl, mem.literal("aperturediameter"), 1.0))
+        mem.store_f32(ctx + layout.PBRT_PARSE_CTX_FOCUS_DISTANCE, lexer.pl_get_float(pl, mem.literal("focusdistance"), 10.0))
+    } else {
+        mem.store_usize(error, mem.literal("Unknown camera type.\n"))
+    }
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_CAMERA_FOV, fov)
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_LENS_RADIUS, lexer.pl_get_float(pl, mem.literal("lensradius"), 0.0))
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_FOCAL_DISTANCE, lexer.pl_get_float(pl, mem.literal("focaldistance"), 1e6))
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_OPEN, lexer.pl_get_float(pl, mem.literal("shutteropen"), 0.0))
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_CLOSE, lexer.pl_get_float(pl, mem.literal("shutterclose"), 1.0))
+}
+
 fn commit_camera_film(ctx: usize) -> i32 {
     let cs0 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_OPEN)
     let cs1 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_CLOSE)
     let exposure = cs1 - cs0
     if !(exposure > 0.0) {
         args_log.err_value(mem.literal("Camera shutter does not open. shutterclose must exceed shutteropen.\n"))
+        return 0
+    }
+    let camera_error = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_ERROR)
+    if camera_error != 0 {
+        args_log.err_value(camera_error)
         return 0
     }
     let render_from_camera: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
@@ -2840,8 +2940,21 @@ fn commit_camera_film(ctx: usize) -> i32 {
     mem.store_i32(sc_film + layout.PBRT_FILM_FLAGS, fk_v)
     let fo: rec.FilmOptions = codec.read_film_options(ctx + layout.PBRT_PARSE_CTX_FILM_OPTIONS)
     codec.write_film_options(sc_film + layout.PBRT_FILM_OPTIONS, fo)
+    var ck = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_CAMERA_KIND)
+    if ck == 3 {
+        let file = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_LENS_PATH)
+        let aperture = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_APERTURE_DIAMETER)
+        let focus = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FOCUS_DISTANCE)
+        // Compute the exit pupil once, using the final film dimensions.
+        let diagonal = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FILM_DIAGONAL)
+        let lens = realistic_cam.realistic_lens_load_film(file, aperture, focus, diagonal)
+        if lens < 0 {
+            args_log.err_value(mem.literal("Could not read realistic camera lensfile.\n"))
+            return 0
+        }
+        ck = lens + 3
+    }
     let sc_cam: usize = sc + layout.PBRT_SCENE_CAMERA
-    let ck: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_CAMERA_KIND)
     let cfov: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_CAMERA_FOV)
     let clr: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_LENS_RADIUS)
     let cfd: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FOCAL_DISTANCE)
@@ -2866,11 +2979,6 @@ fn commit_camera_film(ctx: usize) -> i32 {
     mem.store_usize(pending, 0)
     let world_origin: rec.Vec3f = render_origin(ctx)
     codec.write_vec3f(sc_cam + layout.PBRT_CAMERA_RENDER_ORIGIN, world_origin)
-    if ck >= 3 {
-        let rc_lid_wb: i32 = ck - 3
-        let f_diag_wb: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FILM_DIAGONAL)
-        realistic_cam.realistic_lens_set_diagonal(rc_lid_wb, f_diag_wb)
-    }
     let ik_c: i32 = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
     let is_mlt_c: bool = ik_c == 8
     let mpp_v: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_MLT_MUTATIONS_PER_PIXEL)
@@ -6466,74 +6574,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     exit_tok_loop = 1
                                     break
                                 }
-                                let is_ortho: i32 = ffi.lml_str_eq(cam_t, mem.literal("orthographic"))
-                                let is_sph: i32 = ffi.lml_str_eq(cam_t, mem.literal("spherical"))
-                                let is_real: i32 = ffi.lml_str_eq(cam_t, mem.literal("realistic"))
-                                let ck0: i32 = if false { 0 } else { 0 }
-                                let bo: bool = is_ortho != 0
-                                let bs: bool = is_sph != 0
-                                let br: bool = is_real != 0
-                                let ck2: i32 = if bs { 2 } else { if bo { 1 } else { ck0 } }
-                                let ckp: usize = ctx + layout.PBRT_PARSE_CTX_CAMERA_KIND
-                                if br {
-                                    let lf_s: usize = lexer.pl_get_str(pl, mem.literal("lensfile"), 0)
-                                    let ap_d: f32 = lexer.pl_get_float(pl, mem.literal("aperturediameter"), 1.0 as f32)
-                                    let f_dst: f32 = lexer.pl_get_float(pl, mem.literal("focusdistance"), 10.0 as f32)
-                                    var lid_rc: i32 = 0
-                                    if lf_s != 0 {
-                                        let rc_cd: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CURRENT_DIR)
-                                        let rc_full: usize = scene.path_join_alloc(rc_cd, lf_s)
-                                        let lid_j: i32 = realistic_cam.realistic_lens_load(rc_full, ap_d, f_dst)
-                                        ffi.lml_free(rc_full)
-                                        lid_rc = lid_j
-                                    } else {
-                                        let lid_n: i32 = realistic_cam.realistic_lens_load(0, ap_d, f_dst)
-                                        lid_rc = lid_n
-                                    }
-                                    let lid_ok: bool = lid_rc >= 0
-                                    mem.store_i32(ckp, if lid_ok { lid_rc + 3 } else { 0 })
-                                } else {
-                                    mem.store_i32(ckp, ck2)
-                                }
-                                let fov_raw: f32 = lexer.pl_get_float(pl, mem.literal("fov"), 90.0 as f32)
-                                var fov: f32 = 0.0
-                                if bs {
-                                    let sm_s: usize = lexer.pl_get_str(pl, mem.literal("mapping"), 0)
-                                    if sm_s != 0 {
-                                        let is_eqr: i32 = ffi.lml_str_eq(sm_s, mem.literal("equirectangular"))
-                                        let sph_f: f32 = if is_eqr != 0 { -1.0 as f32 } else { 0.0 as f32 }
-                                        fov = sph_f
-                                    } else {
-                                        fov = 0.0 as f32
-                                    }
-                                } else {
-                                    fov = fov_raw
-                                }
-                                let lr: f32 = lexer.pl_get_float(pl, mem.literal("lensradius"), 0.0 as f32)
-                                let fd: f32 = lexer.pl_get_float(pl, mem.literal("focaldistance"), 1e6 as f32)
-                                let s0: f32 = lexer.pl_get_float(pl, mem.literal("shutteropen"), 0.0 as f32)
-                                let s1: f32 = lexer.pl_get_float(pl, mem.literal("shutterclose"), 1.0 as f32)
-                                mem.store_f32(ctx + layout.PBRT_PARSE_CTX_CAMERA_FOV, fov)
-                                mem.store_f32(ctx + layout.PBRT_PARSE_CTX_LENS_RADIUS, lr)
-                                mem.store_f32(ctx + layout.PBRT_PARSE_CTX_FOCAL_DISTANCE, fd)
-                                mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_OPEN, s0)
-                                mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_CLOSE, s1)
-                                let hswp: usize = ctx + layout.PBRT_PARSE_CTX_HAS_SCREEN_WINDOW
-                                mem.store_i32(hswp, 0)
-                                let swf: usize = lexer.pl_get_floats(pl, mem.literal("screenwindow"), arr_cnt)
-                                let swcnt: i32 = mem.load_i32(arr_cnt)
-                                let has_sw: bool = swf != 0
-                                if has_sw && (swcnt >= 4) {
-                                    let vsw0: f32 = mem.load_f32(swf)
-                                    let vsw1: f32 = mem.load_f32(swf + 4)
-                                    let vsw2: f32 = mem.load_f32(swf + 8)
-                                    let vsw3: f32 = mem.load_f32(swf + 12)
-                                    mem.store_i32(hswp, 1)
-                                    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_X0, vsw0)
-                                    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_X1, vsw1)
-                                    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y0, vsw2)
-                                    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y1, vsw3)
-                                }
+                                read_camera_parameters(ctx, cam_t, pl)
                                 visit_reset_arena = true
                             } else {
                                 let e_cs: i32 = ffi.lml_str_eq(dir, mem.literal("ColorSpace"))
@@ -7158,6 +7199,7 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     ply_queue_free(ctx)
     disp_queue_free(ctx)
     mip_cache_free(ctx)
+    ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_LENS_PATH))
     ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_MOTION))
     coordsys_free(ctx)
     lexer.pl_arena_free(arena_p)

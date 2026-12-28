@@ -366,6 +366,65 @@ fn differential_and_vertices() -> bool {
     return valid
 }
 
+fn projection_window(src: usize, kind: i32, x: f64, y: f64) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    var valid = read_scene(sc, src)
+    if valid {
+        let cam = codec.read_pbrt_camera(sc + layout.PBRT_SCENE_CAMERA)
+        valid = cam.kind == kind && cam.has_screen_window == 1
+        valid = valid && cam.screen_x0 == -x && cam.screen_x1 == x && cam.screen_y0 == -y && cam.screen_y1 == y
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
+fn camera_windows() -> bool {
+    let vertical = mem.literal("Film \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 8\nCamera \"perspective\" \"float frameaspectratio\" 0.5\nWorldBegin\n")
+    let wide = mem.literal("Film \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 8\nCamera \"orthographic\" \"float frameaspectratio\" 2\nWorldBegin\n")
+    let explicit = mem.literal("Film \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 8\nCamera \"perspective\" \"float screenwindow\" [-3 3 -4 4] \"float frameaspectratio\" 2\nWorldBegin\n")
+    let truncated = mem.literal("Film \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 8\nCamera \"orthographic\" \"float frameaspectratio\" 0.5 \"float screenwindow\" [-3 3 -4]\nWorldBegin\n")
+    let extra = mem.literal("Film \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 8\nCamera \"perspective\" \"float frameaspectratio\" 2 \"float screenwindow\" [-3 3 -4 4 0]\nWorldBegin\n")
+    return projection_window(vertical, 0, 1.0, 2.0) && projection_window(wide, 1, 2.0, 1.0) && projection_window(explicit, 0, 3.0, 4.0) && projection_window(truncated, 1, 1.0, 2.0) && projection_window(extra, 0, 2.0, 1.0)
+}
+
+fn camera_rejected(src: usize) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    let rejected = !read_scene(sc, src)
+    scene.scene_free(sc)
+    return rejected
+}
+
+fn camera_validation() -> bool {
+    let unknown = mem.literal("Camera \"missing\"\nWorldBegin\n")
+    let mapping = mem.literal("Camera \"spherical\" \"string mapping\" \"unknown\"\nWorldBegin\n")
+    let multiple = mem.literal("Camera \"perspective\" \"float frameaspectratio\" [1 2]\nWorldBegin\n")
+    let zero = mem.literal("Camera \"orthographic\" \"float frameaspectratio\" 0\nWorldBegin\n")
+    // A later declaration replaces even an invalid type, projection or
+    // lens. A valid explicit window overrides an unusable aspect ratio.
+    let replaced = mem.literal("Film \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 8\nCamera \"missing\"\nCamera \"spherical\" \"string mapping\" \"unknown\"\nCamera \"realistic\" \"string lensfile\" \"absent.dat\"\nCamera \"perspective\" \"float frameaspectratio\" 0 \"float screenwindow\" [-2 2 -3 3]\nWorldBegin\n")
+    return camera_rejected(unknown) && camera_rejected(mapping) && camera_rejected(multiple) && camera_rejected(zero) && projection_window(replaced, 0, 2.0, 3.0)
+}
+
+fn lens_file_validation() -> bool {
+    let missing = mem.literal("Camera \"realistic\"\nWorldBegin\n")
+    let empty = mem.literal("Camera \"realistic\" \"string lensfile\" \"\"\nWorldBegin\n")
+    let src = mem.literal("Camera \"realistic\" \"string lensfile\" \"invalid_lens.dat\"\nWorldBegin\n")
+    let path = mem.literal("build/test_tmp/invalid_lens.dat")
+    ffi.lml_fs_remove(path)
+    if !camera_rejected(missing) || !camera_rejected(empty) || !camera_rejected(src) {
+        return false
+    }
+    // A truncated final group must not silently produce a partial lens.
+    if scene_files.write_text(path, mem.literal("50 5 1.5 30\n0 2 1.0\n")) == 0 {
+        return false
+    }
+    let rejected = camera_rejected(src)
+    ffi.lml_fs_remove(path)
+    return rejected
+}
+
 fn explicit_window_resize() -> bool {
     // Coinciding with the original film aspect does not make the requested
     // projection implicit. Rebuilding the film must preserve its extent.
@@ -545,6 +604,9 @@ pub fn test_motion_all() {
     ffi.lml_test_record(mem.literal("motion/differential_and_vertices"), differential_and_vertices() as i32)
     ffi.lml_test_record(mem.literal("motion/scaled_camera_importance"), scaled_camera_importance() as i32)
     ffi.lml_test_record(mem.literal("motion/realistic_motion"), realistic_motion() as i32)
+    ffi.lml_test_record(mem.literal("motion/camera_windows"), camera_windows() as i32)
+    ffi.lml_test_record(mem.literal("motion/camera_validation"), camera_validation() as i32)
+    ffi.lml_test_record(mem.literal("motion/lens_file_validation"), lens_file_validation() as i32)
     ffi.lml_test_record(mem.literal("motion/explicit_window_resize"), explicit_window_resize() as i32)
     ffi.lml_test_record(mem.literal("motion/camera_kinds"), camera_kinds() as i32)
 }

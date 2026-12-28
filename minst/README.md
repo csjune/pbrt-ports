@@ -105,6 +105,20 @@ declarations. Each camera keeps the frame selected at its declaration. A medium
 also keeps the transform in use when it was declared. The flag leaves the output
 of `--format`, `--upgrade` and `--toply` unchanged.
 
+### Camera projection
+
+The last `Camera` declaration selects the view. Perspective and orthographic
+cameras use the film aspect ratio unless `"float frameaspectratio"` supplies
+one. A four-value `"float screenwindow"` takes precedence in either parameter
+order. For example, a ratio of `0.5` gives the window `[-1 1 -2 2]`.
+An incorrectly sized window produces a diagnostic and falls back to the
+aspect ratio. Minst rejects a zero aspect ratio or a non-finite derived window.
+
+Spherical cameras support `equalarea` (the default) and `equirectangular`
+mapping. A realistic camera requires a readable `"string lensfile"`. Relative
+lens paths resolve against the file containing the camera declaration, even
+when a later file starts the world.
+
 ### Camera motion blur
 
 Set the start and end transforms before declaring the camera. This camera
@@ -133,6 +147,15 @@ channels use the same sample time as the path. World-space G-buffer channels
 use the fixed render-to-world transform. The Minst EXR writer omits v4's
 `worldToCamera` and `worldToNDC` metadata. This motion support covers cameras
 only. Animated geometry and lights remain unsupported.
+
+### Integrator differences
+
+Use `volpath` for volume rendering. Minst also accepts `simplevolpath` and
+routes it through `volpath`. This changes the sampling algorithm compared
+with v4's single-wavelength `simplevolpath`.
+
+Minst currently treats `function` and other unrecognized integrator names
+as `path`. It does not write v4's function-integration error report.
 
 ### Other CLI limits
 

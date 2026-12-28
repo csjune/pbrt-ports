@@ -1503,7 +1503,39 @@ fn mat_load_conductor_layer(mp: usize, bflags: i32, layer: i32, textures: usize,
     return r
 }
 
+// A hit-local diffuse replacement holds four sampled wavelengths. The
+// ordinary diffuse bake sets only bit 0 for an RGB polynomial. Bit 1 is
+// reserved for an already evaluated spectrum on this temporary material.
+pub fn diffuse_spectrum(target: usize, rho: rec.F64x4) {
+    mem.fill(target, 0, layout.PBRT_MATERIAL_SIZE)
+    mem.store_i32(target + layout.PBRT_MATERIAL_TEXTURE0, -1)
+    mem.store_i32(target + layout.PBRT_MATERIAL_TEXTURE1, -1)
+    mem.store_i32(target + layout.PBRT_MATERIAL_TEXTURE2, -1)
+    mem.store_i32(target + layout.PBRT_MATERIAL_BAKED_FLAGS, 2)
+    codec.write_f64x4(target + layout.PBRT_MATERIAL_BAKED0, rho)
+}
+
+// v4's directional-hemispherical reflectance estimate, evaluated before
+// path regularization using the actual shading frame and texture footprint.
+pub fn rho_sample(mats: usize, id: i32, textures: usize, si: usize, footprint: rec.TextureDiffs, lams: rec.F64x4, uc: f64, u: rec.Vec2f) -> rec.F64x4 {
+    let p = codec.read_vec3f(si + layout.SURFACE_INTERACTION_P)
+    let face = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
+    let ns = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
+    let dpdu = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+    let uv = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+    let wo = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+    let bs = bsdf_sample_rec(mats, id, textures, p, face, ns, dpdu, uv, footprint, wo, uc, u, lams, 0, 0, 2147483647, true)
+    if bs.flags == 0 || !(bs.pdf > 0.0 as f64) {
+        return rec.zero_f64x4()
+    }
+    let cosine = materials.spec_splat(ffi.fabs_f64(bs.wi.z))
+    return vec.fdiv_f64x4(vec.fmul_f64x4(bs.f, cosine), materials.spec_splat(bs.pdf))
+}
+
 fn mat_eval_albedo_r0(mp: usize, bflags: i32, textures: usize, p: rec.Vec3f, face_idx: i32, uv: rec.Vec2f, footprint: rec.TextureDiffs, ns: rec.Vec3f, lams: rec.F64x4) -> rec.F64x4 {
+    if bflags == 2 && mem.load_i32(mp + layout.PBRT_MATERIAL_KIND) == 0 {
+        return codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
+    }
     if (bflags & 1) != 0 {
         let poly: rec.F64x4 = codec.read_f64x4(mp + layout.PBRT_MATERIAL_BAKED0)
         let sb: rec.F64x4 = spectrum.rgb_poly4_eval(poly, lams)
@@ -2050,7 +2082,7 @@ pub fn bsdf_pdf(mats: usize, mat_id: i32, ns: rec.Vec3f, wo_w: rec.Vec3f, wi_w: 
     return r
 }
 
-fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, wo_w: rec.Vec3f, uc: f64, u: rec.Vec2f, lams: rec.F64x4, mode: i32, reg: i32, parent: i32) -> rec.BSDFSample {
+fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, wo_w: rec.Vec3f, uc: f64, u: rec.Vec2f, lams: rec.F64x4, mode: i32, reg: i32, parent: i32, local_sample: bool) -> rec.BSDFSample {
     let pmix_a: usize = mem.stack(8, 8)
     let bad0: bool = mats == 0
     let bad1: bool = mat_id < 0
@@ -2084,7 +2116,7 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
             if !(sm_ok0 && (sel_mid >= 0)) {
                 return rec.zero_bsdfsample()
             }
-            let sm_res: rec.BSDFSample = bsdf_sample_rec(mats, sel_mid, textures, p, face_idx, ns, dpdu, uv, footprint, wo_w, uc_rem, u, lams, mode, reg, mat_id)
+            let sm_res: rec.BSDFSample = bsdf_sample_rec(mats, sel_mid, textures, p, face_idx, ns, dpdu, uv, footprint, wo_w, uc_rem, u, lams, mode, reg, mat_id, false)
             let sm_pdf: f64 = sm_res.pdf
             let sm_fl: i32 = sm_res.flags
             if !(sm_pdf > 0.0) {
@@ -2119,6 +2151,18 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
             let fr: rec.Frame = linalg_shims.shading_frame(dpdu, ns)
             let wo: rec.Vec3f = linalg_shims.bsdf_to_local(fr, wo_w)
             let woz: f64 = wo.z
+            if local_sample {
+                if woz == 0.0 as f64 {
+                    return rec.zero_bsdfsample()
+                }
+                // GetBSDF returns the interface lobe of a subsurface material.
+                if kind == 10 {
+                    let flags = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
+                    let tr = mat_load_tr0_aniso(mp, flags)
+                    let eta = mat_load_eta_lam(mp, lams.x)
+                    return materials.dielectric_sample_flags(wo, uc, u, tr, eta, 0, 3)
+                }
+            }
             var bs: rec.BSDFSample = rec.zero_bsdfsample()
             match kind {
                 1 => {
@@ -2367,6 +2411,9 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                     bs = sd4
                 }
             }
+            if local_sample {
+                return bs
+            }
             let wi_w: rec.Vec3f = linalg_shims.bsdf_from_local(fr, bs.wi)
             let bs_w: rec.BSDFSample = vec.with_bsdfsample_1(bs, wi_w)
             return bs_w
@@ -2375,23 +2422,23 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
 }
 
 pub fn bsdf_sample_diff_reg(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, wo_w: rec.Vec3f, uc: f64, u: rec.Vec2f, lams: rec.F64x4, mode: i32, reg: i32) -> rec.BSDFSample {
-    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, footprint, wo_w, uc, u, lams, mode, reg, 2147483647)
+    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, footprint, wo_w, uc, u, lams, mode, reg, 2147483647, false)
     return r
 }
 
 pub fn bsdf_sample_diff(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, wo_w: rec.Vec3f, uc: f64, u: rec.Vec2f, lams: rec.F64x4, mode: i32) -> rec.BSDFSample {
-    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, footprint, wo_w, uc, u, lams, mode, 0, 2147483647)
+    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, footprint, wo_w, uc, u, lams, mode, 0, 2147483647, false)
     return r
 }
 
 pub fn bsdf_sample_full(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, wo_w: rec.Vec3f, uc: f64, u: rec.Vec2f, lams: rec.F64x4, mode: i32) -> rec.BSDFSample {
-    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, rec.zero_texture_diffs(), wo_w, uc, u, lams, mode, 0, 2147483647)
+    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p, face_idx, ns, dpdu, uv, rec.zero_texture_diffs(), wo_w, uc, u, lams, mode, 0, 2147483647, false)
     return r
 }
 
 pub fn bsdf_sample_ex(mats: usize, mat_id: i32, textures: usize, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, wo_w: rec.Vec3f, uc: f64, u: rec.Vec2f, lams: rec.F64x4) -> rec.BSDFSample {
     let p_def: rec.Vec3f = linalg_shims.vec3_make(uv.x, uv.y, 0.0)
-    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p_def, -1, ns, dpdu, uv, rec.zero_texture_diffs(), wo_w, uc, u, lams, 0, 0, 2147483647)
+    let r: rec.BSDFSample = bsdf_sample_rec(mats, mat_id, textures, p_def, -1, ns, dpdu, uv, rec.zero_texture_diffs(), wo_w, uc, u, lams, 0, 0, 2147483647, false)
     return r
 }
 

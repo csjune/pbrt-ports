@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use integrators.diffuse
 use formats.image
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -57,7 +58,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
     let max_depth: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     let meshes: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -98,6 +99,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+        var mats: usize = scene_mats
         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
         let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
@@ -219,6 +221,14 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                     let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                     let ls_n: rec.Vec3f = lights.light_context_normal(lsamp, si_n, si_ns)
                     let si_dpdu: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+                    if diffuse.enabled(sc) {
+                        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, uv_diffs, lams, samp)
+                        mats = forced
+                        mat_id = 0
+                        mp_chk = forced
+                        mk_chk = 0
+                    }
                     if capture {
                         let approx_vis: bool = cam_md != 0
                         let fallback: bool = !can_carry && approx_vis

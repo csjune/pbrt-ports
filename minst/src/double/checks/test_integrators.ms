@@ -4,7 +4,12 @@ use abi.records as rec
 use abi.layout
 use checks.scene_files
 use formats.image as image_io
+use integrators.ao_simple
 use integrators.bdpt
+use integrators.diffuse
+use integrators.mlt
+use integrators.path
+use integrators.sppm
 use integrators.function_eval
 use integrators.report
 use integrators.simplevol
@@ -433,10 +438,118 @@ fn check_bdpt_diffusetransmission() -> bool {
     return bdpt_checker(text)
 }
 
+// One-thread reference means from v4. Check the complete light transport
+// path so misplaced or skipped dimension draws are observable as well.
+fn diffuse_render(sc: usize) -> bool {
+    let kind = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
+    match kind {
+        0 => {
+            path.render_path_film(sc)
+        }
+        1 => {
+            return volpath.render_volpath_film(sc)
+        }
+        2 => {
+            ao_simple.render_simplepath_film(sc)
+        }
+        4 => {
+            ao_simple.render_ao_film(sc)
+        }
+        5 => {
+            ao_simple.render_lightpath_film(sc)
+        }
+        6 => {
+            ao_simple.render_randomwalk_film(sc)
+        }
+        7 => {
+            bdpt.render_bdpt_film(sc)
+        }
+        8 => {
+            mlt.render_mlt_film(sc)
+        }
+        9 => {
+            sppm.render_sppm_film(sc)
+        }
+        _ => {
+            return false
+        }
+    }
+    return true
+}
+
+fn diffuse_case(text: usize, expected: f64) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    var valid = read_scene(sc, text) && diffuse.enabled(sc)
+    if valid {
+        scene.apply_sampling_options(sc, -1, false)
+        valid = scene.scene_finalize(sc) != 0
+    }
+    if valid {
+        valid = diffuse_render(sc) && mean_match(sc, expected)
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
+fn diffuse_path() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return diffuse_case(text, 0.69872372266319061)
+}
+
+fn diffuse_volpath() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"dielectric\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return diffuse_case(text, 0.66386520386570025)
+}
+
+fn diffuse_simplepath() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"simplepath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"diffusetransmission\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return diffuse_case(text, 0.66676421432445443)
+}
+
+fn diffuse_randomwalk() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"dielectric\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return diffuse_case(text, 0.68464707924673951)
+}
+
+fn diffuse_lightpath() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return diffuse_case(text, 0.12051220939798668)
+}
+
+fn diffuse_ambientocclusion() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"ambientocclusion\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return diffuse_case(text, 0.31826221209485084)
+}
+
+fn diffuse_bdpt() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return diffuse_case(text, 0.64252950696067679)
+}
+
+fn diffuse_sppm() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"sppm\" \"integer maxdepth\" 3 \"integer photonsperiteration\" 64\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return diffuse_case(text, 0.63218422823896014)
+}
+
+fn diffuse_mlt() -> bool {
+    let text = mem.literal("Option \"forcediffuse\" true\nOption \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"mlt\" \"integer maxdepth\" 3 \"integer chains\" 1 \"integer bootstrapsamples\" 256 \"integer mutationsperpixel\" 8\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"conductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return diffuse_case(text, 0.54669651342838832)
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
     ffi.lml_test_record(mem.literal("integrators/displacement_scale"), displacement_scale() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_path"), diffuse_path() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_volpath"), diffuse_volpath() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_simplepath"), diffuse_simplepath() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_randomwalk"), diffuse_randomwalk() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_lightpath"), diffuse_lightpath() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_ambientocclusion"), diffuse_ambientocclusion() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_bdpt"), diffuse_bdpt() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_sppm"), diffuse_sppm() as i32)
+    ffi.lml_test_record(mem.literal("integrators/force_diffuse_mlt"), diffuse_mlt() as i32)
     ffi.lml_test_record(mem.literal("integrators/texture_footprint"), texture_footprint() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffusetransmission"), check_bdpt_diffusetransmission() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffuse"), check_bdpt_diffuse() as i32)

@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use integrators.diffuse
 use formats.image
 use numeric.animated
 use numeric.float_bits
@@ -1271,6 +1272,9 @@ fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F32x4) -> bool {
             if mats == 0 || mid as u32 >= n_mats as u32 {
                 return false
             }
+            if diffuse.enabled(sc) {
+                return spectrum.spec_is_black(footprint.uv) == 0
+            }
             // A black diffuse vertex has no scattering flags in v4. It
             // cannot be connected, so it must not consume a light sample.
             let kind = mem.load_i32(mats + mid as usize * layout.PBRT_MATERIAL_SIZE)
@@ -1344,7 +1348,7 @@ pub fn bdpt_light_origin(sc: usize, v: usize, lams: rec.F32x4) -> rec.Vec3f {
         return p
     }
     let mat: usize = mats + mid as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(mat)
+    let kind: i32 = if diffuse.enabled(sc) { 0 } else { mem.load_i32(mat) }
     var bsdf: usize = 0
     if kind == 2 || kind == 3 {
         let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
@@ -1385,8 +1389,8 @@ fn vertex_f_and_pdf_lam(sc: usize, v: usize, next: usize, lams: rec.F32x4, mode:
     let ns: rec.Vec3f = codec.read_vec3f(v + layout.BDPT_VERTEX_SHADING_NORMAL)
     let dpdu: rec.Vec3f = codec.read_vec3f(v + layout.BDPT_VERTEX_DPDU)
     let uv: rec.Vec2f = codec.read_vec2f(v + layout.BDPT_VERTEX_UV)
-    let mid: i32 = mem.load_i32(v + layout.BDPT_VERTEX_MATERIAL_ID)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    var mid: i32 = mem.load_i32(v + layout.BDPT_VERTEX_MATERIAL_ID)
+    var mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
     let mok0: bool = mid >= 0
@@ -1397,6 +1401,11 @@ fn vertex_f_and_pdf_lam(sc: usize, v: usize, next: usize, lams: rec.F32x4, mode:
     }
     let tri: i32 = mem.load_i32(v + layout.BDPT_VERTEX_TRIANGLE)
     let uvd: rec.TextureDiffs = codec.read_texture_diffs(v + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS)
+    if diffuse.enabled(sc) {
+        mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+        bxdf.diffuse_spectrum(mats, uvd.uv)
+        mid = 0
+    }
     let regularize: i32 = mem.load_i32(v + layout.BDPT_VERTEX_REGULARIZE)
     let f: rec.F32x4 = bxdf.bsdf_f_and_pdf_diff_reg(mats, mid, texs, vp, tri, ns, dpdu, uv, uvd, wo, wi, lams, mode, regularize, out_pdf)
     return f
@@ -1600,9 +1609,9 @@ fn vertex_pdf(sc: usize, cur: usize, prev: usize, next: usize, lams: rec.F32x4) 
     let ns: rec.Vec3f = codec.read_vec3f(cur + layout.BDPT_VERTEX_SHADING_NORMAL)
     let dpdu: rec.Vec3f = codec.read_vec3f(cur + layout.BDPT_VERTEX_DPDU)
     let uv: rec.Vec2f = codec.read_vec2f(cur + layout.BDPT_VERTEX_UV)
-    let mid: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_MATERIAL_ID)
+    var mid: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_MATERIAL_ID)
     let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    var mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let mok0: bool = mid >= 0
     let mok1: bool = mid < n_mats
@@ -1612,6 +1621,11 @@ fn vertex_pdf(sc: usize, cur: usize, prev: usize, next: usize, lams: rec.F32x4) 
     }
     let tri: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_TRIANGLE)
     let uvd: rec.TextureDiffs = codec.read_texture_diffs(cur + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS)
+    if diffuse.enabled(sc) {
+        mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+        bxdf.diffuse_spectrum(mats, uvd.uv)
+        mid = 0
+    }
     let regularize: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_REGULARIZE)
     let bpdf: f32 = bxdf.bsdf_pdf_diff_reg(mats, mid, texs, cp, tri, ns, dpdu, uv, uvd, wp, wn, lams, regularize)
     let rs: f32 = vertex_convert_density(cur, bpdf, next)
@@ -1795,7 +1809,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
     }
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let walk_reg: i32 = mem.load_i32(sc + layout.PBRT_SCENE_REGULARIZE)
     let has_textures: bool = texs != 0
@@ -1824,6 +1838,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
             exit_loop = 1
             break
         }
+        var mats: usize = scene_mats
         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
         let m_ok0: bool = mat_id0 >= 0
         let m_ok1: bool = mat_id0 < n_mats
@@ -1937,7 +1952,22 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
         mem.store_i32(v + layout.BDPT_VERTEX_ON_SURFACE, 1)
         mem.store_i32(v + layout.BDPT_VERTEX_REGULARIZE, regularize)
         mem.store_i32(v + layout.BDPT_VERTEX_TRIANGLE, si_tri)
-        codec.write_texture_diffs(v + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS, uvd)
+        if m_ok && diffuse.enabled(sc) {
+            // Count even a terminal vertex's dimensions. Later connections
+            // must see this same BSDF without advancing the sampler again.
+            let rho_uc = ffi.sample_f32(fn_1d, samp_ctx)
+            let rho_u = ffi.sample_vec2f(fn_2d, samp_ctx)
+            let rho = bxdf.rho_sample(mats, mat_id, texs, si, uvd, lams, rho_uc, rho_u)
+            mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+            bxdf.diffuse_spectrum(mats, rho)
+            mat_id = 0
+            // A sampled diffuse spectrum is texture independent. Use the
+            // four UV differential lanes for it while the override is active.
+            let cached = rec.TextureDiffs { uv: rho, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }
+            codec.write_texture_diffs(v + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS, cached)
+        } else {
+            codec.write_texture_diffs(v + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS, uvd)
+        }
         mem.store_i32(v + layout.BDPT_VERTEX_IS_INFINITE, 0)
         let pf_conv: f32 = vertex_convert_density(prev, pdf_fwd, v)
         mem.store_f32(v + layout.BDPT_VERTEX_PDF_FORWARD, pf_conv)

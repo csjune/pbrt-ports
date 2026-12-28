@@ -105,6 +105,25 @@ declarations. Each camera keeps the frame selected at its declaration. A medium
 also keeps the transform in use when it was declared. The flag leaves the output
 of `--format`, `--upgrade` and `--toply` unchanged.
 
+### Sampling and material options
+
+The final scene options take precedence over command-line defaults for
+pixel and wavelength jitter, texture filtering, displacement edge scale and
+seed. Explicit seeds on the selected sampler and SPPM integrator take
+precedence over the global seed, even when the seed is zero.
+
+`--disable-texture-filtering` and `Option "disabletexturefiltering" true`
+set surface position and texture coordinate differentials to zero. Image
+textures keep their selected filter. This also applies to procedural
+textures such as checkerboards.
+
+For the regular CPU integrators, `--force-diffuse` and
+`Option "forcediffuse" true` replace each surface BSDF with a diffuse
+estimate of its reflectance in the incident direction. Each estimate
+uses a one-dimensional sample and a two-dimensional sample at the hit.
+BDPT, MLT and SPPM retain that spectrum for subsequent connections.
+The original scene materials remain available for other rays.
+
 ### Camera projection
 
 The last `Camera` declaration selects the view. Perspective and orthographic

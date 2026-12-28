@@ -1615,7 +1615,10 @@ pub const SPPM_CTX_FULL_W: usize = 260
 pub const SPPM_CTX_FULL_H: usize = 264
 pub const SPPM_CTX_MAX_COMP: usize = 268
 pub const SPPM_CTX_FILM_PIX: usize = 272
-pub const SPPM_CTX_SIZE: usize = 288
+pub const SPPM_CTX_RHO: usize = 280
+pub const SPPM_CTX_SAMPLERS: usize = 288
+pub const SPPM_CTX_REPLAY: usize = 296
+pub const SPPM_CTX_SIZE: usize = 304
 
 pub const SPPM_DEPOSIT_SIZE: usize = 16
 

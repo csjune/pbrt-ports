@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use integrators.diffuse
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -51,7 +52,7 @@ pub fn sample_mode(absorb: f32, scatter: f32, u: f32) -> i32 {
 // Null materials pass the ray through. A real BSDF may still return no
 // sample (for example black diffuse on a light), which ends the path normally.
 fn surface(sc: usize, si: usize, samp: usize, lams: rec.F32x4, uv: rec.TextureDiffs) -> i32 {
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    var mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let count: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
     var id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
@@ -66,7 +67,7 @@ fn surface(sc: usize, si: usize, samp: usize, lams: rec.F32x4, uv: rec.TextureDi
         mem.store_i32(si + layout.SURFACE_INTERACTION_MATERIAL, id)
     }
     let material: usize = mats + id as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(material)
+    var kind: i32 = mem.load_i32(material)
     if kind == 6 {
         return 0
     }
@@ -74,6 +75,13 @@ fn surface(sc: usize, si: usize, samp: usize, lams: rec.F32x4, uv: rec.TextureDi
         materials.apply_bump_map_diff(mats, count, textures, si, uv)
     }
 
+    if diffuse.enabled(sc) {
+        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+        diffuse.prepare(forced, mats, id, textures, si, uv, lams, samp)
+        mats = forced
+        id = 0
+        kind = 0
+    }
     let ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
     let dpdu: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
     let wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)

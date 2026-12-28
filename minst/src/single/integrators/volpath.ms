@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use integrators.diffuse
 use formats.image
 use integrators.bdpt
 use integrators.simplevol
@@ -182,7 +183,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
         }
         let mat: usize = mats + mat_s as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
         let material_kind: i32 = mem.load_i32(mat)
-        let ctx_surface: rec.Vec3f = bxdf.direct_light_origin(si_ptr, prep_bsdf, if bsdf_mode == 2 { 0 } else { material_kind })
+        let ctx_surface: rec.Vec3f = bxdf.direct_light_origin(si_ptr, prep_bsdf, if bsdf_mode == 2 || diffuse.enabled(sc) { 0 } else { material_kind })
         ctx_p = ctx_surface
         ref_p = ref_p_s
         ref_wo = wo_s
@@ -707,7 +708,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
     let lsamp: usize = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
     let max_depth: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -1104,6 +1105,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si_n_ptr)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+        var mats: usize = scene_mats
         let mat_id0: i32 = mem.load_i32(si_mat_ptr)
         let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
@@ -1232,6 +1234,14 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                     let si_ns_ptr: usize = si + layout.SURFACE_INTERACTION_SHADING_NORMAL
                     let si_ns: rec.Vec3f = codec.read_vec3f(si_ns_ptr)
                     let si_dpdu: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+                    if diffuse.enabled(sc) {
+                        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, uv_diffs, lams, samp)
+                        mats = forced
+                        mat_id = 0
+                        mp_chk = forced
+                        mk_chk = 0
+                    }
                     if capture {
                         let approx_vis: bool = cam_md != 0
                         let fallback: bool = !can_carry && approx_vis

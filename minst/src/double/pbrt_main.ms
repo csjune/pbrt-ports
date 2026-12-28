@@ -911,7 +911,7 @@ pub fn entry() -> i32 {
             mem.store_i32(scene_2 + layout.PBRT_SCENE_USE_WAVEFRONT, use_wf)
             // Option directives override their command-line defaults in file order.
             let jitter = mem.load_i32(dj_pix) | (mem.load_i32(dj_wav) << 1)
-            mem.store_i32(scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK, jitter | (mem.load_i32(no_filter) << 2))
+            mem.store_i32(scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK, jitter | (mem.load_i32(no_filter) << 2) | (mem.load_i32(do_fd) << 3))
             let pok_s: i32 = parser.parse_scene_files(scene_paths, scene_2, render_space)
             if pok_s == 0 {
                 args_log.err_value(mem.literal("pbrt: failed to read scene file\n"))
@@ -1012,7 +1012,7 @@ pub fn entry() -> i32 {
             }
             if visit_do_fin {
                 let fd_v: i32 = mem.load_i32(do_fd)
-                if fd_v != 0 {
+                if use_wf != 0 && fd_v != 0 {
                     scene.scene_force_diffuse(scene_2)
                 }
                 let fin_ok: i32 = scene.scene_finalize(scene_2)

@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use integrators.diffuse
 use formats.image
 use integrators.bdpt
 use numeric.lanes as vec
@@ -346,12 +347,11 @@ fn sppm_halton_sample(dim: i32, idx: i64, seed: i32) -> f32 {
     return u
 }
 
-fn sppm_sample_ld(sc: usize, si: usize, lams: rec.F32x4, samp: usize) -> rec.F32x4 {
+fn sppm_sample_ld(sc: usize, si: usize, mats: usize, mat_id: i32, lams: rec.F32x4, samp: usize) -> rec.F32x4 {
     let p_l_a: usize = mem.stack(4, 4)
     let stmax_a: usize = mem.stack(4, 4)
     let meshes_p: usize = sc + layout.PBRT_SCENE_MESHES
     let texs_p: usize = sc + layout.PBRT_SCENE_TEXTURES
-    let mats_p: usize = sc + layout.PBRT_SCENE_MATERIALS
     let nm_p: usize = sc + layout.PBRT_SCENE_N_MATERIALS
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let lsamp: usize = sc + layout.PBRT_SCENE_LIGHT_SAMPLER
@@ -368,9 +368,7 @@ fn sppm_sample_ld(sc: usize, si: usize, lams: rec.F32x4, samp: usize) -> rec.F32
     let ls_n: rec.Vec3f = lights.light_context_normal(lsamp, si_n, si_ns)
     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
     let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
-    let mat_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
     let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
-    let mats: usize = mem.load_usize(mats_p)
     let n_mats: i32 = mem.load_i32(nm_p)
     let mok0: bool = mat_id >= 0
     let mok1: bool = mat_id < n_mats
@@ -431,8 +429,27 @@ fn sppm_sample_ld(sc: usize, si: usize, lams: rec.F32x4, samp: usize) -> rec.F32
     return vec.fmul_f32x4(vec.fmul_f32x4(fcos, ls_L), vsc)
 }
 
+fn sampler_for_worker(ctx: usize, tid: i32) -> usize {
+    let slots = mem.load_usize(ctx + layout.SPPM_CTX_SAMPLERS)
+    let nt = mem.load_i32(ctx + layout.SPPM_CTX_N_ARENAS)
+    if slots == 0 || tid < 0 || tid >= nt {
+        return 0
+    }
+    return slots + tid as usize * layout.PBRT_SAMPLER_SIZE
+}
+
+fn replay_sampler(ctx: usize, index: i64) -> usize {
+    let slots = mem.load_usize(ctx + layout.SPPM_CTX_REPLAY)
+    if slots == 0 {
+        return 0
+    }
+    return slots + index as usize * layout.PBRT_SAMPLER_SIZE
+}
+
 fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: usize) {
-    let samp: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    let saved = sampler_for_worker(vctx, tid)
+    let scratch = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    let samp = if saved != 0 { saved } else { scratch }
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
     let w_cam_a: usize = mem.stack(4, 4)
     let sc: usize = mem.load_usize(vctx + layout.SPPM_CTX_SC)
@@ -455,7 +472,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
     let sk: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND)
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -512,6 +529,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
                     let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
                     let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+                    var mats: usize = scene_mats
                     let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                     let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
                     let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
@@ -582,12 +600,12 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let hit_max: bool = depth >= max_depth
                     let got_vp: bool = have_vp != 0
                     let cm_bad: bool = !cm_ok
-                    if (hit_max || got_vp) || cm_bad {
+                    if cm_bad || ((hit_max || got_vp) && saved == 0) {
                         exit_bounce = 1
                         break
                     }
                     let mp_d: usize = mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE
-                    let mk_d: i32 = mem.load_i32(mp_d)
+                    var mk_d: i32 = mem.load_i32(mp_d)
                     let f17_d: i32 = mem.load_i32(mp_d + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let hb_d: bool = (f17_d & - 16) != 0
                     if hb_d {
@@ -597,12 +615,28 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let ls_n: rec.Vec3f = lights.light_context_normal(lsamp, si_n, si_ns)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                     let depth_next: i32 = depth + 1
+                    var black = false
+                    if saved != 0 {
+                        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, samp)
+                        if hit_max || got_vp {
+                            exit_bounce = 1
+                            break
+                        }
+                        let reflectance = codec.read_f32x4(forced + layout.PBRT_MATERIAL_BAKED0)
+                        let rho = mem.load_usize(vctx + layout.SPPM_CTX_RHO)
+                        codec.write_f32x4(rho + (row + (px - bx0) as i64) as usize * 16, reflectance)
+                        black = spectrum.spec_is_black(reflectance) != 0
+                        mats = forced
+                        mat_id = 0
+                        mk_d = 0
+                    }
                     let mcls: i32 = sppm_mat_class_fast(mats, n_mats, mat_id, mk_d)
                     if mcls != 0 {
-                        let Ld: rec.F32x4 = sppm_sample_ld(sc, si, lams, samp)
+                        let Ld: rec.F32x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp)
                         sppm_add_ld(pix_ld, vec.fmul_f32x4(beta, Ld), row_r, row_g, row_b)
                     }
-                    let is_diff: bool = mcls == 2
+                    let is_diff: bool = mcls == 2 && !black
                     let is_gl: bool = mcls == 1
                     var have_vp_next: i32 = 0
                     if is_diff || (is_gl && (depth_next == max_depth)) {
@@ -821,7 +855,7 @@ fn sppm_grid_insert_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vct
     }
 }
 
-fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
+fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usize) {
     let p_l_a: usize = mem.stack(4, 4)
     let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 16)
     let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
@@ -848,7 +882,7 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let meshes: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -922,6 +956,7 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                         let si_p: rec.Vec3f = codec.read_vec3f(si)
                         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
                         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+                        var mats: usize = scene_mats
                         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
                         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
                         let pm_ok0: bool = mat_id0 >= 0
@@ -993,7 +1028,14 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                                         let vpm_ok0: bool = vp_mid >= 0
                                         var hit_rgb: rec.Vec3f = rec.zero_vec3f()
                                         if vpm_ok0 && (vp_mid < n_mats) {
-                                            let f_vp: rec.F32x4 = bxdf.bsdf_f_full(mats, vp_mid, textures, vp_p, vp_tri, vp_ns, vp_dp, vp_uv, vp_wo, wi_ph, lams, 0)
+                                            var vp_mats = scene_mats
+                                            if sampler != 0 {
+                                                let rho = mem.load_usize(vctx + layout.SPPM_CTX_RHO)
+                                                let reflectance = codec.read_f32x4(rho + pidx32 as usize * 16)
+                                                vp_mats = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                                                bxdf.diffuse_spectrum(vp_mats, reflectance)
+                                            }
+                                            let f_vp: rec.F32x4 = bxdf.bsdf_f_full(vp_mats, vp_mid, textures, vp_p, vp_tri, vp_ns, vp_dp, vp_uv, vp_wo, wi_ph, lams, 0)
                                             let phi0: rec.F32x4 = vec.fmul_f32x4(beta, f_vp)
                                             let pblk: i32 = spectrum.spec_is_black(phi0)
                                             if pblk == 0 {
@@ -1021,6 +1063,12 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                                             let used: i32 = mem.load_i32(log)
                                             mem.store_i32(log, used + 1)
                                             if !(used as u32 < 4096 as u32) {
+                                                // A replay will supply the deposits. Complete the remaining
+                                                // paths to advance this worker's sampler in the same order.
+                                                if sampler != 0 {
+                                                    mem.store_i32(log, 4097)
+                                                    break
+                                                }
                                                 exit_node_loop = 1
                                                 break
                                             }
@@ -1045,6 +1093,12 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize) {
                         }
                         let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                         let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+                        if sampler != 0 {
+                            let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                            diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, sampler)
+                            mats = forced
+                            mat_id = 0
+                        }
                         let hd1: i32 = hdim + 1
                         let hd2: i32 = hdim + 2
                         let hd3: i32 = hdim + 3
@@ -1136,7 +1190,11 @@ fn sppm_photon_worker(start: i64, end: i64, tid: i32, batch: usize) {
         mem.store_i32(log, 0)
         let lo: i64 = first + (i << 6)
         let hi: i64 = ffi.umin_i64(lo + 64, ppi)
-        sppm_trace_block(lo, hi, log, ctx)
+        let sampler = sampler_for_worker(ctx, tid)
+        if sampler != 0 {
+            mem.copy(replay_sampler(ctx, i), sampler, layout.PBRT_SAMPLER_SIZE)
+        }
+        sppm_trace_block(lo, hi, log, ctx, sampler)
         let next: i64 = i + 1
         i = next
     }
@@ -1145,7 +1203,7 @@ fn sppm_photon_worker(start: i64, end: i64, tid: i32, batch: usize) {
 fn sppm_shoot_photons(ctx: usize, logs: usize, accs: usize, ppi: i64) {
     let batch: usize = mem.stack(layout.SPPM_BATCH_SIZE, 8)
     if logs == 0 {
-        sppm_trace_block(0, ppi, 0, ctx)
+        sppm_trace_block(0, ppi, 0, ctx, sampler_for_worker(ctx, 0))
         return
     }
     let basep: usize = batch + layout.SPPM_BATCH_FIRST
@@ -1163,7 +1221,7 @@ fn sppm_shoot_photons(ctx: usize, logs: usize, accs: usize, ppi: i64) {
             if n as u32 > 4096 as u32 {
                 let lo: i64 = first + (i << 6)
                 let hi: i64 = ffi.umin_i64(lo + 64, ppi)
-                sppm_trace_block(lo, hi, 0, ctx)
+                sppm_trace_block(lo, hi, 0, ctx, replay_sampler(ctx, i))
             } else {
                 var j: i32 = 0
                 while j as u32 < n as u32 {
@@ -1454,7 +1512,12 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                 ffi.lml_free(pixels)
                                 light_setup.light_sampler_free(shoot_ls)
                             } else {
-                                let b_red: usize = ffi.lml_alloc_zero(nt64 * layout.SPPM_BOUNDS_RED_SIZE as i64)
+                                let bounds_bytes = nt64 * layout.SPPM_BOUNDS_RED_SIZE as i64
+                                // Stash one sampled BSDF per visible point and the per-worker
+                                // camera sampler used by GetBSDF during photon shooting.
+                                let force = diffuse.enabled(sc)
+                                let extra = if force { npix * 16 + (nt64 + 128) * layout.PBRT_SAMPLER_SIZE as i64 } else { 0 as i64 }
+                                let b_red = ffi.lml_alloc_zero(bounds_bytes + extra)
                                 if b_red != 0 {
                                     var ia: i32 = 0
                                     loop {
@@ -1492,6 +1555,28 @@ pub fn render_sppm_film(sc: usize) -> f32 {
                                     mem.store_usize(ctx + layout.SPPM_CTX_GRID, grid)
                                     mem.store_usize(ctx + layout.SPPM_CTX_ARENAS, arenas)
                                     mem.store_i32(ctx + layout.SPPM_CTX_N_ARENAS, nt)
+                                    mem.store_usize(ctx + layout.SPPM_CTX_RHO, 0)
+                                    mem.store_usize(ctx + layout.SPPM_CTX_SAMPLERS, 0)
+                                    mem.store_usize(ctx + layout.SPPM_CTX_REPLAY, 0)
+                                    if force {
+                                        let rho = b_red + bounds_bytes as usize
+                                        let slots = rho + npix as usize * 16
+                                        let replay = slots + nt as usize * layout.PBRT_SAMPLER_SIZE
+                                        mem.store_usize(ctx + layout.SPPM_CTX_RHO, rho)
+                                        mem.store_usize(ctx + layout.SPPM_CTX_SAMPLERS, slots)
+                                        mem.store_usize(ctx + layout.SPPM_CTX_REPLAY, replay)
+                                        let sk = mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND)
+                                        let spp = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
+                                        let sampler_seed = mem.load_i32(sc + layout.PBRT_SCENE_SEED)
+                                        var worker: i32 = 0
+                                        while worker < nt {
+                                            let slot = slots + worker as usize * layout.PBRT_SAMPLER_SIZE
+                                            scene.scene_init_sampler(sc, slot, sk, spp, sampler_seed)
+                                            film_camera.sampler_set_resolution(slot, full_w, full_h)
+                                            film_camera.sampler_start_pixel(slot, 0, 0, 0, 0)
+                                            worker = worker + 1
+                                        }
+                                    }
                                     mem.store_i32(ctx + layout.SPPM_CTX_X0, x0)
                                     mem.store_i32(ctx + layout.SPPM_CTX_Y0, y0)
                                     mem.store_i32(ctx + layout.SPPM_CTX_CW, cw)

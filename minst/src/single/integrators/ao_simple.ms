@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use integrators.diffuse
 use formats.image
 use integrators.bdpt
 use numeric.lanes as vec
@@ -84,6 +85,11 @@ fn ao_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: usize) -> 
     }
     if exit_retry == 0 {
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
+    }
+    if diffuse.enabled(sc) {
+        // AO ignores the BSDF value but still samples its replacement.
+        film_camera.sampler_get_1d(samp)
+        film_camera.sampler_get_2d(samp)
     }
     let ng: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
     let nrd: rec.Vec3f = linalg_shims.vec3_neg(rd0)
@@ -254,7 +260,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
     let max_depth: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     let meshes: usize = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -292,6 +298,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+        var mats: usize = scene_mats
         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
         let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
@@ -370,6 +377,12 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
                     }
                     let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+                    if diffuse.enabled(sc) {
+                        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
+                        mats = forced
+                        mat_id = 0
+                    }
                     if sample_lights {
                         let u_ls: f32 = film_camera.sampler_get_1d(samp)
                         let nonempty: bool = n_lights > 0
@@ -696,7 +709,7 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
     let bvh_2: usize = sc + layout.PBRT_SCENE_BVH
     let max_depth: i32 = mem.load_i32(sc + layout.PBRT_SCENE_MAX_DEPTH)
     let textures: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+    let scene_mats = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
     let n_lights: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -720,6 +733,7 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+        var mats: usize = scene_mats
         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
         let al_id: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_LIGHT)
         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
@@ -773,6 +787,12 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
                     }
                     let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+                    if diffuse.enabled(sc) {
+                        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, samp)
+                        mats = forced
+                        mat_id = 0
+                    }
                     let u: rec.Vec2f = film_camera.sampler_get_2d(samp)
                     let wp: rec.Vec3f = sampling.sample_uniform_sphere(u)
                     let f: rec.F32x4 = bxdf.bsdf_f_full(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, si_wo, wp, lams, 0)
@@ -968,7 +988,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
     let max_depth: i32 = mem.load_i32(md_p)
     let meshes: usize = mem.load_usize(meshes_p)
     let textures: usize = mem.load_usize(texs_p)
-    let mats: usize = mem.load_usize(mats_p)
+    let scene_mats = mem.load_usize(mats_p)
     let n_mats: i32 = mem.load_i32(nmats_p)
     let sampled_lam: f32 = film_camera.sampler_get_1d(samp)
     let fixed_wave: bool = scene.scene_jitter_disabled(sc, 2)
@@ -1080,6 +1100,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
         let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+        var mats: usize = scene_mats
         let mat_id0: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_MATERIAL)
         let si_tri: i32 = mem.load_i32(si + layout.SURFACE_INTERACTION_FACE)
         let mok0: bool = mats != 0
@@ -1121,6 +1142,12 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f32, samp: usiz
                     }
                     let si_ns: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_NORMAL)
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
+                    if diffuse.enabled(sc) {
+                        let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+                        diffuse.prepare(forced, mats, mat_id, textures, si, rec.zero_texture_diffs(), lams, samp)
+                        mats = forced
+                        mat_id = 0
+                    }
                     let depth_next: i32 = depth + 1
                     let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, rec.zero_texture_diffs())
                     if is_d == 0 {

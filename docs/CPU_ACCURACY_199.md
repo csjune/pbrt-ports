@@ -539,3 +539,231 @@ investigation closes the isolation task, not strict parity (#217).
 C and Zig each passed 196 finite small-scene comparisons across both
 precisions and sample budgets (maximum MAE 9.504e−6), eight exact Mix/BDPT
 repeat pairs, unit suites and Zero-CRT checks. No PGO or timing run.
+
+## High-error CPU scenes and the LML update (#268, #270)
+
+The comparison below uses the retained FP32 CPU images from `63e5d92e`, after
+the preceding fixes. Both sets use the same `v4` reference (`00e1cdb0`).
+An individual path can diverge after a one-ulp change. The checks below
+therefore include the first differing inputs, material samples and image
+metrics. A smaller image error alone does not establish unbiased sampling.
+
+Across the six ports and 19 scenes, mean MAE fell from 0.0244041
+to 0.0082874 (66.0%) and mean FLIP from 0.0553201 to 0.0233695
+(57.8%). Of the 82 rerendered main images, 73 had lower MAE, seven
+had unchanged MAE and two had slightly higher MAE. The changes cover
+[the LML refresh](https://github.com/csjune/pbrt-ports/commit/a048b83ed539b328e2537f135ae891e132795c17),
+[the C, Zig and LL corrections](https://github.com/csjune/pbrt-ports/commit/d3c6cd8f9676d7114c82d0f135b5d0be1e9a5402),
+and [the v4o, C++ and C# corrections](https://github.com/csjune/pbrt-ports/commit/442931c236c0674c06152e0244800ebb4fc5fa3d).
+
+### Matched image comparisons
+
+All 19 scenes have equal weight in the averages below. RGB MAE is
+computed on the decoded linear channels. The same FLIP configuration
+and reference EXRs are used on both sides. Counts in the second column
+cover the primary images for each implementation.
+
+For v4o and C++ we selected the ten scenes with affected image
+footprints and the two hair scenes. The C#, C and Zig selections each
+covered 13 scenes with relevant shading, geometry or transform changes.
+The updated LL packages affect shared sampling, intersection and
+matrix operations across all 19 scenes. We reused the unaffected
+reference and port results after checking the inputs and settings.
+
+| Port | Rerendered / 19 | MAE before | MAE after | FLIP before | FLIP after |
+|---|---:|---:|---:|---:|---:|
+| v4o | 12 | 0.0150043 | 0.0039969 | 0.0434749 | 0.0141726 |
+| C++ | 12 | 0.0194198 | 0.0100634 | 0.0506807 | 0.0274677 |
+| C# | 13 | 0.0219103 | 0.0042755 | 0.0541407 | 0.0142915 |
+| C | 13 | 0.0297815 | 0.0105670 | 0.0611524 | 0.0289224 |
+| Zig | 13 | 0.0299680 | 0.0107513 | 0.0616135 | 0.0294966 |
+| LL | 19 | 0.0303410 | 0.0100705 | 0.0608587 | 0.0258665 |
+
+Selected seed-0 scene MAEs follow. An arrow marks a new render with
+the same scene, seed, sample budget, precision and mesh policy. A
+single number is the previously verified image for an unaffected pair.
+
+| Scene | SPP | v4o | C++ | C# | C | Zig | LL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| kroken | 4 | 0.066052 → 0.002143 | 0.067282 → 0.004374 | 0.066502 → 0.000794 | 0.095805 → 0.006710 | 0.096630 → 0.010212 | 0.112890 → 0.014613 |
+| hair | 2 | 0.040811 → 0.000054 | 0.074531 → 0.055403 | 0.072893 → 0.000054 | 0.186075 → 0.055395 | 0.186075 → 0.055395 | 0.185670 → 0.062282 |
+| sanmiguel | 16 | 0.001180 → 0.000410 | 0.003200 → 0.003139 | 0.001050 → 0.000410 | 0.003458 → 0.003120 | 0.003460 → 0.003120 | 0.006727 → 0.003614 |
+| bistro | 8 | 0.043302 → 0.004341 | 0.043303 → 0.004341 | 0.049794 → 0.004345 | 0.004320 → 0.004320 | 0.004320 → 0.004320 | 0.015572 → 0.000508 |
+| zero-day | 16 | 0.004329 → 0.000035 | 0.031284 → 0.000035 | 0.014546 → 0.000039 | 0.035830 → 0.000048 | 0.036810 → 0.000048 | 0.038434 → 0.000105 |
+| villa | 32 | 0.010854 → 0.001059 | 0.010854 → 0.001059 | 0.049603 → 0.001060 | 0.051139 → 0.001027 | 0.052487 → 0.001027 | 0.051783 → 0.000146 |
+| bunny-fur | 8 | 0.041665 → 0.000015 | 0.054540 → 0.047858 | 0.051361 → 0.000015 | 0.068725 → 0.047856 | 0.068725 → 0.047856 | 0.068805 → 0.048956 |
+| transparent-machines | 16 | 0.000219 | 0.000219 | 0.021719 → 0.000218 | 0.022137 → 0.000250 | 0.022137 → 0.000250 | 0.022134 → 0.000146 |
+
+The affected set covered 82 main renders, 17 repeats and 12 independent
+seed controls. The other 71 records include all 26 reference outputs.
+We checked scene and asset digests, matching EXR windows and finite
+decoded RGB. Each repeat matched its main image exactly, and the seed
+controls were distinct. The retained runs used 6 or 16 threads. All new
+images requested 16 threads. The accuracy run did not include timing.
+
+Two LL scenes had small increases in MAE relative to 63e5d92e.
+For bunny-cloud it rose by 3.94e−7 and FLIP rose by 2.23e−5. For
+explosion it rose by less than 2.8e−7 for each of three seeds, while
+FLIP decreased for all three. In pavilion-night, C and Zig reduced
+both MAE and FLIP, although their mean RGB was 0.291% above v4,
+compared with 0.174% and 0.217% before. Signed differences from
+one seed do not establish estimator bias.
+
+### Surface shading and geometry
+
+- **kroken and bistro.** A normal map is sampled on its original pixel grid
+  with repeat wrapping. C, Zig and LL now keep this grid separate from the
+  image-texture pyramid. In a kroken 8×8 window at (550, 734), all 256 first
+  C hits now match the reference shading frame and local direction. The
+  optimized C++ and C# paths preserve the order of the bilinear weights and
+  the tangent-frame transform. In bistro, 479 of 535 aligned C# triangle
+  intersections in a separate window at (1464, 656) initially had different
+  input vertices. Adding translation last in the forward point transform
+  aligned the vertices of all 1,041 common intersections in the new trace.
+- **Displacement.** All ten displaced PLY inputs in this set occur in
+  kroken. Refinement compares the distance between the two transformed
+  endpoints. With an x translation of 256, a length just below 0.1 in
+  object space becomes 0.1000061 in FP32 render space. Using the linear
+  transform of the difference missed the split. The tests also check
+  componentwise division when normalizing and the order of normalization
+  relative to the inverse transpose.
+- **Displacement textures.** An isolated test of the kroken carpet
+  compared the 1,024 × 1,024 resized map and 65,536 fractional UVs.
+  In C, computing the sRGB decode table by division reduced the number
+  of unequal texel centers from 400,317 to 11. Matching the FP32
+  LinearToSRGB8 conversion eliminated those 11 differences. Grayscale
+  U8 interpolation in reference order then eliminated the remaining
+  16,300 fractional differences. C and Zig matched all 1,114,112 probes
+  independently. The FP64 versions of these two ports evaluate the
+  transfer function in double precision. With the 2×2 input [21, 141, 202, 106] the reference
+  quantizes the 1×1 level to 138 in both builds. The analytic value is
+  137.4999775076812 in byte units, so FP64 C and Zig keep 137. These
+  counts refer to texture samples.
+- **villa.** The procedural bump on the couch uses the noise polynomial
+  and partial-octave weights. After aligning noise evaluation, 612 of
+  2,048 C shading normals still differed in the window at (552, 744).
+  The same 612 hits had different normal derivatives. C and Zig now use
+  the magnitude of the original normal difference for degenerate UVs.
+- **zero-day and transparent-machines.** The raw matrix inputs agreed in
+  C, but 4,207 of 8,540 and 1,888 of 2,003 composed transforms differed,
+  respectively. Accumulating the products in reference order aligned
+  both streams. Prototypes and instances must use the same render space,
+  including the change of basis on both animation endpoints.
+- **Emitter sampling.** In two zero-day windows, C++ matched all 2,048
+  primary intersections. Among 946 aligned direct-light samples, 689
+  chose a different point. The order in which lights with tied bounds
+  are partitioned changes which emitter receives each variate. The C++
+  light BVH now follows the reference two-ended partition. In LL,
+  preserving the separate normalizations for triangle cones and bounds
+  aligned the encoded axes of 31,733 emitters in four light trees.
+- **Layered materials.** In kroken, LL assigned a constant roughness
+  to the textured coating of Metal - Dark. The two layers now resolve
+  their own U and V textures and remapping at the shading point.
+  Bare conductor roughness also uses its actual image footprint. The
+  scalar filter shares the U8 conversion and bilinear weight order
+  across roughness, opacity, bump and displacement. With the refreshed
+  package the 256 Metal lookups at (208, 1072) went from 244 different
+  values to zero. A broader check on three maps found 346 remaining
+  differences in 98,304 lookups, including mip-level quantization.
+  A 2×2 RGB texture also exposed a difference between material maps
+  and geometry lookups in C and Zig. A separate 4×4 test at level one
+  exposed the corresponding issue in v4o, C++ and C#. The six ports
+  now interpolate each scalar texture channel before averaging in the
+  same order as v4. Explicit RGB lookups keep their existing FMA tests.
+
+### Hair and sampling
+
+The curve changes preserve the compensated projection and both
+`Point3fi` interval round trips. A hair sample evaluates the mixture
+density at the sampled azimuth and evaluates the BSDF at the resulting
+direction. These two angles need not round identically. Reconstructing
+the longitudinal sine for lobe selection also matters near the last
+CDF interval. For 16,384 fixed inputs plus one residual-lobe case, the
+v4o sampled directions, first spectral component and PDFs matched v4
+in both precisions.
+
+For bunny-fur's gray reflectance and roughness of 0.5, the reference
+absorption coefficient is `0x1.0358dp-6f`. The rounded reciprocal gave
+`0x1.0358ccp-6f`. Comparing two constant materials, one with reflectance
+and the other with the corresponding absorption, isolates the conversion.
+The v4o check went from 29 differing samples in 100 cases to zero in FP32.
+In LL, the sampled logarithm and angles use wider intermediate arithmetic
+before rounding to the selected precision.
+
+### LML compatibility
+
+The renderer and the six tools use LML `2d50a78`, lml-std `b64e3d8`
+and lml-ext `22b618b`. The bridge preserves the rounded survival
+probability in the exponential samplers. It also selects texture
+footprints in normalized UV space. In a separate rectangular EWA test,
+32,768 finite samples were within 1.2e−7 of v4 in FP32.
+
+A translated, scaled sign in zero-day triggered the new absolute
+inverse residual check. The fallback identity changed 1,007 of 1,024
+first hits in one window. Power-of-two row scaling restored the valid
+inverse. Render-space transforms use the translation magnitude across
+all spatial rows to keep the basis stable when changing the origin.
+Replaying 388,945 distinct records from 19 scene setups preserved the
+set of valid inputs and rejected all 91 singular records. The last
+object-transform change affected nine scenes. The final scalar-image
+change covered eight scenes including both pavilion scenes. C and
+Zig reused villa because its 15 single-channel maps already used
+the same interpolation order.
+
+The LL checkpoint immediately before the LML update already included
+some of the scene corrections. Relative to that checkpoint, the final
+19-image mean MAE fell from 0.0104954 to 0.0100705 and FLIP from
+0.0279590 to 0.0258665. Eight images matched the earlier decoded RGB
+exactly. Nine had lower MAE and two increased by less than 5e−7.
+This comparison includes later renderer fixes as well as the LML update.
+
+### Sample count and seed checks for hair
+
+An additional 64×64 window for each hair material compares two seeds
+at (192, 320) for hair and (768, 128) for bunny-fur. The final column is
+MAE **after** averaging each implementation's two images and comparing
+it to the two-seed reference average. These local controls check seed
+sensitivity. They cannot establish convergence of the full image.
+
+| Scene | Port | Seed 0 | Seed 1 | Two-seed image mean |
+|---|---|---:|---:|---:|
+| hair | v4o | 0.146370 → 0.000012 | 0.142624 → 0.000001 | 0.142856 → 0.000006 |
+| hair | C++ | 0.336254 → 0.259223 | 0.304239 → 0.221387 | 0.311386 → 0.233366 |
+| hair | C# | 0.315549 → 0.000012 | 0.318046 → 0.000002 | 0.307339 → 0.000007 |
+| hair | C | 0.826211 → 0.259211 | 0.891274 → 0.221387 | 0.801850 → 0.233360 |
+| hair | Zig | 0.826211 → 0.259211 | 0.891274 → 0.221387 | 0.801850 → 0.233360 |
+| hair | LL | 0.850337 → 0.276557 | 0.850109 → 0.235791 | 0.799632 → 0.248680 |
+| bunny-fur | v4o | 0.235429 → 0.000021 | 0.234636 → 0.000054 | 0.190832 → 0.000037 |
+| bunny-fur | C++ | 0.299409 → 0.268116 | 0.299061 → 0.273084 | 0.236134 → 0.216833 |
+| bunny-fur | C# | 0.300917 → 0.000021 | 0.293828 → 0.000054 | 0.233947 → 0.000037 |
+| bunny-fur | C | 0.356624 → 0.268165 | 0.357465 → 0.273082 | 0.273913 → 0.216861 |
+| bunny-fur | Zig | 0.356624 → 0.268165 | 0.357465 → 0.273082 | 0.273913 → 0.216861 |
+| bunny-fur | LL | 0.356394 → 0.274818 | 0.353918 → 0.277942 | 0.273434 → 0.222794 |
+
+In the same windows, we checked the four ports with the largest
+remaining hair differences at 32 samples per pixel. The comparisons
+reuse the two matching v4 images at 32 spp. Both columns compare
+the corrected port with v4 at the indicated sample count, seed 0.
+All eight local MAEs decreased as the sample count increased.
+
+| Scene | Port | Original spp | MAE at original spp | MAE at 32 spp |
+|---|---|---:|---:|---:|
+| bunny-fur | C++ | 8 | 0.268116 | 0.165294 |
+| bunny-fur | C | 8 | 0.268165 | 0.165270 |
+| bunny-fur | Zig | 8 | 0.268165 | 0.165270 |
+| bunny-fur | LL | 8 | 0.274818 | 0.168282 |
+| hair | C++ | 2 | 0.259223 | 0.176241 |
+| hair | C | 2 | 0.259211 | 0.176236 |
+| hair | Zig | 2 | 0.259211 | 0.176236 |
+| hair | LL | 2 | 0.276557 | 0.188500 |
+
+### Remaining numerical differences
+
+For sanmiguel the camera scale depends on how the tangent of the half
+field of view rounds. Changing just this projection in a diagnostic
+build aligned the first rays of two 8×8 windows (2,048 samples). The
+existing C and Zig tangent is closer to the mathematical value on that
+input. It is retained. Similarly, the C hair angles agreed with the
+extended-precision `atan2` and `asin` results rounded to FP32 on all
+16,384 inputs, while the platform math library differed on 2,641 and
+1,241 inputs. Later bounces can amplify either difference.

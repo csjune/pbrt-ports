@@ -92,7 +92,7 @@ fn matrix_product(a: usize, b: usize, result: usize) {
         var k: usize = 0
         while k < 4 {
             let x = entry(a, i, k)
-            let left = rec.F64x4 { x: x, y: x, z: x, w: x }
+            let left = rec.F64x4 { x, y: x, z: x, w: x }
             let right = codec.read_f64x4(b + k * 4 * STEP)
             row = ffi.fma_v4f64(left, right, row)
             k = k + 1
@@ -127,7 +127,7 @@ fn prepend(a: f64, b: f64, tail: Product) -> Product {
     let value = head.value + tail.value
     let delta = value - head.value
     let error = (head.value - (value - delta)) + (tail.value - delta)
-    return Product { value: value, error: head.error + (tail.error + error) }
+    return Product { value, error: head.error + (tail.error + error) }
 }
 
 fn inner2(a: f64, b: f64, c: f64, d: f64) -> f64 {

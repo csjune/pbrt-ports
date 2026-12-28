@@ -366,6 +366,54 @@ fn differential_and_vertices() -> bool {
     return valid
 }
 
+fn camera_vertex(sc: usize, ray: rec.Ray, has_density: bool) -> bool {
+    let film = sc + layout.PBRT_SCENE_FILM
+    let cam = sc + layout.PBRT_SCENE_CAMERA
+    let pp = mem.stack(4, 8)
+    let pd = mem.stack(4, 8)
+    let path = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
+    let we = bdpt.bdpt_camera_we(cam, film, ray.time, ray.origin, ray.direction, 0)
+    bdpt.bdpt_camera_pdf_we(cam, film, ray.time, ray.origin, ray.direction, pp, pd)
+    if has_density {
+        if !(we > 0.0 && mem.load_f32(pp) > 0.0 && mem.load_f32(pd) > 0.0) {
+            return false
+        }
+    } else if we != 0.0 || mem.load_f32(pp) != 0.0 || mem.load_f32(pd) != 0.0 {
+        return false
+    }
+    // A perspective camera endpoint remains non-delta, even if the
+    // reverse strategy has no support for this particular ray.
+    let count = bdpt.bdpt_gen_camera_subpath(sc, ray, rec.zero_f32x4(), 0, mem.function(camera.sampler_get_1d), mem.function(camera.sampler_get_2d), 1, path, 0, 1.0, 0)
+    return count == 1 && mem.load_i32(path + layout.BDPT_VERTEX_DELTA) == 0
+}
+
+fn perspective_support(sc: usize, time: f32, z: f32, has_density: bool) -> bool {
+    let cam = sc + layout.PBRT_SCENE_CAMERA
+    let pf = rec.Vec2f { x: 16.0, y: 12.0 }
+    let lens = rec.Vec2f { x: 0.5, y: 0.5 }
+    let ray = camera.camera_generate_ray(cam, pf, lens, time)
+    let reverse = rec.Ray { origin: ray.origin, direction: mat.vec3_neg(ray.direction), time: ray.time, medium: ray.medium }
+    return near(ray.direction.z, z) && camera_vertex(sc, ray, has_density) && camera_vertex(sc, reverse, false)
+}
+
+fn scaled_camera_importance() -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    let motion = mem.literal("Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 24\nActiveTransform EndTime\nScale 1.25 0.75 2\nActiveTransform All\nCamera \"perspective\" \"float fov\" 45\nWorldBegin\n")
+    var valid = read_scene(sc, motion)
+    // Scale acts on camera-from-world. The inverse endpoint maps
+    // (0, 0, 1) to (0, 0, 0.5), below the camera's angular support.
+    valid = valid && perspective_support(sc, 0.0, 1.0, true)
+    valid = valid && perspective_support(sc, 0.5, 0.75, false)
+    valid = valid && perspective_support(sc, 1.0, 0.5, false)
+    scene.scene_free(sc)
+    scene.scene_init(sc)
+    let still = mem.literal("Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 24\nScale 1.25 0.75 2\nCamera \"perspective\" \"float fov\" 45\nWorldBegin\n")
+    valid = valid && read_scene(sc, still) && perspective_support(sc, 0.5, 0.5, false)
+    scene.scene_free(sc)
+    return valid
+}
+
 fn realistic_motion() -> bool {
     // Exercise a real lens stack. A pure camera translation must preserve
     // lens throughput, direction and the lens-relative exit point.
@@ -476,6 +524,7 @@ pub fn test_motion_all() {
     ffi.lml_test_record(mem.literal("motion/no_pixel_jitter"), no_pixel_jitter() as i32)
     ffi.lml_test_record(mem.literal("motion/projection_samples"), projection_samples() as i32)
     ffi.lml_test_record(mem.literal("motion/differential_and_vertices"), differential_and_vertices() as i32)
+    ffi.lml_test_record(mem.literal("motion/scaled_camera_importance"), scaled_camera_importance() as i32)
     ffi.lml_test_record(mem.literal("motion/realistic_motion"), realistic_motion() as i32)
     ffi.lml_test_record(mem.literal("motion/camera_kinds"), camera_kinds() as i32)
 }

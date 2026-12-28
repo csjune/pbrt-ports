@@ -2091,8 +2091,7 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     }
     let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
     let f1 = animated.transform_at(cam, time, frame)
-    let moving = animated.moving(cam)
-    if moving && axis != 0 {
+    if axis != 0 {
         // Transform::operator()(RayDifferential) offsets only the main
         // ray for roundoff. Auxiliary origins transform as ordinary points.
         let origin = linalg_shims.mat4_apply_point(f1, oc)
@@ -2101,19 +2100,9 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     }
     linalg_shims.mat4_apply_ray_tmax(f1 + layout.TRANSFORM_MATRIX, oc, dc, 0.0, ro_out, rd_out, unused_limit)
     let ow: rec.Vec3f = codec.read_vec3f(ro_out)
-    let dw0: rec.Vec3f = codec.read_vec3f(rd_out)
-    let persp: bool = kind == 0
-    let wd2: f64 = linalg_shims.vec3_len_sq(dw0)
-    let ae: f64 = ffi.fabs_f64(wd2 - 1.0)
-    var dw: rec.Vec3f = rec.zero_vec3f()
-    // An animated transform may contain scale or shear. Keep its
-    // parameterization, including the original ray's time and medium.
-    if moving || (persp && (ae <= 1.7763568394002505e-15)) {
-        dw = dw0
-    } else {
-        let normalized: rec.Vec3f = linalg_shims.vec3_normalize(dw0)
-        dw = normalized
-    }
+    // Keep the transformed ray parameterization, including when scale
+    // or shear changes its length. The shutter time does not affect this rule.
+    let dw = codec.read_vec3f(rd_out)
     let r0: rec.Ray = rec.Ray { origin: ow, direction: rec.zero_vec3f(), time: 0.0, medium: 0 }
     let r1: rec.Ray = vec.with_ray_1(r0, dw)
     let r2: rec.Ray = vec.with_ray_2(r1, time)

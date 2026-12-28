@@ -149,8 +149,7 @@ pub fn bdpt_camera_we(cam: usize, film: usize, time: f32, ro: rec.Vec3f, rd: rec
     match kind {
         0 => {
             let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
-            let fwd0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-            let fwd = if animated.moving(cam) { fwd0 } else { linalg_shims.vec3_normalize(fwd0) }
+            let fwd: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
             let cos_t: f32 = linalg_shims.vec3_dot(rd, fwd)
             let th: f32 = mem.load_f32(f3)
             let sx0: f32 = mem.load_f32(f4)
@@ -177,7 +176,7 @@ pub fn bdpt_camera_we(cam: usize, film: usize, time: f32, ro: rec.Vec3f, rd: rec
             let z_foc: f32 = if has_l { fd } else { 1.0 as f32 }
             let step: rec.Vec3f = linalg_shims.vec3_scale(rd, z_foc / cos_t)
             let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-            let pf_c = if animated.moving(cam) { linalg_shims.mat4_apply_inverse_point(mi_p, pf_w) } else { linalg_shims.mat4_apply_point(mi_p, pf_w) }
+            let pf_c = linalg_shims.mat4_apply_inverse_point(mi_p, pf_w)
             let pcz: f32 = pf_c.z
             if !(pcz > 0.0 as f32) {
                 return 0.0 as f32
@@ -368,8 +367,7 @@ pub fn bdpt_camera_pdf_we(cam: usize, film: usize, time: f32, ro: rec.Vec3f, rd:
             match kind {
                 0 => {
                     let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
-                    let fwd0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-                    let fwd = if animated.moving(cam) { fwd0 } else { linalg_shims.vec3_normalize(fwd0) }
+                    let fwd: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
                     let cos_t: f32 = linalg_shims.vec3_dot(rd, fwd)
                     let th: f32 = mem.load_f32(f3)
                     let sx0: f32 = mem.load_f32(f4)
@@ -392,7 +390,7 @@ pub fn bdpt_camera_pdf_we(cam: usize, film: usize, time: f32, ro: rec.Vec3f, rd:
                             let z_foc: f32 = if has_l { fd } else { 1.0 as f32 }
                             let step: rec.Vec3f = linalg_shims.vec3_scale(rd, z_foc / cos_t)
                             let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-                            let pf_c = if animated.moving(cam) { linalg_shims.mat4_apply_inverse_point(mi_p, pf_w) } else { linalg_shims.mat4_apply_point(mi_p, pf_w) }
+                            let pf_c = linalg_shims.mat4_apply_inverse_point(mi_p, pf_w)
                             let pcz: f32 = pf_c.z
                             if pcz > 0.0 as f32 {
                                 let den: f32 = pcz * th
@@ -602,8 +600,7 @@ pub fn bdpt_camera_sample_wi(cam: usize, film: usize, time: f32, ref_p: rec.Vec3
         let pl_c: rec.Vec3f = linalg_shims.vec3_make(lx, dsk.y * lr_eff, 0.0 as f32)
         let pl_w: rec.Vec3f = linalg_shims.mat4_apply_point(m_p, pl_c)
         let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
-        let nl0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-        let nl = if animated.moving(cam) { nl0 } else { linalg_shims.vec3_normalize(nl0) }
+        let nl: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
         let dv: rec.Vec3f = linalg_shims.vec3_sub(pl_w, ref_p)
         let d2: f32 = linalg_shims.vec3_len_sq(dv)
         if !(d2 > 0.0 as f32) {
@@ -2084,7 +2081,9 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F32x4, samp_c
     let clr: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_LENS_RADIUS)
     let is_op0: bool = ck == 1
     let is_op: bool = is_op0 && !(clr > 0.0 as f32)
-    let oob_std: bool = !(pdir > 0.0 as f32)
+    // A perspective endpoint is never a delta vertex. A reverse ray
+    // outside its projection still has a zero density in MIS.
+    let oob_std: bool = ck != 0 && !(pdir > 0.0 as f32)
     mem.store_i32(path + layout.BDPT_VERTEX_DELTA, (if is_op { !(ppos > 0.0 as f32) } else { oob_std }) as i32)
     var n: i32 = 0
     if use_direct {

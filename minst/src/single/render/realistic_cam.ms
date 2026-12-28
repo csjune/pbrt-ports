@@ -805,15 +805,12 @@ pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec
                     }
                     let ro: rec.Vec3f = codec.read_vec3f(ro_out)
                     let rd: rec.Vec3f = codec.read_vec3f(rd_out)
-                    var ow = rec.zero_vec3f()
-                    if animated.moving(cam) {
-                        let limit = mem.stack(4, 8)
-                        linalg_shims.mat4_apply_ray_tmax(m_p, ro, rd, 0.0, ro_out, rd_out, limit)
-                        ow = codec.read_vec3f(ro_out)
-                    } else {
-                        ow = linalg_shims.mat4_apply_point(m_p, ro)
-                    }
-                    let dw0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, rd)
+                    // RealisticCamera applies the same origin offset as other
+                    // cameras but explicitly normalizes its final direction.
+                    let limit = mem.stack(4, 8)
+                    linalg_shims.mat4_apply_ray_tmax(m_p, ro, rd, 0.0, ro_out, rd_out, limit)
+                    let ow = codec.read_vec3f(ro_out)
+                    let dw0 = codec.read_vec3f(rd_out)
                     let dw: rec.Vec3f = linalg_shims.vec3_normalize(dw0)
                     let r0: rec.Ray = rec.Ray { origin: ow, direction: rec.zero_vec3f(), time: 0.0, medium: 0 }
                     let r1: rec.Ray = vec.with_ray_1(r0, dw)

@@ -148,8 +148,7 @@ pub fn bdpt_camera_we(cam: usize, film: usize, time: f64, ro: rec.Vec3f, rd: rec
     match kind {
         0 => {
             let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-            let fwd0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-            let fwd = if animated.moving(cam) { fwd0 } else { linalg_shims.vec3_normalize(fwd0) }
+            let fwd: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
             let cos_t: f64 = linalg_shims.vec3_dot(rd, fwd)
             let th: f64 = mem.load_f64(f3)
             let sx0: f64 = mem.load_f64(f4)
@@ -175,7 +174,7 @@ pub fn bdpt_camera_we(cam: usize, film: usize, time: f64, ro: rec.Vec3f, rd: rec
             }
             let step: rec.Vec3f = linalg_shims.vec3_scale(rd, (if has_l { fd } else { 1.0 }) / cos_t)
             let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-            let pf_c = if animated.moving(cam) { linalg_shims.mat4_apply_inverse_point(mi_p, pf_w) } else { linalg_shims.mat4_apply_point(mi_p, pf_w) }
+            let pf_c = linalg_shims.mat4_apply_inverse_point(mi_p, pf_w)
             let pcz: f64 = pf_c.z
             if !(pcz > 0.0) {
                 return 0.0
@@ -363,8 +362,7 @@ pub fn bdpt_camera_pdf_we(cam: usize, film: usize, time: f64, ro: rec.Vec3f, rd:
             match kind {
                 0 => {
                     let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-                    let fwd0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-                    let fwd = if animated.moving(cam) { fwd0 } else { linalg_shims.vec3_normalize(fwd0) }
+                    let fwd: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
                     let cos_t: f64 = linalg_shims.vec3_dot(rd, fwd)
                     let th: f64 = mem.load_f64(f3)
                     let sx0: f64 = mem.load_f64(f4)
@@ -386,7 +384,7 @@ pub fn bdpt_camera_pdf_we(cam: usize, film: usize, time: f64, ro: rec.Vec3f, rd:
                         if !((th_bad || sw_bad) || fd_b) {
                             let step: rec.Vec3f = linalg_shims.vec3_scale(rd, (if has_l { fd } else { 1.0 }) / cos_t)
                             let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-                            let pf_c = if animated.moving(cam) { linalg_shims.mat4_apply_inverse_point(mi_p, pf_w) } else { linalg_shims.mat4_apply_point(mi_p, pf_w) }
+                            let pf_c = linalg_shims.mat4_apply_inverse_point(mi_p, pf_w)
                             let pcz: f64 = pf_c.z
                             if pcz > 0.0 {
                                 let den: f64 = pcz * th
@@ -595,8 +593,7 @@ pub fn bdpt_camera_sample_wi(cam: usize, film: usize, time: f64, ref_p: rec.Vec3
         let pl_c: rec.Vec3f = linalg_shims.vec3_make(lx, dsk.y * lr_eff, 0.0)
         let pl_w: rec.Vec3f = linalg_shims.mat4_apply_point(m_p, pl_c)
         let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-        let nl0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-        let nl = if animated.moving(cam) { nl0 } else { linalg_shims.vec3_normalize(nl0) }
+        let nl: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
         let dv: rec.Vec3f = linalg_shims.vec3_sub(pl_w, ref_p)
         let d2: f64 = linalg_shims.vec3_len_sq(dv)
         if !(d2 > 0.0) {
@@ -2076,7 +2073,9 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F64x4, samp_c
     let clr: f64 = mem.load_f64(cam + layout.PBRT_CAMERA_LENS_RADIUS)
     let is_op0: bool = ck == 1
     let is_op: bool = is_op0 && !(clr > 0.0)
-    let oob_std: bool = !(pdir > 0.0)
+    // A perspective endpoint is never a delta vertex. A reverse ray
+    // outside its projection still has a zero density in MIS.
+    let oob_std: bool = ck != 0 && !(pdir > 0.0)
     mem.store_i32(path + layout.BDPT_VERTEX_DELTA, (if is_op { !(ppos > 0.0) } else { oob_std }) as i32)
     var n: i32 = 0
     if use_direct {

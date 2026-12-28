@@ -91,7 +91,7 @@ fn matrix_product(a: usize, b: usize, result: usize) {
         var k: usize = 0
         while k < 4 {
             let x = entry(a, i, k)
-            let left = rec.F32x4 { x: x, y: x, z: x, w: x }
+            let left = rec.F32x4 { x, y: x, z: x, w: x }
             let right = codec.read_f32x4(b + k * 4 * STEP)
             row = ffi.fma_v4f32(left, right, row)
             k = k + 1

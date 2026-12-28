@@ -906,6 +906,7 @@ pub fn entry() -> i32 {
             let has_sd: bool = sd64 >= 0
             let default_sd: i32 = if has_sd { sd64 as i32 } else { 0 }
             mem.store_i32(scene_2 + layout.PBRT_SCENE_SEED, default_sd)
+            mem.store_i32(scene_2 + layout.PBRT_SCENE_USE_WAVEFRONT, use_wf)
             let pok_s: i32 = parser.parse_scene_files(scene_paths, scene_2, render_space)
             if pok_s == 0 {
                 args_log.err_value(mem.literal("pbrt: failed to read scene file\n"))
@@ -914,25 +915,13 @@ pub fn entry() -> i32 {
                 return 1
             }
             let sr64: i64 = mem.load_i64(spp_req)
-            if sr64 > 0 {
-                mem.store_i32(scene_2 + layout.PBRT_SCENE_SPP, sr64 as i32)
-                mem.store_i32(scene_2 + layout.PBRT_SCENE_GRID_WIDTH, 0)
-            }
-            mem.store_i32(scene_2 + layout.PBRT_SCENE_USE_WAVEFRONT, use_wf)
+            scene.apply_sampling_options(scene_2, sr64 as i32, mem.load_i32(do_quick) != 0)
             let djp_v: i32 = mem.load_i32(dj_pix)
             let djw_v: i32 = mem.load_i32(dj_wav)
             let dj_add: i32 = djp_v | (djw_v << 1)
             let sc_djm: usize = scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK
             let old_djm: i32 = mem.load_i32(sc_djm)
             mem.store_i32(sc_djm, old_djm | dj_add)
-            let qk_v: i32 = mem.load_i32(do_quick)
-            let qk_on: bool = qk_v != 0
-            let qk_chk_ik: bool = qk_on && (sr64 <= 0)
-            let ik_qk: i32 = mem.load_i32(scene_2 + layout.PBRT_SCENE_INTEGRATOR_KIND)
-            if qk_chk_ik && (ik_qk != 8) {
-                mem.store_i32(scene_2 + layout.PBRT_SCENE_SPP, 1)
-                mem.store_i32(scene_2 + layout.PBRT_SCENE_GRID_WIDTH, 0)
-            }
             var visit_do_fin: bool = false
             if (has_pb | has_cw) != 0 {
                 let flm: usize = scene_2 + layout.PBRT_SCENE_FILM

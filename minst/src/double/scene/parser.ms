@@ -2983,16 +2983,12 @@ fn commit_camera_film(ctx: usize) -> i32 {
     let world_origin: rec.Vec3f = render_origin(ctx)
     codec.write_vec3f(sc_cam + layout.PBRT_CAMERA_RENDER_ORIGIN, world_origin)
     let ik_c: i32 = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
-    let is_mlt_c: bool = ik_c == 8
-    let mpp_v: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_MLT_MUTATIONS_PER_PIXEL)
-    if !(is_mlt_c && (mpp_v > 0)) {
-        return 1
+    if ik_c == 8 && mem.load_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT) == 0 {
+        let mutations = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_MLT_MUTATIONS_PER_PIXEL)
+        if mutations > 0 {
+            mem.store_i32(sc + layout.PBRT_SCENE_SPP, mutations)
+        }
     }
-    let qr_m: i32 = mem.load_i32(data.quick_render())
-    let is_qr_m: bool = qr_m != 0
-    let mpp_q0: i32 = mpp_v / 16
-    let mpp_eff: i32 = if is_qr_m { if mpp_q0 < 1 { 1 } else { mpp_q0 } } else { mpp_v }
-    mem.store_i32(sc + layout.PBRT_SCENE_SPP, mpp_eff)
     return 1
 }
 
@@ -6133,16 +6129,12 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     exit_tok_loop = 7
                                     break
                                 }
-                                let qr_s: i32 = mem.load_i32(data.quick_render())
-                                let is_qr_s: bool = qr_s != 0
-                                let sam_grid_eff: i32 = if is_qr_s { 0 } else { sam_grid_x }
-                                let spp_eff: i32 = if is_qr_s { 1 } else { spp }
                                 mem.store_i32(sc + layout.PBRT_SCENE_RANDOMIZATION, sam_rmode)
-                                mem.store_i32(sc + layout.PBRT_SCENE_GRID_WIDTH, sam_grid_eff)
+                                mem.store_i32(sc + layout.PBRT_SCENE_GRID_WIDTH, sam_grid_x)
                                 mem.store_i32(sc + layout.PBRT_SCENE_DISABLE_STRATIFIED_JITTER, sam_no_jitter_i)
                                 let samp_def: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_DEFAULT_SEED)
                                 let sd: i32 = lexer.pl_get_int(pl, mem.literal("seed"), samp_def)
-                                mem.store_i32(sc_spp, spp_eff)
+                                mem.store_i32(sc_spp, spp)
                                 mem.store_i32(sc_seed, sd)
                                 visit_reset_arena = true
                             }

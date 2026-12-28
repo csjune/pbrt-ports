@@ -112,6 +112,35 @@ pub fn scene_init_sampler(sc: usize, samp: usize, kind: i32, spp: i32, seed: i32
     film_camera.sampler_init_config(samp, kind, spp, seed, mode, nx, nj)
 }
 
+// Apply command-line overrides after selecting the last sampler and
+// integrator. IndependentSampler keeps its count even in quick renders.
+// MLT uses mutations per pixel in this slot instead of sampler dimensions.
+pub fn apply_sampling_options(sc: usize, requested: i32, quick: bool) {
+    let slot = sc + layout.PBRT_SCENE_SPP
+    let sampler = mem.load_i32(sc + layout.PBRT_SCENE_SAMPLER_KIND)
+    let integrator = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
+    let wavefront = mem.load_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT) != 0
+    var count = mem.load_i32(slot)
+    if requested > 0 {
+        count = requested
+        mem.store_i32(sc + layout.PBRT_SCENE_GRID_WIDTH, 0)
+    }
+    if integrator == 8 && !wavefront {
+        if quick {
+            let bootstrap = mem.load_i32(sc + layout.PBRT_SCENE_EXTRA_INT)
+            mem.store_i32(sc + layout.PBRT_SCENE_EXTRA_INT, if bootstrap < 16 { 1 } else { bootstrap / 16 })
+            count = if count < 16 { 1 } else { count / 16 }
+        }
+    } else {
+        if quick && sampler != 1 {
+            count = 1
+            mem.store_i32(sc + layout.PBRT_SCENE_GRID_WIDTH, 0)
+        }
+        count = film_camera.effective_spp(sampler, count)
+    }
+    mem.store_i32(slot, count)
+}
+
 pub fn scene_init(sc: usize) {
     let def_mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
     let id_xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)

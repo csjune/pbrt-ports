@@ -2126,8 +2126,17 @@ pub fn sampler_init(samp: usize, kind: i32, spp: i32, seed: i32) {
     sampler_init_config(samp, kind, spp, seed, if kind == 2 { 1 } else { 2 }, 0, 0)
 }
 
+// ZSobol encodes the sample index in floor(log2(spp)) Morton bits.
+// The render loop and the sampler must use the same effective count.
+pub fn effective_spp(kind: i32, requested: i32) -> i32 {
+    if kind != 0 || requested <= 1 {
+        return requested
+    }
+    return 1 << (31 - ffi.ctlz_i32(requested, true))
+}
+
 pub fn sampler_init_config(samp: usize, kind: i32, spp: i32, seed: i32, mode: i32, nx: i32, no_jitter: i32) {
-    let spp0: i32 = if spp < 1 { 1 } else { spp }
+    let spp0: i32 = if spp < 1 { 1 } else { effective_spp(kind, spp) }
     let spp_c: i32 = if spp0 > 1073741824 { 1073741824 } else { spp0 }
     mem.store_i32(samp + layout.PBRT_SAMPLER_KIND, kind)
     mem.store_i32(samp + layout.PBRT_SAMPLER_SPP, spp_c)

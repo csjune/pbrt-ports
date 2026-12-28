@@ -2817,6 +2817,40 @@ fn check_pmj(spp: i32, x: i32, y: i32, index: i32, dim: i32, px: f64, py: f64, v
     c_check(again.x == px && again.y == py)
 }
 
+fn test_sample_counts() {
+    c_begin(mem.literal("core/sampler_and_quick_counts"))
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    mem.fill(sc, 0, layout.PBRT_SCENE_SIZE)
+    let spp = sc + layout.PBRT_SCENE_SPP
+    let sampler = sc + layout.PBRT_SCENE_SAMPLER_KIND
+    let state = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    var kind: i32 = 0
+    while kind <= 6 {
+        mem.store_i32(sampler, kind)
+        mem.store_i32(spp, 17)
+        scene.apply_sampling_options(sc, -1, false)
+        let expected: i32 = if kind == 0 { 16 } else { 17 }
+        c_check(mem.load_i32(spp) == expected)
+        film_camera.sampler_init(state, kind, 17, 0)
+        c_check(mem.load_i32(state + layout.PBRT_SAMPLER_SPP) == expected)
+        scene.apply_sampling_options(sc, 9, true)
+        c_check(mem.load_i32(spp) == (if kind == 1 { 9 } else { 1 }))
+        kind = kind + 1
+    }
+    mem.store_i32(sampler, 0)
+    mem.store_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND, 8)
+    mem.store_i32(sc + layout.PBRT_SCENE_EXTRA_INT, 80)
+    scene.apply_sampling_options(sc, 97, true)
+    c_check(mem.load_i32(spp) == 6)
+    c_check(mem.load_i32(sc + layout.PBRT_SCENE_EXTRA_INT) == 5)
+    scene.apply_sampling_options(sc, 97, false)
+    c_check(mem.load_i32(spp) == 97)
+    mem.store_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT, 1)
+    scene.apply_sampling_options(sc, 97, false)
+    c_check(mem.load_i32(spp) == 64)
+    c_end()
+}
+
 fn test_pmj_pixels() {
     c_begin(mem.literal("core/pmj_pixel_tiles_and_dimensions"))
     check_pmj(1, 13, 29, 0, 0, 0.48920780420303345, 0.5744082927703857, 0.4422064423561096, 0.558783769607544, 0.7486915271729231)
@@ -3834,6 +3868,7 @@ pub fn test_core_all() {
     test_rng_restart()
     test_v4_sampler_sequences()
     test_pmj_pixels()
+    test_sample_counts()
     test_volpath_rng()
     test_sobol_sampler_simd8()
     test_glass_transport()

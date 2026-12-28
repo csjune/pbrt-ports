@@ -11,6 +11,7 @@ import tempfile
 
 from check_cli_flags import BASE_SCENE, read_pfm, run_cli_checks
 from check_companion_cli import companions
+from check_minst_motion import check_motion
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -99,6 +100,7 @@ def main():
         companions(binary, Path(temp))
         multiple_files(renderer, Path(temp))
     run_cli_checks(renderer, 'minst', fp64=args.fp64)
+    check_motion(renderer)
     for name in ('mesh_cli', 'film_cli', 'sppm', 'portal_bdpt', 'transport_cli',
                  'surface_cli', 'parity_cli'):
         flags = ['--fp64'] if args.fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []

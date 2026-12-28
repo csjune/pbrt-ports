@@ -94,7 +94,7 @@ fn sppm_mat_class_rec(mats: usize, n_mats: i32, mat_id: i32, depth: i32) -> i32 
     let rvp: usize = mp + layout.PBRT_MATERIAL_ROUGHNESS_V
     let etap: usize = mp + layout.PBRT_MATERIAL_ETA
     let rmp: usize = mp + layout.PBRT_MATERIAL_REMAP_ROUGHNESS
-    let kind: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_KIND)
+    let kind = bxdf.surface_kind(mem.load_i32(mp + layout.PBRT_MATERIAL_KIND))
     var ru: f64 = 0.0
     var rv_raw: f64 = 0.0
     var rv: f64 = 0.0
@@ -601,7 +601,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         break
                     }
                     let mp_d: usize = mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE
-                    var mk_d: i32 = mem.load_i32(mp_d)
+                    var mk_d: i32 = bxdf.surface_kind(mem.load_i32(mp_d))
                     let f17_d: i32 = mem.load_i32(mp_d + layout.PBRT_MATERIAL_BAKED_FLAGS)
                     let hb_d: bool = (f17_d & - 16) != 0
                     if hb_d {
@@ -628,10 +628,10 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         mk_d = 0
                     }
                     let mcls: i32 = sppm_mat_class_fast(mats, n_mats, mat_id, mk_d)
-                    if mcls != 0 {
-                        let Ld: rec.F64x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp)
-                        sppm_add_ld(pix_ld, vec.fmul_f64x4(beta, Ld), row_r, row_g, row_b)
-                    }
+                    // The light and its position are sampled even for a delta
+                    // interface. Its zero BSDF contribution is discarded later.
+                    let Ld: rec.F64x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp)
+                    sppm_add_ld(pix_ld, vec.fmul_f64x4(beta, Ld), row_r, row_g, row_b)
                     let is_diff: bool = mcls == 2 && !black
                     let is_gl: bool = mcls == 1
                     var have_vp_next: i32 = 0

@@ -1143,8 +1143,10 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                     }
                     let depth_next: i32 = depth + 1
                     let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, rec.zero_texture_diffs())
+                    // v4 samples the camera before testing the BSDF. The
+                    // direction is unused on a delta lobe but advances the path.
+                    let u_c = film_camera.sampler_get_2d(samp)
                     if is_d == 0 {
-                        let u_c: rec.Vec2f = film_camera.sampler_get_2d(samp)
                         let ok_c: i32 = bdpt.bdpt_camera_sample_wi(cam, film, path_time, si_p, u_c, cs)
                         if ok_c != 0 {
                             let c_wi: f64 = mem.load_f64(cs)

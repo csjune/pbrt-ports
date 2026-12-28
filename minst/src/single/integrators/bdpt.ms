@@ -1348,7 +1348,7 @@ pub fn bdpt_light_origin(sc: usize, v: usize, lams: rec.F32x4) -> rec.Vec3f {
         return p
     }
     let mat: usize = mats + mid as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = if diffuse.enabled(sc) { 0 } else { mem.load_i32(mat) }
+    let kind: i32 = if diffuse.enabled(sc) { 0 } else { bxdf.surface_kind(mem.load_i32(mat)) }
     var bsdf: usize = 0
     if kind == 2 || kind == 3 {
         let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)

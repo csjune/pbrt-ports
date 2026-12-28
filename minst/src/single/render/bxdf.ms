@@ -1196,6 +1196,12 @@ fn maybe_reg_tr(tr: rec.TrowbridgeReitz, reg: i32) -> rec.TrowbridgeReitz {
     return r
 }
 
+// SubsurfaceMaterial::GetBxDF returns a dielectric interface. Only the
+// volumetric integrator requests the separate BSSRDF after transmission.
+pub fn surface_kind(material: i32) -> i32 {
+    return if material == 10 { 2 } else { material }
+}
+
 fn mat_is_pure_delta_rec(mats: usize, n_mats: i32, mat_id: i32, reg: i32, depth: i32) -> i32 {
     let bad0: bool = mats == 0
     let bad1: bool = mat_id < 0
@@ -1206,7 +1212,7 @@ fn mat_is_pure_delta_rec(mats: usize, n_mats: i32, mat_id: i32, reg: i32, depth:
         return 0
     }
     let mp: usize = mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_KIND)
+    let kind: i32 = surface_kind(mem.load_i32(mp + layout.PBRT_MATERIAL_KIND))
     match kind {
         1 => {
             let flags: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_LAYER_FLAGS)
@@ -1261,7 +1267,7 @@ pub fn mat_is_pure_delta_at(mats: usize, n_mats: i32, mat_id: i32, reg: i32, tex
         return 0
     }
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(mp)
+    let kind: i32 = surface_kind(mem.load_i32(mp))
     var fallback: i32 = 0
     match kind {
         1 => {
@@ -1585,7 +1591,7 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
     if !((bad0 || bad1) || bad2) {
         var visit_m_diff: bool = false
         let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-        let kind: i32 = mem.load_i32(mp)
+        let kind: i32 = surface_kind(mem.load_i32(mp))
         let want_pdf: bool = out_pdf != 0
         match kind {
             0 => {
@@ -1822,15 +1828,6 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
                         let fh: rec.F32x4 = hair_eval_core(mp, h_bf, wo, wi, h_v, h_eta, h_rgb0.x, h_rgb0.y, h_rgb0.z, h_ru, h_rv, lams, false, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, 1, out_pdf)
                         return fh
                     }
-                    10 => {
-                        let f_sss: rec.F32x4 = bssrdf.subsurface_f_tex(mp, textures, p, face_idx, uv, ns, wo, wi, lams)
-                        if !want_pdf {
-                            return f_sss
-                        }
-                        let p_sss: f32 = bssrdf.subsurface_pdf(mp, wo, wi)
-                        mem.store_f32(out_pdf, p_sss)
-                        return f_sss
-                    }
                     11 => {
                         let f_ms: rec.F32x4 = bssrdf.measured_bsdf_f_and_pdf(mp, wo, wi, lams, out_pdf)
                         return f_ms
@@ -1911,7 +1908,7 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
         return 0.0 as f32
     }
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(mp)
+    let kind: i32 = surface_kind(mem.load_i32(mp))
     match kind {
         0 => {
         }
@@ -2044,10 +2041,6 @@ fn bsdf_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_id
                     let ph_r: f32 = mem.load_f32(hp_out)
                     return ph_r
                 }
-                10 => {
-                    let p_ss: f32 = bssrdf.subsurface_pdf(mp, wo, wi)
-                    return p_ss
-                }
                 11 => {
                     let p_ms: f32 = bssrdf.measured_bsdf_pdf(mp, wo, wi)
                     return p_ms
@@ -2102,7 +2095,7 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
         return rec.zero_bsdfsample()
     }
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(mp)
+    let kind: i32 = surface_kind(mem.load_i32(mp))
     match kind {
         6 => {
             return rec.zero_bsdfsample()
@@ -2166,13 +2159,6 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
             if local_sample {
                 if woz == 0.0 as f32 {
                     return rec.zero_bsdfsample()
-                }
-                // GetBSDF returns the interface lobe of a subsurface material.
-                if kind == 10 {
-                    let flags = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
-                    let tr = mat_load_tr0_aniso(mp, flags)
-                    let eta = mat_load_eta_lam(mp, lams.x)
-                    return materials.dielectric_sample_flags(wo, uc, u, tr, eta, 0, 3)
                 }
             }
             var bs: rec.BSDFSample = rec.zero_bsdfsample()
@@ -2399,10 +2385,6 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                     let std_s: rec.BSDFSample = thin_dielectric_sample(wo, uc, std_eta)
                     bs = std_s
                 }
-                10 => {
-                    let ss_s: rec.BSDFSample = bssrdf.subsurface_sample_tex(mp, textures, p, face_idx, uv, ns, wo, uc, u, lams)
-                    bs = ss_s
-                }
                 11 => {
                     let ms_s: rec.BSDFSample = bssrdf.measured_bsdf_sample(mp, wo, u, lams)
                     bs = ms_s
@@ -2606,7 +2588,7 @@ pub fn bsdf_prepare(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, fac
         return 0
     }
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(mp)
+    let kind: i32 = surface_kind(mem.load_i32(mp))
     var fr: rec.Frame = rec.zero_frame()
     var wo: rec.Vec3f = rec.zero_vec3f()
     var wo_pdf: rec.Vec3f = rec.zero_vec3f()
@@ -3835,14 +3817,10 @@ pub fn bsdf_prepared_sample(prep: usize, ns: rec.Vec3f, dpdu: rec.Vec3f, uc: f32
 pub fn bsdf_refl_trans(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, dpdu: rec.Vec3f, uv: rec.Vec2f, uvd: rec.TextureDiffs, wo: rec.Vec3f, lams: rec.F32x4) -> i32 {
     let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 16)
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
-    let kind: i32 = mem.load_i32(mp)
+    let kind: i32 = surface_kind(mem.load_i32(mp))
     var eta: f32 = 0.0
     match kind {
         2 => {
-            eta = mat_eval_eta(mp, lams.x)
-            return if eta == 1.0 as f32 { 2 } else { 3 }
-        }
-        10 => {
             eta = mat_eval_eta(mp, lams.x)
             return if eta == 1.0 as f32 { 2 } else { 3 }
         }

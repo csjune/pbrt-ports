@@ -287,31 +287,24 @@ PBRT_CPU_GPU void HairBxDFPrecomputed::Init(Float etaIn, Float betaM, Float beta
     CHECK(betaM >= 0 && betaM <= 1);
     CHECK(betaN >= 0 && betaN <= 1);
     eta = etaIn;
-    invEta = 1 / etaIn;
     beta_m = betaM;
     beta_n = betaN;
     v[0] = Sqr(0.726f * beta_m + 0.812f * Sqr(beta_m) + 3.7f * Pow<20>(beta_m));
     v[1] = .25f * v[0];
     v[2] = 4 * v[0];
     v[3] = v[2];
-    smallVMaskBits = 0;
     for (int p = 0; p <= 3; ++p) {
-        invV[p] = 1 / v[p];
-        if (v[p] <= .1f) {
-            smallVMaskBits |= uint8_t(1u << p);
-            mpConst[p] = -invV[p] + 0.6931f + std::log(0.5f * invV[p]);
-        } else {
-            mpConst[p] = 1 / (std::sinh(invV[p]) * 2 * v[p]);
-        }
-        expNeg2InvV[p] = FastExp(-2 * invV[p]);
+        // Cache only subexpressions that preserve v4's rounding order.
+        mpConst[p] = v[p] <= .1 ? std::log(1 / (2 * v[p]))
+                               : std::sinh(1 / v[p]) * 2 * v[p];
+        expNeg2InvV[p] = FastExp(-2 / v[p]);
     }
 
     static const Float SqrtPiOver8 = 0.626657069f;
     s = SqrtPiOver8 * (0.265f * beta_n + 1.194f * Sqr(beta_n) + 5.372f * Pow<22>(beta_n));
     DCHECK(!IsNaN(s));
-    invS = 1 / s;
-    Float cdfSpan = LogisticCDF(Pi, s) - LogisticCDF(-Pi, s);
-    invSLogisticNorm = invS / cdfSpan;
+    cdfNegPi = LogisticCDF(-Pi, s);
+    cdfPosPi = LogisticCDF(Pi, s);
 
     sin2kAlpha[0] = std::sin(Radians(alpha));
     cos2kAlpha[0] = SafeSqrt(1 - Sqr(sin2kAlpha[0]));
@@ -323,431 +316,133 @@ PBRT_CPU_GPU void HairBxDFPrecomputed::Init(Float etaIn, Float betaM, Float beta
 
 PBRT_CPU_GPU HairBxDF::HairBxDF(Float h, Float eta, const SampledSpectrum &sigma_a,
                                 Float beta_m, Float beta_n, Float alpha)
-    : h(h), eta(eta), invEta(1 / eta), sigma_a(sigma_a), beta_m(beta_m), beta_n(beta_n) {
+    : h(h), gamma_o(SafeASin(h)), sigma_a(sigma_a) {
     CHECK(h >= -1 && h <= 1);
-    CHECK(beta_m >= 0 && beta_m <= 1);
-    CHECK(beta_n >= 0 && beta_n <= 1);
-    // _HairBxDF_ constructor implementation
-    static_assert(pMax >= 3,
-                  "Longitudinal variance code must be updated to handle low pMax");
-    v[0] = Sqr(0.726f * beta_m + 0.812f * Sqr(beta_m) + 3.7f * Pow<20>(beta_m));
-    v[1] = .25 * v[0];
-    v[2] = 4 * v[0];
-    for (int p = 3; p <= pMax; ++p)
-        // TODO: is there anything better here?
-        v[p] = v[2];
-    smallVMaskBits = 0;
-    for (int p = 0; p <= pMax; ++p) {
-        invV[p] = 1 / v[p];
-        if (v[p] <= .1f) {
-            smallVMaskBits |= uint8_t(1u << p);
-            mpConst[p] = -invV[p] + 0.6931f + std::log(0.5f * invV[p]);
-        } else {
-            mpConst[p] = 1 / (std::sinh(invV[p]) * 2 * v[p]);
-        }
-        expNeg2InvV[p] = FastExp(-2 * invV[p]);
-    }
-
-    static const Float SqrtPiOver8 = 0.626657069f;
-    s = SqrtPiOver8 * (0.265f * beta_n + 1.194f * Sqr(beta_n) + 5.372f * Pow<22>(beta_n));
-    DCHECK(!IsNaN(s));
-    invS = 1 / s;
-    Float cdfSpan = LogisticCDF(Pi, s) - LogisticCDF(-Pi, s);
-    invSLogisticNorm = invS / cdfSpan;
-    gamma_o = SafeASin(h);
-    cosGamma_o = SafeSqrt(1 - Sqr(h));
-
-    sin2kAlpha[0] = std::sin(Radians(alpha));
-    cos2kAlpha[0] = SafeSqrt(1 - Sqr(sin2kAlpha[0]));
-    for (int i = 1; i < pMax; ++i) {
-        sin2kAlpha[i] = 2 * cos2kAlpha[i - 1] * sin2kAlpha[i - 1];
-        cos2kAlpha[i] = Sqr(cos2kAlpha[i - 1]) - Sqr(sin2kAlpha[i - 1]);
-    }
+    pre.Init(eta, beta_m, beta_n, alpha);
 }
 
 PBRT_CPU_GPU HairBxDF::HairBxDF(Float h, const HairBxDFPrecomputed &pre,
                                 const SampledSpectrum &sigma_a)
-    : h(h),
-      eta(pre.eta),
-      invEta(pre.invEta),
-      sigma_a(sigma_a),
-      beta_m(pre.beta_m),
-      beta_n(pre.beta_n),
-      s(pre.s),
-      invS(pre.invS),
-      invSLogisticNorm(pre.invSLogisticNorm),
-      gamma_o(SafeASin(h)),
-      cosGamma_o(SafeSqrt(1 - Sqr(h))),
-      smallVMaskBits(pre.smallVMaskBits) {
+    : pre(pre), h(h), gamma_o(SafeASin(h)), sigma_a(sigma_a) {
     CHECK(h >= -1 && h <= 1);
+}
+
+PBRT_CPU_GPU HairBxDF::Lobes HairBxDF::Prepare(Vector3f wo, bool needPDF) const {
+    Lobes l;
+    Float so = wo.x, co = SafeSqrt(1 - Sqr(so));
+    for (int p = 0; p < pMax; ++p) {
+        int k = p == 0 ? 1 : (p == 1 ? 0 : 2);
+        Float sa = p == 0 ? -pre.sin2kAlpha[k] : pre.sin2kAlpha[k];
+        Float ca = pre.cos2kAlpha[k];
+        l.sinTheta[p] = so * ca + co * sa;
+        l.cosTheta[p] = std::abs(co * ca - so * sa);
+    }
+    l.sinTheta[pMax] = so;
+    l.cosTheta[pMax] = co;
+
+    auto length = [&](Float sinTheta, Float *gamma) {
+        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta / pre.eta));
+        Float etap = SafeSqrt(Sqr(pre.eta) - Sqr(sinTheta)) / co;
+        Float sinGamma_t = h / etap;
+        if (gamma)
+            *gamma = SafeASin(sinGamma_t);
+        return 2 * SafeSqrt(1 - Sqr(sinGamma_t)) / cosTheta_t;
+    };
+    auto attenuation = [&](Float distance) {
+        SampledSpectrum T;
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            T[i] = std::exp(-sigma_a[i] * distance);
+        return Ap(co, pre.eta, h, T);
+    };
+
+    Float distance = length(so, &l.gamma_t);
+    l.ap = attenuation(distance);
+    if (needPDF) {
+        // ApPDF starts from cos(theta_o). Its reconstructed sine can round
+        // differently, changing the CDF used to remap the azimuth sample.
+        Float pdfDistance = length(SafeSqrt(1 - Sqr(co)), nullptr);
+        const auto &ap = pdfDistance == distance ? l.ap : attenuation(pdfDistance);
+        Float sum = 0;
+        for (int p = 0; p <= pMax; ++p) {
+            l.weights[p] = ap[p].Average();
+            sum += l.weights[p];
+        }
+        for (Float &w : l.weights)
+            w /= sum;
+    }
+    return l;
+}
+
+PBRT_CPU_GPU SampledSpectrum HairBxDF::Evaluate(const Lobes &l, Vector3f wi, Float phi,
+                                               Float *pdf, bool needF,
+                                               const Float *samplePhi) const {
+    Float si = wi.x, ci = SafeSqrt(1 - Sqr(si));
+    SampledSpectrum fsum(0);
+    Float density = 0;
     for (int p = 0; p <= pMax; ++p) {
-        v[p] = pre.v[p];
-        invV[p] = pre.invV[p];
-        mpConst[p] = pre.mpConst[p];
-        expNeg2InvV[p] = pre.expNeg2InvV[p];
+        Float mp = Mp(p, ci, l.cosTheta[p], si, l.sinTheta[p]);
+        if (p == pMax) {
+            if (needF)
+                fsum += mp * l.ap[p] / (2 * Pi);
+            if (pdf)
+                density += mp * l.weights[p] * (1 / (2 * Pi));
+        } else {
+            Float np = Np(phi, p, l.gamma_t);
+            if (needF)
+                fsum += mp * l.ap[p] * np;
+            if (pdf)
+                density += mp * l.weights[p] * (samplePhi ? Np(*samplePhi, p, l.gamma_t) : np);
+        }
     }
-    for (int i = 0; i < pMax; ++i) {
-        sin2kAlpha[i] = pre.sin2kAlpha[i];
-        cos2kAlpha[i] = pre.cos2kAlpha[i];
-    }
+    if (pdf)
+        *pdf = density;
+    if (needF && AbsCosTheta(wi) > 0)
+        fsum /= AbsCosTheta(wi);
+    return fsum;
 }
 
 PBRT_CPU_GPU SampledSpectrum HairBxDF::f(Vector3f wo, Vector3f wi, TransportMode mode) const {
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && \
-    defined(__SSE2__) && !defined(PBRT_CONSERVATIVE_FP)
-    Float sinTheta_o = wo.x;
-    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-    Float sinTheta_i = wi.x;
-    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-    Float cphi = wo.y * wi.y + wo.z * wi.z;
-    Float sphi = wo.y * wi.z - wo.z * wi.y;
-    Float phi = (cphi != 0 || sphi != 0)
-                    ? std::atan2(sphi, cphi)
-                    : (std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y));
-
-    Float sinTheta_t = sinTheta_o * invEta;
-    Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-    Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-    Float sinGamma_t = h / etap;
-    Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-    Float gamma_t = SafeASin(sinGamma_t);
-
-    __m128 ap0, ap1, ap2, ap3;
-    ComputeAp4(cosTheta_o, cosTheta_t, cosGamma_t, ap0, ap1, ap2, ap3);
-    __m128 mpnp =
-        EvalMpNp4(sinTheta_o, cosTheta_o, sinTheta_i, cosTheta_i, phi, gamma_t);
-    __m128 fvec = CombineApMpNp4(mpnp, ap0, ap1, ap2, ap3);
-    Float absCosWi = AbsCosTheta(wi);
-    if (absCosWi > 0)
-        fvec = _mm_div_ps(fvec, _mm_set1_ps(absCosWi));
-    SampledSpectrum fsum;
-    _mm_storeu_ps(&fsum[0], fvec);
-    DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-    return fsum;
-#else
-    // Compute hair coordinate system terms related to _wo_
-    Float sinTheta_o = wo.x;
-    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-    Float phi_o = std::atan2(wo.z, wo.y);
-
-    // Compute hair coordinate system terms related to _wi_
-    Float sinTheta_i = wi.x;
-    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-    Float phi_i = std::atan2(wi.z, wi.y);
-
-    // Compute $\cos\,\thetat$ for refracted ray
-    Float sinTheta_t = sinTheta_o * invEta;
-    Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-
-    // Compute $\gammat$ for refracted ray
-    Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-    Float sinGamma_t = h / etap;
-    Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-    Float gamma_t = SafeASin(sinGamma_t);
-
-    // Compute the transmittance _T_ of a single path through the cylinder
-    SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-
-    // Evaluate hair BSDF
-    Float phi = phi_i - phi_o;
-    pstd::array<SampledSpectrum, pMax + 1> ap = Ap(cosTheta_o, eta, h, T);
-    SampledSpectrum fsum(0.);
-
-    for (int p = 0; p < pMax; ++p) {
-        // Compute $\sin\,\thetao$ and $\cos\,\thetao$ terms accounting for scales
-        Float sinThetap_o, cosThetap_o;
-        if (p == 0) {
-            sinThetap_o = sinTheta_o * cos2kAlpha[1] - cosTheta_o * sin2kAlpha[1];
-            cosThetap_o = cosTheta_o * cos2kAlpha[1] + sinTheta_o * sin2kAlpha[1];
-        }
-        // Handle remainder of $p$ values for hair scale tilt
-        else if (p == 1) {
-            sinThetap_o = sinTheta_o * cos2kAlpha[0] + cosTheta_o * sin2kAlpha[0];
-            cosThetap_o = cosTheta_o * cos2kAlpha[0] - sinTheta_o * sin2kAlpha[0];
-        } else if (p == 2) {
-            sinThetap_o = sinTheta_o * cos2kAlpha[2] + cosTheta_o * sin2kAlpha[2];
-            cosThetap_o = cosTheta_o * cos2kAlpha[2] - sinTheta_o * sin2kAlpha[2];
-        } else {
-            sinThetap_o = sinTheta_o;
-            cosThetap_o = cosTheta_o;
-        }
-
-        // Handle out-of-range $\cos\,\thetao$ from scale adjustment
-        cosThetap_o = std::abs(cosThetap_o);
-
-        fsum += MpFast(p, cosTheta_i, cosThetap_o, sinTheta_i, sinThetap_o) * ap[p] *
-                NpFast(phi, p, gamma_t);
-    }
-    // Compute contribution of remaining terms after _pMax_
-    fsum += MpFast(pMax, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * ap[pMax] *
-            Inv2Pi;
-
-    if (AbsCosTheta(wi) > 0)
-        fsum /= AbsCosTheta(wi);
-    DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-    return fsum;
-#endif
+    Float phi = std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y);
+    return Evaluate(Prepare(wo, false), wi, phi, nullptr, true);
 }
 
-PBRT_CPU_GPU pstd::array<Float, HairBxDF::pMax + 1> HairBxDF::ApPDF(Float cosTheta_o) const {
-    // Initialize array of $A_p$ values for _cosTheta_o_
-    Float sinTheta_o = SafeSqrt(1 - Sqr(cosTheta_o));
-    // Compute $\cos\,\thetat$ for refracted ray
-    Float sinTheta_t = sinTheta_o * invEta;
-    Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-
-    // Compute $\gammat$ for refracted ray
-    Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-    Float sinGamma_t = h / etap;
-    Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-
-    // Compute the transmittance _T_ of a single path through the cylinder
-    SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-
-    pstd::array<SampledSpectrum, pMax + 1> ap = Ap(cosTheta_o, eta, h, T);
-
-    // Compute $A_p$ PDF from individual $A_p$ terms
-    pstd::array<Float, pMax + 1> apPDF;
-    Float sumY = 0;
-    for (int i = 0; i <= pMax; ++i) {
-        apPDF[i] = ap[i].Average();
-        sumY += apPDF[i];
-    }
-    Float invSumY = 1 / sumY;
-    for (int i = 0; i <= pMax; ++i)
-        apPDF[i] *= invSumY;
-
-    return apPDF;
+PBRT_CPU_GPU SampledSpectrum HairBxDF::f_and_PDF(Vector3f wo, Vector3f wi, Float *pdf,
+                                                TransportMode mode) const {
+    Float phi = std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y);
+    return Evaluate(Prepare(wo, true), wi, phi, pdf, true);
 }
 
-PBRT_CPU_GPU pstd::optional<BSDFSample> HairBxDF::Sample_f(Vector3f wo, Float uc, Point2f u,
-                                              TransportMode mode,
-                                              BxDFReflTransFlags sampleFlags) const {
-    // Compute hair coordinate system terms related to _wo_
-    Float sinTheta_o = wo.x;
-    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-    Float phi_o = std::atan2(wo.z, wo.y);
-
-    // Compute refracted ray terms & Ap/ApPDF ONCE (reused for both sampling and f!)
-    Float sinTheta_t = sinTheta_o * invEta;
-    Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-    Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-    Float sinGamma_t = h / etap;
-    Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-    Float gamma_t = SafeASin(sinGamma_t);
-
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && \
-    defined(__SSE2__) && !defined(PBRT_CONSERVATIVE_FP)
-    __m128 ap0, ap1, ap2, ap3, apPDF4;
-    ComputeAp4AndPDF(cosTheta_o, cosTheta_t, cosGamma_t, ap0, ap1, ap2, ap3, apPDF4);
-    alignas(16) Float apPDF[pMax + 1];
-    _mm_store_ps(apPDF, apPDF4);
-
-    // Determine which term $p$ to sample for hair scattering
-    int p = SampleDiscrete(apPDF, uc, nullptr, &uc);
-
-    // Precompute scale-tilted theta_o for all p = 0..2
-    Float sinThetap[pMax] = {
-        sinTheta_o * cos2kAlpha[1] - cosTheta_o * sin2kAlpha[1],
-        sinTheta_o * cos2kAlpha[0] + cosTheta_o * sin2kAlpha[0],
-        sinTheta_o * cos2kAlpha[2] + cosTheta_o * sin2kAlpha[2],
-    };
-    Float cosThetap[pMax] = {
-        std::abs(cosTheta_o * cos2kAlpha[1] + sinTheta_o * sin2kAlpha[1]),
-        std::abs(cosTheta_o * cos2kAlpha[0] - sinTheta_o * sin2kAlpha[0]),
-        std::abs(cosTheta_o * cos2kAlpha[2] - sinTheta_o * sin2kAlpha[2]),
-    };
-
-    Float sinThetap_o = (p < pMax) ? sinThetap[p] : sinTheta_o;
-    Float cosThetap_o = (p < pMax) ? cosThetap[p] : cosTheta_o;
-
-    // Sample $M_p$ to compute $\thetai$
-    Float cosTheta = 1 + v[p] * std::log(std::max<Float>(u[0], 1e-5) +
-                                         (1 - u[0]) * expNeg2InvV[p]);
+PBRT_CPU_GPU pstd::optional<BSDFSample> HairBxDF::Sample_f(
+    Vector3f wo, Float uc, Point2f u, TransportMode mode, BxDFReflTransFlags sampleFlags) const {
+    Lobes l = Prepare(wo, true);
+    int p = SampleDiscrete(l.weights, uc, nullptr, &uc);
+    Float cosTheta = 1 + pre.v[p] * std::log(std::max<Float>(u[0], 1e-5) +
+                                             (1 - u[0]) * pre.expNeg2InvV[p]);
     Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
-    Float cosPhi = std::cos(2 * Pi * u[1]);
-    Float sinTheta_i = -cosTheta * sinThetap_o + sinTheta * cosPhi * cosThetap_o;
+    Float sinTheta_i = -cosTheta * l.sinTheta[p] +
+                       sinTheta * std::cos(2 * Pi * u[1]) * l.cosTheta[p];
     Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-
-    // Sample $N_p$ to compute $\Delta\phi$
     Float dphi;
-    if (p < pMax)
-        dphi = Phi(p, gamma_o, gamma_t) + SampleTrimmedLogistic(uc, s, -Pi, Pi);
-    else
+    if (p < pMax) {
+        Float x = SampleLogistic(Lerp(uc, pre.cdfNegPi, pre.cdfPosPi), pre.s);
+        dphi = Phi(p, gamma_o, l.gamma_t) + Clamp(x, -Pi, Pi);
+    } else
         dphi = 2 * Pi * uc;
-
-    // Compute _wi_ from sampled hair scattering angles
-    Float phi_i = phi_o + dphi;
+    Float phi_o = std::atan2(wo.z, wo.y), phi_i = phi_o + dphi;
     Vector3f wi(sinTheta_i, cosTheta_i * std::cos(phi_i), cosTheta_i * std::sin(phi_i));
 
-    // Evaluate all 4 lobes in parallel via SIMD (reusing sinThetap/cosThetap & ap0..3!)
-    __m128 sinThetap_v = _mm_setr_ps(sinThetap[0], sinThetap[1], sinThetap[2], sinTheta_o);
-    __m128 cosThetap_v = _mm_setr_ps(cosThetap[0], cosThetap[1], cosThetap[2], cosTheta_o);
-    __m128 mpnp = _mm_mul_ps(EvalMp4(sinTheta_i, cosTheta_i, sinThetap_v, cosThetap_v),
-                             EvalNp4(dphi, gamma_t));
-    Float pdf = HSum4(_mm_mul_ps(mpnp, apPDF4));
-    __m128 fvec = CombineApMpNp4(mpnp, ap0, ap1, ap2, ap3);
-    Float absCosWi = AbsCosTheta(wi);
-    if (absCosWi > 0)
-        fvec = _mm_div_ps(fvec, _mm_set1_ps(absCosWi));
-    SampledSpectrum fsum;
-    _mm_storeu_ps(&fsum[0], fvec);
-    DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-    return BSDFSample(fsum, wi, pdf, Flags());
-#else
-    SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-    pstd::array<SampledSpectrum, pMax + 1> ap = Ap(cosTheta_o, eta, h, T);
-    pstd::array<Float, pMax + 1> apPDF;
-    Float sumY = 0;
-    for (int i = 0; i <= pMax; ++i) {
-        apPDF[i] = ap[i].Average();
-        sumY += apPDF[i];
-    }
-    Float invSumY = 1 / sumY;
-    for (int i = 0; i <= pMax; ++i)
-        apPDF[i] *= invSumY;
-
-    // Determine which term $p$ to sample for hair scattering
-    int p = SampleDiscrete(apPDF, uc, nullptr, &uc);
-
-    // Precompute scale-tilted theta_o for all p = 0..2
-    Float sinThetap[pMax] = {
-        sinTheta_o * cos2kAlpha[1] - cosTheta_o * sin2kAlpha[1],
-        sinTheta_o * cos2kAlpha[0] + cosTheta_o * sin2kAlpha[0],
-        sinTheta_o * cos2kAlpha[2] + cosTheta_o * sin2kAlpha[2],
-    };
-    Float cosThetap[pMax] = {
-        std::abs(cosTheta_o * cos2kAlpha[1] + sinTheta_o * sin2kAlpha[1]),
-        std::abs(cosTheta_o * cos2kAlpha[0] - sinTheta_o * sin2kAlpha[0]),
-        std::abs(cosTheta_o * cos2kAlpha[2] - sinTheta_o * sin2kAlpha[2]),
-    };
-
-    Float sinThetap_o = (p < pMax) ? sinThetap[p] : sinTheta_o;
-    Float cosThetap_o = (p < pMax) ? cosThetap[p] : cosTheta_o;
-
-    // Sample $M_p$ to compute $\thetai$
-    Float cosTheta = 1 + v[p] * std::log(std::max<Float>(u[0], 1e-5) +
-                                         (1 - u[0]) * expNeg2InvV[p]);
-    Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
-    Float cosPhi = std::cos(2 * Pi * u[1]);
-    Float sinTheta_i = -cosTheta * sinThetap_o + sinTheta * cosPhi * cosThetap_o;
-    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-
-    // Sample $N_p$ to compute $\Delta\phi$
-    Float dphi;
-    if (p < pMax)
-        dphi = Phi(p, gamma_o, gamma_t) + SampleTrimmedLogistic(uc, s, -Pi, Pi);
-    else
-        dphi = 2 * Pi * uc;
-
-    // Compute _wi_ from sampled hair scattering angles
-    Float phi_i = phi_o + dphi;
-    Vector3f wi(sinTheta_i, cosTheta_i * std::cos(phi_i), cosTheta_i * std::sin(phi_i));
-
-    // Compute BOTH fsum and pdf in a single pass over p (eliminates redundant f(wo, wi)!)
-    Float pdf = 0;
-    SampledSpectrum fsum(0.);
-    for (int pi = 0; pi < pMax; ++pi) {
-        Float mp = MpFast(pi, cosTheta_i, cosThetap[pi], sinTheta_i, sinThetap[pi]);
-        Float np = NpFast(dphi, pi, gamma_t);
-        Float mpnp = mp * np;
-        pdf += mpnp * apPDF[pi];
-        fsum += mpnp * ap[pi];
-    }
-    Float mpMax = MpFast(pMax, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * Inv2Pi;
-    pdf += mpMax * apPDF[pMax];
-    fsum += mpMax * ap[pMax];
-
-    if (AbsCosTheta(wi) > 0)
-        fsum /= AbsCosTheta(wi);
-    DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-    return BSDFSample(fsum, wi, pdf, Flags());
-#endif
+    // The PDF uses the sampled angle. Evaluate f at the actual direction,
+    // which can differ after wrapping and rounding the sine and cosine.
+    Float pdf, phi = std::atan2(wi.z, wi.y) - phi_o;
+    SampledSpectrum value = Evaluate(l, wi, phi, &pdf, true, &dphi);
+    return BSDFSample(value, wi, pdf, Flags());
 }
 
 PBRT_CPU_GPU Float HairBxDF::PDF(Vector3f wo, Vector3f wi, TransportMode mode,
-                    BxDFReflTransFlags sampleFlags) const {
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && \
-    defined(__SSE2__) && !defined(PBRT_CONSERVATIVE_FP)
-    Float sinTheta_o = wo.x;
-    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-    Float sinTheta_i = wi.x;
-    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-    Float cphi = wo.y * wi.y + wo.z * wi.z;
-    Float sphi = wo.y * wi.z - wo.z * wi.y;
-    Float phi = (cphi != 0 || sphi != 0)
-                    ? std::atan2(sphi, cphi)
-                    : (std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y));
-
-    Float sinTheta_t = sinTheta_o * invEta;
-    Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-    Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-    Float sinGamma_t = h / etap;
-    Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-    Float gamma_t = SafeASin(sinGamma_t);
-
-    __m128 ap0, ap1, ap2, ap3, apPDF4;
-    ComputeAp4AndPDF(cosTheta_o, cosTheta_t, cosGamma_t, ap0, ap1, ap2, ap3, apPDF4);
-    __m128 mpnp =
-        EvalMpNp4(sinTheta_o, cosTheta_o, sinTheta_i, cosTheta_i, phi, gamma_t);
-    return HSum4(_mm_mul_ps(mpnp, apPDF4));
-#else
-    // Compute hair coordinate system terms related to _wo_
-    Float sinTheta_o = wo.x;
-    Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-    Float phi_o = std::atan2(wo.z, wo.y);
-
-    // Compute hair coordinate system terms related to _wi_
-    Float sinTheta_i = wi.x;
-    Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-    Float phi_i = std::atan2(wi.z, wi.y);
-
-    // Compute $\gammat$ and $A_p$ PDF without redundant refracted-ray work
-    Float sinTheta_t = sinTheta_o * invEta;
-    Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-    Float etap = SafeSqrt(eta * eta - Sqr(sinTheta_o)) / cosTheta_o;
-    Float sinGamma_t = h / etap;
-    Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-    Float gamma_t = SafeASin(sinGamma_t);
-
-    SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-    pstd::array<SampledSpectrum, pMax + 1> ap = Ap(cosTheta_o, eta, h, T);
-    pstd::array<Float, pMax + 1> apPDF;
-    Float sumY = 0;
-    for (int i = 0; i <= pMax; ++i) {
-        apPDF[i] = ap[i].Average();
-        sumY += apPDF[i];
-    }
-    Float invSumY = 1 / sumY;
-    for (int i = 0; i <= pMax; ++i)
-        apPDF[i] *= invSumY;
-
-    // Compute PDF sum for hair scattering events
-    Float phi = phi_i - phi_o;
-    Float pdf = 0;
-    for (int p = 0; p < pMax; ++p) {
-        Float sinThetap_o, cosThetap_o;
-        if (p == 0) {
-            sinThetap_o = sinTheta_o * cos2kAlpha[1] - cosTheta_o * sin2kAlpha[1];
-            cosThetap_o = cosTheta_o * cos2kAlpha[1] + sinTheta_o * sin2kAlpha[1];
-        } else if (p == 1) {
-            sinThetap_o = sinTheta_o * cos2kAlpha[0] + cosTheta_o * sin2kAlpha[0];
-            cosThetap_o = cosTheta_o * cos2kAlpha[0] - sinTheta_o * sin2kAlpha[0];
-        } else if (p == 2) {
-            sinThetap_o = sinTheta_o * cos2kAlpha[2] + cosTheta_o * sin2kAlpha[2];
-            cosThetap_o = cosTheta_o * cos2kAlpha[2] - sinTheta_o * sin2kAlpha[2];
-        } else {
-            sinThetap_o = sinTheta_o;
-            cosThetap_o = cosTheta_o;
-        }
-        cosThetap_o = std::abs(cosThetap_o);
-        pdf += MpFast(p, cosTheta_i, cosThetap_o, sinTheta_i, sinThetap_o) * apPDF[p] *
-               NpFast(phi, p, gamma_t);
-    }
-    pdf += MpFast(pMax, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * apPDF[pMax] *
-           Inv2Pi;
+                                BxDFReflTransFlags sampleFlags) const {
+    Float pdf, phi = std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y);
+    Evaluate(Prepare(wo, true), wi, phi, &pdf, false);
     return pdf;
-#endif
 }
 
 PBRT_CPU_GPU RGBUnboundedSpectrum HairBxDF::SigmaAFromConcentration(Float ce, Float cp) {
@@ -763,19 +458,14 @@ PBRT_CPU_GPU RGBUnboundedSpectrum HairBxDF::SigmaAFromConcentration(Float ce, Fl
 
 PBRT_CPU_GPU SampledSpectrum HairBxDF::SigmaAFromReflectance(const SampledSpectrum &c, Float beta_n,
                                                 const SampledWavelengths &lambda) {
-    SampledSpectrum sigma_a;
-    for (int i = 0; i < NSpectrumSamples; ++i)
-        sigma_a[i] =
-            Sqr(std::log(c[i]) / (5.969f - 0.215f * beta_n + 2.532f * Sqr(beta_n) -
-                                  10.73f * Pow<3>(beta_n) + 5.574f * Pow<4>(beta_n) +
-                                  0.245f * Pow<5>(beta_n)));
-    return sigma_a;
+    return HairBxDFPrecomputed::Absorption(
+        c, HairBxDFPrecomputed::ReflectanceDenominator(beta_n));
 }
 
 std::string HairBxDF::ToString() const {
     return StringPrintf(
         "[ HairBxDF h: %f eta: %f beta_m: %f beta_n: %f v[0]: %f s: %f sigma_a: %s ]", h,
-        eta, beta_m, beta_n, v[0], s, sigma_a);
+        pre.eta, pre.beta_m, pre.beta_n, pre.v[0], pre.s, sigma_a);
 }
 
 // *****************************************************************************

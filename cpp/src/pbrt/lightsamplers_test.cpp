@@ -51,6 +51,30 @@ TEST(BVHLightSampling, DeepBitTrail) {
     EXPECT_NEAR(1, sum, 1e-5);
 }
 
+TEST(BVHLightSampling, TiedChildrenAfterPartition) {
+    // Separate right points give the root split positive cost. The two
+    // coincident left points split at the midpoint in their new order.
+    ConstantSpectrum one(1);
+    PointLight rightA(Translate(Vector3f(2, 2, 0)), MediumInterface(), &one, 1);
+    PointLight rightB(Translate(Vector3f(2.125, 2.125, 0)), MediumInterface(), &one, 1);
+    PointLight leftA(Translate(Vector3f(-2, -2, 0)), MediumInterface(), &one, 1);
+    PointLight leftB(Translate(Vector3f(-2, -2, 0)), MediumInterface(), &one, 1);
+    std::vector<Light> lights{&rightA, &rightB, &leftA, &leftB};
+    BVHLightSampler sampler(lights, Allocator());
+    Interaction ctx(Point3f(0, 0, 4), 0, Medium(nullptr));
+    Float cdf = 0;
+    for (Light light : {Light(&leftB), Light(&leftA), Light(&rightB), Light(&rightA)}) {
+        Float pmf = sampler.PMF(ctx, light);
+        ASSERT_GT(pmf, 0);
+        auto sample = sampler.Sample(ctx, cdf + pmf / 2);
+        ASSERT_TRUE(bool(sample));
+        EXPECT_EQ(light, sample->light);
+        EXPECT_NEAR(pmf, sample->p, 1e-6);
+        cdf += pmf;
+    }
+    EXPECT_NEAR(cdf, 1, 1e-6);
+}
+
 TEST(BVHLightSampling, CoincidentPointLights) {
     ConstantSpectrum one(1);
     PointLight a(Transform(), MediumInterface(), &one, 1);

@@ -168,53 +168,25 @@ class CameraBase {
                                    Vector3f *dpdx, Vector3f *dpdy) const {
         // Compute tangent plane equation for ray differential intersections
         Point3f pCamera = CameraFromRender(p, time);
-        Vector3f pCamVec(pCamera);
-        Float pLen = Length(pCamVec);
-        if (pLen == 0) {
+        Float length = Length(Vector3f(pCamera));
+        if (length == 0) {
             *dpdx = *dpdy = Vector3f(0, 0, 0);
             return;
         }
-        Vector3f from = pCamVec / pLen;
-
-        // Direct Householder reflection factorization of RotateFromTo(from, (0, 0, 1)):
-        // R = H_v * H_u where H_v swaps (x,z) or (y,z), and R^-1 = R^T = H_u * H_v.
-        bool swapX = std::abs(from.x) < 0.72f;
-        Vector3f u = swapX ? Vector3f(1 - from.x, -from.y, -from.z)
-                           : Vector3f(-from.x, 1 - from.y, -from.z);
-        Float scaleU = 2 / Dot(u, u);
-
-        // Apply R to CameraFromRender(n, time); R * pCamera == (0, 0, pLen)
-        Vector3f nCam(CameraFromRender(n, time));
-        Vector3f nRefl = nCam - (scaleU * Dot(u, nCam)) * u;
-        Normal3f nDownZ = swapX ? Normal3f(nRefl.z, nRefl.y, nRefl.x)
-                                : Normal3f(nRefl.x, nRefl.z, nRefl.y);
-        Float d = nDownZ.z * pLen;
-
-        // Find intersection points for approximated camera differential rays
-        Vector3f xDir(minDirDifferentialX.x, minDirDifferentialX.y,
-                      1 + minDirDifferentialX.z);
-        Float tx = (d - Dot(nDownZ, minPosDifferentialX)) / Dot(nDownZ, xDir);
-        Vector3f yDir(minDirDifferentialY.x, minDirDifferentialY.y,
-                      1 + minDirDifferentialY.z);
-        Float ty = (d - Dot(nDownZ, minPosDifferentialY)) / Dot(nDownZ, yDir);
-
-        Vector3f dxDownZ(minPosDifferentialX.x + tx * xDir.x,
-                         minPosDifferentialX.y + tx * xDir.y,
-                         minPosDifferentialX.z + tx * xDir.z - pLen);
-        Vector3f dyDownZ(minPosDifferentialY.x + ty * yDir.x,
-                         minPosDifferentialY.y + ty * yDir.y,
-                         minPosDifferentialY.z + ty * yDir.z - pLen);
-
-        // Apply R^-1 = H_u * H_v and transform back to render space
-        Vector3f sx = swapX ? Vector3f(dxDownZ.z, dxDownZ.y, dxDownZ.x)
-                            : Vector3f(dxDownZ.x, dxDownZ.z, dxDownZ.y);
-        Vector3f dxCam = sx - (scaleU * Dot(u, sx)) * u;
-        Vector3f sy = swapX ? Vector3f(dyDownZ.z, dyDownZ.y, dyDownZ.x)
-                            : Vector3f(dyDownZ.x, dyDownZ.z, dyDownZ.y);
-        Vector3f dyCam = sy - (scaleU * Dot(u, sy)) * u;
-
-        *dpdx = sppScale * RenderFromCamera(dxCam, time);
-        *dpdy = sppScale * RenderFromCamera(dyCam, time);
+        // The rotated point is only approximately (0, 0, length). Subtract
+        // the actual result so secondary rays use the same footprint as v4.
+        Transform down = RotateFromTo(Vector3f(pCamera) / length, Vector3f(0, 0, 1));
+        Point3f pDown = down(pCamera);
+        Normal3f nDown = down(CameraFromRender(n, time));
+        Float d = nDown.z * pDown.z;
+        auto differential = [&](Vector3f offset, Vector3f direction) {
+            Ray ray(Point3f(0, 0, 0) + offset, Vector3f(0, 0, 1) + direction);
+            Float t = -(Dot(nDown, offset) - d) / Dot(nDown, ray.d);
+            Vector3f delta = down.ApplyInverse(ray(t) - pDown);
+            return sppScale * RenderFromCamera(delta, time);
+        };
+        *dpdx = differential(minPosDifferentialX, minDirDifferentialX);
+        *dpdy = differential(minPosDifferentialY, minDirDifferentialY);
     }
 
     PBRT_CPU_GPU

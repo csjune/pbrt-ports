@@ -213,15 +213,25 @@ public sealed class MIPMap
         {
             CHECK(level >= 0 && level < m.pyramid.Length);
             Image image = m.pyramid[level];
+            // FloatImageTexture uses the same channel order for roughness,
+            // opacity and height. Interpolate each channel before averaging.
+            Point2i res = image.Resolution();
+            Float x = st.x * res.x - 0.5f, y = st.y * res.y - 0.5f;
+            int ix = (int)FMath.Floor(x), iy = (int)FMath.Floor(y);
+            Float u = x - ix, v = y - iy;
+            Float Channel(int c) =>
+                (1 - u) * (1 - v) * image.GetChannel(new Point2i(ix, iy), c, m.wrapMode) +
+                u * (1 - v) * image.GetChannel(new Point2i(ix + 1, iy), c, m.wrapMode) +
+                (1 - u) * v * image.GetChannel(new Point2i(ix, iy + 1), c, m.wrapMode) +
+                u * v * image.GetChannel(new Point2i(ix + 1, iy + 1), c, m.wrapMode);
             switch (image.NChannels())
             {
                 case 1:
-                    return image.BilerpChannel(st, 0, m.wrapMode);
+                    return Channel(0);
                 case 3:
-                    return image.BilerpRGB(st, m.wrapMode).Average();
+                    return (Channel(0) + Channel(1) + Channel(2)) / 3;
                 case 4:
-                    // Return alpha
-                    return image.BilerpChannel(st, 3, m.wrapMode);
+                    return Channel(3);
                 default:
                     LOG_FATAL($"Unexpected number of image channels: {image.NChannels()}");
                     return 0;

@@ -12,6 +12,7 @@
 #include <pbrt/util/hash.h>
 #include <pbrt/util/parallel.h>
 #include <pbrt/util/pstd.h>
+#include <pbrt/util/transform.h>
 #include <pbrt/util/vecmath.h>
 
 #include <algorithm>
@@ -95,6 +96,24 @@ struct TriQuadMesh {
     void ComputeNormals();
 
     std::string ToString() const;
+
+    template <typename Disp>
+    TriQuadMesh DisplaceInRenderSpace(const Transform &renderFromObject, Float maxDist,
+                                      Disp &&displace, const FileLoc *loc = nullptr) const {
+        // The split decision uses the same rounded endpoints as the final mesh.
+        // Transforming a difference can change both the longest edge and ties.
+        auto dist = [&](Point3f a, Point3f b) {
+            Vector3f d = renderFromObject(b) - renderFromObject(a);
+            Float m = std::max(std::abs(d.x), std::max(std::abs(d.y), std::abs(d.z)));
+            if (m == 0 || !std::isfinite(m))
+                return m;
+            // Avoid underflow or overflow when squaring extreme edge lengths.
+            constexpr Float lo = sizeof(Float) == sizeof(double) ? Float(1e-150) : Float(1e-18);
+            constexpr Float hi = sizeof(Float) == sizeof(double) ? Float(1e150) : Float(1e18);
+            return (m >= lo && m <= hi) ? Length(d) : m * Length(d / m);
+        };
+        return Displace(dist, maxDist, std::forward<Disp>(displace), loc);
+    }
 
     template <typename Dist, typename Disp>
     TriQuadMesh Displace(Dist &&dist, Float maxDist, Disp &&displace,
@@ -447,7 +466,7 @@ struct TriQuadMesh {
                                     Normal3f nn = outputMesh.n[e0] + outputMesh.n[e1];
                                     Float l2 = LengthSquared(nn);
                                     if (l2 > 0)
-                                        nn *= Float(1) / std::sqrt(l2);
+                                        nn /= std::sqrt(l2);
                                     outputMesh.n.push_back(nn);
                                 }
                                 if (!outputMesh.uv.empty())
@@ -652,7 +671,7 @@ struct TriQuadMesh {
                                                     nData[ne.e0] + nData[ne.e1];
                                                 Float l2 = LengthSquared(nn);
                                                 if (l2 > 0)
-                                                    nn *= Float(1) / std::sqrt(l2);
+                                                    nn /= std::sqrt(l2);
                                                 nData[vmid] = nn;
                                             }
                                             if (hasUV)
@@ -736,7 +755,7 @@ struct TriQuadMesh {
                                     Normal3f vn(Cross(v10, v21));
                                     Float l2 = LengthSquared(vn);
                                     if (l2 > 0) {
-                                        vn *= Float(1) / std::sqrt(l2);
+                                        vn /= std::sqrt(l2);
                                         fnPtr[t] = vn;
                                     }
                                 }
@@ -758,7 +777,7 @@ struct TriQuadMesh {
                     Normal3f vn(Cross(v10, v21));
                     Float l2 = LengthSquared(vn);
                     if (l2 > 0) {
-                        vn *= Float(1) / std::sqrt(l2);
+                        vn /= std::sqrt(l2);
                         norms[v0] += vn;
                         norms[v1] += vn;
                         norms[v2] += vn;
@@ -770,14 +789,14 @@ struct TriQuadMesh {
                     for (int64_t i = start; i < end; ++i) {
                         Float l2 = LengthSquared(norms[i]);
                         if (l2 > 0)
-                            norms[i] *= Float(1) / std::sqrt(l2);
+                            norms[i] /= std::sqrt(l2);
                     }
                 });
             } else {
                 for (size_t i = 0; i < nv; ++i) {
                     Float l2 = LengthSquared(norms[i]);
                     if (l2 > 0)
-                        norms[i] *= Float(1) / std::sqrt(l2);
+                        norms[i] /= std::sqrt(l2);
                 }
             }
         }
@@ -828,7 +847,7 @@ struct TriQuadMesh {
                     Normal3f nn = n[e0] + n[e1];
                     Float l2 = LengthSquared(nn);
                     if (l2 > 0)
-                        nn *= Float(1) / std::sqrt(l2);
+                        nn /= std::sqrt(l2);
                     n.push_back(nn);
                 }
                 if (!uv.empty())

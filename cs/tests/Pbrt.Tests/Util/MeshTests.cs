@@ -233,6 +233,38 @@ public class MeshTests
     }
 
     [Fact]
+    public void DisplacedEdgeUsesTransformedEndpoints()
+    {
+        // The longest edge rounds up across the split threshold in render space.
+        Float limit = (Float)1 / 10;
+        TriQuadMesh mesh = new()
+        {
+            p = [new(0, 0, 0), new(NextFloatDown(limit), 0, 0), new(limit / 2, limit / 4, 0)],
+            uv = [new(0, 0), new(1, 0), new(0, 1)],
+            triIndices = [0, 1, 2]
+        };
+        var result = mesh.RefineToArrays(Translate(new Vector3f(256, 0, 0)), limit);
+        Assert.Equal(6, result.triIndices.Length);
+        Assert.Equal(4, result.p.Length);
+    }
+
+    [Fact]
+    public void DisplacedNormalsUseTheSameDivisionForLargeAndSmallMeshes()
+    {
+        Point3f[] p = [new(0, 0, 0), new(1, 0, 0), new(0, 7, 1)];
+        int[] indices = new int[3 * 22000];
+        indices[1] = 1;
+        indices[2] = 2;
+        Normal3f[] normals = new Normal3f[3];
+        TriQuadMesh.AccumulateFaceNormals(p, normals, indices);
+        Normal3f face = Normalize(new Normal3f(0, -1, 7));
+        Assert.Equal(face, normals[0]);
+        TriangleMesh mesh = TriangleMesh.CreateFromDisplacedOwnedArrays(
+            new Transform(), false, [0, 1, 2], p, normals, [new(0, 0), new(1, 0), new(0, 1)], null);
+        Assert.Equal(Normalize(face), mesh.n![0]);
+    }
+
+    [Fact]
     public void Displace()
     {
         TriQuadMesh mesh = new()

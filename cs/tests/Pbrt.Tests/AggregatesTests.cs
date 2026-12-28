@@ -310,6 +310,29 @@ public class AggregatesTests
         public override Float Evaluate(in TextureEvalContext ctx) => a;
     }
 
+    [Fact]
+    public void IdentityInstancePropagatesPositionError()
+    {
+        Transform id = new();
+        TriangleMesh mesh = new(id, false, [0, 1, 2, 1, 3, 2],
+            [new(0, 0, 1), new(1, 0, 1), new(0, 1, 1), new(1, 1, 1)], null, null, null, null);
+        List<Primitive> triangles = [];
+        foreach (Shape shape in Triangle.CreateTriangles(mesh))
+            triangles.Add(new SimplePrimitive(shape, null));
+        TransformedPrimitive instance = new(new BVHAggregate(triangles), id);
+        Ray ray = new(new Point3f(.25f, .25f, 2), new Vector3f(0, 0, -1));
+        // v4 offsets even an identity ray and encloses the transformed hit again.
+        Float unit = (Float)Math.ScaleB(1.0, sizeof(Float) == 4 ? -21 : -50);
+        foreach (Primitive tree in new Primitive[] { instance, new BVHAggregate([instance]) })
+        {
+            Assert.True(tree.TryIntersect(ray, 8, out var hit));
+            Assert.Equal(1 - unit, hit.tHit);
+            Assert.Equal(1.6875f * unit, hit.intr.pi.Error().z);
+            Assert.True(tree.IntersectP(ray, 8));
+            Assert.False(tree.IntersectP(ray, .5f));
+        }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]

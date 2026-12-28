@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <pbrt/cameras.h>
 #include <pbrt/film.h>
 #include <pbrt/filters.h>
 #include <pbrt/paramdict.h>
@@ -13,6 +14,35 @@
 #include <pbrt/util/spectrum.h>
 
 using namespace pbrt;
+
+TEST(Camera, SecondaryRayDifferentials) {
+    struct TestCamera : CameraBase {
+        TestCamera(Vector3f dx, Vector3f dy) {
+            minPosDifferentialX = minPosDifferentialY = Vector3f(0, 0, 0);
+            minDirDifferentialX = dx;
+            minDirDifferentialY = dy;
+        }
+    };
+    Vector3f dx(0.0002f, 0, 0), dy(0, -0.0002f, 0);
+    TestCamera camera(dx, dy);
+    Normal3f n(0, 1, 0);
+    for (Point3f p : {Point3f(-210.625f, -157, -305), Point3f(363, -157, -224)}) {
+        // The rotated point can have small nonzero x and y components.
+        // Keep them when subtracting the two tangent-plane intersections.
+        Transform down = RotateFromTo(Normalize(Vector3f(p)), Vector3f(0, 0, 1));
+        Normal3f nd = down(n);
+        Point3f pd = down(p);
+        auto expected = [&](Vector3f diff) {
+            Ray ray(Point3f(0, 0, 0), Vector3f(0, 0, 1) + diff);
+            Float t = nd.z * pd.z / Dot(nd, ray.d);
+            return 0.5f * down.ApplyInverse(ray(t) - pd);
+        };
+        Vector3f x, y;
+        camera.Approximate_dp_dxy_Scaled(p, n, 0, 0.5f, &x, &y);
+        EXPECT_EQ(x, expected(dx));
+        EXPECT_EQ(y, expected(dy));
+    }
+}
 
 // Radiance arriving at a SpectralFilm pixel may be provided via AddSample()
 // (camera paths), AddSplat() (light paths, as in the LightPathIntegrator),

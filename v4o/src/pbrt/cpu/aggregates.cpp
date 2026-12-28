@@ -562,7 +562,6 @@ struct HotQuadMultiLeaf {
 };
 
 enum : uint32_t {
-    HOT_INST_IDENTITY     = 1u << 0,
     HOT_INST_HAS_SCALE    = 1u << 1,
     HOT_INST_SWAPS_HANDED = 1u << 2,
 };
@@ -3141,11 +3140,9 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline bool IntersectTri8AlphaAn
     return IntersectTri8AlphaAnyHitTail(blk, am, candMask, e0, e1, e2, ray, rp, tMax);
 }
 
-// HotInstance ray transform (uses hot cache line 0 objFromRender[3][4])
+// An identity instance still offsets the ray and propagates the hit interval.
 PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline Ray TransformHotInstanceRay(
     const HotInstance &inst, const Ray &r, float &tMaxObj) {
-    if (inst.flags & HOT_INST_IDENTITY)
-        return r;
     Float tMaxF = tMaxObj;
     Ray tr = inst.renderFromObjPtr->ApplyInverse(r, &tMaxF);
     tMaxObj = float(tMaxF);
@@ -3155,13 +3152,6 @@ PBRT_MBVH8_TARGET [[gnu::always_inline]] static inline Ray TransformHotInstanceR
 // Cold post-hit SurfaceInteraction transform for winning HotInstance hit
 [[gnu::noinline]] static void TransformHotInstanceSI(const HotInstance &inst,
                                                      SurfaceInteraction &si) {
-    if (inst.flags & HOT_INST_IDENTITY) {
-        si.n = Normalize(si.n);
-        if (LengthSquared(si.wo) > 0)
-            si.wo = Normalize(si.wo);
-        si.shading.n = FaceForward(Normalize(si.shading.n), si.n);
-        return;
-    }
     si = (*inst.renderFromObjPtr)(si);
 }
 
@@ -3753,8 +3743,6 @@ void BVHAggregate::buildMBVH8(BVHBuildArena &arena, uint32_t rootIdx, size_t ori
                 HotInstance hi{};
                 hi.blas = blas;
                 hi.flags = 0;
-                if (rfo->IsIdentity())
-                    hi.flags |= HOT_INST_IDENTITY;
                 if (rfo->HasScale())
                     hi.flags |= HOT_INST_HAS_SCALE;
                 if (rfo->SwapsHandedness())

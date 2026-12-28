@@ -299,64 +299,18 @@ public sealed class TriangleMesh
         Transform renderFromObject, bool reverseOrientation, bool isIdentity,
         Point3f* p, Normal3f* n, nint start, nint end)
     {
-        if (isIdentity)
+        for (nint i = start; i < end; ++i)
         {
-            if (reverseOrientation)
-            {
-                for (nint i = start; i < end; ++i)
-                {
-                    Normal3f ni = n[i];
-                    Float l2 = LengthSquared(ni);
-                    if (l2 > 0)
-                    {
-                        Float negInvLen = -(Float)1 / FMath.Sqrt(l2);
-                        n[i] = new Normal3f(ni.x * negInvLen, ni.y * negInvLen, ni.z * negInvLen);
-                    }
-                }
-            }
-            else
-            {
-                for (nint i = start; i < end; ++i)
-                {
-                    Normal3f ni = n[i];
-                    Float l2 = LengthSquared(ni);
-                    if (l2 > 0)
-                    {
-                        Float invLen = (Float)1 / FMath.Sqrt(l2);
-                        n[i] = new Normal3f(ni.x * invLen, ni.y * invLen, ni.z * invLen);
-                    }
-                }
-            }
-        }
-        else if (reverseOrientation)
-        {
-            for (nint i = start; i < end; ++i)
+            Normal3f ni = n[i];
+            Float l2 = LengthSquared(ni);
+            if (l2 > 0)
+                ni /= FMath.Sqrt(l2);
+            if (!isIdentity)
             {
                 p[i] = renderFromObject.Apply(p[i]);
-                Normal3f ni = n[i];
-                Float l2 = LengthSquared(ni);
-                if (l2 > 0)
-                {
-                    Float invLen = (Float)1 / FMath.Sqrt(l2);
-                    ni = new Normal3f(ni.x * invLen, ni.y * invLen, ni.z * invLen);
-                }
-                n[i] = -renderFromObject.Apply(ni);
+                ni = renderFromObject.Apply(ni);
             }
-        }
-        else
-        {
-            for (nint i = start; i < end; ++i)
-            {
-                p[i] = renderFromObject.Apply(p[i]);
-                Normal3f ni = n[i];
-                Float l2 = LengthSquared(ni);
-                if (l2 > 0)
-                {
-                    Float invLen = (Float)1 / FMath.Sqrt(l2);
-                    ni = new Normal3f(ni.x * invLen, ni.y * invLen, ni.z * invLen);
-                }
-                n[i] = renderFromObject.Apply(ni);
-            }
+            n[i] = reverseOrientation ? -ni : ni;
         }
     }
 
@@ -879,96 +833,31 @@ public sealed class TriQuadMesh
         public int V0, V1, V2, Depth;
     }
 
-    private interface IEdgeDistSq
+    private interface IEdgeDistance
     {
-        Float DistSq(Point3f p0, Point3f p1);
+        Float Evaluate(Point3f a, Point3f b);
     }
 
-    private readonly struct UniformEdgeDistSq : IEdgeDistSq
+    private readonly struct RenderSpaceDistance(Transform transform) : IEdgeDistance
+    {
+        // Use rounded endpoints and the same length test as v4. Transforming
+        // a difference or comparing squared lengths can change the split.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Float Evaluate(Point3f a, Point3f b) => Distance(transform.Apply(a), transform.Apply(b));
+    }
+
+    private readonly struct CustomDistance(Func<Point3f, Point3f, Float> distance) : IEdgeDistance
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Float DistSq(Point3f p0, Point3f p1)
-        {
-            Float dx = p1.x - p0.x, dy = p1.y - p0.y, dz = p1.z - p0.z;
-            return dx * dx + dy * dy + dz * dz;
-        }
+        public Float Evaluate(Point3f a, Point3f b) => distance(a, b);
     }
 
-    private readonly struct AffineEdgeDistSq : IEdgeDistSq
+    // This estimate only schedules jobs. Refinement below uses actual lengths.
+    internal double EstimateDisplacedTris(Transform renderFromObject, Float maxDist)
     {
-        private readonly Float m00, m01, m02, m10, m11, m12, m20, m21, m22;
+        Float maxDistSq = maxDist > 0 ? maxDist * maxDist : -1;
+        Float DistSq(Point3f a, Point3f b) => DistanceSquared(renderFromObject.Apply(a), renderFromObject.Apply(b));
 
-        public AffineEdgeDistSq(in SquareMatrix4 m)
-        {
-            m00 = m[0, 0]; m01 = m[0, 1]; m02 = m[0, 2];
-            m10 = m[1, 0]; m11 = m[1, 1]; m12 = m[1, 2];
-            m20 = m[2, 0]; m21 = m[2, 1]; m22 = m[2, 2];
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Float DistSq(Point3f p0, Point3f p1)
-        {
-            Float dx = p1.x - p0.x, dy = p1.y - p0.y, dz = p1.z - p0.z;
-            Float tx = m00 * dx + m01 * dy + m02 * dz;
-            Float ty = m10 * dx + m11 * dy + m12 * dz;
-            Float tz = m20 * dx + m21 * dy + m22 * dz;
-            return tx * tx + ty * ty + tz * tz;
-        }
-    }
-
-    private readonly struct ProjectiveEdgeDistSq(Transform xf) : IEdgeDistSq
-    {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public Float DistSq(Point3f p0, Point3f p1) => DistanceSquared(xf.Apply(p0), xf.Apply(p1));
-    }
-
-    private static bool ClassifyTransformForEdgeDist(Transform renderFromObject, out bool isUniformRigid,
-                                                     out Float uniformScaleSq, out bool isAffine)
-    {
-        if (renderFromObject.IsIdentity())
-        {
-            isUniformRigid = true;
-            uniformScaleSq = 1;
-            isAffine = true;
-            return true;
-        }
-        ref readonly SquareMatrix4 m = ref renderFromObject.GetMatrix();
-        isAffine = m[3, 0] == 0 && m[3, 1] == 0 && m[3, 2] == 0 && m[3, 3] == 1;
-        if (!isAffine)
-        {
-            isUniformRigid = false;
-            uniformScaleSq = 1;
-            return false;
-        }
-        Float c0x = m[0, 0], c0y = m[1, 0], c0z = m[2, 0];
-        Float c1x = m[0, 1], c1y = m[1, 1], c1z = m[2, 1];
-        Float c2x = m[0, 2], c2y = m[1, 2], c2z = m[2, 2];
-        Float s0 = c0x * c0x + c0y * c0y + c0z * c0z;
-        Float s1 = c1x * c1x + c1y * c1y + c1z * c1z;
-        Float s2 = c2x * c2x + c2y * c2y + c2z * c2z;
-        if (s0 > 0 && !IsInf(s0))
-        {
-            Float tol = (Float)1e-6 * s0;
-            Float d01 = c0x * c1x + c0y * c1y + c0z * c1z;
-            Float d02 = c0x * c2x + c0y * c2y + c0z * c2z;
-            Float d12 = c1x * c2x + c1y * c2y + c1z * c2z;
-            if (FMath.Abs(s1 - s0) <= tol && FMath.Abs(s2 - s0) <= tol &&
-                FMath.Abs(d01) <= tol && FMath.Abs(d02) <= tol && FMath.Abs(d12) <= tol)
-            {
-                isUniformRigid = true;
-                uniformScaleSq = s0;
-                return true;
-            }
-        }
-        isUniformRigid = false;
-        uniformScaleSq = 1;
-        return false;
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private double EstimateDisplacedTrisCore<TDist>(TDist distEval, Float maxDistSq) where TDist : struct, IEdgeDistSq
-    {
         int nOldTriIndices = triIndices.Count + 3 * quadIndices.Count / 2;
         int nOldTris = nOldTriIndices / 3;
         if (nOldTris == 0)
@@ -984,9 +873,9 @@ public sealed class TriQuadMesh
         for (int i = 0; i < tSpan.Length; i += 3)
         {
             Point3f p0 = pSpan[tSpan[i]], p1 = pSpan[tSpan[i + 1]], p2 = pSpan[tSpan[i + 2]];
-            Float d01 = distEval.DistSq(p0, p1);
-            Float d12 = distEval.DistSq(p1, p2);
-            Float d20 = distEval.DistSq(p2, p0);
+            Float d01 = DistSq(p0, p1);
+            Float d12 = DistSq(p1, p2);
+            Float d20 = DistSq(p2, p0);
             Float dMax = d01 > d12 ? (d01 > d20 ? d01 : d20) : (d12 > d20 ? d12 : d20);
             estTris += dMax >= maxDistSq ? (double)dMax * invMaxSq : 1.0;
         }
@@ -995,407 +884,15 @@ public sealed class TriQuadMesh
         for (int i = 0; i < qSpan.Length; i += 4)
         {
             Point3f q0 = pSpan[qSpan[i]], q1 = pSpan[qSpan[i + 1]], q2 = pSpan[qSpan[i + 2]], q3 = pSpan[qSpan[i + 3]];
-            Float d01 = distEval.DistSq(q0, q1), d13 = distEval.DistSq(q1, q3), d30 = distEval.DistSq(q3, q0);
+            Float d01 = DistSq(q0, q1), d13 = DistSq(q1, q3), d30 = DistSq(q3, q0);
             Float dm0 = d01 > d13 ? (d01 > d30 ? d01 : d30) : (d13 > d30 ? d13 : d30);
             estTris += dm0 >= maxDistSq ? (double)dm0 * invMaxSq : 1.0;
 
-            Float d32 = distEval.DistSq(q3, q2), d20 = distEval.DistSq(q2, q0);
+            Float d32 = DistSq(q3, q2), d20 = DistSq(q2, q0);
             Float dm1 = d30 > d32 ? (d30 > d20 ? d30 : d20) : (d32 > d20 ? d32 : d20);
             estTris += dm1 >= maxDistSq ? (double)dm1 * invMaxSq : 1.0;
         }
         return estTris;
-    }
-
-    internal double EstimateDisplacedTris(Transform renderFromObject, Float maxDist)
-    {
-        if (maxDist <= 0)
-            return (triIndices.Count + 3 * quadIndices.Count / 2) / 3;
-        Float maxDistSq = maxDist * maxDist;
-        ClassifyTransformForEdgeDist(renderFromObject, out bool isUniformRigid, out Float uniformScaleSq, out bool isAffine);
-        if (isUniformRigid)
-        {
-            Float threshSq = maxDistSq / uniformScaleSq;
-            if (threshSq > 0 && !IsInf(threshSq))
-                return EstimateDisplacedTrisCore(new UniformEdgeDistSq(), threshSq);
-        }
-        if (isAffine)
-            return EstimateDisplacedTrisCore(new AffineEdgeDistSq(in renderFromObject.GetMatrix()), maxDistSq);
-        return EstimateDisplacedTrisCore(new ProjectiveEdgeDistSq(renderFromObject), maxDistSq);
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private unsafe void DisplaceNativeTransform(Transform renderFromObject, Float maxDist, FileLoc? loc,
-                                                out Point3f* outPBuf, out Normal3f* outNBuf, out Point2f* outUvBuf,
-                                                out int* outTriBuf, out int* outFaceIdxBuf, out int outNv, out int outNt)
-    {
-        Float maxDistSq = maxDist > 0 ? maxDist * maxDist : (Float)(-1);
-        if (maxDist > 0 && maxDistSq > 0 && !IsInf(maxDistSq))
-        {
-            ClassifyTransformForEdgeDist(renderFromObject, out bool isUniformRigid, out Float uniformScaleSq, out bool isAffine);
-            if (isUniformRigid)
-            {
-                Float threshSq = maxDistSq / uniformScaleSq;
-                if (threshSq > 0 && !IsInf(threshSq))
-                {
-                    DisplaceNativeCore(new UniformEdgeDistSq(), threshSq, loc,
-                                       out outPBuf, out outNBuf, out outUvBuf, out outTriBuf, out outFaceIdxBuf,
-                                       out outNv, out outNt);
-                    return;
-                }
-            }
-            if (isAffine)
-            {
-                DisplaceNativeCore(new AffineEdgeDistSq(in renderFromObject.GetMatrix()), maxDistSq, loc,
-                                   out outPBuf, out outNBuf, out outUvBuf, out outTriBuf, out outFaceIdxBuf,
-                                   out outNv, out outNt);
-                return;
-            }
-            DisplaceNativeCore(new ProjectiveEdgeDistSq(renderFromObject), maxDistSq, loc,
-                               out outPBuf, out outNBuf, out outUvBuf, out outTriBuf, out outFaceIdxBuf,
-                               out outNv, out outNt);
-            return;
-        }
-        DisplaceNative((v0, v1) => Distance(renderFromObject.Apply(v0), renderFromObject.Apply(v1)), maxDist, loc,
-                       out outPBuf, out outNBuf, out outUvBuf, out outTriBuf, out outFaceIdxBuf, out outNv, out outNt);
-    }
-
-    [SkipLocalsInit]
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private unsafe void DisplaceNativeCore<TDist>(TDist distEval, Float maxDistSq, FileLoc? loc,
-                                                  out Point3f* outPBuf, out Normal3f* outNBuf, out Point2f* outUvBuf,
-                                                  out int* outTriBuf, out int* outFaceIdxBuf, out int outNv, out int outNt)
-        where TDist : struct, IEdgeDistSq
-    {
-        if (uv.Count == 0)
-            ErrorExit(loc, "Vertex uvs are currently required by Displace(). Sorry.\n");
-
-        int origNv = p.Count;
-        int origTriIdxCount = triIndices.Count;
-        int origQuadIdxCount = quadIndices.Count;
-        int origTriCount = origTriIdxCount / 3;
-        int origQuadCount = origQuadIdxCount / 4;
-        int nOldTriIndices = origTriIdxCount + 3 * origQuadIdxCount / 2;
-        int nOldTris = nOldTriIndices / 3;
-        bool hasFaceIndices = (triFaceIndices.Count > 0 || quadFaceIndices.Count > 0) &&
-                              triFaceIndices.Count == origTriCount &&
-                              quadFaceIndices.Count == origQuadCount;
-
-        int* oldTris = null;
-        Point3f* pBuf = null;
-        Normal3f* nBuf = null;
-        Point2f* uvBuf = null;
-        int* triBuf = null;
-        int* faceIdxBuf = null;
-        EdgeSlot* ht = null;
-
-        int nv = origNv;
-        int nt = 0;
-
-        try
-        {
-            if (nOldTriIndices > 0)
-            {
-                oldTris = (int*)NativeMemory.Alloc((nuint)nOldTriIndices, (nuint)sizeof(int));
-                if (origTriIdxCount > 0)
-                {
-                    long triBytes = (long)origTriIdxCount * sizeof(int);
-                    fixed (int* srcTri = CollectionsMarshal.AsSpan(triIndices))
-                        Buffer.MemoryCopy(srcTri, oldTris, triBytes, triBytes);
-                }
-                if (origQuadIdxCount > 0)
-                {
-                    ReadOnlySpan<int> qSpan = CollectionsMarshal.AsSpan(quadIndices);
-                    nint dst = origTriIdxCount;
-                    for (int i = 0; i < origQuadIdxCount; i += 4)
-                    {
-                        int q0 = qSpan[i], q1 = qSpan[i + 1], q2 = qSpan[i + 2], q3 = qSpan[i + 3];
-                        oldTris[dst] = q0;
-                        oldTris[dst + 1] = q1;
-                        oldTris[dst + 2] = q3;
-                        oldTris[dst + 3] = q0;
-                        oldTris[dst + 4] = q3;
-                        oldTris[dst + 5] = q2;
-                        dst += 6;
-                    }
-                }
-            }
-
-            // O(origTris) zero-sqrt pre-sizing estimator
-            double estTris = 0.0;
-            if (nOldTris > 0)
-            {
-                double invMaxSq = 1.0 / (double)maxDistSq;
-                ReadOnlySpan<Point3f> pSpan = CollectionsMarshal.AsSpan(p);
-                for (nint i = 0; i < nOldTris; ++i)
-                {
-                    nint o = 3 * i;
-                    Point3f p0 = pSpan[oldTris[o]];
-                    Point3f p1 = pSpan[oldTris[o + 1]];
-                    Point3f p2 = pSpan[oldTris[o + 2]];
-                    Float d01 = distEval.DistSq(p0, p1);
-                    Float d12 = distEval.DistSq(p1, p2);
-                    Float d20 = distEval.DistSq(p2, p0);
-                    Float dMax = d01 > d12 ? (d01 > d20 ? d01 : d20) : (d12 > d20 ? d12 : d20);
-                    estTris += dMax >= maxDistSq ? (double)dMax * invMaxSq : 1.0;
-                }
-            }
-
-            int maxTris = Array.MaxLength / 3;
-            long minTris = Math.Max(16L, nOldTris);
-            double estTriWant = estTris * 1.15;
-            long triCapLong = estTriWant > 350_000_000.0 ? 350_000_000L
-                : (estTriWant > (double)minTris ? (long)estTriWant : minTris);
-            if (triCapLong > maxTris) triCapLong = maxTris;
-            int triCap = (int)triCapLong;
-
-            double estAddVerts = estTris * 0.65;
-            long addVertsLong = estAddVerts > 200_000_000.0 ? 200_000_000L
-                : (estAddVerts > 0.0 ? (long)estAddVerts : 0L);
-            long vCapLong = (long)origNv + addVertsLong;
-            if (vCapLong < 16) vCapLong = 16;
-            if (vCapLong > Array.MaxLength) vCapLong = Array.MaxLength;
-            int vCap = (int)vCapLong;
-
-            // Size packed 16B edge hash table at ~0.9x expected tris (~0.42 load factor for manifold 0.5*nt splits;
-            // halves peak HT footprint from 2 GiB to 1 GiB per 54M-tri mesh while staying resize-free!).
-            ulong minHt = Math.Max(64UL, (ulong)(uint)origNv * 2UL);
-            double estHt = estTris * 0.9;
-            ulong wantHt = estHt > (double)(1UL << 28) ? (1UL << 28)
-                : (estHt > (double)minHt ? (ulong)estHt : minHt);
-            ulong htCap = BitOperations.RoundUpToPowerOf2(wantHt);
-            if (htCap < 64UL) htCap = 64UL;
-            ulong htMask = htCap - 1;
-            ulong htCount = 0;
-
-            pBuf = (Point3f*)NativeMemory.Alloc((nuint)vCap * (nuint)sizeof(Point3f));
-            nBuf = (Normal3f*)NativeMemory.Alloc((nuint)vCap * (nuint)sizeof(Normal3f));
-            uvBuf = (Point2f*)NativeMemory.Alloc((nuint)vCap * (nuint)sizeof(Point2f));
-            triBuf = (int*)NativeMemory.Alloc((nuint)triCap * 3u, (nuint)sizeof(int));
-            if (hasFaceIndices)
-                faceIdxBuf = (int*)NativeMemory.Alloc((nuint)triCap, (nuint)sizeof(int));
-
-            if (origNv > 0)
-            {
-                long pBytes = (long)origNv * sizeof(Point3f);
-                fixed (Point3f* srcP = CollectionsMarshal.AsSpan(p))
-                    Buffer.MemoryCopy(srcP, pBuf, pBytes, pBytes);
-
-                int copyUv = Math.Min(uv.Count, origNv);
-                if (copyUv > 0)
-                {
-                    long uvBytes = (long)copyUv * sizeof(Point2f);
-                    fixed (Point2f* srcUv = CollectionsMarshal.AsSpan(uv))
-                        Buffer.MemoryCopy(srcUv, uvBuf, uvBytes, uvBytes);
-                }
-
-                if (n.Count > 0)
-                {
-                    int copyN = Math.Min(n.Count, origNv);
-                    long nBytes = (long)copyN * sizeof(Normal3f);
-                    fixed (Normal3f* srcN = CollectionsMarshal.AsSpan(n))
-                        Buffer.MemoryCopy(srcN, nBuf, nBytes, nBytes);
-                    if (copyN < origNv)
-                        NativeMemory.Clear(nBuf + copyN, (nuint)(origNv - copyN) * (nuint)sizeof(Normal3f));
-                }
-                else
-                {
-                    ComputeNormalsInPlace(pBuf, nBuf, origNv, oldTris, nOldTriIndices);
-                }
-            }
-
-            if (nOldTris > 0)
-            {
-                ht = (EdgeSlot*)NativeMemory.AllocZeroed((nuint)htCap, (nuint)sizeof(EdgeSlot));
-
-                const int MaxSubdivDepth = 32;
-                TriStackEntry* stack = stackalloc TriStackEntry[MaxSubdivDepth + 1];
-
-                for (nint t = 0; t < nOldTris; ++t)
-                {
-                    int startNt = nt;
-                    nint triBase = 3 * t;
-                    int v0 = oldTris[triBase];
-                    int v1 = oldTris[triBase + 1];
-                    int v2 = oldTris[triBase + 2];
-                    int depth = 0;
-                    int sp = 0;
-
-                    while (true)
-                    {
-                        Point3f p0 = pBuf[(nint)v0], p1 = pBuf[(nint)v1], p2 = pBuf[(nint)v2];
-                        Float d01 = distEval.DistSq(p0, p1);
-                        Float d12 = distEval.DistSq(p1, p2);
-                        Float d20 = distEval.DistSq(p2, p0);
-
-                        bool doneTri = depth >= MaxSubdivDepth || !(maxDistSq > 0) || IsInf(maxDistSq) ||
-                                       IsNaN(d01) || IsInf(d01) || IsNaN(d12) || IsInf(d12) ||
-                                       IsNaN(d20) || IsInf(d20) ||
-                                       (d01 < maxDistSq && d12 < maxDistSq && d20 < maxDistSq);
-                        int e0 = 0, e1 = 0, e2 = 0;
-                        Point3f pMid = default;
-                        if (!doneTri)
-                        {
-                            Float dMax;
-                            if (d01 > d12)
-                            {
-                                if (d01 > d20) { e0 = v0; e1 = v1; e2 = v2; dMax = d01; }
-                                else           { e0 = v2; e1 = v0; e2 = v1; dMax = d20; }
-                            }
-                            else
-                            {
-                                if (d12 > d20) { e0 = v1; e1 = v2; e2 = v0; dMax = d12; }
-                                else           { e0 = v2; e1 = v0; e2 = v1; dMax = d20; }
-                            }
-                            Point3f ep0 = pBuf[(nint)e0], ep1 = pBuf[(nint)e1];
-                            pMid = new Point3f((ep0.x + ep1.x) * (Float)0.5,
-                                               (ep0.y + ep1.y) * (Float)0.5,
-                                               (ep0.z + ep1.z) * (Float)0.5);
-                            Float da = distEval.DistSq(ep0, pMid);
-                            Float db = distEval.DistSq(pMid, ep1);
-                            if (!(da < dMax && db < dMax))
-                                doneTri = true;
-                        }
-
-                        if (doneTri)
-                        {
-                            if (nt >= triCap)
-                            {
-                                if (triCap >= maxTris)
-                                    ErrorExit(loc, "Displace(): mesh exceeded maximum triangle count.");
-                                long nextCap = triCap < (1 << 20) ? (long)triCap * 2 : triCap + (long)(triCap >> 1);
-                                if (nextCap < 32) nextCap = 32;
-                                if (nextCap > maxTris) nextCap = maxTris;
-                                int newTriCap = (int)nextCap;
-                                triBuf = (int*)NativeMemory.Realloc(triBuf, (nuint)newTriCap * 3u * (nuint)sizeof(int));
-                                if (faceIdxBuf != null)
-                                    faceIdxBuf = (int*)NativeMemory.Realloc(faceIdxBuf, (nuint)newTriCap * (nuint)sizeof(int));
-                                triCap = newTriCap;
-                            }
-                            nint o = (nint)nt * 3;
-                            triBuf[o] = v0;
-                            triBuf[o + 1] = v1;
-                            triBuf[o + 2] = v2;
-                            ++nt;
-
-                            if (sp == 0)
-                                break;
-                            --sp;
-                            v0 = stack[sp].V0;
-                            v1 = stack[sp].V1;
-                            v2 = stack[sp].V2;
-                            depth = stack[sp].Depth;
-                            continue;
-                        }
-
-                        int vMin = e0 < e1 ? e0 : e1;
-                        int vMax = e0 < e1 ? e1 : e0;
-                        ulong storedKey = (((ulong)(uint)vMin << 32) | (uint)vMax) + 1;
-                        ulong hash = MixBits(storedKey);
-                        ulong slot = hash & htMask;
-                        int vmid;
-                        while (true)
-                        {
-                            EdgeSlot* slotPtr = ht + slot;
-                            ulong k = slotPtr->Key;
-                            if (k == storedKey)
-                            {
-                                vmid = slotPtr->Val;
-                                break;
-                            }
-                            if (k == 0)
-                            {
-                                if ((htCount + 1) * 20 >= htCap * 13)
-                                {
-                                    GrowEdgeTable(ref ht, ref htCap, ref htMask);
-                                    slot = hash & htMask;
-                                    while (ht[slot].Key != 0)
-                                        slot = (slot + 1) & htMask;
-                                    slotPtr = ht + slot;
-                                }
-
-                                if (nv >= vCap)
-                                {
-                                    if (vCap >= Array.MaxLength)
-                                        ErrorExit(loc, "Displace(): mesh exceeded maximum vertex count.");
-                                    long nextCap = vCap < (1 << 20) ? (long)vCap * 2 : vCap + (long)(vCap >> 1);
-                                    if (nextCap < 32) nextCap = 32;
-                                    if (nextCap > Array.MaxLength) nextCap = Array.MaxLength;
-                                    int newVCap = (int)nextCap;
-                                    pBuf = (Point3f*)NativeMemory.Realloc(pBuf, (nuint)newVCap * (nuint)sizeof(Point3f));
-                                    nBuf = (Normal3f*)NativeMemory.Realloc(nBuf, (nuint)newVCap * (nuint)sizeof(Normal3f));
-                                    uvBuf = (Point2f*)NativeMemory.Realloc(uvBuf, (nuint)newVCap * (nuint)sizeof(Point2f));
-                                    vCap = newVCap;
-                                }
-
-                                vmid = nv++;
-                                slotPtr->Key = storedKey;
-                                slotPtr->Val = vmid;
-                                ++htCount;
-
-                                nint idx0 = (nint)e0, idx1 = (nint)e1, idxM = (nint)vmid;
-                                pBuf[idxM] = pMid;
-                                Normal3f en0 = nBuf[idx0], en1 = nBuf[idx1];
-                                Float nx = en0.x + en1.x, ny = en0.y + en1.y, nz = en0.z + en1.z;
-                                Float l2 = nx * nx + ny * ny + nz * nz;
-                                if (l2 > 0)
-                                {
-                                    Float invLen = (Float)1 / FMath.Sqrt(l2);
-                                    nx *= invLen; ny *= invLen; nz *= invLen;
-                                }
-                                nBuf[idxM] = new Normal3f(nx, ny, nz);
-                                Point2f uv0 = uvBuf[idx0], uv1 = uvBuf[idx1];
-                                uvBuf[idxM] = new Point2f((uv0.x + uv1.x) * (Float)0.5,
-                                                          (uv0.y + uv1.y) * (Float)0.5);
-                                break;
-                            }
-                            slot = (slot + 1) & htMask;
-                        }
-
-                        int nextDepth = depth + 1;
-                        stack[sp].V0 = vmid;
-                        stack[sp].V1 = e1;
-                        stack[sp].V2 = e2;
-                        stack[sp].Depth = nextDepth;
-                        ++sp;
-
-                        v0 = e0;
-                        v1 = vmid;
-                        v2 = e2;
-                        depth = nextDepth;
-                    }
-
-                    if (faceIdxBuf != null)
-                    {
-                        int fi = (int)t < origTriCount
-                            ? triFaceIndices[(int)t]
-                            : quadFaceIndices[((int)t - origTriCount) >> 1];
-                        new Span<int>(faceIdxBuf + startNt, nt - startNt).Fill(fi);
-                    }
-                }
-            }
-
-            if (ht != null) { NativeMemory.Free(ht); ht = null; }
-            if (oldTris != null) { NativeMemory.Free(oldTris); oldTris = null; }
-            outPBuf = pBuf;
-            outNBuf = nBuf;
-            outUvBuf = uvBuf;
-            outTriBuf = triBuf;
-            outFaceIdxBuf = faceIdxBuf;
-            outNv = nv;
-            outNt = nt;
-        }
-        catch
-        {
-            if (ht != null) NativeMemory.Free(ht);
-            if (oldTris != null) NativeMemory.Free(oldTris);
-            if (pBuf != null) NativeMemory.Free(pBuf);
-            if (nBuf != null) NativeMemory.Free(nBuf);
-            if (uvBuf != null) NativeMemory.Free(uvBuf);
-            if (triBuf != null) NativeMemory.Free(triBuf);
-            if (faceIdxBuf != null) NativeMemory.Free(faceIdxBuf);
-            throw;
-        }
     }
 
     // Stage 1 of 4-stage parallel displacement: refine base mesh with zero-delegate inline transform
@@ -1403,7 +900,7 @@ public sealed class TriQuadMesh
     internal unsafe (Point3f[] p, Normal3f[] n, Point2f[] uv, int[] triIndices, int[]? faceIndices)
         RefineToArrays(Transform renderFromObject, Float maxDist, FileLoc? loc = null)
     {
-        DisplaceNativeTransform(renderFromObject, maxDist, loc,
+        DisplaceNative(new RenderSpaceDistance(renderFromObject), maxDist, loc,
                                 out Point3f* pBuf, out Normal3f* nBuf, out Point2f* uvBuf,
                                 out int* triBuf, out int* faceIdxBuf, out int nv, out int nt);
 
@@ -1466,7 +963,7 @@ public sealed class TriQuadMesh
     private static unsafe void EvalDispImageChunk(FloatImageTexture imgTex, Point3f* pp, Normal3f* np, Point2f* uvp,
                                                   nint start, nint end)
     {
-        TextureEvalContext ctx = default;
+        TextureEvalContext ctx = new();
         for (nint i = start; i < end; ++i)
         {
             Point3f pi = pp[i];
@@ -1483,7 +980,7 @@ public sealed class TriQuadMesh
     private static unsafe void EvalDispScaledChunk(FloatScaledTexture scaledTex, Point3f* pp, Normal3f* np, Point2f* uvp,
                                                    nint start, nint end)
     {
-        TextureEvalContext ctx = default;
+        TextureEvalContext ctx = new();
         for (nint i = start; i < end; ++i)
         {
             Point3f pi = pp[i];
@@ -1500,7 +997,7 @@ public sealed class TriQuadMesh
     private static unsafe void EvalDispGenericChunk(FloatTexture tex, Point3f* pp, Normal3f* np, Point2f* uvp,
                                                     nint start, nint end)
     {
-        TextureEvalContext ctx = default;
+        TextureEvalContext ctx = new();
         for (nint i = start; i < end; ++i)
         {
             Point3f pi = pp[i];
@@ -1574,9 +1071,10 @@ public sealed class TriQuadMesh
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private unsafe void DisplaceNative(Func<Point3f, Point3f, Float> dist, Float maxDist, FileLoc? loc,
+    private unsafe void DisplaceNative<TDist>(TDist dist, Float maxDist, FileLoc? loc,
                                        out Point3f* outPBuf, out Normal3f* outNBuf, out Point2f* outUvBuf,
                                        out int* outTriBuf, out int* outFaceIdxBuf, out int outNv, out int outNt)
+        where TDist : struct, IEdgeDistance
     {
         if (uv.Count == 0)
             ErrorExit(loc, "Vertex uvs are currently required by Displace(). Sorry.\n");
@@ -1647,9 +1145,9 @@ public sealed class TriQuadMesh
                         Point3f p0 = pSpan[oldTris[o]];
                         Point3f p1 = pSpan[oldTris[o + 1]];
                         Point3f p2 = pSpan[oldTris[o + 2]];
-                        Float d01 = dist(p0, p1);
-                        Float d12 = dist(p1, p2);
-                        Float d20 = dist(p2, p0);
+                        Float d01 = dist.Evaluate(p0, p1);
+                        Float d12 = dist.Evaluate(p1, p2);
+                        Float d20 = dist.Evaluate(p2, p0);
                         Float dMax = d01 > d12 ? (d01 > d20 ? d01 : d20) : (d12 > d20 ? d12 : d20);
                         if (dMax >= maxDist)
                         {
@@ -1752,7 +1250,7 @@ public sealed class TriQuadMesh
                     while (true)
                     {
                         Point3f p0 = pBuf[(nint)v0], p1 = pBuf[(nint)v1], p2 = pBuf[(nint)v2];
-                        Float d01 = dist(p0, p1), d12 = dist(p1, p2), d20 = dist(p2, p0);
+                        Float d01 = dist.Evaluate(p0, p1), d12 = dist.Evaluate(p1, p2), d20 = dist.Evaluate(p2, p0);
 
                         bool doneTri = depth >= MaxSubdivDepth || !(maxDist > 0) || IsInf(maxDist) ||
                                        IsNaN(d01) || IsInf(d01) || IsNaN(d12) || IsInf(d12) ||
@@ -1776,7 +1274,7 @@ public sealed class TriQuadMesh
                             }
                             Point3f ep0 = pBuf[(nint)e0], ep1 = pBuf[(nint)e1];
                             pMid = (ep0 + ep1) / 2;
-                            Float da = dist(ep0, pMid), db = dist(pMid, ep1);
+                            Float da = dist.Evaluate(ep0, pMid), db = dist.Evaluate(pMid, ep1);
                             if (!(da < dMax && db < dMax))
                                 doneTri = true;
                         }
@@ -1923,7 +1421,7 @@ public sealed class TriQuadMesh
                                        Action<List<Point3f>, List<Normal3f>, List<Point2f>, int> displace,
                                        FileLoc? loc = null)
     {
-        DisplaceNative(dist, maxDist, loc,
+        DisplaceNative(new CustomDistance(dist), maxDist, loc,
                        out Point3f* pBuf, out Normal3f* nBuf, out Point2f* uvBuf,
                        out int* triBuf, out int* faceIdxBuf, out int nv, out int nt);
 
@@ -2003,7 +1501,7 @@ public sealed class TriQuadMesh
                          Action<Point3f[], Normal3f[], Point2f[], int> displace,
                          FileLoc? loc = null)
     {
-        DisplaceNative(dist, maxDist, loc,
+        DisplaceNative(new CustomDistance(dist), maxDist, loc,
                        out Point3f* pBuf, out Normal3f* nBuf, out Point2f* uvBuf,
                        out int* triBuf, out int* faceIdxBuf, out int nv, out int nt);
 
@@ -2119,48 +1617,23 @@ public sealed class TriQuadMesh
             return;
         NativeMemory.Clear(norms, (nuint)nv * (nuint)sizeof(Normal3f));
 
-        if (nIdx < 65536)
+        for (nint i = 0; i < nIdx; i += 3)
         {
-            for (nint i = 0; i < nIdx; i += 3)
+            int v0 = idx[i], v1 = idx[i + 1], v2 = idx[i + 2];
+            Vector3f v10 = pts[(nint)v1] - pts[(nint)v0];
+            Vector3f v21 = pts[(nint)v2] - pts[(nint)v1];
+            Normal3f vn = new(Cross(v10, v21));
+            Float l2 = LengthSquared(vn);
+            if (l2 > 0)
             {
-                int v0 = idx[i], v1 = idx[i + 1], v2 = idx[i + 2];
-                Vector3f v10 = pts[(nint)v1] - pts[(nint)v0];
-                Vector3f v21 = pts[(nint)v2] - pts[(nint)v1];
-                Normal3f vn = new(Cross(v10, v21));
-                Float l2 = LengthSquared(vn);
-                if (l2 > 0)
-                {
-                    Float len = FMath.Sqrt(l2);
-                    Float vnx = vn.x / len, vny = vn.y / len, vnz = vn.z / len;
-                    Normal3f* n0 = norms + (nint)v0;
-                    n0->x += vnx; n0->y += vny; n0->z += vnz;
-                    Normal3f* n1 = norms + (nint)v1;
-                    n1->x += vnx; n1->y += vny; n1->z += vnz;
-                    Normal3f* n2 = norms + (nint)v2;
-                    n2->x += vnx; n2->y += vny; n2->z += vnz;
-                }
-            }
-        }
-        else
-        {
-            for (nint i = 0; i < nIdx; i += 3)
-            {
-                int v0 = idx[i], v1 = idx[i + 1], v2 = idx[i + 2];
-                Vector3f v10 = pts[(nint)v1] - pts[(nint)v0];
-                Vector3f v21 = pts[(nint)v2] - pts[(nint)v1];
-                Normal3f vn = new(Cross(v10, v21));
-                Float l2 = LengthSquared(vn);
-                if (l2 > 0)
-                {
-                    Float invLen = (Float)1 / FMath.Sqrt(l2);
-                    Float vnx = vn.x * invLen, vny = vn.y * invLen, vnz = vn.z * invLen;
-                    Normal3f* n0 = norms + (nint)v0;
-                    n0->x += vnx; n0->y += vny; n0->z += vnz;
-                    Normal3f* n1 = norms + (nint)v1;
-                    n1->x += vnx; n1->y += vny; n1->z += vnz;
-                    Normal3f* n2 = norms + (nint)v2;
-                    n2->x += vnx; n2->y += vny; n2->z += vnz;
-                }
+                Float len = FMath.Sqrt(l2);
+                Float vnx = vn.x / len, vny = vn.y / len, vnz = vn.z / len;
+                Normal3f* n0 = norms + (nint)v0;
+                n0->x += vnx; n0->y += vny; n0->z += vnz;
+                Normal3f* n1 = norms + (nint)v1;
+                n1->x += vnx; n1->y += vny; n1->z += vnz;
+                Normal3f* n2 = norms + (nint)v2;
+                n2->x += vnx; n2->y += vny; n2->z += vnz;
             }
         }
     }

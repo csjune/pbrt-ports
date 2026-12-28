@@ -57,6 +57,84 @@ TEST(BSDF, LayeredSeedDirection) {
 }
 #endif
 
+TEST(BSDF, HairConstantReflectance) {
+    auto lambda = SampledWavelengths::SampleUniform(.5f);
+    FloatConstantTexture eta(1.55f), roughness(.5f), alpha(2);
+    for (Float c : {.5f, .125f}) {
+        // Compare two otherwise identical constant materials. One is given
+        // a color and the other the corresponding absorption from v4.
+        auto sigma = HairBxDF::SigmaAFromReflectance(SampledSpectrum(c), .5f, lambda);
+        ConstantSpectrum reflectance(c), absorption(sigma[0]);
+        SpectrumConstantTexture color(&reflectance), sigmaA(&absorption);
+        HairMaterial fromColor(nullptr, &color, nullptr, nullptr, &eta, &roughness,
+                               &roughness, &alpha);
+        HairMaterial fromSigma(&sigmaA, nullptr, nullptr, nullptr, &eta, &roughness,
+                               &roughness, &alpha);
+        ASSERT_TRUE(fromColor.HasConstantBxDF() && fromSigma.HasConstantBxDF());
+        for (Float v : {.25f, .5f}) {
+            auto sample = [&](const HairMaterial &material, Float uc) {
+                auto bxdf = material.GetBxDFConstant(Point2f(0, v), lambda);
+                return bxdf.Sample_f(Vector3f(.6f, 0, .8f), uc, Point2f(.375f, .625f),
+                                     TransportMode::Radiance, BxDFReflTransFlags::All);
+            };
+            for (Float uc : {.5f, .95f}) {
+                auto a = sample(fromColor, uc), b = sample(fromSigma, uc);
+                ASSERT_TRUE(a.has_value() && b.has_value());
+                EXPECT_EQ(a->wi, b->wi);
+                EXPECT_EQ(a->pdf, b->pdf);
+                EXPECT_EQ(a->f[0], b->f[0]);
+            }
+        }
+    }
+}
+
+TEST(BSDF, HairResidualLobe) {
+    // v4 CPU, p >= 3. A one-ulp change in the preceding CDF is amplified
+    // when the sample is remapped into the small residual probability.
+    HairBxDF hair(0, 1.55f, SampledSpectrum(.2f), .25f, .3f, 2);
+    Vector3f wo(.6f, 0, .8f);
+    auto mode = TransportMode::Radiance;
+    auto flags = BxDFReflTransFlags::All;
+    auto sample = hair.Sample_f(wo, .999f, Point2f(.375f, .625f), mode, flags);
+    ASSERT_TRUE(sample.has_value());
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float z = .275721101047, f = .000682247732, pdf = .000287403765;
+#else
+    const Float z = .275287867f, f = .000680743775f, pdf = .000286320021f;
+#endif
+    EXPECT_NEAR(sample->wi.z, z, 3e-6f);
+    EXPECT_NEAR(sample->f[0], f, 1e-4f * f);
+    EXPECT_NEAR(sample->pdf, pdf, 1e-4f * pdf);
+    Float combinedPDF;
+    auto combined = hair.f_and_PDF(wo, sample->wi, &combinedPDF, mode);
+    EXPECT_EQ(combined[0], sample->f[0]);
+    EXPECT_EQ(combined[0], hair.f(wo, sample->wi, mode)[0]);
+    EXPECT_EQ(combinedPDF, hair.PDF(wo, sample->wi, mode, flags));
+}
+
+TEST(BSDF, NormalMapRepeat) {
+    // Reference CPU NormalMap. A single ULP can change a coated material's seed.
+    pstd::vector<float> rgb = {.31f, .41f, .97f, .57f, .29f, .81f,
+                               .38f, .22f, .71f, .12f, .80f, .98f};
+    Image image(rgb, {2, 2}, {"R", "G", "B"});
+    NormalBumpEvalContext ctx;
+    ctx.uv = Point2f(-.127f, 1.107f);
+    ctx.shading.n = Normal3f(0, .6f, .8f);
+    ctx.shading.dpdu = Vector3f(2, 0, 0);
+    ctx.shading.dpdv = Vector3f(0, 4, -3);
+    Vector3f u, v;
+    NormalMap(image, ctx, &u, &v);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ(0.69824568560290523, u.y);
+    EXPECT_EQ(0.68370308232511801, u.z);
+    EXPECT_EQ(3.4981348863145527, v.y);
+#else
+    EXPECT_EQ(0.6982455254f, u.y);
+    EXPECT_EQ(0.6837029457f, u.z);
+    EXPECT_EQ(3.498134613f, v.y);
+#endif
+}
+
 TEST(GGX, VisibleNormalsAndTransmission) {
     // Back-facing anisotropic interface. Check the actual mapping of u,
     // not just the histogram of the sampled visible normals.

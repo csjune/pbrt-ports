@@ -1491,57 +1491,8 @@ pstd::vector<Shape> Shape::Create(
                     p[i] += Vector3f(d * n[i]);
                 });
             };
-#ifndef PBRT_CONSERVATIVE_FP
-            auto safeLength = [](Vector3f d) -> Float {
-                Float ax = std::abs(d.x), ay = std::abs(d.y), az = std::abs(d.z);
-                Float m = std::max(ax, std::max(ay, az));
-                if (m == 0 || !std::isfinite(m))
-                    return m;
-                constexpr Float lo = sizeof(Float) == sizeof(double) ? Float(1e-150) : Float(1e-18);
-                constexpr Float hi = sizeof(Float) == sizeof(double) ? Float(1e150) : Float(1e18);
-                if (m >= lo && m <= hi)
-                    return std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
-                Float sx = d.x / m, sy = d.y / m, sz = d.z / m;
-                return m * std::sqrt(sx * sx + sy * sy + sz * sz);
-            };
-            const SquareMatrix<4> &m = renderFromObject->GetMatrix();
-            if (m[3][0] == 0 && m[3][1] == 0 && m[3][2] == 0 && m[3][3] == 1) {
-                Vector3f c0(m[0][0], m[1][0], m[2][0]);
-                Vector3f c1(m[0][1], m[1][1], m[2][1]);
-                Vector3f c2(m[0][2], m[1][2], m[2][2]);
-                Float s0 = LengthSquared(c0);
-                Float s1 = LengthSquared(c1);
-                Float s2 = LengthSquared(c2);
-                constexpr Float relTol =
-                    sizeof(Float) == sizeof(double) ? Float(1e-12) : Float(1e-5);
-                Float tol = relTol * s0;
-                if (s0 > 0 && std::isfinite(s0) && std::isfinite(s1) && std::isfinite(s2) &&
-                    std::abs(s0 - s1) <= tol && std::abs(s0 - s2) <= tol &&
-                    std::abs(Dot(c0, c1)) <= tol && std::abs(Dot(c0, c2)) <= tol &&
-                    std::abs(Dot(c1, c2)) <= tol) {
-                    plyMesh = plyMesh.Displace(
-                        [safeLength](Point3f v0, Point3f v1) { return safeLength(v1 - v0); },
-                        edgeLength / std::sqrt(s0), displaceFn, loc);
-                } else {
-                    plyMesh = plyMesh.Displace(
-                        [c0, c1, c2, safeLength](Point3f v0, Point3f v1) {
-                            Vector3f d = v1 - v0;
-                            Vector3f td = c0 * d.x + c1 * d.y + c2 * d.z;
-                            return safeLength(td);
-                        },
-                        edgeLength, displaceFn, loc);
-                }
-            } else
-#endif
-            {
-                plyMesh = plyMesh.Displace(
-                    [&](Point3f v0, Point3f v1) {
-                        v0 = (*renderFromObject)(v0);
-                        v1 = (*renderFromObject)(v1);
-                        return Distance(v0, v1);
-                    },
-                    edgeLength, displaceFn, loc);
-            }
+            plyMesh = plyMesh.DisplaceInRenderSpace(*renderFromObject, edgeLength,
+                                                     displaceFn, loc);
 
             LOG_VERBOSE("Finished displacing mesh \"%s\" with \"%s\" -> %d tris",
                         filename, displacementTexName, plyMesh.triIndices.size() / 3);

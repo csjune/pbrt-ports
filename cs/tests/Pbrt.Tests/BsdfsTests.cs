@@ -13,6 +13,30 @@ namespace Pbrt.Tests;
 
 public class BsdfsTests
 {
+    [Fact]
+    public void HairResidualLobe()
+    {
+        // v4 CPU. Remapping a sample in the residual lobe amplifies small CDF errors.
+        HairBxDF hair = new(0, 1.55f, new SampledSpectrum(.2f), .25f, .3f, 2);
+        Vector3f wo = new(.6f, 0, .8f);
+        const TransportMode mode = TransportMode.Radiance;
+        var bs = hair.Sample_f(wo, .999f, new Point2f(.375f, .625f), mode);
+        Assert.True(bs.HasValue);
+        var sample = bs.Value;
+#if PBRT_FLOAT_AS_DOUBLE
+        const Float z = .275721101047, f = .000682247732, pdf = .000287403765;
+#else
+        const Float z = .275287867f, f = .000680743775f, pdf = .000286320021f;
+#endif
+        Assert.InRange(Math.Abs(sample.wi.z - z), 0, 3e-6f);
+        Assert.InRange(Math.Abs(sample.f[0] - f), 0, 1e-4f * f);
+        Assert.InRange(Math.Abs(sample.pdf - pdf), 0, 1e-4f * pdf);
+        var combined = hair.f_and_pdf(wo, sample.wi, mode, out Float combinedPDF);
+        Assert.Equal(combined[0], sample.f[0]);
+        Assert.Equal(combined[0], hair.f(wo, sample.wi, mode)[0]);
+        Assert.Equal(combinedPDF, hair.PDF(wo, sample.wi, mode));
+    }
+
 #if !PBRT_FLOAT_AS_DOUBLE
     [Fact]
     public void GlassTransmissionProbability()

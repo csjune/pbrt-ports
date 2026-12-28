@@ -9,6 +9,17 @@ namespace Pbrt.Tests;
 public class NoiseTests
 {
     [Fact]
+    public void CellBoundaryWeight()
+    {
+        Float value = Noise(.28125f, -.0029296875f, 1.28125f);
+#if PBRT_FLOAT_AS_DOUBLE
+        Assert.Equal(-.41132211671794899, value);
+#else
+        Assert.Equal(-.41132241487503052f, value);
+#endif
+    }
+
+    [Fact]
     public void Basics()
     {
         RNG rng = new();

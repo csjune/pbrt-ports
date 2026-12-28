@@ -102,6 +102,25 @@ TEST(TriQuadMesh, DisplaceExtremeEdgeLengthGuards) {
     }
 }
 
+TEST(TriQuadMesh, RenderSpaceDisplacement) {
+    TriQuadMesh mesh;
+    Float limit = Float(1) / 10;
+    mesh.p = {Point3f(0, 0, 0), Point3f(NextFloatDown(limit), 0, 0),
+              Point3f(limit / 2, limit / 4, 0)};
+    mesh.uv = {Point2f(0, 0), Point2f(1, 0), Point2f(0, 1)};
+    mesh.triIndices = {0, 1, 2};
+    auto noop = [](Point3f *, const Normal3f *, const Point2f *, int) {};
+    auto split = mesh.DisplaceInRenderSpace(Translate(Vector3f(256, 0, 0)), limit, noop);
+    EXPECT_EQ(4u, split.p.size());
+    EXPECT_EQ(6u, split.triIndices.size());
+
+    mesh.p = {Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(0, 7, 1)};
+    auto flat = mesh.DisplaceInRenderSpace(Transform(), Float(10), noop);
+    Normal3f face = Normalize(Normal3f(0, -1, 7));
+    ASSERT_EQ(3u, flat.n.size());
+    EXPECT_EQ(Normalize(face), flat.n[0]);
+}
+
 TEST(TriQuadMesh, DisplaceDeterministicNormals) {
     TriQuadMesh mesh;
     mesh.p = {Point3f(0, 0, 0), Point3f(1, 0, 0), Point3f(1, 1, 0), Point3f(0, 1, 0)};

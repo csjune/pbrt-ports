@@ -100,19 +100,32 @@ public struct NormalBumpEvalContext
 public static partial class Util
 {
     // Normal Mapping Function Definitions
+    // Keep v4's uncontracted bilinear weights and frame transform. Layered
+    // materials hash the resulting local direction, including its low bits.
+    private static RGB SampleNormalMap(Image image, Point2f uv)
+    {
+        Point2i res = image.Resolution();
+        Float x = uv.x * res.x - 0.5f, y = uv.y * res.y - 0.5f;
+        int xi = (int)FMath.Floor(x), yi = (int)FMath.Floor(y);
+        Float dx = x - xi, dy = y - yi;
+        WrapMode2D wrap = new(WrapMode.Repeat);
+        return (1 - dx) * (1 - dy) * image.GetRGB(new Point2i(xi, yi), wrap) +
+               dx * (1 - dy) * image.GetRGB(new Point2i(xi + 1, yi), wrap) +
+               (1 - dx) * dy * image.GetRGB(new Point2i(xi, yi + 1), wrap) +
+               dx * dy * image.GetRGB(new Point2i(xi + 1, yi + 1), wrap);
+    }
+
     public static void NormalMap(Image normalMap, in NormalBumpEvalContext ctx, out Vector3f dpdu,
                                  out Vector3f dpdv)
     {
         // Get normalized normal vector from normal map
-        WrapMode2D wrap = new(WrapMode.Repeat);
-        Point2f uv = new(ctx.uv[0], 1 - ctx.uv[1]);
-        RGB nRgb = normalMap.BilerpRGB(uv, wrap);
+        RGB nRgb = SampleNormalMap(normalMap, new Point2f(ctx.uv[0], 1 - ctx.uv[1]));
         Vector3f ns = new(2 * nRgb.r - 1, 2 * nRgb.g - 1, 2 * nRgb.b - 1);
         ns = Normalize(ns);
 
         // Transform tangent-space normal to rendering space
         Frame frame = Frame.FromXZ(Normalize(ctx.shading.dpdu), new Vector3f(ctx.shading.n));
-        ns = frame.FromLocal(ns);
+        ns = ns.x * frame.x + ns.y * frame.y + ns.z * frame.z;
 
         // Find $\dpdu$ and $\dpdv$ that give shading normal
         Float ulen = Length(ctx.shading.dpdu), vlen = Length(ctx.shading.dpdv);

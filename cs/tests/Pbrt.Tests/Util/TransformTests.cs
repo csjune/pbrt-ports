@@ -10,6 +10,24 @@ namespace Pbrt.Tests;
 public class TransformTests
 {
     [Fact]
+    public void PointTransformAddsTranslationAfterTheThreeProducts()
+    {
+        Transform t = new(new Float[,] {
+            { 1, 0, 1, -1 },
+            { 0, 1, 0,  0 },
+            { 0, 0, 1,  0 },
+            { 0, 0, 0,  1 }
+        });
+        // At this magnitude adding one before cancellation loses the translation.
+        Float far = typeof(Float) == typeof(double) ? (Float)(1L << 53) : 1 << 24;
+        Point3f p = new(far, 0, -far), expected = new(-1, 0, -far);
+        Assert.Equal(expected, t.Apply(p));
+        Bounds3f bounds = t.Apply(new Bounds3f(p, p));
+        Assert.Equal(expected, bounds.pMin);
+        Assert.Equal(expected, bounds.pMax);
+    }
+
+    [Fact]
     public void IdentityStillPropagatesIntervalError()
     {
         Transform identity = new();

@@ -37,6 +37,87 @@ public class MIPMapTests
     private static MIPMap Make(Image image, FilterFunction filter, WrapMode wrap = WrapMode.Repeat) =>
         new(image, RGBColorSpace.sRGB, wrap, new MIPMapFilterOptions { filter = filter });
 
+    [Fact]
+    public void DisplacementBilinearOrder()
+    {
+        // Zero-derivative height maps use v4 BilerpChannel order, even with EWA.
+        Point2f st = new(0.5f, 0.453125f);
+        Vector2f dx = new(2, 0), dy = new(0, 2);
+        foreach (FilterFunction filter in AllFilters)
+        {
+            byte[] pixels = [21, 141, 202, 106];
+            Image image = new(pixels, new Point2i(2, 2), ["Y"], ColorEncoding.sRGB);
+            MIPMap mip = Make(image, filter);
+            Image level = mip.GetLevel(0);
+            Float expected = 0.296875f * level.GetChannel(new Point2i(0, 0), 0) +
+                             0.296875f * level.GetChannel(new Point2i(1, 0), 0) +
+                             0.203125f * level.GetChannel(new Point2i(0, 1), 0) +
+                             0.203125f * level.GetChannel(new Point2i(1, 1), 0);
+            if (filter == FilterFunction.Point)
+                expected = level.GetChannel(new Point2i(1, 0), 0);
+            Assert.Equal(expected, mip.Filter<Float>(st, default, default));
+            Assert.Equal(mip.GetLevel(1).GetChannel(new Point2i(0, 0), 0), mip.Filter<Float>(st, dx, dy));
+        }
+    }
+
+    [Fact]
+    public void ScalarTextureUsesTheSelectedMipLevelAndReferenceChannelOrder()
+    {
+        byte[] pixels = new byte[48];
+        for (int i = 0; i < pixels.Length; ++i)
+            pixels[i] = (byte)((37 * i + 11) % 256);
+        Image image = new(pixels, new Point2i(4, 4), ["R", "G", "B"], ColorEncoding.sRGB);
+        MIPMap mip = Make(image, FilterFunction.Bilinear);
+        Image im = mip.GetLevel(1);
+        Vector2f dx = new(0.3125f, 0), dy = new(0, 0.1f);
+        for (int i = 1; i < 16; ++i)
+        {
+            Float u = (Float)i / 16, v = 7f / 16;
+            Point2f st = new((u + 0.5f) / 2, (v + 0.5f) / 2);
+            Float sum = 0;
+            for (int c = 0; c < 3; ++c)
+                sum += (1 - u) * (1 - v) * im.GetChannel(new Point2i(0, 0), c) +
+                       u * (1 - v) * im.GetChannel(new Point2i(1, 0), c) +
+                       (1 - u) * v * im.GetChannel(new Point2i(0, 1), c) +
+                       u * v * im.GetChannel(new Point2i(1, 1), c);
+            Assert.Equal(sum / 3, mip.Filter<Float>(st, dx, dy));
+        }
+    }
+
+    [Fact]
+    public void BatchedPlyDisplacementUsesGeometryInterpolation()
+    {
+        string path = ImageTests.InTestDir("height-map.png");
+        byte[] pixels = [21, 141, 202, 106];
+        Image image = new(pixels, new Point2i(2, 2), ["Y"], ColorEncoding.sRGB);
+        try
+        {
+            Assert.True(image.Write(path));
+            MIPMapFilterOptions options = new() { filter = FilterFunction.EWA };
+            FloatImageTexture tex = new(new UVMapping(), path, options, WrapMode.Repeat,
+                                        1, false, ColorEncoding.sRGB);
+            FloatTexture one = new FloatConstantTexture(1);
+            FloatTexture[] heights = [tex, new FloatScaledTexture(tex, one),
+                new FloatMixTexture(one, tex, one)];
+            Point2f uv = new(0.5f, 0.546875f);
+            MIPMap mip = ImageTextureBase.GetMIPMap(path, options, WrapMode.Repeat, ColorEncoding.sRGB);
+            Point2f st = new(uv.x, 1 - uv.y);
+            Float expected = mip.Filter<Float>(st, default, default);
+            foreach (FloatTexture height in heights)
+            {
+                Point3f[] points = [new(0, 0, 0)];
+                TriQuadMesh.EvaluateDisplacement(points, [new Normal3f(0, 0, 1)], [uv], height);
+                Assert.Equal(expected, points[0].z);
+            }
+            Assert.Equal(mip.Filter<Float>(st, default, default),
+                         tex.Evaluate(new TextureEvalContext { uv = uv }));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     private static Image Ramp(int w, int h)
     {
         // RGB = (s, t, 0.25)

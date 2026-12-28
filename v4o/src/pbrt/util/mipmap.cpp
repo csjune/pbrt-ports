@@ -439,14 +439,26 @@ T MIPMap::Bilerp(int level, Point2f st) const {
 template <>
 Float MIPMap::Bilerp(int level, Point2f st) const {
     CHECK(level >= 0 && level < pyramid.size());
-    switch (pyramid[level].NChannels()) {
+    // FloatImageTexture uses the same channel order for roughness,
+    // opacity and height. Interpolate each channel before averaging.
+    const Image &image = pyramid[level];
+    Point2i res = image.Resolution();
+    Float x = st.x * res.x - 0.5f, y = st.y * res.y - 0.5f;
+    int ix = pstd::floor(x), iy = pstd::floor(y);
+    Float u = x - ix, v = y - iy;
+    auto channel = [&](int c) {
+        return (1 - u) * (1 - v) * image.GetChannel({ix, iy}, c, wrapMode) +
+               u * (1 - v) * image.GetChannel({ix + 1, iy}, c, wrapMode) +
+               (1 - u) * v * image.GetChannel({ix, iy + 1}, c, wrapMode) +
+               u * v * image.GetChannel({ix + 1, iy + 1}, c, wrapMode);
+    };
+    switch (image.NChannels()) {
     case 1:
-        return pyramid[level].BilerpChannel(st, 0, wrapMode);
+        return channel(0);
     case 3:
-        return pyramid[level].Bilerp(st, wrapMode).Average();
+        return (channel(0) + channel(1) + channel(2)) / 3;
     case 4:
-        // Return alpha
-        return pyramid[level].BilerpChannel(st, 3, wrapMode);
+        return channel(3);
     default:
         LOG_FATAL("Unexpected number of image channels: %d", pyramid[level].NChannels());
     }

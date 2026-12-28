@@ -239,18 +239,31 @@ std::pair<int, LightBounds> BVHLightSampler::buildBVH(
     if (minCostSplitDim == -1)
         mid = (start + end) / 2;
     else {
-        const auto *pmid = std::partition(
-            &bvhLights[start], &bvhLights[end - 1] + 1,
-            [=](const std::pair<int, LightBounds> &l) {
-                int b = nBuckets *
-                        centroidBounds.Offset(l.second.Centroid())[minCostSplitDim];
-                if (b == nBuckets)
-                    b = nBuckets - 1;
-                DCHECK_GE(b, 0);
-                DCHECK_LT(b, nBuckets);
-                return b <= minCostSplitBucket;
-            });
-        mid = pmid - &bvhLights[0];
+        auto onLeft = [&](const std::pair<int, LightBounds> &l) {
+            int b = nBuckets *
+                    centroidBounds.Offset(l.second.Centroid())[minCostSplitDim];
+            if (b == nBuckets)
+                b = nBuckets - 1;
+            DCHECK_GE(b, 0);
+            DCHECK_LT(b, nBuckets);
+            return b <= minCostSplitBucket;
+        };
+        // Match the two-ended partition in the CPU reference. Equal light
+        // bounds split by position in the next level, so moving an already
+        // classified light can change which triangle a given sample selects.
+        int lo = start, hi = end;
+        while (lo < hi) {
+            while (lo < hi && onLeft(bvhLights[lo]))
+                ++lo;
+            while (lo < hi && !onLeft(bvhLights[hi - 1]))
+                --hi;
+            if (lo == hi)
+                break;
+            --hi;
+            std::swap(bvhLights[lo], bvhLights[hi]);
+            ++lo;
+        }
+        mid = lo;
         if (mid == start || mid == end)
             mid = (start + end) / 2;
         DCHECK(mid > start && mid < end);

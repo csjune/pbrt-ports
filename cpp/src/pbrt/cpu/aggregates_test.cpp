@@ -119,6 +119,31 @@ TEST(BVHAggregate, PackedCurveReference) {
     }
 }
 
+TEST(BVHAggregate, IdentityInstancePropagatesPositionError) {
+    Transform id;
+    auto *mesh = new TriangleMesh(id, false, {0, 1, 2, 1, 3, 2},
+                                  {{0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1}},
+                                  {}, {}, {}, {}, Allocator());
+    auto triangles = Triangle::CreateTriangles(mesh, Allocator());
+    SimplePrimitive a(triangles[0], nullptr), b(triangles[1], nullptr);
+    BVHAggregate blas({&a, &b});
+    TransformedPrimitive instance(&blas, &id);
+    BVHAggregate tlas({&instance});
+    Ray ray({.25f, .25f, 2}, {0, 0, -1});
+    auto hit = tlas.Intersect(ray, 8);
+    ASSERT_TRUE(bool(hit));
+    // v4 offsets even an identity ray and encloses the transformed hit again.
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    constexpr Float unit = 0x1p-50;
+#else
+    constexpr Float unit = 0x1p-21f;
+#endif
+    EXPECT_EQ(1 - unit, hit->tHit);
+    EXPECT_EQ(1.6875f * unit, hit->intr.pi.Error().z);
+    EXPECT_TRUE(tlas.IntersectP(ray, 8));
+    EXPECT_FALSE(tlas.IntersectP(ray, .5f));
+}
+
 TEST(BVHAggregate, PackedMeshPositions) {
     // Two distinct owners (e.g. a render mesh and a sampleable shape) share
     // exactly one allocation. Dropping the former must not invalidate the latter.

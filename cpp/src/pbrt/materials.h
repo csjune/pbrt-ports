@@ -84,19 +84,37 @@ struct NormalBumpEvalContext {
 };
 
 // Normal Mapping Function Definitions
+// Keep v4's uncontracted bilinear weights and frame transform. Layered
+// materials hash the resulting local direction, including its low bits.
+inline PBRT_CPU_GPU RGB SampleNormalMap(const Image &image, Point2f uv) {
+    Point2i res = image.Resolution();
+    Float x = uv.x * res.x - 0.5f, y = uv.y * res.y - 0.5f;
+    int xi = pstd::floor(x), yi = pstd::floor(y);
+    Float dx = x - xi, dy = y - yi;
+    auto texel = [&](int i, int j) {
+        RGB c = image.GetRGB({i, j}, WrapMode::Repeat);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        // LinearColorEncoding decodes bytes with / 255.f even in FP64.
+        if (image.Format() == PixelFormat::U256)
+            return RGB(float(c.r), float(c.g), float(c.b));
+#endif
+        return c;
+    };
+    return (1 - dx) * (1 - dy) * texel(xi, yi) + dx * (1 - dy) * texel(xi + 1, yi) +
+           (1 - dx) * dy * texel(xi, yi + 1) + dx * dy * texel(xi + 1, yi + 1);
+}
+
 inline PBRT_CPU_GPU void NormalMap(const Image &normalMap,
                                    const NormalBumpEvalContext &ctx, Vector3f *dpdu,
                                    Vector3f *dpdv) {
     // Get normalized normal vector from normal map
-    WrapMode2D wrap(WrapMode::Repeat);
-    Point2f uv(ctx.uv[0], 1 - ctx.uv[1]);
-    RGB n = normalMap.BilerpRGB(uv, wrap);
+    RGB n = SampleNormalMap(normalMap, Point2f(ctx.uv[0], 1 - ctx.uv[1]));
     Vector3f ns(2 * n.r - 1, 2 * n.g - 1, 2 * n.b - 1);
     ns = Normalize(ns);
 
     // Transform tangent-space normal to rendering space
     Frame frame = Frame::FromXZ(Normalize(ctx.shading.dpdu), Vector3f(ctx.shading.n));
-    ns = frame.FromLocal(ns);
+    ns = ns.x * frame.x + ns.y * frame.y + ns.z * frame.z;
 
     // Find $\dpdu$ and $\dpdv$ that give shading normal
     Float ulen = Length(ctx.shading.dpdu), vlen = Length(ctx.shading.dpdv);
@@ -505,9 +523,9 @@ class HairMaterial {
             Float a = alpha.Cast<FloatConstantTexture>()->Value();
             Float e = eta.Cast<FloatConstantTexture>()->Value();
             precomputed.Init(e, bm, bn, a);
-            invBetaNPoly = Float(1) / (5.969f - 0.215f * bn + 2.532f * Sqr(bn) -
-                                       10.73f * Pow<3>(bn) + 5.574f * Pow<4>(bn) +
-                                       0.245f * Pow<5>(bn));
+            // Cache the divisor. Multiplying by a rounded reciprocal changes
+            // the lobe probabilities even for a uniform gray material.
+            reflectanceDenom = HairBxDFPrecomputed::ReflectanceDenominator(bn);
         }
         if (sigma_a) {
             constSigmaA.Init(sigma_a);
@@ -547,8 +565,7 @@ class HairMaterial {
             sig_a = ClampZero(constSigmaA.Sample(lambda));
         } else if (sigmaACache == SigmaACache::ConstColor) {
             SampledSpectrum c = Clamp(constColor.Sample(lambda), 0, 1);
-            for (int i = 0; i < NSpectrumSamples; ++i)
-                sig_a[i] = Sqr(std::log(c[i]) * invBetaNPoly);
+            sig_a = HairBxDFPrecomputed::Absorption(c, reflectanceDenom);
         } else {
             sig_a = constMelaninSigmaA.Sample(lambda);
         }
@@ -630,7 +647,7 @@ class HairMaterial {
     HairBxDFPrecomputed precomputed;
     CachedConstSpectrum constSigmaA, constColor;
     RGBUnboundedSpectrum constMelaninSigmaA;
-    Float invBetaNPoly = 0;
+    Float reflectanceDenom = 0;
     SigmaACache sigmaACache = SigmaACache::Dynamic;
     bool hasPrecomputed = false;
     bool needsDifferentials = true;

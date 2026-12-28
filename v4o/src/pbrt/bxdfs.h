@@ -1074,14 +1074,24 @@ class CoatedConductorBxDF : public LayeredBxDF<DielectricBxDF, ConductorBxDF, tr
 
 // Precomputed constant hair parameters shared across intersections
 struct HairBxDFPrecomputed {
-    Float eta = 1.55f, invEta = 1.f / 1.55f, beta_m = 0.3f, beta_n = 0.3f;
-    alignas(16) Float v[4] = {};
-    alignas(16) Float invV[4] = {};
-    alignas(16) Float mpConst[4] = {};
-    alignas(16) Float expNeg2InvV[4] = {};
-    Float s = 0, invS = 0, invSLogisticNorm = 0;
+    Float eta = 1.55f, beta_m = 0.3f, beta_n = 0.3f;
+    Float v[4] = {}, mpConst[4] = {}, expNeg2InvV[4] = {};
+    Float s = 0, cdfNegPi = 0, cdfPosPi = 0;
     Float sin2kAlpha[3] = {}, cos2kAlpha[3] = {};
-    uint8_t smallVMaskBits = 0;
+
+    PBRT_CPU_GPU
+    static Float ReflectanceDenominator(Float beta_n) {
+        return 5.969f - 0.215f * beta_n + 2.532f * Sqr(beta_n) - 10.73f * Pow<3>(beta_n) +
+               5.574f * Pow<4>(beta_n) + 0.245f * Pow<5>(beta_n);
+    }
+
+    PBRT_CPU_GPU
+    static SampledSpectrum Absorption(const SampledSpectrum &c, Float denominator) {
+        SampledSpectrum sigma_a;
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            sigma_a[i] = Sqr(std::log(c[i]) / denominator);
+        return sigma_a;
+    }
 
     PBRT_CPU_GPU
     void Init(Float etaIn, Float betaM, Float betaN, Float alpha);
@@ -1109,106 +1119,7 @@ class alignas(16) HairBxDF {
 
     PBRT_CPU_GPU
     SampledSpectrum f_and_PDF(Vector3f wo, Vector3f wi, Float *pdf,
-                              TransportMode mode = TransportMode::Radiance) const {
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && \
-    defined(__SSE2__) && !defined(PBRT_CONSERVATIVE_FP)
-        Float sinTheta_o = wo.x;
-        Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-        Float sinTheta_i = wi.x;
-        Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-        Float cphi = wo.y * wi.y + wo.z * wi.z;
-        Float sphi = wo.y * wi.z - wo.z * wi.y;
-        Float phi = (cphi != 0 || sphi != 0)
-                        ? std::atan2(sphi, cphi)
-                        : (std::atan2(wi.z, wi.y) - std::atan2(wo.z, wo.y));
-
-        Float sinTheta_t = sinTheta_o * invEta;
-        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-        Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-        Float sinGamma_t = h / etap;
-        Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-        Float gamma_t = SafeASin(sinGamma_t);
-
-        __m128 ap0, ap1, ap2, ap3, apPDF4;
-        ComputeAp4AndPDF(cosTheta_o, cosTheta_t, cosGamma_t, ap0, ap1, ap2, ap3, apPDF4);
-
-        __m128 mpnp = EvalMpNp4(sinTheta_o, cosTheta_o, sinTheta_i, cosTheta_i, phi,
-                                gamma_t);
-        *pdf = HSum4(_mm_mul_ps(mpnp, apPDF4));
-
-        __m128 fvec = CombineApMpNp4(mpnp, ap0, ap1, ap2, ap3);
-        Float absCosWi = AbsCosTheta(wi);
-        if (absCosWi > 0)
-            fvec = _mm_div_ps(fvec, _mm_set1_ps(absCosWi));
-        SampledSpectrum fsum;
-        _mm_storeu_ps(&fsum[0], fvec);
-        DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-        return fsum;
-#else
-        Float sinTheta_o = wo.x;
-        Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-        Float phi_o = std::atan2(wo.z, wo.y);
-
-        Float sinTheta_i = wi.x;
-        Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-        Float phi_i = std::atan2(wi.z, wi.y);
-
-        Float sinTheta_t = sinTheta_o * invEta;
-        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-        Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-        Float sinGamma_t = h / etap;
-        Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-        Float gamma_t = SafeASin(sinGamma_t);
-
-        SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-        pstd::array<SampledSpectrum, pMax + 1> ap = Ap(cosTheta_o, eta, h, T);
-        pstd::array<Float, pMax + 1> apPDF;
-        Float sumY = 0;
-        for (int i = 0; i <= pMax; ++i) {
-            apPDF[i] = ap[i].Average();
-            sumY += apPDF[i];
-        }
-        Float invSumY = 1 / sumY;
-        for (int i = 0; i <= pMax; ++i)
-            apPDF[i] *= invSumY;
-
-        Float phi = phi_i - phi_o;
-        SampledSpectrum fsum(0.);
-        Float pdfSum = 0;
-        for (int p = 0; p < pMax; ++p) {
-            Float sinThetap_o, cosThetap_o;
-            if (p == 0) {
-                sinThetap_o = sinTheta_o * cos2kAlpha[1] - cosTheta_o * sin2kAlpha[1];
-                cosThetap_o = cosTheta_o * cos2kAlpha[1] + sinTheta_o * sin2kAlpha[1];
-            } else if (p == 1) {
-                sinThetap_o = sinTheta_o * cos2kAlpha[0] + cosTheta_o * sin2kAlpha[0];
-                cosThetap_o = cosTheta_o * cos2kAlpha[0] - sinTheta_o * sin2kAlpha[0];
-            } else if (p == 2) {
-                sinThetap_o = sinTheta_o * cos2kAlpha[2] + cosTheta_o * sin2kAlpha[2];
-                cosThetap_o = cosTheta_o * cos2kAlpha[2] - sinTheta_o * sin2kAlpha[2];
-            } else {
-                sinThetap_o = sinTheta_o;
-                cosThetap_o = cosTheta_o;
-            }
-            cosThetap_o = std::abs(cosThetap_o);
-            Float mpnp =
-                MpFast(p, cosTheta_i, cosThetap_o, sinTheta_i, sinThetap_o) *
-                NpFast(phi, p, gamma_t);
-            fsum += mpnp * ap[p];
-            pdfSum += mpnp * apPDF[p];
-        }
-        Float mpMax =
-            MpFast(pMax, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * Inv2Pi;
-        fsum += mpMax * ap[pMax];
-        pdfSum += mpMax * apPDF[pMax];
-
-        if (AbsCosTheta(wi) > 0)
-            fsum /= AbsCosTheta(wi);
-        DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-        *pdf = pdfSum;
-        return fsum;
-#endif
-    }
+                              TransportMode mode = TransportMode::Radiance) const;
 
     PBRT_CPU_GPU
     void Regularize() {}
@@ -1230,25 +1141,25 @@ class alignas(16) HairBxDF {
     // HairBxDF Constants
     static constexpr int pMax = 3;
 
-    // HairBxDF Private Methods
-    PBRT_CPU_GPU static Float Mp(Float cosTheta_i, Float cosTheta_o, Float sinTheta_i,
-                                 Float sinTheta_o, Float v) {
-        Float a = cosTheta_i * cosTheta_o / v, b = sinTheta_i * sinTheta_o / v;
-        Float mp = (v <= .1)
-                       ? (FastExp(LogI0(a) - b - 1 / v + 0.6931f + std::log(1 / (2 * v))))
-                       : (FastExp(-b) * I0(a)) / (std::sinh(1 / v) * 2 * v);
-        DCHECK(!IsInf(mp) && !IsNaN(mp));
-        return mp;
-    }
+    // The longitudinal angles and attenuation for one outgoing direction
+    // are shared by sampling, evaluation and the mixture PDF.
+    struct Lobes {
+        Float sinTheta[pMax + 1], cosTheta[pMax + 1], gamma_t;
+        pstd::array<SampledSpectrum, pMax + 1> ap;
+        pstd::array<Float, pMax + 1> weights;
+    };
 
-    PBRT_CPU_GPU Float MpFast(int p, Float cosTheta_i, Float cosTheta_o, Float sinTheta_i,
-                              Float sinTheta_o) const {
-        Float iv = invV[p];
-        Float a = cosTheta_i * cosTheta_o * iv, b = sinTheta_i * sinTheta_o * iv;
-        Float mp = (v[p] <= .1f) ? FastExp(LogI0(a) - b + mpConst[p])
-                                 : (FastExp(-b) * I0(a) * mpConst[p]);
-        DCHECK(!IsInf(mp) && !IsNaN(mp));
-        return mp;
+    PBRT_CPU_GPU Lobes Prepare(Vector3f wo, bool needPDF) const;
+    PBRT_CPU_GPU SampledSpectrum Evaluate(const Lobes &lobes, Vector3f wi, Float phi,
+                                          Float *pdf, bool needF,
+                                          const Float *samplePhi = nullptr) const;
+
+    PBRT_CPU_GPU Float Mp(int p, Float cosTheta_i, Float cosTheta_o, Float sinTheta_i,
+                         Float sinTheta_o) const {
+        Float v = pre.v[p];
+        Float a = cosTheta_i * cosTheta_o / v, b = sinTheta_i * sinTheta_o / v;
+        return v <= .1 ? FastExp(LogI0(a) - b - 1 / v + 0.6931f + pre.mpConst[p])
+                       : FastExp(-b) * I0(a) / pre.mpConst[p];
     }
 
     PBRT_CPU_GPU static pstd::array<SampledSpectrum, pMax + 1> Ap(Float cosTheta_o,
@@ -1279,163 +1190,18 @@ class alignas(16) HairBxDF {
         return 2 * p * gamma_t - 2 * gamma_o + p * Pi;
     }
 
-    PBRT_CPU_GPU static inline Float Np(Float phi, int p, Float s, Float gamma_o,
-                                        Float gamma_t) {
-        Float dphi = phi - Phi(p, gamma_o, gamma_t);
-        // Remap _dphi_ to $[-\pi,\pi]$
-        while (dphi > Pi)
-            dphi -= 2 * Pi;
-        while (dphi < -Pi)
-            dphi += 2 * Pi;
-
-        return TrimmedLogistic(dphi, s, -Pi, Pi);
-    }
-
-    PBRT_CPU_GPU inline Float NpFast(Float phi, int p, Float gamma_t) const {
+    PBRT_CPU_GPU Float Np(Float phi, int p, Float gamma_t) const {
         Float dphi = phi - Phi(p, gamma_o, gamma_t);
         while (dphi > Pi)
             dphi -= 2 * Pi;
         while (dphi < -Pi)
             dphi += 2 * Pi;
-        Float e = std::exp(-std::abs(dphi) * invS);
-        return e * invSLogisticNorm / Sqr(1 + e);
+        return Logistic(dphi, pre.s) / (pre.cdfPosPi - pre.cdfNegPi);
     }
 
-    PBRT_CPU_GPU
-    pstd::array<Float, pMax + 1> ApPDF(Float cosTheta_o) const;
-
-#if !defined(PBRT_FLOAT_AS_DOUBLE) && !defined(PBRT_IS_GPU_CODE) && \
-    defined(__SSE2__) && !defined(PBRT_CONSERVATIVE_FP)
-    static inline float HSum4(__m128 x) {
-        __m128 shuf = _mm_shuffle_ps(x, x, _MM_SHUFFLE(2, 3, 0, 1));
-        __m128 sums = _mm_add_ps(x, shuf);
-        shuf = _mm_movehl_ps(shuf, sums);
-        return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
-    }
-
-    inline void ComputeAp4(float cosTheta_o, float cosTheta_t, float cosGamma_t,
-                           __m128 &ap0, __m128 &ap1, __m128 &ap2, __m128 &ap3) const {
-        static_assert(NSpectrumSamples == 4 && pMax == 3,
-                      "SIMD HairBxDF requires 4 spectrum samples and pMax == 3");
-        float scale = -2.f * cosGamma_t / cosTheta_t;
-        __m128 sig = _mm_setr_ps(sigma_a[0], sigma_a[1], sigma_a[2], sigma_a[3]);
-        __m128 T = Exp4(_mm_mul_ps(sig, _mm_set1_ps(scale)));
-
-        float f = FrDielectric(cosTheta_o * cosGamma_o, eta);
-        ap0 = _mm_set1_ps(f);
-        ap1 = _mm_mul_ps(_mm_set1_ps(Sqr(1.f - f)), T);
-        __m128 Tf = _mm_mul_ps(T, ap0);
-        ap2 = _mm_mul_ps(ap1, Tf);
-        __m128 denom = _mm_sub_ps(_mm_set1_ps(1.f), Tf);
-        __m128 posMask = _mm_cmpgt_ps(denom, _mm_setzero_ps());
-        __m128 safeDenom = Select4(posMask, denom, _mm_set1_ps(1.f));
-        ap3 = _mm_and_ps(posMask, _mm_div_ps(_mm_mul_ps(ap2, Tf), safeDenom));
-    }
-
-    inline void ComputeAp4AndPDF(float cosTheta_o, float cosTheta_t, float cosGamma_t,
-                                 __m128 &ap0, __m128 &ap1, __m128 &ap2, __m128 &ap3,
-                                 __m128 &apPDF4) const {
-        ComputeAp4(cosTheta_o, cosTheta_t, cosGamma_t, ap0, ap1, ap2, ap3);
-        __m128 t0 = ap0, t1 = ap1, t2 = ap2, t3 = ap3;
-        _MM_TRANSPOSE4_PS(t0, t1, t2, t3);
-        __m128 sum4 = _mm_add_ps(_mm_add_ps(t0, t1), _mm_add_ps(t2, t3));
-        float total = HSum4(sum4);
-        apPDF4 = _mm_mul_ps(sum4, _mm_set1_ps(1.f / total));
-    }
-
-    inline __m128 EvalMp4(float sinTheta_i, float cosTheta_i, __m128 sinThetap_o,
-                          __m128 cosThetap_o) const {
-        __m128 iv = _mm_loadu_ps(invV);
-        __m128 a = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(cosTheta_i), cosThetap_o), iv);
-        __m128 b = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(sinTheta_i), sinThetap_o), iv);
-        __m128 negB = _mm_sub_ps(_mm_setzero_ps(), b);
-        __m128 mc = _mm_loadu_ps(mpConst);
-
-        if (smallVMaskBits == 0) {
-            return _mm_mul_ps(_mm_mul_ps(FastExp4(negB), I0_4(a)), mc);
-        }
-        if (smallVMaskBits == 0xFu) {
-            return FastExp4(_mm_add_ps(_mm_sub_ps(LogI0_4(a), b), mc));
-        }
-
-        // Mixed v <= 0.1 and v > 0.1 lobes: single I0_4, single Log4, single FastExp4!
-        __m128 smallMask =
-            _mm_cmple_ps(_mm_loadu_ps(v), _mm_set1_ps(0.1f));
-        __m128 gt12 = _mm_cmpgt_ps(a, _mm_set1_ps(12.f));
-        __m128 i0 = I0_4(_mm_min_ps(_mm_set1_ps(12.f), a));
-        __m128 aSafe = _mm_max_ps(_mm_set1_ps(12.f), a);
-        __m128 logVal = Log4(Select4(gt12, aSafe, i0));
-        __m128 largeLog = _mm_add_ps(
-            aSafe,
-            _mm_mul_ps(_mm_set1_ps(0.5f),
-                       _mm_add_ps(_mm_sub_ps(_mm_set1_ps(-1.8378770664093453f), logVal),
-                                  _mm_div_ps(_mm_set1_ps(0.125f), aSafe))));
-        __m128 logI0 = Select4(gt12, largeLog, logVal);
-
-        __m128 expArg = Select4(smallMask, _mm_add_ps(_mm_sub_ps(logI0, b), mc), negB);
-        __m128 expVal = FastExp4(expArg);
-        return Select4(smallMask, expVal, _mm_mul_ps(_mm_mul_ps(expVal, i0), mc));
-    }
-
-    inline __m128 EvalNp4(float phi, float gamma_t) const {
-        float twoGo = 2.f * gamma_o;
-        float step = 2.f * gamma_t + Pi;
-        // dphi for p = 0, 1, 2 (lane 3 overwritten with Inv2Pi below)
-        __m128 base = _mm_setr_ps(-twoGo, step - twoGo, 2.f * step - twoGo, 0.f);
-        __m128 dphi = _mm_sub_ps(_mm_set1_ps(phi), base);
-        // Branchless range reduction into [-Pi, Pi]
-        __m128 k = Round4(_mm_mul_ps(dphi, _mm_set1_ps(Inv2Pi)));
-        dphi = _mm_sub_ps(dphi, _mm_mul_ps(k, _mm_set1_ps(2.f * Pi)));
-        __m128 absDphi = _mm_andnot_ps(_mm_set1_ps(-0.0f), dphi);
-        __m128 e = Exp4(_mm_mul_ps(_mm_sub_ps(_mm_setzero_ps(), absDphi),
-                                   _mm_set1_ps(invS)));
-        __m128 onePlusE = _mm_add_ps(_mm_set1_ps(1.f), e);
-        __m128 np = _mm_div_ps(_mm_mul_ps(e, _mm_set1_ps(invSLogisticNorm)),
-                               _mm_mul_ps(onePlusE, onePlusE));
-        // Overwrite lane 3 with Inv2Pi
-        __m128 lane3Mask =
-            _mm_castsi128_ps(_mm_setr_epi32(0, 0, 0, -1));
-        return Select4(lane3Mask, _mm_set1_ps(Inv2Pi), np);
-    }
-
-    inline __m128 EvalMpNp4(float sinTheta_o, float cosTheta_o, float sinTheta_i,
-                            float cosTheta_i, float phi, float gamma_t) const {
-        float s0 = sinTheta_o * cos2kAlpha[1] - cosTheta_o * sin2kAlpha[1];
-        float c0 = cosTheta_o * cos2kAlpha[1] + sinTheta_o * sin2kAlpha[1];
-        float s1 = sinTheta_o * cos2kAlpha[0] + cosTheta_o * sin2kAlpha[0];
-        float c1 = cosTheta_o * cos2kAlpha[0] - sinTheta_o * sin2kAlpha[0];
-        float s2 = sinTheta_o * cos2kAlpha[2] + cosTheta_o * sin2kAlpha[2];
-        float c2 = cosTheta_o * cos2kAlpha[2] - sinTheta_o * sin2kAlpha[2];
-        __m128 sinThetap_o = _mm_setr_ps(s0, s1, s2, sinTheta_o);
-        __m128 cosThetap_o =
-            _mm_andnot_ps(_mm_set1_ps(-0.0f), _mm_setr_ps(c0, c1, c2, cosTheta_o));
-        return _mm_mul_ps(EvalMp4(sinTheta_i, cosTheta_i, sinThetap_o, cosThetap_o),
-                          EvalNp4(phi, gamma_t));
-    }
-
-    static inline __m128 CombineApMpNp4(__m128 mpnp, __m128 ap0, __m128 ap1, __m128 ap2,
-                                        __m128 ap3) {
-        __m128 w0 = _mm_shuffle_ps(mpnp, mpnp, _MM_SHUFFLE(0, 0, 0, 0));
-        __m128 w1 = _mm_shuffle_ps(mpnp, mpnp, _MM_SHUFFLE(1, 1, 1, 1));
-        __m128 w2 = _mm_shuffle_ps(mpnp, mpnp, _MM_SHUFFLE(2, 2, 2, 2));
-        __m128 w3 = _mm_shuffle_ps(mpnp, mpnp, _MM_SHUFFLE(3, 3, 3, 3));
-        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, ap0), _mm_mul_ps(w1, ap1)),
-                          _mm_add_ps(_mm_mul_ps(w2, ap2), _mm_mul_ps(w3, ap3)));
-    }
-#endif
-
-    // HairBxDF Private Members
-    Float v[pMax + 1];
-    Float invV[pMax + 1];
-    Float mpConst[pMax + 1];
-    Float expNeg2InvV[pMax + 1];
-    Float h, eta, invEta;
+    HairBxDFPrecomputed pre;
+    Float h, gamma_o;
     SampledSpectrum sigma_a;
-    Float beta_m, beta_n;
-    Float s, invS, invSLogisticNorm;
-    Float gamma_o, cosGamma_o;
-    Float sin2kAlpha[pMax], cos2kAlpha[pMax];
-    uint8_t smallVMaskBits = 0;
 };
 
 // MeasuredBxDF Definition

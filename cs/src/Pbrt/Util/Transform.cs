@@ -132,10 +132,12 @@ public sealed partial class Transform : IEquatable<Transform>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Point3f ApplyPointCols(in SquareMatrix4 mT, Point3f p)
     {
+        // v4 adds translation last for forward points. Inverse points and
+        // interval transforms intentionally use a different association.
 #if PBRT_FLOAT_AS_DOUBLE
-        Vector256<double> r = (mT.Row(0) * p.x + mT.Row(1) * p.y) + (mT.Row(2) * p.z + mT.Row(3));
+        Vector256<double> r = mT.Row(0) * p.x + mT.Row(1) * p.y + mT.Row(2) * p.z + mT.Row(3);
 #else
-        Vector128<float> r = (mT.Row(0) * p.x + mT.Row(1) * p.y) + (mT.Row(2) * p.z + mT.Row(3));
+        Vector128<float> r = mT.Row(0) * p.x + mT.Row(1) * p.y + mT.Row(2) * p.z + mT.Row(3);
 #endif
         Float wp = r.GetElement(3);
         if (wp == 1)
@@ -416,15 +418,18 @@ public sealed partial class Transform : IEquatable<Transform>
                 Float a, c;
                 a = m[0, 0] * b.pMin.x; c = m[0, 0] * b.pMax.x; Float minX = FMath.Min(a, c), maxX = FMath.Max(a, c);
                 a = m[0, 1] * b.pMin.y; c = m[0, 1] * b.pMax.y; minX += FMath.Min(a, c); maxX += FMath.Max(a, c);
-                a = m[0, 2] * b.pMin.z; c = m[0, 2] * b.pMax.z; minX += FMath.Min(a, c) + m[0, 3]; maxX += FMath.Max(a, c) + m[0, 3];
+                a = m[0, 2] * b.pMin.z; c = m[0, 2] * b.pMax.z; minX += FMath.Min(a, c); maxX += FMath.Max(a, c);
+                minX += m[0, 3]; maxX += m[0, 3];
 
                 a = m[1, 0] * b.pMin.x; c = m[1, 0] * b.pMax.x; Float minY = FMath.Min(a, c), maxY = FMath.Max(a, c);
                 a = m[1, 1] * b.pMin.y; c = m[1, 1] * b.pMax.y; minY += FMath.Min(a, c); maxY += FMath.Max(a, c);
-                a = m[1, 2] * b.pMin.z; c = m[1, 2] * b.pMax.z; minY += FMath.Min(a, c) + m[1, 3]; maxY += FMath.Max(a, c) + m[1, 3];
+                a = m[1, 2] * b.pMin.z; c = m[1, 2] * b.pMax.z; minY += FMath.Min(a, c); maxY += FMath.Max(a, c);
+                minY += m[1, 3]; maxY += m[1, 3];
 
                 a = m[2, 0] * b.pMin.x; c = m[2, 0] * b.pMax.x; Float minZ = FMath.Min(a, c), maxZ = FMath.Max(a, c);
                 a = m[2, 1] * b.pMin.y; c = m[2, 1] * b.pMax.y; minZ += FMath.Min(a, c); maxZ += FMath.Max(a, c);
-                a = m[2, 2] * b.pMin.z; c = m[2, 2] * b.pMax.z; minZ += FMath.Min(a, c) + m[2, 3]; maxZ += FMath.Max(a, c) + m[2, 3];
+                a = m[2, 2] * b.pMin.z; c = m[2, 2] * b.pMax.z; minZ += FMath.Min(a, c); maxZ += FMath.Max(a, c);
+                minZ += m[2, 3]; maxZ += m[2, 3];
 
                 return new Bounds3f(new Point3f(minX, minY, minZ), new Point3f(maxX, maxY, maxZ));
             }
@@ -562,7 +567,11 @@ public sealed partial class Transform : IEquatable<Transform>
     }
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    public Ray ApplyInverse(in Ray r, ref Float tMax) => isIdentity ? r : ApplyInverseRayCols(in mInvT, in r, ref tMax);
+    public Ray ApplyInverse(in Ray r, ref Float tMax) => isIdentity ? r : ApplyInverseInstanceRay(in r, ref tMax);
+
+    // TransformedPrimitive applies the Point3fi offset even for an identity instance.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Ray ApplyInverseInstanceRay(in Ray r, ref Float tMax) => ApplyInverseRayCols(in mInvT, in r, ref tMax);
 
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public RayDifferential ApplyInverse(in RayDifferential r)

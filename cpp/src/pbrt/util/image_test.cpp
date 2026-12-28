@@ -954,6 +954,55 @@ TEST(Image, BilerpFmaParity) {
 }
 #endif
 
+TEST(MIPMap, DisplacementBilinearOrder) {
+    // Geometry uses v4 BilerpChannel order even for an EWA texture with
+    // zero derivatives. Rounding a displacement changes adjacent normals.
+    for (auto filter : {FilterFunction::EWA, FilterFunction::Bilinear,
+                        FilterFunction::Trilinear, FilterFunction::Point}) {
+        pstd::vector<uint8_t> pixels = {21, 141, 202, 106};
+        Image image(pixels, {2, 2}, {"Y"}, ColorEncoding::sRGB);
+        MIPMapFilterOptions opts;
+        opts.filter = filter;
+        MIPMap mip(std::move(image), RGBColorSpace::sRGB, WrapMode::Repeat, Allocator(),
+                   opts);
+        Point2f st(0.5f, 0.453125f);
+        Vector2f zero(0, 0), dx(2, 0), dy(0, 2);
+        const Image &level = mip.GetLevel(0);
+        Float expected = 0.296875f * level.GetChannel({0, 0}, 0) +
+                         0.296875f * level.GetChannel({1, 0}, 0) +
+                         0.203125f * level.GetChannel({0, 1}, 0) +
+                         0.203125f * level.GetChannel({1, 1}, 0);
+        if (filter == FilterFunction::Point)
+            expected = level.GetChannel({1, 0}, 0);
+        EXPECT_EQ(mip.Filter<Float>(st, zero, zero), expected);
+        EXPECT_EQ(mip.Filter<Float>(st, dx, dy), mip.GetLevel(1).GetChannel({0, 0}, 0));
+    }
+}
+
+TEST(MIPMap, ScalarTextureBilinearOrder) {
+    pstd::vector<uint8_t> pixels;
+    for (int i = 0; i < 48; ++i)
+        pixels.push_back(uint8_t((i * 37 + 11) % 256));
+    Image image(pixels, {4, 4}, {"R", "G", "B"}, ColorEncoding::sRGB);
+    MIPMapFilterOptions opts;
+    opts.filter = FilterFunction::Bilinear;
+    MIPMap mip(std::move(image), RGBColorSpace::sRGB, WrapMode::Repeat, Allocator(),
+               opts);
+    // A bump map has nonzero derivatives. Width 0.625 selects level 1.
+    const Image &im = mip.GetLevel(1);
+    for (int i = 1; i < 16; ++i) {
+        Float u = Float(i) / 16, v = Float(7) / 16;
+        Point2f st((u + 0.5f) / 2, (v + 0.5f) / 2);
+        Float sum = 0;
+        for (int c = 0; c < 3; ++c)
+            sum += (1 - u) * (1 - v) * im.GetChannel({0, 0}, c) +
+                   u * (1 - v) * im.GetChannel({1, 0}, c) +
+                   (1 - u) * v * im.GetChannel({0, 1}, c) +
+                   u * v * im.GetChannel({1, 1}, c);
+        EXPECT_EQ(mip.Filter<Float>(st, {0.3125f, 0}, {0, 0.1f}), sum / 3);
+    }
+}
+
 TEST(MIPMap, TrilinearBetweenLevelsZeroAndOne) {
     Image image(PixelFormat::Float, Point2i(4, 1), {"Y"});
     for (int x = 0; x < 4; ++x)

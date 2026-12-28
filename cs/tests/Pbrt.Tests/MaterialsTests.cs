@@ -61,6 +61,30 @@ public class MaterialsTests
     }
 
     [Fact]
+    public void NormalMapRepeat()
+    {
+        // Reference CPU NormalMap, including the uncontracted interpolation.
+        float[] rgb = [0.31f, 0.41f, 0.97f, 0.57f, 0.29f, 0.81f,
+                       0.38f, 0.22f, 0.71f, 0.12f, 0.80f, 0.98f];
+        Image image = new(rgb, new Point2i(2, 2), ["R", "G", "B"]);
+        NormalBumpEvalContext ctx = new();
+        ctx.uv = new Point2f(-0.127f, 1.107f);
+        ctx.shading.n = new Normal3f(0, 0.6f, 0.8f);
+        ctx.shading.dpdu = new Vector3f(2, 0, 0);
+        ctx.shading.dpdv = new Vector3f(0, 4, -3);
+        NormalMap(image, ctx, out Vector3f u, out Vector3f v);
+#if PBRT_FLOAT_AS_DOUBLE
+        Assert.Equal(0.69824568560290523, u.y);
+        Assert.Equal(0.68370308232511801, u.z);
+        Assert.Equal(3.4981348863145527, v.y);
+#else
+        Assert.Equal(0.6982455254f, u.y);
+        Assert.Equal(0.6837029457f, u.z);
+        Assert.Equal(3.498134613f, v.y);
+#endif
+    }
+
+    [Fact]
     public void Diffuse()
     {
         Material m = Create("diffuse", null, P("rgb", "reflectance", 0.5f, 0.5f, 0.5f))!;

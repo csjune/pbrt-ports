@@ -96,7 +96,12 @@ public static partial class Util
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float NoiseWeight(Float t) => t * t * t * (t * (t * 6 - 15) + 10);
+    private static Float NoiseWeight(Float t)
+    {
+        // Keep v4's Pow<5>, Pow<4>, Pow<3> order for bump-map differences.
+        Float t2 = t * t, t4 = t2 * t2;
+        return 6 * (t4 * t) - 15 * t4 + 10 * (t2 * t);
+    }
 
     public static Vector3f DNoise(Point3f p)
     {

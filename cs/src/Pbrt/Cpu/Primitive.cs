@@ -199,10 +199,8 @@ public sealed class TransformedPrimitive : Primitive
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public override bool TryIntersect(in Ray r, Float tMax, out ShapeIntersection si)
     {
-        if (renderFromPrimitive.IsIdentity())
-            return primitive.TryIntersect(in r, tMax, out si);
         // Transform ray to primitive-space and intersect with primitive
-        Ray ray = renderFromPrimitive.ApplyInverse(r, ref tMax);
+        Ray ray = renderFromPrimitive.ApplyInverseInstanceRay(in r, ref tMax);
         if (!primitive.TryIntersect(in ray, tMax, out si))
             return false;
         CHECK_LT((double)si.tHit, 1.001 * tMax);
@@ -219,9 +217,7 @@ public sealed class TransformedPrimitive : Primitive
     [SkipLocalsInit, MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public override bool IntersectP(in Ray r, Float tMax = Infinity)
     {
-        if (renderFromPrimitive.IsIdentity())
-            return primitive.IntersectP(r, tMax);
-        Ray ray = renderFromPrimitive.ApplyInverse(r, ref tMax);
+        Ray ray = renderFromPrimitive.ApplyInverseInstanceRay(in r, ref tMax);
         return primitive.IntersectP(ray, tMax);
     }
 }

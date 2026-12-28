@@ -13,8 +13,6 @@
 // left-to-right (Clang) order.
 
 using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.X86;
 
 namespace Pbrt;
 
@@ -1365,23 +1363,12 @@ public sealed class CoatedConductorBxDF : LayeredBxDF<DielectricBxDFCore, Conduc
 // when beta_m/beta_n/alpha are constant textures, eliminating per-bounce Pow/Sin/Log/Sinh/Exp).
 internal sealed class HairPrecomputedParams
 {
-    public const int pMax = 3;
-
-    public readonly Float beta_m, beta_n, alpha;
-    public readonly Float v0, v1, v2, v3;
-    public readonly Float invV0, invV1, invV2, invV3;
-    public readonly Float mpConst0, mpConst1, mpConst2, mpConst3;
-    public readonly Float expNeg2InvV0, expNeg2InvV1, expNeg2InvV2, expNeg2InvV3;
-    public readonly Float s, invS, invSLogisticNorm, cdfNegPi, cdfPosPi;
-    public readonly Float sin2kAlpha0, sin2kAlpha1, sin2kAlpha2;
-    public readonly Float cos2kAlpha0, cos2kAlpha1, cos2kAlpha2;
-    public readonly Float invSigmaADenom;
-#if !PBRT_FLOAT_AS_DOUBLE
-    private readonly Vector128<float> invVVec, mpConstVec, smallVMask;
-    private readonly Vector128<float> cos2kVec, sin2kVec;
-    private readonly Vector128<float> invSVec, invSLogisticNormVec;
-    private readonly bool allLargeV;
-#endif
+    private const int pMax = 3;
+    public readonly Float beta_m, beta_n, s;
+    public readonly Array4<Float> v;
+    private readonly Array4<Float> mpConst, expNeg2InvV;
+    private readonly Array3<Float> sinAlpha, cosAlpha;
+    private readonly Float cdfNegPi, cdfPosPi, sigmaADenom;
 
     public HairPrecomputedParams(Float beta_m, Float beta_n, Float alpha)
     {
@@ -1389,571 +1376,204 @@ internal sealed class HairPrecomputedParams
         CHECK(beta_n >= 0 && beta_n <= 1);
         this.beta_m = beta_m;
         this.beta_n = beta_n;
-        this.alpha = alpha;
 
-        v0 = Sqr(0.726f * beta_m + 0.812f * Sqr(beta_m) + 3.7f * Pow(beta_m, 20));
-        v1 = (Float)(0.25 * v0);
-        v2 = 4 * v0;
-        v3 = v2;
-
-        invV0 = 1 / v0;
-        invV1 = 1 / v1;
-        invV2 = 1 / v2;
-        invV3 = invV2;
-
-        mpConst0 = ComputeMpConst(v0, invV0);
-        mpConst1 = ComputeMpConst(v1, invV1);
-        mpConst2 = ComputeMpConst(v2, invV2);
-        mpConst3 = mpConst2;
-
-        expNeg2InvV0 = FastExp((float)(-2 * invV0));
-        expNeg2InvV1 = FastExp((float)(-2 * invV1));
-        expNeg2InvV2 = FastExp((float)(-2 * invV2));
-        expNeg2InvV3 = expNeg2InvV2;
+        Float v0 = Sqr(0.726f * beta_m + 0.812f * Sqr(beta_m) + 3.7f * Pow(beta_m, 20));
+        v = new(v0, .25f * v0, 4 * v0, 4 * v0);
+        for (int p = 0; p <= pMax; ++p)
+        {
+            // Cache only subexpressions that preserve v4's rounding order.
+            mpConst[p] = v[p] <= .1 ? FMath.Log(1 / (2 * v[p])) : FMath.Sinh(1 / v[p]) * 2 * v[p];
+            expNeg2InvV[p] = FastExp((float)(-2 / v[p]));
+        }
 
         const Float SqrtPiOver8 = 0.626657069f;
         s = SqrtPiOver8 * (0.265f * beta_n + 1.194f * Sqr(beta_n) + 5.372f * Pow(beta_n, 22));
-        DCHECK(!IsNaN(s));
-        invS = 1 / s;
         cdfNegPi = LogisticCDF(-Pi, s);
         cdfPosPi = LogisticCDF(Pi, s);
-        invSLogisticNorm = invS / (cdfPosPi - cdfNegPi);
 
-        sin2kAlpha0 = FMath.Sin(Radians(alpha));
-        cos2kAlpha0 = SafeSqrt(1 - Sqr(sin2kAlpha0));
-        sin2kAlpha1 = 2 * cos2kAlpha0 * sin2kAlpha0;
-        cos2kAlpha1 = Sqr(cos2kAlpha0) - Sqr(sin2kAlpha0);
-        sin2kAlpha2 = 2 * cos2kAlpha1 * sin2kAlpha1;
-        cos2kAlpha2 = Sqr(cos2kAlpha1) - Sqr(sin2kAlpha1);
-
-        Float sigmaADenom = 5.969f - 0.215f * beta_n + 2.532f * Sqr(beta_n) -
-                            10.73f * Pow(beta_n, 3) + 5.574f * Pow(beta_n, 4) +
-                            0.245f * Pow(beta_n, 5);
-        invSigmaADenom = 1 / sigmaADenom;
-
-#if !PBRT_FLOAT_AS_DOUBLE
-        invVVec = Vector128.Create(invV0, invV1, invV2, invV3);
-        mpConstVec = Vector128.Create(mpConst0, mpConst1, mpConst2, mpConst3);
-        smallVMask = Vector128.LessThanOrEqual(Vector128.Create(v0, v1, v2, v3), Vector128.Create(0.1f));
-        allLargeV = v0 > 0.1f && v1 > 0.1f && v2 > 0.1f && v3 > 0.1f;
-        cos2kVec = Vector128.Create(cos2kAlpha1, cos2kAlpha0, cos2kAlpha2, 1f);
-        sin2kVec = Vector128.Create(-sin2kAlpha1, sin2kAlpha0, sin2kAlpha2, 0f);
-        invSVec = Vector128.Create(invS);
-        invSLogisticNormVec = Vector128.Create(invSLogisticNorm);
-#endif
+        Float sa = FMath.Sin(Radians(alpha)), ca = SafeSqrt(1 - Sqr(sa));
+        Float s2 = 2 * ca * sa, c2 = Sqr(ca) - Sqr(sa);
+        // Reflection, transmission and internal reflection use -2α, α and 4α.
+        sinAlpha = new(-s2, sa, 2 * c2 * s2);
+        cosAlpha = new(c2, ca, Sqr(c2) - Sqr(s2));
+        sigmaADenom = SigmaADenominator(beta_n);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public SampledSpectrum SigmaAFromReflectance(in SampledSpectrum c)
+    internal static Float SigmaADenominator(Float beta_n) =>
+        5.969f - 0.215f * beta_n + 2.532f * Sqr(beta_n) - 10.73f * Pow(beta_n, 3) +
+        5.574f * Pow(beta_n, 4) + 0.245f * Pow(beta_n, 5);
+
+    internal static SampledSpectrum ReflectanceToSigmaA(in SampledSpectrum c, Float denom)
     {
-#if !PBRT_FLOAT_AS_DOUBLE
-        Vector128<float> scaled = SimdLog4(c.v) * Vector128.Create(invSigmaADenom);
-        return new SampledSpectrum(scaled * scaled);
-#else
         SampledSpectrum sigma_a = default;
         for (int i = 0; i < NSpectrumSamples; ++i)
-            sigma_a[i] = Sqr(FMath.Log(c[i]) * invSigmaADenom);
+            sigma_a[i] = Sqr(FMath.Log(c[i]) / denom);
         return sigma_a;
-#endif
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float ComputeMpConst(Float v, Float invV) =>
-        (v <= (Float)0.1)
-            ? (-invV + 0.6931f + FMath.Log((Float)0.5 * invV))
-            : (1 / (FMath.Sinh(invV) * 2 * v));
+    public SampledSpectrum SigmaAFromReflectance(in SampledSpectrum c) =>
+        ReflectanceToSigmaA(in c, sigmaADenom);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float ComputeDeltaPhi(Vector3f wo, Vector3f wi)
+    private struct Lobes
     {
-        Float sinPhi = wi.z * wo.y - wi.y * wo.z;
-        Float cosPhi = wi.y * wo.y + wi.z * wo.z;
-        return (sinPhi != 0 || cosPhi != 0)
-            ? FMath.Atan2(sinPhi, cosPhi)
-            : (FMath.Atan2(wi.z, wi.y) - FMath.Atan2(wo.z, wo.y));
+        public Array4<Float> sinTheta, cosTheta, weights;
+        public Array4<SampledSpectrum> ap;
+        public Float gamma_t;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float Phi(int p, Float gamma_o, Float gamma_t) => 2 * p * gamma_t - 2 * gamma_o + p * Pi;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Float SampleTrimmedLogisticPi(Float u)
+    private static Float PathLength(Float h, Float eta, Float so, Float co, out Float sinGamma_t)
     {
-        u = Lerp(u, cdfNegPi, cdfPosPi);
-        Float x = -s * FMath.Log(1 / u - 1);
-        DCHECK(!IsNaN(x));
-        return Clamp(x, -Pi, Pi);
+        Float cosTheta_t = SafeSqrt(1 - Sqr(so / eta));
+        Float etap = SafeSqrt(Sqr(eta) - Sqr(so)) / co;
+        sinGamma_t = h / etap;
+        return 2 * SafeSqrt(1 - Sqr(sinGamma_t)) / cosTheta_t;
     }
 
-#if !PBRT_FLOAT_AS_DOUBLE
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<float> I0_4(Vector128<float> x)
+    private static void Attenuation(Float f, in SampledSpectrum sigma_a, Float distance,
+                                    out Array4<SampledSpectrum> ap)
     {
-        Vector128<float> x2 = x * x;
-        Vector128<float> val = Vector128.Create((float)(1.0 / 34519618525593600.0));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 106542032486400.0)));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 416179814400.0)));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 2123366400.0)));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 14745600.0)));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 147456.0)));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 2304.0)));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 64.0)));
-        val = SimdFma(x2, val, Vector128.Create((float)(1.0 / 4.0)));
-        val = SimdFma(x2, val, Vector128.Create(1.0f));
-        return val;
+        SampledSpectrum t = default;
+        for (int i = 0; i < NSpectrumSamples; ++i)
+            t[i] = FMath.Exp(-sigma_a[i] * distance);
+        ap = default;
+        ap[0] = new SampledSpectrum(f);
+        ap[1] = Sqr(1 - f) * t;
+        ap[2] = ap[1] * t * f;
+        SampledSpectrum denom = 1 - t * f;
+        if (denom.IsNonZero())
+            ap[3] = ap[2] * f * t / denom;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ComputeAp4(float cosTheta_o, float eta, float cosGamma_o, Vector128<float> T,
-                                   out Vector128<float> ap0, out Vector128<float> ap1,
-                                   out Vector128<float> ap2, out Vector128<float> ap3)
+    private void Prepare(Float h, Float eta, Float cosGamma_o, in SampledSpectrum sigma_a,
+                         Vector3f wo, bool needPDF, out Lobes l)
     {
-        float f = FrDielectric(cosTheta_o * cosGamma_o, eta);
-        Vector128<float> fVec = Vector128.Create(f);
-        ap0 = fVec;
-        float omf = 1f - f;
-        ap1 = Vector128.Create(omf * omf) * T;
-        Vector128<float> tf = T * fVec;
-        ap2 = ap1 * tf;
-        Vector128<float> oneMinusTf = Vector128.Create(1f) - tf;
-        ap3 = Vector128.ConditionalSelect(
-            Vector128.GreaterThan(oneMinusTf, Vector128<float>.Zero),
-            (ap2 * tf) / oneMinusTf,
-            Vector128<float>.Zero);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Vector128<float> EvalWeights4(float cosTheta_i, float sinTheta_i,
-                                          Vector128<float> cVec, Vector128<float> sVec,
-                                          float phi, float gamma_o, float gamma_t)
-    {
-        Vector128<float> a = (Vector128.Create(cosTheta_i) * cVec) * invVVec;
-        Vector128<float> b = (Vector128.Create(sinTheta_i) * sVec) * invVVec;
-        Vector128<float> mp;
-        if (allLargeV)
+        l = default;
+        Float so = wo.x, co = SafeSqrt(1 - Sqr(so));
+        for (int p = 0; p < pMax; ++p)
         {
-            mp = SimdFastExp4(-b) * (I0_4(a) * mpConstVec);
+            l.sinTheta[p] = so * cosAlpha[p] + co * sinAlpha[p];
+            l.cosTheta[p] = FMath.Abs(co * cosAlpha[p] - so * sinAlpha[p]);
         }
-        else
+        l.sinTheta[pMax] = so;
+        l.cosTheta[pMax] = co;
+
+        Float distance = PathLength(h, eta, so, co, out Float sinGamma_t);
+        l.gamma_t = SafeASin(sinGamma_t);
+        Float f = FrDielectric(co * cosGamma_o, eta);
+        Attenuation(f, in sigma_a, distance, out l.ap);
+        if (!needPDF)
+            return;
+
+        // ApPDF reconstructs the sine from the cosine. A different rounding
+        // here shifts the CDF used to remap the azimuth sample.
+        Float pdfDistance = PathLength(h, eta, SafeSqrt(1 - Sqr(co)), co, out _);
+        Array4<SampledSpectrum> pdfAp = default;
+        if (pdfDistance != distance)
+            Attenuation(f, in sigma_a, pdfDistance, out pdfAp);
+        Float sum = 0;
+        for (int p = 0; p <= pMax; ++p)
         {
-            Vector128<float> twelve = Vector128.Create(12f);
-            Vector128<float> maskGt12 = Vector128.GreaterThan(a, twelve);
-            Vector128<float> aSmall = SimdMin(a, twelve);
-            Vector128<float> aLarge = SimdMax(a, twelve);
-            Vector128<float> i0Val = I0_4(aSmall);
-            Vector128<float> logArg = Vector128.ConditionalSelect(maskGt12, aLarge, i0Val);
-            Vector128<float> logVal = SimdLog4(logArg);
-            // For a > 12: a + 0.5 * (-ln(2*pi) - ln(a) + 1 / (8*a))
-            Vector128<float> largeLogI0 = SimdFma(
-                Vector128.Create(0.5f),
-                (Vector128.Create(-1.8378770664093453f) - logVal) + Vector128.Create(0.125f) / aLarge,
-                aLarge);
-            Vector128<float> logI0 = Vector128.ConditionalSelect(maskGt12, largeLogI0, logVal);
-
-            Vector128<float> expArg = Vector128.ConditionalSelect(smallVMask, (logI0 - b) + mpConstVec, -b);
-            Vector128<float> mult = Vector128.ConditionalSelect(smallVMask, Vector128.Create(1f), i0Val * mpConstVec);
-            mp = SimdFastExp4(expArg) * mult;
+            l.weights[p] = (pdfDistance == distance ? l.ap[p] : pdfAp[p]).Average();
+            sum += l.weights[p];
         }
-
-        Vector128<float> dphi = Vector128.Create(phi + 2f * gamma_o) -
-                                Vector128.Create(0f, 1f, 2f, 0f) * Vector128.Create(2f * gamma_t + Pi);
-        dphi = SimdFma(Vector128.Round(dphi * Vector128.Create(Inv2Pi)), Vector128.Create(-2f * Pi), dphi);
-        Vector128<float> e = SimdExp4(-Vector128.Abs(dphi) * invSVec);
-        Vector128<float> onePlusE = Vector128.Create(1f) + e;
-        Vector128<float> np = (e * invSLogisticNormVec) / (onePlusE * onePlusE);
-        np = np.WithElement(3, Inv2Pi);
-
-        return mp * np;
+        for (int p = 0; p <= pMax; ++p)
+            l.weights[p] /= sum;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<float> CombineAp4(Vector128<float> wVec,
-                                               Vector128<float> ap0, Vector128<float> ap1,
-                                               Vector128<float> ap2, Vector128<float> ap3)
+    private Float Mp(int p, Float ci, Float co, Float si, Float so)
     {
-        Vector128<float> w0, w1, w2, w3;
-        if (Sse.IsSupported)
-        {
-            w0 = Sse.Shuffle(wVec, wVec, 0x00);
-            w1 = Sse.Shuffle(wVec, wVec, 0x55);
-            w2 = Sse.Shuffle(wVec, wVec, 0xAA);
-            w3 = Sse.Shuffle(wVec, wVec, 0xFF);
-        }
-        else
-        {
-            w0 = Vector128.Create(wVec.GetElement(0));
-            w1 = Vector128.Create(wVec.GetElement(1));
-            w2 = Vector128.Create(wVec.GetElement(2));
-            w3 = Vector128.Create(wVec.GetElement(3));
-        }
-        Vector128<float> sum = w0 * ap0;
-        sum = SimdFma(w1, ap1, sum);
-        sum = SimdFma(w2, ap2, sum);
-        sum = SimdFma(w3, ap3, sum);
-        return sum;
+        Float a = ci * co / v[p], b = si * so / v[p];
+        return v[p] <= .1 ? FastExp((float)(LogI0(a) - b - 1 / v[p] + 0.6931f + mpConst[p]))
+                          : FastExp((float)-b) * I0(a) / mpConst[p];
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<float> ComputeApSums4(Vector128<float> ap0, Vector128<float> ap1,
-                                                   Vector128<float> ap2, Vector128<float> ap3)
-    {
-        if (Sse3.IsSupported)
-        {
-            Vector128<float> s01 = Sse3.HorizontalAdd(ap0, ap1);
-            Vector128<float> s23 = Sse3.HorizontalAdd(ap2, ap3);
-            return Sse3.HorizontalAdd(s01, s23);
-        }
-        return Vector128.Create(Vector128.Sum(ap0), Vector128.Sum(ap1),
-                                Vector128.Sum(ap2), Vector128.Sum(ap3));
-    }
-#else
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Float MpFast(Float v, Float iv, Float mpC, Float cosTheta_i, Float cosTheta_o,
-                                Float sinTheta_i, Float sinTheta_o)
-    {
-        Float a = cosTheta_i * cosTheta_o * iv;
-        Float b = sinTheta_i * sinTheta_o * iv;
-        Float mp = (v <= (Float)0.1)
-            ? FastExp((float)(LogI0(a) - b + mpC))
-            : (FastExp((float)-b) * I0(a) * mpC);
-        DCHECK(!IsInf(mp) && !IsNaN(mp));
-        return mp;
-    }
+    private static Float Phi(int p, Float gamma_o, Float gamma_t) =>
+        2 * p * gamma_t - 2 * gamma_o + p * Pi;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Float NpFast(Float phi, int p, Float gamma_o, Float gamma_t)
+    private Float Np(Float dphi)
     {
-        Float dphi = phi - Phi(p, gamma_o, gamma_t);
         while (dphi > Pi)
             dphi -= 2 * Pi;
         while (dphi < -Pi)
             dphi += 2 * Pi;
-        Float e = FMath.Exp(-FMath.Abs(dphi) * invS);
-        return e * invSLogisticNorm / Sqr(1 + e);
+        return Logistic(dphi, s) / (cdfPosPi - cdfNegPi);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ComputeAp(Float cosTheta_o, Float eta, Float cosGamma_o, in SampledSpectrum T,
-                                  out SampledSpectrum ap0, out SampledSpectrum ap1,
-                                  out SampledSpectrum ap2, out SampledSpectrum ap3)
+    private SampledSpectrum Evaluate(in Lobes l, Float gamma_o, Vector3f wi, Float phi,
+                                      bool needF, bool needPDF, out Float pdf, Float? samplePhi = null)
     {
-        Float cosTheta = cosTheta_o * cosGamma_o;
-        Float f = FrDielectric(cosTheta, eta);
-        ap0 = new SampledSpectrum(f);
-        ap1 = Sqr(1 - f) * T;
-        SampledSpectrum tf = T * f;
-        ap2 = ap1 * tf;
-        SampledSpectrum oneMinusTf = 1 - tf;
-        ap3 = oneMinusTf.IsNonZero() ? (ap2 * tf / oneMinusTf) : default;
+        Float si = wi.x, ci = SafeSqrt(1 - Sqr(si));
+        SampledSpectrum fsum = default;
+        pdf = 0;
+        for (int p = 0; p <= pMax; ++p)
+        {
+            Float mp = Mp(p, ci, l.cosTheta[p], si, l.sinTheta[p]);
+            if (p == pMax)
+            {
+                if (needF)
+                    fsum += mp * l.ap[p] / (2 * Pi);
+                if (needPDF)
+                    pdf += mp * l.weights[p] * (1 / (2 * Pi));
+            }
+            else
+            {
+                Float center = Phi(p, gamma_o, l.gamma_t);
+                Float np = Np(phi - center);
+                if (needF)
+                    fsum += mp * l.ap[p] * np;
+                if (needPDF)
+                    pdf += mp * l.weights[p] * (samplePhi.HasValue ? Np(samplePhi.Value - center) : np);
+            }
+        }
+        if (needF && AbsCosTheta(wi) > 0)
+            fsum /= AbsCosTheta(wi);
+        return fsum;
     }
-#endif
+
+    private static Float DeltaPhi(Vector3f wo, Vector3f wi) =>
+        FMath.Atan2(wi.z, wi.y) - FMath.Atan2(wo.z, wo.y);
 
     public SampledSpectrum EvalF(Float h, Float eta, Float gamma_o, Float cosGamma_o, in SampledSpectrum sigma_a,
                                  Vector3f wo, Vector3f wi)
     {
-        Float sinTheta_o = wo.x;
-        Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-        Float sinTheta_i = wi.x;
-        Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-        Float phi = ComputeDeltaPhi(wo, wi);
-
-        Float sinTheta_t = sinTheta_o / eta;
-        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-
-        Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-        Float sinGamma_t = h / etap;
-        Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-        Float gamma_t = SafeASin(sinGamma_t);
-
-#if !PBRT_FLOAT_AS_DOUBLE
-        Vector128<float> T = SimdExp4(-sigma_a.v * Vector128.Create(2f * cosGamma_t / cosTheta_t));
-        ComputeAp4(cosTheta_o, eta, cosGamma_o, T, out Vector128<float> ap0, out Vector128<float> ap1,
-                   out Vector128<float> ap2, out Vector128<float> ap3);
-
-        Vector128<float> vSinO = Vector128.Create(sinTheta_o);
-        Vector128<float> vCosO = Vector128.Create(cosTheta_o);
-        Vector128<float> sVec = SimdFma(vSinO, cos2kVec, vCosO * sin2kVec);
-        Vector128<float> cVec = Vector128.Abs(SimdFma(vCosO, cos2kVec, -vSinO * sin2kVec));
-
-        Vector128<float> wVec = EvalWeights4(cosTheta_i, sinTheta_i, cVec, sVec, phi, gamma_o, gamma_t);
-        Vector128<float> fsumV = CombineAp4(wVec, ap0, ap1, ap2, ap3);
-        float absCosI = AbsCosTheta(wi);
-        if (absCosI > 0)
-            fsumV /= Vector128.Create(absCosI);
-        SampledSpectrum fsum = new(fsumV);
-#else
-        SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-        ComputeAp(cosTheta_o, eta, cosGamma_o, in T, out SampledSpectrum ap0, out SampledSpectrum ap1,
-                  out SampledSpectrum ap2, out SampledSpectrum ap3);
-
-        Float s0 = sinTheta_o * cos2kAlpha1 - cosTheta_o * sin2kAlpha1;
-        Float c0 = FMath.Abs(cosTheta_o * cos2kAlpha1 + sinTheta_o * sin2kAlpha1);
-        Float s1 = sinTheta_o * cos2kAlpha0 + cosTheta_o * sin2kAlpha0;
-        Float c1 = FMath.Abs(cosTheta_o * cos2kAlpha0 - sinTheta_o * sin2kAlpha0);
-        Float s2 = sinTheta_o * cos2kAlpha2 + cosTheta_o * sin2kAlpha2;
-        Float c2 = FMath.Abs(cosTheta_o * cos2kAlpha2 - sinTheta_o * sin2kAlpha2);
-
-        SampledSpectrum fsum =
-            (MpFast(v0, invV0, mpConst0, cosTheta_i, c0, sinTheta_i, s0) * NpFast(phi, 0, gamma_o, gamma_t)) * ap0 +
-            (MpFast(v1, invV1, mpConst1, cosTheta_i, c1, sinTheta_i, s1) * NpFast(phi, 1, gamma_o, gamma_t)) * ap1 +
-            (MpFast(v2, invV2, mpConst2, cosTheta_i, c2, sinTheta_i, s2) * NpFast(phi, 2, gamma_o, gamma_t)) * ap2 +
-            (MpFast(v3, invV3, mpConst3, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * Inv2Pi) * ap3;
-
-        if (AbsCosTheta(wi) > 0)
-            fsum /= AbsCosTheta(wi);
-#endif
-        DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-        return fsum;
+        Prepare(h, eta, cosGamma_o, in sigma_a, wo, false, out var l);
+        return Evaluate(in l, gamma_o, wi, DeltaPhi(wo, wi), true, false, out _);
     }
 
     public SampledSpectrum EvalFAndPDF(Float h, Float eta, Float gamma_o, Float cosGamma_o, in SampledSpectrum sigma_a,
                                        Vector3f wo, Vector3f wi, out Float pdf)
     {
-        Float sinTheta_o = wo.x;
-        Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-        Float sinTheta_i = wi.x;
-        Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-        Float phi = ComputeDeltaPhi(wo, wi);
-
-        Float sinTheta_t = sinTheta_o / eta;
-        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-
-        Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-        Float sinGamma_t = h / etap;
-        Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-        Float gamma_t = SafeASin(sinGamma_t);
-
-#if !PBRT_FLOAT_AS_DOUBLE
-        Vector128<float> T = SimdExp4(-sigma_a.v * Vector128.Create(2f * cosGamma_t / cosTheta_t));
-        ComputeAp4(cosTheta_o, eta, cosGamma_o, T, out Vector128<float> ap0, out Vector128<float> ap1,
-                   out Vector128<float> ap2, out Vector128<float> ap3);
-
-        Vector128<float> vSinO = Vector128.Create(sinTheta_o);
-        Vector128<float> vCosO = Vector128.Create(cosTheta_o);
-        Vector128<float> sVec = SimdFma(vSinO, cos2kVec, vCosO * sin2kVec);
-        Vector128<float> cVec = Vector128.Abs(SimdFma(vCosO, cos2kVec, -vSinO * sin2kVec));
-
-        Vector128<float> wVec = EvalWeights4(cosTheta_i, sinTheta_i, cVec, sVec, phi, gamma_o, gamma_t);
-        Vector128<float> yVec = ComputeApSums4(ap0, ap1, ap2, ap3);
-        pdf = Vector128.Dot(wVec, yVec) / Vector128.Sum(yVec);
-
-        Vector128<float> fsumV = CombineAp4(wVec, ap0, ap1, ap2, ap3);
-        float absCosI = AbsCosTheta(wi);
-        if (absCosI > 0)
-            fsumV /= Vector128.Create(absCosI);
-        SampledSpectrum fsum = new(fsumV);
-#else
-        SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-        ComputeAp(cosTheta_o, eta, cosGamma_o, in T, out SampledSpectrum ap0, out SampledSpectrum ap1,
-                  out SampledSpectrum ap2, out SampledSpectrum ap3);
-
-        Float y0 = ap0.Average(), y1 = ap1.Average(), y2 = ap2.Average(), y3 = ap3.Average();
-        Float invSumY = 1 / (y0 + y1 + y2 + y3);
-
-        Float s0 = sinTheta_o * cos2kAlpha1 - cosTheta_o * sin2kAlpha1;
-        Float c0 = FMath.Abs(cosTheta_o * cos2kAlpha1 + sinTheta_o * sin2kAlpha1);
-        Float s1 = sinTheta_o * cos2kAlpha0 + cosTheta_o * sin2kAlpha0;
-        Float c1 = FMath.Abs(cosTheta_o * cos2kAlpha0 - sinTheta_o * sin2kAlpha0);
-        Float s2 = sinTheta_o * cos2kAlpha2 + cosTheta_o * sin2kAlpha2;
-        Float c2 = FMath.Abs(cosTheta_o * cos2kAlpha2 - sinTheta_o * sin2kAlpha2);
-
-        Float w0 = MpFast(v0, invV0, mpConst0, cosTheta_i, c0, sinTheta_i, s0) * NpFast(phi, 0, gamma_o, gamma_t);
-        Float w1 = MpFast(v1, invV1, mpConst1, cosTheta_i, c1, sinTheta_i, s1) * NpFast(phi, 1, gamma_o, gamma_t);
-        Float w2 = MpFast(v2, invV2, mpConst2, cosTheta_i, c2, sinTheta_i, s2) * NpFast(phi, 2, gamma_o, gamma_t);
-        Float w3 = MpFast(v3, invV3, mpConst3, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * Inv2Pi;
-
-        pdf = (w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3) * invSumY;
-        SampledSpectrum fsum = w0 * ap0 + w1 * ap1 + w2 * ap2 + w3 * ap3;
-
-        if (AbsCosTheta(wi) > 0)
-            fsum /= AbsCosTheta(wi);
-#endif
-        DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-        return fsum;
+        Prepare(h, eta, cosGamma_o, in sigma_a, wo, true, out var l);
+        return Evaluate(in l, gamma_o, wi, DeltaPhi(wo, wi), true, true, out pdf);
     }
 
     public BSDFSample EvalSampleF(Float h, Float eta, Float gamma_o, Float cosGamma_o, in SampledSpectrum sigma_a,
                                   Vector3f wo, Float uc, Point2f u)
     {
-        Float sinTheta_o = wo.x;
-        Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-        Float phi_o = FMath.Atan2(wo.z, wo.y);
-
-        // Compute refracted ray terms & Ap/ApPDF ONCE (reused for both sampling and f!)
-        Float sinTheta_t = sinTheta_o / eta;
-        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-        Float etap = SafeSqrt(Sqr(eta) - Sqr(sinTheta_o)) / cosTheta_o;
-        Float sinGamma_t = h / etap;
-        Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-        Float gamma_t = SafeASin(sinGamma_t);
-
-#if !PBRT_FLOAT_AS_DOUBLE
-        Vector128<float> T = SimdExp4(-sigma_a.v * Vector128.Create(2f * cosGamma_t / cosTheta_t));
-        ComputeAp4(cosTheta_o, eta, cosGamma_o, T, out Vector128<float> ap0, out Vector128<float> ap1,
-                   out Vector128<float> ap2, out Vector128<float> ap3);
-
-        Vector128<float> yVec = ComputeApSums4(ap0, ap1, ap2, ap3);
-        Vector128<float> apPdfVec = yVec / Vector128.Create(Vector128.Sum(yVec));
-        Array4<Float> apPDF = default;
-        apPDF[0] = apPdfVec.GetElement(0);
-        apPDF[1] = apPdfVec.GetElement(1);
-        apPDF[2] = apPdfVec.GetElement(2);
-        apPDF[3] = apPdfVec.GetElement(3);
-
-        int p = SampleDiscrete(apPDF, uc, out _, out uc);
-
-        Vector128<float> vSinO = Vector128.Create(sinTheta_o);
-        Vector128<float> vCosO = Vector128.Create(cosTheta_o);
-        Vector128<float> sVec = SimdFma(vSinO, cos2kVec, vCosO * sin2kVec);
-        Vector128<float> cVec = Vector128.Abs(SimdFma(vCosO, cos2kVec, -vSinO * sin2kVec));
-
-        float sinThetap_o = sVec.GetElement(p);
-        float cosThetap_o = cVec.GetElement(p);
-        float vp, expP;
-        switch (p)
-        {
-            case 0: vp = v0; expP = expNeg2InvV0; break;
-            case 1: vp = v1; expP = expNeg2InvV1; break;
-            case 2: vp = v2; expP = expNeg2InvV2; break;
-            default: vp = v3; expP = expNeg2InvV3; break;
-        }
-
-        // Sample $M_p$ to compute $\theta_i$
-        float cosTheta = 1f + vp * MathF.Log(MathF.Max(u[0], 1e-5f) + (1f - u[0]) * expP);
-        float sinTheta = SafeSqrt(1f - Sqr(cosTheta));
-        float cosPhi = MathF.Cos(2f * Pi * u[1]);
-        float sinTheta_i = -cosTheta * sinThetap_o + sinTheta * cosPhi * cosThetap_o;
-        float cosTheta_i = SafeSqrt(1f - Sqr(sinTheta_i));
-
-        // Sample $N_p$ to compute $\Delta\phi$
-        float dphi = (p < pMax) ? (Phi(p, gamma_o, gamma_t) + SampleTrimmedLogisticPi(uc)) : (2f * Pi * uc);
-
-        // Compute _wi_ from sampled hair scattering angles
-        float phi_i = phi_o + dphi;
-        (float sinPhi_i, float cosPhi_i) = MathF.SinCos(phi_i);
-        Vector3f wi = new(sinTheta_i, cosTheta_i * cosPhi_i, cosTheta_i * sinPhi_i);
-
-        // Single-pass 4-lobe SIMD evaluation of BOTH fsum and pdf
-        Vector128<float> wVec = EvalWeights4(cosTheta_i, sinTheta_i, cVec, sVec, dphi, gamma_o, gamma_t);
-        float pdf = Vector128.Dot(wVec, apPdfVec);
-        Vector128<float> fsumV = CombineAp4(wVec, ap0, ap1, ap2, ap3);
-        float absCosI = AbsCosTheta(wi);
-        if (absCosI > 0)
-            fsumV /= Vector128.Create(absCosI);
-        SampledSpectrum fsum = new(fsumV);
-#else
-        SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-        ComputeAp(cosTheta_o, eta, cosGamma_o, in T, out SampledSpectrum ap0, out SampledSpectrum ap1,
-                  out SampledSpectrum ap2, out SampledSpectrum ap3);
-
-        Float y0 = ap0.Average(), y1 = ap1.Average(), y2 = ap2.Average(), y3 = ap3.Average();
-        Float invSumY = 1 / (y0 + y1 + y2 + y3);
-        Array4<Float> apPDF = default;
-        apPDF[0] = y0 * invSumY;
-        apPDF[1] = y1 * invSumY;
-        apPDF[2] = y2 * invSumY;
-        apPDF[3] = y3 * invSumY;
-
-        int p = SampleDiscrete(apPDF, uc, out _, out uc);
-
-        Float s0 = sinTheta_o * cos2kAlpha1 - cosTheta_o * sin2kAlpha1;
-        Float c0 = FMath.Abs(cosTheta_o * cos2kAlpha1 + sinTheta_o * sin2kAlpha1);
-        Float s1 = sinTheta_o * cos2kAlpha0 + cosTheta_o * sin2kAlpha0;
-        Float c1 = FMath.Abs(cosTheta_o * cos2kAlpha0 - sinTheta_o * sin2kAlpha0);
-        Float s2 = sinTheta_o * cos2kAlpha2 + cosTheta_o * sin2kAlpha2;
-        Float c2 = FMath.Abs(cosTheta_o * cos2kAlpha2 - sinTheta_o * sin2kAlpha2);
-
-        Float sinThetap_o, cosThetap_o, vp, expP;
-        switch (p)
-        {
-            case 0: sinThetap_o = s0; cosThetap_o = c0; vp = v0; expP = expNeg2InvV0; break;
-            case 1: sinThetap_o = s1; cosThetap_o = c1; vp = v1; expP = expNeg2InvV1; break;
-            case 2: sinThetap_o = s2; cosThetap_o = c2; vp = v2; expP = expNeg2InvV2; break;
-            default: sinThetap_o = sinTheta_o; cosThetap_o = cosTheta_o; vp = v3; expP = expNeg2InvV3; break;
-        }
-
-        // Sample $M_p$ to compute $\theta_i$
-        Float cosTheta = 1 + vp * FMath.Log(FMath.Max(u[0], (Float)1e-5) + (1 - u[0]) * expP);
+        Prepare(h, eta, cosGamma_o, in sigma_a, wo, true, out var l);
+        int p = SampleDiscrete(l.weights, uc, out _, out uc);
+        Float cosTheta = 1 + v[p] * FMath.Log(Max(u[0], (Float)1e-5) + (1 - u[0]) * expNeg2InvV[p]);
         Float sinTheta = SafeSqrt(1 - Sqr(cosTheta));
-        Float cosPhi = FMath.Cos(2 * Pi * u[1]);
-        Float sinTheta_i = -cosTheta * sinThetap_o + sinTheta * cosPhi * cosThetap_o;
+        Float sinTheta_i = -cosTheta * l.sinTheta[p] + sinTheta * FMath.Cos(2 * Pi * u[1]) * l.cosTheta[p];
         Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
 
-        // Sample $N_p$ to compute $\Delta\phi$
-        Float dphi = (p < pMax) ? (Phi(p, gamma_o, gamma_t) + SampleTrimmedLogisticPi(uc)) : (2 * Pi * uc);
-
-        // Compute _wi_ from sampled hair scattering angles
-        Float phi_i = phi_o + dphi;
-        (Float sinPhi_i, Float cosPhi_i) = BxdfMath.SinCos(phi_i);
-        Vector3f wi = new(sinTheta_i, cosTheta_i * cosPhi_i, cosTheta_i * sinPhi_i);
-
-        // Single-pass evaluation of BOTH fsum and pdf (eliminates redundant f(wo, wi)!)
-        Float w0 = MpFast(v0, invV0, mpConst0, cosTheta_i, c0, sinTheta_i, s0) * NpFast(dphi, 0, gamma_o, gamma_t);
-        Float w1 = MpFast(v1, invV1, mpConst1, cosTheta_i, c1, sinTheta_i, s1) * NpFast(dphi, 1, gamma_o, gamma_t);
-        Float w2 = MpFast(v2, invV2, mpConst2, cosTheta_i, c2, sinTheta_i, s2) * NpFast(dphi, 2, gamma_o, gamma_t);
-        Float w3 = MpFast(v3, invV3, mpConst3, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * Inv2Pi;
-
-        Float pdf = w0 * apPDF[0] + w1 * apPDF[1] + w2 * apPDF[2] + w3 * apPDF[3];
-        SampledSpectrum fsum = w0 * ap0 + w1 * ap1 + w2 * ap2 + w3 * ap3;
-
-        if (AbsCosTheta(wi) > 0)
-            fsum /= AbsCosTheta(wi);
-#endif
-        DCHECK(!IsInf(fsum.Average()) && !IsNaN(fsum.Average()));
-        return new BSDFSample(fsum, wi, pdf, BxDFFlags.GlossyReflection);
+        Float dphi = p < pMax
+            ? Phi(p, gamma_o, l.gamma_t) + Clamp(SampleLogistic(Lerp(uc, cdfNegPi, cdfPosPi), s), -Pi, Pi)
+            : 2 * Pi * uc;
+        Float phi_o = FMath.Atan2(wo.z, wo.y), phi_i = phi_o + dphi;
+        Vector3f wi = new(sinTheta_i, cosTheta_i * FMath.Cos(phi_i), cosTheta_i * FMath.Sin(phi_i));
+        // The PDF uses the sampled angle. Evaluate f at the actual direction.
+        Float phi = FMath.Atan2(wi.z, wi.y) - phi_o;
+        var f = Evaluate(in l, gamma_o, wi, phi, true, true, out Float pdf, dphi);
+        return new BSDFSample(f, wi, pdf, BxDFFlags.GlossyReflection);
     }
 
     public Float EvalPDF(Float h, Float eta, Float gamma_o, Float cosGamma_o, in SampledSpectrum sigma_a,
                          Vector3f wo, Vector3f wi)
     {
-        Float sinTheta_o = wo.x;
-        Float cosTheta_o = SafeSqrt(1 - Sqr(sinTheta_o));
-        Float sinTheta_i = wi.x;
-        Float cosTheta_i = SafeSqrt(1 - Sqr(sinTheta_i));
-        Float phi = ComputeDeltaPhi(wo, wi);
-
-        Float sinTheta_t = sinTheta_o / eta;
-        Float cosTheta_t = SafeSqrt(1 - Sqr(sinTheta_t));
-        Float etap = SafeSqrt(eta * eta - Sqr(sinTheta_o)) / cosTheta_o;
-        Float sinGamma_t = h / etap;
-        Float cosGamma_t = SafeSqrt(1 - Sqr(sinGamma_t));
-        Float gamma_t = SafeASin(sinGamma_t);
-
-#if !PBRT_FLOAT_AS_DOUBLE
-        Vector128<float> T = SimdExp4(-sigma_a.v * Vector128.Create(2f * cosGamma_t / cosTheta_t));
-        ComputeAp4(cosTheta_o, eta, cosGamma_o, T, out Vector128<float> ap0, out Vector128<float> ap1,
-                   out Vector128<float> ap2, out Vector128<float> ap3);
-
-        Vector128<float> vSinO = Vector128.Create(sinTheta_o);
-        Vector128<float> vCosO = Vector128.Create(cosTheta_o);
-        Vector128<float> sVec = SimdFma(vSinO, cos2kVec, vCosO * sin2kVec);
-        Vector128<float> cVec = Vector128.Abs(SimdFma(vCosO, cos2kVec, -vSinO * sin2kVec));
-
-        Vector128<float> wVec = EvalWeights4(cosTheta_i, sinTheta_i, cVec, sVec, phi, gamma_o, gamma_t);
-        Vector128<float> yVec = ComputeApSums4(ap0, ap1, ap2, ap3);
-        return Vector128.Dot(wVec, yVec) / Vector128.Sum(yVec);
-#else
-        SampledSpectrum T = Exp(-sigma_a * (2 * cosGamma_t / cosTheta_t));
-        ComputeAp(cosTheta_o, eta, cosGamma_o, in T, out SampledSpectrum ap0, out SampledSpectrum ap1,
-                  out SampledSpectrum ap2, out SampledSpectrum ap3);
-
-        Float y0 = ap0.Average(), y1 = ap1.Average(), y2 = ap2.Average(), y3 = ap3.Average();
-        Float invSumY = 1 / (y0 + y1 + y2 + y3);
-
-        Float s0 = sinTheta_o * cos2kAlpha1 - cosTheta_o * sin2kAlpha1;
-        Float c0 = FMath.Abs(cosTheta_o * cos2kAlpha1 + sinTheta_o * sin2kAlpha1);
-        Float s1 = sinTheta_o * cos2kAlpha0 + cosTheta_o * sin2kAlpha0;
-        Float c1 = FMath.Abs(cosTheta_o * cos2kAlpha0 - sinTheta_o * sin2kAlpha0);
-        Float s2 = sinTheta_o * cos2kAlpha2 + cosTheta_o * sin2kAlpha2;
-        Float c2 = FMath.Abs(cosTheta_o * cos2kAlpha2 - sinTheta_o * sin2kAlpha2);
-
-        Float w0 = MpFast(v0, invV0, mpConst0, cosTheta_i, c0, sinTheta_i, s0) * NpFast(phi, 0, gamma_o, gamma_t);
-        Float w1 = MpFast(v1, invV1, mpConst1, cosTheta_i, c1, sinTheta_i, s1) * NpFast(phi, 1, gamma_o, gamma_t);
-        Float w2 = MpFast(v2, invV2, mpConst2, cosTheta_i, c2, sinTheta_i, s2) * NpFast(phi, 2, gamma_o, gamma_t);
-        Float w3 = MpFast(v3, invV3, mpConst3, cosTheta_i, cosTheta_o, sinTheta_i, sinTheta_o) * Inv2Pi;
-
-        return (w0 * y0 + w1 * y1 + w2 * y2 + w3 * y3) * invSumY;
-#endif
+        Prepare(h, eta, cosGamma_o, in sigma_a, wo, true, out var l);
+        Evaluate(in l, gamma_o, wi, DeltaPhi(wo, wi), false, true, out Float pdf);
+        return pdf;
     }
 }
 
@@ -2002,7 +1622,7 @@ public sealed class HairBxDF : BxDF
 
     public override string ToString() =>
         $"[ HairBxDF h: {FloatToString(h)} eta: {FloatToString(eta)} beta_m: {FloatToString(p.beta_m)} " +
-        $"beta_n: {FloatToString(p.beta_n)} v[0]: {FloatToString(p.v0)} s: {FloatToString(p.s)} sigma_a: {sigma_a} ]";
+        $"beta_n: {FloatToString(p.beta_n)} v[0]: {FloatToString(p.v[0])} s: {FloatToString(p.s)} sigma_a: {sigma_a} ]";
 
     public override BxDFFlags Flags() => BxDFFlags.GlossyReflection;
 
@@ -2022,17 +1642,8 @@ public sealed class HairBxDF : BxDF
         return RGBUnboundedSpectrum.Sample(RGBColorSpace.sRGB, sigma_a, lambda);
     }
 
-    public static SampledSpectrum SigmaAFromReflectance(in SampledSpectrum c, Float beta_n, in SampledWavelengths lambda)
-    {
-        Float denom = 5.969f - 0.215f * beta_n + 2.532f * Sqr(beta_n) -
-                      10.73f * Pow(beta_n, 3) + 5.574f * Pow(beta_n, 4) +
-                      0.245f * Pow(beta_n, 5);
-        Float invDenom = 1 / denom;
-        SampledSpectrum sigma_a = default;
-        for (int i = 0; i < NSpectrumSamples; ++i)
-            sigma_a[i] = Sqr(FMath.Log(c[i]) * invDenom);
-        return sigma_a;
-    }
+    public static SampledSpectrum SigmaAFromReflectance(in SampledSpectrum c, Float beta_n, in SampledWavelengths lambda) =>
+        HairPrecomputedParams.ReflectanceToSigmaA(in c, HairPrecomputedParams.SigmaADenominator(beta_n));
 }
 
 // Tensor file I/O
@@ -3081,7 +2692,7 @@ internal struct InlineBxDF
             $"thickness: {FloatToString(f1)} albedo: {s2} g: {FloatToString(f2)} ]",
         BxDFKind.Hair =>
             $"[ HairBxDF h: {FloatToString(f0)} eta: {FloatToString(f1)} beta_m: {FloatToString(((HairPrecomputedParams)obj!).beta_m)} " +
-            $"beta_n: {FloatToString(((HairPrecomputedParams)obj!).beta_n)} v[0]: {FloatToString(((HairPrecomputedParams)obj!).v0)} " +
+            $"beta_n: {FloatToString(((HairPrecomputedParams)obj!).beta_n)} v[0]: {FloatToString(((HairPrecomputedParams)obj!).v[0])} " +
             $"s: {FloatToString(((HairPrecomputedParams)obj!).s)} sigma_a: {s0} ]",
         BxDFKind.NormalizedFresnel => new NormalizedFresnelBxDFCore(f0, f1).ToString(),
         BxDFKind.Measured => $"[ MeasuredBxDF brdf: {(MeasuredBxDFData)obj!} ]",

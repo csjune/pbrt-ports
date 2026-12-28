@@ -210,7 +210,7 @@ fn parse_csv_f32_n(s: usize, out: usize, n: i32) -> i32 {
 }
 
 fn usage() -> usize {
-    return mem.literal("usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--render-coord-sys <camera|cameraworld|world>] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene>\n")
+    return mem.literal("usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--render-coord-sys <camera|cameraworld|world>] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene> [<scene> ...]\n")
 }
 
 // Return the '=' or string terminator after a complete option name.
@@ -283,7 +283,8 @@ pub fn entry() -> i32 {
     let argc: i32 = ffi.lml_os_argc()
     let argv: usize = ffi.lml_os_argv()
     var i: i32 = 1
-    var scene_path: usize = 0
+    // The array owns only the list. The process keeps the argv strings alive.
+    var scene_paths: [usize] = []
     var render_space_name: usize = 0
     var out_ov: usize = 0
     var use_wf: i32 = 0
@@ -331,7 +332,6 @@ pub fn entry() -> i32 {
         }
         let ent: i32 = ffi.lml_str_eq(arg, mem.literal("--nthreads"))
         var i_n: i32 = 0
-        var sp_n: usize = 0
         var ov_n: usize = 0
         var wf_n: i32 = 0
         var qt_n: i32 = 0
@@ -357,7 +357,6 @@ pub fn entry() -> i32 {
             }
             let i_nt: i32 = i + 2
             i_n = i_nt
-            sp_n = scene_path
             ov_n = out_ov
             wf_n = use_wf
             qt_n = quiet
@@ -385,7 +384,6 @@ pub fn entry() -> i32 {
                 }
                 let i_sp: i32 = i + 2
                 i_n = i_sp
-                sp_n = scene_path
                 ov_n = out_ov
                 wf_n = use_wf
                 qt_n = quiet
@@ -402,7 +400,6 @@ pub fn entry() -> i32 {
                     let vs_o: usize = mem.load_usize(argv + ip1 as i64 as usize * 8)
                     let i_o: i32 = i + 2
                     i_n = i_o
-                    sp_n = scene_path
                     ov_n = vs_o
                     wf_n = use_wf
                     qt_n = quiet
@@ -430,7 +427,6 @@ pub fn entry() -> i32 {
                         }
                         let i_sd: i32 = i + 2
                         i_n = i_sd
-                        sp_n = scene_path
                         ov_n = out_ov
                         wf_n = use_wf
                         qt_n = quiet
@@ -442,7 +438,6 @@ pub fn entry() -> i32 {
                         if ewf != 0 {
                             let i_wf: i32 = i + 1
                             i_n = i_wf
-                            sp_n = scene_path
                             ov_n = out_ov
                             wf_n = 1
                             qt_n = quiet
@@ -456,7 +451,6 @@ pub fn entry() -> i32 {
                                 mem.store_u8(compact, (ec != 0) as u8)
                                 let i_compact: i32 = i + 1
                                 i_n = i_compact
-                                sp_n = scene_path
                                 ov_n = out_ov
                                 wf_n = use_wf
                                 qt_n = quiet
@@ -468,7 +462,6 @@ pub fn entry() -> i32 {
                                 if eqt != 0 {
                                     let i_qt: i32 = i + 1
                                     i_n = i_qt
-                                    sp_n = scene_path
                                     ov_n = out_ov
                                     wf_n = use_wf
                                     qt_n = 1
@@ -480,7 +473,6 @@ pub fn entry() -> i32 {
                                     if est != 0 {
                                         let i_st: i32 = i + 1
                                         i_n = i_st
-                                        sp_n = scene_path
                                         ov_n = out_ov
                                         wf_n = use_wf
                                         qt_n = quiet
@@ -526,7 +518,6 @@ pub fn entry() -> i32 {
                                                 }
                                                 let i_pb_csv: i32 = i + 2
                                                 i_n = i_pb_csv
-                                                sp_n = scene_path
                                                 ov_n = out_ov
                                                 wf_n = use_wf
                                                 qt_n = quiet
@@ -568,7 +559,6 @@ pub fn entry() -> i32 {
                                                 }
                                                 let i_pb: i32 = i + 5
                                                 i_n = i_pb
-                                                sp_n = scene_path
                                                 ov_n = out_ov
                                                 wf_n = use_wf
                                                 qt_n = quiet
@@ -593,7 +583,6 @@ pub fn entry() -> i32 {
                                                     }
                                                     let i_cw_csv: i32 = i + 2
                                                     i_n = i_cw_csv
-                                                    sp_n = scene_path
                                                     ov_n = out_ov
                                                     wf_n = use_wf
                                                     qt_n = quiet
@@ -628,7 +617,6 @@ pub fn entry() -> i32 {
                                                     }
                                                     let i_cw: i32 = i + 5
                                                     i_n = i_cw
-                                                    sp_n = scene_path
                                                     ov_n = out_ov
                                                     wf_n = use_wf
                                                     qt_n = quiet
@@ -647,7 +635,6 @@ pub fn entry() -> i32 {
                                                     mem.store_usize(disp_srv, vs_d)
                                                     let i_ds: i32 = i + 2
                                                     i_n = i_ds
-                                                    sp_n = scene_path
                                                     ov_n = out_ov
                                                     wf_n = use_wf
                                                     qt_n = quiet
@@ -660,7 +647,6 @@ pub fn entry() -> i32 {
                                                         mem.store_i32(dj_pix, 1)
                                                         let i_djp: i32 = i + 1
                                                         i_n = i_djp
-                                                        sp_n = scene_path
                                                         ov_n = out_ov
                                                         wf_n = use_wf
                                                         qt_n = quiet
@@ -673,7 +659,6 @@ pub fn entry() -> i32 {
                                                             mem.store_i32(dj_wav, 1)
                                                             let i_djw: i32 = i + 1
                                                             i_n = i_djw
-                                                            sp_n = scene_path
                                                             ov_n = out_ov
                                                             wf_n = use_wf
                                                             qt_n = quiet
@@ -686,7 +671,6 @@ pub fn entry() -> i32 {
                                                                 image.set_disable_texture_filtering(1)
                                                                 let i_dtf: i32 = i + 1
                                                                 i_n = i_dtf
-                                                                sp_n = scene_path
                                                                 ov_n = out_ov
                                                                 wf_n = use_wf
                                                                 qt_n = quiet
@@ -699,7 +683,6 @@ pub fn entry() -> i32 {
                                                                     image.set_disable_image_textures(1)
                                                                     let i_dit: i32 = i + 1
                                                                     i_n = i_dit
-                                                                    sp_n = scene_path
                                                                     ov_n = out_ov
                                                                     wf_n = use_wf
                                                                     qt_n = quiet
@@ -712,7 +695,6 @@ pub fn entry() -> i32 {
                                                                         mem.store_i32(do_fd, 1)
                                                                         let i_fd: i32 = i + 1
                                                                         i_n = i_fd
-                                                                        sp_n = scene_path
                                                                         ov_n = out_ov
                                                                         wf_n = use_wf
                                                                         qt_n = quiet
@@ -726,7 +708,6 @@ pub fn entry() -> i32 {
                                                                             parser.set_quick_render(1)
                                                                             let i_qk: i32 = i + 1
                                                                             i_n = i_qk
-                                                                            sp_n = scene_path
                                                                             ov_n = out_ov
                                                                             wf_n = use_wf
                                                                             qt_n = quiet
@@ -754,7 +735,6 @@ pub fn entry() -> i32 {
                                                                                 parser.set_displacement_edge_scale(des_v)
                                                                                 let i_des: i32 = i + 2
                                                                                 i_n = i_des
-                                                                                sp_n = scene_path
                                                                                 ov_n = out_ov
                                                                                 wf_n = use_wf
                                                                                 qt_n = quiet
@@ -793,7 +773,6 @@ pub fn entry() -> i32 {
                                                                                     mem.store_i64(pb_v + 24, px_y1)
                                                                                     let i_px: i32 = i + 2
                                                                                     i_n = i_px
-                                                                                    sp_n = scene_path
                                                                                     ov_n = out_ov
                                                                                     wf_n = use_wf
                                                                                     qt_n = quiet
@@ -806,7 +785,6 @@ pub fn entry() -> i32 {
                                                                                         mem.store_i32(fmt_mode, 1)
                                                                                         let i_fm: i32 = i + 1
                                                                                         i_n = i_fm
-                                                                                        sp_n = scene_path
                                                                                         ov_n = out_ov
                                                                                         wf_n = use_wf
                                                                                         qt_n = quiet
@@ -819,7 +797,6 @@ pub fn entry() -> i32 {
                                                                                             mem.store_i32(fmt_mode, 2)
                                                                                             let i_up: i32 = i + 1
                                                                                             i_n = i_up
-                                                                                            sp_n = scene_path
                                                                                             ov_n = out_ov
                                                                                             wf_n = use_wf
                                                                                             qt_n = quiet
@@ -832,7 +809,6 @@ pub fn entry() -> i32 {
                                                                                                 mem.store_i32(fmt_mode, 3)
                                                                                                 let i_tp: i32 = i + 1
                                                                                                 i_n = i_tp
-                                                                                                sp_n = scene_path
                                                                                                 ov_n = out_ov
                                                                                                 wf_n = use_wf
                                                                                                 qt_n = quiet
@@ -847,7 +823,7 @@ pub fn entry() -> i32 {
                                                                                                 }
                                                                                                 let i_pos: i32 = i + 1
                                                                                                 i_n = i_pos
-                                                                                                sp_n = arg
+                                                                                                scene_paths.push(arg)
                                                                                                 ov_n = out_ov
                                                                                                 wf_n = use_wf
                                                                                                 qt_n = quiet
@@ -877,7 +853,6 @@ pub fn entry() -> i32 {
             }
         }
         i = i_n
-        scene_path = sp_n
         out_ov = ov_n
         use_wf = wf_n
         quiet = qt_n
@@ -900,7 +875,7 @@ pub fn entry() -> i32 {
             let nr64: i64 = mem.load_i64(n_req)
             ffi.lml_parallel_init(nr64 as i32)
             image.ensure_io_hooks()
-            if scene_path == 0 {
+            if len(scene_paths) == 0 {
                 let actual: i32 = ffi.lml_parallel_num_threads()
                 ffi.lml_buf_init(buf)
                 ffi.lml_buf_push_cstr(buf, mem.literal("pbrt version 4 (pbrt-minst Zero-CRT)\n"))
@@ -916,7 +891,7 @@ pub fn entry() -> i32 {
             }
             let fm_v: i32 = mem.load_i32(fmt_mode)
             if fm_v != 0 {
-                let fmt_ok: i32 = format_upgrade.scene_format_stdout(scene_path, fm_v)
+                let fmt_ok: i32 = format_upgrade.scene_format_stdout(scene_paths, fm_v)
                 ffi.lml_parallel_cleanup()
                 if fmt_ok != 0 {
                     return 0
@@ -930,7 +905,7 @@ pub fn entry() -> i32 {
             let has_sd: bool = sd64 >= 0
             let default_sd: i32 = if has_sd { sd64 as i32 } else { 0 }
             mem.store_i32(scene_2 + layout.PBRT_SCENE_SEED, default_sd)
-            let pok_s: i32 = parser.parse_scene_in_space(scene_path, scene_2, render_space)
+            let pok_s: i32 = parser.parse_scene_files(scene_paths, scene_2, render_space)
             if pok_s == 0 {
                 args_log.err_value(mem.literal("pbrt: failed to read scene file\n"))
                 scene.scene_free(scene_2)

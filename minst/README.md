@@ -68,8 +68,26 @@ and image tests use the same format-specific numeric types in both directories.
 
 ## CPU renderer options
 
-Pass one scene per invocation. Use `pbrt --help` for the supported flags.
-The scene's integrator and `--wavefront` both run on the CPU.
+Use `pbrt --help` for the supported flags. The scene's integrator and
+`--wavefront` both run on the CPU.
+
+One invocation renders one scene. You can split its directives across multiple
+input files. The renderer processes them in command-line order and keeps camera,
+material and graphics state between files. Each top-level file has its own
+base directory for relative paths. A missing input stops the render.
+
+```sh
+minst/build/pbrt --outfile frame.exr camera.pbrt world.pbrt geometry.pbrt
+minst/build/pbrt --format camera.pbrt world.pbrt geometry.pbrt > combined.pbrt
+```
+
+`--format`, `--upgrade` and `--toply` produce one output stream for the full
+input list. For multiple inputs, `--toply` puts generated `mesh_N.ply` files
+beside the first scene file and skips existing names. Write the converted
+scene there too, so its relative mesh paths resolve.
+
+With no scene files, the renderer prints its version and worker count.
+Reading a scene from standard input with `-` is unsupported.
 
 Choose the rendering frame with `--render-coord-sys camera`,
 `--render-coord-sys cameraworld` or `--render-coord-sys world`. The

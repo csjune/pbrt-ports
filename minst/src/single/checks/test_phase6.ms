@@ -1190,6 +1190,56 @@ fn t_p6_disp_fmt() {
 }
 
 // Check mixed RGB/named, default Cu and a coating with explicit Ag eta.
+// Split a graphics-state scope and geometry across top-level files.
+// Conversion must keep both meshes and skip an existing destination.
+fn t_p6_multiple_inputs() {
+    p6_begin(mem.literal("phase6/multiple_scene_inputs"))
+    let first = mem.literal("build/test_tmp/first.pbrt")
+    let second = mem.literal("build/test_tmp/second.pbrt")
+    let missing = mem.literal("build/test_tmp/absent.pbrt")
+    let existing = mem.literal("build/test_tmp/mesh_1.ply")
+    let mesh2 = mem.literal("build/test_tmp/mesh_2.ply")
+    let mesh3 = mem.literal("build/test_tmp/mesh_3.ply")
+    let begin = mem.literal("Film \"rgb\" \"integer xresolution\" 7 \"integer yresolution\" 5\nWorldBegin\nAttributeBegin\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [0 0 2 1 0 2 0 1 2]\n# end of first input")
+    let finish = mem.literal("Shape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [0 0 3 1 0 3 0 1 3]\nAttributeEnd\n")
+    p6_check(scene_files.write_text(first, begin) != 0 && scene_files.write_text(second, finish) != 0)
+    let inputs = [first, second]
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    p6_check(parser.parse_scene_files(inputs, sc, parser.RENDER_CAMERA_WORLD) != 0)
+    p6_check(mem.load_i32(sc + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_WIDTH) == 7)
+    p6_check(mem.load_i32(sc + layout.PBRT_SCENE_N_MESHES) == 2)
+    scene.scene_free(sc)
+    scene.scene_init(sc)
+    p6_check(parser.parse_scene_files([first, missing, second], sc, parser.RENDER_CAMERA_WORLD) == 0)
+    scene.scene_free(sc)
+
+    let buf = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
+    p6_check(scene_files.write_text(existing, mem.literal("reserved")) != 0)
+    p6_check(format_upgrade.format_files_to_buf([first, missing], 3, buf) == 0)
+    p6_check(ffi.lml_fs_exists(mesh2) == 0)
+    let formatted = format_upgrade.format_files_to_buf(inputs, 3, buf)
+    p6_check(formatted != 0)
+    if formatted != 0 {
+        let data = mem.load_usize(buf + layout.LML_BYTE_BUF_DATA)
+        let size = mem.load_i32(buf + layout.LML_BYTE_BUF_LENGTH)
+        p6_check(p6_buf_contains(data, size, mem.literal("mesh_2.ply")))
+        p6_check(p6_buf_contains(data, size, mem.literal("mesh_3.ply")))
+        p6_check(ffi.lml_fs_exists(mesh2) != 0 && ffi.lml_fs_exists(mesh3) != 0)
+        ffi.lml_buf_free(buf)
+    }
+    let length = mem.stack(8, 8)
+    let saved = image_io.read_entire_file(existing, length)
+    p6_check(saved != 0 && mem.load_i64(length) == 8 && p6_buf_contains(saved, 8, mem.literal("reserved")))
+    ffi.lml_free(saved)
+    ffi.lml_fs_remove(mesh3)
+    ffi.lml_fs_remove(mesh2)
+    ffi.lml_fs_remove(existing)
+    ffi.lml_fs_remove(first)
+    ffi.lml_fs_remove(second)
+    p6_end()
+}
+
 fn p6_check_conductor(mats: usize, index: i32, eta_name: usize, interface: f32) {
     let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 16)
     bxdf.material_bake(mats + index as usize * layout.PBRT_MATERIAL_SIZE, 0, 0)
@@ -1723,6 +1773,7 @@ pub fn test_phase6_all() {
     t_p6_cam_lights()
     t_p6_nvdb_med()
     t_p6_disp_fmt()
+    t_p6_multiple_inputs()
     t_p6_rgb_spaces()
     t_p6_blackbody_emission()
     t_p6_e2e()

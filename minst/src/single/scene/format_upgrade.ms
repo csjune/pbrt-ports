@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.layout
 use formats.image
 use formats.image_io
+use runtime.args_log
 use scene.lexer
 use scene.scene
 use std.native as mem
@@ -454,7 +455,7 @@ fn emit_extra_params(pl: usize, out_buf: usize) -> i32 {
 
 // Convert a parsed trianglemesh parameter list into <dir>/mesh_<idx>.ply and emit
 // ` "plymesh" "string filename" "mesh_<idx>.ply"` plus any extra parameters.
-fn emit_toply_mesh(dir: usize, mesh_idx: i32, pl: usize, out_buf: usize) -> i32 {
+fn emit_toply_mesh(dir: usize, previous: i32, preserve_existing: bool, pl: usize, out_buf: usize) -> i32 {
     let mdata: usize = mem.stack(layout.PBRT_TRI_MESH_DATA_SIZE, 8)
     let name_bb: usize = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
     let pcnt_a: usize = mem.stack(4, 4)
@@ -518,54 +519,59 @@ fn emit_toply_mesh(dir: usize, mesh_idx: i32, pl: usize, out_buf: usize) -> i32 
     mem.store_usize(mdata + layout.PBRT_TRI_MESH_DATA_NORMALS, n_fin)
     mem.store_usize(mdata + layout.PBRT_TRI_MESH_DATA_UV, u_fin)
     mem.store_usize(mdata + layout.PBRT_TRI_MESH_DATA_INDICES, ii)
-    ffi.lml_buf_init(name_bb)
-    let e1: i32 = ffi.lml_buf_push_cstr(name_bb, mem.literal("mesh_"))
-    ffi.lml_fmt_i64(name_bb, mesh_idx as i64)
-    let e2: i32 = ffi.lml_buf_push_cstr(name_bb, mem.literal(".ply"))
-    let e3: i32 = ffi.lml_buf_push_u8(name_bb, 0)
-    if ((e1 & e2) & e3) != 0 {
-        let rel_name: usize = mem.load_usize(name_bb + layout.LML_BYTE_BUF_DATA)
-        let full_ply: usize = scene.path_join_alloc(dir, rel_name)
-        if full_ply != 0 {
-            let wok: i32 = image.ply_write_binary(full_ply, mdata)
-            ffi.lml_free(full_ply)
-            if wok != 0 {
-                let p0: i32 = ffi.lml_buf_push_cstr(out_buf, mem.literal(" \"plymesh\" \"string filename\" "))
-                let p1: i32 = push_quoted_escaped(out_buf, rel_name)
-                let p2: i32 = emit_extra_params(pl, out_buf)
-                let pa1: i32 = (p0 & p1) & p2
-                ffi.lml_buf_free(name_bb)
-                return (pa1 != 0) as i32
-            }
+    var mesh_idx = previous
+    while mesh_idx < 2147483647 {
+        mesh_idx = mesh_idx + 1
+        ffi.lml_buf_init(name_bb)
+        let prefix = ffi.lml_buf_push_cstr(name_bb, mem.literal("mesh_"))
+        ffi.lml_fmt_i64(name_bb, mesh_idx as i64)
+        let suffix = ffi.lml_buf_push_cstr(name_bb, mem.literal(".ply"))
+        let end = ffi.lml_buf_push_u8(name_bb, 0)
+        if (prefix & suffix & end) == 0 {
+            ffi.lml_buf_free(name_bb)
+            return 0
         }
+        let name = mem.load_usize(name_bb + layout.LML_BYTE_BUF_DATA)
+        let path = scene.path_join_alloc(dir, name)
+        if path == 0 {
+            ffi.lml_buf_free(name_bb)
+            return 0
+        }
+        if preserve_existing && ffi.lml_fs_exists(path) != 0 {
+            ffi.lml_free(path)
+            ffi.lml_buf_free(name_bb)
+            continue
+        }
+        let wrote = image.ply_write_binary(path, mdata)
+        ffi.lml_free(path)
+        let emitted = wrote != 0 && ffi.lml_buf_push_cstr(out_buf, mem.literal(" \"plymesh\" \"string filename\" ")) != 0 && push_quoted_escaped(out_buf, name) != 0 && emit_extra_params(pl, out_buf) != 0
+        ffi.lml_buf_free(name_bb)
+        return if emitted { mesh_idx } else { 0 }
     }
-    ffi.lml_buf_free(name_bb)
     return 0
 }
 
-// Format, upgrade, or convert trianglemesh->PLY a .pbrt scene file into LmlByteBuf (caller frees buf)
-// mode: 1 = --format, 2 = --upgrade (v3 -> v4), 3 = --toply (trianglemesh -> binary .ply)
-pub fn scene_format_to_buf(path: usize, mode: i32, out_buf: usize) -> i32 {
+// Hold only cross-file state. Each input starts with a new lexer, so the
+// final comment or parameter in one file cannot swallow the next file.
+type FormatState {
+    indent: i32
+    first_token: i32
+    mesh_count: i32
+}
+
+fn append_file(path: usize, mode: i32, scene_dir: usize, out_buf: usize, state: FormatState, multiple: bool) -> FormatState? {
     let flen: usize = mem.stack(8, 8)
     let lex: usize = mem.stack(layout.PBRT_LEX_SIZE, 8)
     let pl: usize = mem.stack(layout.PBRT_PARAM_LIST_SIZE, 8)
-    let src: usize = image_io.read_entire_file(path, flen)
-    if src == 0 {
-        return 0
-    }
-    let len_value: i64 = mem.load_i64(flen)
-    lexer.lex_init(lex, src, len_value)
-    ffi.lml_buf_init(out_buf)
-    let scene_dir: usize = scene.path_dirname_alloc(path)
-    let do_upg: bool = mode == 2
-    let do_toply: bool = mode == 3
-    let hdr: usize = if do_upg { mem.literal("# Upgraded to pbrt-v4 by pbrt-minst\n\n") } else { mem.literal("# Formatted by pbrt-minst\n\n") }
-    let h0: i32 = ffi.lml_buf_push_cstr(out_buf, hdr)
-    if h0 != 0 {
-        var indent: i32 = 0
-        var first_tok: i32 = 1
+    let src = image_io.read_entire_file(path, flen)
+    if src != 0 {
+        lexer.lex_init(lex, src, mem.load_i64(flen))
+        let do_upg = mode == 2
+        let do_toply = mode == 3
+        var indent = state.indent
+        var first_tok = state.first_token
         var in_brack: i32 = 0
-        var ply_cnt: i32 = 0
+        var ply_cnt = state.mesh_count
         var dir_ctx: i32 = 0
         var pos_rem: i32 = 0
         var exp_val: i32 = 0
@@ -642,10 +648,9 @@ pub fn scene_format_to_buf(path: usize, mode: i32, out_buf: usize) -> i32 {
                                         if is_tm != 0 {
                                             lexer.lex_consume(lex)
                                             lexer.pl_parse(lex, pl)
-                                            let ply_idx1: i32 = ply_cnt + 1
-                                            let em_ok: i32 = emit_toply_mesh(scene_dir, ply_idx1, pl, out_buf)
+                                            let ply_idx1 = emit_toply_mesh(scene_dir, ply_cnt, multiple, pl, out_buf)
                                             lexer.pl_free(pl)
-                                            if em_ok == 0 {
+                                            if ply_idx1 == 0 {
                                                 exit_tok_loop = 1
                                                 break
                                             }
@@ -873,27 +878,71 @@ pub fn scene_format_to_buf(path: usize, mode: i32, out_buf: usize) -> i32 {
             exp_val = eval_n
             val_mat = vmat_n
         }
+        lexer.lex_free(lex)
+        ffi.lml_free(src)
         if exit_tok_loop == 0 {
-            let fnl: i32 = ffi.lml_buf_push_u8(out_buf, 10)
-            if fnl != 0 {
-                ffi.lml_free(scene_dir)
-                lexer.lex_free(lex)
-                ffi.lml_free(src)
-                return 1
+            return some(FormatState { indent, first_token: first_tok, mesh_count: ply_cnt })
+        }
+    }
+    return none
+}
+
+pub fn scene_format_to_buf(path: usize, mode: i32, out_buf: usize) -> i32 {
+    return format_files_to_buf([path], mode, out_buf)
+}
+
+// Use one header, one output buffer and one mesh sequence. --toply keeps
+// the generated PLY files together beside the first source scene.
+pub fn format_files_to_buf(paths: [usize], mode: i32, out_buf: usize) -> i32 {
+    if len(paths) == 0 {
+        return 0
+    }
+    if mode == 3 && len(paths) > 1 {
+        // Detect missing later inputs before writing any mesh files.
+        for path in paths {
+            let handle = ffi.lml_fs_open(path, 0, 0)
+            if handle < 0 {
+                args_log.err_value(path)
+                args_log.err_value(mem.literal(": unable to open scene input\n"))
+                return 0
+            }
+            ffi.lml_fs_close(handle)
+        }
+    }
+    let directory = scene.path_dirname_alloc(paths[0])
+    if directory == 0 {
+        return 0
+    }
+    ffi.lml_buf_init(out_buf)
+    let header = if mode == 2 { mem.literal("# Upgraded to pbrt-v4 by pbrt-minst\n\n") } else { mem.literal("# Formatted by pbrt-minst\n\n") }
+    var state = FormatState { indent: 0, first_token: 1, mesh_count: 0 }
+    var success = ffi.lml_buf_push_cstr(out_buf, header) != 0
+    if success {
+        for path in paths {
+            match append_file(path, mode, directory, out_buf, state, len(paths) > 1) {
+                some(next) => { state = next }
+                none => {
+                    if len(paths) > 1 {
+                        args_log.err_value(path)
+                        args_log.err_value(mem.literal(": unable to format scene input\n"))
+                    }
+                    success = false
+                    break
+                }
             }
         }
     }
+    ffi.lml_free(directory)
+    if success && ffi.lml_buf_push_u8(out_buf, 10) != 0 {
+        return 1
+    }
     ffi.lml_buf_free(out_buf)
-    ffi.lml_free(scene_dir)
-    lexer.lex_free(lex)
-    ffi.lml_free(src)
     return 0
 }
 
-pub fn scene_format_stdout(path: usize, mode: i32) -> i32 {
+pub fn scene_format_stdout(paths: [usize], mode: i32) -> i32 {
     let buf: usize = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
-    let ok_value: i32 = scene_format_to_buf(path, mode, buf)
-    if ok_value == 0 {
+    if format_files_to_buf(paths, mode, buf) == 0 {
         return 0
     }
     let data_value: usize = mem.load_usize(buf + layout.LML_BYTE_BUF_DATA)

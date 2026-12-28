@@ -7063,6 +7063,15 @@ pub fn parse_scene_file(path: usize, scene_2: usize) -> i32 {
 
 // A scene Option may override this initial space while parsing the file.
 pub fn parse_scene_in_space(path: usize, scene_2: usize, initial_space: i32) -> i32 {
+    return parse_scene_files([path], scene_2, initial_space)
+}
+
+// Top-level files share one scene builder. Each parse_stream call establishes
+// its own root directory and Include chain. Finalize deferred work only once.
+pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> i32 {
+    if len(paths) == 0 {
+        return 0
+    }
     let ctx: usize = mem.stack(layout.PBRT_PARSE_CTX_SIZE, 32)
     mem.fill(ctx, 0, layout.PBRT_PARSE_CTX_SIZE as i64 as usize)
     mem.store_i32(ctx + layout.PBRT_PARSE_CTX_RENDER_SPACE, initial_space)
@@ -7098,12 +7107,29 @@ pub fn parse_scene_in_space(path: usize, scene_2: usize, initial_space: i32) -> 
     mem.store_f64(ctx + layout.PBRT_PARSE_CTX_FILM_ISO, 100.0)
     mem.store_f64(ctx + layout.PBRT_PARSE_CTX_FILM_DIAGONAL, 35.0)
     film_camera.filter_init_default(ctx + layout.PBRT_PARSE_CTX_FILM_FILTER)
-    let sc_bd: usize = scene_2 + layout.PBRT_SCENE_BASE_DIR
-    let old_bd: usize = mem.load_usize(sc_bd)
-    ffi.lml_free(old_bd)
-    let new_bd: usize = scene.path_dirname_alloc(path)
-    mem.store_usize(sc_bd, new_bd)
-    let ok_value: i32 = parse_stream(ctx, path, 0)
+    let base = scene_2 + layout.PBRT_SCENE_BASE_DIR
+    var ok_value: i32 = 1
+    for path in paths {
+        if path == 0 {
+            ok_value = 0
+            break
+        }
+        let directory = scene.path_dirname_alloc(path)
+        if directory == 0 {
+            ok_value = 0
+            break
+        }
+        ffi.lml_free(mem.load_usize(base))
+        mem.store_usize(base, directory)
+        if parse_stream(ctx, path, 0) == 0 {
+            if len(paths) > 1 {
+                args_log.err_value(path)
+                args_log.err_value(mem.literal(": unable to load scene input\n"))
+            }
+            ok_value = 0
+            break
+        }
+    }
     let iw: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD)
     let ok_p: bool = ok_value != 0
     var final_ok: i32 = 0

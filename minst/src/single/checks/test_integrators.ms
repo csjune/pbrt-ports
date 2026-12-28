@@ -16,6 +16,7 @@ use integrators.simplevol
 use integrators.volpath
 use integrators.wavefront
 use render.film_camera
+use render.materials
 use scene.parser
 use scene.scene
 use std.native as mem
@@ -675,6 +676,31 @@ fn check_bdpt_rough_conductor() -> bool {
     return check_reference(text, 0.6345731678108374, false, false)
 }
 
+// These directions produced different continuation decisions near beta=0.25.
+// The layered walk hashes every bit of both vectors. Keep the v4 inputs
+// exact and test both radiance and importance transport.
+fn layer_trial(wo: rec.Vec3f, wi: rec.Vec3f, mode: i32, expected: f32) -> bool {
+    let material = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
+    mem.fill(material, 0 as u8, layout.PBRT_MATERIAL_SIZE)
+    mem.store_i32(material + layout.PBRT_MATERIAL_SEED, 7)
+    mem.store_i32(material + layout.PBRT_MATERIAL_MAX_DEPTH, 10)
+    mem.store_i32(material + layout.PBRT_MATERIAL_SAMPLE_COUNT, 1)
+    let tr = rec.zero_trowbridge_reitz()
+    let grey = rec.F32x4 { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }
+    let f = materials.coated_f_and_pdf(wo, wi, wo, wi, tr, 1.5 as f32, 0, grey, grey, tr, 0.1 as f32, grey, material, 0.0 as f32, mode, 0)
+    return ffi.fabs_f32(f.x - expected) < 0.000002 as f32
+}
+
+fn layer_roulette() -> bool {
+    let wo0 = rec.Vec3f { x: mem.f32_from_bits(0x3dadec17), y: mem.f32_from_bits(0xbf28feea), z: mem.f32_from_bits(0x3f3f0f46) }
+    let wi0 = rec.Vec3f { x: mem.f32_from_bits(0x3f6ae04d), y: mem.f32_from_bits(0xbe63956d), z: mem.f32_from_bits(0x3ea8e720) }
+    if !layer_trial(wo0, wi0, 0, 0.20666921138763428 as f32) { return false }
+    let wo1 = rec.Vec3f { x: mem.f32_from_bits(0xbe77db2d), y: mem.f32_from_bits(0xbf591d16), z: mem.f32_from_bits(0x3ef15074) }
+    let wi1 = rec.Vec3f { x: mem.f32_from_bits(0x3cb3b997), y: mem.f32_from_bits(0xbe881f88), z: mem.f32_from_bits(0x3f76b902) }
+    if !layer_trial(wo1, wi1, 1, 0.213842511177063 as f32) { return false }
+    return true
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
@@ -712,6 +738,7 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/wavefront_mirror"), check_wavefront_mirror() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_layer"), check_bdpt_rough_layer() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_conductor"), check_bdpt_rough_conductor() as i32)
+    ffi.lml_test_record(mem.literal("integrators/layer_roulette"), layer_roulette() as i32)
     ffi.lml_test_record(mem.literal("integrators/texture_footprint"), texture_footprint() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffusetransmission"), check_bdpt_diffusetransmission() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffuse"), check_bdpt_diffuse() as i32)

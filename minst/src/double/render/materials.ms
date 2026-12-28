@@ -869,8 +869,21 @@ fn bottom_sample(wo: rec.Vec3f, u: rec.Vec2f, is_cond: i32, base_a: rec.F64x4, b
     return r4
 }
 
-// Fused Coated f + optional pdf (when out_pdf .= null, reuses flipped wo/wi, fused top dielectric f+pdf,
-// and deterministic smooth-top bottom_pdf; rough-top uses independent RNG stream to preserve zero-bias MIS.)
+// Preserve v4's operation order. The subsequent roulette test is strict:
+// one rounding near 0.25 can change all later random draws in this walk.
+fn layer_weight(value: rec.F64x4, cosine: f64, pdf: f64) -> rec.F64x4 {
+    let weighted = vec.fmul_f64x4(value, spec_splat(cosine))
+    return vec.fdiv_f64x4(weighted, spec_splat(pdf))
+}
+
+fn layer_connection(beta: rec.F64x4, scatter: rec.F64x4, factor: f64, weight: f64, attenuation: f64, incoming: rec.F64x4, pdf: f64) -> rec.F64x4 {
+    let scattered = vec.fmul_f64x4(vec.fmul_f64x4(beta, scatter), spec_splat(factor))
+    let weighted = vec.fmul_f64x4(scattered, spec_splat(weight))
+    let attenuated = vec.fmul_f64x4(weighted, spec_splat(attenuation))
+    return vec.fdiv_f64x4(vec.fmul_f64x4(attenuated, incoming), spec_splat(pdf))
+}
+
+// The optional PDF has its own deterministic RNG stream.
 pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f, wi_pdf_in: rec.Vec3f, tr_top: rec.TrowbridgeReitz, eta_top: f64, is_cond: i32, base_a: rec.F64x4, base_b: rec.F64x4, tr_bot: rec.TrowbridgeReitz, thickness: f64, albedo: rec.F64x4, mp: usize, g: f64, mode: i32, out_pdf: usize) -> rec.F64x4 {
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
     let ps_wi_a: usize = mem.stack(layout.VEC3F_SIZE, 8)
@@ -936,14 +949,11 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
             let wis_ok2: bool = wis_wiz < 0.0 || wis_wiz > 0.0
             if (wis_ok0 && wis_ok1) && wis_ok2 {
                 let awos_z: f64 = ffi.fabs_f64(wos_wiz)
-                let vb_sc: rec.F64x4 = spec_splat(awos_z / wos_pdf)
-                let beta0: rec.F64x4 = vec.fmul_f64x4(wos_f, vb_sc)
+                let beta0 = layer_weight(wos_f, awos_z, wos_pdf)
                 let alb_blk: i32 = spectrum.spec_is_black(albedo)
                 let has_alb: bool = alb_blk == 0
                 let nwis_wi: rec.Vec3f = linalg_shims.vec3_neg(wis_wi)
                 let awis_z: f64 = ffi.fabs_f64(wis_wiz)
-                let v_iwisp: rec.F64x4 = spec_splat(1.0 / wis_pdf)
-                let wis_f_over_p: rec.F64x4 = vec.fmul_f64x4(wis_f, v_iwisp)
                 var depth: i32 = 0
                 var f_acc: rec.F64x4 = f_init
                 var beta: rec.F64x4 = beta0
@@ -973,8 +983,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                             exit_loop = 0
                             break
                         }
-                        let viomq: rec.F64x4 = spec_splat(1.0 / omq)
-                        let beta_rr: rec.F64x4 = vec.fmul_f64x4(beta, viomq)
+                        let beta_rr = vec.fdiv_f64x4(beta, spec_splat(omq))
                         beta_m0 = beta_rr
                     } else {
                         beta_m0 = beta
@@ -1011,8 +1020,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                                 let wt_m: f64 = if top_spec { 1.0 } else { wt_m_mis }
                                 let dz_ex: f64 = zp - thickness
                                 let tr_ex: f64 = layer_tr(dz_ex, wis_wiz)
-                                let vsc_m: rec.F64x4 = spec_splat((ph_p * wt_m) * tr_ex)
-                                let cm2: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(beta_m0, albedo), vsc_m), wis_f_over_p)
+                                let cm2 = layer_connection(beta_m0, albedo, ph_p, wt_m, tr_ex, wis_f, wis_pdf)
                                 let f_m1: rec.F64x4 = vec.fadd_f64x4(f_acc, cm2)
                                 let upx: f64 = film_camera.rng_uniform_f32(rng)
                                 let upy: f64 = film_camera.rng_uniform_f32(rng)
@@ -1023,7 +1031,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                                 let ps_wiz: f64 = ps_wi.z
                                 let ps_ok0: bool = ps_pdf > 0.0
                                 if ps_ok0 && (ps_wiz < 0.0 || ps_wiz > 0.0) {
-                                    let beta_ms: rec.F64x4 = vec.fmul_f64x4(beta_m0, albedo)
+                                    let beta_ms = vec.fmul_f64x4(beta_m0, layer_weight(albedo, ps_pdf, ps_pdf))
                                     let head_up: bool = ps_wiz > 0.0
                                     if head_up && !top_spec {
                                         let nps_wi: rec.Vec3f = linalg_shims.vec3_neg(ps_wi)
@@ -1109,8 +1117,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                             break
                         }
                         let atr_z: f64 = ffi.fabs_f64(tr_wz)
-                        let vtr_sc: rec.F64x4 = spec_splat(atr_z / tr_pdf)
-                        let beta_tr: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(beta_if, tr_f), vtr_sc)
+                        let beta_tr = vec.fmul_f64x4(beta_if, layer_weight(tr_f, atr_z, tr_pdf))
                         depth = depth_n
                         beta = beta_tr
                         z = z_if
@@ -1126,8 +1133,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                         let wt_b1_m: f64 = sampling.power_heuristic(1, wis_pdf, 1, bpdf1)
                         let wt_b1: f64 = if top_spec { 1.0 } else { wt_b1_m }
                         let tr_b1: f64 = layer_tr(thickness, wis_wiz)
-                        let vsc_b1: rec.F64x4 = spec_splat((awis_z * wt_b1) * tr_b1)
-                        let cb2: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(vec.fmul_f64x4(beta_if, bf1), vsc_b1), wis_f_over_p)
+                        let cb2 = layer_connection(beta_if, bf1, awis_z, wt_b1, tr_b1, wis_f, wis_pdf)
                         let f_b1: rec.F64x4 = vec.fadd_f64x4(f_acc, cb2)
                         f_after_b1 = f_b1
                     }
@@ -1150,8 +1156,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                         break
                     }
                     let abr_z: f64 = ffi.fabs_f64(br_wz)
-                    let vbr_sc: rec.F64x4 = spec_splat(abr_z / br_pdf)
-                    let beta_br: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(beta_if, br_f), vbr_sc)
+                    let beta_br = vec.fmul_f64x4(beta_if, layer_weight(br_f, abr_z, br_pdf))
                     var f_bot_fin: rec.F64x4 = rec.zero_f64x4()
                     if top_spec {
                         f_bot_fin = f_after_b1
@@ -1408,7 +1413,7 @@ pub fn coated_sample(wo_in: rec.Vec3f, uc: f64, u: rec.Vec2f, tr_top: rec.Trowbr
                     break
                 }
                 let vpsp: rec.F64x4 = spec_splat(ps_pdf)
-                let f_ms: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(f_cur, albedo), vpsp)
+                let f_ms: rec.F64x4 = vec.fmul_f64x4(f_cur, vec.fmul_f64x4(albedo, vpsp))
                 let pdf_ms: f64 = pdf_m0 * ps_pdf
                 depth = depth_n
                 f_cur = f_ms

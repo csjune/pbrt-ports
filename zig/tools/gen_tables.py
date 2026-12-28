@@ -7,8 +7,12 @@ import struct
 import sys
 from pathlib import Path
 
-PBRT_V4 = Path(sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PBRT_V4_UTIL", "../v4o/src/pbrt/util"))
 ZIG_ROOT = Path(__file__).resolve().parent.parent
+# Resolve the default from this script. Explicit overrides remain relative to the caller.
+PBRT_V4 = Path(
+    sys.argv[1] if len(sys.argv) > 1
+    else os.environ.get("PBRT_V4_UTIL", ZIG_ROOT.parent / "v4o/src/pbrt/util")
+)
 SRC_OUT = ZIG_ROOT / "src/data"
 BIN_OUT = ZIG_ROOT / "data"
 SRC_OUT.mkdir(parents=True, exist_ok=True)

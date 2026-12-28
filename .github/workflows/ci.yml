@@ -695,6 +695,7 @@ jobs:
         run: |
           set -euo pipefail
           make BUILD_NATIVE=0 test
+          git diff --exit-code -- src/data/primes_data.zig src/data/spectrum_data.zig
           python3 ../tools/check_mesh_cli.py build/pbrt
           python3 ../tools/check_film_cli.py build/pbrt
           python3 ../tools/check_portal_bdpt.py build/pbrt
@@ -1229,7 +1230,7 @@ jobs:
               PKG="zig-x86_64-windows-${ZIG_VER}.zip"
             fi
             curl -fSL "https://ziglang.org/download/${ZIG_VER}/${PKG}" -o /tmp/zig.zip
-            unzip -q /tmp/zig.zip -d /tmp/zig_unpack
+            python -m zipfile -e /tmp/zig.zip /tmp/zig_unpack
             mv /tmp/zig_unpack/zig-*/* "$HOME/.local/zig-${ZIG_VER}/"
             rm -rf /tmp/zig.zip /tmp/zig_unpack
           else

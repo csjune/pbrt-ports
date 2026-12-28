@@ -86,7 +86,7 @@ jobs:
           fi
           printf '%s\n' "$FILES" | grep -qE '^c/' && c=true || true
           printf '%s\n' "$FILES" | grep -qE '^cs/' && cs=true || true
-          printf '%s\n' "$FILES" | grep -qE '^ll/' && ll=true || true
+          printf '%s\n' "$FILES" | grep -qE '^(ll/|tools/check_companion_cli\.py$)' && ll=true || true
           printf '%s\n' "$FILES" | grep -qE '^v4o/' && v4o=true || true
           printf '%s\n' "$FILES" | grep -qE '^cpp/' && cpp=true || true
           printf '%s\n' "$FILES" | grep -qE '^zig/' && zig=true || true
@@ -289,6 +289,7 @@ jobs:
           done
           (cd apps/imgtool && lml test --cpu x86-64-v3)
           python3 apps/plytool/test_displace.py
+          python3 ../tools/check_companion_cli.py apps
 
       - name: Verify Zero-CRT across all 8 binaries
         working-directory: ll
@@ -901,6 +902,7 @@ jobs:
           done
           (cd apps/imgtool && lml test)
           python apps/plytool/test_displace.py
+          python ../tools/check_companion_cli.py apps
           for bin in \
             "build/pbrt$EXE" \
             "apps/imgtool/build/imgtool$EXE" \
@@ -1384,6 +1386,7 @@ jobs:
           done
           (cd apps/imgtool && lml test)
           python apps/plytool/test_displace.py
+          python ../tools/check_companion_cli.py apps
           for bin in \
             build/pbrt \
             apps/imgtool/build/imgtool \

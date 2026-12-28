@@ -161,7 +161,7 @@ jobs:
 
       # The port resolves its runtime packages from minst/lml.lock.
       - name: Build and test FP32
-        run: python minst/tools/build.py all
+        run: python minst/tools/build.py all ${{ matrix.os == 'ubuntu-24.04' && 'check' || '' }}
 
       - name: Exercise all seven FP32 programs
         run: python tools/check_minst_cli.py --check-libraries minst/build

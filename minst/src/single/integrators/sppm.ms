@@ -388,7 +388,9 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         break
                     }
                     let si_p: rec.Vec3f = codec.read_vec3f(si)
-                    let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+                    // v4 uses the original ray for this BSDF sample. The transformed
+                    // interaction normalizes wo again, changing layered seeds and roulette.
+                    let si_wo = linalg_shims.vec3_neg(rd)
                     let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
                     let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
                     var mats: usize = scene_mats
@@ -850,7 +852,9 @@ fn sppm_trace_block(start: i64, end: i64, log: usize, vctx: usize, sampler: usiz
                             break
                         }
                         let si_p: rec.Vec3f = codec.read_vec3f(si)
-                        let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+                        // v4 uses the original ray for this BSDF sample. The transformed
+                        // interaction normalizes wo again, changing layered seeds and roulette.
+                        let si_wo = linalg_shims.vec3_neg(rd)
                         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
                         var mats: usize = scene_mats
                         let uvd = footprint.at_hit(projection, si, path_time, 0)

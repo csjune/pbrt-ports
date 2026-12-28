@@ -2543,7 +2543,8 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
                                                         let rs0: f64 = lexer.pl_get_float(pl, mem.literal("roughness"), 0.0)
                                                         let rsu: f64 = lexer.pl_get_float(pl, mem.literal("uroughness"), rs0)
                                                         let rsv: f64 = lexer.pl_get_float(pl, mem.literal("vroughness"), rs0)
-                                                        let eta_s: f64 = lexer.pl_get_float(pl, mem.literal("eta"), 1.33)
+                                                        // The v4 default is a float literal even in double builds.
+                                                        let eta_s: f64 = lexer.pl_get_float(pl, mem.literal("eta"), 1.33 as f32 as f64)
                                                         mem.store_f64(f7, rsu)
                                                         mem.store_f64(f8, rsv)
                                                         mem.store_f64(f9, eta_s)

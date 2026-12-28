@@ -296,7 +296,9 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
             break
         }
         let si_p: rec.Vec3f = codec.read_vec3f(si)
-        let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+        // v4 uses the original ray for this BSDF sample. The transformed
+        // interaction normalizes wo again, changing layered seeds and roulette.
+        let si_wo = linalg_shims.vec3_neg(rd)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
         var mats: usize = scene_mats
@@ -725,7 +727,9 @@ fn randomwalk_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: us
             break
         }
         let si_p: rec.Vec3f = codec.read_vec3f(si)
-        let si_wo: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_WO)
+        // v4 uses the original ray for this BSDF sample. The transformed
+        // interaction normalizes wo again, changing layered seeds and roulette.
+        let si_wo = linalg_shims.vec3_neg(rd)
         let si_n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
         let si_uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
         var mats: usize = scene_mats

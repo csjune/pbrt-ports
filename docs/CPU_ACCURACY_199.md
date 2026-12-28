@@ -692,8 +692,12 @@ before rounding to the selected precision.
 
 ### LML compatibility
 
-The renderer and the six tools use LML `2d50a78`, lml-std `b64e3d8`
-and lml-ext `22b618b`. The bridge preserves the rounded survival
+The measured build used LML `2d50a78`, lml-std `b64e3d8` and
+lml-ext `22b618b`. Updating the CLI to `94aae3c` and lml-std to
+`d08ad58` produced byte-identical FP32 and FP64 accuracy binaries.
+The updated HTTP code is outside the renderer's package graph.
+
+The bridge preserves the rounded survival
 probability in the exponential samplers. It also selects texture
 footprints in normalized UV space. In a separate rectangular EWA test,
 32,768 finite samples were within 1.2e−7 of v4 in FP32.

@@ -4,7 +4,7 @@ This document is the single source of truth for cross-module `%struct.*` layouts
 
 ## 1. OS & Standard Library Layer (`lml-std` + `lib/os/`)
 
-The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/b64e3d872dcf2284515f27d86659c825838a0eed/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/22b618b13ff835072c8a624a183069d47f377f81/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
+The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/d08ad580fcc987d5ce336219b68bfdd5bc202198/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/22b618b13ff835072c8a624a183069d47f377f81/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
 
 `@pbrt_sobol_sample_block8` handles lazy setup. Call `@pbrt_sobol_sample_prepared_block8` only after the renderer's table is prepared. Both sample eight consecutive dimensions, not eight paths.
 

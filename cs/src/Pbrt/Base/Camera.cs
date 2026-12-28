@@ -22,6 +22,8 @@ public abstract partial class Camera
 
     public abstract Film GetFilm();
 
+    internal virtual bool HasMedium => false;
+
     public abstract Float SampleTime(Float u);
 
     public abstract void InitMetadata(ImageMetadata metadata);

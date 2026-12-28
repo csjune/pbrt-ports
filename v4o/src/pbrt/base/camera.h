@@ -52,6 +52,8 @@ class Camera : public TaggedPointer<PerspectiveCamera, OrthographicCamera,
 
     PBRT_CPU_GPU inline Film GetFilm() const;
 
+    PBRT_CPU_GPU inline bool HasMedium() const;
+
     PBRT_CPU_GPU inline Float SampleTime(Float u) const;
 
     void InitMetadata(ImageMetadata *metadata) const;

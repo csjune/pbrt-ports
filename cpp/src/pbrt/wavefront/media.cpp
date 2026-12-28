@@ -19,7 +19,7 @@ struct SampleMediumScatteringCallback {
 };
 
 // WavefrontPathIntegrator Participating Media Methods
-void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
+void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth, int sampleIndex) {
     if (!haveMedia)
         return;
 
@@ -41,7 +41,9 @@ void WavefrontPathIntegrator::SampleMediumInteraction(int wavefrontDepth) {
             SampledSpectrum r_u = w.r_u;
             SampledSpectrum r_l = w.r_l;
             SampledSpectrum L(0.f);
-            RNG rng(Hash(ray.o, tMax), Hash(ray.d));
+            Point2i pixel = pixelSampleState.pPixel[w.pixelIndex];
+            RNG rng = WavefrontMediumRNG(ray, tMax, pixel, sampleIndex, w.depth,
+                                         GetOptions().seed);
 
             PBRT_DBG("Lambdas %f %f %f %f\n", lambda[0], lambda[1], lambda[2], lambda[3]);
             PBRT_DBG("Medium sample beta %f %f %f %f r_u %f %f %f %f r_l %f %f "

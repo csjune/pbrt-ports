@@ -740,6 +740,32 @@ Float CenterAvgG(const Image &img, int r = 2) {
 
 }  // namespace
 
+TEST(Wavefront, CameraOnlyMedium) {
+    // Four units of pure absorption. No shape names a medium, but primary
+    // rays must still be queued for tracking before adding area emission.
+    const std::string source = R"(
+Film "rgb" "integer xresolution" 8 "integer yresolution" 8 "string filename" "$OUT$"
+PixelFilter "box"
+Sampler "independent" "integer pixelsamples" 64
+Integrator "volpath" "integer maxdepth" 2
+MakeNamedMedium "fog" "string type" "homogeneous"
+    "spectrum sigma_s" [360 0 830 0] "spectrum sigma_a" [360 0.25 830 0.25]
+MediumInterface "" "fog"
+Camera "perspective" "float fov" 1
+MediumInterface "" ""
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [1 1 1]
+Translate 1 0 0
+ReverseOrientation
+Shape "disk" "float height" 4 "float radius" 6
+)";
+    for (bool nonTiled : {false, true}) {
+        Float mean = AvgAll(
+            RenderTestScene(source, inTestDir("camera_fog.exr"), true, nonTiled));
+        EXPECT_NEAR(mean, std::exp(Float(-1)), Float(.04));
+    }
+}
+
 TEST(Wavefront, NullBoundaryPreservesBounces) {
     const std::string wallScene = R"(
 LookAt 0 0 -6  0 0 0  0 1 0

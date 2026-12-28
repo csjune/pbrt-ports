@@ -858,8 +858,9 @@ Medium BasicScene::GetMedium(const std::string &name, const FileLoc *loc) {
 
             pstd::optional<Medium> m = fiter->second->TryGetResult(&mediaMutex);
             if (m) {
+                // CreateMedia may be iterating mediumJobs while TryGetResult
+                // releases mediaMutex. Leave removal to its final clear().
                 mediaMap[name] = *m;
-                mediumJobs.erase(fiter);
                 mediaMutex.unlock();
                 return *m;
             }

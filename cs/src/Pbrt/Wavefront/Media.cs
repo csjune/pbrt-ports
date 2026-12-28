@@ -98,7 +98,15 @@ public sealed partial class WavefrontPathIntegrator
     }
 
     // WavefrontPathIntegrator Participating Media Methods
-    private void SampleMediumInteraction(int wavefrontDepth)
+    // Include the film sample in the free-flight stream even when the ray
+    // geometry is fixed. Queue indices can change with tile scheduling.
+    private static RNG MediumRng(in Ray ray, Float tMax, Point2i pixel, int sampleIndex, int depth)
+    {
+        ulong path = Hash(pixel, sampleIndex, depth, Options.seed);
+        return new RNG(HashPoint3fFloat(ray.o, tMax), HashVector3f(ray.d) ^ path);
+    }
+
+    private void SampleMediumInteraction(int wavefrontDepth, int sampleIndex)
     {
         if (!haveMedia)
             return;
@@ -118,7 +126,8 @@ public sealed partial class WavefrontPathIntegrator
                 SampledSpectrum beta = w.beta;
                 SampledSpectrum r_u = w.r_u;
                 SampledSpectrum r_l = w.r_l;
-                RNG rng = new(HashPoint3fFloat(ray.o, tMax), HashVector3f(ray.d));
+                RNG rng = MediumRng(ray, tMax, pixelSampleState.pPixel[w.pixelIndex],
+                                    sampleIndex, w.depth);
 
                 Float uDist = rng.Uniform<Float>();
 

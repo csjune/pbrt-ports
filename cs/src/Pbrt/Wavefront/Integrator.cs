@@ -176,6 +176,8 @@ public sealed partial class WavefrontPathIntegrator
         LOG_VERBOSE($"Finished creating materials");
 
         camera = scene.GetCamera();
+        // The camera can be the only source of rays in a medium.
+        haveMedia |= camera.HasMedium;
         film = camera.GetFilm();
         filter = film.GetFilter();
         sampler = scene.GetSampler();
@@ -408,7 +410,7 @@ public sealed partial class WavefrontPathIntegrator
                         stats.indirectRays[wavefrontDepth] += statsQueue.Size();
                     }
 
-                    SampleMediumInteraction(wavefrontDepth);
+                    SampleMediumInteraction(wavefrontDepth, sampleIndex);
 
                     HandleEscapedRays();
 

@@ -9166,6 +9166,12 @@ do_cam:
   %cam_t = call ptr @consume_string_arena(ptr %lex, ptr %arena)
   call void @pbrt_pl_parse_arena(ptr %lex, ptr %pl, ptr %arena)
   %st_cam = call ptr @cur_state(ptr %ctx)
+  ; Camera captures the current outside medium. Later interfaces can
+  ; change the world without changing the medium of the primary ray.
+  %outside_p = getelementptr %struct.PbrtGfxState, ptr %st_cam, i64 0, i32 8
+  %camera_medium = load i32, ptr %outside_p, align 4
+  %cmed_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 23
+  store i32 %camera_medium, ptr %cmed_p, align 4
   %ctm_cam = getelementptr %struct.PbrtGfxState, ptr %st_cam, i64 0, i32 0
   ; worldFromCamera = Inverse(ctm): swap m and mInv!
   %cwfc = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 17
@@ -9890,13 +9896,6 @@ do_mi:
   %omp_mi = getelementptr %struct.PbrtGfxState, ptr %st_mi, i64 0, i32 8
   store i32 %id_in, ptr %imp_mi, align 4
   store i32 %id_out, ptr %omp_mi, align 4
-  %iw_mi_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 15
-  %iw_mi = load i32, ptr %iw_mi_p, align 4
-  %pre_w = icmp eq i32 %iw_mi, 0
-  br i1 %pre_w, label %set_cam_med, label %reset_arena
-set_cam_med:
-  %cmed_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 23
-  store i32 %id_out, ptr %cmed_p, align 4
   br label %reset_arena
 
 do_makemed:

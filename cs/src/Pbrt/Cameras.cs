@@ -305,6 +305,7 @@ public abstract class CameraBase : Camera
 
     // CameraBase Public Methods
     public override Film GetFilm() => film;
+    internal override bool HasMedium => medium != null;
     public override CameraTransform GetCameraTransform() => cameraTransform;
 
     public override Float SampleTime(Float u) => Lerp(u, shutterOpen, shutterClose);

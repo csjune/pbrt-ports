@@ -3,6 +3,7 @@
 --display-server (tev TCP loopback), and unknown/unsupported flag handling."""
 
 import argparse
+import math
 from pathlib import Path
 import socket
 import struct
@@ -181,6 +182,49 @@ Shape "sphere" "float radius" 1
         assert result.returncode > 0, (invalid, result.returncode)
 
 
+def check_camera_medium(run, root):
+    # Hold geometry, time and wavelengths fixed. For four units of a pure
+    # absorber at sigma_a = 0.25 the expected transmittance is exp(-1).
+    src = root / 'camera-medium.pbrt'
+    dst = root / 'camera-medium.pfm'
+
+    def brightness(fog, *, threads=1, seed=11, wavefront=True):
+        interface = 'MediumInterface "fog" "fog"' if fog else ''
+        src.write_text(f'''Film "rgb" "integer xresolution" 1 "integer yresolution" 1
+PixelFilter "box"
+Sampler "independent" "integer pixelsamples" 4096
+Integrator "volpath" "integer maxdepth" 2
+MakeNamedMedium "fog" "string type" "homogeneous"
+    "spectrum sigma_s" [360 0 830 0] "spectrum sigma_a" [360 0.25 830 0.25]
+{interface}
+Camera "perspective"
+MediumInterface "" ""
+WorldBegin
+AreaLightSource "diffuse" "rgb L" [1 1 1]
+ReverseOrientation
+Shape "disk" "float height" 4 "float radius" 6
+''', encoding='ascii')
+        dst.unlink(missing_ok=True)
+        flags = ['--wavefront'] if wavefront else []
+        run(['--quiet', '--disable-pixel-jitter', '--disable-wavelength-jitter',
+             '--nthreads', str(threads), '--seed', str(seed), *flags,
+             '--outfile', str(dst), str(src)])
+        w, h, values = read_pfm(dst)
+        assert (w, h) == (1, 1) and all(map(math.isfinite, values)), (w, h, values)
+        return sum(values)
+
+    clear = brightness(False)
+    assert clear > 0
+    first = brightness(True)
+    assert first == brightness(True, threads=2)
+    second = brightness(True, seed=12)
+    assert first != second, 'medium stream ignored the seed'
+    # Exercise concurrent camera construction in both CPU integrators.
+    for total in (first, second, brightness(True, threads=4, wavefront=False)):
+        # About five standard deviations for 4096 Bernoulli samples.
+        assert abs(total / clear - math.exp(-1)) < .04, (total, clear)
+
+
 def run_cli_checks(exe, port, *, fp64=False):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -190,6 +234,8 @@ def run_cli_checks(exe, port, *, fp64=False):
 
         def run(args, check=True):
             return subprocess.run([str(exe)] + args, capture_output=True, text=True, timeout=30, check=check)
+
+        check_camera_medium(run, root)
 
         # --quick shrinks 64x64 -> 16x16 and succeeds
         out.unlink(missing_ok=True)

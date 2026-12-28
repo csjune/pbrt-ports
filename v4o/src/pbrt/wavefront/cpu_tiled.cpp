@@ -357,7 +357,9 @@ class CPUTiledRunner {
             SampledSpectrum r_u = w.r_u;
             SampledSpectrum r_l = w.r_l;
             SampledSpectrum L(0.f);
-            RNG rng(Hash(ray.o, tMax), Hash(ray.d));
+            const TilePixelState &pixel = st.pixels[w.pixelIndex];
+            RNG rng = WavefrontMediumRNG(ray, tMax, pixel.pPixel, pixel.sampleIndex,
+                                         w.depth, GetOptions().seed);
 
             bool scattered = false;
             Float uDist = rng.Uniform<Float>();

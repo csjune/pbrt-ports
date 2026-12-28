@@ -653,6 +653,32 @@ public class IntegratorsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void WavefrontTracksCameraOnlyMedium(bool forceNonTiled)
+    {
+        // Four units of pure absorption without any shape in a medium.
+        const string source = """
+            Film "rgb" "integer xresolution" 8 "integer yresolution" 8 "string filename" "$OUT$"
+            PixelFilter "box"
+            Sampler "independent" "integer pixelsamples" 64
+            Integrator "volpath" "integer maxdepth" 2
+            MakeNamedMedium "fog" "string type" "homogeneous"
+                "spectrum sigma_s" [360 0 830 0] "spectrum sigma_a" [360 0.25 830 0.25]
+            MediumInterface "" "fog"
+            Camera "perspective" "float fov" 1
+            MediumInterface "" ""
+            WorldBegin
+            AreaLightSource "diffuse" "rgb L" [1 1 1]
+            Translate 1 0 0
+            ReverseOrientation
+            Shape "disk" "float height" 4 "float radius" 6
+            """;
+        Float mean = ImageAverage(RenderScene(source, true, forceNonTiled));
+        Assert.InRange(Math.Abs(mean - Math.Exp(-1)), 0, .04);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void WavefrontNullBoundaryPreservesBounces(bool forceNonTiled)
     {
         // ISS-39: 4 stacked null interface planes with maxdepth 2 must not steal bounces.

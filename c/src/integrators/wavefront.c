@@ -311,6 +311,7 @@ typedef struct WfRenderCtx {
     u8                     *mat_needs_diffs;
     i32                     n_workers;
     i32                     spp;
+    i32                     render_seed;
     i32                     max_depth;
     i32                     tile_w;
     i32                     tile_h;
@@ -1194,7 +1195,10 @@ static void wf_stage_sample_medium(const WfRenderCtx *ctx, PbrtTileWavefrontStat
 
         if (med) {
             /* Keep -ray.d as in v4. Renormalizing shifts the next medium RNG key. */
-            PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(ray.o, t_hit), wf_hash_vec_seed(ray.d));
+            u64 path = wf_medium_path_seed(st->pixels.p_pixel[pidx], st->pixels.sample_idx[pidx],
+                                           depth, ctx->render_seed);
+            PbrtRNG rng = pbrt_rng_make(wf_hash_ray_seed(ray.o, t_hit),
+                                       wf_hash_vec_seed(ray.d) ^ path);
             Float u_dist = pbrt_rng_float(&rng);
 
             bool handled_achrom = false;
@@ -2365,6 +2369,7 @@ void pbrt_integrate_wavefront(PbrtScene *scene, const PbrtSceneOptions *opts,
         .mat_needs_diffs      = mat_needs_diffs,
         .n_workers            = n_threads,
         .spp                  = spp,
+        .render_seed          = opts ? opts->seed : 0,
         .max_depth            = max_depth,
         .tile_w               = tile_w,
         .tile_h               = tile_h,

@@ -18,12 +18,22 @@
 #include <pbrt/gpu/util.h>
 #endif  // PBRT_BUILD_GPU_RENDERER
 #include <pbrt/options.h>
+#include <pbrt/util/hash.h>
 #include <pbrt/util/parallel.h>
 #include <pbrt/util/pstd.h>
+#include <pbrt/util/rng.h>
 #include <pbrt/wavefront/workitems.h>
 #include <pbrt/wavefront/workqueue.h>
 
 namespace pbrt {
+
+// Identical rays still need independent free-flight samples. Use the film
+// coordinates and sample, never a queue slot or thread index, for replay.
+PBRT_CPU_GPU inline RNG WavefrontMediumRNG(const Ray &ray, Float tMax, Point2i pixel,
+                                         int sampleIndex, int depth, int seed) {
+    uint64_t path = Hash(pixel, sampleIndex, depth, seed);
+    return RNG(Hash(ray.o, tMax), Hash(ray.d) ^ path);
+}
 
 class BasicScene;
 class GUI;
@@ -72,7 +82,7 @@ class WavefrontPathIntegrator {
     void GenerateRaySamples(int wavefrontDepth, int sampleIndex);
 
     void TraceShadowRays(int wavefrontDepth);
-    void SampleMediumInteraction(int wavefrontDepth);
+    void SampleMediumInteraction(int wavefrontDepth, int sampleIndex);
     template <typename PhaseFunction>
     void SampleMediumScattering(int wavefrontDepth);
     void SampleSubsurface(int wavefrontDepth);

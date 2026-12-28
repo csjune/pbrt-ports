@@ -8,11 +8,33 @@
 
 #include <pbrt/bssrdf.h>
 #include <pbrt/samplers.h>
+#include <pbrt/wavefront/integrator.h>
 #include <pbrt/util/scattering.h>
 
 #include <set>
 
 using namespace pbrt;
+
+TEST(Sampler, FixedRayMediumSamples) {
+    // With pixel jitter disabled the same point and direction recur at
+    // every sample. The free-flight distribution must still converge.
+    Ray ray(Point3f(0, 0, 0), Vector3f(0, 0, 1));
+    auto draw = [&](Point2i pixel, int index, int depth, int seed) {
+        RNG rng = WavefrontMediumRNG(ray, 4, pixel, index, depth, seed);
+        return rng.Uniform<Float>();
+    };
+    Point2i p(0, 0);
+    Float first = draw(p, 0, 0, 11);
+    EXPECT_EQ(first, draw(p, 0, 0, 11));
+    EXPECT_NE(first, draw(Point2i(1, 0), 0, 0, 11));
+    EXPECT_NE(first, draw(p, 0, 1, 11));
+    EXPECT_NE(first, draw(p, 0, 0, 12));
+    int transmitted = 0;
+    constexpr int count = 16384;
+    for (int i = 0; i < count; ++i)
+        transmitted += draw(p, i, 0, 11) >= 1 - std::exp(Float(-1));
+    EXPECT_NEAR(Float(transmitted) / count, std::exp(Float(-1)), Float(.02));
+}
 
 TEST(Sampler, RNGDimensionRestart) {
     const Point2i pixel(13, 9);

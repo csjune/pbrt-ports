@@ -570,7 +570,8 @@ public sealed partial class WavefrontPathIntegrator
             SampledSpectrum beta = w.beta;
             SampledSpectrum r_u = w.r_u;
             SampledSpectrum r_l = w.r_l;
-            RNG rng = new(HashPoint3fFloat(ray.o, tMax), HashVector3f(ray.d));
+            ref readonly var pixel = ref st.pixels[w.pixelIndex];
+            RNG rng = MediumRng(ray, tMax, pixel.pPixel, pixel.sampleIndex, w.depth);
             Float uDist = rng.Uniform<Float>();
 
             SampledSpectrum L = new(0f);

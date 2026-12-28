@@ -538,8 +538,9 @@ public sealed class BasicScene
                     ErrorExit(loc, $"{name}: medium is not defined.");
                 if (job!.TryGetResult(mediaMutex, out m))
                 {
+                    // CreateMedia can be enumerating the jobs while TryGetResult
+                    // releases mediaMutex. Let CreateMedia clear them together.
                     mediaMap[name] = m;
-                    mediumJobs.Remove(name);
                     return m;
                 }
             }

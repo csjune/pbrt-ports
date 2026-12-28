@@ -599,7 +599,8 @@ static void test_bmw_m6_smoke(void) {
  * Main Entry Point (Zero-CRT c_main)
  * ============================================================================ */
 
-// v4 Wavefront, 4 spp: the one dark pixel in FP32 is (6,11), not (6,8).
+// v4 Wavefront, 4 spp. With per-sample free flight, seed 0 leaves no
+// dark pixels. Check an exact location in each precision to catch shifts.
 static void test_wavefront_medium_position(void) {
     static const char src[] =
         "LookAt 0 0 -5  0 0 0  0 1 0\n"
@@ -626,6 +627,7 @@ static void test_wavefront_medium_position(void) {
         "    AttributeEnd";
     PbrtSceneOptions opts = pbrt_scene_options_default();
     opts.use_wavefront = true;
+    opts.seed = sizeof(Float) == 4 ? 13 : 8;
     PbrtScene scene = {};
     PbrtParseError err = {};
     if (!pbrt_scene_build_string(src, sizeof(src) - 1, "wf_medium.pbrt", &opts, &scene, &err)) {
@@ -637,7 +639,8 @@ static void test_wavefront_medium_position(void) {
     for (i32 y = 0; y < 16; ++y) {
         for (i32 x = 0; x < 16; ++x) {
             Vec3f rgb = pbrt_film_get_pixel_rgb(&scene.film, pt2i(x, y), rs.splat_scale);
-            bool expected_dark = sizeof(Float) == 4 && x == 6 && y == 11;
+            bool expected_dark = sizeof(Float) == 4 ? (x == 6 && y == 9)
+                                                     : (x == 10 && y == 3);
             EXPECT_TRUE(expected_dark ? (rgb.x == 0 && rgb.y == 0 && rgb.z == 0)
                                       : (rgb.x + rgb.y + rgb.z > 0));
         }
@@ -646,6 +649,13 @@ static void test_wavefront_medium_position(void) {
 }
 
 static void test_wavefront_seeds(void) {
+    Point2i pixel = {5, 7};
+    u64 path = wf_medium_path_seed(pixel, 3, 1, 11);
+    EXPECT_TRUE(path == wf_medium_path_seed(pixel, 3, 1, 11));
+    EXPECT_TRUE(path != wf_medium_path_seed((Point2i){6, 7}, 3, 1, 11));
+    EXPECT_TRUE(path != wf_medium_path_seed(pixel, 4, 1, 11));
+    EXPECT_TRUE(path != wf_medium_path_seed(pixel, 3, 2, 11));
+    EXPECT_TRUE(path != wf_medium_path_seed(pixel, 3, 1, 12));
     // v4 Hash(o, tMax), Hash(o) and Hash(d). Signed zero is part of the ray.
     Vec3f o = {1.25, -0.0, -3.5}, d = {-0.75, 0.5, 0.25};
     u64 medium = wf_hash_ray_seed(o, 9.125);

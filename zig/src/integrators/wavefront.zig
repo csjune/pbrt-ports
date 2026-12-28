@@ -219,6 +219,13 @@ inline fn hashRaySeed(o: Vec3, t: Float) u64 {
     return vm.murmurHash64A(std.mem.asBytes(&key), 0);
 }
 
+// Match v4 Hash(pixel, sampleIndex, depth, seed). A fixed camera ray
+// must still sample free flight separately for each pixel sample.
+inline fn mediumPathSeed(pixel: Point2i, sample_index: i32, depth: i32, seed: i32) u64 {
+    const key = [_]i32{ pixel.x, pixel.y, sample_index, depth, seed };
+    return vm.murmurHash64A(std.mem.asBytes(&key), 0);
+}
+
 inline fn hashVecSeed(v: Vec3) u64 {
     const key = [_]Float{ v.x, v.y, v.z };
     return vm.murmurHash64A(std.mem.asBytes(&key), 0);
@@ -402,6 +409,7 @@ const WfRenderCtx = struct {
     epoch: u64,
     next_worker_id: std.atomic.Value(usize) = .init(0),
     spp: i32,
+    render_seed: i32,
     max_depth: i32,
     tile_w: i32,
     tile_h: i32,
@@ -1654,7 +1662,8 @@ fn stageSampleMedium(
 
         if (med_opt) |med| {
             // Keep -ray.d as in v4. Renormalizing shifts the next medium RNG key.
-            var rng = PbrtRNG.init(hashRaySeed(ray.o, t_hit), hashVecSeed(ray.d));
+            const path = mediumPathSeed(st.pixels.p_pixel[pidx], st.pixels.sample_idx[pidx], depth, ctx.render_seed);
+            var rng = PbrtRNG.init(hashRaySeed(ray.o, t_hit), hashVecSeed(ray.d) ^ path);
             const u_dist = rng.nextFloat();
 
             // Accuracy-preserving NanoVDB achromatic delta-tracking fast path
@@ -3196,6 +3205,7 @@ pub fn integrateWavefront(
         .mat_diff_flags = mat_diff_flags,
         .epoch = epoch,
         .spp = spp,
+        .render_seed = opts.seed,
         .max_depth = max_depth,
         .tile_w = tile_w,
         .tile_h = tile_h,
@@ -3286,6 +3296,16 @@ fn verifyFilmFiniteAndPositive(scene: *const sc.Scene, splat_scale: Float) !stru
         .mean_luma = sum_luma / @as(f64, @floatFromInt(n_pix)),
         .nonzero_pixels = nonzero,
     };
+}
+
+test "medium samples distinguish paths even when the ray is fixed" {
+    const pixel = Point2i{ .x = 5, .y = 7 };
+    const path = mediumPathSeed(pixel, 3, 1, 11);
+    try std.testing.expectEqual(path, mediumPathSeed(pixel, 3, 1, 11));
+    try std.testing.expect(path != mediumPathSeed(.{ .x = 6, .y = 7 }, 3, 1, 11));
+    try std.testing.expect(path != mediumPathSeed(pixel, 4, 1, 11));
+    try std.testing.expect(path != mediumPathSeed(pixel, 3, 2, 11));
+    try std.testing.expect(path != mediumPathSeed(pixel, 3, 1, 12));
 }
 
 test "wavefront medium and shadow seeds preserve the raw ray components" {
@@ -3449,6 +3469,9 @@ test "wavefront homogeneous participating medium + interface boundary" {
     var opts = sc.SceneOverrides.default();
     opts.quiet = true;
 
+    // The corrected v4 free-flight stream leaves no dark pixels at seed
+    // zero. Exercise the exact location of one dark pixel in each width.
+    opts.seed = if (Float == f32) 13 else 8;
     for ([_]i32{ 4, 8 }) |spp| {
         opts.spp_override = spp;
         var scene = try sc.loadSceneString(alloc, med_src, "wf_medium.pbrt", opts, &perr);
@@ -3462,13 +3485,12 @@ test "wavefront homogeneous participating medium + interface boundary" {
 
         const check = try verifyFilmFiniteAndPositive(&scene, stats.splat_scale);
         try t.expect(check.mean_luma > 0.05);
-        // Reference Wavefront leaves one dark pixel at 4 spp in FP32.
-        // Counting alone missed a shift from (6,11) to (6,8).
-        if (Float == f32 and spp == 4) {
-            const dark = scene.film.getPixelRgb(Point2i.init(6, 11), stats.splat_scale);
+        if (spp == 4) {
+            const pos = if (Float == f32) Point2i.init(6, 9) else Point2i.init(10, 3);
+            const dark = scene.film.getPixelRgb(pos, stats.splat_scale);
             try t.expect(dark.x == 0 and dark.y == 0 and dark.z == 0);
         }
-        const expected: usize = if (Float == f32 and spp == 4) 255 else 256;
+        const expected: usize = if (spp == 4) 255 else 256;
         try t.expectEqual(expected, check.nonzero_pixels);
     }
 }

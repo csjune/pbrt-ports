@@ -152,6 +152,8 @@ WavefrontPathIntegrator::WavefrontPathIntegrator(
     // concurrently with the OptiX acceleration-structure construction work
     // that follows. (Verbotten on Windows.)
     camera = scene.GetCamera();
+    // The camera can be the only source of rays in a medium.
+    haveMedia |= camera.HasMedium();
     film = camera.GetFilm();
     filter = film.GetFilter();
     sampler = scene.GetSampler();
@@ -454,7 +456,7 @@ Float WavefrontPathIntegrator::Render() {
                            });
                     }
 
-                    SampleMediumInteraction(wavefrontDepth);
+                    SampleMediumInteraction(wavefrontDepth, sampleIndex);
 
                     HandleEscapedRays();
 

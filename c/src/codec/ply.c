@@ -1342,6 +1342,8 @@ PBRT_INLINE Float diff_of_products_F(Float a, Float b, Float c, Float d) {
     return dop + err;
 }
 
+// v4 divides each component by the length. A rounded reciprocal changes
+// both displaced midpoints and the final face and vertex normals.
 PBRT_INLINE void accum_tri_normal_serial(const Float *p, Float *n, i32 nv, i32 v0, i32 v1, i32 v2) {
     if ((u32)v0 >= (u32)nv || (u32)v1 >= (u32)nv || (u32)v2 >= (u32)nv)
         return;
@@ -1355,8 +1357,8 @@ PBRT_INLINE void accum_tri_normal_serial(const Float *p, Float *n, i32 nv, i32 v
     Float cz = diff_of_products_F(ax, by, ay, bx);
     Float l2 = cx * cx + cy * cy + cz * cz;
     if (l2 > PBRT_F(0.0)) {
-        Float inv = PBRT_F(1.0) / cf_sqrt(l2);
-        Float nx = cx * inv, ny = cy * inv, nz = cz * inv;
+        Float len = cf_sqrt(l2);
+        Float nx = cx / len, ny = cy / len, nz = cz / len;
         n[(usize)v0 * 3 + 0] += nx; n[(usize)v0 * 3 + 1] += ny; n[(usize)v0 * 3 + 2] += nz;
         n[(usize)v1 * 3 + 0] += nx; n[(usize)v1 * 3 + 1] += ny; n[(usize)v1 * 3 + 2] += nz;
         n[(usize)v2 * 3 + 0] += nx; n[(usize)v2 * 3 + 1] += ny; n[(usize)v2 * 3 + 2] += nz;
@@ -1370,10 +1372,10 @@ static void normalize_vertex_normals(i64 start, i64 end, i32 tid, void *raw) {
         Float *vn = norms + (usize)i * 3;
         Float l2 = vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2];
         if (l2 > PBRT_F(0.0)) {
-            Float inv = PBRT_F(1.0) / cf_sqrt(l2);
-            vn[0] *= inv;
-            vn[1] *= inv;
-            vn[2] *= inv;
+            Float len = cf_sqrt(l2);
+            vn[0] /= len;
+            vn[1] /= len;
+            vn[2] /= len;
         }
     }
 }
@@ -1675,8 +1677,8 @@ static i32 disp_add_midpoint(DispBuildMesh *bm, i32 e0, i32 e1) {
         Float nx = n0[0] + n1[0], ny = n0[1] + n1[1], nz = n0[2] + n1[2];
         Float l2 = nx * nx + ny * ny + nz * nz;
         if (l2 > PBRT_F(0.0)) {
-            Float inv = PBRT_F(1.0) / cf_sqrt(l2);
-            nx *= inv; ny *= inv; nz *= inv;
+            Float len = cf_sqrt(l2);
+            nx /= len; ny /= len; nz /= len;
         }
         bm->n[vmid * 3 + 0] = nx;
         bm->n[vmid * 3 + 1] = ny;
@@ -1933,8 +1935,8 @@ static void bfs_midpoint_worker(i64 cs, i64 ce, i32 tid, void *raw) {
                 Float nx = n0[0] + n1[0], ny = n0[1] + n1[1], nz = n0[2] + n1[2];
                 Float l2 = nx * nx + ny * ny + nz * nz;
                 if (l2 > PBRT_F(0.0)) {
-                    Float inv = PBRT_F(1.0) / cf_sqrt(l2);
-                    nx *= inv; ny *= inv; nz *= inv;
+                    Float len = cf_sqrt(l2);
+                    nx /= len; ny /= len; nz /= len;
                 }
                 c->n_data[(usize)vmid * 3 + 0] = nx;
                 c->n_data[(usize)vmid * 3 + 1] = ny;

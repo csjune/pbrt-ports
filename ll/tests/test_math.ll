@@ -101,6 +101,7 @@ declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
 declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
 declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f)
 declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
 
@@ -169,6 +170,13 @@ declare float @pbrt_hg_sample(%struct.Vec3f, float, %struct.Vec2f, ptr)
 @g_spec_CIE_X = external constant [471 x float]
 @g_spec_CIE_Y = external constant [471 x float]
 @g_spec_CIE_Z = external constant [471 x float]
+
+@inverse_cancellation = private unnamed_addr constant %struct.SquareMatrix4 { [4 x <4 x float>] [
+    <4 x float> <float 1.0, float 0.0, float f0x5D800000, float f0xDD800000>,
+    <4 x float> <float 0.0, float 1.0, float 0.0, float 0.0>,
+    <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>,
+    <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>
+  ] }, align 32
 
 @n_t1 = private unnamed_addr constant [25 x i8] c"math/half_and_float_bits\00", align 1
 @n_t2 = private unnamed_addr constant [25 x i8] c"math/vec3_frame_octahedr\00", align 1
@@ -495,6 +503,35 @@ entry:
   call void @lml_test_assert_true(i32 %okiy, ptr @m_ok)
   call void @lml_test_assert_true(i32 %okiz, ptr @m_ok)
 
+  ; With the inverse already supplied, z and translation cancel before
+  ; the x term is added. Left-to-right evaluation loses x in both precisions.
+  %grouped = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr @inverse_cancellation, %struct.Vec3f {float 1.0, float 0.0, float 1.0})
+  %grouped_x = extractvalue %struct.Vec3f %grouped, 0
+  %group_ok = fcmp oeq float %grouped_x, 1.0
+  %group_z = zext i1 %group_ok to i32
+  call void @lml_test_assert_true(i32 %group_z, ptr @m_ok)
+
+  ; The inverse transpose must round each Normal3 product before adding.
+  ; Its first column cancels exactly for (1, 0.1, 0); an FMA leaves a
+  ; residual that changes the shading frame on transformed triangle meshes.
+  store %struct.Transform zeroinitializer, ptr %xf_t, align 16
+  %inv_xx = getelementptr %struct.Transform, ptr %xf_t, i64 0, i32 1, i32 0, i64 0, i64 0
+  %inv_yx = getelementptr %struct.Transform, ptr %xf_t, i64 0, i32 1, i32 0, i64 1, i64 0
+  %inv_xy = getelementptr %struct.Transform, ptr %xf_t, i64 0, i32 1, i32 0, i64 0, i64 1
+  %ny = fdiv float 1.0, 10.0
+  %neg = fmul float %ny, -3.0
+  store float %neg, ptr %inv_xx, align 4
+  store float 3.0, ptr %inv_yx, align 4
+  store float 2.0, ptr %inv_xy, align 4
+  %normal = insertvalue %struct.Vec3f { float 1.0, float 0.0, float 0.0 }, float %ny, 1
+  %rotated = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_t, %struct.Vec3f %normal)
+  %out_x = extractvalue %struct.Vec3f %rotated, 0
+  %out_y = extractvalue %struct.Vec3f %rotated, 1
+  %zero_x = fcmp oeq float %out_x, 0.0
+  %two_y = fcmp oeq float %out_y, 2.0
+  %normal_ok = and i1 %zero_x, %two_y
+  %normal_pass = zext i1 %normal_ok to i32
+  call void @lml_test_assert_true(i32 %normal_pass, ptr @m_ok)
   ; Moving a LookAt frame without changing either axis must not
   ; change the orientation used to intersect curves.
   call void @pbrt_xform_look_at(%struct.Vec3f { float 0.0, float 16.0, float -25.0 }, %struct.Vec3f { float 1.0, float 17.0, float -24.0 }, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %xf_r)
@@ -686,6 +723,12 @@ entry:
   %nok = fcmp ole float %anv, 1.0
   %noki = zext i1 %nok to i32
   call void @lml_test_assert_true(i32 %noki, ptr @m_ok)
+
+  ; v4's fade weight near the edge of a Perlin cell.
+  %edge_noise = call float @pbrt_perlin_noise3(float 0.28125, float -0.0029296875, float 1.28125)
+  %edge_ok = fcmp oeq float %edge_noise, f0xBED298DA
+  %edge_i = zext i1 %edge_ok to i32
+  call void @lml_test_assert_true(i32 %edge_i, ptr @m_ok)
 
   ; Straight line Bezier (0,0,0) -> (3,0,0): at u=0.5 -> (1.5,0,0), deriv=(3,0,0)
   %c0 = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 0.0)

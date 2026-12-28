@@ -251,7 +251,8 @@ declare %struct.Vec3f @pbrt_vec3_cross(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f) memory(none)
 declare %struct.Vec3f @pbrt_vec3_face_forward(%struct.Vec3f, %struct.Vec3f)
-declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr) nounwind
+declare { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_xform_apply_bounds(ptr, %struct.Bounds3f)
@@ -7797,103 +7798,12 @@ ret_false:
   ret i1 false
 }
 
-; Transform object-space point error bound through SquareMatrix4 (exact pbrt-v4 gamma(3) bound)
-define internal %struct.Vec3f @inst_xform_point_error(ptr %m, %struct.Vec3f %pObj, %struct.Vec3f %pErrObj) nounwind memory(read) {
-entry:
-  %r0p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 0
-  %r1p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 1
-  %r2p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 2
-  %r0 = load <4 x float>, ptr %r0p, align 16
-  %r1 = load <4 x float>, ptr %r1p, align 16
-  %r2 = load <4 x float>, ptr %r2p, align 16
-  %px = extractvalue %struct.Vec3f %pObj, 0
-  %py = extractvalue %struct.Vec3f %pObj, 1
-  %pz = extractvalue %struct.Vec3f %pObj, 2
-  %ex = extractvalue %struct.Vec3f %pErrObj, 0
-  %ey = extractvalue %struct.Vec3f %pErrObj, 1
-  %ez = extractvalue %struct.Vec3f %pErrObj, 2
-  %apx = call float @llvm.fabs.f32(float %px)
-  %apy = call float @llvm.fabs.f32(float %py)
-  %apz = call float @llvm.fabs.f32(float %pz)
-  %g3 = call float @gamma_const(i32 3)
-  %gp3 = fadd float 1.0, %g3
-
-  %a00 = extractelement <4 x float> %r0, i32 0
-  %a01 = extractelement <4 x float> %r0, i32 1
-  %a02 = extractelement <4 x float> %r0, i32 2
-  %a03 = extractelement <4 x float> %r0, i32 3
-  %fa00 = call float @llvm.fabs.f32(float %a00)
-  %fa01 = call float @llvm.fabs.f32(float %a01)
-  %fa02 = call float @llvm.fabs.f32(float %a02)
-  %fa03 = call float @llvm.fabs.f32(float %a03)
-  %pe0a = fmul float %fa00, %ex
-  %pe0b.mul = fmul float %fa01, %ey
-  %pe0b = fadd float %pe0a, %pe0b.mul
-  %pe0c.mul = fmul float %fa02, %ez
-  %pe0c = fadd float %pe0b, %pe0c.mul
-  %po0a = fmul float %fa00, %apx
-  %po0b.mul = fmul float %fa01, %apy
-  %po0b = fadd float %po0a, %po0b.mul
-  %po0c.mul = fmul float %fa02, %apz
-  %po0c = fadd float %po0b, %po0c.mul
-  %po0d = fadd float %po0c, %fa03
-  %ox0 = fmul float %gp3, %pe0c
-  %ox.mul = fmul float %g3, %po0d
-  %ox = fadd float %ox0, %ox.mul
-
-  %a10 = extractelement <4 x float> %r1, i32 0
-  %a11 = extractelement <4 x float> %r1, i32 1
-  %a12 = extractelement <4 x float> %r1, i32 2
-  %a13 = extractelement <4 x float> %r1, i32 3
-  %fa10 = call float @llvm.fabs.f32(float %a10)
-  %fa11 = call float @llvm.fabs.f32(float %a11)
-  %fa12 = call float @llvm.fabs.f32(float %a12)
-  %fa13 = call float @llvm.fabs.f32(float %a13)
-  %pe1a = fmul float %fa10, %ex
-  %pe1b.mul = fmul float %fa11, %ey
-  %pe1b = fadd float %pe1a, %pe1b.mul
-  %pe1c.mul = fmul float %fa12, %ez
-  %pe1c = fadd float %pe1b, %pe1c.mul
-  %po1a = fmul float %fa10, %apx
-  %po1b.mul = fmul float %fa11, %apy
-  %po1b = fadd float %po1a, %po1b.mul
-  %po1c.mul = fmul float %fa12, %apz
-  %po1c = fadd float %po1b, %po1c.mul
-  %po1d = fadd float %po1c, %fa13
-  %oy0 = fmul float %gp3, %pe1c
-  %oy.mul = fmul float %g3, %po1d
-  %oy = fadd float %oy0, %oy.mul
-
-  %a20 = extractelement <4 x float> %r2, i32 0
-  %a21 = extractelement <4 x float> %r2, i32 1
-  %a22 = extractelement <4 x float> %r2, i32 2
-  %a23 = extractelement <4 x float> %r2, i32 3
-  %fa20 = call float @llvm.fabs.f32(float %a20)
-  %fa21 = call float @llvm.fabs.f32(float %a21)
-  %fa22 = call float @llvm.fabs.f32(float %a22)
-  %fa23 = call float @llvm.fabs.f32(float %a23)
-  %pe2a = fmul float %fa20, %ex
-  %pe2b.mul = fmul float %fa21, %ey
-  %pe2b = fadd float %pe2a, %pe2b.mul
-  %pe2c.mul = fmul float %fa22, %ez
-  %pe2c = fadd float %pe2b, %pe2c.mul
-  %po2a = fmul float %fa20, %apx
-  %po2b.mul = fmul float %fa21, %apy
-  %po2b = fadd float %po2a, %po2b.mul
-  %po2c.mul = fmul float %fa22, %apz
-  %po2c = fadd float %po2b, %po2c.mul
-  %po2d = fadd float %po2c, %fa23
-  %oz0 = fmul float %gp3, %pe2c
-  %oz.mul = fmul float %g3, %po2d
-  %oz = fadd float %oz0, %oz.mul
-
-  %res = call %struct.Vec3f @pbrt_vec3_make(float %ox, float %oy, float %oz)
-  ret %struct.Vec3f %res
-}
-
 ; Closest-hit traversal into an instanced prototype BLAS
-define internal i32 @inst_intersect(ptr readonly captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_si) nounwind {
+define internal i32 @inst_intersect(ptr captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr noalias captures(none) %out_si) nounwind {
 entry:
+  %inst_o = alloca %struct.Vec3f, align 16
+  %inst_d = alloca %struct.Vec3f, align 16
+  %inst_max = alloca float, align 4
   %tmp_si = alloca %struct.SurfaceInteraction, align 4
   %proto_p = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 0
   %proto = load ptr, ptr %proto_p, align 8
@@ -7904,8 +7814,10 @@ do_ray:
   %xf_p = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 1
   %m_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 0
   %minv_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 1
-  %ro_obj = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %minv_p, %struct.Vec3f %ro)
-  %rd_obj = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %minv_p, %struct.Vec3f %rd)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
+  %ro_obj = load %struct.Vec3f, ptr %inst_o, align 16
+  %rd_obj = load %struct.Vec3f, ptr %inst_d, align 16
+  %tmax_obj = load float, ptr %inst_max, align 4
   ; Fast direct dispatch into CWBVH8 BLAS (CL0 only, skips redundant ray validation & CL1 kd load!)
   %pf0 = getelementptr inbounds %struct.PbrtBVH, ptr %proto, i64 0, i32 0
   %pf1 = getelementptr inbounds %struct.PbrtBVH, ptr %proto, i64 0, i32 1
@@ -7917,11 +7829,11 @@ do_ray:
   br i1 %p_fast, label %do_fast, label %do_gen
 
 do_fast:
-  %hit_f = call i32 @mbvh8_intersect(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax, ptr %tmp_si)
+  %hit_f = call i32 @mbvh8_intersect(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, ptr %tmp_si)
   br label %chk_hit
 
 do_gen:
-  %hit_g = call i32 @pbrt_bvh_intersect(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax, ptr %tmp_si)
+  %hit_g = call i32 @pbrt_bvh_intersect(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj, ptr %tmp_si)
   br label %chk_hit
 
 chk_hit:
@@ -7947,22 +7859,20 @@ xform_hit:
   %dpdu_obj = load %struct.Vec3f, ptr %tp5, align 4
   %dpdv_obj = load %struct.Vec3f, ptr %tp6, align 4
 
-  %p_w = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %m_p, %struct.Vec3f %p_obj)
-  %pe_w = call %struct.Vec3f @inst_xform_point_error(ptr %m_p, %struct.Vec3f %p_obj, %struct.Vec3f %pe_obj)
-  %neg_rd = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %rd)
-  %wo_w = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %neg_rd)
+  %bounds = call { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr %m_p, %struct.Vec3f %p_obj, %struct.Vec3f %pe_obj)
+  %p_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 0
+  %pe_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 1
+  %tp2 = getelementptr %struct.SurfaceInteraction, ptr %tmp_si, i64 0, i32 2
+  %wo_obj = load %struct.Vec3f, ptr %tp2, align 4
+  %wo_raw = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m_p, %struct.Vec3f %wo_obj)
+  %wo_w = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %wo_raw)
   %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %n_obj)
-  %nw1 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nw0)
+  %n_w = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nw0)
   %nsw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf_p, %struct.Vec3f %ns_obj)
-  %nsw1 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nsw0)
+  %ns_w0 = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %nsw0)
 
-  %sw_p = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 2
-  %sw = load i32, ptr %sw_p, align 4
-  %do_sw = icmp ne i32 %sw, 0
-  %nw_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %nw1)
-  %nsw_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %nsw1)
-  %n_w = select i1 %do_sw, %struct.Vec3f %nw_neg, %struct.Vec3f %nw1
-  %ns_w0 = select i1 %do_sw, %struct.Vec3f %nsw_neg, %struct.Vec3f %nsw1
+  ; A mirrored instance transforms the existing normals by the inverse
+  ; transpose. Only the original shape decides orientation from winding.
   %ndot = call float @pbrt_vec3_dot(%struct.Vec3f %ns_w0, %struct.Vec3f %n_w)
   %ns_bad = fcmp olt float %ndot, 0.0
   %ns_w0_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %ns_w0)
@@ -8013,8 +7923,11 @@ miss:
 }
 
 ; Shadow any-hit traversal into an instanced prototype BLAS
-define internal i32 @inst_intersect_p(ptr readonly captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind {
+define internal i32 @inst_intersect_p(ptr captures(none) %inst, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax) nounwind {
 entry:
+  %inst_o = alloca %struct.Vec3f, align 16
+  %inst_d = alloca %struct.Vec3f, align 16
+  %inst_max = alloca float, align 4
   %proto_p = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 0
   %proto = load ptr, ptr %proto_p, align 8
   %is_null = icmp eq ptr %proto, null
@@ -8023,8 +7936,10 @@ entry:
 do_ray:
   %xf_p = getelementptr inbounds %struct.PbrtInstance, ptr %inst, i64 0, i32 1
   %minv_p = getelementptr inbounds %struct.Transform, ptr %xf_p, i64 0, i32 1
-  %ro_obj = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %minv_p, %struct.Vec3f %ro)
-  %rd_obj = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %minv_p, %struct.Vec3f %rd)
+  call void @pbrt_mat4_apply_ray_tmax(ptr %minv_p, %struct.Vec3f %ro, %struct.Vec3f %rd, float %tmax, ptr %inst_o, ptr %inst_d, ptr %inst_max)
+  %ro_obj = load %struct.Vec3f, ptr %inst_o, align 16
+  %rd_obj = load %struct.Vec3f, ptr %inst_d, align 16
+  %tmax_obj = load float, ptr %inst_max, align 4
   %pf0 = getelementptr inbounds %struct.PbrtBVH, ptr %proto, i64 0, i32 0
   %pf1 = getelementptr inbounds %struct.PbrtBVH, ptr %proto, i64 0, i32 1
   %pnodes = load ptr, ptr %pf0, align 8
@@ -8035,11 +7950,11 @@ do_ray:
   br i1 %p_fast, label %do_fast, label %do_gen
 
 do_fast:
-  %hit_f = tail call i32 @mbvh8_intersect_p(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax)
+  %hit_f = tail call i32 @mbvh8_intersect_p(ptr %proto, ptr %pnodes, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj)
   ret i32 %hit_f
 
 do_gen:
-  %hit_g = tail call i32 @pbrt_bvh_intersect_p(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax)
+  %hit_g = tail call i32 @pbrt_bvh_intersect_p(ptr %proto, %struct.Vec3f %ro_obj, %struct.Vec3f %rd_obj, float %tmax_obj)
   ret i32 %hit_g
 
 miss:

@@ -4107,9 +4107,7 @@ inline fn transformHotInstanceRay(
     r: Ray,
     cur_tmax: Float,
 ) InstRayResult {
-    if ((inst.flags & hot_instance_flag_identity) != 0) {
-        return .{ .obj_ray = r, .tmax_obj = cur_tmax, .xf = inst.render_from_obj };
-    }
+    // Even an identity instance offsets the ray by its position uncertainty.
     const xf: Transform = if ((inst.flags & hot_instance_flag_animated) != 0)
         anim_xforms[inst.anim_idx].interpolate(r.time)
     else
@@ -4290,11 +4288,8 @@ fn intersectGenericPrim(
             if (!(inst_hit.t_hit <= cur_tmax.*)) return false;
             cur_tmax.* = inst_hit.t_hit;
             const osi = out_si.?;
-            if ((inst.flags & hot_instance_flag_identity) != 0) {
-                osi.* = inst_hit.si;
-            } else {
-                osi.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
-            }
+            osi.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
+            shapes.roundHitBounds(&osi.p, &osi.p_err);
             applyInstanceOverrides(osi, inst);
             return true;
         },
@@ -4498,11 +4493,8 @@ fn bvhLeafExtClosest(
                     if (inst_hit.t_hit <= cur_tmax.*) {
                         cur_tmax.* = inst_hit.t_hit;
                         hit.kind = .materialized;
-                        if ((inst.flags & hot_instance_flag_identity) != 0) {
-                            out_si.* = inst_hit.si;
-                        } else {
-                            out_si.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
-                        }
+                        out_si.* = ir.xf.applySurfaceInteraction(&inst_hit.si);
+                        shapes.roundHitBounds(&out_si.p, &out_si.p_err);
                         applyInstanceOverrides(out_si, inst);
                     }
                 }
@@ -6243,6 +6235,38 @@ test "HotBLP, HotCurve (cylinder & ribbon), Sphere, Cylinder, Disk mixed leaves"
         try t.expectApproxEqAbs(bh.t_hit, kh.t_hit, tol);
         try t.expect(bvh.intersectP(ray, 20.0, null, null, 0.0));
         try t.expect(kdtree.intersectP(ray, 20.0, null, null, 0.0));
+    }
+}
+
+test "instance rays and hits round point bounds even at identity" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    var mesh = TriangleMesh{
+        .p = try alloc.dupe(Vec3, &.{
+            Vec3.init(0, 0, 1), Vec3.init(1, 0, 1), Vec3.init(0, 1, 1), Vec3.init(1, 1, 1),
+        }),
+        .indices = try alloc.dupe(i32, &.{ 0, 1, 2, 1, 3, 2 }),
+        .n_verts = 4,
+        .n_tris = 2,
+    };
+    defer mesh.deinit(alloc);
+    var bb = BVHBuilder.init();
+    _ = try bb.addTrimesh(alloc, &mesh, 10, -1, -1, -1, -1);
+    var blas = try bb.buildConsume(alloc);
+    defer blas.deinit(alloc);
+    const unit: Float = if (types.float_as_double) 0x1p-50 else 0x1p-21;
+    for ([_]Float{ 0, 1 }) |z| {
+        const inst = BVHInstance{ .blas = &blas, .render_from_obj = Transform.translate(Vec3.init(0, 0, z)) };
+        var tb = BVHBuilder.init();
+        _ = try tb.addInstance(alloc, &inst);
+        var tlas = try tb.buildConsume(alloc);
+        defer tlas.deinit(alloc);
+        const ray = Ray.init(Vec3.init(0.25, 0.25, 2 + z), Vec3.init(0, 0, -1), 0, -1);
+        const hit = tlas.intersect(ray, 8, null, null, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(1 - (if (z == 0) @as(Float, 1) else 1.5) * unit, hit.t_hit);
+        try t.expectEqual((if (z == 0) @as(Float, 1.6875) else 2.375) * unit, hit.si.p_err.z);
+        try t.expect(tlas.intersectP(ray, 8, null, null, 0));
+        try t.expect(!tlas.intersectP(ray, 0.5, null, null, 0));
     }
 }
 

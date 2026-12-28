@@ -196,10 +196,10 @@ PBRT_INLINE Vec3f xf_inv_normal(const Transform *t, Vec3f n) { return mat4_apply
 
 PBRT_INLINE Vec3f xf_point_err(const Transform *t, Vec3f p, Vec3f p_err, Vec3f *out_err) {
     const Mat4 *m = &t->m;
-    Float xp = m->m[0][0] * p.x + m->m[0][1] * p.y + m->m[0][2] * p.z + m->m[0][3];
-    Float yp = m->m[1][0] * p.x + m->m[1][1] * p.y + m->m[1][2] * p.z + m->m[1][3];
-    Float zp = m->m[2][0] * p.x + m->m[2][1] * p.y + m->m[2][2] * p.z + m->m[2][3];
-    Float wp = m->m[3][0] * p.x + m->m[3][1] * p.y + m->m[3][2] * p.z + m->m[3][3];
+    Float xp = (m->m[0][0] * p.x + m->m[0][1] * p.y) + (m->m[0][2] * p.z + m->m[0][3]);
+    Float yp = (m->m[1][0] * p.x + m->m[1][1] * p.y) + (m->m[1][2] * p.z + m->m[1][3]);
+    Float zp = (m->m[2][0] * p.x + m->m[2][1] * p.y) + (m->m[2][2] * p.z + m->m[2][3]);
+    Float wp = (m->m[3][0] * p.x + m->m[3][1] * p.y) + (m->m[3][2] * p.z + m->m[3][3]);
     Float g3 = pbrt_gamma(3);
     Float g3p1 = g3 + PBRT_F(1.0);
     out_err->x = g3p1 * (cf_fabs(m->m[0][0]) * p_err.x + cf_fabs(m->m[0][1]) * p_err.y + cf_fabs(m->m[0][2]) * p_err.z)

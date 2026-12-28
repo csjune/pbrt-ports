@@ -105,16 +105,17 @@ declare %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
+declare float @pbrt_dot_normal(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare float @pbrt_vec3_len(%struct.Vec3f) nounwind memory(none)
 declare float @pbrt_diff_of_products(float, float, float, float) nounwind memory(none)
 declare float @pbrt_vec3_len_sq(%struct.Vec3f)
 declare %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f)
-declare %struct.Vec3f @pbrt_frame_to_local(%struct.Frame, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_frame_from_local(%struct.Frame, %struct.Vec3f)
 declare void @pbrt_mat3_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat3_invert(ptr, ptr)
 declare %struct.Vec3f @pbrt_mat3_mul_vec3(ptr, %struct.Vec3f)
-declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec2f @pbrt_sample_uniform_disk_concentric(%struct.Vec2f)
 
@@ -4457,11 +4458,11 @@ step:
   %rxd_n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %rxd)
   %ryd_n = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ryd)
   %frm = call %struct.Frame @pbrt_frame_from_unit_z(%struct.Vec3f %rd_n)
-  %zvec = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %frm, %struct.Vec3f %rd_n)
-  %dxf_l0 = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %frm, %struct.Vec3f %rxd_n)
+  %zvec = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %frm, %struct.Vec3f %rd_n)
+  %dxf_l0 = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %frm, %struct.Vec3f %rxd_n)
   %dxf_l = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dxf_l0)
   %dxf = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %dxf_l, %struct.Vec3f %zvec)
-  %dyf_l0 = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %frm, %struct.Vec3f %ryd_n)
+  %dyf_l0 = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %frm, %struct.Vec3f %ryd_n)
   %dyf_l = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %dyf_l0)
   %dyf = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %dyf_l, %struct.Vec3f %zvec)
 
@@ -4710,17 +4711,18 @@ entry:
   %p = load %struct.Vec3f, ptr %si, align 4
   %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %n = load %struct.Vec3f, ptr %np, align 4
-  %dnx = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %rxd)
-  %dny = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %ryd)
+  ; The differential plane uses Dot(Normal3f, Vector3f) in v4.
+  %dnx = call float @pbrt_dot_normal(%struct.Vec3f %rxd, %struct.Vec3f %n)
+  %dny = call float @pbrt_dot_normal(%struct.Vec3f %ryd, %struct.Vec3f %n)
   %okx = fcmp one float %dnx, 0.0
   %oky = fcmp one float %dny, 0.0
   %ok = and i1 %okx, %oky
   br i1 %ok, label %hit_plane, label %ret0
 
 hit_plane:
-  %d = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %p)
-  %nrxo = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %rxo)
-  %nryo = call float @pbrt_vec3_dot(%struct.Vec3f %n, %struct.Vec3f %ryo)
+  %d = call float @pbrt_dot_normal(%struct.Vec3f %p, %struct.Vec3f %n)
+  %nrxo = call float @pbrt_dot_normal(%struct.Vec3f %rxo, %struct.Vec3f %n)
+  %nryo = call float @pbrt_dot_normal(%struct.Vec3f %ryo, %struct.Vec3f %n)
   %numx = fsub float %d, %nrxo
   %numy = fsub float %d, %nryo
   %tx = fdiv float %numx, %dnx
@@ -4755,7 +4757,7 @@ entry:
   %np = getelementptr inbounds %struct.SurfaceInteraction, ptr %si, i64 0, i32 3
   %n = load %struct.Vec3f, ptr %np, align 4
 
-  %pcam = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mi_cfw, %struct.Vec3f %p)
+  %pcam = call %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr %mi_cfw, %struct.Vec3f %p)
   %pl2 = call float @pbrt_vec3_len_sq(%struct.Vec3f %pcam)
   %pl_ok = fcmp ogt float %pl2, 0.0
   br i1 %pl_ok, label %do_approx, label %ret0
@@ -4788,9 +4790,11 @@ do_approx:
   %ncz = extractelement <4 x float> %nc2, i32 2
   %ncam = call %struct.Vec3f @pbrt_vec3_make(float %ncx, float %ncy, float %ncz)
   %frm = call %struct.Frame @pbrt_rotate_from_to_rows(%struct.Vec3f %pdir, %struct.Vec3f {float 0.0, float 0.0, float 1.0})
-  %pdz = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %frm, %struct.Vec3f %pcam)
+  ; pdz.x/y are residuals of cancellation. Use the same dot order as
+  ; FindMinimumDifferentials before subtracting pdz from the ray hits.
+  %pdz = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %frm, %struct.Vec3f %pcam)
   %pdz_z = extractvalue %struct.Vec3f %pdz, 2
-  %ndz = call %struct.Vec3f @pbrt_frame_to_local(%struct.Frame %frm, %struct.Vec3f %ncam)
+  %ndz = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %frm, %struct.Vec3f %ncam)
   %ndz_z = extractvalue %struct.Vec3f %ndz, 2
   %d = fmul float %ndz_z, %pdz_z
 
@@ -4806,8 +4810,8 @@ do_approx:
   %xdir = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %zv, %struct.Vec3f %mdx)
   %ydir = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %zv, %struct.Vec3f %mdy)
 
-  %dnx = call float @pbrt_vec3_dot(%struct.Vec3f %ndz, %struct.Vec3f %xdir)
-  %dny = call float @pbrt_vec3_dot(%struct.Vec3f %ndz, %struct.Vec3f %ydir)
+  %dnx = call float @pbrt_dot_normal(%struct.Vec3f %xdir, %struct.Vec3f %ndz)
+  %dny = call float @pbrt_dot_normal(%struct.Vec3f %ydir, %struct.Vec3f %ndz)
   %adnx = call float @llvm.fabs.f32(float %dnx)
   %adny = call float @llvm.fabs.f32(float %dny)
   %okx = fcmp ogt float %adnx, 0.0
@@ -4816,8 +4820,8 @@ do_approx:
   br i1 %ok, label %calc_dp, label %ret0
 
 calc_dp:
-  %nmpx = call float @pbrt_vec3_dot(%struct.Vec3f %ndz, %struct.Vec3f %mpx)
-  %nmpy = call float @pbrt_vec3_dot(%struct.Vec3f %ndz, %struct.Vec3f %mpy)
+  %nmpx = call float @pbrt_dot_normal(%struct.Vec3f %mpx, %struct.Vec3f %ndz)
+  %nmpy = call float @pbrt_dot_normal(%struct.Vec3f %mpy, %struct.Vec3f %ndz)
   %numx = fsub float %d, %nmpx
   %numy = fsub float %d, %nmpy
   %tx = fdiv float %numx, %dnx

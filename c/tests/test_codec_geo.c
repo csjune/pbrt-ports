@@ -324,6 +324,20 @@ static void wave_displace_eval(Float *p, const Float *n, const Float *uv, i32 nv
     }
 }
 
+static void test_ply_normal_rounding(void) {
+    // Cross of the two edges is (0,-1,7). v4 divides each component
+    // separately, first for the face and again for the vertex sum.
+    Float p[] = {0,0,0, 1,0,0, 0,7,1};
+    i32 tris[] = {0,1,2};
+    CTriQuadMesh m = {.n_verts = 3, .p = p, .n_tris = 1, .tri_indices = tris};
+    c_triquad_compute_normals(&m);
+    EXPECT_TRUE(m.n != nullptr);
+    Float y = -1 / cf_sqrt(50), z = 7 / cf_sqrt(50);
+    Float len = cf_sqrt(y * y + z * z);
+    EXPECT_TRUE(m.n[1] == y / len && m.n[2] == z / len);
+    sys_free(m.n);
+}
+
 static void test_ply_normal_order(void) {
     // Non-coplanar faces sharing a vertex across multiple parallel work ranges.
     // Each range has a different normal, so reordering the sums is observable.
@@ -1000,6 +1014,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(ply_ascii_mixed_556);
     TEST_RUN(ply_binary_le_and_be);
     TEST_RUN(ply_convert_normals_roundtrip);
+    TEST_RUN(ply_normal_rounding);
     TEST_RUN(ply_normal_order);
     TEST_RUN(ply_displace_dfs_and_bfs);
     TEST_RUN(ply_displacement_order);

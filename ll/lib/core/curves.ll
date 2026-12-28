@@ -29,20 +29,25 @@
 }
 
 %struct.CurveXf = type { [32 x float], ptr }
-@curve_identity = private constant [16 x float] [float 1.0, float 0.0, float 0.0, float 0.0,
+@curve_identity = private constant [32 x float] [float 1.0, float 0.0, float 0.0, float 0.0,
+  float 0.0, float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 1.0, float 0.0,
+  float 0.0, float 0.0, float 0.0, float 1.0,
+  float 1.0, float 0.0, float 0.0, float 0.0,
   float 0.0, float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 1.0, float 0.0,
   float 0.0, float 0.0, float 0.0, float 1.0], align 32
+declare { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f, %struct.Vec3f) nounwind memory(none)
 declare void @pbrt_mat4_apply_ray_tmax(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr, ptr, ptr)
 declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
-declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
+declare { float, float } @pbrt_hair_sincos(float) nounwind memory(none)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
 declare %struct.Bounds3f @pbrt_xform_apply_bounds(ptr, %struct.Bounds3f)
-declare %struct.Vec3f @pbrt_xform_point_error(ptr, %struct.Vec3f, %struct.Vec3f)
+declare { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none), %struct.Vec3f, %struct.Vec3f) nounwind memory(argmem: read)
 %struct.V4Pair = type { <4 x float>, <4 x float> }
 
 declare float @llvm.fabs.f32(float)
+declare float @pbrt_sum_of_products(float, float, float, float) nounwind memory(none)
 declare <4 x float> @llvm.fabs.v4f32(<4 x float>)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
@@ -928,9 +933,8 @@ proj_w:
 
 eval_hit:
   %nc0x = fneg float %c0x
-  %wn0 = fmul float %nc0x, %sx
-  %wn.mul = fmul float %nc0y, %sy
-  %wn = fadd float %wn0, %wn.mul
+  ; v4 Dot(Vector2f, Vector2f) compensates the two products.
+  %wn = call float @pbrt_sum_of_products(float %nc0x, float %sx, float %nc0y, float %sy)
   %w = fdiv float %wn, %denom
   %w_ge0 = fcmp oge float %w, 0.0
   %wc0 = select i1 %w_ge0, float %w, float 0.0
@@ -1197,6 +1201,55 @@ miss:
   ret i32 0
 }
 
+; Rotate dpdvPlane around dpduPlane. Match the separately rounded axis length
+; and matrix products of v4 Rotate. The input lies in the xy plane.
+define internal %struct.Vec3f @curve_rotate_plane(float %theta, %struct.Vec3f %axis, %struct.Vec3f %v) nounwind memory(none) {
+entry:
+  %unit = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %axis)
+  %x = extractvalue %struct.Vec3f %unit, 0
+  %y = extractvalue %struct.Vec3f %unit, 1
+  %z = extractvalue %struct.Vec3f %unit, 2
+  %rad = fmul float %theta, f0x3C8EFA35
+  %sc = call { float, float } @pbrt_hair_sincos(float %rad)
+  %s = extractvalue { float, float } %sc, 0
+  %c = extractvalue { float, float } %sc, 1
+  %omc = fsub float 1.0, %c
+  %xx = fmul float %x, %x
+  %yy = fmul float %y, %y
+  %xy = fmul float %x, %y
+  %xz = fmul float %x, %z
+  %yz = fmul float %y, %z
+  %omxx = fsub float 1.0, %xx
+  %omyy = fsub float 1.0, %yy
+  %cx = fmul float %omxx, %c
+  %cy = fmul float %omyy, %c
+  %tx = fmul float %xz, %omc
+  %ty = fmul float %yz, %omc
+  %tz = fmul float %xy, %omc
+  %sx = fmul float %x, %s
+  %sy = fmul float %y, %s
+  %sz = fmul float %z, %s
+  %m00 = fadd float %xx, %cx
+  %m01 = fsub float %tz, %sz
+  %m10 = fadd float %tz, %sz
+  %m11 = fadd float %yy, %cy
+  %m20 = fsub float %tx, %sy
+  %m21 = fadd float %ty, %sx
+  %vx = extractvalue %struct.Vec3f %v, 0
+  %vy = extractvalue %struct.Vec3f %v, 1
+  %ax = fmul float %m00, %vx
+  %ay = fmul float %m01, %vy
+  %bx = fmul float %m10, %vx
+  %by = fmul float %m11, %vy
+  %dx = fmul float %m20, %vx
+  %dy = fmul float %m21, %vy
+  %rx = fadd float %ax, %ay
+  %ry = fadd float %bx, %by
+  %rz = fadd float %dx, %dy
+  %r = call %struct.Vec3f @pbrt_vec3_make(float %rx, float %ry, float %rz)
+  ret %struct.Vec3f %r
+}
+
 ; Deferred SurfaceInteraction construction (called AT MOST ONCE per ray on final winning curve!)
 define dso_local void @pbrt_curve_fill_si(ptr readonly captures(none) %curve, i32 %curve_id, %struct.Vec3f %ro, %struct.Vec3f %rd, float %t_hit, float %u_hit, float %v_hit, float %hw_hit, %struct.Vec3f %nhit, ptr noalias writeonly captures(none) %out_si) nounwind memory(argmem: readwrite) {
 entry:
@@ -1204,7 +1257,6 @@ entry:
   %direction = alloca %struct.Vec3f, align 4
   %seg = alloca [4 x %struct.Vec3f], align 4
   %frame = alloca [32 x float], align 32
-  %rotation = alloca [32 x float], align 32
   %parent_du = alloca %struct.Vec3f, align 4
   call void @curve_frame(ptr %curve, %struct.Vec3f %ro, %struct.Vec3f %rd, ptr %origin, ptr %direction, ptr %seg, ptr %frame)
   %o = load %struct.Vec3f, ptr %origin, align 4
@@ -1242,8 +1294,7 @@ flat:
   br i1 %cyl, label %rotate, label %back
 rotate:
   %theta = call float @curve_lerp(float %v_hit, float -90.0, float 90.0)
-  call void @pbrt_xform_rotate_deg(float %theta, %struct.Vec3f %dx, ptr %rotation)
-  %vrot = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %rotation, %struct.Vec3f %v0)
+  %vrot = call %struct.Vec3f @curve_rotate_plane(float %theta, %struct.Vec3f %dx, %struct.Vec3f %v0)
   br label %back
 back:
   %v = phi %struct.Vec3f [ %vrot, %rotate ], [ %v0, %flat ]
@@ -1269,30 +1320,27 @@ normal:
   %n_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %n_raw)
   %n = select i1 %do_rev, %struct.Vec3f %n_neg, %struct.Vec3f %n_raw
 
+  ; Point3fi rounds both the object-space hit and the transformed
+  ; interval. Identity transforms still propagate the input uncertainty.
   %dt = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %d, float %t_hit)
-  %p = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %o, %struct.Vec3f %dt)
-  %err = call %struct.Vec3f @pbrt_vec3_make(float %hw_hit, float %hw_hit, float %hw_hit)
+  %point = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %o, %struct.Vec3f %dt)
+  %radius = call %struct.Vec3f @pbrt_vec3_make(float %hw_hit, float %hw_hit, float %hw_hit)
+  %obj = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %point, %struct.Vec3f %radius)
+  %p = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj, 0
+  %err = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj, 1
   %neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %d)
   %unit = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %neg)
   %direct = icmp eq ptr %xf, null
-  br i1 %direct, label %fill, label %render
-render:
-  %pw = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %xf, %struct.Vec3f %p)
-  %ew = call %struct.Vec3f @pbrt_xform_point_error(ptr %xf, %struct.Vec3f %p, %struct.Vec3f %err)
-  %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf, %struct.Vec3f %n)
-  %nw = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nw0)
-  %ww0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %xf, %struct.Vec3f %unit)
-  %ww = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ww0)
-  %uw = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %xf, %struct.Vec3f %du)
-  %vw = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %xf, %struct.Vec3f %dv)
-  br label %fill
-fill:
-  %p_hit = phi %struct.Vec3f [ %pw, %render ], [ %p, %normal ]
-  %p_err = phi %struct.Vec3f [ %ew, %render ], [ %err, %normal ]
-  %n_fin = phi %struct.Vec3f [ %nw, %render ], [ %n, %normal ]
-  %wo = phi %struct.Vec3f [ %ww, %render ], [ %unit, %normal ]
-  %dpdu = phi %struct.Vec3f [ %uw, %render ], [ %du, %normal ]
-  %dpdv = phi %struct.Vec3f [ %vw, %render ], [ %dv, %normal ]
+  %matrix = select i1 %direct, ptr @curve_identity, ptr %xf
+  %render = call { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr %matrix, %struct.Vec3f %p, %struct.Vec3f %err)
+  %p_hit = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 0
+  %p_err = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1
+  %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %matrix, %struct.Vec3f %n)
+  %n_fin = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %nw0)
+  %ww0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %matrix, %struct.Vec3f %unit)
+  %wo = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %ww0)
+  %dpdu = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %matrix, %struct.Vec3f %du)
+  %dpdv = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %matrix, %struct.Vec3f %dv)
   %uv0 = insertvalue %struct.Vec2f poison, float %u_hit, 0
   %uv = insertvalue %struct.Vec2f %uv0, float %v_hit, 1
 

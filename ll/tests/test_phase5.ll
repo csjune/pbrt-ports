@@ -44,7 +44,8 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
@@ -477,6 +478,19 @@ entry:
   call void @p5_chk(i1 %split.t.ok)
   %split.du.ok = fcmp oeq float %split.du, f0x40060F52
   call void @p5_chk(i1 %split.du.ok)
+  %split.errp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1
+  %split.err = load float, ptr %split.errp, align 4
+  %split.err.ok = fcmp oeq float %split.err, f0x3E348BA0
+  call void @p5_chk(i1 %split.err.ok)
+  ; Move the ray by 1/256 in y. Normalizing the rotation axis with a
+  ; contracted dot product changes the v4 cylinder normal at this sample.
+  %rot.hit = call i32 @pbrt_curve_intersect(ptr %cv, i32 0, %struct.Vec3f { float f0xBEBD70A4, float f0x3E135C29, float f0xBFC00000 }, %struct.Vec3f { float f0x3E2E147B, float f0xBDA3D70A, float f0x3F99999A }, float 10.0, ptr %si)
+  %rot.found = icmp eq i32 %rot.hit, 1
+  call void @p5_chk(i1 %rot.found)
+  %rot.n = load %struct.Vec3f, ptr %nsp, align 4
+  %rot.nz = extractvalue %struct.Vec3f %rot.n, 2
+  %rot.ok = fcmp oeq float %rot.nz, f0x3F3716D7
+  call void @p5_chk(i1 %rot.ok)
   call void @p5_end()
   ret void
 }
@@ -582,6 +596,55 @@ entry:
   call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x402D237A, float f0x400A82C8)
   store float f0x3F800000, ptr %m7, align 4
   call void @check_hair_lobe(ptr %mat, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %out, %struct.Vec3f %in, <4 x float> %lams, float f0x3F9B7E8D, float f0x3F78CA7C)
+
+  ; v4 Sample_f, h = 0, sigma_a = 0.2, alpha = 2. A small change to
+  ; the prefix sum moves the remapped sample within the residual lobe.
+  %mode = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 1
+  %sigma = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 5
+  store i32 1, ptr %mode, align 4
+  %grey = call %struct.Vec3f @pbrt_vec3_make(float f0x3E4CCCCD, float f0x3E4CCCCD, float f0x3E4CCCCD)
+  store %struct.Vec3f %grey, ptr %sigma, align 4
+  %params = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 2.0)
+  store %struct.Vec3f %params, ptr %m4, align 4
+  store float 0.25, ptr %m7, align 4
+  %incident = call %struct.Vec3f @pbrt_vec3_make(float f0x3F19999A, float 0.0, float f0x3F4CCCCD)
+  %tail = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mat, i32 0, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %incident, float f0x3F7FBE77, %struct.Vec2f %u, <4 x float> %lams)
+  %tail.wz = extractvalue %struct.BSDFSample %tail, 1, 2
+  %tail.s = extractvalue %struct.BSDFSample %tail, 0
+  %tail.f = extractelement <4 x float> %tail.s, i32 0
+  %tail.pdf = extractvalue %struct.BSDFSample %tail, 2
+  %tail.wz.error = fsub float %tail.wz, f0x3E8CF288
+  %tail.wz.abs = call float @llvm.fabs.f32(float %tail.wz.error)
+  %tail.wz.ok = fcmp olt float %tail.wz.abs, f0x3649539C
+  call void @p5_chk(i1 %tail.wz.ok)
+  %tail.f.error = fsub float %tail.f, f0x3A3273F1
+  %tail.f.abs = call float @llvm.fabs.f32(float %tail.f.error)
+  %tail.f.ok = fcmp olt float %tail.f.abs, f0x33920765
+  call void @p5_chk(i1 %tail.f.ok)
+  %tail.pdf.error = fsub float %tail.pdf, f0x39961D39
+  %tail.pdf.abs = call float @llvm.fabs.f32(float %tail.pdf.error)
+  %tail.pdf.ok = fcmp olt float %tail.pdf.abs, f0x32F5AC11
+  call void @p5_chk(i1 %tail.pdf.ok)
+
+  ; v4 CPU, h = 27/32. Rounding asin too early moves the sampled azimuth.
+  %off = insertvalue %struct.Vec2f %uv, float 0.921875, 1
+  %angled = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mat, i32 0, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %off, %struct.Vec3f %incident, float 0.75, %struct.Vec2f %u, <4 x float> %lams)
+  %angled.z = extractvalue %struct.BSDFSample %angled, 1, 2
+  %angled.diff = fsub float %angled.z, f0xBEE38C7B
+  %angled.abs = call float @llvm.fabs.f32(float %angled.diff)
+  %angled.ok = fcmp olt float %angled.abs, f0x33000000
+  call void @p5_chk(i1 %angled.ok)
+
+  ; v4 CPU, beta_m = beta_n = 1/2. u.x = 307/8192 exercises log in Mp.
+  store float 0.5, ptr %m7, align 4
+  store float 0.5, ptr %m8, align 4
+  %lu = insertvalue %struct.Vec2f %u, float 0.0374755859375, 0
+  %along = call %struct.BSDFSample @pbrt_bsdf_sample_ex(ptr %mat, i32 0, ptr null, %struct.Vec3f %ns, %struct.Vec3f %dpdu, %struct.Vec2f %uv, %struct.Vec3f %incident, float 0.5, %struct.Vec2f %lu, <4 x float> %lams)
+  %along.x = extractvalue %struct.BSDFSample %along, 1, 0
+  %along.diff = fsub float %along.x, f0xBF55A8EE
+  %along.abs = call float @llvm.fabs.f32(float %along.diff)
+  %along.ok = fcmp olt float %along.abs, f0x33800000
+  call void @p5_chk(i1 %along.ok)
   call void @p5_end()
   ret void
 }

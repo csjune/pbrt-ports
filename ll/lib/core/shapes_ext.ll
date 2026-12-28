@@ -6,6 +6,7 @@
 
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
 %struct.SquareMatrix4 = type { [4 x <4 x float>] }
 %struct.Transform = type { %struct.SquareMatrix4, %struct.SquareMatrix4 }
@@ -58,7 +59,7 @@
 }
 %struct.DispEvalCtx = type { ptr, ptr, ptr, ptr, i32 }
 %struct.DispNormCtx = type { ptr }
-%struct.DispXformCtx = type { ptr, ptr, ptr }
+%struct.DispXformCtx = type { ptr, ptr, ptr, i1 }
 %struct.DispAccumCtx = type { ptr, ptr, ptr, i32, ptr }
 ; Parallel BFS displacement refinement structs (modeled on v4o/c level-synchronous BFS)
 %struct.BfsSplitTri = type { i32, i32, i32 }
@@ -66,16 +67,14 @@
 %struct.BfsNewEdgeVec = type { ptr, i64, i64 }
 %struct.BfsRehashCtx = type { ptr, ptr, i64 }
 ; 0:chunk_start(i64*), 1:cur_tris(i32*), 2:pts(Vec3f*), 3:splits(BfsSplitTri*),
-; 4:chunk_done(i64*), 5:chunk_split(i64*), 6:has_ctm(i32), 7:force_stop(i32),
-; 8:m00..16:m22(float), 17:max_dist(float),
-; 18:out_tris(i32*), 19:done_off(i64*),
-; 20:ht(DispEdgeSlot*), 21:ht_mask(i64), 22:split_slots(i32*), 23:chunk_new_edges(BfsNewEdgeVec*), 24:oom_flag(i32),
-; 25:p_data(Vec3f*), 26:n_data(Vec3f*), 27:uv_data(Vec2f*), 28:base_vert(i64), 29:new_vert_off(i64*),
-; 30:next_tris(i32*), 31:split_off(i64*)
+; 4:chunk_done(i64*), 5:chunk_split(i64*), 6:renderFromObject, 7:force_stop(i32), 8:max_dist(float),
+; 9:out_tris(i32*), 10:done_off(i64*),
+; 11:ht(DispEdgeSlot*), 12:ht_mask(i64), 13:split_slots(i32*), 14:chunk_new_edges(BfsNewEdgeVec*), 15:oom_flag(i32),
+; 16:p_data(Vec3f*), 17:n_data(Vec3f*), 18:uv_data(Vec2f*), 19:base_vert(i64), 20:new_vert_off(i64*),
+; 21:next_tris(i32*), 22:split_off(i64*)
 %struct.BfsLevelCtx = type {
   ptr, ptr, ptr, ptr,
-  ptr, ptr, i32, i32,
-  float, float, float, float, float, float, float, float, float, float,
+  ptr, ptr, ptr, i32, float,
   ptr, ptr,
   ptr, i64, ptr, ptr, i32,
   ptr, ptr, ptr, i64, ptr,
@@ -113,7 +112,7 @@ declare %struct.Vec3f @pbrt_xform_apply_normal(ptr readonly captures(none), %str
 declare %struct.Bounds3f @pbrt_bounds3_empty() memory(none)
 declare %struct.Bounds3f @pbrt_bounds3_union_pt(%struct.Bounds3f, %struct.Vec3f) memory(none)
 declare float @pbrt_gamma(i32) memory(none)
-declare float @pbrt_proc_tex_eval_float_face(ptr readonly captures(none), i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, i32) memory(read)
+declare float @pbrt_proc_tex_eval_float_diff(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32) nounwind
 
 ; ============================================================================
 ; BilinearPatch: Bounds, Area, Exact Intersection
@@ -1539,13 +1538,6 @@ ret:
   ret i64 %c
 }
 
-define internal float @disp_rsqrt_f32(float %x) nounwind memory(none) alwaysinline {
-entry:
-  %s = call float @llvm.sqrt.f32(float %x)
-  %r = fdiv float 1.0, %s
-  ret float %r
-}
-
 define internal i32 @disp_ht_rehash(ptr captures(none) %st) nounwind cold noinline {
 entry:
   %hp_p = getelementptr %struct.DispState, ptr %st, i64 0, i32 8
@@ -1963,15 +1955,6 @@ entry:
   %p6 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 6
   %p7 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 7
   %p8 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 8
-  %p9 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 9
-  %p10 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 10
-  %p11 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 11
-  %p12 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 12
-  %p13 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 13
-  %p14 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 14
-  %p15 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 15
-  %p16 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 16
-  %p17 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 17
 
   %ch_st = load ptr, ptr %p0, align 8
   %cur_t = load ptr, ptr %p1, align 8
@@ -1979,20 +1962,10 @@ entry:
   %splits = load ptr, ptr %p3, align 8
   %ch_done = load ptr, ptr %p4, align 8
   %ch_split = load ptr, ptr %p5, align 8
-  %hc_i = load i32, ptr %p6, align 4
+  %ctm = load ptr, ptr %p6, align 8
   %fs_i = load i32, ptr %p7, align 4
-  %has_ctm = icmp ne i32 %hc_i, 0
   %force_stop = icmp ne i32 %fs_i, 0
-  %m00 = load float, ptr %p8, align 4
-  %m01 = load float, ptr %p9, align 4
-  %m02 = load float, ptr %p10, align 4
-  %m10 = load float, ptr %p11, align 4
-  %m11 = load float, ptr %p12, align 4
-  %m12 = load float, ptr %p13, align 4
-  %m20 = load float, ptr %p14, align 4
-  %m21 = load float, ptr %p15, align 4
-  %m22 = load float, ptr %p16, align 4
-  %max_dist = load float, ptr %p17, align 4
+  %max_dist = load float, ptr %p8, align 4
   br label %ch_loop
 
 ch_loop:
@@ -2047,9 +2020,12 @@ tri_step:
   %pt0 = load %struct.Vec3f, ptr %pp0, align 4
   %pt1 = load %struct.Vec3f, ptr %pp1, align 4
   %pt2 = load %struct.Vec3f, ptr %pp2, align 4
-  %d01 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %pt0, %struct.Vec3f %pt1)
-  %d12 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %pt1, %struct.Vec3f %pt2)
-  %d20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %pt2, %struct.Vec3f %pt0)
+  %metric0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %pt0)
+  %metric1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %pt1)
+  %metric2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %pt2)
+  %d01 = call float @disp_edge_dist(%struct.Vec3f %metric0, %struct.Vec3f %metric1)
+  %d12 = call float @disp_edge_dist(%struct.Vec3f %metric1, %struct.Vec3f %metric2)
+  %d20 = call float @disp_edge_dist(%struct.Vec3f %metric2, %struct.Vec3f %metric0)
 
   ; Split iff all edges finite and max(d01, d12, d20) >= max_dist (exact pbrt-v4 match)
   %f01 = fcmp olt float %d01, f0x7F800000
@@ -2120,14 +2096,14 @@ entry:
   %p1 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 1
   %p3 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 3
   %p4 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 4
-  %p18 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 18
-  %p19 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 19
+  %p9 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 9
+  %p10 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 10
   %ch_st = load ptr, ptr %p0, align 8
   %cur_t = load ptr, ptr %p1, align 8
   %splits = load ptr, ptr %p3, align 8
   %ch_done = load ptr, ptr %p4, align 8
-  %out_t = load ptr, ptr %p18, align 8
-  %done_off = load ptr, ptr %p19, align 8
+  %out_t = load ptr, ptr %p9, align 8
+  %done_off = load ptr, ptr %p10, align 8
   br label %ch_loop
 
 ch_loop:
@@ -2196,19 +2172,19 @@ entry:
   %p0 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 0
   %p3 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 3
   %p5 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 5
-  %p20 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 20
-  %p21 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 21
-  %p22 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 22
-  %p23 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 23
-  %oom_p = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 24
+  %p11 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 11
+  %p12 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 12
+  %p13 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 13
+  %p14 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 14
+  %oom_p = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 15
 
   %ch_st = load ptr, ptr %p0, align 8
   %splits = load ptr, ptr %p3, align 8
   %ch_split = load ptr, ptr %p5, align 8
-  %ht = load ptr, ptr %p20, align 8
-  %mask = load i64, ptr %p21, align 8
-  %split_slots = load ptr, ptr %p22, align 8
-  %ch_new_arr = load ptr, ptr %p23, align 8
+  %ht = load ptr, ptr %p11, align 8
+  %mask = load i64, ptr %p12, align 8
+  %split_slots = load ptr, ptr %p13, align 8
+  %ch_new_arr = load ptr, ptr %p14, align 8
   br label %ch_loop
 
 ch_loop:
@@ -2301,21 +2277,21 @@ ret_v:
 ; Step 3b: Parallel midpoint P/N/UV interpolation & writing vmid into claimed hash slots
 define internal void @bfs_midpoint_worker(i64 %cs, i64 %ce, i32 %tid, ptr readonly captures(none) %c) nounwind {
 entry:
+  %p11 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 11
+  %p14 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 14
+  %p16 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 16
+  %p17 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 17
+  %p18 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 18
+  %p19 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 19
   %p20 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 20
-  %p23 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 23
-  %p25 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 25
-  %p26 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 26
-  %p27 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 27
-  %p28 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 28
-  %p29 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 29
 
-  %ht = load ptr, ptr %p20, align 8
-  %ch_new_arr = load ptr, ptr %p23, align 8
-  %P = load ptr, ptr %p25, align 8
-  %N = load ptr, ptr %p26, align 8
-  %UV = load ptr, ptr %p27, align 8
-  %base_v = load i64, ptr %p28, align 8
-  %nv_off = load ptr, ptr %p29, align 8
+  %ht = load ptr, ptr %p11, align 8
+  %ch_new_arr = load ptr, ptr %p14, align 8
+  %P = load ptr, ptr %p16, align 8
+  %N = load ptr, ptr %p17, align 8
+  %UV = load ptr, ptr %p18, align 8
+  %base_v = load i64, ptr %p19, align 8
+  %nv_off = load ptr, ptr %p20, align 8
   br label %ch_loop
 
 ch_loop:
@@ -2403,10 +2379,10 @@ k_step:
   %nl_pos = fcmp ogt float %nl2, 0.0
   br i1 %nl_pos, label %norm_n, label %st_n
 norm_n:
-  %inv_nl = call float @disp_rsqrt_f32(float %nl2)
-  %unx = fmul float %snx, %inv_nl
-  %uny = fmul float %sny, %inv_nl
-  %unz = fmul float %snz, %inv_nl
+  %disp.nl = call float @llvm.sqrt.f32(float %nl2)
+  %unx = fdiv float %snx, %disp.nl
+  %uny = fdiv float %sny, %disp.nl
+  %unz = fdiv float %snz, %disp.nl
   br label %st_n
 st_n:
   %fnx = phi float [ %snx, %k_step ], [ %unx, %norm_n ]
@@ -2454,18 +2430,18 @@ entry:
   %p0 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 0
   %p3 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 3
   %p5 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 5
-  %p20 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 20
+  %p11 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 11
+  %p13 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 13
+  %p21 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 21
   %p22 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 22
-  %p30 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 30
-  %p31 = getelementptr inbounds %struct.BfsLevelCtx, ptr %c, i64 0, i32 31
 
   %ch_st = load ptr, ptr %p0, align 8
   %splits = load ptr, ptr %p3, align 8
   %ch_split = load ptr, ptr %p5, align 8
-  %ht = load ptr, ptr %p20, align 8
-  %split_slots = load ptr, ptr %p22, align 8
-  %next_t = load ptr, ptr %p30, align 8
-  %split_off = load ptr, ptr %p31, align 8
+  %ht = load ptr, ptr %p11, align 8
+  %split_slots = load ptr, ptr %p13, align 8
+  %next_t = load ptr, ptr %p21, align 8
+  %split_off = load ptr, ptr %p22, align 8
   br label %ch_loop
 
 ch_loop:
@@ -2541,7 +2517,7 @@ ret_v:
 ; Level-synchronous parallel BFS refinement operating directly on DispState.
 ; Preserves old_I untouched for OOM rollback; frees all BFS scratch buffers before returning.
 ; Returns 1 on success (st->nt, st->I, st->nv, st->P/N/UV updated), 0 on OOM.
-define internal i32 @disp_refine_bfs(ptr captures(none) %st, ptr readonly captures(none) %old_I, i32 %orig_nv, i32 %orig_nt, i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, float %max_dist) nounwind {
+define internal i32 @disp_refine_bfs(ptr captures(none) %st, ptr readonly captures(none) %old_I, i32 %orig_nv, i32 %orig_nt, ptr %ctm, float %max_dist) nounwind {
 entry:
   %lctx = alloca %struct.BfsLevelCtx, align 8
   %chunk_start = alloca [257 x i64], align 16
@@ -2607,38 +2583,19 @@ seed_done:
   %lc5 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 5
   %lc6 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 6
   %lc8 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 8
-  %lc9 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 9
   %lc10 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 10
-  %lc11 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 11
-  %lc12 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 12
-  %lc13 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 13
   %lc14 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 14
-  %lc15 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 15
-  %lc16 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 16
-  %lc17 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 17
-  %lc19 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 19
-  %lc23 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 23
-  %lc29 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 29
-  %lc31 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 31
+  %lc20 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 20
+  %lc22 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 22
   store ptr %chunk_start, ptr %lc0, align 8
   store ptr %chunk_done, ptr %lc4, align 8
   store ptr %chunk_split, ptr %lc5, align 8
-  %hc_i32 = zext i1 %has_ctm to i32
-  store i32 %hc_i32, ptr %lc6, align 4
-  store float %m00, ptr %lc8, align 4
-  store float %m01, ptr %lc9, align 4
-  store float %m02, ptr %lc10, align 4
-  store float %m10, ptr %lc11, align 4
-  store float %m11, ptr %lc12, align 4
-  store float %m12, ptr %lc13, align 4
-  store float %m20, ptr %lc14, align 4
-  store float %m21, ptr %lc15, align 4
-  store float %m22, ptr %lc16, align 4
-  store float %max_dist, ptr %lc17, align 4
-  store ptr %done_off, ptr %lc19, align 8
-  store ptr %chunk_new_edges, ptr %lc23, align 8
-  store ptr %new_vert_off, ptr %lc29, align 8
-  store ptr %split_off, ptr %lc31, align 8
+  store ptr %ctm, ptr %lc6, align 8
+  store float %max_dist, ptr %lc8, align 4
+  store ptr %done_off, ptr %lc10, align 8
+  store ptr %chunk_new_edges, ptr %lc14, align 8
+  store ptr %new_vert_off, ptr %lc20, align 8
+  store ptr %split_off, ptr %lc22, align 8
 
   %sf0 = getelementptr %struct.DispState, ptr %st, i64 0, i32 0
   %sf1 = getelementptr %struct.DispState, ptr %st, i64 0, i32 1
@@ -2749,9 +2706,12 @@ ser_check_d:
   %spt0 = load %struct.Vec3f, ptr %spp0, align 4
   %spt1 = load %struct.Vec3f, ptr %spp1, align 4
   %spt2 = load %struct.Vec3f, ptr %spp2, align 4
-  %sd01 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %spt0, %struct.Vec3f %spt1)
-  %sd12 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %spt1, %struct.Vec3f %spt2)
-  %sd20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %spt2, %struct.Vec3f %spt0)
+  %metric0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %spt0)
+  %metric1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %spt1)
+  %metric2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %spt2)
+  %sd01 = call float @disp_edge_dist(%struct.Vec3f %metric0, %struct.Vec3f %metric1)
+  %sd12 = call float @disp_edge_dist(%struct.Vec3f %metric1, %struct.Vec3f %metric2)
+  %sd20 = call float @disp_edge_dist(%struct.Vec3f %metric2, %struct.Vec3f %metric0)
   %sf01 = fcmp olt float %sd01, f0x7F800000
   %sf12 = fcmp olt float %sd12, f0x7F800000
   %sf20 = fcmp olt float %sd20, f0x7F800000
@@ -2869,10 +2829,10 @@ ser_ht_ins:
   %nnl_pos = fcmp ogt float %nnl2, 0.0
   br i1 %nnl_pos, label %ser_norm_n, label %ser_st_n
 ser_norm_n:
-  %ninv = call float @disp_rsqrt_f32(float %nnl2)
-  %nunx = fmul float %nsnx, %ninv
-  %nuny = fmul float %nsny, %ninv
-  %nunz = fmul float %nsnz, %ninv
+  %disp.nlen = call float @llvm.sqrt.f32(float %nnl2)
+  %nunx = fdiv float %nsnx, %disp.nlen
+  %nuny = fdiv float %nsny, %disp.nlen
+  %nunz = fdiv float %nsnz, %disp.nlen
   br label %ser_st_n
 ser_st_n:
   %nfnx = phi float [ %nsnx, %ser_ht_ins ], [ %nunx, %ser_norm_n ]
@@ -3035,8 +2995,8 @@ step2_run:
   %out_I_p = load ptr, ptr %sf5, align 8
   %base_out_i32 = mul i64 %nt_pre_p64, 3
   %out_dst_p = getelementptr inbounds i32, ptr %out_I_p, i64 %base_out_i32
-  %lc18 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 18
-  store ptr %out_dst_p, ptr %lc18, align 8
+  %lc9 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 9
+  store ptr %out_dst_p, ptr %lc9, align 8
   call void @lml_parallel_for(i64 0, i64 %n_chunks, i64 1, ptr @bfs_emit_done_worker, ptr %lctx)
   br label %step3_chk
 
@@ -3063,17 +3023,17 @@ step3a_run:
   %ht_p = load ptr, ptr %sf8, align 8
   %htc_p = load i64, ptr %sf9, align 8
   %ht_mask_p = sub i64 %htc_p, 1
-  %lc20 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 20
-  %lc21 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 21
-  %lc22 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 22
-  %lc24 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 24
-  store ptr %ht_p, ptr %lc20, align 8
-  store i64 %ht_mask_p, ptr %lc21, align 8
-  store ptr %ss_cur, ptr %lc22, align 8
-  store i32 0, ptr %lc24, align 4
+  %lc11 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 11
+  %lc12 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 12
+  %lc13 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 13
+  %lc15 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 15
+  store ptr %ht_p, ptr %lc11, align 8
+  store i64 %ht_mask_p, ptr %lc12, align 8
+  store ptr %ss_cur, ptr %lc13, align 8
+  store i32 0, ptr %lc15, align 4
   call void @lml_parallel_for(i64 0, i64 %n_chunks, i64 1, ptr @bfs_claim_worker, ptr %lctx)
 
-  %claim_oom = load i32, ptr %lc24, align 4
+  %claim_oom = load i32, ptr %lc15, align 4
   %claim_bad = icmp ne i32 %claim_oom, 0
   br i1 %claim_bad, label %free_cne_fail, label %step3b_pfx
 
@@ -3112,14 +3072,14 @@ step3b_par:
   %P_m = load ptr, ptr %sf0, align 8
   %N_m = load ptr, ptr %sf1, align 8
   %U_m = load ptr, ptr %sf2, align 8
-  %lc25 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 25
-  %lc26 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 26
-  %lc27 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 27
-  %lc28 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 28
-  store ptr %P_m, ptr %lc25, align 8
-  store ptr %N_m, ptr %lc26, align 8
-  store ptr %U_m, ptr %lc27, align 8
-  store i64 %base_v64, ptr %lc28, align 8
+  %lc16 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 16
+  %lc17 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 17
+  %lc18 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 18
+  %lc19 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 19
+  store ptr %P_m, ptr %lc16, align 8
+  store ptr %N_m, ptr %lc17, align 8
+  store ptr %U_m, ptr %lc18, align 8
+  store i64 %base_v64, ptr %lc19, align 8
   call void @lml_parallel_for(i64 0, i64 %n_chunks, i64 1, ptr @bfs_midpoint_worker, ptr %lctx)
   br label %free_cne_ok
 
@@ -3147,8 +3107,8 @@ grow_nxt_par:
 step4_run:
   %nxt_t_par = phi ptr [ %nxt_t, %step4_prep ], [ %pn_ptr, %grow_nxt_par ]
   %nxt_cap_par = phi i64 [ %nxt_cap, %step4_prep ], [ %nxt_n_par, %grow_nxt_par ]
-  %lc30 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 30
-  store ptr %nxt_t_par, ptr %lc30, align 8
+  %lc21 = getelementptr %struct.BfsLevelCtx, ptr %lctx, i64 0, i32 21
+  store ptr %nxt_t_par, ptr %lc21, align 8
   call void @lml_parallel_for(i64 0, i64 %n_chunks, i64 1, ptr @bfs_emit_children_worker, ptr %lctx)
   br label %par_swap
 
@@ -3361,10 +3321,10 @@ create_mid:
   br i1 %nl_pos, label %norm_n, label %st_n
 
 norm_n:
-  %inv_nl = call float @disp_rsqrt_f32(float %nl2)
-  %unx = fmul float %snx, %inv_nl
-  %uny = fmul float %sny, %inv_nl
-  %unz = fmul float %snz, %inv_nl
+  %disp.nl = call float @llvm.sqrt.f32(float %nl2)
+  %unx = fdiv float %snx, %disp.nl
+  %uny = fdiv float %sny, %disp.nl
+  %unz = fdiv float %snz, %disp.nl
   br label %st_n
 
 st_n:
@@ -3412,43 +3372,26 @@ ret_oom:
   ret i32 -1
 }
 
-; Linear edge distance in render space: |(M * (b - a))| when has_ctm, else |b - a|,
-; rescaled outside [2^-60, 2^60] to prevent squaring underflow/overflow in FP32 and FP64.
-define internal float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
+; v4 compares distances between transformed endpoints, including translation
+; and the homogeneous divide. Transform each vertex once per triangle.
+define internal %struct.Vec3f @disp_metric_point(ptr captures(none) %ctm, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
 entry:
-  %ax = extractvalue %struct.Vec3f %a, 0
-  %ay = extractvalue %struct.Vec3f %a, 1
-  %az = extractvalue %struct.Vec3f %a, 2
-  %bx = extractvalue %struct.Vec3f %b, 0
-  %by = extractvalue %struct.Vec3f %b, 1
-  %bz = extractvalue %struct.Vec3f %b, 2
-  %dx = fsub float %bx, %ax
-  %dy = fsub float %by, %ay
-  %dz = fsub float %bz, %az
-  br i1 %has_ctm, label %xf, label %len
+  %local = icmp eq ptr %ctm, null
+  br i1 %local, label %raw, label %transform
+raw:
+  ret %struct.Vec3f %p
+transform:
+  %v = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %ctm, %struct.Vec3f %p)
+  ret %struct.Vec3f %v
+}
 
-xf:
-  %x0 = fmul float %m00, %dx
-  %x1.mul = fmul float %m01, %dy
-  %x1 = fadd float %x0, %x1.mul
-  %wx_t.mul = fmul float %m02, %dz
-  %wx_t = fadd float %x1, %wx_t.mul
-  %y0 = fmul float %m10, %dx
-  %y1.mul = fmul float %m11, %dy
-  %y1 = fadd float %y0, %y1.mul
-  %wy_t.mul = fmul float %m12, %dz
-  %wy_t = fadd float %y1, %wy_t.mul
-  %z0 = fmul float %m20, %dx
-  %z1.mul = fmul float %m21, %dy
-  %z1 = fadd float %z0, %z1.mul
-  %wz_t.mul = fmul float %m22, %dz
-  %wz_t = fadd float %z1, %wz_t.mul
-  br label %len
-
-len:
-  %wx = phi float [ %dx, %entry ], [ %wx_t, %xf ]
-  %wy = phi float [ %dy, %entry ], [ %wy_t, %xf ]
-  %wz = phi float [ %dz, %entry ], [ %wz_t, %xf ]
+; Rescale extreme lengths to prevent underflow or overflow when squaring.
+define internal float @disp_edge_dist(%struct.Vec3f %a, %struct.Vec3f %b) nounwind memory(none) alwaysinline {
+entry:
+  %d = call %struct.Vec3f @pbrt_vec3_sub(%struct.Vec3f %b, %struct.Vec3f %a)
+  %wx = extractvalue %struct.Vec3f %d, 0
+  %wy = extractvalue %struct.Vec3f %d, 1
+  %wz = extractvalue %struct.Vec3f %d, 2
   %abx = call float @llvm.fabs.f32(float %wx)
   %aby = call float @llvm.fabs.f32(float %wy)
   %abz = call float @llvm.fabs.f32(float %wz)
@@ -3492,7 +3435,7 @@ scaled:
 }
 
 ; Exact O(orig_nt) subdivision triangle estimator (matches pbrt-v4o TriQuadMesh::DisplaceImpl)
-define internal double @disp_estimate_tris_raw(ptr noalias readonly captures(none) %P, i32 %orig_nv, ptr noalias readonly captures(none) %I, i32 %orig_nt, i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, float %edge_length) nounwind memory(argmem: read) {
+define internal double @disp_estimate_tris_raw(ptr noalias readonly captures(none) %P, i32 %orig_nv, ptr noalias readonly captures(none) %I, i32 %orig_nt, ptr %ctm, float %edge_length) nounwind memory(argmem: read) {
 entry:
   %v_ok = icmp sgt i32 %orig_nv, 0
   %t_ok = icmp sgt i32 %orig_nt, 0
@@ -3555,9 +3498,12 @@ calc:
   %p0 = load %struct.Vec3f, ptr %pp0, align 4
   %p1 = load %struct.Vec3f, ptr %pp1, align 4
   %p2 = load %struct.Vec3f, ptr %pp2, align 4
-  %d01 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p0, %struct.Vec3f %p1)
-  %d12 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p1, %struct.Vec3f %p2)
-  %d20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p2, %struct.Vec3f %p0)
+  %metric0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p0)
+  %metric1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p1)
+  %metric2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p2)
+  %d01 = call float @disp_edge_dist(%struct.Vec3f %metric0, %struct.Vec3f %metric1)
+  %d12 = call float @disp_edge_dist(%struct.Vec3f %metric1, %struct.Vec3f %metric2)
+  %d20 = call float @disp_edge_dist(%struct.Vec3f %metric2, %struct.Vec3f %metric0)
   %f01 = fcmp olt float %d01, f0x7F800000
   %f12 = fcmp olt float %d12, f0x7F800000
   %f20 = fcmp olt float %d20, f0x7F800000
@@ -3611,38 +3557,7 @@ ret_nt:
   ret double %nt_d
 
 chk_ctm:
-  %has_ctm = icmp ne ptr %ctm, null
-  br i1 %has_ctm, label %ld_mat, label %call_est
-
-ld_mat:
-  %r0p = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0, i32 0, i64 0
-  %r1p = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0, i32 0, i64 1
-  %r2p = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0, i32 0, i64 2
-  %row0 = load <4 x float>, ptr %r0p, align 16
-  %row1 = load <4 x float>, ptr %r1p, align 16
-  %row2 = load <4 x float>, ptr %r2p, align 16
-  %lm00 = extractelement <4 x float> %row0, i32 0
-  %lm01 = extractelement <4 x float> %row0, i32 1
-  %lm02 = extractelement <4 x float> %row0, i32 2
-  %lm10 = extractelement <4 x float> %row1, i32 0
-  %lm11 = extractelement <4 x float> %row1, i32 1
-  %lm12 = extractelement <4 x float> %row1, i32 2
-  %lm20 = extractelement <4 x float> %row2, i32 0
-  %lm21 = extractelement <4 x float> %row2, i32 1
-  %lm22 = extractelement <4 x float> %row2, i32 2
-  br label %call_est
-
-call_est:
-  %m00 = phi float [ 1.0, %chk_ctm ], [ %lm00, %ld_mat ]
-  %m01 = phi float [ 0.0, %chk_ctm ], [ %lm01, %ld_mat ]
-  %m02 = phi float [ 0.0, %chk_ctm ], [ %lm02, %ld_mat ]
-  %m10 = phi float [ 0.0, %chk_ctm ], [ %lm10, %ld_mat ]
-  %m11 = phi float [ 1.0, %chk_ctm ], [ %lm11, %ld_mat ]
-  %m12 = phi float [ 0.0, %chk_ctm ], [ %lm12, %ld_mat ]
-  %m20 = phi float [ 0.0, %chk_ctm ], [ %lm20, %ld_mat ]
-  %m21 = phi float [ 0.0, %chk_ctm ], [ %lm21, %ld_mat ]
-  %m22 = phi float [ 1.0, %chk_ctm ], [ %lm22, %ld_mat ]
-  %est = call double @disp_estimate_tris_raw(ptr %P, i32 %nv, ptr %I, i32 %nt, i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, float %edge_length)
+  %est = call double @disp_estimate_tris_raw(ptr %P, i32 %nv, ptr %I, i32 %nt, ptr %ctm, float %edge_length)
   ret double %est
 }
 
@@ -3659,25 +3574,8 @@ loop:
 step:
   %p = getelementptr %struct.Vec3f, ptr %N, i64 %i
   %v = load %struct.Vec3f, ptr %p, align 4
-  %x = extractvalue %struct.Vec3f %v, 0
-  %y = extractvalue %struct.Vec3f %v, 1
-  %z = extractvalue %struct.Vec3f %v, 2
-  %x2 = fmul float %x, %x
-  %xy2.mul = fmul float %y, %y
-  %xy2 = fadd float %x2, %xy2.mul
-  %l2.mul = fmul float %z, %z
-  %l2 = fadd float %xy2, %l2.mul
-  %pos = fcmp ogt float %l2, 0.0
-  br i1 %pos, label %norm, label %next
-norm:
-  %inv = call float @disp_rsqrt_f32(float %l2)
-  %nx = fmul float %x, %inv
-  %ny = fmul float %y, %inv
-  %nz = fmul float %z, %inv
-  %r0 = insertvalue %struct.Vec3f poison, float %nx, 0
-  %r1 = insertvalue %struct.Vec3f %r0, float %ny, 1
-  %r2 = insertvalue %struct.Vec3f %r1, float %nz, 2
-  store %struct.Vec3f %r2, ptr %p, align 4
+  %unit = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %v)
+  store %struct.Vec3f %unit, ptr %p, align 4
   br label %next
 next:
   %i1 = add i64 %i, 1
@@ -3762,10 +3660,10 @@ seq_acc:
   br i1 %lpos, label %seq_add, label %seq_next
 
 seq_add:
-  %inv_fl = call float @disp_rsqrt_f32(float %l2)
-  %vnx = fmul float %vnx0, %inv_fl
-  %vny = fmul float %vny0, %inv_fl
-  %vnz = fmul float %vnz0, %inv_fl
+  %disp.face.len = call float @llvm.sqrt.f32(float %l2)
+  %vnx = fdiv float %vnx0, %disp.face.len
+  %vny = fdiv float %vny0, %disp.face.len
+  %vnz = fdiv float %vnz0, %disp.face.len
 
   %v0 = insertvalue %struct.Vec3f poison, float %vnx, 0
   %v1 = insertvalue %struct.Vec3f %v0, float %vny, 1
@@ -3947,7 +3845,7 @@ step:
   %pv = load %struct.Vec3f, ptr %pp, align 4
   %nv = load %struct.Vec3f, ptr %np, align 4
   %uv = load %struct.Vec2f, ptr %up, align 4
-  %d0 = call float @pbrt_proc_tex_eval_float_face(ptr %texs, i32 %dtid, %struct.Vec3f %pv, %struct.Vec3f %nv, %struct.Vec2f %uv, i32 -1)
+  %d0 = call float @pbrt_proc_tex_eval_float_diff(ptr %texs, i32 %dtid, %struct.Vec3f %pv, %struct.Vec3f %nv, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, i32 -1)
   %d_ord = fcmp ord float %d0, 0.0
   %d = select i1 %d_ord, float %d0, float 0.0
   %px = extractvalue %struct.Vec3f %pv, 0
@@ -3972,13 +3870,27 @@ ret_v:
   ret void
 }
 
-; Parallel worker: fused transform P by CTM + transform & normalize N by CTM in a SINGLE DRAM sweep!
-; Hoists 4x4 CTM & mInv into <4 x float> registers outside the loop and skips P entirely on identity CTM!
+; TriQuadMesh normalizes its face sums in object space. TriangleMesh
+; transforms these normals without changing their relative lengths before
+; interpolation. Meshes that skip displacement use the authored normals.
+define internal %struct.Vec3f @disp_object_normal(%struct.Vec3f %n, i1 %accumulated) nounwind memory(none) alwaysinline {
+entry:
+  br i1 %accumulated, label %normalize, label %raw
+normalize:
+  %unit = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %n)
+  ret %struct.Vec3f %unit
+raw:
+  ret %struct.Vec3f %n
+}
+
+; Keep the point and normal transforms in a single pass.
 define internal void @disp_xform_worker(i64 %start, i64 %end, i32 %tid, ptr readonly captures(none) %job) nounwind {
 entry:
   %Pp = getelementptr inbounds %struct.DispXformCtx, ptr %job, i64 0, i32 0
   %Np = getelementptr inbounds %struct.DispXformCtx, ptr %job, i64 0, i32 1
   %Cp = getelementptr inbounds %struct.DispXformCtx, ptr %job, i64 0, i32 2
+  %Ap = getelementptr inbounds %struct.DispXformCtx, ptr %job, i64 0, i32 3
+  %accumulated = load i1, ptr %Ap, align 1
   %P = load ptr, ptr %Pp, align 8
   %N = load ptr, ptr %Np, align 8
   %ctm = load ptr, ptr %Cp, align 8
@@ -4008,7 +3920,8 @@ entry:
   br i1 %is_id, label %chk_id_n, label %chk_aff
 
 chk_id_n:
-  br i1 %has_N, label %loop_id_n, label %ret_v
+  %need_unit = and i1 %has_N, %accumulated
+  br i1 %need_unit, label %loop_id_n, label %ret_v
 
 loop_id_n:
   %ii = phi i64 [ %start, %chk_id_n ], [ %ii1, %id_n_next ]
@@ -4017,25 +3930,8 @@ loop_id_n:
 id_n_step:
   %inp = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %ii
   %in0 = load %struct.Vec3f, ptr %inp, align 4
-  %inx = extractvalue %struct.Vec3f %in0, 0
-  %iny = extractvalue %struct.Vec3f %in0, 1
-  %inz = extractvalue %struct.Vec3f %in0, 2
-  %inx2 = fmul float %inx, %inx
-  %inxy2.mul = fmul float %iny, %iny
-  %inxy2 = fadd float %inx2, %inxy2.mul
-  %inl2.mul = fmul float %inz, %inz
-  %inl2 = fadd float %inxy2, %inl2.mul
-  %inpos = fcmp ogt float %inl2, 0.0
-  br i1 %inpos, label %id_n_norm, label %id_n_next
-id_n_norm:
-  %ininv = call float @disp_rsqrt_f32(float %inl2)
-  %inx1 = fmul float %inx, %ininv
-  %iny1 = fmul float %iny, %ininv
-  %inz1 = fmul float %inz, %ininv
-  %inr0 = insertvalue %struct.Vec3f poison, float %inx1, 0
-  %inr1 = insertvalue %struct.Vec3f %inr0, float %iny1, 1
-  %inr2 = insertvalue %struct.Vec3f %inr1, float %inz1, 2
-  store %struct.Vec3f %inr2, ptr %inp, align 4
+  %in_unit = call %struct.Vec3f @pbrt_shading_normalize(%struct.Vec3f %in0)
+  store %struct.Vec3f %in_unit, ptr %inp, align 4
   br label %id_n_next
 id_n_next:
   %ii1 = add nsw i64 %ii, 1
@@ -4132,7 +4028,8 @@ aff_pn_step:
   store %struct.Vec3f %pn_r2, ptr %pn_pp, align 4
 
   %pn_np = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %pn_i
-  %pn_n0 = load %struct.Vec3f, ptr %pn_np, align 4
+  %pn_sum = load %struct.Vec3f, ptr %pn_np, align 4
+  %pn_n0 = call %struct.Vec3f @disp_object_normal(%struct.Vec3f %pn_sum, i1 %accumulated)
   %pn_nx = extractvalue %struct.Vec3f %pn_n0, 0
   %pn_ny = extractvalue %struct.Vec3f %pn_n0, 1
   %pn_nz = extractvalue %struct.Vec3f %pn_n0, 2
@@ -4150,24 +4047,6 @@ aff_pn_step:
   %pn_nx0 = extractelement <4 x float> %pn_nw2, i32 0
   %pn_ny0 = extractelement <4 x float> %pn_nw2, i32 1
   %pn_nz0 = extractelement <4 x float> %pn_nw2, i32 2
-  %pn_nx2 = fmul float %pn_nx0, %pn_nx0
-  %pn_nxy2.mul = fmul float %pn_ny0, %pn_ny0
-  %pn_nxy2 = fadd float %pn_nx2, %pn_nxy2.mul
-  %pn_nl2.mul = fmul float %pn_nz0, %pn_nz0
-  %pn_nl2 = fadd float %pn_nxy2, %pn_nl2.mul
-  %pn_npos = fcmp ogt float %pn_nl2, 0.0
-  br i1 %pn_npos, label %aff_pn_norm, label %aff_pn_raw
-aff_pn_norm:
-  %pn_ninv = call float @disp_rsqrt_f32(float %pn_nl2)
-  %pn_nx1 = fmul float %pn_nx0, %pn_ninv
-  %pn_ny1 = fmul float %pn_ny0, %pn_ninv
-  %pn_nz1 = fmul float %pn_nz0, %pn_ninv
-  %pn_nr0 = insertvalue %struct.Vec3f poison, float %pn_nx1, 0
-  %pn_nr1 = insertvalue %struct.Vec3f %pn_nr0, float %pn_ny1, 1
-  %pn_nr2 = insertvalue %struct.Vec3f %pn_nr1, float %pn_nz1, 2
-  store %struct.Vec3f %pn_nr2, ptr %pn_np, align 4
-  br label %aff_pn_next
-aff_pn_raw:
   %pn_rr0 = insertvalue %struct.Vec3f poison, float %pn_nx0, 0
   %pn_rr1 = insertvalue %struct.Vec3f %pn_rr0, float %pn_ny0, 1
   %pn_rr2 = insertvalue %struct.Vec3f %pn_rr1, float %pn_nz0, 2
@@ -4189,29 +4068,9 @@ step:
   br i1 %has_N, label %do_n, label %next
 do_n:
   %np = getelementptr inbounds %struct.Vec3f, ptr %N, i64 %i
-  %n0 = load %struct.Vec3f, ptr %np, align 4
+  %sum = load %struct.Vec3f, ptr %np, align 4
+  %n0 = call %struct.Vec3f @disp_object_normal(%struct.Vec3f %sum, i1 %accumulated)
   %nw0 = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %ctm, %struct.Vec3f %n0)
-  %nx0 = extractvalue %struct.Vec3f %nw0, 0
-  %ny0 = extractvalue %struct.Vec3f %nw0, 1
-  %nz0 = extractvalue %struct.Vec3f %nw0, 2
-  %nx2 = fmul float %nx0, %nx0
-  %nxy2.mul = fmul float %ny0, %ny0
-  %nxy2 = fadd float %nx2, %nxy2.mul
-  %nl2.mul = fmul float %nz0, %nz0
-  %nl2 = fadd float %nxy2, %nl2.mul
-  %npos = fcmp ogt float %nl2, 0.0
-  br i1 %npos, label %do_n_norm, label %st_n_raw
-do_n_norm:
-  %ninv = call float @disp_rsqrt_f32(float %nl2)
-  %nx1 = fmul float %nx0, %ninv
-  %ny1 = fmul float %ny0, %ninv
-  %nz1 = fmul float %nz0, %ninv
-  %nr0 = insertvalue %struct.Vec3f poison, float %nx1, 0
-  %nr1 = insertvalue %struct.Vec3f %nr0, float %ny1, 1
-  %nr2 = insertvalue %struct.Vec3f %nr1, float %nz1, 2
-  store %struct.Vec3f %nr2, ptr %np, align 4
-  br label %next
-st_n_raw:
   store %struct.Vec3f %nw0, ptr %np, align 4
   br label %next
 next:
@@ -4221,7 +4080,7 @@ ret_v:
   ret void
 }
 
-define internal void @disp_apply_ctm(ptr %P, ptr %N, i32 %nv, ptr %ctm) nounwind {
+define internal void @disp_apply_ctm(ptr %P, ptr %N, i32 %nv, ptr %ctm, i1 %accumulated) nounwind {
 entry:
   %xc = alloca %struct.DispXformCtx, align 8
   %no_c = icmp eq ptr %ctm, null
@@ -4234,6 +4093,8 @@ run:
   %x0 = getelementptr %struct.DispXformCtx, ptr %xc, i64 0, i32 0
   %x1 = getelementptr %struct.DispXformCtx, ptr %xc, i64 0, i32 1
   %x2 = getelementptr %struct.DispXformCtx, ptr %xc, i64 0, i32 2
+  %x3 = getelementptr %struct.DispXformCtx, ptr %xc, i64 0, i32 3
+  store i1 %accumulated, ptr %x3, align 1
   store ptr %P, ptr %x0, align 8
   store ptr %N, ptr %x1, align 8
   store ptr %ctm, ptr %x2, align 8
@@ -4301,7 +4162,7 @@ ld_mesh:
 
 ensure_N:
   %has_N = icmp ne ptr %orig_N, null
-  br i1 %has_N, label %prep_mat, label %build_N
+  br i1 %has_N, label %est_alloc, label %build_N
 
 build_N:
   %onv64 = sext i32 %orig_nv to i64
@@ -4313,47 +4174,14 @@ build_N:
 comp_N0:
   call void @disp_compute_normals_inplace(ptr %orig_P, ptr %new_N0, i32 %orig_nv, ptr %old_I, i32 %orig_nt)
   store ptr %new_N0, ptr %mf3, align 8
-  br label %prep_mat
+  br label %est_alloc
 
 oom_early:
   ret i32 0
 
-prep_mat:
-  %cur_N0 = phi ptr [ %orig_N, %ensure_N ], [ %new_N0, %comp_N0 ]
-  ; Preload linear 3x3 part of renderFromObject (ctm) once for both pre-sizing estimator and refine loop
-  %has_ctm = icmp ne ptr %ctm, null
-  br i1 %has_ctm, label %ld_mat, label %est_alloc
-
-ld_mat:
-  %r0p = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0, i32 0, i64 0
-  %r1p = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0, i32 0, i64 1
-  %r2p = getelementptr %struct.Transform, ptr %ctm, i64 0, i32 0, i32 0, i64 2
-  %row0 = load <4 x float>, ptr %r0p, align 16
-  %row1 = load <4 x float>, ptr %r1p, align 16
-  %row2 = load <4 x float>, ptr %r2p, align 16
-  %lm00 = extractelement <4 x float> %row0, i32 0
-  %lm01 = extractelement <4 x float> %row0, i32 1
-  %lm02 = extractelement <4 x float> %row0, i32 2
-  %lm10 = extractelement <4 x float> %row1, i32 0
-  %lm11 = extractelement <4 x float> %row1, i32 1
-  %lm12 = extractelement <4 x float> %row1, i32 2
-  %lm20 = extractelement <4 x float> %row2, i32 0
-  %lm21 = extractelement <4 x float> %row2, i32 1
-  %lm22 = extractelement <4 x float> %row2, i32 2
-  br label %est_alloc
-
 est_alloc:
-  %m00 = phi float [ 1.0, %prep_mat ], [ %lm00, %ld_mat ]
-  %m01 = phi float [ 0.0, %prep_mat ], [ %lm01, %ld_mat ]
-  %m02 = phi float [ 0.0, %prep_mat ], [ %lm02, %ld_mat ]
-  %m10 = phi float [ 0.0, %prep_mat ], [ %lm10, %ld_mat ]
-  %m11 = phi float [ 1.0, %prep_mat ], [ %lm11, %ld_mat ]
-  %m12 = phi float [ 0.0, %prep_mat ], [ %lm12, %ld_mat ]
-  %m20 = phi float [ 0.0, %prep_mat ], [ %lm20, %ld_mat ]
-  %m21 = phi float [ 0.0, %prep_mat ], [ %lm21, %ld_mat ]
-  %m22 = phi float [ 1.0, %prep_mat ], [ %lm22, %ld_mat ]
-  ; Exact O(orig_nt) estimator for pre-sizing output I, P/N/UV, and packed EdgeSplit HT
-  %est_tris = call double @disp_estimate_tris_raw(ptr %orig_P, i32 %orig_nv, ptr %old_I, i32 %orig_nt, i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, float %edge_length)
+  %cur_N0 = phi ptr [ %orig_N, %ensure_N ], [ %new_N0, %comp_N0 ]
+  %est_tris = call double @disp_estimate_tris_raw(ptr %orig_P, i32 %orig_nv, ptr %old_I, i32 %orig_nt, ptr %ctm, float %edge_length)
 
   ; 1. Pre-size out_I: clamp(max(orig_nt, est_tris * 1.5), 16, 120 Mi) with fallback to max(16, orig_nt)
   %nt_sm = icmp slt i32 %orig_nt, 16
@@ -4498,7 +4326,7 @@ init_state:
   br i1 %use_bfs, label %run_bfs, label %run_dfs
 
 run_bfs:
-  %bfs_ok = call i32 @disp_refine_bfs(ptr %st, ptr %old_I, i32 %orig_nv, i32 %orig_nt, i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, float %edge_length)
+  %bfs_ok = call i32 @disp_refine_bfs(ptr %st, ptr %old_I, i32 %orig_nv, i32 %orig_nt, ptr %ctm, float %edge_length)
   %bfs_good = icmp ne i32 %bfs_ok, 0
   br i1 %bfs_good, label %bfs_done_ld, label %refine_oom
 
@@ -4580,9 +4408,12 @@ dfs_pop:
   %p1 = load %struct.Vec3f, ptr %pp1, align 4
   %p2 = load %struct.Vec3f, ptr %pp2, align 4
 
-  %d01 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p0, %struct.Vec3f %p1)
-  %d12 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p1, %struct.Vec3f %p2)
-  %d20 = call float @disp_edge_dist(i1 %has_ctm, float %m00, float %m01, float %m02, float %m10, float %m11, float %m12, float %m20, float %m21, float %m22, %struct.Vec3f %p2, %struct.Vec3f %p0)
+  %metric0 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p0)
+  %metric1 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p1)
+  %metric2 = call %struct.Vec3f @disp_metric_point(ptr %ctm, %struct.Vec3f %p2)
+  %d01 = call float @disp_edge_dist(%struct.Vec3f %metric0, %struct.Vec3f %metric1)
+  %d12 = call float @disp_edge_dist(%struct.Vec3f %metric1, %struct.Vec3f %metric2)
+  %d20 = call float @disp_edge_dist(%struct.Vec3f %metric2, %struct.Vec3f %metric0)
 
   ; Split iff all edges finite, any edge >= edge_length, depth < 32, and stack depth < 254
   %f01 = fcmp olt float %d01, f0x7F800000
@@ -4837,8 +4668,7 @@ chk_ctm:
   br i1 %has_c, label %do_fused, label %do_norm_only
 
 do_fused:
-  ; disp_xform_worker transforms P[i] and normalizes(M^-T * N[i]) in ONE pass!
-  call void @disp_apply_ctm(ptr %P, ptr %N, i32 %nv, ptr %ctm)
+  call void @disp_apply_ctm(ptr %P, ptr %N, i32 %nv, ptr %ctm, i1 true)
   ret void
 
 do_norm_only:
@@ -4878,7 +4708,7 @@ ld:
   %nv = load i32, ptr %mf0, align 4
   %P = load ptr, ptr %mf2, align 8
   %N = load ptr, ptr %mf3, align 8
-  call void @disp_apply_ctm(ptr %P, ptr %N, i32 %nv, ptr %ctm)
+  call void @disp_apply_ctm(ptr %P, ptr %N, i32 %nv, ptr %ctm, i1 false)
   ret void
 
 done:

@@ -6,6 +6,8 @@
 %struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
 %struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.ImageCoordinates = type { float, float, float, float, float, float }
+%struct.ImageMapping = type { %struct.SquareMatrix4, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 
 ; Stored in PbrtTexture.extra_ptr when kind >= 2
@@ -16,6 +18,11 @@
   %struct.SquareMatrix4                            ; 12: textureFromRender for 3D mappings
 }
 
+declare %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f) memory(none)
+declare float @pbrt_safe_acosf(float) memory(none)
+declare float @lml_atan2f(float, float) memory(none)
+declare float @llvm.sqrt.f32(float)
+
 declare %struct.Vec3f @pbrt_mat4_apply_vec(ptr, %struct.Vec3f) memory(read)
 declare float @llvm.maxnum.f32(float, float)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f) memory(argmem: read)
@@ -23,6 +30,7 @@ declare float @llvm.fabs.f32(float)
 declare float @llvm.floor.f32(float)
 declare i1 @llvm.expect.i1(i1, i1)
 declare float @lml_sinf(float)
+declare float @lml_logf(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float)
 declare float @pbrt_lerp(float, float, float)
 declare float @pbrt_perlin_noise3(float, float, float)
@@ -31,7 +39,7 @@ declare %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f, float)
 declare float @pbrt_vec3_dot(%struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
-declare float @pbrt_mipmap_lookup_scalar(ptr captures(none), float, float, float, float, float, float) nounwind memory(read)
+declare float @pbrt_mipmap_lookup_scalar(ptr captures(none), float, float, float, float, float, float) nounwind
 declare i32 @pbrt_ptex_num_faces(ptr captures(address_is_null)) nounwind memory(read)
 declare %struct.Vec3f @pbrt_ptex_eval_rgb(ptr captures(address_is_null), i32, float, float, float, float, float, float) nounwind
 declare float @pbrt_ptex_eval_scalar(ptr captures(address_is_null), i32, float, float, float, float, float, float) nounwind
@@ -126,6 +134,133 @@ entry:
   ret %struct.Vec2f %r1
 }
 
+; The same image footprint is used for direct, nested and displaced lookups.
+; v4 reflects the coordinate with respect to the image origin after mapping.
+define dso_local %struct.ImageCoordinates @pbrt_image_coordinates(ptr captures(none) %tp, %struct.Vec3f %p, %struct.Vec2f %uv, %struct.TextureDiffs %footprint) nounwind memory(read) {
+entry:
+  %slot = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 8
+  %mapping = load ptr, ptr %slot, align 8
+  %use_uv = icmp eq ptr %mapping, null
+  br i1 %use_uv, label %local, label %transform
+local:
+  %st = call %struct.Vec2f @eval_scaled_uv(ptr %tp, %struct.Vec2f %uv)
+  %u = extractvalue %struct.Vec2f %st, 0
+  %v = extractvalue %struct.Vec2f %st, 1
+  %usp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 3
+  %vsp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 4
+  %us = load float, ptr %usp, align 4
+  %vs = load float, ptr %vsp, align 4
+  %diffs = extractvalue %struct.TextureDiffs %footprint, 0
+  %dudx = extractelement <4 x float> %diffs, i32 0
+  %dvdx = extractelement <4 x float> %diffs, i32 1
+  %dudy = extractelement <4 x float> %diffs, i32 2
+  %dvdy = extractelement <4 x float> %diffs, i32 3
+  %ux = fmul float %us, %dudx
+  %vx = fmul float %vs, %dvdx
+  %uy = fmul float %us, %dudy
+  %vy = fmul float %vs, %dvdy
+  br label %pack
+transform:
+  %dx = extractvalue %struct.TextureDiffs %footprint, 1
+  %dy = extractvalue %struct.TextureDiffs %footprint, 2
+  %pt = call %struct.Vec3f @pbrt_mat4_apply_point(ptr %mapping, %struct.Vec3f %p)
+  %dpdx = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mapping, %struct.Vec3f %dx)
+  %dpdy = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %mapping, %struct.Vec3f %dy)
+  %tag = getelementptr %struct.ImageMapping, ptr %mapping, i64 0, i32 3
+  %kind = load i32, ptr %tag, align 4
+  %planar = icmp eq i32 %kind, 3
+  br i1 %planar, label %plane, label %polar
+plane:
+  %sp = getelementptr %struct.ImageMapping, ptr %mapping, i64 0, i32 1
+  %tp0 = getelementptr %struct.ImageMapping, ptr %mapping, i64 0, i32 2
+  %v1 = load %struct.Vec3f, ptr %sp, align 4
+  %v2 = load %struct.Vec3f, ptr %tp0, align 4
+  %udp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 5
+  %vdp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 6
+  %ud = load float, ptr %udp, align 4
+  %vd = load float, ptr %vdp, align 4
+  %u0 = call float @pbrt_vec3_dot(%struct.Vec3f %pt, %struct.Vec3f %v1)
+  %v0 = call float @pbrt_vec3_dot(%struct.Vec3f %pt, %struct.Vec3f %v2)
+  %pu = fadd float %ud, %u0
+  %pv = fadd float %vd, %v0
+  br label %gradients
+polar:
+  %x = extractvalue %struct.Vec3f %pt, 0
+  %y = extractvalue %struct.Vec3f %pt, 1
+  %z = extractvalue %struct.Vec3f %pt, 2
+  %xx = fmul float %x, %x
+  %yy = fmul float %y, %y
+  %xy = fadd float %xx, %yy
+  ; The azimuth has no derivative on the axis. Keep the footprint finite.
+  %off_axis = fcmp ogt float %xy, 0.0
+  %r2 = select i1 %off_axis, float %xy, float 1.0
+  %den = fmul float f0x40C90FDB, %r2
+  %ny = fneg float %y
+  %gx = fdiv float %ny, %den
+  %gy = fdiv float %x, %den
+  %az = call %struct.Vec3f @pbrt_vec3_make(float %gx, float %gy, float 0.0)
+  %cyl = icmp eq i32 %kind, 2
+  br i1 %cyl, label %cylinder, label %sphere
+cylinder:
+  %angle = call float @lml_atan2f(float %y, float %x)
+  %offset = fadd float f0x40490FDB, %angle
+  %cu = fmul float %offset, f0x3E22F983
+  br label %gradients
+sphere:
+  %unit = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %pt)
+  %nx = extractvalue %struct.Vec3f %unit, 0
+  %nu_y = extractvalue %struct.Vec3f %unit, 1
+  %nz = extractvalue %struct.Vec3f %unit, 2
+  %theta = call float @pbrt_safe_acosf(float %nz)
+  %phi0 = call float @lml_atan2f(float %nu_y, float %nx)
+  %neg = fcmp olt float %phi0, 0.0
+  %phi1 = fadd float %phi0, f0x40C90FDB
+  %phi = select i1 %neg, float %phi1, float %phi0
+  %su = fmul float %theta, f0x3EA2F983
+  %sv = fmul float %phi, f0x3E22F983
+  %r = call float @llvm.sqrt.f32(float %r2)
+  %zz = fmul float %z, %z
+  %len2 = fadd float %r2, %zz
+  %den_t = fmul float f0x40490FDB, %len2
+  %scale = fdiv float 1.0, %den_t
+  %xz = fmul float %x, %z
+  %yz = fmul float %y, %z
+  %tx = fdiv float %xz, %r
+  %ty = fdiv float %yz, %r
+  %tz0 = fneg float %r
+  %tz = select i1 %off_axis, float %tz0, float 0.0
+  %dir = call %struct.Vec3f @pbrt_vec3_make(float %tx, float %ty, float %tz)
+  %elevation = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dir, float %scale)
+  br label %gradients
+gradients:
+  ; v4 returns (theta, phi) for sphere coordinates but projects its
+  ; differentials onto the azimuth and elevation gradients in this order.
+  %a = phi float [ %pu, %plane ], [ %cu, %cylinder ], [ %su, %sphere ]
+  %b = phi float [ %pv, %plane ], [ %z, %cylinder ], [ %sv, %sphere ]
+  %ds = phi %struct.Vec3f [ %v1, %plane ], [ %az, %cylinder ], [ %az, %sphere ]
+  %dt = phi %struct.Vec3f [ %v2, %plane ], [ { float 0.0, float 0.0, float 1.0 }, %cylinder ], [ %elevation, %sphere ]
+  %ax = call float @pbrt_vec3_dot(%struct.Vec3f %ds, %struct.Vec3f %dpdx)
+  %bx = call float @pbrt_vec3_dot(%struct.Vec3f %dt, %struct.Vec3f %dpdx)
+  %ay = call float @pbrt_vec3_dot(%struct.Vec3f %ds, %struct.Vec3f %dpdy)
+  %by = call float @pbrt_vec3_dot(%struct.Vec3f %dt, %struct.Vec3f %dpdy)
+  br label %pack
+pack:
+  %s = phi float [ %u, %local ], [ %a, %gradients ]
+  %t0 = phi float [ %v, %local ], [ %b, %gradients ]
+  %dsdx = phi float [ %ux, %local ], [ %ax, %gradients ]
+  %dtdx = phi float [ %vx, %local ], [ %bx, %gradients ]
+  %dsdy = phi float [ %uy, %local ], [ %ay, %gradients ]
+  %dtdy = phi float [ %vy, %local ], [ %by, %gradients ]
+  %t = fsub float 1.0, %t0
+  %c0 = insertvalue %struct.ImageCoordinates poison, float %s, 0
+  %c1 = insertvalue %struct.ImageCoordinates %c0, float %t, 1
+  %c2 = insertvalue %struct.ImageCoordinates %c1, float %dsdx, 2
+  %c3 = insertvalue %struct.ImageCoordinates %c2, float %dtdx, 3
+  %c4 = insertvalue %struct.ImageCoordinates %c3, float %dsdy, 4
+  %c5 = insertvalue %struct.ImageCoordinates %c4, float %dtdy, 5
+  ret %struct.ImageCoordinates %c5
+}
+
 define internal i32 @safe_fptosi_nonneg(float %x) nounwind memory(none) alwaysinline {
 entry:
   %ge0 = fcmp oge float %x, 0.0
@@ -136,65 +271,96 @@ entry:
   ret i32 %iv
 }
 
-define internal float @proc_fbm(%struct.Vec3f %p, i32 %octaves, float %omega) nounwind memory(none) {
+; v4 FBm and Turbulence use the two screen differentials in the leaf's
+; texture space. Only the last visible octave is partially weighted.
+define internal float @proc_fractal(ptr captures(none) %data, %struct.TextureDiffs %footprint, float %scale, %struct.Vec3f %p, i32 %octaves, float %omega, i1 %turbulence) nounwind memory(argmem: read) {
 entry:
+  %m = getelementptr %struct.PbrtProcTexData, ptr %data, i64 0, i32 12
+  %dx = extractvalue %struct.TextureDiffs %footprint, 1
+  %dy = extractvalue %struct.TextureDiffs %footprint, 2
+  %dx0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m, %struct.Vec3f %dx)
+  %dy0 = call %struct.Vec3f @pbrt_mat4_apply_vec(ptr %m, %struct.Vec3f %dy)
+  %tx = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dx0, float %scale)
+  %ty = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dy0, float %scale)
+  %lx = call float @pbrt_vec3_dot(%struct.Vec3f %tx, %struct.Vec3f %tx)
+  %ly = call float @pbrt_vec3_dot(%struct.Vec3f %ty, %struct.Vec3f %ty)
+  %len2 = call float @llvm.maxnum.f32(float %lx, float %ly)
+  %has_size = fcmp ogt float %len2, 0.0
+  %safe_len = select i1 %has_size, float %len2, float 1.0
+  %ln = call float @lml_logf(float %safe_len)
+  %log2 = fmul float %ln, f0x3FB8AA3B
+  %half = fmul float %log2, 0.5
+  %n0 = fsub float -1.0, %half
+  %nonnegative = icmp sgt i32 %octaves, 0
+  %count = select i1 %nonnegative, i32 %octaves, i32 0
+  %too_many = icmp sgt i32 %count, 32
+  %limit = select i1 %too_many, i32 32, i32 %count
+  %max = sitofp i32 %limit to float
+  %wanted = select i1 %has_size, float %n0, float %max
+  %n = call float @clamp_nan(float %wanted, float 0.0, float %max)
+  %nint = fptosi float %n to i32
   %px = extractvalue %struct.Vec3f %p, 0
   %py = extractvalue %struct.Vec3f %p, 1
   %pz = extractvalue %struct.Vec3f %p, 2
-  %oc_ok = icmp sgt i32 %octaves, 0
-  %noct0 = select i1 %oc_ok, i32 %octaves, i32 8
-  %oc_hi = icmp sgt i32 %noct0, 32
-  %noct = select i1 %oc_hi, i32 32, i32 %noct0
   br label %loop
 loop:
-  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
-  %sum = phi float [ 0.0, %entry ], [ %sum1, %loop ]
-  %amp = phi float [ 1.0, %entry ], [ %amp1, %loop ]
-  %freq = phi float [ 1.0, %entry ], [ %freq1, %loop ]
+  %i = phi i32 [ 0, %entry ], [ %i1, %full ]
+  %sum = phi float [ 0.0, %entry ], [ %sum1, %full ]
+  %amp = phi float [ 1.0, %entry ], [ %amp1, %full ]
+  %freq = phi float [ 1.0, %entry ], [ %freq1, %full ]
   %qx = fmul float %px, %freq
   %qy = fmul float %py, %freq
   %qz = fmul float %pz, %freq
   %nv = call float @pbrt_perlin_noise3(float %qx, float %qy, float %qz)
-  %sum1.mul = fmul float %amp, %nv
-  %sum1 = fadd float %sum, %sum1.mul
-  %amp1 = fmul float %amp, %omega
-  %freq1 = fmul float %freq, f0x3FFEB852 ; 1.99
-  %i1 = add i32 %i, 1
-  %more = icmp slt i32 %i1, %noct
-  br i1 %more, label %loop, label %done
-done:
-  ret float %sum1
-}
-
-define internal float @proc_turbulence(%struct.Vec3f %p, i32 %octaves, float %omega) nounwind memory(none) {
-entry:
-  %px = extractvalue %struct.Vec3f %p, 0
-  %py = extractvalue %struct.Vec3f %p, 1
-  %pz = extractvalue %struct.Vec3f %p, 2
-  %oc_ok = icmp sgt i32 %octaves, 0
-  %noct0 = select i1 %oc_ok, i32 %octaves, i32 8
-  %oc_hi = icmp sgt i32 %noct0, 32
-  %noct = select i1 %oc_hi, i32 32, i32 %noct0
-  br label %loop
-loop:
-  %i = phi i32 [ 0, %entry ], [ %i1, %loop ]
-  %sum = phi float [ 0.0, %entry ], [ %sum1, %loop ]
-  %amp = phi float [ 1.0, %entry ], [ %amp1, %loop ]
-  %freq = phi float [ 1.0, %entry ], [ %freq1, %loop ]
-  %qx = fmul float %px, %freq
-  %qy = fmul float %py, %freq
-  %qz = fmul float %pz, %freq
-  %nv = call float @pbrt_perlin_noise3(float %qx, float %qy, float %qz)
-  %anv = call float @llvm.fabs.f32(float %nv)
-  %sum1.mul = fmul float %amp, %anv
-  %sum1 = fadd float %sum, %sum1.mul
+  %abs = call float @llvm.fabs.f32(float %nv)
+  %v = select i1 %turbulence, float %abs, float %nv
+  %more = icmp slt i32 %i, %nint
+  br i1 %more, label %full, label %partial
+full:
+  %term = fmul float %amp, %v
+  %sum1 = fadd float %sum, %term
   %amp1 = fmul float %amp, %omega
   %freq1 = fmul float %freq, f0x3FFEB852
   %i1 = add i32 %i, 1
-  %more = icmp slt i32 %i1, %noct
-  br i1 %more, label %loop, label %done
+  br label %loop
+partial:
+  ; SmoothStep(n - floor(n), .3f, .7f)
+  %floor = sitofp i32 %nint to float
+  %frac = fsub float %n, %floor
+  %num = fsub float %frac, f0x3E99999A
+  %den = fsub float f0x3F333333, f0x3E99999A
+  %t0 = fdiv float %num, %den
+  %t = call float @clamp_nan(float %t0, float 0.0, float 1.0)
+  %t2 = fmul float %t, %t
+  %twot = fmul float 2.0, %t
+  %fac = fsub float 3.0, %twot
+  %w = fmul float %t2, %fac
+  br i1 %turbulence, label %smooth_abs, label %smooth
+smooth:
+  %a = fmul float %amp, %w
+  %tail = fmul float %a, %v
+  %fbm = fadd float %sum, %tail
+  ret float %fbm
+smooth_abs:
+  ; Turbulence accounts for the mean of the removed high frequencies.
+  %mix = call float @pbrt_lerp(float %w, float f0x3E4CCCCD, float %abs)
+  %weighted = fmul float %amp, %mix
+  %start = fadd float %sum, %weighted
+  br label %rest
+rest:
+  %j = phi i32 [ %nint, %smooth_abs ], [ %j1, %add_mean ]
+  %acc = phi float [ %start, %smooth_abs ], [ %acc1, %add_mean ]
+  %o = phi float [ %amp, %smooth_abs ], [ %o1, %add_mean ]
+  %remains = icmp slt i32 %j, %limit
+  br i1 %remains, label %add_mean, label %done
+add_mean:
+  %mean = fmul float %o, f0x3E4CCCCD
+  %acc1 = fadd float %acc, %mean
+  %o1 = fmul float %o, %omega
+  %j1 = add i32 %j, 1
+  br label %rest
 done:
-  ret float %sum1
+  ret float %acc
 }
 
 ; The parser appends the parent after resolving its children. Requiring
@@ -337,7 +503,6 @@ xyz:
 
 define internal %struct.Vec3f @proc_tex_eval_rec(ptr captures(none) %texs, i32 %tid, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx) nounwind {
 entry:
-  %uv_diffs = extractvalue %struct.TextureDiffs %footprint, 0
   %null_t = icmp eq ptr %texs, null
   %neg_t = icmp slt i32 %tid, 0
   %bad_t = or i1 %null_t, %neg_t
@@ -366,24 +531,13 @@ do_im:
   %no_mm = icmp eq ptr %mm, null
   br i1 %no_mm, label %ret_const, label %lu_mm
 lu_mm:
-  %im_uv = call %struct.Vec2f @eval_scaled_uv(ptr %tp, %struct.Vec2f %uv)
-  %im_su = extractvalue %struct.Vec2f %im_uv, 0
-  %im_sv = extractvalue %struct.Vec2f %im_uv, 1
-  %sv_fl = fsub float 1.0, %im_sv
-  %im_usp = getelementptr inbounds %struct.PbrtTexture, ptr %tp, i64 0, i32 3
-  %im_vsp = getelementptr inbounds %struct.PbrtTexture, ptr %tp, i64 0, i32 4
-  %im_us = load float, ptr %im_usp, align 4
-  %im_vs = load float, ptr %im_vsp, align 4
-  %im_dudx = extractelement <4 x float> %uv_diffs, i32 0
-  %im_dvdx = extractelement <4 x float> %uv_diffs, i32 1
-  %im_dudy = extractelement <4 x float> %uv_diffs, i32 2
-  %im_dvdy = extractelement <4 x float> %uv_diffs, i32 3
-  %im_dsdx = fmul float %im_us, %im_dudx
-  %im_dtdx0 = fmul float %im_vs, %im_dvdx
-  %im_dtdx = fneg float %im_dtdx0
-  %im_dsdy = fmul float %im_us, %im_dudy
-  %im_dtdy0 = fmul float %im_vs, %im_dvdy
-  %im_dtdy = fneg float %im_dtdy0
+  %coords = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %tp, %struct.Vec3f %p, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
+  %im_su = extractvalue %struct.ImageCoordinates %coords, 0
+  %sv_fl = extractvalue %struct.ImageCoordinates %coords, 1
+  %im_dsdx = extractvalue %struct.ImageCoordinates %coords, 2
+  %im_dtdx = extractvalue %struct.ImageCoordinates %coords, 3
+  %im_dsdy = extractvalue %struct.ImageCoordinates %coords, 4
+  %im_dtdy = extractvalue %struct.ImageCoordinates %coords, 5
   %im_r = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float %im_su, float %sv_fl, float %im_dsdx, float %im_dtdx, float %im_dsdy, float %im_dtdy)
   ret %struct.Vec3f %im_r
 
@@ -523,7 +677,7 @@ do_mix:
   %mx_f0 = load float, ptr %mx_p8, align 4
   %ma = call %struct.Vec3f @eval_child_rgb(ptr %texs, i32 %mx_ta, %struct.Vec3f %mx_c0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
   %mb = call %struct.Vec3f @eval_child_rgb(ptr %texs, i32 %mx_tb, %struct.Vec3f %mx_c1, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
-  %amt0 = call float @eval_child_float(ptr %texs, i32 %mx_tc, float %mx_f0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
+  %amt0 = call float @eval_child_float(ptr %texs, i32 %mx_tc, float %mx_f0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid, ptr null)
   %amt = call float @clamp_nan(float %amt0, float 0.0, float 1.0)
   %mr = call %struct.Vec3f @v3_lerp_t(float %amt, %struct.Vec3f %ma, %struct.Vec3f %mb)
   ret %struct.Vec3f %mr
@@ -534,7 +688,7 @@ do_fbm:
   %fb_p8 = getelementptr inbounds %struct.PbrtProcTexData, ptr %d, i64 0, i32 8
   %fb_i3 = load i32, ptr %fb_p3, align 4
   %fb_f0 = load float, ptr %fb_p8, align 4
-  %fv_r = call float @proc_fbm(%struct.Vec3f %mapped_do_fbm, i32 %fb_i3, float %fb_f0)
+  %fv_r = call float @proc_fractal(ptr %d, %struct.TextureDiffs %footprint, float 1.0, %struct.Vec3f %mapped_do_fbm, i32 %fb_i3, float %fb_f0, i1 false)
   %fr_v = call %struct.Vec3f @pbrt_vec3_make(float %fv_r, float %fv_r, float %fv_r)
   ret %struct.Vec3f %fr_v
 
@@ -544,16 +698,16 @@ do_wrinkled:
   %wr_p8 = getelementptr inbounds %struct.PbrtProcTexData, ptr %d, i64 0, i32 8
   %wr_i3 = load i32, ptr %wr_p3, align 4
   %wr_f0 = load float, ptr %wr_p8, align 4
-  %wv_r = call float @proc_turbulence(%struct.Vec3f %mapped_do_wrinkled, i32 %wr_i3, float %wr_f0)
+  %wv_r = call float @proc_fractal(ptr %d, %struct.TextureDiffs %footprint, float 1.0, %struct.Vec3f %mapped_do_wrinkled, i32 %wr_i3, float %wr_f0, i1 true)
   %wr_v = call %struct.Vec3f @pbrt_vec3_make(float %wv_r, float %wv_r, float %wv_r)
   ret %struct.Vec3f %wr_v
 
 do_windy:
   %mapped_do_windy = call %struct.Vec3f @map_texture_point(ptr %d, %struct.Vec3f %p)
   %ps_w = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %mapped_do_windy, float f0x3DCCCCCD) ; 0.1
-  %wstr0 = call float @proc_fbm(%struct.Vec3f %ps_w, i32 3, float 0.5)
+  %wstr0 = call float @proc_fractal(ptr %d, %struct.TextureDiffs %footprint, float f0x3DCCCCCD, %struct.Vec3f %ps_w, i32 3, float 0.5, i1 false)
   %wstr = call float @llvm.fabs.f32(float %wstr0)
-  %wh = call float @proc_fbm(%struct.Vec3f %mapped_do_windy, i32 6, float 0.5)
+  %wh = call float @proc_fractal(ptr %d, %struct.TextureDiffs %footprint, float 1.0, %struct.Vec3f %mapped_do_windy, i32 6, float 0.5, i1 false)
   %wv = fmul float %wstr, %wh
   %w_res = call %struct.Vec3f @pbrt_vec3_make(float %wv, float %wv, float %wv)
   ret %struct.Vec3f %w_res
@@ -569,7 +723,7 @@ do_marble:
   %mb_f1 = load float, ptr %mb_p9, align 4
   %mb_f2 = load float, ptr %mb_p10, align 4
   %pm = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %mapped_do_marble, float %mb_f1)
-  %fm = call float @proc_fbm(%struct.Vec3f %pm, i32 %mb_i3, float %mb_f0)
+  %fm = call float @proc_fractal(ptr %d, %struct.TextureDiffs %footprint, float %mb_f1, %struct.Vec3f %pm, i32 %mb_i3, float %mb_f0, i1 false)
   %py_m = extractvalue %struct.Vec3f %pm, 1
   %m_arg.mul = fmul float %mb_f2, %fm
   %m_arg = fadd float %py_m, %m_arg.mul
@@ -716,9 +870,35 @@ inputs:
   switch i32 %kind, label %checker [ i32 4, label %scale i32 5, label %mix ]
 scale:
   %factor = extractvalue %struct.Vec3f %b0, 0
-  %k = call float @eval_child_float(ptr %texs, i32 %b, float %factor, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
+  %k = call float @eval_child_float(ptr %texs, i32 %b, float %factor, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid, ptr null)
   %black = fcmp oeq float %k, 0.0
-  br i1 %black, label %zero, label %mul
+  br i1 %black, label %zero, label %check_image
+check_image:
+  ; The parser represents the multiplier on an imagemap as a Scale node.
+  ; SpectrumScaledTexture::Create also folds a separate constant into the
+  ; image. Both apply it to RGB before clamping and spectral conversion.
+  %has_child = icmp ult i32 %a, %tid
+  br i1 %has_child, label %check_kind, label %mul
+check_kind:
+  %child_ptr = getelementptr %struct.PbrtTexture, ptr %texs, i32 %a
+  %child_kind = load i32, ptr %child_ptr, align 4
+  %is_image = icmp eq i32 %child_kind, 1
+  br i1 %is_image, label %check_factor, label %mul
+check_factor:
+  %has_factor = icmp ult i32 %b, %tid
+  br i1 %has_factor, label %factor_kind, label %scale_rgb
+factor_kind:
+  %factor_ptr = getelementptr %struct.PbrtTexture, ptr %texs, i32 %b
+  %factor_type = load i32, ptr %factor_ptr, align 4
+  %constant = icmp eq i32 %factor_type, 0
+  br i1 %constant, label %scale_rgb, label %mul
+scale_rgb:
+  %image_slot = getelementptr %struct.PbrtTexture, ptr %child_ptr, i64 0, i32 9
+  %image_space = call ptr @pbrt_rgb_source_space(ptr %image_slot)
+  %raw = call %struct.Vec3f @proc_tex_eval_rec(ptr %texs, i32 %a, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx)
+  %scaled_rgb = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %raw, float %k)
+  %image_spec = call <4 x float> @pbrt_albedo_in_space(ptr %image_space, %struct.Vec3f %scaled_rgb, <4 x float> %lams)
+  ret <4 x float> %image_spec
 zero:
   ret <4 x float> zeroinitializer
 mul:
@@ -732,7 +912,7 @@ mix:
   %cp0 = getelementptr %struct.PbrtProcTexData, ptr %d, i64 0, i32 8
   %c = load i32, ptr %cp, align 4
   %c0 = load float, ptr %cp0, align 4
-  %amount = call float @eval_child_float(ptr %texs, i32 %c, float %c0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid)
+  %amount = call float @eval_child_float(ptr %texs, i32 %c, float %c0, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx, i32 %tid, ptr null)
   br label %blend
 checker:
   %weight = call float @checker_weight(ptr %tp, ptr %d, %struct.Vec3f %p, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
@@ -795,7 +975,6 @@ go:
 
 define internal float @proc_tex_eval_float_rec(ptr captures(none) %texs, i32 %tid, %struct.Vec3f %p, %struct.Vec3f %n, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx) nounwind {
 entry:
-  %uv_diffs = extractvalue %struct.TextureDiffs %footprint, 0
   %null_t = icmp eq ptr %texs, null
   %neg_t = icmp slt i32 %tid, 0
   %bad_t = or i1 %null_t, %neg_t
@@ -826,22 +1005,13 @@ do_im:
   %no_mm = icmp eq ptr %mm, null
   br i1 %no_mm, label %ret_const, label %lu_mm
 lu_mm:
-  %im_uv = call %struct.Vec2f @eval_scaled_uv(ptr %tp, %struct.Vec2f %uv)
-  %su = extractvalue %struct.Vec2f %im_uv, 0
-  %sv = extractvalue %struct.Vec2f %im_uv, 1
-  %sv_fl = fsub float 1.0, %sv
-  %im_usp = getelementptr inbounds %struct.PbrtTexture, ptr %tp, i64 0, i32 3
-  %im_vsp = getelementptr inbounds %struct.PbrtTexture, ptr %tp, i64 0, i32 4
-  %im_us = load float, ptr %im_usp, align 4
-  %im_vs = load float, ptr %im_vsp, align 4
-  %im_dudx = extractelement <4 x float> %uv_diffs, i32 0
-  %im_dvdx = extractelement <4 x float> %uv_diffs, i32 1
-  %im_dudy = extractelement <4 x float> %uv_diffs, i32 2
-  %im_dvdy = extractelement <4 x float> %uv_diffs, i32 3
-  %im_dsdx = fmul float %im_us, %im_dudx
-  %im_dtdx = fmul float %im_vs, %im_dvdx
-  %im_dsdy = fmul float %im_us, %im_dudy
-  %im_dtdy = fmul float %im_vs, %im_dvdy
+  %coords = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %tp, %struct.Vec3f %p, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
+  %su = extractvalue %struct.ImageCoordinates %coords, 0
+  %sv_fl = extractvalue %struct.ImageCoordinates %coords, 1
+  %im_dsdx = extractvalue %struct.ImageCoordinates %coords, 2
+  %im_dtdx = extractvalue %struct.ImageCoordinates %coords, 3
+  %im_dsdy = extractvalue %struct.ImageCoordinates %coords, 4
+  %im_dtdy = extractvalue %struct.ImageCoordinates %coords, 5
   %im_f = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float %su, float %sv_fl, float %im_dsdx, float %im_dtdx, float %im_dsdy, float %im_dtdy)
   ret float %im_f
 

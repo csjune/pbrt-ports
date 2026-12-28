@@ -214,6 +214,19 @@ static void test_png_synthetic_and_encodings(void) {
     c_image_free(&img);
     sys_free(png);
 
+    // A 16-bit PNG becomes a Half source image before texture filtering.
+    // The general-purpose decoder still exposes its full linear values.
+    u8 raw_rgb16[] = { 0, 128, 0, 64, 0, 255, 255 };
+    png = build_test_png(1, 1, 16, 2, 0, raw_rgb16, sizeof(raw_rgb16), nullptr, 0, nullptr, 0, &plen);
+    EXPECT_TRUE(c_png_read_mem(png, plen, CIMG_ENC_LINEAR, 0.0f, &img));
+    EXPECT_NEAR_F32(img.pixels_f32[0], 32768.f / 65535.f, 1e-7f);
+    c_image_free(&img);
+    EXPECT_TRUE(c_png_read_mem_u8(png, plen, CIMG_ENC_LINEAR, 0.0f, &img));
+    EXPECT_TRUE(img.fmt == CIMG_FMT_HALF && img.pixels_f32[0] == 0.5f);
+    EXPECT_TRUE(img.pixels_f32[1] == 0.25f && img.pixels_f32[2] == 1.0f);
+    c_image_free(&img);
+    sys_free(png);
+
     // B. 8-bit GrayA (ct=4) linear alpha check: (128, 64)
     u8 raw_ga[1 + 2] = { 0, 128, 64 };
     png = build_test_png(1, 1, 8, 4, 0, raw_ga, sizeof(raw_ga), nullptr, 0, nullptr, 0, &plen);

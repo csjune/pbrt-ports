@@ -39,13 +39,15 @@
   i32, float, float, float, [3 x ptr]
 }
 %struct.PbrtBVH = type { ptr, i32, ptr, i32, ptr, i32, %struct.Bounds3f, ptr, i32, ptr, i32, ptr }
+%struct.ImageMapping = type { %struct.SquareMatrix4, %struct.Vec3f, %struct.Vec3f, i32 }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
@@ -222,8 +224,8 @@ declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
 declare void @pbrt_xform_scale(float, float, float, ptr)
 declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
 declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
-declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare i32 @pbrt_mat4_invert(ptr, ptr)
+declare void @pbrt_mat4_transpose(ptr, ptr)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
 
@@ -256,6 +258,7 @@ declare i32 @lml_parse_i64(ptr, ptr, ptr)
 declare i32 @lml_parse_f32(ptr, ptr, ptr)
 declare void @lml_img_free(ptr)
 declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float)
+declare i32 @pbrt_normalmap_take(ptr, ptr)
 declare i32 @pbrt_ply_read(ptr, ptr)
 declare i32 @lml_ply_triquad_read_file(ptr, ptr)
 declare void @lml_ply_triquad_free(ptr)
@@ -545,6 +548,10 @@ done:
 @k_perspective = private unnamed_addr constant [12 x i8] c"perspective\00", align 1
 @k_orthographic = private unnamed_addr constant [13 x i8] c"orthographic\00", align 1
 @k_spherical = private unnamed_addr constant [10 x i8] c"spherical\00", align 1
+@k_cylindrical = private unnamed_addr constant [12 x i8] c"cylindrical\00", align 1
+@k_planar = private unnamed_addr constant [7 x i8] c"planar\00", align 1
+@k_v1 = private unnamed_addr constant [3 x i8] c"v1\00", align 1
+@k_v2 = private unnamed_addr constant [3 x i8] c"v2\00", align 1
 @k_mapping = private unnamed_addr constant [8 x i8] c"mapping\00", align 1
 @k_equirectangular = private unnamed_addr constant [16 x i8] c"equirectangular\00", align 1
 @k_tempcutoff = private unnamed_addr constant [18 x i8] c"temperaturecutoff\00", align 1
@@ -677,8 +684,12 @@ done:
 @k_uroughness = private unnamed_addr constant [11 x i8] c"uroughness\00", align 1
 @k_vroughness = private unnamed_addr constant [11 x i8] c"vroughness\00", align 1
 @k_if_rough = private unnamed_addr constant [20 x i8] c"interface.roughness\00", align 1
+@k_if_urough = private unnamed_addr constant [21 x i8] c"interface.uroughness\00", align 1
+@k_if_vrough = private unnamed_addr constant [21 x i8] c"interface.vroughness\00", align 1
 @k_if_eta = private unnamed_addr constant [14 x i8] c"interface.eta\00", align 1
 @k_cd_rough = private unnamed_addr constant [20 x i8] c"conductor.roughness\00", align 1
+@k_cd_urough = private unnamed_addr constant [21 x i8] c"conductor.uroughness\00", align 1
+@k_cd_vrough = private unnamed_addr constant [21 x i8] c"conductor.vroughness\00", align 1
 @k_cd_eta = private unnamed_addr constant [14 x i8] c"conductor.eta\00", align 1
 @k_cd_k = private unnamed_addr constant [12 x i8] c"conductor.k\00", align 1
 @k_thickness = private unnamed_addr constant [10 x i8] c"thickness\00", align 1
@@ -1897,7 +1908,8 @@ step:
   %fmode = load i32, ptr %ef_p, align 4
   %max_an = load float, ptr %ea_p, align 4
   %mm = load ptr, ptr %em_p, align 8
-  %is_lin = load i32, ptr %el_p, align 4
+  %flags = load i32, ptr %el_p, align 4
+  %is_lin = and i32 %flags, 1
   call void @llvm.memset.p0.i64(ptr %img, i8 0, i64 %isz, i1 false)
   %iok = call i32 @pbrt_image_read_ex(ptr %path, ptr %img, i32 %is_lin)
   %ok_i = icmp ne i32 %iok, 0
@@ -1908,14 +1920,21 @@ build_mm:
 set_lin:
   %enc_p = getelementptr %struct.PbrtImage, ptr %img, i64 0, i32 4
   store i32 0, ptr %enc_p, align 4 ; Force Linear encoding (e.g. normal maps or encoding=linear)
-  br label %do_mm
+  %is_normal = icmp eq i32 %flags, 3
+  br i1 %is_normal, label %take_normal, label %do_mm
+take_normal:
+  %taken = call i32 @pbrt_normalmap_take(ptr %mm, ptr %img)
+  br label %release
 conv_cs:
   call void @pbrt_image_convert_to_srgb(ptr %img)
   br label %do_mm
 do_mm:
   %mok = call i32 @pbrt_mipmap_init(ptr %mm, ptr %img, i32 %wrap, i32 %fmode, float %max_an)
+  br label %release
+release:
+  %built = phi i32 [ %mok, %do_mm ], [ %taken, %take_normal ]
   call void @lml_img_free(ptr %img)
-  %ok_m = icmp ne i32 %mok, 0
+  %ok_m = icmp ne i32 %built, 0
   br i1 %ok_m, label %mark_ok, label %next
 mark_ok:
   store i32 1, ptr %eo_p, align 4
@@ -2039,7 +2058,37 @@ mat_dt:
   br label %mat_next
 mat_chk_cd:
   %is_cd = icmp eq i32 %mk, 4
-  br i1 %is_cd, label %mat_cd, label %mat_chk_ref
+  %is_cc = icmp eq i32 %mk, 5
+  %is_layer = or i1 %is_cd, %is_cc
+  br i1 %is_layer, label %mat_layer, label %mat_chk_cond
+mat_chk_cond:
+  %is_c = icmp eq i32 %mk, 1
+  br i1 %is_c, label %mat_cond, label %mat_chk_ref
+mat_layer:
+  %thickness_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 22
+  %g_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 23
+  %thickness = load i32, ptr %thickness_p, align 4
+  %g = load i32, ptr %g_p, align 4
+  call void @mark_tex_id(ptr %used, i32 %n_tex, i32 %thickness)
+  call void @mark_tex_id(ptr %used, i32 %n_tex, i32 %g)
+  br i1 %is_cd, label %mat_cd, label %mat_cc
+mat_cc:
+  %cc_bp = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 1
+  %cc_bottom = load { i32, i32, float }, ptr %cc_bp, align 4
+  %cc_bu = extractvalue { i32, i32, float } %cc_bottom, 0
+  %cc_bv = extractvalue { i32, i32, float } %cc_bottom, 1
+  call void @mark_tex_id(ptr %used, i32 %n_tex, i32 %cc_bu)
+  call void @mark_tex_id(ptr %used, i32 %n_tex, i32 %cc_bv)
+  br label %mat_cond
+mat_cond:
+  ; Fields 2 and 3 on conductors are spectral curves, not textures.
+  %cc_tp = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0
+  %cc_top = load { i32, i32, float }, ptr %cc_tp, align 4
+  %cc_tu = extractvalue { i32, i32, float } %cc_top, 0
+  %cc_tv = extractvalue { i32, i32, float } %cc_top, 1
+  call void @mark_tex_id(ptr %used, i32 %n_tex, i32 %cc_tu)
+  call void @mark_tex_id(ptr %used, i32 %n_tex, i32 %cc_tv)
+  br label %mat_ref
 mat_cd:
   %cd_r = load i32, ptr %m1p, align 4
   %cd_ru = load i32, ptr %m2p, align 4
@@ -3376,6 +3425,50 @@ entry:
   ret ptr %st
 }
 
+declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
+
+; v4 accumulates each scene matrix product with FMA in column order.
+; The rounded matrix determines both the vertices and the next CTM.
+define internal void @scene_matrix_product(ptr %a, ptr %b, ptr %out) nounwind {
+entry:
+  br label %row
+row:
+  %i = phi i64 [ 0, %entry ], [ %inext, %store ]
+  %ap = getelementptr <4 x float>, ptr %a, i64 %i
+  %arow = load <4 x float>, ptr %ap, align 16
+  br label %column
+column:
+  %k = phi i64 [ 0, %row ], [ %knext, %column ]
+  %acc = phi <4 x float> [ zeroinitializer, %row ], [ %sum, %column ]
+  %aik = extractelement <4 x float> %arow, i64 %k
+  %v = insertelement <4 x float> poison, float %aik, i32 0
+  %scale = shufflevector <4 x float> %v, <4 x float> poison, <4 x i32> zeroinitializer
+  %bp = getelementptr <4 x float>, ptr %b, i64 %k
+  %brow = load <4 x float>, ptr %bp, align 16
+  %sum = call <4 x float> @llvm.fma.v4f32(<4 x float> %scale, <4 x float> %brow, <4 x float> %acc)
+  %knext = add nuw i64 %k, 1
+  %done = icmp eq i64 %knext, 4
+  br i1 %done, label %store, label %column
+store:
+  %dst = getelementptr <4 x float>, ptr %out, i64 %i
+  store <4 x float> %sum, ptr %dst, align 16
+  %inext = add nuw i64 %i, 1
+  %last = icmp eq i64 %inext, 4
+  br i1 %last, label %exit, label %row
+exit:
+  ret void
+}
+
+define internal void @scene_compose(ptr %a, ptr %b, ptr %out) nounwind {
+entry:
+  %ai = getelementptr %struct.Transform, ptr %a, i64 0, i32 1
+  %bi = getelementptr %struct.Transform, ptr %b, i64 0, i32 1
+  %oi = getelementptr %struct.Transform, ptr %out, i64 0, i32 1
+  call void @scene_matrix_product(ptr %a, ptr %b, ptr %out)
+  call void @scene_matrix_product(ptr %bi, ptr %ai, ptr %oi)
+  ret void
+}
+
 define internal void @ctm_concat(ptr %ctx, ptr %t) nounwind {
 entry:
   %tmp = alloca %struct.Transform, align 16
@@ -3387,7 +3480,7 @@ entry:
   br i1 %do_s, label %upd_s, label %chk_e
 upd_s:
   %ctm = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 0
-  call void @pbrt_xform_mul(ptr %ctm, ptr %t, ptr %tmp)
+  call void @scene_compose(ptr %ctm, ptr %t, ptr %tmp)
   call void @llvm.memcpy.p0.p0.i64(ptr %ctm, ptr %tmp, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   br label %chk_e
 chk_e:
@@ -3396,7 +3489,7 @@ chk_e:
   br i1 %do_e, label %upd_e, label %done
 upd_e:
   %ctm_e = getelementptr %struct.PbrtGfxState, ptr %st, i64 0, i32 13
-  call void @pbrt_xform_mul(ptr %ctm_e, ptr %t, ptr %tmp)
+  call void @scene_compose(ptr %ctm_e, ptr %t, ptr %tmp)
   call void @llvm.memcpy.p0.p0.i64(ptr %ctm_e, ptr %tmp, i64 ptrtoint (ptr getelementptr (%struct.Transform, ptr null, i32 1) to i64), i1 false)
   br label %done
 done:
@@ -3465,7 +3558,8 @@ ret_null:
 ; Parse 16 floats inside [ ... ] into column-major -> row-major Transform
 define internal void @parse_matrix16(ptr %lex, ptr %out_xf) nounwind {
 entry:
-  %a = alloca [16 x float], align 16
+  %a = alloca [16 x float], align 32
+  %inverse = alloca [16 x float], align 32
   %k0 = call i32 @pbrt_lex_peek(ptr %lex)
   %is_lb = icmp eq i32 %k0, 3
   br i1 %is_lb, label %eat_lb, label %rd_loop
@@ -3491,38 +3585,17 @@ do_rb:
   call void @pbrt_lex_consume(ptr %lex)
   br label %fill_mat
 fill_mat:
-  ; pbrt Transform [a0..a15] is column-major: m[r][c] = a[4*c + r]
+  ; Transpose(Transform(input)) in v4 inverts the original array. Reversing
+  ; that order changes rounding in the world-from-camera transform.
+  %ok = call i32 @pbrt_mat4_invert(ptr %a, ptr %inverse)
+  %inv_bad = icmp eq i32 %ok, 0
+  br i1 %inv_bad, label %inv_fb, label %transpose
+transpose:
   %mp = getelementptr %struct.Transform, ptr %out_xf, i64 0, i32 0
   %mip = getelementptr %struct.Transform, ptr %out_xf, i64 0, i32 1
-  br label %r_loop
-r_loop:
-  %r = phi i32 [ 0, %fill_mat ], [ %r1, %r_loop ]
-  %r64 = sext i32 %r to i64
-  %c0 = add i64 %r64, 0
-  %c1 = add i64 %r64, 4
-  %c2 = add i64 %r64, 8
-  %c3 = add i64 %r64, 12
-  %p0 = getelementptr [16 x float], ptr %a, i64 0, i64 %c0
-  %p1 = getelementptr [16 x float], ptr %a, i64 0, i64 %c1
-  %p2 = getelementptr [16 x float], ptr %a, i64 0, i64 %c2
-  %p3 = getelementptr [16 x float], ptr %a, i64 0, i64 %c3
-  %v0 = load float, ptr %p0, align 4
-  %v1 = load float, ptr %p1, align 4
-  %v2 = load float, ptr %p2, align 4
-  %v3 = load float, ptr %p3, align 4
-  %vec0 = insertelement <4 x float> undef, float %v0, i32 0
-  %vec1 = insertelement <4 x float> %vec0, float %v1, i32 1
-  %vec2 = insertelement <4 x float> %vec1, float %v2, i32 2
-  %vec3 = insertelement <4 x float> %vec2, float %v3, i32 3
-  %rowp = getelementptr %struct.SquareMatrix4, ptr %mp, i64 0, i32 0, i64 %r64
-  store <4 x float> %vec3, ptr %rowp, align 16
-  %r1 = add i32 %r, 1
-  %rmore = icmp slt i32 %r1, 4
-  br i1 %rmore, label %r_loop, label %inv
-inv:
-  %ok = call i32 @pbrt_mat4_invert(ptr %mp, ptr %mip)
-  %inv_bad = icmp eq i32 %ok, 0
-  br i1 %inv_bad, label %inv_fb, label %inv_done
+  call void @pbrt_mat4_transpose(ptr %a, ptr %mp)
+  call void @pbrt_mat4_transpose(ptr %inverse, ptr %mip)
+  br label %inv_done
 inv_fb:
   call void @pbrt_xform_identity(ptr %out_xf)
   br label %inv_done
@@ -3555,6 +3628,37 @@ entry:
   %kz = call float @cond_refl_to_k1(float %rz)
   %v = call %struct.Vec3f @pbrt_vec3_make(float %kx, float %ky, float %kz)
   ret %struct.Vec3f %v
+}
+
+; A per-axis literal overrides a shared texture too. Resolve its key before
+; looking up either the texture or its constant fallback.
+define internal i1 @parse_roughness(ptr %pl, ptr %table, i32 %count, ptr %iso, ptr %u, ptr %v, float %fallback, ptr %scalar, ptr %axes, i1 %layered) nounwind {
+entry:
+  %up = call ptr @pbrt_pl_find(ptr %pl, ptr %u)
+  %vp = call ptr @pbrt_pl_find(ptr %pl, ptr %v)
+  %du = icmp eq ptr %up, null
+  %dv = icmp eq ptr %vp, null
+  %ku = select i1 %du, ptr %iso, ptr %u
+  %kv = select i1 %dv, ptr %iso, ptr %v
+  %un = call ptr @pbrt_pl_get_tex_name(ptr %pl, ptr %ku)
+  %vn = call ptr @pbrt_pl_get_tex_name(ptr %pl, ptr %kv)
+  %tu = call i32 @name_table_find(ptr %table, i32 %count, ptr %un)
+  %tv = call i32 @name_table_find(ptr %table, i32 %count, ptr %vn)
+  %ru = call float @pbrt_pl_get_float(ptr %pl, ptr %ku, float %fallback)
+  %rv = call float @pbrt_pl_get_float(ptr %pl, ptr %kv, float %fallback)
+  store float %ru, ptr %scalar, align 4
+  %a = insertvalue { i32, i32, float } poison, i32 %tu, 0
+  %b = insertvalue { i32, i32, float } %a, i32 %tv, 1
+  %c = insertvalue { i32, i32, float } %b, float %rv, 2
+  store { i32, i32, float } %c, ptr %axes, align 4
+  %has_u = icmp sge i32 %tu, 0
+  %has_v = icmp sge i32 %tv, 0
+  %textured = or i1 %has_u, %has_v
+  %aniso = fcmp une float %ru, %rv
+  ; Bare conductors already have independent U and V scalar fields.
+  %split = and i1 %layered, %aniso
+  %use_axes = or i1 %textured, %split
+  ret i1 %use_axes
 }
 
 define internal i32 @build_material(ptr %ctx, ptr %type_str, ptr %pl) nounwind {
@@ -3634,7 +3738,9 @@ load_nm:
   %nm_f_ok = icmp ne ptr %nm_full, null
   br i1 %nm_f_ok, label %nm_lookup, label %st_f17
 nm_lookup:
-  %nm_cached = call ptr @mip_cache_find(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, i32 1)
+  ; Cache flags: linear decode (1) plus native normal-map grid (2).
+  ; The same file may also be used as a filtered linear imagemap.
+  %nm_cached = call ptr @mip_cache_find(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, i32 3)
   %nm_hit = icmp ne ptr %nm_cached, null
   br i1 %nm_hit, label %nm_use_cache, label %nm_new_mm
 nm_use_cache:
@@ -3648,7 +3754,7 @@ nm_oom:
   call void @lml_free(ptr %nm_full)
   br label %st_f17
 nm_put:
-  %nm_put_ok = call i32 @mip_cache_put(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, ptr %nm_mm_new, i32 1)
+  %nm_put_ok = call i32 @mip_cache_put(ptr %ctx, ptr %nm_full, i32 2, i32 1, float 8.0, ptr %nm_mm_new, i32 3)
   call void @lml_free(ptr %nm_full)
   %nm_put_g = icmp ne i32 %nm_put_ok, 0
   br i1 %nm_put_g, label %nm_mk_tex, label %nm_put_fail
@@ -3743,11 +3849,14 @@ m_cond_st:
   %ck = phi %struct.Vec3f [ %ck_ref, %m_cond_ref ], [ %ck_ek, %m_cond_ek ]
   store %struct.Vec3f %ce, ptr %f4, align 4
   store %struct.Vec3f %ck, ptr %f5, align 4
-  %rc0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_roughness, float 0.0)
-  %rcu = call float @pbrt_pl_get_float(ptr %pl, ptr @k_uroughness, float %rc0)
-  %rcv = call float @pbrt_pl_get_float(ptr %pl, ptr @k_vroughness, float %rc0)
-  store float %rcu, ptr %f7, align 4
-  store float %rcv, ptr %f8, align 4
+  %c_axes = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0
+  %c_flags = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 25
+  %c_diff = call i1 @parse_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr @k_roughness, ptr @k_uroughness, ptr @k_vroughness, float 0.0, ptr %f7, ptr %c_axes, i1 false)
+  %c_rv_p = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0, i32 2
+  %c_rv = load float, ptr %c_rv_p, align 4
+  store float %c_rv, ptr %f8, align 4
+  %c_axes_flag = zext i1 %c_diff to i32
+  store i32 %c_axes_flag, ptr %c_flags, align 4
   br label %finish
 
 chk_diel:
@@ -3899,18 +4008,21 @@ m_cc_st:
   store %struct.Vec3f %cck, ptr %f5, align 4
   store %struct.Vec3f %cca, ptr %f6, align 4
   %r_top0 = call float @pbrt_pl_get_float(ptr %pl, ptr @k_roughness, float 0.0)
-  %r_top = call float @pbrt_pl_get_float(ptr %pl, ptr @k_if_rough, float %r_top0)
-  %r_bot = call float @pbrt_pl_get_float(ptr %pl, ptr @k_cd_rough, float 0.0)
+  %cc_if_axes = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 0
+  %cc_cd_axes = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 24, i32 1
+  %if_axes = call i1 @parse_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr @k_if_rough, ptr @k_if_urough, ptr @k_if_vrough, float %r_top0, ptr %f7, ptr %cc_if_axes, i1 true)
+  %cd_axes = call i1 @parse_roughness(ptr %pl, ptr %nt_arr, i32 %nt_cnt, ptr @k_cd_rough, ptr @k_cd_urough, ptr @k_cd_vrough, float 0.0, ptr %f8, ptr %cc_cd_axes, i1 true)
+  %any_axes = or i1 %if_axes, %cd_axes
+  %axes_flag = zext i1 %any_axes to i32
   %ecc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_if_eta, float 1.5)
   %th_cc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_thickness, float f0x3C23D70A)
-  store float %r_top, ptr %f7, align 4
-  store float %r_bot, ptr %f8, align 4
   store float %ecc, ptr %f9, align 4
   store float %th_cc, ptr %f10, align 4
   call void @parser_pack_spectral_eta(ptr %pl, ptr @k_if_eta, ptr %mat, i32 0)
   br label %coating
 
 coating:
+  %layer_axes = phi i32 [ 0, %m_cd ], [ %axes_flag, %m_cc_st ]
   ; The layer is independent of Sampler "seed". The other options are
   ; shared by coateddiffuse and coatedconductor, including texture IDs.
   %layer_seed_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 67
@@ -3933,6 +4045,13 @@ coating:
   store i32 %layer_depth, ptr %layer_d, align 4
   store i32 %layer_t_id, ptr %layer_ti, align 4
   store i32 %layer_g_id, ptr %layer_gi, align 4
+  %has_gt = icmp sge i32 %layer_g_id, 0
+  %has_tt = icmp sge i32 %layer_t_id, 0
+  %has_layer_tex = or i1 %has_gt, %has_tt
+  %layer_bit = select i1 %has_layer_tex, i32 2, i32 0
+  %layer_flags = or i32 %layer_axes, %layer_bit
+  %layer_fp = getelementptr %struct.PbrtMaterial, ptr %mat, i64 0, i32 25
+  store i32 %layer_flags, ptr %layer_fp, align 4
   br label %finish
 
 chk_if:
@@ -4224,7 +4343,7 @@ entry:
   %rfw_i = getelementptr %struct.Transform, ptr %rfw, i64 0, i32 1
   call void @llvm.memcpy.p0.p0.i64(ptr %rfw_m, ptr %wfr_i, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
   call void @llvm.memcpy.p0.p0.i64(ptr %rfw_i, ptr %wfr_m, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
-  call void @pbrt_xform_mul(ptr %rfw, ptr %world_from_local, ptr %out)
+  call void @scene_compose(ptr %rfw, ptr %world_from_local, ptr %out)
   ret void
 }
 
@@ -4254,7 +4373,7 @@ entry:
   %base = alloca %struct.Transform, align 16
   call void @render_object_transform(ptr %ctx, ptr %world_from_instance, ptr %base)
   %wfr_p = getelementptr %struct.PbrtParseCtx, ptr %ctx, i64 0, i32 71
-  call void @pbrt_xform_mul(ptr %base, ptr %wfr_p, ptr %out)
+  call void @scene_compose(ptr %base, ptr %wfr_p, ptr %out)
   ret void
 }
 
@@ -7763,6 +7882,49 @@ entry:
   ret void
 }
 
+; Each image declaration owns its mapping. Only the decoded MIPMap is shared.
+; UV mappings use the scale and offset in the texture itself, with no allocation.
+define internal ptr @parse_image_mapping(ptr %ctx, ptr %pl, ptr %state, ptr %render_from_texture) nounwind {
+entry:
+  %name = call ptr @pbrt_pl_get_str(ptr %pl, ptr @k_mapping, ptr null)
+  %specified = icmp ne ptr %name, null
+  br i1 %specified, label %identify, label %uv
+identify:
+  %sph = call i32 @lml_str_eq(ptr %name, ptr @k_spherical)
+  %cyl = call i32 @lml_str_eq(ptr %name, ptr @k_cylindrical)
+  %pln = call i32 @lml_str_eq(ptr %name, ptr @k_planar)
+  %c = icmp ne i32 %cyl, 0
+  %p = icmp ne i32 %pln, 0
+  %type = select i1 %c, i32 2, i32 %sph
+  %kind = select i1 %p, i32 3, i32 %type
+  %mapped = icmp ne i32 %kind, 0
+  br i1 %mapped, label %allocate, label %uv
+allocate:
+  %m = call ptr @lml_alloc_zero(i64 ptrtoint (ptr getelementptr (%struct.ImageMapping, ptr null, i32 1) to i64))
+  %oom = icmp eq ptr %m, null
+  br i1 %oom, label %uv, label %init
+init:
+  %world_from_texture = getelementptr %struct.PbrtGfxState, ptr %state, i64 0, i32 0
+  call void @render_object_transform(ptr %ctx, ptr %world_from_texture, ptr %render_from_texture)
+  %inverse = getelementptr %struct.Transform, ptr %render_from_texture, i64 0, i32 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %m, ptr %inverse, i64 ptrtoint (ptr getelementptr (%struct.SquareMatrix4, ptr null, i32 1) to i64), i1 false)
+  %tag = getelementptr %struct.ImageMapping, ptr %m, i64 0, i32 3
+  store i32 %kind, ptr %tag, align 4
+  br i1 %p, label %planar, label %done
+planar:
+  %vs = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_v1, %struct.Vec3f { float 1.0, float 0.0, float 0.0 })
+  %vt = call %struct.Vec3f @pbrt_pl_get_vec3(ptr %pl, ptr @k_v2, %struct.Vec3f { float 0.0, float 1.0, float 0.0 })
+  %sp = getelementptr %struct.ImageMapping, ptr %m, i64 0, i32 1
+  %tp = getelementptr %struct.ImageMapping, ptr %m, i64 0, i32 2
+  store %struct.Vec3f %vs, ptr %sp, align 4
+  store %struct.Vec3f %vt, ptr %tp, align 4
+  br label %done
+done:
+  ret ptr %m
+uv:
+  ret ptr null
+}
+
 define internal void @handle_texture(ptr %ctx, ptr %tname, ptr %ttype, ptr %tclass, ptr %pl) nounwind {
 entry:
   %render_from_texture = alloca %struct.Transform, align 16
@@ -8101,6 +8263,8 @@ mm_store:
   br label %im_chk_scale
 
 im_chk_scale:
+  %image_map = call ptr @parse_image_mapping(ptr %ctx, ptr %pl, ptr %rgb_state, ptr %render_from_texture)
+  store ptr %image_map, ptr %f8, align 8
   ; Support pbrt-v4 ImageTexture "float scale" (including negative scales like -3.5)
   ; by wrapping in a kind=4 (Scale) procedural texture referencing the inner ImageMap
   %im_sc = call float @pbrt_pl_get_float(ptr %pl, ptr @k_scale, float 1.0)

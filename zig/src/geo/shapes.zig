@@ -888,7 +888,7 @@ fn xfInvVecIv(t: *const Transform, v: Vec3) Vec3Interval {
 }
 
 /// Outward-rounded Point3fi bounds matching v4's midpoint and half-width readback.
-inline fn roundHitBounds(p: *Vec3, err: *Vec3) void {
+pub inline fn roundHitBounds(p: *Vec3, err: *Vec3) void {
     const x = Interval.fromErr(p.x, err.x);
     const y = Interval.fromErr(p.y, err.y);
     const z = Interval.fromErr(p.z, err.z);
@@ -1258,7 +1258,8 @@ pub fn triangleInteractionFromVertices(
             if (degen_uv) {
                 const dn = Vec3.cross(normals[v2].sub(normals[v0]), normals[v1].sub(normals[v0]));
                 if (dn.lenSq() > 0.0) {
-                    const cs = vm.coordinateSystem(dn.norm());
+                    // Preserve the magnitude of the normal differences as in v4.
+                    const cs = vm.coordinateSystem(dn);
                     dndu = cs.v2;
                     dndv = cs.v3;
                 }
@@ -3312,7 +3313,8 @@ pub const HotCurve = struct {
             const dy = p[3].y - p[0].y;
             const denom = dx * dx + dy * dy;
             if (denom == 0) continue;
-            const w = (-p[0].x * dx - p[0].y * dy) / denom;
+            // v4 Dot(Vector2f, Vector2f) compensates the two products.
+            const w = vm.sumOfProducts(-p[0].x, dx, -p[0].y, dy) / denom;
             const u = types.fclamp(types.flerp(w, s.u0, s.u1), s.u0, s.u1);
             var hit_w = types.flerp(u, self.width[0], self.width[1]);
             var normal = Vec3.zero();
@@ -3357,8 +3359,15 @@ pub const HotCurve = struct {
         }
         const flip = (self.group_flags & hc_flag_flip_normal) != 0;
         var si: SurfaceInteraction = undefined;
-        siInitGeom(&si, ray.at(hit.t), Vec3.splat(hit.hit_width), Vec2.init(hit.u, hit.v), ray.d.neg(), dpdu, dpdv, Vec3.zero(), Vec3.zero(), ray.time, flip, 0);
-        return xf.applySurfaceInteraction(&si);
+        // Read back Point3fi in object space and again in rendering space
+        // before offsetting any secondary rays.
+        var p = ray.at(hit.t);
+        var err = Vec3.splat(hit.hit_width);
+        roundHitBounds(&p, &err);
+        siInitGeom(&si, p, err, Vec2.init(hit.u, hit.v), ray.d.neg(), dpdu, dpdv, Vec3.zero(), Vec3.zero(), ray.time, flip, 0);
+        var result = xf.applySurfaceInteraction(&si);
+        roundHitBounds(&result.p, &result.p_err);
+        return result;
     }
 };
 
@@ -4393,6 +4402,18 @@ test "CPU spherical triangle sample at a fog vertex" {
     }
 }
 
+test "Collapsed UVs preserve the v4 normal derivatives" {
+    var pts = [_]Vec3{ Vec3.zero(), Vec3.init(1, 0, 0), Vec3.init(0, 1, 0) };
+    var normals = [_]Vec3{ Vec3.init(0, 0, 1), Vec3.init(0, 1, 0), Vec3.init(1, 0, 0) };
+    var uvs: [3]Vec2 = @splat(Vec2.init(0, 0));
+    var indices = [_]i32{ 0, 1, 2 };
+    const mesh = TriangleMesh{ .p = &pts, .n = &normals, .uv = &uvs, .indices = &indices, .n_verts = 3, .n_tris = 1 };
+    const hit = TriHit{ .b0 = 0.5, .b1 = 0.25, .b2 = 0.25, .t = 1 };
+    const si = triangleInteractionFromHit(&mesh, 0, hit, 0, Vec3.init(0, 0, 1));
+    try std.testing.expectEqual(Vec3.init(0.5, -0.5, -1), si.shading.dndu);
+    try std.testing.expectEqual(Vec3.init(-0.5, 0.5, -1), si.shading.dndv);
+}
+
 test "Triangle watertight intersection, shading normals, dropPositions & spherical sampling" {
     const t = std.testing;
     const alloc = t.allocator;
@@ -4622,6 +4643,8 @@ test "split curve: v4 non-unit ray, parent derivative and shadow thresholds" {
                 if (i == 0) {
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.56c1ap+0 else 0x1.56c1a2881f44ap+0), h.t_hit);
                     try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.0c1ea4p+1 else 0x1.0c1ea3ed7dbcap+1), h.intr.dpdu.x);
+                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.69174p-3 else 0x1.691731e97d4dcp-3), h.intr.p_err.x);
+                    try std.testing.expectEqual(@as(Float, if (Float == f32) 0x1.69173ap-3 else 0x1.691731e97d4d8p-3), h.intr.p_err.y);
                 }
             }
         }

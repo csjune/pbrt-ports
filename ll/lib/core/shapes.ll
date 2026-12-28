@@ -298,7 +298,7 @@ bounds:
   %weight = fsub float %one_b0, %b1
   %s2 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %v2, float %weight)
   %rad = call %struct.Vec3f @triangle_point_error(%struct.Vec3f %s0, %struct.Vec3f %s1, %struct.Vec3f %s2, i32 6)
-  %interval = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %pt, %struct.Vec3f %rad)
+  %interval = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %pt, %struct.Vec3f %rad)
   %mid = extractvalue { %struct.Vec3f, %struct.Vec3f } %interval, 0
   %err = extractvalue { %struct.Vec3f, %struct.Vec3f } %interval, 1
   store %struct.Vec3f %err, ptr %out_err, align 4
@@ -750,7 +750,7 @@ interpolate:
 
   %radius = call %struct.Vec3f @triangle_point_error(%struct.Vec3f %s0, %struct.Vec3f %s1, %struct.Vec3f %s2, i32 7)
   ; SurfaceInteraction stores the midpoint and half-width of Point3fi.
-  %bounds = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %rawPoint, %struct.Vec3f %radius)
+  %bounds = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %rawPoint, %struct.Vec3f %radius)
   %pHit = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 0
   %pErr = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 1
 
@@ -1132,75 +1132,6 @@ entry:
   ret %struct.Vec3f %r
 }
 
-; Transform object-space error bound through SquareMatrix4 (factored SIMD pbrt-v4 gamma(3) bound)
-define dso_local %struct.Vec3f @pbrt_xform_point_error(ptr noalias readonly captures(none) %m, %struct.Vec3f %pObj, %struct.Vec3f %pErrObj) nounwind memory(argmem: read) alwaysinline {
-entry:
-  %r0p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 0
-  %r1p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 1
-  %r2p = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 2
-  %r0 = load <4 x float>, ptr %r0p, align 16
-  %r1 = load <4 x float>, ptr %r1p, align 16
-  %r2 = load <4 x float>, ptr %r2p, align 16
-  %px = extractvalue %struct.Vec3f %pObj, 0
-  %py = extractvalue %struct.Vec3f %pObj, 1
-  %pz = extractvalue %struct.Vec3f %pObj, 2
-  %ex = extractvalue %struct.Vec3f %pErrObj, 0
-  %ey = extractvalue %struct.Vec3f %pErrObj, 1
-  %ez = extractvalue %struct.Vec3f %pErrObj, 2
-  %vp0 = insertelement <4 x float> poison, float %px, i32 0
-  %vp1 = insertelement <4 x float> %vp0, float %py, i32 1
-  %vp2 = insertelement <4 x float> %vp1, float %pz, i32 2
-  %vp3 = insertelement <4 x float> %vp2, float 1.0, i32 3
-  %vap = call <4 x float> @llvm.fabs.v4f32(<4 x float> %vp3)
-  %ve0 = insertelement <4 x float> poison, float %ex, i32 0
-  %ve1 = insertelement <4 x float> %ve0, float %ey, i32 1
-  %ve2 = insertelement <4 x float> %ve1, float %ez, i32 2
-  %ve3 = insertelement <4 x float> %ve2, float 0.0, i32 3
-  %g3 = call float @pbrt_gamma(i32 3)
-  %gp3 = fadd float 1.0, %g3
-  %vg3_0 = insertelement <4 x float> poison, float %g3, i32 0
-  %vg3 = shufflevector <4 x float> %vg3_0, <4 x float> poison, <4 x i32> zeroinitializer
-  %vgp3_0 = insertelement <4 x float> poison, float %gp3, i32 0
-  %vgp3 = shufflevector <4 x float> %vgp3_0, <4 x float> poison, <4 x i32> zeroinitializer
-  %t_pe = fmul <4 x float> %vgp3, %ve3
-  %vc.mul = fmul <4 x float> %vg3, %vap
-  %vc = fadd <4 x float> %t_pe, %vc.mul
-
-  %ar0 = call <4 x float> @llvm.fabs.v4f32(<4 x float> %r0)
-  %ar1 = call <4 x float> @llvm.fabs.v4f32(<4 x float> %r1)
-  %ar2 = call <4 x float> @llvm.fabs.v4f32(<4 x float> %r2)
-  %m0 = fmul <4 x float> %ar0, %vc
-  %m1 = fmul <4 x float> %ar1, %vc
-  %m2 = fmul <4 x float> %ar2, %vc
-
-  %m0_0 = extractelement <4 x float> %m0, i32 0
-  %m0_1 = extractelement <4 x float> %m0, i32 1
-  %m0_2 = extractelement <4 x float> %m0, i32 2
-  %m0_3 = extractelement <4 x float> %m0, i32 3
-  %s0a = fadd float %m0_0, %m0_1
-  %s0b = fadd float %m0_2, %m0_3
-  %ox = fadd float %s0a, %s0b
-
-  %m1_0 = extractelement <4 x float> %m1, i32 0
-  %m1_1 = extractelement <4 x float> %m1, i32 1
-  %m1_2 = extractelement <4 x float> %m1, i32 2
-  %m1_3 = extractelement <4 x float> %m1, i32 3
-  %s1a = fadd float %m1_0, %m1_1
-  %s1b = fadd float %m1_2, %m1_3
-  %oy = fadd float %s1a, %s1b
-
-  %m2_0 = extractelement <4 x float> %m2, i32 0
-  %m2_1 = extractelement <4 x float> %m2, i32 1
-  %m2_2 = extractelement <4 x float> %m2, i32 2
-  %m2_3 = extractelement <4 x float> %m2, i32 3
-  %s2a = fadd float %m2_0, %m2_1
-  %s2b = fadd float %m2_2, %m2_3
-  %oz = fadd float %s2a, %s2b
-
-  %res = call %struct.Vec3f @pbrt_vec3_make(float %ox, float %oy, float %oz)
-  ret %struct.Vec3f %res
-}
-
 define dso_local %struct.Bounds3f @pbrt_shape_bounds(ptr readonly captures(none) %shape) nounwind memory(read) {
 entry:
   %kp = getelementptr %struct.PbrtShape, ptr %shape, i64 0, i32 0
@@ -1290,27 +1221,33 @@ entry:
 
 ; A Point3fi is reconstructed from outward-rounded bounds at each space
 ; change. Its Error() is half their width, not the input radius.
-define internal { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %p, %struct.Vec3f %e) nounwind memory(none) alwaysinline {
+define dso_local { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %p, %struct.Vec3f %e) nounwind memory(none) alwaysinline {
 entry:
   %p0 = extractvalue %struct.Vec3f %p, 0
   %e0 = extractvalue %struct.Vec3f %e, 0
   %i0 = call %struct.Interval @pbrt_interval_from_err(float %p0, float %e0)
+  %p1 = extractvalue %struct.Vec3f %p, 1
+  %e1 = extractvalue %struct.Vec3f %e, 1
+  %i1 = call %struct.Interval @pbrt_interval_from_err(float %p1, float %e1)
+  %p2 = extractvalue %struct.Vec3f %p, 2
+  %e2 = extractvalue %struct.Vec3f %e, 2
+  %i2 = call %struct.Interval @pbrt_interval_from_err(float %p2, float %e2)
+  %r = call { %struct.Vec3f, %struct.Vec3f } @point_intervals(%struct.Interval %i0, %struct.Interval %i1, %struct.Interval %i2)
+  ret { %struct.Vec3f, %struct.Vec3f } %r
+}
+
+define internal { %struct.Vec3f, %struct.Vec3f } @point_intervals(%struct.Interval %i0, %struct.Interval %i1, %struct.Interval %i2) nounwind memory(none) alwaysinline {
+entry:
   %m0 = call float @qi_mid(%struct.Interval %i0)
   %lo0 = extractvalue %struct.Interval %i0, 0
   %hi0 = extractvalue %struct.Interval %i0, 1
   %w0 = fsub float %hi0, %lo0
   %err0 = fmul float %w0, 0.5
-  %p1 = extractvalue %struct.Vec3f %p, 1
-  %e1 = extractvalue %struct.Vec3f %e, 1
-  %i1 = call %struct.Interval @pbrt_interval_from_err(float %p1, float %e1)
   %m1 = call float @qi_mid(%struct.Interval %i1)
   %lo1 = extractvalue %struct.Interval %i1, 0
   %hi1 = extractvalue %struct.Interval %i1, 1
   %w1 = fsub float %hi1, %lo1
   %err1 = fmul float %w1, 0.5
-  %p2 = extractvalue %struct.Vec3f %p, 2
-  %e2 = extractvalue %struct.Vec3f %e, 2
-  %i2 = call %struct.Interval @pbrt_interval_from_err(float %p2, float %e2)
   %m2 = call float @qi_mid(%struct.Interval %i2)
   %lo2 = extractvalue %struct.Interval %i2, 0
   %hi2 = extractvalue %struct.Interval %i2, 1
@@ -1320,6 +1257,95 @@ entry:
   %err = call %struct.Vec3f @pbrt_vec3_make(float %err0, float %err1, float %err2)
   %r0 = insertvalue { %struct.Vec3f, %struct.Vec3f } poison, %struct.Vec3f %mid, 0
   %r = insertvalue { %struct.Vec3f, %struct.Vec3f } %r0, %struct.Vec3f %err, 1
+  ret { %struct.Vec3f, %struct.Vec3f } %r
+}
+
+; Point3fi groups the translation with z. Its error bound sums the magnitudes
+; in row order and propagates the incoming error separately.
+define internal { float, float } @point_interval_row(<4 x float> %row, %struct.Vec3f %p, %struct.Vec3f %e) nounwind memory(none) alwaysinline {
+entry:
+  %a = extractelement <4 x float> %row, i32 0
+  %b = extractelement <4 x float> %row, i32 1
+  %c = extractelement <4 x float> %row, i32 2
+  %d = extractelement <4 x float> %row, i32 3
+  %x = extractvalue %struct.Vec3f %p, 0
+  %y = extractvalue %struct.Vec3f %p, 1
+  %z = extractvalue %struct.Vec3f %p, 2
+  %ax = fmul float %a, %x
+  %by = fmul float %b, %y
+  %cz = fmul float %c, %z
+  %xy = fadd float %ax, %by
+  %zw = fadd float %cz, %d
+  %pos = fadd float %xy, %zw
+  %mx = call float @llvm.fabs.f32(float %ax)
+  %my = call float @llvm.fabs.f32(float %by)
+  %mz = call float @llvm.fabs.f32(float %cz)
+  %mw = call float @llvm.fabs.f32(float %d)
+  %mxy = fadd float %mx, %my
+  %mxyz = fadd float %mxy, %mz
+  %mag = fadd float %mxyz, %mw
+  %ex = extractvalue %struct.Vec3f %e, 0
+  %ey = extractvalue %struct.Vec3f %e, 1
+  %ez = extractvalue %struct.Vec3f %e, 2
+  %ma = call float @llvm.fabs.f32(float %a)
+  %mb = call float @llvm.fabs.f32(float %b)
+  %mc = call float @llvm.fabs.f32(float %c)
+  %ea = fmul float %ma, %ex
+  %eb = fmul float %mb, %ey
+  %ec = fmul float %mc, %ez
+  %eab = fadd float %ea, %eb
+  %err = fadd float %eab, %ec
+  %g = call float @pbrt_gamma(i32 3)
+  %gp = fadd float 1.0, %g
+  %prop = fmul float %gp, %err
+  %round = fmul float %g, %mag
+  %radius = fadd float %prop, %round
+  %r0 = insertvalue { float, float } poison, float %pos, 0
+  %r = insertvalue { float, float } %r0, float %radius, 1
+  ret { float, float } %r
+}
+
+define dso_local { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr captures(none) %m, %struct.Vec3f %p, %struct.Vec3f %e) nounwind memory(argmem: read) {
+entry:
+  %xp = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 0
+  %xrow = load <4 x float>, ptr %xp, align 16
+  %xpair = call { float, float } @point_interval_row(<4 x float> %xrow, %struct.Vec3f %p, %struct.Vec3f %e)
+  %x = extractvalue { float, float } %xpair, 0
+  %yp = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 1
+  %yrow = load <4 x float>, ptr %yp, align 16
+  %ypair = call { float, float } @point_interval_row(<4 x float> %yrow, %struct.Vec3f %p, %struct.Vec3f %e)
+  %y = extractvalue { float, float } %ypair, 0
+  %zp = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 2
+  %zrow = load <4 x float>, ptr %zp, align 16
+  %zpair = call { float, float } @point_interval_row(<4 x float> %zrow, %struct.Vec3f %p, %struct.Vec3f %e)
+  %z = extractvalue { float, float } %zpair, 0
+  %wp = getelementptr inbounds %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 3
+  %wrow = load <4 x float>, ptr %wp, align 16
+  %wpair = call { float, float } @point_interval_row(<4 x float> %wrow, %struct.Vec3f %p, %struct.Vec3f %e)
+  %w = extractvalue { float, float } %wpair, 0
+  %ex = extractvalue { float, float } %xpair, 1
+  %ey = extractvalue { float, float } %ypair, 1
+  %ez = extractvalue { float, float } %zpair, 1
+
+  ; Transform::operator()(Point3fi) rounds the endpoints before any
+  ; homogeneous divide. Projective division rounds them outward again.
+  %ix = call %struct.Interval @pbrt_interval_from_err(float %x, float %ex)
+  %iy = call %struct.Interval @pbrt_interval_from_err(float %y, float %ey)
+  %iz = call %struct.Interval @pbrt_interval_from_err(float %z, float %ez)
+  %affine = fcmp oeq float %w, 1.0
+  br i1 %affine, label %bounds, label %project
+project:
+  %wi0 = insertvalue %struct.Interval poison, float %w, 0
+  %wi = insertvalue %struct.Interval %wi0, float %w, 1
+  %px = call %struct.Interval @qi_div(%struct.Interval %ix, %struct.Interval %wi)
+  %py = call %struct.Interval @qi_div(%struct.Interval %iy, %struct.Interval %wi)
+  %pz = call %struct.Interval @qi_div(%struct.Interval %iz, %struct.Interval %wi)
+  br label %bounds
+bounds:
+  %ox = phi %struct.Interval [ %ix, %entry ], [ %px, %project ]
+  %oy = phi %struct.Interval [ %iy, %entry ], [ %py, %project ]
+  %oz = phi %struct.Interval [ %iz, %entry ], [ %pz, %project ]
+  %r = call { %struct.Vec3f, %struct.Vec3f } @point_intervals(%struct.Interval %ox, %struct.Interval %oy, %struct.Interval %oz)
   ret { %struct.Vec3f, %struct.Vec3f } %r
 }
 
@@ -2095,12 +2121,10 @@ fill_sph_iface:
   %nn_si = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %p_si)
   %n_obj_i = select i1 %do_flip_i, %struct.Vec3f %nn_si, %struct.Vec3f %p_si
   %mi_i = getelementptr %struct.Transform, ptr %xfp, i64 0, i32 1
-  %obj_i = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %p_si, %struct.Vec3f %pe_si)
+  %obj_i = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %p_si, %struct.Vec3f %pe_si)
   %p_obj_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj_i, 0
   %pe_obj_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %obj_i, 1
-  %rp_i = call %struct.Vec3f @mat4_apply_point_affine(ptr %m, %struct.Vec3f %p_obj_i)
-  %re_i = call %struct.Vec3f @pbrt_xform_point_error(ptr %m, %struct.Vec3f %p_obj_i, %struct.Vec3f %pe_obj_i)
-  %render_i = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %rp_i, %struct.Vec3f %re_i)
+  %render_i = call { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr %m, %struct.Vec3f %p_obj_i, %struct.Vec3f %pe_obj_i)
   %p_w_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %render_i, 0
   %pe_w_i = extractvalue { %struct.Vec3f, %struct.Vec3f } %render_i, 1
   %n_w0_i = call %struct.Vec3f @mat4_apply_normal_inline(ptr %mi_i, %struct.Vec3f %n_obj_i)
@@ -2329,12 +2353,10 @@ finish:
   %n_obj = select i1 %do_flip, %struct.Vec3f %nn_obj, %struct.Vec3f %n_obj0
 
   %mi_fin = getelementptr %struct.Transform, ptr %xfp, i64 0, i32 1
-  %object = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %raw_p, %struct.Vec3f %raw_e)
+  %object = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %raw_p, %struct.Vec3f %raw_e)
   %p_obj = extractvalue { %struct.Vec3f, %struct.Vec3f } %object, 0
   %pe_obj = extractvalue { %struct.Vec3f, %struct.Vec3f } %object, 1
-  %rp = call %struct.Vec3f @mat4_apply_point_affine(ptr %m, %struct.Vec3f %p_obj)
-  %re = call %struct.Vec3f @pbrt_xform_point_error(ptr %m, %struct.Vec3f %p_obj, %struct.Vec3f %pe_obj)
-  %render = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %rp, %struct.Vec3f %re)
+  %render = call { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr %m, %struct.Vec3f %p_obj, %struct.Vec3f %pe_obj)
   %p_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 0
   %pe_w = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1
   %n_w0 = call %struct.Vec3f @mat4_apply_normal_inline(ptr %mi_fin, %struct.Vec3f %n_obj)
@@ -2530,7 +2552,7 @@ sample:
   %offset = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %n, float %r)
   %p = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %center, %struct.Vec3f %offset)
   %rp_err = call %struct.Vec3f @emitter_error(%struct.Vec3f %p, i32 5)
-  %pi = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %p, %struct.Vec3f %rp_err)
+  %pi = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %p, %struct.Vec3f %rp_err)
   %world = extractvalue { %struct.Vec3f, %struct.Vec3f } %pi, 0
   %pe = extractvalue { %struct.Vec3f, %struct.Vec3f } %pi, 1
   %mi = getelementptr %struct.Transform, ptr %xf, i64 0, i32 1
@@ -2653,12 +2675,10 @@ emit:
   %error = phi %struct.Vec3f [ %se, %sphere ], [ zeroinitializer, %disk ], [ %ce, %cylinder ]
   %no = phi %struct.Vec3f [ %sp, %sphere ], [ { float 0.0, float 0.0, float 1.0 }, %disk ], [ %cn, %cylinder ]
   %uv = phi %struct.Vec2f [ %suv, %sphere ], [ %duv, %disk ], [ %cuv, %cylinder ]
-  %bounds = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %obj, %struct.Vec3f %error)
+  %bounds = call { %struct.Vec3f, %struct.Vec3f } @pbrt_point_bounds(%struct.Vec3f %obj, %struct.Vec3f %error)
   %po = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 0
   %eo = extractvalue { %struct.Vec3f, %struct.Vec3f } %bounds, 1
-  %pw = call %struct.Vec3f @mat4_apply_point_affine(ptr %xf, %struct.Vec3f %po)
-  %ew = call %struct.Vec3f @pbrt_xform_point_error(ptr %xf, %struct.Vec3f %po, %struct.Vec3f %eo)
-  %render = call { %struct.Vec3f, %struct.Vec3f } @point_bounds(%struct.Vec3f %pw, %struct.Vec3f %ew)
+  %render = call { %struct.Vec3f, %struct.Vec3f } @pbrt_transform_hit_bounds(ptr %xf, %struct.Vec3f %po, %struct.Vec3f %eo)
   %world = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 0
   %pe = extractvalue { %struct.Vec3f, %struct.Vec3f } %render, 1
   %nw = call %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf, %struct.Vec3f %no)

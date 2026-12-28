@@ -3532,13 +3532,13 @@ pub const Camera = struct {
 
         const x_o = self.min_pos_diff_x;
         const x_d = Vec3.init(0.0, 0.0, 1.0).add(self.min_dir_diff_x);
-        const denom_x = Vec3.dot(n_dz, x_d);
-        const tx: Float = if (denom_x != 0.0) (-(Vec3.dot(n_dz, x_o) - d) / denom_x) else 0.0;
+        const denom_x = Vec3.dotNormal(x_d, n_dz);
+        const tx: Float = if (denom_x != 0.0) (-(Vec3.dotNormal(x_o, n_dz) - d) / denom_x) else 0.0;
 
         const y_o = self.min_pos_diff_y;
         const y_d = Vec3.init(0.0, 0.0, 1.0).add(self.min_dir_diff_y);
-        const denom_y = Vec3.dot(n_dz, y_d);
-        const ty: Float = if (denom_y != 0.0) (-(Vec3.dot(n_dz, y_o) - d) / denom_y) else 0.0;
+        const denom_y = Vec3.dotNormal(y_d, n_dz);
+        const ty: Float = if (denom_y != 0.0) (-(Vec3.dotNormal(y_o, n_dz) - d) / denom_y) else 0.0;
 
         const px = x_o.add(x_d.scale(tx));
         const py = y_o.add(y_d.scale(ty));
@@ -3562,11 +3562,11 @@ pub fn computeDifferentials(
     spp: i32,
 ) void {
     if (rd_opt) |rd| {
-        if (rd.has_diffs and Vec3.dot(si.n, rd.rx_d) != 0.0 and Vec3.dot(si.n, rd.ry_d) != 0.0) {
-            const d = -Vec3.dot(si.n, si.p);
-            const tx = (-Vec3.dot(si.n, rd.rx_o) - d) / Vec3.dot(si.n, rd.rx_d);
+        if (rd.has_diffs and Vec3.dotNormal(rd.rx_d, si.n) != 0.0 and Vec3.dotNormal(rd.ry_d, si.n) != 0.0) {
+            const d = -Vec3.dotNormal(si.p, si.n);
+            const tx = (-Vec3.dotNormal(rd.rx_o, si.n) - d) / Vec3.dotNormal(rd.rx_d, si.n);
             const px = rd.rx_o.add(rd.rx_d.scale(tx));
-            const ty = (-Vec3.dot(si.n, rd.ry_o) - d) / Vec3.dot(si.n, rd.ry_d);
+            const ty = (-Vec3.dotNormal(rd.ry_o, si.n) - d) / Vec3.dotNormal(rd.ry_d, si.n);
             const py = rd.ry_o.add(rd.ry_d.scale(ty));
             si.dpdx = px.sub(si.p);
             si.dpdy = py.sub(si.p);
@@ -4210,6 +4210,18 @@ test "Perspective, Orthographic, and Spherical cameras: rays, differentials, We/
         try t.expect(si.dpdx.len() > 0.0 and si.dpdy.len() > 0.0);
         try t.expect(m.cfFabs(si.dudx) > 0.0 and m.cfFabs(si.dvdy) > 0.0);
     }
+}
+
+test "Differential plane uses the normal-vector dot" {
+    var si = SurfaceInteraction{};
+    si.p = Vec3.init(1.75, 0.25, 0);
+    si.n = Vec3.init(@as(f32, 0.6), @as(f32, 0.8), 0);
+    si.dpdu = Vec3.init(-0.8, 0.6, 0);
+    si.dpdv = Vec3.init(0, 0, 1);
+    const rd = RayDiff{ .has_diffs = true, .rx_d = Vec3.init(0, 1, 0), .ry_d = Vec3.init(0, 1, 0) };
+    computeDifferentials(&si, &rd, null, 1);
+    try std.testing.expectApproxEqAbs(@as(Float, 1.3125), si.dpdx.y, 5e-8);
+    try std.testing.expectEqual(si.dpdx.y, si.dpdy.y);
 }
 
 test "RealisticCamera: .dat parser, synthetic biconvex lens, and Double-Gauss 50mm" {

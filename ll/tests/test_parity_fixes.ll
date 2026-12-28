@@ -65,7 +65,8 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.SurfaceInteraction = type {
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
@@ -2482,6 +2483,50 @@ entry:
 
 ; The last invalid index takes us across the parallel threshold without
 ; changing any contribution. Vertex zero is shared by every valid face.
+@displaced_xform = private unnamed_addr constant [28 x i8] c"parity/displaced_mesh_xform\00"
+declare void @pbrt_displace_mesh_norm_xform(ptr, ptr)
+declare void @pbrt_displace_mesh_apply_ctm(ptr, ptr)
+
+; Normalize accumulated faces in object space before the inverse transpose.
+; A mesh that skips displacement already has authored vertex normals.
+define internal void @test_displaced_xform() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 8
+  %xf = alloca %struct.Transform, align 32
+  %p = alloca %struct.Vec3f, align 16
+  %n = alloca %struct.Vec3f, align 16
+  %pp = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 2
+  %np = getelementptr %struct.PbrtTriMesh, ptr %mesh, i64 0, i32 3
+  store i32 1, ptr %mesh, align 4
+  store ptr %p, ptr %pp, align 8
+  store ptr %n, ptr %np, align 8
+  store %struct.Vec3f zeroinitializer, ptr %p, align 4
+  store %struct.Vec3f { float 0.0, float -1.0, float 7.0 }, ptr %n, align 4
+  call void @pbrt_xform_scale(float 1.0, float 2.0, float 0.5, ptr %xf)
+  call void @pbrt_displace_mesh_norm_xform(ptr %mesh, ptr %xf)
+  %after = load %struct.Vec3f, ptr %n, align 4
+  %y = extractvalue %struct.Vec3f %after, 1
+  %z = extractvalue %struct.Vec3f %after, 2
+  %len = call float @llvm.sqrt.f32(float 50.0)
+  %ey = fdiv float -0.5, %len
+  %ez = fdiv float 14.0, %len
+  %yok = fcmp oeq float %y, %ey
+  %zok = fcmp oeq float %z, %ez
+  %ok = and i1 %yok, %zok
+  store %struct.Vec3f { float 0.0, float -1.0, float 7.0 }, ptr %n, align 4
+  call void @pbrt_displace_mesh_apply_ctm(ptr %mesh, ptr %xf)
+  %raw = load %struct.Vec3f, ptr %n, align 4
+  %ry = extractvalue %struct.Vec3f %raw, 1
+  %rz = extractvalue %struct.Vec3f %raw, 2
+  %ryok = fcmp oeq float %ry, -0.5
+  %rzok = fcmp oeq float %rz, 14.0
+  %rawok = and i1 %ryok, %rzok
+  %both = and i1 %ok, %rawok
+  %pass = zext i1 %both to i32
+  call void @lml_test_record(ptr @displaced_xform, i32 %pass)
+  ret void
+}
+
 @normal_reduction = private unnamed_addr constant [24 x i8] c"parity/normal_reduction\00"
 @normal_vertices = private constant [4 x %struct.Vec3f] [
   %struct.Vec3f zeroinitializer,
@@ -2918,6 +2963,67 @@ declare i32 @pbrt_displace_mesh_refine(ptr, ptr, ptr, i32, i32, float)
 declare ptr @lml_alloc(i64)
 declare void @lml_free(ptr)
 
+@t_disp_offset = private unnamed_addr constant [24 x i8] c"parity/disp_offset_edge\00"
+declare float @lml_next_float_down(float) nounwind memory(none)
+
+; The edge is shorter than the limit in object space, but adding the
+; translation rounds the render-space endpoint up past that limit.
+define internal void @test_disp_offset_edge() nounwind {
+entry:
+  %m = alloca %struct.PbrtTriMesh, align 8
+  %xf = alloca %struct.Transform, align 32
+  %tex = alloca [16 x i8], align 8
+  %idx = call ptr @lml_alloc(i64 12)
+  %p = call ptr @lml_alloc(i64 72)
+  %uv = call ptr @lml_alloc(i64 48)
+  store %struct.PbrtTriMesh zeroinitializer, ptr %m, align 8
+  store [16 x i8] zeroinitializer, ptr %tex, align 8
+  store [3 x i32] [i32 0, i32 1, i32 2], ptr %idx, align 4
+  store [3 x %struct.Vec2f] zeroinitializer, ptr %uv, align 4
+  %edge = fdiv float 1.0, 10.0
+  %short = call float @lml_next_float_down(float %edge)
+  %hx = fmul float %edge, 0.5
+  %hy = fmul float %edge, 0.25
+  %p1 = getelementptr %struct.Vec3f, ptr %p, i64 1
+  %p2 = getelementptr %struct.Vec3f, ptr %p, i64 2
+  %v1 = insertvalue %struct.Vec3f zeroinitializer, float %short, 0
+  %v2x = insertvalue %struct.Vec3f zeroinitializer, float %hx, 0
+  %v2 = insertvalue %struct.Vec3f %v2x, float %hy, 1
+  store %struct.Vec3f zeroinitializer, ptr %p, align 4
+  store %struct.Vec3f %v1, ptr %p1, align 4
+  store %struct.Vec3f %v2, ptr %p2, align 4
+  %ntp = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 1
+  %pp = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 2
+  %np = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 3
+  %up = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 4
+  %ip = getelementptr %struct.PbrtTriMesh, ptr %m, i64 0, i32 5
+  store i32 3, ptr %m, align 4
+  store i32 1, ptr %ntp, align 4
+  store ptr %p, ptr %pp, align 8
+  store ptr %uv, ptr %up, align 8
+  store ptr %idx, ptr %ip, align 8
+  call void @pbrt_xform_translate(%struct.Vec3f { float 256.0, float 0.0, float 0.0 }, ptr %xf)
+  %rc = call i32 @pbrt_displace_mesh_refine(ptr %m, ptr %xf, ptr %tex, i32 1, i32 0, float %edge)
+  %nt = load i32, ptr %ntp, align 4
+  %nv = load i32, ptr %m, align 4
+  %po = load ptr, ptr %pp, align 8
+  %no = load ptr, ptr %np, align 8
+  %uo = load ptr, ptr %up, align 8
+  %io = load ptr, ptr %ip, align 8
+  call void @lml_free(ptr %po)
+  call void @lml_free(ptr %no)
+  call void @lml_free(ptr %uo)
+  call void @lml_free(ptr %io)
+  %ok = icmp eq i32 %rc, 1
+  %faces = icmp eq i32 %nt, 2
+  %verts = icmp eq i32 %nv, 4
+  %counts = and i1 %faces, %verts
+  %valid = and i1 %counts, %ok
+  %pass = zext i1 %valid to i32
+  call void @lml_test_record(ptr @t_disp_offset, i32 %pass)
+  ret void
+}
+
 @t_disp_ext = private unnamed_addr constant [25 x i8] c"parity/disp_extreme_edge\00", align 1
 
 define internal void @test_disp_extreme_edges() nounwind {
@@ -3082,6 +3188,7 @@ entry:
   call void @test_sphere_refine()
   call void @test_quadric_curvature()
   call void @test_normal_weights()
+  call void @test_displaced_xform()
   call void @test_normal_reduction()
   call void @test_quadric_emission()
   call void @test_quadric_intervals()
@@ -3089,6 +3196,7 @@ entry:
   call void @test_fp_geometry()
   call void @test_film_double()
   call void @test_film_storage()
+  call void @test_disp_offset_edge()
   call void @test_disp_extreme_edges()
   call void @test_iss51_iss52_parity()
   call void @test_nanovdb_majorant_8corner_iss36()
@@ -3103,6 +3211,8 @@ entry:
   call void @test_iss49_parity()
   call void @test_iss64_sphere_iface_and_atan2()
   call void @test_iss70_bssrdf_and_meas_unbounded()
+  call void @test_camera_matrix_order()
+  call void @test_concat_transform_rounding()
   call void @test_parser_lexer_iss47()
   ret void
 }
@@ -5718,7 +5828,7 @@ entry:
 declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float) nounwind
 declare void @pbrt_mipmap_free(ptr) nounwind
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr, float, float, float, float, float, float) nounwind memory(read)
-declare float @pbrt_mipmap_lookup_scalar(ptr, float, float, float, float, float, float) nounwind memory(read)
+declare float @pbrt_mipmap_lookup_scalar(ptr, float, float, float, float, float, float) nounwind
 declare void @pbrt_medium_iter_init(ptr, %struct.Vec3f, %struct.Vec3f, float, <4 x float>, ptr) nounwind
 declare %struct.MajorantSeg49 @pbrt_medium_iter_next(ptr) nounwind
 
@@ -6183,4 +6293,46 @@ meas_dedup:
   ret void
 }
 
+@matrix_data = private unnamed_addr constant [234 x i8] c"Transform [ -0.999887 0.00390257 0.0145262 0 0 0.965755 -0.259457 0 0.0150413 0.259428 0.965645 0 0.146624 -9.36998 28.765 1 ]\0ACamera \22perspective\22\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22sphere\22\0A\00"
+@matrix_test = private unnamed_addr constant [27 x i8] c"parity/camera_matrix_order\00"
 
+define internal void @test_camera_matrix_order() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @pbrt_scene_init(ptr %sc)
+  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_sc, ptr @matrix_data, i64 233)
+  %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_sc, ptr %sc)
+  %rm = call i32 @lml_fs_remove(ptr @p_tmp_sc)
+  %origin = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0, i32 15
+  %camera.x = load float, ptr %origin, align 4
+  %diff = fsub float %camera.x, f0xBE704DDA
+  %abs = call float @llvm.fabs.f32(float %diff)
+  %same = fcmp olt float %abs, f0x283424DC
+  %match = zext i1 %same to i32
+  %parsed = and i32 %wr, %pr
+  %ok = and i32 %match, %parsed
+  call void @lml_test_record(ptr @matrix_test, i32 %ok)
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}
+
+@concat_data = private unnamed_addr constant [185 x i8] c"Translate -0.2 -0.5 0.6\0AConcatTransform [ 1 0 0 0 -1 1 0 0 -1 0 1 0 0 0 0 1 ]\0ACamera \22perspective\22\0AFilm \22rgb\22 \22integer xresolution\22 4 \22integer yresolution\22 4\0AWorldBegin\0AShape \22sphere\22\0A\00"
+@concat_test = private unnamed_addr constant [33 x i8] c"parity/concat_transform_rounding\00"
+
+define internal void @test_concat_transform_rounding() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @pbrt_scene_init(ptr %sc)
+  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_sc, ptr @concat_data, i64 184)
+  %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_sc, ptr %sc)
+  %rm = call i32 @lml_fs_remove(ptr @p_tmp_sc)
+  %origin = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0, i32 15
+  %concat.x = load float, ptr %origin, align 4
+  %same = fcmp oeq float %concat.x, f0x3DCCCCC8
+  %match = zext i1 %same to i32
+  %parsed = and i32 %wr, %pr
+  %ok = and i32 %match, %parsed
+  call void @lml_test_record(ptr @concat_test, i32 %ok)
+  call void @pbrt_scene_free(ptr %sc)
+  ret void
+}

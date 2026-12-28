@@ -2,7 +2,10 @@
 ;   CRC32 / Adler32 / zlib roundtrip, PNG (real tex8.png + encode/decode),
 ;   EXR (real tex32.exr & env.exr + ZIP encode/decode), PFM/QOI/HDR, MIPMap, PLY.
 
+%struct.Vec2f = type { float, float }
 %struct.Vec3f = type { float, float, float }
+%struct.TextureDiffs = type { <4 x float>, %struct.Vec3f, %struct.Vec3f }
+%struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtImage = type { i32, i32, i32, i32, i32, i32, ptr, i64 }
 %struct.PbrtMIPMap = type { i32, i32, i32, float, ptr }
 %struct.PbrtTriMeshData = type { i32, i32, ptr, ptr, ptr, ptr }
@@ -26,6 +29,8 @@ declare i32 @pbrt_image_read(ptr, ptr)
 declare i32 @pbrt_image_write(ptr, ptr)
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
 
+declare i32 @pbrt_normalmap_take(ptr, ptr)
+declare %struct.Vec3f @pbrt_normalmap_rgb(ptr, float, float)
 declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float)
 declare void @pbrt_mipmap_free(ptr)
 declare float @pbrt_mipmap_lookup_scalar(ptr, float, float, float, float, float, float)
@@ -500,6 +505,46 @@ done:
   ret void
 }
 
+@n_normal_grid = private unnamed_addr constant [22 x i8] c"io/normal_native_grid\00"
+
+define internal void @t_normal_grid() nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 8
+  %img = alloca %struct.PbrtImage, align 8
+  call void @io_begin(ptr @n_normal_grid)
+  %init = call i32 @lml_img_init(ptr %img, i32 3, i32 1, i32 3, i32 1, i32 0)
+  %ok = icmp ne i32 %init, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %fill, label %done
+fill:
+  ; A non-power-of-two image with a red, green and blue texel.
+  call void @lml_img_set_channel(ptr %img, i32 0, i32 0, i32 0, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 1, i32 0, i32 1, float 1.0)
+  call void @lml_img_set_channel(ptr %img, i32 2, i32 0, i32 2, float 1.0)
+  %own = call i32 @pbrt_normalmap_take(ptr %mm, ptr %img)
+  %taken = icmp ne i32 %own, 0
+  call void @io_check(i1 %taken)
+  call void @lml_img_free(ptr %img)
+  br i1 %taken, label %sample, label %done
+sample:
+  %center = call %struct.Vec3f @pbrt_normalmap_rgb(ptr %mm, float 0.5, float 0.5)
+  %g = extractvalue %struct.Vec3f %center, 1
+  %green = fcmp oeq float %g, 1.0
+  call void @io_check(i1 %green)
+  %edge = call %struct.Vec3f @pbrt_normalmap_rgb(ptr %mm, float -1.0, float 0.5)
+  %r = extractvalue %struct.Vec3f %edge, 0
+  %b = extractvalue %struct.Vec3f %edge, 2
+  %red = fcmp oeq float %r, 0.5
+  %blue = fcmp oeq float %b, 0.5
+  call void @io_check(i1 %red)
+  call void @io_check(i1 %blue)
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
 @n_npot = private unnamed_addr constant [18 x i8] c"io/mipmap_lanczos\00"
 @impulse = private constant [9 x float] [float 1.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0, float 0.0]
 @impulse_image = private constant %struct.PbrtImage { i32 3, i32 3, i32 1, i32 2, i32 0, i32 1, ptr @impulse, i64 36 }
@@ -567,6 +612,79 @@ sample:
   call void @pbrt_mipmap_free(ptr %mm)
   br label %done
 done:
+  ret void
+}
+
+declare float @pbrt_proc_tex_eval_float_diff(ptr, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32) nounwind
+@n_height = private unnamed_addr constant [24 x i8] c"io/height_interpolation\00"
+@height_bytes = private constant [4 x i8] [i8 21, i8 141, i8 202, i8 106]
+@height_image = private constant %struct.PbrtImage { i32 2, i32 2, i32 1, i32 0, i32 1, i32 0, ptr @height_bytes, i64 4 }
+
+@n_bump_rgb = private unnamed_addr constant [16 x i8] c"io/bump_rgb_lod\00"
+@bump_bytes = private constant [48 x i8] [
+  i8 -1, i8 0, i8 0, i8 -1, i8 0, i8 0, i8 0, i8 -1, i8 -1, i8 0, i8 -1, i8 -1,
+  i8 -1, i8 0, i8 0, i8 -1, i8 0, i8 0, i8 0, i8 -1, i8 -1, i8 0, i8 -1, i8 -1,
+  i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1,
+  i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1
+]
+@bump_image = private constant %struct.PbrtImage { i32 4, i32 4, i32 3, i32 0, i32 1, i32 0, ptr @bump_bytes, i64 48 }
+
+define internal void @t_bump_rgb_lod() nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 16
+  %tex = alloca %struct.PbrtTexture, align 16
+  call void @io_begin(ptr @n_bump_rgb)
+  %built = call i32 @pbrt_mipmap_init(ptr %mm, ptr @bump_image, i32 2, i32 1, float 8.0)
+  %ok = icmp ne i32 %built, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %sample, label %done
+sample:
+  store %struct.PbrtTexture { i32 1, i32 0, %struct.Vec3f zeroinitializer, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null }, ptr %tex, align 16
+  %mp = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 7
+  store ptr %mm, ptr %mp, align 8
+  ; The differential selects level one. The four RGB sums 1, 2, 0, 3
+  ; have bilinear weights (9, 3, 3, 1)/16. Divide their sum by three.
+  %diff = insertvalue %struct.TextureDiffs zeroinitializer, <4 x float> <float 0.3125, float 0.0, float 0.0, float 0.125>, 0
+  %height = call float @pbrt_proc_tex_eval_float_diff(ptr %tex, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.375, float 0.625}, %struct.TextureDiffs %diff, i32 -1)
+  %matches = fcmp oeq float %height, 0.375
+  call void @io_check(i1 %matches)
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  call void @io_end()
+  ret void
+}
+
+define internal void @t_height_interpolation() nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 16
+  %tex = alloca %struct.PbrtTexture, align 16
+  call void @io_begin(ptr @n_height)
+  %built = call i32 @pbrt_mipmap_init(ptr %mm, ptr @height_image, i32 2, i32 3, float 8.0)
+  %ok = icmp ne i32 %built, 0
+  call void @io_check(i1 %ok)
+  br i1 %ok, label %sample, label %done
+sample:
+  store %struct.PbrtTexture { i32 1, i32 0, %struct.Vec3f zeroinitializer, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null }, ptr %tex, align 16
+  %mp = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 7
+  store ptr %mm, ptr %mp, align 8
+  ; v4 BilerpChannel at (1/2, 29/64) after the lower-left UV flip.
+  %height = call float @pbrt_proc_tex_eval_float_diff(ptr %tex, i32 0, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f { float 0.5, float 0.546875 }, %struct.TextureDiffs zeroinitializer, i32 -1)
+  %delta = fsub float %height, f0x3E6C144C
+  %error = call float @llvm.fabs.f32(float %delta)
+  %correct = fcmp ole float %error, 0.0
+  call void @io_check(i1 %correct)
+  ; A roughness texture and a displaced vertex use the same scalar
+  ; image. With a subpixel footprint both sample the same four texels.
+  %filter = getelementptr %struct.PbrtMIPMap, ptr %mm, i64 0, i32 2
+  store i32 1, ptr %filter, align 4
+  %rough = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.453125, float 0.03125, float 0.0, float 0.0, float 0.03125)
+  %same = fcmp oeq float %rough, %height
+  call void @io_check(i1 %same)
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  call void @io_end()
   ret void
 }
 
@@ -1306,6 +1424,9 @@ entry:
   call void @t_pfm_qoi_hdr()
   call void @t_mipmap()
   call void @t_u8_base()
+  call void @t_normal_grid()
+  call void @t_height_interpolation()
+  call void @t_bump_rgb_lod()
   call void @t_mip_lanczos()
   call void @io_begin(ptr @n_resize_lanes)
   call void @check_resize_lanes(i32 3)

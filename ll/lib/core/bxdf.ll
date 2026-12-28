@@ -17,13 +17,15 @@
 %struct.SampledWavelengths = type { <4 x float>, <4 x float> }
 %struct.TrowbridgeReitz = type { float, float }
 %struct.PbrtRNG = type { i64, i64 }
+%struct.ImageCoordinates = type { float, float, float, float, float, float }
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.BSDFSample = type { <4 x float>, %struct.Vec3f, float, i32, float }
 %struct.SurfaceInteraction = type {
@@ -65,12 +67,9 @@ declare float @lml_expf(float)
 declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
 declare float @lml_logf(float)
 declare float @lml_sinf(float)
-declare float @lml_cosf(float)
-declare { float, float } @pbrt_fast_sincosf(float) nounwind memory(none)
 declare float @lml_atan2f(float, float)
 declare float @lml_powf(float, float)
-declare float @pbrt_lerp(float, float, float)
-declare float @pbrt_safe_asinf(float)
+declare float @lml_next_float_down(float) nounwind memory(none)
 declare float @pbrt_clampf(float, float, float)
 declare float @lml_safe_sqrtf(float)
 declare float @pbrt_spec_avg(<4 x float>)
@@ -136,6 +135,8 @@ declare float @pbrt_tr_g(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f)
 declare float @pbrt_tr_d_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec3f)
 declare %struct.Vec3f @pbrt_tr_sample_wm(%struct.TrowbridgeReitz, %struct.Vec3f, %struct.Vec2f)
 
+declare %struct.Vec3f @pbrt_normalmap_rgb(ptr, float, float) nounwind memory(read)
+declare %struct.ImageCoordinates @pbrt_image_coordinates(ptr captures(none), %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs) nounwind memory(read)
 declare %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr, float, float, float, float, float, float)
 declare float @pbrt_mipmap_lookup_scalar(ptr, float, float, float, float, float, float)
 declare <4 x float> @pbrt_texture_albedo(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32, <4 x float>)
@@ -441,21 +442,25 @@ bk_cond:
   %ce0 = insertelement <4 x float> zeroinitializer, float %cax, i32 0
   %ce1 = insertelement <4 x float> %ce0, float %cay, i32 1
   store <4 x float> %ce1, ptr %bep, align 4
+  %c_flags_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %c_flags = load i32, ptr %c_flags_p, align 4
+  %c_static = icmp eq i32 %c_flags, 0
+  %c_tr_bit = select i1 %c_static, i32 8, i32 0
+  %c_baked = or i32 %disp_bits, %c_tr_bit
   %c_has_tr = icmp sge i32 %tex_r, 0
   %c_curves = call i1 @conductor_has_curve(ptr %mp)
   %c_dynamic = or i1 %c_curves, %c_has_tr
   br i1 %c_dynamic, label %bk_cond_tex, label %bk_cond_const
 bk_cond_tex:
-  %bf_ct = or i32 %disp_bits, 8 ; leave b0/b1 unbaked for named curves or textured reflectance
-  store i32 %bf_ct, ptr %bfp, align 4
+  store i32 %c_baked, ptr %bfp, align 4
   ret void
 bk_cond_const:
   %p_ce = call <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr %mat_space0, %struct.Vec3f %rgb_r0)
   %p_ck = call <4 x float> @pbrt_rgb_unbounded_bake_in_space(ptr %mat_space1, %struct.Vec3f %rgb_t0)
   store <4 x float> %p_ce, ptr %b0p, align 4
   store <4 x float> %p_ck, ptr %b1p, align 4
-  %bf_c = or i32 %disp_bits, 11
-  store i32 %bf_c, ptr %bfp, align 4 ; 1 | 2 | 8
+  %bf_c = or i32 %c_baked, 3
+  store i32 %bf_c, ptr %bfp, align 4
   ret void
 
 bk_diel:
@@ -596,16 +601,23 @@ bk_ccond:
   %tay = extractvalue %struct.TrowbridgeReitz %tr_cct, 1
   %bax = extractvalue %struct.TrowbridgeReitz %tr_ccb, 0
   %bay = extractvalue %struct.TrowbridgeReitz %tr_ccb, 1
-  %cce0 = insertelement <4 x float> undef, float %tax, i32 0
+  %cce0 = insertelement <4 x float> poison, float %tax, i32 0
   %cce1 = insertelement <4 x float> %cce0, float %tay, i32 1
   %cce2 = insertelement <4 x float> %cce1, float %bax, i32 2
   %cce3 = insertelement <4 x float> %cce2, float %bay, i32 3
   store <4 x float> %p_cca, ptr %b2p, align 4
   store <4 x float> %cce3, ptr %bep, align 4
+  ; The cached slopes describe scalar roughness only. Keep spectral
+  ; baking independent of whether a layer needs per-hit evaluation.
+  %cc_axes_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %cc_axes = load i32, ptr %cc_axes_p, align 4
+  %cc_use_axes = and i32 %cc_axes, 1
+  %cc_scalar = icmp eq i32 %cc_use_axes, 0
+  %cc_baked = select i1 %cc_scalar, i32 12, i32 4
+  %cc_flags = or i32 %disp_bits, %cc_baked
   br i1 %cc_need_dyn, label %bk_ccond_sp, label %bk_ccond_const
 bk_ccond_sp:
-  %bf_cc_sp = or i32 %disp_bits, 12 ; 4 | 8 (leave b0/b1 unbaked for wavelength-dependent eta)
-  store i32 %bf_cc_sp, ptr %bfp, align 4
+  store i32 %cc_flags, ptr %bfp, align 4
   ret void
 bk_ccond_const:
   %inv_eta = fdiv float 1.0, %eta
@@ -619,12 +631,12 @@ bk_ccond_const:
   %p_cck = insertelement <4 x float> %p_cck0, float %sck1, i32 3
   store <4 x float> %p_cce, ptr %b0p, align 4
   store <4 x float> %p_cck, ptr %b1p, align 4
-  %bf_cc = or i32 %disp_bits, 15
-  store i32 %bf_cc, ptr %bfp, align 4 ; 1 | 2 | 4 | 8
+  %bf_cc = or i32 %cc_flags, 3
+  store i32 %bf_cc, ptr %bfp, align 4
   ret void
 
 bk_hair:
-  ; Precompute Hair mp constants (v[0..2], mp_c[0..2], small_mask), sv, inv_norm, e_pi, s0, c0, denom(bn), and sigma_a poly4!
+  ; Precompute Hair mp constants (v[0..2], mp_c[0..2], small_mask), sv, CDF limits, s0, c0, denom(bn), and sigma_a poly4!
   %eum = extractvalue %struct.Vec3f %rgb_r0, 0
   %phe = extractvalue %struct.Vec3f %rgb_r0, 1
   %alp = extractvalue %struct.Vec3f %rgb_r0, 2
@@ -673,16 +685,9 @@ bk_hair:
   %hs2.mul = fmul float f0x40ABE76D, %bn22
   %hs2 = fadd float %hs1, %hs2.mul
   %sv_h = fmul float f0x3F206C99, %hs2
-  %sv_h_pos = fcmp ogt float %sv_h, 0.0
-  %scl_h = select i1 %sv_h_pos, float %sv_h, float 0.0
-  %arg_eh = fdiv float f0xC0490FDB, %scl_h
-  %e_pi_h_raw = call float @lml_expf(float %arg_eh)
-  %e_pi_h = select i1 %sv_h_pos, float %e_pi_h_raw, float 0.0
-  %in_num = fadd float 1.0, %e_pi_h
-  %in_den = fsub float 1.0, %e_pi_h
-  %in_ok = fcmp ogt float %in_den, f0x358637BD
-  %in_r0 = fdiv float %in_num, %in_den
-  %inv_nh = select i1 %in_ok, float %in_r0, float 1.0
+  %extents = call { float, float } @hair_cdf_limits(float %sv_h)
+  %cdf_min = extractvalue { float, float } %extents, 0
+  %cdf_max = extractvalue { float, float } %extents, 1
   %arad = fmul float %alp, f0x3C8EFA35
   %sa0_h = call float @lml_sinf(float %arad)
   %sa02_h = fmul float %sa0_h, %sa0_h
@@ -748,18 +753,18 @@ bk_hair_store:
   store i32 %h_is_refl_f3, ptr %h_f3p, align 4
   %h_flags = or i32 1, %sm_mask
   ; baked_r0 = sa_poly (or albedo poly when f3 != 0)
-  ; baked_r1 = [v0, v1, v2, sv_clamped]
-  ; baked_r2 = [mp_c0, mp_c1, mp_c2, inv_norm]
-  ; baked_extra = [e_pi, s0, c0, denom_bn]
+  ; baked_r1 = [v0, v1, v2, s]
+  ; baked_r2 = [mp_c0, mp_c1, mp_c2, cdf_min]
+  ; baked_extra = [cdf_max, s0, c0, denom_bn]
   %hv0 = insertelement <4 x float> poison, float %v0_h, i32 0
   %hv1 = insertelement <4 x float> %hv0, float %v1_h, i32 1
   %hv2 = insertelement <4 x float> %hv1, float %v2_h, i32 2
-  %hv3 = insertelement <4 x float> %hv2, float %scl_h, i32 3
-  %hr0 = insertelement <4 x float> undef, float %mpc0_h, i32 0
+  %hv3 = insertelement <4 x float> %hv2, float %sv_h, i32 3
+  %hr0 = insertelement <4 x float> poison, float %mpc0_h, i32 0
   %hr1 = insertelement <4 x float> %hr0, float %mpc1_h, i32 1
   %hr2 = insertelement <4 x float> %hr1, float %mpc2_h, i32 2
-  %hr3 = insertelement <4 x float> %hr2, float %inv_nh, i32 3
-  %he0 = insertelement <4 x float> undef, float %e_pi_h, i32 0
+  %hr3 = insertelement <4 x float> %hr2, float %cdf_min, i32 3
+  %he0 = insertelement <4 x float> poison, float %cdf_max, i32 0
   %he1 = insertelement <4 x float> %he0, float %sa0_h, i32 1
   %he2 = insertelement <4 x float> %he1, float %ca0_h, i32 2
   %he3 = insertelement <4 x float> %he2, float %hd_den, i32 3
@@ -829,7 +834,6 @@ done:
 
 define internal %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %tex_id, %struct.Vec3f %fallback, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind {
 entry:
-  %uv_diffs = extractvalue %struct.TextureDiffs %footprint, 0
   %no_tex0 = icmp slt i32 %tex_id, 0
   %no_tex1 = icmp eq ptr %textures, null
   %no_tex = or i1 %no_tex0, %no_tex1
@@ -854,37 +858,18 @@ do_const:
   %cv = load %struct.Vec3f, ptr %cp, align 4
   ret %struct.Vec3f %cv
 do_img:
-  %usp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 3
-  %vsp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 4
-  %udp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 5
-  %vdp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 6
   %mmp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 7
   %mm = load ptr, ptr %mmp, align 8
   %no_mm = icmp eq ptr %mm, null
   br i1 %no_mm, label %ret_fb, label %do_img_lu
 do_img_lu:
-  %us = load float, ptr %usp, align 4
-  %vs = load float, ptr %vsp, align 4
-  %ud = load float, ptr %udp, align 4
-  %vd = load float, ptr %vdp, align 4
-  %u0 = extractvalue %struct.Vec2f %uv, 0
-  %v0 = extractvalue %struct.Vec2f %uv, 1
-  %s.mul = fmul float %us, %u0
-  %s = fadd float %ud, %s.mul
-  %t_raw.mul = fmul float %vs, %v0
-  %t_raw = fadd float %vd, %t_raw.mul
-  ; Flip V for pbrt-v4 ImageTexture (t = 1 - t_raw)
-  %t = fsub float 1.0, %t_raw
-  %dudx = extractelement <4 x float> %uv_diffs, i32 0
-  %dvdx = extractelement <4 x float> %uv_diffs, i32 1
-  %dudy = extractelement <4 x float> %uv_diffs, i32 2
-  %dvdy = extractelement <4 x float> %uv_diffs, i32 3
-  %dsdx = fmul float %us, %dudx
-  %dtdx0 = fmul float %vs, %dvdx
-  %dtdx = fneg float %dtdx0
-  %dsdy = fmul float %us, %dudy
-  %dtdy0 = fmul float %vs, %dvdy
-  %dtdy = fneg float %dtdy0
+  %coords = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %tp, %struct.Vec3f %p, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
+  %s = extractvalue %struct.ImageCoordinates %coords, 0
+  %t = extractvalue %struct.ImageCoordinates %coords, 1
+  %dsdx = extractvalue %struct.ImageCoordinates %coords, 2
+  %dtdx = extractvalue %struct.ImageCoordinates %coords, 3
+  %dsdy = extractvalue %struct.ImageCoordinates %coords, 4
+  %dtdy = extractvalue %struct.ImageCoordinates %coords, 5
   %c = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
   ret %struct.Vec3f %c
 }
@@ -907,7 +892,6 @@ entry:
 
 define internal float @eval_texture_float_full(ptr %textures, i32 %tex_id, float %fallback, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind {
 entry:
-  %uv_diffs = extractvalue %struct.TextureDiffs %footprint, 0
   %no_tex0 = icmp slt i32 %tex_id, 0
   %no_tex1 = icmp eq ptr %textures, null
   %no_tex = or i1 %no_tex0, %no_tex1
@@ -942,37 +926,18 @@ do_const:
   %cavg = select i1 %ceq, float %cr, float %cavg0
   ret float %cavg
 do_img:
-  %usp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 3
-  %vsp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 4
-  %udp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 5
-  %vdp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 6
   %mmp = getelementptr %struct.PbrtTexture, ptr %tp, i64 0, i32 7
   %mm = load ptr, ptr %mmp, align 8
   %no_mm = icmp eq ptr %mm, null
   br i1 %no_mm, label %ret_fb, label %do_img_lu
 do_img_lu:
-  %us = load float, ptr %usp, align 4
-  %vs = load float, ptr %vsp, align 4
-  %ud = load float, ptr %udp, align 4
-  %vd = load float, ptr %vdp, align 4
-  %u0 = extractvalue %struct.Vec2f %uv, 0
-  %v0 = extractvalue %struct.Vec2f %uv, 1
-  %s.mul = fmul float %us, %u0
-  %s = fadd float %ud, %s.mul
-  %t_raw.mul = fmul float %vs, %v0
-  %t_raw = fadd float %vd, %t_raw.mul
-  ; Flip V for pbrt-v4 ImageTexture (t = 1 - t_raw)
-  %t = fsub float 1.0, %t_raw
-  %dudx = extractelement <4 x float> %uv_diffs, i32 0
-  %dvdx = extractelement <4 x float> %uv_diffs, i32 1
-  %dudy = extractelement <4 x float> %uv_diffs, i32 2
-  %dvdy = extractelement <4 x float> %uv_diffs, i32 3
-  %dsdx = fmul float %us, %dudx
-  %dtdx0 = fmul float %vs, %dvdx
-  %dtdx = fneg float %dtdx0
-  %dsdy = fmul float %us, %dudy
-  %dtdy0 = fmul float %vs, %dvdy
-  %dtdy = fneg float %dtdy0
+  %coords = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %tp, %struct.Vec3f %p, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
+  %s = extractvalue %struct.ImageCoordinates %coords, 0
+  %t = extractvalue %struct.ImageCoordinates %coords, 1
+  %dsdx = extractvalue %struct.ImageCoordinates %coords, 2
+  %dtdx = extractvalue %struct.ImageCoordinates %coords, 3
+  %dsdy = extractvalue %struct.ImageCoordinates %coords, 4
+  %dtdy = extractvalue %struct.ImageCoordinates %coords, 5
   %v = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
   ret float %v
 }
@@ -1051,8 +1016,25 @@ choose_map:
 
 ; --- NormalMap (v4/src/pbrt/materials.h:86-105 + SetShadingGeometry; always level-0 Bilerp) ---
 do_nmap:
+  %nm_index = zext i32 %nmap_id to i64
+  %nm_tex = getelementptr %struct.PbrtTexture, ptr %textures, i64 %nm_index
+  %nm_kind = load i32, ptr %nm_tex, align 4
+  %nm_image = icmp eq i32 %nm_kind, 1
+  br i1 %nm_image, label %nm_sample, label %nm_other
+nm_sample:
+  %nm_ptr = getelementptr %struct.PbrtTexture, ptr %nm_tex, i64 0, i32 7
+  %nm_map = load ptr, ptr %nm_ptr, align 8
+  %nm_u = extractvalue %struct.Vec2f %uv, 0
+  %nm_v = extractvalue %struct.Vec2f %uv, 1
+  %nm_t = fsub float 1.0, %nm_v
+  %nm_native = call %struct.Vec3f @pbrt_normalmap_rgb(ptr %nm_map, float %nm_u, float %nm_t)
+  br label %nm_unpack
+nm_other:
   %nm_fb = call %struct.Vec3f @pbrt_vec3_make(float 0.5, float 0.5, float 1.0)
-  %nm_rgb = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %nmap_id, %struct.Vec3f %nm_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %ns)
+  %nm_fallback = call %struct.Vec3f @eval_texture_rgb_full(ptr %textures, i32 %nmap_id, %struct.Vec3f %nm_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %ns)
+  br label %nm_unpack
+nm_unpack:
+  %nm_rgb = phi %struct.Vec3f [ %nm_native, %nm_sample ], [ %nm_fallback, %nm_other ]
   %nm_r = extractvalue %struct.Vec3f %nm_rgb, 0
   %nm_g = extractvalue %struct.Vec3f %nm_rgb, 1
   %nm_b = extractvalue %struct.Vec3f %nm_rgb, 2
@@ -1073,10 +1055,9 @@ do_nmap:
   br i1 %tl_ok, label %nmap_xform, label %done
 nmap_xform:
   %tlen = call float @llvm.sqrt.f32(float %tl2)
-  %inv_tl = fdiv float 1.0, %tlen
-  %txn = fmul float %tx, %inv_tl
-  %tyn = fmul float %ty, %inv_tl
-  %tzn = fmul float %tz, %inv_tl
+  %txn = fdiv float %tx, %tlen
+  %tyn = fdiv float %ty, %tlen
+  %tzn = fdiv float %tz, %tlen
   %ns_loc = call %struct.Vec3f @pbrt_vec3_make(float %txn, float %tyn, float %tzn)
   %nm_fr = call %struct.Frame @pbrt_shading_frame(%struct.Vec3f %dpdu, %struct.Vec3f %ns)
   %ns_w0 = call %struct.Vec3f @pbrt_frame_from_local(%struct.Frame %nm_fr, %struct.Vec3f %ns_loc)
@@ -1105,7 +1086,7 @@ nmap_store:
 chk_bump:
   br i1 %has_disp, label %eval_bump, label %done
 eval_bump:
-  %d0 = call float @eval_texture_float_full(ptr %textures, i32 %disp_id, float 0.0, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %d0 = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %p, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, i32 %face_idx)
 
   %u0 = extractvalue %struct.Vec2f %uv, 0
   %v0 = extractvalue %struct.Vec2f %uv, 1
@@ -1131,18 +1112,18 @@ eval_bump:
   %dv = select i1 %dv_ok, float %dv_raw, float f0x3A03126F ; 0.0005
 
   %u_sh = fadd float %u0, %du
-  %uvu0 = insertvalue %struct.Vec2f undef, float %u_sh, 0
+  %uvu0 = insertvalue %struct.Vec2f poison, float %u_sh, 0
   %uvu = insertvalue %struct.Vec2f %uvu0, float %v0, 1
   %du_dp = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dpdu, float %du)
   %pu = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %du_dp)
-  %du_v = call float @eval_texture_float_full(ptr %textures, i32 %disp_id, float 0.0, %struct.Vec3f %pu, i32 %face_idx, %struct.Vec2f %uvu, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %du_v = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %pu, %struct.Vec3f %ns, %struct.Vec2f %uvu, %struct.TextureDiffs %footprint, i32 %face_idx)
 
   %v_sh = fadd float %v0, %dv
-  %uvv0 = insertvalue %struct.Vec2f undef, float %u0, 0
+  %uvv0 = insertvalue %struct.Vec2f poison, float %u0, 0
   %uvv = insertvalue %struct.Vec2f %uvv0, float %v_sh, 1
   %dv_dp = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %dpdv, float %dv)
   %pv = call %struct.Vec3f @pbrt_vec3_add(%struct.Vec3f %p, %struct.Vec3f %dv_dp)
-  %dv_v = call float @eval_texture_float_full(ptr %textures, i32 %disp_id, float 0.0, %struct.Vec3f %pv, i32 %face_idx, %struct.Vec2f %uvv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %dv_v = call float @pbrt_proc_tex_eval_float_diff(ptr %textures, i32 %disp_id, %struct.Vec3f %pv, %struct.Vec3f %ns, %struct.Vec2f %uvv, %struct.TextureDiffs %footprint, i32 %face_idx)
 
   %dd_u = fsub float %du_v, %d0
   %dd_v = fsub float %dv_v, %d0
@@ -2689,6 +2670,52 @@ fail:
 declare float @lml_sinhf(float) nounwind memory(none)
 declare <4 x float> @pbrt_fast_exp4(<4 x float>) nounwind memory(none)
 
+; An angle or logarithm rounded inside the approximation can perturb
+; several later curve hits. Evaluate the sample in double and round each
+; function result once to Float, keeping the lobe arithmetic unchanged.
+declare double @lml_safe_asin_f64(double) nounwind memory(none)
+define internal float @hair_asin(float %x) nounwind memory(none) alwaysinline {
+entry:
+  %xd = fpext float %x to double
+  %yd = call double @lml_safe_asin_f64(double %xd)
+  %y = fptrunc double %yd to float
+  ret float %y
+}
+
+declare double @lml_log(double) nounwind memory(none)
+define internal float @hair_log(float %x) nounwind memory(none) alwaysinline {
+entry:
+  %xd = fpext float %x to double
+  %yd = call double @lml_log(double %xd)
+  %y = fptrunc double %yd to float
+  ret float %y
+}
+
+declare double @lml_cos(double) nounwind memory(none)
+define internal float @hair_cos(float %x) nounwind memory(none) alwaysinline {
+entry:
+  %xd = fpext float %x to double
+  %yd = call double @lml_cos(double %xd)
+  %y = fptrunc double %yd to float
+  ret float %y
+}
+
+declare void @lml_sincos(double, ptr captures(none), ptr captures(none)) nounwind memory(argmem: write)
+define dso_local { float, float } @pbrt_hair_sincos(float %x) nounwind memory(none) alwaysinline {
+entry:
+  %sd = alloca double, align 8
+  %cd = alloca double, align 8
+  %xd = fpext float %x to double
+  call void @lml_sincos(double %xd, ptr %sd, ptr %cd)
+  %s64 = load double, ptr %sd, align 8
+  %c64 = load double, ptr %cd, align 8
+  %s = fptrunc double %s64 to float
+  %c = fptrunc double %c64 to float
+  %a = insertvalue { float, float } poison, float %s, 0
+  %r = insertvalue { float, float } %a, float %c, 1
+  ret { float, float } %r
+}
+
 ; Cache only the final log term or the denominator. Folding 1/v into
 ; the log term changes the cancellation at small longitudinal widths.
 define internal void @hair_mp_prep(float %v, ptr noalias captures(none) %out_c, ptr noalias captures(none) %out_small) nounwind {
@@ -2731,47 +2758,36 @@ entry:
 }
 
 ; Precomputed 1 / (LogisticCDF(+pi, s) - LogisticCDF(-pi, s)) = (1 + e) / (1 - e), e = exp(-pi / s)
-define internal float @hair_logistic_inv_norm(float %s_in) nounwind memory(none) alwaysinline {
+; Use the same rounded CDF endpoints for sampling and for the PDF.
+define internal { float, float } @hair_cdf_limits(float %s) nounwind memory(none) alwaysinline {
 entry:
-  %s_ok = fcmp ogt float %s_in, 0.0
-  %s = select i1 %s_ok, float %s_in, float 1.0
-  %arg = fdiv float f0xC0490FDB, %s
-  %e_raw = call float @lml_expf(float %arg)
-  %e = select i1 %s_ok, float %e_raw, float 0.0
-  %num = fadd float 1.0, %e
-  %den = fsub float 1.0, %e
-  %den_ok = fcmp ogt float %den, f0x358637BD
-  %r0 = fdiv float %num, %den
-  %r = select i1 %den_ok, float %r0, float 1.0
-  ret float %r
+  %positive = fcmp ogt float %s, 0.0
+  %scale = select i1 %positive, float %s, float f0x358637BD
+  %q = fdiv float f0x40490FDB, %scale
+  %nq = fneg float %q
+  %a = call float @lml_expf(float %q)
+  %b = call float @lml_expf(float %nq)
+  %da = fadd float 1.0, %a
+  %db = fadd float 1.0, %b
+  %lo = fdiv float 1.0, %da
+  %hi = fdiv float 1.0, %db
+  %r0 = insertvalue { float, float } poison, float %lo, 0
+  %r1 = insertvalue { float, float } %r0, float %hi, 1
+  ret { float, float } %r1
 }
 
-define internal float @hair_sample_trimmed_logistic_e(float %u_in, float %s_in, float %e) nounwind memory(none) alwaysinline {
+define internal float @hair_sample_trimmed_logistic(float %u_in, float %s, float %ca, float %cb) nounwind memory(none) alwaysinline {
 entry:
-  %s_ok = fcmp ogt float %s_in, 0.0
-  %s = select i1 %s_ok, float %s_in, float 0.0
-  %ope = fadd float 1.0, %e
-  %cb = fdiv float 1.0, %ope
-  %ca = fmul float %e, %cb
-  %u0 = call float @pbrt_lerp(float %u_in, float %ca, float %cb)
-  %u = call float @clamp_nan_b(float %u0, float 0.0, float f0x3F7FFFFF)
+  %om = fsub float 1.0, %u_in
+  %a = fmul float %om, %ca
+  %b = fmul float %u_in, %cb
+  %u = fadd float %a, %b
   %inv_u = fdiv float 1.0, %u
   %arg = fsub float %inv_u, 1.0
-  %lg = call float @lml_logf(float %arg)
+  %lg = call float @hair_log(float %arg)
   %ns = fneg float %s
   %x0 = fmul float %ns, %lg
   %x = call float @clamp_nan_b(float %x0, float f0xC0490FDB, float f0x40490FDB)
-  ret float %x
-}
-
-define internal float @hair_sample_trimmed_logistic(float %u_in, float %s_in) nounwind memory(none) {
-entry:
-  %s_ok = fcmp ogt float %s_in, 0.0
-  %s = select i1 %s_ok, float %s_in, float 1.0
-  %arg_e = fdiv float f0xC0490FDB, %s
-  %e_raw = call float @lml_expf(float %arg_e)
-  %e = select i1 %s_ok, float %e_raw, float 0.0
-  %x = call float @hair_sample_trimmed_logistic_e(float %u_in, float %s, float %e)
   ret float %x
 }
 
@@ -2874,28 +2890,38 @@ entry:
   ret <4 x float> %res
 }
 
-; Vectorized 4-lobe azimuthal scattering Np[0..2] + 1/(2*pi) for lobe 3 in one <4 x float> pass
-define internal <4 x float> @hair_np4(float %phi, float %s, float %inv_norm_over_s, float %go, float %gt) nounwind memory(none) alwaysinline {
+; Bounded reduction for Np. Sampled and evaluated azimuths are at most
+; three full turns from the principal interval for p = 0, 1, 2.
+define internal <4 x float> @hair_wrap_turn(<4 x float> %v) nounwind memory(none) alwaysinline {
 entry:
-  %step = call float @llvm.fmuladd.f32(float 2.0, float %gt, float f0x40490FDB)
-  %neg2go = fmul float -2.0, %go
-  %vstep = call <4 x float> @spec_splat(float %step)
-  %vn2go = call <4 x float> @spec_splat(float %neg2go)
-  %phip4 = call <4 x float> @llvm.fmuladd.v4f32(<4 x float> <float 0.0, float 1.0, float 2.0, float 0.0>, <4 x float> %vstep, <4 x float> %vn2go)
+  %pi = call <4 x float> @spec_splat(float f0x40490FDB)
+  %neg = fneg <4 x float> %pi
+  %turn = call <4 x float> @spec_splat(float f0x40C90FDB)
+  %hi = fcmp ogt <4 x float> %v, %pi
+  %sub = fsub <4 x float> %v, %turn
+  %v1 = select <4 x i1> %hi, <4 x float> %sub, <4 x float> %v
+  %lo = fcmp olt <4 x float> %v1, %neg
+  %add = fadd <4 x float> %v1, %turn
+  %v2 = select <4 x i1> %lo, <4 x float> %add, <4 x float> %v1
+  ret <4 x float> %v2
+}
+
+define internal <4 x float> @hair_np4(float %phi, float %s, float %mass, float %go, float %gt) nounwind memory(none) alwaysinline {
+entry:
+  %vgt = call <4 x float> @spec_splat(float %gt)
+  %twogo = fmul float 2.0, %go
+  %offset = call <4 x float> @spec_splat(float %twogo)
+  %angles = fmul <4 x float> %vgt, <float 0.0, float 2.0, float 4.0, float 0.0>
+  %base = fsub <4 x float> %angles, %offset
+  %phip4 = fadd <4 x float> %base, <float 0.0, float f0x40490FDB, float f0x40C90FDB, float 0.0>
   %vphi = call <4 x float> @spec_splat(float %phi)
   %dp0 = fsub <4 x float> %vphi, %phip4
   %adp = call <4 x float> @llvm.fabs.v4f32(<4 x float> %dp0)
   %fin4 = fcmp olt <4 x float> %adp, <float f0x7F800000, float f0x7F800000, float f0x7F800000, float f0x7F800000>
   %dp_s = select <4 x i1> %fin4, <4 x float> %dp0, <4 x float> zeroinitializer
-  %shifted = fadd <4 x float> %dp_s, <float f0x40490FDB, float f0x40490FDB, float f0x40490FDB, float f0x40490FDB>
-  %turns = fmul <4 x float> %shifted, <float f0x3E22F983, float f0x3E22F983, float f0x3E22F983, float f0x3E22F983>
-  %k = call <4 x float> @llvm.floor.v4f32(<4 x float> %turns)
-  %k2pi = fmul <4 x float> %k, <float f0x40C90FDB, float f0x40C90FDB, float f0x40C90FDB, float f0x40C90FDB>
-  %d_raw = fsub <4 x float> %dp_s, %k2pi
-  %ge_lo = fcmp oge <4 x float> %d_raw, <float f0xC0490FDB, float f0xC0490FDB, float f0xC0490FDB, float f0xC0490FDB>
-  %d_c0 = select <4 x i1> %ge_lo, <4 x float> %d_raw, <4 x float> <float f0xC0490FDB, float f0xC0490FDB, float f0xC0490FDB, float f0xC0490FDB>
-  %le_hi = fcmp ole <4 x float> %d_c0, <float f0x40490FDB, float f0x40490FDB, float f0x40490FDB, float f0x40490FDB>
-  %d_cl = select <4 x i1> %le_hi, <4 x float> %d_c0, <4 x float> <float f0x40490FDB, float f0x40490FDB, float f0x40490FDB, float f0x40490FDB>
+  %d1 = call <4 x float> @hair_wrap_turn(<4 x float> %dp_s)
+  %d2 = call <4 x float> @hair_wrap_turn(<4 x float> %d1)
+  %d_cl = call <4 x float> @hair_wrap_turn(<4 x float> %d2)
   %ax = call <4 x float> @llvm.fabs.v4f32(<4 x float> %d_cl)
   %nax = fneg <4 x float> %ax
   %vs = call <4 x float> @spec_splat(float %s)
@@ -2903,9 +2929,10 @@ entry:
   %e4 = call <4 x float> @lml_exp4f(<4 x float> %arg)
   %ope = fadd <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, %e4
   %ope2 = fmul <4 x float> %ope, %ope
-  %vinos = call <4 x float> @spec_splat(float %inv_norm_over_s)
-  %num = fmul <4 x float> %e4, %vinos
-  %r_raw = fdiv <4 x float> %num, %ope2
+  %den = fmul <4 x float> %vs, %ope2
+  %logistic = fdiv <4 x float> %e4, %den
+  %vmass = call <4 x float> @spec_splat(float %mass)
+  %r_raw = fdiv <4 x float> %logistic, %vmass
   %r012 = select <4 x i1> %fin4, <4 x float> %r_raw, <4 x float> zeroinitializer
   %res = insertelement <4 x float> %r012, float f0x3E22F983, i32 3
   ret <4 x float> %res
@@ -3078,9 +3105,48 @@ sa_conc:
   ret void
 }
 
-; Compute Ap[0..3] and optionally apPDF[0..3]
-define internal void @hair_compute_ap(float %cto, float %eta, float %h, <4 x float> %T, ptr noalias captures(none) %ap4, ptr noalias captures(none) %pdf4) nounwind alwaysinline {
+; Return the cylinder path length and sin(gamma_t).
+define internal { float, float } @hair_path(float %sto, float %cto, float %eta, float %h) nounwind memory(none) alwaysinline {
 entry:
+  %sto2 = fmul float %sto, %sto
+  %stt = fdiv float %sto, %eta
+  %stt2 = fmul float %stt, %stt
+  %om_stt2 = fsub float 1.0, %stt2
+  %ctt0 = call float @lml_safe_sqrtf(float %om_stt2)
+  %ctt_pos = fcmp ogt float %ctt0, 0.0
+
+  %e2 = fmul float %eta, %eta
+  %e2ms = fsub float %e2, %sto2
+  %e2sq = call float @lml_safe_sqrtf(float %e2ms)
+  %cto_pos = fcmp ogt float %cto, 0.0
+  %etap0 = fdiv float %e2sq, %cto
+  %etap = select i1 %cto_pos, float %etap0, float f0x7F800000
+  %sgt = fdiv float %h, %etap
+  %sgt2 = fmul float %sgt, %sgt
+  %om_sgt2 = fsub float 1.0, %sgt2
+  %cgt = call float @lml_safe_sqrtf(float %om_sgt2)
+
+  %path_c0 = fmul float 2.0, %cgt
+  %path_c1 = fdiv float %path_c0, %ctt0
+  %path_c = select i1 %ctt_pos, float %path_c1, float f0x7F800000
+  %r0 = insertvalue { float, float } poison, float %path_c, 0
+  %r1 = insertvalue { float, float } %r0, float %sgt, 1
+  ret { float, float } %r1
+}
+
+define internal void @hair_compute_ap(float %cto, float %eta, float %h, <4 x float> %sa, float %path_c, ptr noalias captures(none) %ap4) nounwind alwaysinline {
+entry:
+  %npath = fneg float %path_c
+  %vnpath = call <4 x float> @spec_splat(float %npath)
+  %exp_arg0 = fmul <4 x float> %sa, %vnpath
+  %sa_is_z = fcmp oeq <4 x float> %sa, zeroinitializer
+  %pc_is_z = fcmp oeq float %path_c, 0.0
+  %vpc_is_z = insertelement <4 x i1> poison, i1 %pc_is_z, i32 0
+  %vpc_z4 = shufflevector <4 x i1> %vpc_is_z, <4 x i1> poison, <4 x i32> zeroinitializer
+  %zp_mask = or <4 x i1> %sa_is_z, %vpc_z4
+  %exp_arg = select <4 x i1> %zp_mask, <4 x float> zeroinitializer, <4 x float> %exp_arg0
+  %T = call <4 x float> @lml_exp4f(<4 x float> %exp_arg)
+
   %h2 = fmul float %h, %h
   %omh2 = fsub float 1.0, %h2
   %cgo = call float @lml_safe_sqrtf(float %omh2)
@@ -3094,9 +3160,11 @@ entry:
   %ap0 = fadd <4 x float> %vf, zeroinitializer
   %ap1 = fmul <4 x float> %vomf2, %T
   %tf = fmul <4 x float> %T, %vf
-  %ap2 = fmul <4 x float> %ap1, %tf
+  %ap2t = fmul <4 x float> %ap1, %T
+  %ap2 = fmul <4 x float> %ap2t, %vf
   %omtf = fsub <4 x float> %v1, %tf
-  %ap3n = fmul <4 x float> %ap2, %tf
+  %ap3f = fmul <4 x float> %ap2, %vf
+  %ap3n = fmul <4 x float> %ap3f, %T
   %ap3 = call <4 x float> @pbrt_spec_safe_div(<4 x float> %ap3n, <4 x float> %omtf)
   store <4 x float> %ap0, ptr %ap4, align 16
   %p1 = getelementptr <4 x float>, ptr %ap4, i64 1
@@ -3105,22 +3173,52 @@ entry:
   store <4 x float> %ap1, ptr %p1, align 16
   store <4 x float> %ap2, ptr %p2, align 16
   store <4 x float> %ap3, ptr %p3, align 16
+  ret void
+}
+
+; ApPDF recovers sin(theta_o) from its cosine. Share attenuation with
+; f only when the resulting path lengths agree after rounding.
+define internal float @hair_prepare(float %sto, float %cto, float %eta, float %h, <4 x float> %sa, ptr noalias captures(none) %ap4, ptr noalias captures(none) %pdf4) nounwind alwaysinline {
+entry:
+  %other = alloca [4 x <4 x float>], align 16
+  %pair = call { float, float } @hair_path(float %sto, float %cto, float %eta, float %h)
+  %path = extractvalue { float, float } %pair, 0
+  %sgt = extractvalue { float, float } %pair, 1
+  call void @hair_compute_ap(float %cto, float %eta, float %h, <4 x float> %sa, float %path, ptr %ap4)
   %want_pdf = icmp ne ptr %pdf4, null
-  br i1 %want_pdf, label %do_pdf, label %done
+  br i1 %want_pdf, label %check_path, label %done
+check_path:
+  %cto2 = fmul float %cto, %cto
+  %sin2 = fsub float 1.0, %cto2
+  %sin = call float @lml_safe_sqrtf(float %sin2)
+  %pdf_pair = call { float, float } @hair_path(float %sin, float %cto, float %eta, float %h)
+  %pdf_path = extractvalue { float, float } %pdf_pair, 0
+  %same = fcmp oeq float %path, %pdf_path
+  br i1 %same, label %do_pdf, label %recompute
+recompute:
+  call void @hair_compute_ap(float %cto, float %eta, float %h, <4 x float> %sa, float %pdf_path, ptr %other)
+  br label %do_pdf
 do_pdf:
+  %weights = phi ptr [ %ap4, %check_path ], [ %other, %recompute ]
+  %p1 = getelementptr <4 x float>, ptr %weights, i64 1
+  %p2 = getelementptr <4 x float>, ptr %weights, i64 2
+  %p3 = getelementptr <4 x float>, ptr %weights, i64 3
+  %ap0 = load <4 x float>, ptr %weights, align 16
+  %ap1 = load <4 x float>, ptr %p1, align 16
+  %ap2 = load <4 x float>, ptr %p2, align 16
+  %ap3 = load <4 x float>, ptr %p3, align 16
   %y0 = call float @pbrt_spec_avg(<4 x float> %ap0)
   %y1 = call float @pbrt_spec_avg(<4 x float> %ap1)
   %y2 = call float @pbrt_spec_avg(<4 x float> %ap2)
   %y3 = call float @pbrt_spec_avg(<4 x float> %ap3)
   %s01 = fadd float %y0, %y1
-  %s23 = fadd float %y2, %y3
-  %sum = fadd float %s01, %s23
+  %s012 = fadd float %s01, %y2
+  %sum = fadd float %s012, %y3
   %sz = fcmp ole float %sum, 0.0
-  %inv = fdiv float 1.0, %sum
-  %q0 = fmul float %y0, %inv
-  %q1 = fmul float %y1, %inv
-  %q2 = fmul float %y2, %inv
-  %q3 = fmul float %y3, %inv
+  %q0 = fdiv float %y0, %sum
+  %q1 = fdiv float %y1, %sum
+  %q2 = fdiv float %y2, %sum
+  %q3 = fdiv float %y3, %sum
   %r0 = select i1 %sz, float 0.25, float %q0
   %r1 = select i1 %sz, float 0.25, float %q1
   %r2 = select i1 %sz, float 0.25, float %q2
@@ -3134,10 +3232,62 @@ do_pdf:
   store float %r3, ptr %dp3, align 4
   br label %done
 done:
-  ret void
+  %gt = call float @hair_asin(float %sgt)
+  ret float %gt
 }
 
-; Unified Hair evaluator (f, pdf, or fused f+pdf) with SIMD4 4-lobe evaluation & single atan2f
+define internal float @hair_density(<4 x float> %weights, <4 x float> %mp4, <4 x float> %np4) nounwind memory(none) alwaysinline {
+entry:
+  %mpw = fmul <4 x float> %mp4, %weights
+  %p = fmul <4 x float> %mpw, %np4
+  %p0 = extractelement <4 x float> %p, i32 0
+  %p1 = extractelement <4 x float> %p, i32 1
+  %p2 = extractelement <4 x float> %p, i32 2
+  %p3 = extractelement <4 x float> %p, i32 3
+  %s01 = fadd float %p0, %p1
+  %s012 = fadd float %s01, %p2
+  %sum = fadd float %s012, %p3
+  ret float %sum
+}
+
+define internal <4 x float> @hair_value(ptr captures(none) %ap4, <4 x float> %mp4, <4 x float> %np4, float %wiz) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %ap0_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 0
+  %ap1_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 1
+  %ap2_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 2
+  %ap3_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 3
+  %ap0_v = load <4 x float>, ptr %ap0_p, align 16
+  %ap1_v = load <4 x float>, ptr %ap1_p, align 16
+  %ap2_v = load <4 x float>, ptr %ap2_p, align 16
+  %ap3_v = load <4 x float>, ptr %ap3_p, align 16
+  %m0 = shufflevector <4 x float> %mp4, <4 x float> poison, <4 x i32> zeroinitializer
+  %ma0 = fmul <4 x float> %m0, %ap0_v
+  %n0 = shufflevector <4 x float> %np4, <4 x float> poison, <4 x i32> zeroinitializer
+  %t0 = fmul <4 x float> %ma0, %n0
+  %m1 = shufflevector <4 x float> %mp4, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %ma1 = fmul <4 x float> %m1, %ap1_v
+  %n1 = shufflevector <4 x float> %np4, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
+  %t1 = fmul <4 x float> %ma1, %n1
+  %m2 = shufflevector <4 x float> %mp4, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %ma2 = fmul <4 x float> %m2, %ap2_v
+  %n2 = shufflevector <4 x float> %np4, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
+  %t2 = fmul <4 x float> %ma2, %n2
+  %m3 = shufflevector <4 x float> %mp4, <4 x float> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
+  %ma3 = fmul <4 x float> %m3, %ap3_v
+  %twopi = call <4 x float> @spec_splat(float f0x40C90FDB)
+  %t3 = fdiv <4 x float> %ma3, %twopi
+  %s01 = fadd <4 x float> %t0, %t1
+  %s012 = fadd <4 x float> %s01, %t2
+  %sum = fadd <4 x float> %s012, %t3
+  %abs = call float @llvm.fabs.f32(float %wiz)
+  %pos = fcmp ogt float %abs, 0.0
+  %den = select i1 %pos, float %abs, float 1.0
+  %vden = call <4 x float> @spec_splat(float %den)
+  %result = fdiv <4 x float> %sum, %vden
+  ret <4 x float> %result
+}
+
+; Unified Hair evaluator (f, PDF or both).
 define internal <4 x float> @hair_eval_core(ptr captures(none) %mp, i32 %bflags, %struct.Vec3f %wo, %struct.Vec3f %wi, float %h, float %eta_in, float %eum, float %phe, float %alpha_deg, float %bm, float %bn, <4 x float> %lams, i1 %has_sa, <4 x float> %pre_sa, i32 %want_f, ptr captures(none) %out_pdf) nounwind {
 entry:
   %v4 = alloca [4 x float], align 4
@@ -3180,7 +3330,8 @@ baked_rest:
   %baked_v = shufflevector <4 x float> %hv, <4 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 2>
   %bsv = extractelement <4 x float> %hv, i32 3
   %bmc_vec = shufflevector <4 x float> %hr, <4 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 2>
-  %bin = extractelement <4 x float> %hr, i32 3
+  %bmin = extractelement <4 x float> %hr, i32 3
+  %bmax = extractelement <4 x float> %he, i32 0
   %bs0 = extractelement <4 x float> %he, i32 1
   %bc0 = extractelement <4 x float> %he, i32 2
   %bs02 = fmul float %bs0, %bs0
@@ -3262,13 +3413,16 @@ do_setup:
   %dck2 = insertelement <4 x float> %dck1, float %dc2, i32 2
   %dck_v = insertelement <4 x float> %dck2, float 1.0, i32 3
   %dsv = load float, ptr %s_a, align 4
-  %din = call float @hair_logistic_inv_norm(float %dsv)
+  %limits = call { float, float } @hair_cdf_limits(float %dsv)
+  %dmin = extractvalue { float, float } %limits, 0
+  %dmax = extractvalue { float, float } %limits, 1
   %dsa = load <4 x float>, ptr %sa_a, align 16
   br label %setup_done
 
 setup_done:
   %sv = phi float [ %bsv, %baked_rest ], [ %dsv, %do_setup ]
-  %inv_norm = phi float [ %bin, %baked_rest ], [ %din, %do_setup ]
+  %cdf_min = phi float [ %bmin, %baked_rest ], [ %dmin, %do_setup ]
+  %cdf_max = phi float [ %bmax, %baked_rest ], [ %dmax, %do_setup ]
   %sa = phi <4 x float> [ %sa_bk, %baked_rest ], [ %dsa, %do_setup ]
   %variance = phi <4 x float> [ %baked_v, %baked_rest ], [ %dynamic_v, %do_setup ]
   %mpc_vec = phi <4 x float> [ %bmc_vec, %baked_rest ], [ %dmc_vec, %do_setup ]
@@ -3276,10 +3430,8 @@ setup_done:
   %sin_k4 = phi <4 x float> [ %bsk_v, %baked_rest ], [ %dsk_v, %do_setup ]
   %cos_k4 = phi <4 x float> [ %bck_v, %baked_rest ], [ %dck_v, %do_setup ]
   %sv_ok = fcmp ogt float %sv, 0.0
-  %sv_cl = select i1 %sv_ok, float %sv, float 1.0
-  %inv_sv0 = fdiv float 1.0, %sv_cl
-  %inv_sv = select i1 %sv_ok, float %inv_sv0, float 0.0
-  %inv_norm_os = fmul float %inv_norm, %inv_sv
+  %sv_cl = select i1 %sv_ok, float %sv, float f0x358637BD
+  %mass = fsub float %cdf_max, %cdf_min
 
   %wox = extractvalue %struct.Vec3f %wo, 0
   %woy = extractvalue %struct.Vec3f %wo, 1
@@ -3292,59 +3444,21 @@ setup_done:
   %sto2 = fmul float %sto, %sto
   %om_sto2 = fsub float 1.0, %sto2
   %cto = call float @lml_safe_sqrtf(float %om_sto2)
-  %go = call float @pbrt_safe_asinf(float %h)
+  %go = call float @hair_asin(float %h)
 
   %sti = fadd float %wix, 0.0
   %sti2 = fmul float %sti, %sti
   %om_sti2 = fsub float 1.0, %sti2
   %cti = call float @lml_safe_sqrtf(float %om_sti2)
-  ; Single atan2 for phi = phi_i - phi_o = atan2(wiz*woy - wiy*woz, wiy*woy + wiz*woz)
-  %dphi_y0 = fmul float %wiz, %woy
-  %nwiy = fneg float %wiy
-  %dphi_y.mul = fmul float %nwiy, %woz
-  %dphi_y = fadd float %dphi_y0, %dphi_y.mul
-  %dphi_x0 = fmul float %wiy, %woy
-  %dphi_x.mul = fmul float %wiz, %woz
-  %dphi_x = fadd float %dphi_x0, %dphi_x.mul
-  %phi = call float @lml_atan2f(float %dphi_y, float %dphi_x)
+  %phi_i = call float @lml_atan2f(float %wiz, float %wiy)
+  %phi_o = call float @lml_atan2f(float %woz, float %woy)
+  %phi = fsub float %phi_i, %phi_o
 
   %eta = call float @safe_eta_b(float %eta_in)
-  %stt = fdiv float %sto, %eta
-  %stt2 = fmul float %stt, %stt
-  %om_stt2 = fsub float 1.0, %stt2
-  %ctt0 = call float @lml_safe_sqrtf(float %om_stt2)
-  %ctt_pos = fcmp ogt float %ctt0, 0.0
-
-  %e2 = fmul float %eta, %eta
-  %e2ms = fsub float %e2, %sto2
-  %e2sq = call float @lml_safe_sqrtf(float %e2ms)
-  %cto_pos = fcmp ogt float %cto, 0.0
-  %etap0 = fdiv float %e2sq, %cto
-  %etap = select i1 %cto_pos, float %etap0, float f0x7F800000
-  %sgt = fdiv float %h, %etap
-  %sgt2 = fmul float %sgt, %sgt
-  %om_sgt2 = fsub float 1.0, %sgt2
-  %cgt = call float @lml_safe_sqrtf(float %om_sgt2)
-  %gt = call float @pbrt_safe_asinf(float %sgt)
-
-  %path_c0 = fmul float 2.0, %cgt
-  %path_c1 = fdiv float %path_c0, %ctt0
-  %path_c = select i1 %ctt_pos, float %path_c1, float f0x7F800000
-  %npath = fneg float %path_c
-  %vnpath = call <4 x float> @spec_splat(float %npath)
-  %exp_arg0 = fmul <4 x float> %sa, %vnpath
-  %sa_is_z = fcmp oeq <4 x float> %sa, zeroinitializer
-  %pc_is_z = fcmp oeq float %path_c, 0.0
-  %vpc_is_z = insertelement <4 x i1> poison, i1 %pc_is_z, i32 0
-  %vpc_z4 = shufflevector <4 x i1> %vpc_is_z, <4 x i1> poison, <4 x i32> zeroinitializer
-  %zp_mask = or <4 x i1> %sa_is_z, %vpc_z4
-  %exp_arg = select <4 x i1> %zp_mask, <4 x float> zeroinitializer, <4 x float> %exp_arg0
-  %T = call <4 x float> @lml_exp4f(<4 x float> %exp_arg)
-
   %need_p = icmp ne ptr %out_pdf, null
   %need_f = icmp ne i32 %want_f, 0
   %pdf_dst = select i1 %need_p, ptr %pdf4, ptr null
-  call void @hair_compute_ap(float %cto, float %eta, float %h, <4 x float> %T, ptr %ap4, ptr %pdf_dst)
+  %gt = call float @hair_prepare(float %sto, float %cto, float %eta, float %h, <4 x float> %sa, ptr %ap4, ptr %pdf_dst)
 
   ; Vectorized 4-lobe scale tilt + Mp4 + Np4
   %vsto = call <4 x float> @spec_splat(float %sto)
@@ -3359,20 +3473,11 @@ setup_done:
   %ctp4_raw = fadd <4 x float> %ctp4_0, %ctp4_raw.mul
   %ctp4 = call <4 x float> @llvm.fabs.v4f32(<4 x float> %ctp4_raw)
   %mp4 = call <4 x float> @hair_mp4(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %variance, <4 x float> %mpc_vec, <4 x i1> %sm_vec)
-  %np4 = call <4 x float> @hair_np4(float %phi, float %sv_cl, float %inv_norm_os, float %go, float %gt)
-  %mn4 = fmul <4 x float> %mp4, %np4
-
+  %np4 = call <4 x float> @hair_np4(float %phi, float %sv_cl, float %mass, float %go, float %gt)
   br i1 %need_p, label %do_p4, label %chk_f4
 do_p4:
   %ap_pdf_v = load <4 x float>, ptr %pdf4, align 16
-  %p_vec = fmul <4 x float> %mn4, %ap_pdf_v
-  %pv0 = extractelement <4 x float> %p_vec, i32 0
-  %pv1 = extractelement <4 x float> %p_vec, i32 1
-  %pv2 = extractelement <4 x float> %p_vec, i32 2
-  %pv3 = extractelement <4 x float> %p_vec, i32 3
-  %ps01 = fadd float %pv0, %pv1
-  %ps23 = fadd float %pv2, %pv3
-  %p_fin = fadd float %ps01, %ps23
+  %p_fin = call float @hair_density(<4 x float> %ap_pdf_v, <4 x float> %mp4, <4 x float> %np4)
   store float %p_fin, ptr %out_pdf, align 4
   br label %chk_f4
 
@@ -3381,34 +3486,8 @@ chk_f4:
 ret_zero_f:
   ret <4 x float> zeroinitializer
 do_f4:
-  %ap0_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 0
-  %ap1_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 1
-  %ap2_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 2
-  %ap3_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 3
-  %ap0_v = load <4 x float>, ptr %ap0_p, align 16
-  %ap1_v = load <4 x float>, ptr %ap1_p, align 16
-  %ap2_v = load <4 x float>, ptr %ap2_p, align 16
-  %ap3_v = load <4 x float>, ptr %ap3_p, align 16
-  %vmn0 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> zeroinitializer
-  %vmn1 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
-  %vmn2 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
-  %vmn3 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
-  %ft0 = fmul <4 x float> %vmn0, %ap0_v
-  %ft1.mul = fmul <4 x float> %vmn1, %ap1_v
-  %ft1 = fadd <4 x float> %ft0, %ft1.mul
-  %ft2.mul = fmul <4 x float> %vmn2, %ap2_v
-  %ft2 = fadd <4 x float> %ft1, %ft2.mul
-  %ftot.mul = fmul <4 x float> %vmn3, %ap3_v
-  %ftot = fadd <4 x float> %ft2, %ftot.mul
-  %acw = call float @llvm.fabs.f32(float %wiz)
-  %gt0 = fcmp ogt float %acw, 0.0
-  br i1 %gt0, label %div_cos, label %ret_raw
-div_cos:
-  %vac = call <4 x float> @spec_splat(float %acw)
-  %res = fdiv <4 x float> %ftot, %vac
-  ret <4 x float> %res
-ret_raw:
-  ret <4 x float> %ftot
+  %result = call <4 x float> @hair_value(ptr %ap4, <4 x float> %mp4, <4 x float> %np4, float %wiz)
+  ret <4 x float> %result
 }
 
 define internal %struct.BSDFSample @hair_sample(ptr captures(none) %mp, i32 %bflags, %struct.Vec3f %wo, float %uc_in, %struct.Vec2f %u, float %h, float %eta_in, float %eum, float %phe, float %alpha_deg, float %bm, float %bn, <4 x float> %lams, i1 %has_sa, <4 x float> %pre_sa) nounwind {
@@ -3453,8 +3532,8 @@ baked_rest:
   %baked_v = shufflevector <4 x float> %hv, <4 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 2>
   %bsv = extractelement <4 x float> %hv, i32 3
   %bmc_vec = shufflevector <4 x float> %hr, <4 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 2>
-  %bin = extractelement <4 x float> %hr, i32 3
-  %bepi = extractelement <4 x float> %he, i32 0
+  %bmin = extractelement <4 x float> %hr, i32 3
+  %bmax = extractelement <4 x float> %he, i32 0
   %bs0 = extractelement <4 x float> %he, i32 1
   %bc0 = extractelement <4 x float> %he, i32 2
   %bs02 = fmul float %bs0, %bs0
@@ -3536,23 +3615,16 @@ do_setup:
   %dck2 = insertelement <4 x float> %dck1, float %dc2, i32 2
   %dck_v = insertelement <4 x float> %dck2, float 1.0, i32 3
   %dsv = load float, ptr %s_a, align 4
-  %dsv_ok = fcmp ogt float %dsv, 0.0
-  %ds_cl = select i1 %dsv_ok, float %dsv, float 1.0
-  %darg = fdiv float f0xC0490FDB, %ds_cl
-  %depi_raw = call float @lml_expf(float %darg)
-  %depi = select i1 %dsv_ok, float %depi_raw, float 0.0
-  %din_num = fadd float 1.0, %depi
-  %din_den = fsub float 1.0, %depi
-  %din_ok = fcmp ogt float %din_den, f0x358637BD
-  %din_r0 = fdiv float %din_num, %din_den
-  %din = select i1 %din_ok, float %din_r0, float 1.0
+  %limits = call { float, float } @hair_cdf_limits(float %dsv)
+  %dmin = extractvalue { float, float } %limits, 0
+  %dmax = extractvalue { float, float } %limits, 1
   %dsa = load <4 x float>, ptr %sa_a, align 16
   br label %setup_done
 
 setup_done:
   %sv = phi float [ %bsv, %baked_rest ], [ %dsv, %do_setup ]
-  %inv_norm = phi float [ %bin, %baked_rest ], [ %din, %do_setup ]
-  %e_pi = phi float [ %bepi, %baked_rest ], [ %depi, %do_setup ]
+  %cdf_min = phi float [ %bmin, %baked_rest ], [ %dmin, %do_setup ]
+  %cdf_max = phi float [ %bmax, %baked_rest ], [ %dmax, %do_setup ]
   %sa = phi <4 x float> [ %sa_bk, %baked_rest ], [ %dsa, %do_setup ]
   %variance = phi <4 x float> [ %baked_v, %baked_rest ], [ %dynamic_v, %do_setup ]
   %mpc_vec = phi <4 x float> [ %bmc_vec, %baked_rest ], [ %dmc_vec, %do_setup ]
@@ -3560,10 +3632,8 @@ setup_done:
   %sin_k4 = phi <4 x float> [ %bsk_v, %baked_rest ], [ %dsk_v, %do_setup ]
   %cos_k4 = phi <4 x float> [ %bck_v, %baked_rest ], [ %dck_v, %do_setup ]
   %sv_ok = fcmp ogt float %sv, 0.0
-  %sv_cl = select i1 %sv_ok, float %sv, float 1.0
-  %inv_sv0 = fdiv float 1.0, %sv_cl
-  %inv_sv = select i1 %sv_ok, float %inv_sv0, float 0.0
-  %inv_norm_os = fmul float %inv_norm, %inv_sv
+  %sv_cl = select i1 %sv_ok, float %sv, float f0x358637BD
+  %mass = fsub float %cdf_max, %cdf_min
 
   %wox = extractvalue %struct.Vec3f %wo, 0
   %woy = extractvalue %struct.Vec3f %wo, 1
@@ -3573,41 +3643,10 @@ setup_done:
   %om_sto2 = fsub float 1.0, %sto2
   %cto = call float @lml_safe_sqrtf(float %om_sto2)
   %phi_o = call float @lml_atan2f(float %woz, float %woy)
-  %go = call float @pbrt_safe_asinf(float %h)
+  %go = call float @hair_asin(float %h)
 
   %eta = call float @safe_eta_b(float %eta_in)
-  %stt = fdiv float %sto, %eta
-  %stt2 = fmul float %stt, %stt
-  %om_stt2 = fsub float 1.0, %stt2
-  %ctt0 = call float @lml_safe_sqrtf(float %om_stt2)
-  %ctt_pos = fcmp ogt float %ctt0, 0.0
-
-  %e2 = fmul float %eta, %eta
-  %e2ms = fsub float %e2, %sto2
-  %e2sq = call float @lml_safe_sqrtf(float %e2ms)
-  %cto_pos = fcmp ogt float %cto, 0.0
-  %etap0 = fdiv float %e2sq, %cto
-  %etap = select i1 %cto_pos, float %etap0, float f0x7F800000
-  %sgt = fdiv float %h, %etap
-  %sgt2 = fmul float %sgt, %sgt
-  %om_sgt2 = fsub float 1.0, %sgt2
-  %cgt = call float @lml_safe_sqrtf(float %om_sgt2)
-  %gt = call float @pbrt_safe_asinf(float %sgt)
-
-  %path_c0 = fmul float 2.0, %cgt
-  %path_c1 = fdiv float %path_c0, %ctt0
-  %path_c = select i1 %ctt_pos, float %path_c1, float f0x7F800000
-  %npath = fneg float %path_c
-  %vnpath = call <4 x float> @spec_splat(float %npath)
-  %exp_arg0 = fmul <4 x float> %sa, %vnpath
-  %sa_is_z = fcmp oeq <4 x float> %sa, zeroinitializer
-  %pc_is_z = fcmp oeq float %path_c, 0.0
-  %vpc_is_z = insertelement <4 x i1> poison, i1 %pc_is_z, i32 0
-  %vpc_z4 = shufflevector <4 x i1> %vpc_is_z, <4 x i1> poison, <4 x i32> zeroinitializer
-  %zp_mask = or <4 x i1> %sa_is_z, %vpc_z4
-  %exp_arg = select <4 x i1> %zp_mask, <4 x float> zeroinitializer, <4 x float> %exp_arg0
-  %T = call <4 x float> @lml_exp4f(<4 x float> %exp_arg)
-  call void @hair_compute_ap(float %cto, float %eta, float %h, <4 x float> %T, ptr %ap4, ptr %pdf4)
+  %gt = call float @hair_prepare(float %sto, float %cto, float %eta, float %h, <4 x float> %sa, ptr %ap4, ptr %pdf4)
 
   ; Precompute vectorized 4-lobe tilted sin/cos theta_o (used for both selected lobe & 4-lobe eval)
   %vsto = call <4 x float> @spec_splat(float %sto)
@@ -3628,40 +3667,26 @@ setup_done:
   %p1v = extractelement <4 x float> %ap_pdf_v, i32 1
   %p2v = extractelement <4 x float> %ap_pdf_v, i32 2
   %p3v = extractelement <4 x float> %ap_pdf_v, i32 3
-  %c0 = fcmp olt float %uc_in, %p0v
-  %p0_pos = fcmp ogt float %p0v, 0.0
-  %pick0_ok = and i1 %c0, %p0_pos
-  br i1 %pick0_ok, label %pick0, label %chk1
-pick0:
-  %u_r0 = fdiv float %uc_in, %p0v
-  br label %picked
-chk1:
-  %u1a = fsub float %uc_in, %p0v
-  %c1 = fcmp olt float %u1a, %p1v
-  %p1_pos = fcmp ogt float %p1v, 0.0
-  %pick1_ok = and i1 %c1, %p1_pos
-  br i1 %pick1_ok, label %pick1, label %chk2
-pick1:
-  %u_r1 = fdiv float %u1a, %p1v
-  br label %picked
-chk2:
-  %u2a = fsub float %u1a, %p1v
-  %c2 = fcmp olt float %u2a, %p2v
-  %p2_pos = fcmp ogt float %p2v, 0.0
-  %pick2_ok = and i1 %c2, %p2_pos
-  br i1 %pick2_ok, label %pick2, label %pick3
-pick2:
-  %u_r2 = fdiv float %u2a, %p2v
-  br label %picked
-pick3:
-  %u3a = fsub float %u2a, %p2v
-  %p3s = call float @clamp_nan_b(float %p3v, float f0x358637BD, float 1.0)
-  %u_r3 = fdiv float %u3a, %p3s
-  br label %picked
-
-picked:
-  %p_sel = phi i32 [ 0, %pick0 ], [ 1, %pick1 ], [ 2, %pick2 ], [ 3, %pick3 ]
-  %uc_rem0 = phi float [ %u_r0, %pick0 ], [ %u_r1, %pick1 ], [ %u_r2, %pick2 ], [ %u_r3, %pick3 ]
+  ; Match SampleDiscrete even if the normalized weights do not sum to 1.
+  %s01 = fadd float %p0v, %p1v
+  %s012 = fadd float %s01, %p2v
+  %total = fadd float %s012, %p3v
+  %up0 = fmul float %uc_in, %total
+  %at_end = fcmp oeq float %up0, %total
+  %below = call float @lml_next_float_down(float %up0)
+  %up = select i1 %at_end, float %below, float %up0
+  %c0 = fcmp olt float %up, %p0v
+  %c1 = fcmp olt float %up, %s01
+  %c2 = fcmp olt float %up, %s012
+  %p23 = select i1 %c2, i32 2, i32 3
+  %p123 = select i1 %c1, i32 1, i32 %p23
+  %p_sel = select i1 %c0, i32 0, i32 %p123
+  %lo23 = select i1 %c2, float %s01, float %s012
+  %lo123 = select i1 %c1, float %p0v, float %lo23
+  %prefix = select i1 %c0, float 0.0, float %lo123
+  %weight = extractelement <4 x float> %ap_pdf_v, i32 %p_sel
+  %rem = fsub float %up, %prefix
+  %uc_rem0 = fdiv float %rem, %weight
   %uc_rem = call float @pbrt_clampf(float %uc_rem0, float 0.0, float f0x3F7FFFFF)
 
   %stpo = extractelement <4 x float> %stp4, i32 %p_sel
@@ -3677,14 +3702,14 @@ picked:
   %en2ov = call float @pbrt_fast_exp(float %n2ov)
   %lg_arg.mul = fmul float %omu0, %en2ov
   %lg_arg = fadd float %u0m, %lg_arg.mul
-  %lg_v = call float @lml_logf(float %lg_arg)
+  %lg_v = call float @hair_log(float %lg_arg)
   %cosT.mul = fmul float %vp_s, %lg_v
   %cosT = fadd float 1.0, %cosT.mul
   %cosT2 = fmul float %cosT, %cosT
   %om_cT2 = fsub float 1.0, %cosT2
   %sinT = call float @lml_safe_sqrtf(float %om_cT2)
   %a_phi = fmul float f0x40C90FDB, %u1
-  %cosP = call float @lml_cosf(float %a_phi)
+  %cosP = call float @hair_cos(float %a_phi)
   %ncT = fneg float %cosT
   %sti0 = fmul float %ncT, %stpo
   %sTcP = fmul float %sinT, %cosP
@@ -3699,7 +3724,7 @@ picked:
   br i1 %lt3, label %dphi_lobe, label %dphi_unif
 dphi_lobe:
   %phip_s = call float @hair_phi(i32 %p_sel, float %go, float %gt)
-  %tl_s = call float @hair_sample_trimmed_logistic_e(float %uc_rem, float %sv_cl, float %e_pi)
+  %tl_s = call float @hair_sample_trimmed_logistic(float %uc_rem, float %sv_cl, float %cdf_min, float %cdf_max)
   %dp_l = fadd float %phip_s, %tl_s
   br label %dphi_done
 dphi_unif:
@@ -3708,7 +3733,7 @@ dphi_unif:
 dphi_done:
   %dphi = phi float [ %dp_l, %dphi_lobe ], [ %dp_u, %dphi_unif ]
   %phi_i = fadd float %phi_o, %dphi
-  %sc_pi = call { float, float } @pbrt_fast_sincosf(float %phi_i)
+  %sc_pi = call { float, float } @pbrt_hair_sincos(float %phi_i)
   %spi = extractvalue { float, float } %sc_pi, 0
   %cpi = extractvalue { float, float } %sc_pi, 1
   %wiy = fmul float %cti, %cpi
@@ -3717,45 +3742,15 @@ dphi_done:
 
   ; Vectorized 4-lobe combined f and pdf evaluation
   %mp4 = call <4 x float> @hair_mp4(float %cti, <4 x float> %ctp4, float %sti, <4 x float> %stp4, <4 x float> %variance, <4 x float> %mpc_vec, <4 x i1> %sm_vec)
-  %np4 = call <4 x float> @hair_np4(float %dphi, float %sv_cl, float %inv_norm_os, float %go, float %gt)
-  %mn4 = fmul <4 x float> %mp4, %np4
+  %np4 = call <4 x float> @hair_np4(float %dphi, float %sv_cl, float %mass, float %go, float %gt)
+  %pdf_fin = call float @hair_density(<4 x float> %ap_pdf_v, <4 x float> %mp4, <4 x float> %np4)
+  ; Sample_f uses the sampled angle for the density and the rounded wi for f.
+  %angle = call float @lml_atan2f(float %wiz, float %wiy)
+  %phi = fsub float %angle, %phi_o
+  %nf = call <4 x float> @hair_np4(float %phi, float %sv_cl, float %mass, float %go, float %gt)
+  %f_fin = call <4 x float> @hair_value(ptr %ap4, <4 x float> %mp4, <4 x float> %nf, float %wiz)
 
-  %p_vec = fmul <4 x float> %mn4, %ap_pdf_v
-  %pv0 = extractelement <4 x float> %p_vec, i32 0
-  %pv1 = extractelement <4 x float> %p_vec, i32 1
-  %pv2 = extractelement <4 x float> %p_vec, i32 2
-  %pv3 = extractelement <4 x float> %p_vec, i32 3
-  %ps01 = fadd float %pv0, %pv1
-  %ps23 = fadd float %pv2, %pv3
-  %pdf_fin = fadd float %ps01, %ps23
-
-  %ap0_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 0
-  %ap1_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 1
-  %ap2_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 2
-  %ap3_p = getelementptr inbounds [4 x <4 x float>], ptr %ap4, i64 0, i64 3
-  %ap0_v = load <4 x float>, ptr %ap0_p, align 16
-  %ap1_v = load <4 x float>, ptr %ap1_p, align 16
-  %ap2_v = load <4 x float>, ptr %ap2_p, align 16
-  %ap3_v = load <4 x float>, ptr %ap3_p, align 16
-  %vmn0 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> zeroinitializer
-  %vmn1 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 1, i32 1, i32 1, i32 1>
-  %vmn2 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 2, i32 2, i32 2, i32 2>
-  %vmn3 = shufflevector <4 x float> %mn4, <4 x float> poison, <4 x i32> <i32 3, i32 3, i32 3, i32 3>
-  %ft0 = fmul <4 x float> %vmn0, %ap0_v
-  %ft1.mul = fmul <4 x float> %vmn1, %ap1_v
-  %ft1 = fadd <4 x float> %ft0, %ft1.mul
-  %ft2.mul = fmul <4 x float> %vmn2, %ap2_v
-  %ft2 = fadd <4 x float> %ft1, %ft2.mul
-  %ftot.mul = fmul <4 x float> %vmn3, %ap3_v
-  %ftot = fadd <4 x float> %ft2, %ftot.mul
-
-  %acw = call float @llvm.fabs.f32(float %wiz)
-  %gt0 = fcmp ogt float %acw, 0.0
-  %vac = call <4 x float> @spec_splat(float %acw)
-  %fdiv_v = fdiv <4 x float> %ftot, %vac
-  %f_fin = select i1 %gt0, <4 x float> %fdiv_v, <4 x float> %ftot
-
-  %r0 = insertvalue %struct.BSDFSample undef, <4 x float> %f_fin, 0
+  %r0 = insertvalue %struct.BSDFSample poison, <4 x float> %f_fin, 0
   %r1 = insertvalue %struct.BSDFSample %r0, %struct.Vec3f %wi, 1
   %r2 = insertvalue %struct.BSDFSample %r1, float %pdf_fin, 2
   %r3 = insertvalue %struct.BSDFSample %r2, i32 1, 3 ; glossy reflection (non-delta)
@@ -3857,8 +3852,13 @@ go:
     i32 9, label %chk_mix
   ]
 chk_cond:
+  ; A context-free query cannot certify a textured surface as a mirror.
+  %flags_p = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %flags = load i32, ptr %flags_p, align 4
+  %dynamic = icmp ne i32 %flags, 0
   %reg_c = icmp ne i32 %reg, 0
-  br i1 %reg_c, label %ret0, label %chk_cond_raw
+  %needs_hit = or i1 %dynamic, %reg_c
+  br i1 %needs_hit, label %ret0, label %chk_cond_raw
 chk_cond_raw:
   %rup_c = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 7
   %rvp_c = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 8
@@ -3904,6 +3904,42 @@ chk_mix:
   %db = call i32 @mat_is_pure_delta_rec(ptr %mats, i32 %n_mats, i32 %mb, i32 %reg, i32 %d1)
   %both = and i32 %da, %db
   ret i32 %both
+}
+
+; Decide whether to draw a direct-light sample using the same roughness
+; and footprint that will be used for scattering. In particular, a texture
+; can alternate between mirror and glossy regions of a single conductor.
+define dso_local i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint) nounwind alwaysinline {
+entry:
+  %valid = icmp ult i32 %mat_id, %n_mats
+  %present = icmp ne ptr %mats, null
+  %ok = and i1 %valid, %present
+  br i1 %ok, label %check, label %no
+check:
+  %i = zext i32 %mat_id to i64
+  %mp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 %i
+  %kind = load i32, ptr %mp, align 4
+  switch i32 %kind, label %no [
+    i32 1, label %metal
+    i32 2, label %other
+    i32 8, label %thin
+    i32 9, label %other
+  ]
+no:
+  ret i32 0
+thin:
+  ret i32 1
+other:
+  %fallback = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg)
+  ret i32 %fallback
+metal:
+  %bp = getelementptr %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
+  %bf = load i32, ptr %bp, align 4
+  %raw = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %raw, i32 %reg)
+  %smooth = call i1 @tr_is_smooth(%struct.TrowbridgeReitz %tr)
+  %d = zext i1 %smooth to i32
+  ret i32 %d
 }
 
 define dso_local i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %reg) nounwind memory(read) {
@@ -4102,6 +4138,24 @@ go:
   ret float %r
 }
 
+define internal %struct.TrowbridgeReitz @eval_roughness_axes(i32 %tu, i32 %tv, float %ru_fb, float %rv_fb, i32 %remap, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind {
+entry:
+  %ru = call float @eval_texture_float_full(ptr %textures, i32 %tu, float %ru_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %same_t = icmp eq i32 %tv, %tu
+  %tv_has = icmp sge i32 %tv, 0
+  %same_fb = fcmp oeq float %rv_fb, %ru_fb
+  %reuse0 = or i1 %tv_has, %same_fb
+  %reuse = and i1 %same_t, %reuse0
+  br i1 %reuse, label %make, label %eval_v
+eval_v:
+  %rv_e = call float @eval_texture_float_full(ptr %textures, i32 %tv, float %rv_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  br label %make
+make:
+  %rv = phi float [ %ru, %entry ], [ %rv_e, %eval_v ]
+  %r = call %struct.TrowbridgeReitz @make_tr_aniso(float %ru, float %rv, i32 %remap)
+  ret %struct.TrowbridgeReitz %r
+}
+
 define internal %struct.TrowbridgeReitz @mat_load_tr0_cdiff(ptr captures(none) %mp, i32 %bflags, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind alwaysinline {
 entry:
   %hb = and i32 %bflags, 8
@@ -4113,7 +4167,7 @@ bk:
   %ev = load <4 x float>, ptr %bep, align 4
   %ax = extractelement <4 x float> %ev, i32 0
   %ay = extractelement <4 x float> %ev, i32 1
-  %t0 = insertvalue %struct.TrowbridgeReitz undef, float %ax, 0
+  %t0 = insertvalue %struct.TrowbridgeReitz poison, float %ax, 0
   %t1 = insertvalue %struct.TrowbridgeReitz %t0, float %ay, 1
   ret %struct.TrowbridgeReitz %t1
 dyn:
@@ -4127,20 +4181,8 @@ dyn:
   %ru_fb = load float, ptr %rup, align 4
   %rv_fb = load float, ptr %rvp, align 4
   %remap = load i32, ptr %rmp, align 4
-  %ru = call float @eval_texture_float_full(ptr %textures, i32 %tu, float %ru_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  %same_t = icmp eq i32 %tv, %tu
-  %tv_has = icmp sge i32 %tv, 0
-  %same_fb = fcmp oeq float %rv_fb, %ru_fb
-  %reuse0 = or i1 %tv_has, %same_fb
-  %reuse = and i1 %same_t, %reuse0
-  br i1 %reuse, label %make, label %eval_v
-eval_v:
-  %rv_e = call float @eval_texture_float_full(ptr %textures, i32 %tv, float %rv_fb, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
-  br label %make
-make:
-  %rv = phi float [ %ru, %dyn ], [ %rv_e, %eval_v ]
-  %r = call %struct.TrowbridgeReitz @make_tr_aniso(float %ru, float %rv, i32 %remap)
-  ret %struct.TrowbridgeReitz %r
+  %slopes = call %struct.TrowbridgeReitz @eval_roughness_axes(i32 %tu, i32 %tv, float %ru_fb, float %rv_fb, i32 %remap, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  ret %struct.TrowbridgeReitz %slopes
 }
 
 define internal %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr captures(none) %mp, i32 %bflags) nounwind memory(read) alwaysinline {
@@ -4168,50 +4210,55 @@ dyn:
   ret %struct.TrowbridgeReitz %r
 }
 
-define internal %struct.TrowbridgeReitz @mat_load_tr0_iso(ptr captures(none) %mp, i32 %bflags) nounwind memory(read) alwaysinline {
+; Layer 0 is the bare conductor or the coating. Layer 1 is the metal
+; under a coating. All slopes use the same footprint as the rest of the BSDF.
+define internal %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr captures(none) %mp, i32 %bflags, i32 %layer, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns) nounwind alwaysinline {
 entry:
   %hb = and i32 %bflags, 8
   %is_b = icmp ne i32 %hb, 0
-  %is_b_exp = call i1 @llvm.expect.i1(i1 %is_b, i1 true)
-  br i1 %is_b_exp, label %bk, label %dyn
+  %bottom = icmp eq i32 %layer, 1
+  br i1 %is_b, label %bk, label %dyn
 bk:
   %bep = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 16
   %ev = load <4 x float>, ptr %bep, align 4
-  %ax = extractelement <4 x float> %ev, i32 0
-  %ay = extractelement <4 x float> %ev, i32 1
-  %t0 = insertvalue %struct.TrowbridgeReitz undef, float %ax, 0
+  %x = shl i32 %layer, 1
+  %y = add i32 %x, 1
+  %ax = extractelement <4 x float> %ev, i32 %x
+  %ay = extractelement <4 x float> %ev, i32 %y
+  %t0 = insertvalue %struct.TrowbridgeReitz poison, float %ax, 0
   %t1 = insertvalue %struct.TrowbridgeReitz %t0, float %ay, 1
   ret %struct.TrowbridgeReitz %t1
 dyn:
-  %rup = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 7
+  %top_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 7
+  %bottom_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 8
+  %rup = select i1 %bottom, ptr %bottom_p, ptr %top_p
+  %ru_fb = load float, ptr %rup, align 4
   %rmp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 12
-  %ru = load float, ptr %rup, align 4
   %remap = load i32, ptr %rmp, align 4
-  %r = call %struct.TrowbridgeReitz @make_tr(float %ru, i32 %remap)
+  %flag_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %flag = load i32, ptr %flag_p, align 4
+  %has_axes = and i32 %flag, 1
+  %use_axes = icmp ne i32 %has_axes, 0
+  br i1 %use_axes, label %axes, label %iso
+iso:
+  ; Unbaked, manually constructed conductors store U and V in fields 7/8.
+  %kind = load i32, ptr %mp, align 4
+  %bare = icmp eq i32 %kind, 1
+  br i1 %bare, label %plain, label %coated
+plain:
+  %aniso = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %bflags)
+  ret %struct.TrowbridgeReitz %aniso
+coated:
+  %r = call %struct.TrowbridgeReitz @make_tr(float %ru_fb, i32 %remap)
   ret %struct.TrowbridgeReitz %r
-}
-
-define internal %struct.TrowbridgeReitz @mat_load_tr1(ptr captures(none) %mp, i32 %bflags) nounwind memory(read) alwaysinline {
-entry:
-  %hb = and i32 %bflags, 8
-  %is_b = icmp ne i32 %hb, 0
-  %is_b_exp = call i1 @llvm.expect.i1(i1 %is_b, i1 true)
-  br i1 %is_b_exp, label %bk, label %dyn
-bk:
-  %bep = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 16
-  %ev = load <4 x float>, ptr %bep, align 4
-  %ax = extractelement <4 x float> %ev, i32 2
-  %ay = extractelement <4 x float> %ev, i32 3
-  %t0 = insertvalue %struct.TrowbridgeReitz undef, float %ax, 0
-  %t1 = insertvalue %struct.TrowbridgeReitz %t0, float %ay, 1
-  ret %struct.TrowbridgeReitz %t1
-dyn:
-  %rvp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 8
-  %rmp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 12
-  %rv = load float, ptr %rvp, align 4
-  %remap = load i32, ptr %rmp, align 4
-  %r = call %struct.TrowbridgeReitz @make_tr(float %rv, i32 %remap)
-  ret %struct.TrowbridgeReitz %r
+axes:
+  %ap = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 24, i32 %layer
+  %a = load { i32, i32, float }, ptr %ap, align 4
+  %tu = extractvalue { i32, i32, float } %a, 0
+  %tv = extractvalue { i32, i32, float } %a, 1
+  %rv_fb = extractvalue { i32, i32, float } %a, 2
+  %slopes = call %struct.TrowbridgeReitz @eval_roughness_axes(i32 %tu, i32 %tv, float %ru_fb, float %rv_fb, i32 %remap, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  ret %struct.TrowbridgeReitz %slopes
 }
 
 define internal <4 x float> @mat_eval_albedo_r0(ptr captures(none) %mp, i32 %bflags, ptr captures(none) %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns, <4 x float> %lams) nounwind alwaysinline {
@@ -4527,7 +4574,7 @@ m_diff_ret:
 m_cond:
   %c_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %c_bf = load i32, ptr %c_bfp, align 4
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %c_bf)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %c_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %c_b1 = and i32 %c_bf, 1
   %c_is_b = icmp ne i32 %c_b1, 0
@@ -4689,8 +4736,8 @@ m_ccond:
   %cc_g = extractvalue %struct.Vec2f %cc_options, 1
   %cc_lam0 = extractelement <4 x float> %lams, i32 0
   %cc_eta = call float @mat_load_eta_lam(ptr %mp, float %cc_lam0)
-  %tr_cc_t0 = call %struct.TrowbridgeReitz @mat_load_tr0_iso(ptr %mp, i32 %cc_bf)
-  %tr_cc_b0 = call %struct.TrowbridgeReitz @mat_load_tr1(ptr %mp, i32 %cc_bf)
+  %tr_cc_t0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %cc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_cc_b0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %cc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cc_t = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cc_t0, i32 %reg)
   %tr_cc_b = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cc_b0, i32 %reg)
   %cc_b1 = and i32 %cc_bf, 1
@@ -4921,7 +4968,7 @@ p_diff:
 p_cond:
   %pc_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %pc_bf = load i32, ptr %pc_bfp, align 4
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %pc_bf)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %pc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %pc = call float @conductor_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_c)
   ret float %pc
@@ -5017,8 +5064,8 @@ p_ccond:
   %pcc_bf = load i32, ptr %pcc_bfp, align 4
   %pcc_lam0 = extractelement <4 x float> %lams, i32 0
   %pcc_eta = call float @mat_load_eta_lam(ptr %mp, float %pcc_lam0)
-  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_tr0_iso(ptr %mp, i32 %pcc_bf)
-  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_tr1(ptr %mp, i32 %pcc_bf)
+  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %pcc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %pcc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cct = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cct0, i32 %reg)
   %tr_ccb = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_ccb0, i32 %reg)
   %pcc = call float @coated_pdf(%struct.Vec3f %wo, %struct.Vec3f %wi, %struct.TrowbridgeReitz %tr_cct, float %pcc_eta, i32 1, %struct.TrowbridgeReitz %tr_ccb, ptr %mp)
@@ -5229,7 +5276,7 @@ s_diff:
 s_cond:
   %sc_bfp = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 17
   %sc_bf = load i32, ptr %sc_bfp, align 4
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %sc_bf)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %sc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %sc_b1 = and i32 %sc_bf, 1
   %sc_is_b = icmp ne i32 %sc_b1, 0
@@ -5418,8 +5465,8 @@ s_ccond:
   %scc_g = extractvalue %struct.Vec2f %scc_options, 1
   %scc_lam0 = extractelement <4 x float> %lams, i32 0
   %scc_eta = call float @mat_load_eta_lam(ptr %mp, float %scc_lam0)
-  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_tr0_iso(ptr %mp, i32 %scc_bf)
-  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_tr1(ptr %mp, i32 %scc_bf)
+  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %scc_bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %scc_bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cct = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cct0, i32 %reg)
   %tr_ccb = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_ccb0, i32 %reg)
   %scc_b1 = and i32 %scc_bf, 1
@@ -5840,7 +5887,7 @@ build_frame:
   ]
 
 p_cond:
-  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_tr0_aniso(ptr %mp, i32 %bf)
+  %tr_c0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_c = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_c0, i32 %reg)
   %c_b1 = and i32 %bf, 1
   %c_is_b = icmp ne i32 %c_b1, 0
@@ -5926,8 +5973,8 @@ p_ccond:
   store float %cc_g, ptr %cc_g_p, align 4
   %cc_lam0 = extractelement <4 x float> %lams, i32 0
   %cc_eta = call float @mat_load_eta_lam(ptr %mp, float %cc_lam0)
-  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_tr0_iso(ptr %mp, i32 %bf)
-  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_tr1(ptr %mp, i32 %bf)
+  %tr_cct0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 0, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
+  %tr_ccb0 = call %struct.TrowbridgeReitz @mat_load_conductor_layer(ptr %mp, i32 %bf, i32 1, ptr %textures, %struct.Vec3f %p, i32 %face_idx, %struct.Vec2f %uv, %struct.TextureDiffs %footprint, %struct.Vec3f %ns)
   %tr_cct = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_cct0, i32 %reg)
   %tr_ccb = call %struct.TrowbridgeReitz @maybe_reg_tr(%struct.TrowbridgeReitz %tr_ccb0, i32 %reg)
   %cc_b1 = and i32 %bf, 1

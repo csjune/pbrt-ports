@@ -759,7 +759,7 @@ PBRT_INLINE Float4 hair_mp4(const HairBxDFData *hd, Float cos_ti, Float sin_ti, 
     Float4 asym   = a4 + PBRT_F(0.5) * (lg4 - PBRT_F(1.83787706640934548356) + PBRT_F(0.125) * inv_a);
     Float4 log_i0 = gt12 ? asym : lg4;
 
-    Float4 arg_s  = log_i0 - b4 - hd->inv_v + PBRT_F(0.6931) + hd->mp_c;
+    Float4 arg_s  = log_i0 - b4 - hd->inv_v + 0.6931f + hd->mp_c;
     Float4 arg_l  = -b4;
     Float4 arg    = hd->mp_small ? arg_s : arg_l;
     Float4 e4     = pbrt_fast_exp4(arg);
@@ -770,17 +770,19 @@ PBRT_INLINE Float4 hair_mp4(const HairBxDFData *hd, Float cos_ti, Float sin_ti, 
 
 /* 4-lobe azimuthal scattering Np[0..2] + 1/(2*pi) for lobe 3 in one SIMD pass */
 PBRT_INLINE Float4 hair_np4(const HairBxDFData *hd, Float phi, Float gamma_t) {
-    Float step   = PBRT_F(2.0) * gamma_t + PBRT_PI;
-    Float neg2go = -PBRT_F(2.0) * hd->gamma_o;
-    Float4 idx  = { PBRT_F(0.0), PBRT_F(1.0), PBRT_F(2.0), PBRT_F(0.0) };
-    Float4 phip = idx * step + neg2go;
-    Float4 dp   = phi - phip;
-    Float4 turns = __builtin_elementwise_floor((dp + PBRT_PI) * PBRT_INV_2PI);
-    Float4 d    = dp - turns * (PBRT_F(2.0) * PBRT_PI);
-    Float4 e4   = cf_exp4(-__builtin_elementwise_abs(d) / hd->s);
-    Float4 ope  = PBRT_F(1.0) + e4;
-    Float4 np4  = (e4 * hd->inv_norm_s) / (ope * ope);
-    np4[3]     = PBRT_INV_2PI;
+    Float4 idx = {0, 1, 2, 0};
+    Float4 phip = 2 * idx * gamma_t - 2 * hd->gamma_o + idx * PBRT_PI;
+    Float4 d = phi - phip;
+    // |phi| <= 2 pi for evaluation. Subtract one turn at a time as in
+    // HairBxDF::Np. The most distant lobe can be up to 7 pi away.
+    for (i32 i = 0; i < 3; ++i) {
+        d = (d > PBRT_PI) ? d - 2 * PBRT_PI : d;
+        d = (d < -PBRT_PI) ? d + 2 * PBRT_PI : d;
+    }
+    Float4 e4 = cf_exp4(-__builtin_elementwise_abs(d) / hd->logistic_scale);
+    Float4 ope = PBRT_F(1.0) + e4;
+    Float4 np4 = (e4 / (hd->logistic_scale * (ope * ope))) / hd->logistic_mass;
+    np4[3] = PBRT_INV_2PI;
     return np4;
 }
 
@@ -791,7 +793,7 @@ static void hair_ap(Float cos_to, Float eta, Float cos_go, SampledSpectrum T, Sa
     out[1] = T * cf_sqr(PBRT_F(1.0) - f);
     out[2] = out[1] * T * f;
     SampledSpectrum denom = spec_splat(PBRT_F(1.0)) - T * f;
-    out[3] = spec_safe_div(out[2] * T * f, denom);
+    out[3] = spec_safe_div(out[2] * f * T, denom);
 }
 
 static Float hair_phi(i32 p, Float gamma_o, Float gamma_t) {
@@ -816,8 +818,7 @@ static void hair_scale_tilt(const HairBxDFData *hd, i32 p, Float sin_to, Float c
     *cos_tp = cf_fabs(*cos_tp);
 }
 
-static void hair_compute_ap_and_pdf(const HairBxDFData *hd, Float sin_to, Float cos_to,
-                                    Float *out_gamma_t, SampledSpectrum ap[4], Float ap_pdf[4]) {
+static Float hair_path_length(const HairBxDFData *hd, Float sin_to, Float cos_to, Float *out_gamma_t) {
     Float sin_tt = sin_to / hd->eta;
     Float cos_tt = cf_safe_sqrt(PBRT_F(1.0) - sin_tt * sin_tt);
     Float etap   = (cos_to > PBRT_F(0.0)) ? (cf_safe_sqrt(hd->eta * hd->eta - sin_to * sin_to) / cos_to) : PBRT_INF;
@@ -825,29 +826,54 @@ static void hair_compute_ap_and_pdf(const HairBxDFData *hd, Float sin_to, Float 
     Float cos_gt = cf_safe_sqrt(PBRT_F(1.0) - sin_gt * sin_gt);
     if (out_gamma_t) *out_gamma_t = cf_safe_asin(sin_gt);
 
-    Float path_c = (cos_tt > PBRT_F(0.0)) ? (PBRT_F(2.0) * cos_gt / cos_tt) : PBRT_INF;
+    return (cos_tt > PBRT_F(0.0)) ? (PBRT_F(2.0) * cos_gt / cos_tt) : PBRT_INF;
+}
+
+static void hair_attenuation(const HairBxDFData *hd, Float path_c, Float cos_to, SampledSpectrum ap[4]) {
     SampledSpectrum T;
     for (i32 k = 0; k < 4; ++k) {
         Float sa = hd->sigma_a[k];
         T[k] = (sa == PBRT_F(0.0) || path_c == PBRT_F(0.0)) ? PBRT_F(1.0) : cf_exp(-sa * path_c);
     }
     hair_ap(cos_to, hd->eta, hd->cos_go, T, ap);
-    if (ap_pdf) {
-        Float y0 = spec_avg(ap[0]), y1 = spec_avg(ap[1]), y2 = spec_avg(ap[2]), y3 = spec_avg(ap[3]);
-        Float sum_y = y0 + y1 + y2 + y3;
-        if (sum_y > PBRT_F(0.0)) {
-            Float inv_sy = PBRT_F(1.0) / sum_y;
-            ap_pdf[0] = y0 * inv_sy;
-            ap_pdf[1] = y1 * inv_sy;
-            ap_pdf[2] = y2 * inv_sy;
-            ap_pdf[3] = y3 * inv_sy;
-        } else {
-            ap_pdf[0] = ap_pdf[1] = ap_pdf[2] = ap_pdf[3] = PBRT_F(0.25);
-        }
-    }
 }
 
-/* Unified single-pass SIMD4 Hair evaluator for f, pdf, or fused f_and_pdf */
+/* v4 ApPDF receives only cos(theta_o). Recovering the sine and dividing
+ * by the sum per lobe matter for both selection and remapping of uc. */
+static void hair_compute_ap_and_pdf(const HairBxDFData *hd, Float sin_to, Float cos_to,
+                                    Float *out_gamma_t, SampledSpectrum ap[4], Float pdf[4]) {
+    Float path = hair_path_length(hd, sin_to, cos_to, out_gamma_t);
+    hair_attenuation(hd, path, cos_to, ap);
+    if (!pdf) return;
+
+    Float sin_pdf = cf_safe_sqrt(PBRT_F(1.0) - cos_to * cos_to);
+    Float pdf_path = hair_path_length(hd, sin_pdf, cos_to, nullptr);
+    SampledSpectrum pdf_ap[4];
+    if (pdf_path != path) {
+        hair_attenuation(hd, pdf_path, cos_to, pdf_ap);
+        ap = pdf_ap;
+    }
+    Float y[4], sum = 0;
+    for (i32 i = 0; i < 4; ++i) {
+        y[i] = spec_avg(ap[i]);
+        sum += y[i];
+    }
+    for (i32 i = 0; i < 4; ++i)
+        pdf[i] = sum > 0 ? y[i] / sum : PBRT_F(0.25);
+}
+
+static SampledSpectrum hair_value(const SampledSpectrum ap[4], Float4 mp, Float4 np, Vec3f wi) {
+    SampledSpectrum f = ap[0] * mp[0] * np[0] + ap[1] * mp[1] * np[1] +
+                        ap[2] * mp[2] * np[2] + (ap[3] * mp[3]) / (2 * PBRT_PI);
+    Float abs_ct = pbrt_abs_cos_theta(wi);
+    return abs_ct > 0 ? f / abs_ct : f;
+}
+
+static Float hair_density(const Float weights[4], Float4 mp, Float4 np) {
+    Float4 v = mp * (Float4){ weights[0], weights[1], weights[2], weights[3] } * np;
+    return v[0] + v[1] + v[2] + v[3];
+}
+
 static void hair_eval_core(const HairBxDFData *hd, Vec3f wo, Vec3f wi,
                            SampledSpectrum *out_f, Float *out_pdf) {
     Float sin_to = wo.x, cos_to = cf_safe_sqrt(PBRT_F(1.0) - sin_to * sin_to);
@@ -860,19 +886,10 @@ static void hair_eval_core(const HairBxDFData *hd, Vec3f wo, Vec3f wi,
     Float ap_pdf[4];
     hair_compute_ap_and_pdf(hd, sin_to, cos_to, &gamma_t, ap, out_pdf ? ap_pdf : nullptr);
 
-    Float4 k4 = hair_mp4(hd, cos_ti, sin_ti, cos_to, sin_to) *
-               hair_np4(hd, phi_i - phi_o, gamma_t);
-
-    if (out_f) {
-        SampledSpectrum fsum = ap[0] * k4[0] + ap[1] * k4[1] + ap[2] * k4[2] + ap[3] * k4[3];
-        Float abs_ct = pbrt_abs_cos_theta(wi);
-        if (abs_ct > PBRT_F(0.0)) fsum = fsum * (PBRT_F(1.0) / abs_ct);
-        *out_f = fsum;
-    }
-    if (out_pdf) {
-        *out_pdf = k4[0] * ap_pdf[0] + k4[1] * ap_pdf[1] +
-                   k4[2] * ap_pdf[2] + k4[3] * ap_pdf[3];
-    }
+    Float4 mp = hair_mp4(hd, cos_ti, sin_ti, cos_to, sin_to);
+    Float4 np = hair_np4(hd, phi_i - phi_o, gamma_t);
+    if (out_f) *out_f = hair_value(ap, mp, np, wi);
+    if (out_pdf) *out_pdf = hair_density(ap_pdf, mp, np);
 }
 
 static SampledSpectrum hair_f(const HairBxDFData *hd, Vec3f wo, Vec3f wi) {
@@ -915,15 +932,12 @@ static BSDFSample hair_sample_f(const HairBxDFData *hd, Vec3f wo, Float uc, Vec2
     cf_sincos(phi_i, &sp, &cp);
     Vec3f wi = { sin_ti, cos_ti * cp, cos_ti * sp };
 
-    /* Reuse already-computed ap[4], ap_pdf[4], sin_ti, cos_ti, gamma_t, dphi for BOTH f and pdf! */
-    Float4 k4 = hair_mp4(hd, cos_ti, sin_ti, cos_to, sin_to) *
-               hair_np4(hd, dphi, gamma_t);
-    Float pdf = k4[0] * ap_pdf[0] + k4[1] * ap_pdf[1] +
-              k4[2] * ap_pdf[2] + k4[3] * ap_pdf[3];
-    SampledSpectrum fsum = ap[0] * k4[0] + ap[1] * k4[1] + ap[2] * k4[2] + ap[3] * k4[3];
-    Float abs_ct = pbrt_abs_cos_theta(wi);
-    if (abs_ct > PBRT_F(0.0)) fsum = fsum * (PBRT_F(1.0) / abs_ct);
-
+    Float4 mp = hair_mp4(hd, cos_ti, sin_ti, cos_to, sin_to);
+    // The sample density uses the drawn azimuth. Evaluate f at the
+    // resulting direction, exactly as a separate call to hair_f would.
+    Float pdf = hair_density(ap_pdf, mp, hair_np4(hd, dphi, gamma_t));
+    Float phi = cf_atan2(wi.z, wi.y) - phi_o;
+    SampledSpectrum fsum = hair_value(ap, mp, hair_np4(hd, phi, gamma_t), wi);
     return bsdf_make(fsum, wi, pdf, PBRT_BXDF_GLOSSY_REFL, PBRT_F(1.0), false);
 }
 
@@ -937,8 +951,9 @@ SampledSpectrum pbrt_hair_sigma_a_from_concentration(Float ce, Float cp, const S
 }
 
 SampledSpectrum pbrt_hair_sigma_a_from_reflectance(SampledSpectrum c, Float beta_n) {
-    Float b2 = beta_n * beta_n, b3 = b2 * beta_n, b4 = b3 * beta_n, b5 = b4 * beta_n;
-    Float inv_denom = PBRT_F(1.0) / (PBRT_F(5.969) - PBRT_F(0.215) * beta_n + PBRT_F(2.532) * b2 - PBRT_F(10.73) * b3 + PBRT_F(5.574) * b4 + PBRT_F(0.245) * b5);
+    Float b2 = beta_n * beta_n, b3 = b2 * beta_n, b4 = b2 * b2, b5 = b4 * beta_n;
+    Float denom = 5.969f - 0.215f * beta_n + 2.532f * b2 - 10.73f * b3 +
+                  5.574f * b4 + 0.245f * b5;
     SampledSpectrum res;
     for (i32 k = 0; k < 4; ++k) {
         Float ck = c[k];
@@ -946,7 +961,7 @@ SampledSpectrum pbrt_hair_sigma_a_from_reflectance(SampledSpectrum c, Float beta
             res[k] = (ck < PBRT_F(0.0)) ? PBRT_F(0.0) : PBRT_INF;
         } else {
             if (ck > PBRT_F(1.0)) ck = PBRT_F(1.0);
-            Float q = cf_log(ck) * inv_denom;
+            Float q = cf_log(ck) / denom;
             res[k] = q * q;
         }
     }
@@ -1428,9 +1443,9 @@ PbrtBxDF pbrt_bxdf_hair(Float h, Float eta, SampledSpectrum sigma_a,
     Float bm = hd->beta_m;
     Float bm2 = bm * bm;
     Float bm4 = bm2 * bm2;
-    Float bm8 = bm4 * bm4;
-    Float bm20 = bm8 * bm8 * bm4;
-    hd->v[0] = cf_sqr(PBRT_F(0.726) * bm + PBRT_F(0.812) * bm2 + PBRT_F(3.7) * bm20);
+    // Pow<20> and Pow<22> in v4 square the fifth power first.
+    Float bm10 = cf_sqr(bm4 * bm);
+    hd->v[0] = cf_sqr(0.726f * bm + 0.812f * bm2 + 3.7f * cf_sqr(bm10));
     hd->v[1] = PBRT_F(0.25) * hd->v[0];
     hd->v[2] = PBRT_F(4.0) * hd->v[0];
     hd->v[3] = hd->v[2];
@@ -1438,10 +1453,8 @@ PbrtBxDF pbrt_bxdf_hair(Float h, Float eta, SampledSpectrum sigma_a,
     Float bn = hd->beta_n;
     Float bn2 = bn * bn;
     Float bn4 = bn2 * bn2;
-    Float bn8 = bn4 * bn4;
-    Float bn22 = bn8 * bn8 * bn4 * bn2;
-    const Float sqrt_pi_over_8 = PBRT_F(0.626657069);
-    hd->s = sqrt_pi_over_8 * (PBRT_F(0.265) * bn + PBRT_F(1.194) * bn2 + PBRT_F(5.372) * bn22);
+    Float bn11 = cf_sqr(bn4 * bn) * bn;
+    hd->s = 0.626657069f * (0.265f * bn + 1.194f * bn2 + 5.372f * cf_sqr(bn11));
 
     hd->sin2k_alpha[0] = cf_sin(pbrt_radians(alpha_deg));
     hd->cos2k_alpha[0] = cf_safe_sqrt(PBRT_F(1.0) - cf_sqr(hd->sin2k_alpha[0]));
@@ -1465,12 +1478,12 @@ PbrtBxDF pbrt_bxdf_hair(Float h, Float eta, SampledSpectrum sigma_a,
     }
     hd->gamma_o = cf_safe_asin(hd->h);
     hd->cos_go  = cf_safe_sqrt(PBRT_F(1.0) - hd->h * hd->h);
-    Float s_safe  = cf_max(hd->s, PBRT_F(1e-6));
-    hd->inv_s   = PBRT_F(1.0) / s_safe;
+    Float s_safe = hd->s > 0 ? hd->s : PBRT_F(1e-6);
+    hd->logistic_scale = s_safe;
     Float pa      = pbrt_invert_logistic_sample(-PBRT_PI, s_safe);
     Float pb      = pbrt_invert_logistic_sample(PBRT_PI, s_safe);
     Float span    = pb - pa;
-    hd->inv_norm_s = (span > PBRT_F(1e-30)) ? (PBRT_F(1.0) / (s_safe * span)) : PBRT_F(0.0);
+    hd->logistic_mass = span;
     return b;
 }
 

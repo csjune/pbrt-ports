@@ -1141,6 +1141,12 @@ fn readMemImpl(
         }
     }
 
+    // v4 starts texture filtering from a Half image for 16-bit PNGs.
+    // General image reads keep the full decoded values.
+    if (keep_u8 and bit_depth == 16) {
+        for (pixels_f32.?) |*v| v.* = sys_types.halfToF32(sys_types.f32ToHalf(v.*));
+    }
+
     return .{
         .width = @intCast(width),
         .height = @intCast(height),
@@ -1401,4 +1407,22 @@ test "png filters (Up/Avg/Paeth), palette+tRNS, and 16-bit decode" {
     try std.testing.expectEqual(@as(f32, 1.0), pal_img.pixels_f32.?[3]);
     try std.testing.expectEqual(@as(f32, 1.0), pal_img.pixels_f32.?[5]);
     try std.testing.expectApproxEqAbs(@as(f32, 128.0 / 255.0), pal_img.pixels_f32.?[7], 1e-6);
+
+    // Reuse the signature for a 1x1 RGB16 image. Only the texture decoder
+    // rounds to the Half source format before resampling.
+    const raw16 = [_]u8{ 0, 128, 0, 64, 0, 255, 255 };
+    const z16 = try deflate.zlibCompress(alloc, &raw16, 6);
+    defer alloc.free(z16);
+    png_buf.shrinkRetainingCapacity(8);
+    const hdr16 = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 1, 16, 2, 0, 0, 0 };
+    try png_buf.appendSlice(alloc, tmp[0..appendChunk(&tmp, "IHDR", &hdr16)]);
+    try png_buf.appendSlice(alloc, tmp[0..appendChunk(&tmp, "IDAT", z16)]);
+    try png_buf.appendSlice(alloc, tmp[0..appendChunk(&tmp, "IEND", &.{})]);
+    var general = try readMem(alloc, png_buf.items, .linear, 1.0);
+    defer general.deinit(alloc);
+    try std.testing.expectApproxEqAbs(@as(f32, 32768.0 / 65535.0), general.pixels_f32.?[0], 1e-7);
+    var texture = try readMemU8(alloc, png_buf.items, .linear, 1.0);
+    defer texture.deinit(alloc);
+    try std.testing.expect(texture.fmt == .half);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, 0.25, 1.0 }, texture.pixels_f32.?);
 }

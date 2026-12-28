@@ -59,7 +59,8 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtMedium = type {
   i32, %struct.Transform, %struct.Bounds3f,
@@ -1060,6 +1061,67 @@ entry:
 ; Test 6: All 10 Procedural Textures (kinds 2..11) + Ptex (kind 12)
 ; ============================================================================
 
+%struct.PbrtMIPMap = type { i32, i32, i32, float, ptr }
+declare i32 @pbrt_mipmap_init(ptr, ptr, i32, i32, float)
+declare void @pbrt_mipmap_free(ptr)
+declare <4 x float> @pbrt_texture_albedo(ptr, i32, ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, i32, <4 x float>)
+declare <4 x float> @pbrt_albedo_in_space(ptr, %struct.Vec3f, <4 x float>)
+@t_image_scale = private unnamed_addr constant [26 x i8] c"phase6/image_albedo_scale\00"
+@red_pixel = private constant [3 x i8] [i8 -1, i8 0, i8 0]
+@red_image = private constant %struct.PbrtImage { i32 1, i32 1, i32 3, i32 0, i32 1, i32 0, ptr @red_pixel, i64 3 }
+
+define internal void @t_p6_image_scale() nounwind {
+entry:
+  %mm = alloca %struct.PbrtMIPMap, align 16
+  %tex = alloca [3 x %struct.PbrtTexture], align 16
+  %data = alloca %struct.PbrtProcTexData, align 32
+  call void @p6_begin(ptr @t_image_scale)
+  %built = call i32 @pbrt_mipmap_init(ptr %mm, ptr @red_image, i32 2, i32 1, float 8.0)
+  %ok = icmp ne i32 %built, 0
+  call void @p6_check(i1 %ok)
+  br i1 %ok, label %sample, label %done
+sample:
+  ; The parser wraps a scaled image as Scale(image, 2). Red is already
+  ; saturated, so the reconstructed albedo must be identical to red.
+  %factor = getelementptr %struct.PbrtTexture, ptr %tex, i64 1
+  %scale = getelementptr %struct.PbrtTexture, ptr %tex, i64 2
+  store %struct.PbrtTexture {i32 1, i32 0, %struct.Vec3f zeroinitializer, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null}, ptr %tex, align 8
+  store %struct.PbrtTexture {i32 0, i32 0, %struct.Vec3f {float 2.0, float 2.0, float 2.0}, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null}, ptr %factor, align 8
+  store %struct.PbrtTexture {i32 4, i32 0, %struct.Vec3f zeroinitializer, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null}, ptr %scale, align 8
+  %img_slot = getelementptr %struct.PbrtTexture, ptr %tex, i64 0, i32 7
+  %data_slot = getelementptr %struct.PbrtTexture, ptr %scale, i64 0, i32 8
+  store ptr %mm, ptr %img_slot, align 8
+  store ptr %data, ptr %data_slot, align 8
+  store %struct.PbrtProcTexData zeroinitializer, ptr %data, align 32
+  %b = getelementptr %struct.PbrtProcTexData, ptr %data, i64 0, i32 1
+  %b0 = getelementptr %struct.PbrtProcTexData, ptr %data, i64 0, i32 5
+  store i32 -1, ptr %b, align 4
+  store %struct.Vec3f {float 2.0, float 2.0, float 2.0}, ptr %b0, align 4
+  %cs = call ptr @pbrt_colorspace_for_image(i32 1)
+  %wl = fadd <4 x float> zeroinitializer, <float 420.0, float 510.0, float 610.0, float 700.0>
+  %red = call <4 x float> @pbrt_albedo_in_space(ptr %cs, %struct.Vec3f {float 1.0, float 0.0, float 0.0}, <4 x float> %wl)
+  %img = call <4 x float> @pbrt_texture_albedo(ptr %tex, i32 2, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.5, float 0.5}, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
+  %same = fcmp oeq <4 x float> %img, %red
+  %bits = bitcast <4 x i1> %same to i4
+  %match = icmp eq i4 %bits, -1
+  call void @p6_check(i1 %match)
+
+  ; A constant spectrum (not an image) keeps its spectral multiplier.
+  store %struct.PbrtTexture {i32 0, i32 0, %struct.Vec3f {float 1.0, float 0.0, float 0.0}, float 1.0, float 1.0, float 0.0, float 0.0, ptr null, ptr null, ptr null}, ptr %tex, align 8
+  store i32 1, ptr %b, align 4
+  %dyn = call <4 x float> @pbrt_texture_albedo(ptr %tex, i32 2, ptr %cs, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec3f zeroinitializer, %struct.Vec2f {float 0.5, float 0.5}, %struct.TextureDiffs zeroinitializer, i32 0, <4 x float> %wl)
+  %twice = fadd <4 x float> %red, %red
+  %dyn_eq = fcmp oeq <4 x float> %dyn, %twice
+  %dyn_bits = bitcast <4 x i1> %dyn_eq to i4
+  %dyn_ok = icmp eq i4 %dyn_bits, -1
+  call void @p6_check(i1 %dyn_ok)
+  call void @pbrt_mipmap_free(ptr %mm)
+  br label %done
+done:
+  call void @p6_end()
+  ret void
+}
+
 define internal void @t_p6_tex() nounwind {
 entry:
   %texs = alloca [12 x %struct.PbrtTexture], align 8
@@ -1200,6 +1262,22 @@ setup_spec:
   %kt4b = call i1 @p6_near(float %rmix_z, float 0.5, float f0x3A83126F)
   call void @p6_check(i1 %kt4a)
   call void @p6_check(i1 %kt4b)
+
+  ; A footprint at least one texture unit wide filters out FBm and both
+  ; Windy fields. Wrinkled retains the unresolved mean, including Lerp.
+  %wide = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f {float 16.0, float 0.0, float 0.0}, 1
+  %filtered4 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 4, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %wide, i32 -1)
+  %fv4 = extractvalue %struct.Vec3f %filtered4, 0
+  %filtered_ok4 = call i1 @p6_near(float %fv4, float 0.0, float f0x358637BD)
+  call void @p6_check(i1 %filtered_ok4)
+  %filtered5 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 5, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %wide, i32 -1)
+  %fv5 = extractvalue %struct.Vec3f %filtered5, 0
+  %filtered_ok5 = call i1 @p6_near(float %fv5, float f0x3F133333, float f0x358637BD)
+  call void @p6_check(i1 %filtered_ok5)
+  %filtered6 = call %struct.Vec3f @pbrt_proc_tex_eval_rgb_diff(ptr %texs, i32 6, %struct.Vec3f %p3, %struct.Vec3f %up, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %wide, i32 -1)
+  %fv6 = extractvalue %struct.Vec3f %filtered6, 0
+  %filtered_ok6 = call i1 @p6_near(float %fv6, float 0.0, float f0x358637BD)
+  call void @p6_check(i1 %filtered_ok6)
 
   ; Check Fbm(4), Wrinkled(5), Windy(6), Marble(7), Dots(8), DirectionMix(9) all finite
   br label %chk_rest
@@ -1611,6 +1689,7 @@ test_lights:
   call void @p6_check(i1 %kpt6)
 
   call void @check_grazing_portal()
+  call void @check_clipped_portal()
 
   ; Check the same clipped distribution away from the center of the portal.
   %outpdf = call float @pbrt_light_pdf_li(ptr %lt, %struct.Vec3f %zero, %struct.Vec3f %zero, %struct.Vec3f %fwd, %struct.Vec3f %miss_d, i32 0)
@@ -2833,6 +2912,7 @@ entry:
   call void @t_p6_accel()
   call void @t_p6_shapes()
   call void @t_p6_mats()
+  call void @t_p6_image_scale()
   call void @t_p6_tex()
   call void @t_p6_cam_lights()
   call void @t_p6_nvdb_med()
@@ -2855,6 +2935,37 @@ entry:
     %struct.Vec3f {float 0.0, float 1.0, float 0.0},
     %struct.Vec3f {float 0.0, float 0.0, float 1.0} }, ptr @uniform_texel, ptr @uniform_sat }
 declare %struct.PortalSample @pbrt_portal_query(ptr, ptr, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, i1, i1, i1) nounwind memory(read)
+
+; A one-texel portal viewed through the exact [1/4, 3/4] angular window.
+; v4 samples each axis with (1-u)*lo + u*hi before converting to radians.
+@clipped_quad = private constant [4 x %struct.Vec3f] [
+  %struct.Vec3f { float -1.0, float -1.0, float 1.0 },
+  %struct.Vec3f { float -1.0, float 1.0, float 1.0 },
+  %struct.Vec3f { float 1.0, float 1.0, float 1.0 },
+  %struct.Vec3f { float 1.0, float -1.0, float 1.0 } ]
+
+define internal void @check_clipped_portal() nounwind {
+entry:
+  %s = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f { float f0x3F4F5E97, float f0x3F4A9993 }, %struct.Vec3f zeroinitializer, i1 true, i1 false, i1 false)
+  %w = extractvalue %struct.PortalSample %s, 0
+  %x = extractvalue %struct.Vec3f %w, 0
+  %y = extractvalue %struct.Vec3f %w, 1
+  %z = extractvalue %struct.Vec3f %w, 2
+  %pdf = extractvalue %struct.PortalSample %s, 1
+  %q = call %struct.PortalSample @pbrt_portal_query(ptr @unit_portal, ptr @clipped_quad, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.Vec3f %w, i1 false, i1 false, i1 false)
+  %eval = extractvalue %struct.PortalSample %q, 1
+  %x_ok = call i1 @p6_near(float %x, float f0x3EDBB079, float f0x33800000)
+  %y_ok = call i1 @p6_near(float %y, float f0x3ECC6056, float f0x33800000)
+  %z_ok = call i1 @p6_near(float %z, float f0x3F4F6E68, float f0x33800000)
+  %pdf_ok = call i1 @p6_near(float %pdf, float f0x3EF52380, float f0x35800000)
+  %agree = call i1 @p6_near(float %eval, float %pdf, float f0x35800000)
+  call void @p6_check(i1 %x_ok)
+  call void @p6_check(i1 %y_ok)
+  call void @p6_check(i1 %z_ok)
+  call void @p6_check(i1 %pdf_ok)
+  call void @p6_check(i1 %agree)
+  ret void
+}
 
 define internal void @check_grazing_portal() nounwind {
 entry:

@@ -239,6 +239,20 @@ static void make_octa_sphere_trimesh(Vec3f center, Float radius, i32 levels,
  * 1. Watertight Shared-Edge Triangle Test + Spherical Triangle Sampling
  * ============================================================================ */
 
+static void test_triangle_collapsed_uv_normal_derivatives(void) {
+    Vec3f p[] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    Vec3f n[] = {{0, 0, 1}, {0, 1, 0}, {1, 0, 0}};
+    Vec2f uv[3] = {};
+    i32 indices[] = {0, 1, 2};
+    PbrtTriangleMesh mesh = {.p = p, .n = n, .uv = uv, .indices = indices, .n_verts = 3, .n_tris = 1};
+    PbrtTriHit hit = {PBRT_F(0.5), PBRT_F(0.25), PBRT_F(0.25), PBRT_F(1.0)};
+    SurfaceInteraction si;
+    pbrt_triangle_interaction_from_hit(&mesh, 0, hit, 0, vec3(0, 0, 1), &si);
+    Vec3f du = si.shading.dndu, dv = si.shading.dndv;
+    EXPECT_TRUE(du.x == PBRT_F(0.5) && du.y == -PBRT_F(0.5) && du.z == -1);
+    EXPECT_TRUE(dv.x == -PBRT_F(0.5) && dv.y == PBRT_F(0.5) && dv.z == -1);
+}
+
 static void test_triangle_watertight_and_sampling(void) {
     /* 1a. Shared-edge watertightness across 4x4 grid (32 triangles) */
     PbrtTriangleMesh grid = {};
@@ -704,9 +718,13 @@ static void test_curves_and_568_fix(void) {
 #ifdef PBRT_FLOAT_AS_DOUBLE
                 EXPECT_TRUE(t == 0x1.56c1a2881f44ap+0);
                 EXPECT_TRUE(h.dpdu.x == 0x1.0c1ea3ed7dbcap+1);
+                EXPECT_TRUE(h.p_err.x == 0x1.691731e97d4dcp-3);
+                EXPECT_TRUE(h.p_err.y == 0x1.691731e97d4d8p-3);
 #else
                 EXPECT_TRUE(t == 0x1.56c1ap+0f);
                 EXPECT_TRUE(h.dpdu.x == 0x1.0c1ea4p+1f);
+                EXPECT_TRUE(h.p_err.x == 0x1.69174p-3f);
+                EXPECT_TRUE(h.p_err.y == 0x1.69173ap-3f);
 #endif
             }
         }
@@ -1373,6 +1391,43 @@ static void test_cwbvh8_vs_bruteforce(void) {
  * 6. 2-Level TLAS / BLAS Instancing Test (including negative-det handedness swap)
  * ============================================================================ */
 
+static void test_instance_point_bounds(void) {
+    Vec3f p[] = {vec3(0,0,1), vec3(1,0,1), vec3(0,1,1), vec3(1,1,1)};
+    i32 idx[] = {0,1,2, 1,3,2};
+    PbrtTriangleMesh mesh = { .p = p, .indices = idx, .n_verts = 4, .n_tris = 2 };
+    PbrtBVHBuilder bb;
+    pbrt_bvh_builder_init(&bb);
+    pbrt_bvh_builder_add_trimesh(&bb, &mesh, 10, -1, -1, -1, -1);
+    PbrtBVH blas = {};
+    EXPECT_TRUE(pbrt_bvh_build(&bb, &blas));
+    pbrt_bvh_builder_destroy(&bb);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float unit = 0x1p-50;
+#else
+    const Float unit = 0x1p-21f;
+#endif
+    // v4 offsets the inverse ray and rounds the transformed hit even at identity.
+    for (i32 i = 0; i <= 1; ++i) {
+        PbrtBVHInstance inst = { .blas = &blas, .render_from_obj = xf_translate(vec3(0,0,i)),
+                                 .material_override = -1, .area_light_override = -1 };
+        pbrt_bvh_builder_init(&bb);
+        pbrt_bvh_builder_add_instance(&bb, &inst);
+        PbrtBVH tlas = {};
+        EXPECT_TRUE(pbrt_bvh_build(&bb, &tlas));
+        pbrt_bvh_builder_destroy(&bb);
+        Ray r = ray_make(vec3(.25f, .25f, 2+i), vec3(0,0,-1), 0, -1);
+        SurfaceInteraction si = {};
+        Float t = 0;
+        EXPECT_TRUE(pbrt_bvh_intersect(&tlas, r, 8, nullptr, nullptr, 0, &si, &t));
+        EXPECT_TRUE(t == 1 - (i ? 1.5f : 1.f) * unit);
+        EXPECT_TRUE(si.p_err.z == (i ? 2.375f : 1.6875f) * unit);
+        EXPECT_TRUE(pbrt_bvh_intersect_p(&tlas, r, 8, nullptr, nullptr, 0));
+        EXPECT_TRUE(!pbrt_bvh_intersect_p(&tlas, r, .5f, nullptr, nullptr, 0));
+        pbrt_bvh_destroy(&tlas);
+    }
+    pbrt_bvh_destroy(&blas);
+}
+
 static void test_tlas_blas_instancing(void) {
     /* 1 BLAS: Loop-subdivided unit cube (48 tris) */
     PbrtTriangleMesh cube = {};
@@ -1992,6 +2047,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(fp64_high_offset_precision);
 #endif
     TEST_RUN(bvh_allocation_guards);
+    TEST_RUN(triangle_collapsed_uv_normal_derivatives);
     TEST_RUN(triangle_watertight_and_sampling);
     TEST_RUN(analytic_shapes_and_blp);
     TEST_RUN(curves_and_568_fix);
@@ -1999,6 +2055,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(cwbvh8_worker_order);
     TEST_RUN(cwbvh8_vs_bruteforce);
     TEST_RUN(cwbvh8_slab_cancellation);
+    TEST_RUN(instance_point_bounds);
     TEST_RUN(tlas_blas_instancing);
     TEST_RUN(bvh_probe_bssrdf);
     TEST_RUN(bvh_probe_reservoir);

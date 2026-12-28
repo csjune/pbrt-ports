@@ -265,6 +265,47 @@ done:
     pbrt_scene_destroy(&scenes[1]);
 }
 
+static void test_camera_matrix_order(void) {
+    /* v4 transposes a Transform, including its already-computed inverse. */
+    const char *src =
+        "Transform [ -0.999887 0.00390257 0.0145262 0 0 0.965755 -0.259457 0 "
+        "0.0150413 0.259428 0.965645 0 0.146624 -9.36998 28.765 1 ]\n"
+        "Camera \"perspective\"\nWorldBegin\nShape \"sphere\"\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "matrix.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    Float x = xf_point(&scene.render_from_world, vec3(0, 0, 0)).x;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_NEAR_F32(x, 0x1.e09bb55673a7fp-3, 1e-14);
+#else
+    EXPECT_TRUE(x == 0x1.e09bb4p-3f);
+#endif
+    pbrt_scene_destroy(&scene);
+}
+
+static void test_concat_transform_rounding(void) {
+    /* The inverse shear accumulates the three camera translations in order. */
+    const char *src =
+        "Translate -0.2 -0.5 0.6\n"
+        "ConcatTransform [ 1 0 0 0 -1 1 0 0 -1 0 1 0 0 0 0 1 ]\n"
+        "Camera \"perspective\"\nWorldBegin\nShape \"sphere\"\n";
+    PbrtSceneOptions opts = pbrt_scene_options_default();
+    PbrtScene scene = {};
+    PbrtParseError err = {};
+    bool ok = pbrt_scene_build_string(src, strlen(src), "concat.pbrt", &opts, &scene, &err);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(scene.render_from_world.m.m[0][3] == -0x1.9999999999998p-4);
+#else
+    EXPECT_TRUE(scene.render_from_world.m.m[0][3] == -0x1.99999p-4f);
+#endif
+    pbrt_scene_destroy(&scene);
+}
+
 static void test_synthetic_cornell_and_queries(void) {
     PbrtSceneOptions opts = pbrt_scene_options_default();
     PbrtScene scene = {};
@@ -291,6 +332,13 @@ static void test_synthetic_cornell_and_queries(void) {
     EXPECT_TRUE(scene.bvh != nullptr);
     EXPECT_TRUE(scene.n_blas >= 1);
     EXPECT_EQ_I64(scene.n_instances, 2);
+    /* The prototype already contains the camera translation (+10 Z).
+       The instance transform should only translate by the declared +1. */
+    EXPECT_TRUE(scene.bvh && scene.bvh->n_hot_instances == 2);
+    if (scene.bvh && scene.bvh->n_hot_instances == 2) {
+        for (i32 i = 0; i < 2; ++i)
+            EXPECT_TRUE(scene.bvh->hot_instances[i].render_from_obj.m.m[2][3] == 1);
+    }
     EXPECT_EQ_I64(scene.n_lights, 5); /* inf + dist + point + spot + ceiling BLP */
     EXPECT_EQ_I64(scene.n_infinite_lights, 1);
     EXPECT_EQ_I64(scene.media.count, 3);
@@ -922,6 +970,8 @@ int c_main(int argc, char **argv) {
 
     if (!filter || c_streq(filter, "synth")) {
         TEST_RUN(synthetic_cornell_and_queries);
+        TEST_RUN(camera_matrix_order);
+        TEST_RUN(concat_transform_rounding);
         TEST_RUN(compact_triangle_positions);
         TEST_RUN(inline_normal_weights);
         TEST_RUN(ptex_texture_scene);

@@ -1342,8 +1342,8 @@ pub const HairBxDFData = struct {
     mp_small: FloatMask4 = @splat(false),
     gamma_o: Float = 0.0,
     cos_go: Float = 1.0,
-    inv_s: Float = 0.0,
-    inv_norm_s: Float = 0.0,
+    logistic_scale: Float = 0.0,
+    logistic_mass: Float = 0.0,
 
     pub fn sigmaAFromConcentration(ce: Float, cp: Float, swl: *const SampledWavelengths) SampledSpectrum {
         return hairSigmaAFromConcentration(ce, cp, swl);
@@ -1393,7 +1393,7 @@ inline fn hairMp4(hd: *const HairBxDFData, cos_ti: Float, sin_ti: Float, cos_to:
     const asym = a4 + @as(Float4, @splat(0.5)) * (lg4 - @as(Float4, @splat(1.83787706640934548356)) + @as(Float4, @splat(0.125)) * inv_a);
     const log_i0 = @select(Float, gt12, asym, lg4);
 
-    const arg_s = log_i0 - b4 - hd.inv_v + @as(Float4, @splat(0.6931)) + hd.mp_c;
+    const arg_s = log_i0 - b4 - hd.inv_v + @as(Float4, @splat(@as(f32, 0.6931))) + hd.mp_c;
     const arg_l = -b4;
     const arg = @select(Float, hd.mp_small, arg_s, arg_l);
     const e4 = vm.fastExp4(arg);
@@ -1404,16 +1404,21 @@ inline fn hairMp4(hd: *const HairBxDFData, cos_ti: Float, sin_ti: Float, cos_to:
 
 /// 4-lobe azimuthal scattering Np[0..2] + 1/(2*pi) for lobe 3 in one SIMD pass.
 inline fn hairNp4(hd: *const HairBxDFData, phi: Float, gamma_t: Float) Float4 {
-    const step = 2.0 * gamma_t + types.pi;
-    const neg2go = -2.0 * hd.gamma_o;
     const idx = Float4{ 0.0, 1.0, 2.0, 0.0 };
-    const phip = idx * @as(Float4, @splat(step)) + @as(Float4, @splat(neg2go));
-    const dp = @as(Float4, @splat(phi)) - phip;
-    const turns = @floor((dp + @as(Float4, @splat(types.pi))) * @as(Float4, @splat(types.inv_2pi)));
-    const d = dp - turns * @as(Float4, @splat(2.0 * types.pi));
-    const e4 = m.cfExp4(-@abs(d) / @as(Float4, @splat(hd.s)));
+    const pi: Float4 = @splat(types.pi);
+    const two_pi = pi + pi;
+    const phip = idx * @as(Float4, @splat(2.0 * gamma_t)) - @as(Float4, @splat(2.0 * hd.gamma_o)) + idx * pi;
+    var d = @as(Float4, @splat(phi)) - phip;
+    // Subtract individual turns as in HairBxDF::Np. The most distant
+    // lobe can be up to 7 pi away.
+    inline for (0..3) |_| {
+        d = @select(Float, d > pi, d - two_pi, d);
+        d = @select(Float, d < -pi, d + two_pi, d);
+    }
+    const scale: Float4 = @splat(hd.logistic_scale);
+    const e4 = m.cfExp4(-@abs(d) / scale);
     const ope = @as(Float4, @splat(1.0)) + e4;
-    var np4 = (e4 * @as(Float4, @splat(hd.inv_norm_s))) / (ope * ope);
+    var np4 = (e4 / (scale * (ope * ope))) / @as(Float4, @splat(hd.logistic_mass));
     np4[3] = types.inv_2pi;
     return np4;
 }
@@ -1427,7 +1432,7 @@ fn hairAp(cos_to: Float, eta: Float, cos_go: Float, t_att: SampledSpectrum) [4]S
     out[1] = t_att * spec.specSplat(types.fsqr(1.0 - f_val));
     out[2] = out[1] * t_att * f_v;
     const denom = spec.specSplat(1.0) - t_att * f_v;
-    out[3] = spec.specSafeDiv(out[2] * t_att * f_v, denom);
+    out[3] = spec.specSafeDiv(out[2] * f_v * t_att, denom);
     return out;
 }
 
@@ -1457,6 +1462,26 @@ fn hairScaleTilt(hd: *const HairBxDFData, p: usize, sin_to: Float, cos_to: Float
     return .{ .sin_tp = sin_tp, .cos_tp = m.cfFabs(cos_tp) };
 }
 
+fn hairPathLength(hd: *const HairBxDFData, sin_to: Float, cos_to: Float, out_gamma_t: ?*Float) Float {
+    const sin_tt = sin_to / hd.eta;
+    const cos_tt = m.cfSafeSqrt(1.0 - sin_tt * sin_tt);
+    const etap: Float = if (cos_to > 0.0) (m.cfSafeSqrt(hd.eta * hd.eta - sin_to * sin_to) / cos_to) else types.inf;
+    const sin_gt = hd.h / etap;
+    const cos_gt = m.cfSafeSqrt(1.0 - sin_gt * sin_gt);
+    if (out_gamma_t) |gt| gt.* = m.cfSafeAsin(sin_gt);
+
+    return if (cos_tt > 0.0) (2.0 * cos_gt / cos_tt) else types.inf;
+}
+
+fn hairAttenuation(hd: *const HairBxDFData, path_c: Float, cos_to: Float) [4]SampledSpectrum {
+    var t_att: SampledSpectrum = undefined;
+    inline for (0..4) |k| {
+        const sa = hd.sigma_a[k];
+        t_att[k] = if (sa == 0.0 or path_c == 0.0) 1.0 else m.cfExp(-sa * path_c);
+    }
+    return hairAp(cos_to, hd.eta, hd.cos_go, t_att);
+}
+
 fn hairComputeApAndPdf(
     hd: *const HairBxDFData,
     sin_to: Float,
@@ -1465,33 +1490,38 @@ fn hairComputeApAndPdf(
     ap_out: *[4]SampledSpectrum,
     ap_pdf_out: ?*[4]Float,
 ) void {
-    const sin_tt = sin_to / hd.eta;
-    const cos_tt = m.cfSafeSqrt(1.0 - sin_tt * sin_tt);
-    const etap: Float = if (cos_to > 0.0) (m.cfSafeSqrt(hd.eta * hd.eta - sin_to * sin_to) / cos_to) else types.inf;
-    const sin_gt = hd.h / etap;
-    const cos_gt = m.cfSafeSqrt(1.0 - sin_gt * sin_gt);
-    if (out_gamma_t) |gt| gt.* = m.cfSafeAsin(sin_gt);
-
-    const path_c: Float = if (cos_tt > 0.0) (2.0 * cos_gt / cos_tt) else types.inf;
-    var t_att: SampledSpectrum = undefined;
-    inline for (0..4) |k| {
-        const sa = hd.sigma_a[k];
-        t_att[k] = if (sa == 0.0 or path_c == 0.0) 1.0 else m.cfExp(-sa * path_c);
-    }
-    ap_out.* = hairAp(cos_to, hd.eta, hd.cos_go, t_att);
-    if (ap_pdf_out) |ap_pdf| {
-        const y0 = spec.specAvg(ap_out[0]);
-        const y1 = spec.specAvg(ap_out[1]);
-        const y2 = spec.specAvg(ap_out[2]);
-        const y3 = spec.specAvg(ap_out[3]);
-        const sum_y = y0 + y1 + y2 + y3;
-        if (sum_y > 0.0) {
-            const inv_sy = 1.0 / sum_y;
-            ap_pdf.* = .{ y0 * inv_sy, y1 * inv_sy, y2 * inv_sy, y3 * inv_sy };
-        } else {
-            ap_pdf.* = .{ 0.25, 0.25, 0.25, 0.25 };
+    const path = hairPathLength(hd, sin_to, cos_to, out_gamma_t);
+    ap_out.* = hairAttenuation(hd, path, cos_to);
+    if (ap_pdf_out) |pdf| {
+        // ApPDF recovers the sine from cos(theta_o) before evaluating
+        // attenuation. Use the same weights for selection and remapping.
+        const sin_pdf = m.cfSafeSqrt(1.0 - cos_to * cos_to);
+        const pdf_path = hairPathLength(hd, sin_pdf, cos_to, null);
+        const ap = if (pdf_path == path) ap_out.* else hairAttenuation(hd, pdf_path, cos_to);
+        var sum: Float = 0;
+        inline for (0..4) |i| {
+            pdf[i] = spec.specAvg(ap[i]);
+            sum += pdf[i];
+        }
+        inline for (0..4) |i| {
+            pdf[i] = if (sum > 0) pdf[i] / sum else 0.25;
         }
     }
+}
+
+fn hairValue(ap: *const [4]SampledSpectrum, mp: Float4, np: Float4, wi: Vec3) SampledSpectrum {
+    var f = spec.specZero();
+    inline for (0..3) |p| {
+        f += ap[p] * spec.specSplat(mp[p]) * spec.specSplat(np[p]);
+    }
+    f += ap[3] * spec.specSplat(mp[3]) / spec.specSplat(2.0 * types.pi);
+    const abs_ct = vm.absCosTheta(wi);
+    return if (abs_ct > 0.0) f / spec.specSplat(abs_ct) else f;
+}
+
+fn hairDensity(weights: [4]Float, mp: Float4, np: Float4) Float {
+    const v = mp * @as(Float4, weights) * np;
+    return v[0] + v[1] + v[2] + v[3];
 }
 
 /// Unified single-pass SIMD4 Hair evaluator for f, pdf, or fused f_and_pdf.
@@ -1514,18 +1544,10 @@ fn hairEvalCore(
     var ap_pdf: [4]Float = undefined;
     hairComputeApAndPdf(hd, sin_to, cos_to, &gamma_t, &ap, if (out_pdf != null) &ap_pdf else null);
 
-    const k4 = hairMp4(hd, cos_ti, sin_ti, cos_to, sin_to) * hairNp4(hd, phi_i - phi_o, gamma_t);
-
-    if (out_f) |fp| {
-        var fsum = ap[0] * spec.specSplat(k4[0]) + ap[1] * spec.specSplat(k4[1]) +
-            ap[2] * spec.specSplat(k4[2]) + ap[3] * spec.specSplat(k4[3]);
-        const abs_ct = vm.absCosTheta(wi);
-        if (abs_ct > 0.0) fsum = fsum * spec.specSplat(1.0 / abs_ct);
-        fp.* = fsum;
-    }
-    if (out_pdf) |pp| {
-        pp.* = k4[0] * ap_pdf[0] + k4[1] * ap_pdf[1] + k4[2] * ap_pdf[2] + k4[3] * ap_pdf[3];
-    }
+    const mp = hairMp4(hd, cos_ti, sin_ti, cos_to, sin_to);
+    const np = hairNp4(hd, phi_i - phi_o, gamma_t);
+    if (out_f) |fp| fp.* = hairValue(&ap, mp, np, wi);
+    if (out_pdf) |pp| pp.* = hairDensity(ap_pdf, mp, np);
 }
 
 fn hairF(hd: *const HairBxDFData, wo: Vec3, wi: Vec3) SampledSpectrum {
@@ -1569,14 +1591,11 @@ fn hairSampleF(hd: *const HairBxDFData, wo: Vec3, uc_in: Float, u: Vec2) BSDFSam
     const sc = m.cfSincos(phi_i);
     const wi = Vec3.init(sin_ti, cos_ti * sc.c, cos_ti * sc.s);
 
-    // Reuse already-computed ap[4], ap_pdf[4], sin_ti, cos_ti, gamma_t, dphi for BOTH f and pdf!
-    const k4 = hairMp4(hd, cos_ti, sin_ti, cos_to, sin_to) * hairNp4(hd, dphi, gamma_t);
-    const pdf_val = k4[0] * ap_pdf[0] + k4[1] * ap_pdf[1] + k4[2] * ap_pdf[2] + k4[3] * ap_pdf[3];
-    var fsum = ap[0] * spec.specSplat(k4[0]) + ap[1] * spec.specSplat(k4[1]) +
-        ap[2] * spec.specSplat(k4[2]) + ap[3] * spec.specSplat(k4[3]);
-    const abs_ct = vm.absCosTheta(wi);
-    if (abs_ct > 0.0) fsum = fsum * spec.specSplat(1.0 / abs_ct);
-
+    const mp = hairMp4(hd, cos_ti, sin_ti, cos_to, sin_to);
+    // Evaluate the density at the sampled azimuth and f at the actual wi.
+    const pdf_val = hairDensity(ap_pdf, mp, hairNp4(hd, dphi, gamma_t));
+    const phi = m.cfAtan2(wi.z, wi.y) - phi_o;
+    const fsum = hairValue(&ap, mp, hairNp4(hd, phi, gamma_t), wi);
     return BSDFSample.make(fsum, wi, pdf_val, BxDFFlags.glossy_reflection, 1.0, false);
 }
 
@@ -1592,9 +1611,10 @@ pub fn hairSigmaAFromConcentration(ce: Float, cp: Float, swl: *const SampledWave
 pub fn hairSigmaAFromReflectance(c: SampledSpectrum, beta_n: Float) SampledSpectrum {
     const b2 = beta_n * beta_n;
     const b3 = b2 * beta_n;
-    const b4 = b3 * beta_n;
+    const b4 = b2 * b2;
     const b5 = b4 * beta_n;
-    const inv_denom = 1.0 / (5.969 - 0.215 * beta_n + 2.532 * b2 - 10.73 * b3 + 5.574 * b4 + 0.245 * b5);
+    const denom = @as(f32, 5.969) - @as(f32, 0.215) * beta_n + @as(f32, 2.532) * b2 -
+        @as(f32, 10.73) * b3 + @as(f32, 5.574) * b4 + @as(f32, 0.245) * b5;
     var res: SampledSpectrum = undefined;
     inline for (0..4) |k| {
         var ck = c[k];
@@ -1602,7 +1622,7 @@ pub fn hairSigmaAFromReflectance(c: SampledSpectrum, beta_n: Float) SampledSpect
             res[k] = if (ck < 0.0) 0.0 else types.inf;
         } else {
             if (ck > 1.0) ck = 1.0;
-            const q = m.cfLog(ck) * inv_denom;
+            const q = m.cfLog(ck) / denom;
             res[k] = q * q;
         }
     }
@@ -1977,9 +1997,9 @@ pub const BxDF = union(enum) {
         const bm = hd.beta_m;
         const bm2 = bm * bm;
         const bm4 = bm2 * bm2;
-        const bm8 = bm4 * bm4;
-        const bm20 = bm8 * bm8 * bm4;
-        hd.v[0] = types.fsqr(0.726 * bm + 0.812 * bm2 + 3.7 * bm20);
+        // Pow<20> and Pow<22> in v4 square the fifth power first.
+        const bm10 = types.fsqr(bm4 * bm);
+        hd.v[0] = types.fsqr(@as(f32, 0.726) * bm + @as(f32, 0.812) * bm2 + @as(f32, 3.7) * types.fsqr(bm10));
         hd.v[1] = 0.25 * hd.v[0];
         hd.v[2] = 4.0 * hd.v[0];
         hd.v[3] = hd.v[2];
@@ -1987,10 +2007,9 @@ pub const BxDF = union(enum) {
         const bn = hd.beta_n;
         const bn2 = bn * bn;
         const bn4 = bn2 * bn2;
-        const bn8 = bn4 * bn4;
-        const bn22 = bn8 * bn8 * bn4 * bn2;
-        const sqrt_pi_over_8: Float = 0.626657069;
-        hd.s = sqrt_pi_over_8 * (0.265 * bn + 1.194 * bn2 + 5.372 * bn22);
+        const bn11 = types.fsqr(bn4 * bn) * bn;
+        const sqrt_pi_over_8: Float = @as(f32, 0.626657069);
+        hd.s = sqrt_pi_over_8 * (@as(f32, 0.265) * bn + @as(f32, 1.194) * bn2 + @as(f32, 5.372) * types.fsqr(bn11));
 
         hd.sin2k_alpha[0] = m.cfSin(vm.radians(alpha_deg));
         hd.cos2k_alpha[0] = m.cfSafeSqrt(1.0 - types.fsqr(hd.sin2k_alpha[0]));
@@ -2014,12 +2033,12 @@ pub const BxDF = union(enum) {
         }
         hd.gamma_o = m.cfSafeAsin(hd.h);
         hd.cos_go = m.cfSafeSqrt(1.0 - hd.h * hd.h);
-        const s_safe = types.fmax(hd.s, 1e-6);
-        hd.inv_s = 1.0 / s_safe;
+        const s_safe: Float = if (hd.s > 0) hd.s else 1e-6;
+        hd.logistic_scale = s_safe;
         const pa = sampling.invertLogisticSample(-types.pi, s_safe);
         const pb = sampling.invertLogisticSample(types.pi, s_safe);
         const span = pb - pa;
-        hd.inv_norm_s = if (span > 1e-30) (1.0 / (s_safe * span)) else 0.0;
+        hd.logistic_mass = span;
         return .{ .hair = hd };
     }
 
@@ -2564,6 +2583,13 @@ test "BxDF Diffuse, Conductor, Dielectric, ThinDielectric, CoatedDiffuse, Hair c
     const swl_h = spec.sampleVisibleWavelengths(0.25);
     const sa_conc = hairSigmaAFromConcentration(0.5, 0.2, &swl_h);
     const sa_refl = hairSigmaAFromReflectance(spec.specMake(0.4, 0.25, 0.15, 0.1), 0.3);
+    // v4 powers and the color-to-absorption conversion.
+    const rough = BxDF.initHair(0, 1.55, sa_conc, @as(f32, 0.96), @as(f32, 0.96), 2);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0x1.2fb44ac1265e6p3 else 0x1.2fb44cp3), rough.hair.v[0]);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0x1.1c3278373e404p1 else 0x1.1c327ap1), rough.hair.s);
+    const gray = hairSigmaAFromReflectance(spec.specMake(0.5, 0.125, 0.5, 0.125), 0.5);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0x1.0358cb785d483p-6 else 0x1.0358dp-6), gray[0]);
+    try t.expectEqual(@as(Float, if (types.float_as_double) 0x1.23c3e4e768f13p-3 else 0x1.23c3e8p-3), gray[1]);
     inline for (0..4) |lane| {
         try t.expect(sa_conc[lane] >= 0.0 and m.cfIsfinite(sa_conc[lane]));
         try t.expect(sa_refl[lane] >= 0.0 and m.cfIsfinite(sa_refl[lane]));
@@ -2579,6 +2605,21 @@ test "BxDF Diffuse, Conductor, Dielectric, ThinDielectric, CoatedDiffuse, Hair c
     const nf = BxDF.initNormalizedFresnel(1.3);
     const nfs = nf.sampleF(wo, 0.5, u, .radiance, BxDFReflTransFlags.all);
     try t.expect(nfs.valid and nfs.pdf > 0.0 and nfs.f[0] > 0.0);
+}
+
+test "HairBxDF remaps the residual lobe as in v4" {
+    const t = std.testing;
+    const hair = BxDF.initHair(0, @as(f32, 1.55), spec.specSplat(@as(f32, 0.2)), 0.25, @as(f32, 0.3), 2);
+    const wo = Vec3.init(@as(f32, 0.6), 0, @as(f32, 0.8));
+    const bs = hair.sampleF(wo, @as(f32, 0.999), Vec2.init(0.375, 0.625), .radiance, BxDFReflTransFlags.all);
+    const z: Float = if (types.float_as_double) 0.275721101047 else 0.275287867;
+    const f: Float = if (types.float_as_double) 0.000682247732 else 0.000680743775;
+    const pdf: Float = if (types.float_as_double) 0.000287403765 else 0.000286320021;
+    try t.expect(bs.valid);
+    try t.expectApproxEqAbs(z, bs.wi.z, 3e-6);
+    try t.expectApproxEqRel(f, bs.f[0], 1e-4);
+    try t.expectApproxEqRel(pdf, bs.pdf, 1e-4);
+    try t.expectEqual(hair.f(wo, bs.wi, .radiance)[0], bs.f[0]);
 }
 
 test "MeasuredBxDFData binary tensor_file loader and evaluation" {

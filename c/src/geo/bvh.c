@@ -2927,12 +2927,7 @@ PBRT_INLINE u32 eval_cwbvh8_node_fast(
 PBRT_INLINE Ray transform_hot_instance_ray(const PbrtBVH *bvh, const PbrtHotInstance *inst, Ray r,
                                            Float cur_tmax, Float *out_tmax_obj, Float *out_dt,
                                            Transform *out_xf) {
-    if (inst->flags & 1u) {
-        *out_tmax_obj = cur_tmax;
-        *out_dt = PBRT_F(0.0);
-        if (out_xf) *out_xf = inst->render_from_obj;
-        return r;
-    }
+    // Even an identity instance offsets the ray by its position uncertainty.
     Transform xf_local;
     const Transform *xf = (inst->flags & 2u)
         ? (xf_local = pbrt_anim_xf_interpolate(&bvh->anim_xforms[inst->anim_idx], r.time), &xf_local)
@@ -3066,11 +3061,8 @@ static bool intersect_generic_prim(const PbrtBVH *bvh, PbrtPrimRef ref, Ray ray,
         Float t_world = t_obj + dt;
         if (!(t_world <= *cur_tmax)) return false;
         *cur_tmax = t_world;
-        if (inst->flags & 1u) {
-            *out_si = inst_si;
-        } else {
-            *out_si = xf_surface_interaction(&inst_xf, &inst_si);
-        }
+        *out_si = xf_surface_interaction(&inst_xf, &inst_si);
+        pbrt_round_hit_bounds(&out_si->p, &out_si->p_err);
         if (inst->material_override >= 0)   out_si->material_id   = inst->material_override;
         if (inst->area_light_override >= 0) out_si->area_light_id = inst->area_light_override;
         if (inst->has_medium_override) {
@@ -3246,11 +3238,8 @@ PBRT_NOINLINE static void bvh_leaf_ext_closest(
                     *cur_tmax = t_world;
                     hit->kind = BVH_HIT_MATERIALIZED;
                     if (out_si) {
-                        if (inst->flags & 1u) {
-                            *out_si = inst_si;
-                        } else {
-                            *out_si = xf_surface_interaction(&inst_xf, &inst_si);
-                        }
+                        *out_si = xf_surface_interaction(&inst_xf, &inst_si);
+                        pbrt_round_hit_bounds(&out_si->p, &out_si->p_err);
                         if (inst->material_override >= 0)   out_si->material_id   = inst->material_override;
                         if (inst->area_light_override >= 0) out_si->area_light_id = inst->area_light_override;
                         if (inst->has_medium_override) {

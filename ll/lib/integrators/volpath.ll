@@ -22,7 +22,8 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtMedium = type {
   i32, %struct.Transform, %struct.Bounds3f,
@@ -211,7 +212,7 @@ declare i32 @pbrt_medium_nvdb_ratio_track_achrom(ptr, %struct.Vec3f, %struct.Vec
 declare i32 @pbrt_medium_nvdb_delta_track_achrom(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, ptr, ptr)
 declare i32 @pbrt_medium_nvdb_delta_track_achrom_emit(ptr, %struct.Vec3f, %struct.Vec3f, float, float, ptr, ptr, ptr, <4 x float>, i32, <4 x float>, float, ptr, ptr, ptr, ptr)
 
-declare i32 @pbrt_mat_is_pure_delta_reg(ptr, i32, i32, i32)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare i32 @pbrt_dielectric_is_smooth_reg(ptr, i32)
 declare <4 x float> @pbrt_dielectric_f_and_pdf_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, i32, float, i32, ptr)
 declare %struct.BSDFSample @pbrt_dielectric_sample_world_reg(ptr, %struct.Vec3f, %struct.Vec3f, %struct.Vec3f, float, %struct.Vec2f, i32, float, i32)
@@ -305,26 +306,6 @@ entry:
 }
 
 declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
-
-define internal i32 @volpath_mat_is_pure_delta_fast(ptr readonly captures(none) %mats, i32 %n_mats, i32 %mat_id, i32 %mk, i32 %do_reg) nounwind memory(read) alwaysinline {
-entry:
-  switch i32 %mk, label %ret0 [
-    i32 1, label %chk_c
-    i32 2, label %slow
-    i32 8, label %ret1
-    i32 9, label %slow
-  ]
-chk_c:
-  %is_r = icmp ne i32 %do_reg, 0
-  br i1 %is_r, label %ret0, label %slow
-slow:
-  %r = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %do_reg)
-  ret i32 %r
-ret1:
-  ret i32 1
-ret0:
-  ret i32 0
-}
 
 ; Tag Material "interface" (kind == 6) / null-material spheres with bit 1 of swaps_handedness
 ; so shapes.ll can skip atan2f, acosf, dpdu/dpdv, and normalize(p_s) during traversal.
@@ -1701,7 +1682,11 @@ after_term_sec:
   %ht2 = and i1 %is_cd_t, %ht2_v
   %ht01 = or i1 %ht0, %ht1
   %ht012 = or i1 %ht01, %ht2
-  %has_tex = or i1 %ht012, %has_bm
+  %layer_flags_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp_chk, i64 0, i32 25
+  %layer_flags = load i32, ptr %layer_flags_p, align 4
+  %ht_layer = icmp ne i32 %layer_flags, 0
+  %ht_all = or i1 %ht012, %ht_layer
+  %has_tex = or i1 %ht_all, %has_bm
   br i1 %live_diff, label %project_diffs, label %uvd_approx
 project_diffs:
   %projected = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %ray_diff)
@@ -1755,7 +1740,7 @@ chk_delta_sss:
   %id_sss = call i32 @pbrt_dielectric_is_smooth_reg(ptr %mp_chk, i32 %do_reg)
   br label %after_delta_chk
 chk_delta_std:
-  %id_std = call i32 @volpath_mat_is_pure_delta_fast(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %mk_chk, i32 %do_reg)
+  %id_std = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %do_reg, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs)
   br label %after_delta_chk
 after_delta_chk:
   %is_delta_i = phi i32 [ %id_sss, %chk_delta_sss ], [ %id_std, %chk_delta_std ]

@@ -415,13 +415,13 @@ static bool parse_spd_file(const char *resolved_path, Float **out_pairs, i32 *ou
     return true;
 }
 
-/* Parse PBRT column-major 16-float array into row-major Transform (exact Transpose matching v4). */
+/* v4 constructs the Transform before transposing the input. Inverting
+ * the transposed matrix instead rounds camera origins differently. */
 static Transform xf_from_pbrt_m16(const Float tr[16]) {
-    Mat4 m;
-    for (i32 col = 0; col < 4; ++col)
-        for (i32 row = 0; row < 4; ++row)
-            m.m[row][col] = tr[col * 4 + row];
-    return xf_from_mat4(m);
+    Mat4 raw;
+    memcpy(raw.m, tr, sizeof(raw.m));
+    Transform t = xf_from_mat4(raw);
+    return xf_from_pair(mat4_transpose(t.m), mat4_transpose(t.m_inv));
 }
 
 static bool xf_equal(const Transform *a, const Transform *b) {
@@ -464,6 +464,7 @@ typedef struct MipmapCacheEntry {
     PbrtWrapMode   wrap;
     Float            max_aniso;
     PbrtMIPMap     mm;
+    bool           normal_map;
     bool           ok;
     i32            store_mm_id;
 } MipmapCacheEntry;
@@ -850,13 +851,14 @@ static i32 cache_reg_raw_img(SceneBuilder *b, const char *raw_path, PbrtFileLoc 
 
 static i32 cache_reg_mipmap(SceneBuilder *b, const char *raw_path, PbrtFileLoc loc,
                             CImgEncoding enc, Float gamma, PbrtFilterMode filter,
-                            PbrtWrapMode wrap, Float max_aniso) {
+                            PbrtWrapMode wrap, Float max_aniso, bool normal_map) {
     i32 raw_id = cache_reg_raw_img(b, raw_path, loc, enc, gamma, false);
     if (raw_id < 0) return -1;
 
     char key[128];
     i32 aniso_i = (i32)cf_rint(max_aniso * PBRT_F(100.0));
-    (void)c_snprintf(key, sizeof(key), "%d|%d|%d|%d", raw_id, (i32)filter, (i32)wrap, aniso_i);
+    (void)c_snprintf(key, sizeof(key), "%d|%d|%d|%d|%d", raw_id, (i32)filter,
+                     (i32)wrap, aniso_i, (i32)normal_map);
 
     i32 existing = simap_find(&b->mm_cache_map, key);
     if (existing >= 0) return existing;
@@ -875,6 +877,7 @@ static i32 cache_reg_mipmap(SceneBuilder *b, const char *raw_path, PbrtFileLoc l
         .filter      = filter,
         .wrap        = wrap,
         .max_aniso   = max_aniso,
+        .normal_map  = normal_map,
         .ok          = false,
         .store_mm_id = -1,
     };
@@ -979,15 +982,31 @@ static i32 cache_reg_bsdf(SceneBuilder *b, const char *raw_path, PbrtFileLoc loc
  * 5. Graphics State Stack & Phase 1 Parser Callbacks
  * ============================================================================ */
 
+/* v4's Transform composition accumulates the four columns with FMA,
+ * from left to right. Keep this order for scene and instance transforms:
+ * the rounded matrix determines both the vertices and the next CTM. */
+static Mat4 scene_matrix_product(Mat4 a, Mat4 b) {
+    Mat4 result = {};
+    for (i32 i = 0; i < 4; ++i)
+        for (i32 k = 0; k < 4; ++k)
+            for (i32 j = 0; j < 4; ++j)
+                result.m[i][j] = cf_fma(a.m[i][k], b.m[k][j], result.m[i][j]);
+    return result;
+}
+
+static Transform scene_compose(Transform a, Transform b) {
+    return xf_from_pair(scene_matrix_product(a.m, b.m), scene_matrix_product(b.m_inv, a.m_inv));
+}
+
 static void gs_apply_xform(GraphicsState *gs, Transform t, bool replace) {
     if (gs->active_xform_bits & 1u)
-        gs->ctm[0] = replace ? t : xf_compose(gs->ctm[0], t);
+        gs->ctm[0] = replace ? t : scene_compose(gs->ctm[0], t);
     if (gs->active_xform_bits & 2u)
-        gs->ctm[1] = replace ? t : xf_compose(gs->ctm[1], t);
+        gs->ctm[1] = replace ? t : scene_compose(gs->ctm[1], t);
 }
 
 static Transform builder_render_from_obj(const SceneBuilder *b, i32 idx) {
-    return xf_from_mat4(mat4_mul(b->render_from_world.m, b->gs.ctm[idx].m));
+    return xf_from_mat4(scene_matrix_product(b->render_from_world.m, b->gs.ctm[idx].m));
 }
 
 static bool builder_gs_is_animated(const SceneBuilder *b) {
@@ -1310,7 +1329,7 @@ static void cb_texture(void *user, const char *name, const char *type, const cha
             PbrtWrapMode wm = parse_tex_wrap_mode(
                 pbrt_param_get_one_string(&merged, "wrap", "repeat"));
             Float max_aniso = pbrt_param_get_one_float(&merged, "maxanisotropy", PBRT_F(8.0));
-            mm_id = cache_reg_mipmap(b, fn, loc, enc, gamma, fm, wm, max_aniso);
+            mm_id = cache_reg_mipmap(b, fn, loc, enc, gamma, fm, wm, max_aniso, false);
         }
     } else if (c_streq(texname, "ptex")) {
         const char *fn = pbrt_param_get_one_string(&merged, "filename", "");
@@ -1344,7 +1363,7 @@ static i32 add_pending_material(SceneBuilder *b, const char *named_key, const ch
     const char *nmap_fn = pbrt_param_get_one_string(&merged, "normalmap", "");
     if (nmap_fn && nmap_fn[0]) {
         normal_mm_id = cache_reg_mipmap(b, nmap_fn, loc, CIMG_ENC_LINEAR, PBRT_F(1.0),
-                                        PBRT_FILTER_BILINEAR, PBRT_WRAP_REPEAT, PBRT_F(1.0));
+                                        PBRT_FILTER_BILINEAR, PBRT_WRAP_REPEAT, PBRT_F(1.0), true);
     }
 
     i32 bsdf_id = -1;
@@ -1834,8 +1853,8 @@ static void cb_shape(void *user, const char *name, const PbrtParamList *params, 
     }
 
     const bool is_anim_world = (b->active_proto < 0) && builder_gs_is_animated(b);
-    /* Shapes inside ObjectBegin use local ctm[0] (instance applies render_from_world * ctm_inst). */
-    Transform world_xf = (b->active_proto >= 0) ? xf_from_mat4(b->gs.ctm[0].m) : builder_render_from_obj(b, 0);
+    /* v4 stores the prototype in render space, just like a top-level shape. */
+    Transform world_xf = builder_render_from_obj(b, 0);
     const bool wrap_in_proto = is_anim_world;
     Transform xf = wrap_in_proto ? xf_identity() : world_xf;
     bool rev = b->gs.reverse_orientation;
@@ -2032,18 +2051,20 @@ static void cb_object_instance(void *user, const char *name, PbrtFileLoc loc) {
         builder_warn(b, loc, "ObjectInstance \"%s\" not defined", name);
         return;
     }
-    bool is_anim = builder_gs_is_animated(b);
+    /* RenderFromObject includes render_from_world. Undo the prototype's
+       change of basis on the right, including both animation endpoints. */
+    Transform start = scene_compose(builder_render_from_obj(b, 0), b->world_from_render);
     PbrtAnimatedTransform axf = {};
-    if (is_anim) {
-        axf = pbrt_anim_xf_make(builder_render_from_obj(b, 0), b->gs.xform_start_time,
-                                builder_render_from_obj(b, 1), b->gs.xform_end_time);
+    if (builder_gs_is_animated(b)) {
+        Transform end = scene_compose(builder_render_from_obj(b, 1), b->world_from_render);
+        axf = pbrt_anim_xf_make(start, b->gs.xform_start_time, end, b->gs.xform_end_time);
     }
     SCENE_VEC_GROW_VOID(b->instances, b->n_instances, b->cap_instances, 1, PendingInstance);
     b->instances[b->n_instances++] = (PendingInstance){
         .proto_idx            = pid,
-        .render_from_obj      = builder_render_from_obj(b, 0),
+        .render_from_obj      = start,
         .anim_render_from_obj = axf,
-        .is_animated          = is_anim,
+        .is_animated          = axf.is_animated,
     };
 }
 
@@ -2153,6 +2174,7 @@ static void stream_img_mip_one(i64 idx, StreamImgMipCtx *c) {
         opt.wrap_x         = me->wrap;
         opt.wrap_y         = me->wrap;
         opt.max_anisotropy = me->max_aniso;
+        opt.normal_map     = me->normal_map;
         opt.encoding       = ent->enc;
         opt.gamma          = ent->gamma;
         /* CRITICAL: keep scale=1, invert=false on shared MIPMap; per-tex scale/invert runs in eval! */
@@ -2559,16 +2581,13 @@ static PbrtTexMapping2D build_map2d(const PbrtParamList *pl, const Transform *re
         return pbrt_map2d_cylindrical(xf_invert(*render_from_tex));
     }
     if (c_streq(mapping, "planar")) {
-        /* Fold texture_from_render into (vs, vt, ds, dt) so Dot(T(p), v) + d == Dot(p, M^T v) + (Dot(t, v) + d). */
-        Transform tfr = xf_invert(*render_from_tex);
         Vec3f v1 = pbrt_param_get_one_vector3(pl, "v1", vec3(PBRT_F(1.0), PBRT_F(0.0), PBRT_F(0.0)));
         Vec3f v2 = pbrt_param_get_one_vector3(pl, "v2", vec3(PBRT_F(0.0), PBRT_F(1.0), PBRT_F(0.0)));
         Float du   = pbrt_param_get_one_float(pl, "udelta", PBRT_F(0.0));
         Float dv   = pbrt_param_get_one_float(pl, "vdelta", PBRT_F(0.0));
-        Vec3f t  = vec3(tfr.m.m[0][3], tfr.m.m[1][3], tfr.m.m[2][3]);
-        Vec3f vs = mat4_apply_normal(&tfr.m, v1);
-        Vec3f vt = mat4_apply_normal(&tfr.m, v2);
-        return pbrt_map2d_planar(vs, vt, du + v3_dot(t, v1), dv + v3_dot(t, v2));
+        PbrtTexMapping2D map = pbrt_map2d_planar(v1, v2, du, dv);
+        map.texture_from_render = xf_invert(*render_from_tex);
+        return map;
     }
     Float su = pbrt_param_get_one_float(pl, "uscale", PBRT_F(1.0));
     Float sv = pbrt_param_get_one_float(pl, "vscale", PBRT_F(1.0));
@@ -3314,8 +3333,8 @@ static bool build_film_sampler_integrator(SceneBuilder *b, PbrtScene *s) {
             fcfg.output_from_render = pbrt_anim_xf_static(b->world_from_render);
             fcfg.apply_inverse      = false;
         } else {
-            Transform rfc0 = xf_compose(b->render_from_world, b->cam_world_from_cam[0]);
-            Transform rfc1 = xf_compose(b->render_from_world, b->cam_world_from_cam[1]);
+            Transform rfc0 = scene_compose(b->render_from_world, b->cam_world_from_cam[0]);
+            Transform rfc1 = scene_compose(b->render_from_world, b->cam_world_from_cam[1]);
             fcfg.output_from_render = pbrt_anim_xf_make(rfc0, b->cam_t0, rfc1, b->cam_t1);
             fcfg.apply_inverse      = true;
         }
@@ -3438,8 +3457,8 @@ static bool build_camera(SceneBuilder *b, PbrtScene *s) {
     const char *cname = (b->camera_name && b->camera_name[0]) ? b->camera_name : "perspective";
     const PbrtParamList *cpl = &b->camera_params;
 
-    Transform rfc0 = xf_compose(b->render_from_world, b->cam_world_from_cam[0]);
-    Transform rfc1 = xf_compose(b->render_from_world, b->cam_world_from_cam[1]);
+    Transform rfc0 = scene_compose(b->render_from_world, b->cam_world_from_cam[0]);
+    Transform rfc1 = scene_compose(b->render_from_world, b->cam_world_from_cam[1]);
     PbrtAnimatedTransform rfc = pbrt_anim_xf_make(rfc0, b->cam_t0, rfc1, b->cam_t1);
 
     Float sopen  = pbrt_param_get_one_float(cpl, "shutteropen", PBRT_F(0.0));

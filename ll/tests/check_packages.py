@@ -20,7 +20,7 @@ SCENE_AUX = '%struct.PbrtSceneAux = type { ptr, i32, i32, ptr, i32, i32, ptr, i3
 # Optional contraction is allowed only in independently reviewed kernels.
 # Test at IR level too: a backend without hardware FMA can mask the bug.
 OPTIONAL = {
-    'bxdf.ll': {'hair_mp4': {'asym'}, 'hair_np4': {'step', 'phip4'}},
+    'bxdf.ll': {'hair_mp4': {'asym'}},
     'bssrdf.ll': {'pbrt_burley_s': {'s'}, 'pbrt_burley_eval_sr': {'es'},
                   'pbrt_burley_sample_sr': {'r_hi', 's13'}},
     'bvh.ll': {
@@ -34,6 +34,7 @@ OPTIONAL = {
 
 # Do not turn a v4 FMA into an optional one (or two operations).
 REQUIRED = {
+    'parser.ll': {'scene_matrix_product': {'sum'}},
     'lights.ll': {'pbrt_equal_area_sphere_to_square': {'p6', 'p5', 'p4', 'p3', 'p2', 'phi0'}},
     'bssrdf.ll': {
         'pbrt_sample_catmull_rom_2d': {'F_3', 'F_2', 'F_1', 'Fhat', 'f_2', 'f_1', 'fhat_l'},

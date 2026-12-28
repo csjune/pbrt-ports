@@ -49,8 +49,10 @@ entry:
 
 define internal float @angle(float %u) nounwind memory(none) {
 entry:
-  ; With the last factor exactly one this is a portable FP32 FMA.
-  %b = call float @pbrt_sum_of_products(float %u, float f0x40490FDB, float f0xBFC90FDB, float 1.0)
+  ; Match RenderFromImage's separately rounded product and subtraction.
+  ; Layered reflection hashes the resulting direction, including low bits.
+  %scaled = fmul float %u, f0x40490FDB
+  %b = fsub float %scaled, f0x3FC90FDB
   %t = call float @lml_tanf(float %b)
   ret float %t
 }
@@ -59,13 +61,25 @@ define internal %struct.PortalDir @direction(%struct.Frame %fr, float %u, float 
 entry:
   %x = call float @angle(float %u)
   %y = call float @angle(float %v)
-  ; RenderFromImage: round y*y first, then fma(x,x,yy) + 1.
-  ; Fusing the other product can round a grazing component to exactly
-  ; one, zero the Jacobian and discard an otherwise valid emission ray.
+  %xx = fmul float %x, %x
   %yy = fmul float %y, %y
-  %xy = call float @pbrt_sum_of_products(float %x, float %x, float %yy, float 1.0)
+  %xy = fadd float %xx, %yy
   %sq = fadd float %xy, 1.0
-  %len = call float @llvm.sqrt.f32(float %sq)
+  %length = call float @llvm.sqrt.f32(float %sq)
+  ; If rounding loses the transverse terms, the Jacobian would vanish.
+  ; Keep the compensated sum for this grazing case.
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %dominant = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %grazing = fcmp ole float %length, %dominant
+  br i1 %grazing, label %compensate, label %normalize
+compensate:
+  %accurate = call float @pbrt_sum_of_products(float %x, float %x, float %yy, float 1.0)
+  %full = fadd float %accurate, 1.0
+  %refined = call float @llvm.sqrt.f32(float %full)
+  br label %normalize
+normalize:
+  %len = phi float [ %length, %entry ], [ %refined, %compensate ]
   %nx = fdiv float %x, %len
   %ny = fdiv float %y, %len
   %nz = fdiv float 1.0, %len
@@ -436,14 +450,35 @@ entry:
   %end = add i32 %axis, 2
   %low = extractelement <4 x double> %bounds, i32 %axis
   %high = extractelement <4 x double> %bounds, i32 %end
+  ; A constant environment creates a one-texel portal. Its normalized
+  ; marginal and conditional CDFs are linear over the clipped window.
+  ; The bounds came from Float coordinates multiplied by exactly one.
+  %one = icmp eq i64 %n, 1
+  br i1 %one, label %uniform, label %grid
+uniform:
+  %lo = fptrunc double %low to float
+  %hi = fptrunc double %high to float
+  %om = fsub float 1.0, %u
+  %left_term = fmul float %om, %lo
+  %right_term = fmul float %u, %hi
+  %mix = fadd float %left_term, %right_term
+  %clo = call float @llvm.maxnum.f32(float %mix, float %lo)
+  %clamped = call float @llvm.minnum.f32(float %clo, float %hi)
+  %coord = fpext float %clamped to double
+  ; Retain the subpixel coordinate for indexing if Float rounds up to 1.
+  %at_end = fcmp oge double %coord, 1.0
+  br i1 %at_end, label %grid, label %complete
+complete:
+  ret double %coord
+grid:
   %random = fpext float %u to double
   %target = fmul double %random, %total
   br label %loop
 loop:
-  %a = phi double [ %low, %entry ], [ %a1, %step ]
-  %b = phi double [ %high, %entry ], [ %b1, %step ]
-  %ma = phi double [ 0.0, %entry ], [ %ma1, %step ]
-  %mb = phi double [ %total, %entry ], [ %mb1, %step ]
+  %a = phi double [ %low, %grid ], [ %a1, %step ]
+  %b = phi double [ %high, %grid ], [ %b1, %step ]
+  %ma = phi double [ 0.0, %grid ], [ %ma1, %step ]
+  %mb = phi double [ %total, %grid ], [ %mb1, %step ]
   %ia = fptoui double %a to i64
   %ib = fptoui double %b to i64
   %s0 = add i64 %ia, %ib

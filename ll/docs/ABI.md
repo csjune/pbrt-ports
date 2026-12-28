@@ -258,6 +258,22 @@ thickness texture ID and `g` texture ID. Missing textures use -1. A zero
 request the default. Prepared BSDF fields 3, 11 and 12 cache the evaluated
 thickness, originating material pointer and evaluated `g`, respectively.
 
+For image maps, field 8 of `PbrtTexture` is null for UV mapping. Each
+other declaration owns an `ImageMapping` with the render-to-texture matrix,
+two planar axes and a kind (1 spherical, 2 cylindrical, 3 planar). Planar
+offsets use fields 5/6. Only the MIPMap in field 7 may be shared between
+image declarations. `ImageCoordinates` returns six scalars in image order
+(s, 1−t, dsdx, dtdx, dsdy, dtdy).
+
+Coated conductor fields 7/8 give the interface and conductor U roughness.
+For textured or anisotropic roughness, bit 0 of field 25 is set. Field 24 holds
+one record per layer in the same order (U texture ID, V texture ID, V literal).
+A missing texture has ID -1. With bit 0 clear both axes use the scalar in
+field 7 or 8. Bit 1 marks a texture on thickness or `g` for either coated
+material. Bare conductors set bit 0 and use the first record only when a
+roughness texture is present. Fields 7/8 hold their U/V literals and fields
+2/3 hold spectral curve IDs.
+
 - **Material** (`PbrtMaterial.kind`): `0..8` (Phases 4–5), `9=Mix` (`f1=mat_a, f2=mat_b, f3=amt_tex_id, f7=amount`), `10=Subsurface` (`f4=sigma_a, f5=sigma_s, f7=ru, f8=rv, f9=eta, f11=g`), `11=Measured` (`f1=measured_bsdf_id`).
   For baked hair, field 16 lane 3 stores the `SigmaAFromReflectance` denominator (not its reciprocal). Re-bake materials when changing renderer versions.
   - Conductors (1) and coated conductors (5) use `f2`/`f3` for named eta/k curves: `-2-id` identifies an entry in the named spectrum table, and `-1` leaves that channel on the RGB path. A missing channel defaults independently to copper unless reflectance was supplied. Named curves bypass RGB baking and use the fractional wavelength; a coating's separate interface eta still applies. These tags are negative, never texture IDs.

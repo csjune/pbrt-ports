@@ -252,10 +252,10 @@ pub const Transform = struct {
 
     pub inline fn applyPointErr(t: *const Transform, p: Vec3, p_err: Vec3) struct { p: Vec3, err: Vec3 } {
         const mat = &t.m;
-        const xp = mat.m[0][0] * p.x + mat.m[0][1] * p.y + mat.m[0][2] * p.z + mat.m[0][3];
-        const yp = mat.m[1][0] * p.x + mat.m[1][1] * p.y + mat.m[1][2] * p.z + mat.m[1][3];
-        const zp = mat.m[2][0] * p.x + mat.m[2][1] * p.y + mat.m[2][2] * p.z + mat.m[2][3];
-        const wp = mat.m[3][0] * p.x + mat.m[3][1] * p.y + mat.m[3][2] * p.z + mat.m[3][3];
+        const xp = (mat.m[0][0] * p.x + mat.m[0][1] * p.y) + (mat.m[0][2] * p.z + mat.m[0][3]);
+        const yp = (mat.m[1][0] * p.x + mat.m[1][1] * p.y) + (mat.m[1][2] * p.z + mat.m[1][3]);
+        const zp = (mat.m[2][0] * p.x + mat.m[2][1] * p.y) + (mat.m[2][2] * p.z + mat.m[2][3]);
+        const wp = (mat.m[3][0] * p.x + mat.m[3][1] * p.y) + (mat.m[3][2] * p.z + mat.m[3][3]);
         const g3 = vm.gamma(3);
         const g3p1 = g3 + 1.0;
         var out_err = Vec3{
@@ -593,9 +593,15 @@ pub const AnimatedTransform = struct {
     }
 
     pub inline fn applyInvPoint(at: *const AnimatedTransform, p: Vec3, time: Float) Vec3 {
-        if (!at.is_animated) return at.start_xf.applyInvPoint(p);
+        // v4 groups z with translation for inverse camera-space points.
         const xf = at.interpolate(time);
-        return xf.applyInvPoint(p);
+        var q: [4]Float = undefined;
+        inline for (0..4) |i| {
+            const r = xf.m_inv.m[i];
+            q[i] = (r[0] * p.x + r[1] * p.y) + (r[2] * p.z + r[3]);
+        }
+        const result = Vec3.init(q[0], q[1], q[2]);
+        return if (q[3] == 1.0) result else result.div(q[3]);
     }
 
     pub inline fn applyVec(at: *const AnimatedTransform, v: Vec3, time: Float) Vec3 {
@@ -652,6 +658,18 @@ pub const AnimatedTransform = struct {
         return bounds;
     }
 };
+
+test "Point3fi and inverse camera points group z with translation" {
+    const h: Float = if (Float == f32) 0x1p-24 else 0x1p-53;
+    var xf = Transform.identity();
+    xf.m.m[0][2] = 1;
+    xf.m.m[0][3] = -h;
+    const result = xf.applyPointErr(Vec3.init(1, 0, h), Vec3.zero());
+    try std.testing.expectEqual(@as(Float, 1), result.p.x);
+    try std.testing.expect(result.err.x > 0);
+    const at = AnimatedTransform.static(Transform.fromPair(xf.m_inv, xf.m));
+    try std.testing.expectEqual(@as(Float, 1), at.applyInvPoint(Vec3.init(1, 0, h), 0).x);
+}
 
 test "forward transform propagates lens point error along a non-unit ray" {
     const id = Transform.identity();

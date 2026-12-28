@@ -1,5 +1,5 @@
 ; lib/math/linalg_shims.ll -- Zero-overhead alwaysinline forwarding shims from
-; @pbrt_* linear algebra, noise, and cubic Bezier symbols to lml-ext/linalg (@lml_*).
+; @pbrt_* linear algebra and cubic Bezier symbols to lml-ext/linalg (@lml_*).
 
 %struct.Vec3f = type { float, float, float }
 %struct.Bounds3f = type { %struct.Vec3f, %struct.Vec3f }
@@ -45,10 +45,10 @@ declare void @lml_xform_rotate_deg_f32(float, %struct.Vec3f, ptr)
 declare void @lml_xform_mul_compensated(ptr, ptr, ptr)
 declare %struct.Vec3f @lml_mat4_apply_point(ptr, %struct.Vec3f)
 declare %struct.Vec3f @lml_mat4_apply_vec(ptr, %struct.Vec3f)
-declare %struct.Vec3f @lml_xform_apply_normal(ptr, %struct.Vec3f)
 declare void @lml_xform_perspective_fov_deg_f32(float, float, float, ptr)
 
-declare float @lml_perlin_noise3(float, float, float)
+declare float @llvm.floor.f32(float) nounwind memory(none)
+declare float @pbrt_lerp(float, float, float) nounwind memory(none)
 declare %struct.Vec3f @lml_eval_cubic_bezier(ptr, float, ptr)
 
 ; ============================================================================
@@ -238,7 +238,9 @@ entry:
   ret %struct.Vec3f %r
 }
 
-define dso_local %struct.Vec3f @pbrt_bsdf_to_local(%struct.Frame %fr, %struct.Vec3f %v) nounwind memory(none) alwaysinline {
+; In the camera and BSDF frames, keep the same rounded products as
+; the CPU reference before adding each term of the projection.
+define dso_local %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %fr, %struct.Vec3f %v) nounwind memory(none) alwaysinline {
 entry:
   %s = extractvalue %struct.Frame %fr, 0
   %t = extractvalue %struct.Frame %fr, 1
@@ -247,6 +249,12 @@ entry:
   %y = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %t)
   %z = call float @pbrt_shading_dot(%struct.Vec3f %v, %struct.Vec3f %n)
   %r = call %struct.Vec3f @pbrt_vec3_make(float %x, float %y, float %z)
+  ret %struct.Vec3f %r
+}
+
+define dso_local %struct.Vec3f @pbrt_bsdf_to_local(%struct.Frame %fr, %struct.Vec3f %v) nounwind memory(none) alwaysinline {
+entry:
+  %r = call %struct.Vec3f @pbrt_frame_to_local_unfused(%struct.Frame %fr, %struct.Vec3f %v)
   ret %struct.Vec3f %r
 }
 
@@ -451,7 +459,6 @@ define dso_local void @pbrt_mat4_mul(ptr %a, ptr %b, ptr %out) nounwind alwaysin
   ret void
 }
 
-declare float @llvm.floor.f32(float)
 declare float @lml_log2f(float) nounwind memory(none)
 declare float @lml_ldexpf(float, i32) nounwind memory(none)
 declare float @llvm.maxnum.f32(float, float)
@@ -826,6 +833,53 @@ done:
   ret void
 }
 
+; Transform::ApplyInverse(Point3f) groups z with translation. The caller
+; supplies the inverse matrix. Forward points retain their own addition order.
+define internal float @inverse_point_row(ptr captures(none) %m, i64 %i, <4 x float> %p) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %rp = getelementptr %struct.SquareMatrix4, ptr %m, i64 0, i32 0, i64 %i
+  %row = load <4 x float>, ptr %rp, align 16
+  %v = fmul <4 x float> %row, %p
+  %x = extractelement <4 x float> %v, i32 0
+  %y = extractelement <4 x float> %v, i32 1
+  %z = extractelement <4 x float> %v, i32 2
+  %t = extractelement <4 x float> %v, i32 3
+  %xy = fadd float %x, %y
+  %zt = fadd float %z, %t
+  %r = fadd float %xy, %zt
+  ret float %r
+}
+
+define dso_local %struct.Vec3f @pbrt_mat4_apply_inverse_point(ptr captures(none) %m, %struct.Vec3f %p) nounwind memory(argmem: read) alwaysinline {
+entry:
+  %x = extractvalue %struct.Vec3f %p, 0
+  %y = extractvalue %struct.Vec3f %p, 1
+  %z = extractvalue %struct.Vec3f %p, 2
+  %v0 = insertelement <4 x float> poison, float %x, i32 0
+  %v1 = insertelement <4 x float> %v0, float %y, i32 1
+  %v2 = insertelement <4 x float> %v1, float %z, i32 2
+  %v = insertelement <4 x float> %v2, float 1.0, i32 3
+  %xp = call float @inverse_point_row(ptr %m, i64 0, <4 x float> %v)
+  %yp = call float @inverse_point_row(ptr %m, i64 1, <4 x float> %v)
+  %zp = call float @inverse_point_row(ptr %m, i64 2, <4 x float> %v)
+  %wp = call float @inverse_point_row(ptr %m, i64 3, <4 x float> %v)
+  %affine = fcmp oeq float %wp, 1.0
+  br i1 %affine, label %out, label %project
+project:
+  %xx = fdiv float %xp, %wp
+  %yy = fdiv float %yp, %wp
+  %zz = fdiv float %zp, %wp
+  br label %out
+out:
+  %u = phi float [ %xp, %entry ], [ %xx, %project ]
+  %vout = phi float [ %yp, %entry ], [ %yy, %project ]
+  %w = phi float [ %zp, %entry ], [ %zz, %project ]
+  %r0 = insertvalue %struct.Vec3f poison, float %u, 0
+  %r1 = insertvalue %struct.Vec3f %r0, float %vout, 1
+  %r = insertvalue %struct.Vec3f %r1, float %w, 2
+  ret %struct.Vec3f %r
+}
+
 define dso_local %struct.Vec3f @pbrt_mat4_apply_point(ptr %m, %struct.Vec3f %p) nounwind memory(read) alwaysinline {
   %r = call %struct.Vec3f @lml_mat4_apply_point(ptr %m, %struct.Vec3f %p)
   ret %struct.Vec3f %r
@@ -874,8 +928,35 @@ entry:
 }
 
 define dso_local %struct.Vec3f @pbrt_xform_apply_normal(ptr %xf, %struct.Vec3f %n) nounwind memory(read) alwaysinline {
-  %r = call %struct.Vec3f @lml_xform_apply_normal(ptr %xf, %struct.Vec3f %n)
-  ret %struct.Vec3f %r
+  ; v4 applies the inverse transpose without contraction. Keep the
+  ; addition order of each column before normalizing vertex normals.
+  %p0 = getelementptr %struct.SquareMatrix4, ptr %xf, i64 1, i32 0, i64 0
+  %p1 = getelementptr %struct.SquareMatrix4, ptr %xf, i64 1, i32 0, i64 1
+  %p2 = getelementptr %struct.SquareMatrix4, ptr %xf, i64 1, i32 0, i64 2
+  %r0 = load <4 x float>, ptr %p0, align 16
+  %n0 = extractvalue %struct.Vec3f %n, 0
+  %v0 = insertelement <4 x float> poison, float %n0, i32 0
+  %s0 = shufflevector <4 x float> %v0, <4 x float> poison, <4 x i32> zeroinitializer
+  %t0 = fmul <4 x float> %r0, %s0
+  %r1 = load <4 x float>, ptr %p1, align 16
+  %n1 = extractvalue %struct.Vec3f %n, 1
+  %v1 = insertelement <4 x float> poison, float %n1, i32 0
+  %s1 = shufflevector <4 x float> %v1, <4 x float> poison, <4 x i32> zeroinitializer
+  %t1 = fmul <4 x float> %r1, %s1
+  %r2 = load <4 x float>, ptr %p2, align 16
+  %n2 = extractvalue %struct.Vec3f %n, 2
+  %v2 = insertelement <4 x float> poison, float %n2, i32 0
+  %s2 = shufflevector <4 x float> %v2, <4 x float> poison, <4 x i32> zeroinitializer
+  %t2 = fmul <4 x float> %r2, %s2
+  %xy = fadd <4 x float> %t0, %t1
+  %sum = fadd <4 x float> %xy, %t2
+  %x = extractelement <4 x float> %sum, i32 0
+  %y = extractelement <4 x float> %sum, i32 1
+  %z = extractelement <4 x float> %sum, i32 2
+  %o0 = insertvalue %struct.Vec3f poison, float %x, 0
+  %o1 = insertvalue %struct.Vec3f %o0, float %y, 1
+  %out = insertvalue %struct.Vec3f %o1, float %z, 2
+  ret %struct.Vec3f %out
 }
 
 ; LookAt is used for camera setup and per-ray curve frames. As in v4,
@@ -942,11 +1023,133 @@ define dso_local void @pbrt_xform_perspective_fov_deg(float %fov_deg, float %n, 
 }
 
 ; ============================================================================
-; Perlin Noise & Cubic Bezier Forwarding Shims
+; pbrt-v4 Noise. Its fade polynomial and Lerp have a different
+; rounding order from the generic linalg routines, visible in BumpMap.
 ; ============================================================================
+; Ken Perlin's permutation, indexed modulo the noise period.
+@noise_perm = private unnamed_addr constant [256 x i8] [
+  i8 151, i8 160, i8 137, i8 91, i8 90, i8 15, i8 131, i8 13, i8 201, i8 95, i8 96, i8 53, i8 194, i8 233, i8 7, i8 225,
+  i8 140, i8 36, i8 103, i8 30, i8 69, i8 142, i8 8, i8 99, i8 37, i8 240, i8 21, i8 10, i8 23, i8 190, i8 6, i8 148,
+  i8 247, i8 120, i8 234, i8 75, i8 0, i8 26, i8 197, i8 62, i8 94, i8 252, i8 219, i8 203, i8 117, i8 35, i8 11, i8 32,
+  i8 57, i8 177, i8 33, i8 88, i8 237, i8 149, i8 56, i8 87, i8 174, i8 20, i8 125, i8 136, i8 171, i8 168, i8 68, i8 175,
+  i8 74, i8 165, i8 71, i8 134, i8 139, i8 48, i8 27, i8 166, i8 77, i8 146, i8 158, i8 231, i8 83, i8 111, i8 229, i8 122,
+  i8 60, i8 211, i8 133, i8 230, i8 220, i8 105, i8 92, i8 41, i8 55, i8 46, i8 245, i8 40, i8 244, i8 102, i8 143, i8 54,
+  i8 65, i8 25, i8 63, i8 161, i8 1, i8 216, i8 80, i8 73, i8 209, i8 76, i8 132, i8 187, i8 208, i8 89, i8 18, i8 169,
+  i8 200, i8 196, i8 135, i8 130, i8 116, i8 188, i8 159, i8 86, i8 164, i8 100, i8 109, i8 198, i8 173, i8 186, i8 3, i8 64,
+  i8 52, i8 217, i8 226, i8 250, i8 124, i8 123, i8 5, i8 202, i8 38, i8 147, i8 118, i8 126, i8 255, i8 82, i8 85, i8 212,
+  i8 207, i8 206, i8 59, i8 227, i8 47, i8 16, i8 58, i8 17, i8 182, i8 189, i8 28, i8 42, i8 223, i8 183, i8 170, i8 213,
+  i8 119, i8 248, i8 152, i8 2, i8 44, i8 154, i8 163, i8 70, i8 221, i8 153, i8 101, i8 155, i8 167, i8 43, i8 172, i8 9,
+  i8 129, i8 22, i8 39, i8 253, i8 19, i8 98, i8 108, i8 110, i8 79, i8 113, i8 224, i8 232, i8 178, i8 185, i8 112, i8 104,
+  i8 218, i8 246, i8 97, i8 228, i8 251, i8 34, i8 242, i8 193, i8 238, i8 210, i8 144, i8 12, i8 191, i8 179, i8 162, i8 241,
+  i8 81, i8 51, i8 145, i8 235, i8 249, i8 14, i8 239, i8 107, i8 49, i8 192, i8 214, i8 31, i8 181, i8 199, i8 106, i8 157,
+  i8 184, i8 84, i8 204, i8 176, i8 115, i8 121, i8 50, i8 45, i8 127, i8 4, i8 150, i8 254, i8 138, i8 236, i8 205, i8 93,
+  i8 222, i8 114, i8 67, i8 29, i8 24, i8 72, i8 243, i8 141, i8 128, i8 195, i8 78, i8 66, i8 215, i8 61, i8 156, i8 180
+], align 16
 
-define dso_local float @pbrt_perlin_noise3(float %x, float %y, float %z) nounwind memory(read) alwaysinline {
-  %r = call float @lml_perlin_noise3(float %x, float %y, float %z)
+define internal i32 @noise_hash(i32 %i) nounwind memory(none) alwaysinline {
+entry:
+  %index = and i32 %i, 255
+  %p = getelementptr inbounds [256 x i8], ptr @noise_perm, i64 0, i32 %index
+  %byte = load i8, ptr %p, align 1
+  %v = zext i8 %byte to i32
+  ret i32 %v
+}
+
+; Reduce only the integer cell index. This preserves the fractional
+; offset for negative inputs and avoids overflowing a signed conversion.
+define internal { i32, float } @noise_cell(float %in) nounwind memory(none) alwaysinline {
+entry:
+  %abs = call float @llvm.fabs.f32(float %in)
+  %finite = fcmp olt float %abs, f0x7F800000
+  %x = select i1 %finite, float %in, float 0.0
+  %ix = call float @llvm.floor.f32(float %x)
+  %dx = fsub float %x, %ix
+  %scaled = fmul float %ix, 0.00390625
+  %block = call float @llvm.floor.f32(float %scaled)
+  %origin = fmul float %block, 256.0
+  %wrapped = fsub float %ix, %origin
+  %cell = fptosi float %wrapped to i32
+  %r0 = insertvalue { i32, float } poison, i32 %cell, 0
+  %r1 = insertvalue { i32, float } %r0, float %dx, 1
+  ret { i32, float } %r1
+}
+
+define internal float @noise_weight(float %t) nounwind memory(none) alwaysinline {
+entry:
+  %t2 = fmul float %t, %t
+  %t3 = fmul float %t2, %t
+  %t4 = fmul float %t2, %t2
+  %t5 = fmul float %t4, %t
+  %a = fmul float 6.0, %t5
+  %b = fmul float 15.0, %t4
+  %c = fmul float 10.0, %t3
+  %ab = fsub float %a, %b
+  %w = fadd float %ab, %c
+  ret float %w
+}
+
+define internal float @noise_grad(i32 %x, i32 %y, i32 %z, float %dx, float %dy, float %dz) nounwind memory(none) alwaysinline {
+entry:
+  %hx = call i32 @noise_hash(i32 %x)
+  %iy = add i32 %hx, %y
+  %hy = call i32 @noise_hash(i32 %iy)
+  %iz = add i32 %hy, %z
+  %hz = call i32 @noise_hash(i32 %iz)
+  %h = and i32 %hz, 15
+  %axis = and i32 %h, 14
+  %extra = icmp eq i32 %axis, 12
+  %lt8 = icmp ult i32 %h, 8
+  %lt4 = icmp ult i32 %h, 4
+  %use_x = or i1 %lt8, %extra
+  %use_y = or i1 %lt4, %extra
+  %u = select i1 %use_x, float %dx, float %dy
+  %v = select i1 %use_y, float %dy, float %dz
+  %nu = fneg float %u
+  %nv = fneg float %v
+  %neg0 = trunc i32 %h to i1
+  %b1 = and i32 %h, 2
+  %neg1 = icmp ne i32 %b1, 0
+  %su = select i1 %neg0, float %nu, float %u
+  %sv = select i1 %neg1, float %nv, float %v
+  %g = fadd float %su, %sv
+  ret float %g
+}
+
+define dso_local float @pbrt_perlin_noise3(float %x, float %y, float %z) nounwind memory(none) {
+entry:
+  %xc = call { i32, float } @noise_cell(float %x)
+  %ix0 = extractvalue { i32, float } %xc, 0
+  %dx0 = extractvalue { i32, float } %xc, 1
+  %ix1 = add i32 %ix0, 1
+  %dx1 = fsub float %dx0, 1.0
+  %wx = call float @noise_weight(float %dx0)
+  %yc = call { i32, float } @noise_cell(float %y)
+  %iy0 = extractvalue { i32, float } %yc, 0
+  %dy0 = extractvalue { i32, float } %yc, 1
+  %iy1 = add i32 %iy0, 1
+  %dy1 = fsub float %dy0, 1.0
+  %wy = call float @noise_weight(float %dy0)
+  %zc = call { i32, float } @noise_cell(float %z)
+  %iz0 = extractvalue { i32, float } %zc, 0
+  %dz0 = extractvalue { i32, float } %zc, 1
+  %iz1 = add i32 %iz0, 1
+  %dz1 = fsub float %dz0, 1.0
+  %wz = call float @noise_weight(float %dz0)
+  %g000 = call float @noise_grad(i32 %ix0, i32 %iy0, i32 %iz0, float %dx0, float %dy0, float %dz0)
+  %g100 = call float @noise_grad(i32 %ix1, i32 %iy0, i32 %iz0, float %dx1, float %dy0, float %dz0)
+  %x00 = call float @pbrt_lerp(float %wx, float %g000, float %g100)
+  %g010 = call float @noise_grad(i32 %ix0, i32 %iy1, i32 %iz0, float %dx0, float %dy1, float %dz0)
+  %g110 = call float @noise_grad(i32 %ix1, i32 %iy1, i32 %iz0, float %dx1, float %dy1, float %dz0)
+  %x10 = call float @pbrt_lerp(float %wx, float %g010, float %g110)
+  %y0 = call float @pbrt_lerp(float %wy, float %x00, float %x10)
+  %g001 = call float @noise_grad(i32 %ix0, i32 %iy0, i32 %iz1, float %dx0, float %dy0, float %dz1)
+  %g101 = call float @noise_grad(i32 %ix1, i32 %iy0, i32 %iz1, float %dx1, float %dy0, float %dz1)
+  %x01 = call float @pbrt_lerp(float %wx, float %g001, float %g101)
+  %g011 = call float @noise_grad(i32 %ix0, i32 %iy1, i32 %iz1, float %dx0, float %dy1, float %dz1)
+  %g111 = call float @noise_grad(i32 %ix1, i32 %iy1, i32 %iz1, float %dx1, float %dy1, float %dz1)
+  %x11 = call float @pbrt_lerp(float %wx, float %g011, float %g111)
+  %y1 = call float @pbrt_lerp(float %wy, float %x01, float %x11)
+  %r = call float @pbrt_lerp(float %wz, float %y0, float %y1)
   ret float %r
 }
 

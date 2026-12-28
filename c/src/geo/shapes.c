@@ -772,7 +772,7 @@ bool pbrt_intersect_triangle_raw(Ray ray, Float t_max, Vec3f p0, Vec3f p1, Vec3f
 /* A Point3fi stores outward-rounded endpoints. Both the midpoint and half
  * width are read back before transforming it and before spawning a ray.
  * Keeping just the nominal gamma bound changes medium shadow RNG keys. */
-static void round_hit_bounds(Vec3f *p, Vec3f *error) {
+void pbrt_round_hit_bounds(Vec3f *p, Vec3f *error) {
     PbrtInterval x = iv_from_err(p->x, error->x);
     PbrtInterval y = iv_from_err(p->y, error->y);
     PbrtInterval z = iv_from_err(p->z, error->z);
@@ -788,7 +788,7 @@ void pbrt_triangle_sample_point(Vec3f p0, Vec3f p1, Vec3f p2, Vec3f b,
     // The error estimate uses the reconstructed weight, not the sampled b.z.
     Vec3f s2 = v3_scale(p2, PBRT_F(1.0) - b.x - b.y);
     *error = v3_scale(v3_add(v3_add(v3_abs(s0), v3_abs(s1)), v3_abs(s2)), pbrt_gamma(6));
-    round_hit_bounds(point, error);
+    pbrt_round_hit_bounds(point, error);
 }
 
 void pbrt_triangle_interaction_from_hit(const PbrtTriangleMesh *mesh, i32 tri_idx,
@@ -849,7 +849,7 @@ void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 t
     Vec3f s2 = v3_scale(p2, hit.b2);
     Vec3f p_hit = v3_add(v3_add(s0, s1), s2);
     Vec3f p_err = v3_scale(v3_add(v3_add(v3_abs(s0), v3_abs(s1)), v3_abs(s2)), pbrt_gamma(7));
-    round_hit_bounds(&p_hit, &p_err);
+    pbrt_round_hit_bounds(&p_hit, &p_err);
     Vec2f uv_hit = vec2(hit.b0 * uv[0].x + hit.b1 * uv[1].x + hit.b2 * uv[2].x,
                         hit.b0 * uv[0].y + hit.b1 * uv[1].y + hit.b2 * uv[2].y);
 
@@ -899,8 +899,10 @@ void pbrt_triangle_interaction_from_vertices(const PbrtTriangleMesh *mesh, i32 t
             if (degen_uv) {
                 Vec3f dn = v3_cross(v3_sub(mesh->n[v[2]], mesh->n[v[0]]),
                                     v3_sub(mesh->n[v[1]], mesh->n[v[0]]));
+                /* v4 uses the unnormalized normal differences here. Their
+                 * magnitude affects the derivatives used by bump mapping. */
                 if (v3_len_sq(dn) > PBRT_F(0.0))
-                    pbrt_coordinate_system(v3_norm(dn), &dndu, &dndv);
+                    pbrt_coordinate_system(dn, &dndu, &dndv);
             } else {
                 Float inv_det = PBRT_F(1.0) / det;
                 dndu = vec3(pbrt_diff_of_products(duv12.y, dn1.x, duv02.y, dn2.x) * inv_det,
@@ -1740,11 +1742,11 @@ static SurfaceInteraction sphere_si_from_hit(const PbrtSphere *s, QuadricHit qh,
     Vec3f wo_obj = xf_inv_vec(&s->render_from_obj, wo);
 
     SurfaceInteraction si_obj;
-    round_hit_bounds(&p_hit, &p_err);
+    pbrt_round_hit_bounds(&p_hit, &p_err);
     pbrt_si_init_geom(&si_obj, p_hit, p_err, vec2(u, v), wo_obj, dpdu, dpdv, dndu, dndv,
                       time, flip_normal, 0);
     SurfaceInteraction si = xf_surface_interaction(&s->render_from_obj, &si_obj);
-    round_hit_bounds(&si.p, &si.p_err);
+    pbrt_round_hit_bounds(&si.p, &si.p_err);
     return si;
 }
 
@@ -1796,10 +1798,10 @@ bool pbrt_sphere_intersect_interface(const PbrtSphere *s, Ray ray, Float t_max,
         Vec3f p_err = v3_scale(v3_abs(p_hit), pbrt_gamma(5));
         Vec3f n_obj = p_hit;
         bool flip_normal = s->reverse_orientation ^ s->render_from_obj.swaps_handedness;
-        round_hit_bounds(&p_hit, &p_err);
+        pbrt_round_hit_bounds(&p_hit, &p_err);
         Vec3f pe_w;
         Vec3f p_w = xf_point_err(&s->render_from_obj, p_hit, p_err, &pe_w);
-        round_hit_bounds(&p_w, &pe_w);
+        pbrt_round_hit_bounds(&p_w, &pe_w);
         Vec3f n_w = v3_norm(xf_normal(&s->render_from_obj, n_obj));
         if (flip_normal) n_w = v3_neg(n_w);
         SurfaceInteraction si = {0};
@@ -2044,11 +2046,11 @@ static SurfaceInteraction cylinder_si_from_hit(const PbrtCylinder *cyl, QuadricH
     Vec3f wo_obj = xf_inv_vec(&cyl->render_from_obj, wo);
 
     SurfaceInteraction si_obj;
-    round_hit_bounds(&p_hit, &p_err);
+    pbrt_round_hit_bounds(&p_hit, &p_err);
     pbrt_si_init_geom(&si_obj, p_hit, p_err, vec2(u, v), wo_obj, dpdu, dpdv, dndu, dndv,
                       time, flip_normal, 0);
     SurfaceInteraction si = xf_surface_interaction(&cyl->render_from_obj, &si_obj);
-    round_hit_bounds(&si.p, &si.p_err);
+    pbrt_round_hit_bounds(&si.p, &si.p_err);
     return si;
 }
 
@@ -2212,7 +2214,7 @@ bool pbrt_disk_intersect(const PbrtDisk *d, Ray ray, Float t_max,
                           dpdu, dpdv, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)), vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(0.0)),
                           ray.time, flip_normal, 0);
         *out_si = xf_surface_interaction(&d->render_from_obj, &si_obj);
-        round_hit_bounds(&out_si->p, &out_si->p_err);
+        pbrt_round_hit_bounds(&out_si->p, &out_si->p_err);
     }
     if (out_t_hit) *out_t_hit = t_hit;
     return true;
@@ -2518,7 +2520,8 @@ bool pbrt_hot_curve_intersect_raw(const PbrtHotCurve *hc, const PbrtCurveRibbonD
             (p[2].y - p[3].y) * -p[3].y + p[3].x * (p[3].x - p[2].x) < 0) continue;
         Float dx = p[3].x - p[0].x, dy = p[3].y - p[0].y, denom = dx * dx + dy * dy;
         if (denom == 0) continue;
-        Float w = (-p[0].x * dx - p[0].y * dy) / denom;
+        // v4 Dot(Vector2f, Vector2f) compensates the two products.
+        Float w = pbrt_sum_of_products(-p[0].x, dx, -p[0].y, dy) / denom;
         Float u = cf_clamp(cf_lerp(w, s.u0, s.u1), s.u0, s.u1);
         Float hit_w = cf_lerp(u, hc->width[0], hc->width[1]);
         Vec3f normal = {0};
@@ -2565,9 +2568,14 @@ void pbrt_hot_curve_fill_si(const PbrtHotCurve *hc, const PbrtCurveHit *hit,
         dpdv = xf_inv_vec(&frame, dv);
     }
     bool flip = (hc->group_flags & PBRT_HC_FLAG_FLIP_NORMAL) != 0;
-    pbrt_si_init_geom(out_si, ray_at(ray, hit->t), vec3_splat(hit->hit_width), vec2(hit->u, hit->v),
+    // Curve::Intersect constructs a Point3fi in object space, then another
+    // when transforming the hit. Both affect the next ray's offset.
+    Vec3f p = ray_at(ray, hit->t), error = vec3_splat(hit->hit_width);
+    pbrt_round_hit_bounds(&p, &error);
+    pbrt_si_init_geom(out_si, p, error, vec2(hit->u, hit->v),
                       v3_neg(ray.d), dpdu, dpdv, vec3_splat(0), vec3_splat(0), ray.time, flip, 0);
     *out_si = xf_surface_interaction(xf, out_si);
+    pbrt_round_hit_bounds(&out_si->p, &out_si->p_err);
 }
 
 bool pbrt_curve_intersect(const PbrtCurve *c, Ray ray, Float t_max,

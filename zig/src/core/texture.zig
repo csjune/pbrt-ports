@@ -593,8 +593,10 @@ inline fn noiseGrad(x: usize, y: usize, z: usize, dx: Float, dy: Float, dz: Floa
 }
 
 inline fn noiseWeight(t: Float) Float {
-    const t3 = t * t * t;
-    return t3 * (t * (t * 6.0 - 15.0) + 10.0);
+    // Keep v4's Pow<5>, Pow<4>, Pow<3> order for bump-map differences.
+    const t2 = t * t;
+    const t4 = t2 * t2;
+    return 6 * (t4 * t) - 15 * t4 + 10 * (t2 * t);
 }
 
 pub inline fn smoothStep(x: Float, a: Float, b: Float) Float {
@@ -655,13 +657,17 @@ pub fn dnoise3(p: Vec3) Vec3 {
     return Vec3.init((nx - n) * inv, (ny - n) * inv, (nz - n) * inv);
 }
 
-pub fn fbm(p: Vec3, dpdx: Vec3, dpdy: Vec3, omega: Float, max_octaves: i32) Float {
-    const max_oct_f: Float = @floatFromInt(@max(@as(i32, 0), max_octaves));
+// v4 Log2 multiplies the rounded natural logarithm by 1/log(2).
+fn noiseOctaves(dpdx: Vec3, dpdy: Vec3, max_octaves: i32) Float {
+    const limit: Float = @floatFromInt(@max(@as(i32, 0), max_octaves));
     const len2 = types.fmax(dpdx.lenSq(), dpdy.lenSq());
-    const n = if (len2 > 0.0)
-        types.fclamp(-1.0 - 0.5 * m.cfLog2(len2), 0.0, max_oct_f)
-    else
-        max_oct_f;
+    if (len2 <= 0) return limit;
+    const log2_len = m.cfLog(len2) * 1.4426950408889634;
+    return types.fclamp(-1 - log2_len / 2, 0, limit);
+}
+
+pub fn fbm(p: Vec3, dpdx: Vec3, dpdy: Vec3, omega: Float, max_octaves: i32) Float {
+    const n = noiseOctaves(dpdx, dpdy, max_octaves);
     const n_int: i32 = @intFromFloat(m.cfFloor(n));
 
     var sum: Float = 0.0;
@@ -670,21 +676,16 @@ pub fn fbm(p: Vec3, dpdx: Vec3, dpdy: Vec3, omega: Float, max_octaves: i32) Floa
     var oct: i32 = 0;
     while (oct < n_int) : (oct += 1) {
         sum += o * noise3(p.scale(lambda));
-        lambda *= 1.99;
+        lambda *= @as(f32, 1.99);
         o *= omega;
     }
     const n_partial = n - @as(Float, @floatFromInt(n_int));
-    sum += o * smoothStep(n_partial, 0.3, 0.7) * noise3(p.scale(lambda));
+    sum += o * smoothStep(n_partial, @as(f32, 0.3), @as(f32, 0.7)) * noise3(p.scale(lambda));
     return sum;
 }
 
 pub fn turbulence(p: Vec3, dpdx: Vec3, dpdy: Vec3, omega: Float, max_octaves: i32) Float {
-    const max_oct_f: Float = @floatFromInt(@max(@as(i32, 0), max_octaves));
-    const len2 = types.fmax(dpdx.lenSq(), dpdy.lenSq());
-    const n = if (len2 > 0.0)
-        types.fclamp(-1.0 - 0.5 * m.cfLog2(len2), 0.0, max_oct_f)
-    else
-        max_oct_f;
+    const n = noiseOctaves(dpdx, dpdy, max_octaves);
     const n_int: i32 = @intFromFloat(m.cfFloor(n));
 
     var sum: Float = 0.0;
@@ -693,21 +694,22 @@ pub fn turbulence(p: Vec3, dpdx: Vec3, dpdy: Vec3, omega: Float, max_octaves: i3
     var oct: i32 = 0;
     while (oct < n_int) : (oct += 1) {
         sum += o * m.cfFabs(noise3(p.scale(lambda)));
-        lambda *= 1.99;
+        lambda *= @as(f32, 1.99);
         o *= omega;
     }
     const n_partial = n - @as(Float, @floatFromInt(n_int));
-    sum += o * types.flerp(smoothStep(n_partial, 0.3, 0.7), 0.2, m.cfFabs(noise3(p.scale(lambda))));
+    sum += o * types.flerp(smoothStep(n_partial, @as(f32, 0.3), @as(f32, 0.7)), @as(f32, 0.2), m.cfFabs(noise3(p.scale(lambda))));
     var rem: i32 = n_int;
     while (rem < max_octaves) : (rem += 1) {
-        sum += o * 0.2;
+        sum += o * @as(f32, 0.2);
         o *= omega;
     }
     return sum;
 }
 
 pub inline fn windy(p: Vec3, dpdx: Vec3, dpdy: Vec3) Float {
-    const wind_strength = fbm(p.scale(0.1), dpdx.scale(0.1), dpdy.scale(0.1), 0.5, 3);
+    const scale: Float = @as(f32, 0.1);
+    const wind_strength = fbm(p.scale(scale), dpdx.scale(scale), dpdy.scale(scale), 0.5, 3);
     const wave_height = fbm(p, dpdx, dpdy, 0.5, 6);
     return m.cfFabs(wind_strength) * wave_height;
 }
@@ -792,6 +794,7 @@ pub const MIPMapOptions = struct {
     encoding: codec.ImgEncoding = .auto,
     gamma: Float = 0.0,
     disable_image_textures: bool = false,
+    normal_map: bool = false, // Sample the original image, without a MIP pyramid.
 
     pub inline fn default() MIPMapOptions {
         return .{};
@@ -954,10 +957,7 @@ inline fn mipmapEncodeU8Thresh(v: Float, thresh: *const [256]Float) u8 {
     return @intCast(lo);
 }
 
-const mip_srgb_hint_size: usize = 4096;
 var g_srgb_u8_lut: [256]Float = undefined;
-var g_srgb_u8_thresh: [256]Float = undefined;
-var g_srgb_u8_hint: [mip_srgb_hint_size]u8 = undefined;
 var g_srgb_tbl_lock: thread.SpinLock = .{};
 var g_srgb_tbl_ready: std.atomic.Value(u32) = .init(0);
 
@@ -967,40 +967,45 @@ fn ensureSrgbU8Tables() void {
     defer g_srgb_tbl_lock.unlock();
     if (g_srgb_tbl_ready.load(.monotonic) != 0) return;
 
-    const inv255: Float = 1.0 / 255.0;
-    const inv1292: Float = 1.0 / 12.92;
-    const inv1055: Float = 1.0 / 1.055;
-    for (0..256) |idx| {
-        const uv = @as(Float, @floatFromInt(idx)) * inv255;
-        g_srgb_u8_lut[idx] = if (uv <= 0.04045)
-            uv * inv1292
-        else
-            m.cfPow((uv + 0.055) * inv1055, 2.4);
-    }
-    for (0..255) |idx| {
-        const uv = (@as(Float, @floatFromInt(idx)) + 0.5) * inv255;
-        g_srgb_u8_thresh[idx] = if (uv <= 0.04045)
-            uv * inv1292
-        else
-            m.cfPow((uv + 0.055) * inv1055, 2.4);
-    }
-    g_srgb_u8_thresh[255] = 2.0;
-
-    const inv_max: Float = 1.0 / @as(Float, @floatFromInt(mip_srgb_hint_size - 1));
-    for (0..mip_srgb_hint_size) |idx| {
-        const t = @as(Float, @floatFromInt(idx)) * inv_max;
-        g_srgb_u8_hint[idx] = mipmapEncodeU8Thresh(t * t, &g_srgb_u8_thresh);
-    }
+    // The rounded reciprocals change displacement even before interpolation.
+    for (0..256) |idx|
+        g_srgb_u8_lut[idx] = spec.srgbToLinear(@as(Float, @floatFromInt(idx)) / 255.0);
     g_srgb_tbl_ready.store(1, .release);
 }
 
-/// O(1) bit-identical threshold encoder using sqrt(v)-indexed hint LUT (0-1 adjust).
-inline fn mipmapEncodeU8Fast(v: Float, thresh: *const [256]Float, hint: []const u8, hint_max: usize) u8 {
+// Only explicit gamma encodings use inverse thresholds. For sRGB these
+// disagree with v4's forward conversion at half-byte boundaries.
+const MipGammaTable = struct {
+    thresh: [256]Float,
+    hint: [1024]u8,
+};
+
+inline fn mipmapEncodeSrgb(v: Float) u8 {
+    const encoded = if (types.float_as_double) spec.linearToSrgb(v) else if (v <= 0.0031308) 12.92 * v else blk: {
+        // Same minimax approximation and FMA order as v4 LinearToSRGB.
+        const x = m.cfSqrt(v);
+        var p = m.cfFma(x, -0.016202083165206348, 0.7551545191665577);
+        p = m.cfFma(x, p, 2.0041169284241644);
+        p = m.cfFma(x, p, 0.7642611304733891);
+        p = m.cfFma(x, p, 0.03453868659826638);
+        p = m.cfFma(x, p, -0.0016829072605308378);
+        var q = x + 1.8970238036421054;
+        q = m.cfFma(x, q, 0.6085338522168684);
+        q = m.cfFma(x, q, 0.03467195408529984);
+        q = m.cfFma(x, q, -0.00004375359692957097);
+        q = m.cfFma(x, q, 4.178892964897981e-7);
+        break :blk p / q * v;
+    };
+    return @intFromFloat(@round(255.0 * encoded));
+}
+
+inline fn mipmapEncodeU8(v: Float, gamma: ?*const MipGammaTable) u8 {
     if (!(v > 0.0)) return 0;
     if (v >= 1.0) return 255;
-    var idx: usize = @intFromFloat(m.cfSqrt(v) * @as(Float, @floatFromInt(hint_max)));
-    if (idx > hint_max) idx = hint_max;
-    var q: usize = hint[idx];
+    const table = gamma orelse return mipmapEncodeSrgb(v);
+    const thresh = &table.thresh;
+    const idx: usize = @intFromFloat(m.cfSqrt(v) * 1023.0);
+    var q: usize = table.hint[idx];
     while (q < 255 and v >= thresh[q]) q += 1;
     while (q > 0 and v < thresh[q - 1]) q -= 1;
     return @intCast(q);
@@ -1253,9 +1258,7 @@ const MipEncodeCtx = struct {
     dst: MIPLevelData,
     use_linear: bool,
     alpha_ch: i32,
-    thresh: *const [256]Float,
-    hint: []const u8,
-    hint_max: usize,
+    gamma: ?*const MipGammaTable,
 };
 
 fn mipEncodeRows(c: *const MipEncodeCtx, y0: usize, y1: usize) void {
@@ -1266,9 +1269,6 @@ fn mipEncodeRows(c: *const MipEncodeCtx, y0: usize, y1: usize) void {
         .u8 => |dst_u8| {
             const ulin = c.use_linear;
             const ach = c.alpha_ch;
-            const thr = c.thresh;
-            const hint = c.hint;
-            const hmax = c.hint_max;
             if (ulin) {
                 for (y0..y1) |y| {
                     const srow = c.src[y * w_u * snc ..];
@@ -1289,7 +1289,7 @@ fn mipEncodeRows(c: *const MipEncodeCtx, y0: usize, y1: usize) void {
                     const srow = c.src[y * w_u * nc ..];
                     const drow = dst_u8[y * w_u * nc ..];
                     const n = w_u * nc;
-                    for (0..n) |idx| drow[idx] = mipmapEncodeU8Fast(srow[idx], thr, hint, hmax);
+                    for (0..n) |idx| drow[idx] = mipmapEncodeU8(srow[idx], c.gamma);
                 }
             } else {
                 for (y0..y1) |y| {
@@ -1303,7 +1303,7 @@ fn mipEncodeRows(c: *const MipEncodeCtx, y0: usize, y1: usize) void {
                             dp[k] = if (ki == ach)
                                 mipmapEncodeU8Linear(sp[k])
                             else
-                                mipmapEncodeU8Fast(sp[k], thr, hint, hmax);
+                                mipmapEncodeU8(sp[k], c.gamma);
                         }
                     }
                 }
@@ -1394,6 +1394,11 @@ fn freeLevelData(allocator: std.mem.Allocator, data: MIPLevelData) void {
 
 inline fn bilerp4Fma(w00: Float, w10: Float, w01: Float, w11: Float, v0: Float, v1: Float, v2: Float, v3: Float) Float {
     return m.cfFma(w11, v3, m.cfFma(w01, v2, m.cfFma(w00, v0, w10 * v1)));
+}
+
+inline fn bilerpReference(w00: Float, w10: Float, w01: Float, w11: Float, v0: Float, v1: Float, v2: Float, v3: Float) Float {
+    // Match Image::BilerpChannel, including the rounding of displacement.
+    return w00 * v0 + w10 * v1 + w01 * v2 + w11 * v3;
 }
 
 inline fn applyScaleInvert(v_in: Float, scale: Float, invert: bool) Float {
@@ -1544,19 +1549,11 @@ pub const MIPMap = struct {
             .alpha_ch = alpha_ch,
         };
 
-        var local_thresh: [256]Float = @splat(0.0);
-        var local_hint: [1024]u8 = @splat(0);
-        var u8_thresh_ptr: *const [256]Float = &local_thresh;
-        var u8_hint_slice: []const u8 = &local_hint;
-        var u8_hint_max: usize = 1023;
-
+        var gamma_table: MipGammaTable = undefined;
         if (storage == .u8) {
             if (!use_linear and !use_gamma) {
                 ensureSrgbU8Tables();
                 mm.u8_lut = g_srgb_u8_lut;
-                u8_thresh_ptr = &g_srgb_u8_thresh;
-                u8_hint_slice = &g_srgb_u8_hint;
-                u8_hint_max = mip_srgb_hint_size - 1;
             } else {
                 const inv255: Float = 1.0 / 255.0;
                 for (0..256) |idx| {
@@ -1568,23 +1565,25 @@ pub const MIPMap = struct {
                         mm.u8_lut[idx] = if (idx == 0) 0.0 else if (idx == 255) 1.0 else m.cfPow(uv, opt.gamma);
                     }
                 }
-                for (0..255) |idx| {
-                    const uv = (@as(Float, @floatFromInt(idx)) + 0.5) * inv255;
-                    local_thresh[idx] = if (use_linear) uv else m.cfPow(uv, opt.gamma);
-                }
-                local_thresh[255] = 2.0;
-                if (!use_linear) {
+                if (use_gamma) {
+                    for (0..255) |idx| {
+                        const uv = (@as(Float, @floatFromInt(idx)) + 0.5) * inv255;
+                        gamma_table.thresh[idx] = m.cfPow(uv, opt.gamma);
+                    }
+                    gamma_table.thresh[255] = 2.0;
                     const inv_1023: Float = 1.0 / 1023.0;
                     for (0..1024) |idx| {
                         const t = @as(Float, @floatFromInt(idx)) * inv_1023;
-                        local_hint[idx] = mipmapEncodeU8Thresh(t * t, &local_thresh);
+                        gamma_table.hint[idx] = mipmapEncodeU8Thresh(t * t, &gamma_table.thresh);
                     }
                 }
             }
         }
 
-        const w0: i32 = @intCast(vm.roundUpPow2(@intCast(img.width)));
-        const h0: i32 = @intCast(vm.roundUpPow2(@intCast(img.height)));
+        // v4 NormalMap reads the original Image. Resizing even level zero
+        // moves texel centers and changes the tangent-space normal.
+        const w0: i32 = if (opt.normal_map) img.width else @intCast(vm.roundUpPow2(@intCast(img.width)));
+        const h0: i32 = if (opt.normal_map) img.height else @intCast(vm.roundUpPow2(@intCast(img.height)));
         const w0_u: usize = @intCast(w0);
         const h0_u: usize = @intCast(h0);
 
@@ -1773,9 +1772,7 @@ pub const MIPMap = struct {
                 .dst = level0_data,
                 .use_linear = use_linear,
                 .alpha_ch = alpha_ch,
-                .thresh = u8_thresh_ptr,
-                .hint = u8_hint_slice,
-                .hint_max = u8_hint_max,
+                .gamma = if (use_gamma) &gamma_table else null,
             };
             if (h0 >= 64 and thread.getNumThreads() > 1) {
                 thread.parallelFor(h0_u, 8, &ectx, mipEncodeRows);
@@ -1793,7 +1790,7 @@ pub const MIPMap = struct {
         }
         defer if (scratch) |b| allocator.free(b);
 
-        const n_levels: usize = @intCast(1 + vm.log2Int(@intCast(@max(w0, h0))));
+        const n_levels: usize = if (opt.normal_map) 1 else @intCast(1 + vm.log2Int(@intCast(@max(w0, h0))));
         var levels = try allocator.alloc(MIPLevel, n_levels);
         var built_levels: usize = 0;
         errdefer {
@@ -1868,9 +1865,7 @@ pub const MIPMap = struct {
                     .dst = cur,
                     .use_linear = use_linear,
                     .alpha_ch = alpha_ch,
-                    .thresh = u8_thresh_ptr,
-                    .hint = u8_hint_slice,
-                    .hint_max = u8_hint_max,
+                    .gamma = if (use_gamma) &gamma_table else null,
                 };
                 if (parallel) {
                     thread.parallelFor(@intCast(sh), 8, &ectx, mipEncodeRows);
@@ -1966,7 +1961,7 @@ pub const MIPMap = struct {
         return self.fetchTexel(level, x, y);
     }
 
-    fn bilerpLevel(self: *const MIPMap, ch: i32, level: usize, st: Vec2) [4]Float {
+    fn bilerpLevel(self: *const MIPMap, ch: i32, level: usize, st: Vec2, scalar_texture: bool) [4]Float {
         const lv = &self.levels[level];
         const s = st.x * @as(Float, @floatFromInt(lv.width)) - 0.5;
         const t = st.y * @as(Float, @floatFromInt(lv.height)) - 0.5;
@@ -1984,16 +1979,25 @@ pub const MIPMap = struct {
         const w01 = omx * dt;
         const w11 = ds * dt;
 
-        if (ch >= 0) {
-            const ch_u: usize = @intCast(ch);
-            // Match the RGBA fast path's single post-interpolation alpha scale.
-            const raw_alpha = ch == 3 and self.alpha_ch == 3 and self.storage == .u8 and
+        if (scalar_texture or ch >= 0) {
+            // Bilerp<Float> interpolates RGB before averaging and uses alpha for RGBA.
+            const first: usize = if (!scalar_texture) @intCast(ch) else if (self.n_channels == 4) 3 else 0;
+            const count: usize = if (scalar_texture and self.n_channels == 3) 3 else 1;
+            const raw_alpha = !scalar_texture and ch == 3 and self.alpha_ch == 3 and self.storage == .u8 and
                 lv.is_pow2 and self.wrap_x == .repeat and self.wrap_y == .repeat;
-            const a = self.fetchOne(lv, is, it, ch_u, raw_alpha);
-            const b = self.fetchOne(lv, is + 1, it, ch_u, raw_alpha);
-            const c = self.fetchOne(lv, is, it + 1, ch_u, raw_alpha);
-            const d = self.fetchOne(lv, is + 1, it + 1, ch_u, raw_alpha);
-            const v = bilerp4Fma(w00, w10, w01, w11, a, b, c, d);
+            const reference_order = scalar_texture or (self.storage == .u8 and self.n_channels == 1);
+            var sum: Float = 0;
+            for (first..first + count) |i| {
+                const a = self.fetchOne(lv, is, it, i, raw_alpha);
+                const b = self.fetchOne(lv, is + 1, it, i, raw_alpha);
+                const c = self.fetchOne(lv, is, it + 1, i, raw_alpha);
+                const d = self.fetchOne(lv, is + 1, it + 1, i, raw_alpha);
+                sum += if (reference_order)
+                    bilerpReference(w00, w10, w01, w11, a, b, c, d)
+                else
+                    bilerp4Fma(w00, w10, w01, w11, a, b, c, d);
+            }
+            const v = if (count == 3) sum / 3.0 else sum;
             return .{ if (raw_alpha) v * (1.0 / 255.0) else v, 0.0, 0.0, 1.0 };
         }
 
@@ -2041,7 +2045,7 @@ pub const MIPMap = struct {
             if (nc == 1) {
                 const r0 = data_u8[y0 * w ..];
                 const r1 = data_u8[y1 * w ..];
-                const v = bilerp4Fma(w00, w10, w01, w11, lut[r0[x0]], lut[r0[x1]], lut[r1[x0]], lut[r1[x1]]);
+                const v = bilerpReference(w00, w10, w01, w11, lut[r0[x0]], lut[r0[x1]], lut[r1[x0]], lut[r1[x1]]);
                 return .{ v, v, v, 1.0 };
             }
         }
@@ -2051,7 +2055,10 @@ pub const MIPMap = struct {
         const t01 = self.fetchTexel(level, is, it + 1);
         const t11 = self.fetchTexel(level, is + 1, it + 1);
         var out: [4]Float = undefined;
-        for (0..4) |c| out[c] = bilerp4Fma(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c]);
+        for (0..4) |c| out[c] = if (self.storage == .u8 and self.n_channels == 1 and c != 3)
+            bilerpReference(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c])
+        else
+            bilerp4Fma(w00, w10, w01, w11, t00[c], t10[c], t01[c], t11[c]);
         return out;
     }
 
@@ -2082,7 +2089,7 @@ pub const MIPMap = struct {
         var C = d0x * d0x + d1x * d1x + 1.0;
         const det = A * C - B * B * 0.25;
         if (det <= 0.0 or !m.cfIsfinite(det)) {
-            return self.bilerpLevel(ch, level, st);
+            return self.bilerpLevel(ch, level, st, false);
         }
         const inv_f = 1.0 / det;
         A *= inv_f;
@@ -2091,7 +2098,7 @@ pub const MIPMap = struct {
 
         const d = -B * B + 4.0 * A * C;
         if (!(d > 0.0) or !m.cfIsfinite(d)) {
-            return self.bilerpLevel(ch, level, st);
+            return self.bilerpLevel(ch, level, st, false);
         }
         const inv_d = 1.0 / d;
         const u_sqrt = 2.0 * inv_d * m.cfSafeSqrt(d * C);
@@ -2144,7 +2151,7 @@ pub const MIPMap = struct {
             if (sum_wts > 0.0) {
                 return .{ s0_c / sum_wts, s1_c / sum_wts, s2_c / sum_wts, 1.0 };
             }
-            return self.bilerpLevel(ch, level, st);
+            return self.bilerpLevel(ch, level, st, false);
         }
 
         var it = t0;
@@ -2170,10 +2177,10 @@ pub const MIPMap = struct {
         if (sum_wts > 0.0) {
             return .{ sum[0] / sum_wts, sum[1] / sum_wts, sum[2] / sum_wts, sum[3] / sum_wts };
         }
-        return self.bilerpLevel(ch, level, st);
+        return self.bilerpLevel(ch, level, st, false);
     }
 
-    fn lookupRaw(self: *const MIPMap, ch: i32, st: Vec2, dst0_in: Vec2, dst1_in: Vec2) [4]Float {
+    fn lookupRaw(self: *const MIPMap, ch: i32, st: Vec2, dst0_in: Vec2, dst1_in: Vec2, scalar_texture: bool) [4]Float {
         if (self.levels.len == 0) return .{ 0.0, 0.0, 0.0, 1.0 };
         const n_levels: i32 = @intCast(self.levels.len);
 
@@ -2190,12 +2197,12 @@ pub const MIPMap = struct {
             const i_level: usize = @intCast(@max(@as(i32, 0), safeFloatToI32(m.cfFloor(level))));
             switch (self.filter_mode) {
                 .point => return self.pointLevel(ch, i_level, st),
-                .bilinear => return self.bilerpLevel(ch, i_level, st),
+                .bilinear => return self.bilerpLevel(ch, i_level, st, scalar_texture),
                 .trilinear => {
-                    if (!(level > 0.0)) return self.bilerpLevel(ch, 0, st);
+                    if (!(level > 0.0)) return self.bilerpLevel(ch, 0, st, scalar_texture);
                     const delta = level - @as(Float, @floatFromInt(i_level));
-                    const a = self.bilerpLevel(ch, i_level, st);
-                    const b = self.bilerpLevel(ch, i_level + 1, st);
+                    const a = self.bilerpLevel(ch, i_level, st, scalar_texture);
+                    const b = self.bilerpLevel(ch, i_level + 1, st, scalar_texture);
                     var out: [4]Float = .{ 0.0, 0.0, 0.0, 1.0 };
                     const cnt: usize = if (ch >= 0) 1 else 4;
                     for (0..cnt) |c| out[c] = types.flerp(delta, a[c], b[c]);
@@ -2221,7 +2228,7 @@ pub const MIPMap = struct {
             minor_len *= sc;
         }
         if (minor_len == 0.0) {
-            return self.bilerpLevel(ch, 0, st);
+            return self.bilerpLevel(ch, 0, st, scalar_texture);
         }
         const lod = types.fmax(0.0, mipLevel(n_levels, minor_len));
         const i_lod_i = safeFloatToI32(m.cfFloor(lod));
@@ -2240,7 +2247,7 @@ pub const MIPMap = struct {
 
     /// Raw multi-channel lookup (applies scale & invert to RGB/gray, preserves linear alpha in [3]).
     pub fn lookupRgba(self: *const MIPMap, st: Vec2, dst0: Vec2, dst1: Vec2) [4]Float {
-        var out = self.lookupRaw(-1, st, dst0, dst1);
+        var out = self.lookupRaw(-1, st, dst0, dst1, false);
         if (self.n_channels == 1) {
             const v = applyScaleInvert(out[0], self.scale, self.invert);
             return .{ v, v, v, 1.0 };
@@ -2271,7 +2278,7 @@ pub const MIPMap = struct {
     pub fn lookupChannel(self: *const MIPMap, st: Vec2, dst0: Vec2, dst1: Vec2, ch_enum: TexChannel) Float {
         const nc = self.n_channels;
         if ((ch_enum == .auto and nc == 3) or (ch_enum == .y and nc >= 3)) {
-            const tex = self.lookupRaw(-1, st, dst0, dst1);
+            const tex = self.lookupRaw(-1, st, dst0, dst1, false);
             const v = if (ch_enum == .y)
                 0.212671 * tex[0] + 0.715160 * tex[1] + 0.072169 * tex[2]
             else
@@ -2288,7 +2295,7 @@ pub const MIPMap = struct {
         } else if (ch >= nc) {
             ch = 0;
         }
-        const tex = self.lookupRaw(ch, st, dst0, dst1);
+        const tex = self.lookupRaw(ch, st, dst0, dst1, false);
         return if (alpha) tex[0] else applyScaleInvert(tex[0], self.scale, self.invert);
     }
 
@@ -2296,7 +2303,7 @@ pub const MIPMap = struct {
     pub fn lookupAlpha(self: *const MIPMap, st: Vec2) Float {
         if (self.levels.len == 0) return 1.0;
         const nc = self.n_channels;
-        const raw = self.bilerpLevel(if (nc == 3) -1 else nc - 1, 0, st);
+        const raw = self.bilerpLevel(if (nc == 3) -1 else nc - 1, 0, st, false);
         if (nc == 4 or nc == 2) return raw[0];
         const v = if (nc == 1) raw[0] else (raw[0] + raw[1] + raw[2]) * (1.0 / 3.0);
         return applyScaleInvert(v, self.scale, self.invert);
@@ -2427,70 +2434,50 @@ pub const TexMapping2D = struct {
     }
 
     pub fn eval(self: *const TexMapping2D, ctx: *const TexEvalContext) TexCoord2D {
-        switch (self.kind) {
-            .uv => return .{
-                .st = Vec2.init(self.su * ctx.uv.x + self.du, self.sv * ctx.uv.y + self.dv),
-                .dstdx = Vec2.init(self.su * ctx.dudx, self.sv * ctx.dvdx),
-                .dstdy = Vec2.init(self.su * ctx.dudy, self.sv * ctx.dvdy),
-            },
-            .spherical => {
-                const delta: Float = 0.1;
-                const p0 = mapSphericalPt(&self.texture_from_render, ctx.p);
-                const px = mapSphericalPt(&self.texture_from_render, ctx.p.add(ctx.dpdx.scale(delta)));
-                const py = mapSphericalPt(&self.texture_from_render, ctx.p.add(ctx.dpdy.scale(delta)));
-                var dx = px.sub(p0).scale(1.0 / delta);
-                var dy = py.sub(p0).scale(1.0 / delta);
-                if (dx.y > 0.5) {
-                    dx.y = 1.0 - dx.y;
-                } else if (dx.y < -0.5) {
-                    dx.y = -(dx.y + 1.0);
+        if (self.kind == .uv) return .{
+            .st = Vec2.init(self.su * ctx.uv.x + self.du, self.sv * ctx.uv.y + self.dv),
+            .dstdx = Vec2.init(self.su * ctx.dudx, self.sv * ctx.dvdx),
+            .dstdy = Vec2.init(self.su * ctx.dudy, self.sv * ctx.dvdy),
+        };
+
+        const p = self.texture_from_render.applyPoint(ctx.p);
+        const dx = self.texture_from_render.applyVec(ctx.dpdx);
+        const dy = self.texture_from_render.applyVec(ctx.dpdy);
+        var st: Vec2 = undefined;
+        var ds: Vec3 = undefined;
+        var dt: Vec3 = undefined;
+        if (self.kind == .planar) {
+            ds = self.vs;
+            dt = self.vt;
+            st = Vec2.init(self.ds + Vec3.dot(p, ds), self.dt + Vec3.dot(p, dt));
+        } else {
+            // Differentiate the angle across its seam. On the axis there is
+            // no defined azimuth, so use a zero angular footprint.
+            const r2 = p.x * p.x + p.y * p.y;
+            const denom = 2 * types.pi * r2;
+            ds = if (r2 > 0) Vec3.init(-p.y / denom, p.x / denom, 0) else .{};
+            if (self.kind == .cylindrical) {
+                st = Vec2.init((types.pi + m.cfAtan2(p.y, p.x)) * types.inv_2pi, p.z);
+                dt = Vec3.init(0, 0, 1);
+            } else {
+                // v4 orders coordinates as theta/phi and gradients as azimuth/elevation.
+                const v = p.norm();
+                st = Vec2.init(vm.sphericalTheta(v) * types.inv_pi, vm.sphericalPhi(v) * types.inv_2pi);
+                dt = .{};
+                if (r2 > 0) {
+                    const r = m.cfSqrt(r2);
+                    const scale = 1.0 / (types.pi * (r2 + p.z * p.z));
+                    dt = Vec3.init(p.x * p.z / r, p.y * p.z / r, -r).scale(scale);
                 }
-                if (dy.y > 0.5) {
-                    dy.y = 1.0 - dy.y;
-                } else if (dy.y < -0.5) {
-                    dy.y = -(dy.y + 1.0);
-                }
-                return .{ .st = p0, .dstdx = dx, .dstdy = dy };
-            },
-            .cylindrical => {
-                const delta: Float = 0.01;
-                const p0 = mapCylindricalPt(&self.texture_from_render, ctx.p);
-                const px = mapCylindricalPt(&self.texture_from_render, ctx.p.add(ctx.dpdx.scale(delta)));
-                const py = mapCylindricalPt(&self.texture_from_render, ctx.p.add(ctx.dpdy.scale(delta)));
-                var dx = px.sub(p0).scale(1.0 / delta);
-                var dy = py.sub(p0).scale(1.0 / delta);
-                if (dx.x > 0.5) {
-                    dx.x = 1.0 - dx.x;
-                } else if (dx.x < -0.5) {
-                    dx.x = -(dx.x + 1.0);
-                }
-                if (dy.x > 0.5) {
-                    dy.x = 1.0 - dy.x;
-                } else if (dy.x < -0.5) {
-                    dy.x = -(dy.x + 1.0);
-                }
-                return .{ .st = p0, .dstdx = dx, .dstdy = dy };
-            },
-            .planar => return .{
-                .st = Vec2.init(self.ds + Vec3.dot(ctx.p, self.vs), self.dt + Vec3.dot(ctx.p, self.vt)),
-                .dstdx = Vec2.init(Vec3.dot(ctx.dpdx, self.vs), Vec3.dot(ctx.dpdx, self.vt)),
-                .dstdy = Vec2.init(Vec3.dot(ctx.dpdy, self.vs), Vec3.dot(ctx.dpdy, self.vt)),
-            },
+            }
         }
+        return .{
+            .st = st,
+            .dstdx = Vec2.init(Vec3.dot(ds, dx), Vec3.dot(dt, dx)),
+            .dstdy = Vec2.init(Vec3.dot(ds, dy), Vec3.dot(dt, dy)),
+        };
     }
 };
-
-inline fn mapSphericalPt(xf: *const Transform, p: Vec3) Vec2 {
-    const v = xf.applyPoint(p).norm();
-    const theta = vm.sphericalTheta(v);
-    const phi = vm.sphericalPhi(v);
-    return Vec2.init(theta * types.inv_pi, phi * types.inv_2pi);
-}
-
-inline fn mapCylindricalPt(xf: *const Transform, p: Vec3) Vec2 {
-    const pt = xf.applyPoint(p);
-    return Vec2.init((types.pi + m.cfAtan2(pt.y, pt.x)) * types.inv_2pi, pt.z);
-}
 
 pub const TexMapping3D = struct {
     is_identity: bool = true,
@@ -2767,6 +2754,18 @@ pub const TextureStore = struct {
     }
 
     pub fn addSpecScale(self: *TextureStore, allocator: std.mem.Allocator, scale_float_id: i32, spec_tex_id: i32) !i32 {
+        // Fold a constant into a copy of the image before converting
+        // filtered RGB to a spectrum, as in SpectrumScaledTexture::Create.
+        if (scale_float_id >= 0 and scale_float_id < self.float_texs.items.len and
+            spec_tex_id >= 0 and spec_tex_id < self.spec_texs.items.len)
+        {
+            const factor = self.float_texs.items[@intCast(scale_float_id)];
+            var image = self.spec_texs.items[@intCast(spec_tex_id)];
+            if (factor == .constant and image == .imagemap) {
+                image.imagemap.scale *= factor.constant;
+                return self.pushSpecTex(allocator, image);
+            }
+        }
         return self.pushSpecTex(allocator, .{ .scale = .{ .scale_float_id = scale_float_id, .spec_tex_id = spec_tex_id } });
     }
 
@@ -2917,7 +2916,11 @@ pub const TextureStore = struct {
                 const st = Vec2.init(c2.st.x, 1.0 - c2.st.y);
                 const dst0 = Vec2.init(c2.dstdx.x, -c2.dstdx.y);
                 const dst1 = Vec2.init(c2.dstdy.x, -c2.dstdy.y);
-                const v = mm.lookupChannel(st, dst0, dst1, im.channel);
+                // v4 FloatImageTexture uses one filter for every material parameter.
+                const v = if (im.channel == .auto)
+                    applyScaleInvert(mm.lookupRaw(0, st, dst0, dst1, true)[0], mm.scale, mm.invert)
+                else
+                    mm.lookupChannel(st, dst0, dst1, im.channel);
                 return applyScaleInvert(v, im.scale, im.invert);
             },
             .ptex => |px| {
@@ -3277,6 +3280,10 @@ test "PbrtSpectrum all variants, scaling, maxValue, toRGB, photometricNorm" {
 test "Perlin noise3, dnoise3, fbm, turbulence, windy, marble" {
     const t = std.testing;
 
+    // v4 near the cell boundary, where reassociation changes the weight.
+    const expected: Float = if (types.float_as_double) -0x1.a5319ffdb349bp-2 else -0x1.a531b4p-2;
+    try t.expectEqual(expected, noise3(Vec3.init(0.28125, -0.0029296875, 1.28125)));
+
     // Exact zeros at integer lattice points (Perlin property)
     try t.expectApproxEqAbs(@as(Float, 0.0), noise3(Vec3.init(0.0, 0.0, 0.0)), 1e-6);
     try t.expectApproxEqAbs(@as(Float, 0.0), noise3(Vec3.init(3.0, -5.0, 7.0)), 1e-6);
@@ -3444,6 +3451,35 @@ test "MIPMap F32/F16/U8 storage, NPOT Lanczos, EWA/Trilinear/Bilinear/Point, Oct
     defer mm_nm.deinit(alloc);
     const nm_sample = mm_nm.lookupNormal(Vec2.init(0.25, 0.25)); // exact center of texel (0,0)
     try t.expectApproxEqAbs(@as(Float, 0.9), nm_sample.x, 1e-5);
+}
+
+test "Image mapping uses analytic differentials in texture space" {
+    const t = std.testing;
+    const xf = Transform.translate(Vec3.init(1, 0, 0));
+    var ctx = TexEvalContext{ .dpdx = Vec3.init(0, 2, 3), .dpdy = Vec3.init(1, -1, -2) };
+    const cyl = TexMapping2D.cylindrical(xf).eval(&ctx);
+    try t.expectApproxEqAbs(@as(Float, 0.5), cyl.st.x, 1e-6);
+    try t.expectApproxEqAbs(types.inv_pi, cyl.dstdx.x, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, 3), cyl.dstdx.y, 1e-6);
+    try t.expectApproxEqAbs(-types.inv_2pi, cyl.dstdy.x, 1e-6);
+    try t.expectApproxEqAbs(@as(Float, -2), cyl.dstdy.y, 1e-6);
+
+    const sph = TexMapping2D.spherical(xf).eval(&ctx);
+    try t.expectApproxEqAbs(@as(Float, 0.5), sph.st.x, 1e-6);
+    try t.expectApproxEqAbs(types.inv_pi, sph.dstdx.x, 1e-6);
+    try t.expectApproxEqAbs(-3 * types.inv_pi, sph.dstdx.y, 1e-6);
+    try t.expectApproxEqAbs(-types.inv_2pi, sph.dstdy.x, 1e-6);
+    try t.expectApproxEqAbs(2 * types.inv_pi, sph.dstdy.y, 1e-6);
+
+    var mapping = TexMapping2D.planar(Vec3.init(2, 3, -1), Vec3.init(3, 0, 2), 0.25, -0.5);
+    mapping.texture_from_render = xf;
+    const plane = mapping.eval(&ctx);
+    try t.expect(plane.st.x == 2.25 and plane.st.y == 2.5);
+    try t.expect(plane.dstdx.x == 3 and plane.dstdx.y == 6);
+    try t.expect(plane.dstdy.x == 1 and plane.dstdy.y == -1);
+    ctx.p = Vec3.init(-1, 0, 1);
+    const pole = TexMapping2D.spherical(xf).eval(&ctx);
+    try t.expect(pole.dstdx.x == 0 and pole.dstdx.y == 0 and pole.dstdy.x == 0 and pole.dstdy.y == 0);
 }
 
 test "TextureStore all float & spectrum texture nodes, alpha callback, bumpMap & normalMap" {
@@ -3630,6 +3666,18 @@ test "TextureStore all float & spectrum texture nodes, alpha callback, bumpMap &
     try t.expectEqual(@as(Float, 1.0), store.evalAlpha(-1, Vec2.init(0.5, 0.5), 0));
 }
 
+test "normal maps preserve the native texel centers and repeat seam" {
+    const alloc = std.testing.allocator;
+    var pixels = [_]f32{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    const image = codec.Image{ .width = 3, .height = 1, .n_channels = 3, .fmt = .half, .pixels_f32 = &pixels };
+    var mm = try MIPMap.initFromImage(alloc, &image, .{ .normal_map = true, .encoding = .linear });
+    defer mm.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), mm.levels.len);
+    try std.testing.expectEqual(@as(i32, 3), mm.levels[0].width);
+    try std.testing.expectEqual(Vec3.init(0, 1, 0), mm.lookupNormal(Vec2.init(0.5, 0.5)));
+    try std.testing.expectEqual(Vec3.init(0.5, 0, 0.5), mm.lookupNormal(Vec2.init(-1, 0.5)));
+}
+
 test "linear normal maps decode all bytes by FP32 division in both precisions" {
     const alloc = std.testing.allocator;
     var bytes: [256 * 3]u8 = undefined;
@@ -3647,6 +3695,83 @@ test "linear normal maps decode all bytes by FP32 division in both precisions" {
         try std.testing.expectEqual(expected, n.x);
         try std.testing.expectEqual(expected, n.y);
         try std.testing.expectEqual(expected, n.z);
+    }
+}
+
+test "RGB image channels are filtered before scalar averaging or albedo scaling" {
+    const alloc = std.testing.allocator;
+    var pixels = [_]u8{ 11, 48, 85, 122, 159, 196, 233, 14, 51, 88, 125, 162 };
+    const image = codec.Image{ .width = 2, .height = 2, .n_channels = 3, .fmt = .u8, .pixels_u8 = &pixels };
+    var opt = MIPMapOptions.default();
+    opt.encoding = .srgb;
+    opt.filter_mode = .bilinear;
+    var store = TextureStore.init();
+    defer store.deinit(alloc);
+    var mm = try MIPMap.initFromImage(alloc, &image, opt);
+    const id = store.addMipmap(alloc, mm) catch |err| {
+        mm.deinit(alloc);
+        return err;
+    };
+    const tex = try store.addFloatImageMap(alloc, TexMapping2D.uv(1, 1, 0, 0), id, .auto, 1, false);
+    for (1..16) |i| {
+        const u = @as(Float, @floatFromInt(i)) / 16;
+        const v: Float = 0.4375;
+        const ctx = TexEvalContext{
+            .uv = Vec2.init((u + 0.5) / 2, 1 - (v + 0.5) / 2),
+            .dudx = 0.125,
+            .dvdy = 0.0625,
+        };
+        var sum: Float = 0;
+        for (0..3) |c| {
+            sum += (1 - u) * (1 - v) * mm.u8_lut[pixels[c]] +
+                u * (1 - v) * mm.u8_lut[pixels[3 + c]] +
+                (1 - u) * v * mm.u8_lut[pixels[6 + c]] +
+                u * v * mm.u8_lut[pixels[9 + c]];
+        }
+        try std.testing.expectEqual(sum / 3, store.evalFloat(tex, &ctx));
+    }
+
+    // A constant scale belongs to the image, before albedo conversion.
+    const point = TexEvalContext{ .uv = Vec2.init(0.25, 0.25) };
+    const swl = spec.sampleVisibleWavelengths(0.31);
+    const uv = TexMapping2D.uv(1, 1, 0, 0);
+    const src = try store.addSpecImageMap(alloc, uv, id, .albedo, 1, false);
+    const twice = try store.addSpecImageMap(alloc, uv, id, .albedo, 2, false);
+    const sc = try store.addFloatConstant(alloc, 2);
+    const original = store.evalSpectrum(src, &point, &swl);
+    const scaled = try store.addSpecScale(alloc, sc, src);
+    try std.testing.expectEqual(store.evalSpectrum(twice, &point, &swl), store.evalSpectrum(scaled, &point, &swl));
+    try std.testing.expectEqual(original, store.evalSpectrum(src, &point, &swl));
+}
+
+test "sRGB displacement decodes bytes, interpolates and encodes the next mip" {
+    const alloc = std.testing.allocator;
+    var bytes = [_]u8{ 21, 141, 202, 106 };
+    const image = codec.Image{ .width = 2, .height = 2, .n_channels = 1, .fmt = .u8, .pixels_u8 = &bytes };
+    var opt = MIPMapOptions.default();
+    opt.encoding = .srgb;
+    opt.filter_mode = .bilinear;
+    var mm = try MIPMap.initFromImage(alloc, &image, opt);
+    defer mm.deinit(alloc);
+    for (mm.u8_lut, 0..) |linear, i| {
+        const u = @as(Float, @floatFromInt(i)) / 255.0;
+        try std.testing.expectEqual(spec.srgbToLinear(u), linear);
+    }
+    const zero = Vec2.init(0, 0);
+    const st = Vec2.init(0.5, 0.453125);
+    const v = mm.lookupFloat(st, zero, zero);
+    try std.testing.expectEqual(Vec3.init(v, v, v), mm.lookupRgb(st, zero, zero));
+    mm.wrap_x = .clamp;
+    mm.wrap_y = .clamp;
+    try std.testing.expectEqual(Vec3.init(v, v, v), mm.lookupRgb(st, zero, zero));
+    // The mean is exactly on a byte boundary with v4's FP32 LinearToSRGB8.
+    if (types.float_as_double) {
+        try std.testing.expectEqual(@as(u8, 137), mm.levels[1].data.u8[0]);
+        const t = &mm.u8_lut;
+        try std.testing.expectEqual(19 * t[21] / 64 + 19 * t[141] / 64 + 13 * t[202] / 64 + 13 * t[106] / 64, v);
+    } else {
+        try std.testing.expectEqual(@as(u8, 138), mm.levels[1].data.u8[0]);
+        try std.testing.expectEqual(@as(Float, 0x1.d82898p-3), v); // v4 MIPMap::Filter<Float>
     }
 }
 

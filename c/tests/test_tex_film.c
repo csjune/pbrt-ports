@@ -268,7 +268,45 @@ static void test_bilerp_fma_parity(void) {
  * 3. Procedural Textures, Real Bench Assets, Alpha, BumpMap & NormalMap
  * ============================================================================ */
 
+static void test_image_mapping_derivatives(void) {
+    Transform xf = xf_translate(vec3(1, 0, 0));
+    PbrtTexEvalCtx ctx = { .dpdx = vec3(0, 2, 3), .dpdy = vec3(1, -1, -2) };
+    PbrtTexMapping2D cyl = pbrt_map2d_cylindrical(xf);
+    PbrtTexMapping2D sph = pbrt_map2d_spherical(xf);
+    Vec2f st, dx, dy;
+    pbrt_map2d_eval(&cyl, &ctx, &st, &dx, &dy);
+    EXPECT_NEAR_F32(st.x, PBRT_F(0.5), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dx.x, PBRT_INV_PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dx.y, PBRT_F(3.0), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dy.x, -PBRT_INV_2PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dy.y, -PBRT_F(2.0), PBRT_F(1e-6));
+    pbrt_map2d_eval(&sph, &ctx, &st, &dx, &dy);
+    EXPECT_NEAR_F32(st.x, PBRT_F(0.5), PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dx.x, PBRT_INV_PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dx.y, -3 * PBRT_INV_PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dy.x, -PBRT_INV_2PI, PBRT_F(1e-6));
+    EXPECT_NEAR_F32(dy.y, 2 * PBRT_INV_PI, PBRT_F(1e-6));
+
+    PbrtTexMapping2D plane = pbrt_map2d_planar(vec3(2, 3, -1), vec3(3, 0, 2),
+                                              PBRT_F(0.25), -PBRT_F(0.5));
+    plane.texture_from_render = xf;
+    pbrt_map2d_eval(&plane, &ctx, &st, &dx, &dy);
+    EXPECT_TRUE(st.x == PBRT_F(2.25) && st.y == PBRT_F(2.5));
+    EXPECT_TRUE(dx.x == 3 && dx.y == 6 && dy.x == 1 && dy.y == -1);
+    ctx.p = vec3(-1, 0, 1);
+    pbrt_map2d_eval(&sph, &ctx, &st, &dx, &dy);
+    EXPECT_TRUE(dx.x == 0 && dx.y == 0 && dy.x == 0 && dy.y == 0);
+}
+
 static void test_procedural_and_real_textures(void) {
+    /* Near a cell boundary the fade weight is sensitive to reassociation. */
+    Float noise = pbrt_noise3(vec3(PBRT_F(.28125), -PBRT_F(.0029296875), PBRT_F(1.28125)));
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(noise == -0x1.a5319ffdb349bp-2);
+#else
+    EXPECT_TRUE(noise == -0x1.a531b4p-2f);
+#endif
+
     PbrtTextureStore store;
     pbrt_tex_store_init(&store);
 
@@ -891,6 +929,19 @@ static void test_film_rgb_splat_sensor_io(void) {
  * 7. Camera Tests (Perspective We/PDF_We/SampleWi, Orthographic, Spherical, Realistic)
  * ============================================================================ */
 
+static void test_differential_plane(void) {
+    /* v4 Dot(Normal3f, Vector3f) compensates the inner products. */
+    SurfaceInteraction si = {};
+    si.p = vec3(1.75f, 0.25f, 0);
+    si.n = vec3(0.6f, 0.8f, 0);
+    si.dpdu = vec3(-0.8f, 0.6f, 0);
+    si.dpdv = vec3(0, 0, 1);
+    RayDiff rd = { .has_diffs = true, .rx_d = { 0, 1, 0 }, .ry_d = { 0, 1, 0 } };
+    pbrt_si_compute_differentials(&si, &rd, nullptr, 1);
+    EXPECT_TRUE(cf_fabs(si.dpdx.y - 1.3125f) < 5e-8f);
+    EXPECT_TRUE(si.dpdy.y == si.dpdx.y);
+}
+
 /* On this equal-area camera the 256-point diagonal misses the minimum.
    Keep the oracle separate from the sample count in the constructor. */
 static void test_camera_minimum_differentials(void) {
@@ -1074,6 +1125,27 @@ static void test_cameras_projective_and_spherical(void) {
     pbrt_filter_destroy(&box);
 }
 
+static void test_normal_map_native_grid(void) {
+    // v4 samples the original image even if normal maps and ordinary textures
+    // share the same file. A 3x1 map exercises the non-power-of-two repeat seam.
+    f32 pixels[] = {1,0,0, 0,1,0, 0,0,1};
+    CImage img = { .width=3, .height=1, .n_channels=3, .fmt=CIMG_FMT_HALF, .pixels_f32=pixels };
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.encoding = CIMG_ENC_LINEAR;
+    opt.normal_map = true;
+    PbrtMIPMap mm;
+    bool ok = pbrt_mipmap_init_from_image(&mm, &img, opt);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    EXPECT_EQ_I64(mm.n_levels, 1);
+    EXPECT_EQ_I64(mm.levels[0].width, 3);
+    Vec3f middle = pbrt_mipmap_lookup_normal(&mm, vec2(0.5f, 0.5f));
+    EXPECT_TRUE(middle.x == 0 && middle.y == 1 && middle.z == 0);
+    Vec3f seam = pbrt_mipmap_lookup_normal(&mm, vec2(-1, 0.5f));
+    EXPECT_TRUE(seam.x == 0.5f && seam.y == 0 && seam.z == 0.5f);
+    pbrt_mipmap_destroy(&mm);
+}
+
 static void test_normal_map_linear_bytes(void) {
     u8 values[256 * 3];
     for (i32 i = 0; i < 256; ++i)
@@ -1092,6 +1164,116 @@ static void test_normal_map_linear_bytes(void) {
         Float expected = (Float)((f32)i / 255.f);
         EXPECT_TRUE(n.x == expected && n.y == expected && n.z == expected);
     }
+    pbrt_mipmap_destroy(&mm);
+}
+
+static void test_rgb_image_scalar_and_scale(void) {
+    u8 pixels[] = {11, 48, 85, 122, 159, 196, 233, 14, 51, 88, 125, 162};
+    CImage img = {.width=2, .height=2, .n_channels=3, .fmt=CIMG_FMT_U8, .pixels_u8=pixels};
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.encoding = CIMG_ENC_SRGB;
+    opt.filter_mode = PBRT_FILTER_BILINEAR;
+    PbrtMIPMap mm;
+    bool ok = pbrt_mipmap_init_from_image(&mm, &img, opt);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    PbrtTextureStore store;
+    pbrt_tex_store_init(&store);
+    i32 id = pbrt_tex_store_add_mipmap(&store, mm);
+    i32 tex = pbrt_tex_add_float_imagemap(&store, pbrt_map2d_uv(1, 1, 0, 0), id,
+                                          PBRT_TEX_CH_AUTO, 1, false);
+    for (i32 i = 1; i < 16; ++i) {
+        Float u = (Float)i / 16, v = PBRT_F(0.4375);
+        Vec2f st = vec2((u + PBRT_F(0.5)) / 2, (v + PBRT_F(0.5)) / 2);
+        PbrtTexEvalCtx ctx = {.uv = vec2(st.x, 1 - st.y), .dudx = PBRT_F(0.125),
+                              .dvdy = PBRT_F(0.0625)};
+        Float sum = 0;
+        for (i32 c = 0; c < 3; ++c)
+            sum += (1-u)*(1-v) * mm.u8_lut[pixels[c]] +
+                   u*(1-v) * mm.u8_lut[pixels[3+c]] +
+                   (1-u)*v * mm.u8_lut[pixels[6+c]] +
+                   u*v * mm.u8_lut[pixels[9+c]];
+        EXPECT_TRUE(pbrt_tex_eval_float(&store, tex, &ctx) == sum / 3);
+    }
+
+    // An external constant multiplier must behave like the image's own
+    // scale, including albedo clamping. Do not change the shared source.
+    PbrtTexEvalCtx point = {.uv = vec2(PBRT_F(0.25), PBRT_F(0.25))};
+    SampledWavelengths swl = pbrt_swl_sample_visible(PBRT_F(0.31));
+    PbrtTexMapping2D uv = pbrt_map2d_uv(1, 1, 0, 0);
+    i32 src = pbrt_tex_add_spec_imagemap(&store, uv, id, PBRT_RGB_SPEC_ALBEDO, 1, false);
+    i32 twice = pbrt_tex_add_spec_imagemap(&store, uv, id, PBRT_RGB_SPEC_ALBEDO, 2, false);
+    i32 sc = pbrt_tex_add_float_constant(&store, 2);
+    SampledSpectrum orig = pbrt_tex_eval_spectrum(&store, src, &point, &swl);
+    i32 scaled = pbrt_tex_add_spec_scale(&store, sc, src);
+    SampledSpectrum actual = pbrt_tex_eval_spectrum(&store, scaled, &point, &swl);
+    SampledSpectrum expected = pbrt_tex_eval_spectrum(&store, twice, &point, &swl);
+    SampledSpectrum again = pbrt_tex_eval_spectrum(&store, src, &point, &swl);
+    for (i32 c = 0; c < 4; ++c) {
+        EXPECT_TRUE(actual[c] == expected[c]);
+        EXPECT_TRUE(orig[c] == again[c]);
+    }
+    pbrt_tex_store_destroy(&store);
+}
+
+static void test_camera_inverse_differentials(void) {
+    const Float h = sizeof(Float) == 4 ? 0x1p-24f : 0x1p-53;
+    Transform t = xf_identity();
+    t.m_inv.m[0][2] = 1;
+    t.m_inv.m[0][3] = -h;
+    PbrtAnimatedTransform at = pbrt_anim_xf_static(t);
+    EXPECT_TRUE(pbrt_anim_xf_inv_point(&at, vec3(1, 0, h), 0).x == 1);
+
+    // The rotation builder normalizes the direction. An extra normalization
+    // changes the residual at grazing angles, even for an identity camera.
+    PbrtCamera cam = {};
+    cam.render_from_camera = pbrt_anim_xf_static(xf_identity());
+    cam.min_dir_diff_x = vec3(PBRT_F(0.0002), 0, 0);
+    Vec3f n = vec3(0, 1, 0), axis = vec3(0, 0, 1);
+    for (i32 i = 0; i < 16; ++i) {
+        Vec3f p = vec3(363 + i, -157, -224);
+        Transform down = pbrt_transform_rotate_from_to(p, axis);
+        Vec3f pd = xf_point(&down, p), nd = xf_normal(&down, n);
+        Vec3f d = v3_add(axis, cam.min_dir_diff_x);
+        Float tx = nd.z * pd.z / v3_dot_normal(d, nd);
+        Vec3f expected = xf_inv_vec(&down, v3_sub(v3_scale(d, tx), pd));
+        Vec3f dx, dy;
+        pbrt_camera_approximate_dp_dxy(&cam, p, n, 0, 1, &dx, &dy);
+        EXPECT_TRUE(dx.x == expected.x && dx.y == expected.y && dx.z == expected.z);
+    }
+}
+
+static void test_mipmap_srgb_bytes(void) {
+    // A 2x2 displacement map. The 1x1 mip falls directly on a byte-rounding
+    // boundary in v4's FP32 LinearToSRGB8, just below it in double precision.
+    u8 values[] = {21, 141, 202, 106};
+    CImage img = { .width=2, .height=2, .n_channels=1, .fmt=CIMG_FMT_U8, .pixels_u8=values };
+    PbrtMIPMapOptions opt = pbrt_mipmap_options_default();
+    opt.encoding = CIMG_ENC_SRGB;
+    opt.filter_mode = PBRT_FILTER_BILINEAR;
+    PbrtMIPMap mm;
+    bool ok = pbrt_mipmap_init_from_image(&mm, &img, opt);
+    EXPECT_TRUE(ok);
+    if (!ok) return;
+    i32 mismatches = 0;
+    for (i32 i = 0; i < 256; ++i)
+        mismatches += mm.u8_lut[i] != pbrt_srgb_to_linear((Float)i / PBRT_F(255.0));
+    EXPECT_EQ_I64(mismatches, 0);
+    Vec2f st = vec2(PBRT_F(0.5), PBRT_F(0.453125));
+    Float v = pbrt_mipmap_lookup_float(&mm, st, vec2(0, 0), vec2(0, 0));
+    Vec3f rgb = pbrt_mipmap_lookup_rgb(&mm, st, vec2(0, 0), vec2(0, 0));
+    EXPECT_TRUE(rgb.x == v && rgb.y == v && rgb.z == v);
+    mm.wrap_x = mm.wrap_y = PBRT_WRAP_CLAMP;
+    rgb = pbrt_mipmap_lookup_rgb(&mm, st, vec2(0, 0), vec2(0, 0));
+    EXPECT_TRUE(rgb.x == v && rgb.y == v && rgb.z == v);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_EQ_I64(mm.levels[1].data_u8[0], 137);
+    Float a = mm.u8_lut[21], b = mm.u8_lut[141], c = mm.u8_lut[202], d = mm.u8_lut[106];
+    EXPECT_TRUE(v == (19 * a / 64 + 19 * b / 64 + 13 * c / 64 + 13 * d / 64));
+#else
+    EXPECT_EQ_I64(mm.levels[1].data_u8[0], 138);
+    EXPECT_TRUE(v == 0x1.d82898p-3f);  // v4 MIPMap::Filter<Float>
+#endif
     pbrt_mipmap_destroy(&mm);
 }
 
@@ -1346,17 +1528,23 @@ int c_main(int argc, char **argv) {
     TEST_RUN(ewa_fp32_reference);
     TEST_RUN(ewa_wide_footprint);
     TEST_RUN(normal_map_linear_bytes);
+    TEST_RUN(normal_map_native_grid);
+    TEST_RUN(mipmap_srgb_bytes);
+    TEST_RUN(rgb_image_scalar_and_scale);
+    TEST_RUN(camera_inverse_differentials);
     TEST_RUN(mipmap_unquantized_reductions);
     TEST_RUN(mipmap_level0_normal_unblurred);
     TEST_RUN(disable_image_textures);
     TEST_RUN(iss51_point_filter_and_motion_bounds);
     TEST_RUN(bilerp_fma_parity);
+    TEST_RUN(image_mapping_derivatives);
     TEST_RUN(procedural_and_real_textures);
     TEST_RUN(bump_and_normal_map);
     TEST_RUN(animated_transform);
     TEST_RUN(filters_and_sampler);
     TEST_RUN(film_double_accumulators);
     TEST_RUN(film_rgb_splat_sensor_io);
+    TEST_RUN(differential_plane);
     TEST_RUN(camera_minimum_differentials);
     TEST_RUN(perspective_oblique_raster);
     TEST_RUN(cameras_projective_and_spherical);

@@ -104,6 +104,7 @@ typedef struct PbrtMIPMapOptions {
     CImgEncoding   encoding;
     Float            gamma;
     bool           disable_image_textures;
+    bool           normal_map;  // Sample the original image, without a MIP pyramid.
 } PbrtMIPMapOptions;
 
 typedef enum PbrtMIPStorage : u8 {

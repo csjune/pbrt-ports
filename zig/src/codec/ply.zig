@@ -1170,6 +1170,8 @@ inline fn diffOfProductsF(a: Float, b: Float, c: Float, d: Float) Float {
     return dop + err;
 }
 
+// Divide by length directly, including for split-edge normals. Multiplying
+// by a rounded reciprocal can change subsequent displacement and shading.
 inline fn accumTriNormalSerial(p: []const Float, n: []Float, nv: i32, v0: i32, v1: i32, v2: i32) void {
     const nvu: u32 = @intCast(nv);
     if (@as(u32, @bitCast(v0)) >= nvu or @as(u32, @bitCast(v1)) >= nvu or @as(u32, @bitCast(v2)) >= nvu) return;
@@ -1190,10 +1192,10 @@ inline fn accumTriNormalSerial(p: []const Float, n: []Float, nv: i32, v0: i32, v
     const cz = diffOfProductsF(ax, by, ay, bx);
     const l2 = cx * cx + cy * cy + cz * cz;
     if (l2 > 0.0) {
-        const inv: Float = 1.0 / math.cfSqrt(l2);
-        const nx = cx * inv;
-        const ny = cy * inv;
-        const nz = cz * inv;
+        const len = math.cfSqrt(l2);
+        const nx = cx / len;
+        const ny = cy / len;
+        const nz = cz / len;
         n[idx0 * 3 + 0] += nx;
         n[idx0 * 3 + 1] += ny;
         n[idx0 * 3 + 2] += nz;
@@ -1211,10 +1213,10 @@ fn normalizeVertexNormalsWorker(norms: []Float, start: usize, end: usize) void {
         const vn = norms[idx * 3 ..][0..3];
         const l2 = vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2];
         if (l2 > 0.0) {
-            const inv: Float = 1.0 / math.cfSqrt(l2);
-            vn[0] *= inv;
-            vn[1] *= inv;
-            vn[2] *= inv;
+            const len = math.cfSqrt(l2);
+            vn[0] /= len;
+            vn[1] /= len;
+            vn[2] /= len;
         }
     }
 }
@@ -1484,10 +1486,10 @@ const DispBuildMesh = struct {
         var nz = n0[2] + n1[2];
         const l2 = nx * nx + ny * ny + nz * nz;
         if (l2 > 0.0) {
-            const inv: Float = 1.0 / math.cfSqrt(l2);
-            nx *= inv;
-            ny *= inv;
-            nz *= inv;
+            const len = math.cfSqrt(l2);
+            nx /= len;
+            ny /= len;
+            nz /= len;
         }
         const mn = [3]Float{ nx, ny, nz };
 
@@ -1776,10 +1778,10 @@ fn bfsMidpointWorker(c: *BfsLevelCtx, cs: usize, ce: usize) void {
             var nz = n0[2] + n1[2];
             const l2 = nx * nx + ny * ny + nz * nz;
             if (l2 > 0.0) {
-                const inv: Float = 1.0 / math.cfSqrt(l2);
-                nx *= inv;
-                ny *= inv;
-                nz *= inv;
+                const len = math.cfSqrt(l2);
+                nx /= len;
+                ny /= len;
+                nz /= len;
             }
             c.n_data[vmid * 3 + 0] = nx;
             c.n_data[vmid * 3 + 1] = ny;
@@ -2205,6 +2207,20 @@ pub fn displace(
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+test "PLY divides face and vertex normals component by component" {
+    const alloc = std.testing.allocator;
+    var points = [_]Float{ 0, 0, 0, 1, 0, 0, 0, 7, 1 };
+    var tris = [_]i32{ 0, 1, 2 };
+    var mesh = ctypes.TriQuadMesh{ .p = &points, .n_verts = 3, .tri_indices = &tris, .n_tris = 1 };
+    try computeNormals(alloc, &mesh);
+    defer alloc.free(mesh.n.?);
+    const y = -1 / math.cfSqrt(50);
+    const z = 7 / math.cfSqrt(50);
+    const len = math.cfSqrt(y * y + z * z);
+    try std.testing.expectEqual(y / len, mesh.n.?[1]);
+    try std.testing.expectEqual(z / len, mesh.n.?[2]);
+}
 
 test "PLY write/read round-trip with tris, BLP quads, face_indices (#556), triangulation & computeNormals" {
     const t = std.testing;

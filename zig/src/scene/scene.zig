@@ -889,15 +889,51 @@ fn parseSpdFile(allocator: std.mem.Allocator, resolved_path: []const u8) !?[]Flo
     return try vals.toOwnedSlice(allocator);
 }
 
-/// Parse PBRT column-major 16-float array into row-major Transform (exact Transpose matching v4).
+/// Invert the matrix as supplied, then transpose both halves of the
+/// transform. Reversing the order rounds camera origins differently.
 fn xfFromPbrtM16(tr: *const [16]Float) Transform {
-    var mat: Mat4 = undefined;
-    for (0..4) |col| {
-        for (0..4) |row| {
-            mat.m[row][col] = tr[col * 4 + row];
-        }
+    var raw: Mat4 = undefined;
+    for (0..4) |i| raw.m[i] = tr[4 * i ..][0..4].*;
+    const t = Transform.fromMat4(raw);
+    return Transform.fromPair(t.m.transpose(), t.m_inv.transpose());
+}
+
+test "Camera matrix inverts before transposing as in v4" {
+    const xf = xfFromPbrtM16(&.{
+        -0.999887, 0.00390257, 0.0145262, 0,
+        0, 0.965755, -0.259457, 0,
+        0.0150413, 0.259428, 0.965645, 0,
+        0.146624, -9.36998, 28.765, 1,
+    });
+    const x = -xf.m_inv.m[0][3];
+    if (types.float_as_double) {
+        try std.testing.expectApproxEqAbs(@as(Float, 0x1.e09bb55673a7fp-3), x, 1e-14);
+    } else {
+        try std.testing.expectEqual(@as(Float, 0x1.e09bb4p-3), x);
     }
-    return Transform.fromMat4(mat);
+}
+
+// v4 accumulates each scene matrix product with FMA in column order.
+// The rounded matrix determines both the vertices and the next CTM.
+fn sceneMatrixProduct(a: Mat4, b: Mat4) Mat4 {
+    var result: Mat4 = std.mem.zeroes(Mat4);
+    for (0..4) |i| for (0..4) |k| {
+        for (0..4) |j|
+            result.m[i][j] = m.cfFma(a.m[i][k], b.m[k][j], result.m[i][j]);
+    };
+    return result;
+}
+
+fn sceneCompose(a: Transform, b: Transform) Transform {
+    return Transform.fromPair(sceneMatrixProduct(a.m, b.m), sceneMatrixProduct(b.m_inv, a.m_inv));
+}
+
+test "Concatenating a shear accumulates camera translations in v4 order" {
+    const shift = Transform.translate(Vec3.init(-0.2, -0.5, 0.6));
+    const shear = xfFromPbrtM16(&.{ 1, 0, 0, 0, -1, 1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1 });
+    const camera = sceneCompose(shift, shear);
+    const expected: Float = if (types.float_as_double) 0x1.9999999999998p-4 else 0x1.99999p-4;
+    try std.testing.expectEqual(expected, camera.m_inv.m[0][3]);
 }
 
 fn xfEqual(a: *const Transform, b: *const Transform) bool {
@@ -998,6 +1034,7 @@ const MipmapCacheEntry = struct {
     filter: tex.FilterMode = .bilinear,
     wrap: tex.WrapMode = .repeat,
     max_aniso: Float = 8.0,
+    normal_map: bool = false,
     mm: tex.MIPMap = .{},
     ok: bool = false,
     store_mm_id: i32 = -1,
@@ -1502,17 +1539,19 @@ const SceneBuilder = struct {
         filter: tex.FilterMode,
         wrap: tex.WrapMode,
         max_aniso: Float,
+        normal_map: bool,
     ) !i32 {
         const raw_id = try self.cacheRegRawImg(raw_path, loc, enc, gamma, false);
         if (raw_id < 0) return -1;
 
         var key_buf: [128]u8 = undefined;
         const aniso_i: i32 = @intFromFloat(m.cfRint(max_aniso * 100.0));
-        const key = std.fmt.bufPrint(&key_buf, "{d}|{d}|{d}|{d}", .{
+        const key = std.fmt.bufPrint(&key_buf, "{d}|{d}|{d}|{d}|{d}", .{
             raw_id,
             @backingInt(filter),
             @backingInt(wrap),
             aniso_i,
+            @intFromBool(normal_map),
         }) catch return error.OutOfMemory;
 
         if (self.mm_cache_map.get(key)) |existing| return existing;
@@ -1523,6 +1562,7 @@ const SceneBuilder = struct {
             .filter = filter,
             .wrap = wrap,
             .max_aniso = max_aniso,
+            .normal_map = normal_map,
         });
         const arena_key = try self.arenaDup(key);
         try self.mm_cache_map.put(self.allocator, arena_key, id);
@@ -1605,15 +1645,15 @@ const SceneBuilder = struct {
 
     fn gsApplyXform(self: *SceneBuilder, t: Transform, replace: bool) void {
         if ((self.gs.active_xform_bits & 1) != 0) {
-            self.gs.ctm[0] = if (replace) t else Transform.compose(self.gs.ctm[0], t);
+            self.gs.ctm[0] = if (replace) t else sceneCompose(self.gs.ctm[0], t);
         }
         if ((self.gs.active_xform_bits & 2) != 0) {
-            self.gs.ctm[1] = if (replace) t else Transform.compose(self.gs.ctm[1], t);
+            self.gs.ctm[1] = if (replace) t else sceneCompose(self.gs.ctm[1], t);
         }
     }
 
     fn renderFromObj(self: *const SceneBuilder, idx: usize) Transform {
-        return Transform.fromMat4(Mat4.mul(self.render_from_world.m, self.gs.ctm[idx].m));
+        return Transform.fromMat4(sceneMatrixProduct(self.render_from_world.m, self.gs.ctm[idx].m));
     }
 
     fn gsIsAnimated(self: *const SceneBuilder) bool {
@@ -1681,7 +1721,7 @@ const SceneBuilder = struct {
         var normal_mm_id: i32 = -1;
         const nmap_fn = merged.getOneString("normalmap", "");
         if (nmap_fn.len > 0) {
-            normal_mm_id = try self.cacheRegMipmap(nmap_fn, loc, .linear, 1.0, .bilinear, .repeat, 1.0);
+            normal_mm_id = try self.cacheRegMipmap(nmap_fn, loc, .linear, 1.0, .bilinear, .repeat, 1.0, true);
         }
 
         var bsdf_id: i32 = -1;
@@ -2298,7 +2338,7 @@ fn cbTexture(
             const fm = parseTexFilterMode(merged.getOneString("filter", "bilinear"), b.disable_texture_filtering);
             const wm = parseTexWrapMode(merged.getOneString("wrap", "repeat"));
             const max_aniso = merged.getOneFloat("maxanisotropy", 8.0);
-            mm_id = b.cacheRegMipmap(fn_str, loc, enc_spec.enc, enc_spec.gamma, fm, wm, max_aniso) catch -1;
+            mm_id = b.cacheRegMipmap(fn_str, loc, enc_spec.enc, enc_spec.gamma, fm, wm, max_aniso, false) catch -1;
         }
     } else if (std.mem.eql(u8, texname, "ptex")) {
         const fn_str = merged.getOneString("filename", "");
@@ -2442,7 +2482,8 @@ fn cbShape(user: ?*anyopaque, name: []const u8, params: *const ParamList, loc: F
     } else params;
 
     const is_anim_world = (b.active_proto < 0) and b.gsIsAnimated();
-    const world_xf = if (b.active_proto >= 0) Transform.fromMat4(b.gs.ctm[0].m) else b.renderFromObj(0);
+    // v4 stores the prototype in render space, like a top-level shape.
+    const world_xf = b.renderFromObj(0);
     const wrap_in_proto = is_anim_world;
     const xf = if (wrap_in_proto) Transform.identity() else world_xf;
     const rev = b.gs.reverse_orientation;
@@ -2630,16 +2671,17 @@ fn cbObjectInstance(user: ?*anyopaque, name: []const u8, loc: FileLoc) void {
         b.warn(loc, "ObjectInstance \"{s}\" not defined", .{name});
         return;
     };
-    const is_anim = b.gsIsAnimated();
-    const axf = if (is_anim)
-        AnimatedTransform.make(b.renderFromObj(0), b.gs.xform_start_time, b.renderFromObj(1), b.gs.xform_end_time)
+    // Undo the prototype's change of basis on the right at both endpoints.
+    const start = sceneCompose(b.renderFromObj(0), b.world_from_render);
+    const axf = if (b.gsIsAnimated())
+        AnimatedTransform.make(start, b.gs.xform_start_time, sceneCompose(b.renderFromObj(1), b.world_from_render), b.gs.xform_end_time)
     else
         AnimatedTransform{};
     b.instances.append(b.allocator, .{
         .proto_idx = pid,
-        .render_from_obj = b.renderFromObj(0),
+        .render_from_obj = start,
         .anim_render_from_obj = axf,
-        .is_animated = is_anim,
+        .is_animated = axf.is_animated,
     }) catch |err| {
         b.setError(loc, "out of memory appending ObjectInstance \"{s}\" ({s})", .{ name, @errorName(err) });
     };
@@ -2762,6 +2804,7 @@ fn streamImgMipOne(idx: usize, c: *const StreamImgMipCtx) void {
         opt.wrap_x = me.wrap;
         opt.wrap_y = me.wrap;
         opt.max_anisotropy = me.max_aniso;
+        opt.normal_map = me.normal_map;
         opt.encoding = ent.enc;
         opt.gamma = ent.gamma;
         // CRITICAL: keep scale=1, invert=false on shared MIPMap; per-tex scale/invert runs in eval!
@@ -3226,10 +3269,9 @@ fn buildMap2D(pl: *const ParamList, render_from_tex: *const Transform) tex.TexMa
         const v2 = pl.getOneVector3("v2", Vec3.init(0.0, 1.0, 0.0));
         const du = pl.getOneFloat("udelta", 0.0);
         const dv = pl.getOneFloat("vdelta", 0.0);
-        const trans = Vec3.init(tfr.m.m[0][3], tfr.m.m[1][3], tfr.m.m[2][3]);
-        const vs = Transform.matApplyNormal(&tfr.m, v1);
-        const vt = Transform.matApplyNormal(&tfr.m, v2);
-        return tex.TexMapping2D.planar(vs, vt, du + Vec3.dot(trans, v1), dv + Vec3.dot(trans, v2));
+        var plane = tex.TexMapping2D.planar(v1, v2, du, dv);
+        plane.texture_from_render = tfr;
+        return plane;
     }
     const su = pl.getOneFloat("uscale", 1.0);
     const sv = pl.getOneFloat("vscale", 1.0);
@@ -4087,8 +4129,8 @@ fn buildFilmSamplerIntegrator(b: *SceneBuilder, s: *Scene) !void {
             fcfg.output_from_render = AnimatedTransform.static(b.world_from_render);
             fcfg.apply_inverse = false;
         } else {
-            const rfc0 = Transform.compose(b.render_from_world, b.cam_world_from_cam[0]);
-            const rfc1 = Transform.compose(b.render_from_world, b.cam_world_from_cam[1]);
+            const rfc0 = sceneCompose(b.render_from_world, b.cam_world_from_cam[0]);
+            const rfc1 = sceneCompose(b.render_from_world, b.cam_world_from_cam[1]);
             fcfg.output_from_render = AnimatedTransform.make(rfc0, b.cam_t0, rfc1, b.cam_t1);
             fcfg.apply_inverse = true;
         }
@@ -4236,8 +4278,8 @@ fn buildCamera(b: *const SceneBuilder, s: *Scene) !void {
     const cname = if (b.camera_name.len > 0) b.camera_name else "perspective";
     const cpl = &b.camera_params;
 
-    const rfc0 = Transform.compose(b.render_from_world, b.cam_world_from_cam[0]);
-    const rfc1 = Transform.compose(b.render_from_world, b.cam_world_from_cam[1]);
+    const rfc0 = sceneCompose(b.render_from_world, b.cam_world_from_cam[0]);
+    const rfc1 = sceneCompose(b.render_from_world, b.cam_world_from_cam[1]);
     const rfc = AnimatedTransform.make(rfc0, b.cam_t0, rfc1, b.cam_t1);
 
     var sopen = cpl.getOneFloat("shutteropen", 0.0);
@@ -6113,6 +6155,10 @@ test "Scene full inline load, queries, interface pass-through, BSDF/BSSRDF, Vert
     try t.expect(scene.needs_ray_diffs);
     try t.expectEqual(@as(usize, 1), scene.blas_list.len);
     try t.expectEqual(@as(i64, 1), scene.n_instances);
+    // The camera translation (+6 Z) is already in the prototype.
+    const instances = scene.bvhPtr().?.hot_instances;
+    try t.expectEqual(@as(usize, 1), instances.len);
+    try t.expectApproxEqAbs(@as(Float, 1.8), instances[0].render_from_obj.m.m[2][3], 1e-6);
     // Lights: 2 area triangles + infinite + point + distant = 5 lights
     try t.expectEqual(@as(usize, 5), scene.lights.len);
     try t.expectEqual(@as(usize, 1), scene.infinite_lights.len);

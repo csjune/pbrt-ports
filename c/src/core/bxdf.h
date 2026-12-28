@@ -252,8 +252,8 @@ typedef struct HairBxDFData {
     FloatMask4      mp_small;
     Float             gamma_o;
     Float             cos_go;
-    Float             inv_s;
-    Float             inv_norm_s;
+    Float             logistic_scale;
+    Float             logistic_mass;
 } HairBxDFData;
 
 typedef struct LayeredBxDFData {

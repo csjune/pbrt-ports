@@ -275,10 +275,16 @@ Vec3f pbrt_anim_xf_point(const PbrtAnimatedTransform *at, Vec3f p, Float time) {
 }
 
 Vec3f pbrt_anim_xf_inv_point(const PbrtAnimatedTransform *at, Vec3f p, Float time) {
-    if (!at->is_animated || time <= at->start_time) return xf_inv_point(&at->start_xf, p);
-    if (time >= at->end_time) return xf_inv_point(&at->end_xf, p);
+    // Transform::ApplyInverse groups the z product with translation.
+    // This residual affects the footprint computed from a camera-space point.
     Transform t = pbrt_anim_xf_interpolate(at, time);
-    return xf_inv_point(&t, p);
+    const Mat4 *m = &t.m_inv;
+    Float q[4];
+    for (i32 i = 0; i < 4; ++i)
+        q[i] = (m->m[i][0] * p.x + m->m[i][1] * p.y) +
+               (m->m[i][2] * p.z + m->m[i][3]);
+    Vec3f result = vec3(q[0], q[1], q[2]);
+    return q[3] == PBRT_F(1.0) ? result : v3_div(result, q[3]);
 }
 
 Vec3f pbrt_anim_xf_vec(const PbrtAnimatedTransform *at, Vec3f v, Float time) {
@@ -2913,7 +2919,8 @@ void pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, Vec3f n,
                                     Float time, i32 spp, Vec3f *dpdx, Vec3f *dpdy) {
     if (!cam || !dpdx || !dpdy) return;
     Vec3f p_cam = pbrt_anim_xf_inv_point(&cam->render_from_camera, p, time);
-    Transform down_z = pbrt_transform_rotate_from_to(v3_norm(p_cam), vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
+    // pbrt_transform_rotate_from_to normalizes its inputs.
+    Transform down_z = pbrt_transform_rotate_from_to(p_cam, vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)));
     Vec3f p_dz = xf_point(&down_z, p_cam);
     Vec3f n_cam = pbrt_anim_xf_inv_normal(&cam->render_from_camera, n, time);
     Vec3f n_dz = xf_normal(&down_z, n_cam);
@@ -2921,13 +2928,13 @@ void pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, Vec3f n,
 
     Vec3f x_o = cam->min_pos_diff_x;
     Vec3f x_d = v3_add(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), cam->min_dir_diff_x);
-    Float denom_x = v3_dot(n_dz, x_d);
-    Float tx = (denom_x != PBRT_F(0.0)) ? (-(v3_dot(n_dz, x_o) - d) / denom_x) : PBRT_F(0.0);
+    Float denom_x = v3_dot_normal(x_d, n_dz);
+    Float tx = (denom_x != PBRT_F(0.0)) ? (-(v3_dot_normal(x_o, n_dz) - d) / denom_x) : PBRT_F(0.0);
 
     Vec3f y_o = cam->min_pos_diff_y;
     Vec3f y_d = v3_add(vec3(PBRT_F(0.0), PBRT_F(0.0), PBRT_F(1.0)), cam->min_dir_diff_y);
-    Float denom_y = v3_dot(n_dz, y_d);
-    Float ty = (denom_y != PBRT_F(0.0)) ? (-(v3_dot(n_dz, y_o) - d) / denom_y) : PBRT_F(0.0);
+    Float denom_y = v3_dot_normal(y_d, n_dz);
+    Float ty = (denom_y != PBRT_F(0.0)) ? (-(v3_dot_normal(y_o, n_dz) - d) / denom_y) : PBRT_F(0.0);
 
     Vec3f px = v3_add(x_o, v3_scale(x_d, tx));
     Vec3f py = v3_add(y_o, v3_scale(y_d, ty));
@@ -2944,12 +2951,12 @@ void pbrt_camera_approximate_dp_dxy(const PbrtCamera *cam, Vec3f p, Vec3f n,
 void pbrt_si_compute_differentials(SurfaceInteraction *si, const RayDiff *rd,
                                    const PbrtCamera *cam, i32 spp) {
     if (!si) return;
-    if (rd && rd->has_diffs && v3_dot(si->n, rd->rx_d) != PBRT_F(0.0) &&
-        v3_dot(si->n, rd->ry_d) != PBRT_F(0.0)) {
-        Float d = -v3_dot(si->n, si->p);
-        Float tx = (-v3_dot(si->n, rd->rx_o) - d) / v3_dot(si->n, rd->rx_d);
+    if (rd && rd->has_diffs && v3_dot_normal(rd->rx_d, si->n) != PBRT_F(0.0) &&
+        v3_dot_normal(rd->ry_d, si->n) != PBRT_F(0.0)) {
+        Float d = -v3_dot_normal(si->p, si->n);
+        Float tx = (-v3_dot_normal(rd->rx_o, si->n) - d) / v3_dot_normal(rd->rx_d, si->n);
         Vec3f px = v3_add(rd->rx_o, v3_scale(rd->rx_d, tx));
-        Float ty = (-v3_dot(si->n, rd->ry_o) - d) / v3_dot(si->n, rd->ry_d);
+        Float ty = (-v3_dot_normal(rd->ry_o, si->n) - d) / v3_dot_normal(rd->ry_d, si->n);
         Vec3f py = v3_add(rd->ry_o, v3_scale(rd->ry_d, ty));
         si->dpdx = v3_sub(px, si->p);
         si->dpdy = v3_sub(py, si->p);

@@ -29,7 +29,8 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
@@ -174,7 +175,7 @@ declare %struct.Vec3f @pbrt_eval_texture_rgb(ptr, i32, %struct.Vec3f, %struct.Ve
 declare float @pbrt_tr_roughness_to_alpha(float)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
 declare i32 @pbrt_mat_is_pure_delta(ptr, i32, i32)
-declare i32 @pbrt_mat_is_pure_delta_reg(ptr, i32, i32, i32) memory(read)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
 declare float @pbrt_bsdf_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
 declare %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, float, %struct.Vec2f, <4 x float>, i32, i32)
@@ -1757,7 +1758,7 @@ fin:
   ret float %res
 }
 
-define internal i1 @vertex_is_connectible(ptr %sc, ptr %v) nounwind memory(read) {
+define internal i1 @vertex_is_connectible(ptr %sc, ptr %v) nounwind {
 entry:
   %tp = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 0
   %t = load i32, ptr %tp, align 4
@@ -1795,7 +1796,19 @@ chk_surf:
   %n_mats = load i32, ptr %nm_p, align 4
   %vertex_reg_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 16
   %regularize = load i32, ptr %vertex_reg_p, align 4
-  %is_d = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mid, i32 %regularize)
+  %tex_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %tex = load ptr, ptr %tex_p, align 8
+  %pos_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 5
+  %pos = load %struct.Vec3f, ptr %pos_p, align 4
+  %ns_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 9
+  %ns = load %struct.Vec3f, ptr %ns_p, align 4
+  %uv_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 11
+  %uv = load %struct.Vec2f, ptr %uv_p, align 4
+  %face_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 17
+  %face = load i32, ptr %face_p, align 4
+  %footprint_p = getelementptr %struct.BDPTVertex, ptr %v, i64 0, i32 18
+  %footprint = load %struct.TextureDiffs, ptr %footprint_p, align 4
+  %is_d = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mid, i32 %regularize, ptr %tex, %struct.Vec3f %pos, i32 %face, %struct.Vec3f %ns, %struct.Vec2f %uv, %struct.TextureDiffs %footprint)
   %not_d = icmp eq i32 %is_d, 0
   ret i1 %not_d
 ret_t:

@@ -46,13 +46,16 @@
   ptr, ptr, ptr, ptr, i32,
   ptr, ptr, i32, i32
 }
+%struct.ImageCoordinates = type { float, float, float, float, float, float }
+declare %struct.ImageCoordinates @pbrt_image_coordinates(ptr captures(none), %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs) nounwind memory(read)
 %struct.PbrtTexture = type { i32, i32, %struct.Vec3f, float, float, float, float, ptr, ptr, ptr }
 %struct.PbrtMaterial = type {
   i32, i32, i32, i32,
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
@@ -430,6 +433,91 @@ entry:
 }
 
 ; Test 2: SAH BVH build, closest hit, occlusion, empty BVH safety
+%struct.PbrtInstance = type { ptr, %struct.Transform, i32 }
+declare i32 @pbrt_bvh_build_ex(ptr, ptr, i32, ptr, i32, ptr, i32, ptr, i32, ptr)
+declare float @lml_next_float_up(float) nounwind memory(none)
+@n_inst_bounds = private unnamed_addr constant [25 x i8] c"core/instance_hit_bounds\00", align 1
+@n_inst_mirror = private unnamed_addr constant [21 x i8] c"core/instance_mirror\00", align 1
+@inst_coords = private constant [3 x %struct.Vec3f] [
+  %struct.Vec3f { float 0.0, float 0.0, float 1.0 },
+  %struct.Vec3f { float 1.0, float 0.0, float 1.0 },
+  %struct.Vec3f { float 0.0, float 1.0, float 1.0 }
+], align 16
+@inst_idx = private constant [3 x i32] [ i32 0, i32 1, i32 2 ], align 4
+
+; Even an identity instance offsets the ray and rounds its hit bounds.
+define internal void @test_instance_hit_bounds(i1 %mirror) nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 16
+  %blas = alloca %struct.PbrtBVH, align 16
+  %tlas = alloca %struct.PbrtBVH, align 16
+  %inst = alloca %struct.PbrtInstance, align 16
+  %si = alloca %struct.SurfaceInteraction, align 16
+  %name = select i1 %mirror, ptr @n_inst_mirror, ptr @n_inst_bounds
+  call void @c_begin(ptr %name)
+  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @inst_coords, ptr null, ptr null, ptr @inst_idx, i32 0, i32 -1, i32 0, i32 -1, i32 -1 }, ptr %mesh, align 8
+  %brc = call i32 @pbrt_bvh_build(ptr %blas, ptr %mesh, i32 1)
+  %built = icmp ne i32 %brc, 0
+  call void @c_check(i1 %built)
+  br i1 %built, label %wrap, label %done
+wrap:
+  store %struct.PbrtInstance zeroinitializer, ptr %inst, align 16
+  store ptr %blas, ptr %inst, align 8
+  %xf = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 1
+  %sx = select i1 %mirror, float -1.0, float 1.0
+  call void @pbrt_xform_scale(float %sx, float 1.0, float 1.0, ptr %xf)
+  %sw = getelementptr %struct.PbrtInstance, ptr %inst, i64 0, i32 2
+  %flag = zext i1 %mirror to i32
+  store i32 %flag, ptr %sw, align 4
+  %trc = call i32 @pbrt_bvh_build_ex(ptr %tlas, ptr null, i32 0, ptr null, i32 0, ptr null, i32 0, ptr %inst, i32 1, ptr null)
+  %ok = icmp ne i32 %trc, 0
+  call void @c_check(i1 %ok)
+  br i1 %ok, label %probe, label %cleanup
+probe:
+  %ox = fmul float %sx, 0.25
+  %ro = call %struct.Vec3f @pbrt_vec3_make(float %ox, float 0.25, float 2.0)
+  %rd = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float -1.0)
+  %any = call i32 @pbrt_bvh_intersect_p(ptr %tlas, %struct.Vec3f %ro, %struct.Vec3f %rd, float 8.0)
+  %any_ok = icmp ne i32 %any, 0
+  call void @c_check(i1 %any_ok)
+  %near = call i32 @pbrt_bvh_intersect_p(ptr %tlas, %struct.Vec3f %ro, %struct.Vec3f %rd, float 0.5)
+  %miss = icmp eq i32 %near, 0
+  call void @c_check(i1 %miss)
+  %hit = call i32 @pbrt_bvh_intersect(ptr %tlas, %struct.Vec3f %ro, %struct.Vec3f %rd, float 8.0, ptr %si)
+  %found = icmp ne i32 %hit, 0
+  call void @c_check(i1 %found)
+  br i1 %found, label %verify, label %free
+verify:
+  ; v4 gives t = 1 - 4 ulps at 1 and radius 6.75 ulps in both precisions.
+  %next = call float @lml_next_float_up(float 1.0)
+  %ulp = fsub float %next, 1.0
+  %delta = fmul float 4.0, %ulp
+  %want_t = fsub float 1.0, %delta
+  %want_e = fmul float 6.75, %ulp
+  %tp = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 8
+  %ep = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 1, i32 2
+  %t = load float, ptr %tp, align 4
+  %e = load float, ptr %ep, align 4
+  %same_t = fcmp oeq float %t, %want_t
+  %same_e = fcmp oeq float %e, %want_e
+  call void @c_check(i1 %same_t)
+  call void @c_check(i1 %same_e)
+  %np = getelementptr %struct.SurfaceInteraction, ptr %si, i64 0, i32 3, i32 2
+  %nz = load float, ptr %np, align 4
+  %oriented = fcmp oeq float %nz, 1.0
+  call void @c_check(i1 %oriented)
+  br label %free
+free:
+  call void @pbrt_bvh_free(ptr %tlas)
+  br label %cleanup
+cleanup:
+  call void @pbrt_bvh_free(ptr %blas)
+  br label %done
+done:
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_bvh() nounwind {
 entry:
   %P = alloca [18 x float], align 16
@@ -1701,6 +1789,62 @@ end:
   ret void
 }
 
+%struct.LightSiblingPair = type {
+  <2 x float>, <2 x float>, <2 x float>, <2 x float>,
+  <2 x float>, <2 x float>, <2 x float>, <2 x float>,
+  <2 x float>, <2 x float>, <2 x float>, <2 x float>,
+  <2 x float>, i32, i32, [4 x i32]
+}
+
+; Heap-allocated LightBVH payload stored behind PbrtLightSampler field 4 (preserves PbrtLightSampler ABI):
+declare %struct.Vec3f @pbrt_octahedral_decode(i32) nounwind memory(none)
+@triangle_light_pts = private constant [3 x %struct.Vec3f] [
+  %struct.Vec3f zeroinitializer,
+  %struct.Vec3f { float 13.0, float 0.0, float -23.0 },
+  %struct.Vec3f { float 0.0, float 1.0, float -5.0 }
+]
+@triangle_light_idx = private constant [3 x i32] [i32 0, i32 1, i32 2]
+
+; The normal (23, 65, 13) is close to an octahedral quantization boundary.
+; A rounded reciprocal moves its Y code from 53855 to 53856 in FP32.
+define internal void @check_triangle_light_axis() nounwind {
+entry:
+  %mesh = alloca %struct.PbrtTriMesh, align 16
+  %lights = alloca [2 x %struct.PbrtLight], align 16
+  %ls = alloca %struct.PbrtLightSampler, align 8
+  store %struct.PbrtTriMesh { i32 3, i32 1, ptr @triangle_light_pts, ptr null, ptr null, ptr @triangle_light_idx, i32 0, i32 0, i32 0, i32 0, i32 0 }, ptr %mesh, align 16
+  %l0 = insertvalue %struct.PbrtLight zeroinitializer, i32 3, 0
+  %l1 = insertvalue %struct.PbrtLight %l0, %struct.Vec3f { float 1.0, float 1.0, float 1.0 }, 2
+  %l2 = insertvalue %struct.PbrtLight %l1, float 1.0, 3
+  store %struct.PbrtLight %l2, ptr %lights, align 16
+  call void @pbrt_light_preprocess(ptr %lights, ptr %mesh, %struct.Bounds3f zeroinitializer)
+  %light = load %struct.PbrtLight, ptr %lights, align 16
+  %other = getelementptr %struct.PbrtLight, ptr %lights, i32 1
+  store %struct.PbrtLight %light, ptr %other, align 4
+  call void @pbrt_light_sampler_init(ptr %ls, i32 2, ptr %lights, i32 2, ptr %mesh)
+  %slot = getelementptr %struct.PbrtLightSampler, ptr %ls, i64 0, i32 4
+  %tree = load ptr, ptr %slot, align 8
+  %have = icmp ne ptr %tree, null
+  call void @c_check(i1 %have)
+  br i1 %have, label %load, label %done
+load:
+  %pairs = load ptr, ptr %tree, align 8
+  %built = icmp ne ptr %pairs, null
+  call void @c_check(i1 %built)
+  br i1 %built, label %check, label %done
+check:
+  %expected = call %struct.Vec3f @pbrt_octahedral_decode(i32 3529481509)
+  %ey = extractvalue %struct.Vec3f %expected, 1
+  %yp = getelementptr %struct.LightSiblingPair, ptr %pairs, i64 0, i32 6
+  %y = load float, ptr %yp, align 4
+  %same = fcmp oeq float %ey, %y
+  call void @c_check(i1 %same)
+  br label %done
+done:
+  call void @pbrt_light_sampler_free(ptr %ls)
+  ret void
+}
+
 @n_tree_order = private constant [25 x i8] c"core/light_tree_ordering\00"
 @n_tree_quant = private constant [26 x i8] c"core/light_tree_quantized\00"
 define internal void @test_light_tree_probes() nounwind {
@@ -1713,6 +1857,7 @@ entry:
   call void @c_end()
   ; Collinear points force equal splitting; far lights set the 16-bit grid.
   call void @c_begin(ptr @n_tree_quant)
+  call void @check_triangle_light_axis()
   %near = call %struct.Vec3f @pbrt_vec3_make(float f0x3CA3D70A, float f0x3C23D70A, float f0x3C23D70A)
   call void @check_tree_probes(ptr @tree_compact, i32 4, i32 2, %struct.Vec3f %near)
   call void @c_end()
@@ -2133,6 +2278,223 @@ accept:
   %density_err = call float @llvm.fabs.f32(float %density_diff)
   %density_ok = fcmp olt float %density_err, f0x37A7C5AC
   call void @c_check(i1 %density_ok)
+  ret void
+}
+
+@n_cc_rough = private unnamed_addr constant [32 x i8] c"core/coated_conductor_roughness\00"
+; One linear PFM texel equal to 0.25. Six anisotropy settings give six
+; unique map entries, exercising the parser's deferred texture selection.
+@k_cc_map_path = private unnamed_addr constant [28 x i8] c"build/test_tmp/cc_rough.pfm\00"
+@k_cc_map = private unnamed_addr constant [16 x i8] c"Pf\0A1 1\0A-1.0\0A\00\00\80\3E"
+@k_cc_rough_path = private unnamed_addr constant [29 x i8] c"build/test_tmp/cc_rough.pbrt\00"
+@k_cc_rough = private unnamed_addr constant [1156 x i8] c"WorldBegin\0ATexture \22r\22 \22float\22 \22imagemap\22 \22string filename\22 \22cc_rough.pfm\22\0ATexture \22t\22 \22float\22 \22imagemap\22 \22string filename\22 \22cc_rough.pfm\22 \22float maxanisotropy\22 [1]\0ATexture \22g\22 \22float\22 \22imagemap\22 \22string filename\22 \22cc_rough.pfm\22 \22float maxanisotropy\22 [2]\0ATexture \22u\22 \22float\22 \22imagemap\22 \22string filename\22 \22cc_rough.pfm\22 \22float maxanisotropy\22 [3]\0ATexture \22v\22 \22float\22 \22imagemap\22 \22string filename\22 \22cc_rough.pfm\22 \22float maxanisotropy\22 [4]\0AMaterial \22coatedconductor\22 \22texture thickness\22 \22t\22 \22texture g\22 \22g\22 \22texture interface.roughness\22 \22r\22 \22float interface.vroughness\22 [0.0625] \22float conductor.roughness\22 [0.5625] \22texture conductor.vroughness\22 \22v\22\0AMaterial \22coatedconductor\22 \22texture interface.roughness\22 \22r\22 \22texture conductor.uroughness\22 \22u\22 \22float conductor.vroughness\22 [0.125] \22bool remaproughness\22 false\0ATexture \22bare\22 \22float\22 \22imagemap\22 \22string filename\22 \22cc_rough.pfm\22 \22float maxanisotropy\22 [5]\0AMaterial \22conductor\22 \22texture roughness\22 \22bare\22 \22float vroughness\22 [0.0625]\0ATexture \22smooth\22 \22float\22 \22constant\22 \22float value\22 [0]\0AMaterial \22conductor\22 \22texture roughness\22 \22smooth\22\0AMaterial \22conductor\22 \22float uroughness\22 [0.25] \22float vroughness\22 [0.0625]\0A\00"
+
+; Exercise both fallback axes, a constant override of a texture, and a texture
+; override of a constant. A named float texture may have ID zero.
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
+
+; Different declarations of a shared image must keep their own mappings.
+@n_image_coords = private unnamed_addr constant [23 x i8] c"core/image_coordinates\00"
+@k_image_coords_path = private unnamed_addr constant [27 x i8] c"build/test_tmp/coords.pbrt\00"
+@k_image_map_path = private unnamed_addr constant [26 x i8] c"build/test_tmp/coords.pfm\00"
+@k_image_coords = private unnamed_addr constant [411 x i8] c"WorldBegin\0ATranslate -1 0 0\0ATexture \22cylindrical\22 \22float\22 \22imagemap\22 \22string filename\22 \22coords.pfm\22 \22string mapping\22 \22cylindrical\22\0ATexture \22spherical\22 \22float\22 \22imagemap\22 \22string filename\22 \22coords.pfm\22 \22string mapping\22 \22spherical\22\0ATexture \22planar\22 \22float\22 \22imagemap\22 \22string filename\22 \22coords.pfm\22 \22string mapping\22 \22planar\22 \22vector3 v1\22 [2 3 -1] \22vector3 v2\22 [3 0 2] \22float udelta\22 [0.25] \22float vdelta\22 [-0.5]\0A\00"
+
+define internal void @test_image_coordinates() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  call void @c_begin(ptr @n_image_coords)
+  call void @pbrt_scene_init(ptr %sc)
+  %wm = call i32 @pbrt_write_entire_file(ptr @k_image_map_path, ptr @k_cc_map, i64 16)
+  %wr = call i32 @pbrt_write_entire_file(ptr @k_image_coords_path, ptr @k_image_coords, i64 410)
+  %pr = call i32 @pbrt_parse_scene_file(ptr @k_image_coords_path, ptr %sc)
+  %rm = call i32 @lml_fs_remove(ptr @k_image_coords_path)
+  %mr = call i32 @lml_fs_remove(ptr @k_image_map_path)
+  %ntp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 13
+  %nt = load i32, ptr %ntp, align 4
+  %valid = icmp eq i32 %nt, 3
+  call void @c_check(i1 %valid)
+  br i1 %valid, label %check, label %done
+check:
+  %tex_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %tex = load ptr, ptr %tex_p, align 8
+  %d0 = insertvalue %struct.TextureDiffs zeroinitializer, %struct.Vec3f { float 0.0, float 2.0, float 3.0 }, 1
+  %d = insertvalue %struct.TextureDiffs %d0, %struct.Vec3f { float 1.0, float -1.0, float -2.0 }, 2
+  %invpi = fdiv float 1.0, f0x40490FDB
+  %neg = fmul float -0.5, %invpi
+  %tx = fmul float -3.0, %invpi
+  %ty = fmul float 2.0, %invpi
+  %cylinder = getelementptr %struct.PbrtTexture, ptr %tex, i64 0
+  %cylinder_c = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %cylinder, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %d)
+  %cylinder0 = extractvalue %struct.ImageCoordinates %cylinder_c, 0
+  %cylinder0_ok = call i1 @c_ex_close(float %cylinder0, float 0.5)
+  call void @c_check(i1 %cylinder0_ok)
+  %cylinder1 = extractvalue %struct.ImageCoordinates %cylinder_c, 1
+  %cylinder1_ok = call i1 @c_ex_close(float %cylinder1, float 1.0)
+  call void @c_check(i1 %cylinder1_ok)
+  %cylinder2 = extractvalue %struct.ImageCoordinates %cylinder_c, 2
+  %cylinder2_ok = call i1 @c_ex_close(float %cylinder2, float %invpi)
+  call void @c_check(i1 %cylinder2_ok)
+  %cylinder3 = extractvalue %struct.ImageCoordinates %cylinder_c, 3
+  %cylinder3_ok = call i1 @c_ex_close(float %cylinder3, float 3.0)
+  call void @c_check(i1 %cylinder3_ok)
+  %cylinder4 = extractvalue %struct.ImageCoordinates %cylinder_c, 4
+  %cylinder4_ok = call i1 @c_ex_close(float %cylinder4, float %neg)
+  call void @c_check(i1 %cylinder4_ok)
+  %cylinder5 = extractvalue %struct.ImageCoordinates %cylinder_c, 5
+  %cylinder5_ok = call i1 @c_ex_close(float %cylinder5, float -2.0)
+  call void @c_check(i1 %cylinder5_ok)
+  %sphere = getelementptr %struct.PbrtTexture, ptr %tex, i64 1
+  %sphere_c = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %sphere, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %d)
+  %sphere0 = extractvalue %struct.ImageCoordinates %sphere_c, 0
+  %sphere0_ok = call i1 @c_ex_close(float %sphere0, float 0.5)
+  call void @c_check(i1 %sphere0_ok)
+  %sphere1 = extractvalue %struct.ImageCoordinates %sphere_c, 1
+  %sphere1_ok = call i1 @c_ex_close(float %sphere1, float 1.0)
+  call void @c_check(i1 %sphere1_ok)
+  %sphere2 = extractvalue %struct.ImageCoordinates %sphere_c, 2
+  %sphere2_ok = call i1 @c_ex_close(float %sphere2, float %invpi)
+  call void @c_check(i1 %sphere2_ok)
+  %sphere3 = extractvalue %struct.ImageCoordinates %sphere_c, 3
+  %sphere3_ok = call i1 @c_ex_close(float %sphere3, float %tx)
+  call void @c_check(i1 %sphere3_ok)
+  %sphere4 = extractvalue %struct.ImageCoordinates %sphere_c, 4
+  %sphere4_ok = call i1 @c_ex_close(float %sphere4, float %neg)
+  call void @c_check(i1 %sphere4_ok)
+  %sphere5 = extractvalue %struct.ImageCoordinates %sphere_c, 5
+  %sphere5_ok = call i1 @c_ex_close(float %sphere5, float %ty)
+  call void @c_check(i1 %sphere5_ok)
+  %plane = getelementptr %struct.PbrtTexture, ptr %tex, i64 2
+  %plane_c = call %struct.ImageCoordinates @pbrt_image_coordinates(ptr %plane, %struct.Vec3f zeroinitializer, %struct.Vec2f zeroinitializer, %struct.TextureDiffs %d)
+  %plane0 = extractvalue %struct.ImageCoordinates %plane_c, 0
+  %plane0_ok = call i1 @c_ex_close(float %plane0, float 2.25)
+  call void @c_check(i1 %plane0_ok)
+  %plane1 = extractvalue %struct.ImageCoordinates %plane_c, 1
+  %plane1_ok = call i1 @c_ex_close(float %plane1, float -1.5)
+  call void @c_check(i1 %plane1_ok)
+  %plane2 = extractvalue %struct.ImageCoordinates %plane_c, 2
+  %plane2_ok = call i1 @c_ex_close(float %plane2, float 3.0)
+  call void @c_check(i1 %plane2_ok)
+  %plane3 = extractvalue %struct.ImageCoordinates %plane_c, 3
+  %plane3_ok = call i1 @c_ex_close(float %plane3, float 6.0)
+  call void @c_check(i1 %plane3_ok)
+  %plane4 = extractvalue %struct.ImageCoordinates %plane_c, 4
+  %plane4_ok = call i1 @c_ex_close(float %plane4, float 1.0)
+  call void @c_check(i1 %plane4_ok)
+  %plane5 = extractvalue %struct.ImageCoordinates %plane_c, 5
+  %plane5_ok = call i1 @c_ex_close(float %plane5, float -1.0)
+  call void @c_check(i1 %plane5_ok)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
+  ret void
+}
+
+define internal void @test_coated_conductor_roughness() nounwind {
+entry:
+  %sc = alloca %struct.PbrtScene, align 16
+  %prep = alloca %struct.PbrtPreparedBSDF, align 16
+  call void @c_begin(ptr @n_cc_rough)
+  call void @pbrt_scene_init(ptr %sc)
+  %mw = call i32 @pbrt_write_entire_file(ptr @k_cc_map_path, ptr @k_cc_map, i64 16)
+  %wr = call i32 @pbrt_write_entire_file(ptr @k_cc_rough_path, ptr @k_cc_rough, i64 1155)
+  %pr = call i32 @pbrt_parse_scene_file(ptr @k_cc_rough_path, ptr %sc)
+  %rm = call i32 @lml_fs_remove(ptr @k_cc_rough_path)
+  %mr = call i32 @lml_fs_remove(ptr @k_cc_map_path)
+  %nm_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 16
+  %nm = load i32, ptr %nm_p, align 4
+  %valid = icmp eq i32 %nm, 6
+  call void @c_check(i1 %valid)
+  br i1 %valid, label %check, label %done
+check:
+  %tex_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 12
+  %mat_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 15
+  %tex = load ptr, ptr %tex_p, align 8
+  %mats = load ptr, ptr %mat_p, align 8
+  call void @pbrt_material_bake(ptr %mats, ptr %tex, i32 %nm)
+  %n = call %struct.Vec3f @pbrt_vec3_make(float 0.0, float 0.0, float 1.0)
+  %du = call %struct.Vec3f @pbrt_vec3_make(float 1.0, float 0.0, float 0.0)
+  %top = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 6
+  %base = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 7
+  %ok1 = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 1, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %du, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, <4 x float> <float 430.0, float 520.0, float 610.0, float 680.0>, i32 0, ptr %prep)
+  %prepared1 = icmp ne i32 %ok1, 0
+  call void @c_check(i1 %prepared1)
+  %tp = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 3
+  %gp = getelementptr %struct.PbrtPreparedBSDF, ptr %prep, i64 0, i32 12
+  %thickness = load float, ptr %tp, align 4
+  %g = load float, ptr %gp, align 4
+  %t_ok = fcmp oeq float %thickness, 0.25
+  %g_ok = fcmp oeq float %g, 0.25
+  call void @c_check(i1 %t_ok)
+  call void @c_check(i1 %g_ok)
+  %top1 = load %struct.TrowbridgeReitz, ptr %top, align 4
+  %top1u = extractvalue %struct.TrowbridgeReitz %top1, 0
+  %top1u_ok = fcmp oeq float %top1u, 0.5
+  call void @c_check(i1 %top1u_ok)
+  %top1v = extractvalue %struct.TrowbridgeReitz %top1, 1
+  %top1v_ok = fcmp oeq float %top1v, 0.25
+  call void @c_check(i1 %top1v_ok)
+  %base1 = load %struct.TrowbridgeReitz, ptr %base, align 4
+  %base1u = extractvalue %struct.TrowbridgeReitz %base1, 0
+  %base1u_ok = fcmp oeq float %base1u, 0.75
+  call void @c_check(i1 %base1u_ok)
+  %base1v = extractvalue %struct.TrowbridgeReitz %base1, 1
+  %base1v_ok = fcmp oeq float %base1v, 0.5
+  call void @c_check(i1 %base1v_ok)
+  %ok2 = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 2, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %du, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, <4 x float> <float 430.0, float 520.0, float 610.0, float 680.0>, i32 0, ptr %prep)
+  %prepared2 = icmp ne i32 %ok2, 0
+  call void @c_check(i1 %prepared2)
+  %top2 = load %struct.TrowbridgeReitz, ptr %top, align 4
+  %top2u = extractvalue %struct.TrowbridgeReitz %top2, 0
+  %top2u_ok = fcmp oeq float %top2u, 0.25
+  call void @c_check(i1 %top2u_ok)
+  %top2v = extractvalue %struct.TrowbridgeReitz %top2, 1
+  %top2v_ok = fcmp oeq float %top2v, 0.25
+  call void @c_check(i1 %top2v_ok)
+  %base2 = load %struct.TrowbridgeReitz, ptr %base, align 4
+  %base2u = extractvalue %struct.TrowbridgeReitz %base2, 0
+  %base2u_ok = fcmp oeq float %base2u, 0.25
+  call void @c_check(i1 %base2u_ok)
+  %base2v = extractvalue %struct.TrowbridgeReitz %base2, 1
+  %base2v_ok = fcmp oeq float %base2v, 0.125
+  call void @c_check(i1 %base2v_ok)
+  ; A bare conductor retains its spectral curves while reading roughness.
+  %lams = bitcast <4 x float> <float 430.0, float 520.0, float 610.0, float 680.0> to <4 x float>
+  %ok3 = call i32 @pbrt_bsdf_prepare(ptr %mats, i32 3, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %du, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, <4 x float> %lams, i32 0, ptr %prep)
+  %prepared3 = icmp ne i32 %ok3, 0
+  call void @c_check(i1 %prepared3)
+  %tr3 = load %struct.TrowbridgeReitz, ptr %top, align 4
+  %ax = extractvalue %struct.TrowbridgeReitz %tr3, 0
+  %ay = extractvalue %struct.TrowbridgeReitz %tr3, 1
+  %ax_ok = fcmp oeq float %ax, 0.5
+  %ay_ok = fcmp oeq float %ay, 0.25
+  call void @c_check(i1 %ax_ok)
+  call void @c_check(i1 %ay_ok)
+  %sample = call %struct.BSDFSample @pbrt_bsdf_sample_diff_reg(ptr %mats, i32 3, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec3f %du, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer, %struct.Vec3f %n, float 0.25, %struct.Vec2f { float 0.25, float 0.125 }, <4 x float> %lams, i32 0, i32 0)
+  %wi = extractvalue %struct.BSDFSample %sample, 1
+  %pdf = extractvalue %struct.BSDFSample %sample, 2
+  %density = call float @pbrt_bsdf_prepared_pdf(ptr %prep, %struct.Vec3f %n, %struct.Vec3f %wi, <4 x float> %lams)
+  %positive = fcmp ogt float %pdf, 0.0
+  %diff = fsub float %pdf, %density
+  %abs = call float @llvm.fabs.f32(float %diff)
+  %matches = fcmp olt float %abs, f0x36800000
+  call void @c_check(i1 %positive)
+  call void @c_check(i1 %matches)
+  %rough = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 3, i32 0, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer)
+  %mirror = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %nm, i32 4, i32 0, ptr %tex, %struct.Vec3f zeroinitializer, i32 0, %struct.Vec3f %n, %struct.Vec2f zeroinitializer, %struct.TextureDiffs zeroinitializer)
+  %glossy_ok = icmp eq i32 %rough, 0
+  %mirror_ok = icmp eq i32 %mirror, 1
+  call void @c_check(i1 %glossy_ok)
+  call void @c_check(i1 %mirror_ok)
+  ; Literal anisotropy already fits in the two constant slots.
+  %staticp = getelementptr %struct.PbrtMaterial, ptr %mats, i64 5, i32 25
+  %flags = load i32, ptr %staticp, align 4
+  %constant = icmp eq i32 %flags, 0
+  call void @c_check(i1 %constant)
+  br label %done
+done:
+  call void @pbrt_scene_free(ptr %sc)
+  call void @c_end()
   ret void
 }
 
@@ -2678,6 +3040,33 @@ mix_checked:
   %ob3_err = call float @llvm.fabs.f32(float %ob3_delta)
   %ob3_ok = fcmp olt float %ob3_err, f0x360637BD
   call void @c_check(i1 %ob3_ok)
+
+  ; With no minimum ray spread, the reference rotation of (13,9,12)
+  ; cancels both transverse components exactly in FP32 and FP64.
+  ; Contracting the frame dots leaves a spurious texture footprint.
+  store %struct.PbrtCamMinDiff zeroinitializer, ptr %md, align 4
+  store %struct.Vec3f {float 13.0, float 9.0, float 12.0}, ptr %si, align 4
+  %no_spread = call %struct.TextureDiffs @pbrt_si_texture_diffs_approx(ptr %cam, ptr %md, float 1.0, ptr %si)
+  %no_uv = extractvalue %struct.TextureDiffs %no_spread, 0
+  %no_uv_eq = fcmp oeq <4 x float> %no_uv, zeroinitializer
+  %no_uv_bits = bitcast <4 x i1> %no_uv_eq to i4
+  %no_uv_ok = icmp eq i4 %no_uv_bits, -1
+  call void @c_check(i1 %no_uv_ok)
+
+  ; The projected differential uses the normal-vector dot, not the
+  ; plain vector dot used for the subsequent least squares solve.
+  store %struct.Vec3f {float 1.75, float 0.25, float 0.0}, ptr %si, align 4
+  store %struct.Vec3f {float f0x3F19999A, float f0x3F4CCCCD, float 0.0}, ptr %si_n_p, align 4
+  %plane_x = insertvalue %struct.PbrtRayDiff zeroinitializer, %struct.Vec3f {float 0.0, float 1.0, float 0.0}, 2
+  %plane_xy = insertvalue %struct.PbrtRayDiff %plane_x, %struct.Vec3f {float 0.0, float 1.0, float 0.0}, 3
+  store %struct.PbrtRayDiff %plane_xy, ptr %diff, align 4
+  %plane = call { %struct.TextureDiffs, i1 } @pbrt_project_ray_diffs(ptr %si, ptr %diff)
+  %plane_y = extractvalue { %struct.TextureDiffs, i1 } %plane, 0, 1, 1
+  %plane_delta = fsub float %plane_y, 1.3125
+  %plane_err = call float @llvm.fabs.f32(float %plane_delta)
+  %plane_ok = fcmp olt float %plane_err, f0x3356BF95
+  call void @c_check(i1 %plane_ok)
+  store %struct.Vec3f %n_si, ptr %si_n_p, align 4
 
   ; Orthogonal 2^-26 tangents have a small but invertible determinant
   ; (2^-104). v4 only rejects a non-finite reciprocal.
@@ -5206,6 +5595,8 @@ entry:
   call void @pbrt_colorspace_init_builtins()
   call void @test_tri_zero_plane()
   call void @test_bvh()
+  call void @test_instance_hit_bounds(i1 false)
+  call void @test_instance_hit_bounds(i1 true)
   call void @test_bvh_workers()
   call void @test_compact_meshes()
   call void @test_bsdf_all6()
@@ -5223,6 +5614,8 @@ entry:
   call void @test_exhaustive_lights()
   call void @test_conductor_walk()
   call void @test_layered_streams()
+  call void @test_coated_conductor_roughness()
+  call void @test_image_coordinates()
   call void @test_reg_coated_thick0()
   call void @test_sampler_modes()
   call void @test_reg_stratified_2d()

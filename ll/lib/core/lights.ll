@@ -3786,8 +3786,7 @@ fa_init:
   br i1 %cr_pos, label %fa_cone, label %ret_zero
 fa_cone:
   %cr_len = call float @llvm.sqrt.f32(float %cr_l2)
-  %inv_cl = fdiv float 1.0, %cr_len
-  %gn0 = call %struct.Vec3f @pbrt_vec3_scale(%struct.Vec3f %cr, float %inv_cl)
+  %gn0 = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %cr)
   %gn_neg = call %struct.Vec3f @pbrt_vec3_neg(%struct.Vec3f %gn0)
   %gn_base = select i1 %is_rev_a, %struct.Vec3f %gn_neg, %struct.Vec3f %gn0
   br i1 %has_N_a, label %fa_vn, label %fa_merge_cone
@@ -3804,6 +3803,10 @@ fa_vn:
   br label %fa_merge_cone
 fa_merge_cone:
   %gn_f = phi %struct.Vec3f [ %gn_base, %fa_cone ], [ %gn_v, %fa_vn ]
+  ; Triangle::NormalBounds constructs a DirectionCone. LightBounds then
+  ; normalizes that cone axis again before computing split costs.
+  %gn_cone = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %gn_f)
+  %gn_axis = call %struct.Vec3f @pbrt_vec3_normalize(%struct.Vec3f %gn_cone)
   %area_a = fmul float 0.5, %cr_len
   ; Exact v4 DiffuseAreaLight::Bounds(): phi = Lemit->MaxValue() * scale * area * Pi (no *2 for twoSided)
   %scale_a = fmul float %scale, %area_a
@@ -3815,7 +3818,7 @@ fa_merge_cone:
 
 emit_lb:
   %eb = phi %struct.Bounds3f [ %bp, %k_point ], [ %bs, %k_spot ], [ %bpr, %proj_done ], [ %bgn, %gonio_done ], [ %ba3, %fa_merge_cone ], [ %sb, %shape_lb ]
-  %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %gn_f, %fa_merge_cone ], [ %sw, %shape_lb ]
+  %ew = phi %struct.Vec3f [ %wp, %k_point ], [ %ws, %k_spot ], [ %w_pr, %proj_done ], [ %wgn, %gonio_done ], [ %gn_axis, %fa_merge_cone ], [ %sw, %shape_lb ]
   %ephi = phi float [ %phi_p, %k_point ], [ %phi_s, %k_spot ], [ %phi_pr, %proj_done ], [ %phi_gn, %gonio_done ], [ %phi_a, %fa_merge_cone ], [ %sp, %shape_lb ]
   %eco = phi float [ -1.0, %k_point ], [ %cfal, %k_spot ], [ 1.0, %proj_done ], [ -1.0, %gonio_done ], [ 1.0, %fa_merge_cone ], [ -1.0, %shape_lb ]
   %ece = phi float [ 0.0, %k_point ], [ %ce_s, %k_spot ], [ %ctw_pr, %proj_done ], [ 0.0, %gonio_done ], [ 0.0, %fa_merge_cone ], [ 0.0, %shape_lb ]

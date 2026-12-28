@@ -7,7 +7,9 @@
 %struct.SrgbConvCtx = type { ptr, ptr, i64, i64, i32 }
 
 ; Core / FS / Thread
+declare ptr @lml_alloc(i64)
 declare void @lml_free(ptr)
+declare float @llvm.floor.f32(float)
 declare i32 @lml_str_len(ptr)
 declare i32 @lml_str_eq_ascii_icase(ptr, ptr)
 declare ptr @lml_fs_read_file_alloc(ptr, ptr)
@@ -1112,6 +1114,96 @@ define dso_local void @pbrt_set_disable_image_textures(i32 %v) nounwind {
   ret void
 }
 
+; A normal map owns exactly the original image. Transfer its storage to
+; the existing mipmap owner so the same cleanup path handles both cases.
+define dso_local i32 @pbrt_normalmap_take(ptr %mm, ptr %src) nounwind {
+entry:
+  %level = call ptr @lml_alloc(i64 ptrtoint (ptr getelementptr (%struct.LmlImage, ptr null, i64 1) to i64))
+  %failed = icmp eq ptr %level, null
+  br i1 %failed, label %fail, label %move
+move:
+  %img = load %struct.LmlImage, ptr %src, align 8
+  store %struct.LmlImage %img, ptr %level, align 8
+  store %struct.LmlImage zeroinitializer, ptr %src, align 8
+  %one = insertvalue %struct.LmlMIPMap zeroinitializer, i32 1, 0
+  %repeat = insertvalue %struct.LmlMIPMap %one, i32 2, 1
+  %bilinear = insertvalue %struct.LmlMIPMap %repeat, i32 1, 2
+  %map = insertvalue %struct.LmlMIPMap %bilinear, ptr %level, 4
+  store %struct.LmlMIPMap %map, ptr %mm, align 8
+  ret i32 1
+fail:
+  ret i32 0
+}
+
+; v4 repeats the integer texels, not the UVs. Reducing UVs before
+; scaling changes the fractional weights on non-power-of-two images.
+define internal float @normal_channel(ptr %img, i32 %x, i32 %y, i32 %c, float %w00, float %w10, float %w01, float %w11) nounwind memory(read) alwaysinline {
+entry:
+  %x1 = add i32 %x, 1
+  %y1 = add i32 %y, 1
+  %a = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y, i32 %c, i32 2)
+  %b = call float @pbrt_image_get_channel(ptr %img, i32 %x1, i32 %y, i32 %c, i32 2)
+  %c0 = call float @pbrt_image_get_channel(ptr %img, i32 %x, i32 %y1, i32 %c, i32 2)
+  %d = call float @pbrt_image_get_channel(ptr %img, i32 %x1, i32 %y1, i32 %c, i32 2)
+  %wa = fmul float %w00, %a
+  %wb = fmul float %w10, %b
+  %wc = fmul float %w01, %c0
+  %wd = fmul float %w11, %d
+  %ab = fadd float %wa, %wb
+  %abc = fadd float %ab, %wc
+  %v = fadd float %abc, %wd
+  ret float %v
+}
+
+define dso_local %struct.Vec3f @pbrt_normalmap_rgb(ptr %mm, float %u, float %v) nounwind memory(read) {
+entry:
+  %present = icmp ne ptr %mm, null
+  br i1 %present, label %level, label %default
+level:
+  %lp = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 4
+  %img = load ptr, ptr %lp, align 8
+  %loaded = icmp ne ptr %img, null
+  br i1 %loaded, label %coords, label %default
+coords:
+  %w = load i32, ptr %img, align 4
+  %hp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 1
+  %h = load i32, ptr %hp, align 4
+  %wf = sitofp i32 %w to float
+  %hf = sitofp i32 %h to float
+  %su = fmul float %u, %wf
+  %sv = fmul float %v, %hf
+  %x = fsub float %su, 0.5
+  %y = fsub float %sv, 0.5
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %xok = fcmp olt float %ax, 2147483648.0
+  %yok = fcmp olt float %ay, 2147483648.0
+  %ok = and i1 %xok, %yok
+  br i1 %ok, label %sample, label %default
+sample:
+  %xi = call float @llvm.floor.f32(float %x)
+  %yi = call float @llvm.floor.f32(float %y)
+  %ix = fptosi float %xi to i32
+  %iy = fptosi float %yi to i32
+  %dx = fsub float %x, %xi
+  %dy = fsub float %y, %yi
+  %sx = fsub float 1.0, %dx
+  %sy = fsub float 1.0, %dy
+  %w00 = fmul float %sx, %sy
+  %w10 = fmul float %dx, %sy
+  %w01 = fmul float %sx, %dy
+  %w11 = fmul float %dx, %dy
+  %r = call float @normal_channel(ptr %img, i32 %ix, i32 %iy, i32 0, float %w00, float %w10, float %w01, float %w11)
+  %g = call float @normal_channel(ptr %img, i32 %ix, i32 %iy, i32 1, float %w00, float %w10, float %w01, float %w11)
+  %b = call float @normal_channel(ptr %img, i32 %ix, i32 %iy, i32 2, float %w00, float %w10, float %w01, float %w11)
+  %c1 = insertvalue %struct.Vec3f poison, float %r, 0
+  %c2 = insertvalue %struct.Vec3f %c1, float %g, 1
+  %rgb = insertvalue %struct.Vec3f %c2, float %b, 2
+  ret %struct.Vec3f %rgb
+default:
+  ret %struct.Vec3f { float 0.5, float 0.5, float 1.0 }
+}
+
 define dso_local i32 @pbrt_mipmap_init(ptr %mm, ptr %src, i32 %wrap, i32 %filter_mode, float %max_aniso) nounwind {
 entry:
   call void @pbrt_ensure_io_hooks()
@@ -1158,6 +1250,25 @@ ret_r:
 define dso_local void @pbrt_mipmap_free(ptr %mm) nounwind alwaysinline {
   call void @lml_mipmap_free(ptr %mm)
   ret void
+}
+
+define internal float @mipmap_isotropic_lod(i32 %nl, float %sx, float %tx, float %sy, float %ty) nounwind memory(none) {
+entry:
+  %sx_abs = call float @llvm.fabs.f32(float %sx)
+  %tx_abs = call float @llvm.fabs.f32(float %tx)
+  %sy_abs = call float @llvm.fabs.f32(float %sy)
+  %ty_abs = call float @llvm.fabs.f32(float %ty)
+  %x = call float @llvm.maxnum.f32(float %sx_abs, float %tx_abs)
+  %y = call float @llvm.maxnum.f32(float %sy_abs, float %ty_abs)
+  %size = call float @llvm.maxnum.f32(float %x, float %y)
+  %span = fmul float %size, 2.0
+  %width = call float @llvm.maxnum.f32(float %span, float f0x322BCC77)
+  %ln = call float @lml_logf(float %width)
+  %last = sub i32 %nl, 1
+  %lastf = sitofp i32 %last to float
+  %lod.mul = fmul float %ln, f0x3FB8AA3B
+  %lod = fadd float %lastf, %lod.mul
+  ret float %lod
 }
 
 ; PBRT selects isotropic levels from the maximum normalized derivative.
@@ -1241,20 +1352,7 @@ check_hdr:
   %ok = and i1 %ok0, %lvls_ok
   br i1 %ok, label %calc, label %skip
 calc:
-  %sx_abs = call float @llvm.fabs.f32(float %sx)
-  %tx_abs = call float @llvm.fabs.f32(float %tx)
-  %sy_abs = call float @llvm.fabs.f32(float %sy)
-  %ty_abs = call float @llvm.fabs.f32(float %ty)
-  %x = call float @llvm.maxnum.f32(float %sx_abs, float %tx_abs)
-  %y = call float @llvm.maxnum.f32(float %sy_abs, float %ty_abs)
-  %size = call float @llvm.maxnum.f32(float %x, float %y)
-  %span = fmul float %size, 2.0
-  %width = call float @llvm.maxnum.f32(float %span, float f0x322BCC77)
-  %ln = call float @lml_logf(float %width)
-  %last = sub i32 %nl, 1
-  %lastf = sitofp i32 %last to float
-  %lod.mul = fmul float %ln, f0x3FB8AA3B
-  %lod = fadd float %lastf, %lod.mul
+  %lod = call float @mipmap_isotropic_lod(i32 %nl, float %sx, float %tx, float %sy, float %ty)
   %gt0 = fcmp ogt float %lod, 0.0
   %lt1 = fcmp olt float %lod, 1.0
   %in_range = and i1 %gt0, %lt1
@@ -1342,7 +1440,226 @@ define dso_local %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr noalias captures(none
   ret %struct.Vec3f %r
 }
 
-define dso_local float @pbrt_mipmap_lookup_scalar(ptr noalias captures(none) %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1) nounwind memory(read) alwaysinline {
+; FloatImageTexture uses the same byte conversion and interpolation for
+; roughness, opacity, bump heights and vertex displacement.
+declare i32 @lml_img_remap_coords(i32, i32, i32, i32, i32, ptr, ptr) nounwind
+declare i32 @lml_img_validate(ptr) nounwind memory(argmem: read)
+declare float @lml_powf(float, float) nounwind memory(none)
+; Publish the immutable sRGB table only after computing all 256 values.
+@scalar_srgb = internal global [256 x float] zeroinitializer, align 16
+@scalar_srgb_state = internal global i32 0, align 4
+
+define internal nonnull ptr @scalar_srgb_table() nounwind {
+entry:
+  %state = load atomic i32, ptr @scalar_srgb_state acquire, align 4
+  %ready = icmp eq i32 %state, 2
+  br i1 %ready, label %done, label %claim
+claim:
+  %cx = cmpxchg ptr @scalar_srgb_state, i32 0, i32 1 acq_rel acquire, align 4
+  %init = extractvalue { i32, i1 } %cx, 1
+  br i1 %init, label %loop, label %wait
+wait:
+  %updated = load atomic i32, ptr @scalar_srgb_state acquire, align 4
+  %complete = icmp eq i32 %updated, 2
+  br i1 %complete, label %done, label %wait
+loop:
+  %i = phi i32 [ 0, %claim ], [ %next, %write ]
+  %f = uitofp i32 %i to float
+  %u = fdiv float %f, 255.0
+  %small = icmp ult i32 %i, 11
+  br i1 %small, label %toe, label %power
+toe:
+  %l = fdiv float %u, f0x414EB852
+  br label %write
+power:
+  %shift = fadd float %u, f0x3D6147AE
+  %t = fdiv float %shift, f0x3F870A3D
+  %v = call float @lml_powf(float %t, float f0x4019999A)
+  br label %write
+write:
+  %value = phi float [ %l, %toe ], [ %v, %power ]
+  %p = getelementptr float, ptr @scalar_srgb, i32 %i
+  store float %value, ptr %p, align 4
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, 256
+  br i1 %more, label %loop, label %publish
+publish:
+  store atomic i32 2, ptr @scalar_srgb_state release, align 4
+  br label %done
+done:
+  ret ptr @scalar_srgb
+}
+
+define internal float @scalar_byte(ptr captures(none) %pixels, i64 %stride, i32 %w, i32 %h, i32 %wrap, ptr captures(none) %table, i32 %x, i32 %y) nounwind memory(read) {
+entry:
+  %xp = alloca i32, align 4
+  %yp = alloca i32, align 4
+  %remap = call i32 @lml_img_remap_coords(i32 %x, i32 %y, i32 %w, i32 %h, i32 %wrap, ptr %xp, ptr %yp)
+  %valid = icmp ne i32 %remap, 0
+  br i1 %valid, label %read, label %black
+black:
+  ret float 0.0
+read:
+  %ix = load i32, ptr %xp, align 4
+  %iy = load i32, ptr %yp, align 4
+  %xi = zext i32 %ix to i64
+  %yi = zext i32 %iy to i64
+  %wi = zext i32 %w to i64
+  %row = mul i64 %yi, %wi
+  %pixel = add i64 %row, %xi
+  %index = mul i64 %pixel, %stride
+  %p = getelementptr i8, ptr %pixels, i64 %index
+  %b = load i8, ptr %p, align 1
+  %srgb = icmp ne ptr %table, null
+  br i1 %srgb, label %convert, label %linear
+linear:
+  %f = uitofp i8 %b to float
+  %u = fdiv float %f, 255.0
+  ret float %u
+convert:
+  %key = zext i8 %b to i32
+  %entry_p = getelementptr float, ptr %table, i32 %key
+  %v = load float, ptr %entry_p, align 4
+  ret float %v
+}
+
+; Preserve the footprint of each scalar lookup. A zero footprint (as
+; supplied for PLY displacement) selects the base level for bilerp.
+define dso_local float @pbrt_mipmap_lookup_scalar(ptr captures(none) %mm, float %u, float %v, float %ds0, float %dt0, float %ds1, float %dt1) nounwind {
+entry:
+  %null = icmp eq ptr %mm, null
+  br i1 %null, label %zero, label %inspect
+zero:
+  ret float 0.0
+inspect:
+  %lp = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 4
+  %levels = load ptr, ptr %lp, align 8
+  %mp = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 2
+  %mode = load i32, ptr %mp, align 4
+  %filtered = icmp ne i32 %mode, 0
+  %nl = load i32, ptr %mm, align 4
+  %many = icmp sgt i32 %nl, 1
+  %want = and i1 %many, %filtered
+  %have = icmp ne ptr %levels, null
+  %ok_map = and i1 %want, %have
+  br i1 %ok_map, label %choose, label %other
+choose:
+  %bilinear = icmp eq i32 %mode, 1
+  br i1 %bilinear, label %lod, label %check_base
+check_base:
+  %z0 = fcmp oeq float %ds0, 0.0
+  %z1 = fcmp oeq float %dt0, 0.0
+  %z2 = fcmp oeq float %ds1, 0.0
+  %z3 = fcmp oeq float %dt1, 0.0
+  %zx = and i1 %z0, %z1
+  %zy = and i1 %z2, %z3
+  %base = and i1 %zx, %zy
+  br i1 %base, label %validate, label %other
+lod:
+  %lf = call float @mipmap_isotropic_lod(i32 %nl, float %ds0, float %dt0, float %ds1, float %dt1)
+  %last = sub i32 %nl, 1
+  %lastf = sitofp i32 %last to float
+  %inside = fcmp olt float %lf, %lastf
+  br i1 %inside, label %level, label %other
+level:
+  %clamped = call float @llvm.maxnum.f32(float %lf, float 0.0)
+  %index = fptoui float %clamped to i64
+  %selected = getelementptr %struct.LmlImage, ptr %levels, i64 %index
+  br label %validate
+validate:
+  %img = phi ptr [ %levels, %check_base ], [ %selected, %level ]
+  %ok_img = call i32 @lml_img_validate(ptr %img)
+  %valid = icmp ne i32 %ok_img, 0
+  br i1 %valid, label %format, label %other
+format:
+  %cp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 2
+  %fp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 3
+  %ch = load i32, ptr %cp, align 4
+  %fmt = load i32, ptr %fp, align 4
+  %gray = icmp eq i32 %ch, 1
+  %rgb = icmp eq i32 %ch, 3
+  %rgba = icmp eq i32 %ch, 4
+  %color = or i1 %rgb, %rgba
+  %supported = or i1 %gray, %color
+  %byte = icmp eq i32 %fmt, 0
+  %use = and i1 %supported, %byte
+  br i1 %use, label %coords, label %other
+coords:
+  %w = load i32, ptr %img, align 4
+  %hp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 1
+  %h = load i32, ptr %hp, align 4
+  %wf = sitofp i32 %w to float
+  %hf = sitofp i32 %h to float
+  %su = fmul float %u, %wf
+  %sv = fmul float %v, %hf
+  %x = fsub float %su, 0.5
+  %y = fsub float %sv, 0.5
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %xok = fcmp olt float %ax, 2147483648.0
+  %yok = fcmp olt float %ay, 2147483648.0
+  %ok = and i1 %xok, %yok
+  br i1 %ok, label %sample, label %other
+sample:
+  %xi = call float @llvm.floor.f32(float %x)
+  %yi = call float @llvm.floor.f32(float %y)
+  %ix = fptosi float %xi to i32
+  %iy = fptosi float %yi to i32
+  %dx = fsub float %x, %xi
+  %dy = fsub float %y, %yi
+  %sx = fsub float 1.0, %dx
+  %sy = fsub float 1.0, %dy
+  %w00 = fmul float %sx, %sy
+  %w10 = fmul float %dx, %sy
+  %w01 = fmul float %sx, %dy
+  %w11 = fmul float %dx, %dy
+  %wrap_p = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 1
+  %wrap = load i32, ptr %wrap_p, align 4
+  %ep = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 4
+  %enc = load i32, ptr %ep, align 4
+  %srgb = icmp eq i32 %enc, 1
+  br i1 %srgb, label %decode, label %prepare
+decode:
+  %table = call ptr @scalar_srgb_table()
+  br label %prepare
+prepare:
+  %lut = phi ptr [ %table, %decode ], [ null, %sample ]
+  %pp = getelementptr %struct.LmlImage, ptr %img, i64 0, i32 6
+  %pix = load ptr, ptr %pp, align 8
+  %x1 = add i32 %ix, 1
+  %y1 = add i32 %iy, 1
+  %stride = zext i32 %ch to i64
+  %first = select i1 %rgba, i64 3, i64 0
+  br label %channel
+channel:
+  %cidx = phi i64 [ %first, %prepare ], [ %next, %channel ]
+  %sum = phi float [ 0.0, %prepare ], [ %acc, %channel ]
+  %cpix = getelementptr i8, ptr %pix, i64 %cidx
+  %a = call float @scalar_byte(ptr %cpix, i64 %stride, i32 %w, i32 %h, i32 %wrap, ptr %lut, i32 %ix, i32 %iy)
+  %b = call float @scalar_byte(ptr %cpix, i64 %stride, i32 %w, i32 %h, i32 %wrap, ptr %lut, i32 %x1, i32 %iy)
+  %c = call float @scalar_byte(ptr %cpix, i64 %stride, i32 %w, i32 %h, i32 %wrap, ptr %lut, i32 %ix, i32 %y1)
+  %d = call float @scalar_byte(ptr %cpix, i64 %stride, i32 %w, i32 %h, i32 %wrap, ptr %lut, i32 %x1, i32 %y1)
+  %wa = fmul float %w00, %a
+  %wb = fmul float %w10, %b
+  %wc = fmul float %w01, %c
+  %wd = fmul float %w11, %d
+  %ab = fadd float %wa, %wb
+  %abc = fadd float %ab, %wc
+  %r = fadd float %abc, %wd
+  %acc = fadd float %sum, %r
+  %next = add nuw nsw i64 %cidx, 1
+  %more = icmp ult i64 %next, %stride
+  br i1 %more, label %channel, label %finish
+finish:
+  %avg = fdiv float %acc, 3.0
+  %result = select i1 %rgb, float %avg, float %acc
+  ret float %result
+other:
+  %generic = call float @scalar_fallback(ptr %mm, float %u, float %v, float %ds0, float %dt0, float %ds1, float %dt1)
+  ret float %generic
+}
+
+define internal float @scalar_fallback(ptr noalias captures(none) %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1) nounwind memory(read) alwaysinline {
 entry:
   %lod = call float @mipmap_trilin_base_lod(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
   %do_blend = fcmp ogt float %lod, 0.0

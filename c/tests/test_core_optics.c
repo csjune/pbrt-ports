@@ -97,6 +97,20 @@ static void test_component_division(void) {
 }
 
 static void test_vecmath_and_transform(void) {
+    // Point3fi adds z and translation before combining with x and y.
+    {
+#ifdef PBRT_FLOAT_AS_DOUBLE
+        const Float h = 0x1p-53;
+#else
+        const Float h = 0x1p-24f;
+#endif
+        Transform xf = xf_identity();
+        xf.m.m[0][2] = 1;
+        xf.m.m[0][3] = -h;
+        Vec3f err;
+        Vec3f p = xf_point_err(&xf, vec3(1, 0, h), vec3(0, 0, 0), &err);
+        EXPECT_TRUE(p.x == 1 && err.x > 0);
+    }
     // v4 Transform::operator()(Ray): even an identity transform propagates
     // the error of an off-axis lens point along the outgoing ray.
     {
@@ -1143,6 +1157,17 @@ static void test_hair_white_furnace(void) {
     EXPECT_TRUE(sa_c[0] > PBRT_F(0.0) && !spec_has_nan(sa_c));
     SampledSpectrum sa_r = pbrt_hair_sigma_a_from_reflectance(spec_splat(PBRT_F(0.4)), PBRT_F(0.3));
     EXPECT_TRUE(sa_r[0] > PBRT_F(0.0) && !spec_has_nan(sa_r));
+    /* v4 powers and the color-to-absorption conversion. */
+    PbrtBxDF rough = pbrt_bxdf_hair(0, 1.55f, sa_c, 0.96f, 0.96f, 2);
+    SampledSpectrum sa_gray = pbrt_hair_sigma_a_from_reflectance(
+        (SampledSpectrum){0.5f, 0.125f, 0.5f, 0.125f}, 0.5f);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    EXPECT_TRUE(rough.hair.v[0] == 0x1.2fb44ac1265e6p+3 && rough.hair.s == 0x1.1c3278373e404p+1);
+    EXPECT_TRUE(sa_gray[0] == 0x1.0358cb785d483p-6 && sa_gray[1] == 0x1.23c3e4e768f13p-3);
+#else
+    EXPECT_TRUE(rough.hair.v[0] == 0x1.2fb44cp+3f && rough.hair.s == 0x1.1c327ap+1f);
+    EXPECT_TRUE(sa_gray[0] == 0x1.0358dp-6f && sa_gray[1] == 0x1.23c3e8p-3f);
+#endif
     /* ISS-51: no 1e-6 clamp on reflectance; c==0 gives +Inf; grazing wo & sigma_a==0 give no NaN */
     SampledSpectrum sa_tiny = pbrt_hair_sigma_a_from_reflectance(spec_splat(PBRT_F(1e-8)), PBRT_F(0.3));
     SampledSpectrum sa_1e6  = pbrt_hair_sigma_a_from_reflectance(spec_splat(PBRT_F(1e-6)), PBRT_F(0.3));
@@ -1414,6 +1439,25 @@ static void test_bssrdf_profile_stencil(void) {
             EXPECT_EQ_I64(f32_to_u32(pdf[i]), f32_to_u32(cf_max(PBRT_F(0.0), density)));
         }
     }
+}
+
+static void test_hair_residual_lobe(void) {
+    /* v4 Sample_f near the last lobe boundary. Use the same rounded inputs
+       in both precisions so the CDF remapping is tested independently. */
+    PbrtBxDF hair = pbrt_bxdf_hair(0, 1.55f, spec_splat(.2f), .25f, .3f, 2);
+    Vec3f wo = vec3(.6f, 0, .8f);
+    BSDFSample bs = pbrt_bxdf_sample_f(&hair, wo, .999f, (Vec2f){ .375f, .625f },
+                                      PBRT_TRANSPORT_RADIANCE, PBRT_RT_ALL);
+    EXPECT_TRUE(bs.valid);
+#ifdef PBRT_FLOAT_AS_DOUBLE
+    const Float z = .275721101047, f = .000682247732, pdf = .000287403765;
+#else
+    const Float z = .275287867f, f = .000680743775f, pdf = .000286320021f;
+#endif
+    EXPECT_NEAR_F32(bs.wi.z, z, PBRT_F(3e-6));
+    EXPECT_NEAR_F32(bs.f[0], f, f * PBRT_F(1e-4));
+    EXPECT_NEAR_F32(bs.pdf, pdf, pdf * PBRT_F(1e-4));
+    EXPECT_TRUE(bs.f[0] == pbrt_bxdf_f(&hair, wo, bs.wi, PBRT_TRANSPORT_RADIANCE)[0]);
 }
 
 static void test_hair_low_absorption(void) {
@@ -1878,6 +1922,7 @@ int c_main(int argc, char **argv) {
     TEST_RUN(layered_reference_streams);
     TEST_RUN(coated_diffuse_551_mis);
     TEST_RUN(hair_low_absorption);
+    TEST_RUN(hair_residual_lobe);
     TEST_RUN(hair_white_furnace);
     TEST_RUN(pl2d_specializations);
     TEST_RUN(blackbody_cache);

@@ -521,6 +521,9 @@ entry:
 
 def patch_test_io_ll(text: str) -> str:
     s = patch_test_generic(text)
+    # The FP64 displacement lookup decodes sRGB in double precision.
+    s = must_replace(s, "fsub double %height, f0x3FCD828980000000", "fsub double %height, f0x3FCD8289383DDB20", "test_io.ll height")
+    s = must_replace(s, "%correct = fcmp ole double %error, 0.0", "%correct = fcmp ole double %error, f0x3CE0000000000000", "test_io.ll height tolerance")
     # Fixed FP32 PbrtImage (format 2) test pixel buffers
     s = must_replace(
         s,
@@ -663,6 +666,7 @@ def patch_test_math_ll(text: str) -> str:
     s = patch_test_generic(text)
     s = "declare double @llvm.fabs.f64(double) nounwind memory(none)\n" + s
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
+    s = must_replace(s, "%edge_noise, f0xBFDA531B40000000", "%edge_noise, f0xBFDA5319FFDB349B", "test_math.ll v4 noise")
     # At (1/3)^2 - (1/3)(2/3), v4 rounds the FMA residual separately.
     # Rounding the exact product difference once would end in ...71c.
     s = must_replace(
@@ -1516,8 +1520,17 @@ done:
   ret double %avg
 }
 """ + s
+    s = must_replace(s, "%tail.wz, f0x3FD19E5100000000", "%tail.wz, f0x3FD1A56A1DF42621", "test_phase5.ll v4 hair wz")
+    s = must_replace(s, "%tail.f, f0x3F464E7E20000000", "%tail.f, f0x3F465B1BD9591840", "test_phase5.ll v4 hair f")
+    s = must_replace(s, "%tail.pdf, f0x3F32C3A720000000", "%tail.pdf, f0x3F32D5D5C5510632", "test_phase5.ll v4 hair pdf")
     s = must_replace(s, "fcmp oeq double %split.t, f0x3FF56C1A00000000", "fcmp oeq double %split.t, f0x3FF56C1A2881F44A", "test_phase5.ll v4 curve t")
     s = must_replace(s, "fcmp oeq double %split.du, f0x4000C1EA40000000", "fcmp oeq double %split.du, f0x4000C1EA3ED7DBCA", "test_phase5.ll v4 curve du")
+    # lml's FP64 inverse compensates both products of each minor. For this
+    # ray the correctly rounded frame translation is 0x1.464851bfa42e6p-3
+    # (v4's one-sided FMA gives ...e8). With this frame, v4 gives the exact
+    # interval radius below, including both Point3fi round trips.
+    s = must_replace(s, "fcmp oeq double %split.err, f0x3FC6917400000000", "fcmp oeq double %split.err, f0x3FC691731E97D4D9", "test_phase5.ll curve point interval")
+    s = must_replace(s, "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DAE0000000", "  %rot.ok = fcmp oeq double %rot.nz, f0x3FE6E2DAC4BF507A", "test_phase5.ll v4 cylinder normal")
     s = must_replace(s, "  %err_ok = fcmp oeq double %err, f0x3EB7000000000000", "  %err_ok = fcmp ole double %err, 1.0e-12", "test_phase5.ll sphere err")
     s = must_replace(s, "  %oz_ok = fcmp oeq double %oz, f0x3FFFFFFE60000000", "  %oz_ok = call i1 @__p5_near(double %oz, double 2.0, double 1.0e-12)", "test_phase5.ll sphere oz")
     s = must_replace(
@@ -1713,6 +1726,8 @@ def patch_test_parity_fixes_ll(text: str) -> str:
     s = patch_test_generic(text)
     s = "declare <4 x double> @llvm.fabs.v4f64(<4 x double>) nounwind memory(none)\n" + s
     # v4 FP64 reference, not the widened FP32 result.
+    s = must_replace(s, "%camera.x, f0xBFCE09BB40000000", "%camera.x, f0xBFCE09BB55673A7F", "v4 camera origin")
+    s = must_replace(s, "%concat.x, f0x3FB9999900000000", "%concat.x, f0x3FB9999999999998", "v4 concatenated origin")
     s = must_replace(s, "%glass0, f0x3FF87EAF00000000", "%glass0, f0x3FF87EAF0A7F7F64", "BK7 wavelength 0")
     s = must_replace(s, "%glass1, f0x3FF849E6C0000000", "%glass1, f0x3FF849E6C6E1F7A6", "BK7 wavelength 1")
     s = must_replace(s, "%glass2, f0x3FF8568D40000000", "%glass2, f0x3FF8568D49FF2CB4", "BK7 wavelength 2")
@@ -2150,7 +2165,8 @@ declare i32 @pbrt_parse_scene_file(ptr, ptr) nounwind
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   double, double, double, double, double, i32,
   [4 x double], [4 x double], [4 x double], [4 x double], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x {{ i32, i32, double }}], i32
 }}
 %struct.BSDFSample = type {{ <4 x double>, %struct.Vec3f, double, i32, double }}
 %struct.PbrtFilter = type {{ i32, double, double, double, double }}
@@ -4181,6 +4197,10 @@ def patch_ewa_ll(text: str) -> str:
 
 def patch_image_ll(text: str) -> str:
     s = generic_transform(text)
+    # Decode U8 displacement in the render precision.
+    s = must_replace(s, "fdiv double %u, f0x4029D70A40000000", "fdiv double %u, f0x4029D70A3D70A3D7", "image.ll height 12.92")
+    s = must_replace(s, "fadd double %u, f0x3FAC28F5C0000000", "fadd double %u, f0x3FAC28F5C28F5C29", "image.ll height 0.055")
+    s = must_replace(s, "fdiv double %shift, f0x3FF0E147A0000000", "fdiv double %shift, f0x3FF0E147AE147AE1", "image.ll height 1.055")
     s = bridge_lml_img_get_channel(s)
     s = bridge_lml_img_set_channel(s)
     # Bridge lml_exr_set_default_render_time_sec(float)

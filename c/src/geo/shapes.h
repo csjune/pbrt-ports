@@ -105,6 +105,9 @@ Vec2f     pbrt_invert_spherical_rectangle_sample(Vec3f p_ref, Vec3f s, Vec3f ex,
 Vec2f     pbrt_invert_bilinear(Vec2f p, const Vec2f vert[4]);
 Transform pbrt_xf_rotate_from_to(Vec3f from, Vec3f to);
 
+/* Reconstruct the Point3fi midpoint and half-width after each transform. */
+void pbrt_round_hit_bounds(Vec3f *p, Vec3f *error);
+
 void pbrt_si_init_geom(SurfaceInteraction *si, Vec3f p, Vec3f p_err, Vec2f uv, Vec3f wo,
                        Vec3f dpdu, Vec3f dpdv, Vec3f dndu, Vec3f dndv,
                        Float time, bool flip_normal, i32 face_index);

@@ -30,7 +30,8 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtMedium = type {
   i32, %struct.Transform, %struct.Bounds3f,
@@ -205,7 +206,7 @@ declare i32 @pbrt_shadow_occluded_ex(ptr, %struct.Vec3f, %struct.Vec3f, float, i
 declare %struct.Ray @pbrt_spawn_ray(ptr, %struct.Vec3f)
 declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
 
-declare i32 @pbrt_mat_is_pure_delta_reg(ptr, i32, i32, i32)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare void @pbrt_apply_bump_map_diff(ptr, i32, ptr, ptr, %struct.TextureDiffs)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare %struct.Vec3f @pbrt_direct_light_origin(ptr captures(none), ptr captures(none), i32) nounwind memory(argmem: read)
@@ -290,26 +291,6 @@ comp:
 }
 
 declare float @pbrt_sample_exponential(float, float) nounwind memory(none)
-
-define internal i32 @wf_mat_is_pure_delta_fast(ptr readonly captures(none) %mats, i32 %n_mats, i32 %mat_id, i32 %mk, i32 %do_reg) nounwind memory(read) alwaysinline {
-entry:
-  switch i32 %mk, label %ret0 [
-    i32 1, label %chk_c
-    i32 2, label %slow
-    i32 8, label %ret1
-    i32 9, label %slow
-  ]
-chk_c:
-  %is_r = icmp ne i32 %do_reg, 0
-  br i1 %is_r, label %ret0, label %slow
-slow:
-  %r = call i32 @pbrt_mat_is_pure_delta_reg(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %do_reg)
-  ret i32 %r
-ret1:
-  ret i32 1
-ret0:
-  ret i32 0
-}
 
 ; ============================================================================
 ; Stage 1: GenerateCameraRays -> RayQueue
@@ -1529,7 +1510,11 @@ wf_after_term_sec:
   %ht2 = and i1 %is_cd_t, %ht2_v
   %ht01 = or i1 %ht0, %ht1
   %ht012 = or i1 %ht01, %ht2
-  %has_tex = or i1 %ht012, %has_bmp0
+  %layer_flags_p = getelementptr inbounds %struct.PbrtMaterial, ptr %mp, i64 0, i32 25
+  %layer_flags = load i32, ptr %layer_flags_p, align 4
+  %ht_layer = icmp ne i32 %layer_flags, 0
+  %ht_all = or i1 %ht012, %ht_layer
+  %has_tex = or i1 %ht_all, %has_bmp0
   %want_uvd = and i1 %has_tex, %has_wf_diffs
   br i1 %want_uvd, label %wf_calc_uvd, label %wf_after_uvd
 wf_calc_uvd:
@@ -1561,7 +1546,7 @@ shade_surface:
   %hl0 = icmp sgt i32 %n_lights, 0
   %hl1 = icmp ne ptr %lights, null
   %hl = and i1 %hl0, %hl1
-  %isd_i = call i32 @wf_mat_is_pure_delta_fast(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %mk, i32 %do_reg)
+  %isd_i = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %do_reg, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs %uv_diffs)
   %notd = icmp eq i32 %isd_i, 0
   %rnee = and i1 %hl, %notd
   br i1 %rnee, label %nee_sample, label %do_bsdf

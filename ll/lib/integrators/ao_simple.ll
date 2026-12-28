@@ -24,7 +24,8 @@
   %struct.Vec3f, %struct.Vec3f, %struct.Vec3f,
   float, float, float, float, float, i32,
   [4 x float], [4 x float], [4 x float], [4 x float], i32, [3 x ptr],
-  i32, i32, i32, i32, i32
+  i32, i32, i32, i32, i32,
+  [2 x { i32, i32, float }], i32
 }
 %struct.PbrtFilter = type { i32, float, float, float, float }
 %struct.FilmOptions = type { float, ptr, i32, float, float }
@@ -122,7 +123,7 @@ declare %struct.Ray @pbrt_spawn_ray_to(ptr, %struct.Vec3f, ptr)
 declare i32 @pbrt_bvh_intersect(ptr, %struct.Vec3f, %struct.Vec3f, float, ptr)
 declare i32 @pbrt_bvh_intersect_p(ptr, %struct.Vec3f, %struct.Vec3f, float)
 
-declare i32 @pbrt_mat_is_pure_delta(ptr, i32, i32)
+declare i32 @pbrt_mat_is_pure_delta_at(ptr, i32, i32, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs)
 declare void @pbrt_apply_bump_map(ptr, i32, ptr, ptr)
 declare i32 @pbrt_resolve_mix_material(ptr, i32, i32, ptr, ptr)
 declare <4 x float> @pbrt_bsdf_f_full(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32)
@@ -197,23 +198,6 @@ entry:
   %a = insertelement <4 x float> poison, float %v, i32 0
   %b = shufflevector <4 x float> %a, <4 x float> poison, <4 x i32> zeroinitializer
   ret <4 x float> %b
-}
-
-define internal i32 @ao_mat_is_pure_delta_fast(ptr readonly captures(none) %mats, i32 %n_mats, i32 %mat_id, i32 %mk) nounwind memory(read) alwaysinline {
-entry:
-  switch i32 %mk, label %ret0 [
-    i32 1, label %slow
-    i32 2, label %slow
-    i32 8, label %ret1
-    i32 9, label %slow
-  ]
-slow:
-  %r = call i32 @pbrt_mat_is_pure_delta(ptr %mats, i32 %n_mats, i32 %mat_id)
-  ret i32 %r
-ret1:
-  ret i32 1
-ret0:
-  ret i32 0
 }
 
 ; ============================================================================
@@ -1639,7 +1623,7 @@ lp_after_bump:
   %si_ns = load %struct.Vec3f, ptr %si_ns_p, align 4
   %si_dp = load %struct.Vec3f, ptr %si_dp_p, align 4
   %depth_next = add nuw nsw i32 %depth, 1
-  %is_d = call i32 @ao_mat_is_pure_delta_fast(ptr %mats, i32 %n_mats, i32 %mat_id, i32 %mk)
+  %is_d = call i32 @pbrt_mat_is_pure_delta_at(ptr %mats, i32 %n_mats, i32 %mat_id, i32 0, ptr %textures, %struct.Vec3f %si_p, i32 %si_tri, %struct.Vec3f %si_ns, %struct.Vec2f %si_uv, %struct.TextureDiffs zeroinitializer)
   %not_d = icmp eq i32 %is_d, 0
   br i1 %not_d, label %try_cam, label %sample_next
 

@@ -1230,7 +1230,7 @@ fn vertex_convert_density(cur: usize, pdf: f64, next: usize) -> f64 {
     return pdf_f * inv_d2
 }
 
-fn vertex_is_connectible(sc: usize, v: usize) -> bool {
+fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F64x4) -> bool {
     let t: i32 = mem.load_i32(v + layout.BDPT_VERTEX_KIND)
     match t {
         0 => {
@@ -1261,6 +1261,29 @@ fn vertex_is_connectible(sc: usize, v: usize) -> bool {
             let uv: rec.Vec2f = codec.read_vec2f(v + layout.BDPT_VERTEX_UV)
             let face: i32 = mem.load_i32(v + layout.BDPT_VERTEX_TRIANGLE)
             let footprint: rec.TextureDiffs = codec.read_texture_diffs(v + layout.BDPT_VERTEX_TEXTURE_DIFFERENTIALS)
+            if mats == 0 || mid as u32 >= n_mats as u32 {
+                return false
+            }
+            // A black diffuse vertex has no scattering flags in v4. It
+            // cannot be connected, so it must not consume a light sample.
+            let kind = mem.load_i32(mats + mid as usize * layout.PBRT_MATERIAL_SIZE)
+            if kind == 0 || kind == 3 {
+                let prep = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+                let wo = codec.read_vec3f(v + layout.BDPT_VERTEX_WO)
+                let dpdu = codec.read_vec3f(v + layout.BDPT_VERTEX_DPDU)
+                if bxdf.bsdf_prepare(mats, mid, tex, pos, face, ns, dpdu, uv, footprint, wo, lams, regularize, prep) == 0 {
+                    return false
+                }
+                let reflected = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+                if spectrum.spec_is_black(reflected) == 0 {
+                    return true
+                }
+                if kind == 0 {
+                    return false
+                }
+                let transmitted = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+                return spectrum.spec_is_black(transmitted) == 0
+            }
             let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mid, regularize, tex, pos, face, ns, uv, footprint)
             return is_d == 0
         }
@@ -2465,7 +2488,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
     } else {
         if t == 1 {
             let qs_1: usize = light_verts + (s - 1) as i64 as usize * layout.BDPT_VERTEX_SIZE
-            let qs1_c: bool = vertex_is_connectible(sc, qs_1)
+            let qs1_c: bool = vertex_is_connectible(sc, qs_1, lams)
             if !qs1_c {
                 return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
             }
@@ -2534,7 +2557,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
         } else {
             if s == 1 {
                 let pt_1: usize = cam_verts + (t - 1) as i64 as usize * layout.BDPT_VERTEX_SIZE
-                let pt1_c: bool = vertex_is_connectible(sc, pt_1)
+                let pt1_c: bool = vertex_is_connectible(sc, pt_1, lams)
                 if !pt1_c {
                     return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
                 }
@@ -2621,8 +2644,8 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F64x4, light_verts: u
                 let tm1_g: i32 = t - 1
                 let qs_g: usize = light_verts + sm1_g as i64 as usize * layout.BDPT_VERTEX_SIZE
                 let pt_g: usize = cam_verts + tm1_g as i64 as usize * layout.BDPT_VERTEX_SIZE
-                let qsg_c: bool = vertex_is_connectible(sc, qs_g)
-                let ptg_c: bool = vertex_is_connectible(sc, pt_g)
+                let qsg_c: bool = vertex_is_connectible(sc, qs_g, lams)
+                let ptg_c: bool = vertex_is_connectible(sc, pt_g, lams)
                 if !(qsg_c && ptg_c) {
                     return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
                 }

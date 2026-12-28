@@ -4,6 +4,7 @@ use abi.records as rec
 use abi.layout
 use checks.scene_files
 use formats.image_io
+use integrators.bdpt
 use integrators.function_eval
 use integrators.report
 use integrators.simplevol
@@ -72,6 +73,10 @@ fn verify_volume(sc: usize, text: usize, expected: f64) -> bool {
     if !volpath.render_volpath_film(sc) {
         return false
     }
+    return mean_match(sc, expected)
+}
+
+fn mean_match(sc: usize, expected: f64) -> bool {
     let image = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     if film_camera.film_to_image(sc + layout.PBRT_SCENE_FILM, 1.0 as f32, image) == 0 {
         return false
@@ -402,11 +407,39 @@ fn texture_footprint() -> bool {
     return valid
 }
 
+// v4 rejects a connection when neither reflection nor transmission is
+// present. Drawing a sample for a black vertex shifts subsequent paths.
+fn bdpt_checker(text: usize) -> bool {
+    let current = mem.load_i32(storage.disable_tex_filter())
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    var valid = read_scene(sc, text) && scene.scene_finalize(sc) != 0
+    if valid {
+        bdpt.render_bdpt_film(sc)
+        valid = mean_match(sc, 0.6743102264299523)
+    }
+    scene.scene_free(sc)
+    mem.store_i32(storage.disable_tex_filter(), current)
+    return valid
+}
+
+fn check_bdpt_diffuse() -> bool {
+    let text = mem.literal("Option \"disabletexturefiltering\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8 \"integer seed\" 7\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"tex\" \"spectrum\" \"checkerboard\" \"float uscale\" 3 \"float vscale\" 3\nMaterial \"diffuse\" \"texture reflectance\" \"tex\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return bdpt_checker(text)
+}
+
+fn check_bdpt_diffusetransmission() -> bool {
+    let text = mem.literal("Option \"disabletexturefiltering\" true\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8 \"integer seed\" 7\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nTexture \"tex\" \"spectrum\" \"checkerboard\" \"float uscale\" 3 \"float vscale\" 3\nMaterial \"diffusetransmission\" \"rgb transmittance\" [0 0 0] \"texture reflectance\" \"tex\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return bdpt_checker(text)
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
     ffi.lml_test_record(mem.literal("integrators/displacement_scale"), displacement_scale() as i32)
     ffi.lml_test_record(mem.literal("integrators/texture_footprint"), texture_footprint() as i32)
+    ffi.lml_test_record(mem.literal("integrators/bdpt_diffusetransmission"), check_bdpt_diffusetransmission() as i32)
+    ffi.lml_test_record(mem.literal("integrators/bdpt_diffuse"), check_bdpt_diffuse() as i32)
     ffi.lml_test_record(mem.literal("integrators/delta_intervals"), event_intervals() as i32)
     ffi.lml_test_record(mem.literal("integrators/delta_lights"), delta_lights() as i32)
     ffi.lml_test_record(mem.literal("integrators/simplevol_volume"), check_volume() as i32)

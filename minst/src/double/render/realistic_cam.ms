@@ -448,7 +448,15 @@ fn focus_thick_lens(stk: usize, focus_dist: f64) {
     let parax_x: f64 = film_diag * (0.001 as f32 as f64)
     let ro_sc: rec.Vec3f = linalg_shims.vec3_make(parax_x, 0.0, fz_acc1 + 1.0)
     let rd_sc: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
-    let ok1: i32 = trace_lenses_from_scene(stk, ro_sc, rd_sc, fz_acc1, ro1, rd1)
+    // v4 applies Scale(1, 1, -1) to this ray, including its error
+    // offset. We already trace with camera-space z, so keep the offset
+    // and cancel the reflection by using the identity transform.
+    let identity = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let unused = mem.stack(8, 8)
+    linalg_shims.xform_identity(identity)
+    linalg_shims.mat4_apply_ray_tmax(identity + layout.TRANSFORM_MATRIX, ro_sc, rd_sc, 0.0, ro1, rd1, unused)
+    let shifted = codec.read_vec3f(ro1)
+    let ok1: i32 = trace_lenses_from_scene(stk, shifted, rd_sc, fz_acc1, ro1, rd1)
     if ok1 == 0 {
         return
     }

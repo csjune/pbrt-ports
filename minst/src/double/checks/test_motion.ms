@@ -515,6 +515,15 @@ fn realistic_motion() -> bool {
         valid = mem.load_i32(cam + layout.PBRT_CAMERA_KIND) >= 3 && throughput > 0.0 && throughput == mem.load_f64(weight)
         valid = valid && first.time == 1.0 && last.time == 5.5 && first.direction.z > 0.5
         valid = valid && close3(first.direction, last.direction) && near(last.origin.x - first.origin.x, 3.5)
+        // v4 RealisticCamera::GenerateRay for this doublet and 35 mm film.
+        // An off-axis sample checks another exit pupil interval and refraction.
+        valid = valid && ffi.fabs_f64(throughput - 0.0048332946011755747) < 2e-14 && near(first.origin.z, 0.1523201252385421)
+        let off_axis = rec.Vec2f { x: 32.0 * 0.675, y: 24.0 * 0.275 }
+        let pupil = rec.Vec2f { x: 0.65, y: 0.3 }
+        let ray = camera.camera_generate_ray_weighted(cam, off_axis, pupil, 0.0, weight)
+        valid = valid && ffi.fabs_f64(mem.load_f64(weight) - 0.0048189689068600782) < 2e-14
+        valid = valid && close3(ray.origin, rec.Vec3f { x: -2.0024477979935651, y: 0.00057810426076126584, z: 0.15225682608870156 })
+        valid = valid && close3(ray.direction, rec.Vec3f { x: 0.04870675745586657, y: 0.046404743054039375, z: 0.99773455969021341 })
     }
     scene.scene_free(sc)
     return valid

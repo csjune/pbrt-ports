@@ -302,6 +302,12 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
             mem.store_i32(n_med_p, nm + 1)
             let mq: usize = med_q + nm as i64 as usize * layout.WF_HIT_ITEM_SIZE
             let hit_m: i32 = bvh.bvh_intersect(bvh_2, ro, rd, mem.f32_from_bits(0x7f800000), mq + layout.WF_HIT_ITEM_INTERACTION)
+            // A surface reached through the medium queue uses -ray.d
+            // for both emission and BSDF evaluation (wavefront/media.cpp).
+            // Re-normalizing it can move the next medium sample to another ray.
+            if hit_m != 0 {
+                codec.write_vec3f(mq + layout.WF_HIT_ITEM_INTERACTION + layout.SURFACE_INTERACTION_WO, linalg_shims.vec3_neg(rd))
+            }
             mem.store_i32(mq + layout.WF_HIT_ITEM_PATH_ID, pid)
             codec.write_vec3f(mq + layout.WF_HIT_ITEM_ORIGIN, ro)
             codec.write_vec3f(mq + layout.WF_HIT_ITEM_DIRECTION, rd)

@@ -693,11 +693,11 @@ fn check_randomwalk_coateddiffuse() -> bool {
     let rest = (reference_sum(image) - r - g - b) / 141.0
     ffi.lml_img_free(image)
     let fused = ffi.fabs_f64(r - 0.19643168151378632) < 0.000001 &&
-        ffi.fabs_f64(g - 0.2517804205417633) < 0.000001 &&
-        ffi.fabs_f64(b - 0.24315926432609558) < 0.000001
+    ffi.fabs_f64(g - 0.2517804205417633) < 0.000001 &&
+    ffi.fabs_f64(b - 0.24315926432609558) < 0.000001
     let separate = ffi.fabs_f64(r - 0.20928408205509186) < 0.000001 &&
-        ffi.fabs_f64(g - 0.2676500082015991) < 0.000001 &&
-        ffi.fabs_f64(b - 0.2626984715461731) < 0.000001
+    ffi.fabs_f64(g - 0.2676500082015991) < 0.000001 &&
+    ffi.fabs_f64(b - 0.2626984715461731) < 0.000001
     return (fused || separate) && ffi.fabs_f64(rest - 0.6496202667765584) < 0.000006
 }
 
@@ -807,6 +807,13 @@ fn check_wavefront_scaled_mfp() -> bool {
 fn check_volpath_scaled_skin() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"subsurface\" \"string name\" \"Skin1\" \"float scale\" 17\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
     return check_reference(text, 0.6182269135283099, false, false)
+}
+
+// The raw ray direction reaches the glass through the medium queue.
+// A second normalization changes the subsequent free-flight sample.
+fn check_wavefront_fog_glass() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [.2 .15 .1] \"rgb sigma_a\" [.05 .18 .3]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"point\" \"point3 from\" [-.5 3 0] \"rgb I\" [22 21 20]\nMaterial \"dielectric\" \"float eta\" 1.33\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.020230600092317117, false, true)
 }
 
 fn check_wavefront_mirror() -> bool {
@@ -920,6 +927,7 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/wavefront_marble"), check_wavefront_marble() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_scaled_mfp"), check_wavefront_scaled_mfp() as i32)
     ffi.lml_test_record(mem.literal("integrators/volpath_scaled_skin"), check_volpath_scaled_skin() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_fog_glass"), check_wavefront_fog_glass() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_mirror"), check_wavefront_mirror() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_layer"), check_bdpt_rough_layer() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_conductor"), check_bdpt_rough_conductor() as i32)

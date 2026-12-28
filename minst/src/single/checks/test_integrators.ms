@@ -774,6 +774,13 @@ fn check_volpath_scaled_skin() -> bool {
     return check_reference(text, 0.6187102977807323, false, false)
 }
 
+// The raw ray direction reaches the glass through the medium queue.
+// A second normalization changes the subsequent free-flight sample.
+fn check_wavefront_fog_glass() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [.2 .15 .1] \"rgb sigma_a\" [.05 .18 .3]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"point\" \"point3 from\" [-.5 3 0] \"rgb I\" [22 21 20]\nMaterial \"dielectric\" \"float eta\" 1.33\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.031027643372333824, false, true)
+}
+
 fn check_wavefront_mirror() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
     return check_reference(text, 0.6808155532926321, false, true)
@@ -885,6 +892,7 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/wavefront_marble"), check_wavefront_marble() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_scaled_mfp"), check_wavefront_scaled_mfp() as i32)
     ffi.lml_test_record(mem.literal("integrators/volpath_scaled_skin"), check_volpath_scaled_skin() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_fog_glass"), check_wavefront_fog_glass() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_mirror"), check_wavefront_mirror() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_layer"), check_bdpt_rough_layer() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_conductor"), check_bdpt_rough_conductor() as i32)

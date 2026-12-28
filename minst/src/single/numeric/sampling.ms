@@ -1,0 +1,423 @@
+use abi.calls as ffi
+use abi.codec
+use abi.layout
+use abi.records as rec
+use numeric.lanes as vec
+use std.native as mem
+use tables.samples
+use tables.storage as data
+
+// VolPath seeds the segment PCG with two distinct four-byte keys. Both
+// inputs are [0,1) samples (including +0), not widened integers or seeds.
+pub fn seed_medium_rng(rng: usize, u0: f32, u1: f32) {
+    let seq: i64 = ffi.lml_hash_f32(u0, 0)
+    let offset: i64 = ffi.lml_hash_f32(u1, 0)
+    ffi.lml_rng_set_sequence(rng, seq, offset)
+}
+
+// Each shadow key is exactly three FP32 components, including signed zero.
+// Store as Vec3f, not a padded SIMD vector or a chain of seeded hashes.
+pub fn seed_shadow_rng(rng: usize, o: rec.Vec3f, d: rec.Vec3f) {
+    let key: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    codec.write_vec3f(key, o)
+    let seq: i64 = ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0)
+    codec.write_vec3f(key, d)
+    let offset: i64 = ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0)
+    ffi.lml_rng_set_sequence(rng, seq, offset)
+}
+
+pub fn balance_heuristic(nf: i32, fpdf: f32, ng: i32, gpdf: f32) -> f32 {
+    let result: f32 = ffi.lml_balance_heuristic(nf, fpdf, ng, gpdf)
+    return result
+}
+
+// PBRT uses Float here (including the square) and tests the numerator
+// before dividing. Keep the empty-distribution guard used by all callers.
+pub fn power_heuristic(nf: i32, fpdf: f32, ng: i32, gpdf: f32) -> f32 {
+    let f: f32 = nf as f32 * fpdf
+    let g: f32 = ng as f32 * gpdf
+    let f2: f32 = f * f
+    if f2 == mem.f32_from_bits(0x7f800000) {
+        return 1.0 as f32
+    }
+    let sum: f32 = f2 + (g * g)
+    let den: f32 = if sum == 0.0 as f32 { 1.0 as f32 } else { sum }
+    return f2 / den
+}
+
+pub fn sample_uniform_disk_polar(u: rec.Vec2f) -> rec.Vec2f {
+    let result: rec.Vec2f = ffi.lml_sample_uniform_disk_polar(u)
+    return result
+}
+
+pub fn sample_uniform_disk_concentric(u: rec.Vec2f) -> rec.Vec2f {
+    let result: rec.Vec2f = ffi.lml_sample_uniform_disk_concentric(u)
+    return result
+}
+
+pub fn sample_cosine_hemisphere(u: rec.Vec2f) -> rec.Vec3f {
+    let result: rec.Vec3f = ffi.lml_sample_cosine_hemisphere(u)
+    return result
+}
+
+pub fn cosine_hemisphere_pdf(cos_theta: f32) -> f32 {
+    let result: f32 = ffi.lml_cosine_hemisphere_pdf(cos_theta)
+    return result
+}
+
+fn uniform_direction(z: f32, u1: f32) -> rec.Vec3f {
+    let radius: f32 = ffi.lml_safe_sqrtf(1.0 as f32 - (z * z))
+    let sc: rec.F32F32Result = ffi.lml_sampling_sincosf(6.2831855 as f32 * u1)
+    let x: f32 = radius * sc.b
+    let y: f32 = radius * sc.a
+    let v0: rec.Vec3f = rec.Vec3f { x, y: 0.0, z: 0.0 }
+    let v1: rec.Vec3f = vec.with_vec3f_1(v0, y)
+    let v2: rec.Vec3f = vec.with_vec3f_2(v1, z)
+    return v2
+}
+
+pub fn sample_uniform_hemisphere(u: rec.Vec2f) -> rec.Vec3f {
+    let result: rec.Vec3f = uniform_direction(u.x, u.y)
+    return result
+}
+
+pub fn sample_uniform_sphere(u: rec.Vec2f) -> rec.Vec3f {
+    let result: rec.Vec3f = uniform_direction(1.0 as f32 - (2.0 as f32 * u.x), u.y)
+    return result
+}
+
+pub fn sample_uniform_cone(u: rec.Vec2f, cos_theta_max: f32) -> rec.Vec3f {
+    let u0: f32 = u.x
+    let left: f32 = 1.0 as f32 - u0
+    let result: rec.Vec3f = uniform_direction(left + (u0 * cos_theta_max), u.y)
+    return result
+}
+
+pub fn uniform_cone_pdf(cos_theta_max: f32) -> f32 {
+    let result: f32 = ffi.lml_uniform_cone_pdf(cos_theta_max)
+    return result
+}
+
+pub fn sample_uniform_triangle_barycentric(u: rec.Vec2f) -> rec.Vec3f {
+    let result: rec.Vec3f = ffi.lml_sample_uniform_triangle_barycentric(u)
+    let b: rec.Vec3f = vec.with_vec3f_2(result, (1.0 as f32 - result.x) - result.y)
+    return b
+}
+
+// v4 SampleExponential rounds 1-u before taking the logarithm. LML can
+// recover the lost bits with log1p(-u). Pass the variate corresponding to
+// the rounded survival probability so it evaluates the same log as v4.
+// For u >= 1/2 both subtractions are exact, preserving the entire tail.
+fn exponential_variate(u: f32) -> f32 {
+    return 1.0 as f32 - (1.0 as f32 - u)
+}
+
+pub fn sample_exponential_with_inv_rate(u_in: f32, inv_sigma: f32) -> f32 {
+    let rounded: f32 = exponential_variate(u_in)
+    let result: f32 = ffi.lml_sample_exponential_with_inv_rate(rounded, inv_sigma)
+    return result
+}
+
+pub fn sample_exponential(u: f32, a: f32) -> f32 {
+    let rounded: f32 = exponential_variate(u)
+    let result: f32 = ffi.lml_sample_exponential(rounded, a)
+    return result
+}
+
+pub fn linear_pdf(x: f32, a: f32, b: f32) -> f32 {
+    let result: f32 = ffi.lml_linear_pdf(x, a, b)
+    return result
+}
+
+pub fn sample_linear(u: f32, a: f32, b: f32) -> f32 {
+    let result: f32 = ffi.lml_sample_linear(u, a, b)
+    return result
+}
+
+pub fn invert_linear_sample(x: f32, a: f32, b: f32) -> f32 {
+    let result: f32 = ffi.lml_invert_linear_sample(x, a, b)
+    return result
+}
+
+pub fn bilinear_pdf(p: rec.Vec2f, w: usize) -> f32 {
+    let result: f32 = ffi.lml_bilinear_pdf(p, w)
+    return result
+}
+
+pub fn sample_bilinear(u: rec.Vec2f, w: usize) -> rec.Vec2f {
+    let result: rec.Vec2f = ffi.lml_sample_bilinear(u, w)
+    return result
+}
+
+pub fn invert_bilinear_sample(p: rec.Vec2f, w: usize) -> rec.Vec2f {
+    let result: rec.Vec2f = ffi.lml_invert_bilinear_sample(p, w)
+    return result
+}
+
+pub fn pc1d_init(pc: usize, values: usize, n: i32, min_v: f32, max_v: f32) -> i32 {
+    let result: i32 = ffi.lml_pc1d_init_f32_sequential(pc, values, n, min_v, max_v)
+    return result
+}
+
+pub fn pc1d_free(pc: usize) {
+    ffi.lml_pc1d_free(pc)
+}
+
+pub fn pc1d_sample(pc: usize, u: f32, out_pdf: usize, out_off: usize) -> f32 {
+    let result: f32 = ffi.lml_pc1d_sample(pc, u, out_pdf, out_off)
+    return result
+}
+
+pub fn radical_inverse_indexed(base_idx: i32, a_in: i64) -> f32 {
+    let result: f32 = ffi.lml_radical_inverse_indexed_f32(base_idx, a_in)
+    return result
+}
+
+pub fn owen_scrambled_radical_inverse_indexed(base_idx: i32, a_in: i64, hash: i32) -> f32 {
+    let result: f32 = ffi.lml_owen_scrambled_radical_inverse_indexed_f32(base_idx, a_in, hash)
+    return result
+}
+
+pub fn halton_lut_init() {
+    ffi.lml_halton_lut_init()
+}
+
+pub fn halton_scrambled_radical_inverse_preinitialized(base_idx: i32, a_in: i64, seed: i32) -> f32 {
+    let result: f32 = ffi.lml_halton_scrambled_radical_inverse_preinitialized(base_idx, a_in, seed)
+    return result
+}
+
+pub fn halton_scrambled_radical_inverse(base_idx: i32, a_in: i64, seed: i32) -> f32 {
+    let result: f32 = ffi.lml_halton_scrambled_radical_inverse(base_idx, a_in, seed)
+    return result
+}
+
+fn fast_owen_scramble(v_in: i32, seed: i32) -> i32 {
+    let result: i32 = ffi.lml_fast_owen_scramble(v_in, seed)
+    return result
+}
+
+// XOR the columns selected by the low 52 bits of a frame or pixel code.
+fn sobol_columns(row: usize, bits: i64) -> i64 {
+    let masked: i64 = bits & 4503599627370495
+    var b: i64 = masked
+    var sum: i64 = 0
+    while b != 0 {
+        let col: i64 = ffi.cttz_i64(b, true)
+        let v: i64 = mem.load_i64(row + col as usize * 8)
+        let next: i64 = sum ^ v
+        let rest: i64 = b & (b - 1)
+        b = rest
+        sum = next
+    }
+    return sum
+}
+
+// SobolIntervalToIndex: the pixel selects a dyadic interval in dimensions
+// 0 and 1, not a per-pixel randomization of the sample number. The 26th
+// inverse row consumes all 52 bits, so there is no corresponding frame row.
+pub fn sobol_interval_to_index(m: i32, frame: i64, x: i32, y: i32) -> i64 {
+    let row: i32 = m - 1
+    if row as u32 >= 26 as u32 {
+        return frame
+    }
+    let offset: i64 = row as u32 as i64 * 52
+    var flip: i64 = 0
+    if m == 26 {
+        flip = 0
+    } else {
+        let delta: i64 = sobol_columns(samples.vdc_sobol_matrices() + offset as usize * 8, frame)
+        flip = delta
+    }
+    let m64: i64 = m as u32 as i64
+    let code: i64 = ((x as u32 as i64 << m64) | y as u32 as i64) ^ flip
+    let low: i64 = sobol_columns(samples.vdc_sobol_matrices_inv() + offset as usize * 8, code)
+    return (frame << (m64 << 1)) ^ low
+}
+
+pub fn sobol_sample_mode(index: i64, dim: i32, seed: i32, mode: i32) -> f32 {
+    let result: f32 = ffi.lml_sobol_sample(samples.sobol_matrices32(), index, dim, seed, mode)
+    return result
+}
+
+pub fn sobol_sample(a_in: i64, dim: i32, seed: i32, do_scramble: i32) -> f32 {
+    let result: f32 = ffi.lml_sobol_sample(samples.sobol_matrices32(), a_in, dim, seed, if do_scramble != 0 { 2 } else { 0 })
+    return result
+}
+
+fn sobol_rev_ensure_init() {
+    var exit_check: i32 = 0
+    loop {
+        let r: i32 = mem.atomic_load_i32(data.sobol_rev_state())
+        if r == 2 {
+            exit_check = 0
+            break
+        }
+        if r == 1 {
+            ffi.lml_thread_yield()
+            continue
+        }
+        let cx: rec.I32FlagResult = vec.exchange_i32(data.sobol_rev_state(), 0, 1)
+        if !cx.flag {
+            continue
+        }
+        exit_check = 1
+        break
+    }
+    if exit_check == 0 {
+        return
+    }
+    ffi.lml_sobol_prepare8(samples.sobol_matrices32(), data.sobol_matrices32_rev(), data.sobol_dim_seed0())
+    mem.atomic_store_i32(data.sobol_rev_state(), 2)
+}
+
+pub fn sobol_simd_init() {
+    let r: i32 = mem.atomic_load_i32(data.sobol_rev_state())
+    if r == 2 {
+        return
+    }
+    sobol_rev_ensure_init()
+}
+
+pub fn sobol_sample_prepared_block8(a_in: i64, dim_block: i32, seeds: rec.I32x8, do_scramble: i32) -> rec.F32x8 {
+    let result: rec.F32x8 = ffi.lml_sobol_sample_prepared_block8(data.sobol_matrices32_rev(), a_in, dim_block, seeds, do_scramble)
+    return result
+}
+
+pub fn sobol_sample_block8(a_in: i64, dim_block: i32, seeds: rec.I32x8, do_scramble: i32) -> rec.F32x8 {
+    let ready: i32 = mem.atomic_load_i32(data.sobol_rev_state())
+    if ready != 2 {
+        sobol_rev_ensure_init()
+    }
+    let r: rec.F32x8 = sobol_sample_prepared_block8(a_in, dim_block, seeds, do_scramble)
+    return r
+}
+
+pub fn sobol_sample_block8_seed0(a_in: i64, dim_block: i32) -> rec.F32x8 {
+    let ready: i32 = mem.atomic_load_i32(data.sobol_rev_state())
+    if ready != 2 {
+        sobol_rev_ensure_init()
+    }
+    let sp: usize = data.sobol_dim_seed0() + (dim_block & 127) as u32 as i64 as usize * 32
+    let seeds: rec.I32x8 = codec.read_i32x8(sp)
+    let r: rec.F32x8 = sobol_sample_prepared_block8(a_in, dim_block, seeds, 1)
+    return r
+}
+
+pub fn get_pmj02bn_sample(set_idx: i32, sample_idx: i32) -> rec.Vec2f {
+    let result: rec.Vec2f = ffi.lml_get_pmj02bn_sample(samples.pmj02_samples(), set_idx, sample_idx)
+    return result
+}
+
+pub fn bluenoise_unorm_f32(tex_idx: i32, px: i32, py: i32) -> f32 {
+    let result: f32 = ffi.lml_bluenoise_unorm_f32(samples.bluenoise_textures(), tex_idx, px, py)
+    return result
+}
+
+pub fn encode_morton2(x: i32, y: i32) -> i64 {
+    let result: i64 = ffi.lml_encode_morton2(x, y)
+    return result
+}
+
+// Preconditions: 0 < n <= INT_MAX, finite nonnegative weights and positive sum.
+pub fn alias_build(weights: usize, aliases: usize, n: i32, sum: f64, pmf: usize) -> bool {
+    let keep: bool = pmf != 0
+    let count: i64 = n as u32 as i64
+    let stack: usize = ffi.lml_alloc_zero(count << 2)
+    let oom: bool = stack == 0
+    let nf: f32 = n as u32 as f32
+    let sf: f32 = sum as f32
+    if oom {
+        return false
+    }
+    var i: i64 = 0
+    var lo: i64 = 0
+    var hi: i64 = count
+    var under: i64 = 0
+    var over: i64 = 0
+    loop {
+        let wp: usize = weights + i as usize * 4
+        let w: f32 = mem.load_f32(wp)
+        let p: f32 = w / sf
+        if keep {
+            mem.store_f32(pmf + i as usize * 4, p)
+        }
+        let q: f32 = p * nf
+        mem.store_f32(wp, q)
+        let small: bool = q < 1.0 as f32
+        let decHi: i64 = hi - 1
+        let incLo: i64 = lo + 1
+        let slot: i64 = if small { lo } else { decHi }
+        mem.store_i32(stack + slot as usize * 4, i as i32)
+        let nextLo: i64 = if small { incLo } else { lo }
+        let nextHi: i64 = if small { hi } else { decHi }
+        let inc: i64 = i + 1
+        if !(inc as u64 < count as u64) {
+            under = nextLo
+            over = nextHi
+            break
+        }
+        i = inc
+        lo = nextLo
+        hi = nextHi
+    }
+    var nonemptyU: bool = false
+    loop {
+        nonemptyU = under != 0
+        if !(nonemptyU && (over != count)) {
+            break
+        }
+        let un: i64 = under - 1
+        let ov: i64 = over + 1
+        let pu: usize = stack + un as usize * 4
+        let po: usize = stack + over as usize * 4
+        let u: i32 = mem.load_i32(pu)
+        let o: i32 = mem.load_i32(po)
+        mem.store_i32(aliases + u as usize * 4, o)
+        let op: usize = weights + o as usize * 4
+        let uq: f32 = mem.load_f32(weights + u as usize * 4)
+        let oq: f32 = mem.load_f32(op)
+        let excess: f32 = (uq + oq) - 1.0 as f32
+        mem.store_f32(op, excess)
+        let below: bool = excess < 1.0 as f32
+        let dest: usize = if below { pu } else { po }
+        mem.store_i32(dest, o)
+        let lower: i64 = if below { under } else { un }
+        let upper: i64 = if below { ov } else { over }
+        under = lower
+        over = upper
+    }
+    let first: i64 = if nonemptyU { 0 } else { over }
+    let last: i64 = if nonemptyU { under } else { count }
+    var k: i64 = first
+    while k != last {
+        let index: i32 = mem.load_i32(stack + k as usize * 4)
+        mem.store_f32(weights + index as usize * 4, 1.0 as f32)
+        mem.store_i32(aliases + index as usize * 4, index)
+        let k1: i64 = k + 1
+        k = k1
+    }
+    ffi.lml_free(stack)
+    return true
+}
+
+// As in AliasTable::Sample, clamp the rounded offset and the residual.
+pub fn alias_sample(q: usize, aliases: usize, n: i32, u: f32, rem: usize) -> i32 {
+    let scaled: f32 = u * n as u32 as f32
+    let trunc: i32 = scaled as u32 as i32
+    let inside: bool = trunc as u32 < n as u32
+    let i: i32 = if inside { trunc } else { n - 1 }
+    let up: f32 = ffi.minnum_f32(scaled - i as u32 as f32, 0.99999994 as f32)
+    let threshold: f32 = mem.load_f32(q + i as usize * 4)
+    let other: i32 = mem.load_i32(aliases + i as usize * 4)
+    let own: bool = up < threshold
+    let out: i32 = if own { i } else { other }
+    if rem == 0 {
+        return out
+    }
+    let width: f32 = if own { threshold } else { 1.0 as f32 - threshold }
+    let offset: f32 = if own { up } else { up - threshold }
+    let v: f32 = ffi.minnum_f32(offset / width, 0.99999994 as f32)
+    mem.store_f32(rem, v)
+    return out
+}

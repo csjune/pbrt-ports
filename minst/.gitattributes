@@ -1,0 +1,7 @@
+*.ms text eol=lf
+*.txt text eol=lf
+*.py text eol=lf
+lml.json text eol=lf
+lml.lock text eol=lf
+SHA256SUMS text eol=lf
+Makefile text eol=lf

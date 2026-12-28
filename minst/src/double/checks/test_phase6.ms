@@ -1,0 +1,1764 @@
+use abi.calls as ffi
+use abi.codec
+use abi.layout
+use abi.records as rec
+use formats.display
+use formats.image
+use formats.nanovdb
+use formats.ptex
+use integrators.path
+use integrators.wavefront
+use numeric.float_bits
+use numeric.lanes as vec
+use numeric.linalg_shims
+use numeric.spectrum
+use render.accel_extra
+use render.bssrdf
+use render.bvh
+use render.bxdf
+use render.film_camera
+use render.light_setup
+use render.lights
+use render.materials
+use render.media
+use render.portal
+use render.procedural
+use render.realistic_cam
+use render.shapes
+use render.shapes_ext
+use render.texture_albedo
+use scene.format_upgrade
+use scene.parser
+use scene.scene
+use std.native as mem
+use tables.fixtures
+use tables.rgb2spec_init
+use tables.spectrum_data
+
+fn p6_begin(name: usize) {
+    mem.store_usize(fixtures.p6_name(), name)
+    mem.store_i32(fixtures.p6_ok(), 1)
+}
+
+fn p6_check(cond: bool) {
+    if cond {
+        return
+    }
+    mem.store_i32(fixtures.p6_ok(), 0)
+}
+
+fn p6_end() {
+    let nm: usize = mem.load_usize(fixtures.p6_name())
+    let ok_value: i32 = mem.load_i32(fixtures.p6_ok())
+    ffi.lml_test_record(nm, ok_value)
+}
+
+fn p6_near(a: f64, b: f64, eps: f64) -> bool {
+    let ad: f64 = ffi.fabs_f64(a - b)
+    return ad <= eps
+}
+
+fn p6_is_finite(v: f64) -> bool {
+    return (v - v) == 0.0
+}
+
+fn p6_buf_contains(hay: usize, hlen: i32, needle: usize) -> bool {
+    let nlen: i32 = ffi.lml_str_len(needle)
+    let bad: bool = nlen <= 0
+    if bad || (nlen > hlen) {
+        return false
+    }
+    let lim: i32 = hlen - nlen
+    var i: i32 = 0
+    var exit_oloop: i32 = 0
+    loop {
+        if i > lim {
+            exit_oloop = 0
+            break
+        }
+        var j: i32 = 0
+        var exit_iloop: i32 = 0
+        loop {
+            if j >= nlen {
+                exit_iloop = 0
+                break
+            }
+            let hc: u8 = mem.load_u8(hay + (i + j) as i64 as usize)
+            let nc: u8 = mem.load_u8(needle + j as i64 as usize)
+            if hc != nc {
+                exit_iloop = 1
+                break
+            }
+            let j1: i32 = j + 1
+            j = j1
+        }
+        if exit_iloop == 0 {
+            exit_oloop = 1
+            break
+        }
+        let i1: i32 = i + 1
+        i = i1
+    }
+    return exit_oloop != 0
+}
+
+fn t_p6_half() {
+    p6_begin(mem.literal("phase6/half_float_overflow_fix"))
+    let h_max: i16 = ffi.lml_f32_to_half(65504.0 as f32)
+    p6_check(h_max == 31743)
+    let rt_max_hf_: f32 = ffi.lml_half_to_f32(h_max)
+    p6_check(rt_max_hf_ as f64 == 65504.0)
+    let h_hi: i16 = ffi.lml_f32_to_half(mem.f32_from_bits(1199566847 as u32) as f64 as f32)
+    p6_check(h_hi == 31743)
+    let h_ov: i16 = ffi.lml_f32_to_half(mem.f32_from_bits(1199566848 as u32) as f64 as f32)
+    p6_check(h_ov == 31744)
+    let h_nmax: i16 = ffi.lml_f32_to_half(-65504.0 as f32)
+    p6_check(h_nmax == -1025)
+    let h_one: i16 = ffi.lml_f32_to_half(1.0 as f32)
+    p6_check(h_one == 15360)
+    p6_end()
+}
+
+fn t_p6_io() {
+    let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let pfm_buf: usize = mem.stack(64, 4)
+    let bad_buf: usize = mem.stack(32, 4)
+    p6_begin(mem.literal("phase6/io_exr_ext_png_pfm_oob"))
+    let r_piz: i32 = image.image_read(mem.literal("tests/data/comp_piz.exr"), img)
+    p6_check(r_piz != 0)
+    let w_piz: i32 = mem.load_i32(img)
+    p6_check(w_piz > 0)
+    ffi.lml_img_free(img)
+    let r_dwa: i32 = image.image_read(mem.literal("tests/data/dwaa-rgba.exr"), img)
+    p6_check(r_dwa != 0)
+    let c_dwa: i32 = mem.load_i32(img + layout.PBRT_IMAGE_CHANNELS)
+    p6_check(c_dwa == 5)
+    ffi.lml_img_free(img)
+    let r_til: i32 = image.image_read(mem.literal("tests/data/dwaa-tiled-layers.exr"), img)
+    p6_check(r_til != 0)
+    let w_til: i32 = mem.load_i32(img)
+    let c_til: i32 = mem.load_i32(img + layout.PBRT_IMAGE_CHANNELS)
+    let kt1: bool = w_til > 0
+    let kt2: bool = c_til == 6
+    p6_check(kt1)
+    p6_check(kt2)
+    ffi.lml_img_free(img)
+    let r_mp: i32 = image.image_read(mem.literal("tests/data/multipart.exr"), img)
+    p6_check(r_mp != 0)
+    let w_mp: i32 = mem.load_i32(img)
+    let c_mp: i32 = mem.load_i32(img + layout.PBRT_IMAGE_CHANNELS)
+    let km1: bool = w_mp > 0
+    let km2: bool = c_mp == 3
+    p6_check(km1)
+    p6_check(km2)
+    ffi.lml_img_free(img)
+    let r_bp: i32 = image.image_read(mem.literal("tests/data/comp_bad_bounds_piz.exr"), img)
+    p6_check(r_bp == 0)
+    let r_bi: i32 = image.image_read(mem.literal("tests/data/invalid.exr"), img)
+    p6_check(r_bi == 0)
+    mem.copy(pfm_buf, mem.literal("PF\n2 1\n-2.0\n"), 12 as usize)
+    mem.store_f32(pfm_buf + 12, 0.25 as f32)
+    mem.store_f32(pfm_buf + 16, 0.5 as f32)
+    mem.store_f32(pfm_buf + 20, 0.75 as f32)
+    mem.store_f32(pfm_buf + 24, 1.0 as f32)
+    mem.store_f32(pfm_buf + 28, 0.0 as f32)
+    mem.store_f32(pfm_buf + 32, 0.5 as f32)
+    let r_pfm: i32 = ffi.lml_pfm_decode(pfm_buf, 36, img)
+    p6_check(r_pfm != 0)
+    let v_pfm0_f32_: f32 = ffi.lml_img_get_channel(img, 0, 0, 0, 1)
+    let v_pfm1_f32_: f32 = ffi.lml_img_get_channel(img, 1, 0, 0, 1)
+    let kpf1: bool = p6_near(v_pfm0_f32_ as f64, 0.5, 0.0010000000474974513)
+    let kpf2: bool = p6_near(v_pfm1_f32_ as f64, 2.0, 0.0010000000474974513)
+    p6_check(kpf1)
+    p6_check(kpf2)
+    ffi.lml_img_free(img)
+    mem.fill(bad_buf, 0, 32 as usize)
+    mem.store_u8(bad_buf, 113)
+    mem.store_u8(bad_buf + 1, 111)
+    mem.store_u8(bad_buf + 2, 105)
+    mem.store_u8(bad_buf + 3, 102)
+    let rq: i32 = ffi.lml_qoi_decode(bad_buf, 16, img)
+    p6_check(rq == 0)
+    let rh: i32 = ffi.lml_hdr_decode(bad_buf, 8, img)
+    p6_check(rh == 0)
+    let rp: i32 = ffi.lml_png_decode(bad_buf, 16, img)
+    p6_check(rp == 0)
+    p6_end()
+}
+
+fn t_p6_accel() {
+    let mesh: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    let verts: usize = mem.stack(192, 8)
+    let idxs: usize = mem.stack(48, 4)
+    let bvh_sah: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let bvh_hl: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let bvh_kd: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let si0: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 8)
+    let si1: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 8)
+    let si2: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 8)
+    p6_begin(mem.literal("phase6/accel_hlbvh_kdtree_parity"))
+    let v0: rec.Vec3f = linalg_shims.vec3_make(-2.0, -1.0, 0.0)
+    let v1: rec.Vec3f = linalg_shims.vec3_make(0.0, -1.0, 0.0)
+    let v2: rec.Vec3f = linalg_shims.vec3_make(0.0, 1.0, 0.0)
+    let v3: rec.Vec3f = linalg_shims.vec3_make(-2.0, 1.0, 0.0)
+    let v4: rec.Vec3f = linalg_shims.vec3_make(0.0, -1.0, -1.0)
+    let v5: rec.Vec3f = linalg_shims.vec3_make(2.0, -1.0, -1.0)
+    let v6: rec.Vec3f = linalg_shims.vec3_make(2.0, 1.0, -1.0)
+    let v7: rec.Vec3f = linalg_shims.vec3_make(0.0, 1.0, -1.0)
+    codec.write_vec3f(verts, v0)
+    codec.write_vec3f(verts + layout.VEC3F_SIZE, v1)
+    codec.write_vec3f(verts + 2 as usize * layout.VEC3F_SIZE, v2)
+    codec.write_vec3f(verts + 3 as usize * layout.VEC3F_SIZE, v3)
+    codec.write_vec3f(verts + 4 as usize * layout.VEC3F_SIZE, v4)
+    codec.write_vec3f(verts + 5 as usize * layout.VEC3F_SIZE, v5)
+    codec.write_vec3f(verts + 6 as usize * layout.VEC3F_SIZE, v6)
+    codec.write_vec3f(verts + 7 as usize * layout.VEC3F_SIZE, v7)
+    mem.store_i32(idxs, 0)
+    mem.store_i32(idxs + 4, 1)
+    mem.store_i32(idxs + 8, 2)
+    mem.store_i32(idxs + 12, 0)
+    mem.store_i32(idxs + 16, 2)
+    mem.store_i32(idxs + 20, 3)
+    mem.store_i32(idxs + 24, 4)
+    mem.store_i32(idxs + 28, 5)
+    mem.store_i32(idxs + 32, 6)
+    mem.store_i32(idxs + 36, 4)
+    mem.store_i32(idxs + 40, 6)
+    mem.store_i32(idxs + 44, 7)
+    mem.fill(mesh, 0, layout.PBRT_TRI_MESH_SIZE as i64 as usize)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_VERTS, 8)
+    mem.store_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS, 4)
+    mem.store_usize(mesh + layout.PBRT_TRI_MESH_POSITIONS, verts)
+    mem.store_usize(mesh + layout.PBRT_TRI_MESH_INDICES, idxs)
+    let bsz: i64 = layout.PBRT_BVH_SIZE as i64
+    mem.fill(bvh_sah, 0, bsz as usize)
+    mem.fill(bvh_hl, 0, bsz as usize)
+    mem.fill(bvh_kd, 0, bsz as usize)
+    bvh.bvh_build(bvh_sah, mesh, 1)
+    accel_extra.hlbvh_build(bvh_hl, mesh, 1, 0, 0, 0, 0)
+    accel_extra.kdtree_build(bvh_kd, mesh, 1, 0, 0, 0, 0)
+    let ro1: rec.Vec3f = linalg_shims.vec3_make(-1.0, 0.0, 5.0)
+    let rd1: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    let h0_1: i32 = bvh.bvh_intersect(bvh_sah, ro1, rd1, 100.0, si0)
+    let h1_1: i32 = bvh.bvh_intersect(bvh_hl, ro1, rd1, 100.0, si1)
+    let h2_1: i32 = bvh.bvh_intersect(bvh_kd, ro1, rd1, 100.0, si2)
+    let ka0: bool = h0_1 == 1
+    let ka1: bool = h1_1 == 1
+    let ka2: bool = h2_1 == 1
+    p6_check(ka0)
+    p6_check(ka1)
+    p6_check(ka2)
+    let t2_p: usize = si2 + layout.SURFACE_INTERACTION_T
+    let t0_1: f64 = mem.load_f64(si0 + layout.SURFACE_INTERACTION_T)
+    let t1_1: f64 = mem.load_f64(si1 + layout.SURFACE_INTERACTION_T)
+    let t2_1: f64 = mem.load_f64(t2_p)
+    let kt1a: bool = p6_near(t1_1, t0_1, 0.0010000000474974513)
+    let kt1b: bool = p6_near(t2_1, t0_1, 0.0010000000474974513)
+    p6_check(kt1a)
+    p6_check(kt1b)
+    let ro2: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 5.0)
+    let h0_2: i32 = bvh.bvh_intersect(bvh_sah, ro2, rd1, 100.0, si0)
+    let h1_2: i32 = bvh.bvh_intersect(bvh_hl, ro2, rd1, 100.0, si1)
+    let h2_2: i32 = bvh.bvh_intersect(bvh_kd, ro2, rd1, 100.0, si2)
+    let kb0: bool = h0_2 == 1
+    let kb1: bool = h1_2 == 1
+    let kb2: bool = h2_2 == 1
+    p6_check(kb0)
+    p6_check(kb1)
+    p6_check(kb2)
+    let t2_2: f64 = mem.load_f64(t2_p)
+    let kt2: bool = p6_near(t2_2, 6.0, 0.0010000000474974513)
+    p6_check(kt2)
+    let ro3: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 5.0)
+    let p0_3: i32 = bvh.bvh_intersect_p(bvh_sah, ro3, rd1, 100.0)
+    let p1_3: i32 = bvh.bvh_intersect_p(bvh_hl, ro3, rd1, 100.0)
+    let p2_3: i32 = bvh.bvh_intersect_p(bvh_kd, ro3, rd1, 100.0)
+    let kc0: bool = p1_3 == p0_3
+    let kc1: bool = p2_3 == p0_3
+    p6_check(kc0)
+    p6_check(kc1)
+    let ro4: rec.Vec3f = linalg_shims.vec3_make(10.0, 10.0, 5.0)
+    let m1: i32 = bvh.bvh_intersect_p(bvh_hl, ro4, rd1, 100.0)
+    let m2: i32 = bvh.bvh_intersect_p(bvh_kd, ro4, rd1, 100.0)
+    let km_1: bool = m1 == 0
+    let km_2: bool = m2 == 0
+    p6_check(km_1)
+    p6_check(km_2)
+    let ro5: rec.Vec3f = linalg_shims.vec3_make(-2.0, 0.0, 5.0)
+    let g1: i32 = bvh.bvh_intersect_p(bvh_kd, ro5, rd1, 100.0)
+    p6_check(g1 == 1)
+    let rd0: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let z0: i32 = bvh.bvh_intersect_p(bvh_sah, ro1, rd0, 100.0)
+    let z1: i32 = bvh.bvh_intersect_p(bvh_hl, ro1, rd0, 100.0)
+    let z2: i32 = bvh.bvh_intersect_p(bvh_kd, ro1, rd0, 100.0)
+    let kz0: bool = z0 == 0
+    let kz1: bool = z1 == 0
+    let kz2: bool = z2 == 0
+    p6_check(kz0)
+    p6_check(kz1)
+    p6_check(kz2)
+    bvh.bvh_free(bvh_sah)
+    bvh.bvh_free(bvh_hl)
+    bvh.bvh_free(bvh_kd)
+    p6_end()
+}
+
+fn t_p6_shapes() {
+    let sh: usize = mem.stack(layout.PBRT_SHAPE_SIZE, 32)
+    let bpd: usize = mem.stack(layout.BILINEAR_PATCH_DATA_SIZE, 8)
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 8)
+    let tet_v: usize = mem.stack(96, 8)
+    let tet_i: usize = mem.stack(48, 4)
+    let ov: usize = mem.stack(8, 8)
+    let onv: usize = mem.stack(4, 4)
+    let oi: usize = mem.stack(8, 8)
+    let oni: usize = mem.stack(4, 4)
+    p6_begin(mem.literal("phase6/bilinear_and_loopsubdiv"))
+    mem.fill(bpd, 0, layout.BILINEAR_PATCH_DATA_SIZE as i64 as usize)
+    let p00: rec.Vec3f = linalg_shims.vec3_make(-1.0, -1.0, 0.0)
+    let p01: rec.Vec3f = linalg_shims.vec3_make(-1.0, 1.0, 0.0)
+    let p10: rec.Vec3f = linalg_shims.vec3_make(1.0, -1.0, 0.0)
+    let p11: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 0.5)
+    codec.write_vec3f(bpd + layout.BILINEAR_PATCH_DATA_P00, p00)
+    codec.write_vec3f(bpd + layout.BILINEAR_PATCH_DATA_P01, p01)
+    codec.write_vec3f(bpd + layout.BILINEAR_PATCH_DATA_P10, p10)
+    codec.write_vec3f(bpd + layout.BILINEAR_PATCH_DATA_P11, p11)
+    mem.fill(sh, 0, layout.PBRT_SHAPE_SIZE as i64 as usize)
+    mem.store_i32(sh + layout.PBRT_SHAPE_KIND, 3)
+    mem.store_usize(sh + layout.PBRT_SHAPE_EXTRA, bpd)
+    let bnd: rec.Bounds3f = shapes.shape_bounds(sh)
+    let kb0: bool = p6_near(bnd.hi.z, 0.5, 0.0010000000474974513)
+    p6_check(kb0)
+    let area: f64 = shapes.shape_area(sh)
+    p6_check(area > 3.5)
+    let ro: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 5.0)
+    let rd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    let hit: i32 = shapes.shape_intersect(sh, 0, ro, rd, 100.0, si)
+    p6_check(hit == 1)
+    let th: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_T)
+    let kb3: bool = p6_near(th, 4.875, 0.0010000000474974513)
+    p6_check(kb3)
+    let uv: rec.Vec2f = codec.read_vec2f(si + layout.SURFACE_INTERACTION_UV)
+    let kb4: bool = p6_near(uv.x, 0.5, 0.0010000000474974513)
+    let kb5: bool = p6_near(uv.y, 0.5, 0.0010000000474974513)
+    p6_check(kb4)
+    p6_check(kb5)
+    let rom: rec.Vec3f = linalg_shims.vec3_make(3.0, 0.0, 5.0)
+    let miss: i32 = shapes.shape_intersect_p(sh, rom, rd, 100.0)
+    p6_check(miss == 0)
+    let tv0: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let tv1: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let tv2: rec.Vec3f = linalg_shims.vec3_make(0.0, 1.0, 0.0)
+    let tv3: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    codec.write_vec3f(tet_v, tv0)
+    codec.write_vec3f(tet_v + layout.VEC3F_SIZE, tv1)
+    codec.write_vec3f(tet_v + 2 as usize * layout.VEC3F_SIZE, tv2)
+    codec.write_vec3f(tet_v + 3 as usize * layout.VEC3F_SIZE, tv3)
+    let tip2: usize = tet_i + 8
+    mem.store_i32(tet_i, 0)
+    mem.store_i32(tet_i + 4, 2)
+    mem.store_i32(tip2, 1)
+    mem.store_i32(tet_i + 12, 0)
+    mem.store_i32(tet_i + 16, 1)
+    mem.store_i32(tet_i + 20, 3)
+    mem.store_i32(tet_i + 24, 1)
+    mem.store_i32(tet_i + 28, 2)
+    mem.store_i32(tet_i + 32, 3)
+    mem.store_i32(tet_i + 36, 2)
+    mem.store_i32(tet_i + 40, 0)
+    mem.store_i32(tet_i + 44, 3)
+    shapes_ext.loopsubdiv_build(tet_v, 4, tet_i, 12, 2, ov, onv, oi, oni)
+    let lv_nv: i32 = mem.load_i32(onv)
+    let lv_ni: i32 = mem.load_i32(oni)
+    let ov_p: usize = mem.load_usize(ov)
+    let oi_p: usize = mem.load_usize(oi)
+    let kl0: bool = lv_ni == 192
+    let kl1: bool = lv_nv > 10
+    p6_check(kl0)
+    p6_check(kl1)
+    let on_p: usize = shapes_ext.compute_smooth_normals(ov_p, lv_nv, oi_p, lv_ni)
+    p6_check(on_p != 0)
+    let n0_v: rec.Vec3f = codec.read_vec3f(on_p)
+    let n0_len: f64 = linalg_shims.vec3_len(n0_v)
+    let kn_u: bool = p6_near(n0_len, 1.0, 0.0010000000474974513)
+    p6_check(kn_u)
+    ffi.lml_free(on_p)
+    ffi.lml_free(ov_p)
+    ffi.lml_free(oi_p)
+    shapes_ext.loopsubdiv_build(tet_v, 4, tet_i, 0, 2, ov, onv, oi, oni)
+    let e_ni: i32 = mem.load_i32(oni)
+    let e_ov: usize = mem.load_usize(ov)
+    let e_oi: usize = mem.load_usize(oi)
+    p6_check(e_ni == 0)
+    ffi.lml_free(e_ov)
+    ffi.lml_free(e_oi)
+    mem.store_i32(tip2, 99)
+    shapes_ext.loopsubdiv_build(tet_v, 4, tet_i, 12, 1, ov, onv, oi, oni)
+    let oob_ni: i32 = mem.load_i32(oni)
+    p6_check(oob_ni == 0)
+    p6_end()
+}
+
+fn t_p6_mats() {
+    let sa: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let ss: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let mats: usize = mem.stack(1800, 8)
+    let mtex: usize = mem.stack(layout.PBRT_TEXTURE_SIZE, 8)
+    p6_begin(mem.literal("phase6/materials_mix_sss_measured"))
+    let ok_sk: i32 = bssrdf.measured_sss_preset(mem.literal("Skin1"), sa, ss)
+    let no_uk: i32 = bssrdf.measured_sss_preset(mem.literal("NoSuchPreset"), sa, ss)
+    let km0: bool = ok_sk == 1
+    let km1: bool = no_uk == 0
+    p6_check(km0)
+    p6_check(km1)
+    let sa_v: rec.Vec3f = codec.read_vec3f(sa)
+    let km2: bool = p6_near(sa_v.x, 0.03200000151991844, 0.0010000000474974513)
+    p6_check(km2)
+    let bs08: f64 = bssrdf.burley_s(0.800000011920929)
+    let kb0: bool = p6_near(bs08, 1.0499999523162842, 0.0010000000474974513)
+    p6_check(kb0)
+    let br: f64 = bssrdf.burley_eval_sr(0.800000011920929, 0.009999999776482582, 0.004999999888241291)
+    let bsr: f64 = bssrdf.burley_sample_sr(0.009999999776482582, 0.5)
+    let kb1: bool = br > 0.0
+    let kb2: bool = bsr > 0.0
+    p6_check(kb1)
+    p6_check(kb2)
+    mem.fill(mats, 0, 1800 as i64 as usize)
+    let m1: usize = mats + layout.PBRT_MATERIAL_SIZE
+    let m2: usize = mats + 2 as usize * layout.PBRT_MATERIAL_SIZE
+    let m3: usize = mats + 3 as usize * layout.PBRT_MATERIAL_SIZE
+    let m4: usize = mats + 4 as usize * layout.PBRT_MATERIAL_SIZE
+    mem.store_i32(mats + layout.PBRT_MATERIAL_TEXTURE0, -1)
+    let red: rec.Vec3f = linalg_shims.vec3_make(0.800000011920929, 0.10000000149011612, 0.10000000149011612)
+    codec.write_vec3f(mats + layout.PBRT_MATERIAL_RGB0, red)
+    mem.store_i32(m1 + layout.PBRT_MATERIAL_TEXTURE0, -1)
+    let blu: rec.Vec3f = linalg_shims.vec3_make(0.10000000149011612, 0.10000000149011612, 0.800000011920929)
+    codec.write_vec3f(m1 + layout.PBRT_MATERIAL_RGB0, blu)
+    let m2_a: usize = m2 + layout.PBRT_MATERIAL_TEXTURE0
+    let m2_b: usize = m2 + layout.PBRT_MATERIAL_TEXTURE1
+    let m2_t: usize = m2 + layout.PBRT_MATERIAL_TEXTURE2
+    let m2_amt: usize = m2 + layout.PBRT_MATERIAL_ROUGHNESS_U
+    mem.store_i32(m2 + layout.PBRT_MATERIAL_KIND, 9)
+    mem.store_i32(m2_a, 0)
+    mem.store_i32(m2_b, 1)
+    mem.store_i32(m2_t, -1)
+    mem.store_f64(m2_amt, 0.5)
+    let m3_r0: usize = m3 + layout.PBRT_MATERIAL_ROUGHNESS_U
+    let m3_r1: usize = m3 + layout.PBRT_MATERIAL_ROUGHNESS_V
+    mem.store_i32(m3 + layout.PBRT_MATERIAL_KIND, 10)
+    let ss_v: rec.Vec3f = codec.read_vec3f(ss)
+    codec.write_vec3f(m3 + layout.PBRT_MATERIAL_RGB0, sa_v)
+    codec.write_vec3f(m3 + layout.PBRT_MATERIAL_RGB1, ss_v)
+    mem.store_f64(m3_r0, 0.10000000149011612)
+    mem.store_f64(m3_r1, 0.10000000149011612)
+    mem.store_f64(m3 + layout.PBRT_MATERIAL_ETA, 1.3300000429153442)
+    let mid_meas: i32 = bssrdf.measured_bsdf_load(0)
+    p6_check(mid_meas >= 0)
+    mem.store_i32(m4 + layout.PBRT_MATERIAL_KIND, 11)
+    mem.store_i32(m4 + layout.PBRT_MATERIAL_TEXTURE0, mid_meas)
+    let swl: rec.SampledWavelengths = spectrum.swl_sample_visible(0.5)
+    let lams: rec.F64x4 = swl.lambda
+    let ns: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let dpdu: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let uv0: rec.Vec2f = rec.Vec2f { x: 0.5, y: 0.0 }
+    let uv: rec.Vec2f = vec.with_vec2f_1(uv0, 0.5)
+    let wo0: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.5, 1.0)
+    let wo: rec.Vec3f = linalg_shims.vec3_normalize(wo0)
+    let wi0: rec.Vec3f = linalg_shims.vec3_make(0.0, -0.5, 1.0)
+    let wi: rec.Vec3f = linalg_shims.vec3_normalize(wi0)
+    let fm_half: rec.F64x4 = bxdf.bsdf_f_ex(mats, 2, 0, ns, dpdu, uv, wo, wi, lams)
+    let avg_mh: f64 = spectrum.spec_avg(fm_half)
+    p6_check(avg_mh > 0.0)
+    let smh: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 2, 0, ns, dpdu, uv, wo, 0.25, uv, lams)
+    let smh_wi: rec.Vec3f = smh.wi
+    let chk_f: rec.F64x4 = bxdf.bsdf_f_ex(mats, 2, 0, ns, dpdu, uv, wo, smh_wi, lams)
+    let chk_p: f64 = bxdf.bsdf_pdf_ex(mats, 2, 0, ns, dpdu, uv, wo, smh_wi, lams)
+    let smh_fa: f64 = spectrum.spec_avg(smh.f)
+    let chk_fa: f64 = spectrum.spec_avg(chk_f)
+    let km_mis0: bool = p6_near(smh_fa, chk_fa, 0.0010000000474974513)
+    let km_mis1: bool = p6_near(smh.pdf, chk_p, 0.0010000000474974513)
+    p6_check(km_mis0)
+    p6_check(km_mis1)
+    mem.store_f64(m2_amt, 0.0)
+    let sm0: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 2, 0, ns, dpdu, uv, wo, 0.0, uv, lams)
+    let sm0_p: f64 = sm0.pdf
+    let km4a: bool = p6_is_finite(sm0_p)
+    let km4b: bool = sm0_p > 0.0
+    p6_check(km4a)
+    p6_check(km4b)
+    mem.store_f64(m2_amt, 1.0)
+    let sm1: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 2, 0, ns, dpdu, uv, wo, 0.9999999999999999, uv, lams)
+    let sm1_p: f64 = sm1.pdf
+    let km5a: bool = p6_is_finite(sm1_p)
+    let km5b: bool = sm1_p > 0.0
+    p6_check(km5a)
+    p6_check(km5b)
+    let fs_v: rec.F64x4 = bxdf.bsdf_f_ex(mats, 3, 0, ns, dpdu, uv, wo, wi, lams)
+    let ps_v: f64 = bxdf.bsdf_pdf_ex(mats, 3, 0, ns, dpdu, uv, wo, wi, lams)
+    let ss_s: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 3, 0, ns, dpdu, uv, wo, 0.5, uv, lams)
+    let avg_fs: f64 = spectrum.spec_avg(fs_v)
+    let ks0: bool = avg_fs > 0.0
+    let ks1: bool = ps_v > 0.0
+    let ks2: bool = ss_s.pdf > 0.0
+    p6_check(ks0)
+    p6_check(ks1)
+    p6_check(ks2)
+    mem.store_f64(m3_r0, 0.0)
+    mem.store_f64(m3_r1, 0.0)
+    let wo_gz: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let ss_gz: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 3, 0, ns, dpdu, uv, wo_gz, 0.0, uv, lams)
+    let ss_gz_a: f64 = spectrum.spec_avg(ss_gz.f)
+    let ks_gz: bool = p6_is_finite(ss_gz_a)
+    p6_check(ks_gz)
+    let fms_v: rec.F64x4 = bxdf.bsdf_f_ex(mats, 4, 0, ns, dpdu, uv, wo, wi, lams)
+    let pms_v: f64 = bxdf.bsdf_pdf_ex(mats, 4, 0, ns, dpdu, uv, wo, wi, lams)
+    let sms_s: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 4, 0, ns, dpdu, uv, wo, 0.5, uv, lams)
+    let avg_fms: f64 = spectrum.spec_avg(fms_v)
+    let kms0: bool = avg_fms > 0.0
+    let kms1: bool = pms_v > 0.0
+    let kms2: bool = sms_s.pdf > 0.0
+    p6_check(kms0)
+    p6_check(kms1)
+    p6_check(kms2)
+    mem.fill(mtex, 0, layout.PBRT_TEXTURE_SIZE as i64 as usize)
+    let v_amt: rec.Vec3f = linalg_shims.vec3_make(0.25, 0.25, 0.25)
+    codec.write_vec3f(mtex + layout.PBRT_TEXTURE_VALUE, v_amt)
+    mem.store_f64(m3_r0, 0.10000000149011612)
+    mem.store_f64(m3_r1, 0.10000000149011612)
+    mem.store_i32(m2_a, 0)
+    mem.store_i32(m2_b, 3)
+    mem.store_i32(m2_t, 0)
+    mem.store_f64(m2_amt, 0.875)
+    let smt: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 2, mtex, ns, dpdu, uv, wo, 0.5, uv, lams)
+    let chk_tp: f64 = bxdf.bsdf_pdf_ex(mats, 2, mtex, ns, dpdu, uv, wo, smt.wi, lams)
+    let ktm_ok: bool = p6_near(smt.pdf, chk_tp, 0.0010000000474974513)
+    p6_check(ktm_ok)
+    mem.store_i32(m2_a, 2)
+    mem.store_i32(m2_b, 2)
+    mem.store_i32(m2_t, -1)
+    mem.store_f64(m2_amt, 0.5)
+    let fcyc: rec.F64x4 = bxdf.bsdf_f_ex(mats, 2, 0, ns, dpdu, uv, wo, wi, lams)
+    let pcyc: f64 = bxdf.bsdf_pdf_ex(mats, 2, 0, ns, dpdu, uv, wo, wi, lams)
+    let scyc: rec.BSDFSample = bxdf.bsdf_sample_ex(mats, 2, 0, ns, dpdu, uv, wo, 0.5, uv, lams)
+    let fcyc_a: f64 = spectrum.spec_avg(fcyc)
+    let kcy0: bool = fcyc_a == 0.0
+    let kcy1: bool = pcyc == 0.0
+    let kcy2: bool = scyc.pdf == 0.0
+    p6_check(kcy0)
+    p6_check(kcy1)
+    p6_check(kcy2)
+    p6_end()
+}
+
+fn t_p6_image_scale() {
+    let mm: usize = mem.stack(layout.PBRT_MIP_MAP_SIZE, 16)
+    let tex: usize = mem.stack(264, 16)
+    let data_value: usize = mem.stack(layout.PBRT_PROC_TEX_DATA_SIZE, 32)
+    p6_begin(mem.literal("phase6/image_albedo_scale"))
+    let built: i32 = image.mipmap_init(mm, fixtures.red_image(), 2, 1, 8.0)
+    let ok_value: bool = built != 0
+    p6_check(ok_value)
+    if ok_value {
+        let scale: usize = tex + 2 as usize * layout.PBRT_TEXTURE_SIZE
+        codec.write_pbrt_texture(tex, rec.PbrtTexture { kind: 1, flags: 0, value: rec.zero_vec3f(), u_scale: 1.0, v_scale: 1.0, u_offset: 0.0, v_offset: 0.0, mip_map: 0, extra: 0, rgb_space: 0 })
+        codec.write_pbrt_texture(tex + layout.PBRT_TEXTURE_SIZE, rec.PbrtTexture { kind: 0, flags: 0, value: rec.Vec3f { x: 2.0, y: 2.0, z: 2.0 }, u_scale: 1.0, v_scale: 1.0, u_offset: 0.0, v_offset: 0.0, mip_map: 0, extra: 0, rgb_space: 0 })
+        codec.write_pbrt_texture(scale, rec.PbrtTexture { kind: 4, flags: 0, value: rec.zero_vec3f(), u_scale: 1.0, v_scale: 1.0, u_offset: 0.0, v_offset: 0.0, mip_map: 0, extra: 0, rgb_space: 0 })
+        mem.store_usize(tex + layout.PBRT_TEXTURE_MIP_MAP, mm)
+        mem.store_usize(scale + layout.PBRT_TEXTURE_EXTRA, data_value)
+        codec.write_pbrt_proc_tex_data(data_value, rec.zero_pbrt_proc_tex_data())
+        let b: usize = data_value + layout.PBRT_PROC_TEX_DATA_TEX_B
+        mem.store_i32(b, -1)
+        codec.write_vec3f(data_value + layout.PBRT_PROC_TEX_DATA_C1, rec.Vec3f { x: 2.0, y: 2.0, z: 2.0 })
+        let cs: usize = spectrum.colorspace_for_image(1)
+        let wl: rec.F64x4 = vec.fadd_f64x4(rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, rec.F64x4 { x: 420.0, y: 510.0, z: 610.0, w: 700.0 })
+        let red: rec.F64x4 = materials.albedo_in_space(cs, rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, wl)
+        let img: rec.F64x4 = texture_albedo.texture_albedo(tex, 2, cs, rec.zero_vec3f(), rec.zero_vec3f(), rec.zero_vec3f(), rec.Vec2f { x: 0.5, y: 0.5 }, rec.zero_texture_diffs(), 0, wl)
+        p6_check(vec.pack_flagx4(vec.oeq_f64x4_to_flagx4(img, red)) == 15)
+        codec.write_pbrt_texture(tex, rec.PbrtTexture { kind: 0, flags: 0, value: rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, u_scale: 1.0, v_scale: 1.0, u_offset: 0.0, v_offset: 0.0, mip_map: 0, extra: 0, rgb_space: 0 })
+        mem.store_i32(b, 1)
+        let dyn: rec.F64x4 = texture_albedo.texture_albedo(tex, 2, cs, rec.zero_vec3f(), rec.zero_vec3f(), rec.zero_vec3f(), rec.Vec2f { x: 0.5, y: 0.5 }, rec.zero_texture_diffs(), 0, wl)
+        let dyn_ok: bool = vec.pack_flagx4(vec.oeq_f64x4_to_flagx4(dyn, vec.fadd_f64x4(red, red))) == 15
+        p6_check(dyn_ok)
+        image.mipmap_free(mm)
+    }
+    p6_end()
+}
+
+fn t_p6_tex() {
+    let texs: usize = mem.stack(1056, 8)
+    let pdata: usize = mem.stack(2880, 32)
+    let ptex_2: usize = mem.stack(layout.PBRT_PTEX_SIZE, 8)
+    let dm_mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
+    p6_begin(mem.literal("phase6/textures_proc_and_ptex"))
+    mem.fill(texs, 0, 1056 as i64 as usize)
+    mem.fill(pdata, 0, 2880 as i64 as usize)
+    let c00: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let c11: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 1.0)
+    let cred: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let cblu: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let up: rec.Vec3f = linalg_shims.vec3_make(0.0, 1.0, 0.0)
+    var ti: i32 = 0
+    loop {
+        let ti64: i64 = ti as i64
+        let tp: usize = texs + ti64 as usize * layout.PBRT_TEXTURE_SIZE
+        let dp: usize = pdata + ti64 as usize * layout.PBRT_PROC_TEX_DATA_SIZE
+        let tk: i32 = ti + 2
+        mem.store_i32(tp + layout.PBRT_TEXTURE_KIND, tk)
+        mem.store_f64(tp + layout.PBRT_TEXTURE_U_SCALE, 1.0)
+        mem.store_f64(tp + layout.PBRT_TEXTURE_V_SCALE, 1.0)
+        mem.store_usize(tp + layout.PBRT_TEXTURE_EXTRA, dp)
+        linalg_shims.mat4_identity(dp + layout.PBRT_PROC_TEX_DATA_TEXTURE_FROM_RENDER)
+        mem.store_i32(dp + layout.PBRT_PROC_TEX_DATA_TEX_A, -1)
+        mem.store_i32(dp + layout.PBRT_PROC_TEX_DATA_TEX_B, -1)
+        mem.store_i32(dp + layout.PBRT_PROC_TEX_DATA_TEX_C, -1)
+        mem.store_i32(dp + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM, 4)
+        codec.write_vec3f(dp + layout.PBRT_PROC_TEX_DATA_C0, cred)
+        codec.write_vec3f(dp + layout.PBRT_PROC_TEX_DATA_C1, cblu)
+        codec.write_vec3f(dp + layout.PBRT_PROC_TEX_DATA_V10, up)
+        codec.write_vec3f(dp + layout.PBRT_PROC_TEX_DATA_V11, c11)
+        mem.store_f64(dp + layout.PBRT_PROC_TEX_DATA_P0, 0.5)
+        mem.store_f64(dp + layout.PBRT_PROC_TEX_DATA_P1, 1.0)
+        mem.store_f64(dp + layout.PBRT_PROC_TEX_DATA_P2, 0.20000000298023224)
+        let ti1: i32 = ti + 1
+        if !(ti1 < 10) {
+            break
+        }
+        ti = ti1
+    }
+    codec.write_vec3f(pdata + layout.PBRT_PROC_TEX_DATA_C0, c00)
+    codec.write_vec3f(pdata + layout.PBRT_PROC_TEX_DATA_C1, c00)
+    codec.write_vec3f(pdata + layout.PBRT_PROC_TEX_DATA_V10, c11)
+    codec.write_vec3f(pdata + layout.PBRT_PROC_TEX_DATA_V11, c11)
+    let c_d3: usize = pdata + layout.PBRT_PROC_TEX_DATA_SIZE + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM
+    mem.store_i32(c_d3, 2)
+    let s_c0: rec.Vec3f = linalg_shims.vec3_make(0.5, 0.5, 0.5)
+    let s_c1: rec.Vec3f = linalg_shims.vec3_make(0.5, 1.0, 0.5)
+    let s_4: usize = pdata + 2 as usize * layout.PBRT_PROC_TEX_DATA_SIZE + layout.PBRT_PROC_TEX_DATA_C0
+    let s_5: usize = pdata + 2 as usize * layout.PBRT_PROC_TEX_DATA_SIZE + layout.PBRT_PROC_TEX_DATA_C1
+    codec.write_vec3f(s_4, s_c0)
+    codec.write_vec3f(s_5, s_c1)
+    let p3: rec.Vec3f = linalg_shims.vec3_make(0.25, 0.5, 0.75)
+    let uv_a0: rec.Vec2f = rec.Vec2f { x: 0.5, y: 0.0 }
+    let uv_a: rec.Vec2f = vec.with_vec2f_1(uv_a0, 0.5)
+    let uv_b0: rec.Vec2f = rec.Vec2f { x: 1.25, y: 0.0 }
+    let uv_b: rec.Vec2f = vec.with_vec2f_1(uv_b0, 0.25)
+    let rbil: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 0, p3, up, uv_a)
+    let kt0: bool = p6_near(rbil.x, 0.5, 0.0010000000474974513)
+    p6_check(kt0)
+    let rck0: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 1, p3, up, uv_a)
+    let rck1: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 1, p3, up, uv_b)
+    let kt1: bool = p6_near(rck0.x, 1.0, 0.0010000000474974513)
+    let kt2: bool = p6_near(rck1.z, 1.0, 0.0010000000474974513)
+    p6_check(kt1)
+    p6_check(kt2)
+    let edge2: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 1, p3, up, rec.Vec2f { x: 1.0, y: 0.25 }, rec.TextureDiffs { uv: rec.F64x4 { x: 0.25, y: 0.0, z: 0.0, w: 0.0 }, dpdx: rec.zero_vec3f(), dpdy: rec.zero_vec3f() }, -1)
+    p6_check(edge2.x == 0.5)
+    mem.store_i32(c_d3, 3)
+    let edge3: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 1, rec.Vec3f { x: 0.25, y: 0.25, z: -1.0 }, up, uv_b, rec.TextureDiffs { uv: rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, dpdx: rec.zero_vec3f(), dpdy: rec.Vec3f { x: 0.0, y: 0.0, z: -0.25 } }, -1)
+    p6_check(edge3.z == 0.5)
+    mem.store_i32(c_d3, 2)
+    let rscl: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 2, p3, up, uv_a)
+    let kt3a: bool = p6_near(rscl.x, 0.25, 0.0010000000474974513)
+    let kt3b: bool = p6_near(rscl.y, 0.5, 0.0010000000474974513)
+    p6_check(kt3a)
+    p6_check(kt3b)
+    let rmix: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 3, p3, up, uv_a)
+    let kt4a: bool = p6_near(rmix.x, 0.5, 0.0010000000474974513)
+    let kt4b: bool = p6_near(rmix.z, 0.5, 0.0010000000474974513)
+    p6_check(kt4a)
+    p6_check(kt4b)
+    let wide: rec.TextureDiffs = rec.TextureDiffs { uv: rec.zero_f64x4(), dpdx: rec.Vec3f { x: 16.0, y: 0.0, z: 0.0 }, dpdy: rec.zero_vec3f() }
+    let filtered4: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 4, p3, up, rec.zero_vec2f(), wide, -1)
+    let filtered_ok4: bool = p6_near(filtered4.x, 0.0, 9.999999974752427e-7)
+    p6_check(filtered_ok4)
+    let filtered5: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 5, p3, up, rec.zero_vec2f(), wide, -1)
+    let filtered_ok5: bool = p6_near(filtered5.x, 0.574999988079071, 9.999999974752427e-7)
+    p6_check(filtered_ok5)
+    let filtered6: rec.Vec3f = procedural.proc_tex_eval_rgb_diff(texs, 6, p3, up, rec.zero_vec2f(), wide, -1)
+    let filtered_ok6: bool = p6_near(filtered6.x, 0.0, 9.999999974752427e-7)
+    p6_check(filtered_ok6)
+    var ri: i32 = 4
+    loop {
+        let rv: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, ri, p3, up, uv_a)
+        let kf0: bool = p6_is_finite(rv.x)
+        let kf1: bool = p6_is_finite(rv.y)
+        let kf2: bool = p6_is_finite(rv.z)
+        p6_check(kf0)
+        p6_check(kf1)
+        p6_check(kf2)
+        let ri1: i32 = ri + 1
+        if !(ri1 < 10) {
+            break
+        }
+        ri = ri1
+    }
+    let side: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    let rdm0: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 9, p3, up, uv_a)
+    let rdm1: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 9, p3, side, uv_a)
+    let kdm0: bool = p6_near(rdm0.x, 1.0, 0.0010000000474974513)
+    let kdm1: bool = p6_near(rdm1.z, 1.0, 0.0010000000474974513)
+    p6_check(kdm0)
+    p6_check(kdm1)
+    mem.fill(dm_mat, 0, layout.PBRT_MATERIAL_SIZE as i64 as usize)
+    mem.store_i32(dm_mat + layout.PBRT_MATERIAL_TEXTURE0, 9)
+    let dp_z: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    let lams_r: rec.F64x4 = vec.with_f64x4_0(rec.F64x4 { x: 650.0, y: 650.0, z: 650.0, w: 650.0 }, 650.0)
+    let f_dm_up: rec.F64x4 = bxdf.bsdf_f_ex(dm_mat, 0, texs, up, dp_z, uv_a, up, up, lams_r)
+    let f_dm_sd: rec.F64x4 = bxdf.bsdf_f_ex(dm_mat, 0, texs, side, dp_z, uv_a, side, side, lams_r)
+    let a_dm_up: f64 = spectrum.spec_avg(f_dm_up)
+    let a_dm_sd: f64 = spectrum.spec_avg(f_dm_sd)
+    p6_check(a_dm_up > a_dm_sd)
+    let pt_ok: i32 = ptex.ptex_open(mem.literal("tests/data/test.ptx"), ptex_2)
+    p6_check(pt_ok != 0)
+    let t10: usize = texs + 10 as usize * layout.PBRT_TEXTURE_SIZE
+    mem.store_i32(t10 + layout.PBRT_TEXTURE_KIND, 12)
+    mem.store_f64(t10 + layout.PBRT_TEXTURE_U_SCALE, 1.0)
+    mem.store_f64(t10 + layout.PBRT_TEXTURE_V_SCALE, 1.0)
+    mem.store_usize(t10 + layout.PBRT_TEXTURE_EXTRA, ptex_2)
+    let p_f0: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let rpt: rec.Vec3f = procedural.proc_tex_eval_rgb(texs, 10, p_f0, up, uv_a)
+    p6_check(((rpt.x + rpt.y) + rpt.z) > 0.0)
+    ptex.ptex_free(ptex_2)
+    p6_end()
+}
+
+fn t_p6_cam_lights() {
+    let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let pdf_p: usize = mem.stack(8, 8)
+    let pdf_d: usize = mem.stack(8, 8)
+    let w_a: usize = mem.stack(8, 8)
+    let sc_p: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let sc_w: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let lt: usize = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    p6_begin(mem.literal("phase6/realistic_cam_and_lights"))
+    let wl_ok: i32 = image.write_entire_file(mem.literal("build/test_p6_lens.dat"), mem.literal("# test doublet with stop\n50 5 1.5 30\n0 2 1.0 20\n-50 50 1.0 30\n"), 62)
+    p6_check(wl_ok != 0)
+    let lid: i32 = realistic_cam.realistic_lens_load(mem.literal("build/test_p6_lens.dat"), 10.0, 10.0)
+    p6_check(lid >= 0)
+    let lid_near: i32 = realistic_cam.realistic_lens_load(mem.literal("build/test_p6_lens.dat"), 10.0, 1.0)
+    let rz_far: f64 = realistic_cam.realistic_lens_rear_z(lid)
+    let rz_near: f64 = realistic_cam.realistic_lens_rear_z(lid_near)
+    p6_check(rz_near > rz_far)
+    linalg_shims.xform_identity(xf)
+    film_camera.camera_init(cam, lid + 3, xf, 45.0, 64, 64, 0.0, 10.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    let pf0: rec.Vec2f = rec.Vec2f { x: 32.0, y: 0.0 }
+    let pf: rec.Vec2f = vec.with_vec2f_1(pf0, 32.0)
+    let ul0: rec.Vec2f = rec.Vec2f { x: 0.5, y: 0.0 }
+    let ul: rec.Vec2f = vec.with_vec2f_1(ul0, 0.5)
+    let ray: rec.Ray = film_camera.camera_generate_ray(cam, pf, ul, 0.0)
+    p6_check(ray.direction.z > 0.5)
+    film_camera.camera_generate_ray_weighted(cam, pf, ul, 0.0, w_a)
+    let w_ctr: f64 = mem.load_f64(w_a)
+    let pf_cor0: rec.Vec2f = rec.Vec2f { x: 4.0, y: 0.0 }
+    let pf_cor: rec.Vec2f = vec.with_vec2f_1(pf_cor0, 4.0)
+    film_camera.camera_generate_ray_weighted(cam, pf_cor, ul, 0.0, w_a)
+    let w_cor: f64 = mem.load_f64(w_a)
+    let kw0: bool = w_ctr > 0.0
+    let kw1: bool = w_cor > 0.0
+    let kw2: bool = w_cor < w_ctr
+    p6_check(kw0)
+    p6_check(kw1)
+    p6_check(kw2)
+    let pf_off0: rec.Vec2f = rec.Vec2f { x: 24.0, y: 0.0 }
+    let pf_off: rec.Vec2f = vec.with_vec2f_1(pf_off0, 32.0)
+    let ray_off35: rec.Ray = film_camera.camera_generate_ray_weighted(cam, pf_off, ul, 0.0, w_a)
+    let w_off35: f64 = mem.load_f64(w_a)
+    p6_check(w_off35 > 0.0)
+    let rdx_35: f64 = ffi.fabs_f64(ray_off35.direction.x)
+    realistic_cam.realistic_lens_set_diagonal(lid, 70.0)
+    let ray_off70: rec.Ray = film_camera.camera_generate_ray_weighted(cam, pf_off, ul, 0.0, w_a)
+    let w_off70: f64 = mem.load_f64(w_a)
+    p6_check(w_off70 > 0.0)
+    let rdx_70: f64 = ffi.fabs_f64(ray_off70.direction.x)
+    p6_check(rdx_70 > rdx_35)
+    realistic_cam.realistic_lens_set_diagonal(lid, 35.0)
+    let rz_rest: f64 = realistic_cam.realistic_lens_rear_z(lid)
+    let kd_rest: bool = p6_near(rz_rest, rz_far, 9.999999747378752e-5)
+    p6_check(kd_rest)
+    rgb2spec_init.colorspace_init_builtins()
+    let rwf_ok: i32 = image.write_entire_file(mem.literal("build/test_p6_rc_wf.pbrt"), mem.literal("Camera \"realistic\" \"string lensfile\" \"build/test_p6_lens.dat\" \"float aperturediameter\" 10 \"float focusdistance\" 10\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [ 1.0 1.0 1.0 ]\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nTranslate 0 0 4\nShape \"sphere\" \"float radius\" 1.0\n"), 424)
+    p6_check(rwf_ok != 0)
+    scene.scene_init(sc_p)
+    let pp_ok: i32 = parser.parse_scene_file(mem.literal("build/test_p6_rc_wf.pbrt"), sc_p)
+    let pf_ok: i32 = scene.scene_finalize(sc_p)
+    scene.scene_init(sc_w)
+    let pw_ok: i32 = parser.parse_scene_file(mem.literal("build/test_p6_rc_wf.pbrt"), sc_w)
+    let wf_ok: i32 = scene.scene_finalize(sc_w)
+    let kpwf0: bool = pp_ok != 0
+    let kpwf1: bool = pf_ok != 0
+    let kpwf2: bool = pw_ok != 0
+    let kpwf3: bool = wf_ok != 0
+    p6_check(kpwf0)
+    p6_check(kpwf1)
+    p6_check(kpwf2)
+    p6_check(kpwf3)
+    path.render_path_film(sc_p)
+    wavefront.render_wavefront_film(sc_w)
+    let pix_p: usize = mem.load_usize(sc_p + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_PIXELS)
+    let pix_w: usize = mem.load_usize(sc_w + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_PIXELS)
+    var rc_i: i64 = 0
+    var rc_sp: f64 = 0.0
+    var rc_sw: f64 = 0.0
+    var rc_wp_acc: f64 = 0.0
+    while !(rc_i >= 256) {
+        let vp_i: rec.F64x4 = codec.read_f64x4(pix_p + rc_i as usize * 32)
+        let vw_i: rec.F64x4 = codec.read_f64x4(pix_w + rc_i as usize * 32)
+        let pw_i: f64 = vp_i.w
+        let ww_i: f64 = vw_i.w
+        let pw_pos: bool = pw_i > 0.0
+        let ww_pos: bool = ww_i > 0.0
+        let p_add: f64 = if pw_pos { ((vp_i.x + vp_i.y) + vp_i.z) / pw_i } else { 0.0 }
+        let w_add: f64 = if ww_pos { ((vw_i.x + vw_i.y) + vw_i.z) / ww_i } else { 0.0 }
+        let rc_sp1: f64 = rc_sp + p_add
+        let rc_sw1: f64 = rc_sw + w_add
+        let rc_wp_acc1: f64 = rc_wp_acc + pw_i
+        let rc_i1: i64 = rc_i + 1
+        rc_i = rc_i1
+        rc_sp = rc_sp1
+        rc_sw = rc_sw1
+        rc_wp_acc = rc_wp_acc1
+    }
+    let rc_mp: f64 = rc_sp / 256.0
+    let rc_mw: f64 = rc_sw / 256.0
+    let rc_mp_ok: bool = rc_mp > 0.0
+    let rc_mw_ok: bool = rc_mw > 0.0
+    let rc_diff: f64 = rc_mw - rc_mp
+    let rc_neg: bool = rc_diff < 0.0
+    let rc_adiff: f64 = if rc_neg { -rc_diff } else { rc_diff }
+    let rc_rel_ok: bool = rc_adiff < (rc_mp * 0.05)
+    let rc_wsum_ok: bool = rc_wp_acc > 0.0
+    p6_check(rc_mp_ok)
+    p6_check(rc_mw_ok)
+    p6_check(rc_rel_ok)
+    p6_check(rc_wsum_ok)
+    scene.scene_free(sc_p)
+    scene.scene_free(sc_w)
+    film_camera.camera_init(cam, 2, xf, 0.0, 64, 64, 0.0, 10.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    let ray_eqa: rec.Ray = film_camera.camera_generate_ray(cam, pf, ul, 0.0)
+    let eqa_l: f64 = linalg_shims.vec3_len(ray_eqa.direction)
+    let ksph0: bool = p6_near(eqa_l, 1.0, 0.0010000000474974513)
+    p6_check(ksph0)
+    film_camera.camera_init(cam, 2, xf, -1.0, 64, 64, 0.0, 10.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    let pf_top0: rec.Vec2f = rec.Vec2f { x: 16.0, y: 0.0 }
+    let pf_top: rec.Vec2f = vec.with_vec2f_1(pf_top0, 0.0)
+    let ray_eqr: rec.Ray = film_camera.camera_generate_ray(cam, pf_top, ul, 0.0)
+    let ksph1: bool = p6_near(ray_eqr.direction.y, 1.0, 0.0010000000474974513)
+    p6_check(ksph1)
+    film_camera.camera_init(cam, 0, xf, 45.0, 64, 64, 0.0, 10.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    film_camera.camera_generate_ray_weighted(cam, pf, ul, 0.0, w_a)
+    let w_persp: f64 = mem.load_f64(w_a)
+    p6_check(w_persp == 1.0)
+    let pt_in: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 3.0)
+    let cwi: rec.RealisticCameraWiSample = realistic_cam.realistic_camera_sample_wi(cam, pt_in, ul)
+    let kc0: bool = cwi.valid == 1
+    let kc1: bool = cwi.we > 0.0
+    let kc2: bool = cwi.pdf > 0.0
+    p6_check(kc0)
+    p6_check(kc1)
+    p6_check(kc2)
+    let fwd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
+    realistic_cam.realistic_camera_pdf_we(cam, fwd, pdf_p, pdf_d)
+    let pd_v: f64 = mem.load_f64(pdf_d)
+    p6_check(pd_v > 0.0)
+    ffi.lml_img_init(img, 4, 4, 3, 2, 0)
+    var iy: i32 = 0
+    while !(iy >= 4) {
+        var ix: i32 = 0
+        loop {
+            ffi.lml_img_set_channel(img, ix, iy, 0, 2.0 as f32)
+            ffi.lml_img_set_channel(img, ix, iy, 1, 1.5 as f32)
+            ffi.lml_img_set_channel(img, ix, iy, 2, 1.0 as f32)
+            let ix1: i32 = ix + 1
+            if !(ix1 < 4) {
+                break
+            }
+            ix = ix1
+        }
+        let iy1: i32 = iy + 1
+        iy = iy1
+    }
+    let swl: rec.SampledWavelengths = spectrum.swl_sample_visible(0.5)
+    let lams: rec.F64x4 = swl.lambda
+    let bmin: rec.Vec3f = linalg_shims.vec3_make(-10.0, -10.0, -10.0)
+    let bmax: rec.Vec3f = linalg_shims.vec3_make(10.0, 10.0, 10.0)
+    let wb0: rec.Bounds3f = rec.Bounds3f { lo: bmin, hi: rec.zero_vec3f() }
+    let wb: rec.Bounds3f = vec.with_bounds3f_1(wb0, bmax)
+    let zero: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let one: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 1.0)
+    let n_z: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    mem.fill(lt, 0, layout.PBRT_LIGHT_SIZE as i64 as usize)
+    let lf0: usize = lt + layout.PBRT_LIGHT_KIND
+    let lf11: usize = lt + layout.PBRT_LIGHT_AUX
+    mem.store_i32(lf0, 6)
+    linalg_shims.xform_identity(lt + layout.PBRT_LIGHT_RENDER_FROM_LIGHT)
+    codec.write_vec3f(lt + layout.PBRT_LIGHT_RGB, one)
+    mem.store_f64(lt + layout.PBRT_LIGHT_SCALE, 1.0)
+    codec.write_vec3f(lt + layout.PBRT_LIGHT_POSITION_OR_DIRECTION, zero)
+    mem.store_f64(lt + layout.PBRT_LIGHT_P0, 1.0)
+    mem.store_f64(lt + layout.PBRT_LIGHT_P1, 1.0)
+    mem.store_usize(lf11, img)
+    light_setup.light_preprocess(lt, 0, wb)
+    let ref_in: rec.Vec3f = linalg_shims.vec3_make(0.25, 0.25, 2.0)
+    let sp_in: rec.LightLiSample = lights.light_sample_li(lt, 0, ref_in, n_z, ul, 0.5, lams, 0)
+    let avg_pin: f64 = spectrum.spec_avg(sp_in.radiance)
+    let kpr0: bool = sp_in.valid == 1
+    let kpr1: bool = avg_pin > 0.0
+    p6_check(kpr0)
+    p6_check(kpr1)
+    let ref_bk: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -2.0)
+    let sp_bk: rec.LightLiSample = lights.light_sample_li(lt, 0, ref_bk, fwd, ul, 0.5, lams, 0)
+    p6_check(sp_bk.valid == 0)
+    mem.store_i32(lf0, 7)
+    light_setup.light_preprocess(lt, 0, wb)
+    let ref_g: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 2.0)
+    let sg: rec.LightLiSample = lights.light_sample_li(lt, 0, ref_g, n_z, ul, 0.5, lams, 0)
+    let avg_gn: f64 = spectrum.spec_avg(sg.radiance)
+    mem.store_usize(lf11, 0)
+    let sg0: rec.LightLiSample = lights.light_sample_li(lt, 0, ref_g, n_z, ul, 0.5, lams, 0)
+    mem.store_usize(lf11, img)
+    let avg_gn0: f64 = spectrum.spec_avg(sg0.radiance)
+    let gn_rat: f64 = avg_gn / avg_gn0
+    let kgn0: bool = sg.valid == 1
+    let kgn1: bool = p6_near(gn_rat, 1.5, 0.0010000000474974513)
+    p6_check(kgn0)
+    p6_check(kgn1)
+    let ptl: usize = ffi.lml_alloc_zero(96 as i64)
+    let pq0: rec.Vec3f = linalg_shims.vec3_make(-1.0, -1.0, 4.0)
+    let pq1: rec.Vec3f = linalg_shims.vec3_make(-1.0, 1.0, 4.0)
+    let pq2: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 4.0)
+    let pq3: rec.Vec3f = linalg_shims.vec3_make(1.0, -1.0, 4.0)
+    codec.write_vec3f(ptl, pq0)
+    codec.write_vec3f(ptl + layout.VEC3F_SIZE, pq1)
+    codec.write_vec3f(ptl + 2 as usize * layout.VEC3F_SIZE, pq2)
+    codec.write_vec3f(ptl + 3 as usize * layout.VEC3F_SIZE, pq3)
+    mem.store_i32(lf0, 8)
+    mem.store_usize(lt + layout.PBRT_LIGHT_COMPENSATED_DISTRIBUTION, ptl)
+    light_setup.light_preprocess(lt, 0, wb)
+    let spt: rec.LightLiSample = lights.light_sample_li(lt, 0, zero, fwd, ul, 0.5, lams, 0)
+    let wi_pt: rec.Vec3f = spt.wi
+    let pdf_pt: f64 = spt.pdf
+    let pdf_chk: f64 = lights.light_pdf_li(lt, zero, zero, fwd, wi_pt, 0)
+    let le_pt: rec.F64x4 = lights.light_le_ray(lt, zero, wi_pt, lams)
+    let avg_le: f64 = spectrum.spec_avg(le_pt)
+    let miss_d: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.125)
+    let le_miss: rec.F64x4 = lights.light_le_ray(lt, zero, miss_d, lams)
+    let avg_lem: f64 = spectrum.spec_avg(le_miss)
+    let bk_o: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 8.0)
+    let bk_d: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    let le_bk: rec.F64x4 = lights.light_le_ray(lt, bk_o, bk_d, lams)
+    let avg_lebk: f64 = spectrum.spec_avg(le_bk)
+    let le_z: rec.F64x4 = lights.light_le(lt, zero, lams)
+    let avg_lez: f64 = spectrum.spec_avg(le_z)
+    let kpt0: bool = spt.valid == 1
+    let kpt1: bool = pdf_pt > 0.0
+    let kpt2: bool = p6_near(pdf_chk, pdf_pt, 0.0010000000474974513)
+    let kpt3: bool = avg_le > 0.0
+    let kpt4: bool = avg_lez == 0.0
+    let kpt5: bool = avg_lem == 0.0
+    let kpt6: bool = avg_lebk == 0.0
+    p6_check(kpt0)
+    p6_check(kpt1)
+    p6_check(kpt2)
+    p6_check(kpt3)
+    p6_check(kpt4)
+    p6_check(kpt5)
+    p6_check(kpt6)
+    check_grazing_portal()
+    check_clipped_portal()
+    let outpdf: f64 = lights.light_pdf_li(lt, zero, zero, fwd, miss_d, 0)
+    p6_check(outpdf == 0.0)
+    let origin_in: f64 = lights.light_infinite_origin_pdf(lt, zero, wi_pt)
+    let origin_out: f64 = lights.light_infinite_origin_pdf(lt, zero, miss_d)
+    let origin_back: f64 = lights.light_infinite_origin_pdf(lt, zero, n_z)
+    let full_in: f64 = lights.portal_emission_pdf(lt, wi_pt)
+    let full_out: f64 = lights.portal_emission_pdf(lt, miss_d)
+    let same_in: bool = origin_in == pdf_chk
+    let zero_back: bool = origin_back == 0.0
+    let nonzero: bool = full_out > 0.0
+    let larger: bool = origin_out > full_out
+    let in_ratio: f64 = full_in / origin_in
+    let same_mass: bool = p6_near(in_ratio, full_out / origin_out, 9.999999974752427e-7)
+    p6_check(same_in)
+    p6_check(zero_back)
+    p6_check(nonzero)
+    p6_check(larger)
+    p6_check(same_mass)
+    let backpdf: f64 = lights.light_pdf_li(lt, bk_o, zero, fwd, fwd, 0)
+    p6_check(backpdf == 0.0)
+    var pt_i: i32 = 0
+    loop {
+        let pt_x: i32 = pt_i & 7
+        let pt_y: i32 = (pt_i as u32 >> 3 as u32) as i32
+        let pt_f: f64 = pt_x as u32 as f64
+        let pt_g: f64 = pt_y as u32 as f64
+        let pt_u0: f64 = pt_f * 0.125
+        let pt_v0: f64 = pt_g * 0.125
+        let pt_u: f64 = pt_u0 + 0.0625
+        let pt_v: f64 = pt_v0 + 0.0625
+        let pt_uv0: rec.Vec2f = rec.Vec2f { x: pt_u, y: 0.0 }
+        let pt_uv: rec.Vec2f = vec.with_vec2f_1(pt_uv0, pt_v)
+        let pt_li: rec.LightLiSample = lights.light_sample_li(lt, 0, zero, fwd, pt_uv, 0.5, lams, 1)
+        let pt_sampled: f64 = pt_li.pdf
+        let pt_pdf: f64 = lights.light_pdf_li(lt, zero, zero, fwd, pt_li.wi, 1)
+        let pt_nonzero: bool = pt_sampled > 0.0
+        let pt_match: bool = p6_near(pt_pdf, pt_sampled, 6.103515625e-5)
+        p6_check(pt_nonzero && pt_match)
+        let pt_next: i32 = pt_i + 1
+        if !(pt_next as u32 < 64 as u32) {
+            break
+        }
+        pt_i = pt_next
+    }
+    lights.light_free(lt)
+    ffi.lml_img_free(img)
+    p6_end()
+}
+
+fn p6_write_test_nvdb(path_2: usize) {
+    let fbuf: usize = ffi.lml_alloc_zero(307496)
+    mem.store_i64(fbuf, 3477417000310825294)
+    mem.store_i32(fbuf + 8, 67111939)
+    mem.store_i16(fbuf + 12, 1)
+    mem.store_i16(fbuf + 14, 0)
+    let kh: i64 = nanovdb.nanovdb_string_hash(mem.literal("density"))
+    mem.store_i64(fbuf + 16, 307296)
+    mem.store_i64(fbuf + 24, 307296)
+    mem.store_i64(fbuf + 32, kh)
+    mem.store_i32(fbuf + 152, 8)
+    mem.copy(fbuf + 192, mem.literal("density"), 8 as usize)
+    let b: usize = fbuf + 200
+    mem.store_i64(b, 3477417000310825294)
+    mem.store_i32(b + 28, 1)
+    mem.store_i64(b + 32, 307296)
+    mem.store_f32(b + 332, 8.0 as f32)
+    mem.store_f32(b + 348, 8.0 as f32)
+    mem.store_f32(b + 364, 8.0 as f32)
+    mem.store_f64(b + 584, 1.0)
+    mem.store_f64(b + 592, 1.0)
+    mem.store_f64(b + 600, 1.0)
+    mem.store_i32(b + 632, 2)
+    mem.store_i32(b + 636, 1)
+    mem.store_i64(b + 696, 64)
+    mem.store_i64(b + 728, 512)
+    mem.store_i32(b + 748, 7)
+    mem.store_i32(b + 752, 7)
+    mem.store_i32(b + 756, 7)
+    mem.store_i32(b + 760, 1)
+    mem.store_f32(b + 772, 2.0 as f32)
+    mem.store_i64(b + 808, 160)
+    mem.store_i64(b + 5024, 1)
+    mem.store_i64(b + 9152, 270400)
+    mem.store_i64(b + 271840, 1)
+    mem.store_i64(b + 272384, 33856)
+    var vi: i64 = 0
+    loop {
+        mem.store_f32(b + (305248 + (vi << 2)) as usize, 2.0 as f32)
+        let vi1: i64 = vi + 1
+        if !(vi1 < 512) {
+            break
+        }
+        vi = vi1
+    }
+    image.write_entire_file(path_2, fbuf, 307496)
+    ffi.lml_free(fbuf)
+}
+
+fn t_p6_nvdb_med() {
+    let med: usize = mem.stack(layout.PBRT_MEDIUM_SIZE, 32)
+    let iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
+    p6_begin(mem.literal("phase6/nanovdb_medium_dda"))
+    p6_write_test_nvdb(mem.literal("build/test_p6.nvdb"))
+    let dg: usize = ffi.lml_alloc_zero(112)
+    let rok: i32 = nanovdb.nanovdb_read_file(mem.literal("build/test_p6.nvdb"), mem.literal("density"), dg)
+    p6_check(rok != 0)
+    mem.fill(med, 0, layout.PBRT_MEDIUM_SIZE as i64 as usize)
+    mem.store_i32(med + layout.PBRT_MEDIUM_KIND, 4)
+    linalg_shims.xform_identity(med + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM)
+    let wb: rec.Bounds3f = nanovdb.nanovdb_world_bounds_f32(dg)
+    codec.write_bounds3f(med + layout.PBRT_MEDIUM_BOUNDS, wb)
+    let sa: rec.Vec3f = linalg_shims.vec3_make(0.25, 0.25, 0.25)
+    let ss: rec.Vec3f = linalg_shims.vec3_make(0.75, 0.75, 0.75)
+    codec.write_vec3f(med + layout.PBRT_MEDIUM_SIGMA_A_RGB, sa)
+    codec.write_vec3f(med + layout.PBRT_MEDIUM_SIGMA_S_RGB, ss)
+    mem.store_f64(med + layout.PBRT_MEDIUM_SIGMA_SCALE, 1.0)
+    mem.store_usize(med + layout.PBRT_MEDIUM_DENSITY, dg)
+    media.medium_build_majorant(med)
+    let swl: rec.SampledWavelengths = spectrum.swl_sample_visible(0.5)
+    let lams: rec.F64x4 = swl.lambda
+    let p_in: rec.Vec3f = linalg_shims.vec3_make(0.5, 0.5, 0.5)
+    let mp_in: rec.MediumProps = media.medium_sample_point(med, p_in, lams)
+    let avg_in: f64 = spectrum.spec_avg(vec.fadd_f64x4(mp_in.sigma_a, mp_in.sigma_s))
+    p6_check(avg_in > 1.0)
+    let p_out: rec.Vec3f = linalg_shims.vec3_make(5.0, 5.0, 5.0)
+    let mp_out: rec.MediumProps = media.medium_sample_point(med, p_out, lams)
+    let avg_out: f64 = spectrum.spec_avg(mp_out.sigma_s)
+    p6_check(avg_out == 0.0)
+    let ro: rec.Vec3f = linalg_shims.vec3_make(-0.5, 0.5, 0.5)
+    let rd: rec.Vec3f = linalg_shims.vec3_make(1.0, 0.0, 0.0)
+    media.medium_iter_init(med, ro, rd, 5.0, lams, iter)
+    let seg: rec.MajorantSeg = media.medium_iter_next(iter)
+    let avg_m: f64 = spectrum.spec_avg(seg.sigma_maj)
+    let k3: bool = seg.valid == 1
+    let k4: bool = avg_m >= avg_in
+    p6_check(k3)
+    p6_check(k4)
+    media.medium_free(med)
+    p6_end()
+}
+
+fn t_p6_disp_fmt() {
+    let ip: usize = mem.stack(4, 4)
+    let port: usize = mem.stack(4, 4)
+    let buf: usize = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
+    let ply_m: usize = mem.stack(layout.PBRT_TRI_MESH_SIZE, 8)
+    p6_begin(mem.literal("phase6/display_and_format_upgrade"))
+    let ok1: i32 = display.display_parse_hostport(mem.literal("localhost:14158"), ip, port)
+    let ip1: i32 = mem.load_i32(ip)
+    let pt1: i32 = mem.load_i32(port)
+    let kd0: bool = ok1 == 1
+    let kd1: bool = ip1 == 16777343
+    let kd2: bool = pt1 == 14158
+    p6_check(kd0)
+    p6_check(kd1)
+    p6_check(kd2)
+    let ok2: i32 = display.display_parse_hostport(mem.literal("127.0.0.1:8080"), ip, port)
+    let pt2: i32 = mem.load_i32(port)
+    let kd3: bool = ok2 == 1
+    let kd4: bool = pt2 == 8080
+    p6_check(kd3)
+    p6_check(kd4)
+    let b0: i32 = display.display_parse_hostport(mem.literal("l23456789:80"), ip, port)
+    let b1: i32 = display.display_parse_hostport(mem.literal("999.0.0.1:80"), ip, port)
+    let b2: i32 = display.display_parse_hostport(mem.literal("127.0.0.1:70000"), ip, port)
+    let b3: i32 = display.display_parse_hostport(mem.literal("127.0.0.1:0"), ip, port)
+    let b4: i32 = display.display_parse_hostport(mem.literal("127.0.0.1"), ip, port)
+    let b5: i32 = display.display_parse_hostport(mem.literal("127.0.0.1:80x"), ip, port)
+    let kb0: bool = b0 == 0
+    let kb1: bool = b1 == 0
+    let kb2: bool = b2 == 0
+    let kb3: bool = b3 == 0
+    let kb4: bool = b4 == 0
+    let kb5: bool = b5 == 0
+    p6_check(kb0)
+    p6_check(kb1)
+    p6_check(kb2)
+    p6_check(kb3)
+    p6_check(kb4)
+    p6_check(kb5)
+    let wf: i32 = image.write_entire_file(mem.literal("build/test_p6_fmt.pbrt"), mem.literal("WorldBegin\nAttributeBegin\nMaterial \"matte\" \"rgb reflectance\" [ 0.5 0.5 0.5 ]\nMaterial \"glass\"\nShape \"trianglemesh\" \"point3 P\" [ 0 0 0 1 0 0 0 1 0 ] \"integer indices\" [ 0 1 2 ]\nAttributeEnd\nWorldEnd\n"), 198)
+    p6_check(wf != 0)
+    let r1: i32 = format_upgrade.scene_format_to_buf(mem.literal("build/test_p6_fmt.pbrt"), 1, buf)
+    p6_check(r1 != 0)
+    ffi.lml_buf_free(buf)
+    let r2: i32 = format_upgrade.scene_format_to_buf(mem.literal("build/test_p6_fmt.pbrt"), 2, buf)
+    p6_check(r2 != 0)
+    let b2_d: usize = mem.load_usize(buf)
+    let b2_l: i32 = mem.load_i32(buf + layout.LML_BYTE_BUF_LENGTH)
+    let has_dif: bool = p6_buf_contains(b2_d, b2_l, mem.literal("diffuse"))
+    let has_die: bool = p6_buf_contains(b2_d, b2_l, mem.literal("dielectric"))
+    let has_we: bool = p6_buf_contains(b2_d, b2_l, mem.literal("WorldEnd"))
+    let no_we: bool = !has_we
+    p6_check(has_dif)
+    p6_check(has_die)
+    p6_check(no_we)
+    ffi.lml_buf_free(buf)
+    let r3: i32 = format_upgrade.scene_format_to_buf(mem.literal("build/test_p6_fmt.pbrt"), 3, buf)
+    p6_check(r3 != 0)
+    let b3_d: usize = mem.load_usize(buf)
+    let b3_l: i32 = mem.load_i32(buf + layout.LML_BYTE_BUF_LENGTH)
+    let has_ply: bool = p6_buf_contains(b3_d, b3_l, mem.literal("plymesh"))
+    p6_check(has_ply)
+    ffi.lml_buf_free(buf)
+    mem.fill(ply_m, 0, layout.PBRT_TRI_MESH_SIZE as i64 as usize)
+    let pr: i32 = image.ply_read(mem.literal("build/mesh_1.ply"), ply_m)
+    p6_check(pr != 0)
+    let nt: i32 = mem.load_i32(ply_m + layout.PBRT_TRI_MESH_N_TRIS)
+    p6_check(nt == 1)
+    let fP: usize = mem.load_usize(ply_m + layout.PBRT_TRI_MESH_POSITIONS)
+    let fN: usize = mem.load_usize(ply_m + layout.PBRT_TRI_MESH_NORMALS)
+    let fUV: usize = mem.load_usize(ply_m + layout.PBRT_TRI_MESH_UV)
+    let fI: usize = mem.load_usize(ply_m + layout.PBRT_TRI_MESH_INDICES)
+    ffi.lml_free(fP)
+    ffi.lml_free(fN)
+    ffi.lml_free(fUV)
+    ffi.lml_free(fI)
+    p6_end()
+}
+
+// Check mixed RGB/named, default Cu and a coating with explicit Ag eta.
+fn p6_check_conductor(mats: usize, index: i32, eta_name: usize, interface: f64) {
+    let prep: usize = mem.stack(layout.PBRT_PREPARED_BSDF_SIZE, 32)
+    bxdf.material_bake(mats + index as usize * layout.PBRT_MATERIAL_SIZE, 0, 0)
+    let z: rec.Vec3f = rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 }
+    let x: rec.Vec3f = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+    let status: i32 = bxdf.bsdf_prepare(mats, index, 0, rec.zero_vec3f(), 0, z, x, rec.zero_vec2f(), rec.zero_texture_diffs(), z, rec.F64x4 { x: 410.25, y: 480.0, z: 550.5, w: 700.0 }, 0, prep)
+    let ok_value: bool = status != 0
+    p6_check(ok_value)
+    if !ok_value {
+        return
+    }
+    let k: rec.F64x4 = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
+    let kid: i32 = spectrum_data.find_named_spectrum_id(mem.literal("metal-Cu-k"))
+    let raw: f64 = spectrum_data.named_spectrum_eval(kid, 550.5)
+    p6_check(k.z == (raw / interface))
+    if eta_name == 0 {
+        return
+    }
+    let e: rec.F64x4 = codec.read_f64x4(prep + layout.PBRT_PREPARED_BSDF_SPEC0)
+    let eid: i32 = spectrum_data.find_named_spectrum_id(eta_name)
+    let base: f64 = spectrum_data.named_spectrum_eval(eid, 410.25)
+    p6_check(e.x == (base / interface))
+}
+
+// Integer-nm BlackbodySpectrum and SpectrumToPhotometric from the reference.
+fn t_p6_blackbody_emission() {
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    p6_begin(mem.literal("phase6/blackbody_light_spectra"))
+    scene.scene_init(sc)
+    let status: i32 = parser.parse_scene_file(mem.literal("tests/data/blackbody-lights.pbrt"), sc)
+    let ok_value: bool = status != 0
+    let n: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    let parsed: bool = ok_value && (n == 5)
+    p6_check(parsed)
+    if parsed {
+        let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+        let mode: i32 = mem.load_i32(lights_2 + layout.PBRT_LIGHT_SPECTRUM_KIND)
+        p6_check(mode != 2)
+        let bp: usize = lights_2 + 2 as usize * layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SPECTRUM_TABLE
+        let pp: usize = lights_2 + 3 as usize * layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SPECTRUM_TABLE
+        let a: usize = mem.load_usize(lights_2 + layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SPECTRUM_TABLE)
+        let b: usize = mem.load_usize(bp)
+        let p: usize = mem.load_usize(pp)
+        let shared: bool = a == b
+        let point_shared: bool = a == p
+        p6_check(shared)
+        p6_check(point_shared)
+        let scale: f64 = mem.load_f64(lights_2 + layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SCALE)
+        let scaled: bool = p6_near(scale, 100.0 / 20.588289260864258, 0.001)
+        p6_check(scaled)
+        let point_sp: usize = lights_2 + 3 as usize * layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SCALE
+        let point_s: f64 = mem.load_f64(point_sp)
+        let half_ok: bool = p6_near(point_s, scale * 0.5, 0.001)
+        p6_check(half_ok)
+        let v2500: rec.F64x4 = lights.light_eval_illum4(lights_2 + layout.PBRT_LIGHT_SIZE, rec.zero_vec3f(), rec.F64x4 { x: 359.5, y: 449.25, z: 600.5, w: 830.0 })
+        let d2500_: rec.F64x4 = vec.fsub_f64x4(v2500, rec.F64x4 { x: 0.005617980379611254, y: 0.04427259787917137, z: 0.2635239064693451, w: 0.7372847199440002 })
+        let a2500_: rec.F64x4 = ffi.fabs_v4f64(d2500_)
+        let cmp2500: rec.Flagx4 = vec.ole_f64x4_to_flagx4(a2500_, rec.F64x4 { x: 0.0001, y: 0.0001, z: 0.0001, w: 0.0001 })
+        let ok2500: bool = vec.and_all(cmp2500)
+        p6_check(ok2500)
+        let v6500: rec.F64x4 = lights.light_eval_illum4(lights_2 + 4 as usize * layout.PBRT_LIGHT_SIZE, rec.zero_vec3f(), rec.F64x4 { x: 359.5, y: 449.25, z: 600.5, w: 830.0 })
+        let d6500_: rec.F64x4 = vec.fsub_f64x4(v6500, rec.F64x4 { x: 0.887471079826355, y: 0.9998621940612793, z: 0.8246215581893921, w: 0.475026398897171 })
+        let a6500_: rec.F64x4 = ffi.fabs_v4f64(d6500_)
+        let cmp6500: rec.Flagx4 = vec.ole_f64x4_to_flagx4(a6500_, rec.F64x4 { x: 0.0001, y: 0.0001, z: 0.0001, w: 0.0001 })
+        let ok6500: bool = vec.and_all(cmp6500)
+        p6_check(ok6500)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
+fn t_p6_rgb_spaces() {
+    var visit_fail: bool = false
+    let maj_iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    p6_begin(mem.literal("phase6/rgb_source_spaces"))
+    scene.scene_init(sc)
+    let status: i32 = parser.parse_scene_file(mem.literal("tests/data/rgb-spaces.pbrt"), sc)
+    let ok_value: bool = status != 0
+    if ok_value {
+        let texn: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+        let texok: bool = ok_value && (texn == 1)
+        let matn: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+        let matok: bool = texok && (matn == 5)
+        let ltn: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+        let ltok: bool = matok && (ltn == 3)
+        let medn: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
+        if ltok && (medn == 1) {
+            let srgb: usize = spectrum.colorspace_for_image(1)
+            let rec_value: usize = spectrum.colorspace_for_image(3)
+            let tex: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
+            let mat: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
+            let lt: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
+            let med: usize = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA)
+            let film_slot: usize = sc + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_OPTIONS + layout.FILM_OPTIONS_COLOR_SPACE
+            let film_cs: usize = spectrum.rgb_source_space(film_slot)
+            p6_check(film_cs == rec_value)
+            let constant_cs: usize = spectrum.rgb_source_space(tex + layout.PBRT_TEXTURE_RGB_SPACE)
+            p6_check(constant_cs == rec_value)
+            let area_cs: usize = spectrum.rgb_source_space(lt + layout.PBRT_LIGHT_SPECTRUM_TABLE)
+            p6_check(area_cs == rec_value)
+            let point_cs: usize = spectrum.rgb_source_space(lt + layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SPECTRUM_TABLE)
+            p6_check(point_cs == srgb)
+            let point: usize = lt + layout.PBRT_LIGHT_SIZE
+            let red: rec.Vec3f = rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }
+            let fractional: rec.F64x4 = lights.light_eval_illum4(point, red, rec.F64x4 { x: 449.25, y: 600.5, z: 359.5, w: 830.5 })
+            let knots: rec.F64x4 = lights.light_eval_illum4(point, red, rec.F64x4 { x: 449.0, y: 601.0, z: 360.0, w: 831.0 })
+            let same_all: bool = vec.and_all(vec.oeq_f64x4_to_flagx4(fractional, knots))
+            p6_check(same_all)
+            p6_check(fractional.w == 0.0)
+            let texel: rec.F64x4 = materials.illuminant_in_space(point_cs, red, rec.F64x4 { x: 449.25, y: 600.5, z: 359.5, w: 830.5 })
+            p6_check(texel.y < fractional.y || texel.y > fractional.y)
+            let sky_slot: usize = lt + 2 as usize * layout.PBRT_LIGHT_SIZE + layout.PBRT_LIGHT_SPECTRUM_TABLE
+            let sky_cs: usize = spectrum.rgb_source_space(sky_slot)
+            p6_check(sky_cs == rec_value)
+            p6_check_conductor(mat, 1, 0, 1.0)
+            p6_check_conductor(mat, 3, mem.literal("metal-Cu-eta"), 1.0)
+            p6_check_conductor(mat, 4, mem.literal("metal-Ag-eta"), 2.0)
+            let eta_cs: usize = spectrum.rgb_source_space(mat + layout.PBRT_MATERIAL_SIZE + layout.PBRT_MATERIAL_RGB_SPACES)
+            p6_check(eta_cs == rec_value)
+            let copper_cs: usize = spectrum.rgb_source_space(mat + layout.PBRT_MATERIAL_SIZE + layout.PBRT_MATERIAL_RGB_SPACES + 8)
+            p6_check(copper_cs == srgb)
+            let absorption_cs: usize = spectrum.rgb_source_space(med + layout.PBRT_MEDIUM_RGB_SPACES)
+            p6_check(absorption_cs == rec_value)
+            let scatter_cs: usize = spectrum.rgb_source_space(med + layout.PBRT_MEDIUM_RGB_SPACES + 8)
+            p6_check(scatter_cs == srgb)
+            let emission_cs: usize = spectrum.rgb_source_space(med + layout.PBRT_MEDIUM_RGB_SPACES + 16)
+            p6_check(emission_cs == rec_value)
+            let wl: rec.F64x4 = vec.fadd_f64x4(rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, rec.F64x4 { x: 600.25, y: 600.5, z: 600.0, w: 601.0 })
+            let props: rec.MediumProps = media.medium_sample_point(med, rec.zero_vec3f(), wl)
+            let a: rec.F64x4 = props.sigma_a
+            let refpair: rec.F64x4 = vec.swizzle_f64x4_2_3_2_3(a, rec.zero_f64x4())
+            let bins_ok: bool = vec.and_all(vec.oeq_f64x4_to_flagx4(a, refpair))
+            p6_check(bins_ok)
+            p6_check(a.x < a.y || a.x > a.y)
+            media.medium_iter_init(med, rec.zero_vec3f(), rec.Vec3f { x: 1.0, y: 0.0, z: 0.0 }, 1.0, wl, maj_iter)
+            let seg: rec.MajorantSeg = media.medium_iter_next(maj_iter)
+            let consistent: rec.Flagx4 = vec.oeq_f64x4_to_flagx4(seg.sigma_maj, vec.fadd_f64x4(a, props.sigma_s))
+            let maj_ok: bool = vec.and_all(consistent)
+            p6_check(maj_ok)
+        } else {
+            visit_fail = true
+        }
+    } else {
+        visit_fail = true
+    }
+    if visit_fail {
+        p6_check(false)
+    }
+    scene.scene_free(sc)
+    p6_end()
+}
+
+fn t_p6_e2e() {
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    p6_begin(mem.literal("phase6/e2e_scene_parse_and_render"))
+    rgb2spec_init.colorspace_init_builtins()
+    let wok: i32 = image.write_entire_file(mem.literal("build/test_p6_scene.pbrt"), fixtures.s_e2e_src(), 2007)
+    p6_check(wok != 0)
+    scene.scene_init(sc)
+    let pok: i32 = parser.parse_scene_file(mem.literal("build/test_p6_scene.pbrt"), sc)
+    p6_check(pok != 0)
+    let rayBase: rec.Vec3f = linalg_shims.mat4_apply_point(sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_RENDER_FROM_CAMERA, rec.zero_vec3f())
+    p6_check(rayBase.z == 0.0)
+    let originZ: usize = sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_RENDER_ORIGIN + layout.VEC3F_Z
+    let worldZ: f64 = mem.load_f64(originZ)
+    p6_check(worldZ == 5.0)
+    let fk: i32 = mem.load_i32(sc + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_FLAGS)
+    let nm: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MESHES)
+    let nt: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_TEXTURES)
+    let nmt: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
+    let nl: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
+    let nmd: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
+    let nsh: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES)
+    let ak: i32 = mem.load_i32(sc + layout.PBRT_SCENE_ACCEL_KIND)
+    let c0: bool = fk == 1
+    let c1: bool = ak == 1
+    let c2: bool = nm >= 1
+    let c3: bool = nsh >= 1
+    let c4: bool = nt >= 11
+    let c5: bool = nmt >= 5
+    let c6: bool = nmd >= 1
+    let c7: bool = nl >= 2
+    p6_check(c0)
+    p6_check(c1)
+    p6_check(c2)
+    p6_check(c3)
+    p6_check(c4)
+    p6_check(c5)
+    p6_check(c6)
+    p6_check(c7)
+    let fok: i32 = scene.scene_finalize(sc)
+    p6_check(fok != 0)
+    path.render_path_film(sc)
+    let pix: usize = mem.load_usize(sc + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_PIXELS)
+    let rgbw: rec.F64x4 = codec.read_f64x4(pix + 1152)
+    let values: rec.F64x4 = rgbw
+    let sum: f64 = (values.x + values.y) + values.z
+    let kr0: bool = values.w > 0.0
+    let kr1: bool = sum > 0.0
+    let kr2: bool = p6_is_finite(sum)
+    p6_check(kr0)
+    p6_check(kr1)
+    p6_check(kr2)
+    scene.scene_free(sc)
+    p6_end()
+}
+
+// Use the warped patch and saddle from the hot-leaf fixture below.
+fn check_blp_error_bounds(bvh_2: usize, warped: usize, saddle: usize) {
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+    let rd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -2.0)
+    let near: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.12500000000003)
+    let far: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.12500000000006)
+    let self_value: i32 = shapes.shape_intersect_p(warped, near, rd, 1.0)
+    let shadow: i32 = bvh.bvh_intersect_p(bvh_2, near, rd, 1.0)
+    let closest: i32 = bvh.bvh_intersect(bvh_2, near, rd, 1.0, si)
+    let miss: bool = ((shadow | closest) | self_value) == 0
+    let blocker: i32 = bvh.bvh_intersect_p(bvh_2, far, rd, 1.0)
+    let bounds: bool = miss && (blocker == 1)
+    codec.write_surface_interaction(si, rec.zero_surface_interaction())
+    let hit: i32 = shapes.shape_intersect(warped, 0, far, rd, 1.0, si)
+    let found: bool = hit == 1
+    let pe: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_ERROR)
+    let g6: f64 = float_bits.gamma(6)
+    let ex: f64 = g6 * 4.0
+    let ez: f64 = g6 * 0.5
+    let xok: bool = pe.x == ex
+    let offset: bool = found && (xok && (pe.z == ez))
+    let ro: rec.Vec3f = linalg_shims.vec3_make(10.24993896484375, 0.24993896484375, 0.375)
+    let diag: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 0.0)
+    let root: i32 = shapes.shape_intersect(saddle, 4, ro, diag, 1.0, si)
+    let kept: bool = root == 1
+    let t: f64 = mem.load_f64(si + layout.SURFACE_INTERACTION_T)
+    let second: bool = p6_near(t, 6.103515625e-5, 1e-9)
+    let roots: bool = kept && second
+    ffi.lml_test_record(mem.literal("phase6/blp_error_bounds"), ((bounds && offset) && roots) as i32)
+}
+
+fn t_p6_hot_blp() {
+    let bvh1: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let bvh2: usize = mem.stack(layout.PBRT_BVH_SIZE, 8)
+    let sh1: usize = mem.stack(1920, 32)
+    let bp1: usize = mem.stack(1320, 8)
+    let sh2: usize = mem.stack(1152, 32)
+    let bp2: usize = mem.stack(528, 8)
+    let texs: usize = mem.stack(264, 8)
+    let pd1: usize = mem.stack(layout.PBRT_PROC_TEX_DATA_SIZE, 32)
+    let pd2: usize = mem.stack(layout.PBRT_PROC_TEX_DATA_SIZE, 32)
+    let si: usize = mem.stack(layout.SURFACE_INTERACTION_SIZE, 8)
+    p6_begin(mem.literal("phase6/hot_blp_cwbvh8_alpha_mix"))
+    p6_check(layout.HOT_BLP_SIZE as i64 as u64 >= 64 as u64)
+    mem.fill(sh1, 0, 1920 as i64 as usize)
+    mem.fill(bp1, 0, 1320 as i64 as usize)
+    mem.fill(sh2, 0, 1152 as i64 as usize)
+    mem.fill(bp2, 0, 528 as i64 as usize)
+    mem.fill(texs, 0, 264 as i64 as usize)
+    let pd_sz: i64 = layout.PBRT_PROC_TEX_DATA_SIZE as i64
+    mem.fill(pd1, 0, pd_sz as usize)
+    mem.fill(pd2, 0, pd_sz as usize)
+    let v000: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let v111: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 1.0)
+    mem.store_f64(texs + layout.PBRT_TEXTURE_U_SCALE, 1.0)
+    mem.store_f64(texs + layout.PBRT_TEXTURE_V_SCALE, 1.0)
+    mem.store_i32(texs + layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_KIND, 3)
+    mem.store_f64(texs + layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_U_SCALE, 2.0)
+    mem.store_f64(texs + layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_V_SCALE, 2.0)
+    mem.store_usize(texs + layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_EXTRA, pd1)
+    mem.store_i32(pd1 + layout.PBRT_PROC_TEX_DATA_TEX_A, -1)
+    mem.store_i32(pd1 + layout.PBRT_PROC_TEX_DATA_TEX_B, -1)
+    mem.store_i32(pd1 + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM, 2)
+    codec.write_vec3f(pd1 + layout.PBRT_PROC_TEX_DATA_C0, v000)
+    codec.write_vec3f(pd1 + layout.PBRT_PROC_TEX_DATA_C1, v111)
+    let t2_us: usize = texs + 2 as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_U_SCALE
+    let t2_vs: usize = texs + 2 as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_V_SCALE
+    let t2_ex: usize = texs + 2 as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_EXTRA
+    mem.store_i32(texs + 2 as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_KIND, 3)
+    mem.store_f64(t2_us, 2.0)
+    mem.store_f64(t2_vs, 1.0)
+    mem.store_usize(t2_ex, pd2)
+    mem.store_i32(pd2 + layout.PBRT_PROC_TEX_DATA_TEX_A, -1)
+    mem.store_i32(pd2 + layout.PBRT_PROC_TEX_DATA_TEX_B, -1)
+    mem.store_i32(pd2 + layout.PBRT_PROC_TEX_DATA_OCTAVES_OR_DIM, 2)
+    codec.write_vec3f(pd2 + layout.PBRT_PROC_TEX_DATA_C0, v000)
+    codec.write_vec3f(pd2 + layout.PBRT_PROC_TEX_DATA_C1, v111)
+    let q0_00: rec.Vec3f = linalg_shims.vec3_make(-1.0, -1.0, 0.0)
+    let q0_01: rec.Vec3f = linalg_shims.vec3_make(-1.0, 1.0, 0.0)
+    let q0_10: rec.Vec3f = linalg_shims.vec3_make(1.0, -1.0, 0.0)
+    let q0_11: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 0.5)
+    codec.write_vec3f(bp1, q0_00)
+    codec.write_vec3f(bp1 + layout.BILINEAR_PATCH_DATA_P01, q0_01)
+    codec.write_vec3f(bp1 + layout.BILINEAR_PATCH_DATA_P10, q0_10)
+    codec.write_vec3f(bp1 + layout.BILINEAR_PATCH_DATA_P11, q0_11)
+    codec.write_vec2f(bp1 + layout.BILINEAR_PATCH_DATA_UV00, rec.zero_vec2f())
+    codec.write_vec2f(bp1 + layout.BILINEAR_PATCH_DATA_UV01, rec.Vec2f { x: 0.0, y: 2.0 })
+    codec.write_vec2f(bp1 + layout.BILINEAR_PATCH_DATA_UV10, rec.Vec2f { x: 2.0, y: 0.0 })
+    codec.write_vec2f(bp1 + layout.BILINEAR_PATCH_DATA_UV11, rec.Vec2f { x: 2.0, y: 2.0 })
+    mem.store_i32(bp1 + layout.BILINEAR_PATCH_DATA_HAS_UV, 1)
+    mem.store_i32(sh1 + layout.PBRT_SHAPE_KIND, 3)
+    mem.store_usize(sh1 + layout.PBRT_SHAPE_EXTRA, bp1)
+    mem.store_i32(sh1 + layout.PBRT_SHAPE_MAT_ID, 11)
+    mem.store_i32(sh1 + layout.PBRT_SHAPE_AREA_LIGHT_ID, -1)
+    let b1: usize = bp1 + layout.BILINEAR_PATCH_DATA_SIZE
+    let q1_00: rec.Vec3f = linalg_shims.vec3_make(-1.0, -1.0, 2.0)
+    let q1_01: rec.Vec3f = linalg_shims.vec3_make(-1.0, 1.0, 2.0)
+    let q1_10: rec.Vec3f = linalg_shims.vec3_make(1.0, -1.0, 2.0)
+    let q1_11: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 2.0)
+    codec.write_vec3f(b1, q1_00)
+    codec.write_vec3f(b1 + layout.BILINEAR_PATCH_DATA_P01, q1_01)
+    codec.write_vec3f(b1 + layout.BILINEAR_PATCH_DATA_P10, q1_10)
+    codec.write_vec3f(b1 + layout.BILINEAR_PATCH_DATA_P11, q1_11)
+    mem.store_i32(sh1 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_KIND, 3)
+    mem.store_usize(sh1 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA, b1)
+    mem.store_i32(sh1 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_MAT_ID, 22)
+    mem.store_i32(sh1 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_AREA_LIGHT_ID, -1)
+    mem.store_i32(sh1 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_REVERSE_ORIENT, 2)
+    let b2: usize = bp1 + 2 as usize * layout.BILINEAR_PATCH_DATA_SIZE
+    let q2_00: rec.Vec3f = linalg_shims.vec3_make(3.0, -1.0, 1.0)
+    let q2_01: rec.Vec3f = linalg_shims.vec3_make(3.0, 1.0, 1.0)
+    let q2_10: rec.Vec3f = linalg_shims.vec3_make(5.0, -1.0, 1.0)
+    let q2_11: rec.Vec3f = linalg_shims.vec3_make(5.0, 1.0, 1.0)
+    codec.write_vec3f(b2, q2_00)
+    codec.write_vec3f(b2 + layout.BILINEAR_PATCH_DATA_P01, q2_01)
+    codec.write_vec3f(b2 + layout.BILINEAR_PATCH_DATA_P10, q2_10)
+    codec.write_vec3f(b2 + layout.BILINEAR_PATCH_DATA_P11, q2_11)
+    let s2_al: usize = sh1 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_AREA_LIGHT_ID
+    let s2_rv: usize = sh1 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_REVERSE_ORIENT
+    mem.store_i32(sh1 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_KIND, 3)
+    mem.store_usize(sh1 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA, b2)
+    mem.store_i32(sh1 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_MAT_ID, 33)
+    mem.store_i32(s2_al, -1)
+    mem.store_i32(s2_rv, 4)
+    let b3: usize = bp1 + 3 as usize * layout.BILINEAR_PATCH_DATA_SIZE
+    let q3_00: rec.Vec3f = linalg_shims.vec3_make(3.0, -1.0, -1.0)
+    let q3_01: rec.Vec3f = linalg_shims.vec3_make(3.0, 1.0, -1.0)
+    let q3_10: rec.Vec3f = linalg_shims.vec3_make(5.0, -1.0, -1.0)
+    let q3_11: rec.Vec3f = linalg_shims.vec3_make(5.0, 1.0, -1.0)
+    codec.write_vec3f(b3, q3_00)
+    codec.write_vec3f(b3 + layout.BILINEAR_PATCH_DATA_P01, q3_01)
+    codec.write_vec3f(b3 + layout.BILINEAR_PATCH_DATA_P10, q3_10)
+    codec.write_vec3f(b3 + layout.BILINEAR_PATCH_DATA_P11, q3_11)
+    let s3_al: usize = sh1 + 3 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_AREA_LIGHT_ID
+    mem.store_i32(sh1 + 3 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_KIND, 3)
+    mem.store_usize(sh1 + 3 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA, b3)
+    mem.store_i32(sh1 + 3 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_MAT_ID, 44)
+    mem.store_i32(s3_al, -1)
+    let b4: usize = bp1 + 4 as usize * layout.BILINEAR_PATCH_DATA_SIZE
+    let q4_00: rec.Vec3f = linalg_shims.vec3_make(10.0, 0.0, 0.0)
+    let q4_01: rec.Vec3f = linalg_shims.vec3_make(10.0, 1.0, 1.0)
+    let q4_10: rec.Vec3f = linalg_shims.vec3_make(11.0, 0.0, 1.0)
+    let q4_11: rec.Vec3f = linalg_shims.vec3_make(11.0, 1.0, 0.0)
+    codec.write_vec3f(b4, q4_00)
+    codec.write_vec3f(b4 + layout.BILINEAR_PATCH_DATA_P01, q4_01)
+    codec.write_vec3f(b4 + layout.BILINEAR_PATCH_DATA_P10, q4_10)
+    codec.write_vec3f(b4 + layout.BILINEAR_PATCH_DATA_P11, q4_11)
+    let s4_k: usize = sh1 + 4 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_KIND
+    let s4_al: usize = sh1 + 4 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_AREA_LIGHT_ID
+    let s4_rv: usize = sh1 + 4 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_REVERSE_ORIENT
+    mem.store_i32(s4_k, 3)
+    mem.store_usize(sh1 + 4 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA, b4)
+    mem.store_i32(sh1 + 4 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_MAT_ID, 55)
+    mem.store_i32(s4_al, -1)
+    mem.store_i32(s4_rv, 6)
+    let ok1: i32 = bvh.bvh_build_ex(bvh1, 0, 0, sh1, 5, 0, 0, 0, 0, texs)
+    p6_check(ok1 == 1)
+    let pack1: usize = mem.load_usize(bvh1 + layout.PBRT_BVH_NODES)
+    let nn1: i32 = mem.load_i32(bvh1 + layout.PBRT_BVH_N_NODES)
+    let pr1: usize = mem.load_usize(bvh1 + layout.PBRT_BVH_PRIMS)
+    let k_m8: bool = nn1 < 0
+    let k_pr0: bool = pr1 == 0
+    p6_check(k_m8)
+    p6_check(k_pr0)
+    let hblp_ptr: usize = mem.load_usize(pack1 + layout.MBVH8_PACK_HOT_BLPS)
+    let n_hblp: i32 = mem.load_i32(pack1 + layout.MBVH8_PACK_N_HOT_BLPS)
+    let hblp_a64: i64 = hblp_ptr as i64 & 63
+    let k_hb0: bool = hblp_ptr != 0
+    let k_hb1: bool = n_hblp == 5
+    let k_hb2: bool = hblp_a64 == 0
+    p6_check(k_hb0)
+    p6_check(k_hb1)
+    p6_check(k_hb2)
+    let rd_z: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, -1.0)
+    let ro1: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 5.0)
+    let h1: i32 = bvh.bvh_intersect(bvh1, ro1, rd_z, 100.0, si)
+    let k_r1_h: bool = h1 == 1
+    let si_tp: usize = si + layout.SURFACE_INTERACTION_T
+    let si_mp: usize = si + layout.SURFACE_INTERACTION_MATERIAL
+    let si_uvp: usize = si + layout.SURFACE_INTERACTION_UV
+    let r1_t: f64 = mem.load_f64(si_tp)
+    let r1_m: i32 = mem.load_i32(si_mp)
+    let r1_uv: rec.Vec2f = codec.read_vec2f(si_uvp)
+    let k_r1_t: bool = p6_near(r1_t, 4.875, 0.0010000000474974513)
+    let k_r1_m: bool = r1_m == 11
+    let k_r1_u: bool = p6_near(r1_uv.x, 1.0, 0.0010000000474974513)
+    let k_r1_v: bool = p6_near(r1_uv.y, 1.0, 0.0010000000474974513)
+    p6_check(k_r1_h)
+    p6_check(k_r1_t)
+    p6_check(k_r1_m)
+    p6_check(k_r1_u)
+    p6_check(k_r1_v)
+    let sp1a: i32 = bvh.bvh_intersect_p(bvh1, ro1, rd_z, 4.0)
+    let sp1b: i32 = bvh.bvh_intersect_p(bvh1, ro1, rd_z, 10.0)
+    let k_sp1a: bool = sp1a == 0
+    let k_sp1b: bool = sp1b == 1
+    p6_check(k_sp1a)
+    p6_check(k_sp1b)
+    let ro2a: rec.Vec3f = linalg_shims.vec3_make(4.5, -0.5, 5.0)
+    let h2a: i32 = bvh.bvh_intersect(bvh1, ro2a, rd_z, 100.0, si)
+    let r2a_t: f64 = mem.load_f64(si_tp)
+    let r2a_m: i32 = mem.load_i32(si_mp)
+    let k_2ah: bool = h2a == 1
+    let k_2at: bool = p6_near(r2a_t, 4.0, 0.0010000000474974513)
+    let k_2am: bool = r2a_m == 33
+    let sp2a: i32 = bvh.bvh_intersect_p(bvh1, ro2a, rd_z, 5.0)
+    let k_sp2a: bool = sp2a == 1
+    p6_check(k_2ah)
+    p6_check(k_2at)
+    p6_check(k_2am)
+    p6_check(k_sp2a)
+    let ro2b: rec.Vec3f = linalg_shims.vec3_make(3.5, -0.5, 5.0)
+    let h2b: i32 = bvh.bvh_intersect(bvh1, ro2b, rd_z, 100.0, si)
+    let r2b_t: f64 = mem.load_f64(si_tp)
+    let r2b_m: i32 = mem.load_i32(si_mp)
+    let k_2bh: bool = h2b == 1
+    let k_2bt: bool = p6_near(r2b_t, 6.0, 0.0010000000474974513)
+    let k_2bm: bool = r2b_m == 44
+    let sp2b: i32 = bvh.bvh_intersect_p(bvh1, ro2b, rd_z, 5.0)
+    let k_sp2b: bool = sp2b == 0
+    p6_check(k_2bh)
+    p6_check(k_2bt)
+    p6_check(k_2bm)
+    p6_check(k_sp2b)
+    let ro3: rec.Vec3f = linalg_shims.vec3_make(10.0, 0.0, 0.375)
+    let rd3: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 0.0)
+    let h3: i32 = bvh.bvh_intersect(bvh1, ro3, rd3, 10.0, si)
+    let r3_t: f64 = mem.load_f64(si_tp)
+    let r3_m: i32 = mem.load_i32(si_mp)
+    let r3_uv: rec.Vec2f = codec.read_vec2f(si_uvp)
+    let k_3h: bool = h3 == 1
+    let k_3t: bool = p6_near(r3_t, 0.75, 0.0010000000474974513)
+    let k_3m: bool = r3_m == 55
+    let k_3u: bool = p6_near(r3_uv.x, 0.75, 0.0010000000474974513)
+    let sp3a: i32 = bvh.bvh_intersect_p(bvh1, ro3, rd3, 0.5)
+    let sp3b: i32 = bvh.bvh_intersect_p(bvh1, ro3, rd3, 1.0)
+    let k_sp3a: bool = sp3a == 0
+    let k_sp3b: bool = sp3b == 1
+    p6_check(k_3h)
+    p6_check(k_3t)
+    p6_check(k_3m)
+    p6_check(k_3u)
+    p6_check(k_sp3a)
+    p6_check(k_sp3b)
+    let ro_miss: rec.Vec3f = linalg_shims.vec3_make(-10.0, 0.0, 5.0)
+    let hm1: i32 = bvh.bvh_intersect(bvh1, ro_miss, rd_z, 100.0, si)
+    let hm2: i32 = bvh.bvh_intersect_p(bvh1, ro_miss, rd_z, 100.0)
+    let k_m1: bool = hm1 == 0
+    let k_m2: bool = hm2 == 0
+    p6_check(k_m1)
+    p6_check(k_m2)
+    check_blp_error_bounds(bvh1, sh1, s4_k)
+    bvh.bvh_free(bvh1)
+    mem.store_i32(sh2 + layout.PBRT_SHAPE_KIND, 0)
+    linalg_shims.xform_identity(sh2 + layout.PBRT_SHAPE_RENDER_FROM_OBJECT)
+    mem.store_f64(sh2 + layout.PBRT_SHAPE_P0, 0.25)
+    mem.store_f64(sh2 + layout.PBRT_SHAPE_P1, -0.25)
+    mem.store_f64(sh2 + layout.PBRT_SHAPE_P2, 0.25)
+    mem.store_f64(sh2 + layout.PBRT_SHAPE_P3, 6.283185307179586)
+    mem.store_i32(sh2 + layout.PBRT_SHAPE_MAT_ID, 77)
+    mem.store_i32(sh2 + layout.PBRT_SHAPE_AREA_LIGHT_ID, -1)
+    let mq0_11: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 0.0)
+    codec.write_vec3f(bp2, q0_00)
+    codec.write_vec3f(bp2 + layout.BILINEAR_PATCH_DATA_P01, q0_01)
+    codec.write_vec3f(bp2 + layout.BILINEAR_PATCH_DATA_P10, q0_10)
+    codec.write_vec3f(bp2 + layout.BILINEAR_PATCH_DATA_P11, mq0_11)
+    mem.store_i32(sh2 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_KIND, 3)
+    mem.store_usize(sh2 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA, bp2)
+    mem.store_i32(sh2 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_MAT_ID, 88)
+    mem.store_i32(sh2 + layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_AREA_LIGHT_ID, -1)
+    let mb1: usize = bp2 + layout.BILINEAR_PATCH_DATA_SIZE
+    let mq1_00: rec.Vec3f = linalg_shims.vec3_make(-1.0, -1.0, -0.5)
+    let mq1_01: rec.Vec3f = linalg_shims.vec3_make(-1.0, 1.0, 0.5)
+    let mq1_10: rec.Vec3f = linalg_shims.vec3_make(1.0, -1.0, -0.5)
+    let mq1_11: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 0.5)
+    codec.write_vec3f(mb1, mq1_00)
+    codec.write_vec3f(mb1 + layout.BILINEAR_PATCH_DATA_P01, mq1_01)
+    codec.write_vec3f(mb1 + layout.BILINEAR_PATCH_DATA_P10, mq1_10)
+    codec.write_vec3f(mb1 + layout.BILINEAR_PATCH_DATA_P11, mq1_11)
+    let m2_al: usize = sh2 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_AREA_LIGHT_ID
+    let m2_rv: usize = sh2 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_REVERSE_ORIENT
+    mem.store_i32(sh2 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_KIND, 3)
+    mem.store_usize(sh2 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_EXTRA, mb1)
+    mem.store_i32(sh2 + 2 as usize * layout.PBRT_SHAPE_SIZE + layout.PBRT_SHAPE_MAT_ID, 99)
+    mem.store_i32(m2_al, -1)
+    mem.store_i32(m2_rv, 2)
+    let ok2: i32 = bvh.bvh_build_ex(bvh2, 0, 0, sh2, 3, 0, 0, 0, 0, texs)
+    p6_check(ok2 == 1)
+    let pr2: usize = mem.load_usize(bvh2 + layout.PBRT_BVH_PRIMS)
+    p6_check(pr2 != 0)
+    let romx1: rec.Vec3f = linalg_shims.vec3_make(0.5, 0.5, 5.0)
+    let hmx1: i32 = bvh.bvh_intersect(bvh2, romx1, rd_z, 100.0, si)
+    let mx1_t: f64 = mem.load_f64(si_tp)
+    let mx1_m: i32 = mem.load_i32(si_mp)
+    let k_mx1h: bool = hmx1 == 1
+    let k_mx1t: bool = p6_near(mx1_t, 5.0, 0.0010000000474974513)
+    let k_mx1m: bool = mx1_m == 88
+    let spmx1a: i32 = bvh.bvh_intersect_p(bvh2, romx1, rd_z, 4.875)
+    let spmx1b: i32 = bvh.bvh_intersect_p(bvh2, romx1, rd_z, 5.5)
+    let k_spmx1a: bool = spmx1a == 0
+    let k_spmx1b: bool = spmx1b == 1
+    p6_check(k_mx1h)
+    p6_check(k_mx1t)
+    p6_check(k_mx1m)
+    p6_check(k_spmx1a)
+    p6_check(k_spmx1b)
+    let hmx2: i32 = bvh.bvh_intersect(bvh2, ro1, rd_z, 100.0, si)
+    let mx2_t: f64 = mem.load_f64(si_tp)
+    let mx2_m: i32 = mem.load_i32(si_mp)
+    let k_mx2h: bool = hmx2 == 1
+    let k_mx2t: bool = p6_near(mx2_t, 4.75, 0.0010000000474974513)
+    let k_mx2m: bool = mx2_m == 77
+    p6_check(k_mx2h)
+    p6_check(k_mx2t)
+    p6_check(k_mx2m)
+    bvh.bvh_free(bvh2)
+    p6_end()
+}
+
+pub fn test_phase6_all() {
+    rgb2spec_init.colorspace_init_builtins()
+    t_p6_half()
+    t_p6_io()
+    t_p6_accel()
+    t_p6_shapes()
+    t_p6_mats()
+    t_p6_image_scale()
+    t_p6_tex()
+    t_p6_cam_lights()
+    t_p6_nvdb_med()
+    t_p6_disp_fmt()
+    t_p6_rgb_spaces()
+    t_p6_blackbody_emission()
+    t_p6_e2e()
+    t_p6_hot_blp()
+}
+
+fn check_clipped_portal() {
+    let s: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), fixtures.clipped_quad(), rec.zero_vec3f(), rec.Vec2f { x: 0.8100370764732361, y: 0.7914058566093445 }, rec.zero_vec3f(), true, false, false)
+    let w: rec.Vec3f = s.direction
+    let pdf: f64 = s.pdf
+    let q: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), fixtures.clipped_quad(), rec.zero_vec3f(), rec.zero_vec2f(), w, false, false, false)
+    let x_ok: bool = p6_near(w.x, 0.4290807545185089, 5.960464477539063e-8)
+    let y_ok: bool = p6_near(w.y, 0.39917248487472534, 5.960464477539063e-8)
+    let z_ok: bool = p6_near(w.z, 0.8102784156799316, 5.960464477539063e-8)
+    let pdf_ok: bool = p6_near(pdf, 0.4787864685058594, 9.5367431640625e-7)
+    let agree: bool = p6_near(q.pdf, pdf, 9.5367431640625e-7)
+    p6_check(x_ok)
+    p6_check(y_ok)
+    p6_check(z_ok)
+    p6_check(pdf_ok)
+    p6_check(agree)
+}
+
+fn check_grazing_portal() {
+    let s: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.Vec2f { x: 0.9999008178710938, y: 0.6942967176437378 }, rec.zero_vec3f(), true, true, false)
+    let w: rec.Vec3f = s.direction
+    let pdf: f64 = s.pdf
+    let q: rec.PortalSample = portal.portal_query(fixtures.unit_portal(), 0, rec.zero_vec3f(), rec.zero_vec2f(), w, false, true, false)
+    let dir_ok: bool = p6_near(w.x, 0.999999927702, 1e-9)
+    let ref_ok: bool = p6_near(pdf, 218.337409865245, 0.0001)
+    let consistent: bool = p6_near(pdf, q.pdf, 0.0001)
+    p6_check(dir_ok)
+    p6_check(ref_ok)
+    p6_check(consistent)
+}

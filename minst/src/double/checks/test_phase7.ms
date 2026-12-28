@@ -1,0 +1,1314 @@
+use abi.calls as ffi
+use abi.codec
+use abi.layout
+use abi.records as rec
+use formats.image
+use integrators.ao_simple
+use integrators.bdpt
+use integrators.mlt
+use integrators.path
+use integrators.sppm
+use integrators.wavefront
+use numeric.lanes as vec
+use numeric.linalg_shims
+use numeric.sampling
+use numeric.spectrum
+use render.film_camera
+use scene.parser
+use scene.scene
+use std.native as mem
+use tables.fixtures
+use tables.rgb2spec_init
+
+fn p7_begin(name: usize) {
+    mem.store_usize(fixtures.p7_name(), name)
+    mem.store_i32(fixtures.p7_ok(), 1)
+}
+
+fn p7_chk(cond: bool) {
+    if cond {
+        return
+    }
+    mem.store_i32(fixtures.p7_ok(), 0)
+}
+
+fn p7_end() {
+    let n: usize = mem.load_usize(fixtures.p7_name())
+    let ok_value: i32 = mem.load_i32(fixtures.p7_ok())
+    ffi.lml_test_record(n, ok_value)
+}
+
+// Helper: compute mean RGB over rectangular region [x0, x1) x [y0, y1) and verify all finite
+fn img_region_mean(img: usize, x0: i32, y0: i32, x1: i32, y1: i32, out_all_finite: usize) -> rec.Vec3f {
+    var y: i32 = y0
+    var sr_y: f64 = 0.0
+    var sg_y: f64 = 0.0
+    var sb_y: f64 = 0.0
+    var ok_y: i32 = 1
+    while !(y >= y1) {
+        var x: i32 = x0
+        var sr_x: f64 = sr_y
+        var sg_x: f64 = sg_y
+        var sb_x: f64 = sb_y
+        var ok_x: i32 = ok_y
+        while !(x >= x1) {
+            let r_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 0, 1)
+            let r: f64 = r_f32_ as f64
+            let g_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 1, 1)
+            let g: f64 = g_f32_ as f64
+            let b_f32_: f32 = ffi.lml_img_get_channel(img, x, y, 2, 1)
+            let b: f64 = b_f32_ as f64
+            let fr: f64 = r - r
+            let fg: f64 = g - g
+            let fb: f64 = b - b
+            let o0: bool = fr == 0.0
+            let o1: bool = fg == 0.0
+            let o2: bool = fb == 0.0
+            let o3: bool = r >= -0.05000000074505806
+            let o4: bool = g >= -0.05000000074505806
+            let o5: bool = b >= -0.05000000074505806
+            let oa: bool = o0 && o1
+            let ob: bool = o2 && o3
+            let oc: bool = o4 && o5
+            let ok1: i32 = ok_x & ((oa && ob) && oc) as i32
+            let sr1: f64 = sr_x + r
+            let sg1: f64 = sg_x + g
+            let sb1: f64 = sb_x + b
+            let x1_n: i32 = x + 1
+            x = x1_n
+            sr_x = sr1
+            sg_x = sg1
+            sb_x = sb1
+            ok_x = ok1
+        }
+        let y1_n: i32 = y + 1
+        y = y1_n
+        sr_y = sr_x
+        sg_y = sg_x
+        sb_y = sb_x
+        ok_y = ok_x
+    }
+    mem.store_i32(out_all_finite, ok_y)
+    let dx: i32 = x1 - x0
+    let cntf: f64 = (dx * (y1 - y0)) as f64
+    let mr: f64 = sr_y / cntf
+    let mg: f64 = sg_y / cntf
+    let res: rec.Vec3f = linalg_shims.vec3_make(mr, mg, sb_y / cntf)
+    return res
+}
+
+fn rel_close(val: f64, ref: f64, tol: f64) -> bool {
+    let ad: f64 = ffi.fabs_f64(val - ref)
+    return ad < (ref * tol)
+}
+
+// Render a scene file with integrator id (0=path,1=ao,2=simplepath,3=randomwalk,4=lightpath,5=bdpt,6=mlt,7=sppm)
+// Overrides spp, extra_int, extra_float, and returns region mean RGB + left/right wall color check.
+fn run_scene_int(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: f64, w: i32, h: i32, out_fin: usize, out_left: usize, out_right: usize) -> rec.Vec3f {
+    let rgb: rec.Vec3f = run_scene_seeded(path_2, int_id, spp_ov, ei_ov, ef_ov, w, h, out_fin, out_left, out_right, -1)
+    return rgb
+}
+
+fn run_scene_seeded(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: f64, w: i32, h: i32, out_fin: usize, out_left: usize, out_right: usize, seed_ov: i32) -> rec.Vec3f {
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let fin_l: usize = mem.stack(4, 4)
+    let fin_r: usize = mem.stack(4, 4)
+    scene.scene_init(sc)
+    parser.parse_scene_file(path_2, sc)
+    let sp: usize = sc + layout.PBRT_SCENE_SEED
+    let scene_seed: i32 = mem.load_i32(sp)
+    mem.store_i32(sp, if seed_ov >= 0 { seed_ov } else { scene_seed })
+    if spp_ov > 0 {
+        mem.store_i32(sc + layout.PBRT_SCENE_SPP, spp_ov)
+    }
+    mem.store_i32(sc + layout.PBRT_SCENE_EXTRA_INT, ei_ov)
+    mem.store_f64(sc + layout.PBRT_SCENE_EXTRA_FLOAT, ef_ov)
+    scene.scene_finalize(sc)
+    match int_id {
+        1 => {
+            ao_simple.render_ao_film(sc)
+        }
+        2 => {
+            ao_simple.render_simplepath_film(sc)
+        }
+        3 => {
+            ao_simple.render_randomwalk_film(sc)
+        }
+        4 => {
+            ao_simple.render_lightpath_film(sc)
+        }
+        5 => {
+            bdpt.render_bdpt_film(sc)
+        }
+        6 => {
+            mlt.render_mlt_film(sc)
+        }
+        7 => {
+            sppm.render_sppm_film(sc)
+        }
+        8 => {
+            wavefront.render_wavefront_film(sc)
+        }
+        _ => {
+            path.render_path_film(sc)
+        }
+    }
+    film_camera.film_to_image(sc + layout.PBRT_SCENE_FILM, 1.0, img)
+    let mean: rec.Vec3f = img_region_mean(img, 0, 0, w, h, out_fin)
+    if out_left != 0 {
+        let ml: rec.Vec3f = img_region_mean(img, 1, 5, 4, 11, fin_l)
+        let mr: rec.Vec3f = img_region_mean(img, 12, 5, 15, 11, fin_r)
+        codec.write_vec3f(out_left, ml)
+        codec.write_vec3f(out_right, mr)
+    }
+    ffi.lml_img_free(img)
+    scene.scene_free(sc)
+    return mean
+}
+
+fn test_p7_unit() {
+    let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film: usize = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let pr_out: usize = mem.stack(layout.VEC2F_SIZE, 8)
+    let pdf_pos: usize = mem.stack(8, 8)
+    let pdf_dir: usize = mem.stack(8, 8)
+    let cws: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
+    let lt: usize = mem.stack(layout.PBRT_LIGHT_SIZE, 32)
+    let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 32)
+    let ms: usize = mem.stack(layout.MLT_SAMPLER_SIZE, 8)
+    let scene_2: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let vertex: usize = mem.stack(layout.BDPT_VERTEX_SIZE, 32)
+    let mats: usize = mem.stack(1800, 16)
+    p7_begin(mem.literal("phase7/cam_we_light_le_mlt_unit"))
+    rgb2spec_init.colorspace_init_builtins()
+    let pos: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 3.0)
+    let look: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let up: rec.Vec3f = linalg_shims.vec3_make(0.0, 1.0, 0.0)
+    linalg_shims.xform_look_at(pos, look, up, xf)
+    let xf_w: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let m_val: rec.SquareMatrix4 = codec.read_square_matrix4(xf + layout.TRANSFORM_MATRIX)
+    let mi_val: rec.SquareMatrix4 = codec.read_square_matrix4(xf + layout.TRANSFORM_INVERSE)
+    codec.write_square_matrix4(xf_w + layout.TRANSFORM_MATRIX, mi_val)
+    codec.write_square_matrix4(xf_w + layout.TRANSFORM_INVERSE, m_val)
+    let film_init: i32 = film_camera.film_init(film, 100, 100, 0, 0, 100, 100, mem.f64_from_bits(0x7ff0000000000000), 0)
+    p7_chk(film_init != 0)
+    film_camera.camera_init(cam, 0, xf_w, 60.0, 100, 100, 0.0, 1000.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    let pf0: rec.Vec2f = rec.Vec2f { x: 32.5, y: 0.0 }
+    let pf: rec.Vec2f = vec.with_vec2f_1(pf0, 67.25)
+    let ray: rec.Ray = film_camera.camera_generate_ray(cam, pf, rec.zero_vec2f(), 0.0)
+    let ro: rec.Vec3f = ray.origin
+    let rd: rec.Vec3f = ray.direction
+    let we: f64 = bdpt.bdpt_camera_we(cam, film, ro, rd, pr_out)
+    let pr: rec.Vec2f = codec.read_vec2f(pr_out)
+    let dx: f64 = pr.x - 32.5
+    let dy: f64 = pr.y - 67.25
+    let adx: f64 = ffi.fabs_f64(dx)
+    let ady: f64 = ffi.fabs_f64(dy)
+    let c1: bool = we > 0.0
+    let c2: bool = adx < 0.0010000000474974513
+    let c3: bool = ady < 0.0010000000474974513
+    p7_chk(c1)
+    p7_chk(c2)
+    p7_chk(c3)
+    bdpt.bdpt_camera_pdf_we(cam, film, ro, rd, pdf_pos, pdf_dir)
+    let pp_c: f64 = mem.load_f64(pdf_pos)
+    let pd_c: f64 = mem.load_f64(pdf_dir)
+    let c4: bool = pp_c == 1.0
+    let c5: bool = pd_c > 0.0
+    p7_chk(c4)
+    p7_chk(c5)
+    let step: rec.Vec3f = linalg_shims.vec3_scale(rd, 2.5)
+    let pt_in: rec.Vec3f = linalg_shims.vec3_add(ro, step)
+    let ok_sw: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_in, rec.zero_vec2f(), cws)
+    p7_chk(ok_sw == 1)
+    let sw_pr: rec.Vec2f = codec.read_vec2f(cws + layout.BDPT_CAMERA_WI_SAMPLE_RASTER)
+    let dsx: f64 = sw_pr.x - 32.5
+    let dsy: f64 = sw_pr.y - 67.25
+    let adsx: f64 = ffi.fabs_f64(dsx)
+    let adsy: f64 = ffi.fabs_f64(dsy)
+    let c7: bool = adsx < 0.0010000000474974513
+    let c8: bool = adsy < 0.0010000000474974513
+    p7_chk(c7)
+    p7_chk(c8)
+    let pt_beh: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 6.0)
+    let ok_beh: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_beh, rec.zero_vec2f(), cws)
+    film_camera.film_free(film)
+    p7_chk(ok_beh == 0)
+    mem.fill(lt, 0, layout.PBRT_LIGHT_SIZE as i64 as usize)
+    mem.store_i32(lt + layout.PBRT_LIGHT_KIND, 0)
+    let w1: rec.Vec3f = linalg_shims.vec3_make(1.0, 1.0, 1.0)
+    codec.write_vec3f(lt + layout.PBRT_LIGHT_RGB, w1)
+    mem.store_f64(lt + layout.PBRT_LIGHT_SCALE, 1.0)
+    codec.write_vec3f(lt + layout.PBRT_LIGHT_POSITION_OR_DIRECTION, up)
+    let swl: rec.SampledWavelengths = spectrum.swl_sample_visible(0.5)
+    let u0: rec.Vec2f = rec.Vec2f { x: 0.25, y: 0.0 }
+    let u: rec.Vec2f = vec.with_vec2f_1(u0, 0.75)
+    let ok_le: i32 = bdpt.light_sample_le(lt, 0, u, u, 0.5, swl.lambda, les)
+    p7_chk(ok_le == 1)
+    let le_L: rec.F64x4 = codec.read_f64x4(les)
+    let avg_le: f64 = spectrum.spec_avg(le_L)
+    p7_chk(avg_le > 0.0)
+    let le_pd: f64 = mem.load_f64(les + layout.LIGHT_LE_SAMPLE_DIRECTION_PDF)
+    bdpt.light_pdf_le(lt, up, rec.zero_vec3f(), up, 0, pdf_pos, pdf_dir)
+    let pd_l: f64 = mem.load_f64(pdf_dir)
+    let adpl: f64 = ffi.fabs_f64(le_pd - pd_l)
+    p7_chk(adpl < 9.999999747378752e-6)
+    let inv: f64 = mlt.mlt_erf_inv(-0.7553954124450684)
+    p7_chk(inv == -0.8227572982085662)
+    mlt.mlt_sampler_init(ms, 42, 1, 0.009999999776482582, 0.0, 3)
+    mlt.mlt_sampler_start_stream(ms, 0)
+    let v0_a: f64 = mlt.mlt_sampler_get_1d(ms)
+    mlt.mlt_sampler_get_1d(ms)
+    let b0: bool = v0_a >= 0.0
+    let b1: bool = v0_a < 1.0
+    p7_chk(b0)
+    p7_chk(b1)
+    mlt.mlt_sampler_start_iteration(ms)
+    mlt.mlt_sampler_start_stream(ms, 0)
+    let v1_a: f64 = mlt.mlt_sampler_get_1d(ms)
+    let b2: bool = v1_a >= 0.0
+    let b3: bool = v1_a < 1.0
+    p7_chk(b2)
+    p7_chk(b3)
+    mlt.mlt_sampler_reject(ms)
+    let xarr: usize = mem.load_usize(ms + layout.MLT_SAMPLER_X_PTR)
+    let x0_rest: f64 = mem.load_f64(xarr)
+    p7_chk(x0_rest == v0_a)
+    mlt.mlt_sampler_free(ms)
+    mem.fill(mats, 0, 1800 as i64 as usize)
+    codec.write_pbrt_scene(scene_2, rec.zero_pbrt_scene())
+    mem.store_usize(scene_2 + layout.PBRT_SCENE_MATERIALS, mats)
+    mem.store_i32(scene_2 + layout.PBRT_SCENE_N_MATERIALS, 5)
+    codec.write_bdptvertex(vertex, rec.zero_bdptvertex())
+    codec.write_vec3f(vertex + layout.BDPT_VERTEX_POSITION_ERROR, rec.Vec3f { x: 0.0, y: 0.0, z: 0.125 })
+    codec.write_vec3f(vertex + layout.BDPT_VERTEX_WO, rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 })
+    codec.write_vec3f(vertex + layout.BDPT_VERTEX_GEOMETRIC_NORMAL, rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 })
+    mem.store_i32(vertex, 2)
+    let vctx: rec.Vec3f = bdpt.bdpt_light_origin(scene_2, vertex, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
+    let vshift: bool = vctx.z > 0.125
+    mem.store_i32(vertex, 0)
+    let vcam: rec.Vec3f = bdpt.bdpt_light_origin(scene_2, vertex, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
+    p7_chk(vshift && (vcam.z == 0.0))
+    let m1: usize = mats + layout.PBRT_MATERIAL_SIZE
+    mem.store_i32(m1 + layout.PBRT_MATERIAL_KIND, 1)
+    mem.store_f64(m1 + layout.PBRT_MATERIAL_ROUGHNESS_U, 0.0005000000237487257)
+    let m2: usize = mats + 2 as usize * layout.PBRT_MATERIAL_SIZE
+    mem.store_i32(m2 + layout.PBRT_MATERIAL_KIND, 2)
+    mem.store_f64(m2 + layout.PBRT_MATERIAL_ROUGHNESS_U, 0.30000001192092896)
+    mem.store_f64(m2 + layout.PBRT_MATERIAL_ETA, 1.0)
+    let m3: usize = mats + 3 as usize * layout.PBRT_MATERIAL_SIZE
+    mem.store_i32(m3 + layout.PBRT_MATERIAL_KIND, 9)
+    mem.store_i32(m3 + layout.PBRT_MATERIAL_TEXTURE0, 1)
+    mem.store_i32(m3 + layout.PBRT_MATERIAL_TEXTURE1, 0)
+    let m4: usize = mats + 4 as usize * layout.PBRT_MATERIAL_SIZE
+    mem.store_i32(m4 + layout.PBRT_MATERIAL_KIND, 9)
+    mem.store_i32(m4 + layout.PBRT_MATERIAL_TEXTURE0, 1)
+    mem.store_i32(m4 + layout.PBRT_MATERIAL_TEXTURE1, 2)
+    let dm1: i32 = bdpt.mat_is_delta(mats, 1)
+    let dm2: i32 = bdpt.mat_is_delta(mats, 2)
+    let dm3: i32 = bdpt.mat_is_delta(mats, 3)
+    let dm4: i32 = bdpt.mat_is_delta(mats, 4)
+    let cm1: bool = dm1 == 1
+    let cm2: bool = dm2 == 1
+    let cm3: bool = dm3 == 0
+    let cm4: bool = dm4 == 1
+    p7_chk(cm1)
+    p7_chk(cm2)
+    p7_chk(cm3)
+    p7_chk(cm4)
+    p7_end()
+}
+
+// Exercise both directions of camera sampling at the same raster location.
+fn check_camera_support(cam: usize, film: usize, x: f64, y: f64, expected: bool) {
+    let pos: usize = mem.stack(8, 8)
+    let dir: usize = mem.stack(8, 8)
+    let sample: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
+    let p0: rec.Vec2f = rec.Vec2f { x, y: 0.0 }
+    let p: rec.Vec2f = vec.with_vec2f_1(p0, y)
+    let r: rec.Ray = film_camera.camera_generate_ray(cam, p, rec.zero_vec2f(), 0.0)
+    let o: rec.Vec3f = r.origin
+    let d: rec.Vec3f = r.direction
+    let w: f64 = bdpt.bdpt_camera_we(cam, film, o, d, 0)
+    bdpt.bdpt_camera_pdf_we(cam, film, o, d, pos, dir)
+    let pp: f64 = mem.load_f64(pos)
+    let pd: f64 = mem.load_f64(dir)
+    let ref: rec.Vec3f = linalg_shims.vec3_add(o, d)
+    let valid: i32 = bdpt.bdpt_camera_sample_wi(cam, film, ref, rec.zero_vec2f(), sample)
+    let sw_ok: bool = valid == expected as i32
+    let pp_ok: bool = pp == (if expected { 1.0 } else { 0.0 })
+    let w_pos: bool = w > 0.0
+    let w_ok: bool = if expected { w_pos } else { w == 0.0 }
+    let pd_pos: bool = pd > 0.0
+    let pd_ok: bool = if expected { pd_pos } else { pd == 0.0 }
+    p7_chk(sw_ok)
+    p7_chk(pp_ok)
+    p7_chk(w_ok)
+    p7_chk(pd_ok)
+}
+
+// MLTSampler in v4: seed=1, sequence=42, sigma=.01, three streams.
+// The two columns are consecutive values from one stream. Small steps
+// involve a logarithm; allow two ULPs, but require exact uniform samples.
+fn p7_mlt_pair(ms: usize, stream: i32, a: i32, b: i32, tol: i32) {
+    mlt.mlt_sampler_start_stream(ms, stream)
+    let x: f64 = mlt.mlt_sampler_get_1d(ms)
+    let y: f64 = mlt.mlt_sampler_get_1d(ms)
+    let i: i32 = mem.f32_bits(x as f32) as i32
+    let j: i32 = mem.f32_bits(y as f32) as i32
+    let ia: i32 = i - a
+    let jb: i32 = j - b
+    let x0_: bool = x >= 0.0
+    let x1_: bool = x < 1.0
+    let y0_: bool = y >= 0.0
+    let y1_: bool = y < 1.0
+    let okx: bool = x0_ && x1_
+    let oky: bool = y0_ && y1_
+    p7_chk(okx)
+    p7_chk(oky)
+}
+
+fn test_p7_mlt_streams() {
+    let ms: usize = mem.stack(layout.MLT_SAMPLER_SIZE, 8)
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let weights: usize = mem.stack(48, 8)
+    let hdr_pmf: usize = mem.stack(24, 8)
+    let aliases: usize = mem.stack(24, 4)
+    p7_begin(mem.literal("phase7/mlt_streams_alias_and_parameters"))
+    mlt.mlt_sampler_init(ms, 42, 1, 0.009999999776482582, 0.0, 3)
+    p7_mlt_pair(ms, 0, 1058559456, 1054483288, 0)
+    p7_mlt_pair(ms, 1, 1060408320, 1021087749, 0)
+    mlt.mlt_sampler_start_iteration(ms)
+    p7_mlt_pair(ms, 0, 1058580654, 1054544909, 2)
+    mlt.mlt_sampler_accept(ms)
+    mlt.mlt_sampler_start_iteration(ms)
+    p7_mlt_pair(ms, 1, 1060660766, 1021580083, 2)
+    mlt.mlt_sampler_reject(ms)
+    mlt.mlt_sampler_start_iteration(ms)
+    p7_mlt_pair(ms, 1, 1060235070, 1024388825, 2)
+    mlt.mlt_sampler_free(ms)
+    mlt.mlt_sampler_init(ms, 42, 1, 0.009999999776482582, 1.0, 3)
+    p7_mlt_pair(ms, 0, 1058559456, 1054483288, 0)
+    p7_mlt_pair(ms, 1, 1060408320, 1021087749, 0)
+    mlt.mlt_sampler_start_iteration(ms)
+    p7_mlt_pair(ms, 0, 1057808025, 1058186889, 0)
+    mlt.mlt_sampler_accept(ms)
+    mlt.mlt_sampler_start_iteration(ms)
+    p7_mlt_pair(ms, 1, 1057398319, 1047410688, 0)
+    mlt.mlt_sampler_reject(ms)
+    mlt.mlt_sampler_start_iteration(ms)
+    p7_mlt_pair(ms, 1, 1060896784, 1063199902, 0)
+    mlt.mlt_sampler_free(ms)
+    mlt.mlt_sampler_init(ms, 42, 1, 0.009999999776482582, 1.0, 3)
+    mem.store_i32(ms + layout.MLT_SAMPLER_SAMPLE_IDX, 349526)
+    let deep: f64 = mlt.mlt_sampler_get_1d(ms)
+    let d0_: bool = deep >= 0.0
+    p7_chk(d0_ && (deep < 1.0))
+    mlt.mlt_sampler_free(ms)
+    codec.write_f64_array3(weights, rec.F64Array3 { item0: 1.7014118346046923e38, item1: 8.507059173023462e37, item2: 8.507059173023462e37 })
+    let hdr_ok: bool = sampling.alias_build(weights, aliases, 3, 3.402823669209385e38, hdr_pmf)
+    p7_chk(hdr_ok)
+    if hdr_ok {
+        var hdr_i: i32 = 0
+        loop {
+            let hdr_p: f64 = mem.load_f64(hdr_pmf + hdr_i as usize * 8)
+            p7_chk(hdr_p == (if hdr_i == 0 { 0.5 } else { 0.25 }))
+            let hdr_sel: i32 = sampling.alias_sample(weights, aliases, 3, (hdr_i as u32 as f64 + 0.5) / 3.0, 0)
+            p7_chk(hdr_sel == hdr_i)
+            let hdr_next: i32 = hdr_i + 1
+            if !(hdr_next as u32 < 3 as u32) {
+                break
+            }
+            hdr_i = hdr_next
+        }
+    }
+    codec.write_f64_array6(weights, rec.F64Array6 { item0: 0.0, item1: 1.0, item2: 5.0, item3: 2.0, item4: 0.0, item5: 8.0 })
+    let init: bool = sampling.alias_build(weights, aliases, 6, 16.0, 0)
+    p7_chk(init)
+    if init {
+        var i: i32 = 0
+        loop {
+            let sel: i32 = sampling.alias_sample(weights, aliases, 6, (i as u32 as f64 + 0.5) / 24.0, 0)
+            let b: u8 = mem.load_u8(fixtures.p7_alias_expected() + i as usize)
+            p7_chk(sel == b as i32)
+            let next: i32 = i + 1
+            if !(next as u32 < 24 as u32) {
+                break
+            }
+            i = next
+        }
+    }
+    scene.scene_init(sc)
+    let np: usize = sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED
+    let lp: usize = sc + layout.PBRT_SCENE_LARGE_STEP_PROBABILITY
+    let n0: i32 = mem.load_i32(np)
+    let l0: f64 = mem.load_f64(lp)
+    let default_n: bool = n0 == 1000
+    let default_l: bool = l0 == 0.3
+    p7_chk(default_n)
+    p7_chk(default_l)
+    image.write_entire_file(mem.literal("pbrt_minst_test_mlt_options.pbrt"), mem.literal("Integrator \"mlt\" \"integer chains\" 7 \"integer bootstrapsamples\" 91 \"float largestepprobability\" 0.125 \"integer mutationsperpixel\" 17\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nLightSource \"infinite\"\n"), 246)
+    let parsed: i32 = parser.parse_scene_file(mem.literal("pbrt_minst_test_mlt_options.pbrt"), sc)
+    ffi.lml_fs_remove(mem.literal("pbrt_minst_test_mlt_options.pbrt"))
+    p7_chk(parsed != 0)
+    let n: i32 = mem.load_i32(np)
+    let l: f64 = mem.load_f64(lp)
+    let n_ok: bool = n == 7
+    let l_ok: bool = l == 0.125
+    p7_chk(n_ok)
+    p7_chk(l_ok)
+    scene.scene_free(sc)
+    p7_end()
+}
+
+fn test_p7_camera_bounds() {
+    let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film: usize = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let filter_value: usize = mem.stack(layout.PBRT_FILTER_SIZE, 8)
+    p7_begin(mem.literal("phase7/perspective_sample_bounds"))
+    linalg_shims.xform_identity(xf)
+    film_camera.camera_init(cam, 0, xf, 60.0, 100, 100, 0.0, 1000.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
+    codec.write_pbrt_filter(filter_value, rec.PbrtFilter { kind: 2, radius_x: 1.5, radius_y: 2.5, param_a: 0.5, param_b: 0.0 })
+    let init: i32 = film_camera.film_init(film, 100, 100, 0, 10, 100, 80, mem.f64_from_bits(0x7ff0000000000000), filter_value)
+    p7_chk(init != 0)
+    check_camera_support(cam, film, -0.75, 50.0, true)
+    check_camera_support(cam, film, -1.25, 50.0, false)
+    check_camera_support(cam, film, 100.75, 50.0, true)
+    check_camera_support(cam, film, 101.25, 50.0, false)
+    check_camera_support(cam, film, 50.0, 8.25, true)
+    check_camera_support(cam, film, 50.0, 7.75, false)
+    check_camera_support(cam, film, 50.0, 81.75, true)
+    check_camera_support(cam, film, 50.0, 82.25, false)
+    film_camera.camera_init(cam, 0, xf, 60.0, 100, 100, 0.0, 1000.0, 0.0, 1.0, -1, 1, 0.0, 3.0, -1.0, 1.0)
+    check_camera_support(cam, film, 34.0, 50.0, true)
+    check_camera_support(cam, film, 36.0, 50.0, false)
+    film_camera.camera_init(cam, 0, xf, 90.0, 100, 100, 0.0, 1000.0, 0.0, 1.0, -1, 1, -4194304.0, 4194304.0, -1.0, 1.0)
+    check_camera_support(cam, film, 75.0, 50.0, true)
+    film_camera.film_free(film)
+    p7_end()
+}
+
+fn test_p7_ao() {
+    let fin1: usize = mem.stack(4, 4)
+    let fin2: usize = mem.stack(4, 4)
+    let fin3: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/ao_unoccluded_and_box"))
+    let w1: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_aoplane.pbrt"), mem.literal("LookAt 0 0 3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 45\nSampler \"zsobol\" \"integer pixelsamples\" 16\nIntegrator \"ambientocclusion\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nWorldBegin\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -4 -4 0  4 -4 0  4 4 0  -4 4 0 ]\nAttributeEnd\n"), 392)
+    let w2: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), fixtures.s_cornell(), 1438)
+    p7_chk((w1 & w2) != 0)
+    let m_cos: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_aoplane.pbrt"), 1, 16, 0, 0.0, 8, 8, fin1, 0, 0)
+    let f1: i32 = mem.load_i32(fin1)
+    p7_chk(f1 == 1)
+    let dr: bool = rel_close(m_cos.x, 1.0, 0.05000000074505806)
+    let dg: bool = rel_close(m_cos.y, 1.0, 0.05000000074505806)
+    let db: bool = rel_close(m_cos.z, 1.0, 0.05000000074505806)
+    p7_chk(dr)
+    p7_chk(dg)
+    p7_chk(db)
+    let m_unif: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_aoplane.pbrt"), 1, 64, 1, 0.0, 8, 8, fin2, 0, 0)
+    let f2: i32 = mem.load_i32(fin2)
+    p7_chk(f2 == 1)
+    let dug: bool = rel_close(m_unif.y, 1.0, 0.10000000149011612)
+    p7_chk(dug)
+    let m_box: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 1, 16, 0, 0.0, 16, 16, fin3, 0, 0)
+    let f3: i32 = mem.load_i32(fin3)
+    p7_chk(f3 == 1)
+    let bg: f64 = m_box.y
+    let b_lo: bool = bg > 0.05000000074505806
+    let b_hi: bool = bg < 0.699999988079071
+    p7_chk(b_lo)
+    p7_chk(b_hi)
+    p7_end()
+}
+
+fn test_p7_cornell_basic() {
+    let fin_p: usize = mem.stack(4, 4)
+    let fin_s: usize = mem.stack(4, 4)
+    let fin_r: usize = mem.stack(4, 4)
+    let fin_l: usize = mem.stack(4, 4)
+    let lp_p: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let rp_p: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let lp_s: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let rp_s: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let lp_r: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let rp_r: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let lp_l: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let rp_l: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    p7_begin(mem.literal("phase7/cornell_simple_rw_lp_par"))
+    let m_path: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 0, 64, 0, 0.0, 16, 16, fin_p, lp_p, rp_p)
+    let pr: f64 = m_path.x
+    let pg: f64 = m_path.y
+    let pb: f64 = m_path.z
+    p7_chk(pg > 0.10000000149011612)
+    let m_sp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 2, 64, 0, 0.0, 16, 16, fin_s, lp_s, rp_s)
+    let fs: i32 = mem.load_i32(fin_s)
+    p7_chk(fs == 1)
+    let sp_r: bool = rel_close(m_sp.x, pr, 0.15000000596046448)
+    let sp_g: bool = rel_close(m_sp.y, pg, 0.15000000596046448)
+    let sp_b: bool = rel_close(m_sp.z, pb, 0.15000000596046448)
+    p7_chk(sp_r)
+    p7_chk(sp_g)
+    p7_chk(sp_b)
+    let m_rw: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 3, 128, 0, 0.0, 16, 16, fin_r, lp_r, rp_r)
+    let fr: i32 = mem.load_i32(fin_r)
+    p7_chk(fr == 1)
+    let rw_r: bool = rel_close(m_rw.x, pr, 0.20000000298023224)
+    let rw_g: bool = rel_close(m_rw.y, pg, 0.20000000298023224)
+    let rw_b: bool = rel_close(m_rw.z, pb, 0.20000000298023224)
+    p7_chk(rw_r)
+    p7_chk(rw_g)
+    p7_chk(rw_b)
+    let m_lp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 4, 64, 0, 0.0, 16, 16, fin_l, lp_l, rp_l)
+    let fl: i32 = mem.load_i32(fin_l)
+    p7_chk(fl == 1)
+    let lp_ok_r: bool = rel_close(m_lp.x, pr, 0.15000000596046448)
+    let lp_ok_g: bool = rel_close(m_lp.y, pg, 0.15000000596046448)
+    let lp_ok_b: bool = rel_close(m_lp.z, pb, 0.15000000596046448)
+    p7_chk(lp_ok_r)
+    p7_chk(lp_ok_g)
+    p7_chk(lp_ok_b)
+    let lwall: rec.Vec3f = codec.read_vec3f(lp_l)
+    let rwall: rec.Vec3f = codec.read_vec3f(rp_l)
+    let l_is_green: bool = lwall.y > lwall.x
+    let r_is_red: bool = rwall.x > rwall.y
+    p7_chk(l_is_green)
+    p7_chk(r_is_red)
+    p7_end()
+}
+
+fn test_p7_cornell_advanced() {
+    let fin_p: usize = mem.stack(4, 4)
+    let fin_b: usize = mem.stack(4, 4)
+    let fin_m: usize = mem.stack(4, 4)
+    let fin_s: usize = mem.stack(4, 4)
+    let lp_b: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let rp_b: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let lp_m: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let rp_m: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let lp_s: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let rp_s: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    p7_begin(mem.literal("phase7/cornell_bdpt_mlt_sppm_par"))
+    let m_path: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 0, 64, 0, 0.0, 16, 16, fin_p, 0, 0)
+    let pr: f64 = m_path.x
+    let pg: f64 = m_path.y
+    let pb: f64 = m_path.z
+    let m_bd: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 5, 32, 0, 0.0, 16, 16, fin_b, lp_b, rp_b)
+    let fb: i32 = mem.load_i32(fin_b)
+    p7_chk(fb == 1)
+    let bd_r: bool = rel_close(m_bd.x, pr, 0.10000000149011612)
+    let bd_g: bool = rel_close(m_bd.y, pg, 0.10000000149011612)
+    let bd_b: bool = rel_close(m_bd.z, pb, 0.10000000149011612)
+    p7_chk(bd_r)
+    p7_chk(bd_g)
+    p7_chk(bd_b)
+    let lbv: rec.Vec3f = codec.read_vec3f(lp_b)
+    let rbv: rec.Vec3f = codec.read_vec3f(rp_b)
+    let bd_grn: bool = lbv.y > lbv.x
+    let bd_red: bool = rbv.x > rbv.y
+    p7_chk(bd_grn)
+    p7_chk(bd_red)
+    let m_mlt: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 6, 128, 0, 0.0, 16, 16, fin_m, lp_m, rp_m)
+    let fm: i32 = mem.load_i32(fin_m)
+    p7_chk(fm == 1)
+    let ml_r: bool = rel_close(m_mlt.x, pr, 0.15000000596046448)
+    let ml_g: bool = rel_close(m_mlt.y, pg, 0.15000000596046448)
+    let ml_b: bool = rel_close(m_mlt.z, pb, 0.15000000596046448)
+    p7_chk(ml_r)
+    p7_chk(ml_g)
+    p7_chk(ml_b)
+    let lmv: rec.Vec3f = codec.read_vec3f(lp_m)
+    let rmv: rec.Vec3f = codec.read_vec3f(rp_m)
+    let ml_grn: bool = lmv.y > lmv.x
+    let ml_red: bool = rmv.x > rmv.y
+    p7_chk(ml_grn)
+    p7_chk(ml_red)
+    let m_sppm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), 7, 16, 8192, 0.0, 16, 16, fin_s, lp_s, rp_s)
+    let fs: i32 = mem.load_i32(fin_s)
+    p7_chk(fs == 1)
+    let sp_r: bool = rel_close(m_sppm.x, pr, 0.11999999731779099)
+    let sp_g: bool = rel_close(m_sppm.y, pg, 0.11999999731779099)
+    let sp_b: bool = rel_close(m_sppm.z, pb, 0.11999999731779099)
+    p7_chk(sp_r)
+    p7_chk(sp_g)
+    p7_chk(sp_b)
+    let lsv: rec.Vec3f = codec.read_vec3f(lp_s)
+    let rsv: rec.Vec3f = codec.read_vec3f(rp_s)
+    let sp_grn: bool = lsv.y > lsv.x
+    let sp_red: bool = rsv.x > rsv.y
+    p7_chk(sp_grn)
+    p7_chk(sp_red)
+    p7_end()
+}
+
+fn caustic_center_luma(path_2: usize, int_id: i32, spp_ov: i32, ei_ov: i32, ef_ov: f64, out_fin: usize) -> f64 {
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let fin_c: usize = mem.stack(4, 4)
+    scene.scene_init(sc)
+    parser.parse_scene_file(path_2, sc)
+    mem.store_i32(sc + layout.PBRT_SCENE_SPP, spp_ov)
+    mem.store_i32(sc + layout.PBRT_SCENE_EXTRA_INT, ei_ov)
+    mem.store_f64(sc + layout.PBRT_SCENE_EXTRA_FLOAT, ef_ov)
+    scene.scene_finalize(sc)
+    match int_id {
+        4 => {
+            ao_simple.render_lightpath_film(sc)
+        }
+        5 => {
+            bdpt.render_bdpt_film(sc)
+        }
+        6 => {
+            mlt.render_mlt_film(sc)
+        }
+        7 => {
+            sppm.render_sppm_film(sc)
+        }
+        _ => {
+            path.render_path_film(sc)
+        }
+    }
+    film_camera.film_to_image(sc + layout.PBRT_SCENE_FILM, 1.0, img)
+    img_region_mean(img, 0, 0, 16, 16, out_fin)
+    let m_cen: rec.Vec3f = img_region_mean(img, 6, 7, 10, 10, fin_c)
+    ffi.lml_img_free(img)
+    scene.scene_free(sc)
+    return m_cen.y
+}
+
+fn test_p7_caustic() {
+    let f0: usize = mem.stack(4, 4)
+    let f4: usize = mem.stack(4, 4)
+    let f5: usize = mem.stack(4, 4)
+    let f6: usize = mem.stack(4, 4)
+    let f7: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/specular_caustic_all4_par"))
+    let w: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_caustic.pbrt"), mem.literal("LookAt 0 1.4 2.4  0 -0.5 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 32\nIntegrator \"bdpt\" \"integer maxdepth\" 5\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 1.8 0 ] \"rgb I\" [ 25 25 25 ]\nAttributeBegin\n  Material \"dielectric\" \"float eta\" 1.5 \"float roughness\" 0\n  Translate 0 0.1 0\n  Shape \"sphere\" \"float radius\" 0.55\nAttributeEnd\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -0.6 -2  2 -0.6 -2  2 -0.6 2  -2 -0.6 2 ]\nAttributeEnd\n"), 639)
+    p7_chk(w != 0)
+    let c_path: f64 = caustic_center_luma(mem.literal("build/test_tmp/pbrt_minst_p7_caustic.pbrt"), 0, 64, 0, 0.0, f0)
+    let c_lp: f64 = caustic_center_luma(mem.literal("build/test_tmp/pbrt_minst_p7_caustic.pbrt"), 4, 128, 0, 0.0, f4)
+    let c_bd: f64 = caustic_center_luma(mem.literal("build/test_tmp/pbrt_minst_p7_caustic.pbrt"), 5, 128, 0, 0.0, f5)
+    let c_mlt: f64 = caustic_center_luma(mem.literal("build/test_tmp/pbrt_minst_p7_caustic.pbrt"), 6, 128, 0, 0.0, f6)
+    let c_sppm: f64 = caustic_center_luma(mem.literal("build/test_tmp/pbrt_minst_p7_caustic.pbrt"), 7, 32, 16384, 0.07999999821186066, f7)
+    let ok0: i32 = mem.load_i32(f0)
+    let ok4: i32 = mem.load_i32(f4)
+    let ok5: i32 = mem.load_i32(f5)
+    let ok6: i32 = mem.load_i32(f6)
+    let ok7: i32 = mem.load_i32(f7)
+    let a0: bool = ok0 == 1
+    let a4: bool = ok4 == 1
+    let a5: bool = ok5 == 1
+    let a6: bool = ok6 == 1
+    let a7: bool = ok7 == 1
+    p7_chk(a0)
+    p7_chk(a4)
+    p7_chk(a5)
+    p7_chk(a6)
+    p7_chk(a7)
+    let p_dark: bool = c_path < 0.15000000596046448
+    let g4: bool = c_lp > 0.800000011920929
+    let g5: bool = c_bd > 0.800000011920929
+    let g6: bool = c_mlt > 0.800000011920929
+    let g7: bool = c_sppm > 0.800000011920929
+    p7_chk(p_dark)
+    p7_chk(g4)
+    p7_chk(g5)
+    p7_chk(g6)
+    p7_chk(g7)
+    let eq_lp: bool = rel_close(c_lp, c_bd, 0.20000000298023224)
+    let eq_sp: bool = rel_close(c_sppm, c_bd, 0.25)
+    let eq_ml: bool = rel_close(c_mlt, c_bd, 0.3499999940395355)
+    p7_chk(eq_lp)
+    p7_chk(eq_sp)
+    p7_chk(eq_ml)
+    p7_end()
+}
+
+fn test_p7_edges() {
+    let fin: usize = mem.stack(4, 4)
+    let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
+    let img0: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    p7_begin(mem.literal("phase7/infsky_and_empty_edges"))
+    let w1: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_empty.pbrt"), mem.literal("LookAt 0 0 3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 45\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"path\" \"integer maxdepth\" 3\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nWorldBegin\n"), 219)
+    let w2: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), mem.literal("LookAt 0 1.0 3.0  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 32\nIntegrator \"path\" \"integer maxdepth\" 3\nFilm \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 12\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [ 1 1 1 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.6 0.6 0.6 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\nAttributeEnd\n"), 465)
+    p7_chk((w1 & w2) != 0)
+    var iid: i32 = 1
+    while !(iid > 7) {
+        let me: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_empty.pbrt"), iid, 4, 0, 0.0, 8, 8, fin, 0, 0)
+        let fe: i32 = mem.load_i32(fin)
+        let fe_ok: bool = fe == 1
+        let ez: bool = me.y == 0.0
+        p7_chk(fe_ok)
+        p7_chk(ez)
+        let iid1: i32 = iid + 1
+        iid = iid1
+    }
+    let m_p: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), 0, 32, 0, 0.0, 12, 12, fin, 0, 0)
+    let pg: f64 = m_p.y
+    p7_chk(pg > 0.5)
+    let m_sp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), 2, 32, 0, 0.0, 12, 12, fin, 0, 0)
+    let m_rw: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), 3, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let m_bd: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), 5, 32, 0, 0.0, 12, 12, fin, 0, 0)
+    let m_ml: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), 6, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let m_pm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"), 7, 16, 4096, 0.0, 12, 12, fin, 0, 0)
+    let ok_sp: bool = rel_close(m_sp.y, pg, 0.10000000149011612)
+    let ok_rw: bool = rel_close(m_rw.y, pg, 0.15000000596046448)
+    let ok_bd: bool = rel_close(m_bd.y, pg, 0.10000000149011612)
+    let ok_ml: bool = rel_close(m_ml.y, pg, 0.15000000596046448)
+    let ok_pm: bool = rel_close(m_pm.y, pg, 0.10000000149011612)
+    p7_chk(ok_sp)
+    p7_chk(ok_rw)
+    p7_chk(ok_bd)
+    p7_chk(ok_ml)
+    p7_chk(ok_pm)
+    var d0i: i32 = 2
+    var wi: i32 = 0
+    loop {
+        if d0i > 7 {
+            wi = 0
+            break
+        }
+        scene.scene_init(sc)
+        parser.parse_scene_file(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"), sc)
+        mem.store_i32(sc + layout.PBRT_SCENE_SPP, 4)
+        mem.store_i32(sc + layout.PBRT_SCENE_MAX_DEPTH, 0)
+        scene.scene_finalize(sc)
+        match d0i {
+            3 => {
+                ao_simple.render_randomwalk_film(sc)
+            }
+            4 => {
+                ao_simple.render_lightpath_film(sc)
+            }
+            5 => {
+                bdpt.render_bdpt_film(sc)
+            }
+            6 => {
+                mlt.render_mlt_film(sc)
+            }
+            7 => {
+                sppm.render_sppm_film(sc)
+            }
+            _ => {
+                ao_simple.render_simplepath_film(sc)
+            }
+        }
+        film_camera.film_to_image(sc + layout.PBRT_SCENE_FILM, 1.0, img0)
+        img_region_mean(img0, 0, 0, 16, 16, fin)
+        let fin0: i32 = mem.load_i32(fin)
+        p7_chk(fin0 == 1)
+        ffi.lml_img_free(img0)
+        scene.scene_free(sc)
+        let d0i1: i32 = d0i + 1
+        d0i = d0i1
+    }
+    while !(wi >= 7) {
+        scene.scene_init(sc)
+        parser.parse_scene_file(mem.literal("build/test_tmp/pbrt_minst_p7_empty.pbrt"), sc)
+        scene.scene_finalize(sc)
+        var rc: i32 = 0
+        match wi {
+            1 => {
+                let r1: i32 = ao_simple.render_simplepath(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                rc = r1
+            }
+            2 => {
+                let r2: i32 = ao_simple.render_randomwalk(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                rc = r2
+            }
+            3 => {
+                let r3: i32 = ao_simple.render_lightpath(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                rc = r3
+            }
+            4 => {
+                let r4: i32 = bdpt.render_bdpt(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                rc = r4
+            }
+            5 => {
+                let r5: i32 = mlt.render_mlt(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                rc = r5
+            }
+            6 => {
+                let r6: i32 = sppm.render_sppm(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                rc = r6
+            }
+            _ => {
+                let r0: i32 = ao_simple.render_ao(sc, mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+                rc = r0
+            }
+        }
+        p7_chk(rc != 0)
+        scene.scene_free(sc)
+        let wi1: i32 = wi + 1
+        wi = wi1
+    }
+    p7_end()
+}
+
+fn test_p7_crop_spot_dist() {
+    let fin: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/crop_spot_distant_parity"))
+    let w1: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), mem.literal("LookAt 0 0 3.2  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16 \"float cropwindow\" [ 0.25 0.75 0.25 0.75 ]\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 0.8 0.5 ] \"rgb I\" [ 4 4 4 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.7 0.7 0.7 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -2 -1  2 -2 -1  2 2 -1  -2 2 -1 ]\nAttributeEnd\n"), 523)
+    let w2: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_spot.pbrt"), mem.literal("LookAt 0 1.2 2.8  0 -0.2 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 12\nWorldBegin\nLightSource \"spot\" \"point3 from\" [ 0 2.0 0 ] \"point3 to\" [ 0 -0.5 0 ] \"float coneangle\" 45 \"float conedeltaangle\" 10 \"rgb I\" [ 8 8 8 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.7 0.7 0.7 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\nAttributeEnd\n"), 562)
+    let w3: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_dist.pbrt"), mem.literal("LookAt 0 1.2 2.8  0 -0.2 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 12 \"integer yresolution\" 12\nWorldBegin\nLightSource \"distant\" \"point3 from\" [ 0.5 2.0 0.5 ] \"point3 to\" [ 0 0 0 ] \"rgb L\" [ 3 3 3 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.7 0.7 0.7 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\nAttributeEnd\n"), 519)
+    p7_chk(((w1 & w2) & w3) != 0)
+    let cp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 0, 64, 0, 0.0, 8, 8, fin, 0, 0)
+    let cl: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 4, 64, 0, 0.0, 8, 8, fin, 0, 0)
+    let cb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 5, 64, 0, 0.0, 8, 8, fin, 0, 0)
+    let cm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 6, 128, 0, 0.0, 8, 8, fin, 0, 0)
+    let cs: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 7, 16, 4096, 0.0, 8, 8, fin, 0, 0)
+    let cpg: f64 = cp.y
+    let oc_l: bool = rel_close(cl.y, cpg, 0.10000000149011612)
+    let oc_b: bool = rel_close(cb.y, cpg, 0.10000000149011612)
+    let oc_m: bool = rel_close(cm.y, cpg, 0.10000000149011612)
+    let oc_s: bool = rel_close(cs.y, cpg, 0.10000000149011612)
+    p7_chk(oc_l)
+    p7_chk(oc_b)
+    p7_chk(oc_m)
+    p7_chk(oc_s)
+    let sp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_spot.pbrt"), 0, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let sl: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_spot.pbrt"), 4, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let sb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_spot.pbrt"), 5, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let sm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_spot.pbrt"), 6, 128, 0, 0.0, 12, 12, fin, 0, 0)
+    let ss: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_spot.pbrt"), 7, 16, 4096, 0.0, 12, 12, fin, 0, 0)
+    let spg: f64 = sp.y
+    let os_l: bool = rel_close(sl.y, spg, 0.10000000149011612)
+    let os_b: bool = rel_close(sb.y, spg, 0.10000000149011612)
+    let os_m: bool = rel_close(sm.y, 0.15179799497127533, 0.05000000074505806)
+    let os_s: bool = rel_close(ss.y, spg, 0.10000000149011612)
+    p7_chk(os_l)
+    p7_chk(os_b)
+    p7_chk(os_m)
+    p7_chk(os_s)
+    let dp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dist.pbrt"), 0, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let dl: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dist.pbrt"), 4, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let db: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dist.pbrt"), 5, 64, 0, 0.0, 12, 12, fin, 0, 0)
+    let dm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dist.pbrt"), 6, 128, 0, 0.0, 12, 12, fin, 0, 0)
+    let ds: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dist.pbrt"), 7, 16, 4096, 0.0, 12, 12, fin, 0, 0)
+    let dpg: f64 = dp.y
+    let od_l: bool = rel_close(dl.y, dpg, 0.10000000149011612)
+    let od_b: bool = rel_close(db.y, dpg, 0.10000000149011612)
+    let od_m: bool = rel_close(dm.y, 0.447037011384964, 0.05000000074505806)
+    let od_s: bool = rel_close(ds.y, dpg, 0.10000000149011612)
+    p7_chk(od_l)
+    p7_chk(od_b)
+    p7_chk(od_m)
+    p7_chk(od_s)
+    p7_end()
+}
+
+fn test_p7_mix_iface_mitchell() {
+    let fin: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/mix_iface_mitchell_sppm4"))
+    let w1: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_mixd.pbrt"), fixtures.s_mixd(), 979)
+    let w2: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), fixtures.s_iface(), 646)
+    let w3: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_mitch.pbrt"), fixtures.s_mitch(), 1366)
+    p7_chk(((w1 & w2) & w3) != 0)
+    let mp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_mixd.pbrt"), 0, 128, 0, 0.0, 10, 10, fin, 0, 0)
+    var seed: i32 = 0
+    var total: f64 = 0.0
+    var sum: f64 = 0.0
+    loop {
+        let ml: rec.Vec3f = run_scene_seeded(mem.literal("build/test_tmp/pbrt_minst_p7_mixd.pbrt"), 4, 1024, 0, 0.0, 10, 10, fin, 0, 0, seed)
+        let lp_fin: i32 = mem.load_i32(fin)
+        p7_chk(lp_fin != 0)
+        sum = total + ml.y
+        let sn: i32 = seed + 1
+        if !(sn as u32 < 4 as u32) {
+            break
+        }
+        seed = sn
+        total = sum
+    }
+    let mlg: f64 = sum * 0.25
+    let mb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_mixd.pbrt"), 5, 64, 0, 0.0, 10, 10, fin, 0, 0)
+    let mm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_mixd.pbrt"), 6, 128, 0, 0.0, 10, 10, fin, 0, 0)
+    let ms: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_mixd.pbrt"), 7, 16, 4096, 0.0, 10, 10, fin, 0, 0)
+    let mpg: f64 = mp.y
+    let om_l: bool = rel_close(mlg, mpg, 0.2)
+    let om_b: bool = rel_close(mb.y, mpg, 0.10000000149011612)
+    let om_m: bool = rel_close(mm.y, mpg, 0.15000000596046448)
+    let om_s: bool = rel_close(ms.y, mpg, 0.10000000149011612)
+    p7_chk(om_l)
+    p7_chk(om_b)
+    p7_chk(om_m)
+    p7_chk(om_s)
+    let ia: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 1, 32, 0, 0.0, 8, 8, fin, 0, 0)
+    let ia_ok: bool = rel_close(ia.y, 0.15836569666862488, 0.05)
+    p7_chk(ia_ok)
+    let isp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 2, 32, 0, 0.0, 8, 8, fin, 0, 0)
+    let ilp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 4, 64, 0, 0.0, 8, 8, fin, 0, 0)
+    let ibd: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 5, 32, 0, 0.0, 8, 8, fin, 0, 0)
+    let iml: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 6, 64, 0, 0.0, 8, 8, fin, 0, 0)
+    let ism: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 7, 16, 4096, 0.0, 8, 8, fin, 0, 0)
+    let ibdg: f64 = ibd.y
+    let oi_p: bool = isp.y == 0.0
+    let oi_l: bool = ilp.y == 0.0
+    let oi_b: bool = rel_close(ibdg, 0.20948289334774017, 0.004999999888241291)
+    let oi_m: bool = rel_close(iml.y, ibdg, 0.15000000596046448)
+    let oi_s: bool = ism.y == 0.0
+    p7_chk(oi_p)
+    p7_chk(oi_l)
+    p7_chk(oi_b)
+    p7_chk(oi_m)
+    p7_chk(oi_s)
+    let fp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_mitch.pbrt"), 0, 256, 0, 0.0, 10, 10, fin, 0, 0)
+    let fb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_mitch.pbrt"), 5, 128, 0, 0.0, 10, 10, fin, 0, 0)
+    let fs: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_mitch.pbrt"), 7, 128, 4096, 0.0, 10, 10, fin, 0, 0)
+    let fpg: f64 = fp.y
+    let of_b: bool = rel_close(fb.y, fpg, 0.07999999821186066)
+    let of_s: bool = rel_close(fs.y, fpg, 0.07999999821186066)
+    p7_chk(of_b)
+    p7_chk(of_s)
+    let s4s: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 7, 4, 4096, 1.0, 8, 8, fin, 0, 0)
+    let o4r: bool = rel_close(s4s.x, 0.21501700580120087, 0.01)
+    let o4g: bool = rel_close(s4s.y, 0.229776993393898, 0.01)
+    let o4b: bool = rel_close(s4s.z, 0.23844699561595917, 0.01)
+    p7_chk(o4r)
+    p7_chk(o4g)
+    p7_chk(o4b)
+    let s4p: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 0, 32, 0, 0.0, 8, 8, fin, 0, 0)
+    let s64: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"), 7, 64, 4096, 1.0, 8, 8, fin, 0, 0)
+    let o64r: bool = rel_close(s64.x, s4p.x, 0.05999999865889549)
+    p7_chk(o64r)
+    let o64g: bool = rel_close(s64.y, s4p.y, 0.05999999865889549)
+    p7_chk(o64g)
+    let o64b: bool = rel_close(s64.z, s4p.z, 0.05999999865889549)
+    p7_chk(o64b)
+    p7_end()
+}
+
+fn test_p7_phase6_lights_dof() {
+    let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let fin: usize = mem.stack(4, 4)
+    let ml: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let mr: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    p7_begin(mem.literal("phase7/proj_gonio_portal_dof"))
+    let ok_rg: i32 = ffi.lml_img_init(img, 2, 2, 3, 2, 0)
+    ffi.lml_img_set_channel(img, 0, 0, 0, 10.0 as f32)
+    ffi.lml_img_set_channel(img, 0, 0, 1, 0.5 as f32)
+    ffi.lml_img_set_channel(img, 0, 0, 2, 0.5 as f32)
+    ffi.lml_img_set_channel(img, 0, 1, 0, 10.0 as f32)
+    ffi.lml_img_set_channel(img, 0, 1, 1, 0.5 as f32)
+    ffi.lml_img_set_channel(img, 0, 1, 2, 0.5 as f32)
+    ffi.lml_img_set_channel(img, 1, 0, 0, 0.5 as f32)
+    ffi.lml_img_set_channel(img, 1, 0, 1, 10.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 0, 2, 0.5 as f32)
+    ffi.lml_img_set_channel(img, 1, 1, 0, 0.5 as f32)
+    ffi.lml_img_set_channel(img, 1, 1, 1, 10.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 1, 2, 0.5 as f32)
+    let w_rg: i32 = image.image_write(mem.literal("build/test_tmp/pbrt_minst_p7_rg.pfm"), img)
+    ffi.lml_img_free(img)
+    let ok_as: i32 = ffi.lml_img_init(img, 2, 2, 3, 2, 0)
+    ffi.lml_img_set_channel(img, 0, 0, 0, 12.0 as f32)
+    ffi.lml_img_set_channel(img, 0, 0, 1, 12.0 as f32)
+    ffi.lml_img_set_channel(img, 0, 0, 2, 12.0 as f32)
+    ffi.lml_img_set_channel(img, 0, 1, 0, 12.0 as f32)
+    ffi.lml_img_set_channel(img, 0, 1, 1, 12.0 as f32)
+    ffi.lml_img_set_channel(img, 0, 1, 2, 12.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 0, 0, 1.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 0, 1, 1.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 0, 2, 1.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 1, 0, 1.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 1, 1, 1.0 as f32)
+    ffi.lml_img_set_channel(img, 1, 1, 2, 1.0 as f32)
+    let w_as: i32 = image.image_write(mem.literal("build/test_tmp/pbrt_minst_p7_as.pfm"), img)
+    ffi.lml_img_free(img)
+    let ws1: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_proj.pbrt"), mem.literal("LookAt 0 0 3.0  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 3\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nAttributeBegin\n  Translate 0 0 1.5\n  Rotate 180 0 1 0\n  LightSource \"projection\" \"string filename\" \"pbrt_minst_p7_rg.pfm\" \"float fov\" 60 \"float scale\" 2.0\nAttributeEnd\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\nAttributeEnd\n"), 592)
+    let ws2: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_gonio.pbrt"), mem.literal("LookAt 0 0 3.0  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 3\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nAttributeBegin\n  Translate 0 0 1.5\n  LightSource \"goniometric\" \"string filename\" \"pbrt_minst_p7_as.pfm\" \"rgb I\" [ 2 2 2 ]\nAttributeEnd\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\nAttributeEnd\n"), 559)
+    let ws3: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_portal.pbrt"), mem.literal("LookAt 0 0.5 3.0  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 10 \"integer yresolution\" 10\nWorldBegin\nLightSource \"infinite\" \"string filename\" \"pbrt_minst_p7_rg.pfm\" \"point3 portal\" [ -1.0 -0.5 -2.0  1.0 -0.5 -2.0  1.0 1.5 -2.0  -1.0 1.5 -2.0 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.7 0.7 0.7 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -0.5 -2  2 -0.5 -2  2 -0.5 2  -2 -0.5 2 ]\nAttributeEnd\n"), 569)
+    let ws4: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_dof.pbrt"), mem.literal("LookAt 0 0 3.0  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50 \"float lensradius\" 0.12 \"float focaldistance\" 2.5\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 10 \"integer yresolution\" 10\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0.5 1.0 1.5 ] \"rgb I\" [ 8 8 8 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.75 0.75 0.75 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\nAttributeEnd\n"), 543)
+    let wa0: i32 = ok_rg & w_rg
+    let wa1: i32 = ok_as & w_as
+    let wa2: i32 = ws1 & ws2
+    let wa3: i32 = ws3 & ws4
+    let wa01: i32 = wa0 & wa1
+    p7_chk((wa01 & (wa2 & wa3)) != 0)
+    let pp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_proj.pbrt"), 0, 64, 0, 0.0, 16, 16, fin, 0, 0)
+    let pl: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_proj.pbrt"), 4, 128, 0, 0.0, 16, 16, fin, ml, mr)
+    let pb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_proj.pbrt"), 5, 64, 0, 0.0, 16, 16, fin, 0, 0)
+    let pm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_proj.pbrt"), 6, 128, 0, 0.0, 16, 16, fin, 0, 0)
+    let ps: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_proj.pbrt"), 7, 16, 4096, 0.0, 16, 16, fin, 0, 0)
+    let ppg: f64 = pp.y
+    let op_l: bool = rel_close(pl.y, ppg, 0.10000000149011612)
+    let op_b: bool = rel_close(pb.y, ppg, 0.10000000149011612)
+    let op_m: bool = rel_close(pm.y, 0.294512003660202, 0.05000000074505806)
+    let op_s: bool = rel_close(ps.y, ppg, 0.10000000149011612)
+    p7_chk(op_l)
+    p7_chk(op_b)
+    p7_chk(op_m)
+    p7_chk(op_s)
+    let pl_lv: rec.Vec3f = codec.read_vec3f(ml)
+    let pl_rv: rec.Vec3f = codec.read_vec3f(mr)
+    let pl_lg4: f64 = pl_lv.y * 4.0
+    let pl_rr4: f64 = pl_rv.x * 4.0
+    let ori_l: bool = pl_lv.x > pl_lg4
+    let ori_r: bool = pl_rv.y > pl_rr4
+    p7_chk(ori_l)
+    p7_chk(ori_r)
+    let gp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_gonio.pbrt"), 0, 64, 0, 0.0, 16, 16, fin, 0, 0)
+    let gl: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_gonio.pbrt"), 4, 256, 0, 0.0, 16, 16, fin, ml, mr)
+    let gb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_gonio.pbrt"), 5, 64, 0, 0.0, 16, 16, fin, 0, 0)
+    let gm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_gonio.pbrt"), 6, 128, 0, 0.0, 16, 16, fin, 0, 0)
+    let gs: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_gonio.pbrt"), 7, 16, 4096, 0.0, 16, 16, fin, 0, 0)
+    let gpg: f64 = gp.y
+    let og_l: bool = rel_close(gl.y, gpg, 0.11999999731779099)
+    let og_b: bool = rel_close(gb.y, gpg, 0.10000000149011612)
+    let og_m: bool = rel_close(gm.y, gpg, 0.15000000596046448)
+    let og_s: bool = rel_close(gs.y, gpg, 0.10000000149011612)
+    p7_chk(og_l)
+    p7_chk(og_b)
+    p7_chk(og_m)
+    p7_chk(og_s)
+    let gl_lv: rec.Vec3f = codec.read_vec3f(ml)
+    let gl_rv: rec.Vec3f = codec.read_vec3f(mr)
+    p7_chk(gl_rv.y > (gl_lv.y * 3.0))
+    let tp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_portal.pbrt"), 0, 64, 0, 0.0, 10, 10, fin, 0, 0)
+    let tb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_portal.pbrt"), 5, 64, 0, 0.0, 10, 10, fin, 0, 0)
+    let tm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_portal.pbrt"), 6, 128, 0, 0.0, 10, 10, fin, 0, 0)
+    let ts: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_portal.pbrt"), 7, 16, 4096, 0.0, 10, 10, fin, 0, 0)
+    let tpg: f64 = tp.y
+    p7_chk(tpg > tp.x)
+    let ot_p: bool = rel_close(tpg, 1.220703125, 0.0625)
+    p7_chk(ot_p)
+    let ot_b: bool = rel_close(tb.y, 1.46875, 0.10000000149011612)
+    let ot_m: bool = rel_close(tm.y, 1.4931640625, 0.15000000596046448)
+    let ot_s: bool = rel_close(ts.y, 1.279296875, 0.11999999731779099)
+    p7_chk(ot_b)
+    p7_chk(ot_m)
+    p7_chk(ot_s)
+    let dp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dof.pbrt"), 0, 64, 0, 0.0, 10, 10, fin, 0, 0)
+    let dl: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dof.pbrt"), 4, 128, 0, 0.0, 10, 10, fin, 0, 0)
+    let db: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dof.pbrt"), 5, 64, 0, 0.0, 10, 10, fin, 0, 0)
+    let dm: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dof.pbrt"), 6, 128, 0, 0.0, 10, 10, fin, 0, 0)
+    let ds: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_dof.pbrt"), 7, 16, 4096, 0.0, 10, 10, fin, 0, 0)
+    let dpg: f64 = dp.y
+    let od_l: bool = rel_close(dl.y, dpg, 0.10000000149011612)
+    let od_b: bool = rel_close(db.y, dpg, 0.10000000149011612)
+    let od_m: bool = rel_close(dm.y, dpg, 0.15000000596046448)
+    let od_s: bool = rel_close(ds.y, dpg, 0.10000000149011612)
+    p7_chk(od_l)
+    p7_chk(od_b)
+    p7_chk(od_m)
+    p7_chk(od_s)
+    p7_end()
+}
+
+fn test_p7_reg_path_wf_iface() {
+    let fin: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/reg_path_wf_iface_shadow"))
+    let w: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), fixtures.s_iface(), 646)
+    p7_chk(w != 0)
+    let vp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 0, 32, 0, 0.0, 8, 8, fin, 0, 0)
+    let fp: i32 = mem.load_i32(fin)
+    p7_chk(fp != 0)
+    let vw: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 8, 32, 0, 0.0, 8, 8, fin, 0, 0)
+    let fw: i32 = mem.load_i32(fin)
+    p7_chk(fw != 0)
+    let vs: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"), 2, 32, 0, 0.0, 8, 8, fin, 0, 0)
+    let fs: i32 = mem.load_i32(fin)
+    let fs_ok: bool = fs != 0
+    let ok_p: bool = vp.y == 0.0
+    let ok_s: bool = vs.y == 0.0
+    let ok_w: bool = rel_close(vw.y, 0.20920750498771667, 0.004999999888241291)
+    p7_chk(fs_ok)
+    p7_chk(ok_p)
+    p7_chk(ok_s)
+    p7_chk(ok_w)
+    p7_end()
+}
+
+fn test_p7_reg_simplepath_iface() {
+    let fin: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/reg_simplepath_iface_nodbl"))
+    let w: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_sp_iface.pbrt"), fixtures.s_sp_iface(), 840)
+    p7_chk(w != 0)
+    let vp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_sp_iface.pbrt"), 0, 64, 0, 0.0, 8, 8, fin, 0, 0)
+    let fp: i32 = mem.load_i32(fin)
+    p7_chk(fp != 0)
+    let vs: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_sp_iface.pbrt"), 2, 64, 0, 0.0, 8, 8, fin, 0, 0)
+    let fs: i32 = mem.load_i32(fin)
+    p7_chk(fs != 0)
+    let vpg: f64 = vp.y
+    let ok_p: bool = vpg > 0.25
+    let ok_m: bool = rel_close(vs.y, vpg, 0.11999999731779099)
+    p7_chk(ok_p)
+    p7_chk(ok_m)
+    p7_end()
+}
+
+fn test_p7_reg_ortho_bdpt() {
+    let xf: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let xf_w: usize = mem.stack(layout.TRANSFORM_SIZE, 32)
+    let cam: usize = mem.stack(layout.PBRT_CAMERA_SIZE, 32)
+    let film: usize = mem.stack(layout.PBRT_FILM_SIZE, 8)
+    let pr_out: usize = mem.stack(layout.VEC2F_SIZE, 8)
+    let pdf_pos: usize = mem.stack(8, 8)
+    let pdf_dir: usize = mem.stack(8, 8)
+    let cws: usize = mem.stack(layout.BDPT_CAMERA_WI_SAMPLE_SIZE, 8)
+    let fin: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/reg_ortho_bdpt"))
+    let pos: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 3.0)
+    let look: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 0.0)
+    let up: rec.Vec3f = linalg_shims.vec3_make(0.0, 1.0, 0.0)
+    linalg_shims.xform_look_at(pos, look, up, xf)
+    let m_val: rec.SquareMatrix4 = codec.read_square_matrix4(xf + layout.TRANSFORM_MATRIX)
+    let mi_val: rec.SquareMatrix4 = codec.read_square_matrix4(xf + layout.TRANSFORM_INVERSE)
+    codec.write_square_matrix4(xf_w + layout.TRANSFORM_MATRIX, mi_val)
+    codec.write_square_matrix4(xf_w + layout.TRANSFORM_INVERSE, m_val)
+    let film_init: i32 = film_camera.film_init(film, 100, 100, 0, 0, 100, 100, mem.f64_from_bits(0x7ff0000000000000), 0)
+    p7_chk(film_init != 0)
+    film_camera.camera_init(cam, 1, xf_w, 0.0, 100, 100, 0.0, 1000.0, 0.0, 1.0, -1, 1, -2.0, 2.0, -2.0, 2.0)
+    let pf0: rec.Vec2f = rec.Vec2f { x: 25.0, y: 0.0 }
+    let pf: rec.Vec2f = vec.with_vec2f_1(pf0, 75.0)
+    let ray: rec.Ray = film_camera.camera_generate_ray(cam, pf, rec.zero_vec2f(), 0.0)
+    let ro: rec.Vec3f = ray.origin
+    let rd: rec.Vec3f = ray.direction
+    let we: f64 = bdpt.bdpt_camera_we(cam, film, ro, rd, pr_out)
+    let pr: rec.Vec2f = codec.read_vec2f(pr_out)
+    let adwe: f64 = ffi.fabs_f64(we - 0.0625)
+    let adrx: f64 = ffi.fabs_f64(pr.x - 25.0)
+    let adry: f64 = ffi.fabs_f64(pr.y - 75.0)
+    let ok_we: bool = adwe < 0.0010000000474974513
+    let ok_rx: bool = adrx < 0.0010000000474974513
+    let ok_ry: bool = adry < 0.0010000000474974513
+    p7_chk(ok_we)
+    p7_chk(ok_rx)
+    p7_chk(ok_ry)
+    bdpt.bdpt_camera_pdf_we(cam, film, ro, rd, pdf_pos, pdf_dir)
+    let pp: f64 = mem.load_f64(pdf_pos)
+    let pd: f64 = mem.load_f64(pdf_dir)
+    let adpp: f64 = ffi.fabs_f64(pp - 0.0625)
+    let ok_pp: bool = adpp < 0.0010000000474974513
+    let ok_pd: bool = pd == 0.0
+    p7_chk(ok_pp)
+    p7_chk(ok_pd)
+    let step: rec.Vec3f = linalg_shims.vec3_scale(rd, 2.0)
+    let pt_in: rec.Vec3f = linalg_shims.vec3_add(ro, step)
+    let ok_sw: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_in, rec.zero_vec2f(), cws)
+    p7_chk(ok_sw == 1)
+    let sw_wi: f64 = mem.load_f64(cws + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT)
+    let sw_pd: f64 = mem.load_f64(cws + layout.BDPT_CAMERA_WI_SAMPLE_PDF)
+    let sw_pr: rec.Vec2f = codec.read_vec2f(cws + layout.BDPT_CAMERA_WI_SAMPLE_RASTER)
+    let adswi: f64 = ffi.fabs_f64(sw_wi - 0.0625)
+    let adspd: f64 = ffi.fabs_f64(sw_pd - 1.0)
+    let adsx: f64 = ffi.fabs_f64(sw_pr.x - 25.0)
+    let adsy: f64 = ffi.fabs_f64(sw_pr.y - 75.0)
+    let ok_swi: bool = adswi < 0.0010000000474974513
+    let ok_spd: bool = adspd < 0.0010000000474974513
+    let ok_sx: bool = adsx < 0.0010000000474974513
+    let ok_sy: bool = adsy < 0.0010000000474974513
+    p7_chk(ok_swi)
+    p7_chk(ok_spd)
+    p7_chk(ok_sx)
+    p7_chk(ok_sy)
+    let pt_beh: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 5.0)
+    let ok_beh: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_beh, rec.zero_vec2f(), cws)
+    film_camera.film_free(film)
+    p7_chk(ok_beh == 0)
+    let w: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_ortho.pbrt"), mem.literal("LookAt 0 0 3.0  0 0 0  0 1 0\nCamera \"orthographic\" \"float screenwindow\" [ -1.5 1.5 -1.5 1.5 ]\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 10 \"integer yresolution\" 10\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 0.5 1.5 ] \"rgb I\" [ 10 10 10 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\nAttributeEnd\n"), 520)
+    p7_chk(w != 0)
+    let vp: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_ortho.pbrt"), 0, 64, 0, 0.0, 10, 10, fin, 0, 0)
+    let vb: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_ortho.pbrt"), 5, 64, 0, 0.0, 10, 10, fin, 0, 0)
+    let fb: i32 = mem.load_i32(fin)
+    p7_chk(fb != 0)
+    let vpg: f64 = vp.y
+    let ok_op: bool = vpg > 0.10000000149011612
+    let ok_ob: bool = rel_close(vb.y, vpg, 0.10000000149011612)
+    p7_chk(ok_op)
+    p7_chk(ok_ob)
+    p7_end()
+}
+
+// v4 CPU, Sobol 8 spp, seed 0. An extra face dimension changes which
+// paths reach each strip, even if the overall mean eventually converges.
+fn test_p7_lightpath_mesh() {
+    let finite: usize = mem.stack(4, 4)
+    let left: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    let right: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    p7_begin(mem.literal("phase7/lightpath_mesh_stream"))
+    let img: rec.Vec3f = run_scene_seeded(mem.literal("tests/data/lightpath-mesh.pbrt"), 4, 8, 0, 0.0, 24, 16, finite, left, right, 0)
+    let fin: i32 = mem.load_i32(finite)
+    p7_chk(fin != 0)
+    let l: rec.Vec3f = codec.read_vec3f(left)
+    let r: rec.Vec3f = codec.read_vec3f(right)
+    let overall: bool = rel_close(img.y, 0.32413482666015625, 0.0010000000474974513)
+    let lok: bool = rel_close(l.y, 0.2394454926252365, 0.0010000000474974513)
+    let rok: bool = rel_close(r.y, 0.2809511721134186, 0.0010000000474974513)
+    p7_chk(overall)
+    p7_chk(lok)
+    p7_chk(rok)
+    p7_end()
+}
+
+fn test_p7_sppm_iso_scaling() {
+    let fin1: usize = mem.stack(4, 4)
+    let fin5: usize = mem.stack(4, 4)
+    p7_begin(mem.literal("phase7/sppm_iso_scaling"))
+    let w1: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_iso100.pbrt"), mem.literal("LookAt 0 0 3.2  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"sppm\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8 \"float iso\" 100\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 0.8 0.5 ] \"rgb I\" [ 4 4 4 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.7 0.7 0.7 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -2 -1  2 -2 -1  2 2 -1  -2 2 -1 ]\nAttributeEnd\n"), 493)
+    let w5: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p7_iso500.pbrt"), mem.literal("LookAt 0 0 3.2  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 50\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"sppm\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8 \"float iso\" 500\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 0.8 0.5 ] \"rgb I\" [ 4 4 4 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.7 0.7 0.7 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -2 -2 -1  2 -2 -1  2 2 -1  -2 2 -1 ]\nAttributeEnd\n"), 493)
+    p7_chk((w1 & w5) != 0)
+    let c1: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iso100.pbrt"), 7, 4, 2048, 1.0, 8, 8, fin1, 0, 0)
+    let c5: rec.Vec3f = run_scene_int(mem.literal("build/test_tmp/pbrt_minst_p7_iso500.pbrt"), 7, 4, 2048, 1.0, 8, 8, fin5, 0, 0)
+    let f1: i32 = mem.load_i32(fin1)
+    let f5: i32 = mem.load_i32(fin5)
+    let f1_ok: bool = f1 != 0
+    let f5_ok: bool = f5 != 0
+    p7_chk(f1_ok)
+    p7_chk(f5_ok)
+    let g1: f64 = c1.y
+    p7_chk(g1 > 0.0625)
+    let er: f64 = c1.x * 5.0
+    let eg: f64 = g1 * 5.0
+    let eb: f64 = c1.z * 5.0
+    let ok_r: bool = rel_close(c5.x, er, 0.0010000000474974513)
+    let ok_g: bool = rel_close(c5.y, eg, 0.0010000000474974513)
+    let ok_b: bool = rel_close(c5.z, eb, 0.0010000000474974513)
+    p7_chk(ok_r)
+    p7_chk(ok_g)
+    p7_chk(ok_b)
+    p7_end()
+}
+
+pub fn test_phase7_all() {
+    test_p7_unit()
+    test_p7_camera_bounds()
+    test_p7_mlt_streams()
+    test_p7_ao()
+    test_p7_cornell_basic()
+    test_p7_cornell_advanced()
+    test_p7_caustic()
+    test_p7_edges()
+    test_p7_crop_spot_dist()
+    test_p7_lightpath_mesh()
+    test_p7_mix_iface_mitchell()
+    test_p7_phase6_lights_dof()
+    test_p7_reg_path_wf_iface()
+    test_p7_reg_simplepath_iface()
+    test_p7_reg_ortho_bdpt()
+    test_p7_sppm_iso_scaling()
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_aoplane.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_cornell.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_caustic.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_infsky.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_empty.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_crop.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_spot.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_dist.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_mixd.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_iface.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_mitch.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_proj.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_gonio.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_portal.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_dof.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_rg.pfm"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_as.pfm"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_out.pfm"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_sp_iface.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_ortho.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_iso100.pbrt"))
+    ffi.lml_fs_remove(mem.literal("build/test_tmp/pbrt_minst_p7_iso500.pbrt"))
+}

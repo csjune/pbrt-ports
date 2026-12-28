@@ -1,0 +1,106 @@
+use abi.codec
+use abi.layout
+use abi.records as rec
+use numeric.lanes as vec
+use numeric.linalg_shims
+use numeric.spectrum
+use render.materials
+use render.procedural
+use std.native as mem
+
+// RGB-to-spectrum reconstruction is nonlinear. Resolve a child's own source
+// color space before interpolation, including nested checker/mix/scale DAGs.
+fn child_albedo(texs: usize, parent: i32, id: i32, space: usize, fallback: rec.Vec3f, p: rec.Vec3f, n: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, face_idx: i32, lams: rec.F64x4) -> rec.F64x4 {
+    if !(id as u32 < parent as u32) {
+        let color: rec.F64x4 = materials.albedo_in_space(space, fallback, lams)
+        return color
+    }
+    let slot: usize = texs + id as usize * layout.PBRT_TEXTURE_SIZE + layout.PBRT_TEXTURE_RGB_SPACE
+    let cs: usize = spectrum.rgb_source_space(slot)
+    let r: rec.F64x4 = texture_albedo(texs, id, cs, fallback, p, n, uv, footprint, face_idx, lams)
+    return r
+}
+
+pub fn texture_albedo(texs: usize, tid: i32, space: usize, fallback: rec.Vec3f, p: rec.Vec3f, n: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, face_idx: i32, lams: rec.F64x4) -> rec.F64x4 {
+    let have: bool = texs != 0
+    var color: rec.Vec3f = rec.zero_vec3f()
+    if have && (tid >= 0) {
+        let tp: usize = texs + tid as usize * layout.PBRT_TEXTURE_SIZE
+        let kind: i32 = mem.load_i32(tp)
+        if (kind - 3) as u32 <= 2 as u32 {
+            let d: usize = mem.load_usize(tp + layout.PBRT_TEXTURE_EXTRA)
+            if d != 0 {
+                let a: i32 = mem.load_i32(d)
+                let b: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_B)
+                let a0: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C0)
+                let b0: rec.Vec3f = codec.read_vec3f(d + layout.PBRT_PROC_TEX_DATA_C1)
+                var w: f64 = 0.0
+                match kind {
+                    4 => {
+                        let k: f64 = procedural.eval_child_float(texs, b, b0.x, p, n, uv, footprint, face_idx, tid)
+                        if k == 0.0 {
+                            return rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+                        }
+                        if a as u32 < tid as u32 {
+                            let child_ptr: usize = texs + a as usize * layout.PBRT_TEXTURE_SIZE
+                            let child_kind: i32 = mem.load_i32(child_ptr)
+                            if child_kind == 1 {
+                                var visit_scale_rgb: bool = false
+                                if b as u32 < tid as u32 {
+                                    let factor_type: i32 = mem.load_i32(texs + b as usize * layout.PBRT_TEXTURE_SIZE)
+                                    if factor_type == 0 {
+                                        visit_scale_rgb = true
+                                    }
+                                } else {
+                                    visit_scale_rgb = true
+                                }
+                                if visit_scale_rgb {
+                                    let image_space: usize = spectrum.rgb_source_space(child_ptr + layout.PBRT_TEXTURE_RGB_SPACE)
+                                    let raw: rec.Vec3f = procedural.proc_tex_eval_rec(texs, a, p, n, uv, footprint, face_idx)
+                                    let scaled_rgb: rec.Vec3f = linalg_shims.vec3_scale(raw, k)
+                                    let image_spec: rec.F64x4 = materials.albedo_in_space(image_space, scaled_rgb, lams)
+                                    return image_spec
+                                }
+                            }
+                        }
+                        let base: rec.F64x4 = child_albedo(texs, tid, a, space, a0, p, n, uv, footprint, face_idx, lams)
+                        let k0: rec.F64x4 = rec.F64x4 { x: k, y: 0.0, z: 0.0, w: 0.0 }
+                        let k4: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(k0, rec.zero_f64x4())
+                        return vec.fmul_f64x4(k4, base)
+                    }
+                    5 => {
+                        let c: i32 = mem.load_i32(d + layout.PBRT_PROC_TEX_DATA_TEX_C)
+                        let c0: f64 = mem.load_f64(d + layout.PBRT_PROC_TEX_DATA_P0)
+                        let amount: f64 = procedural.eval_child_float(texs, c, c0, p, n, uv, footprint, face_idx, tid)
+                        w = amount
+                    }
+                    _ => {
+                        let weight: f64 = procedural.checker_weight(tp, d, p, uv, footprint)
+                        w = weight
+                    }
+                }
+                var first: rec.F64x4 = rec.zero_f64x4()
+                if w == 1.0 {
+                    first = rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+                } else {
+                    let ca: rec.F64x4 = child_albedo(texs, tid, a, space, a0, p, n, uv, footprint, face_idx, lams)
+                    if w == 0.0 {
+                        return ca
+                    }
+                    first = ca
+                }
+                let cb: rec.F64x4 = child_albedo(texs, tid, b, space, b0, p, n, uv, footprint, face_idx, lams)
+                let w0: rec.F64x4 = rec.F64x4 { x: w, y: 0.0, z: 0.0, w: 0.0 }
+                let w4: rec.F64x4 = vec.swizzle_f64x4_0_0_0_0(w0, rec.zero_f64x4())
+                let x: rec.F64x4 = vec.fmul_f64x4(vec.fsub_f64x4(rec.F64x4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, w4), first)
+                return vec.fadd_f64x4(x, vec.fmul_f64x4(w4, cb))
+            }
+        }
+        let rgb: rec.Vec3f = procedural.proc_tex_eval_rec(texs, tid, p, n, uv, footprint, face_idx)
+        color = rgb
+    } else {
+        color = fallback
+    }
+    let spec: rec.F64x4 = materials.albedo_in_space(space, color, lams)
+    return spec
+}

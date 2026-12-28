@@ -1,0 +1,71 @@
+{
+  "name": "pbrt-minst",
+  "version": "0.1.0",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "windows-x86_64",
+    "windows-aarch64",
+    "macos-aarch64"
+  ],
+  "optLevel": "O3",
+  "sources": [
+    "src/app.ll"
+  ],
+  "dependencies": {
+    "lml/core": "github:lml-pkg/lml-std@main#core",
+    "lml/fs": "github:lml-pkg/lml-std@main#fs",
+    "lml/math": "github:lml-pkg/lml-std@main#math",
+    "lml/thread": "github:lml-pkg/lml-std@main#thread",
+    "lml/compress": "github:lml-pkg/lml-std@main#compress",
+    "lml/cli": "github:lml-pkg/lml-std@main#cli",
+    "lml-ext/linalg": "github:lml-pkg/lml-ext@main#linalg",
+    "lml-ext/color": "github:lml-pkg/lml-ext@main#color",
+    "lml-ext/img": "github:lml-pkg/lml-ext@main#img",
+    "lml-ext/exr": "github:lml-pkg/lml-ext@main#exr",
+    "lml-ext/imgproc": "github:lml-pkg/lml-ext@main#imgproc",
+    "lml-ext/ply": "github:lml-pkg/lml-ext@main#ply",
+    "lml/net": "github:lml-pkg/lml-std@main#net",
+    "lml-ext/sampling": "github:lml-pkg/lml-ext@main#sampling",
+    "lml-ext/nanovdb": "github:lml-pkg/lml-ext@main#nanovdb",
+    "lml-ext/ptex": "github:lml-pkg/lml-ext@main#ptex",
+    "lml-ext/mesh": "github:lml-pkg/lml-ext@main#mesh",
+    "lml/test": "github:lml-pkg/lml-std@main#test",
+    "lml/json": "github:lml-pkg/lml-std@main#json"
+  },
+  "targets": {
+    "linux": {
+      "entry": "_start",
+      "out": "build/pbrt"
+    },
+    "linux-x86_64": {
+      "sources": [
+        "runtime/entry_linux_x64.ll"
+      ]
+    },
+    "linux-aarch64": {
+      "sources": [
+        "runtime/entry_linux_arm64.ll"
+      ]
+    },
+    "windows": {
+      "subsystem": "console",
+      "entry": "mainCRTStartup",
+      "out": "build/pbrt.exe",
+      "sources": [
+        "runtime/entry_win.ll"
+      ],
+      "winLibs": [
+        "kernel32.lib",
+        "ws2_32.lib"
+      ]
+    },
+    "macos": {
+      "entry": "main",
+      "out": "build/pbrt",
+      "sources": [
+        "runtime/entry_macos_arm64.ll"
+      ]
+    }
+  }
+}

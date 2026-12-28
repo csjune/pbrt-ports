@@ -204,7 +204,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                     if visit_uvd_approx {
                         let has_md: bool = cam_md != 0
                         if (has_tex && has_diffs_cfg) && has_md {
-                            let uvd_a: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_li, cam_md, diff_scale, si)
+                            let uvd_a: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_li, ray0.time, cam_md, diff_scale, si)
                             uv_diffs = uvd_a
                             can_carry = false
                         } else {
@@ -223,10 +223,10 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                         let approx_vis: bool = cam_md != 0
                         let fallback: bool = !can_carry && approx_vis
                         if fallback {
-                            film_camera.si_position_diffs(cam_li, cam_md, diff_scale, si, ray_diff)
+                            film_camera.si_position_diffs(cam_li, ray0.time, cam_md, diff_scale, si, ray_diff)
                         }
                         let have_dp: bool = can_carry || fallback
-                        gbuffer.visible_capture(visible, sc + layout.PBRT_SCENE_FILM, cam_li, si, ray_diff, have_dp, mats, mat_id, textures, uv_diffs, lams)
+                        gbuffer.visible_capture(visible, sc + layout.PBRT_SCENE_FILM, cam_li, ray0.time, si, ray_diff, have_dp, mats, mat_id, textures, uv_diffs, lams)
                         if hit_max {
                             exit_bounce_loop = 1
                             break

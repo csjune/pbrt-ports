@@ -852,7 +852,7 @@ fn t_p6_cam_lights() {
     let w_persp: f64 = mem.load_f64(w_a)
     p6_check(w_persp == 1.0)
     let pt_in: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 3.0)
-    let cwi: rec.RealisticCameraWiSample = realistic_cam.realistic_camera_sample_wi(cam, pt_in, ul)
+    let cwi: rec.RealisticCameraWiSample = realistic_cam.realistic_camera_sample_wi(cam, 0.0, pt_in, ul)
     let kc0: bool = cwi.valid == 1
     let kc1: bool = cwi.we > 0.0
     let kc2: bool = cwi.pdf > 0.0
@@ -860,7 +860,7 @@ fn t_p6_cam_lights() {
     p6_check(kc1)
     p6_check(kc2)
     let fwd: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 1.0)
-    realistic_cam.realistic_camera_pdf_we(cam, fwd, pdf_p, pdf_d)
+    realistic_cam.realistic_camera_pdf_we(cam, 0.0, fwd, pdf_p, pdf_d)
     let pd_v: f64 = mem.load_f64(pdf_d)
     p6_check(pd_v > 0.0)
     ffi.lml_img_init(img, 4, 4, 3, 2, 0)

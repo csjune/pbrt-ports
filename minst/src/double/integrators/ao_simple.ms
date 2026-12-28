@@ -325,7 +325,7 @@ fn simplepath_li_ex(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp:
         }
         if visit_fallback {
             if cam_md != 0 {
-                let uv_approx: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_li, cam_md, scale, si)
+                let uv_approx: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_li, ray0.time, cam_md, scale, si)
                 uvd = uv_approx
             } else {
                 uvd = rec.zero_texture_diffs()
@@ -979,7 +979,8 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
     if !((l_ok0 && l_ok0b) && l_ok1) {
         return
     }
-    film_camera.sampler_get_1d(samp)
+    // Light tracing samples the shutter once before sampling emission.
+    let path_time = film_camera.camera_sample_time(cam, film_camera.sampler_get_1d(samp))
     let ul0: rec.Vec2f = film_camera.sampler_get_2d(samp)
     let ul1: rec.Vec2f = film_camera.sampler_get_2d(samp)
     let lt: usize = lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE
@@ -1005,7 +1006,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
     let has_n: bool = le_hn != 0
     if has_n {
         let u_c0: rec.Vec2f = film_camera.sampler_get_2d(samp)
-        let ok_c0: i32 = bdpt.bdpt_camera_sample_wi(cam, film, le_p, u_c0, cs)
+        let ok_c0: i32 = bdpt.bdpt_camera_sample_wi(cam, film, path_time, le_p, u_c0, cs)
         if ok_c0 != 0 {
             let c0_wi: f64 = mem.load_f64(cs)
             let c0_dir: rec.Vec3f = codec.read_vec3f(cs + layout.BDPT_CAMERA_WI_SAMPLE_WI)
@@ -1117,7 +1118,7 @@ fn lightpath_eval_sample(sc: usize, power_ls: usize, crop_scale: f64, samp: usiz
                     let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, rec.zero_texture_diffs())
                     if is_d == 0 {
                         let u_c: rec.Vec2f = film_camera.sampler_get_2d(samp)
-                        let ok_c: i32 = bdpt.bdpt_camera_sample_wi(cam, film, si_p, u_c, cs)
+                        let ok_c: i32 = bdpt.bdpt_camera_sample_wi(cam, film, path_time, si_p, u_c, cs)
                         if ok_c != 0 {
                             let c_wi: f64 = mem.load_f64(cs)
                             let c_dir: rec.Vec3f = codec.read_vec3f(cs + layout.BDPT_CAMERA_WI_SAMPLE_WI)

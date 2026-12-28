@@ -6,6 +6,7 @@ use formats.image
 use formats.image_io
 use formats.nanovdb
 use formats.ptex
+use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -1943,55 +1944,20 @@ fn cur_state(ctx: usize) -> usize {
     return st
 }
 
-// v4 accumulates each scene matrix product with FMA in column order.
-// The rounded matrix determines both the vertices and the next CTM.
-fn scene_matrix_product(a: usize, b: usize, out: usize) {
-    var i: i64 = 0
-    loop {
-        let arow: rec.F32x4 = codec.read_f32x4(a + i as usize * 16)
-        var k: i64 = 0
-        var acc: rec.F32x4 = rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
-        var sum: rec.F32x4 = rec.zero_f32x4()
-        loop {
-            let v: rec.F32x4 = rec.F32x4 { x: vec.at_f32x4(arow, k as i32), y: 0.0, z: 0.0, w: 0.0 }
-            let scale: rec.F32x4 = vec.swizzle_f32x4_0_0_0_0(v, rec.zero_f32x4())
-            let brow: rec.F32x4 = codec.read_f32x4(b + k as usize * 16)
-            sum = ffi.fma_v4f32(scale, brow, acc)
-            let knext: i64 = k + 1
-            if knext == 4 {
-                break
-            }
-            k = knext
-            acc = sum
-        }
-        codec.write_f32x4(out + i as usize * 16, sum)
-        let inext: i64 = i + 1
-        if inext == 4 {
-            break
-        }
-        i = inext
-    }
-}
-
-fn scene_compose(a: usize, b: usize, out: usize) {
-    scene_matrix_product(a, b, out)
-    scene_matrix_product(b + layout.TRANSFORM_INVERSE, a + layout.TRANSFORM_INVERSE, out + layout.TRANSFORM_INVERSE)
-}
-
 fn ctm_concat(ctx: usize, t: usize) {
     let tmp: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
     let st: usize = cur_state(ctx)
     let bits: i32 = mem.load_i32(st + layout.PBRT_GFX_STATE_ACTIVE_TRANSFORMS)
     if (bits & 1) != 0 {
         let ctm: usize = st + layout.PBRT_GFX_STATE_TRANSFORM
-        scene_compose(ctm, t, tmp)
+        animated.compose(ctm, t, tmp)
         mem.copy(ctm, tmp, layout.TRANSFORM_SIZE as i64 as usize)
     }
     if !((bits & 2) != 0) {
         return
     }
     let ctm_e: usize = st + layout.PBRT_GFX_STATE_END_TRANSFORM
-    scene_compose(ctm_e, t, tmp)
+    animated.compose(ctm_e, t, tmp)
     mem.copy(ctm_e, tmp, layout.TRANSFORM_SIZE as i64 as usize)
 }
 
@@ -2672,24 +2638,47 @@ pub fn render_space_for_name(name: usize) -> i32 {
 // A Camera fixes its frame at declaration. A later Option changes the next
 // Camera only. The graphics state and named coordinate systems stay in
 // world space, and each medium keeps its own declaration-time transform.
-fn snapshot_render_space(ctx: usize) {
-    let wfr_p: usize = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER
-    let cwfc_p: usize = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA
-    let orig_p: usize = ctx + layout.PBRT_PARSE_CTX_RENDER_ORIGIN
-    let rcs: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_RENDER_SPACE)
-    if rcs == RENDER_WORLD {
-        linalg_shims.xform_identity(wfr_p)
-        codec.write_vec3f(orig_p, rec.zero_vec3f())
-        return
+fn snapshot_render_space(ctx: usize, state: usize) -> bool {
+    let start = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA
+    let finish = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let c0 = state + layout.PBRT_GFX_STATE_TRANSFORM
+    let c1 = state + layout.PBRT_GFX_STATE_END_TRANSFORM
+    mem.copy(start, c0 + layout.TRANSFORM_INVERSE, layout.SQUARE_MATRIX4_SIZE)
+    mem.copy(start + layout.TRANSFORM_INVERSE, c0, layout.SQUARE_MATRIX4_SIZE)
+    mem.copy(finish, c1 + layout.TRANSFORM_INVERSE, layout.SQUARE_MATRIX4_SIZE)
+    mem.copy(finish + layout.TRANSFORM_INVERSE, c1, layout.SQUARE_MATRIX4_SIZE)
+    if !coordsys_set(ctx, mem.literal("camera"), start, finish) {
+        return false
     }
-    let is_cam: bool = rcs == RENDER_CAMERA
-    let cam_o: rec.Vec3f = linalg_shims.mat4_apply_point(cwfc_p + layout.TRANSFORM_MATRIX, rec.zero_vec3f())
-    codec.write_vec3f(orig_p, cam_o)
-    if is_cam {
-        mem.copy(wfr_p, cwfc_p, layout.TRANSFORM_SIZE as i64 as usize)
-        return
+    let t0 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_TRANSFORM_START_TIME)
+    let t1 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_TRANSFORM_END_TIME)
+    let mode = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_RENDER_SPACE)
+    let frame = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER
+    let world = mem.stack(animated.SIZE, 16)
+    let render = mem.stack(animated.SIZE, 16)
+    if !animated.init(world, start, finish, t0, t1) || !animated.camera_frame(world, mode, render, frame) {
+        args_log.err_value(mem.literal("Camera transform cannot be decomposed.\n"))
+        return false
     }
-    linalg_shims.xform_translate(cam_o, wfr_p)
+
+    // Most stationary cameras require only the original inline transform.
+    // Camera-space rendering also needs the frame's rotation for world output.
+    var motion: usize = 0
+    if mode == RENDER_CAMERA || animated.differs(start, finish) {
+        motion = ffi.lml_alloc((animated.SIZE + layout.TRANSFORM_SIZE) as i64)
+        if motion == 0 {
+            return false
+        }
+        mem.copy(motion, render, animated.SIZE)
+        mem.copy(motion + animated.SIZE, frame, layout.TRANSFORM_SIZE)
+    }
+    let previous = ctx + layout.PBRT_PARSE_CTX_CAMERA_MOTION
+    ffi.lml_free(mem.load_usize(previous))
+    mem.store_usize(previous, motion)
+    let origin = linalg_shims.mat4_apply_point(frame, rec.zero_vec3f())
+    codec.write_vec3f(ctx + layout.PBRT_PARSE_CTX_RENDER_ORIGIN, origin)
+    mem.store_i32(ctx + layout.PBRT_PARSE_CTX_CAMERA_MEDIUM, mem.load_i32(state + layout.PBRT_GFX_STATE_OUTSIDE_MEDIUM))
+    return true
 }
 
 fn render_origin(ctx: usize) -> rec.Vec3f {
@@ -2702,7 +2691,7 @@ fn render_transform(ctx: usize, world_from_local: usize, out: usize) {
     let wfr_p: usize = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER
     mem.copy(rfw + layout.TRANSFORM_MATRIX, wfr_p + layout.TRANSFORM_INVERSE, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
     mem.copy(rfw + layout.TRANSFORM_INVERSE, wfr_p + layout.TRANSFORM_MATRIX, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
-    scene_compose(rfw, world_from_local, out)
+    animated.compose(rfw, world_from_local, out)
 }
 
 // Match pbrt-v4 BasicSceneBuilder::RenderFromObject: compute m = renderFromWorld * ctm
@@ -2723,10 +2712,17 @@ fn render_object_transform(ctx: usize, world_from_local: usize, out: usize) {
 fn instance_transform(ctx: usize, world_from_instance: usize, out: usize) {
     let base: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
     render_object_transform(ctx, world_from_instance, base)
-    scene_compose(base, ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER, out)
+    animated.compose(base, ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER, out)
 }
 
 fn commit_camera_film(ctx: usize) -> i32 {
+    let cs0 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_OPEN)
+    let cs1 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_CLOSE)
+    let exposure = cs1 - cs0
+    if !(exposure > 0.0) {
+        args_log.err_value(mem.literal("Camera shutter does not open. shutterclose must exceed shutteropen.\n"))
+        return 0
+    }
     let render_from_camera: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
     let sc: usize = mem.load_usize(ctx)
     let f_hc: usize = ctx + layout.PBRT_PARSE_CTX_HAS_CROP
@@ -2849,8 +2845,6 @@ fn commit_camera_film(ctx: usize) -> i32 {
     let cfov: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_CAMERA_FOV)
     let clr: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_LENS_RADIUS)
     let cfd: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FOCAL_DISTANCE)
-    let cs0: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_OPEN)
-    let cs1: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SHUTTER_CLOSE)
     let cm: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_CAMERA_MEDIUM)
     let chsw: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_HAS_SCREEN_WINDOW)
     let csw0: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_X0)
@@ -2858,15 +2852,18 @@ fn commit_camera_film(ctx: usize) -> i32 {
     let csw2: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y0)
     let csw3: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_SCREEN_Y1)
     let f_iso_v: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_FILM_ISO)
-    let exp_t0: f32 = cs1 - cs0
-    let exp_t: f32 = if exp_t0 > 0.0 as f32 { exp_t0 } else { 1.0 as f32 }
-    film_camera.film_set_imaging_ratio(sc_film, (exp_t * f_iso_v) / 100.0 as f32)
+    film_camera.film_set_imaging_ratio(sc_film, (exposure * f_iso_v) / 100.0)
     let f_wb_v: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_WHITE_BALANCE)
     film_camera.film_set_whitebalance(sc_film, f_wb_v)
     let f_sid_v: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_SENSOR_ID)
     film_camera.film_set_sensor_id(sc_film, f_sid_v)
     render_transform(ctx, ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA, render_from_camera)
+    // Transfer ownership only after the camera and film have passed validation.
+    ffi.lml_free(mem.load_usize(sc_cam + layout.PBRT_CAMERA_MOTION))
     film_camera.camera_init(sc_cam, ck, render_from_camera, cfov, w, h, clr, cfd, cs0, cs1, cm, chsw, csw0, csw1, csw2, csw3)
+    let pending = ctx + layout.PBRT_PARSE_CTX_CAMERA_MOTION
+    mem.store_usize(sc_cam + layout.PBRT_CAMERA_MOTION, mem.load_usize(pending))
+    mem.store_usize(pending, 0)
     let world_origin: rec.Vec3f = render_origin(ctx)
     codec.write_vec3f(sc_cam + layout.PBRT_CAMERA_RENDER_ORIGIN, world_origin)
     if ck >= 3 {
@@ -6247,13 +6244,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                         let st_mi: usize = cur_state(ctx)
                                         mem.store_i32(st_mi + layout.PBRT_GFX_STATE_INSIDE_MEDIUM, id_in)
                                         mem.store_i32(st_mi + layout.PBRT_GFX_STATE_OUTSIDE_MEDIUM, id_out)
-                                        let iw_mi: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD)
-                                        if iw_mi == 0 {
-                                            mem.store_i32(ctx + layout.PBRT_PARSE_CTX_CAMERA_MEDIUM, id_out)
-                                            visit_reset_arena = true
-                                        } else {
-                                            visit_reset_arena = true
-                                        }
+                                        visit_reset_arena = true
                                     } else {
                                         let e_mm: i32 = ffi.lml_str_eq(dir, mem.literal("MakeNamedMedium"))
                                         if e_mm == 0 {
@@ -6471,12 +6462,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             if e_cam != 0 {
                                 let cam_t: usize = consume_string_arena(lex, arena)
                                 lexer.pl_parse_arena(lex, pl, arena)
-                                let st_cam: usize = cur_state(ctx)
-                                let ctm_cam: usize = st_cam + layout.PBRT_GFX_STATE_TRANSFORM
-                                let cwfc: usize = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA
-                                mem.copy(cwfc + layout.TRANSFORM_MATRIX, ctm_cam + layout.TRANSFORM_INVERSE, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
-                                mem.copy(cwfc + layout.TRANSFORM_INVERSE, ctm_cam + layout.TRANSFORM_MATRIX, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
-                                snapshot_render_space(ctx)
+                                if mem.load_i32(ctx + layout.PBRT_PARSE_CTX_IN_WORLD) != 0 || !snapshot_render_space(ctx, cur_state(ctx)) {
+                                    exit_tok_loop = 1
+                                    break
+                                }
                                 let is_ortho: i32 = ffi.lml_str_eq(cam_t, mem.literal("orthographic"))
                                 let is_sph: i32 = ffi.lml_str_eq(cam_t, mem.literal("spherical"))
                                 let is_real: i32 = ffi.lml_str_eq(cam_t, mem.literal("realistic"))
@@ -6567,7 +6556,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     if e_c1 != 0 {
                                         let cs_nm1: usize = consume_string_arena(lex, arena)
                                         let st_cs1: usize = cur_state(ctx)
-                                        coordsys_set(ctx, cs_nm1, st_cs1 + layout.PBRT_GFX_STATE_TRANSFORM)
+                                        if !coordsys_set(ctx, cs_nm1, st_cs1 + layout.PBRT_GFX_STATE_TRANSFORM, st_cs1 + layout.PBRT_GFX_STATE_END_TRANSFORM) {
+                                            exit_tok_loop = 1
+                                            break
+                                        }
                                         visit_reset_arena = true
                                     } else {
                                         let e_c2: i32 = ffi.lml_str_eq(dir, mem.literal("CoordSysTransform"))
@@ -6576,9 +6568,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                         }
                                         let cs_nm2: usize = consume_string_arena(lex, arena)
                                         let st_cs2: usize = cur_state(ctx)
-                                        let ctm_cs2: usize = st_cs2 + layout.PBRT_GFX_STATE_TRANSFORM
-                                        coordsys_apply(ctx, cs_nm2, ctm_cs2)
-                                        mem.copy(st_cs2 + layout.PBRT_GFX_STATE_END_TRANSFORM, ctm_cs2, layout.TRANSFORM_SIZE as i64 as usize)
+                                        coordsys_apply(ctx, cs_nm2, st_cs2)
                                         visit_reset_arena = true
                                     }
                                 }
@@ -6872,6 +6862,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                             linalg_shims.xform_identity(st_wb + layout.PBRT_GFX_STATE_TRANSFORM)
                             linalg_shims.xform_identity(st_wb + layout.PBRT_GFX_STATE_END_TRANSFORM)
                             mem.store_i32(st_wb + layout.PBRT_GFX_STATE_ACTIVE_TRANSFORMS, 3)
+                            if !coordsys_set(ctx, mem.literal("world"), st_wb + layout.PBRT_GFX_STATE_TRANSFORM, st_wb + layout.PBRT_GFX_STATE_END_TRANSFORM) {
+                                exit_tok_loop = 1
+                                break
+                            }
                             continue
                         }
                         70 => {
@@ -7164,107 +7158,78 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     ply_queue_free(ctx)
     disp_queue_free(ctx)
     mip_cache_free(ctx)
+    ffi.lml_free(mem.load_usize(ctx + layout.PBRT_PARSE_CTX_CAMERA_MOTION))
     coordsys_free(ctx)
     lexer.pl_arena_free(arena_p)
     return parsed
 }
 
-fn coordsys_set(ctx: usize, name: usize, xf: usize) {
-    if name == 0 {
-        return
-    }
-    let tbl_p: usize = ctx + layout.PBRT_PARSE_CTX_COORDINATE_SYSTEMS
-    let n_p: usize = ctx + layout.PBRT_PARSE_CTX_N_SYSTEMS
-    let cap_p: usize = ctx + layout.PBRT_PARSE_CTX_CAP_SYSTEMS
-    let tbl: usize = mem.load_usize(tbl_p)
-    let n: i32 = mem.load_i32(n_p)
+// Named coordinate systems snapshot the entire TransformSet, even when
+// only the start or end transform is currently active.
+fn coordsys_find(ctx: usize, name: usize) -> usize {
+    let table = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_COORDINATE_SYSTEMS)
+    let count = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_SYSTEMS)
     var i: i32 = 0
-    var exit_loop: i32 = 0
-    var ep: usize = 0
-    loop {
-        if !(i < n) {
-            exit_loop = 0
-            break
+    while i < count {
+        let item = table + i as usize * layout.NAMED_COORD_SYS_SIZE
+        if ffi.lml_str_eq(mem.load_usize(item), name) != 0 {
+            return item
         }
-        ep = tbl + i as i64 as usize * layout.NAMED_COORD_SYS_SIZE
-        let en: usize = mem.load_usize(ep)
-        let eq: i32 = ffi.lml_str_eq(en, name)
-        if eq != 0 {
-            exit_loop = 1
-            break
-        }
-        let i1: i32 = i + 1
-        i = i1
+        i = i + 1
     }
-    if exit_loop != 0 {
-        mem.copy(ep + layout.NAMED_COORD_SYS_TRANSFORM, xf, layout.TRANSFORM_SIZE as i64 as usize)
-        return
-    }
-    let cap: i32 = mem.load_i32(cap_p)
-    var cur_tbl: usize = 0
-    if n >= cap {
-        let has_cap: bool = cap > 0
-        let ncap: i32 = if has_cap { cap << 1 } else { 8 }
-        let esz: i64 = layout.NAMED_COORD_SYS_SIZE as i64
-        let ntbl: usize = ffi.lml_alloc_zero_with_hugepage_hint(ncap as i64 * esz)
-        if ntbl == 0 {
-            return
-        }
-        if n > 0 {
-            mem.copy(ntbl, tbl, (n as i64 * esz) as usize)
-        }
-        ffi.lml_free(tbl)
-        mem.store_usize(tbl_p, ntbl)
-        mem.store_i32(cap_p, ncap)
-        cur_tbl = ntbl
-    } else {
-        cur_tbl = tbl
-    }
-    let nep: usize = cur_tbl + n as i64 as usize * layout.NAMED_COORD_SYS_SIZE
-    let dup: usize = scene.strdup(name)
-    mem.store_usize(nep, dup)
-    mem.copy(nep + layout.NAMED_COORD_SYS_TRANSFORM, xf, layout.TRANSFORM_SIZE as i64 as usize)
-    mem.store_i32(n_p, n + 1)
+    return 0
 }
 
-fn coordsys_apply(ctx: usize, name: usize, dst_ctm: usize) {
+fn coordsys_set(ctx: usize, name: usize, start: usize, finish: usize) -> bool {
+    if name == 0 {
+        return false
+    }
+    var item = coordsys_find(ctx, name)
+    if item == 0 {
+        let table = ctx + layout.PBRT_PARSE_CTX_COORDINATE_SYSTEMS
+        let count = ctx + layout.PBRT_PARSE_CTX_N_SYSTEMS
+        let capacity = ctx + layout.PBRT_PARSE_CTX_CAP_SYSTEMS
+        let n = mem.load_i32(count)
+        let cap = mem.load_i32(capacity)
+        if n >= cap {
+            if cap >= 1073741823 {
+                return false
+            }
+            let new_cap: i32 = if cap > 0 { cap * 2 } else { 8 }
+            let old = mem.load_usize(table)
+            let next = ffi.lml_alloc(new_cap as i64 * layout.NAMED_COORD_SYS_SIZE as i64)
+            if next == 0 {
+                return false
+            }
+            if n > 0 {
+                mem.copy(next, old, n as usize * layout.NAMED_COORD_SYS_SIZE)
+            }
+            ffi.lml_free(old)
+            mem.store_usize(table, next)
+            mem.store_i32(capacity, new_cap)
+        }
+        let copy = scene.strdup(name)
+        if copy == 0 {
+            return false
+        }
+        item = mem.load_usize(table) + n as usize * layout.NAMED_COORD_SYS_SIZE
+        mem.store_usize(item, copy)
+        mem.store_i32(count, n + 1)
+    }
+    mem.copy(item + layout.NAMED_COORD_SYS_TRANSFORM, start, layout.TRANSFORM_SIZE)
+    mem.copy(item + layout.NAMED_COORD_SYS_END_TRANSFORM, finish, layout.TRANSFORM_SIZE)
+    return true
+}
+
+fn coordsys_apply(ctx: usize, name: usize, state: usize) {
     if name == 0 {
         return
     }
-    let tbl: usize = mem.load_usize(ctx + layout.PBRT_PARSE_CTX_COORDINATE_SYSTEMS)
-    let n: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_N_SYSTEMS)
-    var i: i32 = 0
-    var exit_loop: i32 = 0
-    var ep: usize = 0
-    loop {
-        if !(i < n) {
-            exit_loop = 0
-            break
-        }
-        ep = tbl + i as i64 as usize * layout.NAMED_COORD_SYS_SIZE
-        let en: usize = mem.load_usize(ep)
-        let eq: i32 = ffi.lml_str_eq(en, name)
-        if eq != 0 {
-            exit_loop = 1
-            break
-        }
-        let i1: i32 = i + 1
-        i = i1
+    let item = coordsys_find(ctx, name)
+    if item != 0 {
+        mem.copy(state + layout.PBRT_GFX_STATE_TRANSFORM, item + layout.NAMED_COORD_SYS_TRANSFORM, layout.TRANSFORM_SIZE)
+        mem.copy(state + layout.PBRT_GFX_STATE_END_TRANSFORM, item + layout.NAMED_COORD_SYS_END_TRANSFORM, layout.TRANSFORM_SIZE)
     }
-    if exit_loop != 0 {
-        mem.copy(dst_ctm, ep + layout.NAMED_COORD_SYS_TRANSFORM, layout.TRANSFORM_SIZE as i64 as usize)
-        return
-    }
-    let is_cam: i32 = ffi.lml_str_eq(name, mem.literal("camera"))
-    if is_cam != 0 {
-        mem.copy(dst_ctm, ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA, layout.TRANSFORM_SIZE as i64 as usize)
-        return
-    }
-    let is_w: i32 = ffi.lml_str_eq(name, mem.literal("world"))
-    if is_w == 0 {
-        return
-    }
-    linalg_shims.xform_identity(dst_ctm)
 }
 
 fn coordsys_free(ctx: usize) {

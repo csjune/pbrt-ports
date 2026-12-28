@@ -835,6 +835,9 @@ pub fn scene_finalize(sc: usize) -> i32 {
             film_camera.film_set_imaging_ratio(film, saved_ir)
         }
         let cam: usize = sc + layout.PBRT_SCENE_CAMERA
+        // Resizing the film rebuilds the projection but preserves the
+        // immutable camera animation and reference frame owned by the scene.
+        let motion = mem.load_usize(cam + layout.PBRT_CAMERA_MOTION)
         let corig_p: usize = cam + layout.PBRT_CAMERA_RENDER_ORIGIN
         let ck: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
         let cfov: f64 = mem.load_f64(cam + layout.PBRT_CAMERA_FOV)
@@ -877,6 +880,7 @@ pub fn scene_finalize(sc: usize) -> i32 {
         let has_sw: i32 = if is_def_sw || (z01 && (z2 && z3)) { 0 } else { 1 }
         film_camera.camera_init(cam, ck, cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA, cfov, w, h, clr, cfd, cs0, cs1, cm, has_sw, osw0, osw1, osw2, osw3)
         codec.write_vec3f(corig_p, oorig)
+        mem.store_usize(cam + layout.PBRT_CAMERA_MOTION, motion)
     }
     let aux_ok: bool = film_aux.film_init_aux(film)
     if !aux_ok {
@@ -1124,6 +1128,9 @@ pub fn scene_compact_meshes(sc: usize) {
 }
 
 pub fn scene_free(sc: usize) {
+    let motion = sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_MOTION
+    ffi.lml_free(mem.load_usize(motion))
+    mem.store_usize(motion, 0)
     bvh.bvh_free(sc + layout.PBRT_SCENE_BVH)
     light_setup.light_sampler_free(sc + layout.PBRT_SCENE_LIGHT_SAMPLER)
     film_camera.film_free(sc + layout.PBRT_SCENE_FILM)

@@ -325,7 +325,7 @@ fn mlt_eval_l(sc: usize, power_ls: usize, ms: usize, depth: i32, has_iface: i32,
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
     mlt_sampler_start_stream(ms, 1)
-    let n_light: i32 = bdpt.bdpt_gen_light_subpath(sc, power_ls, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), s, light_verts, cam_md, fallback)
+    let n_light: i32 = bdpt.bdpt_gen_light_subpath(sc, power_ls, ray.time, lams, ms, mem.function(mlt_sampler_get_1d), mem.function(mlt_sampler_get_2d), s, light_verts, cam_md, fallback)
     if n_light != s {
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }

@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use formats.image_io
+use numeric.animated
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -732,7 +733,8 @@ fn compute_exit_pupil_bounds(stk: usize) {
 pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec2f, u_lens: rec.Vec2f, time: f32, med_id: i32, out_weight: usize) -> rec.Ray {
     let ro_out: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let rd_out: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let m_p: usize = (cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA) + layout.TRANSFORM_MATRIX
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let m_p = animated.transform_at(cam, time, frame)
     let rx: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
     let ry: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
     let lid_ok0: bool = lens_id >= 0
@@ -803,7 +805,14 @@ pub fn realistic_generate_ray_weighted(cam: usize, lens_id: i32, p_film: rec.Vec
                     }
                     let ro: rec.Vec3f = codec.read_vec3f(ro_out)
                     let rd: rec.Vec3f = codec.read_vec3f(rd_out)
-                    let ow: rec.Vec3f = linalg_shims.mat4_apply_point(m_p, ro)
+                    var ow = rec.zero_vec3f()
+                    if animated.moving(cam) {
+                        let limit = mem.stack(4, 8)
+                        linalg_shims.mat4_apply_ray_tmax(m_p, ro, rd, 0.0, ro_out, rd_out, limit)
+                        ow = codec.read_vec3f(ro_out)
+                    } else {
+                        ow = linalg_shims.mat4_apply_point(m_p, ro)
+                    }
                     let dw0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, rd)
                     let dw: rec.Vec3f = linalg_shims.vec3_normalize(dw0)
                     let r0: rec.Ray = rec.Ray { origin: ow, direction: rec.zero_vec3f(), time: 0.0, medium: 0 }
@@ -830,8 +839,9 @@ fn realistic_generate_ray(cam: usize, lens_id: i32, p_film: rec.Vec2f, u_lens: r
     return r
 }
 
-pub fn realistic_camera_sample_wi(cam: usize, ref_p: rec.Vec3f, u_lens: rec.Vec2f) -> rec.RealisticCameraWiSample {
-    let f1: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA
+pub fn realistic_camera_sample_wi(cam: usize, time: f32, ref_p: rec.Vec3f, u_lens: rec.Vec2f) -> rec.RealisticCameraWiSample {
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let f1 = animated.transform_at(cam, time, frame)
     let m: usize = f1 + layout.TRANSFORM_MATRIX
     let mi: usize = f1 + layout.TRANSFORM_INVERSE
     let th: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
@@ -918,14 +928,16 @@ pub fn realistic_camera_sample_wi(cam: usize, ref_p: rec.Vec3f, u_lens: rec.Vec2
 }
 
 // Camera::PDF_We helper
-pub fn realistic_camera_pdf_we(cam: usize, rd_w: rec.Vec3f, out_pdf_pos: usize, out_pdf_dir: usize) {
+pub fn realistic_camera_pdf_we(cam: usize, time: f32, rd_w: rec.Vec3f, out_pdf_pos: usize, out_pdf_dir: usize) {
     let th: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
     let sx0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X0)
     let sx1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X1)
     let sy0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y0)
     let sy1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y1)
     let lens_r: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_LENS_RADIUS)
-    let wc0: rec.Vec3f = linalg_shims.mat4_apply_vec((cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA) + layout.TRANSFORM_INVERSE, rd_w)
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let inverse = animated.transform_at(cam, time, frame) + layout.TRANSFORM_INVERSE
+    let wc0 = linalg_shims.mat4_apply_vec(inverse, rd_w)
     let wc: rec.Vec3f = linalg_shims.vec3_normalize(wc0)
     let ct: f32 = wc.z
     if ct > 0.0 as f32 {

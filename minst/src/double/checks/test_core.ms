@@ -1981,7 +1981,7 @@ fn test_reg_accuracy_parity() {
     let kd_p1: bool = adudx_p < 0.02500000037252903
     c_check(kd_p0)
     c_check(kd_p1)
-    let uvd_a_foot: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, md, 1.0, si)
+    let uvd_a_foot: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, 0.0, md, 1.0, si)
     let uvd_a: rec.F64x4 = uvd_a_foot.uv
     let adudx_a: f64 = ffi.fabs_f64(uvd_a.x)
     let advdx_a: f64 = ffi.fabs_f64(uvd_a.y)
@@ -1999,7 +1999,7 @@ fn test_reg_accuracy_parity() {
     let auxy_err: f64 = ffi.fabs_f64(off_res.ry_direction.y - 0.4072108864784241)
     c_check(auxy_err < 9.999999974752427e-7)
     codec.write_vec3f(si, rec.Vec3f { x: 1.0, y: 0.5, z: 2.0 })
-    let oblique_foot: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, md, 1.0, si)
+    let oblique_foot: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, 0.0, md, 1.0, si)
     let oblique: rec.F64x4 = oblique_foot.uv
     let ob0_err: f64 = ffi.fabs_f64(oblique.x - 0.012000477872788906)
     c_check(ob0_err < 1.9999999949504854e-6)
@@ -2011,7 +2011,7 @@ fn test_reg_accuracy_parity() {
     c_check(ob3_err < 1.9999999949504854e-6)
     codec.write_pbrt_cam_min_diff(md, rec.zero_pbrt_cam_min_diff())
     codec.write_vec3f(si, rec.Vec3f { x: 13.0, y: 9.0, z: 12.0 })
-    let no_spread: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, md, 1.0, si)
+    let no_spread: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, 0.0, md, 1.0, si)
     let no_uv_eq: rec.Flagx4 = vec.oeq_f64x4_to_flagx4(no_spread.uv, rec.F64x4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 })
     c_check(vec.pack_flagx4(no_uv_eq) == 15)
     codec.write_vec3f(si, rec.Vec3f { x: 1.75, y: 0.25, z: 0.0 })

@@ -3,6 +3,7 @@ use abi.codec
 use abi.layout
 use abi.records as rec
 use formats.image
+use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -120,11 +121,12 @@ fn bdpt_in_sample_bounds(film: usize, x: f32, y: f32) -> bool {
     return inside.x && inside.y
 }
 
-pub fn bdpt_camera_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f, out_praster: usize) -> f32 {
+pub fn bdpt_camera_we(cam: usize, film: usize, time: f32, ro: rec.Vec3f, rd: rec.Vec3f, out_praster: usize) -> f32 {
     if cam == 0 {
         return 0.0 as f32
     }
-    let f1: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let f1 = animated.transform_at(cam, time, frame)
     let f2: usize = cam + layout.PBRT_CAMERA_FOV
     let f3: usize = cam + layout.PBRT_CAMERA_TAN_HALF_FOV
     let f4: usize = cam + layout.PBRT_CAMERA_SCREEN_X0
@@ -148,7 +150,7 @@ pub fn bdpt_camera_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f, out
         0 => {
             let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
             let fwd0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-            let fwd: rec.Vec3f = linalg_shims.vec3_normalize(fwd0)
+            let fwd = if animated.moving(cam) { fwd0 } else { linalg_shims.vec3_normalize(fwd0) }
             let cos_t: f32 = linalg_shims.vec3_dot(rd, fwd)
             let th: f32 = mem.load_f32(f3)
             let sx0: f32 = mem.load_f32(f4)
@@ -175,7 +177,7 @@ pub fn bdpt_camera_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f, out
             let z_foc: f32 = if has_l { fd } else { 1.0 as f32 }
             let step: rec.Vec3f = linalg_shims.vec3_scale(rd, z_foc / cos_t)
             let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-            let pf_c: rec.Vec3f = linalg_shims.mat4_apply_point(mi_p, pf_w)
+            let pf_c = if animated.moving(cam) { linalg_shims.mat4_apply_inverse_point(mi_p, pf_w) } else { linalg_shims.mat4_apply_point(mi_p, pf_w) }
             let pcz: f32 = pf_c.z
             if !(pcz > 0.0 as f32) {
                 return 0.0 as f32
@@ -342,9 +344,10 @@ pub fn bdpt_camera_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f, out
     }
 }
 
-pub fn bdpt_camera_pdf_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f, out_pdf_pos: usize, out_pdf_dir: usize) {
+pub fn bdpt_camera_pdf_we(cam: usize, film: usize, time: f32, ro: rec.Vec3f, rd: rec.Vec3f, out_pdf_pos: usize, out_pdf_dir: usize) {
     if cam != 0 {
-        let f1: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA
+        let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+        let f1 = animated.transform_at(cam, time, frame)
         let f2: usize = cam + layout.PBRT_CAMERA_FOV
         let f3: usize = cam + layout.PBRT_CAMERA_TAN_HALF_FOV
         let f4: usize = cam + layout.PBRT_CAMERA_SCREEN_X0
@@ -366,7 +369,7 @@ pub fn bdpt_camera_pdf_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f,
                 0 => {
                     let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
                     let fwd0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-                    let fwd: rec.Vec3f = linalg_shims.vec3_normalize(fwd0)
+                    let fwd = if animated.moving(cam) { fwd0 } else { linalg_shims.vec3_normalize(fwd0) }
                     let cos_t: f32 = linalg_shims.vec3_dot(rd, fwd)
                     let th: f32 = mem.load_f32(f3)
                     let sx0: f32 = mem.load_f32(f4)
@@ -389,7 +392,7 @@ pub fn bdpt_camera_pdf_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f,
                             let z_foc: f32 = if has_l { fd } else { 1.0 as f32 }
                             let step: rec.Vec3f = linalg_shims.vec3_scale(rd, z_foc / cos_t)
                             let pf_w: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-                            let pf_c: rec.Vec3f = linalg_shims.mat4_apply_point(mi_p, pf_w)
+                            let pf_c = if animated.moving(cam) { linalg_shims.mat4_apply_inverse_point(mi_p, pf_w) } else { linalg_shims.mat4_apply_point(mi_p, pf_w) }
                             let pcz: f32 = pf_c.z
                             if pcz > 0.0 as f32 {
                                 let den: f32 = pcz * th
@@ -514,13 +517,14 @@ pub fn bdpt_camera_pdf_we(cam: usize, film: usize, ro: rec.Vec3f, rd: rec.Vec3f,
     mem.store_f32(out_pdf_dir, 0.0 as f32)
 }
 
-pub fn bdpt_camera_sample_wi(cam: usize, film: usize, ref_p: rec.Vec3f, u: rec.Vec2f, out_sample: usize) -> i32 {
+pub fn bdpt_camera_sample_wi(cam: usize, film: usize, time: f32, ref_p: rec.Vec3f, u: rec.Vec2f, out_sample: usize) -> i32 {
     let pr_a: usize = mem.stack(layout.VEC2F_SIZE, 4)
     if cam == 0 {
         return 0
     }
     var visit_k_lens_disk: bool = false
-    let f1: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let f1 = animated.transform_at(cam, time, frame)
     let m_p: usize = f1 + layout.TRANSFORM_MATRIX
     let mi_p: usize = f1 + layout.TRANSFORM_INVERSE
     let kind: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
@@ -557,7 +561,7 @@ pub fn bdpt_camera_sample_wi(cam: usize, film: usize, ref_p: rec.Vec3f, u: rec.V
                 }
                 let wi_o: rec.Vec3f = linalg_shims.vec3_normalize(dv_o)
                 let nwi_o: rec.Vec3f = linalg_shims.vec3_neg(wi_o)
-                let we_o: f32 = bdpt_camera_we(cam, film, plw_o, nwi_o, pr_a)
+                let we_o: f32 = bdpt_camera_we(cam, film, time, plw_o, nwi_o, pr_a)
                 if !(we_o > 0.0 as f32) {
                     return 0
                 }
@@ -577,7 +581,7 @@ pub fn bdpt_camera_sample_wi(cam: usize, film: usize, ref_p: rec.Vec3f, u: rec.V
             }
             let wi_s: rec.Vec3f = linalg_shims.vec3_normalize(dv_s)
             let nwi_s: rec.Vec3f = linalg_shims.vec3_neg(wi_s)
-            let we_s: f32 = bdpt_camera_we(cam, film, plw_s, nwi_s, pr_a)
+            let we_s: f32 = bdpt_camera_we(cam, film, time, plw_s, nwi_s, pr_a)
             if !(we_s > 0.0 as f32) {
                 return 0
             }
@@ -599,7 +603,7 @@ pub fn bdpt_camera_sample_wi(cam: usize, film: usize, ref_p: rec.Vec3f, u: rec.V
         let pl_w: rec.Vec3f = linalg_shims.mat4_apply_point(m_p, pl_c)
         let zvec: rec.Vec3f = linalg_shims.vec3_make(0.0 as f32, 0.0 as f32, 1.0 as f32)
         let nl0: rec.Vec3f = linalg_shims.mat4_apply_vec(m_p, zvec)
-        let nl: rec.Vec3f = linalg_shims.vec3_normalize(nl0)
+        let nl = if animated.moving(cam) { nl0 } else { linalg_shims.vec3_normalize(nl0) }
         let dv: rec.Vec3f = linalg_shims.vec3_sub(pl_w, ref_p)
         let d2: f32 = linalg_shims.vec3_len_sq(dv)
         if !(d2 > 0.0 as f32) {
@@ -613,7 +617,7 @@ pub fn bdpt_camera_sample_wi(cam: usize, film: usize, ref_p: rec.Vec3f, u: rec.V
         let lens_area: f32 = if has_l { 3.1415927 as f32 * (lr * lr) } else { 1.0 as f32 }
         let pdf: f32 = d2 / (ac * lens_area)
         let nwi: rec.Vec3f = linalg_shims.vec3_neg(wi)
-        let we: f32 = bdpt_camera_we(cam, film, pl_w, nwi, pr_a)
+        let we: f32 = bdpt_camera_we(cam, film, time, pl_w, nwi, pr_a)
         if !(we > 0.0 as f32) {
             return 0
         }
@@ -1183,8 +1187,9 @@ pub fn light_pdf_le(light: usize, p: rec.Vec3f, n: rec.Vec3f, d: rec.Vec3f, has_
     mem.store_f32(out_pdf_dir, 0.0 as f32)
 }
 
-fn infinite_light_density(sc: usize, power_ls: usize, w_into_scene: rec.Vec3f) -> f32 {
-    let xf: usize = sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_MATRIX
+fn infinite_light_density(sc: usize, power_ls: usize, w_into_scene: rec.Vec3f, time: f32) -> f32 {
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let xf = animated.transform_at(sc + layout.PBRT_SCENE_CAMERA, time, frame)
     let ref: rec.Vec3f = linalg_shims.mat4_apply_point(xf, rec.zero_vec3f())
     let sky: rec.Vec3f = linalg_shims.vec3_neg(w_into_scene)
     let lights_2: usize = mem.load_usize(sc + layout.PBRT_SCENE_LIGHTS)
@@ -1513,7 +1518,7 @@ fn vertex_pdf_light_origin(sc: usize, power_ls: usize, cur: usize, next: usize) 
     let w: rec.Vec3f = linalg_shims.vec3_normalize(w0)
     let is_inf_i: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_IS_INFINITE)
     if is_inf_i != 0 {
-        let r_inf: f32 = infinite_light_density(sc, power_ls, w)
+        let r_inf: f32 = infinite_light_density(sc, power_ls, w, mem.load_f32(cur + layout.BDPT_VERTEX_TIME))
         return r_inf
     }
     let lid: i32 = mem.load_i32(cur + layout.BDPT_VERTEX_LIGHT_ID)
@@ -1551,7 +1556,7 @@ fn vertex_pdf(sc: usize, cur: usize, prev: usize, next: usize, lams: rec.F32x4) 
     let wn: rec.Vec3f = linalg_shims.vec3_normalize(wn0)
     if t == 0 {
         let cam: usize = sc + layout.PBRT_SCENE_CAMERA
-        bdpt_camera_pdf_we(cam, sc + layout.PBRT_SCENE_FILM, cp, wn, cam_pp, cam_pd)
+        bdpt_camera_pdf_we(cam, sc + layout.PBRT_SCENE_FILM, mem.load_f32(cur + layout.BDPT_VERTEX_TIME), cp, wn, cam_pp, cam_pd)
         let ck: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
         let clr: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_LENS_RADIUS)
         let is_op0: bool = ck == 1
@@ -1785,6 +1790,9 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
     let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
     let walk_reg: i32 = mem.load_i32(sc + layout.PBRT_SCENE_REGULARIZE)
     let has_textures: bool = texs != 0
+    // Eye and light subpaths share a shutter sample. Keep it on each
+    // vertex for later reverse PDFs and lens connections.
+    let path_time = mem.load_f32(path + layout.BDPT_VERTEX_TIME)
     let starts_live: bool = ray_diff != 0
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
     var live: bool = starts_live
@@ -1831,7 +1839,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
                 visit_approximate = true
             }
             if visit_approximate {
-                let uv_approx: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, cam_md, diff_scale, si)
+                let uv_approx: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam, path_time, cam_md, diff_scale, si)
                 uvd = uv_approx
                 can_carry = false
             }
@@ -1904,6 +1912,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
         let prev: usize = path + im1 as usize * layout.BDPT_VERTEX_SIZE
         let v1: usize = v + layout.BDPT_VERTEX_DELTA
         mem.store_i32(v + layout.BDPT_VERTEX_KIND, 2)
+        mem.store_f32(v + layout.BDPT_VERTEX_TIME, path_time)
         mem.store_i32(v1, 0)
         codec.write_f32x4(v + layout.BDPT_VERTEX_BETA, beta)
         mem.store_f32(v + layout.BDPT_VERTEX_PDF_REVERSE, 0.0 as f32)
@@ -2009,6 +2018,7 @@ fn bdpt_random_walk_core(sc: usize, lams: rec.F32x4, ro0: rec.Vec3f, rd0: rec.Ve
             let e_pos: rec.Vec3f = linalg_shims.vec3_add(ro, rd)
             let e_n: rec.Vec3f = linalg_shims.vec3_neg(rd)
             mem.store_i32(ve + layout.BDPT_VERTEX_KIND, 1)
+            mem.store_f32(ve + layout.BDPT_VERTEX_TIME, path_time)
             codec.write_f32x4(ve + layout.BDPT_VERTEX_BETA, beta)
             mem.store_f32(ve + layout.BDPT_VERTEX_PDF_FORWARD, pdf_fwd)
             codec.write_vec3f(ve + layout.BDPT_VERTEX_POSITION, e_pos)
@@ -2061,12 +2071,13 @@ fn bdpt_gen_camera_subpath_core(sc: usize, ray: rec.Ray, lams: rec.F32x4, samp_c
     let ro: rec.Vec3f = ray.origin
     let one4: rec.F32x4 = splat4(1.0 as f32)
     mem.store_i32(path + layout.BDPT_VERTEX_KIND, 0)
+    mem.store_f32(path + layout.BDPT_VERTEX_TIME, ray.time)
     codec.write_f32x4(path + layout.BDPT_VERTEX_BETA, one4)
     codec.write_vec3f(path + layout.BDPT_VERTEX_POSITION, ro)
     mem.store_i32(path + layout.BDPT_VERTEX_MATERIAL_ID, -1)
     mem.store_i32(path + layout.BDPT_VERTEX_LIGHT_ID, -1)
     let cam: usize = sc + layout.PBRT_SCENE_CAMERA
-    bdpt_camera_pdf_we(cam, sc + layout.PBRT_SCENE_FILM, ro, rd, pdf_pos, pdf_dir)
+    bdpt_camera_pdf_we(cam, sc + layout.PBRT_SCENE_FILM, ray.time, ro, rd, pdf_pos, pdf_dir)
     let ppos: f32 = mem.load_f32(pdf_pos)
     let pdir: f32 = mem.load_f32(pdf_dir)
     let ck: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
@@ -2113,7 +2124,7 @@ pub fn bdpt_gen_camera_subpath(sc: usize, ray: rec.Ray, lams: rec.F32x4, samp_ct
     return r
 }
 
-fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, lams: rec.F32x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f32) -> i32 {
+fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, time: f32, lams: rec.F32x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, use_direct: bool, max_verts: i32, path: usize, cam_md: usize, diff_scale: f32) -> i32 {
     let p_l_a: usize = mem.stack(4, 4)
     let les: usize = mem.stack(layout.LIGHT_LE_SAMPLE_SIZE, 16)
     if max_verts <= 0 {
@@ -2167,6 +2178,7 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, lams: rec.F32x4, samp
     let le_uv: rec.Vec2f = codec.read_vec2f(les + layout.LIGHT_LE_SAMPLE_UV)
     let v3: usize = path + layout.BDPT_VERTEX_PDF_FORWARD
     mem.store_i32(path + layout.BDPT_VERTEX_KIND, 1)
+    mem.store_f32(path + layout.BDPT_VERTEX_TIME, time)
     codec.write_f32x4(path + layout.BDPT_VERTEX_BETA, le_L)
     mem.store_f32(v3, pl_pos)
     codec.write_vec3f(path + layout.BDPT_VERTEX_POSITION, le_p)
@@ -2218,18 +2230,18 @@ fn bdpt_gen_light_subpath_core(sc: usize, power_ls: usize, lams: rec.F32x4, samp
         }
         mem.store_f32(p1_pf, pf_i1_f)
     }
-    let inf_d: f32 = infinite_light_density(sc, power_ls, le_d)
+    let inf_d: f32 = infinite_light_density(sc, power_ls, le_d, time)
     mem.store_f32(v3, inf_d)
     return nv
 }
 
-fn bdpt_gen_light_subpath_direct(sc: usize, power_ls: usize, lams: rec.F32x4, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f32) -> i32 {
-    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, lams, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale)
+fn bdpt_gen_light_subpath_direct(sc: usize, power_ls: usize, time: f32, lams: rec.F32x4, samp: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f32) -> i32 {
+    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, time, lams, samp, mem.function(film_camera.sampler_get_1d), mem.function(film_camera.sampler_get_2d), true, max_verts, path, cam_md, diff_scale)
     return r
 }
 
-pub fn bdpt_gen_light_subpath(sc: usize, power_ls: usize, lams: rec.F32x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f32) -> i32 {
-    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, lams, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale)
+pub fn bdpt_gen_light_subpath(sc: usize, power_ls: usize, time: f32, lams: rec.F32x4, samp_ctx: usize, fn_1d: usize, fn_2d: usize, max_verts: i32, path: usize, cam_md: usize, diff_scale: f32) -> i32 {
+    let r: i32 = bdpt_gen_light_subpath_core(sc, power_ls, time, lams, samp_ctx, fn_1d, fn_2d, false, max_verts, path, cam_md, diff_scale)
     return r
 }
 
@@ -2483,7 +2495,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
             let u_c1: rec.Vec2f = ffi.sample_vec2f(fn_2d, samp_ctx)
             let cam: usize = sc + layout.PBRT_SCENE_CAMERA
             let qs1_p: rec.Vec3f = codec.read_vec3f(qs_1 + layout.BDPT_VERTEX_POSITION)
-            let ok_c1: i32 = bdpt_camera_sample_wi(cam, sc + layout.PBRT_SCENE_FILM, qs1_p, u_c1, cs)
+            let ok_c1: i32 = bdpt_camera_sample_wi(cam, sc + layout.PBRT_SCENE_FILM, mem.load_f32(qs_1 + layout.BDPT_VERTEX_TIME), qs1_p, u_c1, cs)
             if ok_c1 == 0 {
                 return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
             }
@@ -2503,6 +2515,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
             let cam_ons: i32 = if ck_t1 == 2 { 0 } else { 1 }
             let c_beta: rec.F32x4 = splat4(cs_Wi / cs_pdf)
             mem.store_i32(sampled + layout.BDPT_VERTEX_KIND, 0)
+            mem.store_f32(sampled + layout.BDPT_VERTEX_TIME, mem.load_f32(qs_1 + layout.BDPT_VERTEX_TIME))
             codec.write_f32x4(sampled + layout.BDPT_VERTEX_BETA, c_beta)
             codec.write_vec3f(sampled + layout.BDPT_VERTEX_POSITION, cs_pl)
             codec.write_vec3f(sampled + layout.BDPT_VERTEX_GEOMETRIC_NORMAL, cs_nl)
@@ -2589,6 +2602,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 let vid1: rec.F32x4 = splat4(1.0 as f32 / (ls1_pdf * p_l1))
                 let l_beta1: rec.F32x4 = vec.fmul_f32x4(ls1_L, vid1)
                 mem.store_i32(sampled + layout.BDPT_VERTEX_KIND, 1)
+                mem.store_f32(sampled + layout.BDPT_VERTEX_TIME, mem.load_f32(cam_verts + layout.BDPT_VERTEX_TIME))
                 codec.write_f32x4(sampled + layout.BDPT_VERTEX_BETA, l_beta1)
                 codec.write_vec3f(sampled + layout.BDPT_VERTEX_POSITION, ls1_pl)
                 codec.write_vec3f(sampled + layout.BDPT_VERTEX_POSITION_ERROR, perr1)
@@ -2745,7 +2759,7 @@ fn bdpt_li_ex(sc: usize, power_ls: usize, ray: rec.Ray, swl: rec.SampledWaveleng
     let max_cam: i32 = max_depth + 2
     let max_light: i32 = max_depth + 1
     let n_cam: i32 = bdpt_gen_camera_subpath_direct(sc, ray, lams, samp, max_cam, cam_verts, cam_md, diff_scale, ray_diff)
-    let n_light: i32 = bdpt_gen_light_subpath_direct(sc, power_ls, lams, samp, max_light, light_verts, cam_md, diff_scale)
+    let n_light: i32 = bdpt_gen_light_subpath_direct(sc, power_ls, ray.time, lams, samp, max_light, light_verts, cam_md, diff_scale)
     let film: usize = sc + layout.PBRT_SCENE_FILM
     var t: i32 = 1
     var L_tot: rec.F32x4 = rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }

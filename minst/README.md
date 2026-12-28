@@ -105,9 +105,36 @@ declarations. Each camera keeps the frame selected at its declaration. A medium
 also keeps the transform in use when it was declared. The flag leaves the output
 of `--format`, `--upgrade` and `--toply` unchanged.
 
-Camera transforms are static. For different `ActiveTransform StartTime` and
-`ActiveTransform EndTime` transforms, the renderer uses the start transform
-throughout the shutter interval. Animated camera motion blur is unsupported.
+### Camera motion blur
+
+Set the start and end transforms before declaring the camera. This camera
+moves from x = 0 to x = 2 over one second and exposes the middle half of the
+motion. The scene directives specify the inverse view transform.
+
+```text
+TransformTimes 0 1
+ActiveTransform StartTime
+Identity
+ActiveTransform EndTime
+Translate -2 0 0
+ActiveTransform All
+Camera "perspective" "float shutteropen" 0.25 "float shutterclose" 0.75
+```
+
+The shutter must close after it opens. Each ray carries an absolute shutter
+time. Outside the transform interval the camera stays at the nearest endpoint.
+Within the interval the renderer interpolates translation, rotation along
+the shortest quaternion arc, and scale and shear. The `camera` and
+`cameraworld` frames use the midpoint of `TransformTimes` and remain fixed
+throughout the exposure. Named coordinate systems preserve both transforms.
+
+Ray differentials, camera importance sampling and camera-space G-buffer
+channels use the same sample time as the path. World-space G-buffer channels
+use the fixed render-to-world transform. The Minst EXR writer omits v4's
+`worldToCamera` and `worldToNDC` metadata. This motion support covers cameras
+only. Animated geometry and lights remain unsupported.
+
+### Other CLI limits
 
 The Minst renderer rejects the following v4 options.
 

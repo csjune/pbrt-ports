@@ -201,7 +201,7 @@ fn test_p7_unit() {
     let ray: rec.Ray = film_camera.camera_generate_ray(cam, pf, rec.zero_vec2f(), 0.0)
     let ro: rec.Vec3f = ray.origin
     let rd: rec.Vec3f = ray.direction
-    let we: f64 = bdpt.bdpt_camera_we(cam, film, ro, rd, pr_out)
+    let we: f64 = bdpt.bdpt_camera_we(cam, film, 0.0, ro, rd, pr_out)
     let pr: rec.Vec2f = codec.read_vec2f(pr_out)
     let dx: f64 = pr.x - 32.5
     let dy: f64 = pr.y - 67.25
@@ -213,7 +213,7 @@ fn test_p7_unit() {
     p7_chk(c1)
     p7_chk(c2)
     p7_chk(c3)
-    bdpt.bdpt_camera_pdf_we(cam, film, ro, rd, pdf_pos, pdf_dir)
+    bdpt.bdpt_camera_pdf_we(cam, film, 0.0, ro, rd, pdf_pos, pdf_dir)
     let pp_c: f64 = mem.load_f64(pdf_pos)
     let pd_c: f64 = mem.load_f64(pdf_dir)
     let c4: bool = pp_c == 1.0
@@ -222,7 +222,7 @@ fn test_p7_unit() {
     p7_chk(c5)
     let step: rec.Vec3f = linalg_shims.vec3_scale(rd, 2.5)
     let pt_in: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-    let ok_sw: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_in, rec.zero_vec2f(), cws)
+    let ok_sw: i32 = bdpt.bdpt_camera_sample_wi(cam, film, 0.0, pt_in, rec.zero_vec2f(), cws)
     p7_chk(ok_sw == 1)
     let sw_pr: rec.Vec2f = codec.read_vec2f(cws + layout.BDPT_CAMERA_WI_SAMPLE_RASTER)
     let dsx: f64 = sw_pr.x - 32.5
@@ -234,7 +234,7 @@ fn test_p7_unit() {
     p7_chk(c7)
     p7_chk(c8)
     let pt_beh: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 6.0)
-    let ok_beh: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_beh, rec.zero_vec2f(), cws)
+    let ok_beh: i32 = bdpt.bdpt_camera_sample_wi(cam, film, 0.0, pt_beh, rec.zero_vec2f(), cws)
     film_camera.film_free(film)
     p7_chk(ok_beh == 0)
     mem.fill(lt, 0, layout.PBRT_LIGHT_SIZE as i64 as usize)
@@ -332,12 +332,12 @@ fn check_camera_support(cam: usize, film: usize, x: f64, y: f64, expected: bool)
     let r: rec.Ray = film_camera.camera_generate_ray(cam, p, rec.zero_vec2f(), 0.0)
     let o: rec.Vec3f = r.origin
     let d: rec.Vec3f = r.direction
-    let w: f64 = bdpt.bdpt_camera_we(cam, film, o, d, 0)
-    bdpt.bdpt_camera_pdf_we(cam, film, o, d, pos, dir)
+    let w: f64 = bdpt.bdpt_camera_we(cam, film, 0.0, o, d, 0)
+    bdpt.bdpt_camera_pdf_we(cam, film, 0.0, o, d, pos, dir)
     let pp: f64 = mem.load_f64(pos)
     let pd: f64 = mem.load_f64(dir)
     let ref: rec.Vec3f = linalg_shims.vec3_add(o, d)
-    let valid: i32 = bdpt.bdpt_camera_sample_wi(cam, film, ref, rec.zero_vec2f(), sample)
+    let valid: i32 = bdpt.bdpt_camera_sample_wi(cam, film, 0.0, ref, rec.zero_vec2f(), sample)
     let sw_ok: bool = valid == expected as i32
     let pp_ok: bool = pp == (if expected { 1.0 } else { 0.0 })
     let w_pos: bool = w > 0.0
@@ -1167,7 +1167,7 @@ fn test_p7_reg_ortho_bdpt() {
     let ray: rec.Ray = film_camera.camera_generate_ray(cam, pf, rec.zero_vec2f(), 0.0)
     let ro: rec.Vec3f = ray.origin
     let rd: rec.Vec3f = ray.direction
-    let we: f64 = bdpt.bdpt_camera_we(cam, film, ro, rd, pr_out)
+    let we: f64 = bdpt.bdpt_camera_we(cam, film, 0.0, ro, rd, pr_out)
     let pr: rec.Vec2f = codec.read_vec2f(pr_out)
     let adwe: f64 = ffi.fabs_f64(we - 0.0625)
     let adrx: f64 = ffi.fabs_f64(pr.x - 25.0)
@@ -1178,7 +1178,7 @@ fn test_p7_reg_ortho_bdpt() {
     p7_chk(ok_we)
     p7_chk(ok_rx)
     p7_chk(ok_ry)
-    bdpt.bdpt_camera_pdf_we(cam, film, ro, rd, pdf_pos, pdf_dir)
+    bdpt.bdpt_camera_pdf_we(cam, film, 0.0, ro, rd, pdf_pos, pdf_dir)
     let pp: f64 = mem.load_f64(pdf_pos)
     let pd: f64 = mem.load_f64(pdf_dir)
     let adpp: f64 = ffi.fabs_f64(pp - 0.0625)
@@ -1188,7 +1188,7 @@ fn test_p7_reg_ortho_bdpt() {
     p7_chk(ok_pd)
     let step: rec.Vec3f = linalg_shims.vec3_scale(rd, 2.0)
     let pt_in: rec.Vec3f = linalg_shims.vec3_add(ro, step)
-    let ok_sw: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_in, rec.zero_vec2f(), cws)
+    let ok_sw: i32 = bdpt.bdpt_camera_sample_wi(cam, film, 0.0, pt_in, rec.zero_vec2f(), cws)
     p7_chk(ok_sw == 1)
     let sw_wi: f64 = mem.load_f64(cws + layout.BDPT_CAMERA_WI_SAMPLE_WEIGHT)
     let sw_pd: f64 = mem.load_f64(cws + layout.BDPT_CAMERA_WI_SAMPLE_PDF)
@@ -1206,7 +1206,7 @@ fn test_p7_reg_ortho_bdpt() {
     p7_chk(ok_sx)
     p7_chk(ok_sy)
     let pt_beh: rec.Vec3f = linalg_shims.vec3_make(0.0, 0.0, 5.0)
-    let ok_beh: i32 = bdpt.bdpt_camera_sample_wi(cam, film, pt_beh, rec.zero_vec2f(), cws)
+    let ok_beh: i32 = bdpt.bdpt_camera_sample_wi(cam, film, 0.0, pt_beh, rec.zero_vec2f(), cws)
     film_camera.film_free(film)
     p7_chk(ok_beh == 0)
     let w: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt_minst_p7_ortho.pbrt"), mem.literal("LookAt 0 0 3.0  0 0 0  0 1 0\nCamera \"orthographic\" \"float screenwindow\" [ -1.5 1.5 -1.5 1.5 ]\nSampler \"independent\" \"integer pixelsamples\" 64\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 10 \"integer yresolution\" 10\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 0.5 1.5 ] \"rgb I\" [ 10 10 10 ]\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [ 0.8 0.8 0.8 ]\n  Shape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ -3 -3 -0.5  3 -3 -0.5  3 3 -0.5  -3 3 -0.5 ]\nAttributeEnd\n"))

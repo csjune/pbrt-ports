@@ -29,6 +29,7 @@ pub const BDPT_RENDER_CTX_SIZE: usize = 144
 
 pub const BDPT_VERTEX_KIND: usize = 0
 pub const BDPT_VERTEX_DELTA: usize = 4
+pub const BDPT_VERTEX_TIME: usize = 8
 pub const BDPT_VERTEX_BETA: usize = 32
 pub const BDPT_VERTEX_PDF_FORWARD: usize = 64
 pub const BDPT_VERTEX_PDF_REVERSE: usize = 72
@@ -753,7 +754,8 @@ pub const MORTON_PRIM_CENTROID: usize = 64
 pub const MORTON_PRIM_SIZE: usize = 88
 
 pub const NAMED_COORD_SYS_TRANSFORM: usize = 32
-pub const NAMED_COORD_SYS_SIZE: usize = 288
+pub const NAMED_COORD_SYS_END_TRANSFORM: usize = 288
+pub const NAMED_COORD_SYS_SIZE: usize = 544
 
 pub const NVDB_MAJ_JOB_DENSITY: usize = 0
 pub const NVDB_MAJ_JOB_GRID: usize = 8
@@ -793,6 +795,7 @@ pub const PBRT_BVH_KDTREE: usize = 128
 pub const PBRT_BVH_SIZE: usize = 136
 
 pub const PBRT_CAMERA_KIND: usize = 0
+pub const PBRT_CAMERA_MOTION: usize = 8
 pub const PBRT_CAMERA_RENDER_FROM_CAMERA: usize = 32
 pub const PBRT_CAMERA_FOV: usize = 288
 pub const PBRT_CAMERA_TAN_HALF_FOV: usize = 296
@@ -1137,7 +1140,8 @@ pub const PBRT_PARSE_CTX_ACTIVE_TRANSFORMS: usize = 75328
 pub const PBRT_PARSE_CTX_TRANSFORM_START_TIME: usize = 75584
 pub const PBRT_PARSE_CTX_TRANSFORM_END_TIME: usize = 75592
 pub const PBRT_PARSE_CTX_DISPLACEMENT_EDGE_SCALE: usize = 75600
-pub const PBRT_PARSE_CTX_SIZE: usize = 75616
+pub const PBRT_PARSE_CTX_CAMERA_MOTION: usize = 75616
+pub const PBRT_PARSE_CTX_SIZE: usize = 75648
 
 pub const PBRT_PL_ARENA_BUF: usize = 0
 pub const PBRT_PL_ARENA_CAP: usize = 8
@@ -1734,6 +1738,7 @@ pub const WF_HIT_ITEM_SIZE: usize = 376
 pub const WF_PATH_STATE_PIXEL_X: usize = 0
 pub const WF_PATH_STATE_PIXEL_Y: usize = 4
 pub const WF_PATH_STATE_FILTER_WEIGHT: usize = 8
+pub const WF_PATH_STATE_TIME: usize = 16
 pub const WF_PATH_STATE_WAVELENGTHS: usize = 32
 pub const WF_PATH_STATE_RADIANCE: usize = 96
 pub const WF_PATH_STATE_BETA: usize = 128

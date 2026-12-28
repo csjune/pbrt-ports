@@ -31,6 +31,7 @@ pub fn zero_addr_flag_result() -> AddrFlagResult {
 pub type BDPTVertex {
     pub kind: i32
     pub delta: i32
+    pub time: f64
     pub beta: F64x4
     pub pdf_forward: f64
     pub pdf_reverse: f64
@@ -51,7 +52,7 @@ pub type BDPTVertex {
 }
 
 pub fn zero_bdptvertex() -> BDPTVertex {
-    return BDPTVertex { kind: 0, delta: 0, beta: zero_f64x4(), pdf_forward: 0.0, pdf_reverse: 0.0, position: zero_vec3f(), position_error: zero_vec3f(), wo: zero_vec3f(), geometric_normal: zero_vec3f(), shading_normal: zero_vec3f(), dpdu: zero_vec3f(), uv: zero_vec2f(), material_id: 0, light_id: 0, on_surface: 0, is_infinite: 0, regularize: 0, triangle: 0, texture_differentials: zero_texture_diffs() }
+    return BDPTVertex { kind: 0, delta: 0, time: 0.0, beta: zero_f64x4(), pdf_forward: 0.0, pdf_reverse: 0.0, position: zero_vec3f(), position_error: zero_vec3f(), wo: zero_vec3f(), geometric_normal: zero_vec3f(), shading_normal: zero_vec3f(), dpdu: zero_vec3f(), uv: zero_vec2f(), material_id: 0, light_id: 0, on_surface: 0, is_infinite: 0, regularize: 0, triangle: 0, texture_differentials: zero_texture_diffs() }
 }
 
 pub type BSDFSample {
@@ -1144,6 +1145,7 @@ pub fn zero_pbrt_cam_min_diff() -> PbrtCamMinDiff {
 
 pub type PbrtCamera {
     pub kind: i32
+    pub motion: usize
     pub render_from_camera: Transform
     pub fov: f64
     pub tan_half_fov: f64
@@ -1162,7 +1164,7 @@ pub type PbrtCamera {
 }
 
 pub fn zero_pbrt_camera() -> PbrtCamera {
-    return PbrtCamera { kind: 0, render_from_camera: zero_transform(), fov: 0.0, tan_half_fov: 0.0, screen_x0: 0.0, screen_x1: 0.0, screen_y0: 0.0, screen_y1: 0.0, lens_radius: 0.0, focal_distance: 0.0, shutter_open: 0.0, shutter_close: 0.0, res_x: 0, res_y: 0, medium_id: 0, render_origin: zero_vec3f() }
+    return PbrtCamera { kind: 0, motion: 0, render_from_camera: zero_transform(), fov: 0.0, tan_half_fov: 0.0, screen_x0: 0.0, screen_x1: 0.0, screen_y0: 0.0, screen_y1: 0.0, lens_radius: 0.0, focal_distance: 0.0, shutter_open: 0.0, shutter_close: 0.0, res_x: 0, res_y: 0, medium_id: 0, render_origin: zero_vec3f() }
 }
 
 pub type PbrtFilm {

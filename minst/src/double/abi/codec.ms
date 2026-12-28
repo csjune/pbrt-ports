@@ -13,12 +13,13 @@ pub fn write_addr_array3(address: usize, value: rec.AddrArray3) {
 }
 
 pub fn read_bdptvertex(address: usize) -> rec.BDPTVertex {
-    return rec.BDPTVertex { kind: mem.load_i32(address), delta: mem.load_i32(address + 4), beta: read_f64x4(address + 32), pdf_forward: mem.load_f64(address + 64), pdf_reverse: mem.load_f64(address + 72), position: read_vec3f(address + 80), position_error: read_vec3f(address + 104), wo: read_vec3f(address + 128), geometric_normal: read_vec3f(address + 152), shading_normal: read_vec3f(address + 176), dpdu: read_vec3f(address + 200), uv: read_vec2f(address + 224), material_id: mem.load_i32(address + 240), light_id: mem.load_i32(address + 244), on_surface: mem.load_i32(address + 248), is_infinite: mem.load_i32(address + 252), regularize: mem.load_i32(address + 256), triangle: mem.load_i32(address + 260), texture_differentials: read_texture_diffs(address + 288) }
+    return rec.BDPTVertex { kind: mem.load_i32(address), delta: mem.load_i32(address + 4), time: mem.load_f64(address + 8), beta: read_f64x4(address + 32), pdf_forward: mem.load_f64(address + 64), pdf_reverse: mem.load_f64(address + 72), position: read_vec3f(address + 80), position_error: read_vec3f(address + 104), wo: read_vec3f(address + 128), geometric_normal: read_vec3f(address + 152), shading_normal: read_vec3f(address + 176), dpdu: read_vec3f(address + 200), uv: read_vec2f(address + 224), material_id: mem.load_i32(address + 240), light_id: mem.load_i32(address + 244), on_surface: mem.load_i32(address + 248), is_infinite: mem.load_i32(address + 252), regularize: mem.load_i32(address + 256), triangle: mem.load_i32(address + 260), texture_differentials: read_texture_diffs(address + 288) }
 }
 
 pub fn write_bdptvertex(address: usize, value: rec.BDPTVertex) {
     mem.store_i32(address, value.kind)
     mem.store_i32(address + 4, value.delta)
+    mem.store_f64(address + 8, value.time)
     write_f64x4(address + 32, value.beta)
     mem.store_f64(address + 64, value.pdf_forward)
     mem.store_f64(address + 72, value.pdf_reverse)
@@ -860,11 +861,12 @@ pub fn write_pbrt_cam_min_diff(address: usize, value: rec.PbrtCamMinDiff) {
 }
 
 pub fn read_pbrt_camera(address: usize) -> rec.PbrtCamera {
-    return rec.PbrtCamera { kind: mem.load_i32(address), render_from_camera: read_transform(address + 32), fov: mem.load_f64(address + 288), tan_half_fov: mem.load_f64(address + 296), screen_x0: mem.load_f64(address + 304), screen_x1: mem.load_f64(address + 312), screen_y0: mem.load_f64(address + 320), screen_y1: mem.load_f64(address + 328), lens_radius: mem.load_f64(address + 336), focal_distance: mem.load_f64(address + 344), shutter_open: mem.load_f64(address + 352), shutter_close: mem.load_f64(address + 360), res_x: mem.load_i32(address + 368), res_y: mem.load_i32(address + 372), medium_id: mem.load_i32(address + 376), render_origin: read_vec3f(address + 384) }
+    return rec.PbrtCamera { kind: mem.load_i32(address), motion: mem.load_usize(address + 8), render_from_camera: read_transform(address + 32), fov: mem.load_f64(address + 288), tan_half_fov: mem.load_f64(address + 296), screen_x0: mem.load_f64(address + 304), screen_x1: mem.load_f64(address + 312), screen_y0: mem.load_f64(address + 320), screen_y1: mem.load_f64(address + 328), lens_radius: mem.load_f64(address + 336), focal_distance: mem.load_f64(address + 344), shutter_open: mem.load_f64(address + 352), shutter_close: mem.load_f64(address + 360), res_x: mem.load_i32(address + 368), res_y: mem.load_i32(address + 372), medium_id: mem.load_i32(address + 376), render_origin: read_vec3f(address + 384) }
 }
 
 pub fn write_pbrt_camera(address: usize, value: rec.PbrtCamera) {
     mem.store_i32(address, value.kind)
+    mem.store_usize(address + 8, value.motion)
     write_transform(address + 32, value.render_from_camera)
     mem.store_f64(address + 288, value.fov)
     mem.store_f64(address + 296, value.tan_half_fov)

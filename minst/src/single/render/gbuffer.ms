@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use numeric.animated
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.spectrum
@@ -44,7 +45,7 @@ fn rho(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, tri: i32, ns: re
 }
 
 // Ray differential origins already lie in the tangent plane after projection.
-pub fn visible_capture(visible: usize, film: usize, cam: usize, si: usize, diff: usize, projected: bool, mats: usize, id: i32, textures: usize, uvd: rec.TextureDiffs, lams: rec.F32x4) {
+pub fn visible_capture(visible: usize, film: usize, cam: usize, time: f32, si: usize, diff: usize, projected: bool, mats: usize, id: i32, textures: usize, uvd: rec.TextureDiffs, lams: rec.F32x4) {
     let normal_mat: usize = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
     let s: rec.SurfaceInteraction = codec.read_surface_interaction(si)
     let p: rec.Vec3f = s.p
@@ -74,16 +75,27 @@ pub fn visible_capture(visible: usize, film: usize, cam: usize, si: usize, diff:
     var x: rec.Vec3f = rec.zero_vec3f()
     var y: rec.Vec3f = rec.zero_vec3f()
     if (flags & 512) != 0 {
-        let origin: rec.Vec3f = codec.read_vec3f(cam + layout.PBRT_CAMERA_RENDER_ORIGIN)
-        let wp: rec.Vec3f = linalg_shims.vec3_add(p, origin)
-        pos = wp
-        normal = n0
-        shading = ns0
-        x = dx
-        y = dy
+        let world = animated.world_frame(cam)
+        if world == 0 {
+            let origin = codec.read_vec3f(cam + layout.PBRT_CAMERA_RENDER_ORIGIN)
+            pos = linalg_shims.vec3_add(p, origin)
+            normal = n0
+            shading = ns0
+            x = dx
+            y = dy
+        } else {
+            // The world frame stays fixed even as the camera moves.
+            pos = linalg_shims.mat4_apply_point(world, p)
+            normal = linalg_shims.xform_apply_normal(world, n0)
+            shading = linalg_shims.xform_apply_normal(world, ns0)
+            x = linalg_shims.mat4_apply_vec(world, dx)
+            y = linalg_shims.mat4_apply_vec(world, dy)
+        }
     } else {
-        let inv: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_INVERSE
-        linalg_shims.mat4_transpose(cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_MATRIX, normal_mat)
+        let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+        let xf = animated.transform_at(cam, time, frame)
+        let inv = xf + layout.TRANSFORM_INVERSE
+        linalg_shims.mat4_transpose(xf, normal_mat)
         let cp: rec.Vec3f = linalg_shims.mat4_apply_point(inv, p)
         let cn: rec.Vec3f = linalg_shims.mat4_apply_vec(normal_mat, n0)
         let cns: rec.Vec3f = linalg_shims.mat4_apply_vec(normal_mat, ns0)

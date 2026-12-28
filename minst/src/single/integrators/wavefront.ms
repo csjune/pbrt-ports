@@ -93,6 +93,9 @@ fn wf_stage_gen_rays(sc: usize, x0: i32, y0: i32, x1: i32, y1: i32, s_idx: i32, 
             mem.store_i32(st + layout.WF_PATH_STATE_VISIBLE, 0)
             mem.store_i32(st + layout.WF_PATH_STATE_PIXEL_X, px)
             mem.store_i32(st + layout.WF_PATH_STATE_PIXEL_Y, py)
+            // Carry absolute shutter time with the path across all surface
+            // and volume queues. Shadow ray tMax is a separate distance.
+            mem.store_f32(st + layout.WF_PATH_STATE_TIME, ray.time)
             mem.store_f32(st + layout.WF_PATH_STATE_FILTER_WEIGHT, cs_sample.weight)
             codec.write_sampled_wavelengths(st + layout.WF_PATH_STATE_WAVELENGTHS, swl)
             codec.write_f32x4(st + layout.WF_PATH_STATE_RADIANCE, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 })
@@ -788,6 +791,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
             mem.store_i32(si_outm_p, hit_med)
         }
         let st: usize = states + pid as i64 as usize * layout.WF_PATH_STATE_SIZE
+        let path_time = mem.load_f32(st + layout.WF_PATH_STATE_TIME)
         let swl_p: usize = st + layout.WF_PATH_STATE_WAVELENGTHS
         let L_p: usize = st + layout.WF_PATH_STATE_RADIANCE
         let b_p: usize = st + layout.WF_PATH_STATE_BETA
@@ -901,7 +905,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                         let layer_flags: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_LAYER_FLAGS)
                         var uv_diffs: rec.TextureDiffs = rec.zero_texture_diffs()
                         if ((ht012 || (layer_flags != 0)) || has_bmp0) && has_wf_diffs {
-                            let uvd_w: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_wf, cam_md, diff_scale, si)
+                            let uvd_w: rec.TextureDiffs = film_camera.si_texture_diffs_approx(cam_wf, path_time, cam_md, diff_scale, si)
                             uv_diffs = uvd_w
                         } else {
                             uv_diffs = rec.zero_texture_diffs()
@@ -914,8 +918,8 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                         let ls_n: rec.Vec3f = lights.light_context_normal(lsamp, si_n, si_ns)
                         let si_dpdu: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                         if (depth == 0) && gbuffer_2 {
-                            film_camera.si_position_diffs(cam_wf, cam_md, diff_scale, si, vis_origins)
-                            gbuffer.visible_capture(st + layout.WF_PATH_STATE_VISIBLE, film_g, cam_wf, si, vis_origins, true, mats, mat_id, textures, uv_diffs, lams)
+                            film_camera.si_position_diffs(cam_wf, path_time, cam_md, diff_scale, si, vis_origins)
+                            gbuffer.visible_capture(st + layout.WF_PATH_STATE_VISIBLE, film_g, cam_wf, path_time, si, vis_origins, true, mats, mat_id, textures, uv_diffs, lams)
                         }
                         let depth1: i32 = depth + 1
                         let hl0: bool = n_lights > 0

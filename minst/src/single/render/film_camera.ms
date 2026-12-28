@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
@@ -1837,6 +1838,7 @@ pub fn camera_init(cam: usize, kind: i32, render_from_cam: usize, fov_deg: f32, 
     let f13: usize = cam + layout.PBRT_CAMERA_RES_Y
     let f14: usize = cam + layout.PBRT_CAMERA_MEDIUM_ID
     mem.store_i32(cam + layout.PBRT_CAMERA_KIND, kind)
+    mem.store_usize(cam + layout.PBRT_CAMERA_MOTION, 0)
     codec.write_vec3f(cam + layout.PBRT_CAMERA_RENDER_ORIGIN, rec.zero_vec3f())
     let xf: rec.Transform = codec.read_transform(render_from_cam)
     codec.write_transform(cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA, xf)
@@ -1953,6 +1955,14 @@ fn perspective_raster_direction(th: f32, sx0: f32, sx1: f32, sy0: f32, sy1: f32,
     return d0
 }
 
+// Sampler time is in [0, 1]. Every transform lookup below receives an
+// absolute shutter time, never a normalized sampler dimension.
+pub fn camera_sample_time(cam: usize, u: f32) -> f32 {
+    let open = mem.load_f32(cam + layout.PBRT_CAMERA_SHUTTER_OPEN)
+    let close = mem.load_f32(cam + layout.PBRT_CAMERA_SHUTTER_CLOSE)
+    return float_bits.lerp(u, open, close)
+}
+
 pub fn camera_generate_ray(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_time: f32) -> rec.Ray {
     let r: rec.Ray = camera_ray_at_offset(cam, p_film, u_lens, u_time, 0)
     return r
@@ -1972,7 +1982,6 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     let ro_out: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let rd_out: usize = mem.stack(layout.VEC3F_SIZE, 16)
     let unused_limit: usize = mem.stack(4, 8)
-    let f1: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA
     let kind: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
     let th: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
     let sx0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_X0)
@@ -1981,8 +1990,6 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     let sy1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SCREEN_Y1)
     let lens_r: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_LENS_RADIUS)
     let focal_d: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_FOCAL_DISTANCE)
-    let sh0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SHUTTER_OPEN)
-    let sh1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SHUTTER_CLOSE)
     let rx: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
     let ry: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
     let med_id: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_MEDIUM_ID)
@@ -1996,7 +2003,7 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     let ryf: f32 = ryc as f32
     let nx: f32 = px / rxf
     let ny: f32 = py / ryf
-    let time: f32 = float_bits.lerp(u_time, sh0, sh1)
+    let time: f32 = camera_sample_time(cam, u_time)
     if kind >= 3 {
         let r_real: rec.Ray = realistic_cam.realistic_generate_ray_weighted(cam, kind - 3, p_film, u_lens, time, med_id, out_weight)
         return r_real
@@ -2086,6 +2093,16 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
             dc = rd_c
         }
     }
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let f1 = animated.transform_at(cam, time, frame)
+    let moving = animated.moving(cam)
+    if moving && axis != 0 {
+        // Transform::operator()(RayDifferential) offsets only the main
+        // ray for roundoff. Auxiliary origins transform as ordinary points.
+        let origin = linalg_shims.mat4_apply_point(f1, oc)
+        let direction = linalg_shims.mat4_apply_vec(f1, dc)
+        return rec.Ray { origin, direction, time, medium: med_id }
+    }
     linalg_shims.mat4_apply_ray_tmax(f1 + layout.TRANSFORM_MATRIX, oc, dc, 0.0 as f32, ro_out, rd_out, unused_limit)
     let ow: rec.Vec3f = codec.read_vec3f(ro_out)
     let dw0: rec.Vec3f = codec.read_vec3f(rd_out)
@@ -2093,7 +2110,9 @@ fn camera_ray_at_offset_w(cam: usize, p_film: rec.Vec2f, u_lens: rec.Vec2f, u_ti
     let wd2: f32 = linalg_shims.vec3_len_sq(dw0)
     let ae: f32 = ffi.fabs_f32(wd2 - 1.0 as f32)
     var dw: rec.Vec3f = rec.zero_vec3f()
-    if persp && (ae <= 9.536743e-7 as f32) {
+    // An animated transform may contain scale or shear. Keep its
+    // parameterization, including the original ray's time and medium.
+    if moving || (persp && (ae <= 9.536743e-7 as f32)) {
         dw = dw0
     } else {
         let normalized: rec.Vec3f = linalg_shims.vec3_normalize(dw0)
@@ -2805,7 +2824,9 @@ pub fn camera_diff_scale(spp: i32) -> f32 {
 
 // Precompute camera minimum position/direction differentials matching pbrt-v4 CameraBase::FindMinimumDifferentials
 pub fn camera_find_min_diffs(cam: usize, out_md: usize) {
-    let f1_mi: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_INVERSE
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let mid = camera_sample_time(cam, 0.5)
+    let f1_mi = animated.transform_at(cam, mid, frame) + layout.TRANSFORM_INVERSE
     let rx_i: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
     let ry_i: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
     let rx_ok: bool = rx_i > 0
@@ -3105,11 +3126,12 @@ pub fn project_ray_diffs(si: usize, diff: usize) -> rec.TextureDiffsFlagResult {
 }
 
 // Approximate UV and render-space position differentials matching v4 CameraBase::Approximate_dp_dxy
-fn si_approx(cam: usize, md: usize, diff_scale: f32, si: usize, outputs: usize) -> rec.TextureDiffs {
-    let m_wfc: usize = cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_MATRIX
+fn si_approx(cam: usize, time: f32, md: usize, diff_scale: f32, si: usize, outputs: usize) -> rec.TextureDiffs {
+    let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let m_wfc = animated.transform_at(cam, time, frame)
     let p: rec.Vec3f = codec.read_vec3f(si)
     let n: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_NORMAL)
-    let pcam: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_INVERSE, p)
+    let pcam: rec.Vec3f = linalg_shims.mat4_apply_inverse_point(m_wfc + layout.TRANSFORM_INVERSE, p)
     let pl2: f32 = linalg_shims.vec3_len_sq(pcam)
     if !(pl2 > 0.0 as f32) {
         return rec.zero_texture_diffs()
@@ -3175,14 +3197,14 @@ fn si_approx(cam: usize, md: usize, diff_scale: f32, si: usize, outputs: usize) 
     return foot
 }
 
-pub fn si_texture_diffs_approx(cam: usize, md: usize, scale: f32, si: usize) -> rec.TextureDiffs {
-    let r: rec.TextureDiffs = si_approx(cam, md, scale, si, 0)
+pub fn si_texture_diffs_approx(cam: usize, time: f32, md: usize, scale: f32, si: usize) -> rec.TextureDiffs {
+    let r: rec.TextureDiffs = si_approx(cam, time, md, scale, si, 0)
     return r
 }
 
-pub fn si_position_diffs(cam: usize, md: usize, scale: f32, si: usize, origins: usize) {
+pub fn si_position_diffs(cam: usize, time: f32, md: usize, scale: f32, si: usize, origins: usize) {
     let p: rec.Vec3f = codec.read_vec3f(si)
     codec.write_vec3f(origins, p)
     codec.write_vec3f(origins + layout.VEC3F_SIZE, p)
-    si_approx(cam, md, scale, si, origins)
+    si_approx(cam, time, md, scale, si, origins)
 }

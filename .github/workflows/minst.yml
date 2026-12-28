@@ -126,7 +126,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: lml-pkg/lml
-          ref: 94aae3cd33bc1f68384312a3b374066dcecd0959
+          ref: b80421895b54516a555aee2a9b5a700ea1ec96a1
           path: _lml
           persist-credentials: false
 

@@ -16,8 +16,8 @@ The tested toolchain uses these revisions.
 | Component | Revision |
 | --- | --- |
 | [Minst](https://github.com/csjune/minst-lang) | [ed69f06c](https://github.com/csjune/minst-lang/commit/ed69f06c97a51af0e04741d3f7ace5ee68a998ee) |
-| [lml](https://github.com/lml-pkg/lml) | [94aae3cd](https://github.com/lml-pkg/lml/commit/94aae3cd33bc1f68384312a3b374066dcecd0959) |
-| [lml-std](https://github.com/lml-pkg/lml-std) | [2f98dd65](https://github.com/lml-pkg/lml-std/commit/2f98dd65d95a4224ec5d6cff72ab724103139b52) |
+| [lml](https://github.com/lml-pkg/lml) | [b8042189](https://github.com/lml-pkg/lml/commit/b80421895b54516a555aee2a9b5a700ea1ec96a1) |
+| [lml-std](https://github.com/lml-pkg/lml-std) | [e9efa434](https://github.com/lml-pkg/lml-std/commit/e9efa434e38137e115a2a729243a45779a7d7d72) |
 | [lml-ext](https://github.com/lml-pkg/lml-ext) | [f171acd8](https://github.com/lml-pkg/lml-ext/commit/f171acd8637eea504e48f4e7940588389c20093a) |
 
 Run these commands from the repository root. The first build uses Git to resolve the

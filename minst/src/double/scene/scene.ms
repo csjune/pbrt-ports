@@ -817,6 +817,8 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 }
 
 pub fn scene_finalize(sc: usize) -> i32 {
+    // The renderer uses one immutable set of options for all worker threads.
+    image.set_disable_texture_filtering(scene_jitter_disabled(sc, 4) as i32)
     let film: usize = sc + layout.PBRT_SCENE_FILM
     let pix: usize = mem.load_usize(film + layout.PBRT_FILM_PIXELS)
     if pix == 0 {

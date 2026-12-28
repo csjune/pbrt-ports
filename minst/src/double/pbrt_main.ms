@@ -263,6 +263,7 @@ pub fn entry() -> i32 {
     let compact: usize = mem.stack(1, 1)
     let dj_pix: usize = mem.stack(4, 4)
     let dj_wav: usize = mem.stack(4, 4)
+    let no_filter = mem.stack(4, 4)
     let do_fd: usize = mem.stack(4, 4)
     let do_quick: usize = mem.stack(4, 4)
     let des_tmp: usize = mem.stack(8, 8)
@@ -270,6 +271,7 @@ pub fn entry() -> i32 {
     mem.store_u8(compact, true as u8)
     mem.store_i32(dj_pix, 0)
     mem.store_i32(dj_wav, 0)
+    mem.store_i32(no_filter, 0)
     mem.store_i32(do_fd, 0)
     mem.store_i32(do_quick, 0)
     mem.store_f64(des_tmp, 1.0)
@@ -669,7 +671,7 @@ pub fn entry() -> i32 {
                                                         } else {
                                                             let edtf: i32 = ffi.lml_str_eq(arg, mem.literal("--disable-texture-filtering"))
                                                             if edtf != 0 {
-                                                                image.set_disable_texture_filtering(1)
+                                                                mem.store_i32(no_filter, 1)
                                                                 let i_dtf: i32 = i + 1
                                                                 i_n = i_dtf
                                                                 ov_n = out_ov
@@ -909,7 +911,7 @@ pub fn entry() -> i32 {
             mem.store_i32(scene_2 + layout.PBRT_SCENE_USE_WAVEFRONT, use_wf)
             // Option directives override their command-line defaults in file order.
             let jitter = mem.load_i32(dj_pix) | (mem.load_i32(dj_wav) << 1)
-            mem.store_i32(scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK, jitter)
+            mem.store_i32(scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK, jitter | (mem.load_i32(no_filter) << 2))
             let pok_s: i32 = parser.parse_scene_files(scene_paths, scene_2, render_space)
             if pok_s == 0 {
                 args_log.err_value(mem.literal("pbrt: failed to read scene file\n"))

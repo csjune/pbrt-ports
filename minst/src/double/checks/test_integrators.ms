@@ -1,4 +1,6 @@
 use abi.calls as ffi
+use abi.codec
+use abi.records as rec
 use abi.layout
 use checks.scene_files
 use formats.image as image_io
@@ -375,10 +377,36 @@ fn displacement_scale() -> bool {
     return valid
 }
 
+fn texture_footprint() -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    let old = mem.load_i32(storage.disable_tex_filter())
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nOption \"disabletexturefiltering\" true\nWorldBegin\n")
+    var valid = read_scene(sc, text) && scene.scene_finalize(sc) != 0
+    if valid {
+        let si = mem.stack(layout.SURFACE_INTERACTION_SIZE, 16)
+        let diff = mem.stack(layout.PBRT_RAY_DIFF_SIZE, 16)
+        let p = rec.Vec3f { x: 2.0, y: 4.0, z: 8.0 }
+        mem.fill(si, 0, layout.SURFACE_INTERACTION_SIZE)
+        mem.fill(diff, 0, layout.PBRT_RAY_DIFF_SIZE)
+        codec.write_vec3f(si, p)
+        let projected = film_camera.project_ray_diffs(si, diff)
+        let result = codec.read_pbrt_ray_diff(diff)
+        valid = projected.flag && projected.value.dpdx.x == 0.0 as f64 && projected.value.uv.x == 0.0 as f64
+        valid = valid && result.rx_origin.x == p.x && result.ry_origin.y == p.y
+        let fallback = film_camera.si_texture_diffs_approx(sc + layout.PBRT_SCENE_CAMERA, 0.5 as f64, 0, 1.0 as f64, si)
+        valid = valid && fallback.dpdy.y == 0.0 as f64 && fallback.uv.z == 0.0 as f64
+    }
+    scene.scene_free(sc)
+    mem.store_i32(storage.disable_tex_filter(), old)
+    return valid
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
     ffi.lml_test_record(mem.literal("integrators/displacement_scale"), displacement_scale() as i32)
+    ffi.lml_test_record(mem.literal("integrators/texture_footprint"), texture_footprint() as i32)
     ffi.lml_test_record(mem.literal("integrators/delta_intervals"), event_intervals() as i32)
     ffi.lml_test_record(mem.literal("integrators/delta_lights"), delta_lights() as i32)
     ffi.lml_test_record(mem.literal("integrators/simplevol_volume"), check_volume() as i32)

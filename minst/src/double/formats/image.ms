@@ -891,9 +891,7 @@ pub fn normalmap_take(mm: usize, src: usize) -> i32 {
 
 pub fn mipmap_init(mm: usize, src: usize, wrap: i32, filter_mode: i32, max_aniso: f64) -> i32 {
     ensure_io_hooks()
-    let dtf: i32 = mem.load_i32(data.disable_tex_filter())
-    let eff_mode: i32 = if dtf != 0 { 0 } else { filter_mode }
-    let r: i32 = ffi.lml_mipmap_init_f32(mm, src, wrap, eff_mode, max_aniso as f32)
+    let r: i32 = ffi.lml_mipmap_init_f32(mm, src, wrap, filter_mode, max_aniso as f32)
     if r == 0 {
         return r
     }

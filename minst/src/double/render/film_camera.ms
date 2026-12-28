@@ -3093,6 +3093,14 @@ fn texture_diffs(si: usize, dx: rec.Vec3f, dy: rec.Vec3f) -> rec.TextureDiffs {
 }
 
 pub fn project_ray_diffs(si: usize, diff: usize) -> rec.TextureDiffsFlagResult {
+    // v4 disables filtering by suppressing both texture and position
+    // differentials. Preserve the declared image filter at zero footprint.
+    if mem.load_i32(data.disable_tex_filter()) != 0 {
+        let p = codec.read_vec3f(si)
+        codec.write_vec3f(diff, p)
+        codec.write_vec3f(diff + layout.PBRT_RAY_DIFF_RY_ORIGIN, p)
+        return rec.TextureDiffsFlagResult { value: rec.zero_texture_diffs(), flag: true }
+    }
     let r: rec.PbrtRayDiff = codec.read_pbrt_ray_diff(diff)
     let rxo: rec.Vec3f = r.rx_origin
     let ryo: rec.Vec3f = r.ry_origin
@@ -3131,6 +3139,9 @@ pub fn project_ray_diffs(si: usize, diff: usize) -> rec.TextureDiffsFlagResult {
 
 // Approximate UV and render-space position differentials matching v4 CameraBase::Approximate_dp_dxy
 fn si_approx(cam: usize, time: f64, md: usize, diff_scale: f64, si: usize, outputs: usize) -> rec.TextureDiffs {
+    if mem.load_i32(data.disable_tex_filter()) != 0 {
+        return rec.zero_texture_diffs()
+    }
     let frame = mem.stack(layout.TRANSFORM_SIZE, 16)
     let m_wfc = animated.transform_at(cam, time, frame)
     let p: rec.Vec3f = codec.read_vec3f(si)

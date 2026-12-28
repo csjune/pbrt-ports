@@ -256,8 +256,7 @@ pub fn normalmap_rgb(mm: usize, u: f32, v: f32) -> rec.Vec3f {
 
 pub fn mipmap_init(mm: usize, src: usize, wrap: i32, filter_mode: i32, max_aniso: f32) -> i32 {
     ensure_io_hooks()
-    let dtf: i32 = mem.load_i32(data.disable_tex_filter())
-    let r: i32 = ffi.lml_mipmap_init_f32(mm, src, wrap, if dtf != 0 { 0 } else { filter_mode }, max_aniso)
+    let r: i32 = ffi.lml_mipmap_init_f32(mm, src, wrap, filter_mode, max_aniso)
     if r == 0 {
         return r
     }

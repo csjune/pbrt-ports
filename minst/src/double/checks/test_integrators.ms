@@ -88,6 +88,12 @@ fn mean_match(sc: usize, expected: f64) -> bool {
     if film_camera.film_to_image(sc + layout.PBRT_SCENE_FILM, 1.0 as f64, image) == 0 {
         return false
     }
+    let sum = reference_sum(image)
+    ffi.lml_img_free(image)
+    return ffi.fabs_f64(sum / 144.0 - expected) < 0.000006
+}
+
+fn reference_sum(image: usize) -> f64 {
     var sum: f64 = 0.0
     var y: i32 = 0
     while y < 6 {
@@ -102,8 +108,7 @@ fn mean_match(sc: usize, expected: f64) -> bool {
         }
         y = y + 1
     }
-    ffi.lml_img_free(image)
-    return ffi.fabs_f64(sum / 144.0 - expected) < 0.000006
+    return sum
 }
 
 fn volume(text: usize, expected: f64) -> bool {
@@ -663,7 +668,37 @@ fn check_simplepath_coatedconductor() -> bool {
 
 fn check_randomwalk_coateddiffuse() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"randomwalk\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
-    return reference_case(text, 0.6408877012630304, false)
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    var valid = read_scene(sc, text) && !diffuse.enabled(sc)
+    if valid {
+        scene.apply_sampling_options(sc, -1, false)
+        valid = scene.scene_finalize(sc) != 0 && reference_render(sc)
+    }
+    let image = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    if valid {
+        valid = film_camera.film_to_image(sc + layout.PBRT_SCENE_FILM, 1.0 as f64, image) != 0
+    }
+    scene.scene_free(sc)
+    if !valid {
+        return false
+    }
+
+    // v4 with and without FMA in libm differs only at (3, 2). The sine
+    // of the sampled azimuth differs by one ULP, changing the entire
+    // layered BSDF stream seeded from the bits of the direction.
+    let r = ffi.lml_img_get_channel(image, 3, 2, 0, 3) as f64
+    let g = ffi.lml_img_get_channel(image, 3, 2, 1, 3) as f64
+    let b = ffi.lml_img_get_channel(image, 3, 2, 2, 3) as f64
+    let rest = (reference_sum(image) - r - g - b) / 141.0
+    ffi.lml_img_free(image)
+    let fused = ffi.fabs_f64(r - 0.19643168151378632) < 0.000001 &&
+        ffi.fabs_f64(g - 0.2517804205417633) < 0.000001 &&
+        ffi.fabs_f64(b - 0.24315926432609558) < 0.000001
+    let separate = ffi.fabs_f64(r - 0.20928408205509186) < 0.000001 &&
+        ffi.fabs_f64(g - 0.2676500082015991) < 0.000001 &&
+        ffi.fabs_f64(b - 0.2626984715461731) < 0.000001
+    return (fused || separate) && ffi.fabs_f64(rest - 0.6496202667765584) < 0.000006
 }
 
 fn check_sppm_dielectric() -> bool {

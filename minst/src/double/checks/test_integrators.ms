@@ -319,8 +319,66 @@ fn report_gaussian() -> bool {
     return function_case(text, expected, true, false)
 }
 
+fn option_case(text: usize, sampler: i32, sppm: i32, flags: i32) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    mem.store_i32(sc + layout.PBRT_SCENE_SEED, 7)
+    mem.store_i32(sc + layout.PBRT_SCENE_DISABLED_JITTER_MASK, 3)
+    var valid = read_scene(sc, text)
+    if valid {
+        valid = mem.load_i32(sc + layout.PBRT_SCENE_SEED) == sampler
+        valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED) == sppm
+        valid = valid && mem.load_i32(sc + layout.PBRT_SCENE_DISABLED_JITTER_MASK) == flags
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
+fn option_precedence() -> bool {
+    let prefix = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"independent\" \"integer seed\" 5\nIntegrator \"sppm\"\nOption \"seed\" 4\nOption \"disablePixelJitter\" false\nWorldBegin\n")
+    if !option_case(prefix, 5, 4, 2) {
+        return false
+    }
+    let explicit = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nOption \"seed\" 10\nSampler \"halton\" \"integer seed\" 0\nIntegrator \"sppm\" \"integer seed\" 11\nOption \"seed\" 8\nOption \"disablewavelengthjitter\" false\nWorldBegin\n")
+    if !option_case(explicit, 0, 11, 1) {
+        return false
+    }
+    let repeated = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"halton\" \"integer seed\" 4\nIntegrator \"sppm\" \"integer seed\" 13\nSampler \"zsobol\"\nIntegrator \"sppm\"\nWorldBegin\n")
+    return option_case(repeated, 7, 7, 3)
+}
+
+fn displaced_triangles(scale: f64) -> i32 {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    let old = mem.load_f64(storage.disp_edge_scale())
+    parser.set_displacement_edge_scale(scale)
+    let text = mem.literal("Option \"displacementedgescale\" 2\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nTexture \"flat\" \"float\" \"constant\" \"float value\" 0\nShape \"plymesh\" \"string filename\" \"edge.ply\" \"texture displacement\" \"flat\" \"float edgelength\" 1\n")
+    var count: i32 = -1
+    if read_scene(sc, text) && mem.load_i32(sc + layout.PBRT_SCENE_N_MESHES) == 1 {
+        let mesh = mem.load_usize(sc + layout.PBRT_SCENE_MESHES)
+        count = mem.load_i32(mesh + layout.PBRT_TRI_MESH_N_TRIS)
+    }
+    parser.set_displacement_edge_scale(old)
+    scene.scene_free(sc)
+    return count
+}
+
+fn displacement_scale() -> bool {
+    let path = mem.literal("build/test_tmp/edge.ply")
+    let ply = mem.literal("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nproperty float u\nproperty float v\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 0 0 1 0 0\n1 0 0 0 0 1 1 0\n0 1 0 0 0 1 0 1\n3 0 1 2\n")
+    if scene_files.write_text(path, ply) == 0 {
+        return false
+    }
+    // The scene value 2 supersedes 0.25 and 4. Neither should split this triangle.
+    let valid = displaced_triangles(0.25 as f64) == 1 && displaced_triangles(4.0 as f64) == 1
+    ffi.lml_fs_remove(path)
+    return valid
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
+    ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
+    ffi.lml_test_record(mem.literal("integrators/displacement_scale"), displacement_scale() as i32)
     ffi.lml_test_record(mem.literal("integrators/delta_intervals"), event_intervals() as i32)
     ffi.lml_test_record(mem.literal("integrators/delta_lights"), delta_lights() as i32)
     ffi.lml_test_record(mem.literal("integrators/simplevol_volume"), check_volume() as i32)

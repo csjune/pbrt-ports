@@ -1369,7 +1369,7 @@ fn lookup_shape_disp(ctx: usize, pl: usize, out_el: usize) -> i32 {
         return -1
     }
     let el0: f32 = lexer.pl_get_float(pl, mem.literal("edgelength"), 1.0 as f32)
-    let des: f32 = mem.load_f32(data.disp_edge_scale())
+    let des: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_DISPLACEMENT_EDGE_SCALE)
     let des_eff: f32 = if des > 0.0 as f32 { des } else { 1.0 as f32 }
     let el: f32 = el0 * des_eff
     if !(el > 0.0 as f32) {
@@ -1423,9 +1423,7 @@ fn disp_queue_push(ctx: usize, proto: usize, mesh_idx: i32, disp_tid: i32, edge_
     mem.store_usize(dst + layout.DEFERRED_DISP_PROTO, proto)
     mem.store_i32(dst + layout.DEFERRED_DISP_MESH_IDX, mesh_idx)
     mem.store_i32(dst + layout.DEFERRED_DISP_DISP_TID, disp_tid)
-    let des_raw: f32 = mem.load_f32(ctx + layout.PBRT_PARSE_CTX_DISPLACEMENT_EDGE_SCALE)
-    let des: f32 = if des_raw > 0.0 as f32 { des_raw } else { 1.0 as f32 }
-    mem.store_f32(dst + layout.DEFERRED_DISP_EDGE_LENGTH, edge_length * des)
+    mem.store_f32(dst + layout.DEFERRED_DISP_EDGE_LENGTH, edge_length)
     let use_c0: bool = has_ctm != 0
     let do_c: bool = use_c0 && (ctm != 0)
     mem.store_i32(dst + layout.DEFERRED_DISP_HAS_CTM, do_c as i32)
@@ -5999,6 +5997,27 @@ fn keep_integrator_text(slot: usize, value: usize) -> bool {
     return saved != 0
 }
 
+// Sampler and SPPM each have their own optional seed. Keep a presence
+// flag, since both zero and the full signed seed range are valid values.
+// v4 supplies the final global option only for absent parameters.
+fn select_seed(pl: usize, target: usize, present: usize) {
+    let source = lexer.pl_get_ints(pl, mem.literal("seed"), 0)
+    mem.store_u8(present, (source != 0) as u8)
+    if source != 0 {
+        mem.store_i32(target, mem.load_i32(source))
+    }
+}
+
+fn resolve_seeds(ctx: usize, sc: usize) {
+    let seed = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_DEFAULT_SEED)
+    if mem.load_u8(ctx + layout.PBRT_PARSE_CTX_HAS_SAMPLER_SEED) == 0 {
+        mem.store_i32(sc + layout.PBRT_SCENE_SEED, seed)
+    }
+    if mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 9 && mem.load_u8(ctx + layout.PBRT_PARSE_CTX_HAS_SPPM_SEED) == 0 {
+        mem.store_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED, seed)
+    }
+}
+
 // The parameter arena is reset between directives. Own each selected string
 // until the next Integrator replaces it or scene_free releases the scene.
 fn keep_integrator(sc: usize, kind: i32, name: usize, pl: usize) -> bool {
@@ -6201,10 +6220,8 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 mem.store_i32(sc + layout.PBRT_SCENE_RANDOMIZATION, sam_rmode)
                                 mem.store_i32(sc + layout.PBRT_SCENE_GRID_WIDTH, sam_grid_x)
                                 mem.store_i32(sc + layout.PBRT_SCENE_DISABLE_STRATIFIED_JITTER, sam_no_jitter_i)
-                                let samp_def: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_DEFAULT_SEED)
-                                let sd: i32 = lexer.pl_get_int(pl, mem.literal("seed"), samp_def)
                                 mem.store_i32(sc_spp, spp)
-                                mem.store_i32(sc_seed, sd)
+                                select_seed(pl, sc_seed, ctx + layout.PBRT_PARSE_CTX_HAS_SAMPLER_SEED)
                                 visit_reset_arena = true
                             }
                         }
@@ -6587,7 +6604,6 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                                 }
                                                 let sd_v64: i64 = mem.load_i64(opt_iv)
                                                 let sd_v32: i32 = sd_v64 as i32
-                                                mem.store_i32(sc + layout.PBRT_SCENE_SEED, sd_v32)
                                                 mem.store_i32(ctx + layout.PBRT_PARSE_CTX_DEFAULT_SEED, sd_v32)
                                                 lexer.lex_consume(lex)
                                                 visit_reset_arena = true
@@ -6778,9 +6794,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                             mem.store_i32(ctx + layout.PBRT_PARSE_CTX_MLT_MUTATIONS_PER_PIXEL, mlt_mpp)
                                         }
                                         9 => {
-                                            let sppm_def: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_DEFAULT_SEED)
-                                            let sppm_seed: i32 = lexer.pl_get_int(pl, mem.literal("seed"), sppm_def)
-                                            mem.store_i32(sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED, sppm_seed)
+                                            select_seed(pl, sc + layout.PBRT_SCENE_CHAINS_OR_PERMUTATION_SEED, ctx + layout.PBRT_PARSE_CTX_HAS_SPPM_SEED)
                                             let sppm_ppi: i32 = lexer.pl_get_int(pl, mem.literal("photonsperiteration"), 0)
                                             let sppm_rad: f32 = lexer.pl_get_float(pl, mem.literal("radius"), 1.0 as f32)
                                             mem.store_i32(sc_ei, sppm_ppi)
@@ -7187,7 +7201,7 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     linalg_shims.xform_identity(ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER)
     mem.store_f32(ctx + layout.PBRT_PARSE_CTX_TRANSFORM_START_TIME, 0.0 as f32)
     mem.store_f32(ctx + layout.PBRT_PARSE_CTX_TRANSFORM_END_TIME, 1.0 as f32)
-    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_DISPLACEMENT_EDGE_SCALE, 1.0 as f32)
+    mem.store_f32(ctx + layout.PBRT_PARSE_CTX_DISPLACEMENT_EDGE_SCALE, mem.load_f32(data.disp_edge_scale()))
     linalg_shims.xform_identity(ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA)
     mem.store_f32(ctx + layout.PBRT_PARSE_CTX_CAMERA_FOV, 90.0 as f32)
     mem.store_f32(ctx + layout.PBRT_PARSE_CTX_FOCAL_DISTANCE, 1e6 as f32)
@@ -7233,6 +7247,7 @@ pub fn parse_scene_files(paths: [usize], scene_2: usize, initial_space: i32) -> 
     }
     var parsed: i32 = 0
     if final_ok != 0 {
+        resolve_seeds(ctx, scene_2)
         finalize_deferred_plys(ctx)
         finalize_deferred_textures(ctx)
         finalize_deferred_displacements(ctx)

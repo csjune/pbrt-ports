@@ -907,6 +907,9 @@ pub fn entry() -> i32 {
             let default_sd: i32 = if has_sd { sd64 as i32 } else { 0 }
             mem.store_i32(scene_2 + layout.PBRT_SCENE_SEED, default_sd)
             mem.store_i32(scene_2 + layout.PBRT_SCENE_USE_WAVEFRONT, use_wf)
+            // Option directives override their command-line defaults in file order.
+            let jitter = mem.load_i32(dj_pix) | (mem.load_i32(dj_wav) << 1)
+            mem.store_i32(scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK, jitter)
             let pok_s: i32 = parser.parse_scene_files(scene_paths, scene_2, render_space)
             if pok_s == 0 {
                 args_log.err_value(mem.literal("pbrt: failed to read scene file\n"))
@@ -916,12 +919,6 @@ pub fn entry() -> i32 {
             }
             let sr64: i64 = mem.load_i64(spp_req)
             scene.apply_sampling_options(scene_2, sr64 as i32, mem.load_i32(do_quick) != 0)
-            let djp_v: i32 = mem.load_i32(dj_pix)
-            let djw_v: i32 = mem.load_i32(dj_wav)
-            let dj_add: i32 = djp_v | (djw_v << 1)
-            let sc_djm: usize = scene_2 + layout.PBRT_SCENE_DISABLED_JITTER_MASK
-            let old_djm: i32 = mem.load_i32(sc_djm)
-            mem.store_i32(sc_djm, old_djm | dj_add)
             var visit_do_fin: bool = false
             if (has_pb | has_cw) != 0 {
                 let flm: usize = scene_2 + layout.PBRT_SCENE_FILM

@@ -2,10 +2,56 @@
 
 import math
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
 from check_cli_flags import read_pfm
+from check_film_cli import attributes
+
+
+def check_camera_attributes(renderer, root):
+    # The shutter opens a quarter of the way through a four-unit move.
+    # EXR keeps the view at that instant even in the moving camera frame.
+    view = (1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1)
+    ortho = (.5, 0, 0, 0, 0, .5, 0, .5, 0, 0, .5, 2.5, 0, 0, 0, 1)
+    depth = 1000 / (1000 - .01)
+    z = (depth + 1) / 2
+    persp = (.5, 0, .5, 1.5, 0, .5, .5, 2, 0, 0, z, 4 * z - .005 * depth, 0, 0, 1, 4)
+    src = root / 'attributes.pbrt'
+    dst = root / 'attributes.exr'
+
+    for film, camera, frame, flags, ndc in (
+            ('rgb', 'perspective', 'cameraworld', (), persp),
+            ('gbuffer', 'orthographic', 'camera', (), ortho),
+            ('spectral', 'perspective', 'world', (), persp),
+            ('rgb', 'spherical', 'camera', ('--wavefront',), None)):
+        src.write_text(f'''Film "{film}" "integer xresolution" 8 "integer yresolution" 4
+TransformTimes 1 3
+ActiveTransform StartTime
+Translate 0 0 4
+ActiveTransform EndTime
+Translate -4 0 4
+ActiveTransform All
+Camera "{camera}" "float shutteropen" 1.5 "float shutterclose" 2.75
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 1
+WorldBegin
+LightSource "infinite"
+Shape "sphere"
+''', encoding='ascii')
+        dst.unlink(missing_ok=True)
+        subprocess.run([renderer, '--quiet', '--nthreads', '1', '--render-coord-sys', frame,
+                        *flags, '--outfile', dst, src],
+                       cwd=root, capture_output=True, timeout=60, check=True)
+        attrs = attributes(dst)
+        for name, expected in ((b'worldToCamera', view), (b'worldToNDC', ndc)):
+            if expected is None:
+                assert name not in attrs, (film, camera, name)
+                continue
+            values = struct.unpack('<16f', attrs[name])
+            assert all(math.isclose(a, b, rel_tol=2e-6, abs_tol=2e-6)
+                       for a, b in zip(values, expected)), (film, camera, name, values)
 
 
 def check_motion(renderer: Path):
@@ -13,6 +59,7 @@ def check_motion(renderer: Path):
     # nor a particular light sampler. Normalizing removes exposure differences.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        check_camera_attributes(renderer, root)
         src = root / 'camera.pbrt'
         out = root / 'frame.pfm'
 
@@ -84,4 +131,4 @@ Shape "sphere" "float radius" 0.35
         sweep('orthographic', left, right, space='world')
         sweep('perspective', 'LookAt 0 0 -4  -1 0 0  0 1 0',
               'LookAt 0 0 -4  1 0 0  0 1 0', space='camera', flags=('--wavefront',))
-    print('PASS: camera motion, shutter intervals and stationary endpoints')
+    print('PASS: camera motion, shutter intervals, stationary endpoints and EXR camera transforms')

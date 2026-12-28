@@ -251,6 +251,8 @@ pub extern fn lml_exr_encode(arg0: ptr, arg1: ptr, arg2: ptr) -> i32
 
 pub extern fn lml_exr_encode_with_metadata(arg0: ptr, arg1: i32, arg2: ptr, arg3: ptr, arg4: ptr) -> i32
 
+pub extern fn lml_exr_encode_with_transforms(img: ptr, compression: i32, metadata: ptr, camera: ptr, ndc: ptr, out_buf: ptr, out_len: ptr) -> i32
+
 pub extern fn lml_exr_huffman_decompress_u16(arg0: ptr, arg1: i64, arg2: ptr, arg3: i64) -> i32
 
 pub extern fn lml_exr_lines_per_block(arg0: i32) -> i32

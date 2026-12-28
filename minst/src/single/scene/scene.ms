@@ -6,6 +6,7 @@ use formats.film_exr
 use formats.image
 use formats.image_io
 use formats.ptex
+use numeric.animated
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.spectrum
@@ -235,16 +236,21 @@ fn scene_write_image(sc: usize, override: usize, splat_scale: f32, sppm: bool) -
         return 0
     }
     let spp: i32 = mem.load_i32(sc + layout.PBRT_SCENE_SPP)
+    let exr = image_io.image_is_exr(path)
+    let view = mem.stack(64, 16)
+    let projection = mem.stack(64, 16)
+    let has_ndc = exr && animated.camera_metadata(sc + layout.PBRT_SCENE_CAMERA, view, projection)
+    let camera: usize = if exr { view } else { 0 }
+    let ndc: usize = if has_ndc { projection } else { 0 }
     if !sppm {
         let flags: i32 = mem.load_i32(film + layout.PBRT_FILM_FLAGS)
         let savefp16: bool = (flags & 8) == 0
-        let exr: bool = image_io.image_is_exr(path)
         if !((flags & 7) == 0) {
             if !exr {
                 ffi.lml_img_free(img)
                 return 0
             }
-            let written: i32 = film_exr.film_write_aux(path, film, img, splat_scale, savefp16, spp)
+            let written: i32 = film_exr.film_write_aux(path, film, img, splat_scale, savefp16, spp, camera, ndc)
             ffi.lml_img_free(img)
             return written
         }
@@ -277,7 +283,7 @@ fn scene_write_image(sc: usize, override: usize, splat_scale: f32, sppm: bool) -
         bits = 27
     }
     mem.store_i32(md, bits)
-    let result: i32 = image_io.image_write_meta(path, img, md)
+    let result: i32 = image_io.image_write_transforms(path, img, md, camera, ndc)
     ffi.lml_img_free(img)
     return result
 }

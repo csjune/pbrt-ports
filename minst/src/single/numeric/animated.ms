@@ -334,3 +334,61 @@ pub fn transform_at(cam: usize, time: f32, scratch: usize) -> usize {
     interpolate(mem.load_usize(cam + layout.PBRT_CAMERA_MOTION), time, scratch)
     return scratch
 }
+
+// v4 records the camera at shutter open, even for an animated exposure.
+// The EXR m44f attributes always store row-major single-precision matrices.
+fn store_m44f(dst: usize, matrix: usize) {
+    mem.copy(dst, matrix, 64)
+}
+
+// The caller supplies space for two m44f attributes. Return whether this
+// camera has a projective mapping and therefore a worldToNDC attribute.
+pub fn camera_metadata(cam: usize, world_to_camera: usize, world_to_ndc: usize) -> bool {
+    let scratch = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let fallback = mem.stack(layout.TRANSFORM_SIZE, 16)
+    let time = mem.load_f32(cam + layout.PBRT_CAMERA_SHUTTER_OPEN)
+    let render_from_camera = transform_at(cam, time, scratch)
+    var world_from_render = world_frame(cam)
+    if world_from_render == 0 {
+        let origin = codec.read_vec3f(cam + layout.PBRT_CAMERA_RENDER_ORIGIN)
+        mat.xform_translate(origin, fallback)
+        world_from_render = fallback
+    }
+    let view = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
+    matrix_product(render_from_camera + layout.TRANSFORM_INVERSE, world_from_render + layout.TRANSFORM_INVERSE, view)
+    store_m44f(world_to_camera, view)
+
+    let kind = mem.load_i32(cam + layout.PBRT_CAMERA_KIND)
+    if kind != 0 && kind != 1 {
+        return false
+    }
+    // Orthographic(0, 1) is the identity. Perspective uses v4's Float
+    // projection, with the near plane initially specified as a float.
+    let screen = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
+    mat.mat4_identity(screen)
+    if kind == 0 {
+        let inv_tan: f32 = 1.0 / mem.load_f32(cam + layout.PBRT_CAMERA_TAN_HALF_FOV)
+        let near: f32 = 0.01
+        let far: f32 = 1000.0
+        put(screen, 0, 0, inv_tan)
+        put(screen, 1, 1, inv_tan)
+        put(screen, 2, 2, far / (far - near))
+        put(screen, 2, 3, -far * near / (far - near))
+        put(screen, 3, 2, 1.0)
+        put(screen, 3, 3, 0.0)
+    }
+    let bias = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
+    mat.mat4_identity(bias)
+    var i: usize = 0
+    while i < 3 {
+        put(bias, i, i, 0.5)
+        put(bias, i, 3, 0.5)
+        i = i + 1
+    }
+    let projected = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
+    let ndc = mem.stack(layout.SQUARE_MATRIX4_SIZE, 16)
+    matrix_product(bias, screen, projected)
+    matrix_product(projected, view, ndc)
+    store_m44f(world_to_ndc, ndc)
+    return true
+}

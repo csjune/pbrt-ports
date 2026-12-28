@@ -211,6 +211,32 @@ fn motion_scene(sc: usize) -> bool {
     return read_scene(sc, mem.literal("Film \"rgb\" \"integer xresolution\" 32 \"integer yresolution\" 24\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.1 0.1 0.1]\nMediumInterface \"fog\" \"fog\"\nTransformTimes 2 6\nActiveTransform EndTime\nTranslate -4 0 0\nActiveTransform All\nCoordinateSystem \"scan\"\nIdentity\nCoordSysTransform \"scan\"\nCamera \"perspective\" \"float fov\" 45 \"float shutteropen\" 1 \"float shutterclose\" 7\nMediumInterface \"\" \"\"\nIdentity\nCoordinateSystem \"scan\"\nTransformTimes 20 30\nWorldBegin\nLightSource \"infinite\"\n"))
 }
 
+fn camera_attributes() -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    let view = mem.stack(64, 16)
+    let ndc = mem.stack(64, 16)
+    scene.scene_init(sc)
+    var valid = motion_scene(sc)
+    if valid {
+        // Shutter open is one quarter into the movement, so world x=1
+        // maps to camera x=0, independent of the midpoint render frame.
+        let cam = sc + layout.PBRT_SCENE_CAMERA
+        mem.store_f64(cam + layout.PBRT_CAMERA_SHUTTER_OPEN, 3.0)
+        mem.store_i32(cam + layout.PBRT_CAMERA_KIND, 1)
+        valid = animated.camera_metadata(cam, view, ndc)
+        valid = valid && mem.load_f32(view) == 1.0 && mem.load_f32(view + 12) == -1.0
+        valid = valid && mem.load_f32(ndc) == 0.5 && mem.load_f32(ndc + 12) == 0.0
+        valid = valid && mem.load_f32(ndc + 28) == 0.5 && mem.load_f32(ndc + 60) == 1.0
+        // Spherical cameras have only worldToCamera.
+        mem.store_i32(cam + layout.PBRT_CAMERA_KIND, 2)
+        mem.store_f32(ndc, 9.0)
+        valid = valid && !animated.camera_metadata(cam, view, ndc)
+        valid = valid && mem.load_f32(ndc) == 9.0 && mem.load_f32(view + 12) == -1.0
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
 fn camera_declaration() -> bool {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
@@ -606,6 +632,7 @@ pub fn test_motion_all() {
     ffi.lml_test_record(mem.literal("motion/shear_and_scale"), shear_and_scale() as i32)
     ffi.lml_test_record(mem.literal("motion/render_frames"), render_frames() as i32)
     ffi.lml_test_record(mem.literal("motion/camera_declaration"), camera_declaration() as i32)
+    ffi.lml_test_record(mem.literal("motion/camera_attributes"), camera_attributes() as i32)
     ffi.lml_test_record(mem.literal("motion/named_camera"), named_camera() as i32)
     ffi.lml_test_record(mem.literal("motion/shutter_validity"), shutter_validity() as i32)
     ffi.lml_test_record(mem.literal("motion/no_pixel_jitter"), no_pixel_jitter() as i32)

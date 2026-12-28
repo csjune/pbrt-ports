@@ -138,6 +138,10 @@ pub fn image_write(path: usize, img: usize) -> i32 {
 }
 
 pub fn image_write_meta(path: usize, img: usize, metadata: usize) -> i32 {
+    return image_write_transforms(path, img, metadata, 0, 0)
+}
+
+pub fn image_write_transforms(path: usize, img: usize, metadata: usize, camera: usize, ndc: usize) -> i32 {
     let out_buf: usize = mem.stack(8, 8)
     let out_len: usize = mem.stack(8, 8)
     let p_null: bool = path == 0
@@ -154,11 +158,11 @@ pub fn image_write_meta(path: usize, img: usize, metadata: usize) -> i32 {
     let is_exr: i32 = ffi.lml_str_eq_ascii_icase(ext, mem.literal(".exr"))
     var enc_ok: i32 = 0
     if is_exr != 0 {
-        if metadata == 0 {
+        if metadata == 0 && camera == 0 && ndc == 0 {
             let ok_exr: i32 = ffi.lml_exr_encode(img, out_buf, out_len)
             enc_ok = ok_exr
         } else {
-            let ok_film: i32 = ffi.lml_exr_encode_with_metadata(img, 3, metadata, out_buf, out_len)
+            let ok_film: i32 = ffi.lml_exr_encode_with_transforms(img, 3, metadata, camera, ndc, out_buf, out_len)
             enc_ok = ok_film
         }
     } else {

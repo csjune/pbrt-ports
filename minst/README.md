@@ -18,7 +18,7 @@ The tested toolchain uses these revisions.
 | [Minst](https://github.com/csjune/minst-lang) | [ed69f06c](https://github.com/csjune/minst-lang/commit/ed69f06c97a51af0e04741d3f7ace5ee68a998ee) |
 | [lml](https://github.com/lml-pkg/lml) | [94aae3cd](https://github.com/lml-pkg/lml/commit/94aae3cd33bc1f68384312a3b374066dcecd0959) |
 | [lml-std](https://github.com/lml-pkg/lml-std) | [2f98dd65](https://github.com/lml-pkg/lml-std/commit/2f98dd65d95a4224ec5d6cff72ab724103139b52) |
-| [lml-ext](https://github.com/lml-pkg/lml-ext) | [9693cf70](https://github.com/lml-pkg/lml-ext/commit/9693cf700e377892d58fc938245196de87c96b46) |
+| [lml-ext](https://github.com/lml-pkg/lml-ext) | [73272550](https://github.com/lml-pkg/lml-ext/commit/73272550b0964f82adf180c949025ce61cd81a33) |
 
 Run these commands from the repository root. The first build uses Git to resolve the
 packages pinned in [lml.lock](lml.lock).
@@ -163,8 +163,10 @@ throughout the exposure. Named coordinate systems preserve both transforms.
 
 Ray differentials, camera importance sampling and camera-space G-buffer
 channels use the same sample time as the path. World-space G-buffer channels
-use the fixed render-to-world transform. The Minst EXR writer omits v4's
-`worldToCamera` and `worldToNDC` metadata. This motion support covers cameras
+use the fixed render-to-world transform. EXR film output records
+`worldToCamera` at shutter open. Perspective and orthographic cameras also
+write `worldToNDC`. As in v4, both matrices use the EXR `m44f` type even
+when rendering in double precision. This motion support covers cameras
 only. Animated geometry and lights remain unsupported.
 
 ### CPU integrators

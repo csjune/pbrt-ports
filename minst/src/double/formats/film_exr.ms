@@ -325,7 +325,19 @@ fn exr_aux_block_worker(s: i64, e: i64, tid: i32, ctx: usize) {
     }
 }
 
-pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f64, fp16: bool, spp: i32) -> i32 {
+// Each attribute contains its NUL-terminated name and type, a byte count
+// and 16 floats. A non-projective camera has no NDC matrix.
+fn append_matrix(dst: usize, name: usize, name_size: i64, matrix: usize) -> usize {
+    if matrix == 0 {
+        return dst
+    }
+    let ty = append(dst, name, name_size)
+    let size = append(ty, mem.literal("m44f"), 5)
+    mem.store_i32(size, 64)
+    return append(size + 4, matrix, 64)
+}
+
+pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f64, fp16: bool, spp: i32, camera: usize, ndc: usize) -> i32 {
     let zlen: usize = mem.stack(8, 8)
     let cs_f32: usize = mem.stack(32, 4)
     let ctx: usize = mem.stack(layout.EXR_AUX_CTX_SIZE, 8)
@@ -368,7 +380,8 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f64, fp
     let list_cap: i64 = ch64 * 40
     let count: i64 = ((h64 + 15) as u64 >> 4 as u64) as i64
     let table_bytes: i64 = count * 8
-    let head_cap: i64 = (list_cap + 1024) + table_bytes
+    // Reserve 87 bytes for worldToCamera and 84 for worldToNDC.
+    let head_cap: i64 = (list_cap + 1024 + 171) + table_bytes
     let data_value: usize = ffi.lml_alloc(head_cap + ((capacity * 3) + 16))
     if data_value == 0 {
         return 0
@@ -409,7 +422,8 @@ pub fn film_write_aux(path: usize, film: usize, img: usize, splat_scale: f64, fp
         mem.store_f32(tp, time as f32)
         let sp: usize = append(tp + 4, data.samples_per_pixel(), 24)
         mem.store_i32(sp, spp)
-        let end: usize = sp + 4
+        let after_camera = append_matrix(sp + 4, mem.literal("worldToCamera"), 14, camera)
+        let end = append_matrix(after_camera, mem.literal("worldToNDC"), 11, ndc)
         var last: usize = 0
         if gb {
             last = end

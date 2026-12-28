@@ -490,6 +490,13 @@ class PMJ02BNSampler {
     int sampleIndex, dimension;
 };
 
+// The pixel-sample stride is measured in 32-bit RNG words. A dimension
+// skips one Uniform<Float>() draw, which consumes two words in FP64.
+PBRT_CPU_GPU inline int64_t SamplerRNGOffset(int sampleIndex, int dimension) {
+    constexpr int wordsPerDimension = sizeof(Float) / sizeof(uint32_t);
+    return int64_t(sampleIndex) * 65536 + int64_t(dimension) * wordsPerDimension;
+}
+
 // IndependentSampler Definition
 class IndependentSampler {
   public:
@@ -508,7 +515,7 @@ class IndependentSampler {
     PBRT_CPU_GPU
     void StartPixelSample(Point2i p, int sampleIndex, int dimension) {
         rng.SetSequence(Hash(p, seed));
-        rng.Advance(sampleIndex * 65536ull + dimension);
+        rng.Advance(SamplerRNGOffset(sampleIndex, dimension));
     }
 
     PBRT_CPU_GPU
@@ -657,7 +664,7 @@ class StratifiedSampler {
         sampleIndex = index;
         dimension = dim;
         rng.SetSequence(Hash(p, seed));
-        rng.Advance(sampleIndex * 65536ull + dimension);
+        rng.Advance(SamplerRNGOffset(sampleIndex, dimension));
     }
 
     PBRT_CPU_GPU

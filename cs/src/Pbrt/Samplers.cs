@@ -663,16 +663,14 @@ public sealed class IndependentSampler : Sampler
             baseRng.SetSequence(HashPoint2iInt(p, seed));
             baseRng.Advance(unchecked((long)((ulong)(long)sampleIndex * 65536ul)));
         }
-        rng = baseRng;
-        if (dimension != 0)
-            rng.Advance(dimension);
+        SetDimension(dimension);
     }
 
     public override void SetDimension(int dim)
     {
         rng = baseRng;
         if (dim != 0)
-            rng.Advance(dim);
+            rng.Advance(RngDimensionOffset(dim));
     }
 
     public override Float Get1D() => rng.Uniform<Float>();
@@ -861,10 +859,7 @@ public sealed class StratifiedSampler : Sampler
             baseRng.SetSequence(HashPoint2iInt(p, seed));
             baseRng.Advance(unchecked((long)((ulong)(long)sampleIndex * 65536ul)));
         }
-        dimension = dim;
-        rng = baseRng;
-        if (dim != 0)
-            rng.Advance(dim);
+        SetDimension(dim);
     }
 
     public override void SetDimension(int dim)
@@ -872,7 +867,7 @@ public sealed class StratifiedSampler : Sampler
         dimension = dim;
         rng = baseRng;
         if (dim != 0)
-            rng.Advance(dim);
+            rng.Advance(RngDimensionOffset(dim));
     }
 
     public override Float Get1D()
@@ -1140,6 +1135,10 @@ public sealed class DebugMLTSampler : MLTSampler
 
 public abstract partial class Sampler
 {
+    // Advance counts 32-bit words. Each Uniform<Float>() consumes two in FP64.
+    private protected static long RngDimensionOffset(int dim) =>
+        (long)dim * (sizeof(Float) / sizeof(uint));
+
     public virtual void SetDimension(int dim) =>
         LOG_FATAL("Sampler::SetDimension() is not implemented for this sampler.");
 

@@ -1917,7 +1917,9 @@ pub const Sampler = struct {
                     s.cached_pixel_meta = vm.hashI32_3(p.x, p.y, s.seed);
                 }
                 s.rng.setSequence(s.cached_pixel_meta, vm.mixBits(s.cached_pixel_meta));
-                s.rng.advance(@as(i64, sample_index) * 65536 + @as(i64, dim));
+                // Keep the sample stride in RNG words and skip one nextFloat() per dimension.
+                const words_per_dimension = @sizeOf(Float) / @sizeOf(u32);
+                s.rng.advance(@as(i64, sample_index) * 65536 + @as(i64, dim) * words_per_dimension);
             },
             .halton => {
                 const stride = s.base_scales.x * s.base_scales.y;
@@ -2235,6 +2237,37 @@ pub const Sampler = struct {
         };
     }
 };
+
+test "independent draws and stratified jitter resume at the requested dimension" {
+    const pixel = Point2i{ .x = 13, .y = 9 };
+    const seed = 37;
+    var samplers = [_]Sampler{
+        try Sampler.init(std.testing.allocator, .independent, 16, .{ .x = 32, .y = 32 }, .none, seed),
+        Sampler.initStratified(4, 4, true, seed),
+        Sampler.initStratified(4, 4, false, seed),
+    };
+    for (&samplers) |*s| {
+        defer s.deinit(std.testing.allocator);
+        for ([_]i32{ 0, 1, 11 }) |index| {
+            if (s.kind == .independent) {
+                const seq = vm.hashI32_3(pixel.x, pixel.y, seed);
+                var rng = vm.PbrtRNG.init(seq, vm.mixBits(seq));
+                rng.advance(@as(i64, index) * 65536);
+                s.startPixel(pixel, index, 0);
+                try std.testing.expectEqual(rng.nextFloat(), s.get1D());
+            }
+            for ([_]i32{ 1, 5, 6, 13, 16, 20, 26 }) |dim| {
+                s.startPixel(pixel, index, 0);
+                for (0..@as(usize, @intCast(dim))) |_| _ = s.get1D();
+                const uc = s.get1D();
+                const u = s.get2D();
+                s.startPixel(pixel, index, dim);
+                try std.testing.expectEqual(uc, s.get1D());
+                try std.testing.expectEqual(u, s.get2D());
+            }
+        }
+    }
+}
 
 test "ZSobol wraps the dimension salt before extending to Morton width" {
     // CPU ZSobolSampler::GetSampleIndex at the last non-wrapping dimension,

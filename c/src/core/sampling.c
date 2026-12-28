@@ -1542,7 +1542,9 @@ void pbrt_sampler_start_pixel(PbrtSampler *s, Point2i p, i32 sample_index, i32 d
         /* RNG::SetSequence(sequence) derives the PCG offset from the same
          * 12-byte pixel/seed key. The default state is for an unseeded RNG. */
         pbrt_rng_set_sequence(&s->rng, s->cached_pixel_meta, pbrt_mix_bits(s->cached_pixel_meta));
-        pbrt_rng_advance(&s->rng, (i64)sample_index * 65536LL + (i64)dim);
+        /* The sample stride counts RNG words. Each FP64 variate consumes two. */
+        pbrt_rng_advance(&s->rng, (i64)sample_index * 65536LL +
+                         (i64)dim * (i64)(sizeof(Float) / sizeof(u32)));
         break;
 
     case PBRT_SAMPLER_HALTON: {

@@ -662,6 +662,42 @@ static void test_wavefront_seeds(void) {
 #endif
 }
 
+static void test_rng_dimension_restart(void) {
+    static const i32 dimensions[] = {1, 5, 6, 13, 16, 20, 26};
+    const Point2i pixel = pt2i(13, 9);
+    const i32 seed = 37;
+    for (int mode = 0; mode < 3; ++mode) {
+        PbrtSampler sampler;
+        if (mode == 0)
+            pbrt_sampler_init(&sampler, PBRT_SAMPLER_INDEPENDENT, 16, pt2i(32, 32), PBRT_RAND_NONE, seed);
+        else
+            pbrt_sampler_init_stratified(&sampler, 4, 4, mode == 1, seed);
+        for (i32 index = 0; index < 16; index += 5) {
+            if (mode == 0) {
+                u64 seq = pbrt_hash_i32_3(pixel.x, pixel.y, seed);
+                PbrtRNG rng;
+                pbrt_rng_set_sequence(&rng, seq, pbrt_mix_bits(seq));
+                pbrt_rng_advance(&rng, (i64)index * 65536LL);
+                pbrt_sampler_start_pixel(&sampler, pixel, index, 0);
+                EXPECT_TRUE(pbrt_sampler_get_1d(&sampler) == pbrt_rng_float(&rng));
+            }
+            for (usize i = 0; i < ARRAY_LEN(dimensions); ++i) {
+                const i32 dim = dimensions[i];
+                pbrt_sampler_start_pixel(&sampler, pixel, index, 0);
+                for (i32 j = 0; j < dim; ++j)
+                    (void)pbrt_sampler_get_1d(&sampler);
+                Float uc = pbrt_sampler_get_1d(&sampler);
+                Vec2f u = pbrt_sampler_get_2d(&sampler);
+                pbrt_sampler_start_pixel(&sampler, pixel, index, dim);
+                EXPECT_TRUE(pbrt_sampler_get_1d(&sampler) == uc);
+                Vec2f actual = pbrt_sampler_get_2d(&sampler);
+                EXPECT_TRUE(actual.x == u.x && actual.y == u.y);
+            }
+        }
+        pbrt_sampler_destroy(&sampler);
+    }
+}
+
 static void test_sobol_medium_wavefront_parity(void) {
     /* 1. Deterministic bit-exact Sobol init/clone/wf_sampler_seek_cached check */
     static const PbrtRandomizeStrategy k_rands[] = {
@@ -931,6 +967,8 @@ int c_main(int argc, char **argv) {
         TEST_RUN(subsurface_skin1);
     if (!filter || c_streq(filter, "gbuffer"))
         TEST_RUN(gbuffer_multi_infinite_557);
+    if (!filter || c_streq(filter, "dimensions"))
+        TEST_RUN(rng_dimension_restart);
     if (!filter || c_streq(filter, "sobolmed"))
         TEST_RUN(sobol_medium_wavefront_parity);
     if (!filter || c_streq(filter, "iss39"))

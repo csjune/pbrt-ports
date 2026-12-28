@@ -14,6 +14,36 @@
 
 using namespace pbrt;
 
+TEST(Sampler, RNGDimensionRestart) {
+    const Point2i pixel(13, 9);
+    constexpr int seed = 37;
+    for (int index : {0, 1, 11}) {
+        // Starting at dimension zero must retain the original sample stride.
+        IndependentSampler independent(16, seed);
+        independent.StartPixelSample(pixel, index, 0);
+        RNG rng(Hash(pixel, seed));
+        rng.Advance(int64_t(index) * 65536);
+        EXPECT_EQ(independent.Get1D(), rng.Uniform<Float>());
+
+        auto check = [&](auto sampler) {
+            // Wavefront starts transport at 6 and advances by 7 or 10 per bounce.
+            for (int dim : {1, 5, 6, 13, 16, 20, 26}) {
+                sampler.StartPixelSample(pixel, index, 0);
+                for (int i = 0; i < dim; ++i)
+                    (void)sampler.Get1D();
+                Float uc = sampler.Get1D();
+                Point2f u = sampler.Get2D();
+                sampler.StartPixelSample(pixel, index, dim);
+                EXPECT_EQ(sampler.Get1D(), uc);
+                EXPECT_EQ(sampler.Get2D(), u);
+            }
+        };
+        check(independent);
+        check(StratifiedSampler(4, 4, true, seed));
+        check(StratifiedSampler(4, 4, false, seed));
+    }
+}
+
 // Make sure all samplers give the same sample values if we go back to the
 // same pixel / sample index.
 TEST(Sampler, ConsistentValues) {

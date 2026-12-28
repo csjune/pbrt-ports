@@ -3852,6 +3852,15 @@ def patch_lights_ll(text: str) -> str:
 
 def patch_film_camera_ll(text: str) -> str:
     s = generic_transform(text)
+    # A double consumes two PCG words. The sample-index stride is already
+    # measured in words, so scale only the logical dimension on restart.
+    s = must_replace(
+        s,
+        "  %jump = add i64 %sample_offset, %dim_offset",
+        "  %dim_words = shl i64 %dim_offset, 1\n"
+        "  %jump = add i64 %sample_offset, %dim_words",
+        "independent and stratified sampler dimension stride",
+    )
     # Perspective uses 1e-2f in both CPU builds. Keep generic double 0.01
     # for the other paths; only these two operations use the near plane.
     for op in ("%far_near = fsub", "%fn = fmul"):

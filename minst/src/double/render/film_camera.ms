@@ -179,7 +179,7 @@ pub fn filter_eval(flt: usize, p: rec.Vec2f) -> f64 {
     }
 }
 
-// As in v4 RNG::Uniform<Float>, round all 32 bits, then cap at OneMinusEpsilon.
+// As in v4 RNG::Uniform<double>, combine two PCG words before rounding.
 pub fn rng_uniform_f32(rng: usize) -> f64 {
     let hi32: i32 = ffi.lml_rng_uniform_u32(rng)
     let lo32: i32 = ffi.lml_rng_uniform_u32(rng)
@@ -2316,7 +2316,8 @@ pub fn sampler_start_pixel(samp: usize, px: i32, py: i32, sample_idx: i32, dim: 
         let offset: i64 = mix_bits_inline(seq)
         ffi.lml_rng_set_sequence(f9, seq, offset)
         let sample_offset: i64 = s64 << 16
-        ffi.lml_rng_advance(f9, sample_offset + dim as i64)
+        // The sample stride is in PCG words. Each FP64 dimension uses two.
+        ffi.lml_rng_advance(f9, sample_offset + dim as i64 * 2)
         return
     }
     let l2_raw: i32 = mem.load_i32(f3)

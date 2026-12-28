@@ -2714,6 +2714,41 @@ fn test_raster() {
     c_end()
 }
 
+// Resume the continuous stream, including the first light after the six
+// camera dimensions, for independent and stratified sampling.
+fn check_rng_restart(s: usize, kind: i32, no_jitter: i32, dim: i32) {
+    film_camera.sampler_init_config(s, kind, 16, 7, 0, 4, no_jitter)
+    film_camera.sampler_start_pixel(s, 5, 7, 3, 0)
+    var i: i32 = 0
+    while i < dim {
+        let skip = film_camera.sampler_get_1d(s)
+        i = i + 1
+    }
+    let pick = film_camera.sampler_get_1d(s)
+    let uv = film_camera.sampler_get_2d(s)
+    film_camera.sampler_start_pixel(s, 5, 7, 3, dim)
+    let resumed = film_camera.sampler_get_1d(s)
+    let pair = film_camera.sampler_get_2d(s)
+    c_check(pick == resumed)
+    c_check(uv.x == pair.x)
+    c_check(uv.y == pair.y)
+}
+
+fn test_rng_restart() {
+    let s = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    c_begin(mem.literal("core/sampler_rng_restart"))
+    check_rng_restart(s, 1, 0, 1)
+    check_rng_restart(s, 1, 0, 6)
+    check_rng_restart(s, 1, 0, 13)
+    check_rng_restart(s, 6, 0, 1)
+    check_rng_restart(s, 6, 0, 6)
+    check_rng_restart(s, 6, 0, 13)
+    check_rng_restart(s, 6, 1, 1)
+    check_rng_restart(s, 6, 1, 6)
+    check_rng_restart(s, 6, 1, 13)
+    c_end()
+}
+
 fn test_v4_sampler_sequences() {
     let s: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
     c_begin(mem.literal("core/v4_sampler_sequences"))
@@ -3699,6 +3734,7 @@ pub fn test_core_all() {
     test_light_origin()
     test_patch_incident()
     test_triangle_incident()
+    test_rng_restart()
     test_v4_sampler_sequences()
     test_volpath_rng()
     test_sobol_sampler_simd8()

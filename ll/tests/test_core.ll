@@ -4221,6 +4221,57 @@ entry:
   ret void
 }
 
+@n_rng_restart = private unnamed_addr constant [25 x i8] c"core/sampler_rng_restart\00", align 1
+
+; The same pixel, sample and logical dimension must resume the continuous
+; stream, including the first light after the six camera dimensions.
+define internal void @check_rng_restart(ptr %s, i32 %kind, i32 %no_jitter, i32 %dim) nounwind {
+entry:
+  call void @pbrt_sampler_init_config(ptr %s, i32 %kind, i32 16, i32 7, i32 0, i32 4, i32 %no_jitter)
+  call void @pbrt_sampler_start_pixel(ptr %s, i32 5, i32 7, i32 3, i32 0)
+  br label %skip
+skip:
+  %i = phi i32 [ 0, %entry ], [ %next, %skip ]
+  %discard = call float @pbrt_sampler_get_1d(ptr %s)
+  %next = add i32 %i, 1
+  %more = icmp slt i32 %next, %dim
+  br i1 %more, label %skip, label %compare
+compare:
+  %pick = call float @pbrt_sampler_get_1d(ptr %s)
+  %uv = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %s)
+  call void @pbrt_sampler_start_pixel(ptr %s, i32 5, i32 7, i32 3, i32 %dim)
+  %resumed = call float @pbrt_sampler_get_1d(ptr %s)
+  %pair = call %struct.Vec2f @pbrt_sampler_get_2d(ptr %s)
+  %u = extractvalue %struct.Vec2f %uv, 0
+  %v = extractvalue %struct.Vec2f %uv, 1
+  %x = extractvalue %struct.Vec2f %pair, 0
+  %y = extractvalue %struct.Vec2f %pair, 1
+  %same = fcmp oeq float %pick, %resumed
+  %same_x = fcmp oeq float %u, %x
+  %same_y = fcmp oeq float %v, %y
+  call void @c_check(i1 %same)
+  call void @c_check(i1 %same_x)
+  call void @c_check(i1 %same_y)
+  ret void
+}
+
+define internal void @test_rng_restart() nounwind {
+entry:
+  %s = alloca %struct.PbrtSampler, align 8
+  call void @c_begin(ptr @n_rng_restart)
+  call void @check_rng_restart(ptr %s, i32 1, i32 0, i32 1)
+  call void @check_rng_restart(ptr %s, i32 1, i32 0, i32 6)
+  call void @check_rng_restart(ptr %s, i32 1, i32 0, i32 13)
+  call void @check_rng_restart(ptr %s, i32 6, i32 0, i32 1)
+  call void @check_rng_restart(ptr %s, i32 6, i32 0, i32 6)
+  call void @check_rng_restart(ptr %s, i32 6, i32 0, i32 13)
+  call void @check_rng_restart(ptr %s, i32 6, i32 1, i32 1)
+  call void @check_rng_restart(ptr %s, i32 6, i32 1, i32 6)
+  call void @check_rng_restart(ptr %s, i32 6, i32 1, i32 13)
+  call void @c_end()
+  ret void
+}
+
 define internal void @test_v4_sampler_sequences() nounwind {
 entry:
   %s = alloca %struct.PbrtSampler, align 8
@@ -5656,6 +5707,7 @@ entry:
   call void @test_light_origin()
   call void @test_patch_incident()
   call void @test_triangle_incident()
+  call void @test_rng_restart()
   call void @test_v4_sampler_sequences()
   call void @test_volpath_rng()
   call void @test_sobol_sampler_simd8()

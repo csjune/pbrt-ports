@@ -14,6 +14,40 @@ namespace Pbrt.Tests;
 public class SamplersTests
 {
     [Fact]
+    public void RngDimensionRestart()
+    {
+        Point2i pixel = new(13, 9);
+        const int seed = 37;
+        IndependentSampler independent = new(16, seed);
+        Sampler[] samplers = [independent, new StratifiedSampler(4, 4, true, seed),
+                              new StratifiedSampler(4, 4, false, seed)];
+        foreach (int index in new[] { 0, 1, 11 })
+        {
+            independent.StartPixelSample(pixel, index);
+            RNG expected = new(HashPoint2iInt(pixel, seed));
+            expected.Advance((long)index * 65536);
+            Assert.Equal(expected.Uniform<Float>(), independent.Get1D());
+
+            foreach (Sampler sampler in samplers)
+                foreach (int dim in new[] { 1, 5, 6, 13, 16, 20, 26 })
+                {
+                    sampler.StartPixelSample(pixel, index, 0);
+                    for (int i = 0; i < dim; ++i)
+                        sampler.Get1D();
+                    Float uc = sampler.Get1D();
+                    Point2f u = sampler.Get2D();
+
+                    sampler.StartPixelSample(pixel, index, dim);
+                    Assert.Equal(uc, sampler.Get1D());
+                    Assert.Equal(u, sampler.Get2D());
+                    sampler.SetDimension(dim);
+                    Assert.Equal(uc, sampler.Get1D());
+                    Assert.Equal(u, sampler.Get2D());
+                }
+        }
+    }
+
+    [Fact]
     public void FastOwenBlocksMatchScalarBits()
     {
         if (!Avx2.IsSupported)

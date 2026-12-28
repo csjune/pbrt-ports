@@ -79,6 +79,28 @@ def multiple_files(renderer, work):
         assert error.returncode > 0 and not out.exists(), error.stderr[:500]
 
 
+def check_force_diffuse(renderer, work):
+    scene = work / 'force.pbrt'
+    out = work / 'force.pfm'
+    body = BASE_SCENE.format(w=8, h=8, spp=1)
+
+    def render(option, *flags):
+        scene.write_text(option + '\n' + body, encoding='ascii')
+        out.unlink(missing_ok=True)
+        return subprocess.run([renderer, '--quiet', '--nthreads', '1', '--wavefront',
+                               *flags, '--outfile', out, scene], cwd=work,
+                              capture_output=True, timeout=30)
+
+    for option, flags in [('', ['--force-diffuse']), ('Option "forceDiffuse" true', [])]:
+        error = render(option, *flags)
+        assert error.returncode == 1, (error.returncode, error.stderr[:500])
+        assert b'wavefront' in error.stderr and b'--force-diffuse' in error.stderr
+        assert not out.exists()
+    # Like v4, evaluate the effective value after all scene options.
+    render('Option "forcediffuse" false', '--force-diffuse').check_returncode()
+    assert read_pfm(out)[:2] == (8, 8)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path, help='Directory holding all seven programs')
@@ -99,6 +121,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='minst-cli-') as temp:
         companions(binary, Path(temp))
         multiple_files(renderer, Path(temp))
+        check_force_diffuse(renderer, Path(temp))
     run_cli_checks(renderer, 'minst', fp64=args.fp64)
     check_motion(renderer, binary('imgtool'))
     for name in ('mesh_cli', 'film_cli', 'sppm', 'portal_bdpt', 'transport_cli',

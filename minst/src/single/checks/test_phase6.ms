@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use checks.scene_files
 use formats.display
 use formats.image
 use formats.image_io
@@ -779,7 +780,7 @@ fn t_p6_cam_lights() {
     let kd_rest: bool = p6_near(rz_rest, rz_far, 0.0001 as f32)
     p6_check(kd_rest)
     rgb2spec_init.colorspace_init_builtins()
-    let rwf_ok: i32 = image_io.write_entire_file(mem.literal("build/test_p6_rc_wf.pbrt"), mem.literal("Camera \"realistic\" \"string lensfile\" \"build/test_p6_lens.dat\" \"float aperturediameter\" 10 \"float focusdistance\" 10\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [ 1.0 1.0 1.0 ]\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nTranslate 0 0 4\nShape \"sphere\" \"float radius\" 1.0\n"), 424)
+    let rwf_ok: i32 = scene_files.write_text(mem.literal("build/test_p6_rc_wf.pbrt"), mem.literal("Camera \"realistic\" \"string lensfile\" \"build/test_p6_lens.dat\" \"float aperturediameter\" 10 \"float focusdistance\" 10\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"path\" \"integer maxdepth\" 4\nFilm \"rgb\" \"integer xresolution\" 16 \"integer yresolution\" 16\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [ 1.0 1.0 1.0 ]\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nTranslate 0 0 4\nShape \"sphere\" \"float radius\" 1.0\n"))
     p6_check(rwf_ok != 0)
     scene.scene_init(sc_p)
     let pp_ok: i32 = parser.parse_scene_file(mem.literal("build/test_p6_rc_wf.pbrt"), sc_p)
@@ -1148,7 +1149,7 @@ fn t_p6_disp_fmt() {
     p6_check(kb3)
     p6_check(kb4)
     p6_check(kb5)
-    let wf: i32 = image_io.write_entire_file(mem.literal("build/test_p6_fmt.pbrt"), mem.literal("WorldBegin\nAttributeBegin\nMaterial \"matte\" \"rgb reflectance\" [ 0.5 0.5 0.5 ]\nMaterial \"glass\"\nShape \"trianglemesh\" \"point3 P\" [ 0 0 0 1 0 0 0 1 0 ] \"integer indices\" [ 0 1 2 ]\nAttributeEnd\nWorldEnd\n"), 198)
+    let wf: i32 = scene_files.write_text(mem.literal("build/test_p6_fmt.pbrt"), mem.literal("WorldBegin\nAttributeBegin\nMaterial \"matte\" \"rgb reflectance\" [ 0.5 0.5 0.5 ]\nMaterial \"glass\"\nShape \"trianglemesh\" \"point3 P\" [ 0 0 0 1 0 0 0 1 0 ] \"integer indices\" [ 0 1 2 ]\nAttributeEnd\nWorldEnd\n"))
     p6_check(wf != 0)
     let r1: i32 = format_upgrade.scene_format_to_buf(mem.literal("build/test_p6_fmt.pbrt"), 1, buf)
     p6_check(r1 != 0)
@@ -1340,7 +1341,7 @@ fn t_p6_e2e() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     p6_begin(mem.literal("phase6/e2e_scene_parse_and_render"))
     rgb2spec_init.colorspace_init_builtins()
-    let wok: i32 = image_io.write_entire_file(mem.literal("build/test_p6_scene.pbrt"), fixtures.s_e2e_src(), 2007)
+    let wok: i32 = scene_files.write_text(mem.literal("build/test_p6_scene.pbrt"), fixtures.s_e2e_src())
     p6_check(wok != 0)
     scene.scene_init(sc)
     let pok: i32 = parser.parse_scene_file(mem.literal("build/test_p6_scene.pbrt"), sc)

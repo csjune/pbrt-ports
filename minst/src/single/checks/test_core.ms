@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use checks.scene_files
 use formats.image_io
 use integrators.bdpt
 use integrators.path
@@ -535,7 +536,7 @@ fn test_parser_path_e2e() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let img: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     c_begin(mem.literal("core/parser_and_path_e2e_8x8"))
-    let wrc: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_mini.pbrt"), mem.literal("LookAt 0 1 3  0 1 0  0 1 0\nCamera \"perspective\" \"float fov\" 45\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 4 \"string lightsampler\" \"bvh\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 2.5 1.5 ] \"rgb I\" [ 12 12 12 ]\nLightSource \"infinite\" \"rgb L\" [ 0.2 0.2 0.2 ]\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nShape \"trianglemesh\" \"point3 P\" [ -2 0 -2 2 0 -2 2 3 -2 -2 3 -2 ] \"integer indices\" [ 0 1 2 0 2 3 ]\n"), 511)
+    let wrc: i32 = scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_mini.pbrt"), mem.literal("LookAt 0 1 3  0 1 0  0 1 0\nCamera \"perspective\" \"float fov\" 45\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 4 \"string lightsampler\" \"bvh\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nWorldBegin\nLightSource \"point\" \"point3 from\" [ 0 2.5 1.5 ] \"rgb I\" [ 12 12 12 ]\nLightSource \"infinite\" \"rgb L\" [ 0.2 0.2 0.2 ]\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nShape \"trianglemesh\" \"point3 P\" [ -2 0 -2 2 0 -2 2 3 -2 -2 3 -2 ] \"integer indices\" [ 0 1 2 0 2 3 ]\n"))
     c_check(wrc != 0)
     scene.scene_init(sc)
     let prc: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_mini.pbrt"), sc)
@@ -1396,7 +1397,7 @@ fn test_image_coordinates() {
     c_begin(mem.literal("core/image_coordinates"))
     scene.scene_init(sc)
     image_io.write_entire_file(mem.literal("build/test_tmp/coords.pfm"), fixtures.k_cc_map(), 16)
-    image_io.write_entire_file(mem.literal("build/test_tmp/coords.pbrt"), mem.literal("WorldBegin\nTranslate -1 0 0\nTexture \"cylindrical\" \"float\" \"imagemap\" \"string filename\" \"coords.pfm\" \"string mapping\" \"cylindrical\"\nTexture \"spherical\" \"float\" \"imagemap\" \"string filename\" \"coords.pfm\" \"string mapping\" \"spherical\"\nTexture \"planar\" \"float\" \"imagemap\" \"string filename\" \"coords.pfm\" \"string mapping\" \"planar\" \"vector3 v1\" [2 3 -1] \"vector3 v2\" [3 0 2] \"float udelta\" [0.25] \"float vdelta\" [-0.5]\n"), 410)
+    scene_files.write_text(mem.literal("build/test_tmp/coords.pbrt"), mem.literal("WorldBegin\nTranslate -1 0 0\nTexture \"cylindrical\" \"float\" \"imagemap\" \"string filename\" \"coords.pfm\" \"string mapping\" \"cylindrical\"\nTexture \"spherical\" \"float\" \"imagemap\" \"string filename\" \"coords.pfm\" \"string mapping\" \"spherical\"\nTexture \"planar\" \"float\" \"imagemap\" \"string filename\" \"coords.pfm\" \"string mapping\" \"planar\" \"vector3 v1\" [2 3 -1] \"vector3 v2\" [3 0 2] \"float udelta\" [0.25] \"float vdelta\" [-0.5]\n"))
     parser.parse_scene_file(mem.literal("build/test_tmp/coords.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/coords.pbrt"))
     ffi.lml_fs_remove(mem.literal("build/test_tmp/coords.pfm"))
@@ -1461,7 +1462,7 @@ fn test_coated_conductor_roughness() {
     c_begin(mem.literal("core/coated_conductor_roughness"))
     scene.scene_init(sc)
     image_io.write_entire_file(mem.literal("build/test_tmp/cc_rough.pfm"), fixtures.k_cc_map(), 16)
-    image_io.write_entire_file(mem.literal("build/test_tmp/cc_rough.pbrt"), fixtures.k_cc_rough(), 1155)
+    scene_files.write_text(mem.literal("build/test_tmp/cc_rough.pbrt"), fixtures.k_cc_rough())
     parser.parse_scene_file(mem.literal("build/test_tmp/cc_rough.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/cc_rough.pbrt"))
     ffi.lml_fs_remove(mem.literal("build/test_tmp/cc_rough.pfm"))
@@ -2082,28 +2083,37 @@ fn test_reg_parser_556_robust() {
     }
     lexer.lex_free(lex)
     lexer.pl_arena_free(arena)
-    let we: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_556_empty.pbrt"), fixtures.s_556_empty(), 0)
+    let we: i32 = scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_556_empty.pbrt"), fixtures.s_556_empty())
     c_check(we != 0)
     scene.scene_init(sc)
     let pe: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_556_empty.pbrt"), sc)
     c_check(pe != 0)
     scene.scene_free(sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_556_empty.pbrt"))
-    let wa: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_556_cyc_a.pbrt"), mem.literal("Include \"test_pbrt_556_cyc_a.pbrt\"\n"), 35)
-    let wb: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_556_cyc_b.pbrt"), mem.literal("Include \"./test_pbrt_556_cyc_c.pbrt\"\n"), 37)
-    let wc: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_556_cyc_c.pbrt"), mem.literal("Include \"..build/test_tmp/test_pbrt_556_cyc_b.pbrt\"\n"), 42)
-    c_check(((wa & wb) & wc) != 0)
+    let a_path = mem.literal("build/test_tmp/test_pbrt_556_cyc_a.pbrt")
+    let b_path = mem.literal("build/test_tmp/test_pbrt_556_cyc_b.pbrt")
+    let c_path = mem.literal("build/test_tmp/test_pbrt_556_cyc_c.pbrt")
+
+    // Read C -> B -> A first. Both relative spellings must resolve before
+    // a parse failure can establish that the loader rejected a cycle.
+    c_check(scene_files.write_text(a_path, mem.literal("# leaf\n")) != 0)
+    c_check(scene_files.write_text(b_path, mem.literal("Include \"./test_pbrt_556_cyc_a.pbrt\"\n")) != 0)
+    c_check(scene_files.write_text(c_path, mem.literal("Include \"../test_tmp/test_pbrt_556_cyc_b.pbrt\"\n")) != 0)
     scene.scene_init(sc)
-    let pa: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_556_cyc_a.pbrt"), sc)
-    c_check(pa == 0)
+    c_check(parser.parse_scene_file(c_path, sc) != 0)
+    scene.scene_free(sc)
+
+    c_check(scene_files.write_text(a_path, mem.literal("Include \"test_pbrt_556_cyc_a.pbrt\"\n")) != 0)
+    c_check(scene_files.write_text(b_path, mem.literal("Include \"./test_pbrt_556_cyc_c.pbrt\"\n")) != 0)
+    scene.scene_init(sc)
+    c_check(parser.parse_scene_file(a_path, sc) == 0)
     scene.scene_free(sc)
     scene.scene_init(sc)
-    let pb: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_556_cyc_b.pbrt"), sc)
-    c_check(pb == 0)
+    c_check(parser.parse_scene_file(b_path, sc) == 0)
     scene.scene_free(sc)
-    ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_556_cyc_a.pbrt"))
-    ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_556_cyc_b.pbrt"))
-    ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_556_cyc_c.pbrt"))
+    ffi.lml_fs_remove(a_path)
+    ffi.lml_fs_remove(b_path)
+    ffi.lml_fs_remove(c_path)
     c_end()
 }
 
@@ -2162,7 +2172,7 @@ fn test_mesh_dimensions() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     c_begin(mem.literal("core/mesh_light_dimensions"))
     scene.scene_init(sc)
-    let w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_light_dims.pbrt"), mem.literal("LookAt 0 1 3  0 1 0  0 1 0\nCamera \"perspective\" \"float fov\" 45\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 4 \"string lightsampler\" \"bvh\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"rgb L\" [10 10 10] \"bool twosided\" true\nShape \"trianglemesh\" \"point3 P\" [-1 3 1 1 3 1 0 3 0 -1 3 0] \"integer indices\" [0 1 2 0 2 3]\nAttributeEnd\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nShape \"trianglemesh\" \"point3 P\" [ -2 0 -2 2 0 -2 2 3 -2 -2 3 -2 ] \"integer indices\" [ 0 1 2 0 2 3 ]\n\n"), 582)
+    let w: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt_minst_light_dims.pbrt"), mem.literal("LookAt 0 1 3  0 1 0  0 1 0\nCamera \"perspective\" \"float fov\" 45\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 4 \"string lightsampler\" \"bvh\"\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 8\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"rgb L\" [10 10 10] \"bool twosided\" true\nShape \"trianglemesh\" \"point3 P\" [-1 3 1 1 3 1 0 3 0 -1 3 0] \"integer indices\" [0 1 2 0 2 3]\nAttributeEnd\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.7 0.5 0.3 ]\nShape \"trianglemesh\" \"point3 P\" [ -2 0 -2 2 0 -2 2 3 -2 -2 3 -2 ] \"integer indices\" [ 0 1 2 0 2 3 ]\n\n"))
     let pw: bool = w != 0
     c_check(pw)
     if pw {

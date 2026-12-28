@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use checks.scene_files
 use formats.image
 use formats.image_io
 use formats.nanovdb
@@ -150,7 +151,7 @@ fn test_fix2_and_fix5() {
     scene.scene_init(sc)
     let ik_def: i32 = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND)
     ffi.lml_test_record(mem.literal("parity/fix5_default_volpath"), (ik_def == 1) as i32)
-    image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), mem.literal("WorldBegin\nMaterial \"diffusetransmission\"\nTexture \"r_tex\" \"float\" \"checkerboard\" \"float tex1\" [ 0.05 ] \"float tex2\" [ 0.25 ]\nMaterial \"coateddiffuse\" \"texture roughness\" \"r_tex\"\nTexture \"d_tex\" \"float\" \"fbm\" \"integer octaves\" [ 4 ]\nMaterial \"diffuse\" \"texture displacement\" \"d_tex\"\nWorldEnd\n"), 291)
+    scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), mem.literal("WorldBegin\nMaterial \"diffusetransmission\"\nTexture \"r_tex\" \"float\" \"checkerboard\" \"float tex1\" [ 0.05 ] \"float tex2\" [ 0.25 ]\nMaterial \"coateddiffuse\" \"texture roughness\" \"r_tex\"\nTexture \"d_tex\" \"float\" \"fbm\" \"integer octaves\" [ 4 ]\nMaterial \"diffuse\" \"texture displacement\" \"d_tex\"\nWorldEnd\n"))
     parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"))
     let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
@@ -403,7 +404,7 @@ fn test_fix6() {
     scene.scene_init(sc)
     let ei_p: usize = sc + layout.PBRT_SCENE_EXTRA_INT
     let ei_def: i32 = mem.load_i32(ei_p)
-    image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_parity_fix6.pbrt"), mem.literal("Integrator \"volpath\" \"integer maxdepth\" [ 6 ] \"bool regularize\" true\nWorldBegin\n"), 80)
+    scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_parity_fix6.pbrt"), mem.literal("Integrator \"volpath\" \"integer maxdepth\" [ 6 ] \"bool regularize\" true\nWorldBegin\n"))
     parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_parity_fix6.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_parity_fix6.pbrt"))
     let ei_set: i32 = mem.load_i32(ei_p)
@@ -430,7 +431,7 @@ fn test_fix7() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let swl_p: usize = mem.stack(layout.SAMPLED_WAVELENGTHS_SIZE, 16)
     scene.scene_init(sc)
-    image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_parity_fix7.pbrt"), mem.literal("WorldBegin\nMaterial \"dielectric\" \"spectrum eta\" \"glass-BK7\"\nMaterial \"dielectric\" \"spectrum eta\" [ 400 1.6 700 1.4 ]\nWorldEnd\n"), 126)
+    scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_parity_fix7.pbrt"), mem.literal("WorldBegin\nMaterial \"dielectric\" \"spectrum eta\" \"glass-BK7\"\nMaterial \"dielectric\" \"spectrum eta\" [ 400 1.6 700 1.4 ]\nWorldEnd\n"))
     parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_parity_fix7.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_parity_fix7.pbrt"))
     let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
@@ -568,7 +569,7 @@ fn test_fix9_cond_tex_reflectance() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let pdf_a: usize = mem.stack(4, 4)
     scene.scene_init(sc)
-    image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_parity_fix9.pbrt"), mem.literal("WorldBegin\nTexture \"dark\" \"spectrum\" \"constant\" \"rgb value\" [ 0.04 0.04 0.04 ]\nMaterial \"conductor\" \"texture reflectance\" \"dark\" \"float roughness\" [ 0.2 ]\nMaterial \"coatedconductor\" \"texture reflectance\" \"dark\" \"float conductor.roughness\" [ 0.2 ] \"float interface.roughness\" [ 0.2 ]\nWorldEnd\n"), 292)
+    scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_parity_fix9.pbrt"), mem.literal("WorldBegin\nTexture \"dark\" \"spectrum\" \"constant\" \"rgb value\" [ 0.04 0.04 0.04 ]\nMaterial \"conductor\" \"texture reflectance\" \"dark\" \"float roughness\" [ 0.2 ]\nMaterial \"coatedconductor\" \"texture reflectance\" \"dark\" \"float conductor.roughness\" [ 0.2 ] \"float interface.roughness\" [ 0.2 ]\nWorldEnd\n"))
     parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_parity_fix9.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_parity_fix9.pbrt"))
     let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
@@ -712,7 +713,7 @@ fn test_fix10_tri_n_bump_tan() {
     let unit: bool = unit_u && (len_v == 1.0 as f32)
     let frame_ok: bool = (h3 != 0) && unit
     scene.scene_init(sc)
-    image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_parity_fix10.pbrt"), mem.literal("WorldBegin\nTexture \"h_tex\" \"float\" \"bilerp\" \"float v00\" [ 0 ] \"float v10\" [ 0 ] \"float v01\" [ 1 ] \"float v11\" [ 1 ]\nMaterial \"diffuse\" \"texture displacement\" \"h_tex\"\nWorldEnd\n"), 175)
+    scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_parity_fix10.pbrt"), mem.literal("WorldBegin\nTexture \"h_tex\" \"float\" \"bilerp\" \"float v00\" [ 0 ] \"float v10\" [ 0 ] \"float v01\" [ 1 ] \"float v11\" [ 1 ]\nMaterial \"diffuse\" \"texture displacement\" \"h_tex\"\nWorldEnd\n"))
     parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_parity_fix10.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_parity_fix10.pbrt"))
     let texs: usize = mem.load_usize(sc + layout.PBRT_SCENE_TEXTURES)
@@ -1311,7 +1312,7 @@ fn test_normal_weights() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
     let w0: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/pbrt-normals.ply"), mem.literal("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 0 0 2\n1 0 0 1 0 0\n0 1 0 1 0 0\n3 0 1 2\n"), 252)
-    let w1: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/pbrt-normals.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nScale 2 1 1\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nShape \"trianglemesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0] \"normal N\" [0 0 2 1 0 0 1 0 0] \"integer indices\" [0 1 2]\nTranslate 2 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0 1 1 0] \"normal N\" [0 0 2 1 0 0 0 0 2 1 0 0] \"point2 uv\" [0 0 2 0 0 1 2 1] \"integer indices\" [0 1 2 3]\nTranslate 2 0 0\nAreaLightSource \"diffuse\"\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\n"), 593)
+    let w1: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt-normals.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nScale 2 1 1\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\nTranslate 2 0 0\nShape \"trianglemesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0] \"normal N\" [0 0 2 1 0 0 1 0 0] \"integer indices\" [0 1 2]\nTranslate 2 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0 1 0 0 0 1 0 1 1 0] \"normal N\" [0 0 2 1 0 0 0 0 2 1 0 0] \"point2 uv\" [0 0 2 0 0 1 2 1] \"integer indices\" [0 1 2 3]\nTranslate 2 0 0\nAreaLightSource \"diffuse\"\nShape \"plymesh\" \"string filename\" \"pbrt-normals.ply\"\n"))
     let rc: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/pbrt-normals.pbrt"), sc)
     var ok_value: bool = false
     if ((w0 & w1) & rc) != 0 {
@@ -1343,7 +1344,7 @@ fn test_fp_geometry() {
     let pmf: usize = mem.stack(4, 4)
     scene.scene_init(sc)
     let w0: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/pbrt-fp-mixed.ply"), mem.literal("ply\nformat ascii 1.0\nelement vertex 7\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nproperty int face_indices\nend_header\n0 0 0\n1 0 0\n1 1 1\n0 1 0\n2 0 0\n3 0 0\n2 1 0\n4 0 1 2 3 42\n3 4 5 6 9\n"), 245)
-    let w1: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/pbrt-fp-mixed.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nAttributeBegin\nTranslate 4 0 0\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAttributeEnd\nAttributeBegin\nTranslate 10 0 0\nShape \"sphere\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 14 0 0\nScale 2 3 1\nShape \"disk\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 20 0 0\nShape \"cylinder\" \"float radius\" 1 \"float zmin\" -1 \"float zmax\" 1\nAttributeEnd\nTranslate 24 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0  1 0 0  0 1 0  1 1 1]\n"), 616)
+    let w1: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt-fp-mixed.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nAttributeBegin\nTranslate 4 0 0\nShape \"plymesh\" \"string filename\" \"pbrt-fp-mixed.ply\"\nAttributeEnd\nAttributeBegin\nTranslate 10 0 0\nShape \"sphere\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 14 0 0\nScale 2 3 1\nShape \"disk\" \"float radius\" 1\nAttributeEnd\nAttributeBegin\nTranslate 20 0 0\nShape \"cylinder\" \"float radius\" 1 \"float zmin\" -1 \"float zmax\" 1\nAttributeEnd\nTranslate 24 0 0\nShape \"bilinearmesh\" \"point3 P\" [0 0 0  1 0 0  0 1 0  1 1 1]\n"))
     let rc: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/pbrt-fp-mixed.pbrt"), sc)
     let rc1: i32 = scene.scene_finalize(sc)
     let nl: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -1489,8 +1490,7 @@ fn check_film_storage(src: usize, path: usize, want_fmt: i32) -> bool {
     let ref: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     let file: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     scene.scene_init(sc)
-    let len_value: i32 = ffi.lml_str_len(src)
-    let written: i32 = image_io.write_entire_file(mem.literal("build/film-precision.pbrt"), src, len_value as u32 as i64)
+    let written: i32 = scene_files.write_text(mem.literal("build/film-precision.pbrt"), src)
     let parsed: i32 = parser.parse_scene_file(mem.literal("build/film-precision.pbrt"), sc)
     var pass: bool = false
     if (written & parsed) != 0 {
@@ -2147,8 +2147,8 @@ fn test_parser_lexer_iss47() {
     let ok_ep2: bool = parity_near(esp_ssr, 0.72378 as f32, 1e-6 as f32)
     let ok_pre: bool = ((((ok_wm0 && ok_wm1) && ok_wm2) && ok_ep0) && ok_ep1) && ok_ep2
     image_io.write_entire_file(mem.literal("build/test_tmp/iss47_proj.pfm"), fixtures.d_iss47_pfm(), 24)
-    image_io.write_entire_file(mem.literal("build/test_tmp/iss47_imp.pbrt"), mem.literal("Translate 50 0 0\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.9 0.1 0.1 ]\n"), 70)
-    image_io.write_entire_file(mem.literal("build/test_tmp/iss47_main.pbrt"), fixtures.s_iss47_main(), 2024)
+    scene_files.write_text(mem.literal("build/test_tmp/iss47_imp.pbrt"), mem.literal("Translate 50 0 0\nMaterial \"diffuse\" \"rgb reflectance\" [ 0.9 0.1 0.1 ]\n"))
+    scene_files.write_text(mem.literal("build/test_tmp/iss47_main.pbrt"), fixtures.s_iss47_main())
     scene.scene_init(sc)
     let p_ok: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss47_main.pbrt"), sc)
     if p_ok != 0 {
@@ -2214,7 +2214,7 @@ fn test_parser_lexer_iss47() {
         let cv6_w0: f32 = mem.load_f32(cv6 + layout.PBRT_CURVE47_W0)
         let ok_cvw: bool = parity_near(cv6_w0, 1.0 as f32, 1e-6 as f32)
         let ok_cv: bool = ok_ncv && ok_cvw
-        image_io.write_entire_file(mem.literal("build/test_tmp/iss47_nowb.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 4\nTranslate 0 0 -5\nCamera \"perspective\" \"float fov\" 45 \"float screenwindow\" [ -0.25 0.75 -0.5 0.5 ]\n"), 157)
+        scene_files.write_text(mem.literal("build/test_tmp/iss47_nowb.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 4\nTranslate 0 0 -5\nCamera \"perspective\" \"float fov\" 45 \"float screenwindow\" [ -0.25 0.75 -0.5 0.5 ]\n"))
         scene.scene_init(sc2)
         parser.parse_scene_file(mem.literal("build/test_tmp/iss47_nowb.pbrt"), sc2)
         let f2_pix_p: usize = sc2 + layout.PBRT_SCENE_FILM + layout.PBRT_FILM_PIXELS
@@ -2599,9 +2599,9 @@ fn iss56_vec4_differs(a: rec.F32x4, b: rec.F32x4, tol: f32) -> bool {
     return !ok_value
 }
 
-fn iss56_check_reject(scene_txt: usize, len_value: i64) -> bool {
+fn iss56_check_reject(scene_txt: usize) -> bool {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
-    let ws: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), scene_txt, len_value)
+    let ws: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss56_sc.pbrt"), scene_txt)
     if ws == 0 {
         ffi.lml_fs_remove(mem.literal("build/test_tmp/iss56_sc.pbrt"))
         return false
@@ -2708,7 +2708,7 @@ fn test_textured_area_light_iss56() {
         let w03: i32 = w01 & w23
         if (w03 & (w45 & wg)) != 0 {
             var visit_t1_fail: bool = false
-            let t1_w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_quad.pfm\" \"bool twosided\" true\nShape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ 0 0 0 2 0 0 2 2 0 0 2 0 ] \"point2 uv\" [ 0 0 1 0 1 1 0 1 ]\nAttributeEnd\n"), 327)
+            let t1_w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss56_sc.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_quad.pfm\" \"bool twosided\" true\nShape \"trianglemesh\" \"integer indices\" [ 0 1 2 0 2 3 ] \"point3 P\" [ 0 0 0 2 0 0 2 2 0 0 2 0 ] \"point2 uv\" [ 0 0 1 0 1 1 0 1 ]\nAttributeEnd\n"))
             scene.scene_init(sc)
             let t1_p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), sc)
             let t1_f: i32 = scene.scene_finalize(sc)
@@ -2812,7 +2812,7 @@ fn test_textured_area_light_iss56() {
                 scene.scene_free(sc)
                 ffi.lml_test_record(mem.literal("parity/iss56_area_tri_uv"), 0)
             }
-            let t2_w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_quad.pfm\"\nShape \"disk\" \"float radius\" 1 \"float z\" 2\nAttributeEnd\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_quad.pfm\"\nShape \"bilinearmesh\" \"integer indices\" [ 0 1 2 3 ] \"point3 P\" [ 0 0 0 2 0 0 0 2 0 2 2 0 ] \"point2 uv\" [ 0 0 1 0 0 1 1 1 ]\nAttributeEnd\n"), 433)
+            let t2_w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss56_sc.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_quad.pfm\"\nShape \"disk\" \"float radius\" 1 \"float z\" 2\nAttributeEnd\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_quad.pfm\"\nShape \"bilinearmesh\" \"integer indices\" [ 0 1 2 3 ] \"point3 P\" [ 0 0 0 2 0 0 0 2 0 2 2 0 ] \"point2 uv\" [ 0 0 1 0 0 1 1 1 ]\nAttributeEnd\n"))
             scene.scene_init(sc)
             let t2_p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), sc)
             let t2_f: i32 = scene.scene_finalize(sc)
@@ -2861,7 +2861,7 @@ fn test_textured_area_light_iss56() {
                 ffi.lml_test_record(mem.literal("parity/iss56_area_shapes"), 0)
             }
             var visit_t3_fail: bool = false
-            let t3_w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nColorSpace \"srgb\"\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_aces.exr\"\nShape \"trianglemesh\" \"integer indices\" [ 0 1 2 ] \"point3 P\" [ 0 0 0 2 0 0 0 2 0 ] \"point2 uv\" [ 0 0 1 0 0 1 ]\nAttributeEnd\n"), 308)
+            let t3_w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss56_sc.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nColorSpace \"srgb\"\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_aces.exr\"\nShape \"trianglemesh\" \"integer indices\" [ 0 1 2 ] \"point3 P\" [ 0 0 0 2 0 0 0 2 0 ] \"point2 uv\" [ 0 0 1 0 0 1 ]\nAttributeEnd\n"))
             scene.scene_init(sc)
             let t3_p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), sc)
             let t3_f: i32 = scene.scene_finalize(sc)
@@ -2922,7 +2922,7 @@ fn test_textured_area_light_iss56() {
                 scene.scene_free(sc)
                 ffi.lml_test_record(mem.literal("parity/iss56_area_aces_iss37"), 0)
             }
-            let t4_w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), fixtures.s_iss56_power(), 700)
+            let t4_w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss56_sc.pbrt"), fixtures.s_iss56_power())
             scene.scene_init(sc)
             let t4_p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc.pbrt"), sc)
             let t4_f: i32 = scene.scene_finalize(sc)
@@ -2988,11 +2988,11 @@ fn test_textured_area_light_iss56() {
             ffi.lml_img_free(im_nf)
             let ok_nf_fn: bool = nf_rc == 1
             let ok_nf_helper: bool = (c_nf != 0) && ok_nf_fn
-            let r_nan: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_nan.pfm\"\nShape \"disk\" \"float radius\" 1\n"), 181)
-            let r_inf: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_inf.pfm\"\nShape \"disk\" \"float radius\" 1\n"), 181)
-            let r_both: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"rgb L\" [ 1 1 1 ] \"string filename\" \"iss56_unif.pfm\"\nShape \"disk\" \"float radius\" 1\n"), 200)
-            let r_gray: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_gray.pfm\"\nShape \"disk\" \"float radius\" 1\n"), 182)
-            let r_miss: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_does_not_exist_xyz.pfm\"\nShape \"disk\" \"float radius\" 1\n"), 196)
+            let r_nan: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_nan.pfm\"\nShape \"disk\" \"float radius\" 1\n"))
+            let r_inf: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_inf.pfm\"\nShape \"disk\" \"float radius\" 1\n"))
+            let r_both: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"rgb L\" [ 1 1 1 ] \"string filename\" \"iss56_unif.pfm\"\nShape \"disk\" \"float radius\" 1\n"))
+            let r_gray: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_gray.pfm\"\nShape \"disk\" \"float radius\" 1\n"))
+            let r_miss: bool = iss56_check_reject(mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_does_not_exist_xyz.pfm\"\nShape \"disk\" \"float radius\" 1\n"))
             let t5a: bool = ok_nf_helper && r_nan
             let t5b: bool = r_inf && r_both
             let t5c: bool = r_gray && r_miss
@@ -3106,7 +3106,7 @@ fn test_loopsubdiv_limit_normals_iss38() {
     ffi.lml_free(cn_lim)
     ffi.lml_free(cn_sm)
     ffi.lml_test_record(mem.literal("iss38/loop_exact_tangent"), t3_res as i32)
-    let w4: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss38_sc.pbrt"), mem.literal("LookAt 0 0 4  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 35\nWorldBegin\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [0 0 0]\n  AreaLightSource \"diffuse\" \"rgb L\" [5 5 5] \"bool twosided\" false\n  Shape \"loopsubdiv\" \"integer levels\" 2\n    \"integer indices\" [0 1 2  0 2 3]\n    \"point3 P\" [-2 -2 0  2 -2 0  2 2 0  -2 2 0]\nAttributeEnd\n"), 340)
+    let w4: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss38_sc.pbrt"), mem.literal("LookAt 0 0 4  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 35\nWorldBegin\nAttributeBegin\n  Material \"diffuse\" \"rgb reflectance\" [0 0 0]\n  AreaLightSource \"diffuse\" \"rgb L\" [5 5 5] \"bool twosided\" false\n  Shape \"loopsubdiv\" \"integer levels\" 2\n    \"integer indices\" [0 1 2  0 2 3]\n    \"point3 P\" [-2 -2 0  2 -2 0  2 2 0  -2 2 0]\nAttributeEnd\n"))
     scene.scene_init(sc)
     let p4: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss38_sc.pbrt"), sc)
     let f4: i32 = scene.scene_finalize(sc)
@@ -3246,7 +3246,7 @@ fn test_iss56_channels_and_render() {
         ffi.lml_test_record(mem.literal("parity/iss56_exr_png_channels"), 0)
         return
     }
-    let wb: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("LookAt 0 0 -2 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 40\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_bgrz.exr\" \"bool twosided\" true\nMaterial \"diffuse\" \"rgb reflectance\" [0 0 0]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-2 -2 0 2 -2 0 2 2 0 -2 2 0] \"point2 uv\" [0 0 1 0 1 1 0 1]\nAttributeEnd\n"), 500)
+    let wb: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("LookAt 0 0 -2 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 40\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_bgrz.exr\" \"bool twosided\" true\nMaterial \"diffuse\" \"rgb reflectance\" [0 0 0]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-2 -2 0 2 -2 0 2 2 0 -2 2 0] \"point2 uv\" [0 0 1 0 1 1 0 1]\nAttributeEnd\n"))
     scene.scene_init(sc)
     let pb: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), sc)
     let fb: i32 = scene.scene_finalize(sc)
@@ -3271,17 +3271,17 @@ fn test_iss56_channels_and_render() {
         scene.scene_free(sc)
         ok1 = false
     }
-    image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_xyz.exr\"\nShape \"disk\" \"float radius\" 1\n"), 181)
+    scene_files.write_text(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_xyz.exr\"\nShape \"disk\" \"float radius\" 1\n"))
     scene.scene_init(sc)
     let px: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), sc)
     scene.scene_free(sc)
     let ok2: bool = px == 0
-    image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_ga.png\"\nShape \"disk\" \"float radius\" 1\n"), 180)
+    scene_files.write_text(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nCamera \"perspective\"\nWorldBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_ga.png\"\nShape \"disk\" \"float radius\" 1\n"))
     scene.scene_init(sc)
     let pg: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), sc)
     scene.scene_free(sc)
     let ok3: bool = pg == 0
-    image_io.write_entire_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("LookAt 0 0 -2 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 40\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_srgb.png\" \"bool twosided\" true\nMaterial \"diffuse\" \"rgb reflectance\" [0 0 0]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-2 -2 0 2 -2 0 2 2 0 -2 2 0] \"point2 uv\" [0 0 1 0 1 1 0 1]\nAttributeEnd\n"), 500)
+    scene_files.write_text(mem.literal("build/test_tmp/iss56_sc2.pbrt"), mem.literal("LookAt 0 0 -2 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 40\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"string filename\" \"iss56_srgb.png\" \"bool twosided\" true\nMaterial \"diffuse\" \"rgb reflectance\" [0 0 0]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-2 -2 0 2 -2 0 2 2 0 -2 2 0] \"point2 uv\" [0 0 1 0 1 1 0 1]\nAttributeEnd\n"))
     scene.scene_init(sc)
     let ps: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss56_sc2.pbrt"), sc)
     let fs: i32 = scene.scene_finalize(sc)
@@ -3319,10 +3319,10 @@ fn iss39_patch_dt_scene(sc: usize, z_light: f32, emit_i: f32) {
     mem.store_f32(lts + layout.PBRT_LIGHT_SCALE, emit_i / 106.856895 as f32)
 }
 
-fn iss39_render_mean(txt: usize, len_value: i64, use_wf: bool, patch_dt: bool, z_light: f32, emit_l: f32, out_ok: usize) -> f32 {
+fn iss39_render_mean(txt: usize, use_wf: bool, patch_dt: bool, z_light: f32, emit_l: f32, out_ok: usize) -> f32 {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let rgb: usize = mem.stack(12, 4)
-    let w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss39_sc.pbrt"), txt, len_value)
+    let w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss39_sc.pbrt"), txt)
     scene.scene_init(sc)
     let p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss39_sc.pbrt"), sc)
     let wp0: bool = w != 0
@@ -3361,26 +3361,26 @@ fn test_iss39_wavefront_null_dt() {
     let d: f32 = (ne / (1.0 as f32 - ne)) * 100.0 as f32
     let z_light: f32 = 100.0 as f32 + (d * 0.5 as f32)
     let emit_l: f32 = 500000.0 as f32 / d
-    let r70_vp: f32 = iss39_render_mean(fixtures.s_iss39_p70(), 8124, false, false, 0.0 as f32, 0.0 as f32, ok_p)
+    let r70_vp: f32 = iss39_render_mean(fixtures.s_iss39_p70(), false, false, 0.0 as f32, 0.0 as f32, ok_p)
     let k70_a: bool = mem.load_u8(ok_p) != 0
-    let r70_wf: f32 = iss39_render_mean(fixtures.s_iss39_p70(), 8124, true, false, 0.0 as f32, 0.0 as f32, ok_p)
+    let r70_wf: f32 = iss39_render_mean(fixtures.s_iss39_p70(), true, false, 0.0 as f32, 0.0 as f32, ok_p)
     let k70_b: bool = mem.load_u8(ok_p) != 0
     let r70_pos: bool = r70_vp > 0.1 as f32
     let r70_ae: f32 = ffi.fabs_f32((r70_wf / r70_vp) - 1.0 as f32)
     let r70_close: bool = r70_ae < 0.05 as f32
     let k70_0: bool = k70_a && k70_b
     let ok_70: bool = k70_0 && (r70_pos && r70_close)
-    let op_vp: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0 800 0] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), 576, false, true, z_light, emit_l, ok_p)
+    let op_vp: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0 800 0] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), false, true, z_light, emit_l, ok_p)
     let kop_a: bool = mem.load_u8(ok_p) != 0
-    let op_wf: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0 800 0] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), 576, true, true, z_light, emit_l, ok_p)
+    let op_wf: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0 800 0] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), true, true, z_light, emit_l, ok_p)
     let kop_b: bool = mem.load_u8(ok_p) != 0
     let op_vz: bool = op_vp < 1e-6 as f32
     let op_wz: bool = op_wf < 1e-6 as f32
     let kop_0: bool = kop_a && kop_b
     let ok_op: bool = kop_0 && (op_vz && op_wz)
-    let ob_vp: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0.05 800 0.05] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), 582, false, true, z_light, emit_l, ok_p)
+    let ob_vp: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0.05 800 0.05] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), false, true, z_light, emit_l, ok_p)
     let kob_a: bool = mem.load_u8(ok_p) != 0
-    let ob_wf: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0.05 800 0.05] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), 582, true, true, z_light, emit_l, ok_p)
+    let ob_wf: f32 = iss39_render_mean(mem.literal("LookAt 0 0 0 0 0 100 0 1 0\nCamera \"perspective\" \"float fov\" 0.2\nSampler \"independent\" \"integer pixelsamples\" 16\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0.5 0 100] \"spectrum I\" [300 1 800 1]\nMaterial \"diffusetransmission\" \"spectrum reflectance\" [300 0.05 800 0.05] \"spectrum transmittance\" [300 0.8 800 0.8]\nShape \"trianglemesh\" \"integer indices\" [0 1 2 0 2 3] \"point3 P\" [-0.2 -0.2 100 0.2 -0.2 100 0.2 0.2 100 -0.2 0.2 100]\n"), true, true, z_light, emit_l, ok_p)
     let kob_b: bool = mem.load_u8(ok_p) != 0
     let ob_pos: bool = ob_vp > 0.25 as f32
     let ob_ae: f32 = ffi.fabs_f32((ob_wf / ob_vp) - 1.0 as f32)
@@ -3390,11 +3390,11 @@ fn test_iss39_wavefront_null_dt() {
     ffi.lml_test_record(mem.literal("parity/iss39_wavefront_null_dt"), ((ok_70 && ok_op) && ok_ob) as i32)
 }
 
-fn iss40_render_mean(txt: usize, len_value: i64, patch_outer: bool, out_ok: usize) -> f32 {
+fn iss40_render_mean(txt: usize, patch_outer: bool, out_ok: usize) -> f32 {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     let rgb: usize = mem.stack(12, 4)
     let if_mat: usize = mem.stack(layout.PBRT_MATERIAL_SIZE, 8)
-    let w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss40_sc.pbrt"), txt, len_value)
+    let w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss40_sc.pbrt"), txt)
     scene.scene_init(sc)
     let p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss40_sc.pbrt"), sc)
     let o0: bool = w != 0
@@ -3460,11 +3460,11 @@ fn iss40_render_mean(txt: usize, len_value: i64, patch_outer: bool, out_ok: usiz
     return 0.0 as f32
 }
 
-fn iss40_check_pair(ref_txt: usize, ref_len: i64, trn_txt: usize, trn_len: i64) -> bool {
+fn iss40_check_pair(ref_txt: usize, trn_txt: usize) -> bool {
     let ok_p: usize = mem.stack(1, 1)
-    let m_ref: f32 = iss40_render_mean(ref_txt, ref_len, false, ok_p)
+    let m_ref: f32 = iss40_render_mean(ref_txt, false, ok_p)
     let k_ref: bool = mem.load_u8(ok_p) != 0
-    let m_trn: f32 = iss40_render_mean(trn_txt, trn_len, true, ok_p)
+    let m_trn: f32 = iss40_render_mean(trn_txt, true, ok_p)
     let k_trn: bool = mem.load_u8(ok_p) != 0
     let r_ok: bool = m_ref > 0.5 as f32
     let ae: f32 = ffi.fabs_f32((m_trn / m_ref) - 1.0 as f32)
@@ -3474,14 +3474,14 @@ fn iss40_check_pair(ref_txt: usize, ref_len: i64, trn_txt: usize, trn_len: i64) 
 }
 
 fn test_iss40_volpath_trans_mis() {
-    let k0: bool = iss40_check_pair(fixtures.s_iss40_nmed_ref(), 768, fixtures.s_iss40_nmed_trn(), 887)
-    let k1: bool = iss40_check_pair(fixtures.s_iss40_med_ref(), 962, fixtures.s_iss40_med_trn(), 1081)
+    let k0: bool = iss40_check_pair(fixtures.s_iss40_nmed_ref(), fixtures.s_iss40_nmed_trn())
+    let k1: bool = iss40_check_pair(fixtures.s_iss40_med_ref(), fixtures.s_iss40_med_trn())
     ffi.lml_test_record(mem.literal("parity/iss40_volpath_trans_mis"), (k0 && k1) as i32)
 }
 
-fn iss57_render_avg(txt: usize, len_value: i64, out_rgb: usize, out_tag: usize, out_y: usize, out_sc: usize) -> bool {
+fn iss57_render_avg(txt: usize, out_rgb: usize, out_tag: usize, out_y: usize, out_sc: usize) -> bool {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
-    let w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss57_sc.pbrt"), txt, len_value)
+    let w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss57_sc.pbrt"), txt)
     scene.scene_init(sc)
     let p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss57_sc.pbrt"), sc)
     let nl: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -3516,7 +3516,7 @@ fn iss57_render_avg(txt: usize, len_value: i64, out_rgb: usize, out_tag: usize, 
     return false
 }
 
-fn iss57_check_scale_pair(t1: usize, l1: i64, t10: usize, l10: i64) -> bool {
+fn iss57_check_scale_pair(t1: usize, t10: usize) -> bool {
     let rgb1: usize = mem.stack(12, 4)
     let rgb10: usize = mem.stack(12, 4)
     let tag1: usize = mem.stack(4, 4)
@@ -3525,8 +3525,8 @@ fn iss57_check_scale_pair(t1: usize, l1: i64, t10: usize, l10: i64) -> bool {
     let y10: usize = mem.stack(4, 4)
     let sc1: usize = mem.stack(4, 4)
     let sc10: usize = mem.stack(4, 4)
-    let ok1: bool = iss57_render_avg(t1, l1, rgb1, tag1, y1, sc1)
-    let ok10: bool = iss57_render_avg(t10, l10, rgb10, tag10, y10, sc10)
+    let ok1: bool = iss57_render_avg(t1, rgb1, tag1, y1, sc1)
+    let ok10: bool = iss57_render_avg(t10, rgb10, tag10, y10, sc10)
     let tv1: i32 = mem.load_i32(tag1)
     let tv10: i32 = mem.load_i32(tag10)
     let yv1: f32 = mem.load_f32(y1)
@@ -3562,9 +3562,9 @@ fn iss57_check_scale_pair(t1: usize, l1: i64, t10: usize, l10: i64) -> bool {
     return (k0 && k1) && k2
 }
 
-fn iss57_expect_parse_fail(txt: usize, len_value: i64) -> bool {
+fn iss57_expect_parse_fail(txt: usize) -> bool {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
-    let w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss57_sc.pbrt"), txt, len_value)
+    let w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss57_sc.pbrt"), txt)
     scene.scene_init(sc)
     let p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss57_sc.pbrt"), sc)
     scene.scene_free(sc)
@@ -3578,12 +3578,12 @@ fn test_iss57_spectrum_emission() {
     let tag: usize = mem.stack(4, 4)
     let yv: usize = mem.stack(4, 4)
     let scv: usize = mem.stack(4, 4)
-    let k_inf: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 1 800 1]\n"), 323, mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 10 800 10]\n"), 325)
-    let k_dist: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"distant\" \"point3 from\" [0 0 -5] \"point3 to\" [0 0 0] \"spectrum L\" [300 1 800 1]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), 446, mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"distant\" \"point3 from\" [0 0 -5] \"point3 to\" [0 0 0] \"spectrum L\" [300 10 800 10]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), 448)
-    let k_pt: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 -2] \"spectrum I\" [300 1 800 1]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), 424, mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 -2] \"spectrum I\" [300 10 800 10]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), 426)
-    let k_sp: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"spot\" \"point3 from\" [0 0 -2] \"point3 to\" [0 0 0] \"spectrum I\" [300 1 800 1]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), 443, mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"spot\" \"point3 from\" [0 0 -2] \"point3 to\" [0 0 0] \"spectrum I\" [300 10 800 10]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), 445)
-    let k_al: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nAttributeBegin\n  AreaLightSource \"diffuse\" \"spectrum L\" [300 1 800 1] \"bool twosided\" true\n  Material \"diffuse\" \"rgb reflectance\" [0 0 0]\n  Shape \"disk\" \"float radius\" 3\nAttributeEnd\n"), 456, mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nAttributeBegin\n  AreaLightSource \"diffuse\" \"spectrum L\" [300 10 800 10] \"bool twosided\" true\n  Material \"diffuse\" \"rgb reflectance\" [0 0 0]\n  Shape \"disk\" \"float radius\" 3\nAttributeEnd\n"), 458)
-    let e_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 1 800 1]\n"), 323, rgb, tag, yv, scv)
+    let k_inf: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 1 800 1]\n"), mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 10 800 10]\n"))
+    let k_dist: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"distant\" \"point3 from\" [0 0 -5] \"point3 to\" [0 0 0] \"spectrum L\" [300 1 800 1]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"distant\" \"point3 from\" [0 0 -5] \"point3 to\" [0 0 0] \"spectrum L\" [300 10 800 10]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"))
+    let k_pt: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 -2] \"spectrum I\" [300 1 800 1]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"point\" \"point3 from\" [0 0 -2] \"spectrum I\" [300 10 800 10]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"))
+    let k_sp: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"spot\" \"point3 from\" [0 0 -2] \"point3 to\" [0 0 0] \"spectrum I\" [300 1 800 1]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"), mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"spot\" \"point3 from\" [0 0 -2] \"point3 to\" [0 0 0] \"spectrum I\" [300 10 800 10]\nMaterial \"diffuse\" \"rgb reflectance\" [0.8 0.8 0.8]\nShape \"disk\" \"float radius\" 3\n"))
+    let k_al: bool = iss57_check_scale_pair(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nAttributeBegin\n  AreaLightSource \"diffuse\" \"spectrum L\" [300 1 800 1] \"bool twosided\" true\n  Material \"diffuse\" \"rgb reflectance\" [0 0 0]\n  Shape \"disk\" \"float radius\" 3\nAttributeEnd\n"), mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nAttributeBegin\n  AreaLightSource \"diffuse\" \"spectrum L\" [300 10 800 10] \"bool twosided\" true\n  Material \"diffuse\" \"rgb reflectance\" [0 0 0]\n  Shape \"disk\" \"float radius\" 3\nAttributeEnd\n"))
+    let e_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 1 800 1]\n"), rgb, tag, yv, scv)
     let er_v: f32 = mem.load_f32(rgb)
     let eg_p: usize = rgb + 4
     let eb_p: usize = rgb + 8
@@ -3596,7 +3596,7 @@ fn test_iss57_spectrum_emission() {
     let e_bg_lo: bool = e_bg > 0.85 as f32
     let e_bg_ok: bool = e_bg_lo && (e_bg < 1.07 as f32)
     let e_chr: bool = (e_ok && e_rg_ok) && e_bg_ok
-    let d_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" \"stdillum-D65\"\n"), 324, rgb, tag, yv, scv)
+    let d_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" \"stdillum-D65\"\n"), rgb, tag, yv, scv)
     let d_t: i32 = mem.load_i32(tag)
     let d_y: f32 = mem.load_f32(yv)
     let dr_v: f32 = mem.load_f32(rgb)
@@ -3611,7 +3611,7 @@ fn test_iss57_spectrum_emission() {
     let d_t_ok: bool = d_t == 2
     let d_all0: bool = d_ok && (d_t_ok && (d_y > 0.0 as f32))
     let d_all: bool = d_all0 && (d_rg_ok && d_bg_ok)
-    let a_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" \"stdillum-A\"\n"), 322, rgb, tag, yv, scv)
+    let a_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" \"stdillum-A\"\n"), rgb, tag, yv, scv)
     let a_t: i32 = mem.load_i32(tag)
     let a_y: f32 = mem.load_f32(yv)
     let ar_v: f32 = mem.load_f32(rgb)
@@ -3622,7 +3622,7 @@ fn test_iss57_spectrum_emission() {
     let a_w0: bool = ar_v > ag_v
     let a_warm: bool = a_w0 && (ag_v > ab_v)
     let a_all: bool = (a_ok && a_meta) && a_warm
-    let g_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [500 1 600 1]\n"), 323, rgb, tag, yv, scv)
+    let g_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [500 1 600 1]\n"), rgb, tag, yv, scv)
     let g_t: i32 = mem.load_i32(tag)
     let gr_v: f32 = mem.load_f32(rgb)
     let gg_v: f32 = mem.load_f32(eg_p)
@@ -3630,7 +3630,7 @@ fn test_iss57_spectrum_emission() {
     let g_d0: bool = gg_v > gr_v
     let g_dom: bool = g_d0 && (gg_v > gb_v)
     let g_all: bool = (g_ok && (g_t == 2)) && g_dom
-    let z_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 0 800 0]\n"), 323, rgb, tag, yv, scv)
+    let z_ok: bool = iss57_render_avg(mem.literal("LookAt 0 0 -3  0 0 0  0 1 0\nCamera \"perspective\" \"float fov\" 30\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"volpath\" \"string lightsampler\" \"uniform\" \"integer maxdepth\" 1\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nPixelFilter \"box\"\nWorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 0 800 0]\n"), rgb, tag, yv, scv)
     let z_t: i32 = mem.load_i32(tag)
     let z_y: f32 = mem.load_f32(yv)
     let z_sc: f32 = mem.load_f32(scv)
@@ -3638,9 +3638,9 @@ fn test_iss57_spectrum_emission() {
     let z_y_ok: bool = z_y == 0.0 as f32
     let z_sc_ok: bool = z_sc == 0.0 as f32
     let z_all: bool = ((z_ok && z_t_ok) && z_y_ok) && z_sc_ok
-    let bf_odd: bool = iss57_expect_parse_fail(mem.literal("WorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 1 800]\n"), 59)
-    let bf_ord: bool = iss57_expect_parse_fail(mem.literal("WorldBegin\nLightSource \"infinite\" \"spectrum L\" [600 1 500 1]\n"), 61)
-    let bf_nm: bool = iss57_expect_parse_fail(mem.literal("WorldBegin\nLightSource \"infinite\" \"spectrum L\" \"no-such-spectrum\"\n"), 66)
+    let bf_odd: bool = iss57_expect_parse_fail(mem.literal("WorldBegin\nLightSource \"infinite\" \"spectrum L\" [300 1 800]\n"))
+    let bf_ord: bool = iss57_expect_parse_fail(mem.literal("WorldBegin\nLightSource \"infinite\" \"spectrum L\" [600 1 500 1]\n"))
+    let bf_nm: bool = iss57_expect_parse_fail(mem.literal("WorldBegin\nLightSource \"infinite\" \"spectrum L\" \"no-such-spectrum\"\n"))
     let bf_all: bool = (bf_odd && bf_ord) && bf_nm
     let p0a: bool = k_inf && k_dist
     let p0: bool = p0a && (k_pt && k_sp)
@@ -3650,9 +3650,9 @@ fn test_iss57_spectrum_emission() {
     ffi.lml_test_record(mem.literal("parity/iss57_spectrum_emission"), ((p0 && p1) && p2) as i32)
 }
 
-fn iss58_check(txt: usize, len_value: i64, exp_lights: i32, exp_meshes: i32, chk_if_mat: bool) -> bool {
+fn iss58_check(txt: usize, exp_lights: i32, exp_meshes: i32, chk_if_mat: bool) -> bool {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
-    let w: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/iss58_sc.pbrt"), txt, len_value)
+    let w: i32 = scene_files.write_text(mem.literal("build/test_tmp/iss58_sc.pbrt"), txt)
     scene.scene_init(sc)
     let p: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/iss58_sc.pbrt"), sc)
     let nl: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_LIGHTS)
@@ -3686,12 +3686,12 @@ fn iss58_check(txt: usize, len_value: i64, exp_lights: i32, exp_meshes: i32, chk
 
 fn test_iss58_interface_area_light() {
     args_log.set_quiet(1)
-    let k0: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"interface\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"sphere\" \"float radius\" 1\n"), 106, 0, -1, true)
-    let k1: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"none\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"sphere\" \"float radius\" 1\n"), 101, 0, -1, true)
-    let k2: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [0 0 0 1 0 0 0 1 0]\n"), 143, 0, -1, true)
-    let k3: bool = iss58_check(mem.literal("WorldBegin\nMakeNamedMaterial \"m\" \"string type\" \"interface\"\nNamedMaterial \"m\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"curve\" \"point3 P\" [0 0 0 0 1 0 1 1 0 1 0 0] \"float width\" 0.1\n"), 188, 0, 0, true)
-    let k4: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"interface\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"bilinearmesh\" \"integer indices\" [0 1 2 3] \"point3 P\" [0 0 0 1 0 0 0 1 0 1 1 0]\n"), 160, 0, -1, true)
-    let k5: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"diffuse\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"sphere\" \"float radius\" 1\n"), 104, 1, -1, false)
+    let k0: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"interface\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"sphere\" \"float radius\" 1\n"), 0, -1, true)
+    let k1: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"none\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"sphere\" \"float radius\" 1\n"), 0, -1, true)
+    let k2: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"trianglemesh\" \"integer indices\" [0 1 2] \"point3 P\" [0 0 0 1 0 0 0 1 0]\n"), 0, -1, true)
+    let k3: bool = iss58_check(mem.literal("WorldBegin\nMakeNamedMaterial \"m\" \"string type\" \"interface\"\nNamedMaterial \"m\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"curve\" \"point3 P\" [0 0 0 0 1 0 1 1 0 1 0 0] \"float width\" 0.1\n"), 0, 0, true)
+    let k4: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"interface\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"bilinearmesh\" \"integer indices\" [0 1 2 3] \"point3 P\" [0 0 0 1 0 0 0 1 0 1 1 0]\n"), 0, -1, true)
+    let k5: bool = iss58_check(mem.literal("WorldBegin\nMaterial \"diffuse\"\nAreaLightSource \"diffuse\" \"rgb L\" [1 1 1]\nShape \"sphere\" \"float radius\" 1\n"), 1, -1, false)
     args_log.set_quiet(0)
     let a0: bool = k0 && k1
     let a1: bool = k2 && k3
@@ -4006,7 +4006,7 @@ fn test_iss70_bssrdf_and_meas_unbounded() {
 fn test_camera_matrix_order() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
-    let wr: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), mem.literal("Transform [ -0.999887 0.00390257 0.0145262 0 0 0.965755 -0.259457 0 0.0150413 0.259428 0.965645 0 0.146624 -9.36998 28.765 1 ]\nCamera \"perspective\"\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"sphere\"\n"), 233)
+    let wr: i32 = scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), mem.literal("Transform [ -0.999887 0.00390257 0.0145262 0 0 0.965755 -0.259457 0 0.0150413 0.259428 0.965645 0 0.146624 -9.36998 28.765 1 ]\nCamera \"perspective\"\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"sphere\"\n"))
     let pr: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"))
     let camera_x: f32 = mem.load_f32(sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_RENDER_ORIGIN)
@@ -4018,7 +4018,7 @@ fn test_camera_matrix_order() {
 fn test_concat_transform_rounding() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
-    let wr: i32 = image_io.write_entire_file(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), mem.literal("Translate -0.2 -0.5 0.6\nConcatTransform [ 1 0 0 0 -1 1 0 0 -1 0 1 0 0 0 0 1 ]\nCamera \"perspective\"\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"sphere\"\n"), 184)
+    let wr: i32 = scene_files.write_text(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), mem.literal("Translate -0.2 -0.5 0.6\nConcatTransform [ 1 0 0 0 -1 1 0 0 -1 0 1 0 0 0 0 1 ]\nCamera \"perspective\"\nFilm \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nWorldBegin\nShape \"sphere\"\n"))
     let pr: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"), sc)
     ffi.lml_fs_remove(mem.literal("build/test_tmp/test_pbrt_parity_fix2.pbrt"))
     let concat_x: f32 = mem.load_f32(sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_RENDER_ORIGIN)

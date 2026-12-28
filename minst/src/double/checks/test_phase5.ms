@@ -2,7 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
-use formats.image
+use checks.scene_files
 use formats.nanovdb
 use integrators.volpath
 use integrators.wavefront
@@ -460,14 +460,14 @@ fn test_p5_point() {
 // Dropping the light normal/error before the medium shadow ray gives zero.
 // The 32-spp (16,4) fixture separately checks the shared port stream (C,
 // cpp, v4o); its hashed transmittance stream is not v4's uncontracted one.
-fn check_p5_scatter(name: usize, source: usize, size: i64, spp: i32, x: i32, y: i32, expected: f64) {
+fn check_p5_scatter(name: usize, source: usize, spp: i32, x: i32, y: i32, expected: f64) {
     var visit_fail: bool = false
     let scene_2: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let image_2: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     p5_begin(name)
     rgb2spec_init.colorspace_init_builtins()
     scene.scene_init(scene_2)
-    let saved: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), source, size)
+    let saved: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), source)
     if saved != 0 {
         let parsed: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), scene_2)
         if parsed != 0 {
@@ -542,7 +542,7 @@ fn test_p5_volpath_wf() {
     let im2: usize = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
     p5_begin(mem.literal("phase5/volpath_wavefront_e2e_8"))
     rgb2spec_init.colorspace_init_builtins()
-    let w_ok: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), fixtures.s_vol_scene(), 655)
+    let w_ok: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), fixtures.s_vol_scene())
     p5_chk(w_ok != 0)
     scene.scene_init(sc1)
     parser.parse_scene_file(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), sc1)
@@ -724,7 +724,7 @@ fn test_p5_grid_boundary_dda() {
         p5_chk(ok_s2_1)
         media.medium_free(med)
         scene.scene_init(sc_m)
-        let w_ok: i32 = image.write_entire_file(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.15 0.15 0.15] \"rgb sigma_a\" [0.10 0.10 0.10]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n"), 481)
+        let w_ok: i32 = scene_files.write_text(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.15 0.15 0.15] \"rgb sigma_a\" [0.10 0.10 0.10]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n"))
         let p_ok: i32 = parser.parse_scene_file(mem.literal("build/test_tmp/pbrt_minst_p5_vol.pbrt"), sc_m)
         let wp_ok0: bool = w_ok != 0
         let wp_ok: bool = wp_ok0 && (p_ok != 0)
@@ -865,10 +865,10 @@ pub fn test_phase5_all() {
     test_p5_hair()
     test_p5_media()
     test_p5_point()
-    check_p5_scatter(mem.literal("phase5/medium_first_scatter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.15 0.15 0.15] \"rgb sigma_a\" [0.10 0.10 0.10]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n"), 481, 32, 16, 4, 0.01726633869111538)
-    check_p5_scatter(mem.literal("phase5/medium_triangle_shadow"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 600, 32, 16, 4, 0.014759238809347153)
-    check_p5_scatter(mem.literal("phase5/subsurface_filter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 16 \"integer yresolution\" 16\nLookAt 0 0 -4 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 35\nIntegrator \"volpath\" \"integer maxdepth\" 1\nSampler \"halton\" \"integer pixelsamples\" 1\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1]\nTexture \"skin\" \"spectrum\" \"checkerboard\" \"float uscale\" 128 \"float vscale\" 128 \"rgb tex1\" [.125 .125 .125] \"rgb tex2\" [.875 .875 .875]\nMaterial \"subsurface\" \"texture reflectance\" \"skin\" \"rgb mfp\" [.04 .04 .04] \"float eta\" 1.33\nShape \"sphere\"\n"), 521, 1, 5, 6, 0.8506495356559753)
-    check_p5_scatter(mem.literal("phase5/triangle_shadow_cpu"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 600, 1, 9, 6, 0.0)
+    check_p5_scatter(mem.literal("phase5/medium_first_scatter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.15 0.15 0.15] \"rgb sigma_a\" [0.10 0.10 0.10]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n"), 32, 16, 4, 0.01726633869111538)
+    check_p5_scatter(mem.literal("phase5/medium_triangle_shadow"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 32, 16, 4, 0.014759238809347153)
+    check_p5_scatter(mem.literal("phase5/subsurface_filter"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 16 \"integer yresolution\" 16\nLookAt 0 0 -4 0 0 0 0 1 0\nCamera \"perspective\" \"float fov\" 35\nIntegrator \"volpath\" \"integer maxdepth\" 1\nSampler \"halton\" \"integer pixelsamples\" 1\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [1 1 1]\nTexture \"skin\" \"spectrum\" \"checkerboard\" \"float uscale\" 128 \"float vscale\" 128 \"rgb tex1\" [.125 .125 .125] \"rgb tex2\" [.875 .875 .875]\nMaterial \"subsurface\" \"texture reflectance\" \"skin\" \"rgb mfp\" [.04 .04 .04] \"float eta\" 1.33\nShape \"sphere\"\n"), 1, 5, 6, 0.8506495356559753)
+    check_p5_scatter(mem.literal("phase5/triangle_shadow_cpu"), mem.literal("Film \"rgb\" \"bool savefp16\" false \"integer xresolution\" 24 \"integer yresolution\" 16\nLookAt 0 1.6 -5  0 0.95 0.5  0 1 0\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_s\" [0.10 0.15 0.2] \"rgb sigma_a\" [0.15 0.10 0.05]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 36\nSampler \"sobol\" \"integer pixelsamples\" 32\nIntegrator \"volpath\" \"integer maxdepth\" 1\nWorldBegin\nMediumInterface \"fog\" \"fog\"\nAttributeBegin\n    AreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\n    Shape \"trianglemesh\" \"point3 P\" [-2 4 -1  1 4 -1  1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\n"), 1, 9, 6, 0.0)
     test_p5_volpath_wf()
     test_p5_reg_media()
     test_p5_reg_hair_inf()

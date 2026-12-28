@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.codec
 use abi.layout
 use abi.records as rec
+use checks.scene_files
 use checks.test_core
 use checks.test_io
 use checks.test_io_ext
@@ -487,7 +488,7 @@ fn test_fp64_all() {
         rgl_res = false
     }
     ffi.lml_test_record(mem.literal("fp64/rgl_measured_brdf"), rgl_res as i32)
-    let gw_rc: i32 = image.write_entire_file(mem.literal("build/test_tmp/ll_fp64_grid_test.pbrt"), fixtures.fp64_grid_pbrt(), 609)
+    let gw_rc: i32 = scene_files.write_text(mem.literal("build/test_tmp/ll_fp64_grid_test.pbrt"), fixtures.fp64_grid_pbrt())
     var grid_res: bool = false
     if gw_rc != 0 {
         scene.scene_init(grid_sc)

@@ -697,6 +697,20 @@ lml-ext `22b618b`. Updating the CLI to `94aae3c` and lml-std to
 `d08ad58` produced byte-identical FP32 and FP64 accuracy binaries.
 The updated HTTP code is outside the renderer's package graph.
 
+The subsequent lml-ext update to `9693cf7` changed the sampling code.
+The renderer uses its bilinear sampling and density functions for patch
+emitters. None of the 19 scenes contained one. The patch in bunny-fur
+is non-emissive, and the 94 PLY files used by area lights contained only
+triangles. The scene comparisons above were therefore reused.
+
+Five patch emitter fixtures, including a warped patch and a volume
+integrator, passed the v4 comparison in both precisions. At 128 spp
+with four seeds, every decoded RGB value matched the previous LL build
+for the same seed. A separate regression exercises a nonzero row that
+vanishes when scaled by the largest corner weight. Sampling and inverting
+that row failed on the old dependency and passed with `9693cf7` in
+both precisions.
+
 The bridge preserves the rounded survival
 probability in the exponential samplers. It also selects texture
 footprints in normalized UV space. In a separate rectangular EWA test,

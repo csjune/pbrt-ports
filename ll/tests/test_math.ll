@@ -1734,6 +1734,23 @@ entry:
   call void @lml_test_assert_true(i32 %ok_ec, ptr @m_ok)
   call void @lml_test_assert_true(i32 %ok_ed, ptr @m_ok)
 
+  ; At y = 0, a nonzero right corner gives CDF(x) = x^2, even when
+  ; scaling the entire patch by its largest weight would erase that row.
+  %tiny_row = call float @lml_next_float_up(float 0.0)
+  store float %tiny_row, ptr %e1, align 4
+  store float f0x5D800000, ptr %e2, align 4
+  %pt = call %struct.Vec2f @pbrt_sample_bilinear(%struct.Vec2f { float 0.25, float 0.0 }, ptr %e0)
+  %tx = extractvalue %struct.Vec2f %pt, 0
+  %ty = extractvalue %struct.Vec2f %pt, 1
+  %it = call %struct.Vec2f @pbrt_invert_bilinear_sample(%struct.Vec2f { float 0.5, float 0.0 }, ptr %e0)
+  %ix = extractvalue %struct.Vec2f %it, 0
+  %ok_tx = call i32 @near_f32(float %tx, float 0.5, float 0.0)
+  %ok_ty = call i32 @near_f32(float %ty, float 0.0, float 0.0)
+  %ok_ix = call i32 @near_f32(float %ix, float 0.25, float 0.0)
+  call void @lml_test_assert_true(i32 %ok_tx, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %ok_ty, ptr @m_ok)
+  call void @lml_test_assert_true(i32 %ok_ix, ptr @m_ok)
+
   ; Non-zero bilinear round-trip: w = {1, 2, 3, 4} at u = (0.3, 0.7)
   %nz0 = getelementptr [4 x float], ptr %nonz, i64 0, i64 0
   %nz1 = getelementptr [4 x float], ptr %nonz, i64 0, i64 1

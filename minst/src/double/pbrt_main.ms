@@ -1089,6 +1089,11 @@ pub fn entry() -> i32 {
                             }
                         }
                     }
+                    if wok < 0 {
+                        scene.scene_free(scene_2)
+                        ffi.lml_parallel_cleanup()
+                        return 1
+                    }
                     let ok_w: bool = wok != 0
                     let ds_p: usize = mem.load_usize(disp_srv)
                     if ok_w && (ds_p != 0) {

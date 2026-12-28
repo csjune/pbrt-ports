@@ -3169,3 +3169,14 @@ pub fn light_sampler_pmf(ls: usize, p: rec.Vec3f, n: rec.Vec3f, light_id: i32) -
         }
     }
 }
+
+pub fn light_is_delta(light: usize) -> i32 {
+    let k: i32 = mem.load_i32(light + layout.PBRT_LIGHT_KIND)
+    let k0: bool = k == 0
+    let k1: bool = k == 1
+    let k2: bool = k == 2
+    let k6: bool = k == 6
+    let k7: bool = k == 7
+    let a: bool = k0 || k1
+    return ((a || (k2 || k6)) || k7) as i32
+}

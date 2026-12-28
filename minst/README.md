@@ -148,11 +148,13 @@ use the fixed render-to-world transform. The Minst EXR writer omits v4's
 `worldToCamera` and `worldToNDC` metadata. This motion support covers cameras
 only. Animated geometry and lights remain unsupported.
 
-### Integrator differences
+### CPU integrators
 
-Use `volpath` for volume rendering. Minst also accepts `simplevolpath` and
-routes it through `volpath`. This changes the sampling algorithm compared
-with v4's single-wavelength `simplevolpath`.
+`simplevolpath` uses single-wavelength delta tracking, with absorption,
+scattering and null collisions sampled from each medium majorant. Like v4,
+it accepts area and infinite lights, passes through interface materials,
+and fails if a surface BSDF returns a scattering sample. Use `volpath` for
+scenes with delta lights or scattering surfaces.
 
 Minst currently treats `function` and other unrecognized integrator names
 as `path`. It does not write v4's function-integration error report.

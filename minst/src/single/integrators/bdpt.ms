@@ -634,17 +634,6 @@ pub fn bdpt_camera_sample_wi(cam: usize, film: usize, time: f32, ref_p: rec.Vec3
     return 1
 }
 
-fn light_is_delta(light: usize) -> i32 {
-    let k: i32 = mem.load_i32(light + layout.PBRT_LIGHT_KIND)
-    let k0: bool = k == 0
-    let k1: bool = k == 1
-    let k2: bool = k == 2
-    let k6: bool = k == 6
-    let k7: bool = k == 7
-    let a: bool = k0 || k1
-    return ((a || (k2 || k6)) || k7) as i32
-}
-
 fn light_is_infinite(light: usize) -> i32 {
     let k: i32 = mem.load_i32(light + layout.PBRT_LIGHT_KIND)
     let k2: bool = k == 2
@@ -1309,7 +1298,7 @@ fn vertex_is_delta_light(sc: usize, v: usize) -> bool {
     if !(ok0 && (ok_id1 && ok_lp)) {
         return false
     }
-    let dl: i32 = light_is_delta(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE)
+    let dl: i32 = lights.light_is_delta(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE)
     return dl != 0
 }
 

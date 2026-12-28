@@ -4,6 +4,7 @@ use abi.layout
 use abi.records as rec
 use formats.image
 use integrators.bdpt
+use integrators.simplevol
 use numeric.lanes as vec
 use numeric.linalg_shims
 use numeric.sampling
@@ -19,29 +20,9 @@ use render.lights
 use render.materials
 use render.media
 use render.ray_interaction
+use runtime.args_log
 use scene.scene
 use std.native as mem
-
-// The majorant event position seeds the shadow RNG. Compute the length
-// once with the CPU reference reduction; do not multiply by its reciprocal.
-fn majorant_len_sq(v: rec.Vec3f) -> f64 {
-    let x: f64 = v.x
-    let y: f64 = v.y
-    let z: f64 = v.z
-    let yy: f64 = y * y
-    let xy: f64 = (x * x) + yy
-    return (z * z) + xy
-}
-
-fn majorant_unit(v: rec.Vec3f, len_value: f64) -> rec.Vec3f {
-    let nx: f64 = v.x / len_value
-    let ny: f64 = v.y / len_value
-    let nz: f64 = v.z / len_value
-    let a: rec.Vec3f = rec.Vec3f { x: nx, y: 0.0, z: 0.0 }
-    let b: rec.Vec3f = vec.with_vec3f_1(a, ny)
-    let c: rec.Vec3f = vec.with_vec3f_2(b, nz)
-    return c
-}
 
 fn splat4(v: f64) -> rec.F64x4 {
     let a: rec.F64x4 = rec.F64x4 { x: v, y: 0.0, z: 0.0, w: 0.0 }
@@ -344,7 +325,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
         var rng_ready: bool = false
         var exit_tr_loop: i32 = 0
         loop {
-            let d2: f64 = majorant_len_sq(lrd)
+            let d2: f64 = media.majorant_len_sq(lrd)
             if !(d2 > 0.0) {
                 T_fin = T_ray
                 rl_fin0 = rl_t
@@ -385,7 +366,7 @@ fn volpath_sample_ld_ex(sc: usize, si_ptr: usize, uv_diffs: rec.TextureDiffs, p_
                 if !rng_ready {
                     sampling.seed_shadow_rng(rng, lro0, lrd0)
                 }
-                let lrd_unit: rec.Vec3f = majorant_unit(lrd, dlen)
+                let lrd_unit: rec.Vec3f = media.majorant_unit(lrd, dlen)
                 let seg_tmax_n: f64 = seg_tmax_raw * dlen
                 let med_ptr: usize = media_2 + lmed as i64 as usize * layout.PBRT_MEDIUM_SIZE
                 let sh_cached_med: i32 = mem.load_i32(tile_acc_med)
@@ -767,7 +748,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
     var L_after_sss_nee: rec.F64x4 = rec.zero_f64x4()
     var L_cur_surf: rec.F64x4 = rec.zero_f64x4()
     loop {
-        let rd_len_sq: f64 = majorant_len_sq(rd)
+        let rd_len_sq: f64 = media.majorant_len_sq(rd)
         if !(rd_len_sq > 0.0) {
             exit_bounce_loop = 0
             break
@@ -785,7 +766,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
                 exit_bounce_loop = 0
                 break
             }
-            let rd_n: rec.Vec3f = majorant_unit(rd, rd_len)
+            let rd_n: rec.Vec3f = media.majorant_unit(rd, rd_len)
             let tmax_m: f64 = tmax_m0 * rd_len
             let u_h0: f64 = film_camera.sampler_get_1d(samp)
             let u_h1: f64 = film_camera.sampler_get_1d(samp)
@@ -1566,6 +1547,11 @@ pub fn volpath_li(sc: usize, ray0: rec.Ray, swl: rec.SampledWavelengths, samp: u
     let acc_med: usize = mem.stack(4, 4)
     codec.write_sampled_wavelengths(swl_a, swl)
     mem.store_i32(acc_med, -1)
+    if mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 3 {
+        let failed: usize = mem.stack(4, 4)
+        mem.store_i32(failed, 0)
+        return simplevol.li(sc, ray0, swl_a, samp, acc_d, acc_t, acc_med, rec.zero_vec2f(), rec.zero_vec2f(), 0.0 as f64, 0.0 as f64, 0, failed)
+    }
     let hi: i32 = bdpt.scene_has_interface(sc)
     let r: rec.F64x4 = volpath_li_ex(sc, ray0, swl_a, samp, hi, acc_d, acc_t, acc_med, rec.zero_vec2f(), rec.zero_vec2f(), 0.0, 0.0, 0, 0)
     return r
@@ -1581,6 +1567,8 @@ fn volpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize
     let stk_acc_med: usize = mem.stack(4, 4)
     let cam_md: usize = vctx + layout.VOLPATH_RENDER_CTX_CAMERA_DIFFERENTIALS
     let sc: usize = mem.load_usize(vctx + layout.VOLPATH_RENDER_CTX_SCENE)
+    let simple: bool = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 3
+    let failed: usize = vctx + layout.VOLPATH_RENDER_CTX_SCATTER_ERROR
     let has_iface: i32 = mem.load_i32(vctx + layout.VOLPATH_RENDER_CTX_HAS_INTERFACE)
     let diff_scale: f64 = mem.load_f64(vctx + layout.VOLPATH_RENDER_CTX_DIFFERENTIAL_SCALE)
     let wa_base: usize = mem.load_usize(vctx + layout.VOLPATH_RENDER_CTX_WORKER_ACCUMULATORS)
@@ -1668,7 +1656,15 @@ fn volpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize
                 mem.store_i32(vis_storage, 0)
                 var L: rec.F64x4 = rec.zero_f64x4()
                 if w_cam_ok {
-                    let L0: rec.F64x4 = volpath_li_ex(sc, ray, swl_a, samp, has_iface, tile_acc_d, tile_acc_t, tile_acc_med, pfilm, u_lens, u_time, diff_scale, cam_md, visible)
+                    var L0: rec.F64x4 = rec.zero_f64x4()
+                    if simple {
+                        if mem.atomic_load_i32(failed) != 0 {
+                            return
+                        }
+                        L0 = simplevol.li(sc, ray, swl_a, samp, tile_acc_d, tile_acc_t, tile_acc_med, pfilm, u_lens, u_time, diff_scale, cam_md, failed)
+                    } else {
+                        L0 = volpath_li_ex(sc, ray, swl_a, samp, has_iface, tile_acc_d, tile_acc_t, tile_acc_med, pfilm, u_lens, u_time, diff_scale, cam_md, visible)
+                    }
                     let vw_cam: rec.F64x4 = splat4(w_cam)
                     let L_scaled: rec.F64x4 = vec.fmul_f64x4(L0, vw_cam)
                     L = L_scaled
@@ -1702,7 +1698,13 @@ fn volpath_tile_worker(x0: i32, y0: i32, x1: i32, y1: i32, tid: i32, vctx: usize
     }
 }
 
-pub fn render_volpath_film(sc: usize) {
+pub fn render_volpath_film(sc: usize) -> bool {
+    if mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == 3 {
+        if !simplevol.supported_lights(sc) {
+            args_log.err_value(mem.literal("pbrt: SimpleVolPathIntegrator only supports area and infinite light sources\n"))
+            return false
+        }
+    }
     let ctx: usize = mem.stack(layout.VOLPATH_RENDER_CTX_SIZE, 8)
     let worker_accs: usize = mem.stack(24576, 64)
     let film: usize = sc + layout.PBRT_SCENE_FILM
@@ -1737,12 +1739,21 @@ pub fn render_volpath_film(sc: usize) {
     } else {
         mem.store_usize(c4, 0)
     }
+    let failed: usize = ctx + layout.VOLPATH_RENDER_CTX_SCATTER_ERROR
+    mem.store_i32(failed, 0)
     ffi.lml_parallel_for_2d(x0, y0, x1, y1, mem.function(volpath_tile_worker), ctx)
+    if mem.atomic_load_i32(failed) != 0 {
+        args_log.err_value(mem.literal("pbrt: SimpleVolPathIntegrator doesn't support surface scattering.\n"))
+        return false
+    }
+    return true
 }
 
 pub fn render_volpath(sc: usize, out_override: usize) -> i32 {
     let t0: i64 = ffi.lml_time_monotonic_ns()
-    render_volpath_film(sc)
+    if !render_volpath_film(sc) {
+        return -1
+    }
     let t1: i64 = ffi.lml_time_monotonic_ns()
     image.exr_set_default_render_time_sec((t1 - t0) as f64 * 1e-9)
     let wok: i32 = scene.scene_write_film(sc, out_override, 1.0)

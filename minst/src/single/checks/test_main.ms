@@ -1,5 +1,6 @@
 use abi.calls as ffi
 use checks.test_core
+use checks.test_integrators
 use checks.test_io
 use checks.test_io_ext
 use checks.test_math
@@ -20,6 +21,7 @@ pub fn entry() -> i32 {
     test_io_ext.test_io_ext_all()
     test_core.test_core_all()
     test_motion.test_motion_all()
+    test_integrators.test_integrators_all()
     test_phase5.test_phase5_all()
     test_phase6.test_phase6_all()
     test_phase7.test_phase7_all()

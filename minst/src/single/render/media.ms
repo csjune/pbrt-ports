@@ -12,6 +12,27 @@ use render.materials
 use render.ray_interaction
 use std.native as mem
 
+// The majorant event position seeds the shadow RNG. Compute the length
+// once with the CPU reference reduction; do not multiply by its reciprocal.
+pub fn majorant_len_sq(v: rec.Vec3f) -> f32 {
+    let x: f32 = v.x
+    let y: f32 = v.y
+    let z: f32 = v.z
+    let yy: f32 = y * y
+    let xy: f32 = (x * x) + yy
+    return (z * z) + xy
+}
+
+pub fn majorant_unit(v: rec.Vec3f, len_value: f32) -> rec.Vec3f {
+    let nx: f32 = v.x / len_value
+    let ny: f32 = v.y / len_value
+    let nz: f32 = v.z / len_value
+    let a: rec.Vec3f = rec.Vec3f { x: nx, y: 0.0, z: 0.0 }
+    let b: rec.Vec3f = vec.with_vec3f_1(a, ny)
+    let c: rec.Vec3f = vec.with_vec3f_2(b, nz)
+    return c
+}
+
 fn splat4(v: f32) -> rec.F32x4 {
     let a: rec.F32x4 = rec.F32x4 { x: v, y: 0.0, z: 0.0, w: 0.0 }
     let b: rec.F32x4 = vec.swizzle_f32x4_0_0_0_0(a, rec.zero_f32x4())

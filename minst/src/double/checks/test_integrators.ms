@@ -701,7 +701,27 @@ fn layer_roulette() -> bool {
     return true
 }
 
+fn forced_wavefront(default_force: bool, text: usize, expected: bool) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    mem.store_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT, 1)
+    mem.store_i32(sc + layout.PBRT_SCENE_DISABLED_JITTER_MASK, if default_force { 8 } else { 0 })
+    let valid = read_scene(sc, text) && diffuse.conflicts_with_wavefront(sc) == expected
+    mem.store_i32(sc + layout.PBRT_SCENE_USE_WAVEFRONT, 0)
+    let ordinary = !diffuse.conflicts_with_wavefront(sc)
+    scene.scene_free(sc)
+    return valid && ordinary
+}
+
+fn check_forced_wavefront() -> bool {
+    let plain = mem.literal("WorldBegin\n")
+    let enable = mem.literal("Option \"forcediffuse\" true\nWorldBegin\n")
+    let disable = mem.literal("Option \"forcediffuse\" false\nWorldBegin\n")
+    return forced_wavefront(false, plain, false) && forced_wavefront(true, plain, true) && forced_wavefront(false, enable, true) && forced_wavefront(true, disable, false)
+}
+
 pub fn test_integrators_all() {
+    ffi.lml_test_record(mem.literal("integrators/wavefront_force_diffuse_conflict"), check_forced_wavefront() as i32)
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
     ffi.lml_test_record(mem.literal("integrators/displacement_scale"), displacement_scale() as i32)

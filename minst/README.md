@@ -123,6 +123,9 @@ estimate of its reflectance in the incident direction. Each estimate
 uses a one-dimensional sample and a two-dimensional sample at the hit.
 BDPT, MLT and SPPM retain that spectrum for subsequent connections.
 The original scene materials remain available for other rays.
+Wavefront rendering rejects forced diffuse shading with exit status 1.
+The check uses the final option value after parsing all input files, so
+`Option "forcediffuse" false` can clear the command-line default.
 
 ### Camera projection
 

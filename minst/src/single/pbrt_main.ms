@@ -7,6 +7,7 @@ use formats.image
 use formats.image_io
 use integrators.ao_simple
 use integrators.bdpt
+use integrators.diffuse
 use integrators.function_eval
 use integrators.mlt
 use integrators.path
@@ -920,6 +921,12 @@ pub fn entry() -> i32 {
                 ffi.lml_parallel_cleanup()
                 return 1
             }
+            if diffuse.conflicts_with_wavefront(scene_2) {
+                args_log.err_value(mem.literal("pbrt: The wavefront integrator does not support --force-diffuse.\n"))
+                scene.scene_free(scene_2)
+                ffi.lml_parallel_cleanup()
+                return 1
+            }
             let sr64: i64 = mem.load_i64(spp_req)
             scene.apply_sampling_options(scene_2, sr64 as i32, mem.load_i32(do_quick) != 0)
             var visit_do_fin: bool = false
@@ -1012,10 +1019,6 @@ pub fn entry() -> i32 {
                 visit_do_fin = true
             }
             if visit_do_fin {
-                let fd_v: i32 = mem.load_i32(do_fd)
-                if use_wf != 0 && fd_v != 0 {
-                    scene.scene_force_diffuse(scene_2)
-                }
                 let fin_ok: i32 = scene.scene_finalize(scene_2)
                 if fin_ok != 0 {
                     let drop_positions: bool = mem.load_u8(compact) != 0

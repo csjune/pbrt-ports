@@ -451,7 +451,114 @@ define dso_local void @pbrt_mat4_mul(ptr %a, ptr %b, ptr %out) nounwind alwaysin
   ret void
 }
 
-define dso_local i32 @pbrt_mat4_invert(ptr %m, ptr %out) nounwind alwaysinline {
+declare float @llvm.floor.f32(float)
+declare float @lml_log2f(float) nounwind memory(none)
+declare float @lml_ldexpf(float, i32) nounwind memory(none)
+declare float @llvm.maxnum.f32(float, float)
+declare i1 @llvm.vector.reduce.and.v4i1(<4 x i1>)
+
+; A scaled object far from the origin can have a valid inverse even when
+; the absolute residual of the translation row exceeds LML's bound.
+; Equilibrate rows with exact powers of two before the compensated solve.
+; For B = D M, M^-1 = B^-1 D, so scale the result's columns. If a scale
+; would lose bits or exceed the representable range, use the original solve.
+define dso_local i32 @pbrt_mat4_invert(ptr %m, ptr %out) nounwind {
+  ; Render-space affine transforms carry translation in the last column.
+  ; Use the whole translation as the lower bound on each spatial row's
+  ; magnitude. Independent scales here can amplify rounding in a rotated
+  ; basis and switch the solve when only the object position changes.
+  ; A scene transform before transposition has a zero translation column.
+  %txp = getelementptr float, ptr %m, i64 3
+  %typ = getelementptr float, ptr %m, i64 7
+  %tzp = getelementptr float, ptr %m, i64 11
+  %tx = load float, ptr %txp, align 4
+  %ty = load float, ptr %typ, align 4
+  %tz = load float, ptr %tzp, align 4
+  %extent = call float @translation_extent(float %tx, float %ty, float %tz)
+  %r = call i32 @invert_balanced(ptr %m, ptr %out, float %extent)
+  ret i32 %r
+}
+
+define internal float @translation_extent(float %x, float %y, float %z) nounwind memory(none) alwaysinline {
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %xy = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %extent = call float @llvm.maxnum.f32(float %xy, float %az)
+  ret float %extent
+}
+
+define internal i32 @invert_balanced(ptr %m, ptr %out, float %frame_extent) nounwind {
+entry:
+  %balanced = alloca %struct.SquareMatrix4, align 16
+  %inverse = alloca %struct.SquareMatrix4, align 16
+  br label %row
+row:
+  %i = phi i64 [ 0, %entry ], [ %next, %store ]
+  %factors = phi <4 x float> [ poison, %entry ], [ %scales, %store ]
+  %rp = getelementptr <4 x float>, ptr %m, i64 %i
+  %values = load <4 x float>, ptr %rp, align 4
+  %x = extractelement <4 x float> %values, i32 0
+  %y = extractelement <4 x float> %values, i32 1
+  %z = extractelement <4 x float> %values, i32 2
+  %w = extractelement <4 x float> %values, i32 3
+  %ax = call float @llvm.fabs.f32(float %x)
+  %ay = call float @llvm.fabs.f32(float %y)
+  %az = call float @llvm.fabs.f32(float %z)
+  %aw = call float @llvm.fabs.f32(float %w)
+  %xy = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %zw = call float @llvm.maxnum.f32(float %az, float %aw)
+  %row_max = call float @llvm.maxnum.f32(float %xy, float %zw)
+  %axis = icmp ult i64 %i, 3
+  %minimum = select i1 %axis, float %frame_extent, float 0.0
+  %norm = call float @llvm.maxnum.f32(float %row_max, float %minimum)
+  %positive = fcmp ogt float %norm, 0.0
+  %finite = fcmp olt float %norm, f0x7F800000
+  %ok = and i1 %positive, %finite
+  br i1 %ok, label %normalize, label %fallback
+normalize:
+  %log = call float @lml_log2f(float %norm)
+  %floor = call float @llvm.floor.f32(float %log)
+  %exp = fptosi float %floor to i32
+  %neg = sub i32 0, %exp
+  %factor = call float @lml_ldexpf(float 1.0, i32 %neg)
+  %lane = insertelement <4 x float> poison, float %factor, i32 0
+  %splat = shufflevector <4 x float> %lane, <4 x float> poison, <4 x i32> zeroinitializer
+  %scaled = fmul <4 x float> %values, %splat
+  %back = fdiv <4 x float> %scaled, %splat
+  %eq = fcmp oeq <4 x float> %back, %values
+  %exact = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %eq)
+  br i1 %exact, label %store, label %fallback
+store:
+  %scales = insertelement <4 x float> %factors, float %factor, i64 %i
+  %dst = getelementptr <4 x float>, ptr %balanced, i64 %i
+  store <4 x float> %scaled, ptr %dst, align 16
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 4
+  br i1 %more, label %row, label %solve
+solve:
+  %result = call i32 @lml_mat4_invert_compensated(ptr %balanced, ptr %inverse)
+  %success = icmp ne i32 %result, 0
+  br i1 %success, label %unscale, label %fallback
+unscale:
+  %j = phi i64 [ 0, %solve ], [ %j1, %save ]
+  %src = getelementptr <4 x float>, ptr %inverse, i64 %j
+  %inv = load <4 x float>, ptr %src, align 16
+  %unscaled = fmul <4 x float> %inv, %scales
+  %restored = fdiv <4 x float> %unscaled, %scales
+  %same = fcmp oeq <4 x float> %restored, %inv
+  %valid = call i1 @llvm.vector.reduce.and.v4i1(<4 x i1> %same)
+  br i1 %valid, label %save, label %fallback
+save:
+  store <4 x float> %unscaled, ptr %src, align 16
+  %j1 = add i64 %j, 1
+  %again = icmp ult i64 %j1, 4
+  br i1 %again, label %unscale, label %done
+done:
+  %mat = load %struct.SquareMatrix4, ptr %inverse, align 16
+  store %struct.SquareMatrix4 %mat, ptr %out, align 4
+  ret i32 1
+fallback:
   %r = call i32 @lml_mat4_invert_compensated(ptr %m, ptr %out)
   ret i32 %r
 }
@@ -815,7 +922,11 @@ entry:
   store <4 x float> %r23, ptr %row2, align 16
   %row3 = getelementptr float, ptr %world, i64 12
   store <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, ptr %row3, align 16
-  %ok = call i32 @pbrt_mat4_invert(ptr %world, ptr %out)
+  ; A LookAt frame has unit axes. Give all three the same scale so
+  ; moving the origin cannot change the rotation via the residual check.
+  %translation = call float @translation_extent(float %pos0, float %pos1, float %pos2)
+  %extent = call float @llvm.maxnum.f32(float %translation, float 1.0)
+  %ok = call i32 @invert_balanced(ptr %world, ptr %out, float %extent)
   %singular = icmp eq i32 %ok, 0
   br i1 %singular, label %fallback, label %done
 fallback:

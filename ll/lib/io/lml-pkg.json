@@ -18,6 +18,7 @@
     "lml-ext/ply": "github:lml-pkg/lml-ext@main#ply"
   },
   "sources": [
-    "image.ll"
+    "image.ll",
+    "ewa.ll"
   ]
 }

@@ -1830,7 +1830,18 @@ entry:
   %p3 = fcmp oeq float %d3, f0x3F8C0431
   %a = and i1 %p0, %p1
   %b = and i1 %p2, %p3
-  %all = and i1 %a, %b
+  ; 0.1 and 1-(1-0.1) share the same rounded survival probability.
+  %u = fdiv float 1.0, 10.0
+  %survival = fsub float 1.0, %u
+  %rounded = fsub float 1.0, %survival
+  %direct = call float @pbrt_sample_exponential(float %u, float 2.0)
+  %inverse = call float @pbrt_sample_exponential_with_inv_rate(float %u, float 0.5)
+  %ref = call float @pbrt_sample_exponential(float %rounded, float 2.0)
+  %rate_ok = fcmp oeq float %direct, %ref
+  %inv_ok = fcmp oeq float %inverse, %ref
+  %both = and i1 %rate_ok, %inv_ok
+  %exact = and i1 %a, %b
+  %all = and i1 %exact, %both
   %pass = zext i1 %all to i32
   call void @lml_test_record(ptr @exp_round, i32 %pass)
   ret void

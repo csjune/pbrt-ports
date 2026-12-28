@@ -9,27 +9,27 @@
     },
     "lml/core": {
       "spec": "github:lml-pkg/lml-std@main#core",
-      "commit": "d332fe7543e1f7317b435c083aeb7d779eeebd8f"
+      "commit": "b64e3d872dcf2284515f27d86659c825838a0eed"
     },
     "lml/fs": {
       "spec": "github:lml-pkg/lml-std@main#fs",
-      "commit": "d332fe7543e1f7317b435c083aeb7d779eeebd8f"
+      "commit": "b64e3d872dcf2284515f27d86659c825838a0eed"
     },
     "lml/math": {
       "spec": "github:lml-pkg/lml-std@main#math",
-      "commit": "d332fe7543e1f7317b435c083aeb7d779eeebd8f"
+      "commit": "b64e3d872dcf2284515f27d86659c825838a0eed"
     },
     "lml/thread": {
       "spec": "github:lml-pkg/lml-std@main#thread",
-      "commit": "d332fe7543e1f7317b435c083aeb7d779eeebd8f"
+      "commit": "b64e3d872dcf2284515f27d86659c825838a0eed"
     },
     "lml/compress": {
       "spec": "github:lml-pkg/lml-std@main#compress",
-      "commit": "d332fe7543e1f7317b435c083aeb7d779eeebd8f"
+      "commit": "b64e3d872dcf2284515f27d86659c825838a0eed"
     },
     "lml/cli": {
       "spec": "github:lml-pkg/lml-std@main#cli",
-      "commit": "d332fe7543e1f7317b435c083aeb7d779eeebd8f"
+      "commit": "b64e3d872dcf2284515f27d86659c825838a0eed"
     }
   }
 }

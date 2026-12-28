@@ -693,10 +693,33 @@ check:
   %base_abs = call float @llvm.fabs.f32(float %base_err)
   %base_ok = fcmp olt float %base_abs, f0x38D1B717
   call void @io_check(i1 %base_ok)
+  ; The shorter axis must also select the same upper pair. 3/8
+  ; gives LOD 1 + log2(1.5), blending 0.5 and 0.25.
+  %upper = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.0, float -0.375, float 0.0)
+  %tall = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.375, float 0.0, float 0.0)
+  %long = extractvalue %struct.Vec3f %tall, 0
+  %upper_eq = fcmp oeq float %upper, %long
+  call void @io_check(i1 %upper_eq)
+  %upper_err = fsub float %upper, f0x3EB51FF3
+  %upper_abs = call float @llvm.fabs.f32(float %upper_err)
+  %upper_ok = fcmp olt float %upper_abs, f0x38D1B717
+  call void @io_check(i1 %upper_ok)
   ; dst = 0.125 -> width = 0.25 -> lod = 0 -> level 0 (1.0).
   %at0 = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.125, float 0.0, float 0.125, float 0.0, float 0.0)
   %at0_ok = fcmp oeq float %at0, 1.0
   call void @io_check(i1 %at0_ok)
+  ; Rectangular EWA uses normalized axes to choose LOD, then scales
+  ; the ellipse by the dimensions of each selected level. v4 at 3/8.
+  store i32 3, ptr %mode, align 4
+  %ewa_value = call float @pbrt_mipmap_lookup_scalar(ptr %mm, float 0.5, float 0.125, float 0.375, float 0.0, float 0.0, float 0.375)
+  %ewa_rgb = call %struct.Vec3f @pbrt_mipmap_lookup_rgb(ptr %mm, float 0.5, float 0.125, float 0.0, float -0.375, float 0.375, float 0.0)
+  %ewa_r = extractvalue %struct.Vec3f %ewa_rgb, 0
+  %ewa_same = fcmp oeq float %ewa_value, %ewa_r
+  call void @io_check(i1 %ewa_same)
+  %ewa_delta = fsub float %ewa_value, f0x3F1C5C28
+  %ewa_abs = call float @llvm.fabs.f32(float %ewa_delta)
+  %ewa_ok = fcmp olt float %ewa_abs, f0x358637BD
+  call void @io_check(i1 %ewa_ok)
   call void @pbrt_mipmap_free(ptr %mm)
   br label %done
 done:

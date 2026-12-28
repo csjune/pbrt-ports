@@ -14,7 +14,7 @@ required. A call chain in a synthetic scene does not establish a bottleneck.
 
 Use the usual [prerequisites](../README.md#quick-build--test), Python 3.11+,
 LLVM 23, Zig 0.17.1 and a bootstrapped checkout of
-[LML b03bf74](https://github.com/lml-pkg/lml/tree/b03bf7430b67d57e29c82222604d1b9287dfa5de).
+[LML 2d50a78](https://github.com/lml-pkg/lml/tree/2d50a78dab4e76be841116451a52ef9b6196491c).
 Put the matching tools on PATH. For LL, install the full LLVM development
 package including `llvm-config` and the static libraries' dependencies. The
 CI slim bundle is not sufficient for this optional tool. Set `LML_UNWIND`

@@ -53,6 +53,7 @@ declare void @lml_imgproc_set_global_parallel_hooks(ptr, ptr)
 declare float @lml_aces_filmic_fit(float)
 declare float @lml_img_bilerp_channel_f32(ptr captures(address_is_null), float, float, i32, i32) nounwind memory(read)
 declare { float, float, float } @lml_img_bilerp_rgb_f32(ptr captures(address_is_null), float, float, i32) nounwind memory(read)
+declare <4 x float> @pbrt_rect_ewa(ptr captures(none), float, float, float, float, float, float, i1) nounwind memory(read)
 declare void @lml_mipmap_free(ptr)
 declare { float, float, float } @lml_mipmap_lookup_rgb_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
 declare { float, float, float } @lml_mipmap_lookup_ewa_f32(ptr captures(address_is_null), float, float, float, float, float, float) nounwind memory(read)
@@ -1159,6 +1160,66 @@ define dso_local void @pbrt_mipmap_free(ptr %mm) nounwind alwaysinline {
   ret void
 }
 
+; PBRT selects isotropic levels from the maximum normalized derivative.
+; LML weights the shorter axis by its relative resolution. Supplying the
+; span to both axes leaves it unchanged on the longer one. Keep the real
+; derivative vectors for EWA, which also uses their orientation.
+define internal %struct.Vec3f @mipmap_filter(ptr captures(address_is_null) %mm, float %s, float %t, float %sx, float %tx, float %sy, float %ty, i1 %scalar, i1 %force_ewa) nounwind memory(read) {
+entry:
+  %null = icmp eq ptr %mm, null
+  br i1 %null, label %zero, label %check
+zero:
+  ret %struct.Vec3f zeroinitializer
+check:
+  %mp = getelementptr %struct.LmlMIPMap, ptr %mm, i64 0, i32 2
+  %mode = load i32, ptr %mp, align 4
+  %ewa = icmp eq i32 %mode, 3
+  %ellipse = or i1 %ewa, %force_ewa
+  br i1 %ellipse, label %anisotropic, label %isotropic
+anisotropic:
+  %sample = call <4 x float> @pbrt_rect_ewa(ptr %mm, float %s, float %t, float %sx, float %tx, float %sy, float %ty, i1 %scalar)
+  %weight = extractelement <4 x float> %sample, i32 3
+  %valid = fcmp ogt float %weight, 0.0
+  br i1 %valid, label %rect, label %standard
+rect:
+  %r = extractelement <4 x float> %sample, i32 0
+  %g = extractelement <4 x float> %sample, i32 1
+  %b = extractelement <4 x float> %sample, i32 2
+  %a0 = insertvalue %struct.Vec3f poison, float %r, 0
+  %a1 = insertvalue %struct.Vec3f %a0, float %g, 1
+  %out = insertvalue %struct.Vec3f %a1, float %b, 2
+  ret %struct.Vec3f %out
+standard:
+  br i1 %force_ewa, label %explicit, label %generic
+explicit:
+  %f = call { float, float, float } @lml_mipmap_lookup_ewa_f32(ptr %mm, float %s, float %t, float %sx, float %tx, float %sy, float %ty)
+  %forced = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %f)
+  ret %struct.Vec3f %forced
+isotropic:
+  %ax = call float @llvm.fabs.f32(float %sx)
+  %ay = call float @llvm.fabs.f32(float %tx)
+  %bx = call float @llvm.fabs.f32(float %sy)
+  %by = call float @llvm.fabs.f32(float %ty)
+  %x = call float @llvm.maxnum.f32(float %ax, float %ay)
+  %y = call float @llvm.maxnum.f32(float %bx, float %by)
+  %span = call float @llvm.maxnum.f32(float %x, float %y)
+  br label %generic
+generic:
+  %u0 = phi float [ %sx, %standard ], [ %span, %isotropic ]
+  %v0 = phi float [ %tx, %standard ], [ %span, %isotropic ]
+  %u1 = phi float [ %sy, %standard ], [ 0.0, %isotropic ]
+  %v1 = phi float [ %ty, %standard ], [ 0.0, %isotropic ]
+  br i1 %scalar, label %mono, label %rgb
+mono:
+  %value = call float @lml_mipmap_lookup_scalar_f32(ptr %mm, float %s, float %t, float %u0, float %v0, float %u1, float %v1)
+  %red = insertvalue %struct.Vec3f zeroinitializer, float %value, 0
+  ret %struct.Vec3f %red
+rgb:
+  %c = call { float, float, float } @lml_mipmap_lookup_rgb_f32(ptr %mm, float %s, float %t, float %u0, float %v0, float %u1, float %v1)
+  %result = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
+  ret %struct.Vec3f %result
+}
+
 ; Compute isotropic trilinear LOD when 0 < lod < 1 so base-level transitions
 ; blend levels 0 and 1 instead of snapping to level 0 (matches pbrt-v4/ISS-49).
 define internal float @mipmap_trilin_base_lod(ptr captures(address_is_null) %mm, float %s, float %t, float %sx, float %tx, float %sy, float %ty) nounwind memory(read) {
@@ -1272,14 +1333,12 @@ blend:
   %v2 = insertvalue %struct.Vec3f %v1, float %o2, 2
   ret %struct.Vec3f %v2
 fallback:
-  %c = call { float, float, float } @lml_mipmap_lookup_rgb_f32(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
-  %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
+  %r = call %struct.Vec3f @mipmap_filter(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy, i1 false, i1 false)
   ret %struct.Vec3f %r
 }
 
 define dso_local %struct.Vec3f @pbrt_mipmap_lookup_ewa(ptr noalias captures(none) %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy) nounwind memory(read) alwaysinline {
-  %c = call { float, float, float } @lml_mipmap_lookup_ewa_f32(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy)
-  %r = call %struct.Vec3f @rgb_to_vec3({ float, float, float } %c)
+  %r = call %struct.Vec3f @mipmap_filter(ptr %mm, float %s, float %t, float %dsdx, float %dtdx, float %dsdy, float %dtdy, i1 false, i1 true)
   ret %struct.Vec3f %r
 }
 
@@ -1302,7 +1361,8 @@ blend:
   %out = fadd float %m, %out.mul
   ret float %out
 fallback:
-  %r = call float @lml_mipmap_lookup_scalar_f32(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1)
+  %filtered = call %struct.Vec3f @mipmap_filter(ptr %mm, float %u, float %v, float %du0, float %dv0, float %du1, float %dv1, i1 true, i1 false)
+  %r = extractvalue %struct.Vec3f %filtered, 0
   ret float %r
 }
 

@@ -4168,6 +4168,17 @@ def patch_film_exr_ll(text: str) -> str:
     return s
 
 
+def patch_ewa_ll(text: str) -> str:
+    # The external LmlMIPMap stores its anisotropy limit as binary32.
+    return must_replace(
+        generic_transform(text),
+        "  %aniso = load double, ptr %ap, align 8",
+        "  %aniso32 = load float, ptr %ap, align 4\n"
+        "  %aniso = fpext float %aniso32 to double",
+        "ewa.ll LmlMIPMap max anisotropy",
+    )
+
+
 def patch_image_ll(text: str) -> str:
     s = generic_transform(text)
     s = bridge_lml_img_get_channel(s)
@@ -5780,6 +5791,7 @@ def main() -> None:
         "lib/os/os_macos.ll": lambda t: t,
         "lib/io/film_exr.ll": patch_film_exr_ll,
         "lib/io/image.ll": patch_image_ll,
+        "lib/io/ewa.ll": patch_ewa_ll,
         "lib/io/ptex.ll": patch_ptex_ll,
         "lib/io/nanovdb.ll": patch_nanovdb_ll,
         "lib/scene/parser.ll": patch_parser_ll,

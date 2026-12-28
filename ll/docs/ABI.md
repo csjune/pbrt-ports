@@ -4,7 +4,7 @@ This document is the single source of truth for cross-module `%struct.*` layouts
 
 ## 1. OS & Standard Library Layer (`lml-std` + `lib/os/`)
 
-The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/d332fe7543e1f7317b435c083aeb7d779eeebd8f/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/bf948203263ee73513e0c41ac331310f83994dee/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
+The renderer and each tool pin their own packages. For the current calling conventions see the [standard API](https://github.com/lml-pkg/lml-std/blob/b64e3d872dcf2284515f27d86659c825838a0eed/docs/api/README.md) and [extension API](https://github.com/lml-pkg/lml-ext/blob/22b618b13ff835072c8a624a183069d47f377f81/docs/api/README.md). Rebuild all callers together; prior link names are not aliases.
 
 `@pbrt_sobol_sample_block8` handles lazy setup. Call `@pbrt_sobol_sample_prepared_block8` only after the renderer's table is prepared. Both sample eight consecutive dimensions, not eight paths.
 
@@ -99,6 +99,14 @@ Call `@pbrt_sampler_init` then `@pbrt_sampler_set_resolution` with **full** film
 - `@pbrt_swl_sample_visible` stratifies four FP32 wavelengths at `u + i/4`, subtracting one only for values **greater than** one. The PDF is evaluated on the rounded wavelength. A lane outside [360, 830] nm has zero density (including a possible round-off at the upper endpoint); use safe division in sensor conversion.
 - The first 104 bytes of `RGBColorSpace` match `lml-ext/color`'s `LmlColorSpace`. The renderer integrates the spectral white, passes it to `@lml_color_matrices`, and retains the two spectrum pointers. The generic space has **no** trailing pointers.
 - `PiecewiseConstant1D` matches `lml-ext/sampling`'s `LmlPiecewiseConstant1D`. The renderer and `pspec` supply their own direction, point and noise tables. The renderer also owns the 32-byte-aligned SIMD Sobol cache and chooses the dimension mapping.
+- The exponential sampling wrappers round the survival probability
+  `1 - u` at renderer precision before passing the corresponding
+  variate to LML. This matches the medium and coating samplers in v4.
+- `@pbrt_mat4_invert` equilibrates rows with reversible powers of two
+  before the compensated solve. For a render-space transform, the
+  largest translation component sets a common lower bound on the
+  scale of the three spatial rows. The inverse restores the original
+  units by scaling its columns. The destination may alias the input.
 
 ### Package hierarchy (`linux-x86_64`)
 
@@ -156,7 +164,15 @@ Call `@pbrt_sampler_init` then `@pbrt_sampler_set_resolution` with **full** film
 }
 ```
 
-`PbrtMIPMap` matches `LmlMIPMap`. `@pbrt_mipmap_init` calls `@lml_mipmap_init_f32` (Lanczos enlargement, sequential FP32 reductions). Pass normalized UV derivatives directly to the `@lml_mipmap_lookup_*_f32` functions. They apply the level policy and accumulate EWA in FP32, not the wider HDR mode of the original entry points. The pyramid owns its levels independently of the source. Release with `@pbrt_mipmap_free`.
+`PbrtMIPMap` matches `LmlMIPMap`. In FP32, `@pbrt_mipmap_init` calls
+`@lml_mipmap_init_f32` for Lanczos enlargement and sequential reductions.
+Call the renderer lookup functions with normalized UV derivatives. They
+supply the largest absolute derivative along both axes for isotropic
+level selection. For rectangular EWA, `@pbrt_rect_ewa` selects the axes
+and level in normalized space and converts the ellipse to texels at
+each selected level. Square chains use the LML EWA implementation.
+The pyramid owns its levels independently of the source. Release it
+with `@pbrt_mipmap_free`.
 
 `@pbrt_pc1d_init` calls `@lml_pc1d_init_f32_sequential`. Each bin contributes `(abs(value) * span) / count` in FP32. Sampling and release still use the standard `LmlPiecewiseConstant1D` layout.
 

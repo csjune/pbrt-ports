@@ -179,11 +179,23 @@ entry:
   ret %struct.Vec3f %b
 }
 
+; v4 SampleExponential rounds 1-u before taking the logarithm. LML can
+; recover the lost bits with log1p(-u). Pass the variate corresponding to
+; the rounded survival probability so it evaluates the same log as v4.
+; For u >= 1/2 both subtractions are exact, preserving the entire tail.
+define internal float @exponential_variate(float %u) nounwind memory(none) alwaysinline {
+entry:
+  %survival = fsub float 1.0, %u
+  %rounded = fsub float 1.0, %survival
+  ret float %rounded
+}
+
 declare float @lml_sample_exponential_with_inv_rate(float, float) nounwind
 
 define dso_local float @pbrt_sample_exponential_with_inv_rate(float %u_in, float %inv_sigma) nounwind memory(none) alwaysinline {
 entry:
-  %result = call float @lml_sample_exponential_with_inv_rate(float %u_in, float %inv_sigma)
+  %rounded = call float @exponential_variate(float %u_in)
+  %result = call float @lml_sample_exponential_with_inv_rate(float %rounded, float %inv_sigma)
   ret float %result
 }
 
@@ -191,7 +203,8 @@ declare float @lml_sample_exponential(float, float) nounwind
 
 define dso_local float @pbrt_sample_exponential(float %u, float %a) nounwind memory(none) alwaysinline {
 entry:
-  %result = call float @lml_sample_exponential(float %u, float %a)
+  %rounded = call float @exponential_variate(float %u)
+  %result = call float @lml_sample_exponential(float %rounded, float %a)
   ret float %result
 }
 

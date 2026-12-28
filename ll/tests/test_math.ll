@@ -101,6 +101,7 @@ declare void @pbrt_xform_translate(%struct.Vec3f, ptr)
 declare void @pbrt_xform_rotate_deg(float, %struct.Vec3f, ptr)
 declare void @pbrt_xform_mul(ptr, ptr, ptr)
 declare %struct.Vec3f @pbrt_mat4_apply_point(ptr, %struct.Vec3f)
+declare void @pbrt_xform_look_at(%struct.Vec3f, %struct.Vec3f, %struct.Vec3f, ptr)
 declare %struct.Vec3f @pbrt_xform_apply_normal(ptr, %struct.Vec3f)
 
 declare float @pbrt_balance_heuristic(i32, float, i32, float)
@@ -494,6 +495,15 @@ entry:
   call void @lml_test_assert_true(i32 %okiy, ptr @m_ok)
   call void @lml_test_assert_true(i32 %okiz, ptr @m_ok)
 
+  ; Moving a LookAt frame without changing either axis must not
+  ; change the orientation used to intersect curves.
+  call void @pbrt_xform_look_at(%struct.Vec3f { float 0.0, float 16.0, float -25.0 }, %struct.Vec3f { float 1.0, float 17.0, float -24.0 }, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %xf_r)
+  call void @pbrt_xform_look_at(%struct.Vec3f { float 0.0, float 1.0, float -1.5625 }, %struct.Vec3f { float 1.0, float 2.0, float -0.5625 }, %struct.Vec3f { float 0.0, float 1.0, float 0.0 }, ptr %xf_c)
+  %far_x = load float, ptr %xf_r, align 4
+  %near_x = load float, ptr %xf_c, align 4
+  %orientation = fcmp oeq float %far_x, %near_x
+  %orientation_ok = zext i1 %orientation to i32
+  call void @lml_test_assert_true(i32 %orientation_ok, ptr @m_ok)
   call void @lml_test_end()
   ret void
 }
@@ -1260,6 +1270,42 @@ entry:
   store <4 x float> <float 0.0, float 0.0, float 1.0, float 0.0>, ptr %m4_r2, align 16
   store <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, ptr %m4_r3, align 16
   %m4n = call i32 @pbrt_mat4_invert(ptr %m4, ptr %m4i)
+
+  ; A small but well-conditioned object far from the origin. The input
+  ; is column-major PBRT scene data, inverted before transposition.
+  store <4 x float> <float f0x3CF5C28F, float 0.0, float 0.0, float 0.0>, ptr %m4_r0, align 16
+  store <4 x float> <float 0.0, float f0x3CF5C28F, float 0.0, float 0.0>, ptr %m4_r1, align 16
+  store <4 x float> <float 0.0, float 0.0, float f0x3CF5C28F, float 0.0>, ptr %m4_r2, align 16
+  store <4 x float> <float 1234.0, float -123.0, float 81.0, float 1.0>, ptr %m4_r3, align 16
+  store %struct.SquareMatrix4 zeroinitializer, ptr %m4i, align 16
+  %affine_ok = call i32 @pbrt_mat4_invert(ptr %m4, ptr %m4i)
+  call void @lml_test_assert_true(i32 %affine_ok, ptr @m_ok)
+  %translation = getelementptr float, ptr %m4i, i64 12
+  %tx = load float, ptr %translation, align 4
+  %back = fmul float %tx, f0x3CF5C28F
+  %dx = fadd float %back, 1234.0
+  %error_x = call float @llvm.fabs.f32(float %dx)
+  %small_x = fcmp olt float %error_x, 0.000244140625
+  %roundtrip_ok = zext i1 %small_x to i32
+  call void @lml_test_assert_true(i32 %roundtrip_ok, ptr @m_ok)
+
+  ; Translating the object must not change its inverse-transpose basis.
+  store <4 x float> <float 0.75, float 0.0, float 0.5, float 0.0>, ptr %m4_r0, align 16
+  store <4 x float> <float 0.0, float 1.0, float 0.0, float 0.0>, ptr %m4_r1, align 16
+  store <4 x float> <float -0.5, float 0.0, float 0.75, float 0.0>, ptr %m4_r2, align 16
+  store <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, ptr %m4_r3, align 16
+  %near_valid = call i32 @pbrt_mat4_invert(ptr %m4, ptr %m4i)
+  call void @lml_test_assert_true(i32 %near_valid, ptr @m_ok)
+  %near_basis = load float, ptr %m4i, align 4
+  store <4 x float> <float 0.0, float 1.0, float 0.0, float 1.0>, ptr %m4_r1, align 16
+  store <4 x float> <float -0.5, float 0.0, float 0.75, float 128.0>, ptr %m4_r2, align 16
+  %far_valid = call i32 @pbrt_mat4_invert(ptr %m4, ptr %m4i)
+  call void @lml_test_assert_true(i32 %far_valid, ptr @m_ok)
+  %far_basis = load float, ptr %m4i, align 4
+  %same_basis = fcmp oeq float %near_basis, %far_basis
+  %basis_ok = zext i1 %same_basis to i32
+  call void @lml_test_assert_true(i32 %basis_ok, ptr @m_ok)
+
 
   %mo0 = icmp eq i32 %m3s, 0
   %mo1 = icmp eq i32 %m3n, 0

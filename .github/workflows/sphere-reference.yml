@@ -8,6 +8,8 @@ on:
       - tools/run_sphere_reference.sh
       - tools/sphere_reference.cpp
       - v4
+      - cs/tests/Pbrt.Tests/ShapesTests.cs
+      - v4o/src/pbrt/shapes_test.cpp
 
 permissions:
   contents: read
@@ -19,7 +21,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,3 +35,26 @@ jobs:
         run: |
           uname -sm
           bash tools/run_sphere_reference.sh
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'macOS'
+        with:
+          dotnet-version: 11.0.x
+      - name: Check both C# test suites against the native reference
+        if: runner.os == 'macOS'
+        run: |
+          dotnet test cs/Pbrt.sln -c Release
+          dotnet test cs/Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
+      - name: Install v4o dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja openexr
+      - name: Check both v4o test suites with Apple Clang
+        if: runner.os == 'macOS'
+        run: |
+          for precision in OFF ON; do
+            build="v4o/build-$precision"
+            cmake -S v4o -B "$build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DPBRT_FLOAT_AS_DOUBLE="$precision" \
+              -DPBRT_PGO_MODE=OFF -DPBRT_BUILD_NATIVE_EXECUTABLE=OFF
+            ninja -C "$build" pbrt_test
+            ctest --test-dir "$build" -R '^pbrt_unit_test$' --output-on-failure
+          done

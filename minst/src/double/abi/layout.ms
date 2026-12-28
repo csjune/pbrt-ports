@@ -1802,7 +1802,6 @@ pub const WF_SHADOW_ITEM_ORIGIN: usize = 8
 pub const WF_SHADOW_ITEM_DIRECTION: usize = 32
 pub const WF_SHADOW_ITEM_TIME: usize = 56
 pub const WF_SHADOW_ITEM_MEDIUM: usize = 64
-pub const WF_SHADOW_ITEM_SAMPLED_LIGHT_PDF: usize = 72
 pub const WF_SHADOW_ITEM_NUMERATOR: usize = 96
 pub const WF_SHADOW_ITEM_RU: usize = 128
 pub const WF_SHADOW_ITEM_TOTAL_LIGHT_PDF: usize = 160

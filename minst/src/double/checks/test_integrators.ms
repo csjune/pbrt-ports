@@ -705,6 +705,21 @@ fn check_bdpt_coateddiffuse() -> bool {
 
 // The layered PDF must use the reconstructed connection direction.
 // Wavefront keeps the direct dimensions reserved even for a mirror.
+fn check_wavefront_medium_area() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.15 .05 .10] \"rgb sigma_s\" [.10 .25 .2]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nAttributeBegin\nAreaLightSource \"diffuse\" \"rgb L\" [12 10 8] \"bool twosided\" true\nShape \"trianglemesh\" \"point3 P\" [-2 4 -1 1 4 -1 1 4 1] \"integer indices\" [0 1 2]\nAttributeEnd\nMaterial \"diffuse\" \"rgb reflectance\" [0.6 0.3 0.8]\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.02972494335153897, false, true)
+}
+
+fn check_wavefront_medium_interface() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"zsobol\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.15 .05 .10] \"rgb sigma_s\" [.10 .25 .2]\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\nMaterial \"interface\"\nMediumInterface \"fog\" \"\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.00271958715974405, false, true)
+}
+
+fn check_wavefront_medium_override() -> bool {
+    let text = mem.literal("Option \"seed\" 12\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"halton\" \"integer pixelsamples\" 8\n \"integer seed\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nMakeNamedMedium \"fog\" \"string type\" \"homogeneous\" \"rgb sigma_a\" [.15 .05 .10] \"rgb sigma_s\" [.10 .25 .2]\nMediumInterface \"fog\" \"fog\"\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"point\" \"point3 from\" [-0.5 4 0] \"rgb I\" [22 21 20]\n")
+    return check_reference(text, 0.03737428608373092, false, true)
+}
+
 fn check_wavefront_mirror() -> bool {
     let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
     return check_reference(text, 0.6878041680902243, false, true)
@@ -803,6 +818,9 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/volpath_coatedconductor"), check_volpath_coatedconductor() as i32)
     ffi.lml_test_record(mem.literal("integrators/lightpath_coateddiffuse"), check_lightpath_coateddiffuse() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_coateddiffuse"), check_bdpt_coateddiffuse() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_medium_area"), check_wavefront_medium_area() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_medium_interface"), check_wavefront_medium_interface() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_medium_override"), check_wavefront_medium_override() as i32)
     ffi.lml_test_record(mem.literal("integrators/wavefront_mirror"), check_wavefront_mirror() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_layer"), check_bdpt_rough_layer() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_rough_conductor"), check_bdpt_rough_conductor() as i32)

@@ -2717,7 +2717,7 @@ pub fn medium_nvdb_ratio_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Ve
 // algebraically simplified null-first event selection (eliminates albedo & inv_maj_d from inner loop.).
 // Returns: -1 = not eligible (fallback), 0 = unscattered (*out_rl_scale),
 // 1 = scattered (*out_t, *out_rl_scale, *out_g), 2 = absorbed/terminated.
-fn medium_nvdb_delta_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, u_init: f32, acc_d: usize, rng: usize, out_t: usize, out_rl_scale: usize, out_g: usize) -> i32 {
+fn medium_nvdb_delta_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, u_init: f32, first_mode: f32, acc_d: usize, rng: usize, out_t: usize, out_rl_scale: usize, out_g: usize) -> i32 {
     let t0_a: usize = mem.stack(4, 4)
     let t1_a: usize = mem.stack(4, 4)
     let kind: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_KIND)
@@ -2880,6 +2880,9 @@ fn medium_nvdb_delta_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f,
     var t_next: f32 = 0.0
     var rng_in_1: i64 = 0
     var d: f32 = 0.0
+    // Wavefront chooses the event before entering the first segment.
+    // VolPath uses a negative sentinel and draws it at each collision.
+    var mode = first_mode
     var rng_in_2: i64 = 0
     var u_sc_d: f32 = 0.0
     loop {
@@ -2961,7 +2964,8 @@ fn medium_nvdb_delta_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f,
             let vt: rec.F32x4 = splat4(t_next)
             d = nanovdb.nanovdb_sample_trilinear_prevalidated_f32x4(acc_d, dgrid, data_value, dsz, vec.fadd_f32x4(v_iro, vec.fmul_f32x4(vt, v_ird)))
             let rng2_p: rec.F32I64Result = pcg32_step_f32(rng_in_1, rng_inc)
-            let u_ev: f32 = rng2_p.a
+            let u_ev = if first_mode >= 0.0 { mode } else { rng2_p.a }
+            mode = rng2_p.a
             rng_in_2 = rng2_p.b
             var rl_next: f32 = 0.0
             if d > 0.0 as f32 {
@@ -3047,7 +3051,7 @@ fn medium_nvdb_delta_track_achrom(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f,
 // emissive blackbody temperature volumes (dispatches non-emissive to the zero-overhead
 // with 4-wide blackbody_spec4).
 // Returns: -1 = not eligible (fallback), 0 = unscattered, 1 = scattered, 2 = absorbed/terminated.
-pub fn medium_nvdb_delta_track_achrom_emit(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, u_init: f32, acc_d: usize, acc_t: usize, rng: usize, lams: rec.F32x4, allow_emit: i32, beta: rec.F32x4, inv_ru_avg: f32, io_L: usize, out_t: usize, out_rl_scale: usize, out_g: usize) -> i32 {
+pub fn medium_nvdb_delta_track_achrom_emit(med: usize, ro: rec.Vec3f, rd_unit: rec.Vec3f, tmax: f32, u_init: f32, first_mode: f32, acc_d: usize, acc_t: usize, rng: usize, lams: rec.F32x4, allow_emit: i32, beta: rec.F32x4, inv_ru_avg: f32, io_L: usize, out_t: usize, out_rl_scale: usize, out_g: usize) -> i32 {
     let t0_a: usize = mem.stack(4, 4)
     let t1_a: usize = mem.stack(4, 4)
     let kind: i32 = mem.load_i32(med + layout.PBRT_MEDIUM_KIND)
@@ -3072,7 +3076,7 @@ pub fn medium_nvdb_delta_track_achrom_emit(med: usize, ro: rec.Vec3f, rd_unit: r
         return -1
     }
     if (fl & 2) != 0 {
-        let rc_ne: i32 = medium_nvdb_delta_track_achrom(med, ro, rd_unit, tmax, u_init, acc_d, rng, out_t, out_rl_scale, out_g)
+        let rc_ne: i32 = medium_nvdb_delta_track_achrom(med, ro, rd_unit, tmax, u_init, first_mode, acc_d, rng, out_t, out_rl_scale, out_g)
         return rc_ne
     }
     let tgrid: usize = mem.load_usize(med + layout.PBRT_MEDIUM_TEMPERATURE)
@@ -3237,6 +3241,9 @@ pub fn medium_nvdb_delta_track_achrom_emit(med: usize, ro: rec.Vec3f, rd_unit: r
     var t_next: f32 = 0.0
     var rng_in_1: i64 = 0
     var d: f32 = 0.0
+    // Wavefront chooses the event before entering the first segment.
+    // VolPath uses a negative sentinel and draws it at each collision.
+    var mode = first_mode
     var rng_in_2: i64 = 0
     var L_ev: rec.F32x4 = rec.zero_f32x4()
     var u_sc_d: f32 = 0.0
@@ -3321,7 +3328,8 @@ pub fn medium_nvdb_delta_track_achrom_emit(med: usize, ro: rec.Vec3f, rd_unit: r
             let vt: rec.F32x4 = splat4(t_next)
             d = nanovdb.nanovdb_sample_trilinear_prevalidated_f32x4(acc_d, dgrid, data_value, dsz, vec.fadd_f32x4(v_iro, vec.fmul_f32x4(vt, v_ird)))
             let rng2_p: rec.F32I64Result = pcg32_step_f32(rng_in_1, rng_inc)
-            let u_ev: f32 = rng2_p.a
+            let u_ev = if first_mode >= 0.0 { mode } else { rng2_p.a }
+            mode = rng2_p.a
             rng_in_2 = rng2_p.b
             var rl_next: f32 = 0.0
             var L_next: rec.F32x4 = rec.zero_f32x4()

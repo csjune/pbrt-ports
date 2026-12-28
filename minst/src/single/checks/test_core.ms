@@ -2233,6 +2233,12 @@ fn test_volpath_rng() {
         }
         i = next
     }
+    sampling.seed_wavefront_medium_rng(sh, origin, direction, 4.0, 10, 31, 19, 2, -7)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1062331104)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1026828124)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1060687156)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1043908202)
+    c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1064977629)
     // Exercise each key independently without changing the ray.
     sampling.seed_shadow_rng(sh, origin, direction, 11, 31, 19, 2, -7)
     c_check(mem.f32_bits(film_camera.rng_uniform_f32(sh)) == 1064593698)

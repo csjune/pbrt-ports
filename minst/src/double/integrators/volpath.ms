@@ -788,7 +788,7 @@ fn volpath_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, has_iface:
             let dt_ru_avg: f64 = spectrum.spec_avg(r_u)
             let dt_ru_pos: bool = dt_ru_avg > 0.0
             let dt_iru: f64 = if dt_ru_pos { 1.0 / (if dt_ru_pos { dt_ru_avg } else { 1.0 }) } else { 0.0 }
-            let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_p, ro, rd_n, tmax_m, u_maj0, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, beta, dt_iru, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
+            let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_p, ro, rd_n, tmax_m, u_maj0, -1.0, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, beta, dt_iru, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
             var mt_sca: f64 = 0.0
             var g_sca: f64 = 0.0
             var L_sca_in: rec.F64x4 = rec.zero_f64x4()

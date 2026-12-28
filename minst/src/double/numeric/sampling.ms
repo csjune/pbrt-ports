@@ -14,23 +14,38 @@ pub fn seed_medium_rng(rng: usize, u0: f64, u1: f64) {
     ffi.lml_rng_set_sequence(rng, seq, offset)
 }
 
-// Wavefront cannot advance a sampler from a deferred shadow queue.
-// Hash three unpadded coordinates (including signed zero) and the same
-// five consecutive signed 32-bit values as v4, independent of tile order.
-pub fn seed_shadow_rng(rng: usize, o: rec.Vec3f, d: rec.Vec3f, x: i32, y: i32, sample_index: i32, depth: i32, seed: i32) {
+// The wavefront queues use the same five signed 32-bit values as v4.
+// A pixel keeps its stream when the renderer changes tile order or size.
+fn wavefront_path_hash(x: i32, y: i32, sample_index: i32, depth: i32, seed: i32) -> i64 {
     let path = mem.stack(20, 8)
     mem.store_i32(path, x)
     mem.store_i32(path + 4, y)
     mem.store_i32(path + 8, sample_index)
     mem.store_i32(path + 12, depth)
     mem.store_i32(path + 16, seed)
-    let path_hash = ffi.lml_murmur_hash64a(path, 20, 0)
-    let key: usize = mem.stack(layout.VEC3F_SIZE, 8)
+    return ffi.lml_murmur_hash64a(path, 20, 0)
+}
+
+fn hash_point(p: rec.Vec3f) -> i64 {
+    let key = mem.stack(layout.VEC3F_SIZE, 8)
+    codec.write_vec3f(key, p)
+    return ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0)
+}
+
+pub fn seed_shadow_rng(rng: usize, o: rec.Vec3f, d: rec.Vec3f, x: i32, y: i32, sample_index: i32, depth: i32, seed: i32) {
+    let path = wavefront_path_hash(x, y, sample_index, depth, seed)
+    ffi.lml_rng_set_sequence(rng, hash_point(o), hash_point(d) ^ path)
+}
+
+// Hash the original, unnormalized ray and hit distance together. This
+// separates free flight from the deferred shadow stream for the same path.
+pub fn seed_wavefront_medium_rng(rng: usize, o: rec.Vec3f, d: rec.Vec3f, t_max: f64, x: i32, y: i32, sample_index: i32, depth: i32, seed: i32) {
+    let key = mem.stack(32, 8)
     codec.write_vec3f(key, o)
-    let seq: i64 = ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0)
-    codec.write_vec3f(key, d)
-    let offset = ffi.lml_murmur_hash64a(key, layout.VEC3F_SIZE as i64, 0) ^ path_hash
-    ffi.lml_rng_set_sequence(rng, seq, offset)
+    mem.store_f64(key + layout.VEC3F_SIZE, t_max)
+    let sequence = ffi.lml_murmur_hash64a(key, 32, 0)
+    let path = wavefront_path_hash(x, y, sample_index, depth, seed)
+    ffi.lml_rng_set_sequence(rng, sequence, hash_point(d) ^ path)
 }
 
 pub fn balance_heuristic(nf: i32, fpdf: f64, ng: i32, gpdf: f64) -> f64 {

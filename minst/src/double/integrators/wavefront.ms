@@ -183,7 +183,7 @@ fn wf_stage_intersect(sc: usize, states: usize, ray_q: usize, n_rays: i32, med_q
     }
 }
 
-fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, miss_q: usize, n_miss_p: usize, hit_q: usize, n_hit_p: usize, sh_q: usize, n_sh_p: usize, next_q: usize, n_next_p: usize, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize) {
+fn wf_stage_sample_medium(sc: usize, states: usize, sample_index: i32, med_q: usize, n_med: i32, miss_q: usize, n_miss_p: usize, hit_q: usize, n_hit_p: usize, sh_q: usize, n_sh_p: usize, next_q: usize, n_next_p: usize, tile_acc_d: usize, tile_acc_t: usize, tile_acc_med: usize) {
     let iter: usize = mem.stack(layout.MAJORANT_ITER_SIZE, 32)
     let mcache: usize = mem.stack(layout.MED_RAY_CACHE_SIZE, 32)
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
@@ -233,7 +233,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
         let depth: i32 = mem.load_i32(dp_p)
         let si_t: f64 = mem.load_f64((mq + layout.WF_HIT_ITEM_INTERACTION) + layout.SURFACE_INTERACTION_T)
         let tmax0: f64 = if is_hit { si_t } else { mem.f64_from_bits(0x7ff0000000000000) }
-        let rd_len_sq: f64 = linalg_shims.vec3_len_sq(rd)
+        let rd_len_sq = media.majorant_len_sq(rd)
         let rd_bad: bool = !(rd_len_sq > 0.0)
         let mid_ok0: bool = med_id >= 0
         let mid_ok1: bool = med_id < n_media
@@ -241,12 +241,14 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
         if !(rd_bad || !((mid_ok0 && mid_ok1) && mid_ok2)) {
             let rd_len: f64 = ffi.sqrt_f64(rd_len_sq)
             if rd_len > 0.0 {
-                let rd_n: rec.Vec3f = linalg_shims.vec3_normalize(rd)
+                let rd_n = media.majorant_unit(rd, rd_len)
                 let tmax_m: f64 = tmax0 * rd_len
-                let uh0: f64 = film_camera.sampler_get_1d(samp)
-                let uh1: f64 = film_camera.sampler_get_1d(samp)
-                sampling.seed_medium_rng(rng, uh0, uh1)
-                let um0: f64 = film_camera.sampler_get_1d(samp)
+                let px = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_X)
+                let py = mem.load_i32(st + layout.WF_PATH_STATE_PIXEL_Y)
+                let seed = mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED)
+                sampling.seed_wavefront_medium_rng(rng, ro, rd, tmax0, px, py, sample_index, depth, seed)
+                let um0 = film_camera.rng_uniform_f32(rng)
+                var u_mode = film_camera.rng_uniform_f32(rng)
                 let med_ptr: usize = media_2 + med_id as i64 as usize * layout.PBRT_MEDIUM_SIZE
                 let cached_med_id: i32 = mem.load_i32(tile_acc_med)
                 if med_id != cached_med_id {
@@ -259,7 +261,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                 let dt_ru_avg: f64 = spectrum.spec_avg(ru0)
                 let dt_ru_pos: bool = dt_ru_avg > 0.0
                 let dt_iru: f64 = if dt_ru_pos { 1.0 / (if dt_ru_pos { dt_ru_avg } else { 1.0 }) } else { 0.0 }
-                let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_ptr, ro, rd_n, tmax_m, um0, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, b0, dt_iru, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
+                let dt_rc: i32 = media.medium_nvdb_delta_track_achrom_emit(med_ptr, ro, rd_n, tmax_m, um0, u_mode, tile_acc_d, tile_acc_t, rng, lams, (depth < max_depth) as i32, b0, dt_iru, dt_L_a, dt_t_a, dt_rl_a, dt_g_a)
                 var mt_sca: f64 = 0.0
                 var gm_sca: f64 = 0.0
                 var b_sc_f: rec.F64x4 = rec.zero_f64x4()
@@ -389,7 +391,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                             let pas: f64 = pa + ps
                             let pn0: f64 = (1.0 - pa) - ps
                             let ptot: f64 = pas + (if pn0 > 0.0 { pn0 } else { 0.0 })
-                            let uev: f64 = film_camera.rng_uniform_f32(rng)
+                            let uev = u_mode
                             let usc: f64 = uev * ptot
                             if usc < pa {
                                 exit_in_loop = 2
@@ -399,7 +401,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                                 exit_in_loop = 3
                                 break
                             }
-                            let sn: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(smaj, vec.fadd_f64x4(sa, ss)))
+                            let sn: rec.F64x4 = spectrum.spec_clamp_zero(vec.fsub_f64x4(vec.fsub_f64x4(smaj, sa), ss))
                             let pnl: f64 = Tm_ev.x * sn.x
                             if !(pnl > 0.0) {
                                 exit_in_loop = 2
@@ -419,6 +421,7 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                                 exit_in_loop = 2
                                 break
                             }
+                            u_mode = film_camera.rng_uniform_f32(rng)
                             tc = tn
                             Tm_in = one4
                             L_in = L_em
@@ -508,10 +511,12 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                     let mdp_s: rec.Vec3f = linalg_shims.vec3_scale(rd_n, mt_sca)
                     let mpt: rec.Vec3f = linalg_shims.vec3_add(ro, mdp_s)
                     let wo_m: rec.Vec3f = linalg_shims.vec3_neg(rd)
-                    let has_l0: bool = n_lights > 0
-                    if has_l0 && (lights_2 != 0) {
-                        let u_ls: f64 = film_camera.sampler_get_1d(samp)
-                        let u_l2: rec.Vec2f = film_camera.sampler_get_2d(samp)
+                    // RaySamples reserves the light and BSDF dimensions at
+                    // the actual bounce. Null boundaries consume no slots.
+                    film_camera.sampler_start_pixel(samp, px, py, sample_index, 6 + 7 * depth)
+                    let u_ls = film_camera.sampler_get_1d(samp)
+                    let u_l2 = film_camera.sampler_get_2d(samp)
+                    if n_lights > 0 && lights_2 != 0 {
                         let pick_lid: rec.I32F64Result = lights.light_sampler_sample_remapped(lsamp, mpt, rec.zero_vec3f(), u_ls, p_l_a)
                         let lid: i32 = pick_lid.a
                         let p_l: f64 = mem.load_f64(p_l_a)
@@ -546,7 +551,6 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                                     codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_DIRECTION, srd)
                                     mem.store_f64(sh + layout.WF_SHADOW_ITEM_TIME, 0.9999)
                                     mem.store_i32(sh + layout.WF_SHADOW_ITEM_MEDIUM, med_id)
-                                    codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_SAMPLED_LIGHT_PDF, ls_pl)
                                     codec.write_f64x4(sh + layout.WF_SHADOW_ITEM_NUMERATOR, num)
                                     codec.write_f64x4(sh + layout.WF_SHADOW_ITEM_RU, ru_sc_f)
                                     mem.store_f64(sh + layout.WF_SHADOW_ITEM_TOTAL_LIGHT_PDF, pl_tot)
@@ -556,13 +560,28 @@ fn wf_stage_sample_medium(sc: usize, states: usize, med_q: usize, n_med: i32, mi
                             }
                         }
                     }
-                    let u_ph: rec.Vec2f = film_camera.sampler_get_2d(samp)
+                    // Reserve indirect.uc even though HG only uses indirect.u.
+                    film_camera.sampler_get_1d(samp)
+                    let u_ph = film_camera.sampler_get_2d(samp)
+                    let u_rr = film_camera.sampler_get_1d(samp)
                     let pdf_ph: f64 = scattering.hg_sample(wo_m, gm_sca, u_ph, wi_ph_a)
                     if pdf_ph > 0.0 {
                         let wi_sc: rec.Vec3f = codec.read_vec3f(wi_ph_a)
                         let vph: rec.F64x4 = wf_splat4(pdf_ph)
                         let rl_sc: rec.F64x4 = vec.fdiv_f64x4(ru_sc_f, vph)
-                        codec.write_f64x4(b_p, b_sc_f)
+                        var beta = vec.fdiv_f64x4(vec.fmul_f64x4(b_sc_f, vph), vph)
+                        let eta = mem.load_f64(st + layout.WF_PATH_STATE_ETA_SCALE)
+                        let rr_beta = vec.fdiv_f64x4(vec.fmul_f64x4(beta, wf_splat4(eta)), wf_splat4(spectrum.spec_avg(ru_sc_f)))
+                        let max_beta = wf_spec4_max(rr_beta)
+                        if depth >= 1 && max_beta < 1.0 {
+                            let q = 1.0 as f64 - max_beta
+                            if u_rr < q {
+                                i = i + 1
+                                continue
+                            }
+                            beta = vec.fdiv_f64x4(beta, wf_splat4(1.0 as f64 - q))
+                        }
+                        codec.write_f64x4(b_p, beta)
                         codec.write_f64x4(ru_p, ru_sc_f)
                         codec.write_f64x4(rl_p, rl_sc)
                         mem.store_i32(sp_p, 2)
@@ -675,6 +694,8 @@ fn wf_stage_eval_miss(sc: usize, states: usize, miss_q: usize, n_miss: i32) {
 
 fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, sh_q: usize, n_sh_p: usize, next_q: usize, n_next_p: usize, diff_scale: f64, cam_md: usize) {
     let p_l_a: usize = mem.stack(8, 8)
+    let light_normal = mem.stack(layout.VEC3F_SIZE, 8)
+    let light_error = mem.stack(layout.VEC3F_SIZE, 8)
     let stmax_a: usize = mem.stack(8, 8)
     let spdf_a: usize = mem.stack(8, 8)
     let b_counts: usize = mem.stack(48, 16)
@@ -944,7 +965,7 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                             let lok0b: bool = lid < n_lights
                             let lok1: bool = p_l > 0.0
                             if (lok0 && lok0b) && lok1 {
-                                let ls: rec.LightLiSample = lights.path_sample_li(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, meshes, ctx_p, si_ns, u_l2, pick_lid.b, lams)
+                                let ls: rec.LightLiSample = lights.volpath_sample_li(lights_2 + lid as i64 as usize * layout.PBRT_LIGHT_SIZE, meshes, ctx_p, si_ns, u_l2, pick_lid.b, lams, light_normal, light_error)
                                 let ls_L: rec.F64x4 = ls.radiance
                                 let ls_wi: rec.Vec3f = ls.wi
                                 let ls_pdf: f64 = ls.pdf
@@ -973,7 +994,8 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                                                 spdf = spdf0
                                             }
                                         }
-                                        let sray: rec.Ray = ray_interaction.spawn_ray_to(si, ls_pl, stmax_a)
+                                        // Finite area lights carry an error interval at both ends.
+                                        let sray = ray_interaction.spawn_ray_to_interaction(si, ls_pl, codec.read_vec3f(light_error), codec.read_vec3f(light_normal), stmax_a)
                                         let stm: f64 = mem.load_f64(stmax_a)
                                         let num: rec.F64x4 = vec.fmul_f64x4(vec.fmul_f64x4(beta, fhat), ls_L)
                                         let pl_tot: f64 = p_l * ls_pdf
@@ -986,7 +1008,6 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                                         codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_DIRECTION, sray.direction)
                                         mem.store_f64(sh + layout.WF_SHADOW_ITEM_TIME, stm)
                                         mem.store_i32(sh + layout.WF_SHADOW_ITEM_MEDIUM, sray.medium)
-                                        codec.write_vec3f(sh + layout.WF_SHADOW_ITEM_SAMPLED_LIGHT_PDF, ls_pl)
                                         codec.write_f64x4(sh + layout.WF_SHADOW_ITEM_NUMERATOR, num)
                                         codec.write_f64x4(sh + layout.WF_SHADOW_ITEM_RU, ru)
                                         mem.store_f64(sh + layout.WF_SHADOW_ITEM_TOTAL_LIGHT_PDF, pl_tot)
@@ -1135,7 +1156,6 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
         let lrd0: rec.Vec3f = codec.read_vec3f(sh + layout.WF_SHADOW_ITEM_DIRECTION)
         let ltm0: f64 = mem.load_f64(sh + layout.WF_SHADOW_ITEM_TIME)
         let lmed0: i32 = mem.load_i32(sh + layout.WF_SHADOW_ITEM_MEDIUM)
-        let ls_pl: rec.Vec3f = codec.read_vec3f(sh + layout.WF_SHADOW_ITEM_SAMPLED_LIGHT_PDF)
         let Ld_num: rec.F64x4 = codec.read_f64x4(sh + layout.WF_SHADOW_ITEM_NUMERATOR)
         let r_p: rec.F64x4 = codec.read_f64x4(sh + layout.WF_SHADOW_ITEM_RU)
         let p_light: f64 = mem.load_f64(sh + layout.WF_SHADOW_ITEM_TOTAL_LIGHT_PDF)
@@ -1162,7 +1182,7 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                 var rng_ok: bool = false
                 var exit_tr_loop: i32 = 0
                 loop {
-                    let d2: f64 = linalg_shims.vec3_len_sq(lrd)
+                    let d2 = media.majorant_len_sq(lrd)
                     if !(d2 > 0.0) {
                         T_fin = T_ray
                         rl_f0 = rl_t
@@ -1191,8 +1211,6 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                     var ru_after_med: rec.F64x4 = rec.zero_f64x4()
                     var rng_after_med: bool = false
                     if has_media && (hmed0 && (lmed < n_media)) {
-                        let st_hit: f64 = mem.load_f64(s_si + layout.SURFACE_INTERACTION_T)
-                        let seg_tmax_r: f64 = if is_shit { st_hit } else { ltm }
                         let dlen: f64 = ffi.sqrt_f64(d2)
                         if !(dlen > 0.0) {
                             exit_tr_loop = 1
@@ -1206,8 +1224,14 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                             let seed = mem.load_i32(sc + layout.PBRT_SCENE_OPTIONS_SEED)
                             sampling.seed_shadow_rng(rng, lro0, lrd0, px, py, sample_index, depth, seed)
                         }
-                        let lrd_u: rec.Vec3f = linalg_shims.vec3_normalize(lrd)
-                        let seg_tmax: f64 = seg_tmax_r * dlen
+                        let lrd_u = media.majorant_unit(lrd, dlen)
+                        var end = ltm
+                        if is_shit {
+                            let hit = codec.read_vec3f(s_si + layout.SURFACE_INTERACTION_P)
+                            let delta = linalg_shims.vec3_sub(hit, lro)
+                            end = ffi.sqrt_f64(media.majorant_len_sq(delta)) / dlen
+                        }
+                        let seg_tmax = end * dlen
                         let med_ptr: usize = media_2 + lmed as i64 as usize * layout.PBRT_MEDIUM_SIZE
                         let sh_cached_med: i32 = mem.load_i32(tile_acc_med)
                         if lmed != sh_cached_med {
@@ -1392,7 +1416,9 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
                         mem.store_i32(sh_inm_p, lmed)
                         mem.store_i32(sh_outm_p, lmed)
                     }
-                    let nr_sh: rec.Ray = ray_interaction.spawn_ray_to(s_si, ls_pl, ltmax_a)
+                    // Keep the clipped endpoint fixed across null interfaces.
+                    let target = ray_interaction.ray_at(lro0, lrd0, ltm0)
+                    let nr_sh = ray_interaction.spawn_ray_to(s_si, target, ltmax_a)
                     let lro_n: rec.Vec3f = nr_sh.origin
                     let lrd_n: rec.Vec3f = nr_sh.direction
                     let lmed_n: i32 = nr_sh.medium
@@ -1446,79 +1472,6 @@ fn wf_stage_trace_shadows(sc: usize, states: usize, sample_index: i32, sh_q: usi
         }
         let i1: i32 = i + 1
         i = i1
-    }
-}
-
-// Tag Material "interface" (kind == 6) / null-material spheres with bit 1 of swaps_handedness
-fn wf_tag_shape_arr(shapes: usize, n_shapes: i32, mats: usize, n_mats: i32) {
-    let s_null: bool = shapes == 0
-    if s_null || (n_shapes <= 0) {
-        return
-    }
-    var i: i32 = 0
-    loop {
-        let sh: usize = shapes + i as i64 as usize * layout.PBRT_SHAPE_SIZE
-        let kind: i32 = mem.load_i32(sh + layout.PBRT_SHAPE_KIND)
-        if kind == 0 {
-            let al_id: i32 = mem.load_i32(sh + layout.PBRT_SHAPE_AREA_LIGHT_ID)
-            if al_id < 0 {
-                var visit_set_tag: bool = false
-                let mat_id: i32 = mem.load_i32(sh + layout.PBRT_SHAPE_MAT_ID)
-                if mat_id < 0 {
-                    visit_set_tag = true
-                } else {
-                    let m_ok0: bool = mats != 0
-                    if m_ok0 && (mat_id < n_mats) {
-                        let mk: i32 = mem.load_i32(mats + mat_id as i64 as usize * layout.PBRT_MATERIAL_SIZE)
-                        if mk == 6 {
-                            visit_set_tag = true
-                        }
-                    }
-                }
-                if visit_set_tag {
-                    let swp: usize = sh + layout.PBRT_SHAPE_SWAPS_HANDEDNESS
-                    let sw: i32 = mem.load_i32(swp)
-                    mem.store_i32(swp, sw | 2)
-                }
-            }
-        }
-        let i1: i32 = i + 1
-        if !(i1 < n_shapes) {
-            break
-        }
-        i = i1
-    }
-}
-
-fn wf_tag_interface_shapes(sc: usize) {
-    let mats: usize = mem.load_usize(sc + layout.PBRT_SCENE_MATERIALS)
-    let n_mats: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_MATERIALS)
-    let shs: usize = mem.load_usize(sc + layout.PBRT_SCENE_SHAPES)
-    let n_shs: i32 = mem.load_i32(sc + layout.PBRT_SCENE_N_SHAPES)
-    wf_tag_shape_arr(shs, n_shs, mats, n_mats)
-    let aux: usize = mem.load_usize(sc + layout.PBRT_SCENE_ACCEL_AUX)
-    if aux == 0 {
-        return
-    }
-    let prs: usize = mem.load_usize(aux + layout.PBRT_SCENE_AUX_PROTOTYPES)
-    let n_prs: i32 = mem.load_i32(aux + layout.PBRT_SCENE_AUX_N_PROTOTYPES)
-    let pr_ok0: bool = prs != 0
-    if !(pr_ok0 && (n_prs > 0)) {
-        return
-    }
-    var pi: i32 = 0
-    loop {
-        let pr: usize = mem.load_usize(prs + pi as i64 as usize * 8)
-        if pr != 0 {
-            let psh: usize = mem.load_usize(pr + layout.PBRT_PROTO_SHAPES)
-            let pnsh: i32 = mem.load_i32(pr + layout.PBRT_PROTO_N_SHAPES)
-            wf_tag_shape_arr(psh, pnsh, mats, n_mats)
-        }
-        let pi1: i32 = pi + 1
-        if !(pi1 < n_prs) {
-            break
-        }
-        pi = pi1
     }
 }
 
@@ -1669,7 +1622,7 @@ fn wf_pool_worker(wstart: i64, wend: i64, tid: i32, vctx: usize) {
                 wf_stage_intersect(sc, slab, cur_q, n_cur, med_q, n_med_a, miss_q, n_miss_a, hit_q, n_hit_a)
                 let n_med: i32 = mem.load_i32(n_med_a)
                 if n_med > 0 {
-                    wf_stage_sample_medium(sc, slab, med_q, n_med, miss_q, n_miss_a, hit_q, n_hit_a, sh_q, n_sh_a, nxt_q, n_next_a, tile_acc_d, tile_acc_t, tile_acc_med)
+                    wf_stage_sample_medium(sc, slab, s_idx, med_q, n_med, miss_q, n_miss_a, hit_q, n_hit_a, sh_q, n_sh_a, nxt_q, n_next_a, tile_acc_d, tile_acc_t, tile_acc_med)
                 }
                 let n_miss: i32 = mem.load_i32(n_miss_a)
                 if n_miss > 0 {
@@ -1718,7 +1671,8 @@ pub fn render_wavefront_film(sc: usize) {
     let ntx: i32 = fw_p / 8
     let total_tiles: i32 = ntx * (fh_p / 8)
     let hi: i32 = bdpt.scene_has_interface(sc)
-    wf_tag_interface_shapes(sc)
+    // Keep full sphere differentials at null interfaces. The normal computed
+    // from them offsets the next origin, which is part of the medium RNG key.
     mem.store_usize(ctx + layout.WF_POOL_CTX_SCENE, sc)
     mem.store_i32(ctx + layout.WF_POOL_CTX_HAS_INTERFACE, hi)
     mem.store_i32(ctx + layout.WF_POOL_CTX_X0, x0)

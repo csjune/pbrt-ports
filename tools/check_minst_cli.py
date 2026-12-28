@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from check_cli_flags import run_cli_checks
+from check_cli_flags import BASE_SCENE, read_pfm, run_cli_checks
 from check_companion_cli import companions
 
 
@@ -37,6 +37,47 @@ def check_libraries(binary):
     print('Verified Zero-CRT for seven tools and both unit test binaries')
 
 
+def multiple_files(renderer, work):
+    """Each top-level file continues the scene and sets its own search directory."""
+    scene = BASE_SCENE.format(w=16, h=12, spp=2)
+    scene = scene.replace('Material ', 'AttributeBegin\nMaterial ') + 'AttributeEnd\n'
+    whole = work / 'complete.pbrt'
+    whole.write_text(scene, encoding='ascii')
+    parts = []
+    split = scene.index('Shape ')
+    for name, text in [('setup', scene[:split]), ('geometry', scene[split:])]:
+        folder = work / name
+        folder.mkdir()
+        part = folder / 'part.pbrt'
+        part.write_text(text, encoding='ascii')
+        (folder / 'load.pbrt').write_text('Include "part.pbrt"\n', encoding='ascii')
+        parts.append(part)
+    includes = [p.with_name('load.pbrt') for p in parts]
+
+    def call(*args, check=True):
+        return subprocess.run([renderer, '--quiet', '--nthreads', '1', *args], cwd=work,
+                              capture_output=True, check=check, timeout=60)
+
+    def render(paths):
+        out = work / 'scene.pfm'
+        out.unlink(missing_ok=True)
+        call('--spp', '1', '--outfile', out, *paths)
+        w, h, pixels = read_pfm(out)
+        assert (w, h) == (16, 12) and max(pixels) > 0
+        return pixels
+
+    expected = render([whole])
+    assert render(parts) == expected
+    assert render(includes) == expected
+    for flag in ('--format', '--upgrade', '--toply'):
+        result = call(flag, whole).stdout
+        assert result and call(flag, *parts).stdout == result, flag
+    for paths in (['missing.pbrt', whole], [parts[0], 'missing.pbrt', parts[1]]):
+        out = work / 'missing.pfm'
+        error = call('--spp', '1', '--outfile', out, *paths, check=False)
+        assert error.returncode > 0 and not out.exists(), error.stderr[:500]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build', type=Path, help='Directory holding all seven programs')
@@ -56,7 +97,8 @@ def main():
         check_libraries(binary)
     with tempfile.TemporaryDirectory(prefix='minst-cli-') as temp:
         companions(binary, Path(temp))
-    run_cli_checks(renderer, 'minst')
+        multiple_files(renderer, Path(temp))
+    run_cli_checks(renderer, 'minst', fp64=args.fp64)
     for name in ('mesh_cli', 'film_cli', 'sppm', 'portal_bdpt', 'transport_cli',
                  'surface_cli', 'parity_cli'):
         flags = ['--fp64'] if args.fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []

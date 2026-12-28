@@ -134,7 +134,54 @@ def check_tev_packets(packets, expect_w, expect_h):
     assert seen == {'R', 'G', 'B'}, seen
 
 
-def run_cli_checks(exe, port):
+def check_render_coord_sys(run, root, fp64):
+    # Translate the double-precision scene so the three frames remain
+    # distinguishable after PFM rounds the result to float.
+    x = 10000000123 if fp64 else 0
+    text = f'''Film "rgb" "bool savefp16" false "integer xresolution" 16 "integer yresolution" 12
+LookAt {x + 3.25} -1.25 -4.5  {x} 0 0  0 1 0
+Camera "perspective" "float fov" 45
+Sampler "halton" "integer pixelsamples" 2
+Integrator "path" "integer maxdepth" 2
+WorldBegin
+Translate {x} 0 0
+LightSource "infinite" "rgb L" [0.5 0.6 0.7]
+LightSource "point" "point3 from" [3 1 -2] "rgb I" [7 4 1]
+Material "diffuse" "rgb reflectance" [0.8 0.8 0.8]
+Shape "sphere" "float radius" 1
+'''
+    source = root / 'coords.pbrt'
+    out = root / 'coords.pfm'
+    args = ['--quiet', '--nthreads', '1', '--outfile', str(out)]
+
+    def pixels(*flags, option=None, after_camera=False):
+        directive = f'Option "rendercoordsys" "{option}"\n' if option else ''
+        scene = text.replace('Sampler', directive + 'Sampler') if after_camera else directive + text
+        source.write_text(scene, encoding='ascii')
+        out.unlink(missing_ok=True)
+        run([*args, *flags, str(source)])
+        w, h, values = read_pfm(out)
+        assert (w, h) == (16, 12) and max(values) > 0
+        assert all(-1e30 < value < 1e30 for value in values)
+        return values
+
+    expected = {mode: pixels(option=mode) for mode in ('camera', 'cameraworld', 'world')}
+    assert len(set(expected.values())) == 3, 'Coordinate system fixture did not distinguish the three frames'
+    assert pixels() == expected['cameraworld']
+    for mode, reference in expected.items():
+        assert pixels('--render-coord-sys', mode) == reference, mode
+    assert pixels('--render-coord-sys=world') == expected['world']
+    assert pixels('-Render_Coord_Sys', 'camera') == expected['camera']
+    assert pixels('--render-coord-sys', 'world', '--render-coord-sys', 'camera') == expected['camera']
+    assert pixels('--render-coord-sys', 'camera', option='world') == expected['world']
+    assert pixels('--render-coord-sys', 'camera', option='world', after_camera=True) == expected['camera']
+    source.write_text(text, encoding='ascii')
+    for invalid in (['--render-coord-sys', 'bogus'], ['--render-coord-sys='], ['--render-coord-sys']):
+        result = run([*args, str(source), *invalid], check=False)
+        assert result.returncode > 0, (invalid, result.returncode)
+
+
+def run_cli_checks(exe, port, *, fp64=False):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         scene = root / 'base.pbrt'
@@ -229,6 +276,9 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
         assert 'error' not in result, f'tev server error: {result.get("error")}'
         check_tev_packets(result.get('packets', []), 16, 12)
 
+        if port == 'minst':
+            check_render_coord_sys(run, root, fp64)
+
         if port in ('c', 'zig', 'cpp', 'v4o'):
             # --render-coord-sys valid and invalid
             for rcs in ('camera', 'cameraworld', 'world'):
@@ -254,10 +304,11 @@ Shape "trianglemesh" "point3 P" [-5 -5 0  5 -5 0  5 5 0  -5 5 0] "point2 uv" [0 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--port', choices=('c', 'll', 'zig', 'cpp', 'v4o'), required=True)
+    ap.add_argument('--port', choices=('c', 'll', 'minst', 'zig', 'cpp', 'v4o'), required=True)
+    ap.add_argument('--fp64', action='store_true', help='Use the double-precision camera fixture')
     ap.add_argument('renderer', type=Path)
     args = ap.parse_args()
-    run_cli_checks(args.renderer.resolve(strict=True), args.port)
+    run_cli_checks(args.renderer.resolve(strict=True), args.port, fp64=args.fp64)
     print(f'PASS: CLI flags ({args.port}): {args.renderer}')
 
 

@@ -104,6 +104,8 @@ class Build:
         self.target = args.target or self.host
         self.minst = tool("minst", args.minst)
         self.lml = tool("lml", args.lml)
+        # Minst also launches lml for the table tests. Keep it on the same CLI.
+        os.environ["LML_BIN"] = self.lml
         self.opt = shutil.which("opt")
         self.variant = "double" if args.double else "single"
         self.out = PORT / ("build-double" if args.double else "build")
@@ -168,9 +170,14 @@ class Build:
             names = list(APPS + TESTS)
         if "check" in goals:
             run([self.minst, "fmt", "--check", "src", "tools/tables.ms"], PORT)
-            run([self.minst, "test", "tools/tables.ms"], PORT)
         self.initialize()
-        packer = self.compile(PORT / "tools" / "tables.ms", "tables", host_tool=True)
+        # A project entry lets minst test use the port's locked dependencies
+        # even on a host without a separate lml-std checkout.
+        tables = self.work / "src" / "main.ms"
+        shutil.copyfile(PORT / "tools" / "tables.ms", tables)
+        if "check" in goals:
+            run([self.minst, "test", "src/main.ms"], self.work)
+        packer = self.compile(tables, "tables", host_tool=True)
         variants = {n: self.variant if n in ("pbrt", "pbrt_test") else "single" for n in names}
         stage_tables(packer, self.sources / "assets", set(variants.values()))
         for variant in sorted(set(variants.values())):

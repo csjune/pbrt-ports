@@ -41,6 +41,8 @@ python minst/tools/build.py all --double
 
 Put `minst`, `lml` and the LLVM tools on PATH or set `MINST`, `LML` and `LLVM_BIN`.
 The first two point to executables and the last to the LLVM binary directory.
+The Python options `--minst` and `--lml` take precedence over these variables.
+The compiler runs the table tests with the same lml executable and locked packages.
 Linux x86-64 defaults to `x86-64-v3`. Select `CPU=generic` with Make or
 `--cpu generic` with Python for a baseline x86-64 host. The Windows x86-64
 default is baseline x86-64. AArch64 uses the generic Arm CPU.

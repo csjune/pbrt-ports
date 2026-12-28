@@ -1285,7 +1285,11 @@ pub const PBRT_SCENE_GRID_WIDTH: usize = 1044
 pub const PBRT_SCENE_DISABLE_STRATIFIED_JITTER: usize = 1048
 pub const PBRT_SCENE_DISABLED_JITTER_MASK: usize = 1052
 pub const PBRT_SCENE_REGULARIZE: usize = 1056
-pub const PBRT_SCENE_SIZE: usize = 1088
+pub const PBRT_SCENE_INTEGRATOR_NAME: usize = 1088
+pub const PBRT_SCENE_FUNCTION_NAME: usize = 1096
+pub const PBRT_SCENE_FUNCTION_OUTPUT: usize = 1104
+pub const PBRT_SCENE_FUNCTION_IMAGE: usize = 1112
+pub const PBRT_SCENE_SIZE: usize = 1120
 
 pub const PBRT_SCENE_AUX_INSTANCES: usize = 0
 pub const PBRT_SCENE_AUX_N_INSTANCES: usize = 8

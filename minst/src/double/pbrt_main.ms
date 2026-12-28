@@ -6,6 +6,7 @@ use formats.display
 use formats.image
 use integrators.ao_simple
 use integrators.bdpt
+use integrators.function_eval
 use integrators.mlt
 use integrators.path
 use integrators.sppm
@@ -1022,20 +1023,17 @@ pub fn entry() -> i32 {
                         scene.scene_compact_meshes(scene_2)
                     }
                     var wok: i32 = 0
+                    let ik: i32 = mem.load_i32(scene_2 + layout.PBRT_SCENE_INTEGRATOR_KIND)
                     if use_wf != 0 {
                         let wok_wf: i32 = wavefront.render_wavefront(scene_2, out_ov)
                         wok = wok_wf
                     } else {
-                        let ik: i32 = mem.load_i32(scene_2 + layout.PBRT_SCENE_INTEGRATOR_KIND)
-                        var wok_vp: i32 = 0
                         match ik {
                             1 => {
-                                wok_vp = volpath.render_volpath(scene_2, out_ov)
-                                wok = wok_vp
+                                wok = volpath.render_volpath(scene_2, out_ov)
                             }
                             3 => {
-                                wok_vp = volpath.render_volpath(scene_2, out_ov)
-                                wok = wok_vp
+                                wok = volpath.render_volpath(scene_2, out_ov)
                             }
                             2 => {
                                 let wok_sp: i32 = ao_simple.render_simplepath(scene_2, out_ov)
@@ -1072,9 +1070,19 @@ pub fn entry() -> i32 {
                                 let wok_sppm: i32 = sppm.render_sppm(scene_2, out_ov)
                                 wok = wok_sppm
                             }
+                            10 => {
+                                wok = function_eval.render(scene_2, out_ov)
+                            }
+                            0 => {
+                                wok = path.render_path(scene_2, out_ov)
+                            }
                             _ => {
-                                let wok_p: i32 = path.render_path(scene_2, out_ov)
-                                wok = wok_p
+                                let unknown = mem.load_usize(scene_2 + layout.PBRT_SCENE_INTEGRATOR_NAME)
+                                if unknown != 0 {
+                                    args_log.err_value(unknown)
+                                }
+                                args_log.err_value(mem.literal(": integrator type unknown.\n"))
+                                wok = -1
                             }
                         }
                     }
@@ -1085,7 +1093,8 @@ pub fn entry() -> i32 {
                     }
                     let ok_w: bool = wok != 0
                     let ds_p: usize = mem.load_usize(disp_srv)
-                    if ok_w && (ds_p != 0) {
+                    let report_only = ik == 10 && use_wf == 0
+                    if ok_w && ds_p != 0 && !report_only {
                         let dok: i32 = film_camera.film_to_image(scene_2 + layout.PBRT_SCENE_FILM, 1.0, disp_img)
                         if dok != 0 {
                             let sc_of: usize = mem.load_usize(scene_2 + layout.PBRT_SCENE_OUTPUT_FILENAME)
@@ -1113,6 +1122,7 @@ pub fn entry() -> i32 {
                         stats.stat_add(s_sh, nsh_v as i64)
                         stats.stat_print()
                     }
+                    scene.clear_integrator_strings(scene_2)
                     ffi.lml_parallel_cleanup()
                     if ok_w {
                         return 0

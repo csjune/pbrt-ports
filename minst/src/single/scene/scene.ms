@@ -1118,7 +1118,19 @@ pub fn scene_compact_meshes(sc: usize) {
     }
 }
 
+pub fn clear_integrator_strings(sc: usize) {
+    ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME))
+    mem.store_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME, 0)
+    ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_NAME))
+    mem.store_usize(sc + layout.PBRT_SCENE_FUNCTION_NAME, 0)
+    ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_OUTPUT))
+    mem.store_usize(sc + layout.PBRT_SCENE_FUNCTION_OUTPUT, 0)
+    ffi.lml_free(mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_IMAGE))
+    mem.store_usize(sc + layout.PBRT_SCENE_FUNCTION_IMAGE, 0)
+}
+
 pub fn scene_free(sc: usize) {
+    clear_integrator_strings(sc)
     let motion = sc + layout.PBRT_SCENE_CAMERA + layout.PBRT_CAMERA_MOTION
     ffi.lml_free(mem.load_usize(motion))
     mem.store_usize(motion, 0)

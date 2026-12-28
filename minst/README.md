@@ -156,8 +156,35 @@ it accepts area and infinite lights, passes through interface materials,
 and fails if a surface BSDF returns a scattering sample. Use `volpath` for
 scenes with delta lights or scattering surfaces.
 
-Minst currently treats `function` and other unrecognized integrator names
-as `path`. It does not write v4's function-integration error report.
+The `function` integrator measures sampler error over the film's pixel bounds.
+Each row gives the sample count and mean squared error. The available functions
+are `step` (default), `diagonal`, `disk`, `checkerboard`, `rotatedcheckerboard`
+and `gaussian`.
+
+```pbrt
+Film "rgb" "integer xresolution" 64 "integer yresolution" 64
+Sampler "paddedsobol" "integer pixelsamples" 64
+Integrator "function" "string function" "disk"
+    "string filename" "disk-mse.txt" "string imagefilename" "disk.exr"
+WorldBegin
+```
+
+- Report names follow the integrator's `filename`, then `--outfile`, then
+  `<function>-mse.txt`. The optional `imagefilename` writes a grayscale preview
+  at 256 samples per pixel. The Minst CLI returns exit status 1 if either
+  requested output cannot be written.
+- With the default `"bool skipbad" true`, stratified sampling evaluates square
+  counts, padded Sobol reports powers of two and Halton reports powers of six.
+  Set it to `false` for a row at each count. Use `paddedsobol` instead of
+  `sobol` for this integrator, as in v4.
+- The regular CPU renderer selects the last `Integrator` declaration and
+  rejects an unknown name. `ao` remains a Minst alias for `ambientocclusion`.
+  `--wavefront` selects its own integration path.
+- ZSobol uses the greatest power of two at or below the requested count.
+  PMJ02BN uses v4's tile ordering and supports the full 65,536-sample table.
+  In quick renders the independent sampler retains its normal sample count.
+  Other samplers use one sample, and MLT reduces bootstrap and mutation counts
+  by a factor of 16 with a minimum of one.
 
 ### Other CLI limits
 

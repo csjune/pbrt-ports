@@ -5948,6 +5948,79 @@ fn normalize_path(p: usize) -> usize {
     return out
 }
 
+// Keep the established ao shorthand. An unknown name is diagnosed only
+// when the CPU renderer selects the final directive, as in the v4 frontend.
+fn integrator_kind(name: usize) -> i32 {
+    if ffi.lml_str_eq(name, mem.literal("path")) != 0 {
+        return 0
+    }
+    if ffi.lml_str_eq(name, mem.literal("volpath")) != 0 {
+        return 1
+    }
+    if ffi.lml_str_eq(name, mem.literal("simplepath")) != 0 {
+        return 2
+    }
+    if ffi.lml_str_eq(name, mem.literal("simplevolpath")) != 0 {
+        return 3
+    }
+    if ffi.lml_str_eq(name, mem.literal("ambientocclusion")) != 0 {
+        return 4
+    }
+    if ffi.lml_str_eq(name, mem.literal("lightpath")) != 0 {
+        return 5
+    }
+    if ffi.lml_str_eq(name, mem.literal("randomwalk")) != 0 {
+        return 6
+    }
+    if ffi.lml_str_eq(name, mem.literal("bdpt")) != 0 {
+        return 7
+    }
+    if ffi.lml_str_eq(name, mem.literal("mlt")) != 0 {
+        return 8
+    }
+    if ffi.lml_str_eq(name, mem.literal("sppm")) != 0 {
+        return 9
+    }
+    if ffi.lml_str_eq(name, mem.literal("function")) != 0 {
+        return 10
+    }
+    if ffi.lml_str_eq(name, mem.literal("ao")) != 0 {
+        return 4
+    }
+    return -1
+}
+
+fn keep_integrator_text(slot: usize, value: usize) -> bool {
+    if value == 0 {
+        return true
+    }
+    let saved: usize = scene.strdup(value)
+    mem.store_usize(slot, saved)
+    return saved != 0
+}
+
+// The parameter arena is reset between directives. Own each selected string
+// until the next Integrator replaces it or scene_free releases the scene.
+fn keep_integrator(sc: usize, kind: i32, name: usize, pl: usize) -> bool {
+    scene.clear_integrator_strings(sc)
+    if kind < 0 {
+        return keep_integrator_text(sc + layout.PBRT_SCENE_INTEGRATOR_NAME, name)
+    }
+    if kind != 10 {
+        return true
+    }
+    let func = lexer.pl_get_str(pl, mem.literal("function"), mem.literal("step"))
+    let output = lexer.pl_get_str(pl, mem.literal("filename"), 0)
+    let image = lexer.pl_get_str(pl, mem.literal("imagefilename"), 0)
+    if !keep_integrator_text(sc + layout.PBRT_SCENE_FUNCTION_NAME, func) {
+        return false
+    }
+    if !keep_integrator_text(sc + layout.PBRT_SCENE_FUNCTION_OUTPUT, output) {
+        return false
+    }
+    return keep_integrator_text(sc + layout.PBRT_SCENE_FUNCTION_IMAGE, image)
+}
+
 fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
     let ctm_oi: usize = mem.stack(layout.TRANSFORM_SIZE, 16)
     let imp_saved_st: usize = mem.stack(layout.PBRT_GFX_STATE_SIZE, 16)
@@ -6638,30 +6711,16 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                         continue
                                     }
                                     let it_s: usize = consume_string_arena(lex, arena)
+                                    if it_s == 0 {
+                                        exit_tok_loop = 1
+                                        break
+                                    }
                                     lexer.pl_parse_arena(lex, pl, arena)
-                                    let i_vp: i32 = ffi.lml_str_eq(it_s, mem.literal("volpath"))
-                                    let i_sp: i32 = ffi.lml_str_eq(it_s, mem.literal("simplepath"))
-                                    let i_sv: i32 = ffi.lml_str_eq(it_s, mem.literal("simplevolpath"))
-                                    let i_ao1: i32 = ffi.lml_str_eq(it_s, mem.literal("ambientocclusion"))
-                                    let i_ao2: i32 = ffi.lml_str_eq(it_s, mem.literal("ao"))
-                                    let i_ao: i32 = i_ao1 | i_ao2
-                                    let i_lp: i32 = ffi.lml_str_eq(it_s, mem.literal("lightpath"))
-                                    let i_rw: i32 = ffi.lml_str_eq(it_s, mem.literal("randomwalk"))
-                                    let i_bd: i32 = ffi.lml_str_eq(it_s, mem.literal("bdpt"))
-                                    let i_ml: i32 = ffi.lml_str_eq(it_s, mem.literal("mlt"))
-                                    let i_pm: i32 = ffi.lml_str_eq(it_s, mem.literal("sppm"))
-                                    let bv: bool = i_vp != 0
-                                    let bsp2: bool = i_sp != 0
-                                    let bsv: bool = i_sv != 0
-                                    let bao: bool = i_ao != 0
-                                    let blp: bool = i_lp != 0
-                                    let brw: bool = i_rw != 0
-                                    let bbd: bool = i_bd != 0
-                                    let bml: bool = i_ml != 0
-                                    let bpm: bool = i_pm != 0
-                                    let ik4: i32 = if bsv { 3 } else { if bsp2 { 2 } else { bv as i32 } }
-                                    let ik7: i32 = if brw { 6 } else { if blp { 5 } else { if bao { 4 } else { ik4 } } }
-                                    let ik10: i32 = if bpm { 9 } else { if bml { 8 } else { if bbd { 7 } else { ik7 } } }
+                                    let ik10: i32 = integrator_kind(it_s)
+                                    if !keep_integrator(sc, ik10, it_s, pl) {
+                                        exit_tok_loop = 1
+                                        break
+                                    }
                                     let sc_ls: usize = sc + layout.PBRT_SCENE_LIGHT_SAMPLER_KIND
                                     let sc_ei: usize = sc + layout.PBRT_SCENE_EXTRA_INT
                                     let sc_ef: usize = sc + layout.PBRT_SCENE_EXTRA_FLOAT
@@ -6674,6 +6733,10 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     let reg_i: i32 = (reg_v != 0) as i32
                                     mem.store_i32(sc + layout.PBRT_SCENE_REGULARIZE, reg_i)
                                     match ik10 {
+                                        10 => {
+                                            let skip: i32 = lexer.pl_get_int(pl, mem.literal("skipbad"), 1)
+                                            mem.store_i32(sc_ei, (skip != 0) as i32)
+                                        }
                                         0 => {
                                             mem.store_i32(sc_ei, reg_i)
                                         }

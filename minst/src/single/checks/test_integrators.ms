@@ -1,6 +1,9 @@
 use abi.calls as ffi
 use abi.layout
 use checks.scene_files
+use formats.image_io
+use integrators.function_eval
+use integrators.report
 use integrators.simplevol
 use integrators.volpath
 use render.film_camera
@@ -8,6 +11,7 @@ use scene.parser
 use scene.scene
 use std.native as mem
 use tables.rgb2spec_init
+use tables.storage
 
 fn event_intervals() -> bool {
     if simplevol.sample_mode(0.25 as f32, 0.5 as f32, 0.0 as f32) != 0 {
@@ -132,6 +136,189 @@ fn check_cloud() -> bool {
     return volume(text, 0.4171797925793928)
 }
 
+fn report_digits() -> bool {
+    let buf = mem.stack(layout.LML_BYTE_BUF_SIZE, 8)
+    ffi.lml_buf_init(buf)
+    var valid = report.append(buf, mem.f32_from_bits(1))
+    if valid {
+        valid = ffi.lml_str_eq(mem.load_usize(buf), mem.literal("1e-45")) != 0
+    }
+    ffi.lml_buf_free(buf)
+    ffi.lml_buf_init(buf)
+    if valid {
+        valid = report.append(buf, 0.000001 as f32)
+    }
+    if valid {
+        valid = ffi.lml_str_eq(mem.load_usize(buf), mem.literal("0.000001")) != 0
+    }
+    ffi.lml_buf_free(buf)
+    return valid
+}
+
+fn bytes_equal(data: usize, count: i64, expected: usize) -> bool {
+    if count != ffi.lml_str_len(expected) as i64 {
+        return false
+    }
+    var i: usize = 0
+    while i < count as usize {
+        if mem.load_u8(data + i) != mem.load_u8(expected + i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// A libm difference in exp() can move the last bit of an FP64 estimate.
+// Compare all four Gaussian rows numerically, including their sample counts.
+fn gaussian_rows(data: usize, count: i64, expected: usize) -> bool {
+    let endp = mem.stack(8, 8)
+    let value = mem.stack(8, 8)
+    var offset: i64 = 0
+    var target = expected
+    var row: i32 = 1
+    while row <= 4 {
+        if offset + 3 > count {
+            return false
+        }
+        if mem.load_u8(data + offset as usize) as i32 != 48 + row || mem.load_u8(data + offset as usize + 1) != 32 {
+            return false
+        }
+        offset = offset + 2
+        if ffi.lml_parse_f64_slice(data + offset as usize, count - offset, endp, value) == 0 {
+            return false
+        }
+        let measured = mem.load_f64(value)
+        offset = (mem.load_usize(endp) - data) as i64
+        if offset >= count || mem.load_u8(data + offset as usize) != 10 {
+            return false
+        }
+        if ffi.lml_parse_f64(target + 2, endp, value) == 0 {
+            return false
+        }
+        if !(ffi.fabs_f64(mem.load_f64(value) - measured) < 2e-7) {
+            return false
+        }
+        target = mem.load_usize(endp) + 1
+        offset = offset + 1
+        row = row + 1
+    }
+    return count == offset
+}
+
+fn preview_check(path: usize) -> bool {
+    let image = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    if image_io.image_read(path, image) == 0 {
+        return false
+    }
+    let width = mem.load_i32(image + layout.PBRT_IMAGE_WIDTH)
+    let height = mem.load_i32(image + layout.PBRT_IMAGE_HEIGHT)
+    let left = ffi.lml_img_get_channel(image, 0, 0, 0, 3)
+    let right = ffi.lml_img_get_channel(image, 3, 0, 0, 3)
+    ffi.lml_img_free(image)
+    return width == 4 && height == 4 && left == 1.0 as f32 && right == 0.0 as f32
+}
+
+fn function_case(text: usize, expected: usize, gaussian: bool, preview: bool) -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    let output = mem.literal("build/test_tmp/function-mse.txt")
+    let override_path = mem.literal("build/test_tmp/function-override.txt")
+    let image = mem.literal("build/test_tmp/function-preview.png")
+    ffi.lml_fs_remove(output)
+    ffi.lml_fs_remove(override_path)
+    ffi.lml_fs_remove(image)
+    scene.scene_init(sc)
+    var valid = read_scene(sc, text)
+    if valid {
+        scene.apply_sampling_options(sc, -1, false)
+        valid = scene.scene_finalize(sc) != 0
+    }
+    if valid {
+        let before = mem.load_i32(storage.quiet())
+        mem.store_i32(storage.quiet(), 1)
+        let target = if preview { override_path } else { output }
+        valid = function_eval.render(sc, target) == 1
+        mem.store_i32(storage.quiet(), before)
+    }
+    scene.scene_free(sc)
+    if valid {
+        let length = mem.stack(8, 8)
+        let data = ffi.lml_fs_read_file_alloc(output, length)
+        if data == 0 {
+            valid = false
+        } else {
+            if gaussian {
+                valid = gaussian_rows(data, mem.load_i64(length), expected)
+            } else {
+                valid = bytes_equal(data, mem.load_i64(length), expected)
+            }
+            ffi.lml_free(data)
+        }
+    }
+    if valid && preview {
+        valid = ffi.lml_fs_exists(override_path) == 0 && preview_check(image)
+    }
+    ffi.lml_fs_remove(output)
+    ffi.lml_fs_remove(override_path)
+    ffi.lml_fs_remove(image)
+    return valid
+}
+
+fn unknown_integrator() -> bool {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    var valid = read_scene(sc, mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nIntegrator \"function\"\nIntegrator \"unknown-method\"\nWorldBegin\n"))
+    if valid {
+        valid = mem.load_i32(sc + layout.PBRT_SCENE_INTEGRATOR_KIND) == -1
+        let name = mem.load_usize(sc + layout.PBRT_SCENE_INTEGRATOR_NAME)
+        valid = valid && mem.load_usize(sc + layout.PBRT_SCENE_FUNCTION_NAME) == 0
+        if name == 0 {
+            valid = false
+        } else {
+            valid = valid && ffi.lml_str_eq(name, mem.literal("unknown-method")) != 0
+        }
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
+// Direct v4 function reports, 4 by 4 pixels and the default seed.
+fn report_step() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"unknown\"\nIntegrator \"function\" \"string filename\" \"build/test_tmp/function-mse.txt\" \"bool skipbad\" false \"string imagefilename\" \"build/test_tmp/function-preview.png\"\nWorldBegin\n")
+    let expected = mem.literal("1 1\n2 0.5\n3 0.33333334\n4 0.34375\n")
+    return function_case(text, expected, false, true)
+}
+
+fn report_disk() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"halton\" \"integer pixelsamples\" 12 \"string randomization\" \"owen\"\nIntegrator \"function\" \"string function\" \"disk\" \"bool skipbad\" true\nWorldBegin\n")
+    let expected = mem.literal("1 0.59516364\n6 0.03904296\n")
+    return function_case(text, expected, false, false)
+}
+
+fn report_rotatedcheckerboard() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"paddedsobol\" \"integer pixelsamples\" 6 \"string randomization\" \"owen\"\nIntegrator \"function\" \"string function\" \"rotatedcheckerboard\" \"bool skipbad\" true\nWorldBegin\n")
+    let expected = mem.literal("1 0.99982834\n2 0.56237984\n4 0.32805848\n")
+    return function_case(text, expected, false, false)
+}
+
+fn report_checkerboard() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"pmj02bn\" \"integer pixelsamples\" 5\nIntegrator \"function\" \"string function\" \"checkerboard\" \"bool skipbad\" false\nWorldBegin\n")
+    let expected = mem.literal("1 1\n2 0.5\n3 0.44444445\n4 0.34375\n5 0.34\n")
+    return function_case(text, expected, false, false)
+}
+
+fn report_diagonal() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"stratified\" \"integer xsamples\" 3 \"integer ysamples\" 3\nIntegrator \"function\" \"string function\" \"diagonal\" \"bool skipbad\" true\nWorldBegin\n")
+    let expected = mem.literal("1 1\n4 0.15625\n9 0.030864192\n")
+    return function_case(text, expected, false, false)
+}
+
+fn report_gaussian() -> bool {
+    let text = mem.literal("Film \"rgb\" \"integer xresolution\" 4 \"integer yresolution\" 4\nSampler \"independent\" \"integer pixelsamples\" 4\nIntegrator \"function\" \"string function\" \"gaussian\" \"bool skipbad\" false\nWorldBegin\n")
+    let expected = mem.literal("1 0.33141053\n2 0.17070718\n3 0.13354398\n4 0.086895056\n")
+    return function_case(text, expected, true, false)
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/delta_intervals"), event_intervals() as i32)
@@ -143,4 +330,12 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/simplevol_grid"), check_grid() as i32)
     ffi.lml_test_record(mem.literal("integrators/simplevol_area"), check_area() as i32)
     ffi.lml_test_record(mem.literal("integrators/simplevol_cloud"), check_cloud() as i32)
+    ffi.lml_test_record(mem.literal("integrators/report_digits"), report_digits() as i32)
+    ffi.lml_test_record(mem.literal("integrators/unknown_integrator"), unknown_integrator() as i32)
+    ffi.lml_test_record(mem.literal("integrators/report_step"), report_step() as i32)
+    ffi.lml_test_record(mem.literal("integrators/report_disk"), report_disk() as i32)
+    ffi.lml_test_record(mem.literal("integrators/report_rotatedcheckerboard"), report_rotatedcheckerboard() as i32)
+    ffi.lml_test_record(mem.literal("integrators/report_checkerboard"), report_checkerboard() as i32)
+    ffi.lml_test_record(mem.literal("integrators/report_diagonal"), report_diagonal() as i32)
+    ffi.lml_test_record(mem.literal("integrators/report_gaussian"), report_gaussian() as i32)
 }

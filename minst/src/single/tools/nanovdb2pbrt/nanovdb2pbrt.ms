@@ -2,6 +2,7 @@ use abi.calls as ffi
 use abi.layout
 use runtime.args_log
 use std.native as mem
+use tools.streams
 
 fn usage_exit(msg: usize) {
     let has_m: bool = msg != 0
@@ -19,39 +20,6 @@ fn die_nvdb(fname: usize, msg: usize) {
     args_log.err_value(fname)
     args_log.err_value(msg)
     ffi.lml_exit(1)
-}
-
-fn flush_stdout(buf: usize) -> i32 {
-    let len32: i32 = mem.load_i32(buf + layout.LML_BYTE_BUF_LENGTH)
-    if len32 <= 0 {
-        return 1
-    }
-    let data_value: usize = mem.load_usize(buf + layout.LML_BYTE_BUF_DATA)
-    let len64: i64 = len32 as i64
-    var off: i64 = 0
-    var exit_wr_loop: i32 = 0
-    loop {
-        if off >= len64 {
-            exit_wr_loop = 0
-            break
-        }
-        let rem: i64 = len64 - off
-        let chunk: i64 = if rem > 1073741824 { 1073741824 } else { rem }
-        let r: i64 = ffi.lml_fs_write(1, data_value + off as usize, chunk)
-        let bad_lo: bool = r <= 0
-        if bad_lo || (r > chunk) {
-            exit_wr_loop = 1
-            break
-        }
-        let off_n: i64 = off + r
-        off = off_n
-    }
-    if exit_wr_loop == 0 {
-        ffi.lml_buf_clear(buf)
-        return 1
-    }
-    ffi.lml_buf_clear(buf)
-    return 0
 }
 
 fn fmt_f64_fixed6(buf: usize, v: f64) {
@@ -542,7 +510,7 @@ pub fn entry() -> i32 {
                                 }
                                 let olen: i32 = mem.load_i32(olp)
                                 if olen >= 65536 {
-                                    let fl_ok: i32 = flush_stdout(obuf)
+                                    let fl_ok: i32 = streams.flush_stdout(obuf)
                                     if fl_ok == 0 {
                                         exit_x_loop = 2
                                         break
@@ -590,7 +558,7 @@ pub fn entry() -> i32 {
                     match exit_z_loop {
                         0 => {
                             ffi.lml_buf_push_cstr(obuf, mem.literal("]\n"))
-                            let fl_end: i32 = flush_stdout(obuf)
+                            let fl_end: i32 = streams.flush_stdout(obuf)
                             if fl_end != 0 {
                                 ffi.lml_buf_free(obuf)
                                 ffi.lml_nanovdb_free(grid)

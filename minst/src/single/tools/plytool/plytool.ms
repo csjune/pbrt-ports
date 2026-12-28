@@ -6,28 +6,7 @@ use formats.image_io
 use runtime.args_log
 use std.native as mem
 use tables.plytool_tables
-
-fn flush_fd(fd: i64, buf: usize) {
-    let len32: i32 = mem.load_i32(buf + layout.LML_BYTE_BUF_LENGTH)
-    if len32 <= 0 {
-        return
-    }
-    let data_value: usize = mem.load_usize(buf + layout.LML_BYTE_BUF_DATA)
-    let len64: i64 = len32 as i64
-    var off: i64 = 0
-    while !(off >= len64) {
-        let rem: i64 = len64 - off
-        let chunk: i64 = if rem > 1073741824 { 1073741824 } else { rem }
-        let r: i64 = ffi.lml_fs_write(fd, data_value + off as usize, chunk)
-        let bad_lo: bool = r <= 0
-        if bad_lo || (r > chunk) {
-            break
-        }
-        let off_n: i64 = off + r
-        off = off_n
-    }
-    ffi.lml_buf_clear(buf)
-}
+use tools.streams
 
 fn usage_msg2(a: usize, b: usize) {
     args_log.err_value(mem.literal("plytool: "))
@@ -540,7 +519,7 @@ fn cmd_cat(argc: i32, argv: usize) -> i32 {
         ffi.lml_buf_push_u8(obuf, 10)
         let tlen: i32 = mem.load_i32(olp)
         if tlen >= 65536 {
-            flush_fd(1, obuf)
+            streams.flush_stdout(obuf)
         }
         let ti3: i32 = ti + 3
         ti = ti3
@@ -570,7 +549,7 @@ fn cmd_cat(argc: i32, argv: usize) -> i32 {
         ffi.lml_buf_push_u8(obuf, 10)
         let qlen: i32 = mem.load_i32(olp)
         if qlen >= 65536 {
-            flush_fd(1, obuf)
+            streams.flush_stdout(obuf)
         }
         let qi4: i32 = qi + 4
         qi = qi4
@@ -594,7 +573,7 @@ fn cmd_cat(argc: i32, argv: usize) -> i32 {
         ffi.lml_buf_push_cstr(obuf, mem.literal(" ]\n"))
         let vlen: i32 = mem.load_i32(olp)
         if vlen >= 65536 {
-            flush_fd(1, obuf)
+            streams.flush_stdout(obuf)
         }
         let vi1: i32 = vi + 1
         vi = vi1
@@ -620,7 +599,7 @@ fn cmd_cat(argc: i32, argv: usize) -> i32 {
             ffi.lml_buf_push_cstr(obuf, mem.literal(" ]\n"))
             let nlen: i32 = mem.load_i32(olp)
             if nlen >= 65536 {
-                flush_fd(1, obuf)
+                streams.flush_stdout(obuf)
             }
             let ni1: i32 = ni + 1
             ni = ni1
@@ -643,13 +622,13 @@ fn cmd_cat(argc: i32, argv: usize) -> i32 {
             ffi.lml_buf_push_cstr(obuf, mem.literal(" ]\n"))
             let ulen: i32 = mem.load_i32(olp)
             if ulen >= 65536 {
-                flush_fd(1, obuf)
+                streams.flush_stdout(obuf)
             }
             let ui1: i32 = ui + 1
             ui = ui1
         }
     }
-    flush_fd(1, obuf)
+    streams.flush_stdout(obuf)
     ffi.lml_buf_free(obuf)
     ffi.lml_ply_triquad_free(mesh)
     return 0
@@ -798,7 +777,7 @@ fn cmd_info(argc: i32, argv: usize) -> i32 {
         ffi.lml_buf_push_cstr(obuf, mem.literal(", "))
         fmt_f32_compact(obuf, mxz)
         ffi.lml_buf_push_cstr(obuf, mem.literal(" ] ]\n"))
-        flush_fd(1, obuf)
+        streams.flush_stdout(obuf)
         ffi.lml_ply_triquad_free(mesh)
         let fi1: i32 = fi + 1
         fi = fi1
@@ -809,7 +788,7 @@ fn cmd_info(argc: i32, argv: usize) -> i32 {
             return 0
         }
         1 => {
-            flush_fd(1, obuf)
+            streams.flush_stdout(obuf)
             ffi.lml_buf_free(obuf)
             args_log.err_value(fname)
             args_log.err_value(mem.literal(": unable to read PLY file\n"))
@@ -999,7 +978,7 @@ fn cmd_split(argc: i32, argv: usize) -> i32 {
                 ffi.lml_buf_push_cstr(ebuf, mem.literal(": mesh has "))
                 ffi.lml_fmt_i64(ebuf, nfaces as i64)
                 ffi.lml_buf_push_cstr(ebuf, mem.literal(" faces and so has not been split up.\n"))
-                flush_fd(2, ebuf)
+                streams.flush_stderr(ebuf)
                 ffi.lml_buf_free(ebuf)
                 ffi.lml_ply_triquad_free(mesh)
                 ffi.lml_buf_free(base_buf)
@@ -1015,7 +994,7 @@ fn cmd_split(argc: i32, argv: usize) -> i32 {
             ffi.lml_buf_push_cstr(ebuf, mem.literal(" faces and will be split into "))
             ffi.lml_fmt_i64(ebuf, nm64)
             ffi.lml_buf_push_cstr(ebuf, mem.literal(" meshes.\n"))
-            flush_fd(2, ebuf)
+            streams.flush_stderr(ebuf)
             ffi.lml_buf_free(ebuf)
             let nfpm: i32 = nfaces / nmeshes
             let rem: i32 = nfaces % nmeshes

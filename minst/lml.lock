@@ -3,27 +3,27 @@
   "packages": {
     "lml/core": {
       "spec": "github:lml-pkg/lml-std@main#core",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml/fs": {
       "spec": "github:lml-pkg/lml-std@main#fs",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml/math": {
       "spec": "github:lml-pkg/lml-std@main#math",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml/thread": {
       "spec": "github:lml-pkg/lml-std@main#thread",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml/compress": {
       "spec": "github:lml-pkg/lml-std@main#compress",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml/cli": {
       "spec": "github:lml-pkg/lml-std@main#cli",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml-ext/linalg": {
       "spec": "github:lml-pkg/lml-ext@main#linalg",
@@ -51,7 +51,7 @@
     },
     "lml/net": {
       "spec": "github:lml-pkg/lml-std@main#net",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml-ext/sampling": {
       "spec": "github:lml-pkg/lml-ext@main#sampling",
@@ -71,11 +71,11 @@
     },
     "lml/test": {
       "spec": "github:lml-pkg/lml-std@main#test",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     },
     "lml/json": {
       "spec": "github:lml-pkg/lml-std@main#json",
-      "commit": "bc6e09f3a5120af5cb0fe03681871d059ecc4b7f"
+      "commit": "2f98dd65d95a4224ec5d6cff72ab724103139b52"
     }
   }
 }

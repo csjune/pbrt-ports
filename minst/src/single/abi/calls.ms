@@ -321,6 +321,8 @@ pub extern fn lml_fs_remove(arg0: ptr) -> i32
 
 pub extern fn lml_fs_seek(arg0: i64, arg1: i64, arg2: i32) -> i64
 
+pub extern fn lml_fs_std_handle(stream: i32) -> i64
+
 pub extern fn lml_fs_write(arg0: i64, arg1: ptr, arg2: i64) -> i64
 
 pub extern fn lml_fs_write_file_direct_status(arg0: ptr, arg1: ptr, arg2: i64) -> i32

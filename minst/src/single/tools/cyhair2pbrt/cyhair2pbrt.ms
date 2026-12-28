@@ -6,6 +6,7 @@ use numeric.lanes as vec
 use runtime.args_log
 use std.native as mem
 use tables.cyhair2pbrt_tables
+use tools.streams
 
 fn read_exact(fd: i64, buf: usize, n: i64) -> i32 {
     if n <= 0 {
@@ -29,39 +30,6 @@ fn read_exact(fd: i64, buf: usize, n: i64) -> i32 {
         tot = tot1
     }
     return (exit_loop == 0) as i32
-}
-
-fn flush_buf(fd: i64, buf: usize) -> i32 {
-    let len32: i32 = mem.load_i32(buf + layout.LML_BYTE_BUF_LENGTH)
-    if len32 <= 0 {
-        return 1
-    }
-    let data_value: usize = mem.load_usize(buf + layout.LML_BYTE_BUF_DATA)
-    let len64: i64 = len32 as i64
-    var off: i64 = 0
-    var exit_wr_loop: i32 = 0
-    loop {
-        if off >= len64 {
-            exit_wr_loop = 0
-            break
-        }
-        let rem: i64 = len64 - off
-        let chunk: i64 = if rem > 1073741824 { 1073741824 } else { rem }
-        let wr: i64 = ffi.lml_fs_write(fd, data_value + off as usize, chunk)
-        let bad_lo: bool = wr <= 0
-        if bad_lo || (wr > chunk) {
-            exit_wr_loop = 1
-            break
-        }
-        let off_n: i64 = off + wr
-        off = off_n
-    }
-    if exit_wr_loop == 0 {
-        ffi.lml_buf_clear(buf)
-        return 1
-    }
-    ffi.lml_buf_clear(buf)
-    return 0
 }
 
 fn fmt_f64_fixed6(buf: usize, v: f64) {
@@ -132,14 +100,6 @@ fn fmt_f64_fixed6(buf: usize, v: f64) {
         zi = zi1
     }
     ffi.lml_buf_push_cstr(buf, mem.literal(".000000"))
-}
-
-fn out_buf_flush(buf: usize) {
-    flush_buf(1, buf)
-}
-
-fn err_buf_flush(buf: usize) {
-    flush_buf(2, buf)
 }
 
 fn cyhair_free(h: usize) {
@@ -579,7 +539,11 @@ pub fn entry() -> i32 {
                         let use_stdout: bool = is_stdout != 0
                         var out_fd: i64 = 0
                         if use_stdout {
-                            out_fd = 1
+                            out_fd = streams.stdout_handle()
+                            if out_fd < 0 {
+                                args_log.err_value(mem.literal("Failed to open standard output.\n"))
+                                return 1
+                            }
                         } else {
                             let ffd: i64 = ffi.lml_fs_open(a2, 1, 420)
                             if ffd < 0 {
@@ -621,7 +585,7 @@ pub fn entry() -> i32 {
                             ffi.lml_buf_push_cstr(lbuf, mem.literal(" strands from "))
                             ffi.lml_fmt_i64(lbuf, max_strands as i64)
                             ffi.lml_buf_push_cstr(lbuf, mem.literal(" strands in the original hair data.\n"))
-                            out_buf_flush(lbuf)
+                            streams.flush_stdout(lbuf)
                             let has_seg_arr: bool = seg_arr != 0
                             var ci: i32 = 0
                             var ncurves: i64 = 0
@@ -688,7 +652,7 @@ pub fn entry() -> i32 {
                                             ffi.lml_buf_push_cstr(lbuf, mem.literal(" / "))
                                             ffi.lml_fmt_u64(lbuf, orig_ns64)
                                             ffi.lml_buf_push_cstr(lbuf, mem.literal("\n"))
-                                            out_buf_flush(lbuf)
+                                            streams.flush_stdout(lbuf)
                                         }
                                         let si64: i64 = si as i64
                                         var nseg: i32 = 0
@@ -835,7 +799,7 @@ pub fn entry() -> i32 {
                                         ffi.lml_buf_push_cstr(obuf, mem.literal(" ]\n"))
                                         let olen: i32 = mem.load_i32(obuf + layout.LML_BYTE_BUF_LENGTH)
                                         if olen >= 65536 {
-                                            let flr: i32 = flush_buf(out_fd, obuf)
+                                            let flr: i32 = streams.flush_file(out_fd, obuf)
                                             if flr == 0 {
                                                 exit_out_loop = 1
                                                 break
@@ -845,7 +809,7 @@ pub fn entry() -> i32 {
                                         oi = oi1
                                     }
                                     if exit_out_loop == 0 {
-                                        let fl_end: i32 = flush_buf(out_fd, obuf)
+                                        let fl_end: i32 = streams.flush_file(out_fd, obuf)
                                         if fl_end == 0 {
                                             visit_fail_write = true
                                         } else {
@@ -865,7 +829,7 @@ pub fn entry() -> i32 {
                                                 ffi.lml_buf_push_cstr(lbuf, mem.literal("Converted "))
                                                 ffi.lml_fmt_i64(lbuf, c_idx)
                                                 ffi.lml_buf_push_cstr(lbuf, mem.literal(" strands.\n"))
-                                                err_buf_flush(lbuf)
+                                                streams.flush_stderr(lbuf)
                                                 ffi.lml_buf_free(lbuf)
                                                 ffi.lml_free(curve_pts)
                                                 ffi.lml_free(curve_rad)

@@ -6,6 +6,7 @@ use runtime.args_log
 use std.native as mem
 use tables.pspec_tables
 use tables.samples
+use tools.streams
 
 fn hash_2i32(a: i32, b: i32) -> i64 {
     let buf: usize = mem.stack(8, 4)
@@ -884,6 +885,11 @@ pub fn pspec_generate_samples(sid: i32, npoints: i32, iter: i32, seed: i32, out_
             return 1
         }
         13 => {
+            let input = streams.stdin_handle()
+            if input < 0 {
+                args_log.error_exit(mem.literal("Unable to access standard input"))
+                return 0
+            }
             var sbi: i32 = 0
             var exit_sb_loop: i32 = 0
             loop {
@@ -899,7 +905,7 @@ pub fn pspec_generate_samples(sid: i32, npoints: i32, iter: i32, seed: i32, out_
                         break
                     }
                     let rrem: i64 = 8 - rn
-                    let rgot: i64 = ffi.lml_fs_read(0, bin8 + rn as usize, rrem)
+                    let rgot: i64 = ffi.lml_fs_read(input, bin8 + rn as usize, rrem)
                     let reof: bool = rgot <= 0
                     let rn1: i64 = rn + rgot
                     if reof {
@@ -936,7 +942,12 @@ pub fn pspec_generate_samples(sid: i32, npoints: i32, iter: i32, seed: i32, out_
             if si_in != 0 {
                 sdi = 0
             } else {
-                cr_init(pspec_tables.stdin_reader(), 0)
+                let input = streams.stdin_handle()
+                if input < 0 {
+                    args_log.error_exit(mem.literal("Unable to access standard input"))
+                    return 0
+                }
+                cr_init(pspec_tables.stdin_reader(), input)
                 mem.store_i32(pspec_tables.stdin_init(), 1)
                 sdi = 0
             }

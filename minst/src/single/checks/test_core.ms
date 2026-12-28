@@ -531,6 +531,93 @@ fn test_compact_meshes() {
     c_end()
 }
 
+// The probe camera is at (3,4,5) looking along +X. Its offset distinguishes
+// World from CameraWorld. The forward axis distinguishes Camera from both.
+fn check_render_space(path: usize, initial: i32, expected: i32) {
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    let parsed = if initial < 0 {
+        parser.parse_scene_file(path, sc)
+    } else {
+        parser.parse_scene_in_space(path, sc, initial)
+    }
+    c_check(parsed != 0)
+    if parsed != 0 {
+        let camera = sc + layout.PBRT_SCENE_CAMERA
+        let origin = codec.read_vec3f(camera + layout.PBRT_CAMERA_RENDER_ORIGIN)
+        let matrix = camera + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_MATRIX
+        let position = linalg_shims.mat4_apply_point(matrix, rec.zero_vec3f())
+        let forward = linalg_shims.mat4_apply_vec(matrix, rec.Vec3f { x: 0.0, y: 0.0, z: 1.0 })
+        if expected == parser.RENDER_WORLD {
+            c_check(origin.x == 0.0 && position.x == 3.0)
+        } else {
+            c_check(origin.x == 3.0 && position.x == 0.0)
+        }
+        if expected == parser.RENDER_CAMERA {
+            c_check(forward.x == 0.0 && forward.z == 1.0)
+        } else {
+            c_check(forward.x == 1.0 && forward.z == 0.0)
+        }
+    }
+    scene.scene_free(sc)
+}
+
+fn test_render_space() {
+    c_begin(mem.literal("core/render_coordinate_system"))
+    let path = mem.literal("build/test_tmp/render-space.pbrt")
+    c_check(parser.render_space_for_name(mem.literal("Camera")) < 0)
+    c_check(parser.render_space_for_name(mem.literal("")) < 0)
+    c_check(scene_files.write_text(path, mem.literal("LookAt 3 4 5  4 4 5  0 1 0\nCamera \"perspective\"\nFilm \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\n")) != 0)
+    check_render_space(path, -1, parser.RENDER_CAMERA_WORLD)
+    check_render_space(path, parser.render_space_for_name(mem.literal("camera")), parser.RENDER_CAMERA)
+    check_render_space(path, parser.render_space_for_name(mem.literal("world")), parser.RENDER_WORLD)
+    check_render_space(path, parser.render_space_for_name(mem.literal("cameraworld")), parser.RENDER_CAMERA_WORLD)
+    c_check(scene_files.write_text(path, mem.literal("Option \"rendercoordsys\" \"world\"\nLookAt 3 4 5  4 4 5  0 1 0\nCamera \"perspective\"\nFilm \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\n")) != 0)
+    check_render_space(path, parser.RENDER_CAMERA, parser.RENDER_WORLD)
+    c_check(scene_files.write_text(path, mem.literal("LookAt 3 4 5  4 4 5  0 1 0\nCamera \"perspective\"\nOption \"rendercoordsys\" \"world\"\nFilm \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\n")) != 0)
+    check_render_space(path, parser.RENDER_CAMERA, parser.RENDER_CAMERA)
+    ffi.lml_fs_remove(path)
+    c_end()
+}
+
+// v4 snapshots each medium's transform when the medium is declared.
+// A later Option is used by the next Camera and leaves older snapshots intact.
+fn test_render_space_declarations() {
+    c_begin(mem.literal("core/render_coordinate_declarations"))
+    let path = mem.literal("build/test_tmp/render-declarations.pbrt")
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    let probe = mem.literal("Film \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nMakeNamedMedium \"before\" \"string type\" \"homogeneous\"\nTranslate -3 0 0\nCamera \"perspective\"\nIdentity\nMakeNamedMedium \"first\" \"string type\" \"homogeneous\"\nOption \"rendercoordsys\" \"world\"\nMakeNamedMedium \"between\" \"string type\" \"homogeneous\"\nTranslate -4 0 0\nCamera \"perspective\"\nIdentity\nMakeNamedMedium \"last\" \"string type\" \"homogeneous\"\nWorldBegin\n")
+    c_check(scene_files.write_text(path, probe) != 0)
+    scene.scene_init(sc)
+    let parsed = parser.parse_scene_in_space(path, sc, parser.RENDER_CAMERA_WORLD)
+    let count = mem.load_i32(sc + layout.PBRT_SCENE_N_MEDIA)
+    c_check(parsed != 0 && count == 4)
+    if parsed != 0 && count == 4 {
+        let media = mem.load_usize(sc + layout.PBRT_SCENE_MEDIA)
+        for i in 0..4 {
+            let medium = media + i as usize * layout.PBRT_MEDIUM_SIZE
+            let matrix = medium + layout.PBRT_MEDIUM_RENDER_FROM_MEDIUM + layout.TRANSFORM_MATRIX
+            let offset = linalg_shims.mat4_apply_point(matrix, rec.zero_vec3f())
+            if i == 1 || i == 2 {
+                c_check(offset.x == -3.0)
+            } else {
+                c_check(offset.x == 0.0)
+            }
+        }
+    }
+    scene.scene_free(sc)
+    c_check(scene_files.write_text(path, mem.literal("Translate -3 0 0\nFilm \"rgb\" \"integer xresolution\" 2 \"integer yresolution\" 2\nWorldBegin\n")) != 0)
+    scene.scene_init(sc)
+    c_check(parser.parse_scene_in_space(path, sc, parser.RENDER_CAMERA) != 0)
+    let camera = sc + layout.PBRT_SCENE_CAMERA
+    let origin = codec.read_vec3f(camera + layout.PBRT_CAMERA_RENDER_ORIGIN)
+    let position = linalg_shims.mat4_apply_point(camera + layout.PBRT_CAMERA_RENDER_FROM_CAMERA + layout.TRANSFORM_MATRIX, rec.zero_vec3f())
+    c_check(origin.x == 0.0 && position.x == 0.0)
+    scene.scene_free(sc)
+    ffi.lml_fs_remove(path)
+    c_end()
+}
+
 // Test 6: .pbrt parser + LightBVH PMF sum + end-to-end 8x8 PathIntegrator render
 fn test_parser_path_e2e() {
     let sc: usize = mem.stack(layout.PBRT_SCENE_SIZE, 16)
@@ -3578,6 +3665,8 @@ pub fn test_core_all() {
     test_bsdf_all6()
     test_samplers()
     test_film_filter()
+    test_render_space()
+    test_render_space_declarations()
     test_parser_path_e2e()
     test_reg_deep_bvh()
     test_sw_tangent()

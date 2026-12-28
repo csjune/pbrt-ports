@@ -2647,20 +2647,42 @@ fn build_material(ctx: usize, type_str: usize, pl: usize) -> i32 {
     return mid
 }
 
-// v4 CameraWorld: change the origin, not the world axes. Keep the graphics
-// state and named coordinate systems in world space. Snapshot the product
-// on declaration so a later Camera never changes earlier media.
-fn update_render_space(ctx: usize) {
+pub const RENDER_CAMERA_WORLD: i32 = 0
+
+pub const RENDER_WORLD: i32 = 1
+
+pub const RENDER_CAMERA: i32 = 2
+
+// Scene options and the command line use the same case-sensitive values.
+pub fn render_space_for_name(name: usize) -> i32 {
+    if name != 0 {
+        if ffi.lml_str_eq(name, mem.literal("cameraworld")) != 0 {
+            return RENDER_CAMERA_WORLD
+        }
+        if ffi.lml_str_eq(name, mem.literal("world")) != 0 {
+            return RENDER_WORLD
+        }
+        if ffi.lml_str_eq(name, mem.literal("camera")) != 0 {
+            return RENDER_CAMERA
+        }
+    }
+    return -1
+}
+
+// A Camera fixes its frame at declaration. A later Option changes the next
+// Camera only. The graphics state and named coordinate systems stay in
+// world space, and each medium keeps its own declaration-time transform.
+fn snapshot_render_space(ctx: usize) {
     let wfr_p: usize = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_RENDER
     let cwfc_p: usize = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA
     let orig_p: usize = ctx + layout.PBRT_PARSE_CTX_RENDER_ORIGIN
     let rcs: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_RENDER_SPACE)
-    if rcs == 1 {
+    if rcs == RENDER_WORLD {
         linalg_shims.xform_identity(wfr_p)
         codec.write_vec3f(orig_p, rec.zero_vec3f())
         return
     }
-    let is_cam: bool = rcs == 2
+    let is_cam: bool = rcs == RENDER_CAMERA
     let cam_o: rec.Vec3f = linalg_shims.mat4_apply_point(cwfc_p + layout.TRANSFORM_MATRIX, rec.zero_vec3f())
     codec.write_vec3f(orig_p, cam_o)
     if is_cam {
@@ -2843,7 +2865,6 @@ fn commit_camera_film(ctx: usize) -> i32 {
     film_camera.film_set_whitebalance(sc_film, f_wb_v)
     let f_sid_v: i32 = mem.load_i32(ctx + layout.PBRT_PARSE_CTX_SENSOR_ID)
     film_camera.film_set_sensor_id(sc_film, f_sid_v)
-    update_render_space(ctx)
     render_transform(ctx, ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA, render_from_camera)
     film_camera.camera_init(sc_cam, ck, render_from_camera, cfov, w, h, clr, cfd, cs0, cs1, cm, chsw, csw0, csw1, csw2, csw3)
     let world_origin: rec.Vec3f = render_origin(ctx)
@@ -6379,24 +6400,12 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                     } else {
                                         let opt_rcs_i: i32 = ffi.lml_str_eq(opt_name, mem.literal("rendercoordsys"))
                                         if opt_rcs_i != 0 {
-                                            let rcs_val: usize = consume_string_arena(lex, arena)
-                                            if rcs_val == 0 {
+                                            let rcs_mode = render_space_for_name(consume_string_arena(lex, arena))
+                                            if rcs_mode < 0 {
                                                 exit_tok_loop = 4
                                                 break
                                             }
-                                            let rcs_cw: i32 = ffi.lml_str_eq(rcs_val, mem.literal("cameraworld"))
-                                            let rcs_w: i32 = ffi.lml_str_eq(rcs_val, mem.literal("world"))
-                                            let rcs_c: i32 = ffi.lml_str_eq(rcs_val, mem.literal("camera"))
-                                            let rcs_bcw: bool = rcs_cw != 0
-                                            let rcs_bw: bool = rcs_w != 0
-                                            let rcs_bc: bool = rcs_c != 0
-                                            if !((rcs_bcw || rcs_bw) || rcs_bc) {
-                                                exit_tok_loop = 4
-                                                break
-                                            }
-                                            let rcs_mode: i32 = if rcs_bc { 2 } else { rcs_bw as i32 }
                                             mem.store_i32(ctx + layout.PBRT_PARSE_CTX_RENDER_SPACE, rcs_mode)
-                                            update_render_space(ctx)
                                             visit_reset_arena = true
                                         } else {
                                             let opt_sd_i: i32 = ffi.lml_str_eq(opt_name, mem.literal("seed"))
@@ -6467,7 +6476,7 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
                                 let cwfc: usize = ctx + layout.PBRT_PARSE_CTX_WORLD_FROM_CAMERA
                                 mem.copy(cwfc + layout.TRANSFORM_MATRIX, ctm_cam + layout.TRANSFORM_INVERSE, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
                                 mem.copy(cwfc + layout.TRANSFORM_INVERSE, ctm_cam + layout.TRANSFORM_MATRIX, layout.SQUARE_MATRIX4_SIZE as i64 as usize)
-                                update_render_space(ctx)
+                                snapshot_render_space(ctx)
                                 let is_ortho: i32 = ffi.lml_str_eq(cam_t, mem.literal("orthographic"))
                                 let is_sph: i32 = ffi.lml_str_eq(cam_t, mem.literal("spherical"))
                                 let is_real: i32 = ffi.lml_str_eq(cam_t, mem.literal("realistic"))
@@ -7051,8 +7060,14 @@ fn parse_stream(ctx: usize, path: usize, depth: i32) -> i32 {
 }
 
 pub fn parse_scene_file(path: usize, scene_2: usize) -> i32 {
+    return parse_scene_in_space(path, scene_2, RENDER_CAMERA_WORLD)
+}
+
+// A scene Option may override this initial space while parsing the file.
+pub fn parse_scene_in_space(path: usize, scene_2: usize, initial_space: i32) -> i32 {
     let ctx: usize = mem.stack(layout.PBRT_PARSE_CTX_SIZE, 16)
     mem.fill(ctx, 0, layout.PBRT_PARSE_CTX_SIZE as i64 as usize)
+    mem.store_i32(ctx + layout.PBRT_PARSE_CTX_RENDER_SPACE, initial_space)
     let init_cs: usize = spectrum.colorspace_srgb()
     let init_ph: f32 = spectrum.colorspace_illuminant_photometric(init_cs)
     if !(init_ph > 0.0 as f32) {

@@ -209,6 +209,44 @@ fn parse_csv_f32_n(s: usize, out: usize, n: i32) -> i32 {
     return if exit_item_loop == 0 { 0 } else { is_nul as i32 }
 }
 
+fn usage() -> usize {
+    return mem.literal("usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--render-coord-sys <camera|cameraworld|world>] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene>\n")
+}
+
+// Return the '=' or string terminator after a complete option name.
+// v4 ignores case and separators in names. For an inline value, its parser
+// uses the length of the canonical name as the offset of the '='.
+fn render_space_option(arg: usize) -> usize {
+    if mem.load_u8(arg) != 45 {
+        return 0
+    }
+    let start = if mem.load_u8(arg + 1) == 45 { arg + 2 } else { arg + 1 }
+    let name = mem.literal("rendercoordsys")
+    var cursor = start
+    var expected = name
+    loop {
+        let ch = mem.load_u8(cursor)
+        if ch == 0 || ch == 61 {
+            if mem.load_u8(expected) != 0 {
+                return 0
+            }
+            if ch == 61 && cursor - start != ffi.lml_str_len(mem.literal("render-coord-sys")) as usize {
+                return 0
+            }
+            return cursor
+        }
+        cursor = cursor + 1
+        if ch == 45 || ch == 95 {
+            continue
+        }
+        let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        if lower != mem.load_u8(expected) {
+            return 0
+        }
+        expected = expected + 1
+    }
+}
+
 pub fn entry() -> i32 {
     let scene_2: usize = mem.stack(layout.PBRT_SCENE_SIZE, 32)
     let flt_copy: usize = mem.stack(layout.PBRT_FILTER_SIZE, 8)
@@ -246,6 +284,7 @@ pub fn entry() -> i32 {
     let argv: usize = ffi.lml_os_argv()
     var i: i32 = 1
     var scene_path: usize = 0
+    var render_space_name: usize = 0
     var out_ov: usize = 0
     var use_wf: i32 = 0
     var quiet: i32 = 0
@@ -272,6 +311,24 @@ pub fn entry() -> i32 {
         }
         let ip1: i32 = i + 1
         let has1: bool = ip1 < argc
+        let space_arg = render_space_option(arg)
+        if space_arg != 0 {
+            if mem.load_u8(space_arg) == 61 {
+                render_space_name = space_arg + 1
+                i = ip1
+            } else if has1 {
+                render_space_name = mem.load_usize(argv + ip1 as usize * 8)
+                i = ip1 + 1
+            } else {
+                args_log.err_value(mem.literal("pbrt: missing value after --render-coord-sys argument\n"))
+                return 1
+            }
+            if mem.load_u8(render_space_name) == 0 {
+                args_log.err_value(mem.literal("pbrt: invalid empty value for --render-coord-sys argument\n"))
+                return 1
+            }
+            continue
+        }
         let ent: i32 = ffi.lml_str_eq(arg, mem.literal("--nthreads"))
         var i_n: i32 = 0
         var sp_n: usize = 0
@@ -830,6 +887,15 @@ pub fn entry() -> i32 {
     }
     match exit_arg_loop {
         0 => {
+            var render_space = parser.RENDER_CAMERA_WORLD
+            if render_space_name != 0 {
+                render_space = parser.render_space_for_name(render_space_name)
+                if render_space < 0 {
+                    args_log.err_value(render_space_name)
+                    args_log.err_value(mem.literal(": unknown rendering coordinate system.\n"))
+                    return 1
+                }
+            }
             args_log.set_quiet(quiet)
             let nr64: i64 = mem.load_i64(n_req)
             ffi.lml_parallel_init(nr64 as i32)
@@ -864,7 +930,7 @@ pub fn entry() -> i32 {
             let has_sd: bool = sd64 >= 0
             let default_sd: i32 = if has_sd { sd64 as i32 } else { 0 }
             mem.store_i32(scene_2 + layout.PBRT_SCENE_SEED, default_sd)
-            let pok_s: i32 = parser.parse_scene_file(scene_path, scene_2)
+            let pok_s: i32 = parser.parse_scene_in_space(scene_path, scene_2, render_space)
             if pok_s == 0 {
                 args_log.err_value(mem.literal("pbrt: failed to read scene file\n"))
                 scene.scene_free(scene_2)
@@ -1093,7 +1159,7 @@ pub fn entry() -> i32 {
         }
         1 => {
             args_log.out(mem.literal("pbrt version 4 (pbrt-minst Zero-CRT)\n"))
-            args_log.out(mem.literal("usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene>\n"))
+            args_log.out(usage())
             return 0
         }
         2 => {
@@ -1102,7 +1168,7 @@ pub fn entry() -> i32 {
         }
         _ => {
             args_log.err_value(mem.literal("pbrt: invalid or missing flags\n"))
-            args_log.err_value(mem.literal("usage: pbrt [--nthreads <n>] [--spp <n>] [--outfile <file>] [--pixel <x,y>] [--pixelbounds <...>] [--cropwindow <...>] [--quick] [--quiet] [--stats] [--seed <n>] [--wavefront] [--compact-meshes|--no-compact-meshes] [--disable-pixel-jitter] [--disable-wavelength-jitter] [--disable-texture-filtering] [--disable-image-textures] [--displacement-edge-scale <s>] [--force-diffuse] [--display-server <h:p>] [--format|--upgrade|--toply] <scene>\n"))
+            args_log.err_value(usage())
             return 1
         }
     }

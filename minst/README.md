@@ -66,6 +66,39 @@ and image tests use the same format-specific numeric types in both directories.
 | `pbrt_test` | Exercise rendering, geometry, sampling, numeric, I/O and scene regression cases. |
 | `imgtool_test` | Exercise the image tools, including image comparisons and encoding. |
 
+## CPU renderer options
+
+Pass one scene per invocation. Use `pbrt --help` for the supported flags.
+The scene's integrator and `--wavefront` both run on the CPU.
+
+Choose the rendering frame with `--render-coord-sys camera`,
+`--render-coord-sys cameraworld` or `--render-coord-sys world`. The
+`--render-coord-sys=world` form also works. Values are case-sensitive.
+
+| Value | Origin | Axes |
+| --- | --- | --- |
+| `camera` | Camera position | Camera |
+| `cameraworld` (default) | Camera position | World |
+| `world` | World origin | World |
+
+The last command-line value sets the initial frame. An explicit scene directive
+such as `Option "rendercoordsys" "world"` overrides it for subsequent `Camera`
+declarations. Each camera keeps the frame selected at its declaration. A medium
+also keeps the transform in use when it was declared. The flag leaves the output
+of `--format`, `--upgrade` and `--toply` unchanged.
+
+Camera transforms are static. For different `ActiveTransform StartTime` and
+`ActiveTransform EndTime` transforms, the renderer uses the start transform
+throughout the shutter interval. Animated camera motion blur is unsupported.
+
+The Minst renderer rejects the following v4 options.
+
+- GPU and interactive rendering use `--gpu`, `--gpu-device`, `--interactive` and `--fullscreen`.
+- Pixel diagnostics and debugging use `--pixelmaterial`, `--pixelstats` and `--debugstart`.
+- Logging controls include `--log-file`, `--log-level` and `--log-utilization`.
+- Progressive output and error tracking use `--write-partial-images`,
+  `--mse-reference-image` and `--mse-reference-out`.
+
 ## Verification
 
 Both `all` and `test` build the programs, run the lml Zero-CRT link checks and

@@ -12,6 +12,7 @@ For LLVM IR work, also follow [the LL authoring rules](ll/AGENTS.md).
 
 ## Scope of accuracy renders
 
+- Reserve temperature and system load checks for performance benchmarks. Do not pause or throttle accuracy renders, builds or functional tests based on temperature or background CPU load.
 - For each implementation, review all changes since its last verified baseline, including shared code, build flags and dependencies. Render only changed implementations and, for each one, only scenes that can exercise the affected paths. Include all scenes that could be affected if a change is broad. Skip rendering for documentation-only changes.
 - Reuse verified results for unchanged pairs, including `v4/` references, when the relevant code, scene assets, precision, seed, SPP and other render settings still match. Generate missing or invalid references only for the selected comparisons. Keep applicable repeat and seed checks.
 - Report which pairs were rerendered or reused and why. Require a full matrix only when every pair is affected or the user explicitly requests it. Apply this scope to accuracy renders only. Keep the regression and FP32/FP64 checks for affected ports.

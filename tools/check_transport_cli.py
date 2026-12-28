@@ -74,14 +74,15 @@ Shape "trianglemesh" "point3 P" [-5 -5 6 5 -5 6 5 5 6 -5 5 6] "integer indices" 
         # interpolation. The wall is exactly on a checker boundary in Z.
         assert image(.375, offset=65536) == a, 'CameraWorld checker translation'
         delta = sum(abs(x - y) for x, y in zip(a, b)) / len(a)
-        assert abs(delta - .06556829) < 1e-4, ('3D checker shift', delta)
+        assert abs(delta - .06601285) < 1e-4, ('3D checker shift', delta)
+        # FP32 values from v4 at 00e1cdb0, seed 0 and 8 Sobol samples.
         # A mean shift alone can hide different cells or RGB-before-spectrum
         # mixing. Check decoded v4 FP32 colors at the Z seam and in a cell.
         checks = [
-            (a, 32, (.27076468, .05784482, .23717089)),
-            (b, 32, (.13283218, .08629030, .62779123)),
-            (image(.375, .375), 334, (.16438316, .09446035, .52578419)),
-            (image(.375, .375, 'bdpt'), 278, (.40046731, .10665636, .42273390)),
+            (a, 32, (.26581520, .05516629, .33551031)),
+            (b, 32, (.13778186, .08896887, .52945185)),
+            (image(.375, .375), 334, (.16438323, .09446042, .52578425)),
+            (image(.375, .375, 'bdpt'), 278, (.53509903, .14775755, .47564664)),
         ]
     for rgb, pixel, expected in checks:
         actual = rgb[3 * pixel:3 * pixel + 3]

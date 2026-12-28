@@ -6,6 +6,7 @@ use numeric.animated
 use numeric.float_bits
 use numeric.lanes as vec
 use numeric.linalg_shims
+use numeric.pmj
 use numeric.sampling
 use numeric.scattering
 use numeric.spectrum
@@ -2298,6 +2299,10 @@ pub fn sampler_start_pixel(samp: usize, px: i32, py: i32, sample_idx: i32, dim: 
         mem.store_i64(f4, h0_64 + (s64 * stride64))
         return
     }
+    if kind == 5 {
+        mem.store_i32(f5, if dim < 2 { 2 } else { dim })
+        return
+    }
     if kind == 3 {
         mem.store_i32(samp + layout.PBRT_SAMPLER_SCALE_X_OR_CACHE_TAG, -1)
         let cfg_sb: i32 = mem.load_i32(f3)
@@ -2463,12 +2468,6 @@ fn zsobol_get_sample_index(samp: usize, dim: i32) -> i64 {
     return idx0 | ((morton ^ mx_o) & 1)
 }
 
-fn dim_seed(seed: i32, dim: i32, extra: i32) -> i32 {
-    let b: i64 = dim as u32 as i64 | (extra as u32 as i64 << 32)
-    let h: i64 = ffi.lml_hash_u64(b, seed as u32 as i64)
-    return h as i32
-}
-
 // Hash(dimension, seed) packs two int32 arguments in order. The seed is
 // the second word of the key, not the hash function's initial value.
 fn sobol_dim_hash(dim: i32, seed: i32) -> i64 {
@@ -2622,9 +2621,10 @@ pub fn sampler_get_1d(samp: usize) -> f64 {
             let seed_m: i32 = mem.load_i32(f2)
             let px_m: i32 = mem.load_i32(f6)
             let py_m: i32 = mem.load_i32(f7)
-            let set_m: i32 = dim_seed(seed_m, dim, (py_m << 16) ^ px_m)
-            let v2_m: rec.Vec2f = sampling.get_pmj02bn_sample(set_m, sidx_m)
-            return v2_m.x
+            let spp_m = mem.load_i32(f1)
+            let hash = pixel_dim_hash(px_m, py_m, dim, seed_m)
+            let stratum = ffi.lml_permutation_element(sidx_m, spp_m, hash as i32)
+            return pmj.scalar(stratum, spp_m, px_m, py_m, dim)
         }
         6 => {
             let spp_st0: i32 = mem.load_i32(f1)
@@ -2705,9 +2705,12 @@ pub fn sampler_get_2d(samp: usize) -> rec.Vec2f {
         let seed_m: i32 = mem.load_i32(f2)
         let px_m: i32 = mem.load_i32(f6)
         let py_m: i32 = mem.load_i32(f7)
-        let set_m: i32 = dim_seed(seed_m, dim_m, (py_m << 16) ^ px_m)
-        let res_m: rec.Vec2f = sampling.get_pmj02bn_sample(set_m, sidx_m)
-        return res_m
+        var index = sidx_m
+        if dim_m / 2 >= 5 {
+            let hash = pixel_dim_hash(px_m, py_m, dim_m, seed_m)
+            index = ffi.lml_permutation_element(sidx_m, mem.load_i32(f1), hash as i32)
+        }
+        return pmj.pair(index, px_m, py_m, dim_m)
     }
     if kind == 6 {
         let dim_s2: i32 = mem.load_i32(f5)
@@ -2771,9 +2774,16 @@ fn sobol_pixel_coord(index: i64, dim: i32, scale: f64, pixel: i32) -> f64 {
     return hi
 }
 
-// Both Halton and Sobol reserve dimensions 0/1 for the unscrambled pixel sample.
+// PMJ02BN, Halton and Sobol reserve dimensions 0/1 for the unscrambled pixel sample.
 pub fn sampler_get_pixel_2d(samp: usize) -> rec.Vec2f {
     let kind: i32 = mem.load_i32(samp + layout.PBRT_SAMPLER_KIND)
+    if kind == 5 {
+        let spp = mem.load_i32(samp + layout.PBRT_SAMPLER_SPP)
+        let x = mem.load_i32(samp + layout.PBRT_SAMPLER_PIXEL_X)
+        let y = mem.load_i32(samp + layout.PBRT_SAMPLER_PIXEL_Y)
+        let index = mem.load_i32(samp + layout.PBRT_SAMPLER_SAMPLE_INDEX)
+        return pmj.pixel(spp, x, y, index)
+    }
     if kind == 2 {
         let hidx: i64 = mem.load_i64(samp + layout.PBRT_SAMPLER_INDEX)
         let sx: i32 = mem.load_i32(samp + layout.PBRT_SAMPLER_SCALE_X_OR_CACHE_TAG)

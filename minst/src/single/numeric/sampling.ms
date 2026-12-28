@@ -309,9 +309,13 @@ pub fn get_pmj02bn_sample(set_idx: i32, sample_idx: i32) -> rec.Vec2f {
     return result
 }
 
+// v4 indexes BlueNoiseTextures[texture][x][y] and normalizes with
+// a single-precision division even in a binary64 build.
 pub fn bluenoise_unorm_f32(tex_idx: i32, px: i32, py: i32) -> f32 {
-    let result: f32 = ffi.lml_bluenoise_unorm_f32(samples.bluenoise_textures(), tex_idx, px, py)
-    return result
+    let tile = (tex_idx as u32 % 48 as u32) as usize
+    let offset = tile * 16384 + (px & 127) as usize * 128 + (py & 127) as usize
+    let value = mem.load_u16(samples.bluenoise_textures() + offset * 2)
+    return (value as f32 / 65535.0 as f32) as f32
 }
 
 pub fn encode_morton2(x: i32, y: i32) -> i64 {

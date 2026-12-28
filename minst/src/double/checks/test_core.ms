@@ -2802,6 +2802,32 @@ fn test_rng_restart() {
     c_end()
 }
 
+// Direct v4 PMJ02BNSampler samples. Cover the first tile, non-power-of-four
+// counts, later dimensions that permute the sample index, and a one-pixel tile.
+fn check_pmj(spp: i32, x: i32, y: i32, index: i32, dim: i32, px: f64, py: f64, value: f64, u: f64, v: f64) {
+    let sampler = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
+    film_camera.sampler_init(sampler, 5, spp, 7)
+    film_camera.sampler_start_pixel(sampler, x, y, index, dim)
+    let pixel = film_camera.sampler_get_pixel_2d(sampler)
+    let scalar = film_camera.sampler_get_1d(sampler)
+    let pair = film_camera.sampler_get_2d(sampler)
+    let again = film_camera.sampler_get_pixel_2d(sampler)
+    c_check(pixel.x == px && pixel.y == py)
+    c_check(scalar == value && pair.x == u && pair.y == v)
+    c_check(again.x == px && again.y == py)
+}
+
+fn test_pmj_pixels() {
+    c_begin(mem.literal("core/pmj_pixel_tiles_and_dimensions"))
+    check_pmj(1, 13, 29, 0, 0, 0.48920780420303345, 0.5744082927703857, 0.4422064423561096, 0.558783769607544, 0.7486915271729231)
+    check_pmj(3, 422, 156, 2, 6, 0.6197995841503143, 0.14460226893424988, 0.6660003463427225, 0.12137208669446409, 0.5700563618447632)
+    check_pmj(5, 13, 29, 0, 0, 0.7501822412014008, 0.5789071023464203, 0.08844128847122193, 0.558783769607544, 0.7486915271729231)
+    check_pmj(17, 530, 612, 2, 11, 0.3475559130311012, 0.2817932665348053, 0.974179043489344, 0.7984801405109465, 0.8837676690891385)
+    check_pmj(4096, 90, 556, 168, 7, 0.40183826442807913, 0.5147846741601825, 0.5158197760465555, 0.23851183196529746, 0.49181387037970126)
+    check_pmj(65536, 6, 628, 9243, 6, 0.5352986024226993, 0.6270848400890827, 0.8092761022780905, 0.5111926759127527, 0.7561726600397378)
+    c_end()
+}
+
 fn test_v4_sampler_sequences() {
     let s: usize = mem.stack(layout.PBRT_SAMPLER_SIZE, 8)
     c_begin(mem.literal("core/v4_sampler_sequences"))
@@ -3807,6 +3833,7 @@ pub fn test_core_all() {
     test_triangle_incident()
     test_rng_restart()
     test_v4_sampler_sequences()
+    test_pmj_pixels()
     test_volpath_rng()
     test_sobol_sampler_simd8()
     test_glass_transport()

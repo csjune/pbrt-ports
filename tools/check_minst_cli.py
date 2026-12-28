@@ -61,13 +61,15 @@ def density_grid():
 
 
 def companions(binary, work):
-    def run(name, *args, reject=False):
+    def run(name, *args, reject=False, payload=b'', diagnostic=None):
         proc = subprocess.run([binary(name), *args], cwd=work, capture_output=True,
-                              timeout=120, text=True, encoding='utf-8', errors='replace')
+                              timeout=120, input=payload)
         if proc.returncode != (1 if reject else 0):
             raise AssertionError(f'{name} {args} returned {proc.returncode}\n'
                                  f'{proc.stdout[:500]}\n{proc.stderr[:500]}')
-        return proc.stdout
+        if diagnostic is not None:
+            assert diagnostic in proc.stderr, (name, args, proc.stderr[:500])
+        return proc.stdout.decode('utf-8')
 
     (work / 'tile.nvdb').write_bytes(density_grid())
     volume = run('nanovdb2pbrt', '--grid', 'density', 'tile.nvdb')
@@ -96,10 +98,12 @@ end_header
     strand = struct.pack('<4s4I5f88s12f', b'HAIR', 1, 4, 2, 3, .1, 0, 1, .5, 0, b'',
                          *(v for i in range(4) for v in (i, 0, 0)))
     (work / 'strand.hair').write_bytes(strand)
-    run('cyhair2pbrt', 'strand.hair', 'curves.pbrt')
+    message = b'Converted 3 strands.'
+    run('cyhair2pbrt', 'strand.hair', 'curves.pbrt', diagnostic=message)
     curves = (work / 'curves.pbrt').read_text(encoding='ascii')
     assert curves.count('Shape "curve"') == 3
     assert not re.search(r'\b(nan|inf)\b', curves, re.IGNORECASE)
+    assert run('cyhair2pbrt', 'strand.hair', '-', diagnostic=message).endswith(curves)
     (work / 'short.hair').write_bytes(strand[:4])
     run('cyhair2pbrt', 'short.hair', 'bad.pbrt', reject=True)
 
@@ -121,6 +125,21 @@ end_header
     pixels = struct.unpack('<289f', blob)
     assert all(math.isfinite(v) for v in pixels) and math.isclose(pixels[144], 8, abs_tol=1e-5)
     run('imgtool', 'info', 'missing.exr', reject=True)
+
+    # Dyadic coordinates have the same representation in both input modes.
+    points = [(i / 8, (3 * i % 8) / 8) for i in range(8)]
+    samples = {
+        'dat': ''.join(f'{x} {y}\r\n' for x, y in points).encode('ascii'),
+        'binary': b''.join(struct.pack('<ff', x, y) for x, y in points),
+    }
+    for mode, data in samples.items():
+        args = ['stdin.' + mode, '--npoints', '8', '--nsets', '1', '--resolution', '16']
+        run('pspec', *args, '--outbase', mode, payload=data)
+        run('pspec', *args, '--outbase', 'short', payload=data[:len(data) // 2],
+            reject=True, diagnostic=b'Partial point set')
+    for ext in ('txt', 'exr'):
+        expected = (work / f'dat.{ext}').read_bytes()
+        assert expected and (work / f'binary.{ext}').read_bytes() == expected
 
 
 def main():

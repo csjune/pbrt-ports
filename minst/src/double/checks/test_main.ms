@@ -238,12 +238,15 @@ fn test_fp64_all() {
     let ok_rb53: bool = rad_b53 == 5.551115123125783e-17
     let rm3_a: f64 = ffi.fabs_f64(rad_m3 - 0.31576462527421995)
     ffi.lml_test_record(mem.literal("fp64/radical_inverse_64bit"), (ok_rb53 && (rm3_a < 1e-14)) as i32)
-    ffi.lml_xform_scale_f64(1.0000002, 1.0000002, 1.0000002, cam_xf)
+    // Even a near-unit scale survives the camera-to-render transform.
+    // v4 PerspectiveCamera::GenerateRay gives z = 1.0000002 at the center.
+    let camera_scale: f64 = 1.0000002
+    ffi.lml_xform_scale_f64(camera_scale, camera_scale, camera_scale, cam_xf)
     film_camera.camera_init(cam, 0, cam_xf, 45.0, 64, 64, 0.0, 1.0, 0.0, 1.0, -1, 0, 0.0, 0.0, 0.0, 0.0)
     let cray: rec.Ray = film_camera.camera_generate_ray(cam, rec.Vec2f { x: 32.0, y: 32.0 }, rec.Vec2f { x: 0.5, y: 0.5 }, 0.0)
     let cray_l2: f64 = linalg_shims.vec3_len_sq(cray.direction)
-    let cl2_abs: f64 = ffi.fabs_f64(cray_l2 - 1.0)
-    ffi.lml_test_record(mem.literal("fp64/camera_unit_ray_tol"), (cl2_abs < 1e-14) as i32)
+    let scaled = cray.direction.z == camera_scale && cray_l2 == camera_scale * camera_scale
+    ffi.lml_test_record(mem.literal("fp64/camera_near_unit_scale"), scaled as i32)
     let dg: usize = ffi.lml_alloc_zero(112)
     let dg_rc: i32 = nanovdb.nanovdb_read_mem(fixtures.fp64_nvdb_fix(), 695, mem.literal("density"), dg)
     var nv_final: bool = false

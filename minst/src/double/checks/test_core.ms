@@ -2761,7 +2761,9 @@ fn test_raster() {
     linalg_shims.xform_scale(1.0, 1.0, 2.0, xf)
     film_camera.camera_init(cam, 0, xf, 90.0, 8, 8, 0.0, 100.0, 0.0, 1.0, -1, 0, -1.0, 1.0, -1.0, 1.0)
     let scaled: rec.Ray = film_camera.camera_generate_ray(cam, rec.Vec2f { x: 4.0, y: 4.0 }, rec.zero_vec2f(), 0.5)
-    c_check(scaled.direction.z == 1.0)
+    // PerspectiveCamera normalizes in camera space. Transforming the
+    // center ray by render-from-camera Scale(1, 1, 2) preserves that scale.
+    c_check(scaled.direction.z == 2.0)
     c_end()
 }
 

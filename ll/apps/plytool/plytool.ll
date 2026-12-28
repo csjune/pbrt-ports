@@ -12,7 +12,8 @@
 
 declare i32 @lml_os_argc()
 declare ptr @lml_os_argv()
-declare i64 @lml_fs_write(i64, ptr, i64)
+declare i64 @lml_fs_std_handle(i32)
+declare i32 @lml_fs_write_all(i64, ptr, i64, ptr captures(address_is_null))
 declare void @pbrt_out(ptr)
 declare void @pbrt_err(ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
@@ -157,38 +158,23 @@ declare void @lml_img_free(ptr)
 ; Helpers
 ; ============================================================================
 
-define internal void @flush_fd(i64 %fd, ptr %buf) nounwind {
+define internal void @flush_stream(i32 %stream, ptr %buf) nounwind {
 entry:
   %lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
-  %len32 = load i32, ptr %lp, align 4
-  %empty = icmp sle i32 %len32, 0
-  br i1 %empty, label %done, label %wr_prep
-wr_prep:
-  %dp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 0
-  %data = load ptr, ptr %dp, align 8
-  %len64 = sext i32 %len32 to i64
-  br label %wr_loop
-wr_loop:
-  %off = phi i64 [ 0, %wr_prep ], [ %off_n, %wr_adv ]
-  %wr_done = icmp sge i64 %off, %len64
-  br i1 %wr_done, label %wr_clear, label %wr_step
-wr_step:
-  %rem = sub i64 %len64, %off
-  %big = icmp sgt i64 %rem, 1073741824
-  %chunk = select i1 %big, i64 1073741824, i64 %rem
-  %p = getelementptr i8, ptr %data, i64 %off
-  %r = call i64 @lml_fs_write(i64 %fd, ptr %p, i64 %chunk)
-  %bad_lo = icmp sle i64 %r, 0
-  %bad_hi = icmp sgt i64 %r, %chunk
-  %bad = or i1 %bad_lo, %bad_hi
-  br i1 %bad, label %wr_clear, label %wr_adv
-wr_adv:
-  %off_n = add i64 %off, %r
-  br label %wr_loop
-wr_clear:
-  call void @lml_buf_clear(ptr %buf)
+  %len = load i32, ptr %lp, align 4
+  %empty = icmp sle i32 %len, 0
+  br i1 %empty, label %done, label %handle
+handle:
+  %fd = call i64 @lml_fs_std_handle(i32 %stream)
+  %valid = icmp sge i64 %fd, 0
+  br i1 %valid, label %write, label %done
+write:
+  %data = load ptr, ptr %buf, align 8
+  %length = zext i32 %len to i64
+  call i32 @lml_fs_write_all(i64 %fd, ptr %data, i64 %length, ptr null)
   br label %done
 done:
+  call void @lml_buf_clear(ptr %buf)
   ret void
 }
 
@@ -841,7 +827,7 @@ tri_body:
   %tfl = icmp sge i32 %tlen, 65536
   br i1 %tfl, label %tri_fl, label %tri_next
 tri_fl:
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   br label %tri_next
 tri_next:
   %ti3 = add i32 %ti, 3
@@ -881,7 +867,7 @@ quad_body:
   %qfl = icmp sge i32 %qlen, 65536
   br i1 %qfl, label %quad_fl, label %quad_next
 quad_fl:
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   br label %quad_next
 quad_next:
   %qi4 = add i32 %qi, 4
@@ -915,7 +901,7 @@ vp_body:
   %vfl = icmp sge i32 %vlen, 65536
   br i1 %vfl, label %vp_fl, label %vp_next
 vp_fl:
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   br label %vp_next
 vp_next:
   %vi1 = add i32 %vi, 1
@@ -952,7 +938,7 @@ vn_body:
   %nfl = icmp sge i32 %nlen, 65536
   br i1 %nfl, label %vn_fl, label %vn_next
 vn_fl:
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   br label %vn_next
 vn_next:
   %ni1 = add i32 %ni, 1
@@ -984,14 +970,14 @@ vu_body:
   %ufl = icmp sge i32 %ulen, 65536
   br i1 %ufl, label %vu_fl, label %vu_next
 vu_fl:
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   br label %vu_next
 vu_next:
   %ui1 = add i32 %ui, 1
   br label %vu_loop
 
 done:
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   call void @lml_buf_free(ptr %obuf)
   call void @lml_ply_triquad_free(ptr %mesh)
   ret i32 0
@@ -1021,7 +1007,7 @@ file_body:
   %good = icmp ne i32 %ok, 0
   br i1 %good, label %print_info, label %err_read
 err_read:
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   call void @lml_buf_free(ptr %obuf)
   call void @pbrt_err(ptr %fname)
   call void @pbrt_err(ptr @s_read_err)
@@ -1193,7 +1179,7 @@ emit_bb:
   %bc3 = call i32 @lml_buf_push_cstr(ptr %obuf, ptr @s_comma_sp)
   call void @fmt_f32_compact(ptr %obuf, float %mxz)
   %b2 = call i32 @lml_buf_push_cstr(ptr %obuf, ptr @s_inf_bb2)
-  call void @flush_fd(i64 1, ptr %obuf)
+  call void @flush_stream(i32 1, ptr %obuf)
   call void @lml_ply_triquad_free(ptr %mesh)
   br label %file_next
 
@@ -1420,7 +1406,7 @@ emit_nosplit:
   %nf64 = sext i32 %nfaces to i64
   call void @lml_fmt_i64(ptr %ebuf, i64 %nf64)
   %e2 = call i32 @lml_buf_push_cstr(ptr %ebuf, ptr @s_split_n1)
-  call void @flush_fd(i64 2, ptr %ebuf)
+  call void @flush_stream(i32 2, ptr %ebuf)
   call void @lml_buf_free(ptr %ebuf)
   call void @lml_ply_triquad_free(ptr %mesh)
   call void @lml_buf_free(ptr %base_buf)
@@ -1439,7 +1425,7 @@ do_split:
   %e5 = call i32 @lml_buf_push_cstr(ptr %ebuf, ptr @s_split_y1)
   call void @lml_fmt_i64(ptr %ebuf, i64 %nm64)
   %e6 = call i32 @lml_buf_push_cstr(ptr %ebuf, ptr @s_split_y2)
-  call void @flush_fd(i64 2, ptr %ebuf)
+  call void @flush_stream(i32 2, ptr %ebuf)
   call void @lml_buf_free(ptr %ebuf)
 
   %nfpm = sdiv i32 %nfaces, %nmeshes

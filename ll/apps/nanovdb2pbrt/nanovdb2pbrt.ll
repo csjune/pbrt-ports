@@ -16,7 +16,8 @@ declare i32 @lml_nanovdb_accessor_error(ptr)
 
 declare i32 @lml_os_argc()
 declare ptr @lml_os_argv()
-declare i64 @lml_fs_write(i64, ptr, i64)
+declare i64 @lml_fs_std_handle(i32)
+declare i32 @lml_fs_write_all(i64, ptr, i64, ptr captures(address_is_null))
 declare void @pbrt_err(ptr)
 declare i32 @lml_parse_i64(ptr, ptr, ptr)
 declare void @lml_fmt_i64(ptr, i64)
@@ -114,39 +115,24 @@ entry:
 define internal i32 @flush_stdout(ptr %buf) nounwind {
 entry:
   %lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
-  %len32 = load i32, ptr %lp, align 4
-  %empty = icmp sle i32 %len32, 0
-  br i1 %empty, label %ret_ok, label %wr_prep
-wr_prep:
-  %dp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 0
-  %data = load ptr, ptr %dp, align 8
-  %len64 = sext i32 %len32 to i64
-  br label %wr_loop
-wr_loop:
-  %off = phi i64 [ 0, %wr_prep ], [ %off_n, %wr_adv ]
-  %done = icmp sge i64 %off, %len64
-  br i1 %done, label %wr_ok, label %wr_step
-wr_step:
-  %rem = sub i64 %len64, %off
-  %big = icmp sgt i64 %rem, 1073741824
-  %chunk = select i1 %big, i64 1073741824, i64 %rem
-  %ptr_c = getelementptr i8, ptr %data, i64 %off
-  %r = call i64 @lml_fs_write(i64 1, ptr %ptr_c, i64 %chunk)
-  %bad_lo = icmp sle i64 %r, 0
-  %bad_hi = icmp sgt i64 %r, %chunk
-  %bad = or i1 %bad_lo, %bad_hi
-  br i1 %bad, label %wr_fail, label %wr_adv
-wr_adv:
-  %off_n = add i64 %off, %r
-  br label %wr_loop
-wr_ok:
+  %len = load i32, ptr %lp, align 4
+  %empty = icmp sle i32 %len, 0
+  br i1 %empty, label %done, label %handle
+handle:
+  %fd = call i64 @lml_fs_std_handle(i32 1)
+  %valid = icmp sge i64 %fd, 0
+  br i1 %valid, label %write, label %done
+write:
+  %data = load ptr, ptr %buf, align 8
+  %length = zext i32 %len to i64
+  %status = call i32 @lml_fs_write_all(i64 %fd, ptr %data, i64 %length, ptr null)
+  %ok = icmp eq i32 %status, 1
+  br label %done
+done:
+  %success = phi i1 [ true, %entry ], [ false, %handle ], [ %ok, %write ]
   call void @lml_buf_clear(ptr %buf)
-  ret i32 1
-wr_fail:
-  call void @lml_buf_clear(ptr %buf)
-  ret i32 0
-ret_ok:
-  ret i32 1
+  %result = zext i1 %success to i32
+  ret i32 %result
 }
 
 define internal void @fmt_f64_fixed6(ptr %buf, double %v) nounwind {

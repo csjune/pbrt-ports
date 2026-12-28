@@ -18,6 +18,7 @@ declare i32 @llvm.cttz.i32(i32, i1)
 declare double @llvm.sqrt.f64(double)
 
 declare i64 @lml_fs_open(ptr, i32, i32)
+declare i64 @lml_fs_std_handle(i32)
 declare i64 @lml_fs_read(i64, ptr, i64)
 declare i32 @lml_fs_close(i64)
 declare i64 @lml_murmur_hash64a(ptr, i64, i64)
@@ -60,6 +61,7 @@ declare void @pbrt_error_exit(ptr)
 
 @s_dot = private unnamed_addr constant [2 x i8] c".\00", align 1
 @s_pts_pfx = private unnamed_addr constant [5 x i8] c"pts-\00", align 1
+@s_err_stdin = private unnamed_addr constant [32 x i8] c"Unable to access standard input\00", align 1
 @s_err_partial = private unnamed_addr constant [52 x i8] c"Partial point set provided in standard input at EOF\00", align 1
 @s_err_nocwd = private unnamed_addr constant [43 x i8] c"No *.dat files found in current directory.\00", align 1
 @s_err_opendir = private unnamed_addr constant [25 x i8] c"unable to open directory\00", align 1
@@ -1280,7 +1282,12 @@ sz_done:
 
 ; --- 13: stdin.binary ---
 s_stdin_bin:
-  br label %sb_loop
+  %sb_fd = call i64 @lml_fs_std_handle(i32 0)
+  %sb_bad = icmp slt i64 %sb_fd, 0
+  br i1 %sb_bad, label %bad_stdin, label %sb_loop
+bad_stdin:
+  call void @pbrt_error_exit(ptr @s_err_stdin)
+  unreachable
 sb_loop:
   %sbi = phi i32 [ 0, %s_stdin_bin ], [ %sbi1, %sb_store ]
   %sbm = icmp slt i32 %sbi, %npoints
@@ -1294,7 +1301,7 @@ sb_rloop:
 sb_rstep:
   %rrem = sub i64 8, %rn
   %rdst = getelementptr [8 x i8], ptr %bin8, i64 0, i64 %rn
-  %rgot = call i64 @lml_fs_read(i64 0, ptr %rdst, i64 %rrem)
+  %rgot = call i64 @lml_fs_read(i64 %sb_fd, ptr %rdst, i64 %rrem)
   %reof = icmp sle i64 %rgot, 0
   %rn1 = add i64 %rn, %rgot
   br i1 %reof, label %sb_eof, label %sb_rloop
@@ -1327,11 +1334,15 @@ s_stdin_dat:
   %is_si = icmp ne i32 %si_in, 0
   br i1 %is_si, label %sd_loop, label %sd_init
 sd_init:
-  call void @cr_init(ptr @g_stdin_reader, i64 0)
+  %sd_fd = call i64 @lml_fs_std_handle(i32 0)
+  %sd_bad = icmp slt i64 %sd_fd, 0
+  br i1 %sd_bad, label %bad_stdin, label %sd_open
+sd_open:
+  call void @cr_init(ptr @g_stdin_reader, i64 %sd_fd)
   store i32 1, ptr @g_stdin_init, align 4
   br label %sd_loop
 sd_loop:
-  %sdi = phi i32 [ 0, %s_stdin_dat ], [ 0, %sd_init ], [ %sdi1, %sd_store ]
+  %sdi = phi i32 [ 0, %s_stdin_dat ], [ 0, %sd_open ], [ %sdi1, %sd_store ]
   %sdm = icmp slt i32 %sdi, %npoints
   br i1 %sdm, label %sd_scan, label %sd_hash
 sd_scan:

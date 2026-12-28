@@ -21,7 +21,8 @@ declare i32 @lml_os_argc()
 declare ptr @lml_os_argv()
 declare i64 @lml_fs_open(ptr, i32, i32)
 declare i64 @lml_fs_read(i64, ptr, i64)
-declare i64 @lml_fs_write(i64, ptr, i64)
+declare i64 @lml_fs_std_handle(i32)
+declare i32 @lml_fs_write_all(i64, ptr, i64, ptr captures(address_is_null))
 declare i32 @lml_fs_close(i64)
 declare void @pbrt_out(ptr)
 declare void @pbrt_err(ptr)
@@ -141,39 +142,22 @@ fail:
 define internal i32 @flush_buf(i64 %fd, ptr %buf) nounwind {
 entry:
   %lp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 1
-  %len32 = load i32, ptr %lp, align 4
-  %empty = icmp sle i32 %len32, 0
-  br i1 %empty, label %ret_ok, label %wr_prep
-wr_prep:
-  %dp = getelementptr %struct.LmlByteBuf, ptr %buf, i64 0, i32 0
-  %data = load ptr, ptr %dp, align 8
-  %len64 = sext i32 %len32 to i64
-  br label %wr_loop
-wr_loop:
-  %off = phi i64 [ 0, %wr_prep ], [ %off_n, %wr_adv ]
-  %done = icmp sge i64 %off, %len64
-  br i1 %done, label %wr_ok, label %wr_step
-wr_step:
-  %rem = sub i64 %len64, %off
-  %big = icmp sgt i64 %rem, 1073741824
-  %chunk = select i1 %big, i64 1073741824, i64 %rem
-  %ptr_c = getelementptr i8, ptr %data, i64 %off
-  %wr = call i64 @lml_fs_write(i64 %fd, ptr %ptr_c, i64 %chunk)
-  %bad_lo = icmp sle i64 %wr, 0
-  %bad_hi = icmp sgt i64 %wr, %chunk
-  %bad = or i1 %bad_lo, %bad_hi
-  br i1 %bad, label %wr_fail, label %wr_adv
-wr_adv:
-  %off_n = add i64 %off, %wr
-  br label %wr_loop
-wr_ok:
+  %len = load i32, ptr %lp, align 4
+  %empty = icmp sle i32 %len, 0
+  %bad = icmp slt i64 %fd, 0
+  %skip = or i1 %empty, %bad
+  br i1 %skip, label %done, label %write
+write:
+  %data = load ptr, ptr %buf, align 8
+  %length = zext i32 %len to i64
+  %status = call i32 @lml_fs_write_all(i64 %fd, ptr %data, i64 %length, ptr null)
+  %ok = icmp eq i32 %status, 1
+  br label %done
+done:
+  %success = phi i1 [ %empty, %entry ], [ %ok, %write ]
   call void @lml_buf_clear(ptr %buf)
-  ret i32 1
-wr_fail:
-  call void @lml_buf_clear(ptr %buf)
-  ret i32 0
-ret_ok:
-  ret i32 1
+  %result = zext i1 %success to i32
+  ret i32 %result
 }
 
 define internal void @fmt_f64_fixed6(ptr %buf, double %v) nounwind {
@@ -283,13 +267,15 @@ z_done:
 
 define internal void @out_buf_flush(ptr %buf) nounwind {
 entry:
-  %r = call i32 @flush_buf(i64 1, ptr %buf)
+  %fd = call i64 @lml_fs_std_handle(i32 1)
+  %r = call i32 @flush_buf(i64 %fd, ptr %buf)
   ret void
 }
 
 define internal void @err_buf_flush(ptr %buf) nounwind {
 entry:
-  %r = call i32 @flush_buf(i64 2, ptr %buf)
+  %fd = call i64 @lml_fs_std_handle(i32 2)
+  %r = call i32 @flush_buf(i64 %fd, ptr %buf)
   ret void
 }
 
@@ -866,7 +852,11 @@ open_out:
   %user_thk = phi float [ 1.0, %chk_a4 ], [ %thk_parsed, %a4_ok ]
   %is_stdout = call i32 @lml_str_eq(ptr %a2, ptr @s_dash)
   %use_stdout = icmp ne i32 %is_stdout, 0
-  br i1 %use_stdout, label %do_load, label %open_file
+  br i1 %use_stdout, label %borrow_stdout, label %open_file
+borrow_stdout:
+  %stdout_fd = call i64 @lml_fs_std_handle(i32 1)
+  %no_stdout = icmp slt i64 %stdout_fd, 0
+  br i1 %no_stdout, label %fail_open_out, label %do_load
 open_file:
   %ffd = call i64 @lml_fs_open(ptr %a2, i32 1, i32 420)
   %bad_out = icmp slt i64 %ffd, 0
@@ -877,7 +867,7 @@ fail_open_out:
   ret i32 1
 
 do_load:
-  %out_fd = phi i64 [ 1, %open_out ], [ %ffd, %open_file ]
+  %out_fd = phi i64 [ %stdout_fd, %borrow_stdout ], [ %ffd, %open_file ]
   ; Zero-init hair struct
   store %struct.CyHair zeroinitializer, ptr %hair, align 8
   %hf_ds0 = getelementptr %struct.CyHair, ptr %hair, i64 0, i32 9

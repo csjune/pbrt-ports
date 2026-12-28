@@ -27,27 +27,27 @@
     },
     "lml-ext/linalg": {
       "spec": "github:lml-pkg/lml-ext@main#linalg",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/color": {
       "spec": "github:lml-pkg/lml-ext@main#color",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/img": {
       "spec": "github:lml-pkg/lml-ext@main#img",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/exr": {
       "spec": "github:lml-pkg/lml-ext@main#exr",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/imgproc": {
       "spec": "github:lml-pkg/lml-ext@main#imgproc",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/ply": {
       "spec": "github:lml-pkg/lml-ext@main#ply",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml/net": {
       "spec": "github:lml-pkg/lml-std@main#net",
@@ -55,19 +55,19 @@
     },
     "lml-ext/sampling": {
       "spec": "github:lml-pkg/lml-ext@main#sampling",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/nanovdb": {
       "spec": "github:lml-pkg/lml-ext@main#nanovdb",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/ptex": {
       "spec": "github:lml-pkg/lml-ext@main#ptex",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml-ext/mesh": {
       "spec": "github:lml-pkg/lml-ext@main#mesh",
-      "commit": "f171acd8637eea504e48f4e7940588389c20093a"
+      "commit": "9d4cfea8ec798c17930e4b4e435b9a60edc06aeb"
     },
     "lml/test": {
       "spec": "github:lml-pkg/lml-std@main#test",

@@ -1834,6 +1834,7 @@ pub fn camera_init(cam: usize, kind: i32, render_from_cam: usize, fov_deg: f64, 
     let f13: usize = cam + layout.PBRT_CAMERA_RES_Y
     let f14: usize = cam + layout.PBRT_CAMERA_MEDIUM_ID
     mem.store_i32(cam + layout.PBRT_CAMERA_KIND, kind)
+    mem.store_i32(cam + layout.PBRT_CAMERA_HAS_SCREEN_WINDOW, has_sw)
     mem.store_usize(cam + layout.PBRT_CAMERA_MOTION, 0)
     codec.write_vec3f(cam + layout.PBRT_CAMERA_RENDER_ORIGIN, rec.zero_vec3f())
     let xf: rec.Transform = codec.read_transform(render_from_cam)

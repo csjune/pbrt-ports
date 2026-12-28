@@ -366,6 +366,25 @@ fn differential_and_vertices() -> bool {
     return valid
 }
 
+fn explicit_window_resize() -> bool {
+    // Coinciding with the original film aspect does not make the requested
+    // projection implicit. Rebuilding the film must preserve its extent.
+    let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
+    scene.scene_init(sc)
+    let src = mem.literal("Film \"rgb\" \"integer xresolution\" 24 \"integer yresolution\" 16\nCamera \"perspective\" \"float screenwindow\" [-1.5 1.5 -1 1]\nWorldBegin\nLightSource \"infinite\"\n")
+    var valid = read_scene(sc, src)
+    if valid {
+        let film = sc + layout.PBRT_SCENE_FILM
+        camera.film_free(film)
+        mem.store_i32(film + layout.PBRT_FILM_WIDTH, 16)
+        valid = scene.scene_finalize(sc) != 0
+        let cam = codec.read_pbrt_camera(sc + layout.PBRT_SCENE_CAMERA)
+        valid = valid && cam.has_screen_window == 1 && cam.screen_x0 == -1.5 && cam.screen_x1 == 1.5
+    }
+    scene.scene_free(sc)
+    return valid
+}
+
 fn camera_vertex(sc: usize, ray: rec.Ray, has_density: bool) -> bool {
     let film = sc + layout.PBRT_SCENE_FILM
     let cam = sc + layout.PBRT_SCENE_CAMERA
@@ -526,5 +545,6 @@ pub fn test_motion_all() {
     ffi.lml_test_record(mem.literal("motion/differential_and_vertices"), differential_and_vertices() as i32)
     ffi.lml_test_record(mem.literal("motion/scaled_camera_importance"), scaled_camera_importance() as i32)
     ffi.lml_test_record(mem.literal("motion/realistic_motion"), realistic_motion() as i32)
+    ffi.lml_test_record(mem.literal("motion/explicit_window_resize"), explicit_window_resize() as i32)
     ffi.lml_test_record(mem.literal("motion/camera_kinds"), camera_kinds() as i32)
 }

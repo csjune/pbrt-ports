@@ -905,11 +905,12 @@ pub fn write_pbrt_cam_min_diff(address: usize, value: rec.PbrtCamMinDiff) {
 }
 
 pub fn read_pbrt_camera(address: usize) -> rec.PbrtCamera {
-    return rec.PbrtCamera { kind: mem.load_i32(address), motion: mem.load_usize(address + 8), render_from_camera: read_transform(address + 16), fov: mem.load_f32(address + 144), tan_half_fov: mem.load_f32(address + 148), screen_x0: mem.load_f32(address + 152), screen_x1: mem.load_f32(address + 156), screen_y0: mem.load_f32(address + 160), screen_y1: mem.load_f32(address + 164), lens_radius: mem.load_f32(address + 168), focal_distance: mem.load_f32(address + 172), shutter_open: mem.load_f32(address + 176), shutter_close: mem.load_f32(address + 180), res_x: mem.load_i32(address + 184), res_y: mem.load_i32(address + 188), medium_id: mem.load_i32(address + 192), render_origin: read_vec3f(address + 196) }
+    return rec.PbrtCamera { kind: mem.load_i32(address), has_screen_window: mem.load_i32(address + 4), motion: mem.load_usize(address + 8), render_from_camera: read_transform(address + 16), fov: mem.load_f32(address + 144), tan_half_fov: mem.load_f32(address + 148), screen_x0: mem.load_f32(address + 152), screen_x1: mem.load_f32(address + 156), screen_y0: mem.load_f32(address + 160), screen_y1: mem.load_f32(address + 164), lens_radius: mem.load_f32(address + 168), focal_distance: mem.load_f32(address + 172), shutter_open: mem.load_f32(address + 176), shutter_close: mem.load_f32(address + 180), res_x: mem.load_i32(address + 184), res_y: mem.load_i32(address + 188), medium_id: mem.load_i32(address + 192), render_origin: read_vec3f(address + 196) }
 }
 
 pub fn write_pbrt_camera(address: usize, value: rec.PbrtCamera) {
     mem.store_i32(address, value.kind)
+    mem.store_i32(address + 4, value.has_screen_window)
     mem.store_usize(address + 8, value.motion)
     write_transform(address + 16, value.render_from_camera)
     mem.store_f32(address + 144, value.fov)

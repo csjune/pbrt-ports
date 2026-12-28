@@ -1145,6 +1145,7 @@ pub fn zero_pbrt_cam_min_diff() -> PbrtCamMinDiff {
 
 pub type PbrtCamera {
     pub kind: i32
+    pub has_screen_window: i32
     pub motion: usize
     pub render_from_camera: Transform
     pub fov: f64
@@ -1164,7 +1165,7 @@ pub type PbrtCamera {
 }
 
 pub fn zero_pbrt_camera() -> PbrtCamera {
-    return PbrtCamera { kind: 0, motion: 0, render_from_camera: zero_transform(), fov: 0.0, tan_half_fov: 0.0, screen_x0: 0.0, screen_x1: 0.0, screen_y0: 0.0, screen_y1: 0.0, lens_radius: 0.0, focal_distance: 0.0, shutter_open: 0.0, shutter_close: 0.0, res_x: 0, res_y: 0, medium_id: 0, render_origin: zero_vec3f() }
+    return PbrtCamera { kind: 0, has_screen_window: 0, motion: 0, render_from_camera: zero_transform(), fov: 0.0, tan_half_fov: 0.0, screen_x0: 0.0, screen_x1: 0.0, screen_y0: 0.0, screen_y1: 0.0, lens_radius: 0.0, focal_distance: 0.0, shutter_open: 0.0, shutter_close: 0.0, res_x: 0, res_y: 0, medium_id: 0, render_origin: zero_vec3f() }
 }
 
 pub type PbrtFilm {

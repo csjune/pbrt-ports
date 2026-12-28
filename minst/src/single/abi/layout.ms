@@ -878,6 +878,7 @@ pub const PBRT_BVH_KDTREE: usize = 104
 pub const PBRT_BVH_SIZE: usize = 112
 
 pub const PBRT_CAMERA_KIND: usize = 0
+pub const PBRT_CAMERA_HAS_SCREEN_WINDOW: usize = 4
 pub const PBRT_CAMERA_MOTION: usize = 8
 pub const PBRT_CAMERA_RENDER_FROM_CAMERA: usize = 16
 pub const PBRT_CAMERA_FOV: usize = 144

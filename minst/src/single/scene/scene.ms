@@ -835,35 +835,11 @@ pub fn scene_finalize(sc: usize) -> i32 {
         let cfd: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_FOCAL_DISTANCE)
         let cs0: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SHUTTER_OPEN)
         let cs1: f32 = mem.load_f32(cam + layout.PBRT_CAMERA_SHUTTER_CLOSE)
-        let orx: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_X)
-        let ory: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_RES_Y)
         let cm: i32 = mem.load_i32(cam + layout.PBRT_CAMERA_MEDIUM_ID)
         let oorig: rec.Vec3f = codec.read_vec3f(corig_p)
-        let orx_p: bool = orx > 0
-        let ory_p: bool = ory > 0
-        let orxc: i32 = if orx_p { orx } else { 1 }
-        let oryc: i32 = if ory_p { ory } else { 1 }
-        let oasp: f32 = orxc as f32 / oryc as f32
-        let ogt1: bool = oasp > 1.0 as f32
-        let onasp: f32 = -oasp
-        let oinva: f32 = 1.0 as f32 / oasp
-        let oninva: f32 = -oinva
-        let dx0: f32 = if ogt1 { onasp } else { -1.0 as f32 }
-        let dx1: f32 = if ogt1 { oasp } else { 1.0 as f32 }
-        let dy0: f32 = if ogt1 { -1.0 as f32 } else { oninva }
-        let dy1: f32 = if ogt1 { 1.0 as f32 } else { oinva }
-        let ed0: bool = osw0 == dx0
-        let ed1: bool = osw1 == dx1
-        let ed2: bool = osw2 == dy0
-        let ed3: bool = osw3 == dy1
-        let ed01: bool = ed0 && ed1
-        let is_def_sw: bool = ed01 && (ed2 && ed3)
-        let z0: bool = osw0 == 0.0 as f32
-        let z1: bool = osw1 == 0.0 as f32
-        let z2: bool = osw2 == 0.0 as f32
-        let z3: bool = osw3 == 0.0 as f32
-        let z01: bool = z0 && z1
-        let has_sw: i32 = if is_def_sw || (z01 && (z2 && z3)) { 0 } else { 1 }
+        // A declared window may equal the old film's default by coincidence.
+        // Only an implicit projection follows a change in aspect ratio.
+        let has_sw = mem.load_i32(cam + layout.PBRT_CAMERA_HAS_SCREEN_WINDOW)
         film_camera.camera_init(cam, ck, cam + layout.PBRT_CAMERA_RENDER_FROM_CAMERA, cfov, w, h, clr, cfd, cs0, cs1, cm, has_sw, osw0, osw1, osw2, osw3)
         codec.write_vec3f(corig_p, oorig)
         mem.store_usize(cam + layout.PBRT_CAMERA_MOTION, motion)

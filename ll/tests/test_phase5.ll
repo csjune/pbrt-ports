@@ -152,6 +152,7 @@ declare void @pbrt_medium_iter_init(ptr, %struct.Vec3f, %struct.Vec3f, float, <4
 declare %struct.MajorantSeg @pbrt_medium_iter_next(ptr)
 
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+declare i32 @test_write_scene(ptr, ptr)
 declare void @pbrt_scene_init(ptr)
 declare void @pbrt_scene_free(ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
@@ -897,7 +898,7 @@ entry:
   call void @p5_begin(ptr @n_p5_5)
   call void @pbrt_colorspace_init_builtins()
 
-  %w_ok = call i32 @pbrt_write_entire_file(ptr @s_vol_path, ptr @s_vol_scene, i64 655)
+  %w_ok = call i32 @test_write_scene(ptr @s_vol_path, ptr @s_vol_scene)
   %ok0 = icmp ne i32 %w_ok, 0
   call void @p5_chk(i1 %ok0)
 
@@ -1179,7 +1180,7 @@ run_dda:
   ; Also verify MakeNamedMedium after LookAt re-inverts m to match v4 RenderFromObject:
   ; LookAt 0 1.6 -5  0 0.95 0.5  0 1 0 => mInv[1][3] == 0x3fcccccc (1070386380), not 0x3fcccccd.
   call void @pbrt_scene_init(ptr %sc_m)
-  %w_ok = call i32 @pbrt_write_entire_file(ptr @s_vol_path, ptr @s_p5_scatter, i64 481)
+  %w_ok = call i32 @test_write_scene(ptr @s_vol_path, ptr @s_p5_scatter)
   %p_ok = call i32 @pbrt_parse_scene_file(ptr @s_vol_path, ptr %sc_m)
   %wp_ok0 = icmp ne i32 %w_ok, 0
   %wp_ok1 = icmp ne i32 %p_ok, 0

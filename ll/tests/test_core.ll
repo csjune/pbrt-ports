@@ -189,6 +189,7 @@ declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
 declare void @lml_img_free(ptr)
 
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+declare i32 @lml_str_len(ptr)
 declare i32 @lml_fs_remove(ptr)
 declare void @pbrt_lex_init(ptr, ptr, i64)
 declare void @pbrt_lex_free(ptr)
@@ -245,7 +246,9 @@ declare i64 @lml_hash_u64(i64, i64)
 @s_556_empty = private unnamed_addr constant [1 x i8] c"\00", align 1
 @s_556_cyc_a = private unnamed_addr constant [36 x i8] c"Include \22test_pbrt_556_cyc_a.pbrt\22\0A\00", align 1
 @s_556_cyc_b = private unnamed_addr constant [38 x i8] c"Include \22./test_pbrt_556_cyc_c.pbrt\22\0A\00", align 1
-@s_556_cyc_c = private unnamed_addr constant [53 x i8] c"Include \22..build/test_tmp/test_pbrt_556_cyc_b.pbrt\22\0A\00", align 1
+@s_556_cyc_c = private unnamed_addr constant [48 x i8] c"Include \22../test_tmp/test_pbrt_556_cyc_b.pbrt\22\0A\00", align 1
+@s_556_leaf = private unnamed_addr constant [8 x i8] c"# leaf\0A\00", align 1
+@s_556_chain = private unnamed_addr constant [38 x i8] c"Include \22./test_pbrt_556_cyc_a.pbrt\22\0A\00", align 1
 @s_556_pl = private unnamed_addr constant [255 x i8] c"\22integer vals\22 [ -2147483648 2147483647 0 -1 ] \22integer bad_i\22 [ + - 2147483648 -2147483649 ] \22float fvals\22 [ 10000000000 ] \22bool b_ok\22 [ true false ] \22bool b_bad\22 [ 123 \22nope\22 ] \22bool b_sbad\22 123 \22integer i_sbad\22 -2147483649 \22integer i_smin\22 -2147483648\00", align 1
 @k_556_vals = private unnamed_addr constant [5 x i8] c"vals\00", align 1
 @k_556_bad_i = private unnamed_addr constant [6 x i8] c"bad_i\00", align 1
@@ -269,6 +272,15 @@ declare i64 @lml_hash_u64(i64, i64)
 
 @k_mini_path = private unnamed_addr constant [35 x i8] c"build/test_tmp/test_pbrt_mini.pbrt\00", align 1
 @k_mini_scene = private unnamed_addr constant [512 x i8] c"LookAt 0 1 3  0 1 0  0 1 0\0ACamera \22perspective\22 \22float fov\22 45\0ASampler \22zsobol\22 \22integer pixelsamples\22 8\0AIntegrator \22path\22 \22integer maxdepth\22 4 \22string lightsampler\22 \22bvh\22\0AFilm \22rgb\22 \22integer xresolution\22 8 \22integer yresolution\22 8\0AWorldBegin\0ALightSource \22point\22 \22point3 from\22 [ 0 2.5 1.5 ] \22rgb I\22 [ 12 12 12 ]\0ALightSource \22infinite\22 \22rgb L\22 [ 0.2 0.2 0.2 ]\0AMaterial \22diffuse\22 \22rgb reflectance\22 [ 0.7 0.5 0.3 ]\0AShape \22trianglemesh\22 \22point3 P\22 [ -2 0 -2 2 0 -2 2 3 -2 -2 3 -2 ] \22integer indices\22 [ 0 1 2 0 2 3 ]\0A\00", align 1
+
+; Write a NUL-terminated scene fixture without its terminator.
+define i32 @test_write_scene(ptr %file, ptr %text) nounwind {
+entry:
+  %n = call i32 @lml_str_len(ptr %text)
+  %len = zext i32 %n to i64
+  %written = call i32 @pbrt_write_entire_file(ptr %file, ptr %text, i64 %len)
+  ret i32 %written
+}
 
 define internal void @c_begin(ptr %name) nounwind {
 entry:
@@ -1028,7 +1040,7 @@ entry:
   %img = alloca %struct.PbrtImage, align 8
   call void @c_begin(ptr @n_c6)
 
-  %wrc = call i32 @pbrt_write_entire_file(ptr @k_mini_path, ptr @k_mini_scene, i64 511)
+  %wrc = call i32 @test_write_scene(ptr @k_mini_path, ptr @k_mini_scene)
   %w_ok = icmp ne i32 %wrc, 0
   call void @c_check(i1 %w_ok)
 
@@ -2305,7 +2317,7 @@ entry:
   call void @c_begin(ptr @n_image_coords)
   call void @pbrt_scene_init(ptr %sc)
   %wm = call i32 @pbrt_write_entire_file(ptr @k_image_map_path, ptr @k_cc_map, i64 16)
-  %wr = call i32 @pbrt_write_entire_file(ptr @k_image_coords_path, ptr @k_image_coords, i64 410)
+  %wr = call i32 @test_write_scene(ptr @k_image_coords_path, ptr @k_image_coords)
   %pr = call i32 @pbrt_parse_scene_file(ptr @k_image_coords_path, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @k_image_coords_path)
   %mr = call i32 @lml_fs_remove(ptr @k_image_map_path)
@@ -2397,7 +2409,7 @@ entry:
   call void @c_begin(ptr @n_cc_rough)
   call void @pbrt_scene_init(ptr %sc)
   %mw = call i32 @pbrt_write_entire_file(ptr @k_cc_map_path, ptr @k_cc_map, i64 16)
-  %wr = call i32 @pbrt_write_entire_file(ptr @k_cc_rough_path, ptr @k_cc_rough, i64 1155)
+  %wr = call i32 @test_write_scene(ptr @k_cc_rough_path, ptr @k_cc_rough)
   %pr = call i32 @pbrt_parse_scene_file(ptr @k_cc_rough_path, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @k_cc_rough_path)
   %mr = call i32 @lml_fs_remove(ptr @k_cc_map_path)
@@ -3330,7 +3342,7 @@ after_du:
   call void @pbrt_pl_arena_free(ptr %arena)
 
   ; 2. Empty file parses cleanly
-  %we = call i32 @pbrt_write_entire_file(ptr @p_556_empty, ptr @s_556_empty, i64 0)
+  %we = call i32 @test_write_scene(ptr @p_556_empty, ptr @s_556_empty)
   %we_ok = icmp ne i32 %we, 0
   call void @c_check(i1 %we_ok)
   call void @pbrt_scene_init(ptr %sc)
@@ -3340,14 +3352,26 @@ after_du:
   call void @pbrt_scene_free(ptr %sc)
   %re = call i32 @lml_fs_remove(ptr @p_556_empty)
 
-  ; 3. Direct & indirect (normalized path) recursive Include cycles fail cleanly
-  %wa = call i32 @pbrt_write_entire_file(ptr @p_556_cyc_a, ptr @s_556_cyc_a, i64 35)
-  %wb = call i32 @pbrt_write_entire_file(ptr @p_556_cyc_b, ptr @s_556_cyc_b, i64 37)
-  %wc = call i32 @pbrt_write_entire_file(ptr @p_556_cyc_c, ptr @s_556_cyc_c, i64 42)
-  %wabc0 = and i32 %wa, %wb
-  %wabc = and i32 %wabc0, %wc
-  %wabc_ok = icmp ne i32 %wabc, 0
-  call void @c_check(i1 %wabc_ok)
+  ; Verify C -> B -> A with both relative spellings before making cycles.
+  %wl = call i32 @test_write_scene(ptr @p_556_cyc_a, ptr @s_556_leaf)
+  %wch = call i32 @test_write_scene(ptr @p_556_cyc_b, ptr @s_556_chain)
+  %wc = call i32 @test_write_scene(ptr @p_556_cyc_c, ptr @s_556_cyc_c)
+  %chain0 = and i32 %wl, %wch
+  %chain = and i32 %chain0, %wc
+  %chain_ok = icmp ne i32 %chain, 0
+  call void @c_check(i1 %chain_ok)
+  call void @pbrt_scene_init(ptr %sc)
+  %pc = call i32 @pbrt_parse_scene_file(ptr @p_556_cyc_c, ptr %sc)
+  %pc_ok = icmp ne i32 %pc, 0
+  call void @c_check(i1 %pc_ok)
+  call void @pbrt_scene_free(ptr %sc)
+
+  ; Reject direct A -> A and indirect B -> C -> B recursion.
+  %wa = call i32 @test_write_scene(ptr @p_556_cyc_a, ptr @s_556_cyc_a)
+  %wb = call i32 @test_write_scene(ptr @p_556_cyc_b, ptr @s_556_cyc_b)
+  %wab = and i32 %wa, %wb
+  %wab_ok = icmp ne i32 %wab, 0
+  call void @c_check(i1 %wab_ok)
 
   call void @pbrt_scene_init(ptr %sc)
   %pa = call i32 @pbrt_parse_scene_file(ptr @p_556_cyc_a, ptr %sc)
@@ -3467,7 +3491,7 @@ entry:
   %sc = alloca %struct.PbrtScene, align 16
   call void @c_begin(ptr @n_mesh_dim)
   call void @pbrt_scene_init(ptr %sc)
-  %w = call i32 @pbrt_write_entire_file(ptr @k_mesh_dim_file, ptr @k_mesh_dim, i64 582)
+  %w = call i32 @test_write_scene(ptr @k_mesh_dim_file, ptr @k_mesh_dim)
   %pw = icmp ne i32 %w, 0
   call void @c_check(i1 %pw)
   br i1 %pw, label %parse, label %end

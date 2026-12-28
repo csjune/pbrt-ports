@@ -138,6 +138,7 @@ declare float @pbrt_mat_eval_eta(ptr, float)
 declare <4 x float> @pbrt_bsdf_f_and_pdf_diff_reg(ptr, i32, ptr, %struct.Vec3f, i32, %struct.Vec3f, %struct.Vec3f, %struct.Vec2f, %struct.TextureDiffs, %struct.Vec3f, %struct.Vec3f, <4 x float>, i32, i32, ptr)
 
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+declare i32 @test_write_scene(ptr, ptr)
 declare void @pbrt_scene_init(ptr)
 declare void @pbrt_scene_free(ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
@@ -373,7 +374,7 @@ entry:
   call void @lml_test_record(ptr @t_fix5, i32 %f5_ok_i)
 
   ; Fix 2: parse inline scene with diffusetransmission, coateddiffuse texture roughness, fbm displacement
-  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_sc, ptr @s_fix2, i64 291)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_sc, ptr @s_fix2)
   %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_sc, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @p_tmp_sc)
 
@@ -751,7 +752,7 @@ entry:
   call void @pbrt_scene_init(ptr %sc)
   %ei_p = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 34
   %ei_def = load i32, ptr %ei_p, align 4
-  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_reg, ptr @s_fix6, i64 80)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_reg, ptr @s_fix6)
   %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_reg, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @p_tmp_reg)
   %ei_set = load i32, ptr %ei_p, align 4
@@ -788,7 +789,7 @@ entry:
   %sc = alloca %struct.PbrtScene, align 16
   %swl_p = alloca %struct.SampledWavelengths, align 16
   call void @pbrt_scene_init(ptr %sc)
-  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_disp, ptr @s_fix7, i64 126)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_disp, ptr @s_fix7)
   %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_disp, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @p_tmp_disp)
 
@@ -999,7 +1000,7 @@ entry:
   %sc = alloca %struct.PbrtScene, align 16
   %pdf_a = alloca float, align 4
   call void @pbrt_scene_init(ptr %sc)
-  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_f9, ptr @s_fix9, i64 292)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_f9, ptr @s_fix9)
   %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_f9, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @p_tmp_f9)
 
@@ -1243,7 +1244,7 @@ entry:
   ;    no-N:  ns.y / ns.z = -1/5 = -0.20 (uses geometric dpdv)
   ;    has-N: ns.y / ns.z = -1/4 = -0.25 (uses ts = Cross(ns, dpdu) of length |dpdu|=4)
   call void @pbrt_scene_init(ptr %sc)
-  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_f10, ptr @s_fix10, i64 175)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_f10, ptr @s_fix10)
   %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_f10, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @p_tmp_f10)
 
@@ -2178,7 +2179,7 @@ entry:
   %sc = alloca %struct.PbrtScene, align 16
   call void @pbrt_scene_init(ptr %sc)
   %w0 = call i32 @pbrt_write_entire_file(ptr @ns_ply_path, ptr @ns_ply, i64 252)
-  %w1 = call i32 @pbrt_write_entire_file(ptr @ns_scene_path, ptr @ns_scene, i64 593)
+  %w1 = call i32 @test_write_scene(ptr @ns_scene_path, ptr @ns_scene)
   %rc = call i32 @pbrt_parse_scene_file(ptr @ns_scene_path, ptr %sc)
   %w = and i32 %w0, %w1
   %r = and i32 %w, %rc
@@ -2216,7 +2217,7 @@ entry:
   %pmf = alloca float, align 4
   call void @pbrt_scene_init(ptr %sc)
   %w0 = call i32 @pbrt_write_entire_file(ptr @fp_ply_file, ptr @fp_mesh, i64 245)
-  %w1 = call i32 @pbrt_write_entire_file(ptr @fp_pbrt_file, ptr @fp_scene, i64 616)
+  %w1 = call i32 @test_write_scene(ptr @fp_pbrt_file, ptr @fp_scene)
   %rc = call i32 @pbrt_parse_scene_file(ptr @fp_pbrt_file, ptr %sc)
   %rc1 = call i32 @pbrt_scene_finalize(ptr %sc)
   %nlp = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 19
@@ -3370,8 +3371,8 @@ v2_done:
 
   ; 3. Write temp files and parse main scene
   %w_pfm = call i32 @pbrt_write_entire_file(ptr @p_iss47_pfm, ptr @d_iss47_pfm, i64 24)
-  %w_imp = call i32 @pbrt_write_entire_file(ptr @p_iss47_imp, ptr @s_iss47_imp, i64 70)
-  %w_main = call i32 @pbrt_write_entire_file(ptr @p_iss47_main, ptr @s_iss47_main, i64 2024)
+  %w_imp = call i32 @test_write_scene(ptr @p_iss47_imp, ptr @s_iss47_imp)
+  %w_main = call i32 @test_write_scene(ptr @p_iss47_main, ptr @s_iss47_main)
   call void @pbrt_scene_init(ptr %sc)
   %p_ok = call i32 @pbrt_parse_scene_file(ptr @p_iss47_main, ptr %sc)
   %bp_ok = icmp ne i32 %p_ok, 0
@@ -3485,7 +3486,7 @@ check_main:
   %ok_cv = and i1 %ok_ncv, %ok_cvw
 
   ; 4. No-WorldBegin finalize preserves explicit screenwindow [-0.25, 0.75, -0.5, 0.5] and origin
-  %w_nowb = call i32 @pbrt_write_entire_file(ptr @p_iss47_nowb, ptr @s_iss47_nowb, i64 157)
+  %w_nowb = call i32 @test_write_scene(ptr @p_iss47_nowb, ptr @s_iss47_nowb)
   call void @pbrt_scene_init(ptr %sc2)
   %p2_ok = call i32 @pbrt_parse_scene_file(ptr @p_iss47_nowb, ptr %sc2)
   %f2_pix_p = getelementptr %struct.PbrtScene, ptr %sc2, i64 0, i32 1, i32 9
@@ -3967,7 +3968,7 @@ write_files:
   %w1 = call i32 @pbrt_image_write(ptr @p_iss37_zero, ptr %iz)
   call void @lml_img_free(ptr %iu)
   call void @lml_img_free(ptr %iz)
-  %ws = call i32 @pbrt_write_entire_file(ptr @p_iss37_sc, ptr @s_iss37_sc, i64 299)
+  %ws = call i32 @test_write_scene(ptr @p_iss37_sc, ptr @s_iss37_sc)
   %w_ok0 = icmp ne i32 %w0, 0
   %w_ok1 = icmp ne i32 %w1, 0
   %w_oks = icmp ne i32 %ws, 0
@@ -4265,7 +4266,7 @@ write_imgs:
 
 ; --- Test 1: Textured trianglemesh (L, v-flip, SampleLi, SampleLe uv, Phi, samplers) ---
 t1_parse:
-  %t1_w = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc, ptr @s_iss56_tri, i64 327)
+  %t1_w = call i32 @test_write_scene(ptr @p_iss56_sc, ptr @s_iss56_tri)
   call void @pbrt_scene_init(ptr %sc)
   %t1_p = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc, ptr %sc)
   %t1_f = call i32 @pbrt_scene_finalize(ptr %sc)
@@ -4412,7 +4413,7 @@ t1_fail:
 
 ; --- Test 2: Analytic shape (disk) and bilinearmesh textured area lights ---
 t2_parse:
-  %t2_w = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc, ptr @s_iss56_shapes, i64 433)
+  %t2_w = call i32 @test_write_scene(ptr @p_iss56_sc, ptr @s_iss56_shapes)
   call void @pbrt_scene_init(ptr %sc)
   %t2_p = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc, ptr %sc)
   %t2_f = call i32 @pbrt_scene_finalize(ptr %sc)
@@ -4488,7 +4489,7 @@ t2_fail:
 
 ; --- Test 3: ISS-37 ACES2065-1 EXR uses imageColorSpace->illuminant ---
 t3_parse:
-  %t3_w = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc, ptr @s_iss56_aces, i64 308)
+  %t3_w = call i32 @test_write_scene(ptr @p_iss56_sc, ptr @s_iss56_aces)
   call void @pbrt_scene_init(ptr %sc)
   %t3_p = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc, ptr %sc)
   %t3_f = call i32 @pbrt_scene_finalize(ptr %sc)
@@ -4573,7 +4574,7 @@ t3_fail:
 
 ; --- Test 4: "power" normalization, k_e > 0 black guard, and scope override ---
 t4_parse:
-  %t4_w = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc, ptr @s_iss56_power, i64 700)
+  %t4_w = call i32 @test_write_scene(ptr @p_iss56_sc, ptr @s_iss56_power)
   call void @pbrt_scene_init(ptr %sc)
   %t4_p = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc, ptr %sc)
   %t4_f = call i32 @pbrt_scene_finalize(ptr %sc)
@@ -4904,7 +4905,7 @@ t3_done:
   call void @lml_test_record(ptr @n_iss38_lim, i32 %t3_rec)
 
   ; --- Test 4: Single-sided AreaLightSource on outward-wound loopsubdiv ---
-  %w4 = call i32 @pbrt_write_entire_file(ptr @p_iss38_sc, ptr @s_iss38_emit, i64 340)
+  %w4 = call i32 @test_write_scene(ptr @p_iss38_sc, ptr @s_iss38_emit)
   call void @pbrt_scene_init(ptr %sc)
   %p4 = call i32 @pbrt_parse_scene_file(ptr @p_iss38_sc, ptr %sc)
   %f4 = call i32 @pbrt_scene_finalize(ptr %sc)
@@ -5110,7 +5111,7 @@ entry:
 
 do_bgrz:
   ; 1. EXR (B,G,R,Z) with R=1,G=0,B=0,Z=5 -> must render pure RED (not blue!)
-  %wb = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc2, ptr @s_iss56_bgrz, i64 500)
+  %wb = call i32 @test_write_scene(ptr @p_iss56_sc2, ptr @s_iss56_bgrz)
   call void @pbrt_scene_init(ptr %sc)
   %pb = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc2, ptr %sc)
   %fb = call i32 @pbrt_scene_finalize(ptr %sc)
@@ -5149,19 +5150,19 @@ fail_bgrz:
 do_xyz:
   %ok1 = phi i1 [ %bgrz_ok, %run_bgrz ], [ false, %fail_bgrz ]
   ; 2. EXR (X,Y,Z) must be rejected
-  %wx = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc2, ptr @s_iss56_xyz, i64 181)
+  %wx = call i32 @test_write_scene(ptr @p_iss56_sc2, ptr @s_iss56_xyz)
   call void @pbrt_scene_init(ptr %sc)
   %px = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc2, ptr %sc)
   call void @pbrt_scene_free(ptr %sc)
   %ok2 = icmp eq i32 %px, 0
   ; 3. PNG color_type=4 (Gray+Alpha) must be rejected
-  %wg = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc2, ptr @s_iss56_ga, i64 180)
+  %wg = call i32 @test_write_scene(ptr @p_iss56_sc2, ptr @s_iss56_ga)
   call void @pbrt_scene_init(ptr %sc)
   %pg = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc2, ptr %sc)
   call void @pbrt_scene_free(ptr %sc)
   %ok3 = icmp eq i32 %pg, 0
   ; 4. sRGB PNG color_type=2 must render finite positive warm color via volpath & wavefront
-  %ws = call i32 @pbrt_write_entire_file(ptr @p_iss56_sc2, ptr @s_iss56_srgb, i64 500)
+  %ws = call i32 @test_write_scene(ptr @p_iss56_sc2, ptr @s_iss56_srgb)
   call void @pbrt_scene_init(ptr %sc)
   %ps = call i32 @pbrt_parse_scene_file(ptr @p_iss56_sc2, ptr %sc)
   %fs = call i32 @pbrt_scene_finalize(ptr %sc)
@@ -6300,7 +6301,7 @@ define internal void @test_camera_matrix_order() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
   call void @pbrt_scene_init(ptr %sc)
-  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_sc, ptr @matrix_data, i64 233)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_sc, ptr @matrix_data)
   %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_sc, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @p_tmp_sc)
   %origin = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0, i32 15
@@ -6323,7 +6324,7 @@ define internal void @test_concat_transform_rounding() nounwind {
 entry:
   %sc = alloca %struct.PbrtScene, align 16
   call void @pbrt_scene_init(ptr %sc)
-  %wr = call i32 @pbrt_write_entire_file(ptr @p_tmp_sc, ptr @concat_data, i64 184)
+  %wr = call i32 @test_write_scene(ptr @p_tmp_sc, ptr @concat_data)
   %pr = call i32 @pbrt_parse_scene_file(ptr @p_tmp_sc, ptr %sc)
   %rm = call i32 @lml_fs_remove(ptr @p_tmp_sc)
   %origin = getelementptr %struct.PbrtScene, ptr %sc, i64 0, i32 0, i32 15

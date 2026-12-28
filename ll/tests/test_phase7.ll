@@ -98,7 +98,7 @@ declare void @pbrt_camera_init(ptr, i32, ptr, float, i32, i32, float, float, flo
 declare %struct.Ray @pbrt_camera_generate_ray(ptr, %struct.Vec2f, %struct.Vec2f, float)
 declare void @pbrt_light_preprocess(ptr, ptr, %struct.Bounds3f)
 
-declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+declare i32 @test_write_scene(ptr, ptr)
 declare void @pbrt_scene_init(ptr)
 declare void @pbrt_scene_free(ptr)
 declare i32 @pbrt_parse_scene_file(ptr, ptr)
@@ -799,7 +799,7 @@ parse:
   %default_l = fcmp oeq float %l0, f0x3E99999A
   call void @p7_chk(i1 %default_n)
   call void @p7_chk(i1 %default_l)
-  %written = call i32 @pbrt_write_entire_file(ptr @p_mlt_opts, ptr @s_mlt_opts, i64 246)
+  %written = call i32 @test_write_scene(ptr @p_mlt_opts, ptr @s_mlt_opts)
   %parsed = call i32 @pbrt_parse_scene_file(ptr @p_mlt_opts, ptr %sc)
   %removed = call i32 @lml_fs_remove(ptr @p_mlt_opts)
   %ok = icmp ne i32 %parsed, 0
@@ -863,8 +863,8 @@ entry:
   %fin3 = alloca i32, align 4
   call void @p7_begin(ptr @n_p7_2)
 
-  %w1 = call i32 @pbrt_write_entire_file(ptr @p_ao_plane, ptr @s_ao_plane, i64 392)
-  %w2 = call i32 @pbrt_write_entire_file(ptr @p_cornell, ptr @s_cornell, i64 1438)
+  %w1 = call i32 @test_write_scene(ptr @p_ao_plane, ptr @s_ao_plane)
+  %w2 = call i32 @test_write_scene(ptr @p_cornell, ptr @s_cornell)
   %okw = and i32 %w1, %w2
   %bw = icmp ne i32 %okw, 0
   call void @p7_chk(i1 %bw)
@@ -1167,7 +1167,7 @@ entry:
   %f7 = alloca i32, align 4
   call void @p7_begin(ptr @n_p7_5)
 
-  %w = call i32 @pbrt_write_entire_file(ptr @p_caustic, ptr @s_caustic, i64 639)
+  %w = call i32 @test_write_scene(ptr @p_caustic, ptr @s_caustic)
   %bw = icmp ne i32 %w, 0
   call void @p7_chk(i1 %bw)
 
@@ -1231,8 +1231,8 @@ entry:
   %img0 = alloca %struct.PbrtImage, align 8
   call void @p7_begin(ptr @n_p7_6)
 
-  %w1 = call i32 @pbrt_write_entire_file(ptr @p_empty, ptr @s_empty, i64 219)
-  %w2 = call i32 @pbrt_write_entire_file(ptr @p_infsky, ptr @s_infsky, i64 465)
+  %w1 = call i32 @test_write_scene(ptr @p_empty, ptr @s_empty)
+  %w2 = call i32 @test_write_scene(ptr @p_infsky, ptr @s_infsky)
   %okw = and i32 %w1, %w2
   %bw = icmp ne i32 %okw, 0
   call void @p7_chk(i1 %bw)
@@ -1395,9 +1395,9 @@ entry:
   %fin = alloca i32, align 4
   call void @p7_begin(ptr @n_p7_7)
 
-  %w1 = call i32 @pbrt_write_entire_file(ptr @p_crop, ptr @s_crop, i64 523)
-  %w2 = call i32 @pbrt_write_entire_file(ptr @p_spot, ptr @s_spot, i64 562)
-  %w3 = call i32 @pbrt_write_entire_file(ptr @p_dist, ptr @s_dist, i64 519)
+  %w1 = call i32 @test_write_scene(ptr @p_crop, ptr @s_crop)
+  %w2 = call i32 @test_write_scene(ptr @p_spot, ptr @s_spot)
+  %w3 = call i32 @test_write_scene(ptr @p_dist, ptr @s_dist)
   %w12 = and i32 %w1, %w2
   %w123 = and i32 %w12, %w3
   %bw = icmp ne i32 %w123, 0
@@ -1482,9 +1482,9 @@ entry:
   %fin = alloca i32, align 4
   call void @p7_begin(ptr @n_p7_8)
 
-  %w1 = call i32 @pbrt_write_entire_file(ptr @p_mixd, ptr @s_mixd, i64 979)
-  %w2 = call i32 @pbrt_write_entire_file(ptr @p_iface, ptr @s_iface, i64 646)
-  %w3 = call i32 @pbrt_write_entire_file(ptr @p_mitch, ptr @s_mitch, i64 1366)
+  %w1 = call i32 @test_write_scene(ptr @p_mixd, ptr @s_mixd)
+  %w2 = call i32 @test_write_scene(ptr @p_iface, ptr @s_iface)
+  %w3 = call i32 @test_write_scene(ptr @p_mitch, ptr @s_mitch)
   %w12 = and i32 %w1, %w2
   %w123 = and i32 %w12, %w3
   %bw = icmp ne i32 %w123, 0
@@ -1644,10 +1644,10 @@ entry:
   %w_as = call i32 @pbrt_image_write(ptr @p_map_as, ptr %img)
   call void @lml_img_free(ptr %img)
 
-  %ws1 = call i32 @pbrt_write_entire_file(ptr @p_proj, ptr @s_proj, i64 592)
-  %ws2 = call i32 @pbrt_write_entire_file(ptr @p_gonio, ptr @s_gonio, i64 559)
-  %ws3 = call i32 @pbrt_write_entire_file(ptr @p_portal, ptr @s_portal, i64 569)
-  %ws4 = call i32 @pbrt_write_entire_file(ptr @p_dof, ptr @s_dof, i64 543)
+  %ws1 = call i32 @test_write_scene(ptr @p_proj, ptr @s_proj)
+  %ws2 = call i32 @test_write_scene(ptr @p_gonio, ptr @s_gonio)
+  %ws3 = call i32 @test_write_scene(ptr @p_portal, ptr @s_portal)
+  %ws4 = call i32 @test_write_scene(ptr @p_dof, ptr @s_dof)
   %wa0 = and i32 %ok_rg, %w_rg
   %wa1 = and i32 %ok_as, %w_as
   %wa2 = and i32 %ws1, %ws2
@@ -1776,7 +1776,7 @@ define internal void @test_p7_reg_path_wf_iface() nounwind {
 entry:
   %fin = alloca i32, align 4
   call void @p7_begin(ptr @n_p7_10)
-  %w = call i32 @pbrt_write_entire_file(ptr @p_iface, ptr @s_iface, i64 646)
+  %w = call i32 @test_write_scene(ptr @p_iface, ptr @s_iface)
   %w_ok = icmp ne i32 %w, 0
   call void @p7_chk(i1 %w_ok)
 
@@ -1815,7 +1815,7 @@ define internal void @test_p7_reg_simplepath_iface() nounwind {
 entry:
   %fin = alloca i32, align 4
   call void @p7_begin(ptr @n_p7_11)
-  %w = call i32 @pbrt_write_entire_file(ptr @p_sp_iface, ptr @s_sp_iface, i64 840)
+  %w = call i32 @test_write_scene(ptr @p_sp_iface, ptr @s_sp_iface)
   %w_ok = icmp ne i32 %w, 0
   call void @p7_chk(i1 %w_ok)
 
@@ -1946,7 +1946,7 @@ entry:
   call void @p7_chk(i1 %beh0)
 
   ; Part B: E2E Orthographic Path vs BDPT parity (within 10%)
-  %w = call i32 @pbrt_write_entire_file(ptr @p_ortho, ptr @s_ortho, i64 520)
+  %w = call i32 @test_write_scene(ptr @p_ortho, ptr @s_ortho)
   %w_ok = icmp ne i32 %w, 0
   call void @p7_chk(i1 %w_ok)
   %vp = call %struct.Vec3f @run_scene_int(ptr @p_ortho, i32 0, i32 64, i32 0, float 0.0, i32 10, i32 10, ptr %fin, ptr null, ptr null)
@@ -1999,8 +1999,8 @@ entry:
   %fin1 = alloca i32, align 4
   %fin5 = alloca i32, align 4
   call void @p7_begin(ptr @n_p7_sppm_iso)
-  %w1 = call i32 @pbrt_write_entire_file(ptr @p_sppm_iso100, ptr @s_sppm_iso100, i64 493)
-  %w5 = call i32 @pbrt_write_entire_file(ptr @p_sppm_iso500, ptr @s_sppm_iso500, i64 493)
+  %w1 = call i32 @test_write_scene(ptr @p_sppm_iso100, ptr @s_sppm_iso100)
+  %w5 = call i32 @test_write_scene(ptr @p_sppm_iso500, ptr @s_sppm_iso500)
   %w15 = and i32 %w1, %w5
   %w_ok = icmp ne i32 %w15, 0
   call void @p7_chk(i1 %w_ok)

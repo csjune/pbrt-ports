@@ -154,6 +154,7 @@ declare %struct.SampledWavelengths @pbrt_swl_sample_visible(float)
 declare float @pbrt_spec_avg(<4 x float>)
 
 declare i32 @pbrt_write_entire_file(ptr, ptr, i64)
+declare i32 @test_write_scene(ptr, ptr)
 declare i32 @lml_img_init(ptr, i32, i32, i32, i32, i32)
 declare void @lml_img_set_channel(ptr, i32, i32, i32, float)
 declare float @lml_img_get_channel(ptr, i32, i32, i32, i32)
@@ -1434,7 +1435,7 @@ entry:
 
   ; End-to-end RealisticCamera multi-bounce path vs wavefront parity (catches RR collapse & weightSum bugs)
   call void @pbrt_colorspace_init_builtins()
-  %rwf_ok = call i32 @pbrt_write_entire_file(ptr @s_rc_wf_path, ptr @s_rc_wf_src, i64 424)
+  %rwf_ok = call i32 @test_write_scene(ptr @s_rc_wf_path, ptr @s_rc_wf_src)
   %krwf = icmp ne i32 %rwf_ok, 0
   call void @p6_check(i1 %krwf)
   call void @pbrt_scene_init(ptr %sc_p)
@@ -1985,7 +1986,7 @@ entry:
   call void @p6_check(i1 %kb5)
 
   ; format_upgrade: write v3 test scene -> test modes 1 (--format), 2 (--upgrade), 3 (--toply)
-  %wf = call i32 @pbrt_write_entire_file(ptr @s_fmt_path, ptr @s_fmt_src, i64 198)
+  %wf = call i32 @test_write_scene(ptr @s_fmt_path, ptr @s_fmt_src)
   %kwf = icmp ne i32 %wf, 0
   call void @p6_check(i1 %kwf)
 
@@ -2309,7 +2310,7 @@ entry:
   call void @p6_begin(ptr @t_e2e)
   call void @pbrt_colorspace_init_builtins()
 
-  %wok = call i32 @pbrt_write_entire_file(ptr @s_e2e_path, ptr @s_e2e_src, i64 2007)
+  %wok = call i32 @test_write_scene(ptr @s_e2e_path, ptr @s_e2e_src)
   %kw = icmp ne i32 %wok, 0
   call void @p6_check(i1 %kw)
 

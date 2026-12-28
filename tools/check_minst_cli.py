@@ -100,7 +100,7 @@ def main():
         companions(binary, Path(temp))
         multiple_files(renderer, Path(temp))
     run_cli_checks(renderer, 'minst', fp64=args.fp64)
-    check_motion(renderer)
+    check_motion(renderer, binary('imgtool'))
     for name in ('mesh_cli', 'film_cli', 'sppm', 'portal_bdpt', 'transport_cli',
                  'surface_cli', 'parity_cli'):
         flags = ['--fp64'] if args.fp64 and name in ('portal_bdpt', 'transport_cli', 'surface_cli') else []

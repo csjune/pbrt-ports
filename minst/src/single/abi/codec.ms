@@ -655,7 +655,7 @@ pub fn write_i32x8(address: usize, value: rec.I32x8) {
 }
 
 pub fn read_img_meta(address: usize) -> rec.ImgMeta {
-    return rec.ImgMeta { cs_id: mem.load_i32(address), has_full_res: mem.load_i32(address + 4), full_w: mem.load_i32(address + 8), full_h: mem.load_i32(address + 12), has_pixel_bounds: mem.load_i32(address + 16), xmin: mem.load_i32(address + 20), ymin: mem.load_i32(address + 24), xmax_excl: mem.load_i32(address + 28), ymax_excl: mem.load_i32(address + 32), has_render_time: mem.load_i32(address + 36), render_time: mem.load_f32(address + 40), has_spp: mem.load_i32(address + 44), spp: mem.load_i32(address + 48), has_mse: mem.load_i32(address + 52), mse: mem.load_f32(address + 56), custom_chroma: read_f32_array8(address + 60) }
+    return rec.ImgMeta { cs_id: mem.load_i32(address), has_full_res: mem.load_i32(address + 4), full_w: mem.load_i32(address + 8), full_h: mem.load_i32(address + 12), has_pixel_bounds: mem.load_i32(address + 16), xmin: mem.load_i32(address + 20), ymin: mem.load_i32(address + 24), xmax_excl: mem.load_i32(address + 28), ymax_excl: mem.load_i32(address + 32), has_render_time: mem.load_i32(address + 36), render_time: mem.load_f32(address + 40), has_spp: mem.load_i32(address + 44), spp: mem.load_i32(address + 48), has_mse: mem.load_i32(address + 52), mse: mem.load_f32(address + 56), custom_chroma: read_f32_array8(address + 60), transforms: mem.load_i32(address + 92), world_to_camera: read_square_matrix4(address + 96), world_to_ndc: read_square_matrix4(address + 160) }
 }
 
 pub fn write_img_meta(address: usize, value: rec.ImgMeta) {
@@ -675,6 +675,9 @@ pub fn write_img_meta(address: usize, value: rec.ImgMeta) {
     mem.store_i32(address + 52, value.has_mse)
     mem.store_f32(address + 56, value.mse)
     write_f32_array8(address + 60, value.custom_chroma)
+    mem.store_i32(address + 92, value.transforms)
+    write_square_matrix4(address + 96, value.world_to_camera)
+    write_square_matrix4(address + 160, value.world_to_ndc)
 }
 
 pub fn read_lbprim(address: usize) -> rec.LBPrim {

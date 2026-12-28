@@ -9,6 +9,7 @@ use numeric.spectrum
 use runtime.args_log
 use std.native as mem
 use tables.imgtool_tables
+use tools.float_text
 use tools.imgtool.img_ops
 
 fn flush_stdout_buf(buf: usize) {
@@ -110,6 +111,29 @@ fn cs_id_to_ptr(id: i32) -> usize {
     let nm: usize = if is2 { mem.literal("dci-p3") } else { nm1 }
     let cs: usize = spectrum.colorspace_get_named(nm)
     return cs
+}
+
+fn append_transform(buf: usize, label: usize, matrix: usize) {
+    ffi.lml_buf_push_cstr(buf, label)
+    ffi.lml_buf_push_cstr(buf, mem.literal("[ "))
+    var row: usize = 0
+    while row < 4 {
+        if row != 0 {
+            ffi.lml_buf_push_cstr(buf, mem.literal(", "))
+        }
+        ffi.lml_buf_push_cstr(buf, mem.literal("[ "))
+        var col: usize = 0
+        while col < 4 {
+            if col != 0 {
+                ffi.lml_buf_push_cstr(buf, mem.literal(", "))
+            }
+            float_text.append_f32(buf, mem.load_f32(matrix + row * 16 + col * 4))
+            col = col + 1
+        }
+        ffi.lml_buf_push_cstr(buf, mem.literal(" ]"))
+        row = row + 1
+    }
+    ffi.lml_buf_push_cstr(buf, mem.literal(" ]\n"))
 }
 
 pub fn imgtool_cmd_info(argc: i32, argv: usize) -> i32 {
@@ -233,6 +257,13 @@ pub fn imgtool_cmd_info(argc: i32, argv: usize) -> i32 {
                     img_ops.imgtool_fmt_f64_general(buf, rttd, 6)
                     ffi.lml_buf_push_cstr(buf, mem.literal("s\n"))
                 }
+            }
+            let transforms = mem.load_i32(meta + layout.IMG_META_TRANSFORMS)
+            if (transforms & 1) != 0 {
+                append_transform(buf, mem.literal("\tcamera from world: "), meta + layout.IMG_META_WORLD_TO_CAMERA)
+            }
+            if (transforms & 2) != 0 {
+                append_transform(buf, mem.literal("\tNDC from world: "), meta + layout.IMG_META_WORLD_TO_NDC)
             }
             let hspp: i32 = mem.load_i32(meta + layout.IMG_META_HAS_SPP)
             if hspp != 0 {
@@ -596,6 +627,8 @@ pub fn imgtool_cmd_diff(argc: i32, argv: usize) -> i32 {
                                 ffi.lml_img_free(cur_img)
                                 let cv2: rec.PbrtImage = codec.read_pbrt_image(tmp_img)
                                 codec.write_pbrt_image(cur_img, cv2)
+                                mem.store_i32(cur_meta + layout.IMG_META_HAS_PIXEL_BOUNDS, 0)
+                                mem.store_i32(cur_meta + layout.IMG_META_HAS_FULL_RES, 0)
                                 visit_chk_compat = true
                             }
                         }
@@ -918,7 +951,7 @@ pub fn imgtool_cmd_diff(argc: i32, argv: usize) -> i32 {
                                 ffi.lml_buf_free(buf)
                                 var wr_failed: bool = false
                                 if want_out {
-                                    let wok: i32 = img_ops.imgtool_write_image_cs(out_p, err_img, 0)
+                                    let wok: i32 = img_ops.imgtool_write_image_exr_meta(out_p, err_img, cur_meta)
                                     if wok == 0 {
                                         args_log.err_value(mem.literal("imgtool: failed to write "))
                                         args_log.err_value(out_p)

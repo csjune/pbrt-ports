@@ -597,8 +597,8 @@ fn t_more_cmds() {
         let y1: i32 = y + 1
         y = y1
     }
-    mem.fill(m0, 0, 92 as usize)
-    mem.fill(m1, 0, 92 as usize)
+    mem.fill(m0, 0, layout.IMG_META_SIZE)
+    mem.fill(m1, 0, layout.IMG_META_SIZE)
     mem.store_i32(m0 + layout.IMG_META_HAS_FULL_RES, 1)
     mem.store_i32(m0 + layout.IMG_META_FULL_W, 16)
     mem.store_i32(m0 + layout.IMG_META_FULL_H, 16)
@@ -970,7 +970,7 @@ fn t_d4_regressions() {
     t_check(cc_z0)
     t_check(cc_z1)
     t_check(cc_z2_f)
-    mem.fill(meta, 0, 92 as usize)
+    mem.fill(meta, 0, layout.IMG_META_SIZE)
     mem.store_i32(meta + layout.IMG_META_CS_ID, 5)
     mem.store_f32(meta + layout.IMG_META_CUSTOM_CHROMA, 0.64 as f32)
     mem.store_f32(meta + layout.IMG_META_CUSTOM_CHROMA + 4, 0.33 as f32)
@@ -1095,6 +1095,62 @@ fn t_iss54_regressions() {
     t_end()
 }
 
+// Reuse the same output storage across all four presence masks. The
+// reader must clear the previous file's matrices even on an RGB-only read.
+fn check_transforms(meta: usize, expected: usize, flags: i32) {
+    t_check(mem.load_i32(meta + layout.IMG_META_TRANSFORMS) == flags)
+    var i: usize = 0
+    while i < 16 {
+        let camera = layout.IMG_META_WORLD_TO_CAMERA + i * 4
+        let ndc = layout.IMG_META_WORLD_TO_NDC + i * 4
+        let a: i32 = if (flags & 1) == 0 { 0 } else { mem.load_i32(expected + camera) }
+        let b: i32 = if (flags & 2) == 0 { 0 } else { mem.load_i32(expected + ndc) }
+        t_check(mem.load_i32(meta + camera) == a)
+        t_check(mem.load_i32(meta + ndc) == b)
+        i = i + 1
+    }
+}
+
+fn t_camera_transforms() {
+    t_begin(mem.literal("imgtool/exr_camera_transforms"))
+    let path = mem.literal("pbrt_imgtool_transforms.exr")
+    let image = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let loaded = mem.stack(layout.PBRT_IMAGE_SIZE, 8)
+    let src = mem.stack(layout.IMG_META_SIZE, 8)
+    let dst = mem.stack(layout.IMG_META_SIZE, 8)
+    mem.fill(src, 0, layout.IMG_META_SIZE)
+    mem.fill(dst, 255, layout.IMG_META_SIZE)
+    var i: usize = 0
+    while i < 16 {
+        mem.store_f32(src + layout.IMG_META_WORLD_TO_CAMERA + i * 4, -0.25 * (i as f32))
+        mem.store_f32(src + layout.IMG_META_WORLD_TO_NDC + i * 4, 3.125 + (i as f32))
+        i = i + 1
+    }
+    if ffi.lml_img_init(image, 2, 1, 3, 2, 0) == 0 {
+        t_check(false)
+        t_end()
+        return
+    }
+    var flags: i32 = 3
+    while flags >= 0 {
+        mem.store_i32(src + layout.IMG_META_TRANSFORMS, flags)
+        t_check(img_ops.imgtool_write_image_exr_meta(path, image, src) != 0)
+        if img_ops.imgtool_read_image_meta(path, loaded, dst) != 0 {
+            check_transforms(dst, src, flags)
+            ffi.lml_img_free(loaded)
+        } else {
+            t_check(false)
+        }
+        mem.fill(dst, 255, layout.IMG_META_SIZE)
+        img_ops.imgtool_peek_metadata(path, dst)
+        check_transforms(dst, src, flags)
+        flags = flags - 1
+    }
+    ffi.lml_img_free(image)
+    test_unlink(path)
+    t_end()
+}
+
 pub fn entry() -> i32 {
     ffi.lml_fs_mkdir_p(mem.literal("build/test_tmp"), 493)
     spectrum.colorspace_init_std(0, 0, 0, 0)
@@ -1107,6 +1163,7 @@ pub fn entry() -> i32 {
     t_ops()
     t_edge_cases()
     t_hdr()
+    t_camera_transforms()
     t_more_cmds()
     t_d4_regressions()
     t_iss54_regressions()

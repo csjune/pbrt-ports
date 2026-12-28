@@ -880,10 +880,13 @@ pub type ImgMeta {
     pub has_mse: i32
     pub mse: f32
     pub custom_chroma: F32Array8
+    pub transforms: i32
+    pub world_to_camera: SquareMatrix4
+    pub world_to_ndc: SquareMatrix4
 }
 
 pub fn zero_img_meta() -> ImgMeta {
-    return ImgMeta { cs_id: 0, has_full_res: 0, full_w: 0, full_h: 0, has_pixel_bounds: 0, xmin: 0, ymin: 0, xmax_excl: 0, ymax_excl: 0, has_render_time: 0, render_time: 0.0, has_spp: 0, spp: 0, has_mse: 0, mse: 0.0, custom_chroma: zero_f32_array8() }
+    return ImgMeta { cs_id: 0, has_full_res: 0, full_w: 0, full_h: 0, has_pixel_bounds: 0, xmin: 0, ymin: 0, xmax_excl: 0, ymax_excl: 0, has_render_time: 0, render_time: 0.0, has_spp: 0, spp: 0, has_mse: 0, mse: 0.0, custom_chroma: zero_f32_array8(), transforms: 0, world_to_camera: zero_square_matrix4(), world_to_ndc: zero_square_matrix4() }
 }
 
 pub type Interval {

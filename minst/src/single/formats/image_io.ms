@@ -57,7 +57,7 @@ pub fn exr_detect_colorspace(raw: usize) -> i32 {
 
 pub fn image_read_ex(path: usize, out_img: usize, force_linear: i32) -> i32 {
     let raw: usize = mem.stack(layout.LML_EXR_METADATA_SIZE, 4)
-    let r: i32 = image_read_meta_ex(path, out_img, raw, force_linear)
+    let r: i32 = image_read_meta(path, out_img, raw, force_linear, 0)
     return r
 }
 
@@ -66,14 +66,20 @@ pub fn image_read(path: usize, out_img: usize) -> i32 {
     return r
 }
 
-pub fn image_read_meta(path: usize, out_img: usize, raw: usize) -> i32 {
-    let r: i32 = image_read_meta_ex(path, out_img, raw, 0)
-    return r
+// The caller initializes the optional ImgMeta before decoding. The EXR
+// package leaves absent or mistyped attributes untouched.
+pub fn read_exr_transforms(buf: usize, size: i64, meta: usize) {
+    if meta != 0 {
+        let flags = ffi.lml_exr_read_transforms(buf, size, meta + layout.IMG_META_WORLD_TO_CAMERA, meta + layout.IMG_META_WORLD_TO_NDC)
+        if flags > 0 {
+            mem.store_i32(meta + layout.IMG_META_TRANSFORMS, flags)
+        }
+    }
 }
 
 // A zero mask indicates a non-EXR image. Encode PNG/QOI's implicit sRGB
 // in the optional format tag for imgtool without reopening the file.
-fn image_read_meta_ex(path: usize, out_img: usize, raw: usize, force_linear: i32) -> i32 {
+pub fn image_read_meta(path: usize, out_img: usize, raw: usize, force_linear: i32, meta: usize) -> i32 {
     let flen: usize = mem.stack(8, 8)
     let p_null: bool = path == 0
     if p_null || (out_img == 0) {
@@ -103,6 +109,7 @@ fn image_read_meta_ex(path: usize, out_img: usize, raw: usize, force_linear: i32
         if r_exr != 0 {
             let cs_id: i32 = exr_detect_colorspace(raw)
             mem.store_i32(out_img + layout.LML_IMAGE_COLOR_SPACE, cs_id)
+            read_exr_transforms(buf, len_value, meta)
         }
         ffi.lml_free(buf)
         return r_exr

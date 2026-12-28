@@ -36,7 +36,7 @@ pub fn imgtool_cmd_average(argc: i32, argv: usize) -> i32 {
         args_log.err_value(mem.literal("imgtool: failed to allocate image buffer.\n"))
         return 1
     }
-    mem.fill(out_meta, 0, 92 as usize)
+    mem.fill(out_meta, 0, layout.IMG_META_SIZE)
     mem.store_usize(out_file, 0)
     mem.store_usize(matched, 0)
     mem.store_i32(idx, 2)
@@ -752,10 +752,15 @@ pub fn imgtool_cmd_makeequiarea(argc: i32, argv: usize) -> i32 {
             mem.store_usize(ectx + layout.EQUI_CTX_CDF, cdf)
             mem.store_i32(ectx + layout.EQUI_CTX_RESOLUTION, out_res)
             ffi.lml_parallel_for(0, out_res as i64, 4, mem.function(equi_worker), ectx)
-            mem.fill(out_meta, 0, 92 as usize)
+            mem.fill(out_meta, 0, layout.IMG_META_SIZE)
             let cs_id: i32 = mem.load_i32(meta + layout.IMG_META_CS_ID)
             mem.store_i32(out_meta + layout.IMG_META_CS_ID, cs_id)
             mem.copy(out_meta + layout.IMG_META_CUSTOM_CHROMA, meta + layout.IMG_META_CUSTOM_CHROMA, 32 as usize)
+            // The new projection retains the camera frame, but changes the NDC mapping.
+            if (mem.load_i32(meta + layout.IMG_META_TRANSFORMS) & 1) != 0 {
+                mem.store_i32(out_meta + layout.IMG_META_TRANSFORMS, 1)
+                mem.copy(out_meta + layout.IMG_META_WORLD_TO_CAMERA, meta + layout.IMG_META_WORLD_TO_CAMERA, 64)
+            }
             let wok: i32 = img_ops.imgtool_write_image_exr_meta(outf, dst, out_meta)
             ffi.lml_img_free(src)
             ffi.lml_img_free(dst)

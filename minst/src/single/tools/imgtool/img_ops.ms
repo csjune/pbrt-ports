@@ -70,7 +70,6 @@ fn match_colorspace_chroma(c8: usize) -> i32 {
 
 // Convert inclusive EXR windows to imgtool's exclusive bounds and extent.
 fn imgtool_from_metadata(raw: usize, meta: usize) {
-    codec.write_img_meta(meta, rec.zero_img_meta())
     let flags: i32 = mem.load_i32(raw)
     if flags == 0 {
         let tag: i32 = mem.load_i32(raw + layout.LML_EXR_METADATA_FULL_RESOLUTION)
@@ -137,7 +136,7 @@ fn imgtool_from_metadata(raw: usize, meta: usize) {
 
 pub fn imgtool_peek_metadata(path: usize, meta: usize) {
     let raw: usize = mem.stack(layout.LML_EXR_METADATA_SIZE, 4)
-    mem.fill(meta, 0, 92 as usize)
+    mem.fill(meta, 0, layout.IMG_META_SIZE)
     let fd: i64 = ffi.lml_fs_open(path, 0, 0)
     if fd < 0 {
         return
@@ -206,6 +205,7 @@ pub fn imgtool_peek_metadata(path: usize, meta: usize) {
                 }
                 if exit_exr_loop == 0 {
                     imgtool_from_metadata(raw, meta)
+                    image_io.read_exr_transforms(hdr, size, meta)
                     owned = hdr
                 }
                 ffi.lml_fs_close(fd)
@@ -226,7 +226,10 @@ pub fn imgtool_cs_compat(cs1: i32, cs2: i32) -> i32 {
 
 pub fn imgtool_read_image_meta(path: usize, out_img: usize, out_meta: usize) -> i32 {
     let raw: usize = mem.stack(layout.LML_EXR_METADATA_SIZE, 4)
-    let ok_value: i32 = image_io.image_read_meta(path, out_img, raw)
+    if out_meta != 0 {
+        codec.write_img_meta(out_meta, rec.zero_img_meta())
+    }
+    let ok_value: i32 = image_io.image_read_meta(path, out_img, raw, 0, out_meta)
     if ok_value == 0 {
         return 0
     }
@@ -237,7 +240,7 @@ pub fn imgtool_read_image_meta(path: usize, out_img: usize, out_meta: usize) -> 
     return 1
 }
 
-// Write image with optional EXR metadata (chromaticities, dataWindow, displayWindow).
+// Write image with optional EXR metadata and camera transforms.
 // The encoder emits the offset table and absolute scanline coordinates.
 pub fn imgtool_write_image_exr_meta(path: usize, img: usize, meta: usize) -> i32 {
     let out_buf: usize = mem.stack(8, 8)
@@ -301,7 +304,10 @@ pub fn imgtool_write_image_exr_meta(path: usize, img: usize, meta: usize) -> i32
                 let val2: i32 = mem.load_i32(meta + layout.IMG_META_MSE)
                 mem.store_i32(raw + layout.LML_EXR_METADATA_MSE, val2)
                 mem.store_i32(raw, flags2)
-                let ok_value: i32 = ffi.lml_exr_encode_with_metadata(img, 3, raw, out_buf, out_len)
+                let transforms = mem.load_i32(meta + layout.IMG_META_TRANSFORMS)
+                let camera: usize = if (transforms & 1) != 0 { meta + layout.IMG_META_WORLD_TO_CAMERA } else { 0 }
+                let ndc: usize = if (transforms & 2) != 0 { meta + layout.IMG_META_WORLD_TO_NDC } else { 0 }
+                let ok_value: i32 = ffi.lml_exr_encode_with_transforms(img, 3, raw, camera, ndc, out_buf, out_len)
                 if ok_value == 0 {
                     return 0
                 }
@@ -363,7 +369,7 @@ pub fn imgtool_write_image_exr_meta(path: usize, img: usize, meta: usize) -> i32
 // Backwards-compatible wrapper for colorspace-only EXR writes.
 pub fn imgtool_write_image_cs(path: usize, img: usize, cs_id: i32) -> i32 {
     let m: usize = mem.stack(layout.IMG_META_SIZE, 8)
-    mem.fill(m, 0, 92 as usize)
+    mem.fill(m, 0, layout.IMG_META_SIZE)
     mem.store_i32(m + layout.IMG_META_CS_ID, cs_id)
     let r: i32 = imgtool_write_image_exr_meta(path, img, m)
     return r

@@ -106,7 +106,7 @@ pub fn imgtool_cmd_assemble(argc: i32, argv: usize) -> i32 {
     mem.store_usize(out_file, 0)
     mem.store_i32(idx, 2)
     mem.fill(full_im, 0, 40 as usize)
-    mem.fill(out_meta, 0, 92 as usize)
+    mem.fill(out_meta, 0, layout.IMG_META_SIZE)
     var nin: i32 = 0
     var exit_aloop: i32 = 0
     loop {
@@ -664,7 +664,7 @@ pub fn imgtool_cmd_splitn(argc: i32, argv: usize) -> i32 {
     mem.store_i32(crop_size, 96)
     mem.store_usize(crop_str, 0)
     mem.store_i32(idx, 2)
-    mem.fill(out_meta, 0, 92 as usize)
+    mem.fill(out_meta, 0, layout.IMG_META_SIZE)
     mem.fill(result, 0, 40 as usize)
     mem.fill(crops_im, 0, 40 as usize)
     var nin: i32 = 0

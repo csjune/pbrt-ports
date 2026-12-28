@@ -415,7 +415,11 @@ pub const IMG_META_SPP: usize = 48
 pub const IMG_META_HAS_MSE: usize = 52
 pub const IMG_META_MSE: usize = 56
 pub const IMG_META_CUSTOM_CHROMA: usize = 60
-pub const IMG_META_SIZE: usize = 92
+// Bit 0 marks worldToCamera and bit 1 marks worldToNDC. Both matrices are m44f.
+pub const IMG_META_TRANSFORMS: usize = 92
+pub const IMG_META_WORLD_TO_CAMERA: usize = 96
+pub const IMG_META_WORLD_TO_NDC: usize = 160
+pub const IMG_META_SIZE: usize = 224
 
 pub const KD_NODE_FLAGS: usize = 0
 pub const KD_NODE_SPLIT: usize = 4

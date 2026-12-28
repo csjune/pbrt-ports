@@ -10,7 +10,37 @@ from check_cli_flags import read_pfm
 from check_film_cli import attributes
 
 
-def check_camera_attributes(renderer, root):
+def check_camera_tools(imgtool, root, source, attrs):
+    names = {b'worldToCamera': 'camera from world', b'worldToNDC': 'NDC from world'}
+
+    def transforms(header):
+        return {name: header[name] for name in names if name in header}
+
+    expected = transforms(attrs)
+    info = subprocess.check_output([imgtool, 'info', source], cwd=root, timeout=60, text=True)
+    for name, label in names.items():
+        rows = [line.split(': ', 1)[1] for line in info.splitlines()
+                if line.strip().startswith(label + ': ')]
+        assert len(rows) == int(name in expected), (label, rows)
+        if rows:
+            values = [float(v) for v in rows[0].replace('[', '').replace(']', '').split(',')]
+            assert struct.pack('<16f', *values) == expected[name], (label, values)
+
+    def write(command, *flags):
+        out = root / (command + '.exr')
+        out.unlink(missing_ok=True)
+        subprocess.run([imgtool, command, *flags, '--outfile', out, source],
+                       cwd=root, capture_output=True, timeout=60, check=True)
+        return transforms(attributes(out))
+
+    assert write('convert') == expected
+    if b'worldToNDC' in expected:
+        # Changing the projection invalidates NDC but retains the camera frame.
+        assert write('makeequiarea', '--resolution', '4') == {
+            b'worldToCamera': expected[b'worldToCamera']}
+
+
+def check_camera_attributes(renderer, root, imgtool):
     # The shutter opens a quarter of the way through a four-unit move.
     # EXR keeps the view at that instant even in the moving camera frame.
     view = (1, 0, 0, -1, 0, 1, 0, 0, 0, 0, 1, 4, 0, 0, 0, 1)
@@ -52,14 +82,16 @@ Shape "sphere"
             values = struct.unpack('<16f', attrs[name])
             assert all(math.isclose(a, b, rel_tol=2e-6, abs_tol=2e-6)
                        for a, b in zip(values, expected)), (film, camera, name, values)
+        if film == 'rgb':
+            check_camera_tools(imgtool, root, dst, attrs)
 
 
-def check_motion(renderer: Path):
+def check_motion(renderer: Path, imgtool: Path):
     # The sphere is directly visible. Its image needs neither indirect light
     # nor a particular light sampler. Normalizing removes exposure differences.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        check_camera_attributes(renderer, root)
+        check_camera_attributes(renderer, root, imgtool)
         src = root / 'camera.pbrt'
         out = root / 'frame.pfm'
 

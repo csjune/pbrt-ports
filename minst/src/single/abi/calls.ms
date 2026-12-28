@@ -263,6 +263,8 @@ pub extern fn lml_exr_pxr24_decompress(arg0: ptr, arg1: i64, arg2: ptr, arg3: i6
 
 pub extern fn lml_exr_read_metadata(arg0: ptr, arg1: i64, arg2: ptr) -> i32
 
+pub extern fn lml_exr_read_transforms(buf: ptr, len_value: i64, camera: ptr, ndc: ptr) -> i32
+
 pub extern fn lml_exr_set_default_render_time_sec(arg0: f32)
 
 pub extern fn lml_exr_set_global_parallel_hooks(arg0: ptr, arg1: ptr, arg2: ptr)

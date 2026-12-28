@@ -1602,8 +1602,8 @@ fn test_coated_conductor_roughness() {
         let matches: bool = abs < 3.8146973e-6 as f32
         c_check(positive)
         c_check(matches)
-        let rough: i32 = bxdf.mat_is_pure_delta_at(mats, nm, 3, 0, tex, rec.zero_vec3f(), 0, n, rec.zero_vec2f(), rec.zero_texture_diffs())
-        let mirror: i32 = bxdf.mat_is_pure_delta_at(mats, nm, 4, 0, tex, rec.zero_vec3f(), 0, n, rec.zero_vec2f(), rec.zero_texture_diffs())
+        let rough: i32 = bxdf.mat_is_pure_delta_at(mats, nm, 3, 0, tex, rec.zero_vec3f(), 0, n, rec.zero_vec2f(), rec.zero_texture_diffs(), lams)
+        let mirror: i32 = bxdf.mat_is_pure_delta_at(mats, nm, 4, 0, tex, rec.zero_vec3f(), 0, n, rec.zero_vec2f(), rec.zero_texture_diffs(), lams)
         let glossy_ok: bool = rough == 0
         let mirror_ok: bool = mirror == 1
         c_check(glossy_ok)

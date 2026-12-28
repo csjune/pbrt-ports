@@ -1283,7 +1283,7 @@ fn vertex_is_connectible(sc: usize, v: usize, lams: rec.F32x4) -> bool {
                 let dpdu = codec.read_vec3f(v + layout.BDPT_VERTEX_DPDU)
                 return bxdf.bsdf_refl_trans(mats, mid, tex, pos, face, ns, dpdu, uv, footprint, wo, lams) != 0
             }
-            let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mid, regularize, tex, pos, face, ns, uv, footprint)
+            let is_d: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mid, regularize, tex, pos, face, ns, uv, footprint, lams)
             return is_d == 0
         }
         _ => {
@@ -1359,8 +1359,7 @@ pub fn bdpt_light_origin(sc: usize, v: usize, lams: rec.F32x4) -> rec.Vec3f {
     return ctx
 }
 
-fn vertex_f_and_pdf_lam(sc: usize, v: usize, next: usize, lams: rec.F32x4, mode: i32, out_pdf: usize) -> rec.F32x4 {
-    mem.store_f32(out_pdf, -1.0 as f32)
+fn vertex_f(sc: usize, v: usize, next: usize, lams: rec.F32x4, mode: i32) -> rec.F32x4 {
     let vp: rec.Vec3f = codec.read_vec3f(v + layout.BDPT_VERTEX_POSITION)
     let np: rec.Vec3f = codec.read_vec3f(next + layout.BDPT_VERTEX_POSITION)
     let dv: rec.Vec3f = linalg_shims.vec3_sub(np, vp)
@@ -1395,7 +1394,7 @@ fn vertex_f_and_pdf_lam(sc: usize, v: usize, next: usize, lams: rec.F32x4, mode:
         mid = 0
     }
     let regularize: i32 = mem.load_i32(v + layout.BDPT_VERTEX_REGULARIZE)
-    let f: rec.F32x4 = bxdf.bsdf_f_and_pdf_diff_reg(mats, mid, texs, vp, tri, ns, dpdu, uv, uvd, wo, wi, lams, mode, regularize, out_pdf)
+    let f: rec.F32x4 = bxdf.bsdf_f_and_pdf_diff_reg(mats, mid, texs, vp, tri, ns, dpdu, uv, uvd, wo, wi, lams, mode, regularize, 0)
     return f
 }
 
@@ -2279,7 +2278,7 @@ fn remap0(f: f32) -> f32 {
     return r
 }
 
-fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: usize, sampled: usize, s: i32, t: i32, lams: rec.F32x4, cached_bpdf_qs: f32, cached_bpdf_pt: f32, splat_sc: f32, inv_splat_sc: f32) -> f32 {
+fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: usize, sampled: usize, s: i32, t: i32, lams: rec.F32x4, splat_sc: f32, inv_splat_sc: f32) -> f32 {
     if (s + t) == 2 {
         return 1.0 as f32
     }
@@ -2323,13 +2322,10 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
         let bak_pt_pr: f32 = mem.load_f32(pt_prp)
         var np_pt: f32 = 0.0
         if has_qs {
-            if cached_bpdf_qs >= 0.0 as f32 {
-                let np_pt_sc: f32 = vertex_convert_density(qs, cached_bpdf_qs, pt)
-                np_pt = np_pt_sc
-            } else {
-                let np_pt_se: f32 = vertex_pdf(sc, qs, qsm, pt, lams)
-                np_pt = np_pt_se
-            }
+            // Vertex::PDF reconstructs both directions from vertex positions.
+            // The BSDF value used the stored outgoing direction. Even one
+            // different bit can select a different layered PDF sample.
+            np_pt = vertex_pdf(sc, qs, qsm, pt, lams)
         } else {
             let np_pt_0: f32 = vertex_pdf_light_origin(sc, power_ls, pt, ptm)
             np_pt = np_pt_0
@@ -2360,14 +2356,7 @@ fn bdpt_mis_weight(sc: usize, power_ls: usize, light_verts: usize, cam_verts: us
     if has_qs {
         let qs_prp: usize = qs + layout.BDPT_VERTEX_PDF_REVERSE
         let bak_qs_pr: f32 = mem.load_f32(qs_prp)
-        var np_qs: f32 = 0.0
-        if cached_bpdf_pt >= 0.0 as f32 {
-            let np_qs_c: f32 = vertex_convert_density(pt, cached_bpdf_pt, qs)
-            np_qs = np_qs_c
-        } else {
-            let np_qs_e: f32 = vertex_pdf(sc, pt, ptm, qs, lams)
-            np_qs = np_qs_e
-        }
+        let np_qs = vertex_pdf(sc, pt, ptm, qs, lams)
         mem.store_f32(qs_prp, np_qs)
         saved_qs_pr = bak_qs_pr
     } else {
@@ -2475,8 +2464,6 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
     let p_l_a: usize = mem.stack(4, 4)
     let err_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let nl_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
-    let bpdf_qs_a: usize = mem.stack(4, 4)
-    let bpdf_pt_a: usize = mem.stack(4, 4)
     mem.store_i32(out_has_praster, 0)
     let s_neg: bool = s < 0
     let t_lt1: bool = t < 1
@@ -2497,8 +2484,6 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
         }
     }
     var L_raw: rec.F32x4 = rec.zero_f32x4()
-    var c_bpdf_qs: f32 = 0.0
-    var c_bpdf_pt: f32 = 0.0
     if s == 0 {
         let tm1_0: i32 = t - 1
         let tm2_0: i32 = t - 2
@@ -2512,8 +2497,6 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
         let b_0: rec.F32x4 = codec.read_f32x4(pt_0 + layout.BDPT_VERTEX_BETA)
         let L_s0: rec.F32x4 = vec.fmul_f32x4(le_0, b_0)
         L_raw = L_s0
-        c_bpdf_qs = -1.0 as f32
-        c_bpdf_pt = -1.0 as f32
     } else {
         if t == 1 {
             let qs_1: usize = light_verts + (s - 1) as i64 as usize * layout.BDPT_VERTEX_SIZE
@@ -2553,8 +2536,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
             mem.store_i32(sampled + layout.BDPT_VERTEX_LIGHT_ID, -1)
             mem.store_i32(sampled + layout.BDPT_VERTEX_ON_SURFACE, cam_ons)
             let qs1_b: rec.F32x4 = codec.read_f32x4(qs_1 + layout.BDPT_VERTEX_BETA)
-            let qs1_f: rec.F32x4 = vertex_f_and_pdf_lam(sc, qs_1, sampled, lams, 1, bpdf_qs_a)
-            let bpdf_qs_t1: f32 = mem.load_f32(bpdf_qs_a)
+            let qs1_f: rec.F32x4 = vertex_f(sc, qs_1, sampled, lams, 1)
             let lt1_1: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(qs1_b, qs1_f), c_beta)
             let qs1_os: i32 = mem.load_i32(qs_1 + layout.BDPT_VERTEX_ON_SURFACE)
             var lt1_2: rec.F32x4 = rec.zero_f32x4()
@@ -2581,8 +2563,6 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
             let vcsc: rec.F32x4 = splat4(splat_sc)
             let L_t1: rec.F32x4 = vec.fmul_f32x4(lt1_2, vcsc)
             L_raw = L_t1
-            c_bpdf_qs = bpdf_qs_t1
-            c_bpdf_pt = -1.0 as f32
         } else {
             if s == 1 {
                 let pt_1: usize = cam_verts + (t - 1) as i64 as usize * layout.BDPT_VERTEX_SIZE
@@ -2644,8 +2624,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 let pf_s1: f32 = vertex_pdf_light_origin(sc, power_ls, sampled, pt_1)
                 mem.store_f32(sampled + layout.BDPT_VERTEX_PDF_FORWARD, pf_s1)
                 let pt1_b: rec.F32x4 = codec.read_f32x4(pt_1 + layout.BDPT_VERTEX_BETA)
-                let pt1_f: rec.F32x4 = vertex_f_and_pdf_lam(sc, pt_1, sampled, lams, 0, bpdf_pt_a)
-                let bpdf_pt_s1: f32 = mem.load_f32(bpdf_pt_a)
+                let pt1_f: rec.F32x4 = vertex_f(sc, pt_1, sampled, lams, 0)
                 let ls1_1: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(pt1_b, pt1_f), l_beta1)
                 let pt1_os: i32 = mem.load_i32(pt_1 + layout.BDPT_VERTEX_ON_SURFACE)
                 var L_s1: rec.F32x4 = rec.zero_f32x4()
@@ -2666,8 +2645,6 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                     return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
                 }
                 L_raw = L_s1
-                c_bpdf_qs = -1.0 as f32
-                c_bpdf_pt = bpdf_pt_s1
             } else {
                 let sm1_g: i32 = s - 1
                 let tm1_g: i32 = t - 1
@@ -2680,14 +2657,12 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 }
                 let qsg_b: rec.F32x4 = codec.read_f32x4(qs_g + layout.BDPT_VERTEX_BETA)
                 let ptg_b: rec.F32x4 = codec.read_f32x4(pt_g + layout.BDPT_VERTEX_BETA)
-                let fq: rec.F32x4 = vertex_f_and_pdf_lam(sc, qs_g, pt_g, lams, 1, bpdf_qs_a)
+                let fq: rec.F32x4 = vertex_f(sc, qs_g, pt_g, lams, 1)
                 let fq_blk: i32 = spectrum.spec_is_black(fq)
                 if fq_blk != 0 {
                     return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
                 }
-                let fp: rec.F32x4 = vertex_f_and_pdf_lam(sc, pt_g, qs_g, lams, 0, bpdf_pt_a)
-                let bpdf_qs_g: f32 = mem.load_f32(bpdf_qs_a)
-                let bpdf_pt_g: f32 = mem.load_f32(bpdf_pt_a)
+                let fp: rec.F32x4 = vertex_f(sc, pt_g, qs_g, lams, 0)
                 let lg2: rec.F32x4 = vec.fmul_f32x4(vec.fmul_f32x4(vec.fmul_f32x4(qsg_b, fq), fp), ptg_b)
                 let g_blk: i32 = spectrum.spec_is_black(lg2)
                 if g_blk != 0 {
@@ -2716,8 +2691,6 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
                 let vgv: rec.F32x4 = splat4(gv_fin)
                 let L_gen: rec.F32x4 = vec.fmul_f32x4(lg2, vgv)
                 L_raw = L_gen
-                c_bpdf_qs = bpdf_qs_g
-                c_bpdf_pt = bpdf_pt_g
             }
         }
     }
@@ -2725,7 +2698,7 @@ fn bdpt_connect_core(sc: usize, power_ls: usize, lams: rec.F32x4, light_verts: u
     if r_blk != 0 {
         return rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }
     }
-    let mw: f32 = bdpt_mis_weight(sc, power_ls, light_verts, cam_verts, sampled, s, t, lams, c_bpdf_qs, c_bpdf_pt, splat_sc, inv_splat_sc)
+    let mw: f32 = bdpt_mis_weight(sc, power_ls, light_verts, cam_verts, sampled, s, t, lams, splat_sc, inv_splat_sc)
     let vmw: rec.F32x4 = splat4(mw)
     return vec.fmul_f32x4(L_raw, vmw)
 }

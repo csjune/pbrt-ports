@@ -494,6 +494,7 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                     let si_dp: rec.Vec3f = codec.read_vec3f(si + layout.SURFACE_INTERACTION_SHADING_DPDU)
                     let depth_next: i32 = depth + 1
                     var visible_diffuse = false
+                    var visible_glossy = false
                     if saved != 0 {
                         let forced = mem.stack(layout.PBRT_MATERIAL_SIZE, 32)
                         diffuse.prepare(forced, mats, mat_id, textures, si, uvd, lams, samp)
@@ -512,17 +513,17 @@ fn sppm_camera_worker(tx0: i32, ty0: i32, tx1: i32, ty1: i32, tid: i32, vctx: us
                         // A black diffuse patch has no scattering flags and
                         // must not change the progressive photon grid.
                         visible_diffuse = bxdf.bsdf_refl_trans(mats, mat_id, textures, si_p, si_tri, si_ns, si_dp, si_uv, uvd, si_wo, lams) != 0
-                    } else {
-                        visible_diffuse = mk_d == 4
+                    } else if mk_d == 4 || mk_d == 5 {
+                        let kind = bxdf.coating_class(mp_d, mk_d, 0, textures, si_p, si_tri, si_ns, si_uv, uvd, lams)
+                        visible_diffuse = kind == 2
+                        visible_glossy = kind == 1 && depth_next == max_depth
+                    } else if depth_next == max_depth {
+                        visible_glossy = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, uvd, lams) == 0
                     }
                     // The light and its position are sampled even for a delta
                     // interface. Its zero BSDF contribution is discarded later.
                     let Ld: rec.F32x4 = sppm_sample_ld(sc, si, mats, mat_id, lams, samp, uvd)
                     sppm_add_ld(pix_ld, vec.fmul_f32x4(beta, Ld), row_r, row_g, row_b)
-                    var visible_glossy = false
-                    if depth_next == max_depth && !visible_diffuse && mk_d != 0 && mk_d != 3 {
-                        visible_glossy = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, 0, textures, si_p, si_tri, si_ns, si_uv, uvd) == 0
-                    }
                     var have_vp_next: i32 = 0
                     if visible_diffuse || visible_glossy {
                         mem.store_i32(pix + layout.SPPM_PIXEL_VP_VALID, 1)

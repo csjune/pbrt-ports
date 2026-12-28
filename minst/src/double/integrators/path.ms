@@ -249,7 +249,7 @@ fn path_li_ex(sc: usize, ray0: rec.Ray, swl_p: usize, samp: usize, pfilm: rec.Ve
                         let id_sss: i32 = bxdf.dielectric_is_smooth_reg(mp_chk, do_reg)
                         is_delta_i = id_sss
                     } else {
-                        let id_std: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, do_reg, textures, si_p, si_tri, si_ns, si_uv, uv_diffs)
+                        let id_std: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, do_reg, textures, si_p, si_tri, si_ns, si_uv, uv_diffs, lams)
                         is_delta_i = id_std
                     }
                     let do_nee: bool = has_lights && (is_delta_i == 0)

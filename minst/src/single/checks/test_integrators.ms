@@ -14,6 +14,7 @@ use integrators.function_eval
 use integrators.report
 use integrators.simplevol
 use integrators.volpath
+use integrators.wavefront
 use render.film_camera
 use scene.parser
 use scene.scene
@@ -478,6 +479,10 @@ fn reference_render(sc: usize) -> bool {
 }
 
 fn reference_case(text: usize, expected: f64, forced: bool) -> bool {
+    return check_reference(text, expected, forced, false)
+}
+
+fn check_reference(text: usize, expected: f64, forced: bool, queued: bool) -> bool {
     let sc = mem.stack(layout.PBRT_SCENE_SIZE, 16)
     scene.scene_init(sc)
     var valid = read_scene(sc, text) && diffuse.enabled(sc) == forced
@@ -486,7 +491,12 @@ fn reference_case(text: usize, expected: f64, forced: bool) -> bool {
         valid = scene.scene_finalize(sc) != 0
     }
     if valid {
-        valid = reference_render(sc) && mean_match(sc, expected)
+        if queued {
+            wavefront.render_wavefront_film(sc)
+        } else {
+            valid = reference_render(sc)
+        }
+        valid = valid && mean_match(sc, expected)
     }
     scene.scene_free(sc)
     return valid
@@ -626,6 +636,45 @@ fn check_sppm_subsurface_explicit() -> bool {
     return reference_case(text, 0.6689661358379655, false)
 }
 
+// Smooth coatings require no direct-light proposal. The light and
+// bidirectional paths must trace the layer in importance mode.
+fn check_path_coatedconductor() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return reference_case(text, 0.6811821388287677, false)
+}
+
+fn check_volpath_coatedconductor() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"volpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return reference_case(text, 0.6820620573643181, false)
+}
+
+fn check_lightpath_coateddiffuse() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"lightpath\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n\nMaterial \"diffuse\"\nTranslate 1 0 -.35\nShape \"sphere\" \"float radius\" .5\n")
+    return reference_case(text, 0.10314999706075964, false)
+}
+
+fn check_bdpt_coateddiffuse() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\"\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return reference_case(text, 0.630951511570149, false)
+}
+
+// The layered PDF must use the reconstructed connection direction.
+// Wavefront keeps the direct dimensions reserved even for a mirror.
+fn check_wavefront_mirror() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"path\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.6808155532926321, false, true)
+}
+
+fn check_bdpt_rough_layer() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coateddiffuse\" \"float roughness\" 0.2\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.613163609471586, false, false)
+}
+
+fn check_bdpt_rough_conductor() -> bool {
+    let text = mem.literal("Option \"seed\" 7\nFilm \"rgb\" \"integer xresolution\" 8 \"integer yresolution\" 6 \"bool savefp16\" false\nSampler \"independent\" \"integer pixelsamples\" 8\nIntegrator \"bdpt\" \"integer maxdepth\" 3\nCamera \"perspective\" \"float fov\" 43\nWorldBegin\nLightSource \"infinite\" \"rgb L\" [0.7 0.9 0.6]\nMaterial \"coatedconductor\" \"float interface.roughness\" 0.2\nTranslate -0.1 0.2 3\nShape \"sphere\" \"float radius\" .7\n")
+    return check_reference(text, 0.6345731678108374, false, false)
+}
+
 pub fn test_integrators_all() {
     rgb2spec_init.colorspace_init_builtins()
     ffi.lml_test_record(mem.literal("integrators/option_precedence"), option_precedence() as i32)
@@ -656,6 +705,13 @@ pub fn test_integrators_all() {
     ffi.lml_test_record(mem.literal("integrators/sppm_dielectric"), check_sppm_dielectric() as i32)
     ffi.lml_test_record(mem.literal("integrators/sppm_subsurface"), check_sppm_subsurface() as i32)
     ffi.lml_test_record(mem.literal("integrators/sppm_subsurface_explicit"), check_sppm_subsurface_explicit() as i32)
+    ffi.lml_test_record(mem.literal("integrators/path_coatedconductor"), check_path_coatedconductor() as i32)
+    ffi.lml_test_record(mem.literal("integrators/volpath_coatedconductor"), check_volpath_coatedconductor() as i32)
+    ffi.lml_test_record(mem.literal("integrators/lightpath_coateddiffuse"), check_lightpath_coateddiffuse() as i32)
+    ffi.lml_test_record(mem.literal("integrators/bdpt_coateddiffuse"), check_bdpt_coateddiffuse() as i32)
+    ffi.lml_test_record(mem.literal("integrators/wavefront_mirror"), check_wavefront_mirror() as i32)
+    ffi.lml_test_record(mem.literal("integrators/bdpt_rough_layer"), check_bdpt_rough_layer() as i32)
+    ffi.lml_test_record(mem.literal("integrators/bdpt_rough_conductor"), check_bdpt_rough_conductor() as i32)
     ffi.lml_test_record(mem.literal("integrators/texture_footprint"), texture_footprint() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffusetransmission"), check_bdpt_diffusetransmission() as i32)
     ffi.lml_test_record(mem.literal("integrators/bdpt_diffuse"), check_bdpt_diffuse() as i32)

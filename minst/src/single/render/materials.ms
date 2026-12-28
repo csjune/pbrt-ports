@@ -882,7 +882,7 @@ fn bottom_sample(wo: rec.Vec3f, u: rec.Vec2f, is_cond: i32, base_a: rec.F32x4, b
 
 // Fused Coated f + optional pdf (when out_pdf .= null, reuses flipped wo/wi, fused top dielectric f+pdf,
 // and deterministic smooth-top bottom_pdf; rough-top uses independent RNG stream to preserve zero-bias MIS.)
-pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f, wi_pdf_in: rec.Vec3f, tr_top: rec.TrowbridgeReitz, eta_top: f32, is_cond: i32, base_a: rec.F32x4, base_b: rec.F32x4, tr_bot: rec.TrowbridgeReitz, thickness: f32, albedo: rec.F32x4, mp: usize, g: f32, out_pdf: usize) -> rec.F32x4 {
+pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f, wi_pdf_in: rec.Vec3f, tr_top: rec.TrowbridgeReitz, eta_top: f32, is_cond: i32, base_a: rec.F32x4, base_b: rec.F32x4, tr_bot: rec.TrowbridgeReitz, thickness: f32, albedo: rec.F32x4, mp: usize, g: f32, mode: i32, out_pdf: usize) -> rec.F32x4 {
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
     let ps_wi_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let bpdf_a: usize = mem.stack(4, 4)
@@ -907,7 +907,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
     let count: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_SAMPLE_COUNT)
     let samples_value: i32 = ffi.smax_i32(count, 1)
     let max_depth: i32 = mem.load_i32(mp + layout.PBRT_MATERIAL_MAX_DEPTH)
-    let top: rec.F32x4 = dielectric_f_mode(wo, wi, tr_top, eta_top, 0)
+    let top: rec.F32x4 = dielectric_f_mode(wo, wi, tr_top, eta_top, mode)
     let ns4: rec.F32x4 = spec_splat(samples_value as f32)
     let initial: rec.F32x4 = vec.fmul_f32x4(ns4, top)
     layer_rng(rng, mp, wo, wi)
@@ -921,7 +921,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
         let u0y: f32 = film_camera.rng_uniform_f32(rng)
         let u0a: rec.Vec2f = rec.Vec2f { x: u0x, y: 0.0 }
         let u0: rec.Vec2f = vec.with_vec2f_1(u0a, u0y)
-        let wos: rec.BSDFSample = dielectric_sample_flags(wo, uc0, u0, tr_top, eta_top, 0, 2)
+        let wos: rec.BSDFSample = dielectric_sample_flags(wo, uc0, u0, tr_top, eta_top, mode, 2)
         let wos_f: rec.F32x4 = wos.f
         let wos_wi: rec.Vec3f = wos.wi
         let wos_pdf: f32 = wos.pdf
@@ -936,7 +936,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
             let u1y: f32 = film_camera.rng_uniform_f32(rng)
             let u1a: rec.Vec2f = rec.Vec2f { x: u1x, y: 0.0 }
             let u1: rec.Vec2f = vec.with_vec2f_1(u1a, u1y)
-            let wis: rec.BSDFSample = dielectric_sample_flags(wi, uc1, u1, tr_top, eta_top, 1, 2)
+            let wis: rec.BSDFSample = dielectric_sample_flags(wi, uc1, u1, tr_top, eta_top, (1 - mode), 2)
             let wis_f: rec.F32x4 = wis.f
             let wis_wi: rec.Vec3f = wis.wi
             let wis_pdf: f32 = wis.pdf
@@ -1038,7 +1038,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                                     let head_up: bool = ps_wiz > 0.0 as f32
                                     if head_up && !top_spec {
                                         let nps_wi: rec.Vec3f = linalg_shims.vec3_neg(ps_wi)
-                                        let fex_m: rec.F32x4 = dielectric_f_mode(nps_wi, wi, tr_top, eta_top, 0)
+                                        let fex_m: rec.F32x4 = dielectric_f_mode(nps_wi, wi, tr_top, eta_top, mode)
                                         let fex_blk: i32 = spectrum.spec_is_black(fex_m)
                                         if fex_blk == 0 {
                                             let ex_pdf_m: f32 = dielectric_pdf_flags(wi, nps_wi, tr_top, eta_top, 2)
@@ -1106,7 +1106,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                         let uty: f32 = film_camera.rng_uniform_f32(rng)
                         let uta: rec.Vec2f = rec.Vec2f { x: utx, y: 0.0 }
                         let ut: rec.Vec2f = vec.with_vec2f_1(uta, uty)
-                        let bs_tr: rec.BSDFSample = dielectric_sample_flags(nw_if, uc_tr, ut, tr_top, eta_top, 0, 1)
+                        let bs_tr: rec.BSDFSample = dielectric_sample_flags(nw_if, uc_tr, ut, tr_top, eta_top, mode, 1)
                         let tr_f: rec.F32x4 = bs_tr.f
                         let w_tr: rec.Vec3f = bs_tr.wi
                         let tr_pdf: f32 = bs_tr.pdf
@@ -1168,7 +1168,7 @@ pub fn coated_f_and_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, wo_pdf_in: rec.Vec3f
                         f_bot_fin = f_after_b1
                     } else {
                         let nw_br: rec.Vec3f = linalg_shims.vec3_neg(w_br)
-                        let fex_b: rec.F32x4 = dielectric_f_mode(nw_br, wi, tr_top, eta_top, 0)
+                        let fex_b: rec.F32x4 = dielectric_f_mode(nw_br, wi, tr_top, eta_top, mode)
                         let fexb_blk: i32 = spectrum.spec_is_black(fex_b)
                         if fexb_blk == 0 {
                             let expdf_b: f32 = dielectric_pdf_flags(wi, nw_br, tr_top, eta_top, 2)
@@ -1304,13 +1304,13 @@ pub fn coated_pdf(wo_in: rec.Vec3f, wi_in: rec.Vec3f, tr_top: rec.TrowbridgeReit
     return base + (0.9 as f32 * avg)
 }
 
-pub fn coated_sample(wo_in: rec.Vec3f, uc: f32, u: rec.Vec2f, tr_top: rec.TrowbridgeReitz, eta_top: f32, is_cond: i32, base_a: rec.F32x4, base_b: rec.F32x4, tr_bot: rec.TrowbridgeReitz, thickness: f32, albedo: rec.F32x4, mp: usize, g: f32) -> rec.BSDFSample {
+pub fn coated_sample(wo_in: rec.Vec3f, uc: f32, u: rec.Vec2f, tr_top: rec.TrowbridgeReitz, eta_top: f32, is_cond: i32, base_a: rec.F32x4, base_b: rec.F32x4, tr_bot: rec.TrowbridgeReitz, thickness: f32, albedo: rec.F32x4, mp: usize, g: f32, mode: i32) -> rec.BSDFSample {
     let rng: usize = mem.stack(layout.PBRT_RNG_SIZE, 8)
     let ps_wi_a: usize = mem.stack(layout.VEC3F_SIZE, 4)
     let flip: bool = wo_in.z < 0.0 as f32
     let nwo: rec.Vec3f = linalg_shims.vec3_neg(wo_in)
     let wo: rec.Vec3f = if flip { nwo } else { wo_in }
-    let bs0: rec.BSDFSample = dielectric_sample_flags(wo, uc, u, tr_top, eta_top, 0, 3)
+    let bs0: rec.BSDFSample = dielectric_sample_flags(wo, uc, u, tr_top, eta_top, mode, 3)
     let f0: rec.F32x4 = bs0.f
     let w0: rec.Vec3f = bs0.wi
     let p0: f32 = bs0.pdf
@@ -1451,7 +1451,7 @@ pub fn coated_sample(wo_in: rec.Vec3f, uc: f32, u: rec.Vec2f, tr_top: rec.Trowbr
         let ui: rec.Vec2f = vec.with_vec2f_1(uia, uiy)
         var bs_if: rec.BSDFSample = rec.zero_bsdfsample()
         if at_top_if {
-            let bs_t: rec.BSDFSample = dielectric_sample_flags(nw_if, uc_if, ui, tr_top, eta_top, 0, 3)
+            let bs_t: rec.BSDFSample = dielectric_sample_flags(nw_if, uc_if, ui, tr_top, eta_top, mode, 3)
             bs_if = bs_t
         } else {
             let bs_b: rec.BSDFSample = bottom_sample(nw_if, ui, is_cond, base_a, base_b, tr_bot)

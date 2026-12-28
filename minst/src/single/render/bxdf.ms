@@ -1258,16 +1258,40 @@ fn mat_is_pure_delta_rec(mats: usize, n_mats: i32, mat_id: i32, reg: i32, depth:
     }
 }
 
+// A layered BSDF is diffuse if its participating layer or a diffuse
+// substrate scatters. Otherwise a rough interface is glossy. A pair of
+// smooth interfaces only supports specular transport.
+pub fn coating_class(mp: usize, kind: i32, reg: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, lams: rec.F32x4) -> i32 {
+    let flags = mem.load_i32(mp + layout.PBRT_MATERIAL_BAKED_FLAGS)
+    let albedo = materials.mat_eval_albedo_r2(mp, flags, lams)
+    if spectrum.spec_is_black(albedo) == 0 { return 2 }
+    var top = rec.zero_trowbridge_reitz()
+    if kind == 4 {
+        let base = mat_eval_albedo_r0(mp, flags, textures, p, face_idx, uv, footprint, ns, lams)
+        if spectrum.spec_is_black(base) == 0 { return 2 }
+        top = mat_load_tr0_cdiff(mp, flags, textures, p, face_idx, uv, footprint, ns)
+    } else {
+        let bottom = mat_load_conductor_layer(mp, flags, 1, textures, p, face_idx, uv, footprint, ns)
+        if !materials.tr_is_smooth(maybe_reg_tr(bottom, reg)) { return 1 }
+        top = mat_load_conductor_layer(mp, flags, 0, textures, p, face_idx, uv, footprint, ns)
+    }
+    let eta = mat_load_eta_lam(mp, lams.x)
+    return if eta == 1.0 as f32 || materials.tr_is_smooth(maybe_reg_tr(top, reg)) { 0 } else { 1 }
+}
+
 // Decide whether to draw a direct-light sample using the same roughness
 // and footprint that will be used for scattering. In particular, a texture
 // can alternate between mirror and glossy regions of a single conductor.
-pub fn mat_is_pure_delta_at(mats: usize, n_mats: i32, mat_id: i32, reg: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs) -> i32 {
+pub fn mat_is_pure_delta_at(mats: usize, n_mats: i32, mat_id: i32, reg: i32, textures: usize, p: rec.Vec3f, face_idx: i32, ns: rec.Vec3f, uv: rec.Vec2f, footprint: rec.TextureDiffs, lams: rec.F32x4) -> i32 {
     let valid: bool = mat_id as u32 < n_mats as u32
     if !(valid && (mats != 0)) {
         return 0
     }
     let mp: usize = mats + mat_id as u32 as i64 as usize * layout.PBRT_MATERIAL_SIZE
     let kind: i32 = surface_kind(mem.load_i32(mp))
+    if kind == 4 || kind == 5 {
+        return (coating_class(mp, kind, reg, textures, p, face_idx, ns, uv, footprint, lams) == 0) as i32
+    }
     var fallback: i32 = 0
     match kind {
         1 => {
@@ -1763,7 +1787,7 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
                         let alb_cd: rec.F32x4 = materials.mat_eval_albedo_r2(mp, cd_bf, lams)
                         let cd_wo_p: rec.Vec3f = linalg_shims.bsdf_to_local_pdf_wo(fr, wo_w)
                         let cd_wi_p: rec.Vec3f = linalg_shims.bsdf_to_local_pdf_wi(fr, wi_w)
-                        let fcd: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cd_wo_p, cd_wi_p, tr_cd, cd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), cd_options.x, alb_cd, mp, cd_options.y, out_pdf)
+                        let fcd: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cd_wo_p, cd_wi_p, tr_cd, cd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), cd_options.x, alb_cd, mp, cd_options.y, mode, out_pdf)
                         return fcd
                     }
                     5 => {
@@ -1810,7 +1834,7 @@ fn bsdf_f_and_pdf_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, f
                         let alb_cc: rec.F32x4 = materials.mat_eval_albedo_r2(mp, cc_bf, lams)
                         let cc_wo_p: rec.Vec3f = linalg_shims.bsdf_to_local_pdf_wo(fr, wo_w)
                         let cc_wi_p: rec.Vec3f = linalg_shims.bsdf_to_local_pdf_wi(fr, wi_w)
-                        let fcc: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cc_wo_p, cc_wi_p, tr_cc_t, cc_eta, 1, eta_cc, k_cc, tr_cc_b, cc_th, alb_cc, mp, cc_g, out_pdf)
+                        let fcc: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cc_wo_p, cc_wi_p, tr_cc_t, cc_eta, 1, eta_cc, k_cc, tr_cc_b, cc_th, alb_cc, mp, cc_g, mode, out_pdf)
                         return fcc
                     }
                     7 => {
@@ -2316,7 +2340,7 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                     let tr_cd: rec.TrowbridgeReitz = maybe_reg_tr(tr_cd0, reg)
                     let sr_cd: rec.F32x4 = mat_eval_albedo_r0(mp, scd_bf, textures, p, face_idx, uv, footprint, ns, lams)
                     let alb_cd: rec.F32x4 = materials.mat_eval_albedo_r2(mp, scd_bf, lams)
-                    let scd_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cd, scd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), scd_options.x, alb_cd, mp, scd_options.y)
+                    let scd_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cd, scd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), scd_options.x, alb_cd, mp, scd_options.y, mode)
                     bs = scd_s
                 }
                 5 => {
@@ -2361,7 +2385,7 @@ fn bsdf_sample_rec(mats: usize, mat_id: i32, textures: usize, p: rec.Vec3f, face
                         k_cc = k_cc_sd
                     }
                     let alb_cc: rec.F32x4 = materials.mat_eval_albedo_r2(mp, scc_bf, lams)
-                    let scc_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cct, scc_eta, 1, eta_cc, k_cc, tr_ccb, scc_th, alb_cc, mp, scc_g)
+                    let scc_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cct, scc_eta, 1, eta_cc, k_cc, tr_ccb, scc_th, alb_cc, mp, scc_g, mode)
                     bs = scc_s
                 }
                 7 => {
@@ -3551,7 +3575,7 @@ pub fn bsdf_prepared_f_and_pdf(prep: usize, ns: rec.Vec3f, wi_w: rec.Vec3f, lams
                     let cd_g: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_COATING_G)
                     let cd_wo_pdf: rec.Vec3f = codec.read_vec3f(prep + layout.PBRT_PREPARED_BSDF_WO_PDF)
                     let cd_wi_pdf: rec.Vec3f = linalg_shims.bsdf_to_local_pdf_wi(fr, wi_w)
-                    let fcd: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cd_wo_pdf, cd_wi_pdf, tr_cd, cd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), cd_th, alb_cd, cd_mp, cd_g, out_pdf)
+                    let fcd: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cd_wo_pdf, cd_wi_pdf, tr_cd, cd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), cd_th, alb_cd, cd_mp, cd_g, mode, out_pdf)
                     return fcd
                 }
                 5 => {
@@ -3566,7 +3590,7 @@ pub fn bsdf_prepared_f_and_pdf(prep: usize, ns: rec.Vec3f, wi_w: rec.Vec3f, lams
                     let cc_g: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_COATING_G)
                     let cc_wo_pdf: rec.Vec3f = codec.read_vec3f(prep + layout.PBRT_PREPARED_BSDF_WO_PDF)
                     let cc_wi_pdf: rec.Vec3f = linalg_shims.bsdf_to_local_pdf_wi(fr, wi_w)
-                    let fcc: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cc_wo_pdf, cc_wi_pdf, tr_cct, cc_eta, 1, eta_cc, k_cc, tr_ccb, cc_th, alb_cc, cc_mp, cc_g, out_pdf)
+                    let fcc: rec.F32x4 = materials.coated_f_and_pdf(wo, wi, cc_wo_pdf, cc_wi_pdf, tr_cct, cc_eta, 1, eta_cc, k_cc, tr_ccb, cc_th, alb_cc, cc_mp, cc_g, mode, out_pdf)
                     return fcc
                 }
                 7 => {
@@ -3766,7 +3790,7 @@ pub fn bsdf_prepared_sample(prep: usize, ns: rec.Vec3f, dpdu: rec.Vec3f, uc: f32
                     let alb_cd: rec.F32x4 = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC1)
                     let cd_mp: usize = mem.load_usize(prep + layout.PBRT_PREPARED_BSDF_MATERIAL)
                     let cd_g: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_COATING_G)
-                    let scd_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cd, cd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), cd_th, alb_cd, cd_mp, cd_g)
+                    let scd_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cd, cd_eta, 0, sr_cd, rec.F32x4 { x: 0.0 as f32, y: 0.0 as f32, z: 0.0 as f32, w: 0.0 as f32 }, rec.zero_trowbridge_reitz(), cd_th, alb_cd, cd_mp, cd_g, mode)
                     bs = scd_s
                 }
                 5 => {
@@ -3779,7 +3803,7 @@ pub fn bsdf_prepared_sample(prep: usize, ns: rec.Vec3f, dpdu: rec.Vec3f, uc: f32
                     let alb_cc: rec.F32x4 = codec.read_f32x4(prep + layout.PBRT_PREPARED_BSDF_SPEC2)
                     let cc_mp: usize = mem.load_usize(prep + layout.PBRT_PREPARED_BSDF_MATERIAL)
                     let cc_g: f32 = mem.load_f32(prep + layout.PBRT_PREPARED_BSDF_COATING_G)
-                    let scc_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cct, cc_eta, 1, eta_cc, k_cc, tr_ccb, cc_th, alb_cc, cc_mp, cc_g)
+                    let scc_s: rec.BSDFSample = materials.coated_sample(wo, uc, u, tr_cct, cc_eta, 1, eta_cc, k_cc, tr_ccb, cc_th, alb_cc, cc_mp, cc_g, mode)
                     bs = scc_s
                 }
                 7 => {

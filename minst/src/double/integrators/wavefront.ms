@@ -920,7 +920,11 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                         let depth1: i32 = depth + 1
                         let hl0: bool = n_lights > 0
                         let hl: bool = hl0 && (lights_2 != 0)
-                        let isd_i: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, do_reg, textures, si_p, si_tri, si_ns, si_uv, uv_diffs)
+                        let isd_i: i32 = bxdf.mat_is_pure_delta_at(mats, n_mats, mat_id, do_reg, textures, si_p, si_tri, si_ns, si_uv, uv_diffs, lams)
+                        // GenerateRaySamples reserves the direct-light dimensions
+                        // even when a specular interface cannot use the sample.
+                        let u_ls = film_camera.sampler_get_1d(samp)
+                        let u_l2 = film_camera.sampler_get_2d(samp)
                         if hl && (isd_i == 0) {
                             let mk_is_diel: bool = mk == 2
                             var prep_arg: usize = 0
@@ -932,8 +936,6 @@ fn wf_stage_eval_materials(sc: usize, states: usize, hit_q: usize, n_hit: i32, s
                                 prep_arg = 0
                             }
                             let ctx_p: rec.Vec3f = bxdf.direct_light_origin(si, prep_arg, mk)
-                            let u_ls: f64 = film_camera.sampler_get_1d(samp)
-                            let u_l2: rec.Vec2f = film_camera.sampler_get_2d(samp)
                             let pick_lid: rec.I32F64Result = lights.light_sampler_sample_remapped(lsamp, ctx_p, ls_n, u_ls, p_l_a)
                             let lid: i32 = pick_lid.a
                             let p_l: f64 = mem.load_f64(p_l_a)

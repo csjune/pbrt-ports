@@ -802,6 +802,46 @@ public class NanoVDBTests
     }
 
     [Fact]
+    public void TrilinearStencilFitsSignedVoxelCoordinates()
+    {
+        // Move the constant root tile to each end of the signed Coord range.
+        // The base voxel and its positive neighbor must both be representable.
+        const int secondTile = 672 + 64 + 64 + 32;
+        foreach (int end in new[] { int.MinValue, int.MaxValue })
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                byte[] data = MakeGrid("density");
+                ulong key = (ulong)((uint)end >> 12) << (42 - 21 * axis);
+                BitConverter.TryWriteBytes(data.AsSpan(secondTile), key);
+                NanoVDBFloatGrid grid = new(data);
+                NanoVDBFastAccessor fast = grid.CreateFastAccessor();
+                void Check(Float x, Float expected)
+                {
+                    Point3f p = new(axis == 0 ? x : 0, axis == 1 ? x : 0, axis == 2 ? x : 0);
+                    Assert.Equal(expected, fast.SampleTrilinearFast(p));
+#if PBRT_FLOAT_AS_DOUBLE
+                    Assert.Equal(expected, grid.SampleTrilinear(p));
+#else
+                    Assert.Equal(expected, grid.SampleTrilinear((p.x, p.y, p.z)));
+#endif
+                }
+                if (end == int.MinValue)
+                {
+                    Check(int.MinValue, RootTileValue);
+                    Check(Float.BitDecrement(int.MinValue), Background);
+                }
+                else
+                {
+                    Check(Float.BitDecrement((Float)int.MaxValue), RootTileValue);
+                    Check((Float)int.MaxValue, Background);
+                }
+                Check(Float.NegativeInfinity, Background);
+                Check(Float.PositiveInfinity, Background);
+                Check(Float.NaN, Background);
+            }
+    }
+
+    [Fact]
     public void TrilinearPrecisionAtLeafFacesEdgesAndCorners()
     {
         NanoVDBFloatGrid grid = new(MakeGrid("density"));

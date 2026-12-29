@@ -709,6 +709,21 @@ public sealed unsafe class NanoVDBFloatGrid
         return curMax;
     }
 
+    // Both floor(p) and floor(p) + 1 must fit in a signed voxel coordinate.
+    // The exclusive upper bound rounds to 2^31 in FP32. All representable
+    // floats below it still leave room for the neighbor.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ValidStencil(Vector128<float> floor) =>
+        Vector128.GreaterThanOrEqualAll(floor, Vector128.Create((float)int.MinValue)) &&
+        Vector128.LessThanAll(floor, Vector128.Create((float)int.MaxValue));
+
+#if PBRT_FLOAT_AS_DOUBLE
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ValidStencil(double x, double y, double z) =>
+        x >= int.MinValue && x < int.MaxValue && y >= int.MinValue && y < int.MaxValue &&
+        z >= int.MinValue && z < int.MaxValue;
+#endif
+
     // Cached direct pointers and origin keys for the last leaf, lower, and upper
     // nodes visited. Keyed by gridId (holding NO managed reference to NanoVDBFloatGrid)
     // so thread-local caches never pin dead grid buffers.
@@ -841,7 +856,7 @@ public sealed unsafe class NanoVDBFloatGrid
         {
             Vector128<float> vxyz = Vector128.Create(x, y, z, 0f);
             Vector128<float> vf = Vector128.Floor(vxyz);
-            if (!Vector128.LessThanOrEqualAll(Vector128.Abs(vf), Vector128.Create(2147483520f)))
+            if (!ValidStencil(vf))
                 return grid.background;
 
             Vector128<float> vu = vxyz - vf;
@@ -1006,7 +1021,7 @@ public sealed unsafe class NanoVDBFloatGrid
         internal double SampleTrilinearExact(NanoVDBFloatGrid grid, double x, double y, double z)
         {
             double fx = Math.Floor(x), fy = Math.Floor(y), fz = Math.Floor(z);
-            if (!(Math.Abs(fx) <= 2147483520.0 && Math.Abs(fy) <= 2147483520.0 && Math.Abs(fz) <= 2147483520.0))
+            if (!ValidStencil(fx, fy, fz))
                 return grid.background;
 
             double ux = x - fx, uy = y - fy, uz = z - fz;
@@ -1561,7 +1576,7 @@ public unsafe struct NanoVDBFastAccessor
     internal float SampleTrilinearFastNoKeepAlive(Vector128<float> vxyz)
     {
         Vector128<float> vf = Vector128.Floor(vxyz);
-        if (!Vector128.LessThanOrEqualAll(Vector128.Abs(vf), Vector128.Create(2147483520f)))
+        if (!NanoVDBFloatGrid.ValidStencil(vf))
             return grid is not null ? grid.background : 0f;
 
         Vector128<float> vu = vxyz - vf;
@@ -1736,7 +1751,7 @@ public unsafe struct NanoVDBFastAccessor
     internal double SampleTrilinearFastNoKeepAlive(double x, double y, double z)
     {
         double fx = Math.Floor(x), fy = Math.Floor(y), fz = Math.Floor(z);
-        if (!(Math.Abs(fx) <= 2147483520.0 && Math.Abs(fy) <= 2147483520.0 && Math.Abs(fz) <= 2147483520.0))
+        if (!NanoVDBFloatGrid.ValidStencil(fx, fy, fz))
             return grid is not null ? grid.background : 0.0;
 
         double ux = x - fx, uy = y - fy, uz = z - fz;

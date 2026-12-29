@@ -9,7 +9,7 @@ The reference is the parent repository’s [pinned `v4` fork](V4_REFERENCE.md), 
 | Renderer | CPU geometry path | Render CLI Vertex Drop | Runtime | Release training / non-PGO control |
 |---|---|---|---|---|
 | [v4](../v4/src/pbrt/cpu/aggregates.cpp) | Reference CPU BVH | Not passed | C++17 + platform libraries | Reference Release, no training |
-| [v4o](../v4o/README.md) | MBVH8, Tri8 | On | C++17 + platform libraries | LLVM static PGO / `-DPBRT_PGO_MODE=OFF` |
+| [v4o](../v4o/README.md) | MBVH8, Tri8 | On | C++20 + platform libraries | LLVM static PGO / `-DPBRT_PGO_MODE=OFF` |
 | [cpp](../cpp/README.md) | MBVH8, Tri8, independent allocator and math | On | Zero-CRT C++20 | LLVM static PGO / `PGO=0` |
 | [C#](../cs/README.md) | MBVH8, SIMD | On | .NET 11 | Runtime tiering and Dynamic PGO, no offline training |
 | [C](../c/README.md) | CWBVH8, Tri8 | On | Zero-CRT C23 | LLVM static PGO / `PGO=0` |
@@ -36,7 +36,7 @@ See [Numerical Precision & Parity Policy](PRECISION.md) for the current floating
       <th align="left">Category</th>
       <th align="left">Optimization</th>
       <th align="center"><code>cs/</code> (.NET 11)</th>
-      <th align="center"><code>v4o/</code> (C++17)</th>
+      <th align="center"><code>v4o/</code> (C++20)</th>
       <th align="center"><code>c/</code> (Zero-CRT C23)</th>
       <th align="center"><code>ll/</code> (LLVM 23 IR)</th>
       <th align="left">Notes</th>

@@ -54,6 +54,19 @@ python3 tools/check_path_parity.py "$CANDIDATE" "$REF" --threads 1 --exact \
 # and mean RGB change by running without --exact. Do not silently rebase failures.
 ```
 
+## Comparing a new implementation
+
+Start with the [live scene suite](V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork).
+The default compares decoded RGB per seed. Separate modes check material
+selection, surface selection at equal depth, hit masks and seed precedence
+when a port still has differences in color or math routines. Keep the
+precision flag, case filters and CPU features with the results.
+
+The fork uses the ordered names of both children of a mixed material. The
+`mix` path case checks the fork against another executable under `--exact --compare-mix`.
+The `mix_repeat` case independently checks that two processes running the
+same binary produce the same image.
+
 ## Why the archived images changed
 
 Controlled Linux x86-64 diagnostic builds used GCC 13.3 or Clang 23.1.7, `-O3 -march=native`, one thread, 24×16 Sobol scenes and the same external libraries and generated RGB table objects within each precision. We rebuilt the renderer sources from both pins. Source substitutions below were separate diagnostic binaries, **not** changes to either reference. At 32 spp, seed 0:

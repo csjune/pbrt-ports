@@ -1,33 +1,40 @@
 # pbrt-v4o (Optimized Standalone C++ Port)
 
-An aggressively optimized, standalone C++17 fork of [pbrt-v4](https://github.com/mmp/pbrt-v4) inside `pbrt-ports`. All third-party dependencies (`src/ext/`, including `flip`, `skymodel`, and `openvdb/nanovdb`) are vendored directly without nested submodules so the entire CPU rendering and image-diff pipeline can be optimized end-to-end while keeping full `pbrt-v4` feature parity (all integrators, `--wavefront`, `PBRT_FLOAT_AS_DOUBLE`, and all companion CLI tools).
+The v4o CPU renderer is a standalone C++ fork of [pbrt-v4](https://github.com/mmp/pbrt-v4).
+It vendors the dependencies in `src/ext/` and builds both FP32 and FP64
+renderers, the CPU wavefront integrator and the companion tools.
+The [pinned fork](../docs/V4_REFERENCE.md) provides the reference for pixel comparisons.
 
 ## Key Optimizations
 
 - **Build & Toolchain (`CMakeLists.txt`)**:
-  - C++17, Clang 23 Full LTO + `ld.lld` (`--icf=safe`, `--lto-O3`), hidden visibility, `-fno-math-errno -fno-trapping-math -fno-plt -fomit-frame-pointer`, Release builds without `-rdynamic`, runtime AVX2+FMA multi-versioning (`[[gnu::target("avx2,fma")]]`) for portable builds, and unified optimization flags across `pbrt_lib`, `flip_lib`, `sky_lib`, and `pspec`.
-  - GCC and Clang ≥14 builds unconditionally disable implicit FP contraction (`-ffp-contract=off`) to keep rounding independent of compiler defaults and cross-file inlining. Explicit FMA remains available (`SampleVisibleWavelengths` uses explicit `FMA` so `u = 1` stays above `Lambda_max` with zero PDF, matching upstream FMA builds). PGO additionally enables conservative geometry, lighting and FLIP kernels.
+  - The renderer targets C++20. Linux Clang Release builds use full LTO and `ld.lld`. Portable x86 builds select AVX2 and FMA kernels at runtime.
+  - GCC and Clang disable implicit contraction with `-ffp-contract=off`. In particular, the two steps in `SampleVisibleWavelengths` keep the FP32 endpoint at 830 nm with a nonzero density. Profile-guided builds use the same rounding policy.
   - `SPPMIntegrator` uses deterministic chunked deposit replay (64 photons/block, 128 blocks/batch, 4,096 deposits/block, overflow re-trace; verified by `tools/check_sppm.py`) and rejects SPPM + `Film "spectral"` before rendering with exit code 1 (`tools/check_film_cli.py`). `MLTIntegrator` guards bootstrap table size against 32-bit overflow (`tools/check_transport_cli.py`).
   - Automatic [Release PGO](../tools/README.md#automatic-release-pgo) for native Linux builds with Clang 18+; optional manual `GENERATE` / `USE` modes.
 - **8-Wide MBVH8, Inline Triangle/Curve Blocks & Fast Scene Build (`cpu/aggregates.h/.cpp`, `util/mesh.cpp`, `parser.cpp`)**:
-  - Collapses the SAH binary BVH (built with 32B SIMD bounds + ping-pong parallel top-splits + LPT scheduling) into 64-byte-aligned 8-wide **MBVH8** nodes (256 B = 4 cache lines) with AVX2 8-wide slab tests (6-FMA fast path guarded against axis-aligned `0 * Inf` NaNs) and front-to-back `tMin`-pruned traversal.
+  - The eight-wide MBVH8 traversal retains the original binary split order and leaf boundaries. This preserves the reference surface at equal distance, including masked triangles and mixed-shape leaves.
   - Packs leaves into zero-spill SoA **`Tri8Block`** batches (AVX2 Woop-Benthin-Wald watertight intersection with outlined cold hit tails, deferred `SurfaceInteraction`, and any-hit `IntersectP`), 64B SoA **`HotCurve`** Bezier leaves, and **`HotInstance`** TLAS→BLAS dispatch, plus parallel `TriQuadMesh::Refine`, `std::from_chars` array parsing, and bulk little-endian binary PLY loading.
 - **L2-Resident CPU Tiled `--wavefront` (`wavefront/cpu_tiled.cpp`, `media.cpp`, `integrator.cpp`)**:
   - Offline CPU `--wavefront` bypasses the ∼50 MB global wavefront queue allocations and runs 8×8 tile × 4-sample batches (≤256 rays, ∼350 KB L2-resident per worker) with zero global barriers, zero atomic queue pushes, lazy `GenerateRaySamples`, direct `Primitive` intersection, and material-batched evaluation.
-  - Fixes two upstream `--wavefront` participating-media bugs (`media.cpp` early return at `w.depth == maxDepth` before emitting escaped/area-light radiance and medium interfaces consuming `wavefrontDepth` budget, plus missing `depth` assignment in `MediumSampleQueue::Push(RayWorkItem, Float)`), eliminating the upstream `-2.52%` brightness bias on volumetric scenes.
+  - The medium queues preserve path depth across interfaces and separate camera samples from transport samples. The [comparison suite](../docs/V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork) covers transmission, medium vertices and escaped or emitted radiance.
 - **Separable 1D+1D AVX2 FMA `FLIP` (`src/ext/flip/flip.cpp`)**:
   - Replaces the 2D 51×51 spatial/feature convolutions with mathematically exact separable 1D+1D even/odd AVX2 FMA passes over planar float buffers, a persistent RAII thread pool, minimax `sRGB2Linear`, 8-wide AVX2 Halley `cbrt`, and fused `YCxCz -> Lab + Hunt + HyAB` evaluation (falls back to the exact 2D path when `PBRT_CONSERVATIVE_FP=ON`).
 - **SIMD Spectral Math, Shading, Geometry & Sampling**:
-  - Hardware F16C `Half <-> float` (`util/float.h`), SSE2/AVX2 `SampledSpectrum` / `DenselySampledSpectrum` / `FastExp4` / Cody-Waite `Exp4` / `EvaluateRGBSigmoid4` / `FrComplex` / `RGBToSpectrumTable` trilinear lookup + interleaved `CIE_XYZ` & `PixelSensor` SIMD LUTs (`util/math.h`, `util/color.cpp`, `util/spectrum.h`, `film.h`), and `SampleVisible` `1 - t²` identity.
+  - Hardware F16C conversions and SIMD spectrum operations retain the rounding order of the reference for wavelength sampling, CIE lookup and sensor conversion.
   - 16-way flat `TaggedPointer::Dispatch`, fused `BSDF::f_and_PDF`, `Material::NeedsDifferentials` gating, algebraic `sin²θ` cancellation in `TrowbridgeReitzDistribution::D/Lambda` (`util/scattering.h`), precomputed `HairBxDF` constants + fused single-pass `HairBxDF::Sample_f` (`bxdfs.h/.cpp`).
-  - Shared out-of-line `CompactLightBounds::Importance2` for light selection and PMF evaluation (`lightsamplers.h`), co-located `ImageInfiniteLight` texels + parallel `PiecewiseConstant2D`, and achromatic register-DDA NanoVDB/Grid tracking with active-leaf `majorantGrid`.
+  - The light sampler caches the rounded bounds of sibling nodes. Sampling and PMF evaluation share `CompactLightBounds::Importance2`. Grid and NanoVDB tracking follow the reference cell traversal order.
   - O(1) bit-twiddle `SobolSample` (dim 0/1) + `FastOwenScrambler::ApplyToReversed` + compact 24-byte `permPacked` (`util/lowdiscrepancy.h`, `samplers.h`).
-  - Fast RGB `Image::GetRGB` / `BilerpRGB` / `LookupNearestRGB` + power-of-2 repeat bitmask + `MIPMap::Filter` early exit & EWA row chords + thread-local Ptex LRU cache (`util/image.h`, `util/mipmap.cpp`, `textures.cpp`).
+  - Fast RGB reads preserve the interpolation order of the reference. Point, bilinear, trilinear and EWA filtering use the same scalar channel policy. Textures with non-opaque alpha use that channel. Other textures use luminance or the mean of the linear RGB channels.
   - Lock-free atomic fast-slot `ThreadLocal::Get()`, lock-free chunk dispatch in `ParallelFor`, and 64-byte-aligned block headers with exact address rounding in `pstd::pmr::monotonic_buffer_resource` (`util/parallel.h/.cpp`, `util/pstd.h/.cpp`).
 
 ## Build & Test
 
-Supports Linux (`x86-64`, `arm64`), Windows (`x64`, `arm64` via MSVC), and macOS (`arm64` via AppleClang). Requires a C++17 compiler (Clang 23+ with `ld.lld` recommended on Linux; Clang 18+, GCC, MSVC, and AppleClang also work), CMake, Ninja, and on Linux standard X11/Wayland/OpenGL development headers. ELF linker flags (`-fuse-ld=lld`, `--icf=safe`, `--lto-O3`, `-fno-semantic-interposition`) are guarded to Linux only. Automatic PGO requires Python 3, a matching `llvm-profdata` and the compiler-rt profile library:
+Supports Linux (`x86-64`, `arm64`), Windows (`x64`, `arm64` via MSVC), and macOS (`arm64` via AppleClang).
+Use a C++20 compiler, CMake and Ninja. On Linux install the X11, Wayland
+and OpenGL development headers. The reference checks use Clang 23 with
+`ld.lld`. Automatic PGO also requires Python 3, a matching `llvm-profdata`
+and the compiler-rt profile library.
 
 ```sh
 # Standard optimized Release build (Full LTO + automatic PGO + -march=native)
@@ -40,6 +47,20 @@ ninja -C v4o/build pbrt imgtool pbrt_test
 # Run full unit test suite
 ctest --test-dir v4o/build -R pbrt_unit_test --output-on-failure
 ```
+
+### Compare rendered pixels
+
+Build the matching [pinned v4 reference](../docs/V4_REFERENCE.md) with
+the same CPU target and precision. Run the [shared scene suite](../docs/V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork)
+from the repository root. Each seed is checked individually, including
+the sign of zero. The runner reports the first differing pixel and channel.
+
+```sh
+python3 tools/check_render_parity.py v4o/build/pbrt --reference v4/build/pbrt --jobs 2
+python3 tools/check_render_parity.py v4o/build-double/pbrt --reference v4/build-double/pbrt --fp64 --jobs 2
+```
+
+### Profile-guided builds
 
 New single-configuration Linux Clang Release directories default to `AUTO`.
 To opt in from an existing `OFF` cache, reconfigure once with

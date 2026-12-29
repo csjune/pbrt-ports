@@ -2,7 +2,17 @@
 
 See the [19-scene CPU accuracy report](CPU_ACCURACY_199.md) for the later non-PGO snapshot, full per-port tables and controlled high-error comparisons.
 
-This follows the [seven-renderer preflight](CPU_PREFLIGHT.md). It is **not** a timing run. The baseline is `28fdbfc`; the CPU reference is now `00e1cdb` (tests only since `25a92cf`). Native profile training and official measurements remain separate. Use the [reference policy](V4_REFERENCE.md) and the [parity test index](V4_PARITY_TESTS.md).
+This follows the [seven-renderer preflight](CPU_PREFLIGHT.md). It is **not** a timing run. The baseline is `28fdbfc`; the CPU reference for that run was `00e1cdb` (tests only since `25a92cf`). Native profile training and official measurements remain separate. Use the [reference policy](V4_REFERENCE.md) and the [parity test index](V4_PARITY_TESTS.md).
+
+## Reproducing current comparisons
+
+Use the [live comparison instructions](V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork)
+and the `v4` submodule pinned in the checkout for new runs. Earlier tables
+below describe the commits and sample budgets recorded with them. The fork
+now uses ordered material names for mixture selection and distinguishes
+camera dimensions from transport dimensions in the double-precision
+wavefront sampler. A fixed seed can produce a different image from the
+earlier revisions even when the scene file has not changed.
 
 ## Isolated real-scene comparisons
 
@@ -60,7 +70,7 @@ Linux x86-64, Clang 23, no offline training. `v4` `00e1cdb`, six ports through `
 
 All **1,248** CLI checks passed (104 × 6 × 2). These do not measure per-pixel parity. The [path comparison](../tools/check_path_parity.py) provides **49 reference cases** (including fixed-budget SPPM and MLT controls) and **two self-repeats**. We ran both precision modes, nominal 32 spp/seed 0 and 128 spp/seeds 0–3, one thread, 24×16 except the SPPM grids. The count of **3,542** decoded PFM files includes both renders of each repeat and the reference itself: `7 × 2 × ((49 + 4) + (49 × 4 + 4))`. All were finite. Binary32 RGB is the output format even in double mode.
 
-The six ports matched themselves on all 48 seed-zero repeat pairs. For `v4`, `bdpt_repeat` matched but the two FP32 `mix_repeat` pairs differed; its mixture key can depend on object addresses. Neither repeat is counted as a reference match.
+The six ports matched themselves on all 48 seed-zero repeat pairs. For `v4`, `bdpt_repeat` matched but the two FP32 `mix_repeat` pairs differed; the mixture key in that revision depended on object addresses. Neither repeat is counted as a reference match.
 
 ### Path comparisons
 
@@ -348,8 +358,8 @@ All decoded channels were finite. All six ports repeated Mix and BDPT exactly;
 v4 repeated BDPT but not Mix. Recording `MixMaterial` on the same first hit
 across six processes per precision gave six distinct pairs of address-based
 keys, draws and images. Substituting fixed keys in that diagnostic binary only
-produced one image in six processes per precision. Do not replace the pinned
-v4 reference or use its Mix output as a cross-process identity oracle.
+produced one image in six processes per precision. That warning applies to the historical build. The current fork uses the
+ordered material names and has a [direct comparison and replay](V4_PARITY_TESTS.md#live-comparisons-with-the-v4-fork).
 
 On `cc_flat`, pair the primary ray and wavelength packet, not the record
 index: the tile order differs. For v4 vs v4o all eight traced images matched

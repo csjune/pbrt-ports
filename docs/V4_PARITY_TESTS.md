@@ -22,12 +22,146 @@ python3 tools/check_path_parity.py "$PORT" "$REF" --scenes "$SCENES" --case nigh
 ```
 
 - [157-input generator](../tools/parity_cases.py) and [shared CLI check](../tools/check_parity_cli.py): the default 104 checks cover 87 setting-delta pairs, 16 standalone inputs, and a clip-plane black-image check. All decode FP32 PFM outputs and verify dimensions and finite values. Black images are allowed only for the two specified clip-plane renders. `--strict` also compares changed-pixel counts against upstream and separately checks exact RGB numerical agreement on all 157 images; matching whether a pair changes does not guarantee numerical agreement.
-- [Path comparison](../tools/check_path_parity.py): 49 generated candidate/reference pairs and two same-binary repeats, plus 3 external cases when `--scenes` is given. Defaults to seed 0 and 1 thread. In the default and energy modes, `--seeds N` compares images averaged across seeds `0` through `N−1`. Surface cases default to 32 spp; SPPM uses fixed per-grid budgets; MLT uses a separate mutation budget; external night (160×85) and cloud (24×16) cases use 128 spp. `--case` can be repeated.
+- [Path comparison](../tools/check_path_parity.py): 49 generated candidate/reference pairs (50 with `--compare-mix`, which adds `mix`) and two same-binary repeats, plus 3 external cases when `--scenes` is given. Defaults to seed 0 and 1 thread. In the default and energy modes, `--seeds N` compares images averaged across seeds `0` through `N−1`. Surface cases default to 32 spp; SPPM uses fixed per-grid budgets; MLT uses a separate mutation budget; external night (160×85) and cloud (24×16) cases use 128 spp. `--case` can be repeated.
 - For a reference rebuild use `--exact`: compare the FP32 RGB payload **per seed**, including signed zero, rather than the PFM header or an average. `--max-rel-mean PCT` instead checks the mean RGB change in percent. These options are mutually exclusive. With neither option, MAE `1e-5` is a diagnostic threshold for spotting sample-path divergence, not a test for statistical energy bias.
-- `*_repeat` runs the **same port** twice in fresh processes (seed 0 normally; every selected seed with `--exact`). Upstream's mixed-material key includes object addresses, so those scenes are tested for repeatability only.
+- `*_repeat` runs the **same port** twice in fresh processes (seed 0 normally; every selected seed with `--exact`). The separate `mix` case compares the candidate directly with the pinned fork under `--compare-mix --exact`.
 - Comparisons report `FAIL` (value mismatch) or `ERROR` (execution, file or format error) without an expected-failure list. The default 104 port CLI checks need no upstream executable. See the [reference policy](V4_REFERENCE.md) for the separate CI comparisons against C and v4.
 
 The spectral table comparison command takes upstream `rgb2spec_opt` C++ output and a port's C++ or little-endian binary output for the **same colorspace**. Differences in table generation are separate from lookup formulas; any single mismatch exits with code 1.
+
+## Live comparisons with the v4 fork
+
+[The scene generator](../tools/render_cases.py) writes complete, small inputs and local
+PNG, PFM, PLY, measured BRDF and import fixtures. [The runner](../tools/check_render_parity.py)
+executes both renderers in fresh processes. No scene downloads or saved reference
+images are needed. Use the same precision and CPU target for both executables.
+
+```sh
+python3 tools/check_render_parity.py v4o/build/pbrt --reference v4/build/pbrt --jobs 2
+python3 tools/check_render_parity.py v4o/build-double/pbrt --reference v4/build-double/pbrt --fp64 --jobs 2
+python3 tools/check_path_parity.py v4o/build/pbrt v4/build/pbrt --exact --compare-mix --compare-functions --seeds 2
+python3 tools/check_render_parity.py --list --case 'oblique/*' --case 'texture/encoding/*'
+python3 -m unittest discover -s tools -p test_render_parity.py
+```
+
+The default comparison checks every decoded FP32 RGB bit for each seed, even
+with a double-precision renderer. It rejects missing, stale, malformed,
+non-finite and unexpectedly black frames. A difference includes the scene,
+seed, pixel coordinates, channel, values and bit patterns. Replayed scenes also
+compare each executable's single-thread output against its four-thread output.
+The v4o CI job runs the complete comparison in both precisions. Even for
+identical RGB, each renderer must reproduce its own material choices, tie
+winners and texture controls. The four transport fixtures also have expected
+seed groups. Two renderers ignoring the seed fail these checks together.
+
+The suite contains 1,607 cases, 2,054 seed comparisons and 339 four-thread replays
+per executable and precision. It covers medium boundaries, shadow transmittance,
+light sampling, film filters, camera motion, samplers, texture filtering, named
+materials, imported objects, displacement and closest-hit traversal. The
+`integrator/*` group adds random walks, light tracing, photon mapping, ambient
+occlusion, simple path tracing with independent light and BSDF sampling switches,
+and simple volume paths through scattering and emitting media. These 23 inputs
+must produce positive radiance and change when the seed changes.
+
+The 48 `image-light/*` scenes isolate one emitter at a time. Each exercises
+scale and either total power or illuminance. Projectors, goniometric lights
+with RGB or grayscale maps, textured area lights, skies and portals run
+through path tracing, CPU wavefront, BDPT and light tracing.
+
+The 25 `measured/*` scenes use five generated tensor files. They cover
+singleton axes, widely spaced and nearly uniform angular knots, different
+wavelength grids and anisotropy. Scalar and four-wavelength interpolation
+must preserve the spectral result in the active precision. The same angular
+weights must be used to sample, invert and evaluate a distribution. The
+unit tests also check an intermediate value between adjacent FP32 samples.
+
+The separate path suite runs 58 checks with `--compare-mix --compare-functions`.
+The `function` integrator reports mean squared errors as text. For each of
+its six functions the suite validates the sample counts, checks that errors
+are finite and nonnegative, and compares every value at one and four threads
+for each seed. It also checks the known errors for a stratified step function.
+
+A match on this finite set is evidence for those inputs. It cannot establish equality for
+arbitrary scenes, builds or math libraries.
+
+### Checking another port
+
+Use `PORT` for a renderer executable or a built `Pbrt.Cmd.dll`. Add `--fp64`
+for a double build. The following checks each isolate one decision that can
+differ even when aggregate image error is small. They supplement the default
+RGB check. They do not certify RGB equality.
+
+```sh
+python3 tools/check_render_parity.py "$PORT" --reference "$REF" --material-choices
+python3 tools/check_render_parity.py "$PORT" --reference "$REF" --tie-choices
+python3 tools/check_render_parity.py "$PORT" --reference "$REF" --texel-controls
+python3 tools/check_render_parity.py "$PORT" --reference "$REF" --hit-masks
+python3 tools/check_render_parity.py "$PORT" --reference "$REF" --seed-behavior
+```
+
+| Check | Cases | Independent evidence |
+|---|---:|---|
+| `--material-choices` | 24 | Each of 6,144 pixels must match one of the renderer's pure-material controls. The chosen child must agree with v4 at every pixel. Counts are checked against the expected proportions, including nested mixtures and endpoints. |
+| `--tie-choices` | 117 | Repaint the overlapping surfaces all red, then all green. The original image must identify a unique winning color for each renderer. Compare the winners across renderers and check replays. |
+| `--texel-controls` | 363 | Check expected colors, scalar channels and material choices within each renderer. Require an alternate constant to change the output. |
+| `--hit-masks` | 402 | Compare the lit pixels with v4, fixed masks where specified and independent controls where available. Includes parallel rays, subnormal directions, shared edges, nested acceleration, finite segments, emitter scales, curves and instanced blockers. |
+| `--seed-behavior` | 36 | Compare scene and command-line seed controls within each renderer. Across renderers, compare which images change together when the sampler or global seed changes. |
+
+Use `--case` repeatedly to restrict a run to supported paths. Quote patterns so
+the shell leaves the wildcard intact. Unknown patterns and empty selections fail.
+The C renderer lacks a distinct kd-tree path for some scenes. Report any
+selection explicitly when sharing results.
+
+### Boundaries covered by the tests
+
+- A triangle may accept a hit at the initial segment limit. After a hit, the
+  next BVH node must enter strictly before the current limit. Primitives in
+  the same original leaf still receive the primitive limit. Retain the binary
+  split order and leaf membership when packing nodes for SIMD traversal.
+  `tie/parallel/*` inspects both children after a parallel partition of 65,536
+  triangles. `tie/leaf/*` targets a single unsplit leaf with 65,535, 65,536
+  or 65,537 coincident faces. Only the final triangle is green.
+- Small projected triangles can have a positive lower bound on depth even when
+  a conservative bound based on the projected edges is inconclusive. Tests also
+  check rejected self hits, misses and the representable distance just below a hit.
+- `texture/encoding/*` covers linear, gamma 1.8 and gamma 2.2 byte maps.
+  `texture/alpha*` checks normalization before downsampling, including the
+  second-level quantization boundary in scalar roughness and displacement maps.
+  `texture/odd.png/*/black` tests a 13×7 source with out-of-range filter taps.
+  `texture/normal/*` exercises RGB and RGBA normals with diffuse, coated and
+  dielectric materials in the path, volume and wavefront integrators. Dropping
+  the low bits of a linear sample can reseed a coated material's random walk.
+- `texel/*` isolates the center, edges, corners and out-of-bounds taps under
+  black, clamp and repeat wrapping. For black wrap a source of (255, 197, 113)
+  gives (227, 176, 101) at all four corner texels. These checks use a zero
+  footprint to select the base level. The separate `texture/*` scenes exercise
+  nonzero footprints, including elliptical filtering.
+- `decode/*` scales a known linear or custom-gamma grayscale or RGB code to a
+  mixing probability of 0.375. Compare every material choice with a constant
+  probability and use 0.25 as a negative control. The darkest inputs magnify
+  any byte loss during the construction of the first mip level.
+- `scalar/*` compares a roughness map with a separate single-channel image.
+  Use Y for grayscale and the mean of the linear channels for RGB. If any
+  source alpha is non-opaque, use alpha for the whole image, even where
+  individual texels or mip levels round to opaque. The decision precedes
+  conversion to half precision. Cases include 1-, 8- and 16-bit PNG data,
+  color keys, palette transparency, point and bilinear samples, the last
+  mip and weighted EWA taps. A different map must change the image.
+- `color/*` checks that spectrum textures retain their original color or
+  luminance when the source also supplies alpha.
+- `alpha/*` uses a varying 13×7 field as roughness, displacement and shape
+  opacity. Compare PNG, TGA and QOI files against a linear single-channel
+  control. PNG also covers black, clamp and repeat wrapping. Tests with
+  `--disable-image-textures` check the terminal mip independently.
+- `pattern/*` covers procedural textures and transformed planar, spherical,
+  cylindrical and UV mappings. Scalar lookups feed displacement or roughness.
+  Spectrum lookups feed diffuse reflectance.
+- `motion/*` moves a mesh or sphere, its enclosing instance, or both. These
+  tests exercise all three rendering coordinate systems, including the
+  interaction of the two animated transforms with the ray time.
+- `mix/*` includes ordered names, ambiguous concatenations, UTF-8 and nested
+  choices. The pinned fork hashes the hit point, outgoing direction and two
+  independent name keys. Process addresses cannot enter that draw.
 
 ## Branch Checks for Sampling and Media
 

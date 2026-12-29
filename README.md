@@ -8,7 +8,7 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 |---|---|---|---|
 | [`v4/`](v4/) | **C++ (`mmp/pbrt-v4`)** | Upstream reference submodule (`csjune/pbrt-v4`) | [pbrt-v4](https://github.com/mmp/pbrt-v4) |
 | [`cs/`](cs/) | **C# (.NET 11 / C# 15)** | C# CPU & Wavefront port | [cs/README.md](cs/README.md) |
-| [`v4o/`](v4o/) | **C++17 (Clang Full LTO)** | Optimized standalone C++17 fork | [v4o/README.md](v4o/README.md) |
+| [`v4o/`](v4o/) | **C++20 (Clang Full LTO)** | Optimized standalone C++20 fork | [v4o/README.md](v4o/README.md) |
 | [`cpp/`](cpp/) | **Zero-CRT C++20 (Clang 23 Full LTO + PGO)** | Zero-dependency (`NeededLibraries: []`) standalone C++20 port based on `v4o/` | [cpp/README.md](cpp/README.md) |
 | [`c/`](c/) | **Zero-CRT C23 (Clang 23 Full LTO)** | Zero-dependency (`NeededLibraries: []`) standalone C23 port | [c/README.md](c/README.md) |
 | [`ll/`](ll/) | **Pure Zero-CRT LLVM IR (`lml`)** | Zero-dependency (`NeededLibraries: []`) LLVM IR port | [ll/README.md](ll/README.md) |
@@ -22,7 +22,7 @@ Ports and optimized implementations of [pbrt-v4](https://github.com/mmp/pbrt-v4)
 
 The build matrix covers five native targets. The [Minst workflow](.github/workflows/minst.yml) builds and tests the new port separately on the same targets.
 
-| Target | `c` (Zero-CRT C23) | `ll` and `minst` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `zig` (Zero-CRT Zig) | `v4o` (C++17) | `cs` (.NET 11) |
+| Target | `c` (Zero-CRT C23) | `ll` and `minst` (Zero-CRT LLVM 23) | `cpp` (Zero-CRT C++20) | `zig` (Zero-CRT Zig) | `v4o` (C++20) | `cs` (.NET 11) |
 |---|---|---|---|---|---|---|
 | `linux-x64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Clang 23 Full LTO + PGO | .NET 11 |
 | `linux-arm64` | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | Static zero-libc ELF (`NeededLibraries: []`) | CMake + Ninja | .NET 11 |
@@ -43,7 +43,7 @@ dotnet test Pbrt.sln -c Release
 dotnet test Pbrt.sln -c Release -p:PbrtFloatAsDouble=true
 ```
 
-### Optimized C++17 (`v4o/`)
+### Optimized C++20 (`v4o/`)
 ```sh
 cmake -S v4o -B v4o/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++

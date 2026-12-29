@@ -1160,7 +1160,7 @@ end_header
 '''
 
 
-def displacements():
+def displacements(fp64):
     for length in ('0.11', '0.075', '0.05'):
         text = f'''Film "rgb" "integer xresolution" 24 "integer yresolution" 16 "bool savefp16" false
 LookAt 0 0 -4 0 0 0 0 1 0
@@ -1174,6 +1174,57 @@ Material "diffuse" "rgb reflectance" [0.2 0.4 0.8]
 Shape "plymesh" "string filename" "offset.ply" "texture displacement" "height" "float edgelength" {length}
 '''
         yield Case(f'displacement/{length}', text, (0, 7), replay=True)
+
+    # Only the new diagonal midpoint moves. The inverse instance transform
+    # keeps the three camera rays fixed relative to the displaced triangle.
+    triangle = '''ply
+format ascii 1.0
+element vertex 3
+property float x
+property float y
+property float z
+property float nx
+property float ny
+property float nz
+property float u
+property float v
+element face 1
+property list uchar int vertex_indices
+end_header
+-0.5 -0.75 0 0 1 0 0 0
+0.5 -0.75 0 0 1 0 1 0
+-0.5 0.25 0 0 1 0 0 1
+3 0 1 2
+'''
+
+    def scene(scale, limit):
+        return f'''Film "rgb" "integer xresolution" 3 "integer yresolution" 1 "bool savefp16" false
+PixelFilter "box"
+Camera "orthographic"
+Sampler "independent" "integer pixelsamples" 1
+Integrator "path" "integer maxdepth" 0
+WorldBegin
+Texture "bump" "float" "bilerp" "float v00" 0 "float v10" 0 "float v01" 0 "float v11" 2
+ObjectBegin "patch"
+    Scale {scale} {scale} 1
+    Shape "plymesh" "string filename" "patch.ply" "texture displacement" "bump" "float edgelength" {limit}
+ObjectEnd
+AttributeBegin
+    Translate 0 0 2
+    Scale {1 / scale} {1 / scale} 1
+    ObjectInstance "patch"
+AttributeEnd
+AreaLightSource "diffuse" "bool twosided" true "rgb L" [1 1 1]
+Shape "trianglemesh" "point3 P" [-4 -2 4 4 -2 4 4 2 4 -4 2 4] "integer indices" [0 1 2 0 2 3]
+'''
+
+    power = 560 if fp64 else 80
+    for label, exponent in (('underflow', -power), ('overflow', power)):
+        scale = 2.0 ** exponent
+        yield Case(f'displacement/{label}', scene(scale, scale),
+                   flags=('--disable-pixel-jitter', '--disable-wavelength-jitter'),
+                   size=(3, 1), mask='101', control=scene(1, 1), contrast=scene(1, 2),
+                   files=(('patch.ply', triangle),))
 
 
 def slab_rays(fp64):
@@ -1671,7 +1722,7 @@ def cases(fp64=False):
     yield from scaled_instances(fp64)
     yield from slab_rays(fp64)
     yield from edges()
-    yield from displacements()
+    yield from displacements(fp64)
     yield from mixtures()
     yield from media()
     yield from integrators()

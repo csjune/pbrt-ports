@@ -115,7 +115,7 @@ identical RGB, each renderer must reproduce its own material choices, tie
 winners and texture controls. The four transport fixtures also have expected
 seed groups. Two renderers ignoring the seed fail these checks together.
 
-The suite contains 1,683 cases, 2,178 seed comparisons and 431 four-thread replays
+The suite contains 1,685 cases, 2,180 seed comparisons and 431 four-thread replays
 per executable and precision. It covers medium boundaries, shadow transmittance,
 light sampling, film filters, camera motion, samplers, texture filtering, named
 materials, imported objects, displacement and closest-hit traversal. The
@@ -123,6 +123,12 @@ materials, imported objects, displacement and closest-hit traversal. The
 occlusion, simple path tracing with independent light and BSDF sampling switches,
 and simple volume paths through scattering and emitting media. These 35 inputs
 must produce positive radiance and change when the seed changes.
+
+Two `displacement/*` cases scale a PLY triangle and its edge limit by
+2^±80 in FP32 or 2^±560 in FP64. An inverse instance transform keeps the
+projected size fixed. Only the new midpoint of the diagonal moves far enough
+to block the center ray. Each renderer must match its own unit-scale image
+and leave all three rays unblocked when the edge limit prevents subdivision.
 
 Eight `shadow/quad/*` inputs vary the length of a point-light shadow ray
 without changing its center direction. A bilinear patch must keep the center
@@ -252,8 +258,8 @@ python3 tools/check_render_parity.py "$PORT" --reference "$REF" --seed-behavior
 |---|---:|---|
 | `--material-choices` | 24 | Each of 6,144 pixels must match one of the renderer's pure-material controls. The chosen child must agree with v4 at every pixel. Counts are checked against the expected proportions, including nested mixtures and endpoints. |
 | `--tie-choices` | 125 | Repaint both surfaces all red, then all green. The original image must identify a unique winning color for each renderer. Compare the winners across renderers and check replays. |
-| `--texel-controls` | 363 | Check expected colors, scalar channels and material choices within each renderer. Require an alternate constant to change the output. |
-| `--hit-masks` | 410 | Compare the lit pixels with v4, fixed masks where specified and independent controls where available. Includes parallel rays, subnormal directions, shared edges, nested acceleration, finite segments, emitter scales, curves and instanced blockers. |
+| `--texel-controls` | 365 | Check expected colors, scalar channels and material choices within each renderer. Require an alternate constant to change the output. |
+| `--hit-masks` | 412 | Compare the lit pixels with v4, fixed masks where specified and independent controls where available. Includes parallel rays, subnormal directions, shared edges, nested acceleration, finite segments, emitter scales, curves, PLY displacement and instanced blockers. |
 | `--seed-behavior` | 36 | Compare scene and command-line seed controls within each renderer. Across renderers, compare which images change together when the sampler or global seed changes. |
 
 Use `--case` repeatedly to restrict a run to supported paths. Quote patterns so

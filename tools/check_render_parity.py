@@ -233,6 +233,11 @@ def compare(case, reference, renderer, timeout, mode='rgb', seed_pairs=None):
                             stage = f'{label} SPPM radius boundary'
                             check_photon_boundary(image, frame(exe, scene=case.control),
                                                   frame(exe, scene=case.contrast))
+                        elif case.name.startswith('displacement/'):
+                            stage = f'{label} unit-scale displacement'
+                            check(stage, frame(exe, scene=case.control), image)
+                            stage = f'{label} unsubdivided triangle'
+                            check_mask(frame(exe, scene=case.contrast), '111')
                         elif case.contrast:
                             stage = f'{label} texel control'
                             check(stage, frame(exe, scene=case.control), image)
@@ -295,9 +300,12 @@ def main():
         elif args.mode == 'ties':
             bank = (c for c in bank if c.name.startswith('tie/'))
         elif args.mode == 'texels':
-            bank = (c for c in bank if c.contrast and not c.name.startswith(('photon-grid/', *SHUTTER_CASES)))
+            bank = (c for c in bank if c.contrast and
+                    not c.name.startswith(('photon-grid/', 'displacement/', *SHUTTER_CASES)))
         elif args.mode == 'hits':
-            bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/')))
+            bank = (c for c in bank if c.name.startswith(('edge/', 'slab/', 'instance/', 'curve/',
+                                                          'shadow/', 'oblique/', 'emitter/')) or
+                    (c.name.startswith('displacement/') and c.mask))
         elif args.mode == 'seeds':
             bank = (c for c in bank if c.control_seed is not None)
         bank = select(bank, args.case)

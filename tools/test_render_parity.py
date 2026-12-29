@@ -32,7 +32,7 @@ class CaseTests(unittest.TestCase):
                 'sampler': 36, 'seed': 36,
                 'motion': 54, 'subsurface': 6, 'boundary-time': 2, 'pattern': 82, 'texel': 60, 'decode': 24, 'camera': 36, 'filter': 15,
                 'scalar': 154, 'color': 12, 'alpha': 113, 'surface': 24, 'geometry': 20, 'mix': 24,
-                'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 3,
+                'edge': 12, 'slab': 72, 'instance': 36, 'curve': 108, 'displacement': 5,
                 'tie': 125, 'assembly': 6, 'shadow': 56, 'oblique': 114, 'emitter': 12})
             for c in bank:
                 self.assertTrue(c.seeds and all(c.size), c.name)
@@ -124,6 +124,15 @@ class CaseTests(unittest.TestCase):
                     self.assertNotIn('Texture "other"', c.control)
                     self.assertEqual(c.text.split('Texture "map"')[1], c.control.split('Texture "map"')[1])
                     self.assertEqual(len({c.text, c.control, c.contrast}), 3)
+                elif c.name.startswith('displacement/') and c.control:
+                    self.assertEqual(c.mask, '101')
+                    self.assertEqual(c.size, (3, 1))
+                    self.assertEqual(set(dict(c.files)), {'patch.ply'})
+                    power = 560 if fp64 else 80
+                    scale = 2.0 ** (-power if c.name.endswith('underflow') else power)
+                    self.assertIn(f'Scale {scale} {scale} 1', c.text)
+                    self.assertIn(f'"float edgelength" {scale}', c.text)
+                    self.assertEqual(c.contrast, c.control.replace('"float edgelength" 1', '"float edgelength" 2'))
                 elif c.contrast:
                     self.assertTrue(c.name.startswith('texel/'))
                     self.assertEqual(len({c.text, c.control, c.contrast}), 3)
@@ -197,7 +206,8 @@ class CaseTests(unittest.TestCase):
         a, b = list(cases()), list(cases(True))
         different = [c.name for c, d in zip(a, b, strict=True) if c.text != d.text]
         self.assertTrue(different)
-        self.assertTrue(all(name.startswith(('slab/', 'instance/', 'curve/', 'shadow/', 'oblique/', 'emitter/', 'photon-grid/')) for name in different))
+        self.assertTrue(all(name.startswith(('slab/', 'instance/', 'curve/', 'shadow/', 'oblique/',
+                                             'emitter/', 'photon-grid/', 'displacement/')) for name in different))
         for fp64, exponent in ((False, -130), (True, -1026)):
             case, = select(cases(fp64), ['slab/x/bvh/enter'])
             self.assertIn(str(2.0 ** exponent), case.text)
@@ -449,6 +459,20 @@ class OutputTests(unittest.TestCase):
         run.side_effect = [a, b, a, a]
         failure, = compare(case, Path('v4'), Path('port'), 1, 'hits')
         self.assertIn('candidate independent BVH', failure)
+
+    @patch('check_render_parity.render')
+    def test_displacement_needs_a_split_and_an_unblocked_control(self, run):
+        case, = select(cases(), ['displacement/overflow'])
+        split = pixel(1) + pixel(0) + pixel(1)
+        coarse = 3 * pixel(1)
+        run.side_effect = [split, split, split, coarse, split, coarse]
+        self.assertFalse(compare(case, Path('v4'), Path('port'), 1))
+        run.side_effect = [coarse]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('Expected hit mask 101', failure)
+        run.side_effect = [split, split, split, coarse, split, split]
+        failure, = compare(case, Path('v4'), Path('port'), 1)
+        self.assertIn('candidate unsubdivided triangle', failure)
 
     @patch('check_render_parity.render')
     def test_texel_controls_reject_both_wrong_color_and_no_effect(self, run):

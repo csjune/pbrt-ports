@@ -9,9 +9,52 @@
 #include <pbrt/util/string.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 using namespace pbrt;
+
+TEST(Args, HexadecimalFloat) {
+    float f = 0;
+    double d = 0;
+    ASSERT_TRUE(initArg(" \t+0X.8P+1", &f));
+    EXPECT_EQ(f, 1.f);
+    ASSERT_TRUE(initArg("-0x0p99999999999999999999", &d));
+    EXPECT_TRUE(std::signbit(d));
+    ASSERT_TRUE(initArg("0x1.000001p0", &f));
+    EXPECT_EQ(f, 1.f);
+    ASSERT_TRUE(initArg("0x1.00000100000000000001p0", &f));
+    EXPECT_EQ(f, 0x1.000002p0f);
+    ASSERT_TRUE(initArg("0x1.00000000000008000001p0", &d));
+    EXPECT_EQ(d, 0x1.0000000000001p0);
+
+    // The extra bit is a quarter of the spacing between subnormals.
+    ASSERT_TRUE(initArg("0x1p-149", &f));
+    EXPECT_EQ(f, 0x1p-149f);
+    EXPECT_FALSE(initArg("0x1.000001p-127", &f));
+    EXPECT_EQ(f, 0x1p-149f);
+    ASSERT_TRUE(initArg("0x1p-1074", &d));
+    EXPECT_EQ(d, 0x1p-1074);
+    EXPECT_FALSE(initArg("0x1.00000000000008p-1023", &d));
+    EXPECT_EQ(d, 0x1p-1074);
+    // Just below the smallest normal, round first with unbounded exponent.
+    ASSERT_TRUE(initArg("0x1.ffffffp-127", &f));
+    EXPECT_EQ(f, 0x1p-126f);
+    EXPECT_FALSE(initArg("0x1.fffffep-127", &f));
+    ASSERT_TRUE(initArg("0x1.fffffffffffff8p-1023", &d));
+    EXPECT_EQ(d, 0x1p-1022);
+    EXPECT_FALSE(initArg("0x1.fffffffffffffp-1023", &d));
+    EXPECT_FALSE(initArg("0x1p128", &f));
+    EXPECT_FALSE(initArg("0x1p1024", &d));
+
+    Float pair[2] = {0, 0};
+    ASSERT_TRUE(initArg("0x1p-2,0.75", pstd::span<Float>(pair)));
+    EXPECT_EQ(pair[0], Float(0.25));
+    EXPECT_EQ(pair[1], Float(0.75));
+    EXPECT_FALSE(initArg("1,0x1p-2000", pstd::span<Float>(pair)));
+    EXPECT_EQ(pair[0], Float(0.25));
+    EXPECT_EQ(pair[1], Float(0.75));
+}
 
 TEST(Args, Simple) {
     auto expectNoError = [](const std::string &s) { ASSERT_FALSE(true); };

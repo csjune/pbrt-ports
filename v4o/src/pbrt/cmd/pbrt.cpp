@@ -133,8 +133,8 @@ int main(int argc, char *argv[]) {
         if (ParseArg(&iter, args.end(), "no-compact-meshes", &noCompactMeshes, onError)) {
             options.compactMeshes = !noCompactMeshes;
         } else if (ParseArg(&iter, args.end(), "cropwindow", &cropWindow, onError)) {
-            std::vector<Float> c = SplitStringToFloats(cropWindow, ',');
-            if (c.size() != 4) {
+            Float c[4];
+            if (!initArg(cropWindow, pstd::span<Float>(c))) {
                 usage("Didn't find four values after --cropwindow");
                 return 1;
             }

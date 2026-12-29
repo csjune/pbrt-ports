@@ -42,47 +42,10 @@ inline bool initArg(const std::string &str, int *ptr) {
     return true;
 }
 
-inline bool initArg(const std::string &str, float *ptr) {
-    if (str.empty())
-        return false;
-    try {
-        *ptr = std::stof(str);
-    } catch (const std::invalid_argument &) {
-        return false;
-    } catch (const std::out_of_range &) {
-        return false;
-    }
-    return true;
-}
-
-inline bool initArg(const std::string &str, double *ptr) {
-    if (str.empty())
-        return false;
-    try {
-        *ptr = std::stod(str);
-    } catch (const std::invalid_argument &) {
-        return false;
-    } catch (const std::out_of_range &) {
-        return false;
-    }
-    return true;
-}
-
-inline bool initArg(const std::string &str, pstd::span<float> out) {
-    std::vector<Float> v = SplitStringToFloats(str, ',');
-    if (v.size() != out.size())
-        return false;
-    std::copy(v.begin(), v.end(), out.begin());
-    return true;
-}
-
-inline bool initArg(const std::string &str, pstd::span<double> out) {
-    std::vector<double> v = SplitStringToDoubles(str, ',');
-    if (v.size() != out.size())
-        return false;
-    std::copy(v.begin(), v.end(), out.begin());
-    return true;
-}
+bool initArg(const std::string &str, float *ptr);
+bool initArg(const std::string &str, double *ptr);
+bool initArg(const std::string &str, pstd::span<float> out);
+bool initArg(const std::string &str, pstd::span<double> out);
 
 inline bool initArg(const std::string &str, pstd::span<int> out) {
     std::vector<int> v = SplitStringToInts(str, ',');

@@ -163,7 +163,7 @@ def check_numeric_crops(run, root, fp64):
     for value in ('0x1p-2,0.75,0,1', '0.25,0X1.8P-1,0,1'):
         assert render('', '--cropwindow', value) == expected, ('hexadecimal crop', value)
 
-    # The CLI uses strtof/strtod, where inexact underflow is an error.
+    # The CLI treats inexact underflow as an error.
     # Exact subnormals and a decimal rounding up to the normal range pass.
     exact, normal, tiny, rounded = (
         ('0x1p-1074', '2.2250738585072014e-308', '1e-310', '0x1.1p-1074') if fp64
@@ -171,7 +171,9 @@ def check_numeric_crops(run, root, fp64):
     expected = render('', '--pixelbounds', '1,8,0,8')
     for value in (exact, normal):
         assert render('', '--cropwindow', f'{value},0.5,0,1') == expected, value
-    for value in (tiny, rounded):
+    # Some libc versions lose this quarter-step when deciding ERANGE.
+    quarter = '0x1.00000000000008p-1023' if fp64 else '0x1.000001p-127'
+    for value in (tiny, rounded, quarter):
         out.unlink(missing_ok=True)
         r = run(['--quiet', '--nthreads', '1', '--outfile', str(out),
                  '--cropwindow', f'{value},0.5,0,1', str(path)], check=False)

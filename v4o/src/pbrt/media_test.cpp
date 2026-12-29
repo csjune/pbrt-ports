@@ -447,6 +447,58 @@ TEST(Majorant, NanoVDBLeafInterpolation) {
     }
 }
 
+TEST(NanoVDBMedium, LeafCrossingPreservesSpectrum) {
+    auto handle = MakeDenseTestGrid(16, 1, [](int x, int, int) {
+        return x < 8 ? .1f : .4f;
+    });
+    ConstantSpectrum sa(.2f), ss(.6f);
+    NanoVDBMedium volume(Transform(), &sa, &ss, 1, 0, std::move(handle), {}, 0, 0, 1,
+                         Allocator());
+    ASSERT_TRUE(volume.IsAchromatic());
+    auto lambda = SampledWavelengths::SampleVisible(.5f);
+    Ray ray(Point3f(4, 4.5f, 4.5f), Vector3f(1, 0, 0), 0, &volume);
+
+    // Compare all four lanes to scalar tracking on both sides of x = 8 and
+    // where the interpolation stencil straddles the leaf boundary.
+    bool left = false, face = false, right = false;
+    for (int i = 0; i < 128; ++i) {
+        RNG rng(100, i), fast = rng;
+        SampledSpectrum tr(1.f), rl(1.f), ru(1.f);
+        Float u = rng.Uniform<Float>();
+        SampledSpectrum tail = SampleT_maj<false>(
+            ray, 20, u, rng, lambda,
+            [&](Point3f p, MediumProperties mp, SampledSpectrum maj, SampledSpectrum tm) {
+                left |= p.x < 7;
+                face |= p.x >= 7 && p.x < 8;
+                right |= p.x >= 8;
+                SampledSpectrum sigmaNull = ClampZero(maj - mp.sigma_a - mp.sigma_s);
+                Float pdf = tm[0] * maj[0];
+                tr *= tm * sigmaNull / pdf;
+                rl *= tm * maj / pdf;
+                ru *= tm * sigmaNull / pdf;
+                if ((tr / (rl + ru).Average()).MaxComponentValue() < .05f) {
+                    if (rng.Uniform<Float>() < .75f)
+                        tr = SampledSpectrum(0.f);
+                    else
+                        tr /= .25f;
+                }
+                return bool(tr);
+            });
+        if (tail[0] == 0)
+            tr = SampledSpectrum(0.f);
+        else
+            tr *= tail / tail[0];
+
+        SampledSpectrum fastTr(1.f), fastRl(1.f), fastRu(1.f);
+        volume.RatioTrackAchromatic(ray, 20, fast, fastTr, fastRl, fastRu);
+        EXPECT_EQ(tr, fastTr);
+        EXPECT_EQ(rl, fastRl);
+        EXPECT_EQ(ru, fastRu);
+        EXPECT_EQ(0, rng - fast);
+    }
+    EXPECT_TRUE(left && face && right);
+}
+
 TEST(Majorant, NanoVDBOptimizedTracking) {
     auto handle = MakeDenseTestGrid(8, .7, [](int, int, int) { return 1.f; });
     ConstantSpectrum sa(0.f), ss(2.f);

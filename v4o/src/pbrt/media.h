@@ -786,12 +786,13 @@ class NanoVDBMedium {
     bool IsEmissive() const { return temperatureFloatGrid && LeScale > 0; }
 
 #ifndef PBRT_IS_GPU_CODE
-#if defined(__clang__) && defined(__x86_64__) && !defined(_WIN32)
-#define PBRT_NVDB_PRESERVE_ALL __attribute__((noinline, cold, preserve_all))
-#elif defined(__GNUC__) || defined(__clang__)
-#define PBRT_NVDB_PRESERVE_ALL __attribute__((noinline, cold))
+// Use the normal calling convention. Clang can emit vzeroupper after
+// restoring YMM registers in a preserve_all function, clearing the upper
+// two lanes of a double-precision spectrum held by the caller.
+#if defined(__GNUC__) || defined(__clang__)
+#define PBRT_NVDB_COLD __attribute__((noinline, cold))
 #else
-#define PBRT_NVDB_PRESERVE_ALL
+#define PBRT_NVDB_COLD
 #endif
 
     struct FastNanoVDBAccessor {
@@ -805,13 +806,13 @@ class NanoVDBMedium {
             : acc(tree.root()) {}
     };
 
-    PBRT_NVDB_PRESERVE_ALL static float SampleNanoVDBTrilinearSlow(
+    PBRT_NVDB_COLD static float SampleNanoVDBTrilinearSlow(
         const FastNanoVDBAccessor &facc, nanovdb::Vec3<float> pIndex) {
         return nanovdb::SampleFromVoxels<nanovdb::DefaultReadAccessor<float>, 1, false>(
             facc.acc)(pIndex);
     }
 
-    PBRT_NVDB_PRESERVE_ALL static const float *ProbeNanoVDBLeafSlow(
+    PBRT_NVDB_COLD static const float *ProbeNanoVDBLeafSlow(
         FastNanoVDBAccessor &facc, int32_t ix, int32_t iy, int32_t iz,
         int32_t lkx, int32_t lky, int32_t lkz, float *outConstVal) {
         nanovdb::Coord ijk(ix, iy, iz);
@@ -830,7 +831,7 @@ class NanoVDBMedium {
     // A single face crossing touches four samples in each leaf. Keep the
     // stencil in NanoVDB's z/y/x interpolation order, including inactive
     // voxels. A missing leaf is a tile (possibly background), never a zero.
-    PBRT_NVDB_PRESERVE_ALL static float SampleNanoVDBFace(
+    PBRT_NVDB_COLD static float SampleNanoVDBFace(
         FastNanoVDBAccessor &facc, nanovdb::Vec3<float> p, int ix, int iy, int iz) {
         int x = ix & 7, y = iy & 7, z = iz & 7;
         bool dx = x == 7, dy = y == 7, dz = z == 7;
@@ -892,7 +893,7 @@ class NanoVDBMedium {
         }
         return SampleNanoVDBFace(facc, pIndex, ix, iy, iz);
     }
-#undef PBRT_NVDB_PRESERVE_ALL
+#undef PBRT_NVDB_COLD
 
     static inline FastNanoVDBAccessor &GetDensityAccessor(
         const nanovdb::FloatGrid *grid) {
